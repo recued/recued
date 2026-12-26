@@ -1,5 +1,6 @@
 import { setCustomerReviewLink } from './customer-review-link.js';
-import { CUSTOMER_CREDIT_CORRECTION_RECIPE,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
+import { addRecordCodes } from './customer-record-codes.js';
+import { CUSTOMER_CREDIT_CORRECTION_RECIPE,customerDayText,customerMomentText,exactAmountText,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
   type CustomerInvoiceCreditEntry,type CustomerCreditCorrectionPreview,type CustomerCreditCorrectionRecord } from '@recued/contracts';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 
@@ -44,7 +45,7 @@ export const mountCustomerCreditCorrections = (opts: {
   const status = add('p','',editor);status.setAttribute('role','status');status.setAttribute('aria-live','polite');
   const previewHost = add('div','',editor);previewHost.setAttribute('data-credit-correction-preview','');
   const review = button('Review credit correction',editor,() => { void submitReview(); });review.hidden = true;
-  const runs = add('a','Review in Runs',editor);runs.hidden = true;
+  const runs = add('a','Review in Logs',editor);runs.hidden = true;
   add('h3','Credit correction history');const historyStatus = add('p','');historyStatus.setAttribute('role','status');
   const historyHost = add('div','');historyHost.setAttribute('data-credit-correction-history','');
   const historyActions = add('div','');historyActions.className = 'financial-actions';
@@ -70,15 +71,15 @@ export const mountCustomerCreditCorrections = (opts: {
     previewHost.replaceChildren();review.hidden = true;runs.hidden = true;controls();opts.onStateChanged();if (id && restoreFocus) opts.returnFocus(id);
   };
   const showHistory = (entry: CustomerCreditCorrectionRecord) => {
-    const card = add('article','',historyHost);card.setAttribute('data-correction-id',entry.correction_id);
-    add('h4',`${entry.applied_at === null ? 'Prepared correction for' : 'Reversed credit'} ${entry.before.credit_ref}`,card);
-    add('p',entry.applied_at === null ? 'Prepared only — no credit changed.' : `Applied ${new Date(entry.applied_at).toISOString()}. Reverse date: ${entry.reversed_on}.`,card);
-    add('p',`Original: ${entry.before.amount} ${entry.currency} · ${entry.before.issued_on} · ${entry.before.reason}`,card);
-    add('p',entry.replacement ? `Replacement ${entry.replacement.credit_ref}: ${entry.replacement.amount} ${entry.currency} · ${entry.replacement.issued_on} · ${entry.replacement.reason}` : 'No replacement credit.',card);
-    add('p',`Net credits: ${entry.before_balance.amount_credited} → ${entry.after_balance.amount_credited} ${entry.currency}. Outstanding: ${entry.before_balance.outstanding} → ${entry.after_balance.outstanding} ${entry.currency}.`,card);
-    add('p',`Recorded paid stays ${entry.after_balance.amount_paid} ${entry.currency}.`,card);add('p',`Reason: ${entry.reason}`,card);add('p',`Prepared by paired client ${entry.prepared_by}.`,card);
-    if (entry.run_id) add('p',`Reviewed run: ${entry.run_id}${entry.actor ? ` · ${entry.actor}` : ''}`,card);
-    if (entry.applied_at === null && entry.run_id) { const link = add('a','Check review in Runs',card);setCustomerReviewLink(doc,link,entry.run_id,'#reception/signoffs/'+encodeURIComponent(entry.signoff_id)); }
+    const card = add('article','',historyHost);card.setAttribute('data-correction-id',entry.correction_id);const money = (amount: string) => exactAmountText(amount,entry.currency);
+    add('h4',`${entry.applied_at === null ? 'Correction prepared for the credit of' : 'Reversed credit of'} ${money(entry.before.amount)}`,card);
+    add('p',entry.applied_at === null ? 'Prepared only — no credit changed.' : `Applied ${customerMomentText(entry.applied_at,opts.payment.serverTimeZone?.())}. Reverse date: ${customerDayText(entry.reversed_on)}.`,card);
+    add('p',`Original: ${money(entry.before.amount)} · ${customerDayText(entry.before.issued_on)} · ${entry.before.reason}`,card);
+    add('p',entry.replacement ? `Replacement: ${money(entry.replacement.amount)} · ${customerDayText(entry.replacement.issued_on)} · ${entry.replacement.reason}` : 'No replacement credit.',card);
+    add('p',`Net credits: ${money(entry.before_balance.amount_credited)} → ${money(entry.after_balance.amount_credited)}. Outstanding: ${money(entry.before_balance.outstanding)} → ${money(entry.after_balance.outstanding)}.`,card);
+    add('p',`Recorded paid stays ${money(entry.after_balance.amount_paid)}.`,card);add('p',`Reason: ${entry.reason}`,card);
+    if (entry.applied_at === null && entry.run_id) { const link = add('a','Check review in Logs',card);setCustomerReviewLink(doc,link,entry.run_id,'#reception/signoffs/'+encodeURIComponent(entry.signoff_id)); }
+    addRecordCodes(doc,card,[['Credit',entry.before.credit_ref],['Replacement',entry.replacement?.credit_ref],['Prepared in app',entry.prepared_by],['Reviewed run',entry.run_id],['Approved by',entry.actor]]);
   };
   const loadHistory = async (requestedCursor?: string,requestedPrevious = [...previous]) => {
     if (disposed || !signoff_id) return;
@@ -105,7 +106,7 @@ export const mountCustomerCreditCorrections = (opts: {
       const result = await opts.payment.execute({ recipe_id: CUSTOMER_CREDIT_CORRECTION_RECIPE,config: { ...target.review } });
       if (disposed || current !== generation) return;
       if (result.awaiting_approval === true) {
-        queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.correction.signoff_id));status.textContent = 'Correction is waiting for your approval. Review the credit and balance change in Runs.';
+        queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.correction.signoff_id));status.textContent = 'Correction is waiting for your approval. Review the credit and balance change in Logs.';
       } else if (result.success === true && result.run_terminated === undefined) {
         let confirmationCursor: string | undefined;let confirmed = false;const visited = new Set<string>();
         do {
@@ -122,10 +123,10 @@ export const mountCustomerCreditCorrections = (opts: {
           if (confirmationCursor) visited.add(confirmationCursor);
         } while (confirmationCursor);
         if (!confirmed) {
-          throw new Error('The run finished, but this correction is still unconfirmed. Check Runs and refresh payment history.');
+          throw new Error('The run finished, but this correction is still unconfirmed. Check Logs and refresh payment history.');
         }
         dirty = false;queued = true;status.textContent = 'Credit correction applied. Refreshing payment history.';applied = true;await loadHistory(undefined,[]);
-      } else throw new Error('The correction was not applied. Check Runs before trying again.');
+      } else throw new Error('The correction was not applied. Check Logs before trying again.');
     } catch (error) { if (!disposed && current === generation) status.textContent = message(error); }
     finally { if (!disposed && current === generation) { busy = false;controls();opts.onStateChanged();if (applied) { reset();opts.onChanged(); } } }
   };
@@ -157,7 +158,7 @@ export const mountCustomerCreditCorrections = (opts: {
     open(history: CustomerPaymentHistory,credit: CustomerInvoiceCreditEntry) {
       if (disposed || busy || !editor.hidden || !history.snapshot_hash || credit.reversal || !history.credit_notes?.some(entry => entry.credit_id === credit.credit_id && !entry.reversal) || !opts.canReview()) return;
       selected = { history,credit };prepared = null;queued = false;dirty = false;generation++;requestKey = crypto.randomUUID();
-      heading.textContent = `Correct credit ${credit.credit_ref} — ${history.invoice_ref}`;mode.value = 'reverse';
+      heading.textContent = `Correct the credit of ${exactAmountText(credit.amount,history.currency)} — ${history.invoice_ref}`;mode.value = 'reverse';
       amount.value = credit.amount;issued.value = credit.issued_on;replacementReason.value = credit.reason;reason.value = '';
       const now = new Date();reversed.value = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
       previewHost.replaceChildren();review.hidden = true;runs.hidden = true;status.textContent = 'Reverse this credit or replace it. Keep the original entry and preview the exact balance change.';

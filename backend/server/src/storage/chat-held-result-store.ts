@@ -114,6 +114,9 @@ export interface HeldResultTurnStore {
    *  their runs on, and the calls one of them held as a run again (`refold`). Called inside the
    *  fold's transaction. */
   fold(turn_ids: readonly string[], into_turn_id: string): void;
+  /** 2026-12-25 — did the calls this continuation's turn carries, its own and those folded into it,
+   *  come from more than one request (`rootTurnOf`)? Then nothing it does belongs to one of them alone. */
+  severalRequests?(turn_id: string): boolean;
   /** The model answered this continuation's turn (`ChatTurnAck.answered`): the runs it carried on,
    *  its own and those folded into it, have been told. */
   answered(turn_id: string): void;
@@ -175,6 +178,9 @@ export const createHeldResultTurnStore = (
   // by their own records, which go with it.
   const folded = db.prepare('UPDATE chat_held_result_turns SET into_turn_id = ? WHERE turn_id = ? OR into_turn_id = ?');
   const originOf = db.prepare('SELECT origin_turn_id FROM chat_held_result_turns WHERE turn_id = ?');
+  // A call whose turn is not known is a request of its own.
+  const requestsOf = db.prepare(`SELECT COUNT(DISTINCT COALESCE(origin_turn_id, 'run:' || run_id)) AS requests
+    FROM chat_held_result_turns WHERE COALESCE(into_turn_id, turn_id) = ?`);
   const answer = db.prepare(`UPDATE chat_held_result_turns SET answered_at = ?
     WHERE (turn_id = ? OR into_turn_id = ?) AND answered_at IS NULL`);
   const answeredRuns = db.prepare(`SELECT run_id FROM chat_held_result_turns
@@ -221,6 +227,7 @@ export const createHeldResultTurnStore = (
     fold(turn_ids, into_turn_id) {
       for (const turn_id of turn_ids) folded.run(into_turn_id, turn_id, turn_id);
     },
+    severalRequests: (turn_id) => (requestsOf.get(turn_id) as { requests: number }).requests > 1,
     answered(turn_id) {
       answer.run(now(), turn_id, turn_id);
     },

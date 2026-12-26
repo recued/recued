@@ -157,7 +157,7 @@ export const createFileLifecycleFixture = async (broadcast: ChatBroadcastEmitter
       },
     } } : {}),
   });
-  const handlers = makeFileReadRpcHandlers({ getFileReadDeps: readDeps, downloadLinks,
+  const handlers = makeFileReadRpcHandlers({ getFileReadDeps: readDeps, downloadLinks, versionArrived: requests.hasArrived,
     conversions: { readers: () => conversionControl.readers.map(converter => ({ converter, fingerprint: 'fixture-reader-v1' })),
       ocrReader: () => conversionControl.ocrPdf && 'fixture-ocr',
       runStatus: async () => conversionControl.state,
@@ -252,7 +252,7 @@ export const createFileLifecycleFixture = async (broadcast: ChatBroadcastEmitter
         if (input.action === 'create') {
           const { share_url_once } = requests.mint(input.record_id, input.revision, {
             actor: 'paired-test', baseUrl: 'https://uploads.example.test', pepper: Buffer.alloc(32, 5),
-          });
+          }, input.sender_name);
           return { view: requests.get(input.record_id), share_url_once };
         }
         if (input.action === 'accept') await requests.accept(input);

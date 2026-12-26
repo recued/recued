@@ -24,6 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import { calendarDayMs, isSvgPaintOrder, type BrowserControlEvidence } from '@recued/contracts';
+import { clippedRecords, confirmationPrompt, pageMessage, pageRange, rowSubtitle } from './browser-outline-details.js';
 import { browserControlScope } from './browser-control-scope.js';
 import { browserDataEntries, browserListName, browserListOwnership, declaredHeadingName, displayedChildrenOf, headingLevelOf,
   isAriaHeading, isBrowserList, isBrowserListItem, listPositionsOf, renderedTextOf, type BrowserEntrySnapshot } from './browser-data-entries.js';
@@ -282,6 +283,18 @@ const calendarStepFormats = new Map([
   ['datetime-local', /^\d{4,8}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/],
 ]);
 const BOUNDED_INPUTS = new Set(['range', 'number', 'date', 'datetime-local', 'time', 'month', 'week']);
+
+// A quoted digit can match part of a masked URL. Only a native number with
+// small, explicit bounds gives us enough evidence to show the literal here.
+type BoundedNumber = { quoted: string; display: string };
+const smallInteger = (value: unknown): value is string => typeof value === 'string' && /^(0|[1-9][0-9]?)$/.test(value);
+const boundedNumberLabel = (attrs: OutlineElement['attrs'], flags: string, limits: string): BoundedNumber | undefined => {
+  const { value, min, max, step } = attrs;
+  if (attrs.role !== undefined || attrs.autocomplete !== undefined || (step !== undefined && step !== '1')
+    || !smallInteger(value) || !smallInteger(min) || !smallInteger(max)
+    || Number(min) >= Number(max) || Number(value) < Number(min) || Number(value) > Number(max)) return undefined;
+  return { quoted: JSON.stringify(value) + flags, display: `${value}${flags} (${limits.trim()})` };
+};
 const BASIC_SHAPE_KIND = /^(?:circle|ellipse|inset|polygon|rect|xywh|path|shape)$/;
 const BIDI_LABELS = new Map([
   ['embed', 'bidirectional embedding'],
@@ -410,6 +423,7 @@ type Piece =
       keepLabelWhitespace?: true;
       /** Display annotations do not consume the page-content clipping budget. */
       typeLabel?: string; limits?: string;
+      boundedNumber?: BoundedNumber;
       suggestions?: { choices: string[]; partial: boolean } };
 
 /** Each gap as the space it held ("b. 1894", "1881 – 1953"), but none at a line's edge, after an
@@ -611,6 +625,10 @@ export interface OutlineControl {
 }
 
 export interface PageOutline {
+  record_block?: ReturnType<typeof clippedRecords>;
+  page_range?: ReturnType<typeof pageRange>;
+  confirmation?: ReturnType<typeof confirmationPrompt>;
+  page_message?: ReturnType<typeof pageMessage>;
   entries?: BrowserEntrySnapshot;
   /** The outline: one line per block, cut lines ending `…(bN)`. */
   text: string;
@@ -935,6 +953,7 @@ export const outlinePage = (html: string,
     return Object.keys(cards).length > 0 ? cards : undefined;
   };
   const controlScope = browserControlScope(root);
+  let severalRecordBlocks = false;
   const disclosureGroupKeys = new Map<string, Set<string>>();
   const openDisclosures = new Map<string, string | null>();
   const declaredDisclosureGroup = (node: OutlineElement) => {
@@ -1709,6 +1728,7 @@ export const outlinePage = (html: string,
     // The cleaned textarea contains the exact current value.
     const textareaValue = tag === 'textarea' ? element.children.map(child => child.kind === 'text' ? child.text : '').join('') : undefined;
     let label: string;
+    let boundedNumber: BoundedNumber | undefined;
     const literal = (key: string): string | undefined => typeof element.attrs[key] === 'string' ? element.attrs[key]
       : element.attrs[key] === true ? '' : undefined;
     const effectiveEditorMode = attr(element, 'data-recued-editor-mode');
@@ -1762,6 +1782,7 @@ export const outlinePage = (html: string,
       const displayName = named === undefined && kind !== 'button' && name === attr(element, 'id') && /^[A-Za-z][\w-]*$/.test(name) ? '' : name;
       const shown = kind !== 'button' && kind !== 'checkbox' && kind !== 'radio button' && value !== undefined ? `${displayName ? ' = ' : ''}${JSON.stringify(value)}` : '';
       label = `${displayName}${shown}${flags}`.trim();
+      if (shown && inputType === 'number') boundedNumber = boundedNumberLabel(element.attrs, flags, limits);
     } else if (tag === 'select') {
       const chosen: string[] = [];
       const listed: string[] = [];
@@ -2332,6 +2353,7 @@ export const outlinePage = (html: string,
     const message = [plain, validation ? `Browser validation for ${names[0] ?? kind}: ${validation}` : '',
       error ? `Error for ${names[0] ?? kind}: ${error}` : ''].filter(Boolean).join(' ');
     pieces.push({ text: shortImageLabel ?? label, ref, typeLabel, ...(limits ? { limits } : {}), ...(suggestions ? { suggestions } : {}),
+      ...(boundedNumber ? { boundedNumber } : {}),
       ...(nativeLink || role === 'link' ? { link: true as const } : {}),
       ...(textareaValue && words(label) !== label ? { keepLabelWhitespace: true as const } : {}),
       ...(help ? { help } : {}),
@@ -2798,7 +2820,11 @@ export const outlinePage = (html: string,
         const content = piece.struck ? text.replace(/\S(?:[\s\S]*\S)?/u, '~~$&~~') : text;
         return { text: (piece.annotation ?? '') + content, ref: false };
       }
-      const name = labelText(piece, text + (piece.limits ?? ''));
+      // Clip the original label first. Swap only a complete value and its flags,
+      // spending the two quote characters on parentheses around the limits.
+      const number = piece.boundedNumber;
+      const name = labelText(piece, number && piece.text.endsWith(number.quoted) && text.endsWith(number.quoted)
+        ? text.slice(0, -number.quoted.length) + number.display : text + (piece.limits ?? ''));
       const label = piece.typeLabel ? `${piece.typeLabel}${name ? `: ${name}` : ''}` : name;
       const heading = headingLineOf(piece);
       const suffix = (piece.interactionNote ?? '') + (piece.help ? ` [help: ${piece.help}]` : '');
@@ -3533,7 +3559,22 @@ export const outlinePage = (html: string,
         // Short result tables can keep their column values together within a bounded row.
         const compact = compactTableRows.has(element) && pieces.every(piece => piece.ref === undefined && piece.whole === undefined)
           && compactRenderedText(pieces.map(piece => piece.text).join('')).length <= PAGE_OUTLINE_COMPACT_TABLE_ROW_CHARS;
+        const index = out.lines.length;
         line(tag === 'tr' ? '| ' : '', pieces, false, undefined, 0, compact ? PAGE_OUTLINE_COMPACT_TABLE_ROW_CHARS : undefined);
+        const rowLine = out.lines[index], shown = rendered[index];
+        if (rowLine && shown && !options.region && !frameDepth && options.lineChars === undefined) {
+          if (rowLine.block && !severalRecordBlocks && shown.endsWith('…(' + rowLine.block + ')')) {
+            const found = clippedRecords(cells, controlScope, rowLine.block, rowLine.text, shown, options.url);
+            if (found && out.record_block) { severalRecordBlocks = true; delete out.record_block; }
+            else if (found) out.record_block = found;
+          }
+          // Only the displayed row changes. Retain literal data, offsets, control names and block text.
+          const subtitle = !rowLine.block && !rowLine.references && rowSubtitle(element);
+          if (subtitle) {
+            const prefix = '| ' + subtitle.fused + ' | ';
+            if (shown.startsWith(prefix)) rendered[index] = '| ' + subtitle.label + ' | ' + shown.slice(prefix.length);
+          }
+        }
         return;
       }
       if (row !== undefined) noteLine(`[row ${row}]`, '');
@@ -3652,6 +3693,14 @@ export const outlinePage = (html: string,
         }
       }
     }
+  }
+  const interval = !options.region && pageRange(controlScope);
+  if (interval) out.page_range = interval;
+  if (!options.region) {
+    const confirmation = confirmationPrompt(controlScope);
+    const message = !confirmation && pageMessage(controlScope);
+    if (confirmation) out.confirmation = confirmation;
+    if (message) out.page_message = message;
   }
   out.shown = rendered;
   out.text = rendered.join('\n');

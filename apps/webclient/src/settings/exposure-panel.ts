@@ -78,6 +78,7 @@ import {
 
 import {
   EXPOSURE_ERROR_COPY,
+  EXPOSURE_PRESET_COPY,
   buildExposurePageModel,
   buildPathResolutionDispatch,
   buildPresetDispatch,
@@ -245,7 +246,7 @@ export const exposureLanNote = (posture: ExposureLanPosture): string => {
     return `Port ${posture.lanPort} is only reachable from your own network.`;
   }
   if (posture.reachedFromOutside === true) {
-    return `⛔ Port ${posture.lanPort} was reached from the internet at ${where}, `
+    return `Port ${posture.lanPort} was reached from the internet at ${where}, `
       + 'and it is not encrypted. Block it in your firewall, or bind it to your '
       + 'local address only.';
   }
@@ -258,11 +259,19 @@ export const exposureLanNote = (posture: ExposureLanPosture): string => {
     + 'reachable from the internet, and this port is not encrypted.';
 };
 
+/** How serious that is, for the note's colour. The worst of the three is said in words on the page's red, without a sign. */
+export const exposureLanTone = (posture: ExposureLanPosture): 'calm' | 'warning' | 'danger' =>
+  !posture.publiclyRoutable ? 'calm' : posture.reachedFromOutside === true ? 'danger' : 'warning';
+
 export interface MountExposurePanelOptions {
   host: HTMLElement;
   document?: Document;
   /** Cold-load read (DD#1). Fired on mount + load-error retry. */
   runGet: ExposureGetCaller;
+  /** Keep Connect a device in sync after the same version check as the grid. */
+  onWebclientAccess?: (enabled: boolean) => void;
+  /** D-426 § 6 — the path links depend on Exposure and the public listener. */
+  onExposureChange?: () => void;
   runApplyPreset: ExposureApplyPresetCaller;
   runSetPathResolution: ExposureSetPathResolutionCaller;
   runSetPublicMcpAck: ExposureSetPublicMcpAckCaller;
@@ -358,21 +367,25 @@ let exposurePanelIdSequence = 0;
 /** R26.2 Delta 2 — apex picker copy. */
 const APEX_COPY: Record<
   RootApexMode,
-  { label: string; subtitle: string }
+  { label: string; subtitle: string; destination: string }
 > = {
   redirect: {
+    destination: 'app.recued.com',
     label: 'Redirect to app.recued.com',
-    subtitle: 'The normal choice. Safe to share, and always the newest Recued.',
+    subtitle: 'Send visitors to the hosted Recued app.',
   },
   serve_reception: {
+    destination: 'Reception',
     label: 'Serve Reception',
-    subtitle: 'Visitors land on your Reception page. /reception has to be open.',
+    subtitle: 'Show your public Reception page.',
   },
   serve_webclient: {
+    destination: 'Web app',
     label: 'Serve the webclient',
-    subtitle: "This server serves its own copy of Recued. /webclient has to be open.",
+    subtitle: 'Show the copy of Recued hosted on this server.',
   },
   not_found: {
+    destination: 'Closed (404)',
     label: 'Closed (404)',
     subtitle: 'Show a plain “not found” page.',
   },
@@ -380,12 +393,10 @@ const APEX_COPY: Record<
 
 const PANEL_COPY = {
   heading: 'Exposure & serving',
-  intro:
-    'Choose who can reach this server. The presets set everything at once. The list below lets you set each part on its own. The /mcp row lets AI apps in. The /reception row lets visitors in.',
   loading: 'Loading exposure state…',
   load_error:
     "Recued could not load these settings. Check your server is connected, then try again.",
-  preset_legend: 'Preset',
+  preset_legend: 'Presets',
   grid_legend: 'What each part allows',
   grid_col_path: 'Path',
   grid_col_lan: 'LAN',
@@ -406,18 +417,11 @@ const PANEL_COPY = {
   connect_modal_close: 'Close',
   public_mcp_enable: 'Let AI apps in from outside…',
   public_mcp_revoke: 'Shut AI apps out again',
-  any_public_note:
-    'Something is open, so your server can be reached from the internet. Have a look at the reachability check.',
   apex_legend: 'Root URL ( / )',
-  apex_help:
-    'What someone sees if they just type your address. This takes effect at once.',
-  apex_reception_hint: 'Open /reception in the list above first.',
+  apex_help: 'What visitors see at your server address. Changes take effect immediately.',
+  apex_reception_hint: 'Requires public access to /reception.',
   apex_webclient_hint:
-    'Open /webclient in the list above first, and make sure this server has a copy of Recued to serve.',
-  apex_reception_warning:
-    'You have chosen Reception, but /reception is not open. People will see “not found” until you open it above.',
-  apex_webclient_warning:
-    'You have chosen Recued, but /webclient is not open. People will see “not found” until you open it above.',
+    'Requires public access to /webclient and a copy of Recued on this server.',
 } as const;
 
 // ════════════════════════════════════════════════════════════════
@@ -450,7 +454,7 @@ export const mountExposurePanel = (
   let apexMode: RootApexMode | null = null;
   let busy = false;
   let loadError: string | null = null;
-  let actionError: string | null = null;
+  let actionError: { message: string; target?: ControlKey } | null = null;
   let activeRead: Promise<void> | null = null;
   let readLoading = false;
   let readGeneration = 0;
@@ -474,7 +478,8 @@ export const mountExposurePanel = (
   // submit) so a driver can await the round-trip (the click handler itself
   // is sync).
   let pendingWork: Promise<void> | null = null;
-  type ControlKey = `cell:${PathRole}.${'lan' | 'public'}` | `preset:${ExposurePreset}`
+  type ReviewTarget = 'webclient' | 'reception' | 'root-url' | 'presets';
+  type ControlKey = `review:${ReviewTarget}` | `cell:${PathRole}.${'lan' | 'public'}` | `preset:${ExposurePreset}`
     | `apex:${RootApexMode}` | `button:${string}` | 'lan';
   const controlTargets = new Map<ControlKey, HTMLElement>();
   const controlFallbacks = new Map<ControlKey, HTMLElement>();
@@ -491,6 +496,7 @@ export const mountExposurePanel = (
   };
 
   const renderWriteStatus = (key: ControlKey, into: HTMLElement): void => {
+    if (actionError?.target === key) renderActionError(into, actionError.message);
     if (!busy || directTarget !== key) return;
     const status = doc.createElement('span');
     status.className = 'exposure-write-status';
@@ -582,6 +588,7 @@ export const mountExposurePanel = (
     const note = doc.createElement('p');
     note.className = 'exposure-lan-note';
     note.textContent = exposureLanNote({ ...lanPosture, reachedFromOutside: reached });
+    note.setAttribute('data-tone', exposureLanTone({ ...lanPosture, reachedFromOutside: reached }));
     section.appendChild(note);
     // ⚠ OFFERED ONLY WHERE IT COULD TELL THE READER SOMETHING NEW. With the
     // listener on no public address there is nothing outside could reach, so a
@@ -616,7 +623,11 @@ export const mountExposurePanel = (
 
   const render = (): void => {
     if (disposed) return;
-    const controlOwner = [...controlTargets].find(([, node]) => node === doc.activeElement)?.[0];
+    const content = wrapper.closest?.<HTMLElement>('[data-recued-webclient-content]');
+    const scrollTop = content?.scrollTop;
+    const owner = [...controlTargets].find(([, node]) => node === doc.activeElement);
+    const oldRow = owner?.[1].closest?.('tr');
+    const rowTop = oldRow?.getBoundingClientRect().top;
     controlTargets.clear();
     controlFallbacks.clear();
     const keepReadFocus = readFocusTarget !== null && doc.activeElement === readFocusTarget;
@@ -645,14 +656,22 @@ export const mountExposurePanel = (
       wrapper.appendChild(loading);
       readFocusTarget = loading;
     } else {
-      renderHeader(model);
-      if (actionError !== null) renderActionError();
-      renderPresets(model);
-      renderGrid(model);
-      renderPublicMcpCard(model);
-      renderApexPicker(model);
+      const publicPaths = new Set(model.path_rows.filter(row => row.resolution.public).map(row => row.path));
+      renderHeader(model, publicPaths);
+      if (actionError && !actionError.target) renderActionError(wrapper, actionError.message);
+      const workspace = doc.createElement('div');
+      workspace.className = 'exposure-workspace';
+      const paths = doc.createElement('div');
+      const serving = doc.createElement('div');
+      paths.appendChild(renderGrid(model));
+      paths.appendChild(renderPublicMcpCard(model));
       lanPostureHost = doc.createElement('div');
-      wrapper.appendChild(lanPostureHost);
+      paths.appendChild(lanPostureHost);
+      serving.appendChild(renderApexPicker(publicPaths));
+      serving.appendChild(renderPresets(model));
+      workspace.appendChild(paths);
+      workspace.appendChild(serving);
+      wrapper.appendChild(workspace);
       renderLanPosture();
       // Modals render last so they overlay (CSS positions them fixed).
       if (publicMcpModal.kind !== 'idle') renderPublicMcpModal();
@@ -660,7 +679,21 @@ export const mountExposurePanel = (
       if (connectExampleOpen) renderConnectExampleModal(connectFocusIndex, connectScrollTop, connectScrollLeft);
     }
     const modalOpen = publicMcpModal.kind !== 'idle' || wsLockoutModal.kind !== 'idle' || connectExampleOpen;
-    if (controlOwner !== undefined && !modalOpen) restoreControlFocus(controlOwner);
+    // The browser can clamp the scroll position while the panel is empty.
+    // Anchor the active row across progress and changes to the warning above
+    // it. Leave other reading positions alone, including a switch of tabs.
+    if (content && scrollTop) content.scrollTop = scrollTop;
+    if (owner && !modalOpen) {
+      restoreControlFocus(owner[0]);
+      const row = doc.activeElement?.closest?.('tr');
+      if (content && row && rowTop !== undefined) {
+        content.scrollTop += row.getBoundingClientRect().top - rowTop;
+        const bounds = content.getBoundingClientRect();
+        if (rowTop >= bounds.top && rowTop < bounds.bottom) {
+          row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+    }
     if (keepReadFocus && !modalOpen && readFocusTarget && (readFocusTarget.getClientRects?.().length ?? 1) > 0) {
       readFocusTarget.focus?.();
     }
@@ -683,7 +716,10 @@ export const mountExposurePanel = (
   const applyNewState = (next: ExposureState): void => {
     if (disposed) return;
     if (state !== null && next.last_changed_at < state.last_changed_at) return;
+    const changed = state !== null && next.last_changed_at !== state.last_changed_at;
     state = next;
+    opts.onWebclientAccess?.(next.resolution.webclient.public);
+    if (changed) opts.onExposureChange?.();
     loadError = null;
     readLoading = false;
     render();
@@ -766,7 +802,7 @@ export const mountExposurePanel = (
       applyNewState(resp.state);
     } catch (err) {
       if (disposed) return;
-      actionError = errorCopyOf(err);
+      actionError = { target, message: errorCopyOf(err) };
     } finally {
       if (!disposed) setBusy(false);
       directTarget = null;
@@ -923,7 +959,7 @@ export const mountExposurePanel = (
         // The server rejects an inconsistent pick (e.g.
         // apex_reception_not_public) — surface its remediation copy inline +
         // re-render so the radio snaps back to the persisted mode.
-        actionError = errorCopyOf(err);
+        actionError = { target: `apex:${mode}`, message: errorCopyOf(err) };
       } finally {
         if (!disposed) setBusy(false);
         directTarget = null;
@@ -981,7 +1017,7 @@ export const mountExposurePanel = (
         // inline. A blind retry of a non-idempotent write isn't safe here.
         pendingPathAfterAck = null;
         publicMcpModal = closePublicMcpModal();
-        actionError = errorCopyOf(err);
+        actionError = { message: errorCopyOf(err) };
       }
       if (publicMcpModal.kind === 'idle') renderClosedModalAndRestore();
       else render();
@@ -1011,7 +1047,7 @@ export const mountExposurePanel = (
         wsLockoutModal = failWsLockoutModal(wsLockoutModal, code);
       } else {
         wsLockoutModal = closeWsLockoutModal();
-        actionError = errorCopyOf(err);
+        actionError = { message: errorCopyOf(err) };
       }
       if (wsLockoutModal.kind === 'idle') renderClosedModalAndRestore();
       else render();
@@ -1071,40 +1107,88 @@ export const mountExposurePanel = (
     readFocusTarget = retry;
   }
 
-  function renderHeader(model: ExposurePageModel): void {
+  // Focus a read-only destination. The next Tab reaches the normal controls
+  // and disabled switches stay disabled, including during a write.
+  function reviewButton(target: ReviewTarget, title: string, value?: string): HTMLButtonElement {
+    const button = doc.createElement('button');
+    button.setAttribute('type', 'button');
+    button.setAttribute('data-recued-exposure-review', target);
+    const name = doc.createElement('span');
+    name.textContent = title;
+    button.appendChild(name);
+    if (value !== undefined) {
+      const status = doc.createElement('strong');
+      status.textContent = value;
+      button.appendChild(status);
+    }
+    button.addEventListener('click', () => {
+      const destination = controlTargets.get(`review:${target}`);
+      destination?.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+      destination?.focus?.({ preventScroll: true });
+    });
+    controlTargets.set(`button:${title}`, button);
+    return button;
+  }
+
+  function renderHeader(model: ExposurePageModel, publicPaths: ReadonlySet<PathRole>): void {
+    const header = doc.createElement('div');
+    header.className = 'exposure-overview';
+    const line = doc.createElement('div');
+    line.className = 'exposure-heading';
     const heading = doc.createElement('h3');
     heading.className = 'exposure-title';
     heading.textContent = PANEL_COPY.heading;
     heading.setAttribute('tabindex', '-1');
-    wrapper.appendChild(heading);
+    line.appendChild(heading);
     readFocusTarget = heading;
 
-    const intro = doc.createElement('p');
-    intro.className = 'exposure-help';
-    intro.textContent = PANEL_COPY.intro;
-    wrapper.appendChild(intro);
+    const counts = doc.createElement('p');
+    counts.className = 'exposure-help';
+    const local = model.path_rows.filter(row => row.resolution.lan).length;
+    counts.textContent = `${local} ${local === 1 ? 'path' : 'paths'} on LAN · ${publicPaths.size} public`;
+    line.appendChild(counts);
+    header.appendChild(line);
 
-    if (model.any_public) {
-      const note = doc.createElement('p');
-      note.className = 'exposure-public-note';
-      note.setAttribute('role', 'note');
-      note.textContent = PANEL_COPY.any_public_note;
-      wrapper.appendChild(note);
+    const links = doc.createElement('div');
+    links.className = 'exposure-links';
+    const app = model.path_rows.find(row => row.path === 'webclient')!.resolution;
+    const appAccess = app.public ? (app.lan ? 'LAN & public' : 'Public only') : (app.lan ? 'LAN only' : 'Off');
+    links.appendChild(reviewButton('webclient', 'Web app', appAccess));
+    links.appendChild(reviewButton('root-url', 'Root URL', apexMode ? APEX_COPY[apexMode].destination : 'Unknown'));
+    const preset = model.derived_preset_label;
+    links.appendChild(reviewButton('presets', 'Presets', preset === 'custom' ? PANEL_COPY.custom_badge : EXPOSURE_PRESET_COPY[preset].label));
+    header.appendChild(links);
+
+    // Resolve drift from the same path snapshot that gates the root choices.
+    const route = apexMode === 'serve_reception' ? 'reception' : apexMode === 'serve_webclient' ? 'webclient' : null;
+    if (route && !publicPaths.has(route)) {
+      const warning = doc.createElement('div');
+      warning.className = 'exposure-apex-warning';
+      warning.setAttribute(EXPOSURE_APEX_WARNING_ATTR, '');
+      const message = doc.createElement('span');
+      message.setAttribute('role', 'alert');
+      message.textContent = `The root URL returns “Not found” because /${route} is not public.`;
+      warning.appendChild(message);
+      warning.appendChild(reviewButton(route, `Review /${route}`));
+      header.appendChild(warning);
     }
+    wrapper.appendChild(header);
   }
 
-  function renderActionError(): void {
-    const box = doc.createElement('p');
+  function renderActionError(host: HTMLElement, message: string): void {
+    const box = doc.createElement('span');
     box.className = 'exposure-action-error';
     box.setAttribute(EXPOSURE_ACTION_ERROR_ATTR, '');
     box.setAttribute('role', 'alert');
-    box.textContent = actionError ?? '';
-    wrapper.appendChild(box);
+    box.textContent = message;
+    host.appendChild(box);
   }
 
-  function renderPresets(model: ExposurePageModel): void {
+  function renderPresets(model: ExposurePageModel): HTMLElement {
     const fieldset = doc.createElement('fieldset');
     fieldset.className = 'exposure-presets';
+    fieldset.setAttribute('tabindex', '-1');
+    controlTargets.set('review:presets', fieldset);
     const legend = doc.createElement('legend');
     legend.className = 'exposure-legend';
     const legendText = doc.createElement('span');
@@ -1118,6 +1202,11 @@ export const mountExposurePanel = (
       legend.appendChild(badge);
     }
     fieldset.appendChild(legend);
+
+    const help = doc.createElement('p');
+    help.className = 'exposure-help';
+    help.textContent = 'Choosing a preset replaces all individual path settings.';
+    fieldset.appendChild(help);
 
     for (const row of model.preset_rows) {
       const label = doc.createElement('label');
@@ -1162,10 +1251,10 @@ export const mountExposurePanel = (
       label.appendChild(body);
       fieldset.appendChild(label);
     }
-    wrapper.appendChild(fieldset);
+    return fieldset;
   }
 
-  function renderGrid(model: ExposurePageModel): void {
+  function renderGrid(model: ExposurePageModel): HTMLElement {
     const section = doc.createElement('div');
     section.className = 'exposure-grid';
     const legend = doc.createElement('p');
@@ -1173,6 +1262,11 @@ export const mountExposurePanel = (
     legend.setAttribute('id', `${modalIdBase}-paths`);
     legend.textContent = PANEL_COPY.grid_legend;
     section.appendChild(legend);
+
+    const help = doc.createElement('p');
+    help.className = 'exposure-help';
+    help.textContent = 'LAN is your local network. Public allows internet access. Each switch takes effect immediately.';
+    section.appendChild(help);
 
     const guidanceId = model.path_rows.some(row => row.requires_ddns_for_public && !row.resolution.public)
       ? `${modalIdBase}-public-address` : undefined;
@@ -1217,6 +1311,17 @@ export const mountExposurePanel = (
       const pathSub = doc.createElement('span');
       pathSub.className = 'exposure-grid-path-subtitle';
       pathSub.textContent = row.subtitle;
+      if (row.path === 'webclient' || row.path === 'reception') {
+        // A linked row can be far below the shared address guidance.
+        if (row.requires_ddns_for_public && !row.resolution.public) {
+          const name = row.path === 'webclient' ? 'Web app' : 'Public pages';
+          pathSub.textContent = `${name}. For public access, add an address in Hostnames.`;
+        }
+        pathCell.setAttribute('tabindex', '-1');
+        pathCell.setAttribute('role', 'cell');
+        pathCell.setAttribute('aria-label', `${row.label} — ${pathSub.textContent}`);
+        controlTargets.set(`review:${row.path}`, pathCell);
+      }
       pathCell.appendChild(pathName);
       pathCell.appendChild(pathSub);
       tr.appendChild(pathCell);
@@ -1243,7 +1348,7 @@ export const mountExposurePanel = (
     }
     table.appendChild(tbody);
     section.appendChild(table);
-    wrapper.appendChild(section);
+    return section;
   }
 
   function renderCell(
@@ -1275,12 +1380,16 @@ export const mountExposurePanel = (
     return td;
   }
 
-  function renderPublicMcpCard(model: ExposurePageModel): void {
+  function renderPublicMcpCard(model: ExposurePageModel): HTMLElement {
     const active = isPublicMcpAcknowledgementActive(
       model.public_mcp_acknowledgement,
     );
     const card = doc.createElement('div');
     card.className = 'exposure-public-mcp-card';
+    const title = doc.createElement('h4');
+    title.className = 'exposure-legend';
+    title.textContent = 'AI apps (MCP)';
+    card.appendChild(title);
     if (active) card.setAttribute('data-acknowledged', 'true');
 
     const text = doc.createElement('p');
@@ -1302,7 +1411,7 @@ export const mountExposurePanel = (
     // behind the acknowledgement would imply MCP requires public exposure.
     connectionExampleHost = card;
     refreshConnectionExample();
-    wrapper.appendChild(card);
+    return card;
   }
 
   function refreshConnectionExample(): void {
@@ -1391,21 +1500,20 @@ export const mountExposurePanel = (
     if (initialControl !== null) initialControl.scrollLeft = scrollLeft;
   }
 
-  function renderApexPicker(model: ExposurePageModel): void {
-    const receptionPublic =
-      model.path_rows.find((r) => r.path === 'reception')?.resolution.public ===
-      true;
+  function renderApexPicker(publicPaths: ReadonlySet<PathRole>): HTMLElement {
+    const receptionPublic = publicPaths.has('reception');
     // R26.2 Delta 3 — serve_webclient is gated on /webclient public, parallel
     // to serve_reception. (The bundle-present half can't be known client-side;
     // the server re-checks + rejects with apex_webclient_unavailable, surfaced
     // via the error copy.)
-    const webclientPublic =
-      model.path_rows.find((r) => r.path === 'webclient')?.resolution.public ===
-      true;
+    const webclientPublic = publicPaths.has('webclient');
     const interactive = opts.runSetApex !== undefined;
 
     const fieldset = doc.createElement('fieldset');
     fieldset.className = 'exposure-apex';
+    fieldset.setAttribute('tabindex', '-1');
+    fieldset.setAttribute('role', 'group');
+    controlTargets.set('review:root-url', fieldset);
     const legend = doc.createElement('legend');
     legend.className = 'exposure-legend';
     legend.textContent = PANEL_COPY.apex_legend;
@@ -1467,29 +1575,7 @@ export const mountExposurePanel = (
       fieldset.appendChild(label);
     }
 
-    // Drift warning — the persisted apex is serve_reception but /reception
-    // was turned off in the grid since (the root handler now 404s).
-    if (apexMode === 'serve_reception' && !receptionPublic) {
-      const warn = doc.createElement('p');
-      warn.className = 'exposure-apex-warning';
-      warn.setAttribute(EXPOSURE_APEX_WARNING_ATTR, '');
-      warn.setAttribute('role', 'alert');
-      warn.textContent = PANEL_COPY.apex_reception_warning;
-      fieldset.appendChild(warn);
-    }
-    // R26.2 Delta 3 — same drift warning for serve_webclient: the persisted
-    // apex is serve_webclient but /webclient was turned off in the grid since
-    // (the root handler now 404s).
-    if (apexMode === 'serve_webclient' && !webclientPublic) {
-      const warn = doc.createElement('p');
-      warn.className = 'exposure-apex-warning';
-      warn.setAttribute(EXPOSURE_APEX_WARNING_ATTR, '');
-      warn.setAttribute('role', 'alert');
-      warn.textContent = PANEL_COPY.apex_webclient_warning;
-      fieldset.appendChild(warn);
-    }
-
-    wrapper.appendChild(fieldset);
+    return fieldset;
   }
 
   // ── Modal rendering ──────────────────────────────────────────────
@@ -1859,7 +1945,7 @@ export const mountExposurePanel = (
       apexMode,
       busy,
       loadError,
-      actionError,
+      actionError: actionError?.message ?? null,
       publicMcpModal,
       wsLockoutModal,
       model: currentModel(),
@@ -1948,17 +2034,10 @@ export const EXPOSURE_PANEL_STYLES = `
   font-size: 14px;
   font-weight: 600;
 }
-[${EXPOSURE_PANEL_ATTR}] .exposure-help,
-[${EXPOSURE_PANEL_ATTR}] .exposure-public-note {
+[${EXPOSURE_PANEL_ATTR}] .exposure-help {
   margin: 0;
   line-height: 1.45;
   color: var(--fg-muted);
-}
-[${EXPOSURE_PANEL_ATTR}] .exposure-public-note {
-  padding: 8px 10px;
-  background: var(--surface-sunk);
-  border-radius: var(--wc-radius, 6px);
-  color: var(--fg);
 }
 [${EXPOSURE_PANEL_ATTR}] .exposure-loading {
   margin: 0;

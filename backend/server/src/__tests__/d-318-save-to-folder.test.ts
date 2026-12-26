@@ -12,21 +12,25 @@
 import Database from 'better-sqlite3';
 import { Buffer } from 'node:buffer';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
+import { RpcError, classifyAutomationFailure, recipeCodeForRpcRefusal } from '@recued/contracts';
 import { createKernelAdapter } from '@recued/ingredients';
 
 import { createInstanceStore } from '../collections/instance-store.js';
 import { handleFileFolders, handleFileSaveToFolder, type FileFolderDeps } from '../collections/file/dispatcher.js';
 import { fsAdapterFactory } from '../collections/file/adapters/fs/index.js';
+import { foldersOfStoredFiles, watchedFileRecordId } from '../collections/file/watched-folder-collection.js';
+import { createCollectionTable } from '../collections/table.js';
 import type { FileAdapterInstance, FileMutationCapable } from '../collections/file/adapter-registry.js';
 import {
   folderRefusal,
+  foldersInside,
+  listedFolders,
   numberedName,
   resolveFolder,
   safeFileName,
-  subfoldersOf,
   type FileFolderView,
 } from '../collections/file/folder-save.js';
 
@@ -58,8 +62,8 @@ afterEach(async () => {
 });
 
 /** Connected folders on disk: `documents` (from …/Documents), `archive`, and a
- *  read-only `photos`. The paths a folder's stored files carry are, as on a
- *  server, those of the files in it. */
+ *  read-only `photos`. The folders their stored files lie in are, as on a
+ *  server, those of the files in them. */
 const harness = async (
   setup: (dirs: { documents: string; archive: string; photos: string }) => void = () => {},
 ) => {
@@ -95,9 +99,9 @@ const harness = async (
   const deps: FileFolderDeps & Parameters<typeof handleFileSaveToFolder>[0] = {
     instances,
     getAdapter: (slug) => adapters.get(slug),
-    filePaths: (slug, max) => {
+    foldersOfFiles: (slug, max) => {
       const root = dirs[slug as keyof typeof dirs];
-      return root === undefined ? [] : filesUnder(root).filter((path) => path.includes('/')).slice(0, max);
+      return root === undefined ? [] : [...new Set(filesUnder(root).filter((path) => path.includes('/')).map(posix.dirname))].slice(0, max);
     },
     readFile: async ({ record_id }) => {
       reads.push(record_id);
@@ -117,11 +121,12 @@ const harness = async (
 };
 
 describe('D-318 follow-up 11 — the folders a file can be saved into', () => {
-  it('lists each connected folder, whether it takes a file now, and the folders inside it that hold files', async () => {
+  it('lists each connected folder, whether it takes a file now, and the folders inside it, an empty one too', async () => {
     const h = await harness(({ documents }) => {
       mkdirSync(join(documents, 'Receipts', '2026'), { recursive: true });
       writeFileSync(join(documents, 'Receipts', '2026', 'march.pdf'), 'x');
       writeFileSync(join(documents, 'notes.txt'), 'x');
+      mkdirSync(join(documents, 'Statements'));
     });
     const { folders } = await h.call('file-folders', {}) as { folders: FileFolderView[] };
     expect(folders.map((folder) => [folder.folder, folder.adapter, folder.root_name, folder.writable])).toEqual([
@@ -129,9 +134,24 @@ describe('D-318 follow-up 11 — the folders a file can be saved into', () => {
       ['archive', 'fs', 'Archive', true],
       ['photos', 'fs', 'Photos', false],
     ]);
-    expect(folders[0]!.subfolders).toEqual(['Receipts', 'Receipts/2026']);
-    expect(folders[0]!.inside).toBe('Receipts, Receipts/2026');
+    expect(folders[0]!.subfolders).toEqual(['Receipts', 'Receipts/2026', 'Statements']);
+    expect(folders[0]!.inside).toBe('Receipts, Receipts/2026, Statements');
     expect(folders[1]!.subfolders).toEqual([]);
+  });
+
+  /** A folder of photos hid every other: the paths of 5,000 files were read, not the folders they lie in. */
+  it('reads the folders stored files lie in as folders, so one with many files hides no other', () => {
+    const db = new Database(':memory:');
+    opened.push(async () => { db.close(); });
+    expect(foldersOfStoredFiles(db, 'documents', 5)).toEqual([]);
+    const table = createCollectionTable({ db, platform: 'file', slug: 'documents' });
+    const paths = [...Array.from({ length: 20 }, (_, i) => `Photos/2026/${String(i)}.jpg`), 'Statements/July.pdf', 'top.pdf'];
+    for (const path of paths) {
+      table.upsert({ record_id: watchedFileRecordId('documents', path), received_at: 1, modified_at: 1, source_id: path,
+        hot_fields: { filename: posix.basename(path), path, mime_type: 'application/pdf', size: 1, mtime: 1 }, size_bytes: 1 } as never);
+    }
+    expect(foldersInside(foldersOfStoredFiles(db, 'documents', 5))).toEqual(['Photos', 'Photos/2026', 'Statements']);
+    expect(foldersOfStoredFiles(db, 'documents', 1)).toHaveLength(1);
   });
 });
 
@@ -147,6 +167,29 @@ describe('D-318 follow-up 11 — a file saved into the folder the owner named', 
     });
     expect(readFileSync(join(h.dirs.documents, 'Receipts', 'scan.pdf'))).toEqual(PDF);
     await expect(h.save({ folder: 'RECEIPTS', name: 'lunch.pdf' })).resolves.toMatchObject({ path: 'Receipts/lunch.pdf' });
+  });
+
+  /** Live (2026-12-22): an owner made a folder, asked for a file to go into it, and read that there was no such folder. */
+  it('into an empty folder inside a connected one, by its own name', async () => {
+    const h = await harness(({ documents }) => { mkdirSync(join(documents, 'Statements')); });
+    await expect(h.save({ folder: 'statements' })).resolves.toMatchObject({
+      folder: 'documents', path: 'Statements/scan.pdf', message: 'Saved scan.pdf in documents/Statements.',
+    });
+    expect(filesUnder(h.dirs.documents)).toEqual(['Statements/scan.pdf']);
+  });
+
+  it('into a folder inside a connected one, however many others there are; the list says how many it leaves out', async () => {
+    const h = await harness(({ documents }) => {
+      for (let i = 1; i <= 60; i++) mkdirSync(join(documents, `Client ${String(i).padStart(2, '0')}`, 'Old'), { recursive: true });
+      mkdirSync(join(documents, 'Statements'));
+      writeFileSync(join(documents, 'Statements', 'July.pdf'), 'x');
+    });
+    await expect(h.save({ folder: 'Statements' })).resolves.toMatchObject({ path: 'Statements/scan.pdf' });
+    const { folders } = await h.call('file-folders', {}) as { folders: FileFolderView[] };
+    expect(folders[0]!.subfolders).toHaveLength(50);
+    // 121 folders: the fifty nearest the top, none of them an `Old`.
+    expect(folders[0]!.subfolders.every((dir) => !dir.includes('/'))).toBe(true);
+    expect(folders[0]!.inside).toMatch(/^Client 01, Client 02, .*, Client 50, and 71 more$/u);
   });
 
   it('into a connected folder by its name or its own name on disk, at its top', async () => {
@@ -196,6 +239,18 @@ describe('D-318 follow-up 11 — a file saved into the folder the owner named', 
     await expect(h.save({ folder: 'archive/Receipts' })).resolves.toMatchObject({ folder: 'archive', path: 'Receipts/scan.pdf' });
   });
 
+  it('⛔ an empty folder counts too: last year’s Statements does not get what was meant for the new one', async () => {
+    const h = await harness(({ documents }) => {
+      mkdirSync(join(documents, '2025', 'Statements'), { recursive: true });
+      writeFileSync(join(documents, '2025', 'Statements', 'July.pdf'), 'x');
+      mkdirSync(join(documents, 'Statements'));
+    });
+    await expect(h.save({ folder: 'Statements' })).rejects.toThrow(
+      '"Statements" fits more than one folder: documents/2025/Statements, documents/Statements. Ask the owner which.',
+    );
+    expect(filesUnder(h.dirs.documents)).toEqual(['2025/Statements/July.pdf']);
+  });
+
   it('⛔ a name that fits none saves nothing, and names the folders Recued can save into', async () => {
     const h = await harness();
     await expect(h.save({ folder: 'Receipts' })).rejects.toThrow(
@@ -235,8 +290,101 @@ describe('D-318 follow-up 11 — a file saved into the folder the owner named', 
   it('a file too large is refused before anything is written', async () => {
     const h = await harness();
     await expect(handleFileSaveToFolder({ ...h.deps, maxBytes: 4 }, { file_id: ATTACHMENT, folder: 'documents' }))
-      .rejects.toThrow('FILE_TOO_LARGE');
+      .rejects.toMatchObject({ code: 'file_unavailable', message: expect.stringContaining('more than one save takes, so it was not saved') });
     expect(filesUnder(h.dirs.documents)).toEqual([]);
+  });
+
+  /** D-417 slice 2 — an automation a file starts tells the owner and keeps running: the next file is another. */
+  it('a file gone, damaged or too big to read is refused as that one file; the folder and the store keep their own codes', async () => {
+    const h = await harness();
+    const failing = (error: Error) =>
+      handleFileSaveToFolder({ ...h.deps, readFile: async () => { throw error; } }, { file_id: ATTACHMENT, folder: 'documents' });
+    for (const [code, words] of [
+      ['file_not_found', 'No such file is on this server now'], ['file_blob_missing', 'no longer holds what was in this file'],
+      ['file_blob_hash_mismatch', 'is damaged'], ['file_too_large', 'too big to read here'],
+    ] as const) {
+      await expect(failing(new RpcError(code, 'internal words', 404)))
+        .rejects.toMatchObject({ code: 'file_unavailable', message: expect.stringContaining(words) });
+    }
+    expect(recipeCodeForRpcRefusal('file_unavailable', 404)).toBe('FILE_UNAVAILABLE');
+    expect(classifyAutomationFailure({ code: 'FILE_UNAVAILABLE' })).toMatchObject({ kind: 'failure', stop: 'breaker' });
+    const store = new RpcError('file_storage_missing', 'no store', 500);
+    await expect(failing(store)).rejects.toBe(store);
+    await expect(handleFileSaveToFolder(h.deps, { file_id: ATTACHMENT, folder: 'photos' })).rejects.toMatchObject({ code: 'forbidden' });
+    expect(filesUnder(h.dirs.documents)).toEqual([]);
+  });
+});
+
+describe('D-417 slice 2 — a folder\'s own file, saved', () => {
+  const PATH = 'Receipts/scan.pdf';
+  const inReceipts = watchedFileRecordId('documents', PATH);
+  /** `documents` holds Receipts/scan.pdf, and any id reads as the same scan. */
+  const withScan = async (path = PATH) => {
+    const h = await harness(({ documents }) => {
+      mkdirSync(join(documents, 'Receipts'), { recursive: true });
+      writeFileSync(join(documents, path), PDF);
+    });
+    const deps = { ...h.deps, fileName: () => path.split('/').pop()!,
+      readFile: async ({ record_id }: { record_id: string }) => { h.reads.push(record_id); return { bytes_b64: PDF.toString('base64') }; } };
+    return { ...h, saveFrom: (file_id: string, input: { folder: string; name?: string }, more: Partial<typeof deps> & { settle?: () => Promise<'still' | 'changing'> } = {}) =>
+      handleFileSaveToFolder({ ...deps, ...more }, { file_id, ...input }) };
+  };
+
+  /** Each copy is a new file of that folder, which starts the automation again: one more each round. */
+  it('⛔ is not saved again into the folder it is in, however that folder is named', async () => {
+    const h = await withScan();
+    for (const folder of ['Receipts', 'documents/receipts', 'Documents/Receipts']) {
+      await expect(h.saveFrom(inReceipts, { folder })).resolves.toEqual({
+        ok: true, folder: 'documents', path: PATH, name: 'scan.pdf', renamed: false, bytes_written: 0,
+        message: 'scan.pdf is already in documents/Receipts, so nothing was saved.',
+      });
+    }
+    expect(h.reads).toEqual([]);
+    expect(filesUnder(h.dirs.documents)).toEqual([PATH]);
+  });
+
+  it('is saved into another folder, the top of its own, and beside itself under a name it does not have', async () => {
+    const h = await withScan();
+    await expect(h.saveFrom(inReceipts, { folder: 'archive' })).resolves.toMatchObject({ folder: 'archive', path: 'scan.pdf' });
+    await expect(h.saveFrom(inReceipts, { folder: 'documents' })).resolves.toMatchObject({ folder: 'documents', path: 'scan.pdf' });
+    await expect(h.saveFrom(inReceipts, { folder: 'Receipts', name: 'March.pdf' })).resolves.toMatchObject({ path: 'Receipts/March.pdf' });
+    expect(filesUnder(h.dirs.documents)).toEqual(['Receipts/March.pdf', PATH, 'scan.pdf']);
+  });
+
+  it('is saved into a folder of the same name inside another connected folder', async () => {
+    const h = await harness(({ documents, archive }) => {
+      for (const root of [documents, archive]) mkdirSync(join(root, 'Receipts'), { recursive: true });
+      writeFileSync(join(documents, PATH), PDF);
+    });
+    await expect(handleFileSaveToFolder({ ...h.deps, fileName: () => 'scan.pdf', readFile: async () => ({ bytes_b64: PDF.toString('base64') }) },
+      { file_id: inReceipts, folder: 'archive/Receipts' })).resolves.toMatchObject({ folder: 'archive', path: PATH, bytes_written: PDF.length });
+    expect(filesUnder(h.dirs.archive)).toEqual([PATH]);
+  });
+
+  it('⛔ a name given to every file makes one copy, not one a round: that copy starts the automation once more, and it stops', async () => {
+    const h = await withScan();
+    for (const saved of ['Receipts/March.pdf', 'Receipts/March (2).pdf']) {
+      await expect(h.saveFrom(watchedFileRecordId('documents', saved), { folder: 'Receipts', name: 'March.pdf' }))
+        .resolves.toMatchObject({ bytes_written: 0 });
+    }
+    // The same name, its accent stored as two characters, as macOS may hand it back.
+    await expect(h.saveFrom(watchedFileRecordId('documents', 'Receipts/Cafe\u0301.pdf'), { folder: 'Receipts', name: 'Caf\u00e9.pdf' }))
+      .resolves.toMatchObject({ bytes_written: 0 });
+    expect(filesUnder(h.dirs.documents)).toEqual([PATH]);
+  });
+
+  it('⛔ is not read while it is still being written, and is waited for otherwise', async () => {
+    const h = await withScan();
+    await expect(h.saveFrom(inReceipts, { folder: 'archive' }, { settle: async () => 'changing' }))
+      .rejects.toMatchObject({ code: 'file_unavailable', message: expect.stringContaining('still being written after 90 seconds') });
+    expect(h.reads).toEqual([]);
+    expect(filesUnder(h.dirs.archive)).toEqual([]);
+    const order: string[] = [];
+    await h.saveFrom(inReceipts, { folder: 'archive' }, {
+      settle: async () => { order.push(`settled, ${String(h.reads.length)} read`); return 'still'; },
+    });
+    expect(order).toEqual(['settled, 0 read']);
+    expect(filesUnder(h.dirs.archive)).toEqual(['scan.pdf']);
   });
 });
 
@@ -255,9 +403,25 @@ describe('folder-save — finding the folder, and the name', () => {
     expect(resolveFolder(folders, '  ')).toEqual({ kind: 'none' });
   });
 
-  it('the folders inside come from the files’ paths, sorted and bounded', () => {
-    expect(subfoldersOf(['a/b/c.pdf', 'a/d.pdf', 'top.pdf', 'z\\y.pdf'])).toEqual(['a', 'a/b', 'z']);
-    expect(subfoldersOf(Array.from({ length: 80 }, (_, i) => `f${String(i).padStart(2, '0')}/x.pdf`))).toHaveLength(50);
+  it('the folders inside come with those above them, sorted, and never cut short; a hidden one is left out, with what is in it', () => {
+    expect(foldersInside(['a/b/', 'z\\y', 'a'])).toEqual(['a', 'a/b', 'z', 'z/y']);
+    expect(foldersInside(Array.from({ length: 80 }, (_, i) => `f${String(i)}`))).toHaveLength(80);
+    expect(foldersInside(['.git/refs/tags', 'Notes/.trash/old'])).toEqual(['Notes']);
+    // Its path still names it.
+    expect(resolveFolder([view('documents', ['Notes'])], 'documents/.trash')).toEqual({ kind: 'found', folder: 'documents', dir: '.trash' });
+    expect(listedFolders(['a', 'a/b'])).toEqual({ subfolders: ['a', 'a/b'], inside: 'a, a/b' });
+  });
+
+  /** The Finder stores "Nóminas" with its accent as a character of its own; a model writes it as one letter. */
+  it('finds a folder however its accent is stored, and saves under the folder’s own spelling', () => {
+    const stored = 'Nóminas'.normalize('NFD');
+    expect(resolveFolder([view('documents', [stored])], 'nóminas'.normalize('NFC'))).toEqual({ kind: 'found', folder: 'documents', dir: stored });
+  });
+
+  it('names ten of the folders a name fits, and how many more there are', () => {
+    const matches = Array.from({ length: 12 }, (_, i) => `documents/${String(2015 + i)}/Taxes`);
+    expect(folderRefusal('Taxes', { kind: 'ambiguous', matches }, []))
+      .toBe(`"Taxes" fits more than one folder: ${matches.slice(0, 10).join(', ')} and 2 more. Ask the owner which.`);
   });
 
   it('a name is a plain name: no path, no "." or "..", control characters dropped, a long one keeps its extension', () => {

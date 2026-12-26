@@ -88,7 +88,9 @@ describe('D-145 PA5 — formFromCanonicalSchema (TASK)', () => {
   });
 
   it('humanizes labels', () => {
-    expect(fieldByName(def, 'due_at')?.label).toBe('Due at');
+    // Its own words where it has them, else its name.
+    expect(fieldByName(def, 'due_at')?.label).toBe('Due date');
+    expect(fieldByName(def, 'completed_at')?.label).toBe('Completed at');
     expect(fieldByName(def, 'completed_at')?.label).toBe('Completed at');
   });
 

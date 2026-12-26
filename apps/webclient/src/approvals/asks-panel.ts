@@ -53,6 +53,8 @@ import {
   ASK_CARD_STYLES,
   renderAskCard,
 } from '@recued/ui-shared/approval-card';
+import { askGoalLinks } from '../goals/goal-links.js';
+import { askEmailLinks } from './pending-chat-plans-store.js';
 import type { ServerPendingAsk } from '@recued/contracts';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
@@ -311,7 +313,7 @@ export const mountAsksPanel = (
             onAnswer: (optionId, note) => submitFromCard(ask.ask_id, optionId, note),
             ...(opts.runGiveSecret !== undefined ? { onSecret: async (value: string, remember: boolean) =>
               (await opts.runGiveSecret!({ ask_id: ask.ask_id, value, remember })).given } : {}),
-          }),
+          }, { ...askGoalLinks(ask), ...askEmailLinks(ask) }),
         );
       }
       return;

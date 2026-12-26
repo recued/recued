@@ -115,7 +115,7 @@ const printCheck = (res: ReleaseCheckResponse, channel: DistributionChannel): vo
       return;
     }
     case 'not-configured':
-      console.log(`${head} — update checks are not available on this build yet (no signing key).`);
+      console.log(`${head} — this build does not check for updates (it has no release key or no release feed).`);
       return;
     case 'launcher-outdated':
       console.log(`${head} — the launcher is too old to apply updates; update the launcher first.`);
@@ -370,7 +370,7 @@ const printNotApplyable = (status: string, channel: string, detail?: string): vo
       console.log('Already on the newest release for this channel.');
       return;
     case 'not-configured':
-      console.log('No trusted release key is wired into this build; updates are unavailable.');
+      console.log('This build has no release key or no release feed; updates are unavailable.');
       return;
     case 'no-artifact':
       console.error(`The newest release publishes no binary for this platform (channel \`${channel}\`)${because}.`);

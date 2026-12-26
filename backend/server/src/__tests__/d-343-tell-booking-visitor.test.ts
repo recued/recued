@@ -32,7 +32,7 @@ describe('D-343 — telling a reception booking\'s visitor of a change the chat 
   it('is a chat recipe of the reception pack, bundled with it', () => {
     expect(RECIPE).toMatchObject({ chat_exposed: true, metadata: { name: "Tell a booking's visitor about a change" } });
     const pack = read('../../../../community/packs/recued-core/reception-scheduling.json');
-    expect(pack.recipes).toContainEqual({ slug: 'tell-booking-visitor', version: 1 });
+    expect(pack.recipes).toContainEqual({ slug: 'tell-booking-visitor', version: RECIPE.version });
   });
 
   it('sends the owner\'s message by the booking, never by an address', async () => {

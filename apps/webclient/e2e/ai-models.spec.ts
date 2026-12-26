@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
+import { SERVER_HEARTBEAT_INTERVAL_MS } from '@recued/contracts';
 import {
   CHAT_SETUP, FIXED_NOW, HARNESS_URL, SETTINGS_NAV_ITEM, installFullAppHooks,
 } from './helpers/full-app.js';
@@ -10,6 +11,8 @@ import {
  * Included in e2e:webclient:full and the standard webclient Playwright config.
  */
 const AI_MODELS_TAB = 'data-recued-ai-models-tab';
+const providerTab = (page: Page, source: string) =>
+  page.locator(`[data-recued-ai-models-source="${source}"]`);
 const AI_MODELS_PROMPT_TEXT = 'data-recued-ai-models-prompt-text';
 const AI_MODELS_PROMPT_SAVE = 'data-recued-ai-models-prompt-save';
 const AI_MODELS_PROMPT_LOAD_DEFAULT =
@@ -22,6 +25,187 @@ const AI_MODELS_SLOT_CLEAR_CANCEL = 'data-recued-ai-models-slot-clear-cancel';
 const AI_MODELS_SLOT_CLEAR_CONFIRM = 'data-recued-ai-models-slot-clear-confirm';
 
 installFullAppHooks();
+
+async function installAiAccounts(page: Page) {
+  const writes: unknown[] = [];
+  await page.exposeFunction('recordAiWrite', (args: unknown) => { writes.push(args); });
+  await page.addInitScript(() => {
+    const accounts = [
+      { id: 'home', label: 'Personal', uses: ['slot_1'], provider: 'chatgpt', status: 'connected',
+        usage: { day: new Date().toISOString().slice(0, 10), sources: [{ source: 'slot_1', model: 'mini', tokens_today: 3200, limit: 5000 }] } },
+      { id: 'work', label: 'Work', uses: [], provider: 'chatgpt', status: 'connected' },
+    ];
+    const recorder = window as Window & { recordAiWrite?(args: unknown): Promise<void> };
+    Object.assign(window, { __connectionsFixture: async (method: string, args: unknown) => {
+      if (method === 'server.getLLMConfig') return { result: {
+        config: { slot_1: { provider: 'openai', model: 'mini', ai_connection_id: 'home', daily_budget_tokens: 5000 } },
+        supports: { ai_accounts: true, schedule_impact: true },
+      } };
+      if (method === 'collection.connection.aiAccount') {
+        const request = args as { action: string; id?: string };
+        if (request.action === 'list') return { result: { schedule_impact_available: true, accounts, providers: [{ provider: 'chatgpt' }] } };
+        if (request.action === 'schedule_impact') return { result: { schedule_impact: [
+          { title: 'Morning headlines', route: 'slot_1', enabled: true },
+          { title: 'Next week', route: 'slot_1', inherited: 'default', enabled: false },
+        ] } };
+        if (request.action === 'models') return { result: { models: request.id === 'home'
+          ? [{ id: 'mini', name: 'Small' }, { id: 'pro', name: 'Large' },
+            ...Array.from({ length: 20 }, (_, i) => ({ id: 'other-' + i, name: 'Other ' + i }))]
+          : [{ id: 'office', name: 'Office only' }] } };
+        if (request.action === 'disconnect') {
+          await recorder.recordAiWrite?.(args);
+          return { result: { accounts: accounts.filter(account => account.id !== request.id) } };
+        }
+        throw new Error('Unexpected account request ' + request.action);
+      }
+      if (method === 'server.getLLMUsage') return { result: { day: new Date().toISOString().slice(0, 10), sources: [
+        { id: 'slot_1', label: 'Slot 1', model: 'mini', kind: 'chat_slot', tokens_today: 3200, limit: 5000 },
+      ], server_tokens_today: 3200 } };
+      if (method === 'server.setLLMSlot') {
+        await recorder.recordAiWrite?.(args);
+        return { result: { ok: true } };
+      }
+    } });
+  });
+  return writes;
+}
+
+test('Settings AI Models reuses one account across slots without copying model or budget', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const writes = await installAiAccounts(page);
+  await page.goto(`${HARNESS_URL}?ai=empty#settings/ai-models/providers`);
+  const first = page.locator('[data-recued-ai-models-control="slot_1"]');
+  const second = page.locator('[data-recued-ai-models-control="slot_2"]');
+  await providerTab(page, 'slot_2').click();
+  const picker = second.getByRole('combobox', { name: /saved account$/ });
+  await picker.focus();
+  await picker.selectOption('work');
+  const account = second.getByRole('combobox', { name: / account$/ });
+  await expect(account).toBeFocused();
+  const model = second.getByRole('combobox', { name: / model$/ });
+  await expect(model).toHaveValue('office');
+  await account.selectOption('home');
+  await expect(second.getByText('Shared with Slot 1 (fast)')).toBeVisible();
+  const filter = second.getByRole('searchbox');
+  await filter.fill('office');
+  await expect(second.getByText('No matches')).toBeVisible();
+  await expect(model).toHaveValue('mini');
+  await filter.fill('LARGE');
+  await expect(model.getByRole('option')).toHaveCount(2);
+  await model.selectOption('pro');
+  await expect(first.getByLabel('Slot 1: fast model')).toHaveValue('mini');
+  const cap = second.getByRole('checkbox', { name: /daily token limit/ });
+  await expect(cap).not.toBeChecked();
+  await cap.check();
+  const save = second.getByRole('button', { name: 'Save slot' });
+  await save.click();
+  const budget = second.getByRole('spinbutton', { name: 'Daily token budget' });
+  await expect(budget).toBeFocused();
+  await expect(second.getByRole('alert')).toBeVisible();
+  expect(writes).toEqual([]);
+  await budget.fill('8000');
+  await save.click();
+  await expect(save).toBeEnabled();
+  await providerTab(page, 'slot_1').click();
+  await expect(first.getByText('Shared with Slot 2 (quality)')).toBeVisible();
+  await expect(first.getByRole('spinbutton', { name: 'Daily token budget' })).toHaveValue('5000');
+  expect(writes).toEqual([expect.objectContaining({ slot_key: 'slot_2',
+    slot: expect.objectContaining({ ai_connection_id: 'home', model: 'pro', daily_budget_tokens: 8000 }) })]);
+});
+
+test('a slot shows the daily allowance and checks schedules before clearing or switching accounts', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const writes = await installAiAccounts(page);
+  await page.goto(`${HARNESS_URL}?ai=empty#settings/ai-models/providers`);
+  const first = page.locator('[data-recued-ai-models-control="slot_1"]');
+  await expect(first.getByRole('progressbar')).toHaveJSProperty('value', 3200);
+  await expect(first.getByText(/1,?800 left/)).toBeVisible();
+  await first.getByRole('button', { name: 'Clear slot' }).click();
+  const clear = page.getByRole('alertdialog');
+  await expect(clear).toContainText('Morning headlines');
+  await expect(clear).toContainText('Chat default · Slot 1 · Off');
+  await clear.getByRole('button', { name: 'Cancel' }).click();
+  await first.getByRole('combobox', { name: / account$/ }).selectOption('work');
+  await expect(first.getByRole('combobox', { name: / model$/ })).toHaveValue('office');
+  const save = first.getByRole('button', { name: 'Save slot' });
+  await save.click();
+  const review = page.getByRole('dialog', { name: /Change the account/ });
+  await expect(review).toContainText('Work');
+  await expect(review).toContainText('Morning headlines');
+  await expect(review.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(save).toBeEnabled();
+  expect(writes).toEqual([]);
+  await save.click();
+  await review.getByRole('button', { name: 'Apply change' }).click();
+  await expect(first.getByText('Model saved.')).toBeVisible();
+  expect(writes).toEqual([expect.objectContaining({ slot_key: 'slot_1',
+    slot: expect.objectContaining({ ai_connection_id: 'work', model: 'office' }) })]);
+});
+
+test('AI account disconnect keeps confirmation and focus on the chosen account', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const writes = await installAiAccounts(page);
+  await page.goto(`${HARNESS_URL}?ai=empty#connections/others/ai-accounts`);
+  const personal = page.getByRole('group', { name: 'ChatGPT, Personal' });
+  const work = page.getByRole('group', { name: 'ChatGPT, Work' });
+  const disconnect = personal.getByRole('button', { name: 'Disconnect', exact: true });
+  await disconnect.click();
+  await expect(personal.getByText('Used by Slot 1 (fast)')).toBeVisible();
+  await expect(personal.getByRole('progressbar')).toHaveJSProperty('max', 5000);
+  await expect(personal.getByText(/1,?800 left/)).toBeVisible();
+  await expect(personal).toContainText('Morning headlines');
+  await expect(work).not.toContainText('Morning headlines');
+  const cancel = personal.getByRole('button', { name: 'Cancel' });
+  await expect(cancel).toBeFocused();
+  await cancel.press('Enter');
+  await expect(disconnect).toBeFocused();
+  expect(writes).toEqual([]);
+  await disconnect.press('Enter');
+  await personal.getByRole('button', { name: 'Disconnect everywhere' }).click();
+  await expect(personal).toHaveCount(0);
+  await expect(work).toBeVisible();
+  expect(writes).toEqual([{ action: 'disconnect', id: 'home', uses: ['slot_1'] }]);
+});
+
+test('Connections separates key credits from token caps and warns if a disconnect preview fails', async ({ page }) => {
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const requests: string[] = [];
+  await page.exposeFunction('waitForAccountPreview', async (action: string) => {
+    requests.push(action);
+    if (action === 'schedule_impact') await waiting;
+  });
+  await page.addInitScript(() => {
+    Object.assign(window, { __connectionsFixture: async (method: string, args: { action: string }) => {
+      if (method !== 'collection.connection.aiAccount') return;
+      const api = window as Window & { waitForAccountPreview?(action: string): Promise<void> };
+      await api.waitForAccountPreview?.(args.action);
+      if (args.action === 'list') return { result: { schedule_impact_available: true, providers: [{ provider: 'openrouter' }],
+        accounts: [{ id: 'router', label: 'Team', uses: ['slot_1'], provider: 'openrouter', status: 'connected', key_usage_available: true,
+          usage: { day: new Date().toISOString().slice(0, 10), sources: [{ source: 'slot_1', model: 'mini', tokens_today: 42, limit: 40 }] } }] } };
+      if (args.action === 'balance') return { result: { router_usage: { daily: 1.5, remaining: 0, reset: 'weekly' } } };
+      return { error: { code: 'unavailable', message: 'Schedule read failed.' } };
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?ai=empty#connections/others/ai-accounts`);
+  const account = page.getByRole('group', { name: 'OpenRouter, Team' });
+  await expect(account).toContainText('42 of 40 tokens today');
+  await expect(account).toContainText('Daily limit reached');
+  expect(requests).toEqual(['list']);
+  await account.getByRole('button', { name: 'Check key usage' }).click();
+  await expect(account).toContainText('0 credits left on its key limit');
+  await expect(account).toContainText('resets weekly');
+  await account.getByRole('button', { name: 'Disconnect', exact: true }).click();
+  const confirm = account.getByRole('button', { name: 'Disconnect everywhere' });
+  await expect(confirm).toBeDisabled();
+  await expect(account).toContainText('Checking scheduled prompts');
+  finish();
+  await expect(account).toContainText('Could not check scheduled prompts');
+  await expect(confirm).toBeEnabled();
+  await account.getByRole('button', { name: 'Cancel' }).click();
+  expect(requests).toEqual(['list', 'balance', 'schedule_impact']);
+});
 
 const MODEL_COMPARISON_TITLE = 'Compare models on a saved recipe case';
 
@@ -640,8 +824,8 @@ test('Settings AI Models default model ordering permits a newer save reply after
   await expect(choice('slot_2')).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('Settings AI Models controls form full-size keyboard navigation', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('Settings AI Models controls form full-size keyboard navigation', async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(`${HARNESS_URL}?ai=two&ai_pool=entry`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
@@ -677,10 +861,27 @@ test('Settings AI Models controls form full-size keyboard navigation', async ({ 
   await expect(providers).toHaveAttribute('tabindex', '0');
   await expect(providers).toBeFocused();
 
+  const fast = providerTab(page, 'slot_1');
+  const quality = providerTab(page, 'slot_2');
+  await page.keyboard.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
+  await expect(fast).toBeFocused();
+  await expect(fast).toHaveAccessibleDescription('gpt-4.1-mini');
+  await page.keyboard.press('ArrowRight');
+  await expect(quality).toBeFocused();
+  await expect(quality).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-recued-ai-models-control="slot_1"]')).toBeHidden();
   const providerDraft = page.locator(
     '[data-recued-ai-models-control="slot_2"]',
   ).getByRole('textbox', { name: 'Model' });
   await providerDraft.fill('draft-model-id');
+  await quality.focus();
+  await page.keyboard.press('End');
+  await expect(providerTab(page, 'transcription_slot')).toBeFocused();
+  await expect(page.locator('[data-recued-ai-models-control="transcription_slot"]')).toBeVisible();
+  await page.keyboard.press('Home');
+  await expect(fast).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(providerDraft).toHaveValue('draft-model-id');
 
   await providers.focus();
   await page.keyboard.press('End');
@@ -692,6 +893,66 @@ test('Settings AI Models controls form full-size keyboard navigation', async ({ 
   await page.keyboard.press('ArrowRight');
   await expect(providers).toBeFocused();
   await expect(providerDraft).toHaveValue('draft-model-id');
+  await expect(providerDraft).toBeInViewport({ ratio: 1 });
+});
+
+test('Changing provider authentication keeps the keyboard in the same editor', async ({ page }) => {
+  await page.addInitScript(() => {
+    const account = { id: 'owner', label: 'Owner', provider: 'chatgpt', status: 'connected', uses: [] };
+    Object.assign(window, { __connectionsFixture: async (method: string, args: { action?: string }) => {
+      if (method === 'server.getLLMConfig') return { result: {
+        config: { slot_1: { provider: 'openai', model: 'gpt-4.1-mini', ai_connection_id: account.id } },
+        supports: { ai_accounts: true, slot_provider_name: true },
+      } };
+      if (method === 'collection.connection.aiAccount' && args.action === 'list') {
+        return { result: {
+          accounts: [account, { ...account, id: 'shared', label: 'Shared' }],
+          providers: [{ provider: account.provider }],
+        } };
+      }
+      if (method === 'collection.connection.aiAccount' && args.action === 'models') {
+        return { result: { models: [{ id: 'gpt-4.1', name: 'GPT-4.1' }] } };
+      }
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?ai=two#settings/ai-models/providers`);
+  const auth = page.getByRole('combobox', { name: 'Slot 1: fast authentication' });
+  await expect(auth).toHaveValue('chatgpt');
+  await auth.focus();
+  await auth.selectOption('key');
+  await expect(auth).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('textbox', { name: 'Slot 1: fast provider name' })).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await auth.selectOption('chatgpt');
+  await expect(auth).toBeFocused();
+  const account = page.getByRole('combobox', { name: 'Slot 1: fast account' });
+  await expect(account).toHaveValue('owner');
+  await account.focus();
+  await account.selectOption('shared');
+  await expect(page.getByRole('combobox', { name: 'Slot 1: fast model' })).toHaveValue('gpt-4.1');
+  await expect(account).toBeFocused();
+  const clear = page.getByRole('button', { name: 'Clear slot', exact: true });
+  await clear.click();
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(clear).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('server.setLLMSlot'))).toBe(0);
+});
+
+test('Finding another provider reveals its editor and preserves the current draft', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?ai=two#settings/ai-models/providers`);
+  await providerTab(page, 'slot_2').click();
+  const model = page.locator('[data-recued-ai-models-slot-field="slot_2:model"]');
+  await model.fill('quality-draft');
+  await page.getByRole('searchbox', { name: 'Find a setting' }).fill('voice');
+  await page.locator('[data-recued-settings-finder-result="transcription"]').click();
+  await expect(providerTab(page, 'transcription_slot')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-recued-ai-models-control="transcription_slot"]')).toBeFocused();
+  await expect(model).toBeHidden();
+  await providerTab(page, 'slot_2').click();
+  await expect(model).toHaveValue('quality-draft');
+  await expect(providerTab(page, 'slot_2')).toHaveAccessibleDescription('claude-sonnet-test');
 });
 
 test('Settings AI Models provider controls expose their owning source', async ({ page }) => {
@@ -700,46 +961,32 @@ test('Settings AI Models provider controls expose their owning source', async ({
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
 
-  for (const name of [
-    'Slot 1: fast provider name',
-    'Slot 2: better, slower thinking provider name',
-    'Embeddings slot provider name',
-    'New free-pool entry name',
-  ]) {
-    const field = page.getByRole('textbox', { name, exact: true });
-    await expect(field).toHaveCount(1);
+  for (const [source, label] of [
+    ['slot_1', 'Slot 1: fast'],
+    ['slot_2', 'Slot 2: better, slower thinking'],
+    ['embeddings_slot', 'Embeddings slot'],
+  ] as const) {
+    await providerTab(page, source).click();
+    await expect(page.getByRole('textbox', { name: `${label} provider name`, exact: true })).toHaveCount(1);
+    await expect(page.getByRole('combobox', { name: `${label} protocol`, exact: true })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: `Save ${label}`, exact: true })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: `Clear ${label}`, exact: true })).toHaveCount(1);
+    if (source !== 'embeddings_slot') {
+      await expect(page.getByRole('combobox', { name: `${label} chat tool catalog`, exact: true })).toHaveCount(1);
+    }
   }
-  // A protocol is a choice; a provider's name is the owner's word for it.
+
+  await providerTab(page, 'free_pool').click();
+  await expect(page.getByRole('textbox', { name: 'New free-pool entry name', exact: true })).toHaveCount(1);
+  await expect(page.getByRole('combobox', { name: 'New free-pool entry protocol', exact: true })).toHaveCount(1);
+  await expect(page.getByRole('combobox', { name: 'Free pool chat tool catalog', exact: true })).toHaveCount(1);
   for (const name of [
-    'Slot 1: fast protocol',
-    'Slot 2: better, slower thinking protocol',
-    'Embeddings slot protocol',
-    'New free-pool entry protocol',
-  ]) {
-    const field = page.getByRole('combobox', { name, exact: true });
-    await expect(field).toHaveCount(1);
-  }
-  for (const name of [
-    'Save Slot 1: fast',
-    'Clear Slot 1: fast',
-    'Save Slot 2: better, slower thinking',
-    'Clear Slot 2: better, slower thinking',
-    'Save Embeddings slot',
-    'Clear Embeddings slot',
     'Edit free-pool entry groq',
     'Disable free-pool entry groq',
     'Remove free-pool entry groq',
     'Add free-pool API entry',
   ]) {
-    const action = page.getByRole('button', { name, exact: true });
-    await expect(action).toHaveCount(1);
-  }
-  for (const name of [
-    'Slot 1: fast chat tool catalog',
-    'Slot 2: better, slower thinking chat tool catalog',
-    'Free pool chat tool catalog',
-  ]) {
-    await expect(page.getByRole('combobox', { name, exact: true })).toHaveCount(1);
+    await expect(page.getByRole('button', { name, exact: true })).toHaveCount(1);
   }
 });
 
@@ -1610,8 +1857,10 @@ test('Settings AI Models slot actions preserve sibling drafts and action focus',
   const slotTwo = page.locator(
     '[data-recued-ai-models-control="slot_2"]',
   );
-  const siblingDraft = slotTwo.getByRole('textbox', { name: 'Model' });
+  await providerTab(page, 'slot_2').click();
+  const siblingDraft = slotTwo.locator('[data-recued-ai-models-slot-field="slot_2:model"]');
   await siblingDraft.fill('draft-model-id');
+  await providerTab(page, 'slot_1').click();
 
   const save = slotOne.locator(
     '[data-recued-ai-models-slot-save="slot_1"]',
@@ -1682,6 +1931,7 @@ test('Settings AI Models slot actions preserve sibling drafts and action focus',
   await expect(clearDialog).toBeVisible();
   await expect(clearDialog).toHaveCount(0);
   await expect(slotOne).toContainText('Not set up.');
+  await expect(providerTab(page, 'slot_1')).toHaveAccessibleDescription('Not set up');
   await expect(siblingDraft).toHaveValue('draft-model-id');
   await expect(clear).toBeFocused();
 });
@@ -1791,6 +2041,7 @@ test('Settings AI Models slot mistakes are said under the button that was presse
   await page.goto(`${HARNESS_URL}?ai=two`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models/providers'));
+  await providerTab(page, 'slot_2').click();
 
   // slot_2 is saved as Anthropic with a key. A new protocol is a new address,
   // so a blank key field there is not the saved key.
@@ -1891,6 +2142,7 @@ test('Settings AI Models pool actions preserve drafts and action focus', async (
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const pool = page.locator(
     '[data-recued-ai-models-control="free_pool"]',
@@ -1986,6 +2238,7 @@ test('Settings AI Models pool entries are named, tested, and edited in place', a
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models/providers'));
 
+  await providerTab(page, 'free_pool').click();
   const pool = page.locator('[data-recued-ai-models-control="free_pool"]');
   const form = pool.locator('.ai-models-add-pool');
   // Left unnamed, it is named from its address, clear of the "groq" there.
@@ -2039,6 +2292,7 @@ test('Settings AI Models pool removal keeps the destructive command owned', asyn
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const remove = page.locator(
     '[data-recued-ai-models-pool-remove="groq"]',
@@ -2091,6 +2345,7 @@ test('Settings AI Models failed pool removal stays owned and retryable', async (
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const remove = page.locator(
     '[data-recued-ai-models-pool-remove="groq"]',
@@ -2136,6 +2391,7 @@ test('Settings AI Models pool toggle failures preserve its sibling draft', async
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const pool = page.locator('[data-recued-ai-models-control="free_pool"]');
   const draft = pool.locator(
@@ -2168,6 +2424,7 @@ test('Settings AI Models pool Add failures preserve the exact secret draft', asy
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const add = page.locator('.ai-models-add-pool');
   const id = add.locator('[data-recued-ai-models-pool-add-field="id"]');
@@ -2222,6 +2479,7 @@ const openEditableProbeSettings = async (
   const providers = page.locator(`[${AI_MODELS_TAB}="providers"]`);
   await providers.focus();
   await page.keyboard.press('Enter');
+  await providerTab(page, source.key).click();
   const card = page.locator(`[data-recued-ai-models-control="${source.key}"]`);
   await expect(card).toBeVisible();
   const field = (name: string) => card.locator(source.key === 'embeddings_slot'
@@ -2243,6 +2501,33 @@ const releaseEditableProbeRpc = async (page: Page, method: string, count: number
   await expect.poll(() => page.evaluate((rpc) => window.__app.rpcCallCount(rpc), method)).toBe(count);
   expect(await page.evaluate((rpc) => window.__app.releaseRpcResponses?.(rpc) ?? 0, method)).toBe(1);
 };
+
+test('Settings AI Models Embeddings probe works after idle time and needs an explicit retry after an outage', async ({ page }) => {
+  await page.clock.install();
+  const fields = await openEditableProbeSettings(page, editableProbeSources[1], 'ai_source_probe=success');
+  const probes = () => page.evaluate(() => window.__app.rpcCallCount('server.probeLlmSource'));
+  const idle = 4 * SERVER_HEARTBEAT_INTERVAL_MS;
+  await fields.key.fill('source-fixture-key');
+  await page.clock.runFor(idle);
+  await fields.test.click();
+  await expect(fields.probe).toContainText('1536-dimension vectors');
+  expect(await probes()).toBe(1);
+
+  // Keep the socket open but silence the server long enough to miss its heartbeats.
+  await page.evaluate(() => window.__app.setServerAvailable(false));
+  await page.clock.runFor(idle);
+  await fields.test.click();
+  await expect(fields.testError).toHaveText("Your server isn't responding right now.");
+  expect(await probes()).toBe(1);
+
+  await page.evaluate(() => window.__app.setServerAvailable(true));
+  await page.clock.runFor(SERVER_HEARTBEAT_INTERVAL_MS);
+  expect(await probes()).toBe(1);
+  await fields.test.click();
+  await expect(fields.probe).toContainText('answered in 240 ms');
+  expect(await probes()).toBe(2);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('server.setEmbeddingsSlot'))).toBe(0);
+});
 
 for (const source of editableProbeSources) {
   const heldProbe = 'hold_rpc=server.probeLlmSource';
@@ -2466,11 +2751,13 @@ for (const source of editableProbeSources) {
     const fields = await openEditableProbeSettings(page, source, `${heldProbe}&ai_source_probe=success`);
     await fields.test.focus();
     await page.keyboard.press('Enter');
+    await providerTab(page, 'slot_2').click();
     const sibling = page.locator('[data-recued-ai-models-control="slot_2"]');
     await sibling.locator('[data-recued-ai-models-slot-field="slot_2:model"]').fill('sibling-draft');
     await sibling.locator('[data-recued-ai-models-slot-field="slot_2:api-key"]').fill('sibling-fixture-key');
     await sibling.getByRole('button', { name: 'Save Slot 2: better, slower thinking', exact: true }).click();
     await expect(sibling).toContainText('sibling-draft');
+    await providerTab(page, source.key).click();
     await fields.model.focus();
     await releaseEditableProbeRpc(page, probeRpc, 1);
     await expect(fields.probe).toHaveAttribute('data-probe-ok', 'true');
@@ -2487,6 +2774,7 @@ const openFreePoolProbeSettings = async (page: Page, mode: 'add' | 'edit', query
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).focus();
   await page.keyboard.press('Enter');
+  await providerTab(page, 'free_pool').click();
   const pool = page.locator('[data-recued-ai-models-control="free_pool"]');
   const form = pool.locator('.ai-models-add-pool');
   const field = (name: string) => form.locator(`[data-recued-ai-models-pool-add-field="${name}"]`);
@@ -2518,6 +2806,7 @@ const openFreePoolWriteSettings = async (page: Page, enabled: boolean, query = '
   const providers = page.locator(`[${AI_MODELS_TAB}="providers"]`);
   await providers.focus();
   await page.keyboard.press('Enter');
+  await providerTab(page, 'free_pool').click();
   const pool = page.locator('[data-recued-ai-models-control="free_pool"]');
   const form = pool.locator('.ai-models-add-pool');
   const row = (id: string) => pool.locator(`[data-recued-ai-models-control="free_pool:${id}"]`);
@@ -2546,6 +2835,7 @@ const remountFreePoolAndCheck = async (
       await expect(page.locator('[data-recued-ai-models-page-state]')).toHaveAttribute('data-recued-ai-models-page-state', 'ready');
       await fields.providers.focus();
       await page.keyboard.press('Enter');
+      await providerTab(page, 'free_pool').click();
     }
     await expect(fields.row('groq')).toContainText(enabled ? '(enabled)' : '(disabled)');
     await expect(fields.row('groq')).toContainText(model);
@@ -3000,6 +3290,7 @@ const openTranscriptionSettings = async (page: Page, query: string) => {
   await expect(providers).toBeVisible();
   await providers.focus();
   await page.keyboard.press('Enter');
+  await providerTab(page, 'transcription_slot').click();
   const card = page.locator('[data-recued-ai-models-control="transcription_slot"]');
   await expect(card).toBeVisible();
   return {
@@ -3222,10 +3513,12 @@ for (const { field, value } of [
       page,
       'ai_pool=entry&ai_transcription=configured&hold_rpc=server.setFreePoolEntryEnabled',
     );
+    await providerTab(page, 'free_pool').click();
     const toggle = page.locator('[data-recued-ai-models-pool-toggle="groq"]');
     await toggle.focus();
     await page.keyboard.press('Enter');
     await expect(toggle).toHaveText('Disabling…');
+    await providerTab(page, 'transcription_slot').click();
 
     const input = card.locator(`[data-recued-ai-models-transcription-field="${field}"]`);
     if (field === 'provider') {
@@ -3252,9 +3545,10 @@ for (const { field, value } of [
 test('Settings AI Models transcription Save owns all three writes and preserves sibling drafts', async ({ page }) => {
   const fields = await openTranscriptionSettings(page, heldTranscriptionWrites);
   await fillTranscriptionDraft(fields);
-  const siblingDraft = page.locator('[data-recued-ai-models-control="slot_2"]')
-    .getByRole('textbox', { name: 'Slot 2: better, slower thinking model', exact: true });
+  await providerTab(page, 'slot_2').click();
+  const siblingDraft = page.locator('[data-recued-ai-models-slot-field="slot_2:model"]');
   await siblingDraft.fill('unsaved-chat-model');
+  await providerTab(page, 'transcription_slot').click();
   await fields.save.focus();
   await page.keyboard.press('Enter');
 
@@ -3294,6 +3588,7 @@ test('Settings AI Models transcription Save owns all three writes and preserves 
   await expect(page.locator('[data-recued-chat-route]')).toHaveCount(1);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'transcription_slot').click();
   await expect(fields.card).toBeVisible();
   await expect(fields.model).toHaveValue('whisper-draft');
   await expect(fields.language).toHaveValue('fr');
@@ -3822,11 +4117,12 @@ test('Settings AI Models saved-config refresh failure removes old answers and st
 
 test('Settings AI Models embeddings draft survives sibling actions and saves', async ({ page }) => {
   await page.goto(
-    `${HARNESS_URL}?ai_pool=entry&ai_embeddings_save_response=slow`,
+    `${HARNESS_URL}?ai_pool=entry&hold_rpc=server.setEmbeddingsSlot`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'embeddings_slot').click();
 
   const embeddings = page.locator(
     '[data-recued-ai-models-control="embeddings_slot"]',
@@ -3842,6 +4138,7 @@ test('Settings AI Models embeddings draft survives sibling actions and saves', a
   await key.fill('embedding-secret');
   await baseUrl.fill('https://embeddings.example.test/v1');
 
+  await providerTab(page, 'free_pool').click();
   const poolToggle = page.locator(
     '[data-recued-ai-models-pool-toggle="groq"]',
   );
@@ -3850,6 +4147,7 @@ test('Settings AI Models embeddings draft survives sibling actions and saves', a
   await page.waitForFunction(
     () => window.__app.rpcCallCount('server.setFreePoolEntryEnabled') === 1,
   );
+  await providerTab(page, 'embeddings_slot').click();
   await expect(provider).toHaveValue('openai-compatible');
   await expect(model).toHaveValue('text-embedding-demo');
   await expect(key).toHaveValue('embedding-secret');
@@ -3884,6 +4182,7 @@ test('Settings AI Models embeddings draft survives sibling actions and saves', a
   )).toBe(1);
   await expect(model).toHaveValue('text-embedding-demo');
   await expect(key).toHaveValue('embedding-secret');
+  await releaseEditableProbeRpc(page, 'server.setEmbeddingsSlot', 1);
   await expect(embeddings).toContainText(
     'OpenAI-compatible / text-embedding-demo',
   );
@@ -3899,6 +4198,7 @@ test('Settings AI Models embeddings save failures preserve the exact retry draft
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'embeddings_slot').click();
 
   const embeddings = page.locator(
     '[data-recued-ai-models-control="embeddings_slot"]',
@@ -3937,10 +4237,11 @@ test('Settings AI Models embeddings save failures preserve the exact retry draft
 });
 
 test('Settings AI Models embeddings Clear is confirmed and mutation-owned', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?ai_embeddings_clear_response=slow`);
+  await page.goto(HARNESS_URL);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'embeddings_slot').click();
 
   const embeddings = page.locator(
     '[data-recued-ai-models-control="embeddings_slot"]',
@@ -3959,6 +4260,7 @@ test('Settings AI Models embeddings Clear is confirmed and mutation-owned', asyn
     () => window.__app.rpcCallCount('server.setEmbeddingsSlot') === 1,
   );
   await expect(embeddings).toContainText('OpenAI / text-embedding-3-small');
+  await page.evaluate(() => window.__app.holdRpcResponses?.('server.setEmbeddingsSlot'));
 
   const clear = embeddings.locator(
     '[data-recued-ai-models-slot-clear="embeddings_slot"]',
@@ -4017,6 +4319,7 @@ test('Settings AI Models embeddings Clear is confirmed and mutation-owned', asyn
   expect(await page.evaluate(
     () => window.__app.rpcCallCount('server.setEmbeddingsSlot'),
   )).toBe(2);
+  await releaseEditableProbeRpc(page, 'server.setEmbeddingsSlot', 2);
   await expect(dialog).toHaveCount(0);
   await expect(embeddings).toContainText('Not set up.');
   await expect(clear).toBeFocused();
@@ -4027,6 +4330,7 @@ test('Settings AI Models failed embeddings Clear stays owned and retryable', asy
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'embeddings_slot').click();
 
   const embeddings = page.locator(
     '[data-recued-ai-models-control="embeddings_slot"]',
@@ -4086,6 +4390,7 @@ test('Settings AI Models pool removal is confirmed and keyboard-owned', async ({
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/ai-models'));
   await page.locator(`[${AI_MODELS_TAB}="providers"]`).click();
+  await providerTab(page, 'free_pool').click();
 
   const row = page.locator(
     '[data-recued-ai-models-control="free_pool:groq"]',

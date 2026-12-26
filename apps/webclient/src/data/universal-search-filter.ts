@@ -59,7 +59,7 @@ export const searchTypeCounts = (props: UniversalSearchProps): Record<UniversalS
   const document = props.documentSearch;
   if (document && document.phase !== 'idle') {
     result.file.loaded += document.matches.length;
-    result.file.more ||= !!document.result?.next_cursor || document.result?.next_offset !== undefined || document.result?.partial === true;
+    result.file.more ||= !!document.result?.next_cursor || document.result?.next_offset !== undefined;
     result.file.pending ||= document.phase === 'searching' || document.phase === 'held';
     result.file.unavailable ||= document.phase === 'error' || document.phase === 'changed' || document.unsupported === true;
   }
@@ -119,16 +119,20 @@ export const filterUniversalSearch = (props: UniversalSearchProps, type: Univers
   };
 };
 
-export const renderSearchTypeFilter = (props: UniversalSearchProps, compact = false): string => {
-  const selected = props.resultType ?? 'all', counts = searchTypeCounts(props), searching = props.query.trim().length > 0;
+export const renderSearchTypeFilter = (props: UniversalSearchProps, compact = false, counts = searchTypeCounts(props)): string => {
+  const selected = props.resultType ?? 'all', searching = props.query.trim().length > 0;
   return `<div class="rq-type-controls">
     <label for="rq-result-type">Result type</label><select id="rq-result-type" ${SEARCH_TYPE_ATTR} aria-describedby="rq-type-counts"${props.searchWriting || props.reminderTriage?.writing ? ' disabled' : ''}>${UNIVERSAL_SEARCH_RESULT_TYPES.map(type => {
       const value = counts[type];
       const number = `${value.loaded}${value.more ? '+' : ''} loaded`;
-      const state = value.pending ? 'Searching…' : value.unavailable ? 'Unavailable' : '';
+      const files = type === 'all' || type === 'file';
+      const state = files && props.documentSearch?.phase === 'held' ? 'Waiting for approval'
+        : value.pending ? 'Searching…' : value.unavailable ? 'Unavailable'
+        : files && props.documentSearch?.result?.partial ? 'Partial file coverage' : '';
       const suffix = searching ? ` · ${value.loaded || !state ? number : ''}${value.loaded && state ? ' · ' : ''}${state}` : '';
       return `<option value="${type}"${type === selected ? ' selected' : ''}>${e(SEARCH_TYPE_LABELS[type] + suffix)}</option>`;
     }).join('')}</select>
+    ${compact ? `<span class="rq-type-current" aria-hidden="true">${e(SEARCH_TYPE_LABELS[selected])}</span>` : ''}
     ${!compact && selected !== 'all' ? `<button type="button" class="rq-retry" ${e(props.actionAttr)}="${SEARCH_CLEAR_TYPE_ACTION}"${props.searchWriting || props.reminderTriage?.writing ? ' disabled' : ''}>Clear type filter</button>` : ''}
   </div>${compact ? '' : '<p class="rq-subtle" id="rq-type-counts">Counts show loaded results. + means more may be available.</p>'}`;
 };
@@ -137,6 +141,7 @@ export const renderSearchTypeFilter = (props: UniversalSearchProps, compact = fa
  * or disturbing native typing/selection while the next query is debounced. */
 export const retireSearchTypeCounts = (root: HTMLElement): void => {
   const select = root.querySelector<HTMLSelectElement>(`[${SEARCH_TYPE_ATTR}]`);
+  for (const block of Array.from(root.querySelectorAll<HTMLElement>('.rq-matches, .rq-recovery, .rq-confirm, .rq-refresh, .rq-document-search'))) block.hidden = true;
   if (select) for (const option of Array.from(select.querySelectorAll<HTMLOptionElement>('option'))) {
     const label = SEARCH_TYPE_LABELS[option.value as UniversalSearchResultType];
     if (label) option.textContent = label;

@@ -189,6 +189,33 @@ export const derivedDoorType = (
   DERIVED_DOOR_TYPES.find((t) => doorTypes?.includes(t)) ?? null;
 
 // ════════════════════════════════════════════════════════════════
+// SignInMailChoice — D-423: the line below an email that signs in
+// ════════════════════════════════════════════════════════════════
+
+/** D-423 P3a — what an app is told when an email brings it a sign-in code or a
+ *  password link:
+ *    - `'ask_first'` — one line of Recued's own below the email: the owner wants
+ *      to be asked before it is used.
+ *    - `'may_use'`   — nothing. The email arrives as it always did.
+ *  ⛔ A REQUEST TO THE APP, NEVER A GATE: the email reaches it complete either
+ *  way, and nothing is refused by this. What an app types through Recued's
+ *  browser is asked about by the browser's own question, whichever is chosen. */
+export const SIGN_IN_MAIL_CHOICES = ['ask_first', 'may_use'] as const;
+
+/** String-literal union derived from {@link SIGN_IN_MAIL_CHOICES}. */
+export type SignInMailChoice = (typeof SIGN_IN_MAIL_CHOICES)[number];
+
+/** Predicate — true when `value` is a known {@link SignInMailChoice}. */
+export const isSignInMailChoice = (value: unknown): value is SignInMailChoice =>
+  typeof value === 'string' && (SIGN_IN_MAIL_CHOICES as readonly string[]).includes(value);
+
+/** What a contract chose, with what an absent field means: every contract made
+ *  before the choice existed keeps what its app had. */
+export const signInMailChoice = (
+  def: { readonly sign_in_mail?: SignInMailChoice } | null | undefined,
+): SignInMailChoice => (def?.sign_in_mail === 'ask_first' ? 'ask_first' : 'may_use');
+
+// ════════════════════════════════════════════════════════════════
 // KeyAuthority — D-327: one agreement, one key, one gate
 // ════════════════════════════════════════════════════════════════
 
@@ -376,6 +403,10 @@ export interface ContractDefinition {
   /** D-325: absent permits all spheres; [] permits none. A scoped contract
    * withholds unknown placement. This restricts reads; it grants no source. */
   readonly read_spheres?: ReadonlyArray<Sphere>;
+  /** D-423 — what stands below an email that brings this app a sign-in code or a
+   *  password link. See {@link SignInMailChoice}. Absent, as on every contract
+   *  before 2026-12-24, is `'may_use'`. */
+  readonly sign_in_mail?: SignInMailChoice;
   /** Derived per-run cost boundary for a door. Absent on legacy rows and ordinary
    *  contracts; a dispatch class that requires one must fail closed until re-bound. */
   readonly door_execution_policy?: DoorExecutionPolicy;
@@ -723,6 +754,9 @@ export interface MintContractRequest {
   /** How often `max_uses` refills. Omit for `'total'` — one budget, never
    *  refilled, which is what every contract minted before this field meant. */
   use_period?: UsageCapPeriod;
+  /** D-423 — see {@link ContractDefinition.sign_in_mail}. Omit for `'ask_first'`:
+   *  a new app starts with the line (owner, 2026-12-23). */
+  sign_in_mail?: SignInMailChoice;
   /** D-327 — `'contract'` mints an agreement that is its key's whole
    *  authority ({@link isKeyAuthorityContract}). The Contracts page's
    *  "+ New contract" sends it. Standing contracts only. */
@@ -765,6 +799,46 @@ export interface SetContractLimitsRequest {
   max_uses: number | null;
   use_period: UsageCapPeriod;
   expiry_at: number | null;
+}
+
+/** D-423 — the `collection.contract.signInMail` answer: what a contract's page says
+ *  about the emails that bring sign-in codes and password links. */
+export interface SignInMailView {
+  /** Whether this contract lets its app read the owner's mail. When not, the page
+   *  has nothing to say. */
+  readonly reads_mail: boolean;
+  readonly sign_in_mail: SignInMailChoice;
+  /** Such emails in the owner's mailboxes, by words and best effort, and the days
+   *  they were counted over (30, or fewer in a very full mailbox). Absent where no
+   *  mailbox is kept on this server. */
+  readonly found?: { readonly emails: number; readonly days: number };
+}
+
+/** One call an app made under its contract, as the audit noted it. */
+export interface AppCallView {
+  readonly id: string;
+  readonly at: number;
+  /** What it reached, as the app named it: a tool, an action's id or a recipe's. */
+  readonly target: string;
+  /** `held`: it asked the owner first. `failed`: refused, or it did not work. */
+  readonly outcome: 'ok' | 'held' | 'failed';
+}
+
+/** The `collection.contract.calls` answer: what an app called under one contract, the newest first. A page of a contract
+ *  lists them, so a lookup that starts no run is seen somewhere too (2026-12-24). */
+export interface ContractCallsView {
+  readonly calls: ReadonlyArray<AppCallView>;
+  /** Whether there are older ones: ask again with the last call as `before`. */
+  readonly more: boolean;
+}
+
+/** D-423 — the `collection.contract.setSignInMail` wire request: change
+ *  {@link ContractDefinition.sign_in_mail} IN PLACE. It holds from the app's next
+ *  call. Settings-only, as the rest of the family: an app never changes what it
+ *  is told about its own mail. Returns the updated {@link ContractDefinitionView}. */
+export interface SetContractSignInMailRequest {
+  contract_id: string;
+  sign_in_mail: SignInMailChoice;
 }
 
 /** A {@link ContractDefinition} projected for the rpc + the Settings → Privacy →

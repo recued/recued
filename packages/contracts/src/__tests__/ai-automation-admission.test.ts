@@ -4,7 +4,7 @@
  *  everything or by never being reached. */
 import { describe, expect, it } from 'vitest';
 import {
-  aiAutomationOf, argumentReachOf, actionRankFor, chainMayStandIn, gridAdmission, isCheckpoint, isExecutionSource,
+  aiAutomationOf, aiAutomationTurnSource, argumentReachOf, actionRankFor, chainMayStandIn, gridAdmission, isCheckpoint, isExecutionSource,
   reviewedEachTime, standingClosureAdmits, triggeredRunOf,
   type AdmissionDecision, type AiAutomationSourceContext, type ExecutionSource,
 } from '../index.js';
@@ -48,8 +48,40 @@ describe('the source that says a run is inside an AI automation', () => {
 
   it('a run inside one is no trigger\'s to pre-approve; the same run outside is', () => {
     const withTrigger = { ...reactive, trigger_id: 'trg_1' } as const;
-    expect(triggeredRunOf(withTrigger)).toEqual({ trigger: { kind: 'event_trigger', trigger_id: 'trg_1' } });
+    // D-416 — with the event that started it.
+    expect(triggeredRunOf(withTrigger)).toEqual({
+      trigger: { kind: 'event_trigger', trigger_id: 'trg_1' }, event: withTrigger.event_kind,
+    });
     expect(triggeredRunOf({ ...withTrigger, ai_automation: context() })).toBeUndefined();
+  });
+});
+
+describe('2026-12-25 — a case whose sender only looks like someone the owner knows', () => {
+  const lookalike = { sender: 'ana@paypa1.com', of: 'paypal.com' };
+  it('each decision of its turn carries it, one that asks and one that runs, for the ask to say; the cell decides as before', () => {
+    const plain = decide(inside(), 'core.mail.send', 'write', ADMIT);
+    const said = decide(inside({ lookalike }), 'core.mail.send', 'write', ADMIT);
+    expect(said?.grid?.lookalike).toEqual(lookalike);
+    expect(plain?.grid).not.toHaveProperty('lookalike');
+    expect({ ...said, grid: { ...said!.grid!, lookalike: undefined } }).toEqual({ ...plain, grid: { ...plain!.grid!, lookalike: undefined } });
+    expect(decide(inside({ lookalike }), 'task-create', 'write', CEILING_ASK, { args: { title: 'Call back' } }))
+      .toMatchObject({ verdict: 'admit', grid: { action: 'run', lookalike } });
+  });
+
+  it('one that is no pair of an address and a domain is as none', () => {
+    for (const broken of [null, 'paypa1.com', {}, { sender: 'ana@paypa1.com' }, { sender: '', of: 'paypal.com' }, { sender: 'ana@paypa1.com', of: 7 }]) {
+      const got = decide(inside({ lookalike: broken as never }), 'core.mail.send', 'write', ADMIT);
+      expect(got?.grid).toBeDefined();
+      expect({ broken, carried: 'lookalike' in got!.grid! }).toEqual({ broken, carried: false });
+    }
+  });
+
+  it('a turn\'s source is made with it', () => {
+    const settings = { switched_over: true, grid: { preset: 'balanced' }, new_sender_floor: false } as const;
+    const made = (over: object) => aiAutomationTurnSource({ dish_id: 'dsh_1', recipe_id: 'desk', settings, case_id: 'c1', incident_rank: 'important', ...over });
+    expect(made({ lookalike }).ai_automation.lookalike).toEqual(lookalike);
+    expect(isExecutionSource(made({ lookalike }))).toBe(true);
+    expect(made({}).ai_automation).not.toHaveProperty('lookalike');
   });
 });
 

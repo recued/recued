@@ -54,7 +54,7 @@ for (const kind of ['task', 'note'] as const) test(`reviews and saves a contact 
       await editor(page, kind).locator('[data-form-field="due_at"]').fill('2030-11-01T09:45');
     } else {
       await expect(editor(page, kind).locator('[data-form-field="body"]')).toHaveValue('');
-      await expect(editor(page, kind).getByRole('combobox', { name: 'Related contact 1', exact: true })).toHaveValue(f.person.name!);
+      await expect(editor(page, kind).getByRole('combobox', { name: 'Related contacts 1', exact: true })).toHaveValue(f.person.name!);
       await editor(page, kind).locator('[data-form-field="body"]').fill('The next conversation needs a launch date.');
     }
     await editor(page, kind).getByRole('textbox', { name: 'Title', exact: true }).fill(`Reviewed contact ${kind}`);

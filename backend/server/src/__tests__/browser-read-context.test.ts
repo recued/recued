@@ -96,7 +96,7 @@ it('surfaces a successful browser data repair as the current retained result', (
   expect(next.browser_recovery).toMatchObject({ state: 'data_repair_completed', result_call: 2, attempts: 1,
     results: [{ step: 1, data_ref: ref, kind: 'array', source_complete: true, value_returned: true }] });
   expect(next.browser_recovery).not.toHaveProperty('next_call');
-  expect(Object.keys(next).indexOf('browser_recovery')).toBeLessThan(Object.keys(next).indexOf('prior_tool_calls'));
+  expect(Object.keys(next).indexOf('browser_recovery')).toBeGreaterThan(Object.keys(next).indexOf('prior_tool_calls'));
   expect(next.prior_tool_calls[1].result.output.render[0].data.data).toEqual(result.data);
   expect(packet([failed, completed('$input')]).browser_recovery).toBeUndefined();
   expect(packet([failed, completed('$observed', { ...result, done: 0 })]).browser_recovery).toBeUndefined();

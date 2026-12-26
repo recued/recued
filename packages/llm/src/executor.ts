@@ -1,21 +1,21 @@
-import { isAIBatchMode, isBatchCapableAISlug, isCoreSlug, isLlmRetryTime, normalizePiiFields } from '@recued/contracts';
+import { isAIBatchMode, isBatchCapableAISlug, isCoreSlug, isLlmRetryTime, LLM_NON_PAYLOAD_KEYS, normalizePiiFields } from '@recued/contracts';
 import type {
   AIBatchEntry,
   IngredientManifest,
   LLMRequirements,
   ModelHint,
-  PiiAliasableData,
   PiiFieldTag,
   WebChatTab,
 } from '@recued/contracts';
 import { openAiReasoningBudget } from './reasoning-budget.js';
 import {
-  aliasFields,
-  aliasFieldsBatch,
   createLedger,
-  restoreArgs,
+  hideInCall,
+  restoreArgsAndKeysWithAuthority,
+  withoutMadeUpStandIns,
   type Ledger,
   type PiiKnownValueSource,
+  type PiiOwnWords,
 } from '@recued/transforms';
 import type {
   AdapterRegistry,
@@ -35,14 +35,16 @@ import type {
   TokenUsageAttribution,
   UnavailableModel,
 } from './types.js';
-import { hasModalityDemand, LLMError, requiredModalities, stoppedAtOutputLimit } from './types.js';
+import { hasModalityDemand, LLMError, markOutputLimit, requiredModalities, stoppedAtOutputLimit } from './types.js';
 import { answeredByAnotherModel, failedCallResult, type SourceCallResult } from './call-outcome.js';
-import { computeMaxTokens, resolveThinking } from './router.js';
+import { computeMaxTokens, outputAllowance, resolveThinking, THINKING_OUTPUT_ALLOWANCE, windowRoom } from './router.js';
 import { inspectLLMOutput, type LLMOutputDiagnostics } from './output-diagnostics.js';
-import { buildContractedPrompt, buildUncontractedPrompt, isContractedSlug } from './prompts.js';
+import { buildContractedPrompt, buildUncontractedPrompt, isContractedSlug, tellOfStandIns, tellTheDay } from './prompts.js';
+import { writeOutTimes } from './written-times.js';
 import {
   parseContractedBatch,
   parseContractedOutput,
+  joinAnswerParts,
   parseJSONArray,
   parseJSONObject,
 } from './parse.js';
@@ -64,7 +66,15 @@ import {
   isSystemRoleRejection,
   isModelMissingRejection,
   isUnsupportedParameterRejection,
+  isOutputCapRejection,
+  isRateLimitRejection,
+  noteRoomNeeded,
+  noteRoomRefused,
   noteThinkingStepRefused,
+  noteWindowRoomNeeded,
+  noteWindowRoomRefused,
+  roomFor,
+  windowRoomFor,
   thinkingStep,
   systemRoleUnsupported,
   thinkingSwitchUnsupported,
@@ -120,6 +130,16 @@ export interface LLMProviderInvocation {
   match: Match;
   messages: LLMMessage[];
   options: LLMCompletionOptions;
+  /** The day the messages say it is (`OwnerClock.day`). */
+  today?: string | undefined;
+}
+
+/** What a workflow's AI step is told of time. */
+export interface OwnerClock {
+  /** The day it is for the owner, as "Friday, 25 December 2026" (`tellTheDay`). Absent for a kept sample of another day. */
+  readonly day?: string | undefined;
+  /** The zone the times in the step's data are written out in (`writeOutTimes`). */
+  readonly time_zone: string;
 }
 
 /** Dependencies the caller must supply. Kept narrow so tests can inject fakes. */
@@ -165,7 +185,7 @@ export interface LLMExecutorDeps {
    * A diagnostic failure never changes or repeats a paid completion. */
   onOutputDiagnostics?: (diagnostics: LLMOutputDiagnostics & {
     thinking_requested: 'on' | 'off' | 'default';
-    prompt_variant: 'base' | 'thinking_off';
+    prompt_variant: LLMPromptVariant;
     output_tokens: number;
   }) => void | Promise<void>;
   /** Host-only check immediately before EACH actual provider attempt, including
@@ -182,6 +202,20 @@ export interface LLMExecutorDeps {
    *  call. A getter, called only when the step tags present content; absent on
    *  hosts with no warehouse. */
   piiKnownValues?: () => PiiKnownValueSource | undefined;
+  /** A workflow's AI step: hide the people in everything it is given (`PiiCallShield`). */
+  piiShield?: PiiCallShield | undefined;
+  /** A workflow's AI step: the owner's day and clock. Absent for a call that says and writes them itself. */
+  ownerClock?: OwnerClock | undefined;
+}
+
+/** What makes `prepareLLMInput` hide the people the host knows in EVERY text of the call, and not only in the fields the
+ *  step declares. The host gives it for a workflow's AI step, while the owner's "hide people from the AI" is on. ⛔ Not for
+ *  a call that hides on its own, as Chat's do: its stand-ins are its session's. */
+export interface PiiCallShield {
+  /** The ledger of this one call: a copy of the run's (`PiiLedgerStore.fork`), or a fresh one. */
+  readonly ledger?: (() => Ledger) | undefined;
+  /** What the workflow says itself, apart from what its steps read. */
+  readonly own?: PiiOwnWords | undefined;
 }
 
 /** Execute a single LLM ingredient call.
@@ -270,6 +304,10 @@ export const completeWithFallbacks = async (
   slot: LLMSlot,
   messages: LLMMessage[],
   options: LLMCompletionOptions,
+  /** The plain cap (`computeMaxTokens`), for a caller that sends Recued's own cap (`outputAllowance`): a call that
+   *  stops at its cap is asked once more with more room, and a larger cap the endpoint refuses is asked again with
+   *  less. Test connection sends none, and is never asked again. */
+  plainCap?: number,
 ): Promise<LLMCompletionResult> => {
   // ⛔⛔ THE CONTEXT WINDOW IS LEARNED HERE, AND ONLY HERE, BECAUSE THIS IS THE
   //   ONE PLACE THAT KNOWS WHICH ENDPOINT WAS ASKED. A context refusal is built
@@ -290,15 +328,178 @@ export const completeWithFallbacks = async (
   //   Keeping one unit end to end makes the loop self-consistent and lets the
   //   estimator's conservatism cancel out on both sides.
   const attempted = estimateConservativeMessagesTokens(messages);
+  // 2026-12-20 — what this prompt leaves in the endpoint's known window (`windowRoom`), for a caller that sends Recued's
+  //   own cap. An endpoint whose room was not enough either is sent it, when it is more (§ Room to think).
+  const leftInWindow = plainCap === undefined ? undefined : windowRoom(slot, attempted);
+  const first = leftInWindow !== undefined && windowRoomFor(slot) && leftInWindow > options.max_tokens
+    ? { ...options, max_tokens: leftInWindow } : options;
+  // The cap the answer was asked with: `first`'s, or less once the endpoint refused it (`completeWithRoomFallback`).
+  const sent = { cap: first.max_tokens };
   try {
-    const result = await completeWithFallbacksInner(adapter, slot, messages, options);
-    noteContextAccepted(slot, attempted);
+    const result = await completeWithRoomFallback(adapter, slot, messages, first, options.max_tokens, plainCap, sent);
+    // 2026-12-21 — with the provider's count of it, so a budget floors only on an input that left the reply its room.
+    noteContextAccepted(slot, attempted, result.usage?.input_tokens);
     // 2026-11-20 — and how our estimate of this prompt compares with the provider's count of it (`noteTokenRatio`).
     noteTokenRatio(slot, attempted, result.usage?.input_tokens);
+    // 2026-12-19 — a model that thought inside its cap gets room from its next call (`endpoint-capabilities` § Room to think).
+    if ((result.usage?.reasoning_tokens ?? 0) > 0) noteRoomNeeded(slot);
+    // 2026-12-19 — and a reply cut short at its cap is asked once more with more room: 2026-12-20, any reply, not only one
+    //   that counted thinking, and one cut at room asked again with what its known window leaves (`withMoreRoomOnce`).
+    if (result.finish_reason === 'length') {
+      const again = await withMoreRoomOnce(adapter, slot, messages, options, plainCap, sent.cap, leftInWindow, result.usage);
+      if (again === undefined) return result;
+      if ('usage' in again) return again;
+      const last = await withThinkingOffOnce(adapter, slot, messages, options, plainCap, again.spent);
+      return last !== undefined && 'usage' in last ? last : { ...result, usage: last?.spent ?? again.spent };
+    }
     return result;
   } catch (e) {
     if (isContextOverflowRejection(e)) noteContextRefused(slot, attempted, e);
+    // A cap spent with no answer at all was spent thinking: room from now on, and (2026-12-19) for this call once more.
+    if (stoppedAtOutputLimit(e)) {
+      noteRoomNeeded(slot);
+      const spent = e.details?.usage as TokenUsage | undefined;
+      const again = await withMoreRoomOnce(adapter, slot, messages, options, plainCap, sent.cap, leftInWindow, spent);
+      if (again !== undefined && 'usage' in again) return again;
+      const last = await withThinkingOffOnce(adapter, slot, messages, options, plainCap, again?.spent ?? spent);
+      if (last !== undefined && 'usage' in last) return last;
+      const all = last?.spent ?? again?.spent;
+      if (all !== undefined) throw markOutputLimit(e, 'length', all);
+    }
     throw e;
+  }
+};
+
+/** 2026-12-19 (D-344 room to think; the owner's "if it is not working properly, meaning we have an implementation gap")
+ *  — a call that stopped at its cap, asked once more with the next room up, and only once (2026-12-25: then, with still
+ *  no answer, once with thinking off, `withThinkingOffOnce`):
+ *   · sent with the plain cap: room (`THINKING_OUTPUT_ALLOWANCE`), and room from the endpoint's next call. Without it,
+ *     the first call after a start that thinks at length lost its answer: case 1's check-in 26, the morning's first
+ *     reply a tool call that showed no thinking, then its answer cut at 4,000 by 3,570 tokens of it, and the owner's
+ *     suggestions said "The model reached its output limit before it could finish a valid response." 2026-12-20: ANY
+ *     reply stopped there, not only one that counted thinking. A provider that reports no thinking count, or a model
+ *     that writes its thinking into its answer, was cut and never asked again. The cost is a longer wait when the cut
+ *     came from a model repeating itself: it repeats up to room.
+ *   · sent with room: what the prompt leaves in the endpoint's known window (`windowRoom`), and the window's room from
+ *     its next call (2026-12-20). The need is noted even when the window is not known yet, so a window typed or stated
+ *     later is used at once; nothing is asked when it is not known, or leaves no more.
+ *   · sent with the window's room: nothing larger.
+ *  What both calls spent is counted (`spent`, or the answer's `usage`). Undefined, nothing asked: Test connection (no
+ *  `plainCap`), an endpoint that refuses the larger cap, a slot whose ceiling leaves none larger. */
+const withMoreRoomOnce = async (
+  adapter: LLMAdapter,
+  slot: LLMSlot,
+  messages: LLMMessage[],
+  options: LLMCompletionOptions,
+  plainCap: number | undefined,
+  sentCap: number,
+  leftInWindow: number | undefined,
+  spent: TokenUsage | undefined,
+): Promise<LLMCompletionResult | { spent: TokenUsage } | undefined> => {
+  if (plainCap === undefined) return undefined;
+  if (sentCap <= plainCap) {
+    noteRoomNeeded(slot);
+    if (!roomFor(slot)) return undefined;
+    const roomy = Math.max(sentCap, THINKING_OUTPUT_ALLOWANCE);
+    const room = slot.max_output_tokens == null ? roomy : Math.min(roomy, slot.max_output_tokens);
+    // A slot whose own ceiling is the plain cap has none larger.
+    if (room <= sentCap) return undefined;
+    return askOnceMore(adapter, slot, messages, options, room, spent, (e) => {
+      if (!isOutputCapRejection(e)) return false;
+      noteRoomRefused(slot);
+      return true;
+    });
+  }
+  noteWindowRoomNeeded(slot);
+  if (leftInWindow === undefined || leftInWindow <= sentCap || !windowRoomFor(slot)) return undefined;
+  return askOnceMore(adapter, slot, messages, options, leftInWindow, spent, (e) => {
+    if (!isOutputCapRejection(e) && !isRateLimitRejection(e)) return false;
+    noteWindowRoomRefused(slot);
+    return true;
+  });
+};
+
+/** 2026-12-25 (D-344 room to think) — a call that spent its cap on thinking with no answer, and more room did not help
+ *  or could not be given: asked a last time with thinking off, at the plain cap, which was sized for an answer. Case 1's
+ *  check-in 222: deepseek-flash settled what to suggest and went on thinking, 4,000 tokens and then 16,000, and the
+ *  morning had no suggestions; the first such morning in 222. An answer without thinking is worth more than none, also
+ *  to an owner who set thinking on: their setting stands for every other call. Not for Test connection (no `plainCap`),
+ *  a call sent with thinking off already, or an endpoint that refuses the switch. */
+const withThinkingOffOnce = async (
+  adapter: LLMAdapter,
+  slot: LLMSlot,
+  messages: LLMMessage[],
+  options: LLMCompletionOptions,
+  plainCap: number | undefined,
+  spent: TokenUsage | undefined,
+): Promise<LLMCompletionResult | { spent: TokenUsage } | undefined> =>
+  plainCap === undefined || options.thinking === false || thinkingSwitchUnsupported(slot) ? undefined
+    : askOnceMore(adapter, slot, messages, { ...options, thinking: false }, plainCap, spent, () => false);
+
+/** One more ask with `cap`. A refusal `refused` names (the larger cap's, noted by it) leaves the first reply standing;
+ *  spent again with no answer, both are counted and the first call's failure stands; cancelled by its caller while
+ *  asked again, the cancel, not the first reply, is the answer. */
+const askOnceMore = async (
+  adapter: LLMAdapter,
+  slot: LLMSlot,
+  messages: LLMMessage[],
+  options: LLMCompletionOptions,
+  cap: number,
+  spent: TokenUsage | undefined,
+  refused: (e: unknown) => boolean,
+): Promise<LLMCompletionResult | { spent: TokenUsage } | undefined> => {
+  const plus = (more: TokenUsage | undefined): TokenUsage | undefined => spent === undefined ? more
+    : more === undefined ? spent : addTokenUsage(spent, more);
+  try {
+    const result = await completeWithFallbacksInner(adapter, slot, messages, { ...options, max_tokens: cap });
+    return { ...result, usage: plus(result.usage) ?? result.usage };
+  } catch (retried) {
+    if (options.signal?.aborted === true) throw retried;
+    if (refused(retried)) return undefined;
+    if (stoppedAtOutputLimit(retried)) { const both = plus(retried.details?.usage as TokenUsage | undefined); return both ? { spent: both } : undefined; }
+    return undefined;
+  }
+};
+
+/** Two calls' usage as one: the counts added, the rest the later call's. */
+const addTokenUsage = (first: TokenUsage, later: TokenUsage): TokenUsage => {
+  const sum = (a: number | undefined, b: number | undefined): number | undefined => a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  const optional = (key: 'cache_read_input_tokens' | 'cache_write_input_tokens' | 'reasoning_tokens') => {
+    const value = sum(first[key], later[key]); return value === undefined ? {} : { [key]: value };
+  };
+  return { ...later, input_tokens: first.input_tokens + later.input_tokens, output_tokens: first.output_tokens + later.output_tokens,
+    total_tokens: first.total_tokens + later.total_tokens, ...optional('cache_read_input_tokens'), ...optional('cache_write_input_tokens'),
+    ...optional('reasoning_tokens') };
+};
+
+/** A larger cap the endpoint refuses (`isOutputCapRejection`) is refused before any answer, so nothing was generated or
+ *  billed: asked once more with less, and not offered again. 2026-12-20 — the window's room, refused or rate limited
+ *  (`isRateLimitRejection`: a provider that counts the cap against a per-minute limit), steps to room (`roomCap`), and
+ *  room to the plain cap. Below the context window's learning, so a window refused for the cap's sake is not taken for
+ *  the prompt's. `sent.cap` follows the cap the answer was asked with. */
+const completeWithRoomFallback = async (
+  adapter: LLMAdapter,
+  slot: LLMSlot,
+  messages: LLMMessage[],
+  options: LLMCompletionOptions,
+  roomCap: number,
+  plainCap: number | undefined,
+  sent: { cap: number },
+): Promise<LLMCompletionResult> => {
+  try {
+    return await completeWithFallbacksInner(adapter, slot, messages, options);
+  } catch (e) {
+    if (plainCap === undefined || options.max_tokens <= plainCap) throw e;
+    if (options.max_tokens > roomCap) {
+      if (!isOutputCapRejection(e) && !isRateLimitRejection(e)) throw e;
+      noteWindowRoomRefused(slot);
+      sent.cap = roomCap;
+      return completeWithRoomFallback(adapter, slot, messages, { ...options, max_tokens: roomCap }, roomCap, plainCap, sent);
+    }
+    if (!isOutputCapRejection(e)) throw e;
+    noteRoomRefused(slot);
+    sent.cap = plainCap;
+    return completeWithFallbacksInner(adapter, slot, messages, { ...options, max_tokens: plainCap });
   }
 };
 
@@ -358,12 +559,14 @@ const withThinkingStep = (slot: LLMSlot, options: LLMCompletionOptions): LLMComp
 /** The actual input normalization and privacy pass. Preparation calls this
  * without resolving bytes or invoking a provider. */
 /** `piiKnownValues` — the host's known-value matcher for `content`-tagged
- *  `llm.pii_fields` values. Every builder of a model request passes the same
- *  one: a reviewed run's request must equal the one it was reviewed as. */
+ *  `llm.pii_fields` values, and with `piiShield` for every text. Every builder of a model request passes the same
+ *  ones: a reviewed run's request must equal the one it was reviewed as. */
 export const prepareLLMInput = (
   manifest: IngredientManifest,
   input: Record<string, unknown>,
   piiKnownValues?: () => PiiKnownValueSource | undefined,
+  piiShield?: PiiCallShield,
+  ownerClock?: OwnerClock,
 ) => {
   // D-162 — a batch-capable ai-* call is in batch mode when `llm.data` is
   // an array and `llm.id_field` is a non-empty string. `ai-compare` is
@@ -409,7 +612,7 @@ export const prepareLLMInput = (
   // has no element to bind to, so reject it rather than guess. Per-element
   // batch media rides a reserved per-element `content_parts` field instead
   // (extracted below).
-  const contentParts = parseInputContentParts(input);
+  let contentParts = parseInputContentParts(input);
   if (contentParts.length > 0 && batchMode) {
     throw new LLMError(
       'AI_OUTPUT_INVALID',
@@ -423,7 +626,7 @@ export const prepareLLMInput = (
   // construction (zero model calls).
   if (batchMode && (input['llm.data'] as unknown[]).length === 0) {
     return { input, batchMode, contentParts, batchElementMedia: [], requireModalities: undefined,
-      empty: true, finishPii: <T>(result: T): T => result };
+      empty: true, rows: [] as unknown[], shows: false, finishPii: <T>(result: T): T => result };
   }
 
   // D-172 follow-on — per-element batch media. Each `llm.data[i]` MAY carry its
@@ -464,57 +667,81 @@ export const prepareLLMInput = (
     : contentParts;
   const requireModalities = requireModalitiesFromParts(mediaParts);
 
-  // Alias the tagged fields of `llm.data` before egress; the result is restored
-  // on exit (`finishPii`). D-162 batch mode (`llm.data` an array + non-empty
-  // `llm.id_field`) runs the list-wide `aliasFieldsBatch` so identical real
-  // values across elements share one alias number; single-object mode runs
-  // `aliasFields` (P6.1). A tagged PII `id_field` is aliased like any other
-  // field — and because the aliased list is swapped into `input` below, D-162's
-  // carry-through (which matches on the `id_field` VALUE — `mergeBatchResult`)
-  // runs entirely in alias space, so the aliased id rides through and restore
-  // runs last. (Caveat for a tagged-PII `id_field`: the NORMALIZING kinds —
-  // email/url lowercase, url drops the default port, phone/address strip
-  // formatting — can map two DISTINCT raw ids to one canonical, hence one alias
-  // (`Alice@Acme.com` + `alice@acme.com` → the same `m1@d1.invalid`). The N.2
-  // duplicate-id check in `buildContractedPrompt` then rejects the batch
-  // fail-closed — a stricter reject than un-aliased D-162, which would treat the
-  // two as distinct ids — never a raw-PII leak. One more reason a stable non-PII
-  // `id_field` is the recommended shape.)
-  // Best-effort — a tagged path absent from the data passes through
-  // (recipes read fields outside the ingredient contract); a malformed
-  // declaration already threw above. One ephemeral per-call ledger; no
-  // cross-step bridge. A `content` tag is also matched against the host's known
-  // values (D-316 amendment); if that match cannot complete, this throws and no
-  // model is called.
-  let piiLedger: Ledger | undefined;
-  if (piiFields.length > 0) {
-    piiLedger = createLedger('llm:single-step');
-    const aliasedData = batchMode
-      ? aliasFieldsBatch(
-        piiLedger, input['llm.data'] as readonly unknown[], piiFields, undefined, piiKnownValues,
-      )
-      : aliasFields(
-        piiLedger, input['llm.data'] as PiiAliasableData, piiFields, undefined, piiKnownValues,
-      );
-    input = { ...input, 'llm.data': aliasedData };
+  // Hide the people before anything leaves, by one ledger for the call; `finishPii` puts back in the answer what this call
+  // hid. With `piiShield`, in every text the model reads (`hideInCall`: why, and what stays); without it, in the fields of
+  // `llm.data` the step declares. A field declared but absent passes through (recipes read fields outside the ingredient
+  // contract); a malformed declaration already threw above. If the known values cannot be read, this throws and no model is
+  // called.
+  //
+  // A batch's rows are told apart by the hidden id, and each answer joins the row as the step gave it (`mergeBatchResult`).
+  // Two ids that differ only by what a kind normalizes (a trailing `/`, spaces in a phone number) can share one stand-in:
+  // the N.2 duplicate-id check then refuses the batch, so an id that is nobody's name or address is the better one.
+  const rows = batchMode ? input['llm.data'] as readonly unknown[] : [];
+  if (ownerClock !== undefined) {
+    const id = input['llm.id_field'];
+    input = Object.fromEntries(Object.entries(input).map(([key, value]) =>
+      [key, LLM_NON_PAYLOAD_KEYS.has(key) ? value : writeOutTimes(value, ownerClock.time_zone, typeof id === 'string' ? id : undefined)]));
   }
-  /** Restore this call's own output before it leaves the executor (single-step
-   *  P6). No-op when no ledger was minted. In batch mode the merged carry-through
-   *  array is restored as a whole — each element's aliased fields (including a
-   *  tagged `id_field` that rode through) plus any alias the model echoed in its
-   *  result fields. Best-effort like all restore: a model-INVENTED string that
-   *  happens to equal a minted alias is restored too (the same inherent
-   *  alias↔literal ambiguity the substrate carries — e.g. a contracted enum
-   *  value identical to a `pii.Person<N>` alias); accepted under the comfort-layer
-   *  stance. */
-  const finishPii = <T>(result: T): T => (piiLedger ? restoreArgs(piiLedger, result) : result);
+  let finishPii = <T>(result: T): T => result;
+  let shows = false;
+  if (piiShield !== undefined || piiFields.length > 0) {
+    // A text file by handle arrives as a part, and goes to the model as text.
+    const written = (parts: readonly ContentPart[]): string[] => parts.flatMap((part) => (part.type === 'text' ? [part.text] : []));
+    const rewritten = (parts: readonly ContentPart[], [...texts]: readonly string[]): ContentPart[] =>
+      parts.map((part) => (part.type === 'text' ? { ...part, text: texts.shift() ?? '' } : part));
+    const idField = input['llm.id_field'];
+    const { texts: read, authority, shows: shown } = hideInCall(
+      piiShield?.ledger?.() ?? { ...createLedger('llm:single-step'), keeps_spelling: true },
+      {
+        ...Object.fromEntries(Object.entries(input).filter(([key]) => !LLM_NON_PAYLOAD_KEYS.has(key))),
+        parts: written(contentParts),
+        media: batchElementMedia.map((element) => written(element.parts)),
+      },
+      {
+        everywhere: piiShield !== undefined,
+        knownValues: piiKnownValues,
+        ...(piiFields.length > 0 ? { tagged: { key: 'llm.data', fields: piiFields, batch: batchMode } } : {}),
+        ...(typeof idField === 'string' ? { idField } : {}),
+        own: piiShield?.own,
+      },
+    );
+    const { parts, media, ...texts } = read;
+    input = { ...input, ...texts };
+    contentParts = rewritten(contentParts, parts as string[]);
+    batchElementMedia = batchElementMedia.map((element, i) => ({ ...element, parts: rewritten(element.parts, (media as string[][])[i] ?? []) }));
+    // A call that hides on its own tells of its stand-ins itself.
+    shows = shown && piiShield !== undefined;
+    const told = shows;
+    if (told || authority.ledger.byKindBaseAlias.size > 0) {
+      finishPii = (result) => restoreArgsAndKeysWithAuthority(authority, told ? withoutMadeUpStandIns(result, read) : result);
+    }
+  }
 
-  return { input, batchMode, contentParts, batchElementMedia, requireModalities, empty: false, finishPii };
+  return { input, batchMode, contentParts, batchElementMedia, requireModalities, empty: false, rows, shows, finishPii };
 };
+
+/** The system prompts a caller may hand over beside its own, for a source that needs another: one that thinks off, and a
+ *  Claude, which declines a prompt that asks for its reasoning (2026-12-25, `chatClaudeSystemPrompt`). */
+const PROMPT_VARIANT_KEYS = {
+  thinking_off: 'llm.system_prompt_when_thinking_off',
+  claude: 'llm.system_prompt_for_claude',
+} as const;
+export type LLMPromptVariant = 'base' | keyof typeof PROMPT_VARIANT_KEYS;
+
+/** A Claude, whoever serves it and by which of its names: `claude-opus-5-6`, `anthropic/claude-sonnet-5.6`,
+ *  `us.anthropic.claude-…`, a proxy's `sonnet-4-5`. What stands before the last slash is a folder, not the model. An
+ *  endpoint that speaks Anthropic's protocol counts as one whatever its model is called: a Claude taken for another model
+ *  declines the request, another model taken for a Claude only has no room for its working. */
+const isClaude = (slot: Pick<LLMSlot, 'provider' | 'model'>): boolean => slot.provider === 'anthropic'
+  || /claude|\b(?:opus|sonnet|haiku|fable)\b/iu.test(slot.model.slice(slot.model.lastIndexOf('/') + 1));
+
+const promptVariantFor = (input: Readonly<Record<string, unknown>>, thinking: boolean | undefined, slot: LLMSlot): LLMPromptVariant =>
+  thinking === false && input[PROMPT_VARIANT_KEYS.thinking_off] !== undefined ? 'thinking_off'
+    : input[PROMPT_VARIANT_KEYS.claude] !== undefined && isClaude(slot) ? 'claude' : 'base';
 
 /** Shared prompt and options builder used by both execution and review. */
 export const buildLLMCompletionRequest = (manifest: IngredientManifest,
-  prepared: ReturnType<typeof prepareLLMInput>, match: Match, timeout_ms?: number,
+  prepared: ReturnType<typeof prepareLLMInput>, match: Match, timeout_ms?: number, today?: string,
 ): { contracted: boolean; messages: LLMMessage[]; options: LLMCompletionOptions } => {
   const { input, contentParts, batchMode, batchElementMedia } = prepared;
   const thinking = resolveThinking(match.resolved_hint, match.slot);
@@ -522,14 +749,13 @@ export const buildLLMCompletionRequest = (manifest: IngredientManifest,
   if (reasoningBudget !== undefined && (!Number.isSafeInteger(reasoningBudget) || Number(reasoningBudget) <= 0)) {
     throw new LLMError('AI_OUTPUT_INVALID', 'llm.reasoning_token_budget must be a positive safe integer');
   }
-  const offPrompt = input['llm.system_prompt_when_thinking_off'];
-  if (offPrompt !== undefined && typeof offPrompt !== 'string') {
-    throw new LLMError('AI_OUTPUT_INVALID', 'llm.system_prompt_when_thinking_off must be a string');
+  for (const key of Object.values(PROMPT_VARIANT_KEYS)) {
+    if (input[key] !== undefined && typeof input[key] !== 'string') throw new LLMError('AI_OUTPUT_INVALID', `${key} must be a string`);
   }
   // Select after routing, including pool/slot fallback. Protocol retries reuse
   // this prompt even if a provider does not support its native thinking switch.
-  const promptInput = thinking === false && offPrompt !== undefined
-    ? { ...input, 'llm.system_prompt': offPrompt } : input;
+  const variant = promptVariantFor(input, thinking, match.slot);
+  const promptInput = variant === 'base' ? input : { ...input, 'llm.system_prompt': input[PROMPT_VARIANT_KEYS[variant]] };
 
   const contracted = isContractedSlug(manifest.slug);
   const schema = input['llm.output_schema'];
@@ -538,9 +764,9 @@ export const buildLLMCompletionRequest = (manifest: IngredientManifest,
     || (schema as Record<string, unknown>).type !== 'object' || JSON.stringify(schema).length > 100_000)) {
     throw new LLMError('AI_OUTPUT_INVALID', 'llm.output_schema requires an uncontracted JSON object call and a bounded object schema');
   }
-  const messages: LLMMessage[] = contracted
+  const messages: LLMMessage[] = tellTheDay(tellOfStandIns(contracted
     ? buildContractedPrompt(manifest.slug, input)
-    : buildUncontractedPrompt(promptInput);
+    : buildUncontractedPrompt(promptInput), prepared.shows), today);
   if (schema !== undefined && !messages.some(message => /json/iu.test(message.content))) {
     // JSON-object fallback has the same provider requirement as native object
     // mode. Add the protocol instruction before multimodal content is attached.
@@ -574,7 +800,8 @@ export const buildLLMCompletionRequest = (manifest: IngredientManifest,
     contracted || input['llm.output_format'] === 'json';
   const options: LLMCompletionOptions = {
     model: match.slot.model,
-    max_tokens: computeMaxTokens(match.resolved_hint, match.slot),
+    // 2026-12-19 — with room to think for an endpoint seen thinking (`outputAllowance`).
+    max_tokens: outputAllowance(match.resolved_hint, match.slot),
     // D-344 — the owner's setting for the model, else reasoning for the `thinking` tier, else none.
     ...(thinking !== undefined ? { thinking } : {}),
     ...(reasoningBudget !== undefined ? { reasoning_token_budget: reasoningBudget as number } : {}),
@@ -618,10 +845,10 @@ export const executeLLM = async (
   input: Record<string, unknown>,
   deps: LLMExecutorDeps,
 ): Promise<unknown> => {
-  const prepared = prepareLLMInput(manifest, input, deps.piiKnownValues);
+  const prepared = prepareLLMInput(manifest, input, deps.piiKnownValues, deps.piiShield, deps.ownerClock);
   if (prepared.empty) return [];
   input = prepared.input;
-  const { batchMode, requireModalities, finishPii } = prepared;
+  const { batchMode, requireModalities, rows, finishPii } = prepared;
 
   const { requires, forceLayer, pinSlot, allowUpgrade, strategy, prefer } = describeLLMMatch(manifest, input, deps);
 
@@ -729,7 +956,7 @@ export const executeLLM = async (
     try {
       const adapter = deps.adapters(match.adapterKey);
       if (deps.signal?.aborted === true) throw new LLMError('AI_TIMEOUT', 'LLM call was cancelled');
-      const { contracted, messages, options } = buildLLMCompletionRequest(manifest, prepared, match, deps.timeout_ms);
+      const { contracted, messages, options } = buildLLMCompletionRequest(manifest, prepared, match, deps.timeout_ms, deps.ownerClock?.day);
       if (deps.signal !== undefined) options.signal = deps.signal;
       if (deps.dispatcher !== undefined) options.dispatcher = deps.dispatcher;
 
@@ -742,7 +969,7 @@ export const executeLLM = async (
         complete: async (slot, requestMessages, requestOptions) => {
           reachedProvider = false;
           if (deps.beforeComplete) {
-            await deps.beforeComplete({ match: { ...match, slot }, messages: requestMessages, options: requestOptions });
+            await deps.beforeComplete({ match: { ...match, slot }, messages: requestMessages, options: requestOptions, today: deps.ownerClock?.day });
           }
           // ⛔ No await from here to the provider call: the host's last checks run in `beforeDispatch`.
           deps.beforeDispatch?.();
@@ -780,7 +1007,7 @@ export const executeLLM = async (
       };
       let result: LLMCompletionResult;
       try {
-        result = await completeWithFallbacks(guarded, match.slot, messages, options);
+        result = await completeWithFallbacks(guarded, match.slot, messages, options, computeMaxTokens(match.resolved_hint, match.slot));
       } catch (e) {
         // ⚠ A reply that stopped at its limit before any answer was still generated, and billed, as
         // an answer is: counted like one. Before (2026-11-16), it counted nowhere.
@@ -795,8 +1022,7 @@ export const executeLLM = async (
         try {
           const diagnostic = { ...inspectLLMOutput(raw, result.finish_reason),
             thinking_requested: options.thinking === false ? 'off' as const : options.thinking === true ? 'on' as const : 'default' as const,
-            prompt_variant: options.thinking === false && typeof input['llm.system_prompt_when_thinking_off'] === 'string'
-              ? 'thinking_off' as const : 'base' as const,
+            prompt_variant: promptVariantFor(input, options.thinking, match.slot),
             output_tokens: result.usage.output_tokens };
           void Promise.resolve(deps.onOutputDiagnostics(diagnostic)).catch(() => undefined);
         } catch { /* Diagnostics cannot fail an otherwise usable completion. */ }
@@ -831,8 +1057,8 @@ export const executeLLM = async (
           // merge against `llm.data`. A null is mapped to the same terminal
           // AI_OUTPUT_INVALID path single mode uses (N.6); the retry model
           // is unchanged.
-          const merged = mergeBatchResult(manifest.slug, input, raw);
-          if (merged) return finishPii(merged);
+          const merged = mergeBatchResult(manifest.slug, input, raw, rows, finishPii);
+          if (merged) return merged;
           throw new LLMError(
             'AI_OUTPUT_INVALID',
             `${manifest.slug} batch output validation failed — provider returned an invalid or incomplete JSON array for the contracted schema`,
@@ -850,7 +1076,7 @@ export const executeLLM = async (
 
       if (input['llm.output_format'] === 'json') {
         try {
-          return JSON.parse(raw);
+          return finishPii(JSON.parse(raw));
         } catch {
           // Provider ignored the JSON-only instruction and wrapped the JSON in
           // a markdown ```json fence (or added surrounding prose) — common with
@@ -863,13 +1089,13 @@ export const executeLLM = async (
           // greedily grab a fenced array's first element. Then fall to an object
           // (the chat AIOutput + ai-prompt json common case).
           const arr = parseJSONArray(raw);
-          if (arr) return arr;
+          if (arr) return finishPii(arr);
           const obj = parseJSONObject(raw);
-          if (obj) return obj;
-          return raw;
+          if (obj) return finishPii(joinAnswerParts(raw, obj));
+          return finishPii(raw);
         }
       }
-      return raw;
+      return finishPii(raw);
     } catch (e) {
       // D-343 — cancelled by its caller: no other provider, and no source marked as limited.
       if (deps.signal?.aborted === true) throw e;
@@ -926,6 +1152,10 @@ const redactMatchSecrets = (match: Match): Match => {
  *  (N.4); `id_field` itself is carried from the input element (N.2 forbids
  *  it from naming a result field).
  *
+ *  `rows` are the elements as the step gave them, `input['llm.data']` as the
+ *  model read them: only the model's fields have stand-ins to put back
+ *  (`finishPii`), so a row comes out exactly as it went in.
+ *
  *  Returns null — the caller maps it to `AI_OUTPUT_INVALID` — on any N.6
  *  failure: a parser-side reject (`parseContractedBatch` — bad array, bad
  *  entry, duplicate id), a model entry missing for an input id, or a model
@@ -938,16 +1168,18 @@ const mergeBatchResult = (
   slug: string,
   input: Record<string, unknown>,
   raw: string,
+  rows: readonly unknown[],
+  finishPii: <T>(result: T) => T,
 ): AIBatchEntry[] | null => {
   const idField = input['llm.id_field'] as string;
   const data = input['llm.data'] as Record<string, unknown>[];
   const byId = parseContractedBatch(slug, raw, idField);
   if (!byId) return null;
   const merged: AIBatchEntry[] = [];
-  for (const element of data) {
+  for (const [i, element] of data.entries()) {
     const resultFields = byId.get(element[idField]);
     if (resultFields === undefined) return null; // N.6 — no model entry for this input id
-    merged.push({ ...element, ...resultFields });
+    merged.push({ ...(rows[i] as Record<string, unknown>), ...finishPii(resultFields) });
   }
   // N.6 — a model id absent from `llm.data`. Input ids are unique (N.2,
   // enforced at prompt-build); once every input element has resolved above,

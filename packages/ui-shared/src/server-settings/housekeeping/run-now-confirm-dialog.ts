@@ -16,6 +16,7 @@
  *
  *  Spec: D-123 §5.3 + D-132 §A.6. */
 
+import { jobName } from './job-name.js';
 import type {
   EnrichmentPoolPolicy,
   HousekeepingScopeReadEntry,
@@ -170,7 +171,7 @@ export const renderHousekeepingRunNowConfirmDialog = (
     }
   } else {
     body = `
-      <p>Run task <code>${e(task.meta.id)}</code> now? This bypasses the idle gate but honours the cycle budget.</p>
+      <p>Run ${e(jobName(task.meta.id))} now? It will start without waiting for idle time and keep to the usual budget.</p>
     `;
   }
 

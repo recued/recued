@@ -43,7 +43,7 @@
  */
 
 import {
-  BATCH_ARGS_PREVIEW_MAX_BYTES,
+  heldArgsPreview,
   cliToolPolicyOfRuntime,
   CHUNKED_UPLOAD_WIRE_PREFIX,
   CHUNKED_UPLOAD_WIRE_WALK_KEY,
@@ -74,6 +74,7 @@ import {
   mergeRoleResults,
   CLI_REACHABILITY_OWNER_PRINCIPAL,
   type ProgramSwitchDetail,
+  opGrantEntry,
   cliPrincipalFromExecutionSource,
   contractUnavailableSentence,
   projectResolvedArgs,
@@ -96,7 +97,7 @@ import {
   recordsPrincipalFromExecutionSource,
   CONNECTION_NOT_ADMITTED_DETAIL,
   chainMayStandIn,
-  aiAutomationOf,
+  aiAutomationOf, aiAutomationTurnBookingOf,
   authorAlwaysOf,
   gridAdmission,
   operationTermsOf,
@@ -112,6 +113,8 @@ import {
   decideAiAutomationRead,
   senderRecordsOnly,
   type AiAutomationReadDecision,
+  // D-419 slice 3 — what a goal's own turn would send or change asks every time.
+  goalWakeOf,
   reviewedEachTime,
   RISK_TIER_RANK,
   type AdmissionDecision,
@@ -191,17 +194,20 @@ import {
   ownerCheckRecordOf,
   ownerCheckChains,
   ownerCheckFallsThrough,
+  vendorLabel,
 } from '@recued/contracts';
 // D-217 § 9.8 — the walk's plan lives in `@recued/ingredients` (the sequencer
 // that drives it is the connection adapter). engine → ingredients is the
 // allowed direction of the project graph; the engine reaches in only for
-// `planChunkedUpload`, to size the act before it dispatches.
-import { planChunkedUpload } from '@recued/ingredients';
+// `planChunkedUpload`, to size the act before it dispatches, and for the reader
+// of an app's no (`graphql-refusal.ts`), which the adapter cleans of its keys.
+import { graphqlRefusal, graphqlRefusalLine, planChunkedUpload } from '@recued/ingredients';
 import {
   assertNestedRunCompleted,
   assertNoRecipeCycle,
   extendHeldRecipes,
 } from './local-recipe-cycle.js';
+import { stoppedReading } from './list-coverage.js';
 import { throwIfRunKilled } from './lane.js';
 import type {
   ApiExecutionBinding,
@@ -471,7 +477,7 @@ interface CliRefusal {
 }
 
 /** Why an action was refused `operation_not_granted`, so the sentence can name
- *  where to change it. `principal`: the owner's own runs and schedules
+ *  where to change it. `principal`: the owner's own runs and automations
  *  (`user_self`), a contract, or `null` when the run names no principal. `rule`:
  *  the decision allowed it until a rule under "Rules for every contract"
  *  (`contract.override`, a "Never allow it") denied it. `connection`: a
@@ -480,6 +486,8 @@ interface GrantRefusal {
   principal: string | null;
   rule: boolean;
   connection: boolean;
+  /** 2026-12-24 — a pack's action on its own records, off for the owner since the install: their own switch turns it on. */
+  switched_off: boolean;
 }
 
 /** One plain sentence per deny reason: what an owner reads in a run's output
@@ -488,7 +496,7 @@ interface GrantRefusal {
  *
  *  A cli op names no connection, because it has none (the old wording printed
  *  `on connection 'undefined'`). Its switched-off sentence follows the run's
- *  principal: the owner's own runs and schedules read the owner's switch,
+ *  principal: the owner's own runs and automations read the owner's switch,
  *  "Self (you)" on the pack's Access tab (`pack-access-controls.ts`); a
  *  contract's runs read that contract's switch on the same tab; any other run
  *  can never reach a cli op. Only that reason names a remedy, because only its
@@ -510,7 +518,7 @@ const REFUSAL_SENTENCES: Record<
     }
     // D-346 follow-up — any contract but the owner's reads only that it is not available.
     if (typeof cli?.principal === 'string') return contractUnavailableSentence(op);
-    return `${op} runs a program on your server, which only your own runs, your schedules `
+    return `${op} runs a program on your server, which only your own runs, automations you switched on `
       + 'and contracts you allow can do, so it did not run.';
   },
   operation_not_declared: (op) => `Its pack has no action named ${op}, so nothing ran.`,
@@ -522,8 +530,9 @@ const REFUSAL_SENTENCES: Record<
   // switched-off program does. With the operation-group gate off (2026-08-07),
   // this reaches a connection action through a rule under "Rules for every
   // contract" that says "Never allow it"; a missing grant reaches it only if that
-  // gate comes back. A Records action and a recipe calling another are granted
-  // elsewhere, and keep the plain sentence unless a rule denied them.
+  // gate comes back. A pack's action on its own records names it too since 2026-12-24,
+  // when that switch began to decide it; a recipe calling another is granted elsewhere,
+  // and keeps the plain sentence unless a rule denied it.
   operation_not_granted: (op, connection, _cli, grant) => {
     const RULES = 'Rules for every contract, on the Contracts page';
     if (grant?.rule === true) {
@@ -536,13 +545,13 @@ const REFUSAL_SENTENCES: Record<
         : `${op} is not allowed, so it did not run: a rule says never to allow it. `
           + `The owner can remove that rule under ${RULES}.`;
     }
-    if (grant?.connection === true && grant.principal === CLI_REACHABILITY_OWNER_PRINCIPAL) {
+    if (grant?.switched_off === true || (grant?.connection === true && grant.principal === CLI_REACHABILITY_OWNER_PRINCIPAL)) {
       return `${op} is not allowed${connection !== undefined ? ` on connection ${connection}` : ''} for you, so it did not run. `
         + 'To use it, open its pack in Packs and turn it on under Self (you) on the Access tab.';
     }
     // Any contract but the owner's reads only that it is not available (the owner's ruling).
-    // ⛔ Not the owner's own: `user_self` is a principal string too, and a Records action or a
-    // recipe calling another that the owner may not run keeps the plain sentence below.
+    // ⛔ Not the owner's own: `user_self` is a principal string too, and a recipe calling another that the owner may
+    // not run keeps the plain sentence below, as a Records action does when more than its switch refuses it.
     if (typeof grant?.principal === 'string' && grant.principal !== CLI_REACHABILITY_OWNER_PRINCIPAL) {
       return contractUnavailableSentence(op);
     }
@@ -1892,8 +1901,20 @@ const followPagination = async (
   // the projection reads the full set. Truncation is never silent — `truncated` rides
   // the audit row.
   if (pages === 1 && !truncated) return { result: a.firstResult, pages_fetched: 1 };
+  const result = setByPath(lastPage, recordsPath, merged);
+  if (truncated) {
+    // An offset is computed even for a full last page. Only a next link, a positive flag or a
+    // record actually left out proves another result exists.
+    const style = operationPagination?.style;
+    const sure = overflow || style === 'graphql_relay' || style === 'link_header'
+      || (operationPagination?.style === 'body_cursor' && operationPagination.next_when !== undefined)
+      || (operationPagination?.style === 'query_token' && operationPagination.done_when !== undefined)
+      || (step.kind === 'next' && (style === 'next_path' || style === 'query_token_link'
+        || legacyStyle === 'hubspot_after' || legacyStyle === 'soql_query_locator'));
+    stoppedReading(result, recordsPath, sure);
+  }
   return {
-    result: setByPath(lastPage, recordsPath, merged),
+    result,
     pages_fetched: pages,
     ...(truncated ? { truncated: true } : {}),
   };
@@ -1990,7 +2011,9 @@ const readRecordsSearch = async (
 //  at the binding's `result_data_path` (default `data`) and FAILS the step when
 //  it is null/absent (fail-when-data-null), surfacing the response `errors[]`.
 //  Partial data (a present-but-nulls payload) is tolerated — the recipe sees
-//  the nulls and any `errors` stay on `result.errors`.
+//  the nulls and any `errors` stay on `result.errors`. ⛔ Not for a change: one
+//  that says no inside its answer, or left every field empty beside `errors`, was
+//  told as done (D-428 § 5.3, `graphqlFailure`).
 
 /** Summarize a GraphQL response's top-level `errors[]` for the
  *  fail-when-data-null message. Joins the first few `message` strings, bounded
@@ -2000,9 +2023,8 @@ const readRecordsSearch = async (
 const GRAPHQL_ERROR_MESSAGES_MAX = 3;
 const GRAPHQL_ERROR_MESSAGE_MAX_CHARS = 200;
 const GRAPHQL_ERROR_DETAIL_MAX_CHARS = 500;
-const graphqlErrorDetail = (body: unknown): string | undefined => {
-  const errors = getOwnByPath(body, ['errors']);
-  if (!Array.isArray(errors) || errors.length === 0) return undefined;
+const graphqlErrorDetail = (errors: readonly unknown[]): string | undefined => {
+  if (errors.length === 0) return undefined;
   const messages = errors.slice(0, GRAPHQL_ERROR_MESSAGES_MAX).map((e) => {
     const m = e !== null && typeof e === 'object'
       ? (e as Record<string, unknown>).message
@@ -2021,6 +2043,54 @@ const graphqlErrorDetail = (body: unknown): string | undefined => {
   return joined.length > GRAPHQL_ERROR_DETAIL_MAX_CHARS
     ? `${joined.slice(0, GRAPHQL_ERROR_DETAIL_MAX_CHARS)}…`
     : joined;
+};
+
+/** The first three usable messages, for a change. A read keeps its diagnostic above. */
+const graphqlWords = (errors: readonly unknown[]): string => {
+  const words: string[] = [];
+  for (const error of errors) {
+    if (error === null || typeof error !== 'object') continue;
+    const line = answerLine(graphqlRefusalLine(error as Record<string, unknown>) ?? '', GRAPHQL_ERROR_MESSAGE_MAX_CHARS);
+    if (line) words.push(line);
+    if (words.length === GRAPHQL_ERROR_MESSAGES_MAX) break;
+  }
+  return answerLine(words.join('; '), GRAPHQL_ERROR_DETAIL_MAX_CHARS);
+};
+
+/** What a run says when an app turned one of its changes down. The owner reads it on the run's page, and the AI that
+ *  started the run reads it too. As in Chat (`app-change-error.ts`), an app's no is no proof that nothing was done.
+ *  ⚠ Model-facing (chat-prompt log). */
+const appSaidNo = (slug: string, words: string): string =>
+  `${vendorLabel(slug)} answered${words ? `: “${words}”` : ' with an error and gave no reason.'} Recued cannot tell whether `
+  + 'any of it was done, so look there before you run it again.';
+
+/** A query changes nothing, whatever risk its owner gives it. */
+const isGraphqlChange = (binding: GraphQLExecutionBinding, risk: OperationRiskTier): boolean =>
+  binding.operation_type === 'mutation' && risk !== 'read';
+
+/** What went wrong by the app's own answer (nothing when it gave no reason), or undefined when the answer is a result.
+ *  One reader for the step and for the record of the call, so a failed step never stands beside a change "that went
+ *  through".
+ *
+ *  A null or absent payload fails any operation. The rest is about a change (D-428 § 5.3): an answer that says no inside
+ *  itself (`graphqlRefusal`), and one whose every field is empty beside `errors`. A field with a value beside `errors`
+ *  (even false or zero) stays the partial result it was. */
+const graphqlFailure = (
+  answer: unknown,
+  binding: GraphQLExecutionBinding,
+  risk: OperationRiskTier,
+): readonly unknown[] | undefined => {
+  const body = getOwnByPath(answer, ['result']);
+  const data = getOwnByPath(body, pathSegments(binding.result_data_path ?? 'data'));
+  const top = getOwnByPath(body, ['errors']);
+  // Their `path` names the field of the answer, not what to correct.
+  const errors = Array.isArray(top) ? top.map(error => ({ message: getOwnByPath(error, ['message']) })) : [];
+  const change = isGraphqlChange(binding, risk);
+  const refused = change ? graphqlRefusal(body, binding.query) : undefined;
+  if (refused !== undefined) return [...refused, ...errors];
+  if (data === null || data === undefined) return errors;
+  const empty = typeof data === 'object' && Object.values(data).every(value => value === null || value === undefined);
+  return change && empty && !Array.isArray(data) && errors.length > 0 ? errors : undefined;
 };
 
 // ── Transport protocol executors (D-192 Gate E′ Gap 4a) ─────────────────────
@@ -2060,6 +2130,9 @@ type ProtocolResponseOutcome =
        *  classifier included. `failure_mode` already distinguished them, but it
        *  goes only to the AUDIT row; nothing on the error the caller sees. */
       readonly error_code?: RecipeErrorCode;
+      readonly mcp_tool_result_error?: true;
+      /** D-428 §5.3 — the app answered. Empty when it supplied no words. */
+      readonly app_words?: string;
     };
 
 /** Everything a protocol's `adaptResponse` needs — the executor's first result
@@ -2116,6 +2189,10 @@ interface ProtocolExecutor<B extends ApiExecutionBinding = ApiExecutionBinding> 
   /** OPTIONAL in-place tweak of the built wire input before dispatch (rest
    *  read-tier page size). Omitted by protocols that need none. */
   beforeDispatch?(input: Record<string, unknown>, a: ProtocolBeforeDispatchArgs): void;
+  /** D-428 § 5.3 — whether an answer with a good status says the app did not do it. The record of the call asks
+   *  this (`StepMeta.surface_refused`): it is written below, where no protocol is known. Must agree with
+   *  `adaptResponse`. Omitted by a protocol whose status says it all. */
+  refused?(answer: unknown, binding: B, risk: OperationRiskTier): boolean;
   /** Adapt the executor's first result into the normalized outcome (graphql
    *  fail-when-data-null envelope; rest response_capture-or-pagination). A
    *  protocol needing no response shaping returns `{ kind: 'ok', result:
@@ -2240,6 +2317,7 @@ const GRAPHQL_PROTOCOL_EXECUTOR: ProtocolExecutor<GraphQLExecutionBinding> = {
       (vars as Record<string, unknown>)[pagination.page_size.variable] = pagination.page_size.value;
     }
   },
+  refused: (answer, binding, risk) => graphqlFailure(answer, binding, risk) !== undefined,
   adaptResponse: async (a) => {
     // D-192 Gate E′ — GraphQL response envelope (fail-when-data-null). GraphQL
     // returns HTTP 200 even when the operation failed, so a null/absent data
@@ -2251,26 +2329,21 @@ const GRAPHQL_PROTOCOL_EXECUTOR: ProtocolExecutor<GraphQLExecutionBinding> = {
     // binding-owned `result_data_path` naming `__proto__`/`toString` reads
     // `undefined` (→ fail) instead of a truthy inherited value.
     //
-    // KNOWN LIMITATION (Gap 4b, deferred): this classification runs AFTER
-    // `ctx.ingredientExecutor` returns, i.e. OUTSIDE the commit-gateway wrap — so
-    // a graphql failure here still leaves the inner dispatch's commit `succeeded`
-    // (the commit gateway treats HTTP 200 as success and cannot parse a
-    // `{data,errors}` body without coupling graphql into the generic transport,
-    // which §0.5 forbids). NOT a regression — before this gate a graphql
-    // `data:null` was a silent success at BOTH the commit AND the step. The clean
-    // fix runs graphql classification inside the per-protocol executor at the
-    // dispatch/commit boundary so the commit sees the failure too. Real impact is
-    // narrow (Linear returns HTTP 400 for a bad query → the transport already
-    // fails the commit; only a vendor returning 200 + `{errors, data:null}` on a
-    // genuine failure bites).
-    const body = getOwnByPath(a.firstResult, ['result']);
-    const dataPath = a.binding.result_data_path ?? 'data';
-    const dataPayload = getOwnByPath(body, pathSegments(dataPath));
-    if (dataPayload === null || dataPayload === undefined) {
-      const detail = graphqlErrorDetail(body);
+    // This runs after `ctx.ingredientExecutor` returns, so the record of the call
+    // is written by then. `refused` above tells it the same thing from the same
+    // reader (`graphqlFailure`).
+    const risk = a.resolution.effective_risk_tier;
+    const errors = graphqlFailure(a.firstResult, a.binding, risk);
+    if (errors !== undefined) {
+      const failed = { kind: 'fail', failure_mode: 'graphql_error',
+        ...(getOwnByPath(a.firstResult, ['result']) !== undefined ? { app_words: graphqlWords(errors) } : {}) } as const;
+      if (isGraphqlChange(a.binding, risk) && failed.app_words !== undefined) {
+        return { ...failed, error_code: 'API_REFUSED', message: appSaidNo(a.slug, failed.app_words) };
+      }
+      const dataPath = a.binding.result_data_path ?? 'data';
+      const detail = graphqlErrorDetail(errors);
       return {
-        kind: 'fail',
-        failure_mode: 'graphql_error',
+        ...failed,
         message:
           `D-165 gateway: graphql operation '${a.resolution.operation_id}' on connection `
           + `'${a.call.connection_name}' returned no data at `
@@ -2319,6 +2392,7 @@ const MCP_PROTOCOL_EXECUTOR: ProtocolExecutor<McpExecutionBinding> = {
   producesDispatch: () => true,
   buildDispatchInput: (binding, args, connectionName) =>
     buildMcpDispatchInput(binding, args, connectionName),
+  refused: (answer) => getOwnByPath(answer, ['status']) === 'tool_error',
   adaptResponse: async (a) => {
     // ⛔ A tool that RAN and RAISED must not read as success. The
     // `connection.mcp` handler maps a JSON-RPC error envelope to
@@ -2327,23 +2401,23 @@ const MCP_PROTOCOL_EXECUTOR: ProtocolExecutor<McpExecutionBinding> = {
     // cannot see the failure and the step would otherwise succeed with an error
     // object in `result`. Classify it here.
     //
-    // KNOWN LIMITATION (inherited from the graphql arm, same cause): this runs
-    // AFTER `ctx.ingredientExecutor` returns, i.e. OUTSIDE the commit-gateway
-    // wrap — so the inner dispatch's commit still records `succeeded`. The step
-    // fails, the commit does not. Not a regression (before this arm existed
-    // there was no mcp dispatch at all), and the clean fix is the same one that
-    // arm names: classify inside the protocol executor at the dispatch/commit
-    // boundary.
+    // The record of the call is written by now; `refused` above tells it the same.
     const status = getOwnByPath(a.firstResult, ['status']);
     if (status === 'tool_error') {
-      const detail = mcpToolErrorDetail(getOwnByPath(a.firstResult, ['result']));
+      const result = getOwnByPath(a.firstResult, ['result']);
+      const detail = mcpToolErrorDetail(result);
       return {
         kind: 'fail',
         failure_mode: 'mcp_tool_error',
+        app_words: mcpToolErrorDetail(result, true),
         // § 21 — REACHED AND REFUSED, which is not a network problem. This is
         // what lets `NETWORK_ERROR` go back to meaning what it says, and with it
         // `unavailable` (come back later) vs `error` (a human must look).
         error_code: 'MCP_TOOL_ERROR',
+        // CallToolResult.isError proves the reader answered at the tool level.
+        ...(getOwnByPath(result, ['isError']) === true && typeof getOwnByPath(result, ['code']) !== 'number'
+          ? { mcp_tool_result_error: true }
+          : {}),
         message:
           `D-165 gateway: mcp operation '${a.resolution.operation_id}' on connection `
           + `'${a.call.connection_name}' invoked tool '${a.binding.tool}' and the server `
@@ -2383,8 +2457,17 @@ const MCP_PROTOCOL_EXECUTOR: ProtocolExecutor<McpExecutionBinding> = {
  *  This is that link. */
 const MCP_TOOL_ERROR_DETAIL_MAX = 600;
 
-const mcpToolErrorDetail = (err: unknown): string => {
-  if (typeof err === 'string') return err;
+/** D-428 §5.3 — only the app's words, separate from the diagnostic with the operation and connection.
+ *  The transport has removed its own keys before either cut. Count characters, not UTF-16 units. */
+const answerLine = (words: string, max: number): string => {
+  const line = words.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim();
+  if (line.length <= max) return line;
+  const chars = Array.from(line.slice(0, 2 * max + 1));
+  return chars.length > max ? chars.slice(0, max - 1).join('').trimEnd() + '…' : line;
+};
+
+const mcpToolErrorDetail = (err: unknown, wordsOnly = false): string => {
+  if (typeof err === 'string') return wordsOnly ? answerLine(err, MCP_TOOL_ERROR_DETAIL_MAX) : err;
   if (err === null || typeof err !== 'object') return '';
   const parts: string[] = [];
   // The MCP tool-failure shape first — it is the one servers actually send.
@@ -2400,6 +2483,7 @@ const mcpToolErrorDetail = (err: unknown): string => {
   const message = getOwnByPath(err, ['message']);
   const code = getOwnByPath(err, ['code']);
   if (typeof message === 'string' && message.length > 0) parts.push(message);
+  if (wordsOnly) return answerLine(parts.join(' '), MCP_TOOL_ERROR_DETAIL_MAX);
   if (typeof code === 'number') parts.push(`code ${code}`);
   // ⚠ CAP IT — this string is PEER-SUPPLIED and lands in a step-failure message
   // and an audit row. A peer's own success envelope runs ~800 characters, and a
@@ -2629,7 +2713,7 @@ const checkReadArgs = (map: Readonly<Record<string, string>>, args: Record<strin
 const refusalByFreeTime = async (
   ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string, operationId: string,
   terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>, stepMeta: StepMeta | undefined,
-  preparedReads: ReadonlyMap<OpTermDeclaration, unknown>,
+  preparedReads: ReadonlyMap<OpTermDeclaration, unknown>, checkedStart: (at: number) => void,
 ): Promise<OpTermRefusal | undefined> => {
   const read = recuedBookingFreeTime(operationId);
   const declaration = (terms ?? []).find((each) => each.term === 'make_booking');
@@ -2641,6 +2725,7 @@ const refusalByFreeTime = async (
   if ('skip' in plan) return undefined;
   if ('refusal' in plan) return plan.refusal;
   const listed = await readForTermCheck(ctx, manifest, slug, connectionName, read.op, { ...plan.args }, stepMeta);
+  checkedStart(plan.at);
   return bookingFreeTimeRefusal({ read, at: plan.at, listed });
 };
 
@@ -3400,14 +3485,17 @@ const runCatalogOperationInner = async (
       )
     : null;
   let recordsReachable = false;
+  let recordsSwitchedOff = false;
   if (recordsBinding !== undefined) {
     try {
-      recordsReachable = ctx.recordsReachabilityResolver?.(
+      const answer = ctx.recordsReachabilityResolver?.(
         recordsPrincipal,
         slug,
         call.operation_id,
         recordsBinding,
-      ) ?? false;
+      );
+      recordsReachable = answer === true;
+      recordsSwitchedOff = answer === 'switched_off';
     } catch {
       recordsReachable = false;
     }
@@ -3437,10 +3525,9 @@ const runCatalogOperationInner = async (
         catalog_slug: slug,
       }
     : isLocalRecipeOp
-      ? {
-          allowed_operations: localRecipeReachable ? [call.operation_id] : [],
-          catalog_slug: slug,
-        }
+      // D-428 § 5.3 (7) — no recipe of this server has that name: what the step lacks is a connection to the server that has
+      // the tool (`no_connection_profile`), and not a permission. "Not allowed" sent the owner to a switch that was on.
+      ? localRecipeReachable ? { allowed_operations: [call.operation_id], catalog_slug: slug } : null
       : profile;
 
   // D-182 §7.2 (increment 3, ENFORCED) — the per-contract cli reachability
@@ -3448,10 +3535,10 @@ const runCatalogOperationInner = async (
   // OPERATION? cli is connection-less + pack-only, so admission is a
   // (contract × pack-op) grant keyed on the op id — NOT the risk tier. Principal =
   // the run's FULL execution source mapped via `cliPrincipalFromExecutionSource`
-  // (a contract-in-force wins first; else the unrestricted owner or a complete
-  // owner-schedule source; else `null` ⇒ deny). Passing the full source is
-  // load-bearing: D-215 owner schedules are deliberately contract-free and are
-  // distinguishable from other `system` work only by channel provenance.
+  // (a contract-in-force wins first; else the unrestricted owner or the run of an
+  // automation they switched on; else `null` ⇒ deny). Passing the full source is
+  // load-bearing: D-215 owner automations are deliberately contract-free and are
+  // distinguishable from other `system` work only by what their host stamps on it.
   // Risk tier stays computed below ONLY for the approval/notification stage
   // (write/destructive → ask the owner) — it never gates here. An UNDECLARED op
   // (no manifest entry → no risk) is skipped (the resolver returns
@@ -3621,6 +3708,7 @@ const runCatalogOperationInner = async (
   // same call goes through once the owner fixes the record (rule 12), and no "do it anyway" exists. An op whose terms
   // declare no Settles read is not checked; a call the access check already refused is not read for.
   // D-410 slice 8 — the Prepared elsewhere reads the checks made, for the ledger of payouts after the call.
+  let checkedBookingStart: number | undefined;
   const preparedReads = new Map<OpTermDeclaration, unknown>();
   if (tightenedResolution.verdict !== 'deny') {
     const checked = termsCheckedAgainstRecords(operationTerms);
@@ -3645,7 +3733,7 @@ const runCatalogOperationInner = async (
       : undefined;
     // D-410 part 5c — and a booking's time must be one of the vendor's free times (§7.5).
     refusal ??= await refusalByFreeTime(ctx, manifest, slug, connectionName, qualifiedOpId, operationTerms, originalArgs,
-      stepMeta, preparedReads);
+      stepMeta, preparedReads, at => { checkedBookingStart = at; });
     // D-410 slice 12a, step 1 — THE STOP LIST HOLDS (Purpose, §3.2): a message the op's terms declare outreach never goes
     // to anyone on the owner's stop list, whoever sends it. Read after the record checks, so a counterparty their Prepared
     // read names is known; a gate given no stop list refuses outreach rather than send it unchecked.
@@ -3867,7 +3955,24 @@ const runCatalogOperationInner = async (
       },
     };
   })();
-  const resolution: CatalogOperationResolution = gridded?.resolution ?? tightenedResolution;
+  // D-419 slice 3 — what a goal's own turn would send or change asks its owner every time (G3, G4), whatever the op's own
+  // setting lets go: read by the op's own tier, or the owner's when it is stricter, as the cell above reads it. Its review
+  // reason is what keeps a session grant, a learned rule or a trigger's pre-approval from standing in for the yes. A
+  // refusal the resolution found stands.
+  const asksForGoal = !termCheckRead && goalWakeOf(ctx.execution_source) !== undefined
+    && tightenedResolution.verdict !== 'deny'
+    && (tightenedResolution.effective_risk_tier !== 'read' || (declaredRisk !== undefined && declaredRisk !== 'read'));
+  const askedForGoal: CatalogOperationResolution | undefined = !asksForGoal ? undefined : {
+    ...tightenedResolution,
+    verdict: 'ask',
+    approval: tightenedResolution.approval === 'always' ? 'always' : 'ask',
+    authorization_provenance: {
+      ...tightenedResolution.authorization_provenance,
+      lift_reason: reviewedEachTime(tightenedResolution.authorization_provenance.lift_reason)
+        ? tightenedResolution.authorization_provenance.lift_reason : 'review_goal',
+    },
+  };
+  const resolution: CatalogOperationResolution = gridded?.resolution ?? askedForGoal ?? tightenedResolution;
 
   // D-410 slice 1a — the cell is Not allowed, or a pause holds the automation (slice 4a: or the owner holds its case):
   // audited like any refusal, in the words the grid gave, before anything is asked.
@@ -3888,7 +3993,8 @@ const runCatalogOperationInner = async (
   let ownerOverrideOffer: PreflightOverrideOffer | undefined;
   // D-410 slice 1a — never inside an AI automation: there its cell decides, and an owner's "never ask" stands in for
   // nothing (§15.2), so the offer would promise what it cannot do.
-  if (resolution.verdict === 'ask' && gridded === undefined) {
+  // D-419 slice 3 — nor for a goal's turn, whose every write asks whatever that ruling says.
+  if (resolution.verdict === 'ask' && gridded === undefined && !asksForGoal) {
     // D-339 slice 12a — never for a read its op holds at `always` (a Body's numbers): "Never ask for
     // this op again" wrote an override for every caller, AI apps too, past the hold that is the point.
     // Who may read it without asking is the owner's per-caller answer (`ctx.heldReads`).
@@ -3949,6 +4055,7 @@ const runCatalogOperationInner = async (
           ),
           rule: baseResolution.verdict !== 'deny',
           connection: !isCliOp && !isRecordsOp && !isLocalRecipeOp,
+          switched_off: recordsSwitchedOff && baseResolution.verdict === 'deny',
         }
       : undefined;
     const refused = denyError(call, resolution, isCliOp ? { principal: cliPrincipal } : undefined, grant);
@@ -3957,6 +4064,12 @@ const runCatalogOperationInner = async (
     // error's `details`, the server names it a run need). Never for a contract's run.
     if (resolution.deny_reason === 'cli_reachability_disabled' && cliPrincipal === CLI_REACHABILITY_OWNER_PRINCIPAL) {
       const program_switch: ProgramSwitchDetail = { ingredient_id: slug, operation_id: call.operation_id };
+      throw Object.assign(refused, { program_switch });
+    }
+    // 2026-12-24 — and a pack's action on its own records, off for the owner since the install.
+    if (grant?.switched_off === true) {
+      const program_switch: ProgramSwitchDetail = {
+        ingredient_id: slug, operation_id: call.operation_id, entry_key: opGrantEntry(resolution.operation_id) };
       throw Object.assign(refused, { program_switch });
     }
     throw refused;
@@ -4370,16 +4483,12 @@ const runCatalogOperationInner = async (
             }
           : {}),
         // Byte-accurate cap (mirrors the commit Gateway): the budget is
-        // durable-row bytes, not UTF-16 code units. Secret-free by
+        // durable-row bytes, not UTF-16 code units; past it, how each of its
+        // long values begins. Secret-free by
         // construction — op args are payload, not auth (the connection
         // adapter resolves `{{vault.*}}` at dispatch; the strict recipe
         // validator rejects recipe-authored vault refs outright).
-        ...(hashes !== undefined
-          && catalogProjectedArgs !== undefined
-          && new TextEncoder().encode(JSON.stringify(catalogProjectedArgs)).length
-            <= BATCH_ARGS_PREVIEW_MAX_BYTES
-          ? { args_preview: catalogProjectedArgs }
-          : {}),
+        ...(hashes !== undefined && catalogProjectedArgs !== undefined ? heldArgsPreview(catalogProjectedArgs) : {}),
         ...(openPreview !== undefined
           ? { open_projection_preview: openPreview }
           : {}),
@@ -4714,6 +4823,8 @@ const runCatalogOperationInner = async (
   const surfaceMeta: StepMeta | undefined = stepMeta
     ? { ...stepMeta, surface_dispatch: true, surface_operation_key: call.operation_id,
       surface_risk_tier: resolution.effective_risk_tier as RiskTier,
+      ...(binding && protocolEx?.refused
+        ? { surface_refused: (answer: unknown) => protocolEx.refused!(answer, binding, resolution.effective_risk_tier) } : {}),
       ...(binding?.kind === 'mcp' ? { surface_mcp_binding: binding } : {}) }
     : stepMeta;
   let providerSurfaceMeta = surfaceMeta;
@@ -5100,6 +5211,13 @@ const runCatalogOperationInner = async (
     // A future protocol hook must not rewrite an adapter-owned callback field
     // after the initial catalog lowering check above.
     operationBoundDispatch?.validateDispatchInput(execInput);
+    // A calendar read or approval can yield while the owner changes the
+    // schedule. Check again here, including on a resumed approval.
+    if (checkedBookingStart !== undefined && ctx.execution_source && aiAutomationOf(ctx.execution_source)) {
+      const allowed = ctx.aiAutomationBookingAllowed?.(ctx.execution_source, checkedBookingStart);
+      if (allowed === false || (allowed === undefined && aiAutomationTurnBookingOf(ctx.execution_source)?.allowed_days))
+        throw codedError('Booking settings changed. Review the current availability before booking.', 'NOT_AUTHORIZED');
+    }
     operationBoundFailurePhase = 'provider';
 
     const firstResult = await ctx.ingredientExecutor(
@@ -5145,9 +5263,14 @@ const runCatalogOperationInner = async (
       // its `NETWORK_ERROR` default (see `step-runner.ts` adapterCode), so the
       // classification survives all the way to the caller instead of stopping at
       // the audit row.
-      throw Object.assign(new Error(adapted.message), adapted.error_code !== undefined
-        ? { code: adapted.error_code }
-        : {});
+      throw Object.assign(new Error(adapted.message), {
+        ...(adapted.error_code !== undefined ? { code: adapted.error_code } : {}),
+        ...(adapted.mcp_tool_result_error === true ? { mcp_tool_result_error: true } : {}),
+        // D-428 §5.3 — a partial effect is possible. Only a change's answered error carries
+        // these words, never a dispatch exception with the very same message.
+        ...(adapted.app_words !== undefined && resolution.effective_risk_tier !== 'read' && !ctx.recipe
+          ? { app_change_words: adapted.app_words } : {}),
+      });
     }
     const dispatchedResult = operationBoundDispatch === undefined
       ? adapted.result

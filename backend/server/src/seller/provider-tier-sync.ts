@@ -39,6 +39,8 @@ import {
   type RecipeDefinition,
   type SellerProviderSource,
   type SellerProviderSpec,
+  type SellerProviderImportRequest,
+  type SellerProviderImportReview,
   type SellerProviderTierSynchronizeRequest,
   type SellerProviderTierSynchronizeResponse,
   profileForCatalog,
@@ -57,6 +59,7 @@ import type { SellerStore } from '../storage/seller-store.js';
 
 import {
   foldProviderEntitlementTiers,
+  providerTierState,
   type ProviderEntitlementRecord,
 } from './provider-tier-fold.js';
 
@@ -399,12 +402,49 @@ export interface SynchronizeSellerProviderTiersDeps {
   readonly mintedBy?: string;
 }
 
-/** Apply one complete provider snapshot atomically. */
-export const synchronizeSellerProviderTiers = async (
+type SyncResult = Omit<SellerProviderTierSynchronizeResponse, 'overview'>;
+
+// Serialize writes to the scope that the fold will reconcile, not just a
+// particular store. The transaction also checks the rows read before I/O.
+const pending = new WeakMap<SellerStore, Set<string>>();
+
+export async function synchronizeSellerProviderTiers(
   deps: SynchronizeSellerProviderTiersDeps,
   request: SellerProviderTierSynchronizeRequest,
   execution_source: ExecutionSource,
-): Promise<Omit<SellerProviderTierSynchronizeResponse, 'overview'>> => {
+): Promise<SyncResult> {
+  if (request && typeof request === 'object' && 'phase' in request) {
+    throw new SellerProviderTierSynchronizationError('bad_request', 'Use importProviderTiers for reviewed imports');
+  }
+  const result = await runImport(deps, request, execution_source, null);
+  if ('phase' in result) throw new Error('Unexpected review on the legacy synchronization method');
+  return result;
+}
+
+export async function importSellerProviderTiers(
+  deps: SynchronizeSellerProviderTiersDeps,
+  request: SellerProviderImportRequest,
+  execution_source: ExecutionSource,
+): Promise<SellerProviderImportReview | SyncResult> {
+  if (request?.phase !== 'review' && request?.phase !== 'apply') {
+    throw new SellerProviderTierSynchronizationError('bad_request', 'Choose review or apply');
+  }
+  if (request.phase === 'apply') {
+    const ids = request.deactivate_tier_ids;
+    if (typeof request.revision !== 'string' || !/^[a-f0-9]{64}$/.test(request.revision)
+      || !Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id.trim()) || new Set(ids).size !== ids.length) {
+      throw new SellerProviderTierSynchronizationError('bad_request', 'A review and explicit package choices are required');
+    }
+  }
+  return runImport(deps, request, execution_source, request);
+}
+
+async function runImport(
+  deps: SynchronizeSellerProviderTiersDeps,
+  request: SellerProviderTierSynchronizeRequest,
+  execution_source: ExecutionSource,
+  intent: SellerProviderImportRequest | null,
+): Promise<SellerProviderImportReview | SyncResult> {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
     throw new SellerProviderTierSynchronizationError('bad_request', 'args must be an object');
   }
@@ -428,43 +468,65 @@ export const synchronizeSellerProviderTiers = async (
     throw new SellerProviderTierSynchronizationError('bad_request', `store_id is not a ${spec.label} concept`);
   }
   const connection_name = selectConnection(deps.provider, spec, request.connection_name);
-  const discovered = await deps.provider.listRecords({
-    provider: spec.source,
-    connection_name,
-    ...(store_id !== undefined ? { store_id } : {}),
-    execution_source,
-  });
-  if (!discovered.ok) {
-    throw new SellerProviderTierSynchronizationError(discovered.kind, discovered.reason);
+  const scope = JSON.stringify([spec.source, door_id]);
+  const inFlight = pending.get(deps.sellerStore) ?? new Set<string>();
+  if (inFlight.has(scope)) {
+    throw new SellerProviderTierSynchronizationError('conflict', 'An import for this provider and category is already running.');
   }
-  const records = reader.parse(discovered.records);
-
+  const writing = intent?.phase !== 'review';
+  if (writing) {
+    inFlight.add(scope);
+    pending.set(deps.sellerStore, inFlight);
+  }
   try {
-    const folded = foldProviderEntitlementTiers({
-      sellerStore: deps.sellerStore,
-      contractStore: deps.contractStore,
-      lifecycle_source: spec.source,
-      door_id,
-      door_type,
-      records,
-      now: deps.now?.() ?? Date.now(),
-      mintedBy: deps.mintedBy ?? 'server:seller:provider-tier-sync',
-      templateDisplayName: (record) => `${spec.label} ${record.name} customer template`,
-      ...(deps.newTierId ? { newTierId: deps.newTierId } : {}),
-      ...(deps.newContractId ? { newContractId: deps.newContractId } : {}),
-      cleanId: cleanRequestString,
-    });
-    return {
+    const beforeRead = providerTierState(deps.sellerStore, spec.source, door_id).revision;
+    const discovered = await deps.provider.listRecords({
       provider: spec.source,
       connection_name,
-      records_seen: records.length,
-      ...folded,
-    };
-  } catch (error) {
-    if (error instanceof SellerProviderTierSynchronizationError) throw error;
-    throw new SellerProviderTierSynchronizationError(
-      'conflict',
-      error instanceof Error ? error.message : String(error),
-    );
+      ...(store_id !== undefined ? { store_id } : {}),
+      execution_source,
+    });
+    if (!discovered.ok) {
+      throw new SellerProviderTierSynchronizationError(discovered.kind, discovered.reason);
+    }
+    const records = reader.parse(discovered.records);
+
+    // The connection may have been removed or lost its grant while waiting.
+    selectConnection(deps.provider, spec, connection_name);
+    try {
+      const folded = foldProviderEntitlementTiers({
+        sellerStore: deps.sellerStore,
+        contractStore: deps.contractStore,
+        lifecycle_source: spec.source,
+        connection_name,
+        ...(store_id !== undefined ? { store_id } : {}),
+        beforeRead,
+        intent,
+        door_id,
+        door_type,
+        records,
+        now: deps.now?.() ?? Date.now(),
+        mintedBy: deps.mintedBy ?? 'server:seller:provider-tier-sync',
+        templateDisplayName: (record) => `${spec.label} ${record.name} customer template`,
+        ...(deps.newTierId ? { newTierId: deps.newTierId } : {}),
+        ...(deps.newContractId ? { newContractId: deps.newContractId } : {}),
+        cleanId: cleanRequestString,
+      });
+      if ('phase' in folded) return folded;
+      return {
+        provider: spec.source,
+        connection_name,
+        records_seen: records.length,
+        ...folded,
+      };
+    } catch (error) {
+      if (error instanceof SellerProviderTierSynchronizationError) throw error;
+      throw new SellerProviderTierSynchronizationError(
+        'conflict',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  } finally {
+    if (writing) inFlight.delete(scope);
   }
-};
+}

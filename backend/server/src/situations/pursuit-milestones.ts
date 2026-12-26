@@ -19,9 +19,17 @@
  *    milestone is judged from how far, and how fast, the owner has come;
  *  - at most one pursuit in any {@link MILESTONE_REVIEW_ANY_DAYS} days, so several long ones spread out.
  *  Offered, it counts as reviewed whether or not a milestone fitted: the cap holds whatever the model said.
- *  {@link milestoneDue} says when a pursuit may next be offered; the pursuit's page reads it too. */
+ *  {@link milestoneDue} says when a pursuit may next be offered; the pursuit's page reads it too.
+ *  2026-12-16 (D-342 §84 slice 3; the owner: "wait until a few weeks of sessions are in, or unless user set it manually")
+ *  — six recorded years gave an idea on the first Saturday, a week after the wedding was set, again after one not taken
+ *  ("the May date has passed"), and Christmas ideas once Christmas was on the path: none now while a milestone is ahead
+ *  on its path; the first once its sessions fall in three different weeks or a milestone is on its path; the next only
+ *  once the owner set or took a milestone since the last idea; none on a break ({@link MilestoneFacts}).
+ *  2026-12-24 (D-342 §101; the owner: "go with your recommendations") — an idea not taken is a "not now": the next comes a
+ *  season on all the same, a different one ({@link PursuitMilestoneReviews.lastIdea}). Waiting for one set or taken since,
+ *  a pursuit whose idea got no answer had its last: case 1's two wishes had none in all of 2029. */
 import type Database from 'better-sqlite3';
-import type { Asset, AssetReading } from '@recued/contracts';
+import type { Asset, AssetReading, PursuitMilestoneWait } from '@recued/contracts';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import { lineNamesPursuit } from './pursuit-steps.js';
 
@@ -65,18 +73,32 @@ export const milestoneIdeaIn = (text: string, name: string): string | undefined 
 /** A pursuit the suggestions read: what its progress and Where I am say (`signature`), since when its progress has
  *  been on file (`since`, ms), its target date (`target_at`, ms), if it has one, and when the owner last did it
  *  (`last_done`, ms: `pursuitLastDone`), if ever. */
-export interface MilestoneCandidate {
+export interface MilestoneCandidate extends MilestoneFacts {
   readonly id: string;
   readonly signature: string;
   readonly since: number;
   readonly target_at?: number;
   readonly last_done?: number;
 }
+/** 2026-12-16 (D-342 §84 slice 3) — what a pursuit's next milestone idea waits for (`pursuitMilestoneFacts`): the different
+ *  weeks its sessions on record fall in (`session_weeks`, `pursuitSessionWeeks`), whether a milestone is still ahead on
+ *  its path (`milestone_ahead`), when the newest milestone on its path was made (`milestone_set_at`, ms, ended or not),
+ *  when its last idea was given (`last_idea_at`, ms, {@link PursuitMilestoneReviews.lastIdea}), and whether it is on a
+ *  break (`on_break`, `stepAfterBreak`). */
+export interface MilestoneFacts {
+  readonly session_weeks: number;
+  readonly milestone_ahead?: boolean;
+  readonly milestone_set_at?: number;
+  readonly last_idea_at?: number;
+  readonly on_break?: boolean;
+}
+/** The different weeks of sessions a pursuit's first milestone idea waits for. */
+export const MILESTONE_FIRST_IDEA_WEEKS = 3;
 /** A pursuit's last milestone review: when, and what its progress and Where I am said then. */
 export interface MilestoneReview { readonly reviewed_at: number; readonly signature: string }
 /** When a pursuit may next be offered for a milestone review (`at`, ms), and whether its progress or Where I am must move,
- *  or the owner do it, first (`once_moved`). */
-export interface MilestoneDue { readonly at: number; readonly once_moved: boolean }
+ *  or the owner do it, first (`once_moved`). 2026-12-16 (D-342 §84 slice 3) — and what else it waits for (`waits`). */
+export interface MilestoneDue { readonly at: number; readonly once_moved: boolean; readonly waits?: PursuitMilestoneWait }
 
 /** 2026-11-30 (the owner: "100 lessons in two years would be nice") — a pursuit's first progress on file, the oldest of
  *  its history; none when it has no progress. */
@@ -91,12 +113,13 @@ const progressSignature = (asset: Asset): string | undefined => {
 /** A pursuit as its milestone review reads it, its progress on file since `since` (ms) and last done at `last_done`
  *  (ms), if ever; none for one with neither a progress nor a Where I am, which has nothing to judge a milestone from. */
 export const milestoneCandidate = (asset: Asset, since: number, dayMs: (day: string) => number | undefined,
-  last_done?: number): MilestoneCandidate | undefined => {
+  last_done: number | undefined, facts: MilestoneFacts): MilestoneCandidate | undefined => {
   // 2026-12-06 (D-342 §40) — one with neither a progress nor a Where I am is offered too: the teen who has not started is
-  //   the one a first idea is for. Its signature is then empty.
+  //   the one a first idea is for. Its signature is then empty. 2026-12-16 (§84 slice 3) — once its sessions fall in three
+  //   weeks or a milestone is on its path (`milestoneDue`): a week after it was made, the model had nothing to go on.
   const signature = progressSignature(asset) ?? '';
   const target = asset.dates.target_on; const target_at = typeof target === 'string' ? dayMs(target) : undefined;
-  return { id: asset.id, signature, since, ...(target_at !== undefined ? { target_at } : {}), ...(last_done !== undefined ? { last_done } : {}) };
+  return { ...facts, id: asset.id, signature, since, ...(target_at !== undefined ? { target_at } : {}), ...(last_done !== undefined ? { last_done } : {}) };
 };
 /** 2026-11-30 — when a pursuit may next be offered for a milestone review: a season after its progress went on file and
  *  after its own last review, and a month after any pursuit's last (`newest`, ms); with the same progress and Where I am
@@ -110,8 +133,25 @@ export const milestoneDue = (candidate: MilestoneCandidate, last: MilestoneRevie
     last !== undefined ? last.reviewed_at + MILESTONE_REVIEW_PURSUIT_DAYS * DAY : -Infinity,
     newest !== undefined ? newest + MILESTONE_REVIEW_ANY_DAYS * DAY : -Infinity);
   if (candidate.target_at !== undefined && candidate.target_at - at < MILESTONE_LONG_TERM_DAYS * DAY) return null;
-  return { at, once_moved: false };
+  // 2026-12-16 (D-342 §84 slice 3) — none over a milestone on its path; the first after a few weeks of sessions or a
+  //   milestone on it; none on a break. 2026-12-24 (§101) — the next a season after the last (`at`), taken or not: was once
+  //   the owner set or took one since it (`set`).
+  const waits: PursuitMilestoneWait | undefined = candidate.milestone_ahead === true ? 'milestone'
+    : candidate.last_idea_at === undefined && candidate.milestone_set_at === undefined
+      && candidate.session_weeks < MILESTONE_FIRST_IDEA_WEEKS ? 'sessions' : undefined;
+  const also = waits ?? (candidate.on_break === true ? 'break' : undefined);
+  return { at, once_moved: false, ...(also !== undefined ? { waits: also } : {}) };
 };
+
+/** 2026-12-16 (D-342 §84 slice 3) — a kept idea without its day: the day was the model's, never the owner's, and a review
+ *  given it said "the May date has passed" (year 6 c28) of an idea the owner never took. The request asks for "look into
+ *  <the milestone> by <its day>", so the last "by" before a day goes, with what follows it ("… by 25 December, free after
+ *  the party"); an idea with no day ("by ear", "by May's recital") stands. */
+const IDEA_DAY = new RegExp(String.raw`^(.*\S)\s+by\s+(?:(?:the|a|an|early|mid|late|next|this|end|start|beginning|of|new)[\s-]+){0,5}`
+  + String.raw`(?:\d|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|`
+  + String.raw`sept?|oct|nov|dec|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thu(?:rs?)?|fri|sat|sun|spring|summer|`
+  + String.raw`autumn|fall|winter|christmas|easter|weekend|week|month|year)(?=$|[\s,.;:!?)\u2013\u2014-]))`, 'isu');
+export const milestoneIdeaWithoutDay = (idea: string): string => IDEA_DAY.exec(idea)?.[1]?.replace(/[\s,;:.\u2013\u2014-]+$/u, '') ?? idea;
 
 export interface PursuitMilestoneReviews {
   /** The pursuit to offer for a milestone review now, if any, recorded as reviewed at `at`. */
@@ -152,7 +192,7 @@ export const createPursuitMilestoneReviews = (db: Database.Database): PursuitMil
       const due = candidates.filter((candidate) => {
         const next = milestoneDue(candidate, reviews.get(candidate.id), newest?.reviewed_at);
         // Its target date is read from now too: a long-term pursuit can become a short one.
-        return next !== null && !next.once_moved && at >= next.at
+        return next !== null && !next.once_moved && next.waits === undefined && at >= next.at
           && !(candidate.target_at !== undefined && candidate.target_at - at < MILESTONE_LONG_TERM_DAYS * DAY);
       });
       // Never offered first, the longest followed among them; then the one offered longest ago.

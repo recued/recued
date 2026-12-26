@@ -31,12 +31,18 @@ describe('D-343 — a text channel shows an approval\'s plain words', () => {
   });
 });
 
-describe('D-343 — an approval withdrawn with no answer says why, beneath what it asked', () => {
+describe('D-343 — an approval closed in its channel says how: withdrawn above what it asked, answered beneath it', () => {
   it('closes its message with the note, and without one as before', async () => {
+    const ASKED = 'Approve: Tick off 2 tasks\n\nYour chat wants to tick off 2 tasks:\n  1. Call the plumber';
+    // 2026-12-24 — nobody answered it: a reader meets that before the question, which may be long.
     const { channel: remote, closePrompt } = channel();
     await remote.deliverAsk('ask-3', message, [{ id: 'approve', label: 'Approve' }]);
-    await remote.closeAsk('ask-3', 'Replaced by a newer version.');
-    expect(closePrompt.mock.calls[0]![0].text).toBe('Approve: Tick off 2 tasks\n\nYour chat wants to tick off 2 tasks:\n  1. Call the plumber\n\nReplaced by a newer version.');
+    await remote.closeAsk('ask-3', ' Replaced by a newer version. ', { unanswered: true });
+    expect(closePrompt.mock.calls[0]![0].text).toBe(`Replaced by a newer version.\n\n${ASKED}`);
+    const answered = channel();
+    await answered.channel.deliverAsk('ask-5', message, [{ id: 'approve', label: 'Approve' }]);
+    await answered.channel.closeAsk('ask-5', 'Approved.');
+    expect(answered.closePrompt.mock.calls[0]![0].text).toBe(`${ASKED}\n\nApproved.`);
     const plain = channel();
     await plain.channel.deliverAsk('ask-4', message, [{ id: 'approve', label: 'Approve' }]);
     await plain.channel.closeAsk('ask-4');

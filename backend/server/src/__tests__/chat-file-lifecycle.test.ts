@@ -138,6 +138,18 @@ describe('saved file versions', () => {
     return f.handlers['data.file.mutate']({ record_id: id, action: 'delete', revision: review.revision, delete_scope }, client);
   };
 
+  // 2026-12-25 — a photo cleaned for a customer has the owner's own file name; only the list can tell them apart.
+  it('⛔ the list says which files Recued made', async () => {
+    const f = fixture();
+    const yours = await f.ingest('with the place', 'IMG_0412.jpg');
+    const cleaned = await f.files.ingest({ bytes: Buffer.from('without'), filename: 'IMG_0412.jpg', mime_type: 'text/plain', origin: 'tool_output',
+      source_id: 'run:keep', scan_status: 'clean' });
+    const { files } = f.lifecycle.listSelections({});
+    expect(Object.fromEntries(files.map((file) => [file.file_id, [file.filename, file.made_here]]))).toEqual({
+      [yours.record_id]: ['IMG_0412.jpg', undefined], [cleaned.record_id]: ['IMG_0412.jpg', true] });
+    expect(await f.handlers['data.file.attachments.preview']!({ record_id: cleaned.record_id }, client as never)).toMatchObject({ origin: { label: 'Made by Recued' } });
+  });
+
   it('retains project attachments independently and rechecks exact-version usage before deletion', async () => {
     const f = fixture();
     ensureWorkEntitySchema(f.db);
@@ -302,9 +314,24 @@ describe('saved file versions', () => {
     const save = { ...request, expected_revision: latest.revision };
     const created = await rpc['work_entity.note.share.create'](save, f.owner);
     expect(await rpc['work_entity.note.share.create'](save, f.owner)).toEqual(created);
+    const compare = rpc['work_entity.note.share.review'];
+    const compare_link_id = created.link.link_id;
+    const list = publication.handlers['data.file.download_links.list_active'];
+    await expect(list({ include_notes: true }, { ...f.owner, client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(compare({ ...f.destination, compare_link_id }, f.owner)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await compare({ ...f.source, compare_link_id }, f.owner)).comparison?.files).toMatchObject([
+      { filename: 'Scope & terms.txt', attachment: 'same', version_status: 'older', library_filename: 'New scope.txt' },
+    ]);
 
     f.work.writeNote({ ...f.work.readNote(f.source.note_id)!, title: 'Private revision', body: 'Changed after sharing.' }, 3000);
     f.noteFiles.detach({ ...f.source, link_id: attached.link_id });
+    expect(await list({ include_notes: true, include_sets: true }, f.owner)).toEqual({ links: [],
+      notes: [{ ...f.source, ...created.link, text_status: 'changed', file_count: 1, files_to_review: 1 }] });
+    const reviewed = await compare({ ...f.source, compare_link_id }, f.owner);
+    expect(reviewed.body).toBe('Changed after sharing.');
+    expect(reviewed.comparison).toMatchObject({ link: created.link, body: changedBody,
+      files: [{ filename: 'Scope & terms.txt', attachment: 'detached', version_status: 'older',
+        older_version: { record_id: signed, version_key: f.lifecycle.preview(signed).version_history!.older[0]!.version_key } }] });
     const page = await fetch(created.share_url);
     expect(page.status).toBe(200);
     expect(page.headers.get('cache-control')).toBe('no-store');
@@ -331,6 +358,35 @@ describe('saved file versions', () => {
     expect((await fetch(created.share_url)).status).toBe(404);
     expect((await fetch(fileLink)).status).toBe(404);
     expect((await rpc['work_entity.note.share.review'](f.source, f.owner)).active_links).toEqual([]);
+    await expect(compare({ ...f.source, compare_link_id }, f.owner)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('pages note copies together with file grants and excludes unshared attachments, expired copies and revoked copies', async () => {
+    const f = noteAppendFixture();
+    const { links, handlers, configure, advance } = await publicDownloads(f, { read: f.work.readNote, listFiles: f.noteFiles.list });
+    configure();
+    const record_id = (await f.ingestNoteFile('Private', 'Internal notes.txt')).record_id;
+    f.attach(f.source, record_id);
+    const expected_revision = links.reviewNote(f.source).revision;
+    const share = (lifetime: 'hour' | 'week') => links.shareNote({ ...f.source, expected_revision,
+      request_id: randomUUID(), attachment_ids: [], lifetime });
+    const first = await share('hour');
+    const last = await share('week');
+    const file = await links.create({ request_id: randomUUID(), record_id, version_id: record_id,
+      selection_revision: f.lifecycle.selection(record_id).selection_revision, lifetime: 'day' });
+    const list = handlers['data.file.download_links.list_active'];
+    const options = { include_sets: true, include_notes: true, limit: 1 } as const;
+    const a = await list(options, f.owner);
+    expect(a.notes).toEqual([{ ...f.source, ...first.link, text_status: 'same', file_count: 0, files_to_review: 0 }]);
+    const b = await list({ ...options, cursor: a.next_cursor! }, f.owner);
+    expect(b.links.map(row => row.link_id)).toEqual([file.link.link_id]);
+    const c = await list({ ...options, cursor: b.next_cursor! }, f.owner);
+    expect(c.notes?.map(row => row.link_id)).toEqual([last.link.link_id]);
+    expect(c.next_cursor).toBeUndefined();
+    advance(FILE_DOWNLOAD_LINK_LIFETIMES.hour);
+    expect(() => links.reviewNote({ ...f.source, compare_link_id: first.link.link_id })).toThrow(/expired/);
+    await links.revokeNote({ ...f.source, link_id: last.link.link_id });
+    expect((await list({ include_notes: true }, f.owner)).notes).toEqual([]);
   });
 
   it('supports text-only note links and removes their copies when the original is trashed', async () => {
@@ -663,12 +719,13 @@ describe('saved file versions', () => {
     const secondPage = await list({ limit: 1, cursor: firstPage.next_cursor! }, client);
     expect(secondPage.links).toHaveLength(1);
     expect(secondPage.next_cursor).toBeUndefined();
+    const { older } = f.lifecycle.preview(first).version_history!;
     expect([...firstPage.links, ...secondPage.links]).toEqual(expect.arrayContaining([
-      { ...original.link, record_id: first, current_filename: 'Updated.txt', version_status: 'older', download_activity: noDownloads },
+      { ...original.link, record_id: first, current_filename: 'Updated.txt', version_status: 'older',
+        version_key: older[0]!.version_key, download_activity: noDownloads },
       { ...other.link, record_id: second, current_filename: 'Another.txt', version_status: 'current', download_activity: noDownloads },
     ]));
 
-    const { older } = f.lifecycle.preview(first).version_history!;
     await deleteOlder(f, first, { kind: 'version', version_id: older[0]!.file_id });
     expect((await list({}, client)).links.find(link => link.link_id === original.link.link_id)).toMatchObject({
       current_filename: 'Updated.txt', version_status: 'unavailable',

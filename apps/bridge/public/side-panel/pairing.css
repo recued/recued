@@ -176,6 +176,30 @@
   font-size: 11px;
 }
 
+/* The grid covers its words inline; the box being typed in stays readable. */
+.rx-recovery-words[data-recued-secret="hidden"] input:focus {
+  -webkit-text-security: none !important;
+}
+
+.rx-recovery-show {
+  margin: 6px 0 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.rx-recovery-show:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .pair-code-input-status,
 .pair-code-input-requirement {
   margin: 9px 0 0;

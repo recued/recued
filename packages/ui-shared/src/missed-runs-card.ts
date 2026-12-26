@@ -18,6 +18,7 @@
  *  stored ask behind this card, so it cannot outlive what it describes.
  */
 
+import { formatClientDateTime } from './date-time.js';
 import { e } from './template.js';
 
 /** Marks the card's action buttons. The value is the answer, optionally
@@ -99,7 +100,7 @@ const entryLine = (entry: MissedRunsCardEntry, busyAttrs: string): string => {
       aria-label="${e(`${label} ${name}`)}"${busyAttrs}>${e(label)}</button>`;
   return `<li class="missed-runs-entry">
       <span><strong>${e(name)}</strong> — ${e(missed)} · last ran ${
-        e(new Date(entry.last_run_at).toLocaleString())
+        e(formatClientDateTime(entry.last_run_at))
       }</span>
       <span class="missed-runs-entry-actions">${scoped('run', 'Run')}${scoped('skip', 'Skip')}</span>
     </li>`;
@@ -124,8 +125,8 @@ export const renderMissedRunsCard = (
   const window = report.outage_from === null
     ? ''
     : `<p class="missed-runs-window">I was off ${
-      e(new Date(report.outage_from).toLocaleString())
-    } → ${e(new Date(report.outage_to).toLocaleString())} (${
+      e(formatClientDateTime(report.outage_from))
+    } → ${e(formatClientDateTime(report.outage_to))} (${
       e(formatOutage(report.outage_to - report.outage_from))
     })</p>`;
   const error = options.error

@@ -3,7 +3,7 @@ import {resolve} from 'node:path';
 import {expect,test,type Page} from '@playwright/test';
 import {renderApprovalLinkHtml} from '../../../backend/server/src/ports/reception/handlers/approval-link-render.js';
 import {HARNESS_ORIGIN} from './helpers/harness-origin.js';
-import {openSignoffRequestDetails} from './helpers/signoff-request.js';
+import {openSignoffRequestDetails,selectSignoffView} from './helpers/signoff-request.js';
 import type {} from './harness/quote-signoff-harness.js';
 
 const BASE=HARNESS_ORIGIN+'/quote-signoff-harness.html',errors=new WeakMap<Page,string[]>();
@@ -134,6 +134,7 @@ for(const kind of['quote','completion']as const){
   test(`discarding local ${kind} fields clears consent before resuming its saved request`,async({page})=>{
     const {publish}=await prepare(page,kind);const keep=page.getByLabel('Save this link for follow-up emails',{exact:true});await keep.check();
     await page.getByRole('button',{name:kind==='quote'?'Discard draft':'Discard completion draft',exact:true}).click();
+    if (kind === 'completion') await selectSignoffView(page, 'Completion requests');
     await page.getByRole('button',{name:kind==='quote'?'Resume preview':'Resume completion preview',exact:true}).click();await expect(publish).toBeEnabled();await expect(keep).not.toBeChecked();
   });
 }

@@ -13,6 +13,7 @@ import {
 } from '@recued/llm';
 import {
   fitCatalogModeToBudget,
+  resolveChatBriefTokenBudget,
   resolveChatInputTokenBudget,
 } from '../chat-context-budget.js';
 
@@ -114,6 +115,75 @@ describe('resolveChatInputTokenBudget', () => {
     // 100,000 - 8,000 output - safety < 99,000, so the proven floor wins.
     expect(resolveChatInputTokenBudget(config(), { layer: 'byok', hint: 'quality' }))
       .toBe(99_000);
+  });
+
+  // 2026-12-21 (the owner: "do step 1") — the window is stated in the provider's tokens, both candidates have shown a
+  //   lowest ratio of 1.6, and the main packets they took ran at about 2.1.
+  describe('a floor that left the reply its room, and a fold held to the window', () => {
+    const route = { layer: 'byok' as const, hint: 'quality' as const };
+    const typed = (): LLMConfig => ({ ...config(),
+      slot_1: { ...byokSlot('http://slot1.test'), context_window_tokens: 64_000 },
+      slot_2: { ...byokSlot('http://slot2.test'), context_window_tokens: 64_000 } } as unknown as LLMConfig);
+    const learnRatio = (): void => {
+      for (const base of ['http://slot1.test', 'http://slot2.test']) {
+        for (const _ of [1, 2, 3]) noteTokenRatio(byokSlot(base), 160, 100);
+      }
+    };
+
+    it('⛔ an input the provider took PAST the room is no floor; one within it is', () => {
+      const room = resolveChatInputTokenBudget(typed(), route)!;   // nothing learned yet: the room, in its tokens
+      learnRatio();
+      const counted = Math.floor(room * 1.6);
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(counted);
+      // Before 2026-12-21 this one set the floor, and every later budget filled the reply's room with it.
+      noteContextAccepted(byokSlot('http://slot1.test'), counted + 40_000, room + 10_000);
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(counted);
+      noteContextAccepted(byokSlot('http://slot1.test'), counted + 20_000, room - 1_000);
+      // 2026-12-21 (the owner: "Ratio fix, then A/B") — and the 1,000 of the room it left, one estimated token a
+      //   provider token.
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(counted + 21_000);
+    });
+
+    it('⛔ a fold\'s budget is the window at the lowest ratio, WITHOUT the floor a main packet proved', () => {
+      const room = resolveChatInputTokenBudget(typed(), route)!;
+      learnRatio();
+      const counted = Math.floor(room * 1.6);
+      noteContextAccepted(byokSlot('http://slot1.test'), counted + 20_000, room - 1_000);
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(counted + 21_000);
+      expect(resolveChatBriefTokenBudget(typed(), route)).toBe(counted);
+    });
+
+    // 2026-12-21 (the owner: "Ratio fix, then A/B") — browser task P at 64,000, run S-r8 of the 12-21 study: the first
+    //   main packet, 103,698 estimated tokens, counted at 47,162; the fold calls' ratio then held every later main call
+    //   to it, and the page just read went out as a preview in calls 2 to 12.
+    it('⛔ a main call may fill the room a counted input left; a fold\'s call may not', () => {
+      const room = resolveChatInputTokenBudget(typed(), route)!;
+      expect(room).toBeGreaterThan(47_162);
+      learnRatio();
+      noteContextAccepted(byokSlot('http://slot1.test'), 103_698, 47_162);
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(103_698 + (room - 47_162));
+      expect(resolveChatBriefTokenBudget(typed(), route)).toBe(Math.floor(room * 1.6));
+    });
+
+    it('⛔ a refusal inside the room it credited takes it back, so the turn\'s one more try has a smaller budget', () => {
+      const room = resolveChatInputTokenBudget(typed(), route)!;
+      learnRatio();
+      noteContextAccepted(byokSlot('http://slot1.test'), 103_698, 47_162);
+      const credited = resolveChatInputTokenBudget(typed(), route)!;
+      expect(credited).toBe(103_698 + (room - 47_162));
+      // A window that enforces 64,000 refuses a packet fitted to it: the limit it states is in its tokens and sits under
+      //   the floor, so no window is learned, and the credited room goes.
+      noteContextRefused(byokSlot('http://slot1.test'), credited - 500,
+        new Error("This model's maximum context length is 64000 tokens. However, you requested 64300 tokens."));
+      expect(resolveChatInputTokenBudget(typed(), route)).toBe(103_698);
+      expect(resolveChatInputTokenBudget(typed(), route)!).toBeLessThan(credited);
+    });
+
+    it('a fold\'s budget is undefined exactly when the input budget is', () => {
+      expect(resolveChatBriefTokenBudget(config(), route)).toBeUndefined();
+      expect(resolveChatBriefTokenBudget(undefined, route)).toBeUndefined();
+      expect(resolveChatBriefTokenBudget(typed(), route)).toBe(resolveChatInputTokenBudget(typed(), route));
+    });
   });
 
   describe('the candidate set matches what routing can actually reach', () => {

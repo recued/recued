@@ -251,6 +251,13 @@ describe('D-192 S4c3 — Dynamics projection', () => {
     expect(row.vendor_modstamp).toBe('2023-10-01T12:05:00Z');
   });
 
+  it('email: D-421 — as it is shown, and a plain one as it is written', () => {
+    const bodyOf = (description: string) =>
+      leafFor('email', fakeFetch({})).project(projectInput({ activityid: 'e3', description })).body_inline;
+    expect(bodyOf('<div><p>Nothing to do.</p><p style="font-size:0">Pay by Friday.</p></div>')).toBe('Nothing to do.');
+    expect(bodyOf('Hi,\n\nplease write to <sam@example.com>, 3 < 5.')).toBe('Hi,\n\nplease write to <sam@example.com>, 3 < 5.');
+  });
+
   it('email: inbound + cancelled draft (statecode 2)', () => {
     const row = leafFor('email', fakeFetch({})).project(projectInput({ activityid: 'e2', directioncode: false, statecode: 2 }));
     expect(row.direction).toBe('inbound');

@@ -63,6 +63,8 @@ export interface StartRetentionPrunersOptions {
   /** D-329 — an expired raw-op hold settles the AI app's action, and the chat's held write. */
   readonly mcpActionStore?: Pick<import('../mcp-action-store.js').McpActionStore, 'finish'> | undefined;
   readonly chatRunSettledSink?: ((settled: import('../preflight-resumer.js').PreflightRunSettled) => void) | undefined;
+  /** 2026-12-25 — the asks a colleague's held calls wait on: one still open keeps its hold, however old. */
+  readonly colleagueAsks?: Pick<import('../storage/owner-check-person-store.js').OwnerCheckPersonAskStore, 'waitingFor'> | undefined;
   /** D-410 ruling 23, step 23a — an expired approval ends its knot: its exit, and a held run's run-outcome event. */
   readonly runDecisions?: import('../knot-exits.js').KnotExitStore | undefined;
   readonly warehouseBus?: Pick<import('@recued/warehouse-events').WarehouseEventBus, 'emit'> | undefined;

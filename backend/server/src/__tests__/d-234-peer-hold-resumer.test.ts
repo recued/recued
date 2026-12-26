@@ -277,6 +277,8 @@ describe('resumePeerHold durable binding', () => {
     const saved = checkpoint({
       foreach_progress: foreachProgress,
       pii_ledgers: piiLedgers,
+      // D-428 §5.3 — an email that failed its sender check started it.
+      starting_email: 'failed',
     });
 
     await resumePeerHold(
@@ -301,6 +303,7 @@ describe('resumePeerHold durable binding', () => {
       run_id: 'run-1',
       granted_by_recipe: 'tester/recipe-1',
       exchange_ref: 'outer-exchange',
+      starting_email: 'failed',
       resume_from: {
         gated_step_id: 'peer-step',
         foreach_progress: foreachProgress,

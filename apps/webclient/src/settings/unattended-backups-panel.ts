@@ -28,6 +28,7 @@ export const mountUnattendedBackups = (options: {
   host: HTMLElement; document: Document; ports: UnattendedBackupsPorts;
   now?: () => number;
   onRefreshPendingChange?: (pending: boolean) => void;
+  onSummaryChange?: (text: string, issue?: string) => void;
 }) => {
   const { host, document: doc, ports } = options;
   const validation = createBackupFormValidation(doc, 'unattended');
@@ -119,7 +120,10 @@ export const mountUnattendedBackups = (options: {
     const changed = hasDraft(), discardDisabled = disposed || busy || !changed;
     if (!disposed && discardDisabled && doc.activeElement === discard) enabled.focus();
     discard.disabled = discardDisabled; save.disabled = disposed || busy || current === undefined;
-    draftStatus.textContent = changed ? 'Unsaved schedule changes.' : 'No unsaved schedule changes.';
+    // Replacing an unchanged live region on blur can move Save between
+    // pointer down and up when WebKit is scrolled to the end of the form.
+    const message = changed ? 'Unsaved schedule changes.' : 'No unsaved schedule changes.';
+    if (draftStatus.textContent !== message) draftStatus.textContent = message;
     draftStatus.hidden = !changed;
     if (setupFeedback) feedback.textContent = changed ? 'Schedule saved. Your newer edits still need saving.'
       : setupFeedback === 'saved' ? 'Backup schedule saved. The recovery key has been cleared.' : 'Scheduled backups are paused.';
@@ -128,6 +132,7 @@ export const mountUnattendedBackups = (options: {
     if (setupFeedback !== undefined) { setupFeedback = undefined; feedback.textContent = ''; }
   };
   const unavailable = (): void => {
+    options.onSummaryChange?.('', 'Schedule unavailable');
     current = undefined; status.textContent = 'The backup schedule could not be checked. Reconnect and refresh.'; buttons();
   };
   const render = (value: ArchiveUnattendedStatus, keepDraft = hasDraft() || preserveAfterSave): void => {
@@ -139,6 +144,9 @@ export const mountUnattendedBackups = (options: {
     if (!keepDraft) restoreConfirmed();
     preserveAfterSave = false;
     const run = value.last_run;
+    options.onSummaryChange?.(!value.configured ? 'Automatic backups off' : !settings?.enabled ? 'Schedule paused'
+      : run?.outcome === 'running' ? 'Automatic backup running' : 'Schedule on',
+    run?.outcome === 'failed' ? 'Automatic backup failed' : value.alert_pending ? 'Backup alert pending' : undefined);
     status.textContent = !value.configured ? 'Automatic backups are not set up.'
       : `${settings?.enabled ? 'Enabled' : 'Paused'}${value.next_run_at ? ` · Next backup: ${formatClientDateTime(value.next_run_at)}` : ''}${run ? ` · Last run: ${run.outcome === 'verified' ? 'verified in remote storage' : run.outcome === 'running' ? 'in progress' : `needs attention. ${run.issue ? ARCHIVE_UNATTENDED_ISSUE_TEXT[run.issue] : 'The backup could not be confirmed.'}`}` : ''}${value.alert_pending ? ' · Failure alert awaiting notification delivery' : ''}`;
     buttons(); validation.refresh();

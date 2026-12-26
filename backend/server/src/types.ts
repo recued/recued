@@ -114,11 +114,12 @@ export interface ExecuteRequest {
   instance_id?: string;
   /** Smart Backfill metadata — Phase 5. Set by the scheduler when
    *  this execution is a catch-up fire so the audit row carries the
-   *  diagnostic count + the prior last_run_at. Other triggers leave
-   *  it undefined. */
+   *  diagnostic count + the prior last_run_at, and when the run was
+   *  due. Other triggers leave it undefined. */
   backfill?: {
     missed_cycles: number | 'unknown';
     last_run_at_before: number;
+    due_at?: number;
   };
   /** D-115 — reactive recipe `process_id`. Set by the server's
    *  auto-run scheduler so the audit row groups under the stable
@@ -239,6 +240,10 @@ export interface InternalExecuteOverrides {
   /** D-410 ruling 16, part 5 — set ONLY by a check of the owner's own that reads a recipe's output: every read of the
    *  run is fresh, above a step's own `cache` (§3.8: "read fresh, never from a cache"). */
   fresh_reads?: true;
+  /** D-419 §5.2 — set ONLY where a goal reads its number (`goals/goal-number.ts`): given what the recipe's
+   *  `output.measures` came to, when the run finished. ⛔ Not on the response: what a contract withholds of a run's
+   *  output (`outputForExecutionSource`) a caller would otherwise read here. */
+  on_measures?: (measures: readonly import('@recued/contracts').ResolvedRecipeMeasure[]) => void;
   /** A recorder installed by the capture host or by a schedule with retention enabled. */
   regression_capture?: {
     input: NonNullable<import('@recued/engine').ExecutionContext['onTestCaptureInput']>;
@@ -469,6 +474,7 @@ export interface InternalExecuteOverrides {
      *  its siblings. Absent ⇒ a plain fresh store (legacy checkpoints /
      *  runs that never aliased). */
     pii_ledgers?: PiiLedgerStoreSnapshot;
+    list_reads?: import('@recued/contracts').Checkpoint['list_reads'];
   };
   /** D-232 — the cycle guard's ancestor set for a NESTED run: every recipe
    *  already on this call's stack, the callee included (the gateway widens it
@@ -488,6 +494,10 @@ export interface InternalExecuteOverrides {
    *  able to supply it could claim another run's answer. Only `handleExecute`'s own `localRecipeInvoker`
    *  sets it, from the run that started this one. */
   outer_caller_run?: import('./trigger-preapproval-admission.js').CallerPreapprovalOuterRun;
+  /** D-428 §5.3 — the email this run goes back to, and whether its sender is confirmed, where the run cannot read it
+   *  itself: a run resumed (from its checkpoint, `starting_email`), and one another recipe's run started. ⛔
+   *  Internal-only, as `held_recipes` is: a caller able to supply `confirmed` could make a forged email's run ask nobody. */
+  starting_email?: import('@recued/contracts').StartingEmail;
   /** D-232 § 20.9 — the exchange this run belongs to, for a run the host
    *  dispatched ON BEHALF of one: the fire's own `run-ingredient` dispatch,
    *  which carries the answer and is therefore the run whose outcome "did it
@@ -562,7 +572,9 @@ export interface ExecuteResponse {
    *  reports `success: true` while producing nothing. */
   steps: {
     id: string; type: string; skipped: boolean; duration_ms: number; error: unknown;
-    foreach?: { items: number; failed: number; mail_paused?: number };
+    /** Channels a notification missed. Only the owner sees them. */
+    failed_channels?: readonly import('@recued/contracts').NotificationDeliveryChannel[];
+    foreach?: { items: number; failed: number; mail_paused?: number; files_unsaved?: number };
     /** On the step whose `stop_when` ended the run. */
     stopped?: true;
   }[];
@@ -631,8 +643,9 @@ export interface ExecuteResponse {
    *  response carries whichever the host wrote the checkpoint for, never both. */
   awaiting_peer?: boolean;
   /** D-410 ruling 22, slice 1d — with `awaiting_peer`: it waits for a colleague's yes (one of the owner's checks: its
-   *  name, and until when), not for a peer server. Its chat says so, never that it failed. */
-  waiting_for_colleague?: { readonly name: string; readonly until: number };
+   *  name, and until when, unless the colleague already wrote back), not for a peer server. Its chat says so, never that
+   *  it failed. */
+  waiting_for_colleague?: { readonly name: string; readonly until?: number };
   /** D-232 § 19.3 — the receipt for an exchange this run FIRED: the ref the
    *  caller asks about later, and where the rest of the answer arrives.
    *
@@ -715,6 +728,10 @@ export interface ExecuteResponse {
    *  through, and the run's caller (whose "Stop allowing" ends the standing kinds). The owner's run
    *  page reads it; the agent projection says it in words (`ran_without_asking`) and drops it. */
   let_through?: import('@recued/contracts').RunLetThrough;
+  /** D-423 P3a — this answer passes on a sign-in code or a password link that an email brought into
+   *  the run, and the contract of the app that ran it wants the app told. The agent projection says it
+   *  in words (`note`), with the tool the app can let Recued ask with. */
+  sign_in_mail?: { readonly kind: import('./mail-sign-in-line.js').SignInMailKind; readonly asks_with?: string | undefined };
 }
 
 /** Attach a trustworthy Logs address without widening the wire response or the

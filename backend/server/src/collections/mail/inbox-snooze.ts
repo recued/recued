@@ -195,8 +195,14 @@ export const createMailInboxSnooze = (deps: {
     };
   };
 
+  /** When a snoozed conversation comes back, for a list that keeps showing its emails; unlike `read`, no Inbox is looked up. */
+  const until = (threadId: unknown): number | undefined => {
+    const row = validId(threadId) ? current(threadId) : undefined;
+    return row && waiting(row, deps.now()) ? row.wake_at : undefined;
+  };
+
   return {
-    available, read, list,
+    available, read, list, until,
     change: (request: MailSnoozeChangeRequest, folder?: string) => change.immediate(request, folder),
     onArrival(record: CollectionRecord, arrivedAt: number | undefined): void {
       const threadId = record.hot_fields.thread_id;

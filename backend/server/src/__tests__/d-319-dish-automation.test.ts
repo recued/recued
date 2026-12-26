@@ -9,16 +9,21 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { RecipeDefinition } from '@recued/contracts';
+import { EMAIL_AUTOMATION_RECIPE_ID, newDishAiAutomation, type RecipeDefinition } from '@recued/contracts';
+import { eventPath, matchesPattern } from '@recued/warehouse-events';
 
 import { createAutoRunSettingsStore, createCircuitBreakerStore, type AutoRunSettingsStore, type CircuitBreakerStore } from '../auto-run-scheduler.js';
 import { createDishAutomation, type DishAutomationDeps } from '../dish-automation.js';
 import { createDishContextStore } from '../dish-context-store.js';
-import { createDish, deleteDish, mainDishFor, updateDish, type DishHandlerDeps } from '../dish-handler.js';
+import type { RecipeStore } from '../recipe-store.js';
+import { readDishStartCounts, readDishStarts } from '../dish-start-review.js';
+import { createDish, deleteDish, dishDefaults, listDishes, mainDishFor, updateDish, type DishHandlerDeps } from '../dish-handler.js';
 import { createDishStore } from '../dish-store.js';
 import { createScheduleStore } from '../schedule-store.js';
 import {
   createSchedule,
+  changeSchedulePause,
+  previewSchedulePause,
   deleteSchedule,
   listSchedules,
   updateSchedule,
@@ -103,6 +108,120 @@ afterEach(() => { db.close(); });
 const rowsOf = (dish_id: string) => triggers.list().filter((row) => row.dish_id === dish_id);
 const schedulesOf = (dish_id: string) => scheduleDeps.store.list().filter((row) => row.dish_id === dish_id);
 
+describe('reviewed whole-dish changes', () => {
+  beforeEach(() => {
+    dishDeps.readStarts = request => readDishStarts(request, scheduleDeps, triggerDeps);
+    scheduleDeps.serverTimeZone = () => 'UTC';
+  });
+
+  it('refuses a stale removal and binds the new review to the rules and Main successor', async () => {
+    const { dish_id } = createDish(dishDeps, { recipe_id: 'watcher' }).dish;
+    const second = createDish(dishDeps, { recipe_id: 'watcher', name: 'Second' }).dish;
+    const review = { dish_id, action: 'remove' } as const;
+    const first = (await listDishes(dishDeps, { review })).review!;
+    expect(first.next_main).toBe(second.dish_id);
+    const { schedule } = createSchedule(scheduleDeps, { dish_id, recipe_id: 'watcher', cron_expression: '0 11 * * *' });
+    expect(() => deleteDish(dishDeps, dish_id, first.revision)).toThrow(/changed/);
+    expect(scheduleDeps.store.get(schedule.schedule_id)).toBeTruthy();
+    expect(dishDeps.store.get(dish_id)?.is_default).toBe(true);
+    const latest = (await listDishes(dishDeps, { review })).review!;
+    expect(latest.schedules.map(s => s.schedule_id)).toEqual([schedule.schedule_id]);
+    expect(() => updateDish(dishDeps, dish_id, { enabled: false, expected_starts_revision: latest.revision })).toThrow(/changed/);
+    deleteDish(dishDeps, dish_id, latest.revision);
+    expect(schedulesOf(dish_id)).toEqual([]);
+    expect(dishDeps.store.get(second.dish_id)?.is_default).toBe(true);
+  });
+
+  it('a newer pause stops Start again before any other rule is rearmed', async () => {
+    const { dish_id } = createDish(dishDeps, { recipe_id: 'watcher' }).dish;
+    const trigger = rowsOf(dish_id)[0]!;
+    triggers.update(trigger.trigger_id, { enabled: false });
+    const { schedule } = createSchedule(scheduleDeps, { dish_id, recipe_id: 'watcher', cron_expression: '0 11 * * *' });
+    const pause = (days: number) => {
+      const request = { schedule_id: schedule.schedule_id, until_at: NOW + days * 86_400_000 };
+      changeSchedulePause(scheduleDeps, { ...request, expected_revision: previewSchedulePause(scheduleDeps, request).revision });
+    };
+    pause(2);
+    const review = { dish_id, action: 'resume' } as const;
+    const previous = (await listDishes(dishDeps, { review })).review!;
+    pause(5);
+    expect(() => updateDish(dishDeps, dish_id, { enabled: true, expected_starts_revision: previous.revision })).toThrow(/changed/);
+    expect(triggers.ownerEnabled(trigger.trigger_id)).toBe(false);
+    const current = (await listDishes(dishDeps, { review })).review!;
+    expect(current.schedules[0]?.timed_pause?.pending?.until_at).toBe(NOW + 5 * 86_400_000);
+    expect(current.resume_at[schedule.schedule_id]).toBe(NOW + 2 * 3_600_000);
+    updateDish(dishDeps, dish_id, { enabled: true, expected_starts_revision: current.revision });
+    expect(schedulesOf(dish_id)[0]?.next_run_at).toBe(current.resume_at[schedule.schedule_id]);
+    expect(triggers.ownerEnabled(trigger.trigger_id)).toBe(true);
+  });
+});
+
+describe('reviewed flow branches', () => {
+  it('checks both ends, rejects duplicates and prevents a loop across two intermediate rules', async () => {
+    const make = (recipe_id: string) => createDish(dishDeps, { recipe_id, publisher_id: 'local' }).dish;
+    const a = make('first');
+    const b = make('second');
+    const c = make('third');
+    const link = (from: typeof a, to: typeof b, result = 'completed') => handleTriggersCreate(triggerDeps, {
+      after_dish_id: from.dish_id, dish_id: to.dish_id, publisher_id: 'local', recipe_id: to.recipe_id,
+      pattern: `run.${from.recipe_id}.${from.dish_id}.${result}`,
+    });
+    await expect(link(a, b, '*')).rejects.toThrow(/result/);
+    await link(a, b);
+    await expect(link(a, b)).rejects.toThrow(/already connects/);
+    await link(a, b, 'failed');
+    await link(b, c, 'failed');
+    await expect(link(c, a)).rejects.toThrow(/loop/);
+    expect(rowsOf(a.dish_id)).toHaveLength(0);
+    expect(rowsOf(b.dish_id).map(row => row.pattern).sort()).toEqual([
+      `run.first.${a.dish_id}.completed`, `run.first.${a.dish_id}.failed`,
+    ]);
+  });
+});
+
+describe('guided email setup', () => {
+  const recipe_id = EMAIL_AUTOMATION_RECIPE_ID;
+  const inbox = { slug: 'work', receive_incarnation: 'original' };
+  const settings = { ...newDishAiAutomation(), model_source_id: 'slot_1', playbook: 'support' };
+  const request = { recipe_id, ai_automation: { ...settings, inbox } };
+  beforeEach(() => {
+    recipes = [recipe(recipe_id, [{ event: 'data.mail.**.created' }])];
+    dishDeps.recipeAiAutomation = () => true;
+    dishDeps.emailInboxReady = box => box.receive_incarnation === 'original';
+  });
+
+  it('arms just the chosen inbox and keeps it across a save by an older client', () => {
+    const { dish } = createDish(dishDeps, request);
+    const [rule] = rowsOf(dish.dish_id);
+    expect(rule?.enabled).toBe(true);
+    const matches = (slug: string) => matchesPattern(rule!.pattern, eventPath('mail', slug, 'message', 'created'));
+    expect(['work', 'personal', 'future'].map(matches)).toEqual([true, false, false]);
+    expect(dish.ai_automation?.auto).toBeUndefined();
+    updateDish(dishDeps, dish.dish_id, { ai_automation: { ...settings, playbook: 'sales' } });
+    expect(dishDeps.store.get(dish.dish_id)?.ai_automation).toMatchObject({ inbox, playbook: 'sales' });
+    expect(() => updateDish(dishDeps, dish.dish_id, { ai_automation: {
+      ...settings, inbox: { ...inbox, slug: 'personal' },
+    } })).toThrow(/different inbox/);
+    expect(() => createDish(dishDeps, request)).toThrow(/already covers|existing automation/);
+    const other = createDish(dishDeps, { recipe_id, name: 'Other', ai_automation: { ...settings, inbox: { ...inbox, slug: 'other' } } });
+    expect(rowsOf(other.dish.dish_id)[0]?.pattern).toBe(eventPath('mail', 'other', 'message', 'created'));
+    expect(rowsOf(dish.dish_id)[0]?.pattern).toBe(rule!.pattern);
+  });
+
+  it('leaves the original wide trigger intact and refuses overlapping, stale and wildcard requests', () => {
+    const create = (change: Record<string, string>) => createDish(dishDeps, {
+      recipe_id, ai_automation: { ...settings, inbox: { ...inbox, ...change } },
+    });
+    expect(() => create({ slug: '**' })).toThrow();
+    expect(() => create({ receive_incarnation: 'replaced' })).toThrow();
+    expect(triggers.list()).toHaveLength(0);
+    const legacy = createDish(dishDeps, { recipe_id, ai_automation: settings });
+    expect(() => create({})).toThrow(/existing automation/);
+    expect(rowsOf(legacy.dish.dish_id)[0]?.pattern).toBe('data.mail.**.created');
+    expect(dishDeps.store.list()).toHaveLength(1);
+  });
+});
+
 describe('switching on — `dishes.create`', () => {
   it('makes the recipe’s declared triggers for the dish, on, and says so', () => {
     const { dish } = createDish(dishDeps, { recipe_id: 'watcher', publisher_id: 'recued-core' });
@@ -119,6 +238,58 @@ describe('switching on — `dishes.create`', () => {
     const { dish } = createDish(dishDeps, { recipe_id: 'watcher', enabled: false });
     expect(rowsOf(dish.dish_id)).toHaveLength(2);
     expect(rowsOf(dish.dish_id).every((row) => !row.enabled)).toBe(true);
+  });
+
+  it('admits one reviewed first setup even with two open reviews and a subsequent pause', async () => {
+    dishDeps.recipeHashOf = () => 'stored-hash';
+    const first = { recipe_id: 'watcher', first_for_hash: 'stored-hash' };
+    const a = dishDefaults(dishDeps, first);
+    const b = dishDefaults(dishDeps, first);
+    expect((await listDishes(dishDeps, { pack_status: true })).first_setup_supported).toBe(true);
+    const { dish } = createDish(dishDeps, { ...first, config_overlay: a.config_overlay });
+    const again = () => createDish(dishDeps, { ...first, config_overlay: b.config_overlay });
+    expect(again).toThrow(/already has a setup/);
+    updateDish(dishDeps, dish.dish_id, { enabled: false });
+    expect(again).toThrow(/already has a setup/);
+    expect(() => dishDefaults(dishDeps, first)).toThrow(/already has a setup/);
+    expect(dishDeps.store.list()).toHaveLength(1);
+    expect(triggers.list().map(t => t.enabled)).toEqual([false, false]);
+  });
+
+  it('shows live start counts independently of an enabled setup, excluding spent one-shots', async () => {
+    const { dish: watcher } = createDish(dishDeps, { recipe_id: 'watcher' });
+    const { dish: ticker } = createDish(dishDeps, { recipe_id: 'ticker' });
+    const target = { recipe_id: 'watcher', dish_id: watcher.dish_id };
+    triggers.update(rowsOf(watcher.dish_id)[0]!.trigger_id, { enabled: false });
+    createSchedule(scheduleDeps, { ...target, cron_expression: '0 9 * * *', enabled: false });
+    const { schedule } = createSchedule(scheduleDeps, { ...target, mode: 'one_shot', run_at: NOW + 60_000 });
+    scheduleDeps.store.updateRun(schedule.schedule_id, { last_run_at: NOW, enabled: false });
+    circuits.set({ dish_id: ticker.dish_id, recipe_id: 'ticker', consecutive_failures: 5, auto_disabled: true });
+    const timer = { recipe_id: 'ticker', version: 1, auto_run: { interval_ms: 60_000 } };
+    const recipeStore = { listStored: () => [{ ...recipe('ticker', []), recipe_json: JSON.stringify(timer) }] };
+    dishDeps.readStartCounts = () => readDishStartCounts(scheduleDeps, triggerDeps, {
+      recipeStore: recipeStore as unknown as RecipeStore, dishStore: dishDeps.store,
+      settingsStore: timers, circuitStore: circuits, getHandle: () => undefined,
+    });
+    const { dishes } = await listDishes(dishDeps, { pack_status: true });
+    expect(dishes.find(d => d.recipe_id === 'watcher')).toMatchObject({ enabled: true, starts: { total: 3, enabled: 1 } });
+    expect(dishes.find(d => d.recipe_id === 'ticker')).toMatchObject({ enabled: true, starts: { total: 1, enabled: 0 } });
+    expect((await listDishes(dishDeps, {})).dishes.every(d => !d.starts)).toBe(true);
+  });
+
+  it('refuses a first setup if the installed recipe or the reviewed defaults moved', () => {
+    dishDeps.recipeHashOf = () => 'one';
+    dishDeps.defaultsFor = () => ({ template: 'work' });
+    const first = { recipe_id: 'watcher', first_for_hash: 'one' };
+    const { config_overlay } = dishDefaults(dishDeps, first);
+    const save = () => createDish(dishDeps, { ...first, config_overlay });
+    dishDeps.recipeHashOf = () => 'two';
+    expect(save).toThrow(/recipe changed/);
+    dishDeps.recipeHashOf = () => 'one';
+    dishDeps.defaultsFor = () => ({ template: 'personal' });
+    expect(save).toThrow(/settings changed/);
+    expect(dishDeps.store.list()).toHaveLength(0);
+    expect(triggers.list()).toHaveLength(0);
   });
 
   it('a second dish gets its own copies; the first is untouched', () => {

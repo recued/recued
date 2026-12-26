@@ -106,6 +106,8 @@ export const OUTBOUND_SEND_INGREDIENT_SLUGS: ReadonlySet<string> = new Set([
   // mail-send. The owner reviews the BOOKING it is bound to at the preflight gate (the
   // raw address is deliberately not surfaced — it never left the substrate).
   'notify-booking-visitor',
+  // 2026-12-24 — recued/mail-document-reminder-send: an email to a client, with an upload link the server makes for it.
+  'mail-document-reminder-send',
   // D-177 P2b — recued/connection-mcp-write: a WRITE-classified tool on an enrolled
   // MCP connection is an external side-effect authored at dispatch time (the chat
   // Tier-3 path routes here via run-ingredient). Lifting it closes the N.12 hole. The
@@ -478,6 +480,8 @@ export const reviewedEachTime = (lift_reason: string | undefined): boolean =>
   lift_reason === 'review_commitment' || lift_reason === 'review_quote_signoff'
   || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment'
   || lift_reason === 'ai_automation_cell'
+  // D-419 slice 3 — what a goal's own turn would send or change: its owner answers each time (G4).
+  || lift_reason === 'review_goal'
   // D-410 slice 1b — a term that asks every time (Pay out, Buy, Refund, …): nothing stands in for it either (§15.2).
   || isEveryTimeLiftReason(lift_reason);
 
@@ -667,24 +671,26 @@ const mapResolutionToAdmission = (
             ? 'This sends a message to someone outside this server, so Recued asks you first.'
             : isBrowserActionSlug(slug)
               ? 'This acts on a web page in your browser, signed in as you, so Recued asks you first.'
+            : stripCorePrefix(slug) === 'customer-refund-apply'
+              ? 'Check the credit or the refund, and what stays owed, before it is recorded.'
             : stripCorePrefix(slug) === 'customer-refund-correct'
-              ? 'Review the refund reversal, replacement and exact refund balance change before applying it.'
+              ? 'Check what this refund will say, and what stays owed, before it is corrected.'
             : stripCorePrefix(slug) === 'customer-invoice-credit-correct'
-              ? 'Review the credit reversal, replacement and exact invoice balance change before applying it.'
+              ? 'Check what this credit will say, and what stays owed, before it is corrected.'
             : stripCorePrefix(slug) === 'customer-invoice-credit'
-              ? 'Review the invoice credit and exact unpaid balance change before issuing it.'
+              ? 'Check the credit, and what stays owed, before it is recorded.'
             : stripCorePrefix(slug) === 'customer-account-payment-correct'
-              ? 'Review every corrected payment allocation and invoice balance before applying the group together.'
+              ? 'Check the payment, and what each invoice gets of it, before it is corrected.'
             : stripCorePrefix(slug) === 'customer-account-payment-apply'
-              ? 'Review the received payment and every invoice allocation before recording them together.'
+              ? 'Check the payment, and what each invoice gets of it, before it is recorded.'
             : stripCorePrefix(slug) === 'customer-payment-correct'
-              ? 'Review the recorded payment correction and exact invoice balance change before applying it.'
+              ? 'Check what this payment will say, and what stays owed, before it is corrected.'
             : stripCorePrefix(slug) === 'approval-workflow-continue'
-              ? 'The customer accepted. Review the linked work or saved recipe before continuing.'
+              ? 'The customer accepted. Check the work or the workflow it starts before you say yes.'
             : stripCorePrefix(slug) === 'quote-completion-review'
-              ? 'Review the customer completion response before closing or reopening its local task.'
+              ? 'Read what the customer said about the finished work before its task is closed or opened again.'
             : stripCorePrefix(slug) === 'quote-signoff-release'
-              ? 'The customer accepted this quote. Review the task and invoice before releasing work.'
+              ? 'The customer accepted this quote. Check the task and the invoice before you say yes.'
             : isCommitmentProposalSlug(slug)
               ? 'This proposes a commitment, and Recued adds it only once you approve.'
               : trustHoldReason(res, hold),

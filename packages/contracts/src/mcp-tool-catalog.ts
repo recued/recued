@@ -170,6 +170,11 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'automation.rehearsal.', // Paired-owner fixture rehearsals and reviewed configuration writes.
   'automation.trace.', // One paired owner's captured CRM event.
   'automation.deal_pauses.', // Owner controls for a particular CRM deal.
+  'automation.arrival_offers.', // D-348 §8 slice 2: the owner's offers to arm a recipe on what arrives.
+  'goals.', // D-419: the owner's goals. An AI app reads and drafts them in a later slice, through a contract.
+  // D-348 §8.8 slice 4c: the owner's answers to path 2's suggestions. An AI that could reach them would approve its
+  // own suggestion.
+  'automation.arrival_suggestions.',
   // D-410 slice 4a — an AI automation's cases: reading one, taking it over and handing it back are the owner's (§15.7).
   'ai_automation.',
   'contract.regression.', // Paired-owner permission tests and reviewed grant activation.

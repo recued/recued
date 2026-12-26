@@ -10,7 +10,7 @@ import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 import {
   changeSchedulePause, changeScheduleSkip, createSchedule, listSchedules, makeScheduleHandlers,
-  previewSchedulePause, previewScheduleSkip, previewWorkingDaySchedule, updateSchedule, type ScheduleHandlerDeps,
+  previewSchedulePause, previewScheduleSkip, previewScheduleTiming, previewWorkingDaySchedule, updateSchedule, type ScheduleHandlerDeps,
 } from '../schedule-handler.js';
 import { createScheduleStore } from '../schedule-store.js';
 import { reviewWorkingDayCalendar, saveWorkingDayCalendar } from '../schedule-closure-calendars.js';
@@ -426,6 +426,16 @@ describe('working-day recipe schedules', () => {
     expect(after.store.get(id)).toMatchObject({ next_run_at: juneRun, working_day_closed_dates: closed });
   });
 
+  it('previews next month, as saving gives, when another calendar moves the day of a run already made', () => {
+    const f = connect(':memory:', { now: mayRun + 60_000, locked: false });
+    f.deps.serverTimeZone = () => zone;
+    const { revision } = saveCalendar(f, 0, []);
+    f.store.set(recurring({ time_zone: zone, cron_expression: cron, working_day_closed_dates: closed, last_run_at: mayRun, next_run_at: juneRun }));
+    const open = { working_day_closed_dates: [], working_day_calendar: { calendar_id: calendarId, revision } };
+    expect(previewWorkingDaySchedule(f.deps, { schedule_id: id, cron_expression: cron, ...open }).next_runs.slice(0, 2)).toEqual([juneRun, julyRun]);
+    expect(updateSchedule(f.deps, id, open).schedule.next_run_at).toBe(juneRun);
+  });
+
   it('previews the first working day and applies a changed closure from the time it was saved', async () => {
     const f = connect(':memory:', { now: mayRun + 60_000, locked: false });
     f.deps.serverTimeZone = () => zone;
@@ -444,5 +454,131 @@ describe('working-day recipe schedules', () => {
     expect(created.next_run_at).toBe(juneRun);
     expect(await f.scheduler.tick()).toEqual([]);
     expect(f.execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('other days and times for a recurring recipe schedule', () => {
+  const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+  const at = (iso: string): number => Date.parse(`${iso}:00Z`);
+  const preview = (f: ReturnType<typeof connect>, cron_expression: string) => previewScheduleTiming(f.deps, { schedule_id: id, cron_expression });
+  const save = (f: ReturnType<typeof connect>, cron_expression: string) => updateSchedule(f.deps, id, {
+    cron_expression, expected_cron_expression: f.store.get(id)!.cron_expression }).schedule;
+
+  // 2030-01-04 is a Friday. Each was last run on time, and the new times had already gone by when they were saved.
+  it.each([
+    ['an earlier hour of the day', '0 9 * * *', '2030-01-04T09:00', '0 12 * * *', ['2030-01-05T12:00', '2030-01-06T12:00', '2030-01-07T12:00']],
+    ['a day that was yesterday', '0 9 * * 5', '2030-01-04T09:00', '0 9 * * 4', ['2030-01-10T09:00', '2030-01-17T09:00', '2030-01-24T09:00']],
+    ['twice a day', '0 9 * * *', '2030-01-04T09:00', '0 8,20 * * *', ['2030-01-04T20:00', '2030-01-05T08:00', '2030-01-05T20:00']],
+    ['this very minute', '0 9 * * *', '2030-01-04T09:00', '0 14 * * *', ['2030-01-05T14:00', '2030-01-06T14:00', '2030-01-07T14:00']],
+    ['from the last working day to a date', '0 9 LW * *', '2029-12-31T09:00', '0 9 2 * *', ['2030-02-02T09:00', '2030-03-02T09:00', '2030-04-02T09:00']],
+    ['from a date to the first working day', '0 9 1 * *', '2030-01-01T09:00', '0 9 FW * *', ['2030-02-01T09:00', '2030-03-01T09:00', '2030-04-01T09:00']],
+  ])('runs next at the times the preview gave, and nothing late: %s', async (_what, before, last, after, runs) => {
+    const f = connect(':memory:', { now: at('2030-01-04T14:00') + 20_000, locked: false });
+    f.store.set(recurring({ cron_expression: before, last_run_at: at(last), next_run_at: null }));
+    const expected = runs.map(at);
+    expect(preview(f, after)).toEqual({ mode: 'recurring', time_zone: 'UTC', calculated_at: f.clock.now, next_runs: expected });
+    expect(f.store.get(id)!.cron_expression).toBe(before);
+    expect(save(f, after)).toMatchObject({ cron_expression: after, next_run_at: expected[0], last_run_at: at(last) });
+    // Later in the same minute, the next one, and half a day on.
+    for (const now of [f.clock.now + 20_000, f.clock.now + minute, at('2030-01-04T19:59')]) {
+      f.clock.now = now;
+      expect(await f.scheduler.tick()).toEqual([]);
+    }
+    for (const run of expected) {
+      f.clock.now = run - minute;
+      expect(await f.scheduler.tick()).toEqual([]);
+      f.clock.now = run;
+      expect(await f.scheduler.tick()).toEqual([id]);
+      expect(await f.scheduler.tick()).toEqual([]);
+    }
+  });
+
+  it('still catches up on a run that is missed after the change', async () => {
+    const f = connect(':memory:', { now: at('2030-01-04T14:00'), locked: false });
+    f.store.set(recurring({ cron_expression: '0 9 * * *', last_run_at: friday }));
+    save(f, '0 12 * * *');
+    f.clock.now = at('2030-01-05T15:00');
+    expect(await f.scheduler.tick()).toEqual([id]);
+  });
+
+  it('keeps a skip where the schedule still runs, ends it elsewhere, and keeps a pause', () => {
+    const skipping = () => {
+      const f = connect(':memory:', { now: friday + hour, locked: false });
+      f.store.set(recurring({ cron_expression: '0 9 * * *', last_run_at: friday }));
+      f.change(f.skipRequest());
+      expect(f.view().occurrence_skip?.pending?.run_at).toBe(friday + day);
+      return f;
+    };
+    const kept = skipping();
+    expect(preview(kept, '0 9 * * 6,0').next_runs[0]).toBe(friday + 2 * day);
+    expect(save(kept, '0 9 * * 6,0').next_run_at).toBe(friday + 2 * day);
+    expect(kept.view().occurrence_skip?.pending?.run_at).toBe(friday + day);
+    const ended = skipping();
+    expect(preview(ended, '0 10 * * *').next_runs[0]).toBe(friday + day + hour);
+    expect(save(ended, '0 10 * * *').next_run_at).toBe(friday + day + hour);
+    expect(ended.view().occurrence_skip).toEqual({ can_skip: true });
+
+    const paused = connect();
+    paused.store.set(recurring());
+    const until = friday + 2 * week;
+    const pause = previewSchedulePause(paused.deps, { schedule_id: id, until_at: until });
+    changeSchedulePause(paused.deps, { schedule_id: id, until_at: until, expected_revision: pause.revision });
+    expect(preview(paused, '0 9 * * 1').next_runs[0]).toBe(friday + 2 * week + 3 * day);
+    save(paused, '0 9 * * 1');
+    expect(paused.view()).toMatchObject({ enabled: false, timed_pause: { pending: { until_at: until, first_run_at: friday + 2 * week + 3 * day } } });
+  });
+
+  it('names no next run that an approval already used', () => {
+    const f = connect();
+    f.store.set(recurring());
+    f.store.wasPreapprovalOccurrenceConsumed = (_schedule, occurrence) => occurrence === `due:${friday}`;
+    expect(preview(f, '0 9 * * 5,6').next_runs[0]).toBe(friday + day);
+    expect(save(f, '0 9 * * 5,6').next_run_at).toBe(friday + day);
+  });
+
+  it('refuses times that were chosen before another change, and times the schedule cannot have', () => {
+    const f = connect();
+    f.store.set(recurring());
+    updateSchedule(f.deps, id, { cron_expression: '0 9 * * 1' });
+    expect(() => updateSchedule(f.deps, id, { cron_expression: '0 9 * * 2', expected_cron_expression: '0 9 * * 5' }))
+      .toThrow('This schedule changed. Reload it before saving new times.');
+    for (const cron of ['* * * * *', '0 9 31 2 *', 'every day']) {
+      expect(() => preview(f, cron), cron).toThrow(expect.objectContaining({ code: 'invalid_cron' }));
+      expect(() => save(f, cron), cron).toThrow(expect.objectContaining({ code: 'invalid_cron' }));
+    }
+    expect(f.store.get(id)!.cron_expression).toBe('0 9 * * 1');
+    expect(() => previewScheduleTiming(f.deps, { schedule_id: 'gone', cron_expression: '0 9 * * 1' })).toThrow('Choose an existing recurring schedule.');
+  });
+
+  it('⛔ leaves a schedule on when its next run is approved: the approval goes first', async () => {
+    const f = connect();
+    f.store.set(recurring());
+    const { repository, review } = reviewedSchedule(f);
+    const approval = await review(friday);
+    expect(() => save(f, '0 9 * * 1')).toThrow('Remove the next run’s approval before changing when this schedule runs.');
+    expect((await repository.inspect(approval)).execution_status).toBe('active');
+    expect(f.view()).toMatchObject({ enabled: true, cron_expression: '0 9 * * 5', next_run_at: friday });
+  });
+
+  it('answers a change with the row the list has, so the page keeps offering a pause and a skip', async () => {
+    const f = connect();
+    f.store.set(recurring());
+    const { handlers } = makeScheduleHandlers(f.deps)!;
+    const { schedule } = await handlers['schedules.update']({ schedule_id: id, cron_expression: '0 9 * * 1' }, {} as WsClient);
+    expect(schedule).toMatchObject({ occurrence_skip: { can_skip: true }, timed_pause: { can_pause: true } });
+    expect(schedule).toEqual((await handlers['schedules.list']({}, {} as WsClient)).schedules[0]);
+  });
+
+  it('is offered to the owner’s own web app only', async () => {
+    const f = connect();
+    f.store.set(recurring());
+    const owner = {} as WsClient, other = {} as WsClient;
+    f.deps.localAutomationOwner = client => client === owner ? 'owner' : '';
+    const handlers = makeScheduleHandlers(f.deps)!.handlers;
+    expect(await handlers['schedules.list']({}, owner)).toHaveProperty('timing_edit_available', true);
+    expect(await handlers['schedules.list']({}, other)).not.toHaveProperty('timing_edit_available');
+    const asked = { schedule_id: id, cron_expression: '0 9 * * 1' };
+    expect((await handlers['schedules.timing.preview'](asked, owner)).next_runs[0]).toBe(friday + 3 * day);
+    await expect(handlers['schedules.timing.preview'](asked, other)).rejects.toMatchObject({ code: 'forbidden' });
   });
 });

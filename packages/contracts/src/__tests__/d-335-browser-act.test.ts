@@ -493,6 +493,18 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     expect(error([{ page: 7, do: 'read' }])).toBe('step 1: page is a page handle, such as one List browser tabs answered');
   });
 
+  it('explains invalid section searches without echoing the search and gives a valid read step', () => {
+    for (const [find, why] of [[['private search'], 'array'], [{ text: 'private search' }, 'object'],
+      ['   ', 'blank'], ['private search'.repeat(20), '200']] as const) {
+      const message = error([{ do: 'read', find }]);
+      expect(message).toContain(why);
+      expect(message).not.toContain('private search');
+      const example = JSON.parse(message.match(/\{[^{}]+\}/u)![0]);
+      expect(steps([example])).toEqual([{ do: 'read', find: expect.any(String) }]);
+    }
+    expect(steps([{ do: 'read', find: 'x'.repeat(200) }])[0]).toHaveProperty('find', 'x'.repeat(200));
+  });
+
   it('a read is an outline or the text, a part or one section, and refuses what Inspect a web page refuses', () => {
     expect(steps([{ do: 'read', from: 213, chars: 4000 }])).toEqual([{ do: 'read', from: 213, chars: 4000 }]);
     expect(error([{ do: 'read', form: 'html' }])).toContain('form is outline (the default) or text');

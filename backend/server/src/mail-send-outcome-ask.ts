@@ -131,12 +131,15 @@ export const closeMailSendOutcomeAsk = async (input: {
 };
 
 /** The owner's answer, applied to the claim it was asked about. A claim that has
- *  moved since (the provider proved it, another answer landed) is left alone. */
+ *  moved since (the provider proved it, another answer landed) is left alone.
+ *  `notSent` hears of an email that did not go out: a reminder about missing
+ *  documents closes the upload link only that email carried (2026-12-24). */
 export const registerMailSendOutcomeHandler = (
   block: { registerAskHandler(kind: string, handler: (payload: Record<string, unknown>, answer: { option: string; answered_at: number }) => void | Promise<void>): void },
   claims: () => MailSendClaimStore,
+  notSent?: (reconciliation_id: string) => Promise<void> | undefined,
 ): void => {
-  block.registerAskHandler(MAIL_SEND_OUTCOME_ASK_KIND, (payload, answer) => {
+  block.registerAskHandler(MAIL_SEND_OUTCOME_ASK_KIND, async (payload, answer) => {
     const reconciliation_id = payload.reconciliation_id;
     const revision = payload.revision;
     if (typeof reconciliation_id !== 'string' || typeof revision !== 'number') return;
@@ -155,5 +158,6 @@ export const registerMailSendOutcomeHandler = (
       if (err instanceof MailSendClaimConflictError) return;
       throw err;
     }
+    if (answer.option === MAIL_SEND_OUTCOME_NOT_SENT) await notSent?.(reconciliation_id);
   });
 };

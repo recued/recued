@@ -19,6 +19,7 @@
 
 import type { BrowserAuxiliaryButton, BrowserClickModifier, BrowserClickPoint, BrowserClickRefusal } from '@recued/contracts';
 import type { PageDatePointFocus, PageFormReceipt, PageInteractionWorld } from './page-inspect.js';
+import type { PageActionRefs } from './page-rebind.js';
 
 export type PageFieldAnswer =
   | { outputs: Record<string, unknown> }
@@ -118,9 +119,15 @@ export type PageActionAddress = string | { url: string; frame_token: string };
  *  D-335 slice J — with `submit`, it then sends the form the field is in, as pressing Enter there
  *  would, in this same script and so before the page can do anything about the field's focus
  *  (Wikipedia rebuilds its search form once the box has focus). The answer records
- *  the form activation and whether the browser let the submit proceed after propagation. */
+ *  the form activation and whether the browser let the submit proceed after propagation.
+ *
+ *  Slice Z — with `secret`, the text is the owner's: many sites mark their code field as plain text, so the field is
+ *  marked here as HTML marks one, and every later read leaves what it holds out.
+ *
+ *  A code goes into a row of boxes that take one sign each as typing by hand puts it there: one sign to a box. */
 export const fillPageField = async (selector: string, value = '', address?: PageActionAddress, ref?: string | null,
-  submit?: boolean | null, rowTexts?: string[] | null, rowCard?: string | null, delivery?: 'paste' | null): Promise<PageFieldAnswer> => {
+  submit?: boolean | null, rowTexts?: string[] | null, rowCard?: string | null, delivery?: 'paste' | null,
+  secret?: 'code' | 'other' | null): Promise<PageFieldAnswer> => {
   const inline = typeof address === 'object' ? address : undefined;
   const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
@@ -239,7 +246,19 @@ export const fillPageField = async (selector: string, value = '', address?: Page
       ...(problem && !receipt?.submitted && !receipt?.form_dialog_closed ? { problem } : {}) } };
   };
   const filled = { outputs: { filled: true } };
-  const done = (from: Element = element): PageFieldAnswer => (submit === true ? send(from) : filled);
+  const hideSecret = (holder: Element): void => {
+    if (secret == null) return;
+    const world = globalThis as PageInteractionWorld;
+    (world.recuedTypedSecrets ??= new WeakSet()).add(holder);
+    // A password field too: "Show password" makes it a text field.
+    if (!/(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i.test(holder.getAttribute('autocomplete') ?? '')) {
+      holder.setAttribute('autocomplete', (holder as HTMLInputElement).type === 'password' ? 'current-password' : 'one-time-code');
+    }
+  };
+  const done = (from: Element = element): PageFieldAnswer => {
+    hideSecret(from);
+    return submit === true ? send(from) : filled;
+  };
   const selectionUnchanged = (): PageFieldAnswer => submit === true ? done() : { outputs: { filled: true, selection_unchanged: true } };
   const tag = element.localName;
   const field = element as HTMLInputElement;
@@ -559,6 +578,49 @@ export const fillPageField = async (selector: string, value = '', address?: Page
     const identity = identityOf(field);
     const addressed = ref == null || nameAttributes.some(attr => field.getAttribute(attr)?.trim()) || labelsOf(field).some(Boolean);
     const textEdit = takesTextLength();
+    const signs = tag === 'input' && textEdit && field.maxLength === 1 ? [...value.replace(/[\s\-–—]/gu, '')] : [];
+    if (signs.length > 1) {
+      // The row this box is in: the closest group with more boxes built like this one, or a wider one that holds as many
+      // as the text has signs (two groups of three).
+      let row = [field];
+      for (let group = field.parentElement; group && row.length < signs.length; group = group === form ? null : group.parentElement) {
+        const path = (one: Element) => { let to = ''; for (let at: Element | null = one; at && at !== group; at = at.parentElement) to += `${at.localName} `; return to; };
+        const found = [...group.querySelectorAll('input')].filter(one => one.type === field.type && one.maxLength === 1 && one.form === form
+          && path(one) === path(field) && one.closest('[aria-hidden="true"]') === null && one.checkVisibility({ checkVisibilityCSS: true }));
+        if (found.includes(field) && (row.length === 1 ? found.length > 1 : found.length === signs.length)) row = found;
+      }
+      if (row.length > 1 || secret != null) {
+        const typedInto = (row.length === signs.length ? row : row.slice(row.indexOf(field))).slice(0, signs.length);
+        if (typedInto.length < signs.length) {
+          return { not_applied: `The page takes ${row.length > 1 ? `${row.length} signs in boxes of one` : 'one sign'} here, and the text has ${signs.length}. Nothing was typed.` };
+        }
+        for (const [index, box] of typedInto.entries()) {
+          if (!box.isConnected) return { uncertain: true };
+          hideSecret(box);
+          box.focus();
+          if (box.readOnly || box.matches(':disabled')) return { not_applied: `Box ${index + 1} of ${typedInto.length} takes no text.` };
+          const sign = signs[index]!;
+          const key = { key: sign, bubbles: true, composed: true, cancelable: true };
+          const Keys = view?.KeyboardEvent ?? KeyboardEvent;
+          const typing = { bubbles: true, composed: true, inputType: 'insertText', data: sign };
+          box.setSelectionRange(0, box.value.length);
+          box.dispatchEvent(new Keys('keydown', key));
+          if (box.dispatchEvent(new Input('beforeinput', { ...typing, cancelable: true }))) {
+            if (own) own.call(box, sign);
+            else box.value = sign;
+            box.dispatchEvent(new Input('input', typing));
+            box.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          box.dispatchEvent(new Keys('keyup', key));
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        if (typedInto.some(box => !box.isConnected)) return { uncertain: true };
+        if (typedInto.map(box => box.value).join('').toLowerCase() !== signs.join('').toLowerCase()) {
+          return { not_applied: 'The boxes did not keep the text, one sign each. Inspect them before trying again.' };
+        }
+        return done(typedInto.at(-1)!);
+      }
+    }
     const clearing = textEdit && value === '';
     const edit = { bubbles: true, composed: true, inputType: clearing ? 'deleteContentBackward' : 'insertText',
       data: clearing ? null : value };
@@ -588,7 +650,10 @@ export const fillPageField = async (selector: string, value = '', address?: Page
         const last = text.charCodeAt(maximum - 1);
         const splitSurrogate = text.length > maximum && last >= 0xd800 && last <= 0xdbff;
         replacement = text.slice(0, splitSurrogate ? maximum - 1 : maximum);
+        // Nobody could see that a code went in cut short. A password goes in cut as by hand: its site cut it when it was set, too.
+        if (secret === 'code' && replacement !== text) return { not_applied: `This field takes ${maximum} signs, and the text has ${text.length}. Nothing was typed.` };
       }
+      hideSecret(field);
       if (own) own.call(field, replacement);
       else field.value = replacement;
       applied = field.value;
@@ -809,10 +874,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   if (observedScrollControl && (auxiliary || hover || clickCount != null || point != null || modifiers != null || expectedHref != null)) {
     return { not_applied: 'Use a single unmodified click on the observed scroll control.' };
   }
-  const marked = (globalThis as typeof globalThis & { recuedPageRefs?: { byRef: Map<string, Element>;
-    byElement?: WeakMap<Element, string>;
-    labelChoices?: Map<string, { control: HTMLInputElement; type: string }>;
-    seen?: WeakMap<Element, Record<string, string>>; print?: (element: Element) => Record<string, string> } }).recuedPageRefs;
+  const marked = (globalThis as typeof globalThis & { recuedPageRefs?: PageActionRefs }).recuedPageRefs;
   // D-402 slice G (§4 rule 4) — a selector that names several elements clicks none of them. Counted as a
   // read shows them, which leaves out what is aria-hidden or not drawn (`page-inspect.ts`): a selector
   // worked out from a read names one of those; of several in the page, the one it shows is the one meant.
@@ -916,6 +978,23 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   const multiClick = clickCount != null;
   const gestureName = clickCount === 3 ? 'triple-click' : 'double-click';
   const needsHit = auxiliary || point != null || modifiers != null || observedScrollControl !== undefined;
+  // Ordinary single clicks get a wait budget (possibly zero). A redraw can
+  // reuse a row or retarget a link after rebindPageRef, even during a wait.
+  // Only a refusal before input may ask byRef to find the original once.
+  const observed = ref != null && waitMs != null && !hover && !needsHit && !multiClick
+    && expectedHref == null && !rowTexts?.length ? marked?.seen?.get(target) : undefined;
+  const sameObservedTarget = () => {
+    if (!observed) return true;
+    const inRow = observed.row || observed.links;
+    if (!inRow && (target.localName !== 'a' || observed.href === undefined)) return true;
+    if (!target.isConnected || ref == null || marked?.byRef.get(ref) !== target) return false;
+    if (inRow) return !!marked.print && marked.sameControl?.(marked.print(target), observed, false) === true;
+    // Match the raw address stored by inspectPage, including an empty href.
+    // The navigation guard's linkHref resolves relative addresses instead.
+    const href = target.namespaceURI === 'http://www.w3.org/2000/svg' && target.matches(':any-link')
+      ? (found as SVGAElement).href.animVal : target.getAttribute('href') ?? '';
+    return href === observed.href;
+  };
   const navigation = (win as Window & { navigation?: EventTarget }).navigation;
   const capture = (globalThis as PageInteractionWorld).recuedCaptureDownloads;
   if (downloadWaitMs != null && (!navigation || downloadMaxBytes == null)
@@ -986,6 +1065,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     if (modifiers != null) return { not_applied: 'This image map area does not support pointer modifiers.' };
     if (multiClick) return { not_applied: `This image map area does not support a pointer ${gestureName}.` };
     if (!target.hasAttribute('href')) return { not_applied: 'The image map area has no link.' };
+    if (!sameObservedTarget()) return { stale: true };
     target.focus();
     if (!target.isConnected || expectedUrl != null && location.href !== expectedUrl || !guarded()) return { uncertain: true };
     if (!target.matches(':focus')) return { not_applied: 'The image map area is not available for activation.' };
@@ -1048,7 +1128,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     if (modifiers != null) return { not_applied: 'This target has no visible box for a click with modifiers.' };
     if (disclosure) return { not_applied: 'The browser disclosure has no visible box.' };
     if (multiClick) return { not_applied: `This target has no visible box for a ${gestureName}.` };
-    if (!guarded()) return { stale: true };
+    if (!guarded() || !sameObservedTarget()) return { stale: true };
     const moved = rowChanged();
     if (moved !== undefined) return { row_changed: moved };
     // An SVG element has no click(); the event is what a person's click sends.
@@ -1287,7 +1367,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   }
   if (svgLink && !within(target, spot.hit)) return { not_applied: 'No visible part of this SVG link could be clicked.' };
   if (multiClick && !within(target, spot.hit)) return { not_applied: `No visible part of this target could be ${gestureName}ed.` };
-  if (!guarded()) return { stale: true };
+  if (!guarded() || !sameObservedTarget()) return { stale: true };
   const moved = rowChanged();
   if (moved !== undefined) return { row_changed: moved };
   const { x, y, hit, navigationHref } = spot;

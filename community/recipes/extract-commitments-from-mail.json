@@ -1,7 +1,7 @@
 {
   "recipe_id": "extract-commitments-from-mail",
   "chat_exposed": true,
-  "version": 3,
+  "version": 4,
   "ttl": 60,
   "metadata": {
     "name": "Extract commitments from mail",
@@ -196,11 +196,25 @@
       ]
     },
     {
+      "id": "now_iso",
+      "transform": "date_add",
+      "date": "now",
+      "amount": 0,
+      "unit": "minutes"
+    },
+    {
+      "id": "now_text",
+      "transform": "date_format",
+      "date": "{{step.now_iso}}",
+      "format": "dddd DD MMM YYYY, HH:mm",
+      "time_zone": "{{context.server.time_zone}}"
+    },
+    {
       "id": "extract",
       "skip_when": "{{step.skip_extract}} equal true",
       "op": "core.ai.extract",
       "args": {
-        "llm.data": "Subject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}",
+        "llm.data": "Current time: {{step.now_text}} ({{context.server.time_zone}})\nSubject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] promised_for_at_iso: the deadline as this message states it, written YYYY-MM-DD, or YYYY-MM-DDTHH:mm when it names a time of day. Add an offset, such as -05:00, only when the message names a time zone. Return null if the message states no concrete deadline.",
         "llm.fields": [
           "statement",
           "direction",
@@ -258,7 +272,8 @@
     {
       "id": "promised_for_at",
       "transform": "date_parse",
-      "input": "{{step.restore.restored.promised_for_at_iso}}"
+      "input": "{{step.restore.restored.promised_for_at_iso}}",
+      "deadline": true
     },
     {
       "id": "has_monetary",
@@ -357,7 +372,8 @@
         },
         {
           "label": "Monetary amount",
-          "value": "{{step.extracted_monetary_amount}}"
+          "value": "{{step.extracted_monetary_amount:currency}}",
+          "currency": "{{step.extracted_monetary_currency}}"
         },
         {
           "label": "Monetary currency",

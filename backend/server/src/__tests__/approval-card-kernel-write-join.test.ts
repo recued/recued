@@ -134,8 +134,8 @@ describe('a held built-in write, composer → resolver → card', () => {
     const summary = allText(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!);
     expect(summary).toEqual(expect.arrayContaining([
       'Title', 'Dental check-up — 1 Harbour Rd',
-      'Slot start', '17 Oct 2026, 10:00 GMT-7',
-      'Slot end', '17 Oct 2026, 11:00 GMT-7',
+      'Starts', '17 Oct 2026, 10:00 GMT-7',
+      'Ends', '17 Oct 2026, 11:00 GMT-7',
     ]));
     // The technical bits keep every argument — readable, in UTC, and named so.
     expect(allText(collectByAttr(card, ASK_CARD_DETAILS_ATTR)[0]!))
@@ -156,7 +156,7 @@ describe('a held built-in write, composer → resolver → card', () => {
     const summary = allText(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!);
     // Action first, then the statement as the first resolved row.
     expect(summary.slice(0, 4)).toEqual(['Action', 'commitment-create', 'Statement', "Answer Harbour Dental's invite"]);
-    expect(summary).toEqual(expect.arrayContaining(['Promised for', '17 Oct 2026, 10:00 GMT-7']));
+    expect(summary).toEqual(expect.arrayContaining(['Due', '17 Oct 2026, 10:00 GMT-7']));
   });
 
   it('an event: local calendar stays in Recued; Google does not', async () => {

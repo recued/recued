@@ -14,7 +14,7 @@
 
 import {
   ANY_ARGUMENT, composePlatformRecordTargetId, composeVendorEntityScope, parsePlatformRecordTargetId,
-  recordIdArgKind, type ApprovalValueLabels, type ConnectionVendorEntity,
+  recordIdArgKind, sharedRecordName, type ApprovalValueLabels, type ConnectionVendorEntity,
 } from '@recued/contracts';
 
 import { resolveConnectionVendor, type ConnectionStoreSqlite } from './storage/connection-store.js';
@@ -38,6 +38,36 @@ export interface HeldRecordArgument {
   readonly vendor: string | undefined;
   readonly connection_name: string;
 }
+
+/** The steps that write one record of the shared store. ⛔ Not `shared-delete-prefix`: what it takes is a beginning, and
+ *  the owner reads exactly how much it covers. */
+const SHARED_RECORD_WRITES: ReadonlySet<string> = new Set(['shared-write', 'shared-patch', 'shared-compare-and-set', 'shared-delete']);
+export const isSharedRecordWrite = (slug: string): boolean => SHARED_RECORD_WRITES.has(slug.replace(/^recued\//u, ''));
+
+/** 2026-12-25 — the records a held step of a workflow keeps in the shared store, by names a person can read
+ *  (`sharedRecordName`). ⛔ A workflow's own step alone: a key an AI or an AI app wrote stands as it wrote it, so an outside
+ *  call (`raw-op-dispatch.ts`) does not ask here. */
+export const heldSharedRecordLabels = (slug: string | undefined, calls: readonly unknown[]): ApprovalValueLabels | undefined => {
+  if (slug === undefined || !isSharedRecordWrite(slug)) return undefined;
+  const names = calls.flatMap((call) => {
+    const key = (call as { key?: unknown } | null | undefined)?.key;
+    const name = typeof key === 'string' ? sharedRecordName(key) : undefined;
+    return name === undefined ? [] : [[key as string, name] as const];
+  });
+  return names.length === 0 ? undefined : { key: Object.fromEntries(names) };
+};
+
+/** 2026-12-25 — what a commitment's codes say. "Track bills from mail" asked with "Direction: outbound", "Derivation:
+ *  mail_extracted" and "Expiry policy: escalate_overdue". */
+const COMMITMENT_WORDS: ApprovalValueLabels = {
+  direction: { outbound: 'You owe it', inbound: 'They owe it to you', internal: 'Just for you' },
+  derivation: { user_declared: 'Entered by you', mail_extracted: 'From an email', meeting_extracted: 'From a meeting',
+    recipe_emitted: 'From a workflow', peer_received: 'From another person’s Recued' },
+  // Under "After the due day" (`KNOWN_FIELD_NAMES`).
+  expiry_policy: { strict_expire: 'Ends by itself', escalate_overdue: 'Stays, as overdue', indefinite: 'Stays open' },
+};
+export const heldCommitmentLabels = (slug: string | undefined): ApprovalValueLabels | undefined =>
+  (slug !== undefined && /^(?:recued\/)?commitment-(?:create|update)$/u.test(slug) ? COMMITMENT_WORDS : undefined);
 
 /** The held call's own record argument, from its operation's `record_id_arg` and the connection
  *  it is held on, or undefined when the call names no record argument or no connection. */

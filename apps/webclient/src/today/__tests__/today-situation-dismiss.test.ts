@@ -47,7 +47,7 @@ describe('Today answers on what Recued put in a cluster', () => {
     const { controller, change, refreshActive } = setup(); await controller.load(() => true);
     expect(await controller.dismissSituation('trip', 1, 'not_this_one')).toBeNull();
     expect(change).toHaveBeenCalledWith({ action: 'situation.dismiss', ref: check.ref, kind: 'travel_validity', code: 'not_this_one', label: check.what.value });
-    expect(controller.notice()).toBe(`Won't show this again: ${check.what.value}.`); expect(controller.undoDismissal()).toBe('item:check');
+    expect(controller.notice()).toBe(`Won't show this again: ${check.what.value}.`); expect(controller.undoDismissal()).toBe('item:check'); expect(controller.canUndoClose()).toBe(false);
     expect(refreshActive).toHaveBeenCalledTimes(1);
     expect(renderToday(controller.snapshot(), false, 'data-action', false, false, { canComplete: false, canReschedule: false, edit: null,
       notice: controller.notice(), undoDismissal: controller.undoDismissal(), canDismissSituation: true })).toContain('data-action="today-situation-restore" data-today-dismissal="item:check"');

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MCP_RESERVED_RPC_PREFIXES, type InternalToolRegistry } from '@recued/contracts';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createChatTurnQueueStore, type QueuedChatCommand } from '../storage/chat-turn-queue-store.js';
+import { createChatMessengerBridge } from '../chat-messenger-bridge.js';
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
 import { createChatOrchestrator, type ChatTurnInput } from '../chat-orchestrator.js';
 import { handleSend, handleSessionCreate, makeChatHandlers } from '../chat-handler.js';
@@ -234,6 +235,15 @@ describe('D-265 RPC, worker and real Chat transcript composition', () => {
     await orchestrator.turnQueue!.cancel('s', a.turn_id); held.release();
     await vi.waitFor(async () => expect((await orchestrator.turnQueue!.snapshot('s')).turns[0]?.status).toBe('cancelled'));
     expect(await store.listMessages('s')).toEqual([]);
+  });
+  it('ends its timer and the messenger bridge\'s once the database is closed, so that neither keeps the server in memory', () => {
+    vi.useFakeTimers(); cleanups.push(() => { vi.useRealTimers(); });
+    const { db, store, raw } = setup();
+    withQueuedChatTurns(raw, { db, store, messengerBridge: createChatMessengerBridge({ db, store }) });
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(2);
+    db.close(); vi.advanceTimersByTime(1_000);
+    expect(vi.getTimerCount()).toBe(0);
   });
   it('retries lazy session creation without creating a second conversation and reserves queue RPCs from MCP', async () => {
     const { store, raw } = setup(); const creation_id = randomUUID(); const deps = { store, orchestrator: raw, selfSignature };

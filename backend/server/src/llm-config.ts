@@ -11,7 +11,8 @@ import type Database from 'better-sqlite3';
 import { initializePreapprovalLifecycle, synchronizePreapprovalIdentity } from './storage/preapproval-lifecycle.js';
 import { createLlmWorkUsageStore, type LlmBudgetOrigin } from './storage/llm-work-usage.js';
 import { llmSourceMaterial } from './preapproval-ai-description.js';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { encryptSync, decryptSync, isEncrypted } from './storage/secret-text.js';
+import { createAiConnections, type AiConnections } from './connections/ai-accounts.js';
 import type {
   FreePoolEntry, LLMConfig, LLMSlot, CoordinationStrategy, LlmGatewayDefaultRoute,
   LLMMessageRole, LlmGatewayCallerSystemPolicy, EndpointCapabilityNote,
@@ -24,7 +25,7 @@ import {
 import {
   checkBudgetStatus, DEFAULT_BUDGET_THRESHOLDS,
   isChatCatalogDeliveryMode, isChatModelSourceId, suggestFreePoolEntryId,
-  type BudgetThresholds, type BudgetStatus,
+  type AiAccount, type BudgetThresholds, type BudgetStatus,
   type ChatCatalogDeliveryMode, type ChatModelSourceId,
   type ServerLlmUsageByWork,
 } from '@recued/contracts';
@@ -46,50 +47,14 @@ export const LLM_PROMPT_SURFACE_KEYS = ['chat', 'llm_gateway'] as const;
 export type LlmPromptSurfaceKey = (typeof LLM_PROMPT_SURFACE_KEYS)[number];
 
 // ────────────────────────────────────────────────────────────────
-// At-rest encryption for sensitive fields (api_keys + pool blob)
-// ────────────────────────────────────────────────────────────────
-
-/** Marker prefix identifying encrypted values in the llm_config value
- *  column. Legacy (pre-encryption) rows lack the prefix and are returned
- *  as-is — new writes always produce prefixed ciphertext when a key is
- *  available. Versioned in case we ever need to rotate the scheme. */
-const ENC_PREFIX = 'enc:v1:';
-
-/** Wrap a plaintext string with AES-256-GCM using the provided key. AAD is
- *  typed to each storage row (e.g. `llm_config:slot_1.api_key`) so moved
- *  ciphertext can't decrypt in the wrong place. */
-const encryptSync = (plaintext: string, key: Uint8Array, aad: string): string => {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', Buffer.from(key), iv);
-  cipher.setAAD(Buffer.from(aad, 'utf-8'));
-  const ct = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return ENC_PREFIX + Buffer.concat([iv, tag, ct]).toString('base64');
-};
-
-/** Reverse of encryptSync. Throws if the payload is malformed or the tag
- *  mismatches (wrong key, wrong AAD, corruption). */
-const decryptSync = (payload: string, key: Uint8Array, aad: string): string => {
-  const b = Buffer.from(payload.slice(ENC_PREFIX.length), 'base64');
-  if (b.length < 28) throw new Error('llm-config: encrypted payload too short');
-  const iv = b.subarray(0, 12);
-  const tag = b.subarray(12, 28);
-  const ct = b.subarray(28);
-  const decipher = createDecipheriv('aes-256-gcm', Buffer.from(key), iv);
-  decipher.setAuthTag(tag);
-  decipher.setAAD(Buffer.from(aad, 'utf-8'));
-  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf-8');
-};
-
-const isEncrypted = (v: string): boolean => v.startsWith(ENC_PREFIX);
-
-// ────────────────────────────────────────────────────────────────
 // Types
 // ────────────────────────────────────────────────────────────────
 
 export interface LLMConfigManager {
   /** Get the current LLM config (both slots + free_pool + defaults). */
   getConfig(): LLMConfig;
+  readonly aiConnections?: AiConnections;
+  aiAccountUses?(id: string): string[];
   /** Set slot_1 (fast). Pass null to clear. */
   setSlot1(slot: LLMSlot | null): void;
   /** Set slot_2 (quality/thinking). Pass null to clear. */
@@ -197,7 +162,12 @@ export interface LLMConfigManager {
     source:
       | { kind: 'slot'; slot_key: 'slot_1' | 'slot_2' | 'embeddings_slot' | 'transcription_slot' }
       | { kind: 'pool'; entry_id: string },
-    patch: { system_role_ok?: boolean; native_json_ok?: boolean; image_input_ok?: boolean },
+    patch: {
+      system_role_ok?: boolean; native_json_ok?: boolean; image_input_ok?: boolean;
+      /** 2026-12-20 — D-344 room to think: the room an endpoint needed, and a window a refusal stated. Absent leaves
+       *  what is stored; `false` deletes it. */
+      output_room?: 'room' | 'window' | false; context_window_stated?: number | false;
+    },
   ): void;
   /** What the gateway does with a CALLER's OpenAI `system` message. `null`
    *  clears back to `'context'` (the pre-existing behaviour). */
@@ -307,6 +277,12 @@ export const createLLMConfigManager = (
     : { envConfig: envConfigOrOptions as LLMConfig | undefined };
   const envConfig = opts.envConfig;
   const getKey = opts.getEncryptionKey;
+  const aiConnections = getKey ? createAiConnections(db, getKey) : undefined;
+  const checkConnection = (slot: LLMSlot) => {
+    if (!slot.ai_connection_id) return;
+    if (!aiConnections) throw new Error('Unlock the server before using AI accounts.');
+    aiConnections.check(slot);
+  };
   initializePreapprovalLifecycle(db);
   // Ensure table
   db.exec(`
@@ -388,11 +364,13 @@ export const createLLMConfigManager = (
     const provider = get(`${prefix}.provider`);
     const model = get(`${prefix}.model`);
     const apiKey = getSensitive(`${prefix}.api_key`);
-    if (!provider || !model || !apiKey) return undefined;
+    const account = get(`${prefix}.ai_connection_id`);
+    if (!provider || !model || (!apiKey && !account)) return undefined;
     const slot: LLMSlot = {
       provider: provider as LLMSlot['provider'],
       model,
-      api_key: apiKey,
+      api_key: apiKey ?? '',
+      ...(account ? { ai_connection_id: account } : {}),
       base_url: get(`${prefix}.base_url`),
     };
     const providerName = get(`${prefix}.provider_name`);
@@ -418,6 +396,12 @@ export const createLLMConfigManager = (
     if (get(`${prefix}.native_json_ok`) === '0') slot.native_json_ok = false;
     // ⚠ The opposite polarity: a PROOF, so only `1` is ever stored.
     if (get(`${prefix}.image_input_ok`) === '1') slot.image_input_ok = true;
+    // 2026-12-20 — DETECTED, D-344 room to think: the room this endpoint needed, and a window a refusal stated. Stored
+    //   only once learned.
+    const outputRoom = get(`${prefix}.output_room`);
+    if (outputRoom === 'room' || outputRoom === 'window') slot.output_room = outputRoom;
+    const statedWindow = Number(get(`${prefix}.context_window_stated`));
+    if (Number.isSafeInteger(statedWindow) && statedWindow > 0) slot.context_window_stated = statedWindow;
     const speed = get(`${prefix}.speed`);
     if (speed === 'fast' || speed === 'quality' || speed === 'thinking') slot.speed = speed;
     const sJson = get(`${prefix}.supports_json`);
@@ -451,6 +435,7 @@ export const createLLMConfigManager = (
       'provider_name',
       'model',
       'api_key',
+      'ai_connection_id',
       'base_url',
       'max_output_tokens',
       'context_window_tokens',
@@ -469,6 +454,8 @@ export const createLLMConfigManager = (
       'system_role_ok',
       'native_json_ok',
       'image_input_ok',
+      'output_room',
+      'context_window_stated',
     ];
     if (!slot) {
       for (const k of keys) del(`${prefix}.${k}`);
@@ -481,6 +468,9 @@ export const createLLMConfigManager = (
     // the invalidation the old content-fingerprint scheme existed to provide.
     del(`${prefix}.system_role_ok`);
     del(`${prefix}.native_json_ok`);
+    // 2026-12-20 — and the room an endpoint needed, and a window a refusal stated: learned again in a call or two.
+    del(`${prefix}.output_room`);
+    del(`${prefix}.context_window_stated`);
     // Read the prior credential context BEFORE overwriting provider/base_url —
     // a blank-key preserve is only honest when the context is unchanged.
     const prevProvider = get(`${prefix}.provider`);
@@ -493,7 +483,9 @@ export const createLLMConfigManager = (
     // endpoint (the in-memory proof, keyed by provider + base_url + model). A
     // value the client sent is never read: nothing outside a picture check may
     // assert one.
+    checkConnection(slot);
     const sameEndpoint = prevProvider === slot.provider
+      && get(`${prefix}.ai_connection_id`) === slot.ai_connection_id
       && prevBaseUrl === (slot.base_url || undefined)
       && get(`${prefix}.model`) === slot.model;
     const picturesProven = imageInputSeen(slot)
@@ -515,6 +507,10 @@ export const createLLMConfigManager = (
     // the previous provider's key to a new endpoint, so the key is dropped
     // instead (the slot reads as un-keyed until a new key is set). To remove a
     // key deliberately, clear the whole slot (`saveSlot(null)`).
+    if (slot.ai_connection_id) {
+      set(`${prefix}.ai_connection_id`, slot.ai_connection_id);
+      del(`${prefix}.api_key`);
+    } else del(`${prefix}.ai_connection_id`);
     if (slot.api_key.length > 0) {
       setSensitive(`${prefix}.api_key`, slot.api_key);
     } else if (prevProvider !== slot.provider || prevBaseUrl !== (slot.base_url || undefined)) {
@@ -606,6 +602,12 @@ export const createLLMConfigManager = (
 
 
   return {
+    aiConnections,
+    aiAccountUses(id) {
+      const uses = ['slot_1', 'slot_2'].filter(k => get(k + '.ai_connection_id') === id);
+      for (const entry of readPoolStrict()) if (entry.ai_connection_id === id) uses.push('pool:' + entry.id);
+      return uses.sort();
+    },
     getConfig() {
       // SQLite slots, env vars override
       const slot_1 = envConfig?.slot_1 ?? loadSlot('slot_1');
@@ -620,7 +622,17 @@ export const createLLMConfigManager = (
       const transcription_slot =
         envConfig?.transcription_slot ?? loadSlot('transcription_slot');
       const free_pool = this.getPool();
-      const config: LLMConfig = { slot_1, slot_2 };
+      // One live status per account per read. A disconnected model remains
+      // editable but cannot win automatic routing or make a scheduled call.
+      const states = new Map<string, AiAccount['status']>();
+      const withStatus = <T extends LLMSlot | undefined>(source: T): T => {
+        const id = source?.ai_connection_id;
+        if (!id) return source;
+        const status = states.get(id) ?? aiConnections?.statusFor(id) ?? 'reconnect';
+        states.set(id, status);
+        return status === 'connected' ? source : { ...source, ai_connection_status: status };
+      };
+      const config: LLMConfig = { slot_1: withStatus(slot_1), slot_2: withStatus(slot_2) };
       if (embeddings_slot) config.embeddings_slot = embeddings_slot;
       if (transcription_slot) config.transcription_slot = transcription_slot;
       // ⛔ Absent means AUTO-DETECT and is the default — so it is only written
@@ -635,7 +647,7 @@ export const createLLMConfigManager = (
       if (transcriptionCap !== null && transcriptionCap !== undefined && transcriptionCap > 0) {
         config.transcription_daily_requests = transcriptionCap;
       }
-      if (free_pool.length > 0) config.free_pool = free_pool;
+      if (free_pool.length > 0) config.free_pool = free_pool.map(withStatus);
       const strat = this.getPoolStrategy();
       if (strat !== 'round_robin') config.free_pool_strategy = strat;
       const upDef = this.getAllowUpgradeDefault();
@@ -745,7 +757,7 @@ export const createLLMConfigManager = (
       try {
         poolCandidate = readPoolStrict().find(
           // Only an ENABLED entry: a disabled one is an owner saying "not this".
-          (e) => e.enabled
+          (e) => e.enabled && !e.ai_connection_id
             && (legacyModelOf(e) !== undefined || e.modalities?.audio === true),
         );
         slotCandidate = poolCandidate
@@ -753,7 +765,7 @@ export const createLLMConfigManager = (
           : (['slot_1', 'slot_2'] as const)
             .map((key) => {
               const slot = envConfig?.[key] ?? loadSlot(key);
-              if (!slot) return undefined;
+              if (!slot || slot.ai_connection_id) return undefined;
               const legacy = get(`${key}.transcription_model`);
               const usable = (legacy !== undefined && legacy.length > 0)
                 || slot.modalities?.audio === true;
@@ -837,7 +849,7 @@ export const createLLMConfigManager = (
         return;
       }
       // Pool entries contain api_keys; encrypt the full JSON blob.
-      setSensitive('pool', JSON.stringify(entries));
+      setSensitive('pool', JSON.stringify(entries.map(({ ai_connection_status: _state, ...entry }) => entry)));
     },
     getPool() {
       let raw: string | undefined;
@@ -866,15 +878,19 @@ export const createLLMConfigManager = (
       // The picture proof follows the same rule as a slot's (`writeSlot`):
       // kept while the endpoint is unchanged, adopted from a Test of this very
       // endpoint, and never taken from what the client sent.
-      const { image_input_ok: _claimed, ...asSent } = entry;
+      // 2026-12-20 — the room an endpoint needed and a window a refusal stated die with the save, as a slot's do
+      // (`writeSlot`), and are never taken from what the client sent either.
+      const { image_input_ok: _claimed, output_room: _room, context_window_stated: _stated, ...asSent } = entry;
       const sameEndpoint = prev !== undefined
         && prev.provider === entry.provider
+        && prev.ai_connection_id === entry.ai_connection_id
         && (prev.base_url || undefined) === (entry.base_url || undefined)
         && prev.model === entry.model;
       const picturesProven = imageInputSeen(entry)
         || (sameEndpoint && prev.image_input_ok === true);
       let stored: FreePoolEntry = picturesProven ? { ...asSent, image_input_ok: true } : asSent;
-      if (entry.api_key.length === 0) {
+      checkConnection(entry);
+      if (!entry.ai_connection_id && entry.api_key.length === 0) {
         // The same credential context `writeSlot` guards: a key never follows
         // its entry to another protocol or address.
         const sameContext = prev !== undefined
@@ -1057,6 +1073,13 @@ export const createLLMConfigManager = (
         // A proof, so the polarity flips: only `1` is worth a row.
         if (patch.image_input_ok === true) setKey(`${prefix}.image_input_ok`, '1');
         else if (patch.image_input_ok === false) del(`${prefix}.image_input_ok`);
+        // 2026-12-20 — written only by an announcement that carries them; `false` deletes.
+        if (patch.output_room === 'room' || patch.output_room === 'window') {
+          setKey(`${prefix}.output_room`, patch.output_room);
+        } else if (patch.output_room === false) del(`${prefix}.output_room`);
+        if (typeof patch.context_window_stated === 'number') {
+          setKey(`${prefix}.context_window_stated`, String(patch.context_window_stated));
+        } else if (patch.context_window_stated === false) del(`${prefix}.context_window_stated`);
       };
       if (source.kind === 'slot') {
         write(set, del, source.slot_key);
@@ -1068,8 +1091,13 @@ export const createLLMConfigManager = (
       const next = entries.map((e) => {
         if (e.id !== source.entry_id) return e;
         // A verdict either way replaces the proof; no verdict keeps it.
-        const { image_input_ok: proven, ...rest } = e;
+        const { image_input_ok: proven, output_room: room, context_window_stated: stated, ...rest } = e;
         const keepsProof = patch.image_input_ok ?? proven === true;
+        // 2026-12-20 — kept unless the announcement carries them: a value replaces, `false` deletes.
+        const keptRoom = patch.output_room === undefined ? room
+          : patch.output_room === false ? undefined : patch.output_room;
+        const keptWindow = patch.context_window_stated === undefined ? stated
+          : patch.context_window_stated === false ? undefined : patch.context_window_stated;
         return {
           ...rest,
           ...(patch.system_role_ok !== undefined
@@ -1079,6 +1107,8 @@ export const createLLMConfigManager = (
             ? { native_json_ok: patch.native_json_ok }
             : {}),
           ...(keepsProof ? { image_input_ok: true } : {}),
+          ...(keptRoom !== undefined ? { output_room: keptRoom } : {}),
+          ...(keptWindow !== undefined ? { context_window_stated: keptWindow } : {}),
         };
       });
       // Nothing matched — the entry was removed between the discovery and this

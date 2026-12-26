@@ -13,8 +13,8 @@
  *  - LAN listener returns 404 for public-only paths and vice versa
  *  - existing listener-set tests continue to pass unchanged */
 
-import { afterEach, describe, expect, it } from 'vitest';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createServer as createNetServer, Server as NetServer, type AddressInfo } from 'node:net';
 import { createServer } from 'node:http';
 import {
   DEFAULT_PATH_RESOLUTION,
@@ -242,6 +242,27 @@ describe('PathListenerSet — bind rule', () => {
     expect(pub?.listening).toBe(true);
     // Plaintext (no cert) — public listener still binds; tls flag false.
     expect(pub?.tls).toBe(false);
+  });
+
+  it('lets a whole waiting room stand in line, not only the 511 connections of Node', async () => {
+    const listen = vi.spyOn(NetServer.prototype, 'listen');
+    try {
+      activeSet = createPathListenerSet({
+        resolution: allPublic(),
+        handlers: buildAllHandlers(),
+        cert_chain: createCertChainHolder(null),
+        lan_port: 0,
+        lan_bind_address: '127.0.0.1',
+        public_port: 0,
+        public_bind_address: '127.0.0.1',
+      });
+      const pub = (await activeSet.start()).find((s) => s.listener === 'public');
+      expect(pub?.listening).toBe(true);
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(listen.mock.calls[0]![0]).toEqual({ port: 0, host: '127.0.0.1', backlog: 4096 });
+    } finally {
+      listen.mockRestore();
+    }
   });
 
   it('binds both listeners when paths span both bits', async () => {

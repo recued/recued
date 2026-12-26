@@ -126,6 +126,8 @@ export interface RunPaletteOptions {
   /** The owner's mailboxes and calendars, for a setting that names one. Absent:
    *  a text box, as before. */
   mailboxes?: RunModal.WireRunModalOptions['mailboxes'];
+  /** The owner's projects, for a setting that holds one or several. Absent: a text box, as before. */
+  projects?: RunModal.WireRunModalOptions['projects'];
   schedulesList?: RunModal.RunModalSchedulesListCaller;
   workingDaySchedulePreview?: RunModal.RunModalWorkingDayPreviewCaller;
   schedulesCreate?: RunModal.RunModalSchedulesCreateCaller;
@@ -488,6 +490,7 @@ export const wireRunPalette = (opts: RunPaletteOptions): RunPaletteHandle => {
         } }
         : {}),
       ...(opts.mailboxes !== undefined ? { mailboxes: opts.mailboxes } : {}),
+      ...(opts.projects !== undefined ? { projects: opts.projects } : {}),
       ...(opts.schedulesList !== undefined
         ? { schedulesList: opts.schedulesList }
         : {}),

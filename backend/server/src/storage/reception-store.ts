@@ -48,6 +48,7 @@ import {
 import { ensureRecipientVerificationSchema } from '../reception-recipient-verification.js';
 
 import { ensureReceptionLookupRecipePairSchema } from './reception-lookup-recipe-pair-store.js';
+import { ensureReceptionProgramSchema } from './reception-program-store.js';
 
 /** Re-exported from contracts so storage callers + tests reference a
  *  single source of truth for the Reception table inventory. */
@@ -90,6 +91,17 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
       ON public_endpoint_registry (enabled, expires_at)
       WHERE revoked_at IS NULL;
   `);
+
+  // Keep a setup receipt in the same row as the link. The unique index also
+  // protects simultaneous requests from separate database connections.
+  const endpointColumns = db.prepare('PRAGMA table_info(public_endpoint_registry)').all() as { name: string }[];
+  for (const name of ['setup_request_id', 'setup_preview_hash']) {
+    if (!endpointColumns.some(column => column.name === name)) {
+      db.exec(`ALTER TABLE public_endpoint_registry ADD COLUMN ${name} TEXT`);
+    }
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_endpoint_setup_request
+    ON public_endpoint_registry(setup_request_id) WHERE setup_request_id IS NOT NULL`);
 
   // § A.3 — operational per-request access log. Bounded retention
   // (90d default per § N.6 PII matrix); never enters D-120 audit by
@@ -497,7 +509,8 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
       request_incarnation TEXT NOT NULL,
       declined_at INTEGER,
       checklist_endpoint_id TEXT,
-      replaces_revision INTEGER
+      replaces_revision INTEGER,
+      arrival_told_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_document_request_item
       ON reception_document_requests(document_id, document_incarnation);
@@ -517,7 +530,13 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
       endpoint_id TEXT PRIMARY KEY REFERENCES public_endpoint_registry(endpoint_id) ON DELETE CASCADE,
       request_id TEXT NOT NULL,
       request_incarnation TEXT NOT NULL,
-      items_json TEXT NOT NULL
+      items_json TEXT NOT NULL,
+      -- The send claim of the reminder that took this link to the client; NULL for a link the owner shared.
+      reminder_id TEXT,
+      -- From when that same list may go out again; NULL for a link the owner shared.
+      reminder_due_at INTEGER,
+      -- The address that reminder went to; NULL for a link the owner shared.
+      reminder_to TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_document_checklist_request
       ON reception_document_checklists(request_id, request_incarnation);
@@ -532,7 +551,8 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
       base_revision TEXT NOT NULL,
       decision TEXT CHECK(decision IN ('accepted', 'declined')),
       accepted_file_id TEXT,
-      accepted_selection_revision TEXT
+      accepted_selection_revision TEXT,
+      arrival_told_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_file_version_request_target
       ON reception_file_version_requests(record_id, received_at);
@@ -543,6 +563,21 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
     }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_requests') WHERE name='replaces_revision'").get()) {
       db.exec('ALTER TABLE reception_document_requests ADD COLUMN replaces_revision INTEGER');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_requests') WHERE name='arrival_told_at'").get()) {
+      db.exec('ALTER TABLE reception_document_requests ADD COLUMN arrival_told_at INTEGER');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_file_version_requests') WHERE name='arrival_told_at'").get()) {
+      db.exec('ALTER TABLE reception_file_version_requests ADD COLUMN arrival_told_at INTEGER');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_checklists') WHERE name='reminder_id'").get()) {
+      db.exec('ALTER TABLE reception_document_checklists ADD COLUMN reminder_id TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_checklists') WHERE name='reminder_due_at'").get()) {
+      db.exec('ALTER TABLE reception_document_checklists ADD COLUMN reminder_due_at INTEGER');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_checklists') WHERE name='reminder_to'").get()) {
+      db.exec('ALTER TABLE reception_document_checklists ADD COLUMN reminder_to TEXT');
     }
   }).immediate();
 
@@ -656,4 +691,5 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
   // is created at boot, and every created table is named. A store-only DDL would
   // satisfy neither on a server that never constructs that store.
   ensureReceptionLookupRecipePairSchema(db);
+  ensureReceptionProgramSchema(db);
 };

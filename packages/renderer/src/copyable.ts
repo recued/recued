@@ -18,7 +18,7 @@ export const renderCopyableBlock = (
   label?: string,
   context?: RenderContext,
 ): string => {
-  if (data === null || data === undefined) return renderBlockEmpty('copyable');
+  if (data === null || data === undefined) return renderBlockEmpty('copyable', label);
   const text = typeof data === 'string' ? data
     : typeof data === 'object' && data !== null && 'content' in data
       ? String((data as { content: unknown }).content)

@@ -77,20 +77,11 @@ export type ServeHousekeepingCollectionContext = Pick<
   // D-318 step 1 — a chat-only mailbox, which no housekeeping producer reads.
   | 'mailChatDoor'
   | 'mailChatConversationMail'
+  // D-348 §8 slice 0 — the dark measure's scan, a housekeeping task built with the collection's stores.
+  | 'arrivalMeasure'
 >;
 
 export interface StartServeHousekeepingSchedulerOptions {
-  /** D-269 step 4 — called once when quiet hours ENDS, with a digest recomputed
-   *  from anchor rows. Absent ⇒ the edge is still tracked (so it is not
-   *  mis-detected later) but no card is sent. */
-  /** D-269 — delivers a booking / calendar reminder. ⛔ A NOTIFY, not an event:
-   *  the policy gates a DELIVERY here, which is what quiet hours is defined to
-   *  suppress. Absent ⇒ the reminder sweep does not register at all, because its
-   *  whole output is this call. */
-  readonly notifyReminder?: (message: { title: string; text: string }) => void;
-  readonly onQuietHoursReleased?: (
-    digest: import('@recued/contracts').QuietHoursDigest,
-  ) => void;
   readonly storage: ServeHousekeepingStorageContext;
   readonly app: ServeHousekeepingAppContext;
   readonly collection: ServeHousekeepingCollectionContext;
@@ -205,17 +196,10 @@ export const startServeHousekeepingScheduler = async (
     // D-177 N.13 (P6b) — the delegation-rule-suggestion learner registers
     // when the contract substrate is composed.
     ...(app.contractStoreRef ? { contractStore: app.contractStoreRef } : {}),
-    // D-269 step 2 — the per-kind reminder policy the sweep reads per cycle.
+    // D-269 step 2 — the per-kind reminder policy the due-status sweep reads per cycle.
     notificationKindPolicyStore: storage.notificationKindPolicyStore,
     // D-269 step 3 — the window and the zone it is read in.
     quietHoursStore: storage.quietHoursStore,
-    // D-269 — the reminder sink for bookings / calendar events.
-    ...(options.notifyReminder ? { notifyReminder: options.notifyReminder } : {}),
-    // D-269 step 4 — the release card. Forwarded from the caller, which is where
-    // the notification block lives (the same shape D-266's `onMissedRuns` uses).
-    ...(options.onQuietHoursReleased
-      ? { onQuietHoursReleased: options.onQuietHoursReleased }
-      : {}),
     serverTimeZoneStore: storage.serverTimeZoneStore,
     ...(storage.workEntityStoreRef
       ? { workEntityStore: storage.workEntityStoreRef }
@@ -234,6 +218,7 @@ export const startServeHousekeepingScheduler = async (
     ...(collection.archiveUploadService
       ? { archiveUploadService: collection.archiveUploadService }
       : {}),
+    ...(collection.arrivalMeasure ? { arrivalMeasureTask: collection.arrivalMeasure } : {}),
     // Each watched folder walked again on the idle cadence.
     ...(storage.fileStack ? { watchedFolders: storage.fileStack } : {}),
     ...(app.enrichmentCascadeRef

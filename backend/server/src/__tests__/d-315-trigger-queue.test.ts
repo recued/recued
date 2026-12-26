@@ -297,6 +297,27 @@ describe('D-315 — a producer that can wait waits for a sealed vault to open', 
     db.close();
   });
 
+  it('with preapproval, a capture that throws is a start that failed: on the automation, and told to the owner', async () => {
+    // The bus drops what a listener throws, so the event was gone with nothing said (2026-12-24).
+    const db = new Database(':memory:');
+    const store = createEventTriggersStore(db);
+    store.create({ ...trigger, trigger_id: 't-mail', recipe_id: 'r-mail', pattern: 'data.mail.**.created' } as never);
+    const bus = createWarehouseEventBus();
+    const runRecipe = vi.fn(async () => ({ run_id: 'run-1' }));
+    const onAutomationFailure = vi.fn();
+    const dispatcher = createEventTriggerDispatcher({
+      bus, store, runtime: { runRecipe }, onAutomationFailure,
+      getPreapprovalDriver: () => ({ captureTrigger: () => { throw new Error('This event could not be read.'); } }) as never,
+    });
+    dispatcher.rebuild();
+    bus.emit({ platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'mail:1', at: 1 });
+    await vi.waitFor(() => { expect(store.get('t-mail')!.last_error).toBe('This event could not be read.'); });
+    expect(runRecipe).not.toHaveBeenCalled();
+    expect(onAutomationFailure).toHaveBeenCalledTimes(1);
+    dispatcher.dispose();
+    db.close();
+  });
+
   it('with preapproval, disposed while the vault is sealed, it releases nothing it held', async () => {
     const runRecipe = vi.fn(async () => ({ run_id: 'run-1' }));
     const captureTrigger = vi.fn(() => ({ kind: 'candidate' }));

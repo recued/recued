@@ -61,6 +61,7 @@ import {
   type ReceptionInboxView,
   isReceptionInboxTopTierKind,
   type ReceptionInboxTopTierKind,
+  type ServerPendingAskDetail,
   testDeclaredPattern,
   ARG_EDIT_STRING_MAX,
   isApprovalWorkflowOperation,
@@ -306,6 +307,10 @@ export interface ReceptionInboxDeps {
   readonly resolverDeps?: ReceptionInboxResolverDeps;
   /** Join a held op to its source record + redacted preview (N.1). */
   readonly resolveSource: ResolveInboxSource;
+  /** 2026-12-26 — what a held call sends, as rows worded the way the approval's card words them (`heldCallDetailRows`),
+   *  without the fields in `apart`. Feeds `InboxItem.fixed_rows`. Absent ⇒ the page only names what it has no box for. */
+  readonly describeHeldCall?: (checkpoint: Checkpoint, operation_id: string, args: Record<string, unknown>,
+    apart: readonly string[]) => readonly ServerPendingAskDetail[] | null;
   /** Owner-only reveal for a form_response hold. The source stays sealed for
    * every visitor/public surface; this admin RPC uses it only to prefill the
    * approve-time working-record editor. */
@@ -700,7 +705,11 @@ const recoverSourceKind = (anchor: AuditEntry): ReceptionInboxSourceKind => {
  *  integration-step resolver cannot leak (I-3). The integration step
  *  injects a resolver that joins the real per-kind reception source
  *  store + reveals on open. */
-export const defaultResolveInboxSource: ResolveInboxSource = ({ anchor, checkpoint }) => {
+export const defaultResolveInboxSource = (
+  { anchor, checkpoint }: Parameters<ResolveInboxSource>[0],
+  /** What the owner knows the workflow by; its id stood there ("Run reception-scheduling-review-then-approve-…"). */
+  recipe_name?: string,
+): ReturnType<ResolveInboxSource> => {
   // D-182 §8 — reception inbox holds are recipe-based (the `review-then-approve`
   // workflow); a raw-op door checkpoint (recipe-less, no `gated_step_id`) never
   // reaches here. Guard the index for the recipe-less type.
@@ -843,7 +852,7 @@ export const defaultResolveInboxSource: ResolveInboxSource = ({ anchor, checkpoi
     preview: { title: 'Incoming request' },
     proposed_action: top_tier_kind === 'form_response'
       ? 'Accept and keep this form response in Data'
-      : `Run ${anchor.recipe_id}`,
+      : recipe_name?.trim() || `Run ${anchor.recipe_id}`,
   };
 };
 
@@ -946,6 +955,28 @@ const resolveAlwaysAllow = async (deps: ReceptionInboxDeps, anchor: AuditEntry):
   }
 };
 
+/** 2026-12-26 — the values the page has no box for, as rows. A quote's own page shows it whole, so it has none.
+ *  ⛔ FROM THE ITEM'S ARGS, NEVER THE HELD CALL'S. A built-in action's are kept out of this list on purpose, which is
+ *  what keeps it free of what a visitor sent sealed (`defaultResolveInboxSource`, I-3): such an item has no rows, for
+ *  rows made from nothing would say that nothing is set. */
+const fixedRowsOf = (
+  deps: ReceptionInboxDeps, checkpoint: Checkpoint, operation_id: string, resolved: ResolvedInboxSource, schema: ArgEditSchema,
+): readonly ServerPendingAskDetail[] | undefined => {
+  if (deps.describeHeldCall === undefined || Object.keys(resolved.args).length === 0
+    || resolved.source.kind === 'quote_signoff' || resolved.source.kind === 'quote_completion') return undefined;
+  // What the page already says in its own way: what it becomes, a form's answers, the file, and what a yes does.
+  const said = [...(resolved.args.top_tier_kind === resolved.top_tier_kind ? ['top_tier_kind'] : []),
+    ...(resolved.top_tier_kind === 'form_response' ? ['body'] : []),
+    ...(resolved.attachment !== undefined ? ['file_id', 'metadata.reception_mime_type', 'metadata.reception_size_bytes'] : []),
+    ...(resolved.args.summary === resolved.proposed_action ? ['summary'] : [])];
+  try {
+    return deps.describeHeldCall(checkpoint, operation_id, resolved.args, [...schema.fields.map(({ key }) => key), ...said]) ?? [];
+  } catch {
+    // The request stays readable without them: its page names them, as it does for an older server.
+    return undefined;
+  }
+};
+
 const projectInboxItem = async (
   deps: ReceptionInboxDeps,
   anchor: AuditEntry,
@@ -1044,6 +1075,7 @@ const projectInboxItem = async (
       booking_history = undefined;
     }
   }
+  const fixed_rows = coversSeveralItems ? undefined : fixedRowsOf(deps, checkpoint, operation_id, resolved, arg_schema);
   return {
     hold_id: checkpoint.checkpoint_id,
     operation_id,
@@ -1051,6 +1083,7 @@ const projectInboxItem = async (
     source: resolved.source,
     args: itemArgs,
     arg_schema,
+    ...(fixed_rows !== undefined ? { fixed_rows } : {}),
     preview: resolved.preview,
     ...(resolved.attachment !== undefined ? { attachment: resolved.attachment } : {}),
     ...(allowOffer !== undefined && !isApprovalWorkflowOperation(operation_id) ? { allow_offer: allowOffer } : {}),

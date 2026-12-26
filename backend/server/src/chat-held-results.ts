@@ -35,11 +35,13 @@ import type { ChatBroadcastEmitter, ChatTurnAck, ChatTurnInput } from './chat-or
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
 import type { ChatTurnQueue } from './chat-turn-queue.js';
 import type { QueuedChatCommand } from './storage/chat-turn-queue-store.js';
-import { HELD_WRITE_EXPIRED_MESSAGE, heldWriteExpiredText } from './chat-held-writes.js';
+import { HELD_WRITE_EXPIRED_MESSAGE, heldWriteExpiredText, heldWriteLink } from './chat-held-writes.js';
 import { carriedHeldSource, conversationCarriesOn, isOwnMessengerSource } from './chat-carries-on.js';
 import { mailChatFollowUpText, mailChatRunOutcome } from './mail-chat-door/follow-ups.js';
 import type { PreflightRunSettled } from './preflight-resumer.js';
-import { heldCallColleagueOf, type HeldCallColleague } from './held-call-colleague.js';
+import { heldCallColleagueOf, heldCallUnstopped, type HeldCallColleague } from './held-call-colleague.js';
+import { appChangeFailure } from './app-change-error.js';
+import { AFTER_NO_ANSWER, AFTER_OWNER_NO, NO_ANSWER_ANOTHER_WAY, OWNER_NO_ANOTHER_WAY, OWNER_SAID_NO } from './owner-no-words.js';
 import { projectRunResultForAgent } from './run-result-agent-projection.js';
 import type { ChatStore } from './storage/chat-store.js';
 import type { HeldResultTurnStore, HeldRunWatch, HeldRunWatchStore } from './storage/chat-held-result-store.js';
@@ -133,18 +135,26 @@ export const heldResultOutcomeOf = (
   return succeeded ? 'ran' : 'failed';
 };
 
+/** How a call that failed is told: an app that answered with an error (its words belong only to the result), a workflow
+ *  that stopped, whose earlier changes may have gone through (D-428 § 5.3), or one call. */
+const FAILED = { app: 'the app answered with an error', run: 'it did not finish', call: 'it did not go through' } as const;
+const failedAs = (result: unknown): keyof typeof FAILED => appChangeFailure(result)?.app_error !== undefined ? 'app'
+  : isRecord(result) && Array.isArray(result.steps) ? 'run' : 'call';
+
 /** Recued's record of the answer, the continuation turn's row. D-410 ruling 22: a colleague's answer is theirs, named
  *  by the owner's check, and by their address when it came from one. */
 export const heldResultRecord = (
   outcome: HeldResultOutcome, title: string | undefined, colleague?: HeldCallColleague,
   /** D-410 slice 10 — it went because nobody stopped it in its time: never "Approved". */
   unstopped = false,
+  failed: keyof typeof FAILED = 'call',
 ): string => {
+  const failure = FAILED[failed];
   if (unstopped && (outcome === 'ran' || outcome === 'failed')) {
     const what = title ?? 'the action that waited for its time';
     return outcome === 'ran'
       ? `Nobody stopped it, so it went when its time came: ${what}.`
-      : `Nobody stopped it, but it did not go through when its time came: ${what}.`;
+      : `Nobody stopped it, but ${failure} when its time came: ${what}.`;
   }
   if (colleague !== undefined) {
     const what = title ?? `the action that waited for "${colleague.name}"`;
@@ -155,7 +165,7 @@ export const heldResultRecord = (
         ? `You stopped waiting for "${colleague.name}": ${what}.`
         : `${who} said no ("${colleague.name}"): ${what}.`;
       case 'failed': return colleague.answer === 'yes'
-        ? `${who} approved it ("${colleague.name}"), but it did not go through: ${what}.`
+        ? `${who} approved it ("${colleague.name}"), but ${failure}: ${what}.`
         : `It did not go through: ${what}.`;
       case 'expired': return `No answer came in time for "${colleague.name}": ${what}.`;
     }
@@ -164,7 +174,7 @@ export const heldResultRecord = (
   switch (outcome) {
     case 'ran': return `Approved: ${what}.`;
     case 'refused': return `You said no: ${what}.`;
-    case 'failed': return `Approved, but it did not go through: ${what}.`;
+    case 'failed': return `Approved, but ${failure}: ${what}.`;
     case 'expired': return `No one answered in time: ${what}.`;
   }
 };
@@ -190,6 +200,8 @@ const boundedResult = (result: unknown): unknown => {
 const returned = (
   result: unknown,
 ): { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly reason: ChatDispatchReason; readonly detail?: string } => {
+  const answer = appChangeFailure(result);
+  if (answer !== undefined) return answer;
   if (isRecord(result) && typeof result.ok === 'boolean') {
     if (result.ok) return { ok: true, result: result.result };
     return {
@@ -210,17 +222,25 @@ const returned = (
   return { ok: true, result };
 };
 
-/** What the model reads for a held call the owner said no to: it did not run.
- *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
-export const HELD_RESULT_REFUSED_DETAIL = 'The owner said no to it, so it did not run.';
+/** What the model reads for a held call the owner said no to, or never answered: it did not run, and how far that goes
+ *  (`owner-no-words.ts`).
+ *  ⚠ Model-facing strings — see `chat-prompt-optimization-log.md`. */
+export const HELD_RESULT_REFUSED_DETAIL = `${OWNER_SAID_NO} ${AFTER_OWNER_NO}`;
+export const HELD_RESULT_EXPIRED_DETAIL = `${HELD_WRITE_EXPIRED_MESSAGE} ${AFTER_NO_ANSWER}`;
+/** The same for an AI automation's case: it is the owner's then, so there is no rest to go on with.
+ *  ⚠ Model-facing strings. */
+const caseDetail = (outcome: 'refused' | 'expired'): string => (outcome === 'refused'
+  ? `${OWNER_SAID_NO} ${OWNER_NO_ANOTHER_WAY}` : `${HELD_WRITE_EXPIRED_MESSAGE} ${NO_ANSWER_ANOTHER_WAY}`);
 
 /** D-410 ruling 22 — the same for a call a colleague's answer ended: whose it was, and that it did not run.
  *  ⚠ Model-facing strings — see `chat-prompt-optimization-log.md`. */
 export const heldResultColleagueDetail = (colleague: HeldCallColleague, outcome: 'refused' | 'expired'): string => {
-  if (outcome === 'expired') return `No answer came in time for "${colleague.name}", the colleague's approval it needed, so it did not run.`;
-  return colleague.answer === 'withdrawn'
+  if (outcome === 'expired') {
+    return `No answer came in time for "${colleague.name}", the colleague's approval it needed, so it did not run. ${AFTER_NO_ANSWER}`;
+  }
+  return `${colleague.answer === 'withdrawn'
     ? `The owner stopped waiting for "${colleague.name}", the colleague's approval it needed, so it did not run.`
-    : `The colleague asked for "${colleague.name}" said no to it, so it did not run.`;
+    : `The colleague asked for "${colleague.name}" said no to it, so it did not run.`} ${AFTER_OWNER_NO}`;
 };
 
 /** The settled call as the model reads it among the turn's opening tool calls. */
@@ -232,13 +252,12 @@ export const heldResultCall = (continuation: HeldResultContinuation): ChatPriorT
     started_at: continuation.called_at,
     completed_at: continuation.settled_at,
   };
-  if (continuation.outcome === 'refused') {
+  const { outcome: ended } = continuation;
+  if (ended === 'refused' || ended === 'expired') {
     return { ...call, status: 'error', reason: 'plan_cancelled', detail: continuation.colleague !== undefined
-      ? heldResultColleagueDetail(continuation.colleague, 'refused') : HELD_RESULT_REFUSED_DETAIL };
-  }
-  if (continuation.outcome === 'expired') {
-    return { ...call, status: 'error', reason: 'plan_cancelled', detail: continuation.colleague !== undefined
-      ? heldResultColleagueDetail(continuation.colleague, 'expired') : HELD_WRITE_EXPIRED_MESSAGE };
+      ? heldResultColleagueDetail(continuation.colleague, ended)
+      : isAiAutomationTurnSource(continuation.source) ? caseDetail(ended)
+        : ended === 'refused' ? HELD_RESULT_REFUSED_DETAIL : HELD_RESULT_EXPIRED_DETAIL };
   }
   const outcome = returned(continuation.result);
   return outcome.ok
@@ -259,14 +278,24 @@ export { isOwnMessengerSource } from './chat-carries-on.js';
  *  owner this instead: in a Telegram or an email chat, where Recued's record of the answer never
  *  goes, its failure would otherwise be all they heard. */
 export const heldResultFallback = (continuation: HeldResultContinuation): string => {
+  const answer = appChangeFailure(continuation.result);
+  if (answer?.app_error !== undefined) {
+    return `${heldResultRecord(continuation.outcome, continuation.title, continuation.colleague, continuation.unstopped, 'app')}\n${answer.app_error}`;
+  }
+  // It ran, though not for each item of its loop.
+  const items = continuation.outcome === 'ran' ? mailChatRunOutcome({ result: continuation.result, state: 'succeeded' }).detail : undefined;
+  if (items !== undefined) {
+    return `${heldResultRecord('ran', continuation.title, continuation.colleague, continuation.unstopped)}\n${items}`;
+  }
   // D-410 ruling 22 — a colleague's answer: its record, which says whose it was.
-  if (continuation.colleague !== undefined) return heldResultRecord(continuation.outcome, continuation.title, continuation.colleague);
+  const failed = failedAs(continuation.result);
+  if (continuation.colleague !== undefined) return heldResultRecord(continuation.outcome, continuation.title, continuation.colleague, false, failed);
   // D-410 slice 10 — and nobody's: its record, which says it went unstopped.
   if (continuation.unstopped === true) {
-    return heldResultRecord(continuation.outcome, continuation.title, undefined, true);
+    return heldResultRecord(continuation.outcome, continuation.title, undefined, true, failed);
   }
   switch (continuation.outcome) {
-    case 'ran': return mailChatFollowUpText('succeeded', continuation.title);
+    case 'ran': return `${mailChatFollowUpText('succeeded', continuation.title)}${heldWriteLink(continuation)}`;
     case 'refused': return mailChatFollowUpText('denied', continuation.title);
     case 'expired': return heldWriteExpiredText(continuation.title);
     case 'failed': {
@@ -299,7 +328,7 @@ export const createHeldResultContinuations = (deps: {
    *  writes no fixed follow-up for its run, through it. One folded into another is recorded so. */
   readonly turns?: Pick<HeldResultTurnStore, 'record'>
     & Partial<Pick<HeldResultTurnStore, 'fold' | 'answered' | 'acted' | 'interrupted' | 'refold' | 'unanswered' | 'untoldIn'
-      | 'retryDue' | 'retriesDue'>>;
+      | 'retryDue' | 'retriesDue' | 'severalRequests'>>;
   /** Tell a messenger or email chat Recued's own lines, outside any turn: an interrupted
    *  continuation that is not run again (`createHeldRunReply`). */
   readonly note?: (note: {
@@ -457,6 +486,8 @@ export const createHeldResultContinuations = (deps: {
     const automationModel = isAiAutomationTurnSource(source) ? deps.aiAutomationModelPref?.(source) : undefined;
     const colleagueAnswers = [command, ...folded].reduce((sum, next) => sum + heldColleagueCount(next), 0);
     const unstoppedAnswers = [command, ...folded].reduce((sum, next) => sum + heldUnstoppedCount(next), 0);
+    let several: boolean;
+    try { several = deps.turns?.severalRequests?.(turn) === true; } catch { several = true; }
     let answered = false;
     // D-342 §72 — the owner approved in a messenger and waits there: "typing…" until the answer is saved. Live, the
     //   race evening's turn after the yes answered 22 to 26 s on with nothing shown.
@@ -473,6 +504,7 @@ export const createHeldResultContinuations = (deps: {
         held_results: held as ChatPriorToolCall[],
         ...(colleagueAnswers > 0 ? { held_colleague_answers: colleagueAnswers } : {}),
         ...(unstoppedAnswers > 0 ? { held_unstopped_answers: unstoppedAnswers } : {}),
+        ...(several ? { held_several_requests: true as const } : {}),
         ...(fallbacks.length > 0 ? { held_fallback: fallbacks.join('\n') } : {}),
         ...(retrying ? { held_retry: true as const } : {}),
         // Its next step may run from here: interrupted after this, it is not run again.
@@ -596,14 +628,16 @@ export const createHeldResultContinuations = (deps: {
       // or an email chat.
       const source = continuation.source;
       if (source !== undefined && !conversationCarriesOn(source)) return false;
+      const notice = appChangeFailure(continuation.result)?.app_error;
       try {
         await deps.queue.submit({
           family: HELD_RESULT_QUEUE_FAMILY,
           session_id: continuation.session_id,
           message: heldResultRecord(continuation.outcome, continuation.title, continuation.colleague,
-            continuation.unstopped === true),
+            continuation.unstopped === true, failedAs(continuation.result)),
           input: {
-            held_results: [heldResultCall(continuation)],
+            // Kept with its own call through folding and restart. The turn takes it off before model use.
+            held_results: [{ ...heldResultCall(continuation), ...(notice !== undefined ? { app_error: notice } : {}) }],
             // D-410 ruling 22 — how many of its calls a colleague's answer ended, for the turn's note.
             ...(continuation.colleague !== undefined ? { held_colleague: 1 } : {}),
             // D-410 slice 10 — and how many went because nobody stopped them.
@@ -752,7 +786,9 @@ export const createWatchedRunSettlement = (deps: {
   const title = titleOf(settled.tool_name) ?? titleOf(watch.tool_name);
   const outcome = heldResultOutcomeOf(settled);
   const colleague = heldCallColleagueOf(settled.result);
-  const continued = await deps.continueWith({
+  const notice = appChangeFailure(settled.result)?.app_error;
+  const unstopped = notice !== undefined && heldCallUnstopped(settled.result);
+  const continuation: HeldResultContinuation = {
     source,
     session_id: watch.session_id,
     turn_id: watch.turn_id,
@@ -763,14 +799,16 @@ export const createWatchedRunSettlement = (deps: {
     ...(outcome === 'ran' || outcome === 'failed' ? { result: settled.result } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(colleague !== undefined ? { colleague } : {}),
+    ...(unstopped ? { unstopped: true } : {}),
     called_at: watch.called_at,
     settled_at: settled.ts,
-  }).catch(() => false);
+  };
+  const continued = await deps.continueWith(continuation).catch(() => false);
   if (!continued && source.vendor !== MAIL_CHAT_DOOR_VENDOR && deps.reply !== undefined) {
     const { outcome: told, detail } = mailChatRunOutcome(settled);
     try {
-      await deps.reply(watch, colleague !== undefined
-        ? heldResultRecord(outcome, title, colleague) : mailChatFollowUpText(told, title, detail), source);
+      await deps.reply(watch, notice !== undefined || colleague !== undefined
+        ? heldResultFallback(continuation) : mailChatFollowUpText(told, title, detail), source);
     } catch (error) {
       console.warn(`[chat] the reply for run ${settled.run_id} was not written`, error);
     }

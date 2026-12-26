@@ -477,6 +477,75 @@ describe('ImapProvider — connect', () => {
   });
 });
 
+describe('ImapProvider — sent mail (2026-12-24)', () => {
+  const refused = (message: string) => Object.assign(new Error(message), { responseStatus: 'NO' });
+  const paths = () => h.state.clients.map((client) => client.path);
+  const SENT = [{ path: 'INBOX' }, { path: 'Archive' }, { path: 'Gesendet', specialUse: '\\Sent' }];
+
+  it('also reads the folder the server marks as Sent, whatever its name, after the folders named', async () => {
+    h = newHarness({
+      seed: { INBOX: [], Gesendet: [{ uid: 4, source: makeRfc822({ from: 'owner@example.com' }), flags: new Set(), internalDate: new Date() }] },
+      cfg: { folders: ['INBOX'], sent_mail: true }, mailboxes: SENT,
+    });
+    expect(h.provider.sentMail).toBeUndefined();
+    await h.provider.connect();
+    expect(paths()).toEqual(['INBOX', 'Gesendet']);
+    expect(h.provider.sentMail).toBe('on');
+    const read: unknown[] = [];
+    await h.provider.initialScan({ backfill_days: 30, onMessage: async (message) => { read.push([message.source_id, message.direction]); return true; } });
+    expect(read).toEqual([['4@Gesendet', 'outbound']]);
+  });
+
+  it('reads it once when its owner named it too', async () => {
+    h = newHarness({ seed: { INBOX: [], Gesendet: [] }, cfg: { folders: ['Gesendet', 'INBOX'], sent_mail: true }, mailboxes: SENT });
+    await h.provider.connect();
+    expect(paths()).toEqual(['Gesendet', 'INBOX']);
+    expect(h.provider.sentMail).toBe('on');
+  });
+
+  it('reads only the folders named where it was not asked for, and says which it is', async () => {
+    h = newHarness({ seed: { INBOX: [], Gesendet: [] }, cfg: { folders: ['INBOX'] }, mailboxes: SENT });
+    await h.provider.connect();
+    expect(paths()).toEqual(['INBOX']);
+    expect(h.provider.sentMail).toBe('off');
+    await h.provider.close();
+    h = newHarness({ seed: { INBOX: [], Gesendet: [] }, cfg: { folders: ['INBOX', 'Gesendet'] }, mailboxes: SENT });
+    await h.provider.connect();
+    expect(h.provider.sentMail).toBe('on');
+  });
+
+  it('a server that marks no folder as Sent, or lists none, keeps the mailbox online and says so', async () => {
+    h = newHarness({ seed: { INBOX: [] }, cfg: { folders: ['INBOX'], sent_mail: true }, mailboxes: [{ path: 'INBOX' }] });
+    await h.provider.connect();
+    expect(paths()).toEqual(['INBOX']);
+    expect(h.provider.sentMail).toBe('not_found');
+    await h.provider.close();
+    h = newHarness({ seed: { INBOX: [] }, cfg: { folders: ['INBOX'], sent_mail: true } });
+    const list = vi.spyOn(FakeClient.prototype, 'list').mockRejectedValue(new Error('LIST refused'));
+    try { await h.provider.connect(); } finally { list.mockRestore(); }
+    expect(paths()).toEqual(['INBOX']);
+    expect(h.provider.sentMail).toBe('not_found');
+  });
+
+  it('a Sent folder the server refuses to open does not take the mailbox offline; a dropped connection still does', async () => {
+    const sent = { seed: { INBOX: [], Gesendet: [] }, cfg: { folders: ['INBOX'], sent_mail: true }, mailboxes: SENT, mailboxOpenErrorPath: 'Gesendet' };
+    h = newHarness({ ...sent, mailboxOpenError: refused('Permission denied') });
+    await h.provider.connect();
+    expect(h.provider.sentMail).toBe('not_found');
+    expect(h.state.clients.map((client) => client.closed)).toEqual([false, true]);
+    await h.provider.close();
+    h = newHarness({ ...sent, mailboxOpenError: new Error('Connection not available') });
+    await expect(h.provider.connect()).rejects.toThrow('Connection not available');
+    expect(h.state.clients.every((client) => client.closed)).toBe(true);
+  });
+
+  it('a folder its owner named and the server refuses still fails the start', async () => {
+    h = newHarness({ seed: { INBOX: [], Gesendet: [] }, cfg: { folders: ['INBOX', 'Gesendet'], sent_mail: true }, mailboxes: SENT,
+      mailboxOpenError: refused('Permission denied'), mailboxOpenErrorPath: 'Gesendet' });
+    await expect(h.provider.connect()).rejects.toThrow('Permission denied');
+  });
+});
+
 describe('ImapProvider — initialScan', () => {
   it('streams canonical messages matching since:', async () => {
     const msg1 = {

@@ -1,4 +1,4 @@
-import type { ExecutionSource, RecordsWatcherAttempt } from '@recued/contracts';
+import { RECORDS_OUTBOX_EVENT_KIND, type ExecutionSource } from '@recued/contracts';
 import { canonicalHash, recordsCatalogSlug } from '@recued/ingredient-authoring';
 
 import { handleExecute, type ExecuteHandlerDeps } from '../../execute-handler.js';
@@ -10,6 +10,7 @@ import {
   drainRecordsOutboxOnce,
   RecordsOutboxStopping,
   recordsSubscriberGrantSnapshotMatches,
+  stoppedRunOutcome,
   type RecordsStore,
   type RecordsSubscriberBinding,
 } from '../../records/index.js';
@@ -35,7 +36,8 @@ export interface ComposeRecordsOutboxInput {
 const REACTIVE_SYSTEM: ExecutionSource = {
   channel: 'reactive',
   actor: 'system',
-  event_kind: 'records.outbox',
+  // D-416 §3 — the kind its runs are read by: every field of a watcher's event is Recued's.
+  event_kind: RECORDS_OUTBOX_EVENT_KIND,
   source_recipe: 'records-outbox',
 };
 
@@ -179,9 +181,16 @@ export const composeRecordsOutbox = (input: ComposeRecordsOutboxInput): void => 
         if ((result.run_terminated === 'killed' || first?.code === 'run_killed') && stopping()) {
           throw new RecordsOutboxStopping();
         }
-        const outcome: RecordsWatcherAttempt['outcome'] = result.awaiting_approval ? 'awaiting_approval'
-          : result.awaiting_peer ? 'awaiting_peer' : 'failed';
-        return { attempt: { outcome, ...auditLink }, error: first?.message || 'Records watcher execution failed' };
+        // ⛔ WAITING FOR AN ANSWER IS NOT FAILING. The run is kept and goes on when the answer comes, so the change is
+        // handed over. Counted as a failure, it was started again every second, ten times over, each run with a question
+        // of its own that replaced the one before (found 2026-12-22).
+        if (result.awaiting_approval || result.awaiting_peer) {
+          return { attempt: { outcome: result.awaiting_approval ? 'awaiting_approval' : 'awaiting_peer', ...auditLink } };
+        }
+        // Nor is finding nothing to do: the same change would find the same.
+        const outcome = stoppedRunOutcome(first?.code);
+        return outcome === 'skipped' ? { attempt: { outcome, ...auditLink } }
+          : { attempt: { outcome, ...auditLink }, error: first?.message || 'Records watcher execution failed' };
       },
     }).then(() => undefined).catch((error) => {
       // A pass a stop ended is not a failed drain.

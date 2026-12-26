@@ -686,11 +686,17 @@ const decodeStoredPromptParts = (
   return parsed as StoredPromptPartsV1;
 };
 
+/** The longest chat `readAliasCandidates` reads. */
+const ALIAS_CANDIDATE_MAX_ROWS = 10_000;
+
+/** The most values one row keeps. A list this long may have been cut to it. */
+export const MAX_RETAINED_CANDIDATES = 1_024;
+
 const normalizeRetainedAliasCandidates = (
   candidates: readonly RetainedAliasCandidate[] | undefined,
 ): readonly RetainedAliasCandidate[] => {
   if (candidates === undefined) return [];
-  if (!Array.isArray(candidates) || candidates.length > 1_024) {
+  if (!Array.isArray(candidates) || candidates.length > MAX_RETAINED_CANDIDATES) {
     throw new Error('chat-store: invalid retained candidate list');
   }
   const out: RetainedAliasCandidate[] = [];
@@ -1620,11 +1626,17 @@ export const deriveChatMessageRecallEligibility = (
     : CHAT_MESSAGE_RECALL_ELIGIBILITY.UNAUTHENTICATED_CHAT;
 };
 
+/** Whether the owner's recall reads the rows written from `source`. */
+export const recallReads = (source: unknown): boolean => deriveChatMessageRecallEligibility(source) === CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT;
+
 /** The aliases a turn kept that a row from `source` may carry: all of them where the owner's recall
  *  reads the row, none elsewhere (a Telegram conversation's, an AI app's), where `appendMessage`
- *  refuses any. D-343, 2026-11-15: a Telegram turn's answer passed them unasked and was lost. */
+ *  refuses any. D-343, 2026-11-15: a Telegram turn's answer passed them unasked and was lost.
+ *  ⛔ And no more than a row keeps. Each AI call's list ends there, but a turn adds them up: with a
+ *  model that takes little, whose later calls leave the earlier results out, 400 contacts made more
+ *  than that, and the turn lost its answer (2026-12-25). */
 export const recallCandidatesFor = <T>(source: unknown, candidates: readonly T[]): readonly T[] =>
-  deriveChatMessageRecallEligibility(source) === CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT ? candidates : [];
+  (recallReads(source) ? candidates.slice(0, MAX_RETAINED_CANDIDATES) : []);
 
 /** One tool row the packet may ADVERTISE as recallable. Deliberately carries
  *  the rendered row and nothing derived: the tool name is parsed where it is
@@ -1750,6 +1762,33 @@ export interface ChatRecallSourcePage {
   readonly next_cursor?: ChatRecallSourceCursor;
 }
 
+/** D-348 §8 slice 0 — one assistant row of the owner's own turn, with the calls it made. */
+export interface OwnerTurnCallsRow {
+  readonly session_id: string;
+  readonly turn_id: string;
+  readonly message_id: string;
+  readonly ts: number;
+  readonly calls: readonly ChatToolCall[];
+}
+
+/** A page of the owner's turns' calls. `next` is where the scan goes on; absent ⇒ there is nothing after this
+ *  page (or nothing yet, under `settled`). `partial` ⇒ the page stopped on the clock, which never says the history
+ *  ran out. */
+export interface OwnerTurnCallsPage {
+  readonly rows: OwnerTurnCallsRow[];
+  readonly next?: ChatHistoryCursor;
+  /** The last row the page inspected, whether its calls read back or not: where a scan that keeps its place goes on
+   *  from, even when nothing follows yet. Absent ⇒ it inspected none. */
+  readonly through?: ChatHistoryCursor;
+  readonly partial: boolean;
+  /** Rows whose calls could not be read back: skipped, and counted, never guessed. */
+  readonly unreadable: number;
+}
+
+/** D-213's bounds for a scan of sealed rows: at most 256 rows a page, and the clock. */
+export const OWNER_TURN_CALLS_MAX_ROWS = 256;
+export const OWNER_TURN_CALLS_MAX_MS = 250;
+
 export interface ChatStore {
   /** Available when the store has the server's Chat encryption key provider. */
   savedDrafts?: ChatSavedDraftStore;
@@ -1821,6 +1860,9 @@ export interface ChatStore {
   readSessionBrief(session_id: string): Promise<string | null>;
   writeSessionBrief(session_id: string, brief_json: string, now?: number): Promise<void>;
   deleteSessionBrief(session_id: string): void;
+  /** 2026-12-24 (D-347 §17) — when a conversation's brief was last saved (ms), or null with none: the day of one saved
+   *  without its own (`chat-day-notes.ts`). Optional for older Chat adapters. */
+  sessionBriefSavedAt?(session_id: string): number | null;
   /** Exact, bounded work observations; optional for older Chat adapters. */
   readMailWorkEvidence?(session_id: string): Promise<string | null>;
   writeMailWorkEvidence?(session_id: string, json: string, beforeCommit?: () => void): Promise<void>;
@@ -1835,9 +1877,9 @@ export interface ChatStore {
    *  or null: the time of the newest user message saved when it ran. Everything the fold took was saved by
    *  then, and a message sent during it is saved when its own turn runs, later, with a later send time, so
    *  it is not mistaken for folded. A time, never their text. Optional for older Chat adapters, whose
-   *  restarted sessions start the list empty, as before. */
+   *  restarted sessions start the list empty, as before. 2026-12-25 (D-347 §19) — or `at`, when given. */
   readStatementsFoldedAt?(session_id: string): number | null;
-  markStatementsFolded?(session_id: string): void;
+  markStatementsFolded?(session_id: string, at?: number): void;
   setTitle(session_id: string, title: string): boolean;
   setArchived(session_id: string, archived: boolean, now?: number): boolean;
   bumpSessionLastActiveAt(session_id: string, now?: number): boolean;
@@ -1868,6 +1910,24 @@ export interface ChatStore {
     limit: number;
     session_ids?: readonly string[];
   }): Promise<ChatRecallSourcePage>;
+  /** D-348 §8 slice 0 — the owner's own turns' calls, oldest first, across conversations: each assistant row that
+   *  holds calls, of a finalized turn whose own message came from the owner (the app's chat authenticated as the
+   *  owner, or a messenger message from the connection's enrolled owner), under no contract. A scheduled prompt's
+   *  turn is not the owner's (its message is the schedule's, `contributor: 'tool_result'`); an automation's has no
+   *  message of the owner's; an AI app's writes no chat rows. Rows from before turns were kept (no `turn_id`) are
+   *  not read. Only the calls are decrypted. At most `limit` rows (≤ 256) and `max_ms` (≤ 250), and always one.
+   *
+   *  `settled` is for a scan that keeps its place (D-348's housekeeping scan): it reads no row at or after the
+   *  oldest message still pending, since a turn still running has rows from before ones already finished and shows
+   *  them only once it finishes. A message pending for longer than `pending_max_age_ms` is abandoned
+   *  (`reconcileAbandonedPending` closes those) and holds nothing. */
+  scanOwnerTurnCalls?(input: {
+    readonly after?: ChatHistoryCursor;
+    readonly settled?: { readonly pending_max_age_ms: number };
+    readonly limit: number;
+    readonly max_ms: number;
+    readonly now?: () => number;
+  }): Promise<OwnerTurnCallsPage>;
   listMessages(session_id: string): Promise<ChatMessage[]>;
   /** Owner-only same-session evidence. Bounded before decryption; no legacy or contract rows. */
   readRequestEvidenceWindow?(session_id: string, turn_id: string, anchored_turn_ids: readonly string[]): Promise<RequestEvidenceWindow>;
@@ -1926,6 +1986,11 @@ export interface ChatStore {
       readonly max_ms?: number;
     },
   ): Promise<ChatPiiSourceHarvest>;
+  /** Every value the rows of one chat carry to be masked, each once, or undefined when one row could
+   *  not be read, or its list may have been cut (D-219 item 2b). It reads no message's text, so it has
+   *  none of the limits above: they are for a read made on every turn, and a day's work in one chat is
+   *  past them. */
+  readAliasCandidates?(session_id: string): Promise<readonly RetainedAliasCandidate[] | undefined>;
   /** The tool rows the packet may advertise as recallable, under the same
    *  corpus + window the scan applies. Optional for fake/older adapters. */
   listRecallableToolPointers?(
@@ -2210,6 +2275,16 @@ export const createChatStore = (
          OR ts < @until_ts
          OR (ts = @until_ts AND message_id <= @until_message_id)
        )
+     ORDER BY ts ASC, message_id ASC
+     LIMIT @limit
+  `);
+  /** The rows of `harvestPiiSourceRowsStmt`, without their text. */
+  const aliasCandidateRowsStmt = db.prepare(`
+    SELECT message_id, candidates_encrypted, source_lifecycle
+      FROM chat_messages
+     WHERE session_id = @session_id
+       AND recall_eligibility = @row_eligibility
+       AND role IN ('user', 'assistant', 'tool')
      ORDER BY ts ASC, message_id ASC
      LIMIT @limit
   `);
@@ -2598,6 +2673,9 @@ export const createChatStore = (
   const deleteSessionBrief = (session_id: string): void => {
     delBriefStmt.run({ session_id });
   };
+  const briefSavedStmt = db.prepare<{ session_id: string }>('SELECT updated_at FROM chat_briefs WHERE session_id = @session_id');
+  const sessionBriefSavedAt = (session_id: string): number | null =>
+    (briefSavedStmt.get({ session_id }) as { updated_at: number } | undefined)?.updated_at ?? null;
 
   const getMailEvidenceStmt = db.prepare<{ session_id: string }>(
     'SELECT evidence_encrypted FROM chat_mail_work_evidence WHERE session_id = @session_id',
@@ -2656,9 +2734,15 @@ export const createChatStore = (
     + "SELECT @session_id, MAX(ts) FROM chat_messages WHERE session_id = @session_id AND role = 'user' "
     + 'HAVING MAX(ts) IS NOT NULL',
   );
+  const setStatementsFoldedAtStmt = db.prepare(
+    'INSERT OR REPLACE INTO chat_session_statements_folded (session_id, folded_at) VALUES (@session_id, @at)',
+  );
   const readStatementsFoldedAt = (session_id: string): number | null =>
     (getStatementsFoldedStmt.get({ session_id }) as { folded_at: number } | undefined)?.folded_at ?? null;
-  const markStatementsFolded = (session_id: string): void => { setStatementsFoldedStmt.run({ session_id }); };
+  const markStatementsFolded = (session_id: string, at?: number): void => {
+    if (at === undefined) setStatementsFoldedStmt.run({ session_id });
+    else setStatementsFoldedAtStmt.run({ session_id, at });
+  };
 
   const createSession = (input: CreateSessionInput): ChatSession => {
     const now = input.now ?? Date.now();
@@ -3606,6 +3690,32 @@ export const createChatStore = (
     return row?.content_revision ?? 0;
   };
 
+  const readAliasCandidates = async (
+    session_id: string,
+  ): Promise<readonly RetainedAliasCandidate[] | undefined> => {
+    reconcileAbandonedPending(session_id);
+    const revision = contentRevision(session_id);
+    const rows = aliasCandidateRowsStmt.all({
+      session_id,
+      row_eligibility: CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT,
+      limit: ALIAS_CANDIDATE_MAX_ROWS + 1,
+    }) as Array<Pick<MessageRow, 'message_id' | 'candidates_encrypted' | 'source_lifecycle'>>;
+    if (rows.length > ALIAS_CANDIDATE_MAX_ROWS) return undefined;
+    const values = new Map<string, RetainedAliasCandidate>();
+    for (const row of rows) {
+      // A failed row has no list, here as in `harvestPiiSources`: its turn ended before one was known.
+      if (row.source_lifecycle === 'failed') continue;
+      if (row.source_lifecycle !== 'finalized' || row.candidates_encrypted === null) return undefined;
+      const stored = await decodeChatMessageFieldFromStorage(
+        row.candidates_encrypted, 'candidates', { session_id, message_id: row.message_id }, getKey,
+      );
+      const list = decodeRetainedAliasCandidates(stored);
+      if (list.length >= MAX_RETAINED_CANDIDATES) return undefined;
+      for (const candidate of list) values.set(`${candidate.kind}\u0000${candidate.value}`, candidate);
+    }
+    return contentRevision(session_id) === revision ? [...values.values()] : undefined;
+  };
+
   const harvestPiiSources = async (
     input: {
       readonly session_id: string;
@@ -3670,7 +3780,7 @@ export const createChatStore = (
     let partial = rawRows.length > maxRows;
     let decryptedRows = 0;
     let decryptedBytes = 0;
-    let candidateCount = 0;
+    const counted = new Set<string>();
     const rows: ChatPiiSourceRow[] = [];
     let lastAdvanced:
       | Pick<MessageRow, 'message_id' | 'ts'>
@@ -3732,7 +3842,9 @@ export const createChatStore = (
           break;
         }
         decryptedBytes += contentBytes;
-        if (row.role !== 'user' && row.role !== 'assistant') {
+        // The query says which roles are read. A second list here still left tool rows out after
+        // the query took them in (2026-09-04), so every chat with a tool call came back partial.
+        if (!isChatMessageRole(row.role)) {
           throw new Error('chat-store: invalid harvest source role');
         }
         const content =
@@ -3783,11 +3895,18 @@ export const createChatStore = (
               break;
             }
             decryptedBytes += candidateBytes;
-            const decoded = decodeRetainedAliasCandidates(storedCandidates);
-            const available = maxCandidates - candidateCount;
-            if (decoded.length > available) partial = true;
-            candidates = decoded.slice(0, Math.max(0, available));
-            candidateCount += candidates.length;
+            // Every row of a turn carries the turn's own list, its tool rows too, so a value
+            // counts once: a few contacts over some tool calls would otherwise use up the limit.
+            candidates = decodeRetainedAliasCandidates(storedCandidates).filter((candidate) => {
+              const key = `${candidate.kind}\u0000${candidate.value}`;
+              if (counted.has(key)) return true;
+              if (counted.size >= maxCandidates) {
+                partial = true;
+                return false;
+              }
+              counted.add(key);
+              return true;
+            });
           }
         }
         rows.push({
@@ -3909,6 +4028,74 @@ export const createChatStore = (
       ...(raw.length > limit && last
         ? { next_cursor: { ts: last.ts, message_id: last.message_id } }
         : {}),
+    };
+  };
+
+  // D-348 §8 slice 0 — the owner's own turns, by the request records' scope (`evidenceScope`): the app's chat as
+  // the owner, or a messenger turn whose own message came from the enrolled owner; under no contract; finished
+  // (a turn still running has its owner's message `pending`). The owner's message is required to be typed by
+  // them (`contributor: 'user'`), which a scheduled prompt's is not.
+  const ownerTurnCallsSql = (after: boolean): string => `SELECT message_id, session_id, turn_id, ts, tool_calls_blob
+    FROM chat_messages INDEXED BY idx_chat_messages_history_search
+    WHERE role IN ('user', 'assistant') AND role = 'assistant'
+      AND tool_calls_blob IS NOT NULL AND turn_id IS NOT NULL -- the join on the owner's message needs one too
+      AND target_server = 'self' AND recall_contract_id IS NULL AND source_lifecycle = 'finalized'
+      ${after ? 'AND (ts, message_id) > (@ts, @message_id)' : ''}
+      AND EXISTS (SELECT 1 FROM chat_messages own WHERE own.session_id = chat_messages.session_id
+        AND own.turn_id = chat_messages.turn_id AND own.role = 'user' AND own.contributor = 'user'
+        AND own.recall_contract_id IS NULL AND own.source_lifecycle = 'finalized'
+        AND own.recall_eligibility IN ('chat:owner_authenticated', 'messenger:owner_verified'))
+    ORDER BY ts, message_id LIMIT @limit`;
+  const ownerTurnCallsFirstStmt = db.prepare(ownerTurnCallsSql(false));
+  const ownerTurnCallsAfterStmt = db.prepare(ownerTurnCallsSql(true));
+  // Served by the partial index `idx_chat_messages_pending_source`, which holds only the few rows in flight.
+  const oldestPendingSourceStmt = db.prepare(
+    `SELECT MIN(ts) AS ts FROM chat_messages WHERE source_lifecycle = 'pending' AND ts >= @since`);
+  const scanOwnerTurnCalls = async (input: {
+    readonly after?: ChatHistoryCursor;
+    readonly settled?: { readonly pending_max_age_ms: number };
+    readonly limit: number;
+    readonly max_ms: number;
+    readonly now?: () => number;
+  }): Promise<OwnerTurnCallsPage> => {
+    const limit = Math.max(1, Math.min(Math.floor(input.limit), OWNER_TURN_CALLS_MAX_ROWS));
+    const maxMs = Math.max(0, Math.min(input.max_ms, OWNER_TURN_CALLS_MAX_MS));
+    const now = input.now ?? Date.now;
+    const started = now();
+    // Read in the same synchronous run as the page below, so no turn can start or finish between them.
+    const hold = input.settled === undefined ? undefined
+      : (oldestPendingSourceStmt.get({ since: started - input.settled.pending_max_age_ms }) as { ts: number | null }).ts ?? undefined;
+    const raw = (input.after === undefined
+      ? ownerTurnCallsFirstStmt.all({ limit: limit + 1 })
+      : ownerTurnCallsAfterStmt.all({ ts: input.after.ts, message_id: input.after.message_id, limit: limit + 1 })) as {
+        message_id: string; session_id: string; turn_id: string; ts: number; tool_calls_blob: string;
+      }[];
+    const rows: OwnerTurnCallsRow[] = [];
+    let unreadable = 0, inspected = 0, partial = false, held = false;
+    for (const row of raw.slice(0, limit)) {
+      if (hold !== undefined && row.ts >= hold) { held = true; break; }
+      // The clock before every row but the first: each page moves the scan on by at least one.
+      if (inspected > 0 && now() - started >= maxMs) { partial = true; break; }
+      inspected++;
+      let calls: ChatToolCall[] | undefined;
+      try {
+        calls = parseToolCalls(await decodeChatMessageFieldFromStorage(row.tool_calls_blob, 'tool_calls',
+          { session_id: row.session_id, message_id: row.message_id }, getKey));
+      } catch (err) {
+        if (err instanceof ChatVaultLockedError) throw err;
+        calls = undefined;
+      }
+      if (calls === undefined) { unreadable++; continue; }
+      rows.push({ session_id: row.session_id, turn_id: row.turn_id, message_id: row.message_id, ts: row.ts, calls });
+    }
+    const last = raw[inspected - 1];
+    const more = partial || (!held && raw.length > limit);
+    return {
+      rows,
+      ...(more && last ? { next: { ts: last.ts, message_id: last.message_id } } : {}),
+      ...(last ? { through: { ts: last.ts, message_id: last.message_id } } : {}),
+      partial,
+      unreadable,
     };
   };
 
@@ -4152,6 +4339,7 @@ export const createChatStore = (
     readSessionBrief,
     writeSessionBrief,
     deleteSessionBrief,
+    sessionBriefSavedAt,
     readMailWorkEvidence,
     writeMailWorkEvidence,
     deleteMailWorkEvidence,
@@ -4174,11 +4362,13 @@ export const createChatStore = (
     readRequestEvidenceWindow,
     listMessagePage,
     scanHistoryMessagesPage,
+    scanOwnerTurnCalls,
     markSessionSeen,
     listRecentConversational,
     finalizeMessageSource,
     failMessageSource,
     harvestPiiSources,
+    readAliasCandidates,
     listRecallableToolPointers,
     scanRecallMessagesPage,
     getRecallMessage,

@@ -36,11 +36,11 @@ const cleanRecipe = (recipe_id: string): RecipeDefinition =>
 
 const canonicalPromptLeak = (recipe_id: string): RecipeDefinition =>
   recipeWith(recipe_id, [
-    { id: 'fetch', ingredient: 'contact-reader-hubspot', input: {} },
+    { id: 'fetch', ingredient: 'mail-get', input: {} },
     {
       id: 'ai',
       ingredient: 'ai-prompt',
-      input: { 'llm.prompt': '{{step.fetch.email}} text' },
+      input: { 'llm.prompt': '{{step.fetch.record.hot_fields.from}} text' },
     },
   ]);
 
@@ -82,18 +82,9 @@ const deps = (store: StoreStub): { store: RecipeStore } => ({
 });
 
 const expectedCanonicalPromptLeakSummary = (): RecipePiiPostureSummary => ({
-  headline: '1 AI step sends unprotected PII to the model at run time — manual protection needed.',
-  auto_protected: [],
-  warnings: [
-    {
-      step_id: 'ai',
-      message:
-        "AI step 'ai' (ai-prompt) receives unprotected PII: llm.prompt (email) — "
-        + 'alias upstream with a pii-protect / pii-restore bracket '
-        + '(llm.pii_fields is not defined for this payload shape) '
-        + '(auto-protection declined: no payload source offers a runtime-walkable tag set)',
-    },
-  ],
+  headline: 'Its AI gets stand-ins for your contacts and for every email address and link. You see the real ones.',
+  auto_protected: [{ step_id: 'ai', message: "Step 'ai': its AI gets stand-ins for fetch.record.hot_fields.from (email)." }],
+  warnings: [],
   infos: [],
 });
 

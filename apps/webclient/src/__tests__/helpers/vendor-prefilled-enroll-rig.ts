@@ -9,6 +9,7 @@ import {
   type ConnectionHealth,
   type ConnectionView,
   type PackListEntry,
+  type PacksListResult,
 } from '@recued/contracts';
 
 import {
@@ -19,6 +20,7 @@ import {
   type ConnectionsProbeCaller,
   type ConnectionsUpdateCaller,
 } from '../../settings/connections-enroll-panel.js';
+import type { PacksResolveCaller } from '../../settings/packs-panel.js';
 
 // ════════════════════════════════════════════════════════════════
 // String-innerHTML fake DOM, cribbed from the neighboring connection tests.
@@ -271,7 +273,8 @@ export interface MountOpts {
   initialVendor?: string;
   initialPack?: { slug: string; slot?: string };
   runList?: ConnectionsEnrollListCaller;
-  runPacksList?: () => Promise<{ packs: ReadonlyArray<PackListEntry> }>;
+  runPacksList?: () => Promise<Pick<PacksListResult, 'packs' | 'installed_versions'>>;
+  runResolvePack?: PacksResolveCaller;
 }
 
 export const makeEnrollCallers = (opts: MountOpts = {}) => {
@@ -313,6 +316,7 @@ export const mountPanel = (opts: MountOpts = {}) => {
     runDelete: callers.runDelete,
     runProbe: callers.runProbe,
     ...(opts.runPacksList !== undefined ? { runPacksList: opts.runPacksList } : {}),
+    ...(opts.runResolvePack !== undefined ? { runResolvePack: opts.runResolvePack } : {}),
     ...(opts.initialVendor !== undefined ? { initialVendor: opts.initialVendor } : {}),
     ...(opts.initialPack !== undefined ? { initialPack: opts.initialPack } : {}),
   });

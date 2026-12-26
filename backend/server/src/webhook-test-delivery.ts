@@ -1,8 +1,9 @@
 /** D-201 Slice 5B2B2B2A — profile-aware public-path test delivery.
  *
  * A trusted profile builds one bounded authenticated request. Core fixes its
- * destination to the ingress's already-confirmed canonical HTTPS endpoint,
- * refuses redirects, sends it through the ordinary listener, and reports
+ * destination to the ingress's already-confirmed canonical HTTPS endpoint (or,
+ * since D-201 Slice 10CC, the address in the owner's own network its sender was
+ * given, over plain http), refuses redirects, sends it through the ordinary listener, and reports
  * success only after the exact nonce-bearing raw body is present in the
  * durable accepted-delivery store. There is no in-process admission shortcut
  * and no test-only dispatch bypass.
@@ -10,6 +11,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  isOwnNetworkWebhookUrl,
   webhookProfile,
   type AcceptedWebhookDeliveryRecord,
   type WebhookIngressRecord,
@@ -202,7 +204,7 @@ const validEndpoint = (
     || ingress.confirmed_endpoint_url !== endpoint) return false;
   try {
     const parsed = new URL(endpoint);
-    return parsed.protocol === 'https:'
+    return parsed.protocol === (isOwnNetworkWebhookUrl(endpoint) ? 'http:' : 'https:')
       && parsed.username.length === 0
       && parsed.password.length === 0
       && parsed.search.length === 0

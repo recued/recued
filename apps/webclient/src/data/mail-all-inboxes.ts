@@ -124,7 +124,7 @@ export function renderAllMailInboxes(
     return `<li class="col-explorer-row">
       <a class="col-explorer-row-btn col-explorer-mail-row${row.is_read === false ? ' is-unread' : ''}" href="${e(href)}"
         ${actionAttr}="${ALL_INBOXES_ACTION}open" ${ALL_INBOXES_FOCUS}="${e(allInboxesRowKey(row.slug, row.record_id))}">
-        <span class="col-explorer-mail-sender">${e(row.from || 'Unknown sender')}</span>
+        <span class="col-explorer-mail-sender">${e(row.sender_name || row.from || 'Unknown sender')}</span>
         <time class="col-explorer-mail-date">${e(formatClientDateTime(row.received_at, { includeSeconds: false }))}</time>
         <span class="col-explorer-mail-subject">${e(row.subject || '(No subject)')}</span>
         <span class="col-explorer-mail-status">Mailbox · ${e(names.get(row.slug) ?? row.slug)}${row.is_read === false ? ' · Unread' : ''}</span>

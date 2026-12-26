@@ -21,6 +21,7 @@ describe('D-343 — a due date on an approval', () => {
 });
 
 describe('D-343 — a due date with no name on the owner\'s clock', () => {
+  // 2026-12-16 (D-342) — named "Due" as the app's card names it; its key is kept, so its value still reads as a date.
   it('keeps its key, which reads as a date', () => {
     const at = Date.parse('2026-11-15T17:00:00Z');
     const ask = buildPreflightAsk({ checkpoint: { checkpoint_id: 'c', run_id: 'r', step_state: {}, created_at: 1,
@@ -30,6 +31,8 @@ describe('D-343 — a due date with no name on the owner\'s clock', () => {
       preflight_context: { tool_slug: 'work.update', risk_tier: 'write' } } as unknown as Checkpoint,
       context: { raw_op: { op_id: 'work.update' }, tool_slug: 'work.update', risk_tier: 'write' } });
     expect(ask.message.text).not.toContain(String(at));
-    expect(ask.message.text).toContain('due_at: 15 Nov 2026');
+    expect(ask.message.text).toContain('\n  Due: 15 Nov 2026, 17:00 UTC\n');
+    expect(ask.message.plain!.text).toContain('\n  Due: 15 Nov 2026, 17:00 UTC');
+    expect(`${ask.message.text}${ask.message.plain!.text}`).not.toMatch(/due_at|due at/iu);
   });
 });

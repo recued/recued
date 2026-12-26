@@ -1,6 +1,6 @@
 import { isFileSourceAuthenticationPreview } from './file-source-authentication.js';
 /** D-322 — broker setup and authorization. No broker key enters a connection view. */
-import type { BulkPackManifest } from './bulk-pack.js';
+import type { PackSignInNeeds } from './connection-scope-coverage.js';
 import type { ConnectionAuth } from './connection.js';
 import type { CollectionAuthenticationRequest, CollectionAuthenticationResponse } from './collection-authentication.js';
 export * from './collection-authentication.js';
@@ -366,21 +366,25 @@ export const managedOAuthProvidersForTarget = (baseUrl: string, vendor?: string)
 export const managedOAuthScopeUnion = (...sets: readonly (readonly string[])[]): string[] =>
   [...new Set(sets.flat().map((scope) => scope.trim()).filter(Boolean))].sort();
 
+/** Whether `raw` is an address of the service at `expected`. One vendor can have several: Google Drive and Gmail are two, and a
+ *  connection to one can't serve the other. */
+export const isSameVendorService = (raw: string, expected: string | URL, vendor: string): boolean => {
+  let base: URL, service: URL;
+  try { base = new URL(expected); service = new URL(raw, base); } catch { return false; }
+  if (service.origin !== base.origin) return false;
+  const providers = managedOAuthProvidersForTarget(base.href, vendor);
+  const others = managedOAuthProvidersForTarget(service.href, vendor);
+  const prefix = base.pathname.replace(/\/$/, '');
+  return providers.length > 0 && others.length > 0
+    ? providers.some((provider) => others.includes(provider))
+    : service.pathname === prefix || service.pathname.startsWith(`${prefix}/`);
+};
+
 /** Pack slot names can differ from vendor names. Restrict their union to this API service. */
-export const managedOAuthRequiredScopes = (manifests: readonly BulkPackManifest[], vendor: string, baseUrl: string): string[] => {
+export const managedOAuthRequiredScopes = (manifests: readonly PackSignInNeeds[], vendor: string, baseUrl: string): string[] => {
   let target: URL;
   try { target = new URL(baseUrl); } catch { return []; }
-  const sameService = (raw: string, expected: URL): boolean => {
-    let service: URL;
-    try { service = new URL(raw, expected); } catch { return false; }
-    if (service.origin !== expected.origin) return false;
-    const providers = managedOAuthProvidersForTarget(expected.href, vendor);
-    const others = managedOAuthProvidersForTarget(service.href, vendor);
-    const prefix = expected.pathname.replace(/\/$/, '');
-    return providers.length > 0 && others.length > 0
-      ? providers.some((provider) => others.includes(provider))
-      : service.pathname === prefix || service.pathname.startsWith(`${prefix}/`);
-  };
+  const sameService = (raw: string, expected: URL): boolean => isSameVendorService(raw, expected, vendor);
   const scopes: string[][] = [];
   for (const manifest of manifests) {
     const services = (manifest.connection_requirements ?? []).flatMap((requirement) => {
@@ -404,7 +408,7 @@ export const managedOAuthRequiredScopes = (manifests: readonly BulkPackManifest[
 };
 
 /** Attribution uses the same service filter as the authoritative scope union. */
-export const managedOAuthPackScopeRequirements = (manifests: readonly BulkPackManifest[], vendor: string, baseUrl: string): {
+export const managedOAuthPackScopeRequirements = (manifests: readonly PackSignInNeeds[], vendor: string, baseUrl: string): {
   slug: string; name: string; scopes: readonly string[];
 }[] => manifests.flatMap(manifest => {
   const scopes = managedOAuthRequiredScopes([manifest], vendor, baseUrl);

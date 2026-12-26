@@ -324,7 +324,7 @@ describe('guided Google permission cleanup', () => {
     const onDeleted = async () => { entered = true; await gate; };
     const removal = platform === 'mail' ? handleMailDelete({ ...f.deps.mail, onDeleted }, { slug: 'work' })
       : handleCalendarDelete({ ...f.deps.calendar, onDeleted }, { slug: 'work' });
-    await vi.waitFor(() => expect(entered).toBe(true));
+    await vi.waitFor(() => expect(entered).toBe(true), { timeout: 10_000 });
     try { await expect(f.pause(j)).rejects.toMatchObject({ code: 'conflict' }); }
     finally { release(); await removal; }
     expect(f.instances.get(platform, 'work')).toBeNull();

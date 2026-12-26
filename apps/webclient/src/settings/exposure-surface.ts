@@ -8,7 +8,7 @@
  *      resolution preview, `is_current`, and `requires_ddns` gating.
  *      A fourth virtual row surfaces the `Custom` badge when the
  *      current grid has drifted from every preset.
- *    - **Per-path checkbox grid** — five rows × two columns; each
+ *    - **Per-path checkbox grid** — one row per path, two columns. Each
  *      cell carries the toggle's current state plus the gate it would
  *      trigger if flipped (e.g. `/mcp.public` raises the ack modal,
  *      `/ws` going fully off raises the lockout modal).
@@ -54,21 +54,21 @@ export const EXPOSURE_PRESET_COPY: Record<
 > = {
   lan_only: {
     label: 'LAN Only',
-    subtitle: 'Safe for a home network',
+    subtitle: 'Keep public paths closed',
     description:
-      'Only devices on your own network can reach the server. Nothing is open to the internet. This is the safe choice at home. Pick it when nothing outside your network needs to reach in.',
+      'Allow the web app, AI connections and webhooks on your local network. Turn off all public paths, including Reception and webhooks from the internet.',
   },
   public: {
     label: 'Public',
-    subtitle: 'Fully open: services, devices anywhere, and AI apps',
+    subtitle: 'Allow services and visitors',
     description:
-      'Your own network still works. Services can tell your server things, visitors can reach your Reception page, you can connect from anywhere, and AI apps can reach it once you agree. You need a web address set up first.',
+      'Enable public paths for services and Reception. AI apps require your consent. The web app stays on LAN only, even if it was public before.',
   },
   maintenance: {
     label: 'Maintenance',
-    subtitle: 'Everything shut. Use the terminal to get back in',
+    subtitle: 'Close all paths',
     description:
-      'Nothing is open at all. Use this if something has gone wrong, or while you change things. To get back in, use the terminal on the server itself. Until then, you cannot reach Recued in a browser.',
+      'Disconnect every browser, including this one. You will need the terminal on the server to restore access.',
   },
 };
 
@@ -79,23 +79,23 @@ export const EXPOSURE_PATH_COPY: Record<
 > = {
   health: {
     label: '/health',
-    subtitle: 'The are-you-alive check',
+    subtitle: 'Server health check',
   },
   ws: {
     label: '/ws',
-    subtitle: 'Reaching Recued in a browser',
+    subtitle: 'Browser connections to Recued',
   },
   mcp: {
     label: '/mcp',
-    subtitle: 'AI apps reaching in',
+    subtitle: 'AI apps using MCP',
   },
   llm_gateway: {
     label: '/llm-gateway',
-    subtitle: 'AI reaching in through your own door',
+    subtitle: 'Requests to the AI gateway',
   },
   webhooks: {
     label: '/webhooks',
-    subtitle: 'Services telling your server things (HubSpot, Salesforce and so on)',
+    subtitle: 'Messages from other services and devices',
   },
   reception: {
     label: '/reception',
@@ -103,7 +103,7 @@ export const EXPOSURE_PATH_COPY: Record<
   },
   oauth: {
     label: '/oauth/complete',
-    subtitle: 'Signing in to services (HubSpot, Salesforce and so on)',
+    subtitle: 'Sign-in callbacks from services',
   },
   ask: {
     label: '/ask',
@@ -111,7 +111,7 @@ export const EXPOSURE_PATH_COPY: Record<
   },
   webclient: {
     label: '/webclient',
-    subtitle: "This server's own embedded webclient app",
+    subtitle: 'Web app hosted on this server',
   },
 };
 
@@ -186,9 +186,9 @@ export const EXPOSURE_ERROR_COPY: Record<NetworkErrorCode, string> = {
     'This server has issued as many certificates as it is allowed today. The allowance resets 24 hours after the first issuance in the current window — no action needed, and any existing certificate is untouched.',
   apex_mode_unknown: 'Unknown apex mode. Refresh the page + try again.',
   apex_reception_not_public:
-    'Serving Reception at the root needs /reception public. Turn on the /reception public bit in the grid above first, then pick "Serve Reception".',
+    'The server can only show Reception at the root URL when you make /reception public.',
   apex_webclient_unavailable:
-    'Serving the webclient at the root needs /webclient public in the grid above AND a webclient bundle deployed on this server. Turn on the /webclient public bit (and make sure the bundle is installed), then pick "Serve the webclient".',
+    'To serve the web app at the root URL, /webclient must allow public access and the server must have a copy of Recued installed.',
 };
 
 /** Per-row metadata for the preset radio. Each row drives one option
@@ -244,14 +244,12 @@ export interface ExposurePageModel {
   derived_preset_label: DerivedPresetLabel;
   /** Three preset rows in the canonical order. */
   preset_rows: ReadonlyArray<ExposurePresetRow>;
-  /** Five path rows in the canonical order. */
+  /** One row per path in the canonical order. */
   path_rows: ReadonlyArray<ExposurePathRow>;
   /** Public-MCP acknowledgement state — drives the Public MCP card
    *  + the in-page "Enable public MCP" / "Revoke public MCP" button. */
   public_mcp_acknowledgement: PublicMcpAcknowledgement;
-  /** True iff any path resolves public in the live state. Drives
-   *  `any_public_note` on the Exposure panel, which since the tab went says
-   *  "have a look at the reachability check" rather than naming a page. */
+  /** True iff any path is configured for public access. */
   any_public: boolean;
   /** True iff DDNS is configured (Pro recued.net OR user-supplied
    *  DDNS adapter). When false, public presets render disabled +

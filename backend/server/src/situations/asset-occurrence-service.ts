@@ -16,9 +16,9 @@ import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { handleWorkEntityCommitmentClose } from '../work-entity-crud-handler.js';
 import { classifyCommitmentDueStatus } from '../work-entity-due-status-sweep.js';
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
-import { assetIntervalCycle, assetObjectiveCycle, assetOccurrenceClock, objectiveCycleNumber } from './asset-interval-cycle.js';
+import { assetIntervalCycle, assetOccurrenceClock, closedRoundIsBack, objectiveCycleNumber, planAssetRule } from './asset-interval-cycle.js';
 import { createAssetClockStore } from '../storage/asset-clock-store.js';
-import { assetClockRows, assetPlaceLabels, assetRenewal, assetRuleReadings, assetRuleTimings, isTravelDocument } from './asset-rule-timing.js';
+import { assetClockRows, assetPlaceLabels, assetRenewal, assetRuleReadings, assetRuleTimings, replacedTaskOutcome, isTravelDocument } from './asset-rule-timing.js';
 import { readServiceAppointmentRef, type createServiceAppointmentCalendar } from '../collections/calendar/service-appointments.js';
 
 const occurrenceId = (asset: string, rule: string, cycle: string): string =>
@@ -78,7 +78,11 @@ export interface AssetOccurrenceServiceDeps {
   log?(error: unknown): void;
 }
 export interface AssetOccurrenceService {
+  replaceCancelledTask(asset: Asset, rule: AssetRule, clock: AssetRuleClock, expected: string): Promise<void>;
   reconcileAsset(asset_id: string): Promise<void>;
+  /** 2026-12-24 (D-343 §10.62) — the clocks of the thing a closed commitment stands for, if it stands for one (an occasion's
+   *  id names no asset, so its reminders are left alone). */
+  reconcileClosed(commitment_id: string): Promise<void>;
   retireAsset(asset_id: string): Promise<void>;
   tick(): Promise<void>;
   /** Owner action, using its original durable answer time on recovery. A renewal
@@ -88,7 +92,7 @@ export interface AssetOccurrenceService {
   /** Confirmed evidence records its REAL date, including after strict lapse. */
   recordLastDone(input: { asset_id: string; rule_id: string; on: string; evidence_ref: string; confirmed: boolean }): Promise<void>;
   recordRenewal(input: { asset_id: string; rule_id: string; on: string; evidence_ref: string; confirmed: boolean }): Promise<void>;
-  serviceVisits(asset: Asset, offset: number, canAttachReceipt: boolean): YoursSnapshot['asset_service_visits'];
+  serviceVisits(asset: Asset, offset: number, canAttachReceipt: boolean, visitId?: string): YoursSnapshot['asset_service_visits'];
   serviceAppointmentChoices(query: string): YoursServiceAppointmentChoices;
   setServiceAppointment(input: YoursServiceAppointmentChange): void;
   reviewServiceCorrection(input: YoursAssetServiceCorrectionInput): YoursAssetServiceCorrectionReview;
@@ -109,8 +113,9 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
   const running = new Map<string, Promise<void>>();
   const identity = (asset: string, rule: AssetRule, cycle: string): string => {
     const base = occurrenceId(asset, rule.id, cycle); const old = rows.get(base);
-    return old && Boolean(old.commitment_id) !== (rule.reaction.occurrence === 'action')
-      ? `${base}-${rule.reaction.occurrence === 'action' ? 'action' : 'notice'}` : base;
+    const action = rule.reaction.occurrence === 'action';
+    const id = old && Boolean(old.commitment_id) !== action ? `${base}-${action ? 'action' : 'notice'}` : base;
+    return action && (id === base ? old : rows.get(id))?.replaced ? rows.currentAction(asset, rule.id, cycle) ?? id : id;
   };
   const log = deps.log ?? (error => console.warn('[asset-occurrences] an asset’s clocks will retry', error));
   const serviceClass = (asset: Asset) => asset.class_id === 'vehicle' || asset.class_id === 'boiler';
@@ -239,12 +244,14 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       desired: [{ local_field: 'asset', target_kind: 'asset', target_local_id: row.asset_id,
         target_scoped_key: `work:asset:local:${row.asset_id}` }] }, at);
   };
-  const materialize = (asset: Asset, rule: AssetRule, clock: AssetRuleClock, at: number, trigger_kind: AssetOccurrence['trigger_kind'] = 'rule'): AssetOccurrence => {
-    const id = identity(asset.id, rule, clock.cycle);
+  const materialize = (asset: Asset, rule: AssetRule, clock: AssetRuleClock, at: number, trigger_kind: AssetOccurrence['trigger_kind'] = 'rule',
+    replacing?: AssetOccurrence): AssetOccurrence => {
+    const id = replacing ? `occurrence-${randomUUID()}` : identity(asset.id, rule, clock.cycle);
     const existing = rows.get(id);
     if (existing) { link(existing, at); if (rule.reaction.emit) rows.queueRuleEvent(existing.id, at); return existing; }
     let created: Commitment | undefined;
     const row = deps.db.transaction(() => {
+      if (replacing) rows.archiveCancelledAction(replacing.id);
       let commitment_id: string | null = null;
       if (rule.reaction.occurrence === 'action') {
         const result = deps.work.ensureCommitment({ id: `commitment-${id}`, source_id: 'recued.commitment', direction: 'outbound',
@@ -261,6 +268,8 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
         commitment_id, question: clock.question, trigger_kind, created_at: at });
       link(saved, at);
       if (rule.reaction.emit) rows.queueRuleEvent(id, at);
+      // Replacing a task for an existing cycle must not replay its event.
+      if (replacing) { rows.queueRuleEvent(id, at); rows.acknowledgeRuleEvent(id); }
       return saved;
     })();
     if (created) deps.dispatchers.ruleCommitmentWritten(created);
@@ -301,6 +310,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
           }
         }
       }
+      if (next !== asset) rows.rearm(row.id, now());
       rows.queueCloseOutcome({ occurrence: row, commitment, asset: next, ...(rule ? { rule } : {}) });
       rows.markCloseProcessed(row.id, now());
       return next;
@@ -333,7 +343,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
   };
   const reconcile = async (id: string): Promise<void> => {
     let asset = deps.work.readAssetEffective(id);
-    const previous = rows.byAsset(id);
+    const previous = rows.byAsset(id).filter(row => !row.replaced);
     if (!live(asset)) {
       for (const row of previous) { await close(row, 'cancelled'); queueLeftClose(row, asset); await endCycle(row); }
       index(id);
@@ -356,41 +366,29 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
     for (const rule of enabled.values()) {
       const history = assetRuleReadings(deps.work, asset.id, rule);
       const priorRows = previous.filter(row => row.rule_id === rule.id && row.trigger_kind === 'rule');
-      const objectiveCycle = assetObjectiveCycle({ rule, occurrences: priorRows, readCommitment: deps.work.readCommitment });
-      let clock = evaluateAssetRuleClock(asset, rule, { now: at, timeZone: deps.timeZone(), readings: history,
-        ...(objectiveCycle ? { cycle: objectiveCycle } : {}) });
-      const latest = priorRows.find(row => Boolean(row.commitment_id) === (rule.reaction.occurrence === 'action'));
-      if (rule.when.kind === 'condition' || (rule.when.kind === 'objective' && rule.when.mode === 'condition')) {
-        if (clock.recovered) {
-          for (const row of priorRows) { await close(row, 'fulfilled'); rows.rearm(row.id, at); }
-          continue;
-        }
-        // §4.10 — the owner marked this state expected, so an open one was a false alarm.
-        // It is not re-armed: as for any acknowledged condition, only a recovery is.
-        if (clock.expected) { for (const row of priorRows) await close(row, 'cancelled'); continue; }
-        if (!clock.active) continue;
-        if (latest && latest.rearmed_at === null) {
-          // An acknowledged condition stays acknowledged until recovery.
-          if (!latest.commitment_id || deps.work.readCommitment(latest.commitment_id)?.lifecycle_state !== 'pending') continue;
-          clock = { ...clock, cycle: latest.cycle };
-        }
+      const { clock, effect } = planAssetRule({ asset, rule, occurrences: priorRows, readings: history,
+        readCommitment: deps.work.readCommitment, now: at, timeZone: deps.timeZone() });
+      if (effect === 'recover') {
+        for (const row of priorRows) { await close(row, 'fulfilled'); rows.rearm(row.id, at); }
+        continue;
       }
-      if (rule.when.kind === 'interval' && asset.dates[rule.when.field]) {
-        const cycle = assetIntervalCycle({ asset, rule, occurrences: priorRows, readCommitment: deps.work.readCommitment, now: at, timeZone: deps.timeZone() });
-        clock = evaluateAssetRuleClock(asset, rule, { now: at, timeZone: deps.timeZone(), readings: history, cycle });
-      }
+      // `4.10 — marking a state expected dismisses it without rearming.
+      if (effect === 'dismiss') { for (const row of priorRows) await close(row, 'cancelled'); continue; }
+      if (effect === 'hold') continue;
       const targetId = identity(asset.id, rule, clock.cycle);
       // §5.1 — a later expiry with no reminder due yet renewed the open obligation,
       // which closes as done; a date that only moved within its reminders re-dates
       // it, and the replaced occurrence is retired.
-      const renewed = (row: AssetOccurrence) => rule.when.kind === 'expiry' && !clock.active && !clock.question
-        && calendarDayMs(row.cycle) !== null && calendarDayMs(clock.cycle) !== null && clock.cycle > row.cycle;
       for (const row of priorRows) if (row.id !== targetId && row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') {
-        await close(row, renewed(row) ? 'fulfilled' : 'cancelled');
+        await close(row, replacedTaskOutcome(rule, clock, row.cycle));
+        if (row.cycle !== clock.cycle) rows.rearm(row.id, at);
       }
       const current = rows.get(targetId);
-      if (!clock.active && !clock.question && !current) continue;
-      const row = materialize(asset, rule, clock, at);
+      // 2026-12-24 (D-343 §10.63) — a closed round its date had moved off, that date back: due again, as a new reminder.
+      const back = current?.commitment_id && closedRoundIsBack(rule, current)
+        && deps.work.readCommitment(current.commitment_id)?.lifecycle_state !== 'pending' ? current : undefined;
+      if (!clock.active && !clock.question && (!current || back)) continue;
+      const row = materialize(asset, rule, clock, at, 'rule', back);
       if (row.commitment_id) {
         const existing = deps.work.readCommitment(row.commitment_id);
         if (existing?.lifecycle_state === 'pending') {
@@ -461,7 +459,23 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
   };
   return {
     reconcileAsset, retireAsset,
-    serviceVisits(asset, offset, canAttachReceipt) {
+    async reconcileClosed(commitment_id) {
+      const row = rows.byCommitment(commitment_id);
+      if (row) await reconcileAsset(row.asset_id);
+    },
+    async replaceCancelledTask(asset, rule, clock, expected) {
+      const old = rows.get(identity(asset.id, rule, clock.cycle));
+      if (!live(asset) || !rule.enabled || rule.reaction.occurrence !== 'action' || clock.question || clock.recovered
+        || !old || old.replaced || old.trigger_kind !== 'rule' || old.commitment_id !== expected
+        || deps.work.readCommitment(expected)?.lifecycle_state !== 'cancelled') {
+        throw new Error('Review the current task before creating a replacement.');
+      }
+      materialize(asset, rule, clock, now(), 'rule', old);
+      await reconcileAsset(asset.id);
+    },
+    serviceVisits(asset, offset, canAttachReceipt, visitId) {
+      if (visitId !== undefined && (typeof visitId !== 'string' || !/^[a-zA-Z0-9:_-]{16,160}$/u.test(visitId)))
+        throw new Error('Choose a saved service visit.');
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid service history page');
       const can_log = canLogService(asset);
       if (!can_log && visits.latestDate(asset.id) === null) return undefined;
@@ -480,7 +494,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
         } catch (error) { log(error); }
         return [];
       }) : [];
-      const history = deps.db.transaction(() => ({ ...visits.page(asset.id, offset), cost_summary: visits.costSummary(asset.id) }))();
+      const history = deps.db.transaction(() => ({ ...visits.page(asset.id, offset, visitId), cost_summary: visits.costSummary(asset.id) }))();
       return { asset_id: asset.id, can_log, can_attach_receipt: can_log && canAttachReceipt,
         ...(canCorrectService(asset) ? { can_correct: true as const } : {}), today: assetDateAt(at, timeZone),
         next_due, ...history };
@@ -601,7 +615,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
               lifecycle_changed_at: at, state_changed_at: at, updated_at: at }, at);
             if (!row.question) rows.recordServiceCompletion(row.id, serviced_on, at, evidence_ref);
             rows.queueCloseOutcome({ occurrence: row, commitment: after, asset: updated, rule });
-            rows.markCloseProcessed(row.id, at);
+            rows.markCloseProcessed(row.id, at); rows.rearm(row.id, at);
             settled.push({ before, after });
             if (!row.question) continue;
           }
@@ -662,6 +676,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
             rules: asset.rules.map(item => item.id === rule.id ? { ...item, when: { ...when, target } } : item) }, now());
         } else throw new Error('This clock does not use a service date or reading');
         rows.confirmCompletion(row.id, input.on, input.reading ? { ...input.reading, as_of: calendarDayMs(input.on)!, evidence: [{ collection: 'asset', id: asset.id }] } : null);
+        if (next !== asset) rows.rearm(row.id, now());
       })();
       if (JSON.stringify(asset) !== JSON.stringify(next)) deps.dispatchers.ruleAssetWritten(next, asset);
       await reconcileAsset(asset.id);
@@ -710,7 +725,9 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       deps.dispatchers.ruleAssetWritten(updated, asset);
       const anchor = assetIntervalAnchor(updated, rule.when.field);
       for (const row of rows.byAsset(asset.id).filter(row => row.rule_id === rule.id && !row.cycle.startsWith(`${anchor}:`))) {
-        if (row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') await close(row, row.question ? 'cancelled' : 'fulfilled');
+        if (row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') {
+          await close(row, row.question ? 'cancelled' : 'fulfilled'); rows.rearm(row.id, now());
+        }
         const closed = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
         if (closed && closed.lifecycle_state !== 'pending' && row.close_processed_at === null) {
           deps.db.transaction(() => {
@@ -734,7 +751,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       const updated = deps.work.writeAsset({ id: asset.id, source_id: asset.source_id, source: { kind: 'owner', ref: input.evidence_ref },
         dates: { [rule.when.field]: input.on } }, now());
       for (const row of rows.byAsset(asset.id).filter(row => row.rule_id === rule.id && row.cycle !== input.on)) {
-        if (row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') await close(row, 'fulfilled');
+        if (row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') { await close(row, 'fulfilled'); rows.rearm(row.id, now()); }
         const closed = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
         if (closed && closed.lifecycle_state !== 'pending' && row.close_processed_at === null) deps.db.transaction(() => {
           rows.queueCloseOutcome({ occurrence: row, commitment: closed, asset: updated, rule }); rows.markCloseProcessed(row.id, now());

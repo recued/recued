@@ -90,6 +90,33 @@ describe('the owner panel tells empty apart from broken', () => {
     expect(entityTable).toContain('No building records yet.');
   });
 
+  /** The note, checklist and summary of a recipe can be skipped the same way: 44 blocks in 24 shipped
+   *  recipes. Each drew a card with a heading and nothing in it. */
+  it.each([['text', 'Mind the gap'], ['checklist', { title: 'T', items: [{ label: 'Mind the gap', status: 'ok' }] }], ['summary', { fields: [{ label: 'Mind the gap', value: 1 }] }]])(
+    'draws nothing for a %s whose step was skipped, and says so when nothing is left', (type, data) => {
+      const skipped = { type, source: 'step.note', data: null };
+      expect(render(skipped)).not.toContain('recipes-result-card');
+      expect(render(skipped)).toContain('There is nothing to show for this run.');
+      const beside = renderRecipeResultPanel({ ...panelWith(skipped), result: { ...panelWith(skipped).result, output: { render: [skipped, { type, source: 'step.other', data }], sidebar: [] } } } as unknown as RecipesResultPanelSnapshot,
+        [], registry(), new Map(), new Map(), false);
+      expect(beside.match(/recipes-result-card/g)).toHaveLength(1);
+      expect(beside).toContain('Mind the gap');
+      expect(beside).not.toContain('There is nothing to show for this run.');
+    });
+
+  it('still says that the answer of an AI is missing', () => {
+    expect(render({ type: 'ai_analysis', source: 'step.ai', data: null })).toContain('recipes-result-card');
+  });
+
+  it('does not call a failed run complete just because it has no result', () => {
+    const panel = panelWith({ type: 'text', data: null });
+    const failed = { ...panel, result: { ...panel.result, success: false, output: { render: [], sidebar: [] } } };
+    const html = renderRecipeResultPanel(failed as RecipesResultPanelSnapshot, [], registry(), new Map(), new Map(), false);
+    expect(html).toContain('Run returned errors');
+    expect(html).toContain('There is nothing to show for this run.');
+    expect(html).not.toMatch(/run completed/i);
+  });
+
   /** ⚠ The negative control. Without it the two assertions above would both pass on a
    *  panel that rendered nothing at all. */
   it('still draws a table that has both columns and rows', () => {
@@ -101,5 +128,39 @@ describe('the owner panel tells empty apart from broken', () => {
     expect(html).toContain('A-1');
     expect(html).not.toContain('Nothing here yet');
     expect(html).not.toContain('no columns to draw');
+  });
+
+  it('writes a card\'s amount in full where the field asks for money, and a dash where there is none', () => {
+    const html = render({ type: 'summary', source: 'step.card', data: { fields: [
+      { label: 'Pipeline', value: 48_500.4, format: 'currency' }, { label: 'Before', value: null, format: 'currency' }, { label: 'Deals', value: 1200 },
+    ] } });
+    expect([...html.matchAll(/recipes-result-value">([^<]*)</g)].map(([, value]) => value)).toEqual(['$48,500.40', '—', '1200']);
+  });
+
+  it('writes each amount in its own currency: a card\'s, a row\'s, and none where nobody knows', () => {
+    const card = render({ type: 'summary', source: 'step.card', data: { fields: [
+      { label: 'Pipeline', value: 48_500.4, format: 'currency', currency: 'EUR' }, { label: 'Won', value: 950, format: 'currency', currency: null },
+    ] } });
+    expect([...card.matchAll(/recipes-result-value">([^<]*)</g)].map(([, value]) => value)).toEqual(['€48,500.40', '950.00']);
+    const amount = { field: 'amount', label: 'Amount', format: 'currency' };
+    const cells = (column: object, rows: object[]) => [...render({ type: 'table', source: 'step.t', data: { columns: [{ ...amount, ...column }], rows } })
+      .matchAll(/<td[^>]*>([^<]*)<\/td>/gu)].map(([, value]) => value);
+    const rows = [{ amount: 12_000, properties: { code: 'GBP' } }, { amount: 950, properties: { code: null } }];
+    expect(cells({ currency: 'EUR', currency_field: 'properties.code' }, rows)).toEqual(['£12,000.00', '€950.00']);
+    expect(cells({ currency: null }, rows)).toEqual(['12,000.00', '950.00']);
+    expect(cells({}, rows)).toEqual(['$12,000.00', '$950.00']);
+  });
+
+  it('writes the amount due in full and leaves the amount being entered as typed', () => {
+    const html = render({
+      type: 'table', source: 'step.t',
+      data: {
+        columns: [{ field: 'due', format: 'currency' }, { field: 'paid', format: 'currency' }],
+        rows: [{ due: '1240.11', paid: '1200.0000' }],
+      },
+      table_edit: { section_index: 0, recipe_hash: 'h', into: 'payments', submit: 'Save', rows: 'fixed', editable: ['paid'], carry: ['due'], hidden: {} },
+    });
+    expect(html).toContain('$1,240.11');
+    expect(html).toContain('value="1200.0000"');
   });
 });

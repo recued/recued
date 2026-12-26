@@ -164,7 +164,9 @@ describe('D-232 — the gateway routes local vs remote', () => {
     return call(ctx, mcpManifest(), '').then(
       () => { throw new Error('an unreachable local recipe was dispatched'); },
       (e: Error) => {
-        expect(e.message).toMatch(/denied|not_granted|no_connection_profile/);
+        // D-428 § 5.3 (7) — what is missing is a connection to the server that has the tool. "Not allowed" sent the owner to
+        // the action's switch, which was on.
+        expect(e.message).toBe("'pub/cat.call' needs a connection and this run named none, so it did not run. (no_connection_profile)");
         expect(invoked).toEqual([]);
       },
     );

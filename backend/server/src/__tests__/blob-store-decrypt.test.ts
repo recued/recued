@@ -9,13 +9,18 @@
  *  Also pins `plaintextSizeOf` (plaintext length without decrypting) and the
  *  `encrypted` posture flag the export branches on.
  */
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import fs, { createWriteStream, mkdtempSync, rmSync, statSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createBlobStore } from '../storage/blob-store.js';
+
+vi.mock('node:fs', async load => {
+  const real = await load<typeof import('node:fs')>();
+  return { ...real, createWriteStream: vi.fn(real.createWriteStream) };
+});
 
 let root: string;
 let scratch: string;
@@ -72,6 +77,34 @@ describe('blob-store decryptToFile (encrypted → scratch plaintext)', () => {
     writeFileSync(pathFor(root, hash), onDisk);
 
     await expect(store.decryptToFile!(hash, scratch)).rejects.toThrow();
+    expect(existsSync(scratch)).toBe(false);
+  });
+
+  it('a failed read cannot leave a scratch file when its writer opens late', async () => {
+    // No data chunks. The read can fail before the OS opens the output.
+    const store = enc();
+    const hash = await store.put(Buffer.alloc(0));
+    const file = pathFor(root, hash);
+    const bytes = readFileSync(file);
+    bytes[bytes.length - 1] ^= 0xff;
+    writeFileSync(file, bytes);
+
+    let closed: Promise<void> | undefined;
+    vi.mocked(createWriteStream).mockImplementationOnce((path, options) => {
+      const writer = fs.createWriteStream(path, {
+        ...(typeof options === 'object' && options),
+        fs: {
+          open: (name, flags, mode, done) => setTimeout(() => fs.open(name, flags, mode, done), 50),
+          write: fs.write, close: fs.close,
+        },
+      });
+      closed = new Promise(resolve => writer.once('close', resolve));
+      return writer;
+    });
+    await expect(store.decryptToFile!(hash, scratch)).rejects.toThrow();
+    // Checking immediately on rejection can miss a file created afterwards.
+    expect(closed).toBeDefined();
+    await closed;
     expect(existsSync(scratch)).toBe(false);
   });
 

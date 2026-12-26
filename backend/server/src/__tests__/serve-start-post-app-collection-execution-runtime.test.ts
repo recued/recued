@@ -388,6 +388,35 @@ describe('startPostAppCollectionExecutionRuntime', () => {
     expect(recoveries[1]).not.toHaveProperty('autoRunTimerRearm');
   });
 
+  it('D-407: threads the pre-bound repair of the times kept on UTC into boot recovery, and nothing when none is bound', async () => {
+    // The composer binds it and boot recovery runs it; without this hop no
+    // time is put right, and a test of either end stays green.
+    const occasionTimesOnUtcRepair = vi.fn();
+    const recoveries: Array<Record<string, unknown>> = [];
+    bridgeMocks.composeCollectionContext.mockImplementation(() => ({
+      collectionRegistry: { tag: 'collection-registry' },
+      startCollectionAdapters: vi.fn(async () => undefined),
+    }));
+    bridgeMocks.startPostExecutionBootstrapMaintenanceRuntime.mockImplementation(
+      async (actualOptions) => {
+        recoveries.push(actualOptions.runtime.recovery);
+        return { runtime: { tag: 'runtime' }, schedulersBundle: { tag: 'schedulers' } };
+      },
+    );
+    for (const bound of [true, false]) {
+      bridgeMocks.composeExecutionContext.mockImplementation(async () => ({
+        executorConfig: { tag: 'executor-config' },
+        executeDeps: { tag: 'execute-deps' },
+        notificationBlock: { tag: 'notification-block' },
+        serverDisplayName: 'test-server',
+        ...(bound ? { occasionTimesOnUtcRepair } : {}),
+      }));
+      await startPostAppCollectionExecutionRuntime(makeOptions());
+    }
+    expect(recoveries[0]?.occasionTimesOnUtcRepair).toBe(occasionTimesOnUtcRepair);
+    expect(recoveries[1]).not.toHaveProperty('occasionTimesOnUtcRepair');
+  });
+
   it('composes exact peer-delivery boot recovery and dispatch preservation', async () => {
     const peerOutbox = { tag: 'peer-outbox' };
     const peerAuditLog = { tag: 'peer-audit-log' };

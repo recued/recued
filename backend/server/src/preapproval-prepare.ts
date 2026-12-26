@@ -3,14 +3,15 @@
  * Binding descriptions come from the host's actual dispatcher resolvers. */
 import { randomUUID } from 'node:crypto';
 import {
-  PREAPPROVAL_LIMITS, RpcError, collectRefs, isRef, parsePreparePreapproval,
+  PREAPPROVAL_LIMITS, RpcError, collectRefs, currencyIn, isRef, kernelOpForBackingSlug, parsePreparePreapproval,
   parsePreapprovalJson, preapprovalChildPath, preapprovalStepPath, resolveDeep, resolveValue, stepType,
   type IngredientManifest, type NamespaceStores, type PreparePreapproval,
   type PreapprovalInvocationPath, type PreapprovalJson, type RecipeDefinition,
 } from '@recued/contracts';
-import { evaluateCondition, extractVariableDefault, isPrototypeSensitiveKey } from '@recued/engine';
+import { evaluateCondition, extractVariableDefault, isPrototypeSensitiveKey, leaveOutBlankSettings, resolveStepArgs } from '@recued/engine';
 import { mergeManifestStepInput, mergeManifestStepOutput } from '@recued/ingredients';
 import { hashStepPiiFields } from '@recued/transforms';
+import { ownWordsOf } from './auto-pii-apply.js';
 import { resolveCanonicalRecipeForDispatch, type DispatchResolveDeps } from './dispatch-canonical-resolve.js';
 import { mergeRecipeConfigLayers } from './recipe-effective-config.js';
 import {
@@ -63,8 +64,12 @@ export interface PreapprovalPreparationDeps {
     ) => { ok: true; recipe: RecipeDefinition; config: Record<string, unknown> } | { ok: false; reason: string };
   };
   manifest(slug: string, version?: number): IngredientManifest | null;
+  /** The owner's IANA zone, as a run has it: a `{{config.due:date}}` is reviewed as the day the run will send. */
+  ownerTimeZone?: () => string;
   describe(input: {
     manifest: IngredientManifest; slug: string; input: Record<string, PreapprovalJson>;
+    /** What the step says itself (`ownWordsOf`), for an AI step's request. */
+    own_words?: unknown;
     output: Record<string, string>;
     connection_name: string; catalog: boolean; origin: PreapprovalOrigin;
     recipe: PreparedRecipeSnapshot; path: PreapprovalInvocationPath;
@@ -77,7 +82,10 @@ const jsonObject = (value: unknown): Record<string, PreapprovalJson> => {
   return parsePreapprovalJson(value) as Record<string, PreapprovalJson>;
 };
 const runtimeRefs = (value: unknown): boolean => collectRefs(value).some(ref => ref.ns !== 'config' && ref.ns !== 'item');
-const unresolvedRefs = (value: unknown, stores: NamespaceStores): boolean => runtimeRefs(value)
+/** An amount in a text waits for the run when the recipe only learns there which currency its amounts are in. */
+const awaitsCurrency = (value: unknown, stores: NamespaceStores): boolean =>
+  currencyIn(stores) === null && /:\s*currency\s*\}\}/u.test(JSON.stringify(value) ?? '');
+const unresolvedRefs = (value: unknown, stores: NamespaceStores): boolean => runtimeRefs(value) || awaitsCurrency(value, stores)
   || collectRefs(value).some(ref => resolveValue(`{{${ref.ns}${ref.path ? `.${ref.path}` : ''}}}`, stores) === undefined);
 const isCatalog = (manifest: IngredientManifest): boolean => Object.keys(manifest.operations ?? {}).length > 0;
 
@@ -161,8 +169,8 @@ export const prepareFutureExecution = (input: {
   /** Record a call the owner cannot be asked about, WITH THE REMEDY.
    *
    *  🔑 EVERY REASON BELOW HAS ONE CAUSE: a value the recipe produces later.
-   *  The review-time namespaces are `{ config, vault: {}, context: {}, meta: {},
-   *  step: {} }` — `config` resolves and `step` is empty by construction — so a
+   *  At review only `config` holds values (`context` carries the owner's zone,
+   *  which no argument may read); `step` is empty by construction — so a
    *  `{{step.find.0.id}}` argument is not "unknown", it is DEFERRED. The owner's
    *  ruling (2026-09-07) turns that into two paths and no third mechanism:
    *
@@ -255,7 +263,20 @@ export const prepareFutureExecution = (input: {
     const effectiveConfig = snapshot.effective_config;
     plan.recipe_snapshots.push(snapshot); addDependencies(loaded.dependencies);
     const roots: string[] = [];
-    const stores: NamespaceStores = { config: effectiveConfig, vault: {}, context: {}, meta: {}, step: {} };
+    // The zone only prints dates: `runtimeRefs` leaves every argument that reads `{{context.…}}` uncovered.
+    const timeZone = deps.ownerTimeZone?.();
+    const currency = loaded.definition.metadata?.currency;
+    const stores: NamespaceStores = { config: effectiveConfig, vault: {}, meta: currency === undefined ? {} : { currency }, step: {},
+      context: timeZone === undefined ? {} : { server: { available: true, time_zone: timeZone } } };
+    /** The action a step calls, where the step itself says so: the owner reads by its name what a yes does not cover. */
+    const calledOp = (step: Record<string, unknown>): string | null => {
+      const slug = step.ingredient;
+      if (typeof slug !== 'string' || collectRefs(slug).length > 0) return null;
+      const manifest = deps.manifest(slug, typeof step.ingredient_version === 'number' ? step.ingredient_version : undefined);
+      if (!manifest || !isCatalog(manifest)) return kernelOpForBackingSlug(slug) ?? slug;
+      const key = (step.input as { operation?: unknown } | undefined)?.operation;
+      return typeof key === 'string' && Object.hasOwn(manifest.operations ?? {}, key) ? manifest.operations![key]!.operation_id ?? null : null;
+    };
     const visitStep = (step: Record<string, unknown>, phase: 'trigger' | 'prefetch' | 'sequential', iterations: number[]): void => {
       visitedSteps++; limit();
       if (typeof step.id !== 'string' || !step.id) return unresolved('A recipe step has no identity.');
@@ -267,9 +288,9 @@ export const prepareFutureExecution = (input: {
         && !collectRefs(skip).some(ref => ref.ns === 'item' && stores.item === undefined);
       if (canEvaluateSkip && evaluateCondition(skip!, stores)) return;
       if (step.foreach !== undefined && step.foreach !== null) {
-        if (unresolvedRefs(step.foreach, stores)) { uncover(stepPath, 'The loop inventory depends on a future value. Supply the list in the proposal config to review these calls; left as it is, each asks at run time.'); return; }
+        if (unresolvedRefs(step.foreach, stores)) { uncover(stepPath, 'The loop inventory depends on a future value. Supply the list in the proposal config to review these calls; left as it is, each asks at run time.', calledOp(step)); return; }
         const items = resolveValue(step.foreach, stores);
-        if (!Array.isArray(items)) { uncover(stepPath, 'The loop inventory is not a frozen array. Supply a literal array in the proposal config — a list the recipe builds later cannot be enumerated now.'); return; }
+        if (!Array.isArray(items)) { uncover(stepPath, 'The loop inventory is not a frozen array. Supply a literal array in the proposal config — a list the recipe builds later cannot be enumerated now.', calledOp(step)); return; }
         if (items.length > PREAPPROVAL_LIMITS.candidate_calls) return unresolved('The loop exceeds the review call limit.');
         const inner = { ...step }; delete inner.foreach;
         const previous = stores.item;
@@ -283,18 +304,22 @@ export const prepareFutureExecution = (input: {
       // Transforms and guards are not executed for a preview. Their outputs
       // remain unresolved; a later material step.* argument is uncovered.
       if (stepType(step) !== 'ingredient') return;
-      if (unresolvedRefs(step.ingredient, stores)) { uncover(stepPath, 'The operation depends on a future value. Name the ingredient in the proposal config rather than deriving it from an earlier step.'); return; }
+      if (unresolvedRefs(step.ingredient, stores)) { uncover(stepPath, 'The operation depends on a future value. Name the ingredient in the proposal config rather than deriving it from an earlier step.', calledOp(step)); return; }
       const slug = typeof step.ingredient === 'string'
         ? String((isRef(step.ingredient) ? resolveValue(step.ingredient, stores) : step.ingredient) ?? '') : '';
       const manifest = deps.manifest(slug, typeof step.ingredient_version === 'number' ? step.ingredient_version : undefined);
-      if (!manifest) { uncover(stepPath, 'The installed operation definition is unavailable. Install the pack that defines this operation, then prepare again.'); return; }
+      if (!manifest) { uncover(stepPath, 'The installed operation definition is unavailable. Install the pack that defines this operation, then prepare again.', calledOp(step)); return; }
       const rawInput = step.input ?? {};
-      if (unresolvedRefs(rawInput, stores)) { uncover(stepPath, 'The operation arguments depend on a future value. Designate them in the proposal config; a recipe that computes an argument from an earlier step cannot have that call reviewed on its own.'); return; }
-      const supplied = typeof rawInput === 'string' && isRef(rawInput) ? resolveValue(rawInput, stores) : rawInput;
+      // An optional setting nobody gave is no future value: the step does without it. ⛔ What a step will find is: it has not
+      // run here, and its answer would pass for a blank.
+      const given = typeof rawInput === 'string' || runtimeRefs(rawInput) ? rawInput
+        : leaveOutBlankSettings(slug, rawInput as Record<string, unknown>, stores, snapshot.definition);
+      if (unresolvedRefs(given, stores)) { uncover(stepPath, 'The operation arguments depend on a future value. Designate them in the proposal config; a recipe that computes an argument from an earlier step cannot have that call reviewed on its own.', calledOp(step)); return; }
+      const supplied = typeof given === 'string' && isRef(given) ? resolveValue(given, stores) : given;
       const stepInput = jsonObject(supplied);
       const catalog = isCatalog(manifest);
       const merged = catalog ? stepInput : mergeManifestStepInput(manifest.input, stepInput, { trustedSurfaceDispatch: false });
-      if (unresolvedRefs(merged, stores)) { uncover(stepPath, 'A material default depends on a live namespace. Pin the value in the proposal config — a live read can change between review and dispatch.'); return; }
+      if (unresolvedRefs(merged, stores)) { uncover(stepPath, 'A material default depends on a live namespace. Pin the value in the proposal config — a live read can change between review and dispatch.', calledOp(step)); return; }
       // A step's `pii_fields` are hashed by the dispatch once it has resolved the
       // input, so the call reviewed here carries the tokens the run sends — the
       // model request it describes is the one `beforeAiProvider` compares.
@@ -303,24 +328,24 @@ export const prepareFutureExecution = (input: {
       // Catalog operation selectors are static in the real runner. Only args
       // are interpolated; resolving the selector here would review another op.
       const resolvedInput = catalog
-        ? { ...merged, ...(merged.args === undefined ? {} : { args: resolveDeep(merged.args, stores) }) }
+        ? { ...merged, ...(merged.args === undefined ? {} : { args: resolveStepArgs(merged.args, stores, snapshot.definition) }) }
         : piiFields.length > 0
           ? hashStepPiiFields(resolveDeep(merged, stores), piiFields).data
           : resolveDeep(merged, stores);
       const rawConnection = step.connection ?? stepInput.connection;
-      if (rawConnection !== undefined && unresolvedRefs(rawConnection, stores)) { uncover(stepPath, 'The connection is not fixed. Name one connection in the proposal config rather than deriving it from an earlier step.'); return; }
+      if (rawConnection !== undefined && unresolvedRefs(rawConnection, stores)) { uncover(stepPath, 'The connection is not fixed. Name one connection in the proposal config rather than deriving it from an earlier step.', calledOp(step)); return; }
       const connection = rawConnection === undefined ? '' : resolveValue(rawConnection, stores);
-      if (typeof connection !== 'string') { uncover(stepPath, 'The connection does not resolve to one named binding. Give the step a single named connection in the proposal config.'); return; }
+      if (typeof connection !== 'string') { uncover(stepPath, 'The connection does not resolve to one named binding. Give the step a single named connection in the proposal config.', calledOp(step)); return; }
       let concrete: Record<string, PreapprovalJson>;
-      try { concrete = jsonObject(resolvedInput); } catch { uncover(stepPath, 'A required operation input has no frozen value. Supply it in the proposal config.'); return; }
+      try { concrete = jsonObject(resolvedInput); } catch { uncover(stepPath, 'A required operation input has no frozen value. Supply it in the proposal config.', calledOp(step)); return; }
       if (collectRefs(catalog ? { operation: concrete.operation ?? null, args: concrete.args ?? {} } : concrete).length > 0) {
-        uncover(stepPath, 'A material input retains unresolved references. Supply the referenced values in the proposal config.'); return;
+        uncover(stepPath, 'A material input retains unresolved references. Supply the referenced values in the proposal config.', calledOp(step)); return;
       }
       const output = mergeManifestStepOutput(manifest.output, step.output as Record<string, string> | undefined);
-      const description = deps.describe({ manifest, slug, input: concrete, connection_name: connection,
+      const description = deps.describe({ manifest, slug, input: concrete, own_words: ownWordsOf(merged, stores.config), connection_name: connection,
         output, catalog, origin: plan.origin, recipe: snapshot, path: stepPath });
       if (description.kind === 'unresolved') {
-        uncover(stepPath, description.reason, description.op_id, description.subtree); return;
+        uncover(stepPath, description.reason, description.op_id ?? calledOp(step), description.subtree); return;
       }
       const member = append({ ...description.call, material: { ...description.call.material, output } }, stepPath, parentId,
         { skip_when: skip ?? null, fail_on: step.fail_on ?? null }, skip !== undefined && !canEvaluateSkip, held);
@@ -349,9 +374,9 @@ export const prepareFutureExecution = (input: {
     }
   }
   if (plan.members.some(member => member.resource_review)) {
-    plan.interaction_notes.push('Each change requires the resource version shown in this review. Operations finish separately; a later conflict does not undo earlier completed changes.');
+    plan.interaction_notes.push('Each change is made only if the record is still as shown here. They are made one by one: if a later one cannot be made, the earlier ones stay.');
   }
-  if (request.activation.kind === 'next_auto_run') plan.interaction_notes.push('Qualification checks keep their ordinary approval rules before this execution is selected.');
+  if (request.activation.kind === 'next_auto_run') plan.interaction_notes.push('The checks that decide whether it runs at all still ask as they usually do.');
   validatePreparedFutureExecution(plan);
   return plan;
 };

@@ -102,6 +102,9 @@ export interface StepMeta {
   recipe_id?: string;
   /** Actual engine recipe bytes; never read from authored step metadata. */
   recipe_definition_sha256?: string;
+  /** Fields omitted by the engine for blank optional draft settings. A literal argument
+   *  or a whole-input reference cannot turn an ordinary draft replacement into a partial one. */
+  keep_draft_fields?: readonly string[];
   /** D-181 slice 4 — the execution-request anchor `run_id` for this run,
    *  threaded so the long-op live-control substrate can map a running heavy
    *  call (a `service` subprocess) back to its run: the cli executor
@@ -294,6 +297,10 @@ export interface StepMeta {
    * including policy tightening, instead of the catalog wrapper's read tier.
    * Honored only alongside surface_dispatch; never copied from recipe JSON. */
   surface_risk_tier?: RiskTier;
+  /** D-428 § 5.3 — whether an answer of this call says the app did not do it (GraphQL and MCP say so inside a
+   *  normal answer). Set by the catalog gateway from the protocol's own reader, so the record of the call, which
+   *  knows no protocol, does not keep a refused change as made. In-process only; never copied from recipe JSON. */
+  surface_refused?: (answer: unknown) => boolean;
   /** D-201 Slice 6B3 — engine-private pre-injection wire input for a catalog
    * surface whose final provider dispatch contains trusted sensitive values.
    * The commit Gateway uses this value for admission, action identity, usage,

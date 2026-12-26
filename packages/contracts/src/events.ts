@@ -131,6 +131,13 @@ export type ServerEvent =
       cursor: number;
     }
   | {
+      /** D-419 — a goal changed: set, started, changed, looked at, ended or deleted. Its id only: a page that shows goals
+       *  reads them again (`goals.list`, `goals.get`). */
+      kind: 'goals_changed';
+      goal_id: string;
+      cursor: number;
+    }
+  | {
       /** D-410 slice 10 — what waits to go changed (§4.1, §15.5, §17.1): a call an AI automation holds for its time was
        *  kept, its notice went out, it moved (going, gone, stopped, withdrawn, or asking instead), or it went with its
        *  automation. Ids only: Today reads the list again (`ai_automation.waiting.list`). */
@@ -1497,6 +1504,7 @@ export const ALL_BROADCAST_EVENT_KINDS = [
   'entitlement',
   'execution',
   'exposure_changed',
+  'goals_changed',
   'housekeeping_cycle',
   'mail_fact',
   'memory',

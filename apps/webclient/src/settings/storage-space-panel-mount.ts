@@ -14,6 +14,7 @@
  *    moved. A kind that can't be purged says why, in a word.
  *
  *  Built with DOM calls, not markup strings: every word on it is the server's or the owner's. */
+import { scrollSettingsTarget } from './settings-scroll.js';
 import {
   formatPressureBytes,
   parseRecordsStorageKind,
@@ -70,15 +71,12 @@ export interface StorageSpacePanelMount {
 export const storageDiskWords = (room: StorageDiskInfo): string => {
   const free = room.free_bytes === undefined ? undefined : formatPressureBytes(room.free_bytes);
   const floor = formatPressureBytes(room.floor_bytes);
+  const amounts = free === undefined ? `Recued keeps ${floor} in reserve.`
+    : `${free} free · ${floor} reserve.`;
   if (room.level === 'full') {
-    return `The disk is full for Recued: ${free ?? '—'} free, at the ${floor} it keeps free. `
-      + 'New mail and calendar copies are waiting for room. Nothing has been deleted.';
+    return `${amounts} New mail and calendar copies are waiting for space. Nothing has been deleted.`;
   }
-  if (room.level === 'low') {
-    return `The disk is nearly full: ${free ?? '—'} free. Recued keeps ${floor} free; `
-      + 'at that point new mail and calendar copies wait for room.';
-  }
-  return `${free === undefined ? '' : `The disk has ${free} free. `}Mail and calendar copies take what the disk allows, keeping ${floor} free.`;
+  return `${amounts} New mail and calendar copies will pause when free space reaches the reserve.`;
 };
 
 /** D-403 slice 6 — near the floor or at it, the kind that grew most in 30 days; otherwise nothing. */
@@ -105,9 +103,9 @@ const BY_WORDS: Record<NonNullable<StorageKindRow['purge']>['by'], string> = {
 };
 
 /** D-403 slice 4 — what a mailbox purge leaves alone, said beside its preview. */
-export const MAIL_COPIES_PURGE_NOTE = 'They stay in your mailbox. Recued deletes only its own copies, and does not store mail from before this date again.';
+export const MAIL_COPIES_PURGE_NOTE = 'Your mailbox keeps the originals. Recued deletes its copies and stops syncing older mail.';
 /** D-403 slice 4 — what a calendar purge leaves alone. */
-export const CALENDAR_COPIES_PURGE_NOTE = 'They stay in your calendar. Recued deletes only its own copies, and does not store events that ended before this date again.';
+export const CALENDAR_COPIES_PURGE_NOTE = 'Your calendar keeps the originals. Recued deletes its copies and stops syncing events that ended before this date.';
 
 /** D-403 slice 4 — what a purge of received files deletes: only Recued's copy of each. */
 export const FILES_COPIES_PURGE_NOTE = 'Recued deletes only its own copy of each: they came from an email, a chat app, a connected account, a watched folder or the web.';
@@ -135,9 +133,9 @@ const onlyCopyWords = (n: number): string =>
 /** A mailbox's purge: the attachments that go with its messages, and those another use keeps. */
 const attachmentWords = (attachments: NonNullable<StoragePurgePreview['attachments']>, messages: number): string => {
   const { items, bytes, kept } = attachments;
-  const going = items > 0 && messages > 0 ? `With them go ${itemWords(items, 'attachments')} nothing else uses`
+  const going = items > 0 && messages > 0 ? `This also removes ${itemWords(items, 'attachments')} unused elsewhere`
     + `${bytes ? `, about ${formatPressureBytes(bytes)}` : ''}.` : '';
-  const staying = kept ? `${itemWords(kept, 'attachments')} of theirs ${kept === 1 ? 'stays' : 'stay'}: something else uses ${kept === 1 ? 'it' : 'them'}.` : '';
+  const staying = kept ? `Recued keeps ${itemWords(kept, 'attachments')} still in use.` : '';
   return [going, staying].filter(Boolean).join(' ');
 };
 
@@ -283,7 +281,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   };
   const focus = (node: HTMLElement, reveal = true): void => {
     node.focus({ preventScroll: true });
-    if (reveal) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (reveal) scrollSettingsTarget(node, 'nearest');
   };
   const visible = (node: HTMLElement): boolean => {
     const rect = node.getBoundingClientRect();
@@ -307,10 +305,27 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   const readError = el('p', { role: 'alert', class: 'storage-space-error' });
   const retry = action('retry', 'Try again', () => { void load(true); });
   const readFeedback = el('div', { class: 'storage-space-read-feedback' }, readStatus, readError, retry);
-  const database = el('p', { class: 'storage-space-database', 'data-recued-storage-database': '' });
-  // The disk's room is news only when it is short, so only then does the line speak up.
-  const disk = el('p', { class: 'storage-space-database', 'data-recued-storage-disk': '' });
-  const growing = el('p', { class: 'storage-space-note', 'data-recued-storage-growing': '' });
+  const diskTitle = el('strong');
+  const diskStatus = el('p');
+  const disk = el('div', { class: 'storage-space-disk', 'data-recued-storage-disk': '' }, diskTitle, diskStatus);
+  const fileSize = el('strong');
+  const reusable = el('p');
+  const database = el('div', { class: 'storage-space-database', 'data-recued-storage-database': '' }, fileSize, reusable);
+  const growth = el('span');
+  const jump = action('show', 'Show in list', () => {
+    const target = data?.growing && rows.get(data.growing.kind);
+    if (!target || !data?.kinds.some(row => row.kind === target.row.kind)) return;
+    if (target.node.hidden) { filter.value = ''; filterRows(); }
+    // Review the data first. The shortcut never opens a destructive action.
+    focus(target.title, false);
+    scrollSettingsTarget(target.node, 'center');
+  });
+  const growing = el('div', { class: 'storage-space-growing', 'data-recued-storage-growing': '' }, growth, jump);
+  const overview = el('div', { class: 'storage-space-overview' }, disk, database, growing);
+  const filter = el('input', { type: 'search', 'aria-label': 'Filter stored data', placeholder: 'Filter data' });
+  const countLabel = el('span', { role: 'status', 'aria-atomic': 'true' });
+  const clear = action('clear', 'Clear', () => { filter.value = ''; filterRows(); focus(filter); });
+  const tools = el('div', { class: 'storage-space-tools' }, filter, clear, countLabel);
   const empty = el('p', { class: 'storage-space-note', text: 'No stored kinds to show.' });
   const body = el('tbody', { role: 'rowgroup' });
   const table = el('table', { class: 'storage-space-table', role: 'table', 'aria-label': 'What takes space' },
@@ -318,20 +333,43 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
       ...['Kind', 'Items', 'Size', 'Oldest', 'Last 30 days', 'Actions'].map((value, index) =>
         el('th', { scope: 'col', role: 'columnheader' }, el('span', { class: index === 5 ? 'storage-space-sr-only' : '', text: value }))))), body);
   const root = el('section', { class: 'storage-space', 'aria-label': 'What takes space', 'data-recued-storage-space': '' },
-    heading, el('p', { class: 'storage-space-summary',
-      text: "Your server's data, by kind. You can delete a kind's items older than a date. Nothing here deletes on its own." }),
-    readFeedback, database, disk, growing, empty, table);
+    heading, readFeedback, overview, tools, empty, table);
   opts.host.replaceChildren(root);
 
   interface RowView { node: HTMLTableRowElement; title: HTMLElement; values: HTMLElement[]; actions: HTMLElement; row: StorageKindRow }
   const rows = new Map<string, RowView>();
+  const filterRows = (): void => {
+    const terms = filter.value.trim().toLowerCase().split(/\s+/u);
+    const total = data?.kinds.length ?? 0;
+    let shown = 0;
+    let pinned = false;
+    for (const { row, node } of rows.values()) {
+      const search = `${row.label} ${row.item_words} ${row.group}`.toLowerCase();
+      // Keep the native editor attached even if a refresh retires its row.
+      // Only current inventory contributes to the count.
+      const editing = form?.row.kind === row.kind;
+      const current = !editing || data?.kinds.some(entry => entry.kind === row.kind);
+      const matches = current && terms.every(term => search.includes(term));
+      node.hidden = !matches && !editing;
+      if (editing && !matches) pinned = true;
+      if (matches) shown++;
+    }
+    tools.hidden = total === 0 && !form;
+    clear.hidden = !filter.value;
+    table.hidden = !shown && !form;
+    empty.hidden = !data || !table.hidden;
+    text(empty, total ? 'No matching data. Try another name or clear the filter.' : 'No stored kinds to show.');
+    text(countLabel, (filter.value ? `${shown} of ${total}` : `${total} data ${total === 1 ? 'type' : 'types'}`)
+      + (pinned ? ' · Open review kept in view' : ''));
+  };
+  filter.addEventListener('input', filterRows);
   const canExport = (row: StorageKindRow): boolean =>
     (row.purge?.export === 'records' && parseRecordsStorageKind(row.kind) !== undefined && opts.exportRecords !== undefined)
     || (row.kind === 'runs' && row.purge?.export === 'runs' && opts.exportRuns !== undefined);
   const patchRow = (row: StorageKindRow): RowView => {
     let view = rows.get(row.kind);
     if (!view) {
-      const title = el('th', { scope: 'row', role: 'rowheader' });
+      const title = el('th', { scope: 'row', role: 'rowheader', tabindex: '-1' });
       const values = ['Items', 'Size', 'Oldest', 'Last 30 days'].map(label => el('span', { class: 'storage-space-cell-value', 'data-label': label }));
       const actions = el('td', { class: 'storage-space-action', role: 'cell' });
       const node = el('tr', { role: 'row', 'data-recued-storage-kind': row.kind }, title,
@@ -367,22 +405,28 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   };
 
   const patchInventory = (): void => {
-    database.hidden = !data;
-    table.hidden = !data || (data.kinds.length === 0 && !form);
-    empty.hidden = !data || data.kinds.length > 0 || !!form;
-    if (!data) return;
-    text(database, `The database file is ${formatPressureBytes(data.database.file_bytes)}.`
-      + (data.database.free_bytes > 0 ? ` ${formatPressureBytes(data.database.free_bytes)} of it is free space from deleted items, which Recued fills before the file grows.` : ''));
+    overview.hidden = !data;
+    if (!data) { filterRows(); return; }
+    const { file_bytes, free_bytes } = data.database;
+    text(fileSize, `Database file · ${formatPressureBytes(file_bytes)}`);
+    text(reusable, free_bytes > 0
+      ? `${formatPressureBytes(free_bytes)} inside the file can be reused before it grows.`
+      : 'No unused space inside the file.');
     const room = data.disk;
     disk.hidden = !room;
     if (room) {
-      text(disk, storageDiskWords(room));
-      // An alert only while it asks for the owner's attention; otherwise a plain line.
+      disk.dataset.level = room.level;
+      text(diskTitle, room.level === 'full' ? 'Disk reserve reached' : room.level === 'low' ? 'Low disk space' : 'Disk space');
       if (room.level === 'ok') disk.removeAttribute('role'); else disk.setAttribute('role', 'alert');
+      text(diskStatus, storageDiskWords(room));
     }
     const grew = storageGrowingWords(data);
     growing.hidden = grew === undefined;
-    if (grew !== undefined) text(growing, grew);
+    if (grew !== undefined) {
+      text(growth, grew);
+      jump.hidden = !data.kinds.some(row => row.kind === data?.growing?.kind);
+      jump.setAttribute('aria-label', `Show ${data.growing?.label} in list`);
+    }
     const current = new Set(data.kinds.map(row => row.kind));
     for (const [kind, view] of rows) {
       if (!current.has(kind) && kind !== form?.row.kind) { view.node.remove(); rows.delete(kind); }
@@ -390,9 +434,9 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     // Keep the active form and its native editor connected, even if a read changes row order.
     for (const row of data.kinds) {
       const view = patchRow(row);
-      if (!view.node.isConnected) body.append(view.node);
-      if (!form) body.append(view.node);
+      if (!view.node.isConnected || !form) body.append(view.node);
     }
+    filterRows();
     if (form) {
       const row = data.kinds.find(row => row.kind === form!.row.kind);
       form.available = form.mode === 'refetch' ? !!row?.refetch || !!form.refetched : !!row?.purge;
@@ -439,7 +483,9 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     const view = open.view!;
     const active = doc.activeElement as HTMLElement | null;
     const key = active && view.section.contains(active) ? active.getAttribute('data-focus-key') : null;
-    text(view.heading, `Delete ${open.row.label} older than…`);
+    text(view.heading, open.preview && open.row.purge
+      ? `${open.row.label} · before ${dateWords(open.preview.before)}`
+      : open.result ? open.row.label : `Delete ${open.row.label} older than…`);
     const by = open.by !== undefined ? undefined : open.row.purge ? BY_WORDS[open.row.purge.by] : undefined;
     text(view.legend, open.by !== undefined ? 'Before' : by ? `${by[0]!.toUpperCase()}${by.slice(1)} before` : 'Older than');
     view.fields.hidden = !!open.result;
@@ -448,6 +494,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     if (view.byFields) { view.byFields.hidden = !!open.result; view.byFields.disabled = open.busy !== null || !open.available; }
     for (const input of view.byRadios) if (input.checked !== (input.value === (open.by ?? ''))) input.checked = input.value === (open.by ?? '');
     view.date.disabled = open.choice !== 'date';
+    view.date.parentElement!.hidden = open.choice !== 'date';
     view.date.setAttribute('aria-invalid', String(open.dateError));
     view.dateError.hidden = !open.dateError;
     text(view.error, open.error ?? ''); view.error.hidden = !open.error;
@@ -495,6 +542,11 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     if (form) patchForm(form);
   };
 
+  // Revealing the heading alone can strand every date choice below the viewport.
+  const revealEditor = (view: PurgeView): void => {
+    focus(view.heading, false);
+    scrollSettingsTarget(view.section);
+  };
   const openForm = (row: StorageKindRow): void => {
     if (form?.busy || !row.purge) return;
     form?.view?.holder.remove();
@@ -554,7 +606,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     const holder = el('tr', { class: 'storage-space-purge-row', role: 'row' }, el('td', { colspan: '6', role: 'cell' }, section));
     open.view = { section, holder, heading: formHeading, legend, fields, radios, ...(byFields ? { byFields } : {}), byRadios, date, dateError, error, unavailable, progress, preview, exported, receipt, blocked, actions };
     rows.get(row.kind)!.node.after(holder);
-    patch(); focus(formHeading);
+    patch(); revealEditor(open.view);
   };
   const openRefetch = (row: StorageKindRow): void => {
     if (form?.busy || row.kept_from === undefined || !row.refetch || !opts.keepFrom) return;
@@ -597,7 +649,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     open.view = { section, holder, heading: formHeading, legend, fields, radios: [], byRadios: [], date, dateError, error, unavailable,
       progress, preview, exported, receipt, blocked, actions, note };
     rows.get(row.kind)!.node.after(holder);
-    patch(); focus(formHeading);
+    patch(); revealEditor(open.view);
   };
   const doRefetch = async (open: PurgeForm): Promise<void> => {
     if (disposed || form !== open || open.busy || !open.available || !opts.keepFrom || open.row.kept_from === undefined) return;
@@ -622,7 +674,10 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   const closeForm = (open: PurgeForm): void => {
     if (disposed || form !== open || open.busy === 'run') return;
     open.operation++; open.view!.holder.remove(); form = undefined; patch();
-    focus(rows.get(open.row.kind)?.actions.querySelector('button') ?? heading);
+    const row = rows.get(open.row.kind);
+    const actionName = open.mode === 'refetch' ? 'refetch' : 'open';
+    const trigger = row?.actions.querySelector<HTMLElement>(`[${STORAGE_SPACE_ACTION_ATTR}="${actionName}"]`);
+    focus(row?.node.hidden ? filter : trigger ?? heading);
   };
   const owns = (open: PurgeForm, operation: number): boolean => !disposed && form === open && open.operation === operation;
   const begin = (open: PurgeForm, busy: NonNullable<PurgeForm['busy']>): number => {

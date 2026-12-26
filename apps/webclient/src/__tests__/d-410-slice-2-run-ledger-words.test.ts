@@ -74,13 +74,13 @@ describe('a ledger entry, in words', () => {
     expect(runStartedByWords({ record, made: entry, title: 'Call Ana back', automation_name: 'Front desk', deleted: true })).toEqual({
       sentence: 'Started by the task “Call Ana back”, which your AI automation “Front desk” made. The task has since been deleted.',
       links: [
-        { text: 'Open Recently deleted', href: '#data/recently-deleted' },
+        { text: 'Open Recently deleted', href: '#data/recently-deleted/task/t-1' },
         { text: 'Open the automation’s cases', href: '#chat/cases/dsh_desk', label: 'Open the cases of your AI automation “Front desk”' },
       ],
     });
-    const note = { kind: 'work', entity: 'note', id: 'n-1' } as const;
+    const note = { kind: 'work', entity: 'note', id: 'local/n-1?copy' } as const;
     expect(runStartedByWords({ record: note, made: { ...entry, record: note }, deleted: true }).links)
-      .toEqual([{ text: 'Open Recently deleted', href: '#data/recently-deleted' }]);
+      .toEqual([{ text: 'Open Recently deleted', href: '#data/recently-deleted/note/local%2Fn-1%3Fcopy' }]);
     // Recently deleted keeps tasks and notes only.
     const booking = { kind: 'work', entity: 'booking', id: 'b-1' } as const;
     expect(runStartedByWords({ record: booking, made: { ...entry, record: booking }, deleted: true })).toEqual({

@@ -118,6 +118,8 @@ export interface MailLaneCallers {
   setFirstReadPaused?: (args: MailFirstReadSetRequest) => Promise<{ first_read: MailFirstRead | null }>;
   /** D-413 slice 3 — move a mailbox's start further back: its older mail comes in. */
   setHistory?: (args: MailHistorySetRequest) => Promise<{ history: MailHistory }>;
+  /** 2026-12-24 — bring in the sent mail of a mailbox, over IMAP or at Outlook, that reads its inbox alone. */
+  addSentMail?: (args: { readonly slug: string }) => Promise<{ readonly ok: true }>;
   /** D-410 ruling 28 — each IMAP mailbox's sender check, read beside the list. */
   checkerPins?: () => Promise<{ readonly mailboxes: readonly MailCheckerPinMailbox[] }>;
   /** D-410 ruling 28 — start an IMAP mailbox's pin (a code to send it), or forget it. */
@@ -369,6 +371,7 @@ type AccountsAction =
   | 'accounts-sync-watch'
   | 'accounts-first-read'
   | 'accounts-history-set'
+  | 'accounts-sent-mail-add'
   | 'accounts-checker-pin-start'
   | 'accounts-checker-pin-forget'
   | 'accounts-checker-pin-refresh'
@@ -877,6 +880,7 @@ export const mountAccountsLanePanel = (
           ...(m.adapter_type !== 'smtp' && m.sync_watch && opts.mail?.setSyncWatch ? { mailSyncWatch: m.sync_watch } : {}),
           ...(m.adapter_type !== 'smtp' && m.sync_status?.first_read && opts.mail?.setFirstReadPaused ? { firstReadPausable: true } : {}),
           ...(m.adapter_type !== 'smtp' && m.sync_status?.history && opts.mail?.setHistory ? { historyMovable: true } : {}),
+          ...(m.sync_status?.sent_mail === 'off' && opts.mail?.addSentMail ? { sentMailAddable: true } : {}),
         };
       }
       const c = r as CollectionInstanceRow;
@@ -1986,7 +1990,7 @@ export const mountAccountsLanePanel = (
   };
 
   const runRowAction = async (
-    op: 'delete' | 'resync' | 'reauth' | 'sync-watch' | 'first-read' | 'history',
+    op: 'delete' | 'resync' | 'reauth' | 'sync-watch' | 'first-read' | 'history' | 'sent-mail',
     slug: string,
     call: () => Promise<unknown>,
     afterSuccess: 'reload-list' | 'reload-stay',
@@ -2410,6 +2414,12 @@ export const mountAccountsLanePanel = (
         await setHistory({ slug, history_from: mailHistoryFromChoice(choice.value, Date.now()) });
         state.historyChoice = undefined;
       }, 'reload-stay');
+    },
+    'accounts-sent-mail-add': (dataset) => {
+      const add = opts.mail?.addSentMail;
+      const slug = dataset.slug;
+      if (!add || state.lane !== 'mail' || !slug || state.detailSlug !== slug) return;
+      void runRowAction('sent-mail', slug, () => add({ slug }), 'reload-stay');
     },
     'accounts-checker-pin-start': (dataset) => { checkerPinAction(dataset.slug, 'start'); },
     'accounts-checker-pin-forget': (dataset) => { checkerPinAction(dataset.slug, 'forget'); },

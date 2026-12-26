@@ -73,6 +73,14 @@ describe('runReleaseCheck', () => {
     expect(fetched).toBe(false);
   });
 
+  it('asks nobody without a feed, to check or to apply', async () => {
+    const asked: string[] = [];
+    const deps = { ...makeDeps().deps, manifestUrl: '', fetchText: async (url: string) => { asked.push(url); return ''; } };
+    expect((await runReleaseCheck(deps)).status).toBe('not-configured');
+    expect((await resolveForApply(deps)).status).toBe('not-configured');
+    expect(asked).toEqual([]);
+  });
+
   it('resolves a verified manifest to update-available + advances the floor', async () => {
     const { deps, saved } = makeDeps();
     const r = await runReleaseCheck(deps);

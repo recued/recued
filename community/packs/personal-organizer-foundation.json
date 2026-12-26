@@ -3,8 +3,9 @@
   "slug": "personal-organizer-foundation",
   "publisher": "recued-core",
   "name": "Personal Organizer Foundation",
-  "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 13 ready-to-run workflows.",
-  "version": 11,
+  "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 16 ready-to-run workflows.",
+  "version": 13,
+  "min_recued_version": "26.12.26",
   "bundled": true,
   "recipes": [],
   "contents": [
@@ -23,7 +24,7 @@
     {
       "type": "recipe",
       "slug": "stalled-projects",
-      "version": 1,
+      "version": 2,
       "visible": true
     },
     {
@@ -35,19 +36,19 @@
     {
       "type": "recipe",
       "slug": "extract-commitments-from-mail",
-      "version": 3,
+      "version": 4,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "extract-tasks-from-mail",
-      "version": 3,
+      "version": 4,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "triage-inbox",
-      "version": 2,
+      "version": 3,
       "visible": true
     },
     {
@@ -77,12 +78,30 @@
     {
       "type": "recipe",
       "slug": "list-folders",
-      "version": 1,
+      "version": 2,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "save-file-to-folder",
+      "version": 2,
+      "visible": true
+    },
+    {
+      "type": "recipe",
+      "slug": "save-mail-attachments",
+      "version": 1,
+      "visible": true
+    },
+    {
+      "type": "recipe",
+      "slug": "make-task-from-mail",
+      "version": 1,
+      "visible": true
+    },
+    {
+      "type": "recipe",
+      "slug": "make-task-from-file",
       "version": 1,
       "visible": true
     }

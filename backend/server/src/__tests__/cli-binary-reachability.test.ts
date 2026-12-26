@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { createCliBinaryPathResolver, createCliBinaryReachabilityProbe } from '../cli-binary-reachability.js';
+import { createCliBinaryPathResolver, createCliBinaryReachabilityProbe, pathOfEnvironment } from '../cli-binary-reachability.js';
 
 describe('cli binary reachability probe', () => {
   it('finds a bare binary on a PATH dir', () => {
@@ -51,7 +51,7 @@ describe('cli binary reachability probe', () => {
     expect(probe('')).toBe(false);
   });
 
-  it('on Windows, resolves a bare binary as Node starts one without a shell: .com, then .exe', () => {
+  it('on Windows, resolves a bare binary by the endings a launch starts, in their order', () => {
     const seen: string[] = [];
     const resolve = createCliBinaryPathResolver({
       platform: 'win32',
@@ -68,15 +68,25 @@ describe('cli binary reachability probe', () => {
     expect(resolve('ffmpeg.exe')).toBe('C:\\bin\\ffmpeg.exe');
   });
 
-  it('on Windows, a .cmd or .bat script is never a match, whatever PATHEXT says (npm installs these)', () => {
-    const resolve = createCliBinaryPathResolver({
+  it('on Windows, finds the script npm installs, and not the two others beside it', () => {
+    const npm = 'C:\\Users\\o\\AppData\\Roaming\\npm';
+    const among = (...names: string[]) => createCliBinaryPathResolver({
       platform: 'win32',
-      path: 'C:\\Users\\o\\AppData\\Roaming\\npm',
-      delimiter: ';',
-      isExecutable: (p) => /opencode(\.cmd|\.ps1)?$/iu.test(p),
+      path: `C:\\bin;${npm}`,
+      isExecutable: (p) => names.some((name) => p === `${npm}\\${name}`),
     });
-    expect(resolve('opencode')).toBeUndefined();
-    expect(resolve('opencode.cmd')).toBeUndefined();
+    // `opencode` is for a Unix shell, `opencode.ps1` for PowerShell: no launch starts either.
+    expect(among('opencode', 'opencode.cmd', 'opencode.ps1')('opencode')).toBe(`${npm}\\opencode.cmd`);
+    expect(among('opencode', 'opencode.cmd', 'opencode.ps1')('opencode.cmd')).toBe(`${npm}\\opencode.cmd`);
+    expect(among('opencode', 'opencode.ps1')('opencode')).toBeUndefined();
+    // A program beside its script is the one that starts, as in `cmd.exe`.
+    expect(among('opencode.cmd', 'opencode.exe')('opencode')).toBe(`${npm}\\opencode.exe`);
+  });
+
+  it("reads a program's PATH by any spelling on Windows, and by its own elsewhere", () => {
+    expect(pathOfEnvironment({ Path: 'C:\\bin' }, 'win32')).toBe('C:\\bin');
+    expect(pathOfEnvironment({ Path: '/bin' }, 'linux')).toBe('');
+    expect(pathOfEnvironment({}, 'win32')).toBe('');
   });
 
   it('takes absolute PATH entries only: a relative one reads from the working folder, a repository\'s', () => {

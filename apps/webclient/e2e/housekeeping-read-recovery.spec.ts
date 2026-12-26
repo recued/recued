@@ -108,10 +108,11 @@ const expectOutcome = async (page: Page, outcome: Outcome) => {
     expect((await retry(page).boundingBox())?.height).toBeGreaterThanOrEqual(36);
     await expect(panel(page).getByRole('region', { name: 'Idle schedule', exact: true })).toHaveCount(0);
   } else {
-    await expect(panel(page).getByRole('region', { name: 'Idle schedule', exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('tab', { name: 'Idle schedule', exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('region', { name: 'AI producers', exact: true })).toBeVisible();
     await expect(panel(page).getByRole('alert')).toHaveCount(0);
     await expect(retry(page)).toHaveCount(0);
-    await expect(panel(page).getByRole('button', { name: 'Expand summary details', exact: true }))
+    await expect(panel(page).getByRole('button', { name: 'Expand Mail summary details', exact: true }))
       .toHaveCount(outcome === 'empty' ? 0 : 1);
   }
 };
@@ -232,6 +233,7 @@ for (const width of [390, 1280]) {
         window.__app.setHash('#settings/housekeeping');
       });
       await expectOutcome(page, 'success');
+      await panel(page).getByRole('tab', { name: 'Idle schedule', exact: true }).click();
       const custom = panel(page).locator('[data-action="housekeeping-preset-pick"][value="custom"]');
       await custom.focus();
       await page.keyboard.press('Space');

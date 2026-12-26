@@ -1,6 +1,7 @@
 import { allDayEventDays, calendarDayMs, DAY_MS, CALENDAR_EVENT_EDIT_LIMITS,
   type CalendarEventRef, type CalendarEventSnapshot } from '@recued/contracts';
 import { readSelectedCalendarEventContext, selectedCalendarEventContext, type SelectedCalendarEventContext } from '../calendar/event-context.js';
+import { calendarAlertChoice, calendarAlertSaved } from './calendar-alert-choice.js';
 import { calendarWallClockCandidates, calendarWallClockValue } from './calendar-event-surface.js';
 import type { CalendarCreateDraft } from './calendar-create-surface.js';
 
@@ -18,6 +19,8 @@ export interface CalendarDuplicateSeed {
   description: string;
   location: string;
   zone: string;
+  /** Its own alert, as the form holds one. */
+  alert?: string;
 }
 export const readCalendarDuplicateOrigin = (value: unknown): CalendarDuplicateOrigin | null => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -45,7 +48,10 @@ export const calendarDuplicateSeed = (ref: CalendarEventRef, snapshot: CalendarE
   for (const key of ['summary', 'description', 'location'] as const)
     if (new TextEncoder().encode(fields[key]).length > CALENDAR_EVENT_EDIT_LIMITS[key])
       throw new Error('The original event’s details exceed this form’s limits. Start a new event and copy the details you need.');
-  return { origin, ...fields, zone: event.timezone };
+  const alert = calendarAlertChoice(event.alerts), minutes = calendarAlertSaved(alert);
+  // ⛔ None in a connected calendar is not an event without an alert: Recued's usual one came for it as well.
+  const copied = typeof minutes === 'number' || minutes === null && snapshot.alert?.sent_by === 'recued';
+  return { origin, ...fields, zone: event.timezone, ...(copied ? { alert } : {}) };
 };
 
 export const calendarDuplicateSpanLabel = (origin: CalendarDuplicateOrigin): string => {

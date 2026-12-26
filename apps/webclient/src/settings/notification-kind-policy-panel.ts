@@ -94,6 +94,7 @@ const KIND_LABEL: Readonly<Record<NotificationAnchoredKind, string>> = {
 
 
 export interface MountKindPolicyPanelOptions {
+  onSummaryChange?: (text: string) => void;
   host: HTMLElement;
   document?: Document;
   runGet: KindPolicyGetCaller;
@@ -250,6 +251,9 @@ export const mountKindPolicyPanel = (
 
   const render = (): void => {
     if (disposed) return;
+    opts.onSummaryChange?.(saving ? 'Saving…' : state === 'loading' ? 'Loading…'
+      : error !== null || !policies.length ? 'Check settings'
+      : `${policies.filter(policy => policy.enabled).length} of ${policies.length} on`);
     const recovering = doc.activeElement === retry;
     const owner = [...controls].find(([, node]) => node === doc.activeElement)?.[0]
       ?? (savingStatus !== null && doc.activeElement === savingStatus ? savingFocus : null);
@@ -285,7 +289,8 @@ export const mountKindPolicyPanel = (
     const heading = createHeading();
     opts.host.appendChild(heading);
 
-    const lede = el('p', 'Which kinds Recued tells you about, and how far ahead.');
+    // 2026-12-24 — or "1 hour before" says nothing of when a task due on a day is told of (`work-entity-reminder-sweep.ts`).
+    const lede = el('p', 'Which kinds Recued tells you about, and how far ahead. If a due date has no time, its reminder comes at 9 AM.');
     lede.className = 'kp-lede';
     opts.host.appendChild(lede);
     const clocks = el('p', 'Asset and occasion clocks are set on each asset and rule. ');
@@ -367,6 +372,10 @@ export const mountKindPolicyPanel = (
     );
     note.className = 'kp-note';
     opts.host.appendChild(note);
+    // 2026-12-24 — or an event's own alert reads as this setting not working.
+    const ownAlerts = el('p', 'An alert set on an event in your Recued calendar comes instead of the one here.');
+    ownAlerts.className = 'kp-note';
+    opts.host.appendChild(ownAlerts);
 
     // ⚠ NAMES THE OTHER CONCERN RATHER THAN IMPORTING IT. Separating the two
     // panels is only an improvement if the owner can still find the second one;

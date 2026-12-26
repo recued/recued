@@ -10,6 +10,8 @@ import { QuoteSignoffError,type QuoteSignoffService } from './quote-signoff-serv
 import type { CustomerAccountStatementService } from './customer-account-statement-service.js';
 import type { RecordsStore } from './records/store.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierAccountPaymentQuestion } from './earlier-money-questions.js';
+import { accountPaymentQuestion } from './money-questions.js';
 import { createMailSendClaimStore } from './storage/mail-send-claim-store.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -43,16 +45,12 @@ interface Row {
 interface Plan {
   request: CustomerAccountPaymentPrepareInput;request_hash: string;payment: CustomerAccountPaymentRecord;
   writes: Array<{ signoff_id: string;snapshot_hash: string;write_hash: string;set: Record<string,string | number>;unset: string[] }>;
+  /** What the owner was asked, word for word. Missing in one prepared before 2026-12-25. */
+  question?: string;
 }
+const asked = (plan: Plan): string => plan.question ?? earlierAccountPaymentQuestion(plan.payment);
 interface DraftRow { reference: string;account_payment_id: string;receipt_hash: string;settings_ciphertext: string }
 interface MailSettings { sender: string;recipient: string;core: string;content: MailDraftContent }
-const summary = (p: CustomerAccountPaymentRecord) => [
-  `Record account payment ${p.account_payment_id} for ${p.customer} (${p.account_id}).`,
-  `Amount received: ${p.amount} ${p.currency} on ${p.received_on}.`,
-  `Method: ${p.method || '(none)'}. Reference: ${p.reference || '(none)'}.`,
-  ...p.allocations.map(a => `Invoice ${a.invoice_ref} (${a.invoice_id}): allocate ${a.amount} ${p.currency}; recorded paid ${a.before_paid} → ${a.after_paid}; outstanding ${a.before_outstanding} → ${a.after_outstanding}.`),
-  'Apply every payment entry and invoice balance together after owner review. This records money already received.',
-].join('\n');
 
 /** The encrypted preview owns one immutable allocation group. Existing invoice
  * ledgers remain the financial source of truth, including all later corrections. */
@@ -87,7 +85,7 @@ export const createCustomerAccountPaymentService = (deps: {
   const entry = (row: Row,plan: Plan): CustomerAccountPaymentRecord => ({ ...plan.payment,applied_at: row.applied_at,
     ...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) });
   const preview = (row: Row,plan: Plan): CustomerAccountPaymentPreview => ({ payment: entry(row,plan),
-    review: { account_payment_id: row.account_payment_id,expected_plan_hash: row.plan_hash,summary: summary(plan.payment) } });
+    review: { account_payment_id: row.account_payment_id,expected_plan_hash: row.plan_hash,summary: asked(plan) } });
   const current = (plan: Plan,read: Awaited<ReturnType<CustomerAccountStatementService['capture']>>['read']) => {
     deps.codec.assertUnlocked();if (read().statement_hash !== plan.request.expected_statement_hash) return stale();
     return plan.writes.map(write => {
@@ -195,7 +193,8 @@ export const createCustomerAccountPaymentService = (deps: {
         const payment: CustomerAccountPaymentRecord = { account_payment_id,account_id: copy.account_id,customer: copy.customer,business_name: copy.business_name,
           currency: request.currency,amount,received_on: request.received_on,...(method ? { method } : {}),...(reference ? { reference } : {}),
           allocations: entries,prepared_at: at,prepared_by,applied_at: null };
-        if (summary(payment).length > 60_000) invalid('This payment preview is too large. Allocate fewer invoices in one payment.');
+        const question = accountPaymentQuestion(payment);
+        if (question.length > 60_000) invalid('This payment preview is too large. Allocate fewer invoices in one payment.');
         const writes: Plan['writes'] = bases.map(({ base },index) => {
           const a = entries[index]!;const credited = units(String(base.invoice.amount_credited ?? '0.0000'));
           const status = units(a.after_outstanding) === 0n ? credited > 0n ? 'credited' : 'settled' : 'open';
@@ -208,7 +207,7 @@ export const createCustomerAccountPaymentService = (deps: {
           return { signoff_id: a.signoff_id,snapshot_hash: base.history.snapshot_hash!,write_hash: base.write_hash,set,
             unset: status === 'settled' ? [] : ['settled_on','days_late','paid_on_time'] };
         });
-        const plan: Plan = { request,request_hash: hash(request),payment,writes };const plan_hash = hash(plan);const ciphertext = deps.codec.sealSync(plan);current(plan,capture.read);
+        const plan: Plan = { request,request_hash: hash(request),payment,writes,question };const plan_hash = hash(plan);const ciphertext = deps.codec.sealSync(plan);current(plan,capture.read);
         deps.db.prepare(`INSERT INTO customer_account_payments (account_payment_id,request_key,account_id,plan_hash,plan_ciphertext,created_at)
           VALUES (?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING`).run(account_payment_id,request_key,copy.account_id,plan_hash,ciphertext,at);
         const stored = deps.db.prepare('SELECT * FROM customer_account_payments WHERE request_key=?').get(request_key) as Row | undefined;
@@ -219,7 +218,7 @@ export const createCustomerAccountPaymentService = (deps: {
     },
     async apply(input: CustomerAccountPaymentApplyInput,meta?: StepMeta): Promise<CustomerAccountPaymentApplyResult> {
       const row = rowFor(uuid(input.account_payment_id));if (!row) return stale();const plan = await open(row);
-      if (input.expected_plan_hash !== row.plan_hash || input.summary !== summary(plan.payment)) return stale();
+      if (input.expected_plan_hash !== row.plan_hash || input.summary !== asked(plan)) return stale();
       const result = (already_applied: boolean) => ({ account_payment_id: row.account_payment_id,account_id: row.account_id,already_applied });
       if (assertRow(row).applied_at !== null) return result(true);
       const capture = await deps.accounts.capture({ account_id: row.account_id });
@@ -274,7 +273,7 @@ export const createCustomerAccountPaymentService = (deps: {
       const { row,plan,copy } = await loadReceipt(input.account_payment_id);if (digest(input.expected_receipt_hash) !== copy.statement_hash) return stale();
       if (typeof input.sender_mail_instance !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(input.sender_mail_instance)
         || typeof input.recipient_email !== 'string' || input.recipient_email.length > 254 || !/^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/.test(input.recipient_email)) invalid('Choose a mail account and one customer email address.');
-      const core = customerAccountPaymentReceiptLines(copy).join('\n');const reference = CUSTOMER_ACCOUNT_PAYMENT_REFERENCE_PREFIX+hash([copy.statement_hash,input.sender_mail_instance,input.recipient_email]);
+      const core = customerAccountPaymentReceiptLines(copy,deps.signoffs.ownerTimeZone()).join('\n');const reference = CUSTOMER_ACCOUNT_PAYMENT_REFERENCE_PREFIX+hash([copy.statement_hash,input.sender_mail_instance,input.recipient_email]);
       const content = parseMailDraftContent({ sender_mail_instance: input.sender_mail_instance,to: [input.recipient_email],
         subject: `Customer account payment receipt: ${copy.payment.customer}`.slice(0,200),body_format: 'text',body: core,reconciliation_id: reference });
       assertNoUncertain(row.account_payment_id);const existing = draftRow(reference);

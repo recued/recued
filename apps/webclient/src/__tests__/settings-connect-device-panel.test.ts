@@ -14,7 +14,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   CHECK_CONNECTION_LABEL,
   CHECK_CONNECTION_RUNNING_NOTE,
-  CHECK_CONNECTION_FINISHED_NOTE,
   CHECK_FROM_OUTSIDE_AGAIN_LABEL,
   CHECK_FROM_OUTSIDE_ERROR,
   CHECK_FROM_OUTSIDE_LABEL,
@@ -356,7 +355,7 @@ describe('D-272/D-273 — ONE check action, several answers', () => {
     expect(calls).toBe(0);
   });
 
-  it('sits below the cards, and the router step keeps its own mark', () => {
+  it('keeps the router state separate from the certificate step', () => {
     const m = mount({ runOutsideChecks: async () => {} });
     expect(m.routerDone()).toBe('unknown');
     // ⚠ Found by KEY, not by label — labels are copy, and copy changes.
@@ -393,14 +392,16 @@ describe('D-273 follow-on — the pairing step', () => {
     expect(pairingText(mount())).toContain('expires');
   });
 
-  it('⛔⛔ offers the ADDRESS as an alternative to the link — never a link carrying it', () => {
-    // The `?url=` pre-fill was cut on a critical finding: a link carrying the
-    // destination renders the official form, pre-fills an attacker's server and
-    // POSTs the 24-word master key there. The destination must be self-authored,
-    // which is exactly why step three has two options rather than one tidy link.
-    const text = pairingText(mount());
-    expect(text).toContain('open the address above and type the code in');
-    expect(text).not.toMatch(/\?url=/);
+  it('only offers the new device its own address, without a prefilled pairing URL', async () => {
+    const m = mount({ readCertifiedHostnames: async () => ['home.example.com'] });
+    expect(pairingText(m)).not.toContain('address above');
+    expect(pairingText(m)).toContain('Open the link');
+    await flush();
+    expect(pairingText(m)).toContain('open the address above and type the code in');
+    const pairing = byAttr(m.host, 'data-recued-connect-device-pairing')[0]!;
+    expect(byAttr(pairing, 'href').map(el => el.getAttribute('href')))
+      .toEqual(['https://home.example.com/webclient/']);
+    expect(pairingText(m)).not.toMatch(/\?url=/);
   });
 
   it('⚠ warns that the first device also sets up the recovery key', () => {
@@ -409,7 +410,7 @@ describe('D-273 follow-on — the pairing step', () => {
     expect(pairingText(mount())).toContain('recovery key');
   });
 
-  it('⛔ appears ONCE, after both cards — not per card', () => {
+  it('shows one set of instructions for the new device', () => {
     // The command is the same whichever address was used. Twice would be noise;
     // on one card it would imply it applies only to that route.
     const m = mount({ readCertifiedHostnames: async () => ['home.example.com'] });
@@ -709,7 +710,7 @@ describe('Connection check feedback and lifetime', () => {
     release!();
     await flush();
     expect(byAttr(m.host, CONNECT_DEVICE_CHECK_STATUS_ATTR)[0]!.textContent)
-      .toBe(CHECK_CONNECTION_FINISHED_NOTE);
+      .toContain('could not reach port 443');
     expect(m.button()!.getAttribute('aria-busy')).toBeNull();
     expect(m.routerDone()).toBe('false');
   });
@@ -742,7 +743,7 @@ describe('Connection check feedback and lifetime', () => {
     await flush();
     expect(calls).toBe(2);
     expect(byAttr(m.host, CONNECT_DEVICE_CHECK_STATUS_ATTR)[0]!.textContent)
-      .toBe(CHECK_CONNECTION_FINISHED_NOTE);
+      .toContain('No result for port 443');
   });
 
   it('retains the feedback when a late port read removes the check capability', async () => {
@@ -762,7 +763,7 @@ describe('Connection check feedback and lifetime', () => {
     await flush();
     expect(m.button()).toBeUndefined();
     const feedback = byAttr(m.host, CONNECT_DEVICE_CHECK_STATUS_ATTR)[0]!;
-    expect(feedback.textContent).toBe(CHECK_CONNECTION_FINISHED_NOTE);
+    expect(feedback.textContent).toContain('port changed during the check');
     expect(feedback.getAttribute('tabindex')).toBe('-1');
   });
 

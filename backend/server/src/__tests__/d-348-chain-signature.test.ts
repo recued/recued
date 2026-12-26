@@ -111,6 +111,12 @@ describe('D-348 — a pack action and a recipe\'s held step (Q3, Q7)', () => {
 
   it('slice 6b — a held loop of deletes is one call, however many items it covers; any other loop is not', () => {
     const loop = { foreach_progress: { source_length: 4, next_index: 1 } };
+    // 2026-12-25 — of a call too long to be kept whole the cover holds how each value begins, and no arguments.
+    const too_long = (cover: Checkpoint): Checkpoint => {
+      const { items } = cover.preflight_context!.foreach_cover as unknown as { items: Array<Record<string, unknown>> };
+      delete items[1]!.args_preview; items[1]!.args_brief = [{ path: ['id'], begins: 't_2', whole: 'mark' }];
+      return cover;
+    };
     // A held loop's step keeps no state: its calls are on its cover, as its approval lists them.
     const deletes = (calendar: string, items: ReadonlyArray<Record<string, unknown>>) => recipeStep({}, {
       ...loop,
@@ -127,6 +133,7 @@ describe('D-348 — a pack action and a recipe\'s held step (Q3, Q7)', () => {
       { slug: 'home', source_id: 'e_1' }, { slug: 'home', source_id: 'e_2', scope: 'series' },
     ]))).toBeUndefined();
     expect(chainCallSignatureOf(deletes('task-delete', []))).toBeUndefined();
+    expect(chainCallSignatureOf(too_long(deletes('task-delete', [{ id: 't_1' }, { id: 't_2' }])))).toBeUndefined();
     expect(chainCallSignatureOf(recipeStep({ to: ['ann@example.com'] }, loop))).toBeUndefined();
   });
 

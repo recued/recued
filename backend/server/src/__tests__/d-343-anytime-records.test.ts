@@ -23,7 +23,7 @@ import { createMetaFieldPrivacyResolver } from '../meta-field-privacy-resolver.j
 import { CANONICAL_PII_ENTITY_PRIVACY_TAGS } from '../canonical-pii-schemas.js';
 import { renderEntityPartsForEgress, type PiiEgressPlan } from '../chat-pii-egress.js';
 import { createRetainablePromptPartValidator } from '../chat-pii-source.js';
-import { namedIn, telling } from '../situations/record-links.js';
+import { namedIn, namesAnother, telling } from '../situations/record-links.js';
 import { markMessengerOwnerVerified } from '../messenger-owner-turn.js';
 
 const at = Date.parse('2026-11-07T12:00:00Z');
@@ -94,6 +94,40 @@ describe('2026-11-30 — the words a record of a day is linked by', () => {
     expect(namedIn('Moved the call onto Friday', pursuits)).toBeUndefined();
     expect(namedIn('Climbing', pursuits)?.name).toBe('Get back into climbing');
     expect(namedIn('An hour at the climbing wall', pursuits)?.name).toBe('Get back into climbing');
+  });
+});
+
+describe('2026-12-24 (D-343 §10.62) — the words of a record filed under another thing', () => {
+  /** Things due together, and what a person says of each when it is done. */
+  const LISTS: ReadonlyArray<Readonly<Record<string, readonly string[]>>> = [
+    { 'Pay City Water bill': ['Paid the water bill', 'Paid City Water', 'Paid the City Water bill'], 'Pay City Gas bill': ['Paid the gas bill', 'Paid City Gas'],
+      'Bill: Acme Power': ['Paid the power bill', 'Paid Acme Power'] },
+    { 'Service boiler · Boiler': ['Had the boiler serviced', 'Boiler service done'], 'Renew · Passport': ['Renewed my passport', 'Passport renewed'],
+      'Renew · Car insurance': ['Renewed the car insurance'], 'Service · Car': ['Had the car serviced'] },
+    { 'Haircut with Sam': ['Saw Sam for a haircut'], 'Dentist check-up': ['Dentist check-up done'], 'Massage': ['Had a massage'],
+      'Send Ana the contract': ['Sent Ana the contract'], 'Call Ana about the lease': ['Talked to Ana about the lease'] },
+  ];
+
+  it('name the one they are about, and nothing where they are filed right', () => {
+    for (const list of LISTS) {
+      const items = Object.keys(list).map((name) => ({ name }));
+      for (const [name, says] of Object.entries(list)) for (const words of says) for (const cited of items) {
+        const found = namesAnother(words, cited.name, items.filter((item) => item !== cited))?.name;
+        expect(found, `“${words}” under ${cited.name}`).toBe(cited.name === name ? undefined : name);
+      }
+    }
+  });
+
+  it('nothing where they say too little to tell, or two things as well as each other', () => {
+    const items = [{ name: 'Pay City Water bill' }, { name: 'Pay City Gas bill' }, { name: 'Book the dentist' }, { name: 'Call the bank about the lost card' }];
+    const under = (words: string, cited = 'Pay Acme Power bill') => namesAnother(words, cited, items)?.name;
+    for (const words of ['Paid it', 'Paid the bill', 'Paid the City bills', 'Paid water and gas', 'Rang the bank about it', 'Had dinner with Ana', '',
+      // One word of a name is not the name.
+      'Returned the library books', 'Dentist sorted']) expect(under(words), words).toBeUndefined();
+    // They say something of the one cited that the other's name does not.
+    expect(under('Paid the Acme bill, and City Water')).toBeUndefined();
+    expect(namesAnother('Paid the City bill', 'Pay City Water bill', [{ name: 'Pay City Gas bill' }])).toBeUndefined();
+    expect(under('Rang the bank about the card')).toBe('Call the bank about the lost card');
   });
 });
 

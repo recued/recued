@@ -47,6 +47,8 @@ import {
 import type { ContactMergeRpcDeps } from '../contact-merge-handler.js';
 import type { EngagementHealthDeps } from '../engagement-health-handler.js';
 import type { HousekeepingRpcDeps } from '../housekeeping-handler.js';
+import { checkAgreementKeyGrant } from '../key-agreement.js';
+import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import type { NotificationRpcDeps } from '../notifications-handler.js';
 import type { PackInstallRpcDeps } from '../pack-install-handler.js';
@@ -60,6 +62,7 @@ import type { CollectionRegistry } from '../collections/registry.js';
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { forgetUnusedRetirements } from '../retired-settings.js';
 import { buildPackOpResolution } from '../pack-inventory.js';
+import { serverPackOperations } from '../pack-operation-source.js';
 import { handleExecute } from '../execute-handler.js';
 import { replayBranch } from '../workflow-replay.js';
 import { createWorkflowViews } from '../workflow-views.js';
@@ -117,6 +120,7 @@ export interface ComposeRpcContextOptions {
     | 'webhookConsumerStoreRef'
     | 'webhookIngressStoreRef'
     | 'chatInboundTokenStoreRef'
+    | 'chatDeps'
   >;
   /** D-163 Slice C — execution-context handle for the
    *  `@recued/notification` block. The block instance lives in
@@ -397,7 +401,14 @@ export const composeRpcContext = (
     // ceiling the owner picked to each recipe's seeded row. Absent (dbless) ⇒
     // the mutation hook's `chat_exposed` seed stands.
     ...(app.contractStoreRef
-      ? { grantEntryStore: createContractGrantEntryStore(app.contractStoreRef) }
+      ? {
+          grantEntryStore: createContractGrantEntryStore(app.contractStoreRef),
+          // The check `contract.grant.write` makes, for the recipes a shared pack turns on for apps.
+          checkKeyGrant: (contract_id: string, entry_key: string) => checkAgreementKeyGrant({
+            definitions: createContractDefinitionStore(app.contractStoreRef!),
+            preflight: app.chatDeps?.preflightExternalToolGrant,
+          }, contract_id, entry_key),
+        }
       : {}),
   });
 
@@ -429,6 +440,8 @@ export const composeRpcContext = (
               (slug: string) => execution.executeDeps.executorConfig.manifests.get(slug) ?? null,
             ).keys(),
           ),
+          // D-247 D15.1 — what an installed pack's recipes call, so its update starts at the level they are at.
+          getManifest: (slug: string) => execution.executeDeps.executorConfig.manifests.get(slug) ?? undefined,
         }
       : {}),
   });
@@ -486,6 +499,7 @@ export const composeRpcContext = (
     : undefined;
   const observabilityBundle = composeObservabilityRpcDeps({
     recipeStore: storage.recipeStore,
+    packOperations: serverPackOperations(options.execution.executeDeps),
     retryDishStore: options.execution.executeDeps.dishStore,
     approvalStore: storage.approvalStore,
     eventBus: storage.eventBus,

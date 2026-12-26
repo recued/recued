@@ -70,8 +70,25 @@ describe('D-222 typed output-filter state', () => {
     d.values.query = '';
     d.values.number_value = 'not-a-number';
     const issues = validateOutputFilterDraft(d, initialOutputFilterState(d));
-    expect(issues).toEqual([{ key: 'query', message: 'Required' }]);
+    expect(issues).toEqual([{ key: 'query', label: 'Query', message: 'Required' }]);
     expect(issues.some((issue) => issue.key === 'number_value')).toBe(false);
+  });
+
+  it('a number box left empty: a needed one is asked for, an optional one searches with its default', () => {
+    const d: ResolvedFilterDescriptor = {
+      ...descriptor(), fields: ['rows', 'percent'], hidden: [],
+      definitions: {
+        rows: { label: 'Rows to show', type: 'number', default: 25 },
+        percent: { label: 'Smallest change', type: 'number', optional: true, default: 5 },
+      },
+      values: { rows: 25, percent: 10 },
+    };
+    const emptied = ['rows', 'percent'].reduce(
+      (state, key) => setOutputFilterDraftValue(d, state, key, null), initialOutputFilterState(d));
+    expect(validateOutputFilterDraft(d, emptied))
+      .toEqual([{ key: 'rows', label: 'Rows to show', message: 'Type a number' }]);
+    expect(outputFilterSearchConfig(d, setOutputFilterDraftValue(d, emptied, 'rows', 50)))
+      .toEqual({ rows: 50, percent: 5 });
   });
 
   it('search resets cursor and paging retains last executed fields', () => {

@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { LocalChangeSetInspection, LocalChangeSetReview, RecordsExecutionBinding, ResourceReview } from '@recued/contracts';
-import { LOCAL_CHANGE_SET_LIMITS } from '@recued/contracts';
+import { RpcError, LOCAL_CHANGE_SET_LIMITS, matchesLocalChangeHistory, type LocalChangeSetList } from '@recued/contracts';
 import type { PreapprovalOrigin } from '../preapproval-model.js';
 import type { LocalUpdateCall } from '../local-update-operation.js';
 import type { LocalUpdateInverse } from '../local-update-undo-context.js';
@@ -31,6 +31,9 @@ export interface LocalChangeRow {
   decision: 'approve' | 'deny' | null; decision_credential_id: string | null; worker_id: string | null;
   created_at: number; decided_at: number | null;
 }
+type InspectionRow = Pick<LocalChangeRow, 'change_set_id' | 'source_proposal_id' | 'undo_of' | 'source_run_id' |
+  'epoch' | 'expires_at' | 'review_hash' | 'proof_json' | 'status' | 'created_at' | 'decided_at'>;
+
 export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpdateUndoStore, now: () => number) => {
   db.exec(`CREATE TABLE IF NOT EXISTS local_change_sets (
     change_set_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, request_hash TEXT NOT NULL,
@@ -39,6 +42,7 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
     encrypted TEXT NOT NULL, proof_json TEXT NOT NULL, status TEXT NOT NULL, decision TEXT,
     decision_credential_id TEXT, worker_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER,
     UNIQUE(owner_id,credential_id,request_id));
+    CREATE INDEX IF NOT EXISTS local_change_set_history ON local_change_sets(owner_id, created_at DESC, change_set_id DESC);
     CREATE INDEX IF NOT EXISTS local_change_set_source ON local_change_sets(source_proposal_id);
     CREATE TABLE IF NOT EXISTS local_change_set_members (
       change_set_id TEXT NOT NULL,member_id TEXT NOT NULL,receipt_id TEXT NOT NULL UNIQUE,
@@ -66,7 +70,7 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
     db.prepare("UPDATE local_change_sets SET encrypted='' WHERE encrypted<>'' AND (retained_until<=? OR epoch<>?)")
       .run(now(), undo.clock.snapshot().epoch);
   };
-  const receipts = (value: LocalChangeRow): Array<{ member_id: string; receipt: LocalMutationReceipt }> | null => {
+  const receipts = (value: InspectionRow): Array<{ member_id: string; receipt: LocalMutationReceipt }> | null => {
     try {
       const expected = JSON.parse(value.proof_json) as LocalChangeProof[];
       const links = db.prepare('SELECT member_id,receipt_id FROM local_change_set_members WHERE change_set_id=?')
@@ -105,7 +109,7 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
       return result;
     } catch { return null; }
   };
-  const inspect = (value: LocalChangeRow): LocalChangeSetInspection => {
+  const inspect = (value: InspectionRow): LocalChangeSetInspection => {
     const proof = value.status === 'completed' ? receipts(value) : null;
     const undoId = db.prepare('SELECT undo_set_id FROM local_change_set_undos WHERE original_set_id=?').pluck().get(value.change_set_id) as string | undefined;
     let available = value.status === 'completed' && proof !== null && !value.undo_of && !value.source_run_id && !undoId;
@@ -126,5 +130,35 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
         kind: item.receipt.kind, committed_at: item.receipt.committed_at } })) ?? [],
       undo_available: available, undo_change_set_id: undoId ?? null };
   };
-  return { row, runUndo, prune, receipts, inspect };
+  const list = (ownerId: string, { cursor, history }: LocalChangeSetList) => {
+    const fields = 'change_set_id,source_proposal_id,undo_of,source_run_id,epoch,expires_at,review_hash,proof_json,status,created_at,decided_at';
+    const limit = 50;
+    if (!history) {
+      const rows = db.prepare(`SELECT ${fields} FROM local_change_sets WHERE owner_id=? AND change_set_id>?
+        ORDER BY change_set_id LIMIT ?`).all(ownerId, cursor, limit + 1) as InspectionRow[];
+      return { items: rows.slice(0, limit).map(inspect), next_cursor: rows.length > limit ? rows[limit - 1]!.change_set_id : null };
+    }
+    // The anchor need not still match the filter after a decision. Never look it up across owners.
+    const anchor = cursor ? db.prepare('SELECT created_at FROM local_change_sets WHERE owner_id=? AND change_set_id=?')
+      .pluck().get(ownerId, cursor) : undefined;
+    if (cursor && typeof anchor !== 'number') {
+      throw new RpcError('bad_request', 'This history page is no longer available. Refresh to see the latest changes.', 400);
+    }
+    const candidates = history === 'needs_review' ? " AND status='pending'"
+      : history === 'needs_checking' ? " AND status IN ('unknown','dispatching','completed')"
+        : history === 'can_undo' ? " AND status='completed' AND undo_of IS NULL AND source_run_id IS NULL" : '';
+    const query = db.prepare(`SELECT ${fields} FROM local_change_sets WHERE owner_id=?${candidates}
+      ${cursor ? 'AND (created_at,change_set_id)<(?,?)' : ''}
+      ORDER BY created_at DESC, change_set_id DESC`);
+    const items: LocalChangeSetInspection[] = [];
+    // Stream candidates. Expiry, missing proofs and undo retention can change the effective status.
+    for (const value of query.iterate(...(cursor ? [ownerId, anchor, cursor] : [ownerId]))) {
+      const item = inspect(value as InspectionRow);
+      if (!matchesLocalChangeHistory(item, history)) continue;
+      if (items.length === limit) return { items, next_cursor: items[limit - 1]!.change_set_id };
+      items.push(item);
+    }
+    return { items, next_cursor: null };
+  };
+  return { row, runUndo, prune, receipts, inspect, list };
 };

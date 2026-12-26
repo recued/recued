@@ -375,6 +375,11 @@ describe('D-214 admission quality — what does the compiler consider worth reme
     // is the DISPATCHER — it reports that a recipe ran without reporting which
     // one. Scope is that route only: 98 live invocations against 1359 by slug
     // (~7%), since a slug step already names its own recipe.
+    //
+    // ⚠ 2026-12-25 — the gate took on August's two repeat rules WITHOUT a bump.
+    // They only ADMIT more, so no stored case is one the new rule refuses, and
+    // a turn refused for a repeat was never asked about: it holds no answer a
+    // re-derive could bring back.
     expect(EXECUTION_CASE_COMPILER_VERSION).toBe(22);
   });
 

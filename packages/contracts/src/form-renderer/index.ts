@@ -23,7 +23,9 @@ export type {
 export { FORM_FIELD_TYPES, isFormFieldType } from './types.js';
 
 export {
+  canonicalFieldWords,
   fieldTypesInRegistry,
+  formForEdit,
   formFromCanonicalSchema,
   formFromCanonicalSchemaWithExtension,
   humanizeName,

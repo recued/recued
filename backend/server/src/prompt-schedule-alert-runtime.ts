@@ -1,31 +1,61 @@
-import type { PromptSchedule } from '@recued/contracts';
+import { isPromptModelIssue, promptModelRecoveryLink, type PromptSchedule } from '@recued/contracts';
 import type { NotificationBlock, NotificationMessage } from '@recued/notification';
 import type { AuditLogStore } from '@recued/storage';
 import type Database from 'better-sqlite3';
 import type { EventBus } from './events/bus.js';
 import type { PromptSchedules } from './prompt-schedules.js';
 import { PUSH_GRACE_MS, settleWithin, STOP_GRACE_MS } from './lifecycle/settle-within.js';
+import { promptScheduleTellsRun } from './prompt-schedule-done.js';
+import type { PromptScheduleFailedAction } from './prompt-schedule-failed-action.js';
+import { promptLookupFailed } from './prompt-schedule-outcome.js';
 import { createPromptScheduleHealthStore, currentPromptQueueIssue, promptScheduleHealthStamp,
   promptScheduleNoticeId, type PromptScheduleFailureNotice, type PromptScheduleHealthSnapshot } from './prompt-schedule-health.js';
 
 type FailureKind = PromptScheduleFailureNotice['episode_kind'];
-const failed = (schedule: PromptSchedule): boolean => {
+/** A run to tell its owner of. One whose lookup failed, though it gave its answer, is told by that answer where the answer is
+ *  sent, and by this notice, as before, where it is not. */
+const failed = (db: Database.Database, schedule: PromptSchedule): boolean => {
   const outcome = schedule.last_outcome;
   return outcome?.status === 'failed' || outcome?.status === 'interrupted'
-    || outcome?.status === 'needs_attention' && outcome.reason === 'tool_failed';
+    || outcome?.status === 'needs_attention' && outcome.reason === 'tool_failed'
+    || promptLookupFailed(outcome) && !(schedule.last_turn_id && promptScheduleTellsRun(db, schedule.schedule_id, schedule.last_turn_id));
+};
+/** 2026-12-25 — what failed, in the message that is sent: the action by its name, and the error's own words
+ *  (`prompt-schedule-failed-action.ts`). It said only that the request "reported a failure or an interrupted run". */
+const failedActionText = (subject: string, action: PromptScheduleFailedAction | undefined): string => {
+  const check = 'Open its conversation and check what was done before you ask for it again.';
+  if (action === undefined || (action.title === undefined && action.why === undefined && action.unknown !== true)) {
+    return `${subject} did not finish. ${check}`;
+  }
+  const what = action.title === undefined ? 'one of its actions' : `“${action.title}”`;
+  return action.unknown === true
+    ? `${subject} started ${what}, and Recued can't tell whether it finished. ${check}`
+    : `${subject} tried ${what}, and it ended with an error${action.why === undefined ? '.' : `: ${action.why}`} ${check}`;
 };
 export const promptScheduleFailureMessage = (
-  notice: PromptScheduleFailureNotice, title?: string, publicBaseUrl?: string | null,
+  notice: PromptScheduleFailureNotice, title?: string, publicBaseUrl?: string | null, action?: PromptScheduleFailedAction,
 ): { message: NotificationMessage; hash: string } => {
   const label = title?.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160);
   const subject = label ? `“${label}”` : 'A scheduled prompt';
+  if (notice.episode_kind === 'run' && isPromptModelIssue(notice.model_issue)) {
+    const hash = promptModelRecoveryLink(notice.model_issue);
+    const reason = {
+      account_limit: 'The AI account reached its usage limit. Review the account in Connections.',
+      reconnect: 'The AI account needs sign-in. Open Connections to renew access.',
+      daily_limit: 'The model reached its daily token limit. It resets at midnight UTC. Review the limit in AI / Models.',
+      mixed: 'The selected models need sign-in or have reached usage limits. Review them in AI / Models.',
+    }[notice.model_issue];
+    return { hash, message: { title: 'Scheduled prompt needs AI access',
+      text: `${subject} could not finish. ${reason} Check completed actions before retrying.`,
+      ...(publicBaseUrl ? { link_url: `${publicBaseUrl.replace(/\/+$/, '')}/${hash}` } : {}) } };
+  }
   const hash = `#chat/session/${encodeURIComponent(notice.session_id)}`
     + (notice.episode_kind === 'run' && notice.plan_id ? `/plan/${encodeURIComponent(notice.plan_id)}`
       : notice.episode_kind === 'run' && notice.message_id ? `/answer/${encodeURIComponent(notice.message_id)}` : '');
   return { hash, message: { title: 'Scheduled prompt needs attention',
     text: notice.episode_kind === 'admission'
       ? `Recued could not confirm that ${label ? `“${label}”` : 'a scheduled prompt'} was queued. Open its conversation to review the schedule. Recued will check again while it is active.`
-      : `${subject} reported a failure or an interrupted run. Open its conversation and check what completed before trying an action again.`,
+      : failedActionText(subject, action),
     ...(publicBaseUrl ? { link_url: `${publicBaseUrl.replace(/\/+$/, '')}/${hash}` } : {}) } };
 };
 
@@ -33,7 +63,7 @@ export const promptScheduleFailureMessage = (
  * claiming one best-effort push per failure episode. Recovery is silent. */
 export const createPromptScheduleAlertRuntime = (deps: {
   db: Database.Database;
-  schedules: Pick<PromptSchedules, 'get' | 'isFailureCurrent'>;
+  schedules: Pick<PromptSchedules, 'get' | 'isFailureCurrent' | 'failedAction'>;
   auditLog: Pick<AuditLogStore, 'logActivity'>;
   notifier: Pick<NotificationBlock, 'notify'>;
   events?: Pick<EventBus, 'subscribe' | 'unsubscribe'>;
@@ -57,7 +87,7 @@ export const createPromptScheduleAlertRuntime = (deps: {
       versions.set(event.session_id, (versions.get(event.session_id) ?? 0) + 1);
     }
   });
-  type Observation = { row: PromptScheduleHealthSnapshot; schedule?: PromptSchedule; kind?: FailureKind; recovered: boolean; failureKey?: string };
+  type Observation = { row: PromptScheduleHealthSnapshot; title?: string; kind?: FailureKind; recovered: boolean; failureKey?: string };
   const read = async (id: string): Promise<Observation | undefined> => {
     if (!available()) return;
     const row = state.get(id); if (!row) return;
@@ -75,17 +105,20 @@ export const createPromptScheduleAlertRuntime = (deps: {
       if (!queueIssue && !state.unresolvedSignal(id, row.turn_id, false)
         && !['failed', 'interrupted'].includes(row.status ?? '')) throw error;
     }
-    let olderFailure = state.unresolvedSignal(id, row.turn_id, schedule?.last_outcome?.status === 'finished');
+    const runFailed = schedule ? failed(deps.db, schedule) : ['failed', 'interrupted'].includes(row.status ?? '');
+    const finished = !runFailed && schedule?.last_outcome?.status === 'finished';
+    let olderFailure = state.unresolvedSignal(id, row.turn_id, finished);
     if (olderFailure && !await deps.schedules.isFailureCurrent(olderFailure)) olderFailure = undefined;
+    // A run still at work is not read for its outcome above, but a notice of what failed in it says which request it is.
+    const title = schedule?.title ?? (olderFailure ? await deps.schedules.get(id).then(saved => saved.title, () => undefined) : undefined);
     if (!available()) return;
     const current = state.get(id);
     if (!current || promptScheduleHealthStamp(current) !== promptScheduleHealthStamp(row)
       || (versions.get(row.session_id) ?? 0) !== version) return;
-    const runFailed = olderFailure || (schedule ? failed(schedule) : ['failed', 'interrupted'].includes(row.status ?? ''));
-    return { row, ...(schedule ? { schedule } : {}),
-      ...(queueIssue ? { kind: 'admission' as const } : runFailed ? { kind: 'run' as const } : {}),
+    return { row, ...(title === undefined ? {} : { title }),
+      ...(queueIssue ? { kind: 'admission' as const } : olderFailure || runFailed ? { kind: 'run' as const } : {}),
       ...(olderFailure ? { failureKey: olderFailure.failure_key } : {}),
-      recovered: !olderFailure && schedule?.last_outcome?.status === 'finished' };
+      recovered: !olderFailure && finished };
   };
   const observe = (value: Observation): void => {
     if (!currentPromptQueueIssue(value.row)) state.resolve(value.row.schedule_id, 'admission');
@@ -139,7 +172,12 @@ export const createPromptScheduleAlertRuntime = (deps: {
           if (!value || !available()) continue;
           observe(value);
           if (!value.kind || value.kind !== notice.episode_kind) continue;
-          const { message, hash } = promptScheduleFailureMessage(notice, value.schedule?.title, deps.getPublicBaseUrl?.());
+          // A failure that cannot be read is told as before, with no name and no reason.
+          const action = notice.episode_kind === 'run' ? await deps.schedules.failedAction(notice).catch(() => undefined) : undefined;
+          // ⛔ The history keeps the action's name and never the error's words: its lines are not sealed, and those can
+          //   carry what the conversation is about.
+          const { why: _sentOnly, ...named } = action ?? {};
+          const { message, hash } = promptScheduleFailureMessage(notice, value.title, deps.getPublicBaseUrl?.(), named);
           const activity_id = promptScheduleNoticeId(notice);
           if (!notice.history_recorded) {
             await deps.auditLog.logActivity({ activity_id, timestamp: notice.notice_at,
@@ -152,7 +190,7 @@ export const createPromptScheduleAlertRuntime = (deps: {
           const fresh = await read(notice.schedule_id); if (!fresh || !available()) continue;
           observe(fresh);
           if (!fresh.kind || fresh.kind !== notice.episode_kind || deps.isQuiet(now()) || !state.claim(notice, now())) continue;
-          const currentMessage = promptScheduleFailureMessage(notice, fresh.schedule?.title, deps.getPublicBaseUrl?.());
+          const currentMessage = promptScheduleFailureMessage(notice, fresh.title, deps.getPublicBaseUrl?.(), action);
           delivered += 1;
           const push = (async () => deps.notifier.notify(currentMessage.message, undefined,
             { persisted_activity_id: activity_id, ui_link_url: currentMessage.hash }))();

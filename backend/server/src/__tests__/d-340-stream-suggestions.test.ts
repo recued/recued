@@ -58,7 +58,7 @@ const ANSWER = 'Leave at 06:40 for the run: the park gates open at 06:45.\nBring
 // asks for pursuits (`include_pursuits`), as the suggestions' read and the stream's look at it do.
 const PURSUIT: SituationFact = { ref: { collection: 'asset', id: 'tennis' }, title: 'Play tennis', kind: 'pursuit', basis: 'declared', people: [],
   subjects: [], related: [], evidence: [{ collection: 'asset', id: 'tennis' }], updated_at: MORNING - 86_400_000, consequence: 'routine',
-  suggest_step: { how_often: 'weekly', days_since: 9 } };
+  suggest_step: { how_often: 'weekly', last_done: 'Sat 2026-10-10' } };
 const BASE = 'https://owner.example.test/';
 const signature = { server_kind: 'recued' as const, version: 'fixture', instance_id: 'd340-s4' };
 const paired = { instance_id: 'wc_1', client_kind: 'webclient', user_id: 'owner', client_token_id: 'paired' } as unknown as WsClient;
@@ -85,8 +85,19 @@ const fixture = (options: { base?: string | null; quietEnd?: (minute: number) =>
   // conversation's answer, after `holding` lets it go.
   const chat = createChatStore(db); const plans = createSqliteChatPlanStore(db);
   const answers = new Map<string, string>(); const failing = new Set<string>(); let holding: Promise<void> | undefined;
+  /** 2026-12-19 — runs that had a lookup refused before they answered (or, with no answer, wrote none). */
+  const refused = new Set<string>(); const silent = new Set<string>();
   const runTurn = async (input: { queue_turn_id?: string; session_id: string }): Promise<{ turn_id: string }> => {
     if (holding) await holding;
+    if (refused.has(input.session_id)) {
+      const call = { id: `call:${input.queue_turn_id}`, session_id: input.session_id, turn_id: input.queue_turn_id!, role: 'tool' as const,
+        content: 'Tool call', target_server: 'self', ts: clock, picker_at_send: { display_name: 'Self', signature },
+        model_used: { provider: 'fixture', model_id: 'fixture' } };
+      await chat.toolCalls!.start({ ...call, tool_name: 'situation.query' });
+      await chat.appendMessage({ ...call, id: `refused:${input.queue_turn_id}`, content: 'situation.query: `close: true` goes with one day.',
+        tool_call_settlements: [{ message_id: call.id, state: 'failed' }] });
+      if (silent.has(input.session_id)) return { turn_id: input.queue_turn_id! };
+    }
     await chat.appendMessage({ id: `answer:${input.queue_turn_id}`, session_id: input.session_id, role: 'assistant',
       content: answers.get(input.session_id) ?? ANSWER, turn_id: input.queue_turn_id!, target_server: 'self', ts: clock,
       picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'fixture', model_id: 'fixture' } });
@@ -134,7 +145,7 @@ const fixture = (options: { base?: string | null; quietEnd?: (minute: number) =>
     await change({ action: 'stream.update', stream: kind, settings: { enabled: true, time, day, weekday: 1, agenda: true, suggestions: true } });
   };
   scheduled.takeOverStreams();
-  return { db, work, scheduled, yours, schedules, change, sent, notify, done, suggestions, settled, clockRun, stream, answers, failing,
+  return { db, work, scheduled, yours, schedules, change, sent, notify, done, suggestions, settled, clockRun, stream, answers, failing, refused, silent,
     /** 2026-12-12 (D-342 §64) — the reads that asked for pursuits: the gates' look for a step, as no other read here does. */
     pursuitReads: () => assetRead.mock.calls.filter(([query]) => query.include_pursuits === true).length,
     setClock: (value: number) => { clock = value; },
@@ -292,6 +303,19 @@ describe('D-340 ruling 13 — one message, with them inside (§3.2, §3.3)', () 
     expect((await f.yours.overview()).suggestions!.text).toBe(`${'x'.repeat(DONE_TEXT_MAX_CHARS)}…`);
   });
 
+  // 2026-12-24 — the message and Today's card are plain text: a mark only the app's chat opens was shown as written.
+  it('says them without the marks of their sources, in the message and on Today, before the cut', async () => {
+    const f = fixture();
+    await f.stream('07:30');
+    const schedule = await f.suggestions();
+    const mark = '[source](#source/src_a8ea0e9d315bc99a03898b64)';
+    f.answers.set(schedule.session_id, `- Book the boiler service ${mark}\n- Answer Kiln & Co ([order 4417](#data/mail/record/personal/3f2a))`);
+    await f.clockRun(at('07:30')); await f.scheduled.tick();
+    const said = '- Book the boiler service\n- Answer Kiln & Co (order 4417)';
+    expect(f.sent[0]!.text).toContain(`Suggestions\n${said}\nTalk it over`);
+    expect((await f.yours.overview()).suggestions!.text).toBe(said);
+  });
+
   it('a weekly stream carries its own, and the daily one its own', async () => {
     const f = fixture();
     await f.stream('07:30'); await f.stream('07:30', 'weekly');
@@ -358,6 +382,40 @@ describe('D-340 ruling 13 — the message waits for them, or says why they are m
     expect(f.notify).not.toHaveBeenCalled();
     expect((await f.yours.overview()).suggestions).toEqual({ text: ANSWER, session_id: schedule.session_id, day: '2026-10-19' });
   });
+
+  // 2026-12-16 (the pursuits demo's fifth year, check-in 44: "Your day" went with "they did not start" while the morning's
+  //   suggestions ran) — a clock waking to a missed day lets that day through its gate; the morning's own time can pass while
+  //   the gate reads. The clock then has to be moved on from the day it let through, not from the time the gate finished,
+  //   or the morning's own run is stepped over and the message waits for one that never comes. A server woken a minute
+  //   before its stream does this; the drive's jump from 06:50 to 07:30 did it in the fifth year.
+  for (const missed of ['let through', 'skipped'] as const) {
+    it(`runs the morning's own suggestions after a missed day's are ${missed} while the clock passes their time`, async () => {
+      const f = fixture(missed === 'let through' ? { stepDue: true } : {});
+      f.setClock(at('06:00', '2026-10-18')); await f.stream('07:30');
+      const schedule = await f.suggestions();
+      // The 18th goes by unseen; the server wakes on the 19th at 06:50, and 07:30 passes while the gate reads the 18th.
+      f.setClock(at('06:50'));
+      f.schedules.setRunGate('agenda', async (s, due_at) => {
+        const verdict = await f.scheduled.agendaRunGate(s, due_at);
+        if (due_at < at('07:30')) f.setClock(at('07:30') + 5_000);
+        return verdict;
+      });
+      await f.schedules.tick();
+      if (missed === 'let through') await f.settled(schedule.session_id);
+      await f.scheduled.tick();
+      expect(f.sent).toHaveLength(0);
+      // The morning's own run comes due next: it is not stepped over.
+      expect((await f.suggestions()).next_run_at).toBe(at('07:30'));
+      await f.clockRun(at('07:31')); await f.scheduled.tick();
+      expect(f.sent).toHaveLength(1);
+      expect(f.sent[0]!.text).toContain(`Suggestions\n${ANSWER}`);
+      expect(f.sent[0]!.text).not.toContain(SUGGESTIONS_MISSING.not_started);
+      const due = (f.db.prepare('SELECT due_at, turn_id FROM chat_prompt_occurrences WHERE schedule_id=? ORDER BY due_at')
+        .all(schedule.schedule_id) as Array<{ due_at: number; turn_id: string | null }>);
+      expect(due.map(row => row.due_at)).toEqual(missed === 'let through' ? [at('07:30', '2026-10-18'), at('07:30')] : [at('07:30')]);
+      expect(due.every(row => row.turn_id !== null)).toBe(true);
+    });
+  }
 
   it('waits for a run waiting out a short pause of its AI source, counting the stall from when it calls again', async () => {
     // The owner, 2026-11-30: "add the wait to the morning suggestions too". The run waits out a pause of up
@@ -464,6 +522,33 @@ describe('D-340 ruling 13 — the message waits for them, or says why they are m
     expect((await f.yours.overview()).suggestions).toBeUndefined();
   });
 
+  it('2026-12-19 — goes with them inside when a lookup was refused and the run answered all the same, never "waiting on your approval"', async () => {
+    const f = fixture();
+    await f.stream('07:30');
+    const schedule = await f.suggestions();
+    f.refused.add(schedule.session_id);
+    await f.clockRun(at('07:30'));
+    expect((await f.schedules.get(schedule.schedule_id)).last_outcome).toMatchObject({ status: 'needs_attention', reason: 'tool_failed' });
+    await f.scheduled.tick();
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]!.text).toContain(`Suggestions\n${ANSWER}\n`);
+    expect(f.sent[0]!.text).not.toContain(SUGGESTIONS_MISSING.approval);
+    expect((await f.yours.overview()).suggestions?.text).toBe(ANSWER);
+    await f.done.tick(); await f.done.tick();
+    expect(f.notify).not.toHaveBeenCalled();
+  });
+
+  it('2026-12-19 — reads that run as finished when it left no answer, not as waiting on an approval', async () => {
+    const f = fixture();
+    await f.stream('07:30');
+    const schedule = await f.suggestions();
+    f.refused.add(schedule.session_id); f.silent.add(schedule.session_id);
+    await f.clockRun(at('07:30')); await f.scheduled.tick();
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]!.text).toContain(`Suggestions\n${SUGGESTIONS_MISSING.unfinished}\n`);
+    expect(f.sent[0]!.text).not.toContain(SUGGESTIONS_MISSING.approval);
+  });
+
   it('goes at once with a run that ran out of its lookups: says so, no notice, not on Today', async () => {
     const f = fixture();
     await f.stream('07:30');
@@ -568,8 +653,9 @@ describe('2026-12-01 — a step the suggestions were offered stands only if the 
     const reviews = createPursuitMilestoneReviews(f.db);
     const piano = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, name: 'Learn piano',
       class_id: PURSUIT_CLASS_ID } as never, MORNING - 86_400_000);
-    // The run's read offers the piano a milestone review, as the suggestions' read takes it (`sources.ts`).
-    expect(reviews.take([{ id: piano.id, signature: 'a', since: MORNING - 400 * 86_400_000 }], at('07:30'))).toBe(piano.id);
+    // The run's read offers the piano a milestone review, as the suggestions' read takes it (`sources.ts`); with sessions in
+    //   three weeks, as a first idea waits for (2026-12-16, D-342 §84 slice 3).
+    expect(reviews.take([{ id: piano.id, signature: 'a', since: MORNING - 400 * 86_400_000, session_weeks: 3 }], at('07:30'))).toBe(piano.id);
     f.answers.set((await f.suggestions()).session_id, '- Look into a Grade 2 piano exam at 16:30: you are free from 16:00\n- Pack your gym bag');
     await f.clockRun(at('07:30')); await f.scheduled.tick();
     expect(f.sent[0]!.text).toContain('- Look into a Grade 2 piano exam at 16:30');
@@ -687,5 +773,58 @@ describe('2026-12-12 (D-342 §64) — a day with nothing on, while a pursuit\'s 
     f.setClock(at('09:00', '2026-10-21')); await f.scheduled.tick();
     expect(f.sent.filter(message => message.title?.startsWith('Your day'))).toEqual([]);
     expect(f.pursuitReads()).toBe(looks);
+  });
+});
+
+// 2026-12-25 (D-342 §106; the owner's yes to fixing "It has suggested steps for 21:00 and 21:15, although the evening message
+//   comes at 21:00").
+describe('2026-12-25 — a step is done before the evening check-in asks about it (D-342 §106)', () => {
+  const words = (at: string) => 'A lesson someone teaches me is not such a session. '
+    + `At ${at} my evening check-in asks how the day went. Give a step its usual time, or, where it has none, one in a free stretch that `
+    + 'leaves it done by then, if there is one, and say nothing of the check-in. Give each its own time: two in one gap only if both fit in it';
+  const agenda = { enabled: true, time: '07:30', day: 'today', frequency: 'daily', weekday: 1, suggestions: true } as const;
+
+  it('the request of each stream says when Close the day comes, while it is on, and follows its time', async () => {
+    const f = fixture();
+    await f.stream('07:30'); await f.stream('08:00', 'weekly');
+    const before = (await f.suggestions()).prompt;
+    expect(before).not.toContain('evening check-in');
+    await f.change({ action: 'close_day.update', settings: { enabled: true, time: '21:00' } });
+    await f.scheduled.tick();
+    for (const kind of ['daily', 'weekly'] as const) {
+      expect((await f.suggestions(kind)).prompt).toContain(words('21:00'));
+      expect(f.scheduled.streamStatus(kind).suggestions_prompt).toBe((await f.suggestions(kind)).prompt);
+    }
+    await f.change({ action: 'close_day.update', settings: { time: '20:30' } });
+    await f.scheduled.tick();
+    expect((await f.suggestions()).prompt).toContain(words('20:30'));
+    await f.change({ action: 'close_day.update', settings: { enabled: false } });
+    await f.scheduled.tick();
+    expect((await f.suggestions()).prompt).toBe(before);
+  });
+
+  it('names when it goes, not when it is set, and not one that quiet hours carry to the next morning', async () => {
+    // Quiet from 20:00 to 21:30: the check-in set for 21:00 goes at 21:30.
+    const held = fixture({ quietEnd: minute => minute >= 20 * 60 && minute < 21.5 * 60 ? 21.5 * 60 : null });
+    await held.stream('07:30'); await held.change({ action: 'close_day.update', settings: { enabled: true, time: '21:00' } });
+    await held.scheduled.tick();
+    expect((await held.suggestions()).prompt).toContain(words('21:30'));
+    // Quiet from 20:00 to 07:00: it goes at 07:00, no evening's; the week's message is not after it either.
+    const carried = fixture({ quietEnd: minute => minute >= 20 * 60 || minute < 7 * 60 ? 7 * 60 : null });
+    await carried.stream('07:30'); await carried.stream('08:00', 'weekly');
+    await carried.change({ action: 'close_day.update', settings: { enabled: true, time: '21:00' } });
+    await carried.scheduled.tick();
+    for (const kind of ['daily', 'weekly'] as const) expect((await carried.suggestions(kind)).prompt).not.toContain('evening check-in');
+  });
+
+  it('leaves out one that is over when the message goes, for that day alone', () => {
+    const at = (time: string, patch = {}) => agendaSuggestionsPrompt({ ...agenda, time, evening_at: '21:00', ...patch });
+    expect(at('20:59')).toContain(words('21:00'));
+    for (const time of ['21:00', '21:30']) {
+      expect(at(time)).toBe(agendaSuggestionsPrompt({ ...agenda, time }));
+      // A message about tomorrow, or about a week, has one to come.
+      expect(at(time, { day: 'tomorrow' })).toContain(words('21:00'));
+      expect(at(time, { frequency: 'weekly' })).toContain(words('21:00'));
+    }
   });
 });

@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { isEphemeralDishId, RpcError, type Checkpoint, type RunApprovalRecovery } from '@recued/contracts';
 import { buildPreflightAsk, type PreflightNotifier } from '@recued/gateway';
-import { canonicalRecipeDefinition, hashRecipe } from '@recued/recipes';
 import { buildAuditEntry, newRunId, type AuditEntry, type AuditLogStore, type CheckpointStore, type CommitStore } from '@recued/storage';
 import { approvalRecoveryTarget, isOwnerRecipeSource } from './approval-recovery-target.js';
 import { runAsklessCheckpointDecision } from './checkpoint-decisions.js';
 import { connectionRevisionGuard } from './connection-revision.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import type { GatedActionRecord, GatedActionStore } from './gated-action-store.js';
+import { isRecipeOfHold } from './hold-recipe.js';
 
 const RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
@@ -65,7 +65,10 @@ export const stageApprovalRecovery = async (
         ...(context?.recipe_title ? { recipe_title: context.recipe_title } : {}),
         ...(context?.value_labels ? { value_labels: context.value_labels } : {}),
         ...(context?.held_details ? { held_details: context.held_details } : {}),
+        ...(context?.message_gaps ? { message_gaps: context.message_gaps, authorization_provenance: context.authorization_provenance } : {}),
         ...(context?.ai_written_args ? { ai_written_args: context.ai_written_args } : {}),
+        ...(context?.email_picked_args ? { email_picked_args: context.email_picked_args } : {}),
+        ...(context?.event_picked_by ? { event_picked_by: context.event_picked_by } : {}),
       },
     };
     await deps.checkpointStore.write(staged);
@@ -209,7 +212,7 @@ export const createApprovalRecovery = (deps: ApprovalRecoveryDeps) => {
           || !await wasCancelledBeforeDispatch(expiry)) throw unavailable();
 
         const recipe = deps.execute.recipeStore.get(original.recipe_id);
-        if (!recipe || hashRecipe(canonicalRecipeDefinition(recipe)) !== checkpoint.recipe_source_hash) {
+        if (!recipe || !isRecipeOfHold(recipe, checkpoint.recipe_source_hash)) {
           throw new RpcError('conflict', 'The recipe changed since this run. Start a new run to use the current version.', 409);
         }
         const target = approvalRecoveryTarget(deps.execute, checkpoint.approved_target);

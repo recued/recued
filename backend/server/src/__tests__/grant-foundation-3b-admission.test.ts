@@ -27,9 +27,12 @@ import {
   primitiveGrantEntry,
   TIER1_TOOL_NAMES,
   topicGrantEntry,
+  type ChatDispatchContext,
   type ContractDefinition,
+  type ContractSnapshot,
   type EnrichmentTopic,
   type ExecutionSource,
+  type IngredientManifest,
 } from '@recued/contracts';
 
 import {
@@ -37,6 +40,8 @@ import {
   resolveGrantGoverningContractId,
   gateStandingContractId,
 } from '../grant-governing-contract.js';
+import { createChatOwnerCatalogGuard } from '../chat-tool-handlers.js';
+import { admitSourceCatalogEscalation } from '../escalation-admission.js';
 import { createOpAdmissionGate } from '../op-admission-gate.js';
 import { grandfatherPrimitiveGrants, reconcileOwnerGrants } from '../owner-grant-reconcile.js';
 import {
@@ -44,6 +49,7 @@ import {
   createGatedReadGrantResolver,
   createReadGrantChecker,
 } from '../read-grant-checker.js';
+import { createSingleOperationAdmission } from '../single-operation-admission.js';
 import { createContractStore } from '../storage/contract-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
@@ -403,14 +409,73 @@ describe('createOpAdmissionGate — the DOOR op-grant fold + fail-closed flip (D
       scope: { channels: ['mcp'], actors: ['contracted_user'] },
     });
     expect(gate.isOpGranted(door(wild.contract_id), MAIL_SEND_OP)).toBe(true);
-    expect(gate.isOpGranted(door(wild.contract_id), PACK_OP)).toBe(true);
     // An explicit EMPTY list is wildcard too (no finite op set to materialize).
     const empty = defStore.mint({
       minted_by: 'op',
       display_name: 'Empty',
       scope: { channels: ['mcp'], actors: ['contracted_user'], operation_ids: [] },
     });
-    expect(gate.isOpGranted(door(empty.contract_id), PACK_OP)).toBe(true);
+    expect(gate.isOpGranted(door(empty.contract_id), MAIL_SEND_OP)).toBe(true);
+  });
+
+  describe('a marketplace pack’s action, for a contract that names no actions', () => {
+    const OTHER_OP = 'recued-core/hubspot.deal.create';
+    const HUBSPOT = {
+      slug: 'hubspot', name: 'HubSpot', description: '', author: 'recued-core', kind: 'connection', category: 'data',
+      risk_tier: 'read', input: {}, output: {},
+      operations: { 'deal.read': { operation_id: PACK_OP, risk_tier: 'read', description: 'Read a deal.' } },
+    } as unknown as IngredientManifest;
+    let app: ReturnType<typeof door>;
+    let turn: (granted: boolean) => void;
+    beforeEach(() => {
+      const { contract_id } = defStore.mint({
+        minted_by: 'op', display_name: 'MCP door', scope: { channels: ['mcp'], actors: ['contracted_user'] },
+      });
+      app = door(contract_id);
+      turn = (granted) => { grantEntryStore.set(contract_id, opGrantEntry(PACK_OP), granted, NOW); };
+    });
+    const snapshot = () => ({
+      contract_id: (app as { contract_id: string }).contract_id, contract_version: '1', allowed_tools: [HUBSPOT.slug], approval_required: [],
+      scope_restrictions: [], resolved_at: 0,
+    }) as unknown as ContractSnapshot;
+    /** A step of a recipe, one its owner did not let the app run whole: there the step's own switch decides. */
+    const inRecipe = () => createSingleOperationAdmission({
+      source: app, contract_snapshot: snapshot(), manifest: (slug) => (slug === HUBSPOT.slug ? HUBSPOT : undefined),
+      opAdmissionGate: gate, granted_recipe_steps: false, recipeCoversOp: () => false,
+    })(HUBSPOT.slug, { operation: 'deal.read' }, 'deal.read');
+    /** A record of the app read through Recued's own search. */
+    const asSource = () => admitSourceCatalogEscalation(
+      gate,
+      { channel: 'mcp_wire', execution_source: app, contract_snapshot: snapshot() } as unknown as ChatDispatchContext,
+      { catalogSlug: HUBSPOT.slug, manifest: HUBSPOT, operation: 'deal.read' },
+    );
+
+    it('is called by name only once its owner switches it on, and that one alone', () => {
+      expect(gate.isOpGranted(app, PACK_OP)).toBe(false);
+      turn(true);
+      expect(gate.isOpGranted(app, PACK_OP)).toBe(true);
+      expect(gate.isOpGranted(app, OTHER_OP)).toBe(false);
+    });
+
+    it('gives a visitor’s contract nothing to call: its actions are for its own recipe, and Chat is the owner’s', () => {
+      const guard = createChatOwnerCatalogGuard({ getOpAdmissionGate: () => gate } as unknown as Parameters<typeof createChatOwnerCatalogGuard>[0]);
+      for (const channel of ['reception', 'webhook'] as const) {
+        const { contract_id } = defStore.mint({ minted_by: 'op', display_name: channel, scope: { channels: [channel], actors: ['anonymous'], operation_ids: [PACK_OP] } });
+        grantEntryStore.set(contract_id, opGrantEntry(PACK_OP), true, NOW);
+        const visitor = { channel, actor: 'anonymous', contract_id } as unknown as ExecutionSource;
+        expect(gate.isOpGranted(visitor, PACK_OP)).toBe(true);
+        expect(() => guard(visitor)).toThrow(/not servable to a contracted source/);
+      }
+      expect(() => guard(ownerChat)).not.toThrow();
+    });
+
+    it('still runs as a step of a recipe, and reads a record’s own source, until its owner switches it off', () => {
+      expect(inRecipe()).toMatchObject({ verdict: 'admit' });
+      expect(asSource()).toEqual({ admitted: true });
+      turn(false);
+      expect(inRecipe()).toMatchObject({ verdict: 'deny', code: 'op_not_granted' });
+      expect(asSource()).toMatchObject({ admitted: false, refusal: { kind: 'denied', code: 'op_not_granted' } });
+    });
   });
 
   it('a customer instance consumes explicit op rows and defaults missing ops off', () => {

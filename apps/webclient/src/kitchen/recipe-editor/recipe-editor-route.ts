@@ -32,6 +32,7 @@ import {
   recipeBrowserSettings,
   recipeEventTriggerNotes,
   recipeMailboxSettings,
+  recipeProjectSettings,
   repointRecipePack,
   RECIPE_RUN_CAPTURE_LIMITS,
   UNARY_OPS,
@@ -70,6 +71,7 @@ import {
   type BrowserVariableCallers,
   type ConfigEditorOverlayHandle,
   type MailboxVariableCallers,
+  type ProjectVariableCallers,
 } from '@recued/ui-shared';
 import type { HeldRunDelivery } from '../../held-run-follow.js';
 
@@ -329,11 +331,12 @@ export interface BootstrapRecipeEditorRouteOptions {
   /** D-402 slice C5 — the recipe's captures (`recipe.capture.list`), so a held trial that ended says
    *  whether it is the recipe's saved test. */
   trialCapturesCaller?: (args: { recipe_id: string }) => Promise<{ captures: RecipeRunCaptureSummary[] }>;
-  /** D-402 slice C5 — the owner's browsers and mailboxes, which a trial's settings offer for a setting
-   *  that names one. Without them, such a setting is a text box. */
+  /** D-402 slice C5 — the owner's browsers, mailboxes and projects, which a trial's settings offer for a
+   *  setting that names one. Without them, such a setting is a text box. */
   trialSettingsCallers?: {
     readonly browsers?: BrowserVariableCallers;
     readonly mailboxes?: MailboxVariableCallers;
+    readonly projects?: ProjectVariableCallers;
   };
   regressionCaller?: RecipeRegressionCaller;
   captureCaller?: RecipeRunCaptureCaller;
@@ -703,6 +706,9 @@ export const RECIPE_EDITOR_STYLES = `
   gap: 8px;
   align-items: center;
   justify-content: flex-end;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-save-actions {
+  display: contents;
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-statusbar {
   flex-basis: 100%;
@@ -1244,10 +1250,10 @@ export const RECIPE_EDITOR_STYLES = `
   font-weight: 650;
   letter-spacing: 0.02em;
 }
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-card {
+  container: recipe-step / inline-size;
+}
 @media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
-  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-card {
-    container: recipe-step / inline-size;
-  }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions:has(> [${RECIPE_EDITOR_MOVE_TO_ATTR}]) {
     gap: 2px;
   }
@@ -1947,7 +1953,10 @@ export const RECIPE_EDITOR_STYLES = `
   font-weight: 700;
   font-size: 11px;
 }
+/* The place keeps the width of its name: shrunk beside a long message, it broke letter by letter. */
 [${RECIPE_EDITOR_ISSUE_ATTR}] .recipe-editor-issue-path {
+  flex: 0 0 auto;
+  max-width: 40%;
   color: var(--fg-subtle);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -2021,6 +2030,10 @@ export const RECIPE_EDITOR_STYLES = `
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar {
     position: static;
   }
+  /* Leave room for the focus ring when controls move on resize. */
+  [${RECIPE_EDITOR_ROUTE_ATTR}] :focus {
+    scroll-margin-block: 4px;
+  }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add--step {
     grid-template-columns: minmax(140px, 0.7fr) minmax(180px, 1fr) auto;
   }
@@ -2032,6 +2045,17 @@ export const RECIPE_EDITOR_STYLES = `
   [${RECIPE_EDITOR_ROUTE_ATTR}] {
     padding: 16px 12px 24px;
   }
+  /* The message under its place, on a line of its own. */
+  [${RECIPE_EDITOR_ISSUE_ATTR}]:has(> .recipe-editor-issue-path) {
+    flex-wrap: wrap;
+  }
+  [${RECIPE_EDITOR_ISSUE_ATTR}] > .recipe-editor-issue-path {
+    flex-shrink: 1;
+    max-width: 100%;
+  }
+  [${RECIPE_EDITOR_ISSUE_ATTR}] > .recipe-editor-issue-path + * {
+    flex: 1 0 100%;
+  }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar {
     padding: 14px;
     border-radius: 12px;
@@ -2039,12 +2063,26 @@ export const RECIPE_EDITOR_STYLES = `
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-heading {
     flex-basis: 100%;
   }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-eyebrow,
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-subtitle {
+    display: none;
+  }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-header .recipe-editor-field {
     min-width: 0;
     max-width: none;
   }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-actions {
     flex: 1 1 100%;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-save-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: inherit;
+    flex: 1 0 auto;
+    max-width: 100%;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar .recipe-editor-actions button {
+    flex: 1 0 auto;
   }
   [${RECIPE_EDITOR_ROUTE_ATTR}] button.rx-btn {
     min-height: 36px;
@@ -2129,24 +2167,35 @@ export const RECIPE_EDITOR_STYLES = `
     grid-template-columns: 1fr;
   }
 }
-@media (max-width: 340px) {
+/* A Kitchen draft has less space for its cards than a standalone recipe at the same width. */
+@container recipe-step (max-width: 380px) {
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-summary {
     grid-template-columns: auto minmax(0, 1fr);
   }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions {
     grid-column: 1 / -1;
-    grid-row: 2;
+    grid-row: 4;
     width: 100%;
     margin-left: 0;
     justify-content: flex-end;
   }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id {
     grid-column: 1 / -1;
-    grid-row: 3;
+    grid-row: 2;
   }
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-disc {
     grid-column: 1 / -1;
-    grid-row: 4;
+    grid-row: 3;
+    overflow-wrap: anywhere;
+  }
+}
+@container recipe-step (max-width: 262px) {
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions .rx-btn {
+    padding-inline: 4px;
   }
 }
 `;
@@ -3489,7 +3538,7 @@ export const bootstrapRecipeEditorRoute = (
     refreshOutline?.(true);
   };
   const outlineFocusTarget = (): HTMLElement | undefined =>
-    outline?.disclosure.open ? outline.search : outline?.summary;
+    outline?.disclosure.open ? outline.entry : outline?.summary;
 
   const renderOutline = (topbar: HTMLElement, findStep: HTMLButtonElement) => {
     const nav = doc.createElement('nav'); nav.className = 'recipe-editor-outline';
@@ -3499,7 +3548,8 @@ export const bootstrapRecipeEditorRoute = (
     const summary = appendText(doc, disclosure, 'summary', '');
     summary.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_summary');
     appendText(doc, summary, 'span', 'The steps');
-    appendText(doc, summary, 'span', plural(allStepIds(state.recipe).length, 'step')).className = 'recipe-editor-panel-hint';
+    const stepCount = allStepIds(state.recipe).length;
+    appendText(doc, summary, 'span', plural(stepCount, 'step')).className = 'recipe-editor-panel-hint';
     rememberPanel(disclosure, 'outline'); nav.appendChild(disclosure);
     const body = doc.createElement('div'); body.className = 'recipe-editor-panel-body'; disclosure.appendChild(body);
     const controls = doc.createElement('div'); controls.className = 'recipe-editor-outline-controls'; body.appendChild(controls);
@@ -3534,7 +3584,6 @@ export const bootstrapRecipeEditorRoute = (
       testMenu.trigger.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_shortcut:Tests & releases');
       shortcuts.append(testMenu.trigger, testMenu.element);
     }
-    controls.appendChild(shortcuts);
     const toolbar = doc.createElement('div'); toolbar.className = 'recipe-editor-search';
     const search = makeTextInput(doc, outlineQuery, 'outline_search', changeOutlineQuery);
     search.type = 'search'; search.setAttribute('aria-label', 'Search the steps');
@@ -3544,7 +3593,10 @@ export const bootstrapRecipeEditorRoute = (
     });
     clear.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_clear');
     clear.setAttribute('aria-label', 'Clear the step search'); toolbar.appendChild(clear);
-    controls.appendChild(toolbar);
+    const entry = stepCount ? search : makeButton(doc, 'Add first step', 'secondary', 'sm', revealAddStep);
+    if (!stepCount) controls.appendChild(entry);
+    controls.appendChild(shortcuts);
+    if (stepCount) controls.appendChild(toolbar);
     const countLabel = appendText(doc, controls, 'span', '');
     countLabel.className = 'recipe-editor-search-count'; countLabel.setAttribute('role', 'status');
     const list = doc.createElement('div'); list.className = 'recipe-editor-outline-list'; body.appendChild(list);
@@ -3558,23 +3610,23 @@ export const bootstrapRecipeEditorRoute = (
       const scroll = resetScroll ? 0 : list.scrollTop;
       if (search.value !== outlineQuery) search.value = outlineQuery;
       clear.hidden = outlineQuery.length === 0;
-      renderOutlineResults(list, countLabel);
+      if (stepCount) renderOutlineResults(list, countLabel);
       layout?.update();
       list.scrollTop = scroll;
       pickerDialog?.refresh?.(resetScroll);
     };
     refreshOutline = paint; paint();
     return {
-      nav, disclosure, summary, search, list, testMenu,
+      nav, disclosure, summary, entry, list, testMenu,
       observeLayout() {
         layout = observeRecipeOutlineLayout({
           nav, topbar, disclosure, summary, controls, list,
           showHeaderShortcuts(visible) {
             const restoreFocus = !visible && doc.activeElement === findStep;
-            findStep.hidden = !visible;
+            findStep.hidden = !visible || !stepCount;
             testMenu?.update(visible);
             if (!restoreFocus) return;
-            const target = disclosure.open ? search : summary;
+            const target = disclosure.open ? entry : summary;
             target.focus({ preventScroll: true });
             scrollBelowRecipeEditorTopbar(topbar, target, 'nearest');
           },
@@ -3672,14 +3724,15 @@ export const bootstrapRecipeEditorRoute = (
     return true;
   };
   /** D-402 slice C5 — the settings this trial runs with: the shared settings form, each setting where the
-   *  last trial left it, else at its default. A setting that names one of the owner's browsers or mailboxes
-   *  is a choice of them. The recipe itself is not changed. */
+   *  last trial left it, else at its default. A setting that names one of the owner's browsers, mailboxes or
+   *  projects is a choice of them. The recipe itself is not changed. */
   const openTrialSettings = (): void => {
     if (trialSettingsForm !== undefined) return;
     const recipe = state.recipe;
     const variables = recipe.variables ?? {};
     const browsers = recipeBrowserSettings(recipe);
     const mailboxes = recipeMailboxSettings(recipe);
+    const projects = recipeProjectSettings(recipe);
     const callers = options.trialSettingsCallers;
     let started = false;
     trialSettingsForm = wireConfigEditorOverlay({
@@ -3695,6 +3748,8 @@ export const bootstrapRecipeEditorRoute = (
         ? { browsers: { settings: browsers, callers: callers.browsers } } : {}),
       ...(callers?.mailboxes !== undefined && mailboxes.length > 0
         ? { mailboxes: { settings: mailboxes, callers: callers.mailboxes } } : {}),
+      ...(callers?.projects !== undefined && projects.length > 0
+        ? { projects: { settings: projects, callers: callers.projects } } : {}),
       onConfirm: (config) => {
         trialConfig = { ...config };
         started = startTrial(config);
@@ -5783,8 +5838,18 @@ export const bootstrapRecipeEditorRoute = (
     return { element: wrap, kind: kindSelect };
   };
 
-  const openAddStepDialog = (): void => {
-    if (disposed || pickerDialog || !desktopLayout?.matches || addStepShortcut?.hidden !== false) return;
+  const revealAddStep = (): void => {
+    const kind = host.querySelector<HTMLSelectElement>(`[${RECIPE_EDITOR_ADD_KIND_ATTR}]`);
+    if (!kind) return;
+    kind.focus({ preventScroll: true });
+    const toolbar = kind.closest<HTMLElement>('.recipe-editor-section-header') ?? kind;
+    scrollBelowRecipeEditorTopbar(topbarEl, toolbar, 'start');
+    scrollBelowRecipeEditorTopbar(topbarEl, kind, 'nearest');
+  };
+
+  const openAddStep = (): void => {
+    if (disposed || pickerDialog || addStepShortcut?.hidden !== false) return;
+    if (!desktopLayout?.matches) return revealAddStep();
     const dialog = doc.createElement('dialog');
     dialog.className = 'recipe-editor-picker-dialog recipe-editor-add-step-dialog';
     dialog.setAttribute('aria-label', 'Add step');
@@ -5889,6 +5954,8 @@ export const bootstrapRecipeEditorRoute = (
     const current = state.recipe.event_triggers ?? [];
     if (index < 0 || index >= current.length) return;
     const triggers = current.filter((_, i) => i !== index);
+    // Keep the replacement control available when removing the last trigger from the inline form.
+    if (!triggers.length && !desktopLayout?.matches) panelOpen.add('new-trigger');
     pendingTriggerFocus = {
       index: triggers.length === 0
         ? null
@@ -6003,17 +6070,21 @@ export const bootstrapRecipeEditorRoute = (
     };
   };
 
+  let newWebhookIngress = '';
   const renderWebhooksSection = (host2: HTMLElement): void => {
     const requirements = state.recipe.webhook_requirements ?? [];
     const triggers = state.recipe.webhook_triggers ?? [];
-    if (requirements.length === 0 && triggers.length === 0 && !options.webhookControl) return;
+    const empty = requirements.length === 0 && triggers.length === 0;
+    if (empty && !options.webhookControl) return;
 
-    const section = doc.createElement('section');
-    section.className = 'recipe-editor-section';
-    section.setAttribute(RECIPE_EDITOR_WEBHOOKS_ATTR, '');
-    const header = doc.createElement('div');
-    header.className = 'recipe-editor-section-header';
-    appendText(doc, header, 'h2', 'Webhooks coming in');
+    // An empty draft may still have a saved webhook to review or switch off.
+    const setup = empty && !webhookStatus?.configured && !webhookStatus?.armed;
+    const panel = doc.createElement(setup ? 'details' : 'section');
+    panel.className = setup ? 'recipe-editor-section recipe-editor-settings' : 'recipe-editor-section';
+    panel.setAttribute(RECIPE_EDITOR_WEBHOOKS_ATTR, '');
+    const header = doc.createElement(setup ? 'summary' : 'div');
+    if (!setup) header.className = 'recipe-editor-section-header';
+    appendText(doc, header, setup ? 'span' : 'h2', 'Webhooks coming in');
     const label = state.dirty && webhookStatus?.configured
       ? 'Webhook choices not saved yet'
       : webhookStatus?.armed
@@ -6023,7 +6094,13 @@ export const bootstrapRecipeEditorRoute = (
           : 'Not set up';
     const meta = appendText(doc, header, 'span', label);
     meta.className = 'recipe-editor-section-meta';
-    section.appendChild(header);
+    panel.appendChild(header);
+    const section = setup ? doc.createElement('div') : panel;
+    if (setup) {
+      rememberPanel(panel, 'webhooks');
+      section.className = 'recipe-editor-panel-body';
+      panel.appendChild(section);
+    }
     const hint = appendText(
       doc,
       section,
@@ -6034,7 +6111,7 @@ export const bootstrapRecipeEditorRoute = (
     );
     hint.className = 'recipe-editor-hint';
 
-    if (requirements.length === 0 && triggers.length === 0) {
+    if (empty) {
       const row = doc.createElement('div');
       row.className = 'recipe-editor-webhook-row';
       const copy = doc.createElement('div');
@@ -6042,9 +6119,9 @@ export const bootstrapRecipeEditorRoute = (
       appendText(
         doc,
         copy,
-        'code',
+        'p',
         'The way in you pick decides who is trusted and what gets let through.',
-      );
+      ).className = 'recipe-editor-hint';
       row.appendChild(copy);
       const field = doc.createElement('label');
       field.textContent = 'Way in that is switched on';
@@ -6082,6 +6159,7 @@ export const bootstrapRecipeEditorRoute = (
           ingress.profile_id as keyof typeof WEBHOOK_PROFILE_REGISTRY
         ];
         const binding = 'webhook_delivery';
+        newWebhookIngress = '';
         webhookSelections.set(binding, ingress.ingress_id);
         focusWebhookIngressAfterRender(binding);
         mutateAndRerender({
@@ -6106,8 +6184,10 @@ export const bootstrapRecipeEditorRoute = (
         });
       });
       add.setAttribute(RECIPE_EDITOR_WEBHOOK_ADD_ATTR, '');
-      add.disabled = true;
+      if (candidates.some(candidate => candidate.ingress_id === newWebhookIngress)) select.value = newWebhookIngress;
+      add.disabled = !select.value;
       select.addEventListener('change', () => {
+        newWebhookIngress = select.value;
         add.disabled = select.value.length === 0;
       });
       actions.appendChild(add);
@@ -6135,7 +6215,7 @@ export const bootstrapRecipeEditorRoute = (
           : 'This only changes your draft. Save, then switch it on separately.';
       actions.appendChild(stateLabel);
       section.appendChild(actions);
-      host2.appendChild(section);
+      host2.appendChild(panel);
       return;
     }
 
@@ -6387,6 +6467,7 @@ export const bootstrapRecipeEditorRoute = (
         const next = { ...state.recipe };
         delete next.webhook_requirements;
         delete next.webhook_triggers;
+        panelOpen.add('webhooks');
         focusWebhookIngressAfterRender('new');
         mutateAndRerender(next);
       });
@@ -6722,6 +6803,8 @@ export const bootstrapRecipeEditorRoute = (
     return kindSelect;
   };
 
+  const createTriggerDraft = () => ({ kind: ADD_TRIGGER_KINDS[0] as AddTriggerKind, event: '', factType: '' });
+  let triggerDraft = createTriggerDraft();
   const renderTriggersSection = (host2: HTMLElement, showsMailTemplates: boolean): void => {
     const triggers = state.recipe.event_triggers ?? [];
     const section = doc.createElement('section');
@@ -6746,16 +6829,13 @@ export const bootstrapRecipeEditorRoute = (
     );
     hint.className = 'recipe-editor-hint';
 
-    if (triggers.length === 0) {
-      const empty = doc.createElement('div');
-      empty.className = 'recipe-editor-empty recipe-editor-trigger-empty';
+    const empty = triggers.length === 0;
+    if (empty) {
       // A timer says when it really runs: its window, at the recipe's defaults.
       const timer = state.recipe.auto_run ? startPhrase(state.recipe) : null;
-      appendText(doc, empty, 'strong', timer !== null
+      meta.textContent = timer !== null
         ? `${timer.charAt(0).toUpperCase()}${timer.slice(1)} once switched on`
-        : 'Runs manually');
-      appendText(doc, empty, 'span', 'Add a trigger so something can set this Recipe off.');
-      section.appendChild(empty);
+        : state.recipe.webhook_triggers?.length ? 'No event triggers' : 'Runs manually';
     }
 
     for (const [index, trigger] of triggers.entries()) {
@@ -6934,11 +7014,7 @@ export const bootstrapRecipeEditorRoute = (
       section.appendChild(bridge);
     }
 
-    const draft = {
-      kind: ADD_TRIGGER_KINDS[0] as AddTriggerKind,
-      event: '',
-      factType: '',
-    };
+    const draft = triggerDraft;
     const addWrap = doc.createElement('div');
     addWrap.className = 'recipe-editor-add recipe-editor-add--compact';
     addWrap.id = RECIPE_EDITOR_TRIGGER_ADD_FORM_ID;
@@ -7035,6 +7111,8 @@ export const bootstrapRecipeEditorRoute = (
           ? !canAddCustomEvent()
           : validateRecipeEventTriggerEntry(nextTrigger).length > 0
       ) return;
+      triggerDraft = createTriggerDraft();
+      panelOpen.delete('new-trigger');
       pendingTriggerFocus = { index: state.recipe.event_triggers?.length ?? 0 };
       mutateAndRerender({
         ...state.recipe,
@@ -7046,11 +7124,12 @@ export const bootstrapRecipeEditorRoute = (
     syncAddTrigger();
     section.appendChild(addWrap);
 
-    let expanded = false;
     const newTrigger = makeButton(doc, 'New trigger', 'secondary', 'xs', () => {
-      expanded = !expanded;
+      const expanded = !panelOpen.has('new-trigger');
+      if (expanded) panelOpen.add('new-trigger'); else panelOpen.delete('new-trigger');
       updateDisclosure();
       focusTriggerControl(expanded ? kindSelect : newTrigger);
+      if (expanded && !desktop) addWrap.scrollIntoView?.({ block: 'nearest' });
     });
     newTrigger.setAttribute('aria-controls', addWrap.id);
     const mailTemplates = showsMailTemplates ? makeButton(doc, 'Mail templates', 'secondary', 'xs', () => {
@@ -7059,11 +7138,15 @@ export const bootstrapRecipeEditorRoute = (
     }) : undefined;
     mailTemplates?.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'mail_templates_shortcut');
     const updateDisclosure = (): void => {
+      const expanded = panelOpen.has('new-trigger');
       newTrigger.setAttribute('aria-expanded', String(expanded));
-      addWrap.hidden = desktop && !expanded;
+      addWrap.hidden = (desktop || empty) && !expanded;
+      hint.hidden = empty && !expanded;
       triggerAddFocusTarget = addWrap.hidden ? newTrigger : kindSelect;
     };
 
+    if (empty) header.appendChild(newTrigger);
+    updateDisclosure();
     placeTriggerAddForm = (): void => {
       const style = desktopLayout?.matches === true ? doc.defaultView?.getComputedStyle(section) : undefined;
       const nextDesktop = style !== undefined
@@ -7080,12 +7163,13 @@ export const bootstrapRecipeEditorRoute = (
 
       desktop = nextDesktop;
       if (desktop) {
-        if (formHasFocus) expanded = true;
-        header.appendChild(newTrigger);
+        if (formHasFocus) panelOpen.add('new-trigger');
+        if (!empty) header.appendChild(newTrigger);
         if (mailTemplates) header.appendChild(mailTemplates);
         hint.after(addWrap);
       } else {
-        newTrigger.remove();
+        if (mailTemplates && focused === mailTemplates) panelOpen.add('new-trigger');
+        if (!empty) newTrigger.remove();
         mailTemplates?.remove();
         section.appendChild(addWrap);
       }
@@ -7096,7 +7180,7 @@ export const bootstrapRecipeEditorRoute = (
         if (selection && selection.start !== null && selection.end !== null) {
           input?.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined);
         }
-      } else if (focused === newTrigger || (mailTemplates && focused === mailTemplates)) {
+      } else if ((!empty && focused === newTrigger) || (mailTemplates && focused === mailTemplates)) {
         focusTriggerControl(kindSelect);
       }
     };
@@ -7934,6 +8018,8 @@ export const bootstrapRecipeEditorRoute = (
     outline?.testMenu?.update();
     syncSampleResultsLayout();
     const desktop = desktopLayout?.matches === true;
+    if (desktop) addStepShortcut?.setAttribute('aria-haspopup', 'dialog');
+    else addStepShortcut?.removeAttribute('aria-haspopup');
     const dismissAdd = !desktop && (pickerDialog?.kind === 'add-position' || pickerDialog?.kind === 'add-step');
     const dismissFindStep = !desktop && pickerDialog?.kind === 'find-step';
     const restoreReferenceFocus = !desktop && pickerDialog?.kind === 'reference' ? pickerDialog.returnFocus : undefined;
@@ -8455,10 +8541,10 @@ export const bootstrapRecipeEditorRoute = (
     findStep.hidden = true;
     findStepBtn = findStep;
     actions.appendChild(findStep);
-    const addShortcut = makeButton(doc, 'Add step…', 'secondary', 'sm', openAddStepDialog);
-    addShortcut.setAttribute('aria-haspopup', 'dialog');
+    const addShortcut = makeButton(doc, 'Add step…', 'secondary', 'sm', openAddStep);
+    if (desktopLayout?.matches) addShortcut.setAttribute('aria-haspopup', 'dialog');
     addShortcut.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'add_step_shortcut');
-    addShortcut.hidden = true;
+    addShortcut.hidden = desktopLayout?.matches === true;
     addStepShortcut = addShortcut;
     actions.appendChild(addShortcut);
     undoBtn = makeButton(doc, 'Undo', 'secondary', 'sm', () => changeHistory('undo'));
@@ -8468,23 +8554,26 @@ export const bootstrapRecipeEditorRoute = (
     redoBtn.setAttribute('title', 'Redo (⌘⇧Z or Ctrl+Shift+Z)');
     redoBtn.setAttribute('data-recued-recipe-redo', ''); actions.appendChild(redoBtn);
 
+    const saveActions = doc.createElement('div');
+    saveActions.className = 'recipe-editor-save-actions';
+    actions.appendChild(saveActions);
     if (options.tryCaller) {
       const tryBtn = makeButton(doc, trialRunning ? 'Trying…' : 'Try it', 'secondary', 'sm', runTrial);
       tryBtn.setAttribute(RECIPE_EDITOR_TRY_ATTR, '');
       tryBtn.setAttribute('title', 'Run this recipe once in your browser, asking before each change');
       tryBtn.setAttribute('aria-busy', String(trialRunning)); tryBtn.setAttribute('aria-disabled', String(trialRunning));
-      actions.appendChild(tryBtn);
+      saveActions.appendChild(tryBtn);
     }
     validateBtn = makeButton(doc, 'Validate', 'secondary', 'sm', runValidate);
     validateBtn.setAttribute(RECIPE_EDITOR_VALIDATE_ATTR, '');
     validateBtn.setAttribute('title', 'Check this Recipe without saving');
-    actions.appendChild(validateBtn);
+    saveActions.appendChild(validateBtn);
 
     // Wrapped: a click's event must never reach runSave's answer.
     saveBtn = makeButton(doc, saveLabel(), 'primary', 'sm', () => { runSave(); });
     saveBtn.setAttribute(RECIPE_EDITOR_SAVE_ATTR, '');
     saveBtn.setAttribute('title', 'Save Recipe (⌘S or Ctrl+S)');
-    actions.appendChild(saveBtn);
+    saveActions.appendChild(saveBtn);
 
     topbar.appendChild(actions);
     const review = renderSaveQuestion(topbar);
@@ -8787,7 +8876,7 @@ export const bootstrapRecipeEditorRoute = (
       savedRecipe = structuredClone(adopted); history.record({ recipe: state.recipe,fields: {} }); history.breakGroup();
       persistDraft(); rerender();
     },
-    draftSaved(recipe,unchanged) {
+    draftSaved(recipe,unchanged,warnings) {
       // D-201 Slice 10BD (10AY finding 12) — as the editor holds it.
       if (unchanged && sameAdoptedRecipe(state.recipe, recipe)) {
         savedRecipe = structuredClone(adoptRecipe(recipe)!); state.dirty = false; state.saveStage = 'saved';
@@ -8797,7 +8886,9 @@ export const bootstrapRecipeEditorRoute = (
         history.breakGroup();
         if (recoveredDraft === null) persistDraft();
       }
-      state.status = 'Release draft saved. The active recipe changes only after testing and activation.';
+      // What the save says of the draft, as an ordinary save lists it; an activation says nothing of its own.
+      if (warnings !== undefined) state.issues = warnings.map((message) => ({ message, severity: 'warn' }));
+      state.status = `Release draft saved${warnings?.length ? ` with ${plural(warnings.length, 'warning')}` : ''}. The active recipe changes only after testing and activation.`;
       rerender();
     },
     activated(sequence) { state.status = `Activated release ${sequence}.`; rerender(); },

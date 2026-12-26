@@ -315,6 +315,14 @@ export interface BodyFieldAuthEntry {
   value: string;
 }
 
+/** D-418: one value a local program is started with. `value` is the credential
+ *  (encrypted at rest with the rest of `ConnectionAuth`); `env_name` is the
+ *  environment variable the program reads it from. */
+export interface EnvAuthEntry {
+  env_name: string;
+  value: string;
+}
+
 /** Per-record authentication shape. Adapter-internal — never appears
  *  in recipe JSON or ingredient manifest input. The recipe / ingredient
  *  layer interacts with connections via the picker (`{{config.<X>}}`)
@@ -454,7 +462,20 @@ export type ConnectionAuth =
    *  rather than being skipped. Sending a request with the credential silently
    *  missing produces the vendor's generic auth error, which points the owner
    *  at their key instead of at the misconfiguration. */
-  | { type: 'body_field'; fields: ReadonlyArray<BodyFieldAuthEntry> };
+  | { type: 'body_field'; fields: ReadonlyArray<BodyFieldAuthEntry> }
+  /** D-418: what a LOCAL PROGRAM (an `mcp` connection of subtype `stdio`) is
+   *  started with. Recued sends such a program no request a key could ride in: it
+   *  hands the key over at launch, which is what D-125 A.5 specified.
+   *
+   *  Every entry is set in the program's environment. A program that takes its
+   *  key as an argument instead has `${ENV_NAME}` in `config.args`, filled in at
+   *  launch (`withStdioLaunchSecrets`), so the readable half of the connection
+   *  names the value and never holds it.
+   *
+   *  ⛔ Before this, `config.env` was the only place for such a key. `config` is
+   *  not encrypted per connection, and `connectionViewFromRow` returns it to every
+   *  paired client. */
+  | { type: 'env'; variables: ReadonlyArray<EnvAuthEntry> };
 
 /** Validate an owner-supplied OAuth authorization/token endpoint before any
  * credential can be sent to it. This is the shared authority for webclient
@@ -547,9 +568,17 @@ export const CONNECTION_AUTH_TYPES = [
   'atproto_session',
   'request_signature',
   'body_field',
+  'env',
 ] as const satisfies readonly ConnectionAuth['type'][];
 
 export type ConnectionAuthType = (typeof CONNECTION_AUTH_TYPES)[number];
+
+/** The auth types an `api` connection's form offers. `none` is not something an
+ *  owner fills a form in for, and `env` is handed to a program Recued starts, which
+ *  an address on the web is not. A pack's hint may name only these. */
+export const API_FORM_AUTH_TYPES = CONNECTION_AUTH_TYPES.filter(
+  (type): type is Exclude<ConnectionAuthType, 'none' | 'env'> => type !== 'none' && type !== 'env',
+);
 
 /** Compile-time proof that no `ConnectionAuth` member is missing above. A new
  *  union member makes `Exclude<…>` non-`never` and this alias resolves to
@@ -638,18 +667,18 @@ export const validateHeaderAuthEntries = (
   };
 };
 
-/** The shape check `header` and `body_field` share: a non-empty, capped array
+/** The shape check `header`, `body_field` and `env` share: a non-empty, capped array
  *  whose every entry is a proto-safe non-empty NAME plus a non-empty value.
  *
- *  ⛔ ONE COPY ON PURPOSE. The two members differ only in what the name key is
- *  called on the wire (`header_name` / `field_name`); the prototype guard, the
+ *  ⛔ ONE COPY ON PURPOSE. The members differ only in what the name key is
+ *  called (`header_name` / `field_name` / `env_name`); the prototype guard, the
  *  own-property rule and the emptiness rules are the same rules. A second copy
  *  is the shape that falls behind — the guard gets tightened in one place and
- *  the other apply site keeps accepting what the first now rejects. Both public
+ *  the other apply site keeps accepting what the first now rejects. The public
  *  validators are thin adapters over this. */
 const walkNamedAuthEntries = (
   list: unknown,
-  nameKey: 'header_name' | 'field_name',
+  nameKey: 'header_name' | 'field_name' | 'env_name',
 ):
   | { ok: true; entries: ReadonlyArray<{ name: string; value: string }> }
   | { ok: false; issue: HeaderAuthIssue } => {
@@ -718,6 +747,62 @@ export const describeBodyFieldAuthIssue = (issue: HeaderAuthIssue): string => {
       return `entry ${issue.index} field_name is required`;
     case 'name_reserved':
       return `entry ${issue.index} field_name cannot be a reserved object key`;
+    case 'value_missing':
+      return `entry ${issue.index} value is required`;
+  }
+};
+
+/** Why an `env` ConnectionAuth's `variables` failed. The shared shape issues, plus
+ *  two only this member has: a name no program could read, and one given twice (a
+ *  program sees one of the two, and nothing would say which). */
+export type EnvAuthIssue =
+  | HeaderAuthIssue
+  | { code: 'name_invalid'; index: number }
+  | { code: 'name_repeated'; index: number };
+
+/** What an environment variable may be called. The same characters `${NAME}` in
+ *  `config.args` can name, so every value that is saved can also be referred to. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+/** Validate an `env` ConnectionAuth's `variables`. Same shape rules as header auth
+ *  (see {@link walkNamedAuthEntries}), plus the two above. A value may not hold a
+ *  NUL: no program can be started with one. */
+export const validateEnvAuthEntries = (
+  variables: unknown,
+):
+  | { ok: true; entries: ReadonlyArray<EnvAuthEntry> }
+  | { ok: false; issue: EnvAuthIssue } => {
+  const walked = walkNamedAuthEntries(variables, 'env_name');
+  if (!walked.ok) return walked;
+  const seen = new Set<string>();
+  for (const [index, entry] of walked.entries.entries()) {
+    if (!ENV_NAME.test(entry.name)) return { ok: false, issue: { code: 'name_invalid', index } };
+    if (seen.has(entry.name)) return { ok: false, issue: { code: 'name_repeated', index } };
+    if (entry.value.includes('\0')) return { ok: false, issue: { code: 'value_missing', index } };
+    seen.add(entry.name);
+  }
+  return { ok: true, entries: walked.entries.map((e) => ({ env_name: e.name, value: e.value })) };
+};
+
+/** Render a validation issue for `env`'s `variables` array. Names an entry by its
+ *  place, never by what the owner typed: a key pasted into the name box would
+ *  otherwise be quoted back in an error. */
+export const describeEnvAuthIssue = (issue: EnvAuthIssue): string => {
+  switch (issue.code) {
+    case 'not_array':
+      return 'must be an array of { env_name, value }';
+    case 'empty':
+      return 'must contain at least one variable';
+    case 'too_many':
+      return `must contain at most ${MAX_HEADER_AUTH_ENTRIES} variables`;
+    case 'name_missing':
+      return `entry ${issue.index} env_name is required`;
+    case 'name_reserved':
+      return `entry ${issue.index} env_name cannot be a reserved object key`;
+    case 'name_invalid':
+      return `entry ${issue.index} env_name may hold only letters, digits, underscores, dots and dashes`;
+    case 'name_repeated':
+      return `entry ${issue.index} env_name is already used by an earlier entry`;
     case 'value_missing':
       return `entry ${issue.index} value is required`;
   }
@@ -926,7 +1011,9 @@ export type ConnectionCredentialCorrectionFieldKey =
   | 'auth.secret_key'
   /** `body_field`'s whole `fields` array — its entry names are vendor-chosen,
    *  so there is no per-field key. Parallels `auth.headers`. */
-  | 'auth.fields';
+  | 'auth.fields'
+  /** `env`'s whole `variables` array, for the same reason. */
+  | 'auth.variables';
 
 /** Secret-free correction handoff attached only to an authoritative provider
  * rejection. `field_keys[0]` is the first review target; the remaining keys
@@ -1018,6 +1105,9 @@ export const connectionCredentialRejectionCorrection = (
      *  `auth.secret_key` names one blank. The form re-collects the set. */
     case 'body_field':
       fieldKeys = ['auth.fields'];
+      break;
+    case 'env':
+      fieldKeys = ['auth.variables'];
       break;
     case 'none':
       fieldKeys = [];
@@ -1197,6 +1287,9 @@ export interface ConnectionView {
   auth_type?: ConnectionAuthType;
   /** D-322 — Settings-only broker references, never an environment API key. */
   managed_oauth?: Omit<import('./managed-oauth.js').ManagedOAuthAuth, 'authorization_receipt'>;
+  /** D-418: the names, never the values, of what a local program is started with
+   *  (`env` auth). Stamped only by `handleConnectionList`, like `auth_type`. */
+  env_names?: string[];
   subtype?: string;
   display_name: string;
   /** D-165 P3.path-picker — the connection's sub-resource scope
@@ -1387,6 +1480,7 @@ export const CONNECTION_VIEW_RESERVED_FIELDS: ReadonlyArray<string> = [
   'config_json',
   'auth',
   'auth_type',
+  'env_names',
   'auth_ciphertext',
   'enrolled_at',
   'updated_at',
@@ -1546,6 +1640,11 @@ export const CONNECTION_API_TIMEOUT_MS = 30_000;
  *  pre-emptively refresh. 60s avoids races with recipe-mid-flight
  *  expiry. */
 export const OAUTH2_REFRESH_LEAD_MS = 60_000;
+
+/** How long the program of a local MCP server has to start and list its tools, while the owner waits for it. On a computer
+ *  that never ran it, `npx` or `uvx` downloads it first. A check in the background has 10 seconds, as for any connection:
+ *  a program that never answers would take the time of all other idle work. */
+export const MCP_PROGRAM_START_MS = 90_000;
 
 /** MCP client pool idle timeout (P4.2). Long-lived sse / websocket
  *  clients and stdio child processes are torn down after this many

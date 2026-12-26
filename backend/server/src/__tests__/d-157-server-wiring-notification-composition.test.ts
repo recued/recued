@@ -821,6 +821,14 @@ describe('raiseInDoubtForSweptCommits', () => {
     expect(raiseInDoubtAsksMock).toHaveBeenCalledWith(block, [row]);
   });
 
+  it('names each call as the server does while it runs, when it is told how', async () => {
+    const block = recoveryBlock();
+    const row = commit({ commit_id: 'commit-named' });
+    const describe = () => 'Send mail';
+    await raiseInDoubtForSweptCommits({ block, sweptCommits: [row], describe });
+    expect(raiseInDoubtAsksMock).toHaveBeenCalledWith(block, [row], describe);
+  });
+
   it('warns when raiseInDoubtAsks reports failed commits', async () => {
     raiseInDoubtAsksMock.mockResolvedValueOnce({
       ask_ids: ['ask-1'],

@@ -57,6 +57,8 @@ export interface AssetRuleClock {
   question: boolean;
   /** A projected crossing from prior readings, rather than a recorded date. */
   estimated?: true;
+  /** The effective target after any skipped usage cycles. */
+  objective_target?: number;
   /** The condition is present in a state the owner marked as expected. */
   expected?: true;
   evidence: AssetEvidence[];
@@ -176,10 +178,11 @@ export const evaluateAssetRuleClock = (asset: RuleClockSubject, rule: AssetRule,
   // was last read yesterday. Starting from now would keep moving the deadline.
   const rate = prior ? (current.value - prior.value) * sign / (current.as_of - prior.as_of) : null;
   const projected = rate !== null && rate > 0 ? current.as_of + remaining / rate : null;
+  // A projected crossing may fall between milliseconds. Keep it on the same side of local midnight.
   const due_on = crossed ? assetDateAt(current.as_of, context.timeZone)
-    : projected !== null && Number.isFinite(projected) && Math.abs(projected) <= 8.64e15 ? assetDateAt(projected, context.timeZone) : null;
+    : projected !== null && Number.isFinite(projected) && Math.abs(projected) <= 8.64e15 ? assetDateAt(Math.floor(projected), context.timeZone) : null;
   const act_by = due_on ? shiftAssetDate(due_on, { amount: Math.ceil(when.lead_days), unit: 'days' }, -1) : null;
-  return { ...empty, cycle, due_on, act_by,
+  return { ...empty, cycle, due_on, act_by, objective_target: target,
     ...(!crossed && due_on !== null ? { estimated: true as const } : {}),
     active: !recovered && (crossed || closeByValue || (act_by !== null && today >= act_by)),
     recovered, evidence: [...(prior?.evidence ?? []), ...current.evidence] };

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  DAY_MS, PURCHASE_ORDER_MAIL_PREFIX, RpcError, parseMailDraftContent, validateApprovalLinkConfig,
+  DAY_MS, PURCHASE_ORDER_MAIL_PREFIX, RpcError, customerDayText, exactAmountText, parseMailDraftContent, validateApprovalLinkConfig,
   type ApprovalLinkConfig, type EndpointSummary, type MailDraftCreateRequest,
   type PurchaseRequest, type PurchaseRequestChange, type PurchaseRequestChangeResult, type PurchaseRequestPage,
   type PurchaseRequestRead, type PurchaseTerms, type QuoteCompletionDeliverable,
@@ -11,7 +11,9 @@ import {
 import { commitLocalTransaction } from './local-transaction.js';
 import { buildShareUrl, generateBearerSecret, generateEndpointId } from './ports/reception/token-primitives.js';
 import { computeBearerHmac } from './ports/reception/server-secret-pepper.js';
+import { parseApprovalLinkConfig } from './ports/reception/transformations/approval-link.js';
 import type { QuoteCompletionFiles } from './quote-completion-files.js';
+import { EARLIER_WRITING } from './customer-reminder-service.js';
 import { createMailSendClaimStore } from './storage/mail-send-claim-store.js';
 import type { PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
 import type { ApprovalIntentStore } from './storage/reception-approval-store.js';
@@ -128,12 +130,16 @@ const deliveredTotal = (offer: SupplierQuoteTerms): string | null => {
   return String(Math.floor(sum / 1000)) + (fraction ? '.' + fraction : '');
 };
 const termsOf = (row: Row): SavedTerms => JSON.parse(row.terms) as SavedTerms;
+type Writing = readonly [amount: (amount: string, currency: string) => string, day: (day: string) => string, earlier?: true];
+const WRITING: Writing = [exactAmountText, customerDayText];
 const orderNumber = (row: Row) => 'PO-' + String(row.number).padStart(5, '0');
-const orderLines = (row: Row, terms: SavedTerms) => [
+const orderLines = (row: Row, terms: SavedTerms, [amount, day]: Writing = WRITING) => [
   'Supplier ' + terms.supplier, 'Order to ' + terms.supplier_email, 'Job ' + row.job_label, terms.description,
-  'Total ' + terms.amount + ' ' + terms.currency, 'Needed by ' + terms.needed_on,
+  'Total ' + amount(terms.amount, terms.currency), 'Needed by ' + day(terms.needed_on),
   'Supplier quote ' + terms.quote.filename,
 ].join('\n');
+const reviewText = (row: Row, terms: SavedTerms, writing?: Writing) =>
+  orderLines(row, terms, writing) + '\nRequest revision ' + row.revision;
 const sent = (status?: string) => status === 'sent' || status === 'confirmed' || status === 'reconciled';
 const unsettled = (status?: string) => status !== undefined && !sent(status) && status !== 'not_sent' && status !== 'released';
 
@@ -232,6 +238,13 @@ export const createPurchaseRequests = (deps: {
       } } : {}),
     };
   };
+  /** How the approval of this request writes its total and day. Its order is held to the same words, so a draft made before an
+   *  update still matches after it. */
+  const writingOf = (row: Row, terms: SavedTerms): Writing => {
+    const link = row.endpoint_id ? endpoints.findById(row.endpoint_id) : null;
+    const asked = link && parseApprovalLinkConfig(link.metadata)?.context_raw.summary;
+    return asked === reviewText(row, terms, EARLIER_WRITING) ? EARLIER_WRITING : WRITING;
+  };
   const mailDraft = (row: Row): MailDraftCreateRequest => {
     const terms = termsOf(row);
     const number = orderNumber(row);
@@ -239,7 +252,7 @@ export const createPurchaseRequests = (deps: {
       sender_mail_instance: row.order_sender!, to: [terms.supplier_email],
       subject: 'Purchase order ' + number + ' — ' + row.job_label.slice(0, 120),
       body_format: 'text', reconciliation_id: row.order_mail!,
-      body: `Hello ${terms.supplier},\n\nPlease confirm purchase order ${number} for the following.\n\n${orderLines(row, terms)}\n\nThank you.`,
+      body: `Hello ${terms.supplier},\n\nPlease confirm purchase order ${number} for the following.\n\n${orderLines(row, terms, writingOf(row, terms))}\n\nThank you.`,
     }) };
   };
   const checkQuote = (row: Row) => {
@@ -249,7 +262,8 @@ export const createPurchaseRequests = (deps: {
     const row = byId.get(config.on_action.target_id);
     if (!row || row.endpoint_id !== endpoint || !row.expires_at || row.expires_at <= deps.now()
       || !reviewIntent(row) || !files.available(termsOf(row).quote)) return undefined;
-    const expected = linkOptions(row);
+    const terms = termsOf(row);
+    const expected = linkOptions(row, terms, writingOf(row, terms));
     if (config.on_action.on_approve_action !== 'purchase_request' || config.action_kind !== expected.action_kind
       || config.context_raw.summary !== expected.context_raw.summary
       || config.visitor_field_constraints.require_email_match !== expected.visitor_field_constraints.require_email_match) return undefined;
@@ -258,13 +272,12 @@ export const createPurchaseRequests = (deps: {
   };
   const setReview = db.prepare('UPDATE customer_job_purchase_requests SET endpoint_id=?,expires_at=? WHERE id=?');
   const setOrder = db.prepare('UPDATE customer_job_purchase_requests SET order_mail=?,order_sender=? WHERE id=?');
-  const linkOptions = (row: Row): ApprovalLinkConfig => {
-    const terms = termsOf(row);
+  const linkOptions = (row: Row, terms: SavedTerms, writing?: Writing): ApprovalLinkConfig => {
     return {
       display_name: 'Purchase request ' + orderNumber(row).slice(3),
       action_kind: 'approve_wording',
       prompt: 'Do you approve this purchase for the job?',
-      context_raw: { summary: orderLines(row, terms) + '\nRequest revision ' + row.revision },
+      context_raw: { summary: reviewText(row, terms, writing) },
       visitor_field_constraints: { name: 'optional', email: 'required', require_email_match: terms.approver_email },
       expiry_days: REVISION_EXPIRY_DAYS, on_action: { target_id: row.id, on_approve_action: 'purchase_request' },
       success_message: 'Your purchase decision has been recorded.',
@@ -274,7 +287,7 @@ export const createPurchaseRequests = (deps: {
     if (id) endpoints.revoke({ endpoint_id: id, now: deps.now(), reason: 'purchase_request_revised' });
   };
   const makeReview = (row: Row, options: ReviewOptions) => {
-    const config = linkOptions(row);
+    const config = linkOptions(row, termsOf(row));
     const invalid = validateApprovalLinkConfig(config)[0];
     if (invalid) return bad(invalid.detail);
     const now = deps.now(), expires = now + REVISION_EXPIRY_DAYS * DAY_MS;

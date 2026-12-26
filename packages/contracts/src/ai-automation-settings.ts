@@ -247,6 +247,10 @@ export interface AiAutomationLookupChoice {
 }
 
 export interface AiAutomationKnowledgeRead {
+  /** For setup only. The server recognizes a repeat of the same plain note creation. */
+  readonly note_create_request_ids?: true;
+  /** Older owner notes exist beyond the choices available for setup. */
+  readonly recent_notes_only?: true;
   /** Its notes, in its knowledge set's order, each found. */
   readonly notes: readonly AiAutomationNoteChoice[];
   /** The notes its knowledge set names that are gone from the owner's notes. */

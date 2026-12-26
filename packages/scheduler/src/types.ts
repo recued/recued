@@ -112,6 +112,10 @@ export interface Schedule {
   mailbox_sync_skip?: import('@recued/contracts').ScheduleMailboxSyncSkip;
   /** Status of the most recent run. */
   last_status: 'success' | 'error' | 'skipped' | null;
+  /** The last run, when it stopped at a step that asks and `last_status` says `skipped` for that: the list reads what
+   *  became of it (`ServerSchedule.last_held`), since a run that goes on after its answer never comes back here. The
+   *  next status drops it (`updateRun`). */
+  held_run_id?: string;
   last_error: string | null;
   /** D-268 — failures since the last success. `0` / absent ⇒ the last run
    *  succeeded, or this schedule predates D-268.

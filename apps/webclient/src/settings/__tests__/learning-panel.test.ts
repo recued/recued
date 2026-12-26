@@ -583,6 +583,17 @@ describe('Settings → Learning — what Recued has learned', () => {
       .not.toContain('→');
   });
 
+  it('names a pack\'s action as the owner knows it, and never by its id', async () => {
+    const action = 'recued_op_recued-core.qdrant.points.search';
+    const h = mountWithCases({ cases: async () => ({ cases: [learned({
+      flows: [{ tools_that_may_be_needed: ['mail.send', action], outcome: [] }],
+      action_titles: { [action]: 'Qdrant: Search points' } })] }) });
+    await h.panel.whenLoaded();
+    const text = textOf(findByAttr(h.host, LEARNING_PANEL_CASE_ATTR)!);
+    expect(text).toContain('May need: mail.send, “Qdrant: Search points”');
+    expect(text).not.toContain(action);
+  });
+
   it('says when a stored case is NOT currently used', async () => {
     // ⛔ An inert case rendered identically to a live one would misreport the
     // reach of everything on the page.
@@ -608,7 +619,7 @@ describe('Settings → Learning — what Recued has learned', () => {
     expect(empty).not.toBeNull();
     // Names the ONE way anything gets here, so empty reads as a stage rather
     // than a failure — and points back at the toggle above it.
-    expect(textOf(empty!)).toContain('only learns from the ones you answer');
+    expect(textOf(empty!)).toContain('No learned requests yet');
   });
 
   it('⛔ forgets only on the SECOND tap', async () => {
@@ -871,7 +882,7 @@ describe('Settings → Learning — make a recipe from a case', () => {
       .toBe(
         'What the Recipe should do, for what it learned: send the quarterly report (case_one)',
       );
-    expect(h.doc.activeElement).toBe(button);
+    expect(h.doc.activeElement).toBe(findByAttr(h.host, LEARNING_PANEL_DRAFT_PROMPT_ATTR));
   });
 
   it('retains the prompt and focused single-flight control through failure', async () => {
@@ -1020,7 +1031,9 @@ describe('Settings → Learning — make a recipe from a case', () => {
     let button = findByAttr(h.host, LEARNING_PANEL_DRAFT_ATTR)!;
     button.focus();
     button.dispatchClick();
-    findByAttr(h.host, LEARNING_PANEL_DRAFT_ATTR)!.dispatchClick();
+    button = findByAttr(h.host, LEARNING_PANEL_DRAFT_ATTR)!;
+    button.focus();
+    button.dispatchClick();
     await h.panel.whenDraftSettled();
 
     button = findByAttr(h.host, LEARNING_PANEL_DRAFT_ATTR)!;

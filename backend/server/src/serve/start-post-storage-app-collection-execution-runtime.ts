@@ -477,6 +477,12 @@ export const startPostStorageAppCollectionExecutionRuntime = async (
     chatLateBound: lateBound,
   });
   options.bootTrace?.mark('app-compose-complete');
+  const aiConnections = app.llmManager?.aiConnections;
+  if (aiConnections) options.postApp.postExecution.maintenance.backgroundServices.register({
+    name: 'ai-account-sign-ins',
+    kind: 'timer',
+    stop: () => aiConnections.close(),
+  });
   options.postApp.postExecution.maintenance.backgroundServices.register({
     name: 'warehouse-event-bridges',
     kind: 'emitter',
@@ -524,6 +530,8 @@ export const startPostStorageAppCollectionExecutionRuntime = async (
       cacheBlobs: app.cacheBlobs,
       warehouseBus: app.warehouseBus,
       contactStore: app.contactStoreRef,
+      // D-348 §8 slice 0 — the dark measure reads the owner's own turns once.
+      ...(app.chatStoreRef ? { chatStore: app.chatStoreRef } : {}),
       ...(app.occasionsRef ? { occasionsRef: app.occasionsRef } : {}),
       ...(app.mailFactsRef ? { mailFactsRef: app.mailFactsRef } : {}),
       ...(app.closingRecordsRef ? { closingRecordsRef: app.closingRecordsRef } : {}),

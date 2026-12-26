@@ -361,6 +361,21 @@ describe('memory.write — a claim beside the summary', () => {
     expect(tier1CallDetails('memory.write', savedClaim('Mia is my daughter', { ...DAUGHTER, object: 'owner' })).args.relationship)
       .toBe('Mia, daughter of, you');
   });
+
+  // 2026-12-23 — asked to forget a fact, the owner saw "Memory id: 5f3c1a2b-…" and could not tell which.
+  it('names the saved facts a call forgets, replaces or saves again by their words', async () => {
+    const f = fixture(), { tier1AskLabels } = buildChatToolRegistryInputs(f.deps);
+    const save = async (args: Record<string, unknown>) => (okResult<{ memory_id: string }>(await f.call('memory.write', args))).memory_id;
+    const tea = await save({ summary: 'Mia likes tea' }), work = await save({ summary: 'Mia works at Northwind' });
+    const forget = { memory_id: tea, reason: 'you asked' };
+    expect(await tier1AskLabels['memory.forget'](forget)).toEqual({ memory_id: { [tea]: 'Mia likes tea' } });
+    expect(await tier1AskLabels['memory.forget']({ memory_id: 'umem_none' })).toBeUndefined();
+    f.contacts.upsertManual({ email: 'dana@example.test', name: 'Dana Whitfield' });
+    const replacing = { ...savedClaim('Mia works with Dana', { ...DAUGHTER, object: { contact: 'dana@example.test' } }), replaces: work, despite_revoked: tea };
+    expect(await tier1AskLabels['memory.write'](replacing, ctx())).toEqual({ replaces: { [work]: 'Mia works at Northwind' }, despite_revoked: { [tea]: 'Mia likes tea' },
+      claim: { 'dana@example.test': 'Dana Whitfield' } });
+    expect(await tier1AskLabels['memory.write']({ summary: 'Mia works at Example Ltd', replaces: work }, ctx())).toEqual({ replaces: { [work]: 'Mia works at Northwind' } });
+  });
 });
 
 // ── the owner's reads, Delete and import ────────────────────────────

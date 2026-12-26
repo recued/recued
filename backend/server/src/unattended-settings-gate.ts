@@ -32,8 +32,9 @@ export interface UnattendedSettingsGate {
   }): void;
   /** Before a dish is made on, switched on, or has its settings saved while on:
    *  only one that starts on its own — its recipe has a timer or a trigger, or
-   *  the dish has a schedule or trigger of its own. */
-  assertDish(dish: DishSettings): void;
+   *  the dish has a schedule or trigger of its own. `timed` (D-419 slice 4): or it
+   *  is about to get its first schedule, asked before any is made. */
+  assertDish(dish: DishSettings, timed?: boolean): void;
 }
 
 export interface UnattendedSettingsGateDeps {
@@ -119,11 +120,11 @@ export const createUnattendedSettingsGate = (deps: UnattendedSettingsGateDeps): 
       dish?.dish_id,
     );
   },
-  assertDish: (dish) => {
+  assertDish: (dish, timed = false) => {
     if (!dish.enabled) return;
     const recipe = deps.recipeOf(dish.recipe_id);
     if (recipe === null) return;
-    if (!startsOnItsOwn(recipe) && (deps.ownRowsOf?.(dish.dish_id) ?? 0) === 0) return;
+    if (!timed && !startsOnItsOwn(recipe) && (deps.ownRowsOf?.(dish.dish_id) ?? 0) === 0) return;
     const settings = settingsOf(deps, dish);
     const missing = missingUnattendedSettings(recipe, settings);
     if (missing.length === 0) {

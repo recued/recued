@@ -49,11 +49,11 @@ const lastSegment = (value: string, windows: boolean): string => {
 };
 
 /** Whether a file name is the program's: the same name, or on Windows the same
- *  name with `.exe` or `.com`, in any case. */
+ *  name with the ending of a program or a script, in any case. */
 const namesProgram = (file: string, program: string, windows: boolean): boolean => {
   if (!windows) return file === program;
   const lower = file.toLowerCase();
-  return [program, `${program}.exe`, `${program}.com`].some((name) => name.toLowerCase() === lower);
+  return ['', '.com', '.exe', '.bat', '.cmd'].some((ending) => `${program}${ending}`.toLowerCase() === lower);
 };
 
 /** Why `path` cannot be where `binary` is, as the end of a sentence starting

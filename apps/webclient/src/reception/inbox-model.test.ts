@@ -1,11 +1,7 @@
 /** D-173 P6 - Reception Inbox projection tests. */
 
-import { describe, expect, it } from 'vitest';
-import type {
-  ArgEditField,
-  InboxItem,
-  SourceRegistration,
-} from '@recued/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ArgEditField, InboxItem, SourceRegistration } from '@recued/contracts';
 
 import {
   buildReceptionInboxApproveDispatch,
@@ -133,7 +129,7 @@ describe('D-173 P6 reception inbox - projection model', () => {
     const byKey = new Map(
       fields.map((field) => [
         field.key,
-        buildReceptionInboxFieldModel(field, item().args),
+        buildReceptionInboxFieldModel(field, item().args, 'UTC'),
       ]),
     );
 
@@ -194,6 +190,53 @@ describe('D-173 P6 reception inbox - projection model', () => {
     ).input_kind).toBe('text');
   });
 
+  /** Found 2026-12-26: the box showed Greenwich's time, and a change was read as this device's. */
+  describe('a time is shown in the zone the request names, else in this device’s', () => {
+    const BOOKING = 'recued-core/reception-scheduling.scheduling.materialize';
+    const at = Date.UTC(2027, 0, 6, 13);
+    const start = (args: Record<string, unknown>, operation_id = BOOKING) => buildReceptionInboxDetailModel(item({ operation_id, args,
+      arg_schema: { fields: [{ key: 'start_at', type: 'datetime', label: 'Slot start' }, { key: 'title', type: 'string' }] } }), NOW).fields;
+    // Named here, far from Greenwich: on a machine that runs in UTC the fault would pass.
+    beforeEach(() => { vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ timeZone: 'Asia/Tokyo' } as Intl.ResolvedDateTimeFormatOptions); });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('of an appointment, the one the visitor picked it in', () => {
+      expect(start({ start_at: at, timezone: 'Europe/Paris' })[0]).toMatchObject({ value_text: '2027-01-06T14:00', time_zone: 'Europe/Paris' });
+      expect(start({ start_at: at, timezone: 'America/Los_Angeles' })[0]).toMatchObject({ value_text: '2027-01-06T05:00' });
+    });
+
+    it('of any other call, this device’s, whatever a field called timezone says', () => {
+      const own = { value_text: '2027-01-06T22:00', time_zone: 'Asia/Tokyo' };
+      expect(start({ start_at: at })[0]).toMatchObject(own);
+      expect(start({ start_at: at, timezone: 'Central Europe' })[0]).toMatchObject(own);
+      expect(start({ start_at: at, timezone: 'Europe/Paris' }, 'acme/diary.create')[0]).toMatchObject(own);
+      expect(start({ start_at: at })[1]).toMatchObject({ time_zone: null });
+    });
+
+    it('given as text, a moment where it names its zone, and the clock time it says where it does not', () => {
+      const text = (value: string) => start({ start_at: value, timezone: 'Europe/Paris' })[0]!.value_text;
+      expect(['2027-01-06T13:00:00Z', '2027-01-06T13:00:00.000Z', '2027-01-06T08:00:00-05:00', '2027-01-06T15:00:00+0200'].map(text)).toEqual(Array(4).fill('2027-01-06T14:00'));
+      expect(text('2027-01-06T13:00:00')).toBe('2027-01-06T13:00');
+      expect(text('2027-01-06T13:00')).toBe('2027-01-06T13:00');
+      // The box takes a day with its time only, and nothing else at all.
+      expect(text('2027-01-06')).toBe('2027-01-06T00:00');
+      expect(text('next Friday')).toBe('');
+    });
+  });
+
+  it('says in words what has no box, and folds what no person can read under the technical bits', () => {
+    const detail = buildReceptionInboxDetailModel({ ...item({ operation_id: 'pack.op' }), fixed_rows: [
+      { label: 'Length', value: '60 minutes' }, { label: 'booking_request_id', value: 'e96', detail: true }, { label: 'contact_name', value: 'Ada Lind' }] }, NOW);
+    expect(detail.fixed_rows).toEqual([{ label: 'Length', value: '60 minutes' }, { label: 'Contact name', value: 'Ada Lind' }]);
+    expect(detail.technical_rows).toEqual([{ label: 'Booking request ID', value: 'e96' }, { label: 'Action', value: 'pack.op' }]);
+    // A turned-away request has no action left to name.
+    expect(buildReceptionInboxDetailModel({ ...item({ operation_id: '' }), fixed_rows: [] }, NOW)).toMatchObject({ fixed_rows: [], technical_rows: [] });
+  });
+
+  it('from an older server, has no such lines to show', () => {
+    expect(buildReceptionInboxDetailModel(item(), NOW)).toMatchObject({ fixed_rows: null, technical_rows: [], immutable_arg_keys: ['immutable_arg'] });
+  });
+
   it('marks a pending attachment approval-blocking (a self-clearing hold)', () => {
     const detail = buildReceptionInboxDetailModel(
       item({
@@ -218,6 +261,15 @@ describe('D-173 P6 reception inbox - projection model', () => {
     });
     expect(detail.approve_disabled_reason).toBe('Recued is checking the file for viruses.');
     expect(detail.immutable_arg_keys).toEqual(['immutable_arg']);
+  });
+
+  it('names the parts of a group that have no box, never the whole group', () => {
+    const detail = buildReceptionInboxDetailModel(item({
+      args: { contact_id: '42', body: { note: 'Hi', properties: { jobtitle: 'Partner', owner: '7' } } },
+      arg_schema: { fields: [{ key: 'body.properties.jobtitle', type: 'string' }] },
+    }), NOW);
+    expect(detail.fields.map(({ value }) => value)).toEqual(['Partner']);
+    expect(detail.immutable_arg_keys).toEqual(['body.note', 'body.properties.owner', 'contact_id']);
   });
 
   it('marks unscanned / flagged attachments advisory (requires acknowledgement, not blocked)', () => {

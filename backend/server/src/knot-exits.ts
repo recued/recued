@@ -10,7 +10,7 @@
  *  An exit is kept for each chain something of the owner's decided or held, beside its decisions: a run that held
  *  nothing and nothing decided publishes its outcome as before and keeps no exit, so the table grows with what was
  *  decided, never with every timer's tick. */
-import type { ExecutionSource, RunDecision, RunExitReason } from '@recued/contracts';
+import { startingEmailOf, type ExecutionSource, type RunDecision, type RunExitReason, type StartingEmail } from '@recued/contracts';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 
 import { emitRunOutcome } from './run-outcome-events.js';
@@ -90,6 +90,8 @@ export const endHeldRun = (
   input: {
     readonly run_id: string; readonly recipe_id: string; readonly dish_id?: string | null;
     readonly reason: RunExitReason; readonly error?: string; readonly run_mode?: string;
+    /** D-428 §5.3 — the email it goes back to, off its checkpoint. */
+    readonly starting_email?: StartingEmail;
   },
 ): void => {
   // D-410 ruling 23, step 23c — its knot's end first, so the knot its outcome starts finds it ended.
@@ -100,6 +102,7 @@ export const endHeldRun = (
       outcome: input.reason === 'done' ? 'completed' : 'failed', at: Date.now(), reason: input.reason,
       ...(input.error !== undefined ? { error: input.error } : {}),
       workflow: workflowOfRun(deps.workflows, input.run_id),
+      ...startingEmailOf(input),
     });
   }
   keep(deps.runDecisions, {

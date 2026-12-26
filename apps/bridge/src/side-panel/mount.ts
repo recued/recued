@@ -150,6 +150,7 @@ const approvalsRenderEqual = (
       && left.title === right.title
       && left.text === right.text
       && left.created_at === right.created_at
+      && left.owner_review?.proposal_id === right.owner_review?.proposal_id
       && left.options.length === right.options.length
       && left.options.every((option, optionIndex) => {
         const other = right.options[optionIndex];
@@ -248,6 +249,7 @@ export const mountSidePanel = (
     now: number,
   ): PairedSurfaceNodes => ({
     approvals: renderApprovalsSection(doc, state.approvals, now, {
+      serverUrl: state.pair.server_url,
       onAnswer: state.bridge_mode.approval ? opts.onAnswer : undefined,
     }),
     active: renderActive(state, now),
@@ -533,11 +535,13 @@ export const mountSidePanel = (
     }
     if (
       approvalModeChanged
+      || previous.pair.server_url !== state.pair.server_url
       || !approvalsRenderEqual(previous.approvals, state.approvals)
     ) {
       pairedNodes.approvals = replaceSurface(
         pairedNodes.approvals,
         renderApprovalsSection(doc, state.approvals, now, {
+          serverUrl: state.pair.server_url,
           onAnswer: state.bridge_mode.approval ? opts.onAnswer : undefined,
         }),
       );

@@ -179,7 +179,7 @@ export const createCustomerAccountStatementService = (deps: {
       if (typeof input.sender_mail_instance !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(input.sender_mail_instance)
         || typeof input.recipient_email !== 'string' || input.recipient_email.length > 254
         || !/^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/.test(input.recipient_email)) invalid('Choose a mail account and one customer email address.');
-      const core = customerAccountStatementLines(copy).join('\n');
+      const core = customerAccountStatementLines(copy,deps.signoffs.ownerTimeZone()).join('\n');
       const reference = CUSTOMER_ACCOUNT_STATEMENT_REFERENCE_PREFIX + hash([copy.statement_hash,input.sender_mail_instance,input.recipient_email]);
       const content = parseMailDraftContent({ sender_mail_instance: input.sender_mail_instance,to: [input.recipient_email],
         subject: `Customer account statement: ${copy.customer}`.slice(0,200),body_format: 'text',

@@ -121,15 +121,17 @@ export const TENANT_RENT_DUE_DAY_MAX = 28;
 export const TENANT_RENT_DUE_DAY_DEFAULT = 1;
 
 /** D-410 slice 12e, its fourth part — an automation chasing the rent its tenants' statements show owing (ruling 34's
- *  "Yes, asking me first" and "One day you set"): one day of the month for every tenancy, and the owner's currency,
- *  since Rental Book keeps neither; and the mailbox its reminders go from, as an invoice's do (`reminds_invoices`). */
+ *  "Yes, asking me first" and "One day you set"): one day of the month for every tenancy, since Rental Book keeps none;
+ *  the owner's currency, when it is not the one Rental Book keeps; and the mailbox its reminders go from, as an invoice's
+ *  do (`reminds_invoices`). */
 export interface AiAutomationTenantRentSetting {
   /** The mailbox the reminders go from, by its slug: one the automation reads, so a tenant's reply to one is read. */
   readonly from: string;
   /** The day of the month rent falls due, 1 to `TENANT_RENT_DUE_DAY_MAX`. Absent: the 1st. */
   readonly due_day?: number;
-  /** The owner's currency, by its code (`GBP`): every amount a reminder says is in it. */
-  readonly currency: string;
+  /** The owner's currency, by its code (`GBP`): every amount a reminder says is in it. Absent (2026-12-24): the one
+   *  Rental Book keeps, said there once for the whole pack (`aiAutomationRentCurrencyOf`). */
+  readonly currency?: string;
 }
 
 /** The day of the month a setting's rent falls due. */
@@ -141,7 +143,7 @@ const MAILBOX_SLUG = /^[a-z0-9][a-z0-9._-]{0,127}$/iu;
 
 /** The rent setting from a caller, closed: its mailbox, its day and its currency. */
 const rentOf = (value: unknown): AiAutomationTenantRentSetting | string => {
-  if (!isRecord(value)) return 'tenant_requests.rent must be an object: the mailbox its reminders go from, and your currency';
+  if (!isRecord(value)) return 'tenant_requests.rent must be an object: the mailbox its reminders go from';
   const unknown = Object.keys(value).find((key) => !['from', 'due_day', 'currency'].includes(key));
   if (unknown !== undefined) return `tenant_requests.rent does not take ${unknown}`;
   if (typeof value.from !== 'string' || !MAILBOX_SLUG.test(value.from.trim())) return 'tenant_requests.rent.from must name a mailbox';
@@ -149,10 +151,14 @@ const rentOf = (value: unknown): AiAutomationTenantRentSetting | string => {
     || value.due_day < 1 || value.due_day > TENANT_RENT_DUE_DAY_MAX)) {
     return `tenant_requests.rent.due_day is a day of the month, 1 to ${String(TENANT_RENT_DUE_DAY_MAX)}`;
   }
-  const currency = typeof value.currency === 'string' ? value.currency.trim().toUpperCase() : '';
-  if (!isTenantRentCurrency(currency)) return 'tenant_requests.rent.currency is a currency\'s three-letter code, such as GBP';
+  // Left blank: Rental Book's.
+  const currency = typeof value.currency === 'string' ? value.currency.trim().toUpperCase() : value.currency;
+  if (currency !== undefined && currency !== '' && (typeof currency !== 'string' || !isTenantRentCurrency(currency))) {
+    return 'tenant_requests.rent.currency is a currency\'s three-letter code, such as GBP';
+  }
   return {
-    from: value.from.trim(), currency,
+    from: value.from.trim(),
+    ...(currency !== undefined && currency !== '' ? { currency } : {}),
     ...(value.due_day !== undefined && value.due_day !== TENANT_RENT_DUE_DAY_DEFAULT ? { due_day: value.due_day as number } : {}),
   };
 };
@@ -311,13 +317,8 @@ export interface AiAutomationTenantRequestDoneResult {
 /** The title of a repair's notice. */
 export const AI_AUTOMATION_TENANT_REPAIR_NOTICE_TITLE = 'AI automation: a repair to arrange';
 
-/** One notice handing a repair to the owner (ruling 32's "Tell the owner"), in their words: what is wrong and for whom,
- *  each detail read, what the tenant has not said yet, whether the home cannot go without it, and the contractor named
- *  for its kind. "“Tap” is a repair to arrange, for Sam Lee in Flat 2: the kitchen tap leaks. / Where: the kitchen.
- *  Since when: Monday. / Not said yet: when someone can get in. / Your contractor for plumbing: Joe's Plumbing, 020 7946
- *  0000." The case is not handed over: its automation keeps answering the tenant, as a lead's does (§7.3). The tenant
- *  and the unit are Rental Book's, read by the server (part 2). */
-export const aiAutomationTenantRepairNotice = (input: {
+/** What a repair is told by, to the owner: its case's title, what was read of it, and whose home it is. */
+export interface AiAutomationTenantRepairTold {
   /** The case's title, as every case notice names it. */
   readonly title: string;
   /** What the case's pass has read, folded by arrival. */
@@ -326,30 +327,72 @@ export const aiAutomationTenantRepairNotice = (input: {
   /** The tenant's name, and their unit's, as Rental Book holds them. */
   readonly tenant?: string;
   readonly unit?: string;
+}
+
+const repairTextOf = (value: unknown): string | undefined => {
+  const text = typeof value === 'string' ? value.trim().replace(/[\s.]+$/u, '') : '';
+  return text === '' ? undefined : text;
+};
+
+/** "“Tap” is a repair to arrange, for Sam Lee in Flat 2: the kitchen tap leaks." */
+const repairLine = (input: AiAutomationTenantRepairTold): string => {
+  const tenant = repairTextOf(input.tenant);
+  const unit = repairTextOf(input.unit);
+  const who = tenant !== undefined && unit !== undefined ? `, for ${tenant} in ${unit}`
+    : tenant !== undefined ? `, for ${tenant}` : unit !== undefined ? `, in ${unit}` : '';
+  const repair = repairTextOf(input.variables.repair);
+  return `“${input.title}” is a repair to arrange${who}${repair !== undefined ? `: ${repair}` : ''}.`;
+};
+
+/** What the tenant has not said yet, and whether the home cannot go without it. */
+const repairOpenLines = (input: AiAutomationTenantRepairTold): string[] => {
+  const missing = TENANT_REPAIR_DETAILS.filter((name) => repairTextOf(input.variables[name]) === undefined);
+  return [
+    ...(missing.length > 0 ? [`Not said yet: ${andList(missing.map((name) => TENANT_REPAIR_DETAIL_WORDS[name]))}.`] : []),
+    ...(input.variables.essential === true ? ['The home cannot go without it.'] : []),
+  ];
+};
+
+/** 2026-12-24 — what the question about a repair's contractor opens with: the repair itself, so it is told once. The
+ *  email under it says where, since when and when someone can get in; the contractor's phone is for an owner who would
+ *  rather call. Before, a dripping tap sent the owner a notice and this question in the same second. `again` (2026-12-25):
+ *  the tenant wrote before the owner answered, and it changed the email: it says so first, and whether they corrected
+ *  what they had said, so no notice says it beside the question. */
+export const aiAutomationTenantRepairAskLead = (input: AiAutomationTenantRepairTold & {
+  readonly again?: 'corrected' | 'wrote';
+}): string => {
+  const named = aiAutomationTenantContractorFor(input.setting, input.variables.repair_kind);
+  return [
+    ...(input.again !== undefined ? [`${repairTextOf(input.tenant) ?? 'The tenant'} ${input.again === 'corrected'
+      ? 'corrected what they said' : 'wrote again'}. The email below has changed, so Recued asks you again.`] : []),
+    repairLine(input), ...repairOpenLines(input),
+    ...(named?.contractor.phone !== undefined
+      ? [`Your contractor for ${TENANT_REPAIR_KIND_WORDS[named.kind]}: ${named.contractor.name}, ${named.contractor.phone}.`] : []),
+    'The automation keeps answering the tenant.',
+  ].join('\n');
+};
+
+/** One notice handing a repair to the owner (ruling 32's "Tell the owner"), in their words: what is wrong and for whom,
+ *  each detail read, what the tenant has not said yet, whether the home cannot go without it, and the contractor named
+ *  for its kind. "“Tap” is a repair to arrange, for Sam Lee in Flat 2: the kitchen tap leaks. / Where: the kitchen.
+ *  Since when: Monday. / Not said yet: when someone can get in. / Your contractor for plumbing: Joe's Plumbing, 020 7946
+ *  0000." The case is not handed over: its automation keeps answering the tenant, as a lead's does (§7.3). The tenant
+ *  and the unit are Rental Book's, read by the server (part 2). Not sent when Recued asks about its contractor's email,
+ *  whose question tells it (`aiAutomationTenantRepairAskLead`), unless the case is Critical. */
+export const aiAutomationTenantRepairNotice = (input: AiAutomationTenantRepairTold & {
   /** D-410 slice 12e, its third part — asking the contractor by email (ruling 34): the owner is asked first, or why
    *  Recued did not offer to. Absent: no contractor with an email address is named for its kind, and the notice says
    *  only who they are, as before. */
   readonly contractor_email?: 'asked' | { readonly not_offered: string };
 }): { readonly title: string; readonly text: string } => {
-  const textOf = (value: unknown): string | undefined => {
-    const text = typeof value === 'string' ? value.trim().replace(/[\s.]+$/u, '') : '';
-    return text === '' ? undefined : text;
-  };
-  const tenant = textOf(input.tenant);
-  const unit = textOf(input.unit);
-  const who = tenant !== undefined && unit !== undefined ? `, for ${tenant} in ${unit}`
-    : tenant !== undefined ? `, for ${tenant}` : unit !== undefined ? `, in ${unit}` : '';
-  const repair = textOf(input.variables.repair);
-  const lines = [`“${input.title}” is a repair to arrange${who}${repair !== undefined ? `: ${repair}` : ''}.`];
+  const lines = [repairLine(input)];
   const details = TENANT_REPAIR_DETAILS.filter((name) => name !== 'repair').flatMap((name) => {
-    const value = textOf(input.variables[name]);
+    const value = repairTextOf(input.variables[name]);
     const words = TENANT_REPAIR_DETAIL_WORDS[name];
     return value === undefined ? [] : [`${words.charAt(0).toUpperCase()}${words.slice(1)}: ${value}.`];
   });
   if (details.length > 0) lines.push(details.join(' '));
-  const missing = TENANT_REPAIR_DETAILS.filter((name) => textOf(input.variables[name]) === undefined);
-  if (missing.length > 0) lines.push(`Not said yet: ${andList(missing.map((name) => TENANT_REPAIR_DETAIL_WORDS[name]))}.`);
-  if (input.variables.essential === true) lines.push('The home cannot go without it.');
+  lines.push(...repairOpenLines(input));
   const named = aiAutomationTenantContractorFor(input.setting, input.variables.repair_kind);
   if (named !== undefined) {
     const reach = [named.contractor.phone, named.contractor.email].filter((each): each is string => each !== undefined);

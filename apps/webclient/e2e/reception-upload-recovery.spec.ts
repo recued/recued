@@ -86,7 +86,7 @@ test('public upload replaces a rejected file with a fresh nonce and keeps visito
     await page.getByLabel('Description', { exact: true }).fill('Keep this note after a rejection.');
     const nonceBefore = await page.locator('[name="form_nonce"]').inputValue();
     const file = page.locator('[name="blob"]');
-    await expect(file).toHaveAccessibleDescription('Up to 1 KB. Accepted types: application/pdf.');
+    await expect(file).toHaveAccessibleDescription('You can upload a PDF, up to 1 KB.');
     await file.setInputFiles({ name: 'wrong.pdf', mimeType: 'image/png', buffer: Buffer.from('89504e470d0a1a0a00000000', 'hex') });
     const upload = page.getByRole('button', { name: 'Upload', exact: true });
     await expect(upload).toBeInViewport({ ratio: 1 });

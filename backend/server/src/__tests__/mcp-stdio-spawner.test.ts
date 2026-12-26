@@ -10,9 +10,17 @@
  *      pre-aborted signal rejects AbortError.
  *  Each test spawns a tiny inline node "echo MCP server" on a real pipe. */
 
-import { describe, it, expect, afterEach } from 'vitest';
-import { createStdioSpawn } from '../mcp-stdio-spawner.js';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { buildStdioMcpEnvironment, createStdioSpawn } from '../mcp-stdio-spawner.js';
+import { killProcessGroup } from '../supervision/process-group-kill.js';
 import type { StdioClientHandle } from '@recued/ingredients';
+
+vi.mock('node:child_process', { spy: true });
+vi.mock('../supervision/process-group-kill.js', () => ({ killProcessGroup: vi.fn() }));
 
 // A minimal MCP-over-stdio server: reads newline-delimited JSON-RPC from
 // stdin, answers `initialize` + `tools/call` (echoing params + a few env
@@ -104,6 +112,20 @@ describe('mcp-stdio-spawner — real subprocess', () => {
     expect(info.code).toBe(0);
   });
 
+  // D-418. The reason goes into run errors, the audit trail and the connection's
+  // saved health, and a program that can't sign in tends to quote what it was given.
+  it('hides the values it was given in what the program prints before it stops', async () => {
+    const handle = await createStdioSpawn()({
+      command: process.execPath,
+      args: ['-e', 'console.error("cannot sign in with " + process.env.WIKI_TOKEN + " on port 1"); process.exit(3)'],
+      env: { WIKI_TOKEN: 'made-up-wiki-token', LOG: '1' },
+      secrets: ['made-up-wiki-token', '1'],
+    }, {});
+    open.push(handle);
+    const closed = await new Promise<{ code?: number; reason?: string }>((resolve) => handle.onClose(resolve));
+    expect(closed).toEqual({ code: 3, reason: 'cannot sign in with *** on port 1' });
+  });
+
   it('rejects with AbortError when the spawn signal is already aborted', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -113,5 +135,61 @@ describe('mcp-stdio-spawner — real subprocess', () => {
         { signal: controller.signal },
       ),
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+// D-418. How Windows starts a program has a file of its own: `windows-program-start.test.ts`.
+describe('mcp-stdio-spawner — on Windows', () => {
+  const onWindows = <T>(act: () => T): T => {
+    const here = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try { return act(); } finally { Object.defineProperty(process, 'platform', { value: here }); }
+  };
+
+  it('starts a script through cmd.exe, which gets its line as it is', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-script-'));
+    const script = join(dir, 'npx.cmd');
+    writeFileSync(script, '', { mode: 0o755 });
+    vi.stubEnv('COMSPEC', '/bin/echo');
+    try {
+      const handle = await onWindows(() => createStdioSpawn()({ command: script, args: ['-y', 'a&b'] }, {}));
+      open.push(handle);
+      expect(await new Promise((resolve) => handle.onMessage(resolve))).toBe(`/d /e:on /v:off /s /c ""${script}" -y "a&b""`);
+      expect(spawn).toHaveBeenLastCalledWith('/bin/echo', expect.anything(), expect.objectContaining({ shell: false, windowsVerbatimArguments: true }));
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tells a program where npm and uv keep their files, and takes `Path` for `PATH`', () => {
+    vi.stubEnv('PATH', 'C:\\bin');
+    vi.stubEnv('HOME', undefined);
+    vi.stubEnv('APPDATA', 'C:\\Users\\ann\\AppData\\Roaming');
+    vi.stubEnv('LOCALAPPDATA', 'C:\\Users\\ann\\AppData\\Local');
+    try {
+      expect(buildStdioMcpEnvironment({ Path: 'D:\\own', Notes_Key: 'made-up' }, 'win32')).toEqual({
+        PATH: 'D:\\own', APPDATA: 'C:\\Users\\ann\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\ann\\AppData\\Local', Notes_Key: 'made-up',
+      });
+      expect(buildStdioMcpEnvironment({ Path: '/own' }, 'linux')).toEqual({ PATH: 'C:\\bin', Path: '/own' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('ends everything the program started, and only while it runs', async () => {
+    const handle = await createStdioSpawn()({
+      command: process.execPath, args: ['-e', 'console.log(process.pid); process.stdin.on("data", () => process.exit(0))'],
+    }, {});
+    open.push(handle);
+    const pid = Number(await new Promise<string>((resolve) => handle.onMessage(resolve)));
+    onWindows(() => handle.close());
+    expect(killProcessGroup).toHaveBeenCalledExactlyOnceWith(pid);
+    const ended = new Promise((resolve) => handle.onClose(resolve));
+    handle.send('stop');
+    await ended;
+    // Its number may be another program's by now.
+    onWindows(() => handle.close());
+    expect(killProcessGroup).toHaveBeenCalledTimes(1);
   });
 });

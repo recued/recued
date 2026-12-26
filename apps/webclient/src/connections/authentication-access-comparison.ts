@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { authenticationAccessRecheckResults, authenticationIncidentScope, isAuthenticationAccessVerification,
   type AuthenticationAccessVerification, type AuthenticationAccessResult, type AuthenticationAccessCheckKind } from '@recued/contracts';
 import type { ManagedOAuthCaller } from '../settings/managed-oauth-panel.js';
@@ -57,12 +58,12 @@ const appendComparison = (doc: Document, parent: HTMLElement, value: Authenticat
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] => { const n = doc.createElement(tag); if (text !== undefined) n.textContent = text; return n; };
   const section = node('section'); section.className = 'access-comparison'; section.setAttribute('aria-label', 'Original and recheck results'); section.setAttribute('data-access-comparison', value.recheck.id);
   section.appendChild(node('h4', 'Original and recheck results'));
-  section.appendChild(node('p', 'Comparison read: ' + new Date(value.read_at).toLocaleString() + '. Refresh this comparison after changing authentication.'));
+  section.appendChild(node('p', 'Comparison read: ' + formatClientDateTime(value.read_at) + '. Refresh this comparison after changing authentication.'));
   const clocks = node('div'); clocks.className = 'access-comparison-clocks';
   for (const [side, v] of [['original', value.original], ['recheck', value.recheck]] as const) {
     const column = node('div'); column.setAttribute('data-access-comparison-' + side, v.id); column.appendChild(node('h5', side === 'original' ? 'Original check' : 'Recheck'));
     for (const [label, timestamp] of [['Started', v.started_at], ['Finished', v.finished_at!]] as const) {
-      const p = node('p', label + ': '); const time = node('time', new Date(timestamp).toLocaleString()); time.dateTime = new Date(timestamp).toISOString(); p.appendChild(time); column.appendChild(p);
+      const p = node('p', label + ': '); const time = node('time', formatClientDateTime(timestamp)); time.dateTime = new Date(timestamp).toISOString(); p.appendChild(time); column.appendChild(p);
     }
     clocks.appendChild(column);
   }

@@ -89,6 +89,24 @@ describe('schema.org markup', () => {
     expect(purchase?.data).toEqual({ items: [{ name: 'A novel', quantity: '1', price: 'USD 29.99' }] });
   });
 
+  it('leaves out of an Order\'s item what its shop did not write, rather than keep it as `undefined`', () => {
+    // Most shops give no quantity. Kept as a field with no value, it was no plain JSON, and the order's event started
+    // no recipe (2026-12-24).
+    const html = jsonLd({
+      '@context': 'http://schema.org',
+      '@type': 'Order',
+      merchant: { '@type': 'Organization', name: 'Example Books' },
+      orderNumber: 'B-1',
+      acceptedOffer: [
+        { '@type': 'Offer', itemOffered: { '@type': 'Product', name: 'A novel' }, price: '29.99', priceCurrency: 'USD' },
+        { '@type': 'Offer', itemOffered: { '@type': 'Product', name: 'A bookmark' }, eligibleQuantity: { value: 2 } },
+        { '@type': 'Offer', price: '1.00', priceCurrency: 'USD' },
+      ],
+    });
+    const [purchase] = runStandardsPass(email({ html }), null);
+    expect(purchase?.data).toStrictEqual({ items: [{ name: 'A novel', price: 'USD 29.99' }, { name: 'A bookmark', quantity: '2' }] });
+  });
+
   it('keeps two invoices of one issuer and period apart: their numbers disagree', () => {
     const invoice = (number: string, price: string) => `<div itemscope itemtype="https://schema.org/Invoice">
       <span itemprop="provider" itemscope itemtype="https://schema.org/Organization"><span itemprop="name">Acme Power</span></span>
@@ -147,7 +165,7 @@ describe('schema.org markup', () => {
       reservationFor: {
         '@type': 'LodgingBusiness',
         name: 'Hilton San Francisco',
-        address: { '@type': 'PostalAddress', streetAddress: '333 O’Farrell St', addressLocality: 'San Francisco' },
+        address: { '@type': 'PostalAddress', streetAddress: '333 O’Farrell St', addressLocality: 'San Francisco', addressRegion: 'CA' },
       },
       checkinDate: '2027-04-11',
       checkoutDate: '2027-04-13',
@@ -171,11 +189,20 @@ describe('schema.org markup', () => {
       provider: 'Hilton San Francisco',
       confirmation_code: 'abc456',
       starts_at: null,
-      location: '333 O’Farrell St, San Francisco',
+      location: '333 O’Farrell St, San Francisco, CA',
     });
     expect(lodgingFact?.refused.map((r) => r.variable)).toEqual(['starts_at', 'ends_at']);
     expect(lodgingFact?.missing).toEqual(['starts_at']);
-    expect(lodgingFact?.data).toMatchObject({ start: '2027-04-11', end: '2027-04-13' });
+    // California is no country: "CA" would be Canada.
+    expect(lodgingFact?.data).toEqual({ for: 'Hilton San Francisco', start: '2027-04-11', end: '2027-04-13' });
+  });
+
+  it('keeps the country of a stay by its code, however its address writes it, and nothing that is not one', () => {
+    const country = (addressCountry: unknown) => (only(runStandardsPass(email({ html: jsonLd({ '@type': 'LodgingReservation', reservationNumber: 'CL-1',
+      checkinDate: '2027-02-14', reservationFor: { '@type': 'LodgingBusiness', name: 'Casa Limón', address: { '@type': 'PostalAddress', addressLocality: 'Málaga', addressCountry } } }) }), null),
+    'reservation')[0]?.data as { country?: string }).country;
+    for (const [written, code] of [['ES', 'ES'], ['es', 'ES'], ['Spain', 'ES'], [{ '@type': 'Country', name: 'Spain' }, 'ES'], ['UK', 'GB'], ['United Kingdom', 'GB'], ['USA', 'US'],
+      ['United States', 'US'], ['Costa del Sol', undefined], ['ZZ', undefined], ['EU', undefined], ['', undefined], [undefined, undefined]] as const) expect([written, country(written)]).toEqual([written, code]);
   });
 
   it('makes no fact when the identity is unread — the rest belongs to a template', () => {

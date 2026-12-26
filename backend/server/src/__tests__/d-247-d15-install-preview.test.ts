@@ -12,7 +12,7 @@
  *  assurance-shaped non-assurance this substrate refuses. */
 
 import { describe, expect, it } from 'vitest';
-import { buildPackInstallPreview } from '../pack-install-preview.js';
+import { buildPackInstallPreview, recipeTopRisk } from '../pack-install-preview.js';
 
 const recipe = (
   recipe_id: string,
@@ -47,6 +47,8 @@ describe('D-247 D15 — buildPackInstallPreview', () => {
     expect(out.will_enable.map((r) => r.recipe_id)).toEqual(['open']);
     expect(out.will_enable[0]!.name).toBe('The open');
     expect(out.hidden_count).toBe(1);
+    // …and what every one of them is called: the page lists the hidden ones too, by the slug it was given.
+    expect(out.recipe_names).toEqual([{ slug: 'open', name: 'The open' }, { slug: 'quiet', name: 'The quiet' }]);
   });
 
   it('classifies a single-op pass-through over a WRITE as an open adapter', async () => {
@@ -103,6 +105,56 @@ describe('D-247 D15 — buildPackInstallPreview', () => {
       open: recipe('open', true),
     }));
     expect(out).toEqual({ resolved: false, will_enable: [], hidden_count: 0 });
+  });
+});
+
+/** D15.1 — a recipe's level is what the most it may do needs, over every step it can run. Until 2026-12-23 a pack's own
+ *  actions had none before it was installed, so 429 of the 683 recipes the shipped packs offer were listed as "could not
+ *  be determined", 211 of which only look, and 12 that change something were listed as reading. */
+describe('D-247 D15.1 — what a recipe may do', () => {
+  const actions: Record<string, 'read' | 'write' | 'destructive'> = {
+    'recued-core.shed.list': 'read', 'recued-core.shed.add': 'write', 'recued-core.shed.empty': 'destructive',
+  };
+  const catalog = { slug: 'shed', risk_tier: 'destructive', operations: { list: { risk_tier: 'read' }, add: { risk_tier: 'write' } } };
+  const risk = (steps: unknown[], rest: Record<string, unknown> = {}) => recipeTopRisk({ ...recipe('r', true, steps), ...rest } as never, {
+    getManifest: (slug) => (slug === 'shed' ? catalog : slug === 'scale' ? { slug, risk_tier: 'read' } : undefined) as never,
+    packActionRisk: (op) => actions[op],
+  });
+  const op = (id: string) => ({ id: 's', op: id, input: {} });
+
+  it('reads its pack\'s own actions, which are in no catalog before the pack is installed', () => {
+    expect(risk([op('recued-core.shed.list')])).toBe('read');
+    expect(risk([op('recued-core.shed.list'), op('recued-core.shed.add')])).toBe('write');
+    expect(risk([op('recued-core.shed.empty'), op('core.mail.get')])).toBe('destructive');
+  });
+
+  it('⛔ is unknown when ONE step is, whatever the others do', () => {
+    expect(risk([op('core.mail.get'), op('somebody.else.unheard')])).toBeNull();
+    expect(risk([op('core.mail.get'), { id: 's', ingredient: 'nobody-knows', input: {} }])).toBeNull();
+    expect(risk([op('core.mail.get'), op('{{config.op}}')])).toBeNull();
+  });
+
+  it('goes by the action a step calls, not by the catalog that holds it', () => {
+    const call = (operation: unknown) => ({ id: 's', ingredient: 'shed', input: { operation, args: {} } });
+    expect(risk([call('list')])).toBe('read');
+    expect(risk([call('add')])).toBe('write');
+    expect(risk([call('{{config.which}}')])).toBeNull();
+    expect(risk([call('unheard')])).toBeNull();
+    expect(risk([{ id: 's', ingredient: 'scale', input: {} }])).toBe('read');
+  });
+
+  it('counts the steps that run before it and when it wakes, and reads as looking when it calls nothing', () => {
+    expect(risk([], { prefetch_steps: [op('recued-core.shed.add')] })).toBe('write');
+    expect(risk([], { trigger_steps: [op('core.mail.send')] })).toBe('write');
+    expect(risk([{ id: 's', transform: 'map' }, { id: 'g', guard: 'human-gate' }])).toBe('read');
+  });
+
+  it('is not hidden by a connection a step names', async () => {
+    // It used to be "could not be determined" for a recipe whose step picks its connection from a setting.
+    const out = await buildPackInstallPreview(manifest(['picky']), { ...deps({
+      picky: recipe('picky', true, [{ ...op('core.mail.get'), connection: '{{config.account}}' }]),
+    }), packActionRisk: (id) => actions[id] });
+    expect(out.will_enable[0]).toMatchObject({ grant_class: 'read_adapter', top_risk: 'read', operation_ids: ['core.mail.get'] });
   });
 });
 

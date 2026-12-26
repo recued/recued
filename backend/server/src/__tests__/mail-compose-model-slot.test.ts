@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { createInMemoryStore } from '@recued/cache';
 import { DRAFT_COMPOSED_MAIL_RECIPE_ID } from '@recued/contracts';
 import type { LLMConfig } from '@recued/llm';
+import { BUNDLED_FOUNDATION_RECIPES } from '../bundled-foundation.generated.js';
 import { makeExecuteHandlers } from '../execute-handler.js';
 import { preInstallFoundationPacks } from '../foundation-pack-pre-install.js';
 import { createManifestRegistry } from '../manifest-loader.js';
@@ -31,7 +32,8 @@ it('routes protected mail drafting to the selected slot after an Automatic run a
   try {
     const recipeStore = createRecipeStore(undefined, db);
     await preInstallFoundationPacks({ recipeStore });
-    expect(recipeStore.getStored(DRAFT_COMPOSED_MAIL_RECIPE_ID)).toMatchObject({ version: 2, pack_slug: 'mail-compose-foundation' });
+    expect(recipeStore.getStored(DRAFT_COMPOSED_MAIL_RECIPE_ID)).toMatchObject({
+      version: BUNDLED_FOUNDATION_RECIPES[DRAFT_COMPOSED_MAIL_RECIPE_ID]!.version, pack_slug: 'mail-compose-foundation' });
     const { handlers } = makeExecuteHandlers({
       recipeStore,
       executorConfig: { manifests: createManifestRegistry(), resolveLlmConfig: () => config, cacheStore: createInMemoryStore() },

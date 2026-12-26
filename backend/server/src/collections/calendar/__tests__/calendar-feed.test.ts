@@ -79,6 +79,61 @@ describe('published calendar feeds', () => {
     } finally { await f.close(); }
   });
 
+  // Before 2026-12-23 one such class refused the whole link. Google writes WKST with some rules, Outlook with every one.
+  it('reads the repeats Google and Outlook write for a timetable, holidays and a moved class included', async () => {
+    const fixture = newCalendarFeedFixture();
+    try {
+      const weekly = (uid: string, start: string, end: string, ...rest: string[]) =>
+        [`UID:${uid}`, `SUMMARY:${uid}`, `DTSTART;TZID=Europe/Madrid:${start}`, `DTEND;TZID=Europe/Madrid:${end}`, ...rest];
+      fixture.setFeed(calendarFeed(
+        weekly('maths', '20270111T090000', '20270111T100000', 'RRULE:FREQ=WEEKLY;UNTIL=20270131T225959Z;INTERVAL=1;BYDAY=MO,WE,FR;WKST=MO',
+          'EXDATE;TZID=Europe/Madrid:20270120T090000'),
+        weekly('maths', '20270125T160000', '20270125T170000', 'RECURRENCE-ID;TZID=Europe/Madrid:20270125T090000'),
+        // Every other week from a Wednesday: the first Monday is in the second week on.
+        weekly('lab', '20270113T140000', '20270113T160000', 'RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=2;COUNT=4;BYDAY=MO,WE'),
+      ));
+      const { events } = await fixture.read('https://calendar.example.test/term.ics', 'Term');
+      const at = (uid: string) => events.filter(({ event }) => event.ical_uid === uid)
+        .map(({ event }) => new Date(event.start_at).toLocaleString('sv-SE', { timeZone: 'Europe/Madrid' }).slice(5, 16));
+      expect(at('maths')).toEqual(['01-11 09:00', '01-13 09:00', '01-15 09:00', '01-18 09:00', '01-22 09:00', '01-25 16:00', '01-27 09:00', '01-29 09:00']);
+      expect(at('lab')).toEqual(['01-13 14:00', '01-25 14:00', '01-27 14:00', '02-08 14:00']);
+      fixture.setFeed(calendarFeed(weekly('maths', '20270111T090000', '20270111T100000', 'RRULE:FREQ=WEEKLY;WKST=XX;BYDAY=MO')));
+      await expect(fixture.read('https://calendar.example.test/term.ics', 'Term')).rejects.toMatchObject({ code: 'invalid_calendar_feed' });
+    } finally { await fixture.close(); }
+  });
+
+  // One of these refused the whole link until 2026-12-23.
+  it('reads the monthly and yearly repeats Google, Outlook and Apple write', async () => {
+    const fixture = newCalendarFeedFixture();
+    try {
+      const meeting = (uid: string, day: string, rule: string) => [`UID:${uid}`, `SUMMARY:${uid}`,
+        `DTSTART;TZID=Europe/Madrid:${day}T090000`, `DTEND;TZID=Europe/Madrid:${day}T100000`, `RRULE:${rule}`];
+      fixture.setFeed(calendarFeed(
+        meeting('first Monday', '20261207', 'FREQ=MONTHLY;WKST=SU;UNTIL=20270405T215959Z;BYDAY=1MO'),
+        meeting('first Monday, Exchange', '20261207', 'FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;COUNT=4'),
+        // Outlook's "day 31 of every month".
+        meeting('last day', '20261231', 'FREQ=MONTHLY;COUNT=3;BYMONTHDAY=-1'),
+        meeting('last weekday', '20261231', 'FREQ=MONTHLY;INTERVAL=2;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1'),
+        meeting('the 31st', '20261231', 'FREQ=MONTHLY;COUNT=3'),
+        meeting('last Monday in May', '20260525', 'FREQ=YEARLY;BYMONTH=5;BYDAY=-1MO'),
+      ));
+      const { events } = await fixture.read('https://calendar.example.test/office.ics', 'Office');
+      const at = (uid: string) => events.filter(({ event }) => event.ical_uid === uid)
+        .map(({ event }) => new Date(event.start_at).toLocaleString('sv-SE', { timeZone: 'Europe/Madrid' }).slice(2, 16));
+      expect(at('first Monday')).toEqual(['26-12-07 09:00', '27-01-04 09:00', '27-02-01 09:00', '27-03-01 09:00', '27-04-05 09:00']);
+      expect(at('first Monday, Exchange')).toEqual(['26-12-07 09:00', '27-01-04 09:00', '27-02-01 09:00', '27-03-01 09:00']);
+      expect(at('last day')).toEqual(['26-12-31 09:00', '27-01-31 09:00', '27-02-28 09:00']);
+      expect(at('last weekday')).toEqual(['26-12-31 09:00', '27-02-26 09:00', '27-04-30 09:00']);
+      expect(at('the 31st')).toEqual(['26-12-31 09:00', '27-01-31 09:00', '27-03-31 09:00']);
+      expect(at('last Monday in May')).toEqual(['27-05-31 09:00']);
+      for (const rule of ['FREQ=YEARLY;BYWEEKNO=20', 'FREQ=MONTHLY;BYDAY=6MO', 'FREQ=MONTHLY;BYMONTHDAY=32', 'FREQ=MONTHLY;BYMONTHDAY=1,', 'FREQ=YEARLY;BYMONTH=13',
+        'FREQ=WEEKLY;BYDAY=1MO', 'FREQ=WEEKLY;BYMONTHDAY=3', 'FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0']) {
+        fixture.setFeed(calendarFeed(meeting('unreadable', '20261207', rule)));
+        await expect(fixture.read('https://calendar.example.test/office.ics', 'Office'), rule).rejects.toMatchObject({ code: 'invalid_calendar_feed' });
+      }
+    } finally { await fixture.close(); }
+  });
+
   it('keeps the previous snapshot if a row fails to persist during refresh', async () => {
     const f = newCalendarFeedFixture();
     try {

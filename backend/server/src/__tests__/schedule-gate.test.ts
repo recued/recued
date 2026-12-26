@@ -161,6 +161,17 @@ describe('updateSchedule — gate admission', () => {
       }),
     ).not.toThrow();
   });
+
+  it('says why a change that needs room was not saved', () => {
+    const deps: ScheduleHandlerDeps = { store, instanceId: 'inst-1', gate, cronFloorMs: 60_000 };
+    const { schedule_id } = createSchedule(deps, { recipe_id: 'deal-risk', cron_expression: '0 9 * * 1', enabled: true }).schedule;
+    const longer = () => updateSchedule(deps, schedule_id, { cron_expression: '30 14 * * 2,4' });
+    gate.setUsed(gate.info().blockedAt);
+    expect(longer).toThrow('There is no room to save the schedule change. Free up space on the server, then try again.');
+    gate.halt('crash_halt');
+    expect(longer).toThrow('The server has stopped saving changes, so the schedule stays as it was.');
+    expect(store.get(schedule_id)?.cron_expression).toBe('0 9 * * 1');
+  });
 });
 
 describe('deleteSchedule — gate sync on delete', () => {

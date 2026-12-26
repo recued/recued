@@ -1,12 +1,14 @@
 /** D-324 — the reminder wiring: the `core.reminder.*` dispatchers the kernel
- *  adapter calls, and the minute service that rings them.
+ *  adapter calls, and the minute service that rings them. And (2026-12-24) the
+ *  minute services of D-269's own: the alerts before calendar events, and the
+ *  reminders of tasks, promises and bookings.
  *
- *  Both read the owner's zone and quiet hours per call, not once: the owner can
+ *  All read the owner's zone and quiet hours per call, not once: the owner can
  *  change either while the server runs, and a reminder set after the change must
  *  be worded and held by the new one. */
 
 import type Database from 'better-sqlite3';
-import { resolveServerTimeZone, shouldSuppressForQuietHours, reminderMailReference, type Task } from '@recued/contracts';
+import { resolveServerTimeZone, shouldSuppressForQuietHours, reminderMailReference, type QuietHoursDigest, type Task } from '@recued/contracts';
 
 import { handleNotificationSend, type NotificationDeps } from '../../notification-handler.js';
 import {
@@ -18,11 +20,16 @@ import {
 import { createReminderDispatchers, type ReminderDispatchers } from '../../reminders/reminder-service.js';
 import { moveReminderTasks, type ReminderTaskMoveDeps } from '../../reminders/reminder-task-move.js';
 import { createQuietHoursStore, type QuietHoursStore } from '../../storage/quiet-hours-store.js';
+import { createReminderLedgerStore } from '../../storage/reminder-ledger-store.js';
 import { createReminderStore } from '../../storage/reminder-store.js';
 import { createServerTimeZoneStore, type ServerTimeZoneStore } from '../../storage/server-timezone-store.js';
 import { createWorkEntityStore, type WorkEntityStore } from '../../storage/work-entity-store.js';
 import { createInstanceStore } from '../../collections/instance-store.js';
+import { calendarAlertReader, sendCalendarAlerts, type CalendarAlertDeps } from '../../collections/calendar/event-alerts.js';
 import { collectionTableName, createCollectionTable } from '../../collections/table.js';
+import type { NotificationKindPolicyStore } from '../../storage/notification-kind-policy-store.js';
+import { markOwnerDue, sendWorkReminders, type WorkReminderDeps } from '../../work-entity-reminder-sweep.js';
+import type { OccasionEventFacts } from '../../situations/occasion-calendar-sync.js';
 import type { BackgroundServiceRegistry } from './wire-background-services.js';
 import type { BrowserReminderPush } from '../../reminders/browser-reminder-push.js';
 import { reminderTimeBeforeEvent, type CalendarReminderReader } from '../../reminders/calendar-event-reminders.js';
@@ -182,4 +189,66 @@ export const wireReminderDelivery = async (
     return delivery.stop();
   } });
   return delivery;
+};
+
+/** What the minute services of D-269's reminders are given alike. */
+type MinuteReminderDeps = Pick<ReminderWiringDeps, 'db' | 'serverTimeZoneStore' | 'quietHoursStore' | 'now'> & {
+  registry: Pick<BackgroundServiceRegistry, 'registerInterval'>;
+  policies: Pick<NotificationKindPolicyStore, 'get'>;
+  /** D-188 — nothing goes out while paused or locked: the first minute after sends what is still ahead. */
+  mayDeliver: () => boolean;
+  notify: (message: { title: string; text: string }) => void;
+};
+
+/** 2026-12-24 — the minute service of the alerts before calendar events (`event-alerts.ts`). */
+export const wireCalendarAlerts = (deps: MinuteReminderDeps & { occasionEvents?: OccasionEventFacts }): void => {
+  const { zone, quiet } = settingsOf(deps);
+  const timeZone = (): string => ownerZone(zone);
+  const send: CalendarAlertDeps = {
+    read: calendarAlertReader(deps.db, deps.occasionEvents ? { usualFor: deps.occasionEvents.usualAlert } : {}),
+    usual: () => deps.policies.get('calendar'),
+    timeZone,
+    isQuiet: instant => shouldSuppressForQuietHours({ policy: quiet.read(), instant, timeZone: timeZone() }),
+    ...(deps.occasionEvents ? { isPrivate: deps.occasionEvents.isPrivate } : {}),
+    ledger: createReminderLedgerStore(deps.db),
+    notify: deps.notify,
+    ...(deps.now ? { now: deps.now } : {}),
+  };
+  deps.registry.registerInterval({ name: 'calendar-alerts', intervalMs: 60_000, fireImmediate: true,
+    tick: () => { if (deps.mayDeliver()) sendCalendarAlerts(send); } });
+};
+
+/** 2026-12-25 — what the task and promise handlers call when the owner sets a date themself (`markOwnerDue`). */
+export const wireOwnerDueMark = (deps: Pick<MinuteReminderDeps, 'db' | 'policies' | 'serverTimeZoneStore' | 'now'>) => {
+  const { zone } = settingsOf(deps), ledger = createReminderLedgerStore(deps.db);
+  return (kind: 'task' | 'commitment', id: string, due_at: number): void => markOwnerDue({
+    policy: of => deps.policies.get(of), timeZone: () => ownerZone(zone), ledger, ...(deps.now ? { now: deps.now } : {}),
+  }, kind, id, due_at);
+};
+
+/** 2026-12-24 — the minute service of the reminders of tasks, promises and bookings, and of the card at the end of quiet hours
+ *  (`work-entity-reminder-sweep.ts`). */
+export const wireWorkReminders = (deps: MinuteReminderDeps & {
+  quietHoursStore: Pick<QuietHoursStore, 'read' | 'readQuietSince' | 'writeQuietSince'>;
+  workEntityStore: Pick<WorkEntityStore, 'listDueBetween'>;
+  onQuietHoursEnded: (digest: QuietHoursDigest) => void;
+}): void => {
+  const { zone, quiet } = settingsOf(deps);
+  const timeZone = (): string => ownerZone(zone);
+  const send: WorkReminderDeps = {
+    due: (kind, from, until) => deps.workEntityStore.listDueBetween(kind, from, until),
+    policy: kind => deps.policies.get(kind),
+    timeZone,
+    quiet: {
+      isActive: instant => shouldSuppressForQuietHours({ policy: quiet.read(), instant, timeZone: timeZone() }),
+      since: () => deps.quietHoursStore.readQuietSince(),
+      mark: since => deps.quietHoursStore.writeQuietSince(since),
+      ended: deps.onQuietHoursEnded,
+    },
+    ledger: createReminderLedgerStore(deps.db),
+    notify: deps.notify,
+    ...(deps.now ? { now: deps.now } : {}),
+  };
+  deps.registry.registerInterval({ name: 'work-reminders', intervalMs: 60_000, fireImmediate: true,
+    tick: () => { if (deps.mayDeliver()) sendWorkReminders(send); } });
 };

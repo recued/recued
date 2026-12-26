@@ -404,9 +404,31 @@ export interface WebhookProfileDescriptor {
    *  readiness looked up as `api`, so a managed Telegram webhook registered and
    *  could never be switched on; and its deletion closed nothing. */
   paired_connection_kind?: WebhookPairedConnectionKind;
+  /** D-201 Slice 10CC (the owner's ruling of 2026-12-24) — a sender of this
+   *  profile can stand in the owner's own network: a program or device of
+   *  theirs, or a service they host. Its webhook may be given an address there
+   *  and needs no public one. Absent, the sender is always the vendor's own
+   *  service on the internet. */
+  own_network_sender?: true;
   /** Optional profile-specific handshake labels understood by trusted core. */
   handshakes: readonly string[];
 }
+
+/** D-201 Slice 10CC — may a webhook of this profile and mode take messages from
+ *  the owner's own network? Only one the owner registers by hand: a managed or
+ *  operation-bound address is registered at a service on the internet. */
+export const webhookOwnNetworkSupported = (
+  profile: Pick<WebhookProfileDescriptor, 'own_network_sender'>,
+  mode: WebhookRegistrationMode,
+): boolean => mode === 'manual' && profile.own_network_sender === true;
+
+/** D-201 Slice 10CC — was a webhook's sender given an address in the owner's
+ *  own network? Those are plain http on the server's LAN listener, and a
+ *  public address is always https, so the confirmed address says it. */
+export const isOwnNetworkWebhookUrl = (
+  confirmedEndpointUrl: string | null,
+): confirmedEndpointUrl is string => confirmedEndpointUrl !== null
+  && confirmedEndpointUrl.startsWith('http://');
 
 /** D-201 Slice 10AW (10AS finding 8) — the kinds of connection a webhook can
  *  pair with. */
@@ -800,6 +822,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: STABLE_PROVIDER_ID_DEDUPLICATION,
     managed_registration_requires_connection: true,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -841,6 +864,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: STABLE_PROVIDER_ID_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -864,6 +888,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: RECEIVED_AT_BODY_WINDOW_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -887,6 +912,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: RECEIVED_AT_BODY_WINDOW_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -910,6 +936,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: SIGNED_TIMESTAMP_BODY_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -933,6 +960,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: RECEIVED_AT_BODY_WINDOW_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
   {
@@ -987,6 +1015,7 @@ const WEBHOOK_PROFILE_DESCRIPTOR_LIST = [
     max_events_per_delivery: 1,
     deduplication: STABLE_PROVIDER_ID_OR_SIGNED_TIMESTAMP_BODY_DEDUPLICATION,
     managed_registration_requires_connection: false,
+    own_network_sender: true,
     handshakes: [],
   },
 ] as const satisfies readonly WebhookProfileDescriptor[];
@@ -1807,7 +1836,9 @@ export interface WebhookIngressRecord {
   registration_mode: WebhookRegistrationMode;
   remote_endpoint_id: string | null;
   /** Canonical endpoint the owner last confirmed at the vendor. Server-only
-   * registration evidence; never accepted from a wire create/update payload. */
+   * registration evidence; never accepted from a wire create/update payload.
+   * D-201 Slice 10CC — or the address in their own network the owner gave the
+   * sender (`isOwnNetworkWebhookUrl`). */
   confirmed_endpoint_url: string | null;
   selected_event_types: readonly string[];
   registration_state: WebhookRegistrationState;
@@ -1852,8 +1883,16 @@ export type WebhookIngressReadinessBlocker =
   | 'paired_connection_unavailable'
   | 'paired_connection_rebind_required'
   | 'listener_unavailable'
+  /** D-201 Slice 10CC — `webhooks_enabled` is off, so nothing from the
+   *  internet is taken. It read `listener_unavailable`, which names no way
+   *  on. */
+  | 'webhooks_switched_off'
   | 'public_url_unavailable'
   | 'public_reachability_disabled'
+  /** D-201 Slice 10CC — LAN is off for `/webhooks` on the Exposure grid, or
+   *  nothing listens in the owner's own network. */
+  | 'own_network_disabled'
+  | 'own_network_listener_unavailable'
   | 'tls_unavailable'
   | 'clock_unverified'
   | 'vault_locked'
@@ -1865,7 +1904,8 @@ export interface WebhookIngressReadinessView {
   registration_complete: boolean;
   /** Manual/managed endpoint mode: the trusted current endpoint equals the
    * exact endpoint last confirmed at the vendor. Operation-bound mode has no
-   * durable remote endpoint object and reports true here. */
+   * durable remote endpoint object and reports true here. D-201 Slice 10CC — an
+   * address in the owner's own network: the server still has it. */
   registration_endpoint_matches: boolean;
   event_selection_complete: boolean;
   /** Persisted prerequisites only. Kept separate from the live runtime gate so
@@ -1891,7 +1931,45 @@ export interface WebhookIngressReadinessView {
    * Confirm/enable still revalidate decrypted credential shapes so legacy
    * invalid ciphertext metadata cannot make the mutation succeed. */
   can_enable: boolean;
+  /** D-201 Slice 10CC — for the address the sender was given: the public one,
+   *  or one in the owner's own network. Until the owner says which, and when
+   *  both can serve, neither side's: `public_blockers` and
+   *  `own_network.blockers` hold those. */
   blockers: readonly WebhookIngressReadinessBlocker[];
+  /** D-201 Slice 10CC — what keeps messages from the internet out now,
+   *  whichever address the sender was given. Absent from an older server. */
+  public_blockers?: readonly WebhookIngressReadinessBlocker[];
+}
+
+/** D-201 Slice 10CC — one address in the owner's own network. */
+export interface WebhookOwnNetworkAddress {
+  url: string;
+  /** `network`: the server's address in the home or office network.
+   *  `private_link`: its address on a private link such as Tailscale.
+   *  `computer`: for a program on the server's own computer.
+   *  `set_by_owner`: a plain http address the owner gave the server
+   *  (`RECUED_PUBLIC_BASE_URL`). */
+  kind: 'network' | 'private_link' | 'computer' | 'set_by_owner';
+}
+
+/** D-201 Slice 10CC (the owner's ruling of 2026-12-24: a webhook may be public,
+ *  and "internal should also work too") — taking a webhook's messages from the
+ *  owner's own network, such as from Home Assistant, a NAS or a phone on the
+ *  home Wi-Fi. It needs no public address and takes nothing from the
+ *  internet. */
+export interface WebhookOwnNetworkView {
+  /** The addresses a sender there can post to, best first. Derived by the
+   *  server, never from a client's Host header. */
+  addresses: readonly WebhookOwnNetworkAddress[];
+  /** The one the owner gave the sender; null until they say so, and while the
+   *  sender has the public address. */
+  confirmed_url: string | null;
+  /** What keeps messages from the own network out now, whichever address the
+   *  sender was given. */
+  blockers: readonly WebhookIngressReadinessBlocker[];
+  /** The server runs in a container, so it cannot see the address its computer
+   *  has in the owner's network. */
+  in_container?: true;
 }
 
 export type WebhookIngressHealthStatus =
@@ -1959,6 +2037,10 @@ export interface WebhookIngressView {
    * configuration. Null means reachability/TLS must be fixed before enablement.
    * It is never derived from a client Host header. */
   endpoint_url: string | null;
+  /** D-201 Slice 10CC — its addresses in the owner's own network. Absent when
+   *  its sender is always on the internet (`webhookOwnNetworkSupported`), and
+   *  from a server older than 10CC. */
+  own_network?: WebhookOwnNetworkView;
   remote_endpoint_id: string | null;
   selected_event_types: readonly string[];
   registration_state: WebhookRegistrationState;
@@ -2159,6 +2241,11 @@ export interface WebhookIngressCredentialRetireRequest {
 
 export interface WebhookIngressManualConfirmRequest {
   ingress_id: string;
+  /** D-201 Slice 10CC — which of the addresses the server offers the owner gave
+   *  the sender: `endpoint_url`, or one of `own_network.addresses`. The server
+   *  takes only one it derives itself at that moment. Absent, the public
+   *  one. */
+  endpoint_url?: string;
 }
 
 /** Owner-triggered reconciliation of one bounded managed-endpoint adapter.

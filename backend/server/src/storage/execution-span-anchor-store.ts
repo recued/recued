@@ -159,6 +159,9 @@ export const ensureExecutionSpanAnchorSchema = (
       -- from the root alone once several turns share one root.
       origin_turn_id   TEXT,
       created_at       INTEGER NOT NULL,
+      -- Set on a turn Recued carried on itself (SpanCarriedOn); NULL on one
+      -- the owner's words opened or continued.
+      carried_on       TEXT,
       PRIMARY KEY (session_id, turn_id),
       FOREIGN KEY (root_request_id)
         REFERENCES execution_span_roots (root_request_id) ON DELETE CASCADE
@@ -166,7 +169,18 @@ export const ensureExecutionSpanAnchorSchema = (
     CREATE INDEX IF NOT EXISTS idx_execution_span_anchors_root
       ON execution_span_anchors (root_request_id, created_at);
   `);
+  // A table made before 2026-12-25.
+  const columns = db.prepare('PRAGMA table_info(execution_span_anchors)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'carried_on')) {
+    db.exec('ALTER TABLE execution_span_anchors ADD COLUMN carried_on TEXT');
+  }
 };
+
+/** 2026-12-25 — a turn Recued carried on itself with the answer to a held call (D-337), not one the
+ *  owner's words opened: more of the same work, so the learner reads it as one job with the turn it
+ *  continues. `several`: its answers were to calls of several requests, so what it did belongs to
+ *  none of them alone. */
+export type SpanCarriedOn = 'one' | 'several';
 
 export interface SpanRoot {
   root_request_id: string;
@@ -180,6 +194,7 @@ export interface SpanAnchor {
   turn_id: string;
   root_request_id: string;
   origin_turn_id?: string;
+  carried_on?: SpanCarriedOn;
   created_at: number;
 }
 
@@ -200,6 +215,7 @@ export interface AnchorTurnInput {
   /** The turn this one continues from. Omit only for a span-opening turn,
    *  which {@link ExecutionSpanAnchorStore.openSpan} already anchors. */
   origin_turn_id?: string;
+  carried_on?: SpanCarriedOn;
   now?: number;
 }
 
@@ -245,6 +261,7 @@ interface AnchorRow {
   turn_id: string;
   root_request_id: string;
   origin_turn_id: string | null;
+  carried_on: string | null;
   created_at: number;
 }
 
@@ -253,6 +270,7 @@ const anchorFromRow = (row: AnchorRow): SpanAnchor => ({
   turn_id: row.turn_id,
   root_request_id: row.root_request_id,
   ...(row.origin_turn_id !== null ? { origin_turn_id: row.origin_turn_id } : {}),
+  ...(row.carried_on === 'one' || row.carried_on === 'several' ? { carried_on: row.carried_on } : {}),
   created_at: row.created_at,
 });
 
@@ -276,9 +294,9 @@ export const createExecutionSpanAnchorStore = (
    *  enforcement point. */
   const insertAnchor = db.prepare(`
     INSERT INTO execution_span_anchors (
-      session_id, turn_id, root_request_id, origin_turn_id, created_at
+      session_id, turn_id, root_request_id, origin_turn_id, carried_on, created_at
     ) VALUES (
-      @session_id, @turn_id, @root_request_id, @origin_turn_id, @created_at
+      @session_id, @turn_id, @root_request_id, @origin_turn_id, @carried_on, @created_at
     )
     ON CONFLICT (session_id, turn_id) DO NOTHING
   `);
@@ -334,6 +352,7 @@ export const createExecutionSpanAnchorStore = (
         turn_id: input.turn_id,
         root_request_id: input.root_request_id,
         origin_turn_id: null,
+        carried_on: null,
         created_at,
       });
     },
@@ -344,6 +363,7 @@ export const createExecutionSpanAnchorStore = (
         turn_id: input.turn_id,
         root_request_id: input.root_request_id,
         origin_turn_id: input.origin_turn_id ?? null,
+        carried_on: input.carried_on ?? null,
         created_at: input.now ?? Date.now(),
       });
       return result.changes > 0;

@@ -135,7 +135,7 @@ export const createMonthlyDocumentRequests = (deps: {
 
   const labelsFor = (id: string, cursor?: string, label?: string) => records.ownerSearch({
     owner: DOCUMENT_INTAKE_OWNER, entity: DOCUMENT_INTAKE_ITEM,
-    filters: { request_ref: 'request/' + id, ...(label === undefined ? {} : { label }) },
+    filters: { request_ref: 'request/' + id, ...(label === undefined ? {} : { label }) }, sort: '_record.created_at',
     limit: label === undefined ? 50 : 1, ...(cursor ? { cursor } : {}),
   });
   const template = (target: DocumentUploadTarget, cursor?: string): MonthlyDocumentTemplate => {

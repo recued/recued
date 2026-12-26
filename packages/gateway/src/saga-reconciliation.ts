@@ -58,6 +58,7 @@
 
 import type { Commit, IngredientManifest } from '@recued/contracts';
 import { RISK_TIER_RANK, describeCatalogOperation } from '@recued/contracts';
+import { momentInWords } from './in-doubt-reconciliation.js';
 import type {
   Answer,
   AskHandlerFn,
@@ -145,6 +146,8 @@ export interface TornSagaWrite {
 export interface TornSaga {
   run_id: string;
   recipe_id: string;
+  /** Its title, when the host knows one: the ask names the workflow by it. */
+  recipe_title?: string;
   /** Confirmed-landed (status `succeeded`) catalog writes —
    *  write/admin/destructive tier, plus unclassified non-GET api
    *  dispatches. ≥1 entry by construction (else `detectTornSaga`
@@ -161,11 +164,12 @@ export interface TornSaga {
    *  `in_doubt` branch, on the same commit, with the same manifest getter — the
    *  branch just `continue`d before reaching it. So the ask could only ever say
    *  "1 call crashed unconfirmed" while holding everything needed to say which.
-   *  Null for a non-catalog commit, exactly as for any unclassifiable dispatch. */
-  uncertain: { commit_id: string; ingredient: string; write: TornSagaWrite | null }[];
+   *  Null for a non-catalog commit, exactly as for any unclassifiable dispatch: it has its ingredient's `name`, when that
+   *  says more than its id. */
+  uncertain: { commit_id: string; ingredient: string; write: TornSagaWrite | null; name?: string }[];
   /** Other landed side-effect commits (`kind: 'action'`, non-catalog)
    *  — mentioned for honesty, never compensable here. */
-  other_actions: { commit_id: string; ingredient: string }[];
+  other_actions: { commit_id: string; ingredient: string; name?: string }[];
 }
 
 /** True when the manifest is catalog-form with a REST surface — the
@@ -181,20 +185,24 @@ const isCatalogManifest = (
 /** Reverse-map a commit's wire `(method, path)` onto the catalog's
  *  REST `executes` table. Returns every matching op key — the shipped
  *  catalogs collide on reads (Salesforce's three SOQL searches share
- *  `GET /query`), so a multi-match is a real, expected shape. */
+ *  `GET /query`), so a multi-match is a real, expected shape.
+ *
+ *  Every GraphQL operation is a POST to one path, its reads too: the
+ *  document it sent is what tells them apart (D-428 § 5.3; before, a run
+ *  that stopped after reading a Shopify order told its owner that "2 changes
+ *  had already gone through: POST /admin/api/…"). */
 const matchOperations = (
   manifest: IngredientManifest,
   method: string,
   path: string,
+  document: unknown,
 ): string[] => {
   const executes = manifest.surfaces?.api?.executes ?? {};
   const matches: string[] = [];
   for (const [key, binding] of Object.entries(executes)) {
-    const b = binding as { kind?: unknown; method?: unknown; path_template?: unknown };
-    if (b.kind !== 'rest') continue;
-    if (b.method !== method) continue;
-    if (b.path_template !== path) continue;
-    matches.push(key);
+    const b = binding as { kind?: unknown; method?: unknown; path_template?: unknown; endpoint_path?: unknown; query?: unknown };
+    if (b.kind === 'rest' ? b.method === method && b.path_template === path
+      : b.kind === 'graphql' && b.endpoint_path === path && b.query === document) matches.push(key);
   }
   return matches;
 };
@@ -213,7 +221,8 @@ const classifyCatalogWrite = (
   const connection =
     typeof args.connection === 'string' ? args.connection : '';
 
-  const matches = matchOperations(manifest, method, path);
+  const document = args['body.query'];
+  const matches = matchOperations(manifest, method, path, document);
   if (matches.length === 0) {
     // Unclassified non-GET api dispatch — the binding came FROM the
     // manifest at dispatch time, so a miss here means the manifest
@@ -229,7 +238,12 @@ const classifyCatalogWrite = (
     // catalog ever declares a side-effecting GET, revisit — persisted
     // per-commit operation metadata (stepMeta → commit `detail`) is the
     // drift-proof classification follow-on.
-    if (method === 'GET') return null;
+    // Where the catalog sends its GraphQL documents, one that opens as a query (after its comments) is read-shaped like
+    // a GET. Anywhere else, a field called "query" is only that.
+    const graphql = Object.values(manifest.surfaces?.api?.executes ?? {})
+      .some((binding) => binding.kind === 'graphql' && binding.endpoint_path === path);
+    const opening = graphql && typeof document === 'string' ? document.replace(/^(?:[\s,]|#[^\n\r]*)*/u, '') : '';
+    if (method === 'GET' || /^(?:query\b|\{)/u.test(opening)) return null;
     return {
       commit_id: commit.commit_id,
       operation_key: '',
@@ -277,8 +291,14 @@ const classifyCatalogWrite = (
  *  The caller is responsible for the run-level trigger predicate
  *  (terminal failure, not awaiting approval, not trigger-skipped) —
  *  this function only answers "did writes land before it died?". */
-/** Name one commit's operation for an owner-facing ask, or null when it is not
- *  a classifiable catalog dispatch. Shared with the in-doubt leaf so both asks
+/** What an ingredient's manifest calls it ("Send mail"), when that says more than its id. */
+const manifestName = (slug: string, manifest: IngredientManifest | undefined): string | undefined => {
+  const name = (manifest?.name as string | undefined)?.trim();
+  return name === undefined || name === '' || name === slug ? undefined : name;
+};
+
+/** Name one commit's operation for an owner-facing ask: a catalog write by what it does ("Create deal · HubSpot"), any other
+ *  call by its ingredient's name (2026-12-25; the ask said "mail-send"), or null. Shared with the in-doubt leaf so both asks
  *  describe a call the same way. */
 export const describeCommitOperation = (
   commit: Commit,
@@ -286,12 +306,14 @@ export const describeCommitOperation = (
 ): string | null => {
   const manifest = getManifest(commit.ingredient);
   const write = isCatalogManifest(manifest) ? classifyCatalogWrite(commit, manifest) : null;
-  return write === null ? null : describeWrite(write);
+  return write === null ? manifestName(commit.ingredient, manifest) ?? null : describeWrite(write);
 };
 
 export const detectTornSaga = (input: {
   run_id: string;
   recipe_id: string;
+  /** The workflow's title, as its owner knows it. */
+  recipe_title?: string | undefined;
   /** The run's commits, any order. */
   commits: readonly Commit[];
   /** Manifest lookup for classification; `undefined` for an unknown
@@ -313,10 +335,12 @@ export const detectTornSaga = (input: {
       ? classifyCatalogWrite(commit, manifest)
       : null;
     if (commit.status === 'in_doubt') {
+      const name = write === null ? manifestName(commit.ingredient, manifest) : undefined;
       uncertain.push({
         commit_id: commit.commit_id,
         ingredient: commit.ingredient,
         write,
+        ...(name === undefined ? {} : { name }),
       });
       continue;
     }
@@ -329,9 +353,11 @@ export const detectTornSaga = (input: {
       continue;
     }
     if (commit.status === 'succeeded' && commit.kind === 'action') {
+      const name = manifestName(commit.ingredient, manifest);
       other.push({
         commit_id: commit.commit_id,
         ingredient: commit.ingredient,
+        ...(name === undefined ? {} : { name }),
       });
     }
   }
@@ -340,6 +366,7 @@ export const detectTornSaga = (input: {
   return {
     run_id: input.run_id,
     recipe_id: input.recipe_id,
+    ...(input.recipe_title === undefined ? {} : { recipe_title: input.recipe_title }),
     landed_writes: landed,
     failed_writes: failed,
     uncertain,
@@ -444,9 +471,13 @@ const plural = (n: number, word: string): string =>
  *  identifier carries a recognisable verb and entity, and the exact
  *  `operation_id` when it does not — which is what this ask printed for every
  *  write before. Never both; the id stays the audit record, not the sentence. */
-const describeWrite = (write: TornSagaWrite): string =>
-  describeCatalogOperation({ operation_key: write.operation_key,
+const describeWrite = (write: TornSagaWrite): string => {
+  // `order.note.update`: the last part is what was done, all before it to what ("Update order note · Shopify").
+  const parts = write.operation_key.split('.');
+  const action = parts.pop();
+  return describeCatalogOperation({ operation_key: parts.length > 0 ? `${parts.join('_')}.${action}` : write.operation_key,
     operation_id: write.operation_id, catalog_slug: write.catalog_slug });
+};
 
 export const buildSagaAsk = (
   saga: TornSaga,
@@ -456,65 +487,48 @@ export const buildSagaAsk = (
   // would leave one sentence in English beside two in identifiers, which reads
   // worse than either alone. `describeWrite` falls back to the exact id, so an
   // uncomposable op still appears exactly as it does today.
-  const landedLines = saga.landed_writes.map((w) => {
-    const at = new Date(w.dispatched_at).toISOString();
-    return `${describeWrite(w)} on '${w.connection_name}' at ${at}`;
-  });
+  // 2026-12-25 — said for the owner: "Recipe 'x' failed", "crashed unconfirmed", "side-effect", ids and
+  // "2026-12-25T20:29:11.133Z" are gone. ⛔ "Re-run the recipe" as the way to the failed part is too: a run starts at its
+  // first step, so it does the part that went through again.
+  const where = (w: TornSagaWrite): string => `${describeWrite(w)}${w.connection_name === '' ? '' : ` (${w.connection_name})`}`;
+  const landed = saga.landed_writes.length;
   const compensable = saga.landed_writes.filter((w) =>
     plans.has(w.commit_id),
   );
-  const nonCompensable = saga.landed_writes.length - compensable.length;
+  const nonCompensable = landed - compensable.length;
 
   const parts: string[] = [
-    `Recipe '${saga.recipe_id}' failed, but `
-      + `${plural(saga.landed_writes.length, 'action')} had already gone `
-      + `through: ${landedLines.join('; ')}.`,
+    `“${saga.recipe_title ?? saga.recipe_id}” stopped before its end, and ${plural(landed, 'change')} had already gone through: `
+      + `${saga.landed_writes.map((w) => `${where(w)} on ${momentInWords(w.dispatched_at)}`).join('; ')}.`,
   ];
   if (saga.failed_writes.length > 0) {
-    const f = saga.failed_writes[saga.failed_writes.length - 1];
-    parts.push(
-      `The failing step was ${describeWrite(f)} on '${f.connection_name}'.`,
-    );
+    parts.push(`It stopped at: ${where(saga.failed_writes[saga.failed_writes.length - 1])}.`);
   }
   if (saga.uncertain.length > 0) {
     // NAME THEM. A count told the owner something happened and refused to say
     // what, while the classification sat unused on every row.
-    const named = saga.uncertain
-      .map(u => u.write)
-      .filter((w): w is TornSagaWrite => w !== null)
-      .map(w => `${describeWrite(w)} on '${w.connection_name}'`);
-    parts.push(
-      named.length === saga.uncertain.length
-        ? `${plural(saga.uncertain.length, 'call')} crashed unconfirmed `
-          + `(${named.join('; ')}) — you'll be asked about ${saga.uncertain.length === 1 ? 'it' : 'those'} separately.`
-        : `${plural(saga.uncertain.length, 'call')} crashed unconfirmed`
-          + `${named.length > 0 ? ` (including ${named.join('; ')})` : ''} — `
-          + `you'll be asked about those separately.`,
-    );
+    parts.push(`Recued cannot tell whether ${saga.uncertain.length === 1 ? 'this' : 'these'} went through: `
+      + `${saga.uncertain.map(u => u.write === null ? u.name ?? u.ingredient : where(u.write)).join('; ')}. `
+      + `It asks you about ${saga.uncertain.length === 1 ? 'it' : 'them'} separately.`);
   }
   if (saga.other_actions.length > 0) {
-    parts.push(
-      `${plural(saga.other_actions.length, 'other side-effect')} also `
-        + `completed (${saga.other_actions.map((a) => a.ingredient).join(', ')}).`,
-    );
+    parts.push(`Also done: ${saga.other_actions.map((a) => a.name ?? a.ingredient).join(', ')}.`);
   }
   if (compensable.length > 0) {
     parts.push(
-      `Undo will request approval to reverse `
-        + (compensable.length === saga.landed_writes.length
-          ? 'them'
-          : `${plural(compensable.length, 'action')} (${
-            compensable.map((w) => plans.get(w.commit_id)!.description).join('; ')
-          }); the other ${plural(nonCompensable, 'action')} cannot be undone automatically`)
-        + ' — each undo asks for approval before it runs.',
+      (compensable.length === landed
+        ? `“${SAGA_ASK_OPTIONS.undo.label}” takes ${landed === 1 ? 'it' : 'them'} back.`
+        : `“${SAGA_ASK_OPTIONS.undo.label}” takes back ${compensable.map((w) => plans.get(w.commit_id)!.description).join('; ')}. `
+          + `Recued cannot take back the other ${nonCompensable === 1 ? 'change' : String(nonCompensable)}.`)
+        + ' You are asked before anything is undone.',
     );
   } else {
-    parts.push('These actions cannot be undone automatically.');
+    parts.push(`Recued cannot take ${landed === 1 ? 'it' : 'them'} back.`);
   }
-  parts.push('To retry the failed part, re-run the recipe.');
+  parts.push('If you run it again, it starts from the beginning.');
 
   const message: NotificationMessage = {
-    title: 'Recipe failed after changes were made',
+    title: 'Stopped after changes were made',
     text: parts.join(' '),
   };
   const options: AskOption[] =
@@ -666,6 +680,8 @@ export interface TornSagaSweepDeps {
    *  live path never had to. */
   alreadySurfaced(run_id: string): Promise<boolean>;
   getManifest(slug: string): IngredientManifest | undefined;
+  /** A workflow's title. Absent, or none found ⇒ the ask names it by its id. */
+  recipeTitle?(recipe_id: string): string | undefined;
   derivePlans(saga: TornSaga): ReadonlyMap<string, SagaCompensationPlanRef>;
   notifier: SagaNotifier;
   log?(message: string): void;
@@ -718,6 +734,7 @@ export const sweepTornSagas = async (
       const saga = detectTornSaga({
         run_id: candidate.run_id,
         recipe_id: candidate.recipe_id,
+        recipe_title: deps.recipeTitle?.(candidate.recipe_id),
         commits,
         getManifest: deps.getManifest,
       });

@@ -1,9 +1,11 @@
 /** Local, read-only removal impact. The fence covers installed inventory, owned
  * recipes/settings, the displayed runtime impact and pack protection metadata. */
-import { RpcError,parseDependsOn,regressionBytes,type PackRemovalPack,type PackRemovalPlan,type PackRemovalReview,type PackRemovalStop } from '@recued/contracts';
-import type { PackUninstallRpcDeps } from './pack-uninstall-handler.js';
+import { OWNER_CONTRACT_ID,RpcError,parseDependsOn,regressionBytes,type PackRemovalKeptRecipe,type PackRemovalPack,type PackRemovalPlan,type PackRemovalReview,type PackRemovalStop } from '@recued/contracts';
+import { recipesThatStay,type PackUninstallRpcDeps } from './pack-uninstall-handler.js';
 import { packDependencyGraph } from './pack-dependencies.js';
 import { createPackConnectionHolderStore } from './storage/pack-connection-holder-store.js';
+import { createContractGrantEntryStore } from './storage/contract-grant-entry-store.js';
+import { onOnceItsPackGoes } from './recipe-grant-seed.js';
 import { recipeReleaseDigest as digest } from './storage/recipe-release-authority.js';
 import { recipeOwnedStateOf } from './recipe-owned-state.js';
 import { resolveBundledPackManifest,isCoreFeaturePack } from './bundled-pack-source.js';
@@ -12,10 +14,19 @@ import type { StoredRecipe } from './types.js';
 
 type Impact = Omit<PackRemovalPlan,'review_id' | 'expires_at' | 'prior_attempt_unconfirmed'>;
 const object = (v: unknown): v is Record<string,unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+/** What the review reads of a stored recipe: nothing of one that cannot be read. */
+const recipeIn = ({ recipe_json }: StoredRecipe): { depends_on?: unknown; name?: string } => {
+  try {
+    const recipe: unknown = JSON.parse(recipe_json);if (!object(recipe)) return {};
+    const name = object(recipe.metadata) ? recipe.metadata.name : undefined;
+    return { depends_on: recipe.depends_on,...(typeof name === 'string' && name.trim() !== '' ? { name } : {}) };
+  } catch { return {}; }
+};
 
 /** D-346 B — what removing this pack stops (ruling 2: a pack other packs use can be
  *  removed after a warning). The actions, of every pack but this one and of the
- *  owner's own recipes, whose `depends_on` names it: the rule a run's refusal applies
+ *  owner's own recipes (`stored`: the recipes as the removal leaves them), whose
+ *  `depends_on` names it: the rule a run's refusal applies
  *  (`missingPackDependencies`), so the warning names exactly the actions that will be
  *  refused before they start. Grouped by pack, by name where this server has its
  *  manifest; a pack that lists it as a dependency (`dependants`) without such an
@@ -39,10 +50,8 @@ export const removalStops = (input: {
   const byPack = new Map<string | null,Array<{ recipe_id: string; name?: string }>>();
   for (const row of input.stored) {
     if (row.pack_slug !== null && removed.keys.includes(row.pack_slug)) continue;
-    let recipe: { depends_on?: unknown; metadata?: { name?: unknown } };
-    try { recipe = JSON.parse(row.recipe_json) as typeof recipe; } catch { continue; }
-    if (!object(recipe) || !namesRemoved(recipe.depends_on)) continue;
-    const name = typeof recipe.metadata?.name === 'string' && recipe.metadata.name.trim() !== '' ? recipe.metadata.name : undefined;
+    const { depends_on,name } = recipeIn(row);
+    if (!namesRemoved(depends_on)) continue;
     const pack = row.pack_slug === null ? null : input.authoredOf(row.pack_slug) ?? row.pack_slug;
     byPack.set(pack,[...(byPack.get(pack) ?? []),{ recipe_id: row.recipe_id,...(name !== undefined ? { name } : {}) }]);
   }
@@ -90,7 +99,13 @@ export const preparePackRemoval = async (deps: PackUninstallRpcDeps, request: Pi
         return typeof name === 'string' && name.trim() !== '' ? name : undefined;
       } catch { return undefined; }
     };
-    const stops = removalStops({ stored: deps.recipeStore.listStored(),removed: { pack_slug: pack.pack_slug,...(pack.publisher ? { publisher: pack.publisher } : {}),keys },
+    // D-182, amended 2026-12-23 — one another installed pack has too, or the owner on its own, stays; only the rest go.
+    const held = [...new Set(keys.flatMap(key => deps.recipeStore.listForPack(key)))].sort(),staying = new Map(keys.flatMap(key => [...recipesThatStay(deps,key)]));
+    const left = held.flatMap((recipe_id): StoredRecipe[] => {
+      const stays = staying.get(recipe_id),row = stays?.their_copy ? deps.recipeStore.ownCopy?.(recipe_id) : deps.recipeStore.getStored(recipe_id);
+      return stays && row ? [{ ...row,pack_slug: stays.pack_slug }] : [];
+    });
+    const stops = removalStops({ stored: [...deps.recipeStore.listStored().filter(row => !staying.has(row.recipe_id)),...left],removed: { pack_slug: pack.pack_slug,...(pack.publisher ? { publisher: pack.publisher } : {}),keys },
       dependants,authoredOf: key => graph.packs.find(item => item.pack.inventory_key === key)?.pack.pack_slug,nameOfPack });
     const borrowers = createPackConnectionHolderStore(contracts).borrowersOf(request.pack_slug).filter(slug => slug !== request.pack_slug
       && graph.packs.some(item => item.pack.pack_slug === slug || item.pack.inventory_key === slug));
@@ -101,12 +116,19 @@ export const preparePackRemoval = async (deps: PackUninstallRpcDeps, request: Pi
     }
     if (records.some(ns => ns.state.state === 'migrating')) blockers.push({ code: 'records_migrating',message: 'Wait for the Records migration before reviewing removal.' });
     if (manifest && isCoreFeaturePack(manifest)) blockers.push({ code: 'core_feature',message: 'Recued maintains this core feature.' });
-    const recipes = [...new Set(keys.flatMap(key => deps.recipeStore.listForPack(key)))].sort();
-    if (request.publisher && !selected.length && recipes.some(id => deps.recipeStore.getStored(id)?.publisher_id !== request.publisher)) {
+    const recipes = held.filter(id => !staying.has(id));
+    const recipes_that_stay = left.map((row): PackRemovalKeptRecipe => {
+      const { recipe_id,pack_slug } = row,{ name } = recipeIn(row),pack_name = pack_slug === null ? undefined : nameOfPack(pack_slug);
+      return { recipe_id,...(name !== undefined ? { name } : {}),...(pack_slug !== null ? { pack_slug } : {}),...(pack_name !== undefined ? { pack_name } : {}) };
+    });
+    if (request.publisher && !selected.length && held.some(id => deps.recipeStore.getStored(id)?.publisher_id !== request.publisher)) {
       blockers.push({ code: 'recipe_publisher_mismatch',message: 'A stored recipe belongs to another publisher. Review the installed ownership first.' });
     }
-    if (!selected.length && !recipes.length && !records.some(ns => ns.state.state === 'ready')) blockers.push({ code: 'not_installed',message: 'This pack is no longer installed.' });
+    if (!selected.length && !held.length && !records.some(ns => ns.state.state === 'ready')) blockers.push({ code: 'not_installed',message: 'This pack is no longer installed.' });
     const bundled = recipes.filter(id => deps.recipeStore.getBundled(id) != null), owned = deps.getRecipeOwnedState?.();
+    // D-247 D14 — what the owner's own AI still has of them: the rule the removal itself applies.
+    const switches = bundled.length ? createContractGrantEntryStore(contracts).listForContract(OWNER_CONTRACT_ID) : [];
+    const bundled_recipes_on = bundled.filter(id => onOnceItsPackGoes(switches,deps.recipeStore.getBundled(id)!));
     const ownedRows = recipes.map(id => ({ id,dishes: owned?.dishes?.listByRecipe(id) ?? [],schedules: owned?.schedules?.listByRecipe(id) ?? [],
       timers: (owned?.autoRun?.list() ?? []).filter(timer => timer.recipe_id === id),
       triggers: (owned?.triggers?.list() ?? []).filter(trigger => trigger.recipe_id === id && trigger.origin !== 'recipe') }));
@@ -128,7 +150,7 @@ export const preparePackRemoval = async (deps: PackUninstallRpcDeps, request: Pi
       ...(deps.recordsStore?.listNamespaces() ?? []).filter(ns => aliases.has(ns.owner.pack_slug)).map(ns => ns.owner.publisher)])].sort();
     const impact: Impact = { pack,publisher_choices,blockers,dependants,unknown_dependencies: graph.unknown.filter(item => !keys.includes(item.inventory_key)),
       dependencies_kept: graph.packs.filter(item => keys.some(key => graph.edges.get(key)?.has(item.pack.inventory_key)) && !keys.includes(item.pack.inventory_key)).map(item => item.pack),
-      ingredients: { removed: [...ids].filter(id => !shared.has(id)).sort(),shared: [...ids].filter(id => shared.has(id)).sort() },recipes,bundled_recipes_kept: bundled,
+      ingredients: { removed: [...ids].filter(id => !shared.has(id)).sort(),shared: [...ids].filter(id => shared.has(id)).sort() },recipes,recipes_that_stay,bundled_recipes_kept: bundled,bundled_recipes_on,
       owned: counts,runtime: { would_disable: transitions.filter(item => item.after === 'blocked').map(item => item.recipe_id).sort(),
         would_degrade: transitions.filter(item => item.after === 'degraded').map(item => item.recipe_id).sort() },
       protection: { roots: [...new Set(roots)].sort(),release_history: releaseRows.some(row => keys.includes(row.pack_slug)) },

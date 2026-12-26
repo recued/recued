@@ -21,6 +21,9 @@
 
 import type { McpPackReviewRow } from '@recued/contracts';
 
+/** Said while a local MCP server starts: nothing else tells the owner why that is slow, once. */
+export const MCP_PROGRAM_DOWNLOAD_NOTE = 'Recued\'s computer may have to download its program first, which can take a minute.';
+
 // ────────────────────────────────────────────────────────────────
 // The drift badge
 // ────────────────────────────────────────────────────────────────

@@ -10,6 +10,8 @@ for (const width of [280,1280]) {
   };
   test(`reviewed removal shows dependencies and shared resources before one explicit deletion at ${width}px`,async ({ page }) => {
     const panel = await open(page);await expect(panel).toContainText('Also removes 2 schedules');await expect(confirm(page)).toBeDisabled();
+    await expect(panel).toContainText('This comes with Recued, so it stays on your server: off for your own AI.');
+    await panel.getByText('Recipes that stay, settings and automations included (1)',{ exact: true }).click();await expect(panel).toContainText('Shared recipe · also in Other pack');
     await panel.getByText('Dependency packs that stay installed (1)',{ exact: true }).click();await expect(panel).toContainText('shared-provider');
     await panel.getByText('Shared ingredients that stay installed (1)',{ exact: true }).click();await expect(panel).toContainText('shared-catalog');
     expect((await state(page)).writes).toBe(0);await panel.locator('[data-pack-removal-ack]').check();await confirm(page).click();

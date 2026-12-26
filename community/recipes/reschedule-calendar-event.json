@@ -1,7 +1,7 @@
 {
   "recipe_id": "reschedule-calendar-event",
   "chat_exposed": false,
-  "version": 2,
+  "version": 3,
   "ttl": 60,
   "requires": [],
   "metadata": {
@@ -16,11 +16,13 @@
       "reception",
       "owner-action"
     ],
-    "budget_ms": 20000
+    "budget_ms": 20000,
+    "min_recued_version": "26.12.26"
   },
   "variables": {
     "calendar_slug": {
-      "label": "Calendar instance slug",
+      "label": "Calendar",
+      "help": "Its name under Connections → Calendar.",
       "type": "string",
       "default": ""
     },
@@ -30,12 +32,14 @@
       "default": ""
     },
     "new_start_at": {
-      "label": "New start (unix ms)",
+      "label": "New start",
+      "format": "epoch_ms",
       "type": "number",
       "default": null
     },
     "new_end_at": {
-      "label": "New end (unix ms)",
+      "label": "New end",
+      "format": "epoch_ms",
       "type": "number",
       "default": null
     }

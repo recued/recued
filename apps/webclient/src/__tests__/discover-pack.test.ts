@@ -245,6 +245,10 @@ describe('pack-discovery config', () => {
     // the items chip cannot mask a reappearing installs chip.
     expect(packMeta(pr({ publisher_id: 'x', download_count: 0, item_count: 5 }))).toBe('x · 5 items');
   });
+  it('says nothing of items or a publisher it does not have: a pack of actions alone is not empty', () => {
+    expect(packMeta(pr({ publisher_id: 'x', download_count: 0, item_count: 0 }))).toBe('x');
+    expect(packMeta(pr({ publisher_id: '', download_count: 0, item_count: 0 }))).toBe('');
+  });
 
   it('a row click navigates to the detail (does not flip state) + joins installed versions from packs.list', async () => {
     const host = makeEl('div');

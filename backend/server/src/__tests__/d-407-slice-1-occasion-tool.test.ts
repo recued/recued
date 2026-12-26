@@ -24,6 +24,7 @@ import { composeStorageContext } from '../serve/compose-storage-context.js';
 import { createContactStore } from '../storage/contact-store.js';
 import { createProactiveHistoryStore } from '../storage/proactive-history-store.js';
 import { createProactiveProposalStore } from '../storage/proactive-proposal-store.js';
+import { createServerTimeZoneStore } from '../storage/server-timezone-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
@@ -83,6 +84,10 @@ describe('D-407 slice 1 — one text says what goes where, and the words find it
     expect(WHAT_GOES_WHERE).toMatch(/if there is none, say so rather than making a task/u);
     expect((create.arg_schema as { properties: { kind: { description: string } } }).properties.kind.description)
       .toMatch(/`task` = something to do \(optionally with a due date\); being told something at a time is a reminder, not a task/u);
+    // 2026-12-24 — one that comes back is named for all of them: "First counselling session" had a morning suggest
+    // booking the first one, two sessions in.
+    expect((create.arg_schema as { properties: { title: { description: string } } }).properties.title.description)
+      .toContain('For an occasion that comes back, what comes back ("Physio"), never which one it is ("First physio session").');
     const schema = create.arg_schema as { properties: Record<string, { enum?: string[] }> };
     expect(schema.properties.kind!.enum).toContain('occasion');
     for (const field of ['on', 'repeat', 'people', 'where', 'private', 'steps', 'remind_days_before']) expect(schema.properties).toHaveProperty(field);
@@ -138,6 +143,22 @@ describe('D-407 slice 1 — the chat adds an occasion', () => {
     expect(done.result.private).toBe(true);
     // A week before and on the day, as Yours' default.
     expect(kept.rules).toEqual([expect.objectContaining({ id: 'date', schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } })]);
+  });
+
+  it('⛔ 2026-12-24 — a time no turn and no call gave a zone for is left to the save, which knows the owner\'s: it was kept on UTC', async () => {
+    const f = harness(); const sent: unknown[] = [];
+    const deps = { ...f.deps, getOccasions: () => ({ read: (id: string) => f.history.occasion(id), save: async (input: unknown) => { sent.push(input); return { id: 'occasion-1' }; } }) };
+    const tools = buildChatTier1Handlers(deps as unknown as ChatToolHandlerDeps);
+    const noClock = { channel: 'internal_function_call', session_id: 'sess-1', execution_source: owner, owner_approved: true } as never;
+    expect(await tools['work.create']!({ kind: 'occasion', title: 'Physio', on: '2026-12-18', time: '10:30' }, noClock)).toMatchObject({ ok: true });
+    expect(sent[0]).toMatchObject({ time: '10:30' }); expect(sent[0]).not.toHaveProperty('time_zone');
+    // One without a time takes one the same way; one kept on its own zone stays on it.
+    const day = f.history.saveOccasion({ title: 'Dentist', month_day: '12-20', source_next_on: '2026-12-20', people: [], muted: false, rules: [] }, NOW);
+    const away = f.history.saveOccasion({ ...day, id: 'occasion-away', title: 'Chicago', time: '09:00', time_zone: 'America/Chicago' }, NOW);
+    await tools['work.update']!({ kind: 'occasion', id: day.id, time: '11:00' }, noClock);
+    await tools['work.update']!({ kind: 'occasion', id: away.id, time: '11:00' }, noClock);
+    expect(sent[1]).toMatchObject({ time: '11:00' }); expect(sent[1]).not.toHaveProperty('time_zone');
+    expect(sent[2]).toMatchObject({ time: '11:00', time_zone: 'America/Chicago' });
   });
 
   it('its approval says what it adds, private always said', () => {
@@ -231,6 +252,10 @@ describe('D-407 slice 1 — the composition root gives the chat the occasions to
       expect(place).toMatchObject({ name: 'The State Hospital' });
       await occasions.save({ title: 'Dr. Lee', month_day: '12-18', source_next_on: '2026-12-18', people: [], muted: false, rules: [], where: place }, owner);
       expect(occasions.list!().map((row) => [row.title, row.where?.name])).toEqual([['Dr. Lee', 'The State Hospital']]);
+      // 2026-12-24 — a time sent without its zone is on the owner's, the server's setting.
+      createServerTimeZoneStore(storage.db).write('fixed', 'America/New_York', NOW);
+      await occasions.save({ title: 'Physio', month_day: '12-20', source_next_on: '2026-12-20', time: '10:30', people: [], muted: false, rules: [] }, owner);
+      expect(occasions.list!().find((row) => row.title === 'Physio')).toMatchObject({ time: '10:30', time_zone: 'America/New_York' });
       await collection.scheduledSituations?.stop();
     } finally {
       await storage.drainAuditWrites?.();

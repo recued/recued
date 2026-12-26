@@ -1,5 +1,5 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import {openAccountActions} from './customer-work-driver.js';
+import { accountBack, accountMenuAction, accountTab, openCustomerAccount } from './customer-work-driver.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
@@ -18,19 +18,19 @@ const reminder=(page: Page)=>page.locator('[data-account-payment-reminder-editor
 const seed=(page: Page)=>page.evaluate(value=>window.__customerAccounts.contactDefaults(value),FIELDS);
 const openAccounts=async(page: Page)=>{
   if (!await accounts(page).isVisible()) await page.getByRole('link',{ name:'Customer accounts',exact:true }).click();
-  await expect(cards(page)).toHaveCount(2);await openAccountActions(page);
+  await expect(cards(page)).toHaveCount(2);
 };
 const openContact=async(page: Page,index=0)=>{
-  await openAccounts(page);await cards(page).nth(index).getByRole('button',{ name:/^Edit contact defaults for / }).click();
+  await openAccounts(page);await openCustomerAccount(page, index);await (await accountMenuAction(page, 'Edit contact defaults')).click();
   await expect(contacts(page)).toBeVisible();await expect(contacts(page).getByRole('button',{ name:'Refresh contact defaults',exact:true })).toBeEnabled();
 };
 const closeContact=async(page: Page)=>{ await contacts(page).getByRole('button',{ name:'Close contact defaults',exact:true }).click();await expect(contacts(page)).toBeHidden(); };
 const openStatement=async(page: Page,index=0)=>{
-  await openAccounts(page);await cards(page).nth(index).getByRole('button',{ name:/^View account statement for / }).click();
+  await openAccounts(page);await openCustomerAccount(page, index);await accountTab(page, 'Statement').click();
   await expect(statement(page)).toBeVisible();await expect(email(page)).toBeVisible();
 };
 const openReminder=async(page: Page)=>{
-  await openAccounts(page);await cards(page).first().getByRole('button',{ name:/^Follow up on account payment for / }).click();
+  await openAccounts(page);await openCustomerAccount(page);await accountTab(page, 'Payments').click();await page.getByRole('button', { name: 'Payment follow-up', exact: true }).click();
   await expect(reminder(page)).toBeVisible();await expect(reminder(page).getByRole('button',{ name:'Save account payment follow-up',exact:true })).toBeEnabled();
 };
 test.beforeEach(async({page})=>{
@@ -50,7 +50,7 @@ test('saves contact defaults independently, restores focus and reuses them in a 
   await contacts(page).getByRole('button',{ name:'Save contact defaults',exact:true }).click();await expect(contacts(page)).toContainText('Contact defaults saved');
   const writes=await page.evaluate(()=>window.__customerAccounts.calls.filter(c=>c.method==='reception.accounts.contact.set'));expect(writes).toHaveLength(1);expect(writes[0]!.payload).toMatchObject({expected_revision:0,contact:FIELDS});
   expect(await page.evaluate(()=>window.__customerAccounts.calls.some(c=>c.method==='reception.accounts.save'||c.method==='execute'||c.method==='mail.drafts.create'))).toBe(false);
-  await closeContact(page);await expect(cards(page).first().getByRole('button',{name:/^Edit contact defaults for /})).toBeFocused();
+  await closeContact(page);await expect(page.getByRole('button', { name: 'Edit contact defaults', exact: true })).toBeFocused();
   await openStatement(page);await expect(email(page).getByLabel('Customer email',{exact:true})).toHaveValue(FIELDS.recipient_email);await expect(email(page).getByLabel('Mail account',{exact:true})).toHaveValue('work');
   await expect(statement(page)).toContainText(FIELDS.contact_name);await expect(statement(page).locator('img,script')).toHaveCount(0);
 });
@@ -64,7 +64,7 @@ test('reopens saved fields and clears them only after an explicit save',async({p
 test('preserves dirty fields across board polling and guards account changes and aging',async({page})=>{
   await openContact(page);await contacts(page).getByLabel('Default customer email (optional)',{exact:true}).fill('unsaved@example.test');await page.evaluate(()=>window.__customerAccounts.update());
   await page.getByRole('link',{name:'Receivables aging',exact:true}).click();await expect(page.locator('[data-receivables-aging]')).toBeHidden();
-  await accounts(page).getByRole('button',{name:'Close customer accounts',exact:true}).dispatchEvent('click');await expect(contacts(page)).toBeVisible();
+  await accountBack(page).click();await expect(contacts(page)).toBeVisible();
   await expect(contacts(page).getByLabel('Default customer email (optional)',{exact:true})).toHaveValue('unsaved@example.test');expect(await page.evaluate(()=>window.__customerAccounts.hasUnsavedChanges())).toBe(true);
   await contacts(page).getByRole('button',{name:'Discard contact default edits',exact:true}).click();await expect(contacts(page)).toBeHidden();expect(await page.evaluate(()=>window.__customerAccounts.hasUnsavedChanges())).toBe(false);
 });
@@ -111,7 +111,7 @@ test('clears the previous account contact hint while another statement loads or 
   await seed(page);await page.evaluate(()=>window.__customerAccounts.otherStatement());await openStatement(page);
   const hint=statement(page).locator('[data-account-contact-default-status]');await expect(hint).toContainText(FIELDS.contact_name);
   await statement(page).getByRole('button',{name:'Close account statement',exact:true}).click();
-  await page.evaluate(()=>window.__customerAccounts.hold('reception.accounts.statement'));await cards(page).nth(1).getByRole('button',{name:/^View account statement for /}).click();
+  await page.evaluate(()=>window.__customerAccounts.hold('reception.accounts.statement'));await openCustomerAccount(page, 1);await accountTab(page, 'Statement').click();
   await expect.poll(()=>page.evaluate(()=>window.__customerAccounts.pending())).toBe(true);await expect(statement(page)).toContainText('Loading account statement');
   await expect(hint).toHaveText('');await expect(email(page)).toBeHidden();
   await page.evaluate(()=>{window.__customerAccounts.failStatement();window.__customerAccounts.release();});
@@ -158,7 +158,7 @@ test('keeps saved contact metadata out of downloaded customer statements',async(
   expect(html).not.toContain(FIELDS.recipient_email);expect(html).not.toContain('Billing &lt;img');expect(html).not.toContain('Saved contact');
 });
 test('prefills a recorded account payment receipt and keeps its reviewed address editable',async({page})=>{
-  await page.goto(PAYMENTS);await expect(page.getByRole('heading',{name:'Morgan <studio>',exact:true})).toBeVisible();await openAccountActions(page);await page.getByRole('button',{name:'Open account payments for Morgan <studio>',exact:true}).click();const payment=page.locator('[data-customer-account-payments]');const form=payment.getByRole('form',{name:'Record customer account payment',exact:true});
+  await page.goto(PAYMENTS);await expect(page.getByRole('heading',{name:'Morgan <studio>',exact:true})).toBeVisible();await openCustomerAccount(page);await accountTab(page, 'Payments').click();const payment=page.locator('[data-customer-account-payments]');const form=payment.getByRole('form',{name:'Record customer account payment',exact:true});
   await form.getByLabel('Payment currency',{exact:true}).selectOption('GBP');await form.getByLabel('Amount received',{exact:true}).fill('50.0003');await form.getByLabel('Received on',{exact:true}).fill('2026-10-15');await form.getByLabel(/^INV-1 ·/).fill('30.0001');await form.getByLabel(/^INV-2 ·/).fill('20.0002');
   await page.evaluate(()=>window.__accountPayments.mode('success'));await form.getByRole('button',{name:'Preview account payment',exact:true}).click();await payment.getByRole('button',{name:'Review account payment',exact:true}).click();await expect(payment.getByRole('button',{name:/^View account payment receipt /})).toBeVisible();await page.evaluate(value=>window.__accountPayments.contactDefaults(value),FIELDS);
   await payment.getByRole('button',{name:/^View account payment receipt /}).click();const receipt=page.locator('[data-customer-account-payment-statement]');const mail=receipt.getByRole('form',{name:'Prepare account payment receipt email',exact:true});

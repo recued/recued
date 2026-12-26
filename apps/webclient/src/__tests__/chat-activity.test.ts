@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_TRANSPARENCY_STREAM_SETTINGS,
+  GOAL_ONLY_TOOL_ENTRIES,
   TIER1_TOOL_NAMES,
   type ChatMessage,
   type ChatToolCall,
@@ -539,12 +540,41 @@ describe('a call reads as what it did, in the words its card uses', () => {
         doing: 'changing a calendar event', done: 'changed a calendar event' });
   });
 
+  it('telling a goal something reads as that', () => {
+    expect(line({ tool_name: 'goal.tell', status: 'ok' })).toBe('told a goal something ' + checkMark);
+  });
+
+  // D-419 slice 3 — "used goal.record ✓" was the first line of every goal's Chat.
+  it('so have a goal\'s own steps', () => {
+    expect(GOAL_ONLY_TOOL_ENTRIES.filter(({ name }) => callWords({ tool_name: name, args: {} }) === undefined)).toEqual([]);
+    expect(line({ tool_name: 'goal.record', status: 'ok' })).toBe('read where the goal stands ' + checkMark);
+    expect(line({ tool_name: 'goal.take_back', status: 'ok' })).toBe('took back what no longer holds ' + checkMark);
+    expect(line({ tool_name: 'goal.automations', status: 'ok' })).toBe('looked at your automations ' + checkMark);
+    for (const [does, said] of [['add', 'added'], ['change', 'changed'], ['switch_on', 'switched on'], ['switch_off', 'switched off']] as const) {
+      expect(line({ tool_name: 'goal.suggest', status: 'ok', args: { do: does, automation: 'Chase invoices' } })).toBe(`${said} the automation “Chase invoices” ${checkMark}`);
+    }
+    // What its AI is told to do about a refusal stays out of the line.
+    expect(line({ tool_name: 'goal.end_turn', status: 'error', reason: 'classification_blocked',
+      detail: 'Not ended yet. A call you sent with this did not go through: goal.send_email. Read why in the answer.' })).toBe('Not ended yet');
+  });
+
+  // 2026-12-16 (D-342 §81) — a pursuit's ending in its card's words, "Let …" too: without the verb, the line kept the tool's
+  //   name.
+  it('a pursuit\'s or a milestone\'s ending reads as its card does', () => {
+    expect(callWords({ tool_name: 'work.update', args: { kind: 'asset', id: 'p1', ended_as: 'let_go' } }))
+      .toEqual({ title: 'Let a pursuit go', base: 'let a pursuit go', doing: 'letting a pursuit go', done: 'let a pursuit go' });
+    expect(callWords({ tool_name: 'work.update', args: { kind: 'asset', id: 'm1', ended_as: 'reached' } }))
+      .toMatchObject({ doing: 'marking a pursuit reached', done: 'marked a pursuit reached' });
+  });
+
   it('done, under way, and refused, each in its own words', () => {
     expect(line({ tool_name: 'mail.search', status: 'ok' })).toBe('searched your mail ' + checkMark);
     expect(line({ tool_name: 'mail.read', status: 'started' })).toBe('reading an email...');
     expect(line({ tool_name: 'calendar.create', status: 'error', reason: 'connection_unavailable' }))
       .toBe("couldn't add a calendar event: its connection is not available");
     expect(line({ tool_name: 'tools.search', status: 'ok' })).toBe('looked for the right tool ' + checkMark);
+    expect(line({ tool_name: 'request.dissection', status: 'ok' })).toBe('noted what you asked for ' + checkMark);
+    expect(line({ tool_name: 'outcome.report', status: 'started' })).toBe('noting how it went...');
   });
 
   it('a work call says what it adds or changes, by its arguments', () => {

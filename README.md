@@ -28,7 +28,12 @@ also holds the workspace packages they are built from.
 
 ## Recued as a gateway
 
-[![Recued holds the boundary. Your accounts, the people who reach you, outside AI agents and the AI providers all meet one gate on your own machine, and so do Recued's own jobs. Contracts decide who may call which tool, writes wait for approval, and every call is logged before it runs.](.github/assets/recued-control-plane-diagram.svg)](https://recued.com/docs/guides/connect-to-recued/)
+<a href="https://recued.com/docs/guides/connect-to-recued/">
+  <picture>
+    <source media="(max-width: 640px)" srcset=".github/assets/recued-control-plane-diagram-tall.svg">
+    <img alt="Who asks: you, your AI apps, people who reach you, customers, other Recued servers, and Recued’s own work. Every call passes one gate on your own machine, in this order: contract, your yes, record, run. What it reaches: your data, your accounts, the people you write to, your computer and home, and AI models, where known names are swapped first." src=".github/assets/recued-control-plane-diagram.svg">
+  </picture>
+</a>
 
 - **One door per agent.** You make a contract for each AI agent: Claude,
   Codex, OpenClaw, or your own. It lists the tools that agent may use. The
@@ -44,18 +49,30 @@ also holds the workspace packages they are built from.
 
 ## Recued does jobs on its own
 
-[![Recued's chat. A quick lookup is answered from your saved records, with no AI. A question that needs AI gets the personal details swapped out and the relevant facts brought along first.](.github/assets/recued-chat-flow.svg)](https://demo.recued.com/app/?example=maya-answers)
+<a href="https://demo.recued.com/app/?example=maya-answers">
+  <picture>
+    <source media="(max-width: 640px)" srcset=".github/assets/recued-chat-flow-tall.svg">
+    <img alt="Five ways Recued works for you, each from what starts it to what you get. Chat answers from your saved facts, asks AI when it has to, and works in your own browser. Recipes run the same steps every time. AI automations rank a case and follow your rules. A goal follows one number. Each morning brings one message about your day. All of it passes the same gate as an outside agent." src=".github/assets/recued-chat-flow.svg">
+  </picture>
+</a>
 
-- **Ask it.** Recued has its own chat: in the web app, by email, and in Slack
-  and Telegram. It answers from your saved records first. A lookup like "What
-  is Maya's email?" needs no AI at all. When a question does need AI, Recued
-  swaps out the personal details and brings the relevant facts along, so the
-  model has them before it starts. [Replay Maya's questions](https://demo.recued.com/app/?example=maya-answers)
+- **Ask it.** Recued has its own chat: in the web app, by email, and in Slack,
+  Telegram and Discord. It answers from your saved records first. A lookup
+  like "What is Maya's email?" needs no AI at all. When a question does need
+  AI, Recued swaps out the personal details and brings the relevant facts
+  along, so the model has them before it starts. [Replay Maya's questions](https://demo.recued.com/app/?example=maya-answers)
   in the demo.
 - **Let it run.** A recipe is a job Recued runs by itself, on a schedule or
   when something happens. Mail about a parcel, a bill, a booking, an order, or
   a lead can start one. So can a new record. It calls a model only where
   judgment is really needed.
+- **Hand it a case.** A customer writes that an order arrived broken. An AI
+  automation reads the message, ranks how much it matters, and follows your
+  rules: what it may do alone, and what waits for you.
+- **Give it a goal.** Say what you want to be true by a day you choose, like
+  "every invoice paid by 31 January". Recued follows the number and prepares
+  what helps, such as a list of whom to call. By default, it asks you before
+  it sends or changes anything.
 - **Same gate.** Its own jobs pass the same gate as an outside agent. By
   default, a step that writes or deletes still waits for your yes.
 

@@ -1,4 +1,4 @@
-import { createOfflineCopyStore, type OfflineCopyStore, type OfflineCopySummary } from '../storage/offline-copy-store.js';
+import { createOfflineCopyStore, type OfflineCopyFile, type OfflineCopyStore, type OfflineCopySummary } from '../storage/offline-copy-store.js';
 
 export interface OfflineFileSummary extends OfflineCopySummary {
   readonly filename: string;
@@ -6,6 +6,7 @@ export interface OfflineFileSummary extends OfflineCopySummary {
   readonly selectionRevision: string;
 }
 
+export type OfflineFileCopy = OfflineFileSummary & { readonly file?: OfflineCopyFile };
 export type OfflineFileStore = OfflineCopyStore<OfflineFileSummary>;
 
 export const createOfflineFileStore = (factory: IDBFactory, app: URL, scope: string): OfflineFileStore =>

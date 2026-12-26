@@ -14,7 +14,6 @@ import {
   SCHEDULE_MAILBOX_AGE_ATTR, SCHEDULE_MAILBOX_ATTR,
 } from '../schedule-mailbox-sync.js';
 import {
-  buildTargetRequiredMessage,
   canonicalJSONStringify,
   CRON_PRESETS,
   DEFAULT_MISSED_SCHEDULE_POLICY,
@@ -25,6 +24,7 @@ import {
   workingDayCron,
   WORKING_DAY_CRON_PRESETS,
   type ScheduleWorkingDayPreviewRequest,
+  type ServerExecuteResponse,
   type ServerSchedule,
   PREAPPROVAL_LIMITS,
   type MissedSchedulePolicy,
@@ -32,11 +32,13 @@ import {
 } from '@recued/contracts';
 
 import {
-  choiceListProblem,
   FILE_REF_VARIABLE_ATTR,
   fileRefVariablePickerId,
+  isInvocationVariable,
   readWidgetValue,
+  settingsToSend,
   toFileRefIds,
+  unansweredSetting,
 } from '../variable-widgets.js';
 import {
   FILE_REF_ARRAY_STYLES,
@@ -50,6 +52,11 @@ import {
 } from '../ref-picker/index.js';
 import { wireRecordRefVariables } from '../record-ref-variable.js';
 import { memoMailboxCallers, wireMailboxVariables, type MailboxVariablesHandle } from '../mailbox-variable.js';
+import {
+  memoProjectCallers, PROJECT_LIST_STYLES, wireProjectVariables, type ProjectVariablesHandle,
+} from '../project-variable.js';
+import type { TableDraft } from '../table-setting.js';
+import { TABLE_SETTING_STYLES, wireTableSettings, type TableSettingsHandle } from '../table-setting-view.js';
 import { stampZone } from '../two-clock.js';
 
 import { mailFactCreateArgs } from './mail-fact-trigger.js';
@@ -59,6 +66,7 @@ import {
   initialDishId,
   initialRunModalState,
   parseRunConfig,
+  targetRequiredText,
   recipeSchedules,
   recipeTriggers,
   runConnectionLines,
@@ -94,8 +102,10 @@ import {
 } from './render.js';
 import { DESKTOP_RULE_EDITOR_MEDIA, RUN_MODAL_STYLES } from './styles.js';
 import { wireFocusTrap, type FocusTrapHandle } from '../focus-trap.js';
+import { incompleteRunLabel } from '../incomplete-run-label.js';
 import type {
   RunModalHandle,
+  RunModalNextStep,
   RunModalState,
   RunModalTab,
   WireRunModalOptions,
@@ -120,6 +130,9 @@ const parseLocalDateTime = (value: string): number | null => {
 
 const RUN_MODAL_STYLES_MARKER = 'data-recued-run-modal-styles';
 const FEEDBACK_ACTIONS = ['view-result', 'view-error', 'view-before-run'];
+/** A next step nobody has taken yet, in a notice or a result. */
+const OPEN_NEXT_STEP = '.run-modal-next-lead:not(.run-modal-next-done)';
+const WHOLE_RESULT = `[${RUN_MODAL_ACTION_ATTR}="whole-result"]`;
 const FEEDBACK_ACTION_SELECTOR = FEEDBACK_ACTIONS.map((action) => `[${RUN_MODAL_ACTION_ATTR}="${action}"]`).join(', ');
 
 const errMessage = (err: unknown): string =>
@@ -146,9 +159,15 @@ const injectStyles = (doc: Document): void => {
   }
   const style = doc.createElement('style');
   style.setAttribute(RUN_MODAL_STYLES_MARKER, '');
-  style.textContent = `${RUN_MODAL_STYLES}\n${REF_PICKER_STYLES}\n${FILE_REF_ARRAY_STYLES}`;
+  style.textContent = `${RUN_MODAL_STYLES}\n${REF_PICKER_STYLES}\n${FILE_REF_ARRAY_STYLES}\n${TABLE_SETTING_STYLES}\n${PROJECT_LIST_STYLES}`;
   doc.head.appendChild(style);
 };
+
+/** A result a next step goes under: one that returned errors, or went on past items that failed. A held or ended run
+ *  says what it is instead. */
+const takesNextStep = (result: ServerExecuteResponse): boolean =>
+  result.awaiting_approval !== true && result.run_terminated === undefined
+  && (result.success ? incompleteRunLabel(result) !== null : result.errors.length > 0);
 
 export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   const doc = opts.document ?? (globalThis as { document?: Document }).document;
@@ -170,10 +189,13 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     canPickFiles: opts.fileRefSearch !== undefined,
     canPickRecords: opts.recordRefSearch !== undefined,
     canPickMailboxes: opts.mailboxes !== undefined,
+    canPickProjects: opts.projects !== undefined,
+    resultBehind: opts.onViewResult !== undefined,
   };
   // Read once: the dialog repaints its fields on every change, and each paint
-  // fills the mailbox lists again.
+  // fills the mailbox and project lists again.
   const mailboxCallers = opts.mailboxes === undefined ? undefined : memoMailboxCallers(opts.mailboxes);
+  const projectCallers = opts.projects === undefined ? undefined : memoProjectCallers(opts.projects);
   const firstPreset = CRON_PRESETS[0]?.expression ?? '';
   let state: RunModalState = initialRunModalState(
     opts.initialTab ?? 'run',
@@ -216,7 +238,11 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   let trap: FocusTrapHandle | null = null;
   let refPickers: RefPickerHandle[] = [];
   let fileRefArrays: FileRefArrayHandle[] = [];
+  let tables: TableSettingsHandle | undefined;
+  /** What is typed in the tables, across repaints. */
+  const tableDrafts = new Map<string, TableDraft>();
   let mailboxLists: MailboxVariablesHandle | null = null;
+  let projectLists: ProjectVariablesHandle | null = null;
 
   const overlay = doc.createElement('div');
   overlay.className = 'run-modal-overlay-root';
@@ -342,7 +368,9 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       if (!shortcut.isConnected) return;
       const card = feedback.getBoundingClientRect();
       const scrollport = body.getBoundingClientRect();
-      const hide = !desktopRuleEditor.matches || !feedback.isConnected
+      // At every width: on a phone the warning before a run, and how the run ended, sit below the whole form, and
+      // nothing on the screen changed (2026-12-24). A rule's error stands beside its form there.
+      const hide = (!desktopRuleEditor.matches && action === 'view-error') || !feedback.isConnected
         || (card.top >= scrollport.top && card.bottom <= scrollport.bottom);
       const restoreFocus = hide && shortcut.contains(doc.activeElement);
       shortcut.hidden = hide;
@@ -422,6 +450,11 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     fileRefArrays = [];
     mailboxLists?.destroy();
     mailboxLists = null;
+    projectLists?.destroy();
+    projectLists = null;
+    // A long list of projects scrolls in its own box, and keeps its place.
+    const longLists = (): HTMLElement[] => Array.from(overlay.querySelectorAll?.<HTMLElement>('.var-multi-grid--titles') ?? []);
+    const places = new Map(longLists().map((list) => [list.id, list.scrollTop]));
     const desktop = desktopRuleEditor?.matches === true;
     const body = overlay.querySelector?.<HTMLElement>('.run-modal-scroll');
     const previousTab = body?.getAttribute('data-run-modal-scroll-tab');
@@ -435,17 +468,18 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       scroll = ruleTabScroll.get(state.tab) ?? 0;
     }
     // Hosts can prefill the dialog before its first visible render.
-    if (desktop && overlay.isConnected) {
+    if (overlay.isConnected) {
       const previousAdvanced = overlay.querySelector?.<HTMLDetailsElement>(advancedConfigSelector);
       if (previousAdvanced) advancedConfigOpen = previousAdvanced.open;
     }
     overlay.innerHTML = renderRunModal(state, opts.recipe, caps, opts.dishes ?? []);
-    if (desktop && advancedConfigOpen !== undefined) {
+    if (advancedConfigOpen !== undefined) {
       const advanced = overlay.querySelector?.<HTMLDetailsElement>(advancedConfigSelector);
       if (advanced) advanced.open = advancedConfigOpen;
     }
     syncScheduleFooter();
     mountVariablePickers();
+    for (const list of longLists()) list.scrollTop = places.get(list.id) ?? 0;
     const nextBody = overlay.querySelector?.<HTMLElement>('.run-modal-scroll');
     if (nextBody) {
       nextBody.scrollTop = scroll;
@@ -506,12 +540,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
         warning.style.display = 'none';
       } else {
         warning.style.display = '';
-        const pageMissing = gate.assessment.missing.some((t) => t.kind === 'page');
-        warning.textContent =
-          buildTargetRequiredMessage(opts.recipe.recipe_id, gate.assessment.missing)
-          + (pageMissing
-            ? ' You can also run it from Chat, and the AI will find the right one for you.'
-            : '');
+        warning.textContent = targetRequiredText(gate.assessment.missing, opts.recipe.recipe.variables);
       }
     }
   };
@@ -530,6 +559,8 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     fileRefArrays = [];
     mailboxLists?.destroy();
     mailboxLists = null;
+    projectLists?.destroy();
+    projectLists = null;
     overlay.removeEventListener('click', onClick);
     overlay.removeEventListener('input', onInput);
     overlay.removeEventListener('change', onInput);
@@ -548,6 +579,12 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     if (state.executing || state.mutating || state.trigger_mutating) return;
     detach();
     opts.onClose?.();
+  };
+
+  /** Closes the window, then the host leads the owner to the whole result on the page behind it. */
+  const viewWholeResult = (): void => {
+    close();
+    if (destroyed) opts.onViewResult?.();
   };
 
   const confirmRun = async (): Promise<void> => {
@@ -607,15 +644,20 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       return;
     }
     // D-314 — a required list with every box unticked does not run: the recipe
-    // would get an empty list (a weekday window with no days). Checked as the
-    // run will see it: the dish's settings with the changes on top.
-    const listProblem = choiceListProblem(
-      opts.recipe.recipe.variables ?? {},
-      parseRunConfig(shownConfigText()),
-    );
-    if (listProblem !== null) {
-      state = { ...state, run_error: listProblem };
+    // would get an empty list (a weekday window with no days). Nor does a needed
+    // number whose box is empty. Checked as the run will see it: the dish's
+    // settings with the changes on top.
+    const variables = opts.recipe.recipe.variables ?? {};
+    const asked = settingsToSend(variables, parseRunConfig(shownConfigText()));
+    const inForm = Object.fromEntries(Object.entries(variables).filter(([, def]) => isInvocationVariable(def)));
+    const unanswered = unansweredSetting(inForm, asked, overlay);
+    const settingProblem = unanswered?.text ?? tables?.problem() ?? null;
+    if (settingProblem !== null) {
+      state = { ...state, run_error: settingProblem, run_ask: settingProblem };
       paint(runFocus);
+      // The repaint drew the form again. The cursor goes to the box, which brings it in view; a table marks its own.
+      if (unanswered === null) tables?.problem();
+      else overlay.querySelector?.<HTMLElement>(`[data-var-key="${unanswered.key}"]`)?.focus?.();
       return;
     }
     // Belt to the render-time disable: a targeted run with its target still
@@ -629,10 +671,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     if (!gate.assessment.ok) {
       state = {
         ...state,
-        run_error: buildTargetRequiredMessage(
-          opts.recipe.recipe_id,
-          gate.assessment.missing,
-        ),
+        run_error: targetRequiredText(gate.assessment.missing, opts.recipe.recipe.variables),
       };
       paint(runFocus);
       return;
@@ -652,7 +691,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     try {
       const result = await opts.execute({
         recipe_id: opts.recipe.recipe_id,
-        config,
+        config: settingsToSend(variables, config),
         ...(Object.keys(gate.context).length > 0 ? { context: gate.context } : {}),
         // D-319 — as the chosen dish; `config` is what changed for this run.
         ...(state.dish_id !== null ? { dish_id: state.dish_id } : {}),
@@ -662,11 +701,11 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       });
       if (destroyed) return;
       const completionFocus = captureFocusIdentity();
-      // D-321 P2 / C2 — what a failed step needed, as the host reads it.
-      const step = opts.nextStepForResult?.(result) ?? null;
+      // D-321 P2 / C2 — what a failed step or item needed, as the host reads it.
+      const step = takesNextStep(result) ? opts.nextStepForResult?.(result, asked) ?? null : null;
       state = {
         ...state, executing: false, result, result_next_step: step === null ? null : { result, step },
-        next_action_status: 'idle', next_action_error: null,
+        ...noticeAfterRun(step), next_action_status: 'idle', next_action_error: null,
       };
       paint(completionFocus);
       opts.onRan?.(result);
@@ -683,6 +722,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
         executing: false,
         run_error,
         run_next_step: step === null ? null : { error: run_error, step },
+        ...noticeAfterRun(step),
         next_action_status: 'idle',
         next_action_error: null,
       };
@@ -1118,16 +1158,28 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     );
   };
 
-  /** D-346 follow-up — the shown next step's one-click fix ("Turn it on"). The step shown
-   *  is the one the dialog draws: a failed result's, else a refused run's, else the notice
-   *  above Run. A press while it works does nothing. */
-  async function runNextAction(): Promise<void> {
-    const shown = state.result_next_step?.result === state.result && state.result_next_step !== null
+  /** One next step at a time (2026-12-24): what a run needed takes the place of the notice above
+   *  Run, and a notice whose button has worked is over. Two offers stood together, one button did
+   *  the other's work, and after "Turn it on" and a run the old notice was back. */
+  function noticeAfterRun(step: RunModalNextStep | null): { before_run: null } | Record<string, never> {
+    // An answer still on its way was asked before the run, which has said it by now.
+    if (step !== null) question += 1;
+    return step !== null || state.next_action_status === 'done' ? { before_run: null } : {};
+  }
+
+  /** The next step the dialog draws: a failed result's, else a refused run's, else the
+   *  notice above Run. */
+  const shownNextStep = (): RunModalNextStep | null =>
+    (state.result_next_step?.result === state.result && state.result_next_step !== null
       ? state.result_next_step.step
       : state.run_next_step?.error === state.run_error && state.run_next_step !== null
         ? state.run_next_step.step
-        : state.before_run;
-    const action = shown?.action;
+        : state.before_run);
+
+  /** D-346 follow-up — the shown next step's one-click fix ("Turn it on"). A press while it
+   *  works does nothing. */
+  async function runNextAction(): Promise<void> {
+    const action = shownNextStep()?.action;
     if (action === undefined || state.next_action_status === 'running') return;
     state = { ...state, next_action_status: 'running', next_action_error: null };
     paint();
@@ -1140,6 +1192,54 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       state = { ...state, next_action_status: 'failed', next_action_error: runErrMessage(err) };
     }
     paint();
+    askBeforeRun();
+  }
+
+  /** The settings the notice above Run was last asked about. */
+  let askedAbout: string | null = null;
+  /** The question whose answer is still wanted. */
+  let question = 0;
+  /** D-321 C2 — what would stop a run with the settings shown, asked as the dialog opens and
+   *  again once they have changed (2026-12-24). Only the newest answer counts, and none
+   *  replaces a notice while its button works: it is asked for again after that. A read that
+   *  fails says nothing: the run still reports its own outcome. */
+  function askBeforeRun(): void {
+    if (opts.beforeRun === undefined || destroyed || state.next_action_status === 'running') return;
+    const text = shownConfigText();
+    if (text === askedAbout) return;
+    let config: Record<string, unknown>;
+    try {
+      config = parseRunConfig(text);
+    } catch {
+      return;
+    }
+    askedAbout = text;
+    const mine = (question += 1);
+    const answered = (step: RunModalNextStep | null): void => {
+      if (destroyed || question !== mine) return;
+      if (state.next_action_status === 'running') {
+        askedAbout = null;
+        return;
+      }
+      const before = state.before_run;
+      if (step === null && before === null) return;
+      // The same words again (a step's `run` is not compared): what the button does may have
+      // changed, and nothing is drawn over what the owner is typing.
+      if (state.next_action_status === 'idle' && JSON.stringify(step) === JSON.stringify(before)) {
+        state = { ...state, before_run: step };
+        return;
+      }
+      const noticeShown = shownNextStep() === before;
+      state = {
+        ...state,
+        before_run: step,
+        // It is about the settings as they stand now: what an earlier run needed makes way for it.
+        ...(step !== null ? { result_next_step: null, run_next_step: null } : {}),
+        ...(noticeShown || step !== null ? { next_action_status: 'idle' as const, next_action_error: null } : {}),
+      };
+      paint(captureFocusIdentity());
+    };
+    void opts.beforeRun(config).then(answered, () => answered(null));
   }
 
   function onClick(ev: Event): void {
@@ -1175,9 +1275,18 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       void confirmRun();
       return;
     }
+    if (action === 'whole-result') {
+      viewWholeResult();
+      return;
+    }
     if (FEEDBACK_ACTIONS.includes(action)) {
       const targetId = actor.getAttribute('aria-controls');
       const feedback = targetId === null ? null : overlay.querySelector<HTMLElement>(`#${targetId}`);
+      // Straight to the page behind, unless the line here still asks something of the owner.
+      if (feedback?.querySelector(WHOLE_RESULT) && feedback.querySelector(OPEN_NEXT_STEP) === null) {
+        viewWholeResult();
+        return;
+      }
       if (feedback) {
         feedback.focus({ preventScroll: true });
         feedback.scrollIntoView({ block: 'start', inline: 'nearest' });
@@ -1453,6 +1562,13 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     } catch {
       config = {};
     }
+    tables = wireTableSettings(overlay, {
+      variables: opts.recipe.recipe.variables ?? {},
+      values: config,
+      idPrefix: 'run-modal-var',
+      onChange: setVariableConfig,
+      drafts: tableDrafts,
+    });
     if (opts.recordRefSearch !== undefined) {
       refPickers.push(...wireRecordRefVariables(overlay, {
         variables: opts.recipe.recipe.variables ?? {},
@@ -1466,6 +1582,9 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     // as a change to this run (`mailbox-variable.ts`).
     if (mailboxCallers !== undefined) {
       mailboxLists = wireMailboxVariables(overlay, { callers: mailboxCallers, onChange: setVariableConfig });
+    }
+    if (projectCallers !== undefined) {
+      projectLists = wireProjectVariables(overlay, { callers: projectCallers, onChange: setVariableConfig });
     }
     if (opts.fileRefSearch === undefined) return;
     const fileRefSearch = opts.fileRefSearch;
@@ -1590,6 +1709,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   const setConfigText = (text: string): void => {
     state = { ...state, config_text: text };
     paint();
+    askBeforeRun();
   };
   // Only the untouched values inferred from the changed account are removed.
   // An edited value is the owner's explicit choice, and unrelated page values
@@ -1636,6 +1756,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       setupArguments = resetDishArguments(setupArguments);
     }
     paint({ kind: 'id', value: 'run-modal-dish', selectionStart: null, selectionEnd: null });
+    askBeforeRun();
   }
   /** D-320 — move one Connection line; this run only. */
   function setConnection(slot: string, connection_name: string): void {
@@ -1645,7 +1766,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       && connection_name !== pagePrefill.connections[slot]) {
       try { next = clearPageAccount(next, slot); }
       catch {
-        state = { ...state, run_error: 'Fix Config JSON before changing accounts.' };
+        state = { ...state, run_error: 'Repair the JSON before you change the account.' };
         paint(captureFocusIdentity());
         return;
       }
@@ -1693,6 +1814,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   overlay.addEventListener('click', onClick);
   overlay.addEventListener('input', onInput);
   overlay.addEventListener('change', onInput);
+  overlay.addEventListener('change', askBeforeRun);
   desktopRuleEditor?.addEventListener('change', syncScheduleFooter);
   doc.addEventListener('keydown', onKeydown);
 
@@ -1711,15 +1833,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   // to Run never costs a `schedules.list`. A later tab switch lazy-loads.
   if (caps.canSchedule && state.tab === 'schedule') void loadSchedules();
   if (caps.canTrigger && state.tab === 'trigger') void loadTriggers();
-  // D-321 C2 — what would stop a run, read once as the dialog opens. A read that
-  // fails says nothing: the run still reports its own outcome.
-  if (opts.beforeRun !== undefined) {
-    void opts.beforeRun().then((step) => {
-      if (destroyed || step === null) return;
-      state = { ...state, before_run: step, next_action_status: 'idle', next_action_error: null };
-      paint(captureFocusIdentity());
-    }, () => undefined);
-  }
+  askBeforeRun();
   // D-320 — the recipe's slots, for the Run tab's Connection lines. A read that
   // fails leaves none: the run takes the dish's choice or the default.
   if (opts.connectionSlots !== undefined) {

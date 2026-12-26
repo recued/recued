@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { createRuntimeConfigStore } from '@recued/config';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { restoreGuardUserDataTables } from '../archive/archive-runtime.js';
+import { unlockServerVault } from './helpers/unlocked-vault.js';
 import { createBootTrace } from '../cli/boot-trace.js';
 import { collectionTableName, createCollectionTable, listCollectionDataTables } from '../collections/table.js';
 import { mailChatAnswerReconciliationId } from '../mail-chat-door/conversation-mail.js';
@@ -259,6 +261,8 @@ describe('composeCollectionContext', () => {
   const composeWithVaultBus = async (): Promise<{
     context: ReturnType<typeof composeCollectionContext>;
     vaultStateBus: ReturnType<typeof createVaultStateBus>;
+    db: Awaited<ReturnType<typeof composeStorageContext>>['db'];
+    keys: NonNullable<ReturnType<typeof composeAppContext>['keys']>;
     close: () => void;
   }> => {
     const dir = makeTmp();
@@ -293,7 +297,7 @@ describe('composeCollectionContext', () => {
         getScheduleDeps: () => undefined,
       },
     });
-    const vaultStateBus = createVaultStateBus();
+    const { vaultStateBus } = app;
     const context = composeCollectionContext({
       db: storageContext.db,
       dbPath,
@@ -314,8 +318,24 @@ describe('composeCollectionContext', () => {
       workEntityStore: storageContext.workEntityStoreRef,
       enrichmentCascade: app.enrichmentCascadeRef,
     });
-    return { context, vaultStateBus, close: () => storageContext.db.close() };
+    return { context, vaultStateBus, db: storageContext.db, keys: app.keys!, close: () => storageContext.db.close() };
   };
+
+  it('keeps a fresh warehouse eligible for restore and starts streams on first enrollment', async () => {
+    const { context, keys, db, close } = await composeWithVaultBus();
+    try {
+      expect(keys.state()).toBe('uninitialized');
+      expect(restoreGuardUserDataTables(db)).toEqual([]);
+      const scheduled = context.scheduledSituations!;
+      await unlockServerVault(keys);
+      expect(scheduled.streamsActive()).toBe(true);
+      expect(scheduled.streamSettings('daily').due_today).toBe(true);
+      scheduled.setStream('daily', { time: '06:45' });
+      expect(restoreGuardUserDataTables(db)).toContain('proactive_settings');
+    } finally {
+      close();
+    }
+  });
 
   it('the vault→unlocked edge reaches mail + calendar resumeSync', async () => {
     const { context, vaultStateBus, close } = await composeWithVaultBus();

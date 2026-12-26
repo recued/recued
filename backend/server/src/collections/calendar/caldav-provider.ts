@@ -24,11 +24,12 @@
  *       account store so restart doesn't drop state).
  *    3. Fetch + emit changed / new events. Removed hrefs emit
  *       `{ kind: 'deleted', source_id }`.
+ *    4. Once a week, fetch + emit each repeating event again: its next
+ *       dates come into the window while its ETag stays as it was.
  *
  *  Expansion is local: the adapter parses RRULE / EXDATE from the
  *  VEVENT and expands the common freq patterns
- *  (DAILY / WEEKLY / MONTHLY / YEARLY × INTERVAL × COUNT / UNTIL ×
- *  BYDAY) inside the configured `[past_days, future_days]` window.
+ *  (`expandRRule`) inside the configured `[past_days, future_days]` window.
  *  RRULE variants we can't expand fall back to the DTSTART instance
  *  only and bump `pending_series_expansions` for visibility.
  *
@@ -85,7 +86,7 @@ import {
   type IcsEditor,
   type IcsTimeForm,
 } from './caldav-ics.js';
-import { calendarSyncFailureOf } from './provider.js';
+import { calendarSyncFailureOf, windowMoveMs } from './provider.js';
 import type {
   CalendarProvider,
   CalendarProviderHealth,
@@ -111,6 +112,7 @@ import {
   type ProviderPollScheduler,
   type ProviderPollStop,
 } from '../draining-interval.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
 
 /** CalDAV REPORT responses can include event bodies, so retain the provider
@@ -167,7 +169,7 @@ export interface CreateCalDavProviderOptions {
 }
 
 /** Persistent per-event ETag cache. Keyed by `(calendar_id, href)` ↦ the
- *  resource's ETag and UID (`{"v":2,…}`; a bare ETag before 2026-10-07).
+ *  resource's ETag and UID (`{"v":3,…}`; a bare ETag before 2026-10-07).
  *  Same shape as the OAuth account store so tests can share the in-memory
  *  double; production wires this to the server's account store. */
 export interface CalDavEtagStore {
@@ -614,11 +616,19 @@ export interface RRuleExpansionWindow {
 }
 
 interface ParsedRRule {
+  /** `UNKNOWN` too for a rule that picks its days by a part `expandRRule` does not count. */
   freq: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY' | 'UNKNOWN';
   interval: number;
   count?: number;
   until?: number;
-  byday?: Set<number>; // 0=Sunday..6=Saturday
+  /** 0=Sunday..6=Saturday. `nth` is which one of its month or year, -1 the last; 0 is every one. */
+  byday: { weekday: number; nth: number }[];
+  /** -1 is the last day of the month. */
+  bymonthday: number[];
+  bymonth: number[];
+  bysetpos: number[];
+  /** The weekday a week starts on (`WKST`). */
+  wkst: number;
 }
 
 const DAY_CODE: Record<string, number> = {
@@ -631,23 +641,27 @@ const DAY_CODE: Record<string, number> = {
   SA: 6,
 };
 
+const integers = (value: string | undefined): number[] =>
+  (value ?? '').split(',').map(Number).filter((n) => Number.isInteger(n) && n !== 0);
+
 export const parseRRuleString = (rrule: string): ParsedRRule => {
   const parts = rrule.split(';');
   const kv: Record<string, string> = {};
   for (const p of parts) {
     const eq = p.indexOf('=');
     if (eq < 0) continue;
-    kv[p.slice(0, eq).toUpperCase()] = p.slice(eq + 1);
+    kv[p.slice(0, eq).trim().toUpperCase()] = p.slice(eq + 1);
   }
   const freqRaw = (kv.FREQ ?? '').toUpperCase();
   const freq: ParsedRRule['freq'] =
-    freqRaw === 'DAILY' ||
+    !kv.BYWEEKNO && !kv.BYYEARDAY &&
+    (freqRaw === 'DAILY' ||
     freqRaw === 'WEEKLY' ||
     freqRaw === 'MONTHLY' ||
-    freqRaw === 'YEARLY'
+    freqRaw === 'YEARLY')
       ? freqRaw
       : 'UNKNOWN';
-  const interval = Number(kv.INTERVAL ?? '1') || 1;
+  const interval = Math.max(1, Math.trunc(Number(kv.INTERVAL ?? '1')) || 1);
   const count =
     kv.COUNT !== undefined ? Math.max(0, Number(kv.COUNT)) : undefined;
   let until: number | undefined;
@@ -657,15 +671,48 @@ export const parseRRuleString = (rrule: string): ParsedRRule => {
     const parsed = readIcsDateTime(kv.UNTIL);
     if (parsed !== null && parsed.wall > 0) until = parsed.wall;
   }
-  const byday = kv.BYDAY
-    ? new Set(
-        kv.BYDAY.split(',')
-          .map((d) => d.trim().slice(-2).toUpperCase())
-          .filter((d): d is keyof typeof DAY_CODE => d in DAY_CODE)
-          .map((d) => DAY_CODE[d]),
-      )
-    : undefined;
-  return { freq, interval, count, until, byday };
+  const byday = (kv.BYDAY ?? '').split(',').flatMap((value) => {
+    const [, nth, code] = /^([+-]?\d+)?([A-Z]{2})$/.exec(value.trim().toUpperCase()) ?? [];
+    if (code === undefined || !(code in DAY_CODE)) return [];
+    // Only a month or a year has a first Monday.
+    return [{ weekday: DAY_CODE[code]!, nth: freq === 'MONTHLY' || freq === 'YEARLY' ? Number(nth ?? 0) : 0 }];
+  });
+  const wkst = DAY_CODE[(kv.WKST ?? '').trim().toUpperCase()] ?? DAY_CODE.MO;
+  return {
+    freq, interval, count, until, byday, wkst,
+    bymonthday: integers(kv.BYMONTHDAY), bymonth: integers(kv.BYMONTH), bysetpos: integers(kv.BYSETPOS),
+  };
+};
+
+/** The first day of a month, in days since 1970. A `month` past 11 is in a later year. */
+const monthStart = (year: number, month: number): number => Date.UTC(year, month, 1) / DAY_MS;
+
+/** The days a rule picks, in order, in one day, week, month or year: the one `step` after the one `start` is in.
+ *  Days are counted from 1970 on the rule's own clock. */
+const daysOfPeriod = (rule: ParsedRRule, start: number, step: number): { first: number; days: number[] } => {
+  const from = new Date(start * DAY_MS);
+  const year = from.getUTCFullYear();
+  const month = from.getUTCMonth();
+  const week = start - ((from.getUTCDay() - rule.wkst + 7) % 7);
+  const [first, next] = rule.freq === 'DAILY' ? [start + step, start + step + 1]
+    : rule.freq === 'WEEKLY' ? [week + step * 7, week + step * 7 + 7]
+    : rule.freq === 'MONTHLY' ? [monthStart(year, month + step), monthStart(year, month + step + 1)]
+    : [monthStart(year + step, 0), monthStart(year + step + 1, 0)];
+  const days: number[] = [];
+  for (let day = first!; day < next!; day++) {
+    const at = new Date(day * DAY_MS);
+    const date = at.getUTCDate();
+    const monthEnd = monthStart(at.getUTCFullYear(), at.getUTCMonth() + 1);
+    if (rule.bymonth.length && !rule.bymonth.includes(at.getUTCMonth() + 1)) continue;
+    if (rule.bymonthday.length && !rule.bymonthday.includes(date) && !rule.bymonthday.includes(day - monthEnd)) continue;
+    // "The first Monday" is the month's, or the year's in a yearly rule that names no month.
+    const [low, high] = rule.freq === 'YEARLY' && !rule.bymonth.length ? [first!, next!] : [day - date + 1, monthEnd];
+    if (rule.byday.length && !rule.byday.some(({ weekday, nth }) => weekday === at.getUTCDay()
+      && (nth === 0 || nth === Math.floor((day - low) / 7) + 1 || nth === -Math.floor((high - 1 - day) / 7) - 1))) continue;
+    days.push(day);
+  }
+  return { first: first!, days: rule.bysetpos.length
+    ? days.filter((_, i) => rule.bysetpos.includes(i + 1) || rule.bysetpos.includes(i - days.length)) : days };
 };
 
 /** Expand an RRULE against the configured window. Returns sorted
@@ -675,14 +722,12 @@ export const parseRRuleString = (rrule: string): ParsedRRule => {
  *  10:00 across a change of clocks. Includes DTSTART only when it falls
  *  within the window.
  *
- *  Supported: FREQ × INTERVAL × {COUNT | UNTIL} × BYDAY (WEEKLY).
- *  Anything else returns only the DTSTART instance; caller should
- *  treat as a partial expansion and bump the pending-expansions
- *  counter for visibility.
- *
- *  Deliberately narrow — full RRULE expansion is a separate concern
- *  and `rrule.js` can drop in later without touching the adapter
- *  surface. */
+ *  Supported (2026-12-23, checked against python-dateutil): FREQ DAILY to
+ *  YEARLY × INTERVAL × {COUNT | UNTIL} × BYDAY with its "first" and "last",
+ *  BYMONTHDAY, BYMONTH, BYSETPOS and WKST. A month without the day is passed
+ *  over, as RFC 5545 has it. A rule with BYWEEKNO, BYYEARDAY or another FREQ
+ *  returns only the DTSTART instance; caller should treat as a partial
+ *  expansion and bump the pending-expansions counter for visibility. */
 export const expandRRule = (
   dtstart: number,
   rrule: string | undefined,
@@ -711,68 +756,34 @@ export const expandRRule = (
     };
   }
 
-  const stepMs = (base: number, n: number): number => {
-    const d = new Date(base);
-    switch (parsed.freq) {
-      case 'DAILY':
-        return d.setUTCDate(d.getUTCDate() + n * parsed.interval);
-      case 'WEEKLY':
-        return d.setUTCDate(d.getUTCDate() + n * 7 * parsed.interval);
-      case 'MONTHLY':
-        return d.setUTCMonth(d.getUTCMonth() + n * parsed.interval);
-      case 'YEARLY':
-        return d.setUTCFullYear(d.getUTCFullYear() + n * parsed.interval);
-      default:
-        return base;
-    }
-  };
-
-  const out: number[] = [];
-  // Hard cap iterations so a runaway RRULE can't OOM us. 10k covers
-  // ~27 years of daily occurrences — plenty for meeting-scale
-  // calendars with practical expansion windows.
-  const HARD_CAP = 10_000;
-  const limitUntil = bounds.until ?? parsed.until ?? window.windowEnd;
-  const limitCount = parsed.count ?? HARD_CAP;
-  let emitted = 0;
-  for (let n = 0; emitted < limitCount && n < HARD_CAP; n++) {
-    const at = n === 0 ? dtstart : stepMs(dtstart, n);
-    if (at > limitUntil) break;
-    if (parsed.freq === 'WEEKLY' && parsed.byday && parsed.byday.size > 0) {
-      // BYDAY for WEEKLY — expand within the same ISO week.
-      const weekStart = at; // at == dtstart for n=0, offset by n weeks otherwise
-      for (let d = 0; d < 7; d++) {
-        const candidate = new Date(weekStart);
-        candidate.setUTCDate(candidate.getUTCDate() + d);
-        const candidateMs = candidate.getTime();
-        if (candidateMs > limitUntil) break;
-        if (emitted >= limitCount) break;
-        if (!parsed.byday.has(candidate.getUTCDay())) continue;
-        if (candidateMs < dtstart) continue;
-        if (exclude.has(candidateMs)) continue;
-        if (
-          candidateMs >= window.windowStart &&
-          candidateMs <= window.windowEnd
-        ) {
-          out.push(candidateMs);
-        }
-        emitted++;
-      }
-    } else {
-      if (exclude.has(at)) {
-        emitted++;
-        continue;
-      }
-      if (at >= window.windowStart && at <= window.windowEnd) {
-        out.push(at);
-      }
-      emitted++;
-    }
-    // Early exit: if we're past the window end and not emitting into it,
-    // stop.
-    if (at > window.windowEnd && parsed.freq !== 'WEEKLY') break;
+  const from = new Date(dtstart);
+  const rule = { ...parsed };
+  if (!rule.byday.length && !rule.bymonthday.length) {
+    // A rule that names no day repeats on the start's own.
+    if (rule.freq === 'WEEKLY') rule.byday = [{ weekday: from.getUTCDay(), nth: 0 }];
+    if (rule.freq === 'MONTHLY' || rule.freq === 'YEARLY') rule.bymonthday = [from.getUTCDate()];
+    if (rule.freq === 'YEARLY' && !rule.bymonth.length) rule.bymonth = [from.getUTCMonth() + 1];
   }
-  out.sort((a, b) => a - b);
+  const start = Math.floor(dtstart / DAY_MS);
+  const time = dtstart - start * DAY_MS;
+  const last = Math.min(bounds.until ?? parsed.until ?? window.windowEnd, window.windowEnd);
+  const limitCount = parsed.count ?? Infinity;
+  // With no count to keep, the periods over before the window are passed by.
+  const longest = { DAILY: 1, WEEKLY: 7, MONTHLY: 31, YEARLY: 366 }[parsed.freq] * parsed.interval;
+  let n = parsed.count === undefined ? Math.max(0, Math.floor((window.windowStart / DAY_MS - start) / longest)) : 0;
+  const out: number[] = [];
+  for (let emitted = 0; emitted < limitCount; n++) {
+    const { first, days } = daysOfPeriod(rule, start, n * rule.interval);
+    // `!(… <= …)`: a date past the last one a Date holds is NaN, and ends it too.
+    if (!(first * DAY_MS <= last)) break;
+    for (const day of days) {
+      const at = day * DAY_MS + time;
+      if (at < dtstart) continue;
+      if (at > last || emitted >= limitCount) break;
+      emitted++;
+      if (at >= window.windowStart && !exclude.has(at)) out.push(at);
+    }
+  }
   return { instances: out, partial: false };
 };
 
@@ -1026,28 +1037,36 @@ const payloadOf = (
 
 /** A resource's ETag and — since its times are read in their zones
  *  (2026-10-07) — the UID it holds, so a resource gone from the server can be
- *  found among the stored rows. A value written before then is the bare ETag:
- *  `legacy`, and its resource is read once more even when unchanged, to
- *  correct its rows. */
+ *  found among the stored rows. A value an older reader wrote is `legacy`, and
+ *  its resource is read once more even when unchanged, to correct its rows:
+ *  the bare ETag before then, and version 2 until 2026-12-23, when "the first
+ *  Monday" was put on its own days. */
 interface StoredResource {
   readonly etag: string;
   readonly uid: string | null;
   readonly legacy: boolean;
+  /** How far ahead a repeating event's dates were read (`windowMoveMs`). */
+  readonly readUntil?: number;
 }
 
-const STORED_RESOURCE_VERSION = 2;
+const STORED_RESOURCE_VERSION = 3;
 
-const encodeStored = (etag: string, uid: string): string =>
-  JSON.stringify({ v: STORED_RESOURCE_VERSION, etag, uid });
+const encodeStored = (etag: string, uid: string, readUntil?: number): string =>
+  JSON.stringify({ v: STORED_RESOURCE_VERSION, etag, uid, read_until: readUntil });
 
 const decodeStored = (value: string | null | undefined): StoredResource | null => {
   if (value === null || value === undefined) return null;
   try {
     const parsed: unknown = JSON.parse(value);
     if (parsed !== null && typeof parsed === 'object') {
-      const record = parsed as { v?: unknown; etag?: unknown; uid?: unknown };
-      if (record.v === STORED_RESOURCE_VERSION && typeof record.etag === 'string') {
-        return { etag: record.etag, uid: typeof record.uid === 'string' ? record.uid : null, legacy: false };
+      const record = parsed as { v?: unknown; etag?: unknown; uid?: unknown; read_until?: unknown };
+      if ((record.v === 2 || record.v === STORED_RESOURCE_VERSION) && typeof record.etag === 'string') {
+        return {
+          etag: record.etag,
+          uid: typeof record.uid === 'string' ? record.uid : null,
+          legacy: record.v !== STORED_RESOURCE_VERSION,
+          ...(typeof record.read_until === 'number' ? { readUntil: record.read_until } : {}),
+        };
       }
     }
   } catch {
@@ -1210,9 +1229,10 @@ export const createCalDavProvider = (
     lastSuccessfulSyncAt = nowOf();
     reportOutcome({ ok: true, at: lastSuccessfulSyncAt });
   };
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
-  let pendingSeriesExpansions = 0;
+  /** The resources whose rule `expandRRule` cannot count, by ETag key. */
+  const partialSeries = new Set<string>();
   let pollStop: ProviderPollStop | null = null;
   /** Aborted by `close()`, armed again by `connect()`: the first scan and the
    *  poll `startSync` runs at once go by it, and each scheduled poll by its
@@ -1235,7 +1255,7 @@ export const createCalDavProvider = (
     `caldav.${opts.slug}.etag.${calendarId}.`;
 
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, {
       err: err instanceof Error ? err.message : String(err),
     });
@@ -1380,7 +1400,8 @@ export const createCalDavProvider = (
   /** Read one event resource, hand on its occurrences, then the whole set of
    *  rows it makes in the window — so an occurrence it no longer makes (a
    *  date deleted, a series cut short, an occurrence moved away) leaves the
-   *  warehouse — and remember its ETag and UID. */
+   *  warehouse — and remember its ETag and UID, and how far it was read when
+   *  later dates may follow. */
   const ingestEvent = async (
     calendar: { id: string; href: string; displayname: string },
     eventHref: string,
@@ -1405,11 +1426,14 @@ export const createCalDavProvider = (
       throw new Error(`caldav event '${eventHref}' could not be parsed`);
     }
     const { occurrences, partial } = expandCalDavObject(object, window);
-    if (partial) pendingSeriesExpansions++;
+    const storeKey = etagKey(calendar.id, eventHref);
+    if (partial) partialSeries.add(storeKey);
+    else partialSeries.delete(storeKey);
     // ⚠ The server's copy is the one this adapter already read: any difference
-    // now is only how Recued reads it (its zones, 2026-10-07). The rows are
-    // corrected without waking `updated` triggers — a reschedule tracker would
-    // otherwise count every event on the calendar once.
+    // now is only how Recued reads it (its zones, 2026-10-07; its repeats,
+    // 2026-12-23). The rows are corrected without waking a trigger — a
+    // reschedule tracker would otherwise count every event on the calendar
+    // once, and the owner hear of a meeting cancelled that never was.
     const correction = prior !== null && prior.legacy && prior.etag === etag;
     const keep: string[] = [];
     for (const occurrence of occurrences) {
@@ -1426,10 +1450,13 @@ export const createCalDavProvider = (
       ical_uid: object.uid,
       window: { start: window.windowStart, end: window.windowEnd },
       keep,
+      ...(correction ? { correction: true as const } : {}),
     });
-    // The ETag is what tells the next tick this resource needs no reading.
+    // The ETag is what tells the next tick this resource needs no reading, until
+    // the window has moved past where a repeating event's dates were read.
     throwIfStopped(signal);
-    await opts.etagStore.set(etagKey(calendar.id, eventHref), encodeStored(etag, object.uid));
+    const repeats = object.master?.rrule !== undefined || object.overrides.length > 1;
+    await opts.etagStore.set(storeKey, encodeStored(etag, object.uid, repeats ? window.windowEnd : undefined));
   };
 
   // ── initial scan ────────────────────────────────────────────
@@ -1512,6 +1539,7 @@ export const createCalDavProvider = (
     let clean = true;
     const calendars = await discoverCalendars(signal);
     const window = expansionWindow();
+    const moveMs = windowMoveMs(opts.config.expansion_future_days);
     const reconcile = async (series: CalendarSeriesSnapshot): Promise<void> => {
       await cb({ kind: 'series', source_id: `${series.calendar_id}:${series.ical_uid}`, series });
     };
@@ -1538,7 +1566,8 @@ export const createCalDavProvider = (
         const k = etagKey(cal.id, entry.href);
         currentKeys.add(k);
         const prior = decodeStored(prevMap.get(k));
-        if (prior !== null && !prior.legacy && prior.etag === entry.etag) continue; // unchanged
+        const moved = prior?.readUntil !== undefined && window.windowEnd - prior.readUntil >= moveMs;
+        if (prior !== null && !prior.legacy && prior.etag === entry.etag && !moved) continue; // unchanged
 
         pendingQueueSize++;
         try {
@@ -1595,6 +1624,7 @@ export const createCalDavProvider = (
           // otherwise the next REPORT has no way to replay the tombstone.
           throwIfStopped(signal);
           await opts.etagStore.delete(k);
+          partialSeries.delete(k);
         } catch (err) {
           if (signal.aborted) throw new CollectionStoppedError();
           markError(`caldav delete-notify failed key=${k}`, err);
@@ -2234,9 +2264,9 @@ export const createCalDavProvider = (
     health(): CalendarProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize,
-        pending_series_expansions: pendingSeriesExpansions,
+        pending_series_expansions: partialSeries.size,
       };
     },
 

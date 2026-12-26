@@ -216,7 +216,8 @@ describe('D-408 — what is new in the linked thread since the last answer', () 
         expect.not.objectContaining({ new_since_last_answer: true }),
       ] } });
       const first = await search({ linked_thread: true }, ctx(new Map<string, unknown>([[LINKED_MAIL_THREADS_STATE_KEY, read]])));
-      expect(first).toMatchObject({ ok: true, result: { matches: [{ record_id: 'newer' }, { record_id: 'older' }] } });
+      expect(first).toMatchObject({ ok: true, result: { matches: [{ record_id: 'newer' }, { record_id: 'older' }],
+        citation_hint: expect.stringContaining('make those words a link to its source_url') } });
       expect(JSON.stringify(first)).not.toContain('new_since_last_answer');
     } finally {
       db.close();

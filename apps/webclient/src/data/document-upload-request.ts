@@ -2,10 +2,11 @@ import type {
   ApprovedDocumentReview, DocumentUploadChange, DocumentUploadChangeResult, DocumentUploadTarget, DocumentUploadView,
   DocumentValidity, ExpiringDocumentsPage, ExpiringDocumentsRequest, FileAttachmentSelection, PendingDocumentUpload, RequestedUpload,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { openExistingFilePicker } from '../chat/existing-file-picker.js';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, paintSecretLink, secretLinkText, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
 import type { SavedFileListCaller } from './saved-file-browser.js';
 
 export const DOCUMENT_UPLOAD_ACTION = 'records-document-upload';
@@ -31,6 +32,9 @@ interface RequestDialog {
   view?: DocumentUploadView;
   selected?: FileAttachmentSelection;
   url?: string;
+  /** The one-time link paints its server's address and a mask until Show
+   *  (`../shell/secret-on-screen.ts`); a new link starts hidden. */
+  urlShown?: boolean;
   validThrough: string;
   visit?: DocumentUploadVisit;
   busy: boolean;
@@ -58,9 +62,9 @@ const uploadBody = (view: PendingDocumentUpload, state: RequestDialog, canPrevie
   switch (view.state) {
     case 'waiting':
       return `<p>${view.enabled ? 'Waiting for an upload.' : 'This upload link is paused.'}
-        Expires ${e(new Date(view.expires_at).toLocaleString())}.</p>
-        ${state.url ? `<label>One-time upload link <input data-upload-url type="text" readonly value="${e(state.url)}"></label>
-          <div class="document-upload-actions">${button('copy', 'Copy link', state.busy)}</div>`
+        Expires ${e(formatClientDateTime(view.expires_at))}.</p>
+        ${state.url ? `<label>One-time upload link <input data-upload-url type="text" readonly value="${e(secretLinkText(state.url, state.urlShown === true))}" ${SECRET_STATE_ATTR}="${secretState(state.urlShown === true)}"></label>
+          <div class="document-upload-actions">${button('copy', 'Copy link', state.busy)}${button('show-link', secretToggleLabel(state.urlShown === true, 'the link'))}</div>`
         : '<p>If you need a fresh link, revoke this one and create another.</p>'}
         <p role="status" data-upload-copy-status></p>`;
     case 'processing':
@@ -73,7 +77,7 @@ const uploadBody = (view: PendingDocumentUpload, state: RequestDialog, canPrevie
         clean: 'Scan complete', unscanned: 'Unscanned', pending: 'Scan in progress', flagged: 'Scan flagged this file',
       }[file.scan_status];
       return `<p><strong>${e(file.filename)}</strong><br>
-        ${e(file.size_bytes.toLocaleString())} bytes · ${e(new Date(file.uploaded_at).toLocaleString())} · ${verdict}</p>
+        ${e(file.size_bytes.toLocaleString())} bytes · ${e(formatClientDateTime(file.uploaded_at))} · ${verdict}</p>
         ${canPreview && file.scan_status !== 'flagged' && file.scan_status !== 'pending'
           ? button('preview', state.view?.state === 'received' ? 'Preview replacement' : 'Preview file', state.busy) : ''}`;
     }
@@ -161,6 +165,8 @@ export const createDocumentUploadDialog = (opts: {
         ${pending?.state === 'ready' ? button('confirm', view?.state === 'received' ? 'Accept replacement' : 'Mark received', busy
           || pending.file.scan_status === 'pending' || pending.file.scan_status === 'flagged') : ''}
       </footer>`;
+    const linkField = dialog.querySelector<HTMLInputElement>('[data-upload-url]');
+    if (linkField && state.url) paintSecretLink(linkField, state.url, state.urlShown === true);
     const scrollBody = dialog.querySelector('.document-upload-body');
     if (scrollBody) scrollBody.scrollTop = scroll;
     if (focus) (dialog.querySelector<HTMLElement>(focus) ?? dialog.querySelector<HTMLElement>('h2'))?.focus();
@@ -222,6 +228,7 @@ export const createDocumentUploadDialog = (opts: {
           if (!isCurrent(state)) return;
           acceptView(result.view);
           state.url = result.share_url_once;
+          state.urlShown = false;
         }
       }, start ? '[data-upload-action="copy"]' : '[data-upload-action="refresh"]');
       const change = (input: DocumentUploadChange, focus: string) => run(state, async () => {
@@ -229,6 +236,7 @@ export const createDocumentUploadDialog = (opts: {
         if (!isCurrent(state)) return;
         acceptView(result.view);
         state.url = result.share_url_once;
+        state.urlShown = false;
         if ((input.action === 'confirm' || input.action === 'confirm_saved_file') && result.view.state === 'received') {
           close(true);
           if (!visit) opts.received(target);
@@ -244,6 +252,12 @@ export const createDocumentUploadDialog = (opts: {
         const clicked = (event.target as Element).closest<HTMLButtonElement>('[data-upload-action]');
         const action = clicked?.dataset.uploadAction;
         if (action === 'close') { close(true); return; }
+        // Showing or hiding the link changes nothing saved, so it works while the dialog is busy.
+        if (action === 'show-link' && state.url) {
+          state.urlShown = !state.urlShown;
+          paint(state, '[data-upload-action="show-link"]');
+          return;
+        }
         if (state.busy || clicked?.disabled) return;
         const view = state.view;
         const pending = pendingUpload(view);

@@ -102,3 +102,18 @@ it('keeps an interrupted save with its exact request, attempt and status without
   const ticket = checkpoint.startAttempt(row.values.request)!; checkpoint.settle(ticket, 'unknown'); const saved = store.get(ticket.id)!;
   expect(checkpoint.keepForLater()).toBe(true); expect(store.get(ticket.id)).toEqual(saved); expect(saved).toMatchObject({ status: 'unknown', attempt: ticket.attempt, values: { request: row.values.request } });
 });
+
+it('2026-12-24: reads a copy kept before events had an alert, and holds a newer one to its alert', () => {
+  const newer = entry(), { alert: _alert, ...draft } = newer.values.draft, older = { ...newer, values: { ...newer.values, draft } };
+  expect(parseCalendarEditRecovery(older, now)?.values.draft).toEqual({ ...draft, alert: '' });
+  const value = snapshot(); value.event.alerts = [1440, 10];
+  const original = calendarEditOriginal('local', value), row = pending();
+  const sent = (alert: string, patch: object, event: object = original.event) => parseCalendarEditRecovery({ ...row, original: { ...original, event },
+    values: { ...row.values, draft: { ...calendarEventDraft(original.event), alert }, request: { ...row.values.request, patch } } }, now);
+  expect(calendarEventDraft(original.event).alert).toBe('1440,10');
+  expect(sent('30', { alert_minutes: 30 })?.values.request?.patch).toEqual({ alert_minutes: 30 });
+  expect(sent('none', { alert_minutes: null })?.original.event.alerts).toEqual([1440, 10]);
+  for (const wrong of [sent('30', { alert_minutes: 15 }), sent('30', { alert_minutes: 30 }, { ...original.event, alerts: ['30'] }), sent('30', { alert_minutes: 30 }, { ...original.event, alerts: 30 })]) {
+    expect(wrong).toBeNull();
+  }
+});

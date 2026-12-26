@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { expect, test } from '@playwright/test';
-import type { SessionSignupAttendanceInput, SessionSignupCreateInput, SessionSignupMoveInput, SessionSignupPagesInput } from '@recued/contracts';
+import type { SessionSignup, SessionSignupAttendanceInput, SessionSignupCreateInput, SessionSignupMoveInput, SessionSignupPagesInput } from '@recued/contracts';
 import { receptionSessionSignupAddress } from '../src/reception/navigation.js';
 import { createReceptionSessionSignups, type ReceptionSessionSignups } from '../../../backend/server/src/reception-session-signup.js';
 import { createPreapprovalCodec } from '../../../backend/server/src/storage/preapproval-codec.js';
@@ -13,6 +13,7 @@ import { createReceptionRateLimiter } from '../../../backend/server/src/ports/re
 import { createReceptionRegistryCache } from '../../../backend/server/src/ports/reception/registry-cache.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 844 }, timezoneId: 'America/New_York' });
@@ -85,7 +86,13 @@ test('lets a guest cancel a session seat and frees it for the first person on th
     await expect(panel).toContainText('0 of 1 seats reserved');
     expect(publishIds).toHaveLength(2);
     expect(publishIds[0]).toBe(publishIds[1]);
+    const rosterTab = panel.getByRole('tab', { name: /^Roster/ });
+    const waitlistTab = panel.getByRole('tab', { name: /^Waitlist/ });
+    const manage = panel.getByRole('tab', { name: 'Manage' });
+    await panel.getByRole('button', { name: 'Share sign-up' }).click();
+    await expect(manage).toBeFocused();
     const share = await panel.getByLabel('Share link').inputValue();
+    await rosterTab.click();
     expect(new URL(share).origin).toBe(origin);
 
     const visitor = await context.newPage();
@@ -115,6 +122,10 @@ test('lets a guest cancel a session seat and frees it for the first person on th
       await join('Blair Jones', 'blair@example.test');
       await join('Casey Kay', 'casey@example.test');
       await panel.getByRole('button', { name: 'Refresh roster' }).click();
+      const search = panel.getByRole('searchbox', { name: 'Find a guest' });
+      await search.fill('Ada');
+      await rosterTab.press('ArrowRight');
+      await expect(waitlistTab).toBeFocused();
       const waiting = panel.getByRole('list', { name: 'Waiting guests' });
       await expect(waiting.getByRole('listitem')).toHaveText([/Blair Jones/, /Casey Kay/]);
       await expect(waiting.getByRole('button', { name: 'Offer next seat' })).toHaveCount(0);
@@ -134,27 +145,39 @@ test('lets a guest cancel a session seat and frees it for the first person on th
       await expect(cancel).toHaveCount(0);
       await panel.getByRole('button', { name: 'Refresh roster' }).click();
       await expect(panel).toContainText('0 of 1 seats reserved');
+      await expect(panel.getByText('Waitlist priority')).toBeVisible();
+      await expect(waitlistTab).toHaveAttribute('aria-selected', 'true');
       await visitor.goto(share);
       await expect(visitor.getByRole('button', { name: 'Join waitlist' })).toBeVisible();
       await waiting.getByRole('button', { name: 'Offer next seat' }).click();
-      const claim = await waiting.getByLabel('Claim link for Blair Jones').inputValue();
-      await expect(waiting.getByRole('button', { name: 'Copy claim link' })).toBeFocused();
+      const held = panel.getByRole('list', { name: 'Held seats' });
+      await expect(held.getByRole('button', { name: 'Copy claim link' })).toBeFocused();
+      const claim = await showSecretLink(held.getByLabel('Claim link for Blair Jones'),
+        held.getByRole('button', { name: 'Show the link for Blair Jones', exact: true }));
+      await expect(waiting.getByRole('listitem')).toHaveText([/Casey Kay/]);
+      await expect(waiting.getByRole('button', { name: 'Offer next seat' })).toHaveCount(0);
       await visitor.goto(claim);
       await expect(visitor.getByRole('status')).toHaveText('A seat is held for you.');
       await visitor.getByRole('button', { name: 'Claim this seat' }).click();
       await expect(visitor.getByRole('status')).toHaveText('Your seat is reserved.');
       await panel.getByRole('button', { name: 'Refresh roster' }).click();
       await expect(panel).toContainText('1 of 1 seats reserved');
-      await expect(panel.getByRole('list', { name: 'Reservations' })).toContainText('blair@example.test');
+      await expect(held).toHaveCount(0);
       await expect(waiting.getByRole('listitem')).toHaveText([/Casey Kay/]);
       await expect(waiting.getByRole('button', { name: 'Offer next seat' })).toHaveCount(0);
+      await rosterTab.click();
+      await expect(search).toHaveValue('Ada');
+      await search.clear();
+      await expect(panel.getByRole('list', { name: 'Reservations' })).toContainText('blair@example.test');
+      await manage.click();
       await panel.getByRole('button', { name: 'Close registration', exact: true }).click();
       await panel.getByRole('button', { name: 'Close registration now' }).click();
+      await expect(panel.getByText('Registration closed', { exact: true })).toBeVisible();
+      await expect(waitlistTab).toHaveCount(0);
       await expect(panel.getByLabel('Share link')).toHaveCount(0);
       const closed = await visitor.goto(share);
       expect(closed?.status()).toBe(404);
 
-      const search = panel.getByRole('searchbox', { name: 'Find a guest' });
       await search.fill('Casey');
       await expect(panel.getByText('No reservations match this search.')).toBeVisible();
       await expect(search).toBeFocused();
@@ -381,4 +404,74 @@ test('publishes one guest link, registers by date, and updates the same link', a
     await calendar.dispose();
     db.close();
   }
+});
+
+test('returns to the selected session across pages and retries an interrupted directory refresh', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.addInitScript(() => {
+    const session = (index: number): SessionSignup => ({
+      signup_id: 'session-' + index, title: 'Studio group ' + index, status: 'open',
+      start_at: Date.UTC(2027, 0, index, 16), end_at: Date.UTC(2027, 0, index, 17), timezone: 'America/Los_Angeles',
+      capacity: 8, reserved: 7, available_seats: 1,
+    });
+    const first = Array.from({ length: 10 }, (_, index) => session(index + 1));
+    const selected = session(11);
+    let resumes = 0;
+    Object.assign(window, { __connectionsFixture: async (method: string, args?: { cursor?: string; signup_id?: string }) => {
+      if (method === 'reception.session_signup.list') {
+        if (!args?.cursor) return { result: { signups: first, next_cursor: 'after-ten' } };
+        if (args.cursor !== 'after-ten') throw Error('Unexpected session cursor');
+        if (++resumes === 2) return { error: { code: 'timeout', message: 'Interrupted session read.' } };
+        return { result: { signups: [
+          { ...session(12), title: 'Print group' }, { ...session(13), available_seats: 0 }, selected,
+        ], next_cursor: null } };
+      }
+      if (method === 'reception.session_signup.get' && args?.signup_id === selected.signup_id) {
+        selected.reserved = 6;
+        selected.available_seats = 2;
+        return { result: { ...selected, share_url: null, waitlist: { entries: [] },
+          reservations: Array.from({ length: 6 }, (_, i) => ({
+            reservation_id: 'guest-' + i, name: 'Guest ' + i, email: 'guest' + i + '@example.test', reserved_at: 1,
+          })),
+        } };
+      }
+    } });
+  });
+  await page.goto(HARNESS_URL + '?journey=verification#reception/sessions');
+  const panel = page.getByRole('region', { name: 'Session sign-ups' });
+  const query = panel.getByRole('searchbox', { name: 'Search sessions' });
+  const status = panel.getByRole('combobox', { name: 'Registration status' });
+  const target = panel.getByRole('link', { name: 'Studio group 11', exact: true });
+  await query.fill('studio');
+  await status.selectOption('open');
+  await panel.getByRole('button', { name: 'More sign-ups' }).click();
+  await expect(target).toBeFocused();
+  await expect(panel.getByRole('link', { name: 'Print group' })).toHaveCount(0);
+  await expect(panel.getByRole('link', { name: 'Studio group 13' })).toHaveCount(0);
+  await target.press('Enter');
+  // The directory also has this heading. Wait for the roster before going back.
+  await expect(panel.getByRole('list', { name: 'Reservations' }).getByRole('listitem')).toHaveCount(6);
+  await expect(panel.getByRole('heading', { name: 'Studio group 11' })).toBeVisible();
+  await page.goBack();
+  await expect(panel.getByRole('alert')).toBeVisible();
+  await panel.getByRole('button', { name: 'Refresh sign-ups' }).click();
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(panel.getByRole('listitem').filter({ hasText: 'Studio group 11' })).toContainText('2 seats available');
+  await expect(query).toHaveValue('studio');
+  await expect(status).toHaveValue('open');
+
+  await target.click();
+  await expect(panel.getByRole('list', { name: 'Reservations' })).toBeVisible();
+  await expect(panel.getByRole('button', { name: /^(Check in|Move reservation)/ })).toHaveCount(0);
+  await panel.getByRole('link', { name: 'All session sign-ups' }).click();
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(query).toHaveValue('studio');
+  await expect(status).toHaveValue('open');
+  await status.selectOption('waitlist');
+  await expect(panel.getByRole('link')).toHaveText(['Studio group 13']);
+  await panel.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(query).toBeFocused();
+  await expect(panel.getByRole('link', { name: 'Print group' })).toBeVisible();
 });

@@ -1,5 +1,5 @@
 import {
-  isCommitStatus, isTerminalCommitStatus, runHistoryOutcomeKind,
+  isCommitStatus, isTerminalCommitStatus, runHistoryOutcomeKind, validRunYield,
   type CommitStatus, type PolicyResult, type RunAuditSummary, type RunFeedRow, type RunGatewayCallTraceEntry,
 } from '@recued/contracts';
 
@@ -21,6 +21,51 @@ export const matchesComparisonBaseline = (
   expected: RunFeedRow, latest: RunAuditSummary, policy: PolicyResult, later: RunIdentity,
 ): boolean => latest.run_id === expected.run_id && latest.recipe_id === expected.recipe_id && latest.started_at === expected.started_at
   && latest.finished_at === expected.finished_at && isEarlierSuccessfulRun({ ...latest, policy_result: policy }, later);
+
+type RecordedWork = Pick<RunAuditSummary, 'run_yield' | 'total_usage'>;
+
+const workEvidence = ({ run_yield, total_usage }: RecordedWork) => {
+  const tally = validRunYield(run_yield) ? run_yield : undefined;
+  const stop = tally?.stopped_at;
+  const ids = tally?.skipped_step_ids;
+  const tokens = total_usage?.total_tokens;
+  return {
+    attempted: tally?.items_total,
+    failed: tally?.items_failed,
+    ran: tally?.steps_run,
+    skipped: tally?.steps_skipped,
+    // Older runs lack names. A skipped step without an id still counts.
+    names: Array.isArray(ids) && ids.every(id => typeof id === 'string' && id.trim())
+      ? ids.length ? [...ids].sort().join(', ') : tally?.steps_skipped === 0 ? 'None' : undefined
+      : undefined,
+    stop: stop === null ? 'No' : typeof stop === 'string' && stop.trim() ? 'At ' + stop : undefined,
+    tokens: tokens !== undefined && Number.isSafeInteger(tokens) && tokens >= 0 ? tokens : undefined,
+  };
+};
+
+/** Compare the audit snapshots, even when both runs succeeded and every call matched.
+ * Item counts are attempts across loops. A zero is not evidence of a failure. */
+export const compareRunWork = (earlier: RecordedWork, later: RecordedWork) => {
+  const before = workEvidence(earlier);
+  const after = workEvidence(later);
+  const rows: { label: string; earlier: string | undefined; later: string | undefined }[] = [];
+  const add = (label: string, key: keyof typeof before) => {
+    if (before[key] !== undefined || after[key] !== undefined) {
+      rows.push({ label, earlier: before[key]?.toLocaleString(), later: after[key]?.toLocaleString() });
+    }
+  };
+  add('Items attempted', 'attempted');
+  add('Items failed', 'failed');
+  add('Steps run', 'ran');
+  add('Steps skipped', 'skipped');
+  if (before.skipped || after.skipped) add('Recorded skipped steps', 'names');
+  if (before.stop !== 'No' || after.stop !== 'No') add('Stopped early', 'stop');
+  add('AI tokens', 'tokens');
+  const summary = before.attempted && after.attempted === 0
+    ? `This run attempted no items. The earlier run attempted ${before.attempted.toLocaleString()}.`
+    : undefined;
+  return { rows, summary };
+};
 
 interface GatewayCallCount {
   decision: RunGatewayCallTraceEntry['decision'];

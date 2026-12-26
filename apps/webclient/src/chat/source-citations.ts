@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { chatSourceCitationsOf, type ChatMessage, type ChatSourceCitation } from '@recued/contracts';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 
@@ -35,7 +36,7 @@ export const buildAnswerSources = (doc: Document, message: Pick<ChatMessage, 'id
     const kind = source.kind === 'asset' ? 'Saved asset' : source.kind === 'file' ? 'Document'
       : source.projection.kind === 'context' ? 'Relationships · Bounded view'
       : source.projection.kind === 'field' ? 'Saved fact' : 'Saved facts · Partial view';
-    const time = doc.createElement('small'); time.textContent = ` · ${kind} · Read ${new Date(source.read_at).toLocaleString()}`;
+    const time = doc.createElement('small'); time.textContent = ` · ${kind} · Read ${formatClientDateTime(source.read_at)}`;
     item.appendChild(link); list.appendChild(item);
     const provenance = doc.createElement('p'); provenance.appendChild(doc.createTextNode(source.label)); provenance.appendChild(time);
     details.appendChild(provenance);

@@ -9,6 +9,8 @@ export {
   createHostnameSniBindingLookup,
 } from './sni-dispatch.js';
 
+export { createNamedPrograms } from './named-programs.js';
+
 export {
   createConsoleHostnameReconciliationAlertSink,
   createDdnsIpStateDnsReconciliationAdapter,

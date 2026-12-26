@@ -22,7 +22,7 @@ describe('which asks wait for Resume', () => {
     const paused = { isPaused: () => true };
     expect(askWaitsForResume(paused, HELD)).toBe(true);
     // A missed schedule's "Run them" is a grant the stopped scheduler fires after Resume;
-    // "No — retry" re-sends nothing; a send's outcome only records.
+    // "It did not" re-sends nothing; a send's outcome only records.
     for (const handler_kind of ['schedule.missed_runs', 'gateway.in_doubt', 'mail.send_outcome', 'reminder.occurrence']) {
       expect(askWaitsForResume(paused, { handler_kind })).toBe(false);
     }

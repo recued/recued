@@ -1464,6 +1464,18 @@ describe('a settled run’s outcome, in words', () => {
     expect(mailChatRunOutcome({ ...base, result: { detail: 'x'.repeat(400) }, state: 'failed' }).detail).toHaveLength(300);
   });
 
+  it('never calls a run done whose loop has items that did not go through', () => {
+    const loop = (items: number, failed: number) => mailChatRunOutcome({ ...base, state: 'succeeded',
+      result: { success: true, steps: [{ id: 'look', skipped: false }, { id: 'notes', skipped: false, foreach: { items, failed } }] } });
+    expect(loop(3, 0)).toEqual({ outcome: 'succeeded' });
+    // Still a run that succeeded: a call told as failed is made again, for the items that went through as well.
+    expect(loop(3, 1)).toEqual({ outcome: 'succeeded', detail: '2 of 3 items went through, the rest did not.' });
+    expect(loop(3, 3)).toEqual({ outcome: 'succeeded', detail: 'None of the 3 items went through.' });
+    expect(loop(1, 1)).toEqual({ outcome: 'succeeded', detail: 'The one item did not go through.' });
+    expect(mailChatFollowUpText('succeeded', 'Note the orders', loop(3, 3).detail)).toBe('“Note the orders” — None of the 3 items went through.');
+    expect(mailChatFollowUpText('succeeded', undefined, loop(3, 1).detail)).toBe('2 of 3 items went through, the rest did not.');
+  });
+
   it('says what became of the action, by its title, never by a tool name', () => {
     expect(mailChatFollowUpText('interrupted', 'Send an email'))
       .toBe('The action that waited for your approval, "Send an email", was interrupted. Open Recued to see how far it got.');

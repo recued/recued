@@ -219,22 +219,19 @@ describe('D-139 P4 — meeting_to_followup_lag filter helpers', () => {
   });
 
   it('decideMeetingFollowupBucket: no meeting → none', () => {
-    expect(decideMeetingFollowupBucket(0, -1)).toBe('none');
-  });
-  it('decideMeetingFollowupBucket: meeting + no follow-up → slipping', () => {
-    expect(decideMeetingFollowupBucket(FIXED_NOW, -1)).toBe('slipping');
+    expect(decideMeetingFollowupBucket(0, -1, FIXED_NOW)).toBe('none');
   });
   it('decideMeetingFollowupBucket: ≤ 24h → fast', () => {
-    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_FAST_MS - 1)).toBe('fast');
+    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_FAST_MS - 1, FIXED_NOW)).toBe('fast');
   });
   it('decideMeetingFollowupBucket: ≤ 72h → normal', () => {
-    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_NORMAL_MS - 1)).toBe('normal');
+    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_NORMAL_MS - 1, FIXED_NOW)).toBe('normal');
   });
   it('decideMeetingFollowupBucket: ≤ 7d → long', () => {
-    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_LONG_MS - 1)).toBe('long');
+    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_LONG_MS - 1, FIXED_NOW)).toBe('long');
   });
   it('decideMeetingFollowupBucket: > 7d → slipping', () => {
-    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_LONG_MS + 1)).toBe('slipping');
+    expect(decideMeetingFollowupBucket(FIXED_NOW, MEETING_FOLLOWUP_LONG_MS + 1, FIXED_NOW)).toBe('slipping');
   });
 });
 
@@ -270,18 +267,13 @@ describe('D-139 P4 — meeting_to_followup_lag compute', () => {
     expect(out.value.bucket).toBe('fast');
   });
 
-  it('meeting + no follow-up → bucket=slipping, lag_ms=-1', () => {
-    const meetingAt = FIXED_NOW - 3 * day;
-    const rows: EngagementRow[] = [
-      buildRow({
-        target_id: 'm1', entity: 'meeting', lifecycle_state: 'completed',
-        direction: 'outbound', event_at: meetingAt,
-      }),
-    ];
-    const out = computeMeetingToFollowupLag({ rows, coverage: EMPTY_COVERAGE, now: FIXED_NOW });
-    expect(out.value.bucket).toBe('slipping');
-    expect(out.value.lag_ms).toBe(-1);
-    expect(out.value.next_outbound_at).toBe(0);
+  it('waits three days before calling a missing follow-up late, without inventing a touch', () => {
+    const rows = [buildRow({ entity: 'meeting', lifecycle_state: 'completed', direction: 'outbound', event_at: FIXED_NOW })];
+    const after = (elapsed: number) => computeMeetingToFollowupLag({ rows, coverage: EMPTY_COVERAGE, now: FIXED_NOW + elapsed }).value;
+    expect(after(0).bucket).toBe('none');
+    expect(after(3 * day).bucket).toBe('none');
+    expect(after(3 * day + 1)).toMatchObject({ bucket: 'long', lag_ms: -1, next_outbound_at: 0 });
+    expect(after(7 * day + 1).bucket).toBe('slipping');
   });
 
   it('meeting + follow-up 5d later → bucket=long', () => {
@@ -302,7 +294,7 @@ describe('D-139 P4 — meeting_to_followup_lag compute', () => {
   });
 
   it('failed email send NOT counted as follow-up — bucket stays slipping', () => {
-    const meetingAt = FIXED_NOW - 3 * day;
+    const meetingAt = FIXED_NOW - 8 * day;
     const rows: EngagementRow[] = [
       buildRow({
         target_id: 'm1', entity: 'meeting', lifecycle_state: 'completed',
@@ -334,7 +326,7 @@ describe('D-139 P4 — meeting_to_followup_lag compute', () => {
     ];
     const out = computeMeetingToFollowupLag({ rows, coverage: EMPTY_COVERAGE, now: FIXED_NOW });
     expect(out.value.next_outbound_at).toBe(0);
-    expect(out.value.bucket).toBe('slipping');
+    expect(out.value.bucket).toBe('none');
   });
 
   it('cursor_at = max vendor_modified_at across folded rows', () => {

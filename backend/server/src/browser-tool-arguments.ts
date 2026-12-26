@@ -1,5 +1,6 @@
 import { BROWSER_DATA_REF, BROWSER_OBSERVED_NUMBER_FORMAT, BROWSER_TOOLKIT_RECIPE_SLUGS, browserActUploadRefs, browserDataAlias, browserDataOutputName, browserDisplayedNumberFields, browserLiteralFilter, isBrowserDataName, isBrowserEnrichmentInputsStep, isBrowserJsonRowGroups, isBrowserReadState, namespacedDataAlias, parseBrowserActSteps, parseBrowserDataStep, readBrowserFailure, type BrowserActStep, type BrowserDataOperation, type ToolEntry, type ChatDispatchResult, type ChatPriorToolCall, type BrowserDataStep, type BrowserDocumentBindingMismatch } from '@recued/contracts';
 import { planBrowserBatchData, unreturnedBrowserFieldMessage } from './bridges/browser-data-batch.js';
+import { missingBrowserPageHint } from './browser-native-pages.js';
 import { browserPageOwner } from './bridges/browser-routing.js';
 import { validateBrowserDataStep, browserDataParameterRepair, browserDataParameterSchema, browserDataSyntaxRepair, describeBrowserData } from './bridges/browser-data-pipeline.js';
 import { BROWSER_TABLE_COMBINATION } from './browser-table-inputs.js';
@@ -181,13 +182,14 @@ const standaloneBrowserTool = (steps: unknown, offered: readonly ChatMainTurnToo
 
 const missingConcatSource = (tool: string, input: Record<string, unknown>, first: BrowserActStep | undefined,
   history: readonly ChatPriorToolCall[]): BrowserDataStep[] | undefined => {
-  if (first?.do !== 'data' || first.source !== undefined || first.pipeline?.[0]?.transform !== 'array.concat') return;
+  if (first?.do !== 'data' || first.source !== undefined
+    || !['array.concat', 'table.concat'].includes(first.pipeline?.[0]?.transform ?? '')) return;
   const previous = history.at(-1);
   if (previous?.tool_name !== tool || !previous.args || typeof previous.args !== 'object' || Array.isArray(previous.args)) return;
   const earlier = previous.args as Record<string, unknown>;
   if (['page', 'bridge_id'].some(key => typeof input[key] === 'string' && input[key] && input[key] !== earlier[key])) return;
   const recovery = activeBrowserRecovery(previous);
-  if (!recovery || !['computed_concat_available', 'computed_concat_source_missing'].includes(recovery.state)
+  if (!recovery || !['computed_concat_available', 'computed_concat_source_missing', 'implicit_append_source_repeated'].includes(recovery.state)
     || !('next_call' in recovery) || recovery.next_call?.tool !== tool) return;
   const known = parseBrowserActSteps(recovery.next_call.args.steps);
   if (!known.ok || known.steps.length > 2) return;
@@ -370,12 +372,24 @@ function firstBrowserDataArgumentIssue(steps: readonly BrowserActStep[], history
   }
 }
 
+// The outline's dialog marker is easily mistaken for a CSS condition.
+// [dialog] is also valid attribute CSS, so preserve a literal spelling
+// (*[dialog]) and keep the shared parser and saved recipes unchanged.
+const dialogMarker = (value?: string) =>
+  value !== undefined && /^\[dialog(?:,\s*(?:read\(.*\)|lines? \d+(?:-\d+)?))?\]$/u.test(value.trim());
+function dialogMarkerCheck(step: BrowserActStep): boolean {
+  return step.do === 'wait' && dialogMarker(step.selector)
+    || 'success_when' in step && (dialogMarker(step.success_when?.shows) || dialogMarker(step.success_when?.gone))
+    || 'fail_when' in step && dialogMarker(step.fail_when?.shows)
+    || 'then_read' in step && dialogMarker(step.then_read);
+}
+
 /** Only the host-derived Toolkit Act surface may classify a failed recipe run
  * as deterministic authoring failure. Remote tools and runtime failures cannot
  * put themselves into the turn's unchanged-argument refusal ledger. */
 export const browserActArgumentError = (tool: ToolEntry | null | undefined, args: unknown,
   offered: readonly ChatMainTurnTool[] = [], history: readonly ChatPriorToolCall[] = [], reportDate?: string, reportCurrency?: string,
-  reportOrder?: readonly string[]): string | undefined => {
+  reportOrder?: readonly string[], packet?: string): string | undefined => {
   const input = browserInput(tool, args);
   if (!input) return;
   const parsed = parseBrowserActSteps(input.steps, { page: input.page });
@@ -391,7 +405,12 @@ export const browserActArgumentError = (tool: ToolEntry | null | undefined, args
       && !(('page' in first && typeof first.page === 'string' && first.page.trim())
         || ('url' in first && typeof first.url === 'string' && first.url.trim())
         || (first.do === 'read' && (first.urls !== undefined || first.urls_from !== undefined))
-        || (first.do === 'click' && first.page_from !== undefined))) return 'A browser batch needs its starting page on the call or first browser step; copy the current full page handle. Data-only calls are exempt.';
+        || (first.do === 'click' && first.page_from !== undefined))) return 'A browser batch needs its starting page on the call or first browser step. Set page beside steps using the owning browser_context page or its full document handle. Data-only calls are exempt.'
+        + missingBrowserPageHint(packet, first, input.bridge_id);
+    const marker = parsed.steps.findIndex(dialogMarkerCheck);
+    if (marker >= 0) return `Step ${marker + 1} uses an outline dialog marker as CSS. No step ran. `
+      + 'It cannot verify that a dialog opened or closed. Read the displayed values if it is already open. '
+      + 'After an opening or closing action, add {"do":"read"} or check observed CSS. Use *[dialog] only for a literal dialog attribute.';
     const issue = firstBrowserDataArgumentIssue(parsed.steps, history, reportDate, reportCurrency, input.page, reportOrder);
     return issue ? `step ${issue.index + 1}: ${issue.message}`.slice(0, 1_000) : undefined;
   }
@@ -406,14 +425,67 @@ export const browserActArgumentError = (tool: ToolEntry | null | undefined, args
   return messages.length > 1_000 ? messages.slice(0, 950) + '; additional diagnostics omitted' : messages;
 };
 
-/** Include the named table merge only when the fitted packet offers it and
- * the first step explicitly requests its result. The ordinary preflight and
- * dispatcher still validate the expanded batch and its data references. */
-export function resolveBrowserTableInput(tool: ToolEntry | null | undefined, args: unknown, packet: string): unknown {
+// Same dialog candidates as the Bridge's checkPageElement. Its ordinary
+// visibility check (including an overlaid aria-hidden modal) decides when
+// none is shown. That alone never establishes that a save succeeded.
+const dialogSelector = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+function dialogDisappearance(steps: readonly BrowserActStep[], index: number): BrowserActStep | undefined {
+  const step = steps[index]!;
+  const action = step.do === 'wait' ? steps[index - 1] : step;
+  if (!action || !(action.do === 'click' || action.do === 'press' || action.do === 'submit'
+    || action.do === 'type' && action.submit)) return;
+  // A generic disappearance must never release a later action or navigate.
+  if (steps.slice(index + 1).some(s => s.do !== 'read' || s.page || s.url || s.urls || s.urls_from)) return;
+  if (step.do === 'wait') {
+    if (step.page || step.url || step.text || step.until !== 'gone' || step.selector?.trim() !== '[dialog]') return;
+    return { ...step, selector: dialogSelector };
+  }
+  const success = action.success_when;
+  if (success?.gone?.trim() !== '[dialog]' || success.text || success.url_includes || success.page_changes !== undefined) return;
+  return { ...action, success_when: { ...success, gone: dialogSelector } };
+}
+
+// Only a plain opening click followed by a visibility check and a local
+// read. Check the live document before clicking. A dialog already on screen
+// must stop the batch, not satisfy the requested appearance. The Act parser
+// requires a positive timeout. One millisecond requests an immediate probe,
+// well below the Bridge's normal polling interval.
+function dialogAppearance(steps: readonly BrowserActStep[], page: unknown): BrowserActStep[] | undefined {
+  const [click, wait, read] = steps;
+  if (steps.length !== 3 || click?.do !== 'click' || !click.ref
+    || Object.keys(click).some(key => key !== 'do' && key !== 'ref')
+    || wait?.do !== 'wait' || wait.selector?.trim() !== '[dialog]' || wait.text !== undefined
+    || wait.page !== undefined || wait.url !== undefined || (wait.until ?? 'shown') !== 'shown'
+    || dialogMarker(wait.fail_when?.shows)
+    || read?.do !== 'read' || Object.keys(read).some(key => key !== 'do' && key !== 'form')) return;
+  try { if (!browserPageOwner(page)) return; } catch { return; }
+  return [
+    { do: 'wait', selector: dialogSelector, until: 'gone', seconds: 0.001 },
+    click, { ...wait, selector: dialogSelector, until: 'shown' }, read,
+  ];
+}
+
+/** Resolve Chat's Act arguments before tool identity, preflight and dispatch.
+ * The shared parser and saved recipes retain literal selector semantics. */
+export function resolveBrowserActInput(tool: ToolEntry | null | undefined, args: unknown, packet: string): unknown {
   const input = browserInput(tool, args);
   if (!input || !Array.isArray(input.steps)) return args;
   const parsed = parseBrowserActSteps(input.steps, { page: input.page });
   if (!parsed.ok) return args;
+  const marker = parsed.steps.findIndex(dialogMarkerCheck);
+  if (marker >= 0) {
+    // A folded page_changes wait can shift indices. Never edit the wrong
+    // authored step or accept a second marker elsewhere in the batch.
+    if (parsed.steps.length !== input.steps.length) return args;
+    const opening = marker === 1 && dialogAppearance(parsed.steps, input.page);
+    if (opening && parseBrowserActSteps(opening, { page: input.page }).ok) return { ...input, steps: opening };
+    const checked = dialogDisappearance(parsed.steps, marker);
+    if (!checked || dialogMarkerCheck(checked) || parsed.steps.slice(marker + 1).some(dialogMarkerCheck)) return args;
+    const steps = input.steps.slice();
+    steps[marker] = checked;
+    return { ...input, steps };
+  }
+  // Include the named table merge only when offered and explicitly requested.
   const [first] = parsed.steps;
   if (first?.do !== 'data' || browserDataAlias(first.source) !== BROWSER_TABLE_COMBINATION
     || parsed.steps.some(step => step.do !== 'data' || browserDataOutputName(step) === BROWSER_TABLE_COMBINATION

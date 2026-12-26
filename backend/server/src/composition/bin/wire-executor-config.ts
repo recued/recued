@@ -1,5 +1,6 @@
 import { assertKernelReadScope } from '../../situations/read-scope.js';
 import { dispatchMailWithReplyWatch } from '../../mail-follow-up-send-service.js';
+import { draftForChange } from '../../mail-draft-service.js';
 import { createResourceReviewHooks } from '../../resource-review.js';
 import { isCustomerAccountPaymentReminderReference, type ExecutionSource } from '@recued/contracts';
 /** Round 5 / executorConfig surgical extraction — boot composer for
@@ -39,7 +40,7 @@ import {
   deriveExchangeStatus,
 } from '@recued/contracts';
 import { createMailSendClaimStore } from '../../storage/mail-send-claim-store.js';
-import { RpcError,SIGNOFF_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,isBookingWaitlistOfferMailReference,isCustomerAccountPaymentReference,isCustomerAccountStatementReference,isCustomerJobPaymentStatementReference,isCustomerPaymentReceiptReference,isCustomerRefundReceiptReference,isGuardedCustomerMailReference,isIntakeReplyMailReference,isPurchaseOrderMailReference } from '@recued/contracts';
+import { RpcError,resolveServerTimeZone,SIGNOFF_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,isBookingWaitlistOfferMailReference,isCustomerAccountPaymentReference,isCustomerAccountStatementReference,isCustomerJobPaymentStatementReference,isCustomerPaymentReceiptReference,isCustomerRefundReceiptReference,isGuardedCustomerMailReference,isIntakeReplyMailReference,isPurchaseOrderMailReference } from '@recued/contracts';
 import { raiseMailSendOutcomeAsk } from '../../mail-send-outcome-ask.js';
 import type { MailSentReconciliationResult } from '../../collections/mail/provider.js';
 import { createConnectionAccessObserver } from '../../connection-access-observer.js';
@@ -60,7 +61,9 @@ import type { KeyManager } from '../../key-manager.js';
 import type { ServerExecutorConfig } from '../../server-executor.js';
 import { createRunTokenUsageSink, type RunTokenUsageSink } from '../../run-token-usage.js';
 import { currentRunAbortContext } from '../../execution/run-abort-context.js';
+import { ownerDay } from '../../owner-day.js';
 import { createRunKnownValues } from '../../run-known-values.js';
+import { createServerTimeZoneStore } from '../../storage/server-timezone-store.js';
 import type { ConnectionStoreSqlite } from '../../storage/connection-store.js';
 import { persistNativeOAuthRenewal, decodeCurrentNativeOAuth, withCurrentConnectionRenewal } from '../../native-oauth-renewal.js';
 import type { SharedStore } from '../../storage/shared-store.js';
@@ -252,6 +255,9 @@ export interface ComposeExecutorConfigDeps {
   getExecuteDeps?: () => { preflightNotifier?: unknown; auditLog?: unknown; mailFollowUpSend?: import('../../mail-follow-up-send-service.js').MailFollowUpSendService;
     getQuoteSignoffReminderService?: () => import('../../quote-signoff-reminder-service.js').QuoteSignoffReminderService;
     getPurchaseRequests?: () => import('../../purchase-requests.js').PurchaseRequests;
+    getDocumentReminders?: () => import('../../document-reminders.js').DocumentReminders;
+    inFlightRegistry?: import('../../execute-handler.js').ExecuteHandlerDeps['inFlightRegistry'];
+    listSendCapableMailboxes?: import('../../execute-handler.js').ExecuteHandlerDeps['listSendCapableMailboxes'];
     getIntakeReplyDeadlines?: () => import('../../intake-reply-deadlines.js').IntakeReplyDeadlines;
     getCustomerJobPaymentStatementService?: () => import('../../customer-job-payment-statement-service.js').CustomerJobPaymentStatementService;
     getCustomerAccountStatementService?: () => import('../../customer-account-statement-service.js').CustomerAccountStatementService;
@@ -266,6 +272,7 @@ export interface ComposeExecutorConfigDeps {
     getQuoteCompletionReminderService?: () => import('../../quote-completion-reminder-service.js').QuoteCompletionReminderService;
     getBookingWaitlist?: () => import('../../reception-booking-waitlist.js').ReceptionBookingWaitlist;
     mailDraft?: import('../../execute-handler.js').ExecuteHandlerDeps['mailDraft'];
+    mailDraftForApproval?: import('../../execute-handler.js').ExecuteHandlerDeps['mailDraftForApproval'];
     kitchenDraftImport?: import('../../execute-handler.js').ExecuteHandlerDeps['kitchenDraftImport'];
     kitchenDraftFromJob?: import('../../execute-handler.js').ExecuteHandlerDeps['kitchenDraftFromJob'];
     kitchenDraft?: import('../../execute-handler.js').ExecuteHandlerDeps['kitchenDraft'];
@@ -290,6 +297,20 @@ export interface ComposeExecutorConfigDeps {
    *  without the store, leaving both dispatchers absent so the adapter fails
    *  closed with SERVER_NOT_REACHABLE. */
   mailFactStore: MailFactStore | undefined;
+  /** D-348 slice 1 — the app's Forward and its list of an email's files, which
+   *  `mail-forward-compose` / `mail-attachments-read` reuse whole. Built where the
+   *  mail stack is (`compose-execution-context.ts`); absent leaves both
+   *  dispatchers absent, so the adapter answers SERVER_NOT_REACHABLE. */
+  mailMessageReads?: {
+    readonly message: import('../../collections/mail/message-read.js').MailMessageReadDeps;
+    readonly attachments: import('../../collections/mail/message-attachments.js').MailMessageAttachmentDeps;
+  };
+  /** D-417 slice 2 — the server's one view of any stored file, which `file-describe` / `mail-file-compose` read. A
+   *  function: the file stores are assigned after the executor is composed. Absent leaves both dispatchers absent. */
+  storedFiles?: () => import('../../file-recipe-reads.js').StoredFileDeps;
+  /** D-417 — the virus check `file-scan` runs, over the server's own runs: late, as `getExecuteDeps` is. Undefined
+   *  while the server is still starting; absent leaves the dispatcher absent. */
+  virusScan?: () => import('../../file-virus-scan.js').VirusScanDeps | undefined;
   /** D-210 Phase C (§4b) — the intake submission store, for the
    *  RESOLVED-POINTER WRITE-BACK on the approve-resume leg.
    *
@@ -352,6 +373,9 @@ export interface ComposeExecutorConfigDeps {
   notificationChannelDispatchers:
     | Record<NotificationChannel, NotificationChannelDispatcher>
     | undefined;
+  /** An installed recipe's name, which signs the notices it sends (`NotificationDeps.recipeNameOf`). */
+  notificationRecipeName?: (recipe_id: string) => string | undefined;
+  ownerSurfaceLink?: (recipe_id: string) => string | undefined;
   housekeepingState: HousekeepingStateStore | undefined;
   engagementRateControlStore: EngagementRateControlStore | undefined;
   situationQuery?: NonNullable<KernelDispatchers['situationQuery']>;
@@ -495,26 +519,27 @@ const makeRefreshPersistAuth = (
     });
   };
 
-/** D-318 follow-up 11 — the paths of the files a connected folder holds inside
- *  its folders, read from its collection table: what `file-folders` lists as
- *  the folders inside it. Bounded, and empty for a folder whose table is not
- *  there yet. */
-const storedFilePaths = async (
+/** D-318 follow-up 11 — the folders a connected folder's stored files lie in, one of the two ways a save and "My
+ *  folders" know the folders inside it (`foldersInside`). */
+const foldersOfFiles = async (
   deps: ComposeExecutorConfigDeps,
 ): Promise<(slug: string, max: number) => readonly string[]> => {
-  const { collectionTableName } = await import('../../collections/table.js');
-  return (slug, max) => {
-    if (!deps.db) return [];
-    try {
-      const rows = deps.db.prepare(
-        `SELECT json_extract(hot_fields, '$.path') AS path FROM "${collectionTableName('file', slug)}"`
-        + ` WHERE json_extract(hot_fields, '$.path') LIKE '%/%' LIMIT ?`,
-      ).all(max) as Array<{ path: unknown }>;
-      return rows.flatMap((row) => (typeof row.path === 'string' ? [row.path] : []));
-    } catch {
-      return [];
-    }
-  };
+  const { foldersOfStoredFiles } = await import('../../collections/file/watched-folder-collection.js');
+  return (slug, max) => (deps.db ? foldersOfStoredFiles(deps.db, slug, max) : []);
+};
+
+/** D-417 slice 2 — waits for a connected folder's file that is still being written, before its bytes are taken. */
+const folderFileSettler = async (
+  deps: ComposeExecutorConfigDeps,
+): Promise<(file_id: string) => Promise<import('../../collections/file/folder-file-settle.js').FolderFileSettled>> => {
+  const { settleFolderFile } = await import('../../collections/file/folder-file-settle.js');
+  const { isMutationCapable } = await import('../../collections/file/adapter-registry.js');
+  return (file_id) => settleFolderFile({
+    stat: async (slug, path) => {
+      const adapter = deps.fileStack?.getLiveAdapter(slug);
+      return adapter && isMutationCapable(adapter) ? adapter.statRecord(path) : undefined;
+    },
+  }, file_id);
 };
 
 /** Compose the executor config. Async because the
@@ -603,6 +628,12 @@ export const composeExecutorConfig = async (
       ? readGrantResolver.resolveForDispatch(input.origin_execution_source, input.contract_dispatch_reservation)
       : readGrantResolver?.resolveForContract(input.origin_contract_id);
 
+  const documentReminders = () => {
+    const reminders = deps.getExecuteDeps?.()?.getDocumentReminders?.();
+    if (!reminders) throw new RpcError('not_configured', 'This server cannot make an upload link for a client yet, so nothing was sent.', 503);
+    return reminders;
+  };
+
   /** D-239 — deps for the mail write-back dispatcher.
    *
    *  The interesting member is `deleteLocalRecord`, which delegates to
@@ -688,6 +719,11 @@ export const composeExecutorConfig = async (
   const mcpCallbackContractDefinitions = deps.contractStore
     ? createContractDefinitionStore(deps.contractStore)
     : undefined;
+
+  /** The owner's zone: their setting, else this computer's. Read each time, so that a change counts at once. */
+  const ownerTimeZone = (): string => resolveServerTimeZone(
+    deps.db ? createServerTimeZoneStore(deps.db).read() : null, Intl.DateTimeFormat().resolvedOptions().timeZone);
+
   return {
     manifests: deps.manifests,
     ...(deps.calendarStack ? { prepareLocalCalendarUpdate: (input: Parameters<NonNullable<ServerExecutorConfig['prepareLocalCalendarUpdate']>>[0]) =>
@@ -700,6 +736,7 @@ export const composeExecutorConfig = async (
     vault: deps.baseVault,
     llmConfig: deps.llmConfig,
     resolveLlmConfig: deps.resolveLlmConfig,
+    ...(deps.llmManager?.aiConnections ? { connectedAi: deps.llmManager.aiConnections.complete } : {}),
     // D-169 P0 follow-on — DOM-runner accessor. Forwarded onto the
     // executor config so server-executor wires the bridge-bound DOM
     // adapter when the boot site has published a live dispatcher.
@@ -741,6 +778,7 @@ export const composeExecutorConfig = async (
           piiKnownValuesRuns: createRunKnownValues(deps.piiKnownValues),
         }
       : {}),
+    ownerClock: () => { const time_zone = ownerTimeZone(); return { day: ownerDay(Date.now(), time_zone), time_zone }; },
     cacheStore: deps.cacheStore,
     instanceId: deps.serverInstanceId,
     cacheMaxBytes: 1024 * 1024 * 1024, // 1 GB default
@@ -1691,7 +1729,7 @@ export const composeExecutorConfig = async (
       },
       // D-318 follow-up 11 — the owner's folders, and a save into one. The same
       // file stack and gated read as `filePutRef` above; the folders inside a
-      // connected folder come from the paths its stored files carry.
+      // connected folder come from its stored files and, on this machine, its disk.
       fileFolders: async () => {
         const stack = deps.fileStack;
         if (!stack) return { folders: [] };
@@ -1699,7 +1737,7 @@ export const composeExecutorConfig = async (
         return handleFileFolders({
           instances: stack.instances,
           getAdapter: (slug: string) => stack.getLiveAdapter(slug),
-          filePaths: await storedFilePaths(deps),
+          foldersOfFiles: await foldersOfFiles(deps),
         } as never);
       },
       fileSaveToFolder: async (input) => {
@@ -1713,7 +1751,8 @@ export const composeExecutorConfig = async (
           {
             instances: stack.instances,
             getAdapter: (slug: string) => stack.getLiveAdapter(slug),
-            filePaths: await storedFilePaths(deps),
+            foldersOfFiles: await foldersOfFiles(deps),
+            settle: await folderFileSettler(deps),
             readFile: csv.reader.readFile,
             fileName: (record_id: string) => {
               for (const collection of deps.collectionRegistry.list()) {
@@ -1752,8 +1791,6 @@ export const composeExecutorConfig = async (
       icsRead: async (input) => {
         const { handleIcsRead } = await import('../../collections/file/ics-read-handler.js');
         const { handleFileRead } = await import('../../collections/file/file-read-handler.js');
-        const { createServerTimeZoneStore } = await import('../../storage/server-timezone-store.js');
-        const { resolveServerTimeZone } = await import('@recued/contracts');
         const remote = deps.getRemoteFileReadDeps?.();
         const received = deps.collectionRegistry.get('file', 'received') as
           | { get?: (record_id: string) => { hot_fields?: Record<string, unknown> } | null }
@@ -1775,10 +1812,7 @@ export const composeExecutorConfig = async (
             .filter((c) => c.platform === 'mail')
             .map((c) => (c as { accountEmail?: unknown }).accountEmail)
             .filter((a): a is string => typeof a === 'string' && a.length > 0),
-          ownerTimeZone: () => resolveServerTimeZone(
-            deps.db ? createServerTimeZoneStore(deps.db).read() : null,
-            Intl.DateTimeFormat().resolvedOptions().timeZone,
-          ),
+          ownerTimeZone,
         }, input);
       },
       fileReadTemp: async (input) => {
@@ -1998,6 +2032,62 @@ export const composeExecutorConfig = async (
             },
           }
         : {}),
+      // D-417 slice 2 — one stored file as a recipe describes it, or writes an email around it.
+      ...(deps.storedFiles
+        ? {
+            fileDescribe: async (input) => {
+              const { describeStoredFile } = await import('../../file-recipe-reads.js');
+              return describeStoredFile(deps.storedFiles!(), input);
+            },
+          }
+        : {}),
+      // D-417 — the virus check an automation may ask for before it sends a file.
+      ...(deps.virusScan
+        ? {
+            fileScan: async (input) => {
+              const scan = deps.virusScan!();
+              if (scan === undefined) throw new RpcError('unavailable', 'The server is still starting. Try again shortly.', 503);
+              const { checkFilesForViruses } = await import('../../file-virus-scan.js');
+              return checkFilesForViruses(scan, input);
+            },
+          }
+        : {}),
+      ...(deps.storedFiles && deps.db
+        ? {
+            mailFileCompose: async (input) => {
+              const { composeFileMail } = await import('../../file-recipe-reads.js');
+              const { createFolderFileAttachments } = await import('../../folder-file-attachments.js');
+              const db = deps.db!;
+              const { keepCopy } = createFolderFileAttachments(db, () => ({
+                registry: deps.collectionRegistry,
+                blobs: deps.cacheBlobs!,
+                ...(deps.auditLog ? { auditLog: deps.auditLog } : {}),
+              }));
+              return composeFileMail({
+                ...deps.storedFiles!(),
+                claims: createMailSendClaimStore(db),
+                settle: await folderFileSettler(deps),
+                keepCopy,
+              }, input);
+            },
+          }
+        : {}),
+      // D-348 slice 1 — one email as a recipe forwards it or saves its files.
+      ...(deps.mailMessageReads
+        ? {
+            mailForwardCompose: async (input) => {
+              const { composeMailForward } = await import('../../mail-recipe-reads.js');
+              return composeMailForward({
+                ...deps.mailMessageReads!,
+                ...(deps.db ? { claims: createMailSendClaimStore(deps.db) } : {}),
+              }, input);
+            },
+            mailAttachmentsRead: async (input) => {
+              const { readMailAttachmentFiles } = await import('../../mail-recipe-reads.js');
+              return readMailAttachmentFiles(deps.mailMessageReads!.attachments, input);
+            },
+          }
+        : {}),
       // D-127 P2.1 — kernel mail-send dispatches through the same
       // collection.mail.send rpc handler as the wire-side rpc, so the
       // sender ≠ to guard, capability check, and `mail_send` audit row
@@ -2055,6 +2145,27 @@ export const composeExecutorConfig = async (
           }
           throw err;
         }
+      },
+      // 2026-12-24 — a reminder about missing documents, with an upload link made for it. Reception is composed after this
+      // config, so the service is read when a step runs. The email goes the way of every other (`mailSend` above); only
+      // `document-reminders.ts` ever holds the link.
+      mailDocumentReminderStatus: async (input) => documentReminders().status(input),
+      mailDocumentReminderSend: async ({ run_id, ...input }) => {
+        const { handleCollectionMailSend } = await import('../../collections/collection-handler.js');
+        // A run that waited for the owner's yes goes on under its own id, and its entry says when it asked. One that makes
+        // up for a missed time of its schedule counts as that one.
+        const entry = run_id === undefined ? undefined : await deps.auditLog?.get(run_id);
+        const due_at = entry?.backfill?.due_at ?? (run_id === undefined ? undefined : deps.getExecuteDeps?.()?.inFlightRegistry?.dueAt(run_id));
+        const asked_at = due_at ?? entry?.started_at;
+        return documentReminders().send({ ...input, ...(asked_at !== undefined ? { asked_at } : {}) }, {
+          send: (message, internal) => handleCollectionMailSend({ registry: deps.collectionRegistry }, message, internal),
+          address: (instance) => deps.getExecuteDeps?.()?.listSendCapableMailboxes?.().find((mailbox) => mailbox.name === instance)?.address ?? '',
+          askWhetherItWentOut: async (reconciliation_id) => {
+            if (!deps.db) return;
+            await raiseMailSendOutcomeAsk({ notifier: deps.getExecuteDeps?.()?.preflightNotifier, claims: createMailSendClaimStore(deps.db),
+              reconciliation_id, now: Date.now() }).catch(() => undefined); // the refusal still reaches the run; the next one asks again
+          },
+        });
       },
       // D-210 §7 — notify a booking's visitor server-side. Wired only when the
       // link store + booking store + booking-PII key are ALL present (the
@@ -2117,7 +2228,11 @@ export const composeExecutorConfig = async (
       notificationSend: async (input) => {
         const { handleNotificationSend } = await import('../../notification-handler.js');
         return handleNotificationSend(
-          { dispatchers: deps.notificationChannelDispatchers ?? {} },
+          {
+            dispatchers: deps.notificationChannelDispatchers ?? {},
+            ...(deps.notificationRecipeName !== undefined ? { recipeNameOf: deps.notificationRecipeName } : {}),
+            ...(deps.ownerSurfaceLink !== undefined ? { ownerSurfaceLink: deps.ownerSurfaceLink } : {}),
+          },
           input as Parameters<typeof handleNotificationSend>[1],
         );
       },
@@ -2160,6 +2275,11 @@ export const composeExecutorConfig = async (
         const access = deps.getExecuteDeps?.()?.kitchenDraft;
         if (!access) throw new Error('Kitchen draft access is unavailable until the owner service is ready.');
         return access(method, input, meta);
+      },
+      draftForChange: (input, meta) => {
+        const read = deps.getExecuteDeps?.()?.mailDraftForApproval;
+        if (!read) throw new Error('Saved drafts are unavailable until the owner service is ready.');
+        return draftForChange(input, meta, read).request;
       },
       mailDraft: async (method, input, meta) => {
         const draft = deps.getExecuteDeps?.()?.mailDraft;

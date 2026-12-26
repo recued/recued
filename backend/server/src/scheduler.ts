@@ -47,6 +47,9 @@ import type { NotificationMessage } from '@recued/notification';
 import {
   automatedMailSkipReason,
   decideAutomationFailure,
+  automationNameOf,
+  describeFilesUnsavedNotice,
+  filesUnsavedOf,
   type AutomationUnitRef,
 } from './automation-failure-reporter.js';
 import { isRunRefusedForNow } from './pause-approval.js';
@@ -207,6 +210,19 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
   };
 
   const isOneShot = (schedule: Schedule): boolean => schedule.mode === 'one_shot';
+  /** D-268 — the schedule as its notices name it: as the app names its automation (`automationNameOf`). */
+  const unitOfSchedule = (schedule: Schedule): AutomationUnitRef => {
+    const name = automationNameOf(() => ({
+      recipe: config.executeDeps.recipeStore.get(schedule.recipe_id),
+      dish: schedule.dish_id !== undefined ? config.executeDeps.dishStore?.get(schedule.dish_id) : undefined,
+    }));
+    return {
+      kind: 'schedule',
+      id: schedule.schedule_id,
+      recipe_id: schedule.recipe_id,
+      ...(name !== undefined ? { name } : {}),
+    };
+  };
 
   const oneShotRunAt = (schedule: Schedule): number | null => {
     const runAt = schedule.run_at ?? schedule.next_run_at;
@@ -280,11 +296,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // D-402 slice E4b — the failing run, so a hand-off's notice can carry it on in Chat.
       run_id?: string,
     ): { consecutive_failures: number; enabled?: false } => {
-      const unit: AutomationUnitRef = {
-        kind: 'schedule',
-        id: schedule.schedule_id,
-        recipe_id: schedule.recipe_id,
-      };
+      const unit = unitOfSchedule(schedule);
       const report = decideAutomationFailure({
         unit,
         code,
@@ -463,8 +475,8 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // new member is a compatibility decision and not one to take in passing.
       // `'skipped'` already means "did not conclude, stays armed, no
       // failed-run noise", which preserves the two properties that matter here.
-      // A dedicated `awaiting_approval` status would say it better and is worth
-      // doing WITH the wire change, not around it.
+      // The run's id is kept beside it, so the schedules' list says it was held
+      // and then what became of it (`held_run_id`, `ServerSchedule.last_held`).
       const heldForAnswer = result.awaiting_approval === true
         || result.awaiting_peer === true;
       // Runtime execution errors are carried in result.success/result.errors;
@@ -507,12 +519,24 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
         last_run_at: fireAt,
         next_run_at: nextRun(),
         last_status: heldForAnswer || mailSkip !== undefined ? 'skipped' : result.success ? 'success' : 'error',
+        ...(result.awaiting_approval === true && auditRunId !== undefined ? { held_run_id: auditRunId } : {}),
         last_error: lastError,
         ...failurePart,
         // A held one-shot must stay ENABLED: it has not run yet, and disabling
         // it here is what made the approval unanswerable in practice.
         ...(heldForAnswer ? {} : terminalPatch),
       });
+      // D-348 §8.7 (ruled 2026-12-20) — it completed, but some files it was to save were not: the owner hears of it
+      // once for this run, and nothing moves toward stopping the schedule.
+      const unsaved = heldForAnswer ? 0 : filesUnsavedOf(result);
+      if (unsaved > 0) {
+        const unit = unitOfSchedule(schedule);
+        try {
+          config.onAutomationFailure?.(describeFilesUnsavedNotice({ unit, unsaved, run_id: auditRunId }), unit);
+        } catch (err) {
+          config.onBackgroundError?.('[scheduler] unsaved files notice', err);
+        }
+      }
       return true;
     } catch (e) {
       // ⛔ NOT RUN IS NOT FAILED. The server refused to start the run because it
@@ -554,6 +578,10 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
      *  earlier one ran ends the tick there, so stopping waits for at most the
      *  schedule already firing. What is left stays due for the next boot. */
     const closed = (): boolean => stopEpoch !== epoch || draining() || (config.isVaultUnlocked?.() === false);
+    // Private checks use this scheduler's pause, vault and maintenance lifecycle.
+    // A failed local transaction stays due without preventing unrelated schedules.
+    try { config.executeDeps.automationRequests?.tick(closed); }
+    catch (error) { reportBackgroundError('private task check failed', error); }
     if (config.promptScheduleTick) await config.promptScheduleTick(closed);
     if (closed()) return [];
 
@@ -728,6 +756,8 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       }
     }
 
+    try { await config.executeDeps.automationRequests?.growth?.tick(closed); }
+    catch (error) { reportBackgroundError('audience check stopped', error); }
     return fired;
   };
 

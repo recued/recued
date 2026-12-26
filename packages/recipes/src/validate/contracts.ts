@@ -106,8 +106,8 @@ export const validateContracts = (r: Record<string, unknown>, add: AddFn): void 
 /** The fields a contracted AI function's result carries, by bare slug. The
  *  parser builds each result from exactly these (`packages/llm/src/parse.ts`)
  *  and drops anything else the model wrote. `ai-extract` (its fields are the
- *  call's own `llm.fields`), `ai-prompt` (uncontracted) and `ai-compare` have
- *  no entry, so reads of them are not checked. */
+ *  call's own `llm.fields`) and `ai-compare` have no entry, so reads of them are
+ *  not checked; nor has `ai-prompt`, whose answer is text unless it asks for JSON. */
 const aiResultFields = (slug: string): readonly string[] | undefined =>
   (AI_RESULT_FIELDS as Readonly<Record<string, readonly string[] | undefined>>)[slug];
 
@@ -150,6 +150,11 @@ const walkStrings = (
  *  after the step id is checked — deeper segments walk the field's own value
  *  (`breakdown.0.criterion`).
  *
+ *  `ai-prompt` answers in plain text unless `llm.output_format` is `"json"`, so any
+ *  part read from it is empty as well. ⛔ The format is one of two words: "JSON",
+ *  "JSON array of findings" or "plain text" was read as neither, silently. Six shipped
+ *  compliance checks asked that way, and each reported that nothing was found.
+ *
  *  Skipped where the stored result is not the contract object: batch mode
  *  (`llm.id_field` is the switch, and `llm.data` is usually a ref here, so the
  *  runtime's array check can't be made), `foreach` (per-iteration envelopes), and
@@ -162,12 +167,21 @@ const validateAiResultReads = (r: Record<string, unknown>, add: AddFn): void => 
   const aiSteps = new Map<string, { slug: string; fields: readonly string[] }>();
   for (const list of ['prefetch_steps', 'steps'] as const) {
     const listed = Array.isArray(r[list]) ? (r[list] as unknown[]) : [];
-    for (const s of listed) {
+    for (const [i, s] of listed.entries()) {
       if (!isRecord(s) || typeof s.id !== 'string') continue;
       const slug = stepSlug(s);
-      const fields = slug === undefined ? undefined : aiResultFields(slug);
-      if (slug === undefined || fields === undefined) continue;
       const bag = isRecord(s.args) ? s.args : isRecord(s.input) ? s.input : {};
+      const format = slug === 'ai-prompt' ? bag['llm.output_format'] : undefined;
+      // One given by a reference is known only when it runs.
+      const given = typeof format === 'string' && format.includes('{{');
+      if (format !== undefined && !given && format !== 'json' && format !== 'text') {
+        add('warn', 'ai_output_format_unknown', `${list}[${i}].${isRecord(s.args) ? 'args' : 'input'}['llm.output_format']`,
+          `"llm.output_format" is "json" or "text". ${JSON.stringify(format)} is neither, so the step answers in plain text and its AI `
+          + 'is not told of it. For parts to read, write "json" and describe them in the prompt, a list inside an object '
+          + '({"items": [...]}). For a text, leave it out and say in the prompt how it should look.');
+      }
+      const fields = slug === 'ai-prompt' && !given && format !== 'json' ? [] : slug === undefined ? undefined : aiResultFields(slug);
+      if (slug === undefined || fields === undefined) continue;
       const batch = typeof bag['llm.id_field'] === 'string' && bag['llm.id_field'] !== '';
       if (batch || s.foreach !== undefined || s.output !== undefined) continue;
       aiSteps.set(s.id, { slug, fields });
@@ -178,6 +192,13 @@ const validateAiResultReads = (r: Record<string, unknown>, add: AddFn): void => 
   const check = (path: string, read: string, stepId: string, field: string): void => {
     const step = aiSteps.get(stepId);
     if (step === undefined || step.fields.includes(field)) return;
+    if (step.fields.length === 0) {
+      if (field === 'length') return;
+      add('warn', 'ai_result_field_unknown', path,
+        `${read} reads "${field}" from a step that answers in plain text, so it is empty on every run. `
+        + 'Give the step "llm.output_format": "json" and describe the parts in its prompt.');
+      return;
+    }
     add('warn', 'ai_result_field_unknown', path,
       `${read} reads "${field}", which ${step.slug} never returns, so it is empty on every run. `
       + `The step's result has only: ${step.fields.join(', ')}`
@@ -420,6 +441,10 @@ const validateTableColumns = (
     ) {
       add('error', 'table_column_type_invalid', `${cPath}.type`,
         'table column type must be "text" or "action" if present');
+    }
+    if (col.currency_field !== undefined && (typeof col.currency_field !== 'string' || !col.currency_field || col.format !== 'currency')) {
+      add('error', 'table_column_currency_field', `${cPath}.currency_field`,
+        'currency_field names the field of a row that holds its currency, on a column with format "currency"');
     }
     if (col.type === 'action' && col.format !== undefined) {
       add('error', 'table_column_action_format', `${cPath}.format`,

@@ -29,6 +29,7 @@ import {
   type ConnectionNotificationHandlerDeps,
 } from '@recued/ingredients';
 import { NOTIFICATION_DELIVERY_CHANNELS, totalRecord } from '@recued/contracts';
+import type { AuditLogStore } from '@recued/storage';
 import type { ConnectionStoreSqlite } from '../../storage/connection-store.js';
 import type { CollectionRegistry } from '../../collections/registry.js';
 import type { EventBus } from '../../events/bus.js';
@@ -53,6 +54,8 @@ export interface ComposeConnectionNotificationDeps {
   /** D-338 — the chat's notice hook (`chat-notices.ts`), the one the remote channels take, so
    *  the Agenda and every other notification sent here is a notice in the owner's chat too. */
   notices?: ConnectionNoticeHook;
+  /** Where a recipe's in-app notice is kept until the owner has seen it (`bootInAppChannel`). */
+  auditLog?: Pick<AuditLogStore, 'logActivity'>;
 }
 
 export interface ConnectionNotificationBundle {
@@ -128,7 +131,8 @@ export const composeConnectionNotification = (
       notificationHandler,
       channel: entry.channel,
       subtype: entry.subtype,
-      emitInApp: (body) => emitNotification(eventBus, { body }),
+      emitInApp: (body, activity_id) => emitNotification(eventBus, { body, ...(activity_id !== undefined ? { activity_id } : {}) }),
+      ...(deps.auditLog ? { auditLog: deps.auditLog } : {}),
       ...(deps.selectConnection ? { selectConnection: deps.selectConnection } : {}),
     });
   }

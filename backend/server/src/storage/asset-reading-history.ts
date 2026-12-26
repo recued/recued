@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import {
   RpcError, canonicalJSONStringify, validateAsset,
   type Asset, type AssetFactSource, type AssetReading, type AssetReadingField,
-  type AssetReadingCorrectionCommand, type AssetReadingCorrectionReview, type AssetReadingCorrectionReviewRequest,
+  type AssetReadingCorrectionCommand, type AssetReadingCorrectionPlan, type AssetReadingCorrectionReviewRequest,
   type AssetReadingHistoryEntry, type AssetReadingHistoryPage, type AssetReadingHistoryRequest,
 } from '@recued/contracts';
 
@@ -18,6 +18,11 @@ export const ensureAssetReadingCorrections = (db: Database.Database): void => {
       marked_at INTEGER NOT NULL, mark_revision TEXT NOT NULL, current_after TEXT,
       restored_at INTEGER, restore_request_id TEXT UNIQUE, restore_revision TEXT
     );
+    CREATE TABLE IF NOT EXISTS asset_reading_request (
+      operation TEXT PRIMARY KEY NOT NULL, asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE,
+      subject TEXT NOT NULL, intent TEXT, restoring INTEGER NOT NULL, reconciled INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_asset_reading_request_asset ON asset_reading_request(asset_id);
     CREATE INDEX IF NOT EXISTS idx_asset_reading_correction_live ON asset_reading_correction(asset_id,field,as_of,id)
       WHERE restored_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_asset_reading_correction_asset ON asset_reading_correction(asset_id);
@@ -117,7 +122,7 @@ export const createAssetReadingHistory = (db: Database.Database, deps: {
         WHERE asset_id=? AND field=? AND as_of<>? ORDER BY as_of DESC LIMIT 1`).get(asset.id, field, row.as_of) as SampleRow | undefined;
     }
     const after = changesCurrent ? next : current;
-    const review: AssetReadingCorrectionReview = {
+    const review: AssetReadingCorrectionPlan = {
       entry: selected, current_before: current ? readingOf(current) : null, current_after: after ? readingOf(after) : null,
       revision: digest([asset.id, field, target, selected.revision, currentKey(asset, field), changesCurrent, after ?? null]),
     };
@@ -198,12 +203,13 @@ export const createAssetReadingHistory = (db: Database.Database, deps: {
       const page = rows.slice(0, PAGE_SIZE);
       const last = page.at(-1);
       return {
+        asset: { id: asset.id, created_at: asset.created_at, name: asset.name, ...(asset.serial_number && { serial_number: asset.serial_number }) },
         current: current ? readingOf(current) : null, can_correct: deps.canWrite(asset),
         entries: page.map(row => entry(row, current, row.correction_id ? { id: row.correction_id, at: row.marked_at! } : undefined)),
         ...(last && rows.length > PAGE_SIZE ? { next_cursor: { as_of: last.as_of, correction_id: last.correction_id } } : {}),
       };
     },
-    review: (input: AssetReadingCorrectionReviewRequest): AssetReadingCorrectionReview => prepare(input).review,
+    review: (input: AssetReadingCorrectionReviewRequest): AssetReadingCorrectionPlan => prepare(input).review,
     apply,
     markedIncorrect(id: string, field: string, reading: AssetReading): boolean {
       if (!instant(reading?.as_of) || typeof reading.value !== 'number' || !Number.isFinite(reading.value)

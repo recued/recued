@@ -2,50 +2,56 @@ import type {
   Conn, ServerRpcRegistry, SessionSignup, SessionSignupCreateInput,
   SessionSignupEvent, SessionSignupEvents, SessionSignupList, SessionSignupRoster,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, renderActionIcon } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { receptionSessionSignupAddress } from './navigation.js';
+import { paintSecretLink } from '../shell/secret-on-screen.js';
+import { parseShellRoute } from '../shell/route.js';
+import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
+import { directoryFilters, directoryResults, readSignupPages, type SignupDirectory } from './session-signup-directory.js';
+import { rosterTabs, rosterView, reservationResults, type SignupButton, type SignupDecision, type RosterTab } from './session-signup-roster.js';
+import { parseReceptionAddress, receptionSessionSignupAddress } from './navigation.js';
 import { formatSessionSignupTime as formatTime, openSessionSignupPages } from './session-signup-pages-dialog.js';
 
 type SignupMethod = Extract<keyof ServerRpcRegistry, `reception.session_signup.${string}`>;
 export type SessionSignupConn = Conn<Pick<ServerRpcRegistry, SignupMethod>>;
 
-export const SESSION_SIGNUP_STYLES = `
-.reception-session-signups { display:grid; gap:16px; max-width:760px; }
-.reception-session-signups :is(h2,h3,h4,p) { margin:0; }
-.reception-session-signups .signup-stack { display:grid; gap:12px; }
-.reception-session-signups .signup-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.reception-session-signups .signup-card { padding:14px; border-radius:10px; border:1px solid var(--border); background:var(--surface); overflow-wrap:anywhere; }
-.reception-session-signups .signup-field { display:grid; gap:5px; }
-.reception-session-signups fieldset { border:0; padding:0; margin:0; min-width:0; }
-.reception-session-signups :is(button,input,select) {
-  max-width:100%; min-height:42px; box-sizing:border-box; padding:7px 10px; border:1px solid var(--border);
-  border-radius:8px; background:var(--surface); color:inherit; font:inherit;
-}
-.reception-session-signups .signup-field :is(input,select) { width:100%; }
-.reception-session-signups button:enabled { cursor:pointer; }
-.reception-session-signups button:disabled { opacity:.6; }
-.reception-session-signups .signup-primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent,#fff); }
-.reception-session-signups :is(button,a,input,select):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-.reception-session-signups ul { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
-.reception-session-signups .signup-guest { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
-.reception-session-signups .signup-attendance { font-size:.875rem; color:var(--fg-muted); margin-top:4px; }
-`;
+export { SESSION_SIGNUP_STYLES } from './session-signup-styles.js';
 
-const statusText: Record<SessionSignup['status'], string> = {
-  open: 'Registration open', full: 'All seats reserved', closed: 'Registration closed',
-  started: 'Registration ended', event_changed: 'Calendar event needs review. New sign-ups are paused.',
-};
-const filled = (session: SessionSignup): string => `${session.reserved} of ${session.capacity} seats reserved`;
-
-export const mountSessionSignupPanel = (opts: {
+interface SignupOptions {
   host: HTMLElement;
   document: Document;
   conn: SessionSignupConn;
   signupId?: string;
   navigate(hash: string): void;
-}) => {
+}
+
+// The shell has already checked for unsaved edits and pending writes here.
+// Keep only the directory position across same-section routes. Each roster
+// gets its own lifetime so late reads cannot apply to a different session.
+export const mountSessionSignupPanel = (opts: SignupOptions) => {
+  const directory: SignupDirectory = { query: '', status: '', pages: 1 };
+  let view = mountSignupView(opts, directory);
+  return {
+    hasInFlightWork: () => view.hasInFlightWork(),
+    hasUnsavedChanges: () => view.hasUnsavedChanges(),
+    navigateDeepLinkAfterLeave(hash: string) {
+      const address = parseReceptionAddress(parseShellRoute(hash));
+      if (address?.kind !== 'session-signup' && !(address?.kind === 'section' && address.section === 'sessions')) return false;
+      const signupId = address.kind === 'session-signup' ? address.signupId : undefined;
+      if (signupId) view.remember(signupId);
+      view.dispose();
+      view = mountSignupView({ ...opts, signupId }, directory);
+      return true;
+    },
+    dispose: () => view.dispose(),
+  };
+};
+
+const mountSignupView = (opts: SignupOptions, directory: SignupDirectory) => {
   const { host, conn, document: doc, signupId, navigate } = opts;
+  const pane = () => host.closest<HTMLElement>('[data-recued-webclient-content]') ?? doc.scrollingElement;
+  const focusTracker = trackCustomerWorkspaceFocus(doc);
+  let tab: RosterTab = 'roster';
   const root = doc.createElement('section');
   root.className = 'reception-session-signups';
   root.setAttribute('aria-label', 'Session sign-ups');
@@ -54,10 +60,14 @@ export const mountSessionSignupPanel = (opts: {
   let list: SessionSignupList | undefined;
   let calendars: SessionSignupEvents | undefined;
   let roster: SessionSignupRoster | undefined;
+  /** Claim links the owner pressed Show on; each paints a mask until then (`../shell/secret-on-screen.ts`). */
+  const shownClaims = new Set<string>();
+  const claimLink = (waitlistId: string | undefined) =>
+    waitlistId ? roster?.waitlist?.entries.find(guest => guest.waitlist_id === waitlistId)?.offer?.claim_url : undefined;
   let event: SessionSignupEvent | undefined;
   let title = '', capacity = '', error = '', status = '', rosterQuery = '';
   let review: SessionSignupCreateInput | undefined;
-  let confirm: { mode: 'close' } | { mode: 'release'; id: string } | null = null;
+  let confirm: SignupDecision | null = null;
   type MoveReview = { guest: SessionSignupRoster['reservations'][number]; sessions?: SessionSignupList; destinationId?: string };
   let moveReview: MoveReview | null = null;
   let movedTo: SessionSignup | undefined;
@@ -66,11 +76,11 @@ export const mountSessionSignupPanel = (opts: {
   const lifetime = new AbortController();
   let sharedPages: ReturnType<typeof openSessionSignupPages> | undefined;
 
-  const button = (action: string, label: string, options: { id?: string; waitlistId?: string; primary?: boolean; disabled?: boolean; ariaLabel?: string } = {}) =>
+  const button: SignupButton = (action, label, options = {}) =>
     `<button type="button" data-signup-action="${action}"${options.primary ? ' class="signup-primary"' : ''}
       ${options.id ? ` data-reservation-id="${e(options.id)}"` : ''}
       ${options.ariaLabel ? ` aria-label="${e(options.ariaLabel)}"` : ''}
-      ${options.waitlistId ? ` data-waitlist-id="${e(options.waitlistId)}"` : ''}${pending || options.disabled ? ' disabled' : ''}>${e(label)}</button>`;
+      ${options.waitlistId ? ` data-waitlist-id="${e(options.waitlistId)}"` : ''}${pending || options.disabled ? ' disabled' : ''}>${options.icon ? renderActionIcon(options.icon) : ''}${e(label)}</button>`;
   const sessionLink = (id: string) => e(receptionSessionSignupAddress(id));
   const calendarOptions = () => (calendars?.calendars ?? []).map(source =>
     `<option value="${e(source.slug)}"${source.slug === calendars?.calendar ? ' selected' : ''}>${e(source.name)}</option>`).join('');
@@ -78,15 +88,17 @@ export const mountSessionSignupPanel = (opts: {
     `<option value="${e(row.source_id)}"${row.source_id === event?.source_id ? ' selected' : ''}>${e(row.title)} · ${e(formatTime(row))}</option>`).join('');
 
   const listView = () => `
-    <div class="signup-actions">${button('new', 'New session sign-up', { primary: true })}
-      ${button('shared-pages', 'Shared sign-up pages')}
-      ${button('refresh', 'Refresh sign-ups')}</div>
-    ${list?.signups.length ? `<ul aria-label="Sign-ups">${list.signups.map(row => `
-      <li class="signup-card signup-stack">
-        <h3><a href="${sessionLink(row.signup_id)}">${e(row.title)}</a></h3>
-        <p>${e(formatTime(row))}</p><p>${e(filled(row))} · ${e(statusText[row.status])}</p>
-      </li>`).join('')}</ul>` : list ? '<p>No session sign-ups yet.</p>' : ''}
-    ${list?.next_cursor ? `<div>${button('more-signups', 'More sign-ups')}</div>` : ''}`;
+    <div class="signup-bar signup-directory">
+      <h2 tabindex="-1">Session sign-ups</h2>
+      <div class="signup-actions">
+        ${button('refresh', 'Refresh', { ariaLabel: 'Refresh sign-ups', icon: 'refresh' })}
+        ${button('shared-pages', 'Shared pages', { ariaLabel: 'Shared sign-up pages', icon: 'link' })}
+        ${button('new', 'New session', { primary: true, ariaLabel: 'New session sign-up', icon: 'add' })}
+      </div>
+    </div>
+    ${list?.signups.length ? `${directoryFilters(directory, !!pending)}
+      <div data-signup-results>${directoryResults(list, directory, !!pending)}</div>`
+      : list ? '<p class="signup-card">No session sign-ups yet.</p>' : ''}`;
 
   const editView = () => `
     <h3 tabindex="-1">New session sign-up</h3>
@@ -126,88 +138,6 @@ export const mountSessionSignupPanel = (opts: {
     </div>
     <div class="signup-actions">${button('edit', 'Back to details')}${button('publish', 'Publish sign-up', { primary: true })}</div>` : '';
 
-  const waitlistView = (row: SessionSignupRoster) => {
-    const waitlist = row.waitlist;
-    if (!waitlist || (row.status !== 'open' && row.status !== 'full')) return '';
-    const format = new Intl.DateTimeFormat(undefined, { timeZone: row.timezone, dateStyle: 'medium', timeStyle: 'short' });
-    return `<section class="signup-stack" aria-labelledby="signup-waitlist-title">
-      <h4 id="signup-waitlist-title">Waitlist</h4>
-      ${waitlist.entries.length ? `<ul aria-label="Waiting guests">${waitlist.entries.map(guest => `
-        <li class="signup-card signup-stack">
-          <div class="signup-guest"><div><strong>${e(guest.name)}</strong><p>${e(guest.email)}</p></div>
-            ${waitlist.next_offer_id === guest.waitlist_id
-              ? button('offer-next', 'Offer next seat', { waitlistId: guest.waitlist_id, primary: true }) : ''}
-          </div>
-          ${guest.offer ? `<p>Seat held until ${e(format.format(guest.offer.expires_at))} · ${e(row.timezone)}.</p>
-            ${guest.offer.claim_url ? `<label class="signup-field">Claim link for ${e(guest.name)}
-              <input data-claim-link="${e(guest.waitlist_id)}" value="${e(guest.offer.claim_url)}" readonly>
-            </label><div>${button('copy-offer', 'Copy claim link', { waitlistId: guest.waitlist_id })}</div>` : ''}` : ''}
-        </li>`).join('')}</ul>` : '<p>No one is waiting.</p>'}
-    </section>`;
-  };
-
-  const reservationResults = (row: SessionSignupRoster): string => {
-    if (row.reservations.length === 0) return '<p>No seats reserved yet.</p>';
-    const words = rosterQuery.trim().toLocaleLowerCase().split(/\s+/u);
-    const matches = row.reservations.filter(guest => {
-      const nameAndEmail = `${guest.name} ${guest.email}`.toLocaleLowerCase();
-      return words.every(word => nameAndEmail.includes(word));
-    });
-    if (matches.length === 0) return '<p role="status">No reservations match this search.</p>';
-    const time = new Intl.DateTimeFormat(undefined, { timeZone: row.timezone, timeStyle: 'short' });
-    return `<ul aria-label="Reservations">${matches.map(guest => {
-      const checkedInAt = guest.attendance?.checked_in_at;
-      const actionLabel = checkedInAt == null ? 'Check in' : 'Undo check-in';
-      const guestLabel = `${guest.name} (${guest.email})`;
-      return `<li class="signup-card signup-guest">
-        <div><strong>${e(guest.name)}</strong><p>${e(guest.email)}</p>
-          ${checkedInAt != null ? `<p class="signup-attendance">Checked in · ${e(time.format(checkedInAt))}</p>` : ''}
-        </div>
-        <div class="signup-actions">
-          ${guest.attendance ? button('check-in', actionLabel, { id: guest.reservation_id, ariaLabel: `${actionLabel} for ${guestLabel}` }) : ''}
-          ${row.reservation_moves_available && checkedInAt == null
-            ? button('move', 'Move reservation', { id: guest.reservation_id, ariaLabel: `Move reservation for ${guestLabel}` }) : ''}
-          ${button('release', 'Release seat', { id: guest.reservation_id, ariaLabel: `Release seat for ${guestLabel}` })}
-        </div>
-      </li>`;
-    }).join('')}</ul>`;
-  };
-
-  const rosterView = () => {
-    const row = roster;
-    if (!row) return `<a href="${e(receptionSessionSignupAddress())}">All session sign-ups</a><div>${button('refresh', 'Refresh roster')}</div>`;
-    const releaseId = confirm?.mode === 'release' ? confirm.id : undefined;
-    const releasing = row.reservations.find(item => item.reservation_id === releaseId);
-    const hasAttendance = row.reservations.some(guest => guest.attendance !== undefined);
-    const checkedIn = row.reservations.filter(guest => guest.attendance?.checked_in_at != null).length;
-    return `
-      <a href="${e(receptionSessionSignupAddress())}">All session sign-ups</a>
-      <h3 tabindex="-1">${e(row.title)}</h3><p>${e(formatTime(row))}</p>
-      <p>${e(filled(row))} · ${e(statusText[row.status])}</p>
-      ${row.share_url ? `<div class="signup-card signup-stack">
-        <label class="signup-field">Share link <input name="share" value="${e(row.share_url)}" readonly></label>
-        <div>${button('copy', 'Copy link')}</div>
-      </div>` : row.status === 'open' || row.status === 'full' ? '<p>Set a public address for Reception to share this page.</p>' : ''}
-      <div class="signup-actions">
-        ${button('refresh', 'Refresh roster')}
-        ${row.status !== 'closed' && row.status !== 'started' ? button('close', 'Close registration') : ''}
-      </div>
-      ${confirm ? `<div class="signup-card signup-stack" role="group" aria-label="Confirm change">
-        <p>${releasing ? `Release the seat for ${e(releasing.name)} (${e(releasing.email)})? Their name and email will be removed from this roster.${releasing.attendance?.checked_in_at != null ? ' This also removes their check-in.' : ''}`
-          : 'Close registration and end outstanding offers? Existing reservations stay on the roster.'}</p>
-        <div class="signup-actions">${button('keep', 'Cancel')}
-          ${button('confirm', releasing ? 'Release this seat' : 'Close registration now', { primary: true })}</div>
-      </div>` : ''}
-      <h4>Roster</h4>
-      ${hasAttendance ? `<p>${checkedIn} of ${row.reserved} reserved guests checked in</p>` : ''}
-      ${row.reservations.length ? `<label class="signup-field">Find a guest
-        <input type="search" name="roster-search" placeholder="Name or email" autocomplete="off" maxlength="254"
-          value="${e(rosterQuery)}"${pending ? ' disabled' : ''}>
-      </label>` : ''}
-      <div data-signup-roster-results>${reservationResults(row)}</div>
-      ${waitlistView(row)}`;
-  };
-
   const destinations = (review: MoveReview): Array<SessionSignup & { available_seats: number }> =>
     (review.sessions?.signups ?? []).filter((session): session is SessionSignup & { available_seats: number } =>
       session.signup_id !== signupId && session.status === 'open' && (session.available_seats ?? 0) > 0)
@@ -246,17 +176,23 @@ export const mountSessionSignupPanel = (opts: {
 
   const draw = () => {
     if (disposed) return;
+    if (roster && !rosterTabs(roster).includes(tab)) tab = 'roster';
     root.innerHTML = `
-      <h2>Session sign-ups</h2>
-      ${error ? `<p role="alert">${e(error)}</p>` : ''}
+      ${mode === 'edit' || mode === 'review' ? '<h2>Session sign-ups</h2>' : ''}
+      ${error ? `<p role="alert" tabindex="-1">${e(error)}</p>` : ''}
       ${status || pending ? `<p role="status">${e(pending === 'write' ? 'Saving…' : pending === 'read' ? 'Loading…' : status)}</p>` : ''}
       ${movedTo ? `<p><a href="${sessionLink(movedTo.signup_id)}" data-signup-moved>Open destination roster</a></p>` : ''}
       ${moveReview ? moveView(moveReview)
-        : mode === 'list' ? listView() : mode === 'edit' ? editView() : mode === 'review' ? reviewView() : rosterView()}`;
+        : mode === 'list' ? listView() : mode === 'edit' ? editView() : mode === 'review' ? reviewView() : rosterView(roster, tab, rosterQuery, confirm, button, !!pending, shownClaims)}`;
+    for (const field of root.querySelectorAll<HTMLInputElement>('[data-claim-link]')) {
+      const url = claimLink(field.getAttribute('data-claim-link') ?? undefined);
+      if (url) paintSecretLink(field, url, shownClaims.has(url));
+    }
   };
   const focus = (selector: string) => root.querySelector<HTMLElement>(selector)?.focus();
   const run = async (kind: 'read' | 'write', work: () => Promise<void>, focusAfter?: string): Promise<boolean> => {
     if (disposed || pending) return false;
+    const ownsFocus = focusTracker.capture();
     pending = kind;
     error = ''; status = ''; movedTo = undefined;
     draw();
@@ -267,7 +203,8 @@ export const mountSessionSignupPanel = (opts: {
       pending = null;
       if (!disposed) {
         draw();
-        if (focusAfter) {
+        if (ownsFocus() && !ok) focus('[role="alert"]');
+        else if (ownsFocus() && focusAfter) {
           const target = root.querySelector<HTMLElement>(focusAfter);
           (target ?? root.querySelector<HTMLElement>('[data-signup-move-heading], [name="roster-search"], [data-signup-action="refresh"]'))?.focus();
         }
@@ -275,17 +212,49 @@ export const mountSessionSignupPanel = (opts: {
     }
     return ok && !disposed;
   };
-  const readList = (append = false) => run('read', async () => {
-    const result = await conn('reception.session_signup.list', append && list?.next_cursor ? { cursor: list.next_cursor } : undefined);
-    list = append && list ? { ...result, signups: [...list.signups, ...result.signups] } : result;
-  });
+  const sessionLinks = () => Array.from(root.querySelectorAll<HTMLAnchorElement>('a[data-signup-id]'));
+  const readPage = (cursor?: string) => {
+    if (disposed) throw new Error('Session directory closed.');
+    return conn('reception.session_signup.list', cursor ? { cursor } : undefined);
+  };
+  const revealSession = (link: HTMLAnchorElement) => {
+    link.focus({ preventScroll: true });
+    link.closest('li')?.scrollIntoView({ block: 'nearest' });
+  };
+  const readList = async (append = false) => {
+    const previous = list;
+    if (append && !previous?.next_cursor) return;
+    const ownsFocus = focusTracker.capture();
+    const ok = await run('read', async () => {
+      const result = await readSignupPages(readPage, append ? 1 : directory.pages, append ? previous : undefined);
+      if (disposed) return;
+      list = result.list;
+      directory.pages = append ? directory.pages + 1 : result.count;
+    });
+    if (!ok) return;
+    const origin = directory.origin;
+    directory.origin = undefined;
+    if (!ownsFocus()) return;
+    if (origin) {
+      const link = sessionLinks().find(node => node.dataset.signupId === origin.id);
+      const scroll = pane();
+      if (link) {
+        if (scroll) scroll.scrollTop = origin.scrollTop;
+        revealSession(link);
+      } else {
+        // A changed registration may no longer pass the saved status filter.
+        focus(list?.signups.length ? '[name="session-search"]' : 'h2');
+      }
+    } else if (append) {
+      const oldIds = new Set(previous?.signups.map(row => row.signup_id));
+      const firstNew = sessionLinks().find(node => !oldIds.has(node.dataset.signupId!));
+      if (firstNew) revealSession(firstNew);
+      else focus(list?.next_cursor ? '[data-signup-action="more-signups"]' : '[name="session-search"]');
+    } else if (previous) focus('[data-signup-action="refresh"]');
+  };
   const readMoveSessions = (review: MoveReview, append = false) => run('read', async () => {
-    const before = review.sessions;
-    const reply = await conn('reception.session_signup.list', append && before?.next_cursor ? { cursor: before.next_cursor } : undefined);
-    if (append && before) {
-      const ids = new Set(before.signups.map(session => session.signup_id));
-      review.sessions = { ...reply, signups: [...before.signups, ...reply.signups.filter(session => !ids.has(session.signup_id))] };
-    } else review.sessions = reply;
+    const result = await readSignupPages(readPage, 1, append ? review.sessions : undefined);
+    review.sessions = result.list;
     if (!selectedDestination(review)) review.destinationId = undefined;
   }, '[name="move-destination"]');
   const readEvents = (slug?: string, append = false) => run('read', async () => {
@@ -295,26 +264,51 @@ export const mountSessionSignupPanel = (opts: {
     calendars = append && calendars ? { ...result, events: [...calendars.events, ...result.events] } : result;
     if (!append) event = undefined;
   }, '[name="event"]');
-  const readRoster = () => {
+  const readRoster = (initial = false) => {
     if (signupId) void run('read', async () => {
       roster = await conn('reception.session_signup.get', { signup_id: signupId });
       confirm = null;
-    });
+    }, initial ? 'h2' : '[data-signup-action="refresh"]');
   };
+
+  const filterList = () => {
+    const results = root.querySelector<HTMLElement>('[data-signup-results]');
+    if (results && list) results.innerHTML = directoryResults(list, directory, !!pending);
+  };
+  const selectTab = (next: string) => {
+    if (!roster || pending || disposed || confirm) return;
+    const selected = rosterTabs(roster).find(name => name === next);
+    if (!selected) return;
+    tab = selected;
+    status = ''; error = ''; movedTo = undefined;
+    draw();
+    focus('[role="tab"][aria-selected="true"]');
+  };
+  root.addEventListener('keydown', action => {
+    if (!roster || !(action.target as HTMLElement).matches('[data-signup-tab]')) return;
+    const tabs = rosterTabs(roster);
+    const index = tabs.indexOf(tab);
+    const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[action.key];
+    if (next === undefined) return;
+    action.preventDefault();
+    selectTab(tabs[(next + tabs.length) % tabs.length]!);
+  });
 
   root.addEventListener('input', (action) => {
     const field = action.target as HTMLInputElement;
+    if (field.name === 'session-search') { directory.query = field.value; filterList(); }
     if (field.name === 'title') title = field.value;
     if (field.name === 'capacity') capacity = field.value;
     if (field.name === 'roster-search' && roster) {
       rosterQuery = field.value;
       const results = root.querySelector<HTMLElement>('[data-signup-roster-results]');
-      if (results) results.innerHTML = reservationResults(roster);
+      if (results) results.innerHTML = reservationResults(roster, rosterQuery, button);
     }
   });
   root.addEventListener('change', (action) => {
     const field = action.target as HTMLSelectElement;
     if (pending) return;
+    if (field.name === 'session-status') { directory.status = field.value; filterList(); return; }
     if (field.name === 'move-destination' && moveReview) {
       moveReview.destinationId = field.value || undefined;
       draw(); focus('[name="move-destination"]');
@@ -341,9 +335,26 @@ export const mountSessionSignupPanel = (opts: {
     mode = 'review'; error = ''; draw(); focus('h3');
   });
   root.addEventListener('click', (action) => {
+    const next = (action.target as Element).closest<HTMLElement>('[data-signup-tab]')?.dataset.signupTab;
+    if (next) { selectTab(next); return; }
     const target = (action.target as Element).closest?.<HTMLButtonElement>('[data-signup-action]');
     if (!target || pending || disposed) return;
     switch (target.dataset.signupAction) {
+      case 'share': selectTab('manage'); break;
+      case 'show-offer': {
+        const waitlistId = target.dataset.waitlistId;
+        const url = claimLink(waitlistId);
+        if (!url || !waitlistId) return;
+        if (shownClaims.has(url)) shownClaims.delete(url);
+        else shownClaims.add(url);
+        draw();
+        focus(`[data-signup-action="show-offer"][data-waitlist-id="${CSS.escape(waitlistId)}"]`);
+        break;
+      }
+      case 'clear':
+        directory.query = ''; directory.status = '';
+        draw(); focus('[name="session-search"]');
+        break;
       case 'shared-pages': {
         if (!sharedPages) {
           sharedPages = openSessionSignupPages(doc, conn, lifetime.signal);
@@ -418,10 +429,18 @@ export const mountSessionSignupPanel = (opts: {
         }, '[data-signup-moved], [data-signup-action="confirm-move"]');
         break;
       }
-      case 'release': if (target.dataset.reservationId) {
-        confirm = { mode: 'release', id: target.dataset.reservationId }; draw(); focus('[data-signup-action="keep"]');
-      } break;
-      case 'keep': confirm = null; draw(); focus('[data-signup-action="refresh"]'); break;
+      case 'release': {
+        const id = target.dataset.reservationId;
+        if (!id || !roster?.reservations.some(guest => guest.reservation_id === id)) return;
+        confirm = { mode: 'release', id }; draw(); focus('[data-signup-action="keep"]');
+        break;
+      }
+      case 'keep': {
+        const id = confirm?.mode === 'release' ? confirm.id : undefined;
+        confirm = null; error = ''; draw();
+        focus(id ? `[data-signup-action="release"][data-reservation-id="${CSS.escape(id)}"]` : '[data-signup-action="close"]');
+        break;
+      }
       case 'confirm': {
         const decision = confirm;
         if (!decision || !signupId) return;
@@ -467,11 +486,18 @@ export const mountSessionSignupPanel = (opts: {
       }
     }
   });
-  if (signupId) readRoster(); else void readList();
+  const scroll = pane();
+  if (scroll) scroll.scrollTop = 0;
+  if (signupId) readRoster(true); else void readList();
   return {
+    remember(id: string) {
+      if (mode === 'list' && sessionLinks().some(link => link.dataset.signupId === id)) {
+        directory.origin = { id, scrollTop: pane()?.scrollTop ?? 0 };
+      }
+    },
     hasInFlightWork: () => pending === 'write' || sharedPages?.hasInFlightWork() === true,
     hasUnsavedChanges: () => sharedPages?.hasUnsavedChanges() === true
       || (mode === 'edit' || mode === 'review') && (!!event || !!title || !!capacity),
-    dispose() { disposed = true; lifetime.abort(); root.remove(); },
+    dispose() { disposed = true; focusTracker.dispose(); lifetime.abort(); root.remove(); },
   };
 };

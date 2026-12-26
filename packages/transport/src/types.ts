@@ -134,9 +134,22 @@ export interface FetchedMedia {
   mime_type: string;
 }
 
+/** A message of the conversation as its vendor gives it back. */
+export interface QuotedMessage {
+  /** Its sender on the vendor surface: the bot's own id for one Recued sent. */
+  readonly from: string;
+  /** The title its transport wrote before the text, apart again. */
+  readonly title?: string;
+  readonly text: string;
+  /** When it was sent, in epoch milliseconds. */
+  readonly sent_at?: number;
+}
+
 /** A user message extracted from an inbound vendor payload. */
 export interface ParsedInbound {
   reply_to_message_id?: string;
+  /** The message replied to, from a vendor that sends it along (Telegram, Discord). Slack: `readMessage`. */
+  replied_to?: QuotedMessage;
   thread_id?: string;
   /** Sender identifier on the vendor surface. */
   from: string;
@@ -177,6 +190,9 @@ export interface OutboundPrompt {
   token: string;
   /** Optional heading rendered above `text`. */
   title?: string;
+  /** What few people read, below `text`: folded where the vendor can fold it (Telegram's expandable quote), whole where it
+   *  cannot. It is part of the message: a prompt that must not be trimmed counts it (`telegramMessageFits`). */
+  folded?: string;
   /** Caller-opaque match token, round-tripped through the vendor
    *  callback. MUST NOT contain the `|` byte (the callback-payload
    *  field separator). */
@@ -245,16 +261,19 @@ export interface Transport {
    *  whose bot may delete the owner's own message has it: Telegram, in a
    *  private chat ("Bots can delete incoming messages in private chats", within
    *  48 hours of its sending). Slack's bot token deletes only the bot's own. */
-  deleteMessage?(ref: DeleteMessage): Promise<TransportSendResult>;
+  deleteMessage?(ref: ConversationMessage): Promise<TransportSendResult>;
+  /** Reads one message of the conversation back, for a vendor whose reply names only its id
+   *  (Slack). Undefined when it cannot be read. */
+  readMessage?(ref: ConversationMessage): Promise<QuotedMessage | undefined>;
   /** D-342 §69 (2026-12-12) — show the conversation that the bot is at work on an answer:
    *  Telegram's "typing…", which lasts five seconds or until the bot's next message there. Only a
    *  vendor whose bot can say so has it. */
   sendTyping?(ref: TypingRef): Promise<TransportSendResult>;
 }
 
-/** A message in a conversation, for `deleteMessage`. */
-export interface DeleteMessage {
-  /** The conversation it is in: a Telegram chat id. */
+/** A message in a conversation, for `deleteMessage` and `readMessage`. */
+export interface ConversationMessage {
+  /** The conversation it is in: a Telegram chat id, a Slack channel. */
   recipient: string;
   /** BYO bearer credential, already decrypted. */
   token: string;

@@ -15,6 +15,8 @@ import {
   type MailSendClaimStatus,
   // D-410 slice 12d — a time as a store-orders automation's page says one.
   aiAutomationTimeWords,
+  // 2026-12-25 — what became of a call its cell let run.
+  aiAutomationActionWords, type ChatDispatchResult,
 } from '@recued/contracts';
 // D-410 slice 7 — learning per automation.
 import { aiAutomationReplyTerms, type AiAutomationGrid, type GridCell, type GridRow } from '@recued/contracts';
@@ -24,7 +26,8 @@ import { mailThreadLinkKey } from '../../storage/mail-work-store.js';
 import { createPreapprovalCodec } from '../../storage/preapproval-codec.js';
 import { createChatStore, ensureChatSchema } from '../../storage/chat-store.js';
 import {
-  AI_AUTOMATION_CASE_HELD, AI_AUTOMATION_RATING_ATTEMPTS, createAiAutomationService, type AiAutomationCaseNotice,
+  AI_AUTOMATION_CASE_HELD, AI_AUTOMATION_HELD_CALL_NOTE_MS, AI_AUTOMATION_HELD_CALL_NOTES_MAX, AI_AUTOMATION_RATING_ATTEMPTS,
+  createAiAutomationService, type AiAutomationCaseNotice, type AiAutomationUnworkedEmail,
   type AiAutomationLeadAsk,
   type AiAutomationDish, type AiAutomationMailTaken, type AiAutomationServiceDeps, type AiAutomationWhatReaders,
   type AiAutomationStoreOrdersWhatReaders,
@@ -41,7 +44,7 @@ import type { Checkpoint } from '@recued/contracts';
 // D-410 slice 10, part 4 — the messages Notify first's cells wait for.
 import type { AiAutomationDayMessage, AiAutomationDayMessageTiming } from '@recued/contracts';
 // …and its limits as its What it does says them (step 4c-3).
-import { AI_AUTOMATION_LIMITS_WORDS } from '@recued/contracts';
+import { AI_AUTOMATION_LIMITS_WORDS, AI_AUTOMATION_PLAYBOOK_VARIABLES } from '@recued/contracts';
 import { NOTIFY_FIRST_AFTER_MESSAGE_MS, NOTIFY_FIRST_CLOSED_NOTES, NOTIFY_FIRST_HANDED_OVER } from '../notify-first.js';
 // D-410 slice 10 — a reply held for its time, by the email it answers.
 import { AI_AUTOMATION_BOOK_TOOL, AI_AUTOMATION_REPLY_TOOL, aiAutomationReplySettles } from '@recued/contracts';
@@ -71,7 +74,7 @@ import { AI_AUTOMATION_TENANT_VISIT, aiAutomationTenantVisitSettles } from '@rec
 
 /** D-410 slice 10 — what every reply the automation sends ends with: the AI line, on by default, in the business's
  *  voice (§5; ruling 9, Q10). */
-const AI_LINE = '\n\nWritten by our AI assistant.';
+const AI_LINE = '\n\nWritten by an AI assistant.';
 
 const OWNER = 'me@owner.example';
 const settings = (extra: Record<string, unknown> = {}) => ({
@@ -118,6 +121,12 @@ interface Mail {
   body?: string;
   /** D-410 slice 12e, its third part — its Date header, as the passes read it: the clock's at reading by default. */
   date?: string;
+  /** When its mailbox took it. */
+  received_at?: number;
+  /** How it reads, by its own headers: written by a person by default. */
+  reads?: 'automatic' | 'unmarked' | 'unknown';
+  /** Whom the owner sent it to, where its mailbox knows it for one of theirs. */
+  sent_to?: readonly string[];
 }
 
 const dbs: Database.Database[] = [];
@@ -128,10 +137,14 @@ afterEach(() => {
 });
 
 const setup = (opts: {
+  mailboxIncarnation?: (slug: string) => string | null;
   rating?: () => Promise<unknown>;
   startTurn?: () => Promise<{ turn_id: string }>;
   threadChat?: 'ready' | 'none';
   paused?: () => boolean;
+  /** 2026-12-25 — the domains in the owner's contacts, and whom the owner knows; by default Ana's shop, and Ana. */
+  knownDomains?: AiAutomationServiceDeps['knownDomains'];
+  isContact?: AiAutomationServiceDeps['isContact'];
   /** Slice 4a — the send fails: the provider refused it, which proves it never went, or the attempt ended without
    *  learning whether the provider took it (D-207). */
   sendFails?: 'refused' | 'unknown';
@@ -167,6 +180,7 @@ const setup = (opts: {
   ownerNotes?: AiAutomationServiceDeps['ownerNotes'];
   /** D-410 ruling 28 — the owner's email that pinned an IMAP mailbox's checker. */
   isPinEmail?: AiAutomationServiceDeps['isPinEmail'];
+  goalMail?: AiAutomationServiceDeps['goalMail'];
   /** D-410 slice 10, part 2 — Notify first's items. By default, none: a call held for its time asks at once. */
   notifyFirst?: AiAutomationServiceDeps['notifyFirst'];
   /** D-410 slice 10 — a case's Chat's title, as the server reads it. By default, the Chat's own. */
@@ -182,6 +196,7 @@ const setup = (opts: {
   errands?: AiAutomationServiceDeps['errands'];
   /** D-410 slice 12e, its second part — Rental Book, as a tenant's request reads it. By default, none: no case takes it. */
   tenancies?: AiAutomationServiceDeps['tenancies'];
+  unpinnedMailbox?: AiAutomationServiceDeps['unpinnedMailbox'];
   /** D-410 slice 12e, its third part — the contractor's email, and their answers. By default, none: nothing is offered. */
   tenantContractors?: AiAutomationServiceDeps['tenantContractors'];
   /** D-410 slice 12e, its fifth part — rent chased: what its setting offers. By default, none: a server chasing no rent. */
@@ -208,6 +223,7 @@ const setup = (opts: {
   const turns: Array<Record<string, unknown>> = [];
   /** Slice 4b — each unrated notice, by its automation's dish. */
   const unrated: Array<[string, number]> = [];
+  const unworked: Array<[string, readonly AiAutomationUnworkedEmail[]]> = [];
   const notices: AiAutomationCaseNotice[] = [];
   // D-410 part 5b — each lead's ask raised.
   const leadAsks: AiAutomationLeadAsk[] = [];
@@ -227,6 +243,7 @@ const setup = (opts: {
   const paused = vi.fn(opts.paused ?? (() => false));
   const service = createAiAutomationService({
     store,
+    ...(opts.mailboxIncarnation ? { mailboxIncarnation: opts.mailboxIncarnation } : {}),
     dishOfTrigger: (trigger_id) => dishOf(TRIGGERS[trigger_id] ?? ''),
     dishById: (dish_id) => dishOf(dish_id),
     ...(opts.automationName !== undefined ? { automationName: opts.automationName } : {}),
@@ -263,12 +280,13 @@ const setup = (opts: {
       }
       : null,
     ownAddresses: () => new Set([OWNER]),
-    contactDomains: () => ['shop.example'],
-    isContact: (address) => address === 'ana@shop.example',
+    knownDomains: opts.knownDomains ?? (() => [{ domain: 'shop.example', first_seen: 0, added_at: 0, kept: true }]),
+    isContact: opts.isContact ?? ((address) => address === 'ana@shop.example'),
     readKnowledge: async (ids) => ids.filter((memory_id) => !(opts.missingNotes ?? []).includes(memory_id))
       .map((memory_id) => ({ memory_id, text: opts.knowledge ?? `Saturday hours are 9 to 1 (${memory_id})` })),
     ...(opts.ownerNotes !== undefined ? { ownerNotes: opts.ownerNotes } : {}),
     ...(opts.isPinEmail !== undefined ? { isPinEmail: opts.isPinEmail } : {}),
+    ...(opts.goalMail !== undefined ? { goalMail: opts.goalMail } : {}),
     call: async (input) => {
       calls.push(input);
       return opts.rating ? opts.rating() : JSON.stringify({ rank: 'routine', variables: {} });
@@ -291,6 +309,7 @@ const setup = (opts: {
     },
     isPaused: paused,
     notifyUnrated: (dish_id, count) => { unrated.push([dish_id, count]); },
+    notifyUnworked: (dish_id, emails) => { unworked.push([dish_id, emails]); },
     notifyCase: (notice) => { notices.push(notice); },
     ...(opts.asksLeads !== false ? { askLead: (ask: AiAutomationLeadAsk) => { leadAsks.push(ask); } } : {}),
     withdrawHeld: async (hold_run_id, reason) => {
@@ -352,6 +371,7 @@ const setup = (opts: {
     ...(opts.gettingPaid !== undefined ? { gettingPaid: opts.gettingPaid } : {}),
     ...(opts.errands !== undefined ? { errands: opts.errands } : {}),
     ...(opts.tenancies !== undefined ? { tenancies: opts.tenancies } : {}),
+    ...(opts.unpinnedMailbox !== undefined ? { unpinnedMailbox: opts.unpinnedMailbox } : {}),
     ...(opts.tenantContractors !== undefined ? { tenantContractors: opts.tenantContractors } : {}),
     ...(opts.rent !== undefined ? { rent: opts.rent } : {}),
     now,
@@ -369,7 +389,7 @@ const setup = (opts: {
   const threadKey = (record_id: string) =>
     mailThreadLinkKey({ slug: 'work', thread_id: mail.get(record_id)!.thread_id, seed_record_id: record_id });
   return {
-    db, store, chats, service, mail, calls, turns, unrated, notices, leadAsks, withdrawn, raced, paused, hand, work, ref,
+    db, store, chats, service, mail, calls, turns, unrated, unworked, notices, leadAsks, withdrawn, raced, paused, hand, work, ref,
     threadKey, sends, claims, draftCalls, draftSessions, drafts, changes, keptPrices, keptAutos,
     advance: (ms: number) => { clock += ms; },
     now,
@@ -749,6 +769,28 @@ describe('D-410 slice 4b — each AI automation\'s line on the Set up page, from
 });
 
 describe('one worker per thread (§7, §15.4)', () => {
+  it('refuses another inbox and a replacement account before reading or claiming a message, even on a broad trigger', async () => {
+    let current = 'original';
+    const t = setup({ mailboxIncarnation: () => current });
+    t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass' });
+    const read = vi.spyOn(t.mail, 'get');
+    const rules = () => ['t_desk', 't_sales'];
+    t.setDish('dsh_desk', { inbox: { slug: 'other', receive_incarnation: 'original' } });
+    expect(t.service.dispatchWorks('t_desk', t.ref('mail:1'), rules)).toBe(false);
+    expect(await t.hand('mail:1', 't_desk')).toMatchObject({ reason: 'wrong_inbox' });
+    t.setDish('dsh_desk', { inbox: { slug: 'work', receive_incarnation: 'original' } });
+    current = 'replacement';
+    expect(t.service.dispatchWorks('t_desk', t.ref('mail:1'), rules)).toBe(false);
+    expect(await t.hand('mail:1', 't_desk')).toMatchObject({ outcome: 'not_handled' });
+    expect(read).not.toHaveBeenCalled();
+    expect(t.service.dispatchWorks('t_sales', t.ref('mail:1'), rules)).toBe(true);
+    expect(t.service.threadHolder(t.ref('mail:1'))).toBe('dsh_sales');
+    current = 'original';
+    t.mail.set('mail:2', { from: 'ana@shop.example', thread_id: 'th-2', sender_check: 'pass' });
+    expect(t.service.dispatchWorks('t_desk', t.ref('mail:2'), rules)).toBe(true);
+    expect(await t.hand('mail:2', 't_desk')).toMatchObject({ outcome: 'handed' });
+  });
+
   it('the oldest automation rule that would work the mail claims its thread at dispatch; every other rule stands down', async () => {
     const t = setup();
     t.mail.set('mail:1', { from: 'Ana <ana@shop.example>', thread_id: 'th-1', sender_check: 'pass' });
@@ -799,6 +841,26 @@ describe('one worker per thread (§7, §15.4)', () => {
     expect(await t.hand('mail:pin', 't_desk')).toMatchObject({ handed: false, reason: 'own_mail' });
     // Only that email: the next one from the same address is worked as any.
     expect(await t.hand('mail:other', 't_desk')).toMatchObject({ handed: true });
+  });
+
+  // Live, 2026-12-23: a client answered a goal's email, and the automation drafted an answer beside the goal's.
+  it('D-419 — an email that came back to a goal\'s is that goal\'s: claimed by no automation, handed to none, and told so', async () => {
+    const asked: unknown[] = []; let handles = true;
+    const t = setup({ whatItDoes: {}, goalMail: { writes: () => handles, answers: (ref) => { asked.push(ref); return handles && ref.record_id === 'mail:goal'; } } });
+    const words = 'Left alone: it came back to an email one of your goals sent, and that goal handles it.';
+    t.mail.set('mail:goal', { from: 'tom@oakline.example', thread_id: 'th-goal', sender_check: 'pass', received_at: 7 });
+    t.mail.set('mail:other', { from: 'tom@oakline.example', thread_id: 'th-other', sender_check: 'pass' });
+    // The owner's other rules run on it as on any mail no automation works.
+    expect(t.service.dispatchWorks('t_plain', t.ref('mail:goal'), () => ['t_desk', 't_plain'])).toBe(true);
+    expect(t.service.threadHolder(t.ref('mail:goal'))).toBeNull();
+    expect(await t.hand('mail:goal', 't_desk')).toMatchObject({ handed: false, outcome: 'not_handled', reason: 'goal_mail', words });
+    expect(asked).toContainEqual({ ...t.ref('mail:goal'), received_at: 7 });
+    const said = async () => (await t.service.whatItDoes('dsh_desk'))!.sections.flatMap((section) => section.lines).find((line) => line.key === 'goals')?.text;
+    expect(await said()).toMatch(/goes to that goal/u);
+    // Another email from the same person is worked as any, and so is this one once no goal works.
+    expect(await t.hand('mail:other', 't_desk')).toMatchObject({ handed: true });
+    handles = false;
+    expect(await t.hand('mail:goal', 't_desk')).toMatchObject({ handed: true }); expect(await said()).toBeUndefined();
   });
 
   it('a dish the owner has not switched over keeps today\'s rules: it claims nothing and hands nothing (ruling 15)', async () => {
@@ -947,6 +1009,44 @@ describe('the worker: the automation\'s own pass, then the case\'s turn (§2, §
     expect(t.row('mail:1')).toMatchObject({ state: 'dropped', reason: 'start_failed' });
   });
 
+  // 2026-12-25 — an email nobody could start work on was in the log and on the automation's page only: its sender had no reply, and
+  // its owner no word of it.
+  it('emails that could not be started are told to the owner once a pass, by their subjects; one the owner holds is not', async () => {
+    const t = setup({ startTurn: () => Promise.reject(new Error('queue closed')) });
+    t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass', subject: 'Opening hours' });
+    t.mail.set('mail:2', { from: 'ben@shop.example', thread_id: 'th-2', sender_check: 'pass' });
+    await t.hand('mail:1', 't_desk'); await t.hand('mail:2', 't_desk');
+    await t.work(); await t.work();
+    const told = t.unworked.flatMap(([dish_id, emails]) => emails.map((email) => ({ dish_id, ...email })));
+    expect(told).toEqual([
+      { dish_id: 'dsh_desk', case_id: t.caseOf('mail:1').case_id, chat_session_id: 'chat-th-1', subject: 'Opening hours' },
+      { dish_id: 'dsh_desk', case_id: t.caseOf('mail:2').case_id, chat_session_id: 'chat-th-2' }]);
+    await t.service.takeOver(t.caseOf('mail:1').case_id);
+    t.mail.set('mail:3', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass', subject: 'Opening hours' });
+    await t.hand('mail:3', 't_desk'); await t.work();
+    expect(t.row('mail:3')).toMatchObject({ state: 'dropped', reason: 'start_failed' });
+    expect(t.unworked.flatMap(([, emails]) => emails)).toHaveLength(2);
+  });
+
+  it('nor is one deleted from its mailbox; one that kept failing before its turn is told once its tries are over', async () => {
+    const t = setup();
+    t.paused.mockReturnValue(true);
+    t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass', subject: 'Opening hours' });
+    await t.hand('mail:1', 't_desk'); await t.service.settled(); t.mail.delete('mail:1');
+    t.paused.mockReturnValue(false); await t.work();
+    expect(t.row('mail:1')).toMatchObject({ state: 'dropped', reason: 'mail_gone' });
+    expect(t.unworked).toEqual([]);
+    vi.spyOn(t.store, 'rate').mockRejectedValue(new Error('the store is busy'));
+    t.mail.set('mail:2', { from: 'ben@shop.example', thread_id: 'th-2', sender_check: 'pass', subject: 'A cake for Friday' });
+    await t.hand('mail:2', 't_desk');
+    for (let tries = 0; t.row('mail:2')?.state === 'waiting' && tries < 20; tries += 1) {
+      expect(t.unworked).toEqual([]);
+      t.advance(60 * 60_000); await t.work();
+    }
+    expect(t.row('mail:2')).toMatchObject({ state: 'dropped', reason: 'not_worked' });
+    expect(t.unworked).toEqual([['dsh_desk', [{ case_id: t.caseOf('mail:2').case_id, subject: 'A cake for Friday' }]]]);
+  });
+
   it('a thread with no single Chat is not worked, and not rated either', async () => {
     const t = setup({ threadChat: 'none' });
     t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass' });
@@ -954,6 +1054,7 @@ describe('the worker: the automation\'s own pass, then the case\'s turn (§2, §
     await t.work();
     expect(t.calls).toHaveLength(0);
     expect(t.row('mail:1')).toMatchObject({ state: 'dropped', reason: 'no_chat' });
+    expect(t.unworked).toEqual([['dsh_desk', [{ case_id: t.caseOf('mail:1').case_id }]]]);
   });
 });
 
@@ -1007,6 +1108,58 @@ describe('the worker during a 30-day booking wait', () => {
     expect(t.row('mail:2', 'dsh_sales')?.state).toBe('queued');
     expect(t.caseOf('mail:1').timer_at).toBe(deadline);
     expect(vi.getTimerCount()).toBe(1);
+  });
+});
+
+describe('2026-12-25 — a sender whose domain only looks like one the owner knows (§2, ruling 14)', () => {
+  const HARBOR = { domain: 'harbor.example', first_seen: 0, added_at: 0, kept: false };
+  const COPY = { domain: 'harbour.example', first_seen: 1_800_000_000_000, added_at: 1_800_000_000_000, kept: false };
+  const lookalike = { sender: 'pay@harbour.example', of: 'harbor.example' };
+  const carried = (turn: unknown) => (turn as { source: { ai_automation: { lookalike?: unknown } } }).source.ai_automation.lookalike;
+
+  it('⛔ is Important on their first email, though that email has put their own domain on file, and the turn says so without a name', async () => {
+    const t = setup({ knownDomains: () => [HARBOR, COPY] });
+    t.mail.set('mail:1', { from: 'Harbor Accounts <Pay@Harbour.example>', thread_id: 'th-1', sender_check: 'pass' });
+    await t.hand('mail:1', 't_desk'); await t.work();
+    expect(t.caseOf('mail:1').rank).toBe('important');
+    expect(carried(t.turns[0])).toEqual(lookalike);
+    const { message } = t.turns[0] as { message: string };
+    expect(message).toContain('Its incident rank is Important, at least because the sender\'s domain looks like one the owner knows, but is not that one');
+    expect(message).toContain('the sender is not on file as one of the owner\'s contacts');
+    expect(message).not.toMatch(/harbou?r/iu);
+    // Any other sender's turn carries nothing of it.
+    t.mail.set('mail:2', { from: 'ana@shop.example', thread_id: 'th-2', sender_check: 'pass' });
+    await t.hand('mail:2', 't_desk'); await t.work();
+    expect((t.turns[1] as { source: { ai_automation: object } }).source.ai_automation).not.toHaveProperty('lookalike');
+    expect((t.turns[1] as { message: string }).message).toContain('the sender is on file as one of the owner\'s contacts');
+  });
+
+  it('⛔ one the owner has answered is not told as their contact while it only looks like one they know', async () => {
+    // What a copy gets first: a harmless question answered, so that the next email comes from someone "on file".
+    const t = setup({ knownDomains: () => [HARBOR, COPY], isContact: () => true });
+    t.mail.set('mail:1', { from: 'pay@harbour.example', thread_id: 'th-1', sender_check: 'pass' });
+    await t.hand('mail:1', 't_desk'); await t.work();
+    expect((t.turns[0] as { message: string }).message).toContain('the sender is not on file as one of the owner\'s contacts');
+    expect(carried(t.turns[0])).toEqual(lookalike);
+  });
+
+  it('the case\'s reminder says it too, by the newest email\'s sender, until the owner keeps them', async () => {
+    let known: AiAutomationServiceDeps['knownDomains'] = () => [HARBOR, COPY];
+    const t = setup({ knownDomains: () => known() });
+    t.mail.set('mail:1', { from: 'pay@harbour.example', thread_id: 'th-1', sender_check: 'pass' });
+    t.mail.set('mail:2', { from: 'pay@harbour.example', thread_id: 'th-2', sender_check: 'pass' });
+    for (const id of ['mail:1', 'mail:2']) { await t.hand(id, 't_desk'); await t.work(); }
+    for (const id of ['mail:1', 'mail:2']) t.store.step(t.caseOf(id).case_id, { kind: 'reply_sent', at: t.now(), by: 'automation', offers_fix: false });
+    t.advance(2 * DAY);
+    await t.work();
+    const reminders = t.turns.slice(2);
+    expect(reminders.length).toBeGreaterThan(0);
+    for (const turn of reminders) expect(carried(turn)).toEqual(lookalike);
+    known = () => [HARBOR, { ...COPY, kept: true }];
+    t.mail.set('mail:3', { from: 'pay@harbour.example', thread_id: 'th-3', sender_check: 'pass' });
+    const before = t.turns.length;
+    await t.hand('mail:3', 't_desk'); await t.work();
+    expect(carried(t.turns[before])).toBeUndefined();
   });
 });
 
@@ -1375,6 +1528,46 @@ describe('D-410 slice 4a — the automation\'s log, and a no in a case (§8, §1
     expect(reopened.actionByHold('run-1')).toMatchObject({ approved_with: 'grp-4' });
   });
 
+  it('D-410 §15.5 (2026-12-17) — a call about to be held is noted until its log entry: for a messenger\'s line only, '
+    + 'for minutes at most, and never for a source that is no case of its automation', async () => {
+    const t = setup();
+    t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass' });
+    await t.hand('mail:1', 't_desk'); await t.work();
+    const held = t.caseOf('mail:1');
+    const source = turnSourceOf(held);
+    const grid = decide(source);
+    t.service.noteHeldCall({ source, tool_name: 'work.create', grid, hold_run_id: 'run-1' });
+    // Read as the log reads one: its case, its tool, its cell.
+    expect(t.service.heldCallOf('run-1')).toEqual({ case_id: held.case_id, tool_name: 'work.create', grid });
+    // The log holds nothing yet, and the note is no entry of it.
+    expect(t.service.actionByHold('run-1')).toBeNull();
+    expect(t.service.actionsOf('dsh_desk', 0)).toEqual([]);
+    // In the log, the note is gone: every reader reads the log.
+    await t.service.logAction({ source, session_id: held.chat_session_id ?? 'chat', turn_id: 'turn-1', tool_name: 'work.create', grid, hold_run_id: 'run-1', args_hash: 'h' });
+    expect(t.service.heldCallOf('run-1')).toBeNull();
+    expect(t.service.actionByHold('run-1')).toMatchObject({ hold_run_id: 'run-1', decision: 'ask' });
+    // A hold that never reached the log is forgotten after its minutes.
+    t.service.noteHeldCall({ source, tool_name: 'work.create', grid, hold_run_id: 'run-2' });
+    t.advance(AI_AUTOMATION_HELD_CALL_NOTE_MS);
+    expect(t.service.heldCallOf('run-2')).not.toBeNull();
+    t.advance(1);
+    expect(t.service.heldCallOf('run-2')).toBeNull();
+    // A source that is no case of its automation is noted as nothing.
+    const elsewhere = aiAutomationTurnSource({
+      dish_id: 'dsh_other', recipe_id: 'front-desk', settings: switchedOverAiAutomation(DISHES.dsh_desk!)!, case_id: held.case_id,
+      incident_rank: held.rank,
+    });
+    t.service.noteHeldCall({ source: elsewhere, tool_name: 'work.create', grid, hold_run_id: 'run-3' });
+    expect(t.service.heldCallOf('run-3')).toBeNull();
+    // Kept to a bound: past it, the oldest goes first.
+    for (let index = 0; index < AI_AUTOMATION_HELD_CALL_NOTES_MAX + 1; index++) {
+      t.service.noteHeldCall({ source, tool_name: 'work.create', grid, hold_run_id: `run-many-${String(index)}` });
+    }
+    expect(t.service.heldCallOf('run-many-0')).toBeNull();
+    expect(t.service.heldCallOf('run-many-1')).not.toBeNull();
+    expect(t.service.heldCallOf(`run-many-${String(AI_AUTOMATION_HELD_CALL_NOTES_MAX)}`)).not.toBeNull();
+  });
+
   it('a no moves the case toward the owner: the owner\'s no hands it over; an unanswered ask and a failed call surface it too', async () => {
     const t = setup();
     t.mail.set('mail:1', { from: 'ana@shop.example', thread_id: 'th-1', sender_check: 'pass' });
@@ -1396,7 +1589,7 @@ describe('D-410 slice 4a — the automation\'s log, and a no in a case (§8, §1
     expect(t.caseOf('mail:3')).toMatchObject({ life: { state: 'escalated', handed_over: true } });
     expect(t.notices).toEqual([
       expect.objectContaining({ kind: 'surfaced', case_id: lapsed.held.case_id, chat_session_id: 'chat-th-2', because: 'nobody answered its ask' }),
-      expect.objectContaining({ kind: 'surfaced', case_id: failed.held.case_id, chat_session_id: 'chat-th-3', because: 'the vendor refused the call' }),
+      expect.objectContaining({ kind: 'surfaced', case_id: failed.held.case_id, chat_session_id: 'chat-th-3', because: 'an action failed, or could not be confirmed' }),
     ]);
     expect(t.service.actionsOf('dsh_desk', 0).map((action) => action.outcome)).toEqual(['denied', 'expired', 'failed']);
   });
@@ -1478,7 +1671,7 @@ describe('D-410 slice 4a — the case\'s reply (§3.3, §7; ruling 11)', () => {
       rows: [
         { label: 'Reply', value: 'We open 9 to 1 on Saturdays.', ai_written: true },
         // D-410 slice 10 — and what Recued adds below it as it goes (§5).
-        { label: 'AI line', value: 'Written by our AI assistant.' },
+        { label: 'Ends with', value: 'Written by an AI assistant.' },
         { label: 'To', value: 'ana@shop.example' },
         { label: 'Thread', value: '“Hours”' },
       ],
@@ -1585,6 +1778,78 @@ describe('D-410 slice 4a — the case\'s reply (§3.3, §7; ruling 11)', () => {
     expect(t.sends).toEqual([]);
     expect(t.row('mail:1')!.answered_at).toBeNull();
     expect(t.caseOf('mail:1').life.waiting_since).toBeUndefined();
+  });
+
+  /** 2026-12-25 — a reply its cell let run, from the gate to what it came to, as the chat's dispatch does it. */
+  const onItsOwn = async (at: Awaited<ReturnType<typeof opened>>, args_hash: string,
+    /** What stands between its cell and its send. */
+    before?: () => Promise<unknown>, action_rank: 1 | 4 = 4) => {
+    const { t, source, prepare } = at;
+    const prepared = await prepare({ body: 'We open 9 to 1.' }) as { args: Record<string, unknown>; settles: string };
+    const run = { source, turn_id: 'turn-1', tool_name: 'case.reply', args_hash };
+    const { rehearsal: _off, ...grid } = decide(source);
+    await t.service.logAction({ ...run, session_id: 'chat-th-1', settles: prepared.settles,
+      grid: { ...grid, action: 'run', cell: 'auto', action_rank } });
+    expect(t.service.actionsOf('dsh_desk', 0).at(-1)).toMatchObject({ decision: 'run', outcome: 'auto' });
+    await before?.();
+    t.advance(1000);
+    const result = await t.service.sendReply({ source, args: prepared.args, session_id: 'chat-th-1', unreviewed: true });
+    await t.service.ran({ ...run, result });
+    const said = (await t.service.caseView({ chat_session_id: 'chat-th-1' }))!.actions[0]!;
+    return { result, said: aiAutomationActionWords(said).became, notices: t.notices.map((notice) => notice.because) };
+  };
+
+  it('2026-12-25 — a reply it sent on its own that was refused reads so, and its case comes to the owner (ruling 12)', async () => {
+    const at = await opened(ANA, { sendFails: 'refused' });
+    const { said, notices } = await onItsOwn(at, 'h1');
+    expect(said).toBe('Tried on its own, and it failed');
+    expect(notices).toEqual(['its reply was not sent']);
+    expect(at.t.caseOf('mail:1').life).toMatchObject({ state: 'escalated', handed_over: true });
+    // It still counts toward the automation's limits: a limit that forgets what failed bounds nothing.
+    expect(at.t.store.limitCounts('dsh_desk', at.held.sender_key, at.t.now())).toMatchObject({ hour: 1, person_hour: 1 });
+  });
+
+  it('2026-12-25 — one that may have gone is never said to have failed (D-207), and one that went says so', async () => {
+    const unsure = await onItsOwn(await opened(ANA, { sendFails: 'unknown' }), 'h1');
+    expect(unsure.said).toBe('Tried on its own, and Recued could not tell whether it went');
+    expect(unsure.notices).toEqual(['its reply may have gone, and Recued could not tell. Look in the mailbox\'s sent mail before you answer']);
+    const went = await opened();
+    expect(await onItsOwn(went, 'h1')).toMatchObject({ result: { ok: true }, said: 'Done on its own', notices: [] });
+    expect(went.t.caseOf('mail:1').life).toMatchObject({ handed_over: false });
+    // So does one the owner approved.
+    for (const [claim, because, became] of [
+      ['unknown', 'its reply may have gone, and Recued could not tell. Look in the mailbox\'s sent mail before you answer',
+        'You approved it, and Recued could not tell whether it went'],
+      ['not_sent', 'its reply was not sent', 'You approved it, and it failed'],
+    ] as const) {
+      const { t, held, source } = await opened();
+      const settles = aiAutomationReplySettles('reply', { slug: 'work', record_id: 'mail:1' });
+      await t.service.logAction({ source, session_id: 'chat-th-1', turn_id: 'turn-1', tool_name: 'case.reply', grid: decide(source),
+        hold_run_id: 'run-1', args_hash: 'h', settles });
+      t.claims.set(aiAutomationReplyReconciliationId(held.case_id, settles), claim);
+      await t.service.holdSettled({ hold_run_id: 'run-1', outcome: 'failed' });
+      expect(t.notices.map((notice) => notice.because)).toEqual([because]);
+      expect(aiAutomationActionWords((await t.service.caseView({ chat_session_id: 'chat-th-1' }))!.actions[0]!).became).toBe(became);
+    }
+  });
+
+  it('2026-12-25 — Recued\'s own refusal at the send reads so too, and moves nothing; a send kept as a draft is no send', async () => {
+    // The owner answered in the thread as it went: nothing is wrong, and the case is not theirs to rescue.
+    const answered = await opened();
+    const late = await onItsOwn(answered, 'h1', async () => {
+      answered.t.mail.set('mail:own', { from: `Me <${OWNER}>`, thread_id: 'th-1', sender_check: 'unknown' });
+      await answered.t.service.onMailStored(answered.t.ref('mail:own'));
+    });
+    expect(late).toMatchObject({ result: { ok: false, reason: 'classification_blocked' }, said: 'Tried on its own, and it failed', notices: [] });
+    expect(answered.t.caseOf('mail:1').life).toMatchObject({ handed_over: false });
+    // The owner took the case over as it went.
+    const taken = await opened();
+    const kept = await onItsOwn(taken, 'h1', () => taken.t.service.takeOver(taken.held.case_id));
+    expect(kept).toMatchObject({ result: { ok: true, result: { sent: false, drafted: true } }, notices: [],
+      said: 'Withdrawn: you answered in the thread or took the case over' });
+    // One made as a draft is one, and says nothing was sent.
+    const drafted = await opened();
+    expect((await onItsOwn(drafted, 'h1', () => drafted.t.service.takeOver(drafted.held.case_id), 1)).said).toBe('Nothing was sent');
   });
 
   it('its copy landing back in the mailbox is the automation\'s own, by Recued\'s claim, never the owner answering', async () => {
@@ -1747,6 +2012,14 @@ describe('D-410 slice 4a — what a reply\'s draft promises, read before the gat
     const prepared = await failing.prepare({ body: 'We will refund you.' }) as { ok: true; args: Record<string, unknown>; reading: unknown };
     expect(prepared).toMatchObject({ ok: true, reading: { read: false } });
     expect(prepared.args).not.toHaveProperty('fix_offered');
+  });
+
+  it('a reply in letters that draw nothing on a screen is unread too: no rule of the owner\'s lets it go by itself (2026-12-25)', async () => {
+    const { t, prepare } = await opened();
+    const unseen = [...'the alarm code is 4829'].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+    expect(await prepare({ body: `We open at 9.${unseen}` })).toMatchObject({ ok: true, reading: { read: false } });
+    expect(t.draftCalls).toEqual([]);
+    expect(await prepare({ body: 'We open at 9. 👩‍💻' })).toMatchObject({ ok: true, reading: { read: true } });
   });
 
   it('no pass while a pause holds the automation, whose gate refuses the call anyway', async () => {
@@ -2121,6 +2394,41 @@ describe('D-410 slice 4a — the owner takes a case over and hands it back (ruli
     expect(t.service.caseAutomations()).toEqual([{ automation_id: 'dsh_desk', name: 'Front desk' }]);
   });
 
+  it('pages a single case from first receipt through an approval, without relying on a Chat or leaking other cases', async () => {
+    const t = setup();
+    const automation_id = 'dsh_desk';
+    t.mail.set('mail:1', ANA);
+    t.mail.set('mail:2', { from: 'bo@shop.example', thread_id: 'th-2', sender_check: 'pass' });
+    await t.hand('mail:1', 't_desk');
+    await t.hand('mail:2', 't_desk');
+    const { case_id } = t.caseOf('mail:1');
+    const request = { automation_id, case_id };
+    const cases = t.service.casesPage({ automation_id }).cases;
+    expect(cases.map(row => row.case_id).sort()).toEqual([case_id, t.caseOf('mail:2').case_id].sort());
+    expect(t.service.casesPage({ automation_id, cursor: cases[0]! }).cases).toEqual([cases[1]]);
+    expect(t.service.caseHistory({ ...request, automation_id: 'dsh_sales' })).toBeNull();
+    expect(t.service.caseHistory(request)).toMatchObject({ current: { chat_session_id: null }, events: [{ kind: 'mail' }] });
+    await t.work();
+    const source = turnSourceOf(t.caseOf('mail:1'));
+    t.advance(10);
+    for (let i = 0; i < AI_AUTOMATION_LOG_PAGE; i++) {
+      await t.service.logAction({ source, session_id: 'chat-th-1', turn_id: `turn-${i}`, tool_name: 'work.create',
+        grid: decide(source), hold_run_id: `hold-${i}`, args_hash: 'private-hash' });
+    }
+    t.advance(10);
+    t.store.settleAction(t.store.actionByHold('hold-0')!.action_id, 'approved');
+    const latest = t.service.caseHistory(request)!;
+    expect(latest.pending).toBe(AI_AUTOMATION_LOG_PAGE - 1);
+    expect(latest.events[0]).toMatchObject({ kind: 'outcome', action: { outcome: 'approved', turn_id: 'turn-0' } });
+    expect(latest.events[1]).toMatchObject({ kind: 'action', action: { turn_id: `turn-${AI_AUTOMATION_LOG_PAGE - 1}` } });
+    const older = t.service.caseHistory({ ...request, cursor: latest.next_cursor! })!;
+    expect(older.events).toMatchObject([{ kind: 'action', action: { turn_id: 'turn-0' } }, { kind: 'mail' }]);
+    expect(older.next_cursor).toBeUndefined();
+    expect(JSON.stringify(latest)).not.toContain('private-hash');
+    t.service.forgetDish(automation_id);
+    expect(t.service.caseHistory(request)).toBeNull();
+  });
+
   it('D-410 slice 4b — an automation\'s log reads newest first, a page at a time, each entry with its case and its Chat', async () => {
     let locked = false;
     const t = setup({ key: () => (locked ? null : new Uint8Array(32).fill(7)) });
@@ -2160,6 +2468,8 @@ describe('D-410 slice 4a — the owner takes a case over and hands it back (ruli
     locked = true;
     const second = t.service.logPage({ automation_id: 'dsh_desk', cursor: first.next_cursor! });
     expect(turns(second)).toEqual(['turn-1', 'turn-0']);
+    // 2026-12-24 — each still naming its case, whose Chat's title is a plain column too.
+    expect(second.entries.map((entry) => entry.case_name)).toEqual(['Hours', 'Hours']);
     expect(second).not.toHaveProperty('next_cursor');
     expect(turns(t.service.logPage({ automation_id: 'dsh_sales' }))).toEqual(['turn-sales']);
     // Exactly a page left after an entry: all of it, and no next page to offer.
@@ -2170,7 +2480,7 @@ describe('D-410 slice 4a — the owner takes a case over and hands it back (ruli
     locked = false;
     const view = await t.service.caseView({ case_id: one.case_id });
     expect([...first.entries, ...second.entries].filter((entry) => entry.case_id === one.case_id)
-      .map(({ case_id: _case, chat_session_id: _chat, ...action }) => action)).toEqual(view!.actions);
+      .map(({ case_id: _case, chat_session_id: _chat, case_name: _name, ...action }) => action)).toEqual(view!.actions);
     // The entry a page ended on deleted with its case's Chat: the next page starts at the top of its millisecond, so
     // nothing decided then is skipped (the page's reader drops what it already shows).
     expect(last.case_id).toBe(two.case_id);
@@ -2519,6 +2829,62 @@ describe('D-410 part 5a — the playbook a case follows, and sales\' reading (§
     expect(forged.turns.map(rankOfTurn)).toEqual(['critical']);
   });
 
+  // 2026-12-24 — a pottery guild's newsletter became a customer's case of an automation set to Support, with a reply drafted
+  // for it: only an automation that picks per email was ever asked whether there was anything to answer.
+  describe('set to one job, an email nobody may be waiting on is asked of too, and with nothing to answer it is left alone', () => {
+    const LIST = { ...mailOf(), reads: 'unknown' as const };
+    const one = async (playbook: 'support' | 'sales' | 'booking' | 'per_case', mail: Mail, rating: Record<string, unknown>) => {
+      const t = setup({ rating: answers(rating) });
+      t.setDish('dsh_desk', { playbook });
+      t.mail.set('mail:1', mail);
+      await t.hand('mail:1', 't_desk'); await t.work();
+      return t;
+    };
+    const NOTHING = { rank: 'routine', playbook: 'none', variables: {} };
+
+    it.each(['support', 'sales', 'booking'] as const)('on %s: a list\'s or a bulk sender\'s mail', async (playbook) => {
+      const t = await one(playbook, LIST, NOTHING);
+      expect(asked(t).places).toBe(true);
+      // Its own variables, as before; booking is a place only where the automation books.
+      expect(asked(t).variables).toEqual(AI_AUTOMATION_PLAYBOOK_VARIABLES[playbook].map((variable) => variable.name));
+      expect(String(t.calls[0]!['llm.system_prompt']).includes('\n- "booking": ')).toBe(playbook === 'booking');
+      expect(t.row('mail:1')).toMatchObject({ state: 'dropped', reason: 'nothing_to_answer' });
+      expect(t.caseOf('mail:1')).toMatchObject({ state: 'closed', life: { closed: true } });
+      expect(t.turns).toEqual([]); expect(t.notices).toEqual([]);
+    });
+
+    it('an address no person reads, whatever its headers say; a person\'s own email is not asked of, and is worked', async () => {
+      const receipt = await one('support', { ...mailOf(), from: 'no-reply@shop.example' }, NOTHING);
+      expect(receipt.row('mail:1')).toMatchObject({ state: 'dropped', reason: 'nothing_to_answer' });
+      const person = await one('support', mailOf(), NOTHING);
+      expect(asked(person).places).toBe(false);
+      expect(person.row('mail:1')).toMatchObject({ state: 'queued' });
+      expect(person.turns).toHaveLength(1);
+    });
+
+    it('is worked when there is something to answer, in its one job wherever it was placed, and when it matters more', async () => {
+      const placed = await one('support', LIST, { rank: 'normal', playbook: 'sales', variables: {} });
+      expect(placed.caseOf('mail:1')).toMatchObject({ rank: 'normal', state: 'open', life: { playbook: 'support' } });
+      expect(placed.turns).toHaveLength(1); expect(placed.notices).toEqual([]);
+      const matters = await one('support', LIST, { ...NOTHING, rank: 'important' });
+      expect(matters.caseOf('mail:1')).toMatchObject({ rank: 'important', state: 'open' });
+      expect(matters.turns).toHaveLength(1);
+    });
+
+    it('is worked as before when the pass does not say where it belongs: its rank stands, and nothing is asked again', async () => {
+      for (const answer of [{ rank: 'routine', variables: {} }, { rank: 'routine', playbook: null, variables: {} }]) {
+        const t = await one('support', LIST, answer);
+        expect(t.calls).toHaveLength(1);
+        expect(t.caseOf('mail:1')).toMatchObject({ state: 'open', rated_max: 'routine' });
+        expect(t.turns).toHaveLength(1); expect(t.notices).toEqual([]);
+      }
+      // Picking per case, where it belongs is the answer's to give: one without it is no rating, as before.
+      const picks = await one('per_case', LIST, { rank: 'routine', variables: {} });
+      expect(picks.row('mail:1')).toMatchObject({ state: 'waiting', attempts: 1 });
+      expect(picks.turns).toEqual([]);
+    });
+  });
+
   it('one with nothing to answer rated Normal is not worked either', async () => {
     const t = setup({ rating: answers({ rank: 'normal', playbook: 'none', variables: {} }) });
     t.setDish('dsh_desk', { playbook: 'per_case' });
@@ -2783,6 +3149,22 @@ describe('D-410 slice 7 — the automation learns its own rules (§4; ruling 24)
     await t.service.holdSettled({ hold_run_id: 'failed', outcome: 'failed' });
     t.advance(60_000);
     expect(await call(t, 'after-fail', { auto_on: true })).toMatchObject({ action: 'ask', learning: { approvals: 0 } });
+  });
+
+  it('2026-12-25 — a call its rule let go that the vendor then failed ends the rule too (ruling 24); Recued\'s own refusal does not', async () => {
+    const t = await opened();
+    await taught(t, 3, 'ok');
+    const run = async (args_hash: string, result: ChatDispatchResult) => {
+      const grid = await call(t, args_hash, { auto_on: true });
+      t.advance(60_000);
+      await t.service.ran({ source: turnSourceOf(t.caseOf('mail:1')), turn_id: 'turn-1', tool_name: 'case.reply', args_hash, result });
+      t.advance(60_000);
+      return grid.action;
+    };
+    expect(await run('late', { ok: false, reason: 'classification_blocked', detail: 'answered' })).toBe('run');
+    expect(await run('down', { ok: false, reason: 'execution_error', detail: 'the mailbox refused it' })).toBe('run');
+    expect(t.service.actionsOf('dsh_desk', 0).slice(-2).map((action) => action.outcome)).toEqual(['failed', 'failed']);
+    expect(await call(t, 'after', { auto_on: true })).toMatchObject({ action: 'ask', learning: { approvals: 0 } });
   });
 
   it('every ask of one kind approved at once counts once per key (ruling 14)', async () => {
@@ -4380,8 +4762,8 @@ describe('D-410 slice 9 — its gaps by the asks its log says a note would have 
     const noted = await missing();
     expect(noted[0]).toMatchObject({
       key: 'knowledge_unstated',
-      text: 'Add notes on delivery and bookings: 2 replies in its log promised what your notes do not state, a delivery'
-        + ' 2 times and a booking once, so each asked you.',
+      text: 'Add notes on deliveries or jobs and bookings: 2 replies in its log promised what your notes do not state, a delivery'
+        + ' or a job done 2 times and a booking once, so each asked you.',
     });
   });
 });
@@ -6359,7 +6741,7 @@ describe('D-410 slice 12b — a getting-paid case: its timer, its reminder\'s em
   /** Five days after the clock's start: its first reminder's day. */
   const DUE_ON = '2027-01-20';
   /** Its reminders (`invoice-reminders.ts`), as calls recorded; a timer looked at is put off a day, as a step moves it. */
-  const paidWorld = (opts: { readonly reminders?: false; readonly rating?: () => Promise<unknown> } = {}) => {
+  const paidWorld = (opts: { readonly reminders?: false; readonly rating?: () => Promise<unknown>; readonly goalMail?: AiAutomationServiceDeps['goalMail'] } = {}) => {
     const calls: unknown[][] = [];
     let t: ReturnType<typeof setup>;
     const gettingPaid: NonNullable<AiAutomationServiceDeps['gettingPaid']> = {
@@ -6372,7 +6754,8 @@ describe('D-410 slice 12b — a getting-paid case: its timer, its reminder\'s em
       landed: async (ref, mail) => { calls.push(['landed', ref, mail]); },
       mailboxes: () => null,
     };
-    t = setup({ ...(opts.reminders === false ? {} : { gettingPaid }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}) });
+    t = setup({ ...(opts.reminders === false ? {} : { gettingPaid }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}),
+      ...(opts.goalMail !== undefined ? { goalMail: opts.goalMail } : {}) });
     const open = async () => (await t.store.openGettingPaidCase({
       dish_id: 'dsh_desk', invoice_key: KEY, sender: ANA, slug: 'work', due_on: DUE_ON,
     }))!.case;
@@ -6488,6 +6871,15 @@ describe('D-410 slice 12b — a getting-paid case: its timer, its reminder\'s em
     expect(unsure.t.notices).toEqual([]);
   });
 
+  it('D-419 — its client\'s reply is read by it even when a goal wrote there last: a day they promise still holds its reminders', async () => {
+    const w = paidWorld({ rating: answers({ rank: 'normal', variables: { promised_date: '2027-01-28', says_paid: false } }), goalMail: { writes: () => true, answers: () => true } });
+    const held = await replied(w, 'We will pay this by 28 January.');
+    expect(w.calls).toEqual([['withdraw', held.case_id, 'they promised to pay by 2027-01-28', undefined]]);
+    // Any other thread of theirs is the goal's.
+    w.t.mail.set('c2', { from: ANA, thread_id: 'th-more', sender_check: 'pass', subject: 'Re: Your order', body: 'Thanks.' });
+    expect(await w.t.hand('c2', 't_desk')).toMatchObject({ handed: false, reason: 'goal_mail' });
+  });
+
   it('a date its client promises holds its reminders: the one waiting is withdrawn, and its turn answers the reply', async () => {
     const w = paidWorld({ rating: answers({ rank: 'normal', variables: { promised_date: '2027-01-28', says_paid: false } }) });
     const held = await replied(w, 'We will pay this by 28 January.');
@@ -6529,7 +6921,8 @@ describe('D-410 slice 12b — a getting-paid case: its timer, its reminder\'s em
 describe('D-410 slice 12c — an errand case: its timer and its ask withdrawn go to its errands', () => {
   /** Its errands (`errands.ts`), as calls recorded; a timer looked at is put off a day, as a step moves it. */
   const ERRAND = { kind: 'bill' as const, statement: 'Pay Thames Water invoice 4471 (84.20 GBP)', due_on: '2027-01-20' };
-  const errandWorld = (opts: { readonly errands?: false; readonly rating?: () => Promise<unknown> } = {}) => {
+  const errandWorld = (opts: { readonly errands?: false; readonly rating?: () => Promise<unknown>;
+    readonly knownDomains?: AiAutomationServiceDeps['knownDomains'] } = {}) => {
     const calls: unknown[][] = [];
     let t: ReturnType<typeof setup>;
     const errands: NonNullable<AiAutomationServiceDeps['errands']> = {
@@ -6541,7 +6934,8 @@ describe('D-410 slice 12c — an errand case: its timer and its ask withdrawn go
       withdraw: async (case_id, because) => { calls.push(['withdraw', case_id, because]); },
       factsOf: async () => ERRAND,
     };
-    t = setup({ ...(opts.errands === false ? {} : { errands }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}) });
+    t = setup({ ...(opts.errands === false ? {} : { errands }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}),
+      ...(opts.knownDomains !== undefined ? { knownDomains: opts.knownDomains } : {}) });
     /** A renewal on the day a week and a half from the clock's start: its ask is due in three and a half days. */
     const open = async () => {
       const renews = new Date(t.now() + 10 * DAY + DAY / 2).toISOString().slice(0, 10);
@@ -6652,7 +7046,7 @@ describe('D-410 slice 12c — an errand case: its timer and its ask withdrawn go
     if (prepared === undefined || !prepared.ok) throw new Error('the reply was not prepared');
     expect(prepared).toMatchObject({ ok: true, send_rule: AI_AUTOMATION_SEND_RULE_WORDS.errand,
       args: { to: WATER, answers: w.t.ref('c1') } });
-    expect(prepared.rows).toContainEqual({ label: 'AI line', value: 'Written by my AI assistant.' });
+    expect(prepared.rows).toContainEqual({ label: 'Ends with', value: 'Written by my AI assistant.' });
     expect(await w.t.service.sendReply({ source, args: prepared.args })).toMatchObject({ ok: true });
     expect(w.t.sends).toEqual([expect.objectContaining({
       input: expect.objectContaining({ to: [WATER], body_text: 'The reading is 04512.\n\nWritten by my AI assistant.' }) })]);
@@ -6708,6 +7102,17 @@ describe('D-410 slice 12c — an errand case: its timer and its ask withdrawn go
     expect(w.t.service.caseHolds(automation, w.t.ref('renewal'))).toBe(true);
     w.t.mail.set('elsewhere', { from: 'Netflix <info@account.netflix.example>', thread_id: 'th-other', sender_check: 'pass' });
     expect(w.t.service.caseHolds(automation, w.t.ref('elsewhere'))).toBe(false);
+  });
+
+  it('2026-12-25 — both turns carry a company that only looks like one the owner knows', async () => {
+    const known = { domain: 'netflax.example', first_seen: 0, added_at: 0, kept: true };
+    for (const [knownDomains, carried] of [[() => [known], { of: 'netflax.example' }], [() => [], undefined]] as const) {
+      const w = errandWorld({ knownDomains });
+      const held = await cancelling(w);
+      expect(await w.t.service.startErrandCancel(held.case_id)).toEqual({ started: true });
+      const told = w.t.turns.map((turn) => (turn as { source: { ai_automation: { lookalike?: { of: string } } } }).source.ai_automation.lookalike);
+      expect(told).toEqual([0, 1].map(() => (carried === undefined ? undefined : expect.objectContaining(carried))));
+    }
   });
 
   it('Cancel it\'s draft answers the email its case took the thread of, though it was never handed: asked, to the company', async () => {
@@ -6835,6 +7240,74 @@ describe('D-410 slice 12a, step 3 — an outreach case\'s turn reads the owner\'
     const automation = { automation_id: 'dsh_desk', case_id: held.case_id };
     expect(w.t.service.caseHolds(automation, w.t.ref('reply:1'))).toBe(true);
     expect(w.t.service.caseHolds(automation, w.t.ref('sent:1'))).toBe(false);
+    // …and its turn reads the owner's email that Ana answers, since it went to her.
+    expect(w.t.service.readsEarlier([w.t.ref('reply:1')], w.t.ref('sent:1'))).toBe(false);
+    w.t.mail.set('sent:1', { ...w.t.mail.get('sent:1')!, sent_to: [ANA] });
+    expect(w.t.service.readsEarlier([w.t.ref('reply:1')], w.t.ref('sent:1'))).toBe(true);
+  });
+});
+
+describe('D-410 §6 — the earlier emails of its conversation a case\'s turn reads: those its sender already has', () => {
+  const ANA = 'ana@shop.example';
+  /** A thread: the owner wrote to Ana, who answers. */
+  const thread = () => {
+    const t = setup();
+    t.mail.set('offer', { from: OWNER, thread_id: 'th-1', sender_check: 'unknown', sent_to: [ANA, 'office@shop.example'] });
+    t.mail.set('yes', { from: `Ana <${ANA}>`, thread_id: 'th-1', sender_check: 'pass' });
+    return t;
+  };
+  const reads = (t: ReturnType<typeof thread>, works: readonly string[], id: string) => t.service.readsEarlier(works.map(t.ref), t.ref(id));
+
+  it('the owner\'s own, sent to that sender, and that sender\'s own', () => {
+    const t = thread();
+    expect(reads(t, ['yes'], 'offer')).toBe(true);
+    t.mail.set('first', { from: ANA, thread_id: 'th-1', sender_check: 'pass' });
+    expect(reads(t, ['yes'], 'first')).toBe(true);
+    // Any of the emails the turn works opens it: a later one, given an earlier one that nobody answered (§4.1).
+    t.mail.set('odd', { from: 'cy@shop.example', thread_id: 'th-1', sender_check: 'pass' });
+    expect(reads(t, ['odd', 'yes'], 'offer')).toBe(true);
+    expect(reads(t, ['odd'], 'offer')).toBe(false);
+  });
+
+  it('⛔ not to someone it did not go to, though they are in the thread; nor from another conversation or mailbox', () => {
+    const t = thread();
+    t.mail.set('offer', { ...t.mail.get('offer')!, sent_to: ['bo@supplier.example'] });
+    expect(reads(t, ['yes'], 'offer')).toBe(false);
+    t.mail.set('offer', { ...t.mail.get('offer')!, sent_to: [ANA], thread_id: 'th-2' });
+    expect(reads(t, ['yes'], 'offer')).toBe(false);
+    // Neither in a thread: two emails without one are no conversation.
+    t.mail.set('offer', { ...t.mail.get('offer')!, thread_id: null });
+    t.mail.set('yes', { ...t.mail.get('yes')!, thread_id: null });
+    expect(reads(t, ['yes'], 'offer')).toBe(false);
+    const other = thread();
+    expect(other.service.readsEarlier([{ slug: 'home', record_id: 'yes' }], other.ref('offer'))).toBe(false);
+    expect(reads(other, ['yes'], 'gone')).toBe(false);
+    expect(reads(other, ['gone'], 'offer')).toBe(false);
+  });
+
+  it('⛔ nothing for a sender nothing proves, whatever the thread; nor an earlier email in their name that nothing proves', () => {
+    for (const sender_check of ['fail', 'unknown'] as const) {
+      const t = thread();
+      t.mail.set('yes', { ...t.mail.get('yes')!, sender_check });
+      expect(reads(t, ['yes'], 'offer'), sender_check).toBe(false);
+      const posed = thread();
+      posed.mail.set('first', { from: ANA, thread_id: 'th-1', sender_check });
+      expect(reads(posed, ['yes'], 'first'), sender_check).toBe(false);
+    }
+  });
+
+  it('⛔ an email with the owner\'s address on it that they did not send is not theirs, nor does one of theirs open any', () => {
+    const t = thread();
+    const { sent_to: _unsent, ...posed } = t.mail.get('offer')!;
+    t.mail.set('offer', { ...posed, sender_check: 'pass' });
+    expect(reads(t, ['yes'], 'offer')).toBe(false);
+    // The turn that works the owner's own email (an outreach case's) opens what its case holds, by that rule alone.
+    const own = thread();
+    own.mail.set('mine', { from: OWNER, thread_id: 'th-1', sender_check: 'pass' });
+    own.mail.set('box', { from: 'desk@owner.example', mailbox_address: 'desk@owner.example', thread_id: 'th-1', sender_check: 'pass' });
+    own.mail.set('offer', { ...own.mail.get('offer')!, sent_to: [OWNER, 'desk@owner.example', ''] });
+    own.mail.set('nobody', { from: '', thread_id: 'th-1', sender_check: 'pass' });
+    for (const works of ['mine', 'box', 'nobody']) expect(reads(own, [works], 'offer'), works).toBe(false);
   });
 });
 
@@ -6853,9 +7326,14 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
   /** Rental Book, as calls recorded: Sam is the tenant on one live contract; while `unreadable`, it cannot be read. */
   const tenantWorld = (opts: {
     readonly rating?: () => Promise<unknown>; readonly takes?: false; readonly tenancies?: false; readonly unreadable?: true;
+    /** The mailbox is read over IMAP, its server's check not pinned (ruling 28). */
+    readonly unpinned?: true;
+    /** What the draft reading answers of its reply, and the owner's notes it is read with. */
+    readonly draft?: () => Promise<unknown>; readonly knowledge?: string;
   } = {}) => {
     const looked: unknown[][] = [];
-    const book = { unreadable: opts.unreadable === true };
+    /** `currency`: the one Rental Book keeps for the whole pack, once its owner has set it. */
+    const book: { unreadable: boolean; currency?: string } = { unreadable: opts.unreadable === true };
     const tenancies: NonNullable<AiAutomationServiceDeps['tenancies']> = {
       contractOf: async (sender, today) => {
         looked.push(['contractOf', aiAutomationAddressOf(sender), today]);
@@ -6865,10 +7343,13 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
       tenancy: async (contract_id, today) => {
         looked.push(['tenancy', contract_id, today]);
         if (book.unreadable) throw new Error('Rental Book is not ready to read');
-        return contract_id === CONTRACT ? TENANCY : null;
+        return contract_id !== CONTRACT ? null : { ...TENANCY, ...(book.currency !== undefined ? { currency: book.currency } : {}) };
       },
     };
-    const t = setup({ ...(opts.tenancies === false ? {} : { tenancies }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}) });
+    const t = setup({ ...(opts.tenancies === false ? {} : { tenancies }), ...(opts.rating !== undefined ? { rating: opts.rating } : {}),
+      unpinnedMailbox: (slug) => opts.unpinned === true && slug === 'work',
+      ...(opts.draft !== undefined ? { draft: opts.draft } : {}),
+      ...(opts.knowledge !== undefined ? { knowledge: opts.knowledge } : {}) });
     if (opts.takes !== false) t.setDish('dsh_desk', { tenant_requests: SETTING });
     /** An email in the tap's thread, from Sam unless said, handed to the automation and worked. */
     const wrote = async (record_id: string, mail: { readonly from?: string; readonly sender_check?: 'pass' | 'fail' | 'unknown' } = {}) => {
@@ -6908,6 +7389,41 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
     expect(held.timer_at).toBe(w.t.now() + 2 * DAY);
   });
 
+  // 2026-12-24 — on an IMAP mailbox with its sender check not pinned, a dripping tap was "your notes do not cover what the
+  // customer asks", though the sender was a tenant in Rental Book: the notice did not say that they were not recognised.
+  it('an email nothing confirms as the tenant\'s stays any sender\'s, and its notice names the tenant whose address it is, and why', async () => {
+    const surfaced = async (opts: Parameters<typeof tenantWorld>[0], mail: Parameters<ReturnType<typeof tenantWorld>['wrote']>[1]) => {
+      const w = tenantWorld({ rating: answers({ rank: 'normal', variables: { notes_cover_it: false }, promises: [] }), ...opts });
+      const held = await w.wrote('m1', mail);
+      return { w, held, notice: w.t.notices.at(-1)! };
+    };
+    const imap = await surfaced({ unpinned: true }, { sender_check: 'unknown' });
+    expect(imap.held.life).toMatchObject({ playbook: 'support', handed_over: true });
+    expect(imap.notice).toMatchObject({ kind: 'surfaced', because: 'your notes do not cover what the customer asks',
+      unconfirmed_tenant: { name: 'Sam Lee', unpinned: true } });
+    expect((await surfaced({}, { sender_check: 'unknown' })).notice.unconfirmed_tenant).toEqual({ name: 'Sam Lee' });
+    // Nobody's address in Rental Book, an automation that takes no tenants' requests, and an email that failed its check.
+    expect((await surfaced({ unpinned: true }, { sender_check: 'unknown', from: 'ana@shop.example' })).notice).not.toHaveProperty('unconfirmed_tenant');
+    expect((await surfaced({ unpinned: true, takes: false }, { sender_check: 'unknown' })).notice).not.toHaveProperty('unconfirmed_tenant');
+    const forged = (await surfaced({ unpinned: true }, { sender_check: 'fail' })).notice;
+    expect(forged).toMatchObject({ rank: 'critical' }); expect(forged).not.toHaveProperty('unconfirmed_tenant');
+    // Rental Book that cannot be read says nothing of it either.
+    expect((await surfaced({ unpinned: true, unreadable: true }, { sender_check: 'unknown' })).notice).not.toHaveProperty('unconfirmed_tenant');
+  });
+
+  it('a Critical email from a tenant\'s address, and a no in such a case, say whose address it is too', async () => {
+    const critical = tenantWorld({ unpinned: true, rating: answers({ rank: 'critical', variables: {}, promises: [] }) });
+    await critical.wrote('m1', { sender_check: 'unknown' });
+    expect(critical.t.notices).toEqual([expect.objectContaining({ kind: 'critical', unconfirmed_tenant: { name: 'Sam Lee', unpinned: true } })]);
+    const no = tenantWorld({ unpinned: true, rating: answers({ rank: 'routine', variables: {}, promises: [] }) });
+    const held = await no.wrote('m1', { sender_check: 'unknown' });
+    expect(no.t.notices).toEqual([]);
+    const source = turnSourceOf(held, 'critical');
+    await no.t.service.logAction({ source, session_id: 'chat-th-tap', turn_id: 'turn-1', tool_name: 'work.create',
+      grid: decide(source, { ownerRank: 5 }), args_hash: 'h' });
+    expect(no.t.notices.at(-1)).toMatchObject({ kind: 'surfaced', unconfirmed_tenant: { name: 'Sam Lee', unpinned: true } });
+  });
+
   it('its turn is told the tenancy and what the repair lacks: never the tenant\'s name, their home, or money the owner does not read first', async () => {
     const w = tenantWorld({ rating: answers({ rank: 'normal', variables: TAP }) });
     await w.wrote('m1');
@@ -6918,7 +7434,10 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
       + ' date. They reported a repair, and have not said yet when someone can get in: ask them for that. The owner arranges'
       + ' every repair: promise no date, visit, contractor or cost, and give no advice on one beyond what the owner\'s notes say.'
       + ' Promise nothing of the owner beyond what is said here, and no time for it: not that they will be in touch, will let them'
-      + ' know anything, or will do anything soon.');
+      + ' know anything, or will do anything soon.'
+      + ' Write to them as a friendly person would: a few short sentences in plain words, sorry for the trouble when it is'
+      + ' a bad one, their own email not repeated back to them, and nobody called "the owner". Leave out what you may not'
+      + ' promise, without saying that you do, unless they ask for it.');
     for (const words of ['Sam Lee', 'Flat 2', 'Harbour House', '950.50', '50.50']) expect(message).not.toContain(words);
     expect(w.looked).toContainEqual(['tenancy', CONTRACT, w.today]);
   });
@@ -6942,7 +7461,7 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
     expect(w.t.caseOf('m1').timer_at ?? null).toBeNull();
     expect(w.t.turns).toHaveLength(2);
     expect(String(w.t.turns[1]!.message)).toContain(' They reported a repair, and the owner has been told of it and arranges it:'
-      + ' tell them so.');
+      + ' tell them it has been passed on and is being arranged.');
     // A third email about it tells the owner nothing new.
     await w.wrote('m3');
     expect(w.t.notices).toHaveLength(1);
@@ -7065,6 +7584,25 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
     expect(w.t.caseOf('m1').life).toMatchObject({ playbook: 'tenant_request', handed_over: true });
   });
 
+  // 2026-12-24 — a bare "950.50" is a figure the draft gives a currency by guess: its turn is told the amounts written out.
+  it('…in the currency Rental Book keeps, or the one its rent reminders are in', async () => {
+    const told = async (setting: Record<string, unknown>, currency: string) => {
+      const w = tenantWorld({ rating: answers({ rank: 'normal', variables: TAP }, { rank: 'normal', variables: {} }) });
+      w.t.setDish('dsh_desk', { tenant_requests: { ...SETTING, ...setting } });
+      w.book.currency = currency;
+      const held = await w.wrote('m1');
+      // A case the owner does not hold is told no amount, and so no currency.
+      expect(String(w.t.turns.at(-1)!.message)).not.toContain('In Rental Book, ');
+      await w.t.service.takeOver(held.case_id);
+      await w.wrote('m2');
+      return String(w.t.turns.at(-1)!.message);
+    };
+    expect(await told({}, 'GBP')).toContain(' In Rental Book, its rent is £950.50 a month, and the tenant\'s statement shows £50.50'
+      + ' owing: write any of these amounts only as it is here.');
+    expect(await told({ rent: { from: 'work', currency: 'EUR' } }, 'GBP')).toContain('its rent is €950.50 a month, and the tenant\'s'
+      + ' statement shows €50.50 owing');
+  });
+
   it('not a tenant, or no tenants\' requests taken, or an email that did not pass its check: the case is worked as placed', async () => {
     // Not a tenant: looked up, and found nowhere.
     const ana = tenantWorld();
@@ -7105,7 +7643,11 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
     // Its seventh part — and nothing more of the owner, nor a time for it, in every state.
     const RULE = ' The owner arranges every repair: promise no date, visit, contractor or cost, and give no advice on one'
       + ' beyond what the owner\'s notes say. Promise nothing of the owner beyond what is said here, and no time for it: not'
-      + ' that they will be in touch, will let them know anything, or will do anything soon.';
+      + ' that they will be in touch, will let them know anything, or will do anything soon.'
+      // 2026-12-24 — and how it is written: the rule above was read out to a tenant ("I'm not able to confirm a date…").
+      + ' Write to them as a friendly person would: a few short sentences in plain words, sorry for the trouble when it is'
+      + ' a bad one, their own email not repeated back to them, and nobody called "the owner". Leave out what you may not'
+      + ' promise, without saying that you do, unless they ask for it.';
     expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'none', missing: [...ALL] }))
       .toBe(`The sender is one of the owner's tenants, on Rental Book's contract rec_c1.${RULE}`);
     expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'asking', missing: ['repair_since', 'repair_access'],
@@ -7115,16 +7657,43 @@ describe('D-410 slice 12e, its second part — a tenant\'s email: their case tak
     expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'with_owner', missing: [], rent: '950.50', balance: '-20.00' }))
       .toBe('The sender is one of the owner\'s tenants, on Rental Book\'s contract rec_c1. In Rental Book, its rent is 950.50 a'
         + ' month, and the tenant\'s statement shows 20.00 in credit: write any of these amounts only as it is here. They reported'
-        + ` a repair, and the owner has been told of it and arranges it: tell them so.${RULE}`);
+        + ` a repair, and the owner has been told of it and arranges it: tell them it has been passed on and is being arranged.${RULE}`);
     expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'none', missing: [...ALL], balance: '0' }))
       .toContain(' In Rental Book, the tenant\'s statement shows nothing owing: ');
+    // 2026-12-24 — in its currency, written out as a rent reminder writes it.
+    expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'none', missing: [...ALL], rent: '1950', balance: '-20.00', currency: 'GBP' }))
+      .toContain(' In Rental Book, its rent is £1,950.00 a month, and the tenant\'s statement shows £20.00 in credit: ');
     // A visit booked: the line's own promise (another day, arranged by the owner) and nothing more.
     expect(aiAutomationTenantTurnLine({ contract_id: CONTRACT, repair: 'booked', missing: [], visit: { date: '2027-01-21' } }))
-      .toMatch(/ promise no other date, visit, contractor or cost, .* Promise nothing of the owner beyond what is said here, .* soon\.$/u);
+      .toMatch(/ promise no other date, visit, contractor or cost, .* Promise nothing of the owner beyond what is said here, .* soon\. Write to them as a friendly person would: /u);
+  });
+
+  // 2026-12-24 — "it has been passed on and is being arranged", which its turn is told to say, asked the owner each time as
+  // "a delivery, which your notes do not state".
+  it('its reply is read with how the repair stands as one more note, after the owner\'s own', async () => {
+    const draft = () => Promise.resolve(JSON.stringify({ promises: [{ kind: 'delivery', stated: true }], variables: {} }));
+    const readWith = async (w: ReturnType<typeof tenantWorld>, record_id: string) => {
+      const prepared = await w.t.service.prepareCall({ source: turnSourceOf(w.t.caseOf(record_id)), tool_name: 'case.reply',
+        args: { body: 'It has been passed on and is being arranged.' }, attached: [w.t.ref(record_id)] });
+      expect(prepared).toMatchObject({ reading: { read: true, promises: [{ kind: 'delivery', stated: true, unheld: [] }] } });
+      const packet = JSON.parse(String(w.t.draftCalls.at(-1)!['llm.prompt'])) as {
+        prior_tool_calls: Array<{ tool_name: string; result: { notes?: Array<{ text: string }> } }> };
+      return packet.prior_tool_calls.find((tool) => tool.tool_name === 'knowledge.read')!.result.notes!.map((note) => note.text);
+    };
+    const told = tenantWorld({ rating: answers({ rank: 'normal', variables: { ...TAP, repair_access: 'any weekday morning' } }),
+      draft, knowledge: 'Repairs are done on weekdays.' });
+    told.t.setDish('dsh_desk', { tenant_requests: SETTING, knowledge: { memory_ids: ['mem_repairs'] } });
+    await told.wrote('m1');
+    expect(await readWith(told, 'm1')).toEqual(['Repairs are done on weekdays.',
+      'The tenant\'s repair has been passed on to the owner, who is arranging it.']);
+    const asking = tenantWorld({ rating: answers({ rank: 'normal', variables: TAP }), draft });
+    await asking.wrote('m1');
+    expect(await readWith(asking, 'm1')).toEqual(['Once the tenant has said what is wrong, where, since when and when someone'
+      + ' can get in, their repair is passed on to the owner, who arranges it.']);
   });
 });
 
-describe('D-410 slice 12e, its third part — the contractor: their email offered with the repair\'s notice, and their answer read by a pass of its own (ruling 34)', () => {
+describe('D-410 slice 12e, its third part — the contractor: their email offered as the repair is told, and their answer read by a pass of its own (ruling 34)', () => {
   const SAM = 'sam.lee@mail.example';
   const JOE = 'joe@plumbing.example';
   const CONTRACT = 'rec_c1';
@@ -7143,6 +7712,10 @@ describe('D-410 slice 12e, its third part — the contractor: their email offere
     readonly rating?: () => Promise<unknown>; readonly says?: 'asked' | { readonly not_offered: string } | null;
     /** Rental Book's tenancy, as its reader reads it; absent, Sam's. */
     readonly tenancy?: (contract_id: string) => Promise<AiAutomationTenancy | null>;
+    /** The question could not be raised. */
+    readonly unasked?: boolean;
+    /** The contractor's email, changed by a later email of Sam's, was asked about again. */
+    readonly asked_again?: boolean;
   } = {}) => {
     const calls: unknown[][] = [];
     let t: ReturnType<typeof setup>;
@@ -7150,14 +7723,20 @@ describe('D-410 slice 12e, its third part — the contractor: their email offere
       offer: async (case_id) => {
         calls.push(['offer', case_id, t.notices.length]);
         const says = opts.says === undefined ? 'asked' as const : opts.says;
-        return { ...(says !== null ? { says } : {}), raise: async () => { calls.push(['raise', case_id, t.notices.length]); } };
+        return { ...(says !== null ? { says } : {}), raise: async () => {
+          calls.push(['raise', case_id, t.notices.length]);
+          return says === 'asked' && opts.unasked !== true;
+        } };
       },
       answered: async (case_id, answer) => { calls.push(['answered', case_id, answer]); },
       late: async (case_id) => { calls.push(['late', case_id]); },
       unplaced: async (input) => { calls.push(['unplaced', input]); },
       withdraw: async (case_id, because, by, sends) => { calls.push(['withdraw', case_id, because, by, sends]); },
       landed: async (ref, mail) => { calls.push(['landed', ref, mail]); },
-      changed: async (case_id) => { calls.push(['changed', case_id]); },
+      changed: async (case_id, corrected) => {
+        calls.push(['changed', case_id, corrected, t.notices.length]);
+        return opts.asked_again === true;
+      },
     };
     const tenancies: NonNullable<AiAutomationServiceDeps['tenancies']> = {
       contractOf: async (sender) => (aiAutomationAddressOf(sender) === SAM ? { contract_id: CONTRACT } : null),
@@ -7224,18 +7803,51 @@ describe('D-410 slice 12e, its third part — the contractor: their email offere
       await w.t.work();
     };
     await wrote('m2');
-    expect(w.calls.filter(([call]) => call === 'changed')).toEqual([['changed', held.case_id]]);
+    expect(w.calls.filter(([call]) => call === 'changed')).toEqual([['changed', held.case_id, true, 0]]);
     w.t.store.step(held.case_id, { kind: 'contractor_asked', at: w.t.now() });
     await wrote('m3');
     expect(w.calls.filter(([call]) => call === 'changed')).toHaveLength(1);
   });
 
-  it('the repair\'s notice says its contractor\'s email is asked, and the ask follows the notice; or why it is not offered', async () => {
+  // 2026-12-25 — a correction sent the owner a notice and, in the same second, the changed question.
+  it('a correction is told once: by the question asked again, or in a notice where nothing is asked again; a Critical one by both', async () => {
+    const corrects = async (opts: { readonly asked_again: boolean; readonly rank?: string }) => {
+      const w = contractorWorld({ asked_again: opts.asked_again, rating: answers({ rank: 'normal', variables: TAP },
+        { rank: opts.rank ?? 'normal', variables: { repair: 'the bathroom tap leaks', repair_corrects: true } }) });
+      const held = await w.reported();
+      w.t.mail.set('m2', { from: `Sam Lee <${SAM}>`, thread_id: 'th-tap', sender_check: 'pass', subject: 'Re: Kitchen tap', body: 'The bathroom one.' });
+      await w.t.hand('m2', 't_desk');
+      await w.t.work();
+      return { case_id: held.case_id, looked: w.calls.filter(([call]) => call === 'changed'), notices: w.t.notices };
+    };
+    const asked = await corrects({ asked_again: true });
+    expect(asked).toEqual({ case_id: asked.case_id, looked: [['changed', asked.case_id, true, 0]], notices: [] });
+    const not = await corrects({ asked_again: false });
+    expect(not.looked).toEqual([['changed', not.case_id, true, 0]]);
+    expect(not.notices).toEqual([expect.objectContaining({ kind: 'surfaced', because: 'the tenant corrected what they said of the repair you have' })]);
+    // §8 — a case just made Critical always has its notice, before the question.
+    const critical = await corrects({ asked_again: true, rank: 'critical' });
+    expect(critical.looked).toEqual([['changed', critical.case_id, true, 1]]);
+    expect(critical.notices).toEqual([expect.objectContaining({ kind: 'surfaced', critical_because: expect.any(String) })]);
+  });
+
+  // 2026-12-24 — a dripping tap sent the owner a notice and the question about its contractor in the same second.
+  it('a repair is told once: by the question about its contractor\'s email, or in its notice, saying why none is asked', async () => {
     const w = contractorWorld();
     const held = await w.reported();
-    expect(w.calls).toEqual([['offer', held.case_id, 0], ['raise', held.case_id, 1]]);
-    expect(w.t.notices).toEqual([expect.objectContaining({ kind: 'repair', case_id: held.case_id,
+    expect(w.calls).toEqual([['offer', held.case_id, 0], ['raise', held.case_id, 0]]);
+    expect(w.t.notices).toEqual([]);
+    // The question could not be raised: the notice tells the repair, and that Recued asks before it emails anybody.
+    const unasked = contractorWorld({ unasked: true });
+    const told = await unasked.reported();
+    expect(unasked.t.notices).toEqual([expect.objectContaining({ kind: 'repair', case_id: told.case_id,
       repair: { tenant: 'Sam Lee', unit: 'Flat 2, Harbour House', setting: SETTING, contractor_email: 'asked' } })]);
+    // A Critical case always has its notice (§8), before the question.
+    const critical = contractorWorld({ rating: answers({ rank: 'critical', variables: TAP }) });
+    const gas = await critical.reported();
+    expect(critical.calls).toEqual([['offer', gas.case_id, 0], ['raise', gas.case_id, 1]]);
+    expect(critical.t.notices).toEqual([expect.objectContaining({ kind: 'repair', rank: 'critical',
+      critical_because: expect.any(String), repair: expect.objectContaining({ contractor_email: 'asked' }) })]);
     const not = contractorWorld({ says: { not_offered: 'Rental Book could not be read' } });
     await not.reported();
     expect(not.t.notices[0]!.repair).toMatchObject({ contractor_email: { not_offered: 'Rental Book could not be read' } });
@@ -7650,13 +8262,13 @@ describe('D-410 slice 12e, its fifth part — what the owner sees: their Done on
         tenancy: async (contract_id) => (contract_id === CONTRACT ? TENANCY : null),
       },
       tenantContractors: {
-        offer: async () => ({ says: 'asked' as const, raise: async () => {} }),
+        offer: async () => ({ says: 'asked' as const, raise: async () => true }),
         answered: async () => {},
         late: async () => {},
         unplaced: async () => {},
         withdraw: async (case_id, because, by, sends) => { calls.push(['withdraw', case_id, because, by, sends]); },
         landed: async () => {},
-        changed: async () => {},
+        changed: async () => false,
       },
       rating,
     });
@@ -7677,6 +8289,44 @@ describe('D-410 slice 12e, its fifth part — what the owner sees: their Done on
     expect(t.store.caseById(held.case_id)!.life).toMatchObject({ state: 'done', closed: true });
     // Every send of it (no `sends`: the contractor's and the visit's), by nobody the owner answered: it is done.
     expect(calls).toEqual([['withdraw', held.case_id, 'you said it is done', undefined, undefined]]);
+  });
+
+  it('rejects an old visit, withdraws the current notice and keeps one unresolved repair in Needs you',async()=>{
+    const {t,held,calls} = await reported();
+    const id = held.case_id;
+    t.store.step(id,{kind:'contractor_asked',at:t.now()});
+    const visit = async (date:string) => {
+      t.store.step(id,{kind:'contractor_reply',at:t.now(),authenticated:true,read:{visit_date:date,visit_time:'09:00'}});
+      return (await t.service.caseView({case_id:id}))!.visit_revision!;
+    };
+    const first = await visit('2027-01-21');
+    const second = await visit('2027-01-22');
+    await expect(t.service.visitCancelled(id,first)).rejects.toMatchObject({code:'resource_changed'});
+    expect(calls).toHaveLength(0);
+    const recorded = await t.service.visitCancelled(id,second);
+    expect(recorded?.case.life).toMatchObject({state:'with_owner',closed:false,repair_review:'cancelled'});
+    expect(recorded?.case.life).not.toHaveProperty('visit');
+    expect(calls).toHaveLength(1);
+    expect(t.service.attention({})).toMatchObject({total:1,cases:[{case_id:id,reason:expect.stringContaining('cancelled')}]});
+    await expect(t.service.visitCancelled(id,second)).rejects.toMatchObject({code:'resource_changed'});
+    expect(calls).toHaveLength(1);
+  });
+
+  it('uses the morning after a repair visit to ask for confirmation and never as proof of completion',async()=>{
+    const {t,held,calls} = await reported();
+    const id = held.case_id;
+    t.store.step(id,{kind:'contractor_asked',at:t.now()});
+    t.store.step(id,{kind:'contractor_reply',at:t.now(),authenticated:true,read:{visit_date:'2027-01-21'}},{time_zone:'America/Los_Angeles'});
+    const at = Date.parse('2027-01-22T09:00:00-08:00');
+    expect(t.store.caseById(id)?.timer_at).toBe(at);
+    t.advance(at-t.now());
+    await t.work();
+    await t.work();
+    expect(calls).toHaveLength(1);
+    expect(t.store.caseById(id)?.life).toMatchObject({closed:false,repair_review:'completion'});
+    expect(t.service.attention({})).toMatchObject({total:1,cases:[{case_id:id,reason:expect.stringContaining('Confirm')}]});
+    await t.service.requestDone(id);
+    expect(t.service.attention({}).total).toBe(0);
   });
 
   it('a request already closed stays as it is: nothing more is withdrawn', async () => {

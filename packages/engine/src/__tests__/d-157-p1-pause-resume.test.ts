@@ -446,6 +446,8 @@ describe('D-157 P1 slice 3 — runForeach interaction', () => {
     });
     expect(result.awaiting_approval!.step_state).toHaveProperty('fan');
     expect(result.awaiting_approval!.step_state.fan).toEqual({ sent: 'a' });
+    // What the held item hands its action goes beside it.
+    expect(result.awaiting_approval!.foreach_call).toEqual({ name: 'b' });
     // The foreach `item` binding was cleaned up by the finally block
     // even on a re-throw (the finally restores `prevItem`/deletes the
     // binding regardless of how the loop exits).

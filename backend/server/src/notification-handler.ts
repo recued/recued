@@ -16,6 +16,7 @@
  *  see a clean per-channel signal in the audit log. */
 
 import { NOTIFICATION_DELIVERY_CHANNELS, RpcError } from '@recued/contracts';
+import { recordNotificationMisses } from '@recued/engine';
 import type {
   HandlerSlice,
   NotificationDeliveryChannel,
@@ -45,6 +46,9 @@ export interface NotificationPayload {
   link_url?: string;
   /** In-app only (`NotificationMention`). */
   mentions?: readonly NotificationMention[];
+  /** In-app only: the recipe that sent it (`NotificationSendArgs.source_recipe_id`, engine-owned).
+   *  The in-app channel keeps a recipe's notice for an owner who is not looking (`bootInAppChannel`). */
+  source_recipe_id?: string;
 }
 
 export interface NotificationDispatchResult {
@@ -66,6 +70,11 @@ export interface NotificationDeps {
   /** Per-channel dispatcher map. Channels not present in the map are
    *  considered unconfigured and surface as `failed[]`. */
   dispatchers: Partial<Record<NotificationChannel, NotificationChannelDispatcher>>;
+  /** 2026-12-24 — an installed recipe's name by its id, as the owner knows it in Recued: a recipe's notice is signed with
+   *  it. The id is the engine's stamp, so a recipe still cannot sign as another. Absent, or no name: the id signs. */
+  recipeNameOf?: (recipe_id: string) => string | undefined;
+  /** The address that opens this recipe outside the app, when the server has one. */
+  ownerSurfaceLink?: (recipe_id: string) => string | undefined;
 }
 
 export interface NotificationSendArgs {
@@ -108,6 +117,8 @@ export interface NotificationSendArgs {
 /** Cap on a rendered recipe id, so a pathological slug cannot dominate a
  *  push notification's preview line. Ids are kebab slugs well under this. */
 const SOURCE_RECIPE_ID_MAX = 64;
+/** The same cap for its name, which a longer one is cut to. */
+const SOURCE_RECIPE_NAME_MAX = 80;
 
 /** Append the attribution line to a delivered body.
  *
@@ -116,12 +127,43 @@ const SOURCE_RECIPE_ID_MAX = 64;
  *  (slack / telegram / email / in-app), and a new optional field would be
  *  silently DROPPED by each one until it was taught to render it — the
  *  enumerating-copier failure this repo has hit before. Folding it into the
- *  body means every channel carries it the day it ships. */
-const withAttribution = (text: string, source_recipe_id?: string): string => {
+ *  body means every channel carries it the day it ships.
+ *
+ *  2026-12-24 — by its name where the server knows it: "sent by recipe alert-camera-home-assistant" ended a message at
+ *  3 am. ⛔ "your recipe" and the quotes stay: an author names a recipe, so one called "Recued" must not read as Recued. */
+const withAttribution = (text: string, source_recipe_id?: string, recipeNameOf?: NotificationDeps['recipeNameOf']): string => {
   if (typeof source_recipe_id !== 'string') return text;
   const id = source_recipe_id.trim();
   if (id.length === 0) return text;
-  return `${text}\n\n— sent by recipe ${id.slice(0, SOURCE_RECIPE_ID_MAX)}`;
+  let known: unknown;
+  try { known = recipeNameOf?.(id); } catch { known = undefined; }
+  // One line, and nothing that closes its quotes or turns the text around: what follows them would read as Recued's.
+  const name = typeof known === 'string'
+    ? known.replace(/\p{Bidi_Control}/gu, '').replace(/["“”„‟«»]/gu, "'").replace(/\s+/gu, ' ').trim() : '';
+  if (name === '') return `${text}\n\n— sent by recipe ${id.slice(0, SOURCE_RECIPE_ID_MAX)}`;
+  return `${text}\n\n— sent by your recipe “${name.length > SOURCE_RECIPE_NAME_MAX ? `${name.slice(0, SOURCE_RECIPE_NAME_MAX - 1).trimEnd()}…` : name}”`;
+};
+
+// Recipes ship with the same local route on every server. A chat or email
+// recipient can use only an absolute link. Keep the sender's attribution
+// separate from the review recipe that the notice asks the owner to open.
+const deliveryLinks = (deps: NotificationDeps, args: NotificationSendArgs) => {
+  const link = args.link_url;
+  if (typeof link !== 'string' || !link.startsWith('#recipes/')) return { local: args.ui_link_url ?? link, remote: link };
+  let local = args.ui_link_url;
+  let remote: string | undefined;
+  try {
+    // As in the app's safeNotifyLink, one encoded recipe id (including publisher/name).
+    const route = link.slice('#recipes/'.length);
+    if (/^(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/u.test(route)) {
+      const id = decodeURIComponent(route);
+      if (!deps.recipeNameOf || deps.recipeNameOf(id) !== undefined) {
+        local ??= link;
+        remote = deps.ownerSurfaceLink?.(id);
+      }
+    }
+  } catch { /* A missing destination must not prevent delivery of the notice. */ }
+  return { local, remote };
 };
 
 const isChannel = (s: unknown): s is NotificationChannel =>
@@ -154,6 +196,7 @@ export const handleNotificationSend = async (
   const delivered: NotificationChannel[] = [];
   const failed: NotificationChannel[] = [];
 
+  const links = deliveryLinks(deps, args);
   // Run channels in parallel; per-channel failure doesn't block
   // others. The `Promise.all` shape preserves the index alignment so
   // the per-channel outcome maps back cleanly.
@@ -162,14 +205,15 @@ export const handleNotificationSend = async (
       const dispatcher = deps.dispatchers[channel];
       if (!dispatcher) return { channel, ok: false, notSetUp: true };
       try {
+        const link = channel === 'in_app' ? links.local : links.remote;
         const out = await dispatcher({
           channel,
-          text: withAttribution(args.text, args.source_recipe_id),
+          text: withAttribution(args.text, args.source_recipe_id, deps.recipeNameOf),
           ...(args.title !== undefined ? { title: args.title } : {}),
-          ...(channel === 'in_app' && args.ui_link_url !== undefined
-            ? { link_url: args.ui_link_url }
-            : args.link_url !== undefined ? { link_url: args.link_url } : {}),
+          ...(link !== undefined ? { link_url: link } : {}),
           ...(channel === 'in_app' && args.mentions?.length ? { mentions: args.mentions } : {}),
+          ...(channel === 'in_app' && typeof args.source_recipe_id === 'string' && args.source_recipe_id.trim() !== ''
+            ? { source_recipe_id: args.source_recipe_id.trim() } : {}),
         });
         return { channel, ok: out.ok, notSetUp: !out.ok && out.reason === 'NO_CONNECTION_BOUND' };
       } catch {
@@ -187,7 +231,13 @@ export const handleNotificationSend = async (
     else if (!(fanOut && result.notSetUp && reachedSomeone)) failed.push(result.channel);
   }
 
-  return { delivered_to: delivered, failed };
+  const answer = { delivered_to: delivered, failed };
+  if (fanOut && !reachedSomeone) {
+    // Keep the answer above for recipes and RPC. On the card, name only the built-in channel and the
+    // owner's configured ones, even when the bus is down.
+    recordNotificationMisses(answer, results.filter((r) => !r.notSetUp || r.channel === 'in_app').map((r) => r.channel));
+  }
+  return answer;
 };
 
 // D-177 N.12 — `notification.send` STAYS a wire method (unlike

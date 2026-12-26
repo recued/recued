@@ -76,9 +76,44 @@ type CorrectionRow = {
   anchor_visit_id: string | null;
 };
 
+/** An asset's recorded services: the newest visits, how many there are, and over all of them what they cost per
+ *  currency and how many have no cost recorded. */
+export interface AssetServices {
+  visits: YoursAssetServiceVisit[];
+  recorded: number;
+  totals: YoursAssetServiceCost[];
+  missing_count: number;
+}
+
 const PAGE_SIZE = 20;
 const readCost = (json: string | null): YoursAssetServiceCost | null => json === null ? null : JSON.parse(json) as YoursAssetServiceCost;
 const readOdometer = (json: string | null): AssetOdometer | null => json === null ? null : JSON.parse(json) as AssetOdometer;
+
+const historySelect = `SELECT v.*, c.corrected_at, c.serviced_on AS previous_date,
+    c.work_performed AS previous_work, c.cost_json AS previous_cost, c.odometer_json AS previous_odometer
+  FROM asset_service_visit v LEFT JOIN asset_service_visit_correction c
+    ON c.asset_id=v.asset_id AND c.visit_id=v.id AND c.revision=v.revision`;
+type HistoryRow = VisitRow & {
+  corrected_at: number | null; previous_date: string | null; previous_work: string | null; previous_cost: string | null;
+  previous_odometer: string | null;
+};
+const historyVisit = ({ id, serviced_on, work_performed, receipt_id, receipt_name,
+  revision, cost_json, odometer_json, corrected_at, previous_date, previous_work, previous_cost, previous_odometer }: HistoryRow): YoursAssetServiceVisit => {
+  const cost = readCost(cost_json);
+  const previousCost = readCost(previous_cost);
+  const odometer = readOdometer(odometer_json);
+  const previousOdometer = readOdometer(previous_odometer);
+  return {
+    id, serviced_on, work_performed, revision,
+    ...(receipt_id && receipt_name ? { receipt: { file_id: receipt_id, filename: receipt_name } } : {}),
+    ...(cost ? { cost } : {}),
+    ...(odometer ? { odometer } : {}),
+    ...(corrected_at !== null && previous_date !== null && previous_work !== null ? { last_correction: {
+      corrected_at, serviced_on: previous_date, work_performed: previous_work, ...(previousCost ? { cost: previousCost } : {}),
+      ...(previousOdometer ? { odometer: previousOdometer } : {}),
+    } } : {}),
+  };
+};
 
 export const createAssetServiceVisitStore = (db: Database.Database) => ({
   appointment(assetId: string, ruleId: string, cycle: string): { revision: string; event: YoursServiceAppointmentRef | null } | undefined {
@@ -106,34 +141,23 @@ export const createAssetServiceVisitStore = (db: Database.Database) => ({
     .get(assetId, visitId) as Pick<VisitRow, 'id' | 'serviced_on'> | undefined,
   correction: (assetId: string, requestId: string) => db.prepare('SELECT * FROM asset_service_visit_correction WHERE asset_id=? AND request_id=?')
     .get(assetId, requestId) as CorrectionRow | undefined,
-  page(assetId: string, offset: number): { visits: YoursAssetServiceVisit[]; next_offset?: number } {
-    const rows = db.prepare(`SELECT v.*, c.corrected_at, c.serviced_on AS previous_date,
-        c.work_performed AS previous_work, c.cost_json AS previous_cost, c.odometer_json AS previous_odometer
-      FROM asset_service_visit v LEFT JOIN asset_service_visit_correction c
-        ON c.asset_id=v.asset_id AND c.visit_id=v.id AND c.revision=v.revision
+  page(assetId: string, offset: number, visitId?: string) {
+    const rows = db.prepare(`${historySelect}
       WHERE v.asset_id=? ORDER BY v.serviced_on DESC, v.recorded_at DESC, v.id DESC LIMIT ? OFFSET ?`)
-      .all(assetId, PAGE_SIZE + 1, offset) as Array<VisitRow & {
-        corrected_at: number | null; previous_date: string | null; previous_work: string | null; previous_cost: string | null;
-        previous_odometer: string | null;
-      }>;
-    const visits = rows.slice(0, PAGE_SIZE).map(({ id, serviced_on, work_performed, receipt_id, receipt_name,
-      revision, cost_json, odometer_json, corrected_at, previous_date, previous_work, previous_cost, previous_odometer }) => {
-      const cost = readCost(cost_json);
-      const previousCost = readCost(previous_cost);
-      const odometer = readOdometer(odometer_json);
-      const previousOdometer = readOdometer(previous_odometer);
-      return {
-        id, serviced_on, work_performed, revision,
-        ...(receipt_id && receipt_name ? { receipt: { file_id: receipt_id, filename: receipt_name } } : {}),
-        ...(cost ? { cost } : {}),
-        ...(odometer ? { odometer } : {}),
-        ...(corrected_at !== null && previous_date !== null && previous_work !== null ? { last_correction: {
-          corrected_at, serviced_on: previous_date, work_performed: previous_work, ...(previousCost ? { cost: previousCost } : {}),
-          ...(previousOdometer ? { odometer: previousOdometer } : {}),
-        } } : {}),
-      };
-    });
-    return { visits, ...(rows.length > PAGE_SIZE ? { next_offset: offset + PAGE_SIZE } : {}) };
+      .all(assetId, PAGE_SIZE + 1, offset) as HistoryRow[];
+    const visits = rows.slice(0, PAGE_SIZE).map(historyVisit);
+    // Never infer the result of a save from the first page or from similar work on the same date.
+    const requested = visitId === undefined ? undefined : rows.find(row => row.id === visitId)
+      ?? db.prepare(`${historySelect} WHERE v.asset_id=? AND v.id=?`).get(assetId, visitId) as HistoryRow | undefined;
+    return { visits, ...(rows.length > PAGE_SIZE ? { next_offset: offset + PAGE_SIZE } : {}),
+      ...(visitId !== undefined ? { requested_visit: requested ? historyVisit(requested) : null } : {}) };
+  },
+  /** Its newest visits, and how many are recorded. */
+  latest(assetId: string, limit: number): { visits: YoursAssetServiceVisit[]; recorded: number } {
+    const rows = db.prepare(`${historySelect}
+      WHERE v.asset_id=? ORDER BY v.serviced_on DESC, v.recorded_at DESC, v.id DESC LIMIT ?`).all(assetId, limit) as HistoryRow[];
+    const { n } = db.prepare('SELECT COUNT(*) AS n FROM asset_service_visit WHERE asset_id=?').get(assetId) as { n: number };
+    return { visits: rows.map(historyVisit), recorded: n };
   },
   costSummary(assetId: string) {
     const sums = new Map<string, bigint>();

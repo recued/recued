@@ -25,12 +25,14 @@ import type {
 } from '@recued/contracts';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 
+import { fileEventEmitter } from '../../arrival-file-key.js';
 import type { BlobStore } from '../../storage/blob-store.js';
 import {
   createCollectionTable,
   type CollectionTable,
 } from '../table.js';
 import { changedHotFields, createCollectionEmitter } from '../events.js';
+import { createRecentErrors } from '../recent-errors.js';
 import {
   createCollectionRetention,
   type CollectionRetention,
@@ -165,6 +167,10 @@ export interface InboundFileIngestInput {
    *  mailbox's first scan): its event starts no trigger, as the drain's own
    *  events start none. */
   in_drain?: boolean;
+  /** D-417 — an email's attachment: whether the owner sent that email
+   *  (`mailSentByOwner`). Its event says so, for a trigger meant only for the
+   *  files that came to them; its row does not, as the email's own row does. */
+  sent?: boolean;
 }
 
 /** Bytes must already be in CAS. Synchronous publication can join a receipt transaction. */
@@ -397,13 +403,13 @@ export const createInboundFileCollection = (
     WHERE json_extract(hot_fields,'$.archived') IS NULL`);
   attachmentLifecycle.register(slug, table.tableName);
 
-  const emitter = createCollectionEmitter({
+  const emitter = fileEventEmitter(createCollectionEmitter({
     bus,
     platform: 'file',
     slug,
     entityType: 'file',
     now: () => nowOf(),
-  });
+  }));
 
   const retention: CollectionRetention = createCollectionRetention({
     table,
@@ -415,7 +421,7 @@ export const createInboundFileCollection = (
   });
 
   let lastIndexedAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let state: CollectionState = 'connected';
 
   const refForRecord = (record: CollectionRecord): FileStorageRef | null => {
@@ -440,7 +446,7 @@ export const createInboundFileCollection = (
     if (!record) return null;
     const storage_ref = refForRecord(record);
     if (!storage_ref) {
-      errorCount24h++;
+      errors.add();
       throw new Error(`data.file.${slug}: record '${record.record_id}' has no storage_ref`);
     }
     const hot = record.hot_fields as unknown as DataFileHotFields;
@@ -622,11 +628,13 @@ export const createInboundFileCollection = (
       // trigger can wake on one kind of file (`record.mime_type`) without a
       // run for every other: an invite recipe started on every attachment of
       // every email is a run per PDF that does nothing.
+      const announced = { in_drain: input.in_drain === true,
+        record: { ...record.hot_fields, ...(input.sent !== undefined ? { sent: input.sent } : {}) } };
       if (publication.previous) {
         // Only a change is an update, named by what changed.
         const changed = changedHotFields(publication.previous.hot_fields, table.get(record_id)?.hot_fields ?? {});
-        if (changed.length > 0) emitter.updated(record_id, publication.previous.hot_fields, changed, { in_drain: input.in_drain === true, record: record.hot_fields });
-      } else emitter.created(record_id, { in_drain: input.in_drain === true, record: record.hot_fields });
+        if (changed.length > 0) emitter.updated(record_id, publication.previous.hot_fields, changed, announced);
+      } else emitter.created(record_id, announced);
       lastIndexedAt = stamp;
     }
     return result;
@@ -731,7 +739,8 @@ export const createInboundFileCollection = (
     slug,
     last_indexed_at: lastIndexedAt,
     pending_queue_size: 0,
-    error_count_24h: errorCount24h,
+    // Not when the last one was: the next file that comes in does not bring back one that failed.
+    error_count_24h: errors.health().error_count_24h,
     state,
   });
 

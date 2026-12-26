@@ -5,6 +5,8 @@ import type { CustomerRefundCorrectionPrepareInput,CustomerRefundCorrectionRecor
 import type { RecordsStore } from './records/store.js';
 import type { QuoteSignoffService } from './quote-signoff-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierRefundCorrectionQuestion } from './earlier-money-questions.js';
+import { refundCorrectionQuestion } from './money-questions.js';
 import { invalid,stale,uuid,text,money,day } from './customer-refund-input.js';
 import { refundUnits as units,refundDecimal as decimal,refundEntryFields } from './customer-refund-ledger.js';
 import { customerRefundRecordIdentity,matchesCustomerRefundIdentity,issuedCustomerRefund,type IssuedCustomerRefund } from './customer-refund-identity.js';
@@ -12,29 +14,16 @@ import { customerRefundRecordIdentity,matchesCustomerRefundIdentity,issuedCustom
 interface Plan {
   request: CustomerRefundCorrectionPrepareInput;correction: CustomerRefundCorrectionRecord;
   snapshot_hash: string;write_hash: string;source_plan_hash: string;original_record_hash: string;payment_identity: string;
+  /** What the owner was asked, word for word. Missing in one prepared before 2026-12-25. */
+  question?: string;
 }
+const asked=(plan: Plan): string=>plan.question??earlierRefundCorrectionQuestion(plan.correction);
 interface Row {
   correction_id: string;request_key: string;signoff_id: string;refund_id: string;credit_id: string;payment_id: string;replacement_id: string | null;
   payment_identity: string;original_record_hash: string;plan_hash: string;plan_ciphertext: string;created_at: number;
   applied_at: number | null;run_id: string | null;actor: string | null;reversal_record_hash: string | null;replacement_record_hash: string | null;
 }
 const hash=(value: unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const summary=(c: CustomerRefundCorrectionRecord)=>[
-  `Reverse refund record ${c.before.refund_ref} on invoice ${c.invoice_ref}.`,
-  `Original recorded refund: ${c.before.amount} ${c.currency} · ${c.before.returned_on}. Reason: ${c.before.reason}`,
-  ...(c.before.method ? [`Original method: ${c.before.method}`] : []),...(c.before.reference ? [`Original reference: ${c.before.reference}`] : []),
-  `Correction date: ${c.reversed_on}. Reason: ${c.reason}`,
-  ...(c.replacement ? [`Replacement refund ${c.replacement.refund_ref}: ${c.replacement.amount} ${c.currency} · ${c.replacement.returned_on}. Reason: ${c.replacement.reason}`,
-    ...(c.replacement.method ? [`Replacement method: ${c.replacement.method}`] : []),...(c.replacement.reference ? [`Replacement reference: ${c.replacement.reference}`] : [])] : ['No replacement refund record.']),
-  `Paid invoice credit ${c.credit.credit_ref} stays ${c.credit.amount} ${c.currency}.`,
-  `Original invoice total stays ${c.invoice_total} ${c.currency}. Original recorded payments stay ${c.amount_paid} ${c.currency}.`,
-  `Unpaid credits stay ${c.amount_credited} ${c.currency}. Customer still owes: ${c.outstanding} ${c.currency}.`,
-  `Recorded refunds: ${c.before_balance.amount_refunded} → ${c.after_balance.amount_refunded} ${c.currency}.`,
-  `Refund still owed: ${c.before_balance.refund_due} → ${c.after_balance.refund_due} ${c.currency}.`,
-  `Recorded net received: ${c.before_balance.net_received} → ${c.after_balance.net_received} ${c.currency}.`,
-  'Keep the original refund, payment, invoice, credits and agreed work. Save a linked correction after fresh owner review.',
-  'This corrects local records. It does not send or recover money, or contact a payment provider.',
-].join('\n');
 
 export const createCustomerRefundCorrections=(deps: {
   db: Database.Database;records: RecordsStore;signoffs: QuoteSignoffService;codec: PreapprovalCodec;now: ()=>number;
@@ -83,7 +72,7 @@ export const createCustomerRefundCorrections=(deps: {
   };
   const entry=(row: Row,plan: Plan): CustomerRefundCorrectionRecord=>({ ...plan.correction,applied_at: row.applied_at,
     ...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) });
-  const preview=(row: Row,plan: Plan): CustomerRefundCorrectionPreview=>({ correction: entry(row,plan),review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: summary(plan.correction) } });
+  const preview=(row: Row,plan: Plan): CustomerRefundCorrectionPreview=>({ correction: entry(row,plan),review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: asked(plan) } });
   return {
     async prepare(input: CustomerRefundCorrectionPrepareInput,prepared_by: string): Promise<CustomerRefundCorrectionPreview> {
       deps.codec.assertUnlocked();uuid(input.request_key);uuid(input.signoff_id);uuid(input.refund_id);
@@ -124,7 +113,7 @@ export const createCustomerRefundCorrections=(deps: {
           action: request.action,reason: request.reason,reversed_on: request.reversed_on,before: refundEntryFields(original),replacement,credit,payment,
           invoice_total: h.total,amount_paid: h.invoice.amount_paid,amount_credited: h.invoice.amount_credited??'0.0000',outstanding: h.invoice.outstanding,
           before_balance,after_balance,prepared_at: deps.now(),prepared_by,applied_at: null };
-        const plan: Plan={ request,correction,snapshot_hash: h.snapshot_hash!,write_hash: base.write_hash,source_plan_hash: issued.plan_hash,
+        const plan: Plan={ request,correction,question: refundCorrectionQuestion(correction),snapshot_hash: h.snapshot_hash!,write_hash: base.write_hash,source_plan_hash: issued.plan_hash,
           original_record_hash: identity('refund',original.refund_id),payment_identity: identity('payment',payment.payment_id) };
         const ciphertext=deps.codec.sealSync(plan);requireCurrent(plan);const digest=hash(plan);
         deps.db.prepare('INSERT INTO customer_refund_corrections (correction_id,request_key,signoff_id,refund_id,credit_id,payment_id,replacement_id,payment_identity,original_record_hash,plan_hash,plan_ciphertext,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING')
@@ -135,7 +124,7 @@ export const createCustomerRefundCorrections=(deps: {
     },
     async apply(input: CustomerRefundCorrectionApplyInput,meta?: StepMeta): Promise<CustomerRefundCorrectionApplyResult> {
       const row=rowFor(uuid(input.correction_id));if (!row) return stale();const plan=await open(row);
-      if (input.expected_plan_hash!==row.plan_hash || input.summary!==summary(plan.correction)) return stale();
+      if (input.expected_plan_hash!==row.plan_hash || input.summary!==asked(plan)) return stale();
       return deps.db.transaction(()=>{
         deps.codec.assertUnlocked();const fresh=freshRow(row);const result=(already_applied: boolean): CustomerRefundCorrectionApplyResult=>({ correction_id: row.correction_id,signoff_id: row.signoff_id,refund_id: row.refund_id,...(row.replacement_id ? { replacement_refund_id: row.replacement_id } : {}),already_applied });
         if (fresh.applied_at!==null) return result(true);const base=requireCurrent(plan);const c=plan.correction;const at=deps.now();const recorded_at=new Date(at).toISOString();

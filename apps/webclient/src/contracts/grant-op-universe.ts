@@ -14,7 +14,9 @@
  *     gate runs, so the UI can never report a state the gate won't enforce. */
 
 import {
+  madePackTool,
   opGrantEntry,
+  OWNER_CONTRACT_ID,
   ownerOnlyAdjustedAuthorDefault,
   type CatalogIngredientView,
   type CliReachabilityListResponse,
@@ -22,6 +24,8 @@ import {
   type GrantEntryKind,
   type RiskTier,
 } from '@recued/contracts';
+
+import { actionName } from '../settings/install-names.js';
 
 /** One grant-able entry. `authorDefault` is the per-entry BASE; the effective
  *  default for a contract is `ownerOnlyAdjustedAuthorDefault` ∘ this, so every
@@ -31,6 +35,8 @@ export interface GrantUniverseEntry {
   kind: GrantEntryKind;
   /** Display label (operation_id / collection / topic). */
   label: string;
+  /** A pack's action in words, shown over its `label`, which is the code a workflow names it by. */
+  words?: string;
   /** Ingredient, domain, or recipe publisher group label. */
   group: string;
   /** Catalog ops only — the catalog `ingredient_id` (= the pack composition's
@@ -52,6 +58,9 @@ export interface GrantUniverseEntry {
    *  them. Absent for a pack op, a recipe and a topic. */
   title?: string;
   authorDefault: boolean;
+  /** 2026-12-24 — an action of a pack on its own records that the Access level chosen at the install leaves off for the
+   *  owner (`off_at_install`): off under Self (you) until this switch turns it on, as the server decides it. */
+  offAtInstall?: true;
   /** Ops only — the container reads granting this op TRANSITIVELY admits
    *  (`work_entity_sources[].source_dependencies[]`, D-192 Slice 7): granting a
    *  write op like `issue.create` also lets the gateway read `team.search`
@@ -112,7 +121,9 @@ export const catalogOpUniverseEntries = (
       entries.push({
         entry_key,
         kind: 'op',
-        label: op.operation_id,
+        // D-418 — an MCP server's tool by its own name: the rest of its id is a code, and the group names the server.
+        label: madePackTool(op.operation_id) ?? op.operation_id,
+        ...(madePackTool(op.operation_id) === undefined ? { words: actionName(op.operation_key) } : {}),
         group: ing.name,
         ingredientId: ing.ingredient_id,
         ...(ing.pack_slug !== undefined ? { packSlug: ing.pack_slug } : {}),
@@ -121,6 +132,7 @@ export const catalogOpUniverseEntries = (
           ? { description: op.description }
           : {}),
         authorDefault: op.risk_tier === 'read',
+        ...(op.off_at_install === true ? { offAtInstall: true as const } : {}),
         ...(op.also_reads !== undefined && op.also_reads.length > 0
           ? { also_reads: op.also_reads }
           : {}),
@@ -133,12 +145,38 @@ export const catalogOpUniverseEntries = (
   return entries;
 };
 
+/** A pack's action on its own records that the Access level chosen at the install leaves out, on any contract but the
+ *  owner's. The server refuses it there whatever that contract's own row says (`recordsOperationAnswer`, D-310 §6.5):
+ *  its switch reads off and cannot be turned. Only the owner's own switch turns such an action on, and only for them. */
+export const outsidePackAccess = (entry: GrantUniverseEntry, contractId: string): boolean =>
+  entry.offAtInstall === true && contractId !== OWNER_CONTRACT_ID;
+
+/** What a list of switches says about the ones {@link outsidePackAccess} holds off: once over them, and on each. */
+export const OUTSIDE_PACK_ACCESS_NOTE =
+  'Greyed out: the access you picked for this pack leaves these out, and only you can go past it. '
+  + 'To give them to others too, pick more when you update the pack or install it again.';
+export const OUTSIDE_PACK_ACCESS_TAG = 'stays off';
+
 /** THE cell resolver (matches the gate — do not fork):
+ *  - A pack's action its Access level leaves out, for anyone but the owner: off.
  *  - CLI op: the `cli_reachability` allowlist is the authority (fail-closed:
  *    absent ⇒ off). It has no author-default ON — the owner enables per-tool.
+ *  - A pack's action on its own records, for the owner: their row, else the
+ *    Access level chosen at the install.
  *  - Anything else: the contract's explicit row, else the per-(entry ×
  *    contract) owner-only-adjusted author default. */
 export const effectiveGrantState = (
+  entry: GrantUniverseEntry,
+  contractId: string,
+  grants: ReadonlyMap<string, boolean>,
+  cliRows: ReadonlyMap<string, boolean>,
+): 'on' | 'off' => {
+  if (outsidePackAccess(entry, contractId)) return 'off';
+  return ownSwitchState(entry, contractId, grants, cliRows);
+};
+
+/** What a contract's own switch says, whatever the pack's Access level makes of it. */
+export const ownSwitchState = (
   entry: GrantUniverseEntry,
   contractId: string,
   grants: ReadonlyMap<string, boolean>,
@@ -150,6 +188,7 @@ export const effectiveGrantState = (
       : 'off';
   }
   const explicit = grants.get(entry.entry_key);
+  if (explicit === undefined && entry.offAtInstall === true && contractId === OWNER_CONTRACT_ID) return 'off';
   const value =
     explicit
     ?? ownerOnlyAdjustedAuthorDefault(entry.entry_key, contractId, entry.authorDefault);

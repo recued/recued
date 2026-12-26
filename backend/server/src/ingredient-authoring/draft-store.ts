@@ -52,12 +52,15 @@ export interface DraftStore {
    *  body exceeds `INGREDIENT_DRAFT_MAX_BYTES` (`too_large`) or a NEW draft
    *  would exceed `INGREDIENT_DRAFT_MAX_COUNT` (`limit_reached`). */
   save(input: DraftSaveInput): IngredientDraft | { error: DraftSaveError };
+  /** A null revision means create only. Compare and write under one writer lock. */
+  commit(input: DraftSaveInput & { draft_id: string }, revision: string | null):
+    IngredientDraft | { error: DraftSaveError | 'conflict' };
   /** Fetch one draft (full body) by id. null when absent. */
   get(draft_id: string): IngredientDraft | null;
   /** Every draft as a body-free summary, newest-updated first. */
   list(): IngredientDraftSummary[];
   /** Drop a draft by id. Returns true iff a row was removed. */
-  delete(draft_id: string): boolean;
+  delete(draft_id: string, expectedRevision?: string): boolean;
   /** D-333 — the draft of changes to an installed pack: the one already open, or a new one
    *  from `body`. One per pack. */
   openForPack(
@@ -100,11 +103,18 @@ export const ensureDraftStoreSchema = (db: Database.Database): void => {
   if (!columns.some((column) => column.name === 'pack_json')) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN pack_json TEXT`);
   }
+  // A caller can reuse the same draft id after removal, even within the
+  // same millisecond. Neither a counter reset to 1 nor updated_at suffices.
+  if (!columns.some(column => column.name === 'revision')) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN revision TEXT`);
+  }
+  db.exec(`UPDATE ${TABLE} SET revision = lower(hex(randomblob(16))) WHERE revision IS NULL`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ingredient_draft_base_pack
     ON ${TABLE} (base_pack_slug) WHERE base_pack_slug IS NOT NULL`);
 };
 
 interface DraftRow {
+  revision: string;
   draft_id: string;
   title: string | null;
   body_json: string;
@@ -152,6 +162,7 @@ const summaryOf = (row: DraftRow): IngredientDraftSummary => {
     : 0;
   return {
     draft_id: row.draft_id,
+    revision: row.revision,
     ...(row.title !== null ? { title: row.title } : {}),
     slug,
     surface,
@@ -169,6 +180,7 @@ const packOf = (row: DraftRow): { pack?: Record<string, unknown> } => {
 
 const rowToDraft = (row: DraftRow): IngredientDraft => ({
   draft_id: row.draft_id,
+  revision: row.revision,
   ...(row.title !== null ? { title: row.title } : {}),
   body: parseBody(row.body_json),
   created_at: row.created_at,
@@ -186,31 +198,41 @@ export const createDraftStore = (
   const newId = options.newId ?? ((): string => crypto.randomUUID());
 
   const getStmt = db.prepare(
-    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, pack_json FROM ${TABLE} WHERE draft_id = ?`,
+    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, pack_json, revision FROM ${TABLE} WHERE draft_id = ?`,
   );
   const listStmt = db.prepare(
-    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, pack_json FROM ${TABLE}
+    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, revision FROM ${TABLE}
        ORDER BY updated_at DESC, draft_id ASC`,
   );
   const byPackStmt = db.prepare(
-    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, pack_json FROM ${TABLE} WHERE base_pack_slug = ?`,
+    `SELECT draft_id, title, body_json, created_at, updated_at, base_pack_slug, pack_json, revision FROM ${TABLE} WHERE base_pack_slug = ?`,
   );
   const setIdentityStmt = db.prepare(`UPDATE ${TABLE} SET pack_json = ? WHERE draft_id = ?`);
   const setPackStmt = db.prepare(`UPDATE ${TABLE} SET base_pack_slug = ? WHERE draft_id = ?`);
   const countStmt = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE}`);
   const insertStmt = db.prepare(
-    `INSERT INTO ${TABLE} (draft_id, title, body_json, created_at, updated_at)
-       VALUES (@draft_id, @title, @body_json, @created_at, @updated_at)`,
+    `INSERT INTO ${TABLE} (draft_id, title, body_json, created_at, updated_at, revision)
+       VALUES (@draft_id, @title, @body_json, @created_at, @updated_at, lower(hex(randomblob(16))))`,
   );
   const updateStmt = db.prepare(
     `UPDATE ${TABLE}
-       SET title = @title, body_json = @body_json, updated_at = @updated_at
+       SET title = @title, body_json = @body_json, updated_at = @updated_at, revision = lower(hex(randomblob(16)))
        WHERE draft_id = @draft_id`,
   );
+  const discardStmt = db.prepare(`DELETE FROM ${TABLE} WHERE draft_id = ? AND revision = ?`);
   const deleteStmt = db.prepare(`DELETE FROM ${TABLE} WHERE draft_id = ?`);
   const countOf = (): number => (countStmt.get() as { n: number }).n;
 
   const store: DraftStore = {
+    commit(input, revision) {
+      return db.transaction(() => {
+        const row = getStmt.get(input.draft_id) as DraftRow | undefined;
+        if (revision === null ? row !== undefined : row?.revision !== revision) {
+          return { error: 'conflict' as const };
+        }
+        return store.save(input);
+      }).immediate();
+    },
     save(input) {
       const bodyJson = JSON.stringify(input.body ?? null);
       // Byte-accurate cap (multi-byte chars count as their UTF-8 length, not
@@ -233,13 +255,7 @@ export const createDraftStore = (
           updated_at: ts,
         });
         if (packJson !== undefined) setIdentityStmt.run(packJson, existing.draft_id);
-        return rowToDraft({
-          ...existing,
-          title,
-          body_json: bodyJson,
-          updated_at: ts,
-          ...(packJson !== undefined ? { pack_json: packJson } : {}),
-        });
+        return store.get(existing.draft_id)!;
       }
 
       // NEW draft — enforce the per-pair count cap (an overwrite above never
@@ -258,24 +274,19 @@ export const createDraftStore = (
         updated_at: ts,
       });
       if (packJson !== undefined) setIdentityStmt.run(packJson, draftId);
-      return rowToDraft({
-        draft_id: draftId,
-        title,
-        body_json: bodyJson,
-        created_at: ts,
-        updated_at: ts,
-        ...(packJson !== undefined ? { pack_json: packJson } : {}),
-      });
+      return store.get(draftId)!;
     },
     get(draft_id) {
       const row = getStmt.get(draft_id) as DraftRow | undefined;
       return row ? rowToDraft(row) : null;
     },
     list() {
-      return (listStmt.all() as DraftRow[]).map(summaryOf);
+      return (listStmt.all() as Array<DraftRow>).map(summaryOf);
     },
-    delete(draft_id) {
-      return deleteStmt.run(draft_id).changes > 0;
+    delete(draft_id, expectedRevision) {
+      return expectedRevision === undefined
+        ? deleteStmt.run(draft_id).changes > 0
+        : discardStmt.run(draft_id, expectedRevision).changes > 0;
     },
     count() {
       return countOf();

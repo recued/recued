@@ -20,6 +20,7 @@
  *  Spec: D-132 §A.7 + §A.11 +
  *  internal design notes §R25 (LOCKED). */
 
+import { jobName } from './job-name.js';
 import {
   ALL_ENRICHMENT_POOL_POLICIES,
   POOL_POLICY_DEFAULT,
@@ -423,7 +424,14 @@ export const renderHousekeepingDetailDrawer = (
   const errorBlock = props.writeError ? inlineError(props.writeError) : '';
 
   return `
-    <div class="housekeeping-drawer" data-topic="${e(topic)}" role="region" aria-label="Detail drawer for ${e(topic)}">
+    <div class="housekeeping-drawer" data-topic="${e(topic)}" role="region" aria-label="Detail drawer for ${e(jobName(topic))}">
+      ${props.driftSignal ? `
+        <section class="housekeeping-drawer-section housekeeping-drawer-drift-section">
+          <h4>Drift</h4>
+          ${renderDriftSignalSection(props.driftSignal)}
+        </section>
+      ` : ''}
+
       <section class="housekeeping-drawer-section housekeeping-drawer-description">
         <h4>About</h4>
         <p>${e(props.task.meta.description)}</p>
@@ -450,13 +458,6 @@ export const renderHousekeepingDetailDrawer = (
         <section class="housekeeping-drawer-section housekeeping-drawer-confidence-section">
           <h4>Confidence</h4>
           ${renderConfidenceSparkline(props.recentRuns)}
-        </section>
-      ` : ''}
-
-      ${props.driftSignal ? `
-        <section class="housekeeping-drawer-section housekeeping-drawer-drift-section">
-          <h4>Drift</h4>
-          ${renderDriftSignalSection(props.driftSignal)}
         </section>
       ` : ''}
 

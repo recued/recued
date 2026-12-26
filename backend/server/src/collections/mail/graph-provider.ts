@@ -129,12 +129,16 @@ import {
   type OAuthProviderConfigSource,
 } from './oauth.js';
 import { oauthAuthorizationHeaders } from './oauth.js';
+import { beforeTheSend, unansweredSend } from './unanswered-send.js';
 import {
   startDrainingInterval,
   type ProviderPollScheduler,
   type ProviderPollStop,
 } from '../draining-interval.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
+import { withoutWithheld } from './withheld-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Graph-specific config + constants
@@ -147,6 +151,8 @@ export interface GraphProviderConfig {
   /** Folder IDs to sync. Empty = `["inbox"]` (the well-known ID).
    *  Each folder tracks its own delta link. */
   folder_filter?: string[];
+  /** Also read Sent Items, beside the folders named (or the inbox alone). */
+  sent_mail?: boolean;
   /** D-127 P1.4 — OAuth scopes the user actually granted at consent.
    *  Drives `sendCapable`: outbound is enabled only when this list
    *  contains the Graph send scope, regardless of what was requested.
@@ -406,17 +412,12 @@ const addressList = (recipients: GraphRecipient[] | undefined): string[] => {
   return out;
 };
 
-/** A tag ends before the next `<`: `[^>]` retried from every `<` of a broken
- *  email to its end: 500 KB of them took nine seconds. */
-const stripHtml = (html: string): string =>
-  html.replace(/<[^<>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-
 const extractBodyText = (body: GraphMessagePayload['body']): { text: string; html?: string } => {
   if (!body || !body.content) return { text: '' };
   if (body.contentType === 'html') {
-    return { text: stripHtml(body.content), html: body.content };
+    return { text: emailShownText({ html: body.content }), html: body.content };
   }
-  return { text: body.content };
+  return { text: emailShownText({ text: body.content }) };
 };
 
 /** Microsoft Graph returns an opaque `parentFolderId` on messages, but the
@@ -701,21 +702,23 @@ export const createGraphProvider = (
   let lifecycle = new AbortController();
   let pollStop: ProviderPollStop | null = null;
   let lastSuccessfulSyncAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
   let accessToken = '';
 
   const slug = (): string => opts.config().account_slug;
+  const isSentItems = (folder: string): boolean => folder.trim().toLowerCase() === 'sentitems';
   const folders = (): string[] => {
-    const f = opts.config().folder_filter ?? [];
-    return f.length === 0 ? ['inbox'] : f;
+    const { folder_filter: named = [], sent_mail } = opts.config();
+    const read = named.length === 0 ? ['inbox'] : named;
+    return sent_mail === true && !read.some(isSentItems) ? [...read, 'sentitems'] : read;
   };
 
   const deltaLinkKey = (folder: string): string =>
     `${keyPrefix('graph', slug())}.delta_link.headers_v1.${folder}`;
 
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
   };
 
@@ -1544,7 +1547,8 @@ export const createGraphProvider = (
   //   429        → MAIL_SEND_NETWORK_FAILED (throttled: nothing sent)
   //   4xx other → MAIL_SEND_RECIPIENT_INVALID
   //   5xx        → MAIL_SEND_NETWORK_FAILED
-  const throwSendError = (status: number, text: string): never => {
+  const throwSendError = (status: number, answer: string, withhold?: string): never => {
+    const text = withoutWithheld(answer, withhold);
     const detail = {
       kind: 'graph' as const,
       slug: opts.slug,
@@ -1568,8 +1572,8 @@ export const createGraphProvider = (
     // message, not a recipient: sent again, it is refused again.
     // Over the mailbox's own limit on a whole message is Exchange's
     // `ErrorMessageSizeExceeded` (an Exchange response code; not yet seen live).
-    if (status === 413 || (status === 400 && graphErrorCode(text) === 'InvalidInternetMessageHeader')
-      || (status >= 400 && status < 500 && graphErrorCode(text) === 'ErrorMessageSizeExceeded')) {
+    if (status === 413 || (status === 400 && graphErrorCode(answer) === 'InvalidInternetMessageHeader')
+      || (status >= 400 && status < 500 && graphErrorCode(answer) === 'ErrorMessageSizeExceeded')) {
       throw new IngredientError(
         'MAIL_SEND_MESSAGE_REFUSED',
         `Graph refused the message (${status}): ${text.slice(0, 200)}`,
@@ -1610,10 +1614,14 @@ export const createGraphProvider = (
     url: string,
     body?: string,
     beforePost?: () => void,
+    /** The request that sends the email: what it ends as when no answer comes. */
+    sends = false,
   ): ReturnType<HttpFetcher> => {
+    const signIn = (force: boolean) => (sends
+      ? ensureToken(force).catch((error: unknown) => { throw beforeTheSend(error); }) : ensureToken(force));
     const post = async (token: string | undefined) => {
       beforePost?.();
-      return fetcher(url, {
+      const answer = fetcher(url, {
         method: 'POST',
         headers: {
           ...oauthAuthorizationHeaders(token),
@@ -1621,10 +1629,11 @@ export const createGraphProvider = (
         },
         ...(body !== undefined ? { body } : {}),
       });
+      return sends ? answer.catch((error: unknown) => { throw unansweredSend(error, { kind: 'graph', slug: opts.slug }); }) : answer;
     };
-    let res = await post(await ensureToken(false));
+    let res = await post(await signIn(false));
     if (res.status === 401 && !opts.managedFetcher) {
-      res = await post(await ensureToken(true));
+      res = await post(await signIn(true));
     }
     return res;
   };
@@ -1870,7 +1879,8 @@ export const createGraphProvider = (
     let draft: GraphCreatedDraft & { id: string };
     try {
       draft = await createGraphDraft(msg, {
-        refused: throwSendError, failed: 'MAIL_SEND_NETWORK_FAILED', fileRefused: 'MAIL_SEND_MESSAGE_REFUSED',
+        refused: (status, text) => throwSendError(status, text, boundary?.withhold),
+        failed: 'MAIL_SEND_NETWORK_FAILED', fileRefused: 'MAIL_SEND_MESSAGE_REFUSED',
       });
     } catch (err) {
       if (err instanceof IngredientError) {
@@ -1889,7 +1899,7 @@ export const createGraphProvider = (
     const draftUrl = `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(draft.id)}`;
     let sendRes: Awaited<ReturnType<HttpFetcher>>;
     try {
-      sendRes = await postWithRetry(`${draftUrl}/send`, undefined, boundary?.assertActive);
+      sendRes = await postWithRetry(`${draftUrl}/send`, undefined, boundary?.assertActive, true);
     } catch (error) {
       if (error instanceof IngredientError && error.details?.dispatch_blocked === true) {
         await deleteWithRetry(draftUrl).catch(() => undefined);
@@ -1906,7 +1916,7 @@ export const createGraphProvider = (
       if (sendRes.status >= 400 && sendRes.status < 500) {
         await deleteWithRetry(draftUrl).catch(() => undefined);
       }
-      throwSendError(sendRes.status, text);
+      throwSendError(sendRes.status, text, boundary?.withhold);
     }
 
     lastSuccessfulSyncAt = nowOf();
@@ -2528,6 +2538,7 @@ export const createGraphProvider = (
     accountEmail,
     inboxFolderId,
     fetchMessage,
+    get sentMail() { return folders().some(isSentItems) ? 'on' as const : 'off' as const; },
 
     async connect() {
       // `sync.stop()` closes the provider and a later `sync.start()` reuses it
@@ -2587,6 +2598,8 @@ export const createGraphProvider = (
       };
     },
 
+    lookNow: () => { pollStop?.now?.(); },
+
     async close() {
       // Close admission and abort the scan, seed walk or poll in flight; the
       // poll loop's stop then waits for its pass at most `STOP_GRACE_MS`.
@@ -2603,7 +2616,7 @@ export const createGraphProvider = (
     health(): ProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize,
       };
     },

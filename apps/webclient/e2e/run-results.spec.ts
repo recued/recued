@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { RunAnchorStatus, RunDetail, ServerExecuteResponse } from '@recued/contracts';
 import {
   DATA_DETAIL_HEADING, FIXED_NOW, HARNESS_URL, SHARED_PROVENANCE, SHARED_REFERENCE_ID,
@@ -95,7 +95,48 @@ test('copyable run results stay usable across Packs and Recipes', async ({ page,
   await expect(recipeCopy).toBeFocused();
 });
 
+test('a phone reader can reach the rest of a wide row from its name without opening raw data', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.addInitScript(() => {
+    window.__connectionsFixture = async (method) => {
+      if (method !== 'execute') return undefined;
+      const data = [{ id: '304', account_id: '51', role: 'Editor', status: 'active', company_id: '24',
+        company_name: 'Alder Furniture', last_sign_in: '2026-12-24T20:00:00Z', name: 'Casey Lee',
+        email: 'casey@example.com', first_name: 'Casey', last_name: 'Lee', city: 'Seattle', country: 'US' }];
+      const result: ServerExecuteResponse = { recipe_id: 'autorun-live-1', recipe_hash: 'directory', run_id: 'directory',
+        success: true, output: { render: [{ type: 'text', label: 'Directory', data }], sidebar: [] },
+        steps: [], errors: [], duration_ms: 3 };
+      return { result };
+    };
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed&recipe_default_run=1#recipes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
+  const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
+  await detail.locator('[data-recued-recipes-action="run-defaults"]').click();
+  const cell = detail.getByRole('cell').filter({ hasText: 'Casey Lee' });
+  const more = cell.getByText('5 more fields', { exact: true });
+  await expect(more).toBeInViewport();
+  const email = cell.getByText('casey@example.com', { exact: true });
+  await expect(email).toBeHidden();
+  await more.press('Enter');
+  await expect(email).toBeVisible();
+  await expect(email).toBeInViewport({ ratio: 1 });
+  await expect(cell.getByText('Seattle', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await more.press('Space');
+  await expect(email).toBeHidden();
+  await expect(more).toBeFocused();
+});
+
 test('JSON run results stay operable and contained across Packs and Recipes', async ({ page }) => {
+  const readToEnd = async (region: Locator) => {
+    await page.keyboard.press('Shift+Tab');
+    await expect(region).toBeFocused();
+    await page.keyboard.press('End');
+    await expect.poll(() => region.evaluate((node) =>
+      node.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop < 2)).toBe(true);
+  };
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(
     `${HARNESS_URL}?packs=installed&recipe_result=json`
@@ -117,8 +158,11 @@ test('JSON run results stay operable and contained across Packs and Recipes', as
   const packSummary = packDetails.locator('.json-summary');
   await expect(packApp.locator('.recipes-result-card h3'))
     .toHaveText('Provider payload');
-  await expect(packSummary).toHaveText('Data');
+  await expect(packApp.locator('.recipes-result-card').getByText('ready', { exact: true })).toBeVisible();
+  await expect(packSummary).toHaveText('Raw data');
   expect((await packSummary.boundingBox())?.height).toBeGreaterThanOrEqual(36);
+  await packSummary.focus();
+  await readToEnd(packApp.getByRole('region', { name: /^html$/i }));
   await page.setViewportSize({ width: 390, height: 844 });
   expect((await packSummary.boundingBox())?.height).toBeGreaterThanOrEqual(44);
   await packSummary.focus();
@@ -160,8 +204,17 @@ test('JSON run results stay operable and contained across Packs and Recipes', as
   const recipeSummary = recipeDetails.locator('.json-summary');
   await expect(detail.locator('.recipes-result-card h3'))
     .toHaveText('Provider payload');
-  await expect(recipeSummary).toHaveText('Data');
+  await expect(detail.locator('.recipes-result-card').getByText('ready', { exact: true })).toBeVisible();
+  await expect(recipeSummary).toHaveText('Raw data');
   expect((await recipeSummary.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  await recipeSummary.focus();
+  const article = detail.getByRole('region', { name: /^html$/i });
+  await readToEnd(article);
+  expect(await article.textContent()).toHaveLength(40_000);
+  expect(await article.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  const table = detail.getByRole('region', { name: 'Provider payload' });
+  await readToEnd(table);
+  await expect(table.locator('tbody tr').last()).toContainText('Board 500');
   await recipeSummary.focus();
   await page.keyboard.press('Enter');
   await expect(recipeDetails).toHaveAttribute('open', '');
@@ -309,6 +362,12 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
 
   const packAnalysis = packApp.locator('.ai-block');
   await expect(packAnalysis).toHaveCount(2);
+  const topic = packAnalysis.first().getByRole('heading', { name: 'Next steps' });
+  await expect(topic).toBeVisible();
+  expect(await topic.evaluate((node) => {
+    const title = node.closest('article')!.querySelector('h3')!;
+    return Number(node.tagName[1]) > 3 && parseFloat(getComputedStyle(node).fontSize) < parseFloat(getComputedStyle(title).fontSize);
+  })).toBe(true);
   await expect(packAnalysis.first().locator('.ai-points li')).toHaveCount(2);
   const packDesktopRow = await packAnalysis.first().locator('.ai-row').first()
     .evaluate((row) => {
@@ -331,14 +390,14 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
     const value = row?.querySelector<HTMLElement>('.ai-label + span');
     const valueRect = value?.getBoundingClientRect();
     const reasoning = analysis.querySelector<HTMLElement>('.ai-reasoning');
-    const raw = host?.querySelector<HTMLElement>('.ai-json') ?? null;
+    const other = host?.querySelector<HTMLElement>('.ai-text') ?? null;
     return {
       hostRight: hostRect?.right ?? Number.POSITIVE_INFINITY,
       rowStacked: label !== undefined && valueRect !== undefined
         && valueRect.top >= label.bottom,
       reasoningContained: reasoning !== null
         && reasoning.scrollWidth <= reasoning.clientWidth,
-      rawContained: raw !== null && raw.scrollWidth <= raw.clientWidth,
+      otherContained: other !== null && other.scrollWidth <= other.clientWidth,
       documentWidth: document.documentElement.scrollWidth,
       viewportWidth: window.innerWidth,
     };
@@ -346,7 +405,7 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
   expect(packGeometry.hostRight).toBeLessThanOrEqual(packGeometry.viewportWidth);
   expect(packGeometry.rowStacked).toBe(true);
   expect(packGeometry.reasoningContained).toBe(true);
-  expect(packGeometry.rawContained).toBe(true);
+  expect(packGeometry.otherContained).toBe(true);
   expect(packGeometry.documentWidth).toBeLessThanOrEqual(
     packGeometry.viewportWidth,
   );
@@ -365,6 +424,10 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
 
   const recipeAnalysis = detail.locator('.ai-block');
   await expect(recipeAnalysis).toHaveCount(2);
+  const table = recipeAnalysis.first().getByRole('region', { name: 'Table' });
+  await table.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => table.evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
   await expect(recipeAnalysis.first().locator('.ai-points li')).toHaveCount(2);
   const recipeGeometry = await recipeAnalysis.first().evaluate((analysis) => {
     const host = analysis.closest<HTMLElement>('[data-recued-result-host]');
@@ -374,7 +437,7 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
     const value = row?.querySelector<HTMLElement>('.ai-label + span');
     const valueRect = value?.getBoundingClientRect();
     const reasoning = analysis.querySelector<HTMLElement>('.ai-reasoning');
-    const raw = host?.querySelector<HTMLElement>('.ai-json') ?? null;
+    const other = host?.querySelector<HTMLElement>('.ai-text') ?? null;
     return {
       display: getComputedStyle(analysis).display,
       hostRight: hostRect?.right ?? Number.POSITIVE_INFINITY,
@@ -382,7 +445,7 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
         && valueRect.top >= label.bottom,
       reasoningContained: reasoning !== null
         && reasoning.scrollWidth <= reasoning.clientWidth,
-      rawContained: raw !== null && raw.scrollWidth <= raw.clientWidth,
+      otherContained: other !== null && other.scrollWidth <= other.clientWidth,
       documentWidth: document.documentElement.scrollWidth,
       viewportWidth: window.innerWidth,
     };
@@ -393,7 +456,7 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
   );
   expect(recipeGeometry.rowStacked).toBe(true);
   expect(recipeGeometry.reasoningContained).toBe(true);
-  expect(recipeGeometry.rawContained).toBe(true);
+  expect(recipeGeometry.otherContained).toBe(true);
   expect(recipeGeometry.documentWidth).toBeLessThanOrEqual(
     recipeGeometry.viewportWidth,
   );
@@ -458,6 +521,15 @@ test('link-button run results stay safe and usable across Packs and Recipes', as
   );
   await packPrimaryLink.focus();
   await expect(packPrimaryLink).toBeFocused();
+
+  // An address in a table. It took five lines when the rule for this page's own buttons let it break after any letter.
+  const sheet = packApp.getByRole('link', { name: 'docs.google.com/…/edit', exact: true });
+  expect((await sheet.boundingBox())!.height).toBeLessThan(60);
+  await page.context().route('https://docs.google.com/**', (route) => route.fulfill({ contentType: 'text/html', body: 'The list' }));
+  const opened = page.waitForEvent('popup');
+  await sheet.click();
+  await expect(await opened).toHaveURL('https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#gid=0');
+  await expect(sheet).toBeVisible();
 
   await page.goto(
     `${HARNESS_URL}?recipes=installed&recipe_default_run=1`

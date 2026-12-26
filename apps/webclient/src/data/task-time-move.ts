@@ -3,7 +3,7 @@ import {
   type TaskTimeRef, type TaskTimeSplitReview, type TaskTimeSplitReviewRequest, type TaskTimeView,
   type WorkEntityListRpcRequest, type WorkEntityListRpcResponse,
 } from '@recued/contracts';
-import { RefPicker } from '@recued/ui-shared';
+import { RefPicker, counted } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 
@@ -40,7 +40,7 @@ export const openTaskTimeMove = (doc: Document, options: {
     const label = doc.createElement('label');
     label.append('Minutes to move', amount);
     const saved = doc.createElement('p');
-    saved.textContent = `${split.minutes} minutes saved`;
+    saved.textContent = `${counted(split.minutes, 'minute')} saved`;
     fieldset.prepend(saved, label);
   }
   const results = fieldset.querySelector<HTMLElement>('[data-ref-picker-results]');

@@ -475,7 +475,7 @@ describe('D-158 durable ask recovery over real SQLite', () => {
     const busA = recordingBus();
     const { ask_id } = await compose(db, dir, busA.bus).block.ask(
       { text: 'Did the send complete?' },
-      [{ id: 'retry', label: 'No — retry' }],
+      [{ id: 'retry', label: 'It did not' }],
       { kind: IN_DOUBT_HANDLER_KIND, payload: inDoubtPayload },
     );
     const bareStore = createAskStore(

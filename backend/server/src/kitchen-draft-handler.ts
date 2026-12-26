@@ -34,7 +34,20 @@ export const makeKitchenDraftHandlers = (store?: KitchenDraftStore): HandlerSlic
       return active.discard(args.draft_id, args.expected_revision);
     },
     // D-333 — In progress: the owner sees every origin's work; a connection sees only its own.
-    'kitchen.draft.list': async (_args, client) => ({ items: requireStore(client).listAll() }),
+    'kitchen.draft.list': async (args, client) => {
+      const active = requireStore(client);
+      // Some transports serialize a call without arguments as an empty object.
+      if (args == null || (typeof args === 'object' && !Array.isArray(args) && !Object.keys(args).length)) return active.listPage();
+      const { before, base_recipe_id } = args;
+      if (typeof base_recipe_id === 'string' && base_recipe_id.trim() && base_recipe_id.length <= 256 && before === undefined) {
+        return active.listPage({ base_recipe_id });
+      }
+      if (base_recipe_id === undefined && before && Number.isSafeInteger(before.updated_at)
+        && typeof before.draft_id === 'string' && before.draft_id.length > 0 && before.draft_id.length <= 256) {
+        return active.listPage({ before });
+      }
+      throw new RpcError('bad_request', 'Provide a Kitchen page cursor or saved recipe id.', 400);
+    },
     'kitchen.draft.create': async (args, client) => {
       const active = requireStore(client);
       if ((args?.kind !== 'recipe' && args?.kind !== 'pack') || typeof args.source !== 'string') {

@@ -202,7 +202,8 @@ describe('D-343 slice 1 — what a commitment’s close refuses', () => {
     const f = harness(); const quote = await f.promise('Send Anna the signed quote');
     const task = (await f.dispatchers.taskCreate({ title: 'Book the dentist' } as never)).task;
     for (const [call, words] of [
-      [{ done: false }, 'a kept or cancelled commitment stays closed'],
+      [{ done: false }, 'is still open, so nothing would change'],
+      [{ done: 'no' }, '`done` is `true` for a commitment that was kept, or `false` to open a closed one again'],
       [{ state: 'blocked' }, 'a commitment\'s only `state` is `cancelled`'],
       [{ done: true, state: 'cancelled' }, 'not both'],
       [{ done_on: '2026-11-03' }, '`done_on` goes with `done: true`'],

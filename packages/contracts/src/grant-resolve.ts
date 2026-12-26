@@ -29,7 +29,7 @@
 import { GENERATED_PACK_PUBLISHER } from './ingredient.js';
 import { OWNER_CONTRACT_ID } from './contract-definition.js';
 import { isPackOp } from './op-model.js';
-import { COLLECTION_GRANT_PREFIX, isRecipeGrantEntry } from './grant-entry.js';
+import { COLLECTION_GRANT_PREFIX, isOpGrantEntry, isRecipeGrantEntry } from './grant-entry.js';
 
 /** The three-state grant rule. `explicit` is the contract's stored value for the
  *  entry — `true` (grant) / `false` (explicit revoke) / `undefined` (no row). A
@@ -220,7 +220,7 @@ export const isOwnerDefaultOnlyEntry = (entryKey: string): boolean =>
  *  in. Owner ruling 2026-08-13: an op reaches a door by an EXPLICIT ROW, never
  *  by an author default.
  *
- *  ⛔ KERNEL ops are deliberately NOT covered (`isPackOp`, not `isOpGrantEntry`).
+ *  ⛔ KERNEL ops are deliberately NOT covered (the packs' own shapes, not `isOpGrantEntry`).
  *  `core.*` is Recued's own surface, not a third party's, and sweeping it in
  *  would silently revoke every wildcard door's primitives — a much larger
  *  behaviour change wearing the same commit. TIGHTEN ONLY WHAT THE REASON
@@ -230,7 +230,16 @@ export const isOwnerDefaultOnlyEntry = (entryKey: string): boolean =>
  *  never the reverse — an explicit grant row still wins, and the OWNER is
  *  unaffected. */
 export const isThirdPartyPackOpEntry = (entryKey: string): boolean =>
-  isGeneratedPackOpEntry(entryKey) || isPackOp(entryKey);
+  isGeneratedPackOpEntry(entryKey) || isPackOp(entryKey) || isMarketplacePackOpEntry(entryKey);
+
+/** The entry of a pack action whose catalog `decomposeComposition` made: `recued-core/clickup.task.update`, a slash after
+ *  the publisher (`opGrantEntry`'s second shape). Every marketplace pack that calls an app declares its actions so, and
+ *  `isPackOp` reads only the dotted shape. Until 2026-12-23 the rule above therefore missed all 25,949 of them: the
+ *  Contracts and Packs pages showed an app's reads as on when no one had switched them on.
+ *
+ *  Nothing else of the `op` kind has a slash: not one of Recued's own actions or tools. */
+export const isMarketplacePackOpEntry = (entryKey: string): boolean =>
+  isOpGrantEntry(entryKey) && entryKey.includes('/');
 
 /** D-225 § 9.6 — every op of a RUNTIME-GENERATED pack is owner-default-only.
  *

@@ -1,5 +1,7 @@
 /** D-145 PA7 — mail-compose substrate barrel. */
 
+export { MAIL_SOURCE_LABEL, mailHtmlWords, splitMailHtml } from './html-words.js';
+
 export type {
   MailComposeMode,
   MailComposeValues,
@@ -68,3 +70,5 @@ export {
   SEND_COMPOSED_MAIL_RECIPE_ID,
 } from './dispatch.js';
 export { normalizeMailSend, type NormalizedMailSend } from './normalize.js';
+export { FORWARD_MAIL_RECIPE_ID, SEND_FILE_BY_MAIL_RECIPE_ID, MAIL_SEND_RECIPE_IDS, isMailSendRecipe, MAIL_FORWARD_NOTE_MAX } from './recipe-reads.js';
+export type { MailForwardComposeResult, MailFileComposeResult, MailAttachmentFile, MailAttachmentUnavailable, MailAttachmentsReadResult } from './recipe-reads.js';

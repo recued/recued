@@ -145,7 +145,7 @@ export const renderSellerClaimPromptHtml = (claimSecret: string): string =>
   renderShell('Claim your Recued access', `
 <h1 class="rcp-name">Claim your Recued access</h1>
 <p class="rcp-tagline">Reveal your customer token and setup instructions. This link works once.</p>
-<p class="rcp-claim-warning">Keep the token private. Anyone holding it can use the access your seller granted.</p>
+<p class="rcp-claim-warning">Keep the token private. Anyone holding it can use the access your seller granted. Reveal it only when nothing is recording or sharing your screen: a screen recording, a screen share or an AI that watches your screen takes whatever the page shows.</p>
 <form class="rcp-form" method="post" action="${RECEPTION_SELLER_CLAIM_PATH}">
 <input type="hidden" name="claim_secret" value="${sellerClaimHtmlEscape(claimSecret)}">
 <button class="rcp-button rcp-button-primary" type="submit">Reveal access token</button>

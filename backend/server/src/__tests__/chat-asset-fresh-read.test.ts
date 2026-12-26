@@ -82,7 +82,7 @@ const fixture = (reuse = false) => {
       control.afterDocument?.();
       return { ok: true, source_citations: [citation], result: { status: 'read', file_ref: FILE,
         body: control.documentText,
-        next_offset: control.partial ? 24000 : null, text_incomplete: control.partial, ...sourceCitationHint(citation) } };
+        next_offset: control.partial ? 24000 : null, text_incomplete: control.partial, ...sourceCitationHint(citation, 'internal_function_call') } };
     } };
   const createEngine = () => createChatOrchestrator({ chatStore: store, registry,
     ...(reuse ? { revalidateAssetRead: async (id: string, version: string, ctx: ChatDispatchContext) => {
@@ -157,6 +157,22 @@ describe('selected asset preparation through owner Chat', () => {
     expect(await f.store.readSessionBrief('s')).toContain('amber falcon');
     expect(f.packets).toHaveLength(2); expect(f.briefPackets).toHaveLength(2);
     expect(JSON.stringify(f.packets)).not.toContain(PRIVATE_EMAIL); expect(f.validations()).toBe(0);
+  });
+
+  // D-265 (2026-12-24) — an AI app over MCP opens no address of the app's, so it gets no mark to copy.
+  it('gives an AI app the same saved thing and version, to be named in words', async () => {
+    const f = fixture();
+    const read = async (channel: ChatDispatchContext['channel']) => {
+      const got = await f.registry.dispatch('work.read', { kind: 'asset', id: ASSET },
+        { channel, execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 's', user_id: 'local' } });
+      if (!got.ok) throw new Error(got.reason);
+      return got.result as Record<string, any>;
+    };
+    const here = await read('internal_function_call'), there = await read('mcp_wire');
+    expect(here.citation_hint).toContain(`as [source](${String(here.source_ref)})`);
+    expect(JSON.stringify(there)).not.toMatch(/#source|source_ref|Copy that reference/u);
+    expect(there.citation_hint).toMatch(/^Where it matters, say in your own words which record, document or email a claim comes from\. read_at is the read time/u);
+    expect(there).toMatchObject({ entity: here.entity, read_version: here.read_version, source_kind: 'asset' });
   });
 
   it.each(['collection', 'operation', 'detached', 'unknown', 'document'] as const)('does not use the earlier answer when a follow-up read fails: %s', async kind => {

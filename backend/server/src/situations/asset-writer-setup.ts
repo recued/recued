@@ -159,7 +159,7 @@ export const createAssetWriterSetup = (deps: AssetWriterRuntime & {
           ...(result.awaiting_approval ? { message: 'This check is waiting for approval. Its schedule remains paused. Review it in Approvals.' }
             : result.awaiting_peer ? { message: 'This check is waiting for another service. Its schedule remains paused.' }
             : result.trigger_skipped ? { message: 'This check was skipped. Its schedule remains paused.' }
-            : !completed ? { message: 'The check did not finish successfully. Review its run in Runs.' }
+            : !completed ? { message: 'The check did not finish successfully. Review its run in Logs.' }
             : !hasReceipt ? { message: 'The check finished without a field submission. Conditions may still be unknown or waiting to settle.' } : {}) };
       } catch { outcome = { at: now(), outcome: 'unknown', message: 'The check could not be confirmed. Inspect the field receipts and Runs before trying again.' }; }
       const current = get(row.id)!;

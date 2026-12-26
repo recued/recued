@@ -59,7 +59,7 @@ export class MailHistoryError extends Error {
 /** What moving a mailbox's start needs of the mail stack's enrol deps. */
 export interface MailHistoryDeps extends CollectionRestartDeps {
   instances: CollectionRestartDeps['instances']
-    & Pick<CollectionInstanceStore, 'get' | 'updateRelist' | 'updateSyncFrom' | 'updateHistoryFrom'>;
+    & Pick<CollectionInstanceStore, 'get' | 'updateRelist' | 'updateSyncFrom' | 'updateHistoryFrom' | 'updateSentMail'>;
   now?: () => number;
 }
 
@@ -101,4 +101,29 @@ export const setMailHistoryFrom = async (
     history = mailHistoryOf(deps.instances.get('mail', slug)?.config as Record<string, unknown> | undefined, now);
   });
   return history!;
+};
+
+/** How long before a mailbox's last sync an email it does not hold may have come in and still be news: an IMAP date is cut
+ *  to the second, and a mail server's clock may be off. */
+const LAST_SYNC_SLACK_MS = 3_600_000;
+
+/** 2026-12-24 — brings in the sent mail of a mailbox, over IMAP or at Outlook, that reads its inbox alone, as its setup did
+ *  until then: without it no email of its owner can be followed up. Written under the mailbox's lock, then it starts
+ *  again: it reads the folder its server marks as Sent too, from where the mailbox's history starts (the re-list). What
+ *  they sent before now is old mail, never news (`sent_mail_since`); the re-list's `until` is the mailbox's last sync, so
+ *  an email that reached the inbox since is news as ever. */
+export const addMailSentFolder = async (deps: MailHistoryDeps, slug: string, log?: (message: string) => void): Promise<void> => {
+  await restartUnderCollectionLock((platform) => (platform === 'mail' ? deps : undefined), log)('mail', slug, () => {
+    const row = deps.instances.get('mail', slug);
+    if (!row) throw new RpcError('not_found', 'That mailbox is not connected.', 404);
+    if (row.adapter_type !== 'imap' && row.adapter_type !== 'graph') throw new RpcError('failed_precondition', 'This mailbox brings in its sent mail already.', 409);
+    const now = deps.now?.() ?? Date.now();
+    const config = row.config as Record<string, unknown>;
+    const from = mailHistoryOf(config, now).from ?? 1;
+    const pending = isCollectionRelist(config.relist) ? config.relist : undefined;
+    const until = Math.max(from + 1, (row.last_synced_at ?? 0) - LAST_SYNC_SLACK_MS, pending?.until ?? 0);
+    if (!deps.instances.updateRelist?.('mail', slug, { from, until }) || !deps.instances.updateSentMail?.('mail', slug, now)) {
+      throw new Error(`mail:${slug} has no row`);
+    }
+  });
 };

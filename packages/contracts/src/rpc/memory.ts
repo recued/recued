@@ -205,6 +205,8 @@ export interface MemoryRestoreResult {
  *  server-side; a caller can never author a row of another origin (the
  *  origin-honesty invariant, D-198 §3). */
 export interface MemoryCreateRequest {
+  /** Optional UUID for retrying one plain owner note. Requires note_create_request_ids in email setup. */
+  note_request_id?: string;
   kind: string;
   summary?: string;
   /** The memory content — a small string or large text. Stored via the

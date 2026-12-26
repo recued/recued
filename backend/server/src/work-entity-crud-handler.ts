@@ -35,10 +35,12 @@ import { applyNoteMarkdownImport, previewNoteMarkdownImport, relinkNoteMarkdownI
 import {
   RpcError,
   AssetValidationError,
+  approvalDayWords,
   isTaskChecklistStepId,
   RECUED_BUILTIN_SOURCE_ID,
   readTaskRepeatOptions,
   readTaskEventDeadlineInput,
+  recordFieldLabel,
   type TaskRepeatChangeRequest, type TaskRepeatChangeResult,
   WORK_ENTITY_KIND_SET,
   type Commitment,
@@ -100,6 +102,7 @@ import {
 } from './work-entity-resolver.js';
 import {
   CommitmentLifecycleError,
+  ReminderStaysClosedError,
   RenewalDateRequiredError,
   WorkEntityContainerPickRequiredError,
   WorkEntityNotFoundError,
@@ -141,6 +144,11 @@ export interface WorkEntityCrudRpcDeps {
    *  enrichment cascade at boot), so pair-RPC writes fan the canonical
    *  warehouse events. */
   dispatchers: WorkEntityDispatchers;
+  /** 2026-12-24 (D-343 §10.64) — each day whose record says they did a commitment that they open again says skipped now, as by
+   *  the chat's call (`takeBackDays`); the days it corrected. Absent ⇒ this server keeps none. */
+  takeBackDays?: (commitment: Commitment) => readonly string[];
+  /** 2026-12-25 — what is lent out, and the record that it came back, for the chat's `returned`. Absent ⇒ this server keeps no loans. */
+  lentThings?: import('./situations/yours-service.js').YoursService['lentThings'];
   /** Stored reads only. Incoming links never fetch from a provider. */
   sourceRecords?: {
     get(platform: 'mail' | 'calendar', slug: string, id: string): import('@recued/contracts').CollectionRecord | null;
@@ -471,13 +479,13 @@ export const handleWorkEntityList = async (
   const kind = requireKind('work_entity.list', args.kind);
   if (
     (kind !== 'booking' && args.booking_lifecycle_states !== undefined)
-    || (kind !== 'booking' && kind !== 'task' && kind !== 'asset' && kind !== 'commitment' && args.search !== undefined)
+    || (kind !== 'booking' && kind !== 'task' && kind !== 'asset' && kind !== 'commitment' && kind !== 'project' && args.search !== undefined)
     || (kind !== 'task' && args.task_filter !== undefined)
     || (kind !== 'commitment' && args.commitment_filter !== undefined)
   ) {
     throw new RpcError(
       'bad_request',
-      'work_entity.list: search requires tasks, bookings, assets or commitments; task_filter requires tasks; commitment_filter requires commitments; booking_lifecycle_states requires bookings',
+      'work_entity.list: search requires tasks, projects, bookings, assets or commitments; task_filter requires tasks; commitment_filter requires commitments; booking_lifecycle_states requires bookings',
     );
   }
   if (args.collapse_task_duplicates !== undefined
@@ -675,9 +683,8 @@ const upsertWorkEntity = async (
     work_entity_write_preadmitted?: unknown;
     origin_execution_source?: unknown;
   };
-  // Create-only: the S2 admission is create-only, and the create dispatchers alone read
-  // `origin_execution_source` (update/delete ignore it). Attaching on !update keeps the
-  // update path byte-identical.
+  // Create-only: the S2 admission is create-only. An asset, a task and a promise take it on an
+  // update too (below), to tell the owner's own hand from an automation's.
   const safeArgs =
     !update && callerSource !== undefined
       ? { ...stripped, origin_execution_source: callerSource }
@@ -724,7 +731,7 @@ const upsertWorkEntity = async (
           const input = safeArgs as Parameters<WorkEntityDispatchers['taskUpdate']>[0];
           return await withTaskMutation(deps.store, input.id, async () => {
             requireWritableStoredTask(deps, input.id);
-            const { task } = await deps.dispatchers.taskUpdate(input);
+            const { task } = await deps.dispatchers.taskUpdate({ ...input, ...(callerSource ? { origin_execution_source: callerSource } : {}) });
             return confirm(task);
           });
         }
@@ -748,7 +755,8 @@ const upsertWorkEntity = async (
       case 'commitment': {
         const { commitment } = update
           ? await deps.dispatchers.commitmentUpdate(
-              safeArgs as unknown as Parameters<WorkEntityDispatchers['commitmentUpdate']>[0],
+              { ...safeArgs, ...(callerSource ? { origin_execution_source: callerSource } : {}) } as unknown as
+                Parameters<WorkEntityDispatchers['commitmentUpdate']>[0],
             )
           : await deps.dispatchers.commitmentCreate(
               safeArgs as unknown as Parameters<WorkEntityDispatchers['commitmentCreate']>[0],
@@ -993,6 +1001,50 @@ export const handleWorkEntityCommitmentClose = async (
   }
 };
 
+/** Why a closed commitment stays closed, in the owner's words: the app shows them as they are, so they carry no method. */
+const staysClosed = (error: CommitmentLifecycleError): string => {
+  if (!(error instanceof ReminderStaysClosedError)) {
+    return error.from === 'expired' ? 'This lapsed on its date, so it stays closed.' : 'This cannot be opened again now.';
+  }
+  const { asset_name: name, field, kind, on } = error.thing ?? {};
+  if (error.why === 'lapsed') return 'This was only for its day, which has passed, so it stays closed.';
+  if (error.why === 'gone' || name === undefined) return `${name ?? 'What this was for'} is no longer in use, so this stays closed.`;
+  if (error.why === 'off') return `This reminder is turned off for ${name}, so it stays closed. Turn it on in Yours, then open it again.`;
+  const what = field === undefined ? `The date of ${name}` : `“${recordFieldLabel(field)}” of ${name}`;
+  const back = field === undefined ? '' : ` If that change was wrong, ${on !== undefined && kind !== 'condition' ? `set it back to ${approvalDayWords(on)}` : 'take it back'} in Yours, and its reminder returns.`;
+  return `${what} has changed since this was closed, so it stays closed.${back}`;
+};
+
+/** 2026-12-24 (D-343 §10.64) — a commitment closed by mistake, open again from the app as it is from the chat: due as it was, its
+ *  thing's date put back (`ownerCommitmentReopen`) and its day corrected. One that is open already is answered as it is, so a
+ *  call sent twice changes nothing more. */
+export const handleWorkEntityCommitmentReopen = async (
+  deps: Pick<WorkEntityCrudRpcDeps, 'store' | 'dispatchers' | 'takeBackDays'>,
+  args: { id: string },
+): Promise<{ entity: Extract<WorkEntity, { _kind: 'commitment' }>; days_corrected?: readonly string[] }> => {
+  const method = 'work_entity.commitment.reopen';
+  const id = requireId(method, args?.id);
+  if (Object.keys(args).some(key => key !== 'id')) throw new RpcError('bad_request', `${method}: provide only id`, 400);
+  try {
+    return await withEntityMutation(commitmentMutations, deps.store, id, async () => {
+      const current = deps.store.readCommitment(id);
+      if (!current || current.deleted_at != null || current.sync_state !== 'live') throw new WorkEntityNotFoundError('commitment', id);
+      if (current.lifecycle_state === 'pending') return { entity: { _kind: 'commitment', ...current } };
+      if (current.pending_write || current.source_id !== RECUED_BUILTIN_SOURCE_ID('commitment')) {
+        throw new RpcError('bad_request', 'This is kept by another app, so it is opened again there.');
+      }
+      const { commitment } = await deps.dispatchers.ownerCommitmentReopen({ id });
+      let days: readonly string[] = [];
+      // Cancelling one is no word that it was done. ⛔ A day that cannot be written never undoes the item, which is open.
+      if (current.lifecycle_state === 'fulfilled') try { days = deps.takeBackDays?.(commitment) ?? []; } catch { days = []; }
+      return { entity: { _kind: 'commitment' as const, ...commitment }, ...(days.length > 0 ? { days_corrected: days } : {}) };
+    });
+  } catch (error) {
+    if (error instanceof CommitmentLifecycleError) throw new RpcError('bad_request', staysClosed(error), 400, method, { reason: 'stays_closed' });
+    return mapCrudError(method, error);
+  }
+};
+
 type WorkEntityCrudMethods =
   | 'work_entity.project.attention'
   | 'work_entity.project.items'
@@ -1055,6 +1107,7 @@ type WorkEntityCrudMethods =
   | 'work_entity.task.duplicates.review' | 'work_entity.task.duplicates.change'
   | 'work_entity.commitment.fulfill'
   | 'work_entity.commitment.cancel'
+  | 'work_entity.commitment.reopen'
   | 'work_entity.refund_credits.read'
   | 'work_entity.refund_credits.change'
   | 'work_entity.deleted.list'
@@ -1195,6 +1248,7 @@ export const makeWorkEntityCrudHandlers = (
       'work_entity.task.duplicates.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
+      'work_entity.commitment.reopen',
       'work_entity.refund_credits.read',
       'work_entity.refund_credits.change',
       'work_entity.deleted.list',
@@ -1509,6 +1563,10 @@ export const makeWorkEntityCrudHandlers = (
         requireRegisteredClient(client);
         if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
         return handleWorkEntityCommitmentClose(deps, args, 'cancelled');
+      },
+      'work_entity.commitment.reopen': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return handleWorkEntityCommitmentReopen(deps, args);
       },
       'work_entity.refund_credits.read': async (args, client) => {
         requireRegisteredClient(client);

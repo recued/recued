@@ -21,6 +21,7 @@ import {
 } from '../realtime/subscriber.js';
 import {
   NOTIFY_TOASTS_HOST_ATTR,
+  NOTIFY_TOAST_ACTION_ATTR,
   NOTIFY_TOAST_ATTR,
   NOTIFY_TOAST_DISMISS_ATTR,
   NOTIFY_TOASTS_STYLES,
@@ -322,6 +323,10 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#data/reminder/../settings', false],
     ['#data/task/client%20proof%2F1', true],
     ['#data/task/proof/edit', false],
+    // D-149 § A.5.4 — a document a client handed in. No other record.
+    ['#data/records/recued-core/client-document-intake/required_doc/nk_1', true],
+    ['#data/records/recued-core/client-document-intake/required_doc/nk_1/edit', false],
+    ['#data/records/recued-core/invoice-book/invoice/nk_1', false],
     // D-325 — an occasion reminder and the last-time opt-in open their Yours page.
     ['#yours/occasions/occasion/occasion-anniversary', true],
     ['#yours/episodes/episode/vegas%20trip', true],
@@ -347,9 +352,16 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     // D-410 slice 4a — an AI automation's case notice opens the case's Chat. One Chat, never a prefix, and never an
     // answer inside one.
     ['#chat/session/chat-1', true],
+    ['#connections/others/ai-accounts', true],
+    ['#settings/ai-models/providers', true],
+    ['#connections/others/ai-accounts/other', false],
+    ['#settings/ai-models/providers-extra', false],
     ['#chat/session/chat%2F1', true],
     ['#chat/session/', false],
-    ['#chat/session/chat-1/answer/message-1', false],
+    // 2026-12-25 — a scheduled prompt's finished answer (`prompt-schedule-done.ts`): one answer, never a prefix.
+    ['#chat/session/chat-1/answer/message-1', true],
+    ['#chat/session/chat-1/answer/', false],
+    ['#chat/session/chat-1/answer/message-1/more', false],
     ['#chat/session/chat-1/../../settings', false],
     // D-268 — a failure notice's links, as the server writes them: the automation's rules
     // (`automationRuleLink`, the recipe id encoded) and the pack where a need is fixed (`automationFixFor`).
@@ -360,6 +372,12 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#packs/hubspot', true],
     ['#packs/', false],
     ['#packs/hubspot/../../settings', false],
+    // D-348 §8.7 — an automation that saved some of its files and not others opens the run (`runLogLink`). One run,
+    // never a prefix.
+    ['#logs/run-1', true],
+    ['#logs/run%201%2Fa', true],
+    ['#logs/', false],
+    ['#logs/run-1/../../settings', false],
     // D-410 slice 4b — an AI automation's unrated-messages notice opens its own page (`aiAutomationPageLink`). One dish,
     // never a prefix, and never its log.
     ['#automation/dishes/dish-1', true],
@@ -367,6 +385,13 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#automation/dishes/', false],
     ['#automation/dishes/dish-1/log', false],
     ['#automation/dishes/dish-1/../../settings', false],
+    // D-419 — a goal's notice: its page.
+    ['#automation/goals/goal_00001', true],
+    ['#automation/goals/', false],
+    ['#automation/goals/goal_00001/more', false],
+    // 2026-12-25 — a colleague wrote back about an approval: Approvals itself, never a card of it.
+    ['#approvals', true],
+    ['#approvals/ask-1', false],
     // ⛔ Neither spelling may be loosened into a general hash allowance.
     ['#views/../settings', false],
     ['#views/not-a-view-id', false],
@@ -759,6 +784,69 @@ describe('D-325 reminder toasts', () => {
   });
 });
 
+
+describe('a question the app itself asks', () => {
+  const ask = (over: Partial<Parameters<ReturnType<typeof mountNotifyToasts>['push']>[0]> = {}) => ({
+    title: 'Which one?', text: 'Pick one.', sticky: true, link_url: '#settings/server/timezone', link_label: 'Choose another',
+    actions: [{ label: 'This', run: vi.fn(async () => {}) }, { label: 'That', run: vi.fn(async () => {}) }], ...over,
+  });
+  const buttons = (host: FakeElement) => findAllByAttr(host, NOTIFY_TOAST_ACTION_ATTR);
+  const settled = async () => { for (let turn = 0; turn < 4; turn += 1) await Promise.resolve(); };
+
+  it('waits for its answer: other notices neither push it off nor lose their own place to it', async () => {
+    const { host, fake, timers, toasts } = mount({ maxVisible: 1 });
+    const onClose = vi.fn();
+    const question = ask({ onClose });
+    toasts.push(question);
+    expect(timers.scheduledCount()).toBe(0);
+    notifyListener(fake)(notifyEvent('one-way notice'));
+    notifyListener(fake)(notifyEvent('newer notice'));
+    expect(toasts.getToasts().map(toast => toast.text)).toEqual(['Pick one.', 'newer notice']);
+    expect(buttons(host).map(button => button.textContent)).toEqual(['This', 'That']);
+    buttons(host)[1]!.click();
+    expect(buttons(host).every(button => button.disabled)).toBe(true);
+    await settled();
+    expect(question.actions![1]!.run).toHaveBeenCalledTimes(1);
+    expect(question.actions![0]!.run).not.toHaveBeenCalled();
+    expect(toasts.getToasts().map(toast => toast.text)).toEqual(['newer notice']);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps the card and says why when an answer fails, and takes the next one', async () => {
+    let fails = true;
+    const { host, toasts } = mount();
+    toasts.push(ask({ actions: [{ label: 'This', run: async () => { if (fails) throw new Error('It could not be saved. Try again.'); } }] }));
+    buttons(host)[0]!.click();
+    await settled();
+    const card = findAllByAttr(host, NOTIFY_TOAST_ATTR)[0]!;
+    expect(textOf(card)).toContain('It could not be saved. Try again.');
+    expect(buttons(host)[0]!.disabled).toBe(false);
+    fails = false;
+    buttons(host)[0]!.click();
+    expect(textOf(card)).not.toContain('It could not be saved.');
+    await settled();
+    expect(toasts.getToasts()).toHaveLength(0);
+  });
+
+  it('hears the owner close it, by its Dismiss or its link, and not the app taking it down', () => {
+    const { host, toasts } = mount();
+    const onClose = vi.fn();
+    toasts.push(ask({ onClose }));
+    const body = findAllByAttr(host, NOTIFY_TOAST_ATTR)[0]!.children[0]!;
+    const link = body.children.at(-1)!;
+    expect([link.tagName.toLowerCase(), link.textContent, link.getAttribute('href')])
+      .toEqual(['a', 'Choose another', '#settings/server/timezone']);
+    link.click();
+    expect(toasts.getToasts()).toHaveLength(0);
+    toasts.push(ask({ onClose }));
+    findAllByAttr(host, NOTIFY_TOAST_DISMISS_ATTR)[0]!.click();
+    expect(onClose).toHaveBeenCalledTimes(2);
+    const id = toasts.push(ask({ onClose }));
+    toasts.dismiss(id!);
+    expect(toasts.getToasts()).toHaveLength(0);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('durable notification identity', () => {
   const link = '#mail/reply-watch/mfw_00000000-0000-4000-8000-000000000001/draft/mad_00000000-0000-4000-8000-000000000002';

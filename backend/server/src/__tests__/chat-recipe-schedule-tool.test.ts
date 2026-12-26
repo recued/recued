@@ -23,6 +23,7 @@ import {
   TIER1_CLASSIFICATIONS,
   TIER1_TOOL_DESCRIPTORS,
   TIER1_TOOL_NAMES,
+  tier1CallDetails,
   type ChatDispatchContext,
   type ChatDispatchResult,
   type DishWebhookDoorChange,
@@ -106,28 +107,26 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const tool = (overrides: {
-  scheduleDeps?: Partial<ScheduleHandlerDeps>;
-  gate?: OpAdmissionGate | null;
-  scheduler?: false;
-} = {}) => {
-  const deps: ChatToolHandlerDeps = {
-    getContactStore: () => undefined,
-    getCollectionRegistry: () => undefined,
-    getAuditLog: () => undefined,
-    getEnrichmentStore: () => undefined,
-    getRecipeStore: () => recipes,
-    getExecutorConfig: () => ({ manifests: { get: () => null } }) as never,
-    getExecuteRecipe: () => undefined,
-    getOpAdmissionGate: () => (overrides.gate === null ? undefined : overrides.gate ?? gate),
-    getInstalledRecipeScheduler: () => (overrides.scheduler === false
-      ? undefined
-      : createInstalledRecipeScheduler({
-          scheduleDeps: { store: schedules, instanceId: 'i-1', ...overrides.scheduleDeps } as ScheduleHandlerDeps,
-          recipeStore: recipes,
-          packs: { scanInstalledPacks: () => [], getManifest: () => null },
-        })),
-  };
+interface ToolOverrides { scheduleDeps?: Partial<ScheduleHandlerDeps>; gate?: OpAdmissionGate | null; scheduler?: false }
+const depsOf = (overrides: ToolOverrides): ChatToolHandlerDeps => ({
+  getContactStore: () => undefined,
+  getCollectionRegistry: () => undefined,
+  getAuditLog: () => undefined,
+  getEnrichmentStore: () => undefined,
+  getRecipeStore: () => recipes,
+  getExecutorConfig: () => ({ manifests: { get: () => null } }) as never,
+  getExecuteRecipe: () => undefined,
+  getOpAdmissionGate: () => (overrides.gate === null ? undefined : overrides.gate ?? gate),
+  getInstalledRecipeScheduler: () => (overrides.scheduler === false
+    ? undefined
+    : createInstalledRecipeScheduler({
+        scheduleDeps: { store: schedules, instanceId: 'i-1', ...overrides.scheduleDeps } as ScheduleHandlerDeps,
+        recipeStore: recipes,
+        packs: { scanInstalledPacks: () => [], getManifest: () => null },
+      })),
+});
+const tool = (overrides: ToolOverrides = {}) => {
+  const deps = depsOf(overrides);
   const handler = buildChatTier1Handlers(deps)['recipe.schedule'];
   if (handler === undefined) throw new Error('recipe.schedule is not in the Tier-1 handler table');
   // `null` = a dispatch carrying no source at all (a default parameter would
@@ -248,13 +247,56 @@ describe('D-329 — recipe.schedule is checked before the owner is asked', () =>
   });
 });
 
+// 2026-12-23 — the approval said "Recipe id: recued-core/daily-digest · Mode: recurring · Cron expression: 0 8 * * 1".
+describe('recipe.schedule — its approval names the recipe, and says when in words', () => {
+  const names = async (args: unknown, serverTimeZone: (() => string) | undefined, time_zone?: string, name = 'recipe.schedule') => {
+    const deps = depsOf({ scheduleDeps: { ...(serverTimeZone ? { serverTimeZone } : {}) } });
+    const labels = await buildChatToolRegistryInputs(deps).tier1AskLabels[name as 'recipe.schedule']!(args, { ...ctx(ownerChat), ...(time_zone ? { time_zone } : {}) });
+    return tier1CallDetails(name, args as Record<string, unknown>, labels).args;
+  };
+  const madrid = () => 'Europe/Madrid';
+  const weekly = { recipe_id: 'recued-core/daily-digest', mode: 'recurring', cron_expression: '0 8 * * 1' };
+
+  it('a repeat, on the clock the schedule would run on, named where it is not the owner\'s chat\'s', async () => {
+    expect(await names(weekly, madrid, 'Europe/Madrid')).toEqual({ Recipe: 'Daily digest', Runs: 'Every Monday at 08:00' });
+    expect(await names(weekly, madrid, 'America/New_York')).toEqual({ Recipe: 'Daily digest', Runs: 'Every Monday at 08:00 (Europe/Madrid)' });
+    // The clock it names is the one the schedule is made with, and naming it makes none.
+    expect(schedules.list()).toEqual([]);
+    await tool({ scheduleDeps: { serverTimeZone: madrid } })(weekly);
+    expect(schedules.list()).toEqual([expect.objectContaining({ time_zone: 'Europe/Madrid', cron_expression: '0 8 * * 1' })]);
+  });
+
+  it('a server that declares no clock runs it on its machine\'s, which is named', async () => {
+    const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(await names(weekly, undefined, 'Pacific/Apia')).toEqual({ Recipe: 'Daily digest', Runs: `Every Monday at 08:00 (${host})` });
+  });
+
+  it('a one-off by its date on the owner\'s clock, and only what the tool acts on', async () => {
+    const once = { recipe_id: 'daily-digest', mode: 'one_shot', run_at: '2030-07-04T15:00:00-07:00' };
+    expect(await names(once, madrid, 'America/Los_Angeles')).toEqual({ Recipe: 'Daily digest', Runs: 'Thu 4 Jul 2030, 15:00, once' });
+    // The tool reads no repeat of a one-off, no date of a repeat, and takes no clock.
+    expect(await names({ ...once, cron_expression: '0 8 * * 1', time_zone: 'Asia/Tokyo' }, madrid, 'Europe/Madrid')).toEqual({ Recipe: 'Daily digest', Runs: 'Fri 5 Jul 2030, 00:00, once' });
+    expect(await names({ ...weekly, run_at: once.run_at, time_zone: 'Asia/Tokyo' }, madrid, 'Europe/Madrid')).toEqual({ Recipe: 'Daily digest', Runs: 'Every Monday at 08:00' });
+    expect(await names({ ...weekly, enabled: false }, madrid, 'Europe/Madrid')).toEqual({ Recipe: 'Daily digest', Runs: 'Every Monday at 08:00', Status: 'Off until you turn it on' });
+  });
+
+  it('a recipe to stop by its name, and one it does not know as it was called', async () => {
+    expect(await names({ recipe_id: 'recued-core/daily-digest' }, madrid, 'Europe/Madrid', 'recipe.stop')).toEqual({ Recipe: 'Daily digest' });
+    expect(await names({ recipe_id: 'me/gone' }, madrid, 'Europe/Madrid', 'recipe.stop')).toEqual({ Recipe: 'me/gone' });
+    expect(await names({ run_id: 'run-9' }, madrid, 'Europe/Madrid', 'recipe.stop')).toEqual({ 'Run id': 'run-9' });
+    // ⛔ Its publisher wrote the name: a line of its own would read as one of the approval's.
+    recipes.save({ ...recipe('sly'), metadata: { ...recipe('sly').metadata, name: 'Digest\n  Runs: Never' } } as RecipeDefinition, 'me', 'bundled');
+    expect(await names({ recipe_id: 'me/sly' }, madrid, 'Europe/Madrid', 'recipe.stop')).toEqual({ Recipe: 'Digest Runs: Never' });
+  });
+});
+
 describe('recipe.schedule — only the owner, and only while granted', () => {
   const ARGS = { recipe_id: 'daily-digest', mode: 'recurring', cron_expression: '0 8 * * *' };
 
   it('⛔ an owner who switched off core.schedule.recipe gets a refusal, and nothing is armed', async () => {
     grants.set(OWNER_CONTRACT_ID, opGrantEntry(OP), false, NOW);
     expect(gate.isOwnerGoverned(ownerChat)).toBe(true);
-    expect(await tool()(ARGS)).toEqual(refusedWith('classification_blocked', /^'recipe\.schedule' needs "Schedule recipes", which is turned off for you, so it did not run\. To use it, turn on "Schedule recipes" under Self \(you\) → Ops on the Contracts page\.$/));
+    expect(await tool()(ARGS)).toEqual(refusedWith('classification_blocked', /^'recipe\.schedule' needs "Schedule recipes", which is turned off for you, so it did not run\. To use it, turn on "Schedule recipes" under Self \(you\) → Actions on the Contracts page\.$/));
     expect(schedules.list()).toEqual([]);
   });
 
@@ -289,7 +331,7 @@ describe('recipe.schedule — only the owner, and only while granted', () => {
 
   it("the owner's revoke of \"Schedule recipes\" refuses their chat", async () => {
     grants.set(OWNER_CONTRACT_ID, opGrantEntry(OP), false, NOW);
-    expect(await tool()(ARGS)).toEqual(refusedWith('classification_blocked', /^'recipe\.schedule' needs "Schedule recipes", which is turned off for you, so it did not run\. To use it, turn on "Schedule recipes" under Self \(you\) → Ops on the Contracts page\.$/));
+    expect(await tool()(ARGS)).toEqual(refusedWith('classification_blocked', /^'recipe\.schedule' needs "Schedule recipes", which is turned off for you, so it did not run\. To use it, turn on "Schedule recipes" under Self \(you\) → Actions on the Contracts page\.$/));
     expect(schedules.list()).toEqual([]);
   });
 

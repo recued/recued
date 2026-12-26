@@ -657,6 +657,31 @@ describe('ref-picker wire', () => {
     dispatch(input, 'focusout', {}); expect(input.value).toBe('Alpha report');
   });
 
+  it('keeps an explicit choice in place through release and drops its ID when a replacement search blurs', async () => {
+    const { root, input, results } = buildShell();
+    const onChange = vi.fn();
+    const handle = wireRefPicker(asParent(root), {
+      config: CONFIG, explicitChoice: true, schedule: syncSchedule, onChange, search: syncSearch,
+    });
+    input.value = 'alpha';
+    dispatch(input, 'input', {});
+    await flush();
+    const row = materializeOption(results, 0);
+    dispatch(row, 'mousedown', {});
+    expect(handle.getValue()).toBeNull();
+    expect(results.getAttribute('hidden')).toBeNull();
+    dispatch(row, 'click', {});
+    expect(onChange).toHaveBeenCalledWith(OPTIONS[0]);
+    input.value = 'gamma';
+    dispatch(input, 'input', {});
+    dispatch(input, 'focusout', {});
+    await flush();
+    expect(onChange).toHaveBeenLastCalledWith(null);
+    expect(handle.getValue()).toBeNull();
+    expect(input.value).toBe('gamma');
+    expect(results.getAttribute('hidden')).not.toBeNull();
+  });
+
   it('Escape dismisses the popup without bubbling into its parent modal', async () => {
     const outer = makeNode('div');
     const { root, input, results } = buildShell();

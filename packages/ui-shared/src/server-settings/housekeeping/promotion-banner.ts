@@ -25,6 +25,7 @@
  *
  *  Spec: D-132 §A.8. */
 
+import { jobName } from './job-name.js';
 import { e } from '../../template.js';
 import { button } from '../../primitives/button.js';
 import { inlineError } from '../../primitives/message.js';
@@ -66,7 +67,7 @@ const renderOne = (
          data-topic="${e(topic)}">
       <div class="housekeeping-promotion-banner-body">
         <p class="housekeeping-promotion-banner-headline">
-          You've run <code>${e(topic)}</code> ${manual_run_count} times manually. Auto-run when idle?
+          You've run <span>${e(jobName(topic))}</span> ${manual_run_count} times manually. Auto-run when idle?
         </p>
         <p class="housekeeping-promotion-banner-meta">
           Auto cycle cost estimate: ${e(formatTokens(estimated_idle_cycle_cost_tokens))}.

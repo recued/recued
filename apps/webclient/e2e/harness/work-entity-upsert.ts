@@ -10,13 +10,13 @@ import {
  *
  *  ⛔⛔ WITHOUT THIS, EVERY CAPTURE EXCEPT CONTACT HANGS ON COMMIT. An
  *  unanswered method in this harness never settles, so the Create overlay sat
- *  on "Committing draft…" forever for task / note / commitment / project /
+ *  on "Saving…" forever for task / note / commitment / project /
  *  booking while `contact.upsert` — the one that IS answered — completed
  *  normally. Traced with `?trace_pending=1`: one unanswered method,
  *  `work_entity.upsert`, on all five.
  *
  *  ⚠ WHY IT WENT UNNOTICED. The shipped Create commit test drives the CONTACT
- *  target and asserts only the PENDING state ("Committing…", focus retained,
+ *  target and asserts only the PENDING state ("Saving…", focus retained,
  *  aria-busy) before escaping — it never completes a commit, so it never needed
  *  an answer. A whole confirmation path was untested at this layer, and nothing
  *  said so.

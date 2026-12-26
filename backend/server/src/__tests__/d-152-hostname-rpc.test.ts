@@ -22,6 +22,7 @@ import {
   handleHostnameGet,
   handleHostnameList,
   handleHostnameRemove,
+  handleHostnameSetProgram,
   handleHostnameUpdate,
   handleHostnameVerifyOwnership,
   type HostnameRpcDeps,
@@ -570,6 +571,61 @@ describe('D-152 collection.hostname.* WS wiring', () => {
       .rejects.toMatchObject({ code: 'not_configured' });
     await expect(handleHostnameAddressUses(deps, undefined, { instance_id: null }))
       .rejects.toMatchObject({ code: 'permission_denied' });
+  });
+
+  describe('collection.hostname.setProgram', () => {
+    const OPEN = { port: 443, listening: true } as const;
+    const withName = (publicPort?: HostnameRpcDeps['publicPort']): HostnameRpcDeps => {
+      const deps = makeDeps(publicPort ? { publicPort } : {});
+      deps.store.upsert({ server_identity_id: 'server-1', hostname: 'shop.example', cert_source: 'byo_uploaded' });
+      return deps;
+    };
+
+    it('changes what a name opens, and answers with the public port as it is after that', async () => {
+      const opened: Array<number | undefined> = [];
+      const deps = withName({
+        settle: async () => {
+          opened.push(deps.store.get('shop.example')?.program_port);
+          return OPEN;
+        },
+        ownPorts: () => [7717, 443],
+      });
+      const harness = createRpcHarness({ hostnameDeps: deps });
+      openHarnesses.push(harness);
+      const ws = await harness.connect();
+      expect(await callRpc(ws, 'collection.hostname.setProgram', { hostname: 'Shop.Example', port: 8791 })).toMatchObject({
+        ok: true, result: { hostname: { hostname: 'shop.example', program_port: 8791 }, public_port: OPEN },
+      });
+      const back = await callRpc(ws, 'collection.hostname.setProgram', { hostname: 'shop.example', port: null });
+      expect(back).toMatchObject({ ok: true, result: { public_port: OPEN } });
+      expect((back.result as { hostname: object }).hostname).not.toHaveProperty('program_port');
+      // The port was settled after the name was written, each time.
+      expect(opened).toEqual([8791, undefined]);
+    });
+
+    it('refuses what is no port, a port of Recued itself, and a name it does not have, and changes nothing', async () => {
+      const settle = vi.fn(async () => OPEN);
+      const deps = withName({ settle, ownPorts: () => [7717, 443] });
+      const set = (hostname: string, port: unknown) =>
+        handleHostnameSetProgram(deps, { hostname, port: port as number }, CALLER);
+      for (const port of [0, 65_536, 80.5, '8791', undefined, true]) {
+        await expect(set('shop.example', port)).rejects.toMatchObject({ code: 'bad_request' });
+      }
+      await expect(set('shop.example', 7717)).rejects.toMatchObject({ code: 'port_is_recueds' });
+      await expect(set('other.example', 8791)).rejects.toMatchObject({ code: 'not_found' });
+      await expect(set('not a name', 8791)).rejects.toMatchObject({ code: 'invalid_hostname' });
+      expect(deps.store.get('shop.example')).not.toHaveProperty('program_port');
+      expect(settle).not.toHaveBeenCalled();
+    });
+
+    it('needs a paired client, and a server that has a public port to open', async () => {
+      const args = { hostname: 'shop.example', port: 8791 };
+      await expect(handleHostnameSetProgram(withName(), args, CALLER)).rejects.toMatchObject({ code: 'not_configured' });
+      const deps = withName({ settle: async () => OPEN, ownPorts: () => [] });
+      await expect(handleHostnameSetProgram(deps, args, { instance_id: null }))
+        .rejects.toMatchObject({ code: 'permission_denied' });
+      expect(deps.store.get('shop.example')).not.toHaveProperty('program_port');
+    });
   });
 
   it('returns not_configured when the hostname deps are not wired', async () => {

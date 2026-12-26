@@ -40,6 +40,7 @@
 
 import {
   executionSourceContractId,
+  goalWakeOf,
   isReservedOwnerContractId,
   isStandingContractDefinition,
   OWNER_CONTRACT_ID,
@@ -147,6 +148,9 @@ export const resolveGrantGoverningContractId = (
 ): string | undefined => {
   if (source.channel === 'schedule' && source.prompt_schedule !== undefined
     && source.contract_id === undefined) return OWNER_CONTRACT_ID;
+  // D-419 slice 3 — a goal's own turn: what the owner turned off for their AI is off for their goals too. Their contract is
+  // its ceiling only: what the turn may call at all is its goal's closed list (`goalTurnAdmitsTool`).
+  if (goalWakeOf(source) !== undefined) return OWNER_CONTRACT_ID;
   const explicit = executionSourceContractId(source);
   // An explicit contract_id is ALWAYS a bound door — never the owner
   // sentinel, even if it literally equals OWNER_CONTRACT_ID (the escalation fence: the
@@ -202,6 +206,7 @@ export const resolveGrantGoverningContractId = (
 export const authoringContractId = (source: ExecutionSource): string | undefined => {
   if (source.channel === 'schedule' && source.prompt_schedule !== undefined
     && source.contract_id === undefined) return OWNER_CONTRACT_ID;
+  if (goalWakeOf(source) !== undefined) return OWNER_CONTRACT_ID;
   if (source.actor === 'anonymous') return undefined;
   const explicit = executionSourceContractId(source);
   if (explicit !== undefined) return explicit === OWNER_CONTRACT_ID ? undefined : explicit;

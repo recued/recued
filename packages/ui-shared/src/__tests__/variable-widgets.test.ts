@@ -1,9 +1,12 @@
+import type { VariableDefault } from '@recued/contracts';
 import { describe, it, expect } from 'vitest';
 import {
   FILE_REF_VARIABLE_ATTR,
   dateInputValue,
   datetimeInputValue,
+  unansweredSetting,
   fileRefVariablePickerId,
+  settingsToSend,
   toWidgetShape,
   renderVariableWidget,
   readWidgetValue,
@@ -16,6 +19,7 @@ import {
 const fakeEl = (
   opts: {
     dataset?: Record<string, string>;
+    tagName?: string;
     value?: string;
     checked?: boolean;
     matches?: (sel: string) => boolean;
@@ -29,6 +33,68 @@ const fakeEl = (
   closest: opts.closest ?? (() => null),
   querySelectorAll: opts.querySelectorAll ?? (() => []),
 } as unknown as Element);
+
+describe('the value a setting gives the workflow', () => {
+  it('shows choice labels while keeping the selected and saved codes intact', () => {
+    const choice = (options: string[], saved: string) => renderVariableWidget(toWidgetShape('period',
+      { label: 'Period', type: 'enum', options }, saved));
+    expect(choice(['this_month', 'last_month'], 'last_month')).toContain('value="last_month" selected>Last month</option>');
+    expect(choice(['yes_or_unsure', 'never'], 'yes_or_unsure')).toContain('>Yes or unsure</option>');
+    expect(choice(['-_record.created_at', '_record.created_at'], '_record.created_at')).toContain('>Oldest first</option>');
+    expect(choice(['last_month'], 'old_key')).toContain('value="old_key" selected>old_key</option>');
+    expect(choice(['last_month', 'Last month'], 'last_month')).toContain('>last_month</option>');
+    expect(readWidgetValue(fakeEl({ dataset: { varType: 'select', varKey: 'period' }, value: 'last_month' }))).toBe('last_month');
+  });
+
+  it('edits Unix seconds in local time without changing saved seconds or filling an optional expiry', () => {
+    const saved = new Date(2026, 11, 25, 10, 15, 39).getTime() / 1000;
+    for (const [key, hint] of Object.entries<VariableDefault>({
+      metric_from: { label: 'Metric start', type: 'number', format: 'epoch_s' },
+      metric_to: { label: 'Metric end', type: 'number', format: 'epoch_s' },
+      end_timestamp: { label: 'Mute end', type: 'number', format: 'epoch_s' },
+      expires_at: { label: 'Expiration', type: 'number', format: 'epoch_s', optional: true, default: null },
+    })) {
+      const html = (value: number | null) => renderVariableWidget(toWidgetShape(key, hint, value));
+      expect(html(saved), key).toContain('type="datetime-local"');
+      expect(html(saved)).toContain('value="2026-12-25T10:15"');
+      expect(html(0)).toContain('value="' + datetimeInputValue(0) + '"');
+      const read = (before: number | null, value: string) => readWidgetValue(fakeEl({
+        dataset: { varKey: key, varType: 'number', epochS: html(before).match(/data-epoch-s="([^"]*)"/u)![1]! }, value,
+      }));
+      expect(read(saved, '2026-12-25T10:15')).toBe(saved);
+      expect(read(null, '2026-12-25T10:16')).toBe(saved + 21);
+      expect(read(saved, '')).toBeNull();
+      if (key === 'expires_at') expect(html(null)).toContain('value=""');
+    }
+  });
+
+  it('edits the same instant in local time and keeps both types of millisecond input, including zero and empty', () => {
+    const at = new Date(2026, 11, 25, 10, 15).getTime();
+    // Some workflows take the digits as text, others take a number.
+    for (const [key, hint] of Object.entries({
+      new_start_at: { label: 'New start', type: 'number', format: 'epoch_ms', default: null },
+      proposed_start: { label: 'Proposed start', type: 'string', format: 'epoch_ms' },
+      end_time: { label: 'End time', type: 'string', format: 'epoch_ms', optional: true },
+      due_at: { label: 'Due', type: 'number', format: 'epoch_ms', optional: true },
+    })) {
+      const { type } = hint;
+      const value = (ms: number) => type === 'number' ? ms : String(ms);
+      const html = (ms: number) => renderVariableWidget(toWidgetShape(key, hint as unknown as VariableDefault, value(ms)));
+      expect(html(at), key).toContain('type="datetime-local"');
+      expect(html(at)).toContain('value="2026-12-25T10:15"');
+      expect(html(0)).toContain('value="' + datetimeInputValue(0) + '"');
+      const old = at + 45678;
+      const input = (raw: string) => readWidgetValue(fakeEl({
+        dataset: { varKey: key, varType: type === 'number' ? 'number' : 'text', epochMs: String(old) }, value: raw,
+      }));
+      expect(html(old)).toContain('data-epoch-ms="' + old + '"');
+      expect(input('2026-12-25T10:15')).toBe(value(old));
+      expect(input('2026-12-25T10:16')).toBe(value(at + 60000));
+      expect(input('')).toBe(type === 'number' ? null : '');
+    }
+    expect(renderVariableWidget(toWidgetShape('amount', 1000))).toContain('type="number"');
+  });
+});
 
 describe('toWidgetShape', () => {
   it('infers widget type from primitive defaults', () => {
@@ -189,17 +255,13 @@ describe('readWidgetValue', () => {
     expect(readWidgetValue(input)).toBe(true);
   });
 
-  it('returns a number for number widgets, 0 for empty', () => {
-    const input = fakeEl({
-      dataset: { varKey: 'days', varType: 'number' },
-      value: '42',
-    });
-    expect(readWidgetValue(input)).toBe(42);
-    const empty = fakeEl({
-      dataset: { varKey: 'days', varType: 'number' },
-      value: '',
-    });
-    expect(readWidgetValue(empty)).toBe(0);
+  it('⛔ returns the number of a number box, and none for an empty one: never 0', () => {
+    const box = (value: string) => fakeEl({ dataset: { varKey: 'days', varType: 'number' }, value });
+    expect(readWidgetValue(box('42'))).toBe(42);
+    expect(readWidgetValue(box('0'))).toBe(0);
+    expect(readWidgetValue(box(''))).toBeNull();
+    // It stays empty when the form is drawn again, rather than showing the default.
+    expect(renderVariableWidget(toWidgetShape('days', 30, null))).toContain('value=""');
   });
 
   it('returns an array of checked options for multi widgets', () => {
@@ -230,6 +292,108 @@ describe('readWidgetValue', () => {
       value: 'file:template-1',
     });
     expect(readWidgetValue(input)).toBe('file:template-1');
+  });
+});
+
+describe('a number box left empty', () => {
+  const PRICE = { label: 'Price', type: 'number' as const, default: 0 };
+  const LEAD = { label: 'Lead time', type: 'number' as const, optional: true, default: 120 };
+  const WEIGHT = { label: 'Weight', type: 'number' as const, optional: true };
+
+  it('⛔ is asked for where the number is needed', () => {
+    expect(unansweredSetting({ price: PRICE }, { price: null })?.text).toBe('Price: type a number.');
+    // A plain default is a number the recipe needs too.
+    expect(unansweredSetting({ days: 30 }, { days: null })?.text).toBe('Days: type a number.');
+    // And one never filled in, which looks the same.
+    expect(unansweredSetting({ price: { label: 'Price', type: 'number' } }, {})?.text).toBe('Price: type a number.');
+  });
+
+  it('is not asked for once the box shows a number', () => {
+    expect(unansweredSetting({ price: PRICE, days: 30 }, {})).toBeNull();
+    expect(unansweredSetting({ price: PRICE }, { price: 0 })).toBeNull();
+    // Saved as text by a script: the box shows it.
+    expect(unansweredSetting({ price: PRICE }, { price: '85.5' })).toBeNull();
+  });
+
+  it('an optional one is what the recipe has without it, said outright', () => {
+    const variables = { price: PRICE, lead: LEAD, weight: WEIGHT };
+    expect(unansweredSetting(variables, { price: 5, lead: null, weight: null })).toBeNull();
+    // `null`, not a key left out: a value saved underneath would come back.
+    expect(settingsToSend(variables, { price: 5, lead: null, weight: null, note: null }))
+      .toEqual({ price: 5, lead: 120, weight: null, note: null });
+    expect(settingsToSend(variables, { lead: 60 })).toEqual({ lead: 60 });
+    // Never a needed one: with its default filled in, the form would not ask.
+    expect(settingsToSend(variables, { price: null })).toEqual({ price: null });
+  });
+
+  it('⛔ text the browser reads as no number is asked about, also in an optional box', () => {
+    // `72 kg` in Firefox or Safari: the box shows it, and its value reads empty.
+    const form = { querySelector: (selector: string) =>
+      (selector.includes('[data-var-key="weight"]') ? { validity: { badInput: true } } : null) } as unknown as ParentNode;
+    expect(unansweredSetting({ lead: LEAD, weight: WEIGHT }, { weight: null }, form)?.text).toBe('Weight: type a number.');
+  });
+});
+
+describe('a choice nobody made', () => {
+  const OUTCOME = { label: 'Outcome', type: 'enum' as const, options: ['won', 'lost'] };
+  const STATUS = { ...OUTCOME, label: 'Status', optional: true };
+  const VISIBLE = { label: 'Visible', type: 'boolean' as const, optional: true };
+  const ACTIVE = { label: 'Active', type: 'boolean' as const };
+  /** What the box lists, the chosen one in brackets. */
+  const listed = (def: Parameters<typeof toWidgetShape>[1], value?: unknown): string[] =>
+    [...renderVariableWidget(toWidgetShape('x', def, value)).matchAll(/<option value="[^"]*" (selected)?>([^<]*)</g)]
+      .map(([, selected, label]) => (selected ? `[${label}]` : label!));
+
+  it('⛔ is shown as none, never as the first option or as No', () => {
+    expect(listed(OUTCOME)).toEqual(['[Choose…]', 'won', 'lost']);
+    expect(listed(STATUS)).toEqual(['[Not set]', 'won', 'lost']);
+    expect(listed(ACTIVE)).toEqual(['[Choose…]', 'Yes', 'No']);
+    expect(listed(VISIBLE)).toEqual(['[Not set]', 'Yes', 'No']);
+  });
+
+  it('once made, only an optional one can go back to none', () => {
+    expect(listed(OUTCOME, 'lost')).toEqual(['won', '[lost]']);
+    expect(listed(STATUS, 'lost')).toEqual(['Not set', 'won', '[lost]']);
+    expect(listed(ACTIVE, true)).toEqual(['[Yes]', 'No']);
+    expect(listed(VISIBLE, false)).toEqual(['Not set', 'Yes', '[No]']);
+    // Saved as text by a script.
+    expect(listed(VISIBLE, 'true')).toEqual(['Not set', '[Yes]', 'No']);
+  });
+
+  it('with an answer of the recipe\'s own, the box is as it was', () => {
+    expect(listed({ ...STATUS, default: 'won' })).toEqual(['[won]', 'lost']);
+    const box = renderVariableWidget(toWidgetShape('x', { ...VISIBLE, default: false }));
+    expect(box).toContain('type="checkbox"');
+    expect(box).not.toContain('<select');
+  });
+
+  it('a saved value the setting no longer offers stays in view: it is what runs', () => {
+    expect(listed({ ...OUTCOME, default: 'won' }, 'withdrawn')).toEqual(['[withdrawn]', 'won', 'lost']);
+  });
+
+  it('⛔ reads as nothing, and an answer as itself', () => {
+    const box = (varType: string, value: string) =>
+      readWidgetValue(fakeEl({ dataset: { varKey: 'x', varType }, tagName: 'SELECT', value }));
+    expect(box('select', '')).toBeNull();
+    expect(box('select', 'won')).toBe('won');
+    expect(box('boolean', '')).toBeNull();
+    expect(box('boolean', 'true')).toBe(true);
+    expect(box('boolean', 'false')).toBe(false);
+  });
+
+  it('⛔ is asked for where the recipe needs it, and is no value where it does not', () => {
+    const variables = { outcome: OUTCOME, status: STATUS, active: ACTIVE, visible: VISIBLE };
+    expect(unansweredSetting(variables, {})?.text).toBe('Outcome: choose one.');
+    expect(unansweredSetting(variables, { outcome: 'won', active: null })?.text).toBe('Active: choose one.');
+    const answered = { outcome: 'won', active: false, status: null, visible: null };
+    expect(unansweredSetting(variables, answered)).toBeNull();
+    // `null`, not a key left out: a value saved underneath would come back.
+    expect(settingsToSend(variables, answered)).toEqual(answered);
+    expect(settingsToSend({ status: { ...STATUS, default: 'lost' } }, { status: null })).toEqual({ status: 'lost' });
+    // The settings form asks in its own words.
+    expect(validateWidgetValue(toWidgetShape('x', OUTCOME), '')).toBe('Choose one');
+    // A value the setting no longer offers runs as before.
+    expect(unansweredSetting({ outcome: OUTCOME }, { outcome: 'withdrawn' })).toBeNull();
   });
 });
 

@@ -1,9 +1,42 @@
 import type { RunAuditSummary, RunFeedRow, RunGatewayCallTraceEntry } from '@recued/contracts';
 import { expect, it } from 'vitest';
-import { compareGatewayOperations, isEarlierSuccessfulRun, matchesComparisonBaseline } from '../run-comparison.js';
+import { compareGatewayOperations, compareRunWork, isEarlierSuccessfulRun, matchesComparisonBaseline } from '../run-comparison.js';
 
 const call = (commit_id: string, tool: string, changes: Partial<RunGatewayCallTraceEntry> = {}): RunGatewayCallTraceEntry => ({
   commit_id, tool, ingredient: 'inventory', kind: 'action', verdict: 'succeeded', decision: 'allowed', dispatched_at: 10, ...changes,
+});
+
+it('distinguishes a drop to zero attempts, changed branches and AI usage even with identical call outcomes', () => {
+  const run = (items: number, skipped: string[], stop: string | null, tokens: number) => ({
+    run_yield: { steps_run: 6, steps_skipped: skipped.length, skipped_step_ids: skipped, items_total: items, items_failed: 0, stopped_at: stop },
+    total_usage: { input_tokens: tokens - 100, output_tokens: 100, total_tokens: tokens, cache_read_input_tokens: 500 },
+  });
+  const earlier = run(40, ['notify'], null, 4200);
+  const later = run(0, ['save'], 'no_stock', 18600);
+  const { rows, summary } = compareRunWork(earlier, later);
+  expect(summary).toContain('40');
+  expect(rows).toEqual(expect.arrayContaining([
+    { label: 'Items attempted', earlier: '40', later: '0' },
+    { label: 'Recorded skipped steps', earlier: 'notify', later: 'save' },
+    { label: 'Stopped early', earlier: 'No', later: 'At no_stock' },
+    { label: 'AI tokens', earlier: (4200).toLocaleString(), later: (18600).toLocaleString() },
+  ]));
+  expect(compareRunWork(earlier, earlier).summary).toBeUndefined();
+});
+
+it('keeps missing or inconsistent tallies separate from measured zero and an explicit no stop', () => {
+  const run_yield = { steps_run: 4, steps_skipped: 1, items_total: 0, items_failed: 0 };
+  const older = { run_yield: { ...run_yield, items_total: 22 } };
+  const invalid = { run_yield: { ...run_yield, items_failed: 3 } };
+  expect(compareRunWork(older, invalid)).toEqual(compareRunWork(older, {}));
+  expect(compareRunWork(older, invalid).summary).toBeUndefined();
+  const { rows } = compareRunWork(older, { run_yield: { ...run_yield, stopped_at: null, skipped_step_ids: ['notify'] },
+    total_usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } });
+  expect(rows).toEqual(expect.arrayContaining([
+    { label: 'Stopped early', earlier: undefined, later: 'No' },
+    { label: 'Recorded skipped steps', earlier: undefined, later: 'notify' },
+    { label: 'AI tokens', earlier: undefined, later: '0' },
+  ]));
 });
 
 it('compares repeated operation outcomes while ignoring dispatch order and per-run call IDs', () => {

@@ -22,10 +22,12 @@ const editor = (page: Page) => page.getByRole('form', { name: 'Rename chat' });
 const name = (page: Page) => editor(page).getByRole('textbox', { name: 'Chat name' });
 const composer = (page: Page) => page.locator('[data-recued-chat-route-input]');
 const save = (page: Page) => editor(page).getByRole('button', { name: 'Save', exact: true });
+const actions = (page: Page) => page.locator('[data-recued-chat-route-session-actions="s"]');
+const rename = (page: Page) => actions(page).getByRole('button', { name: 'Rename', exact: true });
 const startRename = async (page: Page) => {
   await openChatHistory(page);
-  await clickActionGlyph(page, page.locator('[data-recued-chat-route-session-actions="s"] summary'));
-  await clickActionGlyph(page, page.locator('[data-recued-chat-route-session-actions="s"]').getByRole('button', { name: 'Rename', exact: true }));
+  await clickActionGlyph(page, actions(page).locator('summary'));
+  await clickActionGlyph(page, rename(page));
   await expect(name(page)).toBeFocused();
 };
 const setup = async () => {
@@ -66,7 +68,7 @@ const setup = async () => {
     await expect(composer(page)).toBeVisible(); return page;
   };
   return { fixture, requests, boot, loseNextReply: () => { loseReply = true; }, hold: (promise: Promise<void>) => { gate = promise; },
-    silentTitles: () => { silentTitles = true; }, failLists: () => { failLists = true; },
+    silentTitles: (silent = true) => { silentTitles = silent; }, failLists: () => { failLists = true; },
     holdLists: (promise: Promise<void>) => { listGate = promise; }, pendingLists: () => pendingLists,
     currentTitle: async () => ((await fixture.rpc('chat.sessions.list', undefined)) as { sessions: Array<{ id: string; title?: string }> }).sessions.find(session => session.id === 's')?.title,
   };
@@ -177,11 +179,29 @@ test('a list read begun before Rename cannot revert it or lose other session upd
 
 test('a renamed row that no longer matches search returns focus to the search field', async ({ browser }) => {
   const h = await setup(); const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
   try {
     const page = await h.boot(context); await openChatHistory(page);
-    const search = page.getByRole('searchbox', { name: 'Search chats and messages' }); await search.fill('Web conversation');
-    await startRename(page); await name(page).fill('Japan planning'); await save(page).click();
+    // The server knows of another match that the local search cannot show yet.
+    h.silentTitles();
+    h.fixture.rename('discord-chat', 'Web conversation on Discord');
+    h.silentTitles(false);
+    h.holdLists(pending);
+    const search = page.getByRole('searchbox', { name: 'Search chats and messages' });
+    await search.fill('Web conversation');
+    await expect.poll(h.pendingLists).toBeGreaterThan(0);
+    await clickActionGlyph(page, actions(page).locator('summary'));
+    await expect(rename(page)).toBeVisible();
+    release();
+    await clickActionGlyph(page, rename(page));
+    await expect(page.locator('[data-recued-chat-route-session-row="discord-chat"]')).toContainText('Web conversation on Discord');
+    await expect(name(page)).toBeFocused();
+    await name(page).fill('Japan planning'); await save(page).click();
     await expect(editor(page)).toHaveCount(0); await expect(row(page)).toHaveCount(0); await expect(search).toBeFocused();
-    await search.fill('Japan planning'); await expect(row(page)).toContainText('Japan planning');
-  } finally { await context.close(); h.fixture.close(); }
+    expect(h.requests).toEqual([{ session_id: 's', title: 'Japan planning', expected_title: 'Web conversation' }]);
+    await search.fill('Japan planning');
+    await expect(page.locator('[data-recued-chat-history-messages]')).toContainText('No matching messages');
+    await expect(row(page)).toContainText('Japan planning');
+  } finally { release(); await expect.poll(h.pendingLists).toBe(0); await context.close(); h.fixture.close(); }
 });

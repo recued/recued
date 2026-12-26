@@ -42,6 +42,7 @@
  */
 
 import { Buffer } from 'node:buffer';
+import { posix } from 'node:path';
 import { RpcError } from '@recued/contracts';
 import type { FileCollectionCaps, FileRecordStat } from '@recued/contracts';
 import type { CollectionInstanceStore } from '../instance-store.js';
@@ -50,18 +51,23 @@ import type {
   FileMutationCapable,
 } from './adapter-registry.js';
 import { isMutationCapable } from './adapter-registry.js';
+import { parseWatchedFileRecordId } from './watched-folder-collection.js';
+import { FILE_SETTLE_MAX_MS, type FolderFileSettled } from './folder-file-settle.js';
 import { readConfinedTempFile } from '../../execution/run-scratch.js';
 import { isTempFileRef } from '@recued/contracts';
 import { effectiveCaps, hasCap } from './caps.js';
 import {
-  FILE_FOLDERS_SCAN_MAX,
+  FILE_FOLDERS_OF_FILES_MAX,
   FILE_SAVE_NAME_TRIES,
   folderRefusal,
+  foldersInside,
   folderWords,
+  isNumberedNameOf,
+  liesInFolder,
+  listedFolders,
   numberedName,
   resolveFolder,
   safeFileName,
-  subfoldersOf,
   type FileFolderView,
 } from './folder-save.js';
 import {
@@ -318,21 +324,21 @@ export const handleFilePutRef = async (
 
 /** D-318 follow-up 11 — what the folder ops read beyond the instances. */
 export interface FileFolderDeps extends FileDispatcherDeps {
-  /** Paths, from its root, of files a connected folder holds inside its
-   *  folders — at most `max`. */
-  filePaths: (slug: string, max: number) => readonly string[];
+  /** The folders a connected folder's stored files lie in, as paths from its
+   *  root — at most `max` (`foldersOfStoredFiles`). */
+  foldersOfFiles: (slug: string, max: number) => readonly string[];
 }
 
-/** D-318 follow-up 11 — `file-folders`: the owner's connected folders, each with
- *  whether a file can be saved into it now and the folders inside it that hold
- *  files (`folder-save.ts`). */
-export const handleFileFolders = (deps: FileFolderDeps): { folders: FileFolderView[] } => ({
-  folders: deps.instances.list('file').map((row) => {
+/** The owner's connected folders, each with every folder inside it. */
+const connectedFolders = (deps: FileFolderDeps): FileFolderView[] =>
+  deps.instances.list('file').map((row) => {
     const caps = effectiveCaps(row.caps as FileCollectionCaps, row.auth_state);
     const adapter = deps.getAdapter(row.slug);
     const root = row.adapter_type === 'fs' && typeof row.config.path === 'string' ? row.config.path : null;
     const rootName = root?.split(/[\\/]+/).filter((part) => part.length > 0).pop() ?? null;
-    const subfolders = subfoldersOf(deps.filePaths(row.slug, FILE_FOLDERS_SCAN_MAX));
+    const subfolders = foldersInside([
+      ...deps.foldersOfFiles(row.slug, FILE_FOLDERS_OF_FILES_MAX), ...(adapter?.folders?.() ?? []),
+    ]);
     return {
       folder: row.slug,
       adapter: row.adapter_type,
@@ -341,7 +347,13 @@ export const handleFileFolders = (deps: FileFolderDeps): { folders: FileFolderVi
       subfolders,
       inside: subfolders.join(', '),
     };
-  }),
+  });
+
+/** D-318 follow-up 11 — `file-folders`: the owner's connected folders, each with
+ *  whether a file can be saved into it now and the folders inside it
+ *  (`folder-save.ts`). */
+export const handleFileFolders = (deps: FileFolderDeps): { folders: FileFolderView[] } => ({
+  folders: connectedFolders(deps).map((folder) => ({ ...folder, ...listedFolders(folder.subfolders) })),
 });
 
 export interface FileSaveToFolderResult {
@@ -359,6 +371,22 @@ export interface FileSaveToFolderResult {
   message: string;
 }
 
+/** D-417 slice 2 — a stored file a save could not read, in the owner's words, by the reader's code. Only what is
+ *  about THIS file: one gone, damaged or too big says nothing of the next, so an automation a file starts tells the
+ *  owner and keeps running (`FILE_UNAVAILABLE`). A refusal about the folder, the file store or a connected source
+ *  keeps its own code. */
+const UNSAVABLE_FILE: Readonly<Record<string, string>> = {
+  file_not_found: 'No such file is on this server now: it may have been deleted, moved or renamed. Nothing was saved.',
+  file_blob_missing: 'The server no longer holds what was in this file, so it was not saved.',
+  file_blob_hash_mismatch: 'The copy of this file on the server is damaged, so it was not saved.',
+  file_too_large: 'This file is too big to read here, so it was not saved. Copy it from its folder yourself.',
+};
+
+const unsavableFile = (error: unknown): unknown =>
+  error instanceof RpcError && Object.hasOwn(UNSAVABLE_FILE, error.code)
+    ? new RpcError('file_unavailable', UNSAVABLE_FILE[error.code]!, error.status)
+    : error;
+
 /** D-318 follow-up 11 — `file-save-to-folder`: one stored file (an emailed
  *  attachment, by its record id) saved into the folder the owner named, under
  *  its own name or the one given, never over another file (`folder-save.ts`).
@@ -369,6 +397,8 @@ export const handleFileSaveToFolder = async (
     readFile: (input: { record_id: string }) => Promise<{ bytes_b64: string; mime_type?: string }>;
     /** The stored file's own name, or `null`. */
     fileName: (record_id: string) => string | null;
+    /** D-417 slice 2 — waits for a folder's file that is still being written (`folder-file-settle.ts`). */
+    settle?: (record_id: string) => Promise<FolderFileSettled>;
     maxBytes?: number;
   },
   input: { file_id: string; folder: string; name?: string },
@@ -378,7 +408,7 @@ export const handleFileSaveToFolder = async (
       throw new RpcError('bad_request', `file.save_to_folder: ${key} is required`, 400);
     }
   }
-  const { folders } = handleFileFolders(deps);
+  const folders = connectedFolders(deps);
   const found = resolveFolder(folders, input.folder);
   if (found.kind !== 'found') {
     throw new RpcError(found.kind === 'none' ? 'not_found' : 'bad_request',
@@ -395,16 +425,33 @@ export const handleFileSaveToFolder = async (
     throw new RpcError('bad_request',
       `FILE_NAME_INVALID: "${given}" is not a file name. Give the name alone; the folder is its own argument.`, 400);
   }
+  const where = folderWords(found.folder, found.dir);
+  // ⛔ D-417 slice 2 — A FILE ALREADY IN THAT FOLDER IS NOT SAVED THERE AGAIN. An automation a folder's file starts can
+  // save into the same connected folder ("file each invoice from Documents into Documents/Receipts"): the copy it makes
+  // is a new file of that folder, which starts it again, and each round would leave one more copy.
+  const from = parseWatchedFileRecordId(input.file_id);
+  if (from !== null && liesInFolder(from, found) && (given === null || isNumberedNameOf(posix.basename(from.path), wanted))) {
+    const name = posix.basename(from.path);
+    return {
+      ok: true, folder: found.folder, path: from.path, name, renamed: false, bytes_written: 0,
+      message: `${name} is already in ${where}, so nothing was saved.`,
+    };
+  }
   // ⛔ As `file-put-ref`: the capability before the read.
   const adapter = requireLiveMutation(deps, found.folder, 'write');
-  const source = await deps.readFile({ record_id: input.file_id });
+  if (await deps.settle?.(input.file_id) === 'changing') {
+    throw new RpcError('file_unavailable',
+      `This file was still being written after ${FILE_SETTLE_MAX_MS / 1000} seconds, so it was not saved. Save it again once it is whole.`, 409);
+  }
+  const source = await deps.readFile({ record_id: input.file_id })
+    .catch((error: unknown) => { throw unsavableFile(error); });
   const body = Buffer.from(source.bytes_b64, 'base64');
   const ceiling = deps.maxBytes ?? FILE_PUT_REF_MAX_BYTES;
   if (body.length > ceiling) {
-    throw new RpcError('payload_too_large',
-      `FILE_TOO_LARGE: the file is ${body.length} bytes, past the ${ceiling}-byte ceiling`, 413);
+    throw new RpcError('file_unavailable',
+      `This file is over ${Math.floor(ceiling / (1024 * 1024))} MB, more than one save takes, so it was not saved. `
+        + 'Download it and put it there yourself.', 413);
   }
-  const where = folderWords(found.folder, found.dir);
   for (let n = 1; n <= FILE_SAVE_NAME_TRIES; n++) {
     const name = numberedName(wanted, n);
     const path = found.dir.length > 0 ? `${found.dir}/${name}` : name;
@@ -464,9 +511,10 @@ export const handleFileStat = async (
   input: { slug: string; path: string },
 ): Promise<FileRecordStat> => {
   const adapter = requireLiveRead(deps, input.slug);
-  return callAdapter(input.slug, input.path, 'stat', () =>
+  const { changed_at_ms: _, ...stat } = await callAdapter(input.slug, input.path, 'stat', () =>
     adapter.statRecord(input.path),
   );
+  return stat;
 };
 
 /** `file-move` — stage source → destination, delete source on

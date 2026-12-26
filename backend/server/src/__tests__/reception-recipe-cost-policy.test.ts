@@ -7,6 +7,7 @@ import {
   analyzeReceptionRecipeCost,
   receptionDoorExecutionPolicy,
   receptionDoorPolicyAdmits,
+  recipeSwitchRefusal,
 } from '../reception-recipe-cost-policy.js';
 
 const recipe = (input: {
@@ -118,5 +119,24 @@ describe('anonymous reception recipe cost profile', () => {
       ...policy,
       max_steps: RECEPTION_RECIPE_MAX_STEPS + 1,
     }, analyzed.profile)).toBe(false);
+  });
+});
+
+describe('why a recipe\'s switch in a contract stays off, for its owner', () => {
+  const step = { transform: 'default' }, named = { recipe_id: 'r', metadata: { name: 'Tidy up' } } as unknown as RecipeDefinition;
+  const why = (steps: Record<string, unknown>[]) => {
+    const cost = analyzeReceptionRecipeCost(recipe({ steps }), kinds);
+    return cost.ok ? null : recipeSwitchRefusal(named, cost.refusal);
+  };
+  it.each([
+    ['too many steps', Array.from({ length: 71 }, (_, n) => ({ ...step, id: `s${n}` })), '"Tidy up" cannot be turned on in a contract: it has 71 steps, and a contract may run 64 at most.'],
+    ['a repeated step', [{ ...step, id: 'each', foreach: '{{step.x}}' }], '"Tidy up" cannot be turned on in a contract: it repeats a step for each thing in a list, so using it once could do any amount of work.'],
+    ['a pack that is not installed', [{ id: 'read', op: 'recued-core.hubspot.deal.read' }], '"Tidy up" cannot be turned on in a contract yet: it uses recued-core.hubspot.deal.read, from a pack that is not installed here. Install that pack first.'],
+  ])('%s', (_what, steps, sentence) => { expect(why(steps)).toBe(sentence); });
+
+  it('a step of a kind this server does not have, and a recipe for the owner\'s records', () => {
+    const cost = analyzeReceptionRecipeCost(recipe({ steps: [{ id: 'read', ingredient: 'gone-reader' }] }));
+    expect(cost.ok ? null : recipeSwitchRefusal(named, cost.refusal)).toBe('"Tidy up" cannot be turned on in a contract: this server does not know one of its steps (gone-reader).');
+    expect(recipeSwitchRefusal({ recipe_id: 'tidy-up' } as RecipeDefinition, 'made_for_the_owner')).toBe('"tidy-up" cannot be turned on in a contract: it works with your records, and it was made for you alone.');
   });
 });

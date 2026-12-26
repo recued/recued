@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { assertPreviewConversionInput, capturePreviewConversionOutput, recordPreviewConversionRead } from './file-preview-conversion-guard.js';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 
 import type { CliInvocationCall, CliInvocationExecutor } from '@recued/engine';
 import {
@@ -62,7 +62,8 @@ import {
   type CliToolStatus,
   type CliToolStatusReport,
 } from './cli-tool-status.js';
-import { createCliBinaryPathResolver } from './cli-binary-reachability.js';
+import { createCliBinaryPathResolver, pathOfEnvironment } from './cli-binary-reachability.js';
+import { programFileStart, type ProgramStartOptions } from './windows-program-start.js';
 import { allocateRunScratchDir } from './execution/run-scratch.js';
 import { envForOthers } from './supervision/env-for-others.js';
 import { describeProgramOutsidePath, programOutsidePath } from './cli-path-diagnosis.js';
@@ -121,13 +122,6 @@ const CLI_FILE_REF_ARRAY_MAX_ITEMS = 32;
 const DEFAULT_OUTPUT_CAPTURE_MAX_BYTES = 64 * 1024 * 1024;
 type SpawnFn = typeof nodeSpawn;
 
-/** PATH as the child will see it; Windows variable names are case-insensitive. */
-const childPathOf = (env: NodeJS.ProcessEnv): string => {
-  if (process.platform !== 'win32') return env.PATH ?? '';
-  const key = Object.keys(env).find((name) => name.toUpperCase() === 'PATH');
-  return key === undefined ? '' : (env[key] ?? '');
-};
-
 /** D-321 — how an action starts its program. A bare name starts the file the
  *  shared resolver (`createCliBinaryPathResolver`) finds over the child's own
  *  PATH, with argv[0] kept as the name; a path-bearing one starts as given.
@@ -138,11 +132,19 @@ const childPathOf = (env: NodeJS.ProcessEnv): string => {
  *  `opencode` could run in place of the installed one, the one the version check
  *  read. The resolver takes absolute PATH entries only, and files a launch can
  *  start, so the check and the launch agree on one file. A name it does not find
- *  fails `ENOENT`, as Node's search would, and the step reports `not_found`. */
-const launchingSpawn = ((command: string, args: readonly string[], options: SpawnOptions) => {
+ *  fails `ENOENT`, as Node's search would, and the step reports `not_found`.
+ *
+ *  On Windows that file may be a script, by a full path too (a location the owner
+ *  set): `windows-program-start.ts` says what starts it. */
+export const createLaunchingSpawn = (
+  spawn: SpawnFn = nodeSpawn,
+  platform: NodeJS.Platform = process.platform,
+  files: Pick<ProgramStartOptions, 'isExecutable' | 'readScript'> = {},
+): SpawnFn => ((command: string, args: readonly string[], options: SpawnOptions) => {
   const pathBearing = command.includes('/') || command.includes('\\');
-  if (pathBearing) return nodeSpawn(command, args, options);
-  const file = createCliBinaryPathResolver({ path: childPathOf(options.env ?? process.env) })(command);
+  if (pathBearing && !(platform === 'win32' && win32.isAbsolute(command))) return spawn(command, args, options);
+  const PATH = pathOfEnvironment(options.env ?? process.env, platform);
+  const file = createCliBinaryPathResolver({ path: PATH, platform, isExecutable: files.isExecutable })(command);
   if (file === undefined) {
     throw Object.assign(new Error(`spawn ${command} ENOENT`), {
       code: 'ENOENT',
@@ -151,7 +153,12 @@ const launchingSpawn = ((command: string, args: readonly string[], options: Spaw
       path: command,
     });
   }
-  return nodeSpawn(file, args, { ...options, argv0: options.argv0 ?? command });
+  const start = programFileStart(file, args, PATH, { ...files, cwd: options.cwd?.toString(), platform });
+  return spawn(start.command, start.args, {
+    ...options,
+    ...(start.command === file ? { argv0: options.argv0 ?? command } : {}),
+    windowsVerbatimArguments: start.windowsVerbatimArguments,
+  });
 }) as SpawnFn;
 
 /** A cancelled call's refusal, the same words the foreground launch uses. */
@@ -572,6 +579,32 @@ const launchSite = (call: CliInvocationCall): { cwd: string; env: NodeJS.Process
   }
 };
 
+/** D-321 — the location the owner set for the program this catalog launches:
+ *  the call runs that file, its version check probes that file, and its
+ *  folders go at the end of its PATH. Only the launched program is replaced,
+ *  and only while the owner's row names it.
+ *
+ *  An approval in advance (D-261) describes a call through this too, and the
+ *  check before its launch expects this call: both mean the file a run starts. */
+export const withOwnerLocation = (
+  call: CliInvocationCall,
+  readOwnerToolPath: ((ingredientId: string) => unknown) | undefined,
+): CliInvocationCall => {
+  const command = commandLabel(call);
+  const path = ownerLocationFor(readOwnerToolPath, call.slug, command);
+  if (path === undefined || command === undefined) return call;
+  const [, ...rest] = call.binding.argv_template;
+  const probe = call.tool_version?.probe;
+  return {
+    ...call,
+    binding: { ...call.binding, argv_template: [path, ...rest] },
+    ...(call.tool_version !== undefined && probe?.[0] === command
+      ? { tool_version: { ...call.tool_version, probe: [path, ...probe.slice(1)] } }
+      : {}),
+    path_after: ownerLocationFolders(path),
+  };
+};
+
 /** The live argv, working scope, stdin and timeout builders, without launching
  * a program or materializing any caller file. Pinned environment variables
  * change what the program does, so they are part of the description — but only
@@ -928,7 +961,13 @@ const runForeground = async (
         // Waiting and ownership are independent: every finite child leads a
         // process group so timeout, owner kill, stall, and budget abort reach
         // descendants too.
-        detached: true,
+        // ⛔ Not on Windows. A detached program has no console there, so each
+        // program it starts opens one, in a window on the owner's screen
+        // (Codex's own launcher starts `codex.exe`; measured 2026-12-22).
+        // Hidden and not detached, they share one nobody sees, and `taskkill
+        // /T` reaches the tree without a group.
+        detached: process.platform !== 'win32',
+        windowsHide: true,
         stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         ...(cwd ? { cwd } : {}),
         env,
@@ -1851,7 +1890,7 @@ const captureToolOutputToTemp = (
 export const createCliInvocationExecutor = (
   options: CliInvocationExecutorOptions = {},
 ): CliInvocationExecutor => {
-  const spawn = options.spawn ?? launchingSpawn;
+  const spawn = options.spawn ?? createLaunchingSpawn();
   const now = options.now ?? (() => Date.now());
   const stallNow = options.stallNow ?? (() => performance.now());
   const tuning = options.stallTuning ?? {};
@@ -2346,28 +2385,8 @@ export const createCliInvocationExecutor = (
     }) as SpawnFn;
   };
 
-  /** D-321 — the location the owner set for the program this catalog launches:
-   *  the call runs that file, its version check probes that file, and its
-   *  folders go at the end of its PATH. Only the launched program is replaced,
-   *  and only while the owner's row names it. */
-  const withOwnerLocation = (call: CliInvocationCall): CliInvocationCall => {
-    const command = commandLabel(call);
-    const path = ownerLocationFor(options.readOwnerToolPath, call.slug, command);
-    if (path === undefined || command === undefined) return call;
-    const [, ...rest] = call.binding.argv_template;
-    const probe = call.tool_version?.probe;
-    return {
-      ...call,
-      binding: { ...call.binding, argv_template: [path, ...rest] },
-      ...(call.tool_version !== undefined && probe?.[0] === command
-        ? { tool_version: { ...call.tool_version, probe: [path, ...probe.slice(1)] } }
-        : {}),
-      path_after: ownerLocationFolders(path),
-    };
-  };
-
   return async (asked) => {
-    const call = withOwnerLocation(asked);
+    const call = withOwnerLocation(asked, options.readOwnerToolPath);
     // Before any input is materialized, so a refused run reads no file either.
     const note = await checkToolVersion(call);
     const launch = launchFor(call, note);

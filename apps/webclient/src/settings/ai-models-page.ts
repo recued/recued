@@ -5,7 +5,10 @@
  * backend write path is not present in this checkout.
  */
 
-import { totalRecord } from '@recued/contracts';
+import { AiChangeCancelled, appendScheduleImpact, createAiScheduleReview } from '../connections/ai-schedule-impact.js';
+import { onTokenDayEnd, renderTokenUsage } from '../connections/ai-source-usage.js';
+import { AI_ACCOUNT_FOCUS, createAiAccountUi, type AiSourceChoice } from '../connections/ai-accounts.js';
+import { isFreePoolSource, totalRecord } from '@recued/contracts';
 import { AI_MODELS_WORKSPACE_STYLES } from './ai-models-workspace-styles.js';
 import { mountRecipeModelComparisonPanel, RECIPE_MODEL_COMPARISON_STYLES, type RecipeModelComparisonPorts } from './recipe-model-comparison-panel.js';
 import { renderAiBudgetUsage } from './ai-budget-usage.js';
@@ -159,6 +162,7 @@ export const AI_MODELS_CATALOG_MODE_SELECT_ATTR =
 // long scroll (mirrors the Housekeeping panel's tab strip). Tab state is
 // mount-local; all panels stay in the DOM and CSS toggles visibility off
 // `data-active`.
+const AI_MODELS_SOURCE_ATTR = 'data-recued-ai-models-source';
 export const AI_MODELS_TAB_ATTR = 'data-recued-ai-models-tab';
 export const AI_MODELS_TAB_PANEL_ATTR = 'data-recued-ai-models-tab-panel';
 export const AI_MODELS_PROMPT_SECTION_ATTR = 'data-recued-ai-models-prompt';
@@ -451,7 +455,7 @@ export type AiModelsLlmConfigGetCaller = () => Promise<{
   config: LlmConfigRecord;
   /** Absent on older servers, whose slot parser drops a field it does not
    *  know — so a name typed against one would be accepted and silently lost. */
-  supports?: { slot_provider_name?: boolean; pool_entry_drafts?: boolean };
+  supports?: { slot_provider_name?: boolean; pool_entry_drafts?: boolean; ai_accounts?: boolean; schedule_impact?: boolean };
 }>;
 
 /** D-174 R28 — field-level write callers. Each edits ONE slot / pool
@@ -512,6 +516,8 @@ export type AiModelsProbeTarget =
 export type AiModelsProbeSourceCaller = (args: {
   target: AiModelsProbeTarget;
   draft?: {
+    ai_connection_id?: string;
+    thinking?: 'on' | 'off';
     provider: string;
     model: string;
     api_key?: string;
@@ -592,6 +598,7 @@ export interface MountAiModelsPageOptions {
   runGetInstallOffers?: () => Promise<{ enabled: boolean }>;
   runSetInstallOffers?: (args: { enabled: boolean }) => Promise<{ enabled: boolean }>;
   runProbeLlmSource?: AiModelsProbeSourceCaller;
+  aiAccountsCaller?: import('@recued/contracts').AiAccountCaller;
   modelComparison?: RecipeModelComparisonPorts;
   runGetLlmPrompts?: AiModelsLlmPromptsGetCaller;
   runSetLlmPrompt?: AiModelsLlmPromptSetCaller;
@@ -629,6 +636,7 @@ export interface AiModelsPageMount {
    *  slot hint. */
   setModelPreference(sourceId: ChatModelSourceId): Promise<void>;
   saveByokSlot(slotKey: LlmSlotKey, patch: {
+    ai_connection_id?: string;
     provider: string;
     /** The provider's name. Present = set it (blank clears it); absent = leave
      *  the stored one alone, which is what a server too old to keep it needs. */
@@ -680,6 +688,8 @@ export interface AiModelsPageMount {
   /** D-262 § B12.3 — daily cap in REQUESTS. `null` clears to unlimited. */
   saveTranscriptionDailyRequests(limit: number | null): Promise<void>;
   addFreePoolApiEntry(entry: {
+    ai_connection_id?: string;
+    daily_cap_tokens?: number;
     id: string;
     provider: string;
     model: string;
@@ -699,6 +709,8 @@ export interface AiModelsPageMount {
    *  `api_key` keeps the saved key — which the server does only while the
    *  protocol and base URL are unchanged (`supports.pool_entry_drafts`). */
   saveFreePoolEntry(id: string, patch: {
+    ai_connection_id?: string;
+    daily_cap_tokens?: number;
     provider: string;
     model: string;
     api_key?: string;
@@ -1327,6 +1339,36 @@ export const mountAiModelsPage = (
   /** Whether this server keeps a slot's `provider_name`. The field is shown
    *  only when it does: an older server would accept the name and lose it. */
   let slotProviderNameSupported = false;
+  let accounts: ReturnType<typeof createAiAccountUi> | undefined;
+  const scheduleReview = createAiScheduleReview(doc);
+  let impactCaller: MountAiModelsPageOptions['aiAccountsCaller'];
+  const reviewChange = async (target: import('@recued/contracts').AiScheduleTarget, title: string, message: string) => {
+    if (!impactCaller) return;
+    const version = llmConfigWriteVersion, refresh = refreshVersion;
+    await scheduleReview.review(impactCaller, target, title, message);
+    if (disposed) throw new AiChangeCancelled();
+    if (version !== llmConfigWriteVersion || refresh !== refreshVersion) {
+      throw new Error('The model settings changed. Review your choice and save again.');
+    }
+  };
+  const changedCredential = (current: LlmSlotRecord, next: LlmSlotRecord) =>
+    current.ai_connection_id !== next.ai_connection_id || !!asString(next.api_key).trim()
+      || current.provider !== next.provider || asString(current.base_url) !== asString(next.base_url);
+  const destination = (next: LlmSlotRecord) => next.ai_connection_id
+    ? accounts?.label(next.ai_connection_id) ?? 'the selected account' : 'the new API key';
+  const poolMembership = (row: FreePoolEntryRecord) =>
+    row.ai_connection_id ? isFreePoolSource(row) ? 'both' as const : 'connected' as const : 'free' as const;
+  const probeAccount = (target: AiModelsProbeTarget) => opts.runProbeLlmSource
+    ? async (choice: AiSourceChoice) => {
+        const result = await opts.runProbeLlmSource!({ target, draft: {
+          provider: choice.provider, model: choice.model, ai_connection_id: choice.ai_connection_id,
+          ...(choice.base_url ? { base_url: choice.base_url } : {}),
+          ...(choice.thinking ? { thinking: choice.thinking } : {}),
+        } });
+        if (!result.ok) throw new Error(result.detail || 'The selected account could not run this model.');
+        return ['Model connected.', probePictureLine(result)].filter(Boolean).join(' ');
+      }
+    : undefined;
   let modelPreference: ChatModelDefaultRenderModel = buildChatModelDefaultModel(
     modelPrefSnapshot,
     llmConfig,
@@ -1403,6 +1445,30 @@ export const mountAiModelsPage = (
    *  read renders NOTHING rather than zeros: "0 tokens today" and "we could
    *  not ask" look identical on screen and mean opposite things. */
   let llmUsage: ServerLlmUsageResponse | null = null;
+  let usageRead = 0, readingUsage = false, usageUnavailable = false;
+  let cancelUsageReset: (() => void) | undefined;
+  const readUsage = async (redraw: boolean) => {
+    if (!opts.runGetLLMUsage) return;
+    cancelUsageReset?.();
+    const request = ++usageRead;
+    readingUsage = true;
+    usageUnavailable = false;
+    try {
+      const usage = await opts.runGetLLMUsage();
+      if (request === usageRead && !disposed) {
+        llmUsage = usage;
+        cancelUsageReset = onTokenDayEnd(doc, usage.day, () => { void readUsage(true); });
+      }
+    } catch {
+      // An older server may omit this read. Never substitute zeroes.
+      if (request === usageRead && !disposed) { llmUsage = null; usageUnavailable = redraw; }
+    } finally {
+      if (request === usageRead && !disposed) {
+        readingUsage = false;
+        if (redraw) render();
+      }
+    }
+  };
   const freePoolAddDraft: FreePoolAddDraft = {
     id: '',
     provider: 'openai-compatible',
@@ -1655,6 +1721,7 @@ export const mountAiModelsPage = (
       || embeddingsSlotSavePending
       || transcriptionSlotSavePending
       || chatSetupSubmitting
+      || accounts?.busy() === true
       || comparison?.hasInFlightWork() === true
       || cacheCard?.hasInFlightWork() === true
     );
@@ -1709,7 +1776,7 @@ export const mountAiModelsPage = (
     } catch (err) {
       if (disposed) return;
       byokSlotSavePendingKey = null;
-      saveErrors.set(slotKey, stringifyError(err));
+      if (!(err instanceof AiChangeCancelled)) saveErrors.set(slotKey, stringifyError(err));
       render();
     }
   };
@@ -1968,7 +2035,7 @@ export const mountAiModelsPage = (
       appendText(
         doc,
         section,
-        ' No AI set up yet. Add your own paid key, or a free one.',
+        accounts ? ' Choose a model in Providers to get started.' : ' No AI set up yet. Add your own paid key, or a free one.',
       );
       appendButton(
         doc,
@@ -2084,7 +2151,7 @@ export const mountAiModelsPage = (
     // Per-source hint: what "Automatic" resolves to HERE (the shipped default),
     // so the recommended choice is legible without opening the legend.
     const autoMode = CHAT_CATALOG_SMART_DEFAULT_BY_SOURCE[source];
-    const sourceWord = source === 'free_pool' ? 'the free pool' : 'your own paid key';
+    const sourceWord = source === 'free_pool' ? 'the free pool' : accounts ? 'this slot' : 'your own paid key';
     const hint = doc.createElement('span');
     hint.className = 'ai-models-hint';
     hint.textContent =
@@ -2143,15 +2210,28 @@ export const mountAiModelsPage = (
     const card = doc.createElement('div');
     card.className = 'ai-models-slot';
     card.setAttribute(AI_MODELS_CONTROL_ATTR, slotKey);
-    appendHeading(doc, card, 'h4', title);
+    appendHeading(doc, card, 'h3', title);
     renderUsageLine(card, slotKey);
-    appendText(
-      doc,
-      card,
-      slot
+    if (slot || !accounts) {
+      appendText(doc, card, slot
         ? ` ${savedSlotSource(slot)} / ${asString(slot.model) || 'model?'}`
-        : ' Not set up.',
-    );
+        : ' Not set up.');
+    }
+    if (accounts?.renderSource(card, {
+      key: slotKey, label: title, saved: slot,
+      probe: probeAccount({ kind: 'slot', slot_key: slotKey }),
+      save: (choice) => api.saveByokSlot(slotKey, choice),
+      ...(slot ? { clear: () => {
+        slotClearDialogKey = slotKey;
+        slotClearNeedsInitialFocus = true;
+        slotClearNeedsConfirmFocus = false;
+        render();
+      } } : {}),
+    })) {
+      if (slot) renderCatalogModeControl(card, slotKey);
+      parent.appendChild(card);
+      return;
+    }
     // The provider's NAME is free text and display only; it is offered only
     // when this server keeps it (an older one would accept and drop it).
     const fieldGrid = appendLayoutGroup(doc, card, 'ai-models-fields');
@@ -2489,8 +2569,9 @@ export const mountAiModelsPage = (
     title.setAttribute('id', titleId);
     const body = doc.createElement('p');
     body.setAttribute('id', bodyId);
-    body.textContent =
-      'This deletes the settings and the key from this Recued server. '
+    body.textContent = asRecord(llmConfig?.[slotKey])?.ai_connection_id
+      ? 'This clears only this slot. Your account and the other models using it will stay connected.'
+      : 'This deletes the settings and the key from this Recued server. '
       + 'You would have to type them in again.';
     panel.appendChild(body);
     if (actionError !== null) {
@@ -2519,6 +2600,9 @@ export const mountAiModelsPage = (
       },
       [[AI_MODELS_SLOT_CLEAR_CONFIRM_ATTR, slotKey]],
     );
+    if (impactCaller && !clearingThis && (slotKey === 'slot_1' || slotKey === 'slot_2')) {
+      appendScheduleImpact(impactCaller, { kind: 'slot', key: slotKey }, panel, confirm);
+    }
     if (clearingThis) {
       cancel.setAttribute('aria-disabled', 'true');
       confirm.setAttribute('aria-disabled', 'true');
@@ -2547,11 +2631,9 @@ export const mountAiModelsPage = (
   // routes to the embeddings-only setter. Lives in the Providers tab — it is
   // NOT a chat model-select option (embeddings is recipe/housekeeping-only).
   const renderEmbeddingsSlot = (parent: HTMLElement): void => {
-    const section = doc.createElement('section');
-    markControl(section, 'embeddings');
-    appendHeading(doc, section, 'h3', CONTROL_COPY.embeddings.title);
-    appendText(doc, section, CONTROL_COPY.embeddings.body);
     if (!opts.runGetLLMConfig || !opts.runSetEmbeddingsSlot) {
+      const section = doc.createElement('section');
+      markControl(section, 'embeddings');
       renderPending(section, 'embeddings');
       parent.appendChild(section);
       return;
@@ -2568,7 +2650,7 @@ export const mountAiModelsPage = (
     const card = doc.createElement('div');
     card.className = 'ai-models-slot';
     card.setAttribute(AI_MODELS_CONTROL_ATTR, 'embeddings_slot');
-    appendHeading(doc, card, 'h4', 'Embeddings slot');
+    appendHeading(doc, card, 'h3', 'Embeddings model');
     renderUsageLine(card, 'embeddings_slot');
     appendText(
       doc,
@@ -2755,7 +2837,7 @@ export const mountAiModelsPage = (
     const card = doc.createElement('div');
     card.className = 'ai-models-slot';
     card.setAttribute(AI_MODELS_CONTROL_ATTR, 'transcription_slot');
-    appendHeading(doc, card, 'h4', 'Transcription slot');
+    appendHeading(doc, card, 'h3', 'Voice transcription');
     renderUsageLine(card, 'transcription_slot');
     appendText(
       doc,
@@ -2985,9 +3067,31 @@ export const mountAiModelsPage = (
    *  differently — minutes versus midnight. */
   const renderUsageLine = (parent: HTMLElement, sourceId: string): void => {
     const row = llmUsage?.sources.find((entry) => entry.id === sourceId);
-    if (!row) return;
+    const refreshUsage = (container: HTMLElement) => {
+      const refresh = appendButton(doc, container, readingUsage ? 'Refreshing…' : 'Refresh', () => {
+        if (readingUsage) return;
+        refresh.disabled = true;
+        refresh.textContent = 'Refreshing…';
+        void readUsage(true);
+      });
+      refresh.className = 'rq-ai-refresh';
+      refresh.setAttribute('aria-label', 'Refresh usage for ' + (row?.label ?? sourceId));
+      refresh.disabled = readingUsage;
+    };
+    if (!row) {
+      if (usageUnavailable && sourceId === 'slot_1') {
+        appendText(doc, parent, 'Usage could not be refreshed.');
+        refreshUsage(parent);
+      }
+      return;
+    }
     const parts: string[] = [];
-    if (row.tokens_today !== undefined) {
+    const showMeter = row.kind === 'chat_slot' || row.kind === 'pool_entry';
+    if (showMeter && row.tokens_today !== undefined) {
+      const meter = renderTokenUsage(doc, parent, row.label, llmUsage!.day, row.tokens_today, row.limit, opts.now?.());
+      meter.setAttribute(AI_MODELS_USAGE_ATTR, sourceId);
+      refreshUsage(meter);
+    } else if (row.tokens_today !== undefined) {
       parts.push(row.limit !== undefined
         ? `${row.tokens_today.toLocaleString()} of ${row.limit.toLocaleString()} tokens today`
         : `${row.tokens_today.toLocaleString()} tokens today`);
@@ -3003,12 +3107,12 @@ export const mountAiModelsPage = (
       // owner could not reconcile with their bill.
       if (seconds > 0) parts.push(`at least ${Math.round(seconds)}s of sound heard`);
     }
-    if (row.over_limit) parts.push('you have hit the limit. It starts again at midnight UTC');
+    if (row.over_limit && !showMeter) parts.push('you have hit the limit. It starts again at midnight UTC');
     if (row.in_cooldown) parts.push('they are asking you to slow down right now');
     if (parts.length > 0) {
       const line = doc.createElement('p');
       line.className = 'ai-models-usage';
-      line.setAttribute(AI_MODELS_USAGE_ATTR, sourceId);
+      if (!showMeter) line.setAttribute(AI_MODELS_USAGE_ATTR, sourceId);
       line.textContent = ` ${parts.join(' · ')}`;
       parent.appendChild(line);
     }
@@ -3025,16 +3129,14 @@ export const mountAiModelsPage = (
     }
   };
 
-  const renderByok = (parent: HTMLElement): void => {
+  const renderByok = (parent: HTMLElement, key: LlmSlotKey): void => {
     const section = doc.createElement('section');
-    markControl(section, 'byok');
-    appendHeading(doc, section, 'h3', CONTROL_COPY.byok.title);
-    appendText(doc, section, CONTROL_COPY.byok.body);
+    // The existing paid-models link opens the first chat slot.
+    if (key === 'slot_1') markControl(section, 'byok');
     if (!opts.runGetLLMConfig || !opts.runSetLLMSlot) {
       renderPending(section, 'byok');
     } else {
-      renderSlot(section, 'slot_1');
-      renderSlot(section, 'slot_2');
+      renderSlot(section, key);
     }
     parent.appendChild(section);
   };
@@ -3261,13 +3363,15 @@ export const mountAiModelsPage = (
       doc,
       panel,
       'h4',
-      `Remove ${id} from the free pool?`,
+      getPoolEntries(llmConfig).some(entry => entry.id === id && entry.ai_connection_id)
+        ? `Remove ${id} from the model pool?` : `Remove ${id} from the free pool?`,
     );
     title.setAttribute('id', 'recued-ai-models-remove-title');
     const body = doc.createElement('p');
     body.setAttribute('id', 'recued-ai-models-remove-body');
-    body.textContent =
-      'This deletes the entry and the key from this Recued server. '
+    body.textContent = getPoolEntries(llmConfig).some((entry) => entry.id === id && entry.ai_connection_id)
+      ? 'This removes the pool entry. Your account and other models using it will stay connected.'
+      : 'This deletes the entry and the key from this Recued server. '
       + 'You would have to add them again.';
     panel.appendChild(body);
     if (actionError !== null) {
@@ -3298,6 +3402,7 @@ export const mountAiModelsPage = (
       },
       [[AI_MODELS_POOL_REMOVE_CONFIRM_ATTR, id]],
     );
+    if (impactCaller && !poolRemovePending) appendScheduleImpact(impactCaller, { kind: 'pool', id }, panel, confirm);
     if (poolRemovePending) {
       cancel.setAttribute('aria-disabled', 'true');
       confirm.setAttribute('aria-busy', 'true');
@@ -3336,7 +3441,7 @@ export const mountAiModelsPage = (
     } catch (err) {
       if (disposed) return;
       poolTogglePendingTargets.delete(id);
-      actionError = stringifyError(err);
+      if (!(err instanceof AiChangeCancelled)) actionError = stringifyError(err);
       render();
     }
   };
@@ -3392,7 +3497,7 @@ export const mountAiModelsPage = (
       if (disposed) return;
       freePoolFormPending = false;
       freePoolFormPendingId = null;
-      saveErrors.set(POOL_FORM_KEY, stringifyError(err));
+      if (!(err instanceof AiChangeCancelled)) saveErrors.set(POOL_FORM_KEY, stringifyError(err));
       render();
     }
   };
@@ -3400,6 +3505,7 @@ export const mountAiModelsPage = (
   const openFreePoolEdit = (entry: FreePoolEntryRecord): void => {
     const id = asString(entry.id);
     if (freePoolFormPending || poolEntryWritePending(id)) return;
+    accounts?.reset('pool:' + id);
     freePoolEdit = {
       id,
       draft: {
@@ -3421,8 +3527,10 @@ export const mountAiModelsPage = (
   const renderFreePool = (parent: HTMLElement): void => {
     const section = doc.createElement('section');
     markControl(section, 'free_pool');
-    appendHeading(doc, section, 'h3', CONTROL_COPY.free_pool.title);
-    appendText(doc, section, CONTROL_COPY.free_pool.body);
+    appendHeading(doc, section, 'h3', accounts ? 'Model pool' : CONTROL_COPY.free_pool.title);
+    appendText(doc, section, accounts
+      ? 'Automatic routing tries free models first. Free pool skips paid models. Choose Connected pool on a scheduled prompt or a goal to use only the accounts you add here.'
+      : CONTROL_COPY.free_pool.body);
     if (!opts.runGetLLMConfig || !opts.runUpsertFreePoolEntry) {
       renderPending(section, 'free_pool');
       parent.appendChild(section);
@@ -3433,7 +3541,7 @@ export const mountAiModelsPage = (
     renderCatalogModeControl(section, 'free_pool');
     const entries = getPoolEntries(llmConfig);
     if (entries.length === 0) {
-      appendText(doc, section, ' No free ones set up.');
+      appendText(doc, section, accounts ? ' No models in this pool yet.' : ' No free ones set up.');
     }
     // An entry being edited that has gone (removed elsewhere) ends the edit.
     if (freePoolEdit !== null && !entries.some((entry) => asString(entry.id) === freePoolEdit?.id)) {
@@ -3457,13 +3565,16 @@ export const mountAiModelsPage = (
       // D-262 follow-on — a pool entry's `daily_cap_tokens` is enforced by the
       // match resolver; until now nothing showed the number it enforced on.
       renderUsageLine(row, id);
+      if (typeof entry.ai_connection_id === 'string') {
+        appendText(doc, row, ' · ' + (accounts?.label(entry.ai_connection_id) ?? 'Disconnected account'));
+      }
       // T3-AUD-1 — what this provider's FREE tier does with the owner's data,
       // stated where they choose it rather than left in a vendor's terms page
       // they never opened. Renders for a known provider AND for an unreviewed
       // one ("we have not checked" is information); silent only for a local
       // endpoint, where nothing leaves the machine and a warning would be the
       // noise that makes real warnings ignorable.
-      const dataUse = freePoolDataUseNotice(
+      const dataUse = !isFreePoolSource(entry) ? 'Uses your connected account’s plan or credits.' : freePoolDataUseNotice(
         resolveFreePoolDataUse({
           provider: asString(entry.provider),
           base_url: asString(entry.base_url),
@@ -3567,7 +3678,32 @@ export const mountAiModelsPage = (
     const labelOf = editing === null ? 'New free-pool entry' : `Free-pool entry ${editing.id}`;
     const form = doc.createElement('div');
     form.className = 'ai-models-add-pool';
-    appendHeading(doc, form, 'h4', editing === null ? 'Add a free one' : `Edit ${editing.id}`);
+    appendHeading(doc, form, 'h4', editing === null ? (accounts ? 'Add a pool model' : 'Add a free one') : `Edit ${editing.id}`);
+    const poolKey = editing ? 'pool:' + editing.id : 'pool:add-new';
+    if (accounts?.renderSource(form, {
+      key: poolKey, label: labelOf, pool: true, saved,
+      probe: probeAccount({ kind: 'pool_entry', entry_id: editing?.id ?? suggestFreePoolEntryId({ provider: 'openai' }, takenIds) }),
+      save: async (choice) => {
+        const { thinking, daily_budget_tokens, ...fields } = choice;
+        if (editing) {
+          await api.saveFreePoolEntry(editing.id, { ...fields, thinking, daily_cap_tokens: daily_budget_tokens });
+          freePoolEdit = null;
+          poolFocusAfterRender = { attr: AI_MODELS_POOL_EDIT_ATTR, value: editing.id };
+        } else {
+          await api.addFreePoolApiEntry({ ...fields, id: '', api_key: '', daily_cap_tokens: daily_budget_tokens,
+            ...(thinking ? { thinking } : {}) });
+        }
+        accounts?.reset(poolKey);
+      },
+      ...(editing ? { cancel: () => {
+        freePoolEdit = null;
+        poolFocusAfterRender = { attr: AI_MODELS_POOL_EDIT_ATTR, value: editing.id };
+        render();
+      } } : {}),
+    })) {
+      section.appendChild(form);
+      return;
+    }
     const fieldGrid = appendLayoutGroup(doc, form, 'ai-models-fields');
     // The name is the entry's id, fixed once it is added: Edit, Disable and
     // Remove all address the entry by it.
@@ -4119,8 +4255,9 @@ export const mountAiModelsPage = (
         doc,
         section,
         'Daily tokens',
-        budgetDraft ?? String(budget.value),
-        [[AI_MODELS_BUDGET_INPUT_ATTR, 'llm.budget']],
+        // 0 is no limit, as an empty box is here and in every other limit on this page.
+        budgetDraft ?? (Number(budget.value) > 0 ? String(budget.value) : ''),
+        [['placeholder', 'Leave empty for no limit'], [AI_MODELS_BUDGET_INPUT_ATTR, 'llm.budget']],
       );
       input.type = 'number';
       input.addEventListener('input', () => {
@@ -4352,7 +4489,7 @@ export const mountAiModelsPage = (
     } catch (err) {
       if (disposed) return;
       chatSetupSubmitting = false;
-      chatSetupError = stringifyError(err);
+      if (!(err instanceof AiChangeCancelled)) chatSetupError = stringifyError(err);
       render();
     }
   };
@@ -4411,8 +4548,9 @@ export const mountAiModelsPage = (
     setupHeading.id = 'recued-chat-setup-title';
     const intro = doc.createElement('p');
     intro.className = 'ai-models-chat-setup-intro';
-    intro.textContent =
-      'Pick your provider, check the name of the AI, and add your key. You can change everything else later.';
+    intro.textContent = accounts
+      ? 'Sign in or use an API key, then choose a model. You can change it later.'
+      : 'Pick your provider, check the name of the AI, and add your key. You can change everything else later.';
     section.appendChild(intro);
 
     if (state === 'loading') {
@@ -4567,6 +4705,28 @@ export const mountAiModelsPage = (
       parent.appendChild(section);
       restoreChatSetupFocus(sourceSelect, AI_MODELS_CHAT_SETUP_SOURCE_ATTR);
       restoreChatSetupFocus(useButton, AI_MODELS_CHAT_SETUP_SUBMIT_ATTR);
+      return;
+    }
+
+    if (accounts?.renderSource(section, {
+      key: 'quick', label: 'Chat', quick: true,
+      probe: probeAccount({ kind: 'slot', slot_key: 'slot_1' }),
+      save: async (choice) => {
+        chatSetupSubmitting = true;
+        try {
+          await api.saveByokSlot('slot_1', { ...choice, speed: 'fast' });
+          if (disposed) return;
+          await persistModelPreference('slot_1');
+          finishChatSetup();
+        } catch (error) {
+          chatSetupSubmitting = false;
+          if (!(error instanceof AiChangeCancelled)) chatSetupError = stringifyError(error);
+          throw error;
+        }
+      },
+    })) {
+      appendChatSetupExits(section, false);
+      parent.appendChild(section);
       return;
     }
 
@@ -4761,14 +4921,16 @@ export const mountAiModelsPage = (
   };
 
   /** Switch the internal sub-view without rebuilding its unsaved form DOM. */
-  interface AiTabItem {
-    id: AiModelsTab;
+  interface AiTabItem<Id extends string = AiModelsTab> {
+    id: Id;
     btn: HTMLButtonElement;
     panel: HTMLElement;
   }
   let aiTabItems: AiTabItem[] = [];
 
   const ownedFocusAttrs = [
+    AI_MODELS_SOURCE_ATTR,
+    AI_ACCOUNT_FOCUS,
     AI_MODELS_PROMPT_TEXT_ATTR,
     AI_MODELS_PROMPT_POLICY_ATTR,
     AI_MODELS_PROMPT_SAVE_ATTR,
@@ -4854,6 +5016,7 @@ export const mountAiModelsPage = (
         ) => void;
       };
       if (!chatSwitch && element.getAttribute(snapshot.attr) !== snapshot.value) continue;
+      if (snapshot.attr === AI_ACCOUNT_FOCUS && element.matches?.(':disabled')) continue;
       element.focus?.({ preventScroll: true });
       if (
         snapshot.selection !== null
@@ -4867,20 +5030,132 @@ export const mountAiModelsPage = (
     return false;
   };
 
+  const selectTab = <Id extends string>(items: AiTabItem<Id>[], tab: Id): void => {
+    for (const item of items) {
+      const active = item.id === tab;
+      item.btn.setAttribute('aria-selected', String(active));
+      item.btn.setAttribute('tabindex', active ? '0' : '-1');
+      item.btn.setAttribute('data-active', String(active));
+      item.panel.setAttribute('data-active', String(active));
+    }
+  };
+
+  const addTab = <Id extends string>(
+    strip: HTMLElement, items: AiTabItem<Id>[], id: Id, label: string,
+    attr: string, activate: (id: Id) => void,
+  ): AiTabItem<Id> => {
+    const domId = `recued-ai-models-${id}`;
+    const btn = appendButton(doc, strip, label, () => activate(id), [
+      [attr, id], ['role', 'tab'], ['id', `${domId}-tab`], ['aria-controls', `${domId}-panel`],
+    ]);
+    const index = items.length;
+    btn.addEventListener('keydown', (event) => {
+      let next: number;
+      switch (event.key) {
+        case 'ArrowRight': next = (index + 1) % items.length; break;
+        case 'ArrowLeft': next = (index + items.length - 1) % items.length; break;
+        case 'Home': next = 0; break;
+        case 'End': next = items.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      activate(items[next]!.id);
+    });
+    const panel = doc.createElement('div');
+    panel.className = 'ai-models-tabpanel';
+    panel.setAttribute('id', `${domId}-panel`);
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', `${domId}-tab`);
+    const item = { id, btn, panel };
+    items.push(item);
+    return item;
+  };
+
+  type ProviderSource = ClearableSlotKey | 'free_pool';
+  let providerSource: ProviderSource = 'slot_1';
+
+  // Summaries describe the server snapshot, never unsaved credentials or a
+  // claim that the selected model passed a connection test.
+  const sourceSummary = (key: ProviderSource): string => {
+    if (!opts.runGetLLMConfig || loadErrors.some(error => error.startsWith('LLM config:'))) return 'Unavailable';
+    if (configReadPending || llmConfig === null) return 'Loading…';
+    const formKey = key === 'free_pool' ? POOL_FORM_KEY : key;
+    if (slotProbePendingKey === formKey || (key === 'free_pool' && slotProbePendingKey?.startsWith('pool:'))) {
+      return 'Testing…';
+    }
+    if (saveErrors.has(formKey)) return 'Save failed';
+    if (key === 'free_pool') {
+      if (poolRemovePending || freePoolFormPending || poolTogglePendingTargets.size) return 'Updating…';
+      const entries = getPoolEntries(llmConfig);
+      if (!entries.length) return 'Empty';
+      const enabled = entries.filter(entry => entry.enabled !== false).length;
+      return `${enabled} of ${entries.length} enabled`;
+    }
+    if (slotClearPendingKey === key) return 'Clearing…';
+    if (byokSlotSavePendingKey === key || (key === 'embeddings_slot' && embeddingsSlotSavePending)
+      || (key === 'transcription_slot' && transcriptionSlotSavePending)) return 'Saving…';
+    const slot = asRecord(llmConfig[key]);
+    return slot ? asString(slot.model) || 'Model missing' : 'Not set up';
+  };
+
+  const renderProviders = (parent: HTMLElement): void => {
+    const strip = doc.createElement('div');
+    strip.className = 'ai-models-sources';
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'Models and services');
+    parent.appendChild(strip);
+    const items: AiTabItem<ProviderSource>[] = [];
+    const activate = (key: ProviderSource): void => {
+      providerSource = key;
+      selectTab(items, key);
+      const item = items.find(item => item.id === key)!;
+      item.btn.focus?.();
+      // Keep the switcher in view with the first field on short screens.
+      // Only an explicit selection can scroll, never a background redraw.
+      const field = item.panel.querySelector?.('input, select');
+      if (field && field.getBoundingClientRect().bottom > doc.documentElement.clientHeight) {
+        strip.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+      }
+    };
+    const editor = (key: ProviderSource, label: string): HTMLElement => {
+      const { btn, panel } = addTab(strip, items, key, label, AI_MODELS_SOURCE_ATTR, activate);
+      btn.className = 'ai-models-source';
+      const summary = sourceSummary(key);
+      const status = appendText(doc, btn, summary);
+      status.setAttribute('title', summary);
+      const statusId = `recued-ai-models-${key}-summary`;
+      status.setAttribute('id', statusId);
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('aria-describedby', statusId);
+      parent.appendChild(panel);
+      return panel;
+    };
+    renderByok(editor('slot_1', 'Slot 1 · Fast'), 'slot_1');
+    if (opts.runGetLLMConfig && opts.runSetLLMSlot) {
+      renderByok(editor('slot_2', 'Slot 2 · Quality'), 'slot_2');
+    }
+    renderFreePool(editor('free_pool', 'Model pool'));
+    renderEmbeddingsSlot(editor('embeddings_slot', 'Embeddings'));
+    if (opts.runGetLLMConfig && opts.runSetTranscriptionSlot) {
+      renderTranscriptionSlot(editor('transcription_slot', 'Transcription'));
+    }
+    selectTab(items, providerSource);
+    if (comparisonHost) parent.appendChild(comparisonHost);
+    renderSlotClearDialog(parent);
+  };
+
   const activateAiTab = (tab: AiModelsTab, focus = false): void => {
     if (tab !== 'providers') comparison?.close();
     aiTab = tab;
-    for (const item of aiTabItems) {
-      const active = item.id === tab;
-      item.btn.setAttribute('aria-selected', active ? 'true' : 'false');
-      item.btn.setAttribute('tabindex', active ? '0' : '-1');
-      item.btn.setAttribute('data-active', active ? 'true' : 'false');
-      item.panel.setAttribute('data-active', active ? 'true' : 'false');
-    }
+    selectTab(aiTabItems, tab);
     if (focus) {
-      aiTabItems.find((item) => item.id === tab)?.btn.focus?.({
-        preventScroll: true,
-      });
+      const btn = aiTabItems.find(item => item.id === tab)?.btn;
+      btn?.focus?.({ preventScroll: true });
+      if (tab === 'providers') {
+        // Returning from Preference can leave the whole editor below the
+        // fold. Keep the focused section tabs visible above the draft.
+        btn?.parentElement?.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+      }
     }
   };
 
@@ -4921,10 +5196,11 @@ export const mountAiModelsPage = (
     removeChildren(dynamicHost);
     if (chatSetupMode) {
       renderChatSetup(dynamicHost);
+      if (ownedFocus?.attr === AI_ACCOUNT_FOCUS) restoreOwnedFocus(ownedFocus);
       if (readRetryOwned) {
         const target = dynamicHost.querySelector?.<HTMLElement>(
           `[${AI_MODELS_CHAT_SETUP_STATUS_ATTR}="loading"], [${AI_MODELS_CHAT_SETUP_RETRY_ATTR}], `
-          + `[${AI_MODELS_CHAT_SETUP_PROVIDER_ATTR}], [${AI_MODELS_CHAT_SETUP_SOURCE_ATTR}], `
+          + `[${AI_ACCOUNT_FOCUS}], [${AI_MODELS_CHAT_SETUP_PROVIDER_ATTR}], [${AI_MODELS_CHAT_SETUP_SOURCE_ATTR}], `
           + `[${AI_MODELS_CHAT_SETUP_SUBMIT_ATTR}], [${AI_MODELS_CHAT_SETUP_STATUS_ATTR}="ready"]`,
         );
         target?.focus?.({ preventScroll: true });
@@ -4967,51 +5243,9 @@ export const mountAiModelsPage = (
     tabStrip.setAttribute('aria-orientation', 'horizontal');
     aiTabItems = [];
     for (const tab of AI_MODELS_TABS) {
-      const tabDomId = `recued-ai-models-${tab.id}-tab`;
-      const panelDomId = `recued-ai-models-${tab.id}-panel`;
-      const btn = appendButton(
-        doc,
-        tabStrip,
-        tab.label,
-        () => {
-          setAiTab(tab.id);
-        },
-        [
-          [AI_MODELS_TAB_ATTR, tab.id],
-          ['role', 'tab'],
-          ['id', tabDomId],
-          ['aria-controls', panelDomId],
-          ['aria-selected', aiTab === tab.id ? 'true' : 'false'],
-          ['tabindex', aiTab === tab.id ? '0' : '-1'],
-          ['data-active', aiTab === tab.id ? 'true' : 'false'],
-        ],
-      );
+      const { btn, panel } = addTab(tabStrip, aiTabItems, tab.id, tab.label, AI_MODELS_TAB_ATTR, setAiTab);
       btn.className = 'ai-models-tab';
-      btn.addEventListener('keydown', (event) => {
-        const currentIndex = aiTabItems.findIndex((item) => item.id === tab.id);
-        if (currentIndex < 0) return;
-        let nextIndex: number | null = null;
-        if (event.key === 'ArrowRight') {
-          nextIndex = (currentIndex + 1) % aiTabItems.length;
-        } else if (event.key === 'ArrowLeft') {
-          nextIndex = (currentIndex - 1 + aiTabItems.length) % aiTabItems.length;
-        } else if (event.key === 'Home') {
-          nextIndex = 0;
-        } else if (event.key === 'End') {
-          nextIndex = aiTabItems.length - 1;
-        }
-        if (nextIndex === null) return;
-        event.preventDefault();
-        setAiTab(aiTabItems[nextIndex]!.id);
-      });
-
-      const panel = doc.createElement('div');
-      panel.className = 'ai-models-tabpanel';
       panel.setAttribute(AI_MODELS_TAB_PANEL_ATTR, tab.id);
-      panel.setAttribute('id', panelDomId);
-      panel.setAttribute('role', 'tabpanel');
-      panel.setAttribute('aria-labelledby', tabDomId);
-      aiTabItems.push({ id: tab.id, btn, panel });
     }
     dynamicHost.appendChild(tabStrip);
 
@@ -5033,12 +5267,7 @@ export const mountAiModelsPage = (
 
     renderModelPreference(panels.preference);
     renderChatBehaviour(panels.preference);
-    renderByok(panels.providers);
-    renderFreePool(panels.providers);
-    if (comparisonHost) panels.providers.appendChild(comparisonHost);
-    renderEmbeddingsSlot(panels.providers);
-    renderTranscriptionSlot(panels.providers);
-    renderSlotClearDialog(panels.providers);
+    renderProviders(panels.providers);
     renderPrompts(panels.prompts);
     if (llmUsage) renderAiBudgetUsage(panels.usage, llmUsage);
     renderAiPolicy(panels.usage);
@@ -5088,6 +5317,11 @@ export const mountAiModelsPage = (
         value: 'provider',
         selection: null,
       });
+      if (!focusRestored && freePoolEdit) {
+        focusRestored = restoreOwnedFocus({
+          attr: AI_ACCOUNT_FOCUS, value: 'pool:' + freePoolEdit.id + '/authentication', selection: null,
+        });
+      }
     }
     if (!focusRestored) focusRestored = restoreOwnedFocus(ownedFocus);
     if (!focusRestored && comparisonFocus && aiTab === 'providers') {
@@ -5232,6 +5466,17 @@ export const mountAiModelsPage = (
             llmConfig = cloneConfig(snapshot.config);
             slotProviderNameSupported = snapshot.supports?.slot_provider_name === true;
             poolDraftsSupported = snapshot.supports?.pool_entry_drafts === true;
+            impactCaller = snapshot.supports?.schedule_impact ? opts.aiAccountsCaller : undefined;
+            if (snapshot.supports?.ai_accounts && opts.aiAccountsCaller) {
+              // Slot and pool edits update the local config between account list reads.
+              accounts ??= createAiAccountUi(doc, opts.aiAccountsCaller, render, id => [
+                ...(['slot_1', 'slot_2'] as const).filter(key => getSlot(llmConfig, key)?.ai_connection_id === id),
+                ...getPoolEntries(llmConfig).filter(entry => entry.ai_connection_id === id).map(entry => 'pool:' + entry.id),
+              ]);
+              return accounts.load();
+            }
+            accounts?.dispose();
+            accounts = undefined;
           })
           .catch((err) => {
             if (!isCurrentRefresh() || configWriteVersion !== llmConfigWriteVersion) return;
@@ -5239,17 +5484,7 @@ export const mountAiModelsPage = (
           }),
       );
     }
-    if (opts.runGetLLMUsage) {
-      tasks.push(
-        opts.runGetLLMUsage()
-          .then((usage) => { if (isCurrentRefresh()) llmUsage = usage; })
-          // ⛔ SOFT, unlike the config read above. A server too old to answer,
-          // or one with no tracker wired, must not put an error banner on a
-          // page that is otherwise working — the usage lines simply do not
-          // render, which is honest: nothing was learned, so nothing is shown.
-          .catch(() => { if (isCurrentRefresh()) llmUsage = null; }),
-      );
-    }
+    if (opts.runGetLLMUsage) tasks.push(readUsage(false));
     if (!chatSetupMode && opts.runGetConfigSchema) {
       tasks.push(
         opts.runGetConfigSchema()
@@ -5297,6 +5532,10 @@ export const mountAiModelsPage = (
     // A read begun before this confirmed write must not restore its old
     // snapshot (or report its failure against the newly saved config).
     llmConfigWriteVersion += 1;
+    // Re-read limits after a write, including a new credential on the same
+    // source. An earlier usage request cannot restore the old budget.
+    llmUsage = null;
+    void readUsage(true);
     llmConfig = cloneConfig(next);
     recomputeModelPreference();
     render();
@@ -5343,8 +5582,11 @@ export const mountAiModelsPage = (
       const carry = { ...current };
       delete carry.has_key;
       delete carry.api_key;
+      delete carry.ai_connection_id;
+      delete carry.ai_connection_status;
       const nextSlot: LlmSlotRecord = {
         ...carry,
+        ...(patch.ai_connection_id ? { ai_connection_id: patch.ai_connection_id } : {}),
         provider: patch.provider.trim(),
         model: patch.model.trim(),
         // Blank => empty string: the server PRESERVES the existing key (the
@@ -5404,6 +5646,11 @@ export const mountAiModelsPage = (
       }
       // Field-level write: only this slot crosses the wire, so a concurrent
       // edit to the OTHER slot can't clobber it (vs the old whole-blob save).
+      if (impactCaller && getSlot(llmConfig, slotKey) && changedCredential(current, nextSlot)) {
+        const label = slotKey === 'slot_1' ? 'Slot 1' : 'Slot 2';
+        await reviewChange({ kind: 'slot', key: slotKey }, 'Change the account for ' + label + '?',
+          'Future runs through this slot will use ' + destination(nextSlot) + ' and may spend its credits. Today’s token count stays with the slot.');
+      }
       await opts.runSetLLMSlot({ slot_key: slotKey, slot: nextSlot });
       // Mirror the server's redacted shape locally: drop the api_key marker
       // and carry `has_key`, computed the same way the server resolves the
@@ -5415,12 +5662,12 @@ export const mountAiModelsPage = (
       const sameContext =
         asString(current.provider) === nextSlot.provider
         && asString(current.base_url) === asString(nextSlot.base_url);
-      const localHasKey = keyProvided || (current.has_key === true && sameContext);
+      const localHasKey = !patch.ai_connection_id && (keyProvided || (current.has_key === true && sameContext));
       const next = cloneConfig(llmConfig);
-      if (localHasKey) {
+      if (localHasKey || patch.ai_connection_id) {
         const localSlot: LlmSlotRecord = { ...nextSlot };
         delete localSlot.api_key;
-        localSlot.has_key = true;
+        localSlot.has_key = localHasKey;
         next[slotKey] = localSlot;
       } else {
         // A blank key with a CHANGED provider/base_url leaves the slot with no
@@ -5438,6 +5685,7 @@ export const mountAiModelsPage = (
       }
       invalidateSourceProbe(slotKey);
       await opts.runSetLLMSlot({ slot_key: slotKey, slot: null });
+      accounts?.reset(slotKey);
       const next = cloneConfig(llmConfig);
       next[slotKey] = null;
       byokSlotDrafts.delete(slotKey);
@@ -5621,6 +5869,8 @@ export const mountAiModelsPage = (
         provider: entry.provider,
         model: entry.model,
         api_key: entry.api_key,
+        ...(entry.ai_connection_id ? { ai_connection_id: entry.ai_connection_id } : {}),
+        ...(entry.daily_cap_tokens ? { daily_cap_tokens: entry.daily_cap_tokens } : {}),
         speed: entry.speed ?? 'fast',
         supports_json: entry.supports_json ?? true,
         enabled: entry.enabled ?? true,
@@ -5638,7 +5888,7 @@ export const mountAiModelsPage = (
       // Mirror the redacted server shape locally — drop the plaintext key and
       // carry `has_key`, so page state matches what a re-read returns and the
       // typed secret doesn't linger in the local config clone.
-      const localEntry: FreePoolEntryRecord = { ...record, has_key: true };
+      const localEntry: FreePoolEntryRecord = { ...record, has_key: !entry.ai_connection_id };
       delete localEntry.api_key;
       const next = cloneConfig(llmConfig);
       const pool = getPoolEntries(next).filter((row) => asString(row.id) !== id);
@@ -5658,8 +5908,15 @@ export const mountAiModelsPage = (
       const carry: FreePoolEntryRecord = { ...current };
       delete carry.has_key;
       delete carry.api_key;
+      delete carry.ai_connection_id;
+      delete carry.ai_connection_status;
+      if (patch.daily_cap_tokens !== undefined) {
+        if (patch.daily_cap_tokens > 0) carry.daily_cap_tokens = patch.daily_cap_tokens;
+        else delete carry.daily_cap_tokens;
+      }
       const record: FreePoolEntryRecord = {
         ...carry,
+        ...(patch.ai_connection_id ? { ai_connection_id: patch.ai_connection_id } : {}),
         id,
         type: 'api',
         provider: patch.provider.trim(),
@@ -5695,6 +5952,10 @@ export const mountAiModelsPage = (
         if (patch.thinking === null) delete record.thinking;
         else record.thinking = patch.thinking;
       }
+      if (impactCaller && record.enabled && (changedCredential(current, record) || poolMembership(current) !== poolMembership(record))) {
+        await reviewChange({ kind: 'pool', id, next: poolMembership(record) }, 'Change the account for ' + id + '?',
+          'Future pool runs may use ' + destination(record) + '. Changing this model can also change which pools can use it.');
+      }
       await opts.runUpsertFreePoolEntry({ entry: record });
       invalidatePoolEntryProbe(id);
       const keyProvided = asString(record.api_key).length > 0;
@@ -5702,7 +5963,7 @@ export const mountAiModelsPage = (
         && asString(current.base_url) === asString(record.base_url);
       const localEntry: FreePoolEntryRecord = {
         ...record,
-        has_key: keyProvided || (current.has_key === true && sameContext),
+        has_key: !patch.ai_connection_id && (keyProvided || (current.has_key === true && sameContext)),
       };
       delete localEntry.api_key;
       const next = cloneConfig(llmConfig);
@@ -5716,6 +5977,12 @@ export const mountAiModelsPage = (
     setFreePoolEntryEnabled: async (id, enabled) => {
       if (!opts.runSetFreePoolEntryEnabled) {
         throw new Error('AI / Models: server.setFreePoolEntryEnabled caller is not wired');
+      }
+      const current = getPoolEntries(llmConfig).find(row => row.id === id);
+      if (impactCaller && current && current.enabled !== enabled) {
+        await reviewChange({ kind: 'pool', id, ...(enabled ? { next: poolMembership(current) } : {}) },
+          (enabled ? 'Enable ' : 'Disable ') + id + '?',
+          enabled ? 'Scheduled prompts and goals set to the connected pool may start using this model.' : 'This model will no longer be available to scheduled prompts and goals.');
       }
       await opts.runSetFreePoolEntryEnabled({ id, enabled });
       const next = cloneConfig(llmConfig);
@@ -5899,6 +6166,9 @@ export const mountAiModelsPage = (
       sourceProbeVersions.clear();
       for (const unsubscribe of unsubscribers) unsubscribe();
       if (cacheCard !== null) cacheCard.dispose();
+      cancelUsageReset?.();
+      scheduleReview.dispose();
+      accounts?.dispose();
       comparison?.dispose();
       poolRemoveFocusTrap?.release();
       poolRemoveFocusTrap = null;
@@ -6089,6 +6359,8 @@ export const AI_MODELS_PAGE_STYLES = `
 }
 [${AI_MODELS_PAGE_ATTR}] .ai-models-confirm-dialog {
   width: min(100%, 440px);
+  max-height: 90dvh;
+  overflow-y: auto;
   box-sizing: border-box;
   border: 1px solid var(--border-strong);
   border-radius: 10px;

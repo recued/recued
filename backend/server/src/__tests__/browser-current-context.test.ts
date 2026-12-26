@@ -39,6 +39,43 @@ const call = (result: unknown, args: Record<string, unknown> = { page }, tool = 
 const packet = (calls: ChatPriorToolCall[], dedup = true) => composeChatMainTurnPromptParts({ available_tools: [{ recipe_slug: 'recued-core/act-on-web-page' }],
   content: { chat_tail: [], user_message: 'Use my browser.' }, prior_tool_calls: calls, deduplicate_browser_reads: dedup });
 
+it('points back to a complete reopened dialog through dismissal, without declaring a save or repeating field values', () => {
+  const dialog = '<div role="dialog" aria-modal="true"><h3>Record</h3><form><input ref="e2" value="PRIVATE">'
+    + '<button ref="e3" type="submit">Apply</button><button ref="e4" type="button">Close</button></form></div>';
+  const list = '<main><button ref="e1" type="button">Details</button></main>';
+  const act = (html: string, ref?: string, loading = false, document = page, edit = false) => {
+    const captured = read(html, document, loading);
+    captured.read_state.settled = !loading;
+    const steps = [...(edit ? [{ do: 'type', ref: 'e2', value: 'PRIVATE' }] : []),
+      ...(ref ? [{ do: 'click', ref }] : []), { do: 'read', form: 'outline' }];
+    const state = ref && browserPostActionState({ after_step: steps.length - 1,
+      target: { source: 'kept_read', tag: 'button', ref, type: ref === 'e3' ? 'submit' : 'button',
+        label: ref === 'e3' ? 'Apply' : ref === 'e4' ? 'Close' : 'Details' },
+      action_status: 'acknowledged', check_status: 'not_requested', application_outcome: 'unverified',
+      before_page: document, current_page: document, transition: 'same_document' }, captured);
+    return call({ recipe_id: 'act-on-web-page', success: true, ...(state ? { browser_state: state } : {}), errors: [],
+      output: { render: [{ type: 'json', data: { ...(state ? { post_action: state } : {}),
+        tabs: [{ page: document, url, reads: [{ ...captured, step: steps.length }] }] } }] } },
+    { page: document, steps }, 'act-on-web-page');
+  };
+  const current = (history: ChatPriorToolCall[], request = 'Change the record, save it and reopen it to verify the values.') =>
+    JSON.parse(composeChatMainTurnPromptParts({ available_tools: [], content: { chat_tail: [], user_message: request },
+      prior_tool_calls: history, deduplicate_browser_reads: true }).body).browser_context?.dialog_readback;
+  const open = act(dialog, 'e1'), submit = act(list, 'e3', true, page, true);
+  const saved = [open, submit, act(list)];
+  expect(current(saved)).toBeUndefined();
+  const checked = [...saved, open];
+  const review = current(checked);
+  expect(review).toMatchObject({ source_call: 4, observation_id: expect.stringMatching(/^c4:r/), submit_call: 2, page_read_call: 3 });
+  expect(JSON.stringify(review)).not.toContain('PRIVATE');
+  expect(current([...checked, act(list, 'e4')])).toMatchObject({ source_call: 4, observation_id: review.observation_id });
+  expect(current(checked, 'Update the record and then edit another.')).toBeUndefined();
+  expect(current([open, submit, open])).toBeUndefined();
+  expect(current([...saved, act(dialog, 'e1', true)])).toBeUndefined();
+  expect(current([...saved, act(dialog, 'e1', false, '7:OTHER')])).toBeUndefined();
+  expect(current([...checked, act(list, 'e3', false, page, true)])).toBeUndefined();
+});
+
 it('keeps captured HTML IDs and same-document fragment addresses beside their owning refs', () => {
   const markup = '<nav><a ref="e1" id="local-contact" href="#office">Contact</a></nav>'
     + '<aside><a ref="e2" id="directory" href="/support#office">Contact</a></aside>'

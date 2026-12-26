@@ -134,7 +134,8 @@ describe('every program the server starts for others goes through envForOthers',
     'update/release-config.ts': "asks the downloaded server binary for its --version",
     'update/schema-compat.ts': "boots a release's own server binary on an empty realm, with PATH, a throwaway "
       + 'HOME and TMPDIR, and nothing inherited',
-    'mcp-stdio-spawner.ts': "passes PATH, HOME and the connection's own variables, and inherits nothing",
+    'mcp-stdio-spawner.ts': "passes PATH, HOME, on Windows the app-data and program folders, and the connection's own variables, and "
+      + 'inherits nothing',
     'execution/resource-progress-source.ts': 'ps',
     'lifecycle/supervisor.ts': 'ps',
     'lifecycle/process-identity.ts': 'ps, with only PATH, TZ and LC_ALL',

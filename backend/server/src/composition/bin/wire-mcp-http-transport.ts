@@ -54,6 +54,7 @@ import {
 } from '../../mcp-recipe-callback.js';
 import { MCP_TOOLS_LIST_CHANGED_METHOD, readMcpRequestProtocolVersion } from '@recued/ingredients/mcp-protocol.js';
 import type { FormDefinitionReader } from '../../form-contract-gate.js';
+import { grantedRecipeTools } from '../../recipe-tools.js';
 import { createMcpHttpDispatch, type McpDeps } from '../../mcp-server.js';
 import type { LoadCollectionRecord } from '../../mcp/timeline.js';
 import type { ContactEngagementsResolveDeps } from '../../contact-engagements-rpc-handler.js';
@@ -137,6 +138,8 @@ export interface McpDoorDeps {
   readonly verifier: McpBearerVerifier;
   readonly dispatch: McpDispatch;
   readonly resolveConcurrencyLimit: McpConcurrencyLimitResolver;
+  /** Whether a key is looked up by its hash rather than checked by Argon2id. The network door alone asks. */
+  readonly cheapToVerify?: (bearer: string) => boolean;
   /** MCP 2026-07-28 `subscriptions/listen`. Built over the SAME `dispatch`
    *  below, so a catalog fingerprint travels the identical authority path a
    *  client's own `tools/list` does — bearer resolution, bound-contract
@@ -295,6 +298,9 @@ export const composeMcpHttpTransport = (
 
   const verifier: McpBearerVerifier = async (tok: string): Promise<boolean> =>
     (await resolveBearer(tok)) !== null;
+  // ⛔ By the shape `resolveBearer` reads FIRST, never by a door key's prefix: `recued_<9 characters>.<44 characters>` begins
+  // like a door key and costs an Argon2id.
+  const cheapToVerify = (bearer: string): boolean => parseStructuredBearer(bearer) === null;
 
   // ── D-411 slice 2: a saved key's principal, for the local door alone ──────
   const savedKeyNonce = randomBytes(18).toString('base64url');
@@ -638,7 +644,11 @@ export const composeMcpHttpTransport = (
           record.peer_handle && record.peer_handle.length > 0
             ? record.peer_handle
             : `inbound_${record.token_id}`,
+        appName: record.label,
         inboundTokenAuthorize,
+        grantedRecipes: () => grantedRecipeTools(deps.executeDeps.recipeStore, record.grants, {
+          customer: boundContractActive === true && admittedSellerCustomer !== null,
+        }),
         ...(handshakeEra
           ? (() => {
               const authorizeCallback = callbackAuthorizerFor(record);
@@ -711,6 +721,7 @@ export const composeMcpHttpTransport = (
       verifier,
       dispatch,
       resolveConcurrencyLimit,
+      cheapToVerify,
       subscriptions: doorSubscriptions(dispatch, resolveBearer),
     },
     localMcpDeps: {

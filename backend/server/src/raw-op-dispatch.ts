@@ -103,6 +103,7 @@ import {
   TIER1_HOLD_CATALOG_SLUG,
   deriveDispatchScope,
   executionSourceContractId,
+  goalWakeOf,
   ownerApprovesCallsOf,
   isDoorDispatchSource,
   executionSourceHasContract,
@@ -110,9 +111,11 @@ import {
   isPreflightRequiredSignal,
   mergeValueLabels,
   parseOpId,
+  parsePlatformRecordTargetId,
   PlatformRecordIdError,
   QualifiedWorkEntityIdError,
   resolveSessionGrantOffer,
+  reviewedEachTime,
   routePlatformRecordOperationArgs,
   routeQualifiedWorkEntityOperationArgs,
   stampPlatformRecordIds,
@@ -141,6 +144,7 @@ import type {
   ExecutionContext,
 } from '@recued/engine';
 import { runCatalogOperation, resolveCatalogRecordsPath } from '@recued/engine';
+import { AppChangeError, appChangeOutcome } from './app-change-error.js';
 
 /** `StepMeta | undefined` — the 8th positional arg of `runCatalogOperation`.
  *  Derived rather than imported because `@recued/engine` does not re-export
@@ -148,10 +152,13 @@ import { runCatalogOperation, resolveCatalogRecordsPath } from '@recued/engine';
 type RawOpStepMeta = Parameters<typeof runCatalogOperation>[7];
 import type { CheckpointStore } from '@recued/storage';
 import { buildPackOpResolution } from './pack-inventory.js';
+import { fieldsAsListed, fieldsWithNoPlace, noPlaceRefusal } from './raw-op-fields.js';
+import { declaredOpId } from './raw-op-tool-catalog.js';
 import { heldPeopleValueLabels } from './held-people-labels.js';
 import { heldRecordArgument, heldRecordValueLabels } from './held-record-labels.js';
 import { liveVendorRegistry } from './connection-convention-families.js';
 import { resolveConnectionVendor } from './storage/connection-store.js';
+import { askOverMessageGap, directMessageGaps, heldGapWarnings } from './message-gaps.js';
 import type { OpAdmissionGate } from './op-admission-gate.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { connectionBaseUrlFromConfig } from './execute-handler.js';
@@ -180,11 +187,15 @@ import { gatherOpKey, tier1GatherOpKey, type DeferredHold } from './chat-gather.
 import { SERVER_PAUSED_DETAIL } from './pause-approval.js';
 import { chainFoundOfRequest, createRawOpChainRuleAdmission, teachesChains } from './chain-evidence.js';
 import { conversationCarriesOn } from './chat-carries-on.js';
+import { carriersOf, carriesPack, packConnectionChoices, type PackConnectionChoice } from './pack-connection-choices.js';
+import { effectiveSlotDefault } from './pack-connection-outcomes.js';
+import { bindingsForCatalogs } from './storage/connection-catalog-binding-store.js';
+import { personAskWaitsUntil } from './storage/owner-check-person-store.js';
 
 /** The reserved op-args key naming the enrolled connection a raw op binds
- *  (Model 1). Stripped from the op args before dispatch; the Inc D catalog tool
- *  schema advertises it (ideally an enum of the catalog's enrolled
- *  connections). An op arg that genuinely needs a field named `connection`
+ *  (Model 1). Stripped from the op args before dispatch; the catalog tool schema
+ *  advertises it (to the owner's chat as an enum of the pack's connections, where
+ *  it has several). An op arg that genuinely needs a field named `connection`
  *  cannot coexist with raw exposure in v1 — the reservation is the documented
  *  tradeoff of Model 1. */
 export const RAW_OP_CONNECTION_ARG = 'connection';
@@ -303,6 +314,7 @@ export type RawOpDispatchDeps = Pick<
   | 'aiAutomationCaseHeld'
   | 'mayResumeCommentReply'
   // D-410 slice 6 — the case's sender, for a lookup a case's turn makes (`case.lookup`).
+  | 'aiAutomationBookingAllowed'
   | 'aiAutomationCaseSender'
   // D-410 slice 11 — the case told when a call held to its sender is refused for someone else's record.
   | 'aiAutomationCaseRefused'
@@ -388,6 +400,20 @@ export interface RawOpDispatchRequest {
   /** D-410 part 5c, step 3b — the options a case's booking call runs with (`aiAutomationCaseBookingOptions`): its
    *  automation's grid decided it at its case, so the gate does not decide it again. Only the case's own tool sets them. */
   stepOptions?: StepOptions;
+  /** D-419 slice 3 — set for a goal's own turn: told where the op would be held, before anything is minted. */
+  askFirst?: RawOpAskFirst;
+}
+
+/** D-419 slice 3 — who keeps a record of what it asks its owner (a goal), told before a call is held for them. */
+export interface RawOpAskFirst {
+  /** The call by its action's name ("Create a deal"), under the id it will be held by, with the arguments it is held with:
+   *  the app's own ids, by which another approval is seen to hold the same record. It says why the call asks, for its
+   *  approval, or refuses it: then nothing is held and nobody is asked. */
+  readonly before: (hold: { readonly run_id: string; readonly name: string; readonly args: Record<string, unknown> }) => Promise<
+    | { readonly ok: true; readonly rows: NonNullable<import('@recued/contracts').PreflightCheckpointContext['ai_automation_rows']> }
+    | { readonly ok: false; readonly detail: string }>;
+  /** No hold came of it after all: its owner was never asked. */
+  readonly unasked: (run_id: string) => void;
 }
 
 /** The outcome of a raw-op dispatch — a discriminated union so the route maps
@@ -431,13 +457,15 @@ export type RawOpDispatchOutcome =
       /** Two id families refuse here and each keeps its own codes — D-254 kept
        *  the platform-record codes distinct from the work-entity ones so a
        *  reader chasing one is never sent to the other router. */
-      code?: QualifiedWorkEntityIdError['code'] | PlatformRecordIdError['code'];
+      code?: QualifiedWorkEntityIdError['code'] | PlatformRecordIdError['code'] | 'field_has_no_place' | 'connection_to_name';
       /** Work-entity refusals only: the tool to retry with. A platform-record
        *  mismatch retries the SAME tool against another connection, which the
        *  message names instead. */
       retry_with?: string;
       expected_source?: string;
       actual_source?: string;
+      /** D-419 slice 3 — whoever keeps a record of its asks said no (`askFirst`): nothing was attempted. */
+      blocked?: true;
     };
 
 /** Terminal observation produced when an owner answer resumes a raw MCP op.
@@ -447,7 +475,7 @@ export type RawOpDispatchOutcome =
 export type RawOpResumeOutcome =
   | { kind: 'completed'; result: unknown }
   | { kind: 'failed'; code: string; message: string }
-  | { kind: 'in_doubt'; code: string; message: string }
+  | { kind: 'in_doubt'; code: string; message: string; app_error?: string }
   | { kind: 'skipped'; reason: string };
 
 /** D-410 slice 10 — why an unstopped go claimed nothing: its hold asks instead now, or is not a Tier-1 hold for its
@@ -509,11 +537,66 @@ export const dispatchRawOp = (
   () => dispatchRawOpOnce(deps, req),
 );
 
+/** Who is told no connection's name, so names none: an AI app (D-418), and a goal's own turn (D-419 slice 3). */
+const isToldNoConnection = (source: ExecutionSource): boolean => source.channel === 'mcp' || goalWakeOf(source) !== undefined;
+
+/** D-428 § 5.3 (7) — the owner's own chats, which are shown the names of the connections (D-320, ruling 12): in the list of
+ *  the actions (`chat-tool-handlers.ts`) and by a call that is refused. */
+export const isShownConnections = (gate: Pick<OpAdmissionGate, 'isOwnerGoverned'> | undefined, source: ExecutionSource): boolean =>
+  !isToldNoConnection(source) && (gate?.isOwnerGoverned(source) ?? source.actor === 'user_self');
+
+/** D-418 — the connection a call uses when it names none: an AI app cannot know a name (D-320, ruling 12), and the owner's
+ *  chat is asked for one only where there is a choice. As in a recipe's run: the one its record's id names (ruling 20d),
+ *  else the pack's own. Undefined when none is set up, or several are and the owner chose no default. */
+const unnamedConnection = (
+  deps: RawOpDispatchDeps, catalog: string, idArg: string | undefined, args: Record<string, unknown>,
+): string | undefined => {
+  const { contractScan, connectionOperationProfiles } = deps;
+  if (contractScan === undefined || connectionOperationProfiles === undefined) return undefined;
+  const setUp = carriersOf(connectionOperationProfiles.list(), catalog);
+  const record = idArg === undefined ? null : parsePlatformRecordTargetId(args[idArg]);
+  if (record !== null && setUp.has(record.connection_name)) return record.connection_name;
+  return effectiveSlotDefault(contractScan, [catalog], bindingsForCatalogs(contractScan, [catalog]), setUp);
+};
+
+/** ⛔ A name in another form is no name left out: a call with `["aux"]` went to the default account. ⚠ Model-facing, as below. */
+const CONNECTION_NOT_A_NAME = '"connection" must be the name of one connection, as plain text, so nothing was done.';
+
+const NO_CONNECTION_TO_USE = 'No connection was named, and this pack has no default one. Ask the user which connection to use, '
+  + 'and pass its name as "connection". They can also choose a default in Recued: Packs, then this pack.';
+
+/** The same for a goal's own turn, which has nobody to ask now. ⚠ Model-facing: internal design notes. */
+const NO_CONNECTION_FOR_GOAL = 'This pack has several connections and none of them is its default, so nothing was done. Leave the user a task: '
+  + 'to choose the default connection in Recued, in Packs, then this pack.';
+
+/** A goal's call that names another account of an app than its pack uses, or a record of one. ⚠ Model-facing, as above. */
+const OTHER_CONNECTION_FOR_GOAL = 'A goal works only with the connection its pack uses, the one the user chose in Recued. This call names another, '
+  + 'or a record of another, so nothing was done. Leave "connection" out.';
+
+/** D-428 § 5.3 (7) — the same for the owner's own chat, with the names it may be shown: a call that names none where the pack
+ *  has no default, or names one the pack does not have. ⚠ Model-facing, as above. */
+const ownConnectionRefusal = (named: string, choices: readonly PackConnectionChoice[]): string => {
+  if (choices.length === 0) {
+    return 'No connection is set up for this pack, so nothing was done. The user can set one up in Recued: Packs, then this pack.';
+  }
+  const inWords = (one: PackConnectionChoice): string =>
+    one.display_name === one.connection_name ? one.connection_name : `${one.connection_name} (${one.display_name})`;
+  const start = named === ''
+    ? 'This pack has several connections and none of them is its default, so nothing was done.'
+    : `This pack has no connection called "${named.slice(0, 80)}", so nothing was done.`;
+  const theDefault = choices.find((one) => one.is_default);
+  const others = choices.filter((one) => one !== theDefault).map(inWords).join(', ');
+  return theDefault !== undefined
+    ? `${start} Leave "connection" out to use ${inWords(theDefault)}${others === '' ? '' : `, or name another one it has: ${others}`}.`
+    : `${start} It has ${others}. Ask the user which one to use, and pass its name as "connection". They can also choose a default in `
+      + 'Recued: Packs, then this pack.';
+};
+
 const dispatchRawOpOnce = async (
   deps: RawOpDispatchDeps,
   req: RawOpDispatchRequest,
 ): Promise<RawOpDispatchOutcome> => {
-  const { opId, args, executionSource } = req;
+  const { opId, executionSource } = req;
 
   // 1-3 — resolve the op id → its installed pack's catalog binding + manifest,
   //       §8-fence cli/service (shared with the resume path).
@@ -521,13 +604,34 @@ const dispatchRawOpOnce = async (
   if (resolved.kind !== 'ok') return { kind: 'refused', message: resolved.message };
   const { binding, manifest, operation } = resolved;
 
+  // 3b — 2026-12-22 — its fields by the names the op lists, before anything reads
+  //      them: what is admitted, asked, held and sent is one and the same call.
+  const args = fieldsAsListed(manifest, operation, req.args, [RAW_OP_CONNECTION_ARG]);
+
   // 4 — connection resolution (Model 1): strip the reserved `connection` arg;
   //     the remainder are the op args. Done BEFORE admission (Inc B-writes) so a
   //     HELD write freezes the exact op args + connection onto its checkpoint.
-  //     A connection-needing op with none fails closed at the gateway
-  //     (`no_connection_profile`); ai/storage ops pass ''.
+  //     A connection-needing op with none fails closed: an app's, a goal's and the
+  //     owner's chat's below, once it is known to have the op, any other at the
+  //     gateway (`no_connection_profile`); ai/storage ops pass ''.
   const { [RAW_OP_CONNECTION_ARG]: connectionRaw, ...rawOpArgs } = args;
-  const connectionName = typeof connectionRaw === 'string' ? connectionRaw : '';
+  if (manifest.kind === 'connection' && connectionRaw !== undefined && connectionRaw !== null && typeof connectionRaw !== 'string') {
+    return { kind: 'refused', code: 'connection_to_name', message: CONNECTION_NOT_A_NAME };
+  }
+  const named = typeof connectionRaw === 'string' ? connectionRaw : '';
+  // D-428 § 5.3 (7) — in the owner's own chat a pack with nothing on its list uses the one connection that serves it, as a
+  // run of the owner's does.
+  const shown = manifest.kind === 'connection' && isShownConnections(deps.opAdmissionGate, executionSource);
+  const choices = (): readonly PackConnectionChoice[] => packConnectionChoices(deps)(manifest, binding.catalog_slug);
+  const connectionName = named !== '' || !(shown || isToldNoConnection(executionSource)) ? named
+    : unnamedConnection(deps, binding.catalog_slug, manifest.operations?.[operation]?.record_id_arg, rawOpArgs)
+      ?? (shown ? choices().find((one) => one.is_default)?.connection_name : undefined) ?? '';
+  // D-419 slice 3 — the owner ticked an app for the goal, and which of its accounts it uses is theirs to choose, in its
+  // pack: a name the goal's AI read somewhere, or a record's id, opens no other.
+  if (connectionName !== '' && manifest.kind === 'connection' && goalWakeOf(executionSource) !== undefined) {
+    const own = unnamedConnection(deps, binding.catalog_slug, undefined, {});
+    if (own !== connectionName) return { kind: 'refused', message: own === undefined ? NO_CONNECTION_FOR_GOAL : OTHER_CONNECTION_FOR_GOAL };
+  }
   let opArgs: Record<string, unknown>;
   try {
     opArgs = routeQualifiedWorkEntityOperationArgs({
@@ -593,7 +697,7 @@ const dispatchRawOpOnce = async (
     manifest,
     operation,
     executionSource,
-    args: req.args,
+    args,
     connectionName,
     ...(req.contractSnapshot !== undefined ? { contractSnapshot: req.contractSnapshot } : {}),
   });
@@ -610,6 +714,21 @@ const dispatchRawOpOnce = async (
             + 'Ask the owner to grant it on this door, or use a permitted operation.',
     };
   }
+  // D-418 — said only once the app is known to have the action.
+  if (connectionName === '' && isToldNoConnection(executionSource) && manifest.kind === 'connection') {
+    return { kind: 'refused', message: executionSource.channel === 'mcp' ? NO_CONNECTION_TO_USE : NO_CONNECTION_FOR_GOAL };
+  }
+  if (shown && deps.connectionOperationProfiles !== undefined
+    && !carriesPack(deps.connectionOperationProfiles.get(connectionName), binding.catalog_slug)) {
+    // With a code, Chat reads that its arguments were wrong: nothing went out, so the owner is not warned that it may have.
+    return { kind: 'refused', code: 'connection_to_name', message: ownConnectionRefusal(connectionName, choices()) };
+  }
+  // 2026-12-23 — nor is a call sent, or its owner asked, with a field that would be lost on the way. Said only once the
+  // caller is known to have the action: anyone else reads that it is not available, and nothing of its fields.
+  const lost = fieldsWithNoPlace(manifest, operation, opArgs);
+  if (lost.length > 0) {
+    return { kind: 'refused', code: 'field_has_no_place', message: noPlaceRefusal(manifest, operation, lost, executionSource.channel === 'mcp') };
+  }
   // D-329 — an AI app's repeat of a call still waiting for the owner is that call: one ask,
   // and one run on the yes. Asked here, where it would be held: its grant cannot admit the
   // repeat meanwhile, since a raw-op grant is minted by answering an ask.
@@ -619,6 +738,28 @@ const dispatchRawOpOnce = async (
     connectionName,
     opArgs,
   });
+  // D-419 slice 3 — a goal's own call is on the goal's record before its owner can answer it, or is not asked at all.
+  const holdOnRecord = async (
+    hold: (told: Pick<RawOpHoldInput, 'runId' | 'aiAutomationRows'>) => Promise<RawOpDispatchOutcome>,
+  ): Promise<RawOpDispatchOutcome> => {
+    if (req.askFirst === undefined) return hold({});
+    const runId = (deps.newId ?? randomUUID)();
+    const operation_id = manifest.operations?.[operation]?.operation_id ?? operation;
+    const told = await req.askFirst.before({
+      run_id: runId,
+      name: heldCallOpLabel({ slug: binding.catalog_slug, operation_id }, (slug) => deps.executorConfig.manifests.get(slug)) ?? operation_id,
+      args: opArgs,
+    });
+    if (!told.ok) return { kind: 'refused', message: told.detail, blocked: true };
+    let held = false;
+    try {
+      const outcome = await hold({ runId, aiAutomationRows: told.rows });
+      held = outcome.kind === 'held';
+      return outcome;
+    } finally {
+      if (!held) req.askFirst.unasked(runId);
+    }
+  };
   if (admission.verdict === 'ask') {
     const waiting = await waitingRun();
     if (waiting !== undefined) return { kind: 'held', op_id: opId, run_id: waiting };
@@ -630,7 +771,7 @@ const dispatchRawOpOnce = async (
     // action-identity hashes are available here (admission runs BEFORE the
     // catalog gate computes them), so an `allow_session` answer cannot mint a
     // `raw_op` grant — it degrades to a plain one-shot approval (no offer).
-    return buildRawOpHold(
+    return holdOnRecord((told) => buildRawOpHold(
       deps,
       {
         opId,
@@ -642,6 +783,7 @@ const dispatchRawOpOnce = async (
         ...(req.contractSnapshot !== undefined
           ? { contractSnapshot: req.contractSnapshot }
           : {}),
+        ...told,
       },
       {
         // The decision's own sentence, as a recipe hold carries it. It was wrapped
@@ -651,7 +793,7 @@ const dispatchRawOpOnce = async (
         risk_tier: manifest.risk_tier,
         authorization_provenance: admission.authorization_provenance,
       },
-    );
+    ));
   }
 
   // 6 — dispatch through the SAME Gateway every recipe op crosses (FRESH mode:
@@ -717,7 +859,7 @@ const dispatchRawOpOnce = async (
     // D-337 slice K — not asked while a call of the caller's turn waits for the owner.
     const after = req.askAfter?.(heldOpKey);
     if (after !== undefined) return { kind: 'not_asked', op_id: opId, waiting: after };
-    return holdAtGatewayForOwner(deps, {
+    return holdOnRecord((told) => holdAtGatewayForOwner(deps, {
       opId,
       catalogSlug: binding.catalog_slug,
       operation,
@@ -729,7 +871,8 @@ const dispatchRawOpOnce = async (
         : {}),
       ...(correlationId !== undefined ? { correlationId } : {}),
       ...(req.deferAsk !== undefined ? { deferAsk: req.deferAsk, opKey: heldOpKey } : {}),
-    }, sig, manifest);
+      ...told,
+    }, sig, manifest));
   }
   // D-254 slice 2 — COMPOSE ON THE WAY OUT, at this door only.
   //
@@ -902,7 +1045,7 @@ const admitRawOp = (
           allowed_tools: [...p.contractSnapshot.allowed_tools, binding.catalog_slug],
         }
       : p.contractSnapshot;
-  return admitCatalogOpForSource(deps.opAdmissionGate, {
+  const decision = admitCatalogOpForSource(deps.opAdmissionGate, {
     ...(p.args !== undefined ? { args: p.args } : {}),
     ...(p.connectionName !== undefined ? { connectionName: p.connectionName } : {}),
     ...(deps.contractOverlay !== undefined
@@ -914,6 +1057,8 @@ const admitRawOp = (
     executionSource,
     ...(admissionSnapshot !== undefined ? { contractSnapshot: admissionSnapshot } : {}),
   });
+  const terms = manifest.operations?.[operation]?.terms;
+  return terms && p.args && directMessageGaps(executionSource, terms, p.args).length ? askOverMessageGap(decision) : decision;
 };
 
 /** The SHARED per-dispatch catalog-op admission core — the checks a
@@ -975,6 +1120,8 @@ export const admitCatalogOpForSource = (
      *  connectionless op) ⇒ nothing to fence. */
     connectionName?: string;
     admitsConnection?: (source: ExecutionSource, connection_name: string) => boolean;
+    /** Set by the escalation seam alone: no one called this op by its name (`OpAdmissionGate.isOpGranted`). */
+    reached?: 'within';
   },
 ): ReturnType<typeof evaluatePreflightAdmission> => {
   const { catalogSlug, manifest, operation, executionSource } = p;
@@ -1016,7 +1163,7 @@ export const admitCatalogOpForSource = (
   // pattern at raw-op-dispatch:595) — the op-grant-entry format for the op-admission
   // gate (`isOpGranted`, below). The op axis retired when `contract_grant` became the
   // sole op authority — home #2.
-  const overlayOpId = manifest.operations?.[operation]?.operation_id ?? operation;
+  const overlayOpId = declaredOpId(manifest, operation);
   const scopePath = deriveDispatchScope(
     { kind: manifest.kind, slug: catalogSlug },
     { connection_kind: RAW_OP_DISPATCH_CONNECTION_KIND },
@@ -1054,7 +1201,7 @@ export const admitCatalogOpForSource = (
   if (
     decision.verdict !== 'deny'
     && opAdmissionGate
-    && !opAdmissionGate.isOpGranted(executionSource, overlayOpId)
+    && !opAdmissionGate.isOpGranted(executionSource, overlayOpId, p.reached)
   ) {
     return Object.freeze({
       verdict: 'deny',
@@ -1248,6 +1395,7 @@ const runRawOpThroughGateway = async (
     ...(deps.aiAutomationPaused !== undefined ? { aiAutomationPaused: deps.aiAutomationPaused } : {}),
     ...(deps.aiAutomationAutoOn !== undefined ? { aiAutomationAutoOn: deps.aiAutomationAutoOn } : {}),
     ...(deps.aiAutomationCaseHeld !== undefined ? { aiAutomationCaseHeld: deps.aiAutomationCaseHeld } : {}),
+    ...(deps.aiAutomationBookingAllowed && { aiAutomationBookingAllowed: deps.aiAutomationBookingAllowed }),
     ...(deps.aiAutomationCaseSender !== undefined ? { aiAutomationCaseSender: deps.aiAutomationCaseSender } : {}),
     ...(deps.aiAutomationCaseRefused !== undefined ? { aiAutomationCaseRefused: deps.aiAutomationCaseRefused } : {}),
     ...(deps.payoutLedger !== undefined ? { payoutLedger: deps.payoutLedger } : {}),
@@ -1385,6 +1533,9 @@ const runRawOpThroughGateway = async (
       return { kind: 'preflight', signal: e };
     }
     settle();
+    if (e instanceof Error && 'app_change_words' in e && typeof e.app_change_words === 'string') {
+      throw new AppChangeError(e.app_change_words);
+    }
     throw e;
   }
 };
@@ -1413,6 +1564,8 @@ interface RawOpHoldInput {
   /** D-336 slice Q — the turn it was asked in, for a source that names none
    *  (`RawOpCheckpoint.tier1_turn_id`). */
   tier1TurnId?: string;
+  /** 2026-12-24 — the time zone it was asked on (`RawOpCheckpoint.tier1_time_zone`). */
+  tier1TimeZone?: string;
   /** D-329 — how the owner knows the records the call names, shown on its ask and card
    *  (`PreflightCheckpointContext.value_labels`). Display only. */
   valueLabels?: ApprovalValueLabels;
@@ -1461,6 +1614,9 @@ const resolveRawOpOffer = (
   // could mint nothing, so don't surface the option (codex LOW fold).
   if (deps.sessionGrantResolver === undefined) return undefined;
   if (argShapeHash === undefined || canonicalPayloadHash === undefined) return undefined;
+  // What is reviewed each time takes no session grant at the gate (`reviewedEachTime`), so none is offered: a term that
+  // always asks, and whatever a goal's own turn would send or change (D-419).
+  if (reviewedEachTime(authorizationProvenance?.lift_reason)) return undefined;
   const base = resolveSessionGrantOffer({
     channel: source.channel,
     actor: source.actor,
@@ -1468,6 +1624,44 @@ const resolveRawOpOffer = (
     pre_lift_approval: authorizationProvenance?.pre_lift_approval,
   });
   return base !== undefined ? { ...base, grant_mode: 'raw_op' } : undefined;
+};
+
+const officeRecipeLoadRefusal = async (
+  deps: RawOpDispatchDeps,
+  hold: RawOpHoldInput,
+): Promise<string | undefined> => {
+  const { catalogSlug, connectionName, executionSource } = hold;
+  const { name } = hold.opArgs;
+  if (typeof name !== 'string' || name.trim() === '' || connectionName === '') return undefined;
+  const manifest = deps.executorConfig.manifests.get(catalogSlug);
+  const operation = 'recipe.read';
+  const executes = manifest?.surfaces?.api?.executes;
+  const apply = executes?.[hold.operation];
+  const read = executes?.[operation];
+  if (!manifest || apply?.kind !== 'mcp' || apply.tool !== 'officeroutines_apply_recipe'
+    || read?.kind !== 'mcp' || read.tool !== 'officeroutines_read_recipe'
+    || manifest.operations?.[operation]?.risk_tier !== 'read') return undefined;
+
+  const opArgs = { name };
+  try {
+    const admission = admitRawOp(deps, {
+      binding: { catalog_slug: catalogSlug },
+      manifest,
+      operation,
+      executionSource,
+      args: opArgs,
+      connectionName,
+    });
+    if (admission.verdict !== 'admit') return undefined;
+    await runRawOpThroughGateway(deps, { catalogSlug, manifest, operation, opArgs, connectionName, executionSource });
+  } catch (error) {
+    // Apply starts with the same library load. An unavailable read leaves approval to its normal path.
+    if (error instanceof Error && 'mcp_tool_result_error' in error && error.mcp_tool_result_error === true) {
+      return `OfficeRoutines could not load the saved recipe ${JSON.stringify(name)} on connection `
+        + `${JSON.stringify(connectionName)}. Check the saved recipe names with recipe.list on this connection.`;
+    }
+  }
+  return undefined;
 };
 
 /** The owner's hold of a call the catalog gateway held (a write / ask-tier OP): the durable recipe-less hold, built off
@@ -1533,11 +1727,12 @@ const holdAtGatewayForOwner = (
   );
 };
 
-/** D-410 ruling 22 — the colleague a held call waits for: the check's name, whom it asked, and until when. */
+/** D-410 ruling 22 — the colleague a held call waits for: the check's name, whom it asked, and until when, unless they
+ *  already wrote back. */
 export interface RawOpColleagueWait {
   readonly name: string;
   readonly from: readonly string[];
-  readonly until: number;
+  readonly until?: number;
   /** Its email could not go yet: the sweep tries again each minute. */
   readonly undelivered?: string;
 }
@@ -1587,13 +1782,13 @@ const holdRawOpForColleague = async (
   } catch (error) {
     return { kind: 'refused', message: `${colleagueHoldUnavailable(person.name)} (${why(error)})` };
   }
-  let until: number;
+  let until: number | undefined;
   let ask_id: string;
   try {
     const ask = deps.ownerCheckPersonAsks.hold({
       ...person, run_id: hold.runId, gated_step_id: RAW_OP_STEP_ID, checkpoint_id: checkpoint.checkpoint_id,
     });
-    until = ask.expires_at;
+    until = personAskWaitsUntil(ask);
     ask_id = ask.ask_id;
   } catch (error) {
     await deps.checkpointStore.delete(checkpoint.checkpoint_id).catch(() => { /* retention collects it */ });
@@ -1611,7 +1806,8 @@ const holdRawOpForColleague = async (
     kind: 'held',
     op_id: hold.opId,
     run_id: hold.runId,
-    colleague: { name: person.name, from: [...person.from], until, ...(undelivered !== undefined ? { undelivered } : {}) },
+    colleague: { name: person.name, from: [...person.from], ...(until !== undefined ? { until } : {}),
+      ...(undelivered !== undefined ? { undelivered } : {}) },
   };
 };
 
@@ -1641,6 +1837,14 @@ const buildRawOpHold = async (
   if (deps.checkpointStore === undefined || deps.preflightNotifier === undefined) {
     return { kind: 'ask', op_id: hold.opId, message: approvalNotWiredAsk(hold.opId) };
   }
+  // A lookup is a separate dispatch. Keep it off contract-bound calls so a
+  // successful read cannot spend a use needed by the apply it would hold.
+  const source = hold.executionSource;
+  if (hold.opId === 'recued-core.officeroutines.recipe.apply'
+    && source.channel === 'chat' && source.actor === 'user_self' && !executionSourceHasContract(source)) {
+    const refusal = await officeRecipeLoadRefusal(deps, hold);
+    if (refusal !== undefined) return { kind: 'refused', message: refusal };
+  }
   const newId = deps.newId ?? randomUUID;
   const createdAt = (deps.now ?? Date.now)();
   const run_id = hold.runId ?? newId();
@@ -1656,12 +1860,16 @@ const buildRawOpHold = async (
       deps.connectionStore,
     )),
   );
+  // Both the policy hold and the gateway hold keep what the owner needs to fill in.
+  const terms = deps.executorConfig.manifests.get(hold.catalogSlug)?.operations?.[hold.operation]?.terms;
+  const gaps = directMessageGaps(source, terms, hold.opArgs);
   const heldCheckpoint: Checkpoint = {
     checkpoint_id: newId(),
     run_id,
     step_state: {},
     preflight_context: {
       tool_slug: hold.operation,
+      ...(gaps.length ? { message_gaps: [gaps] } : {}),
       connection_name: hold.connectionName,
       risk_tier: ctx.risk_tier,
       ...(ctx.reason !== undefined ? { reason: ctx.reason } : {}),
@@ -1716,6 +1924,9 @@ const buildRawOpHold = async (
       ...(hold.tier1Tool !== undefined && hold.tier1TurnId !== undefined && hold.tier1TurnId !== ''
         ? { tier1_turn_id: hold.tier1TurnId }
         : {}),
+      ...(hold.tier1Tool !== undefined && hold.tier1TimeZone !== undefined && hold.tier1TimeZone !== ''
+        ? { tier1_time_zone: hold.tier1TimeZone }
+        : {}),
       // D-410 slice 10 — held for its time: its ask is its automation's, which its keeper takes (below). A checkpoint is
       // written once, so the mark stays for its life: one its keeper does not take asks at once all the same.
       ...(hold.tier1Tool !== undefined && hold.waitsForItsTime === true && hold.deferAsk !== undefined
@@ -1745,19 +1956,17 @@ const buildRawOpHold = async (
     created_at: createdAt,
   };
   // D-336 (spec §52) — what the call changes, as its approval card will show it, recorded so
-  // the ask every channel receives says it too. A held AI tool's ask lists its call already.
-  // Display only: unreadable, the call is held all the same.
-  let heldDetails: ReturnType<NonNullable<RawOpDispatchDeps['heldCallDetails']>> | undefined;
-  if (hold.tier1Tool === undefined) {
+  // the ask every channel receives says it too. Display only: unreadable, the call is held all the same.
+  // D-410 slice 4a, part 2 — an AI tool's host may have written them: an AI automation's reply, its text whole.
+  let heldDetails: ReturnType<NonNullable<RawOpDispatchDeps['heldCallDetails']>> | undefined = hold.hostDetails;
+  if (hold.tier1Tool === undefined || heldDetails === undefined) {
     try {
       heldDetails = deps.heldCallDetails?.(heldCheckpoint, deps.ownerTimeZone?.());
     } catch (err) {
       console.warn(`[raw-op-dispatch] held call details unreadable for ${hold.opId}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } else {
-    // D-410 slice 4a, part 2 — unless its host wrote them: an AI automation's reply, its text whole.
-    heldDetails = hold.hostDetails;
   }
+  if (gaps.length && !heldDetails?.length) heldDetails = heldGapWarnings(heldCheckpoint, hold.opArgs);
   const checkpoint: Checkpoint = heldDetails !== undefined && heldDetails !== null && heldDetails.length > 0
     ? { ...heldCheckpoint, preflight_context: { ...heldCheckpoint.preflight_context, held_details: heldDetails } }
     : heldCheckpoint;
@@ -1812,6 +2021,7 @@ const buildRawOpHold = async (
   const askContext: PreflightAskContext = {
     raw_op: { op_id: hold.opId },
     tool_slug: hold.operation,
+    ...(hold.connectionName !== '' ? { connection_name: hold.connectionName } : {}),
     risk_tier: ctx.risk_tier,
     ...(ctx.reason !== undefined ? { reason: ctx.reason } : {}),
     ...(offer !== undefined ? { session_grant: offer } : {}),
@@ -1908,9 +2118,9 @@ export const pausedCallRefusal = (opId: string): string =>
   `'${opId}' did not run (server_paused): ${SERVER_PAUSED_DETAIL}. `
   + 'It is not a grant problem; do not retry until the owner resumes.';
 
-/** A source that carries the turn it was made in: a chat's, or a scheduled one's. */
+/** A source that carries the turn it was made in: a chat's, a scheduled one's, or a goal's own (D-419). */
 const sourceNamesTurn = (source: ExecutionSource): source is ExecutionSource & { turn_id: string } =>
-  (source.channel === 'chat' || source.channel === 'schedule') && source.turn_id !== undefined;
+  (source.channel === 'chat' || source.channel === 'schedule' || source.channel === 'reactive') && source.turn_id !== undefined;
 
 /** D-329 — hold a Tier-1 tool call (`calendar.create`, `work.update`, …) for the owner, the
  *  way a write raw op is held: a recipe-less checkpoint carrying the tool and its arguments,
@@ -1928,6 +2138,8 @@ export const holdTier1Call = async (
     sessionId?: string;
     /** D-336 slice Q — the turn it was asked in, kept where its source names none. */
     turnId?: string;
+    /** 2026-12-24 — the time zone its turn was on, which the approved run keeps. */
+    timeZone?: string;
     valueLabels?: ApprovalValueLabels;
     memoryConflicts?: readonly MemorySaveConflict[];
     /** D-336 slice N's open item — the chat whose card can change it, named on its ask. */
@@ -1972,6 +2184,7 @@ export const holdTier1Call = async (
     ...(call.sessionId !== undefined ? { tier1SessionId: call.sessionId } : {}),
     // A chat's source carries its own turn; a messenger's does not, so the hold keeps it.
     ...(call.turnId !== undefined && !sourceNamesTurn(call.executionSource) ? { tier1TurnId: call.turnId } : {}),
+    ...(call.timeZone !== undefined ? { tier1TimeZone: call.timeZone } : {}),
     ...(call.valueLabels !== undefined ? { valueLabels: call.valueLabels } : {}),
     ...(call.memoryConflicts !== undefined ? { memoryConflicts: call.memoryConflicts } : {}),
     ...(call.changeInChat !== undefined ? { changeInChat: call.changeInChat } : {}),
@@ -2352,6 +2565,9 @@ const dispatchResumedTier1Call = async (
         channel: 'internal_function_call',
         ...(session_id !== undefined ? { session_id } : {}),
         ...(turn_id !== undefined ? { turn_id } : {}),
+        // ⛔ 2026-12-24 — and on its clock. Given none, a tool took UTC: "at eight" was kept as 08:00 UTC, so a Dublin owner's
+        // appointment read 09:00 all summer, and "today" was another day for an owner far from Greenwich.
+        ...(raw.tier1_time_zone !== undefined ? { time_zone: raw.tier1_time_zone } : {}),
         execution_source: source,
         ...snapshot,
         ...approved,
@@ -2388,6 +2604,9 @@ const dispatchResumedTier1Call = async (
     };
   }
   if (!result.ok) {
+    // A held tool can itself make a pack change (case.book). Its error has the same
+    // uncertainty whether the owner approved the tool or nobody stopped it in time.
+    if (result.app_error !== undefined && result.detail !== undefined) return appChangeOutcome(result.detail, result.app_error);
     return { kind: 'failed', code: result.reason, message: result.detail ?? result.reason };
   }
   return { kind: 'completed', result: result.result };
@@ -2521,7 +2740,7 @@ const dispatchResumedRawOp = async (
     authority = deps.approvalResumeAuthority.resolve({
       execution_source: raw.execution_source,
       required_bearer_tool_names: [`recued_op_${raw.op_id}`],
-      required_raw_op_id: raw.op_id,
+      required_raw_op_id: declaredOpId(resolved.manifest, resolved.operation),
     });
   } catch (error) {
     console.warn(
@@ -2705,6 +2924,7 @@ const dispatchResumedRawOp = async (
       mode === 'approved',
     );
   } catch (e) {
+    if (e instanceof AppChangeError) return e.outcome;
     // D-410 ruling 22 — refused at the gate, where nothing has gone out yet: a colleague's no, no answer in time, the
     // owner's cancel, or a check that does not vouch. Never in doubt.
     if (mode === 'colleague' && (e as { op_term_refusal?: unknown } | null)?.op_term_refusal !== undefined) {
@@ -2714,6 +2934,12 @@ const dispatchResumedRawOp = async (
       `[raw-op-resume] dispatch of '${raw.op_id}' failed: `
         + (e instanceof Error ? e.message : String(e)),
     );
+    // The app answered, and refused it (`connection-api.ts`): nothing is in doubt. Told as one, an AI could only send the
+    // owner to the Logs, with n8n's own "Unpublish it before deleting." thrown away.
+    // ⚠ Model-facing (chat-prompt log).
+    if (e instanceof Error && (e as { details?: { refused?: unknown } }).details?.refused === true) {
+      return { kind: 'failed', code: 'refused_by_app', message: `It was not done: ${e.message}` };
+    }
     return {
       kind: 'in_doubt',
       code: 'raw_op_dispatch_in_doubt',

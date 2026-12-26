@@ -124,7 +124,7 @@ test('discards a late preview after it is closed and a different occurrence is r
     await confirmation(page).getByRole('button', { name: 'Keep next run', exact: true }).click();
     await f.update({ schedule_id: saved.schedule_id, expected_revision: 1, cron_expression: '*/10 * * * *' });
     await panel(page).getByRole('button', { name: 'Refresh', exact: true }).click(); await expect.poll(async () => (await f.get(saved.schedule_id)).revision).toBe(2);
-    await expect(card(page, saved).locator('dl')).toContainText('8:10 AM');
+    await expect(card(page, saved).locator('dl').filter({ hasText: 'Next run' })).toContainText('8:10 AM');
     await open(page, saved); await expect(confirmation(page)).toContainText(/Following run: Oct 31, 2026(?:,| at) 8:20 AM GMT-4/); f.releaseSkipPreview();
     await expect(confirmation(page)).not.toContainText('8:05 AM GMT-4');
     await confirm(page); await expect(card(page, saved).getByRole('button', { name: 'Undo skip', exact: true })).toBeEnabled();

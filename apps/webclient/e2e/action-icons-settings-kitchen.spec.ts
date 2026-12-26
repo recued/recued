@@ -70,7 +70,7 @@ test('device Retry and Refresh glyphs keep reads single-flight and never revoke 
 test('server-address glyphs preserve proof checking and cancel an unverified address', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?settle_reads=1#settings/servers`);
   const row = page.locator('[data-server-address-row]').first();
-  const edit = row.getByRole('button', { name: 'Change address', exact: true });
+  const edit = row.getByRole('button', { name: /^Change address for .+/ });
   await clickActionGlyph(page, edit);
   const input = row.getByRole('textbox', { name: 'New server address', exact: true });
   const original = await input.inputValue();

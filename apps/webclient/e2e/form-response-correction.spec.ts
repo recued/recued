@@ -13,6 +13,7 @@ import { createPublicEndpointRegistryStore } from '../../../backend/server/src/s
 import { setupFormCorrections } from '../../../backend/server/src/__tests__/helpers/form-correction-fixture.js';
 import { webclientCaller } from './helpers/handler-fixtures.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 590 } });
@@ -88,7 +89,7 @@ test('requests selected answers through Reception and applies the reviewed corre
     await panel.getByRole('checkbox', { name: 'Delivery service', exact: true }).check();
     await panel.getByLabel('Instructions for the recipient (optional)').fill('Please confirm the order details.');
     await panel.getByRole('button', { name: 'Create correction link', exact: true }).click();
-    const link = await panel.getByLabel('Correction link', { exact: true }).inputValue();
+    const link = await showSecretLink(panel.getByLabel('Correction link', { exact: true }), panel.getByRole('button', { name: 'Show the link', exact: true }));
 
     const recipient = await browser.newPage();
     try {
@@ -163,7 +164,7 @@ test('replaces an accepted response attachment after previewing both files', asy
     await page.getByRole('button', { name: 'Request a correction', exact: true }).click();
     await page.getByRole('checkbox', { name: /Insurance certificate/u }).check();
     await page.getByRole('button', { name: 'Create correction link', exact: true }).click();
-    const link = await panel.getByLabel('Correction link', { exact: true }).inputValue();
+    const link = await showSecretLink(panel.getByLabel('Correction link', { exact: true }), panel.getByRole('button', { name: 'Show the link', exact: true }));
     const recipient = await browser.newPage();
     try {
       await recipient.goto(link);

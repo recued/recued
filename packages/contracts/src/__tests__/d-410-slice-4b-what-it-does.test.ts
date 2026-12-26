@@ -78,7 +78,8 @@ describe('D-410 slice 4b — an AI automation\'s What it does (§17.3)', () => {
       'It works each new email to shop@example.com as a case.',
       'It leaves alone your own mail, mail with no sender and automatic messages: none of it reaches its AI.',
       // D-410 part 5a — an automation made before follows support.
-      'Each case is support: a problem with something, a bill, a refund, or how to use something.',
+      'Each case is support: a problem with something, a bill, a refund, or how to use something. A newsletter or a receipt'
+        + ' with nothing to answer is closed without a reply, unless it matters more.',
       `Its AI runs on your key in slot 1, and customers' emails go there. ${AI_AUTOMATION_ALIAS_NOTE}`,
       'It reads 3 of your notes, and may quote them to any customer.',
       'It looks up the sender\'s own records, and only theirs: their Shopify orders and their Shopify customer record.',
@@ -90,7 +91,7 @@ describe('D-410 slice 4b — an AI automation\'s What it does (§17.3)', () => {
         + ' Hands-off 7.',
       'In a case you take over, or one it hands to you, it only drafts until you hand the case back.',
       // D-410 slice 10, part 4, step 4c-3 — the line each reply it sends ends with.
-      'Each reply it sends ends with “Written by our AI assistant.”, Recued\'s words, so whoever reads it knows an AI wrote'
+      'Each reply it sends ends with “Written by an AI assistant.”, Recued\'s words, so whoever reads it knows an AI wrote'
         + ' it.',
     ]);
     expect(line(page, 'asks')?.text).toBe('Its asks wait in Approvals and the tray, and reach you by Telegram and email.');
@@ -329,6 +330,13 @@ describe('D-410 slice 4b — an AI automation\'s What it does (§17.3)', () => {
     ]);
   });
 
+  it('D-419 — says that an answer to a goal\'s email is the goal\'s, while a goal may write emails', () => {
+    expect(line(aiAutomationWhatItDoes(facts()), 'goals')).toBeUndefined();
+    const page = aiAutomationWhatItDoes(facts({ goals_write: true }));
+    expect(line(page, 'goals')).toEqual({ key: 'goals', text: 'An answer to an email that one of your goals sent goes to that goal, not to this automation.' });
+    expect(sectionOfLine(page, 'goals')).toBe('others');
+  });
+
   it('D-410 ruling 17 — names each recipe its records can start, linked, whether it acts on its own, and through what', () => {
     const FOLLOW_UP = 'Follow up new tasks, when its trigger runs it, may do this without asking: send an email. Every time'
       + ' it runs, until you turn it off.';
@@ -430,6 +438,10 @@ describe('D-410 ruling 28 — its mailboxes whose sender check is not pinned, on
     expect(line(aiAutomationWhatItDoes(facts({ unpinned: ['a@example.com', 'b@example.com'] })), 'unpinned')?.text)
       .toBe('Each reply to mail at a@example.com and b@example.com asks you: they are read over IMAP, and their server\'s'
         + ' check is not pinned, so Recued can confirm no sender there.');
+    // 2026-12-24 — one that takes tenants' requests knows none there: Rental Book finds a tenant by a confirmed address.
+    const tenants = facts({ unpinned: ['shop@example.com'] });
+    expect(line(aiAutomationWhatItDoes({ ...tenants, settings: { ...tenants.settings, tenant_requests: {} } }), 'unpinned')?.text)
+      .toMatch(/ can confirm no sender there\. It handles a tenant's email there as a stranger's\.$/u);
     expect(line(aiAutomationWhatItDoes(facts({ unpinned: [] })), 'unpinned')).toBeUndefined();
     expect(line(aiAutomationWhatItDoes(facts()), 'unpinned')).toBeUndefined();
     // Never read as pinned when it could not be read.
@@ -443,21 +455,23 @@ describe('D-410 part 5a — the playbook its cases follow, on its What it does (
   const page = (settings: Partial<AiAutomationWhatFacts['settings']>) =>
     aiAutomationWhatItDoes(facts({ settings: { ...facts().settings, ...settings } }));
   const SENDER = 'from email that passed its sender check.';
+  /** 2026-12-24 — what an automation set to one job leaves alone. */
+  const ALONE = 'A newsletter or a receipt with nothing to answer is closed without a reply, unless it matters more.';
 
   it('says what each pick does, on its line, and what a sales case needs to be a lead', () => {
     expect(line(page({}), 'playbook')).toEqual({
       key: 'playbook', where: { kind: 'automation_line', words: 'its line on the Automation page' },
-      text: 'Each case is support: a problem with something, a bill, a refund, or how to use something.',
+      text: `Each case is support: a problem with something, a bill, a refund, or how to use something. ${ALONE}`,
     });
     expect(line(page({ playbook: 'support' }), 'playbook')?.text).toBe(line(page({}), 'playbook')?.text);
-    expect(line(page({ playbook: 'sales' }), 'playbook')?.text).toBe('Each case is sales: buying, prices or a quote. It'
+    expect(line(page({ playbook: 'sales' }), 'playbook')?.text).toBe(`Each case is sales: buying, prices or a quote. ${ALONE} It`
       + ` becomes a lead once its AI has read what they want and how many or how much, ${SENDER}`);
     expect(line(page({ playbook: 'per_case' }), 'playbook')?.text).toBe('Its AI decides for each email whether it is'
       + ' support or sales. One with nothing to answer, such as a receipt or a newsletter, is closed without a reply,'
       + ` unless it matters more. A sales case becomes a lead once its AI has read what they want and how many or how much, ${SENDER}`);
     // Part 5c — Booking says what it does, and nothing of a lead.
     expect(line(page({ playbook: 'booking', sales: { required: ['need'] } }), 'playbook')?.text)
-      .toBe('Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books on its own.');
+      .toBe(`Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books on its own. ${ALONE}`);
     // Each line under What it reads, after what it leaves alone.
     const reads = linesOf(page({ playbook: 'per_case' }), 'reads').map((each) => each.key);
     expect(reads.indexOf('playbook')).toBe(reads.indexOf('declined') + 1);
@@ -733,13 +747,14 @@ describe('D-410 slice 9 — its gaps by the asks they would have saved, from its
     const one = notes({ asks: 8, by_kind: { delivery: 8 } });
     expect(missing(one)).toEqual(['knowledge_unstated', 'model']);
     expect(line(one, 'knowledge_unstated')!.text)
-      .toBe('Add a note on delivery: 8 replies in its log promised a delivery your notes do not state, so each asked you.');
+      .toBe('Add a note on deliveries or jobs: 8 replies in its log promised a delivery or a job done your notes do not state,'
+        + ' so each asked you.');
     expect(line(notes({ asks: 1, by_kind: { booking: 1 } }), 'knowledge_unstated')!.text)
       .toBe('Add a note on bookings: 1 reply in its log promised a booking your notes do not state, so it asked you.');
     // Several kinds, the most asked first; a reply that promised two counts toward both.
     expect(line(notes({ asks: 9, by_kind: { booking: 4, delivery: 6, other: 1 } }), 'knowledge_unstated')!.text)
-      .toBe('Add notes on delivery, bookings and what it may promise: 9 replies in its log promised what your notes do not'
-        + ' state, a delivery 6 times, a booking 4 times and something once, so each asked you.');
+      .toBe('Add notes on deliveries or jobs, bookings and what it may promise: 9 replies in its log promised what your notes do not'
+        + ' state, a delivery or a job done 6 times, a booking 4 times and something once, so each asked you.');
     expect(missing(notes({ asks: 0, by_kind: {} }))).toEqual(['model']);
   });
 

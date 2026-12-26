@@ -28,7 +28,8 @@ const slotStatus = (
   quota: { isInCooldown(id: string): boolean },
 ): AvailabilityStatus => {
   if (!slot) return { available: false, reason: 'no_key' };
-  if (!slot.api_key) return { available: false, reason: 'no_key' };
+  if (slot.ai_connection_status === 'limited') return { available: false, reason: 'quota_exhausted' };
+  if (slot.ai_connection_status || (!slot.api_key && !slot.ai_connection_id)) return { available: false, reason: 'no_key' };
   if (!slot.model) return { available: false, reason: 'no_model' };
   // Post-429 cross-call cooldown (in-memory, expires after Retry-After or
   // 60s default). Slots register under their stable slot key.

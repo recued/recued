@@ -162,7 +162,7 @@ describe('D-207 slice 3c — an order exists iff there is an offer (§4.4)', () 
     expect(rows[0]!.origin_kind).toBe('reception_submission');
   });
 
-  it('a plain intake recipe names no offer — no order, and the context is untouched', async () => {
+  it('a plain intake recipe names no offer — no order, and the context names none', async () => {
     activeOffer();
     const out = await submit({ some_other_var: 'x' });
 
@@ -170,9 +170,12 @@ describe('D-207 slice 3c — an order exists iff there is an offer (§4.4)', () 
     expect(handedOrder()).toBeUndefined();
     expect(orders.listOrders({})).toHaveLength(0);
 
-    // A non-selling door sees EXACTLY what it saw before slice 3c.
+    // A non-selling door sees what was sent and which submission it is (D-207 § 6.1a), and nothing about an order.
     const [, req] = handleExecute.mock.calls[0] as unknown as [unknown, { context: unknown }];
-    expect(req.context).toEqual({ reception_submission: { email: 'v@example.com' } });
+    expect(req.context).toEqual({
+      reception_submission: { email: 'v@example.com' },
+      reception_record: { reference_id: 'sub_1', endpoint_id: 'ep1' },
+    });
   });
 });
 

@@ -184,9 +184,10 @@ export const pendingChatPlanHref = (
 /** D-336 slice N — where the approval of a held chat write leads: its card in Chat
  *  (`ServerPendingAsk.chat_plan`), which is not in this store (`planFromRecord`), as the
  *  ask card's `chatHref` and `chatChangeable`. D-410 slice 4a, part 2 — an AI automation's call
- *  whose card is not found leads to its case's Chat (`ServerPendingAsk.ai_automation`): one link. */
+ *  whose card is not found leads to its case's Chat (`ServerPendingAsk.ai_automation`): one link.
+ *  2026-12-25 — "Worth remembering?" leads to the conversation it is about (`chat_session_id`). */
 export const heldAskChatLink = (
-  ask: Pick<ServerPendingAsk, 'chat_plan' | 'ai_automation'>,
+  ask: Pick<ServerPendingAsk, 'chat_plan' | 'ai_automation' | 'chat_session_id'>,
 ): { chatHref?: string; chatChangeable?: boolean } =>
   ask.chat_plan !== undefined
     ? {
@@ -195,7 +196,7 @@ export const heldAskChatLink = (
       }
     : ask.ai_automation?.chat_session_id !== undefined
       ? { chatHref: serializeChatSessionAddress({ sessionId: ask.ai_automation.chat_session_id }) }
-      : {};
+      : ask.chat_session_id !== undefined ? { chatHref: serializeChatSessionAddress({ sessionId: ask.chat_session_id }) } : {};
 
 /** D-410 slice 4b (§17.1) — what an AI automation's ask links besides its card in Chat: its case, by the case's Chat,
  *  and the record its call acts on, on its page in Data (a reply's email). Built from the ids the server wrote, never
@@ -218,6 +219,14 @@ export const aiAutomationAskLinks = (
         : {}),
   };
 };
+
+/** D-423 P3b — the page in Data of an email a typed number came in, built from the ids the server wrote. */
+export const askEmailLinks = (
+  ask: Pick<ServerPendingAsk, 'typed_from'>,
+): { emailHref?: (email: { readonly slug: string; readonly record_id: string }) => string } =>
+  ask.typed_from === undefined ? {} : {
+    emailHref: ({ slug, record_id }) => serializeSourceRecordAddress({ tab: 'mail', collectionSlug: slug, recordId: record_id }),
+  };
 
 /** D-410 slice 10, part 3 (§17.1) — a held batch's calls: each case linked to its Chat, built from the ids the server
  *  wrote, never from its text. A call with no Chat has no link. */

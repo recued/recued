@@ -89,6 +89,7 @@ import {
   SELLER_PROVIDER_TIER_SYNC_STATUS_ATTR,
   SELLER_PROVIDER_TIER_SYNC_SUBMIT_ATTR,
   type SellerProviderTierSynchronizeCaller,
+  type SellerProviderImportCaller,
   SELLER_TIER_FORM_ATTR,
   SELLER_TIER_FORM_FIELD_ATTR,
   SELLER_TIER_FORM_STATUS_ATTR,
@@ -109,6 +110,7 @@ import {
   SELLER_TIER_USAGE_FORM_ATTR,
   SELLER_TIER_USAGE_FIELD_ATTR,
   SELLER_TIER_USAGE_SUBMIT_ATTR,
+  SELLER_TIER_USAGE_STATUS_ATTR,
   SELLER_USAGE_ROW_ATTR,
   type SellerAcknowledgeLlmGatewayPaidCaller,
   type SellerSettingsUpdateCaller,
@@ -133,6 +135,7 @@ import {
   LIST_PREVIEW_OPEN_ATTR,
   updateListContinuity,
 } from '../shell/list-preview-continuity.js';
+import { SECRET_MASK } from '../shell/secret-on-screen.js';
 
 interface FakeElement {
   tagName: string;
@@ -274,6 +277,17 @@ const findAllByTag = (
 const textOf = (root: FakeElement): string =>
   `${root.textContent}${root.children.map(textOf).join('')}`;
 
+/** A claim link paints its server's address and a mask until Show, and every render starts it
+ *  hidden (`../shell/secret-on-screen.ts`); this checks the mask, then presses Show. */
+const revealClaimLink = (host: FakeElement, root: FakeElement, url: string): void => {
+  expect(textOf(root)).not.toContain(url);
+  expect(textOf(root)).toContain(`${new URL(url).origin}/${SECRET_MASK}`);
+  const show = findByAttr(host, 'data-recued-seller-show-link')!;
+  expect(textOf(show)).toBe('Show the link');
+  show.click();
+  expect(textOf(show)).toBe('Hide the link');
+};
+
 /** Every `title` in the tree. A truncated cell is only usable if the full value
  *  survives somewhere copyable, and that somewhere is the tooltip. */
 const collectTitles = (root: FakeElement): string[] => [
@@ -289,6 +303,7 @@ const flushAsync = async (): Promise<void> => {
 };
 
 const overview = (overrides: Partial<SellerOverview> = {}): SellerOverview => ({
+  supports_manual_tier_intent: true,
   settings: {
     default_grace_hours: 72,
     sender_mail_instance_id: 'mail-1',
@@ -537,7 +552,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       '#settings/seller/customers/detail/customer-1',
     );
     expect(customerLink?.getAttribute('aria-label')).toBe(
-      'Preview customer customer-1 (manual-cus-1); press Enter to open',
+      'Preview customer buyer@example.com · customer-1 (manual-cus-1); press Enter to open',
     );
     customerMount.dispose();
 
@@ -554,9 +569,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(findByAttr(
       usageHost,
       SELLER_COLLECTION_ITEM_LINK_ATTR,
-    )?.getAttribute('aria-label')).toBe(
-      'Preview Chat Turn usage for contract-customer-1 (month 1700000000000); press Enter to open',
-    );
+    )?.getAttribute('aria-label')).toMatch(/Chat turns.*buyer@example\.com.*contract-customer-1.*17 used/);
     usageMount.dispose();
   });
 
@@ -611,6 +624,72 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     }
     return findByAttr(host, LIST_PREVIEW_ATTR)!;
   };
+
+  it('separates daily history from a current monthly bucket with the same start and refreshes its limit', async () => {
+    const base = overview();
+    const at = new Date();
+    const start = Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1);
+    const month = { ...base.usage_rollups[0]!, period_start: start, units: 3, tokens_total: 0, updated_at: start + 2 };
+    const day = { ...month, period_granularity: 'day' as const, units: 4, tokens_total: undefined, updated_at: start + 1 };
+    let limit = 3;
+    const host = makeFakeElement('div');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'usage', runGetOverview: async () => overview({
+        tiers: [{ ...base.tiers[0]!, usage_policy_json: { chat_turn: { monthly_limit: limit } } }],
+        usage_rollups: [day, month],
+      }),
+    });
+    await mount.whenLoaded();
+    const id = (period: string) => `contract-customer-1:chat_turn:${period}:${start}`;
+    expect(findByAttr(host, SELLER_USAGE_ROW_ATTR)?.getAttribute(SELLER_USAGE_ROW_ATTR)).toBe(id('month'));
+    expect(findByAttr(host, SELLER_USAGE_ROW_ATTR, id('day'))).not.toBeNull();
+    expect(previewFacts(openPreview(host, id('day')))).toMatchObject({
+      Units: '4', Allowance: expect.stringContaining('Past usage'), 'Reported tokens': 'Not measured',
+    });
+    expect(previewFacts(openPreview(host, id('month')))).toMatchObject({
+      Units: '3', Allowance: '3 of 3 used · 0 left', 'Reported tokens': '0',
+    });
+    limit = 5;
+    await mount.refresh();
+    expect(previewFacts(openPreview(host, id('month'))).Allowance).toBe('3 of 5 used · 2 left');
+    mount.dispose();
+  });
+
+  it('withholds an ambiguous balance, then links the one matching customer and distinguishes zero from absent', async () => {
+    const base = overview();
+    const at = new Date();
+    const start = Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1);
+    const customer = base.customers[0]!;
+    const host = makeFakeElement('div');
+    let customers = [customer, { ...customer, customer_id: 'other', email: 'other@example.test' }];
+    let policy: SellerTier['usage_policy_json'] = {};
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'usage', initialItemId: `contract-customer-1:chat_turn:month:${start}`,
+      runGetOverview: async () => overview({
+        customers, tiers: [{ ...base.tiers[0]!, usage_policy_json: policy }],
+        usage_rollups: [{ ...base.usage_rollups[0]!, period_start: start, tokens_input: 0, provider_calls: 2 }],
+      }),
+    });
+    await mount.whenLoaded();
+    const related = () => findAllByTag(host, 'a').map(a => a.getAttribute('href')).filter(h => h?.includes('/detail/'));
+    expect(related()).toEqual([]);
+    expect(textOf(host)).not.toMatch(/@example|Unlimited| left/);
+    expect(findAllByTag(host, 'dd').map(textOf)).toEqual(['Not measured', '0', 'Not measured', '2']);
+    customers = [customer];
+    await mount.refresh();
+    expect(related()).toEqual(['#settings/seller/customers/detail/customer-1', '#settings/seller/tiers/detail/tier-1']);
+    expect(textOf(host)).toContain('Unlimited');
+    policy = { chat_turn: { period_limit: 0 } };
+    await mount.refresh();
+    expect(textOf(host)).toContain('17 of 0 used');
+    expect(textOf(host)).toContain('0 left');
+    policy = { chat_turn: { period_limit: 'invalid' } };
+    await mount.refresh();
+    expect(textOf(host)).not.toMatch(/Unlimited| left/);
+    mount.dispose();
+  });
 
   it('previews each Seller item as the item itself, then one button that opens it', async () => {
     // The owner, 2026-09-24: "for a review to make sense it should be [list of
@@ -678,7 +757,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       },
       {
         subpage: 'usage', id: 'contract-customer-1:chat_turn:month:1700000000000', noun: 'usage record',
-        facts: { Kind: 'Chat Turn', Units: '17', Contract: 'contract-customer-1' },
+        facts: { Kind: 'Chat turns', Units: '17', Contract: 'contract-customer-1' },
       },
     ];
     for (const item of cases) {
@@ -921,9 +1000,10 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(orderLink?.getAttribute('href')).toBe(
       '#settings/seller/orders/detail/ord%3Apage%3A3',
     );
-    expect(orderLink?.getAttribute('aria-label')).toBe(
-      'Preview order ord:page:3 for paid-doc; press Enter to open',
-    );
+    const name = orderLink?.getAttribute('aria-label');
+    expect(name).toContain(pageOrder.offer_id);
+    expect(name).toContain(pageOrder.origin_ref);
+    expect(name).toContain('Press Enter to open');
     expect(findByAttr(listHost, SELLER_PAGE_PREVIOUS_ATTR)?.getAttribute('href'))
       .toBe('#settings/seller/orders');
     expect(findByAttr(listHost, SELLER_PAGE_NEXT_ATTR)?.getAttribute('href'))
@@ -1018,18 +1098,14 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(sectionText).toContain('$125.00'); // priced order, minor units formatted
     expect(sectionText).toContain('Not priced'); // the unpriced quote request
     expect(sectionText).toContain('Pinned'); // delivered artifact on the closed order
-    // The order handle (oh_ + 64 hex) is truncated in the cell — no full-length
-    // run leaks into the visible text; the full value lives in a title tooltip.
+    // Full handles stay in preview and detail. List rows use a short reference.
     expect(sectionText).not.toContain('a'.repeat(30));
     mount.dispose();
   });
 
   it('a stranded order carries the fields its recovery needs: customer id and a copyable origin', async () => {
-    // The Orders view is read-only, so every recovery runs elsewhere: the
-    // customer-level actions ("Message customer", reissue, extend) are keyed on
-    // `customer_id`, and the owner-attended close recipe takes `origin_ref`.
-    // Both are truncated in-cell, so the FULL values have to ride title tooltips
-    // or they are visible but not usable.
+    // Keep the list compact while preserving exact identifiers and the
+    // underlying error code in preview, including for touch users.
     const CUSTOMER = `sc_${'c'.repeat(30)}`;
     const ORIGIN = `sub_${'o'.repeat(40)}`;
     const host = makeFakeElement('div');
@@ -1055,7 +1131,11 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     const sectionText = textOf(section);
     // It lands in the bucket an owner reads, with the reason visible.
     expect(findByAttr(host, SELLER_ORDER_BUCKET_GROUP_ATTR, 'needs_owner')).not.toBeNull();
-    expect(sectionText).toContain('claim_mail_undelivered');
+    expect(sectionText).toContain('Delivery unconfirmed');
+    const facts = previewFacts(openPreview(host, 'ord:pass:stranded'));
+    expect(facts['Customer ID']).toBe(CUSTOMER);
+    expect(facts.Origin).toContain(ORIGIN);
+    expect(facts.Error).toBe('claim_mail_undelivered');
     // Neither long id leaks at full length into the cell text...
     expect(sectionText).not.toContain(CUSTOMER);
     expect(sectionText).not.toContain(ORIGIN);
@@ -1116,7 +1196,9 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       /^recued-seller-confirm-body-/,
     );
     const modalText = textOf(modal);
-    expect(modalText).toContain('You are the one saying so');
+    expect(modalText).toContain('sc_1');
+    expect(modalText).toContain('confirming that the customer has access');
+    expect(modalText).toContain('sends no email');
     expect(modalText).toContain('Recued cannot check');
 
     findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
@@ -1159,9 +1241,106 @@ describe('D-196 S2 - Settings -> Seller page', () => {
 
     const status = findByAttr(host, SELLER_ORDERS_STATUS_ATTR)!;
     expect(status.getAttribute('data-kind')).toBe('error');
-    expect(textOf(status)).toContain('said no');
+    expect(textOf(status)).toContain('declined to close');
     expect(textOf(status)).not.toContain('Closed');
     mount.dispose();
+  });
+
+  it('keeps a successful close through failed verification and checks only the same order on retry', async () => {
+    const host = makeFakeElement('div');
+    const order = makeOrder({
+      phase: 'needs_owner', customer_id: 'customer-1', error_code: 'claim_mail_undelivered',
+    });
+    const read = vi.fn<SellerListOrdersCaller>()
+      .mockResolvedValueOnce(ordersResponse([order]))
+      .mockRejectedValueOnce(new Error('Order check unavailable'))
+      .mockResolvedValueOnce(ordersResponse([{ ...order, phase: 'complete', error_code: null }]));
+    const runRecipe = vi.fn(async () => ({ success: true }));
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'orders', initialItemId: order.order_key,
+      runGetOverview: async () => overview(), runListOrders: read, runRecipe,
+    });
+    await mount.whenLoaded();
+    const close = () => findByAttr(host, SELLER_ORDER_CLOSE_ACTION_ATTR);
+    const status = () => textOf(findByAttr(host, SELLER_ORDERS_STATUS_ATTR)!);
+    close()!.click();
+    const originalConfirm = findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!;
+    originalConfirm.click();
+    await flushAsync();
+    await mount.whenLoaded();
+    expect(status()).toContain('recipe succeeded');
+    expect(status()).toContain('last known');
+    expect(close()).toBeNull();
+    expect(findByAttr(host, SELLER_ORDER_ROW_ATTR, order.order_key)).not.toBeNull();
+
+    originalConfirm.click();
+    await mount.refresh();
+    expect(read).toHaveBeenCalledTimes(3);
+    for (const [args] of read.mock.calls) expect(args).toEqual({ order_key: order.order_key, limit: 1 });
+    expect(runRecipe).toHaveBeenCalledTimes(1);
+    expect(status()).toContain('confirmed complete');
+    expect(close()).toBeNull();
+    expect(textOf(host)).not.toContain('Delivery unconfirmed');
+    mount.dispose();
+  });
+
+  it('requires a fresh read after a lost close response and distinguishes approval from refusal', async () => {
+    const host = makeFakeElement('div');
+    const order = makeOrder({ phase: 'needs_owner', customer_id: 'customer-1' });
+    const runRecipe = vi.fn()
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ success: false, awaiting_approval: true });
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'orders', initialItemId: order.order_key,
+      runGetOverview: async () => overview(), runListOrders: async () => ordersResponse([order]), runRecipe,
+    });
+    await mount.whenLoaded();
+    const close = () => findByAttr(host, SELLER_ORDER_CLOSE_ACTION_ATTR);
+    const confirm = async () => {
+      close()!.click();
+      findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
+      await flushAsync();
+    };
+    await confirm();
+    expect(textOf(host)).toContain('could not be confirmed');
+    expect(close()).toBeNull();
+    await mount.refresh();
+    expect(runRecipe).toHaveBeenCalledTimes(1);
+    await confirm();
+    expect(textOf(host)).toContain('waiting for approval');
+    expect(close()).toBeNull();
+    await mount.refresh();
+    expect(close()).toBeNull();
+    expect(runRecipe).toHaveBeenCalledTimes(2);
+    mount.dispose();
+  });
+
+  it('drops a late order close result on disposal without reloading the old detail', async () => {
+    const order = makeOrder({ phase: 'needs_owner', customer_id: 'customer-1' });
+    const host = makeFakeElement('div');
+    const read = vi.fn(async () => ordersResponse([order]));
+    let finish!: (value: { success: boolean }) => void;
+    const pending = new Promise<{ success: boolean }>(resolve => { finish = resolve; });
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'orders', initialItemId: order.order_key,
+      runGetOverview: async () => overview(), runListOrders: read, runRecipe: () => pending,
+    });
+    await mount.whenLoaded();
+    findByAttr(host, SELLER_ORDER_CLOSE_ACTION_ATTR)!.click();
+    findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
+    expect(mount.hasInFlightWork()).toBe(true);
+    await mount.refresh();
+    mount.dispose();
+    finish({ success: true });
+    await flushAsync();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(host.firstChild).toBeNull();
   });
 
   it('with no recipe runner wired the order row offers no action', async () => {
@@ -1220,9 +1399,9 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       runListOrders: vi.fn(async () => ordersResponse([makeOrder()], true)),
     });
     await truncatedMount.whenLoaded();
-    expect(textOf(findByAttr(truncatedHost, SELLER_ORDERS_ATTR)!)).toContain(
-      'There are more after it.',
-    );
+    expect(textOf(findByAttr(truncatedHost, SELLER_ORDERS_ATTR)!)).toContain('On this page');
+    expect(findByAttr(truncatedHost, SELLER_PAGE_NEXT_ATTR)?.getAttribute('href'))
+      .toBe('#settings/seller/orders/page/2');
     truncatedMount.dispose();
 
     const emptyHost = makeFakeElement('div');
@@ -1308,12 +1487,8 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(textOf(offerSection!)).toContain('$125.00');
     expect(textOf(offerSection!)).toContain('draft');
     expect(textOf(offerSection!)).toContain('Offer ID: paid-document.outcome');
-    expect(textOf(offerSection!)).toContain('the Recipe behind it');
-    expect(textOf(offerSection!)).toContain('is only about showing it');
-    expect(textOf(offerSection!)).toContain('does not cancel orders already going');
-    expect(textOf(offerSection!)).toContain(
-      'pause any Recipe or form that could start a new one',
-    );
+    expect(textOf(offerSection!)).toContain('Change the price and delivery in the Recipe');
+    expect(textOf(offerRow!)).toContain('No checkout link');
     expect(textOf(offerRow!)).not.toContain('recued-core');
     expect(textOf(offerRow!)).not.toContain('version');
     expect(textOf(accessSection!)).toContain(
@@ -1400,10 +1575,10 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     });
     await mount.whenLoaded();
 
-    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain('Archive...');
-    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain(
-      'Once an offer is put away, you cannot bring it back.',
-    );
+    findByAttr(host, SELLER_OFFER_STATE_ACTION_ATTR, 'archived')!.click();
+    expect(textOf(findByAttr(host, SELLER_MESSAGE_MODAL_ATTR)!)).toContain('Archiving is permanent');
+    findByAttr(host, SELLER_MESSAGE_MODAL_CANCEL_ATTR)!.click();
+    expect(runTransitionOfferState).not.toHaveBeenCalled();
     findByAttr(host, SELLER_OFFER_STATE_ACTION_ATTR, 'active')?.click();
     await flushAsync();
 
@@ -1459,10 +1634,8 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     });
     await mount.whenLoaded();
 
-    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain(
-      'Recued did not note who made it',
-    );
-    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain('Not linked');
+    expect(textOf(host)).toContain('No creation recipe recorded');
+    expect(textOf(host)).toContain('No delivery recipe linked');
     expect(findByAttr(host, SELLER_OFFER_DEFINITION_LINK_ATTR)).toBeNull();
     expect(findByAttr(host, SELLER_OFFER_FULFILLMENT_LINK_ATTR)).toBeNull();
     findByAttr(host, SELLER_OFFER_STATE_ACTION_ATTR, 'active')?.click();
@@ -1521,7 +1694,8 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     const status = findByAttr(host, SELLER_OFFER_STATE_STATUS_ATTR);
     expect(status?.getAttribute('role')).toBe('alert');
     expect(textOf(status!)).toContain('offer changed during state transition');
-    expect(activate?.disabled).toBe(false);
+    expect(activate?.disabled).toBe(true);
+    expect(mount.hasInFlightWork()).toBe(false);
 
     mount.dispose();
   });
@@ -1588,6 +1762,93 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     const status = findByAttr(host, SELLER_SETTINGS_FORM_STATUS_ATTR);
     expect(status?.getAttribute('data-kind')).toBe('success');
     expect(textOf(status!)).toContain('Settings saved.');
+    mount.dispose();
+  });
+
+  async function editDefaults(read: () => Promise<SellerOverview>, write: SellerSettingsUpdateCaller) {
+    const host = makeFakeElement('div');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialAddress: { kind: 'setup', section: 'defaults' },
+      runGetOverview: read, runUpdateSellerSettings: write,
+    });
+    await mount.whenLoaded();
+    const field = (name: string) => findByAttr(host, SELLER_SETTINGS_FORM_FIELD_ATTR, name)!;
+    const submit = () => findByAttr(host, SELLER_SETTINGS_FORM_SUBMIT_ATTR)!;
+    field('default_grace_hours').value = '24';
+    return { host, mount, field, submit };
+  }
+
+  it('guards only edited defaults and blocks refresh and duplicate saves until the reply', async () => {
+    const initial = overview({ supports_settings_compare: true });
+    const saved = overview({
+      ...initial,
+      settings: {
+        ...initial.settings, default_grace_hours: 24,
+        sender_mail_instance_id: 'orders', status_policy_json: { review: 'grace' },
+      },
+    });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.fn(async () => initial);
+    const write = vi.fn<SellerSettingsUpdateCaller>(async () => {
+      await pending;
+      return { settings: saved.settings, overview: saved };
+    });
+    const { mount, field, submit } = await editDefaults(read, write);
+    const original = submit();
+    field('email_policy_json').value = '{ "claim_link": "manual" }';
+    expect(mount.unsavedChangesPrompt()).toBeTruthy();
+    original.click();
+    expect(mount.hasInFlightWork()).toBe(true);
+    expect(field('default_grace_hours').disabled).toBe(true);
+    await mount.refresh();
+    original.click();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith({ default_grace_hours: 24, expected: { default_grace_hours: 72 } });
+    release();
+    await flushAsync();
+    expect(mount.getState().overview?.settings).toEqual(saved.settings);
+    expect(mount.unsavedChangesPrompt()).toBeNull();
+    expect(mount.hasInFlightWork()).toBe(false);
+    original.click();
+    expect(write).toHaveBeenCalledTimes(1);
+    mount.dispose();
+  });
+
+  it('reconciles an uncertain save against a fresh read before allowing any retry', async () => {
+    const initial = overview({ supports_settings_compare: true });
+    const saved = overview({ ...initial, settings: { ...initial.settings, default_grace_hours: 24 } });
+    const write = vi.fn<SellerSettingsUpdateCaller>().mockRejectedValue(new Error('timeout'));
+    const read = vi.fn().mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(saved);
+    const { host, mount, field, submit } = await editDefaults(read, write);
+    submit().click();
+    await flushAsync();
+    expect(submit().disabled).toBe(true);
+    expect(textOf(findByAttr(host, SELLER_SETTINGS_FORM_STATUS_ATTR)!)).toContain('Refresh');
+    submit().click();
+    await mount.refresh();
+    expect(mount.unsavedChangesPrompt()).toBeTruthy();
+    await mount.refresh();
+    expect(field('default_grace_hours').value).toBe('24');
+    expect(mount.unsavedChangesPrompt()).toBeNull();
+    expect(submit().disabled).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+    mount.dispose();
+  });
+
+  it('compares edits before writing to servers without transactional comparison', async () => {
+    const latest = overview({ settings: { ...overview().settings, default_grace_hours: 48 } });
+    const write = vi.fn<SellerSettingsUpdateCaller>();
+    const read = vi.fn().mockResolvedValueOnce(overview()).mockResolvedValue(latest);
+    const { mount, field, submit } = await editDefaults(read, write);
+    submit().click();
+    await flushAsync();
+    expect(write).not.toHaveBeenCalled();
+    expect(mount.getState().overview?.settings.default_grace_hours).toBe(48);
+    expect(field('default_grace_hours').value).toBe('24');
+    expect(submit().disabled).toBe(true);
     mount.dispose();
   });
 
@@ -1798,6 +2059,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     );
     expect(chooser?.value).toBe('mail-stale');
     expect(textOf(chooser!)).toContain('mail-stale (unavailable)');
+    findByAttr(host, SELLER_SETTINGS_FORM_FIELD_ATTR, 'default_grace_hours')!.value = '24';
     findByAttr(host, SELLER_SETTINGS_FORM_SUBMIT_ATTR)?.click();
     await flushAsync();
     expect(runUpdateSellerSettings).not.toHaveBeenCalled();
@@ -1806,6 +2068,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     );
 
     chooser!.value = '';
+    findByAttr(host, SELLER_SETTINGS_FORM_FIELD_ATTR, 'default_grace_hours')!.value = '72';
     findByAttr(host, SELLER_SETTINGS_FORM_SUBMIT_ATTR)?.click();
     await flushAsync();
     expect(runUpdateSellerSettings).toHaveBeenCalledWith(expect.objectContaining({
@@ -1978,6 +2241,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     await flushAsync();
 
     expect(runUpsertManualTier).toHaveBeenCalledWith({
+      intent: 'create',
       tier_id: 'tier-pro',
       door_id: 'door-llm',
       entitlement_key: 'consulting-pro',
@@ -1995,7 +2259,52 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(textOf(host)).toContain('Consulting Pro');
     const status = findByAttr(host, SELLER_TIER_FORM_STATUS_ATTR);
     expect(status?.getAttribute('data-kind')).toBe('success');
-    expect(textOf(status!)).toContain('Saved.');
+    expect(textOf(status!)).toContain('Created Consulting Pro.');
+    mount.dispose();
+  });
+
+  it('resolves an existing manual key before submission and never turns Create into Edit', async () => {
+    const host = makeFakeElement('div');
+    const tier = overview().tiers[0]!;
+    const write = vi.fn<SellerManualTierUpsertCaller>();
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialAddress: { kind: 'create', subpage: 'tiers', variant: 'manual' },
+      runGetOverview: async () => overview(), runUpsertManualTier: write,
+    });
+    await mount.whenLoaded();
+    const field = (k: string) => findByAttr(host, SELLER_TIER_FORM_FIELD_ATTR, k)!;
+    field('tier_id').value = 'weekend';
+    field('door_id').value = tier.door_id;
+    field('entitlement_key').value = tier.entitlement_key;
+    field('display_name').value = 'Weekend';
+    field('template_contract_id').value = tier.template_contract_id;
+    const save = findByAttr(host, SELLER_TIER_FORM_SUBMIT_ATTR)!;
+    save.click();
+    expect(findByAttr(host, 'href', '#settings/seller/tiers/detail/tier-1')).not.toBeNull();
+    field('tier_id').value = tier.tier_id;
+    field('entitlement_key').value = 'a-new-key';
+    save.click();
+    expect(field('display_name').value).toBe('Weekend');
+    expect(textOf(host)).toContain('This ID is already in use.');
+    await flushAsync();
+    expect(write).not.toHaveBeenCalled();
+    mount.dispose();
+  });
+
+  it('does not send a manual creation to a server that could silently upsert an existing package', async () => {
+    const host = makeFakeElement('div');
+    const write = vi.fn<SellerManualTierUpsertCaller>();
+    const { supports_manual_tier_intent: _intent, ...legacy } = overview();
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialAddress: { kind: 'create', subpage: 'tiers', variant: 'manual' },
+      runGetOverview: async () => legacy, runUpsertManualTier: write,
+    });
+    await mount.whenLoaded();
+    expect(findByAttr(host, SELLER_TIER_FORM_SUBMIT_ATTR)?.disabled).toBe(true);
+    expect(textOf(host)).toContain('Update your server');
+    expect(write).not.toHaveBeenCalled();
     mount.dispose();
   });
 
@@ -2016,7 +2325,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     const mount = mountSellerPage({
       host: host as unknown as HTMLElement,
       document: makeFakeDocument() as unknown as Document,
-      initialAddress: { kind: 'create', subpage: 'tiers', variant: 'manual' },
+      initialAddress: { kind: 'detail', subpage: 'tiers', itemId: existing.tier_id, tab: 'edit' },
       runGetOverview: async () => current,
       runUpsertManualTier,
     });
@@ -2027,12 +2336,8 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       if (el === null) throw new Error(`missing field ${name}`);
       return el;
     };
-    const tierId = field('tier_id');
-    tierId.value = existing.tier_id;
-    for (const listener of tierId.listeners.get('input') ?? []) {
-      listener({ target: tierId });
-    }
-
+    expect(field('tier_id').value).toBe(existing.tier_id);
+    expect(field('tier_id').disabled).toBe(true);
     expect(field('usage_policy_json').value).toContain('"period_limit": 75');
     expect(field('pass_duration_seconds').value).toBe('3600');
     expect(field('door_id').disabled).toBe(true);
@@ -2044,12 +2349,12 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     findByAttr(host, SELLER_TIER_FORM_SUBMIT_ATTR)?.click();
     await flushAsync();
     expect(runUpsertManualTier).toHaveBeenCalledWith({
+      intent: 'edit',
       tier_id: existing.tier_id,
       door_id: existing.door_id,
       entitlement_key: existing.entitlement_key,
       display_name: 'Consulting renamed',
       template_contract_id: existing.template_contract_id,
-      usage_policy_json: { chat_turn: { period_limit: 75 } },
       pass_duration_seconds: 3600,
       customer_status_enabled_default: true,
       active: false,
@@ -2568,7 +2873,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       customer: newCustomer,
       claim: {
         claim_url: 'https://seller.example/reception/claim?t=short-lived-claim',
-        expires_at: 1_700_003_800_000,
+        expires_at: Date.now() + 60_000,
       },
       claim_email_delivery: {
         status: 'sent',
@@ -2611,7 +2916,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     field('email').value = 'new@example.com';
     expect(field('send_claim_email').disabled).toBe(false);
     field('send_claim_email').checked = true;
-    field('current_period_end').value = '1702000000000';
+    field('current_period_end').value = '2026-12-20T10:30';
     field('source_status').value = 'paid';
     for (const name of ['token_label', 'token_grants', 'token_expires_at']) {
       expect(findByAttr(host, SELLER_CUSTOMER_FORM_FIELD_ATTR, name)).toBeNull();
@@ -2626,18 +2931,106 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       source_customer_id: 'manual-cus-2',
       email: 'new@example.com',
       send_claim_email: true,
-      current_period_end: 1_702_000_000_000,
+      current_period_end: new Date(2026, 11, 20, 10, 30).getTime(),
       source_status: 'paid',
     });
     expect(mount.getState().overview?.counts.customers).toBe(2);
     expect(findByAttr(host, SELLER_CUSTOMER_ROW_ATTR, 'customer-2')).not.toBeNull();
     const status = findByAttr(host, SELLER_CUSTOMER_FORM_STATUS_ATTR);
     expect(status?.getAttribute('data-kind')).toBe('success');
-    expect(textOf(status!)).toContain('The email is on its way.');
+    expect(textOf(status!)).toContain('Access link emailed to new@example.com.');
+    revealClaimLink(host, status!, 'https://seller.example/reception/claim?t=short-lived-claim');
     expect(textOf(status!)).toContain(
-      'Their one-off link: https://seller.example/reception/claim?t=short-lived-claim',
+      'https://seller.example/reception/claim?t=short-lived-claim',
     );
     expect(textOf(status!)).not.toContain('recued_customer_bearer');
+    mount.dispose();
+  });
+
+  it('keeps the only link through a failed read and retry, rejects stale submits and drops it at expiry', async () => {
+    vi.useFakeTimers();
+    const host = makeFakeElement('div');
+    const customer = { ...overview().customers[0]!, source_customer_id: 'one-off' };
+    const after = overview({ customers: [customer] });
+    const runGetOverview = vi.fn().mockResolvedValueOnce(overview()).mockRejectedValueOnce(new Error('Offline')).mockResolvedValue(after);
+    const claim = { claim_url: 'https://example.test/one-off', expires_at: Date.now() + 60_000 };
+    const runIssueManualCustomer = vi.fn(async () => ({
+      result: 'created' as const, claim, customer, claim_email_delivery: null, overview: after,
+    }));
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialAddress: { kind: 'create', subpage: 'customers', variant: 'manual' },
+      runGetOverview, runIssueManualCustomer,
+    });
+    try {
+      await mount.whenLoaded();
+      findByAttr(host, SELLER_CUSTOMER_FORM_FIELD_ATTR, 'source_customer_id')!.value = 'one-off';
+      const submit = findByAttr(host, SELLER_CUSTOMER_FORM_SUBMIT_ATTR)!;
+      submit.click();
+      expect(mount.hasInFlightWork()).toBe(true);
+      void mount.refresh();
+      submit.click();
+      await flushAsync();
+      expect(runGetOverview).toHaveBeenCalledTimes(1);
+      expect(mount.hasInFlightWork()).toBe(false);
+      expect(mount.unsavedChangesPrompt()).toMatch(/one-off link/);
+      await mount.refresh();
+      expect(mount.getState().phase).toBe('error');
+      revealClaimLink(host, host, claim.claim_url);
+      expect(textOf(host)).toContain(claim.claim_url);
+      await mount.refresh();
+      expect(mount.getState().phase).toBe('ready');
+      revealClaimLink(host, host, claim.claim_url);
+      expect(textOf(host)).toContain(claim.claim_url);
+      submit.click();
+      await flushAsync();
+      expect(runIssueManualCustomer).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(60_000);
+      expect(textOf(host)).not.toContain(claim.claim_url);
+      expect(findByAttr(host, 'data-recued-seller-copy-link')).toBeNull();
+      expect(mount.unsavedChangesPrompt()).toBeNull();
+      findByAttr(host, 'data-recued-seller-delivery-done')!.click();
+      expect(findByAttr(host, SELLER_CUSTOMER_FORM_FIELD_ATTR, 'source_customer_id')?.value).toBe('');
+    } finally {
+      mount.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('requires a new choice when a draft’s package changes or its mail sender goes away', async () => {
+    const host = makeFakeElement('div');
+    const before = overview();
+    const after = overview({
+      tiers: [{ ...before.tiers[0]!, entitlement_key: 'replacement' }],
+      readiness: [],
+    });
+    const issue = vi.fn();
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialAddress: { kind: 'create', subpage: 'customers', variant: 'manual' },
+      runGetOverview: vi.fn().mockResolvedValueOnce(before).mockResolvedValue(after),
+      runIssueManualCustomer: issue,
+    });
+    const field = (name: string) => findByAttr(host, SELLER_CUSTOMER_FORM_FIELD_ATTR, name)!;
+    await mount.whenLoaded();
+    field('source_customer_id').value = 'new-buyer';
+    field('email').value = 'new@example.test';
+    field('send_claim_email').checked = true;
+    await mount.refresh();
+    const submit = findByAttr(host, SELLER_CUSTOMER_FORM_SUBMIT_ATTR)!;
+    expect(field('email').value).toBe('new@example.test');
+    expect(field('tier').value).toBe('');
+    expect(submit.disabled).toBe(true);
+    field('tier').value = after.tiers[0]!.tier_id;
+    for (const fn of field('tier').listeners.get('change')!) fn({});
+    expect(field('entitlement_key').value).toBe('replacement');
+    expect(submit.disabled).toBe(true);
+    submit.click();
+    field('send_claim_email').checked = false;
+    for (const fn of field('send_claim_email').listeners.get('change')!) fn({});
+    expect(submit.disabled).toBe(false);
+    await flushAsync();
+    expect(issue).not.toHaveBeenCalled();
     mount.dispose();
   });
 
@@ -2657,7 +3050,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
         customer,
         claim: {
           claim_url: 'https://seller.example/reception/claim?t=failed-mail-claim',
-          expires_at: 1_700_003_800_000,
+          expires_at: Date.now() + 60_000,
         },
         claim_email_delivery: {
           status: 'failed',
@@ -2690,10 +3083,11 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(status?.getAttribute('data-kind')).toBe('error');
     expect(status?.getAttribute('role')).toBe('alert');
     expect(textOf(status!)).toContain(
-      'Recued could not send the email (MAIL_SEND_NETWORK_FAILED); deliver the link manually.',
+      'Email failed (MAIL_SEND_NETWORK_FAILED). Deliver the link manually.',
     );
+    revealClaimLink(host, status!, 'https://seller.example/reception/claim?t=failed-mail-claim');
     expect(textOf(status!)).toContain(
-      'Their one-off link: https://seller.example/reception/claim?t=failed-mail-claim',
+      'https://seller.example/reception/claim?t=failed-mail-claim',
     );
     expect(findByAttr(host, SELLER_CUSTOMER_ROW_ATTR, 'customer-mail-failed'))
       .not.toBeNull();
@@ -2747,7 +3141,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
       customer: reissuedCustomer,
       claim: {
         claim_url: 'https://seller.example/reception/claim?t=reissued-short-lived-claim',
-        expires_at: 1_700_003_850_000,
+        expires_at: Date.now() + 60_000,
       },
       overview: overview({
         customers: [reissuedCustomer],
@@ -2811,7 +3205,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
 
     field('extend.customer_id').value = 'customer-1';
     field('extend.email').value = 'renewed@example.com';
-    field('extend.current_period_end').value = '1703000000000';
+    field('extend.current_period_end').value = '2026-12-21T08:00';
     field('extend.source_status').value = 'renewed';
     findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_SUBMIT_ATTR, 'extend')?.click();
     await flushAsync();
@@ -2819,7 +3213,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(runExtendManualCustomer).toHaveBeenCalledWith({
       customer_id: 'customer-1',
       email: 'renewed@example.com',
-      current_period_end: 1_703_000_000_000,
+      current_period_end: new Date(2026, 11, 21, 8).getTime(),
       source_status: 'renewed',
     });
     expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!))
@@ -2828,7 +3222,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
 
     field('swap.customer_id').value = 'customer-1';
     field('swap.entitlement_key').value = 'consulting-basic';
-    field('swap.current_period_end').value = '1704000000000';
+    field('swap.current_period_end').value = '2026-12-22T08:00';
     field('swap.source_status').value = 'upgraded';
     findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_SUBMIT_ATTR, 'swap')?.click();
     await flushAsync();
@@ -2836,7 +3230,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(runSwapManualCustomerTier).toHaveBeenCalledWith({
       customer_id: 'customer-1',
       entitlement_key: 'consulting-basic',
-      current_period_end: 1_704_000_000_000,
+      current_period_end: new Date(2026, 11, 22, 8).getTime(),
       source_status: 'upgraded',
     });
     expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!))
@@ -2857,11 +3251,14 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(runReissueManualCustomerToken).toHaveBeenCalledWith({
       customer_id: 'customer-1',
     });
+    revealClaimLink(host, findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!,
+      'https://seller.example/reception/claim?t=reissued-short-lived-claim');
     expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!))
       .toContain(
-        'Customer token reissued. Their one-off link: https://seller.example/reception/claim?t=reissued-short-lived-claim',
+        'https://seller.example/reception/claim?t=reissued-short-lived-claim',
       );
 
+    findByAttr(host, 'data-recued-seller-delivery-done')!.click();
     field('close.customer_id').value = 'customer-1';
     field('close.reason').value = 'seller_manual';
     field('close.source_status').value = 'closed_by_owner';
@@ -2876,6 +3273,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!))
       .toContain('Customer closed.');
     expect(mount.getState().overview?.counts.closed_customers).toBe(1);
+    expect(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_SUBMIT_ATTR, 'close')).toBeNull();
     mount.dispose();
   });
 
@@ -2893,7 +3291,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
         customer: messagedCustomer,
         claim: {
           claim_url: 'https://seller.example/reception/claim?t=fresh-messaged',
-          expires_at: 1_700_003_850_000,
+          expires_at: Date.now() + 60_000,
         },
         claim_email_delivery: { status: 'sent', message_id: 'm-1', sent_at: 1_700_000_400_000 },
         overview: overview({ customers: [messagedCustomer] }),
@@ -3266,6 +3664,68 @@ describe('D-250 § D — tier usage limits', () => {
     expect(payload.usage_policy_json.chat_turn).toBeUndefined();
   });
 
+  it('keeps both effective rates, aliases and custom data when only one allowance changes', async () => {
+    const host = makeFakeElement('div');
+    const usage_policy_json = {
+      tool_call: { period: 'day', daily_limit: 100, rate_limit_per_min: 60, rate_limit_per_minute: 99, extra: true },
+      chat_turn: { period_limit: 1000, rate_limit_per_min: 10 },
+      extension: { value: 20 },
+    };
+    const tier = { ...stripeTier(), usage_policy_json };
+    const current = overview({ tiers: [tier] });
+    const write = vi.fn(async () => ({ tier, overview: current }));
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'tiers', initialItemId: tier.tier_id,
+      runGetOverview: async () => current, runSetTierUsagePolicy: write,
+    });
+    await mount.whenLoaded();
+    const field = (key: string) => findByAttr(host, SELLER_TIER_USAGE_FIELD_ATTR, key)!;
+    expect(field('tool_call.rate_limit_per_minute').value).toBe('60');
+    expect(field('chat_turn.rate_limit_per_minute').value).toBe('10');
+    expect(field('tool_call.period_granularity').value).toBe('day');
+    expect(field('tool_call.period_limit').value).toBe('100');
+    field('tool_call.period_limit').value = '0';
+    findByAttr(host, SELLER_TIER_USAGE_SUBMIT_ATTR)!.click();
+    await flushAsync();
+    expect(write).toHaveBeenCalledWith({
+      tier_id: tier.tier_id,
+      usage_policy_json: {
+        ...usage_policy_json,
+        tool_call: { period_granularity: 'day', period_limit: 0, rate_limit_per_minute: 60, extra: true },
+      },
+    });
+    mount.dispose();
+  });
+
+  it('rejects a partial number and keeps a draft across read failure without reviving a detached save', async () => {
+    const host = makeFakeElement('div');
+    const tier = stripeTier();
+    const current = overview({ tiers: [tier] });
+    const read = vi.fn(async () => current);
+    const write = vi.fn(async () => ({ tier, overview: current }));
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'tiers', initialItemId: tier.tier_id, runGetOverview: read, runSetTierUsagePolicy: write,
+    });
+    await mount.whenLoaded();
+    const amount = () => findByAttr(host, SELLER_TIER_USAGE_FIELD_ATTR, 'tool_call.period_limit')!;
+    const old = findByAttr(host, SELLER_TIER_USAGE_SUBMIT_ATTR)!;
+    amount().value = '1e';
+    old.click();
+    expect(findByAttr(host, SELLER_TIER_USAGE_STATUS_ATTR)?.getAttribute('role')).toBe('alert');
+    amount().value = '22';
+    read.mockRejectedValueOnce(new Error('offline'));
+    await mount.refresh();
+    expect(mount.unsavedChangesPrompt()).toBeTruthy();
+    await mount.refresh();
+    expect(amount().value).toBe('22');
+    old.click();
+    await flushAsync();
+    expect(write).not.toHaveBeenCalled();
+    mount.dispose();
+  });
+
   it('an older paired server without the rpc renders limits READ-ONLY, not broken', async () => {
     // The caller is optional; a server that predates `setTierUsagePolicy`
     // should still show the limits rather than offering a control that 404s.
@@ -3302,6 +3762,7 @@ describe('D-196 consolidation — ONE provider tier synchronization form', () =>
   const mountWith = (opts: {
     initial: SellerOverview;
     runSynchronizeProviderTiers?: SellerProviderTierSynchronizeCaller;
+    runProviderImport?: SellerProviderImportCaller;
     runSynchronizeStripeEntitlements?: SellerStripeSynchronizeCaller;
   }) => {
     const host = makeFakeElement('div');
@@ -3310,6 +3771,7 @@ describe('D-196 consolidation — ONE provider tier synchronization form', () =>
       document: makeFakeDocument() as unknown as Document,
       initialAddress: { kind: 'setup', section: 'providers' },
       runGetOverview: async () => opts.initial,
+      ...(opts.runProviderImport ? { runProviderImport: opts.runProviderImport } : {}),
       ...(opts.runSynchronizeProviderTiers ? { runSynchronizeProviderTiers: opts.runSynchronizeProviderTiers } : {}),
       ...(opts.runSynchronizeStripeEntitlements ? { runSynchronizeStripeEntitlements: opts.runSynchronizeStripeEntitlements } : {}),
     });
@@ -3326,6 +3788,56 @@ describe('D-196 consolidation — ONE provider tier synchronization form', () =>
     const statusText = () => textOf(findByAttr(host, SELLER_PROVIDER_TIER_SYNC_STATUS_ATTR)!);
     return { host, mount, field, choose, submit, statusText };
   };
+
+  it('never retries a failed review through a legacy write method', async () => {
+    const initial = {
+      ...withProviders({ stripe: 'ready' }),
+      provider_import_connections: { stripe: [{ name: 'primary', display_name: 'Primary' }] },
+    };
+    const runProviderImport = vi.fn<SellerProviderImportCaller>(async () => {
+      throw { code: 'unknown_method', message: 'Unknown method' };
+    });
+    const runSynchronizeProviderTiers = vi.fn<SellerProviderTierSynchronizeCaller>();
+    const runSynchronizeStripeEntitlements = vi.fn<SellerStripeSynchronizeCaller>();
+    const t = mountWith({ initial, runProviderImport, runSynchronizeProviderTiers, runSynchronizeStripeEntitlements });
+    await t.mount.whenLoaded();
+    t.submit()!.click();
+    await flushAsync();
+    expect(runProviderImport).toHaveBeenCalledWith(expect.objectContaining({ phase: 'review', connection_name: 'primary' }));
+    expect(runSynchronizeProviderTiers).not.toHaveBeenCalled();
+    expect(runSynchronizeStripeEntitlements).not.toHaveBeenCalled();
+    expect(t.statusText()).toContain('Update the server');
+    t.mount.dispose();
+  });
+
+  it('prevents a blind retry after a lost apply response and returns to review after refresh', async () => {
+    const initial = {
+      ...withProviders({ stripe: 'ready' }),
+      provider_import_connections: { stripe: [{ name: 'primary', display_name: 'Primary' }] },
+    };
+    const runProviderImport = vi.fn<SellerProviderImportCaller>(async request => {
+      if (request.phase === 'apply') throw { code: 'timeout', message: 'No reply' };
+      return {
+        phase: 'review', provider: 'stripe', connection_name: 'primary', revision: 'a'.repeat(64),
+        items: [{ change: 'create', tier_id: null, display_name: 'Basic', entitlement_key: 'basic',
+          customer_count: 0, recreate_template: false, template_grant_count: 0 }],
+      };
+    });
+    const t = mountWith({ initial, runProviderImport });
+    await t.mount.whenLoaded();
+    t.submit()!.click();
+    await flushAsync();
+    t.submit()!.click();
+    await flushAsync();
+    expect(t.statusText()).toContain('Refresh');
+    expect(t.submit()!.disabled).toBe(true);
+    t.submit()!.click();
+    await t.mount.refresh();
+    t.submit()!.click();
+    await flushAsync();
+    expect(runProviderImport.mock.calls.map(([r]) => r.phase)).toEqual(['review', 'apply', 'review']);
+    t.mount.dispose();
+  });
 
   it('seeds Stripe through the unified rpc and renders the refreshed overview', async () => {
     const initial = withProviders({ stripe: 'ready' });
@@ -3508,13 +4020,9 @@ describe('Seller polish (2026-09-03) — separate screens, every level addressab
     return out;
   };
 
-  it('a record screen carries a breadcrumb of real addresses and a strip to every section', async () => {
+  it('a package record keeps its parent address and the Seller menu links every section', async () => {
     const { host, mount } = mountAt({ kind: 'detail', subpage: 'tiers', itemId: 'tier-1' });
     await mount.whenLoaded();
-    expect(hrefsOf(host, SELLER_BREADCRUMB_LINK_ATTR)).toEqual({
-      seller: '#settings/seller',
-      'section:tiers': '#settings/seller/tiers',
-    });
     // Back is the nearest ancestor, named.
     expect(findByAttr(host, SELLER_BACK_ATTR)?.getAttribute('href')).toBe('#settings/seller/tiers');
     const subnav = hrefsOf(host, SELLER_SUBNAV_LINK_ATTR);
@@ -3689,7 +4197,7 @@ describe('Seller polish — a create screen shows what it just made', () => {
   it('after a manual tier is created, its record card and link appear beneath the form', async () => {
     const host = makeFakeElement('div');
     const base = overview();
-    const created = { ...base.tiers[0]!, tier_id: 'tier-new', display_name: 'Consulting New' };
+    const created = { ...base.tiers[0]!, tier_id: 'tier-new', entitlement_key: 'new', display_name: 'Consulting New' };
     const runUpsertManualTier: SellerManualTierUpsertCaller = vi.fn(async () => ({
       tier: created,
       overview: overview({ tiers: [...base.tiers, created], counts: { ...base.counts, tiers: 2, active_tiers: 2 } }),
@@ -3869,8 +4377,8 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
     ...over,
   });
   /** A server that applies the request faithfully. */
-  const applying = (): SellerOfferCheckoutUrlCaller => vi.fn(async (request) => {
-    const offer = kit({ checkout_url: request.checkout_url, updated_at: request.expected_updated_at + 1 });
+  const applying = (state: ReturnType<typeof kit>['state'] = 'active'): SellerOfferCheckoutUrlCaller => vi.fn(async (request) => {
+    const offer = kit({ state, checkout_url: request.checkout_url, updated_at: request.expected_updated_at + 1 });
     return { result: 'updated' as const, offer, overview: overview({ offers: [offer] }) };
   });
   const mountKit = async (
@@ -3889,25 +4397,11 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
     await mount.whenLoaded();
     return { host, mount };
   };
-  /** The Offers table names where the link goes, cut short, and keeps the whole
-   *  link in a title. Price and State never wrap: a whole link in the cell squeezed
-   *  them until they broke mid-word ("$29.0 / 0", "activ / e") in a live drive. */
-  const expectShortenedLink = (host: FakeElement): void => {
-    const table = findByAttr(host, SELLER_OFFERS_ATTR)!;
-    expect(textOf(table)).toContain('buy.stripe.com/test_kit2…');
-    expect(textOf(table)).not.toContain(LINK);
-    expect(collectTitles(table)).toContain(LINK);
-    const cells = findByAttr(table, SELLER_OFFER_ROW_ATTR, 'client-kit')!.children;
-    expect([textOf(cells[1]!), cells[1]!.className]).toEqual(['$29.00', 'seller-table-nowrap']);
-    expect([textOf(cells[2]!), cells[2]!.className]).toEqual(['active', 'seller-table-nowrap']);
-  };
-
   it('saves a pasted link, trimmed, through the owner-only call and shows it', async () => {
     const run = applying();
     const { host, mount } = await mountKit(kit(), run);
 
-    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain('Not set');
-    expect(textOf(findByAttr(host, SELLER_OFFER_CHECKOUT_ATTR)!)).toContain('where a buyer pays');
+    expect(textOf(findByAttr(host, SELLER_OFFERS_ATTR)!)).toContain('Public forms need a checkout link');
     expect(findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove')).toBeNull();
 
     findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)!.value = `  ${LINK}  `;
@@ -3922,7 +4416,12 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
     });
     expect(mount.getState().overview?.offers?.[0]?.checkout_url).toBe(LINK);
     expect(textOf(findByAttr(host, SELLER_OFFER_CHECKOUT_STATUS_ATTR)!)).toBe('Checkout link saved.');
-    expectShortenedLink(host);
+    const row = findByAttr(host, SELLER_OFFER_ROW_ATTR, 'client-kit')!;
+    expect(textOf(row)).toContain('$29.00');
+    expect(textOf(row)).toContain('active');
+    expect(textOf(row)).toContain('buy.stripe.com');
+    expect(collectTitles(row)).toContain(LINK);
+    expect(findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)?.value).toBe(LINK);
     expect(findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove')).not.toBeNull();
     mount.dispose();
   });
@@ -3939,7 +4438,15 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
     expect(status.getAttribute('role')).toBe('alert');
     expect(textOf(status)).toContain('starts with https://');
 
-    findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove')?.click();
+    const remove = findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove')!;
+    remove.click();
+    const dialog = findByAttr(host, SELLER_MESSAGE_MODAL_ATTR)!;
+    expect(textOf(dialog)).toContain(LINK);
+    expect(textOf(dialog)).toContain('$29.00');
+    findByAttr(dialog, SELLER_MESSAGE_MODAL_CANCEL_ATTR)!.click();
+    expect(run).not.toHaveBeenCalled();
+    remove.click();
+    findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
     await flushAsync();
     await flushAsync();
     expect(run).toHaveBeenCalledWith({
@@ -3974,9 +4481,12 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
     mount.dispose();
   });
 
-  it('refuses an answer that does not carry the link it asked for', async () => {
+  it.each([
+    ['returns a different link', { checkout_url: 'https://buy.stripe.com/test_other' }],
+    ['also archives the offer', { checkout_url: LINK, state: 'archived' as const }],
+  ] as const)('requires a fresh read if a checkout save %s', async (_reason, reply) => {
     const run: SellerOfferCheckoutUrlCaller = vi.fn(async () => {
-      const offer = kit({ checkout_url: 'https://buy.stripe.com/test_other', updated_at: 1_700_000_000_001 });
+      const offer = kit({ ...reply, updated_at: 1_700_000_000_001 });
       return { result: 'updated' as const, offer, overview: overview({ offers: [offer] }) };
     });
     const { host, mount } = await mountKit(kit(), run);
@@ -3988,6 +4498,82 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
 
     expect(mount.getState().overview?.offers?.[0]?.checkout_url).toBeNull();
     expect(textOf(findByAttr(host, SELLER_OFFER_CHECKOUT_STATUS_ATTR)!)).toContain('an answer it did not expect');
+    expect(findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'save')!.disabled).toBe(true);
+    expect(findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)!.value).toBe(LINK);
+    mount.dispose();
+  });
+
+  it('preserves a replacement across a failed read and a conflict until the owner reviews the new version', async () => {
+    const host = makeFakeElement('div');
+    const original = kit({ checkout_url: LINK });
+    const replacement = 'https://pay.example.test/replacement';
+    const remote = kit({ checkout_url: 'https://pay.example.test/other', updated_at: original.updated_at + 1 });
+    const read = vi.fn().mockResolvedValueOnce(overview({ offers: [original] }))
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue(overview({ offers: [remote] }));
+    const write = applying();
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'offers', initialItemId: original.offer_id, runGetOverview: read, runSetOfferCheckoutUrl: write,
+    });
+    await mount.whenLoaded();
+    const field = () => findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)!;
+    const save = () => findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'save')!;
+    const oldSave = save();
+    field().value = replacement;
+    await mount.refresh();
+    expect(mount.unsavedChangesPrompt()).toBeTruthy();
+    await mount.refresh();
+    expect(field().value).toBe(replacement);
+    expect(textOf(host)).toContain(remote.checkout_url);
+    oldSave.click();
+    save().click();
+    await mount.refresh();
+    expect(save().disabled).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+    findAllByTag(host, 'button').find(b => b.textContent === 'Keep my draft')!.click();
+    expect(write).not.toHaveBeenCalled();
+    save().click();
+    await flushAsync();
+    expect(write).toHaveBeenCalledExactlyOnceWith({
+      offer_id: original.offer_id, expected_updated_at: remote.updated_at, checkout_url: replacement,
+    });
+    expect(mount.unsavedChangesPrompt()).toBeNull();
+    mount.dispose();
+  });
+
+  it('confirms pause, preserves an unsaved link and sends only the state change', async () => {
+    const host = makeFakeElement('div');
+    const original = kit({ checkout_url: LINK });
+    const paused = kit({ state: 'paused', checkout_url: LINK, updated_at: original.updated_at + 1 });
+    const change = vi.fn(async () => ({
+      result: 'updated' as const, offer: paused, overview: overview({ offers: [paused] }),
+    }));
+    const write = applying('paused');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'offers', initialItemId: original.offer_id,
+      runGetOverview: async () => overview({ offers: [original] }),
+      runTransitionOfferState: change, runSetOfferCheckoutUrl: write,
+    });
+    await mount.whenLoaded();
+    const replacement = 'https://pay.example.test/replacement';
+    findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)!.value = replacement;
+    findByAttr(host, SELLER_OFFER_STATE_ACTION_ATTR, 'paused')!.click();
+    expect(change).not.toHaveBeenCalled();
+    findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
+    await flushAsync();
+    expect(change).toHaveBeenCalledExactlyOnceWith({
+      offer_id: original.offer_id, expected_state: 'active', next_state: 'paused', expected_updated_at: original.updated_at,
+    });
+    expect(findByAttr(host, SELLER_OFFER_CHECKOUT_INPUT_ATTR)!.value).toBe(replacement);
+    expect(mount.unsavedChangesPrompt()).toBeTruthy();
+    expect(write).not.toHaveBeenCalled();
+    findByAttr(host, SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'save')!.click();
+    await flushAsync();
+    expect(write).toHaveBeenCalledExactlyOnceWith({
+      offer_id: original.offer_id, expected_updated_at: paused.updated_at, checkout_url: replacement,
+    });
+    expect(mount.getState().overview?.offers?.[0]).toMatchObject({ state: 'paused', checkout_url: replacement });
     mount.dispose();
   });
 
@@ -4023,7 +4609,7 @@ describe('D-207 ruling (C) — an offer’s checkout link', () => {
   it('keeps the link read-only on a host without the call, and on an archived offer', async () => {
     const readOnly = await mountKit(kit({ checkout_url: LINK }));
     expect(findByAttr(readOnly.host, SELLER_OFFER_CHECKOUT_ATTR)).toBeNull();
-    expectShortenedLink(readOnly.host);
+    expect(textOf(readOnly.host)).toContain(LINK);
     readOnly.mount.dispose();
 
     const archived = await mountKit(kit({ checkout_url: LINK, state: 'archived' }), applying());

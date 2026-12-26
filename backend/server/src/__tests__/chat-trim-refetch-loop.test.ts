@@ -27,6 +27,8 @@ import {
 import { ESTIMATED_BYTES_PER_TOKEN } from '@recued/llm';
 import { CHAT_MAIN_TURN_SYSTEM_PROMPT, composeChatMainTurnPromptParts, runChatTurn, type RunChatTurnDeps } from '../chat-turn-executor.js';
 import { chatToolRoundBudget } from '../chat-turn-budget.js';
+import { browserCallOnlyReads } from '../chat-request-evidence.js';
+import { longestChatSystemPrompt } from '../chat-output-policy.js';
 import { deriveExecutionFlowPattern } from '../execution-case-core.js';
 
 /** Big enough that any workable preview threshold elides it whole. */
@@ -47,6 +49,12 @@ const roundBudgetBytes = Buffer.byteLength(composeChatMainTurnPromptParts({ ...e
   - Buffer.byteLength(composeChatMainTurnPromptParts(emptyPacket).body, 'utf8');
 const sized = (budget: number) => budget
   + Math.ceil((Buffer.byteLength(CHAT_MAIN_TURN_SYSTEM_PROMPT, 'utf8') - 2_914 + roundBudgetBytes) / ESTIMATED_BYTES_PER_TOKEN);
+/** 2026-12-21 — a browser turn's packet is measured with the longer of the two prompts it may be sent with
+ *  (`longestChatSystemPrompt`), in browser work the thinking-off one, so its floor is that much higher. The same
+ *  working room as `sized` gives any other turn. */
+const sizedForBrowser = (budget: number) => sized(budget)
+  + Math.ceil((Buffer.byteLength(longestChatSystemPrompt(CHAT_MAIN_TURN_SYSTEM_PROMPT, true), 'utf8')
+    - Buffer.byteLength(CHAT_MAIN_TURN_SYSTEM_PROMPT, 'utf8')) / ESTIMATED_BYTES_PER_TOKEN);
 
 /** Drive one turn whose model re-issues `calls[i]` on round i. Returns the
  *  livelock warnings AND how many rounds the model was actually asked for, so a
@@ -63,6 +71,8 @@ const runTurn = async (
     planningResponse?: string;
     truncatedPackets?: readonly number[];
     critiqueProposal?: RunChatTurnDeps['critiqueProposal'];
+    /** Tools the registry marks `write` (2026-12-20: a successful one starts the reread count over). */
+    writes?: readonly string[];
   },
 ): Promise<{
   loops: string[];
@@ -122,7 +132,8 @@ const runTurn = async (
         },
         registry: {
           list: () => [], listByTier: () => [],
-          getByName: (name: string) => ({ name, tier: 1, concurrency_safe: false }),
+          getByName: (name: string) => ({ name, tier: 1, concurrency_safe: false,
+            ...(options?.writes?.includes(name) ? { classification: 'write' } : {}) }),
           dispatch: async (_n: unknown, a: unknown) => ({
             ok: true, result: toolResultFor(a),
           }),
@@ -236,6 +247,7 @@ describe('context-trim refetch loop detector', () => {
     const content = (result as { assistant_content: string }).assistant_content;
     expect(content).not.toContain('I have read part of the notes.');
     expect(content).toContain('too large to keep');
+    expect(result).toMatchObject({ unanswered: true });
   });
 
   it.each([
@@ -329,6 +341,7 @@ describe('context-trim refetch loop detector', () => {
       const content = (result as { assistant_content: string }).assistant_content;
       expect(content.startsWith(`${draft}\n\n`)).toBe(true);
       expect(content).toContain('too large to keep');
+      expect(result).not.toHaveProperty('unanswered');
       expectRoundLifecycle(transparencyEvents, ['continue', 'completed'], batch.length, 'context_trim_livelock');
     } finally {
       vi.unstubAllEnvs();
@@ -830,4 +843,71 @@ describe('context-trim refetch loop detector', () => {
     expect(rounds).toBe(5);
   });
 
+
+  // ── 2026-12-20 — browser task P64 (a 64,000-token window, bench 49b0535d6 and 48aeeec2a): the trim cut every result
+  //    to 2,048 characters, the page read just made too, and the model read the page again until this guard ended
+  //    the turn (7 of 20 runs). The newest call now ships whole when cutting the older ones makes room.
+  it('keeps the newest answer whole while cutting the older ones makes room', async () => {
+    const wide = { rows: Array.from({ length: 1_600 }, (_, i) => `row-${i}-payload-payload`) };
+    const page = { rows: Array.from({ length: 150 }, (_, i) => `line-${i}-of-the-page`) };
+    expect(JSON.stringify(page).length).toBeGreaterThan(2_048);
+    const { shipped, loops, result } = await runTurn(sized(6_000), [[READ('wide')], [READ('page')]],
+      (args) => ((args as { id?: string }).id === 'wide' ? wide : page));
+    const [older, newest, ...more] = shipped[2]!;
+    expect(more).toHaveLength(0);
+    expect(older!.result).toMatchObject({ llm_gateway_context_omitted: true });
+    expect(newest).toEqual({ tool: 'work.read', args: READ('page').args, result: page });
+    expect(loops).toHaveLength(0);
+    expect(result).toMatchObject({ assistant_content: 'done' });
+  });
+
+  it('never drops an older answer that would ship whole to keep the newest one whole', async () => {
+    const small = (id: string) => ({ note: id, body: 'y'.repeat(1_900) });
+    const page = { rows: Array.from({ length: 600 }, (_, i) => `line-${i}-of-the-page`) };
+    const ids = ['s1', 's2', 's3', 's4'];
+    for (const id of ids) expect(JSON.stringify(small(id)).length).toBeLessThanOrEqual(2_048);
+    const { shipped, loops, result } = await runTurn(sized(10_600), [...ids.map((id) => [READ(id)]), [READ('page')]],
+      (args) => {
+        const id = String((args as { id?: string }).id);
+        return id === 'page' ? page : small(id);
+      });
+    const last = shipped[5]!;
+    expect(last.map((call) => call.args)).toEqual([...ids, 'page'].map((id) => READ(id).args));
+    for (const [i, id] of ids.entries()) expect(last[i]!.result).toEqual(small(id));
+    expect(last[4]!.result).toMatchObject({ llm_gateway_context_omitted: true });
+    expect(loops).toHaveLength(0);
+    expect(result).toMatchObject({ assistant_content: 'done' });
+  });
+
+  it('counts a reread made after a write as a new read, not a fetch of the answer the trim lost', async () => {
+    const EDIT = { tool: 'work.update', args: { kind: 'note', id: 'n1', body: 'edited' } };
+    const reply = (args: unknown) => ((args as { body?: string }).body === undefined ? BIG : { ok: true });
+    const changed = await runTurn(sized(2_000), [[READ('n1')], [READ('n1')], [EDIT], [READ('n1')], [READ('n1')]], reply,
+      undefined, { writes: ['work.update'] });
+    expect(changed.anyMarker).toBe(true);
+    expect(changed.loops).toHaveLength(0);
+    expect(changed.rounds).toBe(6);
+    expect(changed.result).toMatchObject({ assistant_content: 'done' });
+    // The same edit from a tool not marked `write` changed nothing known: the second reread is the loop.
+    const unmarked = await runTurn(sized(2_000), [[READ('n1')], [READ('n1')], [EDIT], [READ('n1')], [READ('n1')]], reply);
+    expect(unmarked.loops).toHaveLength(1);
+    expect(unmarked.rounds).toBe(4);
+  });
+
+  it('counts a page read after a batch that clicked as a new read, and one after a batch that only read as a reread', async () => {
+    const tool = 'recued-core/act-on-web-page';
+    const READ_PAGE = { tool, args: { page: 'p-1', steps: [{ do: 'read', form: 'outline' }] } };
+    const reply = (args: unknown) => (((args as { steps?: Array<{ do: string }> }).steps ?? [])[0]?.do === 'read' ? BIG : { ok: true });
+    const CLICK = { page: 'p-1', steps: [{ do: 'click', ref: 'e1' }] };
+    const SCROLL = { page: 'p-1', steps: [{ do: 'scroll' }] };
+    // Both parse: a batch that did not would change nothing known, for that reason alone.
+    expect([CLICK, SCROLL].map((args) => browserCallOnlyReads(tool, args))).toEqual([false, true]);
+    const clicked = await runTurn(sizedForBrowser(2_000), [[READ_PAGE], [READ_PAGE], [{ tool, args: CLICK }], [READ_PAGE], [READ_PAGE]], reply);
+    expect(clicked.anyMarker).toBe(true);
+    expect(clicked.loops).toHaveLength(0);
+    expect(clicked.result).toMatchObject({ assistant_content: 'done' });
+    const scrolled = await runTurn(sizedForBrowser(2_000), [[READ_PAGE], [READ_PAGE], [{ tool, args: SCROLL }], [READ_PAGE], [READ_PAGE]], reply);
+    expect(scrolled.loops).toHaveLength(1);
+    expect(scrolled.rounds).toBe(4);
+  });
 });

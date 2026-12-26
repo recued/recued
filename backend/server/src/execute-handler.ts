@@ -5,7 +5,10 @@ import { PAUSED_RUN_CODE, PAUSED_RUN_DETAIL, PAUSED_RUN_REFUSAL } from './pause-
 import { connectionIdentity, connectionRevisionGuard } from './connection-revision.js';
 import { approvalRecoveryTarget, isOwnerRecipeSource } from './approval-recovery-target.js';
 import { canonicalJsonString } from '@recued/recipes';
-import { collectRefs, mergeValueLabels, KITCHEN_DRAFT_FROM_JOB_SLUG, readBrowserFailure, type BrowserPassJob } from '@recued/contracts';
+import {
+  MESSAGE_GAP_LIFT_REASON, collectRefs, projectResolvedArgs, evaluateScopeRestrictions, grantRefusalSentence, isApprovalWarning, isOwnersOwnCall, KITCHEN_DRAFT_FROM_JOB_SLUG, mergeValueLabels, neededSwitchRefusalSentence,
+  browserCodePassKey, callerPreapprovalCovers, readBrowserFailure, TYPED_FROM_MAX, type ApprovalValueLabels, type BrowserPassJob, type BrowserPassKey,
+} from '@recued/contracts';
 import { createReadScope, assertKernelReadScope, SPHERE_READ_REFUSAL } from './situations/read-scope.js';
 /** Recipe execution handler for the headless server.
  *
@@ -26,7 +29,8 @@ import { createRecordOutputSources } from './record-output-source.js';
 import { recordOutputSourceCache } from './record-output-source-cache.js';
 import { connectionVendorOf } from './work-entity-source-boot.js';
 import { createRecordsReadStepClassifier } from './audit-exempt-records-read.js';
-import { recordsOperationReachable } from './records/reachability.js';
+import { leftOutBy } from './recipe-list-handler.js';
+import { ownerSwitchesOffInRun, recordsOperationAnswer } from './records/reachability.js';
 import { PEER_RECEIVE_ASK_TOOL } from './peer-receive-ask-recipe.js';
 import { createPeerAnswerStore } from './storage/peer-answer-store.js';
 import type {
@@ -50,8 +54,11 @@ import {
   deriveRunMode,
   assignOwnSafe,
   extendHeldRecipes,
+  leaveOutBlankSettings,
   loopAskedBeforeAnyItemRan,
+  resolveStepArgs,
   seedHeldRecipes,
+  settleSteps,
   snapshotContextRecipe,
   type CatalogGrantCall,
   type ExchangeFirePayload,
@@ -130,11 +137,12 @@ import type {
 } from '@recued/contracts';
 import { stepType } from '@recued/contracts';
 // D-410 slice 1a — the cell decision for a call inside an AI automation.
-import { aiAutomationOf, gridAdmission } from '@recued/contracts';
+import { aiAutomationOf, briefShortArgs, gridAdmission } from '@recued/contracts';
 import type { ReplayedStep } from '@recued/engine';
 import { createPiiLedgerStore, type PiiLedgerStore } from '@recued/transforms';
 import {
   captureResourceReview,
+  packWriteStaysInRecued,
   preapprovalCallerOf,
   browserPassKeyHash,
   writeRulePrincipalOf,
@@ -174,7 +182,14 @@ import {
   isOutboundSendSlug,
   isRecordsExecutionBinding,
   kernelOpForBackingSlug,
+  eventOfRun,
+  eventPickedByOf,
+  eventStartedRun,
   ownerAutomation,
+  startingEmailOf,
+  unconfirmedSenderOf,
+  type StartingEmail,
+  type UnconfirmedSender,
   ownerRunByHand,
   chainRecipeStartOf,
   // D-410 slice 2 — the ledger of what a run nobody watched made or changed.
@@ -186,6 +201,7 @@ import {
   originProvenanceFromOptionalSource,
   runAttentionForTriggerSource,
   resolveDeep,
+  type NamespaceStores,
   resolveSessionGrantOffer,
   readOwnerOperationOverride,
   resolveValue,
@@ -204,6 +220,7 @@ import {
   retiredConnectionsOf,
   withoutRetiredConfig,
   carriedFromRetired,
+  readProjectSettings,
   readTypedListSettings,
   recipeOutputSections,
   WIRE_AUTHORITY_ARG_PATHS,
@@ -265,21 +282,29 @@ import {
   type PackOpResolution,
 } from '@recued/recipes';
 import { heldSenderValueLabels, mailSenderAudienceOf, settleMailSenders, type SendCapableMailbox } from './mail-senders.js';
+import { documentReminderSaid, heldDocumentReminderLabels } from './document-reminders.js';
 import { heldPeopleValueLabels } from './held-people-labels.js';
-import { heldRecordArgument, heldRecordValueLabels } from './held-record-labels.js';
+import { heldRecordArgument, heldRecordValueLabels, heldCommitmentLabels, heldSharedRecordLabels } from './held-record-labels.js';
 import { heldCalendarValueLabels } from './held-calendar-labels.js';
 import { browserBatchReadsOnly, browserBatchUploads, describeHeldBrowserTarget, heldBrowserTargetRefusal, heldBrowserValueLabels } from './bridges/dom-adapter.js';
 import { browserBatchAdmissions } from './bridges/browser-batch-admission.js';
-import { browserPassOfferFor, browserPassSiteFor, useBrowserPass, useBrowserRequestPass } from './browser-passes.js';
-import { browserStepNeeds, browserStepRefusal, runBrowserWork, runBrowsersOf } from './browser-step-check.js';
+import { allowCodesFrom, browserPassOfferFor, browserPassSiteFor, standingBrowserPass, useBrowserPass, useBrowserRequestPass } from './browser-passes.js';
+import { appReader, processPagesRead } from './bridges/pages-read.js';
+import type { StandingCodes } from './bridges/browser-secrets.js';
+import { typedFromOf, type FindTypedOrigin, type TypedOrigin } from './mail-typed-source.js';
+import { CODE_ON_ITS_WAY_MS, codeStepOf, offeredFrom, type EmailedCodes, type FoundCode } from './mail-code-offer.js';
+import { browserStepNeeds, browserStepRefusal, questionBrowsers, runBrowsersOf } from './browser-step-check.js';
 import { gatewayKindGrantOffer } from './kind-grants.js';
 import { gatherOpKey } from './chat-gather.js';
 import {
-  createNeutralWriteOf, heldCallOpLabel, recipeAiDecidedWrites, recipeAiWrittenArgs, recipeOwnerOnlyWrites, recipeStepOps,
+  createNeutralWriteOf, heldCallOpLabel, recipeAiDecidedWrites, recipeAiWrittenArgs, recipeEventPickedArgs,
+  recipeOwnerOnlyWrites, recipeStepOps,
   triggerPreapprovalOfferFor,
 } from './trigger-preapproval-ops.js';
 import { createScheduledPromptBrowserUse, scheduledPromptBrowserOffer } from './scheduled-prompt-preapproval.js';
 import { browserTrials } from './bridges/browser-trials.js';
+import { askOverMessageGap, heldGapWarnings, mailingGaps, messageGapReason, recipeMessageReader } from './message-gaps.js';
+import { askOverChangedValue, isKeptRecordWrite, type ReadRecordNow } from './changed-since-written.js';
 import { createCallerPreapprovalAdmission, createTriggerPreapprovalAdmission } from './trigger-preapproval-admission.js';
 import {
   endRunPreapprovals, nestedRunRefusal, nestedRunRefusalError, planRunQuestion, raiseRunQuestionAsk, runQuestionGatherKey, runQuestionStartOf,
@@ -318,11 +343,13 @@ import type {
 import {
   gateRecipeAgainstPolicy,
   grantingRecipeEntry,
+  grantNamesRecipe,
   recipeCoversOp,
   type RecipeCoverage,
   renderPolicyGateDenialSummary,
   type PolicyGateDenial,
 } from './policy-gate.js';
+import { READ_FILE_OP, recipeDataSwitches } from './recipe-data-switches.js';
 import { applyAutoPiiForExecution } from './auto-pii-apply.js';
 import { browserFlows as processBrowserFlows, recipeActsInBrowser } from './bridges/browser-flow-record.js';
 import { browserJobs as processBrowserJobs, browserJobSession } from './bridges/browser-job-registry.js';
@@ -366,6 +393,7 @@ import { BUNDLED_FOUNDATION_RECIPES } from './bundled-foundation.generated.js';
 import type { FileReadFn, ServerExecutorConfig } from './server-executor.js';
 import { createBoundExecutor, createGatewayAuditEmitter, createNamespaceStores, createServerExecutor, extractFileRecordId, mergeVault } from './server-executor.js';
 import { currentRunAbortContext, withRunAbortContext, withoutRunAbortContext } from './execution/run-abort-context.js';
+import { broughtByStep, signInMailPassedOn, type SignInMailFound } from './mail-sign-in-line.js';
 import { LLMError } from '@recued/llm';
 import { createStepEffect } from './step-effect.js';
 import { createCliInvocationExecutor } from './cli-invocation-executor.js';
@@ -385,6 +413,7 @@ import {
   type ConcreteConnectionSlot,
 } from './pick-candidates.js';
 import { bindingsForCatalogs, catalogBindingsOf } from './storage/connection-catalog-binding-store.js';
+import { personAskWaitsUntil } from './storage/owner-check-person-store.js';
 import { effectiveSlotDefault } from './pack-connection-outcomes.js';
 import {
   bundledPackManifestOf,
@@ -408,7 +437,7 @@ import {
   type ConnectionUsed,
   type RunConnectionSlot,
 } from './run-connection-choice.js';
-import { runNeedsOf } from './run-needs.js';
+import { failedItemErrors, runNeedsOf } from './run-needs.js';
 import { PROGRAM_NOT_INSTALLED, missingProgramsMessage, missingProgramsOf } from './run-missing-programs.js';
 import type { ProgramPresence } from './cli-program-presence.js';
 import {
@@ -453,6 +482,7 @@ import type { CrmRecordMirrorStore } from './storage/crm-record-mirror-store.js'
 import type { EnrichmentStore } from './storage/enrichment-store.js';
 import { createEnrichmentReader } from './storage/enrichment-resolver.js';
 import { withContractDispatchReservation } from './contract-dispatch-reservation.js';
+import { contractGivesTheSame } from './contract-snapshot-version.js';
 import { createStoredRowOriginResolver } from './stored-root-origin.js';
 import type { WsClient } from './ws-server.js';
 import { createSingleOperationAdmission, type SingleOperationAdmissionDeps } from './single-operation-admission.js';
@@ -663,23 +693,70 @@ const POLICY_GATED_CONTRACT_CHANNELS: ReadonlySet<Channel> = new Set([
   'webhook',
 ]);
 
-/** D-172 P2 (review F2 finding A) — true iff a `mail-send` `attachments`
- *  input is attachment-bearing, mirroring EXACTLY what the kernel
- *  `mail-send` case forwards to `MailCollection.send`. The kernel coerces
- *  `attachments` via `coerceStringArray`
- *  (`packages/ingredients/src/kernel.ts`), which accepts a SINGLE STRING
- *  (→ `[string]`) as well as a `string[]`; an empty / absent value is then
- *  dropped (the kernel only forwards when `attachments.length > 0`). So the
- *  F2 secondary `data-file-read` probe must fire for a non-empty STRING or a
- *  non-empty ARRAY — keying on `Array.isArray` alone would let a string
- *  attachment (`attachments: 'file:abc'`) skip the gate and read file bytes
- *  ungated. Element-type checks are deliberately omitted here: `coerceStringArray`
- *  raises `BAD_INPUT` on non-string entries downstream, so a malformed array
- *  never reaches `handleFileRead` — over-matching to "non-empty array" is the
- *  safe (fail-closed-leaning) side. */
-const hasMailSendAttachment = (attachments: unknown): boolean =>
-  (typeof attachments === 'string' && attachments.length > 0)
-  || (Array.isArray(attachments) && attachments.length > 0);
+/** D-172 P2 (review F2 finding A) — true iff a `mail-send` `attachments` input
+ *  carries something, mirroring EXACTLY what `normalizeMailSend`
+ *  (`packages/contracts/src/mail-compose/normalize.ts`) forwards to
+ *  `MailCollection.send`: it wraps ANY single value into a list, a string and a
+ *  file object alike, and drops only an absent value or an empty list. So the F2
+ *  secondary `data-file-read` probe fires for everything else; a test on
+ *  `Array.isArray` or on strings alone would let the other form read file bytes
+ *  ungated. What an element is gets no check here: a malformed one is refused
+ *  downstream, so counting it is the fail-closed side.
+ *
+ *  ⛔ The probe sees a step's RAW input, so a reference arrives as text. Exactly
+ *  one kind may count as empty: a reference to one of the run's own settings
+ *  (`{{config.x}}`), which are fixed before the first step, so what it holds here
+ *  is what the send reads. A step's output, a loop's item or a mixed template can
+ *  still turn into a file after this probe, so each counts as one.
+ *  `send-composed-mail` hands over `{{config.attachments}}` on every run, and an
+ *  email with nothing attached was refused behind every contract that does not
+ *  open files (2026-12-22). */
+const RUN_SETTING_REF = /^\{\{\s*config\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}$/;
+const hasMailSendAttachment = (attachments: unknown, stores: NamespaceStores): boolean => {
+  const carried = typeof attachments === 'string' && RUN_SETTING_REF.test(attachments)
+    ? (resolveDeep({ value: attachments }, stores) as { value: unknown }).value
+    : attachments;
+  return carried !== undefined && carried !== null && carried !== ''
+    && !(Array.isArray(carried) && carried.length === 0);
+};
+
+/** How the owner knows the values held calls carry (D-336 §40–§52): the mailbox a send goes from by its address, the
+ *  people by the contacts they are, the calendar event a change is of, the CRM records by the names Recued keeps of
+ *  them, the client and the documents a reminder is about. `call` is the one whose event, record or connection they are
+ *  read by. One rule for a held call's approval and for the question before a run (D-402 ruling 19), which shows the same
+ *  call before anything ran. */
+const heldCallValueLabels = (
+  deps: Pick<ExecuteHandlerDeps, 'listSendCapableMailboxes' | 'contactStore' | 'calendarEventLabel' | 'ownerTimeZone'
+    | 'crmRecordMirror' | 'localManifestStore' | 'connectionStore' | 'executorConfig' | 'getDocumentReminders'>,
+  calls: readonly unknown[],
+  call: { readonly slug?: string; readonly input?: unknown; readonly operation_id?: string; readonly connection_name?: string },
+): ApprovalValueLabels | undefined => mergeValueLabels(
+  mergeValueLabels(
+    mergeValueLabels(
+      heldSenderValueLabels(calls, deps.listSendCapableMailboxes),
+      heldPeopleValueLabels(calls, deps.contactStore),
+    ),
+    // §52 — and the calendar event it changes, saying when Google emails its guests.
+    heldCalendarValueLabels(
+      call.slug,
+      call.input,
+      deps.calendarEventLabel === undefined ? undefined
+        : (slug, source_id, patch) => deps.calendarEventLabel!(slug, source_id, deps.ownerTimeZone?.(), patch),
+    ),
+  ),
+  mergeValueLabels(mergeValueLabels(heldDocumentReminderLabels(call.slug, calls, deps.getDocumentReminders), heldSharedRecordLabels(call.slug, calls) ?? heldCommitmentLabels(call.slug)), heldRecordValueLabels(calls, {
+    mirror: deps.crmRecordMirror,
+    registry: liveVendorRegistry(deps.localManifestStore),
+  }, heldRecordArgument(
+    // The gate records the operation by its key or by its declared id.
+    call.operation_id === undefined
+      ? undefined
+      : Object.entries((call.slug === undefined ? undefined : deps.executorConfig.manifests.get(call.slug))?.operations ?? {})
+        .find(([key, spec]) => key === call.operation_id || spec.operation_id === call.operation_id)?.[1]?.record_id_arg,
+    call.connection_name,
+    deps.connectionStore,
+  ))),
+);
 
 type RunObservabilityWrite =
   | 'audit_append'
@@ -768,6 +845,13 @@ const finishResumedGatedActionReceipt = async (
   }
 };
 
+/** How many of the approved items did what, one of them said as one. */
+const approvedItems = (count: number, how: 'done' | 'failed' | 'passed_on'): string => {
+  const [one, many] = { done: ['is done', 'are done'], failed: ['failed', 'failed'],
+    passed_on: ['was passed on and finishes on its own', 'were passed on and finish on their own'] }[how];
+  return count === 1 ? `The approved item ${one}.` : `All ${count} approved items ${many}.`;
+};
+
 const settleCompletedGatedStep = async (
   store: GatedActionStore | undefined,
   actionRef: string | undefined,
@@ -790,7 +874,7 @@ const settleCompletedGatedStep = async (
     if (!validRange || endIndex === undefined || entries === undefined) {
       await finishResumedGatedActionReceipt(store, actionRef, {
         status: 'in_doubt',
-        status_message: 'The approved foreach segment could not be reconciled with its checkpoint progress. Inspect Logs before retrying.',
+        status_message: 'Recued cannot tell which of the items went through. Check Logs before you try again.',
         result: step.result,
         observed: { items: 0, succeeded: 0, failed: 0 },
       });
@@ -813,7 +897,7 @@ const settleCompletedGatedStep = async (
     if (receiptStep.skipped) {
       return {
         status: 'cancelled',
-        status_message: 'The approved operation was skipped before dispatch.',
+        status_message: 'It was skipped, so nothing was done.',
         result: receiptStep.result,
         observed: { items: 0, succeeded: 0, failed: 0 },
       };
@@ -848,7 +932,7 @@ const settleCompletedGatedStep = async (
       if (chunkedUploads.length === 0) {
         return {
           status: 'in_doubt',
-          status_message: 'The approved upload returned without trusted request telemetry. Inspect Logs before retrying.',
+          status_message: 'Recued cannot tell whether the upload went through. Check Logs before you try again.',
           result,
           observed: { items: 0, succeeded: 0, failed: 0 },
         };
@@ -882,7 +966,7 @@ const settleCompletedGatedStep = async (
         || !segmentCardinalityValid) {
         return {
           status: 'in_doubt',
-          status_message: 'Trusted upload telemetry did not reconcile with the approved request bound. Inspect Logs before retrying.',
+          status_message: 'The upload did not go the way it was approved, and Recued cannot tell how far it came. Check Logs before you try again.',
           result,
           observed: { items: requests, succeeded: 0, failed: 0 },
         };
@@ -893,23 +977,22 @@ const settleCompletedGatedStep = async (
           && effectiveError !== undefined
           ? {
               status: 'failed',
-              status_message: 'The approved upload failed before any provider request was attempted.',
+              status_message: 'The upload failed before anything was sent.',
               result,
               observed: { items: 0, succeeded: 0, failed: 0 },
             }
           : {
               status: 'in_doubt',
-              status_message: 'Trusted upload telemetry reported completion without a provider request. Inspect Logs before retrying.',
+              status_message: 'Recued cannot tell whether the upload went through. Check Logs before you try again.',
               result,
               observed: { items: 0, succeeded: 0, failed: 0 },
             };
       }
-      const plural = requests === 1 ? 'request' : 'requests';
       if ((telemetry.outcome === 'failed' || telemetry.outcome === 'processing_failed')
         && (effectiveError === null || effectiveError === undefined)) {
         return {
           status: 'in_doubt',
-          status_message: 'The upload telemetry and recipe outcome disagree. Inspect Logs before retrying.',
+          status_message: 'Recued cannot tell whether the upload went through. Check Logs before you try again.',
           result,
           observed: { items: requests, succeeded: 0, failed: 0 },
         };
@@ -917,7 +1000,7 @@ const settleCompletedGatedStep = async (
       if (telemetry.outcome === 'committed') {
         return {
           status: 'succeeded',
-          status_message: `The approved upload completed across ${requests} provider ${plural}.`,
+          status_message: 'The upload is complete.',
           result,
           // A committed act is successful as a whole even if a non-essential
           // status poll failed along the way. Preserve that request in the
@@ -928,7 +1011,7 @@ const settleCompletedGatedStep = async (
       if (telemetry.outcome === 'committed_unconfirmed') {
         return {
           status: 'succeeded',
-          status_message: `The approved upload was committed across ${requests} provider ${plural}; processing remains unconfirmed.`,
+          status_message: 'The upload is complete. Whether it has been processed there is not known yet.',
           result,
           observed: { items: requests, succeeded, failed },
         };
@@ -936,7 +1019,7 @@ const settleCompletedGatedStep = async (
       if (telemetry.outcome === 'processing_failed') {
         return {
           status: 'partial',
-          status_message: `The provider accepted ${requests} upload ${plural}, but reported terminal processing failure.`,
+          status_message: 'The upload arrived, but it could not be processed there.',
           result,
           observed: { items: requests, succeeded, failed },
         };
@@ -947,7 +1030,7 @@ const settleCompletedGatedStep = async (
         && (effectiveError as { code?: unknown }).code === 'ACTION_DELIVERY_UNCERTAIN') {
         return {
           status: 'in_doubt',
-          status_message: 'The approved upload commit has an uncertain outcome. Inspect the target before retrying.',
+          status_message: 'Recued cannot tell whether the upload was finished. Check there before you try again.',
           result,
           // The uncertain commit request is intentionally left unclassified.
           observed: { items: requests, succeeded, failed: 0 },
@@ -956,8 +1039,8 @@ const settleCompletedGatedStep = async (
       return {
         status: succeeded > 0 ? 'partial' : 'failed',
         status_message: succeeded > 0
-          ? `${succeeded} of ${requests} provider ${plural} completed before the upload failed; no asset was committed.`
-          : 'The approved upload failed before any provider request completed.',
+          ? 'The upload broke off part way. Nothing was saved there.'
+          : 'The upload failed before anything arrived.',
         result,
         observed: { items: requests, succeeded, failed },
       };
@@ -965,7 +1048,7 @@ const settleCompletedGatedStep = async (
     if (receiptStep.error !== null) {
       return {
         status: 'failed',
-        status_message: receiptStep.error.message ?? 'The approved operation failed.',
+        status_message: receiptStep.error.message ?? 'It failed, and no reason was given.',
         result: { error: receiptStep.error, result: receiptStep.result },
         observed: { items: 1, succeeded: 0, failed: 1 },
       };
@@ -1000,8 +1083,8 @@ const settleCompletedGatedStep = async (
           return {
             status,
             status_message: status === 'succeeded'
-              ? 'No approved items required dispatch.'
-              : `All ${observed.items} approved items failed before handoff.`,
+              ? 'There was nothing left to do.'
+              : approvedItems(observed.items, 'failed'),
             result: receiptStep.result,
             observed,
           };
@@ -1009,7 +1092,7 @@ const settleCompletedGatedStep = async (
         if (resultEntries === undefined) {
           return {
             status: 'in_doubt',
-            status_message: 'The approved asynchronous batch returned without verifiable per-item handoffs.',
+            status_message: 'Recued cannot tell which of the items were passed on. Check Logs before you try again.',
             result: receiptStep.result,
             observed: { items, succeeded: 0, failed, dispatched: 0 },
           };
@@ -1038,7 +1121,7 @@ const settleCompletedGatedStep = async (
         ) {
           return {
             status: 'in_doubt',
-            status_message: 'At least one approved asynchronous item returned without a verifiable durable handoff.',
+            status_message: 'Recued cannot tell whether every item was passed on. Check Logs before you try again.',
             result: receiptStep.result,
             observed: { items, succeeded: 0, failed, dispatched },
           };
@@ -1046,8 +1129,8 @@ const settleCompletedGatedStep = async (
         return {
           status: failed === 0 ? 'dispatched' : 'partial',
           status_message: failed === 0
-            ? `All ${items} approved items were handed off for asynchronous execution.`
-            : `${dispatched} of ${items} approved items were handed off; ${failed} failed.`,
+            ? approvedItems(items, 'passed_on')
+            : `${dispatched} of ${items} approved items were passed on; ${failed} failed.`,
           result: receiptStep.result,
           observed: { items, succeeded: 0, failed, dispatched },
           handoff: dispatched === 1
@@ -1063,10 +1146,10 @@ const settleCompletedGatedStep = async (
       return {
         status,
         status_message: status === 'succeeded'
-          ? `All ${observed.items} approved items completed.`
+          ? approvedItems(observed.items, 'done')
           : status === 'failed'
-            ? `All ${observed.items} approved items failed.`
-            : `${observed.succeeded} of ${observed.items} approved items completed.`,
+            ? approvedItems(observed.items, 'failed')
+            : `${observed.succeeded} of ${observed.items} approved items ${observed.succeeded === 1 ? 'is' : 'are'} done. The rest failed.`,
         // Retain the exact approval segment, bounded by the store. For the
         // ordinary one-ask batch this is the whole remaining foreach; a later
         // same-step ask or per-item chunk bound supplies a narrower slice.
@@ -1078,7 +1161,7 @@ const settleCompletedGatedStep = async (
     if (settlementMode === 'durable_handoff' && handoff === undefined) {
       return {
         status: 'in_doubt',
-        status_message: 'The approved asynchronous operation returned without a verifiable durable handoff.',
+        status_message: 'Recued cannot tell whether it was passed on. Check Logs before you try again.',
         result: receiptStep.result,
         observed: { items: 1, succeeded: 0, failed: 0 },
       };
@@ -1086,13 +1169,13 @@ const settleCompletedGatedStep = async (
     return handoff === undefined
       ? {
           status: 'succeeded',
-          status_message: 'The approved operation completed.',
+          status_message: 'It went through.',
           result: receiptStep.result,
           observed: { items: 1, succeeded: 1, failed: 0 },
         }
       : {
           status: 'dispatched',
-          status_message: 'The approved operation was handed off for asynchronous execution.',
+          status_message: 'It was passed on and finishes on its own.',
           result: receiptStep.result,
           observed: { items: 1, succeeded: 0, failed: 0, dispatched: 1 },
           handoff,
@@ -1395,7 +1478,7 @@ export const failureAfterApproval = (
   };
 };
 
-const RESTART_APPROVED_IN_DOUBT_MESSAGE = 'The server restarted while the approved operation was running, so Recued '
+const RESTART_APPROVED_IN_DOUBT_MESSAGE = 'The server restarted while the approved action was running, so Recued '
   + 'cannot tell whether it went through. Check before trying it again.';
 /** D-201 Slice 10BC (10AY findings 2 and 11) — the run went past an approved
  *  step whose outcome Recued cannot keep: a loop resumed past its first item
@@ -1405,48 +1488,48 @@ const RESTART_APPROVED_IN_DOUBT_MESSAGE = 'The server restarted while the approv
  *  and only when its caller holds the run for the owner's try again; the
  *  receipt, a run held by nothing and a hand-off say otherwise (below). */
 export const RESTART_APPROVED_NOT_KEPT_MESSAGE = 'The server restarted after the run went past the approved '
-  + 'operation, but Recued cannot keep what that operation did, so it cannot tell whether it went through. Trying it '
+  + 'action, but Recued cannot keep what that action did, so it cannot tell whether it went through. Trying it '
   + 'again asks you for it again, and the steps after it that ran run again too. Check before trying it again.';
 /** D-201 Slice 10BI (10BF finding 4) — the receipt's words for that stop, on
  *  any run: what a try again does is the run's record's and Settings' to say,
  *  for only a run its caller holds has one that asks again. The receipt
  *  promised it to chat and MCP runs too. */
 export const RESTART_APPROVED_NOT_KEPT_RECEIPT_MESSAGE = 'The server restarted after the run went past the approved '
-  + 'operation, but Recued cannot keep what that operation did, so it cannot tell whether it went through. Check '
+  + 'action, but Recued cannot keep what that action did, so it cannot tell whether it went through. Check '
   + 'before trying it again.';
 /** D-201 Slice 10BI (10BF finding 4) — the run's record and its caller's action
  *  for that stop when nothing holds the run for a try again: a chat or MCP run,
  *  or a webhook run none of whose rows could be kept. Its next run runs each of
  *  its steps again. */
 export const RESTART_APPROVED_NOT_KEPT_UNHELD_MESSAGE = 'The server restarted after the run went past the approved '
-  + 'operation, but Recued cannot keep what that operation did, so it cannot tell whether it went through. Running '
-  + 'it again runs each of its steps again, that operation too. Check before running it again.';
+  + 'action, but Recued cannot keep what that action did, so it cannot tell whether it went through. Running '
+  + 'it again runs each of its steps again, that action too. Check before running it again.';
 /** D-201 Slice 10BP (the 10BM audit's note) — the approved step came back, but
  *  Recued cannot keep what it did (a loop resumed past its first item, a chunked
  *  upload, a resume bound to an egress budget or a resource review), and the
  *  server restarted before any step after it started. Its receipt, its record and
  *  its caller's action said the operation was running. */
 export const restartApprovedReturnedNotKeptMessage = (to: 'receipt' | 'held' | 'unheld'): string =>
-  'The server restarted after the approved operation returned, but Recued cannot keep what that operation did, so it '
+  'The server restarted after the approved action returned, but Recued cannot keep what that action did, so it '
   + 'cannot tell whether it went through. '
   + (to === 'held'
     ? 'Trying it again asks you for it again. Check before trying it again.'
     : to === 'unheld'
-      ? 'Running it again runs each of its steps again, that operation too. Check before running it again.'
+      ? 'Running it again runs each of its steps again, that action too. Check before running it again.'
       : 'Check before trying it again.');
 /** D-201 Slice 10BI (10BF finding 5) — a stop after the approved step returned,
  *  having handed its work on with no hand-off its receipt can check: what the
  *  run did is kept, and only the hand-off is unproven. It said Recued could not
  *  keep what the operation did, or that the operation was running. */
 export const restartHandoffUnprovenMessage = (held: boolean, wentPast: boolean): string =>
-  'The server restarted after the approved operation returned, but Recued cannot prove it went through: it handed '
+  'The server restarted after the approved action returned, but Recued cannot prove it went through: it handed '
   + 'its work on, and returned no hand-off Recued can check. '
   + (held
     ? `Trying it again asks you for it again${wentPast ? ', and the steps after it that ran run again too' : ''}. `
       + 'Check before trying it again.'
-    : 'Running it again runs each of its steps again, that operation too. Check before running it again.');
+    : 'Running it again runs each of its steps again, that action too. Check before running it again.');
 /** D-201 Slice 10R — a later step, not the approved one, was under way. */
-export const RESTART_LATER_STEP_IN_DOUBT_MESSAGE = 'The approved operation went through, but the server restarted '
+export const RESTART_LATER_STEP_IN_DOUBT_MESSAGE = 'The approved action went through, but the server restarted '
   + 'while a later step was running, so Recued cannot tell whether that step went through. Check before trying it '
   + 'again.';
 /** D-201 Slice 10BH — as above, the approved step a kept loop: each of its
@@ -1455,10 +1538,10 @@ export const RESTART_LATER_STEP_IN_DOUBT_MESSAGE = 'The approved operation went 
 /** D-201 Slice 10BZ (10BX finding 5) — as above, the approved step skipped
  *  before the stop (at the answer): its receipt reads cancelled, and the
  *  record said it went through. */
-export const RESTART_LATER_STEP_AFTER_SKIP_IN_DOUBT_MESSAGE = 'The approved operation was skipped, but the server '
+export const RESTART_LATER_STEP_AFTER_SKIP_IN_DOUBT_MESSAGE = 'The approved action was skipped, but the server '
   + 'restarted while a later step was running, so Recued cannot tell whether that step went through. Check before '
   + 'trying it again.';
-export const RESTART_LATER_STEP_AFTER_LOOP_IN_DOUBT_MESSAGE = 'The approved operation ran for each of its items, as '
+export const RESTART_LATER_STEP_AFTER_LOOP_IN_DOUBT_MESSAGE = 'The approved action ran for each of its items, as '
   + 'its receipt says, but the server restarted while a later step was running, so Recued cannot tell whether that '
   + 'step went through. Check before trying it again.';
 
@@ -1614,14 +1697,19 @@ type CommitSubstrateFields = {
 };
 
 export interface ExecuteHandlerDeps {
+  automationRequests?: import('./ai-automation/automation-requests.js').AutomationRequests;
   scheduleAiCalls?: import('./storage/schedule-ai-calls.js').ScheduleAiCalls;
   scheduleMailboxSync?: import('./schedule-mailbox-sync.js').ScheduleMailboxSyncReader;
   scheduleFailureTests?: Pick<import('./storage/schedule-failure-tests.js').ScheduleFailureTests, 'begin'>;
   situationAccess?: import('./situations/access.js').SituationAccess;
+  /** D-423 — whether the app behind a run is told that an email in its answer brings a sign-in code or a
+   *  password link. Absent ⇒ no answer says so. */
+  tellsOfSignInMail?: import('./mail-sign-in-line.js').TellsOfSignInMail;
   preapprovalRuntime?: ReturnType<typeof import('./preapproval-execution.js').createPreapprovalExecutionRuntime>;
   preapprovalDriver?: import('./preapproval-driver.js').PreapprovalDriver;
   refreshReviewedScheduleWake?: () => void;
   mailDraft?: import('@recued/ingredients').KernelDispatchers['mailDraft'];
+  mailDraftForApproval?: import('./mail-draft-service.js').MailDraftService['contentForUpdate'];
   kitchenDraftImport?: import('@recued/ingredients').KernelDispatchers['kitchenDraftImport'];
   /** D-402 slice A5 — an AI app's draft request. */
   kitchenDraftFromJob?: import('@recued/ingredients').KernelDispatchers['kitchenDraftFromJob'];
@@ -1668,6 +1756,8 @@ export interface ExecuteHandlerDeps {
   /** D-410 ruling 16, part 2 — the owner's own checks' evidence that is not a pack's read (a mail fact). Absent: such a
    *  check refuses. */
   readOwnerCheckSource?: import('@recued/contracts').OwnerCheckSourceReader;
+  /** D-428 §5.3 — the email a run goes back to. Absent: no run is known to go back to one, and every standing yes counts. */
+  startingEmail?: import('./starting-email.js').StartingEmailReader;
   /** D-410 slice 12a, step 1 — the owner's stop list, for the gate (`ExecutionContext.outreachStopListed`). */
   outreachStopListed?: (email: string) => import('@recued/contracts').ContactStopListEntry | undefined;
   /** D-410 ruling 18 — the AI's second confirmation on a check that vouched, for a call the owner's lift would open.
@@ -1687,6 +1777,9 @@ export interface ExecuteHandlerDeps {
    *  (`workflow-knots.ts`, from the trigger and Records watcher wiring), and its outcome names it. Absent: each run's
    *  outcome names a workflow of its own. */
   workflows?: import('./storage/workflow-store.js').WorkflowStore;
+  /** The owner's project an id names: its own id, or the long one an AI has from `work.search` (`createProjectOf`). Absent: a
+   *  setting that holds a project is used as it was given. */
+  projectOf?: (id: string) => Pick<import('@recued/contracts').Project, 'id' | 'title' | 'source_id'> | undefined;
   /** D-410 ruling 23, step 23c — each workflow's state: a run's end ends its knot and checks its workflow (moving,
    *  waiting, ended or stalled). Absent: no state is kept. */
   workflowStates?: import('./workflow-states.js').WorkflowStates;
@@ -1720,6 +1813,12 @@ export interface ExecuteHandlerDeps {
    *  one on its site, and the resumer mints the answer's and keeps every answer. Absent ⇒
    *  every browser write asks, offering allow once and deny. */
   browserPasses?: import('./storage/browser-pass-store.js').BrowserPassStore;
+  /** D-423 P3b — where what a browser write types came from, an email of the last hour or a page the same reader has read
+   *  (`createTypedOrigin`): its question says so, and a pass on its site covers no sign-in code that has just come. */
+  typedOrigin?: FindTypedOrigin;
+  /** D-423 P3c — the sign-in codes that come by email (`createEmailedCodes`): the question for a held sequence with a step
+   *  that needs one shows it, and its yes types it. The same one the steps' own question goes by (`browser-secrets.ts`). */
+  emailedCodes?: EmailedCodes;
   /** D-402 slice F3d — an AI app's name, as the owner gave it its key, by the contract its runs carry:
    *  the question before a run says who asks. Absent, or none known: "Your AI app". */
   aiAppNameOf?: (contract_id: string) => string | undefined;
@@ -1802,6 +1901,7 @@ export interface ExecuteHandlerDeps {
   mayResumeCommentReply?: (source: import('@recued/contracts').ExecutionSource, connection: string, args: Record<string, unknown>) => Promise<boolean>;
   /** D-410 slice 6 — an AI automation case's sender, bare, from where the automation's store keeps it sealed: what the
    *  catalog gate points a lookup of the sender's own records at (§6). Absent: no lookup is read. */
+  aiAutomationBookingAllowed?: (source: import('@recued/contracts').ExecutionSource, at: number) => boolean;
   aiAutomationCaseSender?: (case_id: string) => Promise<string | undefined>;
   /** D-410 slice 11 — the case whose record started a run that is no case's turn, and its sender while it passed the
    *  sender check: the run's calls for a person are held to that sender (ruling 17; §3.4, 11). Absent: none is. */
@@ -1847,8 +1947,8 @@ export interface ExecuteHandlerDeps {
    *  recipes can render it. Optional; falls back to `'recued'`. */
   serverName?: string;
   /** The owner's IANA zone — surfaces as `context.server.time_zone`, read
-   *  per run (the owner may change it). Absent: no zone is offered, and a
-   *  recipe's `date_parse` reads the server process's clock as before. */
+   *  per run (the owner may change it), and is the clock of every date step
+   *  that names none. Absent: those use the server process's clock. */
   ownerTimeZone?: () => string;
   /** Audit log store. When provided, every execution appends a
    *  redacted audit entry (same format as the extension). */
@@ -1901,11 +2001,15 @@ export interface ExecuteHandlerDeps {
   heldCallDetails?: (
     checkpoint: Checkpoint,
     zone: string | undefined,
+    source?: import('@recued/contracts').ExecutionSource,
   ) => ReadonlyArray<{ readonly label: string; readonly value: string }> | null;
+  /** 2026-12-25 — the commitment, booking or event a call would update, as it is now and as its automation last wrote it: a write
+   *  over a value changed since asks every time (`changed-since-written.ts`). Absent ⇒ it asks as any write does. */
+  recordNow?: ReadRecordNow;
   /** D-336 (spec §52) — the event a held `calendar-update` or `calendar-delete` step changes,
    *  as its approval names it: its title and when, and on a Google event with guests, that
    *  Google emails them (`calendarEventApprovalLabel`). Absent ⇒ its id reads as passed. */
-  calendarEventLabel?: (slug: string, source_id: string, zone: string | undefined) => string | undefined;
+  calendarEventLabel?: (slug: string, source_id: string, zone: string | undefined, patch: unknown) => string | undefined;
   /** D-120 Phase 3 — raw SQLite handle for `recipe_insights` lookup
    *  + `links` writes. When omitted, link emission is skipped (test
    *  / no-DB modes). When present, the handler resolves the
@@ -1997,6 +2101,10 @@ export interface ExecuteHandlerDeps {
    *  step runs (`program_not_installed`). Absent ⇒ no check up front, and each
    *  step reports its own program, as before (db-less and unit paths). */
   programPresence?: ProgramPresence;
+  /** D-321 — where the owner set a cli catalog's program (the raw row value), as
+   *  its launch reads it. An approval in advance is for that file. Absent ⇒ every
+   *  program is the one on the PATH. */
+  readOwnerToolPath?: (ingredientId: string) => unknown;
   /** D-166 contract_definition — the contract-overlay use-resolution resolver
    *  (`createContractOverlayResolver`, built from the same local-only contract
    *  store as `contractScan`). The static `gateRecipeAgainstPolicy` pre-run walk +
@@ -2158,6 +2266,9 @@ export interface ExecuteHandlerDeps {
    * Protected reminder mail refuses dispatch while this seam is unavailable. */
   getQuoteSignoffReminderService?: () => import('./quote-signoff-reminder-service.js').QuoteSignoffReminderService;
   getPurchaseRequests?: () => import('./purchase-requests.js').PurchaseRequests;
+  /** 2026-12-24 — reminders about missing documents, each with an upload link of its own (`document-reminders.ts`). Set
+   *  once Reception is composed; until then the step refuses. */
+  getDocumentReminders?: () => import('./document-reminders.js').DocumentReminders;
   getIntakeReplyDeadlines?: () => import('./intake-reply-deadlines.js').IntakeReplyDeadlines;
   getCustomerJobPaymentStatementService?: () => import('./customer-job-payment-statement-service.js').CustomerJobPaymentStatementService;
   getCustomerAccountStatementService?: () => import('./customer-account-statement-service.js').CustomerAccountStatementService;
@@ -2237,6 +2348,8 @@ export interface ExecuteHandlerDeps {
    *  empty one or refuse it (an owner's refusal naming these). Absent ⇒ no run
    *  is filled or refused for it, as before. */
   listSendCapableMailboxes?: () => readonly SendCapableMailbox[];
+  /** D-429 §3.2 — including mailboxes that can only receive. */
+  ownerMailboxAddresses?: () => readonly string[];
   /** D-192 Slice 6b — the D-158 notification block, threaded as the narrow
    *  `ContainerPickNotifier` seam. When wired AND a work-entity create in the run
    *  failed on an AMBIGUOUS vendor container (Linear `team`, an Asana
@@ -2624,7 +2737,7 @@ const peerAskDeliveryOutcome = (
   if (verdict.kind === 'accepted') {
     return {
       kind: 'dispatched',
-      status_message: 'The approved question was handed off to the peer exchange.',
+      status_message: 'The question was sent to the other server.',
       result: {
         exchange_ref: exchangeRef,
         peer_ask_id: verdict.ask_id,
@@ -2635,7 +2748,7 @@ const peerAskDeliveryOutcome = (
   if (verdict.kind === 'refused') {
     return {
       kind: 'failed',
-      status_message: `The peer refused the approved question: ${verdict.reason}`,
+      status_message: `The other server did not take the question: ${verdict.reason}`,
       result: {
         exchange_ref: exchangeRef,
         status: 'failed',
@@ -2646,7 +2759,7 @@ const peerAskDeliveryOutcome = (
   }
   return {
     kind: 'in_doubt',
-    status_message: 'The approved question left Recued, but the peer did not return a verifiable durable-ask receipt.',
+    status_message: 'The question was sent, but the other server did not confirm that it has it.',
     result: {
       exchange_ref: exchangeRef,
       status: 'in_doubt',
@@ -2925,7 +3038,7 @@ export const attemptPeerAskDelivery = async (
   if (plan === undefined) {
     return {
       kind: 'in_doubt',
-      status_message: 'The durable peer-delivery plan is unreadable; nothing was sent.',
+      status_message: 'Recued could not read the question it had kept, so nothing was sent.',
       result: {
         exchange_ref: row.exchange_ref,
         status: 'in_doubt',
@@ -2939,7 +3052,7 @@ export const attemptPeerAskDelivery = async (
     if (currentRecipient !== plan.recipient_fingerprint) {
       return {
         kind: 'in_doubt',
-        status_message: 'The peer connection changed after approval; the held question was not rerouted.',
+        status_message: 'The connection to the other server has changed since the yes, so the question was not sent.',
         result: {
           exchange_ref: row.exchange_ref,
           status: 'in_doubt',
@@ -2980,7 +3093,7 @@ export const attemptPeerAskDelivery = async (
       || peerCarrierBindingFingerprint(deps, carrier) !== carrier.binding_fingerprint) {
       return {
         kind: 'in_doubt',
-        status_message: 'The installed peer carrier changed after approval; the held question was not rerouted.',
+        status_message: 'What carries questions to the other server has changed since the yes, so the question was not sent.',
         result: {
           exchange_ref: row.exchange_ref,
           status: 'in_doubt',
@@ -3021,7 +3134,7 @@ export const attemptPeerAskDelivery = async (
     );
     return {
       kind: 'in_doubt',
-      status_message: 'The approved question may have left Recued, but peer delivery could not be confirmed.',
+      status_message: 'The question may have been sent. Recued cannot tell whether the other server has it.',
       result: {
         exchange_ref: row.exchange_ref,
         status: 'in_doubt',
@@ -3263,15 +3376,25 @@ const awaitExecutionOrOwnerAbort = async (
  *  `success: false` + `errors: [...]` fields, not thrown.
  *  Starts an independent run; explicit local/exchange invocations below retain
  *  their parent's cancellation through the private entry instead. */
-/** D-402 slice F5 — an admission's hooks, telling `onAdmit` of each write they let through. */
-const countedAdmission = <H extends { admit: (call: never) => string | null }>(hooks: H, onAdmit: () => void): H => ({
+/** D-402 slice F5 — an admission's hooks, telling `onAdmit` of each write they let through. `shut` (D-428 §5.3): where
+ *  the yes behind them does not count, so they let none through. */
+const countedAdmission = <H extends { admit: (call: never) => string | null }>(
+  hooks: H, onAdmit: () => void, shut: () => boolean = () => false,
+): H => ({
   ...hooks,
   admit: ((call: never) => {
-    const id = hooks.admit(call);
+    const id = shut() ? null : hooks.admit(call);
     if (id !== null) onAdmit();
     return id;
   }) as H['admit'],
 });
+
+/** D-428 §5.3 — the email a run goes back to, as it was handed one, else by the event that started it. ⛔ Only the
+ *  host's own source says that an event did, never the context. */
+const emailOfEvent = (
+  deps: ExecuteHandlerDeps, request: ExecuteRequest, internal: InternalExecuteOverrides,
+): StartingEmail | undefined => internal.starting_email
+  ?? (eventStartedRun(request.execution_source) ? deps.startingEmail?.ofEvent(request.context) : undefined);
 
 export const handleExecute = (
   deps: ExecuteHandlerDeps, request: ExecuteRequest, internal: InternalExecuteOverrides = {},
@@ -3374,7 +3497,9 @@ export const resumeReviewedParent = async (deps: ExecuteHandlerDeps,
       ...(checkpoint.trigger_state ? { trigger_state: checkpoint.trigger_state } : {}),
       ...(checkpoint.prefetch_completed ? { prefetch_completed: checkpoint.prefetch_completed } : {}),
       ...(checkpoint.foreach_progress ? { foreach_progress: checkpoint.foreach_progress } : {}),
+      ...(checkpoint.list_reads ? { list_reads: checkpoint.list_reads } : {}),
       ...(checkpoint.pii_ledgers ? { pii_ledgers: checkpoint.pii_ledgers } : {}) },
+    ...startingEmailOf(checkpoint),
   });
 };
 
@@ -4548,6 +4673,13 @@ const handleExecuteInner = async (
     const read = readTypedListSettings(recipe.variables, request.config);
     if (read !== request.config) request = { ...request, config: read };
   }
+  // An AI names a project by the long id `work.search` gave it. It is read as the
+  // project's own, which the forms save and the project's records carry.
+  const { projectOf } = deps;
+  if (request.config !== undefined && projectOf !== undefined) {
+    const read = readProjectSettings(recipe, request.config, (id) => projectOf(id)?.id);
+    if (read !== request.config) request = { ...request, config: read };
+  }
   const config = request.config ?? {};
 
   // ── D-222 Slice A — declaration-bounded config ──────────────────────
@@ -5017,6 +5149,13 @@ const handleExecuteInner = async (
       browserJob = { channel_session_id: browserJobSession(job.job_id), expires_at: job.expires_at };
     }
   }
+  // D-423 P3b — whose reading the pages this run reads are, for the question a later write of the same reader asks.
+  const pagesReader: { readonly id: string; readonly kind: 'app' | 'chat' | 'run' } = runSource?.channel === 'mcp'
+    ? { id: appReader(runSource.contract_id), kind: 'app' }
+    : runSource?.channel === 'chat' ? { id: `chat:${runSource.chat_session_id}`, kind: 'chat' }
+      : runSource?.channel === 'messenger' ? { id: `messenger:${runSource.vendor}:${runSource.from}`, kind: 'chat' }
+        : { id: `run:${run_id}`, kind: 'run' };
+  processPagesRead.readAs(run_id, pagesReader.id);
   // D-402 slice A1 — the call the request's plan records (nothing for a run bound to no request).
   flowRecorder.startCall(run_id, { recipe_id: recipe.recipe_id, args: planArgs, browser: recipeActsInBrowser(recipe),
     ...(recipe.recipe_id === 'read-video-frame-text' || recipe.recipe_id === 'read-current-video-frame-text'
@@ -5206,12 +5345,26 @@ const handleExecuteInner = async (
     })
     : new Set<string>();
   // D-409 ruling 8 — the same split for the owner's automation: a write only the owner sees, whose record no AI
-  // step picks, runs without asking there (the gate checks the caller again before it raises anything).
+  // step picks, runs without asking there (the gate checks the caller again before it raises anything). D-348 A10,
+  // D-416 — in a run an event started, nor the words of what started it, nor what a step read from it: a write whose
+  // record they pick asks.
+  const runEvent = eventOfRun(executionSource, request.context);
+  // D-428 §5.3 — the email this run goes back to. ⛔ Read as the run starts and kept, across a pause and by the runs it
+  // starts: one of its steps may move the email, which has another id then. A record's is read when a write asks for it: its
+  // entry in the ledger comes just after the event that started this run.
+  let foundEmail = emailOfEvent(deps, request, internal);
+  const startingEmail = (): StartingEmail | undefined => foundEmail
+    ??= eventStartedRun(executionSource) ? deps.startingEmail?.ofRecord(run_id, request.context) : undefined;
+  /** Why no standing yes of the owner's lets a write of this run through: a trigger's "Always allow", a learned rule, an
+   *  "Allow this session", a quality delegation. Each write that asks is asked about. An answer given to this run itself
+   *  counts (`consume`, `claimBatchMember`), and so does the owner's own ruling on an action (D-211). */
+  const unconfirmedSender = (): UnconfirmedSender | undefined => unconfirmedSenderOf(startingEmail());
+  const keptStartingEmail = () => startingEmailOf({ starting_email: startingEmail() });
   const ownerOnlyWrites: ReadonlySet<string> = executionSource !== undefined && ownerAutomation(executionSource)
     ? recipeOwnerOnlyWrites(recipe, {
       manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
       ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
-    })
+    }, runEvent !== undefined ? { event: runEvent } : undefined)
     : new Set<string>();
   // ⛔⛔ D-247 + D-232 § 20.19 — INHERITED COVERAGE IS NOT RE-DERIVABLE FROM THIS
   // RUN'S BODY, AND RE-DERIVING IT BREAKS THE EXCHANGE CARRIER.
@@ -5229,9 +5382,17 @@ const handleExecuteInner = async (
   // what `coversStepsOverride === true` already does at the static walk — the
   // three layers must answer identically, and this is the answer the other two
   // give. The scope is bounded by who may set the field, not by a closure: the
-  // fence on `ExecuteInternal.granted_by_recipe` is that only `handleExecute`'s
-  // own `exchangeFireHandler` populates it, never anything on the request.
-  const coverageIsInherited = internal.granted_by_recipe !== undefined;
+  // fence on `ExecuteInternal.granted_by_recipe` is that only the host populates
+  // it, never anything on the request.
+  //
+  // ⛔ A RUN THAT WAITED FOR ITS OWNER CARRIES A NAME BACK TOO, AND IT IS ITS OWN
+  // (`preflight-resumer`, from the run's row). Read as a parent's, a yes to one run
+  // allowed every action its contract keeps off: an app's email took a file with it
+  // while "Read a received file" was off, which the same run refused when it had
+  // nobody to ask (found 2026-12-22). A recipe allows its own steps, before a wait
+  // and after it.
+  const coverageIsInherited = internal.granted_by_recipe !== undefined
+    && !grantNamesRecipe(internal.granted_by_recipe, recipe.recipe_id);
   // ── D-247 D5 — THE COVERAGE, RESOLVED FROM THE LIVE BODY AND MEMOISED ──
   //
   // Lazy because the per-turn cost only lands when a grant EXISTS and an op is
@@ -5361,6 +5522,8 @@ const handleExecuteInner = async (
     };
   }
 
+  /** Data the caller's contract leaves off that some step may need: the question before the run says so. */
+  let switchesOff: readonly string[] = [];
   if (executionSource !== undefined) {
     const isSystemGated = POLICY_GATED_SYSTEM_CHANNELS.has(executionSource.channel);
     const isUserGated = POLICY_GATED_USER_CHANNELS.has(executionSource.channel);
@@ -5639,6 +5802,41 @@ const handleExecuteInner = async (
           commitFields,
         });
       }
+      // The data a step touches has a switch of its own in the contract ("Your mail"), and so has reading the files an
+      // email carries, both checked when the step runs. That was after the owner had been asked about the whole run and
+      // said yes. A step every run takes is checked here too, by the same rules, before step 1: the owner's own runs
+      // have no such data, and their own switch for the files. Not on a resume: a step already taken is not taken again.
+      const switchDecision = (entry: string): AdmissionDecision => entry !== READ_FILE_OP
+        ? evaluateScopeRestrictions(request.contract_snapshot?.scope_restrictions ?? [], entry)
+        : deps.opAdmissionGate?.isOpGranted(executionSource, entry) === false
+          ? { verdict: 'deny', code: 'op_not_granted', detail: grantRefusalSentence(`'${entry}'`, isOwnersOwnCall(executionSource), 'Ops') }
+          : { verdict: 'admit' };
+      const settled = { config: buildHeldConfigSnapshot(recipe.variables as Record<string, unknown> | undefined, request.config ?? {}) };
+      const off = internal.resume_from !== undefined ? [] : recipeDataSwitches(recipe, (slug) => deps.executorConfig.manifests.get(slug),
+        (attachments) => hasMailSendAttachment(attachments, settled as unknown as NamespaceStores))
+        .flatMap(({ entry, certain, step_id, ingredient, phase }) => {
+          const decision = switchDecision(entry);
+          return decision.verdict === 'deny' ? [{ entry, certain, denial: { step_id, ingredient, phase, decision } }] : [];
+        });
+      // One only some runs reach is still asked about: the question says the switch is off (`switches_off`).
+      switchesOff = [...new Set(off.map(({ entry }) => entry))];
+      const refusedData = off.filter(({ certain }) => certain);
+      if (refusedData.length > 0) {
+        ensureLifecycleStarted();
+        return await handlePolicyGateDenial({
+          deps,
+          recipe,
+          request,
+          internal,
+          denials: refusedData.map(({ denial }) => denial),
+          data_switches: [...new Set(refusedData.map(({ entry }) => entry))],
+          lifecycle_run_id,
+          run_id,
+          dish_id,
+          recipe_insight_id,
+          commitFields,
+        });
+      }
     }
   }
 
@@ -5687,6 +5885,13 @@ const handleExecuteInner = async (
     ...(internal.trial === true ? { trial: true as const } : {}),
   });
 
+  // The gateway's batch preview stops at 4 KiB and the fallback executor has none.
+  // Keep a loop's resolved message until the hold, for the check of its cover.
+  const loopMessages = new Map<string, Record<string, unknown>>();
+  const messages = recipeMessageReader(recipe, {
+    manifestOf: (slug) => deps.executorConfig.manifests.get(slug), ...(runPackOps ? { packs: runPackOps } : {}),
+  }, executionSource, stores, deps.ownerMailboxAddresses ?? (() => deps.listSendCapableMailboxes?.().map((box) => box.address) ?? []));
+
   // D-157 P1 slice 4 — per-call admission probe. Closes over the run's
   // typed `ExecutionSource` + the manifest registry so the gateway can
   // evaluate `(channel × actor × contract_id)` for the *real* ingredient
@@ -5717,7 +5922,7 @@ const handleExecuteInner = async (
             // `data-file-read` ingredient dispatch would be. Returns null when
             // the slug is unknown (the gateway treats null as admit — the
             // dispatch hits the executor's own missing-manifest surface).
-            const admitOne = createSingleOperationAdmission({
+            const admitByPolicy = createSingleOperationAdmission({
               ...singleOperationAdmissionDeps(),
               onRecipeCoverage: overlayOpId => {
                 if (!deps.auditLog) return;
@@ -5735,6 +5940,14 @@ const handleExecuteInner = async (
                 }).catch(() => {});
               },
             });
+            // 2026-12-25 — and a write over a value changed since the automation last wrote it asks every time.
+            const admitOne: typeof admitByPolicy = (slug, input, ...rest) => {
+              const decision = admitByPolicy(slug, input, ...rest);
+              if (deps.recordNow === undefined || !isKeptRecordWrite(slug)) return decision;
+              // ⛔ Resolved: a step's values are still references here (`{{step.news.monetary_value}}`).
+              const args = gatewayResolve(slug)(input);
+              return askOverChangedValue(decision, deps.recordNow(slug, args));
+            };
             const probe = (
               slug: string,
               input: Record<string, unknown>,
@@ -5804,7 +6017,7 @@ const handleExecuteInner = async (
               if (
                 isOutboundSendSlug(slug)
                 && slug === 'mail-send'
-                && hasMailSendAttachment(input.attachments)
+                && hasMailSendAttachment(input.attachments, stores)
               ) {
                 const fileReadDecision = admitOne(
                   DATA_FILE_READ_INGREDIENT_SLUG,
@@ -5992,7 +6205,18 @@ const handleExecuteInner = async (
             // again here as the read it crosses this gate as.
             return (slug: string, input: Record<string, unknown>, operationId?: string, stepId?: string): AdmissionDecision | null => {
               const decision = probe(slug, input, operationId, stepId);
-              if (decision === null || operationId !== undefined || aiAutomationOf(executionSource) === undefined) return decision;
+              if (decision === null || operationId !== undefined) return decision;
+              if (aiAutomationOf(executionSource) === undefined) {
+                if (decision.verdict === 'deny') return decision;
+                const read = messages(slug, stepId);
+                if (!read) return decision;
+                // Keep the same defaults and omissions as the gateway's preview for a loop's self-check.
+                const manifest = deps.executorConfig.manifests.get(slug);
+                const args = manifest ? actionIdentityBasis(manifest, input, gatewayResolve(slug), { surfaceDispatch: false })
+                  : gatewayResolve(slug)(input);
+                if (stepId && stores.item !== undefined) loopMessages.set(stepId, args);
+                return read(args).length ? askOverMessageGap(decision) : decision;
+              }
               // The rank reads the op's own tier, or the owner's when it is stricter: an owner's raise tightens, a
               // lowering never loosens. The owner moves the rank itself through its own field (D-410 slice 1b).
               const declared = deps.executorConfig.manifests.get(slug)?.risk_tier ?? 'write';
@@ -6274,6 +6498,10 @@ const handleExecuteInner = async (
   // D-402 slice F5 (§7.10) — what let each of this run's writes through without asking: recorded where
   // each gate's host lets one through, carried on the response (`let_through`). It only counts.
   const letThrough = createRunLetThrough(() => (runIdentity !== undefined ? preapprovalCallerOf(runIdentity.source) : undefined));
+  // D-423 P3a — for an app that is told of it: what the emails this run reads bring, one list with the recipes it
+  // starts, whose answers it passes on. Read off the steps' results at the end (`broughtByStep`).
+  const toldOfSignInMail = deps.tellsOfSignInMail?.(request.execution_source);
+  const broughtByMail = parentRun?.sign_in_mail ?? (toldOfSignInMail !== undefined ? [] : undefined);
   const sessionGrantResolverForRun = deps.sessionGrantResolver;
   // D-202 task 4a — the narrowed quality-delegation resolver the gateway
   // closure captures (mirroring `sessionGrantResolverForRun`); absent ⇒ the
@@ -6360,6 +6588,7 @@ const handleExecuteInner = async (
     sessionGrantResolverForRun !== undefined
       ? {
           match: (call: SessionGrantGateCall): string | null => {
+            if (unconfirmedSender() !== undefined) return null;
             // Slice D — pair the gateway-extracted destinations with the live
             // per-session sender candidate index (the 5.d containment inputs).
             const candidates =
@@ -6492,6 +6721,7 @@ const handleExecuteInner = async (
           match: (
             call: Omit<QualityDelegationMatchContext, 'recipe_id' | 'recipe_hash'>,
           ): boolean => {
+            if (unconfirmedSender() !== undefined) return false;
             const delegated = qualityGateResolverForRun.match({
               ...call,
               recipe_id: recipe.recipe_id,
@@ -6568,10 +6798,24 @@ const handleExecuteInner = async (
     const name = deps.executorConfig.bridgeDispatcherRef?.()?.listBrowsers?.().find((browser) => browser.browser_id === id)?.name;
     return { browser: id, ...(name !== undefined ? { browser_name: name } : {}) };
   };
+  /** D-423 P3b — where what this browser write types came from. */
+  const typedOriginOf = async (slug: string, input: unknown, target: HeldBrowserTarget | undefined): Promise<TypedOrigin | undefined> =>
+    deps.typedOrigin?.({ slug, input, ...(target !== undefined ? { target } : {}), pages: processPagesRead.of(pagesReader.id), reader: pagesReader.kind });
+  /** D-423 P3c — the owner's standing yes to a sender's sign-in codes on a site, for a step that names a code and holds none.
+   *  None for a run no pass can name: a schedule's, an event's. */
+  const signInCodesOf = (site: string, input: unknown): StandingCodes | undefined => {
+    const session = runIdentity?.channel_session_id;
+    const offer = deps.browserPasses === undefined ? undefined
+      : browserPassOfferFor({ source: runIdentity?.source, recipe_id: recipe.recipe_id, site, channel_session_id: session, ...browserOfCall(input) });
+    return offer === undefined ? undefined : {
+      use: (sender) => useBrowserPass(deps.browserPasses, browserCodePassKey(offer.key, sender), session) !== undefined,
+      allow: (sender, answer) => allowCodesFrom(deps.browserPasses, offer, sender, answer),
+    };
+  };
   const browserPasses: BrowserPassHooks | undefined =
     deps.browserPasses !== undefined && runIdentity !== undefined
       ? {
-          admit: async ({ slug, input }): Promise<boolean> => {
+          admit: async ({ slug, input }): Promise<boolean | 'ask'> => {
             const identity = runIdentity!;
             // D-335 slice X — a batch that only reads, scrolls, waits and points changes nothing and asks
             // nothing. Since 2026-11-23 it may open the tabs it reads too (the owner: "make all reads & open
@@ -6632,15 +6876,37 @@ const handleExecuteInner = async (
               channel_session_id: identity.channel_session_id,
               ...browserOfCall(input),
             });
+            // D-423 P3b — a sign-in code that has just come asks here too: a pass for the site, or the owner's yes to a run of
+            // a chat's or an app's, was given before it came. Only a pass for its sender's codes covers it. What the owner set
+            // up to run unattended goes on as it did. A look-up that fails leaves the ask standing.
+            const mustAsk = preapprovalCaller !== undefined ? 'ask' : false;
+            const codeAsks = (typed: TypedOrigin | undefined): boolean => typed?.sign_in_code === true && (offer === undefined || typed.code_from === undefined
+              || standingBrowserPass(deps.browserPasses, browserCodePassKey(offer.key, typed.code_from), identity.channel_session_id) === undefined);
+            let typed: TypedOrigin | undefined;
+            try { typed = await typedOriginOf(slug, input, target); } catch { return mustAsk; }
+            if (codeAsks(typed)) return mustAsk;
+            // Nor does either cover a code a sequence picks up on its way (`browser-batch-admission.ts`).
+            const beforeTyping = deps.typedOrigin === undefined ? {} : { asksBeforeTyping: async (text: string, step: number) => {
+              const element = target !== undefined && 'steps' in target ? target.steps?.[step - 1] : undefined;
+              const hidden = element !== undefined && 'protected' in element && element.protected;
+              return codeAsks(await typedOriginOf('dom-write', { value: text },
+                target !== undefined && 'title' in target ? { ...target, protected: hidden } : target));
+            } };
+            // Read only if the caller's yes lets it through, next.
+            if (mustAsk === 'ask' && stripCorePrefix(slug) === 'dom-act') browserBatchAdmissions.record(run_id, input, { open: 'any', ...beforeTyping });
             if (offer === undefined) return false;
             // D-402 (2026-11-23) — then an AI app's pass "until this job ends", while this run is in that job.
-            const pass = useBrowserPass(deps.browserPasses, offer.key, identity.channel_session_id)
+            const sitePass = useBrowserPass(deps.browserPasses, offer.key, identity.channel_session_id)
               ?? (browserJob !== undefined && offer.key.principal.kind === 'ai_app'
                 ? useBrowserPass(deps.browserPasses, offer.key, browserJob.channel_session_id) : undefined);
+            // D-423 P3b — the pass for the code covers typing it. What else a sequence does needs the site's.
+            const codePass = typed?.sign_in_code === true && (sitePass !== undefined || stripCorePrefix(slug) === 'dom-write')
+              ? useBrowserPass(deps.browserPasses, browserCodePassKey(offer.key, typed.code_from!), identity.channel_session_id) : undefined;
+            const pass = sitePass ?? codePass;
             if (pass === undefined) return false;
             lastBrowserTargetRead = undefined;
             // Slice X — a batch the pass let through may open a tab on the pass's site only.
-            if (stripCorePrefix(slug) === 'dom-act') browserBatchAdmissions.record(run_id, input, { open: new Set([offer.key.site]) });
+            if (stripCorePrefix(slug) === 'dom-act') browserBatchAdmissions.record(run_id, input, { open: new Set([offer.key.site]), ...beforeTyping });
             // D-402 — the app's pass until this job ends says so: it stands only while the job does.
             letThrough.record(pass.kind === 'session' && pass.channel_session_id?.startsWith('job:') === true ? 'job_pass' : 'site_pass');
             if (deps.auditLog !== undefined) {
@@ -6653,6 +6919,7 @@ const handleExecuteInner = async (
                 detail: JSON.stringify({
                   run_id, recipe_id: recipe.recipe_id, site: offer.key.site, kind: pass.kind,
                   principal: offer.key.principal.kind,
+                  ...(codePass !== undefined ? { sign_in_codes_from: typed!.code_from } : {}),
                 }),
               }).catch(() => {});
             }
@@ -6690,6 +6957,16 @@ const handleExecuteInner = async (
   // app, for this recipe version, this run's own first. By the run's caller, version and id.
   const preapprovalCaller = preapprovedRun === undefined && runIdentity !== undefined
     ? preapprovalCallerOf(runIdentity.source) : undefined;
+  /** D-423 P3b — the yes that lets this run's writes through: to this run, or to its recipe for good. For the words of a
+   *  question that asks all the same. */
+  const callerYes = (): 'run' | 'recipe' | undefined => {
+    if (preapprovalCaller === undefined || deps.triggerPreapprovals === undefined) return undefined;
+    const own = { recipe_id: authoredRecipe.recipe_id, recipe_sha256: authoredRecipeSha256 }, outer = internal.outer_caller_run;
+    const row = deps.triggerPreapprovals.listCallers().find((one) =>
+      callerPreapprovalCovers(one, { caller: preapprovalCaller, ...own, run_id, browsers: runBrowsers })
+      || (outer !== undefined && callerPreapprovalCovers(one, { caller: preapprovalCaller, ...outer, nested: own })));
+    return row === undefined ? undefined : row.run_id !== undefined ? 'run' : 'recipe';
+  };
   const triggerPreapprovals: TriggerPreapprovalHooks | undefined =
     deps.triggerPreapprovals !== undefined && preapprovedRun !== undefined
       ? countedAdmission(createTriggerPreapprovalAdmission({
@@ -6698,7 +6975,7 @@ const handleExecuteInner = async (
           stepOps: preapprovedStepOps,
           neutralWriteOf,
           ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
-        }), () => letThrough.record('trigger'))
+        }), () => letThrough.record('trigger'), () => unconfirmedSender() !== undefined)
       : deps.triggerPreapprovals !== undefined && preapprovalCaller !== undefined
         ? createCallerPreapprovalAdmission({
             store: deps.triggerPreapprovals, caller: preapprovalCaller, recipe_id: authoredRecipe.recipe_id,
@@ -6734,7 +7011,7 @@ const handleExecuteInner = async (
             recipe_source_hash: authoredRecipeHash,
             ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
             ...(deps.now !== undefined ? { now: deps.now } : {}),
-          }), () => letThrough.record('rule'))
+          }), () => letThrough.record('rule'), () => unconfirmedSender() !== undefined)
         : undefined;
 
   // D-410 slice 2 — in a run nobody watches, which records each call made or changed, with the run and what started it
@@ -6751,6 +7028,7 @@ const handleExecuteInner = async (
           ...(dish_id !== undefined ? { dish_id } : {}),
           ...(trigger_id !== undefined ? { trigger_id } : {}),
           ...(schedule_id !== undefined ? { schedule_id } : {}),
+          ...((doubt) => (doubt !== undefined ? { starting_email: doubt } : {}))(unconfirmedSender()),
         });
       }
     : undefined;
@@ -6815,6 +7093,7 @@ const handleExecuteInner = async (
     sessionGrantResolverForRun !== undefined && runIdentity !== undefined
       ? {
           match: (call: CatalogGrantCall): string | null => {
+            if (unconfirmedSender() !== undefined) return null;
             // Slice D — same pairing as the commit-gateway closure: the
             // catalog gate extracted the destinations; the host supplies the
             // live per-session sender candidate index (5.d).
@@ -7197,9 +7476,13 @@ const handleExecuteInner = async (
   // The MCP sessions this run opens end with it (`releaseRunResources`): the
   // handler below is built for this run alone, and nothing else closes them.
   const runSessions = new AbortController();
+  // 2026-12-25 — the run's stand-ins, in a store the handler owns: the executor below is built for this run alone, and its
+  // AI adapter hides each call with a copy of them. A resumed run goes on with those its pause kept.
+  const runLedgers = createPiiLedgerStore(internal.resume_from?.pii_ledgers);
   const ingredientExecutor = createBoundExecutor(
     {
       ...deps.executorConfig,
+      piiLedgerStore: runLedgers,
       ...(reviewed || internal.preapproval_candidate || contractRead || mailComposeModelSlot ? { cacheStore: undefined } : {}),
       observeConnectionAudit,
       ...(gatedFileRead ? { fileRead: gatedFileRead } : {}),
@@ -7358,10 +7641,9 @@ const handleExecuteInner = async (
             if (localMutationHash(authority.execution_source) !== localMutationHash(localRunIdentity.source)) {
               throw new RpcError('forbidden', 'The original execution authority changed.', 403);
             }
-            if (localRunIdentity.contract_snapshot && authority.contract_snapshot) {
-              const { resolved_at: _oldTime, ...oldScope } = localRunIdentity.contract_snapshot;
-              const { resolved_at: _newTime, ...newScope } = authority.contract_snapshot;
-              if (localMutationHash(oldScope) !== localMutationHash(newScope)) throw new RpcError('forbidden', 'The original contract permissions changed.', 403);
+            if (localRunIdentity.contract_snapshot && authority.contract_snapshot
+              && !contractGivesTheSame(localRunIdentity.contract_snapshot, authority.contract_snapshot)) {
+              throw new RpcError('forbidden', 'The original contract permissions changed.', 403);
             }
           } else if (executionSourceHasContract(localRunIdentity.source)) {
             throw new RpcError('forbidden', 'The original local-write authority is unavailable.', 403);
@@ -7613,6 +7895,12 @@ const handleExecuteInner = async (
     }
   }
   let recordsExecutionLease: ReturnType<RecordsStore['acquireExecutionLease']> | undefined;
+  // ⛔ A run that goes on after its answer writes as the watcher its change started, like the run that asked: unmarked, its
+  // own change started the same recipe again, and that asked again. The event is only where to look; whose the run is comes
+  // from the receipt the queue wrote for it.
+  const givenEvent = (request.context as { event?: { event_id?: unknown } } | undefined)?.event?.event_id;
+  const recordsEvent = internal.records_event ?? (internal.resume_from !== undefined && typeof givenEvent === 'string'
+    ? deps.recordsStore?.watcherRunMark(givenEvent, run_id) : undefined);
   let drainingExecution: Promise<void> | undefined;
 
   // D-181 slice 4 — register the run on the in-flight active-list (when a
@@ -7639,7 +7927,7 @@ const handleExecuteInner = async (
   // then fails releases them in the resumer. A separate flag, not
   // `resumablePause`, whose other readers mean a checkpoint this run wrote.
   let keptForNextStart = false;
-  // D-201 Slice 10R — the alias store a run a restart may keep runs on (below).
+  // D-201 Slice 10R — `runLedgers`, for a run a restart may keep (below).
   let restartLedger: PiiLedgerStore | undefined;
   let resumedChatCall: ReturnType<typeof observeResumedChatToolCall>;
   try {
@@ -7672,6 +7960,7 @@ const handleExecuteInner = async (
       origin: runAttentionForTriggerSource(request.trigger_source),
       ...(sessionId ? { session_id: sessionId } : {}),
       started_at: Date.now(),
+      ...(request.backfill?.due_at !== undefined ? { due_at: request.backfill.due_at } : {}),
       abort: () => killController.abort(),
       ...(onProgress ? { onProgress } : {}),
     });
@@ -7737,20 +8026,9 @@ const handleExecuteInner = async (
     const runQuestionInput: RunQuestionPlanInput | undefined = browserProblems.length === 0 && deps.triggerPreapprovals !== undefined
       && runIdentity !== undefined
       ? {
-        recipe, recipe_sha256: authoredRecipeSha256, caller: preapprovalCallerOf(runIdentity.source), browsers: runBrowsers,
-        // D-402 slice H4a — what it does in each browser, by the owner's names for them, when it uses several.
-        ...(() => {
-          if (new Set(Object.values(runBrowsers)).size < 2) return {};
-          const names = new Map((deps.executorConfig.bridgeDispatcherRef?.()?.listBrowsers?.() ?? [])
-            .map((browser) => [browser.browser_id, browser.name] as const));
-          return {
-            browserWork: runBrowserWork(recipe, request.config ?? {}, (browser_id) => names.get(browser_id)),
-            browserOfStep: (step_id: string) => {
-              const browser_id = stepBrowsers.get(step_id);
-              return browser_id === undefined ? undefined : names.get(browser_id);
-            },
-          };
-        })(),
+        recipe, recipe_sha256: authoredRecipeSha256, caller: preapprovalCallerOf(runIdentity.source),
+        // D-402 slice H4a — its browsers, and what it does in each, by the owner's names for them, when it uses several.
+        ...questionBrowsers(recipe, request.config ?? {}, () => deps.executorConfig.bridgeDispatcherRef?.()?.listBrowsers?.() ?? []),
         installed: request.recipe === undefined && request.recipe_id !== undefined, pack_slug: storedRecipePack,
         not_fresh: internal.run_question !== undefined || internal.resume_from !== undefined || reviewed !== undefined
           || internal.preapproval_candidate !== undefined || internal.trial === true || internal.held_recipes !== undefined
@@ -7770,6 +8048,40 @@ const handleExecuteInner = async (
         store: deps.triggerPreapprovals,
         browserSwitchOn: deps.browserPasses !== undefined
           && deps.browserPasses.requestPass(runIdentity.channel_session_id, Date.now()) !== undefined,
+        // Ruling 19 — what a yes lets go ahead, where it can be read before the run: a call whose every value is the
+        // recipe's own, one of this run's settings, or from a step that only works on them, resolved as the gateway
+        // resolves it, in the rows its own approval would show (names, hidden secrets and all). ⛔ The settings as the
+        // held run's record keeps them (`config_snapshot`), which the run an answer starts takes: the engine fills in the
+        // recipe's defaults as it starts, so read from this run's own a default recipient was missing from the question
+        // and then written to.
+        settled: (() => {
+          const before = { ...stores, config: buildHeldConfigSnapshot(recipe.variables as Record<string, unknown> | undefined, config) } as NamespaceStores;
+          const settled = settleSteps(recipe, before);
+          const known = { ...before, step: settled.values } as NamespaceStores;
+          return { ...settled, resolve: (value: unknown) => (resolveDeep({ value }, known, { deferVault: true }) as { value: unknown }).value,
+            argsOf: (slug: string, args: Record<string, unknown>, ofPack: boolean) => (ofPack
+              ? resolveStepArgs(args, known, recipe, { deferVault: true })
+              : resolveDeep(leaveOutBlankSettings(slug, args, known, recipe), known, { deferVault: true })) as Record<string, unknown> };
+        })(),
+        switchesOff,
+        asksAtSend: (call) => !!messages(call.slug, call.step_id)?.(call.args).length,
+        sayStep: (slug, args) => documentReminderSaid(slug, args, deps.getDocumentReminders),
+        ...(deps.heldCallDetails !== undefined ? { callRows: (call) => {
+          try {
+            const value_labels = heldCallValueLabels(deps, [call.args], { ...call, input: call.args });
+            return deps.heldCallDetails!({
+              checkpoint_id: '', run_id, recipe_id: recipe.recipe_id, gated_step_id: call.step_id, created_at: 0,
+              step_state: { [call.step_id]: { input: call.args } },
+              approved_target: { ingredient_slug: call.slug, ...(call.operation_id !== undefined ? { operation_id: call.operation_id } : {}),
+                ...(call.connection_name !== undefined ? { connection_name: call.connection_name } : {}) },
+              ...(value_labels !== undefined ? { preflight_context: { value_labels } } : {}),
+            }, deps.ownerTimeZone?.(), runIdentity.source);
+          } catch (err) {
+            // Display only: the question is asked all the same, naming the action alone.
+            console.warn(`[execute-handler] a call the question covers is unreadable for run ${run_id}: ${err instanceof Error ? err.message : String(err)}`);
+            return null;
+          }
+        } } : {}),
         ...(() => {
           const caller = preapprovalCallerOf(runIdentity.source);
           const name = caller?.kind === 'ai_app' ? deps.aiAppNameOf?.(caller.contract_id) : undefined;
@@ -7825,13 +8137,11 @@ const handleExecuteInner = async (
       && (internal.resume_from?.execution_phase ?? 'sequential') === 'sequential'
       ? internal.resume_from?.gated_step_id
       : undefined;
-    // D-201 Slice 10R — such a run's alias ledgers live in a store the handler
-    // owns, so a stop can keep them with the values the steps left: a replayed
-    // value may carry an alias minted after the checkpoint. The engine would
-    // otherwise mint (and dispose) its own, from the same snapshot.
+    // D-201 Slice 10R — a stop keeps such a run's alias ledgers with the values
+    // the steps left: a replayed value may carry an alias minted after the
+    // checkpoint.
     restartLedger = internal.onStoppedByRestart !== undefined && internal.resume_from !== undefined
-      ? createPiiLedgerStore(internal.resume_from.pii_ledgers)
-      : undefined;
+      ? runLedgers : undefined;
     const execution = browserProblems.length > 0
       ? Promise.resolve({
         recipe_id: recipe.recipe_id, recipe_hash: preEngineRecipeHash, success: false,
@@ -7886,6 +8196,10 @@ const handleExecuteInner = async (
           unattended_mail: executionSource?.channel === 'schedule' || executionSource?.channel === 'reactive'
             || executionSource?.channel === 'housekeeping' || runAttentionForTriggerSource(request.trigger_source) === 'unattended',
           before_ai_dispatch: beforeAiDispatch,
+          sign_in_mail: broughtByMail,
+          sign_in_codes: signInCodesOf,
+          // The approved target is withheld when the step was edited meanwhile: that yes was to something else.
+          ...(internal.resume_from?.approved_target !== undefined ? { approved_step: internal.resume_from.gated_step_id } : {}),
           ...(extendBudget !== undefined ? { extend_budget: extendBudget } : {}) }, run);
       },
       cliInvocationExecutor: deps.cliInvocationExecutor ?? CLI_INVOCATION_EXECUTOR,
@@ -8055,7 +8369,7 @@ const handleExecuteInner = async (
               ingredientId,
               operationId,
               binding,
-            ) => recordsOperationReachable({ records: deps.recordsStore!,
+            ) => recordsOperationAnswer({ records: deps.recordsStore!,
               manifest: slug => deps.executorConfig.manifests.get(slug), scan: deps.contractScan },
             principal, ingredientId, operationId, binding),
             // D-221 — the `csv_ref` dereference, composed HERE and nowhere else.
@@ -8071,12 +8385,12 @@ const handleExecuteInner = async (
               (call) => deps.recordsStore!.execute(call),
               run_id,
             ),
-            ...(recordsExecutionLease || internal.records_event
+            ...(recordsExecutionLease || recordsEvent
               ? { recordsMutationContext: {
                   ...(recordsExecutionLease
                     ? { execution_lease_id: recordsExecutionLease.lease_id }
                     : {}),
-                  ...(internal.records_event ?? {}),
+                  ...(recordsEvent ?? {}),
                 } }
               : {}),
           }
@@ -8143,6 +8457,7 @@ const handleExecuteInner = async (
             ...((outer) => (outer !== undefined ? { outer_caller_run: outer } : {}))(internal.outer_caller_run
               ?? (preapprovalCaller !== undefined ? { recipe_id: authoredRecipe.recipe_id, recipe_sha256: authoredRecipeSha256, run_id,
                 ...(Object.keys(runBrowsers).length > 0 ? { browsers: runBrowsers } : {}) } : undefined)),
+            ...keptStartingEmail(),
           },
         );
         if (reviewedChild) deps.preapprovalRuntime!.nestedReturned(internal.preapproval_run!, reviewedChild.handle, nested);
@@ -8331,6 +8646,7 @@ const handleExecuteInner = async (
             ...(grantedByRecipe !== undefined
               ? { granted_by_recipe: grantedByRecipe }
               : {}),
+            ...keptStartingEmail(),
           },
         );
         // ⛔ A HOLD IS NOT A FAILURE HERE — it is the design. The answer is
@@ -8407,6 +8723,7 @@ const handleExecuteInner = async (
       // D-410 slice 4a — a case the owner holds, for the same cell decision (ruling 15).
       ...(deps.aiAutomationCaseHeld !== undefined ? { aiAutomationCaseHeld: deps.aiAutomationCaseHeld } : {}),
       // D-410 slice 6 — the case's sender, for a lookup inside an AI automation.
+      ...(deps.aiAutomationBookingAllowed && { aiAutomationBookingAllowed: deps.aiAutomationBookingAllowed }),
       ...(deps.aiAutomationCaseSender !== undefined ? { aiAutomationCaseSender: deps.aiAutomationCaseSender } : {}),
       // D-410 slice 11 — and the case whose record started this run, which its calls for a person are held to; and the
       // case told when one is refused for it.
@@ -8601,17 +8918,17 @@ const handleExecuteInner = async (
                 ? { batch_claim: internal.resume_from.batch_claim }
                 : {}),
               // § 7 follow-on — the consumed checkpoint's pii-ledger
-              // snapshot; the engine hydrates its run store from it so
+              // snapshot; `runLedgers` is hydrated from it (above) so
               // post-gate restores return real values.
+              ...(internal.resume_from.list_reads ? { list_reads: internal.resume_from.list_reads } : {}),
               ...(internal.resume_from.pii_ledgers !== undefined
                 ? { pii_ledgers: internal.resume_from.pii_ledgers }
                 : {}),
             },
           }
         : {}),
-      // D-201 Slice 10R — hydrated from that same snapshot (above), and owned
-      // here: the engine leaves a store it did not mint for its host to dispose.
-      ...(restartLedger !== undefined ? { piiLedgerStore: restartLedger } : {}),
+      // Owned here: the engine leaves a store it did not mint for its host to dispose.
+      piiLedgerStore: runLedgers,
     });
     const executionOutcome = registerLiveRun
       ? await awaitExecutionOrOwnerAbort(
@@ -8749,7 +9066,7 @@ const handleExecuteInner = async (
         const boundedForeachStart = internal.resume_from.foreach_progress?.next_index;
         const boundedForeach = resumedStep.foreach !== undefined
           && boundedForeachStart !== undefined
-          && internal.resume_from.egress_bound !== undefined;
+          && (internal.resume_from.egress_bound !== undefined || internal.resume_from.foreach_progress?.single_message === true);
         await settleCompletedGatedStep(
           deps.gatedActionStore,
           internal.gated_action_ref,
@@ -8783,7 +9100,7 @@ const handleExecuteInner = async (
             internal.gated_action_ref,
             {
               status: 'cancelled',
-              status_message: 'The owner cancelled the approved operation before it completed.',
+              status_message: 'It was cancelled in Recued before it finished.',
               result: { run_terminated: runTermination },
               observed: { items: 1, succeeded: 0, failed: 0 },
             },
@@ -8841,7 +9158,7 @@ const handleExecuteInner = async (
               },
             },
             start_index: previous.next_index,
-            end_index: internal.resume_from.egress_bound !== undefined
+            end_index: internal.resume_from.egress_bound !== undefined || previous.single_message
               ? previous.next_index + 1
               : next.next_index,
           };
@@ -8857,7 +9174,7 @@ const handleExecuteInner = async (
           internal.gated_action_ref,
           {
             status: 'in_doubt',
-            status_message: 'The resumed operation produced no step result. Inspect Logs before retrying.',
+            status_message: 'Recued cannot tell how it ended. Check Logs before you try again.',
             result: { errors: result.errors },
             observed: { items: 1, succeeded: 0, failed: 0 },
           },
@@ -9178,12 +9495,12 @@ const handleExecuteInner = async (
     /** D-410 ruling 16, part 5c-2 — the colleague's ask a person hold recorded before its anchor, emailed after it. */
     let heldPersonAskId: string | undefined;
     // D-410 ruling 22, slice 1d — and whose yes it is, for the run's caller.
-    let heldPersonWait: { readonly name: string; readonly until: number } | undefined;
+    let heldPersonWait: { readonly name: string; readonly until?: number } | undefined;
     // Owner termination wins over an engine pause observed in the same turn.
     // A killed run is terminal: it must not leave a resumable checkpoint or
     // surface both `run_terminated` and `awaiting_approval` to callers.
     if (result.awaiting_approval && runTermination === undefined) {
-      const awaitingApproval = result.awaiting_approval;
+      let awaitingApproval = result.awaiting_approval;
       const gated_step_id = awaitingApproval.gated_step_id;
       const heldManifest = awaitingApproval.ingredient_slug === undefined
         ? null
@@ -9295,18 +9612,24 @@ const handleExecuteInner = async (
           // targets the same operation and account, so the ask must say how many
           // and list them — it used to show only the item it paused on.
           // D-402 slice C — not in a trial of a draft, where each item asks for itself.
-          const foreachCover = internal.trial !== true && awaitingApproval.resource_review === undefined && awaitingApproval.foreach_progress !== undefined
+          const read = messages(awaitingApproval.ingredient_slug, gated_step_id);
+          const progress = awaitingApproval.foreach_progress;
+          const mailing = read && progress ? mailingGaps(read) : undefined;
+          const resolvedMessage = mailing && loopMessages.get(gated_step_id);
+          // The preview has a size limit. The gate also saw the whole input, for the self-check only.
+          const preview = awaitingApproval.args_preview ?? (resolvedMessage && projectResolvedArgs(resolvedMessage));
+          const foreachCover = internal.trial !== true && awaitingApproval.resource_review === undefined && progress !== undefined
             ? foreachApprovalCover({
                 recipe,
                 gated_step_id,
                 ...(awaitingApproval.execution_phase !== undefined
                   ? { execution_phase: awaitingApproval.execution_phase }
                   : {}),
-                progress: awaitingApproval.foreach_progress,
+                progress,
+                ...(mailing ? { inspect: mailing.inspect } : {}),
                 held: {
-                  ...(awaitingApproval.args_preview !== undefined
-                    ? { args_preview: awaitingApproval.args_preview }
-                    : {}),
+                  ...(preview !== undefined ? { args_preview: preview } : {}),
+                  ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
                   ...(awaitingApproval.connection_name !== undefined
                     ? { connection_name: awaitingApproval.connection_name }
                     : {}),
@@ -9327,56 +9650,49 @@ const handleExecuteInner = async (
           const heldCall = heldStep !== null && typeof heldStep === 'object'
             ? heldStep as { input?: unknown; args?: unknown }
             : {};
+          // D-429 §3.2 — even a complete first message must ask every time if a later one
+          // has a gap. Only a complete inspection can authorize the remaining messages.
+          const singleMessage = !!(read && progress && !foreachCover && progress.source_length > progress.next_index + 1);
+          // An approval for one item of a loop says what it does, as one outside a loop: the only item, the last one left, one
+          // that asks for itself. ⛔ In the steps proper only: before them no cover is counted, and a yes may run more than this one.
+          const foreachCall = foreachCover === undefined && awaitingApproval.execution_phase === undefined
+            ? awaitingApproval.foreach_call : undefined;
+          const heldInput = foreachCall ?? heldCall.input;
+          const messageArgs = (heldInput ?? heldCall.args ?? awaitingApproval.args_preview ?? {}) as Record<string, unknown>;
+          const mailingWarning = foreachCover ? mailing?.warning() : undefined;
+          const messageGaps = read && !foreachCover ? read(messageArgs) : [];
+          const unfinished = mailingWarning !== undefined || messageGaps.length > 0;
+          if (unfinished && !reviewedEachTime(awaitingApproval.authorization_provenance?.lift_reason)) {
+            awaitingApproval = { ...awaitingApproval, reason: messageGapReason, authorization_provenance: {
+              pre_lift_approval: awaitingApproval.authorization_provenance?.pre_lift_approval ?? 'never', lift_reason: MESSAGE_GAP_LIFT_REASON,
+            } };
+          }
           const heldCalls = [
-            heldCall.input,
+            heldInput,
             heldCall.args,
             awaitingApproval.args_preview,
-            ...(foreachCover?.items ?? []).map((item) => item.args_preview),
+            ...(foreachCover?.items ?? []).map((item) => item.args_preview ?? briefShortArgs(item.args_brief ?? [])),
           ];
           // D-336 (spec §40–§41) — and the people it carries, by the contacts they are; §50,
           // and the CRM records it changes, by the names Recued keeps of them.
-          const valueLabels = mergeValueLabels(
-            mergeValueLabels(
-              mergeValueLabels(
-                heldSenderValueLabels(heldCalls, deps.listSendCapableMailboxes),
-                heldPeopleValueLabels(heldCalls, deps.contactStore),
-              ),
-              // §52 — and the calendar event it changes, saying when Google emails its guests.
-              heldCalendarValueLabels(
-                awaitingApproval.ingredient_slug,
-                heldCall.input,
-                deps.calendarEventLabel === undefined ? undefined
-                  : (slug, source_id) => deps.calendarEventLabel!(slug, source_id, deps.ownerTimeZone?.()),
-              ),
-            ),
-            heldRecordValueLabels(heldCalls, {
-              mirror: deps.crmRecordMirror,
-              registry: liveVendorRegistry(deps.localManifestStore),
-            }, heldRecordArgument(
-              // The gate records the operation by its key or by its declared id.
-              awaitingApproval.operation_id === undefined
-                ? undefined
-                : Object.entries(heldManifest?.operations ?? {}).find(([key, spec]) =>
-                  key === awaitingApproval.operation_id || spec.operation_id === awaitingApproval.operation_id)?.[1]
-                  ?.record_id_arg,
-              awaitingApproval.connection_name,
-              deps.connectionStore,
-            )),
-          );
+          const valueLabels = heldCallValueLabels(deps, heldCalls, {
+            slug: awaitingApproval.ingredient_slug, input: heldInput,
+            operation_id: awaitingApproval.operation_id, connection_name: awaitingApproval.connection_name,
+          });
           // D-335 slice B — a held browser write or click names its element the
           // way the page shows it, read live from the Bridge. Bounded: the ask
           // waits for it (`HELD_BROWSER_DESCRIBE_TIMEOUT_MS`), and says so when
           // the Bridge does not answer.
           const browserTarget = foreachCover === undefined
-            ? await heldBrowserTargetRead(awaitingApproval.tool_slug, heldCall.input, gated_step_id)
+            ? await heldBrowserTargetRead(awaitingApproval.tool_slug, heldInput, gated_step_id)
             : undefined;
           // D-335 slice F — what this hold's site answers would mint: who asked, the recipe
           // and the site as just read (the page's origin, or the address an open names).
-          // Asked only where a pass could stand in for it: a single call (no foreach cover)
+          // Asked only where a pass could stand in for it: a single call (no loop)
           // whose ask the owner's policy leaves waivable, below destructive, as the gateway
           // checks before it admits one.
-          const browserPassOffer = deps.browserPasses !== undefined
-            && foreachCover === undefined
+          const siteOffer = deps.browserPasses !== undefined
+            && progress === undefined
             && awaitingApproval.tool_slug !== undefined
             && isBrowserActionSlug(awaitingApproval.tool_slug)
             && awaitingApproval.risk_tier !== 'destructive'
@@ -9397,11 +9713,42 @@ const handleExecuteInner = async (
                 ...(browserJob !== undefined ? { job: browserJob } : {}),
               })
             : undefined;
+          // D-423 P3b — where a number it types came from. For a sign-in code that has just come, the one standing answer is
+          // for its sender's codes here; none when Recued cannot confirm the sender, or the code was read off a page.
+          const typedOrigin = browserTarget === undefined || awaitingApproval.tool_slug === undefined ? undefined
+            : await typedOriginOf(awaitingApproval.tool_slug, heldInput, browserTarget).catch((err: unknown) => {
+              console.warn(`[execute-handler] where the text of run ${run_id} came from could not be looked up: `
+                + (err instanceof Error ? err.message : String(err)));
+              return undefined;
+            });
+          const passStands = (key: BrowserPassKey): boolean =>
+            standingBrowserPass(deps.browserPasses, key, runIdentity?.channel_session_id) !== undefined
+            || (browserJob !== undefined && standingBrowserPass(deps.browserPasses, key, browserJob.channel_session_id) !== undefined);
+          const codeKey = siteOffer !== undefined && typedOrigin?.code_from !== undefined
+            ? browserCodePassKey(siteOffer.key, typedOrigin.code_from) : undefined;
+          const codeAsks = typedOrigin?.sign_in_code === true && !(codeKey !== undefined && passStands(codeKey));
+          const browserPassOffer = !codeAsks || siteOffer === undefined ? siteOffer
+            : codeKey !== undefined ? { ...siteOffer, key: codeKey } : undefined;
+          const typedSaid = typedOrigin === undefined ? undefined
+            : typedFromOf(typedOrigin, { asks: codeAsks, allowed: !codeAsks ? undefined : siteOffer !== undefined && passStands(siteOffer.key) ? 'site' : callerYes() });
+          // D-423 P3c — and the sign-in code one of its steps names and does not hold: when its email has come, the question
+          // shows it, and the yes types it there, with no question of its own. An item of a loop asks for its code itself.
+          const codeSite = browserTarget !== undefined && 'origin' in browserTarget ? browserTarget.origin : undefined;
+          const codeStep = codeSite === undefined || deps.emailedCodes === undefined ? undefined : codeStepOf(awaitingApproval.tool_slug, heldCall.input);
+          const codeOffer = codeStep === undefined ? undefined
+            : (await deps.emailedCodes!.find(codeSite!, { ms: CODE_ON_ITS_WAY_MS }).catch((): FoundCode => ({}))).offer;
+          if (codeStep !== undefined) deps.emailedCodes!.cover(run_id, codeSite!, codeOffer);
+          const offeredSaid = codeOffer === undefined ? undefined : offeredFrom(codeOffer, codeStep);
+          const typedFrom = offeredSaid === undefined ? typedSaid
+            : { ...typedSaid, ...offeredSaid, sources: [...offeredSaid.sources, ...typedSaid?.sources ?? []].slice(0, TYPED_FROM_MAX) };
           // D-341 slice B2 — what this hold's "Always allow for this webhook / schedule / trigger /
           // form" would grant: the run's trigger, this recipe version and the op its step calls.
           // Offered only where a pre-approval could admit the write, as the gates check.
           // B6 — a prompt-started run's browser action is left to B5's offer below.
-          const triggerPreapprovalOffer = deps.triggerPreapprovals !== undefined
+          // D-428 §5.3 — nor in a run whose email's sender nothing confirms: a yes that stands would not count there, so
+          // none is offered, and the ask says why (`starting_email`).
+          const senderInDoubt = unconfirmedSender() !== undefined;
+          const triggerPreapprovalOffer = deps.triggerPreapprovals !== undefined && !senderInDoubt
             && !(promptRun !== undefined && awaitingApproval.tool_slug !== undefined
               && isBrowserActionSlug(awaitingApproval.tool_slug))
             ? triggerPreapprovalOfferFor({
@@ -9438,7 +9785,7 @@ const handleExecuteInner = async (
               awaitingApproval.authorization_provenance?.pre_lift_approval === 'never'
               || awaitingApproval.authorization_provenance?.pre_lift_approval === 'ask'
             )
-            && !(stripCorePrefix(awaitingApproval.tool_slug) === 'dom-act' && browserBatchUploads(heldCall.input))
+            && !(stripCorePrefix(awaitingApproval.tool_slug) === 'dom-act' && browserBatchUploads(heldInput))
               ? scheduledPromptBrowserOffer(executionSource) : undefined);
           // D-177 N.15 (§N.15.6 1b) — what this hold's "Allow in this chat" would grant: the op as its
           // gate names it, on its connection, for the rest of this conversation; a stored recipe that
@@ -9446,6 +9793,7 @@ const handleExecuteInner = async (
           // pass or a pre-approval answers instead.
           const kindGrantOffer = deps.sessionGrantResolver !== undefined
             && browserPassOffer === undefined
+            && !codeAsks
             && heldOffer === undefined
             ? gatewayKindGrantOffer({
                 source: executionSource,
@@ -9466,7 +9814,7 @@ const handleExecuteInner = async (
                 }, (slug) => deps.executorConfig.manifests.get(slug)),
               })
             : undefined;
-          const browserLabels = heldBrowserValueLabels(browserTarget, heldCall.input);
+          const browserLabels = heldBrowserValueLabels(browserTarget, heldInput);
           const heldValueLabels = browserLabels === undefined ? valueLabels
             : valueLabels === undefined ? browserLabels : { ...valueLabels, ...browserLabels };
           // D-410 ruling 23, step 23d — the held run of the same automation for an earlier version of the record, which
@@ -9474,6 +9822,8 @@ const handleExecuteInner = async (
           const replacesEarlier = deps.workflowStates !== undefined ? await deps.workflowStates.replacedBy(run_id) : undefined;
           const preflightContext = {
             ...(foreachCover !== undefined ? { foreach_cover: foreachCover } : {}),
+            ...(messageGaps.length ? { message_gaps: [messageGaps] } : {}),
+            ...(foreachCall !== undefined ? { foreach_call: foreachCall } : {}),
             ...(replacesEarlier !== undefined ? { replaces: replacesEarlier } : {}),
             ...(awaitingApproval.tool_slug !== undefined
               ? { tool_slug: awaitingApproval.tool_slug }
@@ -9522,8 +9872,13 @@ const handleExecuteInner = async (
                 ? { recipe_title: recipe.metadata.name.trim() }
                 : {};
             })(),
+            // A pack's own records stay on this server (Invoice Book's payment): its ask says so.
+            ...(awaitingApproval.ingredient_slug !== undefined && packWriteStaysInRecued(
+              deps.executorConfig.manifests.get(awaitingApproval.ingredient_slug), awaitingApproval.operation_id)
+              ? { stays_in_recued: true as const } : {}),
             ...(heldValueLabels !== undefined ? { value_labels: heldValueLabels } : {}),
             ...(browserTarget !== undefined ? { browser_target: browserTarget } : {}),
+            ...(typedFrom !== undefined ? { typed_from: typedFrom } : {}),
             ...(browserPassOffer !== undefined ? { browser_pass: browserPassOffer } : {}),
             ...(heldOffer !== undefined ? { trigger_preapproval: heldOffer } : {}),
             ...(kindGrantOffer !== undefined ? { kind_grant: kindGrantOffer } : {}),
@@ -9538,13 +9893,34 @@ const handleExecuteInner = async (
                   manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
                   ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
                 }, gated);
-                const held = (awaitingApproval.step_state as Record<string, unknown> | undefined)?.[gated] as
-                  { input?: unknown; args?: unknown } | undefined;
-                const heldInput = held?.input ?? held?.args;
-                const keys = written.all && heldInput !== null && typeof heldInput === 'object' && !Array.isArray(heldInput)
-                  ? Object.keys(heldInput)
+                const held = heldInput ?? heldCall.args;
+                const keys = written.all && held !== null && typeof held === 'object' && !Array.isArray(held)
+                  ? Object.keys(held)
                   : written.keys;
                 return keys.length > 0 ? { ai_written_args: keys } : {};
+              } catch {
+                return {};
+              }
+            })(),
+            // D-348 A10, D-416 — in a run an event started, a write only the owner sees that asks because the words
+            // of what started it pick its record: its ask says so, naming what started it, and its card shows the
+            // values they picked.
+            ...((): {
+              email_picked_args?: readonly string[];
+              event_picked_by?: ReturnType<typeof eventPickedByOf>;
+            } => {
+              const gated = awaitingApproval.gated_step_id;
+              if (typeof gated !== 'string' || runEvent === undefined) return {};
+              try {
+                const picked = recipeEventPickedArgs(recipe, {
+                  manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
+                  ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
+                }, gated, runEvent);
+                const held = heldInput ?? heldCall.args;
+                const keys = picked.all && held !== null && typeof held === 'object' && !Array.isArray(held)
+                  ? Object.keys(held)
+                  : picked.keys;
+                return keys.length > 0 ? { email_picked_args: keys, event_picked_by: eventPickedByOf(runEvent) } : {};
               } catch {
                 return {};
               }
@@ -9605,7 +9981,8 @@ const handleExecuteInner = async (
             ...(awaitingApproval.trigger_state ? { trigger_state: awaitingApproval.trigger_state } : {}),
             ...(awaitingApproval.prefetch_completed ? { prefetch_completed: awaitingApproval.prefetch_completed } : {}),
             ...(awaitingApproval.foreach_progress !== undefined
-              ? { foreach_progress: awaitingApproval.foreach_progress }
+              ? { foreach_progress: singleMessage ? { ...awaitingApproval.foreach_progress, single_message: true as const }
+                : awaitingApproval.foreach_progress }
               : {}),
             ...(gatedActionSegmentPredecessorRef !== undefined
               ? {
@@ -9630,6 +10007,8 @@ const handleExecuteInner = async (
             // § 7 follow-on — persist the run's serialized pii ledgers so a
             // fresh-process resume can hydrate its store and restore
             // aliases (absent for the ~all runs that never aliased).
+            ...(awaitingApproval.list_reads ? { list_reads: awaitingApproval.list_reads } : {}),
+            ...keptStartingEmail(),
             ...(awaitingApproval.pii_ledgers !== undefined
               ? { pii_ledgers: awaitingApproval.pii_ledgers }
               : {}),
@@ -9661,16 +10040,23 @@ const handleExecuteInner = async (
           // only: a failure to read it holds the run all the same, saying the action alone.
           let heldDetails: ReturnType<NonNullable<ExecuteHandlerDeps['heldCallDetails']>> | undefined;
           try {
-            heldDetails = deps.heldCallDetails?.(heldCheckpoint, deps.ownerTimeZone?.());
+            // The question before a run holds no call: what it covers is on the question itself (D-402 ruling 19). A loop's
+            // calls are listed from its cover, and its card reads their rows there.
+            heldDetails = heldCheckpoint.run_question !== undefined ? undefined
+              : deps.heldCallDetails?.(heldCheckpoint, deps.ownerTimeZone?.(), executionSource);
+            // D-429 §3.2 — keep the loop's existing list and add its warnings above it.
+            if (foreachCover !== undefined) heldDetails = heldDetails?.filter(isApprovalWarning);
           } catch (err) {
             console.warn(`[execute-handler] held call details unreadable for run ${run_id}: ${err instanceof Error ? err.message : String(err)}`);
           }
+          if (mailingWarning) heldDetails = [mailingWarning, ...(heldDetails ?? [])];
+          else if (unfinished && !heldDetails?.length) heldDetails = heldGapWarnings(heldCheckpoint, messageArgs);
           const detailed: Checkpoint = heldDetails !== undefined && heldDetails !== null && heldDetails.length > 0
             ? { ...heldCheckpoint, preflight_context: { ...heldCheckpoint.preflight_context, held_details: heldDetails } }
             : heldCheckpoint;
           // D-409 ruling 16 — once the learner has its three for exactly this call, its ask offers "Always allow (30
           // days / 100 uses)" beside Approve: a run the owner started, or the owner's automation, only.
-          const chainRuleOffer = chainRuleAskOfferFor(deps.chainRules,
+          const chainRuleOffer = senderInDoubt ? undefined : chainRuleAskOfferFor(deps.chainRules,
             chainRecipe !== undefined ? { recipe_id: recipe.recipe_id, started: chainRecipe } : undefined,
             heldCheckpoint, (deps.now ?? Date.now)());
           const checkpoint: Checkpoint = chainRuleOffer !== undefined
@@ -9777,6 +10163,7 @@ const handleExecuteInner = async (
                 // no "Allow this session": the gate would mint and match nothing for it.
                 const resolvedOffer =
                   deps.sessionGrantResolver !== undefined
+                  && !senderInDoubt
                   && awaitingApproval.resource_review === undefined
                   && !individualWorkflowReview
                   && !reviewedEachTime(awaitingApproval.authorization_provenance?.lift_reason)
@@ -9936,9 +10323,11 @@ const handleExecuteInner = async (
                 // end, to be asked once with the round's other held calls of its op (Q7, "After each
                 // round"). Never a foreach cover (it lists its own items), a request count to review,
                 // or a review given each time. One the round does not take asks as before, below.
+                // D-423 P3b — nor one whose number came from somewhere: only a question of its own says where.
                 if (
                   internal.defer_ask !== undefined
                   && foreachCover === undefined
+                  && typedFrom === undefined
                   && awaitingApproval.resource_review === undefined
                   && !individualWorkflowReview
                   && awaitingApproval.ingredient_slug !== undefined
@@ -9956,6 +10345,7 @@ const handleExecuteInner = async (
                     item: {
                       summary: awaitingApproval.tool_slug ?? awaitingApproval.ingredient_slug,
                       ...(awaitingApproval.args_preview !== undefined ? { args_preview: awaitingApproval.args_preview } : {}),
+                      ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
                     },
                     // As this hold's own raise records it (below, and on its publish): on the
                     // receipt, then on the run's anchor as it stands.
@@ -9983,6 +10373,7 @@ const handleExecuteInner = async (
                   // D-335 slice F — a browser write that offers a pass asks on its own, so
                   // its ask can offer the pass (a batch ask offers no site answers).
                   && browserPassOffer === undefined
+                  && typedFrom === undefined
                   // D-341 slice B2 — so does a hold that offers its trigger's standing
                   // pre-approval: a batch ask offers no "Always allow for this …", so a kernel
                   // write a trigger's run held (which batches) would never be offered it.
@@ -9995,6 +10386,8 @@ const handleExecuteInner = async (
                   // does not offer either: a run the owner started by hand held its send in a batch of one, and the
                   // learned rule never showed (found live, slice 5).
                   && chainRuleOffer === undefined
+                  // D-428 §5.3 — and one that says who sent its email is not confirmed, which a batch ask does not.
+                  && !senderInDoubt
                   // Slice J — a sequence asks on its own too: its ask lists each step as the
                   // page shows it, hiding what goes into a password field, and a batch ask
                   // would list its raw steps instead.
@@ -10049,6 +10442,7 @@ const handleExecuteInner = async (
                     ...(awaitingApproval.args_preview !== undefined
                       ? { args_preview: awaitingApproval.args_preview }
                       : {}),
+                    ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
                     checkpoint,
                     ask_context: {
                       ...(awaitingApproval.tool_slug !== undefined
@@ -10196,6 +10590,8 @@ const handleExecuteInner = async (
             ...(awaitingPeer.foreach_progress !== undefined
               ? { foreach_progress: awaitingPeer.foreach_progress }
               : {}),
+            ...(awaitingPeer.list_reads ? { list_reads: awaitingPeer.list_reads } : {}),
+            ...keptStartingEmail(),
             ...(awaitingPeer.pii_ledgers !== undefined
               ? { pii_ledgers: awaitingPeer.pii_ledgers }
               : {}),
@@ -10231,7 +10627,8 @@ const handleExecuteInner = async (
               ...(replacesEarlier !== undefined ? { replaces_at: replacesEarlier.at } : {}),
             });
             heldPersonAskId = personAsk.ask_id;
-            heldPersonWait = { name: personAsk.name, until: personAsk.expires_at };
+            const until = personAskWaitsUntil(personAsk);
+            heldPersonWait = { name: personAsk.name, ...(until !== undefined ? { until } : {}) };
           }
 
           // ── DELIVERY, DEFERRED ────────────────────────────────────────
@@ -10346,7 +10743,7 @@ const handleExecuteInner = async (
                 || recovered.kind === 'deferred') return recovered.outcome;
               return {
                 kind: 'in_doubt',
-                status_message: 'The approved question is durably queued for peer delivery.',
+                status_message: 'The question waits to be sent to the other server.',
                 result: {
                   exchange_ref: persisted.exchange_ref,
                   status: 'in_doubt',
@@ -10369,7 +10766,7 @@ const handleExecuteInner = async (
               error_id: `peer-delivery-${at.toString(36)}-${run_id}`,
               code: 'INGREDIENT_ADAPTER_ALL_FAILED',
               message:
-                'The approved question was not sent because durable peer delivery is unavailable.',
+                'The question was not sent: Recued could not keep it, so an answer would have been lost.',
               severity: 'fatal',
               source: {
                 recipe_id: recipe.recipe_id,
@@ -10816,7 +11213,7 @@ const handleExecuteInner = async (
                 pendingForeachSegmentSettlement.action_ref,
                 {
                   status: 'in_doubt',
-                  status_message: 'The previous approved foreach segment completed, but its exact outcome could not be recorded. Inspect Logs before retrying.',
+                  status_message: 'The items before this one are finished, but Recued could not record how they ended. Check Logs before you try again.',
                   result: {
                     reason: 'foreach_segment_settlement_failed',
                     error: error instanceof Error ? error.message : String(error),
@@ -10853,7 +11250,7 @@ const handleExecuteInner = async (
             const handoffRef = result.awaiting_peer?.exchange_ref;
             const delivery = await deliverPeerAskAfterAnchor?.() ?? {
               kind: 'in_doubt' as const,
-              status_message: 'The approved question is held, but no peer-delivery attempt was available.',
+              status_message: 'The question is kept, but it could not be sent yet.',
               result: {
                 exchange_ref: result.awaiting_peer?.exchange_ref ?? '',
                 status: 'in_doubt',
@@ -11135,7 +11532,7 @@ const handleExecuteInner = async (
         internal.gated_action_ref,
         (actions, ref) => actions.finish(ref, {
           status: 'in_doubt',
-          status_message: 'The peer exchange could not be durably handed off. Inspect Logs before retrying.',
+          status_message: 'Recued cannot tell whether the question reached the other server. Check Logs before you try again.',
           result: {
             status: 'in_doubt',
             ...(pauseFailureError !== undefined ? { error: pauseFailureError } : {}),
@@ -11229,6 +11626,7 @@ const handleExecuteInner = async (
           reason: exitReason,
           // D-410 ruling 23, step 23b — the workflow it is a knot of, which the knot it starts joins.
           workflow: workflowOfRun(deps.workflows, run_id),
+          ...keptStartingEmail(),
         });
       }
     }
@@ -11277,6 +11675,7 @@ const handleExecuteInner = async (
         const saga = detectTornSaga({
           run_id,
           recipe_id: recipe.recipe_id,
+          recipe_title: recipe.metadata?.name?.trim() || undefined,
           commits,
           getManifest: (slug) =>
             deps.executorConfig.manifests.get(slug) ?? undefined,
@@ -11327,9 +11726,14 @@ const handleExecuteInner = async (
     // D-410 slice 1c — the items a `foreach` refused at their record reach no error, and the run still succeeds: each
     // is a need too, with its record (§8, §17.1).
     const refusedItems = deriveRunYield(result.steps).refusals ?? [];
-    const runNeeds = (connectionChoiceOwner || ownerAutomation) && (result.errors.length > 0 || refusedItems.length > 0)
+    // 2026-12-24 — and so do the items a loop could not run: a program switched off for the owner failed every one of
+    // them, and the run said it completed.
+    const itemErrors = failedItemErrors(result.steps);
+    const runNeeds = (connectionChoiceOwner || ownerAutomation)
+      && (result.errors.length > 0 || refusedItems.length > 0 || itemErrors.length > 0)
       ? runNeedsOf({
         errors: result.errors,
+        ...(itemErrors.length > 0 ? { itemErrors } : {}),
         ...(refusedItems.length > 0 ? { refusals: refusedItems } : {}),
         recipe,
         slots: runSlots,
@@ -11338,6 +11742,12 @@ const handleExecuteInner = async (
         packOfCatalog: (catalog) => installedPackOf(runPackOps, catalog),
         signInOf: slotSignIn,
         packNameOf,
+        ...(deps.recordsStore !== undefined
+          ? { switchedOffToo: (ingredient_id: string, operation_id: string) => ownerSwitchesOffInRun(
+              { records: deps.recordsStore!, manifest: (slug) => deps.executorConfig.manifests.get(slug),
+                ...(deps.contractScan !== undefined ? { scan: deps.contractScan } : {}) },
+              recipe, new Set(leftOutBy(recipe, request.config ?? {})), ingredient_id, operation_id) }
+          : {}),
         // D-402 slice H3c — "Use this browser instead", on the dish whose settings the run used.
         browsers: {
           ...(() => {
@@ -11351,6 +11761,17 @@ const handleExecuteInner = async (
       })
       : [];
 
+    if (result.success && pauseFailureError === undefined && result.measures !== undefined) internal.on_measures?.(result.measures);
+    let signInMail: SignInMailFound | undefined;
+    if (broughtByMail !== undefined) {
+      try {
+        const ingredientOf = new Map(recipe.steps.map((step) => [step.id, (step as { ingredient?: string }).ingredient]));
+        for (const [id, value] of Object.entries(stores.step as Record<string, unknown>)) {
+          broughtByMail.push(...broughtByStep(ingredientOf.get(id), value));
+        }
+        signInMail = signInMailPassedOn(broughtByMail, result.output);
+      } catch { /* A line beside an answer never fails the run that gave it. */ }
+    }
     const response = stampExecuteResponseStandingDish(stampExecuteResponseAuditRun({
       recipe_id: result.recipe_id,
       recipe_hash: result.recipe_hash,
@@ -11378,6 +11799,7 @@ const handleExecuteInner = async (
         duration_ms: s.duration_ms,
         error: s.error,
         ...(s.foreach === undefined ? {} : { foreach: s.foreach }),
+        ...((connectionChoiceOwner || ownerAutomation) && s.failed_channels?.length ? { failed_channels: s.failed_channels } : {}),
         ...(s.stopped === true ? { stopped: true as const } : {}),
       })),
       errors: pauseFailureError ? [pauseFailureError] : result.errors,
@@ -11415,6 +11837,8 @@ const handleExecuteInner = async (
       ...(requestPassWrites > 0 ? { request_pass_writes: requestPassWrites } : {}),
       // D-402 slice F5 (§7.10) — every write that ran without asking, by what let it through.
       ...((): { let_through?: import('@recued/contracts').RunLetThrough } => { const record = letThrough.result(); return record !== undefined ? { let_through: record } : {}; })(),
+      // D-423 P3a — a code or a link that an email brought into this run is in this answer.
+      ...(signInMail !== undefined ? { sign_in_mail: { kind: signInMail.kind, asks_with: toldOfSignInMail?.asksWith?.(signInMail.from) } } : {}),
       // D-232 § 30 — the PEER's verdict, named here for the reason the line
       // above documents: this is the enumerating copier, and a field it does not
       // list reaches no client. The asker's own tool result is the one place a
@@ -11538,7 +11962,7 @@ const handleExecuteInner = async (
       if (!resumablePause && !keptForNextStart) endRunPreapprovals(deps.triggerPreapprovals, run_id);
       // The alias store this run ran on, once the engine is done with it (its
       // ledgers, if the run is kept, were serialized at the stop).
-      restartLedger?.dispose();
+      runLedgers.dispose();
     };
     if (drainingExecution !== undefined) {
       // The caller-facing killed result intentionally stopped awaiting an
@@ -11614,6 +12038,8 @@ const handlePolicyGateDenial = async (args: {
   recipe: RecipeDefinition;
   request: ExecuteRequest;
   denials: ReadonlyArray<PolicyGateDenial>;
+  /** The switches of the owner's data the contract leaves off, when they are why (`recipeDataSwitches`). */
+  data_switches?: readonly string[];
   lifecycle_run_id: string;
   /** D-145 engine-wiring slice 3b.3 — the run id minted up front by
    *  `handleExecute`, always defined. Keys the denial audit row. (A
@@ -11642,7 +12068,11 @@ const handlePolicyGateDenial = async (args: {
     recipe_insight_id,
     commitFields,
   } = args;
-  const summary = renderPolicyGateDenialSummary(denials);
+  // Data the contract leaves off: the owner's own call reads which switch to turn on; any other contract's, only that
+  // the recipe is not available to it (the owner, 2026-11-08). `details.needs` names the switches for Logs.
+  const summary = args.data_switches === undefined ? renderPolicyGateDenialSummary(denials)
+    : neededSwitchRefusalSentence(`"${recipe.metadata?.name ?? recipe.recipe_id}"`, args.data_switches[0]!,
+      isOwnersOwnCall(request.execution_source));
   const recipe_hash = hashRecipe(recipe);
   const first = denials[0];
   const policyDenyError = {
@@ -11655,7 +12085,7 @@ const handlePolicyGateDenial = async (args: {
       step_id: first ? first.step_id : null,
       ingredient_slug: first ? first.ingredient : null,
     },
-    details: { denials },
+    details: { denials, ...(args.data_switches !== undefined ? { needs: args.data_switches } : {}) },
     timestamp: new Date().toISOString(),
     retryable: false,
   };
@@ -11684,6 +12114,7 @@ const handlePolicyGateDenial = async (args: {
       // D-410 ruling 23, step 23a — the contract's policy, before any held action: no decision of the owner's.
       reason: 'failed',
       workflow: workflowOfRun(deps.workflows, run_id),
+      ...startingEmailOf({ starting_email: emailOfEvent(deps, request, args.internal ?? {}) }),
     });
   }
   // D-410 ruling 23, step 23c — refused before it ran, its knot ended all the same.

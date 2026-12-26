@@ -32,6 +32,7 @@ import type { ActivityEntry, AuditLogStore } from '@recued/storage';
 
 import {
   handleReceptionIntakeRecipePairBind,
+  handleReceptionIntakeRecipePairGet,
   handleReceptionIntakeRecipePairClear,
   type ReceptionBroadcastEvent,
   type ReceptionRpcDeps,
@@ -192,6 +193,7 @@ const harness = () => {
       },
     } as unknown as ContractDefinitionStore,
     grantEntryStore: {
+      get: (id: string, key: string) => grants.some(row => row.contract_id === id && row.key === key),
       set: (contract_id: string, key: string) => { grants.push({ contract_id, key }); },
     } as unknown as ContractGrantEntryStore,
     now,
@@ -241,6 +243,7 @@ const harness = () => {
 const bind = (h: ReturnType<typeof harness>, opts: {
   confirm?: boolean;
   standing?: boolean;
+  review?: string;
   expected_updated_at?: number | null;
 } = {}) =>
   handleReceptionIntakeRecipePairBind(
@@ -249,11 +252,69 @@ const bind = (h: ReturnType<typeof harness>, opts: {
       endpoint_id: ENDPOINT_ID,
       recipe_id: RECIPE_ID,
       expected_updated_at: opts.expected_updated_at ?? null,
+      ...(opts.review ? { expected_review: opts.review } : {}),
       ...(opts.confirm === undefined ? {} : { confirm_capability: opts.confirm }),
       ...(opts.standing === undefined ? {} : { standing_closure: opts.standing }),
     },
     CALLER,
   );
+
+describe('owner recipe review', () => {
+  const read = (h: ReturnType<typeof harness>) => handleReceptionIntakeRecipePairGet(
+    h.deps, { endpoint_id: ENDPOINT_ID, include_review: true }, CALLER,
+  );
+
+  it('recovers the pending scope without a write and separates permission from link availability', async () => {
+    const h = harness();
+    const { pair, door } = await bind(h);
+    const before = [h.rows.length, h.broadcasts.length];
+    const pending = (await read(h)).review?.permissions;
+    expect(pending).toMatchObject(door);
+    if (pending?.status !== 'needs_consent') throw Error('missing review');
+    expect((await read(h)).review?.permissions).toEqual(pending);
+    expect([h.rows.length, h.broadcasts.length]).toEqual(before);
+    expect(h.definitions.size).toBe(0);
+    expect(h.grants).toHaveLength(0);
+    await bind(h, { confirm: true, standing: true, review: pending.review_id, expected_updated_at: pair.updated_at });
+    expect((await read(h)).review).toMatchObject({
+      availability: 'disabled', kind: 'intake_form',
+      permissions: { status: 'approved', standing_closure: true, connection_names: ['crm-primary'] },
+    });
+    h.deps.getStore().enable(ENDPOINT_ID, NOW);
+    h.grants.length = 0;
+    expect((await read(h)).review).toMatchObject({ availability: 'enabled', permissions: { status: 'restricted' } });
+  });
+
+  it('reports expiry and revocation even before a recipe is selected', async () => {
+    const h = harness();
+    const endpoints = h.deps.getStore();
+    endpoints.enable(ENDPOINT_ID, NOW);
+    endpoints.extend({ endpoint_id: ENDPOINT_ID, new_expires_at: NOW, now: NOW - 1 });
+    expect((await read(h)).review?.availability).toBe('expired');
+    endpoints.revoke({ endpoint_id: ENDPOINT_ID, reason: null, now: NOW });
+    expect((await read(h)).review?.availability).toBe('revoked');
+    expect(h.pairs.findByEndpoint(ENDPOINT_ID)).toBeNull();
+  });
+
+  it('rejects a changed connection at the same pair clock before any grant or audit', async () => {
+    const h = harness();
+    const { pair } = await bind(h);
+    const pending = (await read(h)).review?.permissions;
+    if (pending?.status !== 'needs_consent') throw Error('missing review');
+    const before = [h.rows.length, h.broadcasts.length];
+    const original = h.deps.getDoorBindDeps!();
+    const deps = { ...h.deps, getDoorBindDeps: () => ({ ...original, resolveConfig: () => ({ crm: 'crm-other' }) }) };
+    await expect(bind({ ...h, deps }, {
+      confirm: true, standing: true, review: pending.review_id, expected_updated_at: pair.updated_at,
+    })).rejects.toMatchObject({ code: 'intake_recipe_pair_conflict' });
+    expect(h.definitions.size).toBe(0);
+    expect(h.grants).toHaveLength(0);
+    expect([h.rows.length, h.broadcasts.length]).toEqual(before);
+    expect((await read({ ...h, deps })).review?.permissions).toMatchObject({
+      status: 'needs_consent', added: expect.arrayContaining(['connection:crm-other']),
+    });
+  });
+});
 
 describe('D-207 follow-on — the standing-closure opt-in at the bind rpc', () => {
   it('⛔⛔ REFUSES a standing approval the owner has not been shown', async () => {

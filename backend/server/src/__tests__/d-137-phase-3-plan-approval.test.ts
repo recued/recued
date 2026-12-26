@@ -446,6 +446,8 @@ describe('D-137 P3 § A.11 — orchestrator dispatchTool plan-approval gate', ()
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.reason).toBe('plan_cancelled');
+      expect(result.detail).toBe(`plan_id=${plan_id}. The owner said no to it, so it did not run. Until the owner says otherwise, `
+        + 'don\'t do the same thing another way. Go on with the rest, and say what is not done.');
     }
     expect(h.dispatchFn).not.toHaveBeenCalled();
   });

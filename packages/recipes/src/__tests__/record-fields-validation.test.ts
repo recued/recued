@@ -393,12 +393,26 @@ describe('⛔ a record_ref scope is validated where the author can see it', () =
       output: { render: [] },
     } as never).issues.filter(i => i.severity === 'error').map(i => i.code);
 
+  it.each(['epoch_ms', 'epoch_s'])('limits the %s picker to numeric and text settings', unit => {
+    const dated = (type: string, format = unit) => hint({ label: 'When', type, format });
+    for (const type of ['number', 'string']) expect(dated(type)).not.toContain('variable_hint_invalid');
+    expect(dated('boolean')).toContain('variable_hint_invalid');
+    expect(dated('number', 'unknown')).toContain('variable_hint_invalid');
+  });
+
   it('accepts a scoped record_ref', () => {
     // ⚠ Scoped to the HINT code — the stub recipe is deliberately minimal and
     // carries unrelated metadata issues, which are not this test's subject.
     expect(hint({ label: 'Person', type: 'record_ref', entity: 'tag',
                   entity_filter: { root_ref: 'tag/org' } }))
       .not.toContain('variable_hint_invalid');
+  });
+
+  it('accepts another pack’s records named as the steps name them, and refuses a name that is neither', () => {
+    expect(hint({ label: 'Engagement', type: 'record_ref', entity: 'recued-core.billable-hours.engagement' })).not.toContain('variable_hint_invalid');
+    for (const entity of ['billable-hours.engagement', 'recued-core.billable-hours.engagement.get']) {
+      expect(hint({ label: 'Engagement', type: 'record_ref', entity }), entity).toContain('variable_hint_invalid');
+    }
   });
 
   it('⛔ refuses a scope on anything that is not a record_ref', () => {

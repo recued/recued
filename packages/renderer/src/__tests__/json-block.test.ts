@@ -83,14 +83,14 @@ describe('renderJsonBlock — never throws', () => {
   });
 
   it('renders null / undefined as an empty placeholder', () => {
-    expect(renderJsonBlock(null)).toContain('No json data');
-    expect(renderJsonBlock(undefined)).toContain('No json data');
+    expect(renderJsonBlock(null)).toContain('Nothing here yet.');
+    expect(renderJsonBlock(undefined)).toContain('Nothing here yet.');
   });
 
   it('renders an unserialisable-but-not-throwing payload as empty, not an error', () => {
     // `JSON.stringify` returns undefined (rather than throwing) for a bare
     // function — nothing to show, but nothing went wrong either.
-    expect(renderJsonBlock(() => 'x')).toContain('No json data');
+    expect(renderJsonBlock(() => 'x')).toContain('Nothing here yet.');
   });
 });
 

@@ -3,7 +3,7 @@
  *  Covers the contract surface P2 ships:
  *  - `CONNECTION_VENDOR_ENTITIES` includes `hubspot.deal` with the
  *    canonical meta_fields shape (spec § A.2 + the next-activity key-date).
- *  - `HUBSPOT_DEAL_PROPERTIES` is the 17-property request projection
+ *  - `HUBSPOT_DEAL_PROPERTIES` is the request projection with the deal currency
  *    (spec § Constants + the D5 deal-fold activity / free-text extras).
  *  - Lookup helpers resolve the new entry by scope + (vendor, entity).
  *  - `listRegisteredVendors` surfaces `hubspot`.
@@ -38,6 +38,7 @@ describe('D-129 P2 — hubspot.deal entity registration', () => {
       'name',
       'stage',
       'amount',
+      'currency',
       'owner',
       'pipeline',
       'key_dates.close_date',
@@ -59,6 +60,7 @@ describe('D-129 P2 — hubspot.deal entity registration', () => {
     expect(byKey.get('name')).toBe('string');
     expect(byKey.get('stage')).toBe('string');
     expect(byKey.get('amount')).toBe('number');
+    expect(byKey.get('currency')).toBe('string');
     expect(byKey.get('owner')).toBe('string');
     expect(byKey.get('pipeline')).toBe('string');
     expect(byKey.get('key_dates.close_date')).toBe('date_ms');
@@ -88,11 +90,12 @@ describe('D-129 P2 — hubspot.deal entity registration', () => {
 });
 
 describe('D-129 P2 — HUBSPOT_DEAL_PROPERTIES', () => {
-  it('lists the 17 canonical request properties (spec § Constants + the D5 deal-fold extras)', () => {
+  it('lists the canonical request properties (spec § Constants + the D5 deal-fold extras)', () => {
     expect(HUBSPOT_DEAL_PROPERTIES).toEqual([
       'dealname',
       'dealstage',
       'amount',
+      'deal_currency_code',
       'closedate',
       'createdate',
       'hs_lastmodifieddate',

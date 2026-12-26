@@ -1,3 +1,4 @@
+import { rowSubtitle } from './browser-outline-details.js';
 import type { BrowserInteractionContext } from '@recued/contracts';
 import type { OutlineElement, OutlineNode } from './page-outline.js';
 import type { browserControlScope } from './browser-control-scope.js';
@@ -94,7 +95,7 @@ export const browserRecordContexts = (scope: Scope) => {
         && (['td', 'th'].includes(child.tag) || ['cell', 'gridcell', 'rowheader'].includes(String(child.attrs.role))));
       const first = cells.find(cell => words(cell));
       if (first) {
-        const text = words(first);
+        const text = rowSubtitle(node)?.label ?? words(first);
         if (/^\d{1,6}[.)]?$/.test(text)) {
           ordinal = text; labelTarget = firstLink(node); label = labelTarget ? words(labelTarget) : '';
         }

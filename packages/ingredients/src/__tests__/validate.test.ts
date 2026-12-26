@@ -549,6 +549,11 @@ describe('recipe namespace leak', () => {
     expect(codesOf(validateIngredient(m))).toContain('recipe_namespace_ref');
   });
 
+  it.each(['{{ step.deal.id }}', '{{step}}', '{{config}}', '{{ config.api-base }}'])('%s in input is one too', (ref) => {
+    const m = { ...httpSample, input: { ...httpSample.input, 'query.id': ref } };
+    expect(codesOf(validateIngredient(m))).toContain('recipe_namespace_ref');
+  });
+
   it('{{context.X}} in input → recipe_namespace_ref', () => {
     const m = {
       ...httpSample,
@@ -591,6 +596,11 @@ describe('vault scoping', () => {
         'header.authorization': 'Bearer {{vault.other-author.token}}',
       },
     };
+    expect(codesOf(validateIngredient(m))).toContain('vault_scope_cross_publisher');
+  });
+
+  it.each(['{{ vault.other-author.token }}', '{{vault}}', '{{ vault }}', '{{vault.}}', '{{\tvault.other-author.token}}'])('%j names another publisher\'s too', (ref) => {
+    const m = { ...httpSample, input: { ...httpSample.input, 'header.authorization': `Bearer ${ref}` } };
     expect(codesOf(validateIngredient(m))).toContain('vault_scope_cross_publisher');
   });
 

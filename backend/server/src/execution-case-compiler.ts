@@ -47,8 +47,10 @@ import type {
   StoredExecutionReport,
   ExecutionReportStore,
 } from './storage/execution-report-store.js';
+import { chatToolCallFromMetadata } from './storage/chat-tool-call-store.js';
 import type {
   ExecutionSpanAnchorStore,
+  SpanAnchor,
 } from './storage/execution-span-anchor-store.js';
 import type {
   ExecutionSpanDissectionStore,
@@ -78,6 +80,13 @@ export interface ParsedChatToolActivity {
   /** D-219 — the tool-loop round that emitted this call. Absent on rows written
    *  before the field shipped and on any dispatch outside the chat tool loop. */
   round_index?: number;
+  /** 2026-12-25 — the chat's own record of the call (`ChatToolCallRecord`), which says how it
+   *  ended. Absent on rows written before. */
+  call_id?: string;
+  /** From that record: it has not ended, most often because it waits for the owner's yes. */
+  waiting?: true;
+  /** From that record: it came back with an error, and it only looked something up. */
+  failed_look?: true;
   recipe_id?: string;
   recipe_hash?: string;
   recipe_status?: string;
@@ -185,6 +194,7 @@ const parseToolActivity = (
     timestamp: activity.timestamp,
     status: detail.status === 'error' ? 'error' : 'ok',
     ...(typeof detail.reason === 'string' ? { reason: detail.reason } : {}),
+    ...(typeof detail.call_id === 'string' ? { call_id: detail.call_id } : {}),
     // D-219 — which tool-loop round emitted the call. Absent on every row
     // written before this shipped, and on every non-tool-loop dispatch, so it
     // is read as UNKNOWN rather than defaulted: `round 0` would assert that a
@@ -427,7 +437,7 @@ const bareRecipeId = (toolName: string): string | null => {
  *
  * ⛔ `RECIPE_APPROVAL_TIMEOUT` is deliberately NOT here — an expiry is
  * `abandoned`, a third outcome that is neither a refusal nor a breakage. */
-const OWNER_REFUSAL_ERROR_CODES: ReadonlySet<string> = new Set([
+export const OWNER_REFUSAL_ERROR_CODES: ReadonlySet<string> = new Set([
   'RECIPE_POLICY_DENIED',
   'RECIPE_APPROVAL_DENIED',
 ]);
@@ -435,7 +445,7 @@ const OWNER_REFUSAL_ERROR_CODES: ReadonlySet<string> = new Set([
 const pairRecipeRuns = (
   activities: readonly ParsedChatToolActivity[],
   recipeRuns: readonly ParsedRecipeAuditEntry[],
-  registry: InternalToolRegistry,
+  registry: CaseToolLookup,
 ): {
   activities: ParsedChatToolActivity[];
   paired_run_ids: Set<string>;
@@ -488,6 +498,66 @@ const pairRecipeRuns = (
     };
   });
   return { activities: enriched, paired_run_ids };
+};
+
+/** 2026-12-25 — how each call ended, from the chat's own record of it.
+ *
+ *  An activity is written the moment the call returns, so one held for the owner's yes says `ok`
+ *  there, whatever the answer was. A recipe's held run tells its end on its audit row
+ *  ({@link pairRecipeRuns}); a pack's action has none, so its wait, the owner's no and a failure
+ *  after their yes all read as success, and the owner was asked whether a job they had refused was
+ *  right. Only the record says, too, that a call which failed had only looked something up. */
+const withCallEndings = (
+  db: Database.Database,
+  activities: ParsedChatToolActivity[],
+): ParsedChatToolActivity[] => {
+  const ids = activities.flatMap((activity) => activity.call_id ?? []);
+  if (ids.length === 0 || !tableExists(db, 'chat_messages')) return activities;
+  const rows = db.prepare(`
+    SELECT message_id, metadata_blob FROM chat_messages
+     WHERE role = 'tool' AND message_id IN (${ids.map(() => '?').join(', ')})
+  `).all(...ids) as Array<{ message_id: string; metadata_blob: string | null }>;
+  const calls = new Map(rows.map((row) =>
+    [row.message_id, chatToolCallFromMetadata(row.metadata_blob)]));
+  return activities.map((activity) => {
+    const call = activity.call_id === undefined ? undefined : calls.get(activity.call_id);
+    if (call === undefined || call.state === 'succeeded') return activity;
+    if (call.state === 'held' || call.state === 'running') return { ...activity, waiting: true };
+    // The codes a recipe's held run ends with, so both read alike from here on.
+    const codes = new Set(activity.recipe_error_codes);
+    if (call.expired) return { ...activity, recipe_error_codes: [...codes.add('RECIPE_APPROVAL_TIMEOUT')] };
+    if (call.denied) return { ...activity, status: 'error', recipe_error_codes: [...codes.add('RECIPE_POLICY_DENIED')] };
+    // One the owner's rules refused is their word on it, not a look that missed.
+    const missed = call.only_read === true && !isExecutionCaseGatewayDenialReason(activity.reason);
+    return { ...activity, status: 'error', ...(missed ? { failed_look: true } : {}) };
+  });
+};
+
+/** What a job did, in order. A look that came back with an error is no step of it when a later call
+ *  worked: it changed nothing, and the way that worked is the one without it. A job that ended on
+ *  its failed look found nothing, and keeps it. */
+const withoutFailedLooks = (
+  activities: readonly ParsedChatToolActivity[],
+): ParsedChatToolActivity[] => activities.filter((activity, at) =>
+  !(activity.failed_look && activities.slice(at + 1).some((later) => later.status === 'ok')));
+
+/** The rounds of a job that ran over several turns, in one count: each turn counts its own from 0. */
+const withOneRoundCount = (
+  activities: readonly ParsedChatToolActivity[],
+): ParsedChatToolActivity[] => {
+  let turn = activities[0]?.turn_id;
+  let before = 0;
+  let next = 0;
+  return activities.map((activity) => {
+    if (activity.turn_id !== turn) {
+      turn = activity.turn_id;
+      before = next;
+    }
+    if (activity.round_index === undefined) return activity;
+    const round_index = before + activity.round_index;
+    next = Math.max(next, round_index + 1);
+    return { ...activity, round_index };
+  });
 };
 
 const listAllPlans = (
@@ -579,9 +649,23 @@ export interface ExecutionCaseCompilerDeps {
   caseStore: ExecutionCaseStore;
   feedbackStore: ExecutionCaseFeedbackStore;
   verificationStore: ExecutionCaseVerificationStore;
-  registry: InternalToolRegistry;
+  registry: CaseToolLookup;
   max_cases_per_scope?: number;
 }
+
+/** What the learner asks of the chat's tools: what one is, by the name a finished job called it. */
+export type CaseToolLookup = Pick<InternalToolRegistry, 'getByName'>;
+
+/** Which tools are gone, each looked up once for a whole pass over the corpus: a pack's action costs a read of the
+ *  installed packs. */
+const goneTools = (registry: CaseToolLookup): ((tool: string) => boolean) => {
+  const known = new Map<string, boolean>();
+  return (tool) => {
+    let gone = known.get(tool);
+    if (gone === undefined) known.set(tool, gone = registry.getByName(tool) === null);
+    return gone;
+  };
+};
 
 export interface ExecutionCaseCompiler {
   /** Resolve an approval-resume turn back to its initiating root from the
@@ -746,7 +830,7 @@ export const flowActivitiesFailed = (
 
 const flowStep = (
   toolName: string,
-  registry: InternalToolRegistry,
+  registry: CaseToolLookup,
   input: Partial<FlowStepInput> = {},
 ): FlowStepInput => {
   const entry = registry.getByName(toolName);
@@ -883,11 +967,11 @@ export const createExecutionCaseCompiler = (
     }
     const rawActivities = listToolActivities(deps.db, anchorSet);
     const recipe_runs = listRecipeAuditEntries(deps.db, anchorSet);
-    const { activities } = pairRecipeRuns(
+    const activities = withCallEndings(deps.db, pairRecipeRuns(
       rawActivities,
       recipe_runs,
       deps.registry,
-    );
+    ).activities);
     const plans = allPlans.filter((plan) => includedPlanIds.has(plan.plan_id));
     const feedback = deps.feedbackStore.listForRoot(root_request_id);
     const verifications =
@@ -923,7 +1007,8 @@ export const createExecutionCaseCompiler = (
           || activity.turn_id === plan.turn_id
         )
         && isTerminalRecipeStatus(activity.recipe_status));
-    const pending = plans.some((plan) =>
+    // A job whose change still waits is not over. The turn that carries its answer on closes it.
+    const pending = activities.some((activity) => activity.waiting) || plans.some((plan) =>
       plan.status === 'proposed'
       || (
         (
@@ -981,9 +1066,10 @@ export const createExecutionCaseCompiler = (
       deps.caseStore.listAll(),
     ]);
     const rebuilt = rebuildExecutionCases(observations);
+    const gone = goneTools(deps.registry);
     for (const row of rebuilt.cases) {
       for (const flow of row.flows) {
-        if (flow.tools.some((tool) => deps.registry.getByName(tool) === null)) {
+        if (flow.tools.some(gone)) {
           flow.stale = true;
         }
       }
@@ -1153,10 +1239,10 @@ export const createExecutionCaseCompiler = (
         && sources.every((reportId) => currentReportIds.has(reportId));
     });
     const merged = [...untouched, ...rebuilt.cases];
+    const gone = goneTools(deps.registry);
     for (const row of merged) {
       for (const flow of row.flows) {
-        flow.stale =
-          flow.tools.some((tool) => deps.registry.getByName(tool) === null);
+        flow.stale = flow.tools.some(gone);
       }
     }
     const retained = retainExecutionCases(merged, deps.max_cases_per_scope);
@@ -1275,18 +1361,36 @@ export const createExecutionCaseCompiler = (
     // different flow makes the earlier one an observed weak negative; the last
     // flow may be positive only when its per-turn dissection still hashes to the
     // initiating intent core.
+    //
+    // 2026-12-25 — a turn Recued carried on with the answer to a held call (D-337) is no such
+    // different flow: it is the rest of the job, and counts with the turn it continues. An owner
+    // who approved after the chat's minute had cut the job in two, each half too short to be
+    // asked about.
+    const anchors = new Map(
+      deps.anchorStore.listAnchors(report.root_request_id)
+        .map((anchor) => [`${anchor.session_id}\0${anchor.turn_id}`, anchor]),
+    );
+    const jobOf = (activity: ParsedChatToolActivity): string => {
+      let key = `${activity.session_id}\0${activity.turn_id}`;
+      for (let hops = anchors.size; hops > 0; hops -= 1) {
+        const anchor: SpanAnchor | undefined = anchors.get(key);
+        if (anchor?.carried_on === undefined || anchor.origin_turn_id === undefined) break;
+        key = `${anchor.session_id}\0${anchor.origin_turn_id}`;
+      }
+      return key;
+    };
     const activityGroups = new Map<string, ParsedChatToolActivity[]>();
     for (const activity of span.activities) {
-      const key = `${activity.session_id}\0${activity.turn_id}`;
+      const key = jobOf(activity);
       const list = activityGroups.get(key);
       if (list) list.push(activity);
       else activityGroups.set(key, [activity]);
     }
     const grouped = [...activityGroups.values()]
       .map((activities) => ({
-        activities: [...activities].sort((left, right) =>
+        activities: withoutFailedLooks(withOneRoundCount([...activities].sort((left, right) =>
           left.timestamp - right.timestamp
-          || left.activity_id.localeCompare(right.activity_id)),
+          || left.activity_id.localeCompare(right.activity_id)))),
       }))
       .sort((left, right) =>
         left.activities[0]!.timestamp - right.activities[0]!.timestamp
@@ -1295,10 +1399,11 @@ export const createExecutionCaseCompiler = (
         ));
     const rootShapeHash = requestShapeHash(requestShape);
     const groupFlows = grouped.map((group) => {
+      const turns = new Set(group.activities.map((activity) => activity.turn_id));
       const groupPlans = span.plans.filter((plan) =>
-        plan.execution_turn_id === group.activities[0]!.turn_id
+        (plan.execution_turn_id !== null && turns.has(plan.execution_turn_id))
         || (
-          plan.turn_id === group.activities[0]!.turn_id
+          turns.has(plan.turn_id)
           && group.activities.some((activity) =>
             activity.tool_name === plan.tool)
         ));
@@ -2065,7 +2170,7 @@ export const createExecutionCaseCompiler = (
 export const policyFingerprintForSpan = (input: {
   governing_contract_id: string;
   tools: readonly string[];
-  registry: InternalToolRegistry;
+  registry: CaseToolLookup;
   /** False means the span required no authorization decision at all. */
   authorization_applied?: boolean;
   /** Dispatch-time snapshots from recipe/run audit rows, when present. */

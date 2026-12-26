@@ -815,7 +815,14 @@ export const observeRecipeOutlineLayout = ({
       focused.scrollIntoView({ block: 'nearest' });
     }
   };
-  const observer = new ResizeObserver(update);
+  // Moving shortcuts between the outline and header can resize both observed elements.
+  let frame: number | undefined;
+  const observer = new ResizeObserver(() => {
+    frame ??= view.requestAnimationFrame(() => {
+      frame = undefined;
+      update();
+    });
+  });
   for (const element of [topbar, scrollport, summary, controls]) observer.observe(element);
   desktop.addEventListener('change', update);
   disclosure.addEventListener('toggle', update);
@@ -826,6 +833,7 @@ export const observeRecipeOutlineLayout = ({
       observer.disconnect();
       desktop.removeEventListener('change', update);
       disclosure.removeEventListener('toggle', update);
+      if (frame !== undefined) view.cancelAnimationFrame(frame);
     },
   };
 };
@@ -850,7 +858,10 @@ export const observeRecipeStepsToolbar = (
   let shortcutFrame: number | undefined;
   const scheduleShortcuts = (): void => {
     if (!inlineAdd || shortcutFrame !== undefined) return;
-    if (addShortcut.hidden && (!desktop.matches || tallViewport.matches)) return;
+    if (!desktop.matches) {
+      addShortcut.hidden = false;
+      return;
+    }
     shortcutFrame = view.requestAnimationFrame(() => {
       shortcutFrame = undefined;
       const shortcutFocused = doc.activeElement === addShortcut;
@@ -858,12 +869,8 @@ export const observeRecipeStepsToolbar = (
       const bounds = inlineAdd.getBoundingClientRect();
       const inlineVisible = bounds.top >= Math.max(workspace.top, topbar.getBoundingClientRect().bottom)
         && bounds.bottom <= Math.min(workspace.bottom, view.innerHeight);
-      // Keep a focused launcher available until the editor leaves desktop layout.
-      addShortcut.hidden = !desktop.matches || (!shortcutFocused && (tallViewport.matches || inlineVisible));
-      if (addShortcut.hidden && shortcutFocused) {
-        inlineAdd.focus({ preventScroll: true });
-        scrollBelowRecipeEditorTopbar(topbar, inlineAdd, 'nearest');
-      }
+      // The height cutoff controls pinning. Even a tall desktop can have setup above the toolbar.
+      addShortcut.hidden = desktop.matches && !shortcutFocused && inlineVisible;
       updateStepContext();
     });
   };
@@ -1030,8 +1037,6 @@ export const EDITOR_WORKBENCH_STYLES = `
 [data-recued-recipe-editor-route] .recipe-editor-topbar { margin-bottom: 20px; }
 [data-recued-recipe-editor-route] .recipe-editor-section { margin-top: 16px; padding: 16px; }
 [data-recued-recipe-editor-route] .recipe-editor-hint { color: var(--fg-muted); font-size: 12px; }
-[data-recued-recipe-editor-route] .recipe-editor-trigger-empty { padding: 12px; text-align: left; border-style: solid; border-radius: 9px; }
-[data-recued-recipe-editor-route] .recipe-editor-trigger-empty span { font-size: 12px; }
 .recipe-editor-workspace { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 16px; align-items: start; }
 .recipe-editor-workspace > * { min-width: 0; }
 [data-recued-recipe-editor-route] .recipe-editor-workspace > div > :first-child { margin-top: 0; }
@@ -1039,6 +1044,7 @@ export const EDITOR_WORKBENCH_STYLES = `
 .recipe-editor-outline .recipe-editor-panel-body { gap: 12px; margin-top: 12px; }
 .recipe-editor-outline-controls { display: grid; gap: 12px; min-width: 0; }
 .recipe-editor-outline-list { display: grid; gap: 12px; scrollbar-width: thin; }
+.recipe-editor-outline-list:empty { display: none; }
 .recipe-editor-outline-group { display: grid; gap: 3px; }
 .recipe-editor-outline-group-title { padding: 0 7px 4px; color: var(--fg-muted); font-size: 11px; font-weight: 650; }
 [data-recued-recipe-editor-route] .recipe-editor-outline-list button { display: flex; gap: 8px; text-align: left; white-space: normal; overflow-wrap: anywhere; justify-content: start; min-height: 46px; border: 1px solid transparent; border-radius: 7px; background: transparent; padding: 7px; }
@@ -1051,6 +1057,7 @@ export const EDITOR_WORKBENCH_STYLES = `
 .recipe-editor-outline-copy > span { font-size: 11px; color: var(--fg-muted); }
 .recipe-editor-outline-empty { color: var(--fg-muted); font-size: 12px; line-height: 1.5; padding: 4px; }
 .recipe-editor-outline-shortcuts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.recipe-editor-outline-controls > button + .recipe-editor-outline-shortcuts { padding: 12px 0 0; border: 0; border-top: 1px solid var(--border); }
 [data-recued-recipe-editor-route] .recipe-editor-outline-shortcuts button { padding-inline: 4px; font-size: 11px; min-width: 0; }
 .recipe-editor-outline-shortcuts > button[hidden] { display: none; }
 .recipe-editor-test-menu {
@@ -1991,12 +1998,17 @@ export const EDITOR_WORKBENCH_STYLES = `
   [data-recued-recipe-editor-route] .recipe-editor-outline > details > summary { min-height: 36px; }
 }
 @media (max-width: 560px) {
+  .recipe-editor-outline-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .recipe-editor-variable-row { flex-direction: column; align-items: stretch; }
   .recipe-editor-variable-row > .recipe-editor-field, .recipe-editor-variable-row > input { flex: auto; }
   .recipe-editor-test-values { grid-template-columns: minmax(0, 1fr); }
 }
+@media (max-width: 380px) {
+  [data-recued-recipe-editor-route] .recipe-editor-topbar .recipe-editor-actions { gap: 4px; }
+  [data-recued-recipe-editor-route] .recipe-editor-topbar .recipe-editor-actions button { padding-inline: 5px; }
+  [data-recued-recipe-editor-route] .recipe-editor-dirty-dot { flex-basis: 100%; }
+}
 @media (max-width: 340px) {
   [data-recued-recipe-editor-route] .recipe-editor-header { grid-template-columns: minmax(0, 1fr); }
-  .recipe-editor-outline-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 `;

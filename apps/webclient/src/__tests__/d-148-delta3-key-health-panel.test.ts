@@ -37,6 +37,7 @@ import {
   KEY_HEALTH_PANEL_STATE_ATTR,
   KEY_HEALTH_RETRY_BTN_ATTR,
   KEY_HEALTH_ROTATE_BTN_ATTR,
+  KEY_HEALTH_STATUS_ATTR,
   mountKeyHealthPanel,
   type KeyHealthLoader,
   type KeyRotateCaller,
@@ -270,14 +271,14 @@ describe('R26.4 Delta 3 — Key Health panel: load + render', () => {
       'server_identity_key',
     );
     expect(rotate?.getAttribute('aria-label')).toBe(
-      'Rotate Server identity key now',
+      'Replace key (Server identity key)',
     );
     const compromise = findByAttr(host, KEY_HEALTH_COMPROMISE_BTN_ATTR);
     expect(compromise?.getAttribute(KEY_HEALTH_COMPROMISE_BTN_ATTR)).toBe(
       'server_identity_key',
     );
     expect(compromise?.getAttribute('aria-label')).toBe(
-      'Mark Server identity key compromised',
+      'Report possible leak (Server identity key)',
     );
   });
 
@@ -296,12 +297,12 @@ describe('R26.4 Delta 3 — Key Health panel: load + render', () => {
     expect(action(
       KEY_HEALTH_ROTATE_BTN_ATTR,
       'master_dek',
-    )?.getAttribute('aria-label')).toBe('Rotate Master encryption key now');
+    )?.getAttribute('aria-label')).toBe('Replace key (Master encryption key)');
     expect(action(
       KEY_HEALTH_COMPROMISE_BTN_ATTR,
       'publisher_identity_key',
     )?.getAttribute('aria-label')).toBe(
-      'Mark Publisher identity key compromised',
+      'Report possible leak (Publisher identity key)',
     );
   });
 
@@ -314,10 +315,24 @@ describe('R26.4 Delta 3 — Key Health panel: load + render', () => {
     expect(findAllByAttr(host, KEY_HEALTH_COMPROMISE_BTN_ATTR)).toHaveLength(1);
   });
 
-  it('renders the compromise banner when a class is alerted', async () => {
-    const { host, mount } = setup({ loadHealth: async () => selfHostView({}, ['master_dek']) });
+  it('prioritizes recorded leaks over the healthy default without offering a duplicate report', async () => {
+    const view = selfHostView({}, ['server_identity_key', 'webclient_token', 'master_dek']);
+    const { host, mount, rotateLog } = setup({ loadHealth: async () => view });
     await mount.whenReady();
-    expect(findByAttr(host, KEY_HEALTH_COMPROMISE_BANNER_ATTR)).not.toBeNull();
+    const cards = findAllByAttr(host, KEY_HEALTH_CARD_ATTR);
+    const reports = cards.filter(card => findByAttr(card, KEY_HEALTH_COMPROMISE_BANNER_ATTR));
+    expect(reports).toEqual(cards.slice(0, 3));
+    for (const card of reports) {
+      expect(findAllByAttr(card, KEY_HEALTH_STATUS_ATTR).map(node => node.textContent)).toEqual(['Possible leak reported']);
+      expect(findByAttr(card, KEY_HEALTH_COMPROMISE_BTN_ATTR)).toBeNull();
+    }
+    // This host exposes no destination. A report cannot grant a missing action.
+    expect(findByAttr(host, 'href')).toBeNull();
+    expect(findAllByAttr(host, KEY_HEALTH_ROTATE_BTN_ATTR).map(node => node.getAttribute(KEY_HEALTH_ROTATE_BTN_ATTR)))
+      .toEqual(['server_identity_key']);
+    mount.clickCompromise('server_identity_key');
+    expect(mount.getState()).toBe('idle');
+    expect(rotateLog).toEqual([]);
   });
 });
 

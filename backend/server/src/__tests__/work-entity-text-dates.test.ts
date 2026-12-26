@@ -72,9 +72,20 @@ describe('the dispatcher converts a date a caller sends', () => {
     ['a day, as UTC midnight', '2026-10-01', DAY],
     ['a time with its offset', '2026-10-01T09:30:00+02:00', AT],
     ['a time in UTC', '2026-10-01T07:30Z', AT],
+    // 2026-12-24 — a date at exactly midnight UTC names the whole DAY (`due-day.ts`), so a time that falls there is a millisecond past
+    // it: "by 7:00 PM on September 30" in Chicago was kept as "October 1". Midnight written in UTC is how a recipe or an app writes a day.
+    ['⛔ a time with its offset that is midnight UTC', '2026-09-30T19:00:00-05:00', DAY + 1],
+    ['midnight in UTC, a day', '2026-10-01T00:00:00Z', DAY],
+    ['midnight at a zero offset, a day', '2026-10-01T00:00:00.000+00:00', DAY],
   ])('%s', async (_label, sent, stored) => {
     const { commitment } = await promise(sent);
     expect(store.readCommitment(commitment.id)?.promised_for_at).toBe(stored);
+  });
+
+  it('⛔ keeps to the instant for a date that is never a day: when it was promised', async () => {
+    const { commitment } = await dispatchers.commitmentCreate!({ direction: 'outbound', statement: 'Send the quote', derivation: 'user_declared',
+      promised_at: '2026-09-30T19:00:00-05:00' as never });
+    expect(store.readCommitment(commitment.id)?.promised_at).toBe(DAY);
   });
 
   it('⛔ refuses a time with no zone rather than guessing whose clock it was', async () => {

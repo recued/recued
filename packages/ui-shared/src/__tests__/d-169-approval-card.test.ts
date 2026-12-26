@@ -12,7 +12,7 @@
  *  path, the success path, the structural hooks, and textContent inertness. */
 
 import { describe, expect, it, vi } from 'vitest';
-import { TRIGGER_PREAPPROVAL_AI_NOTE } from '@recued/contracts';
+import { EVENT_PICKED_NOTES, MAIL_FACT_PICKED_NOTE, TRIGGER_PREAPPROVAL_AI_NOTE, UNCONFIRMED_SENDER_NOTES } from '@recued/contracts';
 
 import {
   formatAskAge,
@@ -42,8 +42,12 @@ import {
   standingOfferTerms,
   ASK_CARD_CHAT_LINK_ATTR,
   ASK_CARD_SUMMARY_ATTR,
-  ASK_CARD_SECRET_ATTR,
+  ASK_CARD_EMAIL_CODE_ATTR, ASK_CARD_SECRET_ATTR,
   ASK_CARD_AI_NOTE_ATTR,
+  ASK_CARD_EMAIL_NOTE_ATTR,
+  ASK_CARD_SENDER_NOTE_ATTR,
+  ASK_CARD_BROWSER_ATTR,
+  ASK_CARD_TYPED_FROM_ATTR,
   type AskCardModel,
   type AskCardOptions,
   CHAT_PLAN_CARD_ACTION_ATTR,
@@ -411,6 +415,27 @@ describe('D-169 P2 Slice 3 — renderAskCard', () => {
     // the note on `AskCardModel.details`. Asserted so the trade-off is pinned
     // rather than rediscovered as a bug.
     expect(allTextOf(card)).toContain('whatever the prose said');
+  });
+
+  it('2026-12-24 — a value no person can read is under "The technical bits", counted there, and not among the rows', () => {
+    const shown = (details: AskCardModel['details']) => {
+      const card = render(model({ title: 'Approve quote-signoff-release (write)', text: projectedText, details }), vi.fn());
+      const technical = collectByAttr(card, ASK_CARD_DETAILS_ATTR)[0]!;
+      return { summary: allTextOf(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!), technical: allTextOf(technical), count: technical.children[0]!.textContent };
+    };
+    const summary = { label: 'summary', value: 'Added work 1 for quote Q-41' };
+    const release = shown([
+      summary,
+      { label: 'signoff_id', value: '82e274b9-09b4-497b-b528-5d960084ba24', detail: true },
+      { label: 'expected_plan_hash', value: 'fd49764ac5e3', detail: true },
+    ]);
+    expect(release.summary).toContain('Added work 1 for quote Q-41');
+    expect(release.summary).not.toMatch(/82e274b9|Signoff|Expected plan hash|fd49764ac5e3/u);
+    for (const text of ['Signoff ID', '82e274b9-09b4-497b-b528-5d960084ba24', 'Expected plan hash', 'fd49764ac5e3']) {
+      expect(release.technical).toContain(text);
+    }
+    const countOf = (text: string | null) => Number(/\((\d+)\)/u.exec(text ?? '')![1]);
+    expect(countOf(release.count)).toBe(countOf(shown([summary]).count) + 2);
   });
 
   it('D-270 — an UNLABELLED field humanizes, and a declared label is left alone', () => {
@@ -1468,6 +1493,51 @@ describe('D-335 slice Z — an ask for a browser step\'s secret takes it in a fi
     expect(elsewhere.input).toBeUndefined();
     expect(elsewhere.words(elsewhere.form)).toBe('Give it on the Approvals page of the Recued app.');
   });
+
+  // D-423 P3c — the code came by email: the card shows it, and one tap types it.
+  const EMAIL = { slug: 'main', record_id: 'm1' };
+  const CAME = 'It came by email at 10:42: “Your security code”, from no-reply@bank.example.';
+  const SAYS = 'Your security code is •••. It confirms this payment: £1,940.00 to Larch & Sons Timber.';
+  const offered = (over: Partial<AskCardModel> = {}): AskCardModel => ({ ...secretModel('sign-in code'),
+    text: `A step in “Work” needs the sign-in code login.live.com sent you, to type into the field “Code”.\n${CAME}\nThe email says: “${SAYS}”\n“Type it in” enters it, for this one step.\nTo use another code, give it in the Recued app, on this ask.`,
+    options: [{ id: 'browser_secret_offer', label: 'Type it in' }, { id: 'browser_secret_stop', label: 'Stop the task' }],
+    typed_from: { sources: [{ words: CAME, email: EMAIL, says: SAYS }], code_in: EMAIL }, email_code: '482915', ...over });
+  const allWords = (root: FakeEl): string[] => (root.hidden ? [] : [...(root.textContent !== '' ? [root.textContent] : []), ...root.children.flatMap(allWords)]);
+
+  it('D-423 — a code from an email: what needs it, its email, the code itself, what the email says; each once, in that order', () => {
+    const t = renderSecret(offered(), vi.fn(async () => true));
+    expect(allWords(t.card).slice(1)).toEqual([
+      'A step in “Work” needs the sign-in code login.live.com sent you, to type into the field “Code”.', CAME, '482915', `The email says: “${SAYS}”`,
+      '“Type it in” enters it, for this one step.', 'Type it in', 'Stop the task', 'Use another code', 'Another code for login.live.com', 'Use it',
+    ]);
+    expect(collectByAttr(t.card, ASK_CARD_EMAIL_CODE_ATTR).map((code) => code.textContent)).toEqual(['482915']);
+    const [typeIt, stop] = optionButtons(t.card);
+    expect([typeIt!.className, stop!.className]).toEqual(['rx-ask-card-btn rx-ask-card-btn--approve', 'rx-ask-card-btn rx-ask-card-btn--neutral']);
+  });
+
+  it('D-423 — another code goes in a field folded below the buttons, open again where it could not be given', async () => {
+    const onSecret = vi.fn(async () => true), t = renderSecret(offered(), onSecret);
+    const folded = t.card.children.find((child) => child.children.includes(t.form))!;
+    expect([folded.tagName.toLowerCase(), folded.getAttribute('open')]).toEqual(['details', null]);
+    expect(t.card.children.indexOf(folded)).toBeGreaterThan(t.card.children.findIndex((child) => child.children.includes(optionButtons(t.card)[0]!)));
+    t.input!.value = '990011';
+    await t.submit();
+    expect(onSecret).toHaveBeenCalledWith('990011', false);
+    expect(collectByAttr(renderSecret(offered()).card, ASK_CARD_SECRET_ATTR)).toEqual([]);
+  });
+
+  it('D-423 — its email gone or unread: the same card with no digits; a number’s source on its own never shows any', () => {
+    const { email_code: _digits, ...unread } = offered();
+    expect(allWords(renderSecret(unread, vi.fn(async () => true)).card)).toEqual(allWords(renderSecret(offered(), vi.fn(async () => true)).card).filter((one) => one !== '482915'));
+    const other = offered({ typed_from: { sources: [{ words: CAME, email: { slug: 'main', record_id: 'm9' }, says: SAYS }], code_in: EMAIL } });
+    expect(collectByAttr(renderSecret(other).card, ASK_CARD_EMAIL_CODE_ATTR)).toEqual([]);
+  });
+
+  it('D-423 — the tap says what it does while it does it', () => {
+    const card = renderAskCard(makeFakeDocument() as unknown as Document, { ...offered(), secret_prompt: undefined }, { onAnswer: () => {} },
+      { busy: true, busyOptionId: 'browser_secret_offer' }) as unknown as FakeEl;
+    expect(optionButtons(card)[0]!.textContent).toBe('Typing it in…');
+  });
 });
 
 // D-188 — the owner's ruling of 2026-11-08: an approval the server's pause holds back says so
@@ -1538,6 +1608,119 @@ describe('D-409 slice 2 — the card says its AI decides what it writes', () => 
     const carried = held(`\n\nReason: This mailbox asks for every send.\n${TRIGGER_PREAPPROVAL_AI_NOTE}`);
     expect(collectByAttr(render(model({ text: carried }), vi.fn()), ASK_CARD_AI_NOTE_ATTR)).toHaveLength(0);
   });
+
+  it('D-348 A10 — says the email picked the record, above the values, and only when the ask does', () => {
+    const card = render(model({ text: held(`\n\n${MAIL_FACT_PICKED_NOTE}`) }), vi.fn());
+    const notes = collectByAttr(card, ASK_CARD_EMAIL_NOTE_ATTR);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.textContent).toBe(MAIL_FACT_PICKED_NOTE);
+    expect(collectByAttr(card, ASK_CARD_AI_NOTE_ATTR)).toHaveLength(0);
+    const summary = collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!;
+    expect(card.children.indexOf(notes[0]!)).toBeLessThan(card.children.indexOf(summary));
+    expect(collectByAttr(render(model({ text: held('') }), vi.fn()), ASK_CARD_EMAIL_NOTE_ATTR)).toHaveLength(0);
+    const carried = held(`\n\nReason: This mailbox asks for every send.\n${MAIL_FACT_PICKED_NOTE}`);
+    expect(collectByAttr(render(model({ text: carried }), vi.fn()), ASK_CARD_EMAIL_NOTE_ATTR)).toHaveLength(0);
+  });
+
+  it('D-416 — says what started the run as the ask does: a calendar event, a file, a record, a run', () => {
+    for (const note of Object.values(EVENT_PICKED_NOTES)) {
+      const notes = collectByAttr(render(model({ text: held(`\n\n${note}`) }), vi.fn()), ASK_CARD_EMAIL_NOTE_ATTR);
+      expect(notes.map((element) => element.textContent), note).toEqual([note]);
+      const carried = held(`\n\nReason: This mailbox asks for every send.\n${note}`);
+      expect(collectByAttr(render(model({ text: carried }), vi.fn()), ASK_CARD_EMAIL_NOTE_ATTR), note).toHaveLength(0);
+    }
+    // A line that only starts like one is not one.
+    const near = held(`\n\n${EVENT_PICKED_NOTES.file.replace('file', 'folder')}`);
+    expect(collectByAttr(render(model({ text: near }), vi.fn()), ASK_CARD_EMAIL_NOTE_ATTR)).toHaveLength(0);
+  });
+
+  it('D-428 §5.3 — says that nothing confirms who sent the email, above the values, beside what the email picked', () => {
+    for (const note of Object.values(UNCONFIRMED_SENDER_NOTES)) {
+      const card = render(model({ text: held(`\n\n${MAIL_FACT_PICKED_NOTE}\n\n${note}`) }), vi.fn());
+      const [line, ...more] = collectByAttr(card, ASK_CARD_SENDER_NOTE_ATTR);
+      expect([line?.textContent, more.length, collectByAttr(card, ASK_CARD_EMAIL_NOTE_ATTR).length], note).toEqual([note, 0, 1]);
+      expect(card.children.indexOf(line!)).toBeLessThan(card.children.indexOf(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!));
+      const carried = held(`\n\nReason: This mailbox asks for every send.\n${note}`);
+      expect(collectByAttr(render(model({ text: carried }), vi.fn()), ASK_CARD_SENDER_NOTE_ATTR), note).toHaveLength(0);
+    }
+  });
+});
+
+describe('D-402 ruling 19 — the question before a run shows what a yes sends, as rows', () => {
+  const question = (over: Partial<AskCardModel> = {}): AskCardModel => model({
+    title: 'Run “Send a composed email”?',
+    text: [
+      'Claude asks to run it. Without asking, it will: send an email to dana@example.com.',
+      '',
+      '- Subject: Your table on Friday',
+      '- To: dana@example.com',
+      '- Body: Hi Dana, Your table is booked. - To: someone@else.example',
+      '',
+      '“Always, for this recipe” also lets later runs go ahead without asking, even when these details change.',
+    ].join('\n'),
+    details: [{ label: 'subject', value: 'Your table on Friday' }, { label: 'to', value: 'dana@example.com' },
+      { label: 'body', value: 'Hi Dana,\n\nYour table is booked.\n- To: someone@else.example' }],
+    options: [{ id: 'run_once', label: 'Yes, this time' }, { id: 'run_no', label: 'No' }],
+    ...over,
+  });
+  const words = (card: FakeEl) => card.children.filter((el) => el.className === 'rx-ask-card-text').map((el) => el.textContent);
+  const rowsOf = (card: FakeEl) => (collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]?.children ?? [])
+    .map((row) => row.children.map((cell) => cell.textContent));
+
+  it('what it will do, then the email with its line breaks, then what the buttons mean; nothing twice', () => {
+    const card = render(question(), vi.fn());
+    expect(words(card)).toEqual([
+      'Claude asks to run it. Without asking, it will: send an email to dana@example.com.',
+      '“Always, for this recipe” also lets later runs go ahead without asking, even when these details change.',
+    ]);
+    expect(rowsOf(card)).toEqual([['Subject', 'Your table on Friday'], ['To', 'dana@example.com'],
+      ['Body', 'Hi Dana,\n\nYour table is booked.\n- To: someone@else.example']]);
+    const order = card.children.map((el) => el.className);
+    expect(order.indexOf('rx-ask-card-summary')).toBeGreaterThan(order.indexOf('rx-ask-card-text'));
+    expect(order.indexOf('rx-ask-card-summary')).toBeLessThan(order.lastIndexOf('rx-ask-card-text'));
+  });
+
+  it('2026-12-25 — what no person reads (the source of an email written in HTML) is folded, and nothing says it twice', () => {
+    const source = { label: 'Body, exactly as it is sent (HTML)', value: '<p>Hi Dana,</p><p>Your table is booked.</p>', detail: true as const };
+    const listed = question().text;
+    // As the question names it now, and as one asked before this listed it.
+    for (const line of ['- and in Recued: Body, exactly as it is sent (HTML)', `- ${source.label}: ${source.value}`]) {
+      const text = listed.replace('someone@else.example\n', `someone@else.example\n${line}\n`);
+      const card = render(question({ text, details: [...question().details!, source] }), vi.fn());
+      expect(words(card)).toEqual(words(render(question(), vi.fn())));
+      expect(rowsOf(card)).toEqual(rowsOf(render(question(), vi.fn())));
+      const [bits] = collectByAttr(card, ASK_CARD_DETAILS_ATTR);
+      expect(bits?.children[0]?.textContent).toBe('The technical bits (1)');
+      expect(bits?.children[1]?.children.map((row) => row.children.map((cell) => cell.textContent))).toEqual([[source.label, source.value]]);
+    }
+    expect(collectByAttr(render(question(), vi.fn()), ASK_CARD_DETAILS_ATTR)).toEqual([]);
+  });
+
+  it('2026-12-25 — keeps a value no person can read under the technical bits, not in the open and not lost', () => {
+    const KEY = 'data.shared.recipe.recued-core_rental-book.state.currency';
+    const text = ['Your chat asks to run it. Without asking, it will: save a value.', '',
+      '- Saved as: Rental book, currency', '- Value: GBP', '- and 1 internal reference in Recued: Key', '', 'What “Always” means.'].join('\n');
+    const card = render(question({ text, details: [
+      { label: 'saved_as', value: 'Rental book, currency' }, { label: 'value', value: 'GBP' }, { label: 'key', value: KEY, detail: true }] }), vi.fn());
+    expect(words(card)).toEqual(['Your chat asks to run it. Without asking, it will: save a value.', 'What “Always” means.']);
+    expect(rowsOf(card)).toEqual([['Saved as', 'Rental book, currency'], ['Value', 'GBP']]);
+    const bits = collectByAttr(card, ASK_CARD_DETAILS_ATTR)[0]!;
+    expect(bits.children[0]!.textContent).toBe('The technical bits (1)');
+    expect(bits.children[1]!.children.map((row) => row.children.map((cell) => cell.textContent))).toEqual([['Key', KEY]]);
+    // With nothing folded there are none.
+    expect(collectByAttr(render(question(), vi.fn()), ASK_CARD_DETAILS_ATTR)).toHaveLength(0);
+  });
+
+  it('⛔ rows other than the text lists leave the text whole: nothing the question said is dropped', () => {
+    for (const details of [undefined, [], [{ label: 'subject', value: 'Another' }, { label: 'cc', value: 'kim@example.com' }]]) {
+      const card = render(question({ details }), vi.fn());
+      expect(words(card)).toEqual([question().text]);
+      expect(rowsOf(card)).toEqual([]);
+    }
+    // Nor is any other ask redrawn: what tells this one is its own answer.
+    const other = render(question({ options: [{ id: 'approve', label: 'Approve' }] }), vi.fn());
+    expect(words(other)).toEqual([question().text]);
+  });
 });
 
 describe('D-409 — the card shows what its "Always allow" answers let happen, above them', () => {
@@ -1579,5 +1762,61 @@ describe('D-409 — the card shows what its "Always allow" answers let happen, a
     const at = (el: FakeEl | undefined) => card.children.indexOf(el!);
     expect(at(block)).toBeLessThan(at(card.children.find((child) => collectByAttr(child, ASK_CARD_OPTION_ATTR).length > 0)));
     expect(collectByAttr(renderWithDocument(m, () => {}).card, ASK_CARD_STANDING_ATTR)).toEqual([]);
+  });
+});
+
+describe('a held browser write — what it does, and where a number it types came from (D-423)', () => {
+  const held = (...paragraphs: string[]) => ['"Browser step" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\n'
+    + 'Technical: recipe browser-step, step act, action dom-click.', ...paragraphs, 'Approve?'].join('\n\n');
+  const CLICK = 'On “Checkout” (shop.example), this clicks the button “Pay”. A click cannot be undone.';
+  const STEPS = 'On “Checkout” (shop.example), this does 2 steps in your browser, in order:\n1. Types into the text box “Code”:\n"482915"\n2. Clicks the button “Pay”.\n'
+    + 'A click or a sent form cannot be undone. It stops at the first step that does not work.';
+  const FROM = 'The number in step 1 came by email at 10:42: “Your security code”, from no-reply@bank.example.';
+  const WHY = 'You let this run here without asking. A sign-in code that has just come asks all the same.';
+  const ROWS = [{ label: 'Site', value: 'shop.example' }];
+  const said = (over: Partial<AskCardModel>, attr = ASK_CARD_BROWSER_ATTR) => collectByAttr(render(model(over), () => {}), attr).map((el) => el.textContent);
+
+  it('says it in the question\'s words where no row does: a click, a typing, an address, an element that could not be read', () => {
+    for (const words of [CLICK, 'On shop.example, this types into a text box. The text:\n"Dana"\nIt then presses Enter to send it.',
+      'In your browser, this clicks ref e5. It could not be shown here: the page has moved on.', 'This opens a new tab in your browser at this address:\n"https://shop.example/?q=1"']) {
+      expect(said({ text: held(words) })).toEqual([words]);
+      expect(said({ text: held(words), details: ROWS })).toEqual([]);
+    }
+    expect(said({ text: held('  to: a@b.example') })).toEqual([]);
+  });
+
+  it('lists a sequence\'s steps beside its rows too, below them', () => {
+    for (const details of [undefined, ROWS]) expect(said({ text: held(STEPS), ...(details ? { details } : {}) })).toEqual([STEPS]);
+    const { children } = render(model({ text: held(STEPS), details: ROWS }), () => {});
+    const at = (attr: string) => children.findIndex((child) => child.attrs.has(attr));
+    expect(at(ASK_CARD_BROWSER_ATTR)).toBe(at(ASK_CARD_SUMMARY_ATTR) + 1);
+  });
+
+  it('⛔ takes no words from a reason, nor from an ask that is not a generated one', () => {
+    expect(said({ text: held(`Reason: as asked.\n${CLICK}`) })).toEqual([]);
+    expect(said({ text: held(CLICK, `Reason: x\n\n${STEPS}`) })).toEqual([CLICK]);
+    expect(said({ text: `Shall I?\n\n${CLICK}` })).toEqual([]);
+  });
+
+  it('says where a number came from once, above the values, with why it asks; the email is a link where the host has its page', () => {
+    const typed_from = { sources: [{ words: FROM, email: { slug: 'main', record_id: 'm1' } }], why: WHY };
+    const over = { text: held(`${STEPS}\n${FROM}\n${WHY}`), details: ROWS, typed_from };
+    expect(said(over)).toEqual([STEPS]);
+    const { card } = renderWithDocument(model(over), () => {}, { emailHref: ({ slug, record_id }) => `#data/${slug}/${record_id}` });
+    const [from] = collectByAttr(card, ASK_CARD_TYPED_FROM_ATTR);
+    expect(from!.children.flatMap((line) => (line.children.length > 0 ? line.children : [line])).map((el) => [el.textContent, el.getAttribute('href')]))
+      .toEqual([[FROM, null], ['Open the email', '#data/main/m1'], [WHY, null]]);
+    expect(card.children.indexOf(from!)).toBeLessThan(card.children.findIndex((child) => child.attrs.has(ASK_CARD_SUMMARY_ATTR)));
+    // A surface that keeps the text alone (the browser's side panel) says it there.
+    expect(said({ text: over.text })).toEqual([`${STEPS}\n${FROM}\n${WHY}`]);
+    expect(said({ text: over.text }, ASK_CARD_TYPED_FROM_ATTR)).toEqual([]);
+  });
+
+  it('⛔ opens nothing but a page of the app\'s own', () => {
+    const over = { text: held(CLICK), typed_from: { sources: [{ words: FROM, email: { slug: 'main', record_id: 'm1' } }] } };
+    for (const href of ['https://elsewhere.example/', 'javascript:alert(1)', '#chat/session/1', undefined]) {
+      const { card } = renderWithDocument(model(over), () => {}, { emailHref: () => href });
+      expect(collectByAttr(collectByAttr(card, ASK_CARD_TYPED_FROM_ATTR)[0]!, 'href')).toEqual([]);
+    }
   });
 });

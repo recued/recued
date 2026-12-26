@@ -49,7 +49,7 @@ export const createPreapprovalOriginAuthority = (deps: PreapprovalOriginAuthorit
         || !webclient(origin.credential_id)) refuse('The original paired webclient is no longer authorized.');
     }
     const resolved = deps.resumeAuthority.resolve({ execution_source: origin.source,
-      required_bearer_tool_names: origin.entry_tool_grants,
+      required_bearer_tool_names: origin.entry_tool_grants, without_granted_recipes: true,
       ...(origin.entry_raw_op_id ? { required_raw_op_id: origin.entry_raw_op_id } : {}) });
     if (!resolved.admitted) refuse(resolved.detail);
     if (executionSourceContractId(resolved.execution_source) !== executionSourceContractId(origin.source)) {
@@ -64,9 +64,9 @@ export const createPreapprovalOriginAuthority = (deps: PreapprovalOriginAuthorit
     }
     const targetGrant = origin.target_recipe_grant_key;
     if (targetGrant && !hasRecipeGrant(origin, targetGrant)) refuse('The reviewed recipe grant was revoked.');
-    // Resume authority deliberately omits recipe names from its broad tool
-    // snapshot. Restore ONLY this independently reverified root grant. The
-    // same snapshot then drives preparation, the actual runner and its audit.
+    // The snapshot above was asked for without the recipes this key was granted
+    // (`without_granted_recipes`). Restore ONLY this independently reverified root
+    // grant. The same snapshot then drives preparation, the actual runner and its audit.
     return resolved.contract_snapshot ? { contract_snapshot: targetGrant
       ? buildVersionedContractSnapshot({ ...resolved.contract_snapshot,
         allowed_tools: [...resolved.contract_snapshot.allowed_tools, targetGrant] })

@@ -46,7 +46,7 @@
  *  ⚠ AND THE CERTIFICATE HAS FREE ROUTES, which a page that only said "needs a
  *  certificate" would hide behind the Pro upsell. `path-listener-coordinator.ts`:
  *  "null/empty holder → public listener binds plaintext (upstream-proxy mode)" —
- *  so anything holding a cert in front works, and `CERTIFICATE_ROUTES` names
+ *  so anything holding a cert in front works, and `certificateRoutes` names
  *  three that cost the reader nothing. Pro is the same outcome with the work
  *  removed, not the only way to get there.
  *
@@ -61,8 +61,8 @@
  *  and not three. */
 export type ConnectDevicePlace = 'this_computer' | 'other_devices';
 
-/** `ready` needs nothing. `one_step` needs a certificate — and that is all it
- *  needs, which is why it is not called "blocked" or "not yet". */
+/** The state describes address availability. The checklist reports each
+ * independent requirement for using that address away from home. */
 export type ConnectDeviceState = 'ready' | 'one_step';
 
 export interface ConnectDeviceFacts {
@@ -89,6 +89,7 @@ export interface ConnectDeviceFacts {
    *  certificate when nothing looked is the same mistake as calling an unprobed
    *  server unreachable. */
   certified_hostnames: readonly string[] | null;
+  reading_address?: boolean;
   /** Whether a check from OUTSIDE this network reached `public_port`.
    *
    *  🔑 THIS IS THE ROUTER STEP, ANSWERED. This machine cannot read a router's
@@ -283,7 +284,7 @@ const publicOrigin = (hostname: string, port: number): string =>
  *      is the SAME address on the SAME port; only the router step is added. */
 export const buildConnectDevicePlaces = (
   facts: ConnectDeviceFacts,
-): readonly ConnectDevicePlaceCard[] => {
+): readonly [ConnectDevicePlaceCard, ConnectDevicePlaceCard] => {
   const certified = facts.certified_hostnames?.[0];
   const unread = facts.certified_hostnames === null;
   const loopback = `http://127.0.0.1:${facts.lan_port}`;
@@ -293,12 +294,11 @@ export const buildConnectDevicePlaces = (
 
   const thisComputer: ConnectDevicePlaceCard = {
     place: 'this_computer',
-    title: 'On this computer',
+    title: 'Open Recued on this computer',
     state: 'ready',
     status: 'Ready',
-    body:
-      'Open the link below. There is nothing to set up. The page comes from '
-      + 'your own server, so your browser already trusts it.',
+    body: 'Use this link on the computer that runs your server. '
+      + 'For a phone or laptop, choose Another device.',
     url: `${loopback}/webclient/`,
     // ⛔ THE LAN-EXPOSURE WARNING USED TO LIVE HERE AND HAS MOVED TO EXPOSURE.
     // It failed the only test that matters for this page: is it a PREREQUISITE
@@ -364,7 +364,7 @@ export const buildConnectDevicePlaces = (
       // that refuses, with a tick beside it.
       return pm.external_port !== undefined && pm.external_port !== facts.public_port
         ? `Your router would not give us port ${String(facts.public_port)} — it opened `
-          + `${String(pm.external_port)} instead, so the address above will not work `
+          + `${String(pm.external_port)} instead, so your chosen port will not work `
           + 'from outside. Free that port, or set the public port to '
           + `${String(pm.external_port)}.`
         : 'Recued opened this port on your router.';
@@ -455,7 +455,7 @@ export const buildConnectDevicePlaces = (
     // changes is what the reader is told to do about it, which is the whole
     // point of having asked the router.
     hint: routerOpen === true
-      ? `A check from outside got in. Away from home works.${
+      ? `A check from outside got in.${
         portMappingNote() !== null ? ` ${portMappingNote() ?? ''}` : ''}`
       : `Only needed away from home. ${
         portMappingNote()
@@ -476,8 +476,9 @@ export const buildConnectDevicePlaces = (
     ? {
         key: 'certificate',
         label: 'A safe web address',
-        done: false,
-        hint: 'Free. Pick a way below.',
+        done: unread ? null : false,
+        hint: facts.reading_address ? 'Looking up your address…'
+          : unread ? 'Recued could not confirm an address.' : 'Choose a setup method above.',
       }
     : {
         key: 'certificate',
@@ -498,23 +499,20 @@ export const buildConnectDevicePlaces = (
           key: 'app_path',
           label: 'Let the app itself answer from outside',
           done: false,
-          hint: 'Your router may let the port through, but Recued is not serving '
-            + 'the app to the internet yet, so the address opens to nothing. '
-            + 'Turn on the webclient under Settings → Server → Exposure.',
+          hint: 'Remote access to the app is off. To use it away from home, '
+            + 'review the webclient in Settings → Server → Exposure.',
         }
       : null;
 
-  // ⚠ THE STATUS REPORTS REACH, NOT A COUNT. "Ready at home" and "Ready
-  // anywhere" are the two things a reader actually wants to know, and the
-  // difference between them is exactly the router row. A count ("one thing
-  // left") would say the same thing in a way nobody can act on.
-  // ⛔ "ANYWHERE" NEEDS THE PORT *AND* THE PATH. It used to need only the port,
-  // so a default install — where `webclient.public` is false — announced Ready
-  // anywhere while `/webclient/` 404'd from the internet.
-  const awayWorks = routerOpen === true && facts.webclient_public_exposed !== false;
+  // A port check alone tells us nothing about the app behind the port.
+  // Keep the address usable even if a check fails or a server cannot report
+  // its exposure. Never turn a missing answer into a successful check.
+  const outsideReady = routerOpen === true && facts.webclient_public_exposed === true;
   const status = secure === undefined
-    ? 'One thing to set up'
-    : awayWorks ? 'Ready anywhere' : 'Ready at home';
+    ? (facts.reading_address ? 'Looking up address…' : unread ? 'Address unknown' : 'Setup needed')
+    : facts.address_reachable_here === false ? 'Check address'
+    : outsideReady && facts.address_reachable_here === true ? 'Ready anywhere'
+    : facts.address_reachable_here === true ? 'Reached here' : 'Address ready';
 
   // ⛔ THE ONE PROMISE ON THIS CARD WE CANNOT KEEP, NAMED RATHER THAN HIDDEN.
   // A certified address points at the house FROM THE INTERNET, so a phone
@@ -570,37 +568,26 @@ export const buildConnectDevicePlaces = (
 
   const body = (): string => {
     if (secure === undefined) {
+      if (facts.reading_address) return '';
       return unread
-        // Same answer, without claiming a fact nothing read.
-        ? 'Your phone will not open a plain web address. It needs a safe one, '
-          + 'the kind that starts with https. That takes a certificate.'
-        : 'Your phone will not open a plain web address. It needs a safe one, '
-          + 'the kind that starts with https. That takes a certificate. It is free.';
+        ? 'Recued could not confirm a safe web address.'
+        : 'Use a safe web address that starts with https.';
     }
-    if (awayWorks) {
-      // ⛔ AND NOT WHEN THIS VERY DEVICE JUST FAILED TO REACH IT. The outside
-      // check says the world can get in; `address_reachable_here === false` says
-      // the machine the reader is holding could not. Telling them "any device"
-      // over the top of that is the page contradicting its own evidence — and
-      // it is the hairpin case, which this card already has prose for.
-      return facts.address_reachable_here === false
-        ? 'Open the address below on any device away from home. ⚠ This device '
-          + 'could not reach it just now — if you are at home, your router may '
-          + 'not send the address back inside. Tailscale solves that.'
-        : 'Open the address below on any device, at home or away. Both steps '
-          + 'are done.';
+    if (facts.address_reachable_here === false) {
+      return 'This device could not reach the address. See the connection check below.';
     }
-    return 'Open the address below on any device in your home. To use it away '
-      + 'from home, finish the steps above.';
+    if (facts.webclient_public_exposed === false) {
+      return 'Try this address at home. Remote access to the app is off.';
+    }
+    return outsideReady
+      ? 'Try this address on your new device, at home or away.'
+      : 'Try this address at home first.';
   };
 
   const otherDevices: ConnectDevicePlaceCard = {
     place: 'other_devices',
-    title: 'On any other device',
-    // ⚠ READY THE MOMENT A CERTIFICATE EXISTS. The address works at home
-    // whatever the router does — a router has no say in traffic that never
-    // leaves the house — so withholding it until the router step passes would
-    // hide a working address from someone who has one.
+    title: PAIRING_HEADING,
+    // The link is useful even before a connection check has run.
     state: secure === undefined ? 'one_step' : 'ready',
     status,
     body: body(),
@@ -610,11 +597,7 @@ export const buildConnectDevicePlaces = (
     // own status said "Ready at home". Reading the page as plain text is what
     // showed it — every assertion was green, because each half was true alone.
     ...(secure === undefined
-      ? {
-          payoff:
-            'One web address for your phone, your laptop, and anywhere you go. '
-            + 'Recued Pro gives you one, like yourname.recued.net, and keeps it working.',
-        }
+      ? { payoff: 'Use one address on your phone and laptop, anywhere you go.' }
       : {}),
     steps: [certificateStep, routerStep, ...(appPathStep !== null ? [appPathStep] : [])],
     // ⚠ THE NOTE AND ITS CHECK BOTH HANG OFF `secure`. With no certificate there
@@ -683,7 +666,7 @@ export interface CertificateRoute {
  *  the step directly above. */
 export const CERTIFICATE_ROUTES_HEADING = 'Free ways to get a safe web address';
 
-export const CERTIFICATE_ROUTES: readonly CertificateRoute[] = [
+export const certificateRoutes = (port: number): readonly CertificateRoute[] => [
   {
     title: 'Tailscale',
     when: 'Best if you have no web address of your own',
@@ -694,7 +677,7 @@ export const CERTIFICATE_ROUTES: readonly CertificateRoute[] = [
     coversAway: true,
     command:
       'tailscale cert my-server.my-tailnet.ts.net\n'
-      + 'tailscale serve --bg https / http://127.0.0.1:7717',
+      + `tailscale serve --bg https / http://127.0.0.1:${port}`,
   },
   {
     title: 'Caddy',
@@ -704,7 +687,7 @@ export const CERTIFICATE_ROUTES: readonly CertificateRoute[] = [
       + 'web address at your home, save this as a file named Caddyfile, then run '
       + 'caddy run. To use it away from home, let traffic in through your router.',
     coversAway: false,
-    command: 'recued.example.com {\n\treverse_proxy 127.0.0.1:7717\n}',
+    command: `recued.example.com {\n\treverse_proxy 127.0.0.1:${port}\n}`,
   },
   {
     title: 'A certificate you already have',
@@ -714,22 +697,7 @@ export const CERTIFICATE_ROUTES: readonly CertificateRoute[] = [
   },
 ];
 
-/** One line, after the routes. See the note above for why Pro is not one.
- *
- *  ⚠ IT SAYS WHAT PRO DOES *NOT* DO, and that sentence is not a hedge. The cloud
- *  publishes the name and issues the certificate; traffic still goes straight to
- *  this machine, so away-from-home needs the router port either way. The earlier
- *  wording ("there is nothing to set up") was true of the certificate and false of
- *  the thing a reader would try next — which is how someone pays, finishes, and
- *  then finds out. */
-/** The line above the two cards.
- *
- *  ⛔ IT LIVED IN THE MOUNT UNTIL 2026-09-15, which meant the readability gate
- *  never saw it — `allCopy` walks this module, so the one sentence every reader
- *  meets first was the one sentence nobody measured. Same trap the gate's own
- *  header warns about, one file over. */
-export const CONNECT_DEVICE_INTRO =
-  'Recued uses two ports. The first one already works.';
+export const CONNECT_DEVICE_INTRO = 'Where do you want to sign in?';
 
 /** The button on the router step. Lives here, with the rest of the copy, so the
  *  readability gate measures it — a label defined in the mount would be the one
@@ -765,11 +733,47 @@ export const CHECK_EXPOSURE_LABEL = 'Check from the internet';
  *  answer was "all of them, partly". The wording names what the READER wants to
  *  know, not which mechanism produces it. */
 export const CHECK_CONNECTION_LABEL = 'Check my connection';
-export const CHECK_CONNECTION_NOTE =
-  'Checks your address from the internet and from this device.';
 export const CHECK_CONNECTION_RUNNING_NOTE = 'Checking your connection…';
-export const CHECK_CONNECTION_FINISHED_NOTE =
-  'Check finished. See the results above.';
+export const CHECK_CONNECTION_FINISHED_NOTE = 'Check finished.';
+
+export const connectionCheckNote = (outside: boolean, here: boolean): string =>
+  outside && here ? 'Check the port from outside and the address from this device.'
+    : here ? 'Try this address from this device.'
+    : 'Check the port from outside your network.';
+
+/** Only report what was asked on this attempt. A previous probe may still
+ * supply the shared checklist when a retry fails or a port has changed. */
+export interface ConnectionCheckResult {
+  port?: number;
+  outsideFailed?: boolean;
+  address?: string;
+  hereFailed?: boolean;
+}
+
+export const connectionCheckSummary = (
+  facts: ConnectDeviceFacts, result: ConnectionCheckResult, address?: string,
+): string => {
+  const lines: string[] = [];
+  if (result.outsideFailed) lines.push('The outside check could not run.');
+  else if (result.port !== undefined) {
+    if (result.port !== facts.public_port) lines.push('The port changed during the check.');
+    else if (facts.public_port_reachable === true) lines.push(`Port ${result.port} answered from outside.`);
+    else if (facts.public_port_reachable === false) lines.push(`The outside check could not reach port ${result.port}.`);
+    else lines.push(`No result for port ${result.port}.`);
+  }
+  if (result.address !== undefined) {
+    if (result.address !== address) lines.push('The address changed during the check.');
+    else if (result.hereFailed) lines.push('The check from this device could not run.');
+    else if (facts.address_reachable_here === true) lines.push('This device reached the address.');
+    else if (facts.address_reachable_here === false) lines.push('This device could not reach the address.');
+    else lines.push('Check again for a fresh result from this device.');
+  }
+  if (!address && !facts.reading_address) {
+    lines.push(facts.certified_hostnames === null ? 'Address not verified.' : 'You still need a safe address.');
+  }
+  if (facts.webclient_public_exposed === false) lines.push('Remote access to the app is off.');
+  return lines.join(' ') || CHECK_CONNECTION_FINISHED_NOTE;
+};
 
 export const CHECK_HERE_LABEL = 'Check from this device';
 export const CHECK_HERE_AGAIN_LABEL = 'Check again';
@@ -802,24 +806,27 @@ export const CHECK_EXPOSURE_RUNNING_LABEL = 'Checking…';
  *  step three offers "or open the address above" rather than one tidy link. */
 export const PAIRING_HEADING = 'Sign a new device in';
 
-export const PAIRING_STEPS: readonly string[] = [
+export const PAIRING_COMMAND = 'recued pair';
+export const pairingSteps = (hasAddress: boolean): readonly string[] => [
   // ⚠ `recued pair`, not `recued-server pair`. The binary is `recued`
   // (`backend/server/package.json`), the boot banner prints `recued pair`, and
   // a test pins that string — but the docstring on the command file itself
   // still says `recued-server pair`. Copy the banner, not the comment.
-  'On the computer running your server, run recued pair.',
-  'It prints a code that expires after a while, and a link to open.',
-  'Open that link on the new device, or open the address above and type the code in.',
+  'On your server, run',
+  'It prints a link and a code that expires.',
+  hasAddress
+    ? 'Open the link. Or open the address above and type the code in.'
+    : 'Open the link on the new device.',
 ];
 
 /** ⚠ The one surprise worth naming up front: the first pair is also enrolment,
  *  and the words it shows are the only copy of them. */
 export const PAIRING_FIRST_DEVICE_NOTE =
-  'The first device you sign in also sets up your recovery key. Keep it safe.';
+  'Your first sign-in sets up your recovery key. Keep it safe.';
 
-export const PRO_CERTIFICATE_NOTE =
+export const proCertificateNote = (port: number): string =>
   'Recued Pro gives your server its own web address, like yourname.recued.net, '
-  + 'and keeps it working. You still let port 443 through your router once.';
+  + `and keeps it working. You still let port ${port} through your router once.`;
 
 /** The hosted app, explained where it will be asked about.
  *
@@ -828,13 +835,9 @@ export const PRO_CERTIFICATE_NOTE =
  *  that one, Safari and Firefox refuse it — and the failure is silent. */
 export const hostedAppNote = (facts: ConnectDeviceFacts): string =>
   (facts.certified_hostnames?.length ?? 0) > 0
-    ? 'You can also use app.recued.com with the address above. It is the same '
-      + 'app your server shows you. Use whichever you like.'
+    ? 'You can also use the same app at app.recued.com with this address.'
     // ⚠ "port 7717 makes it safe" was wrong and said so for weeks. The PORT makes
     // nothing safe — the browser trusts the address because it names the machine
     // the browser is running on, which is why the same port over a home network
     // address does not work.
-    : 'You may have seen app.recued.com. It cannot reach your server yet. It is a '
-      + 'safe page, and a safe page may not open a plain one. Use the link above '
-      + 'instead. It is the same app, and your browser trusts it because it comes '
-      + 'from this computer.';
+    : 'To use app.recued.com, you need a safe web address for your server.';

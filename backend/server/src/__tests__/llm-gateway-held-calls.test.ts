@@ -8,8 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { createInMemoryCollection } from '@recued/storage';
 import type { LLMMessage } from '@recued/llm';
 
-import { HELD_RESULT_REFUSED_DETAIL } from '../chat-held-results.js';
-import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
+import { HELD_RESULT_EXPIRED_DETAIL, HELD_RESULT_REFUSED_DETAIL } from '../chat-held-results.js';
 import { createMcpActionStore, type McpActionRecord } from '../mcp-action-store.js';
 import {
   llmGatewayStillWaitingNote,
@@ -103,7 +102,7 @@ describe('readCarriedHeldCalls', () => {
     ]);
     expect(carried.settled[0]).toMatchObject({ result: { removed: 'Dentist' } });
     expect(carried.settled[1]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_RESULT_REFUSED_DETAIL });
-    expect(carried.settled[2]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE });
+    expect(carried.settled[2]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL });
     expect(carried.settled[3]).toMatchObject({ result: { status: 'failed', error: 'calendar unreachable' } });
   });
 
@@ -158,7 +157,7 @@ describe('readCarriedHeldCalls', () => {
     expect(read).toEqual(['run-expired-recipe', 'run-still-waiting']);
     expect(carried.waiting).toEqual([waiting]);
     expect(carried.settled).toHaveLength(2);
-    expect(carried.settled[0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE });
+    expect(carried.settled[0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL });
     expect(carried.settled[1]).toMatchObject({ result: { removed: 'x' } });
   });
 

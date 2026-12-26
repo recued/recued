@@ -561,7 +561,7 @@ test('desktop Files opens the exact local and cloud sources and restores the wor
   await expect(phoneBrowse).toBeInViewport();
 });
 
-test('saving a connection retains the HTTP result of its follow-up check', async ({ page }) => {
+test('saving a connection shows the HTTP result of its follow-up check and asks which packs may use it, in view on a phone', async ({ page }) => {
   await go(page, '#connections/others'); await route(page).getByRole('button', { name: '+ Add Connection', exact: true }).click();
   await route(page).locator('[data-action="connections-pick-kind"][data-kind="api"]').click();
   await route(page).locator('[data-conn-field="name"]').fill('example-api');
@@ -571,6 +571,29 @@ test('saving a connection retains the HTTP result of its follow-up check', async
   await clickActionGlyph(page, route(page).getByRole('button', { name: 'Save and test', exact: true }));
   await expect(route(page)).toContainText('Service responded with HTTP 500. Access was not verified.');
   await expect(route(page).locator('.connections-row-name')).toContainText(['Example service']);
+  await expect(route(page).getByRole('button', { name: '+ Add Connection', exact: true })).toBeFocused();
+  await expect(route(page).locator('[data-recued-signin-offer="example-api"]')).toBeInViewport({ ratio: 1 });
+});
+
+test('a new connection under a saved name waits for an answer, and the keyboard stays in the question', async ({ page }) => {
+  await go(page, '#connections/others'); await route(page).getByRole('button', { name: '+ Add Connection', exact: true }).click();
+  await route(page).locator('[data-action="connections-pick-kind"][data-kind="api"]').click();
+  const name = route(page).locator('[data-conn-field="name"]');
+  await name.fill('sheets-work');
+  await route(page).locator('[data-conn-field="display_name"]').fill('Second account');
+  await route(page).locator('[data-conn-field="config.base_url"]').fill('https://api.example.test');
+  await route(page).locator('[data-conn-field="auth.token"]').fill('fixture-api-token');
+  await route(page).getByRole('button', { name: 'Save and test', exact: true }).press('Enter');
+
+  const question = page.getByRole('alertdialog', { name: 'You already have a connection named “sheets-work”', exact: true });
+  const back = question.getByRole('button', { name: 'Go back', exact: true });
+  const keep = question.getByRole('button', { name: 'Keep both', exact: true });
+  await expect(back).toBeFocused();
+  await expect(back).toBeInViewport({ ratio: 1 }); await expect(keep).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Shift+Tab'); await expect(keep).toBeFocused();
+  await page.keyboard.press('Tab'); await expect(back).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(question).toHaveCount(0); await expect(name).toBeFocused();
 });
 
 test('saved app and API editor transitions retain keyboard focus', async ({ page }) => {
@@ -624,8 +647,10 @@ test('webhook configuration stays secondary and New webhook fits a narrow header
   await go(page, '#connections/webhooks');
   const button = route(page).getByRole('button', { name: 'New webhook', exact: true }); await expect(button).toBeVisible();
   const box = (await button.boundingBox())!; expect(box.width).toBeGreaterThan(90); expect(box.height).toBeLessThan(50);
+  await route(page).getByRole('button', { name: /^Signed test deliveries/ }).click();
   await expect(route(page).getByText('Configuration and delivery rules', { exact: true })).toBeVisible();
   await expect(route(page).locator('[data-recued-webhooks-endpoint]')).not.toBeVisible();
+  await route(page).getByRole('button', { name: 'Back to webhooks' }).click();
   await route(page).getByRole('searchbox', { name: 'Search webhooks', exact: true }).fill('no-such-webhook');
   await expect(route(page)).toContainText('No webhooks match these filters.'); await expect(route(page).getByRole('searchbox')).toBeFocused();
 });

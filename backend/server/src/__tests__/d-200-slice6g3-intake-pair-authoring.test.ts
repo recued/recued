@@ -703,15 +703,24 @@ describe('D-200 Slice 6g.3 owner intake/recipe pair authoring', () => {
     });
     expect(pairs.findByEndpoint(ENDPOINT_ID)).toBeNull();
 
+    // A recipe that can sell needs a form that asks for the buyer's email. That the owner has
+    // not named an offer yet changes nothing: they may, after the form is joined.
     const incompatible = buildFixture({
       config: formConfig({ required_visitor_fields: { email: 'optional' } }),
     });
-    incompatible.recipes.set(RECIPE_ID, recipe());
+    incompatible.recipes.set(RECIPE_ID, recipe({ variables: { seller_offer_id: '' } }));
     await expect(bind(incompatible.deps)).rejects.toMatchObject({
       code: 'intake_recipe_pair_incompatible',
       status: 422,
     });
     expect(incompatible.pairs.findByEndpoint(ENDPOINT_ID)).toBeNull();
+  });
+
+  it.each(['optional', 'omit'] as const)('joins a recipe that sells nothing to a form whose email is %s', async (email) => {
+    const { deps, pairs, recipes } = buildFixture({ config: formConfig({ required_visitor_fields: { email } }) });
+    recipes.set(RECIPE_ID, recipe());
+    await expect(bind(deps)).resolves.toMatchObject({ outcome: 'created' });
+    expect(pairs.findByEndpoint(ENDPOINT_ID)).toMatchObject({ binding: { recipe_id: RECIPE_ID } });
   });
 
   it('rejects missing, wrong-kind, revoked, and form-source-drifted endpoints', async () => {

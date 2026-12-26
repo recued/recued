@@ -2117,7 +2117,7 @@ describe('D-227 — an email whose local part renders a known name carries that 
 });
 
 
-describe('a person alias the model wrote without its prefix', () => {
+describe('a readable alias the model wrote without its prefix', () => {
   // Live family-trip run, 2026-10-25: 5 of 11 answers named a traveller as
   // "Person3", and the owner read "Person3's passport expires January 10".
   const family = () => {
@@ -2137,6 +2137,33 @@ describe('a person alias the model wrote without its prefix', () => {
     expect(restoreArgsWithAuthority(authority, { response: '**Person1** and Person2.', tool_calls: [{ tool: 'memory.write', args: { text: 'Person2 renews' } }] }))
       .toEqual({ response: '**Daniel Okafor** and Samuel Bello.', tool_calls: [{ tool: 'memory.write', args: { text: 'Samuel Bello renews' } }] });
     expect(restoreArgsAndKeysWithAuthority(authority, { to: 'Person1' })).toEqual({ to: 'Daniel Okafor' });
+  });
+
+  // Workflows over one appointment, live, 2026-12-25 (deepseek-flash): 45 of 157 answers that named a street wrote
+  // "lunch at Address1"; companies, phones and links lost the prefix beside it.
+  it('restores every kind, with the ending it was shown with or without', () => {
+    const ledger = createLedger('unprefixed-kinds');
+    const shown = ([['name', 'Ada Lindqvist'], ['org', 'Nordwerk GmbH'], ['phone', '+49 30 1234567'], ['address', 'Hauptstraße 5'],
+      ['external_id', 'KD-88123'], ['account_id', 'DE89 3704'], ['email', 'no address'], ['url', 'no link']] as const)
+      .map(([kind, value]) => aliasIdentifierField(ledger, kind, value));
+    expect(shown).toEqual(['pii.Person1', 'pii.Org1', 'pii.Phone1.de', 'pii.Address1', 'pii.Id1', 'pii.Account1', 'pii.Email1', 'pii.Url1']);
+    const said = 'Person1 of Org1, Phone1.de (Phone1), at Address1. Id1, Account1, Email1, Url1';
+    const authority = derivePiiRestoreAuthority(ledger, JSON.stringify(shown));
+    expect(restoreInStringWithAuthority(authority, said))
+      .toBe('Ada Lindqvist of Nordwerk GmbH, +49 30 1234567 (+49 30 1234567), at Hauptstraße 5. KD-88123, DE89 3704, no address, no link');
+    // An ending it was not shown with is none of its own.
+    expect(restoreInStringWithAuthority(authority, 'Phone1.fr, Address1.de')).toBe('Phone1.fr, Address1.de');
+    // The request's own word, in any case, as a field's name or in its text: that one stays, the others come back.
+    for (const own of [{ address1: 'x' }, { note: 'ADDRESS1 of the form' }]) {
+      expect(restoreInStringWithAuthority(derivePiiRestoreAuthority(ledger, JSON.stringify([shown, own])), 'Org1, Address1')).toBe('Nordwerk GmbH, Address1');
+    }
+  });
+
+  it('restores it behind "PII", and with a genitive on it', () => {
+    const { ledger, daniel } = family();
+    const authority = derivePiiRestoreAuthority(ledger, JSON.stringify([daniel]));
+    expect(restoreInStringWithAuthority(authority, 'This is about PII Person1: Person1s Termin.')).toBe('This is about Daniel Okafor: Daniel Okafors Termin.');
+    expect(restoreInStringWithAuthority(authority, 'PII Person2')).toBe('PII Person2');
   });
 
   it('restores it to the name when the request also showed that person\'s address', () => {
@@ -2197,6 +2224,59 @@ describe('a person alias the model wrote without its prefix', () => {
     const { ledger } = family();
     expect(restoreInString(ledger, 'Person1 and pii.Person1')).toBe('Person1 and Daniel Okafor');
     expect(restoreArgs(ledger, { text: 'Person1' })).toEqual({ text: 'Person1' });
+  });
+});
+
+describe('an alias the model wrote without the mark of another casing', () => {
+  // A goal's own turn, live, 2026-12-22 (deepseek-flash, 2 of 2 runs): an email ends "Nora" and the contact is kept as
+  // "nora", so the model was shown `cap_pii.Person1` alone. It wrote `pii.Person1`, and the owner read "Answer
+  // pii.Person1 about the 26 December visit".
+  const nora = () => {
+    const ledger = createLedger('plain-form');
+    expect(getOrAllocate(ledger, 'name', 'nora').alias_value).toBe('pii.Person1');
+    expect(scanContent(ledger, 'Nora').text).toBe('cap_pii.Person1');
+    return ledger;
+  };
+
+  it('restores it to the name as the request showed it, in a reply and in a tool call', () => {
+    const authority = derivePiiRestoreAuthority(nora(), JSON.stringify({ body: 'The letter is still missing. cap_pii.Person1' }));
+    expect(restoreInStringWithAuthority(authority, 'Answer pii.Person1 (cap_pii.Person1), and PII.PERSON1 again.')).toBe('Answer Nora (Nora), and Nora again.');
+    expect(restoreArgsWithAuthority(authority, { tool_calls: [{ tool: 'goal.add_task', args: { title: 'Answer pii.Person1 about the visit' } }] }))
+      .toEqual({ tool_calls: [{ tool: 'goal.add_task', args: { title: 'Answer Nora about the visit' } }] });
+    // And without the prefix too, as before.
+    expect(restoreInStringWithAuthority(authority, 'Person1 wrote.')).toBe('Nora wrote.');
+  });
+
+  it('restores a company shown in another casing the same way', () => {
+    const ledger = createLedger('plain-form-org'); getOrAllocate(ledger, 'org', 'Acme');
+    const shown = scanContent(ledger, 'ACME wrote again').text;
+    expect(shown).toBe('cap_pii.Org1 wrote again');
+    const authority = derivePiiRestoreAuthority(ledger, JSON.stringify({ body: shown }));
+    expect(restoreInStringWithAuthority(authority, 'Call pii.Org1.')).toBe('Call ACME.');
+  });
+
+  it('takes the plain form as it was shown when the request showed both, and the first of several casings', () => {
+    const ledger = nora();
+    const both = derivePiiRestoreAuthority(ledger, JSON.stringify({ rows: ['cap_pii.Person1', 'pii.Person1'] }));
+    expect(restoreInStringWithAuthority(both, 'pii.Person1 and cap_pii.Person1')).toBe('nora and Nora');
+    expect(scanContent(ledger, 'NORA').text).toBe('cap2_pii.Person1');
+    const casings = derivePiiRestoreAuthority(ledger, JSON.stringify({ rows: ['cap2_pii.Person1', 'cap_pii.Person1'] }));
+    expect(restoreInStringWithAuthority(casings, 'pii.Person1')).toBe('NORA');
+  });
+
+  it('leaves what the request did not show, and a literal the owner typed', () => {
+    const ledger = nora(); getOrAllocate(ledger, 'name', 'Samuel Bello');
+    const authority = derivePiiRestoreAuthority(ledger, JSON.stringify({ body: 'cap_pii.Person1' }));
+    expect(restoreInStringWithAuthority(authority, 'pii.Person1, pii.Person2 and pii.Org1')).toBe('Nora, pii.Person2 and pii.Org1');
+    // Their own "pii.Person1" is kept under another number, and comes back as they typed it.
+    const typed = createLedger('plain-form-literal'); const kept = preScanReservePii(typed, 'What does pii.Person1 mean?').value;
+    getOrAllocate(typed, 'name', 'nora'); const seen = scanContent(typed, 'Nora').text;
+    const request = derivePiiRestoreAuthority(typed, JSON.stringify({ user_message: kept, body: seen }));
+    expect(restoreInStringWithAuthority(request, `${kept} It is ${seen}.`)).toBe('What does pii.Person1 mean? It is Nora.');
+  });
+
+  it('is the request authority only: the session ledger still knows each casing as its own', () => {
+    expect(restoreInString(nora(), 'pii.Person1 and cap_pii.Person1')).toBe('nora and Nora');
   });
 });
 
@@ -2517,6 +2597,15 @@ describe('scanContent — an address or URL the ledger does not know', () => {
     expect(restoreInString(l, out.text)).toBe(original);
   });
 
+  it('reads a list of URLs joined by commas as so many, and a comma inside one as part of it', () => {
+    const l = createLedger('u');
+    const original = 'https://a.example/x,https://b.example/y;http://c.example/z|HTTPS://d.example and https://map.example/@52.5,13.4,17z?u=https://e.example';
+    const out = scanContent(l, original);
+    // One alias for all of them until 2026-12-25: a workflow handing on ten sources gave its AI one.
+    expect(out.text).toBe('pii.Url1,pii.Url2;pii.Url3|pii.Url4 and pii.Url5');
+    expect(restoreInString(l, out.text)).toBe(original);
+  });
+
   it('keeps a URL on a KNOWN host in the form its field gets, so a URL never changes alias shape', () => {
     const l = createLedger('u');
     aliasIdentifierField(l, 'url', 'https://acme.example/home');         // host → d1
@@ -2549,5 +2638,80 @@ describe('scanContent — an address or URL the ledger does not know', () => {
     const l = createLedger('u');
     const text = 'Carol Diaz (+44 20 7946 0958) at recued.com';
     expect(scanContent(l, text)).toEqual({ text, replacements: 0 });
+  });
+});
+
+describe('the start of a line, as JSON writes it', () => {
+  // `\n` is two signs in JSON, and the second is a letter. Read as one, it ran into the word after it: a name that begins a
+  // line, as under a letter, was sent in clear, and an address there became that of someone else.
+  const KNOWN = [['name', 'Ada Lindqvist'], ['org', 'Harbour Books'], ['email', 'ada@lindqvist.example'], ['phone', '+14155550199'],
+    ['address', '12 Harbour Street'], ['url', 'https://books.example/ada'], ['external_id', 'cus_9XLm']] as const;
+  const seeded = () => {
+    const l = createLedger('line-start');
+    for (const [kind, value] of KNOWN) aliasIdentifierField(l, kind, value);
+    return l;
+  };
+
+  it.each(['\n', '\r\n', '\t', '\n\n'])('a text and its JSON are hidden alike, after %j', (sign) => {
+    for (const value of [...KNOWN.map(([, known]) => known), 'josé@elsewhere.example', 'https://elsewhere.example/a?key=1']) {
+      const text = `Best,${sign}${value}${sign}Thanks`, plain = scanContent(seeded(), text).text, l = seeded();
+      const packed = scanContent(l, JSON.stringify({ body: text })).text;
+      expect(plain, value).not.toContain(value);
+      expect(JSON.parse(packed), value).toEqual({ body: plain });
+      expect(restoreInString(l, packed), value).toBe(JSON.stringify({ body: text }));
+    }
+  });
+
+  it('a known contact that begins a line is seeded from the JSON too', () => {
+    const seededBy = (text: string) => {
+      const l = createLedger('line-start');
+      seedKnownValuesFromContent(l, text, buildKnownValueIndex([{ kind: 'name', value: 'Ada Lindqvist' }]), []);
+      return [...l.byKindRealValue.values()].map((entry) => entry.real_value);
+    };
+    expect(seededBy(JSON.stringify('Best,\nAda Lindqvist'))).toEqual(['Ada Lindqvist']);
+    expect(seededBy('Best,nAda Lindqvist')).toEqual([]);
+  });
+
+  // The owner read `pii.Person1` in the answer when no other line of the packet had it.
+  it('a stand-in the AI saw only there is put back in its answer', () => {
+    for (const [kind, value] of KNOWN) {
+      const l = createLedger('line-start'), alias = aliasIdentifierField(l, kind, value);
+      const authority = derivePiiRestoreAuthority(l, JSON.stringify({ role: 'user', content: `Best,\n${alias}\nThanks` }));
+      expect(restoreInStringWithAuthority(authority, `It is from ${alias}.`), kind).toBe(`It is from ${value}.`);
+    }
+  });
+});
+
+describe('an ending right behind a stand-in', () => {
+  // German and Swedish hang one on a name, and an AI hangs it on the code: in 7 of 28 answers (deepseek-flash, 2026-12-25).
+  // The owner read "pii.Person1s Termin".
+  const seeded = () => {
+    const l = createLedger('ending');
+    expect([aliasIdentifierField(l, 'name', 'Ada Lindqvist'), aliasIdentifierField(l, 'org', 'Harbour')]).toEqual(['pii.Person1', 'pii.Org1']);
+    return l;
+  };
+
+  it.each([
+    ['pii.Person1s Termin', 'Ada Lindqvists Termin'],
+    ['Idag: pii.Person1s m\u00f6te, pii.Org1s faktura', 'Idag: Ada Lindqvists m\u00f6te, Harbours faktura'],
+    ['die pii.Person1schen Fotos', 'die Ada Lindqvistschen Fotos'],
+    // As before: these signs never stood in the way.
+    ["pii.Person1's visit, pii.Person1:n luona, pii.Person1-vel", "Ada Lindqvist's visit, Ada Lindqvist:n luona, Ada Lindqvist-vel"],
+  ])('%j is read as a name with its ending', (answer, read) => {
+    const l = seeded();
+    expect(restoreInString(l, answer)).toBe(read);
+    expect(restoreInStringWithAuthority(derivePiiRestoreAuthority(l, '{"with":"pii.Person1","from":"pii.Org1"}'), answer)).toBe(read);
+    expect(containsPiiAliasToken(answer)).toBe(true);
+  });
+
+  it('a digit there is part of the number, so it is another one', () => {
+    expect(restoreInString(seeded(), 'pii.Person12, pii.Person12s, pii.Org10')).toBe('pii.Person12, pii.Person12s, pii.Org10');
+  });
+
+  it('words of the owner\'s own that look so stay their own', () => {
+    const l = createLedger('ending'), own = preScanReservePii(l, { note: 'What does pii.Person1s mean?' }).value as { note: string };
+    const alias = aliasIdentifierField(l, 'name', 'Ada Lindqvist');
+    expect(restoreInString(l, own.note)).toBe('What does pii.Person1s mean?');
+    expect(restoreInString(l, `${alias}s Termin`)).toBe('Ada Lindqvists Termin');
   });
 });

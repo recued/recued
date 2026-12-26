@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { CustomerRequestClock } from './customer-request-clock.js';
 
 const remaining = (expiresAt: number, now: number): string => {
@@ -19,7 +20,7 @@ export const customerRequestExpiry = (doc: Document, expiresAt: number, clock?: 
   if (clock) clocks.set(root,clock);
   const label = doc.createElement('span'); label.textContent = 'Customer link expires '; root.appendChild(label);
   const time = doc.createElement('time'); time.dateTime = new Date(expiresAt).toISOString();
-  time.textContent = new Date(expiresAt).toLocaleString(undefined, { timeZoneName: 'short' }); root.appendChild(time);
+  time.textContent = formatClientDateTime(expiresAt); root.appendChild(time);
   const left = doc.createElement('span'); left.setAttribute('data-customer-request-remaining', '');
   left.textContent = ` · ${remaining(expiresAt, nowFor(root))}.`; root.appendChild(left); return root;
 };

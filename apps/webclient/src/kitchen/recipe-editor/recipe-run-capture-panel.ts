@@ -1,8 +1,9 @@
+import { formatClientTime, counted } from '@recued/ui-shared';
 import { regressionObject, parseRecipeRegressionCases,
   type RecipeRunCaptureRead, type RecipeRunCaptureSummary, type RecipeRunCaptureImport,
   type RecipeRegressionRead, type RecipeRunCaptureRequest } from '@recued/contracts';
 import type { RecipeRunCaptureCaller } from './recipe-run-capture-caller.js';
-import { serializeLogsRunAddress } from '../../shell/route.js';
+import { serializeLogsRunAddress, serializeRecipeRunsAddress } from '../../shell/route.js';
 import type { RecipeRegressionCaller } from './recipe-regression-caller.js';
 import { RECIPE_EDITOR_DESKTOP_MEDIA } from './editor-panels.js';
 
@@ -89,7 +90,7 @@ export const createRecipeRunCapturePanel = (options: { document: Document; recip
       body.append(notices,setup);
       const list = node('ul'); list.style.cssText = 'min-width:0;padding-inline-start:20px';
       for (const capture of captures) {
-        const row = node('li'); row.append(node('span',`${new Date(capture.created_at).toLocaleTimeString()} · ${capture.state}`
+        const row = node('li'); row.append(node('span',`${formatClientTime(capture.created_at)} · ${capture.state}`
           + `${capture.trial === true ? ' · from your trial before you saved it' : capture.scheduled ? ' · from a schedule' : ''} `));
         if (capture.trial === true) row.setAttribute('data-capture-trial',capture.state);
         row.append(button('Review capture',() => { void load(capture.capture_id, 'review'); }));
@@ -107,15 +108,16 @@ export const createRecipeRunCapturePanel = (options: { document: Document; recip
       }
       const evidence = node('div'); evidence.className = 'recipe-editor-capture-evidence';
       const overview = node('div'); overview.className = 'recipe-editor-capture-overview';
-      const metadata = node('p',`Capture ${selected.capture.capture_id}. Expires ${new Date(selected.capture.expires_at).toLocaleTimeString()}.`);
+      const metadata = node('p',`Capture ${selected.capture.capture_id}. Expires ${formatClientTime(selected.capture.expires_at)}.`);
       metadata.setAttribute('data-capture-review-start','');
       overview.append(metadata);
       if (selected.capture.run_outcome) {
         const outcome = node('div'); outcome.className = 'recipe-editor-capture-outcome';
         outcome.append(node('p',`Live run outcome: ${selected.capture.run_outcome}. This is separate from whether a test draft was captured.`));
         if (!failedRunId) {
-          const logs = node('a','Open Logs for run details');
-          logs.href = '#logs';
+          const { run_id: runId, recipe_id: recipeId } = selected.capture;
+          const logs = node('a',runId ? 'Open run in Logs' : 'Open Logs for run details');
+          logs.href = runId ? serializeLogsRunAddress({ runId }) : serializeRecipeRunsAddress(recipeId);
           outcome.append(logs);
         }
         overview.append(outcome);
@@ -130,7 +132,7 @@ export const createRecipeRunCapturePanel = (options: { document: Document; recip
         pre.tabIndex = 0;
         pre.style.cssText = 'min-width:0;max-width:100%;max-height:24rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere';
         definition.append(pre);
-        evidence.append(definition,node('p',`Recorded recipe digest: ${draft.source_recipe_digest}. Test recipe digest: ${draft.recipe_digest}. ${draft.redactions.length} redaction locations listed. ${draft.checks_omitted} checks omitted by the case limit.`));
+        evidence.append(definition,node('p',`Recorded recipe digest: ${draft.source_recipe_digest}. Test recipe digest: ${draft.recipe_digest}. ${counted(draft.redactions.length, 'redaction location')} listed. ${counted(draft.checks_omitted, 'check')} omitted by the case limit.`));
         if (draft.redactions.length) {
           const redactions = node('pre',draft.redactions.join('\n'));
           redactions.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere';

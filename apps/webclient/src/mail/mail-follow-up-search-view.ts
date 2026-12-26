@@ -1,5 +1,5 @@
 import { MAIL_FOLLOW_UP_STATES, MAIL_FOLLOW_UP_LABELS, mailFollowUpHref, mailFollowUpLabel, type MailFollowUp } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
 import { followUpResultHref, type MailFollowUpSearchState } from './mail-follow-up-search.js';
 
@@ -25,7 +25,7 @@ export const renderFollowUpSearch = (state: MailFollowUpSearchState | undefined,
     ${state.matches.map(watch => `<article class="rq-row"><a class="rq-row-btn" href="${e(followUpResultHref(watch))}" ${actionAttr}="${SEARCH_OPEN_FOLLOW_UP}" ${SEARCH_FOLLOW_UP_ID}="${e(watch.id)}" aria-label="Open follow-up ${e(watch.subject || '(No subject)')}"${blocked}>
       <span class="rq-row-title">${renderSearchHighlights(watch.subject || '(No subject)', state.query)}</span>
       <span class="rq-row-excerpt">${renderSearchHighlights(mailFollowUpLabel(watch), state.query)} · ${renderSearchHighlights(watch.mail_ref.slug, state.query)}</span>
-      <span class="rq-row-when">${e(followUpActionLabel(watch))} · Check time <time datetime="${new Date(watch.check_at).toISOString()}">${e(new Date(watch.check_at).toLocaleString())}</time></span></a>
+      <span class="rq-row-when">${e(followUpActionLabel(watch))} · Check time <time datetime="${new Date(watch.check_at).toISOString()}">${e(formatClientDateTime(watch.check_at, { includeSeconds: false }))}</time></span></a>
       ${['waiting', 'needs_attention', 'draft_ready'].includes(watch.state) ? `<a class="rq-retry" href="${e(mailFollowUpHref(watch.id))}" ${actionAttr}="${SEARCH_MANAGE_FOLLOW_UP}" ${SEARCH_FOLLOW_UP_ID}="${e(watch.id)}" aria-label="Check or snooze ${e(watch.subject || '(No subject)')}"${blocked}>Check or snooze</a>` : ''}</article>`).join('')}
     ${state.loaded && !state.matches.length && !state.next_cursor && !state.error && !pending ? '<p class="rq-hint">No reply watches match these filters.</p>' : ''}
     ${state.next_cursor && !pending ? '<p class="rq-subtle">More saved watches remain to be searched.</p>' : ''}

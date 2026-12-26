@@ -18,7 +18,10 @@ import {
   QUICKBOOKS_OAUTH_SCOPES,
   QUICKBOOKS_API_BASE_PRODUCTION,
   QUICKBOOKS_API_BASE_SANDBOX,
+  findEndpointCandidates,
+  type ConnectionRequirement,
   type ConnectionVendorProvider,
+  type ConnectionView,
 } from '../index.js';
 
 describe('SMB-finance slice 1b — QuickBooks provider', () => {
@@ -105,5 +108,28 @@ describe('realm_base validation', () => {
     expect(issues.some((i) => i.includes('realm_base.production'))).toBe(true);
     expect(issues.some((i) => i.includes('realm_base.sandbox'))).toBe(true);
     expect(issues.some((i) => i.includes('{realm_id}'))).toBe(true);
+  });
+});
+
+/** ⛔ Recued's form offers “sandbox”, Intuit gives keys for a test company to everybody and for a real one only after a questionnaire, and the pack that calls
+ *  QuickBooks never offered such a connection: test companies have a host of their own. */
+describe('a pack that calls QuickBooks takes a test company as well as a real one', () => {
+  const needs: ConnectionRequirement = {
+    authority: 'appcenter.intuit.com',
+    api_base: 'https://quickbooks.api.intuit.com/v3/company/REALM_ID',
+    vendor: 'quickbooks',
+    identity_endpoint: 'https://quickbooks.api.intuit.com/v3/company/REALM_ID/companyinfo/REALM_ID',
+    auth: { type: 'oauth2_refresh', authorize_url: QUICKBOOKS_OAUTH_AUTHORIZE_URL, token_endpoint: QUICKBOOKS_OAUTH_TOKEN_URL },
+  };
+  const row = (name: string, base_url: string): ConnectionView => ({ name, kind: 'api', display_name: name, base_url, auth_type: 'oauth2_refresh' } as ConnectionView);
+  const named = (requirement: ConnectionRequirement, ...rows: ConnectionView[]): string[] => findEndpointCandidates(requirement, rows).map((one) => one.name);
+
+  it('offers both, and nothing that only looks like QuickBooks', () => {
+    expect(named(needs, row('real', `${QUICKBOOKS_API_BASE_PRODUCTION}/v3/company/1`), row('test', `${QUICKBOOKS_API_BASE_SANDBOX}/v3/company/2`), row('not-it', 'https://quickbooks.api.intuit.com.example.test/v3/company/3'), row('other', 'https://api.xero.com')))
+      .toEqual(['real', 'test']);
+  });
+
+  it('a pack that calls another address of the same vendor is not offered either', () => {
+    expect(named({ ...needs, api_base: 'https://api.intuit.com/quickbooks/v4' }, row('real', `${QUICKBOOKS_API_BASE_PRODUCTION}/v3/company/1`), row('test', `${QUICKBOOKS_API_BASE_SANDBOX}/v3/company/2`))).toEqual([]);
   });
 });

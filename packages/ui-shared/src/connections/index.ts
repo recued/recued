@@ -75,6 +75,13 @@ export {
   type ConnectionEditDialogPatch,
 } from './payload.js';
 export {
+  freeConnectionName,
+  startingWithAFreeName,
+  takenConnectionName,
+  valuesThatKeepBoth,
+  type ConnectionsTakenNameState,
+} from './taken-name.js';
+export {
   renderEngagementHealthPanel,
   ENGAGEMENT_HEALTH_PANEL_STYLES,
   type EngagementHealthPanelProps,
@@ -93,6 +100,7 @@ export {
 // connection. Pure projections; the security properties the server established
 // are preserved HERE or they are lost.
 export {
+  MCP_PROGRAM_DOWNLOAD_NOTE,
   mcpPackBadge,
   mcpPackReviewView,
   packRemovalMessage,

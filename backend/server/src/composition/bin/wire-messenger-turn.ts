@@ -289,9 +289,18 @@ export const composeMessengerTurnIngest = (
       // D-408 slice 7 — only the connection's enrolled owner (D-238) may be answered with a reply draft. A
       // conversation is not a person: anyone else in a group, or a connection that bound no owner, is not offered one.
       const ownerVerified = credential.expected_sender !== undefined && parsed?.from === credential.expected_sender;
+      // 2026-12-24 — the first thing an owner ever wrote on Telegram was a reply to "Close the day". No conversation held
+      // that message, so the model read "Posted the parcel, …" and not what it answered, and the day was not recorded.
+      const keepOwn = async (id: string) => {
+        if (!bridge || !mirrored(vendor)) return undefined;
+        const quoted = parsed?.replied_to ?? await transports[vendor].readMessage?.({ recipient: credential.recipient, token: credential.token, vendor_message_id: id });
+        return quoted !== undefined && quoted.from === await accountFor.senderId(vendor, credential.token)
+          ? bridge.keepNotice(command.session_id, vendor, id, quoted) : undefined;
+      };
       const replyContext = replyTo
         ? (await bridge?.nativeReply(command.session_id, vendor, replyTo))
-          ?? await queue.nativeReply(command.session_id, vendor, replyTo) : undefined;
+          ?? await queue.nativeReply(command.session_id, vendor, replyTo)
+          ?? await keepOwn(replyTo) : undefined;
       // D-408 slice 7c — the enrolled owner's "Save", replying to a Chat answer, keeps its reply as a formal draft.
       // The owner's own step, as the app's button is: no model runs, and the answer says what was saved.
       const saveTarget = deps.saveReplyDraft ? replyDraftSaveTarget(ownerVerified, replyContext, inbound.text) : undefined;

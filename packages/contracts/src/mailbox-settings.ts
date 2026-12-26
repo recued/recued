@@ -27,6 +27,9 @@
  *  engine. One definition for both ends. */
 
 import { KERNEL_OP_REGISTRY } from './kernel-op-registry.js';
+import {
+  holdsText, isRecord, stepOperation, valueOrigins, wiredSteps, type HandOns, type WiredStep,
+} from './value-origins.js';
 
 /** What a setting names: a mailbox (`data.mail.<name>`) or a calendar
  *  (`data.calendar.<name>`). */
@@ -61,6 +64,8 @@ export const MAILBOX_ARGUMENT_OPS: Readonly<Record<string, MailboxArgument>> = {
   'core.mail.get': mailRead('slug'),
   'core.mail.body-read': mailRead('slug'),
   'core.mail.thread-read': mailRead('slug'),
+  'core.mail.forward-compose': mailRead('slug'),
+  'core.mail.attachments-read': mailRead('slug'),
   'core.mail.email.get': mailRead('slug'),
   'core.mail.email.list': mailRead('slug'),
   'core.mail.email.search': mailRead('slug'),
@@ -72,6 +77,7 @@ export const MAILBOX_ARGUMENT_OPS: Readonly<Record<string, MailboxArgument>> = {
   'core.mail.hand-to-ai-automation': mailRead('slug'),
   'core.mail.send': mailSend,
   'core.mail.notify-booking-visitor': mailSend,
+  'core.mail.document-reminder.send': mailSend,
   'core.data.calendar.get': calendar,
   'core.data.calendar.list': calendar,
   'core.data.calendar.search': calendar,
@@ -102,70 +108,14 @@ const opOfIngredient: ReadonlyMap<string, string> = new Map(
     .map((entry) => [entry.backing_slug!, entry.op]),
 );
 
-type Step = Record<string, unknown>;
-
-const CONFIG_REF = /^\{\{config\.([A-Za-z0-9_-]+)\}\}$/;
-const STEP_REF = /^\{\{step\.([A-Za-z0-9_-]+)(?:\.([A-Za-z0-9_-]+))?\}\}$/;
-/** How many pass-through steps a value is followed through. The shipped
- *  recipes need one; a longer chain is most likely not a plain hand-on. */
-const MAX_HOPS = 3;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-
-/** The settings a value comes from, followed through the steps that hand a
- *  setting on unchanged when it is set. */
-const settingsBehind = (
-  value: unknown,
-  steps: ReadonlyMap<string, Step>,
-  hops: number,
-): string[] => {
-  if (typeof value !== 'string') return [];
-  const setting = CONFIG_REF.exec(value);
-  if (setting !== null) return [setting[1]!];
-  const ref = STEP_REF.exec(value);
-  if (ref === null || hops >= MAX_HOPS) return [];
-  const step = steps.get(ref[1]!);
-  if (step === undefined) return [];
-  const field = ref[2];
-  const next = (inner: unknown): string[] => settingsBehind(inner, steps, hops + 1);
-  // `defaults` is read a field at a time (`{{step.<id>.<field>}}`); every other
-  // step here is read whole.
-  if (step.transform === 'defaults') {
-    const entry = field !== undefined && isRecord(step.fields) ? step.fields[field] : undefined;
-    return isRecord(entry) ? [...next(entry.value), ...next(entry.fallback)] : [];
-  }
-  if (field !== undefined) return [];
-  switch (step.transform) {
-    case 'trim':
-      return next(step.input);
-    case 'default':
-      return [...next(step.value), ...next(step.fallback)];
-    case 'coalesce':
-      return Array.isArray(step.values) ? step.values.flatMap(next) : [];
-    default:
-      return [];
-  }
-};
-
-/** A step's operation, by its id or by the ingredient it was lowered onto, and
- *  the arguments it is given. */
-const operationOf = (step: Step): { op: string; args: Record<string, unknown> } | null => {
-  if (typeof step.op === 'string') {
-    return { op: step.op, args: isRecord(step.args) ? step.args : {} };
-  }
-  if (typeof step.ingredient === 'string') {
-    const op = opOfIngredient.get(step.ingredient);
-    if (op !== undefined) return { op, args: isRecord(step.input) ? step.input : {} };
-  }
-  return null;
-};
+/** How far a mailbox's name is followed. The shipped recipes need one step. */
+const FOLLOW: HandOns = { hops: 3 };
 
 /** The mailbox or calendar a step names, and the value that names it. */
 const mailboxArgumentOf = (
-  step: Step,
+  step: WiredStep,
 ): { readonly use: Omit<MailboxArgument, 'arg'>; readonly value: unknown } | null => {
-  const operation = operationOf(step);
+  const operation = stepOperation(step, (slug) => opOfIngredient.get(slug));
   if (operation === null) return null;
   if (operation.op === TIME_RELATIVE_WATCH) {
     const watched = operation.args.collection;
@@ -180,16 +130,6 @@ const mailboxArgumentOf = (
     : { use: { collection: argument.collection, sends: argument.sends }, value: operation.args[argument.arg] };
 };
 
-/** A declaration that holds a name typed or chosen as text: no value (`null`),
- *  a text default, or a hint of a text type. A setting of any other type (a
- *  choice of the author's, a number, a template) keeps its own control. */
-const holdsText = (declaration: unknown): boolean => {
-  if (declaration === null || typeof declaration === 'string') return true;
-  if (!isRecord(declaration)) return false;
-  const type = declaration.type;
-  return type === undefined || type === 'string' || type === 'text' || type === 'connection';
-};
-
 /** The settings of `recipe` that name one of the owner's mailboxes or
  *  calendars, in the order the recipe declares them. A setting that names a
  *  mailbox in one step and a calendar in another names neither: it is left
@@ -197,17 +137,15 @@ const holdsText = (declaration: unknown): boolean => {
 export const recipeMailboxSettings = (recipe: unknown): MailboxSetting[] => {
   if (!isRecord(recipe)) return [];
   const variables = isRecord(recipe.variables) ? recipe.variables : {};
-  const steps: Step[] = (['prefetch_steps', 'steps', 'trigger_steps'] as const)
-    .flatMap((list) => (Array.isArray(recipe[list]) ? recipe[list] as unknown[] : []))
-    .filter(isRecord);
-  const byId = new Map<string, Step>();
-  for (const step of steps) if (typeof step.id === 'string') byId.set(step.id, step);
+  const { steps, byId } = wiredSteps(recipe);
 
   const uses = new Map<string, { collections: Set<MailboxCollection>; sends: boolean }>();
   for (const step of steps) {
     const named = mailboxArgumentOf(step);
     if (named === null) continue;
-    for (const key of settingsBehind(named.value, byId, 0)) {
+    for (const origin of valueOrigins(named.value, byId, FOLLOW)) {
+      if (origin.from !== 'setting') continue;
+      const { key } = origin;
       if (!Object.hasOwn(variables, key) || !holdsText(variables[key])) continue;
       const use = uses.get(key) ?? { collections: new Set<MailboxCollection>(), sends: false };
       use.collections.add(named.use.collection);

@@ -70,6 +70,8 @@ export interface RunRegistration {
   /** Session-scoping for the active list (§7b). Absent for unattended runs. */
   session_id?: string;
   started_at: number;
+  /** When a schedule's run that comes late was due (`BackfillMetadata.due_at`). */
+  due_at?: number;
   /** Abort the caller-facing run await — the external-io/`ai` kill path (no
    *  inference cancel; the draining result is tombstoned by the commit
    *  Gateway). Invoked by `kill` after any subprocess SIGKILL. */
@@ -281,6 +283,11 @@ export class InFlightRegistry {
    *  the engine returns, before any post-engine await. */
   isActive(run_id: string): boolean {
     return this.runs.has(run_id);
+  }
+
+  /** When a running run was due, for one that a schedule started late. */
+  dueAt(run_id: string): number | undefined {
+    return this.runs.get(run_id)?.due_at;
   }
 
   /** Count of runs currently on the active-list — every owner / MCP / chat /

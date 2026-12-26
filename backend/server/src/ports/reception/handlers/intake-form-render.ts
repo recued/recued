@@ -521,8 +521,9 @@ export const renderIntakeFormSuccessHtml = (input: {
    *  `d-200-slice6g2`). Absent (or empty) blocks leave the page byte-identical
    *  to before, so an UNPAIRED form — the D-149 default — is unaffected. */
   render?: ReadonlyArray<ReceptionOutputBlock> | null;
+  timeZone?: string;
 }): string => {
-  const renderedBlocks = renderReceptionOutputBlocks(input.render);
+  const renderedBlocks = renderReceptionOutputBlocks(input.render, input.timeZone);
   const blocksSection = renderedBlocks.length > 0
     ? `<div class="rcp-section">
 ${renderedBlocks}

@@ -139,6 +139,10 @@ export type RecipeErrorCode =
   | 'API_SERVER_ERROR'
   | 'API_NOT_FOUND'
   | 'API_FORBIDDEN'
+  /** D-428 § 5.3 — the app was reached, and its answer says no to a change: HTTP 200 with the refusal inside it
+   *  (GraphQL: `userErrors`, `didSucceed: false`, no data beside `errors`). Never `NETWORK_ERROR`, whose copy
+   *  sends the reader to their own connection and a peer back to try the same again. */
+  | 'API_REFUSED'
   | 'STEP_TIMEOUT'
   /** Write/admin/destructive call whose outcome could not be confirmed from
    *  the client side. The request may or may not have succeeded server-side.
@@ -361,6 +365,29 @@ export type RecipeErrorCode =
    *  supply an SMTP block. Re-enroll the mail account with send
    *  enabled (Settings → Connections → Mail → Edit). */
   | 'MAIL_SEND_NOT_CAPABLE'
+  /** D-348 slice 1 — `core.mail.forward-compose` refused THIS email: no mailbox
+   *  holds it now, it is too long to quote whole, one of its files is not saved on
+   *  the server or is too big to send, or the server is paused. A refusal about the
+   *  mailbox itself keeps its own code (`MAIL_SEND_NOT_CAPABLE`, `NOT_CONFIGURED`),
+   *  so an automation stops for those; this one tells the owner and keeps it
+   *  running, since the next email may forward. The message says which. */
+  | 'MAIL_FORWARD_UNAVAILABLE'
+  /** D-348 §8.7, ruled 2026-12-20 — a read that asked for its email
+   *  (`missing: 'refuse'` on `core.mail.get` / `core.mail.attachments-read`)
+   *  found no such email in that mailbox: deleted or moved before the run read
+   *  it. So a recipe that saves an email's files or makes a task from it is
+   *  heard of when its email is gone, as an armed forward is: the owner is told
+   *  and the automation keeps running, since the next email may be there. A
+   *  `fail_on` could not do it: its stop is `not_a_failure`, never reported. */
+  | 'MAIL_MESSAGE_GONE'
+  /** D-417 slice 2 — THIS file cannot be used now: it was deleted, moved or
+   *  renamed before the run took it, it is too big to save or to email, its
+   *  stored bytes are damaged, or it did not pass the virus check its recipe
+   *  asks for. The message says which. An automation a file starts takes another
+   *  file next time, so the owner is told and it keeps running, as with
+   *  `MAIL_MESSAGE_GONE`. A refusal about the folder or the mailbox keeps its own
+   *  code: it holds for every file, so the automation stops for it. */
+  | 'FILE_UNAVAILABLE'
   /** Provider-side 401 / 403 on the send call. Token revoked,
    *  scopes dropped, or password rotated. Re-enroll the mail
    *  account to refresh credentials. */
@@ -595,6 +622,7 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   API_SERVER_ERROR: 'error',
   API_NOT_FOUND: 'error',
   API_FORBIDDEN: 'error',
+  API_REFUSED: 'error',
   STEP_TIMEOUT: 'error',
   ACTION_DELIVERY_UNCERTAIN: 'error',
   TRANSFORM_ERROR: 'error',
@@ -655,6 +683,9 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   CONNECTION_PICKER_INVALID: 'fatal',
   // D-127 P1.2 — mail-send error taxonomy.
   MAIL_SEND_NOT_CAPABLE: 'error',
+  MAIL_FORWARD_UNAVAILABLE: 'error',
+  MAIL_MESSAGE_GONE: 'error',
+  FILE_UNAVAILABLE: 'error',
   MAIL_SEND_AUTH_FAILED: 'error',
   MAIL_SEND_RECIPIENT_INVALID: 'error',
   MAIL_SEND_MESSAGE_REFUSED: 'error',
@@ -787,6 +818,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   API_SERVER_ERROR: 'The provider returned a server error. Try again in a few minutes.',
   API_NOT_FOUND: 'The record this recipe expected was not found at the provider.',
   API_FORBIDDEN: 'The provider refused this call. The credential may not have the right permission.',
+  API_REFUSED: 'The app was reached and said no to this change. This is not a connection problem: correct what its answer names, and look at the current state there before you try again.',
   STEP_TIMEOUT: 'A step timed out. The provider may be slow, or the step needs a longer timeout.',
   ACTION_DELIVERY_UNCERTAIN: 'Recued could not confirm whether the change reached the provider. Check your CRM before retrying so you do not duplicate the write.',
   TRANSFORM_ERROR: 'A transform failed. Open the step to see which value did not match what the transform expected.',
@@ -825,7 +857,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   CRASH_LOOP_ACTIVE: 'The server has restarted too often and paused user-class writes. Run server.resetCrashLoop or check the logs.',
   COLLECTION_NOT_FOUND: 'A collection this recipe needs is not registered on the server. Add it under Server → Collections.',
   COLLECTION_SOURCE_UNREACHABLE: 'A collection source is unreachable. Reconnect from Server → Collections to resume the sync.',
-  WEBHOOK_UNAVAILABLE: 'Inbound webhooks need a public address or a tunnel. In config.toml, set webhooks_enabled = true under [bootstrap] and "collection.webhook.public_reachable" = true under [runtime].',
+  WEBHOOK_UNAVAILABLE: 'Webhooks from the internet need a public address or a tunnel. In config.toml, set webhooks_enabled = true under [bootstrap] and "collection.webhook.public_reachable" = true under [runtime].',
   TRIGGER_PATTERN_INVALID: 'The trigger pattern did not parse. Check the operator and the namespace path.',
   TRIGGER_RECIPE_NOT_INSTALLED: 'The recipe a trigger points to is not installed. Reinstall it or remove the trigger.',
   ARCHIVE_JOB_UNKNOWN: 'That archive job is unknown. It may have completed and aged out.',
@@ -846,6 +878,9 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   CONNECTION_PICKER_INVALID: 'This connection ingredient does not bind its connection field to a config picker. The author needs to use {{config.<X>}}.',
   // D-127 P1.2 — mail-send error taxonomy.
   MAIL_SEND_NOT_CAPABLE: 'This mail account is not configured to send. Re-enroll it with sending enabled, or pick a different mail account.',
+  MAIL_FORWARD_UNAVAILABLE: 'This email could not be forwarded whole, so nothing was sent. The message says why. Open it in Mail to forward it yourself.',
+  MAIL_MESSAGE_GONE: 'That mailbox holds no such email now: it may have been deleted or moved. Nothing was done with it.',
+  FILE_UNAVAILABLE: 'That file cannot be used now, so nothing was done with it. The message says why.',
   MAIL_SEND_AUTH_FAILED: 'The mail account refused the send. Reconnect the account from Settings → Connections.',
   MAIL_SEND_RECIPIENT_INVALID: 'A recipient address was rejected by the mail provider. Check the addresses for typos.',
   MAIL_SEND_MESSAGE_REFUSED: 'The mail provider refused this message as it was written, so nothing was sent. Sending it again would be refused the same way.',
@@ -1000,6 +1035,7 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   API_SERVER_ERROR: 'environment',
   API_NOT_FOUND: 'environment',
   API_FORBIDDEN: 'choice',
+  API_REFUSED: 'environment',
   STEP_TIMEOUT: 'environment',
   ACTION_DELIVERY_UNCERTAIN: 'environment',
   TRANSFORM_ERROR: 'choice',
@@ -1056,6 +1092,9 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   CONNECTION_KIND_MISSING_FIELD: 'choice',
   CONNECTION_PICKER_INVALID: 'choice',
   MAIL_SEND_NOT_CAPABLE: 'choice',
+  MAIL_FORWARD_UNAVAILABLE: 'environment',
+  MAIL_MESSAGE_GONE: 'environment',
+  FILE_UNAVAILABLE: 'environment',
   MAIL_SEND_AUTH_FAILED: 'environment',
   MAIL_SEND_RECIPIENT_INVALID: 'choice',
   // Recued wrote the message the provider refused: not the recipe's choice.

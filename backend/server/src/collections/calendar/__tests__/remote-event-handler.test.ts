@@ -13,7 +13,7 @@ import { createLocalCalendarProvider, LOCAL_CALENDAR_CAPS } from '../local-provi
 import type { CalendarProvider, ProviderEventEditContext, ProviderEventPayload } from '../provider.js';
 import { getOwnerCalendarEvent } from '../invitation-handler.js';
 import { checkOwnerCalendarEventDeletion, deleteOwnerCalendarEvent, updateOwnerCalendarEvent } from '../remote-event-handler.js';
-import { createOwnerCalendarEvent, listCalendarEventDestinations } from '../event-create-handler.js';
+import { createOwnerCalendarEvent, listCalendarEventDestinations, ownerRepeatingEvents } from '../event-create-handler.js';
 import { createCalendarEventCreationStore } from '../../../storage/calendar-event-creations.js';
 import { createPreapprovalCodec } from '../../../storage/preapproval-codec.js';
 import { createReceptionAvailabilityPolls } from '../../../reception-availability-poll.js';
@@ -23,6 +23,7 @@ import { createReminderDelivery } from '../../../reminders/reminder-delivery.js'
 import { makeReminderHandlers } from '../../../reminders/reminder-rpc-handler.js';
 import { wireReminderDispatchers } from '../../../composition/bin/wire-reminders.js';
 import { createReminderStore } from '../../../storage/reminder-store.js';
+import { ownerCalendarWriter } from '../../../situations/occasion-calendar-sync.js';
 
 const NOW = Date.parse('2026-10-30T16:00:00Z');
 const ref = { slug: 'work', source_id: 'event-1' };
@@ -164,6 +165,49 @@ it('writes only supported fields to the original calendar and preserves event, g
   expect(create).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
 });
 
+it('sends an alert changed alone with no mail to the guests, and "no alert" to an event on its calendar’s default', async () => {
+  context.editable_fields = [...context.editable_fields!, 'alert_minutes'];
+  const { reminders: _default, ...event } = remote.event;
+  remote = { ...remote, event };
+  await collection.applyVerifiedUpsert(remote);
+  const none = await request({ alert_minutes: null });
+  expect((await updateOwnerCalendarEvent(deps(), none)).event.alerts).toEqual([]);
+  expect(provider.updateEvent).toHaveBeenLastCalledWith(expect.objectContaining({ patch: { reminders: [] }, notify_attendees: false }));
+  // Said again, as after a lost answer, it is read and not sent.
+  expect((await updateOwnerCalendarEvent(deps(), none)).event.alerts).toEqual([]);
+  expect(provider.updateEvent).toHaveBeenCalledTimes(1);
+  await updateOwnerCalendarEvent(deps(), await request({ alert_minutes: 30, location: 'Room 4' }));
+  expect(provider.updateEvent).toHaveBeenLastCalledWith(expect.objectContaining({ patch: { reminders: [{ method: 'popup', minutes: 30 }], location: 'Room 4' }, notify_attendees: true }));
+  // Recued's usual alert is not this calendar's to keep.
+  await expect(updateOwnerCalendarEvent(deps(), await request({ alert_minutes: 'usual' }))).rejects.toMatchObject({ code: 'invalid_args' });
+  expect(provider.updateEvent).toHaveBeenCalledTimes(2);
+});
+
+it('is told that an occasion with no alert of its own has none, or its default would come as well', async () => {
+  provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'team', name: 'Team' }]);
+  const write = vi.spyOn(provider, 'createEvent').mockImplementation(async (_calendar, event, beforeSend) => { beforeSend?.(); return invitationPayload(event); });
+  const writer = ownerCalendarWriter({ calendar: deps(), creations: createCalendarEventCreationStore(db) });
+  expect(writer.noAlert('work')).toBeNull();
+  await writer.create({ slug: 'work', calendar_id: 'team', name: 'Team' }, '1f0e0d0c-0b0a-4908-8706-050403020100', { summary: 'Lunch', description: '', location: '',
+    start_at: NOW, end_at: NOW + HOUR, timezone: 'UTC', is_all_day: false, marked_private: false, alert_minutes: null });
+  expect(write.mock.calls[0]?.[1]).toMatchObject({ summary: 'Lunch', reminders: [] });
+  context.editable_fields = [...context.editable_fields!, 'alert_minutes'];
+  await writer.update('work', 'event-1', { alert_minutes: null });
+  expect(provider.updateEvent).toHaveBeenLastCalledWith(expect.objectContaining({ patch: { reminders: [] } }));
+});
+
+it('takes no alert on Outlook for none, which is how Outlook says it', async () => {
+  Object.assign(provider, { kind: 'graph' });
+  instances.upsert({ platform: 'calendar', slug: 'work', adapter_type: 'graph', config: {}, caps: LOCAL_CALENDAR_CAPS, auth_state: 'healthy', last_synced_at: NOW });
+  context.editable_fields = [...context.editable_fields!, 'alert_minutes'];
+  const { reminders: _none, ...event } = remote.event;
+  remote = { ...remote, event };
+  await collection.applyVerifiedUpsert(remote);
+  expect((await getOwnerCalendarEvent(deps(), ref)).event.alerts).toEqual([]);
+  await updateOwnerCalendarEvent(deps(), await request({ alert_minutes: null }));
+  expect(provider.updateEvent).not.toHaveBeenCalled();
+});
+
 it('moves only the reviewed Google occurrence and reads back the series and neighboring week unchanged', async () => {
   const parent = { slug: 'work', source_id: 'series-1' };
   const nextWeek = { slug: 'work', source_id: 'series-1_20261106T160000Z' };
@@ -183,7 +227,7 @@ it('moves only the reviewed Google occurrence and reads back the series and neig
   const start_at = NOW + 86_400_000, end_at = start_at + 3_600_000;
   const view = await getOwnerCalendarEvent(deps(), ref);
   expect(view).toMatchObject({ editable: false, occurrence_edit: 'allowed', provider_verified: true,
-    edit_notice: 'Google will be asked to notify existing guests.' });
+    edit_notice: 'Google will be asked to notify existing guests, unless only the alert changes.' });
   const input = await request({ start_at, end_at });
   await expect(updateOwnerCalendarEvent(deps(), input)).rejects.toMatchObject({ code: 'invalid_args' });
   expect(provider.updateEvent).not.toHaveBeenCalled();
@@ -375,7 +419,7 @@ it('claims a verified weekly series once and recovers the acknowledgment indepen
   await expect(createOwnerCalendarEvent(deps(), store, input)).rejects.toMatchObject({ code: 'forbidden' });
   expect(store.get(input.creation_id)).toBeUndefined();
   provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'team', name: 'Team', can_invite: true as const, can_repeat_weekly: true as const }]);
-  expect((await listCalendarEventDestinations(deps())).destinations[0]?.can_repeat_weekly).toBe(true);
+  expect((await listCalendarEventDestinations(deps())).destinations[0]).toMatchObject({ can_repeat_weekly: true, can_repeat_monthly: true });
   await expect(createOwnerCalendarEvent(deps(), store, { ...input, repeat: { ...input.repeat, until_date: '2026-10-29' } }))
     .rejects.toMatchObject({ code: 'invalid_args' });
   expect(write).not.toHaveBeenCalled();
@@ -394,6 +438,37 @@ it('claims a verified weekly series once and recovers the acknowledgment indepen
   await expect(createOwnerCalendarEvent(deps(), store, { ...input, repeat: { frequency: 'weekly' } }))
     .rejects.toMatchObject({ code: 'conflict' });
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('puts a weekly event asked for in Chat on the main Google calendar, as one event on its weekdays', async () => {
+  const main = { calendar_id: 'team', name: 'Team', is_default: true as const };
+  provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'other', name: 'Other' }, main]);
+  const write = vi.spyOn(provider, 'createEvent').mockImplementation(async (_calendar, event, beforeSend) => {
+    beforeSend?.();
+    const confirmed = invitationPayload(event);
+    confirmed.event.recurrence_rule = event.recurrence_rule;
+    return confirmed;
+  });
+  const owner = ownerRepeatingEvents(deps(), createCalendarEventCreationStore(db));
+  // Friday 30 October 2026, 09:00 in Los Angeles.
+  const draft = { slug: 'work', summary: 'Stand-up', description: '', location: '', start_at: NOW, end_at: NOW + HOUR / 4, timezone: 'America/Los_Angeles',
+    is_all_day: false, repeat: { frequency: 'weekly' as const, days: ['mon', 'fri'] as const, every_weeks: 2 } };
+  await expect(owner.check(draft)).rejects.toMatchObject({ code: 'forbidden' });
+  provider.listWritableCalendars = vi.fn(async () => [{ ...main, can_repeat_weekly: true as const }]);
+  await expect(owner.check({ ...draft, repeat: { ...draft.repeat, days: ['mon'] } })).rejects.toMatchObject({ code: 'invalid_args' });
+  await owner.check(draft);
+  expect(write).not.toHaveBeenCalled();
+
+  // It has no end: Google keeps one, and Recued has no event of its own to name until the next sync.
+  expect(await owner.create(draft)).toEqual({});
+  expect(write.mock.calls).toEqual([['team', expect.objectContaining({ summary: 'Stand-up', start_at: NOW,
+    recurrence_rule: 'RRULE:FREQ=WEEKLY;INTERVAL=2;WKST=MO;BYDAY=MO,FR' }), expect.anything()]]);
+
+  // Every quarter on the last Friday, which 30 October is.
+  expect(await owner.create({ ...draft, summary: 'Quarter review', repeat: { frequency: 'monthly', on: [{ nth: -1, weekday: 'fri' }], every_months: 3 } })).toEqual({});
+  expect(write.mock.calls[1]).toEqual(['team', expect.objectContaining({ summary: 'Quarter review', start_at: NOW,
+    recurrence_rule: 'RRULE:FREQ=MONTHLY;INTERVAL=3;BYDAY=-1FR' }), expect.anything()]);
+  await expect(owner.check({ ...draft, repeat: { frequency: 'monthly', on: [{ day: 15 }] } })).rejects.toMatchObject({ code: 'invalid_args' });
 });
 
 it('checks a poll time against Calendar and records only the reviewed invitation save', async () => {

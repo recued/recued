@@ -282,6 +282,16 @@ export const buildCalendarAuthorizeUrl = (
 // accept, so the code now stays on the owner's server there too. Option A is
 // kept for what cannot self-serve: an https IP literal, a single-label name,
 // and a Recued-hosted webclient other than app.recued.com (staging).
+//
+// Added 2026-12-24 (D-420 § 20.10): a page at LOOPBACK whose provider takes no
+// loopback address for a real account (QuickBooks). The sign-in comes back to
+// app.recued.com's page, which hands the code to the page at loopback. Option
+// A's `opener_origin` cannot name that page: Intuit registers no address with
+// a query string. So the address rides in `state`
+// (`openerRelayState` / `readLoopbackOpenerFromState`). The provider does not
+// match a `state` with anything registered, so the callback page honours one
+// for loopback only: whoever forges it reaches a page on the reader's own
+// computer, and only if that page opened the window.
 
 /** Query-param the foundational redirect_uri carries to select opener-relay
  *  mode on the callback page. */
@@ -347,6 +357,38 @@ export const isLoopbackOrigin = (origin: string): boolean => {
     return OAUTH_LOOPBACK_HOSTNAMES.has(u.hostname);
   } catch {
     return false;
+  }
+};
+
+/** The `state` a popup sign-in carries: `frelay_<nonce>`, and behind a dot (a
+ *  nonce, a UUID or hex, has none) the opener's own address when the page that
+ *  takes the sign-in is at another origin and the opener is at loopback.
+ *  Base64url, because a provider's firewall may stop a request that names
+ *  `http://localhost`. The opener still verifies the FULL state. Read back by
+ *  `readLoopbackOpenerFromState`. */
+export const openerRelayState = (
+  nonce: string,
+  openerOrigin: string,
+  callbackOrigin: string,
+): string =>
+  OAUTH_OPENER_RELAY_STATE_PREFIX
+  + nonce
+  + (openerOrigin !== callbackOrigin && isLoopbackOrigin(openerOrigin)
+    ? '.' + btoa(openerOrigin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+    : '');
+
+/** The loopback address `openerRelayState` put into a `state`, or `null` when it
+ *  has none, or one that is not a canonical loopback origin. ⛔ Loopback ONLY:
+ *  nothing registered vouches for a `state`. Mirrored inline in the callback
+ *  page's static JS. */
+export const readLoopbackOpenerFromState = (state: string): string | null => {
+  const at = state.indexOf('.');
+  if (!state.startsWith(OAUTH_OPENER_RELAY_STATE_PREFIX) || at < 0) return null;
+  try {
+    const origin = atob(state.slice(at + 1).replace(/-/g, '+').replace(/_/g, '/'));
+    return isLoopbackOrigin(origin) ? origin : null;
+  } catch {
+    return null;
   }
 };
 
@@ -458,7 +500,10 @@ export const alternateOAuthCallbackUrl = (pwaOrigin: string): string | null =>
  *  registers and sends from a PWA at `pwaOrigin` — not the mail/calendar one:
  *
  *    - loopback → the self-served relay page, as `oauthCallbackUrlForPwa`
- *      (R26.2 Option B for vendors; `completeVendorOAuth` finishes it);
+ *      (R26.2 Option B for vendors; `completeVendorOAuth` finishes it). With
+ *      `https_only` (`vendorNeedsHttpsCallback`: a real QuickBooks company) the
+ *      app.recued.com callback instead, whose page hands the code back to this
+ *      one, named in `state` (`openerRelayState`); the same rpc finishes it;
  *    - the server's own https name → `<pwaOrigin>/oauth/complete`, the
  *      D-148 § A.12 DIRECT choice (`vendorOAuthRedirectChoices`): the provider
  *      sends the popup straight to the server, which checks the signed state
@@ -469,20 +514,31 @@ export const alternateOAuthCallbackUrl = (pwaOrigin: string): string | null =>
  *  ⛔ Not the self-served relay for an https name: a registered vendor's
  *  authorize URL, scopes, PKCE and sandbox live on the server, which only
  *  `startVendorOAuth` uses, and that rpc accepts exactly the two § A.12
- *  choices. And not app.recued.com's either: the page there checks the state
- *  with a key the dialog leaves in the popup's storage for app.recued.com's
- *  origin, which a dialog at another origin cannot write — so from anywhere
- *  but app.recued.com that choice can never finish. */
-export const vendorOAuthCallbackUrlForPwa = (pwaOrigin: string): string => {
-  if (isLoopbackOrigin(pwaOrigin)) return oauthCallbackUrlForPwa(pwaOrigin);
+ *  choices. And not app.recued.com's either: the page there checks a SIGNED
+ *  state with a key the dialog leaves in the popup's storage for
+ *  app.recued.com's origin, which a dialog at another origin cannot write — so
+ *  with a signed state that choice finishes from app.recued.com alone. */
+export const vendorOAuthCallbackUrlForPwa = (
+  pwaOrigin: string,
+  opts: { https_only: boolean },
+): string => {
+  if (isLoopbackOrigin(pwaOrigin)) {
+    return opts.https_only ? OAUTH_CLOUD_CALLBACK_URL : oauthCallbackUrlForPwa(pwaOrigin);
+  }
   if (selfServesOAuthCallback(pwaOrigin)) return `${pwaOrigin}/oauth/complete`;
   return OAUTH_CLOUD_CALLBACK_URL;
 };
 
 /** The vendor callback a DIFFERENT usable address would need: app.recued.com's,
- *  when this page is loopback or the server's own https name; else `null`. */
-export const vendorOAuthAlternateCallbackUrl = (pwaOrigin: string): string | null =>
-  selfServesOAuthCallback(pwaOrigin) ? OAUTH_CLOUD_CALLBACK_URL : null;
+ *  when this page's own is another one (loopback, or the server's own https
+ *  name); else `null`. */
+export const vendorOAuthAlternateCallbackUrl = (
+  pwaOrigin: string,
+  opts: { https_only: boolean },
+): string | null =>
+  vendorOAuthCallbackUrlForPwa(pwaOrigin, opts) === OAUTH_CLOUD_CALLBACK_URL
+    ? null
+    : OAUTH_CLOUD_CALLBACK_URL;
 
 /** True when a parsed callback query selects opener-relay mode. */
 export const isOpenerRelayCallback = (search: URLSearchParams): boolean =>
@@ -596,6 +652,8 @@ export interface OpenerRelayMessage {
   kind: typeof OPENER_RELAY_MESSAGE_KIND;
   state: string;
   code?: string;
+  /** The company the owner chose, where the provider names it beside the code and nowhere else (QuickBooks' `realmId`). */
+  realm_id?: string;
   error?: string;
 }
 

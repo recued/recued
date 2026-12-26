@@ -1,5 +1,5 @@
 import { NS, resolveDeep, resolveValue, type RecipeDefinition, type RecipeStep, type PrefetchStep, type NamespaceStores } from '@recued/contracts';
-import { createPiiLedgerStore } from '@recued/transforms';
+import { createPiiLedgerStore, type PiiLedgerStore } from '@recued/transforms';
 import { runStep } from './step-runner.js';
 import { runPrefetch } from './prefetch.js';
 import { extractDefault } from './execute.js';
@@ -24,9 +24,14 @@ export const recipeSimulationNeedsMock = (raw: Record<string,unknown>,stores: Na
 /** Runs real step/condition/transform semantics with a closed fixture executor.
  * No connection, catalog, network, warehouse, or exchange dispatcher is accepted.
  * External calls are replaced BEFORE entering runStep, including catalog-fetch.
+ * `ownerTimeZone` is added to the sample's `context.server` as the server adds it
+ * to a real run, so a recipe tried out shows the day a run would; a zone the
+ * sample gives wins.
  */
 export const simulateRecipe = async (
-  recipe: RecipeDefinition, input: RecipeSimulationInput, signal?: AbortSignal,
+  recipe: RecipeDefinition, input: RecipeSimulationInput, signal?: AbortSignal, ownerTimeZone?: string,
+  /** The caller's own store for the stand-ins, to read them after; it lets them go (`dispose`). One per test. */
+  runLedgers?: PiiLedgerStore,
 ): Promise<RecipeSimulationResult> => {
   if (bytes({ recipe, input }) > MAX_SAMPLE_BYTES) throw new Error('Use a sample smaller than 2 MB.');
   for (const key of ['config', 'context', 'data', 'mocks'] as const) {
@@ -43,6 +48,10 @@ export const simulateRecipe = async (
   for (const [key, value] of Object.entries(recipe.variables ?? {})) setNamespaceValue(stores.config, key, extractDefault(value));
   assignOwnSafe(stores.config, copy(input.config ?? {}));
   assignOwnSafe(stores.context, copy(input.context ?? {}));
+  const server = Object.hasOwn(stores.context, 'server') ? stores.context.server : { available: true };
+  if (ownerTimeZone !== undefined && record(server) && server.time_zone === undefined) {
+    setNamespaceValue(stores.context, 'server', { ...server, time_zone: ownerTimeZone });
+  }
   if (!Object.hasOwn(stores.context, 'recipe')) setNamespaceValue(stores.context, 'recipe', {});
   stores.data = copy(input.data ?? {});
   const steps: SimulatedStep[] = [];
@@ -64,7 +73,7 @@ export const simulateRecipe = async (
     ['sequential', recipe.steps],
   ] as const;
   if (phases.reduce((count, [, list]) => count + list.length, 0) > 1000) throw new Error('Test up to 1,000 steps at a time.');
-  const piiLedgerStore = createPiiLedgerStore();
+  const piiLedgerStore = runLedgers ?? createPiiLedgerStore();
   const missingFixtures = new Map<string, string>();
   let fixtureBytes = 0;
   const copyFixture = (value: unknown): unknown => {
@@ -230,6 +239,6 @@ export const simulateRecipe = async (
     signal?.throwIfAborted();
     return result;
   } finally {
-    piiLedgerStore.dispose();
+    if (runLedgers === undefined) piiLedgerStore.dispose();
   }
 };

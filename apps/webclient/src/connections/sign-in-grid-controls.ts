@@ -137,7 +137,7 @@ export interface SignInGridController {
   /** D-320 slice 2i — a connection was just set up: ask which packs of its
    *  sign-in may use it (when any could). */
   offerNewConnection(connection_name: string): void;
-  /** Test seam: resolves once nothing is loading or writing. */
+  /** Resolves once nothing is loading or writing. */
   whenSettled(): Promise<void>;
   dispose(): void;
 }

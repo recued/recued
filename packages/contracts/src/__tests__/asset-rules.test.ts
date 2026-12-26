@@ -72,6 +72,18 @@ describe('D-325 typed rules and clocks', () => {
     expect(reached).toMatchObject({ due_on: '2026-10-17', active: true });
     expect(reached.estimated).toBeUndefined();
   });
+  it('keeps a projected crossing just before local midnight on the earlier day', () => {
+    const pressure = rule({ when: { kind: 'objective', field: 'outlet_pressure', target: 3, unit: 'bar', direction: 'rising', mode: 'condition', lead_days: 0 } });
+    const midnight = Date.parse('2026-12-19T08:00:00Z');
+    const sample = { value: 2, unit: 'bar', as_of: midnight - 1000, evidence: [] };
+    const pump = asset({ readings: { outlet_pressure: sample }, rules: [pressure] });
+    const project = (elapsed: number) => evaluateAssetRuleClock(pump, pressure, {
+      now: sample.as_of, timeZone: 'America/Los_Angeles',
+      readings: [{ ...sample, as_of: sample.as_of - elapsed, value: 0 }],
+    });
+    expect(project(1999)).toMatchObject({ due_on: '2026-12-18', active: true, estimated: true });
+    expect(project(2000)).toMatchObject({ due_on: '2026-12-19', active: false, estimated: true });
+  });
   it('never promotes conditional observations to confirmed in core', () => {
     const condition = rule({ when: { kind: 'condition', field: 'problem', certainty: 'confirmed' } });
     const device = asset({ observations: { problem: { active: true, certainty: 'conditional', source: 'home-assistant', as_of: 1, evidence: [] } }, rules: [condition] });

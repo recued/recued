@@ -20,8 +20,8 @@ describe.each(vendors)('D-265 $vendor text delivery', ({ vendor, create, respons
       blocks: [{ type: 'section', text: { type: 'plain_text', text, emoji: false } }],
     });
     if (vendor === 'telegram') expect(body).toEqual({ chat_id: '123', text,
-      reply_parameters: { message_id: 100 }, message_thread_id: 77 });
-    if (vendor === 'discord') expect(body).toEqual({ content: text,
+      reply_parameters: { message_id: 100 }, message_thread_id: 77, link_preview_options: { is_disabled: true } });
+    if (vendor === 'discord') expect(body).toEqual({ content: text, flags: 4,
       allowed_mentions: { parse: [], replied_user: false }, nonce: '123456789012345678901234', enforce_nonce: true,
       message_reference: { message_id: '100', fail_if_not_exists: true },
     });

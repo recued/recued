@@ -10,8 +10,8 @@
  *  The model call goes through the real `executeLLM`, so the turn reads the error the executor
  *  actually builds, not one shaped here. */
 import { describe, expect, it } from 'vitest';
-import type { IngredientManifest, WebChatTab } from '@recued/contracts';
-import { classifyProviderError, createOpenAIAdapter, createQuotaTracker, executeLLM } from '@recued/llm';
+import { renderTransparencyTemplate, type IngredientManifest, type WebChatTab, type TransparencyEvent } from '@recued/contracts';
+import { classifyProviderError, createAnthropicAdapter, createOpenAIAdapter, createQuotaTracker, executeLLM } from '@recued/llm';
 import type { LLMAdapter, LLMConfig } from '@recued/llm';
 import { modelUnavailableMessage, OUTPUT_LIMIT_NO_ANSWER_MESSAGE, runChatTurn } from '../chat-turn-executor.js';
 
@@ -118,8 +118,43 @@ describe('a chat whose model its provider does not have', () => {
       expect(result.assistant_content).toBe(OUTPUT_LIMIT_NO_ANSWER_MESSAGE);
       expect(result.assistant_content).toContain('turn its thinking off in Settings → AI / Models');
       expect(events).toContainEqual(expect.objectContaining({ kind: 'engine.decoder_unavailable', reason: 'output_limit' }));
-      // The provider billed those tokens; they count against the slot's day like an answer's.
-      expect(quota.tokensToday('slot_1')).toBe(4900);
+      // The provider billed those tokens; they count against the slot's day like an answer's. 2026-12-19 (D-344 room to
+      //   think): asked once more with room, and 2026-12-25 a last time with thinking off, which this provider spends the
+      //   same way, so three calls' worth.
+      expect(quota.tokensToday('slot_1')).toBe(14_700);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('reports a textless Anthropic refusal once, in the reply and the live notice', async () => {
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ stop_reason: 'refusal', content: [], usage: { input_tokens: 10, output_tokens: 2 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      const config: LLMConfig = { slot_1: { provider: 'anthropic', model: 'claude-test', api_key: 'fixture' } };
+      const events: TransparencyEvent[] = [];
+      const result = await runChatTurn(baseInput, {
+        executeAiCall: async (manifest: IngredientManifest, input: Record<string, unknown>) => ({
+          body: await executeLLM(manifest, input, { config, adapters: () => createAnthropicAdapter(),
+            quota: createQuotaTracker(), tabProbe: async () => new Set<WebChatTab>() }),
+        }),
+        registry: undefined as never,
+        dispatchTool: async () => { throw new Error('no tool expected'); },
+        emit: (event: { kind: string; event: TransparencyEvent }) => {
+          if (event.kind === 'chat.transparency') events.push(event.event);
+        },
+        now: () => 1_000,
+      } as never);
+      expect(calls).toBe(1);
+      expect(result.assistant_content).toBe('The AI model declined this request.');
+      expect(result.decoder_failure?.reason).toBe('model_refused');
+      const notice = events.find(event => event.kind === 'engine.decoder_unavailable')!;
+      expect(renderTransparencyTemplate(notice)).toMatch(/model declined this request/i);
     } finally {
       globalThis.fetch = realFetch;
     }

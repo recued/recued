@@ -139,6 +139,7 @@ export const createQuoteCompletionService = (deps: {
         + 'This review records the owner action. Payment and invoice balances are recorded separately.' };
   };
   return {
+    ownerTimeZone: deps.signoffs.ownerTimeZone,
     resumeDraft(id: string) {
       const row = load(id); requireCurrent(row);
       if (row.state !== 'draft') throw new QuoteSignoffError('quote_completion_not_draft', 'Only a saved draft can resume its preview.');

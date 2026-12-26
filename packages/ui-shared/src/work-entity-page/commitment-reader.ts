@@ -43,7 +43,7 @@ export interface WorkEntityCommitmentView {
 }
 
 export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: {
-  source_label: string; can_fulfill: boolean; can_cancel: boolean; busy?: boolean; error?: string; history_html?: string; close_label?: string; inline?: boolean;
+  source_label: string; can_fulfill: boolean; can_cancel: boolean; can_reopen?: boolean; busy?: boolean; error?: string; history_html?: string; close_label?: string; inline?: boolean;
 }): string => {
   const entity = view.entity;
   const { inline } = context;
@@ -64,8 +64,10 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
   const link = view.can_edit && view.project_link && !view.project_link.linked ? `<button type="button" class="work-entity-dialog-cancel" data-action="link-commitment-to-project"${blocked}>Link to project</button>` : '';
   const fulfill = context.can_fulfill ? `<button type="button" class="work-entity-dialog-submit" data-action="fulfill-work-entity-commitment"${blocked}>Mark fulfilled</button>` : '';
   const cancel = context.can_cancel ? `<button type="button" class="work-entity-dialog-cancel" data-action="cancel-work-entity-commitment"${blocked}>Cancel commitment</button>` : '';
+  // D-343 §10.64 — one closed by mistake; it stands where Mark fulfilled was.
+  const reopen = context.can_reopen ? `<button type="button" class="work-entity-dialog-submit" data-action="reopen-work-entity-commitment"${blocked}>Reopen</button>` : '';
   const back = `<button type="button" class="work-entity-dialog-cancel" data-action="close-work-entity-dialog"${blocked}>${e(context.close_label ?? 'Back to commitments')}</button>`;
-  const primaryActions = edit + followUp + fulfill;
+  const primaryActions = edit + followUp + fulfill + reopen;
   const secondaryActions = copyButtons + chat + link + cancel;
   const more = secondaryActions ? `<details class="work-entity-commitment-more" data-commitment-section="actions">
     <summary>More actions</summary>
@@ -88,7 +90,7 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
       <div class="work-entity-commitment-content">
         ${inline ? overview : `<p class="work-entity-commitment-statement">${e(entity.statement)}</p>${status}`}
         ${warning ? `<p class="work-entity-note-warning" role="status">${e(warning)}</p>` : ''}
-        ${!view.can_edit && !context.can_fulfill && !context.can_cancel && !warning ? '<p class="work-entity-note-warning">This promise is read-only here.</p>' : ''}
+        ${!view.can_edit && !context.can_fulfill && !context.can_cancel && !context.can_reopen && !warning ? '<p class="work-entity-note-warning">This promise is read-only here.</p>' : ''}
         ${context.busy ? '<p role="status">Saving change…</p>' : ''}
         ${inline ? '' : metadata}
         ${context.error ? `<div class="work-entity-dialog-submit-error" role="alert" tabindex="-1">${e(context.error)}</div>` : ''}
@@ -107,7 +109,7 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
         ${inline ? '' : related + evidence}
         ${context.history_html ? `<details class="work-entity-note-secondary" data-commitment-section="activity"><summary>Activity timeline</summary>${context.history_html}</details>` : ''}
       </div>
-      ${inline ? '' : `<footer class="work-entity-dialog-actions">${copyNotice}${back}${followUp}${edit}${link}${fulfill}${cancel}</footer>`}`;
+      ${inline ? '' : `<footer class="work-entity-dialog-actions">${copyNotice}${back}${followUp}${edit}${link}${fulfill}${reopen}${cancel}</footer>`}`;
   const identity = `aria-labelledby="work-entity-dialog-title" data-kind="commitment" data-mode="read" data-commitment-id="${e(entity.id)}"`;
   if (inline) return `<section class="work-entity-dialog work-entity-commitment-reader work-entity-reader--inline" ${identity}>${body}</section>`;
   return `<div class="work-entity-dialog-backdrop" data-action="close-work-entity-dialog-on-backdrop" data-mode="read">

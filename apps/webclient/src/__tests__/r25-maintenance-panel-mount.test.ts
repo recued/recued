@@ -322,6 +322,40 @@ describe('mountMaintenancePanel', () => {
     expect(runStatusRead).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['ok', 'failure'] as const)('an older storage %s cannot displace a newer blocked store', async outcome => {
+    const fakeHost = makeFakeHost();
+    const old = deferred<Record<string, never>>();
+    const blocked = { surface: 'mail', state: 'writes_blocked', used_bytes: 0, quota_bytes: 0, pct: 0, limit: 'disk' };
+    const runServerStatus = vi.fn()
+      .mockResolvedValueOnce({})
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ pressure_details: {
+        worst_state: 'writes_blocked',
+        per_surface: [
+          { surface: 'cache', state: 'running', used_bytes: 20, quota_bytes: 100, pct: 20 },
+          blocked,
+        ],
+      } });
+    const mount = mountMaintenancePanel({
+      host: fakeHost.host, runStatusRead: async () => ({ tasks: [coreTask('cache-gc', 'Clear cache')] }),
+      runServerStatus, subscribe: fakeHost.subscribe,
+    });
+    await mount.whenLoaded();
+    fakeHost.fireCycle();
+    const older = mount.whenLoaded();
+    await flush();
+    expect(runServerStatus).toHaveBeenCalledTimes(2);
+    fakeHost.fireCycle();
+    await mount.whenLoaded();
+    expect(mount.getState().storage.map(row => row.surface)).toEqual(['mail', 'cache']);
+    if (outcome === 'ok') old.resolve({});
+    else old.reject(new Error('earlier outage'));
+    await older;
+    expect(mount.getState().storage[0]?.state).toBe('writes_blocked');
+    expect(mount.getState().storageCheck).toBe('ready');
+    mount.dispose();
+  });
+
   it('omits Run-now buttons when no run-now caller is wired', async () => {
     const fakeHost = makeFakeHost();
     const runStatusRead = vi.fn(() => Promise.resolve({ tasks: [coreTask('link-discovery', 'Discover links')] }));

@@ -17,7 +17,7 @@
  *    0600, and the pipe checks both before it connects. A realm whose folder's
  *    path is too long for a socket has its door in `~/.recued/run/` instead
  *    (`localMcpDoorPath`, slice 5).
- *  - No per-minute limits (60 calls a minute per key, the per-address throttle
+ *  - No per-minute limits (`mcp.calls_per_minute`, the per-address throttle
  *    before the key check). They bound callers on a network; stdio never had
  *    them, and an agent's burst of calls would start failing. The in-flight
  *    caps and the body cap stay.

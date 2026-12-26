@@ -3,6 +3,11 @@ import type { QuoteSignoffSummary } from './quote-signoff.js';
 
 /** Reserved for reminders that carry the trusted live offer send guard. */
 export const SIGNOFF_REMINDER_REFERENCE_PREFIX = 'qsr_';
+/** The queues of the app's Follow-ups page, by the name its address gives each. */
+export const CUSTOMER_FOLLOWUP_QUEUES = ['signoff','completion','payment','account-payment'] as const;
+export type CustomerFollowupQueue = (typeof CUSTOMER_FOLLOWUP_QUEUES)[number];
+/** Where a due follow-up's notice opens the app: its own queue, whose earliest stands first. */
+export const customerFollowupsPlace = (queue: CustomerFollowupQueue): string => `#reception/followups/${queue}`;
 
 /** Owner follow-up dates are separate from the immutable customer agreement. */
 export interface QuoteSignoffReminder {

@@ -729,6 +729,36 @@ describe('D-167 P5 S4 — wrapExecuteAiCallForPii (ENACT)', () => {
       .toEqual(['contact.search', 'mail.send']);
   });
 
+  it('keeps a one-character name hidden in both sets of terms on later job cards', async () => {
+    const { ledger } = freshLedger();
+    const packets: unknown[] = [];
+    const real: ExecuteChatAiCall = async (_m, input) => {
+      packets.push(JSON.parse(String(input['llm.prompt'])));
+      return { body: { response: 'ok', events: [], tool_calls: [] } satisfies AIOutput };
+    };
+    const seed = makePlan({ ledger, resolver: () => [{ path: 'first_name', kind: 'name' }] });
+    await wrapExecuteAiCallForPii(real, seed)(MANIFEST, {
+      'llm.prompt': JSON.stringify({ first_name: '王' }),
+    });
+    expect(packets[0]).toMatchObject({ first_name: 'pii.Person1' });
+
+    const request_shape = { surface_terms: ['王'], segmented_terms: ['王'] };
+    for (const turn of [1, 2]) {
+      const plan = makePlan({ ledger });
+      await wrapExecuteAiCallForPii(real, plan)(MANIFEST, {
+        'llm.prompt': JSON.stringify({
+          user_message: 'repeat it', execution_case_context: { cards: [{ request_shape }] },
+        }),
+      });
+      expect(packets[turn]).toMatchObject({
+        execution_case_context: { cards: [{ request_shape: {
+          surface_terms: ['pii.Person1'], segmented_terms: ['pii.Person1'],
+        } }] },
+      });
+      expect(readPiiRedactionSummary(plan)?.counts.content_text_replacements).toBe(2);
+    }
+  });
+
   it('redacts an ambiguous normalized D-214 phrase without granting restore authority', async () => {
     const { ledger } = freshLedger();
     const seedPlan = makePlan({

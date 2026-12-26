@@ -36,6 +36,9 @@ export const changedFeed = () => calendarFeed(
 export const newCalendarFeedFixture = (pollMs?: number, options?: {
   timeBlocks?: boolean;
   readBookingsForCalendar?: NonNullable<Parameters<typeof makeCollectionHandlers>[0]>['readBookingsForCalendar'];
+  usualCalendarAlertMinutes?: () => number | null;
+  /** Kinds of calendar beside a feed and Recued's own. */
+  factories?: Parameters<typeof composeCalendarStack>[2]['factories'];
 }) => {
   const temp = mkdtempSync(join(tmpdir(), 'calendar-feed-fixture-'));
   const db = new Database(':memory:');
@@ -56,7 +59,7 @@ export const newCalendarFeedFixture = (pollMs?: number, options?: {
     now, factories: [createCalendarFeedAdapterFactory(read, now, pollMs), createLocalCalendarAdapterFactory({
       now,
       readEvent: (slug, source_id) => (registry.get('calendar', slug) as CalendarCollection | undefined)?.table.get(source_id)?.event ?? null,
-    })],
+    }), ...(options?.factories ?? [])],
     readCalendarFeed: read, getCollectionRegistry: () => registry,
     accountStore: {
       async get(key) { return secrets.get(key) ?? null; },
@@ -67,6 +70,7 @@ export const newCalendarFeedFixture = (pollMs?: number, options?: {
   const handlers = makeCollectionHandlers({ registry, calendarEnroll: stack.enrollDeps, now,
     ...(options?.timeBlocks ? { calendarTimeBlocks: createCalendarTimeBlocks(db) } : {}),
     ...(options?.readBookingsForCalendar ? { readBookingsForCalendar: options.readBookingsForCalendar } : {}),
+    ...(options?.usualCalendarAlertMinutes ? { usualCalendarAlertMinutes: options.usualCalendarAlertMinutes } : {}),
   })!.handlers;
   const client = { instance_id: 'calendar-feed-webclient', client_kind: 'webclient' } as
     Parameters<typeof handlers['collection.calendar.feed.enroll']>[1];

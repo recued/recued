@@ -13,7 +13,7 @@
  *  the same identity basis, vault references left as placeholders — and the
  *  result is SELF-CHECKED: the held item's preview computed here must equal the
  *  one the gate attached. If it does not, this cannot claim to show what will
- *  run, so it lists nothing and the ask states only the count.
+ *  run, so it lists nothing. A message that needs inspection gets its own approval.
  *
  *  ⚠ A chunked gate (`egress_bound`) covers its one item only, and a pause
  *  outside the sequential steps is not a foreach this can read: both return
@@ -21,15 +21,19 @@
 
 import {
   hashForeachCheckpointSource,
+  heldArgsPreview,
   projectResolvedArgs,
   resolveDeep,
   summarizeArgsPreview,
+  type ArgsBrief,
   type Checkpoint,
   type ForeachCheckpointProgress,
   type IngredientManifest,
+  type ListedCall,
   type NamespaceStores,
   type RecipeDefinition,
 } from '@recued/contracts';
+import { leaveOutBlankSettings, resolveStepArgs } from '@recued/engine';
 import { readForeachCover } from '@recued/gateway';
 
 import { actionIdentityBasis } from './action-identity-basis.js';
@@ -44,11 +48,12 @@ export interface ForeachApprovalCover {
    *  targets the same operation and account. */
   readonly total: number;
   /** Their arguments, in order, when they could be shown faithfully. */
-  readonly items?: ReadonlyArray<{
-    readonly summary: string;
-    readonly args_preview: Record<string, unknown>;
-  }>;
+  readonly items?: ReadonlyArray<ListedCall>;
 }
+
+/** 2026-12-25 — the calls of one step are kept whole up to this many characters of them together, and the card shows
+ *  them whole. Past it each is kept by how its long values begin (`heldArgsPreview`). */
+const COVER_WHOLE_MAX = 1_000_000;
 
 /** Does approving this hold run more than the one call it paused on?
  *
@@ -61,7 +66,7 @@ export const holdCoversSeveralItems = (
   checkpoint: Pick<Checkpoint, 'foreach_progress' | 'preflight_context'>,
 ): boolean => {
   const progress = checkpoint.foreach_progress;
-  return progress !== undefined
+  return progress !== undefined && progress.single_message !== true
     && checkpoint.preflight_context?.egress_bound === undefined
     && progress.source_length - progress.next_index > 1;
 };
@@ -95,19 +100,23 @@ const sameJson = (a: unknown, b: unknown): boolean => {
 
 export const foreachApprovalCover = (input: {
   /** The recipe the engine ran (op-steps already lowered). */
-  readonly recipe: Pick<RecipeDefinition, 'steps'>;
+  readonly recipe: Pick<RecipeDefinition, 'steps' | 'variables'>;
   readonly gated_step_id: string;
   readonly execution_phase?: string;
   readonly progress: ForeachCheckpointProgress;
   /** What the gate attached to the held call. */
   readonly held: {
     readonly args_preview?: Record<string, unknown>;
+    readonly args_brief?: ArgsBrief;
     readonly connection_name?: string;
     readonly operation_id?: string;
     readonly egress_bound?: unknown;
   };
   /** The run's live stores — `item` is set and restored around each read. */
   readonly stores: NamespaceStores;
+  /** Check each covered call before shortening or dropping its preview. If any cannot
+   *  be read, there is no group approval. Discard any partial inspection in that case. */
+  readonly inspect?: (args: Record<string, unknown>, index: number) => void;
   readonly manifest: (slug: string) => IngredientManifest | undefined;
 }): ForeachApprovalCover | undefined => {
   const { progress, held } = input;
@@ -118,77 +127,92 @@ export const foreachApprovalCover = (input: {
   if (!Number.isInteger(remaining) || remaining <= 1) return undefined;
 
   const countOnly: ForeachApprovalCover = { total: remaining };
+  const unresolved = input.inspect ? undefined : countOnly;
+  const list = remaining <= FOREACH_APPROVAL_MAX_LISTED;
+  if (!list && !input.inspect) return countOnly;
   const step = input.recipe.steps.find((s) => s.id === input.gated_step_id) as
     | { foreach?: unknown; ingredient?: unknown; input?: unknown }
     | undefined;
   if (step === undefined || step.foreach === undefined || typeof step.ingredient !== 'string') {
-    return countOnly;
+    return unresolved;
   }
   const manifest = input.manifest(step.ingredient);
-  if (manifest === undefined || held.args_preview === undefined) return countOnly;
-  if (remaining > FOREACH_APPROVAL_MAX_LISTED) return countOnly;
+  if (manifest === undefined || (held.args_preview === undefined && held.args_brief === undefined)) return unresolved;
 
   const stores = input.stores as unknown as Record<string, unknown>;
   const hadItem = Object.prototype.hasOwnProperty.call(stores, 'item');
   const savedItem = stores.item;
   const resolve = (value: unknown): unknown => resolveDeep(value, input.stores, { deferVault: true });
-  const stepInput = step.input !== null && typeof step.input === 'object' && !Array.isArray(step.input)
-    ? step.input as Record<string, unknown>
-    : {};
+  const { ingredient } = step;
+  const written = step.input !== null && typeof step.input === 'object' && !Array.isArray(step.input)
+    ? step.input as Record<string, unknown> : {};
+  // Set the item first: a link missing on this row can be present on the next one.
+  const inputFor = (item: unknown) => {
+    stores.item = item;
+    return leaveOutBlankSettings(ingredient, written, input.stores, input.recipe);
+  };
   // How the gate built its preview depends on the path it took: the commit
   // gateway hashes the whole identity basis (with or without a trusted catalog
   // surface), the catalog gate only the operation's `args`. Rather than guess,
   // each is tried on the HELD item, and the one that reproduces the gate's own
   // preview exactly is used for the rest.
-  const methods: ReadonlyArray<() => Record<string, unknown>> = [
-    () => actionIdentityBasis(manifest, stepInput, (merged) => resolve(merged) as Record<string, unknown>, { surfaceDispatch: false }),
-    () => actionIdentityBasis(manifest, stepInput, (merged) => resolve(merged) as Record<string, unknown>, { surfaceDispatch: true }),
-    () => {
-      const args = resolve(stepInput.args ?? {});
+  const methods: ReadonlyArray<(stepInput: Record<string, unknown>) => Record<string, unknown>> = [
+    (stepInput) => actionIdentityBasis(manifest, stepInput, (merged) => resolve(merged) as Record<string, unknown>, { surfaceDispatch: false }),
+    (stepInput) => actionIdentityBasis(manifest, stepInput, (merged) => resolve(merged) as Record<string, unknown>, { surfaceDispatch: true }),
+    (stepInput) => {
+      // D-429 §3.2 — omit optional blanks in later items too, exactly as the catalog gate does.
+      const args = resolveStepArgs(stepInput.args ?? {}, input.stores, input.recipe, { deferVault: true });
       return args !== null && typeof args === 'object' && !Array.isArray(args)
         ? args as Record<string, unknown>
         : {};
     },
   ];
-  const connectionOf = (): unknown => resolve(
-    (step as { connection?: unknown }).connection ?? stepInput.connection,
-  );
   try {
     const source = resolveDeep(step.foreach, input.stores);
-    if (!Array.isArray(source) || source.length !== progress.source_length) return countOnly;
-    if (hashForeachCheckpointSource(source) !== progress.source_hash) return countOnly;
+    if (!Array.isArray(source) || source.length !== progress.source_length) return unresolved;
+    if (hashForeachCheckpointSource(source) !== progress.source_hash) return unresolved;
 
-    stores.item = source[progress.next_index];
+    const heldInput = inputFor(source[progress.next_index]);
     const method = methods.find((candidate) => {
       try {
-        return sameJson(projectResolvedArgs(candidate()), held.args_preview);
+        const args = projectResolvedArgs(candidate(heldInput));
+        // A long call's brief marks every long value whole, so the same brief is the same call.
+        return held.args_preview !== undefined ? sameJson(args, held.args_preview) : sameJson(heldArgsPreview(args).args_brief, held.args_brief);
       } catch {
         return false;
       }
     });
     // ⛔ THE SELF-CHECK. No method reproduces the held call exactly, so these
-    // would not be the calls that run: say the count, list nothing.
-    if (method === undefined) return countOnly;
+    // would not be the calls that run. Never certify a partial inspection.
+    if (method === undefined) return unresolved;
 
-    const items: Array<{ summary: string; args_preview: Record<string, unknown> }> = [];
+    const items: ListedCall[] = [];
+    let total = 0;
+    let kept = 0;
     for (let index = progress.next_index; index < source.length; index += 1) {
-      stores.item = source[index];
+      const stepInput = index === progress.next_index ? heldInput : inputFor(source[index]);
       // A different account is a different target: that item will be held and
       // asked about on its own, so this approval does not cover it.
-      const connection = connectionOf();
+      const connection = resolve((step as { connection?: unknown }).connection ?? stepInput.connection);
       if (
         index !== progress.next_index
         && held.connection_name !== undefined
         && typeof connection === 'string'
         && connection !== held.connection_name
       ) continue;
-      const preview = projectResolvedArgs(method());
-      items.push({ summary: summarizeArgsPreview(preview), args_preview: preview });
+      const preview = projectResolvedArgs(method(stepInput));
+      input.inspect?.(preview, total);
+      total += 1;
+      if (!list) continue;
+      const length = JSON.stringify(preview).length;
+      const args = kept + length <= COVER_WHOLE_MAX ? { args_preview: preview } : heldArgsPreview(preview);
+      if (args.args_preview !== undefined) kept += length;
+      items.push({ summary: summarizeArgsPreview(args.args_preview, args.args_brief), ...args });
     }
-    if (items.length <= 1) return undefined;
-    return { total: items.length, items };
+    if (total <= 1) return undefined;
+    return list ? { total, items } : countOnly;
   } catch {
-    return countOnly;
+    return unresolved;
   } finally {
     if (hadItem) stores.item = savedItem;
     else delete stores.item;

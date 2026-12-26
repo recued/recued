@@ -32,6 +32,26 @@ it.each(['off', 'on', undefined] as const)('selects only the actual source polic
   if (thinking !== 'off') expect(request).toEqual(original);
 });
 
+// 2026-12-25 — a Claude declines a prompt that asks for its reasoning, so its caller hands over one that does not.
+it.each([
+  ['anthropic', 'claude-opus-5-6', true], ['openai-compatible', 'anthropic/claude-sonnet-5.6', true],
+  ['openai-compatible', 'us.anthropic.claude-haiku-5-5-v1:0', true], ['openai-compatible', 'sonnet-4-5', true],
+  ['openai-compatible', 'claude-free/qwen3', false],
+  ['openai-compatible', 'deepseek-chat', false], ['openai', 'gpt-5.6', false], ['google', 'gemini-3-pro', false],
+] as const)('gives the prompt made for a Claude to a Claude only, whoever serves it: %s %s', (provider, model, claude) => {
+  const withClaude = { ...input, 'llm.system_prompt_for_claude': 'For a Claude.' };
+  const sent = (thinking?: LLMSlot['thinking'], over: Record<string, unknown> = withClaude): unknown => {
+    const match = matchFor(thinking);
+    return buildLLMCompletionRequest(manifest, prepareLLMInput(manifest, over), { ...match, adapterKey: provider, slot: { ...match.slot, provider, model } }).messages[0]?.content;
+  };
+  expect(sent()).toBe(claude ? 'For a Claude.' : base);
+  expect(sent('on')).toBe(claude ? 'For a Claude.' : base);
+  expect(sent('off')).toBe(compact);                                    // asks for no reasoning either
+  expect(sent('off', { ...withClaude, 'llm.system_prompt_when_thinking_off': undefined })).toBe(claude ? 'For a Claude.' : base);
+  expect(sent(undefined, input)).toBe(base);                            // a caller that hands none over
+  expect(() => sent(undefined, { ...input, 'llm.system_prompt_for_claude': 7 })).toThrow('llm.system_prompt_for_claude must be a string');
+});
+
 it('honors off even for the thinking tier and rejects a malformed variant without reflecting it', () => {
   const match = { ...matchFor('off'), resolved_hint: 'thinking' as const };
   expect(buildLLMCompletionRequest(manifest, prepareLLMInput(manifest, input), match).messages[0]?.content).toBe(compact);
@@ -82,8 +102,10 @@ it('uses a free-pool source setting and diagnoses truncated output before parsin
     enabled: true, thinking: 'off' }] } as unknown as LLMConfig;
   await executeLLM(manifest, input, { config, adapters: () => adapter, quota: createQuotaTracker(), tabProbe: noTabs,
     onOutputDiagnostics: diagnostic => { diagnostics.push(diagnostic); } });
-  expect(instructions).toEqual([compact]);
-  expect(diagnostics).toMatchObject([{ thinking_requested: 'off', prompt_variant: 'thinking_off', output_tokens: 4000,
+  // 2026-12-20 (D-344) — cut at the plain cap, it is asked once more with room, with the same compact prompt; cut
+  //   again, the diagnosis is of that reply, with what both calls wrote.
+  expect(instructions).toEqual([compact, compact]);
+  expect(diagnostics).toMatchObject([{ thinking_requested: 'off', prompt_variant: 'thinking_off', output_tokens: 8000,
     finish_reason: 'length', json_valid: false, tail_field: 'tool_calls', tail_position: 'value', tail_in_string: true }]);
 });
 

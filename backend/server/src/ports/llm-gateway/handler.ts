@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isFreePoolSource } from '@recued/contracts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   computeContextInputTokenBudget,
@@ -72,6 +73,7 @@ import {
   resolveCallerSystemPolicy,
   resolveLlmSystemPrompt,
 } from '../../llm-system-prompt.js';
+import { withClaudePrompt } from '../../chat-output-policy.js';
 import { tokenUsageToReport } from '../../chat-token-usage.js';
 import type { ContractOverlayResolver } from '../../policy-contract-overlay.js';
 import type { ChatInboundTokenStore } from '../../storage/chat-inbound-token-store.js';
@@ -826,6 +828,7 @@ const poolEntryToSlot = (entry: FreePoolApiEntry): LLMSlot => ({
   provider: entry.provider,
   model: entry.model,
   api_key: entry.api_key,
+  ...(entry.ai_connection_id ? { ai_connection_id: entry.ai_connection_id } : {}),
   ...(entry.base_url ? { base_url: entry.base_url } : {}),
   speed: entry.speed,
   supports_json: entry.supports_json,
@@ -847,7 +850,8 @@ const availablePoolEntries = (
   (config.free_pool ?? []).filter((entry): entry is FreePoolApiEntry => {
     if (entry.type !== 'api') return false;
     if (!entry.enabled) return false;
-    if (!entry.api_key || !entry.model) return false;
+    if (entry.ai_connection_status || !isFreePoolSource(entry)) return false;
+    if ((!entry.api_key && !entry.ai_connection_id) || !entry.model) return false;
     if (quota && !quota.statusFor(entry).available) return false;
     return true;
   });
@@ -892,7 +896,7 @@ export const resolveLlmGatewayRoute = (
   if (slotKey) {
     const configuredRoute = configured as Extract<LlmGatewayDefaultRoute, `slot:${string}`>;
     const slot = normalizeLLMSlot(config[slotKey], slotKey);
-    if (!slot || !quotaSlotAvailable(slot, slotKey, deps.quota)) {
+    if (!slot || slot.ai_connection_status || !quotaSlotAvailable(slot, slotKey, deps.quota)) {
       const retryAt = slot ? pausedUntil(deps.quota, slotKey, slot.daily_budget_tokens) : undefined;
       return {
         ok: false,
@@ -925,7 +929,8 @@ export const resolveLlmGatewayRoute = (
   if (pool.length === 0) {
     // The earliest a paused entry may be tried again, when one is paused.
     const resumes = (config.free_pool ?? [])
-      .filter((entry) => entry.type === 'api' && entry.enabled && entry.api_key && entry.model)
+      .filter((entry) => entry.type === 'api' && entry.enabled && !entry.ai_connection_status
+        && isFreePoolSource(entry) && (entry.api_key || entry.ai_connection_id) && entry.model)
       .map((entry) => pausedUntil(deps.quota, entry.id, entry.daily_cap_tokens ?? undefined))
       .filter((until): until is number => until !== undefined);
     return {
@@ -1209,7 +1214,7 @@ export const createLlmGatewaySharedChatCompletionProvider = (
         await input.assert_live_authority?.();
         let capturedUsage: TokenUsage | undefined;
         let callFinishReason: LLMFinishReason | undefined;
-        const body = await executeLLM(manifest, aiInput, {
+        const body = await executeLLM(manifest, withClaudePrompt(aiInput), {
           config: routeConfig,
           adapters: deps.adapters,
           quota: deps.quota,
@@ -1576,6 +1581,9 @@ const describeUnansweredTurn = (e: ChatTurnUnansweredError, nowMs: number): Comp
     case 'invalid_output':
       return { status: 502, code: 'llm_gateway_model_output_invalid', type: 'server_error',
         message: 'The AI model returned an answer that could not be read.' };
+    case 'model_refused':
+      return { status: 502, code: 'llm_gateway_model_refused', type: 'server_error',
+        message: 'The AI model declined this request.' };
     case 'model_unavailable':
       return MODEL_UNAVAILABLE_FAILURE;
     case 'output_limit':

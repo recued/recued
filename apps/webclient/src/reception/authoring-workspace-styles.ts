@@ -1,3 +1,5 @@
+import { RECEPTION_EDITOR_STYLES } from './authoring-editor-styles.js';
+
 /** Aligned field groups shared by the routed editor and embedded authoring forms. */
 export const RECEPTION_AUTHORING_WORKSPACE_STYLES = `
 .reception-authoring-section-head, .reception-authoring-section-form { width: 100%; min-width: 0; }
@@ -49,4 +51,5 @@ export const RECEPTION_AUTHORING_WORKSPACE_STYLES = `
   .reception-form > .rx-action-bar { display: grid; grid-template-columns: minmax(0, 1fr); }
   .reception-form > .rx-action-bar .rx-btn { width: 100%; white-space: normal; }
 }
+${RECEPTION_EDITOR_STYLES}
 `;

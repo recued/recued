@@ -2,7 +2,7 @@ import type {
   CustomerAccountChoice, CustomerDecisionRef, CustomerDecisionReview, CustomerDecisionWatchChange, CustomerDecisionWatchView,
   CustomerInteractionEvidence,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
 export const CUSTOMER_WATCH_ACTION = 'records-customer-watch';
@@ -19,7 +19,7 @@ const vendorOf = (account: CustomerAccountChoice) =>
 export const customerAccountLabel = (account: CustomerAccountChoice) =>
   [account.label, account.domain, vendorOf(account) + ' · ' + account.connection].filter(Boolean).join(' · ');
 
-const date = (at: number) => e(new Date(at).toLocaleString());
+const date = (at: number) => e(formatClientDateTime(at));
 const interaction = (label: string, row: CustomerInteractionEvidence, vendor: string) => `<div>
   <dt>${e(label)}</dt><dd>${e(row.label)} · ${date(row.at)}
   <small>${e(vendor)} · ${e(row.kind.replaceAll('_', ' '))} · ${e(row.id)}</small></dd>

@@ -14,7 +14,9 @@
  *    for the two a code alone tells apart (a prefetch step keeps no carrier).
  *    One that ran and failed needs nothing set up, so it is not a need;
  *  - a program switched off for the owner: the gateway's `program_switch` carrier
- *    (D-346 follow-up), which the run dialog turns on in one click;
+ *    (D-346 follow-up), which the run dialog turns on in one click. What a run does
+ *    in a pack's own records is the same (2026-12-24), and one need holds the
+ *    switches of all of it: a run stops at the first, and would stop at the next;
  *  - a connection: `OAUTH_EXPIRED` (the service did not accept the sign-in), or
  *    the gateway's `no_connection_profile` deny, which ends its sentence with the
  *    reason in parentheses (`catalog-gateway.ts` `denyError`, pinned by
@@ -68,6 +70,8 @@ const NO_CONNECTION_PROFILE = /\(no_connection_profile\)$/;
 export interface RunNeedsInput {
   /** The run's errors (`RecipeError`s), as the engine returned them. */
   errors: readonly unknown[];
+  /** What the failed items of its loops said (`failedItemErrors`), which reach no error of the run. */
+  itemErrors?: readonly unknown[];
   /** The recipe as the run ran it: dispatch-resolved, so each step names its catalog. */
   recipe: RecipeDefinition;
   /** The run's slots and the catalogs signing in through each. */
@@ -82,6 +86,8 @@ export interface RunNeedsInput {
   signInOf: (pack_slug: string, slot: string) => { vendor?: string; label: string };
   /** A pack's name. */
   packNameOf: (pack_slug: string) => string | undefined;
+  /** 2026-12-24 — the owner's switches, off too, for the other actions this run's steps use on the same pack's records. */
+  switchedOffToo?: (ingredient_id: string, operation_id: string) => readonly string[];
   /** D-410 slice 1c — the items a `foreach` refused at their record, which reach no error: each is a need too. */
   refusals?: readonly RunRefusal[];
   /** D-402 slice H3c — for a run its browsers refused before step 1: the dish whose settings it used,
@@ -93,6 +99,30 @@ export interface RunNeedsInput {
     readonly connected: () => ReadonlyArray<{ readonly browser_id: string; readonly name: string }>;
   };
 }
+
+/** What the failed items of a run's loops said. A loop goes on past a failed item and the run still ends as a success,
+ *  so these reach no error of the run: a coding tool switched off for the owner failed every issue, and the dialog said
+ *  "Run completed" (2026-12-24).
+ *
+ *  Left out: a call refused at its record, which `refusals` carries; and a sign-in turned down for one item where
+ *  another item of the same loop went through, since the service took the sign-in. */
+export const failedItemErrors = (
+  steps: ReadonlyArray<{ readonly result?: unknown; readonly foreach?: { readonly failed: number } | undefined }>,
+): unknown[] => {
+  const out: unknown[] = [];
+  for (const step of steps) {
+    if (step.foreach === undefined || step.foreach.failed === 0 || !Array.isArray(step.result)) continue;
+    const items = (step.result as unknown[]).filter((item): item is { ok?: unknown; skipped?: unknown; error?: unknown } =>
+      item !== null && typeof item === 'object');
+    const accepted = items.some((item) => item.ok === true && item.skipped !== true);
+    for (const { ok, error } of items) {
+      if (ok !== false || error === null || typeof error !== 'object') continue;
+      const { code } = error as { code?: unknown };
+      if (code !== 'REFUSED_BY_RECORD' && !(accepted && code === 'OAUTH_EXPIRED')) out.push(error);
+    }
+  }
+  return out;
+};
 
 /** A browser the check before step 1 found gone or not connected (`details.browsers`). */
 const browserProblemOf = (value: unknown): { step_id: string; problem: 'not_paired' | 'offline'; setting: string;
@@ -149,7 +179,8 @@ export const runNeedsOf = (input: RunNeedsInput): RunNeed[] => {
       ...(label !== undefined ? { label } : {}),
     });
   };
-  for (const raw of input.errors) {
+  // The run's own errors first: what stopped the run is said so, though an item met it too.
+  for (const [index, raw] of [...input.errors, ...(input.itemErrors ?? [])].entries()) {
     if (raw === null || typeof raw !== 'object') continue;
     const error = raw as {
       code?: unknown;
@@ -177,15 +208,21 @@ export const runNeedsOf = (input: RunNeedsInput): RunNeed[] => {
       ? (error.details as { program_switch?: unknown }).program_switch
       : undefined;
     if (isProgramSwitchDetail(switched)) {
-      const pack_slug = input.packOfCatalog(switched.ingredient_id);
+      // A pack's own records: its action's id names it (`<publisher>.<pack>.<action>`), and the catalog's name is a
+      // generated one no page knows, as for a refused record above.
+      const pack_slug = switched.entry_key !== undefined ? switched.entry_key.split('.')[1] : input.packOfCatalog(switched.ingredient_id);
       const label = pack_slug === undefined ? undefined : input.packNameOf(pack_slug);
-      add(`switch\u0000${switched.ingredient_id}\u0000${switched.operation_id}`, {
+      add(`switch\u0000${switched.ingredient_id}\u0000${switched.entry_key === undefined ? switched.operation_id : ''}`, {
         kind: 'switch',
         step_id,
         ingredient_id: switched.ingredient_id,
         operation_id: switched.operation_id,
+        ...(switched.entry_key !== undefined
+          ? { entry_keys: [...new Set([switched.entry_key, ...(input.switchedOffToo?.(switched.ingredient_id, switched.operation_id) ?? [])])] }
+          : {}),
         ...(pack_slug !== undefined ? { pack_slug } : {}),
         ...(label !== undefined ? { label } : {}),
+        ...(index >= input.errors.length ? { went_on: true } : {}),
       });
       continue;
     }

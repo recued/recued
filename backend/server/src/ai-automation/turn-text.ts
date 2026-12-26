@@ -10,7 +10,8 @@
 import {
   AI_AUTOMATION_PRICE_INPUT_WORDS, AI_AUTOMATION_QUOTE_MARK, aiAutomationAmountsWords, aiAutomationDayWords,
   aiAutomationMoneyHundredths,
-  aiAutomationMoneyWords, aiAutomationInvoiceDayWords, type AiAutomationErrandAnswer, type AiAutomationErrandKind,
+  aiAutomationMoneyWords, aiAutomationInvoiceAmountWords, aiAutomationInvoiceDayWords, type AiAutomationErrandAnswer,
+  type AiAutomationErrandKind,
   type AiAutomationFloor,
   type AiAutomationPrice, type AiAutomationPriceInput, type IncidentRank,
   TENANT_REPAIR_DETAIL_WORDS, type TenantRepairDetail,
@@ -97,7 +98,7 @@ const RANK_WORDS: Readonly<Record<IncidentRank, string>> = {
 
 const FLOOR_WORDS: Readonly<Record<AiAutomationFloor['kind'], string>> = {
   unauthenticated: 'the email failed its sender check',
-  lookalike_domain: 'the sender\'s domain is a character or two from one in the owner\'s contacts',
+  lookalike_domain: 'the sender\'s domain looks like one the owner knows, but is not that one',
   government_domain: 'the sender\'s domain is a government\'s',
   important_sender: 'the sender is on this automation\'s important list',
   open_case: 'the sender has another open case at that rank',
@@ -110,7 +111,8 @@ export interface AiAutomationTurnFacts {
   /** No rating could be made: the rank is Critical until one is. */
   readonly unrated: boolean;
   readonly floors: readonly AiAutomationFloor[];
-  /** The sender is on file as one of the owner's contacts. */
+  /** The sender is on file as one of the owner's contacts: the owner keeps them, or has written to them. 2026-12-25 — never
+   *  because they wrote: every sender is made a contact as their first email arrives, so every stranger read as on file. */
   readonly sender_is_contact: boolean;
   /** The sender's other open cases with this automation, by Recued's id. */
   readonly other_cases: ReadonlyArray<{ readonly case_id: string; readonly rank: IncidentRank }>;
@@ -159,18 +161,26 @@ export interface AiAutomationTurnTenant {
    *  in Recued's own words (12b's ruling, "go with A"). */
   readonly rent?: string;
   readonly balance?: string;
+  /** 2026-12-24 — the currency both are in, by its code (`aiAutomationRentCurrencyOf`): written out with it, "£950.50".
+   *  Absent: known nowhere, and they stand in figures alone. */
+  readonly currency?: string;
 }
 
 /** "where, since when and when someone can get in". */
 const andWords = (words: readonly string[]): string =>
   words.length <= 1 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)!}`;
 
-/** A statement's balance in words: "50.50 owing", "20.00 in credit", "nothing owing". */
-const balanceWords = (balance: string): string => {
+/** An amount as the turn is told it, and the reply repeats it: in its currency, else in figures alone. ⛔ Never bare when
+ *  its currency is known: handed a bare amount, a model writes one with a currency it guesses. */
+const tenantAmountWords = (amount: string, currency: string | undefined): string =>
+  (currency !== undefined ? aiAutomationInvoiceAmountWords(amount, currency) : undefined) ?? amount;
+
+/** A statement's balance in words: "£50.50 owing", "£20.00 in credit", "nothing owing". */
+const balanceWords = (balance: string, currency: string | undefined): string => {
   const negative = balance.startsWith('-');
   const amount = negative ? balance.slice(1) : balance;
   if (/^0+(?:\.0+)?$/u.test(amount)) return 'nothing owing';
-  return negative ? `${amount} in credit` : `${amount} owing`;
+  return `${tenantAmountWords(amount, currency)} ${negative ? 'in credit' : 'owing'}`;
 };
 
 /** D-410 slice 12e, its second part — a tenant's request's line in its turn (ruling 32): whose the sender is, the repair
@@ -183,13 +193,14 @@ export const aiAutomationTenantTurnLine = (tenant: AiAutomationTurnTenant): stri
   const days = start !== undefined && end !== undefined ? `, from ${start} until ${end}`
     : start !== undefined ? `, from ${start}, with no end date` : end !== undefined ? `, until ${end}` : '';
   const money = [
-    ...(tenant.rent !== undefined ? [`its rent is ${tenant.rent} a month`] : []),
-    ...(tenant.balance !== undefined ? [`the tenant's statement shows ${balanceWords(tenant.balance)}`] : []),
+    ...(tenant.rent !== undefined ? [`its rent is ${tenantAmountWords(tenant.rent, tenant.currency)} a month`] : []),
+    ...(tenant.balance !== undefined ? [`the tenant's statement shows ${balanceWords(tenant.balance, tenant.currency)}`] : []),
   ];
   const missing = tenant.missing.map((detail) => TENANT_REPAIR_DETAIL_WORDS[detail]);
   const when = tenant.repair === 'booked' && tenant.visit !== undefined ? aiAutomationTenantVisitWords(tenant.visit) : undefined;
   const repair = tenant.repair === 'with_owner'
-    ? ' They reported a repair, and the owner has been told of it and arranges it: tell them so.'
+    ? ' They reported a repair, and the owner has been told of it and arranges it: tell them it has been passed on and is'
+      + ' being arranged.'
     : tenant.repair === 'contractor_asked' && tenant.contractor_late
       ? ' The contractor has not answered in two days and the owner knows. No visit is confirmed. Draft a short update'
         + ' for the owner to review. Promise no date or follow-up.'
@@ -220,7 +231,13 @@ export const aiAutomationTenantTurnLine = (tenant: AiAutomationTurnTenant): stri
     // replies of 5 added "we will be in touch … soon"; asked what to do before the visit, 3 of 3 added that the owner
     // "will let you know if there is anything you need to do". Neither was the owner's to promise.
     + ' Promise nothing of the owner beyond what is said here, and no time for it: not that they will be in touch, will let'
-    + ' them know anything, or will do anything soon.';
+    + ' them know anything, or will do anything soon.'
+    // 2026-12-24 — a tenant with a dripping tap was told "I'm not able to confirm a date, a visit, a contractor or a cost
+    // here": the rule above, read out to them. Measured on DeepSeek, five tenants' emails: "the owner" was in 37 replies of
+    // 45 and is in none of 30, a refusal nobody asked for in 2 and in none, and no reply promises more than before.
+    + ' Write to them as a friendly person would: a few short sentences in plain words, sorry for the trouble when it is a'
+    + ' bad one, their own email not repeated back to them, and nobody called "the owner". Leave out what you may not'
+    + ' promise, without saying that you do, unless they ask for it.';
 };
 
 /** D-410 slice 12c, its third part — an errand, as its case's turn is told it. */

@@ -125,7 +125,7 @@ const expectOutcome = async (page: Page, outcome: Outcome) => {
     await expect(heading(page)).toBeVisible();
     await expect(retry(page)).toHaveCount(0);
     await expect(panel(page).getByRole('alert')).toHaveCount(0);
-    await expect(panel(page).getByRole('button', { name: 'Run audit-compaction now' }))
+    await expect(panel(page).getByRole('button', { name: 'Run Audit compaction now' }))
       .toHaveCount(outcome === 'success' ? 1 : 0);
   }
 };
@@ -233,7 +233,7 @@ for (const width of [390, 1280]) {
         window.__app.setHash('#settings/server/maintenance');
       });
       await expectOutcome(page, 'success');
-      const trigger = panel(page).getByRole('button', { name: 'Run audit-compaction now' });
+      const trigger = panel(page).getByRole('button', { name: 'Run Audit compaction now' });
       await trigger.focus();
       await drain(page);
       const before = await panel(page).innerHTML();
@@ -256,7 +256,7 @@ declare global { interface Window { __maintenanceMutation: {
 const mutationProgress = (page: Page, kind: MutationKind) => kind === 'task'
   ? panel(page).getByRole('dialog') : panel(page).locator('[data-recued-maintenance-reclaim-progress="cache"]');
 const mutationAction = (page: Page, kind: MutationKind, surface = 'cache') => kind === 'task'
-  ? panel(page).getByRole('button', { name: 'Run audit-compaction now', exact: true })
+  ? panel(page).getByRole('button', { name: 'Run Audit compaction now', exact: true })
   : panel(page).locator('.maintenance-storage-row').filter({ has: page.getByRole('rowheader', { name: surface, exact: true }) }).getByRole('button', { name: 'Reclaim now', exact: true });
 const unloadBlocked = (page: Page) => page.evaluate(() => {
   const event = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented;
@@ -358,7 +358,7 @@ test('Maintenance pending task retains its original dialog and keyboard boundary
   const current = await progress.elementHandle();
   await page.keyboard.press('Tab'); await expect(progress).toBeFocused();
   await page.keyboard.press('Escape'); await expect(progress).toBeFocused();
-  await panel(page).getByRole('button', { name: 'Run cache-gc now', exact: true }).evaluate(node => (node as HTMLButtonElement).click());
+  await panel(page).getByRole('button', { name: 'Run Cache gc now', exact: true }).evaluate(node => (node as HTMLButtonElement).click());
   expect(await current!.evaluate(node => node.isConnected && node === document.activeElement)).toBe(true);
   await expect(progress).toHaveAttribute('aria-labelledby', 'housekeeping-runnow-audit-compaction-title');
   await page.evaluate(() => window.__maintenanceMutation.release('success'));
@@ -408,4 +408,84 @@ test('Maintenance brings lower reclaim progress into view and respects later scr
   expect(await scroll.evaluate(node => node.scrollTop)).toBe(scrolled); await expect(progress).toBeFocused();
   await page.evaluate(() => window.__maintenanceMutation.release('error'));
   await expect(mutationAction(page, 'reclaim', 'audit')).toBeFocused();
+});
+
+test('Maintenance opens at the failed task and search returns to its action without running it', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/server/maintenance`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const failure = panel(page).getByText('ACME provider unavailable', { exact: true });
+  const run = panel(page).getByRole('button', { name: 'Run TLS cert renewal now' });
+  await expect(failure).toBeInViewport({ ratio: 1 });
+  await expect(run).toBeInViewport({ ratio: 1 });
+  const search = page.getByRole('searchbox', { name: 'Find a setting', exact: true });
+  await search.fill('failed tasks');
+  await search.press('Enter');
+  await expect(page).toHaveURL(/#settings\/server\/find\/maintenance-tasks$/);
+  await expect(panel(page).getByRole('region', { name: 'Failed tasks' })).toBeFocused();
+  await expect(failure).toBeInViewport({ ratio: 1 });
+  await run.press('Enter');
+  await expect(panel(page).getByRole('dialog').getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(run).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('housekeeping.task.run_now'))).toBe(0);
+});
+
+test('Maintenance retries only storage and follows the recovered section without losing the failed task', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?settle_reads=1`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.evaluate(() => {
+    let reads = 0;
+    Object.assign(window, { __connectionsFixture: async (method: string) => {
+      if (method !== 'server.getStatus') return undefined;
+      if (++reads === 2) return { error: { code: 'UNAVAILABLE', message: 'Storage unavailable' } };
+      return { result: { pressure_details: { worst_state: 'running', per_surface: [
+        { surface: 'cache', state: 'running', used_bytes: reads === 1 ? 20 : 40, quota_bytes: 100, pct: reads === 1 ? 20 : 40 },
+      ] } } };
+    } });
+    window.__app.setHash('#settings/server/maintenance');
+  });
+  const storage = panel(page).getByRole('region', { name: 'Storage', exact: true });
+  await expect(storage).toContainText('20%');
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('reclaim space');
+  await finder.press('Enter');
+  await expect(page).toHaveURL(/#settings\/server\/find\/reclaim-space$/);
+  await expect(storage).toBeFocused();
+  await expect(storage.getByRole('button', { name: 'Reclaim now' })).toBeInViewport();
+  await page.evaluate(now => window.__app.fireMessage({ type: 'server_event', event: {
+    kind: 'housekeeping_cycle', at: now, duration_ms: 5, tasks_complete: 1, tasks_yielded: 0,
+    tasks_errored: 0, per_task: [{ task_id: 'audit-compaction', status: 'complete', duration_ms: 5 }], cursor: 10_000,
+  } }), FIXED_NOW);
+  const retryStorage = storage.getByRole('button', { name: 'Retry checking storage' });
+  await expect(retryStorage).toBeVisible();
+  await expect(storage).toContainText('last known usage');
+  await expect(storage).toContainText('20%');
+  const tasks = await page.evaluate(() => window.__app.rpcCallCount('housekeeping.status.read'));
+  await page.evaluate(() => window.__app.holdRpcResponses?.('server.getStatus'));
+  await retryStorage.press('Enter');
+  await expect(storage.getByRole('status')).toBeFocused();
+  await expect(retryStorage).toBeDisabled();
+  await page.keyboard.press('Enter');
+  await drain(page);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('server.getStatus'))).toBe(1);
+  await expect(storage).toContainText('40%');
+  await expect(retryStorage).toHaveCount(0);
+  await expect(storage).toBeFocused();
+  await expect(storage.getByRole('heading')).toBeInViewport();
+  await expect(panel(page).getByText('ACME provider unavailable')).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('housekeeping.status.read'))).toBe(tasks);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('server.runPressureReclaim'))).toBe(0);
+});
+
+test('Maintenance blocks a second store until the first reclaim settles', async ({ page }) => {
+  await openMutation(page, 390, 'reclaim');
+  const audit = mutationAction(page, 'reclaim', 'audit');
+  await expect(audit).toBeDisabled();
+  await audit.evaluate(node => (node as HTMLButtonElement).click());
+  await expect(mutationProgress(page, 'reclaim')).toBeFocused();
+  await page.evaluate(() => window.__maintenanceMutation.release('declined'));
+  await expect(audit).toBeEnabled();
+  await expect(mutationAction(page, 'reclaim')).toBeFocused();
 });

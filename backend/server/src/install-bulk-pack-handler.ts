@@ -64,10 +64,13 @@ import { recipeRemainsStored } from './webhook-replacement-finish.js';
  *  D-145 PA10 follow-on — `currentPackSlug` (the slug of the pack being
  *  installed in this transaction) is threaded through `markInstalled`
  *  so per-recipe pack provenance is stamped on the row. The branch:
- *    - `record.pack_slug !== undefined` — engine is restoring a prior
+ *    - `record.pack_slug` a slug — engine is restoring a prior
  *      via rollback (the prior carried its own pack_slug through
  *      `getInstalled`); preserve it byte-for-byte so a rollback over
  *      a previously pack-A-owned recipe restores pack-A's ownership;
+ *    - `record.pack_slug === null` — the same, for a recipe no pack
+ *      held: the owner's own copy goes back, or the one that comes
+ *      with Recued shows again;
  *    - `record.pack_slug === undefined` — fresh install (engine's
  *      builder at `install.ts:435` doesn't set the field); stamp with
  *      `currentPackSlug`.
@@ -84,10 +87,14 @@ const wrapRecipeStore = (
   currentPackSlug: string,
   packUpdatePermit?: object,
 ): BulkPackRegistry => {
+  /** The recipes this pack had before this install although another pack held them (`earlierPacks`): what a rollback
+   *  leaves it with. */
+  const hadBefore = new Set<string>();
   return {
     async getInstalled(recipe_id, publisher_id) {
       const stored = store.getStored(recipe_id);
       if (stored) {
+        if (store.earlierPacks?.(recipe_id).includes(currentPackSlug)) hadBefore.add(recipe_id);
         return {
           recipe_id: stored.recipe_id,
           publisher_id: stored.publisher_id || publisher_id,
@@ -139,17 +146,18 @@ const wrapRecipeStore = (
       } satisfies InstalledRecipeRow;
     },
     async markInstalled(record) {
+      // ⛔ Not a `save`: over a row a pack holds it is refused (D-247 D6), so until 2026-12-23 a failed install left
+      // the recipe with a pack that is not there, and the owner's own copy lost.
+      if (record.pack_slug === null) {
+        if (store.giveBackOwnCopy?.(record.recipe_id, currentPackSlug) !== true) store.delete(record.recipe_id);
+        return;
+      }
       // RecipeStore.save() is upsert-shaped — repeats overwrite.
       // Branch on whether the engine handed us a restoration record
-      // (`pack_slug !== undefined` — the prior round-tripped from
+      // (`pack_slug` set — the prior round-tripped from
       // `getInstalled`) or a fresh install record (engine's builder
-      // omits the field; default to the current pack's slug). The
-      // `?? currentPackSlug` form is correct because the only legal
-      // `record.pack_slug === null` case is "engine restored a prior
-      // that was pre-existing" — and a pre-existing row should
-      // restore to NULL, NOT to the uninstalling pack's slug.
-      const stampedSlug =
-        record.pack_slug === undefined ? currentPackSlug : record.pack_slug;
+      // omits the field; default to the current pack's slug).
+      const stampedSlug = record.pack_slug ?? currentPackSlug;
       store.save(
         record.recipe,
         record.publisher_id,
@@ -158,6 +166,9 @@ const wrapRecipeStore = (
         stampedSlug,
         packUpdatePermit,
       );
+      if (record.pack_slug !== undefined && !hadBefore.has(record.recipe_id)) {
+        store.forgetEarlierPack?.(currentPackSlug, record.recipe_id);
+      }
       if (record.upstream_version != null && record.upstream_hash != null) {
         store.updateUpstream(
           record.recipe_id,

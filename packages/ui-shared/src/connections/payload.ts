@@ -20,6 +20,7 @@ import type {
 } from '../connection-schemas/index.js';
 import {
   collectHeaderRows,
+  isNamedListField,
   nameKeyForListField,
   initialVendorSchemaValues,
   resolveConnectionSchema,
@@ -54,6 +55,9 @@ export interface ConnectionPayload {
    *  `projectConnectionPayload` never sets it. Persisted non-secret for
    *  pack-readiness coverage; omitted → enroll preserves the existing set. */
   granted_scopes?: string[];
+  /** Set where the form saves a new connection, never by `projectConnectionPayload`:
+   *  what the server does when another one has the name. */
+  if_name_taken?: 'refuse' | 'replace';
 }
 
 /** A path segment that is a non-negative integer addresses an ARRAY index — so the
@@ -112,7 +116,7 @@ export const shouldPatchConnectionAuth = (
     if (!field.key.startsWith('auth.')) return false;
     if (AUTH_INTENT_EXCLUDED_KEYS.has(field.key)) return false;
     if (field.showWhen && !field.showWhen(values)) return false;
-    if (field.type === 'header-list' || field.type === 'body-field-list') {
+    if (isNamedListField(field.type)) {
       return collectHeaderRows(values, field.key, nameKeyForListField(field.type))
         .some((row) => row.name.trim().length > 0 || row.value.trim().length > 0);
     }
@@ -155,7 +159,7 @@ export const projectConnectionPayload = (
     // in the form indices). Values are sent verbatim; the server's
     // `validateHeaderAuthEntries` is the authority on the final shape (a
     // half-filled row that slips through is rejected there).
-    if (field.type === 'header-list' || field.type === 'body-field-list') {
+    if (isNamedListField(field.type)) {
       const base = field.key.split('.');
       const nameKey = nameKeyForListField(field.type);
       collectHeaderRows(values, field.key, nameKey)
@@ -228,6 +232,7 @@ export const flattenConnectionViewIntoValues = (
       // restore the right credential family; flattening it as
       // `config.auth_type` would misclassify it as owner configuration.
       || k === 'auth_type'
+      || k === 'env_names'
       || k === 'managed_oauth'
       || k === 'updated_at'
       || k === 'granted_scopes'
@@ -286,6 +291,10 @@ export const buildConnectionEditDialogPatch = (
     values['auth.scopes'] = (view.managed_oauth.required_scopes ?? view.managed_oauth.requested_scopes).join(' ');
     if (view.managed_oauth.imported === true) values['auth.imported'] = 'true';
   }
+
+  // D-418: which keys a program already has. Shown beside the list, never put in
+  // it: a row with a name and no value would read as a half-made change.
+  if (view.env_names !== undefined) values.saved_env_names = view.env_names.join(', ');
 
   const schema = resolveConnectionSchema(
     view.kind,

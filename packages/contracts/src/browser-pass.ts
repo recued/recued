@@ -34,7 +34,19 @@ export interface BrowserPassKey {
    *  (its lasting id): a pass granted for one lets no other through. Absent for a recipe that names none,
    *  such as the Browser Toolkit's, whose browser is its caller's choice: those passes are as they were. */
   readonly browser?: string;
+  /** D-423 P3b — the sender whose sign-in codes this pass is for (`browserCodePassKey`), an address in small letters.
+   *  Absent on every pass for a site's writes. */
+  readonly code_from?: string;
 }
+
+/** D-423 P3b — the `recipe` of a pass for sign-in codes: it is for whichever recipe types them. */
+export const BROWSER_CODE_PASS_RECIPE = 'sign-in-codes';
+
+/** D-423 P3b — the pass "Always allow codes from <sender> here" gives: this sender's codes are typed there without
+ *  asking. A site's own pass covers no sign-in code that has just come. And this one covers nothing else: in a sequence
+ *  that does more than type the code, the rest still needs the site's own pass. */
+export const browserCodePassKey = ({ principal, site, browser }: BrowserPassKey, code_from: string): BrowserPassKey =>
+  ({ principal, recipe: BROWSER_CODE_PASS_RECIPE, site, ...(browser !== undefined ? { browser } : {}), code_from });
 
 export const browserPassKeyHash = (key: BrowserPassKey): string => sha256Hex(canonicalJSONStringify({
   principal: key.principal.kind === 'ai_app'
@@ -44,6 +56,7 @@ export const browserPassKeyHash = (key: BrowserPassKey): string => sha256Hex(can
   site: key.site,
   // Only when present, so every pass granted without one keeps its hash.
   ...(key.browser !== undefined ? { browser: key.browser } : {}),
+  ...(key.code_from !== undefined ? { code_from: key.code_from } : {}),
 }));
 
 /** The origin of an http(s) address, or undefined: a pass names a web site, nothing else. */
@@ -109,6 +122,12 @@ export const browserPassKindOfOption = (id: BrowserPassOptionId): BrowserPassAns
 /** A host short enough for a button: Slack refuses a button text over 75 characters, and it
  *  refuses the whole message with it. */
 const buttonHost = (host: string): string => (host.length > 45 ? `${host.slice(0, 44)}…` : host);
+/** An address as short, its end kept: whose it is stands there. */
+const buttonSender = (address: string): string => {
+  if (address.length <= 45) return address;
+  const domain = address.slice(address.lastIndexOf('@'));
+  return domain.length < 44 ? `${address.slice(0, 44 - domain.length)}…${domain}` : `…${address.slice(-44)}`;
+};
 
 export const browserPassOptions = (
   host: string,
@@ -117,8 +136,12 @@ export const browserPassOptions = (
     readonly request?: boolean;
     /** D-402 — offer to stop asking about these on the site until the AI app's job ends. */
     readonly job?: boolean;
+    /** D-423 P3b — the sender of a sign-in code: the one answer offered is for their codes on this site. */
+    readonly code_from?: string;
   } = {},
-): ReadonlyArray<{ id: BrowserPassOptionId; label: string }> => [
+): ReadonlyArray<{ id: BrowserPassOptionId; label: string }> => options.code_from !== undefined ? [
+  { id: BROWSER_PASS_ALWAYS_OPTION_ID, label: `Always allow codes from ${buttonSender(options.code_from)} here` },
+] : [
   // D-402 — the narrowest first: this job only, then this session, then always.
   ...(options.job === true
     ? [{ id: BROWSER_PASS_JOB_OPTION_ID as BrowserPassOptionId, label: `Allow on ${buttonHost(host)} until this job ends` }] : []),
@@ -131,11 +154,11 @@ export const browserPassOptions = (
 /** D-341 slice A — whether an ask may offer the conversation's request approved ahead: only the
  *  owner's own chat in the Recued app has the switch it turns on. */
 export const browserPassOffersRequest = (offer: BrowserPassOffer): boolean =>
-  offer.key.principal.kind === 'owner_chat' && offer.channel_session_id.startsWith('chat:');
+  offer.key.principal.kind === 'owner_chat' && offer.channel_session_id.startsWith('chat:') && offer.key.code_from === undefined;
 
 /** D-402 — whether an ask may offer "until this job ends": an AI app's write, made in a job it started. */
 export const browserPassOffersJob = (offer: BrowserPassOffer): offer is BrowserPassOffer & { readonly job: BrowserPassJob } =>
-  offer.key.principal.kind === 'ai_app' && offer.job !== undefined;
+  offer.key.principal.kind === 'ai_app' && offer.job !== undefined && offer.key.code_from === undefined;
 
 /** D-402 (2026-11-23) — the AI app's job a held write is part of: the conversation a pass "until this job
  *  ends" is kept under (the job's own, `job:<id>`, which only the app's runs in that job are bound to), and
@@ -193,8 +216,11 @@ export const readBrowserPassOffer = (value: unknown): BrowserPassOffer | undefin
   // browser's alone. ⛔ Dropped here, the pass an "Always allow" answer minted was for a key no write of
   // the run's has (the hash leaves the browser out), so it allowed nothing and each write asked again.
   if (key.browser !== undefined && !nonEmptyString(key.browser)) return undefined;
+  // D-423 P3b — the same for the sender of a sign-in code: dropped, "Always allow codes from …" would allow the site.
+  if (key.code_from !== undefined && !nonEmptyString(key.code_from)) return undefined;
   return {
-    key: { principal, recipe: key.recipe, site: key.site, ...(key.browser !== undefined ? { browser: key.browser } : {}) },
+    key: { principal, recipe: key.recipe, site: key.site, ...(key.browser !== undefined ? { browser: key.browser } : {}),
+      ...(key.code_from !== undefined ? { code_from: key.code_from } : {}) },
     host: offer.host,
     channel_session_id: offer.channel_session_id,
     // D-402 slice H4d — only beside a browser the key names; a name it cannot read is left out (it is words).
@@ -304,6 +330,7 @@ export const browserPassWhere = (key: BrowserPassKey, browser: BrowserPassBrowse
  *  key that names one says it apart (D-402 slice H4d): "Both are for “Home” alone". */
 export const browserPassActsOf = (key: BrowserPassKey): string => {
   const host = browserPassHostOf(key.site);
+  if (key.code_from !== undefined) return `typing sign-in codes from ${key.code_from} on ${host}`;
   switch (key.recipe) {
     case 'open-web-page': return `opening pages on ${host}`;
     case 'type-into-web-page': return `typing into pages on ${host}`;
@@ -319,6 +346,7 @@ export const browserPassActsOf = (key: BrowserPassKey): string => {
 export const describeBrowserPass = (key: BrowserPassKey, browser?: BrowserPassBrowser): string => {
   const host = browserPassHostOf(key.site);
   const where = browserPassWhere(key, browser);
+  if (key.code_from !== undefined) return `Type sign-in codes from ${key.code_from} on ${host}${where}`;
   switch (key.recipe) {
     case 'open-web-page': return `Open pages on ${host}${where}`;
     case 'type-into-web-page': return `Type into pages on ${host}${where}`;

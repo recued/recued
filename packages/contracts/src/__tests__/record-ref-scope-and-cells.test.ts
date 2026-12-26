@@ -19,6 +19,8 @@ import { describe, expect, it } from 'vitest';
 import {
   VALUE_HINT_KEYS,
   entityFieldsFromRecordsSnapshot,
+  recordRefTarget,
+  recordRefWords,
   resolveRecordColumns,
   tableColumnInputType,
   type RecordsEntitySnapshot,
@@ -67,6 +69,20 @@ describe('a ref column reaches the cell knowing its target', () => {
   it('⚠ a ref with NO target stays a text box', () => {
     // Nothing to search. Rendering a picker would open an empty chooser.
     expect(tableColumnInputType({ kind: 'ref' })).toBe('text');
+  });
+});
+
+describe('whose records a setting offers', () => {
+  it('reads a kind of the recipe’s own pack, and another pack’s as its steps name it', () => {
+    expect(recordRefTarget('rental_contract')).toEqual({ entity: 'rental_contract' });
+    expect(recordRefTarget('recued-core.billable-hours.engagement')).toEqual({ entity: 'engagement', owner: { publisher: 'recued-core', pack_slug: 'billable-hours' } });
+    expect([recordRefWords('rental_contract'), recordRefWords('recued-core.month-end-closer.bank_account')]).toEqual(['rental contract', 'bank account']);
+  });
+
+  it('⛔ reads nothing out of a name that is neither', () => {
+    for (const name of ['', '  ', 'ledger-book.account', 'recued-core.ledger-book.account.get', 'recued-core..account', 'recued-core.ledger-book.', 'Recued Core.ledger-book.account']) {
+      expect(recordRefTarget(name), name).toBeNull();
+    }
   });
 });
 

@@ -1,8 +1,8 @@
 import type { AssetEvidence, AssetStatus, Sphere } from './assets.js';
 import type { Commitment } from './work-entities.js';
 import type { NotificationDeliveryChannel } from './notifications.js';
-import { ASSET_FACT_CONTEXT_REQUEST_SCHEMA, type AssetFactContext, type AssetFactContextRequest } from './asset-fact-context.js';
-import { calendarDayMs, dueSpan } from './due-day.js';
+import { ASSET_FACT_CONTEXT_REQUEST_SCHEMA, refusedInput, type AssetFactContext, type AssetFactContextRequest } from './asset-fact-context.js';
+import { calendarDayMs, DAY_MS, dueDayIso, dueSpan, localDayAsDateOnly } from './due-day.js';
 
 export const SITUATION_CONTEXT_MAX_BYTES = 6000;
 /** At most this many items in one `situation.query` result. The tool returns every match up to
@@ -105,9 +105,11 @@ export interface SituationProgressSince { value: number; unit: string; on: strin
  *  to push more right?") — where a pursuit offered a step this morning stands against a number to reach by a day:
  *  worked out when read from its target (a number that adds up, in its progress's unit), its target date and the owner's
  *  own progress numbers, never stored. Only for a pursuit with all three, its progress below the target and its date
- *  still to come. `not_current` gives no numbers: the progress on file is older than the owner's last sessions. */
+ *  still to come. `not_current` gives no numbers: the progress on file is older than the owner's last sessions; or, of a
+ *  best whose sessions mostly say how far, none has for over four weeks (2026-12-24, §102). */
 export interface SituationPursuitPace {
-  /** What the target counts, the target date (YYYY-MM-DD) and the days left to it on the owner's clock (1 at least). */
+  /** What the target counts, the target date (YYYY-MM-DD) and the days left to it on the owner's clock (1 at least;
+   *  2026-12-24, D-342 §103: 0 on the day itself, a best's on the morning's read only). */
   unit: string; by: string; days_left: number;
   /** `on_track`: the pace so far meets what the days left need; `behind`: what they need is at most twice it;
    *  `far_behind`: more than twice it, none so far included; `unknown`: no pace so far to judge from; `not_current`:
@@ -115,18 +117,71 @@ export interface SituationPursuitPace {
    *  is also a best's, which no state judges; the morning reads none. */
   state: SituationPursuitPaceState;
   /** The target less the progress now; what that needs over the days left, a day when two weeks or fewer are left,
-   *  else a week. Absent when `not_current`. */
+   *  else a week. Absent when `not_current`. `to_go` is absent too (2026-12-24, D-342 §104) for a best already past its
+   *  target: a marathon to be run again on its day. */
   to_go?: number;
   needed?: { value: number; per: 'day' | 'week' };
   /** The pace the owner's progress numbers show (per `needed`'s `per`), counted from the day (`since`) of the latest
    *  number on or before four weeks ago, else the first on file. Absent when there is none to count from. */
   so_far?: { value: number; per: 'day' | 'week'; since: string };
+  /** 2026-12-18 (D-342 §86; the owner: "bigger step can say the recorded # units, so both big or small works the
+   *  same") — on a `behind` or `far_behind` pursuit, in `unit`: what a usual day of the owner's adds (`usual`, the middle
+   *  of their latest gains on file) and the size of a step bigger than that (`bigger`: half as much again, rounded up to
+   *  the grain of their numbers, never past `to_go`). Absent with fewer than two gains on file. */
+  size?: { usual: number; bigger: number };
   /** On a `far_behind` pursuit, the host offers a smaller goal or a later date this morning: once for each target and
    *  date (2026-12-11, D-342 §55: was again each week), so the owner's answer stands until they change one. */
   offer_smaller?: true;
   /** 2026-12-11 (D-342 §56 slice 4, decision 4) — a best's: how far its best is from its target (`to_go`) and the days
-   *  left, no more (`unknown`, no `needed`, no `so_far`, never an offer): a 100 m time moves by hundredths over months. */
+   *  left, no more (`unknown`, no `needed`, no `so_far`, never `offer_smaller`): a 100 m time moves by hundredths over
+   *  months. */
   best?: true;
+  /** 2026-12-19 (D-342 §89; the owner: "go ahead with both, checklist first") — on the morning's read, a best that builds
+   *  up (a distance, a time held, a count; never a weight): the best to aim at next, in `unit`: its best so far and
+   *  `to_go` spread evenly over its sessions left before its date, rounded up to the grain of its numbers, never past
+   *  its target. A time to beat has none. 2026-12-22 (D-342 §95) — to the nearest grain, at least one past the best,
+   *  and all that is left once less than a grain would be left after it. 2026-12-23 (D-342 §98) — a long race's aims
+   *  at its `peak` by `peak_by`, and is none once it is reached or while easing off, nor (2026-12-24, §100) while
+   *  coming back from a very long run. */
+  next_best?: number;
+  /** 2026-12-23 (D-342 §98; the owner chose "Teach a race build-up") — on the morning's read, a best that builds up to
+   *  a distance longer than a half marathon, a long race on its date: its longest run before the day (`peak`, in
+   *  `unit`: four-fifths of the distance, to the grain of its numbers; never the whole distance) and the day to reach
+   *  it by (`peak_by`, YYYY-MM-DD, three weeks before). */
+  peak?: number;
+  peak_by?: string;
+  /** Its best is at its peak or past it, before `peak_by`: the size of its long run, in `unit`, no new best. 2026-12-24
+   *  (D-342 §100; was the flag `peak_reached`) — the peak; or, where a very long run took its best past the peak from
+   *  short of it, from the best before that run, growing evenly to the peak by `peak_by`. 2026-12-24 (§104) — for a
+   *  distance run before, from two-thirds of the peak. */
+  long_run?: number;
+  /** 2026-12-25 (D-342 §105; the owner's yes to "Put easier weeks between the longest runs?") — on the way to `peak`, or back
+   *  to it after a break, a run about as long as the one due came in the last nine days: an easier one, in `unit`, in
+   *  place of `next_best`, `long_run` or `back_to`. Two-thirds of its size; for one with several steps a week, a third up
+   *  to five days after one. */
+  easy_run?: number;
+  /** After `peak_by`, the easing off before race day, in `unit`: two-thirds of the peak (or of the best, when less) a
+   *  long run, and a third in the race's last week. 2026-12-25 (§105) — for one with several steps a week, one of that
+   *  size a week: within five days after it, or before the day, a third of it. */
+  ease_to?: number;
+  /** 2026-12-24 (D-342 §100; the owner chose "Teach recovery") — in the four weeks after a very long run (a marathon or
+   *  longer, well past the best before it), the run to come back with, in `unit`, in place of `peak`, `next_best` and
+   *  `long_run`: 0, a walk or a rest, for six days; then a third of the best before it (or of the peak, when less) up to
+   *  two weeks after it, and two-thirds up to four. 2026-12-25 (§105) — one of that size a week, as `ease_to`. */
+  recover_to?: number;
+  /** 2026-12-24 (D-342 §102; the owner, asked whether long runs should build back up after a long break: "yes") — a best in
+   *  a distance or a time, after a long break (`SituationStepDue.after_break`'s), from its second step on: the size to
+   *  come back with, in `unit`, in place of `peak`, `next_best`, `long_run` and `recover_to`. A week's share past the
+   *  longest on record since the break (from a third of the usual back to the whole takes as long as the break, twelve
+   *  weeks after more than eight off), until the usual is a week away. */
+  back_to?: number;
+  /** 2026-12-24 (D-342 §103; the owner's "go ahead" to "if they've already run three-quarters of the distance since the
+   *  break, the morning asks for all of it") — on the day itself (`days_left` 0), a best that has come to three-quarters of
+   *  its target or more: all of it, in `unit`, in place of every other number here. */
+  whole?: number;
+  /** With `back_to`, its target no longer fits its date: a day it would (YYYY-MM-DD), offered once for each target and date,
+   *  as `offer_smaller` is. */
+  later_date?: string;
 }
 export type SituationPursuitPaceState = 'on_track' | 'behind' | 'far_behind' | 'unknown' | 'not_current';
 /** 2026-11-30 (the owner, of a step offered with no word of when it was last done: "or should there be a spanish (last
@@ -135,8 +190,22 @@ export type SituationPursuitPaceState = 'on_track' | 'behind' | 'far_behind' | '
  *  ("Sat 2026-11-28") with how many days ago that was. Neither for one never done. 2026-12-05 (the owner: "go ahead add
  *  and after item 5") — a morning offers up to two (`STEPS_A_MORNING`). They carried an `order` (which was left longer:
  *  the one to give when the day had room for only one) until 2026-12-12 (D-342 §57): which of them fits the day, or
- *  none, is the model's to choose, and with an order it gave the one marked 1 whatever the day. */
-export interface SituationStepDue { how_often: 'daily' | 'weekly' | 'monthly'; last_done?: string; days_since?: number }
+ *  none, is the model's to choose, and with an order it gave the one marked 1 whatever the day. 2026-12-16 (D-342 §84;
+ *  the owner: "maybe we can simplify to without needing a day count") — how many days ago (`days_since`) went: the morning
+ *  said it on nearly every step, counting the owner's own pause and each plain no, and under the scale it no longer says
+ *  why today. `after_break` (the owner: "we probably need a better restart policy"): no session for more than two weeks,
+ *  or twice its How often where that is longer, paused or not; the step is an easy return, and the next session ends
+ *  it. 2026-12-21 (D-342 §95) — twice the days from the last session to the step due after it, not its How often: four
+ *  weeks for a weekly one stepped every other week, two in its date's last stretch. 2026-12-24 (D-342 §102) — for a best in
+ *  a distance or a time, no session that names one for that long: the exercises of a sprained ankle are no run. */
+export interface SituationStepDue { how_often: 'daily' | 'weekly' | 'monthly'; last_done?: string; after_break?: true;
+  /** 2026-12-22 (D-342 §39 amended a third time; the owner chose "Fix day-before step") — its own date is today or
+   *  tomorrow, for a pursuit with no number to reach: the step gets it done by then, after a bad night or a break
+   *  too. */
+  last_day?: 'today' | 'tomorrow' }
+/** 2026-12-23 (D-342 §96; the owner chose "Fix it, rerun part 1") — an open task for a pursuit with a due day, as the
+ *  morning reads it on the pursuit: its title, its due day (`YYYY-MM-DD`) and the days left to it on the owner's clock. */
+export interface SituationOpenTask { title: string; due: string; days_left: number }
 /** 2026-12-02 (the year time-lapse: the piano given the same exam idea at four reviews a season apart) — the pursuit the
  *  host offers for a milestone review this morning, with the idea its last review gave (`last_idea`, "Look into a Grade 2
  *  piano exam") and the day (`last_on`, on the owner's clock), so a different one is given. `true` when it has none. */
@@ -219,11 +288,19 @@ export interface SituationFact {
    *  nearest first, as far as the run may name them, so a step on it can say which one it serves. Read-time context. */
   part_of?: readonly string[];
   /** 2026-12-06 (D-342 §39) — on a milestone (`pursuitIsMilestone`): its date and the days left to it on the owner's clock
-   *  (negative once past), so a step toward it can say how near it is. Read-time context. */
-  milestone?: { on: string; days_left: number };
+   *  (negative once past), so a step toward it can say how near it is. 2026-12-24 (§39 amended a fourth time) — and once
+   *  it is within `MILESTONE_URGENT_DAYS`, the steps left before it, this morning's counted, of the nearest pursuit it is
+   *  part of that has one this morning: that step works toward it. Read-time context. */
+  milestone?: { on: string; days_left: number; steps_left?: number };
+  /** 2026-12-23 (D-342 §96) — on a listed pursuit: its open tasks with a due day that the read does not list as the
+   *  day's own, the soonest first (`PURSUIT_OPEN_TASKS_MAX`), so its step can work on a near one. Read-time context. */
+  open_tasks?: readonly SituationOpenTask[];
   /** Native request for this rule's graph; identity only, no relationship read. */
   context?: AssetFactContextRequest;
 }
+/** 2026-12-25 (D-325 §4.5) — an item's `kind` where it says that a lent thing is due back. Its day is one to act by, as a
+ *  task's is, and no AI tool records a return. */
+export const ASSET_LOAN_KIND = 'asset_loan';
 export interface SituationItem {
   ref: SituationRef;
   kind: string;
@@ -267,8 +344,11 @@ export interface SituationItem {
   pace?: SituationPursuitPace;
   /** Read-time context (2026-12-05): the bigger pursuits a pursuit is part of, the nearest first. */
   part_of?: readonly string[];
-  /** Read-time context (2026-12-06, D-342 §39): a milestone's date and the days left to it. */
-  milestone?: { on: string; days_left: number };
+  /** Read-time context (2026-12-06, D-342 §39): a milestone's date and the days left to it, and near it (2026-12-24) the
+   *  steps left before it on the pursuit it is part of. */
+  milestone?: { on: string; days_left: number; steps_left?: number };
+  /** Read-time context (2026-12-23, D-342 §96): a pursuit's open tasks with a due day, the soonest first. */
+  open_tasks?: readonly SituationOpenTask[];
   /** Read-time native request, copied to situation.query to inspect this rule. */
   context?: AssetFactContextRequest;
   /** Where a trip goes and its days of entry and exit, as its booking or the owner
@@ -283,7 +363,41 @@ export interface SituationCluster {
   items: SituationItem[];
   omitted: number;
 }
+/** 2026-12-25 — a connected calendar as a read of a time found it (`SituationResult.calendars`). */
+export interface SituationCalendar {
+  /** As the owner knows it: its provider and the address its account signed in as, else the name it was connected under. */
+  name: string;
+  /** `calendar.search`'s own verdict (`collectionSourceFreshnessOf`), so the two never disagree about a calendar. */
+  up_to_date: boolean;
+  /** On one that is not: when it last synced, on the reader's clock; null when it never has. */
+  last_synced?: string | null;
+}
+/** 2026-12-25 — a pursuit whose own target date a read of a time covers (`SituationResult.target_days`). */
+export interface SituationTargetDay {
+  pursuit: string;
+  /** On a milestone: the pursuit whose path it is on. */
+  milestone_of?: string;
+  on: string;
+  /** It, or the pursuit it is a milestone of, is one the owner keeps private, as an item's `private` says. */
+  private?: true;
+}
 export interface SituationResult {
+  /** 2026-12-25 (the owner, to "the result says what was checked and which calendars are out of date": "yea go ahead with
+   *  the situation.query") — what a read of a time covered, first in the result: the day or days read, when the caller
+   *  named them (`Saturday 2026-12-26 (UTC-08:00)`), so one that asked for "today" knows which it was; what was read, in
+   *  words, only the sources this caller may read and that finished; and each calendar it may read. An empty day said none
+   *  of it: of 58 real answers from this read alone, 57 said nothing was on and not that a calendar had never synced.
+   *  Absent from a context read, a day's close and a stream's own suggestions. */
+  day?: string;
+  looked_at?: string[];
+  calendars?: SituationCalendar[];
+  /** Beside `calendars`, when the only one is the calendar every server makes for itself (`SERVER_CALENDAR_ONLY_NOTE`). */
+  note?: string;
+  /** 2026-12-25 (the owner: "go ahead", to one line beside a day's list) — the pursuits still worked toward whose own date
+   *  is in the time read, the soonest first; absent when none is. Asked "What's on on 10 January?", the chat said nothing
+   *  was, with a half marathon's date saved for that day. Never an item: a pursuit is not due, overdue or ticked off (D-342
+   *  ruling 3), and a day's close, which lists the pursuits itself, is not told of it here. */
+  target_days?: SituationTargetDay[];
   /** Explicit relationship inspection; normal situation reads do not compute it. */
   fact_context?: AssetFactContext;
   clusters: SituationCluster[];
@@ -294,17 +408,43 @@ export interface SituationResult {
    *  read may, so its items can be missing. A scoped contract is refused instead
    *  and never sees this. */
   partial?: string[];
+  /** 2026-12-19 (D-342 §88; the owner: "go ahead with both, checklist first") — host-only, on the read a stream's AI
+   *  suggestions make (`include_pursuits`): each line their answer is due, first in the result, as its items give them.
+   *  Absent when nothing is due. */
+  due?: SituationDue[];
+  /** 2026-12-23 (D-342 §97; the owner chose "Mornings see all dated tasks") — host-only, on the same read, after its due
+   *  list: the owner's open tasks with a due day after the day's own and at most six weeks off, for none of the pursuits
+   *  it lists (a listed one carries its own, §96), the soonest first. Absent when none. */
+  tasks_ahead?: readonly SituationOpenTask[];
+}
+/** 2026-12-19 (D-342 §88) — a line a stream's AI suggestions are due (`SituationResult.due`): a step or a milestone idea on
+ *  a pursuit the read marks (`suggest_step`, `review_milestone`), the offer its pace makes (`offer_smaller`, `later_date`), or going easy
+ *  after a bad night (a state of the body the read lists). Before it, the marks were spread through a read of ~48,000
+ *  characters, each inside its pursuit's item: on case 1's check-in 10 the model listed the read's four pursuits, found
+ *  one marked of two, and gave the other no line. */
+export interface SituationDue {
+  /** The pursuit, by its name as the read gives it (its item's `what.value`); or the state, by its title. */
+  pursuit?: string;
+  state?: string;
+  line: 'a step' | 'a milestone idea' | 'the offer of less or a later date' | 'the offer of a later date' | 'go easy';
+  /** Set only on the copy of the read a second look at the answer reads: the answer gave it no line. */
+  left_out?: true;
 }
 
 /** The public tool and recipe input. Surface, owner, spheres and recall opt-in
  * are supplied by the host and cannot be requested through this shape. Parsed, its `time`
  * is instants: a day the caller named is resolved to its whole span (`parseSituationQueryInput`). */
 export type SituationQueryInput = Omit<SituationQuery, 'surface' | 'include_last_time' | 'include_pursuits' | 'pursuits_name_private'>;
+/** 2026-12-25 — the days a caller may name in words: an AI app may not know the owner's date, nor the clock it is on. */
+const SITUATION_DAY_WORDS: Readonly<Record<string, number>> = { today: 0, tomorrow: 1 };
+/** The date a day names on the owner's clock at `now`: "today" and "tomorrow" there, any other text as it is. */
+export const situationDay = (value: string, now: number, timeZone?: string): string => Object.hasOwn(SITUATION_DAY_WORDS, value)
+  ? dueDayIso(localDayAsDateOnly(now, timeZone) + SITUATION_DAY_WORDS[value]! * DAY_MS)! : value;
 /** D-338 — a whole day, `YYYY-MM-DD`, read on the owner's clock.
  *  ⛔ Not under `from` / `to`: the chat's argument check reads a field named `from` or `to` as an
  *  identifier the model must have read (`tool-argument-grounding.ts`, for mail's addresses), and
  *  tomorrow's date is in no packet. `first_day` / `last_day` also say that both ends count. */
-const SITUATION_DAY_SCHEMA = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' } as const;
+const SITUATION_DAY_SCHEMA = { type: 'string', pattern: '^(today|tomorrow|\\d{4}-\\d{2}-\\d{2})$' } as const;
 export const SITUATION_QUERY_SCHEMA = {
   type: 'object', additionalProperties: false, oneOf: [{ required: ['time'], not: { required: ['context'] } }, { required: ['context'], maxProperties: 1 }],
   properties: {
@@ -327,17 +467,17 @@ export const SITUATION_QUERY_SCHEMA = {
 } as const;
 
 /** `timeZone` is the clock a day is read on: the turn's in chat, else the server's. Without one
- *  a day is a UTC day, as a date-only due is (`dueSpan`). */
-export const parseSituationQueryInput = (raw: unknown, timeZone?: string): SituationQueryInput => {
+ *  a day is a UTC day, as a date-only due is (`dueSpan`). `now` is what "today" is read at. */
+export const parseSituationQueryInput = (raw: unknown, timeZone?: string, now: number = Date.now()): SituationQueryInput => {
   const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  const refuse = (): never => { throw new Error('Invalid situation query; give time as a day "YYYY-MM-DD", days {"first_day","last_day"} or Unix ms, and use place, people, subjects, text, changed_since and positive whole-number limits only'); };
+  const refuse = (): never => { throw refusedInput('Invalid situation query; give time as a day "YYYY-MM-DD", "today" or "tomorrow", days {"first_day","last_day"} or Unix ms, and use place, people, subjects, text, changed_since and positive whole-number limits only'); };
   const string = (value: unknown, max: number): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
   const instant = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15;
   if (!object(raw) || Object.keys(raw).some(key => key === 'context' || !Object.hasOwn(SITUATION_QUERY_SCHEMA.properties, key))) return refuse();
   // A day spans its midnight on that clock to the instant before the next one, so a span of
   // days ends where the Agenda's does (`agendaLines`).
   const day = (value: unknown): { start: number; end: number } | undefined => {
-    const ms = typeof value === 'string' ? calendarDayMs(value) : null;
+    const ms = typeof value === 'string' ? calendarDayMs(situationDay(value, now, timeZone)) : null;
     if (ms === null) return undefined;
     const span = dueSpan(ms, timeZone);
     return { start: span.start, end: span.end - 1 };

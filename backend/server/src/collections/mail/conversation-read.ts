@@ -20,7 +20,8 @@ export const mailConversationItem = (record: CollectionRecord): MailConversation
   return {
     record_id: record.record_id, source_id: record.source_id, modified_at: record.modified_at ?? record.received_at,
     size_bytes: record.size_bytes, to: Array.isArray(hot.to) ? hot.to.filter((value): value is string => typeof value === 'string').slice(0, 20).map(value => value.slice(0, 320)) : [],
-    from: bounded(hot.from, 1024), subject: bounded(hot.subject, 1024),
+    from: bounded(hot.from, 1024), ...(typeof hot.sender_name === 'string' ? { sender_name: hot.sender_name } : {}),
+    subject: bounded(hot.subject, 1024),
     received_at: record.received_at,
     direction: hot.direction === 'inbound' || hot.direction === 'outbound' ? hot.direction : 'unknown',
     folder: bounded(hot.folder, 256), is_read: hot.is_read === true, is_flagged: hot.is_flagged === true,

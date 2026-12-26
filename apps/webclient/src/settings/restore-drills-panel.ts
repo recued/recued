@@ -1,5 +1,5 @@
 import { ARCHIVE_RESTORE_DRILL_ISSUE_TEXT, type ArchiveRemoteBackup, type ArchiveRestoreDrill } from '@recued/contracts';
-import { formatClientDateTime, renderActionLabel } from '@recued/ui-shared';
+import { formatClientDateTime, renderActionLabel, formatExactDateTime } from '@recued/ui-shared';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { createBackupFormValidation } from './backup-form-validation.js';
 import { createBackupStatusRefresh, type BackupStatusRefreshOutcome } from './backup-status-refresh.js';
@@ -19,7 +19,7 @@ const STATE: Record<ArchiveRestoreDrill['state'], string> = {
   retrieving: 'Reading the remote copy', restoring: 'Restoring a temporary realm', checking: 'Checking the database and blobs',
   cleaning: 'Removing the temporary realm', succeeded: 'Recovery check passed', failed: 'Recovery check failed',
 };
-export const mountRestoreDrills = (options: { host: HTMLElement; document: Document; ports: RestoreDrillsPorts; pollMs?: number; now?: () => number; onAttentionChange?: (attention: boolean) => void }) => {
+export const mountRestoreDrills = (options: { host: HTMLElement; document: Document; ports: RestoreDrillsPorts; pollMs?: number; now?: () => number; onAttentionChange?: (attention: boolean, target?: HTMLElement) => void }) => {
   const { host, document: doc, ports } = options;
   let disposed = false, starting = false, loading = false, running = false, queued = false, historyReady = false;
   let pendingControl = false, refreshPending = false, version = 0;
@@ -84,13 +84,17 @@ export const mountRestoreDrills = (options: { host: HTMLElement; document: Docum
   const render = (): void => {
     const receipts = [...rows.values()].map(row => row.receipt);
     const latest = receipts.reduce<ArchiveRestoreDrill | undefined>((a, b) => !a || b.started_at > a.started_at ? b : a, undefined);
-    if (!disposed) options.onAttentionChange?.(readFailed || receipts.some(receipt => receipt.cleanup_pending) || (latest?.state === 'failed' && latest.issue !== 'cancelled'));
+    const problem = receipts.find(receipt => receipt.cleanup_pending)
+      ?? (latest?.state === 'failed' && latest.issue !== 'cancelled' ? latest : undefined);
+    if (!disposed) options.onAttentionChange?.(readFailed || !!problem,
+      readFailed || !problem ? undefined : rows.get(problem.operation_id)?.node);
     renderRefreshButton();
     empty.hidden = !historyReady || rows.size !== 0;
     start.disabled = disposed || starting || pendingControl || loading || !historyReady || running || chosen === undefined;
     words.disabled = starting || chosen === undefined;
     for (const row of rows.values()) {
       const receipt = row.receipt, c = receipt.checks;
+      row.summary.title = formatExactDateTime(receipt.started_at);
       row.summary.textContent = `${formatClientDateTime(receipt.started_at)} · Backup ${receipt.backup_operation_id} · ${receipt.issue === 'cancelled' ? 'Recovery test cancelled' : STATE[receipt.state]}`
         + (receipt.cancel_requested_at !== undefined && ACTIVE.has(receipt.state) ? ' · Cancellation requested; waiting for the test and cleanup to stop' : '')
         + (c ? ` · Database, foreign keys, and local boot key passed · ${c.referenced_blobs} referenced blobs (${c.blob_bytes} bytes) passed · Temporary realm removed` : '')
@@ -232,14 +236,14 @@ export const mountRestoreDrills = (options: { host: HTMLElement; document: Docum
   refreshButton.addEventListener('click', () => { if (!disposed && !refreshPending && !starting && !pendingControl && !loading) void refresh(); });
   render(); void refresh();
   return {
-    choose(backup: ArchiveRemoteBackup): boolean {
+    choose(backup: ArchiveRemoteBackup, reveal?: () => void): boolean {
       if (disposed || starting || backup.state !== 'verified') return false;
       const same = sameArchive(chosen, backup);
       chosen = structuredClone(backup);
       if (!same) { words.value = ''; wordEditVersion++; rejectedWords = false; validation.reset(); }
       renderSelection();
       if (!same) setFeedback('Enter the recovery key for the selected backup, then run the test.', 'selection');
-      render(); words.focus(); return true;
+      render(); reveal?.(); words.focus(); return true;
     },
     /** Reconcile only confirmed remote receipts, independently of recovery-test outcomes. */
     backups(receipts: ArchiveRemoteBackup[]): void {

@@ -47,7 +47,7 @@ export const createBodyNumbersSetting = (deps: {
     forChats,
     setForChats(mode) {
       const at = now();
-      deps.grants.set(OWNER_CONTRACT_ID, BODY_NUMBERS_RECIPE_GRANT, mode !== 'off', at);
+      deps.grants.set(OWNER_CONTRACT_ID, BODY_NUMBERS_RECIPE_GRANT, mode !== 'off', at, undefined, 'hand');
       // Off forgets Allow too: switched on again, from here or from the Contracts page, the chats ask.
       deps.heldReads.setAllows(OWNER_CHAT, BODY_NUMBERS_OPERATION_ID, mode === 'allow', at);
       return forChats();

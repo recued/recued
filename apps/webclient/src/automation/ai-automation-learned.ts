@@ -1,8 +1,8 @@
 /** D-410 slice 7, part 3 — an AI automation's learned rules (§17.1; ruling 24). On its dish's page, its own; on
  *  Contracts, every automation's, each naming its automation and linking to its page. Each rule says what it lets go
  *  without asking, where it holds, when it was learned and when it lapses, and, opened, the asks that taught it, each
- *  linking to its case. End rule asks once more, saying what ending does, then ends it (`ai_automation.learned.end`):
- *  what it covers asks again, and three more approvals within 30 days teach it again.
+ *  naming its case and linking to it. End rule asks once more, saying what ending does, then ends it
+ *  (`ai_automation.learned.end`): what it covers asks again, and three more approvals within 30 days teach it again.
  *
  *  A panel that owns its DOM, as the page's log does: the page places its host, and a read again keeps each rule still
  *  listed, with the asks the owner opened and their place on its buttons. Read again when one of its automation's cases
@@ -15,7 +15,7 @@ import {
   type AiAutomationLearnedRequest, type AiAutomationLearnedRule,
 } from '@recued/contracts';
 
-import { aiCaseItemLine } from '../chat/ai-automation-case-bar.js';
+import { aiLogEntryLine, fillAiLogEntryAbout } from '../chat/ai-automation-case-bar.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeChatSessionAddress } from '../shell/route.js';
 
@@ -192,7 +192,8 @@ export const mountAiAutomationLearnedPanel = (options: {
   /** What the rule says, filled again only when the server says something new of it. */
   const fill = (item: Item, rule: AiAutomationLearnedRule): void => {
     const said = JSON.stringify([rule.what, rule.where, rule.learned_at, rule.lapses_at, rule.automation_name ?? null,
-      rule.rehearsal === true, rule.taught_by.map((ask) => [ask.action_id, ask.outcome ?? null, ask.chat_session_id])]);
+      rule.rehearsal === true,
+      rule.taught_by.map((ask) => [ask.action_id, ask.outcome ?? null, ask.chat_session_id, ask.case_name ?? null])]);
     if (item.said === said) return;
     item.said = said;
     item.what.textContent = rule.what;
@@ -215,15 +216,17 @@ export const mountAiAutomationLearnedPanel = (options: {
     item.taughtSummary.textContent = W.taught(rule.taught_by.length);
     item.taughtList.textContent = '';
     for (const ask of rule.taught_by) {
-      const line = aiCaseItemLine(ask);
+      const line = aiLogEntryLine(ask);
       const entry = node('li', 'ai-learned-ask');
       const head = node('p', 'ai-learned-ask-head');
       put(head, node('strong', undefined, line.what), node('span', 'ai-learned-ask-rest', line.rest));
-      entry.appendChild(head);
+      const about = node('p', 'ai-learned-ask-about');
+      fillAiLogEntryAbout(doc, about, line.about);
+      put(entry, head, about);
       if (ask.chat_session_id !== null) {
         const link = node('a', 'ai-learned-ask-case', `${W.itsCase} `);
         link.href = serializeChatSessionAddress({ sessionId: ask.chat_session_id });
-        link.setAttribute('aria-label', `${W.itsCase}: ${line.what}${line.rest}`);
+        link.setAttribute('aria-label', `${W.itsCase}: ${line.said}`);
         const arrow = node('span', undefined, '→');
         arrow.setAttribute('aria-hidden', 'true');
         link.appendChild(arrow);
@@ -471,7 +474,7 @@ h2.ai-learned-heading { font-size: 15px; font-weight: 650; }
 .ai-learned-taught > summary { cursor: pointer; font-size: 13px; }
 .ai-learned-asks { display: grid; gap: 6px; margin: 6px 0 0; padding-left: 18px; min-width: 0; }
 .ai-learned-ask { display: grid; gap: 2px; min-width: 0; }
-.ai-learned-ask-head { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.ai-learned-ask-head, .ai-learned-ask-about { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .ai-learned-ask-rest { color: var(--muted, var(--fg-muted)); }
 /* A flex row, so its arrow keeps its space. */
 .ai-learned-ask-case { justify-self: start; display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }

@@ -126,6 +126,13 @@ export const scoreSearchable = (
   return score;
 };
 
+/** One item of a ranked set, with the score it ranked by: the query's terms that discriminate in that set (see
+ *  `NON_DISCRIMINATING_SHARE`), scored as `scoreSearchable` scores them. */
+export interface ScoredSearchable<T> {
+  readonly item: T;
+  readonly score: number;
+}
+
 /** Rank any searchable set, highest first, name-ascending as the tiebreak so
  *  the order is stable across calls (an unstable order in a list the owner is
  *  reading looks like the results changing under them). */
@@ -134,7 +141,17 @@ export const rankSearchable = <T>(
   project: (item: T) => SearchableFields,
   query: string,
   limit: number,
-): T[] => {
+): T[] => rankSearchableScored(items, project, query, limit).map((ranked) => ranked.item);
+
+/** {@link rankSearchable}, each item with its score. 2026-12-19 (D-347 §13) — the catalog search gives its schema only
+ *  to a match within half the top score, and reads the score here: one that scored again would be the second rule
+ *  this file exists to prevent. */
+export const rankSearchableScored = <T>(
+  items: ReadonlyArray<T>,
+  project: (item: T) => SearchableFields,
+  query: string,
+  limit: number,
+): ScoredSearchable<T>[] => {
   const all = tokenizeSearchQuery(query);
   if (all.length === 0 || limit <= 0) return [];
   const projected = items.map((item) => ({ item, fields: project(item) }));
@@ -169,5 +186,5 @@ export const rankSearchable = <T>(
     .filter((c) => c.score > 0)
     .sort((a, b) => b.score - a.score || a.fields.name.localeCompare(b.fields.name))
     .slice(0, limit)
-    .map((c) => c.item);
+    .map((c) => ({ item: c.item, score: c.score }));
 };

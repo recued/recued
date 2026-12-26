@@ -213,7 +213,7 @@ test('both clients recover a blocked attachment and a lost file receipt without 
     for (const page of pages) await expect(page.locator('[data-chat-delivery]')).toContainText('Partially delivered (1/2) · Recued does not know if it arrived');
     await pages[1]!.reload();
     await pages[1]!.locator('[data-chat-message-delivery="file-message"] summary').click();
-    await expect(pages[1]!.locator('[data-chat-message-delivery="file-message"]')).toContainText('Text: 1/1 parts delivered.');
+    await expect(pages[1]!.locator('[data-chat-message-delivery="file-message"]')).toContainText('Text: 1 of 1 part delivered.');
     await expect(pages[1]!.locator('[data-chat-message-delivery="file-message"]')).toContainText('Attachment.pdf · Recued does not know if it arrived');
     await pages[0]!.locator('[data-recued-chat-route-input]').fill('Keep this unsent draft');
     await pages[0]!.locator('[data-recued-chat-route-input]').focus();

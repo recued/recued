@@ -1,5 +1,6 @@
 import type { TransformFn } from './types.js';
 
+import { reconcile_rows } from './reconcile-rows.js';
 import { filter, sort, map, project, reduce, unique, flatten, slice, chunk, group_by, enrich_by, to_list, partition } from './collection.js';
 import {
   merge, prefix_keys, pick, omit, rename, set, json_byte_length,
@@ -42,6 +43,7 @@ import { hash_replace, hash_restore, redact } from './privacy.js';
 // A step's legacy `pii_fields`, hashed at dispatch over the RESOLVED input.
 export { hashStepPiiFields, restoreHashTokens } from './privacy.js';
 import { to_checklist, to_table, to_summary, to_csv } from './display.js';
+import { amount_text } from './amount.js';
 import { to_slack_blocks } from './slack-blocks.js';
 import { starts_with, ends_with } from './boolean.js';
 import { find, pluck, sum, min_by, max_by, percent, join } from './compound.js';
@@ -132,6 +134,9 @@ export {
   // with the user-disclosed overlap fragment (`pii.Person1.sarah`) so a partial
   // reference re-binds without leaking the unrevealed rest.
   decorateOverlapReveal,
+  // 2026-12-25 — every text of a workflow's AI step, by one ledger.
+  hideInCall,
+  withoutMadeUpStandIns,
   classifyAliasTokens,
   rawLedgerValuesInText,
   type AliasVocabularyReport,
@@ -145,6 +150,8 @@ export {
 } from './pii-alias.js';
 export type {
   Ledger,
+  PiiHiddenCall,
+  PiiOwnWords,
   PiiRestoreAuthority,
   AliasNamespace,
   RedactionCounters,
@@ -166,7 +173,7 @@ export const TRANSFORMS: ReadonlyMap<string, TransformFn> = new Map([
   // Collection
   ['filter', filter], ['sort', sort], ['map', map], ['project', project], ['reduce', reduce],
   ['unique', unique], ['flatten', flatten], ['slice', slice], ['chunk', chunk], ['group_by', group_by], ['enrich_by', enrich_by], ['to_list', to_list],
-  ['partition', partition],
+  ['partition', partition], ['reconcile_rows', reconcile_rows],
   // Object
   ['merge', merge], ['prefix_keys', prefix_keys], ['pick', pick], ['omit', omit], ['rename', rename], ['set', set],
   ['json_byte_length', json_byte_length], ['json_stringify', json_stringify], ['json_parse', json_parse], ['csv_parse', csv_parse],
@@ -191,7 +198,7 @@ export const TRANSFORMS: ReadonlyMap<string, TransformFn> = new Map([
   ['pii-protect', piiProtect], ['pii-restore', piiRestore],
   // Display
   ['to_checklist', to_checklist], ['to_table', to_table], ['to_summary', to_summary],
-  ['to_csv', to_csv],
+  ['to_csv', to_csv], ['amount_text', amount_text],
   ['to_slack_blocks', to_slack_blocks],
   // Boolean
   ['starts_with', starts_with], ['ends_with', ends_with],
@@ -218,9 +225,10 @@ export const TRANSFORMS: ReadonlyMap<string, TransformFn> = new Map([
   ['enrichment-or-fetch', enrichmentOrFetch],
 ]);
 
+export { reconcile_rows as reconcileRows };
 export const getTransform = (name: string): TransformFn | undefined => TRANSFORMS.get(name);
 
-export { parseCsvTable, summarizeCsvTable, serializeCsvTable, operateCsvTable } from './csv-toolkit.js';
+export { parseCsvTable, summarizeCsvTable, serializeCsvTable, operateCsvTable, reconcileCsvTables } from './csv-toolkit.js';
 export type { CsvTable, CsvTableOperationResult } from './csv-toolkit.js';
 
 // D-193 — the absolute-instant rule `date_parse`'s `require_offset` applies.

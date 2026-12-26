@@ -1,7 +1,7 @@
 import {expect,test,type Page} from '@playwright/test';
 import {applyPreset} from '@recued/contracts';
 import {installWizardPage,goWizard,fillWizard,wizard,wizardField,wizardAction,wizardStep} from './helpers/reception-wizard.js';
-import {endpointCount,endpointPage,endpointPrompt,holdEndpoint,releaseEndpoint,failEndpoint} from './helpers/reception-endpoints.js';
+import {goEndpoints,endpointCount,endpointPage,endpointPrompt,holdEndpoint,releaseEndpoint,failEndpoint} from './helpers/reception-endpoints.js';
 test.beforeEach(async({page})=>installWizardPage(page));
 const pending=(page:Page,method:string)=>expect.poll(()=>page.evaluate(m=>(window as any).__endpoints.pending(m),method)).toBe(1);
 async function ready(page:Page,extra=''){await goWizard(page,extra);await fillWizard(page);}
@@ -28,16 +28,15 @@ test('a live access update preserves focus on the settings link',async({page})=>
  await expect(wizard(page)).toContainText('Public Reception access is enabled');await expect(link).toBeFocused();
 });
 
-test('the narrow step rail remains reachable with the keyboard',async({page,browserName})=>{
- await page.setViewportSize({width:280,height:850});await goWizard(page);
- const steps=wizard(page).locator('.reception-wizard-stepper');await steps.locator('button').first().focus();
- // This WebKit lane uses Safari's Option-Tab policy for native controls.
- const nextKey=browserName==='webkit'?'Alt+Tab':'Tab';
- for(let i=0;i<6;i++)await page.keyboard.press(nextKey);
- await expect(steps.locator('[data-step-id="share"]')).toBeFocused();
- await expect.poll(()=>steps.evaluate(n=>n.scrollLeft)).toBeGreaterThan(0);
- await page.keyboard.press('Enter');await expect(wizard(page).locator('[data-current-step="share"]')).toBeVisible();
+test('the narrow step picker moves focus to the review with Finish in reach',async({page})=>{
+ await page.setViewportSize({width:280,height:620});await goWizard(page);
+ const picker=wizard(page).getByRole('combobox',{name:'Go to setup step'});
+ await picker.focus();
+ // Use the number prefix for native type-ahead across platforms.
+ await picker.press('7');
+ await expect(wizard(page).locator('[data-current-step="share"]')).toBeVisible();
  await expect(wizard(page).locator('.reception-wizard-current-title')).toBeFocused();
+ await expect(wizardAction(page,'finish')).toBeInViewport();
 });
 
 test('a draft survives declined navigation and can be discarded explicitly',async({page})=>{
@@ -69,7 +68,7 @@ test('intake destination changes reveal their mapping controls and retain focus'
 });
 
 test('repeater and step navigation put keyboard focus on their new content',async({page})=>{
- await goWizard(page);await wizardStep(page,'scheduling_link');await wizard(page).getByRole('button',{name:'Add Availability windows row',exact:true}).click();
+ await goWizard(page);await wizardStep(page,'scheduling_link');await wizard(page).getByRole('button',{name:'Add time window',exact:true}).click();
  await expect(wizard(page).locator('[data-repeater-key="available_window_definition.explicit_windows"][data-row-field="day_of_week"]')).toBeFocused();
  await expect(wizard(page).locator('[data-repeater-key="available_window_definition.explicit_windows"][data-row-field="day_of_week"]')).toBeInViewport();
  await wizardAction(page,'next').click();await expect(wizard(page).locator('.reception-wizard-current-title')).toBeFocused();
@@ -129,4 +128,85 @@ test('enabling a link after setup updates the open detail controls',async({page}
  await endpointPrompt(page).locator('[data-action="reception-prompt-submit"]').click();
  await expect(endpointPage(page).locator('.reception-share-snippet').first()).toContainText('rotated-fixture-token');
  expect(await endpointCount(page,'reception.endpoint.enable')).toBe(1);expect(await endpointCount(page,'reception.endpoint.rotate_token')).toBe(1);
+});
+
+test('fixing hours and skipping incomplete uploads immediately clears both Finish blockers', async ({ page }) => {
+  await ready(page);
+  const setup = wizard(page), finish = wizardAction(page, 'finish');
+  await wizardStep(page, 'scheduling_link');
+  await setup.getByRole('button', { name: 'Remove time window 1' }).click();
+  await wizardStep(page, 'drop_link');
+  await wizardField(page, 'display_name').fill('');
+  await wizardStep(page, 'share');
+  await finish.click();
+  await setup.getByRole('button', { name: 'Fix bookings' }).click();
+  const add = setup.getByRole('button', { name: 'Add time window' });
+  await expect(add).toBeFocused();
+  await add.click();
+  await wizardStep(page, 'share');
+  await expect(finish).toBeDisabled();
+  await setup.getByRole('button', { name: 'Fix file uploads' }).click();
+  await expect(wizardField(page, 'display_name')).toBeFocused();
+  await wizardAction(page, 'toggle-drop-link').click();
+  await setup.getByRole('button', { name: 'Preview scheduling link' }).click();
+  await wizardAction(page, 'close-preview').click();
+  await wizardAction(page, 'next').click();
+  await expect(setup).toContainText('Mon 09:00');
+  await expect(finish).toBeEnabled();
+  await finish.click();
+  await expect(setup).toHaveCount(0);
+  expect(await endpointCount(page, 'reception.endpoint.create')).toBe(2);
+});
+
+test('a concurrent save blocks all links until the owner reviews the page and finishes again', async ({ page }) => {
+  await goEndpoints(page, '', 'setup');
+  await fillWizard(page);
+  await page.evaluate(() => {
+    const saved = (window as any).__authoring.page;
+    saved.display_overrides.display_name = 'North Studio';
+    saved.link_buttons[0].url = 'https://example.test/north';
+  });
+  const finish = wizardAction(page, 'finish');
+  await finish.click();
+  const alert = wizard(page).getByRole('alert');
+  await expect(alert).toContainText('North Studio');
+  await expect(alert).toContainText('https://example.test/north');
+  await expect(finish).toBeDisabled();
+  await alert.getByRole('button', { name: 'Keep mine for conflicts' }).click();
+  await expect(finish).toBeEnabled();
+  expect(await endpointCount(page, 'reception.endpoint.create')).toBe(0);
+  expect(await page.evaluate(() => (window as any).__authoring.saves)).toEqual([]);
+  await finish.click();
+  await expect(wizard(page)).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__authoring.saves)).toMatchObject([{
+    display_overrides: { display_name: 'Studio Reception', tagline: 'Thoughtful project planning' },
+    link_buttons: [{ url: 'https://example.test/north' }],
+  }]);
+  expect(await endpointCount(page, 'reception.endpoint.create')).toBe(3);
+});
+
+test('a lost create reply reconciles the existing link and offers a new share through its detail', async ({ page }) => {
+  await ready(page, 'wizard_lost_reply=1');
+  await wizardAction(page, 'finish').click();
+  await expect(wizard(page)).toContainText('0 of 3 links confirmed');
+  await wizard(page).getByRole('button', { name: 'Check & resume' }).click();
+  await expect(wizard(page)).toContainText('Rotate token');
+  expect(await page.evaluate(() => (window as any).__authoring.created.map((row: any) => row.kind)))
+    .toEqual(['scheduling_link', 'intake_form', 'drop_link']);
+  await wizard(page).getByRole('button', { name: 'Open Project consultation' }).click();
+  const detail = endpointPage(page).locator('.reception-scheduling-detail');
+  await detail.getByText('Manage link', { exact: true }).click();
+  await expect(detail.locator('.reception-share-snippet')).toHaveCount(0);
+  await detail.getByRole('button', { name: 'Rotate token', exact: true }).click();
+  await endpointPrompt(page).locator('[data-action="reception-prompt-submit"]').click();
+  await expect(endpointPage(page).locator('.reception-share-snippet').first()).toContainText('rotated-fixture-token');
+  expect(await endpointCount(page, 'reception.endpoint.enable')).toBe(0);
+});
+
+test('a server with page revisions alone cannot start an unrecoverable link batch', async ({ page }) => {
+  await goWizard(page, 'wizard_legacy=1');
+  await expect(wizard(page).getByRole('alert')).toContainText('Update the server');
+  await expect(wizardAction(page, 'next')).toHaveCount(0);
+  expect(await endpointCount(page, 'reception.page.upsert')).toBe(0);
+  expect(await endpointCount(page, 'reception.endpoint.create')).toBe(0);
 });

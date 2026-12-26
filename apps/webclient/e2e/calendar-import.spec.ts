@@ -46,7 +46,8 @@ test('imports selected calendar events and reviews a revised file before updatin
     const workshop = feedEvent('workshop', 'Workshop', '20261202T170000Z', '20261202T180000Z');
     const closure = ['UID:closure', 'SUMMARY:School closure', 'DTSTART;VALUE=DATE:20261202', 'DTEND;VALUE=DATE:20261204'];
     const weekly = [...feedEvent('weekly', 'Weekly practice', '20261202T160000Z', '20261202T170000Z'), 'RRULE:FREQ=WEEKLY;COUNT=4'];
-    const ics = calendarFeed(workshop, closure, weekly);
+    const alternate = [...feedEvent('alternate', 'Watering', '20261202T160000Z', '20261202T170000Z'), 'RRULE:FREQ=DAILY;INTERVAL=2;COUNT=4'];
+    const ics = calendarFeed(workshop, closure, weekly, alternate);
     await open.press('Escape');
     await expect(more).toBeFocused();
     await expect(open).toBeHidden();
@@ -56,23 +57,25 @@ test('imports selected calendar events and reviews a revised file before updatin
     await expect(dialog.getByRole('checkbox', { name: /^Workshop.*UTC/ })).toBeVisible();
     await expect(dialog.getByText(/Dec 2\s*[–-]\s*(?:Dec )?3, 2026 · All day/)).toBeVisible();
     await dialog.getByText('Skipped (1)', { exact: true }).click();
-    await expect(dialog.getByText('Part of a recurring series')).toBeVisible();
+    await expect(dialog.getByText('It repeats every few days, which the Recued calendar cannot keep')).toBeVisible();
     const local = f.stack.listLive().find(calendar => calendar.slug === 'local')!;
     expect(local.table.eventCount()).toBe(0);
     await dialog.getByRole('checkbox', { name: /^Workshop/ }).check();
-    const add = dialog.getByRole('button', { name: 'Add 1 event', exact: true });
+    await dialog.getByRole('checkbox', { name: /^Weekly practice.*Every Wed · 4:00.PM – 5:00.PM · Dec 2.–.23, 2026 · 4 dates · UTC$/ }).check();
+    const add = dialog.getByRole('button', { name: 'Add 2 events', exact: true });
     await expect(add).toBeInViewport({ ratio: 1 });
     await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport({ ratio: 1 });
     await add.click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByText('1 event added to your Recued calendar.', { exact: true })).toBeVisible();
+    await expect(page.getByText('2 events added to your Recued calendar.', { exact: true })).toBeVisible();
     await expect(agenda.getByText('Workshop', { exact: true })).toBeVisible();
+    await expect(agenda.getByText('Weekly practice', { exact: true }).first()).toBeVisible();
     await expect(agenda.getByText('School closure', { exact: true })).toHaveCount(0);
-    expect(local.table.eventCount()).toBe(1);
+    expect(local.table.eventCount()).toBe(5);
 
     await open.click();
     await review(ics);
-    await expect(dialog.getByText('Already on your calendar (1)', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Already on your calendar (2)', { exact: true })).toBeVisible();
     await expect(dialog.getByRole('checkbox', { name: /^Workshop/ })).toHaveCount(0);
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(open).toBeFocused();
@@ -105,7 +108,7 @@ test('imports selected calendar events and reviews a revised file before updatin
     await expect(dialog).toHaveCount(0);
     await expect(agenda.getByText('Moved workshop', { exact: true })).toBeVisible();
     await expect(page.getByText('1 event updated on your Recued calendar.', { exact: true })).toBeFocused();
-    expect(local.table.eventCount()).toBe(1);
+    expect(local.table.eventCount()).toBe(5);
     expect(local.table.get(saved.source_id)?.event).toMatchObject({ summary: 'Moved workshop', location: 'Room 5',
       start_at: Date.parse('2026-12-02T19:00:00Z') });
   } finally { await f.close(); }
@@ -121,7 +124,8 @@ test('keeps the compared update and additions selected independently through a r
       'DESCRIPTION:Bring the first set of plans.',
     ];
     const closure = feedEvent('closure', 'Office closed', '20261205T170000Z', '20261205T180000Z');
-    const seed = { text: calendarFeed(workshop, closure), time_zone: 'America/Los_Angeles' };
+    const choir = [...feedEvent('choir', 'Choir', '20261203T010000Z', '20261203T020000Z'), 'RRULE:FREQ=WEEKLY;COUNT=4'];
+    const seed = { text: calendarFeed(workshop, closure, choir), time_zone: 'America/Los_Angeles' };
     const baseline = await fixture.handlers['collection.calendar.event.import.review'](seed, fixture.client);
     await fixture.handlers['collection.calendar.event.import.apply'](
       { ...seed, revision: baseline.revision, selected: baseline.rows.map(row => row.index) }, fixture.client,
@@ -134,14 +138,19 @@ test('keeps the compared update and additions selected independently through a r
     await review(calendarFeed(closure, revised,
       feedEvent('supplier', 'Supplier visit', '20261203T170000Z', '20261203T180000Z'),
       feedEvent('client', 'Client visit', '20261204T170000Z', '20261204T180000Z'),
+      choir, [...feedEvent('choir', 'Choir', '20261210T030000Z', '20261210T040000Z'), 'RECURRENCE-ID:20261210T010000Z'],
     ), 'Apply selected changes');
-    const updates = dialog.getByRole('region', { name: 'Updates (1)', exact: true });
+    const updates = dialog.getByRole('region', { name: 'Updates (2)', exact: true });
     const comparison = dialog.getByRole('region', { name: 'Event comparison', exact: true });
     const update = updates.getByRole('checkbox', { name: 'Update Moved workshop', exact: true });
     const additions = dialog.getByRole('region', { name: 'New events (2)', exact: true });
     const supplier = additions.getByRole('checkbox', { name: /^Supplier visit/ });
     const client = additions.getByRole('checkbox', { name: /^Client visit/ });
     await expect(comparison.getByText('Workshop', { exact: true })).toBeInViewport();
+    await updates.getByRole('button', { name: 'Compare update for Choir', exact: true }).click();
+    await expect(comparison.getByRole('heading', { name: 'Dates that change (1)', exact: true })).toBeInViewport();
+    await expect(comparison.getByRole('listitem')).toHaveText(/^Thu, Dec 10, 2026, 1:00.–.2:00.AM moves to Thu, Dec 10, 2026, 3:00.–.4:00.AM$/);
+    await updates.getByRole('button', { name: 'Compare update for Moved workshop', exact: true }).click();
     await expect(dialog.getByText('Office closed', { exact: true })).toBeHidden();
     await additions.getByRole('checkbox', { name: 'Select all events ready to add', exact: true }).check();
     await expect(supplier).toBeChecked();
@@ -165,7 +174,7 @@ test('keeps the compared update and additions selected independently through a r
     await add.click();
     await expect(dialog).toHaveCount(0);
     const table = fixture.stack.listLive().find(calendar => calendar.slug === 'local')!.table;
-    expect(table.eventCount()).toBe(4);
+    expect(table.eventCount()).toBe(8);
     expect(table.listSnapshots({ ical_uid: 'workshop' })[0]?.event.summary).toBe('Workshop');
     expect(table.listSnapshots({ ical_uid: 'supplier' })[0]?.event.summary).toBe('Supplier visit');
     expect(table.listSnapshots({ ical_uid: 'client' })[0]?.event.summary).toBe('Client visit');

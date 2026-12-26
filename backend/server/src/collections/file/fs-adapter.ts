@@ -154,6 +154,9 @@ export interface FsWatcher {
   /** Walk again, firing `present` for every file as the initial walk does.
    *  `complete` when it read every directory and the watcher did not stop. */
   rescan(): Promise<{ complete: boolean }>;
+  /** Every folder under the root, an empty one too, as the walks and the events
+   *  since have shown them: paths from the root, with `/`. */
+  folders(): string[];
 }
 
 /** Raised when realtime was promised by the capability probe but the live
@@ -356,8 +359,8 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
    *  it could not read. A stop ends the walk at the next entry, and the folder
    *  it was in counts as unread: a walk cut short is no full list of what is on
    *  disk, and read as one, its owner would take every file it did not reach
-   *  for removed. */
-  const scanDir = async (dir: string): Promise<number> => {
+   *  for removed. `shown` takes every folder it reached. */
+  const scanDir = async (dir: string, shown?: Set<string>): Promise<number> => {
     if (stopped) return 1;
     let entries: import('node:fs').Dirent[];
     try {
@@ -373,7 +376,8 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
       if (isIgnored(abs)) continue;
       if (entry.isDirectory()) {
         knownDirs.add(abs);
-        unread += await scanDir(abs);
+        shown?.add(abs);
+        unread += await scanDir(abs, shown);
       } else if (entry.isFile()) {
         try {
           const st = await stat(abs);
@@ -595,11 +599,17 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
     walkErrors: () => walkErrorCount,
     async rescan() {
       if (stopped) return { complete: false };
-      const unread = await scanDir(root);
+      const before = [...knownDirs];
+      const shown = new Set<string>();
+      const unread = await scanDir(root, shown);
       // What the walk saw is only the settle walk's to keep.
       if (settled) known.clear();
-      return { complete: unread === 0 && !stopped };
+      const complete = unread === 0 && !stopped;
+      // A folder that went while the watch missed it.
+      if (complete) for (const dir of before) if (!shown.has(dir)) forgetFolder(dir);
+      return { complete };
     },
+    folders: () => [...knownDirs].map((dir) => relative(root, dir).split(sep).join('/')),
     async stop() {
       if (stopped) return;
       stopped = true;

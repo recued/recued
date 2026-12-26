@@ -286,6 +286,14 @@ export interface MailFactStore {
   /** The ledger of the email of the mailbox first read with this copy key —
    *  the one a copy found again under another id is (§5) — or `null`. */
   emailCopyOf(slug: string, copy_key: string, except_record_id: string): MailFactEmailLedger | null;
+  /** D-348 — an email read here left the mailbox in a way it can come back
+   *  from: its stamp, by its Message-ID's key (`mailFactGoneKey`), outlives it
+   *  and its facts. */
+  recordEmailGone(slug: string, message_key: string, at: number): void;
+  /** Whether an email with this key left the mailbox after it was read here. */
+  emailWasGone(slug: string, message_key: string): boolean;
+  /** The email is back and read: its stamp goes (leaving again stamps it again). */
+  forgetEmailGone(slug: string, message_key: string): void;
   /** A move made `email` the one an earlier email was: when that one was read
    *  first, its place in the order mail was first read and its date become
    *  this one's — on the ledger and on its facts (§5). Whether they did. */
@@ -444,6 +452,18 @@ export const ensureMailFactSchema = (db: Database.Database): void => {
       PRIMARY KEY (email_slug, from_record_id)
     );
     CREATE INDEX IF NOT EXISTS idx_mail_fact_email_move_to ON mail_fact_email_move(email_slug, to_record_id);
+
+    -- D-348: an email read here that left the mailbox in a way it can come
+    -- back from (deleted to its trash, moved out of the folders read), by a
+    -- hash of its Message-ID. Its facts went with it (ruling 11); this stays,
+    -- so the email back is mail read before, not news. Nothing readable is
+    -- kept, and the owner's purge keeps nothing.
+    CREATE TABLE IF NOT EXISTS mail_fact_email_gone (
+      email_slug  TEXT NOT NULL,
+      message_key TEXT NOT NULL,
+      gone_at     INTEGER NOT NULL,
+      PRIMARY KEY (email_slug, message_key)
+    );
 
     CREATE TABLE IF NOT EXISTS mail_fact_sender_dismissed (
       address      TEXT PRIMARY KEY,
@@ -1424,6 +1444,20 @@ export const createMailFactStore = (
         `INSERT INTO mail_fact_email (email_slug, email_record_id, news) VALUES (?, ?, 1)
            ON CONFLICT(email_slug, email_record_id) DO UPDATE SET news = 1`,
       ).run(email.slug, email.record_id);
+    },
+
+    recordEmailGone: (slug, message_key, at) => {
+      db.prepare(
+        `INSERT INTO mail_fact_email_gone (email_slug, message_key, gone_at) VALUES (?, ?, ?)
+           ON CONFLICT(email_slug, message_key) DO UPDATE SET gone_at = excluded.gone_at`,
+      ).run(slug, message_key, at);
+    },
+
+    emailWasGone: (slug, message_key) =>
+      db.prepare('SELECT 1 FROM mail_fact_email_gone WHERE email_slug = ? AND message_key = ?').get(slug, message_key) !== undefined,
+
+    forgetEmailGone: (slug, message_key) => {
+      db.prepare('DELETE FROM mail_fact_email_gone WHERE email_slug = ? AND message_key = ?').run(slug, message_key);
     },
 
     deleteEmailLedgers: (slug, record_ids) => {

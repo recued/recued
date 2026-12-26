@@ -320,18 +320,30 @@ export type SourceRecordAddress = SourceRecordAddressBase & (
       readonly returnToChat?: ChatAnswerAddress;
       readonly returnToRun?: never;
       readonly preview?: never;
+      readonly newVersion?: never;
     }
   | {
       readonly returnToChat?: never;
       readonly returnToRun: LogsRunAddress;
       readonly verificationRelationship?: DataVerificationRelationship;
       readonly preview?: never;
+      readonly newVersion?: never;
     }
   /** D-410 part 5d, step 4a — a stored file opened to read it: its page with its preview open (`…/<id>/preview`), as
    *  an AI automation's ask to send it links it (the server's `aiAutomationFileLink`). Files only, with no way back. */
   | {
       readonly tab: 'files';
       readonly preview: true;
+      readonly newVersion?: never;
+      readonly returnToChat?: never;
+      readonly returnToRun?: never;
+    }
+  /** 2026-12-25 — a new version of a stored file that somebody sent on the owner's request: its page with that version to
+   *  look at (`…/<id>/new-version`), as the notice of its arrival links it (the server's `versionArrivalMessage`). */
+  | {
+      readonly tab: 'files';
+      readonly newVersion: true;
+      readonly preview?: never;
       readonly returnToChat?: never;
       readonly returnToRun?: never;
     }
@@ -621,7 +633,11 @@ export const serializeLogsRunAddress = (
   address: LogsRunAddress,
 ): string => serializeShellRoute('logs', ...logsRunAddressSegments(address));
 
-/** Parse only run-detail routes — `active` and `recipe` remain Logs subviews.
+/** The runs of one workflow, for a link that stands beside it. All of Logs when that workflow is not known. */
+export const serializeRecipeRunsAddress = (recipeId: string | null | undefined): string => recipeId
+  ? serializeShellRoute('logs', 'recipe', recipeId) : serializeShellRoute('logs');
+
+/** Parse only run-detail routes — `active`, `recipe` and `contract` remain Logs subviews.
  * A malformed return tail fails closed to `null`; the bootstrap can still
  * retain its legacy run-only fallback without trusting a partial Chat target. */
 export const parseLogsRunAddress = (
@@ -633,6 +649,7 @@ export const parseLogsRunAddress = (
     || runId.length === 0
     || runId === 'active'
     || runId === 'recipe'
+    || runId === 'contract'
   ) return null;
   if (route.segments.length === 1) return { runId };
   if (route.segments[1] === 'return') {
@@ -684,7 +701,7 @@ export const serializeSourceRecordAddress = (
   'record',
   address.collectionSlug,
   address.recordId,
-  ...(address.preview === true ? ['preview'] : address.returnToChat !== undefined
+  ...(address.preview === true ? ['preview'] : address.newVersion === true ? ['new-version'] : address.returnToChat !== undefined
     ? [
         'return',
         'chat',
@@ -724,6 +741,9 @@ export const parseSourceRecordAddress = (
   }
   if (route.segments.length === 5 && route.segments[0] === 'files' && route.segments[4] === 'preview') {
     return { tab: 'files', collectionSlug, recordId, preview: true };
+  }
+  if (route.segments.length === 5 && route.segments[0] === 'files' && route.segments[4] === 'new-version') {
+    return { tab: 'files', collectionSlug, recordId, newVersion: true };
   }
   let cursor = 4;
   let verificationRelationship: DataVerificationRelationship | undefined;
@@ -765,6 +785,14 @@ export const parseSourceRecordAddress = (
           ? { verificationRelationship }
           : {}),
       };
+};
+
+/** An address of the app that what an AI wrote may link: a record, a goal (D-419) or a conversation. Each only shows
+ *  something of the owner's; any other address of the app's stays text. */
+export const isShownAddress = (href: string): boolean => {
+  const route = parseShellRoute(href); const { surface, segments } = route;
+  return parseSourceRecordAddress(route) !== null || (segments.length === 2 && (segments[1] ?? '') !== ''
+    && ((surface === 'automation' && segments[0] === 'goals') || (surface === 'chat' && segments[0] === 'session')));
 };
 
 /** Exact Data entity reached from a run outcome. The explicit `item` marker

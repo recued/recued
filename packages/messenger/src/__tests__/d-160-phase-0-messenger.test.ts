@@ -543,6 +543,7 @@ describe('D-160 I-10 ratchet -- Slack / Telegram stay BYO leaf transports', () =
       'packages/transport/src/fit-text.ts',
       'packages/transport/src/http.ts',
       'packages/transport/src/index.ts',
+      'packages/transport/src/quoted-message.ts',
       'packages/transport/src/slack-users.ts',
       'packages/transport/src/slack.ts',
       // D-238 — the Teams leaf. In the scan for the same reason as its siblings:

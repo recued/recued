@@ -417,6 +417,125 @@ describe('createRecipeStore — pack_slug provenance', () => {
     expect(store.getStored('to-drop')).toBeNull();
   });
 
+  it('earlierPacks() names the packs that lost the recipe to the next one, the latest first, and never the one that holds it', () => {
+    const store = createRecipeStore(bundleDir, db);
+    const install = (pack: string, at: number) => store.save(mkRecipe('shared'), 'p', 'pair-sync' as never, at, pack);
+    expect(store.earlierPacks!('shared')).toEqual([]);
+    install('pack-a', 1);
+    install('pack-a', 2); // an update of the same pack takes it from nobody
+    expect(store.earlierPacks!('shared')).toEqual([]);
+    install('pack-b', 3);
+    install('pack-c', 4);
+    expect(store.earlierPacks!('shared')).toEqual(['pack-b', 'pack-a']);
+    install('pack-a', 5); // back on top
+    expect(store.earlierPacks!('shared')).toEqual(['pack-c', 'pack-b']);
+    expect(createRecipeStore(bundleDir, db).earlierPacks!('shared')).toEqual(['pack-c', 'pack-b']); // after a restart
+    expect(createRecipeStore(bundleDir).earlierPacks!('shared')).toEqual([]); // no database
+  });
+
+  it('earlierPacks() leaves out a pack that had another publisher\'s recipe under the same id', () => {
+    const store = createRecipeStore(bundleDir, db);
+    store.save(mkRecipe('same-id'), 'mara', 'pair-sync' as never, 1, 'pack-a');
+    store.save(mkRecipe('same-id'), 'ines', 'pair-sync' as never, 2, 'pack-b');
+    expect(store.earlierPacks!('same-id')).toEqual([]);
+    store.save(mkRecipe('same-id'), 'mara', 'pair-sync' as never, 3, 'pack-c');
+    expect(store.earlierPacks!('same-id')).toEqual(['pack-a']);
+  });
+
+  it('a deleted recipe was nobody\'s, and a pack that is forgotten had none', () => {
+    const store = createRecipeStore(bundleDir, db);
+    for (const id of ['one', 'two']) {
+      for (const pack of ['pack-a', 'pack-b', 'pack-c']) store.save(mkRecipe(id), 'p', 'pair-sync' as never, 1, pack);
+    }
+    store.forgetEarlierPack!('pack-b', 'one');
+    expect(['one', 'two'].map((id) => store.earlierPacks!(id))).toEqual([['pack-a'], ['pack-b', 'pack-a']]);
+    store.forgetEarlierPack!('pack-a');
+    expect(['one', 'two'].map((id) => store.earlierPacks!(id))).toEqual([[], ['pack-b']]);
+    store.delete('two');
+    store.save(mkRecipe('two'), 'p', 'pair-sync' as never, 2, 'pack-c');
+    expect(store.earlierPacks!('two')).toEqual([]);
+  });
+
+  it('moveToPack() files the stored copy under another pack and leaves the rest of it, as nobody removed or changed it', () => {
+    const store = createRecipeStore(bundleDir, db);
+    for (const pack of ['pack-a', 'pack-b', 'pack-c']) store.save(mkRecipe('shared'), 'p', 'pair-sync' as never, 1, pack);
+    const before = store.getStored('shared')!;
+    const deleted: string[] = [], changed: string[] = [];
+    store.addOnDeleted!((id) => deleted.push(id));
+    store.addOnMutated((id) => changed.push(id));
+    expect(store.moveToPack!('shared', 'pack-c', 'pack-b')).toBe(true);
+    expect(store.getStored('shared')).toEqual({ ...before, pack_slug: 'pack-b' });
+    expect(store.earlierPacks!('shared')).toEqual(['pack-a']);
+    expect({ deleted, changed }).toEqual({ deleted: [], changed: ['shared'] });
+  });
+
+  it('moveToPack() moves only what that pack holds', () => {
+    const store = createRecipeStore(bundleDir, db);
+    store.save(mkRecipe('theirs'), 'p', 'pair-sync' as never, 1, 'pack-c');
+    store.save(mkRecipe('manual'), 'p', 'pair-sync' as never, 1); // pack_slug = NULL
+    const changed: string[] = [];
+    store.addOnMutated((id) => changed.push(id));
+    expect(['theirs', 'manual', 'nothing'].map((id) => store.moveToPack!(id, 'pack-a', 'pack-b'))).toEqual([false, false, false]);
+    expect(store.listStored().map((row) => [row.recipe_id, row.pack_slug]).sort()).toEqual([['manual', null], ['theirs', 'pack-c']]);
+    expect(changed).toEqual([]);
+    expect(createRecipeStore(bundleDir).moveToPack!('theirs', 'pack-c', 'pack-b')).toBe(false);
+  });
+
+  it('moveToPack() to none leaves the copy in use as the owner\'s own', () => {
+    const store = createRecipeStore(bundleDir, db);
+    store.save(mkRecipe('mine'), 'p', 'pair-sync' as never, 1);
+    store.save({ ...mkRecipe('mine'), version: 2 }, 'p', 'pair-sync' as never, 2, 'pack-a');
+    const held = store.getStored('mine')!;
+    expect(store.moveToPack!('mine', 'pack-a', null)).toBe(true);
+    expect(store.getStored('mine')).toEqual({ ...held, pack_slug: null });
+    expect(store.ownCopy!('mine')).toBeNull();
+  });
+
+  it('a pack that takes over a recipe the owner had on its own leaves their copy to put back, as it was', () => {
+    const store = createRecipeStore(bundleDir, db);
+    const mine = { ...mkRecipe('mine'), version: 7, variables: { folder: { type: 'string' }, kept: { type: 'string' } } } as never;
+    store.save(mine, 'kitchen', 'inline', 100);
+    store.updateUpstream('mine', { version: 9, hash: 'theirs' }, 150);
+    const row = () => db.prepare('SELECT * FROM recipes WHERE recipe_id = ?').get('mine') as object;
+    const before = row();
+    expect(store.ownCopy!('mine')).toBeNull(); // nothing to keep while it is theirs
+
+    const packs = { ...mkRecipe('mine'), variables: { kept: { type: 'string' }, added: { type: 'string' } } } as never;
+    store.save(packs, 'recued-core', 'pair-sync', 200, 'pack-a');
+    store.save(packs, 'recued-core', 'pair-sync', 300, 'pack-b');
+    expect(store.ownCopy!('mine')).toMatchObject({ publisher_id: 'kitchen', version: 7, source: 'inline', installed_at: 100, pack_slug: null });
+    expect(createRecipeStore(bundleDir, db).ownCopy!('mine')).toEqual(store.ownCopy!('mine')); // after a restart
+
+    const deleted: string[] = [], changed: string[] = [], upgraded: string[] = [];
+    store.addOnDeleted!((id) => deleted.push(id));
+    store.addOnMutated((id) => changed.push(id));
+    store.setOnUpgrade((id) => upgraded.push(id));
+    expect(store.giveBackOwnCopy!('mine', 'pack-a')).toBe(false); // it holds it no longer
+    expect(store.getStored('mine')!.pack_slug).toBe('pack-b');
+    expect(store.giveBackOwnCopy!('mine', 'pack-b')).toBe(true);
+    expect(row()).toEqual(before);
+    expect(store.ownCopy!('mine')).toBeNull();
+    // Nobody deleted it, so what the owner set up on it stays; their saved value for `folder` applies again.
+    expect({ deleted, changed, upgraded }).toEqual({ deleted: [], changed: ['mine'], upgraded: ['mine'] });
+    expect(store.retiredVariables!('mine')).toEqual(['added']);
+    expect(store.giveBackOwnCopy!('mine', 'pack-b')).toBe(false);
+  });
+
+  it('keeps no own copy of a recipe the owner never had, or once it is deleted', () => {
+    const store = createRecipeStore(bundleDir, db);
+    store.save(mkRecipe('theirs'), 'p', 'pair-sync' as never, 1, 'pack-a');
+    store.save(mkRecipe('theirs'), 'p', 'pair-sync' as never, 2, 'pack-b');
+    expect(store.ownCopy!('theirs')).toBeNull();
+    expect(store.giveBackOwnCopy!('theirs', 'pack-b')).toBe(false);
+    store.save(mkRecipe('mine'), 'p', 'pair-sync' as never, 1);
+    store.save(mkRecipe('mine'), 'p', 'pair-sync' as never, 2, 'pack-a');
+    store.delete('mine');
+    store.save(mkRecipe('mine'), 'p', 'pair-sync' as never, 3, 'pack-a');
+    expect(store.ownCopy!('mine')).toBeNull();
+    const none = createRecipeStore(bundleDir);
+    expect([none.ownCopy!('mine'), none.giveBackOwnCopy!('mine', 'pack-a')]).toEqual([null, false]); // no database
+  });
+
   it('listStored() surfaces pack_slug on every returned row', () => {
     const store = createRecipeStore(bundleDir, db);
     store.save(mkRecipe('owned-a'), 'p', 'pair-sync' as never, 1, 'pack-foo');

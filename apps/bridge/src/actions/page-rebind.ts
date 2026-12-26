@@ -1,5 +1,19 @@
 import type { PageInteractionWorld } from './page-inspect.js';
 
+type Print = Record<string, string>;
+type Refusal = ({ stale: true } | { changed: { now: string; was: string } }) & {
+  matches?: { count: number; buttons: boolean };
+};
+export type PageActionRefs = {
+  byRef: Map<string, Element>;
+  byElement: WeakMap<Element, string>;
+  labelChoices?: Map<string, { control: HTMLInputElement; type: string }>;
+  seen?: WeakMap<Element, Print>;
+  print?: (element: Element) => Print;
+  labelledByName?: (element: Element) => string;
+  sameControl?: (live: Print, seen: Print, exact: boolean) => boolean;
+};
+
 /** D-335 slice M (2026-11-04) — a ref whose element the page rebuilt, found again.
  *
  *  Many pages render a control anew when something changes: Wikipedia replaces its whole search
@@ -34,11 +48,8 @@ import type { PageInteractionWorld } from './page-inspect.js';
  *
  *  ⛔ INJECTED, SO SELF-CONTAINED. */
 export const rebindPageRef = (ref: string, act?: boolean | null)
-  : { kept: true } | { rebound: true } | { stale: true } | { missing: true } | { changed: { now: string; was: string } } => {
-  type Print = Record<string, string>;
-  type RefMap = { next: number; byRef: Map<string, Element>; byElement: WeakMap<Element, string>;
-    seen?: WeakMap<Element, Print>; print?: (element: Element) => Print; labelledByName?: (element: Element) => string };
-  const world = globalThis as typeof globalThis & PageInteractionWorld & { recuedPageRefs?: RefMap };
+  : { kept: true } | { rebound: true } | { missing: true } | Refusal => {
+  const world = globalThis as typeof globalThis & PageInteractionWorld & { recuedPageRefs?: PageActionRefs };
   const button = world.recuedScrollButtons?.byRef.get(ref);
   if (button) {
     return world.recuedScrollButtons?.resolve?.(button) ? { kept: true } : { stale: true };
@@ -87,9 +98,23 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
     }
     return roots.slice(1).flatMap(matching);
   };
+  const observed = refs.seen?.get(old);
   const take = (element: Element) => {
+    // A redraw can reuse both buttons. Retire the destination's previous ref and
+    // let the old button get a fresh one on the next read. Its new row is unknown.
+    const displaced = refs.byElement.get(element);
+    if (displaced !== undefined && displaced !== ref) {
+      refs.byRef.delete(displaced);
+      refs.labelChoices?.delete(displaced);
+    }
+    refs.byElement.delete(old);
     refs.byRef.set(ref, element);
-    if (!refs.byElement.has(element)) refs.byElement.set(element, ref);
+    refs.byElement.set(element, ref);
+    // A second action can arrive before the next read. Check it against the
+    // original observation, even when the destination used to show another row.
+    refs.seen?.delete(old);
+    if (observed !== undefined) refs.seen?.set(element, observed);
+    else refs.seen?.delete(element);
   };
   // A site's platform shortcut decoration can arrive after the read: Wikipedia
   // changes "Search Wikipedia [f]" to "Search Wikipedia [ctrl-option-f]".
@@ -108,18 +133,23 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
       || new Set(modifiers).size !== modifiers.length) return title;
     return title.slice(0, start);
   };
-  if (old.isConnected) {
-    const seen = act === true ? refs.seen?.get(old) : undefined;
-    const printOf = refs.print;
-    if (seen === undefined || printOf === undefined) return { kept: true };
+  // The click runs in a separate injection. Share the comparison in the document's
+  // isolated world so it can check the row after a wait with the same tolerances.
+  const seen = act === true ? observed : undefined;
+  const printOf = refs.print;
+  if (seen && printOf && !refs.sameControl) {
     const KEYS = ['tag', 'type', 'name', 'accesskey', 'role', 'label', 'labelledBy', 'delegatedLabel', 'placeholder', 'title', 'text', 'value', 'href', 'invoker', 'imageSrc', 'imageDraggable', 'form', 'row', 'links'];
     const LOOSE = new Set(['label', 'title', 'text', 'value', 'row']);
     const loose = (text: string) => text.replace(/\d+(?:[.,:]\d+)+/g, '#');
-    const alike = (a: Print, b: Print, exact: boolean) => KEYS.every((key) => {
+    refs.sameControl = (a, b, exact) => KEYS.every((key) => {
       const left = key === 'title' ? shortcutTitle(a.title ?? '', a.accesskey) : a[key];
       const right = key === 'title' ? shortcutTitle(b.title ?? '', b.accesskey) : b[key];
       return exact || !LOOSE.has(key) ? left === right : loose(left ?? '') === loose(right ?? '');
     });
+  }
+  if (old.isConnected) {
+    const alike = refs.sameControl;
+    if (!seen || !printOf || !alike) return { kept: true };
     const now = printOf(old);
     if (alike(now, seen, false)) return { kept: true };
     const moved = findShown(seen.tag ?? old.localName, (element) => alike(printOf(element), seen, true));
@@ -127,9 +157,17 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
       take(moved[0]!);
       return { rebound: true };
     }
-    if (now.invoker !== seen.invoker) return { stale: true };
+    const ambiguity = moved.length > 1 ? { matches: { count: moved.length, buttons: old.localName === 'button' } } : {};
+    if (now.invoker !== seen.invoker) return { stale: true, ...ambiguity };
     const say = (print: Print) => `“${print.shows ?? ''}”${print.in ? ` in “${print.in}”` : ''}`;
-    return { changed: { now: say(now), was: say(seen) } };
+    const changed = { now: say(now), was: say(seen) };
+    // Keep the changed-ref receipt older hosts recognize. Unlike a page label,
+    // these descriptions are unquoted and contain neither address.
+    if (old.localName === 'a' && changed.now === changed.was
+      && seen.href !== undefined && now.href !== undefined && now.href !== seen.href) {
+      return { changed: { now: 'a different link destination', was: 'the original one' }, ...ambiguity };
+    }
+    return { changed, ...ambiguity };
   }
   const norm = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
   const ROWS = 'li, tr, [role="row"], [role="listitem"], [role="option"], [role="article"], article';
@@ -156,7 +194,9 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
     };
   };
   const was = print(old);
-  const observed = refs.seen?.get(old);
+  // A redraw can rewrite the link before removing it. Match the address from
+  // the last read, even if the page cloned the rewritten link.
+  if (was.tag === 'a' && observed?.href !== undefined) was.href = observed.href;
   const readAccessKey = observed?.accesskey;
   if (readAccessKey !== undefined && was.accesskey !== readAccessKey) return { stale: true };
   const same = (element: Element) => {
@@ -180,6 +220,7 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
     return true;
   };
   const found = findShown(was.tag, same);
+  if (found.length > 1) return { stale: true, matches: { count: found.length, buttons: was.tag === 'button' } };
   if (found.length !== 1) return { stale: true };
   take(found[0]!);
   return { rebound: true };

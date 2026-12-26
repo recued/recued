@@ -4,9 +4,9 @@ import type {
   TaskCommitmentBlocker, WorkEntity, WorkEntityListRpcRequest, WorkEntitySourceFreshness,
   ProactiveToday, SituationBasis, SituationCluster, SituationItem, SituationReason, SituationRef, SituationWindow, Sphere,
 } from '@recued/contracts';
-import { intakeReplyHref, isDateOnlyDue, resolveTaskListFilter, mailFollowUpTaskRef, taskEventDeadlineIssue, type MailFollowUpTaskRef } from '@recued/contracts';
+import { ASSET_LOAN_KIND, intakeReplyHref, isDateOnlyDue, resolveTaskListFilter, mailFollowUpTaskRef, taskEventDeadlineIssue, type MailFollowUpTaskRef } from '@recued/contracts';
 import { taskReplyWatchSlot } from '../mail/task-reply-watch.js';
-import { e, renderActionLabel, renderTaskDueActions, renderTaskBlockers, TASK_DUE_STYLES } from '@recued/ui-shared';
+import { e, renderActionLabel, renderTaskDueActions, renderTaskBlockers, TASK_DUE_STYLES, formatClientDateTime, counted } from '@recued/ui-shared';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { situationRefHref } from './situation-ref-href.js';
@@ -84,6 +84,8 @@ export interface TodayTaskActions {
   canDismissSituation?: boolean;
   /** The last dismissal, which the notice offers to undo. */
   undoDismissal?: string | null;
+  /** D-343 §10.64 — the notice tells of a commitment closed here, and offers to open it again. */
+  canUndoClose?: boolean;
   /** D-407 slice 2 — what the owner typed in "When is the next one?", by occasion id: Today repaints each minute
    *  and on every broadcast, and a box drawn empty again would lose it. */
   occasionDrafts?: ReadonlyMap<string, { on: string; time: string }>;
@@ -124,7 +126,7 @@ const validDate = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15;
 const dateLabel = (value: number): string => new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 const syncLabel = (last: number | null | undefined): string =>
-  validDate(last) ? `Last brought in ${new Date(last).toLocaleString()}.` : 'Nothing has been brought in yet.';
+  validDate(last) ? `Last brought in ${formatClientDateTime(last)}.` : 'Nothing has been brought in yet.';
 
 // An all-day event is stored as days — the UTC midnight of its first day and of
 // the day after its last — by every adapter, and the calendar dispatcher holds
@@ -304,9 +306,11 @@ export const loadToday = async (
       const anchor = cluster.items.find(item => item.when.value?.from === cluster.span?.from && ['calendar', 'booking', 'occasion', 'birthday'].includes(item.kind))
         ?? cluster.items.find(item => item.when.value?.from === cluster.span?.from) ?? cluster.items[0]!;
       const when = anchor.when_day ? utcDayAsLocal(Date.parse(anchor.when_day)) : cluster.span?.from ?? anchor.when.value?.from;
+      // 2026-12-25 — a lent thing not back by its day is late, as a task is; another record's day is when it is, not when it was due.
+      const late = anchor.kind === ASSET_LOAN_KIND && when !== undefined && when < new Date(now).setHours(0, 0, 0, 0);
       projected.push({ key: `situation:${cluster.id}`, title: anchor.what.value ?? 'On file',
         ref: anchor.ref,
-        when: when ?? now, group: when !== undefined && when >= span.tomorrow ? when >= span.before ? 'coming_up' : 'next' : 'today',
+        when: when ?? now, group: late ? 'overdue' : when !== undefined && when >= span.tomorrow ? when >= span.before ? 'coming_up' : 'next' : 'today',
         kind: 'situation', sourceKey: 'situations', href: situationRefHref(anchor.ref), cluster,
         ...(anchor.when_day ? { allDay: true } : {}),
         ...(when === undefined ? { dateUnknown: true } : {}) });
@@ -663,6 +667,7 @@ ${TASK_DUE_STYLES}
 .today-task-actions > a[aria-disabled=true] { opacity:.6; }
 @media(max-width:540px) { .today-task-actions > .task-due-actions { flex-basis:100%; } }
 .today-view :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.today-view [data-today-task-notice] > button { ${TODAY_BUTTON_STYLES} margin-inline-start:4px; }
 .today-view [data-today-task-notice] { border-inline-start:3px solid var(--accent); padding:10px 12px; background:var(--surface-subtle, var(--surface)); color:var(--fg); overflow-wrap:anywhere; }
 .today-task-editor [role=alert] { color:var(--danger, var(--fg)); }
 @media (max-width:540px) { .today-row { grid-template-columns:minmax(0,1fr); gap:6px; } }
@@ -1027,7 +1032,8 @@ export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, ac
     }).join('');
   };
   const feedback = `${actions?.notice ? `<p role="status" tabindex="-1" data-today-task-notice>${e(actions.notice)}${actions.undoDismissal
-      ? ` <button type="button" class="today-action" ${actionAttr}="today-situation-restore" data-today-dismissal="${e(actions.undoDismissal)}">${renderActionLabel('undo', 'Undo')}</button>` : ''}</p>` : ''}
+      ? ` <button type="button" class="today-action" ${actionAttr}="today-situation-restore" data-today-dismissal="${e(actions.undoDismissal)}">${renderActionLabel('undo', 'Undo')}</button>`
+      : actions.canUndoClose ? ` <button type="button" class="today-action" ${actionAttr}="today-commitment-reopen"${actions.commitmentBusy ? ' disabled' : ''}>${renderActionLabel('undo', 'Undo')}</button>` : ''}</p>` : ''}
     ${actions?.error ? `<p role="alert" tabindex="-1" data-today-task-error>${e(actions.error)}</p>` : ''}
     ${actions?.edit && !snapshot?.items.some(item => item.key === actions.edit?.key) ? renderTaskEditor(actions, actionAttr) : ''}`.trim();
   const toolbar = snapshot === null ? '' : `
@@ -1072,7 +1078,7 @@ export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, ac
             ? renderOccasionsWaiting(snapshot.proactive?.occasions_waiting, actionAttr, actions.commitmentBusy === true, localIsoDay(snapshot.now), actions.occasionDrafts) : ''}
           ${renderStates(snapshot.items.filter((item) => item.group === 'holds'))}
           ${renderGroups(groups.filter(group => !urgent.includes(group) && !upcomingLead.includes(group)))}
-          ${snapshot.proactive?.proposal_count ? `<p data-today-proposals><a href="#yours/proposals">${snapshot.proactive.proposal_count} proposals and questions wait</a>${snapshot.proactive.newest_proposal ? ` · ${e(snapshot.proactive.newest_proposal.title)}` : ''}</p>` : ''}
+          ${snapshot.proactive?.proposal_count ? `<p data-today-proposals><a href="#yours/proposals">${counted(snapshot.proactive.proposal_count, 'proposal or question waits', 'proposals and questions wait')}</a>${snapshot.proactive.newest_proposal ? ` · ${e(snapshot.proactive.newest_proposal.title)}` : ''}</p>` : ''}
           ${snapshot.proactive?.unmatched_replies.length ? `<section data-today-unmatched><h3>Unmatched replies</h3><p>These replies changed nothing. <a href="#yours/proposals">Review in Yours</a>.</p><ul>${snapshot.proactive.unmatched_replies.map(reply => `<li><p>${e(reply.text)}</p><p>${e(reply.reason.replaceAll('_', ' '))}</p></li>`).join('')}</ul></section>` : ''}
         </div>
       </div>`}

@@ -46,7 +46,7 @@
  *     everything on → All contracts; else Selected, the descriptive resting
  *     state a click on which writes nothing); picking You-only revokes every
  *     door cell, All grants every cell (self included — self is a contract);
- *   - the per-contract "[all ops ▾]" select on EXPANDED rows (Grant all /
+ *   - the per-contract "[All actions ▾]" select on EXPANDED rows (Grant all /
  *     Revoke all for that contract; the collapsed N-of-M summary stays);
  *   - "+ grant this pack to a contract" — a picker over the ACTIVE doors
  *     not yet fully granted (every door already renders as a row; picking
@@ -70,6 +70,10 @@ import {
   cliRowKey,
   effectiveGrantState,
   hasExplicitGrant,
+  OUTSIDE_PACK_ACCESS_NOTE,
+  OUTSIDE_PACK_ACCESS_TAG,
+  outsidePackAccess,
+  ownSwitchState,
   type GrantUniverseEntry,
 } from '../contracts/grant-op-universe.js';
 import type {
@@ -122,12 +126,16 @@ export const PACK_ACCESS_SUMMARY_ATTR = 'data-recued-pack-access-summary';
 export const PACK_ACCESS_CELL_ATTR = 'data-recued-pack-access-cell';
 /** The cell's checkbox. Same `data-*` as its cell. */
 export const PACK_ACCESS_CELL_TOGGLE_ATTR = 'data-recued-pack-access-cell-toggle';
+/** On a cell the pack's Access level holds off for this contract, whatever its own switch says. */
+export const PACK_ACCESS_OUTSIDE_ATTR = 'data-recued-pack-access-outside';
+/** Said once over a contract's cells while any of them is held off that way. */
+export const PACK_ACCESS_OUTSIDE_NOTE_ATTR = 'data-recued-pack-access-outside-note';
 /** R3b — the "Grant scope" radio row. Carries `data-scope` (the DERIVED
  *  `you_only` / `selected` / `all` value). */
 export const PACK_ACCESS_SCOPE_ATTR = 'data-recued-pack-access-scope';
 /** One scope radio input. Carries `data-scope-value`. */
 export const PACK_ACCESS_SCOPE_RADIO_ATTR = 'data-recued-pack-access-scope-radio';
-/** R3b — the per-contract "[all ops ▾]" bulk select (expanded rows only).
+/** R3b — the per-contract "[All actions ▾]" bulk select (expanded rows only).
  *  Carries `data-contract-id`. */
 export const PACK_ACCESS_ALL_OPS_ATTR = 'data-recued-pack-access-all-ops';
 /** R3b — the "+ grant this pack to a contract" disclosure button. */
@@ -149,7 +157,7 @@ const COPY = {
   scope_all: 'All contracts',
   scope_selected_title:
     'Set per-op grants on the contract rows below — mixed grants land here.',
-  all_ops_placeholder: 'all ops',
+  all_ops_placeholder: 'All actions',
   all_ops_grant: 'Grant all',
   all_ops_revoke: 'Revoke all',
   add_label: '+ grant this pack to a contract',
@@ -157,6 +165,7 @@ const COPY = {
   add_empty_no_doors: 'No other contracts yet. Doors are made in',
   add_empty_no_doors_link: 'Contracts',
   add_empty_all_granted: 'Every contract already has full access to this pack.',
+  add_empty_all_inside: 'Every contract already has all that the access you picked for this pack allows.',
 } as const;
 
 /** The DERIVED "Grant scope" value — a read of the cells, never stored. */
@@ -258,6 +267,8 @@ export const createPackAccessController = (
     cliRowsByContract.get(contractId) ?? emptyRows;
   const effectiveOf = (entry: GrantUniverseEntry, contractId: string): 'on' | 'off' =>
     effectiveGrantState(entry, contractId, grantsFor(contractId), cliRowsFor(contractId));
+  const ownSwitchOf = (entry: GrantUniverseEntry, contractId: string): 'on' | 'off' =>
+    ownSwitchState(entry, contractId, grantsFor(contractId), cliRowsFor(contractId));
 
   /** The pack's slice of the op universe (recomputed at click time so a bulk
    *  runner never acts on a stale render snapshot). */
@@ -289,8 +300,8 @@ export const createPackAccessController = (
     entries.length > 0 && entries.every(entryWritable);
 
   /** Derive the "Grant scope" radio from the cells: no doors / doors all off →
-   *  You only; every cell on (self included — self is a contract) → All
-   *  contracts; anything mixed → Selected. */
+   *  You only; every cell that can be on is (self included — self is a contract)
+   *  → All contracts; anything mixed → Selected. */
   const deriveScope = (entries: ReadonlyArray<GrantUniverseEntry>): GrantScopeValue => {
     const doors = contracts.filter((c) => !c.is_self);
     if (doors.length === 0 || entries.length === 0) return 'you_only';
@@ -298,14 +309,14 @@ export const createPackAccessController = (
     let allOn = true;
     for (const contract of contracts) {
       for (const entry of entries) {
+        if (outsidePackAccess(entry, contract.contract_id)) continue;
         const on = effectiveOf(entry, contract.contract_id) === 'on';
         if (on && !contract.is_self) doorsAllOff = false;
         if (!on) allOn = false;
       }
     }
-    if (allOn) return 'all';
     if (doorsAllOff) return 'you_only';
-    return 'selected';
+    return allOn ? 'all' : 'selected';
   };
 
   /** Split a `cli.reachability.list` response per principal in one pass (the
@@ -432,6 +443,7 @@ export const createPackAccessController = (
     const cli = entry.cli;
     if (cli !== undefined && opts.runCliReachabilitySet === undefined) return;
     if (cli === undefined && opts.runGrantWrite === undefined) return;
+    if (outsidePackAccess(entry, contractId)) return;
 
     // Toggle relative to the current EFFECTIVE state (the same shared resolver
     // the cell renders), writing the explicit boolean — unambiguous +
@@ -484,6 +496,9 @@ export const createPackAccessController = (
   // cli set); cells already at the target EFFECTIVE state are skipped, so a
   // redundant bulk is zero writes. Same pending / write-epoch / reconcile
   // idioms as `runToggle`, held across the whole fan-out.
+  // A cell the pack's Access level holds off is never granted: that yes would do
+  // nothing now and count unasked once the level is raised. Revoking takes an
+  // older yes of that kind away too.
   const runBulk = async (
     cells: ReadonlyArray<{ contractId: string; entry: GrantUniverseEntry }>,
     grant: boolean,
@@ -493,7 +508,9 @@ export const createPackAccessController = (
       ({ contractId, entry }) =>
         entryWritable(entry)
         && !pendingCells.has(cellKey(contractId, entry.entry_key))
-        && (effectiveOf(entry, contractId) === 'on') !== grant,
+        && (grant
+          ? effectiveOf(entry, contractId) === 'off' && !outsidePackAccess(entry, contractId)
+          : ownSwitchOf(entry, contractId) === 'on'),
     );
     if (work.length === 0) {
       // Nothing to write — repaint anyway so a derived-noop radio click
@@ -582,7 +599,7 @@ export const createPackAccessController = (
     void runBulk(cells, value === 'all');
   };
 
-  /** One contract's "[all ops ▾]" action. */
+  /** One contract's "[All actions ▾]" action. */
   const runContractBulk = (
     manifest: BulkPackManifest,
     contractId: string,
@@ -606,10 +623,12 @@ export const createPackAccessController = (
     const eff = effectiveGrantState(entry, contractId, grants, cliRows);
     const explicit = hasExplicitGrant(entry, grants, cliRows);
     const inFlight = pendingCells.has(cellKey(contractId, entry.entry_key));
+    const outside = outsidePackAccess(entry, contractId);
     const inert =
-      entry.cli !== undefined
+      outside
+      || (entry.cli !== undefined
         ? opts.runCliReachabilitySet === undefined
-        : opts.runGrantWrite === undefined;
+        : opts.runGrantWrite === undefined);
 
     const row = doc.createElement('label');
     row.setAttribute(PACK_ACCESS_CELL_ATTR, '');
@@ -618,6 +637,7 @@ export const createPackAccessController = (
     row.setAttribute('data-effective', eff);
     row.setAttribute('data-source', explicit ? 'explicit' : 'default');
     row.className = 'pa-cell';
+    if (outside) row.setAttribute(PACK_ACCESS_OUTSIDE_ATTR, '');
 
     const box = doc.createElement('input');
     box.setAttribute('type', 'checkbox');
@@ -636,13 +656,20 @@ export const createPackAccessController = (
 
     const name = doc.createElement('span');
     name.className = 'pa-cell-name';
-    name.textContent = entry.label;
+    name.textContent = entry.words ?? entry.label;
+    if (entry.words !== undefined) {
+      const code = doc.createElement('small');
+      code.textContent = entry.label;
+      name.appendChild(code);
+    }
     row.appendChild(name);
 
     const source = doc.createElement('span');
     source.className = 'pa-source';
-    source.setAttribute('data-source', explicit ? 'explicit' : 'default');
-    source.textContent = explicit ? COPY.source_set : COPY.source_default;
+    source.setAttribute('data-source', explicit && !outside ? 'explicit' : 'default');
+    source.textContent = outside
+      ? OUTSIDE_PACK_ACCESS_TAG
+      : explicit ? COPY.source_set : COPY.source_default;
     row.appendChild(source);
 
     parent.appendChild(row);
@@ -759,7 +786,7 @@ export const createPackAccessController = (
     const doors = contracts.filter((c) => !c.is_self);
     // A door with every cell already on has nothing left to grant.
     const candidates = doors.filter((c) =>
-      entries.some((e) => effectiveOf(e, c.contract_id) === 'off'),
+      entries.some((e) => effectiveOf(e, c.contract_id) === 'off' && !outsidePackAccess(e, c.contract_id)),
     );
     if (candidates.length === 0) {
       const empty = doc.createElement('p');
@@ -773,7 +800,9 @@ export const createPackAccessController = (
         link.textContent = COPY.add_empty_no_doors_link;
         empty.appendChild(link);
       } else {
-        empty.textContent = COPY.add_empty_all_granted;
+        empty.textContent = doors.some((c) => entries.some((e) => outsidePackAccess(e, c.contract_id)))
+          ? COPY.add_empty_all_inside
+          : COPY.add_empty_all_granted;
       }
       wrap.appendChild(empty);
       return wrap;
@@ -879,7 +908,7 @@ export const createPackAccessController = (
         }
       }
       // The head row: the expand/collapse button, plus (expanded + writable)
-      // the "[all ops]" bulk select as a SIBLING — a select nested inside the
+      // the "[All actions]" bulk select as a SIBLING — a select nested inside the
       // toggle button would be invalid and its clicks would collapse the row.
       const head = doc.createElement('div');
       head.className = 'pa-contract-head';
@@ -908,7 +937,7 @@ export const createPackAccessController = (
         opts.onChange();
       });
       head.appendChild(header);
-      if (isExpanded && bulkOk) {
+      if (isExpanded && bulkOk && entries.some((e) => !outsidePackAccess(e, contract.contract_id))) {
         head.appendChild(renderAllOpsSelect(installedPack, contract.contract_id));
       }
       group.appendChild(head);
@@ -916,6 +945,13 @@ export const createPackAccessController = (
       if (isExpanded) {
         const body = doc.createElement('div');
         body.className = 'pa-contract-body';
+        if (entries.some((e) => outsidePackAccess(e, contract.contract_id))) {
+          const note = doc.createElement('p');
+          note.setAttribute(PACK_ACCESS_OUTSIDE_NOTE_ATTR, '');
+          note.className = 'pa-outside-note';
+          note.textContent = OUTSIDE_PACK_ACCESS_NOTE;
+          body.appendChild(note);
+        }
         for (const entry of entries) renderCell(body, contract.contract_id, entry);
         group.appendChild(body);
       }
@@ -1086,6 +1122,7 @@ export const PACK_ACCESS_STYLES = `
   font-weight: 600;
 }
 [${PACK_ACCESS_ATTR}] .pa-summary {
+  flex: none;
   margin-left: auto;
   font-size: 11px;
   color: var(--fg-muted);
@@ -1106,10 +1143,25 @@ export const PACK_ACCESS_STYLES = `
   cursor: default;
 }
 [${PACK_ACCESS_ATTR}] .pa-cell-name {
+  min-width: 0;
   font-size: 13px;
-  font-family: var(--mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+}
+[${PACK_ACCESS_ATTR}] .pa-cell-name small {
+  display: block;
+  font: 10px/1.4 var(--mono, ui-monospace, monospace);
+  color: var(--fg-muted);
+}
+[${PACK_ACCESS_ATTR}] .pa-cell[${PACK_ACCESS_OUTSIDE_ATTR}] { cursor: default; }
+[${PACK_ACCESS_ATTR}] .pa-cell[${PACK_ACCESS_OUTSIDE_ATTR}] .pa-cell-name { color: var(--fg-muted); }
+[${PACK_ACCESS_ATTR}] .pa-outside-note {
+  margin: 4px 0 6px;
+  max-width: 62ch;
+  font-size: 13px;
+  color: var(--fg-muted);
 }
 [${PACK_ACCESS_ATTR}] .pa-source {
+  flex: none;
   margin-left: auto;
   font-size: 10px;
   color: var(--fg-muted);

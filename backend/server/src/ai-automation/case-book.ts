@@ -29,7 +29,7 @@ import {
   aiAutomationOf,
   aiAutomationSourceRaisedTo,
   aiAutomationTurnBookingOf,
-  bookingInstant,
+  bookingDays, bookingDayAllowed, bookingHourAllowed, bookingLocalDay, bookingInstant,
   bookingIsoInZone,
   isAiAutomationBookAction,
   type AiAutomationBookAction,
@@ -51,6 +51,8 @@ export interface CaseBookingCaseDeps {
   readonly caseById: (case_id: string) => AiAutomationCase | null;
   readonly details: (case_id: string) => Promise<{ readonly sender: string } | null>;
   readonly waitingAskFor: (case_id: string, settles: string) => unknown;
+  readonly availableAt?: (desk:string,at:number)=>boolean;
+  readonly currentBooking?: (dish_id: string) => AiAutomationBookingSetting | undefined;
   readonly hiring?: (case_id: string, request: { readonly slug: string; readonly record_id: string }) =>
     import('@recued/contracts').AiAutomationHiringSetting | undefined;
   readonly timeZone: () => string;
@@ -124,7 +126,25 @@ export const prepareCaseBooking = async (
   if (!/^[^\s@<>]+@[^\s@<>]+$/u.test(address)) return { refused: AI_AUTOMATION_BOOK_WORDS.no_sender };
   const name = details === null ? undefined : nameOf(details.sender);
   const sender = { address, ...(name !== undefined ? { name } : {}) };
+  // An outstanding turn or approval must not carry earlier permissions across a settings change.
+  if (held.life.playbook === 'booking' && deps.currentBooking) {
+    const current = deps.currentBooking(held.dish_id);
+    if (!current || current.app !== setting.app || current.event_type !== setting.event_type
+      || (action !== 'cancel' && current.afternoons_only && !setting.afternoons_only)
+      || (action !== 'cancel' && bookingDays(setting).some(day => !bookingDays(current).includes(day)))
+      || (action === 'book' && current.ask_first_booking && !setting.ask_first_booking)) {
+      return { refused: 'Booking settings changed. Check the request again.' };
+    }
+  }
   const zone = deps.timeZone();
+  if (start !== undefined && !bookingDayAllowed(setting, bookingLocalDay(start, zone))) {
+    return { refused: setting.allowed_days ? 'That day is outside the selected booking days.' : 'This automation only books appointments Monday through Friday.' };
+  }
+  if (start!==undefined && !bookingHourAllowed(setting,start,zone)) {
+    return {refused:'This automation only books starts from noon to before 5 pm in your time zone.'};
+  }
+  if (start !== undefined && deps.availableAt?.(held.dish_id,start) === false)
+    return {refused:'That time is unavailable. Check the current openings.'};
   const kept = held.life.booking;
   const call = aiAutomationBookingCall({
     setting, action, ...(start !== undefined ? { start } : {}), sender, zone, ...(kept !== undefined ? { kept } : {}),

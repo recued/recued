@@ -171,3 +171,55 @@ test('reviews linked bookings and shifts both linked schedules after a closure e
     }
   } finally { db.close(); }
 });
+
+test('moves a repeating schedule to other days on its own page, and a run meanwhile leaves the choice alone', async ({ page }) => {
+  const db = new Database(':memory:');
+  try {
+    // 1 May 2026 is a Friday, and 08:00 on the server's clock.
+    const store = await mountSchedules(page, db, '2026-05-01T00:00:00Z');
+    const id = 'morning-report', lastRun = Date.parse('2026-04-30T01:00:00Z');
+    store.set({ schedule_id: id, recipe_id: 'daily-brief', publisher_id: 'recued-core', cron_expression: '0 9 * * 1-5', time_zone: 'Asia/Hong_Kong',
+      enabled: true, created_at: lastRun, last_run_at: lastRun, next_run_at: Date.parse('2026-05-01T01:00:00Z'), last_status: 'success', last_error: null });
+    await page.evaluate(to => { window.location.hash = to; }, `#automation/schedules/${id}`);
+    const timing = page.getByRole('region', { name: 'Timing', exact: true });
+    const form = page.getByRole('region', { name: 'Edit timing', exact: true });
+    const edit = timing.getByRole('button', { name: 'Edit timing', exact: true });
+    const save = form.getByRole('button', { name: 'Save timing', exact: true });
+    const runs = form.getByRole('region', { name: 'Schedule preview', exact: true }).getByRole('listitem');
+
+    await edit.click();
+    await expect(form.getByLabel('Repeat', { exact: true })).toBeFocused();
+    await expect(form.getByLabel('Repeat', { exact: true })).toHaveValue('weekdays');
+    await expect(runs).toHaveText([/Fri, May 1.*9:00/, /Mon, May 4.*9:00/, /Tue, May 5.*9:00/]);
+    await expect(save).toBeDisabled();
+    await form.getByLabel('Repeat', { exact: true }).selectOption({ label: 'Selected weekdays' });
+    for (const day of ['Monday', 'Wednesday', 'Friday']) await form.getByRole('checkbox', { name: day, exact: true }).uncheck();
+    await form.getByLabel('Time (Asia/Hong_Kong)', { exact: true }).fill('14:30');
+    await expect(runs).toHaveText([/Tue, May 5.*2:30/, /Thu, May 7.*2:30/, /Tue, May 12.*2:30/]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+    await save.click();
+    await expect(form.getByRole('status')).toHaveText('Tuesday and Thursday at 2:30 PM. Next run: Tue, May 5, 2026, 2:30 PM GMT+8.');
+    await expect(form.getByRole('button', { name: 'Done', exact: true })).toBeFocused();
+    await expect(form.getByRole('heading', { name: 'Timing saved', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: 'Pause until…', exact: true })).toBeVisible();
+    await page.keyboard.press('Enter');
+    await expect(form).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    expect(store.get(id)).toMatchObject({ cron_expression: '30 14 * * 2,4', next_run_at: Date.parse('2026-05-05T06:30:00Z'), last_run_at: lastRun });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await edit.click();
+    await form.getByLabel('Repeat', { exact: true }).selectOption({ label: 'Every month' });
+    const day = form.getByLabel('Day of month', { exact: true });
+    await day.fill('15');
+    await expect(runs.first()).toHaveText(/Fri, May 15.*2:30/);
+    store.set({ ...store.get(id)!, last_run_at: Date.parse('2026-05-01T00:00:00Z'), last_status: 'success' });
+    await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: { kind: 'schedule', op: 'updated', cursor: 10_000 } }));
+    await expect(page.getByRole('region', { name: 'Recent activity', exact: true })).toContainText('Apr 30, 2026, 5:00');
+    await expect(day).toBeFocused();
+    await expect(day).toHaveValue('15');
+    await save.click();
+    await expect(form.getByRole('status')).toContainText('15th of month at 2:30 PM.');
+    expect(store.get(id)?.cron_expression).toBe('30 14 15 * *');
+  } finally { db.close(); }
+});

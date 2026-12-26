@@ -47,6 +47,7 @@ import type {
 import { registerEngagementLeaf } from '../engagement-leaf-registry.js';
 import { parseIsoMs, pickInlineBodyState } from '../salesforce/engagement-shared.js';
 import { resolveEngagementTzHint } from '../hubspot/engagement-shared.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
 import {
   buildDataverseDeltaDeps,
   isDataverseResync,
@@ -185,10 +186,14 @@ const baseRow = (
   return row;
 };
 
+const HTML_TAG = /<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/i;
+
 /** Attach an inline body (from `description`) — shared across the activity types
  *  that carry one. */
 const applyBody = (row: EngagementRow, raw: Record<string, unknown>): void => {
-  const body = readStr(raw, 'description') ?? '';
+  const description = readStr(raw, 'description') ?? '';
+  // Dynamics keeps notes with a layout, an email's above all, as HTML in the same field.
+  const body = HTML_TAG.test(description) ? emailShownText({ html: description }) : emailShownText({ text: description });
   const state = pickInlineBodyState(body);
   row.body_state = state.body_state;
   if ('body_inline' in state && state.body_inline !== undefined) row.body_inline = state.body_inline;

@@ -167,7 +167,7 @@ describe('work.create — an asset, to its type', () => {
     const res = await f.create(passport, inChat()) as Refused;
     expect(res).toMatchObject({ ok: false, reason: 'classification_blocked' });
     // D-346 follow-up (2026-11-08) — the owner reads the switch that adds things they own.
-    expect(res.detail).toContain('turn on "Add a thing you own" under Self (you) → Ops');
+    expect(res.detail).toContain('turn on "Add a thing you own" under Self (you) → Actions');
     expect(f.store.listAssets({})).toEqual([]);
   });
 

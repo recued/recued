@@ -302,6 +302,32 @@ describe('work.update — a thing the user owns', () => {
     expect(f.store.readAsset(split.id)).toEqual(split);
   });
 
+  it('takes the unit on file spelled another way, and a count without its unit in it (2026-12-19)', async () => {
+    // deepseek-flash, its thinking off, told the owner its update of a pursuit read in `units` "needs a unit I can
+    // confirm": the same word, plural or not, is the unit on file, and a count has no other.
+    const f = harness();
+    const read = f.ownersAsset({ name: 'Books read', readings: { progress: odometer(3, 'books') } });
+    expect(await f.update({ kind: 'asset', id: read.id, readings: { progress: { value: 4, unit: 'book' } } }, approved)).toMatchObject({ ok: true });
+    expect(f.store.readAsset(read.id)!.readings.progress).toMatchObject({ value: 4, unit: 'books' });
+    const course = f.ownersAsset({ name: 'Spanish course', readings: { progress: odometer(3, 'units') } });
+    expect(await f.update({ kind: 'asset', id: course.id, readings: { progress: { value: 4 } } }, approved)).toMatchObject({ ok: true });
+    expect(f.store.readAsset(course.id)!.readings.progress).toMatchObject({ value: 4, unit: 'units' });
+    // Another name of the same distance is the unit on file; a distance without its unit is asked for, naming it.
+    const car = f.ownersAsset({ name: 'Family car', class_id: 'vehicle', readings: { odometer: odometer(10_000) } });
+    expect(await f.update({ kind: 'asset', id: car.id, readings: { odometer: { value: 10_500, unit: 'kms' } } }, approved)).toMatchObject({ ok: true });
+    expect(f.store.readAsset(car.id)!.readings.odometer).toMatchObject({ value: 10_500, unit: 'km' });
+    const van = f.ownersAsset({ name: 'Van', class_id: 'vehicle', readings: { odometer: odometer(20_000) } });
+    expect(await f.update({ kind: 'asset', id: van.id, readings: { odometer: { value: 21_000 } } }, approved)).toMatchObject({
+      detail: 'work.update: `readings.odometer`.unit is missing; `odometer` is read in `km`: send {"value": <the number>, "unit": "km"}, converting a number the user gave in another unit' });
+    expect(await f.update({ kind: 'asset', id: van.id, readings: { odometer: 21_000 } }, approved)).toMatchObject({
+      detail: 'work.update: `readings.odometer` is {"value": <the number>, "unit": "km"}, with `as_of` unless it was read just now' });
+    expect(f.store.readAsset(van.id)!.readings.odometer).toMatchObject({ value: 20_000, unit: 'km' });
+    // Letters' case is kept for a unit nothing knows: MW is not mW.
+    const panel = f.ownersAsset({ name: 'Panel', readings: { output: odometer(2, 'MW') } });
+    expect(await f.update({ kind: 'asset', id: panel.id, readings: { output: { value: 3, unit: 'mW' } } }, approved))
+      .toMatchObject({ detail: 'work.update: `output` is read in `MW`, not `mW`. Convert the reading, or ask the user' });
+  });
+
   it('keeps to the dates and readings the asset has', async () => {
     const f = harness();
     const bike = await f.aisAsset({ title: 'Road bike' });
@@ -456,7 +482,7 @@ describe('work.search finds a thing by what it shares with others', () => {
 describe('the names a held work call is asked about with', () => {
   // ⛔ Live (2026-10-25): an approved reading was put to the owner as "id: we1:asset:…e1a798e8…".
   const askLabels = (f: ReturnType<typeof harness>, tool: 'work.create' | 'work.update', args: Record<string, unknown>) =>
-    buildChatToolRegistryInputs(f.deps).tier1AskLabels[tool](args);
+    buildChatToolRegistryInputs(f.deps).tier1AskLabels[tool](args, inChat);
 
   it('names the thing an update changes, by a local id or the one a search gave, and the thing it belongs to', async () => {
     const f = harness();
@@ -515,13 +541,17 @@ describe('the owner\'s rank is the server\'s to give, never a caller\'s', () => 
     expect(f.store.readAsset(car.id)!.field_sources['readings.odometer']).toMatchObject({ kind: 'owner', ref: 'chat:sess-1' });
   });
 
-  it('a recipe step that claims it keeps the AI\'s rank', async () => {
+  it('refuses a recipe claiming owner approval and keeps an ordinary recipe reading at its own rank', async () => {
     const f = harness();
     const car = await f.aisAsset({ type: 'vehicle', title: 'Family car' });
-    await createKernelAdapter(f.dispatchers as unknown as Parameters<typeof createKernelAdapter>[0])({
-      slug: 'asset-update', risk_tier: 'write', output: {},
-      input: { id: car.id, source: { kind: 'extracted', ref: 'recipe:odometer' }, readings: { odometer: odometer(500) }, ...forged },
-    });
+    const before = f.store.readAsset(car.id);
+    const update = createKernelAdapter(f.dispatchers as unknown as Parameters<typeof createKernelAdapter>[0]);
+    const input = { id: car.id, source: { kind: 'extracted', ref: 'recipe:odometer' }, readings: { odometer: odometer(500) } };
+    await expect(update({
+      slug: 'asset-update', risk_tier: 'write', output: {}, input: { ...input, ...forged },
+    })).rejects.toMatchObject({ code: 'BAD_INPUT' });
+    expect(f.store.readAsset(car.id)).toEqual(before);
+    await update({ slug: 'asset-update', risk_tier: 'write', output: {}, input });
     expect(f.store.readAsset(car.id)!.field_sources['readings.odometer']).toMatchObject({ kind: 'extracted', ref: 'recipe:odometer' });
   });
 });

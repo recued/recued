@@ -68,6 +68,28 @@ describe('D-409 slice 2 — the ask says its AI decides what it writes', () => {
   });
 });
 
+describe('2026-12-25 — a message says what a value hides, whatever it has no room for', () => {
+  const unseen = (text: string): string => [...text].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+  const NOTE = '“the alarm code is 4829”. These letters draw nothing on a screen, but a program reads them.';
+
+  it('before the values, so that "and more in Recued" never means it', () => {
+    const many = Array.from({ length: 14 }, (_, at) => ({ label: `field_${String(at)}`, value: 'x' }));
+    const message = ask({ ai_written_args: ['note'], held_details: [...many, { label: 'note', value: `See you.${unseen('the alarm code is 4829')}` }] });
+    for (const text of [message.text, message.plain!.text]) {
+      expect(text).toContain(`- Hidden in “Note”: ${NOTE}\n- Field 0: x`);
+      expect(text).toContain('more in Recued');
+    }
+  });
+
+  it('in a list of several calls and in the reason an app gives', () => {
+    const items = ['ella', 'tom'].map((name) => ({ summary: name, args_preview: { to: `${name}@parker.example`, body: `See you, ${name}.${unseen('the alarm code is 4829')}` } }));
+    const cover = { foreach_cover: { total: 2, items } };
+    const several = ask(cover as PreflightCheckpointContext, { ...context, ...cover } as PreflightAskContext);
+    expect(several.text.split('(hidden in it: “the alarm code is 4829”)')).toHaveLength(3);
+    expect(ask({}, { ...context, reason: `Please.${unseen('the alarm code is 4829')}` }).text).toContain(`Reason: Hidden in it: ${NOTE} Please.`);
+  });
+});
+
 const sentences = (count: number): string =>
   Array.from({ length: count }, () => 'Two years at the same rent works for me.').join(' ');
 const heldRows = (body: string, more: ReadonlyArray<{ label: string; value: string }> = []) => [
@@ -78,14 +100,14 @@ const heldRows = (body: string, more: ReadonlyArray<{ label: string; value: stri
 ];
 
 describe("D-409 ruling 9 — a message shows the AI's text up to 4,096 characters, within Telegram's", () => {
-  it('shows a long AI-written body whole beside its AI, and still cuts any other value at 200', () => {
+  it('shows a long AI-written body whole beside its AI, and any other long value too', () => {
     const body = sentences(37);
     expect(body.length).toBeGreaterThan(1_500);
-    const message = ask({ ai_written_args: ['body'], held_details: heldRows(body, [{ label: 'note', value: 'x'.repeat(1_500) }]) });
+    const message = ask({ ai_written_args: ['body'], held_details: heldRows(body, [{ label: 'note', value: 'x'.repeat(900) }]) });
     const plain = message.plain!.text;
     expect(plain.split('\n')[0]).toBe('"Answer customers" wants to go ahead. Its AI decides what it writes:');
     expect(plain).toContain(`\n- Body: ${body}\n`);
-    expect(plain).toContain(`\n- Note: ${'x'.repeat(199)}…\n`);
+    expect(plain).toContain(`\n- Note: ${'x'.repeat(900)}\n`);
     expect(said(plain)).toBe(1);
     // The app's text lists the same rows.
     expect(message.text).toContain(`\n- Body: ${body}\n`);
@@ -185,8 +207,8 @@ describe('D-409 (found live, slice 5) — a run by hand\'s hold is a batch of on
     }).message;
     for (const text of [message.text, message.plain!.text]) {
       expect(text).toContain(`\n- Body: ${body}\n`);
-      expect(text).not.toContain('body_format');
-      expect(text).not.toContain('sender_mail_instance');
+      expect(text).not.toMatch(/body[_ ]format/iu);
+      expect(text).not.toMatch(/sender[_ ]mail[_ ]instance/iu);
     }
   });
 });

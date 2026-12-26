@@ -66,3 +66,15 @@ it('reapplies all-day dates as a complete inclusive span', () => {
   const comparison = compareCalendarEdits(entry, current); comparison.choices.when = 'mine';
   expect(calendarEventPatch(current.event, mergeCalendarEdits(comparison)!).patch).toEqual({ start_at: Date.parse('2026-10-28T00:00Z'), end_at: Date.parse('2026-11-01T00:00Z') });
 });
+
+it('2026-12-24: compares the event’s alert in words, and saves the one chosen', () => {
+  const before: CalendarEventSnapshot = { ...snapshot(), alert: { usual: 15, sent_by: 'recued' } }, entry = kept(before); entry.values.draft.alert = '30';
+  const saved = (alerts?: number[]): CalendarEventSnapshot => ({ ...before, resource_version: 'v2', event: { ...before.event, location: 'Room 3', ...(alerts ? { alerts } : {}) } });
+  const untouched = compareCalendarEdits(entry, saved());
+  expect(unresolvedCalendarConflicts(untouched)).toEqual([]);
+  expect(calendarEventPatch(saved().event, mergeCalendarEdits(untouched)!).patch).toEqual({ alert_minutes: 30 });
+  const both = compareCalendarEdits(entry, saved([]));
+  expect(both.rows.find(row => row.key === 'alert')).toMatchObject({ label: 'Alert', saved: 'None', mine: '30 minutes before', conflict: true });
+  both.choices.alert = 'mine'; expect(calendarEventPatch(saved([]).event, mergeCalendarEdits(both)!).patch).toEqual({ alert_minutes: 30 });
+  both.choices.alert = 'saved'; expect(calendarEventPatch(saved([]).event, mergeCalendarEdits(both)!).patch).toEqual({});
+});

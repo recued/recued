@@ -116,9 +116,9 @@ export const isSystemRoleRejection = (e: unknown): boolean =>
  *  — rotating a key does not change a chat template, and keying on a secret
  *  would put it in a process-lifetime map. */
 export const endpointFingerprint = (
-  slot: Pick<LLMSlot, 'provider' | 'base_url' | 'model'>,
+  slot: Pick<LLMSlot, 'provider' | 'base_url' | 'model' | 'ai_connection_id'>,
 ): string =>
-  `${slot.provider} ${slot.base_url ?? ''} ${slot.model}`;
+  (slot.ai_connection_id ? 'account:' + slot.ai_connection_id + ' ' : '') + `${slot.provider} ${slot.base_url ?? ''} ${slot.model}`;
 
 const unsupported = new Set<string>();
 
@@ -141,6 +141,10 @@ export const resetEndpointCapabilities = (): void => {
   jsonUnsupported.clear();
   thinkingUnsupported.clear();
   thinkingStepRefusals.clear();
+  roomNeeded.clear();
+  roomRefused.clear();
+  windowRoomNeeded.clear();
+  windowRoomRefused.clear();
   schemaUnsupported.clear();
   contextBounds.clear();
   tokenRatios.clear();
@@ -209,6 +213,10 @@ export const forgetEndpoint = (slot: LLMSlot): void => {
   thinkingUnsupported.delete(key);
   thinkingStepRefusals.delete(`${key} on`);
   thinkingStepRefusals.delete(`${key} off`);
+  roomNeeded.delete(key);
+  roomRefused.delete(key);
+  windowRoomNeeded.delete(key);
+  windowRoomRefused.delete(key);
   schemaUnsupported.delete(key);
   // ⛔ The learned window is forgotten too. The module header's governing
   // constraint is CLEARABILITY, and a bound is the one learned fact here that
@@ -223,8 +231,9 @@ export const forgetEndpoint = (slot: LLMSlot): void => {
   // fully-forgotten fingerprint drops out of that snapshot — but only if
   // something triggers the write. Without this, Test connection would appear
   // to overturn a stale verdict, and hydration would hand it straight back on
-  // the next restart.
-  announce(key);
+  // the next restart. The room an endpoint needed and the window a refusal stated ride it as `false`: storage writes
+  // them only from an announcement that carries them (2026-12-20).
+  announce(key, { output_room: false, context_window: false });
 };
 
 /** One endpoint's learned capabilities, as persisted. Absent flags mean
@@ -245,6 +254,20 @@ export interface EndpointCapabilityNote {
    *  over a proof the owner earned — a camera check that stops working because
    *  some other call hit a 400. */
   image_input_seen?: boolean;
+  /** 2026-12-20 — the room beyond the plain cap this endpoint was seen to need (§ Room to think): `room` once a reply
+   *  thought inside the plain cap or stopped at it, `window` once a call sent with room stopped there too. `false`
+   *  forgets it (Test connection).
+   *
+   *  ⚠ Like `image_input_seen`, ABSENT MEANS "THIS NOTE SAYS NOTHING ABOUT ROOM": only an announcement about room
+   *  carries it, so a system-role or JSON learning after a boot that hydrated nothing cannot erase what was stored.
+   *  Losing it costs one call cut and asked again, so the stakes are lower than a picture proof's; the rule is the
+   *  same because the write is. */
+  output_room?: 'room' | 'window' | false;
+  /** 2026-12-20 — the context window a refusal STATED for this endpoint, in its own tokens (`statedContextLimit`).
+   *  A ceiling inferred from our own estimate of a refused prompt is not kept: it is in the estimator's units, and
+   *  read after a restart, before the endpoint's token ratio is learned again, it would be taken as about twice the
+   *  real window. Absent says nothing; `false` forgets it. */
+  context_window?: number | false;
 }
 
 type LearnListener = (note: EndpointCapabilityNote) => void;
@@ -270,7 +293,7 @@ const noteFor = (fingerprint: string): EndpointCapabilityNote => ({
 
 const announce = (
   fingerprint: string,
-  verdict?: Pick<EndpointCapabilityNote, 'image_input_seen'>,
+  verdict?: Pick<EndpointCapabilityNote, 'image_input_seen' | 'output_room' | 'context_window'>,
 ): void => {
   if (!onLearned) return;
   try {
@@ -289,16 +312,38 @@ export const hydrateEndpointCapabilities = (
     if (note.system_role_unsupported === true) unsupported.add(note.fingerprint);
     if (note.json_mode_unsupported === true) jsonUnsupported.add(note.fingerprint);
     if (note.image_input_seen === true) imageSeen.add(note.fingerprint);
+    // 2026-12-20 — the room an endpoint needed, and a window a refusal stated (§ Room to think).
+    if (note.output_room === 'room' || note.output_room === 'window') roomNeeded.add(note.fingerprint);
+    if (note.output_room === 'window') windowRoomNeeded.add(note.fingerprint);
+    if (typeof note.context_window === 'number' && Number.isSafeInteger(note.context_window) && note.context_window > 0) {
+      const prev = contextBounds.get(note.fingerprint);
+      if (prev?.refused === undefined || note.context_window < prev.refused) {
+        contextBounds.set(note.fingerprint, { ...prev, refused: note.context_window, refusedFromEstimate: false });
+      }
+    }
   }
+};
+
+/** A window a refusal stated for this endpoint (`EndpointCapabilityNote.context_window`), or none. */
+const statedWindowOf = (key: string): number | undefined => {
+  const bounds = contextBounds.get(key);
+  return bounds?.refused !== undefined && bounds.refusedFromEstimate !== true ? bounds.refused : undefined;
 };
 
 /** Everything currently known, for a caller that wants to prune or inspect. */
 export const snapshotEndpointCapabilities = (): EndpointCapabilityNote[] => {
-  const keys = new Set([...unsupported, ...jsonUnsupported, ...imageSeen]);
-  return [...keys].map((key) => ({
-    ...noteFor(key),
-    ...(imageSeen.has(key) ? { image_input_seen: true } : {}),
-  }));
+  const stated = [...contextBounds.keys()].filter((key) => statedWindowOf(key) !== undefined);
+  const keys = new Set([...unsupported, ...jsonUnsupported, ...imageSeen, ...roomNeeded, ...stated]);
+  return [...keys].map((key) => {
+    const room = outputRoomOf(key);
+    const window = statedWindowOf(key);
+    return {
+      ...noteFor(key),
+      ...(imageSeen.has(key) ? { image_input_seen: true } : {}),
+      ...(room !== undefined ? { output_room: room } : {}),
+      ...(window !== undefined ? { context_window: window } : {}),
+    };
+  });
 };
 
 // ── Native JSON mode ────────────────────────────────────────────────
@@ -376,10 +421,13 @@ export const jsonModeUnsupported = (slot: LLMSlot): boolean =>
 const thinkingUnsupported = new Set<string>();
 
 /** Did the provider REFUSE the thinking switch, as opposed to failing for another reason? Narrow as
- *  {@link isJsonModeRejection} is: a request-boundary refusal naming the switch's field. */
+ *  {@link isJsonModeRejection} is: a request-boundary refusal naming the switch's field. 2026-12-25 — never a reply
+ *  that stopped at its limit: Recued's own words for one, "the model spent its whole output limit reasoning", name the
+ *  field too, so a call sent with the owner's On was asked again without it, and the setting dropped until a restart. */
 export const isThinkingSwitchRejection = (e: unknown): boolean =>
   e instanceof LLMError
   && !e.retryable
+  && e.details?.finish_reason !== 'length'
   && e.code !== 'AI_TOKEN_BUDGET_EXCEEDED'
   && THINKING_SWITCH_FIELDS.test(e.message);
 
@@ -423,6 +471,99 @@ export const noteThinkingStepRefused = (slot: LLMSlot, thinking: boolean): boole
  *  support 'none' with this model"). Another value can only cure the second. */
 export const isUnsupportedParameterRejection = (e: unknown): boolean =>
   e instanceof LLMError && /unsupported parameter/i.test(e.message);
+
+// ── Room to think (2026-12-19) ──────────────────────────────────────
+//
+// DeepSeek and OpenAI count a model's thinking inside its `max_tokens`; DashScope does not. Recued's cap
+// (`computeMaxTokens`: 4,000 fast, 8,000 otherwise) was sized for an answer, so a model thinking there could spend all
+// of it before it wrote one: deepseek-flash, which thinks by default, left 2 mornings in 12 without suggestions on a
+// story drive, and with a 32,000 cap its morning call took 1,817 to 6,085 tokens, 1,255 to 4,182 of them thinking.
+// The owner (2026-12-19): "supposingly DeepSeek flash is stronger than qwen 3.7 plus and if it is not working
+// properly, meaning we have an implementation gap". An endpoint SEEN thinking — a reply that counted reasoning tokens,
+// or one that stopped at its cap with no answer — gets `THINKING_OUTPUT_ALLOWANCE` from its next call
+// (`outputAllowance`), and the call itself, cut short there by its thinking, is asked once more with it
+// (`completeWithFallbacks`, 2026-12-19: before, the first morning after a start lost its suggestions to that cut).
+// Nothing is sent the owner did not choose (D-344): the cap is Recued's own number. An endpoint that refuses the larger cap gets the plain one again, once and for good
+// (`completeWithFallbacks`); the refusal comes before any answer, so it bills nothing. Refusals are process-lifetime,
+// as the switch's are; what an endpoint was seen to NEED is kept across restarts (below). All of it is forgotten by
+// Test connection.
+//
+// 2026-12-20 (the owner: "since there's a window now, we can give it its best or appropriate when known?", then
+// "build") — three changes, each a step up only on evidence, so an endpoint that never needed more is sent exactly
+// what it was before:
+//   · ANY reply stopped at the plain cap gets room, not only one that counted thinking: a provider that reports no
+//     thinking count (or a model that writes its thinking into the answer) had its answer cut, unretried, forever.
+//   · THE WINDOW'S ROOM. An endpoint whose 16,000 was not enough either (a call sent with room stopped at its cap
+//     there) is sent what the prompt leaves in its KNOWN window (`knownContextWindow`: typed, or stated by a refusal),
+//     up to `WINDOW_ROOM_CEILING` and never above the model's own maximum. Not the window's room for every call:
+//     OpenAI and Anthropic count the cap a call asks for against per-minute limits when it starts, so a large cap
+//     sent to a model with short answers could fail calls that fit today. A window-sized cap refused, or rate
+//     limited, steps back to 16,000 and is not offered again.
+//   · KEPT ACROSS RESTARTS: the room an endpoint needed (`output_room`) and a window a refusal stated
+//     (`context_window`), stored on the source as the other detected facts are (`EndpointCapabilityNote`). Before,
+//     every restart re-learned room by losing (then re-asking) the first call that thought at length.
+const roomNeeded = new Set<string>();
+const roomRefused = new Set<string>();
+const windowRoomNeeded = new Set<string>();
+const windowRoomRefused = new Set<string>();
+
+/** The room this endpoint was seen to need, as stored: `window` once 16,000 was not enough, `room` once the plain cap
+ *  was not, none before. */
+const outputRoomOf = (key: string): 'room' | 'window' | undefined =>
+  windowRoomNeeded.has(key) ? 'window' : roomNeeded.has(key) ? 'room' : undefined;
+
+/** This endpoint's model thought inside a call, or a reply stopped at the plain cap: room from its next one. */
+export const noteRoomNeeded = (slot: LLMSlot): void => {
+  const key = endpointFingerprint(slot);
+  if (roomNeeded.has(key)) return;
+  roomNeeded.add(key);
+  announce(key, { output_room: outputRoomOf(key) });
+};
+
+/** This endpoint refused the larger cap: the plain one from now on. */
+export const noteRoomRefused = (slot: LLMSlot): void => {
+  roomRefused.add(endpointFingerprint(slot));
+};
+
+/** Whether this endpoint's calls get room to think. */
+export const roomFor = (slot: LLMSlot): boolean => {
+  const key = endpointFingerprint(slot);
+  return roomNeeded.has(key) && !roomRefused.has(key);
+};
+
+/** 2026-12-20 — a call this endpoint was sent with room stopped at its cap there too: the window's room from its next
+ *  one, whenever its window is known. */
+export const noteWindowRoomNeeded = (slot: LLMSlot): void => {
+  const key = endpointFingerprint(slot);
+  if (windowRoomNeeded.has(key)) return;
+  roomNeeded.add(key);
+  windowRoomNeeded.add(key);
+  announce(key, { output_room: 'window' });
+};
+
+/** 2026-12-20 — this endpoint refused a cap sized by its window, or rate limited it: room as before from now on. */
+export const noteWindowRoomRefused = (slot: LLMSlot): void => {
+  windowRoomRefused.add(endpointFingerprint(slot));
+};
+
+/** 2026-12-20 — whether this endpoint's calls are sized by what the prompt leaves in its window (`windowRoom`). */
+export const windowRoomFor = (slot: LLMSlot): boolean => {
+  const key = endpointFingerprint(slot);
+  return roomFor(slot) && windowRoomNeeded.has(key) && !windowRoomRefused.has(key);
+};
+
+/** A refusal of the cap itself: a model's own maximum ("max_tokens is too large", "Range of max_tokens should be [1,
+ *  8192]", "max_completion_tokens …") or a window it overflows (`AI_TOKEN_BUDGET_EXCEEDED`, "maximum context length …
+ *  you requested … in the completion"). Only read for a call that carried room, which nothing else could have caused. */
+export const isOutputCapRejection = (e: unknown): boolean =>
+  e instanceof LLMError && !e.retryable
+  && (e.code === 'AI_TOKEN_BUDGET_EXCEEDED' || /max_(?:completion_)?tokens|max(?:imum)?[ _]output[ _]tokens/i.test(e.message));
+
+/** 2026-12-20 — a rate limit (429). Read only for a call sent with the window's room: a provider that counts the cap a
+ *  call asks for against its per-minute limit refuses one too large for it this way ("Request too large … tokens per
+ *  min"), and no other answer says so. */
+export const isRateLimitRejection = (e: unknown): boolean =>
+  e instanceof LLMError && e.details?.status === 429;
 
 // ── A model the provider does not have ──────────────────────────────
 //
@@ -497,13 +638,22 @@ export const isModelMissingRejection = (e: unknown): boolean => {
 // behaves byte-identically to today.
 
 interface ContextBounds {
-  /** Largest input observed to SUCCEED. A budget may never fall below it. */
+  /** Largest input observed to SUCCEED: a refusal under it is not a ceiling (see {@link noteContextRefused}). */
   accepted?: number;
+  /** 2026-12-21 — the accepted inputs the provider counted, as a staircase ({@link withCountedInput}), so a budget can
+   *  take the largest that fit a room ({@link provenAcceptedInputWithin}). */
+  countedInputs?: readonly CountedInput[];
+  /** 2026-12-21 — the largest accepted input the provider did not count. */
+  uncountedInput?: number;
   /** Total context ceiling, learned from a refusal. */
   refused?: number;
   /** The ceiling came from our own estimate of the refused prompt, not from a limit the provider stated, so it is in
    *  the estimator's units rather than the provider's tokens (see {@link knownContextWindow}). */
   refusedFromEstimate?: boolean;
+  /** 2026-12-21 — the smallest input refused for its size, at our estimate, whatever the refusal taught about the
+   *  window. The room a counted input leaves is credited only while nothing that size or smaller has been refused
+   *  ({@link provenRoomWithin}). */
+  overfilled?: number;
 }
 
 const contextBounds = new Map<string, ContextBounds>();
@@ -568,13 +718,44 @@ export const minEstimateTokenRatio = (slots: readonly LLMSlot[]): number | undef
 export const isContextOverflowRejection = (e: unknown): boolean =>
   e instanceof LLMError && !e.retryable && e.code === 'AI_TOKEN_BUDGET_EXCEEDED';
 
-/** Raise the proven floor from a successful call. */
-export const noteContextAccepted = (slot: LLMSlot, inputTokens: number): void => {
+/** An accepted input: our estimate of it, and the provider's count of it. */
+interface CountedInput { readonly estimate: number; readonly provider: number }
+
+/** How many counted inputs an endpoint keeps. */
+const COUNTED_INPUTS_KEPT = 64;
+
+/** Add an accepted input to the staircase: sorted by the provider's count, each estimate larger than every one before
+ *  it, so the last entry at or under a count is the largest input that fit it. An input another beats (a larger
+ *  estimate for no more of the provider's tokens) adds nothing.
+ *
+ *  ⛔ PAST THE CAP, DROP THE STEP THAT ADDS LEAST, NOT THE SMALLEST INPUT. While the provider's count tracks our
+ *  estimate, no input beats another and every call stays; keeping only the largest would drop the small ones that
+ *  fit, and a long session whose largest packets overfilled the room would lose its floor. A dropped step leaves the
+ *  rooms it answered the step before it: a lower floor, never a higher one. */
+const withCountedInput = (kept: readonly CountedInput[], entry: CountedInput): readonly CountedInput[] => {
+  if (kept.some((other) => other.provider <= entry.provider && other.estimate >= entry.estimate)) return kept;
+  const next = [...kept.filter((other) => !(other.provider >= entry.provider && other.estimate <= entry.estimate)), entry]
+    .sort((a, b) => a.provider - b.provider);
+  if (next.length <= COUNTED_INPUTS_KEPT) return next;
+  const step = (i: number): number => next[i]!.estimate - (i > 0 ? next[i - 1]!.estimate : 0);
+  let drop = 0;
+  for (let i = 1; i < next.length; i += 1) if (step(i) < step(drop)) drop = i;
+  return next.filter((_, i) => i !== drop);
+};
+
+/** Raise the proven floor from a successful call: our estimate of its input, and the provider's count of it when the
+ *  provider gave one (`usage.input_tokens`). */
+export const noteContextAccepted = (slot: LLMSlot, inputTokens: number, providerInputTokens?: number): void => {
   if (!Number.isSafeInteger(inputTokens) || inputTokens <= 0) return;
   const key = endpointFingerprint(slot);
   const prev = contextBounds.get(key);
-  if (prev !== undefined && (prev.accepted ?? 0) >= inputTokens) return;
-  contextBounds.set(key, { ...prev, accepted: inputTokens });
+  const next: ContextBounds = { ...prev, accepted: Math.max(prev?.accepted ?? 0, inputTokens) };
+  if (providerInputTokens !== undefined && Number.isFinite(providerInputTokens) && providerInputTokens > 0) {
+    next.countedInputs = withCountedInput(prev?.countedInputs ?? [], { estimate: inputTokens, provider: providerInputTokens });
+  } else if ((prev?.uncountedInput ?? 0) < inputTokens) {
+    next.uncountedInput = inputTokens;
+  }
+  contextBounds.set(key, next);
 };
 
 /** Learn the ceiling from a refusal.
@@ -650,10 +831,21 @@ export const noteContextRefused = (
   attemptedInputTokens: number | undefined,
   error?: unknown,
 ): void => {
-  const candidate = statedContextLimit(error)
+  const key = endpointFingerprint(slot);
+  // 2026-12-21 (the owner: "Ratio fix, then A/B") — the input refused is too much for this endpoint, whether or not the
+  //   guard below learns a window from it: a limit the provider states in its tokens can sit under a floor kept at our
+  //   estimate (about 2.1 estimated tokens a provider token on qwen3.7-plus) and be discarded. Kept so the room a counted
+  //   input leaves is withdrawn once something that size was refused (`provenRoomWithin`).
+  if (attemptedInputTokens !== undefined && Number.isSafeInteger(attemptedInputTokens) && attemptedInputTokens > 0) {
+    const before = contextBounds.get(key);
+    if (before?.overfilled === undefined || attemptedInputTokens < before.overfilled) {
+      contextBounds.set(key, { ...before, overfilled: attemptedInputTokens });
+    }
+  }
+  const stated = statedContextLimit(error);
+  const candidate = stated
     ?? (Number.isSafeInteger(attemptedInputTokens ?? NaN) ? attemptedInputTokens : undefined);
   if (candidate === undefined || candidate <= 0) return;
-  const key = endpointFingerprint(slot);
   const prev = contextBounds.get(key);
   const floor = prev?.accepted;
   // ⚠ BOTH SIDES ARE TOKENS. That is load-bearing and was not always true:
@@ -667,7 +859,9 @@ export const noteContextRefused = (
   // A second, smaller refusal is better evidence than the first — keep the
   // lowest ceiling seen, since everything above it is known to fail too.
   if (prev?.refused !== undefined && prev.refused <= candidate) return;
-  contextBounds.set(key, { ...prev, refused: candidate, refusedFromEstimate: statedContextLimit(error) === undefined });
+  contextBounds.set(key, { ...prev, refused: candidate, refusedFromEstimate: stated === undefined });
+  // 2026-12-20 — a window the provider stated is kept across restarts (`EndpointCapabilityNote.context_window`).
+  if (stated !== undefined) announce(key, { context_window: candidate });
 };
 
 /** The learned context window for this endpoint, or `undefined`.
@@ -679,10 +873,26 @@ export const noteContextRefused = (
 export const learnedContextWindow = (slot: LLMSlot): number | undefined =>
   contextBounds.get(endpointFingerprint(slot))?.refused;
 
-/** The largest input this endpoint is KNOWN to accept — the floor a computed
- *  budget must never fall below. */
+/** The largest input this endpoint is KNOWN to accept: a refusal under it is not a ceiling. */
 export const provenAcceptedInput = (slot: LLMSlot): number | undefined =>
   contextBounds.get(endpointFingerprint(slot))?.accepted;
+
+/** 2026-12-21 (the owner: "do step 1") — the largest input this endpoint accepted that left a room free: one the
+ *  provider counted at `providerTokens` or fewer, or one it did not count (taken at our estimate, as before).
+ *
+ *  ⛔ ACCEPTED IS NOT FITTED. An input the provider takes can still fill the room kept for the reply, and a budget
+ *  floored on it fills that room on every later call. On the bench's 64,000 window, packets the provider took past
+ *  the window (its real one is larger) floored 43 of 302 budgets at 136,734–158,575 estimated tokens. */
+export const provenAcceptedInputWithin = (slot: LLMSlot, providerTokens: number): number | undefined => {
+  const bounds = contextBounds.get(endpointFingerprint(slot));
+  let counted: number | undefined;
+  for (const entry of bounds?.countedInputs ?? []) {
+    if (entry.provider > providerTokens) break;
+    counted = entry.estimate;
+  }
+  const uncounted = bounds?.uncountedInput;
+  return counted === undefined ? uncounted : uncounted === undefined ? counted : Math.max(counted, uncounted);
+};
 
 /** The window to budget against when ANY of `slots` might serve the turn.
  *
@@ -744,9 +954,67 @@ export const minKnownContextWindow = (
   return min;
 };
 
-/** The floor a computed budget must never fall below, over the same candidate
- *  set. The MAXIMUM proven-accepted input: trimming below a size some candidate
+/** The floor a computed budget must never fall below, over the same candidate set: the MAXIMUM input some candidate
+ *  accepted and left `providerTokens` free for ({@link provenAcceptedInputWithin}). Trimming below a size some candidate
  *  has already swallowed would discard context that demonstrably fits. */
+export const maxProvenAcceptedInputWithin = (
+  slots: readonly LLMSlot[],
+  providerTokens: number,
+): number | undefined => {
+  let max: number | undefined;
+  for (const slot of slots) {
+    const proven = provenAcceptedInputWithin(slot, providerTokens);
+    if (proven === undefined) continue;
+    if (max === undefined || proven > max) max = proven;
+  }
+  return max;
+};
+
+/** 2026-12-21 (the owner: "Ratio fix, then A/B") — the room a main packet may fill: the largest input the provider
+ *  counted within `providerTokens`, plus the room that input left, one estimated token a provider token; or, as before,
+ *  the largest input it did not count. Never less than {@link provenAcceptedInputWithin}.
+ *
+ *  ⛔⛔ THE ROOM'S REST IS COUNTED AT ONE, NOT AT A RATIO ANY CALL HAS SHOWN. Taken in one minimum, the fold calls'
+ *  ratio (1.64–1.68 on browser task P at 64,000) set a main call's room, and its budget fell to the floor: the largest
+ *  packet sent so far. A main call then left a median 7,776 of the room's provider tokens unused, and the page just
+ *  read went out as a 2,048-character preview in 292 of 376 main calls with a counted input under them (the 12-20 and
+ *  12-21 studies; this room would have held it whole in 276). The main calls' own ratio (about 2.1–2.2) is no fix: a packet grows by results,
+ *  which count lower, so that room overshot in 270 of 303 calls replayed. The content added from one main call to the
+ *  next counted 1.14 estimated tokens a provider token at the lowest on steps of 1,000 or more, and 1.47 on steps of
+ *  4,000 or more; one is the unit every budget used before a ratio was known.
+ *
+ *  ⛔ A REFUSAL AT OR UNDER THE CREDITED ROOM WITHDRAWS IT, back to the input the provider counted: a mix the content
+ *  counts denser than that can still overshoot a window the endpoint enforces, and the refused call is then tried once
+ *  more under the smaller budget (`chat-turn-executor.ts`). One above it says nothing about the room and keeps it. */
+export const provenRoomWithin = (slot: LLMSlot, providerTokens: number): number | undefined => {
+  const bounds = contextBounds.get(endpointFingerprint(slot));
+  let anchor: CountedInput | undefined;
+  for (const entry of bounds?.countedInputs ?? []) {
+    if (entry.provider > providerTokens) break;
+    anchor = entry;
+  }
+  const credited = anchor === undefined ? undefined : anchor.estimate + (providerTokens - anchor.provider);
+  const room = anchor === undefined || credited === undefined ? undefined
+    : bounds?.overfilled !== undefined && bounds.overfilled <= credited ? anchor.estimate : credited;
+  const uncounted = bounds?.uncountedInput;
+  return room === undefined ? uncounted : uncounted === undefined ? room : Math.max(room, uncounted);
+};
+
+/** {@link provenRoomWithin} over the same candidate set as {@link maxProvenAcceptedInputWithin}: the MAXIMUM. */
+export const maxProvenRoomWithin = (
+  slots: readonly LLMSlot[],
+  providerTokens: number,
+): number | undefined => {
+  let max: number | undefined;
+  for (const slot of slots) {
+    const room = provenRoomWithin(slot, providerTokens);
+    if (room === undefined) continue;
+    if (max === undefined || room > max) max = room;
+  }
+  return max;
+};
+
+/** The largest input any of `slots` accepted, fitted or not ({@link provenAcceptedInput}). */
 export const maxProvenAcceptedInput = (
   slots: readonly LLMSlot[],
 ): number | undefined => {

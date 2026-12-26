@@ -129,12 +129,16 @@ import {
   type OAuthProviderConfigSource,
 } from './oauth.js';
 import { oauthAuthorizationHeaders } from './oauth.js';
+import { beforeTheSend, unansweredSend } from './unanswered-send.js';
 import {
   startDrainingInterval,
   type ProviderPollScheduler,
   type ProviderPollStop,
 } from '../draining-interval.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
+import { withoutWithheld } from './withheld-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Gmail-specific config + constants
@@ -313,14 +317,6 @@ const addressToStringList = (v: AddressObject | AddressObject[] | undefined): st
 
 const firstAddress = (v: AddressObject | AddressObject[] | undefined): string =>
   addressToStringList(v)[0] ?? '';
-
-const bodyTextFor = (parsed: ParsedMail): string => {
-  if (parsed.text && parsed.text.length > 0) return parsed.text;
-  // A tag ends before the next `<`: `[^>]` retried from every `<` of a broken
-  // email to its end: 500 KB of them took nine seconds.
-  if (parsed.html) return String(parsed.html).replace(/<[^<>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  return '';
-};
 
 const hasAttachments = (parsed: ParsedMail): boolean =>
   Array.isArray(parsed.attachments)
@@ -539,7 +535,7 @@ export const canonicalizeGmail = async (
     throw new Error(`gmail message ${msg.id} missing raw body`);
   }
   const rfc822 = base64UrlDecode(msg.raw);
-  const parsed = await simpleParser(rfc822);
+  const parsed = await simpleParser(rfc822, { skipHtmlToText: true });
   const isReport = isDeliveryReportHeader(parsed.headerLines.map(header => [header.key, header.line.slice(header.line.indexOf(':') + 1)] as const));
   const deliveryReport = isReport ? await parseDeliveryReport(rfc822) : undefined;
   const labels = msg.labelIds ?? [];
@@ -584,7 +580,7 @@ export const canonicalizeGmail = async (
     has_attachments: hasAttachments(parsed) || attachments.length > 0,
     received_at: receivedAt,
     ...(Number.isFinite(internalDate) && internalDate > 0 ? { provider_received_at: internalDate } : {}),
-    body_text: bodyTextFor(parsed),
+    body_text: emailShownText(parsed),
     body_html: typeof parsed.html === 'string' ? parsed.html : undefined,
     labels,
     ...(attachments.length > 0 ? { attachments } : {}),
@@ -856,15 +852,19 @@ export const createGmailProvider = (
   let lifecycle = new AbortController();
   let pollStop: ProviderPollStop | null = null;
   let lastSuccessfulSyncAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
   let accessToken = '';
 
   const historyIdKey = (): string =>
     `${keyPrefix('gmail', opts.config().account_slug)}.history_id`;
 
+  /** 2026-12-20 — set once the copies an earlier read kept in Trash are gone: how many went. */
+  const keptTrashKey = (): string =>
+    `${keyPrefix('gmail', opts.config().account_slug)}.kept_trash_removed`;
+
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
   };
 
@@ -1202,6 +1202,15 @@ export const createGmailProvider = (
       // already in the desired absent state. It needs no callback and is safe
       // to acknowledge; non-404 read failures throw from fetchMessageRaw.
       if (!raw) return true;
+      // D-348 §8.8 4e, ruled 2026-12-20: Gmail's Trash counts as deleted here, on every read. A trash reaches the
+      // history as two changes, TRASH added and INBOX removed, and the second's read brought the email straight back
+      // labelled TRASH, its facts read again. Deleted, it keeps its stamp until a restore brings it back, silently
+      // (D-315 §5). Before the label filter: a filter that would skip the copy must not keep it either.
+      if (raw.labelIds?.includes(DELETED_LABEL)) {
+        await cb({ kind: 'deleted', source_id: id });
+        lastSuccessfulSyncAt = nowOf();
+        return true;
+      }
       if (!applyLabelFilter(raw.labelIds)) return true;
       const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal, raw);
       await cb({ kind, source_id: canonical.source_id, message: canonical });
@@ -1586,6 +1595,34 @@ export const createGmailProvider = (
   /** `signal` stops the poll between pages and messages; a stopped poll
    *  throws before it writes the watermark, so the next one replays the range
    *  (every delivery in it is an idempotent upsert or delete). */
+  /** D-348 §8.8 4e, ruled 2026-12-20 — once per mailbox: the copies a read kept in Trash before Trash counted as
+   *  deleted on every read go as a deleted email goes, their facts with them and their stamps kept. Found among the
+   *  copies held, not asked of Gmail, so a copy whose message has since left the Trash for good goes too. One that
+   *  cannot be read now is left for the next tick, which reads the history all the same. */
+  const removeKeptTrash = async (
+    cb: ProviderSyncCallback,
+    signal: AbortSignal,
+    syncOpts?: ProviderSyncOptions,
+  ): Promise<void> => {
+    if (syncOpts?.storedLabelled === undefined) return;
+    if ((await opts.accountStore.get(keptTrashKey())) !== null) return;
+    let kept: readonly string[];
+    try {
+      kept = await syncOpts.storedLabelled(DELETED_LABEL);
+    } catch (err) {
+      opts.log?.('warn', 'gmail could not list the copies kept in Trash; trying again at the next sync', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    for (const id of kept) {
+      throwIfStopped(signal);
+      await cb({ kind: 'deleted', source_id: id });
+    }
+    await opts.accountStore.set(keptTrashKey(), String(kept.length));
+    if (kept.length > 0) opts.log?.('info', 'gmail removed the copies an earlier read kept in Trash', { removed: kept.length });
+  };
+
   const runHistoryTick = async (
     cb: ProviderSyncCallback,
     signal: AbortSignal,
@@ -1600,6 +1637,7 @@ export const createGmailProvider = (
       if (profile) await writeHistoryWatermark(profile.historyId);
       return;
     }
+    await removeKeptTrash(cb, signal, syncOpts);
     let pageToken: string | undefined;
     let latestId = watermark;
     let deliveryFailed = false;
@@ -1921,6 +1959,7 @@ export const createGmailProvider = (
     }
     const request = sendRequest(threadId === undefined ? msg : { ...msg, thread_id: threadId }, rfc822);
 
+    const signIn = (force: boolean) => ensureToken(force).catch((error: unknown) => { throw beforeTheSend(error); });
     const post = async (token: string | undefined) => {
       boundary?.assertActive();
       return fetcher(request.url, {
@@ -1931,16 +1970,17 @@ export const createGmailProvider = (
         },
         body: request.body,
         ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
-      });
+      }).catch((error: unknown) => { throw unansweredSend(error, { kind: 'gmail', slug: opts.slug }); });
     };
 
-    let res = await post(await ensureToken(false));
+    let res = await post(await signIn(false));
     if (res.status === 401 && !opts.managedFetcher) {
-      res = await post(await ensureToken(true));
+      res = await post(await signIn(true));
     }
 
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
+      const answer = await res.text().catch(() => '');
+      const text = withoutWithheld(answer, boundary?.withhold);
       const detail = {
         kind: 'gmail' as const,
         slug: opts.slug,
@@ -1954,7 +1994,7 @@ export const createGmailProvider = (
       // read as auth or as a recipient, it told the owner to reconnect a good
       // account or check addresses that were right.
       const throttled = res.status === 429
-        || (res.status === 403 && classifyMailApiStatus(res.status, text) === 'transient');
+        || (res.status === 403 && classifyMailApiStatus(res.status, answer) === 'transient');
       if (!throttled && (res.status === 401 || res.status === 403)) {
         markError(`gmail send auth ${res.status}`, text);
         throw new IngredientError(
@@ -2533,6 +2573,8 @@ export const createGmailProvider = (
       };
     },
 
+    lookNow: () => { pollStop?.now?.(); },
+
     async close() {
       // Close admission and abort the scan or poll in flight; the poll loop's
       // stop then waits for its pass at most `STOP_GRACE_MS`.
@@ -2545,7 +2587,7 @@ export const createGmailProvider = (
     health(): ProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize,
       };
     },

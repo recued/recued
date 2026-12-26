@@ -6,6 +6,8 @@
  *  and the seams the page builds them in. */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import type { Asset, BodyRange, YoursSnapshot } from '@recued/contracts';
+import { checkBodyEdit } from '../yours/body-edits.js';
 import { rangeAskWords, rangeDaysWords, rangeDue, rangeLineWords, rangePlaceWords, rangeWords } from '../yours/body-goal-words.js';
 import { bodyNumbersDefaults, bodyNumbersText } from '../yours/body-numbers-text.js';
 import { readingDayDate } from '../yours/reading-words.js';
@@ -58,19 +60,32 @@ describe('D-339 slice 16 — a range in the owner\'s words', () => {
 describe('⛔ D-339 slice 16 — the seams on the page', () => {
   const route = readFileSync(new URL('../yours/bootstrap-yours-route.ts', import.meta.url), 'utf8');
 
-  it('reads the range from the Body, on the readings a goal can have, and offers Set your range or Change range', () => {
-    expect(route).toMatch(/const range = goalField \? readBodyRanges\(asset\.settings\)\[goalField\] : undefined;/u);
-    expect(route).toMatch(/if \(goalField && reading\) button\(actions, range \? 'Change range' : 'Set your range'/u);
+  // e2e/yours.spec.ts covers the actual confirmation and field-level editor requests.
+  const old = { ...both, set_on: '2026-01-01' };
+  const edit = { action: 'range.set', asset_id: 'body-1', reading: 'weight', expected: { unit: 'kg', range: old } } as const;
+  const state = (weight?: BodyRange) => {
+    const body: Pick<Asset, 'id' | 'readings' | 'settings'> = { id: 'body-1', settings: { ranges: { weight } },
+      readings: { weight: { value: 51, unit: 'kg', as_of: NOW.getTime(), evidence: [] } } };
+    return { assets: [body] } as YoursSnapshot;
+  };
+
+  it('verifies only the bound actually changed, including clearing it', () => {
+    const saved = state({ high: 54, unit: 'kg', set_on: TODAY });
+    expect(checkBodyEdit({ ...edit, low: null }, saved).saved?.id).toBe('body-1');
+    expect(checkBodyEdit({ ...edit, low: 49 }, saved).saved).toBeUndefined();
   });
 
-  it('"Still right" sends the same ends again, so the server sets its day to today', () => {
-    expect(route).toMatch(/button\(due, 'Still right', \(\) => change\(\{ action: 'range\.set', asset_id: asset\.id, reading: goalField, low: range\.low \?\? null, high: range\.high \?\? null \}\)/u);
+  it('requires the same bounds and a new review date to verify Still right', () => {
+    const confirm = { ...edit, intent: 'confirm' } as const;
+    expect(checkBodyEdit(confirm, state(old)).saved).toBeUndefined();
+    expect(checkBodyEdit(confirm, state({ ...old, high: 54, set_on: TODAY })).saved).toBeUndefined();
+    expect(checkBodyEdit(confirm, state({ ...old, set_on: TODAY })).saved?.id).toBe('body-1');
   });
 
-  it('the editor sends only the ends: the unit and the day are the server\'s', () => {
-    const save = route.slice(route.indexOf("if (value.type === 'range') {"), route.indexOf("if (value.type === 'reading' || value.type === 'condition') {"));
-    expect(save).toMatch(/action: 'range\.set', asset_id: value\.body_id, reading: value\.field, low: lowEnd, high: highEnd/u);
-    expect(save).not.toMatch(/\b(?:unit|set_on)\s*:/u);
+  it('only verifies a removal once the saved range is gone', () => {
+    const remove = { ...edit, intent: 'remove' } as const;
+    expect(checkBodyEdit(remove, state(old)).saved).toBeUndefined();
+    expect(checkBodyEdit(remove, state()).saved?.id).toBe('body-1');
   });
 
   it('the Facts list leaves the ranges out, as they show under their readings', () => {

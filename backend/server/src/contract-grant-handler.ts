@@ -23,7 +23,11 @@
  *  Spec: D-187 AMENDMENT block; handover
  *  `handover_grant_foundation_slice3_amended.md`. */
 
-import { isBodyNumbersMode, RpcError } from '@recued/contracts';
+import {
+  collectionGrantEntry, INGREDIENT_GRANT_PREFIX, isBodyNumbersMode, isEnrichmentTopic, isReadableCollection,
+  isRecipeGrantEntry, isRegisteredKernelOp, KERNEL_GRANT_PREFIX, OWNER_CONTRACT_ID, parseGrantEntry, PRIMITIVE_GRANT_PREFIX,
+  primitiveGrantEntry, RpcError, SITUATION_HISTORY_COLLECTIONS, TIER1_TOOL_NAMES,
+} from '@recued/contracts';
 import type { BodyNumbersMode, HandlerSlice, ServerRpcRegistry } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 
@@ -41,6 +45,9 @@ export interface ContractGrantRpcDeps {
    *  the agreement row the key reads instead. Throws with the reason to refuse;
    *  returns for every other contract and row. Absent ⇒ no check (tests). */
   checkKeyGrant?: (contract_id: string, entry_key: string) => void;
+  /** D-420 §10 — told of each row turned off or cleared, once written: a recipe turned off keeps no "Always" to come back
+   *  to (`approval-ahead.ts`). */
+  recipeTurnedOff?: (contract_id: string, entry_key: string, granted: false | null) => void;
   /** Optional clock injection. Tests pin the boundary; production falls back to
    *  `Date.now()`. */
   now?: () => number;
@@ -86,6 +93,29 @@ export const handleContractGrantReadByEntry = (
   return { contracts };
 };
 
+/** 2026-12-24 — a switch name that cannot exist, and the one meant if it is plain: undefined for one that does or may. The
+ *  names Recued ships (`data.`, `enrichment.`, `core.`, `primitive.`) are known here; an operation of a pack is not, so one
+ *  that is not installed is still written, and matches nothing. Found live: `collection.file` for `data.file` was answered
+ *  "ok", also when it was turned off, while files stayed readable. */
+const noSuchSwitch = (entry_key: string): string | undefined => {
+  const entry = parseGrantEntry(entry_key);
+  const tools = TIER1_TOOL_NAMES as readonly string[];
+  const last = entry_key.split('.').at(-1)!;
+  // A tool's or a collection's bare name, or a collection under another word ("collection.file").
+  const meant = tools.includes(entry_key) ? primitiveGrantEntry(entry_key)
+    : entry_key.split('.').length <= 2 && isReadableCollection(last) ? collectionGrantEntry(last) : undefined;
+  const exists = entry.kind === 'collection'
+    ? isReadableCollection(entry.value) || (SITUATION_HISTORY_COLLECTIONS as readonly string[]).includes(entry.value)
+    : entry.kind === 'topic' ? isEnrichmentTopic(entry.value)
+      : entry.kind !== 'op' || entry_key.startsWith(INGREDIENT_GRANT_PREFIX) || entry_key.includes('/') ? true
+        : entry_key.startsWith(KERNEL_GRANT_PREFIX) ? isRegisteredKernelOp(entry_key)
+          : entry_key.startsWith(PRIMITIVE_GRANT_PREFIX) ? tools.includes(entry_key.slice(PRIMITIVE_GRANT_PREFIX.length))
+            : meant === undefined && entry_key.includes('.');
+  if (exists) return undefined;
+  return `There is no switch called "${entry_key}", so nothing changed.`
+    + (meant !== undefined && meant !== entry_key ? ` The one for it is "${meant}".` : '');
+};
+
 export const handleContractGrantWrite = (
   deps: ContractGrantRpcDeps,
   args: { contract_id?: unknown; entry_key?: unknown; granted?: unknown },
@@ -105,33 +135,37 @@ export const handleContractGrantWrite = (
   if (typeof args.entry_key !== 'string' || args.entry_key.length === 0) {
     throw new RpcError('bad_request', 'contract.grant.write: entry_key is required');
   }
-  // `boolean` (grant/revoke) | `null` (clear). The store is dumb about the taxonomy;
-  // semantic validation (is this a LIVE op/collection/topic) is the install/seed path's
-  // job — a stale entry_key simply never matches at the gate.
+  // `boolean` (grant/revoke) | `null` (clear). The store is dumb about the taxonomy; whether a
+  // pack's operation is installed is the install/seed path's job — a stale entry_key simply never
+  // matches at the gate.
   if (args.granted !== null && typeof args.granted !== 'boolean') {
     throw new RpcError(
       'bad_request',
       `contract.grant.write: granted must be a boolean or null (clear); got ${JSON.stringify(args.granted)}`,
     );
   }
+  // …but a name that never existed is said, on and off alike. A row already kept (a name an update dropped) can change.
+  const unknown = args.granted === null || deps.store.get(args.contract_id, args.entry_key) !== undefined
+    ? undefined : noSuchSwitch(args.entry_key);
+  if (unknown !== undefined) throw new RpcError('bad_request', unknown);
 
   if (args.granted === true && deps.checkKeyGrant !== undefined) {
     try {
       deps.checkKeyGrant(args.contract_id, args.entry_key);
     } catch (error) {
-      throw new RpcError(
-        'bad_request',
-        `contract.grant.write: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      // The owner reads this beside the switch they pressed, so nothing goes before the reason.
+      throw new RpcError('bad_request', error instanceof Error ? error.message : String(error));
     }
   }
 
   const ts = deps.now?.() ?? Date.now();
-  if (args.granted === null) {
-    deps.store.clear(args.contract_id, args.entry_key);
-    return { ok: true, granted: null };
+  if (args.granted === null) deps.store.clear(args.contract_id, args.entry_key);
+  else {
+    // D-247 D15.1 — the owner's own switch for a recipe, set by hand: no install of its pack undoes it.
+    const byHand = args.contract_id === OWNER_CONTRACT_ID && isRecipeGrantEntry(args.entry_key);
+    deps.store.set(args.contract_id, args.entry_key, args.granted, ts, undefined, byHand ? 'hand' : undefined);
   }
-  deps.store.set(args.contract_id, args.entry_key, args.granted, ts);
+  if (args.granted !== true) deps.recipeTurnedOff?.(args.contract_id, args.entry_key, args.granted);
   return { ok: true, granted: args.granted };
 };
 

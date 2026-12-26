@@ -28,6 +28,7 @@
  *  CAS" to every reader of a file ref (`isInboundFileRecordId`), and a watched
  *  file's bytes are not there. */
 
+import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
@@ -43,10 +44,11 @@ import type {
 } from '@recued/contracts';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 
+import { fileEventEmitter } from '../../arrival-file-key.js';
 import { quoteSqliteIdent } from '../../storage/collection-blob-refs.js';
 import { changedHotFields, createCollectionEmitter } from '../events.js';
 import { createCollectionRetention } from '../retention.js';
-import { createCollectionTable, INLINE_CUTOFF_BYTES, type CollectionTable } from '../table.js';
+import { collectionTableName, createCollectionTable, INLINE_CUTOFF_BYTES, type CollectionTable } from '../table.js';
 import type { Collection, CollectionPruneResult, CollectionSyncAdapter } from '../types.js';
 import type { IndexedFolderFile } from './folder-path.js';
 import type { FileAdapterEvent, FileMutationCapable } from './adapter-registry.js';
@@ -133,6 +135,22 @@ export const parseWatchedFileRecordId = (
   return { slug, path };
 };
 
+/** The folders the files a connected folder holds lie in, as paths from its
+ *  root, at most `max`. Read as folders, so one with thousands of files hides no
+ *  other. Empty for a folder whose table is not there yet. */
+export const foldersOfStoredFiles = (db: Database.Database, slug: string, max: number): string[] => {
+  try {
+    // `rtrim(path, <all its characters but />)`: the path up to its last `/`.
+    return db.prepare(
+      `SELECT DISTINCT rtrim(path, replace(path, '/', '')) FROM`
+      + ` (SELECT json_extract(hot_fields, '$.path') AS path FROM ${quoteSqliteIdent(collectionTableName('file', slug))})`
+      + ` WHERE path LIKE '%/%' LIMIT ?`,
+    ).pluck().all(max) as string[];
+  } catch {
+    return [];
+  }
+};
+
 /** Text, or `null` when the bytes are not clean UTF-8 text. */
 const decodeText = (bytes: Uint8Array): string | null => {
   let text: string;
@@ -184,6 +202,12 @@ export interface WatchedFolderCollection extends Collection {
   endWalk(opts: { complete: boolean }): Promise<void>;
   /** When the last walk ended, or 0 before the first. */
   lastWalkAt(): number;
+  /** A live watcher can miss changes. Absence requires a complete walk
+   * that began after the deadline, even when the watcher says connected. */
+  verifiedSince(): number;
+  /** A slug can be pointed at a different directory. Compare the configured
+   * location without putting the owner's absolute path in a watch or reply. */
+  rootFingerprint(): string;
   /** The folder's enrollment was deleted: its tables go, with no events —
    *  removing a source is not deleting its files. */
   drop(): void;
@@ -230,13 +254,13 @@ export const createWatchedFolderCollection = (
       record.body_inline ?? '',
     ].join('\n'),
   });
-  const emitter = createCollectionEmitter({
+  const emitter = fileEventEmitter(createCollectionEmitter({
     bus,
     platform: 'file',
     slug,
     entityType: 'file',
     now: nowOf,
-  });
+  }));
   // The owner's files are never pruned by age.
   const retention = createCollectionRetention({
     table,
@@ -247,6 +271,8 @@ export const createWatchedFolderCollection = (
   });
 
   let lastWalkAt = 0;
+  let beganAt = 0;
+  let verifiedSince = 0;
   let walking = false;
   let storedBeforeWalk: string[] = [];
   const walked = new Set<string>();
@@ -410,12 +436,14 @@ export const createWatchedFolderCollection = (
     ).all() as IndexedFolderFile[],
     beginWalk() {
       walking = true;
+      beganAt = nowOf();
       walked.clear();
       storedBeforeWalk = storedIds();
     },
     endWalk: ({ complete }) => serial(async () => {
       walking = false;
       lastWalkAt = nowOf();
+      verifiedSince = complete ? beganAt : 0;
       if (!complete) return;
       for (const recordId of storedBeforeWalk) {
         if (!walked.has(recordId)) removeRecord(recordId);
@@ -424,6 +452,11 @@ export const createWatchedFolderCollection = (
       walked.clear();
     }),
     lastWalkAt: () => lastWalkAt,
+    verifiedSince: () => verifiedSince,
+    rootFingerprint() {
+      const path = opts.root();
+      return path ? createHash('sha256').update(resolve(path)).digest('hex') : '';
+    },
     drop() {
       table.dropSchema();
       gate.setUsed(0);

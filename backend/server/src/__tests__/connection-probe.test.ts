@@ -1065,6 +1065,7 @@ describe('handleConnectionProbe real health probes', () => {
       command: '/usr/local/bin/example-mcp',
       args: ['--mode', 'probe'],
       env: { MCP_PROFILE: 'test' },
+      secrets: ['test'],
     });
     expect(opts.signal).toBeInstanceOf(AbortSignal);
     expect(stream.sent.map((message) => message.method)).toEqual([

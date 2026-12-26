@@ -16,7 +16,8 @@
  *  remaining DB + WS hooks.
  */
 
-import { describe, it, expect } from 'vitest';
+import { generateKeyPairSync } from 'node:crypto';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import Database from 'better-sqlite3';
 
 import {
@@ -33,6 +34,11 @@ import { createEventBus } from '../events/bus.js';
 import { createServerIdentity } from '../identity/index.js';
 import { createInMemoryServerKeyStore } from '../keys/index.js';
 import type { BootedServerIdentity } from '../identity/boot.js';
+import { createSqliteHandleStateStore } from '../handle/sqlite-store.js';
+import { buildTlsCertRenewalTask } from '../housekeeping/tasks/tls-cert-renewal.js';
+import type { HousekeepingContext } from '../housekeeping/registry.js';
+import { createHostnameRegistryStore } from '../storage/hostname-registry.js';
+import { createSqliteTlsDomainStore, ensureTlsDomainSchema } from '../tls/domain-store.js';
 
 const buildSigningIdentity = (): BootedServerIdentity => {
   const keyStore = createInMemoryServerKeyStore();
@@ -60,6 +66,79 @@ const buildAuditLog = () =>
 const ensureServerConfigTable = (db: Database.Database): void => {
   db.exec(`CREATE TABLE IF NOT EXISTS server_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 };
+
+/** D-425 § 3 — put together as the server does it, with the address it has on
+ *  its own network. ⛔ Each part was tested with hints that named the Pro name;
+ *  the server gave them this address, so no Pro certificate was ever renewed. */
+describe('the certificate of the Pro name', () => {
+  const NAME = 'alice.recued.net';
+  const DAY = 86_400_000;
+  const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----`;
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('is found by the daily renewal, renewed, and its new date shown with the name', async () => {
+    const soon = Date.now() + 10 * DAY;
+    const later = Date.now() + 90 * DAY;
+    const cloud = vi.fn(async (..._args: unknown[]) => new Response(JSON.stringify({ data: {
+      cert_pem: pem('bmV3'), issuer_chain_pem: pem('Y2hhaW4='), expires_at: later, renewal_recommended_at: later,
+    } }), { status: 200 }));
+    vi.stubGlobal('fetch', cloud);
+
+    const db = new Database(':memory:');
+    ensureServerConfigTable(db);
+    ensureTlsDomainSchema(db);
+    await createSqliteHandleStateStore({ db }).save({
+      publisher_id: 'sha256:alice', current_handle: 'alice', handle_history: [],
+      subscription_state: 'active', last_synced_at: 1,
+    });
+    const openCertificates = () => createSqliteTlsDomainStore({
+      db,
+      getKey: () => new Uint8Array(32).fill(5),
+      verifiers: {
+        extractSANs: () => [NAME], verifyKeyPair: () => true, verifyChain: () => true,
+        readExpiresAt: (cert) => (cert === pem('b2xk') ? soon : later),
+      },
+    });
+    const { fingerprint } = await openCertificates().upload({
+      domain: NAME, cert_pem: pem('b2xk'), source: 'pro_acme',
+      private_key_pem: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+        .export({ type: 'pkcs8', format: 'pem' }).toString(),
+    });
+    const names = createHostnameRegistryStore(db);
+    names.upsert({
+      hostname: NAME, server_identity_id: 'server-1', cert_source: 'recued_acme', ddns_managed: true,
+      cert_fingerprint: fingerprint, cert_expires_at: soon, enabled: false,
+    });
+
+    const certStack = await composeCertStack({
+      db, auditLog: buildAuditLog(), signingIdentity: buildSigningIdentity(), eventBus: createEventBus(),
+      cloudBaseUrl: 'https://api.test.recued.cloud', pairedInstances: createPairedInstancesStore(db),
+      clientTokens: createClientTokenStore(db), closeAllActiveSessions: () => 0,
+    });
+    // A start after the one that stored the certificate.
+    const certificates = openCertificates();
+    await certStack.composeLate({ tlsDomainStore: certificates, lanAdvertisedAddress: '192.168.1.42', actualPort: 7717 });
+    certStack.setProAuthResolver(() => ({ pro_subscription_token: 'TOKEN' }));
+
+    const emitAuditRow = vi.fn();
+    await buildTlsCertRenewalTask({
+      engine: certStack.rotationEngine!, certSource: certStack.getTlsCertSourceRef()!,
+    }).step(
+      { now: Date.now, emitAuditRow } as unknown as HousekeepingContext, { kind: 'time', last_seen_at: 0 }, 1_000,
+    );
+
+    expect(emitAuditRow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      detail: expect.objectContaining({ ok: true }),
+    }));
+    expect(cloud).toHaveBeenCalledOnce();
+    expect(certificates.lookup(NAME)?.cert_pem).toBe(pem('bmV3'));
+    // Only the certificate's part of the row: the owner had switched the name off.
+    expect(names.get(NAME)).toMatchObject({
+      cert_expires_at: later, cert_provisioning: 'ready', enabled: false, ddns_managed: true,
+    });
+    expect(names.get(NAME)?.cert_fingerprint).toBe(certificates.lookup(NAME)?.fingerprint);
+  });
+});
 
 describe('D-148 § A.6.5 — cert-stack composer pair-revoke cascade', () => {
   it('engine-driven rotateServerIdentity drives DB revoke + WS close', async () => {

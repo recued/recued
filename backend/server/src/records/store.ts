@@ -24,6 +24,7 @@ import {
   RECORDS_MAX_CAUSAL_FANOUT,
   RECORDS_MAX_GET_MANY_IDS,
   RECORDS_MAX_ID_BYTES,
+  recordNameFields,
   RECORDS_MAX_IN_ITEMS,
   RECORDS_MAX_INDEXED_STRING_BYTES,
   RECORDS_MAX_PAGE_SIZE,
@@ -127,6 +128,7 @@ import { createRecordsRelated, type RecordsRelatedLinkRow } from './related-reco
 import { createRecordsDuplicateReceipts } from './duplicate-receipts.js';
 import { createRetainerLedger, type RetainerLedger } from './retainer-ledger.js';
 import { createRecordsTrash, type RecordsTrash } from './trash.js';
+import { kindsSinceAfter, kindsSinceMigration, type RecordsKindSince, type RecordsKindsSince } from './kinds-since.js';
 import type { PreapprovalCodec } from '../storage/preapproval-codec.js';
 import type {
   RecordsMigrationFinalizeStep,
@@ -237,6 +239,8 @@ interface NamespaceRow {
   reason: string | null;
   evidence_ref: string | null;
   updated_at: number;
+  /** `RecordsKindsSince` */
+  kinds_since_json: string;
 }
 
 interface MigrationRow {
@@ -436,6 +440,8 @@ export interface RecordsStore {
   /** Called in the transaction that saves or moves a time entry. */
   recordTaskTimeProject(input: TaskTimeProjectAttribution, move?: { expected_incarnation: string }): void;
   ownerProjectTimeEntries(input: { project_id: string; project_created_at: number; from: string; through: string }): Iterable<ProjectTimeLedgerEntry>;
+  /** Stream unclaimed time in Invoice Book's owner review transaction. */
+  ownerUnbilledTime(through: string): Iterable<{ engagement_id: string; worked_on: string; minutes: number }>;
   ownerGet(owner: RecordsPackRef, entity: string, id: string): RecordsFriendlyRecord | null;
   ownerInspect(owner: RecordsPackRef, entity: string, id: string, expectedIncarnation?: string): RecordsOwnerGetResponse;
   related: Pick<ReturnType<typeof createRecordsRelated>, 'list' | 'link' | 'unlink'>;
@@ -496,6 +502,10 @@ export interface RecordsStore {
   listPendingDeliveries(limit?: number): RecordsOutboxDelivery[];
   /** Live, read-only status of both the event and its exact subscriber receipt. */
   isDeliveryPending(eventId: string, bindingDigest: string): boolean;
+  /** What the writes of a run started by a change are marked with, read back from that change's receipt: for a run that
+   *  goes on after its question was answered, which no delivery hands it to again. Undefined for any other run, and once
+   *  the receipt is gone (30 days after the change). */
+  watcherRunMark(eventId: string, runId: string): Pick<Required<RecordsExecutionCall>, 'root_event_id' | 'causal_depth' | 'watcher_digest'> | undefined;
   acknowledgeDelivery(eventId: string, bindingDigest: string, attempt?: RecordsWatcherAttempt): boolean;
   failDelivery(eventId: string, bindingDigest: string, reason: string, maxRetries?: number, attempt?: RecordsWatcherAttempt): boolean;
   explainIndexes(): string[];
@@ -1195,6 +1205,7 @@ const ensureSchema = (db: Database.Database): void => {
       reason TEXT,
       evidence_ref TEXT,
       updated_at INTEGER NOT NULL,
+      kinds_since_json TEXT NOT NULL DEFAULT '{}',
       PRIMARY KEY (publisher, pack_slug)
     ) WITHOUT ROWID;
 
@@ -1452,6 +1463,17 @@ const ensureSchema = (db: Database.Database): void => {
   if (!migrationColumns.some((column) => column.name === 'reserved_byte_delta')) {
     db.exec(`ALTER TABLE ${MIGRATION_TABLE} ADD COLUMN reserved_byte_delta INTEGER NOT NULL DEFAULT 0`);
   }
+  // A pack updated before this was kept has that one update on file; what earlier ones did is not known. (An update from
+  // before its steps were kept says nothing either: `[]`.)
+  if (!namespaceColumns.some((column) => column.name === 'kinds_since_json')) db.transaction(() => {
+    db.exec(`ALTER TABLE ${NAMESPACE_TABLE} ADD COLUMN kinds_since_json TEXT NOT NULL DEFAULT '{}'`);
+    const known = db.prepare(`UPDATE ${NAMESPACE_TABLE} SET kinds_since_json=? WHERE publisher=? AND pack_slug=?`);
+    for (const last of db.prepare(`SELECT m.* FROM ${MIGRATION_TABLE} m JOIN ${NAMESPACE_TABLE} n USING (publisher,pack_slug)
+      WHERE m.status='complete' AND m.ordered_steps_json<>'[]' AND n.version=m.target_version
+        AND n.storage_schema_hash=m.target_storage_schema_hash`).all() as MigrationRow[]) {
+      known.run(JSON.stringify(kindsSinceMigration({}, last)), last.publisher, last.pack_slug);
+    }
+  }).immediate();
   for (const slot of INDEXED_SLOTS) {
     const indexName = `core_records_${slot}_idx`;
     const existing = db.prepare(`SELECT sql FROM sqlite_master WHERE type='index' AND name=?`)
@@ -2641,6 +2663,21 @@ export const createRecordsStore = (
     return { record: projectRow(tx.row, schema), replayed: tx.replayed };
   };
 
+  /** ⛔ The version a recipe names is the pack's it was WRITTEN for, not one it read (D-221 §6.4). An older one goes on
+   *  while records of this kind are as they were then (`kinds-since.ts`); past that it is refused, by name. */
+  const assertWrittenFor = (ns: NamespaceRow, kind: string, named: number): RecordsKindSince => {
+    const current = ns.version!;
+    if (named === current) return { since: current, added: {} };
+    const known = (JSON.parse(ns.kinds_since_json) as RecordsKindsSince)[kind] ?? { since: current, added: {} };
+    if (named > current || named < known.since) {
+      fail('records_conflict', `This recipe was written for version ${named} of these records, `
+        + (named > current ? `newer than the installed pack, which is at version ${current}. Update the pack.`
+          : `and they may have changed by version ${current}. Check that it still fits them, then set its expected_version to ${current}.`),
+      { current_version: current, expected_version: named });
+    }
+    return known;
+  };
+
   let updateRowStatement: Database.Statement | undefined;
   const updateRecord = (
     call: RecordsExecutionCall,
@@ -2683,7 +2720,8 @@ export const createRecordsStore = (
       rememberReviewedRow(call.binding, id, current, schema);
       const revision = safeNumber(current.revision, 'revision');
       const version = safeNumber(current.version, 'version');
-      if (version !== expectedVersion || revision !== expectedRevision || expectedVersion !== currentNs.version) {
+      assertWrittenFor(currentNs, call.binding.entity, expectedVersion);
+      if (revision !== expectedRevision) {
         fail('records_conflict', 'stale Records version/revision', { current_version: version, current_revision: revision });
       }
       // ⛔ Compare the PREIMAGE, never the raw row. The row statements set
@@ -2710,7 +2748,7 @@ export const createRecordsStore = (
         const field = fieldByKey.get(key)!;
         return !Object.is(preimage[field.slot as RecordsSlot], next[field.slot as RecordsSlot]);
       });
-      if (changed.length === 0) fail('records_noop', 'update has no effective change');
+      if (changed.length === 0) fail('records_noop', 'The record has these values already, so nothing was changed.');
       if (changed.some(key => ['engagement_ref', 'worked_on', 'period', 'billable', 'minutes', 'invoiced', 'invoice_ref'].includes(key))) {
         assertRetainerTimeWrite(call.binding.owner, call.binding.entity, schema, next, preimage);
       }
@@ -2728,7 +2766,7 @@ export const createRecordsStore = (
         .run(
           ...SLOT_NAMES.map((slot) => next[slot]), stamp, call.principal, payload,
           call.binding.owner.publisher, call.binding.owner.pack_slug, call.binding.entity, id,
-          expectedVersion, expectedRevision,
+          version, expectedRevision,
         );
       if (result.changes !== 1) fail('records_conflict', 'concurrent Records update lost CAS');
       replaceReverseRefs(call.binding.owner, call.binding.entity, id, next);
@@ -2788,7 +2826,8 @@ export const createRecordsStore = (
       if (expectedIncarnation !== undefined && current.resource_incarnation !== expectedIncarnation) {
         fail('records_conflict', 'This record was replaced. Refresh Records before deleting it.');
       }
-      if (version !== expectedVersion || revision !== expectedRevision || expectedVersion !== currentNs.version) {
+      assertWrittenFor(currentNs, call.binding.entity, expectedVersion);
+      if (revision !== expectedRevision) {
         fail('records_conflict', 'stale Records version/revision', { current_version: version, current_revision: revision });
       }
       assertRetainerTimeWrite(call.binding.owner, call.binding.entity, schema, undefined, physicalFromRow(current));
@@ -2801,7 +2840,7 @@ export const createRecordsStore = (
       const stamp = now();
       const deleted = (deleteRowStatement ??= db.prepare(`DELETE FROM ${ROW_TABLE}
         WHERE publisher=? AND pack_slug=? AND kind=? AND pk=? AND version=? AND revision=?`))
-        .run(call.binding.owner.publisher, call.binding.owner.pack_slug, call.binding.entity, id, expectedVersion, expectedRevision);
+        .run(call.binding.owner.publisher, call.binding.owner.pack_slug, call.binding.entity, id, version, expectedRevision);
       if (deleted.changes !== 1) fail('records_conflict', 'concurrent Records delete lost CAS');
       if (cause !== 'owner_trash') related.forget({ owner: call.binding.owner, entity: call.binding.entity,
         id, expected_incarnation: current.resource_incarnation });
@@ -4305,8 +4344,9 @@ export const createRecordsStore = (
          target_storage_schema_hash,migration_id,schema_json,operations_json,migration_plans_json,artifact_digest,
          review_artifact_digest,
          activation_generation,state_generation,data_generation,row_count,payload_bytes,row_limit,byte_limit,
-         outbox_count,outbox_limit,subscriber_digest,subscribers_json,last_known_state,detected_at,reason,evidence_ref,updated_at)
-        VALUES (?,?, 'ready',?,NULL,NULL,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?)
+         outbox_count,outbox_limit,subscriber_digest,subscribers_json,last_known_state,detected_at,reason,evidence_ref,updated_at,
+         kinds_since_json)
+        VALUES (?,?, 'ready',?,NULL,NULL,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?,?)
         ON CONFLICT(publisher,pack_slug) DO UPDATE SET
           state='ready',version=excluded.version,from_version=NULL,target_version=NULL,
           storage_schema_hash=excluded.storage_schema_hash,declaration_hash=excluded.declaration_hash,
@@ -4317,7 +4357,7 @@ export const createRecordsStore = (
           outbox_count=excluded.outbox_count,
           subscriber_digest=excluded.subscriber_digest,subscribers_json=excluded.subscribers_json,
           last_known_state=NULL,detected_at=NULL,reason=NULL,
-          evidence_ref=NULL,updated_at=excluded.updated_at`)
+          evidence_ref=NULL,updated_at=excluded.updated_at,kinds_since_json=excluded.kinds_since_json`)
         .run(
           input.owner.publisher, input.owner.pack_slug, input.version,
           input.storage_schema_hash, input.declaration_hash,
@@ -4330,6 +4370,8 @@ export const createRecordsStore = (
           retainedOutboxCount,
           prior?.outbox_limit ?? RECORDS_DEFAULT_OUTBOX_QUOTA,
           subscriberDigest, subscribersJson, stamp,
+          JSON.stringify(prior === undefined ? {} : kindsSinceAfter(JSON.parse(prior.kinds_since_json) as RecordsKindsSince, [
+            { version: prior.version ?? input.version, schema: installedSchema(prior) }, { version: input.version, schema: input.schema }])),
         );
       return summary(namespaceRow(input.owner)!);
     })();
@@ -5180,14 +5222,14 @@ export const createRecordsStore = (
         schema_json=?,operations_json=?,migration_plans_json=?,artifact_digest=?,review_artifact_digest=?,
         subscriber_digest=?,subscribers_json=?,
         activation_generation=activation_generation+1,state_generation=state_generation+1,
-        last_known_state=NULL,detected_at=NULL,reason=NULL,evidence_ref=NULL,updated_at=?
+        last_known_state=NULL,detected_at=NULL,reason=NULL,evidence_ref=NULL,updated_at=?,kinds_since_json=?
         WHERE publisher=? AND pack_slug=? AND state='migrating' AND migration_id=? AND state_generation=?`)
         .run(
           migration.target_version, migration.target_storage_schema_hash, migration.target_declaration_hash,
           migration.target_schema_json, migration.target_operations_json, migration.target_migration_plans_json,
           migration.target_artifact_digest, input.review_artifact_digest ?? null,
           migration.target_subscriber_digest, migration.target_subscribers_json,
-          stamp, input.owner.publisher, input.owner.pack_slug,
+          stamp, JSON.stringify(kindsSinceMigration(JSON.parse(ns.kinds_since_json) as RecordsKindsSince, migration)), input.owner.publisher, input.owner.pack_slug,
           input.migration_id, input.lock_generation,
         );
       if (promoted.changes !== 1) fail('records_conflict', 'migration promotion lost its lock fence');
@@ -5310,12 +5352,7 @@ export const createRecordsStore = (
         }
         const id = assertId(call.args.id);
         const expectedVersion = assertSafePositive(call.args.expected_version, 'expected_version');
-        if (expectedVersion !== namespace.version) {
-          fail('records_conflict', 'stale Records version', {
-            current_version: namespace.version,
-            expected_version: expectedVersion,
-          });
-        }
+        const { added } = assertWrittenFor(namespace, call.binding.entity, expectedVersion);
         const existing = rowStmt(call.binding.owner, call.binding.entity, id);
         if (!existing) {
           if (call.args.expected_revision !== undefined) {
@@ -5332,6 +5369,8 @@ export const createRecordsStore = (
         const setObject: Record<string, unknown> = {};
         for (const field of entityFor(schema, call.binding.entity).fields) {
           if (field.kind === 'id') continue;
+          // A field the recipe cannot know stays as it is; one it knows and leaves out is emptied.
+          if ((added[field.key] ?? 0) > expectedVersion && !full.present.has(field.key)) continue;
           setPath(setObject, field.key, wireValue(field, full.physical[field.slot as RecordsSlot]));
         }
         return updateRecord({
@@ -6210,9 +6249,10 @@ export const createRecordsStore = (
   sweepCursors();
 
   const recordLabel = (fields: readonly RecordsFieldSnapshot[], row: RowShape): string | undefined => {
-    const labels = ['title', 'name', 'description'].map(key => fields.find(field => field.key === key))
-      .concat(fields.filter(field => field.kind === 'string'));
-    return labels.map(field => field && row[field.slot as RecordsSlot])
+    const texts = new Map(fields.filter(field => field.kind === 'string').map(field => [field.key, field]));
+    // A record with a name in it (`client_name`) is known by that, not by the first text it happens to hold.
+    const { naming, rest } = recordNameFields([...texts.keys()]);
+    return [...naming, ...rest].map(key => row[texts.get(key)!.slot as RecordsSlot])
       .find((value): value is string => typeof value === 'string' && !!value.trim())?.trim().slice(0, 160);
   };
 
@@ -6839,14 +6879,17 @@ export const createRecordsStore = (
       }).immediate();
     },
     reviewSnapshot(owner, entity, id) {
-      return db.transaction(() => {
+      const read = () => {
         const namespace = requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
         const row = rowStmt(owner, entity, id);
         if (!row) return null;
         assertRowCoherent(namespace, row);
         return { record: projectRow(row, installedSchema(namespace)),
           incarnation: row.resource_incarnation };
-      })();
+      };
+      // The overview already holds a read transaction. SQLite cannot open a
+      // nested savepoint while its time-entry iterator is running.
+      return db.inTransaction ? read() : db.transaction(read)();
     },
     getNamespace(owner) {
       assertPackRef(owner);
@@ -6914,6 +6957,43 @@ export const createRecordsStore = (
         VALUES (?,?,?,?,?,?) ${replace}`).run(input.entry_id, row.resource_incarnation, input.task_id, input.task_created_at,
         input.project_id, input.project_created_at);
       if (saved.changes !== 1) fail('records_conflict', 'The saved project attribution changed.');
+    },
+    *ownerUnbilledTime(through) {
+      const fields = (owner: RecordsPackRef, entity: string) => {
+        const ns = requireValue(namespaceRow(owner), 'records_not_found', 'Billing records were not found');
+        if (ns.state !== 'ready') fail('records_not_ready', `namespace is ${ns.state}`);
+        const schema = entityFor(installedSchema(ns), entity);
+        return (key: string, kind: RecordsFieldKind) => {
+          const field = schema.fields.find(candidate => candidate.key === key && candidate.kind === kind);
+          if (!field || !INDEXED_SLOTS.includes(field.slot as RecordsSlot)) return fail('records_invalid', 'Update Billable Hours and Invoice Book to review unbilled time.');
+          return field.slot;
+        };
+      };
+      const entry = fields(BILLABLE_HOURS_OWNER, 'entry');
+      const item = fields(INVOICE_BOOK_OWNER, 'billable_item');
+      const invoiced = entry('invoiced', 'boolean'), sourceRef = item('source_ref', 'string');
+      // Drive from the unclaimed flag. A pull can have created an item and
+      // lost the response before setting that flag, so check both ledgers.
+      const scan = db.prepare(`SELECT e.${entry('engagement_ref', 'ref')} AS ref,
+          e.${entry('worked_on', 'date')} AS worked_on, e.${entry('minutes', 'number')} AS minutes,
+          e.${entry('billable', 'boolean')} AS billable, e.${entry('invoice_ref', 'string')} AS invoice_ref,
+          EXISTS (SELECT 1 FROM ${ROW_TABLE} i INDEXED BY core_records_${sourceRef}_idx
+            WHERE i.publisher=? AND i.pack_slug=? AND i.kind='billable_item'
+            AND i.${sourceRef}=e.pk AND i.${item('source', 'string')}='hours') AS claimed
+        FROM ${ROW_TABLE} e INDEXED BY core_records_${invoiced}_idx
+        WHERE e.publisher=? AND e.pack_slug=? AND e.kind='entry' AND e.${invoiced}=0 LIMIT ?`);
+      const rows = scan.iterate(INVOICE_BOOK_OWNER.publisher, INVOICE_BOOK_OWNER.pack_slug,
+        BILLABLE_HOURS_OWNER.publisher, BILLABLE_HOURS_OWNER.pack_slug, RECORDS_MAX_QUERY_ROWS + 1) as IterableIterator<{
+          ref: string; worked_on: string; minutes: number; billable: number; invoice_ref: string | null; claimed: number;
+        }>;
+      let count = 0;
+      for (const row of rows) {
+        if (++count > RECORDS_MAX_QUERY_ROWS) fail('records_query_budget', 'Too many time entries to total. Review one engagement at a time.');
+        if (!row.billable || row.claimed || row.invoice_ref || row.worked_on > through || row.minutes <= 0) continue;
+        const ref = canonicalRef(row.ref);
+        if (ref.kind !== 'engagement') fail('records_incoherent', 'A time entry has no engagement.');
+        yield { engagement_id: ref.id, worked_on: row.worked_on, minutes: row.minutes };
+      }
     },
     *ownerProjectTimeEntries(input) {
       const ns = requireValue(namespaceRow(BILLABLE_HOURS_OWNER), 'records_not_found', 'Billable Hours was not found');
@@ -7427,6 +7507,12 @@ export const createRecordsStore = (
         JOIN ${OUTBOX_TABLE} o ON o.event_id=d.event_id
         WHERE d.event_id=? AND d.binding_digest=? AND d.status='pending' AND o.status='pending'`)
         .get(eventId, bindingDigest) !== undefined;
+    },
+    watcherRunMark(eventId, runId) {
+      const row = db.prepare(`SELECT o.root_event_id,o.causal_depth,d.binding_digest FROM ${OUTBOX_DELIVERY_TABLE} d
+        JOIN ${OUTBOX_TABLE} o ON o.event_id=d.event_id WHERE d.event_id=? AND d.last_run_id=?`)
+        .get(eventId, runId) as { root_event_id: string; causal_depth: number; binding_digest: string } | undefined;
+      return row && { root_event_id: row.root_event_id, causal_depth: row.causal_depth + 1, watcher_digest: row.binding_digest };
     },
     acknowledgeDelivery(eventId, bindingDigest, attempt) {
       return db.transaction(() => {

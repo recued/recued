@@ -105,6 +105,8 @@ describe('D-121 Phase 6 — broadcast event constants', () => {
       'execution',
       // D-148 § A.7 — exposure transition broadcast (M-XSURF-1 wiring).
       'exposure_changed',
+      // D-419 — a goal was set, looked at, changed, ended or deleted: its id only.
+      'goals_changed',
       'housekeeping_cycle',
       // D-315 §6 — the owner's mail facts moved (facts / templates).
       'mail_fact',

@@ -81,7 +81,7 @@ describe('D-325 scheduled overview through the shared query', () => {
   });
   it('shows the last mail sync in the owner’s own time', async () => {
     const f = fixture([fact()], 'Asia/Tokyo'); await f.service().tick();
-    expect(f.send.mock.calls[0]?.[0].text).toContain('Personal mail: last successful mail sync 2026-10-11 17:30 · needs attention');
+    expect(f.send.mock.calls[0]?.[0].text).toContain('Personal mail: last successful mail sync Sun 11 Oct, 17:30 · needs attention');
   });
   it('reopens the same situation when a resolved subject has a new visible span', async () => {
     const f = fixture(); await f.service().tick(); const entry = f.store.list()[0]!;
@@ -108,7 +108,7 @@ describe('D-325 scheduled overview through the shared query', () => {
     const f = fixture(); await f.service().tick();
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.send.mock.calls[0]?.[0]).toMatchObject({ ui_link_url: '#today', text: expect.stringContaining('Lisbon trip') });
-    expect(f.send.mock.calls[0]?.[0].text).toContain('last successful mail sync 2026-10-11 08:30');
+    expect(f.send.mock.calls[0]?.[0].text).toContain('last successful mail sync Sun 11 Oct, 08:30');
     expect(f.send.mock.calls[0]?.[0].text).toContain('needs attention');
     expect(f.service().status().last_run?.state).toBe('skipped'); // day-of had no new change
     await f.restart(); await f.service().tick(); expect(f.send).toHaveBeenCalledTimes(1);
@@ -224,13 +224,13 @@ describe('D-325 scheduled overview through the shared query', () => {
       await f.service().sendNow(); expect(f.send).not.toHaveBeenCalled();
       f.time(monday + DAY); await f.service().tick();
       expect(f.send).toHaveBeenCalledTimes(1);
-      expect(f.send.mock.calls[0]![0]).toMatchObject({ title: 'Coming up', text: expect.stringContaining('Dentist · 2026-10-21') });
+      expect(f.send.mock.calls[0]![0]).toMatchObject({ title: 'Coming up', text: expect.stringContaining('Dentist · Wed 21 Oct') });
     });
     it('looks as far ahead as the owner chose', async () => {
       for (const [look_ahead_days, listed] of [[3, true], [2, false]] as const) {
         const f = fixture([on('dentist', 'Dentist', 2)]);
         f.service().setSettings({ frequency: 'daily', time: '08:00', day_of: false, look_ahead_days }); await f.service().tick();
-        expect(f.send.mock.calls.some(([message]) => message.text.includes('Dentist · 2026-10-21'))).toBe(listed);
+        expect(f.send.mock.calls.some(([message]) => message.text.includes('Dentist · Wed 21 Oct'))).toBe(listed);
       }
     });
     it('holds a weekly digest to a week however its frequency was set, and keeps a daily window for when it is daily again', async () => {
@@ -239,7 +239,7 @@ describe('D-325 scheduled overview through the shared query', () => {
       f.service().setSettings({ frequency: 'daily', time: '08:00', day_of: false, look_ahead_days: 2 });
       f.service().setSettings({ frequency: 'weekly', weekday: 1 });
       expect(f.service().status().settings.look_ahead_days).toBe(7);
-      await f.service().tick(); expect(f.send.mock.calls[0]?.[0].text).toContain('Boiler service · 2026-10-24');
+      await f.service().tick(); expect(f.send.mock.calls[0]?.[0].text).toContain('Boiler service · Sat 24 Oct');
       f.service().setSettings({ frequency: 'daily' }); expect(f.service().status().settings.look_ahead_days).toBe(2);
       // `yours.change` `settings.update` writes the frequency alone, past `setSettings`.
       f.store.writeSetting('digest.frequency', 'weekly'); expect(f.service().status().settings.look_ahead_days).toBe(7);
@@ -623,16 +623,142 @@ describe('D-325 scheduled overview through the shared query', () => {
     const far = await lines([fact('trip', { related: [{ collection: 'asset', id: 'passport' }, { collection: 'asset', id: 'check' }] }),
       asset('check', 'Passport check', monday + day, { kind: 'travel_validity', consequence: 'floor', when: { from: monday + day, to: monday + 2 * day } }),
       asset('passport', 'Passport', monday + 80 * day)]);
-    expect(far).toEqual(expect.arrayContaining(['Lisbon trip · 2026-10-20', 'Passport check · 2026-10-20', 'Passport · 2027-01-07 · well after “Lisbon trip”']));
+    expect(far).toEqual(expect.arrayContaining(['Lisbon trip · Tue 20 Oct', 'Passport check · Tue 20 Oct', 'Passport · Thu 7 Jan · well after “Lisbon trip”']));
     expect(far.join('\n')).not.toMatch(/ · (match|near|outside|unknown|inferred)$/mu);
     expect(await lines([fact('trip', { related: [{ collection: 'asset', id: 'visa' }] }), asset('visa', 'Visa', monday - 3 * day)]))
-      .toContain('Visa · 2026-10-16 · shortly before “Lisbon trip”');
+      .toContain('Visa · was due Fri 16 Oct · shortly before “Lisbon trip”');
+    // 2026-12-24 — two things to do about one car are not timed for each other.
+    const car = { subjects: [{ collection: 'asset', id: 'golf' }], act_by: monday };
+    const both = await lines([asset('check', 'Legal check · Golf', monday + day, car), asset('cover', 'Review cover · Golf', monday + 80 * day, car)]);
+    expect(both).toEqual(expect.arrayContaining(['Legal check · Golf · Tue 20 Oct', 'Review cover · Golf · Thu 7 Jan']));
+  });
+  describe('2026-12-24 — what the messages say again, and what they do not', () => {
+    const day = 86_400_000;
+    const task = (id: string, title: string, days: number, patch: Partial<SituationFact> = {}) => fact(id, { ref: { collection: 'task', id }, kind: 'task', title,
+      when: { from: monday + days * day, to: monday + days * day }, act_by: monday + days * day, evidence: [{ collection: 'task', id }], ...patch });
+    /** A date in Yours about one car. */
+    const car = (field: string, title: string, days: number, patch: Partial<SituationFact> = {}) => task(field, `${title} · Golf`, days, { kind: 'asset_rule',
+      ref: { collection: 'asset', id: 'golf', field: `rules.${field}` }, subjects: [{ collection: 'asset', id: 'golf' }], act_by: monday, ...patch });
+    /** Every message that went, by its title, without the mailbox's line. */
+    const sent = (f: ReturnType<typeof fixture>) => f.send.mock.calls.map(([message]) => [message.title, ...message.text.split('\n').filter(line => !line.startsWith('Personal mail'))]);
+    const next = async (f: ReturnType<typeof fixture>, days: number) => { f.time(monday + days * day); f.send.mockClear(); await f.service().tick(); return sent(f); };
+
+    it('names on its own day what the week named before, though not on the same morning', async () => {
+      const f = fixture([task('bill', 'Pay the gas bill', 0), task('dentist', 'Call the dentist', 2), task('parcel', 'Post the parcel', 2)]);
+      const [week, ...more] = await next(f, 0);
+      expect(week!.slice(1).sort()).toEqual(['Call the dentist · Wed 21 Oct', 'Pay the gas bill · Mon 19 Oct', 'Post the parcel · Wed 21 Oct']);
+      expect(more).toEqual([]);
+      expect(await next(f, 1)).toEqual([]);
+      const [note] = await next(f, 2);
+      // The bill nobody paid is what is still open.
+      expect(note![0]).toBe('Due today');
+      expect(note!.slice(1).sort()).toEqual(['Call the dentist · Wed 21 Oct', 'Post the parcel · Wed 21 Oct', 'Still open: 1 more item. Open Today for the rest.']);
+      // Once: a later look that day says nothing more.
+      f.send.mockClear(); await f.restart(); await f.service().tick(); expect(f.send).not.toHaveBeenCalled();
+    });
+    it('says a third thing due that day as one more, not as "1 more items"', async () => {
+      const f = fixture([]); f.time(monday); await f.service().tick();
+      f.facts([task('a', 'Call the dentist', 2), task('b', 'Post the parcel', 2), task('c', 'Water the plants', 2)]);
+      const [note] = await next(f, 2);
+      expect(note!.at(-1)).toBe('Still open: 1 more item. Open Today for the rest.');
+    });
+    it('a trip that started is said on its first day, and not on each day it lasts', async () => {
+      const f = fixture([fact('trip', { when: { from: monday + day, to: monday + 4 * day } })]);
+      expect((await next(f, 0)).map(([title]) => title)).toEqual(['Coming up']);
+      expect(await next(f, 1)).toEqual([['Due today', 'Lisbon trip · Tue 20 Oct']]);
+      expect(await next(f, 2)).toEqual([]); expect(await next(f, 3)).toEqual([]);
+    });
+    it('a trip its first day’s note told is not told again by the next overview', async () => {
+      const f = fixture([]); await next(f, 1);
+      f.facts([fact('trip', { when: { from: monday + 2 * day, to: monday + 9 * day } })]);
+      expect(await next(f, 2)).toEqual([['Due today', 'Lisbon trip · Wed 21 Oct']]);
+      expect(await next(f, 7)).toEqual([]);
+    });
+    it('tells each thing about one car once ahead, once in its week and once when it is over, never all of them again', async () => {
+      const f = fixture([car('check', 'Book legal check', 9), car('service', 'Service', 30),
+        // Its last day is not known: Yours asks for it, and no message names it.
+        car('recall', 'Check vehicle recall', 0, { when: undefined })]);
+      f.service().setSettings({ day_of: false });
+      expect(await next(f, 0)).toEqual([['Coming up', 'Book legal check · Golf · Wed 28 Oct', 'Service · Golf · Wed 18 Nov']]);
+      expect(await next(f, 7)).toEqual([['Coming up', 'Book legal check · Golf · Wed 28 Oct', 'Still open: 1 more item. Open Today for the rest.']]);
+      expect(await next(f, 14)).toEqual([['Coming up', 'Book legal check · Golf · was due Wed 28 Oct', 'Still open: 1 more item. Open Today for the rest.']]);
+      expect(await next(f, 21)).toEqual([]);
+      expect(await next(f, 28)).toEqual([['Coming up', 'Service · Golf · Wed 18 Nov', 'Still open: 1 more item. Open Today for the rest.']]);
+    });
+    it('what a trip ahead needs now is told by the week’s message, and by no day’s note after it', async () => {
+      const when = { from: monday + 20 * day, to: monday + 27 * day };
+      const f = fixture([fact('trip', { when, act_by: monday + 20 * day }), fact('check', { ref: { collection: 'booking', id: 'trip', field: 'trip_document:ana' }, kind: 'travel_validity',
+        title: 'Lisbon trip · Ana’s passport ends too soon', when, act_by: monday, consequence: 'floor', related: [{ collection: 'booking', id: 'trip' }] })]);
+      const [week, ...more] = await next(f, 0);
+      expect(week![0]).toBe('Coming up'); expect(week!.join('\n')).toContain('Ana’s passport ends too soon'); expect(more).toEqual([]);
+      expect(await next(f, 1)).toEqual([]); expect(await next(f, 2)).toEqual([]);
+    });
+    it('2026-12-25 — what a trip ahead needs now is never under "Due today", whether something else is due that day or not', async () => {
+      const when = { from: monday + 20 * day, to: monday + 27 * day };
+      const ahead = [fact('trip', { when, act_by: monday + 20 * day }), fact('check', { ref: { collection: 'booking', id: 'trip', field: 'trip_document:ana' }, kind: 'travel_validity',
+        title: 'Ana’s passport ends too soon', when, act_by: monday, consequence: 'floor', related: [{ collection: 'booking', id: 'trip' }] })];
+      const lines = ['Ana’s passport ends too soon · Sun 8 Nov', 'Lisbon trip · Sun 8 Nov'];
+      const alone = fixture(ahead); alone.service().setSettings({ frequency: 'off', day_of: true });
+      expect(await next(alone, 1)).toEqual([['Coming up', ...lines]]);
+      const beside = fixture([...ahead, task('dentist', 'Call the dentist', 1)]); beside.service().setSettings({ frequency: 'off', day_of: true });
+      expect(await next(beside, 1)).toEqual([['Due today', 'Call the dentist · Tue 20 Oct', '', 'Coming up', ...lines]]);
+    });
+    it('2026-12-25 — a trip that starts is under "Due today" with its later parts, and so is what has no day', async () => {
+      const related = [{ collection: 'booking', id: 'trip' }];
+      const f = fixture([fact('trip', { when: { from: monday + day, to: monday + 4 * day } }), task('museum', 'Museum tickets', 3, { related })]);
+      f.service().setSettings({ frequency: 'off', day_of: true });
+      expect((await next(f, 1))[0]).toEqual(['Due today', 'Lisbon trip · Tue 20 Oct', 'Museum tickets · Thu 22 Oct']);
+      const dateless = fixture([task('boiler', 'Boiler recall', 0, { when: undefined, act_by: monday + day, consequence: 'floor' })]);
+      dateless.service().setSettings({ frequency: 'off', day_of: true });
+      expect(await next(dateless, 1)).toEqual([['Due today', 'Boiler recall · no date']]);
+    });
+    it('2026-12-25 — a trip that is over is not said under "Due today"', async () => {
+      const f = fixture([fact('trip', { when: { from: monday + day, to: monday + 2 * day } }), task('bins', 'Put the bins out', 5)]);
+      f.service().setSettings({ frequency: 'off', day_of: true });
+      expect(await next(f, 1)).toEqual([['Due today', 'Lisbon trip · Tue 20 Oct']]);
+      f.facts([task('bins', 'Put the bins out', 5)]);
+      expect(await next(f, 4)).toEqual([['Coming up', 'Resolved · Lisbon trip']]);
+      expect(await next(f, 5)).toEqual([['Due today', 'Put the bins out · Sat 24 Oct']]);
+    });
+    it('a trip is told whole again when one line of it changed, and what is behind it was not "due"', async () => {
+      const about = { related: [{ collection: 'booking', id: 'hotel' }, { collection: 'task', id: 'camera' }] };
+      const trip = fact('trip', { when: { from: monday + 5 * day, to: monday + 12 * day }, ...about });
+      const hotel = fact('hotel', { ref: { collection: 'booking', id: 'hotel' }, title: 'Airport hotel', when: { from: monday + 5 * day, to: monday + 5 * day + 3_600_000 }, evidence: [{ collection: 'booking', id: 'hotel' }] });
+      const f = fixture([trip, hotel, task('camera', 'Pack the camera', 5)]); f.service().setSettings({ day_of: false });
+      const week = ['Lisbon trip · Sat 24 Oct', 'Airport hotel · Sat 24 Oct'];
+      expect((await next(f, 0))[0]!.slice(1).sort()).toEqual([...week, 'Pack the camera · Sat 24 Oct'].sort());
+      f.facts([trip, hotel, task('camera', 'Pack the camera and its charger', 5)]);
+      expect((await next(f, 7))[0]!.slice(1).sort()).toEqual([...week, 'Pack the camera and its charger · was due Sat 24 Oct', 'Resolved · Airport hotel'].sort());
+    });
+    it('a model’s sentence about a group goes with the whole of it, not with one line', async () => {
+      const f = fixture([car('check', 'Book legal check', 9), car('service', 'Service', 30)]); f.service().setSettings({ day_of: false });
+      f.summary(async () => 'Two things about the Golf');
+      expect((await next(f, 0))[0]).toContain('Two things about the Golf');
+      expect((await next(f, 7))[0]).toEqual(['Coming up', 'Book legal check · Golf · Wed 28 Oct', 'Still open: 1 more item. Open Today for the rest.']);
+    });
+    it('a question about a thing takes no place among its three, and is not counted as open', async () => {
+      const f = fixture([car('recall', 'Check vehicle recall', 0, { when: undefined, consequence: 'floor' }), car('check', 'Book legal check', 2, { consequence: 'floor' }),
+        car('service', 'Service', 3, { consequence: 'floor' }), car('tyres', 'Change tyres', 4, { consequence: 'floor' })]);
+      expect(await next(f, 0)).toEqual([['Coming up', 'Book legal check · Golf · Wed 21 Oct', 'Service · Golf · Thu 22 Oct', 'Change tyres · Golf · Fri 23 Oct']]);
+    });
+    it('a thing with no day about a trip is said to have none', async () => {
+      const f = fixture([fact('trip', { related: [{ collection: 'task', id: 'camera' }] }), task('camera', 'Pack the camera', 0, { when: undefined, act_by: undefined })]);
+      expect((await next(f, 0))[0]).toEqual(expect.arrayContaining(['Lisbon trip · Tue 20 Oct', 'Pack the camera · no date']));
+    });
+    it('keeps what a version before this one told, and tells it again only once it changed', async () => {
+      const f = fixture([task('bill', 'Pay the gas bill', 3)]); await next(f, 0);
+      f.db.prepare('UPDATE scheduled_situation_seen SET lines=NULL,note=NULL').run();
+      f.service().setSettings({ day_of: false });
+      expect(await next(f, 7)).toEqual([]);
+      f.facts([task('bill', 'Pay the gas bill, second notice', 3)]);
+      expect(await next(f, 14)).toEqual([['Coming up', 'Pay the gas bill, second notice · was due Thu 22 Oct']]);
+    });
   });
   it('says a last-time line and a guess are what they are', async () => {
     const f = fixture([fact(), fact('last', { ref: { collection: 'episode', id: 'last' }, title: 'Flowers in Lisbon', basis: 'inferred', last_time: true,
       related: [{ collection: 'booking', id: 'trip' }] })]);
     f.store.writeSetting('last_time.choice', 'on'); await f.service().tick();
-    expect(f.send.mock.calls[0]![0].text.split('\n')).toContain('Flowers in Lisbon · 2026-10-20 · from last time · Recued’s guess');
+    expect(f.send.mock.calls[0]![0].text.split('\n')).toContain('Flowers in Lisbon · Tue 20 Oct · from last time · Recued’s guess');
   });
   it('keeps last-time restricted to an opted-in digest, never a day-of or Today source', async () => {
     const f = fixture([fact(), fact('last', { ref: { collection: 'episode', id: 'last' }, title: 'Flowers in Lisbon', last_time: true, related: [{ collection: 'booking', id: 'trip' }] })]);
@@ -823,10 +949,12 @@ describe('D-325 day-of notification ownership', () => {
     await f.service().tick(); expect(f.send).toHaveBeenCalledTimes(1);
     const lines = f.send.mock.calls[0]![0].text.split('\n');
     expect(lines.join('\n')).not.toMatch(/Ana’s|Tokyo trip/u);
-    expect(lines.filter(line => line === 'Reminder in Yours')).toHaveLength(2);
-    expect(lines).toContain('Order flowers · 2026-10-16 · shortly before a reminder in Yours');
+    // Each by the menu that holds it: a trip's check is in Today, in no list of Yours.
+    expect(lines.filter(line => line === 'Reminder in Yours')).toHaveLength(1);
+    expect(lines.filter(line => line === 'Trip check in Today')).toHaveLength(1);
+    expect(lines).toContain('Order flowers · was due Fri 16 Oct · shortly before a reminder in Yours');
     // The rest is named as before, its group's summary included.
-    expect(lines).toEqual(expect.arrayContaining(['Shop opening · 2026-10-22', 'Summary: Shop opening']));
+    expect(lines).toEqual(expect.arrayContaining(['Shop opening · Thu 22 Oct', 'Summary: Shop opening']));
   });
   it('keeps the commitment of a sensitive asset, or of an occasion with people, private when it comes without the clock that cites it', async () => {
     const f = fixture([]);

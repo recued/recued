@@ -81,7 +81,7 @@ export const anthropicThinkingFields = (
 };
 
 /** The request fields that turn `slot`'s thinking on (`true`) or off (`false`), merged into its body;
- *  `undefined` for an endpoint whose thinking is its model's alone (DeepSeek's reasoner). `step` is
+ *  `undefined` for a slot with no address to tell its endpoint by. `step` is
  *  how many of OpenAI's "off" efforts the endpoint has refused (`OPENAI_OFF_EFFORTS`). */
 export const openAiThinkingSwitch = (
   slot: Pick<LLMSlot, 'provider' | 'base_url'>,
@@ -97,9 +97,17 @@ export const openAiThinkingSwitch = (
   if (on(host, 'aliyuncs.com')) return { enable_thinking: thinking };
   if (on(host, 'openrouter.ai')) return { reasoning: { enabled: thinking } };
   if (on(host, 'groq.com')) return { reasoning_effort: thinking ? 'default' : 'none' };
-  // Gemini's OpenAI-compatible endpoint.
-  if (on(host, 'googleapis.com')) return { reasoning_effort: thinking ? 'medium' : 'none' };
-  if (on(host, 'deepseek.com')) return undefined;
+  if (host === 'api.poe.com' || host === 'router.huggingface.co' || on(host, 'googleapis.com')) {
+    return { reasoning_effort: thinking ? 'medium' : 'none' };
+  }
+  // 2026-12-19 — DeepSeek's models think by default, and `thinking.type` `disabled` turns it off (its API pages, read
+  //   2026-12-19: deepseek-flash and deepseek-v4-pro). This sent nothing either way, from when its reasoner decided
+  //   alone, so Off changed nothing: on a story drive deepseek-flash spent a morning's whole output allowance on
+  //   thinking 2 mornings in 12, and deepseek-v4-pro 3 evenings in 4.
+  // 2026-12-19 — On sends `enabled` too. DeepSeek still serves `deepseek-chat` (as deepseek-flash), and it does not
+  //   think by default, so On sending nothing left it without thinking. Probed that day: `enabled` made deepseek-chat,
+  //   deepseek-reasoner, deepseek-flash and deepseek-v4-pro all think, and `disabled` left all four without.
+  if (on(host, 'deepseek.com')) return { thinking: { type: thinking ? 'enabled' : 'disabled' } };
   return { chat_template_kwargs: { enable_thinking: thinking } };
 };
 

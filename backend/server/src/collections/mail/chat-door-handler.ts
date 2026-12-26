@@ -57,12 +57,13 @@ import {
   type MailChatDoorCheck,
   type MailChatDoorCheckResult,
   type MailChatDoorRecentRequest,
+  type MailChatDoorRecentResult,
   type MailChatDoorSettings,
 } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 
 import type { MailChatAnswers } from '../../mail-chat-door/answers.js';
-import type { MailChatSentProof } from '../../mail-chat-door/sent-proof.js';
+import type { MailChatRequestProgress, MailChatSentProof } from '../../mail-chat-door/sent-proof.js';
 import type { MailChatDoorStore } from '../../storage/mail-chat-door-store.js';
 import { handleMailList, type MailEnrollDeps } from './enroll.js';
 import type { MailCollection } from './mail-collection.js';
@@ -78,7 +79,7 @@ export interface MailChatDoorHandlerDeps {
   /** Step 7 — the mailboxes running now, which `.check` asks. Absent ⇒ none is. */
   mailboxes?: () => readonly Pick<MailCollection, 'platform' | 'slug' | 'accountEmail' | 'lookupSentByMessageId'>[];
   /** Step 7 — the proof's requests and the answers, for `.recent`. */
-  requests?: Pick<MailChatSentProof, 'recent'>;
+  requests?: Pick<MailChatSentProof, 'recent'> & Partial<Pick<MailChatSentProof, 'test'>>;
   answers?: Pick<MailChatAnswers, 'ofRequest'>;
 }
 
@@ -422,27 +423,51 @@ export const handleMailChatDoorCheck = async (
   return { checks, ready: checks.every((check) => check.status === 'pass') };
 };
 
-/** Step 7 — the latest requests, newest first, and how far each got. */
+/** Share the same allowlist for Recent and the one correlated test. */
 export const handleMailChatDoorRecent = (
   deps: MailChatDoorHandlerDeps,
-): { readonly requests: readonly MailChatDoorRecentRequest[] } => {
+  args?: unknown,
+): MailChatDoorRecentResult => {
   const chat = deps.store.get().chat_mailbox;
-  if (chat === null || deps.requests === undefined) return { requests: [] };
+  const requests = deps.requests;
+  if (chat === null || requests === undefined) {
+    return args == null ? { requests: [] } : { requests: [], test: { status: 'changed' } };
+  }
+  const progress = (request: MailChatRequestProgress): MailChatDoorRecentRequest => {
+    const answer = deps.answers?.ofRequest(chat, request.rfc_message_id) ?? null;
+    return {
+      arrived_at: request.arrived_at,
+      from: request.from_address,
+      state: request.state,
+      proof: request.proof,
+      reason: request.reason,
+      chat: request.admit_state,
+      chat_reason: request.admit_reason,
+      sender_auth: request.sender_auth,
+      answer: answer?.state ?? null,
+      answered_at: answer?.sent_at ?? null,
+    };
+  };
+  const recent = (): MailChatDoorRecentRequest[] => requests.recent(chat, MAIL_CHAT_RECENT_REQUESTS_MAX).map(progress);
+  if (args === null || typeof args !== 'object' || !('test' in args) || !requests.test) return { requests: recent() };
+  const query = args.test;
+  const code = query && typeof query === 'object' && 'code' in query ? query.code : undefined;
+  if (!query || typeof query !== 'object'
+    || !('chat_mailbox' in query) || typeof query.chat_mailbox !== 'string'
+    || !('chat_address' in query) || (query.chat_address !== null && typeof query.chat_address !== 'string')
+    || !('ask_prefix' in query) || (query.ask_prefix !== null && typeof query.ask_prefix !== 'string')
+    || (code !== undefined && (typeof code !== 'string' || !/^[a-f0-9]{16}$/.test(code)))) {
+    throw new RpcError('bad_request', 'Invalid email chat test reference.', 400);
+  }
+  const result = requests.test({
+    chat_mailbox: query.chat_mailbox, chat_address: query.chat_address, ask_prefix: query.ask_prefix,
+    code,
+  });
+  if (result.status === 'changed') return { requests: [], test: result };
   return {
-    requests: deps.requests.recent(chat, MAIL_CHAT_RECENT_REQUESTS_MAX).map((request) => {
-      const answer = deps.answers?.ofRequest(chat, request.rfc_message_id) ?? null;
-      return {
-        arrived_at: request.arrived_at,
-        from: request.from_address,
-        state: request.state,
-        proof: request.proof,
-        reason: request.reason,
-        chat: request.admit_state,
-        chat_reason: request.admit_reason,
-        sender_auth: request.sender_auth,
-        answer: answer?.state ?? null,
-        answered_at: answer?.sent_at ?? null,
-      };
-    }),
+    requests: recent(),
+    test: result.status === 'watching'
+      ? { status: 'watching', code: result.code, request: result.request === null ? null : progress(result.request) }
+      : result,
   };
 };

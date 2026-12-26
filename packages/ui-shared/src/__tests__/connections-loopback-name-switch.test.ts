@@ -119,6 +119,17 @@ describe('a built-in provider form at a numbered loopback address says to switch
     expect(html).not.toContain(SWITCH);
   });
 
+  it('a page that has the sign-in handed back by app.recued.com says why, and what does not pass there', () => {
+    const html = renderConnectionsPage(vendorForm('quickbooks', OAUTH_CLOUD_CALLBACK_URL, { oauthCallbackHandedBack: true }));
+    expect(html).toContain('data-oauth-callback-handed-back');
+    expect(html).toContain('For a real account, QuickBooks Online sends the sign-in only to an <code>https</code> address, not to <code>localhost</code>.');
+    expect(html).toContain('Your secret and your tokens never go there.');
+    // The address is the same at any number, so there is nothing to switch.
+    expect(html).not.toContain(SWITCH);
+    // At app.recued.com itself the same address is printed, and nothing is handed back.
+    expect(renderConnectionsPage(vendorForm('quickbooks', OAUTH_CLOUD_CALLBACK_URL))).not.toContain('data-oauth-callback-handed-back');
+  });
+
   it("the setup guide's callback step says it too", () => {
     const state = vendorForm('hubspot', 'http://127.0.0.1:7717/webclient/oauth-callback.html');
     const built = buildConnectionSetupGuidePreview(

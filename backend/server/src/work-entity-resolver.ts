@@ -23,6 +23,7 @@
 
 import {
   WORK_ENTITY_KIND_SET,
+  type Asset,
   type SourceRegistration,
   type SourceTopTierKind,
   type WorkEntity,
@@ -37,6 +38,8 @@ import {
   type WorkEntityListQuery,
   type WorkEntityStore,
 } from './storage/work-entity-store.js';
+import type { AssetLoanNow } from './storage/asset-loan-store.js';
+import type { AssetServices } from './storage/asset-service-visit-store.js';
 import type { WorkEntitySourceSyncState } from './storage/work-entity-source-mirror.js';
 import { classifyWorkEntitySourceFreshness } from './work-entity-read-resolution.js';
 
@@ -91,10 +94,13 @@ export interface WorkEntityResolver {
    *  visibility as `readEntity`, applied per hit, so a stale index entry is
    *  dropped rather than served. */
   searchByText(kind: WorkEntityKind, query: string, limit: number): WorkEntity[];
-  /** The visible assets that name a holder, newest-updated first, at most `limit`
-   *  (the store's `listAssetsWithHolder`): what `work.search` matches a holder's
-   *  name against. Empty where the store cannot list them. */
+  /** The visible assets that name a holder or are out on loan, newest-updated first,
+   *  at most `limit` (the store's `listAssetsWithHolder`): what `work.search` matches a
+   *  holder's or a borrower's name against. Empty where the store cannot list them. */
   listAssetsWithHolder(limit: number): WorkEntity[];
+  /** The loan an asset is out on, and its recorded services (the store's `assetLoan` and `assetServices`). */
+  assetLoan?(asset: Pick<Asset, 'id' | 'created_at'>): AssetLoanNow | undefined;
+  assetServices?(id: string, latest: number): AssetServices | undefined;
   /** How many VISIBLE records of one kind exist, optionally within one Source.
    *  Feeds `work.search`'s query-miss hint, which must distinguish "you have no
    *  notes" from "your query matched none of your notes" — and with matching
@@ -324,6 +330,8 @@ export const createWorkEntityResolver = (
     listByKindScoped,
     searchByText,
     listAssetsWithHolder,
+    assetLoan: asset => store.assetLoan?.(asset),
+    assetServices: (id, latest) => store.assetServices?.(id, latest),
     countByKind,
     matchTextsByQuery,
     assetTypeSearchTerms: classId => store.assetTypeSearchTerms?.(classId) ?? [],

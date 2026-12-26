@@ -149,6 +149,25 @@ describe('the rows', () => {
   });
 });
 
+// 2026-12-24 — what a run does in a pack's own records, off for the owner since the install.
+describe("a pack's own records, switched off for the owner", () => {
+  it('says what it is, and one press turns on all of it', async () => {
+    const turned: unknown[] = [];
+    setChatFixActions({ grant: async () => {}, program: async (need) => { turned.push(need); } });
+    const entry_keys = ['recued-core.quote-pipeline.quote.create', 'recued-core.quote-pipeline.quote.update'];
+    const [row] = chatFixRows(answer([{ kind: 'run_need', need: {
+      kind: 'switch', step_id: 'save', ingredient_id: 'records-1f', operation_id: 'quote.create', entry_keys,
+      pack_slug: 'quote-pipeline', label: 'Quote Pipeline' } }]));
+    expect(row).toMatchObject({
+      lead: 'What this run does in Quote Pipeline is switched off for you, so it stopped there.',
+      link: { text: 'Open Quote Pipeline', href: '#packs/quote-pipeline' },
+      action: { text: 'Turn it on', done: 'It is on now.' },
+    });
+    await row!.action!.run();
+    expect(turned).toEqual([{ ingredient_id: 'records-1f', operation_id: 'quote.create', entry_keys }]);
+  });
+});
+
 describe('the block under the answer', () => {
   it('turns the switch on in one click, once, then says it is on', async () => {
     const turned: string[] = [];

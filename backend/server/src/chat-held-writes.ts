@@ -26,6 +26,7 @@
 
 import {
   captureResourceReview,
+  episodeRecordOnlyLeavesOut,
   isChatDispatchReason,
   isExecutionSource,
   isGatedActionTerminal,
@@ -86,6 +87,19 @@ export const heldWriteExpiredText = (title: string | undefined): string =>
     ? 'The action that waited for your approval'
     : `The action that waited for your approval, "${title}",`} expired before anyone answered it, `
   + 'so it was not done. Ask again if you still want it.';
+
+/** Where what a settled call made is opened, for the end of Recued's own line about it: a scheduled prompt's
+ *  conversation, a goal's page (D-419 slice 2). Said by the fixed reply and by a continuation whose model did not answer:
+ *  found live (2026-12-22), only the first had it, so a goal started while the model was down had no link. A messenger
+ *  opens no address of the app's, and a goal's page comes as a link only where one opens. */
+export const heldWriteLink = (call: { readonly tool_name: string; readonly result?: unknown; readonly source?: ExecutionSource }): string => {
+  if (call.source?.channel === 'messenger') return '';
+  const made = (call.result as { readonly result?: { readonly session_id?: unknown; readonly page?: unknown } } | null | undefined)?.result;
+  if (call.tool_name === 'schedule.run_prompt' && typeof made?.session_id === 'string' && made.session_id !== '') {
+    return `\n\n[Open scheduled conversation](#chat/session/${encodeURIComponent(made.session_id)})`;
+  }
+  return (call.tool_name === 'goal.start' || call.tool_name === 'goal.tell') && typeof made?.page === 'string' && made.page.startsWith('[') ? `\n\n${made.page}` : '';
+};
 
 const isExpiredSettlement = (settled: PreflightRunSettled): boolean =>
   settled.result !== null && typeof settled.result === 'object'
@@ -296,7 +310,8 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
     // nothing more is said of it (a deny that won the race to its ask settles here too).
     if (plan.hold?.replaced_at !== undefined) return true;
     const at = now();
-    const title = tier1CallTitle(plan.tool, plan.args);
+    // 2026-12-16 (D-342 §81) — by the names its ask was given, as its card reads: "Approved: Mark a milestone reached."
+    const title = tier1CallTitle(plan.tool, plan.args, plan.value_labels);
     const source = isExecutionSource(settled.execution_source) ? settled.execution_source : undefined;
     if (isExpiredSettlement(settled)) {
       // Nothing ran: the card says it expired, and the chat hears it, as a refusal is told.
@@ -388,14 +403,8 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
       console.error(`[chat] held write settlement for plan ${plan.plan_id} was not recorded`, error);
     }
     if (source !== undefined) {
-      let content = mailChatFollowUpText(outcome, title, detail);
-      if (outcome === 'succeeded' && plan.tool === 'schedule.run_prompt') {
-        const envelope = settled.result as { result?: { session_id?: unknown } } | undefined;
-        const session = envelope?.result?.session_id;
-        if (typeof session === 'string' && session.length > 0) {
-          content += `\n\n[Open scheduled conversation](#chat/session/${encodeURIComponent(session)})`;
-        }
-      }
+      const content = mailChatFollowUpText(outcome, title, detail)
+        + (outcome === 'succeeded' ? heldWriteLink({ tool_name: plan.tool, result: settled.result, source }) : '');
       await continueOrReply(plan, settled,
         outcome === 'succeeded' ? 'ran' : outcome === 'denied' ? 'refused' : 'failed',
         title, source, content);
@@ -532,7 +541,7 @@ export const createHeldPlanAskAnswerer = (
 export const createHoldTier1Write = (
   getDeps: () => RawOpDispatchDeps | undefined,
 ): NonNullable<ChatOrchestratorDeps['holdTier1Write']> =>
-  async ({ tool, args, plan_id, run_id, session_id, turn_id, execution_source, contract_snapshot, value_labels, memory_conflicts, change_in_chat, defer_ask,
+  async ({ tool, args, plan_id, run_id, session_id, turn_id, time_zone, execution_source, contract_snapshot, value_labels, memory_conflicts, change_in_chat, defer_ask,
     waits_for_its_time, held_details, ai_automation_rows, ai_automation_names }) => {
     const deps = getDeps();
     if (deps === undefined) return { held: false, reason: 'execute_deps_unavailable' };
@@ -545,6 +554,7 @@ export const createHoldTier1Write = (
       runId: run_id,
       sessionId: session_id,
       ...(turn_id !== undefined ? { turnId: turn_id } : {}),
+      ...(time_zone !== undefined ? { timeZone: time_zone } : {}),
       ...(value_labels !== undefined ? { valueLabels: value_labels } : {}),
       ...(memory_conflicts !== undefined ? { memoryConflicts: memory_conflicts } : {}),
       ...(change_in_chat !== undefined ? { changeInChat: change_in_chat } : {}),
@@ -668,11 +678,15 @@ export const HELD_WRITE_WITHDRAWN_NOTES: Readonly<Record<ChatPlanWithdrawal, str
   owner_answered: 'Withdrawn: you answered in the thread yourself.',
   taken_over: 'Withdrawn: you took the case over.',
   newer_message: 'Withdrawn: the customer wrote again before it went.',
+  goal_over: 'Withdrawn: Recued no longer works on the goal it was for.',
+  goal_moved_on: 'Withdrawn: the goal it was for no longer needs it.',
 };
 const WITHDRAWN_STATUS: Readonly<Record<ChatPlanWithdrawal, string>> = {
   owner_answered: 'Withdrawn before it was answered: the owner answered in the thread; nothing ran.',
   taken_over: 'Withdrawn before it was answered: the owner took the case over; nothing ran.',
   newer_message: 'Withdrawn before it was answered: the customer wrote again; nothing ran.',
+  goal_over: 'Withdrawn before it was answered: Recued no longer works on the goal it was for; nothing ran.',
+  goal_moved_on: 'Withdrawn before it was answered: the goal it was for no longer needed it; nothing ran.',
 };
 
 /** Cancel a single write's ask first. A click that already won owns the outcome. A pack approval
@@ -741,12 +755,15 @@ export const createDayRecordReplacer = (deps: {
   readonly withdraw: (plan: ChatPlanProposal) => Promise<'withdrawn' | 'raced'>;
 }) => async (call: { tool: string; args: Record<string, unknown>; run_id: string }): Promise<void> => {
   if (call.tool !== 'episode.record' || typeof call.args.day !== 'string') return;
+  // 2026-12-25 (D-343 §10.66) — one that only takes something off the day is no version of its record: neither replaces the
+  //   other, or a whole evening, or what they wanted left out, would be lost.
+  if (episodeRecordOnlyLeavesOut(call.args)) return;
   const held = await deps.plans.findByHoldRun?.(call.run_id);
   if (held === undefined) return;
   for (const earlier of await deps.plans.listPending(held.session_id)) {
     const args = earlier.args !== null && typeof earlier.args === 'object' ? earlier.args as Record<string, unknown> : undefined;
     if (earlier.tool !== 'episode.record' || earlier.hold === undefined || earlier.hold.run_id === call.run_id
-      || earlier.status !== 'proposed' || args?.day !== call.args.day) continue;
+      || earlier.status !== 'proposed' || args?.day !== call.args.day || episodeRecordOnlyLeavesOut(args)) continue;
     try { await deps.withdraw(earlier); }
     catch (error) { console.error(`[chat] replacing the earlier record of ${String(call.args.day)} failed`, error); }
   }

@@ -10,7 +10,6 @@ import {
   incidentRankOf,
   isAiAutomationTurnSource,
   isGovernmentDomain,
-  lookalikeDomainOf,
   newDishAiAutomation,
   parseDishAiAutomation,
   recipeDeclaresAiAutomation,
@@ -125,15 +124,6 @@ describe('the floors and the rank (§2; rulings 11, 14)', () => {
     expect(incidentRankOf({ rated: 'critical', case_rated_max: 'normal', floors: [] })).toBe('critical');
   });
 
-  it('a lookalike is a domain a character or two from a contact\'s, never the same one, and never a short one', () => {
-    expect(lookalikeDomainOf('paypa1.com', ['paypal.com'])).toBe('paypal.com');
-    expect(lookalikeDomainOf('shop-example.com', ['shopexample.com'])).toBe('shopexample.com');
-    expect(lookalikeDomainOf('paypal.com', ['paypal.com', 'paypa1.com'])).toBeUndefined();
-    expect(lookalikeDomainOf('pa-y-pal.com', ['paypal.com'])).toBe('paypal.com');
-    expect(lookalikeDomainOf('paypal-help.com', ['paypal.com'])).toBeUndefined();
-    expect(lookalikeDomainOf('ab.io', ['ac.io'])).toBeUndefined();
-  });
-
   it('a government\'s domain is one under a suffix only a government registers, its own name never enough', () => {
     for (const domain of ['hmrc.gov.uk', 'justice.gov.uk', 'irs.gov', 'courts.ca.gov', 'impots.gouv.fr', 'sat.gob.mx',
       'ato.gov.au', 'met.police.uk', 'ird.govt.nz', 'cra-arc.gc.ca', 'estv.admin.ch', 'army.mil', 'ec.europa.eu', 'HMRC.GOV.UK.']) {
@@ -185,6 +175,23 @@ describe('what the turn may call (§6, §7)', () => {
     expect(aiAutomationTurnAdmitsCall('work.create', { title: 'Call Ana back' }, attached)).toBe(true);
     expect(aiAutomationTurnAdmitsCall('case.reply', { body: 'Thanks, Ana.' }, attached)).toBe(true);
     expect(aiAutomationTurnAdmitsCall('mail.read', { slug: 'work', record_id: 'mail:1' }, attached)).toBe(true);
+    // The rest of a long one, as its read says to ask for it (until 2026-12-25 a second page was refused).
+    expect(aiAutomationTurnAdmitsCall('mail.read', { slug: 'work', record_id: 'mail:1', offset: 24000, read_version: 'a'.repeat(64) }, attached)).toBe(true);
+  });
+
+  it('and an earlier email of its conversation, only as its host says of that very one', () => {
+    const asked: unknown[] = [];
+    const earlier = (ref: { slug: string; record_id: string }) => { asked.push(ref); return ref.record_id === 'mail:0'; };
+    const admits = (args: Record<string, unknown>, tool = 'mail.read') => aiAutomationTurnAdmitsCall(tool, args, attached, undefined, earlier);
+    expect(admits({ slug: 'work', record_id: 'mail:0' })).toBe(true);
+    expect(admits({ slug: 'work', record_id: 'mail:2' })).toBe(false);
+    expect(asked).toEqual([{ slug: 'work', record_id: 'mail:0' }, { slug: 'work', record_id: 'mail:2' }]);
+    // Never asked for anything that is not one email, by its mailbox and id, nor for another tool.
+    expect(admits({ slug: 'work', record_id: 'mail:0', thread: true })).toBe(false);
+    expect(admits({ record_id: 'mail:0' })).toBe(false);
+    expect(admits({ slug: 'work' })).toBe(false);
+    expect(admits({ slug: 'work', record_id: 'mail:0' }, 'mail.search')).toBe(false);
+    expect(asked).toHaveLength(2);
   });
 
   it('never the owner\'s other mail, nor a read with anything more than the email, nor any other tool', () => {

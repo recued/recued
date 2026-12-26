@@ -66,6 +66,8 @@ const ask = (ask_id: string, over: Partial<ServerPendingAsk> = {}): ServerPendin
 const ASKS = [
   ask('a1', { details: [
     { label: 'Reply', value: REPLY, ai_written: true }, { label: 'To', value: 'ana@shop.example' }, { label: 'Thread', value: '“Quick question”' },
+    // 2026-12-24 — what its card keeps under "The technical bits" is not listed here.
+    { label: 'Its grid', value: 'Ask until learned, from Balanced', detail: true },
   ] }),
   ask('a2', { details: [{ label: 'To', value: 'bo@shop.example' }] }),
   ask('a3', { title: '  ' }),

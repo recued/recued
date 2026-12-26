@@ -29,7 +29,7 @@ import { renderBlockEmpty, renderBlockError } from './block-error.js';
 /** Fallback disclosure title when the section authored no `label`. */
 const UNLABELLED = 'Data';
 
-export const renderJsonBlock = (data: unknown, label?: string): string => {
+export const renderJsonBlock = (data: unknown, label?: string, listNote?: string): string => {
   if (data === null || data === undefined) return renderBlockEmpty('json');
 
   let json: string | undefined;
@@ -50,7 +50,7 @@ export const renderJsonBlock = (data: unknown, label?: string): string => {
   return `
     <div class="block json-block">
       <details class="json-details">
-        <summary class="json-summary">${e(title)}</summary>
+        <summary class="json-summary">${e(title)}${listNote ? `<br>${e(listNote)}` : ''}</summary>
         <pre class="json-content">${e(json)}</pre>
       </details>
     </div>

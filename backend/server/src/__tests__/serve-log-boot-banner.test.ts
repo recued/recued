@@ -58,28 +58,28 @@ const widths = (lines: string[]): Set<number> => new Set(lines.map((l) => [...l]
 describe('renderBootBanner', () => {
   // ── Auto-PII posture warning ────────────────────────────────────────
   //
-  // `RECUED_AUTO_PII=off` disables dispatch-seam PII aliasing. Before this
+  // `privacy.auto_pii_protection` off hides nobody from an AI. Before this
   // block its ONLY trace was the ABSENCE of auto-protection claims in recipe
   // disclosures — a negative signal an operator would never notice, on a
   // server that from the terminal looks exactly like a protected one.
 
   it('warns on EVERY boot while auto-PII is disabled', () => {
     const output = renderBootBanner(opts({ autoPiiDisabled: true }));
-    expect(output).toContain('PII aliasing is OFF');
+    expect(output).toContain('Hiding people from the AI is OFF');
     // Points at the SETTING the owner can act on, not a variable they cannot.
     expect(output).toContain('Settings');
     // Names the consequence, not just the flag — an operator reading this
     // should not have to know what "auto-PII" aliases.
-    expect(output).toContain('WITHOUT aliasing');
+    expect(output).toContain('hand names, addresses and phone numbers to the AI');
   });
 
   it('says NOTHING about auto-PII when protection is on', () => {
     // The positive case: without it, a banner that unconditionally printed the
     // warning would satisfy the assertion above and be strictly worse than
     // silence — a standing false alarm teaches operators to ignore the block.
-    expect(renderBootBanner(opts({ autoPiiDisabled: false }))).not.toContain('PII aliasing is OFF');
+    expect(renderBootBanner(opts({ autoPiiDisabled: false }))).not.toContain('Hiding people from the AI is OFF');
     // Absent (the common shape — callers predating the field) must also be quiet.
-    expect(renderBootBanner(opts())).not.toContain('PII aliasing is OFF');
+    expect(renderBootBanner(opts())).not.toContain('Hiding people from the AI is OFF');
   });
 
   it('keeps the box aligned when the warning renders (it sits OUTSIDE the box)', () => {

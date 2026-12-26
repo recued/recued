@@ -78,6 +78,11 @@ describe('what the digest counts (§8)', () => {
     // another automation's.
     act(ana, NOW - HOUR, decided(1, 'run'));
     act(ana, NOW - HOUR, decided(4, 'run', { rehearsal: true }));
+    // 2026-12-25 — nor one that failed, or became a draft: neither was done.
+    for (const outcome of ['failed', 'withdrawn'] as const) {
+      const { case_id, turn_id, tool_name, args_hash } = act(ana, NOW - HOUR, decided(4, 'run'));
+      expect(store.ranOtherwise({ case_id, turn_id, tool_name, args_hash }, outcome)).toMatchObject({ outcome });
+    }
     const approved = act(ana, NOW - HOUR, decided(4, 'ask'));
     expect(store.settleAction(approved.action_id, 'approved')).toBe(true);
     act(ana, NOW - HOUR, decided(4, 'ask'));

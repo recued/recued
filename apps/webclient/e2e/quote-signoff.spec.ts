@@ -2,6 +2,7 @@ import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { expect, test, type Page } from '@playwright/test';
 import type {} from './harness/quote-signoff-harness.js';
 import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 const BASE = `${process.env.E2E_SIGNOFF_HARNESS_URL ?? HARNESS_ORIGIN}/quote-signoff-harness.html`;
 const fill = async (page: Page, scope = 'Three drawings. <img src=x onerror=alert(1)>') => {
@@ -23,9 +24,11 @@ test('freezes and shows the full scope, blocks duplicate submissions, and publis
   expect(await count(page, 'reception.signoff.prepare')).toBe(1);
   await page.evaluate(() => window.__quoteSignoff.release());
   const preview = page.locator('[data-signoff-preview]');
-  await expect(preview).toContainText('120.0000 GBP total'); await expect(preview).toContainText('<img src=x onerror=alert(1)>');
+  await expect(preview).toContainText('£120.00 in total'); await expect(preview).toContainText('<img src=x onerror=alert(1)>');
   await expect(preview.locator('img')).toHaveCount(0);
   await page.getByRole('button', { name: 'Publish sign-off link' }).click();
+  await showSecretLink(page.getByLabel('Customer sign-off link', { exact: true }),
+    page.locator('[data-customer-link-share]').getByRole('button', { name: 'Show the link', exact: true }));
   await expect(page.getByLabel('Customer sign-off link', { exact: true })).toHaveValue('https://studio.example.test/r/signoff/fixture-token');
   const published = await page.evaluate(() => window.__quoteSignoff.calls.filter((call) => call.method === 'reception.signoff.publish'));
   expect(published).toEqual([{ method: 'reception.signoff.publish', payload: {
@@ -88,13 +91,13 @@ test('offers a staged invoice plan and requires a new preview after its terms ch
   const prepare = page.getByRole('button', { name: 'Prepare sign-off preview', exact: true });
   const preview = page.locator('[data-signoff-preview]');
   await prepare.click();
-  await expect(preview).toContainText('Deposit: 40.0000 GBP');
-  await expect(preview).toContainText('Balance: 80.0000 GBP after completion');
+  await expect(preview).toContainText('Deposit: £40.00, due 10 November 2026');
+  await expect(preview).toContainText('The rest: £80.00, invoiced once you have confirmed');
   expect(await page.evaluate(() => window.__quoteSignoff.calls.find(call => call.method === 'reception.signoff.prepare')?.payload))
     .toMatchObject({ invoice_ref: 'INV-101', billing: { deposit_amount: '40', deposit_vat_amount: '5',
       balance_invoice_ref: 'INV-BALANCE', balance_due_days: 7 } });
   await page.getByLabel('Deposit including VAT', { exact: true }).fill('50');
   await expect(preview).toBeEmpty();
   await prepare.click();
-  await expect(preview).toContainText('Balance: 70.0000 GBP after completion');
+  await expect(preview).toContainText('The rest: £70.00, invoiced once you have confirmed');
 });

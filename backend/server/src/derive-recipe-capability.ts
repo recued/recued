@@ -191,10 +191,10 @@ export const deriveRecipeCapability = (
      *  id the op-admission gate checks for it. A DOOR's derivation sets it
      *  ({@link deriveResolvedRecipeCapability}): a door grants exactly these ids.
      *
-     *  ⛔ OFF FOR A RISK PRICE WITH NO CATALOG RESOLVER (`recipeTopRisk`, D-247's install
-     *  seed). There a lowered recipe's catalog steps contribute no op, so its kernel steps
-     *  alone would price "read the mail, then unlock the door" at `read`, and "Read only"
-     *  would enable it. A closure with no op prices `null`, which closes it. */
+     *  ⛔ NEVER FOR WHAT A RECIPE MAY DO AT MOST. With no `resolveOp` a lowered recipe's
+     *  catalog steps contribute no op, so its kernel steps alone would say "read the mail,
+     *  then unlock the door" only reads. That question is `recipeTopRisk`'s (D-247 D15.1),
+     *  where one step it cannot place makes the whole recipe unknown. */
     readonly kernelStepOps?: boolean;
   },
 ): RecipeCapabilityDerivation => {

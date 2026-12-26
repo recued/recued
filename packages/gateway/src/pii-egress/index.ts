@@ -21,7 +21,6 @@ export {
   restoreForDisplayWithAuthority,
   restoreArgsForApproval,
   restoreArgsForApprovalWithAuthority,
-  restoreArgsAndKeysForApproval,
   restoreArgsAndKeysForApprovalWithAuthority,
   restoreArgKeysForApprovalWithAuthority,
   deriveRequestRestoreAuthority,

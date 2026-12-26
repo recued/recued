@@ -46,3 +46,8 @@ export const SERVER_VERSION: string =
   typeof __RECUED_SERVER_VERSION__ !== 'undefined'
     ? __RECUED_SERVER_VERSION__
     : versionFromPackageJson() ?? process.env.npm_package_version ?? '0.0.0';
+
+/** Did `scripts/build.mjs` make this server? Every owner's is built, from a source checkout too
+ *  (`recued-docs/content/setup/install-server.md`, "From source"). One that runs its `.ts` files is a
+ *  test, or somebody working on Recued. */
+export const SERVER_IS_BUILT: boolean = typeof __RECUED_SERVER_VERSION__ !== 'undefined';

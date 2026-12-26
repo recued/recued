@@ -250,21 +250,23 @@ export interface SqliteTlsDomainHealthCheckRow extends TLSDomainCertListEntry {
 }
 
 /** Public surface of the SQLite-backed store. Same shape as the W3.2
- *  abstract `TLSDomainStore` contract plus the production-only
- *  `warmCache()` extension that bin.ts calls after vault unlock to
- *  pre-decrypt every per-domain private key into the in-RAM cache.
- *  The synchronous `lookup()` path consults that cache (not the
- *  AEAD-encrypted blob) so per-handshake SNICallback dispatch stays
- *  off the event loop. */
+ *  abstract `TLSDomainStore` contract, plus `prepare()`.
+ *
+ *  ⛔ `lookup()` is synchronous and reads the private key from memory, where
+ *  only this process's own `upload()` puts it. So after a restart it finds
+ *  NOTHING until the key was decrypted again: ask `prepare()` first wherever a
+ *  stored certificate may be older than the process. */
 export interface SqliteTlsDomainStore extends TLSDomainStore {
-  /** Walk every persisted domain row and decrypt the private key into
-   *  the in-RAM cache. Returns `{ warmed, locked }`:
-   *    - `warmed` — the count of domains successfully decrypted.
-   *    - `locked` — true iff the vault was locked at any point during
-   *      the walk; production callers surface this in the boot banner
-   *      + the Reachability Doctor's TLS block.
-   *  Idempotent — re-warm after upload/remove invalidates is cheap. */
-  warmCache(): Promise<{ warmed: number; locked: boolean }>;
+  /** Decrypt `domain`'s private key into memory, if it is not there yet, so
+   *  that `lookup()` finds the certificate. Does nothing for a domain this
+   *  store does not hold, a row that cannot be decrypted, or while the vault is
+   *  locked; the next call tries again. Never throws.
+   *
+   *  ⛔ There is no "warm everything at boot" beside it. There was one until
+   *  2026-12-25, `warmCache()`, whose comments said the boot path calls it, and
+   *  nothing did: after every restart no certificate was served and none could
+   *  be renewed (D-425 § 3). Whoever needs a key asks for it. */
+  prepare(domain: string): Promise<void>;
   /** D-148 FU2 — enumerate every persisted domain row WITH the public
    *  cert + chain bytes, for the Reachability Doctor's per-domain
    *  health rollup. Private key material is NEVER included (the
@@ -289,11 +291,9 @@ export const createSqliteTlsDomainStore = (
     acceptSelfSigned = false,
   } = options;
 
-  // Per-domain decrypted-private-key cache. Per-handshake `lookup` must
-  // be synchronous; we warm the cache on `upload` (we already have the
-  // plaintext at that point) and lazy-warm on first sync `lookup` via
-  // the row's plaintext fallback path. The cache invalidates on
-  // upload/remove.
+  // Per-domain decrypted-private-key cache. `lookup` must be synchronous;
+  // `upload` fills it (it already has the plaintext) and `prepare` does for a
+  // certificate from before this process. It follows every upload and remove.
   const decryptedCache = new Map<string, string>();
 
   const insertOrReplaceStmt = db.prepare(`
@@ -429,13 +429,8 @@ export const createSqliteTlsDomainStore = (
     if (!row) return null;
     let private_key_pem = decryptedCache.get(canonical);
     if (private_key_pem === undefined) {
-      // Cache miss — the row's encrypted blob is here, but the public
-      // SNICallback contract is sync. We CANNOT await `decrypt` here;
-      // a missed cache entry means this row has not been warmed since
-      // boot. The boot path warms every row via `warmCache()` (called
-      // explicitly from bin.ts). Until that runs the lookup returns
-      // null + the listener closes the connection — safer than
-      // serving a wrong cert.
+      // The row is here, its key is not decrypted yet, and this call cannot
+      // wait for that: `prepare()` first.
       return null;
     }
     if (!isKnownSource(row.source)) return null;
@@ -489,51 +484,34 @@ export const createSqliteTlsDomainStore = (
     decryptedCache.delete(canonical);
   };
 
-  const warmCache = async (): Promise<{ warmed: number; locked: boolean }> => {
-    const rows = listStmt.all() as DomainRow[];
-    let warmed = 0;
-    for (const row of rows) {
-      if (decryptedCache.has(row.domain)) {
-        warmed += 1;
-        continue;
-      }
-      try {
-        const pem = await decodePrivateKeyFromStorage(
-          row.private_key_encrypted,
-          row.domain,
-          getKey,
-        );
-        decryptedCache.set(row.domain, pem);
-        warmed += 1;
-      } catch (err) {
-        if (err instanceof TlsDomainVaultLockedError) {
-          // Vault locked — we cannot warm any row's private key. Bail
-          // out so the caller (bin.ts) can surface the locked state +
-          // the listener can decide whether to bind plaintext or
-          // refuse to bind public until vault is unlocked.
-          return { warmed, locked: true };
-        }
-        // Other decode failures (tampered row / corrupted file) leave
-        // the entry out of the cache so `lookup` returns null + the
-        // listener closes the connection cleanly. The store does not
-        // throw — surfacing the row drop is the Reachability Doctor's
-        // job in a follow-up slice.
-        continue;
-      }
+  const prepare = async (domain: string): Promise<void> => {
+    const canonical = canonicalizeDomain(domain);
+    if (decryptedCache.has(canonical)) return;
+    const row = getDomainStmt.get({ domain: canonical }) as DomainRow | undefined;
+    if (!row) return;
+    let pem: string;
+    try {
+      pem = await decodePrivateKeyFromStorage(row.private_key_encrypted, row.domain, getKey);
+    } catch {
+      // The vault is locked, or the row was tampered with: no key, so `lookup`
+      // keeps finding nothing and the listener closes the connection.
+      return;
     }
-    return { warmed, locked: false };
+    // ⛔ An upload or a removal can have happened meanwhile, and its answer is
+    // the newer one: the old key beside the new certificate serves nobody.
+    const latest = getDomainStmt.get({ domain: canonical }) as DomainRow | undefined;
+    if (latest?.private_key_encrypted === row.private_key_encrypted) decryptedCache.set(canonical, pem);
   };
 
   // The store implements the W3.2 abstract `TLSDomainStore` contract +
-  // the W3.6 `warmCache()` production extension + the D-148 FU2
-  // `listForHealthCheck()` rollup feeder (see SqliteTlsDomainStore for
-  // documentation).
+  // `prepare()` + the D-148 FU2 `listForHealthCheck()` rollup feeder (see
+  // SqliteTlsDomainStore for documentation).
   return {
     upload,
     lookup,
     list,
     remove,
-    warmCache,
+    prepare,
     listForHealthCheck,
   };
 };

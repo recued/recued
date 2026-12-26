@@ -8,7 +8,7 @@ const result = (value = 'about 25 meters'): Extract<ChatDispatchResult, { ok: tr
   const entity = { kind: 'asset', source_id: 'recued.asset', attributes: { length: value }, readings: {} };
   const source = sourceCitation({ kind: 'asset', asset_id: args.id }, 'Hose', sourceReadVersion(entity), 1000);
   return { ok: true, source_citations: [source], result: { found: true, entity,
-    source_freshness: { source_id: 'recued.asset', state: 'local' }, plan: { action: 'local' }, ...sourceCitationHint(source) } };
+    source_freshness: { source_id: 'recued.asset', state: 'local' }, plan: { action: 'local' }, ...sourceCitationHint(source, 'internal_function_call') } };
 };
 const packet = (value: ChatDispatchResult, callArgs: unknown = args) => JSON.stringify({ prior_tool_calls: [
   { tool_name: 'work.read', status: 'ok', args: callArgs, result: value.ok ? value.result : undefined },

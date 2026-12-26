@@ -19,6 +19,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { CONNECTION_AUTH_TYPES } from '@recued/contracts';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -57,14 +58,18 @@ afterEach(() => {
 });
 
 describe('ensureConnectionSchema', () => {
-  it('upgrades the legacy credential auth CHECK without losing attempt history, indexes or triggers (D-322)', () => {
+  it.each([
+    ['the first list', "'bearer','oauth2_refresh'"],
+    // Without `request_signature` and `body_field`, which the contract already had.
+    ['the list shipped until D-418', "'none', 'bearer', 'basic', 'header', 'query', 'oauth2_refresh', 'oauth2_client_credentials', 'atproto_session', 'managed_oauth'"],
+  ])('upgrades the legacy credential auth CHECK without losing attempt history, indexes or triggers (D-322): %s', (_name, shipped) => {
     const legacy = new Database(':memory:');
     try {
       legacy.exec(`CREATE TABLE connection_credential_rotation_attempts (
         attempt_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending','failed','succeeded')),
         started_at INTEGER NOT NULL, finished_at INTEGER, verified_at INTEGER,
-        auth_type TEXT CHECK (auth_type IS NULL OR auth_type IN ('bearer','oauth2_refresh')),
+        auth_type TEXT CHECK (auth_type IS NULL OR auth_type IN (${shipped})),
         access_expires_at INTEGER, failure_reason TEXT
       );
       CREATE INDEX custom_attempt_lookup ON connection_credential_rotation_attempts(name,status);
@@ -83,6 +88,8 @@ describe('ensureConnectionSchema', () => {
       legacy.prepare("UPDATE connection_credential_rotation_attempts SET auth_type='managed_oauth' WHERE attempt_id='old-pending'").run();
       expect(legacy.prepare('SELECT * FROM attempt_events').all()).toEqual([{ attempt_id: 'old-pending' }]);
       expect(() => legacy.prepare("UPDATE connection_credential_rotation_attempts SET auth_type='invented' WHERE attempt_id='old-pending'").run()).toThrow('CHECK');
+      const record = legacy.prepare("UPDATE connection_credential_rotation_attempts SET auth_type=? WHERE attempt_id='old-pending'");
+      for (const type of CONNECTION_AUTH_TYPES) expect(() => record.run(type), type).not.toThrow();
     } finally { legacy.close(); }
   });
   it('creates the connections table + 2 indexes idempotently', () => {

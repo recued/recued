@@ -133,9 +133,12 @@ describe('D-343 slice 2 — the chat records a day in one call', () => {
     expect([isWriteRuleTool('episode.record'), writeRuleScopeOf('episode.record', day)]).toEqual([true, '']);
     expect(await f.record(day, approved)).toEqual({ ok: true, result: { recorded: 5, day: '2026-11-06', records: [
       { title: 'Did the call with Ana', outcome: 'done' }, { title: 'Haircut, Ana cut it', outcome: 'done' }, { title: 'Booked the dentist', outcome: 'done' },
-      { title: 'Spanish', outcome: 'skipped' }, { title: 'Went for a walk', outcome: 'done' }], ticked_off: ['Booked the dentist'] } });
+      { title: 'Spanish', outcome: 'skipped' }, { title: 'Went for a walk', outcome: 'done' }], ticked_off: ['Book the dentist', 'Haircut'],
+      next: 'What is in ticked_off is closed, any date that goes with it too: make no other call for it.' } });
     // The owner, 2026-11-14 — one approval for the day: the task recorded as done is ticked off by it.
     expect(f.work.readTask(task.id)?.done).toBe(true);
+    // 2026-12-24 (D-343 §10.61) — and the booking completed; the call and the pursuit are nothing a day closes.
+    expect(f.work.readBooking(haircut.id)?.lifecycle_state).toBe('completed');
     // Friday closed on Saturday: done on Friday, at its last moment on the owner's clock (Dublin is UTC
     // in November), not when the record was approved.
     expect(f.work.readTask(task.id)?.completed_at).toBe(Date.parse('2026-11-07T00:00:00Z') - 1);
@@ -156,6 +159,22 @@ describe('D-343 slice 2 — the chat records a day in one call', () => {
     expect(saved.get('Booked the dentist')).toMatchObject({ outcome: 'done', when: friday, subjects: [taskRef], evidence: [taskRef], people: [] });
     expect(saved.get('Spanish')).toMatchObject({ outcome: 'skipped', when: friday, subjects: [f.spanishRef] });
     expect(saved.get('Went for a walk')).toMatchObject({ outcome: 'done', when: friday, subjects: [], evidence: [], people: [] });
+  });
+  // 2026-12-25 — found by a test run at 1 in the morning, whose booking of two hours before began the day before.
+  it('keeps what ran past midnight on the day it is recorded for', async () => {
+    const f = harness(); const at = (iso: string) => Date.parse(`${iso}:00Z`);
+    const book = async (title: string, from: string, to: string) => ({ title, outcome: 'done', item: { collection: 'booking',
+      id: (await f.dispatchers.bookingCreate({ title, slot_start_at: at(from), slot_end_at: at(to) } as never)).booking.id } });
+    const [concert, fair, dinner] = [await book('Concert', '2026-11-05T22:00', '2026-11-06T01:00'),
+      await book('Book fair', '2026-11-03T09:00', '2026-11-06T17:00'), await book('Dinner', '2026-11-05T21:00', '2026-11-06T00:30')];
+    await f.record({ day: '2026-11-06', ...DUBLIN, records: [concert, fair] }, approved);
+    await f.record({ day: '2026-11-05', ...DUBLIN, records: [dinner] }, approved);
+    const kept = (day: string) => f.deps.getClosingRecords!()!.recorded(day, 'Europe/Dublin').map(({ title }) => title).sort();
+    expect(['2026-11-03', '2026-11-05', '2026-11-06'].map(kept)).toEqual([[], ['Dinner'], ['Book fair', 'Concert']]);
+    // The part of each from that day on; what began that day has its whole time, its end past midnight too.
+    const when = new Map(f.history.episodes().map((episode) => [episode.title, episode.when])); const friday = at('2026-11-06T00:00');
+    expect([when.get('Concert'), when.get('Book fair'), when.get('Dinner')]).toEqual([{ from: friday, to: at('2026-11-06T01:00') },
+      { from: friday, to: at('2026-11-06T17:00') }, { from: at('2026-11-05T21:00'), to: at('2026-11-06T00:30') }]);
   });
   it('keeps one record per item per day, and closes today up to now', async () => {
     const f = harness();
@@ -467,7 +486,7 @@ describe('2026-11-30 (the season drive) — a record says something of each purs
     expect(refused.detail).toBe('episode.record: the evening of 2026-11-07 asked them about Run a half marathon '
       + `{"collection":"asset","id":"${run.id}"}, and no record here is about it. If they said anything about it, even in passing `
       + '("no run today" is skipped), add it, done or skipped, in their words, with its ref as `item`. If they said nothing of it, '
-      + `name it in \`left_out\`: [{"collection":"asset","id":"${run.id}"}].`);
+      + `or said to leave it out, name it in \`left_out\`: [{"collection":"asset","id":"${run.id}"}].`);
     // Nothing remembered: the same call is refused again.
     expect(await checkEpisodeRecord(f.deps, day, inChat)).toMatchObject({ ok: false });
     // 2026-12-11 (D-342 §56 slice 2) — a record of it on another day says so: it is that day's, not the evening's (live, the
@@ -492,12 +511,17 @@ describe('2026-11-30 (the season drive) — a record says something of each purs
   it('refuses a left_out that names no pursuit worked toward that day; asks nothing of a day its evening did not ask, or of one not asked', async () => {
     const f = harness();
     const run = asked(f, 'Run a half marathon');
+    // 2026-12-25 (D-343 §10.66) — something else is left out of the day as it is, and says nothing of the run.
     expect(await checkEpisodeRecord(f.deps, { ...day, left_out: [f.callRef] }, inChat))
-      .toMatchObject({ ok: false, detail: expect.stringContaining("left_out[0] is one of their pursuits' `ref`") });
+      .toMatchObject({ ok: false, detail: expect.stringContaining('asked them about Run a half marathon') });
+    expect(await checkEpisodeRecord(f.deps, { ...day, left_out: [f.callRef, ref(run.id)] }, inChat)).toBeNull();
+    expect(await checkEpisodeRecord(f.deps, { ...day, left_out: [{}] }, inChat))
+      .toMatchObject({ ok: false, detail: expect.stringContaining('left_out[0] is the `ref` of one of their pursuits, or of something the day keeps as skipped') });
     expect(await checkEpisodeRecord(f.deps, { ...day, left_out: [f.spanishRef] }, inChat))
       .toMatchObject({ ok: false, detail: expect.stringContaining('left_out[0] names no pursuit they were working toward on 2026-11-07') });
     expect(await checkEpisodeRecord(f.deps, { ...day, left_out: ref(run.id) }, inChat))
-      .toMatchObject({ ok: false, detail: expect.stringContaining('`left_out` lists the pursuits they said nothing of') });
+      .toMatchObject({ ok: false,
+        detail: expect.stringContaining('`left_out` lists the pursuits they said nothing of or said to leave out') });
     // Friday's evening did not ask about it; a pursuit asked on Friday is not Saturday's.
     expect(await checkEpisodeRecord(f.deps, { ...day, day: '2026-11-06' }, inChat)).toBeNull();
     asked(f, 'Read more', {}, '2026-11-06');
@@ -518,7 +542,8 @@ describe('2026-11-30 (the season drive) — a record says something of each purs
     expect(refused.detail).toContain(`Pursuit in Yours {"collection":"asset","id":"${piano.id}"}`);
     expect(refused.detail).not.toContain('Learn piano');
     expect(refused.detail).toContain('and no record here is about them. If they said anything about one,');
-    expect(refused.detail).toContain('If they said nothing of one, name it in `left_out` by its ref.');
+    expect(refused.detail)
+      .toContain('If they said nothing of one, or said to leave one out, name it in `left_out` by its ref.');
     // As the chat's registry wires it: refused, then with one about the run and the piano left out, its ask says so.
     const inputs = buildChatToolRegistryInputs(f.deps);
     expect(await inputs.tier1Checks['episode.record'](day, inChat)).toMatchObject({ ok: false });
@@ -570,6 +595,28 @@ describe('2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda h
       .toEqual({ Done: ['30 minutes of piano'], 'Counts toward': ['Learn piano'] });
     expect(await f.record(day, approved)).toMatchObject({ ok: true, result: { recorded: 1, counts_toward: ['Learn piano'] } });
     expect(f.history.episodes()[0]!.subjects).toEqual([{ collection: 'asset', id: learn.id }]);
+  });
+
+  it('says beside them what their progress reads, and that a record changes none of it (2026-12-19)', async () => {
+    // deepseek-flash, its thinking off, read `counts_toward` alone as the progress counted ("counted toward Learn Spanish
+    // for Seville") and never set the owner's "That's 1 of 30".
+    const f = harness();
+    const learn = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner:user-1' }, name: 'Learn piano',
+      class_id: 'pursuit', readings: { progress: { value: 12, unit: 'hours', as_of: NOW - DAY, evidence: [] } } } as never, NOW - DAY);
+    const note = (reads: string, them = 'it') => `${reads}A record counts the day and changes no progress: if the user gave a new number for ${them}, `
+      + 'update it with work.update now; if they gave none, leave it.';
+    expect(await f.record(piano('30 minutes of piano'), approved)).toMatchObject({ ok: true,
+      result: { counts_toward: ['Learn piano'], progress: note('Learn piano reads 12 hours. ') } });
+    expect(f.work.readAsset(learn.id)!.readings.progress).toMatchObject({ value: 12, unit: 'hours' });
+    // One with no number yet, and a private one, whose number is not shown, as its name is not.
+    const fit = pursuitOf(f, 'Get fit');
+    const secret = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner:user-1' }, name: 'Quiet plan',
+      class_id: 'pursuit', settings: { sensitive: true }, readings: { progress: { value: 2, unit: 'units', as_of: NOW - DAY, evidence: [] } } } as never, NOW - DAY);
+    expect(await f.record({ day: '2026-11-07', ...DUBLIN, records: [
+      { title: 'A long walk', outcome: 'done', pursuit: { collection: 'asset', id: fit.id } },
+      { title: 'An hour on it', outcome: 'done', pursuit: { collection: 'asset', id: secret.id } }] }, approved)).toMatchObject({ ok: true,
+      // Two made at the same moment: their order is the store's tie-break, so only which, not in what order.
+      result: { counts_toward: expect.arrayContaining(['Get fit', 'Pursuit in Yours']), progress: note('Get fit has no number yet. ', 'one of these') } });
   });
 
   it('links none when its words name two pursuits or none, and leaves alone one that cites its own', async () => {
@@ -705,7 +752,7 @@ describe('2026-12-04 — a record of another day they name is kept on that day',
       .toEqual({ Done: ['Ran the half marathon on Wednesday, all the way to the finish (Wed 4 Nov)', 'Easy 5 km jog'] });
     expect(await checkEpisodeRecord(f.deps, day, inChat)).toBeNull();
     expect(await f.record(day, approved)).toMatchObject({ ok: true, result: { recorded: 2, day: '2026-11-07', records: [
-      { title: 'Ran the half marathon on Wednesday, all the way to the finish', outcome: 'done', day: '2026-11-04' },
+      { title: 'Ran the half marathon on Wednesday, all the way to the finish', outcome: 'done', day: 'Wednesday 2026-11-04' },
       { title: 'Easy 5 km jog', outcome: 'done' }] } });
     const kept = new Map(f.history.episodes().map((e) => [e.title, e]));
     // Wednesday on the owner's clock (Dublin is on UTC in November); today up to now.
@@ -730,7 +777,8 @@ describe('2026-12-04 — a record of another day they name is kept on that day',
       { title: 'Went for a walk', outcome: 'done', day: '2026-11-05' }] };
     expect(tier1CallDetails('episode.record', day).args).toEqual({ Done: ['Went for a walk', 'Went for a walk (Thu 5 Nov)'] });
     expect(await f.record(day, approved)).toMatchObject({ ok: true, result: { recorded: 2, records: [{ title: 'Went for a walk', outcome: 'done' },
-      { title: 'Went for a walk', outcome: 'done', day: '2026-11-05' }] } });
+      // Its weekday too: a model given the date alone counts it, and gets it wrong (2026-12-24).
+      { title: 'Went for a walk', outcome: 'done', day: 'Thursday 2026-11-05' }] } });
     expect(f.history.episodes().map((e) => e.when.from).sort()).toEqual([Date.parse('2026-11-05T00:00:00Z'), Date.parse('2026-11-07T00:00:00Z')]);
     // One thing twice on one day is still refused.
     expect(await checkEpisodeRecord(f.deps, { ...day, records: [day.records[1]!, { ...day.records[1]!, title: 'went for a WALK' }] }, inChat))
@@ -804,7 +852,124 @@ describe('2026-12-04 — a record of another day they name is kept on that day',
     const f = harness();
     const task = (await f.dispatchers.taskCreate({ title: 'Book the dentist' } as never)).task;
     expect(await f.record({ day: '2026-11-07', ...DUBLIN, records: [{ title: 'Booked the dentist', outcome: 'done',
-      item: { collection: 'task', id: task.id }, day: '2026-11-05' }] }, approved)).toMatchObject({ ok: true, result: { ticked_off: ['Booked the dentist'] } });
+      item: { collection: 'task', id: task.id }, day: '2026-11-05' }] }, approved)).toMatchObject({ ok: true, result: { ticked_off: ['Book the dentist'] } });
     expect(f.work.readTask(task.id)?.completed_at).toBe(Date.parse('2026-11-06T00:00:00Z') - 1);
+  });
+});
+
+describe('2026-12-19 (the owner: "fix the still open", case 1\'s check-in 23) — a record of an item the day keeps as another thing', () => {
+  // The close kept the owner's walk with Biscuit on the Big shop's calendar item, toward Feel well again; the Big shop's own
+  // record then replaced it, and the walk was lost.
+  const pursuitOf = (f: ReturnType<typeof harness>, name: string) => f.work.writeAsset({ source_id: 'recued.asset',
+    source: { kind: 'owner', ref: 'owner:user-1' }, name, class_id: 'pursuit' } as never, NOW - 86_400_000);
+  const friday = { day: '2026-11-06', ...DUBLIN };
+  const walk = 'Walked 10 minutes with Biscuit';
+  /** The walk, kept on Friday's call by mistake, toward Feel well again. */
+  const walkOnTheCall = async (f: ReturnType<typeof harness>) => {
+    const well = pursuitOf(f, 'Feel well again'); const toward = { collection: 'asset', id: well.id };
+    expect(await f.record({ ...friday, records: [{ title: walk, outcome: 'done', item: f.callRef, pursuit: toward }] }, approved))
+      .toMatchObject({ ok: true });
+    return { well, toward };
+  };
+
+  it('refuses it before the owner is asked, saying what the item keeps, and keeps both when the kept one is sent apart', async () => {
+    const f = harness(); const { well, toward } = await walkOnTheCall(f);
+    const call = { title: 'Call with Ana', outcome: 'done', item: f.callRef };
+    const refused = await checkEpisodeRecord(f.deps, { ...friday, records: [call] }, inChat) as Refused;
+    expect(refused.detail).toBe('episode.record: records[0] ("Call with Ana") cites an item 2026-11-06 already keeps as another thing: '
+      + `"${walk}" (done, toward Feel well again). A record of an item replaces the one it keeps, so one of them would be lost. If both `
+      + 'happened, they are two records, and only the one of what the item is cites it: if that is "Call with Ana", send '
+      + `"${walk}" again beside it in this call, with no item and with its pursuit; if it is "${walk}", send "Call with Ana" with no item.`);
+    // The approved run refuses it too, and nothing is replaced.
+    expect(await f.record({ ...friday, records: [call] }, approved)).toMatchObject({ ok: false, reason: 'invalid_args' });
+    expect(f.history.episodes().map((e) => e.title)).toEqual([walk]);
+    // The kept one sent again without the item, beside the item's own record: no repeat, and both kept.
+    const apart = { ...friday, records: [{ title: walk, outcome: 'done', pursuit: toward }, call] };
+    expect(await checkEpisodeRecord(f.deps, apart, inChat)).toBeNull();
+    expect(await f.record(apart, approved)).toMatchObject({ ok: true, result: { recorded: 2 } });
+    const kept = f.history.episodes();
+    expect(kept.map((e) => e.title).sort()).toEqual(['Call with Ana', walk]);
+    expect(kept.find((e) => e.title === 'Call with Ana')!.subjects).toEqual([f.callRef]);
+    expect(kept.find((e) => e.title === walk)!.subjects.map((s) => s.id)).toEqual([well.id]);
+  });
+
+  it('still refuses the kept one sent again without the item and nothing else: a repeat, as before', async () => {
+    const f = harness(); const { toward } = await walkOnTheCall(f);
+    expect(await checkEpisodeRecord(f.deps, { ...friday, records: [{ title: walk, outcome: 'done', pursuit: toward }] }, inChat))
+      .toMatchObject({ ok: false, detail: expect.stringContaining(`2026-11-06 already keeps "${walk}" (done)`) });
+  });
+
+  it('refuses the other way round, and still replaces a change of words or outcome', async () => {
+    const f = harness();
+    const well = pursuitOf(f, 'Feel well again'); const toward = { collection: 'asset', id: well.id };
+    await f.record({ ...friday, records: [{ title: 'Call with Ana', outcome: 'done', item: f.callRef }] }, approved);
+    // Words in common: a change of the item's record, which replaces it.
+    expect(await checkEpisodeRecord(f.deps, { ...friday, records: [{ title: 'Called Ana, only ten minutes', outcome: 'skipped', item: f.callRef }] }, inChat))
+      .toBeNull();
+    // Words in common toward a pursuit: the call, said again as having served it, which replaces it.
+    expect(await checkEpisodeRecord(f.deps, { ...friday, records: [{ title: 'Call with Ana, then a walk', outcome: 'done', item: f.callRef, pursuit: toward }] }, inChat))
+      .toBeNull();
+    // Another thing toward a pursuit, on the call's item: refused, the call kept; with no item it is a record of its own.
+    const refused = await checkEpisodeRecord(f.deps, { ...friday, records: [{ title: walk, outcome: 'done', item: f.callRef, pursuit: toward }] }, inChat) as Refused;
+    expect(refused.detail).toContain(`records[0] ("${walk}") cites an item 2026-11-06 already keeps as another thing: "Call with Ana" (done). `);
+    expect(refused.detail).toContain(`send "Call with Ana" again beside it in this call, with no item; if it is "Call with Ana", send "${walk}" with no item.`);
+    expect(await checkEpisodeRecord(f.deps, { ...friday, records: [{ title: walk, outcome: 'done', pursuit: toward }] }, inChat)).toBeNull();
+  });
+
+  it("still replaces the same pursuit's record said again in other words", async () => {
+    const f = harness(); const { toward } = await walkOnTheCall(f);
+    const stroll = { ...friday, records: [{ title: 'A slow stroll', outcome: 'done', item: f.callRef, pursuit: toward }] };
+    expect(await checkEpisodeRecord(f.deps, stroll, inChat)).toBeNull();
+    await f.record(stroll, approved);
+    expect(f.history.episodes().map((e) => e.title)).toEqual(['A slow stroll']);
+  });
+});
+
+describe('2026-12-19 (case 1\'s check-in 23) — a record says something of a pursuit whose number this conversation set that day', () => {
+  // "Ran 4.1 km without stopping" set the run's longest to 4.1 km in the close, whose record then kept the walk and the
+  // day's two events: the run's Saturday never counted. Its evening ask off, no check asked for it.
+  /** A pursuit with a number to keep, as Yours makes one. */
+  const pursuitOf = (f: ReturnType<typeof harness>, name: string) => f.work.writeAsset({ source_id: 'recued.asset',
+    source: { kind: 'owner', ref: 'owner:user-1' }, name, class_id: 'pursuit', readings: { progress: null } } as never, NOW - 86_400_000);
+  const shop = { title: 'Big shop', outcome: 'done' };
+  const saturday = { day: '2026-11-07', ...DUBLIN, records: [shop] };
+
+  it('refuses one that says nothing of it, in that conversation only, and lets through one about it', async () => {
+    const f = harness();
+    const run = pursuitOf(f, 'Run 5 km without stopping'); const ref = { collection: 'asset', id: run.id };
+    const update = buildChatTier1Handlers(f.deps)['work.update']!;
+    expect(await update({ kind: 'asset', id: run.id, readings: { progress: { value: 4.1, unit: 'km', as_of: '2026-11-07' } } }, approved))
+      .toMatchObject({ ok: true });
+    const refused = await checkEpisodeRecord(f.deps, saturday, inChat) as Refused;
+    expect(refused.detail).toBe(`episode.record: this conversation set the number of Run 5 km without stopping {"collection":"asset","id":"${run.id}"} `
+      + '(4.1 km) for 2026-11-07, and no record here is about it. A number they said comes from something they did: add it as a record of its '
+      + 'own, done, in their words, with its ref as `pursuit` (not in `left_out`, which is only for what the evening asked about).');
+    // Named in left_out, it is still refused: that is only for what the evening asked about.
+    expect(await checkEpisodeRecord(f.deps, { ...saturday, left_out: [ref] }, inChat)).toMatchObject({ ok: false });
+    // A record about it lets the call through, by its ref or by its words.
+    expect(await checkEpisodeRecord(f.deps, { ...saturday, records: [shop, { title: 'Ran 4.1 km without stopping', outcome: 'done', pursuit: ref }] }, inChat))
+      .toBeNull();
+    expect(await checkEpisodeRecord(f.deps, { ...saturday, records: [shop, { title: 'Ran 4.1 km without stopping', outcome: 'done' }] }, inChat))
+      .toBeNull();
+    // Another conversation did not hear the number; another day is not the number's.
+    expect(await checkEpisodeRecord(f.deps, saturday, { ...(inChat as object), session_id: 'sess-2' } as never)).toBeNull();
+    expect(await checkEpisodeRecord(f.deps, { ...saturday, day: '2026-11-06' }, inChat)).toBeNull();
+    // The approved run never checks it; and once the day keeps a record of it, from any conversation, it goes.
+    expect(await f.record(saturday, approved)).toMatchObject({ ok: true });
+    await f.record({ day: '2026-11-07', ...DUBLIN, records: [{ title: 'Ran 4.1 km', outcome: 'done', pursuit: ref }] }, approved);
+    expect(await checkEpisodeRecord(f.deps, { ...saturday, records: [{ title: 'Cinema', outcome: 'done' }] }, inChat)).toBeNull();
+  });
+
+  it('asks nothing of a number the owner typed in Yours or an app set', async () => {
+    const f = harness();
+    const run = pursuitOf(f, 'Run 5 km without stopping');
+    const reading = { progress: { value: 4.1, unit: 'km', as_of: NOW, evidence: [] } };
+    f.work.writeAsset({ id: run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner:user-1' }, readings: reading } as never, NOW);
+    expect(await checkEpisodeRecord(f.deps, saturday, inChat)).toBeNull();
+    f.work.writeAsset({ id: run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'mcp:tok-9' }, readings: { progress: { ...reading.progress, value: 4.2 } } } as never, NOW);
+    expect(await checkEpisodeRecord(f.deps, saturday, inChat)).toBeNull();
+    // The same write from this conversation is asked about.
+    f.work.writeAsset({ id: run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'chat:sess-1' }, readings: { progress: { ...reading.progress, value: 4.3 } } } as never, NOW);
+    expect(await checkEpisodeRecord(f.deps, saturday, inChat)).toMatchObject({ ok: false, detail: expect.stringContaining('(4.3 km) for 2026-11-07') });
   });
 });

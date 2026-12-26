@@ -97,8 +97,8 @@ describe('a tripwire: an amount or a date that neither the notes nor the case\'s
     const decided = reply(read(promise({ kind: 'delivery', date: 'by Monday', unheld: ['date'] })));
     expect(decided?.grid).toMatchObject({ action_rank: 5, cell: 'ask_every_time' });
     expect(decided?.grid?.pieces).toEqual(expect.arrayContaining([
-      'action: 5, pay or delete (the reply promises a delivery (by Monday))',
-      'asks every time: the reply promises a delivery (by Monday), and neither your notes nor the case\'s emails hold its date',
+      'action: 5, pay or delete (the reply promises a delivery or a job done (by Monday))',
+      'asks every time: the reply promises a delivery or a job done (by Monday), and neither your notes nor the case\'s emails hold its date',
     ]));
   });
 

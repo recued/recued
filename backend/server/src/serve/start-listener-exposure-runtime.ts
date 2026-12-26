@@ -82,6 +82,7 @@ export const startListenerExposureRuntime = async (
     // Poll-manager / G6 — same posture for the watch manager.
     watchManager: listeners.watchManager,
     ...(listeners.taskReadyReminders ? { taskReadyReminders: listeners.taskReadyReminders } : {}),
+    ...(listeners.goals ? { goals: listeners.goals } : {}),
     ...(listeners.formResponseBatches ? { formResponseBatches: listeners.formResponseBatches } : {}),
     ...(listeners.recordsRecipeBatches ? { recordsRecipeBatches: listeners.recordsRecipeBatches } : {}),
     ...(listeners.fileRecipeBatches ? { fileRecipeBatches: listeners.fileRecipeBatches } : {}),

@@ -12,6 +12,7 @@ import {
   type ExecutionSource,
   type InstancePrefs,
   type InternalToolRegistry,
+  type ToolEntry,
 } from '@recued/contracts';
 
 import {
@@ -21,6 +22,7 @@ import {
 } from '../../chat-execution-case-tools.js';
 import {
   createExecutionCaseCompiler,
+  type CaseToolLookup,
   type ExecutionCaseCompiler,
 } from '../../execution-case-compiler.js';
 import {
@@ -266,6 +268,9 @@ export const composeExecutionCases = (input: {
   db: Database.Database;
   chatKeyProvider?: D214KeyProvider;
   registry: InternalToolRegistry;
+  /** D-428 §5.3 — a pack's action called directly, which sits beside the registry (`rawOpSource`). Read by the learner
+   *  alone: the chat's own dispatch goes by the registry not knowing it. */
+  packActionOf?: (tool_name: string) => ToolEntry | null;
   getSpanAnchorDeps: () => SpanAnchorDeps;
   experiment?: ExecutionCaseExperimentDefinition;
   experimentSecret?: string;
@@ -274,6 +279,8 @@ export const composeExecutionCases = (input: {
    *  `executionCaseOfferEnabled`; absent ⇒ the ask stays ON (the registry
    *  default), because a missing roster is not an opt-out. */
   getOfferPrefsRoster?: () => ReadonlyArray<Partial<InstancePrefs> | undefined>;
+  /** The owner's time zone, for the ask to say when the request it is about was made. */
+  timeZone?: () => string;
   /** D-219 — the owner's contact index, for skeleton matching's hole predicate.
    *  Absent ⇒ no skeleton signal; the surface degrades to lexical ranking. */
   getContactStore?: () => { list(input: {
@@ -313,6 +320,9 @@ export const composeExecutionCases = (input: {
     input.chatKeyProvider,
     secret,
   );
+  const known: CaseToolLookup = {
+    getByName: (name) => input.registry.getByName(name) ?? input.packActionOf?.(name) ?? null,
+  };
   const compiler = createExecutionCaseCompiler({
     db: input.db,
     anchorStore,
@@ -321,14 +331,14 @@ export const composeExecutionCases = (input: {
     caseStore,
     feedbackStore,
     verificationStore,
-    registry: input.registry,
+    registry: known,
   });
   const lifecycle = createExecutionCaseLifecycle({
     anchorStore,
     dissectionStore,
     reportStore,
     compiler,
-    registry: input.registry,
+    registry: known,
     interventionStore,
   });
   // D-219 — CAPTURE-ONLY argument buffer. Fire-and-forget at the dispatch seam:
@@ -444,7 +454,7 @@ export const composeExecutionCases = (input: {
           anchorStore,
           caseStore,
           interventionStore,
-          registry: input.registry,
+          registry: known,
           experiment,
           ensureCasesCurrent: compiler.ensureCurrent,
           resolveScope: resolveOwnerScope,
@@ -498,6 +508,11 @@ export const composeExecutionCases = (input: {
               executionCaseOfferEnabled(input.getOfferPrefsRoster!()),
           }
         : {}),
+      // Its first turn is the owner's request; a later one carries it on.
+      ...(input.timeZone ? { askedAt: (root: string) => {
+        const at = Math.min(...anchorStore.listAnchors(root).map(anchor => anchor.created_at));
+        return Number.isFinite(at) ? { at, time_zone: input.timeZone!() } : undefined;
+      } } : {}),
       // D-335 slice W3 — the browser steps a request did, kept when the owner says it was right.
       browserFlows,
       keepBrowserFlow: (flow) => browserFlowStore.keep(flow),

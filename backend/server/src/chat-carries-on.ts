@@ -181,9 +181,12 @@ const recordsNamed = (value: unknown, key?: string, into: Set<string> = new Set(
   return into;
 };
 
-/** A day's record (`episode.record`) by what it keeps: its days' records, and the tasks it ticks off
- *  (each recorded `done`). The pursuits it counts toward are cited, never changed (`episode-record-tool.ts`). */
-const dayRecordKeys = (args: unknown, ticked: boolean): Set<string> => {
+/** What a day's record closes when it says it was done, by its kind: a task, and (2026-12-24, D-343 §10.61) a commitment, a
+ *  booking and what an email told of. */
+const CLOSED_BY_A_RECORD: ReadonlySet<unknown> = new Set(['task', 'commitment', 'booking', 'mail_fact']);
+/** A day's record (`episode.record`) by what it keeps: its days' records, and what it closes (each recorded `done`).
+ *  The pursuits it counts toward are cited, never changed (`episode-record-tool.ts`). */
+const dayRecordKeys = (args: unknown, closed: boolean): Set<string> => {
   const keys = new Set<string>();
   if (args === null || typeof args !== 'object') return keys;
   const { day, records } = args as { day?: unknown; records?: unknown };
@@ -192,7 +195,7 @@ const dayRecordKeys = (args: unknown, ticked: boolean): Set<string> => {
     if (record === null || typeof record !== 'object') continue;
     const { day: on, outcome, item } = record as { day?: unknown; outcome?: unknown; item?: { collection?: unknown; id?: unknown } | null };
     if (typeof on === 'string') keys.add(`day:${on}`);
-    if (ticked && outcome === 'done' && item?.collection === 'task' && typeof item.id === 'string') keys.add(item.id.trim().toLowerCase());
+    if (closed && outcome === 'done' && CLOSED_BY_A_RECORD.has(item?.collection) && typeof item?.id === 'string') keys.add(item.id.trim().toLowerCase());
   }
   return keys;
 };
@@ -202,7 +205,7 @@ const dayRecordKeys = (args: unknown, ticked: boolean): Set<string> => {
  *  told so at once? Only when nothing it waits on could change what that check reads: each waiting call
  *  is a write whose arguments were noted, and none would change a record this call names. A write
  *  changes the records its arguments name, except a day's record, which changes only its days' records
- *  and the tasks it ticks off. A held run or pack action may change anything: while one waits, nothing
+ *  and what it closes. A held run or pack action may change anything: while one waits, nothing
  *  is checked early, and the call is "Not asked" as before.
  *  ⛔ Found live (best_insist, 3 of 3): told only "Not asked … tell them it comes after", the chat
  *  promised "I'll update your 100 m best to 10.4 s", which its own check refused once the owner had

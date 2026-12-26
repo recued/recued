@@ -1,4 +1,5 @@
 /**
+ * D-428 §5.3.6 — index possible ledger matches before running the content expressions.
  * D-167 — Reversible PII Alias Comfort Layer (P0 substrate).
  *
  * Pure, fixture-only redaction. No Gateway wiring, no I/O. The chat-mode
@@ -34,8 +35,11 @@ import type {
   RedactionAliasEntry,
   RedactionSummary,
 } from '@recued/contracts';
-import { shouldSeedEntityValue } from '@recued/contracts';
+import { deriveCompanyNorm, isCommonSingleTokenWord, PII_LIST_SEGMENT, shouldSeedEntityValue, startsUnspacedWord } from '@recued/contracts';
 
+import {
+  checkScan, exhaustive, LedgerValues, phoneSeparator, replaceMatches, scanIndex, type Candidate, type PhoneVariant,
+} from './pii-scan.js';
 import {
   buildAhoCorasick,
   findAhoCorasickMatches,
@@ -112,6 +116,22 @@ export interface Ledger {
    *  `commitLedger` copy data maps, never this, so it never reaches the session
    *  ledger and cannot go stale across turns. */
   ownerOfEmail?: (email: string) => string | undefined;
+  /** Whether a name is a person's among the contacts, and no company's (`isPersonIn`). Only then is the first name taken
+   *  out of it for `pii.Person1.firstname`: what a shop calls a customer's name can be a company's, and nobody writes
+   *  "Hi Weiss," to Weiss Dental. A lookup, not state, as `ownerOfEmail` is. */
+  isPerson?: (name: string) => boolean;
+  /** What `pii-protect` handed out under this handle, by the form a model writes when it drops the prefix
+   *  (`Person3` → `pii.Person3`): `unprefixedForms` over that text. `pii-restore` reads it. A run's ledger only. */
+  unprefixed?: ReadonlyMap<string, string>;
+  /** A workflow's: an address and a phone number come back as they were written, since the steps after the AI go on with the
+   *  rows they gave it, and an email's Message-ID, which has the shape of an address, is another one in lower case. Each
+   *  spelling but the stored one is a casing sibling (`cap_m1@d1.invalid`), as a name's is. A chat's come back in the stored
+   *  form, the one its tools look them up by. */
+  keeps_spelling?: true;
+  /** One AI call of a workflow (`hideInCall`): the words the workflow says itself, folded. With them, a name of ONE word
+   *  ("Max", "Google") is hidden only where a text writes it as a name, with a capital, and nowhere if it is one of these:
+   *  a contact made from `max@…` is called "max", and "max 2 sentences" must reach the model as it was written. */
+  own_words?: ReadonlySet<string>;
 }
 
 /**
@@ -121,15 +141,19 @@ export interface Ledger {
  */
 export interface PiiRestoreAuthority {
   readonly ledger: Ledger;
-  /** A person alias the packet exposed, keyed by the form a model writes when it
+  /** A readable alias the packet exposed, keyed by the form a model writes when it
    *  drops the prefix (`Person3` → `pii.Person3`). Only an alias whose bare form
    *  appears nowhere else in the packet: a `Person3` the owner or a record wrote
    *  is real text and stays as written. */
-  readonly unprefixed_persons?: ReadonlyMap<string, string>;
+  readonly unprefixed?: ReadonlyMap<string, string>;
   /** An email alias the packet exposed, by the bare local half a model writes when it drops `@d<N>.invalid`
    *  ("from m1 to m2" → `m1`). Only one the packet does not also hold as text of its own, in any case: a literal
    *  "M1" or "80 m2" stays as written. */
   readonly bare_email_locals?: ReadonlySet<string>;
+  /** An alias the packet exposed only in another casing's form, by the plain form a model writes when it drops that
+   *  mark (`pii.Person1` → `cap_pii.Person1`), each as its reverse-ledger key. Only while the packet did not expose
+   *  the plain form itself. */
+  readonly plain_forms?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -144,7 +168,7 @@ export interface PiiRestoreAuthority {
 export type AliasNamespace = Omit<Ledger, 'scope_id'>;
 
 const createAliasNamespace = (): AliasNamespace => ({
-  byKindRealValue: new Map(),
+  byKindRealValue: new LedgerValues(),
   byKindBaseAlias: new Map(),
   counters: new Map(),
   siblingCounters: new Map(),
@@ -176,7 +200,7 @@ export const cloneLedger = (ledger: Ledger): Ledger => {
   };
   return {
     scope_id: ledger.scope_id,
-    byKindRealValue: new Map(
+    byKindRealValue: new LedgerValues(
       [...ledger.byKindRealValue].map(([key, entry]) => [key, cloneEntry(entry)]),
     ),
     byKindBaseAlias: new Map(
@@ -358,6 +382,11 @@ export const isBlindReplaceableKnownValue = (
   real_value.length > 0
   && (kind === 'phone' || !ALL_DIGITS_RE.test(real_value))
   && ((kind !== 'name' && kind !== 'org') || shouldSeedEntityValue(real_value));
+
+/** Whether a text's word stays readable though somebody is called that (`Ledger.own_words`). */
+const staysAsAWord = (ledger: Ledger, { kind, real_value }: RedactionAliasEntry, written: string): boolean =>
+  ledger.own_words !== undefined && (kind === 'name' || kind === 'org') && /^[\p{L}\p{N}]+$/u.test(real_value)
+  && (/^\p{Ll}/u.test(written) || ledger.own_words.has(normalizeForMatch(written)) || !shouldSeedEntityValue(written));
 
 /**
  * Next free per-kind counter — SKIP-aware (D-167 Slice 3). Increments past any
@@ -955,10 +984,16 @@ const personAliasForEmailLocal = (
   return undefined;
 };
 
+/** The row for a value as it was written: its own where the ledger keeps the spelling. */
+const asWritten = (ledger: Ledger, entry: RedactionAliasEntry, written: string): RedactionAliasEntry =>
+  (ledger.keeps_spelling === true && written !== entry.real_value ? allocSibling(ledger, entry, written) : entry);
+
+/** `written`: as the text has it, where `value` is already in lower case. */
 const aliasEmail = (
   ledger: Ledger,
   value: string,
   source_ref?: string,
+  written = value,
 ): string => {
   const parts = splitEmail(value);
   if (!parts) {
@@ -980,7 +1015,7 @@ const aliasEmail = (
   // a token that changes mid-conversation is worse than one that never linked.
   // Checked before the owner lookup, so a held address mints no name row.
   const held = ledger.byKindRealValue.get(kindKey('email_local', composite));
-  if (held !== undefined) return `${held.alias_value}@${domainEntry.alias_value}`;
+  if (held !== undefined) return `${asWritten(ledger, held, written).alias_value}@${domainEntry.alias_value}`;
   // D-227 — when the local part RENDERS a known contact's name, the composite
   // carries that person's alias instead of an opaque `m<N>`, so the model can
   // see WHOSE address this is: `pii.Person1@d1.invalid`. The domain half is
@@ -1028,7 +1063,7 @@ const aliasEmail = (
           return { alias_value: alias, base_alias: alias };
         } }),
   });
-  return `${emailEntry.alias_value}@${domainEntry.alias_value}`;
+  return `${asWritten(ledger, emailEntry, written).alias_value}@${domainEntry.alias_value}`;
 };
 
 /**
@@ -1322,9 +1357,28 @@ const allocSibling = (
  *  Unicode-aware (`\p{…}` + the `u` flag) and applied in CODE, NOT folded into the
  *  scanContent match regexes: those stay `/gi`, because adding `u` there would
  *  also make `i` Unicode-CASE-FOLD the value literal (e.g. `K` ↔ the Kelvin sign
- *  U+212A) — an unintended over-match across every kind. */
+ *  U+212A) — an unintended over-match across every kind.
+ *  In a script written without spaces the next word stands right behind the value
+ *  ("王芳说好", "ada@acme.com吧"): until 2026-12-25 it was read as part of it, and the
+ *  name went out in clear. */
 const startsLabelContinuation = (rest: string): boolean =>
-  /^\.?[\p{L}\p{N}_-]/u.test(rest);
+  /^\.?[\p{L}\p{N}_-]/u.test(rest) && !startsUnspacedWord(rest);
+
+/** A name, a company or a street line of two words or more. It is part of no other word, so a text may join more to it: an
+ *  ending ("Ada Lindqvists Termin"), a file's ("CV_Ada Lindqvist.pdf", "12 Harbour Street.pdf"). ⛔ Not one word: "Stripe" is
+ *  not in "stripes" or `stripe_id`. */
+const isFullName = (kind: string, value: string): boolean =>
+  (kind === 'name' || kind === 'org' || kind === 'address') && /\S\s+\S/u.test(value);
+/** Whether a full name goes on in what follows it: by a letter that is not the "s" of a genitive, or by a digit, which would
+ *  make another stand-in of `pii.Person1`. */
+const fullNameGoesOn = (rest: string): boolean => /^(?!s(?![\p{L}\p{N}]))[\p{L}\p{N}]/iu.test(rest) && !startsUnspacedWord(rest);
+/** Whether a hyphen joins another half to a person's name: "Anna-Lena Schmidt" is not Lena Schmidt, nor "Anna Schmidt-Weber"
+ *  Anna Schmidt. "CV-" and "-PDF" are no halves of a name, and a company has none. `before`: the last 40 characters. */
+const hasOtherHalf = (kind: string, name: string, before: string, rest: string): boolean => {
+  if (kind !== 'name') return false;
+  return /\p{Lu}\p{Ll}+-$/u.test(before) || /^-\p{Lu}\p{Ll}/u.test(rest)
+    || (name === name.toUpperCase() && (/\p{Lu}{3}-$/u.test(before) || /^-\p{Lu}{3}/u.test(rest)));
+};
 
 /** Non-ASCII letters an email LOCAL PART may carry in the content pass — Latin
  *  (Latin-1, Extended-A/B, Extended Additional), Greek, Cyrillic — as code-unit
@@ -1336,6 +1390,10 @@ const EMAIL_LOCAL_LETTERS =
   '\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F\\u0370-\\u037D\\u037F-\\u0386\\u0388-\\u03FF\\u0400-\\u052F\\u1E00-\\u1FFF';
 /** Combining diacritics (a decomposed `é`) — inside a local part, never its start. */
 const EMAIL_LOCAL_MARKS = '\\u0300-\\u036F';
+const EMAIL_LOCAL_CHAR = new RegExp(`[\\w.+${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-]`, 'i');
+/** What makes one word with a full name behind it: a letter or a digit, and the mark of a stand-in in another spelling
+ *  (`cap_`). */
+const RUNS_INTO_FULL_NAME = '[A-Za-z0-9]|cap\\d*_';
 
 /** Digits-only view of a phone string — strips `+`, spaces, and every
  *  separator so two layouts of the SAME number compare equal. */
@@ -1346,12 +1404,22 @@ const phoneDigits = (s: string): string => s.replace(/\D+/gu, '');
  *  `\s` (no newline) so a match can't span lines, and excludes digits so the
  *  per-phone pattern matches EXACTLY that phone's digit count (can't over-grab
  *  an adjacent number). */
-const PHONE_INNER_SEP = '[ .()+-]*';
+const PHONE_INNER_SEP = phoneSeparator.source + '*';
 
-/** An `http(s)` URL in prose, up to whitespace, a quote or an angle bracket.
- *  Sentence punctuation and an unbalanced closing bracket at its end are not
- *  part of it (`unknownUrlEnd`). */
-const URL_IN_TEXT = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+/** Right after a line break or a tab as JSON writes one (`\n`). The letter belongs to the sign, so the word after it begins
+ *  here: in the text a `json_stringify` step makes, and in every packet, which is JSON. ⛔ Read as a letter, it ran into the
+ *  name after it. Until 2026-12-25 a name at the start of a line went to the AI in clear in such a text, an address there
+ *  became the stand-in of another (`nada@…`), and a stand-in that a packet held only at the start of a line stayed in the
+ *  answer the owner read. */
+const AFTER_JSON_BREAK = '(?<=\\\\[nrt])';
+const NOT_IN_JSON_BREAK = '(?<!\\\\(?=[nrt]))';
+const HOLDS_JSON_BREAK = /\\[nrt]/;
+
+/** An `http(s)` URL in prose, up to whitespace, a quote, an angle bracket or a
+ *  backslash, or a sign with the next one right behind it (a list joined by commas:
+ *  read as ONE link until 2026-12-25). Sentence punctuation and an unbalanced closing
+ *  bracket at its end are not part of it (`unknownUrlEnd`). */
+const URL_IN_TEXT = /(?:\b|(?<=\\[nrt]))https?:\/\/(?:(?![,;|]https?:\/\/)[^\s<>"'`\\])+/gi;
 
 /** Where a URL matched by `URL_IN_TEXT` really ends: without trailing sentence
  *  punctuation (`…/pricing.`) or a closing bracket it does not open
@@ -1378,7 +1446,7 @@ const ALIAS_DOMAIN = /^d\d+\.invalid$/i;
  *  label LETTERS only, so a package version (`react@18.3.1`) is not one. The
  *  local part takes the same letters as the domain-anchored pass. */
 const UNKNOWN_EMAIL_IN_TEXT = new RegExp(
-  `(?<![\\w.+%${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-])`
+  `(?:${AFTER_JSON_BREAK}|(?<![\\w.+%${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-])${NOT_IN_JSON_BREAK})`
     + `([\\w${EMAIL_LOCAL_LETTERS}][\\w.+%${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-]*)`
     + '@((?:[a-z0-9-]+\\.)+[a-z]{2,})(?![\\w-])(?!\\.[\\w-])',
   // `gi`, never `u`, as the domain-anchored pattern: no Unicode case folding.
@@ -1401,6 +1469,45 @@ export const hasShapeToAlias = (text: string): boolean => {
   }
   return false;
 };
+
+const knownPhoneVariants = (entries: RedactionAliasEntry[]): PhoneVariant[] => {
+  // Not a number's other spellings (`asWritten`), which are the literal loop's: their digits would tally as a second contact's.
+  const phoneEntries = entries.filter(
+    (e) => e.kind === 'phone' && !e.alias_value.startsWith('cap'),
+  );
+  const runTally = new Map<string, number>();
+  const tallyRun = (d: string): void => { runTally.set(d, (runTally.get(d) ?? 0) + 1); };
+  for (const e of phoneEntries) {
+    const full = phoneDigits(e.real_value);
+    if (full.length >= 7) tallyRun(full);
+    const national = nationalPhoneDigits(e.real_value);
+    if (national !== undefined && national.length >= 7 && national !== full) tallyRun(national);
+  }
+  const phoneVariants: PhoneVariant[] = [];
+  for (const e of phoneEntries) {
+    const full = phoneDigits(e.real_value);
+    if (full.length >= 7) {
+      phoneVariants.push({ digits: full, entry: e, national: false, trunkZero: false });
+    }
+    const parsed = splitE164(e.real_value);
+    if (
+      parsed !== undefined && parsed.national.length >= 7 && parsed.national !== full
+      && runTally.get(parsed.national) === 1
+    ) {
+      phoneVariants.push({
+        digits: parsed.national,
+        entry: e,
+        national: true,
+        trunkZero: TRUNK_ZERO_ISO.has(parsed.iso),
+      });
+    }
+  }
+  return phoneVariants.sort((a, b) => b.digits.length - a.digits.length);
+};
+
+const literalRows = (ledger: Ledger): RedactionAliasEntry[] =>
+  [...ledger.byKindRealValue.values()].filter(e => e.kind !== 'email_local' && e.real_value.length > 0)
+    .sort((a, b) => b.real_value.length - a.real_value.length);
 
 /**
  * Content-pass — substring-replace ledger-known real values, plus three
@@ -1437,18 +1544,28 @@ export const scanContent = (
   text: string,
   counters?: RedactionCounters,
 ): { text: string; replacements: number } => {
+  checkScan(ledger.byKindRealValue);
+  return scanText(ledger, text, counters);
+};
+
+const scanText = (
+  ledger: Ledger,
+  text: string,
+  counters?: RedactionCounters,
+): { text: string; replacements: number } => {
   if (typeof text !== 'string' || text.length === 0) {
     return { text, replacements: 0 };
   }
 
   // Snapshot ledger entries so we don't iterate over our own newly-allocated
   // siblings inside the same pass.
-  const entries = Array.from(ledger.byKindRealValue.values())
-    .filter(e => e.kind !== 'email_local' || /^m\d+$/.test(e.alias_value))   // skip ourselves later
-    .sort((a, b) => b.real_value.length - a.real_value.length);
+  const index = scanIndex(ledger.byKindRealValue, knownPhoneVariants);
+  const literals = index === undefined ? literalRows(ledger) : undefined;
 
   let working = text;
   let replacements = 0;
+  const holdsJsonBreak = HOLDS_JSON_BREAK.test(text);
+  const startsHere = (boundary: string): string => (holdsJsonBreak ? `(?:${boundary}|${AFTER_JSON_BREAK})` : boundary);
 
   // A URL on a host the ledger does not hold → one whole-URL alias (see above).
   working = working.replace(URL_IN_TEXT, (match: string) => {
@@ -1461,7 +1578,8 @@ export const scanContent = (
     return aliasSimple(ledger, 'url', url) + match.slice(end);
   });
 
-  const replaceKnownValue = (entry: RedactionAliasEntry): void => {
+  const replaceKnownValue = (candidate: Candidate<RedactionAliasEntry>): void => {
+    const entry = candidate.row;
     const real = entry.real_value;
     if (!real || real.length === 0) return;
     // A bare ALL-DIGIT value is too ambiguous to blind-replace in prose. A US postal code
@@ -1498,20 +1616,21 @@ export const scanContent = (
     // (`@d<N>.invalid`) is excluded, so a contact named `m2` cannot rewrite the
     // `m2@d1.invalid` the email pass just emitted. Excluding every `@` (as briefly
     // shipped) sent `maya@newco.io` RAW whenever the domain was unknown.
-    const pattern = new RegExp(
-      `(?<![\\w.@-])${escapeRegExp(real)}(?![\\w-])(?!@d\\d+\\.invalid)(?!\\.[\\w-])`,
-      'gi',
-    );
-    working = working.replace(pattern, (match: string, offset: number, str: string) => {
+    // A full name has more room on both sides (`isFullName`).
+    const full = isFullName(entry.kind, real);
+    const pattern = full
+      ? `${startsHere(`(?<!${RUNS_INTO_FULL_NAME})`)}${escapeRegExp(real)}(?!@d\\d+\\.invalid)`
+      : `${startsHere('(?<![\\w.@-])')}${escapeRegExp(real)}(?![\\w-])(?!@d\\d+\\.invalid)(?!\\.[\\w-])`;
+    working = replaceMatches(candidate, working, pattern, ({ 0: match, index }) => {
+      const behind = working.slice(index + match.length);
       // A Unicode label continuation the ASCII lookaheads can't see → leave raw.
-      if (startsLabelContinuation(str.slice(offset + match.length))) return match;
+      if ((full ? fullNameGoesOn(behind) || hasOtherHalf(entry.kind, match, working.slice(Math.max(0, index - 40), index), behind) : startsLabelContinuation(behind))
+        || staysAsAWord(ledger, entry, match)) return;
+      // What would be read as the stand-in's own ending ("Acme & Sons.acme.com") is part of what it stands for here.
+      const written = full ? match + behind.slice(0, ownEndingOf(entry, behind).length) : match;
       replacements += 1;
-      if (match === real) {
-        return entry.kind === 'email_local' ? composeEmailAlias(ledger, entry) : entry.alias_value;
-      }
-      // Casing-only difference → sibling row keyed on the matched variant.
-      const sibling = allocSibling(ledger, entry, match);
-      return sibling.alias_value;
+      if (written !== real) return { value: allocSibling(ledger, entry, written).alias_value, length: written.length };
+      return entry.kind === 'email_local' ? composeEmailAlias(ledger, entry) : entry.alias_value;
     });
   };
 
@@ -1520,20 +1639,18 @@ export const scanContent = (
   // BEFORE that pass, or the pass would alias the address inside it and the
   // whole value could no longer match — `crm:m1@d1.invalid:42` instead of one
   // `pii.Id1`. Both loops keep the longest-first order.
-  const literalEntries = entries.filter(e => e.kind !== 'email_local');
-  for (const entry of literalEntries) {
-    if (entry.real_value.includes('@')) replaceKnownValue(entry);
-  }
+  const beforeEmail = index?.beforeEmail(() => working) ?? exhaustive(literals!.filter(e => e.real_value.includes('@')));
+  for (const candidate of beforeEmail) replaceKnownValue(candidate);
 
   // Protect complete addresses before name/org replacement can change a
   // local part. Otherwise Maya -> pii.Person1 inside maya@client.test
   // produces a second email alias whose stored real value is already aliased,
   // so even an exact model echo cannot restore to the original address.
   // Domain anchoring and the existing label boundaries still apply.
-  const domainEntries = Array.from(ledger.byKindRealValue.values())
-    .filter(e => e.kind === 'domain');
-  for (const dom of domainEntries) {
-    const real_domain = dom.real_value;
+  const domainEntries = scanIndex(ledger.byKindRealValue, knownPhoneVariants)?.domains(() => working)
+    ?? exhaustive([...ledger.byKindRealValue.values()].filter(e => e.kind === 'domain'));
+  for (const candidate of domainEntries) {
+    const real_domain = candidate.row.real_value;
     if (!real_domain) continue;
     // Trailing boundary: ASCII lookaheads reject a word char or `-` and a
     // `.`+ASCII-label continuation directly after the domain; the Unicode tail (a
@@ -1546,21 +1663,18 @@ export const scanContent = (
     // The local part also takes `EMAIL_LOCAL_LETTERS`: an ASCII-only local part
     // left `josé@client.test` wholly raw (neither half matched), and a partial
     // one (`ller@` inside `müller@`) mints an alias for a DIFFERENT address.
-    const emailLikePattern = new RegExp(
-      `(?<![\\w.${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-])`
-        + `([\\w${EMAIL_LOCAL_LETTERS}][\\w.+${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-]*)`
-        + `@${escapeRegExp(real_domain)}(?![\\w-])(?!\\.[\\w-])`,
-      'gi',
-    );
-    working = working.replace(emailLikePattern, (_full: string, local: string, offset: number, str: string) => {
+    const emailLikePattern = `${startsHere(`(?<![\\w.${EMAIL_LOCAL_LETTERS}${EMAIL_LOCAL_MARKS}-])${NOT_IN_JSON_BREAK}`)}`
+      + `([\\w${EMAIL_LOCAL_LETTERS}]${EMAIL_LOCAL_CHAR.source}*)`
+      + `@${escapeRegExp(real_domain)}(?![\\w-])(?!\\.[\\w-])`;
+    working = replaceMatches(candidate, working, emailLikePattern, ({ 0: _full, 1: local, index: offset }) => {
       // A Unicode label continuation the ASCII lookaheads can't see → leave raw.
-      if (startsLabelContinuation(str.slice(offset + _full.length))) return _full;
+      if (startsLabelContinuation(working.slice(offset + _full.length))) return;
       const full_email = `${String(local).toLowerCase()}@${real_domain}`;
       replacements += 1;
       // D-326 — the same rule as every other address: its person when the ledger
       // knows its owner or its spelling earns one (the domain row is already held).
-      return aliasEmail(ledger, full_email);
-    });
+      return aliasEmail(ledger, full_email, undefined, _full);
+    }, EMAIL_LOCAL_CHAR);
   }
 
   // An address at a domain the ledger does not hold (2026-10-24, see above):
@@ -1571,12 +1685,11 @@ export const scanContent = (
     if (ALIAS_DOMAIN.test(domain)) return full;
     if (startsLabelContinuation(str.slice(offset + full.length))) return full;
     replacements += 1;
-    return aliasEmail(ledger, `${String(local).toLowerCase()}@${String(domain).toLowerCase()}`);
+    return aliasEmail(ledger, `${String(local).toLowerCase()}@${String(domain).toLowerCase()}`, undefined, full);
   });
 
-  for (const entry of literalEntries) {
-    if (!entry.real_value.includes('@')) replaceKnownValue(entry);
-  }
+  const afterEmail = index?.afterEmail(() => working) ?? exhaustive(literals!.filter(e => !e.real_value.includes('@')));
+  for (const candidate of afterEmail) replaceKnownValue(candidate);
 
   // Phone-variant pass — alias a KNOWN ledger phone typed in any separator
   // layout (the literal loop above only catches the stored form,
@@ -1611,48 +1724,23 @@ export const scanContent = (
   // code (absent from the ISO table) yields only the full run. Ledger-anchored,
   // NO NER, NO fresh allocation — an unknown phone has no entry, so it never
   // reaches this pass.
-  const phoneEntries = Array.from(ledger.byKindRealValue.values()).filter(
-    (e) => e.kind === 'phone',
-  );
-  const runTally = new Map<string, number>();
-  const tallyRun = (d: string): void => { runTally.set(d, (runTally.get(d) ?? 0) + 1); };
-  for (const e of phoneEntries) {
-    const full = phoneDigits(e.real_value);
-    if (full.length >= 7) tallyRun(full);
-    const national = nationalPhoneDigits(e.real_value);
-    if (national !== undefined && national.length >= 7 && national !== full) tallyRun(national);
-  }
-  const phoneVariants: Array<{
-    digits: string; alias: string; national: boolean; trunkZero: boolean;
-  }> = [];
-  for (const e of phoneEntries) {
-    const full = phoneDigits(e.real_value);
-    if (full.length >= 7) {
-      phoneVariants.push({ digits: full, alias: e.alias_value, national: false, trunkZero: false });
-    }
-    const parsed = splitE164(e.real_value);
-    if (
-      parsed !== undefined && parsed.national.length >= 7 && parsed.national !== full
-      && runTally.get(parsed.national) === 1
-    ) {
-      phoneVariants.push({
-        digits: parsed.national,
-        alias: e.alias_value,
-        national: true,
-        trunkZero: TRUNK_ZERO_ISO.has(parsed.iso),
-      });
-    }
-  }
-  phoneVariants.sort((a, b) => b.digits.length - a.digits.length);
-  for (const { digits, alias, national, trunkZero } of phoneVariants) {
+  // A hit spans the digits and any inner separators. The expression also
+  // gets to try a leading plus, opening brackets and the optional trunk zero.
+  const phoneVariants = scanIndex(ledger.byKindRealValue, knownPhoneVariants)?.phones(() => working)
+    ?? exhaustive(knownPhoneVariants([...ledger.byKindRealValue.values()]));
+  for (const candidate of phoneVariants) {
+    const { digits, entry, national, trunkZero } = candidate.row;
     const body = digits.split('').join(PHONE_INNER_SEP);
     const pattern = national
-      ? new RegExp(`(?<![+\\d][\\d ().+-]{0,18})(?<![\\w])[(]*${trunkZero ? '0?' : ''}${body}(?![\\w])`, 'g')
-      : new RegExp(`(?<![\\w])[+(]*${body}(?![\\w])`, 'g');
-    working = working.replace(pattern, () => {
+      ? `(?<![+\\d][\\d ().+-]{0,18})${startsHere('(?<![\\w])')}[(]*${trunkZero ? '0?' : ''}${body}(?![\\w])`
+      : `${startsHere('(?<![\\w])')}[+(]*${body}(?![\\w])`;
+    working = replaceMatches(candidate, working, pattern, ({ 0: match, index: offset }) => {
       replacements += 1;
-      return alias;
-    });
+      // "(415) 555 0199" has a bracket of its own, "call me (415 555 0199)" the sentence's: it was lost until 2026-12-25.
+      const bracket = /^\(*/.exec(match)![0].slice(0, Math.max(0, match.split('(').length - match.split(')').length)), written = match.slice(bracket.length);
+      // Behind a letter its "+" stays in the text ("Tel+1415…"), so the number comes back without one: "++1415…" until then.
+      return bracket + (working[offset - 1] === '+' ? allocSibling(ledger, entry, written) : asWritten(ledger, entry, written)).alias_value;
+    }, trunkZero ? /[(0]/ : /[+(]/, '');
   }
 
   if (counters) counters.content_text_replacements += replacements;
@@ -1753,9 +1841,9 @@ export const buildKnownValueIndex = (
  *
  * Boundary parity (the design §7 risk): the leading `(?<![\w.@-])` (ASCII) and the
  * trailing `startsLabelContinuation` (the SAME Unicode-aware label tail
- * `scanContent`'s callback uses) are re-checked here, so a value only ever SEEDS
- * on a genuinely word-bounded occurrence; `scanContent` then re-applies the
- * identical boundaries at replace time.
+ * `scanContent`'s callback uses), and for a full name its own two (`isFullName`),
+ * are re-checked here, so a value only ever SEEDS on a genuinely word-bounded
+ * occurrence; `scanContent` then re-applies the identical boundaries at replace time.
  */
 export const seedKnownValuesFromContent = (
   ledger: Ledger,
@@ -1767,19 +1855,23 @@ export const seedKnownValuesFromContent = (
 
   // NAME/ORG — seed each canonical value with ≥ 1 boundary-valid span.
   const seededPatterns = new Set<number>();
+  const runsIntoFullName = new RegExp(`(?:${RUNS_INTO_FULL_NAME})$`);
   for (const { end, patternIndex } of findAhoCorasickMatches(index.ac, text)) {
     if (seededPatterns.has(patternIndex)) continue; // already seeded (getOrAllocate is idempotent anyway)
+    const seed = index.meta[patternIndex];
+    if (seed === undefined) continue;
     const start = end - (index.ac.patternLengths[patternIndex] ?? 0);
+    const full = isFullName(seed.kind, seed.value);
+    const before = text.slice(Math.max(0, start - 40), start), rest = text.slice(end);
     // Leading boundary: ASCII `(?<![\w.@-])` — a word char / `.` / `@` / `-`
-    // immediately before makes this a longer token's interior, not a mention.
-    if (start > 0 && /[\w.@-]/.test(text.charAt(start - 1))) continue;
+    // immediately before makes this a longer token's interior, not a mention,
+    // unless it is the letter of a line break as JSON writes it (`\n`).
+    if ((full ? runsIntoFullName : /[\w.@-]$/).test(before) && !HOLDS_JSON_BREAK.test(before.slice(-2))) continue;
     // Trailing boundary: the SAME Unicode-aware tail `scanContent` applies — a
     // letter/number/`_`/`-`, or `.`+such, right after is a label continuation —
     // plus its one `@` exclusion, an issued alias domain (`m2@d1.invalid`).
-    if (startsLabelContinuation(text.slice(end))) continue;
-    if (/^@d\d+\.invalid/i.test(text.slice(end))) continue;
-    const seed = index.meta[patternIndex];
-    if (seed === undefined) continue;
+    if (full ? fullNameGoesOn(rest) || hasOtherHalf(seed.kind, text.slice(start, end), before, rest) : startsLabelContinuation(rest)) continue;
+    if (/^@d\d+\.invalid/i.test(rest)) continue;
     seededPatterns.add(patternIndex);
     // ⛔ P1 — do not allocate what `scanContent` will refuse to replace. An
     // all-digit value (a US postcode, an id) is withheld from blind prose
@@ -1967,17 +2059,84 @@ const kindFromBase = (base: string): LedgerKind | undefined => {
   return undefined;
 };
 
-/** Look up a single matched alias token's real value: suffix-strip (and drop the
- *  `@domain` half of an email composite) → kind → `byKindBaseAlias`. Undefined
- *  when the token isn't a known alias surface. */
-const lookupAliasReal = (ledger: Ledger, token: string): string | undefined => {
+/** The reverse-ledger key a single matched alias token names: suffix-strip (and
+ *  drop the `@domain` half of an email composite) → kind. Undefined when the token
+ *  isn't a known alias surface. */
+const aliasTokenKey = (token: string): string | undefined => {
   const base = stripAliasSuffix(token.split('@')[0]);
   // ⛔ Same `@` rule as `ledgerKindForAlias` — see `isEmailCompositeToken`. The
   // BASE is still the local half (that is the ledger key); only the KIND must
   // not be inferred from its shape.
   const kind = isEmailCompositeToken(token) ? 'email_local' : kindFromBase(base);
-  if (!kind) return undefined;
-  return ledger.byKindBaseAlias.get(kindKey(kind, base))?.real_value;
+  return kind === undefined ? undefined : kindKey(kind, base);
+};
+
+const TITLE = /^(?:dr|prof|mr|mrs|ms|miss|sir|herr|frau)\.?$/iu;
+/** What a calendar or a signature sets behind a name: "Ada Lindqvist (Acme)", "Ada Lindqvist, PhD". */
+const BEHIND_A_NAME = /(?:\s*\([^()]*\)|,?\s+(?:jr|sr|ii|iii|iv|ph\.?d|md|mba|esq|cpa)\.?)+$/iu;
+const ONE_NAME = /^\p{L}[\p{L}\p{M}’'-]+$/u;
+/** The names somebody is called by. The first is the one a letter greets by: "Ada" of "Ada Lindqvist", "Dr. Ada Lindqvist" and
+ *  "Lindqvist, Ada", and of "ada.lindqvist", as a contact made from an address is called. None of "A. Lindqvist", nor of
+ *  what reads as a company ("Nordwerk GmbH", "Harbor Services"). */
+const calledBy = (name: string): { readonly firstname: string; readonly lastname?: string } | undefined => {
+  const whole = name.replace(BEHIND_A_NAME, ''), comma = whole.indexOf(',');
+  const words = (part: string): string[] => part.trim().split(/\s/u.test(part.trim()) ? /\s+/u : /[._]/u).filter((word) => !TITLE.test(word));
+  const [first = '', ...rest] = words(whole.slice(comma + 1));
+  const others = rest.join(' ').toLowerCase();
+  if (!ONE_NAME.test(first) || rest.some(isCommonSingleTokenWord) || (deriveCompanyNorm(others) ?? '') !== others) return undefined;
+  const last = (comma < 0 ? rest : words(whole.slice(0, comma))).at(-1) ?? '';
+  const asName = (word: string): string => (word === word.toLowerCase() ? word.charAt(0).toUpperCase() + word.slice(1) : word);
+  return { firstname: asName(first), ...(ONE_NAME.test(last) ? { lastname: asName(last) } : {}) };
+};
+const firstNameOf = (name: string): string | undefined => calledBy(name)?.firstname;
+/** A word of a value as an ending of its stand-in: "ada" of `pii.Person1.ada` (`overlapSuffix`). */
+const endingWord = (word: string): string => word.toLowerCase().replace(/[^a-z0-9-]+/g, '');
+/** Endings that say what is meant of somebody: `.firstname`, which a workflow's AI is told it may write (`tellOfStandIns` in
+ *  the llm package), and what an AI could make of that. */
+const ASKING_WORD = /^(?:firstname|lastname|surname|fullname|name|email|phone|company)$/;
+/**
+ * How much of what stands right behind a stand-in is its own ending, and whether it asks for the first name or the surname.
+ *
+ * ⛔ Its own are only words of the value itself, those above, and of a phone number or a street where it is (`pii.Phone1.gb`,
+ * `pii.Address1.mountain-view.ca`). The rest is the text's, ".pdf" of `pii.Person1.pdf`, "-Vertrag" of
+ * `pii.Person1.ada-Vertrag`; it was lost until 2026-12-25. Of 841 endings in 417 answers none was a third kind (deepseek-flash).
+ */
+const ownEndingOf = ({ kind, real_value, alias_value }: Pick<RedactionAliasEntry, 'kind' | 'real_value' | 'alias_value'>, behind: string): { readonly length: number; readonly part?: string } => {
+  if (kind === 'phone') return { length: /^\.(?:[a-z]{2}|[A-Z]{2})(?![A-Za-z0-9])/.exec(behind)?.[0].length ?? 0 };
+  // `.m4` reads as the slot of a person's second address (`pii.Person1.m2@d1.invalid`).
+  let length = kind === 'name' ? /^\.m\d+(?![A-Za-z0-9])/i.exec(behind)?.[0].length ?? 0 : 0, part: string | undefined;
+  let own: ReadonlySet<string> | undefined;
+  for (;;) {
+    const [, mark, written = ''] = /^([.-])([a-z0-9]+)/i.exec(behind.slice(length)) ?? [];
+    if (written === '') return { length, part };
+    own ??= new Set((`${real_value} ${kind === 'address' ? alias_value.replace(/^.*?\d+/, '') : ''}`.match(/[\p{L}\p{N}]+/gu) ?? []).map(endingWord));
+    const asks = mark === '.' && (written === written.toLowerCase() || written === written.toUpperCase());
+    // "Ada Lindqvists Termin" with the first name said: `pii.Person1.adas Termin`.
+    const word = [written.toLowerCase(), written.toLowerCase().replace(/s$/, '')].find((one) => own!.has(one) || (asks && ASKING_WORD.test(one)));
+    if (word === undefined) return { length, part };
+    if (word === 'firstname' || word === 'lastname') part = word;
+    length += 1 + word.length;
+    if (written.length > word.length) return { length, part };
+  }
+};
+/** What a token is put back as: the value it stands for, or the one name of it that a text said (`hideNamesSaidAlone`) or the
+ *  AI asks for, and what is not its own ending. */
+const asAsked = (ledger: Ledger, token: string, row: RedactionAliasEntry): string => {
+  // An address has its ending before the `@`.
+  const [, behind = ''] = row.kind === 'domain' || token.includes('@') ? [] : /^(?:cap\d*_)?(?:pii[. ])?[a-z]+\d+(\..*)$/i.exec(token) ?? [];
+  const { length, part } = ownEndingOf(row, behind);
+  const base = stripAliasSuffix(token), said = (of: string): string | undefined => ledger.byKindBaseAlias.get(kindKey('name', `${of}.${part ?? ''}`))?.real_value;
+  const asked = part === undefined || row.kind !== 'name' ? undefined
+    : said(base) ?? said(base.replace(/^cap\d*_/, '')) ?? (part === 'firstname' && ledger.isPerson?.(row.real_value) === true ? firstNameOf(row.real_value) : undefined);
+  return (asked ?? row.real_value) + behind.slice(length);
+};
+
+/** Look up a single matched alias token's real value. */
+const lookupAliasReal = (ledger: Ledger, token: string): string | undefined => {
+  const row = (one: string): RedactionAliasEntry | undefined => ledger.byKindBaseAlias.get(aliasTokenKey(one) ?? '');
+  // The person out of an address in another spelling (`cap_pii.Person1` of `cap_pii.Person1@d1.invalid`), whose name has one.
+  const shown = row(token) ?? row(token.replace(/^cap\d*_/, ''));
+  return shown === undefined ? undefined : asAsked(ledger, token, shown);
 };
 
 /**
@@ -2161,14 +2320,20 @@ export const ledgerKindForAlias = (token: string): LedgerKind | undefined => {
  *  "M1"/"m2" (model codes, "M1 MacBook"); every emitted email alias is the
  *  composite or `pii.Email<N>`, never a standalone `m<N>`. */
 const ALIAS_TOKEN_PATTERN =
-  /\b(?:cap\d*_)?(?:m\d+|pii\.Person\d+(?:\.m\d+)?)(?:\.[a-z0-9-]+){0,3}@d\d+\.invalid\b|\b(?:cap\d*_)?pii\.(?:Person|Org|Phone|Address|Url|Id|Account|Email)\d+(?:\.[a-z0-9-]+){0,3}\b|\b(?:cap\d*_)?d\d+\.invalid\b/gi;
+  /\b(?:cap\d*_)?(?:m\d+|pii\.Person\d+(?:\.m\d+)?)(?:\.(?!(?:cap\d*_)?pii\.)(?:(?!-(?:cap\d*_)?pii\.)[a-z0-9-])+){0,3}@d\d+\.invalid\b|\b(?:cap\d*_)?pii\.(?:Person|Org|Phone|Address|Url|Id|Account|Email)\d+(?:\.(?!(?:cap\d*_)?pii\.)(?:(?!-(?:cap\d*_)?pii\.)[a-z0-9-])+){0,3}\b|\b(?:cap\d*_)?d\d+\.invalid\b/gi;
 
 /** The exposure scan also admits an alias after JSON-key separators such as
  * `_`, `.`, or `-`. The key-aware egress pass deliberately emits
  * `owner_pii.Person1`; `\b` would miss it because `_` is a regex word
- * character, leaving a shown alias outside the request restore authority. */
+ * character, leaving a shown alias outside the request restore authority. The
+ * packet it scans is JSON, so one at the start of a line stands right after `\n`
+ * (`AFTER_JSON_BREAK`), and one right behind another begins there: a name called twice where no space is written ("王芳王芳！"), or a
+ * sentence with no space behind the last one (`pii.Person1.pii.Person2 …`).
+ * ⛔ Of a readable one, nothing is asked about what follows the number: German and
+ * Swedish hang an ending on a name (`pii.Person1s Termin`), and until 2026-12-25
+ * the owner read the code. */
 const EXPOSED_ALIAS_TOKEN_PATTERN =
-  /(?<![A-Za-z0-9])(?:cap\d*_)?(?:m\d+|pii\.Person\d+(?:\.m\d+)?)(?:\.[a-z0-9-]+){0,3}@d\d+\.invalid(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:cap\d*_)?pii\.(?:Person|Org|Phone|Address|Url|Id|Account|Email)\d+(?:\.[a-z0-9-]+){0,3}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:cap\d*_)?d\d+\.invalid(?![A-Za-z0-9])/gi;
+  /(?:(?<![A-Za-z0-9])|(?<=\\[nrt]|pii\.[a-z]+\d+))(?:(?:cap\d*_)?(?:m\d+|pii\.Person\d+(?:\.m\d+)?)(?:\.(?!(?:cap\d*_)?pii\.)(?:(?!-(?:cap\d*_)?pii\.)[a-z0-9-])+){0,3}@d\d+\.invalid(?![A-Za-z0-9])|(?:cap\d*_)?pii\.(?:Person|Org|Phone|Address|Url|Id|Account|Email)\d+(?:\.(?!(?:cap\d*_)?pii\.)(?:(?!-(?:cap\d*_)?pii\.)[a-z0-9-])+){0,3}|(?:cap\d*_)?d\d+\.invalid(?![A-Za-z0-9]))/gi;
 
 /** Cheap conservative gate before a caller pays for a whole-value walk. False
  * positives are harmless; false negatives would skip literal collision
@@ -2241,15 +2406,34 @@ const reverseKeyForAliasToken = (
   return undefined;
 };
 
-/**
- * Build the request-local reverse ledger from the exact serialized protected
- * packet. A full email composite also admits its domain half: the model saw
- * that token inside the composite and may echo it independently.
- */
-export const derivePiiRestoreAuthority = (
-  ledger: Ledger,
+/** A model sometimes drops an alias's prefix, and the owner read it so: "Person3's passport" in 5 of 11 answers of a live
+ *  family-trip run (2026-10-25), "lunch at Address1" in 45 of 157 one-sentence answers of a workflow (2026-12-25), and
+ *  companies, phones and links beside them. Within one request a bare `Person3` can only mean the `pii.Person3` it was
+ *  shown, unless the packet also holds `Person3` as text of its own (any case, anywhere but after `pii.`) or two exposed
+ *  aliases share that form. An alias shown with an ending (`pii.Phone1.de`) has a form with it and one without. */
+const unprefixedForms = (
+  exposed: ReadonlyMap<string, RedactionAliasEntry>,
   serializedProtectedPacket: string,
-): PiiRestoreAuthority => {
+): Map<string, string> => {
+  const literal = new Set<string>();
+  for (const { 0: form, index } of serializedProtectedPacket.matchAll(/(?:person|org|phone|address|url|id|account|email)\d+/gi)) {
+    if (!/pii\.$/i.test(serializedProtectedPacket.slice(Math.max(0, index - 4), index))) literal.add(form.toLowerCase());
+  }
+  const shown = new Map<string, Set<string>>();
+  const add = (form: string, base: string): unknown => shown.get(form)?.add(base) ?? shown.set(form, new Set([base]));
+  for (const [key, { kind }] of exposed) {
+    const base = key.slice(key.indexOf('::') + 2), form = /^(?:cap\d*_)?pii\.([A-Z][a-z]+\d+)$/.exec(base)?.[1];
+    // An address of a person (`pii.Person1@d1.invalid`) has the person's own base: the same person, not a second one.
+    if (form !== undefined && kind !== 'email_local' && !literal.has(form.toLowerCase())) add(form, base);
+  }
+  for (const [, cap = '', form = '', ending] of serializedProtectedPacket.matchAll(/(cap\d*_)?pii\.([A-Z][a-z]+\d+)((?:\.[a-z0-9-]+){1,3})(?![a-z0-9@-])/g)) {
+    if (shown.get(form)?.has(`${cap}pii.${form}`) === true) add(form + ending, `${cap}pii.${form}`);
+  }
+  return new Map([...shown].flatMap(([form, [base, other]]) => (base !== undefined && other === undefined ? [[form, base]] : [])));
+};
+
+/** The ledger rows whose stand-in a text shows, by their reverse key. */
+const exposedReverseKeys = (ledger: Ledger, serializedProtectedPacket: string): Set<string> => {
   const reverseKeys = new Set<string>();
   if (serializedProtectedPacket.length > 0) {
     for (const match of serializedProtectedPacket.matchAll(
@@ -2268,12 +2452,25 @@ export const derivePiiRestoreAuthority = (
         // owner unrestored whenever the name itself was not in the packet.
         const person = /^(?:cap\d*_)?pii\.Person\d+/i.exec(token.slice(0, at))?.[0];
         if (person !== undefined) {
-          const name = reverseKeyForAliasToken(ledger, person);
+          const name = reverseKeyForAliasToken(ledger, person) ?? reverseKeyForAliasToken(ledger, person.replace(/^cap\d*_/i, ''));
           if (name !== undefined) reverseKeys.add(name);
         }
       }
     }
   }
+  return reverseKeys;
+};
+
+/**
+ * Build the request-local reverse ledger from the exact serialized protected
+ * packet. A full email composite also admits its domain half: the model saw
+ * that token inside the composite and may echo it independently.
+ */
+export const derivePiiRestoreAuthority = (
+  ledger: Ledger,
+  serializedProtectedPacket: string,
+): PiiRestoreAuthority => {
+  const reverseKeys = exposedReverseKeys(ledger, serializedProtectedPacket);
 
   const byKindBaseAlias = new Map<string, RedactionAliasEntry>();
   const allowedEntries = new Set<string>();
@@ -2294,27 +2491,7 @@ export const derivePiiRestoreAuthority = (
     }
   }
 
-  // A model sometimes drops a person alias's prefix ("Person3's passport"), and
-  // the owner read it so: 5 of 11 answers in a live family-trip run (2026-10-25).
-  // Within one request a bare `Person3` can only mean the `pii.Person3` it was
-  // shown, unless the packet also holds `Person3` as text of its own (any case,
-  // anywhere but after `pii.`) or two exposed aliases share that form.
-  const literal = new Set<string>();
-  for (const match of serializedProtectedPacket.matchAll(/person(\d+)(?!\d)/gi)) {
-    const at = match.index ?? 0;
-    if (!/pii\.$/i.test(serializedProtectedPacket.slice(Math.max(0, at - 4), at))) literal.add(`Person${match[1]}`);
-  }
-  const bareForms = new Map<string, string[]>();
-  for (const [key, entry] of byKindBaseAlias) {
-    const base = key.slice(key.indexOf('::') + 2);
-    const person = /^(?:cap\d*_)?pii\.(Person\d+)$/.exec(base);
-    if (entry.kind !== 'name' || person === null) continue;
-    bareForms.set(person[1]!, [...(bareForms.get(person[1]!) ?? []), base]);
-  }
-  const unprefixed_persons = new Map<string, string>();
-  for (const [form, bases] of bareForms) {
-    if (bases.length === 1 && !literal.has(form)) unprefixed_persons.set(form, bases[0]!);
-  }
+  const unprefixed = unprefixedForms(byKindBaseAlias, serializedProtectedPacket);
 
   // A model sometimes drops an address alias's domain half too ("from m1 to m2"): 5 of 154 answers in the D-406
   // thread check (2026-11-19), under every wording tried. The `m<N>` counter is global, so a bare `m1` names one
@@ -2326,6 +2503,16 @@ export const derivePiiRestoreAuthority = (
   for (const [key, entry] of byKindBaseAlias) {
     const base = key.slice(key.indexOf('::') + 2);
     if (entry.kind === 'email_local' && /^m\d+$/.test(base) && !literalLocals.has(base)) bare_email_locals.add(base);
+  }
+
+  // A known value in another casing keeps its number under a `cap_` mark ("Nora" at the end of an email, from a contact
+  // kept as "nora"), and a model drops the mark: shown only `cap_pii.Person1`, it wrote `pii.Person1` in a note and a
+  // task, and the owner read "Answer pii.Person1" (2026-12-22, a goal's own turn, 2 of 2 runs). Within one request the
+  // plain form can only mean the value it was shown. Of several casings shown, the first.
+  const plain_forms = new Map<string, string>();
+  for (const key of byKindBaseAlias.keys()) {
+    const plain = key.replace(/::cap\d*_/, '::');
+    if (plain !== key && !byKindBaseAlias.has(plain) && !plain_forms.has(plain)) plain_forms.set(plain, key);
   }
 
   return Object.freeze({
@@ -2341,8 +2528,9 @@ export const derivePiiRestoreAuthority = (
       reservedSlotKeys: new Set<string>(),
       preScanLiterals: new Map(),
     },
-    ...(unprefixed_persons.size > 0 ? { unprefixed_persons } : {}),
+    ...(unprefixed.size > 0 ? { unprefixed } : {}),
     ...(bare_email_locals.size > 0 ? { bare_email_locals } : {}),
+    ...(plain_forms.size > 0 ? { plain_forms } : {}),
   });
 };
 
@@ -2385,9 +2573,10 @@ const restoreAliasToken = (ledger: Ledger, match: string): string => {
   return match;
 };
 
-/** A person alias written without its `pii.` prefix: a whole token, never part
- *  of a word, an address, a path or a fragment (`Person3.ana`). */
-const UNPREFIXED_PERSON_TOKEN = '(?<![A-Za-z0-9_.@/-])Person\\d+(?![A-Za-z0-9_@]|\\.[A-Za-z0-9])';
+/** A readable alias written without its `pii.` prefix, or as "PII Person3", with an ending (`Phone1.de`) or none: a whole
+ *  token, never part of a word, an address or a path. A genitive may follow ("Person3s Termin"). */
+const UNPREFIXED_TOKEN = '(?<![A-Za-z0-9_.@/-])(?:pii )?(?:Person|Org|Phone|Address|Url|Id|Account|Email)\\d+(?:\\.[a-z0-9-]+){0,3}'
+  + '(?!(?!s(?![A-Za-z0-9_@]))[A-Za-z0-9_@]|\\.[A-Za-z0-9])';
 /** An address alias written without its `@d<N>.invalid` half: a whole token, never part of a word, an address, a
  *  path or a fragment, nor a measure after a number ("80 m2", "80m2"). The pattern runs case-insensitively; only
  *  the lowercase form an alias has is restored (`restoreInStringWithAuthority`). */
@@ -2400,29 +2589,41 @@ const BARE_EMAIL_LOCAL_LITERAL = /(?<=^|[^A-Za-z0-9_.@/-]|\\[nrtbf])m(\d+)(?![A-
  *  `exposedAliasTokenTest`: a top-level `new RegExp` is a statement the Edge bundle must keep. */
 let exposedOrBarePattern: RegExp | undefined;
 
+/** The value an alias written plain (`pii.Person1`) was shown as in another casing (`cap_pii.Person1`). */
+const plainFormReal = (authority: PiiRestoreAuthority, token: string): string | undefined => {
+  const key = aliasTokenKey(token);
+  const shown = (key === undefined ? undefined : authority.plain_forms?.get(key))
+    ?? authority.plain_forms?.get(aliasTokenKey(toCanonicalCasing(token)) ?? '');
+  const row = shown === undefined ? undefined : authority.ledger.byKindBaseAlias.get(shown);
+  return row === undefined ? undefined : asAsked(authority.ledger, token, row);
+};
+
 /** As `restoreInString` over the request's own ledger, and a bare `Person3` the
- *  request can only have meant as `pii.Person3` (`unprefixed_persons`), or a bare
- *  `m1` as the address `m1@d1.invalid` (`bare_email_locals`), restores with it.
+ *  request can only have meant as `pii.Person3` (`unprefixed`), or a bare
+ *  `m1` as the address `m1@d1.invalid` (`bare_email_locals`), restores with it, as
+ *  does `pii.Person1` of a value it showed only as `cap_pii.Person1` (`plain_forms`).
  *  Still ONE pass: a restored value is never scanned again. */
 export const restoreInStringWithAuthority = (
   authority: PiiRestoreAuthority,
   text: string,
 ): string => {
-  const unprefixed = authority.unprefixed_persons;
+  const unprefixed = authority.unprefixed;
   const bareLocals = authority.bare_email_locals;
-  if ((unprefixed === undefined || unprefixed.size === 0) && (bareLocals === undefined || bareLocals.size === 0)) {
+  if ((unprefixed === undefined || unprefixed.size === 0) && (bareLocals === undefined || bareLocals.size === 0) && authority.plain_forms === undefined) {
     return restoreInString(authority.ledger, text);
   }
   if (typeof text !== 'string' || text.length === 0) return text;
-  exposedOrBarePattern ??= new RegExp(`${EXPOSED_ALIAS_TOKEN_PATTERN.source}|${UNPREFIXED_PERSON_TOKEN}|${BARE_EMAIL_LOCAL_TOKEN}`, 'gi');
+  exposedOrBarePattern ??= new RegExp(`${EXPOSED_ALIAS_TOKEN_PATTERN.source}|${UNPREFIXED_TOKEN}|${BARE_EMAIL_LOCAL_TOKEN}`, 'gi');
   return text.replace(exposedOrBarePattern, (match) => {
     // ⛔ A bare `m<N>` restores ONLY through its own set. `lookupAliasReal` reads `m1` as `email_local::m1`
     // directly, so handing it on would restore the literal "M1" or "m2" the set left out.
     if (/^m\d+$/i.test(match)) return bareLocals?.has(match) === true ? lookupAliasReal(authority.ledger, match) ?? match : match;
-    const alias = unprefixed?.get(match);
-    return alias !== undefined
-      ? lookupAliasReal(authority.ledger, alias) ?? match
-      : restoreAliasToken(authority.ledger, match);
+    const [, form = '', ending = ''] = /^(?:pii )?([a-z]+\d+)(.*)$/i.exec(match) ?? [];
+    const alias = unprefixed?.get(form + ending.replace(/\.(?:first|last)name$/i, ''));
+    if (alias !== undefined) return lookupAliasReal(authority.ledger, alias + ending) ?? match;
+    const restored = restoreAliasToken(authority.ledger, match);
+    // A literal the packet kept under its own form restores to itself; it is exposed then, so it has no plain form here.
+    return restored === match ? plainFormReal(authority, match) ?? match : restored;
   });
 };
 
@@ -2511,7 +2712,7 @@ const overlapSuffix = (realValue: string, disclosed: ReadonlySet<string>): strin
   const seen = new Set<string>();
   for (const tok of realValue.match(/[\p{L}\p{N}]+/gu) ?? []) {
     if (!disclosed.has(normalizeForMatch(tok))) continue;
-    const seg = tok.toLowerCase().replace(/[^a-z0-9-]+/g, '');
+    const seg = endingWord(tok);
     // ⛔ D-326 — never an `m<N>` word: after a person alias it is an ADDRESS slot
     // (`pii.Person1.m2`), and `stripAliasSuffix` keeps it in the base.
     if (seg.length === 0 || seen.has(seg) || /^m\d+$/.test(seg)) continue;
@@ -2760,12 +2961,14 @@ const preScanString = (
   ledger: Ledger,
   text: string,
   pattern: RegExp,
+  isIssued?: (token: string) => boolean,
 ): { text: string; escaped: boolean } => {
   if (typeof text !== 'string' || text.length === 0) {
     return { text, escaped: false };
   }
   let escaped = false;
   const out = text.replace(pattern, (token) => {
+    if (isIssued?.(token) === true) return token;
     if (token.includes('@')) {
       const composite = preScanEmailCompositeToken(ledger, token);
       if (composite === undefined) return token;
@@ -2855,7 +3058,8 @@ export const preScanReservePii = <T>(
  */
 export const restoreArgs = <T>(ledger: Ledger, args: T): T => {
   // VALUE-only (keys untouched). This is the SHARED restore behind
-  // `restoreArgsForApproval`, recipe `pii-restore`, and `restoreAll`, so it must
+  // `restoreArgsForApproval` and `restoreAll` (recipe `pii-restore` takes
+  // `restoreArgsWithAuthority`, key-blind too), so it must
   // NOT rewrite object keys: a legitimate map key that happens to LOOK like an
   // alias (`pii.Person1`, `m1@d1.invalid`) in an approval preview / recipe output must
   // pass through unchanged (codex adversarial-review). The narrow chat case where
@@ -2962,7 +3166,8 @@ export const restoreArgKeysWithAuthority = <T>(
  * allocation beyond domain-anchored email completion). Returns a deep copy.
  */
 export const aliasArgs = <T>(ledger: Ledger, args: T, counters?: RedactionCounters): T => {
-  const mapValue = (s: string) => scanContent(ledger, s, counters).text;
+  checkScan(ledger.byKindRealValue);
+  const mapValue = (s: string) => scanText(ledger, s, counters).text;
   const mapKey = (s: string) => aliasKeyString(ledger, s, counters);
   return walk(args, mapValue, mapKey) as T;
 };
@@ -3000,6 +3205,7 @@ export const aliasRecallArgs = <T>(
       aliasKnownValuesInContent(ledger, s, index, identifierSeeds, counters).text,
       disclosed,
     );
+  checkScan(ledger.byKindRealValue);
   const mapKey = (s: string): string => aliasKeyString(ledger, s, counters);
   return walk(args, mapValue, mapKey) as T;
 };
@@ -3028,13 +3234,14 @@ const aliasKeyString = (
   key: string,
   counters?: RedactionCounters,
 ): string => {
-  let out = scanContent(ledger, key, counters).text;
-  const entries = Array.from(ledger.byKindRealValue.values())
-    .filter((e) => e.kind !== 'email_local' && e.kind !== 'domain' && e.real_value.length > 0)
-    .sort((a, b) => b.real_value.length - a.real_value.length);
-  for (const entry of entries) {
-    const pattern = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(entry.real_value)}(?![A-Za-z0-9])`, 'gi');
-    out = out.replace(pattern, (match) => {
+  let out = scanText(ledger, key, counters).text;
+  const entries = scanIndex(ledger.byKindRealValue, knownPhoneVariants)?.keys(() => out)
+    ?? exhaustive(literalRows(ledger).filter(e => e.kind !== 'domain'));
+  for (const candidate of entries) {
+    const entry = candidate.row;
+    const pattern = `(?<![A-Za-z0-9])${escapeRegExp(entry.real_value)}(?![A-Za-z0-9])`;
+    out = replaceMatches(candidate, out, pattern, ({ 0: match }) => {
+      if (staysAsAWord(ledger, entry, match)) return;
       if (counters) counters.content_text_replacements += 1;
       return match === entry.real_value ? entry.alias_value : allocSibling(ledger, entry, match).alias_value;
     });
@@ -3104,6 +3311,16 @@ const getAtPath = (root: unknown, path: string): unknown => {
     cur = (cur as Record<string, unknown>)[seg];
   }
   return cur;
+};
+
+/** The places a tag's path names in this value. `[]` in it is each entry of the list there (`mails.[].from`), or the value
+ *  itself where the run gave no list: a path is written for what a step can give, and what it did give is hidden either way. */
+const placesOf = (root: unknown, path: string): string[] => {
+  const segs = path.split('.'), at = segs.indexOf(PII_LIST_SEGMENT);
+  if (at < 0) return [path];
+  const before = segs.slice(0, at), after = segs.slice(at + 1), list = at === 0 ? root : getAtPath(root, before.join('.'));
+  return Array.isArray(list) ? list.flatMap((_, i) => placesOf(root, [...before, i, ...after].join('.')))
+    : placesOf(root, [...before, ...after].join('.'));
 };
 
 /** Dot-path write — sets only when the full parent chain already exists and
@@ -3186,10 +3403,18 @@ const aliasIdentifierValue = (
   ledger: Ledger,
   kind: Exclude<PiiFieldTag['kind'], 'content'>,
   value: unknown,
-  counters?: RedactionCounters,
-  path?: string,
+  counters: RedactionCounters | undefined,
+  path: string,
+  place: string,
+  done: Set<string>,
 ): unknown => {
   if (value === null || value === undefined) return value;
+  // Two tags can name one place (`[]` and `[].[]`, over a list with a list in it). A stand-in is given once: one of a
+  // stand-in, or of the marker below, would stay in the answer the owner reads, since only the outer one is put back.
+  if (typeof value !== 'object') {
+    if (done.has(place)) return value;
+    done.add(place);
+  }
   if (typeof value === 'string') {
     return value.length === 0
       ? value
@@ -3199,7 +3424,7 @@ const aliasIdentifierValue = (
     return aliasIdentifierField(ledger, kind, String(value), counters, path);
   }
   if (Array.isArray(value)) {
-    return value.map((element) => aliasIdentifierValue(ledger, kind, element, counters, path));
+    return value.map((element, i) => aliasIdentifierValue(ledger, kind, element, counters, path, `${place}.${i}`, done));
   }
   // An OBJECT at an ADDRESS path is not an error — it is a STRUCTURED ADDRESS, and it is the
   // one shape where we can know exactly which leaf is which. Handling it here is what makes
@@ -3228,12 +3453,13 @@ const aliasIdentifierValue = (
       for (const [key, leaf] of Object.entries(out)) {
         if (ADDRESS_COARSE_KEYS.has(key)) continue;
         if (typeof leaf !== 'string' || leaf.length === 0) continue;
-        out[key] = aliasIdentifierField(ledger, kind, leaf, counters, path);
+        out[key] = aliasIdentifierValue(ledger, kind, leaf, counters, path, `${place}.${key}`, done);
       }
       registerAddressComposite(ledger, parts, path);
       return out;
     }
   }
+  done.add(place);
   return PII_UNALIASABLE;
 };
 
@@ -3267,18 +3493,21 @@ const aliasIdentifierPass = (
     ...fields.filter((f) => f.kind === 'name'),
     ...fields.filter((f) => f.kind !== 'name'),
   ];
+  const done = new Set<string>();
   for (const field of ordered) {
     // Hoisted so the non-`content` narrowing survives into `aliasIdentifierValue`'s
     // callbacks (TypeScript discards property narrowing across a closure boundary).
     const kind = field.kind;
     if (kind === 'content') continue;
-    const value = getAtPath(clone, field.path);
-    // Absent / null → the field is genuinely not on this record. Everything PRESENT is
-    // handled by `aliasIdentifierValue` — string, number, array, or fail-closed redact.
-    // There is deliberately NO `continue` on an unexpected shape: that is precisely the
-    // silent skip that let every mail recipient egress raw.
-    if (value === null || value === undefined) continue;
-    setAtPath(clone, field.path, aliasIdentifierValue(ledger, kind, value, counters, field.path));
+    for (const path of placesOf(clone, field.path)) {
+      const value = getAtPath(clone, path);
+      // Absent / null → the field is genuinely not on this record. Everything PRESENT is
+      // handled by `aliasIdentifierValue` — string, number, array, or fail-closed redact.
+      // There is deliberately NO `continue` on an unexpected shape: that is precisely the
+      // silent skip that let every mail recipient egress raw.
+      if (value === null || value === undefined) continue;
+      setAtPath(clone, path, aliasIdentifierValue(ledger, kind, value, counters, field.path, path, done));
+    }
   }
 };
 
@@ -3294,24 +3523,22 @@ const aliasContentPass = (
 ): void => {
   for (const field of fields) {
     if (field.kind !== 'content') continue;
-    const value = getAtPath(clone, field.path);
-    if (value === null || value === undefined) continue;
-    if (typeof value === 'string') {
-      if (value.length === 0) continue;
-      setAtPath(clone, field.path, scanContent(ledger, value, counters).text);
-      continue;
+    for (const path of placesOf(clone, field.path)) {
+      const value = getAtPath(clone, path);
+      if (value === null || value === undefined) continue;
+      if (typeof value === 'string') {
+        if (value.length === 0) continue;
+        setAtPath(clone, path, scanText(ledger, value, counters).text);
+        continue;
+      }
+      // ANY other present shape — a list of free-text lines, a structured body — deep-walks
+      // every STRING leaf and scans it. Unlike the identifier pass, recursing here is safe by
+      // CONSTRUCTION and needs no fail-closed branch: `content` replaces values ALREADY in the
+      // ledger, and the only values it seeds itself are email addresses and `http(s)` URLs,
+      // matched by SHAPE (2026-10-24), so it cannot over-alias a coarse field the way a
+      // blanket identifier alias would. `walk` is prototype-safe.
+      setAtPath(clone, path, walk(value, (s) => scanText(ledger, s, counters).text));
     }
-    // ANY other present shape — a list of free-text lines, a structured body — deep-walks
-    // every STRING leaf and scans it. Unlike the identifier pass, recursing here is safe by
-    // CONSTRUCTION and needs no fail-closed branch: `content` replaces values ALREADY in the
-    // ledger, and the only values it seeds itself are email addresses and `http(s)` URLs,
-    // matched by SHAPE (2026-10-24), so it cannot over-alias a coarse field the way a
-    // blanket identifier alias would. `walk` is prototype-safe.
-    setAtPath(
-      clone,
-      field.path,
-      walk(value, (s) => scanContent(ledger, s, counters).text),
-    );
   }
 };
 
@@ -3329,6 +3556,8 @@ export interface PiiKnownValueSource {
   readonly resolveIdentifiers: (text: string) => readonly KnownValueIdentifierSeed[];
   /** A seed source threw, so the match is incomplete and what it missed is unknown. */
   readonly isDegraded: () => boolean;
+  /** The contact an address belongs to, by name (`Ledger.ownerOfEmail`). */
+  readonly ownerOfEmail?: (email: string) => string | undefined;
 }
 
 /** The known-value match could not be completed. Raised BEFORE anything is aliased or sent:
@@ -3375,8 +3604,10 @@ const seedContentTagsFromKnownValues = (
   for (const field of fields) {
     if (field.kind !== 'content') continue;
     for (const unit of units) {
-      const value = getAtPath(unit, field.path);
-      if (value !== null && value !== undefined) values.push(value);
+      for (const path of placesOf(unit, field.path)) {
+        const value = getAtPath(unit, path);
+        if (value !== null && value !== undefined) values.push(value);
+      }
     }
   }
   if (values.length === 0) return;
@@ -3405,6 +3636,29 @@ const seedContentTagsFromKnownValues = (
   if (source.isDegraded()) throw new PiiKnownValuesUnavailableError();
 };
 
+/** Whether a name is a person's among the contacts, and no company's. A contact made from an address counts by it:
+ *  "ada.lindqvist" is Ada Lindqvist. */
+const isPersonIn = ({ meta }: KnownValueIndex, name: string): boolean => {
+  const known = (kind: LedgerKind): boolean => meta.some((one) => one.kind === kind && nameFold(one.value) === nameFold(name));
+  return known('name') && !known('org');
+};
+
+/** Let the ledger ask the contacts: whose an address is, as Chat's does (`a.lindqvist@…` is then shown as the contact it
+ *  belongs to, the stand-in the same person has in the workflow's own words), and whether a name is a person's. They are
+ *  read only once something is asked, and once: what is handed back is that reading, for the rest of the call. */
+const lendContacts = (
+  ledger: Ledger,
+  getSource: (() => PiiKnownValueSource | undefined) | undefined,
+): (() => PiiKnownValueSource | undefined) | undefined => {
+  if (getSource === undefined) return undefined;
+  // A host may read its contacts anew for each asking, and a list of mails asks once for each address.
+  let read: { source: PiiKnownValueSource | undefined } | undefined;
+  const contacts = (): PiiKnownValueSource | undefined => (read ??= { source: getSource() }).source;
+  ledger.ownerOfEmail ??= (email) => contacts()?.ownerOfEmail?.(email);
+  ledger.isPerson ??= (name) => { const source = contacts(); return source !== undefined && isPersonIn(source.nameOrgIndex.index, name); };
+  return contacts;
+};
+
 /**
  * `knownValues` — the host's whole-warehouse matcher for `content`-tagged values
  * (`seedContentTagsFromKnownValues`); the recipe-mode callers pass it, the chat egress does not
@@ -3418,8 +3672,10 @@ export const aliasFields = (
   knownValues?: () => PiiKnownValueSource | undefined,
 ): PiiAliasableData => {
   const clone = deepClonePacket(data) as PiiAliasableData;
+  const contacts = lendContacts(ledger, knownValues);
   aliasIdentifierPass(ledger, clone, fields, counters);
-  seedContentTagsFromKnownValues(ledger, [clone], fields, knownValues);
+  seedContentTagsFromKnownValues(ledger, [clone], fields, contacts);
+  checkScan(ledger.byKindRealValue);
   aliasContentPass(ledger, clone, fields, counters);
   return clone;
 };
@@ -3448,6 +3704,7 @@ export const aliasFieldsBatch = (
   knownValues?: () => PiiKnownValueSource | undefined,
 ): unknown[] => {
   const clones = items.map((item) => deepClonePacket(item));
+  const contacts = lendContacts(ledger, knownValues);
   // Pass 1 — identifier fields on every object element (skip strings / other).
   const objects = clones.filter(
     (clone) => clone !== null && typeof clone === 'object' && !Array.isArray(clone),
@@ -3455,16 +3712,294 @@ export const aliasFieldsBatch = (
   for (const clone of objects) aliasIdentifierPass(ledger, clone, fields, counters);
   // The host's known values in every element's `content` fields, list-wide like pass 1, so no
   // element's content is scanned before the whole list has seeded.
-  seedContentTagsFromKnownValues(ledger, objects, fields, knownValues);
+  seedContentTagsFromKnownValues(ledger, objects, fields, contacts);
+  checkScan(ledger.byKindRealValue);
   // Pass 2 — content fields on object elements + bare-string elements, all
   // scanned against the now-fully-populated shared ledger.
   return clones.map((clone) => {
-    if (typeof clone === 'string') return scanContent(ledger, clone, counters).text;
+    if (typeof clone === 'string') return scanText(ledger, clone, counters).text;
     if (clone !== null && typeof clone === 'object' && !Array.isArray(clone)) {
       aliasContentPass(ledger, clone, fields, counters);
     }
     return clone;
   });
+};
+
+/* ──────────────── A person called by one name (`pii-protect`) ──────────────── */
+
+/** The word behind a first name, past what can stand between the two ("Marcus van Dyke"), and the word before a surname. */
+const WORD_BEHIND = /^[ \t\u00a0]+(?:(?:van|von|de|del|della|di|da|dos|der|den|la|le|al|el|bin|ten|ter|zu)[ \t\u00a0]+)*(\p{Lu}[\p{L}’'-]*)/u;
+const WORD_BEFORE = /(\p{Lu}[\p{L}’'-]*)[ \t\u00a0]+$/u;
+/** First names that are a month beside a number: "Jan 5", "3. Mai". The rest of the months are everyday words. */
+const MONTH_NAMES = /^(?:jan|mar|mai|juni|juli|avril|abril|marzo|mayo)$/iu;
+
+/** Whether a word beside a name makes it the name of somebody else: "Marcus Bell", where Marcus Reyes is the one hidden. */
+const isAnothersName = (word: string | undefined, beside: string, own: string | undefined): boolean =>
+  word !== undefined && word.toLowerCase() !== own?.toLowerCase()
+  && (beside === beside.toUpperCase() ? /^\p{Lu}{2}/u : /^\p{Lu}[’']?\p{Lu}?\p{Ll}/u).test(word)
+  && !TITLE.test(word) && !isCommonSingleTokenWord(word.replace(/[’'].*$/u, ''));
+
+/** The stand-in of one name as it is written. `MARCUS` beside `Marcus` is another spelling, marked as a casing sibling is. */
+const nameSaid = (ledger: Ledger, stand_in: string, own: string, written: string): string => {
+  for (let n = 0; ; n += 1) {
+    const alias_value = `${n === 0 ? '' : n === 1 ? 'cap_' : `cap${n}_`}${stand_in}`, key = kindKey('name', alias_value);
+    let row = ledger.byKindBaseAlias.get(key);
+    if (row === undefined) {
+      row = { scope_id: ledger.scope_id, kind: 'name', real_value: n === 0 ? own : written, alias_value, first_observed_at: {}, created_at: Date.now() };
+      ledger.byKindBaseAlias.set(key, row);
+    }
+    if (row.real_value === written) return alias_value;
+  }
+};
+
+/**
+ * Hide a person by one name too, where a text of a `pii-protect` step says it alone: "Marcus: I'll send it", "Herr Weber
+ * übernimmt das" (2026-12-25). Everybody calls each other so in a meeting, and until then the minutes went to the AI with
+ * every first name in them. The stand-in is the person's own and says which name it is (`pii.Person1.firstname`), so the AI
+ * reads who is meant, and it comes back as it was written.
+ *
+ * The people are those the step itself shows or was told of (`known`), never all the contacts: a list of thousands holds a
+ * Paris and a Jordan. Of these, left as written are an everyday word ("Will", "Mark"), what has no capital, somebody else
+ * who is called so too ("Marcus Bell"), and a month ("Jan 5"). Where two of the people share the name, it gets a stand-in of
+ * its own: which of them is meant, the AI cannot tell from the name either.
+ */
+export const hideNamesSaidAlone = (ledger: Ledger, data: unknown, fields: readonly PiiFieldTag[], known?: unknown): unknown => {
+  const people = new Map<string, { readonly base: string; readonly names: NonNullable<ReturnType<typeof calledBy>> }>();
+  for (const key of exposedReverseKeys(ledger, JSON.stringify([data, known]))) {
+    const row = ledger.byKindBaseAlias.get(key), names = row?.kind === 'name' ? calledBy(row.real_value) : undefined;
+    // A name of one word is hidden whole already (`scanContent`).
+    if (row === undefined || names === undefined || row.real_value.toLowerCase() === names.firstname.toLowerCase()) continue;
+    const who = normalizeForMatch(`${names.firstname} ${names.lastname ?? ''}`);
+    if (!people.has(who)) people.set(who, { base: key.replace(/^name::(?:cap\d*_)?/, ''), names });
+  }
+  const words = new Map<string, Array<{ readonly own: string; readonly stand_in: string; readonly part: string; readonly other?: string }>>();
+  for (const { base, names: { firstname, lastname } } of people.values()) {
+    for (const [part, own, other] of [['firstname', firstname, lastname], ['lastname', lastname, firstname]] as const) {
+      if (own === undefined || !shouldSeedEntityValue(own)) continue;
+      words.set(own.toLowerCase(), [...(words.get(own.toLowerCase()) ?? []), { own, stand_in: `${base}.${part}`, part, ...(other === undefined ? {} : { other }) }]);
+    }
+  }
+  if (words.size === 0) return data;
+  const any = [...words.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+  const pattern = new RegExp(`(?:(?<![\\p{L}\\p{M}\\p{N}_.-]|[\\p{L}\\p{N}]@)|${AFTER_JSON_BREAK})(?:${any})`, 'giu');
+  const hide = (text: string): string => text.replace(pattern, (written: string, at: number) => {
+    const [who, second] = words.get(written.toLowerCase()) ?? [];
+    const before = text.slice(Math.max(0, at - 40), at), behind = text.slice(at + written.length);
+    if (who === undefined || !/^\p{Lu}/u.test(written)) return written;
+    // "Annas Bericht": a genitive is no longer word.
+    if (startsLabelContinuation(behind) && !(written.length > 2 && /^s(?![\p{L}\p{N}_-])/u.test(behind))) return written;
+    if (MONTH_NAMES.test(written) && (/^[. \t\u00a0]*\d/u.test(behind) || /\d\.?[ \t\u00a0]+$/u.test(before))) return written;
+    if (isAnothersName((who.part === 'firstname' ? WORD_BEHIND.exec(behind) : WORD_BEFORE.exec(before))?.[1], written, who.other)) return written;
+    if (second === undefined) return nameSaid(ledger, who.stand_in, who.own, written);
+    const shared = getOrAllocate(ledger, 'name', who.own);
+    return (written === shared.real_value ? shared : allocSibling(ledger, shared, written)).alias_value;
+  });
+  const inUnit = (unit: unknown): unknown => {
+    if (typeof unit === 'string') return hide(unit);
+    if (unit === null || typeof unit !== 'object') return unit;
+    for (const field of fields) {
+      if (field.kind === 'content') for (const path of placesOf(unit, field.path)) setAtPath(unit, path, walk(getAtPath(unit, path), hide));
+    }
+    return unit;
+  };
+  return Array.isArray(data) ? data.map(inUnit) : inUnit(data);
+};
+
+/* ──────────────── Every text of one AI call (a workflow's AI step) ──────────────── */
+
+/** What `hideInCall` made of the texts of one AI call. */
+export interface PiiHiddenCall {
+  /** The texts, as the AI is to read them. */
+  readonly texts: Record<string, unknown>;
+  /** What may be put back in its answer: what THIS call hid. */
+  readonly authority: PiiRestoreAuthority;
+  /** Whether the AI reads any stand-in at all, one an earlier step gave included. */
+  readonly shows: boolean;
+}
+
+/** A word as a program writes one: `github`, `Google_Ads`, `google_ads.spend`. */
+const MACHINE_WORD = /^[\w.$[\]-]+$/;
+
+/** `walk` for a value that is to stay as it is but for the texts changed: every key is kept, and what is no plain list or
+ *  object is handed on. */
+const mapTexts = (value: unknown, mapString: (s: string) => string, mapKey: (s: string) => string): unknown => {
+  if (typeof value === 'string') return mapString(value);
+  if (Array.isArray(value)) return value.map((one) => mapTexts(one, mapString, mapKey));
+  if (value === null || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (proto !== Object.prototype && proto !== null) return value;
+  // A schema's `required` lists the names of its `properties`, and must go on doing so.
+  const lists = 'properties' in value ? 'required' : undefined;
+  // `fromEntries` defines each key, so one called `__proto__` is a key like any other here.
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [mapKey(key), mapTexts(one, key === lists ? mapKey : mapString, mapKey)]));
+};
+
+/** Hide a person in a key, or in an answer to choose from: anywhere in one written as words (`from Ada Lindqvist`), and a
+ *  machine's word only when it IS the value (`Ada`, a record's id). ⛔ `aliasKeyString` alone makes `Google_Ads` into
+ *  `pii.Person3_Ads` once a sender is called Google. */
+const hideInKey = (ledger: Ledger, key: string): string => {
+  if (!MACHINE_WORD.test(key)) return aliasKeyString(ledger, key);
+  for (const kind of ['name', 'org', 'domain', 'external_id', 'account_id'] as const) {
+    const held = ledger.byKindRealValue.get(kindKey(kind, key));
+    if (held !== undefined && isBlindReplaceableKnownValue(kind, key) && !staysAsAWord(ledger, held, key)) return held.alias_value;
+  }
+  return key;
+};
+
+/** What a workflow says itself, apart from what its steps read. */
+export interface PiiOwnWords {
+  /** The AI step's own texts, its settings filled in. */
+  readonly step: unknown;
+  /** Every setting of the run: one can reach the step by way of another, which trimmed or joined it. */
+  readonly settings?: unknown;
+}
+
+/** The words in some texts that may mean somebody by a part of the name ("What does Ada want?"), as written: every one but
+ *  the everyday words, and of those what is written as a name inside a sentence ("Did Grace answer?"). What is hidden in
+ *  them (`hide`) names nobody. */
+const namingWords = (texts: unknown, hide: (s: string) => string): string[] => {
+  const found: string[] = [];
+  mapTexts(texts, (s) => {
+    const text = hide(s).replace(EXPOSED_ALIAS_TOKEN_PATTERN, '\n');
+    for (const [word] of text.matchAll(/[\p{L}\p{N}]{2,}/gu)) if (!isCommonSingleTokenWord(word)) found.push(word);
+    for (const [name] of text.matchAll(/(?<=[\p{Ll}\p{N},;:] )\p{Lu}\p{Ll}[\p{L}\p{N}]*/gu)) found.push(name);
+    return s;
+  }, (key) => key);
+  return found;
+};
+
+/** The first names of the people hidden that the texts go on saying by themselves ("Best, Marcus"). */
+const firstNamesLeft = (ledger: Ledger, texts: unknown): string[] => {
+  const first = new Set([...ledger.byKindRealValue.values()].map(({ kind, real_value }) => (kind === 'name' ? firstNameOf(real_value) : undefined)));
+  return namingWords(texts, (s) => s).filter((word) => first.has(word));
+};
+
+/** Every word of some texts, folded. */
+const wordsIn = (texts: unknown): Set<string> => {
+  const found = new Set<string>();
+  mapTexts(texts, (s) => { for (const word of tokenizeForOverlap(s)) found.add(word); return s; }, (key) => key);
+  return found;
+};
+
+/**
+ * Hide the people the host knows, and every address and link, in EVERY text one AI step of a workflow is given: its data,
+ * its question, its instructions, what to look for, the answers to choose from (2026-12-25, the owner's word; D-316).
+ *
+ * Why at the call. A tag names a field of a step the check knows, and three things came through: what a pack or a
+ * connected program answers, a web page, and the workflow's own words. The last one did harm once the data was hidden:
+ * asked "What does Ada Lindqvist want from me?" over emails whose sender read `pii.Person1`, the AI said "nothing". Eight of
+ * nine workflows that name somebody in their own words answered wrong. So all the texts of a call go by ONE ledger.
+ *
+ * `ledger` is the call's own: a copy of the run's (`PiiLedgerStore.fork`), so a person a step before it hid is given the
+ * stand-in the data already has.
+ *
+ * ⛔ ONLY WHAT THIS CALL HID IS PUT BACK. A stand-in that stood in a text before belongs to the step that gave it, whose
+ * `pii-restore` puts it back; a workflow that has none, to publish a text without names, would else publish the names.
+ *
+ * `tagged` are the fields the step itself declares (`llm.pii_fields`), hidden first, so that a person nobody knows but the
+ * record is found in the other texts too. Without `everywhere` they are all that is hidden.
+ *
+ * `own` are the workflow's own words. A first name in them ("What does Ada want?") names no contact whole, so the stand-in
+ * of whoever has that name says so (`pii.Person1.ada`), as in Chat; a setting's word only once a text of the call has it.
+ * So does the stand-in of somebody whose first name the data says by itself: it can be read there anyway, and an AI that
+ * could not tell the two are one person called "Hi Marcus" a mistake, over a request that named `pii.Person2`.
+ */
+export const hideInCall = (
+  ledger: Ledger,
+  given: Readonly<Record<string, unknown>>,
+  options: {
+    readonly everywhere: boolean;
+    readonly tagged?: { readonly key: string; readonly fields: readonly PiiFieldTag[]; readonly batch: boolean };
+    /** The field a list's rows are told apart by: its name stays. */
+    readonly idField?: string;
+    readonly own?: PiiOwnWords | undefined;
+    readonly knownValues?: (() => PiiKnownValueSource | undefined) | undefined;
+  },
+): PiiHiddenCall => {
+  const { everywhere, tagged, idField, own, knownValues } = options;
+  let texts: Record<string, unknown> = { ...given };
+  const over = (mapString: (s: string) => string, mapKey: (s: string) => string): void => {
+    const key = (name: string): string => (name === idField ? name : mapKey(name));
+    texts = Object.fromEntries(Object.entries(texts).map(([name, value]) => [name, mapTexts(value, mapString, key)]));
+  };
+
+  if (everywhere) ledger.own_words = wordsIn(own?.step);
+  const source = everywhere ? knownValues?.() : undefined;
+  if (source !== undefined) lendContacts(ledger, () => source);
+  // What an earlier step of the run gave, before anything of this call joins the ledger.
+  const standing = exposedReverseKeys(ledger, JSON.stringify(texts));
+  if (everywhere) {
+    // Anything else that looks like a stand-in is text of its own ("m1@d1.invalid" in a manual) and comes back as it was.
+    const isIssued = (token: string): boolean => reverseKeyForAliasToken(ledger, token) !== undefined;
+    const issued = new Set([...JSON.stringify(texts).matchAll(EXPOSED_ALIAS_TOKEN_PATTERN)].map(([token]) => token).filter(isIssued));
+    const reserve = (s: string): string => preScanString(ledger, s, PRE_SCAN_VALUE_ALIAS_TOKEN, (token) => issued.has(token)).text;
+    over(reserve, reserve);
+  }
+  if (tagged !== undefined && tagged.fields.length > 0) {
+    const data = texts[tagged.key];
+    texts[tagged.key] = tagged.batch
+      ? aliasFieldsBatch(ledger, data as readonly unknown[], tagged.fields, undefined, knownValues)
+      : aliasFields(ledger, data as PiiAliasableData, tagged.fields, undefined, knownValues);
+  }
+  if (everywhere) {
+    if (source !== undefined) {
+      // Names first, in all the texts, then addresses: an address that spells a known name is shown as that person's.
+      const { index } = source.nameOrgIndex;
+      const seed = (s: string): string => { seedKnownValuesFromContent(ledger, s, index); return s; };
+      over(seed, seed);
+      for (const value of Object.values(texts)) {
+        for (const { kind, value: real } of source.resolveIdentifiers(typeof value === 'string' ? value : JSON.stringify(value) ?? '')) {
+          aliasIdentifierField(ledger, kind, real);
+        }
+      }
+      if (source.isDegraded()) throw new PiiKnownValuesUnavailableError();
+    }
+    checkScan(ledger.byKindRealValue);
+    over((s) => scanText(ledger, s).text, (key) => hideInKey(ledger, key));
+    const hide = (s: string): string => scanText(ledger, s).text;
+    const open = new Set([...namingWords(own?.step, hide), ...firstNamesLeft(ledger, texts)].map(normalizeForMatch));
+    const inSettings = new Set(namingWords(own?.settings, hide).map(normalizeForMatch));
+    if (inSettings.size > 0) for (const word of wordsIn(texts)) if (inSettings.has(word)) open.add(word);
+    if (open.size > 0) over((s) => decorateOverlapReveal(ledger, s, open), (key) => key);
+  }
+
+  const shown = JSON.stringify(texts);
+  // ⛔ Not a bare `m2` (`bare_email_locals`), as in `pii-restore`: "the price per m2" is a workflow's to write.
+  const { ledger: reverse, bare_email_locals: _bare, ...forms } = derivePiiRestoreAuthority(ledger, shown);
+  const shows = reverse.byKindBaseAlias.size > 0;
+  for (const key of standing) reverse.byKindBaseAlias.delete(key);
+  reverse.isPerson = ledger.isPerson;
+  return { texts, authority: { ledger: reverse, ...forms }, shows };
+};
+
+/** What a stand-in nobody has is of, as a template says it. */
+const GAP: Partial<Record<LedgerKind, string>> = {
+  name: 'name', org: 'company', phone: 'phone number', address: 'address', url: 'link', email: 'email address', email_local: 'email address',
+  domain: 'web address', external_id: 'number', account_id: 'number',
+};
+
+/**
+ * An answer without the stand-ins its AI made up. Told that people and companies are written as codes, it gave one to a company
+ * nobody had named, in 9 of 2,600 answers (deepseek-flash, 2026-12-25), and the owner read "Kind regards, The pii.Org1 Team".
+ * That says `[company]`, as a template does, for whoever sends it to fill in.
+ *
+ * `read` is what the AI was given. A stand-in in there is somebody's, of this call or of an earlier step, and stays.
+ */
+export const withoutMadeUpStandIns = <T>(answer: T, read: unknown): T => {
+  // `cap_pii.Person1` and `PII.PERSON1` are Person1 in another spelling.
+  const keyOf = (token: string): string | undefined => aliasTokenKey(toCanonicalCasing(token.replace(/^cap\d*_/i, '')));
+  let given: ReadonlySet<string | undefined> | undefined;
+  return mapTexts(answer, (text) => text.replace(EXPOSED_ALIAS_TOKEN_PATTERN, (token: string, at: number) => {
+    const kind = ledgerKindForAlias(token);
+    const gap = kind === undefined ? undefined : GAP[kind];
+    if (kind === undefined || gap === undefined) return token;
+    given ??= new Set([...JSON.stringify(read).matchAll(EXPOSED_ALIAS_TOKEN_PATTERN)].map(([one]) => keyOf(one)));
+    if (given.has(keyOf(token))) return token;
+    const [, behind = ''] = token.includes('@') ? [] : /^(?:cap\d*_)?pii\.[a-z]+\d+(.*)$/i.exec(token) ?? [];
+    const rest = behind.slice(ownEndingOf({ kind, real_value: '', alias_value: '' }, behind).length);
+    // Some put it in brackets themselves.
+    return (text[at - 1] === '[' || text[at + token.length] === ']' ? gap : `[${gap}]`) + rest;
+  }), (key) => key) as T;
 };
 
 /* ──────────────── Run-local ledger store (D-167 P4 recipe transforms) ──────────────── */
@@ -3507,6 +4042,9 @@ export interface PiiLedgerStore {
    *  the hard restore invariant is "never throw / never corrupt", not "always
    *  find a ledger", so the caller passes its data through unchanged. */
   get(handle: string): Ledger | undefined;
+  /** A copy of every stand-in of the run, for the texts of ONE AI call (`hideInCall`): whoever a step hid before keeps the
+   *  stand-in the data has. What the call adds stays in the copy, so nothing of it is kept with a paused run. */
+  fork(): Ledger;
   /** Restore every alias minted by ANY ledger this store owns, run-wide, inside
    *  a JSON-like nested value. Walks strings / arrays / plain objects exactly as
    *  `restoreArgs` does (the existing `pii-restore` path): prototype-unsafe keys
@@ -3600,6 +4138,10 @@ export const createPiiLedgerStore = (
         ledgers.set(handle, createLedger(handle, shared));
       }
     }
+    for (const [handle, forms] of snapshot.unprefixed ?? []) {
+      const ledger = ledgers.get(handle);
+      if (ledger !== undefined) ledger.unprefixed = new Map(forms);
+    }
   }
   // A stable ledger view over the shared namespace for `restoreAll`. Restore
   // reads only `byKindBaseAlias`, so any view over the shared maps resolves every
@@ -3610,13 +4152,14 @@ export const createPiiLedgerStore = (
   return {
     create() {
       const handle = `pii-ledger:${sid}.${(ledgerSeq += 1)}`;
-      const ledger = createLedger(handle, shared);
+      const ledger: Ledger = { ...createLedger(handle, shared), keeps_spelling: true };
       ledgers.set(handle, ledger);
       return { handle, ledger };
     },
     get(handle) {
       return typeof handle === 'string' ? ledgers.get(handle) : undefined;
     },
+    fork: () => ({ ...cloneLedger(restoreView), keeps_spelling: true }),
     restoreAll<T>(data: T): T {
       // Fast path: this store has never minted an alias, so there is nothing to
       // restore — return the value untouched (same reference). Restore reads
@@ -3650,6 +4193,8 @@ export const createPiiLedgerStore = (
       if (ledgers.size === 0 && shared.byKindBaseAlias.size === 0) {
         return undefined;
       }
+      const unprefixed = [...ledgers].flatMap(([handle, { unprefixed: forms }]) =>
+        (forms === undefined ? [] : [[handle, [...forms]] as [string, Array<[string, string]>]]));
       // `structuredClone` deep-copies the entry objects so the snapshot
       // shares nothing with the live maps — a post-pause mutation (or the
       // engine's dispose) can never reach into a written checkpoint row.
@@ -3662,6 +4207,7 @@ export const createPiiLedgerStore = (
         counters: [...shared.counters.entries()] as Array<[string, number]>,
         sibling_counters: [...shared.siblingCounters.entries()],
         pre_scan_literals: [...shared.preScanLiterals.entries()],
+        ...(unprefixed.length > 0 ? { unprefixed } : {}),
       });
     },
   };

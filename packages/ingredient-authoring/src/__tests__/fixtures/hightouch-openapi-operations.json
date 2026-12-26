@@ -73,7 +73,7 @@
       "hightouch-data-resources": 46461,
       "hightouch-sync-runtime": 28021,
       "hightouch-identity-resolution": 9003,
-      "hightouch-decisioning-campaigns": 28651,
+      "hightouch-decisioning-campaigns": 28657,
       "hightouch-event-contracts": 23952
     },
     "body_mode_counts": {
@@ -89,18 +89,18 @@
     "official_optional_body_count": 6,
     "admitted_optional_body_count": 5,
     "risk_counts": {
-      "admin": 18,
+      "admin": 17,
       "destructive": 7,
-      "read": 22
+      "read": 23
     },
     "approval_counts": {
-      "always": 25,
-      "never": 22
+      "always": 24,
+      "never": 23
     },
     "idempotency_counts": {
       "idempotent": 7,
-      "non_idempotent": 18,
-      "safe": 22
+      "non_idempotent": 17,
+      "safe": 23
     },
     "pagination": {
       "automatic_operation_count": 9,
@@ -4307,9 +4307,9 @@
       "method": "POST",
       "path": "/campaigns/{campaignId}/sends/batch-get",
       "namespace": "campaign",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
       "parameters": [
         {
           "in": "path",

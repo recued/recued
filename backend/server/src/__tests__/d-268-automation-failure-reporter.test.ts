@@ -11,9 +11,12 @@ import type { RunNeed } from '@recued/contracts';
 
 import {
   automationFixFor,
+  automationNameOf,
   automationRuleLink,
   decideAutomationFailure,
   describeAutomationFailureNotice,
+  describeFilesUnsavedNotice,
+  filesUnsavedOf,
   type AutomationUnitRef,
 } from '../automation-failure-reporter.js';
 
@@ -144,6 +147,11 @@ describe('the notice says how to fix what the run needed', () => {
     expect(automationFixFor([off])?.text).toBe(
       'Ripgrep runs a program on your server that is switched off for you: turn it on under Self (you) on its Access tab.',
     );
+    expect(automationFixFor([{ ...off, entry_keys: ['recued-core.quote-pipeline.quote.create'], pack_slug: 'quote-pipeline', label: 'Quote Pipeline' }]))
+      .toEqual({
+        text: 'What it does in Quote Pipeline is switched off for you: turn it on under Self (you) on that pack’s Access tab.',
+        link_url: '#packs/quote-pipeline',
+      });
     expect(automationFixFor([{ kind: 'program', step_id: 'find', problem: 'not_found', tool: 'rg', pack_slug: 'ripgrep' }])?.text)
       .toBe('rg is not installed on your server: its pack’s page says what to do.');
     expect(automationFixFor([{ ...reconnect, pack_slug: undefined }])).toBeUndefined();
@@ -218,5 +226,61 @@ describe('D-402 slice E4 — a hand-off counts as a failed run (the owner\'s rul
     expect(first.notice).toBeDefined();
     expect(decideAutomationFailure({ unit, code: 'RECIPE_HAND_OFF', reason: 'x', prior_consecutive_failures: 2, threshold: 3 }))
       .toMatchObject({ consecutive_failures: 3, disarm: true });
+  });
+});
+
+/** D-348 §8.7, ruled 2026-12-20 — a run that saved some of its files and not others. The owner: tell them, and keep
+ *  it running. So it is never a failure here: only the notice, once for that run. */
+describe('D-348 §8.7 — a run that left some of its files unsaved', () => {
+  const run = (success: boolean, ...foreach: Array<{ items: number; failed: number; files_unsaved?: number }>) => ({
+    success, errors: [], steps: foreach.map((f, i) => ({ id: `s${i}`, type: 'ingredient' as const, skipped: false,
+      duration_ms: 1, error: null, foreach: f })),
+  });
+
+  it('counts the files of a completed run that saved others', () => {
+    expect(filesUnsavedOf(run(true, { items: 3, failed: 1, files_unsaved: 1 }))).toBe(1);
+    expect(filesUnsavedOf(run(true, { items: 3, failed: 2, files_unsaved: 2 }, { items: 2, failed: 0 }))).toBe(2);
+  });
+
+  it('leaves a run that saved them all, failed, or saved none to the rules it had', () => {
+    expect(filesUnsavedOf(run(true, { items: 2, failed: 0 }))).toBe(0);
+    expect(filesUnsavedOf(run(true, { items: 3, failed: 1 }))).toBe(0);
+    expect(filesUnsavedOf(run(false, { items: 3, failed: 1, files_unsaved: 1 }))).toBe(0);
+    // Every item refused is D-268's total refusal, which the breaker handles.
+    expect(filesUnsavedOf(run(true, { items: 2, failed: 2, files_unsaved: 2 }))).toBe(0);
+  });
+
+  it('says how many, where to see which, and that the automation keeps running', () => {
+    const one = describeFilesUnsavedNotice({ unit, unsaved: 1, run_id: 'run 1' });
+    expect(one).toEqual({
+      title: 'Renewal notice did not save every file',
+      text: 'One file could not be saved. The run says which and why. The automation keeps running.',
+      link_url: '#logs/run%201',
+    });
+    const two = describeFilesUnsavedNotice({ unit: { ...unit, name: undefined }, unsaved: 2 });
+    expect(two.title).toBe('recued-core/renewal-notice did not save every file');
+    expect(two.text).toMatch(/^2 files could not be saved\./);
+    expect(two.link_url).toBe(automationRuleLink(unit));
+  });
+});
+
+/** The owner, of notices titled with a recipe id (`save-mail-attachments failed`), 2026-12-21: *"fix it"*. A notice
+ *  names the automation as the app does (`by-recipe.ts`): its recipe's name, after its dish's own name when it has one. */
+describe('D-268 — a notice names the automation as the app does', () => {
+  it('is the recipe’s name, after the dish’s own name when it has one', () => {
+    const recipe = { metadata: { name: 'Watch a repo' } };
+    expect(automationNameOf(() => ({ recipe, dish: { name: 'repo: recued-dev' } }))).toBe('repo: recued-dev · Watch a repo');
+    // A recipe's only dish has no name of its own (D-319).
+    expect(automationNameOf(() => ({ recipe, dish: { name: '' } }))).toBe('Watch a repo');
+    expect(automationNameOf(() => ({ recipe }))).toBe('Watch a repo');
+    expect(automationNameOf(() => ({ recipe: null, dish: { name: 'Receipts' } }))).toBe('Receipts');
+  });
+
+  it('is nothing when neither is known or the lookup fails, and the notice keeps the recipe id', () => {
+    expect(automationNameOf(() => ({ recipe: { metadata: { name: '  ' } }, dish: null }))).toBeUndefined();
+    expect(automationNameOf(() => ({ recipe: { metadata: {} } }))).toBeUndefined();
+    expect(automationNameOf(() => { throw new Error('the store is closed'); })).toBeUndefined();
+    const notice = describeFilesUnsavedNotice({ unit: { ...unit, name: undefined }, unsaved: 1 });
+    expect(notice.title).toBe('recued-core/renewal-notice did not save every file');
   });
 });

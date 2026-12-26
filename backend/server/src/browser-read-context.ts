@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BROWSER_DATA_REF, isBrowserDataLatest, isBridgeFormControls, isBridgeFormData, isBrowserComparisonIssues, isBrowserControlEvidence, isBrowserFilterBranch, isBrowserGroupMembers, parseBrowserActSteps, isBrowserReadState,
+import { BROWSER_ACT_MAX_STEPS, BROWSER_DATA_REF, isBrowserDataLatest, isBridgeFormControls, isBridgeFormData, isBrowserComparisonIssues, isBrowserControlEvidence, isBrowserFilterBranch, isBrowserGroupMembers, parseBrowserActSteps, isBrowserReadState,
   isBrowserPostActionState, isBrowserFailureObservation, isBrowserInteractionTargets, isBrowserExtractionTargets,
   browserActStepWrites, browserAddressesMatch, browserDestinationKey, browserReturnedTextFilterBranch, readBrowserFailure } from '@recued/contracts';
 import type { BrowserActStep, BrowserFailureDetails, BrowserFilterBranch, BrowserInteractionTarget, BrowserPostActionState, ChatPriorToolCall } from '@recued/contracts';
@@ -216,7 +216,7 @@ const comparableDataSteps = (steps: readonly BrowserActStep[]): string => canoni
 
 /** Advance from a checked repair or a repeated computation while its
  * retained output is still the current tool result. */
-export function currentBrowserDataProgress(calls: readonly ChatPriorToolCall[]) {
+export function currentBrowserDataProgress(calls: readonly ChatPriorToolCall[], originalCalls?: readonly ChatPriorToolCall[]) {
   const latest = calls.at(-1);
   if (!latest) return;
   const completed = browserDataOutcome(latest);
@@ -225,7 +225,13 @@ export function currentBrowserDataProgress(calls: readonly ChatPriorToolCall[]) 
   let first = last;
   const repeat = repeatableBrowserDataResult(latest);
   if (repeat) while (first > 0 && repeatableBrowserDataResult(calls[first - 1]!)?.key === repeat.key) first--;
-  const prior = activeBrowserRecovery(calls[first - 1]);
+  let prior = activeBrowserRecovery(calls[first - 1]);
+  // A compacted post-action view cannot serve as an execution receipt.
+  // Use the corresponding original proof only to match the returned append.
+  if (!prior && originalCalls?.length === calls.length && first > 0) {
+    const original = activeBrowserRecovery(originalCalls[first - 1]);
+    if (original?.state === 'implicit_append_source_repeated') prior = original;
+  }
   const preview = prior?.state === 'ordered_rows_ready' && 'preview_call' in prior ? prior.preview_call : undefined;
   const shown = preview?.tool === latest.tool_name ? parseBrowserActSteps(preview.args.steps) : undefined;
   if (prior && shown?.ok && comparableDataSteps(shown.steps) === comparableDataSteps(completed.steps)) {
@@ -591,6 +597,36 @@ const retiredNavigation = (page: string, navigations: Navigation[]) => {
   }
 };
 
+// Suggest one read only. Earlier failed or ambiguous attempts suppress this
+// path even when a live list keeps giving the intended link a different ref.
+function refusedRecordRead(calls: readonly ChatPriorToolCall[], observations: Observation[]) {
+  const call = calls.at(-1);
+  if (call?.tier !== 2 || call.status !== 'ok' || !BATCH_TOOLS.has(call.tool_name) || !record(call.args)
+    || !record(call.result) || call.result.recipe_id !== 'act-on-web-page' || call.result.success !== false
+    || !Array.isArray(call.result.errors) || call.result.errors.length !== 1) return;
+  const error = call.result.errors[0];
+  if (!record(error) || error.code !== 'DOM_SELECTOR_NOT_FOUND' || !record(error.source) || error.source.ingredient_slug !== 'dom-act') return;
+  const failure = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
+  const state = unacknowledgedAction(failure), progress = failure?.batch_progress;
+  const target = state?.target, view = state?.view, block = view?.record_block;
+  if (!state || state.after_step !== 1 || state.transition !== 'same_document' || state.view_status !== 'fresh'
+    || state.current_page !== state.before_page || state.check_status !== 'not_requested' || progress?.page_state !== 'ready'
+    || progress.completed_steps.length || failure?.completed_files?.length || target?.tag !== 'a' || !target.label || !block
+    || view?.read_state.settled !== true || (view.read_state.document_response_status ?? 200) >= 400
+    || block.total !== block.titles.length || block.titles.some(item => item.ref === target.ref)
+    || block.titles.filter(item => item.title === target.label).length !== 1) return;
+  const parsed = parseBrowserActSteps(call.args.steps);
+  if (!parsed.ok || parsed.steps.length !== progress.total_steps) return;
+  const step = parsed.steps[0];
+  if (step?.do !== 'click' || step.url || step.ref !== target.ref || (step.page ?? call.args.page) !== state.current_page) return;
+  const fresh = observations.find(item => item.call === calls.length - 1 && item.page === state.current_page
+    && item.fresh && item.whole && !item.invalidated && !item.superseded && item.view.outline === view.outline);
+  if (!fresh || calls.slice(0, -1).some(prior => BATCH_TOOLS.has(prior.tool_name)
+    && (prior.status !== 'ok' || !record(prior.result) || prior.result.success !== true))) return;
+  return { observation_id: fresh.id, block: block.block,
+    note: 'The click was refused. Inspect this block on the current page to check the record before deciding on a new action.' };
+}
+
 /** Match the refusal to the only attempted effect in the batch. */
 const unacknowledgedAction = (details: BrowserFailureDetails | undefined) => {
   const post = details?.post_action, progress = details?.batch_progress;
@@ -953,12 +989,22 @@ function documentRecovery(call: ChatPriorToolCall | undefined, navigations: Navi
       : 'The refused control was observed on the earlier document in this tab. Read that document at its observed URL, then use its fresh page and control references.' };
 }
 
+// Step reads occupy 1..max. Unnumbered results follow them, then a new
+// observation sampled at the end of the batch. The action keeps its own step.
+const unnumberedRead = BROWSER_ACT_MAX_STEPS + 1;
+export const finalBrowserViewPosition = unnumberedRead + 0.5;
+
 /** Label the ordering of actually retained observations, without replacing
  * their content or implying that a later action left the page unchanged.
  * IDs refer only to this packet's one-based prior_tool_calls sequence. */
 export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall[]): readonly ChatPriorToolCall[] => {
   const latest = new Map<string, Observation>();
   const observations = new Map<string, Observation>();
+  const recordLatest = (item: Observation) => {
+    const previous = latest.get(item.key);
+    if (previous) previous.superseded = item.id;
+    latest.set(item.key, item);
+  };
   const navigations: Navigation[] = [];
   const signatures = new Map<number, Map<string, string>>();
   const mutations: Array<{ tab: string; call: number; position: number }> = [];
@@ -970,8 +1016,9 @@ export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall
     if (!record(value)) return;
     const page = typeof value.page === 'string' ? value.page : parent.page;
     const url = typeof value.url === 'string' ? value.url : parent.url;
-    const position = isBrowserPostActionState(value) ? value.after_step + 0.5 : isBrowserFailureObservation(value) ? value.step + 0.5
-      : Number.isSafeInteger(value.step) ? Number(value.step) : parent.position ?? 21;
+    const position = isBrowserPostActionState(value) ? (value.view_after_reads ? finalBrowserViewPosition : value.after_step + 0.5)
+      : isBrowserFailureObservation(value) ? value.step + 0.5
+      : Number.isSafeInteger(value.step) ? Number(value.step) : parent.position ?? unnumberedRead;
     if (page && page.length <= 512 && url !== undefined && url.length <= 2_048 && isBrowserReadState(value.read_state)
       && ['outline', 'text', 'lines'].some(key => typeof value[key] === 'string')) found(value, page, url, position);
     for (const [key, child] of Object.entries(value)) if (key !== 'read_state') visit(child, { page, url, position }, found, depth + 1);
@@ -1059,20 +1106,23 @@ export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall
       }
     }
     const perCall = new Map<string, string>();
+    const finalViews: Observation[] = [];
     for (const value of values) visit(value, {}, (v, page, url, position) => {
       if (!isBrowserReadState(v.read_state) || v.read_state.scope.kind === 'unknown') return;
       const hash = signature(v, page, url);
       if (perCall.has(hash)) return;
       const id = `c${index + 1}:r${perCall.size + 1}`;
       const key = canonical([page, url, v.read_state.scope]);
-      const previous = latest.get(key);
-      if (previous) previous.superseded = id;
       const whole = v.read_state.scope.kind === 'page' && v.read_state.complete === true;
       const text = typeof v.outline === 'string' ? v.outline : typeof v.text === 'string' ? v.text : typeof v.lines === 'string' ? v.lines : '';
       const item = { key, id, page, url, call: index, position, view: v, fresh: v.read_state.source === 'bridge_read', whole,
         ...(whole ? { lines: new Set(comparableLines(text)) } : {}) };
-      observations.set(id, item); latest.set(key, item); perCall.set(hash, id);
+      observations.set(id, item); perCall.set(hash, id);
+      // Assign IDs in packet order but apply final captures after the tab reads.
+      if (position === finalBrowserViewPosition) finalViews.push(item);
+      else recordLatest(item);
     });
+    for (const view of finalViews) recordLatest(view);
     if (perCall.size) signatures.set(index, perCall);
   }
   if (unsafe || !observations.size) return calls;
@@ -1080,7 +1130,11 @@ export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall
   for (const item of observations.values()) {
     const mutation = mutations.find(event => event.tab === browserTabKey(item.page) && after(event.call, event.position, item));
     const route = [...observations.values()].find(view => view.fresh && browserTabKey(view.page) === browserTabKey(item.page)
-      && (view.page !== item.page || view.url !== item.url || view.whole) && after(view.call, view.position, item));
+      // A clipped final view may have no targets. Borrowing controls from
+      // this batch's earlier full read would restore the pre-refresh list.
+      && (view.page !== item.page || view.url !== item.url || view.whole
+        || view.call === item.call && view.position === finalBrowserViewPosition)
+      && after(view.call, view.position, item));
     const priorMutation = !item.fresh && mutations.find(event => event.tab === browserTabKey(item.page)
       && (event.call < item.call || event.call === item.call && event.position < item.position));
     item.invalidated = mutation ? mutation.call + 1 : route ? route.call + 1 : priorMutation ? priorMutation.call + 1 : undefined;
@@ -1133,8 +1187,10 @@ export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall
     const recovery = reopenedRetiredFill(calls.at(-1)!, calls.at(-2), navigations, views, calls.length - 1)
       ?? retiredFillRecovery(calls.at(-1)!, navigations, views, calls.length - 1)?.offer
       ?? groupedReadOriginRecovery(calls.at(-1), views, calls.length - 1) ?? documentRecovery(calls.at(-1), navigations, views);
-    if (recovery) result[result.length - 1] = { ...last, result: { ...last.result,
-      browser_attention: { ...(record(last.result.browser_attention) ? last.result.browser_attention : {}), document_recovery: recovery } } };
+    const read = recovery ? undefined : refusedRecordRead(calls, views);
+    if (recovery || read) result[result.length - 1] = { ...last, result: { ...last.result,
+      browser_attention: { ...(record(last.result.browser_attention) ? last.result.browser_attention : {}),
+        ...(recovery ? { document_recovery: recovery } : { record_read: read }) } } };
   }
   return result;
 };

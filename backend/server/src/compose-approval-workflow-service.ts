@@ -32,13 +32,13 @@ export const composeApprovalWorkflowService = (db: Database.Database, execute: E
       // The child has its own engine run and operation gates. It receives only
       // owner-saved settings; the visitor cannot supply config, credentials or grants.
       const previous = await execute.auditLog?.get(runId);
-      if (previous) throw new RpcError('approval_workflow_invalid', 'This recipe run already exists. Review it in Runs.', 409);
+      if (previous) throw new RpcError('approval_workflow_invalid', 'This recipe run already exists. Review it in Logs.', 409);
       const result = await handleExecute(execute, { recipe: snapshot.recipe, config: snapshot.config,
         connections: snapshot.connections, trigger_source: 'reactive',
         execution_source: { channel: 'reactive', actor: 'system', event_kind: 'reception.approval.accepted',
           source_recipe: 'reception-approval-workflow' } }, { run_id: runId });
       if (!result.success && !result.awaiting_approval) {
-        throw new RpcError('approval_workflow_failed', 'The approved recipe could not start. Review its run in Runs.', 409);
+        throw new RpcError('approval_workflow_failed', 'The approved recipe could not start. Review its run in Logs.', 409);
       }
     },
   });

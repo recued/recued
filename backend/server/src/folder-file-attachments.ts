@@ -5,9 +5,12 @@
  *  does (`cloud-file-attachments.ts`): read from its folder once, stored in the
  *  received files with `origin: 'watched_folder'`, and left alone by later
  *  edits in the folder. Idempotent per `import_id`: a retry after a lost reply
- *  returns the same copy, never a second one. */
+ *  returns the same copy, never a second one.
+ *
+ *  D-417 slice 2 — and one an email carries (`keepCopy`). A folder's file is known by its path, and an email an
+ *  automation wrote waits for the owner: sent by that id, it would carry whatever lies at the path when they say yes. */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
   RpcError,
@@ -64,6 +67,15 @@ export interface ImportLimit { bytes: number; reason: string }
 /** Imports in flight, per database: one import id is one import. */
 const singleFlights = new WeakMap<Database.Database, Map<string, { key: string; promise: Promise<FileAttachmentSelection> }>>();
 
+/** The watched folder's file that a copy brought into Chat was made from, by the copy's id; `undefined` for a file
+ *  no import made. */
+export const importedFolderFileOf = (db: Database.Database, record_id: string): string | undefined => {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_folder_imports'").get() === undefined) return undefined;
+  const row = db.prepare('SELECT folder_record_id FROM file_folder_imports WHERE record_id = ? AND imported_at IS NOT NULL')
+    .get(record_id) as { folder_record_id: string } | undefined;
+  return row?.folder_record_id;
+};
+
 export const createFolderFileAttachments = (
   db: Database.Database,
   getReadDeps: () => FileReadDeps | undefined,
@@ -101,7 +113,8 @@ export const createFolderFileAttachments = (
     return watchedFileSelection(read.registry, args.record_id, importLimit(retained(read)));
   };
 
-  const importFile = (args: CloudFileImportRequest): Promise<FileAttachmentSelection> => {
+  /** `quiet`: the copy starts no automation (`in_drain`); it is not a file that arrived. */
+  const importFile = (args: CloudFileImportRequest, quiet = false): Promise<FileAttachmentSelection> => {
     if (!args || typeof args.record_id !== 'string' || args.record_id.length > 12000
       || parseWatchedFileRecordId(args.record_id) === null
       || typeof args.selection_revision !== 'string' || !/^[a-f0-9]{64}$/.test(args.selection_revision)
@@ -166,7 +179,7 @@ export const createFolderFileAttachments = (
         const stored = files.ingestStored({
           storage_ref: { kind: 'cas', blob_hash: blobHash }, content_hash: blobHash,
           size_bytes: bytes.length, filename: file.filename, mime_type: file.mime_type,
-          origin: 'watched_folder', source_id: sourceId,
+          origin: 'watched_folder', source_id: sourceId, ...(quiet ? { in_drain: true } : {}),
         }, (publish) => db.transaction(() => {
           const again = receipt();
           if (again) return files.get(again.file_id)!;
@@ -196,5 +209,30 @@ export const createFolderFileAttachments = (
     return promise;
   };
 
-  return { get, importFile };
+  /** The copy an email carries: one of the file as it is now, however often it is asked for, unless that copy was
+   *  deleted or replaced since. It waits its turn while other files are being copied. */
+  const keepCopy = async (record_id: string): Promise<FileAttachmentSelection> => {
+    const deadline = Date.now() + 30_000;
+    const copy = async (import_id: string): Promise<FileAttachmentSelection> => {
+      for (;;) {
+        const { selection_revision, unavailable_reason } = get({ record_id });
+        if (unavailable_reason) throw new RpcError('file_too_large', unavailable_reason, 413);
+        try {
+          return await importFile({ record_id, selection_revision, import_id }, true);
+        } catch (error) {
+          if (!(error instanceof RpcError) || error.code !== 'busy' || Date.now() >= deadline) throw error;
+          await new Promise<void>((resolve) => { setTimeout(resolve, 200); });
+        }
+      }
+    };
+    const id = hash(`email-copy\0${record_id}\0${get({ record_id }).selection_revision}`);
+    try {
+      return await copy([id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20, 32)].join('-'));
+    } catch (error) {
+      if (!(error instanceof RpcError) || (error.code !== 'file_not_found' && error.code !== 'file_selection_changed')) throw error;
+      return copy(randomUUID());
+    }
+  };
+
+  return { get, importFile, keepCopy };
 };

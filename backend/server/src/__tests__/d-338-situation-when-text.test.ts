@@ -32,31 +32,31 @@ const laMidnight = (day: string) => zonedWallClockToEpochMs(day, LA)!;
 
 describe('D-338 situationWhenText', () => {
   it('writes a timed item on the turn\'s clock, with the offset of its own date', () => {
-    expect(situationWhenText(item(dentist), LA)).toBe('2026-10-20 09:00–10:00 (UTC-07:00)');
-    expect(situationWhenText(item(dentist), 'Asia/Tokyo')).toBe('2026-10-21 01:00–02:00 (UTC+09:00)');
+    expect(situationWhenText(item(dentist), LA)).toBe('Tuesday 2026-10-20 09:00–10:00 (UTC-07:00)');
+    expect(situationWhenText(item(dentist), 'Asia/Tokyo')).toBe('Wednesday 2026-10-21 01:00–02:00 (UTC+09:00)');
     // A December item read in October carries December's offset.
     expect(situationWhenText(item({ from: Date.parse('2026-12-01T17:00:00Z'), to: Date.parse('2026-12-01T18:00:00Z') }), LA))
-      .toBe('2026-12-01 09:00–10:00 (UTC-08:00)');
+      .toBe('Tuesday 2026-12-01 09:00–10:00 (UTC-08:00)');
   });
 
   it('names both days of an item that runs past midnight, and one moment for an instant', () => {
     expect(situationWhenText(item({ from: Date.parse('2026-10-21T06:00:00Z'), to: Date.parse('2026-10-21T09:00:00Z') }), LA))
-      .toBe('2026-10-20 23:00 – 2026-10-21 02:00 (UTC-07:00)');
+      .toBe('Tuesday 2026-10-20 23:00 – Wednesday 2026-10-21 02:00 (UTC-07:00)');
     const due = Date.parse('2026-10-21T00:30:00Z');
-    expect(situationWhenText(item({ from: due, to: due }), LA)).toBe('2026-10-20 17:30 (UTC-07:00)');
+    expect(situationWhenText(item({ from: due, to: due }), LA)).toBe('Tuesday 2026-10-20 17:30 (UTC-07:00)');
   });
 
   it('keeps a declared whole day\'s own label, and names the last of several across a clock change', () => {
-    expect(situationWhenText(item({ from: laMidnight('2026-10-20'), to: laMidnight('2026-10-21') }, '2026-10-20'), LA)).toBe('2026-10-20, all day');
+    expect(situationWhenText(item({ from: laMidnight('2026-10-20'), to: laMidnight('2026-10-21') }, '2026-10-20'), LA)).toBe('Tuesday 2026-10-20, all day');
     // The label is the day's in every zone: east of the server it is not the day after.
-    expect(situationWhenText(item({ from: laMidnight('2026-10-20'), to: laMidnight('2026-10-21') }, '2026-10-20'), 'Asia/Tokyo')).toBe('2026-10-20, all day');
+    expect(situationWhenText(item({ from: laMidnight('2026-10-20'), to: laMidnight('2026-10-21') }, '2026-10-20'), 'Asia/Tokyo')).toBe('Tuesday 2026-10-20, all day');
     // Three days, 31 October to 2 November; Los Angeles leaves summer time on 1 November.
     const three = { from: laMidnight('2026-10-31'), to: laMidnight('2026-11-03') };
     expect(three.to - three.from).toBe(3 * 86_400_000 + 3_600_000);
-    expect(situationWhenText(item(three, '2026-10-31'), LA)).toBe('2026-10-31 – 2026-11-02, all day');
+    expect(situationWhenText(item(three, '2026-10-31'), LA)).toBe('Saturday 2026-10-31 – Monday 2026-11-02, all day');
     // A trip's check is labelled with its entry day; the trip's own hours are not whole days.
     expect(situationWhenText(item({ from: Date.parse('2026-11-14T16:00:00Z'), to: Date.parse('2026-11-22T02:00:00Z') }, '2026-11-14'), LA))
-      .toBe('2026-11-14, all day');
+      .toBe('Saturday 2026-11-14, all day');
   });
 
   it('says nothing without a zone, or without a time', () => {
@@ -96,7 +96,7 @@ describe('D-338 situation.query writes each item\'s time on the turn\'s clock', 
     const handlers = buildChatTier1Handlers({ getSituationAccess: () => access } as ChatToolHandlerDeps);
     const turn = await handlers['situation.query']!(week, { execution_source: owner, time_zone: LA } as never) as { ok: true; result: unknown };
     expect(Object.fromEntries(itemsOf(turn.result).map(row => [row.what.value, row.when_text]))).toEqual({
-      Dentist: '2026-10-20 09:00–10:00 (UTC-07:00)', 'Team offsite': '2026-10-22 – 2026-10-23, all day' });
+      Dentist: 'Tuesday 2026-10-20 09:00–10:00 (UTC-07:00)', 'Team offsite': 'Thursday 2026-10-22 – Friday 2026-10-23, all day' });
     const mcp = await handlers['situation.query']!(week, { execution_source: owner } as never) as { ok: true; result: unknown };
     expect(itemsOf(mcp.result).map(row => row.when_text)).toEqual([undefined, undefined]);
   });
@@ -109,7 +109,7 @@ describe('D-338 situation.query writes each item\'s time on the turn\'s clock', 
     await wrapExecuteAiCallForPii(async (_manifest, request) => { sent = String(request['llm.prompt']); return { body: { response: 'ok', events: [], tool_calls: [] } }; }, plan)(
       {} as never, { 'llm.prompt': JSON.stringify({ user_message: 'What is on this week?',
         prior_tool_calls: [{ tool_name: 'situation.query', tier: 1, args: week, status: 'ok', result: tool.result }] }) });
-    expect(sent).toContain('"when_text":"2026-10-20 09:00–10:00 (UTC-07:00)"');
+    expect(sent).toContain('"when_text":"Tuesday 2026-10-20 09:00–10:00 (UTC-07:00)"');
   });
 });
 
@@ -145,13 +145,13 @@ describe('D-338 the chat\'s lookup writes each row\'s time on the turn\'s clock'
 
   it('in the owner\'s zone when their app names it, on the clock the turn\'s date is in', async () => {
     const { rows, current_date } = await turn(LA);
-    expect(rows.map(row => [row.what.value, row.when_text])).toEqual([['Dentist appointment', '2026-10-20 09:00–10:00 (UTC-07:00)']]);
+    expect(rows.map(row => [row.what.value, row.when_text])).toEqual([['Dentist appointment', 'Tuesday 2026-10-20 09:00–10:00 (UTC-07:00)']]);
     expect(current_date).toBe('Monday 2026-10-19 05:00 (UTC-07:00)');
   });
 
   it('in the server\'s zone when the surface names none, as the turn\'s date is', async () => {
     const { rows, current_date } = await turn(undefined, 'Asia/Tokyo');
-    expect(rows.map(row => row.when_text)).toEqual(['2026-10-21 01:00–02:00 (UTC+09:00)']);
+    expect(rows.map(row => row.when_text)).toEqual(['Wednesday 2026-10-21 01:00–02:00 (UTC+09:00)']);
     expect(current_date).toBe('Monday 2026-10-19 21:00 (UTC+09:00)');
   });
 });

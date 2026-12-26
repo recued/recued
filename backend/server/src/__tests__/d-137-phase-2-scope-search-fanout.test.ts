@@ -18,7 +18,7 @@
  *  runner composes the result envelope. */
 
 import { describe, it, expect } from 'vitest';
-import type { ChatDispatchContext } from '@recued/contracts';
+import { goalTurnSource, type ChatDispatchContext } from '@recued/contracts';
 import {
   buildChatTier1Handlers,
   type ChatToolHandlerDeps,
@@ -156,6 +156,23 @@ describe('D-137 P2 § A.4 — contact.search fan-out (local + hubspot + salesfor
     expect(r.candidates.find((c) => c.source === 'hubspot')?.record.name).toBe('Peter HubSpot');
     expect(r.partial).toBeUndefined();
     expect(r.partial_failures).toBeUndefined();
+  });
+
+  // D-419 §5.8 — its owner let the goal read their contacts; a CRM is an app they tick by itself.
+  it('⛔ a goal\'s turn has the contacts in Recued alone: no CRM\'s, and none is asked live', async () => {
+    const read: string[] = []; let asked_live = 0;
+    const handlers = buildChatTier1Handlers(buildDepsStub({
+      getContactStore: () => ({ list: () => [{ _id: 'peter@acme.com', email: 'peter@acme.com', name: 'Peter Local', last_interaction: 1_700_000_000_000 }], get: () => null }) as never,
+      getEnrichmentStore: () => ({ listScopeMeta: (scope: string) => { read.push(scope); return [{ scope, target_id: 'hubspot_contact_1', meta: { email: 'peter@acme.com', name: 'Peter HubSpot' } }]; } }) as never,
+      getCrmConnectionFreshness: () => { asked_live += 1; return []; },
+    }));
+    const search = (ctx: ChatDispatchContext) => handlers['contact.search']!({ query: 'Peter', limit: 10 }, ctx);
+    const execution_source = goalTurnSource({ goal_id: 'g1', wake_id: 'w1', uses: { kinds: ['contacts'], packs: [] } }, { chat_session_id: 'goal_g1', turn_id: 't1' });
+    const found = await search({ ...ctxInternal(), execution_source });
+    expect(found.ok).toBe(true); expect(JSON.stringify(found)).toContain('Peter Local'); expect(JSON.stringify(found)).not.toContain('Peter HubSpot');
+    expect([read, asked_live]).toEqual([[], 0]);
+    // The owner's own Chat asks both, as before.
+    expect(JSON.stringify(await search(ctxInternal()))).toContain('Peter HubSpot'); expect(read.length).toBeGreaterThan(0); expect(asked_live).toBeGreaterThan(0);
   });
 
   it('surfaces partial: true + partial_failures when HubSpot times out', async () => {

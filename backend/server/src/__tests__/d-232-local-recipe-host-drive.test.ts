@@ -393,7 +393,8 @@ describe('D-232 host drive — a recipe invokes a local recipe through the real 
     // dispatch that went ahead and hit `recipe_not_found` inside the nested
     // run — both fail the step, and the weaker assertion passed happily with
     // the resolver mutated to admit everything.
-    expect(errorText(res)).toContain('operation_not_granted');
+    // D-428 § 5.3 (7) — the reason is the connection the step lacks, for a tool that is no recipe here.
+    expect(errorText(res)).toContain('no_connection_profile');
     expect(errorText(res)).not.toContain('recipe_not_found');
     expect(rowsFor(env, MISSING)).toHaveLength(0);
   });

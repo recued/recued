@@ -246,6 +246,7 @@ export interface BootstrapReceptionRoute {
   /** The active section this route instance mounted. */
   activeSection(): ReceptionSection;
   navigateDeepLink?(hash: string): boolean;
+  navigateDeepLinkAfterLeave?(hash: string): boolean;
   /** Forward a redraw to the active section's mount (no-op if the section
    *  has no `update`). */
   update(): void;
@@ -450,6 +451,7 @@ export const bootstrapReceptionRoute = (
     hasInFlightWork?: () => boolean;
     hasUnsavedChanges?: () => boolean;
     navigateDeepLink?: (hash: string) => boolean;
+    navigateDeepLinkAfterLeave?: (hash: string) => boolean;
     dispose: () => void;
   };
 
@@ -482,6 +484,8 @@ export const bootstrapReceptionRoute = (
     // D-341 slice B4 — under the pairing, "What it may do without asking": the form's standing
     // pre-approvals for the recipe it runs, a card of the page's own. Hosts of their own, since the
     // pair section redraws its host whole; the panel mounts on first open.
+    routeRoot.setAttribute('data-reception-editor', '');
+    routeRoot.setAttribute('data-reception-pairing', '');
     const pairHost = doc.createElement('div');
     const preapprovalCard = doc.createElement('div');
     preapprovalCard.className = 'reception-page reception-pair-preapprovals-host';
@@ -533,7 +537,10 @@ export const bootstrapReceptionRoute = (
     // flow out of the transparent modal. Mounts straight into `content`; no
     // page / modal / prompts triad. The wizard EMBEDS the same per-kind
     // authoring forms Slice 2 routed, sharing the working-config machinery.
+    routeRoot.setAttribute('data-reception-editor', '');
+    routeRoot.setAttribute('data-reception-setup', '');
     mount = mountReceptionWizardSection({
+      readPage: () => opts.conn('reception.page.get'),
       host: content,
       shell: opts.shell,
       exposureProfile: opts.exposureProfile,
@@ -559,6 +566,7 @@ export const bootstrapReceptionRoute = (
     // Routed full-page authoring form — the headline R19 "can't enable"
     // fix (out of the transparent modal). Mounts straight into `content`;
     // no page / modal / prompts triad.
+    routeRoot.setAttribute('data-reception-editor', '');
     mount = mountReceptionAuthoringSection({
       host: content,
       shell: opts.shell,
@@ -688,6 +696,7 @@ export const bootstrapReceptionRoute = (
   } else if (section === 'abuse') {
     mount = mountReceptionAbuseSection({
       host: content,
+      navigate,
       shell: opts.shell,
     });
   } else {
@@ -710,6 +719,7 @@ export const bootstrapReceptionRoute = (
   let disposed = false;
   return {
     activeSection: () => currentSection,
+    navigateDeepLinkAfterLeave: hash => mount.navigateDeepLinkAfterLeave?.(hash) ?? false,
     navigateDeepLink: hash => { const handled = mount.navigateDeepLink?.(hash) ?? false;if (handled) { const next = parseReceptionAddress(parseShellRoute(hash));if(next) paintSubnav(receptionAddressSelection(next).section); }return handled; },
     update: () => {
       if (disposed) return;

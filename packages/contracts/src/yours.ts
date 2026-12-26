@@ -1,3 +1,4 @@
+import type { AssetCheckIdentity } from './asset-contents-check.js';
 import type { Asset, AssetClassPreset, AssetCreateInput, AssetMileageInterval, AssetOdometer, AssetOdometerUnit, AssetPatch, AssetRule, Sphere } from './assets.js';
 import type { AssetServiceMileageStatus } from './asset-rule-clock.js';
 import type { Commitment } from './work-entities.js';
@@ -5,6 +6,8 @@ import type { SituationDismissal, SituationPursuitPace, SituationRef, SituationR
 import type { ContactInteractionChange, Episode, EpisodeInput, Occasion, OccasionInput, RetainedHistoryEvidence } from './proactive-history.js';
 import type { AssetDocumentDetails } from './asset-documents.js';
 import type { CalendarEventRef } from './calendar-event-rpc.js';
+
+export * from './asset-return-date.js';
 
 /** D-339 slice 15 adds `goal`: a body goal that looks reached, for the owner to mark (D-342 §17). */
 export const PROACTIVE_PROPOSAL_KINDS = ['asset', 'link', 'merge', 'close', 'rule', 'schedule', 'occasion', 'last_done', 'trip', 'recall', 'completion', 'ranking', 'relation', 'habit', 'goal'] as const;
@@ -88,9 +91,10 @@ export const PURSUIT_ENDINGS = ['reached', 'let_go'] as const;
 export type PursuitEnding = typeof PURSUIT_ENDINGS[number];
 /** 2026-11-30 (the owner: "yea build how often, it is a better way for user to see what to expect from model") — how
  *  often Recued brings a pursuit up (`settings.how_often`, the owner's own control): a step in the morning suggestions,
- *  and the evening's question when Ask me in the evening is on. A step comes once this many days have passed since the
- *  later of the owner's last session and the last time it came up; the evening asks every evening when daily, otherwise
- *  on the same rule. Unset is weekly. */
+ *  and the evening's question when Ask me in the evening is on. Its due days come this many days apart, from the later of
+ *  the owner's last session and the last time it came up, on its Days of week. Since 2026-12-16 the server picks which of
+ *  them (D-342 §84): one in five, within two weeks (or one How often, where that is longer); more as a date nears, each
+ *  one in its last stretch; twice the share while behind. The evening asks on the same days. Unset is weekly. */
 export const PURSUIT_HOW_OFTEN = ['daily', 'weekly', 'monthly'] as const;
 export type PursuitHowOften = typeof PURSUIT_HOW_OFTEN[number];
 export const PURSUIT_HOW_OFTEN_DAYS: Readonly<Record<PursuitHowOften, number>> = { daily: 1, weekly: 7, monthly: 30 };
@@ -103,6 +107,12 @@ export const PURSUIT_OFF = 'off';
 export const PURSUIT_HOW_OFTEN_CHOICES = [...PURSUIT_HOW_OFTEN, PURSUIT_OFF] as const;
 export type PursuitHowOftenChoice = typeof PURSUIT_HOW_OFTEN_CHOICES[number];
 /** A pursuit's How often: weekly when unset, or when it is not one of them. */
+/** 2026-12-16 (D-342 §84 slice 3; the owner: "wait until a few weeks of sessions are in, or unless user set it manually")
+ *  — what a pursuit's next milestone idea waits for besides its day: a milestone still ahead on its path (`milestone`:
+ *  none over one); for its first, sessions on record in three different weeks or a milestone on its path (`sessions`);
+ *  and the session that ends a break (`break`). `set`, from a server before 2026-12-24 (D-342 §101) only: after an idea,
+ *  a milestone the owner set or took since. */
+export type PursuitMilestoneWait = 'milestone' | 'sessions' | 'set' | 'break';
 /** 2026-12-06 (the owner: "yes go ahead", to milestones as dated parts; D-342 §39) — a milestone: a pursuit marked
  *  `settings.milestone`, with its date in `dates.target_on`, a checkpoint on the path of the pursuit it is part of. It
  *  never gets a step or a milestone idea of its own; it is reached on its day, or when the owner says so. */
@@ -114,7 +124,7 @@ export const MILESTONE_URGENT_DAYS = 42;
 /** 2026-12-06 (D-342 §39) — one milestone on a pursuit's path, for its page: its date, whether it was reached, let go or
  *  is still ahead (the nearest ahead is `next`), and the part it is under when not the pursuit itself. */
 export interface YoursPursuitMilestone {
-  id: string; name: string; on?: string; status: 'reached' | 'let_go' | 'ahead'; next?: true; through?: { id: string; name: string };
+  id: string; name: string; on?: string; status: 'reached' | 'let_go' | 'ended_with_parent' | 'ended' | 'ahead'; next?: true; through?: { id: string; name: string };
 }
 export const pursuitHowOften = (settings: Readonly<Record<string, unknown>> | undefined): PursuitHowOftenChoice => {
   const value = settings?.how_often;
@@ -220,8 +230,10 @@ export interface YoursPursuitSchedule {
   evening?: { every_evening: true } | { from: string; last_on?: string; paused_until?: string } | { off: 'close_day_off' | 'how_often_off' };
   /** A milestone idea, for a long-term pursuit with progress or Where I am, in suggestions that can name it: the first
    *  day one can come (`from`, `today` when one can), and whether its progress or Where I am must move, or the owner do
-   *  it, first (2026-12-01). Absent for a pursuit that gets none. */
-  milestone?: { from: string; once_moved?: true };
+   *  it, first (2026-12-01). Absent for a pursuit that gets none. 2026-12-16 (D-342 §84 slice 3) — and what it waits for
+   *  besides the day (`waits`, {@link PursuitMilestoneWait}). The next comes a season on, whether or not they took it
+   *  (2026-12-24, D-342 §101). `then`, from a server before that only: the next waits for a milestone they set or take. */
+  milestone?: { from: string; once_moved?: true; waits?: PursuitMilestoneWait; then?: 'set' };
   /** 2026-12-07 (D-342 §42 slice 3; the owner: "do slice 3") — where it stands against a number to reach by a day, in the
    *  numbers the morning reads (`pursuitPace`), whether or not it comes up today. Never the morning's offer of a smaller
    *  goal. Absent for a pursuit with no such number, one already at it, or one whose day has come. 2026-12-11 (D-342 §56
@@ -231,7 +243,8 @@ export interface YoursPursuitSchedule {
   /** 2026-12-11 (D-342 §56; the owner: "reaching the goal does not mean that the pursuit is stopped, and user may want to
    *  keep the pursuit even after the goal is reached") — its progress is at or past its target: above it for a total, and
    *  for a best the way the target lies from its first progress. It stays active; a new target, keeping on as it is, or
-   *  ending it are the owner's. Absent from an older server. */
+   *  ending it are the owner's. Absent from an older server. 2026-12-24 (D-342 §104) — and for a distance longer than a half
+   *  marathon until its date is past: it is run on its day, whatever was run before it. */
   target_reached?: true;
 }
 export type YoursAssetFilter = 'missing_facts' | 'overdue' | 'on_loan';
@@ -333,8 +346,27 @@ export interface YoursOpenAssetLoan extends YoursAssetLoan {
   due_state: 'overdue' | 'today' | 'upcoming' | 'undated';
 }
 
+export interface YoursAssetLend {
+  action: 'asset.lend';
+  id: string;
+  borrower_id: string;
+  due_on?: string;
+  request_id: string;
+  /** Required for webclient submissions. Compare the identity seen at selection inside the loan transaction. */
+  expected?: { revision: string; borrower_label: string; borrower_email: string | null };
+}
+
+export interface YoursLoanResolutionRequest {
+  action: 'asset.loan.resolve';
+  id: string;
+  asset_created_at: number;
+  request_id: string;
+}
+
 export interface YoursAssetReservation {
   id: string;
+  /** Only on the selected asset’s bookings, pickup and transfer reviews. */
+  borrower_email?: string;
   borrower: YoursAssetLoan['borrower'];
   pickup_on: string;
   due_on: string;
@@ -344,10 +376,25 @@ export interface YoursAssetReservation {
   part_conflict?: string;
 }
 
-export interface YoursKitReservationPart {
+// A missing create is safe to replace only after the server has stopped its request.
+export interface YoursReservationResolutionRequest {
+  action: 'asset.reservation.resolve';
   id: string;
-  name: string;
-  created_at: number;
+  asset_created_at: number;
+  request_id: string;
+  proposed_dates?: YoursAssetReservationDates;
+  /** An uncertain edit has its own request ID, separate from the booking it changes. */
+  reservation_id?: string;
+}
+
+export type YoursReservationResolution =
+  | { state: 'stopped' }
+  | { state: 'reserved'; reservation: YoursAssetReservation; unavailable?: string }
+  | { state: 'cancelled' | 'checked_out'; reservation: YoursAssetReservation }
+  | { state: 'moved'; reservation: YoursAssetReservation; asset: YoursKitReservationPart };
+
+export interface YoursKitReservationPart extends AssetCheckIdentity {
+  shared_serial?: true;
 }
 
 export interface YoursKitReservationReviewRequest extends YoursAssetReservationDates {
@@ -380,15 +427,149 @@ export interface YoursAssetLendingSearch {
 type YoursAssetReservationEdit = YoursAssetReservationDates & { borrower_id: string };
 type YoursAssetReservationRef = { id: string; reservation_id: string; expected_revision: number };
 
+export interface YoursReservationMoveReviewRequest extends YoursAssetReservationRef {
+  asset_created_at: number;
+  search?: string;
+  offset?: number;
+}
+
+export interface YoursMoveDestination {
+  asset: YoursKitReservationPart;
+  availability: YoursAssetLendingAvailability;
+  parts: (YoursKitReservationPart & { availability: YoursAssetLendingAvailability })[];
+  revision: string;
+}
+
+export interface YoursReservationMoveReview {
+  source: YoursKitReservationPart;
+  reservation: YoursAssetReservation;
+  today: string;
+  source_issue?: string;
+  keep_issue?: string;
+  choices: YoursMoveDestination[];
+  total: number;
+}
+
+export type YoursReservationMoveResolution = { request_id: string } & (
+  | { state: 'stopped' }
+  | { state: 'unavailable'; destination: YoursKitReservationPart }
+  | { state: 'reserved' | 'cancelled' | 'checked_out'; destination: YoursKitReservationPart;
+      moved_revision: number; asset: YoursKitReservationPart; reservation: YoursAssetReservation }
+);
+
 export interface YoursAssetReservationMove extends YoursAssetReservationRef {
   action: 'asset.reservation.move';
   request_id: string;
   asset_created_at: number;
   target_asset_id: string;
   target_asset_created_at: number;
-  /** Retain the original allocation unless the operator reviewed a replacement kit. */
+  /** Webclients bind the explicit allocation to the exact equipment shown. */
+  review_revision?: string;
+  parts_action?: 'keep' | 'replace' | 'none';
+  /** Earlier callers may supply a kit-only review. */
   replacement_kit_revision?: string;
 }
+
+export interface YoursPickupReview {
+  asset: YoursKitReservationPart;
+  reservation: YoursAssetReservation;
+  today: string;
+  /** Parts booked at reservation time still go out, even after a kit is repacked. */
+  detached: string[];
+  staying: YoursKitReservationPart[];
+  issues: Array<{ asset_id: string; reason: string; from_on?: string; through_on?: string }>;
+  revision: string;
+}
+
+export interface YoursPickup extends YoursAssetReservationRef {
+  action: 'asset.reservation.checkout';
+  /** Required together for paired clients. */
+  request_id?: string;
+  asset_created_at?: number;
+  review_revision?: string;
+}
+
+export interface YoursPickupCheck {
+  action: 'asset.pickup.resolve';
+  id: string;
+  asset_created_at: number;
+  request_id: string;
+}
+
+export type YoursPickupResolution = Pick<YoursPickupCheck, 'request_id' | 'asset_created_at'> & (
+  | { state: 'stopped' }
+  | { loan_id: string; reservation_id: string } & (
+    | { state: 'current'; due_on: string | null }
+    | { state: 'returned' | 'transferred' | 'closed' | 'unavailable' }
+  )
+);
+
+export interface YoursDeletionReview {
+  asset: YoursKitReservationPart;
+  revision: string;
+  today: string;
+  loan?: YoursAssetLoan & { email?: string; kit?: YoursKitReservationPart };
+  reservations: Array<YoursAssetReservation & { kit?: YoursKitReservationPart }>;
+  children: Array<YoursKitReservationPart & { contract: boolean; attached: YoursKitReservationPart[] }>;
+  parent?: YoursKitReservationPart;
+  reminders: string[];
+  blocks: YoursAssetLendingBlock[];
+  repair?: string;
+  paused: boolean;
+  history: {
+    loans: number; reservations: number; checks: number; readings: number; bindings: number;
+    visits: number; appointments: number; repairs: number; attachments: number; notes: number; links: number;
+    rules: number; pauses: number; blocks: number;
+  };
+  latest_visit?: YoursAssetServiceVisit;
+  files: string[];
+}
+
+export interface YoursDeletionCheck {
+  action: 'asset.delete.resolve';
+  id: string;
+  request_id: string;
+}
+export interface YoursDeletionSave extends Omit<YoursDeletionCheck, 'action'> {
+  action: 'asset.delete.save';
+  asset_created_at: number;
+  review_revision: string;
+}
+export type YoursDeletionResolution = Pick<YoursDeletionCheck, 'id' | 'request_id'> & (
+  | { state: 'stopped' }
+  | { state: 'deleted'; asset_created_at: number; deleted_at: number; asset?: YoursKitReservationPart }
+);
+
+export interface YoursReturnReview {
+  asset: YoursKitReservationPart;
+  today: string;
+  outgoing: YoursAssetLoan;
+  outgoing_email?: string;
+  reservation?: YoursAssetReservation;
+  issues: YoursPickupReview['issues'];
+  pause?: string;
+  can_transfer: boolean;
+  can_report: boolean;
+  revision: string;
+}
+
+export interface YoursReturnCheck {
+  action: 'asset.return.resolve';
+  id: string;
+  asset_created_at: number;
+  request_id: string;
+}
+
+export interface YoursReturnSave extends Omit<YoursReturnCheck, 'action'> {
+  action: 'asset.return.save';
+  loan_id: string;
+  review_revision: string;
+}
+
+export type YoursReturnResolution = Pick<YoursReturnCheck, 'request_id' | 'asset_created_at'> & (
+  | { state: 'stopped' }
+  | { state: 'saved'; loan_id: string; returned_at: number; borrower_email?: string }
+);
 
 export interface YoursAssetLoanTransferReviewRequest extends YoursAssetReservationRef {
   asset_created_at: number;
@@ -397,10 +578,13 @@ export interface YoursAssetLoanTransferReviewRequest extends YoursAssetReservati
 
 export interface YoursAssetLoanTransferReview {
   revision: string;
+  asset: YoursKitReservationPart;
   asset_name: string;
   today: string;
   outgoing: YoursAssetLoan;
+  outgoing_email?: string;
   reservation: YoursAssetReservation;
+  issues: YoursPickupReview['issues'];
   blocks: YoursAssetLendingBlock[];
   unavailable?: string;
 }
@@ -409,6 +593,12 @@ export interface YoursAssetLoanTransfer extends YoursAssetLoanTransferReviewRequ
   action: 'asset.reservation.transfer';
   request_id: string;
   review_revision: string;
+  /** Attached kits require a checked return. Each separately booked part must be confirmed. */
+  confirmed_parts: string[];
+}
+
+export interface YoursTransferCheck extends Omit<YoursPickupCheck, 'action'> {
+  action: 'asset.transfer.resolve';
 }
 
 export const YOURS_LENDING_BLOCK_REASON_LIMIT = 240;
@@ -424,7 +614,10 @@ export interface YoursKitReturnReview {
   contents: import('./asset-contents-check.js').AssetContentsReview;
   reservations: YoursAssetReservation[];
   lending_paused?: true;
-  repair_targets?: YoursKitReservationPart[];
+  repair_targets?: Array<import('./asset-contents-check.js').AssetCheckIdentity & {
+    bookings: Array<Pick<YoursAssetReservation, 'id' | 'revision' | 'borrower' | 'pickup_on' | 'due_on'> & { asset_name: string }>;
+  }>;
+  kit_under_repair?: true;
 }
 
 export interface YoursCheckedKitReturn {
@@ -432,6 +625,8 @@ export interface YoursCheckedKitReturn {
   loan_id: string;
   request_id: string;
   review_revision: string;
+  /** The item explicitly confirmed alongside the report on the paired page. */
+  reviewed_repair?: import('./asset-contents-check.js').AssetCheckIdentity;
   findings: import('./asset-contents-check.js').AssetContentsCheckRequest['findings'];
   repair?: YoursAssetDamageReport;
 }
@@ -464,6 +659,44 @@ export interface YoursAssetRepairRecheck extends YoursRepairAsset {
   note: string;
 }
 
+export interface YoursRepairReview {
+  asset: YoursKitReservationPart;
+  parent?: YoursKitReservationPart;
+  today: string;
+  hold?: YoursAssetRepairHold;
+  loan?: YoursAssetLoan & { asset: YoursKitReservationPart; email?: string; can_return: boolean };
+  bookings: Array<{
+    asset: YoursKitReservationPart;
+    reservation: YoursAssetReservation;
+    /** Conflicts other than this item's repair, including on other booked parts. */
+    remaining: YoursPickupReview['issues'];
+  }>;
+  can_attach_photo: boolean;
+  revision: string;
+}
+
+export interface YoursRepairCheck extends YoursRepairAsset {
+  action: 'asset.repair.resolve';
+  request_id: string;
+}
+
+export type YoursRepairSave = YoursRepairAsset & {
+  action: 'asset.repair.save';
+  request_id: string;
+  review_revision: string;
+  note: string;
+} & (
+  | { mode: 'recheck'; hold_id: string }
+  | { mode: 'report'; photo?: YoursAssetDamageReport['photo'] }
+  | { mode: 'return' | 'keep'; loan_id: string; photo?: YoursAssetDamageReport['photo'] }
+);
+
+export type YoursRepairResolution = Pick<YoursRepairCheck, 'request_id' | 'asset_created_at'> & (
+  | { state: 'stopped' }
+  | { state: 'held' | 'cleared' | 'superseded' | 'unavailable'; mode: YoursRepairSave['mode']; hold_id: string;
+      loan?: { id: string; state: 'open' | 'returned' | 'closed' | 'unavailable' } }
+);
+
 export interface YoursAssetRepairs {
   asset_id: string;
   today: string;
@@ -487,18 +720,37 @@ interface YoursAssetLendingBlockAddress {
 }
 
 export interface YoursAssetLendingBlockReviewRequest extends YoursAssetLendingBlockAddress, YoursAssetLendingDates {
+  /** Review removal of this exact block. No replacement days are proposed. */
+  clear?: true;
   reason?: string;
   block?: Pick<YoursAssetLendingBlock, 'id' | 'revision'>;
 }
 
+export interface YoursBlockBooking extends YoursAssetReservation {
+  /** The booked equipment, which may have retained a part after a move. */
+  asset: YoursKitReservationPart;
+  before_issue?: string;
+  after_issue?: string;
+  after_block?: YoursAssetLendingDates & { reason?: string };
+}
+
 export interface YoursAssetLendingBlockReview {
   revision: string;
-  loan?: YoursAssetLoan;
-  reservations: YoursAssetReservation[];
+  asset: YoursKitReservationPart;
+  today: string;
+  before?: YoursAssetLendingBlock;
+  after?: YoursAssetLendingDates & { reason?: string };
+  other_blocks: YoursAssetLendingBlock[];
+  loan?: YoursAssetLoan & {
+    asset: YoursKitReservationPart; overlaps_before: boolean; overlaps_after: boolean;
+    other_block?: YoursAssetLendingBlock;
+  };
+  reservations: YoursBlockBooking[];
 }
 
 export interface YoursAssetLendingBlockSave extends YoursAssetLendingBlockReviewRequest {
   action: 'asset.lending_block.save';
+  clear?: never;
   request_id: string;
   review_revision: string;
 }
@@ -507,7 +759,20 @@ export interface YoursAssetLendingBlockClear extends YoursAssetLendingBlockAddre
   action: 'asset.lending_block.clear';
   block_id: string;
   expected_revision: number;
+  request_id: string;
+  review_revision: string;
 }
+
+export interface YoursAssetLendingBlockResolve extends YoursAssetLendingBlockAddress {
+  action: 'asset.lending_block.resolve';
+  request_id: string;
+}
+
+/** The request is either stopped before delivery or reconciled with the current block. */
+export type YoursLendingBlockResolution =
+  | { request_id: string; state: 'stopped' }
+  | { request_id: string; state: 'created' | 'updated' | 'cleared' | 'later_cleared' | 'later_changed' | 'ended';
+      block_id: string; review: YoursAssetLendingBlockReview };
 
 export interface YoursAssetLendingPauseReviewRequest {
   asset_id: string;
@@ -515,8 +780,11 @@ export interface YoursAssetLendingPauseReviewRequest {
   check_id: string;
 }
 
-export interface YoursAssetLendingPauseReview extends YoursAssetLendingBlockReview {
-  missing_parts: Array<{ id: string; name: string }>;
+export interface YoursAssetLendingPauseReview {
+  revision: string;
+  loan?: YoursAssetLoan;
+  reservations: YoursAssetReservation[];
+  missing_parts: Array<{ id: string; name: string; serial_number?: string }>;
 }
 
 export interface YoursAssetLendingPause {
@@ -636,15 +904,88 @@ export interface YoursServiceDue {
   mileage?: AssetServiceMileageStatus;
 }
 
+/** Calculated on the server for one asset. A rule and its current task have separate lifetimes. */
+export interface YoursRuleReview {
+  rule_id: string;
+  revision: string;
+  due_on: string | null;
+  estimated?: true;
+  needs_input?: true;
+  task?: { id: string; state: Commitment['lifecycle_state'] };
+  can_replace?: true;
+}
+export const YOURS_RULE_FIELDS = ['title', 'when', 'schedule', 'consequence', 'reaction', 'expiry_policy', 'enabled'] as const;
+export type YoursRuleChanges = Partial<Pick<AssetRule, typeof YOURS_RULE_FIELDS[number]>>;
+/** A preview never installs a preset or emits a reminder. An operation check
+ * can resolve a lost reply even after another edit moved the record on. */
+export interface YoursAssetEditRequest {
+  id: string; patch: AssetPatch; request_id?: string;
+  /** A reviewed scalar or identifying field, independent of the rest of Edit asset. */
+  fact_field?: import('./asset-facts.js').AssetFactField;
+  /** Record a date targets one existing field. An empty review patch reads that date and its tasks. */
+  date_field?: { name: string; created_at: number; source_id: string; class_id: string | null };
+}
+export type YoursParentAsset = Pick<Asset, 'id' | 'created_at' | 'name' | 'serial_number'>;
+export interface YoursParentSettings {
+  audience: 'owner' | 'household';
+  inherited_audience: boolean;
+  places: string[];
+  inherited_place: boolean;
+}
+/** Use an effective asset, with the parent's inherited fields already resolved. */
+export const yoursParentSettings = (asset: Asset): YoursParentSettings => ({
+  audience: asset.audience ?? 'owner', inherited_audience: !!asset.inherited_fields?.audience,
+  places: [...asset.anchors.flatMap(a => a.kind === 'place' && a.name ? [a.name] : []),
+    ...(asset.exact_address ? [asset.exact_address] : [])],
+  inherited_place: !!(asset.inherited_fields?.anchors || asset.inherited_fields?.exact_address),
+});
+export interface YoursParentReview {
+  asset: YoursParentAsset;
+  from: YoursParentAsset | null;
+  to: YoursParentAsset | null;
+  before: YoursParentSettings;
+  after: YoursParentSettings;
+  affected: Array<{ asset: YoursParentAsset; audience_changed: boolean; place_changed: boolean }>;
+  kit_holds: YoursKitPartHold[];
+}
+export interface YoursAssetEditReview {
+  revision: string;
+  fact_basis?: ReturnType<typeof import('./asset-facts.js').assetFactBasis>;
+  parent_change?: YoursParentReview;
+  /** The rule clock's calendar day for the date editor. */
+  today?: string;
+  /** The proposed fields or the selected date. Unrelated edits can proceed independently. */
+  current: Array<{ path: string[]; value: unknown }>;
+  audience: 'owner' | 'household';
+  destinations: string[];
+  expands_audience: boolean;
+  retirement?: { parts: string[]; contracts: string[] };
+  tasks: Array<{ title: string; due_on?: string; effect: 'pending' | 'fulfilled' | 'cancelled' | 'opens' | 'scheduled' | 'missing';
+    field?: string; rule_id?: string }>;
+}
+export type YoursAssetEditResult = { saved: true } | { saved: false; review: YoursAssetEditReview };
+
 export interface YoursSnapshot {
+  /** Returned on request for the selected asset, including an empty rule list. */
+  asset_rule_reviews?: YoursRuleReview[];
   assets: Asset[];
+  repair_review?: YoursRepairReview;
+  return_plan?: YoursReturnReview;
+  deletion_review?: YoursDeletionReview;
+  pickup_review?: YoursPickupReview | 'cancelled' | 'checked_out' | 'unavailable';
+  reservation_move?: YoursReservationMoveReview;
   /** Loans on the exact asset being viewed. Older servers omit this field. */
   asset_loans?: {
     asset_id: string;
     can_lend: boolean;
+    /** Present on servers that can check and stop an uncertain loan. */
+    lend_revision?: string;
+    /** Only for the open asset. Keep addresses out of list and history summaries. */
+    current_borrower_email?: string;
     current: YoursAssetLoan | null;
     history: YoursClosedAssetLoan[];
     return_review?: YoursKitReturnReview;
+    return_date_review?: import('./asset-return-date.js').YoursReturnDateReview;
     can_change_return_date?: true;
     reservations?: { today: string; can_reserve: boolean; can_edit?: true; can_move?: true; can_include_parts?: true; entries: YoursAssetReservation[] };
     kit_holds?: YoursKitPartHold[];
@@ -669,6 +1010,8 @@ export interface YoursSnapshot {
     today: string;
     next_due: YoursServiceDue[];
     visits: YoursAssetServiceVisit[];
+    /** Exact match for service_visit_id, even outside this page. Null means absent at read time. */
+    requested_visit?: YoursAssetServiceVisit | null;
     next_offset?: number;
     /** Recorded costs across all pages. Omitted by servers that predate cost tracking. */
     cost_summary?: { totals: YoursAssetServiceCost[]; missing_count: number };
@@ -685,6 +1028,8 @@ export interface YoursSnapshot {
   /** D-339 slice 15 — the body goals this read shows, each worked out from its Body: on the Pursuits tab,
    *  a goal's own page, and a Body's page (the goals on it). */
   goal_progress?: import('./body-goals.js').BodyGoalProgress[];
+  /** The server checks the unit and the reviewed values and merges independent edits. */
+  body_edits?: true;
   /** D-339 slice 12a — on a Body's page: the owner's chats' switch for every Body's numbers, Off · Ask ·
    *  Allow. Absent for another asset, and from an older server, whose Body page then shows no switch. */
   body_numbers?: { chats: import('./body-numbers.js').BodyNumbersMode };
@@ -694,6 +1039,9 @@ export interface YoursSnapshot {
   /** Summaries cover only assets on this page; older servers may omit them. */
   asset_summaries?: YoursAssetSummary[];
   related_assets: Asset[];
+  /** Same-thing links and merge history are independent of physical parts. */
+  asset_links?: import('./asset-links.js').AssetRecordLink[];
+  asset_link_review?: import('./asset-links.js').AssetLinkReview;
   /** Matching assets before pagination, including search, attention and sphere filters. */
   total_assets: number;
   /** Echoes an applied filter. Unavailable assets or summaries are excluded and counted. */
@@ -725,6 +1073,10 @@ export interface YoursSnapshot {
    *  for it (`pursuit_id`), the open ones first (the soonest due first), then the done ones (the latest done first), at
    *  most {@link YOURS_PURSUIT_TASKS_MAX}. Absent from an older server, whose page then shows none. */
   pursuit_tasks?: import('./work-entities.js').Task[];
+  /** Position in the same open-then-completed order as pursuit_tasks. */
+  pursuit_task_page?: { offset: number; total: number };
+  /** Fresh review of the active descendants affected by ending this pursuit. */
+  pursuit_end_review?: { revision: string; parts: string[]; contracts: string[] };
   /** 2026-12-06 (the owner: "or pursuits if benefit more than one), and the history shows that?"; D-342 §37) — on a
    *  pursuit's own page: its History, newest first, each line once: what Close the day recorded of it or of a part
    *  counted in it (§34), and the tasks for either that were done, at most the read's `history_limit` (default
@@ -752,6 +1104,10 @@ export interface YoursSnapshot {
    *  closing its open task. Absent from an older server. */
   proof_addresses?: string[];
   occasions: Occasion[];
+  /** Revisions for the displayed occasion and individual reminders. A reminder can change independently
+   * of a calendar move. An older server without these cannot guard edits from an open page. */
+  occasion_context?: Record<string, { revision: string; rules: Record<string, string>;
+    event?: { slug: string; source_id: string; adopted: boolean } }>;
   /** D-407 slice 3 — this server keeps each occasion's own privacy (`Occasion.private`, `occasionIsPrivate`).
    *  Absent from an older server, which stores the field unread: the app then offers no Private choice. */
   occasion_privacy?: true;
@@ -771,6 +1127,18 @@ export interface YoursSnapshot {
      *  start, who sent it, and the title of the booking the same invite made. One appointment, never three records. */
     appointment?: { title: string; start_at: number; is_all_day: boolean; organizer?: string; booking?: string } }>;
   episodes: Episode[];
+  /** Owner review context for each visible stored or assembled episode. */
+  episode_context?: Record<string, YoursEpisodeContext>;
+  /** Returned only for the requested write, including a save whose reply was lost. */
+  /** Explicitly absent on servers that cannot check a missing save reply. */
+  observation_check?: { request_id: string; saved: boolean; occupied?: import('./assets.js').AssetReading };
+  /** The server guards the displayed document details and can resolve a missing save reply. */
+  evidence_review_available?: true;
+  attribute_reading_review?: {
+    request_id: string; revision: string; occupied: boolean;
+    tasks: Array<{ rule_id: string; title: string; effect: 'opens' | 'stays' | 'closes' }>;
+  };
+  episode_receipt?: { id: string };
   /** When a visible episode anchor is on a different page, this is the offset of the returned episode page. */
   episode_page_offset?: number;
   derived_episodes?: EpisodeInput[];
@@ -789,6 +1157,8 @@ export interface YoursSnapshot {
     home_assistant?: { selection: HouseholdHomeAssistantSelection | null; connections: Array<{ name: string; enrolled_at: number; display_name?: string }>; issue: string | null; uncertain: number } };
   sources: YoursSourceControl[];
   suppressions: ProactiveSuppression[];
+  /** Owner-only directory requested by Memory settings. Presence also supports atomic place.exclude. */
+  memory_places?: Array<{ key: string; name: string; aliases: string[] }>;
   /** §15.4 — what the owner hid from Today and the brief, to restore. */
   situation_dismissals?: Array<{ key: string; scope: 'item' | 'kind'; code: Exclude<SituationDismissal, 'wrong'>; label: string; kind: string; until: number | null; at: number }>;
   intake: { emails_read: number; receipts_found: number; likely_assets: number; last_scan_at: number | null };
@@ -796,6 +1166,8 @@ export interface YoursSnapshot {
   subscriber_issues?: Array<{ subscriber_id: string; revision: number; run_id: string; state: string; at: number }>;
   subscribers?: Array<{ trigger_id: string; recipe_id: string; pattern: string; contract_id?: string }>;
   subscriber_contracts?: Array<{ id: string; name: string }>;
+  /** Only on an asset page. Covers the installed source, this asset and the reviewed permissions, including absence. */
+  writer_reviews?: Array<{ recipe_id: string; revision: string }>;
   observation_recipes?: Array<{ id: string; name: string; publisher: string; hash: string }>;
   /** D-404 slice E — on a thing's page (`asset_id`), the installed recipes that work on things of its
    *  type (a setting that takes a thing of it, a type of the same name included), by name. Absent on
@@ -819,20 +1191,61 @@ export interface YoursSnapshot {
   asset_contents_checks?: import('./asset-contents-check.js').AssetContentsCheckView;
   asset_contents_check?: import('./asset-contents-check.js').AssetContentsCheck;
 }
-export interface YoursReadRequest { asset_id?: string; /** 2026-12-06 (D-342 §37) — on a pursuit's page, how many History lines to read (1 to {@link YOURS_PURSUIT_HISTORY_MAX}). */ history_limit?: number; occasion_id?: string; episode_id?: string; contact_id?: string; trace_id?: string; include_derived?: boolean; search?: string; asset_filter?: YoursAssetFilter; asset_sphere?: YoursAssetSphere; pursuits?: YoursPursuitsFilter; offset?: number; limit?: number; proposal_offset?: number; proposal_kind?: ProactiveProposalKind; include_closed?: boolean; include_asset_summaries?: boolean; mark_shown?: boolean;
+export interface YoursReadRequest {
+  /** Compare this other record with asset_id before linking or removing a link. */
+  review_asset_link?: string;
+  /** The parent picker also matches a unit serial and named place. */
+  parent_picker?: true;
+  asset_id?: string; /** 2026-12-06 (D-342 §37) — on a pursuit's page, how many History lines to read (1 to {@link YOURS_PURSUIT_HISTORY_MAX}). */ history_limit?: number; occasion_id?: string; episode_id?: string; contact_id?: string; trace_id?: string; include_derived?: boolean; search?: string; asset_filter?: YoursAssetFilter; asset_sphere?: YoursAssetSphere; pursuits?: YoursPursuitsFilter; offset?: number; limit?: number; proposal_offset?: number; proposal_kind?: ProactiveProposalKind; include_closed?: boolean; include_asset_summaries?: boolean; mark_shown?: boolean;
   /** D-339 slice 7b — with `asset_id`, the open asset's 30-day `reading_trends`, for its page. Asked for
    *  by the page alone, so no other read pays for it; an older server ignores it. */
   include_reading_trends?: boolean;
+  /** Fetch clocks and reviewed edit versions only for the asset Rules view and its save checks. */
+  include_asset_rule_reviews?: boolean;
+  include_memory_places?: boolean;
+  review_repair?: boolean;
+  review_return?: boolean;
+  review_deletion?: true;
+  review_pickup?: string;
+  review_return_date?: true;
+  reservation_move?: YoursReservationMoveReviewRequest;
   /** Rank lending candidates by availability for this inclusive range. Applies to the asset list. */
   asset_lending_dates?: YoursAssetReservationDates;
+  /** Request an ending review immediately before Reached or Let go. */
+  review_pursuit_end?: boolean;
+  /** A saved task id selects its page even when it sorts beyond the first page. */
+  pursuit_task_id?: string;
+  pursuit_task_offset?: number;
+  pursuit_task_limit?: number;
   service_visit_offset?: number;
+  /** Look up one logged visit by its original request ID on this asset without shifting the page. */
+  service_visit_id?: string;
   repair_offset?: number;
   contents_check_offset?: number;
   contents_check_id?: string;
   /** On a contact's history, skip interactions already shown in Activity. */
   exclude_contact_interactions?: boolean;
   /** On the Episodes list, follow this stored episode if its date moved it away from the requested page. */
-  episode_anchor?: string }
+  episode_anchor?: string;
+  /** Read one command's receipt and the exact history slot with the current asset. */
+  attribute_reading_review?: import('./asset-fact-context.js').AssetAttributeReadingCommand;
+  observation_check?: YoursAssetObservation;
+  episode_request_id?: string }
+
+export interface YoursEpisodeContext {
+  revision: string;
+  excluded: boolean;
+  open_offers: number;
+}
+export interface YoursEpisodeChanges {
+  title?: string;
+  notes?: string;
+  from?: number;
+  to?: number;
+  place?: string | null;
+  people?: string[];
+  sphere?: 'personal' | 'professional' | null;
+}
 export interface YoursSpherePlacement { sphere?: Sphere; reason: string; pinned: boolean; source?: string }
 /** Owner UI controls. Grant creation remains in Contracts. These commands
  * cannot run recipes, mint grants, or accept a standing delegation. */
@@ -840,32 +1253,83 @@ export interface YoursSpherePlacement { sphere?: Sphere; reason: string; pinned:
  *  `collection.calendar.event.destinations` lists it, and its name. */
 export interface OccasionCalendarChoice { slug: string; calendar_id: string; name: string; keeps_private?: false }
 
+/** Bind a manual sample to just the field the owner saw. An omitted field and
+ * an explicitly unknown one differ, as do two identical manual revisions. */
+export const assetObservationBasis = (asset: Asset, group: 'readings' | 'observations', field: string,
+  tasks: readonly { id: string; rule_id: string; title: string }[] = []) => {
+  const path = `${group}.${field}`;
+  const exists = Object.hasOwn(asset[group], field);
+  const rules = asset.rules.filter(({ enabled, when }) => enabled && (group === 'observations'
+    ? when.kind === 'condition' && when.field === field
+    : when.kind === 'objective' && when.field === field || when.kind === 'interval' && !!when.mileage && field === 'odometer'));
+  return {
+    group, field, created_at: asset.created_at, source_id: asset.source_id, class_id: asset.class_id ?? null,
+    exists, value: exists ? asset[group][field] ?? null : null, source: asset.field_sources[path] ?? null,
+    automatic_since: asset.automatic_updates?.[path] ?? null,
+    tasks: tasks.filter(task => rules.some(rule => rule.id === task.rule_id)).map(({ id, title }) => ({ id, title }))
+      .sort((a, b) => a.id < b.id ? -1 : a.id === b.id ? 0 : 1),
+  };
+};
+// The Missing facts shortcuts can replace an invalid future value or
+// confirm a possible condition at the instant originally observed.
+export const observationTimeConflicts = (value: ReturnType<typeof assetObservationBasis>['value'], at: number,
+  confirming: boolean, now: number) => !!value && value.as_of <= now && (at < value.as_of ||
+    at === value.as_of && !(confirming && 'certainty' in value && value.certainty === 'conditional'));
+
+export interface YoursAssetObservation {
+  action: 'asset.observation.record';
+  id: string;
+  request_id: string;
+  expected: ReturnType<typeof assetObservationBasis>;
+  patch: Pick<AssetPatch, 'readings' | 'observations'>;
+}
+
+// Required at the webclient boundary. Internal setup can still enroll directly.
+type WriterDecision = { expected_revision?: string; asset_created_at?: number; request_id?: string };
+
 export type YoursCommand =
+  | YoursAssetObservation
   | import('./asset-fact-context.js').AssetAttributeReadingCommand
   | import('./asset-fact-context.js').AssetAddEvidenceCommand
   | import('./asset-reading-history.js').AssetReadingCorrectionCommand
+  | import('./asset-reading-history.js').AssetReadingCorrectionCheck
   | { action: 'asset.create'; input: Omit<AssetCreateInput, 'source'>; class_id?: string }
-  | { action: 'asset.update'; id: string; patch: AssetPatch; confirm_retirement?: boolean }
+  | (YoursAssetEditRequest & { action: 'asset.edit'; request_id: string; expected_revision: string;
+      confirm_retirement?: boolean; confirm_household?: boolean; confirm_tasks?: boolean })
+  | { action: 'asset.update'; id: string; patch: AssetPatch; confirm_retirement?: boolean; pursuit_end_revision?: string }
   /** 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — a pause started on a pursuit's page: the no until a day the
    *  chat records (`episode.record`'s `until`), kept on today's record in the pursuit's name. `until` is the first day it may
    *  come up again, after today and within a year; `reason` is why, in their words. */
   | { action: 'pursuit.pause'; id: string; until: string; reason?: string }
   | ({ action: 'asset.replace' } & import('./asset-replacement.js').AssetReplacementRequest)
+  | import('./asset-replacement.js').AssetReplacementResolutionRequest
+  | { action: 'asset.contents.resolve'; asset_id: string; asset_created_at: number; request_id: string }
   | ({ action: 'asset.check_contents' } & import('./asset-contents-check.js').AssetContentsCheckRequest)
-  | { action: 'asset.lend'; id: string; borrower_id: string; due_on?: string; request_id: string }
-  | { action: 'asset.change_return_date'; id: string; loan_id: string; expected_due_on: string | null; due_on: string | null }
+  | YoursAssetLend
+  | YoursLoanResolutionRequest
+  | import('./asset-return-date.js').YoursChangeReturnDate
+  | import('./asset-return-date.js').YoursCheckReturnDate
+  | YoursReturnSave
+  | YoursReturnCheck
   | { action: 'asset.return'; id: string; loan_id: string; repair?: YoursAssetDamageReport }
   | ({ action: 'asset.return_with_check' } & YoursCheckedKitReturn)
   | ({ action: 'asset.repair.report' } & YoursAssetDamageReport)
   | YoursAssetRepairRecheck
   | ({ action: 'asset.reserve'; id: string; request_id: string; expected_asset_created_at?: number; kit_review_revision?: string } & YoursAssetReservationEdit)
-  | ({ action: 'asset.reservation.edit' } & YoursAssetReservationRef & YoursAssetReservationEdit)
+  | YoursReservationResolutionRequest
+  | ({ action: 'asset.reservation.edit'; request_id?: string; expected_asset_created_at?: number } & YoursAssetReservationRef & YoursAssetReservationEdit)
   | YoursAssetReservationMove
+  | { action: 'asset.reservation.move.resolve'; request_id: string }
   | ({ action: 'asset.reservation.cancel' } & YoursAssetReservationRef)
-  | ({ action: 'asset.reservation.checkout' } & YoursAssetReservationRef)
+  | YoursRepairSave
+  | YoursRepairCheck
+  | YoursPickup
+  | YoursPickupCheck
   | YoursAssetLoanTransfer
+  | YoursTransferCheck
   | YoursAssetLendingBlockSave
   | YoursAssetLendingBlockClear
+  | YoursAssetLendingBlockResolve
   | YoursAssetLendingPauseSave
   | YoursAssetLendingResume
   | YoursAssetServiceLog
@@ -873,18 +1337,29 @@ export type YoursCommand =
   | YoursServiceAppointmentChange
   /** D-339 slice 15 — set a goal on a Body's reading, or change the one it has (`pursuit_id`). The
    *  server takes the start and the unit from the Body; a new goal is a pursuit with the Body's privacy. */
-  | { action: 'goal.set'; asset_id: string; reading: import('./body-goals.js').BodyGoalField; target: number; pursuit_id?: string;
-    name?: string; target_on?: string | null; why?: string | null }
-  /** D-339 slice 16 — set the owner's own range for a Body's reading, say it is still right (the same
-   *  bounds again), or remove it (both null). The unit is the Body's reading's; the day is today. */
-  | { action: 'range.set'; asset_id: string; reading: import('./body-goals.js').BodyGoalField; low: number | null; high: number | null }
+  | { action: 'goal.set'; asset_id: string; reading: import('./body-goals.js').BodyGoalField; target?: number; pursuit_id?: string;
+    name?: string; target_on?: string | null; why?: string | null; idempotency_key?: string;
+    /** Required over RPC. Only send changed fields. Null means the owner saw no goal. */
+    expected?: { unit: string; goal: { target: number; unit: string; target_on: string | null } | null }; replace_unit?: true }
+  /** Omitted bounds are untouched. Null clears one end. Confirmation changes only the review date. */
+  | { action: 'range.set'; asset_id: string; reading: import('./body-goals.js').BodyGoalField;
+    low?: number | null; high?: number | null; intent?: 'remove' | 'confirm'; replace_unit?: true;
+    expected?: { unit: string; range: import('./body-goals.js').BodyRange | null } }
   | { action: 'asset.automatic_updates'; id: string; path: string;
     expected: { value: Asset['readings'][string] | Asset['observations'][string]; source: Asset['field_sources'][string] } }
+  | YoursDeletionSave
+  | YoursDeletionCheck
   | { action: 'asset.delete'; id: string; confirmed: boolean }
+  | { action: 'asset.evidence.resolve'; id: string; asset_created_at: number; request_id: string }
+  | { action: 'asset.attribute_reading.resolve'; id: string; asset_created_at: number; request_id: string }
+  | { action: 'asset.fact.resolve'; id: string; asset_created_at: number; request_id: string }
+  | { action: 'asset.parent.resolve'; id: string; parent_id: string | null; request_id: string }
   | { action: 'asset.link'; id: string; parent_id: string | null }
+  | import('./asset-links.js').AssetLinkChange
+  | import('./asset-links.js').AssetLinkCheck
   | { action: 'asset.same_thing'; id: string; other_id: string; merge: boolean }
-  | { action: 'class.save'; preset: AssetClassPreset; create?: boolean }
-  | { action: 'class.delete'; id: string }
+  | { action: 'class.save'; preset: AssetClassPreset; create?: boolean; request_id?: string }
+  | { action: 'class.delete'; id: string; expected_version: number; expected_revision?: string }
   | { action: 'class.apply'; asset_id: string; class_id: string }
   | { action: 'proposal.create'; proposal: ProactiveProposalInput }
   | { action: 'proposal.edit'; id: string; title?: string; payload?: Record<string, unknown> }
@@ -899,16 +1374,24 @@ export type YoursCommand =
   | { action: 'occurrence.later'; id: string; until: number }
   | { action: 'occurrence.renewed'; id: string; on: string }
   | { action: 'occurrence.acknowledge'; id: string }
-  | { action: 'rule.save'; asset_id: string; rule: AssetRule; confirm_floor_mute?: boolean;
+  | { action: 'rule.save'; asset_id: string; rule: AssetRule; creating?: true; confirm_floor_mute?: boolean;
       expected_mileage_service?: { serviced_on: string | null; mileage: AssetMileageInterval | null } }
-  | { action: 'rule.delete'; asset_id: string; rule_id: string; confirm_floor_delete?: boolean }
+  | { action: 'rule.edit'; asset_id: string; rule_id: string; expected_rule: AssetRule; expected_revision: string;
+      changes: YoursRuleChanges; confirm_floor_mute?: boolean; confirm_task_cancel?: boolean;
+      expected_mileage_service?: { serviced_on: string | null; mileage: AssetMileageInterval | null } }
+  | { action: 'rule.mute'; asset_id: string; rule_id: string; expected_revision: string; muted: boolean; confirm_floor_mute?: boolean }
+  | { action: 'rule.delete'; asset_id: string; rule_id: string; expected_revision: string; confirm_floor_delete?: boolean; confirm_task_cancel?: boolean }
+  | { action: 'rule.replace_task'; asset_id: string; rule_id: string; expected_revision: string }
   | { action: 'suppression.save'; suppression: Omit<ProactiveSuppression, 'id' | 'created_at'> }
   | { action: 'suppression.delete'; id: string }
   | { action: 'sphere.source'; source: string; sphere: Sphere | null }
   | { action: 'sphere.item'; ref: SituationRef; sphere: Sphere | null }
   | { action: 'unmatched.dismiss'; id: string }
-  | { action: 'occasion.save'; occasion: OccasionInput; confirm_floor_mute?: boolean }
-  | { action: 'occasion.delete'; id: string; confirm_floor_delete?: boolean }
+  | { action: 'occasion.save'; occasion: OccasionInput; expected_revision?: string; detach_event?: true; confirm_floor_mute?: boolean }
+  | { action: 'occasion.delete'; id: string; expected_revision: string; confirm_floor_delete?: boolean }
+  /** Only the selected rule changes. A null revision adds a new rule with a fresh ID. */
+  | { action: 'occasion.rule'; id: string; rule: AssetRule; expected_rule: string | null; confirm_floor_mute?: boolean }
+  | { action: 'occasion.mute'; id: string; rule_id: string; muted: boolean; expected_rule: string; confirm_floor_mute?: boolean }
   /** D-407 slice 5 (§4.1, Q4, Q5) — the *Occasion* tick on a calendar event: wraps a new occasion around the event, or
    *  with `occasion_id` makes the event the next one of an occasion waiting for its date. `private` is the tick's
    *  *Private*. On an event an occasion already holds, it changes that occasion's privacy only. The event itself is
@@ -919,11 +1402,12 @@ export type YoursCommand =
    *  with it; one it was the next of goes back to waiting for its next date. */
   | { action: 'occasion.release_event'; slug: string; source_id: string }
   /** D-407 slice 2 — "When is the next one?" answered: its date, or `null` for "No next one". */
-  | { action: 'occasion.next'; id: string; on: string | null;
+  | { action: 'occasion.next'; id: string; on: string | null; expected_last_on?: string; expected_revision?: string;
     /** Its time of day, HH:mm, on the occasion's zone (else the server's); `null` makes it a day. Absent: as it was. */
     time?: string | null }
   | ContactInteractionChange
-  | { action: 'episode.save'; episode: EpisodeInput }
+  | { action: 'episode.save'; episode: EpisodeInput; request_id?: string }
+  | { action: 'episode.edit'; id: string; expected_revision: string; changes: YoursEpisodeChanges; proposal_id?: string; request_id: string }
   | { action: 'episode.delete'; id: string; suppress?: boolean }
   /** P44 — hide an episode where it is cited, stored or assembled: it is never shown
    *  or suggested from again (P17) until its exclusion is removed. */
@@ -934,6 +1418,7 @@ export type YoursCommand =
   | { action: 'household.telegram'; connection_name: string | null; connection_enrolled_at?: number }
   | { action: 'household.home_assistant'; connection_name: string | null; connection_enrolled_at?: number; entity_id?: string }
   | { action: 'place.save'; name: string; key?: string; aliases: string[] }
+  | { action: 'place.exclude'; name: string }
   /** `from: 'today'` — the owner opened an item Today showed, which the learner counts
    *  as acting on its kind (D-325 §8). */
   | { action: 'navigation.open'; ref: SituationRef; from?: 'today' }
@@ -941,8 +1426,9 @@ export type YoursCommand =
   | { action: 'situation.dismiss'; ref: SituationRef; kind: string; code: SituationDismissal; label: string }
   | { action: 'situation.restore'; key: string }
   | { action: 'trip.save'; trip: import('./situation.js').TripDetails }
-  | { action: 'binding.save'; asset_id: string; recipe_id: string; fields: string[]; expected_recipe_hash?: string }
-  | { action: 'binding.disable'; asset_id: string; id: string }
+  | ({ action: 'binding.save'; asset_id: string; recipe_id: string; fields: string[]; expected_recipe_hash?: string } & WriterDecision)
+  | ({ action: 'binding.disable'; asset_id: string; id: string } & WriterDecision)
+  | { action: 'binding.resolve'; asset_id: string; asset_created_at: number; request_id: string }
   /** D-339 slice 19 — set up a Body's summary: `summarize-body-signals` enrolled as its writer for every reading and
    *  condition, at the installed version, and a dish of it switched on with the Body and that binding. Adding a Body
    *  does it by itself; this is for a Body added before, or one whose summary was enrolled for an older version. */
@@ -951,9 +1437,11 @@ export type YoursCommand =
    *  switched on with the Wearable and that binding, and a schedule each day. Done by itself once the Wearable
    *  belongs to a Body; this is for one whose check is not ready. */
   | { action: 'wearable.check.setup'; asset_id: string }
-  | { action: 'file.attach'; asset_id: string; record_id: string }
-  | { action: 'file.details'; asset_id: string; link_id: string; record_id: string; details: AssetDocumentDetails }
-  | { action: 'file.detach'; asset_id: string; link_id: string; record_id: string }
+  /** Check the selected library version before creating a live reference. */
+  | { action: 'file.attach'; asset_id: string; record_id: string; selection_revision: string }
+  /** The owner-entered document revision is one of the editable fields, not a version token. */
+  | { action: 'file.details'; asset_id: string; link_id: string; record_id: string; expected_details: AssetDocumentDetails; details: AssetDocumentDetails }
+  | { action: 'file.detach'; asset_id: string; link_id: string; record_id: string; expected_details: AssetDocumentDetails; expected_last_reference: boolean }
   | { action: 'delivery.update'; settings: Partial<import('./situation.js').SituationDeliverySettings> }
   | { action: 'delivery.send_now' }
   /** §15.7 amendment (2026-11-02, later) — the Agenda's settings and Send now. An older server
@@ -980,14 +1468,60 @@ export type YoursCommand =
     automations?: boolean }
   | { action: 'stream.send_now'; stream: import('./situation.js').SituationStreamKind }
   | { action: 'stream.preview'; stream: import('./situation.js').SituationStreamKind }
+  /** 2026-12-24 (D-343 §10.65) — after a pursuit is added in the app: whether to ask, once ever, about a small idea in
+   *  the morning and a short check-in in the evening (`pursuit_messages` in the result; none, and the app asks nothing);
+   *  and the yes, which turns both on, sent to the one place the owner picked. An older server refuses both as an unknown
+   *  change, and the app asks nothing. */
+  | { action: 'pursuit_messages.offer'; id: string }
+  | { action: 'pursuit_messages.turn_on'; id: string; morning: string; evening: string;
+    channel: import('./notifications.js').NotificationDeliveryChannel }
   | { action: 'subscriber.reconciled'; subscriber_id: string; revision: number; run_id: string }
   | { action: 'subscriber.contract'; trigger_id: string; contract_id: string | null }
   | { action: 'settings.update'; digest?: 'daily' | 'weekly' | 'off'; last_time?: 'on' | 'off'; measures?: boolean;
     /** D-407 slice 4 — the calendar occasions put their events in; `null` for none (Recued only). */
     occasion_calendar?: Pick<OccasionCalendarChoice, 'slug' | 'calendar_id' | 'name'> | null };
-export interface YoursCommandResult { message: string; id?: string; changed?: number; failed?: Array<{ id: string; reason: string }>;
+export interface YoursCommandResult { message: string; id?: string; changed?: number; failed?: Array<{ id: string; reason: string; unavailable?: true }>;
+  reading_correction?: import('./asset-reading-history.js').AssetReadingCorrectionResult;
+  contents_resolution?: import('./asset-contents-check.js').AssetContentsResolution;
+  evidence_resolution?: { status: 'stopped' } | {
+    status: 'saved'; path: import('./asset-fact-context.js').AssetAddEvidenceCommand['path'];
+    as_of: number; version_id: string; replaced: boolean;
+  };
+  attribute_reading_resolution?: { status: 'stopped' } | {
+    status: 'saved'; field: string; reading: Omit<import('./assets.js').AssetReading, 'evidence'>;
+  };
+  writer_resolution?: 'saved' | 'disabled' | 'stopped';
+  fact_resolution?: 'saved' | 'stopped';
+  parent_resolution?: 'saved' | 'stopped';
+  link_resolution?: import('./asset-links.js').AssetLinkResolution;
+  replacement_resolution?: 'saved' | 'stopped';
+  repair_resolution?: YoursRepairResolution;
+  return_resolution?: YoursReturnResolution;
+  deletion_resolution?: YoursDeletionResolution;
+  pickup_resolution?: YoursPickupResolution;
+  /** The loan started by this transfer, even if it has since ended. */
+  transfer_resolution?: YoursPickupResolution;
+  return_date_resolution?: import('./asset-return-date.js').YoursReturnDateResolution;
+  loan_resolution?: 'stopped' | 'current' | 'closed';
+  lending_block_resolution?: YoursLendingBlockResolution;
+  reservation_move_resolution?: YoursReservationMoveResolution;
+  reservation_resolution?: YoursReservationResolution;
   /** D-343 slice 4 — `close_day.open`: the conversation it made, and its notice, which the app's
    *  reply quotes. */
   conversation?: { session_id: string; message_id: string; title: string; text: string };
   /** D-340 slice 2 — `stream.preview`: the stream's next message as it would go now. */
-  preview?: import('./situation.js').SituationStreamPreview }
+  preview?: import('./situation.js').SituationStreamPreview;
+  /** 2026-12-24 (D-343 §10.65) — `pursuit_messages.offer` and `.turn_on`. */
+  pursuit_messages?: YoursPursuitMessages }
+/** 2026-12-24 (D-343 §10.65; the owner: "go ahead") — the app's one question after a pursuit is added: a small idea in the
+ *  morning ("Your day", with its Agenda and AI suggestions) and a short check-in in the evening (Close the day). The times
+ *  it offers; once turned on, the times they have, and when each next goes. */
+export interface YoursPursuitMessages {
+  /** HH:MM in the server's zone. */
+  morning: string;
+  evening: string;
+  time_zone: string;
+  /** Turned on: when each next goes, quiet hours included. Absent when nothing can send. */
+  morning_at?: number;
+  evening_at?: number;
+}

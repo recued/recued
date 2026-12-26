@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="1752" viewBox="0 0 360 1752" role="img" aria-labelledby="t d">
+<title id="t">What Recued does on its own</title>
+<desc id="d">Five ways Recued works for you, each from what starts it to what you get. Chat answers from your saved facts, asks AI when it has to, and works in your own browser. Recipes run the same steps every time. AI automations rank a case and follow your rules. A goal follows one number. Each morning brings one message about your day. All of it passes the same gate as an outside agent.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Liberation Sans",sans-serif}.b{font-weight:600}.panel,.gate{stroke-width:2}.i{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.l{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.dash{stroke-dasharray:5 5}.bg{fill:#f8fafc}.num{fill:#ffffff}.card{fill:#ffffff;stroke:#d9dde3}.panel{fill:#ffffff;stroke:#0e7490}.sunk{fill:#f1f5f8;stroke:#e2e6ea}.tile{fill:#ecf7fa;stroke:#bfe0e8}.gate{fill:#fff6ec;stroke:#ea580c}text.strong,.f-strong{fill:#18181b}.s-strong{stroke:#18181b}text.body,.f-body{fill:#3f3f46}.s-body{stroke:#3f3f46}text.muted,.f-muted{fill:#62626b}.s-muted{stroke:#62626b}text.teal,.f-teal{fill:#0e7490}.s-teal{stroke:#0e7490}text.green,.f-green{fill:#15803d}.s-green{stroke:#15803d}text.orange,.f-orange{fill:#b3410c}.s-orange{stroke:#b3410c}text.amber,.f-amber{fill:#b45309}.s-amber{stroke:#b45309}text.go,.f-go{fill:#16a34a}.s-go{stroke:#16a34a}text.learn,.f-learn{fill:#f59e0b}.s-learn{stroke:#f59e0b}text.stop,.f-stop{fill:#dc2626}.s-stop{stroke:#dc2626}@media (prefers-color-scheme:dark){.bg{fill:#09090b}.num{fill:#2b1a0e}.card{fill:#1a1a1e;stroke:#3a3a41}.panel{fill:#151518;stroke:#22a7bb}.sunk{fill:#232328;stroke:#3a3a41}.tile{fill:#10282e;stroke:#1f5563}.gate{fill:#2b1a0e;stroke:#f97316}text.strong,.f-strong{fill:#fafafa}.s-strong{stroke:#fafafa}text.body,.f-body{fill:#d4d4d8}.s-body{stroke:#d4d4d8}text.muted,.f-muted{fill:#a4a4ad}.s-muted{stroke:#a4a4ad}text.teal,.f-teal{fill:#35c6da}.s-teal{stroke:#35c6da}text.green,.f-green{fill:#4ade80}.s-green{stroke:#4ade80}text.orange,.f-orange{fill:#fdba74}.s-orange{stroke:#fdba74}text.amber,.f-amber{fill:#fbbf24}.s-amber{stroke:#fbbf24}text.go,.f-go{fill:#4ade80}.s-go{stroke:#4ade80}text.learn,.f-learn{fill:#fbbf24}.s-learn{stroke:#fbbf24}text.stop,.f-stop{fill:#f87171}.s-stop{stroke:#f87171}}</style>
+<rect class="bg" width="360" height="1752" rx="14"/>
+<text x="14" y="38.5" class="strong b" font-size="22">What Recued does on its own</text>
+<text x="14" y="64" class="body" font-size="14">Ask it, let it run, hand it a case, or give it a goal.</text><text x="14" y="83" class="body" font-size="14">The examples are made up.</text>
+<g class="i s-teal" transform="translate(14 103) scale(0.792)"><path d="M21 11a8 8 0 0 1-8 8H7l-4 3V7a4 4 0 0 1 4-4h6a8 8 0 0 1 8 8Z"/><path d="M7 8h10M7 12h7"/></g>
+<text x="41" y="118.9" class="strong b" font-size="16">Ask it</text>
+<text x="346" y="118.6" class="teal b" font-size="13.5" text-anchor="end">Chat</text>
+<rect class="card" x="14" y="131" width="332" height="100.5" rx="12"/>
+<path class="tile" d="M14 194.5H346V219.5a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="156" class="strong b" font-size="14">“What is Maya’s email?”</text>
+<path class="l s-teal" d="M32 169V185.5"/>
+<text x="45" y="181.1" class="body" font-size="13">Your saved facts answer it. No AI needed.</text>
+<text x="27" y="216.5" class="strong b" font-size="14">maya@example.com</text>
+<rect class="card" x="14" y="240.5" width="332" height="177.5" rx="12"/>
+<path class="tile" d="M14 362.5H346V406a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="265.5" class="strong b" font-size="14">“Will her car insurance end before her trip?”</text>
+<path class="l s-teal" d="M32 278.5V312.5"/>
+<text x="45" y="290.6" class="body" font-size="13">Names swapped, facts brought along. Person</text><text x="45" y="308.1" class="body" font-size="13">1: policy ends 18 Nov, trip starts 20 Nov.</text>
+<path class="l s-teal" d="M32 319.5V353.5"/>
+<text x="45" y="331.6" class="body" font-size="13">AI works it out. It looks up</text><text x="45" y="349.1" class="body" font-size="13">more only if it has to.</text>
+<text x="27" y="384.5" class="strong b" font-size="14">“Yes, two days before she leaves.”</text>
+<text x="27" y="403.6" class="body" font-size="13">Her name goes back in on your server.</text>
+<rect class="card" x="14" y="427" width="332" height="177.5" rx="12"/>
+<path class="tile" d="M14 549H346V592.5a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="452" class="strong b" font-size="14">“Change our address on the supplier’s site.”</text>
+<path class="l s-teal" d="M32 465V499"/>
+<text x="45" y="477.1" class="body" font-size="13">It works in your own browser. Signed in as you,</text><text x="45" y="494.6" class="body" font-size="13">on the sites you allow.</text>
+<path class="l s-orange" d="M32 506V540"/>
+<text x="45" y="518.1" class="orange" font-size="13">It asks before it types or sends. You see what</text><text x="45" y="535.6" class="orange" font-size="13">it types, then say yes.</text>
+<text x="27" y="571" class="strong b" font-size="14">The address is changed</text>
+<text x="27" y="590.1" class="body" font-size="13">Keep it as a recipe and run it again.</text>
+<g class="i s-teal" transform="translate(14 622.5) scale(0.792)"><path d="M9 6h12M9 12h12M9 18h12"/><path d="m3 6 1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2"/></g>
+<text x="41" y="638.4" class="strong b" font-size="16">Let it run</text>
+<text x="346" y="638.1" class="teal b" font-size="13.5" text-anchor="end">Recipes</text>
+<rect class="card" x="14" y="650.5" width="332" height="177.5" rx="12"/>
+<path class="tile" d="M14 772.5H346V816a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="675.5" class="strong b" font-size="14">A form comes in, or it is Monday at 8</text>
+<path class="l s-teal" d="M32 688.5V722.5"/>
+<text x="45" y="700.6" class="body" font-size="13">The same steps every time. Find the</text><text x="45" y="718.1" class="body" font-size="13">contact, make the task.</text>
+<path class="l s-teal" d="M32 729.5V763.5"/>
+<text x="45" y="741.6" class="body" font-size="13">AI only where a step needs judgment. Like</text><text x="45" y="759.1" class="body" font-size="13">drafting the reply.</text>
+<text x="27" y="794.5" class="strong b" font-size="14">Task made, reply drafted</text>
+<text x="27" y="813.6" class="body" font-size="13">It goes when you say yes.</text>
+<g class="i s-teal" transform="translate(14 846) scale(0.792)"><path d="M12 3c.8 5 3.2 7.5 9 9-5.8 1.5-8.2 4-9 9-.8-5-3.2-7.5-9-9 5.8-1.5 8.2-4 9-9Z"/></g>
+<text x="41" y="861.9" class="strong b" font-size="16">Hand it a case</text>
+<text x="346" y="861.6" class="teal b" font-size="13.5" text-anchor="end">AI automations</text>
+<rect class="card" x="14" y="874" width="332" height="235.5" rx="12"/>
+<path class="tile" d="M14 1036.5H346V1097.5a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="899" class="strong b" font-size="14">“My order arrived broken.”</text>
+<path class="l s-teal" d="M32 912V946"/>
+<text x="45" y="924.1" class="body" font-size="13">AI reads and ranks the case. Routine, Normal,</text><text x="45" y="941.6" class="body" font-size="13">Important or Critical.</text>
+<path class="l s-teal" d="M32 953V969.5"/>
+<text x="45" y="965.1" class="body" font-size="13">Your rules decide each step</text>
+<circle class="f-go" cx="50" cy="983.5" r="4"/>
+<text x="61" y="988.6" class="body" font-size="13">Draft: on its own</text>
+<circle class="f-learn" cx="50" cy="1001.5" r="4"/>
+<text x="61" y="1006.6" class="body" font-size="13">Send: ask until learned</text>
+<circle class="f-stop" cx="50" cy="1019.5" r="4"/>
+<text x="61" y="1024.6" class="body" font-size="13">Pay, delete: ask every time</text>
+<text x="27" y="1058.5" class="strong b" font-size="14">The reply goes with your yes</text>
+<text x="27" y="1077.6" class="body" font-size="13">With Auto on, three yeses teach it to reply</text><text x="27" y="1095.1" class="body" font-size="13">by itself for 30 days.</text>
+<g class="i s-teal" transform="translate(14 1127.5) scale(0.792)"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></g>
+<text x="41" y="1143.4" class="strong b" font-size="16">Give it a goal</text>
+<text x="346" y="1143.1" class="teal b" font-size="13.5" text-anchor="end">Goals</text>
+<rect class="card" x="14" y="1155.5" width="332" height="177.5" rx="12"/>
+<path class="tile" d="M14 1277.5H346V1321a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="1180.5" class="strong b" font-size="14">“Every invoice paid by 31 January.”</text>
+<path class="l s-teal" d="M32 1193.5V1227.5"/>
+<text x="45" y="1205.6" class="body" font-size="13">It follows one number. Like the</text><text x="45" y="1223.1" class="body" font-size="13">amount still unpaid.</text>
+<path class="l s-teal" d="M32 1234.5V1268.5"/>
+<text x="45" y="1246.6" class="body" font-size="13">It prepares what helps. A list of whom to call, a</text><text x="45" y="1264.1" class="body" font-size="13">reminder to send.</text>
+<text x="27" y="1299.5" class="strong b" font-size="14">On track or behind</text>
+<text x="27" y="1318.6" class="body" font-size="13">And what waits for your yes.</text>
+<g class="i s-teal" transform="translate(14 1351) scale(0.792)"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></g>
+<text x="41" y="1366.9" class="strong b" font-size="16">Start your day</text>
+<text x="346" y="1366.6" class="teal b" font-size="13.5" text-anchor="end">Your day</text>
+<rect class="card" x="14" y="1379" width="332" height="177.5" rx="12"/>
+<path class="tile" d="M14 1501H346V1544.5a12 12 0 0 1-12 12H26a12 12 0 0 1-12-12Z"/>
+<text x="27" y="1404" class="strong b" font-size="14">Every morning, at the time you set</text>
+<path class="l s-teal" d="M32 1417V1451"/>
+<text x="45" y="1429.1" class="body" font-size="13">It gathers your day. Meetings, tasks,</text><text x="45" y="1446.6" class="body" font-size="13">reminders, what its automations did.</text>
+<path class="l s-teal" d="M32 1458V1492"/>
+<text x="45" y="1470.1" class="body" font-size="13">AI suggests a step or two. Toward what</text><text x="45" y="1487.6" class="body" font-size="13">you are working on.</text>
+<text x="27" y="1523" class="strong b" font-size="14">One message, where you read it</text>
+<text x="27" y="1542.1" class="body" font-size="13">In the app, by email, in Slack or Telegram.</text>
+<rect class="gate" x="14" y="1574.5" width="332" height="163" rx="14"/>
+<text x="32" y="1602.5" class="orange b" font-size="15">The same gate as for an outside agent</text>
+<circle class="f-orange" cx="41" cy="1623.5" r="9"/>
+<text class="num b" x="41" y="1627.7" font-size="11.5" text-anchor="middle">1</text>
+<text x="57" y="1629.1" class="strong b" font-size="13.5">Contract</text>
+<circle class="f-orange" cx="181" cy="1623.5" r="9"/>
+<text class="num b" x="181" y="1627.7" font-size="11.5" text-anchor="middle">2</text>
+<text x="197" y="1629.1" class="strong b" font-size="13.5">Your yes</text>
+<circle class="f-orange" cx="41" cy="1649.5" r="9"/>
+<text class="num b" x="41" y="1653.7" font-size="11.5" text-anchor="middle">3</text>
+<text x="57" y="1655.1" class="strong b" font-size="13.5">Record</text>
+<circle class="f-orange" cx="181" cy="1649.5" r="9"/>
+<text class="num b" x="181" y="1653.7" font-size="11.5" text-anchor="middle">4</text>
+<text x="197" y="1655.1" class="strong b" font-size="13.5">Run</text>
+<text x="32" y="1683.6" class="body" font-size="13">Say yes in the app, by email, in Slack or in</text><text x="32" y="1701.6" class="body" font-size="13">Telegram. Every run is in Logs, with Undo</text><text x="32" y="1719.6" class="body" font-size="13">where it can be undone.</text>
+</svg>

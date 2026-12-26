@@ -164,6 +164,9 @@ export interface CircuitBreakerState {
  *  pausing a healthy timer are different user actions with different
  *  audit meaning. */
 export interface AutoRunStatusEntry {
+  /** Binds a reviewed timer switch to the parent, settings and failure stop.
+   * Absent when no dish exists or the server cannot verify a review. */
+  switch_revision?: string;
   recipe_id: string;
   publisher_id: string;
   /** D-319 — the dish this timer belongs to; `null` for a recipe with no

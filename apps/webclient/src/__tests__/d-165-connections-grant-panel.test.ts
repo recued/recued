@@ -498,6 +498,18 @@ describe('D-165 Connections operation-group grant panel', () => {
     mount.dispose();
   });
 
+  it('says in words what a group unlocks, and an id that holds no words as it is', async () => {
+    const { host, mount } = mountFor({
+      connections: [connection('hs', { display_name: 'HubSpot' })],
+      groupsByName: {
+        hs: grantView('hs', [group(DEALS_WRITE, { operations: ['recued-core/hubspot.deal.update', 'hubspot.deal.archive', 'indices.stats'] })]),
+      },
+    });
+    await mount.whenLoaded();
+    expect(allText(host)).toContain('Unlocks: Update deal, Archive deal, indices.stats');
+    mount.dispose();
+  });
+
   it('renders read groups as always allowed and write groups as toggles', async () => {
     const { host, mount } = mountFor({
       connections: [connection('hs', { display_name: 'HubSpot' })],

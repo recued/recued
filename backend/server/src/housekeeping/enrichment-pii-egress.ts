@@ -18,9 +18,11 @@
  *  existing gateway `aliasPacketForEgress` via a synthetic packet: the
  *  identifier pass over the structured seed values populates the ledger; the
  *  content pass over the blob replaces any occurrence. The model output is
- *  restored with `restoreArgsForApproval` before the producer parses it, so the
+ *  restored (`restoreArgsAndKeysForApprovalWithAuthority`) before the producer parses it, so the
  *  enrichment value + every downstream read carry real values (the §Hard
- *  invariant — aliasing may miss, restore may not).
+ *  invariant — aliasing may miss, restore may not). A model that drops an
+ *  alias's prefix ("Person1 asks for the offer") is read as in the chat and in
+ *  a workflow (2026-12-25; until then the owner read it so).
  *
  *  Tag source is INJECTED on `HousekeepingContext.enrichmentPiiTagSource`
  *  (`EnrichmentPiiTagSource`), defaulting to absent — when unwired (or no tags
@@ -299,18 +301,27 @@ const wrapHousekeepingCtxWithSeedRecords = (
     }
   };
 
-  /** Restore aliases in the model result before the producer parses it, so the
-   *  enrichment value + downstream reads see real values. Keys too: the content
-   *  pass aliases keys, so a model that keys its answer by one is restored.
+  /** One model call: the input as it goes out, and what puts the names back into
+   *  its answer before the producer parses it, so the enrichment value + downstream
+   *  reads see real values. Keys too: the content pass aliases keys, so a model that
+   *  keys its answer by one is restored. A bare `Person1` is the `pii.Person1` this
+   *  call showed, unless a text of the call says "Person1" itself; ⛔ not a bare `m2`,
+   *  as the manifest's own words are not in that check (`pii-restore` has the same).
    *  Restore never throws (unknown aliases pass through) — the §Hard invariant. */
-  const restoreModelResult = <T>(result: T): T =>
-    piiEgress.restoreArgsAndKeysForApproval(ledger, result);
+  const asked = (input: Record<string, unknown>): { sent: Record<string, unknown>; restored: <T>(result: T) => T } => {
+    const sent = aliasInput(input);
+    const { 'llm.content_parts': _media, ...texts } = sent;
+    const { unprefixed } = piiEgress.deriveRequestRestoreAuthority(ledger, JSON.stringify(texts));
+    return { sent, restored: (result) => piiEgress.restoreArgsAndKeysForApprovalWithAuthority({ ledger, unprefixed }, result) };
+  };
 
   const wrapped: HousekeepingContext = { ...ctx };
   if (ctx.llm !== undefined) {
     const realLlm: LlmExecute = ctx.llm;
-    wrapped.llm = async (manifest: IngredientManifest, input: Record<string, unknown>) =>
-      restoreModelResult(await realLlm(manifest, aliasInput(input)));
+    wrapped.llm = async (manifest: IngredientManifest, input: Record<string, unknown>) => {
+      const { sent, restored } = asked(input);
+      return restored(await realLlm(manifest, sent));
+    };
   }
   if (ctx.llmWithMeta !== undefined) {
     const realLlmWithMeta: LlmExecuteWithMeta = ctx.llmWithMeta;
@@ -318,8 +329,9 @@ const wrapHousekeepingCtxWithSeedRecords = (
       manifest: IngredientManifest,
       input: Record<string, unknown>,
     ) => {
-      const out = await realLlmWithMeta(manifest, aliasInput(input));
-      return { ...out, result: restoreModelResult(out.result) };
+      const { sent, restored } = asked(input);
+      const out = await realLlmWithMeta(manifest, sent);
+      return { ...out, result: restored(out.result) };
     };
   }
   return wrapped;

@@ -3,12 +3,15 @@ import type {
 } from '@recued/contracts';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { equipmentList } from './asset-contents-review.js';
 import { lendingDatesWords } from './asset-lending-block.js';
-import { yoursCalendarDate } from './yours-dates.js';
+import { returnDateWords } from './yours-dates.js';
 
 export const openAssetLendingPause = (doc: Document, opts: {
   asset: Pick<Asset, 'id' | 'created_at' | 'name'>;
   checkId: string;
+  /** The server's own day. */
+  today?: string;
   review(input: YoursAssetLendingPauseReviewRequest): Promise<YoursAssetLendingPauseReview>;
   save(input: YoursAssetLendingPauseSave): Promise<YoursCommandResult>;
   signal: AbortSignal;
@@ -47,11 +50,11 @@ export const openAssetLendingPause = (doc: Document, opts: {
       })}`);
     if (review.loan) {
       const { borrower, due_on } = review.loan;
-      bookings.unshift(`On loan to ${borrower.name ?? 'a contact no longer on file'}${due_on ? ` · Due back ${yoursCalendarDate(due_on)}` : ''}`);
+      bookings.unshift(`On loan to ${borrower.name ?? 'a contact no longer on file'}${due_on ? ` · ${returnDateWords(due_on, opts.today)}` : ''}`);
     }
     const heading = node('h3', 'Missing parts');
     heading.tabIndex = -1;
-    details.replaceChildren(heading, list(review.missing_parts.map(part => part.name)), node('h3', 'Affected bookings'),
+    details.replaceChildren(heading, list(equipmentList(review.missing_parts)), node('h3', 'Affected bookings'),
       bookings.length ? list(bookings) : node('p', 'No open loan or upcoming reservations.'),
       node('p', 'New loans, reservations, and checkouts will be paused until you check the kit and resume lending.'));
     heading.focus();

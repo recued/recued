@@ -640,7 +640,7 @@ test.describe('Standalone Notes reader', () => {
     await editor(page).getByLabel('Title', { exact: true }).fill('');
     await editor(page).getByLabel('Note text').fill(changed);
     await editor(page).getByRole('button', { name: 'More details', exact: true }).click();
-    await expect(editor(page).getByRole('combobox', { name: 'Related project 1', exact: true })).toHaveValue(/Launch project/);
+    await expect(editor(page).getByRole('combobox', { name: 'Related projects 1', exact: true })).toHaveValue(/Launch project/);
     await editor(page).getByRole('button', { name: 'Fewer details', exact: true }).click();
     await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
     await expect(reader(page).getByRole('heading', { name: 'Note', exact: true })).toBeVisible();
@@ -671,7 +671,7 @@ test.describe('Standalone Notes reader', () => {
     await dialog.getByRole('button', { name: 'More details', exact: true }).click();
     const addProject = dialog.locator('[data-form-array-add="related_project"]');
     await expect(addProject).toBeVisible(); await addProject.click();
-    await dialog.getByRole('combobox', { name: 'Related project 1', exact: true }).fill('Launch');
+    await dialog.getByRole('combobox', { name: 'Related projects 1', exact: true }).fill('Launch');
     await dialog.getByRole('option', { name: 'Launch project · Recued', exact: true }).click();
     await dialog.getByRole('button', { name: 'Fewer details', exact: true }).click();
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
@@ -821,7 +821,7 @@ test.describe('Standalone Notes reader', () => {
     await dialog.getByLabel('Title', { exact: true }).fill('Unfinished <brief>'); await dialog.getByLabel('Note text').fill(body);
     await dialog.getByRole('button', { name: 'More details', exact: true }).click();
     await dialog.locator('[data-form-array-add="related_project"]').click();
-    await dialog.getByRole('combobox', { name: 'Related project 1', exact: true }).fill('Launch');
+    await dialog.getByRole('combobox', { name: 'Related projects 1', exact: true }).fill('Launch');
     await dialog.getByRole('option', { name: 'Launch project · Recued', exact: true }).click();
     await dialog.getByRole('button', { name: 'Fewer details', exact: true }).click();
     await reloadNote(page);
@@ -834,7 +834,7 @@ test.describe('Standalone Notes reader', () => {
     await recovery.getByRole('button', { name: 'Resume draft', exact: true }).click();
     await expect(dialog.getByLabel('Title', { exact: true })).toHaveValue('Unfinished <brief>');
     await expect(dialog.getByLabel('Note text')).toHaveValue(body);
-    await expect(dialog.getByRole('combobox', { name: 'Related project 1', exact: true })).toHaveValue(/Launch project/);
+    await expect(dialog.getByRole('combobox', { name: 'Related projects 1', exact: true })).toHaveValue(/Launch project/);
     await dialog.getByRole('button', { name: 'Save', exact: true }).click(); await expect(dialog).toHaveCount(0);
     expect((await writes(page)).map(write => write.args)).toEqual([expect.objectContaining({ kind: 'note', source_id: 'recued.note', body, related_project_ids: ['project-one'] })]);
     await expect(recovery).toHaveCount(0); await reloadNote(page); await expect(recovery).toHaveCount(0);
@@ -851,7 +851,7 @@ test.describe('Standalone Notes reader', () => {
     const recovery = reader(page).getByRole('region', { name: 'Unfinished notes', exact: true });
     await recovery.getByRole('button', { name: 'Resume draft', exact: true }).click();
     await expect(body).toHaveValue('Recovered edit 🧾\n  with spaces  ');
-    await expect(editor(page).getByRole('combobox', { name: 'Related project 1', exact: true })).toHaveValue(/Launch project/);
+    await expect(editor(page).getByRole('combobox', { name: 'Related projects 1', exact: true })).toHaveValue(/Launch project/);
     await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
     await expect(reader(page).locator('[data-note-notice]')).toHaveText('Note saved.'); await expect(recovery).toHaveCount(0);
     expect((await writes(page)).map(write => write.args)).toEqual([{ kind: 'note', id: 'draft-edit', body: 'Recovered edit 🧾\n  with spaces  ' }]);
@@ -8275,6 +8275,7 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
       if (method === 'yours.read') {
         const snapshot: YoursSnapshot = { assets: [], related_assets: [], total_assets: 0, classes: [], proposals: [], total_proposals: 0,
           occurrences: [], occasions: history.occasions(), episodes: [], sources: [], suppressions: [],
+          occasion_context: Object.fromEntries(history.occasions().map(row => [row.id, { revision: JSON.stringify(row), rules: {} }])),
           intake: { emails_read: 0, receipts_found: 0, likely_assets: 0, last_scan_at: null }, unmatched_replies: [], phone_ready: false,
           settings: { digest: 'off', last_time: 'off', measures: false }, sphere_placements: [] };
         return { result: snapshot };
@@ -8282,6 +8283,9 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
       if (method === 'yours.change') {
         const args = raw as YoursCommand;
         if (args.action === 'occasion.save') {
+          if (args.occasion.id && args.expected_revision !== JSON.stringify(history.occasion(args.occasion.id))) {
+            return { error: { code: 'resource_changed', message: 'Reopen the occasion.' } };
+          }
           const saved = history.saveOccasion(args.occasion, Date.now());
           return { result: { id: saved.id, message: 'Occasion saved.' } };
         }
@@ -8473,6 +8477,12 @@ test.describe('Commitment workspace', () => {
       await expect(page.getByRole('combobox', { name: 'Commitment status', exact: true })).toHaveValue('open');
       expect(f.reads).toHaveLength(listReads);
       expect(f.writes).toEqual([{ method: 'work_entity.commitment.fulfill', args: { id: 'ordinary-125' } }]);
+      // D-343 §10.64 — it has left this list, so its Undo is beside the message.
+      await page.getByRole('button', { name: 'Undo', exact: true }).click();
+      await expect(page.getByRole('status').filter({ hasText: '“Review promise ordinary-125” is open again.' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Undo', exact: true })).toHaveCount(0);
+      expect(f.writes.slice(1)).toEqual([{ method: 'work_entity.commitment.reopen', args: { id: 'ordinary-125' } }]);
+      await search.fill('ordinary-125'); await expect(listRows(page)).toHaveCount(1); await expect(row).toBeVisible();
     } finally { f.close(); }
   });
 
@@ -8598,6 +8608,15 @@ test.describe('Commitment workspace', () => {
       await expect(reader.locator('[data-commitment-status]')).toHaveText('Fulfilled');
       await expect(reader.locator('[data-commitment-status]')).toBeFocused();
       expect(f.writes.filter(row => row.method === 'work_entity.commitment.fulfill')).toHaveLength(1);
+      // D-343 §10.64 — closed by mistake: open again, on the same page.
+      await reader.getByRole('button', { name: 'Reopen', exact: true }).click();
+      await expect(reader.locator('[data-commitment-status]')).toHaveText('Open');
+      await expect(reader.locator('[data-commitment-status]')).toBeFocused();
+      await expect(reader.locator('[data-commitment-notice]')).toHaveText('“Send Maya the revised proposal” is open again.');
+      await expect(reader.getByRole('button', { name: 'Reopen', exact: true })).toHaveCount(0);
+      expect(f.store.readCommitment('maya-outbound')).toMatchObject({ lifecycle_state: 'pending' });
+      await reader.getByRole('button', { name: 'Mark fulfilled', exact: true }).click();
+      await expect(reader.locator('[data-commitment-status]')).toHaveText('Fulfilled');
       await reader.getByRole('button', { name: 'Back to commitments', exact: true }).click();
       await expect(listRows(page).filter({ hasText: 'Send Maya the revised proposal' })).toHaveCount(0);
       await expect(page.getByRole('combobox', { name: 'Commitment status', exact: true })).toHaveValue('open');
@@ -8608,7 +8627,7 @@ test.describe('Commitment workspace', () => {
       await expect(reader.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
       await expect(reader.getByRole('button', { name: 'Mark fulfilled', exact: true })).toHaveCount(0);
       await expect(reader.getByRole('button', { name: 'Cancel commitment', exact: true, includeHidden: true })).toHaveCount(0);
-      expect(f.writes).toHaveLength(3);
+      expect(f.writes).toHaveLength(5);
     } finally { f.close(); }
   });
 
@@ -8656,9 +8675,7 @@ test('Document contents search continues through saved files and returns from th
   await expect(panel.getByRole('button', { name: 'Search file contents', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__documentSearchDrive.searches)).toEqual([]);
   await panel.getByRole('button', { name: 'Search file contents', exact: true }).click();
-  await expect(panel).toContainText('5 pending');
   await expect(page.locator('[data-recued-data-action="universal-search-open-record"][data-search-record="renewal-mail"]')).toHaveAccessibleName(/Renewal email/);
-  await panel.getByRole('button', { name: 'Search more files', exact: true }).click();
   const hits = panel.locator('[data-document-search-file]');
   await expect(hits).toHaveCount(2);
   await expect(panel).toContainText('1 file needs an installed and authorized');

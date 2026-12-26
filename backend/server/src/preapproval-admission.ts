@@ -24,7 +24,7 @@ import { recordsOperationReachable } from './records/reachability.js';
 
 export interface PreapprovalAdmissionDeps {
   authority: ReturnType<typeof createPreapprovalOriginAuthority>;
-  execution: Pick<ExecuteHandlerDeps, 'executorConfig' | 'recipeStore' | 'opAdmissionGate' | 'contractOverlay' | 'contractScan' | 'cliReachabilityResolver' | 'recordsStore'>;
+  execution: Pick<ExecuteHandlerDeps, 'executorConfig' | 'recipeStore' | 'opAdmissionGate' | 'contractOverlay' | 'contractScan' | 'cliReachabilityResolver' | 'recordsStore' | 'ownerTimeZone' | 'readOwnerToolPath'>;
   profiles: Parameters<typeof readCurrentConnectionOperationProfile>[0];
   /** Same synchronous Records namespace/group resolver used by the host's
    * engine context. Absence is a hard refusal for a Records operation. */

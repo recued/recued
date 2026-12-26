@@ -574,7 +574,7 @@ describe('Packs R1.3 — detail section layout', () => {
     expect(anchors[0]!.getAttribute('href')).toBe('#contracts');
   });
 
-  it('ABOUT renders the description + joined tags', async () => {
+  it('ABOUT renders the description and what the pack is about, in words', async () => {
     const { host, mount } = setupMount([entry()]);
     await mount.whenLoaded();
     mount.clickSelectPack('test-pack');
@@ -582,7 +582,7 @@ describe('Packs R1.3 — detail section layout', () => {
     const about = findByAttrValue(host, PACKS_DETAIL_SECTION_ATTR, 'about')!;
     const text = collectTextContent(about);
     expect(text).toContain('A pack for testing the detail re-layout.');
-    expect(text).toContain('crm · billing');
+    expect(text).toContain('CRM · Billing');
   });
 
   it('DECLARES renders the counts; the connections-readiness block sits in NEEDS, above the tabs', async () => {
@@ -603,7 +603,7 @@ describe('Packs R1.3 — detail section layout', () => {
       PACKS_DETAIL_SECTION_ATTR,
       'declares',
     )!;
-    expect(collectTextContent(declares)).toContain('1 recipes');
+    expect(collectTextContent(declares)).toMatch(/1 recipe(?!s)/);
     // D-321 / the scope's § 6 step 2: what the pack needs shows on every tab,
     // so it left Manage → Detail for the NEEDS section above the tabs.
     expect(findByAttr(declares, CONNECTIONS_READINESS_SECTION_ATTR)).toBeNull();

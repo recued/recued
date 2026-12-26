@@ -10,7 +10,9 @@ import {
   encodeChatContentForStorage,
   ensureChatSchema,
   type ChatStore,
+  type RetainedAliasCandidate,
 } from '../storage/chat-store.js';
+import { createCandidateContributor } from '../chat-pii-candidate-contributor.js';
 
 const OWNER: ExecutionSource = {
   channel: 'chat',
@@ -66,6 +68,125 @@ describe('D-213 Track B — split encrypted source storage', () => {
       }],
     });
   };
+
+  /** One tool call as the server keeps it: the call, its answer, then the turn's reply. The last
+   *  two carry the turn's list of known values. */
+  const appendToolTurn = async (ts: number, values: readonly RetainedAliasCandidate[]): Promise<void> => {
+    const row = {
+      session_id: 'current', turn_id: `turn${ts}`, target_server: 'self' as const,
+      picker_at_send: picker, model_used: model, execution_source: OWNER,
+    };
+    const call = await store.toolCalls!.start({
+      ...row, id: `call${ts}`, role: 'tool', tool_name: 'contact.search', content: 'contact.search', ts,
+    });
+    await store.appendMessage({
+      ...row, id: `${call}:result`, role: 'tool', content: 'contact.search: Delphine Rowntree', ts: ts + 1,
+      source_lifecycle: 'pending', tool_call_settlements: [{ message_id: call, state: 'succeeded' }],
+    });
+    await store.finalizeMessageSource!({ session_id: 'current', message_id: `${call}:result`, candidates: values });
+    await store.appendMessage({
+      ...row, id: `answer${ts}`, role: 'assistant', content: 'Found them.', ts: ts + 2,
+      retained_alias_candidates: values,
+    });
+  };
+  const harvestAll = () => store.harvestPiiSources!({
+    session_id: 'current', max_rows: 256, max_bytes: 1_048_576, max_candidates: 1_024,
+  });
+  const people = (from: number, to: number): RetainedAliasCandidate[] =>
+    Array.from({ length: to - from }, (_, n) => ({ value: `Person${from + n} Lastname${from + n}`, kind: 'name' }));
+
+  it('reads a tool call and its answer, with the values their turn knew', async () => {
+    const known: RetainedAliasCandidate[] = [{ value: 'Delphine Rowntree', kind: 'name' }];
+    await appendToolTurn(20, known);
+    const harvest = await harvestAll();
+    expect(harvest.partial).toBe(false);
+    expect(harvest.rows.map((row) => [row.message_id, row.candidates])).toEqual([
+      ['call20', []], ['call20:result', known], ['answer20', known],
+    ]);
+  });
+
+  it('a recalled tool answer brings the values it names into the chat that recalls it', async () => {
+    await appendToolTurn(20, [
+      { value: 'Delphine Rowntree', kind: 'name' }, { value: 'Zoe Park', kind: 'name' },
+    ]);
+    const brought = await createCandidateContributor({ owner_session_id: 'another', store }).contribute({
+      joined_pieces: [{
+        session_id: 'current', message_id: 'call20:result', ts: 21, content: 'contact.search: Delphine Rowntree',
+      }],
+    });
+    expect(brought.candidates).toEqual([{ value: 'Delphine Rowntree', kind: 'name' }]);
+    expect(brought.partial).toBe(false);
+  });
+
+  it('counts a value once against the limit, however many rows carry it', async () => {
+    await appendToolTurn(20, people(0, 600));
+    await appendToolTurn(30, people(600, 1_024));
+    await appendToolTurn(40, people(0, 600));
+    expect((await harvestAll()).partial).toBe(false);
+
+    await appendToolTurn(50, people(1_024, 1_025));
+    const cut = await harvestAll();
+    expect(cut.partial).toBe(true);
+    expect(new Set(cut.rows.flatMap((row) => row.candidates.map(({ value }) => value))).size).toBe(1_024);
+  });
+
+  // D-219 item 2b — for the owner's request, before it goes to the AI that drafts a recipe from it.
+  it('reads the list of a chat far past the limits above whole, and of that chat alone', async () => {
+    for (let n = 0; n < 100; n += 1) await appendToolTurn(20 + n * 10, people(n, n + 2));
+    store.createSession({ id: 'other', now: 1 });
+    await store.appendMessage({
+      id: 'elsewhere', session_id: 'other', role: 'assistant', content: 'Zoe Park', target_server: 'self',
+      picker_at_send: picker, model_used: model, execution_source: { ...OWNER, chat_session_id: 'other' }, ts: 5,
+      retained_alias_candidates: [{ value: 'Zoe Park', kind: 'name' }],
+    });
+    expect((await harvestAll()).partial).toBe(true);
+    expect(await store.readAliasCandidates!('current')).toEqual(people(0, 101));
+  });
+
+  it('and gives nothing at all when one row of it could not be read', async () => {
+    await appendToolTurn(20, people(0, 2));
+    const damaged = async (sql: string): Promise<unknown> => {
+      db.exec('SAVEPOINT whole');
+      try {
+        db.prepare(sql).run();
+        return await store.readAliasCandidates!('current').catch(() => 'threw');
+      } finally { db.exec('ROLLBACK TO whole'); db.exec('RELEASE whole'); }
+    };
+    expect(await damaged(`UPDATE chat_messages SET candidates_encrypted = NULL WHERE message_id = 'call20:result'`)).toBeUndefined();
+    expect(await damaged(`UPDATE chat_messages SET candidates_encrypted = 'tampered' WHERE message_id = 'call20:result'`)).toBe('threw');
+    // A message whose turn still runs: what it names is not known yet.
+    await appendOwnerUser();
+    expect(await store.readAliasCandidates!('current')).toBeUndefined();
+    // Its turn ended without a list. It has none, and that is no gap.
+    store.failMessageSource!('current', 'u1');
+    expect(await store.readAliasCandidates!('current')).toEqual(people(0, 2));
+  });
+
+  it('and nothing when a list is as long as a row keeps, for it may have been cut to that', async () => {
+    await appendToolTurn(20, people(0, 1_023));
+    expect(await store.readAliasCandidates!('current')).toEqual(people(0, 1_023));
+    await appendToolTurn(30, people(0, 1_024));
+    expect(await store.readAliasCandidates!('current')).toBeUndefined();
+  });
+
+  it('and nothing for a chat longer than it reads', async () => {
+    await appendToolTurn(20, people(0, 2));
+    db.exec(`CREATE TEMP TABLE one AS SELECT * FROM chat_messages WHERE message_id = 'answer20'`);
+    const next = db.prepare('UPDATE one SET message_id = ?');
+    const add = db.prepare('INSERT INTO chat_messages SELECT * FROM one');
+    db.transaction(() => { for (let n = 0; n < 9_998; n += 1) { next.run(`more${n}`); add.run(); } })();
+    db.prepare(`UPDATE chat_messages SET source_lifecycle = 'failed' WHERE message_id LIKE 'more%'`).run();
+    expect(await store.readAliasCandidates!('current')).toBeUndefined();
+    db.prepare(`DELETE FROM chat_messages WHERE message_id = 'more0'`).run();
+    expect(await store.readAliasCandidates!('current')).toEqual(people(0, 2));
+  });
+
+  it('and nothing when the chat changed meanwhile', async () => {
+    await appendToolTurn(20, people(0, 2));
+    const reading = store.readAliasCandidates!('current');
+    db.prepare(`UPDATE chat_sessions SET content_revision = content_revision + 1 WHERE session_id = 'current'`).run();
+    expect(await reading).toBeUndefined();
+  });
 
   it('installs only row-local candidate storage, lifecycle, and revision columns', () => {
     const messageColumns = db.prepare('PRAGMA table_info(chat_messages)').all() as Array<{

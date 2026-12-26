@@ -582,6 +582,8 @@ const bridgeServiceWorkerMain = async (): Promise<BridgeServiceWorkerHandle | un
             // 2026-11-20 — a read asked to settle waits for the page to stop changing (`page-settle.ts`).
             settled_reads: true,
             settled_table_reads: true,
+            // 2026-12-21 — a table read skips `table_from` body rows and says where the next ones start (`page-table.ts`).
+            table_row_windows: true,
             // 2026-11-20 — and one asked to wait for a change waits for the page to change, then settle.
             settled_waits: true,
             chrome_version: detectChromeVersion(),

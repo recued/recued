@@ -8,7 +8,8 @@
  *
  *  Key invariants:
  *    - `store.lookup(domain) === null` → `helper_unavailable` (no ACME
- *      call; vault locked / cache cold).
+ *      call; no such row, or the vault is locked).
+ *    - A certificate from before this start is found: `prepare` first.
  *    - CSR generator output containing a PRIVATE KEY block → defensive
  *      `helper_unavailable` (never let the privkey leave the server).
  *    - ACME HTTP 401 / 402 / 403 failures → `subscription_required`.
@@ -23,6 +24,7 @@
  *
  *  Spec: D-148 § A.6.5. */
 
+import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import type { TLSDomainCertChain, TLSDomainUploadResult } from '@recued/contracts';
 
@@ -31,7 +33,11 @@ import {
   type AcmeCertIssuer,
   type AcmeDomainRenewerOptions,
 } from '../keys/rotation/acme-domain-renewer.js';
-import type { SqliteTlsDomainStore } from '../tls/domain-store.js';
+import {
+  createSqliteTlsDomainStore,
+  ensureTlsDomainSchema,
+  type SqliteTlsDomainStore,
+} from '../tls/domain-store.js';
 
 // ────────────────────────────────────────────────────────────────
 // Scaffolding
@@ -70,22 +76,28 @@ const stubStore = (
     postUploadLookupNull?: boolean;
   },
 ): {
-  store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload'>;
+  store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'>;
   calls: StubStoreCalls;
 } => {
   const calls: StubStoreCalls = { lookups: [], uploads: [] };
   const chains = new Map(init.chains);
   const postFp = init.postUploadFingerprint ?? 'NEWFP';
-  const store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload'> = {
+  // ⛔ As the real one: what was stored before this start is found once it was
+  // prepared. A stub that always found it hid that no renewal after a restart
+  // ever could (D-425 § 3).
+  const ready = new Set<string>();
+  const store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'> = {
     lookup: (domain: string): TLSDomainCertChain | null => {
       calls.lookups.push(domain);
-      return chains.get(domain) ?? null;
+      return ready.has(domain) ? chains.get(domain) ?? null : null;
     },
+    prepare: async (domain) => { ready.add(domain); },
     upload: async (args): Promise<TLSDomainUploadResult> => {
       calls.uploads.push(args);
       if (init.uploadThrows) {
         throw new Error('sqlite_disk_full');
       }
+      ready.add(args.domain);
       // Simulate the post-upload row swap.
       const existing = chains.get(args.domain);
       const updated: TLSDomainCertChain = {
@@ -139,7 +151,7 @@ const failingIssuer = (
 const build = (
   opts: Partial<AcmeDomainRenewerOptions> & {
     acme: AcmeCertIssuer;
-    store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload'>;
+    store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'>;
   },
 ) => {
   return createAcmeDomainRenewer({
@@ -157,6 +169,48 @@ describe('createAcmeDomainRenewer — shape', () => {
     const { store } = stubStore({ chains: new Map() });
     const renewer = build({ acme: okIssuer(), store });
     expect(typeof renewer.renewDomain).toBe('function');
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// After a restart: the real store, which holds no key in memory yet
+// ────────────────────────────────────────────────────────────────
+
+describe('createAcmeDomainRenewer — a certificate from before the restart', () => {
+  const DOMAIN = 'alice.recued.net';
+  const KEY = '-----BEGIN PRIVATE KEY-----\nTHE KEY\n-----END PRIVATE KEY-----';
+  const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----`;
+  /** Every start opens the database anew. */
+  const starts = async (): Promise<() => SqliteTlsDomainStore> => {
+    const db = new Database(':memory:');
+    ensureTlsDomainSchema(db);
+    const open = (): SqliteTlsDomainStore => createSqliteTlsDomainStore({
+      db,
+      getKey: () => new Uint8Array(32).fill(7),
+      verifiers: {
+        extractSANs: () => [DOMAIN], readExpiresAt: () => 2_700_000_000_000,
+        verifyKeyPair: () => true, verifyChain: () => true,
+      },
+    });
+    await open().upload({ domain: DOMAIN, cert_pem: pem('b2xk'), private_key_pem: KEY, source: 'pro_acme' });
+    return open;
+  };
+
+  it('is renewed, with the key it has', async () => {
+    const start = await starts();
+    const store = start();
+    const acme = okIssuer({ cert_pem: pem('bmV3') });
+    const generateCsr = vi.fn(() => validCsr);
+    expect(await build({ acme, store, generateCsr }).renewDomain({ domain: DOMAIN })).toMatchObject({ ok: true });
+    expect(generateCsr).toHaveBeenCalledWith({ domain: DOMAIN, private_key_pem: KEY });
+    expect(store.lookup(DOMAIN)).toMatchObject({ cert_pem: pem('bmV3'), private_key_pem: KEY });
+  });
+
+  it('is not ordered a second time', async () => {
+    const start = await starts();
+    const acme = okIssuer();
+    expect(await build({ acme, store: start() }).issueInitialDomain({ domain: DOMAIN })).toMatchObject({ ok: true });
+    expect(acme.issueCert).not.toHaveBeenCalled();
   });
 });
 

@@ -127,6 +127,7 @@ import {
   type ConnectionsSetMatchPatternsCaller,
   type ConnectionsSuggestSetupCaller,
   type CredentialRotationServerUpdateTarget,
+  type MountConnectionsEnrollPanelOptions,
 } from '../settings/connections-enroll-panel.js';
 import { parseShellRoute, serializeChatAnswerAddress, serializeShellRoute } from '../shell/route.js';
 import { createHierarchicalHistory } from '../shell/hierarchical-navigation.js';
@@ -177,6 +178,9 @@ import { createAuthenticationAccessPanel } from './authentication-access-panel.j
 import { createManagedOAuthMigrationPanel } from '../settings/managed-oauth-migration-panel.js';
 import { CONNECTION_REPLACEMENT_STYLES, mountConnectionReplacementPanel } from './connection-replacement-panel.js';
 import type { ConnectionReplacementCaller } from './connection-replacement-caller.js';
+import { createAiAccountUi } from './ai-accounts.js';
+import { createMcpImportCard, type McpImportCaller } from './mcp-import-panel.js';
+import { INSTALL_GRANT_PICKER_STYLES } from '../settings/install-grant-picker.js';
 import { createOAuthAppsPanel, OAUTH_APPS_STYLES, type OAuthAppsCaller } from '../settings/oauth-apps-panel.js';
 import { OAUTH_TROUBLESHOOTING_STYLES } from './oauth-troubleshooting.js';
 
@@ -500,6 +504,8 @@ export const CONNECTIONS_ROUTE_STYLES = [
   WEBHOOKS_PANEL_STYLES,
   TRIGGER_PREAPPROVAL_PANEL_STYLES,
   CONNECTIONS_GRANT_PANEL_STYLES,
+  // Who may use the pack made from an MCP server's tools, in the review of them.
+  INSTALL_GRANT_PICKER_STYLES,
   CONNECTIONS_ROUTE_CHROME_STYLES,
 ].join('\n');
 
@@ -537,6 +543,8 @@ export interface BootstrapConnectionsRouteOptions {
   initialAccountAuthentication?: { platform: 'mail' | 'calendar'; slug: string };
   initialRenewalReturn?: ConnectionOAuthAppReview;
   initialAccessRepairReturn?: ConnectionAccessResultReference;
+  aiAccountsCaller?: import('@recued/contracts').AiAccountCaller;
+  initialAiAccounts?: boolean;
   oauthAppsCaller?: OAuthAppsCaller;
   reconnectWorklistCaller?: import('../settings/reconnect-worklist-panel.js').PackReconnectCaller;
   onWorklistReconnect?(group: import('@recued/contracts').PackReconnectGroup): void;
@@ -619,7 +627,10 @@ export interface BootstrapConnectionsRouteOptions {
   connectionsEnrollListCaller?: ConnectionsEnrollListCaller;
   /** Fork 1 B — `packs.list` caller; lights up the editable vendor-scope
    *  pre-fill in the enroll dialog. Optional + soft (absent → server unions). */
-  connectionsPacksListCaller?: () => Promise<{ packs: ReadonlyArray<PackListEntry> }>;
+  connectionsPacksListCaller?: MountConnectionsEnrollPanelOptions['runPacksList'];
+  /** `packs.resolveBySlug` caller: a form opened from a pack the list has no
+   *  details of reads them here. Optional + soft. */
+  connectionsResolvePackCaller?: MountConnectionsEnrollPanelOptions['runResolvePack'];
   connectionsEnrollCaller?: ConnectionsEnrollCaller;
   connectionsUpdateCaller?: ConnectionsUpdateCaller;
   connectionsRotateCredentialsCaller?: ConnectionsRotateCredentialsCaller;
@@ -674,6 +685,8 @@ export interface BootstrapConnectionsRouteOptions {
   connectionsStartVendorOAuthCaller?: ConnectionsStartVendorOAuthCaller;
   /** Owner-reviewed replacement of selected local account references. */
   connectionReplacementCaller?: ConnectionReplacementCaller;
+  /** D-418 — the MCP servers in the owner's AI apps, and connecting one. */
+  mcpImportCaller?: McpImportCaller;
   /** D-322 — optional managed OAuth broker RPC. */
   connectionsManagedOAuthCaller?: import('../settings/managed-oauth-panel.js').ManagedOAuthCaller;
   /** R26.2 Option B — the pure code-exchange rpc, so a loopback PWA can finish
@@ -935,6 +948,7 @@ export const bootstrapConnectionsRoute = (
   let navigateWorkspaceHistory: ((hash: string) => boolean) | undefined;
   let connectionsEnroll: ConnectionsEnrollPanelMount | null = null;
   let brokerPanel: ReturnType<typeof createManagedOAuthPanel> | null = null;
+  let aiAccounts: ReturnType<typeof createAiAccountUi> | undefined;
   let oauthAppsPanel: ReturnType<typeof createOAuthAppsPanel> | null = null;
   let oauthAppsHost: HTMLElement | null = null;
   let reconnectWorklist: ReturnType<typeof createReconnectWorklistPanel> | null = null;
@@ -1349,6 +1363,16 @@ export const bootstrapConnectionsRoute = (
         } });
       card.body.appendChild(spheres.element);
     }
+    if (opts.aiAccountsCaller && !opts.initialPermissionRepair && !opts.permissionRepairUnavailable) {
+      const card = addTool({ id: 'ai-accounts', title: 'AI accounts',
+        description: 'Connect or renew AI accounts. See which models use each account.' });
+      aiAccounts = createAiAccountUi(doc, opts.aiAccountsCaller, () => aiAccounts?.renderManager(card.body));
+      card.root.addEventListener('toggle', () => { if (card.root.open) void aiAccounts?.load(); });
+      if (opts.initialAiAccounts) {
+        card.root.open = true;
+        queueMicrotask(() => card.root.scrollIntoView?.({ block: 'start' }));
+      }
+    }
     if (opts.oauthAppsCaller && !opts.initialPermissionRepair && !opts.permissionRepairUnavailable) {
       oauthAppsCard = addTool({ id: 'oauth-apps', title: 'Your own OAuth apps',
         description: 'Google or Microsoft app credentials you saved for signing in to mail, calendars and APIs.' });
@@ -1646,6 +1670,9 @@ export const bootstrapConnectionsRoute = (
         ...(opts.connectionsPacksListCaller !== undefined
           ? { runPacksList: opts.connectionsPacksListCaller }
           : {}),
+        ...(opts.connectionsResolvePackCaller !== undefined
+          ? { runResolvePack: opts.connectionsResolvePackCaller }
+          : {}),
         ...(initialEnrollVendor !== undefined
           ? { initialVendor: initialEnrollVendor }
           : {}),
@@ -1788,6 +1815,12 @@ export const bootstrapConnectionsRoute = (
           opts.connectionsRevokeGroupCaller as ConnectionsRevokeGroupCaller,
       });
     }
+    if (opts.mcpImportCaller && !opts.initialPermissionRepair && !opts.permissionRepairUnavailable) {
+      content.appendChild(createMcpImportCard(doc, {
+        caller: opts.mcpImportCaller, changed: () => { void connectionsEnroll?.refresh(); },
+        review: name => { connectionsEnroll?.reviewMcpTools(name); },
+      }));
+    }
     if (advancedTools > 0) content.appendChild(advanced.root);
   }
 
@@ -1814,6 +1847,7 @@ export const bootstrapConnectionsRoute = (
     (spheres?.busy() ?? false) ||
     (accountsPanel?.hasInFlightWork() ?? false)
     || (brokerPanel?.busy() ?? false)
+    || (aiAccounts?.busy() ?? false)
     || (oauthAppsPanel?.busy() ?? false)
     || (replacementPanel?.busy() ?? false)
     || (migrationPanel?.busy() ?? false)
@@ -1888,6 +1922,7 @@ export const bootstrapConnectionsRoute = (
       if (accountsPanel !== null) accountsPanel.dispose();
       if (connectionsEnroll !== null) connectionsEnroll.dispose();
       brokerPanel?.dispose();
+      aiAccounts?.dispose();
       oauthAppsPanel?.dispose();
       reconnectWorklist?.dispose();
       incidentHistory?.dispose();

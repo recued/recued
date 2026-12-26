@@ -24,19 +24,20 @@
 import { IngredientError, createConnectionAdapter, createConnectionApiHandler, createConnectionMcpHandler, createConnectionNotificationHandler, createIngredientExecutor, createKernelAdapter, executeHTTP, executeMCP, withIngredientCache } from '@recued/ingredients';
 import type { ConnectionAdapterDeps, ConnectionApiHandlerDeps, ConnectionAuditEmission, ConnectionMcpHandlerDeps, ConnectionNotificationHandlerDeps, IngredientCacheOptions, IngredientExecutor, Adapter, ResolvedCall, McpStreamHandle } from '@recued/ingredients';
 import { createAdapterRegistry } from '@recued/engine';
+import { ownWordsOf, piiShieldFor } from './auto-pii-apply.js';
 import { createBridgeDomAdapter } from './bridges/dom-adapter.js';
 import { createPublicFileFetch } from './http-toolkit/http-actions.js';
 import {
   executeLLM, createDefaultRegistry, createQuotaTracker,
   executeEmbedding, createDefaultEmbeddingsRegistry, isEmbeddingsManifest, LLMError, normalizeLLMSlot,
-  type AdapterRegistry, type EmbeddingsAdapterRegistry, type ContentPart, type LLMConfig, type QuotaTracker, type TokenUsage,
+  type AdapterRegistry, type EmbeddingsAdapterRegistry, type ContentPart, type LLMConfig, type OwnerClock, type QuotaTracker, type TokenUsage,
 } from '@recued/llm';
 import { tokenUsageToReport } from './chat-token-usage.js';
 import type { RunTokenUsageSink } from './run-token-usage.js';
 import { filePreviewKind, isBatchCapableAISlug, isTempFileRef } from '@recued/contracts';
 import type { ChunkedUploadAuditInfo, ConnectionKind, ExecutionSource, GatewayCallAudit, MailComposeModelSlot, TempFileRef, WebChatTab } from '@recued/contracts';
 import type { CacheStore } from '@recued/cache';
-import type { PiiKnownValueSource } from '@recued/transforms';
+import type { PiiKnownValueSource, PiiLedgerStore } from '@recued/transforms';
 import type { RunKnownValues } from './run-known-values.js';
 import type { NamespaceStores } from '@recued/contracts';
 import { CONNECTION_GATEWAY_AUDIT_SOURCE, resolveDeep } from '@recued/contracts';
@@ -211,6 +212,7 @@ export interface ServerExecutorConfig {
    *  slot saved after boot — chat OR embeddings — applies without a restart.
    *  Falls back to `llmConfig` when absent (tests / out-of-tree wiring). */
   resolveLlmConfig?: () => LLMConfig | undefined;
+  connectedAi?: import('@recued/llm').LLMAdapter['complete'];
   /** Free-pool quota tracker. Long-lived across runs so daily counters +
    *  round-robin cursor persist. Default: in-memory. Inject a persisted
    *  tracker to survive process restarts. */
@@ -252,9 +254,9 @@ export interface ServerExecutorConfig {
    *  own PII tags: every `content`-tagged value of an `ai-*` step's
    *  `llm.pii_fields` (this executor's AI adapter + the preapproval review, which
    *  must build the same request) and of a `pii-protect` step (the execute
-   *  handler's engine context). Recipe PII stays authored; a `content` tag now
-   *  hides the known contacts and emails in it, for that call. Absent ⇒ a
-   *  `content` tag hides only what the call's identifier tags seeded.
+   *  handler's engine context), and in every other text of an `ai-*` step
+   *  (`piiShieldFor`, 2026-12-25). Absent ⇒ a `content` tag hides only what the
+   *  call's identifier tags seeded.
    *  The preapproval review builds per request with this; a RUN shares one
    *  matcher through `piiKnownValuesRuns`. */
   piiKnownValues?: () => PiiKnownValueSource | undefined;
@@ -264,6 +266,12 @@ export interface ServerExecutorConfig {
    *  run's end. Built once per config from `piiKnownValues` so the two readers
    *  share one cache. */
   piiKnownValuesRuns?: RunKnownValues;
+  /** 2026-12-25 — the stand-ins of the ONE run this executor is bound to (`execute-handler.ts`). An AI step hides with a copy
+   *  of them, so a person a step before it hid is the same stand-in in the step's own words. Absent (a single operation, no
+   *  run) ⇒ each AI call starts with none. */
+  piiLedgerStore?: PiiLedgerStore;
+  /** The owner's day and clock, for a recipe's AI steps. Absent ⇒ they are not told the day, and a time stays a number. */
+  ownerClock?: () => OwnerClock;
   /** Optional cache store. When set, createBoundExecutor wraps with
    *  withIngredientCache so HTTP/AI/warehouse reads memoize under the
    *  canonical cacheKey format. Omit for tests or ephemeral servers. */
@@ -819,8 +827,11 @@ const createLLMAdapter = (
   piiKnownValues?: () => PiiKnownValueSource | undefined,
   piiKnownValuesRuns?: RunKnownValues,
   mailComposeModelSlot?: MailComposeModelSlot,
+  connected?: import('@recued/llm').LLMAdapter['complete'],
+  ownerClock?: () => OwnerClock,
+  piiLedgerStore?: PiiLedgerStore,
 ): Adapter => {
-  const adapters = createDefaultRegistry();
+  const adapters = createDefaultRegistry({ connected });
   const embeddingsAdapters = createDefaultEmbeddingsRegistry();
   return async (resolved) => {
     const run = currentRunAbortContext();
@@ -934,6 +945,10 @@ const createLLMAdapter = (
       webChatSupported,
       onTokenUsage: emitUsage,
       ...(knownValues ? { piiKnownValues: knownValues } : {}),
+      // A reviewed call hides as its review did (`preapproval-ai.ts`), which had the step alone, and no run.
+      piiShield: piiShieldFor(reviewed ? { own: { step: resolved.own_words?.step } }
+        : { ledger: piiLedgerStore?.fork, own: resolved.own_words }),
+      ownerClock: ownerClock?.(),
       ...(reviewed ? { matchContext: () => ({ pinSlot: reviewed.aiSlot() }) }
         : chatChoice ? { matchContext: () => ({ prefer: chatChoice }) } : {}),
       beforeComplete: async (request: import('@recued/llm').LLMProviderInvocation) => {
@@ -993,6 +1008,9 @@ export const createServerExecutor = (
     config.runTokenUsage,
     config.piiKnownValues,
     config.piiKnownValuesRuns,
+    undefined,
+    config.connectedAi,
+    config.ownerClock,
   );
   const adapterRegistry = createAdapterRegistry({
     http: reviewedHttp,
@@ -1150,6 +1168,9 @@ export const createBoundExecutor = (
     config.piiKnownValues,
     config.piiKnownValuesRuns,
     recipeContext?.mailComposeModelSlot,
+    config.connectedAi,
+    config.ownerClock,
+    config.piiLedgerStore,
   );
   const adapterRegistry = createAdapterRegistry({
     http: reviewedHttp,
@@ -1257,6 +1278,7 @@ export const createBoundExecutor = (
       cacheScopes.validateInput(resolved);
       return resolved;
     },
+    ownWords: (obj) => ({ step: ownWordsOf(obj, stores.config), settings: stores.config }),
   });
 
   const guard = (executor: IngredientExecutor): IngredientExecutor => checkConnectionRevisions

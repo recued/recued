@@ -14,6 +14,7 @@
 
 import type Database from 'better-sqlite3';
 import type { Dish } from '@recued/contracts';
+import { recordDishSettings } from './ai-automation/playbook-evidence.js';
 import { initializePreapprovalLifecycle, mutatePreapprovalResource } from './storage/preapproval-lifecycle.js';
 
 /** The slice of a dish a pre-approval COMMITS TO. Pinned as a dependency at
@@ -183,6 +184,7 @@ export const createDishStore = (
                 group_id   = excluded.group_id,
                 data       = excluded.data
             `).run(dish.dish_id, dish.recipe_id, dish.is_default ? 1 : 0, dish.group_id ?? null, serialized);
+            if (dish.ai_automation) recordDishSettings(db,dish.dish_id,dish.ai_automation);
             reportDelta(serialized.length - prev);
           }));
       }).immediate();
@@ -208,6 +210,7 @@ export const createDishStore = (
           mutatePreapprovalResource(db, 'dish', dish_id, () => material(dish_id), () => {
             const prev = priorBytes(dish_id);
             const result = db.prepare(`DELETE FROM dishes WHERE dish_id = ?`).run(dish_id);
+            if (result.changes) recordDishSettings(db,dish_id);
             if (result.changes > 0 && prev > 0) reportDelta(-prev);
             return result.changes > 0;
           }));

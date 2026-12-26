@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { QuoteCompletionReminder,QuoteCompletionReminderSetInput } from '@recued/contracts';
+import { customerMomentText,type QuoteCompletionReminder,type QuoteCompletionReminderSetInput } from '@recued/contracts';
 import type { QuoteCompletionService } from './quote-completion-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
 import type { PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
@@ -12,7 +12,7 @@ export const createQuoteCompletionReminderService = (deps: {
   const service = createCustomerReminderService({ ...deps,kind: 'completion',requests: deps.completions,identify: request => request.completion_id,
     message: (request,link) => { const name = request.quote_label;return {
       subject: `Reminder: please confirm delivery for ${name}`,
-      body: `Hello ${request.customer},\n\nPlease review the delivered work for ${name} and confirm completion or request corrections.\n\n${link}\n\nThis completion request expires on ${new Date(request.expires_at).toISOString()}.\n\nThank you.`,
+      body: `Hello ${request.customer},\n\nPlease review the delivered work for ${name} and confirm completion or request corrections.\n\n${link}\n\nThis completion request expires on ${customerMomentText(request.expires_at,deps.completions.ownerTimeZone())}.\n\nThank you.`,
     }; } });
   const reminder = ({ request_id,...state }: CustomerReminderState): QuoteCompletionReminder => ({ completion_id: request_id,...state });
   const facade = { rememberLink: service.rememberLink,guardSend: service.guardSend,draft: service.draft,

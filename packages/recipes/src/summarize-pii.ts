@@ -9,32 +9,29 @@
  *  them comes from the recipe's own structure and the static trace, so the
  *  summary is safe on any channel.
  *
- *  The summary RECLASSIFIES the validator's findings against what the § 7
- *  dispatch seam will actually do at run time: an identifier-leak warning
- *  whose step auto-protection covers becomes a positive `auto_protected`
- *  line (rendering the raw warning beside a live auto-fix would teach
- *  users/models to "fix" steps that are already covered); a residual leak
- *  keeps its warning, suffixed with WHY auto-protection declined. Pure +
+ *  In plain words, for whoever owns the server (2026-12-25; until then "wraps
+ *  it in a pii-protect/pii-restore bracket"). Every AI step gets stand-ins for
+ *  the contacts and for every address and link in all it reads (`hideInCall`);
+ *  a line says what one step hides beside that, or what stays as written of
+ *  somebody Recued does not know. Only a setting turned off, and a declaration
+ *  that hides nothing, are warnings: the rest is as in Chat. Pure +
  *  deterministic like the applicator itself — same recipe + classifier →
  *  identical summary. */
 
-import type {
-  PiiSourceClassifier,
-  RecipePiiPostureLine,
-  RecipePiiPostureSummary,
+import {
+  piiPlaceText,
+  type PiiSourceClassifier,
+  type RecipePiiPostureLine,
+  type RecipePiiPostureSummary,
 } from '@recued/contracts';
-import { applyAutoPiiProtection, type AutoPiiResidualOutcome } from './apply-pii.js';
-import { validateRecipePii, type PiiIssue } from './validate-pii.js';
+import { applyAutoPiiProtection, type AppliedPiiBracket, type AutoPiiResidualOutcome } from './apply-pii.js';
+import { validateRecipePii } from './validate-pii.js';
 
 export interface SummarizePiiOptions {
-  /** False when the dispatch seam will NOT rewrite (the owner's
-   *  `privacy.auto_pii_protection`
-   *  operator hatch) — the summary then claims no auto-protection and every
-   *  identifier leak stays a warning. Default true. */
+  /** False while the owner's `privacy.auto_pii_protection` is off: nothing is
+   *  hidden then, and each such step is a warning. Default true. */
   autoProtection?: boolean;
 }
-
-const aiSteps = (n: number): string => `${n} AI step${n === 1 ? '' : 's'}`;
 
 /** `path (kind)` pairs, sorted for determinism (object key order is
  *  insertion order upstream; sorting keeps the line stable across
@@ -42,51 +39,41 @@ const aiSteps = (n: number): string => `${n} AI step${n === 1 ? '' : 's'}`;
 const fieldList = (fields: Readonly<Record<string, string>>): string =>
   Object.entries(fields)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([path, kind]) => `${path} (${kind})`)
+    .map(([path, kind]) => `${path} (${kind.replace(/\w+_id\b/g, 'id')})`)
     .join(', ');
 
-/** What a run-time tag set hides, in the owner's terms. An identifier tag
- *  aliases its field's value; a `content` tag hides the contacts the server
- *  knows and every email in the text (D-316 amendment, 2026-10-05) — calling
- *  a whole content field "aliased" would overstate it. */
-const protectionPhrase = (fields: Readonly<Record<string, string>>): string => {
+/** What a step's tags hide, in the owner's terms. An identifier tag hides its field's value; a `content` tag hides who the
+ *  server knows and every email in the text (D-316 amendment, 2026-10-05), and what the steps in `told` read as a name. */
+const hidesPhrase = (stepId: string, fields: Readonly<Record<string, string>>, told: readonly string[] = []): string => {
   const identifiers = Object.fromEntries(Object.entries(fields).filter(([, kind]) => kind !== 'content'));
-  const content = Object.entries(fields)
-    .filter(([, kind]) => kind === 'content')
-    .map(([path]) => path)
-    .sort();
-  const parts: string[] = [];
-  if (Object.keys(identifiers).length > 0) parts.push(`${fieldList(identifiers)} aliased`);
-  if (content.length > 0) {
-    parts.push(`the contacts the server knows and every email in ${content.join(', ')} aliased`);
-  }
-  return `${parts.join('; ')} before egress.`;
+  const content = Object.entries(fields).filter(([, kind]) => kind === 'content').map(([path]) => path).sort();
+  const parts = [
+    ...(Object.keys(identifiers).length > 0 ? [`for ${fieldList(identifiers)}`] : []),
+    ...(content.length > 0 ? [`in ${content.join(', ')} for your contacts${told.length > 0
+      ? `, every email address, and the names, addresses and numbers that ${told.map((id) => `'${id}'`).join(', ')} read` : ' and every email address'}`] : []),
+  ];
+  return `Step '${stepId}': its AI gets stand-ins ${parts.join('; and ')}.`;
 };
 
-/** Why auto-protection declined, appended to the residual step's warning so
- *  the author knows the automatic path was tried. Keyed by the applicator's
- *  typed outcome. */
-const RESIDUAL_SUFFIX: Record<AutoPiiResidualOutcome, string> = {
-  no_bracketable_source:
-    ' (auto-protection declined: no payload source offers a runtime-walkable tag set)',
-  unsupported_position:
-    ' (auto-protection declined: the step is not in the sequential steps array)',
-  continuity_reference:
-    " (auto-protection declined: a context.recipe continuity ref reads this step's prior-run output)",
-  self_referential_fail_on:
-    " (auto-protection declined: the step's own fail_on reads its output before the restore)",
-  self_referential_stop_when:
-    " (auto-protection declined: the step's own stop_when reads its output before the restore)",
-  declaration_conflict:
-    " (auto-injection declined: the step's llm.pii_fields is a dynamic declaration — verify it covers these paths)",
-  verification_failed:
-    ' (auto-protection was attempted but failed verification and was rolled back)',
+/** What the AI may still read beside that (`AppliedPiiBracket.left`). An id is often digits alone, and no number in a text is
+ *  looked for unless it is a phone's. */
+const leftPhrase = (left: AppliedPiiBracket['left']): string => {
+  const kinds = new Set(left.flatMap((place) => place.kinds));
+  const ids = [...kinds].some((k) => k === 'external_id' || k === 'account_id'), others = [...kinds].some((k) => k !== 'content' && k !== 'external_id' && k !== 'account_id');
+  return `${others ? ' One that is the name of a field, is cut in two, or has a letter, a digit or a sign such as _ right beside it, stays as it is.' : ''}${ids ? ' An id in a text may stay as it is.' : ''}`;
 };
 
-const toLine = (issue: PiiIssue): RecipePiiPostureLine => ({
-  step_id: issue.step_id,
-  message: issue.message,
-});
+/** Why a step's own tags hide nothing more. */
+const STAYS_BECAUSE: Record<AutoPiiResidualOutcome, string> = {
+  no_bracketable_source: 'the step also decides by it',
+  out_of_reach: 'it is the name of a field, is cut in two, or has a letter, a digit or a sign such as _ right beside it',
+  unsupported_position: 'the step is not one of the main steps',
+  continuity_reference: 'a later run or step reads the answer as it is',
+  self_referential_fail_on: 'the step decides by its own answer whether the run fails',
+  self_referential_stop_when: 'the step decides by its own answer whether the run ends',
+  declaration_conflict: 'what the step is to hide (llm.pii_fields) is only made while it runs',
+  verification_failed: 'hiding it could not be checked',
+};
 
 /** Build the posture summary one recipe gets at install / save / Kitchen.
  *  Trusts input like the trace itself — run `parseRecipe` first when the
@@ -106,74 +93,50 @@ export const summarizeRecipePiiPosture = (
     : null;
 
   const autoProtected: RecipePiiPostureLine[] = [];
-  const covered = new Set<string>();
-  const residualOutcome = new Map<string, AutoPiiResidualOutcome>();
+  const residual = new Map<string, AutoPiiResidualOutcome>();
   if (application) {
-    for (const inj of application.injections) {
-      covered.add(inj.step_id);
-      autoProtected.push({
-        step_id: inj.step_id,
-        message:
-          `AI step '${inj.step_id}' (${inj.slug}): Recued injects llm.pii_fields at run time — `
-          + protectionPhrase(inj.fields),
-      });
+    for (const { step_id, fields } of application.injections) autoProtected.push({ step_id, message: hidesPhrase(step_id, fields) });
+    for (const { step_id, sources, told, left } of application.brackets) {
+      const fields = Object.fromEntries(sources.flatMap(({ ref, fields: of }) =>
+        Object.entries(of).map(([path, kind]) => [[ref.replace(/^step\./, ''), path].filter((part) => part !== '').join('.'), kind])));
+      autoProtected.push({ step_id, message: `${hidesPhrase(step_id, fields, told)}${leftPhrase(left)}` });
     }
-    for (const bracket of application.brackets) {
-      covered.add(bracket.step_id);
-      const fields = bracket.sources.reduce<Record<string, string>>(
-        (acc, s) => Object.assign(acc, s.fields),
-        {},
-      );
-      autoProtected.push({
-        step_id: bracket.step_id,
-        message:
-          `AI step '${bracket.step_id}' (${bracket.slug}): Recued wraps it in a `
-          + `pii-protect/pii-restore bracket at run time — ${protectionPhrase(fields)}`,
-      });
-    }
-    for (const r of application.residual) residualOutcome.set(r.step_id, r.outcome);
+    for (const { step_id, outcome } of application.residual) residual.set(step_id, outcome);
   }
+  const covered = new Set(autoProtected.map(({ step_id }) => step_id));
 
   const warnings: RecipePiiPostureLine[] = [];
   const infos: RecipePiiPostureLine[] = [];
-  for (const issue of validation.issues) {
-    if (issue.severity === 'info') {
-      infos.push(toLine(issue));
+  let named = covered.size > 0;
+  for (const { code, step_id, message } of validation.issues) {
+    if (code === 'pii_declaration_ineffective' || code === 'pii_declaration_names_content') {
+      warnings.push({ step_id, message });
       continue;
     }
-    if (issue.code === 'pii_reaches_llm') {
-      if (covered.has(issue.step_id)) continue; // replaced by its auto_protected line
-      const outcome = residualOutcome.get(issue.step_id);
-      const suffix = outcome !== undefined ? RESIDUAL_SUFFIX[outcome] : '';
-      warnings.push({ step_id: issue.step_id, message: `${issue.message}${suffix}` });
-      continue;
+    named = true;
+    if (code === 'pii_untraced' && autoProtection) {
+      infos.push({ step_id, message: `Step '${step_id}': Recued could not follow all that its AI reads, so somebody who is not among your contacts may be named in it.` });
     }
-    warnings.push(toLine(issue)); // pii_declaration_ineffective — auto-PII never fixes it
+    // A covered step has its own line, and a text is looked through everywhere.
+    if (covered.has(step_id) || code !== 'pii_reaches_llm') continue;
+    // What its AI reads as written. An address and a link are hidden whoever has them, and a text is looked through.
+    const stays = fieldList(Object.fromEntries(validation.trace.findings
+      .flatMap((f) => (f.step_id === step_id && f.verdict === 'pii_reaches_llm' ? f.uncovered : []))
+      .map(({ input_key, path, kinds }) => [
+        [input_key, piiPlaceText(path)].filter((part) => part !== '').join('.'),
+        [...kinds].filter((kind) => kind !== 'content' && !(autoProtection && (kind === 'email' || kind === 'url'))).join(', '),
+      ]).filter(([, kinds]) => kinds !== '')));
+    if (stays === '') continue;
+    if (!autoProtection) warnings.push({ step_id, message: `Step '${step_id}': its AI gets ${stays} as written.` });
+    else {
+      const why = residual.get(step_id);
+      infos.push({ step_id, message: `Step '${step_id}': of somebody who is not among your contacts, its AI gets ${stays} as written${why === undefined ? '' : `, because ${STAYS_BECAUSE[why]}`}.` });
+    }
   }
 
-  // M counts AI steps whose identifier egress STANDS at run time: the
-  // identifier-leak steps auto-protection left residual (a content-only step
-  // that could not be bracketed keeps its info line, not a warning); with the
-  // applicator off, every identifier-leak warning stands.
-  const identifierLeakSteps = new Set(
-    validation.issues
-      .filter((i) => i.code === 'pii_reaches_llm')
-      .map((i) => i.step_id),
-  );
-  const manualSteps = application
-    ? new Set([...residualOutcome.keys()].filter((id) => identifierLeakSteps.has(id)))
-    : identifierLeakSteps;
-
-  const n = covered.size;
-  const m = manualSteps.size;
-  const headline =
-    n > 0 && m > 0
-      ? `Recued will auto-protect ${aiSteps(n)} at run time; ${m} remain${m === 1 ? 's' : ''} manual.`
-      : n > 0
-        ? `Recued will auto-protect ${aiSteps(n)} at run time.`
-        : m > 0
-          ? `${aiSteps(m)} send${m === 1 ? 's' : ''} unprotected PII to the model at run time — manual protection needed.`
-          : '';
+  const headline = !named ? ''
+    : autoProtection ? 'Its AI gets stand-ins for your contacts and for every email address and link. You see the real ones.'
+      : 'Its AI gets names, addresses and numbers as they are: hiding them is turned off in Settings.';
 
   return { headline, auto_protected: autoProtected, warnings, infos };
 };

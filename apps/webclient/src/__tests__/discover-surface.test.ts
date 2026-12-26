@@ -14,12 +14,14 @@ import {
   recipeSpec,
 } from '../discover/recipe-discovery.js';
 import { DISCOVER_PANEL_STATUS_ATTR } from '../discover/discover-panel.js';
+import { INSTALL_CONNECT_PICKER_STYLES } from '../settings/install-connect-picker.js';
+import { withPacksFirst } from '../discover/packs-first.js';
+import { PACK_INSTALL_OFFER_REF_ATTR } from '../shell/pack-install-offer.js';
 import type { CatalogPackRow, CatalogRecipeRow } from '../discover/catalog-client.js';
+import type { InstallPreview } from '../settings/packs-install-dialog.js';
 import { RpcError, type BulkPackManifest, type OpKind, type PackContentRef, type RiskTier } from '@recued/contracts';
 
-// ── manifest builders — `packs.list` returns full manifests; the co-install
-//    dialog derives its §7.1/§7.2 grant picker from the composition. A pack
-//    with NO composition (default) → null grant model → no picker / scope. ──
+// ── manifest builders — a pack as the marketplace has it. `packs.list` sends none. ──
 const mkManifest = (over: Partial<BulkPackManifest> = {}): BulkPackManifest => ({
   manifest_version: 2,
   slug: 'p',
@@ -46,7 +48,7 @@ const connManifest = (
     composition: {
       schema_version: 1,
       slug: `${slug}-composition`,
-      ingredients: [{ slug: 'vendor', kind }],
+      ingredients: [{ slug: 'vendor', kind, connection: { connection: slug } }],
       operations: [
         { op: `${slug}.op`, ingredient: 'vendor', risk: opRisk, approval: opRisk === 'read' ? 'never' : 'ask', bind: {} },
       ],
@@ -667,11 +669,65 @@ describe('recipe-discovery config', () => {
   });
 });
 
+const allOf = (el: any): any[] => [el, ...el.children.flatMap(allOf)];
+const textOf = (el: any): string => allOf(el).map((one) => one.textContent ?? '').join(' ');
+
+/** `recipe.installBySlug` as the app sends it: with packs to bring in, after them. `answer`: the server's. */
+const sending = (answer: (slug: string) => unknown = (slug) => ({ result: { ok: true, recipe_id: slug, version: 2 } })) =>
+  vi.fn(async (slug: string, bringInPacks?: () => Promise<boolean>) => {
+    const server = { call: async (method: string, args: { slug: string }): Promise<any> =>
+      (method === 'recipe.install_preview' ? {} : answer(args.slug)) };
+    return (bringInPacks === undefined ? server : withPacksFirst(server, bringInPacks)).call('recipe.installBySlug', { slug });
+  });
+
+/** What the server answers when an installed pack has the recipe and its new version comes with the pack. */
+const inAPack = (over: { pack_slug?: string } = { pack_slug: 'hubspot' }) => sending(() => ({
+  result: { ok: false, failure: { code: 'bundle_pack_required', message: 'It is part of an installed pack.', ...over } },
+}));
+
+describe('recipe-discovery — a recipe an installed pack has', () => {
+  const update = async (installBySlug: ReturnType<typeof inAPack>) => {
+    const openPack = vi.fn();
+    const host = makeEl('div');
+    const { panel } = mountRecipeDiscovery({
+      host: host as unknown as HTMLElement,
+      document: fakeDoc(),
+      installBySlug,
+      openPack,
+      listInstalled: async () => ({ recipes: [{ recipe_id: 'deal-risk', version: 1 }] }),
+      fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2 })] }),
+    });
+    await panel.whenLoaded();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(panel.getInstallState('deal-risk')).toBe('update');
+    await panel.clickInstall('deal-risk');
+    return { panel, openPack, text: textOf(host) };
+  };
+
+  it('its Update opens the pack, which brings the new version; the card still offers it', async () => {
+    const { panel, openPack, text } = await update(inAPack());
+    expect(openPack.mock.calls).toEqual([['hubspot']]);
+    expect(text).not.toContain('It is part of an installed pack.');
+    expect(panel.getInstallState('deal-risk')).toBe('update');
+  });
+
+  it('says why when the answer names no pack to open', async () => {
+    const { openPack, text } = await update(inAPack({}));
+    expect(openPack).not.toHaveBeenCalled();
+    expect(text).toContain('It is part of an installed pack.');
+  });
+});
+
 describe('recipe-discovery deps flow', () => {
+  const nothingToChoose: InstallPreview = { resolved: true, will_enable: [], hidden_count: 0 };
+  /** The server's preview of the marketplace's pack of that name. */
+  const previewOf = (over: Partial<BulkPackManifest> = {}) => async (slug: string) =>
+    ({ ...nothingToChoose, manifest: mkManifest({ slug, publisher: 'recued-core', requires: ['install_bulk_pack'], ...over }) });
   const mountDeps = (dependsOn: string[] = ['recued-core.salesforce'], over: Record<string, unknown> = {}) => {
     const host = makeEl('div');
     const installPack = vi.fn(async () => ({ result: { ok: true } }));
-    const installBySlug = vi.fn(async (slug: string) => ({ result: { ok: true as const, recipe_id: slug, version: 2 } }));
+    const installBySlug = sending();
     let installedRows: Array<{ recipe_id: string; version: number }> = [];
     const listInstalled = vi.fn(async () => ({ recipes: installedRows }));
     const setInstalledRows = (rows: typeof installedRows) => { installedRows = rows; };
@@ -682,11 +738,12 @@ describe('recipe-discovery deps flow', () => {
       listInstalled,
       listPacks: async () => ({
         packs: [
-          { slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, requires: ['install_bulk_pack'], manifest: mkManifest({ slug: 'salesforce', service_kind: 'entity_platform' }) },
-          { slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', installed: true, requires: [], manifest: mkManifest({ slug: 'hubspot', service_kind: 'entity_platform' }) },
+          { slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, service_kind: 'entity_platform' },
+          { slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', installed: true, service_kind: 'entity_platform' },
         ],
       }),
       installPack,
+      previewPack: previewOf(),
       fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2, depends_on: dependsOn })] }),
       ...over,
     });
@@ -716,27 +773,110 @@ describe('recipe-discovery deps flow', () => {
     setInstalledRows([{ recipe_id: 'deal-risk', version: 2 }]); // server now reports it installed
     await dialog!.clickInstall();
     expect(installPack).toHaveBeenCalledWith({ slug: 'salesforce', granted_permissions: ['install_bulk_pack'] });
-    expect(installBySlug).toHaveBeenCalledWith('deal-risk');
+    expect(installBySlug.mock.calls).toEqual([['deal-risk', expect.any(Function)]]);
     await Promise.resolve();
     await Promise.resolve();
     expect(panel.getInstallState('deal-risk')).toBe('installed');
   });
 
-  // D-410 ruling 17 — the recipe cancelled at the warning of what it would let an AI automation's records start, after
-  // the pack went in: nothing failed, so the dialog says nothing and stays open; Install then installs the recipe.
-  it('a recipe cancelled at the warning in the dialog says nothing and keeps the dialog open', async () => {
-    const answers: Array<'cancel' | 'install'> = ['cancel', 'install'];
-    const installBySlug = vi.fn(async (slug: string) => {
-      if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'recipe.installBySlug');
-      return { result: { ok: true as const, recipe_id: slug, version: 2 } };
+  it('a recipe whose new version comes with an installed pack closes the dialog and opens that pack', async () => {
+    const openPack = vi.fn();
+    const { panel, dialog, installPack } = mountDeps(undefined, { installBySlug: inAPack(), openPack });
+    await panel.whenLoaded();
+    await Promise.resolve();
+    await Promise.resolve();
+    await panel.clickInstall('deal-risk');
+    await dialog!.clickInstall();
+    expect(installPack).toHaveBeenCalledTimes(1);
+    expect(openPack.mock.calls).toEqual([['hubspot']]);
+    expect(dialog!.getError()).toBeNull();
+    expect(dialog!.isOpen()).toBe(false);
+  });
+
+  // The server lists the packs it ships with; an installed one from the marketplace is on its second list only.
+  describe('a needed pack from the marketplace', () => {
+    const fromTheMarketplace = async () => ({ packs: [], installed_versions: [{ slug: 'attio', version: 3 }] });
+
+    it('counts as installed once it is: the recipe installs at once', async () => {
+      const { panel, dialog, installBySlug } = mountDeps(['recued-core.attio'], { listPacks: fromTheMarketplace });
+      await panel.whenLoaded();
+      await panel.clickInstall('deal-risk');
+      expect(dialog!.isOpen()).toBe(false);
+      expect(installBySlug.mock.calls).toEqual([['deal-risk']]);
     });
-    const { panel, dialog, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installBySlug });
+
+    it('brings the update of a recipe it has: Update opens it', async () => {
+      const openPack = vi.fn();
+      const { panel, dialog } = mountDeps(['recued-core.attio'], {
+        listPacks: fromTheMarketplace, installBySlug: inAPack({ pack_slug: 'attio' }), openPack,
+        listInstalled: async () => ({ recipes: [{ recipe_id: 'deal-risk', version: 1 }] }),
+      });
+      await panel.whenLoaded();
+      await panel.clickInstall('deal-risk');
+      expect(dialog!.isOpen()).toBe(false);
+      expect(openPack.mock.calls).toEqual([['attio']]);
+    });
+
+    it('goes in from the dialog while it is missing', async () => {
+      const { panel, dialog, installPack } = mountDeps(['recued-core.attio'], { listPacks: async () => ({ packs: [] }) });
+      await panel.whenLoaded();
+      await panel.clickInstall('deal-risk');
+      expect(dialog!.getSelectedPacks()).toEqual(['attio']);
+      await dialog!.clickInstall();
+      expect(installPack.mock.calls).toEqual([[{ slug: 'attio', granted_permissions: ['install_bulk_pack'] }]]);
+    });
+
+    it('is opened from the dialog when only its own page can bring it in', async () => {
+      const openPack = vi.fn();
+      const { panel, dialog, host, installPack, installBySlug } = mountDeps(['recued-core.attio'], {
+        openPack, previewPack: async () => { throw new Error('no answer'); },
+      });
+      await panel.whenLoaded();
+      await panel.clickInstall('deal-risk');
+      expect(dialog!.isOpen()).toBe(true);
+      const link = allOf(host).find((el) => el.getAttribute(PACK_INSTALL_OFFER_REF_ATTR) === 'recued-core.attio');
+      for (const listener of link.listeners.get('click')) listener({ button: 0, preventDefault: () => {} });
+      expect(openPack.mock.calls).toEqual([['attio']]);
+      expect(dialog!.isOpen()).toBe(false);
+      expect(installPack).not.toHaveBeenCalled();
+      expect(installBySlug).not.toHaveBeenCalled();
+    });
+  });
+
+  // That pack's install asks about a recipe of the owner's under this id before it goes in: it goes first, and the recipe
+  // after it as before.
+  it('a needed pack that has the recipe goes in first, and the recipe is sent after the packs', async () => {
+    const row = { publisher: 'recued-core', installed: false };
+    const { panel, dialog, installPack, installBySlug } = mountDeps(['recued-core.places', 'recued-core.risks'], {
+      listPacks: vi.fn(async () => ({ packs: [{ ...row, slug: 'places', name: 'Places' }, { ...row, slug: 'risks', name: 'Risks' }] })),
+      previewPack: (slug: string) => previewOf({ recipes: slug === 'risks' ? [{ slug: 'deal-risk', version: 2 }] : [] })(slug),
+    });
+    await panel.whenLoaded();
+    await panel.clickInstall('deal-risk');
+    await dialog!.clickInstall();
+    expect(installPack.mock.calls.map(([{ slug }]: any) => slug)).toEqual(['risks', 'places']);
+    expect(installBySlug.mock.calls).toEqual([['deal-risk']]);
+    expect(dialog!.isOpen()).toBe(false);
+  });
+
+  // Cancelled at what the recipe's install asks, before the pack went in: at the warning of what it would let an AI
+  // automation's records start (D-410 ruling 17), or at the question before it replaces the owner's own (D-182). Nothing
+  // failed, so the dialog says nothing and stays open; Install then installs both.
+  it('a recipe cancelled at a question in the dialog brings no pack in, says nothing and keeps the dialog open', async () => {
+    const answers: Array<'cancel' | 'install'> = ['cancel', 'install'];
+    const send = sending();
+    const installBySlug = vi.fn(async (...install: Parameters<typeof send>) => {
+      if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'recipe.installBySlug');
+      return send(...install);
+    });
+    const { panel, dialog, installPack, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installBySlug });
     await panel.whenLoaded();
     await Promise.resolve();
     await Promise.resolve();
     await panel.clickInstall('deal-risk');
     await dialog!.clickInstall();
     expect(installBySlug).toHaveBeenCalledTimes(1);
+    expect(installPack).not.toHaveBeenCalled();
     expect(dialog!.getError()).toBeNull();
     expect(dialog!.isOpen()).toBe(true);
     expect(dialog!.isBusy()).toBe(false);
@@ -744,6 +884,7 @@ describe('recipe-discovery deps flow', () => {
     setInstalledRows([{ recipe_id: 'deal-risk', version: 2 }]);
     await dialog!.clickInstall();
     expect(installBySlug).toHaveBeenCalledTimes(2);
+    expect(installPack).toHaveBeenCalledTimes(1);
     expect(dialog!.isOpen()).toBe(false);
   });
 
@@ -756,14 +897,16 @@ describe('recipe-discovery deps flow', () => {
       if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'packs.installBySlug');
       return { result: { ok: true } };
     });
-    const { panel, dialog, installBySlug, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installPack });
+    const sent: string[] = [];
+    const installBySlug = sending((slug) => { sent.push(slug); return { result: { ok: true, recipe_id: slug, version: 2 } }; });
+    const { panel, dialog, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installPack, installBySlug });
     await panel.whenLoaded();
     await Promise.resolve();
     await Promise.resolve();
     await panel.clickInstall('deal-risk');
     await dialog!.clickInstall();
     expect(installPack).toHaveBeenCalledTimes(1);
-    expect(installBySlug).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
     expect(dialog!.getError()).toBeNull();
     expect(dialog!.isOpen()).toBe(true);
     expect(dialog!.isBusy()).toBe(false);
@@ -771,7 +914,7 @@ describe('recipe-discovery deps flow', () => {
     setInstalledRows([{ recipe_id: 'deal-risk', version: 2 }]);
     await dialog!.clickInstall();
     expect(installPack).toHaveBeenCalledTimes(2);
-    expect(installBySlug).toHaveBeenCalledWith('deal-risk');
+    expect(sent).toEqual(['deal-risk']);
     expect(dialog!.isOpen()).toBe(false);
   });
 
@@ -801,72 +944,157 @@ describe('recipe-discovery deps flow', () => {
     expect(text(host)).toContain('file.search_content');
   });
 
-  // ── §7.1/§7.2 per-dep grant scope ────────────────────────────────
-  const mountConnDeps = (opRisk: RiskTier = 'read') => {
-    const host = makeEl('div');
-    const installPack = vi.fn(async () => ({ result: { ok: true } }));
-    const installBySlug = vi.fn(async (slug: string) => ({ result: { ok: true as const, recipe_id: slug, version: 2 } }));
-    const mount = mountRecipeDiscovery({
-      host: host as unknown as HTMLElement,
-      document: fakeDoc(),
-      installBySlug,
-      listInstalled: async () => ({ recipes: [] }),
-      listPacks: async () => ({
-        packs: [{ slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, requires: ['install_bulk_pack'], manifest: connManifest('salesforce', opRisk) }],
-      }),
-      installPack,
-      fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2, depends_on: ['recued-core.salesforce'] })] }),
-    });
-    return { ...mount, installPack, installBySlug };
-  };
+  // ── §7.1/§7.2 — what the owner can choose for the pack, read when Install is pressed ──
+  describe('the choice for a needed pack', () => {
+    const manifest = { ...connManifest('salesforce', 'write'), requires: ['install_bulk_pack', 'notification_send'] };
+    const row = { slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false };
+    const press = async (over: Record<string, unknown> = {}) => {
+      const previewPack = vi.fn(async () => ({ ...nothingToChoose, manifest, manifest_review_hash: 'as-shown' }));
+      const mount = mountDeps(['recued-core.salesforce'], { previewPack, listPacks: async () => ({ packs: [row] }), ...over });
+      await mount.panel.whenLoaded();
+      await mount.panel.clickInstall('deal-risk');
+      return { ...mount, previewPack };
+    };
 
-  it('a connection-backed dep defaults Scope to You only → install_scope owner/read', async () => {
-    const { panel, dialog, installPack } = mountConnDeps();
-    await panel.whenLoaded();
-    await Promise.resolve();
-    await Promise.resolve();
-    await panel.clickInstall('deal-risk');
-    // The dep is connection-backed → a picker model exists, defaulting safely.
-    expect(dialog!.getDepGrantModel('salesforce')).not.toBeNull();
-    expect(dialog!.getDepScope('salesforce')).toBe('owner');
-    expect(dialog!.getDepAccess('salesforce')).toBe('read');
-    await dialog!.clickInstall();
-    expect(installPack).toHaveBeenCalledWith({
-      slug: 'salesforce',
-      granted_permissions: ['install_bulk_pack'],
-      install_scope: {
-        access: 'read',
-        audience: { owner: true, all_customers: false, all_other_contracts: false },
-      },
+    // The marketplace's pack is the one that goes in: it can be newer than the server's own. Changed since, it does not.
+    it('is there when the dialog opens, for the pack as the marketplace has it, and goes with the install', async () => {
+      const { dialog, installPack, previewPack } = await press();
+      expect(previewPack.mock.calls).toEqual([['salesforce']]);
+      dialog!.setDepAccess('salesforce', 'write');
+      dialog!.setDepScope('salesforce', 'all_customers');
+      await dialog!.clickInstall();
+      expect(installPack.mock.calls).toEqual([[{
+        slug: 'salesforce',
+        granted_permissions: ['install_bulk_pack', 'notification_send'],
+        expected_manifest_hash: 'as-shown',
+        install_scope: { access: 'write', audience: { owner: true, all_customers: true, all_other_contracts: false } },
+      }]]);
+    });
+
+    const answering = (over: object) => ({ previewPack: async () => ({ ...nothingToChoose, manifest, ...over }) });
+    it.each([
+      ['the server can\'t find or read', { previewPack: async () => { throw new Error('no answer'); } }],
+      ['the server is too old to read by name', { previewPack: undefined }],
+      ['another publisher has under that name', answering({ manifest: { ...manifest, publisher: 'acme' } })],
+      // The Packs page holds these installs for a step this dialog doesn't have, and the server refuses them without it.
+      ['asks to look over the vendor\'s permissions', answering({ vendor_permissions: { version: 1, resolved: true, fingerprint: 'f', changes: [{}], connections: [] } })],
+      ['has a webhook to choose', answering({ webhook_plan: [{}] })],
+      ['needs another pack first', answering({ missing_packs: [{ pack_ref: 'recued-core.places' }] })],
+      ['needs a newer Recued', answering({ install_refusal: { code: 'version_mismatch', message: 'Update Recued.' } })],
+      ['has a mail template that would take the place of one', answering({ mail_templates: [{ recipe_id: 'r', variable: 'v', twin: { id: 't' } }] })],
+      ['lets AI clients read mail', answering({ manifest: { ...manifest, mcp_body_visibility_grants: ['mail_body'] } })],
+    ])('a pack that %s is got from its own page', async (_what, over) => {
+      const { dialog, host } = await press(over);
+      expect(allOf(host).filter((el) => el.getAttribute(PACK_INSTALL_OFFER_REF_ATTR) === 'recued-core.salesforce')).toHaveLength(1);
+      expect(dialog!.getSelectedPacks()).toEqual([]);
+    });
+
+    it('that only its own page can bring in is named as the marketplace names it', async () => {
+      const { host } = await press({ ...answering({ webhook_plan: [{}], manifest: { ...manifest, name: 'Sales Force' } }), listPacks: async () => ({ packs: [] }) });
+      expect(textOf(host)).toContain('Get Sales Force');
+    });
+
+    it('that changed on the marketplace since says what to do', async () => {
+      const installPack = vi.fn(async () => ({ result: { ok: false, failure: { code: 'review_stale', message: 'packs.installBySlug: changed' } } }));
+      const { dialog } = await press({ installPack });
+      await dialog!.clickInstall();
+      expect(dialog!.getError()).toBe(
+        'A Pack this Recipe needs changed after you looked at it. Cancel, then press Install again to look at the new one.',
+      );
+    });
+
+    describe('that signs in to a service', () => {
+      const requirement = { vendor: 'acme', api_base: 'https://api.acme.com', auth: { type: 'bearer' as const } };
+      const signsIn = answering({ manifest: { ...manifest, connection_requirements: [requirement] } });
+      const acme = { name: 'work', kind: 'api' as const, display_name: 'Work', base_url: 'https://api.acme.com/v2', auth_type: 'bearer' as const };
+
+      it('uses the owner\'s connection there', async () => {
+        const document = fakeDoc();
+        const { dialog, host, installPack } = await press({ ...signsIn, document, listConnections: async () => ({ connections: [acme] }) });
+        expect(textOf(host)).toContain('Will connect: Work');
+        expect(textOf(document.head)).toContain(INSTALL_CONNECT_PICKER_STYLES);
+        await dialog!.clickInstall();
+        expect(installPack.mock.calls).toMatchObject([[{ slug: 'salesforce', chosen_connection: 'work' }]]);
+      });
+
+      it('has the owner connect it once the recipe is in, when there is none', async () => {
+        const listSignIns = async () => ({ signins: [
+          { slot: 'acme', label: 'acme', connections: [], rows: [{ pack_slug: 'salesforce', pack_name: 'salesforce', members: [], cells: {} }] },
+        ] });
+        const { dialog, host } = await press({ ...signsIn, listConnections: async () => ({ connections: [] }), listSignIns });
+        expect(textOf(host)).toContain('No Acme connection is set up yet.');
+        await dialog!.clickInstall();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(textOf(host)).toContain('Connect Acme before you use it.');
+      });
+
+      it.each([
+        ['can\'t be read', { listConnections: async () => { throw new Error('no answer'); } }],
+        ['aren\'t there to read', {}],
+      ])('says nothing of connections when they %s', async (_why, over) => {
+        const { dialog, host, installPack } = await press({ ...signsIn, ...over });
+        expect(textOf(host)).not.toMatch(/Acme/);
+        await dialog!.clickInstall();
+        expect(installPack.mock.calls).toHaveLength(1);
+        expect(installPack.mock.calls[0]).not.toMatchObject([{ chosen_connection: expect.anything() }]);
+      });
+    });
+
+    it('of a recipe pressed before does not replace the dialog that has opened since', async () => {
+      let answer = (_preview: InstallPreview) => {};
+      const previewPack = vi.fn((slug: string) => (slug === 'attio'
+        ? Promise.reject(new Error('no answer'))
+        : new Promise<InstallPreview>((resolve) => { answer = resolve; })));
+      const rows = ['deal-risk', 'deal-news'].map((recipe_id) =>
+        rr({ recipe_id, name: recipe_id, version: 2, depends_on: [recipe_id === 'deal-risk' ? 'recued-core.salesforce' : 'recued-core.attio'] }));
+      const { panel, dialog, host } = mountDeps(undefined, {
+        previewPack, listPacks: async () => ({ packs: [row] }), fetchCatalog: async () => ({ status: 'ok', rows }),
+      });
+      await panel.whenLoaded();
+      const first = panel.clickInstall('deal-risk');
+      await panel.clickInstall('deal-news'); // its pack can't be read, which is known sooner
+      answer({ ...nothingToChoose, ...{ manifest } });
+      await first;
+      expect(dialog!.isOpen()).toBe(true);
+      expect(textOf(host)).toContain('Get attio');
+      expect(panel.getInstallState('deal-risk')).toBe('available');
     });
   });
 
-  it('choosing Everyone fans the co-installed dep out (install_scope all_contracts)', async () => {
-    const { panel, dialog, installPack } = mountConnDeps();
-    await panel.whenLoaded();
-    await Promise.resolve();
-    await Promise.resolve();
-    await panel.clickInstall('deal-risk');
-    dialog!.setDepScope('salesforce', 'all_contracts');
-    await dialog!.clickInstall();
-    expect(installPack).toHaveBeenCalledWith({
-      slug: 'salesforce',
-      granted_permissions: ['install_bulk_pack'],
-      install_scope: {
-        access: 'read',
-        audience: { owner: true, all_customers: true, all_other_contracts: true },
-      },
+  it('says that it is checking until it knows what the recipe needs, and only then that it installs', async () => {
+    let list: (packs: object[]) => void = () => {};
+    let install: () => void = () => {};
+    const { panel, host } = mountDeps(['recued-core.hubspot'], {
+      listPacks: () => new Promise((resolve) => { list = (packs) => resolve({ packs }); }),
+      installBySlug: () => new Promise((resolve) => { install = () => resolve({ result: { ok: true, recipe_id: 'deal-risk', version: 2 } }); }),
     });
+    await panel.whenLoaded();
+    for (const open of allOf(host).find((el) => el.textContent === 'R').listeners.get('click')) open({});
+    const running = panel.clickInstall('deal-risk');
+    expect(textOf(host)).toContain('Checking…');
+    list([{ slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', installed: true }]);
+    await vi.waitFor(() => expect(textOf(host)).toContain('Installing…'));
+    expect(textOf(host)).not.toContain('Checking…');
+    install();
+    await running;
+    expect(textOf(host)).not.toMatch(/Checking…|Installing…/);
   });
 
-  it('a recipe whose deps are ALL installed stays one-click (no dialog)', async () => {
-    // depends only on hubspot, which the roster reports installed → nothing
-    // missing → one-click, no consent dialog.
-    const { panel, dialog, installBySlug } = mountDeps(['recued-core.hubspot']);
+  // An installed one with an update waiting is there too. The server takes an update only once its page has shown what it
+  // changes, so this dialog, which counted it as missing, could only fail.
+  it.each([
+    ['at the version the server lists', { installed: true }],
+    ['at an older one', { installed: false, installed_any_version: true }],
+  ])('a recipe whose deps are ALL installed, %s, stays one-click (no dialog)', async (_version, state) => {
+    const previewPack = vi.fn();
+    const { panel, dialog, installBySlug } = mountDeps(['recued-core.hubspot'], {
+      listPacks: async () => ({ packs: [{ slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', ...state }] }), previewPack,
+    });
     await panel.whenLoaded();
     await Promise.resolve();
     await panel.clickInstall('deal-risk');
     expect(dialog!.isOpen()).toBe(false);
+    expect(previewPack).not.toHaveBeenCalled();
     expect(installBySlug).toHaveBeenCalledWith('deal-risk');
   });
 
@@ -891,9 +1119,10 @@ describe('recipe-discovery deps flow', () => {
       // Roster stays EMPTY until released — simulating a click before it loads.
       listPacks: async () => {
         await gate;
-        return { packs: [{ slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, requires: ['install_bulk_pack'], manifest: mkManifest({ slug: 'salesforce', service_kind: 'entity_platform' }) }] };
+        return { packs: [{ slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, service_kind: 'entity_platform' }] };
       },
       installPack: vi.fn(async () => ({ result: { ok: true } })),
+      previewPack: previewOf(),
       fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2, depends_on: ['recued-core.salesforce'] })] }),
     });
     await mount.panel.whenLoaded();
@@ -903,6 +1132,57 @@ describe('recipe-discovery deps flow', () => {
     release();
     await p;
     expect(mount.dialog!.getSelectedPacks()).toEqual(['salesforce']);
+  });
+
+  // Any web page can hold a link to install a recipe. With no pack missing, opening one installed it.
+  describe('a link to install a recipe', () => {
+    const follow = async (dependsOn: string[], over: Record<string, unknown> = {}) => {
+      const mount = mountDeps(dependsOn, {
+        initialInstallRecipeId: 'deal-risk',
+        fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2, name: 'Deal risk', description: 'Scores a deal.', depends_on: dependsOn })] }),
+        ...over,
+      });
+      await mount.panel.whenLoaded();
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      return mount;
+    };
+
+    it.each([
+      ['needs no pack', []],
+      ['needs a pack that is there', ['recued-core.hubspot']],
+      ['needs a pack that is missing', ['recued-core.salesforce']],
+    ])('asks when the recipe %s, and only its Install installs', async (_, dependsOn) => {
+      const { dialog, installBySlug, installPack } = await follow(dependsOn);
+      expect(dialog!.isOpen()).toBe(true);
+      expect(installBySlug).not.toHaveBeenCalled();
+      expect(installPack).not.toHaveBeenCalled();
+
+      await dialog!.clickInstall();
+      expect(installBySlug.mock.calls.map(([slug]) => slug)).toEqual(['deal-risk']);
+    });
+
+    it('says what the recipe does when nothing else goes in', async () => {
+      const { host } = await follow([]);
+      const asks = allOf(host).find((el) => el.getAttribute('aria-label') === 'Install Deal risk');
+      expect(textOf(asks)).toContain('Scores a deal.');
+    });
+
+    it('installs nothing where the app has no such dialog, nor for a recipe it does not find', async () => {
+      const without = await follow([], { listPacks: undefined });
+      expect(without.dialog).toBeNull();
+      expect(without.installBySlug).not.toHaveBeenCalled();
+      const unknown = await follow([], { initialInstallRecipeId: 'nobody-has-this' });
+      expect(unknown.dialog!.isOpen()).toBe(false);
+      expect(unknown.installBySlug).not.toHaveBeenCalled();
+    });
+
+    it('while a click on the card still installs at once', async () => {
+      const { panel, dialog, installBySlug } = mountDeps([]);
+      await panel.whenLoaded();
+      await panel.clickInstall('deal-risk');
+      expect(dialog!.isOpen()).toBe(false);
+      expect(installBySlug).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('with the deps flow NOT wired (no listPacks/installPack) → one-click, dialog is null', async () => {

@@ -1,7 +1,10 @@
 import {
-  RECEIVABLE_AGING_BUCKETS, type Conn, type ServerRpcRegistry, type CustomerReceivablesAging,
+  RECEIVABLE_AGING_BUCKETS, customerDayText, exactAmountText, type Conn, type ServerRpcRegistry, type CustomerReceivablesAging,
   type CustomerReceivableInvoice, type ReceivableAgingFilter,
 } from '@recued/contracts';
+import { renderActionIcon, formatClientDateTime, counted } from '@recued/ui-shared';
+import { packAppViewAddress } from '../packs/pack-app-navigation.js';
+import { AGING_STYLES } from './customer-receivables-aging-styles.js';
 import { mountCustomerFinancialWorkspaceStyles } from './customer-financial-workspace-styles.js';
 import {
   focusCustomerWorkspace, restoreCustomerWorkspaceControl, trackCustomerWorkspaceFocus,
@@ -11,8 +14,9 @@ export type CustomerReceivablesAgingConn = Conn<Pick<ServerRpcRegistry, 'recepti
 type AgingQuery = { search: string; currency?: string; bucket: ReceivableAgingFilter };
 type AgingPage = { cursor?: string; previous: Array<string | undefined> };
 
+const PAGE_SIZE = 50;
 const labels: Record<ReceivableAgingFilter, string> = {
-  all: 'All receivables', current: 'Current', '1_30': '1–30 days', '31_60': '31–60 days',
+  all: 'Any age', current: 'Current', '1_30': '1–30 days', '31_60': '31–60 days',
   '61_90': '61–90 days', '91_plus': '91+ days', needs_review: 'Needs review',
 };
 
@@ -52,40 +56,60 @@ export const mountCustomerReceivablesAging = (opts: {
   };
   add('style', AGING_STYLES);
 
+  const iconButton = (label: string, icon: 'refresh' | 'close' | 'chevron-left' | 'chevron-right', host: HTMLElement) => {
+    const element = button('', host);
+    element.className = 'aging-icon';
+    element.setAttribute('aria-label', label);
+    element.title = label;
+    element.innerHTML = renderActionIcon(icon);
+    return element;
+  };
   const header = add('header', '');
   header.className = 'aging-toolbar';
   const identity = add('div', '', header);
-  add('h3', 'Receivables aging', identity);
+  const heading = add('h3', 'Receivables aging', identity);
   const caption = add('p', '', identity);
   caption.className = 'aging-meta';
   const headerActions = actions(header);
-  const refresh = button('Refresh aging', headerActions);
-  const close = button('Close receivables aging', headerActions);
+  const refresh = iconButton('Refresh aging', 'refresh', headerActions);
+  const close = iconButton('Close receivables aging', 'close', headerActions);
+  // In the open, with rows or without: to someone whose invoices were made another way, an empty report reads as
+  // "nobody owes me anything".
+  const covers = add('p', 'This page counts only invoices from customer jobs, made from a quote your customer accepted.');
+  covers.className = 'aging-covers';
+  const others = add('span', ' For all open invoices in Invoice Book, see ', covers);
+  others.hidden = true;
+  add('a', 'Who owes you', others).href = packAppViewAddress('invoice-book', 'list-open-invoices').hash;
+  others.append('.');
 
   const form = add('form', '');
   form.setAttribute('aria-label', 'Find receivables');
-  const searchLabel = add('label', 'Customer, quote or invoice', form);
-  const search = add('input', '', searchLabel);
+  const search = add('input', '', form);
   search.type = 'search';
+  search.placeholder = 'Customer, quote or invoice';
+  search.setAttribute('aria-label', search.placeholder);
   search.maxLength = 200;
-  const choice = (text: string, id: string) => {
-    const field = add('div', '', form);
-    field.className = 'financial-field';
-    const label = add('label', text, field);
-    const select = add('select', '', field);
-    select.id = id;
-    label.htmlFor = id;
-    return select;
-  };
-  const filter = choice('Age of receivables', 'recued-receivables-bucket');
+  const filter = add('select', '', form);
+  filter.setAttribute('aria-label', 'Age of receivables');
   for (const value of ['all', ...RECEIVABLE_AGING_BUCKETS, 'needs_review'] as const) {
     add('option', labels[value], filter).value = value;
   }
-  const currency = choice('Currency', 'recued-receivables-currency');
+  const currency = add('select', '', form);
+  currency.setAttribute('aria-label', 'Currency');
   const allCurrency = add('option', 'All currencies', currency);
   allCurrency.value = '';
-  const apply = button('Find receivables', form);
+  const apply = button('Find', form);
+  apply.setAttribute('aria-label', 'Find receivables');
   apply.type = 'submit';
+
+  const problem = add('div', '');
+  problem.className = 'aging-problem';
+  problem.hidden = true;
+  const errorText = add('p', '', problem);
+  errorText.setAttribute('role', 'alert');
+  errorText.id = 'receivables-error';
+  const retry = button('Retry', problem);
+  retry.setAttribute('aria-describedby', errorText.id);
 
   const warning = add('div', '');
   warning.dataset.agingWarning = '';
@@ -101,13 +125,27 @@ export const mountCustomerReceivablesAging = (opts: {
   summary.className = 'aging-summary';
   summary.hidden = true;
   add('h4', 'Currency totals', summary);
-  const scope = add('p', '', summary);
+  const toggleTotals = button('', summary);
+  toggleTotals.className = 'aging-toggle';
+  add('span', 'Currency totals', toggleTotals);
+  const hint = add('span', '', toggleTotals);
+  hint.className = 'aging-meta';
+  const summaryBody = add('div', '', summary);
+  summaryBody.id = 'receivables-totals';
+  summaryBody.className = 'aging-breakdown';
+  toggleTotals.setAttribute('aria-controls', summaryBody.id);
+  toggleTotals.setAttribute('aria-expanded', 'false');
+  toggleTotals.addEventListener('click', () => {
+    toggleTotals.setAttribute('aria-expanded', String(toggleTotals.getAttribute('aria-expanded') !== 'true'));
+  });
+  const scope = add('p', '', summaryBody);
   scope.className = 'aging-meta';
-  const totals = add('div', '', summary);
+  const totals = add('div', '', summaryBody);
   totals.dataset.agingTotals = '';
-  const notes = add('details', '', summary);
+  const notes = add('details', '', summaryBody);
   notes.className = 'aging-report-notes';
   add('summary', 'What the report includes', notes);
+  const capture = add('p', '', notes);
   const coverage = add('div', '', notes);
 
   const invoices = add('section', '', workspace);
@@ -122,9 +160,14 @@ export const mountCustomerReceivablesAging = (opts: {
   const status = add('p', '', listIdentity);
   status.setAttribute('role', 'status');
   status.className = 'aging-meta';
+  const applied = add('p', '', listIdentity);
+  applied.className = 'aging-meta aging-applied';
+  status.id = 'receivables-count';
+  applied.id = 'receivables-applied';
+  invoiceHeading.setAttribute('aria-describedby', `${status.id} ${applied.id}`);
   const paging = actions(listHeader);
-  const previous = button('Previous receivables', paging);
-  const more = button('More receivables', paging);
+  const previous = iconButton('Previous receivables', 'chevron-left', paging);
+  const more = iconButton('More receivables', 'chevron-right', paging);
   const columns = add('div', '', invoices);
   columns.className = 'aging-columns';
   columns.setAttribute('aria-hidden', 'true');
@@ -133,8 +176,6 @@ export const mountCustomerReceivablesAging = (opts: {
   const rows = add('div', '', invoices);
   rows.dataset.agingRows = '';
 
-  let focusOnLoad = false;
-  let ownsOpeningFocus = () => false;
   let disposed = false;
   let busy = false;
   let sourceOpen = false;
@@ -149,14 +190,19 @@ export const mountCustomerReceivablesAging = (opts: {
   const expandedBands = new Set<string>();
 
   const controls = () => {
-    search.disabled = filter.disabled = currency.disabled = apply.disabled = refresh.disabled = close.disabled = busy;
+    search.disabled = filter.disabled = currency.disabled = apply.disabled = refresh.disabled = close.disabled = retry.disabled = busy;
     review.disabled = busy || review.hidden;
+    paging.hidden = !page.previous.length && !next;
     previous.disabled = busy || stalePage || !page.previous.length;
     more.disabled = busy || stalePage || !next;
     opts.onStateChanged();
   };
 
   const renderTotals = (report: CustomerReceivablesAging) => {
+    const codes = report.balances.map(balance => balance.currency);
+    const currencies = codes.length > 2 ? `${codes.length} currencies` : codes.join(' · ') || 'No balances';
+    hint.textContent = report.balances.some(balance => balance.refund_invoice_count > 0)
+      ? 'Refunds owed' : currencies;
     const oldBands = totals.querySelectorAll<HTMLDetailsElement>('details[data-aging-bands]');
     for (const bands of oldBands) {
       const code = bands.dataset.agingBands!;
@@ -168,12 +214,17 @@ export const mountCustomerReceivablesAging = (opts: {
     for (const balance of report.balances) {
       const card = add('section', '', totals);
       card.dataset.agingCurrency = balance.currency;
-      add('h5', `${balance.currency} · verified receivables`, card);
-      const outstanding = add('p', '', card);
-      add('strong', `Outstanding: ${balance.outstanding} ${balance.currency}`, outstanding);
-      outstanding.append(` across ${balance.invoice_count} invoice${balance.invoice_count === 1 ? '' : 's'}.`);
-      add('p', `Overdue: ${balance.overdue} ${balance.currency}`, card);
-      add('p', `Refunds owed separately: ${balance.refund_due} ${balance.currency}.`, card);
+      const count = balance.invoice_count;
+      add('h5', `${balance.currency} · ${count} verified invoice${count === 1 ? '' : 's'}`, card);
+      const metric = (label: string, value: string) => {
+        const line = add('p', '', card);
+        add('span', `${label}: `, line);
+        add('span', exactAmountText(value, balance.currency), line);
+        return line;
+      };
+      metric('Outstanding', balance.outstanding).className = 'aging-outstanding';
+      metric('Overdue', balance.overdue);
+      metric('Refunds owed separately', balance.refund_due).className = 'aging-refunds';
       const bands = add('details', '', card);
       bands.dataset.agingBands = balance.currency;
       bands.open = expandedBands.has(balance.currency);
@@ -181,7 +232,7 @@ export const mountCustomerReceivablesAging = (opts: {
       const list = add('dl', '', bands);
       for (const bucket of balance.buckets) {
         add('dt', labels[bucket.bucket], list);
-        add('dd', `${bucket.amount} ${balance.currency}`, list);
+        add('dd', exactAmountText(bucket.amount, balance.currency), list);
       }
       if (focusedBands === balance.currency) toggle.focus({ preventScroll: true });
     }
@@ -199,6 +250,8 @@ export const mountCustomerReceivablesAging = (opts: {
       return;
     }
     const current = ++generation;
+    const pane = root.closest('[data-recued-webclient-content]') ?? doc.scrollingElement;
+    const returnTop = pane?.scrollTop ?? 0;
     sourceOpen = true;
     root.hidden = true;
     controls();
@@ -207,7 +260,9 @@ export const mountCustomerReceivablesAging = (opts: {
       sourceOpen = false;
       if (opts.canOpen()) {
         root.hidden = false;
-        opener.focus();
+        opener.focus({ preventScroll: true });
+        if (pane) pane.scrollTop = returnTop;
+        opener.scrollIntoView({ block: 'nearest' });
       }
       controls();
     };
@@ -232,29 +287,40 @@ export const mountCustomerReceivablesAging = (opts: {
         issue.className = 'aging-issue';
       } else {
         const balance = add('div', '', entry);
+        balance.className = 'aging-balance';
         const amount = add('p', '', balance);
         add('span', 'Outstanding ', amount).className = 'aging-balance-label';
-        add('strong', `${row.outstanding} ${row.currency}`, amount);
+        add('strong', exactAmountText(row.outstanding, row.currency), amount);
         if (row.refund_due !== '0.0000') {
-          add('p', `Refund owed separately: ${row.refund_due} ${row.currency}`, balance).className = 'aging-meta';
+          add('p', `Refund owed separately: ${exactAmountText(row.refund_due, row.currency)}`, balance).className = 'aging-meta';
         }
         const due = add('div', '', entry);
-        add('p', `Due ${row.due_on}`, due);
-        add('p', row.days_overdue === 0 ? 'Current' : `${row.days_overdue} days overdue`, due).className = 'aging-meta';
+        due.className = 'aging-due';
+        add('p', `Due ${customerDayText(row.due_on)}`, due);
+        add('p', row.days_overdue === 0 ? 'Current' : `${counted(row.days_overdue, 'day')} overdue`, due).className = 'aging-meta';
       }
       const rowActions = actions(entry);
       for (const [action, label] of [['invoice', 'View invoice history'], ['job', 'View job timeline']] as const) {
-        const open = button(label, rowActions);
+        const open = button(action === 'invoice' ? 'Invoice history' : 'Job timeline', rowActions);
+        open.setAttribute('aria-label', label);
         open.addEventListener('click', () => openRow(action, row, open));
       }
     }
-    if (!report.rows.length) add('p', 'No receivables match this aging view.', rows);
+    if (!report.rows.length) add('p', 'No open invoices from customer jobs match this view.', rows);
   };
 
+  const describeFilters = (filters: AgingQuery) => [
+    filters.search && `“${filters.search}”`, filters.currency, filters.bucket !== 'all' && labels[filters.bucket],
+  ].filter(Boolean).join(' · ');
+
   const render = (report: CustomerReceivablesAging) => {
-    caption.textContent = `As of ${report.as_of} in ${report.time_zone}. Captured ${new Date(report.captured_at).toLocaleString()}.`;
-    const scopeName = query.search ? `“${query.search}”` : 'all customers, quotes and invoices';
-    scope.textContent = `Totals for ${scopeName}. ${query.currency ? `Currency ${query.currency}.` : 'Currencies are shown separately.'}`;
+    caption.textContent = `As of ${customerDayText(report.as_of)} · ${report.time_zone}`;
+    capture.textContent = `Captured ${formatClientDateTime(report.captured_at)}.`;
+    others.hidden = !report.invoice_book_ready;
+    const scopeName = query.search ? `“${query.search}”` : 'All customer jobs';
+    scope.textContent = `All age bands and pages · ${scopeName}${query.currency ? ' · ' + query.currency : ''}`;
+    applied.textContent = describeFilters(query);
+    applied.hidden = !applied.textContent;
     warning.hidden = report.complete;
     warningCopy.textContent = report.review_count === 1 ? '1 matching invoice needs review and is excluded from totals.'
       : `${report.review_count} matching invoices need review and are excluded from totals.`;
@@ -269,17 +335,49 @@ export const mountCustomerReceivablesAging = (opts: {
     renderRows(report);
   };
 
-  const load = async (desired = page, trigger?: HTMLElement) => {
+  const reportCount = () => {
+    if (!selected) return '';
+    if (!page.previous.length && !next) {
+      return `${selected.matching_rows} ${selected.matching_rows === 1 ? 'match' : 'matches'}`;
+    }
+    const start = page.previous.length * PAGE_SIZE;
+    return `${start + 1}–${start + selected.rows.length} of ${selected.matching_rows}`;
+  };
+
+  const revealResult = (trigger: HTMLElement | undefined, priorFocus: Element | null) => {
+    if (!trigger) {
+      focusCustomerWorkspace(root);
+    } else if (stalePage) {
+      retry.focus({ preventScroll: true });
+      problem.scrollIntoView({ block: 'nearest' });
+    } else if (trigger === refresh) {
+      // A short result can leave the whole report low in the pane when a refresh adds rows.
+      refresh.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: 'start' });
+    } else {
+      if (trigger === more || trigger === previous) {
+        restoreCustomerWorkspaceControl(doc, trigger, [previous, more, invoiceHeading], priorFocus);
+      } else {
+        invoiceHeading.focus({ preventScroll: true });
+      }
+      // Reveal a match even below expanded totals. Keep the heading and paging controls in reach.
+      rows.firstElementChild?.scrollIntoView({ block: 'nearest' });
+      listHeader.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const load = async (trigger?: HTMLElement, desired: AgingPage = { previous: [] }) => {
     if (disposed || busy) return;
+    const ownsFocus = focusOwner.capture();
     const priorFocus = doc.activeElement;
-    const source = trigger ?? (root.contains(priorFocus) ? priorFocus as HTMLElement : null);
     const current = ++generation;
     busy = true;
     controls();
+    problem.hidden = true;
     status.textContent = 'Loading current receivables…';
     try {
       const report = await opts.conn('reception.jobs.receivables', {
-        ...query, limit: 50, ...(desired.cursor ? { cursor: desired.cursor } : {}),
+        ...query, limit: PAGE_SIZE, ...(desired.cursor ? { cursor: desired.cursor } : {}),
       });
       if (disposed || generation !== current) return;
       if (report.format !== 'recued.customer-receivables-aging' || report.version !== 1) {
@@ -287,33 +385,24 @@ export const mountCustomerReceivablesAging = (opts: {
       }
       selected = report;
       displayedQuery = query;
-      page = { cursor: desired.cursor, previous: [...desired.previous] };
+      page = desired;
       next = report.next_cursor;
       stalePage = false;
       render(report);
-      status.textContent = `${report.rows.length} invoice${report.rows.length === 1 ? '' : 's'} on this page. ${report.matching_rows} match this view.`;
-      if (query.bucket !== 'all') status.textContent += ` ${labels[query.bucket]}.`;
     } catch (error) {
       if (!disposed && generation === current) {
         stalePage = true;
-        status.textContent = (error instanceof Error ? error.message : 'Receivables could not be loaded.')
-          + (selected ? ' Previously loaded receivables remain visible. Refresh aging to retry.' : ' Refresh aging to retry.');
+        problem.hidden = false;
+        const retained = displayedQuery && (describeFilters(displayedQuery) || 'all receivables');
+        errorText.textContent = (error instanceof Error ? error.message : 'Receivables could not be loaded.')
+          + (retained ? ` Previously loaded receivables remain visible for ${retained}.` : '');
       }
     } finally {
       if (!disposed && generation === current) {
         busy = false;
         controls();
-        if (focusOnLoad) {
-          focusOnLoad = false;
-          if (ownsOpeningFocus()) focusCustomerWorkspace(root);
-        } else {
-          const fallback = source === review ? [invoiceHeading, refresh] : [previous, more, refresh];
-          restoreCustomerWorkspaceControl(doc, source, fallback, priorFocus);
-          if (source === review && doc.activeElement === invoiceHeading) {
-            const firstRow = rows.firstElementChild ?? invoiceHeading;
-            if (firstRow.getBoundingClientRect().bottom > (doc.defaultView?.innerHeight ?? Infinity)) focusCustomerWorkspace(invoices);
-          }
-        }
+        status.textContent = reportCount();
+        if (ownsFocus()) revealResult(trigger, priorFocus);
       }
     }
   };
@@ -322,21 +411,22 @@ export const mountCustomerReceivablesAging = (opts: {
     event.preventDefault();
     if (busy) return;
     query = { search: search.value.trim(), bucket: filter.value as ReceivableAgingFilter, ...(currency.value ? { currency: currency.value } : {}) };
-    void load({ previous: [] });
+    void load(apply);
   });
   review.addEventListener('click', () => {
     if (busy || review.hidden || !displayedQuery) return;
     query = { ...displayedQuery, bucket: 'needs_review' };
     filter.value = query.bucket;
-    void load({ previous: [] }, review);
+    void load(review);
   });
-  refresh.addEventListener('click', () => { if (!busy) void load({ previous: [] }, refresh); });
+  refresh.addEventListener('click', () => { if (!busy) void load(refresh); });
+  retry.addEventListener('click', () => { if (!busy) void load(retry); });
   more.addEventListener('click', () => {
-    if (!busy && !stalePage && next) void load({ cursor: next, previous: [...page.previous, page.cursor] }, more);
+    if (!busy && !stalePage && next) void load(more, { cursor: next, previous: [...page.previous, page.cursor] });
   });
   previous.addEventListener('click', () => {
     if (!busy && !stalePage && page.previous.length) {
-      void load({ cursor: page.previous.at(-1), previous: page.previous.slice(0, -1) }, previous);
+      void load(previous, { cursor: page.previous.at(-1), previous: page.previous.slice(0, -1) });
     }
   });
   close.addEventListener('click', () => {
@@ -368,8 +458,9 @@ export const mountCustomerReceivablesAging = (opts: {
       totals.replaceChildren();
       rows.replaceChildren();
       coverage.replaceChildren();
-      focusOnLoad = true;
-      ownsOpeningFocus = focusOwner.capture();
+      toggleTotals.setAttribute('aria-expanded', 'false');
+      applied.textContent = '';
+      applied.hidden = problem.hidden = true;
       root.hidden = false;
       await load();
     },
@@ -384,61 +475,3 @@ export const mountCustomerReceivablesAging = (opts: {
     },
   };
 };
-
-const AGING_STYLES = `
-[data-receivables-aging][data-customer-financial-workspace] { gap:12px; border:1px solid var(--border); overflow-wrap:anywhere; }
-[data-receivables-aging] .aging-toolbar {
-  display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:8px 12px;
-}
-[data-receivables-aging] .aging-toolbar > div { min-width:0; }
-[data-receivables-aging] .aging-toolbar h3 { font-size:18px; }
-[data-receivables-aging] .aging-meta { color:var(--muted); font-size:12px; }
-[data-aging-warning] {
-  display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; justify-content:space-between;
-  padding:6px 10px; border:1px solid var(--border); border-radius:var(--wc-radius,9px);
-  background:color-mix(in srgb,var(--accent) 7%,var(--surface));
-}
-[data-receivables-aging] .aging-workspace, [data-receivables-aging] .aging-summary, [data-receivables-aging] .aging-invoices {
-  display:grid; min-width:0; gap:8px; align-content:start;
-}
-[data-receivables-aging] .aging-workspace { gap:16px; }
-[data-receivables-aging] [data-aging-totals] { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:8px; }
-[data-receivables-aging] [data-aging-currency] {
-  display:grid; min-width:0; gap:3px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px);
-}
-[data-receivables-aging] :is([data-aging-bands],.aging-report-notes) > summary { cursor:pointer; }
-[data-receivables-aging] [data-aging-bands] > summary { margin-block-start:3px; }
-[data-receivables-aging] [data-aging-bands] dl { display:grid; grid-template-columns:minmax(0,1fr) auto; margin:6px 0 0; }
-[data-receivables-aging] [data-aging-bands] dd { margin:0; overflow-wrap:anywhere; text-align:end; }
-[data-receivables-aging] .aging-report-notes > div { display:grid; gap:5px; padding-block-start:6px; }
-[data-receivables-aging] [data-aging-rows] { display:grid; gap:8px; }
-[data-receivables-aging] .aging-columns { display:none; }
-[data-receivables-aging][data-customer-financial-workspace] [data-aging-invoice] { gap:6px; padding:10px 12px; }
-[data-receivables-aging] [data-aging-invoice] > div { min-width:0; }
-[data-receivables-aging] [data-aging-invoice] strong { font-variant-numeric:tabular-nums; }
-[data-receivables-aging] .aging-issue { color:var(--muted); }
-
-@media (min-width:1280px) and (hover:hover) and (pointer:fine) {
-  [data-receivables-aging] .aging-workspace {
-    grid-template: "invoices summary" / minmax(0,1fr) minmax(14rem,26%);
-    align-items:start;
-  }
-  [data-receivables-aging] .aging-summary { grid-area:summary; }
-  [data-receivables-aging] .aging-invoices { grid-area:invoices; }
-  [data-receivables-aging] [data-aging-totals] { grid-template-columns:minmax(0,1fr); }
-  [data-receivables-aging] .aging-columns,
-  [data-receivables-aging][data-customer-financial-workspace] [data-aging-invoice] {
-    display:grid; grid-template-columns:minmax(0,1.4fr) minmax(5.25rem,.72fr) minmax(5.5rem,.65fr) 9rem;
-    align-items:center; gap:10px;
-  }
-  [data-receivables-aging] .aging-columns {
-    padding-inline:12px; color:var(--muted); font-size:12px; font-weight:600;
-  }
-  [data-receivables-aging] [data-aging-invoice] > [data-aging-actions] { grid-column:4; gap:4px; }
-  [data-receivables-aging][data-customer-financial-workspace] [data-aging-invoice] button { min-height:34px; padding:6px 9px; }
-  [data-receivables-aging] .aging-balance-label {
-    position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%);
-  }
-  [data-receivables-aging] .aging-issue { grid-column:2 / 4; }
-}
-`;

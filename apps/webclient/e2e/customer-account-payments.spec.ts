@@ -1,5 +1,5 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import {openAccountActions} from './customer-work-driver.js';
+import { accountBack, accountTab, openCustomerAccount } from './customer-work-driver.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
@@ -8,7 +8,7 @@ const BASE = `${process.env.E2E_CUSTOMER_ACCOUNT_PAYMENTS_HARNESS_URL ?? HARNESS
 const root = (page: Page) => page.locator('[data-customer-account-payments]');
 const form = (page: Page) => root(page).getByRole('form',{ name: 'Record customer account payment',exact: true });
 const receipt = (page: Page) => root(page).locator('[data-customer-account-payment-statement]');
-const open = async (page: Page) => { await expect(page.getByRole('heading',{name:'Morgan <studio>',exact:true})).toBeVisible();await openAccountActions(page); await page.getByRole('button',{ name: 'Open account payments for Morgan <studio>',exact: true }).click();await expect(form(page).getByRole('button',{ name: 'Preview account payment',exact: true })).toBeEnabled(); };
+const open = async (page: Page) => { await expect(page.getByRole('heading',{name:'Morgan <studio>',exact:true})).toBeVisible();await openCustomerAccount(page); await accountTab(page, 'Payments').click();await expect(form(page).getByRole('button',{ name: 'Preview account payment',exact: true })).toBeEnabled(); };
 const fill = async (page: Page) => {
   await open(page);await form(page).getByLabel('Payment currency',{ exact: true }).selectOption('GBP');
   await form(page).getByLabel('Amount received',{ exact: true }).fill('50.0003');await form(page).getByLabel('Received on',{ exact: true }).fill('2026-10-15');
@@ -17,11 +17,11 @@ const fill = async (page: Page) => {
 };
 const preview = async (page: Page) => { await fill(page);await form(page).getByRole('button',{ name: 'Preview account payment',exact: true }).click();await expect(root(page).getByRole('button',{ name: 'Review account payment',exact: true })).toBeVisible(); };
 const recorded = async (page: Page) => { await page.evaluate(() => window.__accountPayments.mode('success'));await preview(page);await root(page).getByRole('button',{ name: 'Review account payment',exact: true }).click();await expect(root(page)).toContainText('Account payment recorded.'); };
-const showReceipt = async (page: Page) => { await recorded(page);await root(page).getByRole('button',{ name: /^View account payment receipt / }).click();await expect(receipt(page)).toContainText('Originally recorded payment: 50.0003 GBP'); };
+const showReceipt = async (page: Page) => { await recorded(page);await root(page).getByRole('button',{ name: /^View account payment receipt / }).click();await expect(receipt(page)).toContainText('Originally recorded payment: £50.0003'); };
 test.beforeEach(async ({ page }) => {
   const headers = await readFile(resolve(import.meta.dirname,'../public/_headers'),'utf8');const policy = headers.match(/^\s*Content-Security-Policy:\s*(.+)$/m)?.[1];if (!policy) throw new Error('Missing shipped CSP');
   await page.route('**/customer-account-payments-harness.html',async route => { const response = await route.fetch();await route.fulfill({ response,headers: { ...response.headers(),'content-security-policy': policy } }); });
-  await page.goto(BASE);await expect(page.getByRole('heading',{ name: 'Morgan <studio>',exact: true })).toBeVisible();await openAccountActions(page);
+  await page.goto(BASE);await expect(page.getByRole('heading',{ name: 'Morgan <studio>',exact: true })).toBeVisible();
 });
 test('loads payment balances only on demand and restricts invoice choices to one currency',async ({ page }) => {
   expect(await page.evaluate(() => window.__accountPayments.calls.some(c => c.method === 'reception.accounts.payment.history'))).toBe(false);await open(page);
@@ -43,7 +43,7 @@ test('retains amounts across currency changes and invalidates an edited preview'
   await form(page).getByLabel('Payment currency',{ exact: true }).selectOption('EUR');await form(page).getByLabel('Payment currency',{ exact: true }).selectOption('GBP');await expect(form(page).getByLabel(/^INV-1 ·/)).toHaveValue('30.0001');
 });
 test('protects dirty edits from account refresh and close, then discards explicitly',async ({ page }) => {
-  await fill(page);await page.getByRole('button',{ name: 'Close customer accounts',exact: true }).click();await expect(root(page)).toBeVisible();await expect(form(page).getByLabel('Payment reference',{ exact: true })).toHaveValue('BANK-ONE');
+  await fill(page);await accountBack(page).click();await expect(root(page)).toBeVisible();await expect(form(page).getByLabel('Payment reference',{ exact: true })).toHaveValue('BANK-ONE');
   await root(page).getByRole('button',{ name: 'Refresh account payments',exact: true }).click();await expect(root(page)).toContainText('Finish or discard');
   await form(page).getByRole('button',{ name: 'Discard account payment',exact: true }).click();expect(await page.evaluate(() => window.__accountPayments.dirty())).toBe(false);await expect(form(page).getByLabel('Amount received',{ exact: true })).toBeFocused();
 });
@@ -63,12 +63,13 @@ test('requires the installed approval recipe',async ({ page }) => {
 });
 test('queues a single owner decision and does not claim a receipt before approval',async ({ page }) => {
   await preview(page);await root(page).getByRole('button',{ name: 'Review account payment',exact: true }).click();await expect(root(page)).toContainText('waiting for your approval');
-  await expect(root(page).getByRole('button',{ name: 'Review account payment',exact: true })).toBeDisabled();await expect(root(page).getByRole('link',{ name: 'Review in Runs',exact: true })).toBeVisible();
+  await expect(root(page).getByRole('button',{ name: 'Review account payment',exact: true })).toBeDisabled();await expect(root(page).getByRole('link',{ name: 'Review in Logs',exact: true })).toBeVisible();
   await expect(root(page).getByRole('button',{ name: /^View account payment receipt / })).toHaveCount(0);expect(await page.evaluate(() => window.__accountPayments.dirty())).toBe(false);
 });
 test('confirms the applied payment and shows a complete escaped offline receipt',async ({ page }) => {
   await showReceipt(page);const download = page.waitForEvent('download');await receipt(page).getByRole('button',{ name: 'Download account payment receipt',exact: true }).click();
-  const saved = await download;const path = await saved.path();if (!path) throw new Error('Receipt download missing');const html = await readFile(path,'utf8');
+  const saved = await download;expect(saved.suggestedFilename()).toMatch(/^account-payment-receipt-Morgan studio-\d{4}-\d{2}-\d{2}\.html$/);
+  const path = await saved.path();if (!path) throw new Error('Receipt download missing');const html = await readFile(path,'utf8');
   expect(html).toContain('Morgan &lt;studio&gt;');expect(html).toContain('INV-1');expect(html).toContain('INV-2');expect(html).not.toContain('<script');
 });
 test('keeps receipts available when Mail fails',async ({ page }) => {
@@ -116,13 +117,13 @@ test('starts another entry with fresh balances and clears the old receipt',async
 
 test('keeps gross payment allocations and refund balances separate in the combined receipt',async ({ page }) => {
   await recorded(page);await page.evaluate(() => window.__accountPayments.refund());await root(page).getByRole('button',{ name: /^View account payment receipt / }).click();
-  await expect(receipt(page)).toContainText('Current recorded allocations: 50.0003 GBP');await expect(receipt(page)).toContainText('Recorded refunds: 7.0001 GBP');await expect(receipt(page)).toContainText('Refund still owed: 3.0000 GBP');
+  await expect(receipt(page)).toContainText('Current recorded allocations: £50.0003');await expect(receipt(page)).toContainText('Recorded refunds: £7.0001');await expect(receipt(page)).toContainText('Refund still owed: £3.00');
 });
 
 
 test('clears the previous account form when a different account has unavailable billing',async ({ page }) => {
   await open(page);await expect(form(page).getByLabel(/^INV-3 ·/)).toBeVisible();await page.evaluate(() => window.__accountPayments.otherAccount());
-  await page.getByRole('button',{ name: 'Refresh customer accounts',exact: true }).click();await expect(page.getByRole('heading',{name:'Casey',exact:true})).toBeVisible();await openAccountActions(page);await page.getByRole('button',{ name: 'Open account payments for Casey',exact: true }).click();
+  await accountBack(page).click();await page.getByRole('button',{ name: 'Refresh customer accounts',exact: true }).click();await expect(page.getByRole('heading',{name:'Casey',exact:true})).toBeVisible();await openCustomerAccount(page, 1);await accountTab(page, 'Payments').click();
   await expect(root(page)).toContainText('selected account billing records are unavailable');
   await expect(root(page).getByRole('heading',{ name: /Customer account payments/ })).toContainText('000000000101');
   await expect(form(page).locator('[data-account-payment-invoice]')).toHaveCount(0);await expect(form(page).getByLabel('Payment currency',{ exact: true }).locator('option')).toHaveCount(0);

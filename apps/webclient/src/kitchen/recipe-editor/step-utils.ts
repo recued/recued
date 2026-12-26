@@ -19,6 +19,7 @@
  *  artifacts here too. */
 
 import type {
+  RecipeMeasure,
   RecipeStep,
   PrefetchStep,
   RecipeDefinition,
@@ -373,7 +374,8 @@ export const renameStepIdInRecipe = (
     steps,
     output: recipe.output.exchange
       ? deepRewriteStrings(recipe.output, rewrite) as RecipeDefinition['output']
-      : { ...Object.fromEntries(Object.entries(recipe.output).filter(([key]) => key !== 'sidebar')), render },
+      : { ...Object.fromEntries(Object.entries(recipe.output).filter(([key]) => key !== 'sidebar')), render,
+          ...(recipe.output.measures ? { measures: deepRewriteStrings(recipe.output.measures, rewrite) as RecipeMeasure[] } : {}) },
   };
 };
 

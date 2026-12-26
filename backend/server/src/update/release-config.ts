@@ -15,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { arch, platform as osPlatform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { assertReleaseKeyValid, type ChannelName, type Platform } from '@recued/release';
+import { SERVER_IS_BUILT } from '../server-version.js';
 import { resolveForApply, type ReleaseCheckDeps } from './release-check.js';
 import {
   deriveCommittedRelease,
@@ -189,6 +190,8 @@ export interface BuildReleaseCheckDepsOptions {
   trustedPubkey?: string;
   /** Override the URL fetcher (tests). Defaults to the global `fetch`. */
   fetchText?: (url: string) => Promise<string>;
+  /** Defaults to `SERVER_IS_BUILT`. */
+  built?: boolean;
 }
 
 /** The update-check User-Agent — the ONLY thing this fetch says about itself.
@@ -630,7 +633,14 @@ export const buildReleaseCheckDeps = (opts: BuildReleaseCheckDepsOptions): Relea
     // An explicit `RECUED_RELEASE_MANIFEST_URL` wins VERBATIM — a self-hoster or
     // staging feed pinned a full url and we do not append a channel segment to
     // it. Only the derived default is per-channel.
-    manifestUrl: env.RECUED_RELEASE_MANIFEST_URL ?? manifestUrlFor(RELEASE_BASE_URL, channel),
+    //
+    // ⛔ AN UNBUILT SERVER HAS NO FEED UNLESS IT IS TOLD ONE. It is a test or somebody working on Recued,
+    // never an owner's (`SERVER_IS_BUILT`), and the feed's request count is the only count of servers there
+    // is (internal design notes § 2a), so one that asks at its first idle moment is counted as an owner's.
+    // Set to nothing, the variable says the same for a built server: the tests and drives that start one do
+    // that.
+    manifestUrl: env.RECUED_RELEASE_MANIFEST_URL
+      ?? (opts.built ?? SERVER_IS_BUILT ? manifestUrlFor(RELEASE_BASE_URL, channel) : ''),
     fetchText:
       opts.fetchText
       ?? makeFetchText(

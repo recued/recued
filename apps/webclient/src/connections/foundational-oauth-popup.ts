@@ -31,8 +31,8 @@
  */
 
 import {
-  OAUTH_OPENER_RELAY_STATE_PREFIX,
   OPENER_RELAY_MESSAGE_KIND,
+  openerRelayState,
   type OpenerRelayMessage,
 } from '@recued/contracts';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -85,7 +85,8 @@ export interface RunOAuthPopupParams {
 }
 
 export type RunOAuthPopupResult =
-  | { ok: true; code: string; state: string }
+  /** `realm_id`: the company the owner chose, where the provider names it beside the code (QuickBooks). */
+  | { ok: true; code: string; state: string; realm_id?: string }
   | {
       ok: false;
       reason:
@@ -113,8 +114,9 @@ export const runOAuthPopup = async (
   if (!popup) return { ok: false, reason: 'popup_blocked' };
 
   // The state carries the foundational family prefix so the callback page's
-  // relay branch is fail-closed; the FULL value is the CSRF nonce.
-  const state = OAUTH_OPENER_RELAY_STATE_PREFIX + env.randomState();
+  // relay branch is fail-closed, and this page's own address when it is at
+  // localhost and the callback page is not; the FULL value is the CSRF nonce.
+  const state = openerRelayState(env.randomState(), env.origin, params.expectedSenderOrigin);
 
   return await new Promise<RunOAuthPopupResult>((resolve) => {
     let settled = false;
@@ -154,7 +156,7 @@ export const runOAuthPopup = async (
       if (data.error) {
         settle({ ok: false, reason: 'denied', detail: data.error });
       } else if (typeof data.code === 'string' && data.code.length > 0) {
-        settle({ ok: true, code: data.code, state });
+        settle({ ok: true, code: data.code, state, ...(typeof data.realm_id === 'string' && data.realm_id !== '' ? { realm_id: data.realm_id } : {}) });
       }
       // Malformed (neither code nor error) — ignore, wait for timeout.
     });

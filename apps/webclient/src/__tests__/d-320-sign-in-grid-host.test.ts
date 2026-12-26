@@ -124,16 +124,18 @@ const gridCallers = (calls: string[]): SignInGridCallers => ({
   addMany: async () => ({ signins: [] }),
 });
 
-const mountPanel = (signInGridCallers?: SignInGridCallers) => {
+const mountPanel = (signInGridCallers?: SignInGridCallers, names = ['hubspot-key', 'hubspot-app']) => {
   const fake = makeFakeHost();
+  const rows = names.map(conn);
   mountConnectionsEnrollPanel({
     host: fake.host,
     document: { createElement: (tag: string) => node(tag) } as unknown as Document,
-    runList: vi.fn<ConnectionsEnrollListCaller>(async () => ({ connections: [conn('hubspot-key'), conn('hubspot-app')] })),
-    runEnroll: vi.fn<ConnectionsEnrollCaller>(async (args) => ({
-      connection: { ...conn(args.name), display_name: args.display_name } as ConnectionView,
-      probe: { status: 'ok' } as never,
-    })),
+    runList: vi.fn<ConnectionsEnrollListCaller>(async () => ({ connections: rows })),
+    runEnroll: vi.fn<ConnectionsEnrollCaller>(async (args) => {
+      const connection = { ...conn(args.name), display_name: args.display_name } as ConnectionView;
+      rows.push(connection);
+      return { connection, probe: { status: 'ok' } as never };
+    }),
     runUpdate: vi.fn<ConnectionsUpdateCaller>(),
     runDelete: vi.fn<ConnectionsDeleteCaller>(async () => ({ deleted: true })),
     runProbe: vi.fn<ConnectionsProbeCaller>(async () => ({ status: 'ok' }) as never),
@@ -173,7 +175,7 @@ describe('D-320 slice 2h — the Connections page mounts the grids', () => {
   it('a newly set-up API connection asks which packs may use it (slice 2i)', async () => {
     const calls: string[] = [];
     const callers = gridCallers(calls);
-    const h = mountPanel(callers);
+    const h = mountPanel(callers, ['hubspot-key']);
     await tick();
     h.click({ action: 'connections-open-add' });
     h.click({ action: 'connections-pick-kind', kind: 'api' });

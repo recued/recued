@@ -24,6 +24,7 @@ import type {
   OperationRiskTier,
   OperationSpec,
   ProviderSurfaces,
+  StepMeta,
 } from '@recued/contracts';
 
 import { runCatalogOperation } from '../catalog-gateway.js';
@@ -276,6 +277,19 @@ describe('D-225 Slice 1 — mcp api transport', () => {
     });
 
     await expect(run(ctx, manifest)).rejects.toThrow(/returned an error\.$/);
+  });
+
+  // D-428 § 5.3 — the record of the call is written below the gateway, where MCP is not known.
+  it('hands down its reader, so that a call whose tool failed is not kept as made', async () => {
+    let meta: StepMeta | undefined;
+    const ingredientExecutor: IngredientExecutor = async (_slug, _input, _output, _options, stepMeta) => {
+      meta = stepMeta;
+      return { status: 'ok', result: null };
+    };
+    await runCatalogOperation({ ...makeHarness().ctx, ingredientExecutor }, manifestFor(operation('read')), 'pub/cat',
+      { operation: 'x', connection: 'raw-connection' }, 'primary-connection', undefined, undefined, { step_id: 's' });
+    expect(meta!.surface_refused!({ status: 'tool_error', result: null })).toBe(true);
+    expect(meta!.surface_refused!({ status: 'ok', result: { status: 'tool_error' } })).toBe(false);
   });
 
   it('passes a successful envelope through unchanged', async () => {

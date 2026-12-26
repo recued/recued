@@ -239,7 +239,7 @@ const resolveDoorOpRisk = (
  *  ACCESS to them) but keep asking per dispatch, so the consent screen must be
  *  able to say so — and, when the list is empty, to say NOTHING rather than
  *  warn about a delete this form does not have. */
-const opsThatAskAnyway = (
+export const opsThatAskAnyway = (
   capability: RecipeCapability,
   resolveOpRisk: ((opId: string) => string | undefined) | undefined,
 ): string[] =>
@@ -423,6 +423,8 @@ export const bindReceptionDoor = (
     readonly mintedBy: string;
     /** The owner has seen the widening diff and accepted it. */
     readonly confirmed?: boolean;
+    /** Check an owner's observation against the very plan we will commit. */
+    readonly assertReview?: (plan: ReceptionDoorPlan) => void;
     /** D-207 follow-on — the owner opts this door's CONFIRMED closure into
      *  standing approval, so the ops they just reviewed stop asking per
      *  dispatch. Absent ⇒ off, which is every door bound before this existed.
@@ -434,6 +436,7 @@ export const bindReceptionDoor = (
   deps: ReceptionDoorBindDeps,
 ): ReceptionDoorBindResult => {
   const plan = planReceptionDoor(input, deps);
+  input.assertReview?.(plan);
   if (plan.kind === 'refused') return { kind: 'refused', refusal: plan.refusal };
   const { capability, executionPolicy, existingContractId, diff } = plan;
 

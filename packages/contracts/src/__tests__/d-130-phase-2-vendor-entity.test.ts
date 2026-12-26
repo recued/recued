@@ -43,6 +43,7 @@ describe('D-130 P2 — salesforce.opportunity entity registration', () => {
       'key_dates.close_date',
       'key_dates.created_at',
       'forecast_amount',
+      'currency',
       'close_state',
       'probability',
       // D-192 F1 — SF parity row for the canonical next_step key (rep-authored
@@ -56,6 +57,7 @@ describe('D-130 P2 — salesforce.opportunity entity registration', () => {
     expect(byKey.get('name')).toBe('string');
     expect(byKey.get('stage')).toBe('string');
     expect(byKey.get('amount')).toBe('number');
+    expect(byKey.get('currency')).toBe('string');
     expect(byKey.get('owner')).toBe('string');
     expect(byKey.get('key_dates.close_date')).toBe('date_ms');
     expect(byKey.get('key_dates.created_at')).toBe('date_ms');

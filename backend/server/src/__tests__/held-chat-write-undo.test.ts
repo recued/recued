@@ -42,6 +42,18 @@ describe('a chat\'s own write, held and approved', () => {
     expect(c.f.calendar.table.get('meeting')!.event.summary).toBe('Original meeting');
   });
 
+  it('puts back the place an event had', async () => {
+    const c = await heldChatFixture();
+    const place = () => c.f.calendar.table.get('meeting')!.event.location;
+    const before = place();
+    const { plan } = await c.ask('calendar.update', { calendar_id: 'local', source_id: 'meeting', location: 'Lab D' });
+    await c.answer('approve');
+    expect(place()).toBe('Lab D');
+    const { execution } = await c.card(plan.plan_id);
+    expect(await c.undo(execution!.status === 'completed' ? execution!.local_receipt!.receipt_id : '')).toMatchObject({ status: 'completed' });
+    expect(place()).toBe(before);
+  });
+
   it('⛔ refused when its event changed after it was proposed: nothing changes, and its card says it was not done', async () => {
     const c = await heldChatFixture();
     const { plan } = await c.ask('calendar.update', RENAME);

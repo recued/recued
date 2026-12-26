@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import type { Conn, LocalAutomationReview, ServerRpcRegistry } from '@recued/contracts';
 /** Kept mounted across the automation route's background refreshes. */
 export const mountScheduledLocalWritesPanel = (options: { host: HTMLElement; scheduleId: string; call: Conn<ServerRpcRegistry> }) => {
@@ -19,11 +20,11 @@ export const mountScheduledLocalWritesPanel = (options: { host: HTMLElement; sch
     }
     const authorization = view.authorization;
     if (authorization) content.append(node('p', authorization.current
-      ? `Allowed until ${new Date(authorization.expires_at).toLocaleString()}. ${authorization.uses_remaining} writes remain.`
+      ? `Allowed until ${formatClientDateTime(authorization.expires_at)}. ${authorization.uses_remaining} writes remain.`
       : 'The previous authorization no longer covers this schedule. Its writes need review.'));
     if (!view.supported) content.append(node('p', view.reason ?? 'This recipe has no supported local write scope.'));
     else {
-      content.append(node('p', `${view.recipe_name} may update these ${view.records?.length ?? 0} existing source links using ${view.connection}.`));
+      content.append(node('p', `${view.recipe_name} may update ${counted(view.records?.length ?? 0, 'existing source link')} using ${view.connection}.`));
       content.append(node('p', `Asset fields: ${(view.asset_fields ?? []).map(field => field === 'dates.expires_on' ? 'Expiry date' : field).join(', ') || 'None'}. Manual dates keep their priority.`));
       content.append(node('p', `Source-link bookkeeping: ${(view.record_fields ?? []).map(field => field.replaceAll('_', ' ')).join(', ')}.`));
       content.append(node('p', 'Existing asset rules continue to manage reminders when a date changes.'));

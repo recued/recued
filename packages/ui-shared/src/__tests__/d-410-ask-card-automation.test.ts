@@ -16,6 +16,7 @@ import {
   AI_AUTOMATION_LEAD_TAKE_OVER_WORDS,
   AI_AUTOMATION_NOTICE_TAKE_OVER_WORDS,
   ASK_CARD_AGE_ATTR,
+  ASK_CARD_GOAL_ATTR,
   ASK_CARD_GOES_ATTR,
   ASK_CARD_HELD_CALL_ATTR,
   ASK_CARD_HELD_CALLS_ATTR,
@@ -95,12 +96,17 @@ const errorLine = (card: FakeEl): FakeEl => byAttr(card, ASK_CARD_ERROR_ATTR)[0]
 const tick = async (n = 4): Promise<void> => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
 
 const REPLY = 'Hello Ana,\n\nWe open 9 to 1 on Saturdays.\n\nSee you then!';
-const WHY = [
-  { label: 'Case', value: 'Routine' },
-  { label: 'Action', value: 'Reply, rank 4 of 5' },
-  { label: 'Its grid', value: 'Ask until learned, from Balanced' },
+/** 2026-12-24 — how its grid came to it, marked as such by the server: under "The technical bits", and in no text. */
+const WORKINGS = [
+  { label: 'Case', value: 'Routine', detail: true as const },
+  { label: 'Action', value: 'Reply, rank 4 of 5', detail: true as const },
+  { label: 'Its grid', value: 'Ask until learned, from Balanced', detail: true as const },
+];
+const REASONS = [
+  { label: 'Why', value: 'its settings ask you until you have approved this a few times' },
   { label: 'If you deny', value: 'the case becomes yours, and its AI only drafts in it until you hand it back' },
 ];
+const WHY = [...WORKINGS, ...REASONS];
 const replyText = (extra: string[] = []): string => [
   'Your AI automation wants to reply to an email.',
   'Write actions change data outside Recued, so Recued held it for you.',
@@ -110,7 +116,7 @@ const replyText = (extra: string[] = []): string => [
   '- To: ana@shop.example',
   '- Thread: “Quick question”',
   '',
-  ...WHY.map((row) => `- ${row.label}: ${row.value}`),
+  ...REASONS.map((row) => `- ${row.label}: ${row.value}`),
   ...extra,
   '',
   'To change it first, open the chat “Quick question” in Recued.',
@@ -159,10 +165,10 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask on the card', () =>
     const why = byAttr(card, ASK_CARD_WHY_ATTR)[0]!;
     expect(why.getAttribute(ASK_CARD_WHY_ATTR)).toBe('ask-1');
     expect(why.children[0]!.textContent).toBe('Why it asks');
-    expect(rowsOf(why.children[1]!)).toEqual(WHY.map((row) => [row.label, row.value]));
+    expect(rowsOf(why.children[1]!)).toEqual(REASONS.map((row) => [row.label, row.value]));
     const technical = byAttr(card, ASK_CARD_DETAILS_ATTR)[0]!;
-    expect(technical.children[0]!.textContent).toBe('The technical bits (1)');
-    expect(rowsOf(technical.children[1]!)).toEqual([['Tool', 'case.reply']]);
+    expect(technical.children[0]!.textContent).toBe('The technical bits (4)');
+    expect(rowsOf(technical.children[1]!)).toEqual([...WORKINGS.map((row) => [row.label, row.value]), ['Tool', 'case.reply']]);
     // Nothing of the text is said twice, and the question is the buttons'.
     const text = shownText(card);
     for (const gone of ['Technical: tool', '- Reply:', '- Case:', 'Approve?', 'To change it first']) {
@@ -173,6 +179,16 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask on the card', () =>
     // One click approves, as any held chat write's ask did: its text names no tier the card arms a confirm on.
     option(card, 'approve').click();
     expect(onAnswer).toHaveBeenCalledWith('approve');
+  });
+
+  it('2026-12-24 — an ask with workings and no reason of its own has no empty "Why it asks"; an older one, unmarked, is as it was', () => {
+    const only = render(replyAsk({ ai_automation: { case_id: 'case_1', chat_session_id: 'chat_1', why: WORKINGS } }));
+    expect(byAttr(only, ASK_CARD_WHY_ATTR)).toEqual([]);
+    expect(byAttr(only, ASK_CARD_DETAILS_ATTR)[0]!.children[0]!.textContent).toBe('The technical bits (4)');
+    const older = render(replyAsk({ ai_automation: { case_id: 'case_1', chat_session_id: 'chat_1',
+      why: WHY.map(({ label, value }) => ({ label, value })) } }));
+    expect(rowsOf(byAttr(older, ASK_CARD_WHY_ATTR)[0]!.children[1]!)).toEqual(WHY.map((row) => [row.label, row.value]));
+    expect(byAttr(older, ASK_CARD_DETAILS_ATTR)[0]!.children[0]!.textContent).toBe('The technical bits (1)');
   });
 
   it('keeps "open the chat" where the host links no Chat, and any paragraph it does not know', () => {
@@ -330,7 +346,7 @@ describe('D-410 slice 4b — its case and its email, from the card (§15.5, §17
     '',
     '  title: Call Ana back about Saturday',
     '',
-    ...WHY.map((row) => `- ${row.label}: ${row.value}`),
+    ...REASONS.map((row) => `- ${row.label}: ${row.value}`),
     '',
     CASE_LINE,
     '',
@@ -748,5 +764,38 @@ describe('D-410 part 5d, step 4a — an order\'s ask to send its document, on th
   it('links only to the app\'s own pages; making it names no file', () => {
     expect(byAttr(render(sendAsk(), {}, { recordHref: 'https://elsewhere.example/file' }), ASK_CARD_RECORD_LINK_ATTR)).toEqual([]);
     expect(byAttr(render(sendAsk({ record: undefined }), {}, { recordHref: FILE }), ASK_CARD_RECORD_LINK_ATTR)).toEqual([]);
+  });
+});
+
+describe('D-419 §5.11 — which goal an ask serves, on its card', () => {
+  const goals = [{ goal_id: 'goal_00001', words: 'Everything clients owe us,\n paid by 31 January' }, { goal_id: 'goal_00002', words: 'Ten new clients' }];
+  const lines = (card: FakeEl) => byAttr(card, ASK_CARD_GOAL_ATTR).map((el) => [el.tagName, el.getAttribute('href'), el.textContent]);
+  const goalHref = (goal_id: string): string => `#automation/goals/${goal_id}`;
+  const recipeAsk: AskCardModel = { ask_id: 'ask-run', title: 'Approve: Send mail', options: [{ id: 'yes', label: 'Approve' }],
+    text: 'Send an email to ana@shop.example?', goals };
+
+  it('names each goal under the title, linked to its page, on an automation\'s call and on any other ask', () => {
+    for (const ask of [replyAsk({ goals }), recipeAsk]) {
+      const card = render(ask, {}, { goalHref });
+      expect(lines(card)).toEqual([
+        ['A', '#automation/goals/goal_00001', 'For your goal “Everything clients owe us, paid by 31 January”'],
+        ['A', '#automation/goals/goal_00002', 'For your goal “Ten new clients”'],
+      ]);
+      // Before what it would do, which is read with that in mind.
+      const drawn = all(card);
+      expect(drawn.indexOf(byAttr(card, ASK_CARD_GOAL_ATTR)[0]!)).toBeLessThan(drawn.indexOf(byClass(card, 'rx-ask-card-text')[0]!));
+    }
+  });
+
+  it('a host with no such page names it, and a link out of Automation is dropped', () => {
+    for (const options of [{}, { goalHref: () => 'https://elsewhere.example/goal' }, { goalHref: () => '#chat/session/1' }]) {
+      expect(lines(render({ ...recipeAsk, goals: [goals[1]!] }, {}, options))).toEqual([['P', null, 'For your goal “Ten new clients”']]);
+    }
+  });
+
+  it('control: an ask that serves none has no line', () => {
+    const { goals: _goals, ...plain } = recipeAsk;
+    expect(lines(render(plain, {}, { goalHref }))).toEqual([]);
+    expect(lines(render({ ...plain, goals: [] }, {}, { goalHref }))).toEqual([]);
   });
 });

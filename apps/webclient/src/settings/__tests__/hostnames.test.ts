@@ -1,17 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { RpcError } from '@recued/contracts';
+import { applyPreset, RpcError, type ExposureState } from '@recued/contracts';
 import type {
   DiagnosticResponse,
   HostnameAddressUsesResponse,
   HostnameCertSource,
   HostnameOwnershipStatus,
   HostnameProjection,
+  HostnamePublicPortFailure,
+  HostnameSetProgramResponse,
   HostnameTlsTopology,
   HostnameVerificationMethod,
   ProConvenienceItemState,
   ProConvenienceStatusResponse,
+  ReceptionProgram,
+  ReceptionProgramListResult,
 } from '@recued/contracts';
+import type { ReceptionProgramCallers } from '../hostnames-paths.js';
 
 import {
   HOSTNAMES_ADDRESSES_ATTR,
@@ -36,6 +41,12 @@ import {
   HOSTNAMES_DDNS_TOGGLE_ATTR,
   HOSTNAMES_DDNS_BLOCKED_ATTR,
   HOSTNAMES_DDNS_ERROR_ATTR,
+  HOSTNAMES_PROGRAM_BLOCKED_ATTR,
+  HOSTNAMES_PROGRAM_CANCEL_BTN_ATTR,
+  HOSTNAMES_PROGRAM_FIELD_ATTR,
+  HOSTNAMES_PROGRAM_FORM_ATTR,
+  HOSTNAMES_PROGRAM_OPEN_BTN_ATTR,
+  HOSTNAMES_PROGRAM_SUBMIT_BTN_ATTR,
   HOSTNAMES_REMOVE_CONFIRM_PANEL_ATTR,
   HOSTNAMES_ROW_ATTR,
   HOSTNAMES_ROW_STATUS_ATTR,
@@ -52,6 +63,7 @@ import {
   type HostnamesPanelMount,
   type HostnamesRemoveCaller,
   type HostnamesSetAddressUseCaller,
+  type HostnamesSetProgramCaller,
   type HostnamesUpdateCaller,
   type HostnamesVerifyOwnershipCaller,
   type NetworkLocalUrlsCaller,
@@ -288,6 +300,16 @@ const diagnosticResponse = (
   ...overrides,
 });
 
+/** What the server answers to "open this program under that name". */
+const opensNow = (
+  rows: ReadonlyArray<HostnameProjection>,
+  input: { hostname: string; port: number | null },
+  public_port: HostnameSetProgramResponse['public_port'] = { port: 443, listening: true },
+): HostnameSetProgramResponse => {
+  const { program_port: _before, ...row } = rows.find((one) => one.hostname === input.hostname) ?? hostname(input.hostname);
+  return { hostname: { ...row, ...(input.port === null ? {} : { program_port: input.port }) }, public_port };
+};
+
 const mountPanel = (opts: {
   document?: FakeDocument;
   confirmDiscard?: (prompt: string) => boolean;
@@ -305,6 +327,11 @@ const mountPanel = (opts: {
   runDdnsControlContext?: DdnsControlContextCaller;
   runAddressUses?: HostnamesAddressUsesCaller;
   runSetAddressUse?: HostnamesSetAddressUseCaller;
+  runSetProgram?: HostnamesSetProgramCaller;
+  paths?: ReceptionProgramCallers;
+  mayCutOff?: (hostname: string) => Promise<boolean>;
+  /** As with a server connection that has no such call. */
+  noPrograms?: boolean;
 } = {}) => {
   const doc = opts.document ?? makeFakeDocument();
   const host = makeFakeElement('div');
@@ -376,6 +403,9 @@ const mountPanel = (opts: {
     runLocalUrls.mockImplementation(opts.runLocalUrls);
   }
 
+  const runSetProgram = vi.fn<HostnamesSetProgramCaller>();
+  runSetProgram.mockImplementation(opts.runSetProgram ?? (async (input) => opensNow(opts.rows ?? [], input)));
+
   const panel = mountHostnamesPanel({
     host: host as unknown as HTMLElement,
     document: doc as unknown as Document,
@@ -397,6 +427,10 @@ const mountPanel = (opts: {
       : {}),
     ...(opts.runAddressUses !== undefined ? { runAddressUses: opts.runAddressUses } : {}),
     ...(opts.runSetAddressUse !== undefined ? { runSetAddressUse: opts.runSetAddressUse } : {}),
+    ...(opts.paths ? { paths: opts.paths } : {}),
+    ...(opts.noPrograms
+      ? {}
+      : { program: { run: runSetProgram, mayCutOff: opts.mayCutOff ?? (async () => false) } }),
   });
   return {
     doc,
@@ -411,6 +445,7 @@ const mountPanel = (opts: {
       runVerify,
       runExternalProbe,
       runLocalUrls,
+      runSetProgram,
     },
   };
 };
@@ -779,23 +814,26 @@ describe('Manual hostname verification drafts', () => {
 });
 
 describe('Hostnames editor transitions', () => {
-  type Editor = 'add' | 'update' | 'verify';
+  type Editor = 'add' | 'update' | 'verify' | 'program';
   type Target = Editor | 'detail' | 'remove';
-  const sources = ['add', 'update', 'verify'] as const;
-  const targets = ['add', 'update', 'verify', 'detail', 'remove'] as const;
+  const sources = ['add', 'update', 'verify', 'program'] as const;
+  const targets = ['add', 'update', 'verify', 'program', 'detail', 'remove'] as const;
   const prompt = 'Discard the unsaved hostname changes?';
   const raw = '  unsaved proof  ';
   const open = async (panel: HostnamesPanelMount, target: Target, name: string) => {
     if (target === 'add') panel.openAdd();
     else if (target === 'update') panel.openUpdate(name);
     else if (target === 'verify') panel.openVerify(name);
+    else if (target === 'program') { panel.openProgram(name); await flushMicrotasks(); }
     else if (target === 'detail') await panel.openDetail(name);
     else panel.openRemove(name);
   };
   const draft = (panel: HostnamesPanelMount, source: Editor, value = raw) => {
     if (source === 'add') panel.setAddField('verification_token_hash', value);
     else if (source === 'update') panel.setUpdateField('verification_token_hash', value);
-    else panel.setVerifyField('observed_token_hash', value);
+    else if (source === 'program') {
+      panel.setProgramField('opens', value === '' ? 'recued' : 'program'); panel.setProgramField('port', value);
+    } else panel.setVerifyField('observed_token_hash', value);
   };
   const assertOpen = (panel: HostnamesPanelMount, target: Target, name: string) => {
     if (target === 'add') expect(panel.getState().add.open).toBe(true);
@@ -821,9 +859,10 @@ describe('Hostnames editor transitions', () => {
             expect(calls.runGet).toHaveBeenCalledTimes(target === 'detail' ? 1 : 0);
             await open(panel, source, row.hostname); expect(panel.hasUnsavedChanges()).toBe(false);
             const values = panel.getState();
-            expect(source === 'verify' ? values.verify.observed_token_hash : values[source].values.verification_token_hash).toBe('');
+            expect(source === 'verify' ? values.verify.observed_token_hash
+              : source === 'program' ? values.program.values.port : values[source].values.verification_token_hash).toBe('');
           }
-          for (const caller of [calls.runAdd, calls.runUpdate, calls.runRemove, calls.runVerify, calls.runExternalProbe]) expect(caller).not.toHaveBeenCalled();
+          for (const caller of [calls.runAdd, calls.runUpdate, calls.runRemove, calls.runVerify, calls.runExternalProbe, calls.runSetProgram]) expect(caller).not.toHaveBeenCalled();
           panel.dispose();
         });
       }
@@ -849,7 +888,7 @@ describe('Hostnames editor transitions', () => {
     });
   }
 
-  for (const source of ['update', 'verify'] as const) for (const accept of [false, true]) {
+  for (const source of ['update', 'verify', 'program'] as const) for (const accept of [false, true]) {
     it(`${accept ? 'accepts' : 'declines'} a different hostname in the ${source} editor`, async () => {
       const first = hostname('first.example'); const second = hostname('second.example'); const confirmDiscard = vi.fn(() => accept);
       const { panel } = mountPanel({ rows: [first, second], confirmDiscard }); await panel.whenLoaded();
@@ -861,7 +900,7 @@ describe('Hostnames editor transitions', () => {
     });
   }
 
-  for (const target of ['update', 'verify', 'detail', 'remove'] as const) {
+  for (const target of ['update', 'verify', 'program', 'detail', 'remove'] as const) {
     it(`does not discard or ask for an unknown ${target} target`, async () => {
       const confirmDiscard = vi.fn(() => true); const { panel, calls } = mountPanel({ confirmDiscard }); await panel.whenLoaded();
       panel.openAdd(); draft(panel, 'add'); const snapshot = panel.getState(); await open(panel, target, 'unknown.example');
@@ -877,12 +916,15 @@ describe('Hostnames editor transitions', () => {
         runAdd: async () => { await gate.promise; return { hostname: row }; },
         runUpdate: async () => { await gate.promise; return { hostname: row }; },
         runVerify: async input => { await gate.promise; return { ok: true, hostname: row.hostname, method: input.method, status: 'verified', projection: row }; },
+        runSetProgram: async input => { await gate.promise; return opensNow([row], input); },
         ...(source === 'probe' ? { runExternalProbe: async () => { await gate.promise; return diagnosticResponse(row.hostname, { observed_token_hash: 'automatic-proof' }); } } : {}),
       });
       await panel.whenLoaded(); const editor = source === 'probe' ? 'verify' : source; await open(panel, editor, row.hostname);
       if (source !== 'probe') draft(panel, editor);
       if (source === 'add') panel.setAddField('hostname', 'new.example');
-      const task = source === 'add' ? panel.submitAdd() : source === 'update' ? panel.submitUpdate() : panel.submitVerify();
+      if (source === 'program') panel.setProgramField('port', '8791');
+      const task = source === 'add' ? panel.submitAdd() : source === 'update' ? panel.submitUpdate()
+        : source === 'program' ? panel.submitProgram() : panel.submitVerify();
       const snapshot = panel.getState(); expect(panel.hasInFlightWork()).toBe(true);
       for (const target of targets) await open(panel, target, row.hostname);
       expect(panel.getState()).toBe(snapshot); expect(confirmDiscard).not.toHaveBeenCalled();
@@ -900,7 +942,7 @@ describe('Hostnames editor transitions', () => {
     expect(confirmDiscard).toHaveBeenCalledExactlyOnceWith(prompt); panel.dispose();
   });
 
-  for (const target of ['add', 'update', 'verify', 'remove'] as const) {
+  for (const target of ['add', 'update', 'verify', 'program', 'remove'] as const) {
     it.each(['success', 'error'] as const)(`retires a late Details %s after switching to ${target}`, async outcome => {
       const row = hostname('seed.example'); const read = pendingResult<{ hostname: HostnameProjection | null }>();
       const confirmDiscard = vi.fn(() => true); const { panel, host } = mountPanel({ rows: [row], confirmDiscard, runGet: () => read.promise });
@@ -1644,6 +1686,346 @@ const addressUses = (
   ...over,
 });
 
+// D-426 § 6 — drive the same fields and form submits as the owner.
+describe('Hostnames — programs at a path', () => {
+  const shop: ReceptionProgram = { word: 'shop', port: 8791, enabled: true, created_at: 1, updated_at: 1 };
+  const menu = { ...shop, word: 'menu', enabled: false, port: 8000 };
+  const open: ReceptionProgramListResult = {
+    programs: [shop, menu], reception_public: true, public_port: { port: 443, listening: true },
+  };
+  const at = (host: FakeElement, part: string, key?: string) => {
+    if (part === 'section') return findByAttr(host, 'data-recued-hostnames-paths');
+    if (part === 'row') return findByAttr(host, 'data-recued-hostnames-path', key);
+    return findByAttr(host, 'data-recued-hostnames-path-' + part, key);
+  };
+  const fixture = async (snapshot = open, extra: Parameters<typeof mountPanel>[0] = {}) => {
+    let current = snapshot;
+    const list = vi.fn<ReceptionProgramCallers['list']>().mockImplementation(async () => current);
+    const set = vi.fn<ReceptionProgramCallers['set']>().mockImplementation(async input => {
+      const previous = current.programs.find(row => row.word === input.word);
+      const program = { ...(previous ?? shop), ...input };
+      current = { ...current, programs: [...current.programs.filter(row => row !== previous), program] };
+      return { ...current, program };
+    });
+    const remove = vi.fn<ReceptionProgramCallers['remove']>().mockResolvedValue({ removed: true });
+    const { host, panel } = mountPanel({ runAddressUses: async () => addressUses(), paths: { list, set, remove }, ...extra });
+    await panel.whenLoaded();
+    const get = (part: string, key?: string) => at(host, part, key)!;
+    const section = get('section');
+    const form = () => get('form');
+    const field = (name: string) => get('field', name);
+    const type = (name: string, value: string) => {
+      field(name).value = value;
+      field(name).dispatch('input');
+    };
+    const add = (word: string, port: string) => {
+      get('add').click();
+      type('word', word);
+      type('port', port);
+    };
+    const submit = () => {
+      form().dispatch('submit', { preventDefault() {} });
+      return flushMicrotasks();
+    };
+    return { panel, section, list, set, remove, get, form, field, type, add, submit };
+  };
+
+  it('uses the Reception address, sorts by word and links only a path a visitor can reach', async () => {
+    const { section, get, panel, list } = await fixture();
+    expect(textOf(section)).toContain('alice.recued.net/reception/shop. Recued keeps the rest of the address.');
+    expect(findAllByAttr(section, 'data-recued-hostnames-path')).toEqual([get('row', 'menu'), get('row', 'shop')]);
+    expect(textOf(get('row', 'menu'))).toContain('https://alice.recued.net/reception/menu/');
+    expect(textOf(get('row', 'shop'))).toContain('The program on port 8791');
+    const links = () => findAllByAttr(section, 'href');
+    expect(links()).toHaveLength(1);
+    expect(links()[0]?.getAttribute('href')).toBe('https://alice.recued.net/reception/shop/');
+    expect(links()[0]?.getAttribute('target')).toBe('_blank');
+    expect(links()[0]?.getAttribute('rel')).toContain('noopener');
+    list.mockResolvedValueOnce({ ...open, reception_public: false });
+    await panel.refreshPaths();
+    expect(links()).toHaveLength(0);
+    expect(textOf(section)).toContain('Nobody can reach these yet: Reception is not open to the internet. You can open it under Exposure.');
+    list.mockResolvedValueOnce({ ...open, public_port: { port: 8447, listening: false } });
+    await panel.refreshPaths();
+    expect(links()).toHaveLength(0);
+    expect(textOf(section)).toContain('port 8447, by which visitors come in, did not open');
+    list.mockResolvedValueOnce({ ...open, programs: [menu], reception_public: false });
+    await panel.refreshPaths();
+    expect(textOf(section)).not.toContain('Nobody can reach');
+  });
+
+  it('has no link without a name and updates a live draft when the owner picks one', async () => {
+    const { panel, section, add, field } = await fixture(open, {
+      runAddressUses: async () => addressUses({ uses: [
+        { use: 'reception', base_url: null, hostname: 'gone.example', hostname_unusable: true, source: 'owner' },
+      ] }),
+      runSetAddressUse: async () => addressUses({ uses: [
+        { use: 'reception', base_url: 'https://desk.example:8447/', hostname: 'desk.example', source: 'owner' },
+      ] }),
+    });
+    expect(textOf(section)).toContain('/reception/shop');
+    expect(textOf(section)).toContain('public name first');
+    expect(findByAttr(section, 'href')).toBeNull();
+    add('queue', '5000');
+    const input = field('word');
+    await panel.setAddressUse('reception', 'desk.example');
+    expect(findByAttr(section, 'href')?.getAttribute('href')).toBe('https://desk.example:8447/reception/shop/');
+    expect(textOf(input.parent!)).toContain('desk.example:8447/reception/');
+    expect(field('word')).toBe(input);
+    expect(field('word').value).toBe('queue');
+  });
+
+  it('explains public access, browser limits and Exposure before the first path is saved', async () => {
+    const { form, section, add, submit, set, get, panel } = await fixture({ ...open, programs: [], reception_public: false });
+    add('shop', '8791');
+    expect(textOf(form())).toContain('alice.recued.net/reception/');
+    expect(textOf(form())).toContain('8791 in http://localhost:8791.');
+    expect(textOf(form())).toContain('Everyone who opens this address gets that program, and Recued asks nobody to sign in there.');
+    expect(textOf(form())).toContain('If the program lets people on its own computer in without a password, it lets everyone in.');
+    expect(textOf(form())).toContain("It sees nothing of Recued in a visitor's browser, and it cannot remember who somebody is.");
+    expect(textOf(form())).toContain('A program people sign in to needs a name of its own.');
+    expect(textOf(section)).toContain('You can open it under Exposure.');
+    expect(set).not.toHaveBeenCalled();
+    set.mockResolvedValueOnce({ program: shop, reception_public: true, public_port: { port: 443, listening: false, failure: 'port_in_use' } });
+    await submit();
+    expect(set.mock.calls).toEqual([[{ word: 'shop', port: 8791 }]]);
+    expect(form()).toBeNull();
+    expect(panel.hasUnsavedChanges()).toBe(false);
+    expect(textOf(section)).toContain('port 443, by which visitors come in, did not open. Another program on that computer is using it.');
+    expect(get('switch', 'shop').getAttribute('aria-checked')).toBe('true');
+    expect(findByAttr(get('row', 'shop'), 'href')).toBeNull();
+  });
+
+  it('names on its button what each form does', async () => {
+    const { get, form } = await fixture();
+    const button = () => form().children.at(-1)!.children.at(-1)!.innerHTML;
+    get('add').click();
+    expect(button()).toContain('Add path');
+    get('change', 'shop').click();
+    expect(button()).toContain('Save changes');
+    get('remove', 'shop').click();
+    expect(button()).toContain('Confirm remove');
+  });
+
+  it('checks again on Add, including off paths, and never upserts on a failed check or a duplicate', async () => {
+    const { panel, list, set, add, submit, field, section, get } = await fixture({ ...open, programs: [] });
+    add('menu', '7000');
+    list.mockRejectedValueOnce(new Error('Could not read the paths.'));
+    await submit();
+    expect(textOf(section)).toContain('Could not read the paths.');
+    expect(set).not.toHaveBeenCalled();
+    const check = pendingResult<ReceptionProgramListResult>();
+    list.mockReturnValueOnce(check.promise);
+    await submit();
+    expect(panel.hasInFlightWork()).toBe(true);
+    await submit();
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(set).not.toHaveBeenCalled();
+    check.resolve(open);
+    await flushMicrotasks();
+    expect(set).not.toHaveBeenCalled();
+    expect(textOf(get('row', 'menu'))).toContain('The program on port 8000');
+    expect(field('word').getAttribute('aria-invalid')).toBe('true');
+    expect(textOf(section)).toContain('There is a path with this word already. Change that one, or choose another word.');
+    expect([field('word').value, field('port').value]).toEqual(['menu', '7000']);
+    expect(panel.hasInFlightWork()).toBe(false);
+    expect(panel.hasUnsavedChanges()).toBe(true);
+  });
+
+  it('rejects a malformed or reserved word and a non-port locally without losing the other field', async () => {
+    const { add, submit, type, field, form, list, set } = await fixture();
+    add(' Shop', '1e3');
+    await submit();
+    expect(textOf(form())).toContain('Use small letters, digits and hyphens, up to 40, and begin with a letter.');
+    expect(field('word').value).toBe(' Shop');
+    type('word', 'status');
+    await submit();
+    expect(textOf(form())).toContain('Reception uses this word itself. Choose another one.');
+    type('word', 'queue');
+    await submit();
+    expect(field('port').value).toBe('1e3');
+    expect(textOf(form())).toContain('Enter the port of the program: a number from 1 to 65535.');
+    expect(field('port').getAttribute('aria-invalid')).toBe('true');
+    expect(field('word').hasAttribute('aria-invalid')).toBe(false);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['word_invalid', 'word', 'Use small letters, digits and hyphens, up to 40, and begin with a letter.'],
+    ['word_is_receptions', 'word', 'Reception uses this word itself. Choose another one.'],
+    ['too_many', 'word', '20 paths are the most. Remove one first.'],
+    ['port_is_recueds', 'port', 'Recued itself uses this port. Enter the port of the other program.'],
+  ])('puts the server refusal %s at the field with both entries intact', async (code, key, message) => {
+    const { set, add, submit, field, form, panel } = await fixture();
+    set.mockRejectedValueOnce(new RpcError(code, 'internal text', 400));
+    add('queue', '07717');
+    await submit();
+    const input = field(key);
+    expect(textOf(findByAttr(form(), 'id', input.getAttribute('aria-describedby')!)!)).toBe(message);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect([field('word').value, field('port').value]).toEqual(['queue', '07717']);
+    expect(panel.hasUnsavedChanges()).toBe(true);
+    input.dispatch('input');
+    expect(textOf(form())).not.toContain(message);
+  });
+
+  it('changes the port alone, sends the latest port with the switch and keeps a refused switch as it was', async () => {
+    const { panel, get, field, form, type, submit, set, section } = await fixture();
+    get('change', 'menu').click();
+    expect(field('word')).toBeNull();
+    expect(field('port').value).toBe('8000');
+    expect(panel.hasUnsavedChanges()).toBe(false);
+    type('port', '9000');
+    expect(panel.hasUnsavedChanges()).toBe(true);
+    await submit();
+    expect(form()).toBeNull();
+    expect(set.mock.calls).toEqual([[{ word: 'menu', port: 9000 }]]);
+    expect(get('switch', 'menu').getAttribute('aria-checked')).toBe('false');
+    set.mockRejectedValueOnce(new Error('Could not switch on.'));
+    get('switch', 'menu').click();
+    await flushMicrotasks();
+    expect(textOf(section)).toContain('Could not switch on.');
+    expect(get('switch', 'menu').getAttribute('aria-checked')).toBe('false');
+    get('switch', 'menu').click();
+    await flushMicrotasks();
+    expect(set).toHaveBeenLastCalledWith({ word: 'menu', port: 9000, enabled: true });
+    expect(findByAttr(get('row', 'menu'), 'href')).not.toBeNull();
+    get('switch', 'shop').click();
+    await flushMicrotasks();
+    expect(set).toHaveBeenLastCalledWith({ word: 'shop', port: 8791, enabled: false });
+    expect(findByAttr(get('row', 'shop'), 'href')).toBeNull();
+  });
+
+  it('never recreates a removed path from a port edit or switches on a different program', async () => {
+    const { list, set, get, type, field, form, submit } = await fixture();
+    get('change', 'shop').click();
+    type('port', '9000');
+    list.mockResolvedValueOnce({ ...open, programs: [menu] });
+    await submit();
+    expect(textOf(form())).toContain('This path has changed.');
+    expect(field('port').value).toBe('9000');
+    expect(get('row', 'shop')).toBeNull();
+    // Removed and made anew by somebody else: it may be for another program.
+    list.mockResolvedValueOnce({ ...open, programs: [{ ...shop, created_at: 2 }, menu] });
+    await submit();
+    expect(textOf(form())).toContain('This path has changed.');
+    list.mockResolvedValueOnce({ ...open, programs: [{ ...menu, port: 9001 }] });
+    get('switch', 'menu').click();
+    await flushMicrotasks();
+    expect(textOf(get('row', 'menu'))).toContain('The program on port 9001');
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('asks once before removing, and an already absent path disappears too', async () => {
+    const { panel, get, remove, form, submit } = await fixture();
+    get('remove', 'shop').click();
+    expect(textOf(form())).toContain('Visitors who have this address will no longer get the program.');
+    expect(remove).not.toHaveBeenCalled();
+    const result = pendingResult<{ removed: boolean }>();
+    remove.mockReturnValueOnce(result.promise);
+    await submit();
+    await submit();
+    expect(panel.hasInFlightWork()).toBe(true);
+    expect(remove.mock.calls).toEqual([[{ word: 'shop' }]]);
+    result.resolve({ removed: false });
+    await flushMicrotasks();
+    expect(get('row', 'shop')).toBeNull();
+    expect(get('row', 'menu')).not.toBeNull();
+    expect(form()).toBeNull();
+    expect(panel.hasInFlightWork()).toBe(false);
+  });
+
+  it('keeps typed fields through refresh, a name editor and refused discards', async () => {
+    const confirmDiscard = vi.fn(() => false);
+    const { panel, field, add, form, get } = await fixture(open, { confirmDiscard });
+    add('queue', '8001');
+    const draft = field('word');
+    await panel.refresh();
+    panel.openAdd();
+    expect(field('word')).toBe(draft);
+    const cancel = get('cancel');
+    cancel.click();
+    expect(field('word').value).toBe('queue');
+    get('change', 'shop').click();
+    expect(field('port').value).toBe('8001');
+    expect(confirmDiscard).toHaveBeenCalledTimes(2);
+    confirmDiscard.mockReturnValueOnce(true);
+    get('remove', 'menu').click();
+    expect(textOf(form())).toContain('Remove alice.recued.net/reception/menu?');
+    expect(panel.hasUnsavedChanges()).toBe(false);
+  });
+
+  it('does not put back an old list after a save or write after disposal during the duplicate check', async () => {
+    const { panel, list, set, add, submit, get } = await fixture();
+    const read = pendingResult<ReceptionProgramListResult>();
+    list.mockReturnValueOnce(read.promise);
+    const refresh = panel.refreshPaths();
+    add('queue', '8001');
+    await submit();
+    read.resolve(open);
+    await refresh;
+    expect(get('row', 'queue')).not.toBeNull();
+    const check = pendingResult<ReceptionProgramListResult>();
+    list.mockReturnValueOnce(check.promise);
+    add('news', '8002');
+    await submit();
+    panel.dispose();
+    check.resolve(open);
+    await flushMicrotasks();
+    expect(set.mock.calls).toEqual([[{ word: 'queue', port: 8001 }]]);
+  });
+
+  it('leads to Exposure and picks up a change there without dropping a Settings draft', async () => {
+    const host = makeFakeElement('div');
+    const state: ExposureState = {
+      resolution: applyPreset('lan_only', { acknowledged: false }), derived_preset_label: 'lan_only',
+      public_mcp_acknowledgement: { acknowledged: false }, last_changed_at: 1, changed_by_client_id: 'fixture',
+    };
+    const write = async () => ({ state, clients_disconnected: 0 });
+    const route = bootstrapSettingsRoute({
+      root: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+      localStore: createInMemoryWebclientLocalStore(), ...requiredHostnameCallers(),
+      hostnamesAddressUsesCaller: async () => addressUses(),
+      exposureGetCaller: async () => ({ state: { ...state }, apex_mode: 'redirect' }),
+      exposureApplyPresetCaller: write, exposureSetPathResolutionCaller: write, exposureSetPublicMcpAckCaller: write,
+      receptionPrograms: {
+        list: async () => ({ ...open, reception_public: state.resolution.reception.public }),
+        set: vi.fn(), remove: vi.fn(),
+      },
+    });
+    await route.hostnamesPanel()!.whenLoaded();
+    const section = at(host, 'section')!;
+    expect(findByAttr(section, 'href', '#settings/server/find/exposure')?.textContent).toBe('Exposure');
+    at(host, 'add')!.click();
+    const input = at(host, 'field', 'word')!;
+    input.value = 'queue';
+    input.dispatch('input');
+    expect(route.hasUnsavedChanges()).toBe(true);
+    state.last_changed_at++;
+    state.resolution = applyPreset('public', { acknowledged: false });
+    await route.exposurePanel()!.refresh();
+    await flushMicrotasks();
+    expect(findByAttr(section, 'href', 'https://alice.recued.net/reception/shop/')).not.toBeNull();
+    expect(at(host, 'field', 'word')).toBe(input);
+    expect(input.value).toBe('queue');
+    route.dispose();
+  });
+
+  it('leaves the rest of Hostnames working on a server without path calls', async () => {
+    const { host, panel } = mountPanel({
+      rows: [hostname('desk.example')], runAddressUses: async () => addressUses(),
+      paths: { list: async () => { throw new RpcError('unknown_method', 'Unknown rpc method: reception.program.list', 404); },
+        set: vi.fn(), remove: vi.fn() },
+    });
+    await panel.whenLoaded();
+    expect(at(host, 'section')).toBeNull();
+    expect(textOf(host)).not.toContain('Programs at a path');
+    expect(findByAttr(host, HOSTNAMES_ADDRESSES_ATTR)).not.toBeNull();
+    expect(findByAttr(host, HOSTNAMES_ROW_ATTR, 'desk.example')).not.toBeNull();
+  });
+});
+
 describe('Hostnames — addresses you hand out', () => {
   const statusText = (host: FakeElement, use: string): string =>
     textOf(findByAttr(host, HOSTNAMES_ADDRESS_STATUS_ATTR, use)!);
@@ -1703,6 +2085,56 @@ describe('Hostnames — addresses you hand out', () => {
     await vi.waitFor(() => expect(statusText(host, 'reception')).toContain('You picked it'));
     expect(runSetAddressUse).toHaveBeenCalledWith({ use: 'reception', hostname: 'shop.example.com' });
     expect(findByAttr(host, HOSTNAMES_ADDRESS_SELECT_ATTR, 'reception')!.value).toBe('shop.example.com');
+    panel.dispose();
+  });
+
+  it.each(['success', 'failure'])('ignores a late address read %s after saving a new pick', async outcome => {
+    const before = addressUses();
+    const read = pendingResult<HostnameAddressUsesResponse>();
+    const after = addressUses({ uses: [
+      { use: 'reception', source: 'owner', hostname: 'shop.example.com', base_url: 'https://shop.example.com' },
+    ] });
+    const runAddressUses = vi.fn<HostnamesAddressUsesCaller>().mockResolvedValueOnce(before).mockReturnValueOnce(read.promise);
+    const { host, panel } = mountPanel({
+      rows: [hostname('other.example.com'), hostname('shop.example.com')],
+      runAddressUses, runSetAddressUse: async () => after,
+    });
+    await panel.whenLoaded();
+    panel.openUpdate('other.example.com');
+    panel.setUpdateField('enabled', false);
+    await panel.submitUpdate();
+    expect(runAddressUses).toHaveBeenCalledTimes(2);
+
+    await panel.setAddressUse('reception', 'shop.example.com');
+    panel.openUpdate('shop.example.com');
+    if (outcome === 'success') read.resolve(before);
+    else read.reject(new Error('Earlier read failed'));
+    await flushMicrotasks();
+
+    expect(findByAttr(host, HOSTNAMES_ADDRESS_SELECT_ATTR, 'reception')!.value).toBe('shop.example.com');
+    expect(findByAttr(host, HOSTNAMES_ADDRESS_ERROR_ATTR)).toBeNull();
+    expect(textOf(findByAttr(host, HOSTNAMES_KEPT_WARNING_ATTR)!)).toContain('Reception links');
+    panel.dispose();
+  });
+
+  it.each(['success', 'refusal'])('rechecks a concurrent removal after a pick ends in %s', async outcome => {
+    const save = pendingResult<HostnameAddressUsesResponse>();
+    const latest = addressUses({ choices: [] });
+    const runAddressUses = vi.fn<HostnamesAddressUsesCaller>().mockResolvedValueOnce(addressUses()).mockResolvedValueOnce(latest);
+    const { host, panel } = mountPanel({
+      rows: [hostname('shop.example.com')], runAddressUses, runSetAddressUse: () => save.promise,
+    });
+    await panel.whenLoaded();
+    const saving = panel.setAddressUse('reception', 'shop.example.com');
+    panel.openRemove('shop.example.com');
+    await panel.confirmRemove();
+    expect(runAddressUses).toHaveBeenCalledTimes(1);
+    if (outcome === 'success') save.resolve(addressUses());
+    else save.reject(new Error('The address could not be changed.'));
+    await saving;
+    await flushMicrotasks();
+    expect(panel.getState().addresses.response).toEqual(latest);
+    expect(findByAttr(host, HOSTNAMES_ADDRESS_ERROR_ATTR) !== null).toBe(outcome === 'refusal');
     panel.dispose();
   });
 
@@ -1832,6 +2264,224 @@ describe('Hostnames — addresses you hand out', () => {
     panel.openRemove('stale.example');
     await panel.confirmRemove();
     await vi.waitFor(() => expect(runAddressUses).toHaveBeenCalledTimes(2));
+    panel.dispose();
+  });
+});
+
+describe('Hostnames — what opens under a name', () => {
+  const shop = hostname('shop.example.com', { ownership_status: 'verified' });
+  const page = hostname('page.example.com', { ownership_status: 'verified', program_port: 8791 });
+  const rowOf = (host: FakeElement, name: string): FakeElement => findByAttr(host, HOSTNAMES_ROW_ATTR, name)!;
+  const formOf = (host: FakeElement): FakeElement | null => findByAttr(host, HOSTNAMES_PROGRAM_FORM_ATTR);
+  const fieldOf = (host: FakeElement, field: string): FakeElement | null =>
+    findByAttr(host, HOSTNAMES_PROGRAM_FIELD_ATTR, field);
+  const open = async (over: Parameters<typeof mountPanel>[0] = {}, name = shop.hostname) => {
+    const mounted = mountPanel({ rows: [shop, page], ...over });
+    await mounted.panel.whenLoaded();
+    findByAttr(rowOf(mounted.host, name), HOSTNAMES_PROGRAM_OPEN_BTN_ATTR)!.click();
+    await flushMicrotasks();
+    return mounted;
+  };
+  const choose = (host: FakeElement, opens: 'recued' | 'program'): void => {
+    const radio = fieldOf(host, opens)!;
+    radio.checked = true;
+    radio.dispatch('change');
+  };
+  const type = (host: FakeElement, port: string): void => {
+    const input = fieldOf(host, 'port')!;
+    input.value = port;
+    input.dispatch('input');
+  };
+
+  it('says it on the name and in its details, and offers to change it', async () => {
+    const { host, panel } = mountPanel({ rows: [shop, page] });
+    await panel.whenLoaded();
+    expect(textOf(rowOf(host, page.hostname))).toContain('Opens the program on port 8791');
+    expect(textOf(rowOf(host, shop.hostname))).not.toContain('Opens the program');
+    await panel.openDetail(page.hostname);
+    expect(textOf(findByAttr(host, HOSTNAMES_DETAIL_PANEL_ATTR)!)).toContain('What opens thereThe program on port 8791');
+    await panel.openDetail(shop.hostname);
+    expect(textOf(findByAttr(host, HOSTNAMES_DETAIL_PANEL_ATTR)!)).toContain('What opens thereRecued');
+    expect(findAllByAttr(host, HOSTNAMES_PROGRAM_OPEN_BTN_ATTR)).toHaveLength(2);
+    panel.dispose();
+
+    const without = mountPanel({ rows: [shop, page], noPrograms: true });
+    await without.panel.whenLoaded();
+    expect(findByAttr(without.host, HOSTNAMES_PROGRAM_OPEN_BTN_ATTR)).toBeNull();
+    without.panel.openProgram(shop.hostname);
+    expect(formOf(without.host)).toBeNull();
+    without.panel.dispose();
+  });
+
+  it('leads a name to a program by its port, and back to Recued', async () => {
+    const runAddressUses = vi.fn<HostnamesAddressUsesCaller>(async () => addressUses());
+    const { host, panel, calls } = await open({ runAddressUses });
+    expect(fieldOf(host, 'recued')!.checked).toBe(true);
+    expect(fieldOf(host, 'port')).toBeNull();
+
+    choose(host, 'program');
+    const text = textOf(formOf(host)!);
+    expect(text).toContain('Everyone who visits shop.example.com gets that program, and Recued asks nobody to sign in there.');
+    expect(text).toContain('Phones and browsers that reach Recued at this name no longer will.');
+    type(host, ' 8791 ');
+    findByAttr(host, HOSTNAMES_PROGRAM_SUBMIT_BTN_ATTR)!.click(true);
+    expect(calls.runSetProgram).toHaveBeenCalledExactlyOnceWith({ hostname: 'shop.example.com', port: 8791 });
+    await vi.waitFor(() => expect(formOf(host)).toBeNull());
+    expect(textOf(rowOf(host, shop.hostname))).toContain('Opens the program on port 8791');
+    expect(panel.hasUnsavedChanges()).toBe(false);
+    // The name can no longer be handed out.
+    expect(runAddressUses).toHaveBeenCalledTimes(2);
+
+    findByAttr(rowOf(host, shop.hostname), HOSTNAMES_PROGRAM_OPEN_BTN_ATTR)!.click();
+    expect(fieldOf(host, 'program')!.checked).toBe(true);
+    expect(fieldOf(host, 'port')!.value).toBe('8791');
+    // It is a program's already: nobody loses their way to Recued.
+    expect(textOf(formOf(host)!)).not.toContain('Phones and browsers that reach Recued');
+    choose(host, 'recued');
+    await panel.submitProgram();
+    expect(calls.runSetProgram).toHaveBeenLastCalledWith({ hostname: 'shop.example.com', port: null });
+    expect(textOf(rowOf(host, shop.hostname))).not.toContain('Opens the program');
+    panel.dispose();
+  });
+
+  it('takes nothing for a port that is none, and keeps what was typed', async () => {
+    const { doc, host, panel, calls } = await open();
+    choose(host, 'program');
+    for (const typed of ['', ' ', '0', '65536', '80a', '80.5', '-1', '1e3', 'http://localhost:8791']) {
+      type(host, typed);
+      findByAttr(host, HOSTNAMES_PROGRAM_SUBMIT_BTN_ATTR)!.click(true);
+      expect(panel.getState().program.error).toBe('Enter the port of the program: a number from 1 to 65535.');
+      const input = fieldOf(host, 'port')!;
+      expect(input.value).toBe(typed);
+      expect(doc.activeElement).toBe(input);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(input.getAttribute('aria-describedby'))
+        .toBe(findByAttr(formOf(host)!, HOSTNAMES_PANEL_ERROR_ATTR)!.getAttribute('id'));
+    }
+    expect(calls.runSetProgram).not.toHaveBeenCalled();
+    type(host, '65535');
+    expect(panel.getState().program.error).toBeNull();
+    fieldOf(host, 'port')!.dispatch('keydown', {
+      key: 'Enter', keyCode: 13, isTrusted: true, defaultPrevented: false,
+      preventDefault() { this['defaultPrevented'] = true; },
+    });
+    expect(calls.runSetProgram).toHaveBeenCalledExactlyOnceWith({ hostname: 'shop.example.com', port: 65535 });
+    panel.dispose();
+  });
+
+  it('says what a name is kept for before it is taken from Recued', async () => {
+    const runAddressUses = async () => addressUses({ uses: [
+      { use: 'reception', source: 'owner', base_url: 'https://shop.example.com', hostname: 'shop.example.com' },
+    ] });
+    const { host, panel } = await open({ runAddressUses });
+    expect(findByAttr(formOf(host)!, HOSTNAMES_KEPT_WARNING_ATTR)).toBeNull();
+    choose(host, 'program');
+    expect(textOf(findByAttr(formOf(host)!, HOSTNAMES_KEPT_WARNING_ATTR)!)).toContain(
+      'shop.example.com is the address kept for Reception links. Opening another program there stops it until you pick another',
+    );
+    panel.dispose();
+  });
+
+  it('does not take the name this browser may be coming by', async () => {
+    const answer = pendingResult<boolean>();
+    const mayCutOff = vi.fn(() => answer.promise);
+    const { host, panel, calls } = await open({ mayCutOff });
+    expect(mayCutOff).toHaveBeenCalledExactlyOnceWith('shop.example.com');
+    // Not known yet: it cannot be chosen, and nothing is claimed.
+    expect(fieldOf(host, 'program')!.disabled).toBe(true);
+    expect(findByAttr(host, HOSTNAMES_PROGRAM_BLOCKED_ATTR)).toBeNull();
+    answer.resolve(true);
+    await flushMicrotasks();
+    expect(textOf(findByAttr(host, HOSTNAMES_PROGRAM_BLOCKED_ATTR)!)).toContain('could cut this browser off');
+    expect(fieldOf(host, 'program')!.disabled).toBe(true);
+    panel.setProgramField('opens', 'program');
+    expect(panel.getState().program.values.opens).toBe('recued');
+    panel.cancelProgram();
+
+    // Nobody reaches Recued by a name that opens another program.
+    panel.openProgram('page.example.com');
+    expect(mayCutOff).toHaveBeenCalledTimes(1);
+    expect(fieldOf(host, 'program')!.disabled).toBe(false);
+    expect(calls.runSetProgram).not.toHaveBeenCalled();
+    panel.dispose();
+
+    const unknown = await open({ mayCutOff: async () => { throw new Error('no storage'); } });
+    expect(findByAttr(unknown.host, HOSTNAMES_PROGRAM_BLOCKED_ATTR)).not.toBeNull();
+    unknown.panel.dispose();
+  });
+
+  it('forgets an answer about a form that is gone', async () => {
+    const answers: Array<ReturnType<typeof pendingResult<boolean>>> = [];
+    const { host, panel } = await open({
+      mayCutOff: () => { const one = pendingResult<boolean>(); answers.push(one); return one.promise; },
+    });
+    panel.cancelProgram();
+    panel.openProgram('shop.example.com');
+    answers[0]!.resolve(false);
+    await flushMicrotasks();
+    expect(fieldOf(host, 'program')!.disabled).toBe(true);
+    panel.openUpdate('shop.example.com');
+    answers[1]!.resolve(false);
+    await flushMicrotasks();
+    expect(formOf(host)).toBeNull();
+    expect(panel.getState().update.hostname).toBe('shop.example.com');
+    panel.dispose();
+  });
+
+  it.each([
+    ['port_in_use', 'Another program on that computer is using it.'],
+    ['permission_denied', 'That computer does not let Recued use it.'],
+    ['address_unreachable', 'That computer has no address to open it at.'],
+    ['tls_load_failed', 'A certificate could not be read.'],
+    ['unknown', 'That computer did not say why.'],
+    // A newer server may know a reason this page does not.
+    ['something_new' as HostnamePublicPortFailure, 'That computer did not say why.'],
+  ] as const)('says that nobody can visit yet when the port did not open: %s', async (failure, why) => {
+    const { host, panel, calls } = await open({
+      runSetProgram: async (input) => opensNow([shop], input, { port: 443, listening: false, failure }),
+    });
+    choose(host, 'program');
+    type(host, '8791');
+    await panel.submitProgram();
+    expect(textOf(findByAttr(formOf(host)!, HOSTNAMES_PANEL_ERROR_ATTR)!)).toBe(
+      `Saved, but nobody can visit it yet: port 443, by which visitors come in, did not open. ${why}`,
+    );
+    expect(textOf(rowOf(host, shop.hostname))).toContain('Opens the program on port 8791');
+    expect(panel.hasUnsavedChanges()).toBe(false);
+    expect(textOf(findByAttr(host, HOSTNAMES_PROGRAM_CANCEL_BTN_ATTR)!)).toBe('Close');
+    // Saving once more tries the port again.
+    await panel.submitProgram();
+    expect(calls.runSetProgram).toHaveBeenCalledTimes(2);
+    findByAttr(host, HOSTNAMES_PROGRAM_CANCEL_BTN_ATTR)!.click();
+    expect(formOf(host)).toBeNull();
+    panel.dispose();
+  });
+
+  it('has no word about the port when the name goes back to Recued', async () => {
+    const { host, panel } = await open({
+      runSetProgram: async (input) => opensNow([page], input, { port: 443, listening: false, failure: 'port_in_use' }),
+    }, page.hostname);
+    choose(host, 'recued');
+    await panel.submitProgram();
+    expect(formOf(host)).toBeNull();
+    panel.dispose();
+  });
+
+  it.each([
+    ['port_is_recueds', 'Recued itself uses this port. Enter the port of the other program.'],
+    ['unknown_method', 'This needs a newer Recued server. Update your server, then try again.'],
+    ['internal_error', 'the store is busy'],
+  ])('keeps the form and says why it was refused: %s', async (code, says) => {
+    const { host, panel } = await open({
+      runSetProgram: async () => { throw new RpcError(code, 'the store is busy', 400); },
+    });
+    choose(host, 'program');
+    type(host, '7717');
+    await panel.submitProgram();
+    expect(textOf(findByAttr(formOf(host)!, HOSTNAMES_PANEL_ERROR_ATTR)!)).toBe(says);
+    expect(fieldOf(host, 'port')!.value).toBe('7717');
+    expect(textOf(rowOf(host, shop.hostname))).not.toContain('Opens the program');
+    expect(panel.hasUnsavedChanges()).toBe(true);
     panel.dispose();
   });
 });
@@ -2134,6 +2784,36 @@ describe('D-152 P6 hostnames panel route mount', () => {
     expect(hostnamesSetAddressUseCaller).toHaveBeenCalledWith({
       use: 'reception', hostname: 'shop.example.com',
     });
+    route.dispose();
+  });
+
+  it.each([
+    ['https://shop.example.com', true],
+    ['http://192.168.1.20:7717', false],
+    [null, true],
+  ])('forwards the program caller, and blocks the name this browser dials: %s', async (serverUrl, blocked) => {
+    const doc = makeFakeDocument();
+    const host = makeFakeElement('div');
+    const localStore = createInMemoryWebclientLocalStore();
+    if (serverUrl !== null) await localStore.set('server_url', serverUrl);
+    const row = hostname('shop.example.com', { ownership_status: 'verified' });
+    const hostnamesSetProgramCaller = vi.fn<HostnamesSetProgramCaller>(async (input) => opensNow([row], input));
+    const route = bootstrapSettingsRoute({
+      root: host as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      localStore,
+      ...requiredHostnameCallers(),
+      hostnamesListCaller: async () => ({ hostnames: [row] }),
+      hostnamesSetProgramCaller,
+    });
+    const panel = route.hostnamesPanel()!;
+    await panel.whenLoaded();
+    panel.openProgram('shop.example.com');
+    await vi.waitFor(() => expect(panel.getState().program.cutsOff).toBe(blocked));
+    panel.setProgramField('opens', 'program');
+    panel.setProgramField('port', '8791');
+    await panel.submitProgram();
+    expect(hostnamesSetProgramCaller.mock.calls).toEqual([[{ hostname: 'shop.example.com', port: blocked ? null : 8791 }]]);
     route.dispose();
   });
 

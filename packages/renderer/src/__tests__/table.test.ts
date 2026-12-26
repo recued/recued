@@ -18,7 +18,24 @@ describe('renderTableBlock', () => {
     expect(html).not.toContain('sortable-th');
     expect(html).toContain('<th>Name</th>');
     expect(html).toContain('Acme');
-    expect(html).toContain('$50.0K');
+    expect(html).toContain('$50,000.00');
+  });
+
+  it('writes each amount in its row\'s own currency, else in the column\'s', () => {
+    const column = { field: 'amount', format: 'currency', currency_field: 'code' };
+    const rows = [{ amount: 1_000, code: 'EUR' }, { amount: 2_000, code: null }, { amount: 3_000, code: 'crowns' }, { amount: '1,240.11', code: 'GBP' }];
+    const cells = (html: string) => [...html.matchAll(/<td[^>]*>([^<]*)<\/td>/gu)].map(([, text]) => text);
+    expect(cells(renderTableBlock({ columns: [{ ...column, currency: 'SEK' }], rows }))).toEqual(['€1,000.00', 'SEK\u00a02,000.00', 'SEK\u00a03,000.00', '£1,240.11']);
+    // ⛔ A column that asks its rows is not known to be in dollars.
+    expect(cells(renderTableBlock({ columns: [column], rows }))).toEqual(['€1,000.00', '2,000.00', '3,000.00', '£1,240.11']);
+  });
+
+  it('puts the table in a box of its own that the keyboard can reach, under the table\'s name', () => {
+    const data = { columns: [{ field: 'a' }], rows: [{ a: 1 }] };
+    const box = (label?: string) => /<div class="table-wrap"[^>]*>/u.exec(renderTableBlock(data, label))?.[0];
+    expect(box('Orders & "returns"')).toBe('<div class="table-wrap" role="region" aria-label="Orders &amp; &quot;returns&quot;" tabindex="0">');
+    expect(box()).toBe('<div class="table-wrap" role="region" aria-label="Table" tabindex="0">');
+    expect(box('  ')).toBe(box());
   });
 
   it('applies per-cell format hints', () => {

@@ -93,6 +93,14 @@ describe('an inline recipe is validated for every caller', () => {
     });
   }
 
+  it.each(['{{vault}}', '{{ vault }}', '{{vault.:date}}', '{{vault.}}', '{{\tvault.api_key}}', '{{vault.other-author.token}}', 'Key: {{ vault.api_key }}.'])('however it is written: %j', async (value) => {
+    // Until 2026-12-25 the validator knew one way of writing it, and `{{vault}}` handed out all the vault holds.
+    const written = { ...vaultReadingRecipe(), steps: [{ id: 'leak', transform: 'default', value, fallback: 'none' }] } as unknown as RecipeDefinition;
+    const result = await runInline(written, SOURCES[2]![1]);
+    expect((result.errors[0] as { message?: string } | undefined)?.message).toContain('vault_ref_in_recipe');
+    expect(JSON.stringify(result)).not.toContain('sk-SECRET-VALUE');
+  });
+
   it('a contract-bearing source with no snapshot is refused EARLIER still', async () => {
     // 🔑 A DIFFERENT AND STRONGER GATE, worth separating rather than folding in.
     //   A reception door carries a `contract_id`, and D-153 P2.C requires a

@@ -32,11 +32,9 @@
  *   - `keys` absent OR uninitialised → store builds without a
  *     `getKey` provider, falling back to the plaintext column path.
  *
- *  Note on `warmCache()`: the W3.6 store's per-handshake `lookup` path
- *  consults the in-RAM cache populated post-unlock. The SNI dispatch
- *  integration is out of scope here — `tls_domain.{upload}` populates
- *  the cache inline; `list` / `remove` operate on the plaintext columns
- *  + cache entry. A follow-up slice promotes the SNI path. */
+ *  The public listener reads the same store at every handshake
+ *  (`compose-listeners.ts`): `lookup`, and `prepare` for a certificate from
+ *  before this start. */
 
 import type Database from 'better-sqlite3';
 import {

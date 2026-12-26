@@ -305,7 +305,7 @@ describe('D-269 step 3 — the window is SUPPLIED, not merely accepted', () => {
   it('⛔ the isQuiet FORWARD survives; the wiring itself is driven', () => {
     // Same split as the reminder sweep's forward above. Making `isQuiet` never
     // suppress left this test green when it grepped the composer; the drive in
-    // `d-269-reminder-composition-drive.test.ts` reds on it.
+    // `d-269-due-status-composition.test.ts` reds on it.
     expect(read('backend/server/src/serve/start-schedulers.ts'))
       .toContain('quietHoursStore');
   });

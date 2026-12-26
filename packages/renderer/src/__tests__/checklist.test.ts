@@ -15,6 +15,8 @@ describe('renderChecklistBlock', () => {
     expect(html).toContain('checklist-issue');
     expect(html).toContain('checklist-null');
     expect(html).toContain('Risk checks');
+    // Drawn without bullets, which Safari takes for no list at all.
+    expect(html).toContain('<ul class="checklist" role="list">');
   });
 
   it('collapses long details into <details>', () => {
@@ -66,7 +68,7 @@ describe('renderChecklistBlock', () => {
   });
 
   it('renders empty / malformed input safely', () => {
-    expect(renderChecklistBlock({ items: [] })).toContain('No checklist data');
+    expect(renderChecklistBlock({ items: [] })).toContain('Nothing here yet.');
     expect(renderChecklistBlock(null)).toContain('block-error');
   });
 });

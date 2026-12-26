@@ -8,7 +8,7 @@ import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { createWorkItemAutosave, type WorkItemAutosave, type WorkItemAutosaveStatus } from './work-item-autosave.js';
 
 export interface RecipeChangesCallers {
-  list(): Promise<KitchenWorkItemList>;
+  list(recipeId: string): Promise<KitchenWorkItemList>;
   get(draftId: string): Promise<KitchenImportDraft>;
   create(source: string, base: KitchenWorkBase): Promise<KitchenImportDraft>;
   update(draftId: string, revision: number, source: string): Promise<KitchenImportDraft>;
@@ -22,7 +22,7 @@ export const findRecipeChanges = async (
   recipeId: string,
 ): Promise<KitchenImportDraft | undefined | null> => {
   let list: KitchenWorkItemList;
-  try { list = await callers.list(); } catch { return null; }
+  try { list = await callers.list(recipeId); } catch { return null; }
   const found = list.items.find((item) => item.base?.recipe_id === recipeId);
   if (found === undefined) return undefined;
   // Discarded since the list was read: there are none.

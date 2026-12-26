@@ -13,6 +13,17 @@ export interface BrowserDataSource {
   complete: boolean; truncated: boolean; loading: boolean;
   coverage?: unknown;
   issues?: BrowserSourceIssue[];
+  /** 2026-12-21 — a table capture cut short: the Act step that reads its next rows. */
+  next_step?: BrowserTableNextStep;
+}
+
+/** The Act step to a table capture's next rows: the same table, `from` the body rows before them. */
+export interface BrowserTableNextStep {
+  readonly do: 'table';
+  readonly page: string;
+  readonly ref?: string;
+  readonly selector?: string;
+  readonly from: number;
 }
 
 export const isBrowserDataDocumentAddress = (value: unknown): value is string =>

@@ -1,9 +1,12 @@
-import type { TransformFn, DateUnit } from './types.js';
+import type { TransformContext, TransformFn, DateUnit } from './types.js';
 import {
   allDayEventDays,
   calendarDayMs,
+  dateTextMs,
   DAY_MS,
+  knownTimeZone,
   localDayAsDateOnly,
+  timedDueMs,
   toRecentMs,
   zonedWallClockToEpochMs,
   zoneOffsetMsAt,
@@ -43,11 +46,43 @@ const DIVISORS: Record<DateUnit, number> = {
 const isNonDateValue = (v: unknown): boolean =>
   v === null || v === undefined || v === '' || typeof v === 'boolean';
 
-const toDate = (v: unknown, ctx: { now: () => Date }): Date | null => {
-  if (v === 'now') return ctx.now();
+/** The instant in a date as .NET writes it in JSON, `/Date(1546128000000+0000)/`; null for anything else.
+ *
+ *  Xero sends every date so. `new Date()` cannot read it, and an unread date is quiet: `is_past` answered null for each due
+ *  date, so with Xero no invoice was ever overdue. The number is the instant (for a due date, that day's midnight UTC);
+ *  the offset after it only says which clock wrote it. */
+const NET_DATE = /^\/Date\((-?\d{1,16})(?:[+-]\d{4})?\)\/$/u;
+export const netDateMs = (v: unknown): number | null => {
+  const at = typeof v === 'string' ? NET_DATE.exec(v.trim())?.[1] : undefined;
+  return at === undefined || Number.isNaN(new Date(Number(at)).getTime()) ? null : Number(at);
+};
+
+/** The instant a value names, or null. Text with no zone of its own is on the owner's clock (`dateTextMs`): on the server's,
+ *  a time they typed was hours off wherever the server was not at home (2026-12-22). */
+const instantIn = (v: unknown, timeZone: string | undefined): number | null => {
   if (isNonDateValue(v)) return null;
-  const d = new Date(v as string);
-  return isNaN(d.getTime()) ? null : d;
+  const net = netDateMs(v);
+  if (net !== null) return net;
+  if (typeof v === 'string') return dateTextMs(v, timeZone);
+  const at = new Date(v as number).getTime();
+  return Number.isNaN(at) ? null : at;
+};
+
+const toDate = (v: unknown, ctx: Pick<TransformContext, 'now' | 'timeZone'>): Date | null => {
+  if (v === 'now') return ctx.now();
+  const at = instantIn(v, ctx.timeZone);
+  return at === null ? null : new Date(at);
+};
+
+/** The clock a step reads and prints on: the zone its `time_zone` names, else the owner's, else — only on a host that does
+ *  not say whose clock it is — the machine's, written `''`. `null` when it names a zone the platform does not know (a typo,
+ *  or a Windows name such as "Pacific Standard Time"): refused, never replaced by another clock.
+ *
+ *  ⛔ It was the machine's whenever a step named none. A rented server runs in UTC, so 31 shipped recipes told an owner in
+ *  Los Angeles tomorrow's date every evening, and were right on the owner's own computer (2026-12-22). */
+export const clockOf = (named: unknown, ctx: Pick<TransformContext, 'timeZone'>): string | null => {
+  const zone = typeof named === 'string' ? named.trim() : '';
+  return zone === '' ? knownTimeZone(ctx.timeZone) ?? '' : knownTimeZone(zone) ?? null;
 };
 
 /** Normalise a RECENT epoch — unix-ms or unix-SECONDS — to unix-ms, for the
@@ -146,7 +181,7 @@ export const date_align: TransformFn = (p) => {
 /** Detects an explicit timezone designator on an ISO-8601-ish datetime: a
  *  trailing `Z` (UTC) or a `±HH:MM` / `±HHMM` offset. A bare date
  *  (`2026-07-04`) or an offset-less datetime (`2026-07-04T15:00:00`) has
- *  none — `new Date()` parses the latter as SERVER-local, so `require_offset`
+ *  none — whose three o'clock it is was never said, so `require_offset`
  *  callers reject it rather than silently anchoring to the wrong zone. */
 const hasTimezoneOffset = (raw: string): boolean =>
   /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw.trim());
@@ -161,7 +196,7 @@ export const parseInstantWithOffset = (raw: unknown): number | null => {
   return isNaN(d.getTime()) ? null : d.getTime();
 };
 
-export const date_parse: TransformFn = (p) => {
+const parsedMs: TransformFn = (p, ctx) => {
   // A nullish / empty input is "no date", NOT the Unix epoch. `new Date(null)`
   // coerces to epoch 0 — a VALID date — so without this guard an absent date
   // (e.g. an AI-extracted `due_date` that is null when unstated) would be
@@ -170,24 +205,45 @@ export const date_parse: TransformFn = (p) => {
   // footgun this closes.
   if (isNonDateValue(p.input)) return null;
   const raw = p.input as string;
+  const net = netDateMs(raw);
+  if (net !== null) return net;
   // D-193 `require_offset` — for an ABSOLUTE instant (an LLM filling a
   // reminder / schedule arg) the string MUST carry an explicit timezone
-  // offset; an offset-less value is ambiguous (parsed as server-local), so
+  // offset; an offset-less value is ambiguous (whose clock?), so
   // fail closed to null rather than schedule the wrong instant. Opt-in — the
   // default stays lenient for the many callers parsing already-anchored data.
   if (p.require_offset === true) return parseInstantWithOffset(raw);
   // D-315 slice 7 — a WALL CLOCK (a day, or a time with no offset) read in the
-  // zone the recipe names, usually `{{context.server.time_zone}}`, the owner's.
-  // Without it `new Date()` reads the SERVER PROCESS's clock: on a server in UTC
-  // a date-only stay was booked from the evening before, west of UTC. A value
-  // that carries its own offset keeps it. An unknown zone, or a wall clock that
-  // is not one, is null — never read in some other zone instead.
+  // zone the recipe names. A value that carries its own offset keeps it. An
+  // unknown zone, or a wall clock that is not one, is null — never read in some
+  // other zone instead.
+  // ⚠ A DAY differs with the zone named: `2026-12-22` is then that day's midnight
+  // THERE, and with none it is midnight UTC, a plain date. Text with a time and
+  // no offset is on the owner's clock when the recipe names none (2026-12-22).
   const zone = typeof p.time_zone === 'string' ? p.time_zone.trim() : '';
   if (zone.length > 0 && typeof raw === 'string' && !hasTimezoneOffset(raw)) {
     return zonedWallClockToEpochMs(raw, zone);
   }
-  const d = new Date(raw);
-  return isNaN(d.getTime()) ? null : d.getTime();
+  return instantIn(raw, ctx.timeZone);
+};
+
+/** Date text with a clock time, but for midnight written in UTC: recipes and other apps write a whole day that way, and the
+ *  task store reads it so (`dueTextMs`). */
+const namesATime = (text: string): boolean =>
+  /\d:\d{2}/u.test(text) && !/T00:00(?::00(?:\.0+)?)?(?:Z|[+-]00:?00)$/iu.test(text);
+
+/** `deadline: true` (2026-12-25) — a date that names a DAY or a TIME, kept so that every reader can tell which
+ *  (`due-day.ts`): midnight UTC is the whole day. So a day stays that day whatever zone the step names, and a time that falls
+ *  on midnight UTC is kept a millisecond past it.
+ *
+ *  ⛔ 4 pm in Los Angeles is midnight UTC in winter and 5 pm in summer. Without this, "by 5 pm" read on the owner's clock was
+ *  the whole of the NEXT day. */
+export const date_parse: TransformFn = (p, ctx) => {
+  if (p.deadline !== true || typeof p.input !== 'string') return parsedMs(p, ctx);
+  const text = p.input.trim();
+  if (DATE_ONLY.test(text)) return calendarDayMs(text);
+  const at = parsedMs(p, ctx) as number | null;
+  return at !== null && namesATime(text) ? timedDueMs(at) : at;
 };
 
 export const is_past: TransformFn = (p, ctx) => {
@@ -203,16 +259,6 @@ export const is_future: TransformFn = (p, ctx) => {
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-/** The zone a step names in `time_zone`: `''` when it names none, `null` when
- *  it names one the platform does not know — a typo, or a Windows name such as
- *  "Pacific Standard Time". An unknown zone is refused, never replaced by
- *  another clock, as `date_parse` refuses it. */
-const zoneParam = (v: unknown): string | null => {
-  const zone = typeof v === 'string' ? v.trim() : '';
-  if (zone === '') return '';
-  return zonedWallClockToEpochMs('2000-01-01', zone) === null ? null : zone;
-};
-
 interface WallClock {
   readonly year: number; readonly month: number; readonly day: number;
   readonly hour: number; readonly minute: number; readonly second: number;
@@ -227,9 +273,7 @@ const utcWallClock = (ms: number): WallClock => {
   };
 };
 
-/** The wall clock an instant shows in `zone` — or, when the step names no zone,
- *  on the server process's clock, which is all these transforms read before
- *  they took one (UTC on most servers). */
+/** The wall clock an instant shows on `zone`'s clock, or on the machine's for `''` (`clockOf`). */
 const wallClockAt = (ms: number, zone: string): WallClock => {
   if (zone !== '') return utcWallClock(ms + zoneOffsetMsAt(ms, zone));
   const d = new Date(ms);
@@ -254,24 +298,39 @@ const formatWallClock = (c: WallClock, fmt: string): string =>
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/u;
 
-/** 2026-10-07 — `time_zone` formats the instant on the owner's clock. Without
- *  one, `HH:mm` was the server PROCESS's time: on a server in UTC every event a
- *  brief listed was hours off for anyone west or east of it. A date with no
- *  time (`2026-10-07`) names a DAY, not an instant, and is that day in every
- *  zone (as the renderer shows it); `new Date()` read it as UTC midnight and
- *  printed the day before west of UTC. */
-export const date_format: TransformFn = (p) => {
+/** The most days `date_format` lists: a year. */
+const MOST_DAYS = 366;
+
+/** One clock and the same clock on the days after it. Counted by the calendar: a day of 23 or 25 hours is one day. */
+const formatDays = (first: WallClock, days: number, fmt: string): string =>
+  Array.from({ length: days }, (_, after) => {
+    const { year, month, day, weekday } = utcWallClock(Date.UTC(first.year, first.month - 1, first.day + after));
+    return formatWallClock({ ...first, year, month, day, weekday }, fmt);
+  }).join(', ');
+
+/** Prints the instant on the clock the step names, or on the owner's (`clockOf`).
+ *  A date with no time (`2026-10-07`) names a DAY, not an instant, and is that
+ *  day in every zone (as the renderer shows it); `new Date()` read it as UTC
+ *  midnight and printed the day before west of UTC.
+ *
+ *  ⚠ A plain date kept as a NUMBER, or as `…T00:00:00Z`, looks like any other
+ *  instant here: west of Greenwich it prints as the day before. Its step names
+ *  `time_zone: "UTC"`.
+ *
+ *  `days: 7` (2026-12-25) writes that day and the six after it, for an AI that has to say which day "by Friday" is. */
+export const date_format: TransformFn = (p, ctx) => {
   if (isNonDateValue(p.date)) return null;
-  const zone = zoneParam(p.time_zone);
+  const zone = clockOf(p.time_zone, ctx);
   if (zone === null) return null;
   const fmt = String(p.format ?? 'YYYY-MM-DD');
+  const days = p.days === undefined || p.days === null ? 1 : finiteNumber(p.days);
+  if (days === null || !Number.isInteger(days) || days < 1 || days > MOST_DAYS) return null;
   if (typeof p.date === 'string' && DATE_ONLY.test(p.date.trim())) {
     const day = calendarDayMs(p.date.trim());
-    return day === null ? null : formatWallClock(utcWallClock(day), fmt);
+    return day === null ? null : formatDays(utcWallClock(day), days, fmt);
   }
-  const d = new Date(p.date as string);
-  if (isNaN(d.getTime())) return null;
-  return formatWallClock(wallClockAt(d.getTime(), zone), fmt);
+  const at = instantIn(p.date, ctx.timeZone);
+  return at === null ? null : formatDays(wallClockAt(at, zone), days, fmt);
 };
 
 export const DATE_PERIODS = [
@@ -299,16 +358,18 @@ const isoDay = (dayMs: number): string => new Date(dayMs).toISOString().slice(0,
  *
  *  🔑 2026-10-07 — `time_zone` makes the days the owner's: `today` runs from
  *  their local midnight to the next, 23 or 25 hours across a change of clocks.
- *  Without one the days are UTC days, and for an owner in Los Angeles "today"
- *  began at 5 pm the day before: a morning brief listed last evening's events
- *  and missed tonight's. An unknown zone is `null`.
+ *  Without one the days are UTC days, on every server, and for an owner in Los
+ *  Angeles "today" began at 5 pm the day before: a morning brief listed last
+ *  evening's events and missed tonight's. An unknown zone is `null`.
+ *  ⚠ Not the owner's by default, as the other date steps are: UTC days are the
+ *  right ones for plain dates, which are kept as midnight UTC.
  *
  *  Returns `null` for unknown period names — the validator's enum catches
  *  this at publish time, but a defensive null lets recipes chain
  *  `skip_when: "{{step.period}} is_null"` if ever needed. */
 export const date_period: TransformFn = (p, ctx) => {
   const period = String(p.period);
-  const zone = zoneParam(p.time_zone);
+  const zone = clockOf(p.time_zone, {});
   if (zone === null) return null;
   // A `date` the step names but that is no date is refused, never read as now.
   const at = Object.prototype.hasOwnProperty.call(p, 'date') ? toDate(p.date, ctx) : ctx.now();
@@ -356,12 +417,10 @@ export const date_period: TransformFn = (p, ctx) => {
 };
 
 /** A number, a numeric string or a date string, as Unix ms; `null` otherwise. */
-const instantOf = (v: unknown): number | null => {
+const instantOf = (v: unknown, timeZone: string | undefined): number | null => {
   const n = finiteNumber(v);
   if (n !== null) return n;
-  if (typeof v !== 'string' || v.trim() === '') return null;
-  const ms = Date.parse(v);
-  return Number.isFinite(ms) ? ms : null;
+  return typeof v !== 'string' || v.trim() === '' ? null : dateTextMs(v, timeZone);
 };
 
 const ymd = (c: WallClock): string => `${c.year}-${pad2(c.month)}-${pad2(c.day)}`;
@@ -392,29 +451,30 @@ const hm = (c: WallClock): string => `${pad2(c.hour)}:${pad2(c.minute)}`;
  *  (a column may also read the path, `when.time`).
  *
  *  `null` when the event has no start, or the zone is unknown. With no zone,
- *  times are on the server process's clock, as `date_format`'s are. In `map`,
+ *  times are on the owner's clock, as `date_format`'s are. In `map`,
  *  `apply: "event_when"` with no `field` hands it each whole row. */
 export const EVENT_WHEN_PARTS = ['start', 'end', 'day', 'time', 'date_time', 'text'] as const;
 
-export const event_when: TransformFn = (p) => {
-  const when = eventWhen(p);
+export const event_when: TransformFn = (p, ctx) => {
+  const when = eventWhen(p, ctx.timeZone);
   if (when === null || p.part === undefined) return when;
   return (EVENT_WHEN_PARTS as readonly unknown[]).includes(p.part) ? when[p.part as typeof EVENT_WHEN_PARTS[number]] : null;
 };
 
 /** `event_when` without the transform shell, for the server's own projections
  *  (chat's `calendar.search` writes each event's `when` with it), so a recipe and
- *  the chat render one event the same way. */
-export const eventWhen = (p: Record<string, unknown>): {
+ *  the chat render one event the same way. `timeZone` is the owner's, for an
+ *  event whose caller names no zone. */
+export const eventWhen = (p: Record<string, unknown>, timeZone?: string): {
   start: number; end: number; day: string; time: string; date_time: string; text: string;
 } | null => {
   const event = p.event;
   if (event === null || typeof event !== 'object' || Array.isArray(event)) return null;
   const e = event as Record<string, unknown>;
-  const start_at = instantOf(e.start_at);
+  const start_at = instantOf(e.start_at, timeZone);
   if (start_at === null) return null;
-  const end_at = instantOf(e.end_at) ?? start_at;
-  const zone = zoneParam(p.time_zone);
+  const end_at = instantOf(e.end_at, timeZone) ?? start_at;
+  const zone = clockOf(p.time_zone, { timeZone });
   if (zone === null) return null;
 
   if (e.is_all_day === true || e.is_all_day === 1 || e.is_all_day === 'true') {

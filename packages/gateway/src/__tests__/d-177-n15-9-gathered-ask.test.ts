@@ -226,7 +226,7 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s gathered approval of the chat\'s 
     expect(ask.message.text.split('\n')[0]).toBe('The AI in your chat wants to add a task 3 times, all from this chat turn.');
     for (const title of ['Call Ann', 'Call Ben', 'Call Cara']) expect(ask.message.text).toContain(title);
     // Its kind, by the title, never the tool's id.
-    expect(ask.message.text).not.toContain('kind: task');
+    expect(ask.message.text).not.toMatch(/kind: task/iu);
     expect(ask.options.map((option) => option.id)).toEqual(['approve', 'allow_kind', 'deny']);
     // An approval of several takes no change to one of them.
     expect(ask.message.text).not.toContain('To change it first');

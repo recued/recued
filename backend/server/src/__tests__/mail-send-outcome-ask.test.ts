@@ -75,10 +75,13 @@ const setup = () => {
       replay: vi.fn(() => []),
       subscriberCount: vi.fn(() => 0),
     } as unknown as EventBus,
-    getExecuteDeps: () => undefined,
+    getExecuteDeps: () => ({ getDocumentReminders: () => ({ closeUnsent }) }) as never,
   });
   const claims = createMailSendClaimStore(db);
-  return { block, claims };
+  /** What the document reminders hear of an email that did not go out, with its claim as it stands then. */
+  const unsent: Array<[string, string | undefined]> = [];
+  const closeUnsent = async (id: string) => { unsent.push([id, claims.get(id)?.status]); };
+  return { block, claims, unsent };
 };
 
 /** An attempt that ENDED without learning whether it went out. */
@@ -169,6 +172,21 @@ describe('"Did this email go out?"', () => {
 
     expect(claims.get(RID)?.status).toBe('released');
     expect(retry(claims)).toMatchObject({ result: 'created', claim: { status: 'claimed' } });
+  });
+
+  it('⛔ "It did not" is told on, after the claim says so: a private link only that email carried is closed (2026-12-24)', async () => {
+    const { block, claims, unsent } = setup();
+    const answer = async (option: string) => {
+      await raiseMailSendOutcomeAsk({ notifier: block, claims, reconciliation_id: RID, now: NOW + 2_000 });
+      await block.submitAnswer({ ask_id: (await block.listOpenAsks())[0]!.ask_id, option, via: 'ui' });
+    };
+    unknownAttempt(claims);
+    await answer('not_sent');
+    expect(unsent).toEqual([[RID, 'released']]);
+    const { claim } = retry(claims);
+    claims.markUnknown({ reconciliation_id: RID, expected_revision: claim.revision, now: NOW + 61_000 });
+    await answer('went_out');
+    expect(unsent).toHaveLength(1);
   });
 
   it('"It went out" makes a retry report it as already sent', async () => {

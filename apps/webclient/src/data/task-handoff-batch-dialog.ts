@@ -2,10 +2,11 @@ import {
   TASK_HANDOFF_LIFETIME_MS, TASK_HANDOFF_NOTE_MAX, taskHandoffDueText, type Task,
   type TaskHandoffBatch, type TaskHandoffBatchCreateRequest, type TaskHandoffBatchReview, type TaskHandoffBatchReviewRequest,
 } from '@recued/contracts';
-import { RefPicker } from '@recued/ui-shared';
+import { RefPicker, counted } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { copyText } from '../shell/copy-text.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { paintSecretLink, secretToggleLabel, toggleSecretLink } from '../shell/secret-on-screen.js';
 import type { DataContactListCaller } from './bootstrap-data-route.js';
 import { contactRefOption, searchContactReferences } from './contact-reference-picker.js';
 
@@ -48,12 +49,18 @@ export const openTaskHandoffBatchDialog = (
   const linkLabel = doc.createElement('label');
   linkLabel.hidden = true;
   linkLabel.append('Shared response link', link);
-  setup.append(fields, guidance, linkLabel);
+  // The link paints its server's address and a mask until Show (`../shell/secret-on-screen.ts`).
+  const showLink = doc.createElement('button');
+  showLink.type = 'button';
+  showLink.hidden = true;
+  showLink.textContent = secretToggleLabel(false, 'the link');
+  showLink.addEventListener('click', () => toggleSecretLink(link, showLink));
+  setup.append(fields, guidance, linkLabel, showLink);
 
   const taskReview = doc.createElement('section');
   taskReview.className = 'task-handoff-review';
   const count = doc.createElement('h3');
-  count.textContent = `${tasks.length} selected tasks`;
+  count.textContent = counted(tasks.length, 'selected task');
   const list = doc.createElement('ul');
   list.setAttribute('role', 'list');
   list.setAttribute('aria-label', 'Selected tasks');
@@ -137,9 +144,11 @@ export const openTaskHandoffBatchDialog = (
       saved = result;
       const expires = new Date(result.expires_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
       fields.hidden = true;
-      guidance.textContent = `Link created for ${result.task_count} tasks. Expires ${expires}.`;
+      guidance.textContent = `Link created for ${counted(result.task_count, 'task')}. Expires ${expires}.`;
       linkLabel.hidden = !result.response_url;
-      link.value = result.response_url ?? '';
+      showLink.hidden = linkLabel.hidden;
+      paintSecretLink(link, result.response_url ?? '');
+      showLink.textContent = secretToggleLabel(false, 'the link');
       report(result.response_url ? '' : 'The link is unavailable. Check Reception settings.');
     } catch (error) {
       if (!ui.alive()) return;

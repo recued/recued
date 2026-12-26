@@ -81,6 +81,9 @@
 import {
   CONNECTION_VENDOR_ENTITIES,
   canonicalizeEmail,
+  isCommonSingleTokenWord,
+  namesSpelledBy,
+  startsUnspacedWord,
   type ConnectionVendorEntity,
 } from '@recued/contracts';
 import { piiEgress } from '@recued/gateway';
@@ -161,10 +164,12 @@ export const RECALL_WITHHELD_MESSAGE =
  *  prompt-cache extractors), so the digit-forms / canonical emails match EXACTLY what
  *  the store's `contact_phone_forms` / email PK hold — a drifted form would be a MISS
  *  = a leak. Names go through the A-C, not here, so the non-digit name tokens are
- *  dropped; only the digit-strings (forms) + canonical emails are kept. */
+ *  dropped; only the digit-strings (forms) + canonical emails are kept. A number is
+ *  read apart from the word it touches where words are written without spaces. */
 const extractIdentifierCandidates = (
-  text: string,
+  written: string,
 ): { emails: string[]; forms: string[] } => {
+  const text = written.replace(/(?<=\d)\p{L}|\p{L}(?=\d)/gu, (letter) => (startsUnspacedWord(letter) ? ` ${letter} ` : letter));
   const qctx = buildQueryContext({
     tokens: decomposeToTokens(text),
     phoneRuns: extractPhoneRuns(text),
@@ -348,7 +353,7 @@ export const createContactKnownValueIndexBuilder =
               // first/last name projects `meta.name = 'sales'`. Seeding it would
               // alias the bare word "sales" throughout recalled prose — corruption,
               // and B4 does not catch it (see `isSyntheticLocalPartName`).
-              if (isSyntheticLocalPartName(value, email)) continue;
+              if (isSyntheticLocalPartName(value, email)) { names.push(...namesSpelledBy(value)); continue; }
               if (isAllDigits(value)) continue;
               names.push(value);
             }

@@ -20,7 +20,7 @@ import {
 import {
   AI_AUTOMATION_RENT_ALWAYS_ASKS, AI_AUTOMATION_RENT_ASK_OPTIONS, AI_AUTOMATION_RENT_DENY_WORDS,
   AI_AUTOMATION_RENT_REMINDER_WORDS, aiAutomationRentAskMessage, aiAutomationRentAskRows, aiAutomationRentCaseKey,
-  aiAutomationRentNotice, aiAutomationRentOwes, aiAutomationRentReminderCall, aiAutomationRentReminderEmail,
+  aiAutomationRentCurrencyOf, aiAutomationRentNotice, aiAutomationRentOwes, aiAutomationRentReminderCall, aiAutomationRentReminderEmail,
   aiAutomationRentTenantOf, isAiAutomationRentCaseKey, parseAiAutomationRentAskPayload, type AiAutomationRentTenancy,
 } from '../ai-automation-rent.js';
 import { aiAutomationTurnSource } from '../ai-automation.js';
@@ -68,6 +68,14 @@ describe('D-410 slice 12e, its fourth part — the rent setting: one day of the 
     expect(parsed).toMatchObject({ ok: true, value: { tenant_requests: { rent: { from: 'gmail-main', currency: 'USD', due_day: 5 } } } });
   });
 
+  // 2026-12-24 — Rental Book keeps one currency for the whole pack, so an automation need not name one.
+  it('its currency left out, or blank, is none of its own', () => {
+    for (const currency of [{}, { currency: '' }, { currency: '  ' }]) {
+      expect(parseAiAutomationTenantRequestsSetting({ rent: { from: 'gmail-main', ...currency, due_day: 5 } }))
+        .toEqual({ setting: { rent: { from: 'gmail-main', due_day: 5 } } });
+    }
+  });
+
   it('refuses a day no month always has, a currency that is not a code, no mailbox, or anything more', () => {
     const refused = (rent: unknown): string | undefined => {
       const parsed = parseAiAutomationTenantRequestsSetting({ rent });
@@ -76,12 +84,12 @@ describe('D-410 slice 12e, its fourth part — the rent setting: one day of the 
     for (const due_day of [0, 29, 31, 1.5, '1', -1]) {
       expect(refused({ from: 'gmail-main', currency: 'GBP', due_day })).toBe('tenant_requests.rent.due_day is a day of the month, 1 to 28');
     }
-    for (const currency of [undefined, '', 'pounds', '£', 'GB', 12]) {
+    for (const currency of ['pounds', '£', 'GB', 12, null, ['GBP']]) {
       expect(refused({ from: 'gmail-main', currency })).toBe('tenant_requests.rent.currency is a currency\'s three-letter code, such as GBP');
     }
     expect(refused({ currency: 'GBP' })).toBe('tenant_requests.rent.from must name a mailbox');
     expect(refused({ from: 'gmail-main', currency: 'GBP', amount: '950' })).toBe('tenant_requests.rent does not take amount');
-    expect(refused('GBP')).toBe('tenant_requests.rent must be an object: the mailbox its reminders go from, and your currency');
+    expect(refused('GBP')).toBe('tenant_requests.rent must be an object: the mailbox its reminders go from');
     expect(parseAiAutomationTenantRequestsSetting({ rents: {} })).toEqual({ error: 'tenant_requests does not take rents' });
   });
 });
@@ -343,15 +351,32 @@ describe('the reminder: Recued\'s fixed words from the statement, to the tenant\
     expect(aiAutomationRentReminderEmail({ tenancy: TENANCY, currency: 'GBP', due_on: '2026-12-01', reminder: 1 })).toEqual({
       subject: 'Rent reminder: Flat 2, Harbour House',
       body: 'Hello Ana Lima,\n\nThis is a reminder that the rent for Flat 2, Harbour House was due on 1 December 2026, and your'
-        + ' statement shows £950.00 owing.\n\nIf you have already paid it, thank you, and please reply to let us know.',
+        + ' statement shows £950.00 owing.\n\nIf you have already paid it, thank you, and please reply to say so.',
     });
-    expect(aiAutomationRentReminderEmail({ tenancy: TENANCY, currency: 'GBP', due_on: '2026-12-01', reminder: 2, voice: 'owner' })?.body)
+    expect(aiAutomationRentReminderEmail({ tenancy: TENANCY, currency: 'GBP', due_on: '2026-12-01', reminder: 2 })?.body)
       .toBe('Hello Ana Lima,\n\nThis is a reminder that the rent for Flat 2, Harbour House was due on 1 December 2026, and your'
-        + ' statement still shows £950.00 owing. Could you let me know when it will be paid?\n\nIf you have already paid it,'
-        + ' thank you, and please reply to let me know.');
+        + ' statement still shows £950.00 owing. Could you reply with the day it will be paid?\n\nIf you have already paid'
+        + ' it, thank you, and please reply to say so.');
     // Without a name or a unit, it says neither.
     expect(aiAutomationRentReminderEmail({ tenancy: { balance: '20' }, currency: 'EUR', due_on: '2026-12-01', reminder: 1 }))
       .toMatchObject({ subject: 'Rent reminder', body: expect.stringMatching(/^Hello,\n\nThis is a reminder that your rent was due on/u) });
+  });
+
+  // 2026-12-24 — Rental Book's owner says their currency there once, for every page of the pack and for this.
+  it('is in the automation\'s own currency, else the one Rental Book keeps; said nowhere, its amount has two decimals and no sign', () => {
+    const book = { ...TENANCY, balance: '1950.5000', currency: 'GBP' };
+    expect(aiAutomationRentCurrencyOf({ currency: 'EUR' }, book)).toBe('EUR');
+    expect(aiAutomationRentCurrencyOf({}, book)).toBe('GBP');
+    // Its rent turned off since, or its tenancy not read.
+    expect(aiAutomationRentCurrencyOf(undefined, book)).toBe('GBP');
+    expect(aiAutomationRentCurrencyOf({ currency: 'EUR' }, undefined)).toBe('EUR');
+    expect(aiAutomationRentCurrencyOf({}, TENANCY)).toBeUndefined();
+    const said = (currency: string | undefined) =>
+      aiAutomationRentReminderEmail({ tenancy: book, currency, due_on: '2026-12-01', reminder: 1 })!.body;
+    expect(said('GBP')).toContain('your statement shows £1,950.50 owing.');
+    expect(said(undefined)).toContain('your statement shows 1,950.50 owing.');
+    expect(aiAutomationRentNotice(book, undefined, 'x', false).text)
+      .toBe('The rent for Flat 2, Harbour House (Ana Lima, 1,950.50 owing) needs you: x.');
   });
 
   it('owing is a balance above nothing; the tenant is their email when an email can go to it', () => {
@@ -371,7 +396,7 @@ describe('the reminder: Recued\'s fixed words from the statement, to the tenant\
     expect(call.settles).toBe('rent_reminder:rc_01HZY3K8Q2@2026-12-01#2');
     expect(call.settles).toBe(aiAutomationRentReminderSettles(CONTRACT, '2026-12-01', 2));
     expect(call.send_rule).toBeUndefined();
-    expect(call.rows?.map((row) => row.label)).toEqual(['Reminder', 'AI line', 'To', 'Subject', 'Tenancy', 'Which']);
+    expect(call.rows?.map((row) => row.label)).toEqual(['Reminder', 'Ends with', 'To', 'Subject', 'Tenancy', 'Which']);
     expect(call.rows?.at(-1)).toEqual({ label: 'Which', value: 'Reminder 2 of 2 for the rent due on 1 December 2026' });
     expect(call.rows?.find((row) => row.label === 'Tenancy')?.value).toBe('Flat 2, Harbour House, Ana Lima');
   });

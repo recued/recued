@@ -82,6 +82,10 @@ export interface ScheduleStore {
     // pre-approval's lifecycle revision for what is not a change to
     // what was reviewed.
     | 'missed_answer' | 'mailbox_sync_skip'
+    // The run its last status is about, when that run waits for an answer.
+    | 'held_run_id'
+    // Where its missed runs are counted from (`settlePastSundays`): not reviewed material either.
+    | 'recurrence_effective_at'
   >>): void;
 }
 
@@ -309,6 +313,8 @@ export const createScheduleStore = (
           ...patch,
           ...(rollPrev ? { prev_run_at: schedule.last_run_at ?? null } : {}),
         };
+        // It belongs to the status it came with, never to the next one.
+        if (patch.last_status !== undefined && patch.held_run_id === undefined) delete updated.held_run_id;
         if (rollPrev && updated.skipped_occurrences?.length) {
           const latest = updated.skipped_occurrences.at(-1);
           // A fixed local minute can repeat after a clock change.

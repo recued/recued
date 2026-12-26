@@ -1,4 +1,5 @@
 import { RpcError } from './rpc/types.js';
+import { preferenceFields } from './mail-follow-up-fields.js';
 import { canonicalizeEmail, parseAddress } from './contact.js';
 import { readMailFollowUpTaskContinuation, type MailFollowUpTaskContinuation } from './mail-follow-up-task.js';
 import { readMailFollowUpWaitingFor, type MailFollowUpWaitingFor } from './mail-follow-up-recipient.js';
@@ -22,7 +23,7 @@ export const mailFollowUpRecipientReason = (to: readonly string[], cc: readonly 
 export const parseMailFollowUpPreference = (raw: unknown): MailFollowUpPreference => {
   const value = raw as Record<string, unknown> | null;
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(key => !['after_ms', 'notify_on_reply', 'continue_task', 'waiting_for'].includes(key))
+    || Object.keys(value).some(key => !preferenceFields.includes(key))
     || !Number.isSafeInteger(value.after_ms) || (value.after_ms as number) < 3600_000 || (value.after_ms as number) > 30 * 86400000
     || value.notify_on_reply !== undefined && typeof value.notify_on_reply !== 'boolean'
     || value.continue_task !== undefined && !readMailFollowUpTaskContinuation(value.continue_task)

@@ -95,16 +95,17 @@ export const openAskKindApproval = (
     box.checked = true;
     box.setAttribute(ASK_KIND_CHOICE_ATTR, ask.ask_id);
     box.addEventListener('change', () => paint());
-    const rows = ask.details ?? [];
-    const short = rows.filter((row) => row.ai_written !== true);
-    const written = rows.filter((row) => row.ai_written === true);
+    const rows = (ask.details ?? []).filter((row) => row.detail !== true);
+    const long = (row: (typeof rows)[number]): boolean => row.ai_written === true || row.value.length > 120;
+    const short = rows.filter((row) => !long(row));
+    const written = rows.filter(long);
     const name = doc.createElement('span');
     // What tells one ask from another: its own rows (to whom, which thread), else its title.
     name.textContent = short.length > 0 ? short.map((row) => `${row.label}: ${row.value}`).join(' · ')
       : ask.title?.trim() || 'This ask';
     label.append(box, name);
     item.appendChild(label);
-    // What the AI wrote, whole, as its card shows it; an ask with no rows, its own words.
+    // What the AI wrote, and any long text, whole, as its card shows it; an ask with no rows, its own words.
     const blocks = written.length > 0 ? written.map((row) => ({ label: row.label, value: row.value }))
       : rows.length === 0 ? [{ label: '', value: ask.text }] : [];
     for (const block of blocks) {

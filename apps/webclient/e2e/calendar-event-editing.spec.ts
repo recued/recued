@@ -59,7 +59,7 @@ test('reschedules only the opened Google occurrence and checks a lost save reply
   await page.getByRole('button', { name: 'Edit this occurrence', exact: true }).click();
   const editor = page.locator('.calendar-event-editor');
   await expect(editor.getByText('This occurrence', { exact: true })).toBeVisible();
-  await expect(editor.getByText('Google will be asked to notify existing guests.', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Google will be asked to notify existing guests, unless only the alert changes.', { exact: true })).toBeVisible();
   await field(page, 'start').fill('2026-10-29T09:00');
   await field(page, 'end').fill('2026-10-29T10:00');
   const start_at = Date.parse('2026-10-29T16:00:00Z');
@@ -70,7 +70,7 @@ test('reschedules only the opened Google occurrence and checks a lost save reply
   await page.evaluate(() => window.__calendarEvent.loseNextReply());
   const save = editor.getByRole('button', { name: 'Save this occurrence', exact: true });
   await save.scrollIntoViewIfNeeded();
-  await expect(editor.getByText('Google will be asked to notify existing guests.', { exact: true })).toBeInViewport();
+  await expect(editor.getByText('Google will be asked to notify existing guests, unless only the alert changes.', { exact: true })).toBeInViewport();
   await save.click();
   await editor.getByRole('button', { name: 'Check saved event', exact: true }).click();
   await expect(page.locator('.calendar-event-notice')).toHaveText('Your changes are saved.');
@@ -85,6 +85,9 @@ test('reviews and cancels one Google occurrence and checks a lost reply without 
   await boot(page, 'cancellable-google-occurrence');
   const openReview = async () => {
     await page.locator('.calendar-event-more summary').click();
+    // The menu is as wide as its labels, not as the button that opens it.
+    expect(await page.locator('.calendar-event-more > div button').evaluateAll(
+      buttons => buttons.filter(button => button.scrollWidth > button.clientWidth).map(button => button.textContent))).toEqual([]);
     await clickActionGlyph(page, page.getByRole('button', { name: 'Cancel this occurrence', exact: true }));
     return page.getByRole('region', { name: 'Cancel this occurrence', exact: true });
   };
@@ -128,7 +131,7 @@ test('keeps the desktop edit and recovery actions visible through a resize and a
   const description = field(page, 'description');
   await expect(save).toBeInViewport({ ratio: 0.95 });
   await expect(cancel).toBeInViewport({ ratio: 0.95 });
-  await expect(editor.getByText('Google is asked to notify existing guests.', { exact: false }))
+  await expect(editor.getByText('Google is asked to notify existing guests, unless only the alert changes.', { exact: false }))
     .toBeInViewport({ ratio: 0.95 });
   await field(page, 'location').fill('Room 7');
   await description.fill('Bring the revised delivery plan.');
@@ -499,7 +502,7 @@ test('reviews an Outlook time proposal in the meeting’s zone and submits it on
   const times = dialog.getByRole('region', { name: 'Suggested times' });
   await times.getByRole('button').first().click();
   await expect(start).toHaveValue('2026-10-28T10:15');
-  await expect(dialog.getByRole('status')).toContainText('11:15:00');
+  await expect(dialog.getByRole('status')).toContainText('11:15 AM');
   await dialog.getByLabel('Note to organizer (optional)', { exact: true }).fill('Could we meet at 10:15?');
   expect(await page.evaluate(() => window.__calendarEvent.responses)).toHaveLength(0);
   const send = dialog.getByRole('button', { name: 'Send proposal', exact: true });

@@ -19,7 +19,10 @@ export const renderPromptSearch = (state: PromptSearchState | undefined, actionA
     ${state.unsupported ? '<p class="rq-hint" role="status">Saved scheduled prompt search is unavailable on this server.</p>' : state.error ? `<p class="rq-error" role="alert">${e(state.error)}</p>` : ''}
     ${error ? `<p class="rq-error" role="alert" tabindex="-1" data-prompt-search-error>${e(error)}</p>` : ''}
     <div ${SEARCH_PROMPT_BULK_SLOT}></div>
-    ${state.matches.map(row => {
+    ${state.matches.map((row, index) => {
+      const sameTitle = state.matches.some(other => other !== row && other.title === row.title);
+      const timing = promptSearchTimingText(row, state.query);
+      const label = sameTitle ? `${row.title}, ${timing}, result ${index + 1}` : row.title;
       const passage = selectSearchPassage(row.prompt, state.query, 220);
       const snippet = (passage.start ? '…' : '') + passage.text.slice(passage.start, passage.end) + (passage.end < passage.text.length ? '…' : '');
       const chip = promptScheduleChip(row), base = row.enabled ? 'Active' : row.mode === 'one_shot' && row.last_run_at !== null ? 'No future runs' : 'Paused';
@@ -29,9 +32,9 @@ export const renderPromptSearch = (state: PromptSearchState | undefined, actionA
         timeZone: row.time_zone, year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'shortOffset',
       }))}</time>` : '';
       return `<article class="rq-row"><div ${SEARCH_PROMPT_SELECT_SLOT}="${e(row.schedule_id)}"></div><a class="rq-row-btn" href="${e(promptScheduleHref(row.schedule_id))}" ${e(actionAttr)}="${SEARCH_OPEN_PROMPT}"
-        ${SEARCH_PROMPT_ID}="${e(row.schedule_id)}" ${SEARCH_PROMPT_REVISION}="${row.revision}" aria-label="Open scheduled prompt ${e(row.title)}" aria-describedby="${e(timingId)}"${opening || pending || writing ? ' aria-disabled="true"' : ''}>
+        ${SEARCH_PROMPT_ID}="${e(row.schedule_id)}" ${SEARCH_PROMPT_REVISION}="${row.revision}" aria-label="Open scheduled prompt ${e(label)}" aria-describedby="${e(timingId)}"${opening || pending || writing ? ' aria-disabled="true"' : ''}>
         <span class="rq-row-title">${renderSearchHighlights(row.title, state.query)}</span><span class="rq-row-excerpt">${renderSearchHighlights(snippet, state.query)}</span>
-        <span class="rq-row-when rq-row-cadence" id="${e(timingId)}">${renderSearchHighlights(promptSearchTimingText(row, state.query), state.query)}</span>
+        <span class="rq-row-when rq-row-cadence" id="${e(timingId)}">${renderSearchHighlights(timing, state.query)}</span>
         <span class="rq-row-when">${e(status)}${next}</span></a></article>`;
     }).join('')}
     ${state.loaded && !state.matches.length && !state.error && !pending ? '<p class="rq-hint">No saved scheduled prompts match this search.</p>' : ''}

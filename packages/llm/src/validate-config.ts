@@ -101,8 +101,16 @@ const parseModalities = (v: unknown, field: string): Modalities => {
   return out;
 };
 
-/** Validate an LLMSlot or null. Returns the canonicalized value. Throws with
- *  a field path like `slot_1.provider` on failure. */
+const accountRef = (v: Record<string, unknown>, field: string): { ai_connection_id?: string } => {
+  if (v.ai_connection_id === undefined) return {};
+  if (field === 'embeddings_slot' || field === 'transcription_slot' || v.api_key !== ''
+    || typeof v.ai_connection_id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v.ai_connection_id)) {
+    throw new LLMConfigValidationError(field + '.ai_connection_id', 'choose either an AI account or a key for a chat model');
+  }
+  return { ai_connection_id: v.ai_connection_id };
+};
+
+/** Validate and canonicalize a slot, keeping account references out of non-chat APIs. */
 const parseSlot = (v: unknown, field: string): LLMSlot | null => {
   if (v === null) return null;
   if (!isObject(v)) {
@@ -118,7 +126,7 @@ const parseSlot = (v: unknown, field: string): LLMSlot | null => {
   if (!isString(v.api_key)) {
     throw new LLMConfigValidationError(`${field}.api_key`, 'must be a string');
   }
-  const out: LLMSlot = { provider: v.provider, model: v.model, api_key: v.api_key };
+  const out: LLMSlot = { provider: v.provider, model: v.model, api_key: v.api_key, ...accountRef(v, field) };
   // Display only (see `LLMSlot.provider_name`). Blank reads as absent, so
   // clearing the field in Settings clears the name rather than storing "".
   if (v.provider_name !== undefined) {
@@ -216,7 +224,7 @@ const parseApiEntry = (v: Record<string, unknown>, field: string): FreePoolApiEn
   }
   const out: FreePoolApiEntry = {
     id: v.id, type: 'api', provider: v.provider, model: v.model, api_key: v.api_key,
-    speed: v.speed, supports_json: v.supports_json, enabled: v.enabled,
+    speed: v.speed, supports_json: v.supports_json, enabled: v.enabled, ...accountRef(v, field),
   };
   if (v.base_url !== undefined) {
     if (!isString(v.base_url)) throw new LLMConfigValidationError(`${field}.base_url`, 'must be a string');

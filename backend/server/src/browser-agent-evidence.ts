@@ -1,5 +1,5 @@
-import { BROWSER_DATA_REF, BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, isBrowserReadState, isBrowserSourceIssues, isBrowserPostActionState, isBrowserExtractionTargets, parseBrowserActSteps, readBrowserFailure,
-  type BrowserPostActionState, type BrowserConditionFailure, type BrowserReadinessFailure, type BrowserFailureObservation, type BrowserControlCorrection, BROWSER_TOOLKIT_RECIPE_SLUGS } from '@recued/contracts';
+import { BROWSER_DATA_REF, BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, bridgeElementChangedMessage, isBrowserReadState, isBrowserSourceIssues, isBrowserPostActionState, isBrowserExtractionTargets, parseBrowserActSteps, readBrowserFailure,
+  type BrowserPostActionState, type BrowserConditionFailure, type BrowserReadinessFailure, type BrowserFailureObservation, type BrowserControlCorrection, type BrowserFailureDetails, BROWSER_TOOLKIT_RECIPE_SLUGS } from '@recued/contracts';
 import { browserAgentGuidance } from './browser-agent-guidance.js';
 import { collectionSourceCounts } from './bridges/browser-data-store.js';
 
@@ -65,15 +65,115 @@ const factualFailureMessage = (message: string): string => {
   return prefix + body;
 };
 
+// Only Bridge's unquoted destination descriptions establish an address change.
+// Two identical quoted labels can also mean that a different attribute changed.
+const linkRefusalMessage = (error: Record<string, unknown>): string | undefined => {
+  if (error.code !== 'DOM_SELECTOR_NOT_FOUND' || typeof error.message !== 'string' || !object(error.source)
+    || !['dom-act', 'dom-click'].includes(String(error.source.ingredient_slug))) return;
+  const match = /^(Stopped at step \d+ of \d+: )?(e\d+) now shows /.exec(error.message);
+  if (!match) return;
+  const [, prefix = '', ref] = match;
+  const raw = prefix + bridgeElementChangedMessage(ref!, 'a different link destination', 'the original one');
+  if (!error.message.startsWith(raw)) return;
+  return prefix + `The destination of link ${ref} changed. Nothing was clicked in this step.` + error.message.slice(raw.length);
+};
+
+// Chat's appearance rewrite (`dialogAppearance` in browser-tool-arguments.ts)
+// puts this probe before a plain opening click. browser-dialog-recovery.test.ts
+// builds the stop from the probe the rewrite inserts, so the two cannot drift.
+const clearPageProbe = { selector: 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]', timeout_ms: 1 } as const;
+
+// Explain the check separately from the operation. Only the validated host
+// observation for this result can establish a readable dialog. A page cover
+// can also restrict control scope, but has a different outline header.
+function browserCheckMessage(message: string, details: BrowserFailureDetails): string | undefined {
+  const { batch_progress: batch, check_failure: check, click_obstruction: obstruction, post_action: post } = details;
+  if (!batch) return;
+  const prefix = `Stopped at step ${batch.failed_step} of ${batch.total_steps}: `;
+  if (!message.startsWith(prefix)) return;
+  const effect = batch.effects.find(item => item.step === post?.after_step);
+  const observation = post ?? details.failure_observation;
+  const view = observation?.view_status === 'fresh' && observation.current_page === batch.current_page
+    && batch.page_state === 'ready' && observation.view?.read_state.loading === false ? observation.view : undefined;
+  const dialog = view && (view.control_evidence?.scope === 'dialog' || view.interaction_targets?.scope === 'dialog')
+    && view.outline.startsWith('(A dialog is open');
+  const location = post ? 'browser_state.view' : 'browser_observation.view';
+  const readback = `A dialog is open. Read its displayed values in ${location} before acting again`;
+  const verify = `If verifying, compare the displayed values in ${location} with the request and answer if complete`;
+  // A dialog already on screen stops the rewritten batch at its probe, before
+  // the click. The probe's own visible count is the evidence; a non-modal
+  // dialog has no dialog header in the outline. Report it as the covered
+  // click it replaces, not as a wait the model did not write.
+  if (check?.until === 'gone' && check.selector === clearPageProbe.selector && check.timeout_ms === clearPageProbe.timeout_ms
+    && check.step === 1 && batch.failed_step === 1 && batch.total_steps === 4 && batch.completed_steps.length === 0
+    && batch.effects.length === 0 && !post && !obstruction && check.match_state === 'present' && (check.match_counts?.visible ?? 0) > 0) {
+    const original = prefix + `within ${check.timeout_ms / 1000} seconds “${check.selector}” did not go`;
+    if (!message.startsWith(original)) return;
+    const observed = details.failure_observation;
+    const fresh = observed?.view_status === 'fresh' && observed.current_page === batch.current_page;
+    return prefix + 'A dialog is already open, so the click did not run. ' + (fresh ? `${verify}. ` : '')
+      + 'If it blocks the task, close or answer it first as authorized' + message.slice(original.length);
+  }
+  // Chat's disappearance rewrite (`dialogDisappearance`) puts the same
+  // candidates in place of the `[dialog]` the model wrote after its action.
+  // Report the dialog that stayed, not a selector the model did not write.
+  if (check?.until === 'gone' && check.selector === clearPageProbe.selector && check.timeout_ms > clearPageProbe.timeout_ms) {
+    const seconds = check.timeout_ms / 1000;
+    const original = prefix + `within ${seconds} seconds “${check.selector}” did not go`;
+    if (!message.startsWith(original)) return;
+    return prefix + `The dialog was still open at the end of the ${seconds}-second wait`
+      + (view ? `. Read it in ${location} before acting again` : '') + message.slice(original.length);
+  }
+  if (check?.until === 'shown' && check.match_state === 'absent' && !check.selector_truncated && !check.text_truncated) {
+    const seconds = check.timeout_ms / 1000;
+    const predicate = `“${check.selector}”${check.text === undefined ? '' : ` holding “${check.text}”`}`;
+    const original = prefix + `within ${seconds} seconds ${predicate} did not show`;
+    if (!message.startsWith(original)) return;
+    const ran = post?.action_status === 'acknowledged' && post.check_status === 'failed'
+      && effect && effect.attempted > 0 && effect.attempted === effect.acknowledged;
+    // Only tie the advice to a click when the completed step and the
+    // observed target agree. The dialog may have been open before the click.
+    const ref = ran && post.transition === 'same_document' && post.after_step === batch.failed_step - 1
+      && batch.completed_steps.includes(post.after_step) ? post.target?.ref : undefined;
+    const clicked = dialog && ref && message.slice(original.length).startsWith(`. Done: ${batch.failed_step - 1}. clicked ${ref}.`);
+    const next = clicked ? `. The click ran. A dialog is open. ${verify}. Otherwise send only the remaining steps inside the dialog, without the click`
+      : dialog ? `. ${ran ? 'The action ran. ' : ''}${readback}` : view ? `. Check ${location} before retrying` : '';
+    return prefix + `CSS selector “${check.selector}” matched no element at the end of the ${seconds}-second wait`
+      + next + message.slice(original.length);
+  }
+  if (!obstruction || !dialog || post?.action_status !== 'refused' || post.after_step !== batch.failed_step
+    || post.transition !== 'same_document' || effect?.acknowledged !== 0
+    || post.target && obstruction.target.ref !== post.target.ref) return;
+  const { tag, role } = obstruction.blocker;
+  if (tag !== 'dialog' && role !== 'dialog' && role !== 'alertdialog') return;
+  const old = /^Something else on the page covers it(?: \(“.{1,80}”\))?(?:, and still did after \d+ s)?, so it was not clicked\. Close or answer that first\./u
+    .exec(message.slice(prefix.length));
+  if (!old) return;
+  // The adapter wrote this warning before it obtained the fresh same-document
+  // read. Keep the progress receipt and drop only that superseded warning.
+  const warning = ` The attempted or last observed page handle was ${post.current_page}; its current document is unverified. `;
+  const receipt = message.slice(prefix.length + old[0].length).split(warning, 1)[0];
+  return prefix + `The covered control was not clicked. A dialog is open. ${verify}. `
+    + 'If it blocks the task, close or answer it first as authorized.' + receipt;
+}
+
 const factualFailures = <T extends Record<string, unknown>>(result: T): T => {
   if (result.success !== false || !Array.isArray(result.errors)) return result;
   const messages = new Map<string, string>();
+  const batchMessages = new Map<string, string>();
   let changed = false;
   const errors = result.errors.map(error => {
     if (!object(error) || !object(error.source) || !['dom-act', 'dom-click', 'dom-write', 'dom-wait', 'dom-scroll', 'dom-inspect',
       'dom-table', 'dom-open', 'dom-tabs', 'dom-download', 'dom-screenshot'].includes(String(error.source.ingredient_slug))) return error;
     const failure = readBrowserFailure({ code: error.code, browser_failure: { slug: error.source.ingredient_slug, details: error.details } });
-    let message = typeof error.message === 'string' ? factualFailureMessage(error.message) : error.message;
+    let message = linkRefusalMessage(error) ?? (typeof error.message === 'string' ? factualFailureMessage(error.message) : error.message);
+    if (failure && typeof message === 'string') {
+      const explained = browserCheckMessage(message, failure.details);
+      if (explained) {
+        message = explained;
+        if (typeof error.error_id === 'string') batchMessages.set(error.error_id, explained);
+      }
+    }
     const correction = failure?.details.control_correction;
     if (correction && typeof message === 'string' && /^(Stopped at step \d+ of \d+: )?In the fresh read, /.test(message)) {
       message = `The refusal's observation identified ${correction.ref} as a ${correction.kind}${correction.name ? ` named ${JSON.stringify(correction.name)}` : ''}, not an editable field. Typing was not sent. Supported action: click.`;
@@ -88,8 +188,16 @@ const factualFailures = <T extends Record<string, unknown>>(result: T): T => {
       ...(omit ? { details: { ...failure!.details, batch_progress: facts } } : {}) };
   });
   if (!changed) return result;
-  return { ...result, errors, ...(Array.isArray(result.steps) ? { steps: result.steps.map(step => object(step)
-    && typeof step.error === 'string' && messages.has(step.error) ? { ...step, error: messages.get(step.error) } : step) } : {}) };
+  return { ...result, errors, ...(Array.isArray(result.steps) ? { steps: result.steps.map(step => {
+    if (!object(step)) return step;
+    if (typeof step.error === 'string' && messages.has(step.error)) return { ...step, error: messages.get(step.error) };
+    if (object(step.error) && typeof step.error.message === 'string' && messages.has(step.error.message)) {
+      const message = linkRefusalMessage(step.error)
+        ?? (typeof step.error.error_id === 'string' ? batchMessages.get(step.error.error_id) : undefined);
+      if (message) return { ...step, error: { ...step.error, message } };
+    }
+    return step;
+  }) } : {}) };
 };
 
 /** Use one complete page-text capture per destination. A recurring table
@@ -155,9 +263,9 @@ export function missingBrowserTableTitles(tabs: unknown, stepCount: number): str
     table === 'absent' && title && reads.filter(read => read.title === title).length === 1 ? [title] : []);
 }
 
-/** A bounded agent-facing header from host browser evidence. Never scans page
- * strings, captured values, arbitrary data results or another recipe's output.
- * The original run and its audit are not mutated. */
+/** A bounded agent-facing header from host browser evidence. Dialog scope
+ * also requires the host's outline header. Never infer a result from page
+ * text or captured values. The original run and its audit are not mutated. */
 export const projectBrowserAgentEvidence = <T>(input: T): T => {
   if (!object(input) || typeof input.recipe_id !== 'string'
     || !BROWSER_TOOLKIT_RECIPE_SLUGS.has(input.recipe_id)) return input;

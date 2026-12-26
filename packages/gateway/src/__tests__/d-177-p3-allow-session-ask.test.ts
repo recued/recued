@@ -124,6 +124,14 @@ describe('D-177 P3 buildPreflightAsk allow_session option', () => {
     expect(ask.handler.payload.session_grant).toBe(sessionGrant);
     expect(ask.handler.payload.session_grant_decision_version).toBe(1);
   });
+
+  // 2026-12-25 — thirty days read as "720 hours".
+  it('says how long in the words a person counts it in', () => {
+    for (const [ttl_ms, said] of [[90_000, '2 minutes'], [3_600_000, '1 hour'], [86_400_000, '24 hours'], [2 * 86_400_000, '2 days'], [30 * 86_400_000, '30 days'], [30 * 86_400_000 + 3_600_000, '721 hours']] as const) {
+      const ask = buildPreflightAsk({ checkpoint: checkpoint(), context: askContext({ session_grant: { ...sessionGrant, ttl_ms } }) });
+      expect(ask.message.text).toContain(`up to 5 more times within ${said} without`);
+    }
+  });
 });
 
 describe('D-177 P3 createPreflightAnswerHandler allow_session threading', () => {

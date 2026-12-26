@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bridgeElementChangedMessage, type BridgeAction, type BridgeCommand } from '@recued/contracts';
+import { bridgeElementChangedMessage, isBridgeRefChanged, type BridgeAction, type BridgeCommand } from '@recued/contracts';
 import { buildActionExecutor, type BridgeBrowserApi } from '../actions/executor.js';
 import { clickPageElement } from '../actions/page-fields.js';
 import { rebindPageRef } from '../actions/page-rebind.js';
@@ -37,23 +37,136 @@ describe('reference retry identity', () => {
       getBoundingClientRect: () => ({ width: 0, height: 0 }),
       click() { clicks.push(this.row); },
     });
+    const other = control('Ada Delete');
     const original = control('Bob Delete');
-    let shown = [original];
+    let shown = [other, original];
     const doc = { documentElement: { hasAttribute: () => false }, querySelectorAll: () => shown, defaultView: {} };
     const print = (element: ReturnType<typeof control>) => ({ tag: 'button', type: 'button', role: 'button',
       label: 'Delete', text: 'Delete', row: element.row.toLowerCase(), shows: 'Delete', in: element.row });
-    const seen = new WeakMap([[original, print(original)]]);
-    Object.assign(original, { ownerDocument: doc });
+    const seen = new WeakMap(shown.map(button => [button, print(button)] as const));
+    for (const button of shown) Object.assign(button, { ownerDocument: doc });
     vi.stubGlobal('document', doc);
     vi.stubGlobal('location', { href: url });
-    vi.stubGlobal('recuedPageRefs', { next: 3, byRef: new Map([['e2', original]]),
-      byElement: new WeakMap([[original, 'e2']]), seen, print });
-    return { original, clicks, replace() {
+    vi.stubGlobal('recuedPageRefs', { next: 3, byRef: new Map([['e1', other], ['e2', original]]),
+      byElement: new WeakMap([[other, 'e1'], [original, 'e2']]), seen, print });
+    return { original, other, clicks, replace() {
       const replacement = control('Bob Delete');
       Object.assign(replacement, { ownerDocument: doc });
       shown = [replacement];
     } };
   };
+
+  const link = (href: string) => ({
+    href, isConnected: true, localName: 'a', id: '', textContent: 'View record', shadowRoot: null,
+    getAttribute(name: string) { return name === 'href' ? this.href : null; },
+    checkVisibility: () => true, matches: () => false, closest: () => null,
+  });
+
+  it('only recovers a detached link at the address seen before the page rewrote it', () => {
+    const original = link('/records/7');
+    const byRef = new Map([['e2', original]]);
+    vi.stubGlobal('recuedPageRefs', { byRef, byElement: new WeakMap([[original, 'e2']]),
+      seen: new WeakMap([[original, { href: original.href }]]) });
+    original.href = '/records/8';
+    original.isConnected = false;
+    const shown = [link(original.href)];
+    vi.stubGlobal('document', { querySelectorAll: () => shown });
+
+    expect(rebindPageRef('e2', true)).toEqual({ stale: true });
+    expect(byRef.get('e2')).toBe(original);
+
+    const correct = link('/records/7');
+    shown.push(correct);
+    expect(rebindPageRef('e2', true)).toEqual({ rebound: true });
+    expect(byRef.get('e2')).toBe(correct);
+  });
+
+  it.each(['gone', 'moved', 'moved twice'] as const)('checks a standalone address at dispatch when it has %s', async state => {
+    const original = link('/records/7');
+    const other = link('/records/8');
+    const shown = [original, other];
+    const clicks: string[] = [];
+    const doc = { documentElement: { hasAttribute: () => false }, querySelectorAll: () => shown, defaultView: {} };
+    for (const anchor of shown) Object.assign(anchor, { ownerDocument: doc,
+      getBoundingClientRect: () => ({ width: 0, height: 0 }), click: () => clicks.push(anchor.href) });
+    const print = (anchor: ReturnType<typeof link>) => ({ tag: 'a', href: anchor.href, text: anchor.textContent, shows: anchor.textContent });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('location', { href: url });
+    vi.stubGlobal('recuedPageRefs', { byRef: new Map([['e2', original]]), byElement: new WeakMap([[original, 'e2']]),
+      seen: new WeakMap([[original, print(original)]]), print });
+    let attempts = 0;
+    const executor = buildActionExecutor(browser(async (_target, func, args) => {
+      if (func.name === 'describePageElement') return { document_id: 'DOC7',
+        result: { outputs: { ...read, role: 'link', label: original.textContent } } };
+      if (func === clickPageElement) {
+        attempts++;
+        if (state === 'gone') original.href = '/records/9';
+        else if (attempts === 1 || state === 'moved twice') [original.href, other.href] = [other.href, original.href];
+      } else if (func !== rebindPageRef) throw new Error(`unexpected script ${func.name}`);
+      return { document_id: 'DOC7', result: await func(...args) };
+    }));
+    const result = await executor.execute({ action: 'click', cancel: { signalled: false }, command: command('click', {}, ['clicked']) });
+    expect(attempts).toBe(state === 'gone' ? 1 : 2);
+    expect(clicks).toEqual(state === 'moved' ? ['/records/7'] : []);
+    if (state === 'moved') expect(result).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    else expect(result).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    if (state === 'gone') {
+      expect(isBridgeRefChanged(result.error)).toBe(true);
+      expect(result.error?.message).toBe(bridgeElementChangedMessage('e2', 'a different link destination', 'the original one'));
+    }
+  });
+
+  it('distinguishes a changed destination from a changed title or visible description', () => {
+    const original = link('');
+    const saved = { tag: 'a', href: original.href, shows: 'Open list', title: 'Records' };
+    const current = { ...saved, title: 'View records' };
+    vi.stubGlobal('document', { querySelectorAll: () => [original] });
+    vi.stubGlobal('recuedPageRefs', { byRef: new Map([['e2', original]]), byElement: new WeakMap([[original, 'e2']]),
+      seen: new WeakMap([[original, saved]]), print: () => current });
+
+    expect(rebindPageRef('e2', true)).toEqual({ changed: { now: '“Open list”', was: '“Open list”' } });
+    current.href = '/records?private=1';
+    expect(rebindPageRef('e2', true)).toEqual({ changed: { now: 'a different link destination', was: 'the original one' } });
+    current.shows = 'Open archive';
+    expect(rebindPageRef('e2', true)).toEqual({ changed: { now: '“Open archive”', was: '“Open list”' } });
+  });
+
+  it('keeps guarding the moved row and retires the displaced ref before another read', () => {
+    const { original, other } = page();
+    original.row = 'Ada Delete';
+    other.row = 'Bob Delete';
+    expect(rebindPageRef('e2', true)).toEqual({ rebound: true });
+    expect(rebindPageRef('e1', true)).toEqual({ missing: true });
+    expect(rebindPageRef('e2', true)).toEqual({ kept: true });
+
+    other.row = 'Dee Delete';
+    expect(rebindPageRef('e2', true)).toEqual({ changed });
+  });
+
+  it.each(['moved', 'moved twice', 'disappeared'] as const)('checks the row at dispatch when it has %s since validation', async state => {
+    const p = page();
+    let attempts = 0;
+    const executor = buildActionExecutor(browser(async (_target, func, args) => {
+      if (func.name === 'describePageElement') return { document_id: 'DOC7', result: { outputs: read } };
+      if (func === clickPageElement) {
+        attempts++;
+        if (state === 'disappeared') p.original.row = 'Dee Delete';
+        else if (attempts === 1 || attempts === 2 && state === 'moved twice') {
+          [p.original.row, p.other.row] = [p.other.row, p.original.row];
+        }
+      } else if (func !== rebindPageRef) throw new Error(`unexpected script ${func.name}`);
+      return { document_id: 'DOC7', result: await func(...args) };
+    }));
+    const outcome = await executor.execute({ action: 'click', cancel: { signalled: false }, command: command('click', {}, ['clicked']) });
+    expect(attempts).toBe(state === 'disappeared' ? 1 : 2);
+    if (state === 'moved') {
+      expect(outcome).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+      expect(p.clicks).toEqual(['Bob Delete']);
+    } else {
+      expect(outcome).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+      expect(p.clicks).toEqual([]);
+    }
+  });
 
   it.each(['changed', 'unchanged', 'rebuilt'] as const)('handles a %s target using the injected guard and click', async state => {
     const p = page();

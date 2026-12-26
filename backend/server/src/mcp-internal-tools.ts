@@ -33,6 +33,7 @@ import type {
   ContractSnapshot,
   ExecutionSource,
   InternalToolRegistry,
+  ToolCatalogView,
   ToolEntry,
 } from '@recued/contracts';
 
@@ -81,6 +82,9 @@ export interface McpInternalToolAdapter {
 
 export interface BuildInternalToolMcpAdapterOptions {
   registry: InternalToolRegistry;
+  /** D-247 D8 — the recipes the caller's own switches have on besides those their authors
+   *  offer to AIs. Absent ⇒ none. */
+  recipes?: ToolCatalogView;
   /** Per-pair MCP bearer token id — caller derives from the
    *  Authorization header at the request boundary. Empty string is
    *  invalid (registry rejects with `channel_denied`); the caller is
@@ -112,7 +116,7 @@ export interface BuildInternalToolMcpAdapterOptions {
 export const buildInternalToolMcpAdapter = (
   options: BuildInternalToolMcpAdapterOptions,
 ): McpInternalToolAdapter => {
-  const { registry, mcp_token_id, execution_source, contract_snapshot, owner_approved } = options;
+  const { registry, recipes, mcp_token_id, execution_source, contract_snapshot, owner_approved } = options;
 
   const listTools = (): ReadonlyArray<McpInternalToolDescriptor> => {
     // ⛔⛔ D-247 D9 — DELIBERATELY NOT FILTERED BY THE OWNER'S `recipe.*` GRANT,
@@ -125,7 +129,11 @@ export const buildInternalToolMcpAdapter = (
     // it here would hide every Tier-2 recipe from every door and look like a
     // working gate while doing it. The owner-governed surfaces (the chat catalog
     // and `tools.search`) are where that filter belongs.
-    const entries = registry.list();
+    //
+    // D-247 D8 — the door's own switches widen it all the same (`recipes`): a
+    // recipe its author keeps from AIs is listed when the caller's contract has it
+    // on. The list is narrowed to what is on afterwards (`handleToolsList`).
+    const entries = registry.list(recipes);
     const out: McpInternalToolDescriptor[] = [];
     for (const e of entries) {
       const meta: McpInternalToolDescriptor['_meta'] = {
@@ -175,7 +183,7 @@ export const buildInternalToolMcpAdapter = (
     return registry.dispatch(name, args, wireCtx());
   };
 
-  const hasTool = (name: string): boolean => registry.getByName(name) !== null;
+  const hasTool = (name: string): boolean => registry.getByName(name, recipes) !== null;
 
   const checkBeforeAsking = async (name: string, args: unknown): Promise<ChatDispatchResult | null> =>
     registry.checkBeforeAsking ? registry.checkBeforeAsking(name, args, wireCtx()) : null;

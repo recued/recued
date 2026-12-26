@@ -282,6 +282,7 @@ const baseManifest = (): BulkPackManifest => ({
 
 const emptyDraftStore = (): IngredientDraftRpcDeps['draftStore'] => ({
   save: () => ({ error: 'limit_reached' }),
+  commit: () => ({ error: 'limit_reached' }),
   get: () => null,
   list: () => [],
   delete: () => false,

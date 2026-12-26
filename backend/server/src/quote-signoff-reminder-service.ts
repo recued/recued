@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { QuoteSignoffReminder,QuoteSignoffReminderSetInput } from '@recued/contracts';
+import { customerMomentText,exactAmountText,type QuoteSignoffReminder,type QuoteSignoffReminderSetInput } from '@recued/contracts';
 import type { QuoteSignoffService } from './quote-signoff-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
 import type { PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
@@ -12,7 +12,7 @@ export const createQuoteSignoffReminderService = (deps: {
   const service = createCustomerReminderService({ ...deps,kind: 'offer',requests: deps.signoffs,identify: request => request.signoff_id,
     message: (request,link) => { const name = request.quote_reference ?? request.quote_label;return {
       subject: `Reminder: please review ${name}`,
-      body: `Hello ${request.customer},\n\nPlease review our offer for ${name} (${request.amount} ${request.currency}) and let us know your decision.\n\n${link}\n\nThis offer expires on ${new Date(request.expires_at).toISOString()}.\n\nThank you.`,
+      body: `Hello ${request.customer},\n\nPlease review the offer for ${name} (${exactAmountText(request.amount,request.currency)}) and give your decision here:\n\n${link}\n\nThis offer expires on ${customerMomentText(request.expires_at,deps.signoffs.ownerTimeZone())}.\n\nThank you.`,
     }; } });
   const reminder = ({ request_id,...state }: CustomerReminderState): QuoteSignoffReminder => ({ signoff_id: request_id,...state });
   const facade = { rememberLink: service.rememberLink,guardSend: service.guardSend,draft: service.draft,

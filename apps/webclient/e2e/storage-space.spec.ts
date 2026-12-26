@@ -335,6 +335,10 @@ for (const change of ['reordered', 'missing'] as const) test(`a measurement retr
     await expect(date).toBeDisabled(); await expect(storageForm(page).locator('[data-focus-key="unavailable"]')).toBeFocused();
     await expect(storageAction(page, 'preview')).toHaveCount(0);
   }
+  if (change === 'missing') {
+    await storagePanel(page).getByRole('searchbox', { name: 'Filter stored data' }).fill('Body signals');
+    await expect(storagePanel(page).getByRole('status').filter({ hasText: 'Open review' })).toContainText('0 of 6');
+  }
   await expect(date).toHaveValue('2022-03-10'); expect(await unloadBlocked(page)).toBe(true);
 });
 
@@ -381,4 +385,71 @@ test('held kinds explain retention and a kind without export still supports expl
   await openStorageKind(page, 'reading_history'); await previewStorage(page);
   await expect(storageAction(page, 'export')).toHaveCount(0);
   await expect(storageAction(page, 'run')).toHaveText('Delete 12 readings');
+});
+
+test('Storage search, manual server tabs and reload agree on the visible destination', async ({ page }) => {
+  await openStorage(page, { width: 390 });
+  const finder = page.getByRole('searchbox', { name: 'Find a setting', exact: true });
+  await finder.fill('server storage');
+  await finder.press('Enter');
+  await expect(storagePanel(page).getByRole('region', { name: 'What takes space' })).toBeFocused();
+  await openStorageKind(page);
+  await storageForm(page).getByRole('radio', { name: '3 months ago' }).check();
+  await finder.fill('maintenance');
+  await finder.press('Enter');
+  const maintenance = page.getByRole('tab', { name: 'Maintenance', exact: true });
+  await expect(maintenance).toHaveAttribute('aria-selected', 'true');
+  await maintenance.press('ArrowRight');
+  await expect(storageForm(page).getByRole('radio', { name: '3 months ago' })).toBeChecked();
+  await expect(page).toHaveURL(/#settings\/server\/find\/storage$/u);
+  await storageAction(page, 'cancel').click();
+  expect(await storageCalls(page, 'storage.kinds.read')).toHaveLength(1);
+  await page.reload();
+  await expect(page.getByRole('tab', { name: 'Storage', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(storagePanel(page)).toBeVisible();
+  await maintenance.click();
+  await expect(page).toHaveURL(/#settings\/server\/find\/maintenance$/u);
+});
+
+test('the growth shortcut reveals a filtered-out row without starting cleanup', async ({ page }) => {
+  await openStorage(page, { width: 280, held: ['storage.kinds.read'] });
+  await page.evaluate(() => {
+    const fixture = window.__storageFixture;
+    Object.assign(fixture.snapshot as object, {
+      disk: { level: 'full', free_bytes: 1024 ** 3, floor_bytes: 1024 ** 3 },
+      growing: { kind: 'runs', label: 'Run history', added_bytes_30d: 1048576 },
+    });
+    fixture.release('storage.kinds.read', 0);
+  });
+  const panel = storagePanel(page);
+  const filter = panel.getByRole('searchbox', { name: 'Filter stored data' });
+  const history = panel.getByRole('rowheader', { name: 'Run history', exact: true });
+  await expect(panel.getByRole('alert')).toContainText('waiting for space');
+  await filter.fill('Body signals');
+  await expect(history).toBeHidden();
+  await panel.getByRole('button', { name: 'Show Run history in list' }).click();
+  await expect(history).toBeFocused();
+  await expect(history).toBeInViewport();
+  await expect(storageForm(page)).toHaveCount(0);
+  expect(await storageCalls(page, 'storage.purge.preview')).toEqual([]);
+  await openStorageKind(page);
+  await expect(storageAction(page, 'preview')).toBeInViewport();
+  await expect(storageAction(page, 'cancel')).toBeInViewport();
+});
+
+test('a filter keeps a pending review bound to the original row and returns focus on cancel', async ({ page }) => {
+  await openStorage(page, { width: 390, held: ['storage.purge.preview'] });
+  const filter = storagePanel(page).getByRole('searchbox', { name: 'Filter stored data' });
+  await openStorageKind(page);
+  await storageAction(page, 'preview').click();
+  await filter.fill('unknown data type');
+  const [request] = await storageCalls(page, 'storage.purge.preview');
+  await releaseStorage(page, 'storage.purge.preview', 0, { result: { ...request, items: 7, token: 'filtered', expires_at: 1700000060000 } });
+  await expect(storageAction(page, 'run')).toHaveText('Delete 7 runs');
+  await expect(filter).toBeFocused();
+  await storageAction(page, 'cancel').click();
+  await expect(filter).toBeFocused();
+  await expect(storagePanel(page).getByText(/No matching data/)).toBeVisible();
+  await storagePanel(page).getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(storagePanel(page).getByRole('rowheader', { name: 'Run history', exact: true })).toBeVisible();
 });

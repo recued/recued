@@ -443,8 +443,10 @@ const expectPlanCancelled = (result: ChatDispatchResult): string => {
     throw new Error('expected plan_cancelled result');
   }
   expect(result.reason).toBe('plan_cancelled');
-  expect(result.detail).toMatch(/^plan_id=/);
-  return result.detail!.slice('plan_id='.length);
+  // Read as the app reads it (`activity.ts`): the words that follow say how far the no goes.
+  const plan_id = /^plan_id=([^\s.]+)\. The owner said no to it/u.exec(result.detail ?? '')?.[1];
+  expect(plan_id).toBeDefined();
+  return plan_id!;
 };
 
 describe('D-225 raw catalog ops — one approval boundary', () => {
@@ -490,6 +492,17 @@ describe('D-225 raw catalog ops — one approval boundary', () => {
     expect(h.dispatchFn).not.toHaveBeenCalled();
     expect(h.broadcasted.some((event) => event.kind === 'chat.plan_proposed')).toBe(false);
   });
+
+  // 2026-12-22 — the turn's registry has no pack action, so only the dispatch can tell the turn that a failed one was a read.
+  it.each([['read', true], ['write', undefined], ['unknown', undefined]] as const)(
+    'says of a failed pack action that only reads, and of no other, that it was a read (%s)', async (classification, only_read) => {
+      const entry: ToolEntry & { tier: 2 } = { name: 'recued_op_recued-core.firecrawl.url.map', tier: 2, description: 'Map one site.',
+        arg_schema: { type: 'object' }, topic_tags: [], classification, concurrency_safe: false };
+      const h = buildOrchestratorHarness({}, { entry, dispatch: vi.fn(async (): Promise<ChatDispatchResult> => ({ ok: false, reason: 'execution_error', detail: 'HTTP 404' })) });
+      const failed = await h.orchestrator.dispatch.dispatchTool({ session_id: h.session_id, turn_id: 'turn_raw_read', tool_name: entry.name,
+        arg_values: { connection: 'main', 'body.url': 'https://a.example' }, picker_target: 'self' });
+      expect(failed).toEqual({ ok: false, reason: 'execution_error', detail: 'HTTP 404', ...(only_read ? { only_read } : {}) });
+    });
 });
 
 const approveHarnessPlan = (

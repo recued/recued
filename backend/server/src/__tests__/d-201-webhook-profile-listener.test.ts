@@ -146,6 +146,8 @@ const makeHarness = async (input: {
   credentials?: Readonly<Record<string, string>>;
   isPaused?: () => boolean;
   isIntakeReachable?: () => boolean | Promise<boolean>;
+  isOwnNetworkIntakeOpen?: () => boolean | Promise<boolean>;
+  confirmedEndpointUrl?: string;
 } = {}): Promise<ListenerHarness> => {
   const profileId = input.profileId ?? 'generic.static-header-token.v1';
   const db = new Database(':memory:');
@@ -188,7 +190,7 @@ const makeHarness = async (input: {
     WHERE ingress_id = ?
   `).run(
     intakeState,
-    `https://hooks.example.test/v1/webhooks/${PUBLIC_ID}`,
+    input.confirmedEndpointUrl ?? `https://hooks.example.test/v1/webhooks/${PUBLIC_ID}`,
     intakeState,
     stamp,
     ingress.ingress_id,
@@ -231,6 +233,9 @@ const makeHarness = async (input: {
     ...(input.isPaused ? { isPaused: input.isPaused } : {}),
     ...(input.isIntakeReachable
       ? { isIntakeReachable: input.isIntakeReachable }
+      : {}),
+    ...(input.isOwnNetworkIntakeOpen
+      ? { isOwnNetworkIntakeOpen: input.isOwnNetworkIntakeOpen }
       : {}),
     resolveCanonicalPublicUrl: ({ raw_path_and_query }) =>
       `https://hooks.example.test${raw_path_and_query}`,
@@ -1091,5 +1096,101 @@ describe('D-201 Slices 2 / 5B2B2A exact-byte webhook profile listener', () => {
     ]);
     await expect(harness.deliveryStore.readEventPayload(events[0]!.event_id))
       .resolves.toEqual({ slice: 3, admitted: true });
+  });
+});
+
+describe('D-201 Slice 10CC — a webhook in the own network', () => {
+  const HOME = `http://192.168.1.20:7777/v1/webhooks/${PUBLIC_ID}`;
+  const NOT_FOUND = { status: 404, body: '{"error":{"code":"not_found"}}' };
+  const answer = async (
+    port: number,
+    headers: http.OutgoingHttpHeaders = {},
+  ): Promise<{ status: number; body: string }> => {
+    const response = await request(port, { headers });
+    return { status: response.status, body: response.body.toString() };
+  };
+
+  it('takes a message from the own network with nothing public open, under the address its sender has', async () => {
+    const seen: string[] = [];
+    const harness = await makeHarness({
+      confirmedEndpointUrl: HOME,
+      isIntakeReachable: async () => false,
+      isOwnNetworkIntakeOpen: async () => true,
+      adapter: {
+        profile_id: 'generic.static-header-token.v1',
+        success_response: TEST_SUCCESS_RESPONSE,
+        verifyAndDecode: async (raw, context) => {
+          seen.push(raw.canonical_public_url);
+          return defaultAcceptedResult(context);
+        },
+      },
+    });
+    const server = await startHarnessServer(harness);
+    harness.runtime.start();
+    expect(await answer(server.port)).toEqual({ status: 202, body: 'profile-accepted' });
+    expect(seen).toEqual([HOME]);
+    expect(harness.deliveryStore.listDeliveries(harness.ingressId)).toHaveLength(1);
+  });
+
+  it('⛔ takes none that started on the internet, whatever stands in front of the server', async () => {
+    const harness = await makeHarness({
+      confirmedEndpointUrl: HOME,
+      // The internet side is open too: a webhook is still only in one place.
+      isIntakeReachable: async () => true,
+      isOwnNetworkIntakeOpen: async () => true,
+    });
+    const server = await startHarnessServer(harness);
+    harness.runtime.start();
+    for (const headers of [
+      { 'X-Forwarded-For': '203.0.113.9' },
+      { 'CF-Connecting-IP': '203.0.113.9' },
+      { Forwarded: 'for=203.0.113.9;proto=https' },
+    ]) expect(await answer(server.port, headers), JSON.stringify(headers)).toEqual(NOT_FOUND);
+    // The public listener, and a caller that does not say which one it is.
+    const direct = http.createServer((req, res) => {
+      const listener = req.headers['x-listener'];
+      void harness.listener(req, res, PUBLIC_ID, listener === 'public' ? 'public' : undefined);
+    });
+    await new Promise<void>((resolve) => direct.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = direct.address() as { port: number };
+      expect(await answer(port, { 'X-Listener': 'public' })).toEqual(NOT_FOUND);
+      expect(await answer(port)).toEqual(NOT_FOUND);
+    } finally {
+      await new Promise<void>((resolve) => { direct.close(() => resolve()); });
+    }
+    expect(harness.deliveryStore.listDeliveries(harness.ingressId)).toEqual([]);
+    // From inside, through the owner's own proxy, it is taken.
+    expect(await answer(server.port, { 'X-Forwarded-For': '192.168.1.9' }))
+      .toEqual({ status: 202, body: 'profile-accepted' });
+  });
+
+  it('closes when LAN is switched off for webhooks, or when that cannot be read', async () => {
+    for (const isOwnNetworkIntakeOpen of [
+      async () => false,
+      async () => { throw new Error('exposure store down'); },
+      undefined,
+    ]) {
+      const harness = await makeHarness({
+        confirmedEndpointUrl: HOME,
+        isIntakeReachable: async () => true,
+        ...(isOwnNetworkIntakeOpen ? { isOwnNetworkIntakeOpen } : {}),
+      });
+      const server = await startHarnessServer(harness);
+      harness.runtime.start();
+      expect(await answer(server.port)).toEqual(NOT_FOUND);
+      expect(harness.deliveryStore.listDeliveries(harness.ingressId)).toEqual([]);
+    }
+  });
+
+  it('⛔ opening the own network does not open a webhook that has a public address', async () => {
+    const harness = await makeHarness({
+      isIntakeReachable: async () => false,
+      isOwnNetworkIntakeOpen: async () => true,
+    });
+    const server = await startHarnessServer(harness);
+    harness.runtime.start();
+    expect(await answer(server.port)).toEqual(NOT_FOUND);
+    expect(harness.deliveryStore.listDeliveries(harness.ingressId)).toEqual([]);
   });
 });

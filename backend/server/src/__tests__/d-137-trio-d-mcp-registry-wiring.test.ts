@@ -25,9 +25,11 @@ import type {
   ChatDispatchContext,
   ChatDispatchResult,
   InternalToolRegistry,
+  RecipeDefinition,
   ToolEntry,
 } from '@recued/contracts';
-import { _testing } from '../mcp-server.js';
+import { withModernMcpRequestMeta } from '@recued/ingredients/mcp-protocol.js';
+import { _testing, CALLS_NOT_NOTED } from '../mcp-server.js';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 
@@ -66,6 +68,8 @@ const mkAuditLog = () => {
     action: string;
     target: string;
     detail?: string;
+    contract_id?: string;
+    caller?: string;
   }> = [];
   return {
     activities,
@@ -81,8 +85,10 @@ const mkAuditLog = () => {
         action: string;
         target: string;
         detail?: string;
+        contract_id?: string;
+        caller?: string;
       }) => {
-        activities.push({ action: e.action, target: e.target, detail: e.detail });
+        activities.push({ action: e.action, target: e.target, detail: e.detail, contract_id: e.contract_id, caller: e.caller });
       },
       listActivities: async () => [],
       exportActivities: async () => [],
@@ -129,11 +135,11 @@ describe('D-137 Trio #D — handleToolsList union catalog', () => {
     expect(names).toContain('recued_runRecipe');
     expect(names).toContain('recued_dataTimeline');
     // Tier 1 + Tier 2 appended.
-    expect(names).toContain('contact.search');
-    expect(names).toContain('recued-core/draft-email');
+    expect(names).toContain('contact_search');
+    expect(names).toContain('recued-core_draft-email');
     // Tier 3 filtered out — see `D-137 Trio #D — Codex P1 fold: Tier 3
     // filtered from MCP wire` describe block below.
-    expect(names).not.toContain('exa.web_search');
+    expect(names).not.toContain('exa_web_search');
   });
 
   it('falls back to legacy-only catalog when no registry is wired', async () => {
@@ -146,9 +152,7 @@ describe('D-137 Trio #D — handleToolsList union catalog', () => {
     expect(names).toContain('recued_listRecipes');
     expect(names).toContain('recued_runRecipe');
     // No registry tools.
-    expect(names).not.toContain('contact.search');
-    expect(names.some((n) => n.includes('/'))).toBe(false);
-    expect(names.some((n) => n.startsWith('exa.'))).toBe(false);
+    expect(names.filter((n) => !n.startsWith('recued_'))).toEqual([]);
   });
 
   it('surfaces _meta tier + classification + topic_tags on registry entries', async () => {
@@ -169,7 +173,7 @@ describe('D-137 Trio #D — handleToolsList union catalog', () => {
         };
       }>;
     };
-    const tool = result.tools.find((t) => t.name === 'mail.search');
+    const tool = result.tools.find((t) => t.name === 'mail_search');
     expect(tool).toBeDefined();
     expect(tool?._meta?.tier).toBe(1);
     expect(tool?._meta?.classification).toBe('read');
@@ -317,6 +321,61 @@ describe('D-137 Trio #D — handleToolCall audit emission', () => {
 
     expect((res as { isError?: boolean }).isError).toBe(true);
     expect(audit.activities[0].detail).toMatch(/status=failed/);
+  });
+
+  // 2026-12-24 — the guide promises that every call of an AI app is "marked with its name and written in the audit
+  // diary". The note had the tool's name only, and a call of the server's own tools or of one action left none at all.
+  it("says whose call it was: the owner's name for the app, else its id, and its contract", async () => {
+    const registry = mkRegistry([mkTool('contact.search', 1)], async () => ({ ok: true, result: {} }));
+    const audit = mkAuditLog();
+    const named = { ...mkDeps({ registry, audit: audit.store, mcpTokenId: 'http_1' }), agentId: 'inbound_1', appName: 'Claude, on my laptop' } as never;
+    await _testing.handleToolCall({ name: 'contact.search', arguments: {} }, named);
+    await _testing.handleToolCall({ name: 'contact.search', arguments: {} }, { ...(named as object), appName: undefined } as never);
+    expect(audit.activities.map(({ caller, contract_id }) => [caller, contract_id])).toEqual([['Claude, on my laptop', 'http_1'], ['inbound_1', 'http_1']]);
+  });
+
+  it.each([
+    ['worked', { ok: true, result: {} }, 'ok'],
+    ['waits for the owner', { ok: true, result: {}, run_held: { kind: 'approval' } }, 'held'],
+    ['its run failed', { ok: true, result: {}, run_failed: { detail: 'no' } }, 'failed'],
+    ['was refused', { ok: false, reason: 'capacity_gap' }, 'failed'],
+  ])('⛔ tells a call that %s from the others: the app is told of no error in three of the four', async (_how, answer, status) => {
+    const audit = mkAuditLog();
+    const registry = mkRegistry([mkTool('contact.search', 1)], async () => answer as never);
+    await _testing.handleToolCall({ name: 'contact.search', arguments: {} }, mkDeps({ registry, audit: audit.store }));
+    expect(audit.activities.map((a) => /status=(\w+)/u.exec(a.detail ?? '')?.[1])).toEqual([status]);
+  });
+
+  it("notes a lookup through one of the server's own tools once, answered or refused", async () => {
+    const audit = mkAuditLog();
+    const deps = mkDeps({ audit: audit.store });
+    await _testing.handleToolCall({ name: 'recued_listRecipes', arguments: {} }, deps);
+    await _testing.handleToolCall({ name: 'recued_getRecipe', arguments: { recipe_id: 'no-such-recipe' } }, deps);
+    await _testing.handleToolCall({ name: 'recued_listRecipes', arguments: {} }, { ...(deps as object), ownerAdmitAll: undefined } as never);
+    expect(audit.activities.map((a) => [a.action, a.target, /^via=server,status=(\w+)/u.exec(a.detail ?? '')?.[1]])).toEqual([
+      ['mcp_dispatch', 'recued_listRecipes', 'ok'],
+      ['mcp_dispatch', 'recued_getRecipe', 'failed'],
+      ['mcp_dispatch', 'recued_listRecipes', 'failed'],
+    ]);
+  });
+
+  it('names what a call reached, not the wire name around it', async () => {
+    const audit = mkAuditLog();
+    const deps = mkDeps({ audit: audit.store });
+    for (const [name, args] of [
+      ['recued_op_recued-core.gmail.message.send', {}], ['recued_canonical_deal.search', {}], ['recued_ingredient_no-such-one', {}],
+      ['recued_runRecipe', { recipe_id: 'find-lost-parcels', vault: {} }], ['recued_runRecipe', { recipe_id: 'find-lost-parcels' }],
+    ] as const) await _testing.handleToolCall({ name, arguments: args }, deps).catch(() => {});
+    expect(audit.activities.map((a) => a.target)).toEqual([
+      'recued-core.gmail.message.send', 'deal.search', 'no-such-one', 'recued_runRecipe', 'find-lost-parcels',
+    ]);
+  });
+
+  it('⛔ leaves out only what an app asks about a call of its own, and a stop, which is recorded where it happens', async () => {
+    expect([...CALLS_NOT_NOTED].sort()).toEqual(['recued_actionStatus', 'recued_customerStatus', 'recued_stopRecipe']);
+    const audit = mkAuditLog();
+    for (const name of CALLS_NOT_NOTED) await _testing.handleToolCall({ name, arguments: {} }, mkDeps({ audit: audit.store })).catch(() => {});
+    expect(audit.activities).toEqual([]);
   });
 
   it('does not emit a registry mcp_dispatch receipt for legacy tools', async () => {
@@ -563,12 +622,12 @@ describe('D-137 Trio #D — Codex P1 fold: Tier 3 filtered from MCP wire', () =>
     };
     const names = result.tools.map((t) => t.name);
     // Tier 1 + Tier 2 present.
-    expect(names).toContain('contact.search');
-    expect(names).toContain('recued-core/draft-email');
+    expect(names).toContain('contact_search');
+    expect(names).toContain('recued-core_draft-email');
     // Tier 3 filtered out — Mary's outbound MCP credentials are not
     // for external agents to invoke through her server.
-    expect(names).not.toContain('exa.web_search');
-    expect(names).not.toContain('github.create_issue');
+    expect(names).not.toContain('exa_web_search');
+    expect(names).not.toContain('github_create_issue');
   });
 
   it('handleToolCall refuses Tier 3 dispatches even if the tool name leaks past the catalog filter', async () => {
@@ -613,9 +672,9 @@ describe('the MCP wire carries one stop tool', () => {
     };
     const names = result.tools.map((t) => t.name);
     expect(names).toContain('recued_stopRecipe');
-    expect(names).toContain('recipe.run');
-    expect(names).toContain('contact.search');
-    expect(names).not.toContain('recipe.stop');
+    expect(names).toContain('recipe_run');
+    expect(names).toContain('contact_search');
+    expect(names).not.toContain('recipe_stop');
   });
 
   it('refuses recipe.stop by name and never reaches the registry', async () => {
@@ -632,5 +691,45 @@ describe('the MCP wire carries one stop tool', () => {
     const errText = (res as { content: Array<{ text: string }> }).content[0].text;
     expect(errText).toMatch(/not offered on the MCP wire; use recued_stopRecipe/);
     expect(dispatchCalls).toBe(0);
+  });
+});
+
+/** D-418, R8 — AI services refuse a whole request when one tool's name has a dot or a slash in it, so an app's list has none.
+ *  Its calls come by those names, and by the full ones from an app that listed them before. */
+describe('an app calls a tool by the name in its list', () => {
+  const offer = { recipe_id: 'send-offer', version: 1, ttl: 0, chat_exposed: true, metadata: { name: 'Send offer', description: '', author: 'shop' },
+    variables: {}, steps: [], output: { render: [], sidebar: [] } } as unknown as RecipeDefinition;
+  const door = () => {
+    const reached: string[] = [];
+    const registry = mkRegistry([mkTool('contact.search', 1), mkTool('situation.query', 1), mkTool('shop/send-offer', 2)],
+      async (name) => { reached.push(name); return { ok: true, result: { success: true } }; });
+    const deps = mkDeps({ registry });
+    (deps as unknown as { recipeStore: ReturnType<typeof createRecipeStore> }).recipeStore.register(offer);
+    const send = async (method: string, params: object) =>
+      ((answer) => answer.result ?? answer)((await _testing.dispatch({ jsonrpc: '2.0', id: 1, method, params }, deps))! as { result?: unknown }) as { tools: Array<{ name: string }> };
+    const listed = async (client: string) => (await send('tools/list', withModernMcpRequestMeta({}, { name: client, version: '1' })))
+      .tools.map(({ name }) => name).filter((name) => !name.startsWith('recued_'));
+    return { reached, send, listed };
+  };
+
+  it('each name in it is one every AI service takes, and reaches the tool; so does its full name', async () => {
+    const { reached, send, listed } = door();
+    const names = await listed('n8n');
+    expect(names).toEqual(['contact_search', 'situation_query', 'shop_send-offer']);
+    for (const name of [...names, 'contact.search', 'situation.query', 'shop/send-offer']) await send('tools/call', { name, arguments: {} });
+    expect(reached).toEqual(['contact.search', 'situation.query', 'shop/send-offer', 'contact.search', 'situation.query', 'shop/send-offer']);
+  });
+
+  it('one that is no tool is refused under the name it was called by', async () => {
+    const { reached, send } = door();
+    for (const name of ['contact_find', 'shop_send-offers', 'send-offer']) {
+      expect(JSON.stringify(await send('tools/call', { name, arguments: {} })), name).toContain(`Unknown tool: ${name}`);
+    }
+    expect(reached).toEqual([]);
+  });
+
+  // The shop app is in a repository of its own (D-420): under any other names it finds none of its recipes, and nothing here would say so.
+  it.each(['recued-connection-probe', 'recued-workshop'])('⛔ a program of Recued\'s own, %s, is given the names it knows', async (client) => {
+    expect(await door().listed(client)).toEqual(['contact.search', 'situation.query', 'shop/send-offer']);
   });
 });

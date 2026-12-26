@@ -348,6 +348,11 @@ describe('D-402 ruling 5 — from a server that grants every write of the recipe
       .toEqual([[POST, 'P'], [SEND, 'P']]);
     expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t be undone.');
     expect(text(root)).toContain('Every time it runs, until you turn it off. A change to the recipe asks you again.');
+    // D-428 §5.3 — only a trigger that an email starts speaks of one.
+    expect(text(root)).not.toContain('email starts it');
+    const byEmail = mount([choice({ grants_whole_recipe: true, email_starts_it: true })]);
+    await tick();
+    expect(text(byEmail.root)).toContain('An email starts it. When Recued cannot confirm who sent the email, it asks you all the same.');
     one(root, TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR).click();
     expect(callers.grant).toHaveBeenCalledWith({ trigger: SCHEDULE, recipe_id: 'daily-brief', writes: ['*'] });
     // Granted: nothing is left to offer, and what still asks is still said.

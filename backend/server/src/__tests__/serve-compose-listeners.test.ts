@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,11 +11,13 @@ import { createAuditLogStore, createInMemoryCollection, type ActivityEntry, type
 import { createAskStore, createNotificationBlock, createNotificationSettingsStore, createUiChannel,
   type NotificationSettings, type PendingAsk, type RemoteChannel, type UiNotificationEvent } from '@recued/notification';
 
+import { mcpGeneratedPackSlug } from '@recued/ingredient-authoring';
 import type { ResolvedLanAddress } from '../network/resolve-lan-address.js';
 import type { MailUpsertContext } from '../collections/mail/mail-collection.js';
 import { mailHeaderMap, type CanonicalMessage } from '../collections/mail/provider.js';
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { createDiskRoomMonitor } from '../storage/disk-room.js';
+import { handleWorkEntityCommitmentReopen, type WorkEntityCrudRpcDeps } from '../work-entity-crud-handler.js';
 
 const listenerMocks = vi.hoisted(() => {
   const coordinator = {
@@ -105,7 +108,8 @@ vi.mock('../webhook-refusal-run.js', async (importOriginal) => ({
   setRefusedSecretsAgain: refusalMocks.setAgain,
 }));
 
-vi.mock('../network/resolve-lan-address.js', () => ({
+vi.mock('../network/resolve-lan-address.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../network/resolve-lan-address.js')>()),
   resolveLanAddress: listenerMocks.resolveLanAddress,
 }));
 
@@ -143,6 +147,7 @@ import {
   type ComposeListenersOptions,
 } from '../serve/compose-listeners.js';
 import { composeInboundAnswerDispatcher } from '../composition/bin/wire-inbound-answer-dispatcher.js';
+import { makeReceptionHandlers, type ReceptionRpcDeps } from '../reception-rpc-handler.js';
 import { browserSecrets } from '../bridges/browser-secrets.js';
 import { D165_CONTRACT_SCHEMA, RECUED_BUILTIN_SOURCE_ID, type RecipeDefinition } from '@recued/contracts';
 import { createContractStore } from '../storage/contract-store.js';
@@ -156,6 +161,7 @@ import { createConnectionStore } from '../storage/connection-store.js';
 import { createOwnerCheckPersonAskStore } from '../storage/owner-check-person-store.js';
 import { createOwnerCheckTestStore } from '../storage/owner-check-test-store.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
+import { ensureHousekeepingSchema } from '../housekeeping/schema.js';
 import { createChatTurnQueueStore } from '../storage/chat-turn-queue-store.js';
 import { createNoticeConversationOpener } from '../chat-notices.js';
 import { createEmailCloseDay } from '../email-close-day.js';
@@ -164,6 +170,7 @@ import { createChatOrchestrator } from '../chat-orchestrator.js';
 import type { Lifecycle } from '../lifecycle/index.js';
 import { createLifecycleStateMachine, type LifecycleStateMachine } from '../lifecycle/lifecycle-state.js';
 import type { ChatRpcDeps } from '../chat-handler.js';
+import type { CalendarWriteDeps } from '../chat-tool-handlers.js';
 import { encodeAuthForStorage } from '../connection-handler.js';
 import {
   createWebhookPrefixedPositiveDecimalIdCodec,
@@ -195,6 +202,7 @@ import {
   createSqlitePublicAddressStore,
   type PublicHostnameRow,
 } from '../public-address.js';
+import { createHostnameRegistryStore } from '../storage/hostname-registry.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..', '..', '..');
@@ -302,7 +310,8 @@ const makeOptions = (
     workEntityStoreRef: undefined,
     formResponseStoreRef: undefined,
     s2sPreviewStoreRef: undefined,
-    localManifestStore: { tag: 'local-manifest-store' },
+    // Every compose reads the installed manifests (the triggers' vendor registry, the boot pack check): none.
+    localManifestStore: { tag: 'local-manifest-store', listManifests: () => [] },
     draftStore: { tag: 'draft-store' },
     recipeStore: { tag: 'recipe-store' },
     hostnameRegistryStore: { tag: 'hostname-registry-store' },
@@ -434,6 +443,17 @@ const makeOptions = (
   ...overrides,
 }) as unknown as ComposeListenersOptions;
 
+/** A notification block for a test that only needs one to exist. Composing with a block arms the boot sweep
+ *  (`recoverPendingAsksOnceRunning`), which calls `recoverPendingAsks` at once when there is no lifecycle.
+ *  Five hand-built doubles lacked it, so their tests logged "the sweep after boot failed", a real failure's
+ *  words, and passed; a local run shows no console output, so nobody saw it. */
+const stubNotificationBlock = (extra: Record<string, unknown> = {}) => ({
+  ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
+  listOpenAsks: vi.fn(async () => []),
+  recoverPendingAsks: vi.fn(async () => undefined),
+  ...extra,
+});
+
 describe('composeListeners', () => {
   it('starts authentication alerts from the real owner inventory and notification block, honors lock, and stops them with listeners', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -507,6 +527,8 @@ describe('composeListeners', () => {
       // Every channel ready, so the owner's own setting decides where asks go (slice 4b's What it does reads it).
       readinessProbe: () => true });
     ensureChatSchema(storageDb);
+    // What it does reads the server's pauses from a table every server has.
+    ensureHousekeepingSchema(storageDb);
     const store = createChatStore(storageDb);
     const selfSignature = { server_kind: 'recued' as const, version: '1', instance_id: 'ask-kind-composition' };
     const orchestrator = createChatOrchestrator({ chatStore: store, selfSignature,
@@ -519,6 +541,8 @@ describe('composeListeners', () => {
     // store and blobs, the warehouse's events, and the dishes the execution reads; and what an ask's case is read from:
     // its checkpoint.
     const composedWith = {
+      // The mailboxes What it does reads: none.
+      collection: { ...base.collection, collectionRegistry: { list: () => [] } },
       storage: { ...base.storage, mailWorkStore: createMailWorkStore(storageDb, createPreapprovalCodec(() => key)) },
       app: { ...base.app, chatDeps, keys: { keyProvider: () => () => key, getSubDEK: () => key }, cacheBlobs: { root: blobsRoot },
         warehouseBus: createWarehouseEventBus() },
@@ -707,6 +731,19 @@ describe('composeListeners', () => {
     expect(sweep).not.toHaveBeenCalled();
   });
 
+  it('sweeps the notification asks as it composes when there is no lifecycle to wait for', async () => {
+    // D-158 P3 — composition hands the sweep a lifecycle only when it has one. The sweep's own branches are
+    // pinned in `d-157-server-wiring-notification-composition.test.ts`; this pins the composition's half.
+    const base = makeOptions();
+    const block = stubNotificationBlock();
+    const result = await composeListeners(makeOptions({
+      execution: { ...(base.execution as unknown as Record<string, unknown>), notificationBlock: block },
+    }));
+    try {
+      expect(block.recoverPendingAsks).toHaveBeenCalledTimes(1);
+    } finally { await result.server.close(); }
+  });
+
   it('rolls due task repeats after boot and stops admitting them when listeners close', async () => {
     const now = Date.parse('2026-11-26T19:00:00Z');
     ensureWorkEntitySchema(storageDb);
@@ -795,10 +832,7 @@ describe('composeListeners', () => {
       },
       execution: {
         ...(base.execution as unknown as Record<string, unknown>),
-        notificationBlock: {
-          ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
-          listOpenAsks: vi.fn(async () => []),
-        },
+        notificationBlock: stubNotificationBlock(),
       },
     }));
 
@@ -808,127 +842,76 @@ describe('composeListeners', () => {
     ).toEqual(found);
   });
 
-  /** The third argument — the deep link. Pinned HERE and not only in the
-   *  builder's own unit test, because the composition root is where the base
-   *  URL and the "one pack or many?" choice actually meet; the builder alone
-   *  cannot be wrong about either. */
-  it('threads a pack-detail deep link when the server is publicly named', async () => {
-    const prior = process.env.RECUED_PUBLIC_BASE_URL;
-    process.env.RECUED_PUBLIC_BASE_URL = 'https://home.example.net';
-    try {
-      // The validator sees the persisted decomposed catalog (`codex`), not the
-      // owner-facing pack (`codex-pack`). The inventory join must cross that
-      // identity seam before constructing the detail route.
-      const found = [{ slug: 'codex', version: 1, codes: ['CLI_LEGACY_SUPERVISION'], detail: 'x' }];
-      (listenerMocks.checkInstalledManifestsOnBoot as unknown as {
-        mockReturnValueOnce: (v: typeof found) => void;
-      }).mockReturnValueOnce(found);
-      const contractStore = createContractStore(storageDb, { now: () => 1 });
-      contractStore.seedSchema(D165_CONTRACT_SCHEMA);
-      recordPackInventory(contractStore, {
-        pack_slug: 'codex-pack',
-        publisher: 'recued-core',
-        pack_version: 1,
-        contents: [],
-        local_catalogs: [{
-          ingredient_id: 'codex',
-          version: 1,
-          catalog_kind: 'official',
-        }],
-        installed_at: 1,
-      });
-      const base = makeOptions();
-      await composeListeners(makeOptions({
-        storage: {
-          ...(base.storage as unknown as Record<string, unknown>),
-          localManifestStore: { listManifests: vi.fn(() => []) },
-        },
-        app: {
-          ...(base.app as unknown as Record<string, unknown>),
-          contractStoreRef: contractStore,
-        },
-        execution: {
-          ...(base.execution as unknown as Record<string, unknown>),
-          notificationBlock: {
-            ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
-            listOpenAsks: vi.fn(async () => []),
-          },
-        },
-      }));
-      expect(
-        (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![0],
-      ).toEqual([{ ...found[0], slug: 'codex-pack' }]);
-      expect(
-        (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![2],
-      ).toBe('https://home.example.net/#packs/codex-pack');
-    } finally {
-      if (prior === undefined) delete process.env.RECUED_PUBLIC_BASE_URL;
-      else process.env.RECUED_PUBLIC_BASE_URL = prior;
-    }
+  /** The third argument — the page the notice opens. Pinned HERE and not only in the builder's own unit test, because the
+   *  composition root is where the "one pack or many?" choice is made; the builder alone cannot be wrong about it. Which
+   *  channel gets it behind the server's address is one rule for every notice (`a-notice-opens-its-page.test.ts`). */
+  it('opens the page of the one pack that cannot run', async () => {
+    // The validator sees the persisted decomposed catalog (`codex`), not the
+    // owner-facing pack (`codex-pack`). The inventory join must cross that
+    // identity seam before constructing the detail route.
+    const found = [{ slug: 'codex', version: 1, codes: ['CLI_LEGACY_SUPERVISION'], detail: 'x' }];
+    (listenerMocks.checkInstalledManifestsOnBoot as unknown as {
+      mockReturnValueOnce: (v: typeof found) => void;
+    }).mockReturnValueOnce(found);
+    const contractStore = createContractStore(storageDb, { now: () => 1 });
+    contractStore.seedSchema(D165_CONTRACT_SCHEMA);
+    recordPackInventory(contractStore, {
+      pack_slug: 'codex-pack',
+      publisher: 'recued-core',
+      pack_version: 1,
+      contents: [],
+      local_catalogs: [{
+        ingredient_id: 'codex',
+        version: 1,
+        catalog_kind: 'official',
+      }],
+      installed_at: 1,
+    });
+    const base = makeOptions();
+    await composeListeners(makeOptions({
+      storage: {
+        ...(base.storage as unknown as Record<string, unknown>),
+        localManifestStore: { listManifests: vi.fn(() => []) },
+      },
+      app: {
+        ...(base.app as unknown as Record<string, unknown>),
+        contractStoreRef: contractStore,
+      },
+      execution: {
+        ...(base.execution as unknown as Record<string, unknown>),
+        notificationBlock: stubNotificationBlock(),
+      },
+    }));
+    expect(
+      (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![0],
+    ).toEqual([{ ...found[0], slug: 'codex-pack' }]);
+    expect(
+      (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![2],
+    ).toBe('#packs/codex-pack');
   });
 
-  it('links to the LIST when several packs are unrunnable — no single destination', async () => {
-    const prior = process.env.RECUED_PUBLIC_BASE_URL;
-    process.env.RECUED_PUBLIC_BASE_URL = 'https://home.example.net';
-    try {
-      const found = [
-        { slug: 'codex-pack', version: 1, codes: ['CLI_LEGACY_SUPERVISION'], detail: 'x' },
-        { slug: 'rental-book', version: 1, codes: ['CLI_LEGACY_PROGRESS'], detail: 'y' },
-      ];
-      (listenerMocks.checkInstalledManifestsOnBoot as unknown as {
-        mockReturnValueOnce: (v: typeof found) => void;
-      }).mockReturnValueOnce(found);
-      const base = makeOptions();
-      await composeListeners(makeOptions({
-        storage: {
-          ...(base.storage as unknown as Record<string, unknown>),
-          localManifestStore: { listManifests: vi.fn(() => []) },
-        },
-        execution: {
-          ...(base.execution as unknown as Record<string, unknown>),
-          notificationBlock: {
-            ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
-            listOpenAsks: vi.fn(async () => []),
-          },
-        },
-      }));
-      expect(
-        (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![2],
-      ).toBe('https://home.example.net/#packs');
-    } finally {
-      if (prior === undefined) delete process.env.RECUED_PUBLIC_BASE_URL;
-      else process.env.RECUED_PUBLIC_BASE_URL = prior;
-    }
-  });
-
-  it('passes NO link on a server with no public base URL', async () => {
-    const prior = process.env.RECUED_PUBLIC_BASE_URL;
-    delete process.env.RECUED_PUBLIC_BASE_URL;
-    try {
-      const found = [{ slug: 'codex-pack', version: 1, codes: ['CLI_LEGACY_SUPERVISION'], detail: 'x' }];
-      (listenerMocks.checkInstalledManifestsOnBoot as unknown as {
-        mockReturnValueOnce: (v: typeof found) => void;
-      }).mockReturnValueOnce(found);
-      const base = makeOptions();
-      await composeListeners(makeOptions({
-        storage: {
-          ...(base.storage as unknown as Record<string, unknown>),
-          localManifestStore: { listManifests: vi.fn(() => []) },
-        },
-        execution: {
-          ...(base.execution as unknown as Record<string, unknown>),
-          notificationBlock: {
-            ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
-            listOpenAsks: vi.fn(async () => []),
-          },
-        },
-      }));
-      expect(
-        (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![2],
-      ).toBeUndefined();
-    } finally {
-      if (prior !== undefined) process.env.RECUED_PUBLIC_BASE_URL = prior;
-    }
+  const CODEX = { slug: 'codex-pack', version: 1, codes: ['CLI_LEGACY_SUPERVISION'], detail: 'x' };
+  it.each([
+    ['several packs are unrunnable — no single destination', [CODEX, { slug: 'rental-book', version: 1, codes: ['CLI_LEGACY_PROGRESS'], detail: 'y' }]],
+    ['which pack the one belongs to cannot be proved', [CODEX]],
+  ])('opens the LIST when %s', async (_case, found) => {
+    (listenerMocks.checkInstalledManifestsOnBoot as unknown as {
+      mockReturnValueOnce: (v: typeof found) => void;
+    }).mockReturnValueOnce(found);
+    const base = makeOptions();
+    await composeListeners(makeOptions({
+      storage: {
+        ...(base.storage as unknown as Record<string, unknown>),
+        localManifestStore: { listManifests: vi.fn(() => []) },
+      },
+      execution: {
+        ...(base.execution as unknown as Record<string, unknown>),
+        notificationBlock: stubNotificationBlock(),
+      },
+    }));
+    expect(
+      (listenerMocks.notifyUnrunnablePacks.mock.calls as unknown as ReadonlyArray<ReadonlyArray<unknown>>)[0]![2],
+    ).toBe('#packs');
   });
 
   it('stays silent on a healthy boot — an ask every start is an ask nobody reads', async () => {
@@ -993,6 +976,7 @@ describe('composeListeners', () => {
   });
 
   it('D-336 (spec §48) — hands the chat the calendar stack\'s own writes, their checks and its default calendar', async () => {
+    const repeating = { check: vi.fn(), create: vi.fn() }, clashes = vi.fn();
     const stack = {
       enrollDeps: { tag: 'calendar-enroll' },
       listLive: () => [],
@@ -1000,18 +984,81 @@ describe('composeListeners', () => {
       kernelDispatchers: { calendarCreate: vi.fn(), calendarUpdate: vi.fn() },
       writeChecks: { create: vi.fn(), update: vi.fn() },
       defaultCalendar: vi.fn(),
+      repeatingEvents: vi.fn(() => repeating),
+      clashes: vi.fn(() => clashes),
+      seriesAlerts: { dates: vi.fn(), set: vi.fn() },
     };
     const base = makeOptions();
-    const options = makeOptions({ collection: { ...(base.collection as unknown as object), calendarStack: stack } });
+    const options = makeOptions({ collection: { ...(base.collection as unknown as object), calendarStack: stack,
+      occasionEvents: { usualAlert: (_slug: string, source_id: string) => source_id !== 'muted' } },
+      storage: { ...base.storage, notificationKindPolicyStore: { get: (kind: string) => ({ enabled: kind === 'calendar', offset_ms: 10 * 60_000 }) } },
+      execution: { ...base.execution, notificationBlock: stubNotificationBlock() } });
     const result = await composeListeners(options);
     try {
-      expect((options.app as unknown as { calendarWriteDepsRef: { current: unknown } }).calendarWriteDepsRef.current).toEqual({
+      const write = (options.app as unknown as { calendarWriteDepsRef: { current: CalendarWriteDeps } }).calendarWriteDepsRef.current;
+      expect(write).toEqual({
         calendarCreate: stack.kernelDispatchers.calendarCreate,
         calendarUpdate: stack.kernelDispatchers.calendarUpdate,
         checkCalendarCreate: stack.writeChecks.create,
         checkCalendarUpdate: stack.writeChecks.update,
         defaultCalendar: stack.defaultCalendar,
+        clashes,
+        repeating,
+        seriesAlerts: stack.seriesAlerts,
+        usualAlertMinutes: expect.any(Function),
       });
+      // 2026-12-24 — the owner's usual alert, and none for an event whose occasion is muted.
+      expect([write.usualAlertMinutes!(), ...['dentist', 'muted'].map(source_id => write.usualAlertMinutes!({ slug: 'local', source_id }))]).toEqual([10, 10, null]);
+      // With the receipts New event writes, so a save is never sent twice.
+      expect(stack.repeatingEvents).toHaveBeenCalledWith(expect.objectContaining({ saveLocalSeries: expect.any(Function) }));
+    } finally { await result.server.close(); }
+  });
+
+  it('D-149 § A.5.4 — hands a saved file\'s page the word that a new version somebody sent waits for a look', async () => {
+    const hasArrived = vi.fn(() => true);
+    const result = await composeListeners(makeOptions({ receptionRpcDeps: { getStore: () => ({}), fileVersionRequests: { hasArrived } } }));
+    try {
+      expect(listenerMocks.createServerHandlerSet.mock.calls[0]).toMatchObject([{ fileReadRpcDeps: { versionArrived: hasArrived } }]);
+    } finally { await result.server.close(); }
+  });
+
+  it('D-343 §10.64 — a bill opened again in the app corrects the day through the server\'s own records, a private one\'s in the words it had', async () => {
+    ensureWorkEntitySchema(storageDb); const store = createWorkEntityStore(storageDb), source_id = RECUED_BUILTIN_SOURCE_ID('commitment'), now = Date.now();
+    store.registerSource({ id: source_id, top_tier_kind: 'commitment', source_kind: 'builtin', source_label: 'Recued', write_capable: true, registered_at: now });
+    for (const id of ['bill', 'clinic', 'unsaid']) store.writeCommitment({ id, statement: `Pay the ${id}`, direction: 'outbound', promised_at: now, source_id, derivation: 'user_declared', lifecycle_state: 'fulfilled' }, now);
+    const workEntityDispatchers = createWorkEntityDispatchers({ store, resolver: createWorkEntityResolver(store) }), takeBack = vi.fn(), base = makeOptions();
+    const options = makeOptions({ storage: { ...base.storage, workEntityStoreRef: store }, collection: { ...base.collection, workEntityDispatchers }, app: { ...base.app,
+      closingRecordsRef: { current: { doneOn: ({ id }: { id: string }) => id === 'unsaid' ? [] : [{ day: '2026-12-23' }], takeBack } },
+      situationAccessRef: { current: { isPrivate: ({ ref }: { ref: { id: string } }) => ref.id === 'clinic' } } } } as never);
+    const result = await composeListeners(options);
+    try {
+      const deps = (options.app as unknown as { workEntityCrudDepsRef: { current: WorkEntityCrudRpcDeps } }).workEntityCrudDepsRef.current;
+      for (const id of ['bill', 'clinic']) expect(await handleWorkEntityCommitmentReopen(deps, { id })).toMatchObject({ entity: { id, lifecycle_state: 'pending' }, days_corrected: ['2026-12-23'] });
+      expect(await handleWorkEntityCommitmentReopen(deps, { id: 'unsaid' })).not.toHaveProperty('days_corrected');
+      expect(takeBack.mock.calls).toEqual([[{ collection: 'commitment', id: 'bill' }, 'Pay the bill'], [{ collection: 'commitment', id: 'clinic' }, undefined]]);
+    } finally { await result.server.close(); }
+  });
+
+  it('D-418 — the pack list and a pack\'s page know a pack made from an MCP server\'s tools', async () => {
+    const base = makeOptions();
+    const connections = createConnectionStore(storageDb);
+    connections.upsert({ kind: 'mcp', name: 'notes', display_name: 'My notes', config_json: '{}', auth_ciphertext: '', enrolled_at: 1, updated_at: 1 } as never);
+    const slug = await mcpGeneratedPackSlug({ kind: 'mcp', name: 'notes' });
+    const getManifest = (id: string) => (id === slug ? { slug, author: 'recued-local', operations: {}, surfaces: { api: { executes: {} } } } : null);
+    const result = await composeListeners(makeOptions({
+      storage: { ...base.storage, localManifestStore: { ...base.storage.localManifestStore, getManifest } },
+      app: { ...base.app, connectionStoreRef: connections, contractStoreRef: { scan: () => [] } },
+      rpc: { ...base.rpc, packInstallDeps: { recipeStore: {} }, packListDeps: { recipeStore: {} } },
+    } as never));
+    try {
+      const config = (listenerMocks.createServerHandlerSet.mock.calls as unknown as
+        Array<[Record<'packInstallDeps' | 'packListDeps' | 'contractDeps', {
+          madePackSource?: (slug: string) => Promise<{ name: string } | null>; hasMcpConnection?: (name: string) => boolean;
+        }>]>).at(-1)![0];
+      for (const deps of [config.packInstallDeps, config.packListDeps, config.contractDeps]) {
+        expect(await deps.madePackSource?.(slug)).toMatchObject({ slug, name: 'My notes' });
+      }
+      expect(['notes', 'other'].map((name) => config.packInstallDeps.hasMcpConnection?.(name))).toEqual([true, false]);
     } finally { await result.server.close(); }
   });
 
@@ -1116,21 +1163,26 @@ describe('composeListeners', () => {
     const own = hold('two', ['home@recued-owner.example']);
     // 2026-12-05 — a proven reply that names no answer is kept for the owner, through the same composition.
     const unread = hold('three', ['boss@acme.test']);
+    const away = hold('four', ['boss@acme.test']);
+    const logActivity = vi.fn(async () => {});
+    const notify = vi.fn(async (..._args: unknown[]) => undefined);
     const options = makeOptions({ app: { ...base.app, connectionStoreRef: connections },
-      storage: { ...base.storage, auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => {}) } as never,
+      storage: { ...base.storage, auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => {}), logActivity } as never,
         ownerCheckPersonAskStore: asks },
       collection: { ...base.collection, collectionRegistry: {
         get: (platform: string, slug: string) => (platform === 'mail' && mailboxes[slug] ? { accountEmail: mailboxes[slug] } : undefined),
         list: () => Object.values(mailboxes).map((accountEmail) => ({ platform: 'mail', accountEmail })),
       } },
-      execution: { ...base.execution, executeDeps: { ...base.execution.executeDeps, checkpointStore: { listByRun: async () => [] } } } });
-    const reply = (ask_id: string, from: string, domain: string, body_text = 'Approve'): [CanonicalMessage, MailUpsertContext] => [{
+      execution: { ...base.execution, notificationBlock: stubNotificationBlock({ notify, getAsk: vi.fn(async () => null) }),
+        executeDeps: { ...base.execution.executeDeps, checkpointStore: { listByRun: async () => [] } } } });
+    const reply = (ask_id: string, from: string, domain: string, body_text = 'Approve', automatic = false): [CanonicalMessage, MailUpsertContext] => [{
       source_id: `reply-${ask_id}`, rfc_message_id: `<reply-${ask_id}@${domain}>`, from, to: [mailboxes.alerts!], cc: [],
       subject: `Re: Your approval is needed: Pay out [#${ask_id}]`, thread_id: `thread-${ask_id}`, folder_or_label: 'INBOX',
       direction: 'inbound', is_read: false, is_flagged: false, has_attachments: false, received_at: Date.now() - 60_000,
       body_text,
       headers: mailHeaderMap([['Authentication-Results', `mx.google.com; dkim=pass header.i=@${domain} header.s=s1; `
-        + `dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=${domain}`]]),
+        + `dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=${domain}`],
+        ...(automatic ? [['Auto-Submitted', 'auto-replied'] as [string, string]] : [])]),
     }, { slug: 'alerts', record_id: `alerts:${ask_id}`, account_email: mailboxes.alerts!, first_seen: true, backfill_complete: true,
       backfill_days: 30, attachments: [] }];
     const result = await composeListeners(options);
@@ -1140,12 +1192,23 @@ describe('composeListeners', () => {
       hook(...reply(boss.ask_id, 'The Boss <boss@acme.test>', 'acme.test'));
       hook(...reply(own.ask_id, 'Me <home@recued-owner.example>', 'recued-owner.example'));
       hook(...reply(unread.ask_id, 'The Boss <boss@acme.test>', 'acme.test', 'Approve it, thanks'));
+      hook(...reply(away.ask_id, 'The Boss <boss@acme.test>', 'acme.test', 'I am away until Monday.', true));
     } finally { await result.server.close(); }
     expect(asks.get(boss.ask_id)).toMatchObject({ state: 'yes', answered_by: 'boss@acme.test' });
     expect(asks.get(own.ask_id)?.state).toBe('pending');
     expect(asks.get(own.ask_id)?.unread_reply).toBeUndefined();
     expect(asks.get(unread.ask_id)).toMatchObject({ state: 'pending',
       unread_reply: { by: 'boss@acme.test', text: 'Approve it, thanks' } });
+    // 2026-12-25 — and told, kept first as every notice is, opening Approvals; an out-of-office reply is not.
+    expect(asks.get(unread.ask_id)?.wrote_back_at).toBeTypeOf('number');
+    expect(asks.get(away.ask_id)).toMatchObject({ state: 'pending', unread_reply: { text: 'I am away until Monday.' } });
+    expect(asks.get(away.ask_id)?.wrote_back_at).toBeUndefined();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+    const [message, , extras] = notify.mock.calls[0] as unknown as [{ title: string; text: string }, undefined, Record<string, string>];
+    expect(message).toMatchObject({ title: 'boss@acme.test wrote back about an approval', text: expect.stringContaining('“Approve it, thanks”') });
+    expect(extras).toEqual({ persisted_activity_id: expect.any(String), ui_link_url: '#approvals' });
+    expect(logActivity).toHaveBeenCalledWith(expect.objectContaining({ activity_id: extras.persisted_activity_id,
+      action: 'notification_fired', target: unread.ask_id }));
   });
 
   describe('D-410 ruling 16, part 5c-3 — a colleague\'s yes, tested by a test ask', () => {
@@ -1389,11 +1452,7 @@ describe('composeListeners', () => {
     const options = makeOptions({
       execution: {
         ...(base.execution as unknown as Record<string, unknown>),
-        notificationBlock: {
-          notify,
-          ask: vi.fn(async () => ({ ask_id: 'ask-1' })),
-          listOpenAsks: vi.fn(async () => []),
-        },
+        notificationBlock: stubNotificationBlock({ notify }),
       },
     });
     const result = await composeListeners(options);
@@ -1591,7 +1650,8 @@ describe('composeListeners', () => {
         ...base.app,
         webhookIngressStoreRef: { tag: 'webhook-ingress-store' },
         webhookDeliveryStoreRef: { tag: 'webhook-delivery-store' },
-        webhookConsumerStoreRef: { listBindings: vi.fn(() => []) },
+        // The start finishes replacements a crash left unfinished: none.
+        webhookConsumerStoreRef: { listBindings: vi.fn(() => []), pendingReplacements: vi.fn(() => []) },
         connectionStoreRef: { get: vi.fn(() => null) },
         keys: {
           state: vi.fn(() => 'uninitialized'),
@@ -1651,6 +1711,7 @@ describe('composeListeners', () => {
     const store = { tag: 'webhook-ingress-store' };
     const deliveryStore = { tag: 'webhook-delivery-store' };
     const consumerStore = {
+      pendingReplacements: vi.fn(() => []), // the start's unfinished replacements: none
       listBindings: vi.fn(() => [
         { ingress_id: 'whi_targettargettargettargettargettarget12' },
         { ingress_id: 'whi_otherotherotherotherotherother123' },
@@ -2964,6 +3025,245 @@ describe('composeListeners', () => {
    *  drives the REAL composer with the key alone (environment unset) and checks
    *  both webhook surfaces answer to it: the switch the composer hands the
    *  D-128 vendor receiver, and D-201's readiness. */
+  /** D-201 Slice 10CC (the owner's ruling of 2026-12-24: a webhook may be
+   *  public, and "internal should also work too"). ⛔ The intake was composed
+   *  only with `webhooks_enabled` on, so a server with nothing public answered
+   *  a Home Assistant in the same house with 404. */
+  it('takes a webhook from the own network with webhooks_enabled off and nothing public', async () => {
+    const originalBase = process.env.RECUED_PUBLIC_BASE_URL;
+    const originalReachable = process.env.RECUED_PUBLIC_REACHABLE;
+    const base = makeOptions();
+    const ingressStore = createWebhookIngressStore(storageDb, {
+      getEncryptionKey: () => new Uint8Array(32).fill(4),
+    });
+    const consumerStore = createWebhookConsumerStore(storageDb, { ingressStore });
+    const deliveryStore = createWebhookDeliveryStore(storageDb, {
+      getEncryptionKey: () => new Uint8Array(32).fill(5),
+      hasDispatchTarget: () => false,
+    });
+    let lan = true;
+    let unlocked = true;
+    delete process.env.RECUED_PUBLIC_BASE_URL;
+    delete process.env.RECUED_PUBLIC_REACHABLE;
+    try {
+      listenerMocks.coordinator.status.mockReturnValue([
+        { listener: 'lan', listening: true, port: 4711, bind_address: '0.0.0.0' },
+        { listener: 'public', listening: false, port: 443, bind_address: '0.0.0.0' },
+      ]);
+      const result = await composeListeners(makeOptions({
+        webhooksEnabled: false,
+        storage: { ...base.storage, auditLog: { get: vi.fn(async () => null) } },
+        app: {
+          ...base.app,
+          webhookIngressStoreRef: ingressStore,
+          webhookDeliveryStoreRef: deliveryStore,
+          webhookConsumerStoreRef: consumerStore,
+          connectionStoreRef: { get: vi.fn(() => null) },
+          isVaultUnlocked: () => unlocked,
+        },
+        exposureDeps: {
+          getMachine: () => ({
+            current: async () => ({ resolution: { webhooks: { lan, public: false } } }),
+          }),
+        },
+      }));
+      const config = (
+        listenerMocks.createServerHandlerSet.mock.calls as unknown as Array<[
+          Record<string, unknown>,
+        ]>
+      )[0]![0];
+      const { runtimeReadiness } = config.webhookIngressDeps as {
+        runtimeReadiness: (
+          ingress: ReturnType<typeof ingressStore.create>,
+          profile: NonNullable<ReturnType<typeof webhookProfile>>,
+        ) => Promise<Record<string, unknown>>;
+      };
+      const camera = ingressStore.create({
+        display_name: 'Front door camera',
+        profile_id: 'generic.static-header-token.v1',
+        environment: 'live',
+        paired_connection_id: null,
+        registration_mode: 'manual',
+        selected_event_types: ['delivery'],
+      });
+      const home = `http://192.168.1.10:4711/v1/webhooks/${camera.public_id}`;
+      const readiness = await runtimeReadiness(camera, webhookProfile(camera.profile_id)!);
+      expect(readiness).toMatchObject({
+        endpoint_url: null,
+        switched_on: false,
+        public_reachability_enabled: false,
+        own_network: {
+          confirmed_stands: true,
+          listener_available: true,
+          enabled: true,
+          in_container: false,
+        },
+      });
+      const offered = (readiness.own_network as {
+        addresses: Array<{ url: string; kind: string }>;
+      }).addresses;
+      expect(offered[0]).toEqual({ url: home, kind: 'network' });
+      expect(offered.at(-1)).toEqual({
+        url: `http://127.0.0.1:4711/v1/webhooks/${camera.public_id}`,
+        kind: 'computer',
+      });
+      // Stripe is always on the internet, so it is offered none.
+      expect(await runtimeReadiness(
+        { ...camera, profile_id: 'stripe.event.v1' },
+        webhookProfile('stripe.event.v1')!,
+      )).not.toHaveProperty('own_network');
+
+      await ingressStore.writeCredentialVersion(camera.ingress_id, {
+        header_name: 'x-camera',
+        header_token: 'camera-secret',
+      });
+      ingressStore.confirmManualRegistration(camera.ingress_id, {
+        requires_handshake: false,
+        endpoint_url: home,
+      });
+      ingressStore.enable(camera.ingress_id);
+      const intake = config.webhookProfileListener as (
+        request: IncomingMessage,
+        response: ServerResponse,
+        publicId: string,
+        listener?: 'lan' | 'public',
+      ) => Promise<void>;
+      expect(intake).toEqual(expect.any(Function));
+      const post = async (
+        listener: 'lan' | 'public',
+        headers: Record<string, string> = {},
+      ): Promise<number> => {
+        const server = createHttpServer((req, res) => {
+          void intake(req, res, camera.public_id, listener);
+        });
+        await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+        try {
+          const { port } = server.address() as { port: number };
+          return (await fetch(`http://127.0.0.1:${port}/v1/webhooks/${camera.public_id}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-camera': 'camera-secret', ...headers },
+            body: '{"motion":true}',
+          })).status;
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => { server.close(() => resolve()); });
+        }
+      };
+      expect(await post('lan')).toBe(202);
+      expect(deliveryStore.listDeliveries(camera.ingress_id)).toHaveLength(1);
+      // Nothing from the internet, by either door.
+      expect(await post('public')).toBe(404);
+      expect(await post('lan', { 'x-forwarded-for': '203.0.113.9' })).toBe(404);
+      // The owner's switches, read at every message.
+      lan = false;
+      expect(await post('lan')).toBe(404);
+      lan = true;
+      unlocked = false;
+      expect(await post('lan')).toBe(404);
+      unlocked = true;
+      expect(await post('lan', { 'x-camera': 'wrong' })).toBe(401);
+      expect(deliveryStore.listDeliveries(camera.ingress_id)).toHaveLength(1);
+      await result.server.close();
+    } finally {
+      if (originalBase === undefined) delete process.env.RECUED_PUBLIC_BASE_URL;
+      else process.env.RECUED_PUBLIC_BASE_URL = originalBase;
+      if (originalReachable === undefined) delete process.env.RECUED_PUBLIC_REACHABLE;
+      else process.env.RECUED_PUBLIC_REACHABLE = originalReachable;
+    }
+  });
+
+  /** D-201 Slice 10CC. The intake is composed without `webhooks_enabled` now, so
+   *  that switch has to close the internet's side by itself. */
+  it('⛔ takes nothing from the internet while webhooks_enabled is off, with all else open', async () => {
+    const originalBase = process.env.RECUED_PUBLIC_BASE_URL;
+    const originalReachable = process.env.RECUED_PUBLIC_REACHABLE;
+    const base = makeOptions();
+    const ingressStore = createWebhookIngressStore(storageDb, {
+      getEncryptionKey: () => new Uint8Array(32).fill(4),
+    });
+    const consumerStore = createWebhookConsumerStore(storageDb, { ingressStore });
+    const deliveryStore = createWebhookDeliveryStore(storageDb, {
+      getEncryptionKey: () => new Uint8Array(32).fill(5),
+      hasDispatchTarget: () => false,
+    });
+    process.env.RECUED_PUBLIC_BASE_URL = 'https://hooks.example.test';
+    process.env.RECUED_PUBLIC_REACHABLE = 'true';
+    try {
+      listenerMocks.coordinator.status.mockReturnValue([
+        { listener: 'lan', listening: true, port: 4711, bind_address: '0.0.0.0' },
+        { listener: 'public', listening: true, port: 443, bind_address: '0.0.0.0' },
+      ]);
+      const shop = ingressStore.create({
+        display_name: 'Shop orders',
+        profile_id: 'generic.static-header-token.v1',
+        environment: 'live',
+        paired_connection_id: null,
+        registration_mode: 'manual',
+        selected_event_types: ['delivery'],
+      });
+      await ingressStore.writeCredentialVersion(shop.ingress_id, {
+        header_name: 'x-shop',
+        header_token: 'shop-secret',
+      });
+      ingressStore.confirmManualRegistration(shop.ingress_id, {
+        requires_handshake: false,
+        endpoint_url: `https://hooks.example.test/v1/webhooks/${shop.public_id}`,
+      });
+      ingressStore.enable(shop.ingress_id);
+      const answers: number[] = [];
+      for (const webhooksEnabled of [false, true]) {
+        const result = await composeListeners(makeOptions({
+          webhooksEnabled,
+          storage: { ...base.storage, auditLog: { get: vi.fn(async () => null) } },
+          app: {
+            ...base.app,
+            webhookIngressStoreRef: ingressStore,
+            webhookDeliveryStoreRef: deliveryStore,
+            webhookConsumerStoreRef: consumerStore,
+            connectionStoreRef: { get: vi.fn(() => null) },
+            isVaultUnlocked: () => true,
+          },
+          exposureDeps: {
+            getMachine: () => ({
+              current: async () => ({ resolution: { webhooks: { lan: true, public: true } } }),
+            }),
+          },
+        }));
+        const intake = (
+          listenerMocks.createServerHandlerSet.mock.calls as unknown as Array<[
+            Record<string, unknown>,
+          ]>
+        ).at(-1)![0].webhookProfileListener as (
+          request: IncomingMessage,
+          response: ServerResponse,
+          publicId: string,
+          listener?: 'lan' | 'public',
+        ) => Promise<void>;
+        for (const listener of ['public', 'lan'] as const) {
+          const server = createHttpServer((req, res) => {
+            void intake(req, res, shop.public_id, listener);
+          });
+          await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+          const { port } = server.address() as { port: number };
+          answers.push((await fetch(`http://127.0.0.1:${port}/v1/webhooks/${shop.public_id}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-shop': 'shop-secret' },
+            body: `{"order":${String(answers.length)}}`,
+          })).status);
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => { server.close(() => resolve()); });
+        }
+        await result.server.close();
+      }
+      expect(answers).toEqual([404, 404, 202, 202]);
+    } finally {
+      if (originalBase === undefined) delete process.env.RECUED_PUBLIC_BASE_URL;
+      else process.env.RECUED_PUBLIC_BASE_URL = originalBase;
+      if (originalReachable === undefined) delete process.env.RECUED_PUBLIC_REACHABLE;
+      else process.env.RECUED_PUBLIC_REACHABLE = originalReachable;
+    }
+  });
+
   it('opens both webhook surfaces on collection.webhook.public_reachable alone, live', async () => {
     const originalBase = process.env.RECUED_PUBLIC_BASE_URL;
     const originalReachable = process.env.RECUED_PUBLIC_REACHABLE;
@@ -3247,6 +3547,131 @@ describe('composeListeners', () => {
         process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL = originalClockAuthority;
       }
     }
+  });
+
+  // D-425 § 3 — the public port asks the stores of names and certificates at
+  // every handshake. Its certificate holder stays empty (asserted below), so
+  // without these three no name is ever served over https.
+  it('hands the public port the names and certificates the server holds', async () => {
+    const lookup = vi.fn(() => null);
+    const prepare = vi.fn(async () => undefined);
+    const names = { get: vi.fn(() => null), list: () => [] };
+    const base = makeOptions();
+    const result = await composeListeners(makeOptions({
+      storage: { ...base.storage, hostnameRegistryStore: names },
+      tlsDomainDeps: { getStore: () => ({ lookup, prepare }) },
+    }));
+    const [composed] = listenerMocks.createProductionPathListenerCoordinator.mock.lastCall as unknown as [{
+      hostname_binding_lookup(name: string): unknown;
+      tls_domain_lookup(name: string): unknown;
+      tls_domain_prepare(name: string): Promise<void>;
+    }];
+    expect(composed.hostname_binding_lookup('shop.example.test')).toBeNull();
+    expect(names.get).toHaveBeenCalledWith('shop.example.test');
+    expect(composed.tls_domain_lookup('shop.example.test')).toBeNull();
+    expect(lookup).toHaveBeenCalledWith('shop.example.test');
+    await composed.tls_domain_prepare('shop.example.test');
+    expect(prepare).toHaveBeenCalledWith('shop.example.test');
+    await result.server.close();
+  });
+
+  // D-426 § 5 — saving retries the public port, reading only reports how it is.
+  it('reports the Reception switch independently of a failed bind, pause or another public path', async () => {
+    const lan = { listener: 'lan', listening: true, port: 4711, bind_address: '0.0.0.0' };
+    const failed = { ...lan, listener: 'public', listening: false, port: 443, failure: 'port_in_use' };
+    const open = { ...lan, listener: 'public', port: 8443 };
+    let reception = true;
+    let paused = true;
+    const rebind = vi.fn(async () => undefined);
+    const current = async () => ({ resolution: { reception: { public: reception } } });
+    const base = makeOptions();
+    const result = await composeListeners(makeOptions({
+      app: { ...base.app, serverState: { isPaused: () => paused } },
+      exposureDeps: { getMachine: () => ({ rebind, current }) },
+      receptionRpcDeps: { now: () => 100 },
+      receptionPortDeps: {},
+    }));
+    try {
+      const [config] = listenerMocks.createServerHandlerSet.mock.lastCall as unknown as [{ receptionRpcDeps: ReceptionRpcDeps }];
+      const [{ reception_programs: paths }] = listenerMocks.createProductionPathListenerCoordinator.mock.lastCall as unknown as [{
+        reception_programs: import('@recued/server-tls').ReceptionPrograms;
+      }];
+      const { handlers } = makeReceptionHandlers(config.receptionRpcDeps)!;
+      const client = { ws: {}, instance_id: 'paired', realm: 'owner', display_name: 'owner', connected_at: 1 };
+      const set = (port: number) => handlers['reception.program.set']({ word: 'shop', port }, client);
+      const list = () => handlers['reception.program.list']({}, client);
+      listenerMocks.coordinator.status.mockReturnValue([lan, failed]);
+      const down = { reception_public: true, public_port: { port: 443, listening: false, failure: 'port_in_use' } };
+      expect(await list()).toEqual({ ...down, programs: [] });
+      for (const port of [4711, 443]) await expect(set(port)).rejects.toMatchObject({ code: 'port_is_recueds' });
+      expect(rebind).not.toHaveBeenCalled();
+      const saved = await set(8080);
+      expect(saved).toMatchObject({ ...down, program: { word: 'shop', port: 8080 } });
+      expect(paths.portFor('shop')).toBe(8080);
+      expect(paths.isPaused()).toBe(true);
+      paused = false;
+      expect(paths.isPaused()).toBe(false);
+      expect((await list()).programs).toEqual([saved.program]);
+      expect(rebind).toHaveBeenCalledOnce();
+      rebind.mockImplementationOnce(async () => { listenerMocks.coordinator.status.mockReturnValue([lan, open]); });
+      const up = { port: 8443, listening: true };
+      expect(await set(8080)).toMatchObject({ reception_public: true, public_port: up });
+      reception = false;
+      expect(await list()).toEqual({ reception_public: false, public_port: up, programs: [saved.program] });
+      await expect(set(8443)).rejects.toMatchObject({ code: 'port_is_recueds' });
+      await handlers['reception.program.remove']({ word: 'shop' }, client);
+      expect(paths.portFor('shop')).toBeNull();
+      expect(rebind).toHaveBeenCalledTimes(2);
+    } finally {
+      await result.server.close();
+    }
+  });
+
+  // D-425 § 2 — a name that opens another program needs the public port open,
+  // whoever changes the name, and the answer to the owner says how it went.
+  it('lets the public port follow the names until the server stops', async () => {
+    const names = createHostnameRegistryStore(storageDb);
+    const rebind = vi.fn(async () => undefined);
+    const base = makeOptions();
+    const result = await composeListeners(makeOptions({
+      storage: { ...base.storage, hostnameRegistryStore: names },
+      exposureDeps: { getMachine: () => ({ rebind }) },
+    }));
+    const [composed] = listenerMocks.createProductionPathListenerCoordinator.mock.lastCall as unknown as [{
+      named_programs: { portFor(name: string): number | null; any(): boolean };
+    }];
+    const { publicPort } = (listenerMocks.createServerHandlerSet.mock.lastCall as unknown as [{
+      hostnameDeps: { publicPort: { settle(): Promise<unknown>; ownPorts(): number[] } };
+    }])[0].hostnameDeps;
+
+    // As the services do that verify names and follow the subscription.
+    const elsewhere = createHostnameRegistryStore(storageDb);
+    elsewhere.upsert({ hostname: 'shop.example.test', server_identity_id: 's', cert_source: 'byo_uploaded', enabled: true });
+    elsewhere.setProgramPort('shop.example.test', 8791);
+    rebind.mockClear();
+    elsewhere.setOwnership({ hostname: 'shop.example.test', status: 'verified' });
+    expect(rebind).toHaveBeenCalledTimes(1);
+    expect(composed.named_programs.portFor('shop.example.test')).toBe(8791);
+    elsewhere.setProgramPort('shop.example.test', 8792);
+    expect(rebind).toHaveBeenCalledTimes(1);
+    elsewhere.setEnabled('shop.example.test', false);
+    expect(rebind).toHaveBeenCalledTimes(2);
+    expect(composed.named_programs.any()).toBe(false);
+
+    const lan = { listener: 'lan', listening: true, port: 4711, bind_address: '0.0.0.0', tls: false };
+    const open = { ...lan, listener: 'public', port: 8443 };
+    const closed = { ...open, listening: false, port: 443, failure: 'port_in_use' };
+    listenerMocks.coordinator.status.mockReturnValue([lan, open]);
+    expect(await publicPort.settle()).toEqual({ port: 8443, listening: true });
+    expect(rebind).toHaveBeenCalledTimes(3);
+    expect(publicPort.ownPorts()).toEqual(expect.arrayContaining([4711, 8443, 443]));
+    listenerMocks.coordinator.status.mockReturnValue([lan, closed]);
+    expect(await publicPort.settle()).toEqual({ port: 443, listening: false, failure: 'port_in_use' });
+
+    await result.server.close();
+    rebind.mockClear();
+    elsewhere.setEnabled('shop.example.test', true);
+    expect(rebind).not.toHaveBeenCalled();
   });
 
   it('returns the handler set, path listener coordinator, LAN bind address, and server facade', async () => {
@@ -3823,6 +4248,9 @@ describe('composeListeners — D-165 vendor OAuth wiring (slice 2b Piece W)', ()
       { confirmed_endpoint_url: 'https://alice.recued.net/v1/webhooks/c', registration_mode: 'operation_bound' },
       // Never set up at a vendor.
       { confirmed_endpoint_url: null, registration_mode: 'manual' },
+      // Its sender has an address in the owner's own network, which is none of
+      // the server's names (D-201 Slice 10CC).
+      { confirmed_endpoint_url: 'http://192.168.1.10:7777/v1/webhooks/d', registration_mode: 'manual' },
     ]);
     try {
       const options = makeOptions({
@@ -4626,7 +5054,11 @@ describe('composeListeners — the port-mapping supervisor is wired to teardown'
 
         await h.setPort(8443);
         expect(h.applyCalls()).toHaveLength(1);
-        expect(h.applyCalls()[0]![0]).toMatchObject({ ports: { public: 8443 } });
+        expect(h.applyCalls()[0]![0]).toMatchObject({
+          ports: { public: 8443 },
+          // As the exposure machine binds it: another address would rebuild both listeners.
+          bind_addresses: { public: '0.0.0.0' },
+        });
         expect(
           h.advertisedPort(),
           'the move succeeded but clients are still told the old port',

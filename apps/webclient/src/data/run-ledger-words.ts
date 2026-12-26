@@ -12,6 +12,7 @@ const RUN_KIND_WORDS: Readonly<Record<LedgerRunKind, string>> = {
   scheduled_prompt: 'by a scheduled prompt',
   rule: 'by a rule',
   ai_automation: 'by an AI automation',
+  goal: 'by a goal',
   webhook: 'by a webhook',
   form: 'by a form',
 };
@@ -73,7 +74,7 @@ export const runStartedByWords = (started: RunStartedBy): { readonly sentence: s
   if (started.deleted === true) {
     // Recently deleted keeps a task or a note (`DeletedWorkKind`).
     if (record.kind === 'work' && (record.entity === 'task' || record.entity === 'note')) {
-      links.push({ text: 'Open Recently deleted', href: serializeShellRoute('data', 'recently-deleted') });
+      links.push({ text: 'Open Recently deleted', href: serializeShellRoute('data', 'recently-deleted', record.entity, record.id) });
     }
   } else if (href !== undefined) {
     links.push({ text: `Open the ${kind}`, href, ...(title !== undefined ? { label: `Open the ${kind} “${title}”` } : {}) });

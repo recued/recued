@@ -1825,7 +1825,8 @@ for (const width of [390, 768, 1280]) {
       const detail = page.locator('[data-recued-logs-detail="run-verify"]');
       await expect(detail).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Approvals and decisions' })).toBeVisible();
-      await expect(detail.locator('.logs-run-context')).toContainText('Trigger source');
+      await expect(detail.locator('.logs-run-context')).not.toContainText('Trigger source');
+      await expect(detail.locator('.logs-technical')).toContainText('Trigger source');
       await expect(page.locator(`[${LOGS_ROW}]`)).toHaveCount(0);
       const technical = detail.locator('[data-recued-logs-technical]');
       await expect(technical).not.toHaveAttribute('open');

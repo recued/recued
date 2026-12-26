@@ -89,8 +89,9 @@ describe('D-343 — a quick follow-up takes the last turn\'s brief over rather t
   // The owner, 2026-11-14: "stop the quick follow-ups from waiting about 30 seconds on the previous
   // reply's background summary". With the carry, the follow-up's model call starts while that brief is
   // still being written; the last turn's results ride to it raw; the brief, once it returns, is not
-  // saved; and the follow-up folds those results with its own.
-  it('starts the follow-up at once, hands it the last turn\'s results, and saves nothing of the brief it took over', async () => {
+  // saved; and the follow-up folds those results with its own. 2026-12-24 (D-347 §18; the owner: "fix") — also when it
+  // has none of its own: it closed nothing then, so after "Thanks." no brief was ever written of them.
+  it('starts the follow-up at once, hands it the last turn\'s results, saves nothing of the brief it took over, and writes its own', async () => {
     const h = startTurn('success', true);
     const wait = { timeout: 5_000 };
     try {
@@ -106,11 +107,12 @@ describe('D-343 — a quick follow-up takes the last turn\'s brief over rather t
       await vi.waitFor(async () => expect((await h.orchestrator.turnQueue!.snapshot('answer-before-brief')).turns.every((t) => t.status === 'completed')).toBe(true), wait);
       await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({ kind: 'chat.transparency', event: expect.objectContaining({
         kind: 'recued.rolling_brief.trail', decisions: expect.arrayContaining(['superseded:a newer turn took these results raw, and folds them']) }) })), wait);
-      // The first brief was cancelled and saved nothing; the follow-up used no tools, so it ran no brief
-      // of its own (as any such turn), and the results still ride raw for the next turn that does.
-      expect(h.calls.brief).toBe(1);
-      expect(await (h.store as unknown as { readSessionBrief: (id: string) => Promise<string | null> }).readSessionBrief('answer-before-brief')).toBeNull();
-      expect(await (h.store as unknown as { readSessionCarry: (id: string) => Promise<string | null> }).readSessionCarry('answer-before-brief')).toContain('work.read');
+      // The first brief was cancelled; the follow-up used no tools, and folds what it took over once its own answer is out.
+      await vi.waitFor(async () => expect(await (h.store as unknown as { readSessionBrief: (id: string) => Promise<string | null> }).readSessionBrief('answer-before-brief')).toContain('Explore scope'), wait);
+      expect(h.calls.brief).toBe(2);
+      await vi.waitFor(async () => expect(await (h.store as unknown as { readSessionCarry: (id: string) => Promise<string | null> }).readSessionCarry('answer-before-brief')).toBeNull(), wait);
+      // Its answer was shown once.
+      expect(h.events.filter((e) => e.kind === 'chat.token_streamed')).toHaveLength(2);
       expect((await h.store.listMessages('answer-before-brief')).filter((m) => m.role === 'assistant')).toHaveLength(2);
     } finally { await h.close(); }
   });

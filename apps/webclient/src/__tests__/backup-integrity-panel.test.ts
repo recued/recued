@@ -268,7 +268,7 @@ describe('scheduled S3 check settings', () => {
     await vi.waitFor(() => expect(h.node('feedback').textContent).toContain('schedule saved'));
     h.current({ ...initial, alert_pending: true, last_run: { operation_id: 'scan-id', destination_id: 'a'.repeat(64), started_at: 1, finished_at: 2,
       outcome: 'completed', total: 3, checked: 2, skipped: 1, failed: 0 } }); await h.mounted.refresh();
-    expect(h.node('run').textContent).toContain('2 of 3 copies checked'); expect(h.node('run').textContent).toContain('1 busy or removed copies skipped');
+    expect(h.node('run').textContent).toContain('2 of 3 copies checked'); expect(h.node('run').textContent).toContain('1 busy or removed copy skipped');
     expect(h.node('alerts').textContent).toContain('awaiting notification delivery');
   });
 

@@ -44,6 +44,7 @@ export {
 } from './promotion-banner.js';
 export {
   renderHousekeepingDriftBanner,
+  isDriftAlertVisible,
   type HousekeepingDriftBannerProps,
 } from './drift-banner.js';
 export {

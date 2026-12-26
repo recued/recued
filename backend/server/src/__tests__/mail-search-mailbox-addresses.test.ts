@@ -66,8 +66,8 @@ const world = () => {
     getExecutorConfig: () => ({ manifests: { get: () => null } }) as never,
     getExecuteRecipe: () => undefined,
   } as never);
-  const ctx = { channel: 'internal_function_call', session_id: 'S', turn_id: 'T' } as never;
-  return async (args: Record<string, unknown>) => {
+  return async (args: Record<string, unknown>, channel = 'internal_function_call') => {
+    const ctx = { channel, session_id: 'S', turn_id: 'T' } as never;
     const h = (handlers as Record<string, (a: unknown, c: unknown) => Promise<unknown>>)['mail.search'];
     const r = await h({ limit: 20, ...args }, ctx) as { ok: boolean; result: Record<string, unknown> };
     expect(r.ok).toBe(true);
@@ -78,6 +78,21 @@ const world = () => {
     };
   };
 };
+
+// D-265 (2026-12-24) — an AI app over MCP opens no address of the app's, whichever way the email was found.
+describe('mail.search gives an address only where one opens', () => {
+  it.each([['a word', { query: 'invoice' }], ['the newest', {}], ['the ones around one', { near_id: 'mail:1', slug: 'outlook', prev: 2, next: 2 }]])(
+    'found by %s: the app gets its address, an AI app the same email without it', async (_way, args) => {
+      const search = world(); const inApp = await search(args), outside = await search(args, 'mcp_wire');
+      const here = inApp.matches, there = outside.matches;
+      expect(here.length).toBeGreaterThan(0);
+      // …and is told how to name one: in words that are its link.
+      expect(inApp.citation_hint).toMatch(/make those words a link to its source_url/u);
+      expect(outside).not.toHaveProperty('citation_hint');
+      for (const match of here) expect((match as { source_url?: string }).source_url).toMatch(/^#data\/mail\/record\//u);
+      expect(there).toEqual(here.map(({ source_url: _address, ...rest }: { collection_slug: string; source_url?: string }) => rest));
+    });
+});
 
 describe('mail.search names each mailbox by its address', () => {
   it('a search across mailboxes: each one, and every match joins to one', async () => {

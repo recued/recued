@@ -17,6 +17,9 @@ export interface DocumentSearchState {
   result?: DocumentContentSearchResult;
   request?: OwnerDocumentSearchRequest;
   append?: boolean;
+  /** 2026-12-24 — the owner's press goes through every file: each answer asks for the next ones, until none is left or
+   *  they stop it. */
+  going?: boolean;
   run_id?: string;
   error?: string;
   unsupported?: boolean;
@@ -60,6 +63,8 @@ export const createDocumentContentSearch = (callers: DocumentSearchCallers | und
     state = { ...state, matches, ...(result ? { result } : {}), run_id: reply.run_id,
       phase: reply.state === 'held' ? 'held' : reply.state === 'running' ? 'searching' : 'ready', error: reply.message };
   };
+  /** Files are left and the owner is still on the page; away from it the search waits for them to come back. */
+  const goesOn = () => active && state.going === true && state.phase === 'ready' && state.result?.next_cursor !== undefined;
   const read = async (request: OwnerDocumentSearchRequest, checking: boolean) => {
     if (!callers || disposed || busy) return;
     const mine = generation; busy = true; stopTimer();
@@ -74,7 +79,7 @@ export const createDocumentContentSearch = (callers: DocumentSearchCallers | und
       state = { ...state, phase: 'error', unsupported, request: refused ? undefined : state.request,
         error: unsupported ? 'Update your Recued server to search saved document contents here.' : humanizeRpcError(cause) };
     } finally {
-      if (!disposed && mine === generation) { busy = false; changed(); schedule(); }
+      if (!disposed && mine === generation) { busy = false; if (goesOn()) void start('cursor'); else { changed(); schedule(); } }
     }
   };
   const check = async () => { if (state.request) await read(state.request, true); };
@@ -85,13 +90,15 @@ export const createDocumentContentSearch = (callers: DocumentSearchCallers | und
     const request: OwnerDocumentSearchRequest = { request_id: crypto.randomUUID(), query: state.query.trim(),
       ...(mode === 'cursor' ? { cursor: state.result!.next_cursor } : {}), ...(mode === 'offset' ? { offset: state.result!.next_offset } : {}) };
     generation++; stopTimer(); state = { ...state, phase: 'searching', request, append: mode !== 'new', error: undefined, run_id: undefined,
-      ...(mode === 'new' ? { matches: [], result: undefined } : {}) };
+      ...(mode === 'offset' ? {} : { going: true }), ...(mode === 'new' ? { matches: [], result: undefined } : {}) };
     changed(); await read(request, false);
   };
   return {
     available: () => Boolean(callers), state: () => state,
     setQuery(query: string) { const next = query.trim(); if (next === state.query) return; generation++; busy = false; stopTimer(); state = empty(next); },
     start, check,
+    /** The files being read are finished; no further ones are started. */
+    stop() { if (!state.going) return; state = { ...state, going: false }; changed(); },
     retry: async () => { if (state.request && state.phase === 'error') await check(); else await start(); },
     snapshot: () => ({ ...state, matches: [...state.matches] }),
     restore(saved: DocumentSearchState | undefined) { if (!saved) return; generation++; busy = false; stopTimer(); state = { ...saved, matches: [...saved.matches] };
@@ -125,8 +132,8 @@ export const renderDocumentContentSearch = (state: DocumentSearchState | undefin
     ${pending ? '<p role="status" class="rq-hint">Searching saved file contents… Other search results remain available.</p>' : ''}
     ${coverage}
     ${state.error ? `<p class="${state.phase === 'error' || state.phase === 'changed' ? 'rq-error' : 'rq-hint'}" role="${state.phase === 'error' || state.phase === 'changed' ? 'alert' : 'status'}">${e(state.error)}</p>` : ''}
-    ${state.matches.length ? `<ul class="rq-rows">${state.matches.map(hit => `<li class="rq-document-hit"><button type="button" class="rq-row-btn" ${actionAttr}="${DOCUMENT_SEARCH_ACTION}open" ${DOCUMENT_SEARCH_FILE}="${e(hit.file_ref)}" ${DOCUMENT_SEARCH_FOCUS}="${e(hit.file_ref)}"><strong>${e(hit.filename)}</strong><span class="rq-document-open">Open file</span><span class="rq-document-excerpt">${e(hit.excerpt)}</span></button></li>`).join('')}</ul>` : result && !pending && state.phase !== 'held' ? `<p class="rq-hint">${result.partial ? 'No matches in the text searched so far. Some files or content could not be searched.' : 'No matches in the searched saved-file text.'}</p>` : ''}
-    <div class="rq-document-actions">${state.phase === 'held' ? (state.run_id ? `<a class="data-button" ${DOCUMENT_SEARCH_FOCUS}="review" href="${e(serializeLogsRunAddress({ runId: state.run_id }))}" target="_blank" rel="noopener">Review waiting action (new tab)</a>` : '') + button('check', 'Check search')
+    ${state.matches.length ? `<ul class="rq-rows">${state.matches.map(hit => `<li class="rq-document-hit"><button type="button" class="rq-row-btn" ${actionAttr}="${DOCUMENT_SEARCH_ACTION}open" ${DOCUMENT_SEARCH_FILE}="${e(hit.file_ref)}" ${DOCUMENT_SEARCH_FOCUS}="${e(hit.file_ref)}"><strong>${e(hit.filename)}</strong><span class="rq-document-open">Open file</span><span class="rq-document-excerpt">${hit.excerpt_offset > 0 ? '… ' : ''}${e(hit.excerpt)}</span></button></li>`).join('')}</ul>` : result && !pending && state.phase !== 'held' ? `<p class="rq-hint">${result.partial ? 'No matches in the text searched so far. Some files or content could not be searched.' : 'No matches in the searched saved-file text.'}</p>` : ''}
+    <div class="rq-document-actions">${pending && state.going && result?.next_cursor ? button('stop', 'Stop') : ''}${state.phase === 'held' ? (state.run_id ? `<a class="data-button" ${DOCUMENT_SEARCH_FOCUS}="review" href="${e(serializeLogsRunAddress({ runId: state.run_id }))}" target="_blank" rel="noopener">Review waiting action (new tab)</a>` : '') + button('check', 'Check search')
       : state.phase === 'error' && !state.unsupported ? button('retry', state.request ? 'Check search' : 'Try again')
       : state.phase === 'changed' ? button('start', 'Restart search')
       : state.phase === 'ready' ? `${result?.next_cursor ? button('continue', 'Search more files') : ''}${result?.next_offset !== undefined ? button('more', 'More matches') : ''}${button('start', 'Search again')}` : ''}</div>

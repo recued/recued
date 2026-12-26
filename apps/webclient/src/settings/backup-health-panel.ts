@@ -16,7 +16,7 @@ export const mountBackupHealth = (options: {
   host: HTMLElement; document: Document; ports: BackupHealthPorts;
   now?: () => number;
   onRefreshPendingChange?: (pending: boolean) => void;
-  onAttentionChange?: (attention: boolean) => void;
+  onAttentionChange?: (attention: boolean, summary: string, field?: string) => void;
 }) => {
   const { host, document: doc, ports } = options;
   const validation = createBackupFormValidation(doc, 'backup-health');
@@ -71,7 +71,8 @@ export const mountBackupHealth = (options: {
     const changed = hasDraft(), discardDisabled = disposed || busy || !changed;
     if (!disposed && discardDisabled && doc.activeElement === discard) enabled.focus();
     discard.disabled = discardDisabled; save.disabled = disposed || busy || current === undefined || current.monitoring === 'unavailable';
-    draftStatus.textContent = changed ? 'Unsaved health limit changes.' : 'No unsaved health limit changes.';
+    const message = changed ? 'Unsaved health limit changes.' : 'No unsaved health limit changes.';
+    if (draftStatus.textContent !== message) draftStatus.textContent = message;
     if (setupFeedback) feedback.textContent = changed ? 'Health limits saved. Your newer edits still need saving.' : 'Health limits saved.';
   };
   const clearSetupFeedback = (): void => { if (setupFeedback) { setupFeedback = false; feedback.textContent = ''; } };
@@ -98,7 +99,15 @@ export const mountBackupHealth = (options: {
     alerts.textContent = !value.policy.alerts_enabled ? 'Health alerts are off. Receipt checks stay available.'
       : value.alerts.some(a => a.delivery === 'pending') ? 'Health alert awaiting notification delivery.'
       : value.alerts.length ? 'Health alert delivered for the current condition.' : '';
-    options.onAttentionChange?.(value.monitoring === 'unavailable' || [b?.state, r?.state].some(state => state === 'due' || state === 'unavailable') || value.alerts.some(alert => alert.delivery === 'pending'));
+    const report = options.onAttentionChange;
+    if (value.monitoring === 'unavailable') report?.(true, 'Backup health unavailable');
+    else if (b?.state === 'due') report?.(true, 'Backup overdue', 'backup');
+    else if (b?.state === 'unavailable') report?.(true, 'Backup age unknown', 'backup');
+    else if (r?.state === 'due') report?.(true, 'Recovery test overdue', 'recovery');
+    else if (r?.state === 'unavailable') report?.(true, 'Recovery test age unknown', 'recovery');
+    else if (value.alerts.some(alert => alert.delivery === 'pending')) report?.(true, 'Health alert pending', 'alerts');
+    else report?.(false, value.monitoring !== 'active' ? '' : b?.state === 'current' ? 'Backup within age limit'
+      : b?.state === 'waiting' ? 'Waiting for first backup' : 'Monitoring active');
     current = value;
     if (value.monitoring !== 'unavailable') {
       confirmedPolicy = structuredClone(value.policy); if (!keepDraft) restoreConfirmed(); preserveAfterSave = false;
@@ -113,7 +122,7 @@ export const mountBackupHealth = (options: {
       render(value); outcome = value.monitoring === 'unavailable' ? 'failure' : 'success';
     } }
     catch { if (!disposed && generation === readGeneration) {
-      options.onAttentionChange?.(true);
+      options.onAttentionChange?.(true, 'Backup health unavailable');
       status.textContent = 'Backup health could not be checked. Reconnect and refresh.';
       backup.textContent = recovery.textContent = alerts.textContent = ''; current = undefined; buttons();
       outcome = 'failure';

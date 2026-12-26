@@ -801,7 +801,8 @@ export type WorkEntity =
 // 'escalate_overdue'` (the spec's load-bearing requirement that
 // monetary commitments must NOT silently disappear when the deadline
 // passes), terminal lifecycle states (fulfilled / cancelled) reject
-// further moves.
+// further moves. 2026-12-24 (D-343 §10.63): only the owner's own yes
+// opens one again; no ingredient does.
 
 /** Allowed source moves on `commitment-fulfill`. */
 export const COMMITMENT_FULFILL_FROM_STATES: ReadonlySet<CommitmentLifecycleState> =

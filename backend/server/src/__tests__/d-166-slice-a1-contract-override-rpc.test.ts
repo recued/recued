@@ -179,6 +179,7 @@ const makeHandlerHarness = (
     // reserve-class rows are assertable; absent (most harnesses) they skip.
     ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
+    ...(deps.madePackSource !== undefined ? { madePackSource: deps.madePackSource } : {}),
   });
   if (!slice) throw new Error('contract handler slice was not created');
   return { store, handlers: slice.handlers };
@@ -1044,6 +1045,43 @@ describe('D-166 Override-Write Slice A2 - direct catalog operation handler', () 
         },
       ],
     });
+  });
+
+  it('D-418 — lists the actions of a pack made from an MCP server under the server\'s name, in both lists', async () => {
+    const { handlers } = makeHandlerHarness({
+      madePackSource: async (slug) => (slug === GITHUB_SLUG ? { name: 'My notes' } : null),
+    });
+    for (const { ingredients } of [await listCatalogOperations(handlers), await listOwnerOperations(handlers)]) {
+      const names = new Map(ingredients.map((entry) => [entry.ingredient_id, entry.name]));
+      expect(names.get(GITHUB_SLUG)).toBe('My notes');
+      expect(names.get(PUB_SLUG)).toBe(`Catalog ${PUB_SLUG}`);
+    }
+  });
+
+  // 2026-12-24 — the pack's page showed all of a pack's actions on although the level chosen at the install refused them.
+  it("says which actions on a pack's own records the level chosen at the install leaves off", async () => {
+    const slug = 'records-1f';
+    const executes = { kind: 'core.records', action: 'get', entity: 'job' } as never;
+    const records = {
+      ...catalogManifest(slug, 'job.get'), kind: 'storage',
+      operations: {
+        'job.get': { ...operation('pub.board.job.get', 'read'), groups: ['job.read'] },
+        'job.create': { ...operation('pub.board.job.create', 'write'), groups: ['job.write'] },
+      },
+      operation_groups: {
+        'job.read': { group_id: 'job.read', operations: ['job.get'], risk_floor: 'read' },
+        'job.write': { group_id: 'job.write', operations: ['job.create'], risk_floor: 'write' },
+      },
+      surfaces: { records: { executes: { 'job.get': executes, 'job.create': executes } } },
+    } as unknown as IngredientManifest;
+    const store = makeStore();
+    const { handlers } = makeHandlerHarness({ store, listManifests: () => [...manifests.values(), records] });
+    const off = async () => (await listCatalogOperations(handlers)).ingredients
+      .flatMap((entry) => entry.operations).filter((entry) => entry.off_at_install === true).map((entry) => entry.operation_id);
+    store.put('grant', [slug, slug, slug, 'job.read'], { allowed: true });
+    expect(await off()).toEqual(['pub.board.job.create']);
+    store.put('grant', [slug, slug, slug, 'job.write'], { allowed: true });
+    expect(await off()).toEqual([]);
   });
 
   it('round-trips a listed operation_id into upsertOverride', async () => {

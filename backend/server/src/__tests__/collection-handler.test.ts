@@ -487,6 +487,7 @@ describe('makeCollectionHandlers', () => {
       'collection.mail.resync',
       // Mailbox sync alerts on or off for one account (`47d58fa427`, which left
       // this list out: the sweep at `9f88bde32` was red here).
+      'collection.mail.sent_mail.add',
       'collection.mail.sync_watch.set',
       'collection.mail.updateCredentials',
       // D-177 N.12 — `collection.mail.send` is intentionally NOT wired

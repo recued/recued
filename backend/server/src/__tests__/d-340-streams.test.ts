@@ -191,7 +191,7 @@ describe('D-340 §3.2 — one message at its time', () => {
     expect(f.sent).toEqual([{ title: 'Your day · Mon 19 Oct', ui_link_url: '#today', text: [
       'Short night · Oura ring · until 22:00', '',
       'Agenda', '07:00 Run 5 km', '13:00 Lunch with Sam', '',
-      'Coming up', 'Dentist · 2026-10-20', 'Flight EI 158 · 2026-10-22'].join('\n') }]);
+      'Coming up', 'Dentist · Tue 20 Oct', 'Flight EI 158 · Thu 22 Oct'].join('\n') }]);
     expect((await f.agenda()).streams!.daily).toMatchObject({ last_run: { mode: 'stream', state: 'sent' }, next_at: at('07:30', '2026-10-20') });
   });
 
@@ -203,7 +203,7 @@ describe('D-340 §3.2 — one message at its time', () => {
     expect(f.sent.map(message => message.text)).toEqual(['Short night · Oura ring · until 22:00']);
     await f.change({ action: 'stream.update', stream: 'daily', settings: { due_today: true } });
     f.setClock(at('07:30', '2026-10-20')); await f.scheduled.tick();
-    expect(f.sent.at(-1)!.text).toBe('Due today\nDentist · 2026-10-20');
+    expect(f.sent.at(-1)!.text).toBe('Due today\nDentist · Tue 20 Oct');
     // Nothing on, nothing holding, nothing changed: the run is skipped and nothing goes.
     f.setClock(at('07:30', '2026-10-21')); await f.scheduled.tick();
     expect(f.sent).toHaveLength(2);
@@ -235,17 +235,75 @@ describe('D-340 §3.2 — one message at its time', () => {
     expect(f.sent.map(message => message.text)).toEqual(['Agenda\n09:00 Dentist']);
   });
 
+  // 2026-12-25 — a passport too old for a trip weeks ahead is told at once (D-325 §6.3), and stood under "Due today".
+  describe('what is not due that day', () => {
+    const flight = fact('calendar', 'work:madrid', 'Flight to Madrid', 'calendar', at('07:10', '2026-11-15'), at('09:40', '2026-11-15'));
+    const passport: SituationFact = { ...flight, ref: { ...flight.ref, field: 'trip_document:robin' }, title: 'Robin’s passport ends too soon', kind: 'travel_validity',
+      act_by: MORNING, consequence: 'floor', related: [flight.ref] };
+    const ahead = ['Robin’s passport ends too soon · Sun 15 Nov', 'Flight to Madrid · Sun 15 Nov'];
+    const said = async (settings: Record<string, unknown>, days: string[], calendar = [flight, passport]) => {
+      const f = fixture({ calendar }); await daily(f, { agenda: false, due_today: true, coming_up: false, ...settings });
+      const texts: string[][] = [];
+      for (const day of days) {
+        const before = f.sent.length; f.setClock(at('07:30', day)); await f.scheduled.tick();
+        // Without what holds today, which is another part's.
+        texts.push(f.sent.slice(before).flatMap(message => message.text.split('\n').filter(line => !line.startsWith('Short night'))));
+      }
+      return { f, texts };
+    };
+
+    it('goes under Coming up, after what is due, and is told once', async () => {
+      const { f, texts } = await said({}, ['2026-10-20', '2026-10-21']);
+      expect(texts).toEqual([['Due today', 'Dentist · Tue 20 Oct', '', 'Coming up', ...ahead], []]);
+      expect((await f.agenda()).streams!.daily.last_run).toMatchObject({ state: 'skipped' });
+    });
+
+    it('goes under Coming up alone on a day with nothing due', async () => {
+      expect((await said({}, ['2026-10-21'])).texts).toEqual([['Coming up', ...ahead]]);
+      // Its own day is the flight's.
+      expect((await said({}, ['2026-11-15'], [flight])).texts).toEqual([['Due today', 'Flight to Madrid · Sun 15 Nov']]);
+    });
+
+    it('is told by Coming up where the message has one, and neither part says a thing twice', async () => {
+      const { texts } = await said({ coming_up: true, look_ahead_days: 7 }, ['2026-10-20', '2026-10-21', '2026-10-22']);
+      expect(texts[0]!.slice(0, 4)).toEqual(['Due today', 'Dentist · Tue 20 Oct', '', 'Coming up']);
+      expect(texts[0]!.slice(4).sort()).toEqual([...ahead, 'Flight EI 158 · Thu 22 Oct'].sort());
+      // The morning after, the appointment is over (which Coming up says once) and nothing else is told again.
+      expect(texts[1]!.slice(0, 2)).toEqual(['Coming up', 'Resolved · Dentist']);
+      expect(texts[1]!.slice(2)).toEqual([expect.stringMatching(/^Still open: \d more items\./u)]);
+      // With nothing new ahead, what is still open is said by the part that is there.
+      expect(texts[2]).toEqual(['Due today', 'Flight EI 158 · Thu 22 Oct', 'Still open: 2 more items. Open Today for the rest.']);
+    });
+
+    it('takes neither of the two places of what is due', async () => {
+      const due = ['a', 'b', 'c'].map(id => fact('calendar', `work:${id}`, `Errand ${id}`, 'calendar', at('11:00', '2026-10-21'), at('12:00', '2026-10-21')));
+      const [text] = (await said({}, ['2026-10-21'], [flight, passport, ...due.slice(0, 2)])).texts;
+      expect([text![0], ...text!.slice(1, 3).sort()]).toEqual(['Due today', 'Errand a · Wed 21 Oct', 'Errand b · Wed 21 Oct']);
+      expect(text!.slice(3)).toEqual(['', 'Coming up', ...ahead]);
+      // A third thing due that day is one more, at the end of what the message says.
+      const more = 'Still open: 1 more item. Open Today for the rest.';
+      expect((await said({}, ['2026-10-21'], [flight, passport, ...due])).texts[0]!.slice(3)).toEqual(['', 'Coming up', ...ahead, more]);
+      expect((await said({}, ['2026-10-21'], due)).texts[0]!.slice(3)).toEqual([more]);
+    });
+
+    it('is counted as coming up in the preview, not as due', async () => {
+      const f = fixture({ calendar: [flight, passport] }); await daily(f, { agenda: false, due_today: true, coming_up: false });
+      f.setClock(at('07:00', '2026-10-20'));
+      expect(await f.change({ action: 'stream.preview', stream: 'daily' })).toMatchObject({ preview: { counts: { due_today: 1, coming_up: 2 } } });
+    });
+  });
+
   it('counts Coming up as sent only once the stream went, so the next day repeats nothing unchanged', async () => {
     let reached = ['telegram']; const f = fixture({ delivered: () => reached });
     await daily(f, { agenda: true, coming_up: true, look_ahead_days: 7, due_today: false });
     reached = [];
     f.setClock(at('07:30')); await f.scheduled.tick();
-    expect(f.sent[0]!.text).toContain('Coming up\nDentist · 2026-10-20');
+    expect(f.sent[0]!.text).toContain('Coming up\nDentist · Tue 20 Oct');
     // Not delivered: it waits to retry, and Coming up is still news.
     expect((await f.agenda()).streams!.daily.last_run).toMatchObject({ state: 'pending' });
     reached = ['telegram'];
     f.setClock(at('07:35')); await f.scheduled.tick();
-    expect(f.sent[1]!.text).toContain('Coming up\nDentist · 2026-10-20');
+    expect(f.sent[1]!.text).toContain('Coming up\nDentist · Tue 20 Oct');
     f.setClock(at('07:30', '2026-10-20')); await f.scheduled.tick();
     expect(f.sent[2]!.title).toBe('Your day · Tue 20 Oct');
     // The Dentist is on the Agenda now, and the flight has not changed. Yesterday's run is resolved,
@@ -358,7 +416,7 @@ describe('D-340 slice 5 — Include private items (§3.4)', () => {
     // What holds today, the Agenda, Coming up.
     expect(named!.split('\n')[0]).toBe('Short night · Oura ring · until 22:00');
     expect(named).toContain('11:00 Visa appointment');
-    expect(named).toMatch(/^Passport expires · 2026-10-21$/mu);
+    expect(named).toMatch(/^Passport expires · Wed 21 Oct$/mu);
     expect(named).not.toContain('Reminder in Yours');
     expect(closing).toContain('Visa appointment');
     expect(closing).toContain('Pursuit: Learn Spanish');
@@ -401,12 +459,12 @@ describe('D-340 §3.7 — the preview of the next message', () => {
     expect(preview).toEqual({ title: 'Your day · Mon 19 Oct', counts: { states: 1, agenda: 2, due_today: 0, coming_up: 2, reminders: 0, suggestions: 0,
       // D-410 slice 10 — what waits to go and the digest, none here.
       waiting: 0, automations: 0 }, next_at: at('07:30'), time_zone: 'UTC',
-      text: 'Short night · Oura ring · until 22:00\n\nAgenda\n07:00 Run 5 km\n13:00 Lunch with Sam\n\nComing up\nDentist · 2026-10-20\nFlight EI 158 · 2026-10-22' });
+      text: 'Short night · Oura ring · until 22:00\n\nAgenda\n07:00 Run 5 km\n13:00 Lunch with Sam\n\nComing up\nDentist · Tue 20 Oct\nFlight EI 158 · Thu 22 Oct' });
     // Nothing was marked sent: the stream itself still carries Coming up. And no group was kept, nor a
     // model asked for its summary, which the stream itself does, as Coming up always has.
     expect(summarize).not.toHaveBeenCalled(); expect(f.store.walk('situation-', 10)).toEqual([]);
     f.setClock(at('07:30')); await f.scheduled.tick();
-    expect(f.sent[0]!.text).toContain('Coming up\nDentist · 2026-10-20');
+    expect(f.sent[0]!.text).toContain('Coming up\nDentist · Tue 20 Oct');
     expect(summarize).toHaveBeenCalled(); expect(f.store.walk('situation-', 10)).not.toEqual([]);
   });
 });

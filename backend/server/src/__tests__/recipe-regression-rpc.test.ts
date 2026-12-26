@@ -2,6 +2,8 @@ import { expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { MCP_RESERVED_RPC_PREFIXES, type RecipeModelComparisonReview, type RecipeRegressionRead, type RecipeRegressionRun } from '@recued/contracts';
 import { createQuotaTracker, type LLMConfig, type LLMMessage } from '@recued/llm';
+import { buildKnownValueIndex } from '@recued/transforms';
+import type { ExecuteHandlerDeps } from '../execute-handler.js';
 import { startServer } from '../server.js';
 import { regressionFixture,regressionRequest,regressionRecipe } from './recipe-regression-fixture.js';
 interface Reply { request_id: string; result?: unknown; error?: { code: string; message: string } }
@@ -69,17 +71,21 @@ it('compares only the reviewed extraction on two pinned sources and meters each 
   const credits: number[] = [];
   const quota = createQuotaTracker();
   const server = await startServer(0, {
+    executeDeps: { ownerTimeZone: () => 'Europe/Berlin' } as unknown as ExecuteHandlerDeps,
     clientTokens: f.clients, recipeRegressionDeps: {
       store: f.store, clientTokens: f.clients,
       modelComparison: {
         config: () => config, recipeTitle: () => 'Extract order details', quota,
         tabProbe: async () => new Set(), isPaused: () => paused, isOverBudget: () => overBudget,
         reportUsage: usage => { credits.push(usage.total_tokens); },
+        piiKnownValues: () => ({ nameOrgIndex: { index: buildKnownValueIndex([{ value: 'Tilda Brandt', kind: 'name' }]) }, resolveIdentifiers: () => [], isDegraded: () => false }),
         adapters: () => ({
           provider: 'openai',
           async complete(source, messages) {
             sent.push({ model: source.model, messages: structuredClone(messages) });
             if (pauseOnCall) paused = true;
+            const [name, receiver] = [/From (\S+):/, /orders for (\S+) today/].map(place => messages.map(({ content }) => place.exec(String(content))?.[1]).find(Boolean));
+            if (name) return { text: JSON.stringify({ customer: name, receiver }), usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
             return { text: source.model === 'usual-model'
               ? '{"order_number":"PO-12","requested_date":"Tuesday"}'
               : '{"order_number":"PO-12","delivery":"Wednesday"}',
@@ -151,6 +157,32 @@ it('compares only the reviewed extraction on two pinned sources and meters each 
     expect(quota.tokensToday('candidate')).toBe(34);
     expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: review.review_id }))
       .toMatchObject({ error: { code: 'resource_changed' } });
+
+    // A name read from a mail reaches both models as a stand-in, in the step's own words too, as does a contact's, and the
+    // answer is checked with the names put back.
+    const named = regressionRequest(1);
+    named.suite.baseline.steps = [{ id: 'mail', op: 'core.mail.get', args: { id: 'm1' } }, { id: 'extract', op: 'core.ai.extract', args: {
+      'llm.data': 'From {{step.mail.record.hot_fields.sender_name}}: {{step.mail.record.hot_fields.subject}}\nReceived at: {{step.mail.record.hot_fields.received_at}}', 'llm.fields': ['customer', 'receiver'],
+      'llm.context': 'Greta Lindqvist orders for Tilda Brandt today.' } }];
+    named.suite.cases = [{ id: 'example', name: 'Order request', sample: { mocks: { mail: { result: { record: { hot_fields: {
+      sender_name: 'Greta Lindqvist', subject: 'Greta Lindqvist would like 12 chairs', received_at: 1798725900000 } } } } } }, assertions: [
+      { kind: 'run_status', expected: 'passed' },
+      { kind: 'value', phase: 'sequential', step_id: 'extract', field: 'output', path: ['customer'], expected: 'Greta Lindqvist' },
+      { kind: 'value', phase: 'sequential', step_id: 'extract', field: 'output', path: ['receiver'], expected: 'Tilda Brandt' }] }];
+    expect((await rpc(owner, 'recipe.regression.save', named)).error).toBeUndefined();
+    const hidden = (await rpc(owner, 'recipe.modelComparison.preview', { ...wanted, revision: 2 })).result as RecipeModelComparisonReview;
+    expect(hidden.sample).toMatch(/From \S+: \S+ would like 12 chairs/);
+    // Its times by the owner's clock, as in a run; the sample may be of another day, so nobody says what day it is.
+    expect(hidden.sample).toContain('Received at: 2026-12-31T15:05:00+01:00');
+    expect(hidden.instructions + hidden.sample).not.toContain('Today is');
+    const [, standIn] = /From (\S+):/.exec(hidden.sample)!;
+    expect(hidden.instructions + hidden.sample).toContain(`${standIn} orders for pii.`);
+    expect(hidden.instructions + hidden.sample).not.toMatch(/Greta|Lindqvist|Tilda|Brandt/);
+    expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: hidden.review_id }))
+      .toMatchObject({ result: { sides: [{ checks: [true, true], validation_errors: [] }, { checks: [true, true], validation_errors: [] }] } });
+    expect(JSON.stringify(sent.splice(2))).not.toMatch(/Greta|Lindqvist|Tilda|Brandt/);
+    expect((await rpc(owner, 'recipe.regression.save', { ...request, request_id: crypto.randomUUID(), expected_revision: 2 })).error).toBeUndefined();
+    wanted.revision = 3;
 
     const budget = await preview();
     overBudget = true;

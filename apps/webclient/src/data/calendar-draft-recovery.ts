@@ -1,7 +1,9 @@
-import { CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, calendarDayMs, calendarEventWeeklyRule, calendarTaskIdentityKey,
-  normalizeCalendarEventGuests, normalizeCalendarEventWeeklyRepeat, readCalendarTaskIdentity, type CalendarEventCreateRequest } from '@recued/contracts';
+import { CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, calendarDayMs, calendarEventRepeatRule, calendarTaskIdentityKey,
+  normalizeCalendarEventGuests, normalizeCalendarEventRepeat, readCalendarTaskIdentity, type CalendarEventCreateRequest } from '@recued/contracts';
+import { calendarAlertSaved } from './calendar-alert-choice.js';
 import type { CalendarCreateDraft } from './calendar-create-surface.js';
 import { calendarWallClockCandidates } from './calendar-event-surface.js';
+import { calendarRepeatFrom } from './calendar-repeat-choice.js';
 import { calendarTaskReference, readCalendarTaskOrigin, type CalendarTaskOrigin } from './calendar-task-draft.js';
 import { readCalendarMailOrigin, type CalendarMailOrigin } from './calendar-mail.js';
 import { readCalendarDuplicateOrigin, type CalendarDuplicateOrigin } from './calendar-event-duplicate.js';
@@ -34,7 +36,7 @@ export const calendarDraftDestination = (value: string): [string, string] | null
 };
 
 /** Stored values are data only. A pending copy must bind the exact reviewed
- * calendar, interval, repeat, guests and creation ID; unknown fields never reach RPC. */
+ * calendar, interval, repeat, alert, guests and creation ID; unknown fields never reach RPC. */
 export const parseCalendarRecovery = (input: unknown, now: number): CalendarRecoveryEntry | null => {
   const row = object(input), values = object(row?.values), raw = object(values?.draft);
   if (!row || !values || !raw || typeof row.id !== 'string' || !row.id.startsWith('cdr_') || !uuid(row.id.slice(4))
@@ -46,17 +48,19 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
     || typeof raw.allDay !== 'boolean' || !text(raw.destination, 9000) || raw.destination !== '' && !calendarDraftDestination(raw.destination)
     || !text(raw.summary, CALENDAR_EVENT_EDIT_LIMITS.summary) || !text(raw.description, CALENDAR_EVENT_EDIT_LIMITS.description)
     || !text(raw.location, CALENDAR_EVENT_EDIT_LIMITS.location) || !text(raw.start, 32) || !text(raw.end, 32)
-    || !text(raw.startChoice, 32) || !text(raw.endChoice, 32) || !text(raw.guestQuery, 320) || !Array.isArray(raw.guests)) return null;
+    || !text(raw.startChoice, 32) || !text(raw.endChoice, 32) || !text(raw.guestQuery, 320) || !Array.isArray(raw.guests)
+    || raw.alert !== undefined && !(text(raw.alert, 32) && calendarAlertSaved(raw.alert) !== undefined)) return null;
   let guests: CalendarCreateDraft['guests'];
   let repeat: CalendarCreateDraft['repeat'];
   try {
     new Intl.DateTimeFormat('en', { timeZone: values.zone });
     guests = normalizeCalendarEventGuests(raw.guests);
-    if (raw.repeat !== undefined) repeat = normalizeCalendarEventWeeklyRepeat(raw.repeat);
+    if (raw.repeat !== undefined) repeat = normalizeCalendarEventRepeat(raw.repeat);
   } catch { return null; }
   const draft: CalendarCreateDraft = { destination: raw.destination, summary: raw.summary, description: raw.description, location: raw.location,
     start: raw.start, end: raw.end, allDay: raw.allDay, startChoice: raw.startChoice, endChoice: raw.endChoice, guests, guestQuery: raw.guestQuery,
-    ...(repeat ? { repeat } : {}) };
+    ...(repeat ? { repeat } : {}), ...(raw.alert !== undefined ? { alert: raw.alert as string } : {}) };
+  const alert = calendarAlertSaved(draft.alert ?? '');
   const duplicate = values.duplicate === undefined ? undefined : readCalendarDuplicateOrigin(values.duplicate);
   const mail = values.mail === undefined ? undefined : readCalendarMailOrigin(values.mail);
   const task = values.task === undefined ? undefined : readCalendarTaskOrigin(values.task);
@@ -74,15 +78,17 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
       || pending.creation_id !== values.creationId || pending.timezone !== values.zone || pending.is_all_day !== draft.allDay
       || !draft.summary.trim() || pending.summary !== draft.summary.trim() || pending.description !== draft.description || pending.location !== draft.location
       || !Number.isSafeInteger(pending.start_at) || !Number.isSafeInteger(pending.end_at) || Number(pending.end_at) <= Number(pending.start_at)
-      || Boolean(guests.length) !== (pending.send_invitations === true)) return null;
+      || Boolean(guests.length) !== (pending.send_invitations === true) || pending.alert_minutes !== alert) return null;
     const requestedTask = pending.task === undefined ? null : readCalendarTaskIdentity(pending.task);
     if (pending.task !== undefined && (!requestedTask || !task || draft.allDay
       || calendarTaskIdentityKey(requestedTask) !== calendarTaskIdentityKey(calendarTaskReference(task)))) return null;
+    let saved: typeof repeat;
     try {
       if (JSON.stringify(normalizeCalendarEventGuests(pending.guests ?? [])) !== JSON.stringify(guests)) return null;
-      const requestedRepeat = pending.repeat === undefined ? undefined : normalizeCalendarEventWeeklyRepeat(pending.repeat);
-      if (JSON.stringify(requestedRepeat) !== JSON.stringify(repeat)) return null;
-      if (repeat) calendarEventWeeklyRule(repeat, { start_at: Number(pending.start_at), is_all_day: draft.allDay, timezone: values.zone });
+      const requestedRepeat = pending.repeat === undefined ? undefined : normalizeCalendarEventRepeat(pending.repeat);
+      saved = repeat && normalizeCalendarEventRepeat(calendarRepeatFrom(repeat, draft.start));
+      if (JSON.stringify(requestedRepeat) !== JSON.stringify(saved)) return null;
+      if (saved) calendarEventRepeatRule(saved, { start_at: Number(pending.start_at), is_all_day: draft.allDay, timezone: values.zone });
       for (const key of ['start', 'end'] as const) {
         const at = Number(pending[`${key}_at`]);
         if (draft.allDay) {
@@ -98,7 +104,7 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
       summary: draft.summary.trim(), description: draft.description, location: draft.location, timezone: values.zone, is_all_day: draft.allDay,
       start_at: Number(pending.start_at), end_at: Number(pending.end_at),
       ...(requestedTask ? { task: requestedTask } : {}),
-      ...(repeat ? { repeat } : {}), ...(guests.length ? { guests, send_invitations: true as const } : {}) };
+      ...(saved ? { repeat: saved } : {}), ...(alert !== undefined ? { alert_minutes: alert } : {}), ...(guests.length ? { guests, send_invitations: true as const } : {}) };
   }
   return { id: row.id, revision: Number(row.revision), updatedAt: Number(row.updatedAt), sourceId: 'calendar', original: null,
     status: row.status as CalendarRecoveryEntry['status'], ...(row.status !== 'editing' ? { attempt: row.attempt as string } : {}),

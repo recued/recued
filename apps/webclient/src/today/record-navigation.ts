@@ -3,6 +3,7 @@ import type { TaskBlockerTodayOrigin } from '../data/task-blocker-navigation.js'
 export interface TodayRecordOrigin extends Omit<TaskBlockerTodayOrigin, 'owner' | 'dependency'> {
   href: string;
   row?: string;
+  clientWork?: boolean;
   dueChoices: readonly string[];
   onHoldOpen?: boolean;
   reminderActions?: string;

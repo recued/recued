@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AppChangeError } from './app-change-error.js';
 import {
   FTS_STOPWORDS,
   absentFromAll,
@@ -18,6 +19,7 @@ import {
   assetTypeAttributesText,
   assetTypeExtraAttributes,
   assetTypeIssueText,
+  pursuitOneGoText,
   pursuitRelativeTimeText,
   pursuitTargetText,
   assetTypeIssues,
@@ -28,9 +30,13 @@ import {
   type AssetTypes,
   type AssetTypeWords,
 } from './situations/asset-types.js';
-import { pursuitBestNotBeaten, pursuitReachedTargetKept } from './situations/pursuit-pace.js';
+import { pursuitBestNotBeaten, pursuitReachedTargetKept, pursuitReachedTargetRedated } from './situations/pursuit-pace.js';
 import { calendarChatUpdateInput } from './collections/calendar/chat-update-input.js';
-import type { CalendarUpdateCheck } from './collections/calendar/calendar-dispatcher.js';
+import { withResourceReview } from './resource-review.js';
+import type { CalendarDispatcherDeps, CalendarUpdateCheck } from './collections/calendar/calendar-dispatcher.js';
+import type { CalendarClash, CalendarClashRequest } from './collections/calendar/event-overlaps.js';
+import type { OwnerRepeatingEvents } from './collections/calendar/event-create-handler.js';
+import type { OwnerSeriesAlerts } from './collections/calendar/local-weekly-series.js';
 import { eventWhenWords } from './chat-rolling-brief.js';
 /** D-137 Trio #A — Chat tool handler wiring.
  *
@@ -69,11 +75,13 @@ import { eventWhenWords } from './chat-rolling-brief.js';
  *  identical to the legacy `not_implemented` behaviour. */
 
 import {
+  approvalEventTime,
   ASSET_DOCUMENT_DETAILS_ATTRIBUTE,
   ASSET_SEARCH_TERMS,
   AssetValidationError,
   parseAssetSearchTerms,
   parseQualifiedWorkEntityId,
+  RECUED_BUILTIN_SOURCE_ID,
   isWorkEntityKind,
   WORK_ENTITY_KIND_SET,
   calendarDayMs,
@@ -105,6 +113,7 @@ import {
   isOccasionAlertMinutes,
   type SituationPlace,
   type AssetRule,
+  type WorkEntity,
   type WorkEntityKind,
   isReadableCollection,
   OP_ENTITY_COLLECTION,
@@ -158,6 +167,8 @@ import {
   type RecipeDefinition,
   type RecipeError,
   RpcError,
+  calendarAlertArg, calendarAlertReminders, calendarAlertWords, calendarEventAlerts, calendarLaterDatesWords, CALENDAR_CREATE_REPEAT_ARGS, calendarCreateRepeat, calendarEventOnFirstDate, calendarRepeatedCall, calendarRepeatSpans, type CalendarEventRepeat,
+  LOCAL_CALENDAR_WEEKLY_LIMIT, SAME_TIME_LABELS,
   UNDECLARED_CONFIG_ARGUMENT,
   type ScopeSearchResult,
   type ScopeSearchSourceId,
@@ -176,12 +187,15 @@ import {
   preapprovalCallerOf,
   RUN_LET_THROUGH_STOPPABLE,
   stopAllowingSummary,
+  PROJECT_HIERARCHY_MAX_DEPTH,
   PURSUIT_CLASS_ID,
   PURSUIT_ENDINGS,
+  pursuitIsMilestone,
   PURSUIT_HOW_OFTEN,
   PURSUIT_HOW_OFTEN_CHOICES,
   PURSUIT_OFF,
   type PursuitEnding,
+  type PursuitNoun,
   type PursuitHowOften,
   type PursuitHowOftenChoice,
   pursuitHowOften,
@@ -191,6 +205,7 @@ import {
   pursuitDays,
   pursuitDaysWords,
   type PursuitDay,
+  type ToolEntry,
 } from '@recued/contracts';
 import { recordMade } from './claim-link.js';
 import {
@@ -211,11 +226,11 @@ import type {
   Collection as StorageCollection,
 } from '@recued/storage';
 import { recipeDateArgumentIssue } from './date-argument-format.js';
-import { AssetFieldHeldError, unambiguousDateMs } from './storage/work-entity-store.js';
+import { AssetFieldHeldError, dueTextMs, unambiguousDateMs } from './storage/work-entity-store.js';
 import type { AssetAiWrite } from './work-entity-ingredients.js';
 import { isMentionOnlyEmail, type ContactStore } from './storage/contact-store.js';
 import type { EnrichmentStore } from './storage/enrichment-store.js';
-import type { CrmRecordMirrorStore } from './storage/crm-record-mirror-store.js';
+import type { CrmRecordMirrorStore, MirrorListOptions } from './storage/crm-record-mirror-store.js';
 import type { CollectionRegistry } from './collections/registry.js';
 import { deriveChannelSessionId } from '@recued/gateway';
 import type { InFlightRegistry } from './execution/in-flight-registry.js';
@@ -224,11 +239,14 @@ import { scoreFileNeedle, type FileViewResolver, type DataFileView } from './fil
 import { isWatchedFolderCollection } from './collections/file/watched-folder-collection.js';
 import { isMirroredCollection } from './collections/mirrored-collection.js';
 import { mediaClassForMimeType } from './collections/file/inbound-file-collection.js';
+import { mailAttachmentEmailIn } from './collections/mail/mail-attachment-source-id.js';
+import { mailFieldsForAi } from './collections/mail/provider.js';
 import type { Collection } from './collections/types.js';
 import type {
   CalendarCollection,
 } from './collections/calendar/calendar-collection.js';
 import type { RecipeStore } from './recipe-store.js';
+import { recipeTool, recipeToolNamed, type RecipeTool } from './recipe-tools.js';
 import {
   approvalChannelOf,
   approvalElsewhereMessage,
@@ -251,12 +269,16 @@ import {
 } from './chat-gather.js';
 import { chainRequestKeyOf, chainRequestOf } from './chain-evidence.js';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
+import { frequentLanguages, mailLanguages } from './mail-languages.js';
 import { createMailReadHandler } from './mail-read-tool.js';
 import { LINKED_MAIL_LAST_ANSWER_STATE_KEY, LINKED_MAIL_THREADS_STATE_KEY, type ReadLinkedMailThreads } from './chat-linked-mail.js';
 import { checkContactWrite, contactAskLabels, createContactWriteHandler } from './contact-write-tool.js';
-import { checkEpisodeRecord, createEpisodeRecordHandler, episodeRecordAsk } from './episode-record-tool.js';
+import { checkEpisodeRecord, createEpisodeRecordHandler, createItemUpdateHandler, episodeRecordAsk, itemChangeLabels } from './episode-record-tool.js';
+import { checkGoalStart, checkGoalTell, createGoalReadHandler, createGoalStartHandler, createGoalTellHandler, goalAskLabels, goalTellLabels } from './goals/goal-chat-tools.js';
+import { GOAL_ASKED_DETAIL } from './goals/goal-turn-text.js';
 import { crmChangeRefusal, crmContactChangeCheck } from './named-in-part.js';
-import { mailEvidenceMetadata } from './mail-evidence.js';
+import { calendarEvidenceFor, EVENT_AS_LINK, mailEvidenceFor, mailSourceGuidance, opensRecuedAddresses } from './chat-source-citations.js';
+import { signInMailNote } from './mail-sign-in-line.js';
 import { mailboxAddressOf } from './mail-senders.js';
 import { resolveRecipeId } from './recipe-tool-name.js';
 import { createDocumentReadHandler } from './document-read-tool.js';
@@ -340,7 +362,8 @@ import type { WorkEntityResolver } from './work-entity-resolver.js';
 import type { WorkEntityEdgeStore } from './storage/work-entity-edge-store.js';
 import type { WorkEntityTargetedReadDeps } from './work-entity-write-executor.js';
 import { commitmentSourceConfirmsClose, guardTaskMarkDone, handleWorkEntityUpsert, withCommitmentMutation } from './work-entity-crud-handler.js';
-import { AssetReminderOpenError, CommitmentLifecycleError, RenewalDateRequiredError } from './work-entity-ingredients.js';
+import { workRowOf } from './work-row-of.js';
+import { AssetReminderOpenError, CommitmentLifecycleError, ReminderStaysClosedError, RenewalDateRequiredError } from './work-entity-ingredients.js';
 import {
   DEFAULT_LOCAL_CALENDAR_ID,
   DEFAULT_LOCAL_CALENDAR_SLUG,
@@ -351,6 +374,7 @@ import {
   OP_TOOL_PREFIX,
   buildRawOpToolDescriptors,
   buildRecipeOpCoverage,
+  installedPackAction,
   rawOpToolEntriesFrom,
   visibleRawOps,
   type RawOpToolEntry,
@@ -360,27 +384,35 @@ import {
   runCanonicalSearchFanout,
   type CanonicalOpToolDescriptor,
 } from './canonical-op-tool-catalog.js';
-import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, deriveTier2ArgSchema, formatTier2ToolName } from '@recued/recipes';
-import { aiAutomationOf, CANONICAL_OP_TOOL_PREFIX } from '@recued/contracts';
+import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, deriveTier2ArgSchema } from '@recued/recipes';
+import { aiAutomationOf, CANONICAL_OP_TOOL_PREFIX, goalUsesOperation, goalWakeOf, isGoalTurnSource } from '@recued/contracts';
+import { pursuitAmountIn } from '@recued/contracts';
 // D-410 slice 1c — a call refused at the record it settles, as a fix under the owner's answer.
 import { isOpTermRefusal, parseOpId, type ChatFix, type RunNeed } from '@recued/contracts';
 import {
   dispatchRawOp,
+  isShownConnections,
   type RawOpDispatchDeps,
   type RawOpDispatchOutcome,
   type WaitingTier1Call,
 } from './raw-op-dispatch.js';
+import { packConnectionChoices, type PackConnectionChoices } from './pack-connection-choices.js';
 import { buildPackOpResolution, type InstalledPackScan } from './pack-inventory.js';
 import { classifyRecipeAsks, type RecipeAskLookups } from './recipe-asks-owner.js';
 import { nestedAskingVersions } from './run-question.js';
 import { missingPacksOfRefusal } from './install-offers/needed-packs.js';
+import { promptScheduleForChat } from './prompt-schedule-outcome.js';
+import { scheduleAskLabels } from './schedule-ask-labels.js';
 import type { InstalledRecipeScheduleInput, InstalledRecipeScheduler } from './schedule-installed-recipe.js';
 import { formatIsoWithOffset } from './collections/calendar/iso-offset.js';
-import { calendarAddressOf, calendarProviderKindOf } from './collections/calendar/provider.js';
-import { CALENDAR_BODY_MAX_CHARS } from './collections/calendar/calendar-table.js';
+import { calendarAddressOf } from './collections/calendar/provider.js';
+import { CALENDAR_BODY_MAX_CHARS, type CalendarOutsideDates } from './collections/calendar/calendar-table.js';
 import { parseInstantWithOffset } from '@recued/transforms';
-import { eventWhenOnTurnClock } from './chat-clock.js';
-import { calendarEventApprovalLabel } from './held-calendar-labels.js';
+import { eventWhenOnTurnClock, withWeekdays } from './chat-clock.js';
+import { isServersOwnCalendar, SERVER_CALENDAR_ONLY_NOTE } from './situations/calendars-read.js';
+import { emptiesRow } from './approval-empties.js';
+import { createRecordNowReader } from './changed-since-written.js';
+import { calendarEventApprovalLabel, calendarEventNow, sameTimeLines, type SameTimeEvent } from './held-calendar-labels.js';
 
 /** Executor closure shape. `chat-tool-handlers` calls this rather than
  *  importing `handleExecute` directly so tests can substitute a fake
@@ -403,6 +435,8 @@ export type ChatRecipeExecutor = (
     readonly defer_ask?: (hold: DeferredHold) => boolean;
     /** D-348 slice 5 — the key of the request the turn is part of (`chainRequestKeyOf`). */
     readonly chain_request_key?: string;
+    /** D-419 slice 3 — a goal's own turn reads the records as they are now, whatever a step's cache kept. */
+    readonly fresh_reads?: true;
   },
 ) => Promise<ExecuteResponse>;
 
@@ -427,6 +461,9 @@ export interface ChatToolHandlerDeps {
     readonly by: 'owner_chat' }) => import('@recued/contracts').StopAllowingResult | undefined;
   /** An AI app's contract, by the name the owner gave its key (any case). */
   aiAppContractOf?: (name: string) => string | undefined;
+  /** D-423 — whether the app behind a call is told below an email that it brings a sign-in code or a
+   *  password link. Absent ⇒ no email says so. */
+  tellsOfSignInMail?: import('./mail-sign-in-line.js').TellsOfSignInMail;
   readMailBody?: (record: import('@recued/contracts').CollectionRecord) => Promise<string | null>;
   mailAttachments?: MailAttachmentReader;
   documentPacks?: InstalledPackScan;
@@ -457,6 +494,12 @@ export interface ChatToolHandlerDeps {
     automation: { readonly automation_id: string; readonly case_id: string },
     ref: { readonly slug: string; readonly record_id: string },
   ) => boolean;
+  /** D-410 §6 — whether a turn working these emails also reads this earlier one of their conversation: one their sender
+   *  already has. The same answer admits the read at the dispatch and points the AI at the email. Absent: none. */
+  aiAutomationReadsEarlier?: (
+    attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+    ref: { readonly slug: string; readonly record_id: string },
+  ) => boolean;
   /** D-343 slice 1 — the occasions made in Yours, for `work.update` of an occasion. Late-bound:
    *  Yours is composed after the chat. */
   getOccasions?: () => ChatOccasions | undefined;
@@ -466,6 +509,10 @@ export interface ChatToolHandlerDeps {
   /** D-343 slice 2 — the owner's closing records, for `episode.record`. Late-bound: the episode
    *  store is composed after the chat. */
   getClosingRecords?: () => import('./situations/closing-records.js').ClosingRecords | undefined;
+  /** D-419 slice 2 — the owner's goals, for `goal.read` and `goal.start`. Late-bound: goals are composed after the chat. */
+  getGoals?: () => import('./goals/goal-chat-tools.js').GoalsForChat | undefined;
+  /** D-419 slice 3 — whether a goal's turn may read with a recipe, by the tool it is called as. Absent ⇒ with none. */
+  goalReads?: (goal: import('@recued/contracts').GoalSourceContext, toolName: string) => boolean;
   getContactStore: () => ContactStore | undefined;
   getCollectionRegistry: () => CollectionRegistry | undefined;
   /** The unified local+remote file view. ⛔ WITHOUT IT `file.search` SEES ONE
@@ -859,7 +906,9 @@ export const wrapRecipeRunResult = (
   // that the exact audit anchor was durably written.
   const run_id = executeResponseAuditRunId(result);
   const dish_id = executeResponseStandingDishId(result);
+  const missed = new Set(result.steps?.flatMap((step) => step.failed_channels ?? []));
   const runAddress = {
+    ...(missed.size > 0 ? { failed_channels: [...missed] } : {}),
     ...(run_id !== undefined ? { run_id } : {}),
     ...(dish_id !== undefined ? { dish_id } : {}),
     // A run that wrote and then held, failed or was cancelled may have written under it too.
@@ -907,7 +956,7 @@ export const wrapRecipeRunResult = (
         ...(projected as unknown as Record<string, unknown>),
         status: 'awaiting_colleague',
         message: heldForColleagueChatMessage(colleague.name),
-        waits_until: new Date(colleague.until).toISOString(),
+        ...(colleague.until !== undefined ? { waits_until: new Date(colleague.until).toISOString() } : {}),
         ...(conversationCarriesOn(conversation) ? { after_approval: HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE } : {}),
       },
       run_held: { kind: 'colleague', colleague: colleague.name },
@@ -920,31 +969,29 @@ export const wrapRecipeRunResult = (
   // anti-loop posture is intact; the model still gets the full errors[] to narrate.
   // All held third states returned above, so only a genuine completed failure
   // reaches this activity-row signal.
+  // D-346 follow-up — what the run needed, offered under the owner's answer ("Reconnect …", "Turn it on"). Only the
+  // owner's own runs carry it, and the model never reads it. ⛔ A run that went through too: a loop goes on past an item
+  // that failed, and a switched-off program that failed every item was offered nothing (2026-12-24); a record an item was
+  // refused at among them (D-410 slice 1c, §17.1).
+  const needs = result.run_needs !== undefined && result.run_needs.length > 0
+    ? { fixes: result.run_needs.map((need) => ({ kind: 'run_need' as const, need })) } : {};
   if (result.success === false) {
     return {
       ok: true,
       result: projected,
       run_failed: { detail: runFailureDetail(result) },
       ...runAddress,
-      // D-346 follow-up — what the run needed, offered under the owner's answer ("Reconnect …",
-      // "Turn it on"). Only the owner's own runs carry it, and the model never reads it.
-      ...(result.run_needs !== undefined && result.run_needs.length > 0
-        ? { fixes: result.run_needs.map((need) => ({ kind: 'run_need' as const, need })) }
-        : {}),
+      ...needs,
     };
   }
-  // D-410 slice 1c — a run that went through with items refused at their record offers each record, as a failed run
-  // offers what it needed (§17.1).
-  const records = recordFixesOf(result.run_needs);
-  return { ok: true, result: projected, ...runAddress, ...(records.length > 0 ? { fixes: records } : {}) };
+  return { ok: true, result: projected, ...runAddress, ...needs };
 };
 
 const errMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
-/** D-410 slice 1c — the records a run's calls were refused at, as fixes under the owner's chat answer (§17.1). A run
- *  that failed offers every need it has already; a run that went through with items refused, and a vendor-neutral
- *  call's run, offer these. */
+/** D-410 slice 1c — the records a vendor-neutral call's run was refused at, as fixes under the owner's chat answer
+ *  (§17.1). A recipe's run offers every need it has (`wrapRecipeRunResult`). */
 const recordFixesOf = (needs: readonly RunNeed[] | undefined): ChatFix[] =>
   (needs ?? []).filter((need) => need.kind === 'record').map((need) => ({ kind: 'run_need' as const, need }));
 
@@ -1606,7 +1653,10 @@ const createContactSearchHandler =
     // vendor declares a `crm_alias: 'contact'` entity (built-in hb/sf OR a
     // pack-declared CRM), enumerated at dispatch from the live vendor registry — no
     // hardcoded vendor list. A user with no bound CRM still gets the local source.
-    const platformSources = (deps.getBoundCrmMirrorSources?.('contact') ?? []).map((s) =>
+    // D-419 slice 3 — ⛔ none of it for a goal's own turn: its owner let it read their contacts, and a CRM is an app they
+    // tick by itself, whose own actions it then has.
+    const contactsAlone = goalWakeOf(ctx.execution_source) !== undefined;
+    const platformSources = (contactsAlone ? [] : deps.getBoundCrmMirrorSources?.('contact') ?? []).map((s) =>
       buildPlatformContactSource(deps, s.source_id, s.scope),
     );
     const sources: ReadonlyArray<
@@ -1617,7 +1667,7 @@ const createContactSearchHandler =
       // S3 — live-escalate stale / narrow-miss CRM connections (the local data.contact
       // source's email-keyed candidates are never matched by a connection prefix, so
       // they're preserved). narrow = a name/email lookup (what the mirror filters on).
-      const freshness = deps.getCrmConnectionFreshness?.('contact') ?? [];
+      const freshness = contactsAlone ? [] : deps.getCrmConnectionFreshness?.('contact') ?? [];
       const escalated = await applyCrmLiveEscalation(deps, ctx, result, freshness, {
         narrowLookup: query !== undefined || email !== undefined,
         now: Date.now(),
@@ -1859,6 +1909,20 @@ const collectionSearchSpellingHint = (
   return parts.join(' ');
 };
 
+/** Only for searches that support OR. Read the samples on a miss, never on the retry that joins translations by OR.
+ *  Name a single language as a fact alone, so an English mailbox costs nobody a second search. */
+const searchLanguageHint = (query: string, rows: 'emails' | 'calendar events', sample: () => string[]): { language_hint?: string } => {
+  const joined = /(?<![\p{L}\p{N}_])OR(?![\p{L}\p{N}_])/u.test(query.replace(/"[^"]*"/gu, ' '));
+  if (joined) return {};
+  let languages: string[];
+  try { languages = sample(); } catch { return {}; } // Optional advice must not lose the search results.
+  if (languages.length === 0) return {};
+  if (languages.length === 1) return { language_hint: `As far as can be told, the newest ${rows} here are in ${languages[0]}.` };
+  return { language_hint: `Search matches words, and the newest ${rows} here are in ${languages.slice(0, -1).join(', ')} and ${languages.at(-1)}. `
+    + 'Before you say there is none, search once more with the word for it in each of these languages, joined by OR; a star after the stem of a word finds its other endings. '
+    + 'Names and numbers stay as they are.' };
+};
+
 /** Each mailbox a `mail.search` result covers, by the `collection_slug` its
  *  matches carry, with the address it signed in as and its provider.
  *
@@ -1869,16 +1933,29 @@ const collectionSearchSpellingHint = (
 const mailboxAddresses = (collections: readonly Collection[]) =>
   collections.map((c) => ({ collection_slug: c.slug, ...mailboxAddressOf(c) }));
 
-const mailListMatch = (slug: string, record: Pick<CollectionRecord, 'record_id' | 'hot_fields' | 'received_at' | 'body_inline'>, timeZone?: string) => ({
+/** D-423 — the line below an email that brings a sign-in code or a password link, for the caller it is meant for. */
+type MailLine = (row: { readonly hot_fields?: Readonly<Record<string, unknown>> }, text: unknown) => { note?: string };
+
+const mailListMatch = (
+  slug: string, record: Pick<CollectionRecord, 'record_id' | 'hot_fields' | 'received_at' | 'body_inline'>,
+  ctx: Pick<ChatDispatchContext, 'channel' | 'time_zone'>, line: MailLine,
+) => ({
   collection_slug: slug,
   record_id: record.record_id,
-  hot_fields: record.hot_fields,
+  hot_fields: mailFieldsForAi(record.hot_fields),
   received_at: record.received_at,
-  ...mailEvidenceMetadata(slug, record.record_id, record.received_at, timeZone),
+  ...mailEvidenceFor(ctx.channel, slug, record.record_id, record.received_at, ctx.time_zone),
   ...(typeof record.body_inline === 'string' && record.body_inline.length > 0
     ? { preview: record.body_inline.slice(0, LIST_PREVIEW_CHARS) }
     : {}),
+  ...line(record, record.body_inline),
 });
+
+/** How to name one of the emails a search found to the user, said once beside them. */
+const namingFoundMail = (found: readonly unknown[], channel: ChatDispatchContext['channel']): { citation_hint?: string } => {
+  const citation_hint = found.length > 0 ? mailSourceGuidance.found(channel) : undefined;
+  return citation_hint === undefined ? {} : { citation_hint };
+};
 
 const createMailSearchHandler =
   (deps: ChatToolHandlerDeps): Tier1Handler =>
@@ -1891,6 +1968,8 @@ const createMailSearchHandler =
     // copies) but mirrors no mailbox, so it has none (`isMirroredCollection`).
     const mailFreshness = (searched: readonly Collection[]) =>
       collectionSourceFreshnessFanOut(searched.filter(isMirroredCollection), (deps.now ?? Date.now)());
+    const line: MailLine = (row, text) => signInMailNote(deps.tellsOfSignInMail, ctx?.execution_source, row.hot_fields?.subject, text,
+      row.hot_fields?.from);
     const args = asObject(raw);
     if (!args) return invalidArgs('args must be an object');
     const limit = clampLimit(args.limit);
@@ -1914,7 +1993,7 @@ const createMailSearchHandler =
         const records = thread.thread_id === null ? (seed ? [seed] : []) : mailbox.list({
           platform: 'mail', slug: thread.slug, filters: { thread_id: thread.thread_id }, limit: limit + 1,
         });
-        return records.map(record => mailListMatch(thread.slug, record, ctx.time_zone));
+        return records.map(record => mailListMatch(thread.slug, record, ctx, line));
       }).sort((a, b) => b.received_at - a.received_at || a.record_id.localeCompare(b.record_id));
       const collections = [...searched];
       // D-408 — mail received after this Chat's last answer is what is new to it.
@@ -1930,6 +2009,7 @@ const createMailSearchHandler =
         mailbox_addresses: mailboxAddresses(collections),
         source_freshness: mailFreshness(collections),
         ...(collections.length === 0 ? { status: 'unavailable', hint: 'This Chat’s linked mail is unavailable.' } : {}),
+        ...namingFoundMail(listed, ctx.channel),
       } };
     }
     const query = typeof args.query === 'string' ? args.query.trim() : '';
@@ -2069,7 +2149,7 @@ const createMailSearchHandler =
           };
           const neighbours = [...side({ next: nextN + 1 }, nextN), ...side({ prev: prevN + 1 }, prevN)];
           for (const r of neighbours) {
-            aggregated.push(mailListMatch(c.slug, r, ctx?.time_zone));
+            aggregated.push(mailListMatch(c.slug, r, ctx, line));
           }
         }
         return {
@@ -2080,6 +2160,7 @@ const createMailSearchHandler =
             collections: collections.map((c) => c.slug),
             mailbox_addresses: mailboxAddresses(collections),
             source_freshness: mailFreshness(collections),
+            ...namingFoundMail(aggregated, ctx.channel),
           },
         };
       }
@@ -2089,6 +2170,8 @@ const createMailSearchHandler =
             platform: c.platform,
             slug: c.slug,
             query,
+            ...(since !== undefined ? { since } : {}),
+            ...(until !== undefined ? { until } : {}),
             limit: perCollectionLimit,
           });
           if (filledQuota(matches.length, perCollectionLimit)) moreAvailable = true;
@@ -2096,13 +2179,13 @@ const createMailSearchHandler =
             aggregated.push({
               collection_slug: c.slug,
               record_id: m.record_id,
-              hot_fields: m.hot_fields,
+              hot_fields: mailFieldsForAi(m.hot_fields),
               // ⛔ The DATE must reach the model. Search returns RELEVANCE order,
               // so without this a retrieved conversation cannot be re-sorted and
               // the reader cannot tell a refusal from the acceptance that
               // followed it. The list path carried this all along.
               ...(typeof m.received_at === 'number' ? { received_at: m.received_at } : {}),
-              ...mailEvidenceMetadata(c.slug, m.record_id, m.received_at, ctx?.time_zone),
+              ...mailEvidenceFor(ctx.channel, c.slug, m.record_id, m.received_at, ctx.time_zone),
               rank: m.rank,
               // ⛔⛔ THE BODY MUST SURVIVE THIS PROJECTION, and it is the reason
               // the row is worth anything. `snippet` is a window centred on the
@@ -2113,6 +2196,7 @@ const createMailSearchHandler =
               // is also a `mail.read` for exact/full reads, but retaining this
               // text avoids forcing another tool call for each search match.
               ...(typeof m.body === 'string' ? { body: m.body } : {}),
+              ...line(m, m.body),
               ...(m.body_truncated ? { body_truncated: true } : {}),
               // ⛔ The label MUST survive this projection. Dropped here, the row
               // reaches the model indistinguishable from a full match and the
@@ -2135,9 +2219,9 @@ const createMailSearchHandler =
             aggregated.push({
               collection_slug: c.slug,
               record_id: r.record_id,
-              hot_fields: r.hot_fields,
+              hot_fields: mailFieldsForAi(r.hot_fields),
               received_at: r.received_at,
-              ...mailEvidenceMetadata(c.slug, r.record_id, r.received_at, ctx?.time_zone),
+              ...mailEvidenceFor(ctx.channel, c.slug, r.record_id, r.received_at, ctx.time_zone),
               // ⛔⛔ THE LIST PATH RETURNED NO BODY, WHICH MADE THREAD-FOLLOWING
               // USELESS. Measured: told how to follow a conversation, the model
               // did it correctly — `query: null, filters: { thread_id }` — and
@@ -2154,6 +2238,7 @@ const createMailSearchHandler =
               ...(typeof r.body_inline === 'string' && r.body_inline.length > 0
                 ? { preview: r.body_inline.slice(0, LIST_PREVIEW_CHARS) }
                 : {}),
+              ...line(r, r.body_inline),
             });
           }
         }
@@ -2171,6 +2256,15 @@ const createMailSearchHandler =
       const hint = query && slug === undefined
         ? collectionSearchSpellingHint(collections, query, { one: 'email', many: 'emails' }, truncated.length > 0)
         : undefined;
+      // Until 2026-12-26 a search with words ignored its dates. Now that they hold, dates an AI worked out wrong must not
+      // read as "there is no such email". Only on a miss, one row of each mailbox.
+      const outside = query && truncated.length === 0 && (since !== undefined || until !== undefined)
+        ? collections.flatMap(c => c.search({ platform: c.platform, slug: c.slug, query, limit: 1 })
+          .flatMap(m => mailEvidenceFor(ctx.channel, c.slug, m.record_id, m.received_at, ctx.time_zone).received_at_iso ?? []))
+          .sort((a, b) => Date.parse(b) - Date.parse(a))[0]
+        : undefined;
+      const dateHint = outside === undefined ? undefined
+        : `No match within these dates. Emails match outside them, the best one from ${withWeekdays(outside.slice(0, 10))}. The dates may be wrong.`;
       // D-237 P1 — the verdict rides out with the records it qualifies, exactly
       // as D-236 made it ride `collection.list`. An empty `matches` here is an
       // ABSENCE, and an absence is only a fact once you know the source was
@@ -2183,7 +2277,9 @@ const createMailSearchHandler =
           collections: collections.map((c) => c.slug),
           mailbox_addresses: mailboxAddresses(collections),
           source_freshness: mailFreshness(collections),
-          ...(hint !== undefined ? { hint } : {}),
+          ...namingFoundMail(truncated, ctx.channel),
+          ...(dateHint || hint ? { hint: [dateHint, hint].filter(Boolean).join(' ') } : {}),
+          ...(query && (truncated.length === 0 || hint !== undefined) ? searchLanguageHint(query, 'emails', () => mailLanguages(collections)) : {}),
         },
       };
     } catch (e) {
@@ -2219,22 +2315,25 @@ const calendarEventOfRecordId = (
   return undefined;
 };
 
-/** D-405 slice 6 — `calendar.search`'s note when the only calendar it read is the one every server makes
- *  for itself (`local`): what that calendar holds, and that an empty answer is not the owner's free day.
- *  Words as slice 2's line for a calendar the owner names (`featureStepSentence('calendar')`). */
-export const SERVER_CALENDAR_ONLY_NOTE = 'The only calendar read is Recued\'s own on this server, which holds only the events '
-  + 'added in Recued: no calendar of the owner\'s is connected. What it holds says nothing about their other calendars; '
-  + 'say those cannot be read until one is connected, and never that the owner is free.';
-
 /** D-407 Q8 — an event its own calendar marks private says so beside its fields, as a situation item
  *  does (`private: true`, `model-projection.ts`): a model writing for the owner's notifications calls
  *  it only "a reminder in Yours". */
 const privateMark = (marked: true | undefined): { private?: true } => marked === true ? { private: true } : {};
+/** 2026-12-24 — the alerts set on an event, said as `calendar.create` takes one; an event with none set on it says nothing of it. */
+const alertsSaid = (event: Parameters<typeof calendarEventAlerts>[0]): { alert_minutes_before?: readonly number[] | 'none' } => {
+  const alerts = calendarEventAlerts(event);
+  return alerts === undefined ? {} : { alert_minutes_before: alerts.length > 0 ? alerts : 'none' };
+};
+
+// Bound the work over all calendars together. Each sample reads up to 160 title and 360 description characters.
+const CALENDAR_LANGUAGE_SAMPLES = 48;
 
 const createCalendarSearchHandler =
   (deps: ChatToolHandlerDeps): Tier1Handler =>
   async (raw, ctx) => {
     // D-407 slice 5 — private as its calendar marks it, or as the occasion that holds it is.
+    const links = opensRecuedAddresses(ctx.channel) && aiAutomationOf(ctx.execution_source) === undefined;
+    const evidence = (slug: string, record: string) => links ? calendarEvidenceFor(slug, record) : {};
     const occasions = deps.getOccasions?.();
     const markOf = (slug: string, source_id: string, marked: true | undefined): { private?: true } =>
       privateMark(marked === true || occasions?.eventPrivate?.(slug, source_id) === true ? true : undefined);
@@ -2272,6 +2371,9 @@ const createCalendarSearchHandler =
       // from an enrolled calendar that is behind.
       return { ok: true, result: { matches: [], collections: [], source_freshness: [] } };
     }
+    // 2026-12-24 — "remind me before each class" is often so already.
+    const usualMinutes = deps.getCalendarWriteDeps?.()?.usualAlertMinutes?.();
+    const usualAlert = usualMinutes == null ? {} : { usual_alert_minutes_before: usualMinutes };
     // D-406 (Q4) — one event exactly, by the `record_id` a result or the owner's pick names: the read a picked event
     // gets before the first round, and the one a referenced event ("Ask about this event", "Add records") always
     // needed (a title search could find a namesake). Absence is said in the body, never by failing (see `near_id`).
@@ -2284,6 +2386,7 @@ const createCalendarSearchHandler =
         return row === null ? [] : [{ c, row }];
       });
       const common = {
+        ...usualAlert,
         collections: collections.map((c) => c.slug),
         calendar_addresses: collections.map((c) => ({ collection_slug: c.slug, ...calendarAddressOf(c) })),
         source_freshness: collectionSourceFreshnessFanOut(collections, (deps.now ?? Date.now)()),
@@ -2300,9 +2403,9 @@ const createCalendarSearchHandler =
       const body = raw.length > 0
         ? { body: raw.slice(0, CALENDAR_BODY_MAX_CHARS), ...(raw.length > CALENDAR_BODY_MAX_CHARS ? { body_truncated: true } : {}) }
         : row.blob_hash !== null ? { body_truncated: true } : {};
-      return { ok: true, result: { matches: [{ collection_slug: c.slug, record_id: row.record_id, source_id: row.source_id,
-        hot_fields: row.hot, ...markOf(c.slug, row.source_id, row.event.marked_private), ...(when !== undefined ? { when } : {}), received_at: row.received_at, ...body }],
-        more_matches: false, ...common } };
+      return { ok: true, result: { matches: [{ collection_slug: c.slug, record_id: row.record_id, source_id: row.source_id, ...evidence(c.slug, row.record_id),
+        hot_fields: row.hot, ...markOf(c.slug, row.source_id, row.event.marked_private), ...alertsSaid(row.event), ...(when !== undefined ? { when } : {}), received_at: row.received_at, ...body }],
+        more_matches: false, ...common, ...(links ? { citation_hint: EVENT_AS_LINK } : {}) } };
     }
     try {
       const perCollectionLimit = Math.max(
@@ -2310,15 +2413,20 @@ const createCalendarSearchHandler =
         Math.ceil(limit / collections.length),
       );
       const aggregated: Array<Record<string, unknown>> = [];
-      // Set when any store returned a full quota — see `filledQuota`.
+      const scope = {
+        ...(startSince !== undefined ? { start_since: startSince } : {}),
+        ...(startUntil !== undefined ? { start_until: startUntil } : {}),
+        ...(calendarId ? { calendar_id: calendarId } : {}),
+      };
+      const misses: Array<() => CalendarOutsideDates | undefined> = [];
       let moreAvailable = false;
       for (const c of collections) {
         if (query) {
-          const calMatches = c.table.search({
-            query,
-            limit: perCollectionLimit,
-          });
-          if (filledQuota(calMatches.length, perCollectionLimit)) moreAvailable = true;
+          const request = { query, limit: perCollectionLimit, ...scope };
+          const page = Object.keys(scope).length ? c.table.searchPage(request) : undefined;
+          const calMatches = page?.matches ?? c.table.search(request);
+          if (page?.more ?? filledQuota(calMatches.length, perCollectionLimit)) moreAvailable = true;
+          if (page?.outsideDates) misses.push(page.outsideDates);
           for (const m of calMatches) {
             const when = eventWhenOnTurnClock(m.hot, ctx.time_zone);
             aggregated.push({
@@ -2327,8 +2435,10 @@ const createCalendarSearchHandler =
               // D-336 (spec §56) — the id `calendar.update` takes. Its description says to pass
               // what this search returned, and this search never returned it.
               source_id: m.source_id,
+              ...evidence(c.slug, m.record_id),
               hot_fields: m.hot,
               ...markOf(c.slug, m.source_id, m.marked_private),
+              ...alertsSaid(m),
               ...(when !== undefined ? { when } : {}),
               rank: m.rank,
               // Calendar's own description, hydrated from the row.
@@ -2342,12 +2452,7 @@ const createCalendarSearchHandler =
           // `source_id` without a second round-trip. Slightly heavier
           // (deserializes JSON payload) but the per-collection cap bounds
           // the cost.
-          const rows = c.table.listSnapshots({
-            ...(startSince !== undefined ? { start_since: startSince } : {}),
-            ...(startUntil !== undefined ? { start_until: startUntil } : {}),
-            ...(calendarId ? { calendar_id: calendarId } : {}),
-            limit: perCollectionLimit,
-          });
+          const rows = c.table.listSnapshots({ ...scope, limit: perCollectionLimit });
           for (const r of rows) {
             const when = eventWhenOnTurnClock(r.hot, ctx.time_zone);
             aggregated.push({
@@ -2357,8 +2462,10 @@ const createCalendarSearchHandler =
               record_id: r.record_id,
               // D-336 (spec §56) — and the id a write takes, which this said it carried.
               source_id: r.source_id,
+              ...evidence(c.slug, r.record_id),
               hot_fields: r.hot,
               ...markOf(c.slug, r.source_id, r.event.marked_private),
+              ...alertsSaid(r.event),
               ...(when !== undefined ? { when } : {}),
               received_at: r.received_at,
             });
@@ -2373,10 +2480,34 @@ const createCalendarSearchHandler =
           collections, query, { one: 'calendar event', many: 'calendar events' }, truncated.length > 0,
         )
         : undefined;
+      let dateHint: string | undefined;
+      if (!truncated.length && misses.length) {
+        let count = 0;
+        let nearest: CalendarOutsideDates | undefined;
+        for (const outside of misses) {
+          const found = outside();
+          if (!found) continue;
+          count += found.count;
+          if (!nearest || found.distance < nearest.distance) nearest = found;
+        }
+        if (nearest) {
+          const when = eventWhenOnTurnClock(nearest, ctx.time_zone ?? 'UTC');
+          dateHint = `No match within these dates. ${count} ${count === 1 ? 'event matches' : 'events match'} outside them.`
+            + (when ? ` The nearest is ${when}.` : '') + ' The dates may be wrong.';
+        }
+      }
+      const eventLanguages = () => {
+        const scoped = (args.slug ? collections.filter(c => c.slug === args.slug) : collections).slice(0, CALENDAR_LANGUAGE_SAMPLES);
+        if (!scoped.length) return [];
+        const limit = Math.floor(CALENDAR_LANGUAGE_SAMPLES / scoped.length);
+        return frequentLanguages(scoped.flatMap(c => c.table.languageSamples({
+          calendar_id: calendarId, start_since: startSince, start_until: startUntil, limit,
+        })));
+      };
       // D-405 slice 6 — only the calendar every server makes for itself was read: none of the owner's is
       // connected, so an empty answer says nothing about their day. Said in the result the model reads,
       // whatever the answer then carries: a fact about this search, never a link.
-      const serverCalendarOnly = collections.every((c) => c.slug === DEFAULT_LOCAL_CALENDAR_SLUG && calendarProviderKindOf(c) === 'local');
+      const serverCalendarOnly = collections.every(isServersOwnCalendar);
       // D-237 P1 — calendar reads its own `CalendarCollectionTable` rather than
       // the `collection.list` path, exactly as `calendar-dispatcher.ts` does, so
       // the verdict is DERIVED here from the same `health()` rather than
@@ -2385,7 +2516,9 @@ const createCalendarSearchHandler =
         ok: true,
         result: {
           matches: truncated,
+          ...(links && truncated.length > 0 ? { citation_hint: EVENT_AS_LINK } : {}),
           more_matches: moreAvailable,
+          ...usualAlert,
           collections: collections.map((c) => c.slug),
           // Which account each calendar is, by the `collection_slug` its matches
           // carry: the owner says "my Google calendar" or an address, never the
@@ -2395,7 +2528,9 @@ const createCalendarSearchHandler =
             collections,
             (deps.now ?? Date.now)(),
           ),
-          ...(hint !== undefined ? { hint } : {}),
+          ...(dateHint || hint ? { hint: [dateHint, hint].filter(Boolean).join(' ') } : {}),
+          ...(query && (truncated.length === 0 || hint !== undefined)
+            ? searchLanguageHint(query, 'calendar events', eventLanguages) : {}),
           ...(serverCalendarOnly ? { note: SERVER_CALENDAR_ONLY_NOTE } : {}),
         },
       };
@@ -2536,7 +2671,9 @@ export type AiToolGrantGate = Pick<OpAdmissionGate, 'isOpGranted' | 'isOwnerGove
 export const isAiToolPrincipal = (gate: AiToolGrantGate, source: ExecutionSource): boolean =>
   source.actor === 'user_self' || source.actor === 'contracted_user'
   || source.channel === 'schedule' && source.prompt_schedule !== undefined && gate.isOwnerGoverned(source)
-  || aiAutomationOf(source) !== undefined && executionSourceContractId(source) === undefined;
+  || aiAutomationOf(source) !== undefined && executionSourceContractId(source) === undefined
+  // D-419 slice 3 — and a goal's own turn, held to its goal's list before any handler runs (`goal-tools.ts`).
+  || goalWakeOf(source) !== undefined;
 
 /** D-346 follow-up (2026-11-08) — an AI tool's write refused because a switch it needs
  *  (`entryKey`) is off for its caller. The owner's own call reads which switch and where to
@@ -2951,6 +3088,26 @@ const createFileSearchHandler =
         ],
         (deps.now ?? Date.now)(),
       );
+
+    // D-417 (F3) — one file exactly, by the `file_id` a result or an attachment names: the lookup a file sent with a
+    // message gets before the first round. It widens nothing: whoever passes an id already holds it. An email's
+    // attachment names its email too, for `mail.read`, to a caller who may read mail. Absence is said in the body.
+    const fileId = typeof args.file_id === 'string' && args.file_id.length > 0 ? args.file_id : undefined;
+    if (fileId !== undefined) {
+      const held = collection.get(fileId) as (Parameters<typeof projectChatFileRow>[0] & { source_id?: unknown }) | null;
+      const view = held === null ? deps.getFileViewResolver?.()?.getFileView(fileId) ?? null : null;
+      const mime = held === null ? view?.mime_type : held.hot_fields.mime_type;
+      const email = registry !== undefined && held?.hot_fields.origin === 'mail_attachment' && typeof held.source_id === 'string'
+        && isCollectionReadGrantedForDispatch(deps, ctx, 'mail') ? mailAttachmentEmailIn(registry)(held.source_id) : undefined;
+      const row = held !== null ? projectChatFileRow(held) : view !== null ? projectFileView(view) : null;
+      const common = { more_matches: false, source_freshness: fileSourceFreshness(view?.posture === 'local') };
+      return { ok: true, result: row === null
+        ? { files: [], ...common, file_not_found: fileId,
+          hint: `No file with file_id ${JSON.stringify(fileId)} is stored: it may have been deleted. Pass a file_id from a result or an attachment.` }
+        : { files: [{ ...row, ...(typeof mime === 'string' && mime.length > 0 ? { mime_type: mime } : {}),
+          ...(email !== undefined && email.slug !== null ? { email } : {}) }],
+          ...common } };
+    }
 
     const rawScope = typeof args.scope === 'string' ? args.scope : 'session';
     // An unrecognized scope falls back to the NARROW one. A typo must never be
@@ -3658,7 +3815,8 @@ export const memoryAskLabels = async (
   ctx: ChatDispatchContext,
 ): Promise<ApprovalValueLabels | undefined> => {
   const claim = asObject(asObject(raw)?.claim);
-  if (!claim) return undefined;
+  const facts = await savedFactLabels(deps, raw);
+  if (!claim) return facts;
   const records = claimRecords(deps, ctx);
   const names: Record<string, string> = {};
   for (const end of [claim.subject, claim.object]) {
@@ -3672,7 +3830,20 @@ export const memoryAskLabels = async (
       if (found !== null && !('refused' in found)) names[linked.asset] = found.name;
     }
   }
-  return Object.keys(names).length > 0 ? { claim: names } : undefined;
+  return Object.keys(names).length > 0 ? { ...facts, claim: names } : facts;
+};
+/** 2026-12-23 — the saved facts a call names, each by its words: an approval to forget one read "Memory id: 5f3c1a2b-…", so nobody
+ *  could tell which it was. */
+export const savedFactLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Promise<ApprovalValueLabels | undefined> => {
+  const args = asObject(raw); const store = deps.getUserMemoryStore?.();
+  const labels: Record<string, Record<string, string>> = {};
+  for (const key of ['memory_id', 'replaces', 'despite_revoked']) {
+    const id = args?.[key];
+    if (store === undefined || typeof id !== 'string' || id.trim() === '') continue;
+    const row = await store.getRow(id.trim());
+    if (row !== null) labels[key] = { [id]: conflictSummary(row) };
+  }
+  return Object.keys(labels).length > 0 ? labels : undefined;
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -4288,6 +4459,35 @@ const projectPlatformDeal = (
   return markEntity(candidate, 'deal');
 };
 
+/** The filters of a deal search as the mirror takes them, for the whole list and for one contact's deals.
+ *
+ *  D-190 union slice — push the canonical filters into the SAME mirror SQL.
+ *  On the materialized mirror close_state is a plain stored key, so the
+ *  live-API derived-field asymmetry doesn't apply here; LIMIT applies
+ *  post-filter so the per-source result honours both filter + cap. */
+const dealMirrorFilters = (args: ScopeSearchArgs): MirrorListOptions => ({
+  ...(args.query ? { name_contains: args.query } : {}),
+  ...(args.close_state
+    ? { meta_equals: [{ path: DEAL_CLOSE_STATE_META_PATH, value: args.close_state }] }
+    : {}),
+  ...(args.close_since !== undefined || args.close_until !== undefined
+    ? {
+        meta_ranges: [
+          {
+            path: DEAL_CLOSE_DATE_META_PATH,
+            ...(args.close_since !== undefined ? { min: args.close_since } : {}),
+            ...(args.close_until !== undefined ? { max: args.close_until } : {}),
+          },
+        ],
+      }
+    : {}),
+  limit: args.limit,
+});
+
+/** One contact's deals, as `deal.search { contact }` found them: which record that person is in each CRM, and how many
+ *  deals name it there. A CRM read live is held to the same person, and counted from what was read. */
+interface DealsOfContact { ids: Map<string, { scope: EnrichmentScope; ref: { field: string; value: string } }>; total: number }
+
 /** D-137 P2 § A.4 — platform-mirror deal source factory. D-190 — GENERIC over
  *  vendor: `source_id` is any bound CRM vendor and `scope` its mirror scope
  *  (`connection.api.<vendor>.<entity>` — HubSpot deal, Salesforce opportunity,
@@ -4304,7 +4504,7 @@ const buildPlatformDealSource = (
   // D-206 — the COMPLETE match count, accumulated across vendors for the reverse lookup.
   // The fan-out has no channel for a per-source total, and the total is the whole reason
   // the reverse door exists: a page without it is a truncated set that reads as the set.
-  refTotal?: { value: number },
+  ofContact?: DealsOfContact,
 ): ScopeSearchSource<ScopeSearchArgs, ChatDealCandidate> => ({
   id: source_id,
   query: async (args) => {
@@ -4342,12 +4542,10 @@ const buildPlatformDealSource = (
       // The DECLARATION says which field to filter on — never hardcoded.
       const ref = crmRefFields('deal').find((r) => r.entity === 'contact');
       if (ref === undefined) return [];
-      const { rows, total } = store.listByRef(scope, {
-        field: ref.field,
-        value: platformId,
-        limit: args.limit,
-      });
-      if (refTotal) refTotal.value += total; // the COMPLETE count, across vendors
+      const person = { field: ref.field, value: platformId };
+      const { rows, total } = store.listByRef(scope, { ...person, ...dealMirrorFilters(args) });
+      ofContact?.ids.set(source_id, { scope, ref: person });
+      if (ofContact) ofContact.total += total; // the COMPLETE count, across vendors
       const refScore = scoreForLookupKind('exact');
       return rows.map((r) => {
         const meta = r.meta as unknown as Record<string, unknown>;
@@ -4369,28 +4567,7 @@ const buildPlatformDealSource = (
     // deal name. Bare listing collapses to LIST score → Pattern 3
     // refuse + show.
     const score = scoreForLookupKind(lookupKindForArgs(args));
-    const rows = store.list(scope, {
-      ...(args.query ? { name_contains: args.query } : {}),
-      // D-190 union slice — push the canonical filters into the SAME mirror SQL.
-      // On the materialized mirror close_state is a plain stored key, so the
-      // live-API derived-field asymmetry doesn't apply here; LIMIT applies
-      // post-filter so the per-source result honours both filter + cap.
-      ...(args.close_state
-        ? { meta_equals: [{ path: DEAL_CLOSE_STATE_META_PATH, value: args.close_state }] }
-        : {}),
-      ...(args.close_since !== undefined || args.close_until !== undefined
-        ? {
-            meta_ranges: [
-              {
-                path: DEAL_CLOSE_DATE_META_PATH,
-                ...(args.close_since !== undefined ? { min: args.close_since } : {}),
-                ...(args.close_until !== undefined ? { max: args.close_until } : {}),
-              },
-            ],
-          }
-        : {}),
-      limit: args.limit,
-    });
+    const rows = store.list(scope, dealMirrorFilters(args));
     return rows.map((r) => {
       const meta = r.meta as unknown as Record<string, unknown>;
       // D-206 — `source_id` IS the vendor for a CRM mirror source.
@@ -4512,7 +4689,7 @@ const applyCrmLiveEscalation = async <
     project: (target_id: string, meta: Record<string, unknown>) => T;
     /** Re-filter predicate over the RAW live `meta` (mirrors the mirror SQL exactly —
      *  see `matchesDeal` / `matchesContact`). Runs BEFORE projection. */
-    matches: (meta: Record<string, unknown>) => boolean;
+    matches: (meta: Record<string, unknown>, vendor: string) => boolean;
   },
 ): Promise<{ candidates: ScopeSearchCandidate<T>[]; crm_freshness: CrmConnectionFreshness[] }> => {
   const liveFetch = deps.getCrmLiveRecords;
@@ -4559,7 +4736,7 @@ const applyCrmLiveEscalation = async <
         if (records === null) return null; // failed / un-granted / unavailable → keep mirror
         const live: ScopeSearchCandidate<T>[] = [];
         for (const [nativeId, meta] of records) {
-          if (!opts.matches(meta)) continue;
+          if (!opts.matches(meta, f.vendor)) continue;
           const target_id = composePlatformRecordTargetId(f.vendor, f.entity, f.connection_name, nativeId);
           live.push({ source: f.vendor, record: opts.project(target_id, meta), score: opts.score });
         }
@@ -4617,7 +4794,7 @@ const createDealSearchHandler =
     // can back a completeness claim for. A free-text / stage query reads through `list()`,
     // which is hard-capped at 200 — so a `total` there would be a NUMBER WE CANNOT STAND
     // BEHIND, and the model would state it as fact. Absent means "not computed", never zero.
-    const refTotal = { value: 0 };
+    const ofContact: DealsOfContact = { ids: new Map(), total: 0 };
     // D-190 — GENERIC cross-vendor fan-out: enumerate the user's BOUND CRM
     // connections (built-in or pack-declared `crm_alias:'deal'`) × the live vendor
     // registry, one mirror source per vendor scope — no hardcoded vendor list. A
@@ -4628,7 +4805,7 @@ const createDealSearchHandler =
     const sources: ReadonlyArray<
       ScopeSearchSource<ScopeSearchArgs, ChatDealCandidate>
     > = (deps.getBoundCrmMirrorSources?.('deal') ?? []).map((s) =>
-      buildPlatformDealSource(deps, ctx, s.source_id, s.scope, refTotal),
+      buildPlatformDealSource(deps, ctx, s.source_id, s.scope, ofContact),
     );
     try {
       const result = await runScopeSearchFanout(fanoutArgs, sources);
@@ -4641,8 +4818,21 @@ const createDealSearchHandler =
         now: Date.now(),
         score: scoreForLookupKind(lookupKindForArgs(fanoutArgs)),
         project: projectPlatformDeal,
-        matches: (m) => matchesDeal(m, { query, close_state, close_since, close_until }),
+        // Until 2026-12-26 a CRM read live (its copy older than two rounds) gave everybody's deals for one contact.
+        matches: (m, vendor) => {
+          const ref = ofContact.ids.get(vendor)?.ref;
+          return (contact === undefined || (ref !== undefined && String(m[ref.field] ?? '') === ref.value))
+            && matchesDeal(m, { query, close_state, close_since, close_until });
+        },
       });
+      // A connection read live counts what was read, in place of what its copy holds.
+      for (const f of escalated.crm_freshness) {
+        const person = f.filter_applied === 'server' ? ofContact.ids.get(f.vendor) : undefined;
+        if (person === undefined) continue;
+        const target_prefix = `${f.vendor}_${f.entity}_${f.connection_name}_`;
+        const copied = deps.getCrmRecordMirror?.()?.listByRef(person.scope, { ...person.ref, ...dealMirrorFilters(fanoutArgs), target_prefix, limit: 1 }).total ?? 0;
+        ofContact.total += escalated.candidates.filter((c) => c.source === f.vendor && c.record.target_id.startsWith(target_prefix)).length - copied;
+      }
       const clamped = clampScopeSearchResult({ ...result, candidates: escalated.candidates }, limit);
       const augmented = augmentWithConfidenceShape(clamped, recencyKeyForDeal);
       return {
@@ -4653,7 +4843,7 @@ const createDealSearchHandler =
           // D-206 — the COMPLETE number of deals referencing this contact, across every
           // bound CRM. `candidates` is a bounded PAGE; this is the true size, so a
           // truncated page can never be mistaken for the whole set.
-          ...(contact !== undefined ? { total: refTotal.value } : {}),
+          ...(contact !== undefined ? { total: ofContact.total } : {}),
         },
       };
     } catch (e) {
@@ -5223,6 +5413,8 @@ const dispatchTier2Once =
         record_change_check: crmContactChangeCheck(deps, ctx, toolName),
         ...(gather !== undefined ? { defer_ask: gather.defer_ask } : {}),
         ...chainRequestOption(ctx),
+        // D-419 slice 3 — what a goal decides rests on what is so now, not on a read some minutes old.
+        ...(goalWakeOf(ctx.execution_source) !== undefined ? { fresh_reads: true as const } : {}),
       });
       const wrapped = wrapRecipeRunResult(result, undefined, ctx.execution_source);
       return markGathered(wrapped, ctx, heldRunOnceAsked(wrapped, result, ctx.execution_source));
@@ -5405,6 +5597,14 @@ export interface CalendarWriteDeps {
   /** D-336 (spec §48) — the calendar on an account a create naming none goes on: its main
    *  one, or its only writable one; throws the refusal. Absent ⇒ the local calendar's. */
   readonly defaultCalendar?: (input: { slug: string }) => Promise<string>;
+  /** 2026-12-23 — a repeating event, saved as the owner's New event form saves one. Absent ⇒ it is refused. */
+  readonly repeating?: OwnerRepeatingEvents;
+  /** 2026-12-23 — what is on the calendars, or booked, at given times. Absent ⇒ an approval says nothing of it. */
+  readonly clashes?: (input: CalendarClashRequest) => readonly CalendarClash[];
+  /** 2026-12-24 — the alert of a repeating event of Recued's own calendar on a date and every later one. Absent ⇒ it is refused. */
+  readonly seriesAlerts?: OwnerSeriesAlerts;
+  /** 2026-12-24 — Recued's alert before every event with a time (`CalendarDispatcherDeps.usualAlertMinutes`). */
+  readonly usualAlertMinutes?: CalendarDispatcherDeps['usualAlertMinutes'];
 }
 
 export const WORK_ENTITY_UPDATE_OP_ID: Readonly<Record<WorkCreateKind, string>> = {
@@ -5445,11 +5645,12 @@ const closeCommitmentFromChat = async (
   if (cancels && (typeof args.state !== 'string' || args.state.trim() !== 'cancelled')) {
     return invalidArgs('work.update: a commitment\'s only `state` is `cancelled`, for one no longer needed; `done: true` marks it kept');
   }
-  if (args.done !== undefined && args.done !== true) {
-    return invalidArgs('work.update: a kept or cancelled commitment stays closed, so `done` is only `true` for one; add a new one with work.create');
+  if (args.done !== undefined && typeof args.done !== 'boolean') {
+    return invalidArgs('work.update: `done` is `true` for a commitment that was kept, or `false` to open a closed one again');
   }
   if (cancels && args.done !== undefined) return invalidArgs('work.update: send `done: true` or `state: "cancelled"`, not both');
   if (args.done_on !== undefined && args.done !== true) return invalidArgs('work.update: `done_on` goes with `done: true`');
+  if (args.done === false) return reopenCommitmentFromChat(deps, crud, ctx, id, check);
   const now = deps.now?.() ?? Date.now();
   const at = args.done_on === undefined ? now
     : typeof args.done_on === 'string' && args.done_on.trim().length === 10 ? assetReadingTime(args.done_on, now, ctx.time_zone) : null;
@@ -5515,6 +5716,50 @@ const closeCommitmentFromChat = async (
     return executionError(`work.update failed: ${e instanceof Error ? e.message : String(e)}`);
   }
   return closed;
+};
+
+/** 2026-12-24 (D-343 §10.63; the owner: "can the wrong be corrected if user tells model after the wrong") — a commitment closed
+ *  by mistake, open again as it was (`done: false`), a thing's reminder with its thing's date put back: one yes, where a wrong
+ *  "paid" stayed closed for good. On the owner's own yes only, under the switch that closes one. A reminder its thing has
+ *  moved on from is refused before they are asked, saying what brings it back.
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const reopenCommitmentFromChat = async (deps: ChatToolHandlerDeps, crud: WorkEntityCrudRpcDeps, ctx: ChatDispatchContext, id: string, check: boolean): Promise<ChatDispatchResult> => {
+  if (!admitWriteOp(deps.getOpAdmissionGate?.(), ctx.execution_source, COMMITMENT_FULFILL_OP_ID)) {
+    return neededSwitchOff('work.update', COMMITMENT_FULFILL_OP_ID, ctx.execution_source);
+  }
+  let current: Commitment;
+  try { current = crud.dispatchers.commitmentById(id); } catch (e) { return invalidArgs(`work.update: ${e instanceof Error ? e.message : String(e)}`); }
+  const name = `“${current.statement}”`;
+  const opened: ChatDispatchResult = { ok: true, result: { updated: true, kind: 'commitment', id, done: false } };
+  if (current.lifecycle_state === 'pending') return check ? invalidArgs(`work.update: ${name} is still open, so nothing would change`) : opened;
+  if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+    return invalidArgs(`work.update: only the user opens a closed commitment again, with their own yes, and this conversation's approvals are its own`);
+  }
+  if (!commitmentSourceConfirmsClose(crud.store, current) || current.source_id !== RECUED_BUILTIN_SOURCE_ID('commitment')) {
+    return invalidArgs(`work.update: ${name} comes from a source that opens it again there, not here`);
+  }
+  const refused = (e: unknown): ChatDispatchResult | null => {
+    if (!(e instanceof CommitmentLifecycleError)) return null;
+    if (!(e instanceof ReminderStaysClosedError)) return invalidArgs(`work.update: ${name} ${e.from === 'expired' ? 'lapsed on its date and stays closed' : 'cannot be opened again now'}`);
+    if (e.why === 'lapsed') return invalidArgs(`work.update: ${name} was only for its day, which has passed, so it stays closed`);
+    const { asset_name = '', asset_id, field, kind, on } = e.thing ?? {};
+    if (e.why === 'gone') return invalidArgs(`work.update: ${name} was a reminder of ${asset_name === '' ? 'something' : `${asset_name}, which is`} no longer in use, so it stays closed`);
+    if (e.why === 'off') return invalidArgs(`work.update: ${name} was a reminder of ${asset_name} that is now off, so it stays closed; the user turns it on in Yours`);
+    const change = kind === 'condition' ? `conditions {"${field!}": "present"}` : on !== undefined ? `dates {"${field!}": "${on}"}` : undefined;
+    return invalidArgs(`work.update: the ${field === undefined ? 'date' : `\`${field}\``} of ${asset_name} has changed since ${name} was closed, so it stays closed`
+      + (change === undefined ? '' : `. If that change was wrong, take it back and its reminder returns: send work.update with kind \`asset\`, id \`${asset_id!}\` and ${change}`));
+  };
+  try {
+    if (check) { crud.dispatchers.commitmentReopenCheck(current); return WOULD_RUN; }
+    await withCommitmentMutation(crud.store, current.id, async () => {
+      // Re-read in the lock, as the close does.
+      if (crud.store.readCommitment(current.id)?.lifecycle_state !== 'pending') await crud.dispatchers.ownerCommitmentReopen({ id: current.id });
+    });
+  } catch (e) {
+    const words = refused(e); if (words) return words;
+    return executionError(`work.update failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return opened;
 };
 
 export const BOOKING_UPDATE_OP_ID = 'core.work-entity.booking.update';
@@ -5686,7 +5931,10 @@ const updateOccasionFromChat = async (
   // D-407 slice 2 (Q2) — its time of day, on its own zone, else the turn's.
   if (args.time !== undefined) {
     if (typeof args.time !== 'string' || !OCCASION_TIME.test(args.time)) return invalidArgs('work.update: an occasion\'s `time` is HH:mm, such as "10:30"');
-    next.time = args.time; next.time_zone = occasion.time_zone ?? ctx.time_zone ?? 'UTC';
+    // ⛔ 2026-12-24 — a time whose zone nobody gave goes without one, and the save puts it on the owner's (`occasion-edits.ts`).
+    const zone = occasion.time_zone ?? ctx.time_zone;
+    next.time = args.time;
+    if (zone !== undefined) next.time_zone = zone;
     fields.push('time');
   }
   // D-407 slice 4 — In my calendar, or Recued only.
@@ -5849,11 +6097,12 @@ const createOccasionFromChat = async (
     || before.some((days) => typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > OCCASION_DAYS_MAX))) {
     return invalidArgs(`work.create: \`remind_days_before\` is a list of up to 5 whole numbers of days, 1 to ${String(OCCASION_DAYS_MAX)}`);
   }
-  // D-407 slice 2 (Q2) — its time of day, on the turn's clock unless the call names the appointment's own zone.
+  // D-407 slice 2 (Q2) — its time of day, on the turn's clock unless the call names the appointment's own zone. ⛔ 2026-12-24
+  // — given neither (an AI app's), it goes without one and the save puts it on the owner's: it was kept on UTC.
   if (args.time !== undefined && (typeof args.time !== 'string' || !OCCASION_TIME.test(args.time))) return invalidArgs('work.create: an occasion\'s `time` is HH:mm, such as "10:30"');
   if (args.time_zone !== undefined && args.time === undefined) return invalidArgs('work.create: `time_zone` goes with a `time`');
-  const timeZone = args.time_zone ?? ctx.time_zone ?? 'UTC';
-  if (args.time !== undefined && !isOccasionTimeZone(timeZone)) return invalidArgs('work.create: `time_zone` is an IANA zone, such as "America/Chicago"');
+  const timeZone = args.time_zone ?? ctx.time_zone;
+  if (args.time !== undefined && timeZone !== undefined && !isOccasionTimeZone(timeZone)) return invalidArgs('work.create: `time_zone` is an IANA zone, such as "America/Chicago"');
   // D-407 — its alert before that time, sent by the occasion itself.
   if (args.alert_minutes_before !== undefined && !isOccasionAlertMinutes(args.alert_minutes_before)) {
     return invalidArgs('work.create: `alert_minutes_before` is whole minutes from 0 to 1440, such as 120 for "2 hours before"');
@@ -5877,7 +6126,7 @@ const createOccasionFromChat = async (
   const input: OccasionInput = {
     title, month_day: on.slice(5), ...(repeat !== 'yearly' ? { source_next_on: on } : {}), ...(repeat === 'after_each' ? { after_each: true as const } : {}), people: ids,
     ...(where !== undefined ? { where: occasions.place!(where) } : {}), ...(typeof args.private === 'boolean' ? { private: args.private } : {}),
-    ...(typeof args.time === 'string' ? { time: args.time, time_zone: timeZone as string } : {}),
+    ...(typeof args.time === 'string' ? { time: args.time, ...(timeZone !== undefined ? { time_zone: timeZone as string } : {}) } : {}),
     ...(isOccasionAlertMinutes(args.alert_minutes_before) ? { alert_minutes: args.alert_minutes_before } : {}),
     ...(calendar !== null ? { in_calendar: args.in_calendar !== false } : {}),
     muted: false, rules: [occasionDateRule(title, before as number[] | undefined), ...steps],
@@ -5994,6 +6243,51 @@ const closeMailFactFromChat = async (
   }
 };
 
+/** 2026-12-25 — what puts a task, a note or a commitment under a project (`project_id`), in the words of its own record. A project's
+ *  page lists all three, and the app could link each, but no argument of the chat's tools named a project: asked to keep three
+ *  promises under "Summer fair", the AI said they "can't be linked to a project". A task stands under one project. A note or a
+ *  commitment can stand under several, so a change (`row`) adds this one to them. */
+const projectsOf = (row: WorkEntity | null): readonly string[] => (row?._kind === 'note' ? row.related_project_ids
+  : row?._kind === 'commitment' ? row.blocks_project_ids
+    : (row?._kind === 'task' || row?._kind === 'project') && row.parent_project_id != null ? [row.parent_project_id] : []);
+const underProject = (
+  crud: WorkEntityCrudRpcDeps, tool: 'work.create' | 'work.update', kind: WorkCreateKind, id: unknown, row: WorkEntity | null = null,
+): { readonly field: string; readonly value: string | readonly string[] | true } | { readonly refused: string } => {
+  const project = typeof id === 'string' && id.trim() !== '' ? workRowOf(crud.resolver, 'project', id.trim()) : null;
+  if (project === null) return { refused: `${tool}: no project has this \`project_id\`: find it with \`work.search\` (kind \`project\`) and pass its id unchanged` };
+  const held = projectsOf(row);
+  if (held.includes(project.id)) return { refused: `${tool}: this ${kind} is under that project already, so there is nothing to change` };
+  if (kind === 'project') {
+    // The store refuses a ring and a fourth level (`checkProjectHierarchyDepth`), after the owner has said yes.
+    const above: string[] = [];
+    for (let at: string | undefined = project.id; at !== undefined && above.length < PROJECT_HIERARCHY_MAX_DEPTH; ) {
+      if (at === row?.id) return { refused: `${tool}: a project cannot go under ${at === project.id ? 'itself' : 'one that is under it'}` };
+      above.push(at);
+      at = projectsOf(workRowOf(crud.resolver, 'project', at))[0];
+    }
+    if (above.length >= PROJECT_HIERARCHY_MAX_DEPTH) return { refused: `${tool}: projects go ${PROJECT_HIERARCHY_MAX_DEPTH} deep, and that one is at the bottom already` };
+  }
+  return kind === 'task' || kind === 'project' ? { field: 'parent_project_id', value: project.id }
+    : { field: kind === 'note' ? 'related_project_ids' : 'blocks_project_ids', value: [...held, project.id] };
+};
+/** 2026-12-25 — an item off a project it is under (`off_project_id`), alone or as it goes under another. It could be put under one and
+ *  not taken off again, and a project could not go under a project. */
+const offProject = (
+  crud: WorkEntityCrudRpcDeps, kind: WorkCreateKind, id: unknown, row: WorkEntity | null, under: ReturnType<typeof underProject> | undefined,
+): ReturnType<typeof underProject> => {
+  if (under !== undefined && 'refused' in under) return under;
+  const project = typeof id === 'string' && id.trim() !== '' ? workRowOf(crud.resolver, 'project', id.trim()) : null;
+  const held = projectsOf(row);
+  if (project === null || !held.includes(project.id)) return { refused: `work.update: this ${kind} is not under the project \`off_project_id\` names${
+    held.length === 0 ? ', nor under any other' : ': `work.read` says which it is under'}` };
+  if (kind === 'task' || kind === 'project') {
+    return under !== undefined ? { refused: `work.update: send \`project_id\` alone: a ${kind} moves there from the project it was in` }
+      : { field: 'clear_parent_project', value: true };
+  }
+  const after = under?.value;
+  return { field: kind === 'note' ? 'related_project_ids' : 'blocks_project_ids',
+    value: (Array.isArray(after) ? after as readonly string[] : held).filter((other) => other !== project.id) };
+};
 /** Slice 3 — `work.update`. Two paths behind one tool, because the model should
  *  not have to know which verb the substrate files a change under.
  *
@@ -6002,7 +6296,7 @@ const closeMailFactFromChat = async (
  *  two gates, two writes, and a half-applied change when the second fails —
  *  reported to the owner as one confirmed action. Doing one thing per call keeps
  *  the approval card honest about what it approved. */
-const createWorkUpdateHandler =
+export const createWorkUpdateHandler =
   (deps: ChatToolHandlerDeps, check = false): Tier1Handler =>
   async (raw, ctx) => {
     let args = asObject(raw);
@@ -6023,7 +6317,7 @@ const createWorkUpdateHandler =
     // A booking resolves its own. The result names the id as the model sent it.
     const sentId = typeof args.id === 'string' ? args.id.trim() : '';
     if (typeof args.id === 'string' && isWorkEntityKind(kind)) {
-      const local = workRowLocalId(crud, kind, args.id.trim());
+      const local = workRowOf(crud.resolver, kind, args.id.trim())?.id;
       if (local !== undefined) args = { ...args, id: local };
     }
     if (!isWorkCreateKind(kind)) {
@@ -6101,6 +6395,13 @@ const createWorkUpdateHandler =
       else if (pursuitList !== null) put('pursuit_ids', 'pursuit_ids', pursuitList);
       else return invalidArgs('work.update: `pursuit_ids` lists the ids of pursuits');
     }
+    if (args.project_id !== undefined || args.off_project_id !== undefined) {
+      const row = workRowOf(crud.resolver, kind, id);
+      const under = args.project_id !== undefined ? underProject(crud, 'work.update', kind, args.project_id, row) : undefined;
+      const moved = args.off_project_id !== undefined ? offProject(crud, kind, args.off_project_id, row, under) : under!;
+      if ('refused' in moved) return invalidArgs(moved.refused);
+      put(args.project_id !== undefined ? 'project_id' : 'off_project_id', moved.field, moved.value);
+    }
     // A project's target is a DAY, so it is asked for as one — no time for the
     // model to invent, no zone to guess — and stored as its UTC midnight, the
     // due-day convention. A project's `null` removes it.
@@ -6128,7 +6429,7 @@ const createWorkUpdateHandler =
     if (args.promised_for_at !== undefined) {
       if (kind !== 'commitment') return wrongDate('promised_for_at', 'commitment');
       const when = typeof args.promised_for_at === 'string'
-        ? unambiguousDateMs(args.promised_for_at)
+        ? dueTextMs(args.promised_for_at)
         : null;
       if (when === null) {
         return invalidArgs(
@@ -6159,7 +6460,7 @@ const createWorkUpdateHandler =
     // owner's approval card, dispatch, alter nothing and report success.
     if (!marksDone && changed.length === 0) {
       return invalidArgs(
-        'work.update: send at least one field to change (done / title / body / state / due_at / clear_due_at / pursuit_ids / clear_pursuits / '
+        'work.update: send at least one field to change (done / title / body / state / due_at / clear_due_at / project_id / off_project_id / pursuit_ids / clear_pursuits / '
           + 'target_completion_at / clear_target_completion_at / promised_for_at / clear_promised_for_at)',
       );
     }
@@ -6212,6 +6513,9 @@ const checkedBy = (
   return checked === WOULD_RUN ? null : checked;
 };
 
+/** Whether a `work.update` call would run: every check it makes, and nothing written. */
+export const workUpdateWouldRun = async (deps: ChatToolHandlerDeps, raw: unknown, ctx: ChatDispatchContext): Promise<boolean> =>
+  await createWorkUpdateHandler(deps, true)(raw, ctx) === WOULD_RUN;
 /** D-329 — what a `work.update` call would be refused for, asked before the owner is
  *  asked to approve it: the handler's own checks, stopped just before the write (for an
  *  asset, its dispatcher's checks too, then rolled back). `null` when it would run. */
@@ -6249,6 +6553,29 @@ const admitWriteOp = (
   && isAiToolPrincipal(gate, source)
   && gate.isOpGranted(source, opId);
 
+/** 2026-12-23 — what the chat is told once a repeating event is saved. An event by date ("the 15th") is on changing
+ *  weekdays, so its later dates cannot be moved together. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const repeatLocalNote = (repeat: CalendarEventRepeat): string =>
+  'Each date is now an event of its own: `calendar.search` finds them, and `calendar.update` changes or cancels one date at a time. '
+  + (repeat.frequency === 'monthly' && 'day' in repeat.on[0]!
+    ? 'To end all the later ones, the user opens a date in Data → Calendar and chooses "End series from here". To move them all, they end it and add it again.'
+    : 'To move or end all the later ones, the user opens a date in Data → Calendar and chooses "Reschedule this and following" or "End series from here".');
+const REPEAT_REMOTE_NOTE = 'It is one repeating event on that calendar. Recued shows its dates after the next sync, so `calendar.search` may not find them yet.';
+const errorText = (e: unknown): string => e instanceof Error ? e.message : String(e);
+/** A repeating event that began longer ago than this is a year read wrong: asked in December for "the week of 4 January",
+ *  the first Agnes run sent last January's, and an approval with 138 dates in it does not make that easy to see. */
+const REPEAT_PAST_DAYS = 183;
+/** Why a repeating event was not saved, or may have been. */
+const repeatRefusal = (e: unknown, check: boolean): ChatDispatchResult => {
+  const code = e instanceof RpcError ? e.code : undefined;
+  if (code === 'outcome_unknown') {
+    return executionError('The calendar did not confirm the repeating event, so it may be there already. Do NOT send it again: ask the user to look at that calendar first.');
+  }
+  const detail = `Nothing was added. ${errorText(e)}${code === 'forbidden'
+    ? ' Recued can repeat an event on its local calendar and on a Google one: ask the user which they want.' : ''}`;
+  return check || code === 'invalid_args' ? invalidArgs(detail) : executionError(detail);
+};
+
 /** Slice 2 — `calendar.create`. Defaults to the LOCAL calendar, which the boot
  *  wiring auto-creates and which declares `create_event: 'yes'` with
  *  `auth: 'none'`, so this works on a machine that has never seen an account. */
@@ -6262,20 +6589,32 @@ const createCalendarCreateHandler =
 
     const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
     if (summary.length === 0) return invalidArgs('calendar.create requires a summary');
+    // 2026-12-23 — a repeat in a field of another calendar's API was dropped without a word, and the event saved once.
+    const unread = Object.keys(args).find((key) => /^(r_?rule|recur|repeat|freq)/iu.test(key)
+      && !(CALENDAR_CREATE_REPEAT_ARGS as readonly string[]).includes(key));
+    if (unread !== undefined) {
+      return invalidArgs(`Nothing was added: calendar.create does not read \`${unread}\`. An event every week names its weekdays in \`repeat_weekly_on\`, and one every month its days in \`repeat_monthly_on\`.`);
+    }
+    // The dispatch reads the times on the turn's clock and fills its zone (`withTurnDates`); a call that comes with
+    // neither is refused rather than read as UTC.
+    const timezone = typeof args.timezone === 'string' ? args.timezone.trim() : '';
+    if (timezone.length === 0) {
+      return invalidArgs('calendar.create requires an IANA timezone (do not assume UTC)');
+    }
+    if (!isOccasionTimeZone(timezone)) {
+      return invalidArgs(`Nothing was added: "${timezone}" is not a timezone Recued knows. Leave \`timezone\` out for the user's own clock, or name an IANA zone such as "America/New_York".`);
+    }
     const start = typeof args.start_at === 'number' ? args.start_at : NaN;
     const end = typeof args.end_at === 'number' ? args.end_at : NaN;
     if (!Number.isFinite(start) || !Number.isFinite(end)) {
-      return invalidArgs('calendar.create requires numeric start_at and end_at (Unix ms)');
+      return invalidArgs('Nothing was added: `start_at` and `end_at` must each be a day and time that exists, written "YYYY-MM-DDTHH:mm" with no '
+        + 'offset, or for an all-day event the day alone, "YYYY-MM-DD".');
     }
     // ⛔ Refused here rather than at the provider. An inverted window is not a
     // provider-shaped error — it is a misread instruction, and the model can fix
     // it if told plainly. Some providers would accept it and render nothing.
     if (end <= start) {
       return invalidArgs('calendar.create: end_at must be after start_at');
-    }
-    const timezone = typeof args.timezone === 'string' ? args.timezone.trim() : '';
-    if (timezone.length === 0) {
-      return invalidArgs('calendar.create requires an IANA timezone (do not assume UTC)');
     }
 
     if (!admitWriteOp(deps.getOpAdmissionGate?.(), ctx.execution_source, CALENDAR_CREATE_OP_ID)) {
@@ -6285,6 +6624,46 @@ const createCalendarCreateHandler =
     const slug = typeof args.calendar_id === 'string' && args.calendar_id.trim().length > 0
       ? args.calendar_id.trim()
       : DEFAULT_LOCAL_CALENDAR_SLUG;
+    const is_all_day = args.is_all_day === true;
+    const words = (key: 'description' | 'location'): string => typeof args[key] === 'string' ? args[key] : '';
+    let alert: number | null | undefined;
+    try { alert = calendarAlertArg(args.alert_minutes_before); } catch (e) { return invalidArgs(`Nothing was added. ${errorText(e)}`); }
+
+    let repeat: CalendarEventRepeat | undefined;
+    try { repeat = calendarCreateRepeat(args); } catch (e) {
+      return invalidArgs(`Nothing was added. ${errorText(e)} Weekdays are written "mon" to "sun", days of the month "15", "last day", "first monday" or "last friday", `
+        + 'and `repeat_until` as "YYYY-MM-DD".');
+    }
+    if (repeat !== undefined) {
+      if (cal.repeating === undefined) return executionError('Nothing was added: repeating events are unavailable on this server.');
+      if (slug === DEFAULT_LOCAL_CALENDAR_SLUG && repeat.until_date === undefined) {
+        return invalidArgs('Nothing was added: on the local calendar a repeating event needs the last day it can be on. Ask the user when it ends, then send it as `repeat_until`.');
+      }
+      try {
+        const event = { timezone, is_all_day, ...calendarEventOnFirstDate({ start_at: start, end_at: end, timezone, is_all_day }, repeat) };
+        const said = calendarRepeatedCall({ ...args, ...event });
+        const today = assetDateAt(deps.now?.() ?? Date.now(), timezone);
+        if (said !== undefined && Date.parse(today) - Date.parse(said.dates.first) > REPEAT_PAST_DAYS * 86_400_000) {
+          return invalidArgs(`Nothing was added: its first date is ${said.dates.first}, more than half a year ago, and today is ${today}. `
+            + 'Check the year. If it did begin then, send it from today on.');
+        }
+        const draft = { slug, summary, description: words('description'), location: words('location'), ...event, repeat,
+          ...(alert !== undefined ? { alert_minutes: alert } : {}) };
+        if (check) {
+          await cal.repeating.check(draft);
+          return WOULD_RUN;
+        }
+        const also = await calendarAlsoThen(deps, 'calendar.create', args, ctx);
+        const { first_source_id } = await cal.repeating.create(draft);
+        return { ok: true, result: {
+          created: true, calendar: slug, ...(first_source_id !== undefined ? { source_id: first_source_id } : {}), ...also,
+          ...(said !== undefined ? { repeats: said.words, first_date: said.dates.first, last_date: said.dates.last ?? null,
+            ...(said.dates.count !== undefined ? { dates: said.dates.count } : {}) } : {}),
+          ...alertSet(alert, is_all_day),
+          note: first_source_id !== undefined ? repeatLocalNote(repeat) : REPEAT_REMOTE_NOTE,
+        } };
+      } catch (e) { return repeatRefusal(e, check); }
+    }
     // D-329 — a check makes the write's own checks, its calendar's included, and stops
     // before it calls the calendar. D-336 (spec §48) — which calendar on the account it goes
     // on is one of them: an account with several and no main one is refused before the owner
@@ -6298,29 +6677,126 @@ const createCalendarCreateHandler =
     }
     try {
       const calendarId = cal.defaultCalendar ? await cal.defaultCalendar({ slug }) : DEFAULT_LOCAL_CALENDAR_ID;
+      const also = await calendarAlsoThen(deps, 'calendar.create', args, ctx);
       const { source_id } = await cal.calendarCreate({
         slug,
         calendar_id: calendarId,
         event: {
           calendar_id: calendarId,
           summary,
-          ...(typeof args.description === 'string' && args.description.length > 0
-            ? { description: args.description }
-            : {}),
+          ...(words('description') !== '' ? { description: words('description') } : {}),
+          ...(words('location') !== '' ? { location: words('location') } : {}),
           start_at: start,
           end_at: end,
           timezone,
-          is_all_day: args.is_all_day === true,
+          is_all_day,
           status: 'confirmed',
+          ...(alert !== undefined ? { reminders: calendarAlertReminders(alert) } : {}),
         },
       });
-      return { ok: true, result: { created: true, source_id, calendar: slug } };
+      return { ok: true, result: { created: true, source_id, calendar: slug, ...alertSet(alert, is_all_day), ...also } };
     } catch (e) {
       return executionError(
         `calendar.create failed: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
   };
+
+/** 2026-12-24 — the alert a write set, in words, for its result. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const alertSet = (minutes: number | null | undefined, isAllDay: boolean): { readonly alert?: string } =>
+  minutes === undefined ? {} : { alert: minutes === null ? 'none' : calendarAlertWords(minutes, isAllDay) };
+/** Recued's usual alert in words: "15 minutes before every event with a time". ⚠ Model-facing. */
+const usualAlertSaid = (minutes: number): string =>
+  minutes === 0 ? 'at the start of every event with a time' : `${calendarAlertWords(minutes)} every event with a time`;
+
+/** A `calendar.update` call's event and what it changes. D-336 (spec §56) — the search's `record_id` names the event, and its
+ *  calendar. Throws the refusal of a call that names no event or no change. */
+const calendarUpdateCall = (deps: Pick<ChatToolHandlerDeps, 'getCollectionRegistry'>, args: Record<string, unknown>) => {
+  const call = calendarChatUpdateInput(args);
+  return { ...call, ...calendarEventOfRecordId(deps, call.source_id) };
+};
+
+/** The most dates of a repeat that are looked at: every day for two years. */
+const SAME_TIME_DATES = 7 * LOCAL_CALENDAR_WEEKLY_LIMIT;
+/** 2026-12-23 — the times a calendar call would take, on its event's clock, and of how many dates they are (`undefined` for a
+ *  repeat with no end). None for an all-day event, for one called off, and for a change that moves nothing. */
+const calendarTimesTaken = (
+  deps: ChatToolHandlerDeps, tool: 'calendar.create' | 'calendar.update', args: Record<string, unknown>, zone: string | undefined,
+): (CalendarClashRequest & { readonly of: number | undefined; readonly zone: string }) | undefined => {
+  if (tool === 'calendar.update') {
+    const { slug, source_id, patch } = calendarUpdateCall(deps, args);
+    if (patch.status === 'cancelled') return undefined;
+    const checked = deps.getCalendarWriteDeps?.()?.checkCalendarUpdate?.({ slug, source_id, patch });
+    if (!checked || checked.event.is_all_day === true) return undefined;
+    const { event, changes } = checked;
+    // A title or a place takes no time. An event called off that is on again does.
+    if (!changes.some((key) => key === 'start_at' || key === 'end_at') && !(changes.includes('status') && event.status === 'cancelled')) return undefined;
+    const at = (key: 'start_at' | 'end_at'): number => typeof patch[key] === 'number' ? patch[key] : event[key];
+    return { dates: [{ start_at: at('start_at'), end_at: at('end_at') }], exclude: { slug, source_id }, of: 1,
+      zone: zone ?? (typeof patch.timezone === 'string' ? patch.timezone : event.timezone ?? 'UTC') };
+  }
+  const { start_at, end_at, timezone } = args;
+  if (args.is_all_day === true || typeof start_at !== 'number' || typeof end_at !== 'number' || typeof timezone !== 'string') return undefined;
+  const repeat = calendarCreateRepeat(args);
+  if (repeat === undefined) return { dates: [{ start_at, end_at }], of: 1, zone: timezone.trim() };
+  const given = { start_at, end_at, timezone, is_all_day: false };
+  const dates = calendarRepeatSpans(repeat, { ...given, ...calendarEventOnFirstDate(given, repeat) }, SAME_TIME_DATES);
+  return { dates, of: repeat.until_date === undefined || dates.length >= SAME_TIME_DATES ? undefined : dates.length, zone: timezone.trim() };
+};
+
+/** 2026-12-23 — what is at the same time as the event a calendar call would add or move, in words: for the owner's approval, and
+ *  for the AI, which is told only what it could read itself. ⛔ Asked for football every Tuesday at 11:00, Chat put it over the
+ *  History class on all 12 dates, and neither the approval nor the reply said a word. An event of the owner's own is told of, never
+ *  refused: which of the two they go to is theirs to choose. A private one is not named, since an approval also goes out by message. `waiting`
+ *  adds the new events that still wait for the owner, so two classes in one timetable at the same time show as well. */
+const calendarSameTime = async (
+  deps: ChatToolHandlerDeps, tool: 'calendar.create' | 'calendar.update', raw: unknown, ctx: ChatDispatchContext, waiting: boolean,
+): Promise<{ readonly owner: string[]; readonly agent: string[] }> => {
+  const none = { owner: [], agent: [] };
+  try {
+    const args = asObject(raw);
+    const taken = args === null ? undefined : calendarTimesTaken(deps, tool, args, ctx.time_zone);
+    if (taken === undefined) return none;
+    const { of, zone, ...request } = taken;
+    const occasions = deps.getOccasions?.();
+    const saved: SameTimeEvent[] = (deps.getCalendarWriteDeps?.()?.clashes?.(request) ?? []).map(({ summary, slug, source_id, marked_private, ...at }) => ({ ...at,
+      name: marked_private === true || slug !== undefined && source_id !== undefined && occasions?.eventPrivate?.(slug, source_id) === true
+        ? 'A private event' : summary }));
+    const author = ctx.execution_source ? authoringContractId(ctx.execution_source) : undefined;
+    const asked = (waiting ? await deps.getWaitingCalls?.('calendar.create') ?? [] : []).flatMap((call) => {
+      const mine = author !== undefined && authoringContractId(call.execution_source) === author;
+      let theirs: ReturnType<typeof calendarTimesTaken>;
+      try { theirs = calendarTimesTaken(deps, 'calendar.create', call.args, undefined); } catch { return []; }
+      return (theirs?.dates ?? []).flatMap(({ start_at, end_at }) => {
+        const on = request.dates.flatMap((date, index) => start_at < date.end_at && end_at > date.start_at ? [index] : []);
+        return on.length === 0 ? [] : [{ mine, event: { name: String(call.args.summary).trim(), start_at, end_at, on, waiting: true as const } }];
+      });
+    });
+    const readable = isCollectionReadGrantedForDispatch(deps, ctx, 'calendar') ? saved : [];
+    return { owner: sameTimeLines([...saved, ...asked.map(({ event }) => event)], of, zone, 'also waiting for your yes'),
+      agent: sameTimeLines([...readable, ...asked.filter(({ mine }) => mine).map(({ event }) => event)], of, zone, 'also waiting for approval') };
+  } catch (error) {
+    // Told, never a gate: a lookup that fails tells nothing.
+    console.warn(`[chat] what is at the same time as ${tool}'s event was not read: ${error instanceof Error ? error.message : String(error)}`);
+    return none;
+  }
+};
+/** The same for a write's result, read before it saves: a call the owner was not asked about ("Allow in this chat") shows them no
+ *  approval, so the reply is where they hear of it. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const calendarAlsoThen = async (
+  deps: ChatToolHandlerDeps, tool: 'calendar.create' | 'calendar.update', args: unknown, ctx: ChatDispatchContext,
+): Promise<{ readonly also_at_that_time?: string[] }> => {
+  const { agent } = await calendarSameTime(deps, tool, args, ctx, false);
+  return agent.length > 0 ? { also_at_that_time: agent } : {};
+};
+/** ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const calendarSameTimeNotices = async (
+  deps: ChatToolHandlerDeps, tool: 'calendar.create' | 'calendar.update', args: unknown, ctx: ChatDispatchContext,
+): Promise<HeldCallNotices | undefined> => {
+  const { agent } = await calendarSameTime(deps, tool, args, ctx, true);
+  return agent.length === 0 ? undefined
+    : { agent: `At the same time there is already: ${agent.join(' · ')}. The approval says so too. Tell the user.` };
+};
 
 /** Slice 2 — `calendar.update`. PATCH semantics: only the fields sent change. */
 const createCalendarUpdateHandler =
@@ -6331,12 +6807,10 @@ const createCalendarUpdateHandler =
     const args = asObject(raw);
     if (!args) return invalidArgs('args must be an object');
 
-    let normalized: ReturnType<typeof calendarChatUpdateInput>;
-    try { normalized = calendarChatUpdateInput(args); }
+    let call: ReturnType<typeof calendarUpdateCall>;
+    try { call = calendarUpdateCall(deps, args); }
     catch (error) { return invalidArgs(error instanceof Error ? error.message : String(error)); }
-    // D-336 (spec §56) — the search's `record_id` names the event, and its calendar.
-    const named = calendarEventOfRecordId(deps, normalized.source_id);
-    const { slug, source_id: sourceId, patch } = named !== undefined ? { ...normalized, ...named } : normalized;
+    const { slug, source_id: sourceId, patch } = call;
 
     if (!admitWriteOp(deps.getOpAdmissionGate?.(), ctx.execution_source, CALENDAR_UPDATE_OP_ID)) {
       return neededSwitchOff('calendar.update', CALENDAR_UPDATE_OP_ID, ctx.execution_source);
@@ -6350,12 +6824,32 @@ const createCalendarUpdateHandler =
     let checked: void | CalendarUpdateCheck;
     try { checked = cal.checkCalendarUpdate?.({ slug, source_id: sourceId, patch }); }
     catch (e) {
-      if (check) return invalidArgs(`calendar.update: ${e instanceof Error ? e.message : String(e)}`);
+      // Every later date, or none: the calendar's own call below changes the one date.
+      if (check || args.all_later_dates === true) return invalidArgs(`calendar.update: ${e instanceof Error ? e.message : String(e)}`);
       checked = undefined;
     }
-    if (checked && checked.changes.length === 0) return invalidArgs(calendarAlreadySo(checked.event, patch, ctx.time_zone));
-    if (check) return WOULD_RUN;
+    if (args.all_later_dates === true && Object.keys(patch).some((key) => key !== 'alert_minutes')) {
+      return invalidArgs('Nothing was changed: `all_later_dates` is for `alert_minutes_before` alone. Any other change is made one date at a time, '
+        + 'or by the user in Data → Calendar, where a repeating event can be moved or ended from a date on.');
+    }
+    const alert = patch.alert_minutes as number | null | undefined, usual = cal.usualAlertMinutes?.({ slug, source_id: sourceId });
+    // An event that happens once is its only date.
+    const later = args.all_later_dates === true && checked?.event.is_recurring === true;
+    const refused = checked && alert !== undefined ? calendarAlertRefusal(cal, call, checked, alert, later, (deps.now ?? Date.now)()) : undefined;
+    if (refused !== undefined) return invalidArgs(refused);
+    if (checked && !later && checked.changes.length === 0) return invalidArgs(calendarAlreadySo(checked.event, patch, ctx.time_zone));
+    if (check) {
+      const asked = alert === undefined || Object.keys(patch).length > 1 ? undefined : await alertAskedAlready(deps, cal, call, alert, ctx);
+      return asked === undefined ? WOULD_RUN : invalidArgs(asked);
+    }
     try {
+      const said = alertSet(alert, checked?.event.is_all_day === true);
+      if (later) {
+        // ⛔ Outside the one-event review the owner's yes is held to: this writes every date, each at the version it has now.
+        const dates = await withResourceReview(undefined, () => cal.seriesAlerts!.set({ slug, source_id: sourceId }, alert!));
+        return { ok: true, result: { updated: true, source_id: sourceId, calendar: slug, fields: Object.keys(patch), ...said, dates } };
+      }
+      const also = await calendarAlsoThen(deps, 'calendar.update', args, ctx);
       const { source_id, deleted } = await cal.calendarUpdate({ slug, source_id: sourceId, patch });
       return {
         ok: true,
@@ -6367,7 +6861,9 @@ const createCalendarUpdateHandler =
             note: 'Outlook keeps no cancelled events, so it was deleted. If the user organized it, '
               + 'Outlook sends its guests a cancellation.',
           }
-          : { updated: true, source_id, calendar: slug, fields: Object.keys(patch) },
+          : { updated: true, source_id, calendar: slug, fields: Object.keys(patch), ...said,
+            ...(alert != null && usual != null && checked?.alert.sent_by === 'calendar' && checked.event.is_all_day !== true
+              ? { note: `That calendar sends this alert. Recued also alerts the user ${usualAlertSaid(usual)}.` } : {}), ...also },
       };
     } catch (e) {
       return executionError(
@@ -6391,6 +6887,58 @@ const calendarAlreadySo = (event: CalendarUpdateCheck['event'], patch: Record<st
   const change = moved ? 'move' : 'change';
   return `calendar.update: ${title} already ${moved ? eventWhenWords(event, timeZone) : 'says that'}, as you sent: the ${change} asked `
     + `for is already made, so nothing would change. Do not ${change} another event in its place unless the user asks for that now.`;
+};
+
+/** 2026-12-24 — why an alert asked for is not set, `later` being on this date and every later one: another calendar sends it, the event has
+ *  begun, or each date has it, Recued's usual one being that very alert too. Undefined when it would be. ⚠ Model-facing — see
+ *  `chat-prompt-optimization-log.md`. */
+const calendarAlertRefusal = (
+  cal: CalendarWriteDeps, { slug, source_id, patch }: ReturnType<typeof calendarUpdateCall>, { event, alert, changes }: CalendarUpdateCheck,
+  minutes: number | null, later: boolean, now: number,
+): string | undefined => {
+  const usual = cal.usualAlertMinutes?.({ slug, source_id });
+  if (later && (alert.sent_by === 'calendar' || cal.seriesAlerts === undefined)) {
+    return 'Nothing was changed: this event\'s own calendar sends its alerts, so the user sets one for all its dates there. You can set one date\'s without `all_later_dates`.'
+      + (usual == null ? '' : ` Recued itself already alerts the user ${usualAlertSaid(usual)}, these dates included: tell them so.`);
+  }
+  let set: ReadonlyArray<readonly number[] | undefined> = [alert.set];
+  try { if (later) set = cal.seriesAlerts!.dates({ slug, source_id }).alerts; } catch (e) { return `Nothing was changed. ${errorText(e)}`; }
+  if (minutes !== null && (patch.start_at as number | undefined ?? event.start_at) <= now) {
+    return 'Nothing was changed: that event has begun, so no alert can come before it. For a repeating event, use its next date.';
+  }
+  // Moved or renamed as well, there is a change to make.
+  if (changes.some((key) => key !== 'reminders')) return undefined;
+  if (set.every((own) => own !== undefined && own.join() === (minutes ?? []).toString())) {
+    return `calendar.update: nothing would change. ${minutes === null ? 'No alert is set there already' : `That alert is set there already: ${calendarAlertWords(minutes, event.is_all_day === true)}`}. Tell the user so.`;
+  }
+  return alert.sent_by === 'recued' && event.is_all_day !== true && minutes !== null && minutes === usual && set.every((own) => own === undefined)
+    ? `calendar.update: nothing needs to change. Recued already alerts the user ${usualAlertSaid(minutes)}, ${set.length > 1 ? 'these dates' : 'this one'} included. Tell the user so.`
+    : undefined;
+};
+
+/** 2026-12-24 — why an alert is not asked for twice: the AI's own change of every later date, still waiting for the owner, sets it on this
+ *  date as well. ⛔ A class on Wednesdays and Saturdays is one event. Asked for an alert before each lesson, DeepSeek held a change for
+ *  each weekday (4 of 4), and the second failed once the first had run. ⚠ Model-facing — see `chat-prompt-optimization-log.md`. */
+const alertAskedAlready = async (
+  deps: ChatToolHandlerDeps, cal: CalendarWriteDeps, { slug, source_id }: ReturnType<typeof calendarUpdateCall>, minutes: number | null, ctx: ChatDispatchContext,
+): Promise<string | undefined> => {
+  const author = ctx.execution_source ? authoringContractId(ctx.execution_source) : undefined;
+  let waiting: readonly WaitingTier1Call[];
+  try { waiting = await deps.getWaitingCalls?.('calendar.update') ?? []; } catch { return undefined; }
+  for (const { args, execution_source } of waiting) {
+    if (args.all_later_dates !== true || author === undefined || authoringContractId(execution_source) !== author) continue;
+    try {
+      const theirs = calendarUpdateCall(deps, args);
+      // Its own call is no other one: that is asked again as any call is.
+      if (theirs.slug !== slug || theirs.source_id === source_id || theirs.patch.alert_minutes !== minutes) continue;
+      const { source_ids, count, days } = cal.seriesAlerts!.dates(theirs);
+      if (source_ids.includes(source_id)) {
+        return `Nothing more to ask: this date is of the same repeating event as the change that waits for the user's yes, which sets this alert on all ${String(count)} dates`
+          + `${days.length > 0 ? `, on ${pursuitDaysWords(days)}` : ''}. Send no other change for it.`;
+      }
+    } catch { /* A waiting call that no longer names an event says nothing of this one. */ }
+  }
+  return undefined;
 };
 
 const WORK_CREATE_KINDS = ['task', 'note', 'commitment', 'project'] as const;
@@ -6519,6 +7067,11 @@ const workCreate = async (
     if (pursuitList === null) return invalidArgs('work.create: `pursuit_ids` lists the ids of pursuits');
     put('pursuit_ids', 'pursuit_ids', pursuitList);
   }
+  if (args.project_id !== undefined) {
+    const under = underProject(crud, 'work.create', kind, args.project_id);
+    if ('refused' in under) return invalidArgs(under.refused);
+    put('project_id', under.field, under.value);
+  }
   // A project's target is a DAY — asked for as one, stored as its UTC midnight.
   if (args.target_completion_at !== undefined) {
     if (kind !== 'project') return wrongKindDate('work.create', 'target_completion_at', 'project', kind);
@@ -6533,7 +7086,7 @@ const workCreate = async (
   // A promise is for a day or an exact time — never a time without its zone.
   if (args.promised_for_at !== undefined) {
     if (kind !== 'commitment') return wrongKindDate('work.create', 'promised_for_at', 'commitment', kind);
-    const when = typeof args.promised_for_at === 'string' ? unambiguousDateMs(args.promised_for_at) : null;
+    const when = typeof args.promised_for_at === 'string' ? dueTextMs(args.promised_for_at) : null;
     if (when === null) {
       return invalidArgs(
         'work.create: `promised_for_at` must be a date as YYYY-MM-DD, or a time with its offset',
@@ -6600,7 +7153,7 @@ const CHAT_ASSET_TYPE_WORDS: AssetTypeWords = {
 const ASSET_CREATE_ARGS: ReadonlySet<string> = new Set(['kind', 'type', 'title', 'dates', 'readings', 'holder_email', 'attributes', 'place', 'belongs_to', 'body', 'how_often',
   'days', 'evening', 'private', 'milestone', 'milestone_ideas']);
 const ASSET_UPDATE_ARGS: ReadonlySet<string> = new Set(['kind', 'id', 'title', 'body', 'dates', 'readings', 'conditions', 'attributes', 'place', 'belongs_to', 'ended_as', 'how_often',
-  'days', 'evening', 'private', 'milestone', 'milestone_ideas', 'end_pause']);
+  'days', 'evening', 'private', 'milestone', 'milestone_ideas', 'end_pause', 'returned']);
 /** How a pursuit's ending reads to the owner, as Yours names it (D-342 ruling 8). */
 const PURSUIT_ENDING_WORDS: Readonly<Record<PursuitEnding, string>> = { reached: 'Reached', let_go: 'Let go' };
 const isPursuitEnding = (value: unknown): value is PursuitEnding => (PURSUIT_ENDINGS as readonly unknown[]).includes(value);
@@ -6702,7 +7255,8 @@ const listedNames = (names: readonly string[]): string => {
   return shown.length < 2 ? shown.join('') : `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
 };
 /** Where an AI's facts about an asset came from: its chat, or the AI app's token. */
-const aiAssetSourceRef = (ctx: ChatDispatchContext): string =>
+/** The ref an AI's asset write keeps as its source (`field_sources`): its conversation's, or its app's. */
+export const aiAssetSourceRef = (ctx: ChatDispatchContext): string =>
   ctx.channel === 'mcp_wire' ? `mcp:${ctx.mcp_token_id ?? 'agent'}` : `chat:${ctx.session_id ?? 'turn'}`;
 
 /** An attribute's name as Yours keeps one: lower-case words joined by underscores, so
@@ -6798,6 +7352,14 @@ const assetReadingTime = (raw: unknown, now: number, timeZone: string | undefine
   const at = unambiguousDateMs(text);
   return at !== null && at <= now ? at : null;
 };
+/** 2026-12-19 — a time, a distance or a weight (`pursuit-target`): a number without its unit is not read in one of
+ *  these, as 5 could be km or mi. */
+const measuredUnit = (unit: string): boolean => ['s', 'm', 'kg'].some((base) => pursuitAmountIn(1, unit, base) !== undefined);
+/** 2026-12-19 — the unit on file spelled another way: singular or plural ("unit" for "units"), or another name of a
+ *  time, a distance or a weight of the same size ("kms" for "km"). Letters' case is kept: MW is not mW. */
+const sameUnit = (given: string, kept: string): boolean =>
+  given === `${kept}s` || kept === `${given}s` || given === `${kept}es` || kept === `${given}es`
+  || (measuredUnit(kept) && pursuitAmountIn(1, given, kept) === 1);
 /** Readings the user gave, each recorded as the Yours form records the owner's: a number
  *  in the unit its field is read in, at the time it was observed. */
 const assetReadingsArg = (
@@ -6810,16 +7372,27 @@ const assetReadingsArg = (
   const readings: Record<string, AssetReading> = {};
   for (const [field, given] of Object.entries(raw)) {
     const named = `\`readings.${field}\``;
+    const kept = unitOf(field);
+    // 2026-12-19 — the call that goes, in the unit on file when there is one.
+    const shape = `{"value": <the number>, "unit": "${typeof kept === 'string' ? kept : '<its unit>'}"}`;
     if (!isPlainObject(given) || Object.keys(given).some((key) => !['value', 'unit', 'as_of'].includes(key))) {
-      throw new AssetArgRefusal(`${tool}: ${named} is {"value": <the number>, "unit": "<its unit>"}, with \`as_of\` unless it was read just now`);
+      throw new AssetArgRefusal(`${tool}: ${named} is ${shape}, with \`as_of\` unless it was read just now`);
     }
     const value = given.value;
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new AssetArgRefusal(`${tool}: ${named}.value is the number read; leave out a reading the user did not give`);
     }
-    const unit = typeof given.unit === 'string' ? given.unit.trim() : '';
-    if (unit.length === 0 || [...unit].length > ASSET_UNIT_MAX) throw new AssetArgRefusal(`${tool}: ${named}.unit says what it is read in, such as "km"`);
-    const kept = unitOf(field);
+    let unit = typeof given.unit === 'string' ? given.unit.trim() : '';
+    // 2026-12-19 (the owner: "if it is not working properly, meaning we have an implementation gap to look into,
+    //   considering other user may use weaker model as slot1") — a count left without its unit is in the one on file
+    //   ("units", "books"): nothing else counts it. A time, a distance or a weight is still asked for, naming the unit.
+    if (unit.length === 0 && typeof kept === 'string' && !measuredUnit(kept)) unit = kept;
+    if (unit.length === 0 || [...unit].length > ASSET_UNIT_MAX) {
+      throw new AssetArgRefusal(typeof kept === 'string'
+        ? `${tool}: ${named}.unit is missing; \`${field}\` is read in \`${kept}\`: send ${shape}, converting a number the user gave in another unit`
+        : `${tool}: ${named}.unit says what it is read in, such as "km"`);
+    }
+    if (typeof kept === 'string' && unit !== kept && sameUnit(unit, kept)) unit = kept;
     if (kept === null) {
       throw new AssetArgRefusal(`${tool}: the reminders on \`${field}\` read it in different units, so the user fixes them in Yours before a reading is recorded`);
     }
@@ -6891,9 +7464,9 @@ const assetReminderOpenText = (tool: string, error: AssetReminderOpenError, ctx:
 };
 /** Whether the owner answers this call's ask (`ownerApprovesCallsOf`): an AI app's, or one from
  *  their own chat, messenger or scheduled prompt. Never a chat under a contract. */
-const ownersCall = (ctx: ChatDispatchContext): boolean => ctx.execution_source !== undefined && ownerApprovesCallsOf(ctx.execution_source);
+export const ownersCall = (ctx: ChatDispatchContext): boolean => ctx.execution_source !== undefined && ownerApprovesCallsOf(ctx.execution_source);
 /** Whether the owner approved this run: an ask they answered, or a standing rule they accepted. */
-const ownerApproved = (ctx: ChatDispatchContext): boolean => ctx.owner_approved === true && ownersCall(ctx);
+export const ownerApproved = (ctx: ChatDispatchContext): boolean => ctx.owner_approved === true && ownersCall(ctx);
 /** How an AI's asset write is ranked (`AssetAiWrite`). A check runs as its write will once
  *  approved, and whose approval that is depends on where the call came from: in a chat under
  *  a contract, the write stays the AI's (D-343 ruling 16). */
@@ -7021,6 +7594,9 @@ const createAssetFromChat = async (
       const progress = givenReadings.progress;
       const target = pursuitTargetText(type.id, attributes, isPlainObject(progress) && typeof progress.unit === 'string' ? progress.unit : undefined);
       if (target) return invalidArgs(`work.create: ${target}`);
+      // 2026-12-22 (D-342 §87) — a target done in one go ("21.1 km, without stopping"), as a best.
+      const oneGo = pursuitOneGoText(type.id, attributes);
+      if (oneGo) return invalidArgs(`work.create: ${oneGo}`);
       // 2026-12-12 (D-342 §65) — no time relative to today in its name or words: they are read on later days.
       const relative = pursuitRelativeTimeText(type.id, title, attributes, assetDateAt(deps.now?.() ?? Date.now(), ctx.time_zone ?? 'UTC'));
       if (relative) return invalidArgs(`work.create: ${relative}`);
@@ -7085,6 +7661,39 @@ const ownerSettingsHint = (names: readonly string[]): string => (names.some((nam
   ? ' A pursuit\'s How often is `how_often`, its Days of week `days` (such as ["sat","sun"]), its Ask me in the evening `evening` (`true` or `false`), '
     + 'its Private `private` (`true` or `false`), and its Milestone ideas `milestone_ideas` (`true` or `false`).'
   : '');
+/** 2026-12-25 — a thing the owner lent out came back. Only its own page could record it: told "Ben brought the drill back", the
+ *  chat had no way, and Today went on saying "Due back from Ben". Recorded as that page does (`YoursService.lentThings`), alone, so
+ *  what the owner approves is the return and nothing else, and on their own yes, as the page's button is theirs. A kit's parts are
+ *  checked one by one as it comes back, which its page does. */
+const returnLentThingFromChat = async (
+  crud: WorkEntityCrudRpcDeps, args: Record<string, unknown>, ctx: ChatDispatchContext, id: string, prior: Asset, check: boolean,
+): Promise<ChatDispatchResult> => {
+  if (args.returned !== true) return invalidArgs('work.update: `returned` is `true`, for a thing the user lent out that is back with them');
+  if (Object.keys(args).some((name) => !['kind', 'id', 'returned'].includes(name) && args[name] !== undefined)) {
+    return invalidArgs('work.update: send `returned` alone; make any other change to it after that');
+  }
+  if (!crud.lentThings) return executionError('work.update: this server keeps no loans');
+  try {
+    const lent = crud.lentThings.out(prior);
+    if (lent === undefined) return invalidArgs(`work.update: \`${prior.name}\` is not lent out, so there is no return to record`);
+    if (lent.kit !== undefined) return invalidArgs(`work.update: \`${prior.name}\` went out as part of \`${lent.kit}\`, which has the loan: `
+      + 'its return is recorded there');
+    if (lent.parts) return invalidArgs(`work.update: \`${prior.name}\` has parts, and its return is recorded with a check that each is back. `
+      + 'Only its page does that: tell the user to open it in Yours and choose Record return');
+    if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+      return invalidArgs('work.update: only the user records a return, with their own yes, and this conversation\'s approvals are its own. '
+        + 'Tell the user they can record it on its page in Yours');
+    }
+    if (check) return WOULD_RUN;
+    const by = ctx.execution_source;
+    await crud.lentThings.returned(prior.id, lent.loan_id, { channel: 'user', actor: 'user_self',
+      user_id: by !== undefined && 'user_id' in by && typeof by.user_id === 'string' ? by.user_id : 'local', client_token_id: 'chat' });
+    return { ok: true, result: { updated: true, kind: 'asset', id, name: prior.name, fields: ['returned'],
+      ...(lent.borrower !== null ? { back_from: lent.borrower } : {}) } };
+  } catch (e) {
+    return executionError(`work.update failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+};
 const updateAssetFromChat = async (
   deps: ChatToolHandlerDeps,
   args: Record<string, unknown>,
@@ -7110,6 +7719,7 @@ const updateAssetFromChat = async (
   } catch (e) {
     return invalidArgs(`work.update: ${e instanceof Error ? e.message : String(e)}`);
   }
+  if (args.returned !== undefined) return returnLentThingFromChat(crud, args, ctx, id, prior, check);
   try {
     const patch: AssetPatch = {};
     const fields: string[] = [];
@@ -7141,6 +7751,9 @@ const updateAssetFromChat = async (
     const target = pursuitTargetText(prior.class_id, attributes,
       isPlainObject(newProgress) && typeof newProgress.unit === 'string' ? newProgress.unit : prior.readings.progress?.unit);
     if (target) throw new AssetArgRefusal(`work.update: ${target}`);
+    // 2026-12-22 (D-342 §87) — a target done in one go, as a best, read with the target or kind on file it leaves.
+    const oneGo = pursuitOneGoText(prior.class_id, attributes, prior.attributes);
+    if (oneGo) throw new AssetArgRefusal(`work.update: ${oneGo}`);
     // 2026-12-12 (D-342 §65) — nor in the name or the words a change writes.
     const relative = pursuitRelativeTimeText(prior.class_id, args.title, attributes, assetDateAt(deps.now?.() ?? Date.now(), ctx.time_zone ?? 'UTC'));
     if (relative) throw new AssetArgRefusal(`work.update: ${relative}`);
@@ -7152,11 +7765,14 @@ const updateAssetFromChat = async (
       if (notBeaten) throw new AssetArgRefusal(`work.update: ${notBeaten}`);
     }
     // 2026-12-12 (D-342 §61) — a reached target stays on file while they keep on with it: a change that takes it or its kind
-    //   off is refused, a new target replaces it. Read with the progress this change sends.
+    //   off is refused, a new target replaces it. Read with the progress this change sends. 2026-12-20 (§90) — nor does it
+    //   take a new date without the new target the date is for.
     if (prior.class_id === PURSUIT_CLASS_ID) {
       const next = isPlainObject(newProgress) && typeof newProgress.value === 'number' && typeof newProgress.unit === 'string'
         ? { value: newProgress.value, unit: newProgress.unit, as_of: prior.readings.progress?.as_of ?? 0, evidence: [] } as AssetReading : undefined;
-      const kept = pursuitReachedTargetKept(prior, attributes, () => crud.store.assetReadingHistory(prior.id, 'progress', 10_000), next);
+      const history = () => crud.store.assetReadingHistory(prior.id, 'progress', 10_000);
+      const kept = pursuitReachedTargetKept(prior, attributes, history, next)
+        ?? pursuitReachedTargetRedated(prior, attributes, isPlainObject(args.dates) ? args.dates.target_on : undefined, history, next);
       if (kept) throw new AssetArgRefusal(`work.update: ${kept}`);
     }
     if (Object.keys(attributes).length > 0) patch.attributes = attributes;
@@ -7290,6 +7906,7 @@ const updateAssetFromChat = async (
     //   the ending and nothing else, and only with the owner's own yes: an ending is theirs (D-343 ruling 16's one
     //   exception, `aiWriteSource`), so a conversation whose approvals are its own cannot make one.
     let endedWith: Asset[] = [];
+    let milestoneOf: { name: string; goesOn: boolean } | undefined;
     if (args.ended_as !== undefined) {
       if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`ended_as\` ends a pursuit, and \`${prior.name}\` is not one`);
       if (!isPursuitEnding(args.ended_as)) throw new AssetArgRefusal('work.update: `ended_as` is `reached` or `let_go`');
@@ -7300,6 +7917,15 @@ const updateAssetFromChat = async (
           + 'Tell the user they can end it in Yours (Let go or Reached)');
       }
       endedWith = partsEndingWith(crud.store, prior);
+      // 2026-12-15 (D-342 §80; the owner: "go with #1") — a milestone's ending names the pursuit it is a milestone of, as
+      //   the close names one, and says that pursuit goes on: told only the milestone's name, the turn after the owner's yes
+      //   said "closed your pursuit" and offered to set up a new one for the evenings at the piano (the pursuits demo).
+      if (pursuitIsMilestone(prior) && prior.belongs_to !== undefined) {
+        try {
+          const of = crud.dispatchers.assetById(prior.belongs_to);
+          milestoneOf = { name: of.settings.sensitive === true ? 'Pursuit in Yours' : of.name, goesOn: of.status === 'active' || of.status === 'lent' };
+        } catch { milestoneOf = undefined; }
+      }
       patch.status = 'retired';
       patch.attributes = { ended_as: args.ended_as };
       fields.push('ended_as');
@@ -7328,7 +7954,9 @@ const updateAssetFromChat = async (
       ...(args.ended_as !== undefined ? { name: prior.settings.sensitive === true ? 'Pursuit in Yours' : prior.name } : {}),
       fields, ...(paused.length > 0 ? { note: `A device or recipe reported `
       + `${listedNames(paused)}. The user's entry now stands, and pauses it until they allow its automatic updates in Yours. Say so.` } : {}),
-      ...(endedWith.length > 0 ? { ended_with_it: endedWith.map((part) => part.name) } : {}) } };
+      ...(endedWith.length > 0 ? { ended_with_it: endedWith.map((part) => part.name) } : {}),
+      ...(milestoneOf !== undefined ? { milestone_of: milestoneOf.name, ...(milestoneOf.goesOn && paused.length === 0
+        ? { note: `A milestone of ${milestoneOf.name}, which goes on: only the milestone ended.` } : {}) } : {}) } };
   } catch (e) {
     return assetWriteRefusal('work.update', e, ctx)
       ?? executionError(`work.update failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -7339,10 +7967,15 @@ const updateAssetFromChat = async (
 const WORK_ROW_NAME_FIELD: Readonly<Record<WorkEntityKind, string>> = {
   task: 'title', note: 'title', project: 'title', booking: 'title', commitment: 'statement', asset: 'name',
 };
+/** A time on the owner's clock, for an approval. An AI app over MCP sends no clock: then on the server's own, which it names. */
+const askTimeWords = (time: Parameters<typeof approvalEventTime>[0], zone: string | undefined): string | undefined => {
+  const clock = zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone, at = approvalEventTime(time, clock);
+  return at === undefined || zone !== undefined ? at : `${at} (${clock})`;
+};
 /** The name the owner knows a work row by, from the id a tool holds (local, or as
  *  `work.search` returned it), or `undefined` when it names none. */
 const workRowName = (crud: NonNullable<ReturnType<NonNullable<ChatToolHandlerDeps['getWorkEntityCrudDeps']>>>,
-  kind: WorkEntityKind, id: string): string | undefined => {
+  kind: WorkEntityKind, id: string, zone?: string): string | undefined => {
   try {
     const qualified = parseQualifiedWorkEntityId(id);
     const row = qualified === null ? crud.resolver.readEntity(kind, id)
@@ -7351,22 +7984,30 @@ const workRowName = (crud: NonNullable<ReturnType<NonNullable<ChatToolHandlerDep
           ? crud.resolver.readEntityBySourceIdentity(kind, qualified.source_id, qualified.record_id)
           : crud.resolver.readEntity(kind, qualified.record_id);
     const name = row === null ? undefined : (row as unknown as Record<string, unknown>)[WORK_ROW_NAME_FIELD[kind]];
-    return typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined;
+    if (typeof name !== 'string' || name.trim().length === 0) return undefined;
+    // 2026-12-23 — a booking's title is its service, so two haircuts to cancel were two lines alike: with its time.
+    const { slot_start_at: start_at, slot_end_at: end_at } = row as unknown as { slot_start_at?: number; slot_end_at?: number };
+    const at = kind === 'booking' ? askTimeWords({ start_at, end_at }, zone) : undefined;
+    return at === undefined ? name.trim() : `${name.trim()}, ${at}`;
   } catch {
     return undefined;
   }
 };
-/** The local row id a qualified work id names, or `undefined` when the id is not qualified or
- *  names no row of `kind` here (the write then refuses it as before). */
-const workRowLocalId = (crud: NonNullable<ReturnType<NonNullable<ChatToolHandlerDeps['getWorkEntityCrudDeps']>>>,
-  kind: WorkEntityKind, id: string): string | undefined => {
+/** 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — what the asset a work call changes is to the owner, when it is a
+ *  pursuit or a milestone, as the name its `kind` is given (`{ kind: { asset: 'Milestone' } }`), so its title says
+ *  "Mark a milestone reached" where it said "Change a thing you own": the call names only the record's id. Read off the
+ *  record, for the ask's labels and for the chat's own line about the call (`titleLabels`); a lookup that fails names
+ *  nothing, and the title falls back to the call's arguments. */
+export const workTitleLabels = (deps: ChatToolHandlerDeps, raw: unknown): ApprovalValueLabels | undefined => {
+  const args = asObject(raw);
+  if (args?.kind !== 'asset' || typeof args.id !== 'string') return undefined;
+  const crud = deps.getWorkEntityCrudDeps?.();
+  if (!crud) return undefined;
   try {
-    const qualified = parseQualifiedWorkEntityId(id);
-    if (qualified === null || qualified.kind !== kind) return undefined;
-    const row = qualified.identity === 'source'
-      ? crud.resolver.readEntityBySourceIdentity(kind, qualified.source_id, qualified.record_id)
-      : crud.resolver.readEntity(kind, qualified.record_id);
-    return row === null || row.source_id !== qualified.source_id ? undefined : row.id;
+    const asset = crud.dispatchers.assetToUpdate(args.id);
+    if (asset.class_id !== PURSUIT_CLASS_ID) return undefined;
+    const noun: PursuitNoun = pursuitIsMilestone(asset) ? 'Milestone' : 'Pursuit';
+    return { kind: { asset: noun } };
   } catch {
     return undefined;
   }
@@ -7376,7 +8017,7 @@ const workRowLocalId = (crud: NonNullable<ReturnType<NonNullable<ChatToolHandler
  *  (`value_labels`), never shown to the AI. ⛔ Found live (2026-10-25): an asset's reading
  *  was put to the owner as "id: we1:asset:recued.asset:local:e1a798e8…", so with two cars
  *  they could not tell which one they were approving. */
-export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Promise<ApprovalValueLabels | undefined> => {
+export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown, zone?: string): Promise<ApprovalValueLabels | undefined> => {
   const args = asObject(raw);
   if (args?.kind === 'occasion') {
     const labels: Record<string, Record<string, string>> = {};
@@ -7414,11 +8055,27 @@ export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Pr
   const label = (key: string, kind: unknown): void => {
     const value = args[key];
     if (typeof value !== 'string' || typeof kind !== 'string' || !WORK_ENTITY_KIND_SET.has(kind as WorkEntityKind)) return;
-    const name = workRowName(crud, kind as WorkEntityKind, value);
+    const name = workRowName(crud, kind as WorkEntityKind, value, zone);
     if (name !== undefined) labels[key] = { [value]: name };
   };
   label('id', args.kind);
+  // 2026-12-23 — the pursuits a task counts toward by their names, which read as their ids, and a moved booking's or a promise's
+  //   time on the owner's clock, which read as the AI wrote it ("2027-01-15T10:00:00+01:00").
+  const pursuits = (Array.isArray(args.pursuit_ids) ? args.pursuit_ids : []).flatMap((id): Array<[string, string]> => {
+    const name = typeof id === 'string' ? workRowName(crud, 'asset', id) : undefined;
+    return name === undefined ? [] : [[id as string, name]];
+  });
+  if (pursuits.length > 0) labels.pursuit_ids = Object.fromEntries(pursuits);
+  for (const key of ['starts_at', 'ends_at', 'promised_for_at']) {
+    const value = args[key]; const at = typeof value === 'string' && value.includes('T') ? Date.parse(value) : NaN;
+    const said = Number.isNaN(at) ? undefined : askTimeWords({ start_at: at, end_at: at }, zone);
+    if (said !== undefined) labels[key] = { [value as string]: said };
+  }
+  // 2026-12-16 (D-342 §81) — a pursuit or a milestone named as what it is, for its title and its card.
+  Object.assign(labels, workTitleLabels(deps, args));
   if (args.kind === 'asset') label('belongs_to', 'asset');
+  label('project_id', 'project');
+  label('off_project_id', 'project');
   // 2026-12-01 — a pursuit's How often in Yours's words ("How often: Weekly").
   if (args.kind === 'asset' && isPursuitHowOften(args.how_often)) labels.how_often = { [args.how_often]: PURSUIT_HOW_OFTEN_WORDS[args.how_often] };
   // 2026-12-05 — its Days of week, each day as Yours names it ("Sat", "Sun").
@@ -7430,6 +8087,13 @@ export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Pr
   }
   // 2026-12-11 (D-342 §52) — and a pause ended now.
   if (args.kind === 'asset' && args.end_pause === true) labels.end_pause = { true: 'End the pause: back now' };
+  // 2026-12-25 — whom a lent thing came back from, which the call does not name.
+  if (args.kind === 'asset' && args.returned === true && typeof args.id === 'string') {
+    try {
+      const borrower = crud.lentThings?.out(crud.dispatchers.assetToUpdate(args.id))?.borrower;
+      if (borrower != null) labels.returned = { true: borrower };
+    } catch { /* the title says it is back; the write refuses a row it cannot find */ }
+  }
   // 2026-11-30 — a pursuit's ending in Yours's words, with the parts that end with it: Yours asks first when it has any.
   if (args.kind === 'asset' && isPursuitEnding(args.ended_as)) {
     let parts: Asset[] = [];
@@ -7442,10 +8106,55 @@ export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Pr
   }
   return Object.keys(labels).length > 0 ? labels : undefined;
 };
+/** 2026-12-23 — what is at the same time as an event to be added or moved, as its approval's own row (`SAME_TIME_ROW`). */
+const calendarSameTimeLabels = async (
+  deps: ChatToolHandlerDeps, tool: 'calendar.create' | 'calendar.update', args: unknown, ctx: ChatDispatchContext,
+): Promise<ApprovalValueLabels | undefined> => {
+  const { owner } = await calendarSameTime(deps, tool, args, ctx, true);
+  return owner.length === 0 ? undefined : { [SAME_TIME_LABELS]: Object.fromEntries(owner.map((line, index) => [String(index), line])) };
+};
+/** A changed place, before and after. */
+const calendarPlaceLabels = (deps: ChatToolHandlerDeps, args: Record<string, unknown>): ApprovalValueLabels | undefined => {
+  if (typeof args.location !== 'string') return undefined;
+  try {
+    const before = deps.getCalendarWriteDeps?.()?.checkCalendarUpdate?.(calendarUpdateCall(deps, args))?.event.location?.trim() || 'no place';
+    return { location: { [args.location]: `${before} → ${args.location.trim() || 'no place'}` } };
+  } catch { return undefined; }
+};
+/** 2026-12-24 — what the call alone does not say of an alert: an all-day event's in its own words, and which dates "all later ones" are. */
+const calendarAlertLabels = (deps: ChatToolHandlerDeps, args: Record<string, unknown>): ApprovalValueLabels | undefined => {
+  try {
+    const { slug, source_id, patch } = calendarUpdateCall(deps, args), cal = deps.getCalendarWriteDeps?.();
+    const event = typeof patch.alert_minutes === 'number' || args.all_later_dates === true ? cal?.checkCalendarUpdate?.({ slug, source_id, patch })?.event : undefined;
+    if (event === undefined) return undefined;
+    const words = (): string => {
+      if (event.is_recurring !== true) return 'This date: it does not repeat';
+      const { count, days } = cal!.seriesAlerts!.dates({ slug, source_id });
+      return calendarLaterDatesWords(count, days);
+    };
+    return {
+      ...(typeof patch.alert_minutes === 'number' && event.is_all_day === true
+        ? { alert_minutes_before: { [String(args.alert_minutes_before)]: calendarAlertWords(patch.alert_minutes, true) } } : {}),
+      ...(args.all_later_dates === true ? { all_later_dates: { true: words() } } : {}),
+    };
+  } catch { return undefined; }
+};
+/** D-429 §3.2 — the Chat plan card reads a proposal's saved labels, even after a restart. Give it
+ *  the same line as its hold, without putting display text in the arguments the owner approves. */
+const chatEmpties = (deps: ChatToolHandlerDeps, slug: string, raw: unknown, zone?: string): ApprovalValueLabels | undefined => {
+  const args = asObject(raw);
+  if (!args) return undefined;
+  const recordNow = createRecordNowReader(() => deps.getWorkEntityCrudDeps?.()?.store,
+    (calendar, id) => calendarEventNow(deps.getCollectionRegistry(), calendar, id));
+  const [row] = emptiesRow({ slug, args, fields: [], zone: zone ?? 'UTC', recordNow });
+  return row && { empties: { fields: row.value } };
+};
+
 /** D-329 — how the owner knows the event a held `calendar.update` changes: its title and
- *  when it is, on the turn's clock (the MCP wire has none, so there its title alone).
+ *  when it is, on the turn's clock (the MCP wire has none, so there on the event's own).
  *  D-336 (spec §48) — and, on a Google event with guests, that Google emails them: the change
- *  asks it to, as the owner's own edit does. */
+ *  asks it to, as the owner's own edit does. 2026-12-23 — a changed place reads "Lab B → Lab D", as a changed due date
+ *  does, and a new time says what else is on the calendars then (`calendarSameTime`). */
 export const calendarAskLabels = async (
   deps: ChatToolHandlerDeps,
   raw: unknown,
@@ -7459,8 +8168,17 @@ export const calendarAskLabels = async (
   const slug = named?.slug
     ?? (typeof args.calendar_id === 'string' && args.calendar_id.trim() ? args.calendar_id.trim() : DEFAULT_LOCAL_CALENDAR_SLUG);
   // The same label a recipe's held change of the event has (spec §52).
-  const label = calendarEventApprovalLabel(deps.getCollectionRegistry(), slug, named?.source_id ?? id, ctx.time_zone);
-  return label === undefined ? undefined : { source_id: { [id]: label } };
+  let patch: Record<string, unknown> | undefined;
+  try { ({ patch } = calendarUpdateCall(deps, args)); } catch { /* a call that is refused is named all the same */ }
+  const label = calendarEventApprovalLabel(deps.getCollectionRegistry(), slug, named?.source_id ?? id, ctx.time_zone, patch);
+  const labels = {
+    ...(label !== undefined ? { source_id: { [id]: label } } : {}),
+    ...chatEmpties(deps, 'calendar.update', { ...args, source_id: named?.source_id ?? id, calendar_id: slug }, ctx.time_zone),
+    ...calendarPlaceLabels(deps, args),
+    ...calendarAlertLabels(deps, args),
+    ...await calendarSameTimeLabels(deps, 'calendar.update', args, ctx),
+  };
+  return Object.keys(labels).length > 0 ? labels : undefined;
 };
 
 /** D-325 (2026-10-24) — `work.type`: what a type of thing the owner keeps holds,
@@ -7590,33 +8308,14 @@ export const createChatTier2Source = (deps: ChatToolHandlerDeps): Tier2Source =>
   // false` opt-out), so a kernel recipe missed here would still drop
   // at catalog-build time.
   // ⛔ ONE ENTRY, TWO READERS. The listing and the lookup by name build each recipe's entry here, so a
-  //   tool found by name is the one the catalog lists (D-347 slice C follow-up, 2026-11-08).
+  //   tool found by name is the one the catalog lists (D-347 slice C follow-up, 2026-11-08). Which recipe
+  //   is a tool, and its name, is `recipe-tools.ts`, which a key's own recipes are looked up by too.
   const entryOf = (
-    store: RecipeStore,
-    id: string,
+    found: RecipeTool,
     connectionSlotsOf: ((recipe: RecipeDefinition) => ReadonlyArray<Tier2ConnectionSlot>) | undefined,
-  ): Tier2RecipeEntry | null => {
-    const recipe = store.get(id);
-    if (!recipe) return null;
-    if (recipe.metadata?.author === 'recued') return null;
-    const stored = store.getStored(id);
-    const publisher_id =
-      stored?.publisher_id ?? recipe.metadata?.author ?? '';
-    return {
-      recipe_id: id,
-      publisher_id,
-      recipe,
-      // 2026-07-02 default flip — `source: 'inline'` = user-authored
-      // (Kitchen / compose / authored provisioning): an absent
-      // `chat_exposed` defaults EXPOSED for these. Bundled dir recipes
-      // (no stored row) and pack-installed rows (`'pair-sync'` /
-      // `'bundled'`) are distributed content: absent defaults HIDDEN —
-      // the author opts in with explicit `chat_exposed: true`.
-      user_authored: stored?.source === 'inline',
-      ...((slots) => (slots.length > 0 ? { connection_slots: slots } : {}))(
-        connectionSlotsOf?.(recipe) ?? [],
-      ),
-    };
+  ): Tier2RecipeEntry => {
+    const slots = connectionSlotsOf?.(found.recipe) ?? [];
+    return { ...found, ...(slots.length > 0 ? { connection_slots: slots } : {}) };
   };
   return {
     listRecipes(): ReadonlyArray<Tier2RecipeEntry> {
@@ -7625,22 +8324,14 @@ export const createChatTier2Source = (deps: ChatToolHandlerDeps): Tier2Source =>
       // D-320 §3.5 — read once per listing; see `ChatToolHandlerDeps.connectionChoices`.
       const connectionSlotsOf = deps.connectionChoices?.();
       for (const id of store.ids()) {
-        const entry = entryOf(store, id, connectionSlotsOf);
-        if (entry) entries.push(entry);
+        const found = recipeTool(store, id);
+        if (found) entries.push(entryOf(found, connectionSlotsOf));
       }
       return entries;
     },
-    // A tool name is `<publisher>/<recipe_id>`, and a recipe id may hold a slash itself, so each slash is
-    // tried as the boundary: the entry is the one whose own publisher and id spell the name.
     recipeNamed(name: string): Tier2RecipeEntry | null {
-      const store = deps.getRecipeStore();
-      for (let at = name.indexOf('/'); at > 0; at = name.indexOf('/', at + 1)) {
-        const id = name.slice(at + 1);
-        if (!store.get(id)) continue;
-        const entry = entryOf(store, id, deps.connectionChoices?.());
-        if (entry !== null && formatTier2ToolName(entry.publisher_id, entry.recipe_id) === name) return entry;
-      }
-      return null;
+      const found = recipeToolNamed(deps.getRecipeStore(), name);
+      return found === null ? null : entryOf(found, deps.connectionChoices?.());
     },
   };
 };
@@ -7702,9 +8393,25 @@ const EMPTY_RESULT_CONTAINERS = [
   'matches', 'candidates', 'entries', 'memories', 'enrichments', 'rows', 'items', 'files',
 ] as const;
 
+/** 2026-12-26 — the rest of that sentence for the owner's emails, where the words searched for are in none. Asked "When is
+ *  my dentist appointment?", Chat found no dentist, searched for "appointment", and gave the hairdresser's email as the
+ *  answer; asked "Is my gym membership cancelled?" it said yes, from the film club's email. Of 57 answers to such
+ *  questions fourteen were wrong or half wrong, nine of them a plain "Yes"; with these words seven of 90, three a "Yes".
+ *  ⚠ THE FIRST SENTENCE IS NOT DECORATION. Without it the AI took the rest as "do not look further": where the right email
+ *  says the thing in other words it found 9 of 25, with both sentences 64 of 94 (`chat-prompt-optimization-log.md`). */
+const FOUND_IN_OTHER_WORDS = 'The email may use other words: search for those as well. But one found that way is not the answer '
+  + 'just because it is the only one. If it does not say that it is what was asked about, begin your reply with what you did '
+  + "not find, then name that email, its sender's address and what it leaves open.";
+/** ⛔ Only a search by words can be made again in others: one by sender or by date found what there is. */
+const searchedMailByWords = (tool: string, args: unknown): boolean => {
+  const query = tool === 'mail.search' ? asObject(args)?.query : undefined;
+  return typeof query === 'string' && query.trim() !== '';
+};
+
 export const withExplicitEmpty = (
   tool: string,
   result: unknown,
+  args?: unknown,
 ): unknown => {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
   const row = result as Record<string, unknown>;
@@ -7750,7 +8457,8 @@ export const withExplicitEmpty = (
   return {
     ...row,
     hint: `${tool} found nothing — there are no matching records. `
-      + 'Do not supply a value it would have returned; say so, or ask.',
+      + 'Do not supply a value it would have returned; say so, or ask.'
+      + (searchedMailByWords(tool, args) ? ` ${FOUND_IN_OTHER_WORDS}` : ''),
   };
 };
 
@@ -7964,7 +8672,8 @@ const recipeScheduleRefusal = (
   if (gate === undefined || source === undefined) {
     return 'recipe.schedule is not available here (nothing was scheduled)';
   }
-  if (source.channel === 'schedule' || !gate.isOwnerGoverned(source)) {
+  // D-419 slice 3 — nor a goal's own turn, which runs under the owner's contract: that is its ceiling, not its hand.
+  if (source.channel === 'schedule' || goalWakeOf(source) !== undefined || !gate.isOwnerGoverned(source)) {
     return "recipe.schedule is only for the owner's own chat (nothing was scheduled)";
   }
   if (!gate.isOpGranted(source, SCHEDULE_RECIPE_OP_ID)) {
@@ -8140,7 +8849,7 @@ const createPromptScheduleHandler = (deps: ChatToolHandlerDeps,
   const service = deps.getPromptSchedules?.();
   if (!service) return executionError('Scheduled prompts are unavailable.');
   try {
-    if (action === 'list') return { ok: true, result: await service.list(args.all === true ? undefined : ctx.session_id) };
+    if (action === 'list') return { ok: true, result: (await service.list(args.all === true ? undefined : ctx.session_id)).map(promptScheduleForChat) };
     let result;
     if (action === 'run_prompt') {
       // D-338 §13 — a chat's call arrives with its turn's zone (`withTurnZone`, before the
@@ -8155,10 +8864,12 @@ const createPromptScheduleHandler = (deps: ChatToolHandlerDeps,
       result = await service.create(args, createHash('sha256').update(`tool:${ctx.turn_id}:${JSON.stringify(args)}`).digest('hex'), check);
     } else if (action === 'update') result = await service.update(args, check);
     else result = await service.control(action, args, check);
-    return check ? WOULD_RUN : { ok: true, result: result ? { ...result,
+    return check ? WOULD_RUN : { ok: true, result: result ? { ...promptScheduleForChat(result),
       conversation_href: `#chat/session/${encodeURIComponent(result.session_id)}` } : { removed: true, schedule_id: args.schedule_id } };
   } catch (error) { return refusalOf(error); }
 };
+
+const scheduleNames = (deps: ChatToolHandlerDeps) => (args: unknown, ctx: ChatDispatchContext) => scheduleAskLabels(deps, args, ctx.time_zone);
 
 export const buildChatTier1Handlers = (
   deps: ChatToolHandlerDeps,
@@ -8183,8 +8894,21 @@ export const buildChatTier1Handlers = (
     if (!access) return executionError('Situation query unavailable');
     // D-343 (2026-11-14) — `close: true`: the user wants to close this day. Taken off before the
     // query, which knows no such key.
-    const closing = raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'close');
-    const { close, ...query } = closing ? raw as Record<string, unknown> : { close: undefined };
+    // 2026-12-19 (the Pursuits demo, deepseek-flash: `{"time": "2027-03-06", "close": false}` and, with `close: true`, a
+    //   range from and to one day were each refused, a round lost, and the refusal left the morning's finished
+    //   suggestions out of "Your day") — `close: false` closes nothing, and a range of one day is that day.
+    const given = raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'close')
+      ? raw as Record<string, unknown> : null;
+    const { close, ...rest } = given ?? { close: undefined };
+    const closing = given !== null && close !== false;
+    const oneDay = (time: unknown): unknown => {
+      if (time === null || typeof time !== 'object' || Array.isArray(time)) return time;
+      const { first_day, last_day, ...other } = time as Record<string, unknown>;
+      return typeof first_day === 'string' && first_day === last_day && Object.keys(other).length === 0 ? first_day : time;
+    };
+    // 2026-12-25 — and "today" is its date, which the day's records are kept by.
+    const dated = (time: unknown): unknown => typeof time === 'string' ? access.dayOf(time, ctx.time_zone) : time;
+    const query = closing ? { ...rest, time: dated(oneDay(rest.time)) } : rest;
     if (closing && (close !== true || typeof query.time !== 'string')) {
       return invalidArgs('situation.query: `close: true` goes with one day as `time`, "YYYY-MM-DD"');
     }
@@ -8192,12 +8916,16 @@ export const buildChatTier1Handlers = (
       const { situationModelProjection } = await import('./situations/model-projection.js');
       const { situationSourceCitations } = await import('./chat-situation-source-citations.js');
       // D-338 — a day the model names is read on the turn's clock, which `current_date` is in.
-      const native = await access.read(closing ? query : raw, ctx.execution_source, undefined, ctx.time_zone);
+      const whole = await access.read(given !== null ? query : raw, ctx.execution_source, undefined, ctx.time_zone);
+      // 2026-12-25 — a close asks about the items of a day the owner has lived: what the read covered is not its question,
+      //   and it has the pursuits it asks about, and how one whose date has come went, by its own list.
+      const { day: _day, looked_at: _lookedAt, calendars: _calendars, note: _note, target_days: _targetDays, ...items } = whole;
+      const native = closing ? items : whole;
       // D-338 — each item says when it happens on that clock (`when_text`), as `calendar.search`
       // does (given only epoch ms, a model put meetings an hour early), and which ones the owner's
       // notifications call only "a reminder in Yours".
       const read = { ok: true as const, ...situationSourceCitations(native, situationModelProjection(native, situationPersonName(deps.getContactStore?.()),
-        { zone: ctx.time_zone, isPrivate: access.isPrivate })) };
+        { zone: ctx.time_zone, isPrivate: access.isPrivate }), ctx.channel) };
       if (!closing || ctx.execution_source === undefined) return read;
       const { closingToolSteps } = await import('./chat-closing-day.js');
       const pursuits = (access.eveningPursuits?.(ctx.execution_source) ?? [])
@@ -8222,8 +8950,11 @@ export const buildChatTier1Handlers = (
   'work.create': createWorkCreateHandler(deps),
   'calendar.create': createCalendarCreateHandler(deps),
   'calendar.update': createCalendarUpdateHandler(deps),
-  'work.update': createWorkUpdateHandler(deps),
+  'work.update': createItemUpdateHandler(deps),
   'episode.record': createEpisodeRecordHandler(deps),
+  'goal.read': createGoalReadHandler(deps),
+  'goal.start': createGoalStartHandler(deps),
+  'goal.tell': createGoalTellHandler(deps),
   'file.search': createFileSearchHandler(deps),
   'recipe.run': createRecipeRunHandler(deps),
   'recipe.stop': createRecipeStopHandler(deps),
@@ -8255,14 +8986,17 @@ const wrapSphereFence = (handlers: Record<string, Tier1Handler>, deps: ChatToolH
       catch (error) { return { ok: true, result: { refused: true, hint: error instanceof Error ? error.message : 'These records are not available for this contract.' } }; }
     }
     // D-410 slice 4a — an AI automation's turn reads its case's own email, by its exact mailbox and id: its dispatch
-    // admits only an email attached to the turn (`aiAutomationTurnAdmitsCall`), and its case must hold it. Every other
-    // read of its source is refused below, since it reads nothing else of the owner's (§6, §15.1).
+    // admits only an email attached to the turn (`aiAutomationTurnAdmitsCall`), and its case must hold it. So it reads
+    // an earlier one of that email's conversation, which its sender already has. Every other read of its source is
+    // refused below, since it reads nothing else of the owner's (§6, §15.1).
     const automation = tool === 'mail.read' ? aiAutomationOf(ctx.execution_source) : undefined;
     const case_id = automation?.case_id;
-    const caseOwnEmail = automation !== undefined && case_id !== undefined && raw !== null && typeof raw === 'object'
+    const holds = (ref: { readonly slug: string; readonly record_id: string }): boolean => automation !== undefined && case_id !== undefined
+      && deps.aiAutomationCaseHolds?.({ automation_id: automation.automation_id, case_id }, ref) === true;
+    const caseOwnEmail = automation !== undefined && raw !== null && typeof raw === 'object'
       && typeof (raw as { slug?: unknown }).slug === 'string' && typeof (raw as { record_id?: unknown }).record_id === 'string'
-      && deps.aiAutomationCaseHolds?.({ automation_id: automation.automation_id, case_id },
-        raw as { slug: string; record_id: string }) === true;
+      && (holds(raw as { slug: string; record_id: string })
+        || deps.aiAutomationReadsEarlier?.((ctx.ai_automation_mail ?? []).filter(holds), raw as { slug: string; record_id: string }) === true);
     if (!caseOwnEmail && ['contact.search', 'contact.read', 'mail.search', 'mail.read', 'document.read', 'document.search', 'calendar.search', 'memory.search', 'enrichment.search', 'deal.search', 'account.search', 'file.search'].includes(tool)) {
       if (access) {
         try { if (createReadScope(access, ctx.execution_source).limited) return { ok: true, result: { refused: true, hint: SPHERE_READ_REFUSAL } }; }
@@ -8289,7 +9023,7 @@ export const wrapEmptyResults = (
       const out = await handler(raw, ctx);
       // Content search owns its coverage and refusal wording. A generic empty
       // sentence would turn unreadable/unindexed documents into a false negative.
-      return out.ok && tool !== 'document.search' ? { ...out, result: withExplicitEmpty(tool, out.result) } : out;
+      return out.ok && tool !== 'document.search' ? { ...out, result: withExplicitEmpty(tool, out.result, raw) } : out;
     }) satisfies Tier1Handler,
   ]));
 
@@ -8309,11 +9043,8 @@ export const wrapEmptyResults = (
  *  arrives as `user_self`, so the owner's author-default admits; a door arrives
  *  with a contract id and needs its grant.
  *
- *  ⚠ No `recipeOpCoverage` is passed. The door suppresses a raw WRITE op a
- *  recipe already provides, because at the door a recipe is the guardrailed
- *  form of the same action. That reasoning is the door's; whether chat wants the
- *  same suppression is a UX question nobody has answered, and quietly inheriting
- *  it would answer it by accident. Absent ⇒ no suppression. */
+ *  A raw WRITE a pack's recipe makes is left out here as at the door
+ *  (`buildRecipeOpCoverage`); one the owner's own recipe makes is not. */
 /** D-247 D9 — is this Tier-2 catalog entry REACHABLE for `source`?
  *
  *  ⛔⛔ KEPT BESIDE THE REGISTRY, NOT THREADED THROUGH IT, and that is doctrine
@@ -8363,6 +9094,9 @@ export const createChatTier2GrantFilter = (
     // Not a `<publisher>/<recipe_id>` name ⇒ not a Tier-2 recipe ⇒ not ours to
     // gate. An ingredient slug never contains `/`, which is what makes this safe.
     if (slash <= 0 || slash === toolName.length - 1) return true;
+    // D-419 slice 3 — a goal's own turn: the recipes it was proven to only read with, which its owner's AI may run too.
+    const goal = goalWakeOf(source);
+    if (goal !== undefined) return deps.goalReads?.(goal, toolName) === true;
     return gate.isOwnerRecipeGranted(
       source,
       recipeGrantEntry(toolName.slice(0, slash), toolName.slice(slash + 1)),
@@ -8415,14 +9149,26 @@ export const createChatOwnerCatalogGuard = (
   );
 };
 
+/** D-428 § 5.3 (7) — each pack's connections, read from the stores that its call reads (`dispatchRawOp`), so the list and the
+ *  call cannot disagree. Undefined on a host that runs no such call. */
+const chatPackConnections = (deps: ChatToolHandlerDeps): PackConnectionChoices | undefined => {
+  const from = deps.getRawOpDispatchDeps?.();
+  return from === undefined ? undefined : packConnectionChoices(from);
+};
+
 export const createChatRawOpSource = (
   deps: ChatToolHandlerDeps,
 ): ((source?: ExecutionSource) => RawOpToolEntry[]) => (source) => {
+  // D-419 slice 3 — a goal's own turn sees the actions of the packs its owner let it use, and no others: none that picks
+  // its vendor in the run either, since the owner ticked no such thing. A write an installed recipe makes stays hidden
+  // here as it is for a chat: the recipe carries its checks, and a goal runs only those that read, so it gives that to its
+  // owner.
+  const goal = goalWakeOf(source);
   // ⛔ COMPUTED BEFORE THE PACK-SCAN EARLY EXIT. Canonical tools do not come from
   // an installed pack, so a server with no packs scanned must still offer them —
   // the first cut sat below `if (!scan) return []` and contributed nothing on
   // exactly the setup that has connections but no Tier-P packs.
-  const canonical = rawOpToolEntriesFrom(
+  const canonical = goal !== undefined ? [] : rawOpToolEntriesFrom(
     (deps.getCanonicalOpTools?.() ?? []) as unknown as readonly RawOpToolDescriptor[],
   );
   const scan = deps.scanInstalledPacks;
@@ -8449,8 +9195,12 @@ export const createChatRawOpSource = (
   const coverage = recipeStore
     ? buildRecipeOpCoverage(recipeStore, buildPackOpResolution(scan, getManifest))
     : undefined;
-  const universe = buildRawOpToolDescriptors(scan, getManifest, coverage);
   const gate = deps.getOpAdmissionGate?.();
+  // D-428 § 5.3 (7) — the owner's own chats are shown the names of the connections (D-320, ruling 12), and only where a pack
+  // has several; never a goal's own turn, nor an AI automation's.
+  const shown = source !== undefined && isShownConnections(gate, source);
+  const universe = buildRawOpToolDescriptors(scan, getManifest, coverage, undefined, shown ? chatPackConnections(deps) : undefined)
+    .filter((descriptor) => goal === undefined || goalUsesOperation(goal, descriptor.opId));
   // ⚠ No gate wired ⇒ unfiltered, which is today's behaviour and keeps every
   // dbless / partial harness working. Deliberate, and pinned by test so it stays
   // a decision someone reads rather than a hole.
@@ -8468,9 +9218,25 @@ export const createChatRawOpSource = (
   // one. Fail closed instead: no source, no derived catalog.
   if (!source) return [];
   return [
-    ...rawOpToolEntriesFrom(visibleRawOps(universe, (opId) => gate.isOpGranted(source, opId)), { includeMcpBinding: true }),
+    ...rawOpToolEntriesFrom(visibleRawOps(universe, (grantId) => gate.isOpGranted(source, grantId)), { includeMcpBinding: true }),
     ...canonical,
   ];
+};
+
+/** D-428 §5.3 — what a pack's action is, by the name a finished job called it, for the learner (D-219). The chat's
+ *  registry knows none of them, so one such call left the whole job unjudged and "Worth remembering?" never came. It
+ *  ran, so what Chat lists now (a grant, a recipe that carries the write) is not asked; one whose pack or connection is
+ *  gone is `null`, and a case that needs it goes stale. */
+export const createChatPackActionLookup = (
+  deps: Pick<ChatToolHandlerDeps, 'scanInstalledPacks' | 'getExecutorConfig' | 'getCanonicalOpTools'>,
+): ((tool_name: string) => ToolEntry & { title: string } | null) => (tool_name) => {
+  if (tool_name.startsWith(CANONICAL_OP_TOOL_PREFIX)) {
+    const offered = (deps.getCanonicalOpTools?.() ?? []).find((one) => one.wireName === tool_name);
+    return offered === undefined ? null
+      : { ...rawOpToolEntriesFrom([offered as unknown as RawOpToolDescriptor])[0]!, title: offered.title };
+  }
+  return deps.scanInstalledPacks === undefined ? null
+    : installedPackAction(deps.scanInstalledPacks, (slug) => deps.getExecutorConfig().manifests.get(slug), tool_name);
 };
 
 /** D-346 follow-up (2026-11-08) — the pack actions installed but switched off for the OWNER
@@ -8485,13 +9251,15 @@ export const createChatRawOpTurnedOffSource = (
   const scan = deps.scanInstalledPacks;
   const gate = deps.getOpAdmissionGate?.();
   if (!scan || !gate || !source || !gate.isOwnerGoverned(source)) return [];
+  // D-419 slice 3 — nobody reads it in a goal's own turn, which could do nothing about it.
+  if (goalWakeOf(source) !== undefined) return [];
   const getManifest = (slug: string) => deps.getExecutorConfig().manifests.get(slug);
   const recipeStore = deps.getRecipeStore?.();
   const coverage = recipeStore
     ? buildRecipeOpCoverage(recipeStore, buildPackOpResolution(scan, getManifest))
     : undefined;
-  const universe = buildRawOpToolDescriptors(scan, getManifest, coverage);
-  return rawOpToolEntriesFrom(universe.filter((descriptor) => !gate.isOpGranted(source, descriptor.opId)), { includeMcpBinding: true });
+  const universe = buildRawOpToolDescriptors(scan, getManifest, coverage, undefined, chatPackConnections(deps));
+  return rawOpToolEntriesFrom(universe.filter((descriptor) => !gate.isOpGranted(source, descriptor.grantId)), { includeMcpBinding: true });
 };
 
 /** D-225 § 9.5.1 step 2b — invoke a raw catalog op from chat.
@@ -8675,6 +9443,8 @@ export const createChatRawOpDispatch = (
       ...chainRequestOfTurn(ctx, toolName),
       // D-410 part 5c, step 3b — a case's booking call's mark, from the case's own tool alone.
       ...(options?.stepOptions !== undefined ? { stepOptions: options.stepOptions } : {}),
+      // D-419 slice 3 — a goal's call is kept on its goal before its owner is asked.
+      ...(options?.askFirst !== undefined ? { askFirst: options.askFirst } : {}),
     });
     // D-329 — kept for its round's approval, it is told where that went once it is out.
     if (outcome.kind === 'held' && outcome.gathered === true) {
@@ -8683,6 +9453,7 @@ export const createChatRawOpDispatch = (
     }
     return projectRawOpOutcome(outcome, ctx.execution_source);
   } catch (e) {
+    if (e instanceof AppChangeError) return { ok: false, reason: 'execution_error', detail: e.message, app_error: e.outcome.app_error };
     return refusedAtRecord(e, opId) ?? executionError(errMessage(e));
   }
 };
@@ -8721,11 +9492,16 @@ export const projectRawOpOutcome = (
             status: 'awaiting_colleague',
             op: outcome.op_id,
             message: heldForColleagueChatMessage(outcome.colleague.name),
-            waits_until: new Date(outcome.colleague.until).toISOString(),
+            ...(outcome.colleague.until !== undefined ? { waits_until: new Date(outcome.colleague.until).toISOString() } : {}),
             ...(outcome.colleague.undelivered !== undefined ? { email: HELD_FOR_COLLEAGUE_NOT_EMAILED } : {}),
             ...(conversationCarriesOn(conversation) ? { after_approval: HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE } : {}),
           },
         };
+      }
+      // D-419 slice 3 — a goal's turn goes on without the answer, and has nobody to tell of it.
+      if (isGoalTurnSource(conversation)) {
+        return { ok: true, run_held: { kind: 'approval' }, run_id: outcome.run_id,
+          result: { status: 'awaiting_approval', awaiting_approval: true, op: outcome.op_id, message: GOAL_ASKED_DETAIL } };
       }
       // D-329 — where else the owner answers it, as a held run says: the conversation's own
       // channel first, when the request goes there.
@@ -8753,7 +9529,7 @@ export const projectRawOpOutcome = (
     case 'refused':
       return {
         ok: false,
-        reason: outcome.code !== undefined ? 'invalid_args' : 'execution_error',
+        reason: outcome.blocked === true ? 'classification_blocked' : outcome.code !== undefined ? 'invalid_args' : 'execution_error',
         detail: outcome.message,
       };
     // D-337 slice K — not asked: nothing was held, so nothing waits on it.
@@ -8770,7 +9546,11 @@ export type ChatRawOpDispatch = (
   ctx: ChatDispatchContext,
   /** D-410 part 5c, step 3b — set by a case's booking tool alone: the options its call runs with
    *  (`aiAutomationCaseBookingOptions`). The model's own calls never carry any. */
-  options?: { readonly stepOptions?: import('@recued/contracts').StepOptions },
+  options?: {
+    readonly stepOptions?: import('@recued/contracts').StepOptions;
+    /** D-419 slice 3 — set by the host for a goal's own turn: told before the call is held for its owner. */
+    readonly askFirst?: import('./raw-op-dispatch.js').RawOpAskFirst;
+  },
 ) => Promise<ChatDispatchResult>;
 
 /** The held-run message. Expected-outcome framing + do-NOT-resend + tell-the-
@@ -8791,6 +9571,10 @@ export const HELD_FOR_COLLEAGUE_NOT_EMAILED = 'The email to the colleague could 
 
 export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
   tier1Handlers: buildChatTier1Handlers(deps),
+  // 2026-12-16 (D-342 §81) — what a work call's record is, for the chat's own line about it ("Waiting for your approval:
+  //   Mark a milestone reached."), as its card names it. Display only: the call is what runs.
+  titleLabels: (tool: string, args: unknown): ApprovalValueLabels | undefined =>
+    tool === 'work.update' || tool === 'work.create' ? workTitleLabels(deps, args) : undefined,
   // D-329 — a write's own refusal, asked before the owner is (`checkBeforeAsking`).
   tier1Checks: {
     'work.create': (args: unknown, ctx: ChatDispatchContext) => checkWorkCreate(deps, args, ctx),
@@ -8802,6 +9586,9 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
     'contact.write': (args: unknown, ctx: ChatDispatchContext) => checkContactWrite(deps, args, ctx),
     // 2026-11-30 — and a record that says nothing of a pursuit its evening asked about.
     'episode.record': (args: unknown, ctx: ChatDispatchContext) => checkEpisodeRecord(deps, args, ctx),
+    // D-419 slice 2 — a goal with no number to go by, a day that has passed or an automation that is not there.
+    'goal.start': (args: unknown, ctx: ChatDispatchContext) => checkGoalStart(deps, args, ctx),
+    'goal.tell': (args: unknown, ctx: ChatDispatchContext) => checkGoalTell(deps, args, ctx),
     'recipe.stop': checkedBy(createRecipeStopHandler, deps),
     'recipe.schedule': checkedBy(createRecipeScheduleHandler, deps),
     'schedule.run_prompt': checkedBy((d, check) => createPromptScheduleHandler(d, 'run_prompt', check), deps),
@@ -8812,9 +9599,15 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
   },
   tier1AskLabels: {
     'memory.write': (args: unknown, ctx: ChatDispatchContext) => memoryAskLabels(deps, args, ctx),
+    'memory.forget': (args: unknown) => savedFactLabels(deps, args),
     'contact.write': (args: unknown, ctx: ChatDispatchContext) => contactAskLabels(deps, args, ctx),
-    'work.create': (args: unknown) => workAskLabels(deps, args),
-    'work.update': (args: unknown) => workAskLabels(deps, args),
+    'work.create': (args: unknown, ctx: ChatDispatchContext) => workAskLabels(deps, args, ctx.time_zone),
+    // 2026-12-24 (D-343 §10.63) — and what a close closes, or opens again, as the chat may be told it later.
+    'work.update': async (args: unknown, ctx: ChatDispatchContext) => {
+      const labels = { ...await workAskLabels(deps, args, ctx.time_zone), ...itemChangeLabels(deps, args, ctx),
+        ...chatEmpties(deps, 'work.update', args, ctx.time_zone) };
+      return Object.keys(labels).length > 0 ? labels : undefined;
+    },
     // D-343 — the tasks a day's record ticks off, by their own names, for its ask.
     'episode.record': async (args: unknown, ctx: ChatDispatchContext) => {
       const store = deps.getWorkEntityCrudDeps?.()?.store;
@@ -8835,30 +9628,52 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
         const item = (record as { item?: { collection?: unknown; id?: unknown } } | null)?.item;
         return typeof item?.collection === 'string' && typeof item.id === 'string' ? [`${item.collection}\u0000${item.id}`] : [];
       }));
+      let ask: Awaited<ReturnType<typeof episodeRecordAsk>>;
+      try { ask = await episodeRecordAsk(deps, args, ctx); } catch { ask = undefined; }
+      // 2026-12-25 (D-343 §10.66) — nor is one this call takes off the day ("Removes").
+      const removes = Object.fromEntries((ask?.takes_off ?? []).map((record) => [record.id, record.name]));
       let earlier: Record<string, string> = {};
       try {
         const kept = typeof call.day === 'string'
           ? deps.getClosingRecords?.()?.recorded(call.day, typeof call.time_zone === 'string' ? call.time_zone : undefined) ?? [] : [];
-        earlier = Object.fromEntries(kept.filter((record) => record.ref === undefined || !cited.has(`${record.ref.collection}\u0000${record.ref.id}`))
+        earlier = Object.fromEntries(kept.filter((record) => !Object.hasOwn(removes, record.id)
+          && (record.ref === undefined || !cited.has(`${record.ref.collection}\u0000${record.ref.id}`)))
           .map((record, n) => [String(n), `${record.title}${record.outcome === 'skipped' ? ' (skipped)' : ''}`]));
       } catch { earlier = {}; }
       // 2026-11-30 — the pursuits the day counts toward, linked by name too ("Counts toward"), and those its evening asked
       // about that it has no record of (its `left_out`, "Left out"): the owner sees both before saying yes.
-      let toward: Record<string, string> = {}; let leftOut: Record<string, string> = {};
-      try {
-        const ask = await episodeRecordAsk(deps, args, ctx);
-        toward = Object.fromEntries((ask?.counts_toward ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
-        leftOut = Object.fromEntries((ask?.left_out ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
-      } catch { toward = {}; leftOut = {}; }
+      // 2026-12-24 (D-343 §10.61) — and the bills, bookings and other commitments its yes closes, with its tasks ("Ticks off").
+      //   §10.63 — and what it opens again, a done the day kept that they take back ("Opens again").
+      const toward = Object.fromEntries((ask?.counts_toward ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+      const leftOut = Object.fromEntries((ask?.left_out ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+      const closes = Object.fromEntries((ask?.closes ?? []).map((item) => [item.id, item.name]));
+      const reopens = Object.fromEntries((ask?.reopens ?? []).map((item) => [item.id, item.name]));
       const labels = { ...(Object.keys(named).length > 0 ? { item: named } : {}), ...(Object.keys(earlier).length > 0 ? { recorded_before: earlier } : {}),
-        ...(Object.keys(toward).length > 0 ? { counts_toward: toward } : {}), ...(Object.keys(leftOut).length > 0 ? { left_out: leftOut } : {}) };
+        ...(Object.keys(toward).length > 0 ? { counts_toward: toward } : {}), ...(Object.keys(leftOut).length > 0 ? { left_out: leftOut } : {}),
+        ...(Object.keys(closes).length > 0 ? { closes } : {}), ...(Object.keys(reopens).length > 0 ? { reopens } : {}),
+        ...(Object.keys(removes).length > 0 ? { takes_off: removes } : {}) };
       return Object.keys(labels).length > 0 ? labels : undefined;
     },
+    'calendar.create': (args: unknown, ctx: ChatDispatchContext) => calendarSameTimeLabels(deps, 'calendar.create', args, ctx),
     'calendar.update': (args: unknown, ctx: ChatDispatchContext) => calendarAskLabels(deps, args, ctx),
+    // D-419 slice 2 — its number as Recued read it, its automations by name, and which of their steps still ask.
+    'goal.start': (args: unknown, ctx: ChatDispatchContext) => goalAskLabels(deps, args, ctx),
+    'goal.tell': (args: unknown, ctx: ChatDispatchContext) => goalTellLabels(deps, args, ctx),
+    // 2026-12-23 — a schedule by the name of what it runs, and when that is, in words.
+    'recipe.stop': scheduleNames(deps),
+    'recipe.schedule': scheduleNames(deps),
+    'schedule.run_prompt': scheduleNames(deps),
+    'schedule.update': scheduleNames(deps),
+    'schedule.pause': scheduleNames(deps),
+    'schedule.resume': scheduleNames(deps),
+    'schedule.remove': scheduleNames(deps),
   },
   // D-336 slice G — what a held write meets, told when it is held.
   tier1AskNotices: {
     'memory.write': (args: unknown, ctx: ChatDispatchContext) => memoryAskNotices(deps, args, ctx),
+    // 2026-12-23 — and what is on the calendar already at the time an event would take.
+    'calendar.create': (args: unknown, ctx: ChatDispatchContext) => calendarSameTimeNotices(deps, 'calendar.create', args, ctx),
+    'calendar.update': (args: unknown, ctx: ChatDispatchContext) => calendarSameTimeNotices(deps, 'calendar.update', args, ctx),
   },
   tier2Source: createChatTier2Source(deps),
   manifestLookup: createChatManifestLookup(deps),
@@ -8871,6 +9686,8 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
   rawOpSource: createChatRawOpSource(deps),
   // D-346 follow-up — what the owner switched off, for `tools.search` to name.
   rawOpTurnedOffSource: createChatRawOpTurnedOffSource(deps),
+  // D-428 §5.3 — what a pack's action is, for the learner's reading of a finished job.
+  packActionOf: createChatPackActionLookup(deps),
   // D-247 D9 — shared by all three Tier-2 exposure surfaces.
   tier2GrantFilter: createChatTier2GrantFilter(deps),
   ownerCatalogGuard: createChatOwnerCatalogGuard(deps),

@@ -26,14 +26,23 @@ export type {
  *  Iterates `LLM_PROVIDER_REGISTRY` — adding a provider is one entry
  *  append, no edit here. */
 export const createDefaultRegistry = (
-  opts: { webChatBridge?: unknown } = {},
+  opts: { webChatBridge?: unknown; connected?: LLMAdapter['complete'] } = {},
 ): AdapterRegistry => {
   const map: Partial<Record<AdapterKey, LLMAdapter>> = {};
   for (const entry of LLM_PROVIDER_REGISTRY) {
     if (!entry.buildChatAdapter) continue;
     const adapter = entry.buildChatAdapter({ webChatBridge: opts.webChatBridge });
     if (adapter) {
-      map[entry.provider] = adapter;
+      map[entry.provider] = {
+        ...adapter,
+        complete(slot, messages, options) {
+          if (!slot.ai_connection_id) return adapter.complete(slot, messages, options);
+          if (!opts.connected || slot.provider !== adapter.provider || slot.api_key) {
+            throw new LLMError('AI_LLM_UNAVAILABLE', 'This model needs its saved AI account.');
+          }
+          return opts.connected(slot, messages, options);
+        },
+      };
     }
   }
 

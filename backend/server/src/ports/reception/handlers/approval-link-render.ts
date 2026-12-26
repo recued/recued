@@ -301,6 +301,7 @@ ${renderFooter()}
 export const renderApprovalLinkHtml = (input: ApprovalLinkRenderInput): string => {
   const showTermsBesideResponse = (input.completion === true || input.quote === true || !!input.completion_downloads)
     && input.context_summary.length > 0;
+  const heading = `${input.quote ? 'Quote from' : 'Response requested —'} ${input.display_name}`;
   const termsLabel = input.completion ? 'Agreement and delivered work' : input.quote ? 'Quote terms' : 'Purchase terms';
   const body = renderActionBody(input.action_kind, input.options, input.completion, input.quote, input.submitted);
   const identityFields = renderVisitorIdentityFields(input.visitor_field_constraints, input.submitted ?? {});
@@ -319,13 +320,13 @@ ${showTermsBesideResponse ? `<div class="rcp-signoff-contact">${identityFields}<
 ${body}
 ${input.completion ? '' : `<button type="submit" class="rcp-button rcp-button-primary">${htmlEscape(input.submit_button_label)}</button>`}
 </form>`;
-  return `${renderHead(`${input.error_message ? 'Check your response' : 'Response requested'} — ${input.display_name}`)}
+  return `${renderHead(input.error_message ? `Check your response — ${input.display_name}` : heading)}
 <body>
 <div class="rcp-shell${showTermsBesideResponse ? ' rcp-signoff-shell' : ''}">
 <div class="rcp-card">
 <div class="rcp-header">
 <div>
-<h1 class="rcp-name">Response requested — ${htmlEscape(input.display_name)}</h1>
+<h1 class="rcp-name">${htmlEscape(heading)}</h1>
 <p class="rcp-tagline">${htmlEscape(input.prompt)}</p>
 ${error}
 ${showTermsBesideResponse ? '' : `${context}\n${expiry}`}

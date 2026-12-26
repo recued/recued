@@ -33,6 +33,9 @@ export function cmdHelp(version: string): void {
                                         it, or reads it from the file or stdin.
     mcp-key clear (--app <name> | --all)
                                         Remove a saved key
+    mcp-scan                            List the MCP servers your AI apps use, and
+                                        how each could come into Recued. Reads the
+                                        apps' settings and changes nothing.
 
   Pairing:
     pair                                Show a pairing code + the app.recued.com/pair link

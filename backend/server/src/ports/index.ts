@@ -40,7 +40,6 @@ export {
 
 export {
   createMcpPortHandler,
-  MCP_RATE_LIMIT_PER_MIN,
   MCP_RATE_LIMIT_WINDOW_MS,
 } from './mcp/handler.js';
 export type {

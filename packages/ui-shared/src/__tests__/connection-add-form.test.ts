@@ -42,6 +42,15 @@ describe('adding an API connection', () => {
     expect(at(html, 'data-conn-field="auth.scopes"')).toBeLessThan(at(html, 'data-conn-field="auth.refresh_token"'));
   });
 
+  it('says a service that takes no sign-in needs none, and asks for none', () => {
+    const html = renderConnectionsPage(add('none'));
+    expect(at(html, 'How it signs in')).toBeLessThan(at(html, 'This service needs no sign-in.'));
+    expect(html).not.toContain('data-action="connections-choose-auth"');
+    expect(html).not.toMatch(/data-conn-field="auth\./);
+    // Nothing is left to look up, so the guide that helps look it up is not offered.
+    expect(html).not.toContain('data-action="connections-guide-open"');
+  });
+
   it('keeps a service-specific form on its own list of ways to connect', () => {
     expect(renderConnectionsPage(add('oauth2_refresh', true, 'google'))).not.toContain('data-action="connections-choose-auth"');
   });

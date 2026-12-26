@@ -315,7 +315,8 @@ export const createQuotaTracker = (
         // Expired — drop so the map doesn't grow unbounded.
         cooldown_until.delete(entry.id);
       }
-      if (!entry.api_key) return { available: false, reason: 'no_key' };
+      if (entry.ai_connection_status === 'limited') return { available: false, reason: 'quota_exhausted' };
+      if (entry.ai_connection_status || (!entry.api_key && !entry.ai_connection_id)) return { available: false, reason: 'no_key' };
       if (!entry.model) return { available: false, reason: 'no_model' };
       if (entry.daily_cap_tokens != null) {
         const used = tokens_today.get(entry.id) ?? 0;

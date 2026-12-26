@@ -348,3 +348,40 @@ describe('D-167 P1 — `__entity` strip at the model-bound seam (hard egress inv
     expect(rawPrompt).toBe(prompt);
   });
 });
+
+/** 2026-12-24 — an alias takes its value out of all the model reads. A ready-made reminder's id may be a word (`renew`,
+ *  `battery`), and so may one the AI named: hidden, the word was gone from the reminder's own title, from the owner's messages
+ *  and from what a search says a recipe does. */
+describe('D-167 — a reminder whose own id is a word', () => {
+  const ASSET = '3f2b8c1e-77aa-4d21-9a0e-5b6c7d8e9f01';
+  /** Every place a reminder's id stands in what goes out. */
+  const places: ReadonlyArray<readonly [string, (id: string) => Record<string, unknown>]> = [
+    ['an item of the day', (rule_id) => ({ __entity: 'situation_item', context: { root: { kind: 'rule', asset_id: ASSET, rule_id } } })],
+    ['a reference to it', (rule_id) => ({ __entity: 'asset_context_ref', kind: 'rule', asset_id: ASSET, rule_id })],
+    ['its own entry', (id) => ({ __entity: 'asset_context_node', kind: 'rule', rule: { id } })],
+  ];
+  const sent = async (record: Record<string, unknown>, user_message = 'When is the next service?') => (await egress(makePlan(entityResolver()), JSON.stringify({
+    user_message, chat_tail: [{ role: 'user', content: 'I booked a service.' }],
+    prior_tool_calls: [
+      { tool_name: 'work.read', result: { items: [record, { __entity: 'situation_item', what: { value: 'Service boiler' } }] } },
+      { tool_name: 'tools.search', result: { results: [{ recipe_slug: 'recued-core/plan-service-day', description: 'Plan today\'s service day' }] } },
+    ],
+  }))).rawPrompt;
+
+  it.each(places)('leaves the word in %s, and in all else that is sent', async (_where, record) => {
+    const out = await sent(record('service'));
+    for (const words of ['id":"service"', 'When is the next service?', 'I booked a service.', 'Service boiler', 'Plan today\'s service day']) expect(out).toContain(words);
+  });
+
+  it.each(places)('hides a code in %s as before', async (_where, record) => {
+    // One the app makes, one of a vendor's, and one no text would hold.
+    for (const id of ['rule_8f14e45fceea4c0b9d2f6a1b3c5d7e90', 'A1B2C3', 'oil_change']) {
+      const out = await sent(record(id)); expect(out).not.toContain(id); expect(out).toMatch(/"(?:rule_)?id":"pii\.Id\d+"/u);
+    }
+  });
+
+  it('hides any other id that is a word: whose a thing is, and its number', async () => {
+    const out = await sent({ __entity: 'asset', serial_number: 'kxjqz', on_loan: { borrower_contact: 'alice' } }, 'Is kxjqz with alice?');
+    expect(out).not.toMatch(/kxjqz|alice/u);
+  });
+});

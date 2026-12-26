@@ -18,6 +18,7 @@ import { createInstanceStore } from '../collections/instance-store.js';
 import {
   createMailCollection,
   type MailCollection,
+  type MailRecordsRemoval,
   type MailStoredContext,
   type MailUpsertContext,
 } from '../collections/mail/mail-collection.js';
@@ -57,7 +58,7 @@ interface Harness {
   readonly stored: { msg: CanonicalMessage; ctx: MailStoredContext }[];
   /** The hooks in the order they ran: `stored:<source_id>`, `upserted:<source_id>`. */
   readonly order: string[];
-  readonly removed: { slug: string; ids: readonly string[] }[];
+  readonly removed: { slug: string; ids: readonly string[]; removal?: MailRecordsRemoval }[];
   readonly rekeyed: [string, string, string][];
   /** Push a live provider event through the sync callback. */
   push(event: Parameters<ProviderSyncCallback>[0]): Promise<void>;
@@ -128,7 +129,7 @@ const start = async (
       stored.push({ msg, ctx });
       order.push(`stored:${msg.source_id}`);
     },
-    onRecordsRemoved: (slug, ids) => removed.push({ slug, ids }),
+    onRecordsRemoved: (slug, ids, removal) => removed.push({ slug, ids, ...(removal !== undefined ? { removal } : {}) }),
     onRecordRekeyed: (slug, from, to) => rekeyed.push([slug, from, to]),
     ...extra,
   });
@@ -343,12 +344,17 @@ describe('the stored hook (§5)', () => {
 });
 
 describe('every path that removes a row reaches its hook (ruling 29)', () => {
-  it('a provider-side delete', async () => {
-    const h = await start([message('m1')]);
+  it('a provider-side delete, with the Message-ID of each row it took (D-348: back, it is not news)', async () => {
+    const h = await start([message('m1', { rfc_message_id: '<m1@ups.example>' }), message('m2')]);
     try {
-      const id = h.upserts[0]!.ctx.record_id;
+      const id = h.upserts.find(({ msg }) => msg.source_id === 'm1')!.ctx.record_id;
       await h.push({ kind: 'deleted', source_id: 'm1' });
-      expect(h.removed).toEqual([{ slug: 'work', ids: [id] }]);
+      expect(h.removed).toEqual([{ slug: 'work', ids: [id], removal: { message_ids: { [id]: 'm1@ups.example' } } }]);
+      // A row with no Message-ID goes with nothing to know it by.
+      const other = h.upserts.find(({ msg }) => msg.source_id === 'm2')!.ctx.record_id;
+      await h.push({ kind: 'deleted', source_id: 'm2' });
+      expect(h.removed[1]).toEqual({ slug: 'work', ids: [other], removal: { message_ids: {} } });
+      h.removed.pop();
       // A delete of a row that is not there reports nothing.
       await h.push({ kind: 'deleted', source_id: 'm1' });
       expect(h.removed).toHaveLength(1);
@@ -357,13 +363,13 @@ describe('every path that removes a row reaches its hook (ruling 29)', () => {
     }
   });
 
-  it('the collection’s own delete', async () => {
-    const h = await start([message('m1')]);
+  it('the collection’s own delete, with the row’s Message-ID: a later change at the provider can fetch it again', async () => {
+    const h = await start([message('m1', { rfc_message_id: '<m1@ups.example>' })]);
     try {
       const id = h.upserts[0]!.ctx.record_id;
       expect(h.collection.delete(id)).toBe(true);
       expect(h.collection.delete(id)).toBe(false);
-      expect(h.removed).toEqual([{ slug: 'work', ids: [id] }]);
+      expect(h.removed).toEqual([{ slug: 'work', ids: [id], removal: { message_ids: { [id]: 'm1@ups.example' } } }]);
     } finally {
       await h.collection.sync.stop();
     }
@@ -379,10 +385,11 @@ describe('every path that removes a row reaches its hook (ruling 29)', () => {
       // A 30-day retention on the row: nothing goes by it.
       expect(await h.collection.runRetention()).toMatchObject({ pruned_count: 0, skipped_reason: 'retention_disabled' });
       expect(h.removed).toEqual([]);
-      // The owner's purge by date, in Storage, is how old mail goes now (D-403), and it reaches the hook.
+      // The owner's purge by date, in Storage, is how old mail goes now (D-403), and it reaches the hook —
+      // as a purge, which keeps nothing of what it deleted (D-348).
       const result = await h.collection.pruneBefore(NOW - 30 * DAY);
       expect(result.pruned_count).toBe(1);
-      expect(h.removed).toEqual([{ slug: 'work', ids: [oldId] }]);
+      expect(h.removed).toEqual([{ slug: 'work', ids: [oldId], removal: { purged: true } }]);
     } finally {
       await h.collection.sync.stop();
     }

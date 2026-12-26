@@ -189,7 +189,16 @@ test.describe('scheduled prompt bulk controls in Universal Search', () => {
       f.holdNextBulkReply(); f.nextBulk('lost'); await confirm(page); await expect.poll(f.bulkPending).toBe(true);
       await expect(check(page).getByRole('status')).toHaveText('Applying scheduled prompt changes…');
       await expect(type(page)).toBeDisabled(); await expect(query(page)).not.toBeEditable();
-      await group(page).locator(`[data-search-prompt-id="${first.schedule_id}"]`).click(); await expect(group(page)).toBeVisible();
+      const locked = group(page).locator(`[data-search-prompt-id="${first.schedule_id}"]`);
+      await expect(locked).toHaveAttribute('aria-disabled', 'true');
+      const reads = () => f.calls.filter(call => call.method === 'chat.schedules.list').length;
+      const before = reads();
+      // Click during the hold. A normal Playwright click waits for the link
+      // to become enabled, which only happens once the write times out.
+      await locked.click({ force: true });
+      await expect(group(page)).toBeVisible();
+      await expect(group(page)).toHaveAttribute('aria-busy', 'true');
+      expect(reads()).toBe(before);
       await query(page).focus(); f.releaseBulk();
       await expect(check(page).getByRole('status')).toHaveText('0 confirmed · 2 unresolved'); await expect(query(page)).toBeFocused();
       expect(await f.get(first.schedule_id)).toMatchObject({ enabled: false, revision: 2 });

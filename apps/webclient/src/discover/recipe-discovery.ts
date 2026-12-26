@@ -5,7 +5,8 @@
  *  `recipe.installBySlug`; its Tier-P `depends_on` packs still use the existing
  *  co-install consent dialog. A recipe with `recipe_bundle` instead opens the
  *  directly named pack detail/consent flow. Missing or drifted bundle packs
- *  fail closed and never fall back to installing only one recipe.
+ *  fail closed and never fall back to installing only one recipe. A new version
+ *  of a recipe an installed pack has comes with that pack: its page opens.
  */
 
 import type { DiscoverQuery } from './discover-model.js';
@@ -32,15 +33,21 @@ import {
 import {
   mountRecipeInstallDialog,
   RECIPE_DIALOG_STYLES,
+  type MountRecipeInstallDialogOptions,
+  type PackInstall,
   type RecipeInstallDialogMount,
 } from './recipe-install-dialog.js';
+import { readNeededPack, type PackByNamePreviewCaller } from './pack-choices.js';
 import {
   missingDeps,
   recipeRequiredPacks,
   resolveRecipeDeps,
   type DepPackInfo,
 } from '../recipes/required-packs.js';
+import type { ConnectionsListCaller } from '../settings/connections-grant-panel.js';
+import { INSTALL_CONNECT_PICKER_STYLES } from '../settings/install-connect-picker.js';
 import { INSTALL_GRANT_PICKER_STYLES } from '../settings/install-grant-picker.js';
+import { isDecisionTag, tagInWords } from '../settings/install-names.js';
 import {
   CLI_GRANT_DIALOG_STYLES,
   mountCliGrantDialog,
@@ -50,8 +57,6 @@ import {
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import {
   resolveRecipeBundleInstallPack,
-  type BulkPackManifest,
-  type InstallGrantSelection,
   type MailTemplateInstallOutcome,
 } from '@recued/contracts';
 import { serializeShellRoute } from '../shell/route.js';
@@ -62,8 +67,9 @@ import {
   type ListScrollPosition,
 } from '../shell/list-preview-continuity.js';
 
-/** `recipe.installBySlug` caller (the registry result shape). */
-export type RecipeInstallBySlugCaller = (slug: string) => Promise<{
+/** `recipe.installBySlug` caller (the registry result shape). `bringInPacks`: the packs the recipe needs, for after what
+ *  its install asks the owner and before it is sent (`packs-first.ts`). */
+export type RecipeInstallBySlugCaller = (slug: string, bringInPacks?: () => Promise<boolean>) => Promise<{
   result:
     | { ok: true; recipe_id: string; version: number; mail_templates?: readonly MailTemplateInstallOutcome[] }
     | { ok: false; failure: { code: string; message: string; pack_slug?: string } };
@@ -95,28 +101,25 @@ export type RecipeInstalledListCaller = () => Promise<{
 }>;
 
 /** `packs.list` caller — the deps box's dependency roster (install-state +
- *  name + permissions + type per pack). Only the read fields are typed. The
- *  full `manifest` rides along (the rpc returns it) so a connection-backed dep
- *  can derive its §7.1/§7.2 grant picker in the consent dialog. */
+ *  name + type per pack). Only the read fields are typed. */
 export type RecipePackRosterCaller = () => Promise<{
   packs: ReadonlyArray<{
     slug: string;
     publisher: string;
     name: string;
     installed: boolean;
-    requires: ReadonlyArray<string>;
-    manifest?: BulkPackManifest;
+    installed_any_version?: boolean;
+    service_kind?: string;
   }>;
+  /** Every installed pack. One from the marketplace that the server doesn't ship with is on this list only. */
+  installed_versions?: ReadonlyArray<{ slug: string; publisher?: string; name?: string }>;
 }>;
 
-/** `packs.installBySlug` caller — co-install a missing dependency pack. The
- *  dialog's {Access × Audience} pick rides as `install_scope` whenever the pack
- *  has grantable composition ops or recipe tools. */
-export type RecipePackInstallCaller = (args: {
-  slug: string;
-  granted_permissions: ReadonlyArray<string>;
-  install_scope?: InstallGrantSelection;
-}) => Promise<{ result: { ok: boolean; failure?: { message?: string } } }>;
+/** `packs.installBySlug` caller — co-install a missing dependency pack as the
+ *  owner chose it in the dialog. */
+export type RecipePackInstallCaller = (
+  install: PackInstall,
+) => Promise<{ result: { ok: boolean; failure?: { code?: string; message?: string } } }>;
 
 export interface RecipeDiscoveryBrowseState {
   query: DiscoverQuery;
@@ -138,6 +141,12 @@ export interface MountRecipeDiscoveryOptions {
    *  Absent ⇒ the prior one-click install (graceful degrade / read-only host). */
   listPacks?: RecipePackRosterCaller;
   installPack?: RecipePackInstallCaller;
+  /** What a pack's install would do: the dialog brings in only a pack it can ask the owner about (`pack-choices.ts`). */
+  previewPack?: PackByNamePreviewCaller;
+  /** The owner's connections, to choose from for a pack that signs in to a service. */
+  listConnections?: ConnectionsListCaller;
+  /** Which installed packs have no connection to sign in with: what the dialog offers to connect once the recipe is in. */
+  listSignIns?: MountRecipeInstallDialogOptions['listSignIns'];
   /** Server-side search (`/catalog/search?kind=recipe`) — the browse path. When
    *  present the panel asks the server for one page per interaction instead of
    *  downloading + reducing over the whole corpus. Injected in tests; defaults
@@ -161,7 +170,9 @@ export interface MountRecipeDiscoveryOptions {
   /** Open the existing pack detail/consent flow. Defaults to `#packs/<slug>`. */
   openPack?: (slug: string) => void;
   /** Public marketplace `#recipes/install/<id>` intent. Runs once after both
-   *  catalogs load; bundled recipes follow their pack just like an in-app click. */
+   *  catalogs load; bundled recipes follow their pack just like an in-app click.
+   *  ⛔ Any web page can hold such a link: it opens the recipe's dialog and never
+   *  installs by itself (until 2026-12-24 it did, when no pack was missing). */
   initialInstallRecipeId?: string;
   /** Apex origin override (tests / staging / a private mirror). */
   origin?: string;
@@ -176,23 +187,13 @@ export interface MountRecipeDiscoveryOptions {
   programAccess?: Pick<MountCliGrantDialogOptions, 'runUniverse' | 'runSet' | 'runToolStatus'>;
 }
 
-/** service_kind slug → human label for the dep type badge (shared vocabulary
- *  with the pack Discover surface). */
-const SERVICE_KIND_LABEL: Record<string, string> = {
-  entity_platform: 'Platform',
-  cli: 'CLI',
-  workflow: 'Workflow',
-  channel_door: 'Channel',
-  reception: 'Reception',
-};
-
 // ⚠ `searchableText` is mirrored field-for-field by `recipes.searchable`
 // (migration 029/030) so the server can be proven equal to `runDiscover` by
 // differential. Changing it without changing that generated column turns the
 // differential red — which is the intended coupling, not an accident. The spec
 // itself lives in `discover-specs.ts` (DOM-free, so the differential imports
 // the real thing rather than a mirror); re-exported here for its callers.
-import { recipeSpec } from './discover-specs.js';
+import { recipeSpec, SERVICE_KIND_LABEL } from './discover-specs.js';
 
 export { recipeSpec };
 
@@ -363,17 +364,26 @@ export const mountRecipeDiscovery = (
 
   /** The install, or `cancelled` when the owner cancelled it at the warning of
    *  what the recipe would let an AI automation's records start (D-410 ruling
-   *  17): it was never sent. The install is called with no signal of its own, so
-   *  nothing else ends it as `aborted`. */
+   *  17), or at the question before it replaces their own recipe (D-182): nothing
+   *  was installed. The install is called with no signal of its own, so nothing
+   *  else ends it as `aborted`. */
   const installOrCancel = async (
-    recipeId: string,
+    ...install: Parameters<RecipeInstallBySlugCaller>
   ): Promise<Awaited<ReturnType<RecipeInstallBySlugCaller>>['result'] | 'cancelled'> => {
     try {
-      return (await opts.installBySlug(recipeId)).result;
+      return (await opts.installBySlug(...install)).result;
     } catch (error) {
       if ((error as { code?: unknown } | null)?.code === 'aborted') return 'cancelled';
       throw error;
     }
+  };
+
+  /** The server names the installed pack that has this recipe when the recipe's new version comes with that pack's
+   *  update: open the pack. False for any other failure. */
+  const openedItsPack = (failure: { code: string; pack_slug?: string }): boolean => {
+    if (failure.code !== 'bundle_pack_required' || failure.pack_slug === undefined) return false;
+    openPack(failure.pack_slug);
+    return true;
   };
 
   const oneClickInstall = async (recipeId: string) => {
@@ -384,17 +394,21 @@ export const mountRecipeDiscovery = (
       const notice = mailTemplateInstallNotice(result.mail_templates);
       return { ok: true, ...(notice !== undefined ? { notice } : {}) };
     }
+    if (openedItsPack(result.failure)) return { ok: true, handedOff: true };
     return { ok: false, message: result.failure.message };
   };
 
   /** The install flow for one recipe row — bundled recipes hand off to their
-   *  pack's consent flow; standalone recipes with missing deps open the deps
-   *  dialog; the rest install one-click. Extracted so the deep-link intent can
+   *  pack's consent flow; standalone recipes with missing deps, or asked for
+   *  `byLink`, open the deps dialog; the rest install one-click. Extracted so the deep-link intent can
    *  drive it for a recipe that isn't on the current server page (where the
    *  panel's own click path — which resolves the row from the visible page —
-   *  couldn't find it). */
+   *  couldn't find it). `checking`: whether it is still finding out what the
+   *  recipe needs, with nothing under way yet. */
   const runRecipeInstall = async (
     row: CatalogRecipeRow,
+    checking: (active: boolean) => void = () => {},
+    byLink = false,
   ): Promise<DiscoverInstallOutcome> => {
     if (disposed) return { ok: false, cancelled: true };
     if (row.recipe_bundle !== undefined) {
@@ -420,29 +434,41 @@ export const mountRecipeDiscovery = (
       // depends_on rides the catalog now — resolved from the already-loaded row,
       // no per-recipe body fetch.
       const required = recipeRequiredPacks({ depends_on: row.depends_on });
-      if (required.length > 0) {
+      if (required.length > 0 || byLink) {
         // Resolve against a FRESH roster — install-state can change out of band,
         // and this also closes the mount-time load race (a click before the
         // roster loaded would else see every dep as unknown).
+        checking(true);
         await refreshRoster();
         if (disposed) return { ok: false, cancelled: true };
-        const resolved = resolveRecipeDeps(required, roster);
+        const deps = resolveRecipeDeps(required, roster);
         // Only open the dialog when a dep is actually MISSING; an
         // all-installed-deps recipe stays one-click. When it opens, it discloses
         // the full dep set + co-install checkboxes for the missing.
-        if (missingDeps(resolved).length > 0) {
+        if (missingDeps(deps).length > 0 || byLink) {
+          // Read before it opens, so nothing moves under a tap in it. One that opened for another recipe meanwhile stays.
+          const connections = await opts.listConnections?.().then((list) => list.connections, () => null) ?? null;
+          const needed = await Promise.all(deps.map((dep) => readNeededPack(dep, opts.previewPack, connections)));
+          if (disposed || dialog.isOpen()) return { ok: false, cancelled: true };
           dialog.open(
             {
               recipe_id: row.recipe_id,
               name: row.name,
               publisher_id: row.publisher_id,
               version: row.version,
+              description: row.description,
             },
-            resolved,
+            needed,
           );
           return { ok: true, handedOff: true };
         }
+        checking(false);
       }
+    }
+    if (byLink) {
+      // Without the dialog, the recipe's own card has the button.
+      panel.clickPreview(row.recipe_id);
+      return { ok: true, handedOff: true };
     }
     return oneClickInstall(row.recipe_id);
   };
@@ -491,8 +517,9 @@ export const mountRecipeDiscovery = (
     // absent from the catalog payload, so the facet never produced a value.
     filterGroups: [
       { key: 'platform', label: 'Platform' },
-      { key: 'tag', label: 'Tag' },
+      { key: 'tag', label: 'Tag', offer: value => !isDecisionTag(value) },
     ],
+    facetLabel: (key, value) => key === 'tag' ? tagInWords(value) : value,
     sortOptions: [
       { key: 'downloads', label: 'Most installed' },
       { key: 'rating', label: 'Top rated' },
@@ -503,7 +530,7 @@ export const mountRecipeDiscovery = (
       label: (row) => row.recipe_bundle !== undefined ? 'Install workflow' : 'Install',
       run: runRecipeInstall,
     },
-    // Standalone upgrade re-installs by slug; bundled update reopens its pack.
+    // Standalone upgrade re-installs by slug; the update of a bundled recipe, or of one an installed pack has, reopens the pack.
     copy: { searchPlaceholder: 'Search Recipes…', kindPlural: 'recipes' },
   });
   panelRef = panel;
@@ -525,20 +552,20 @@ export const mountRecipeDiscovery = (
   const refreshRoster = async (): Promise<void> => {
     if (opts.listPacks === undefined) return;
     try {
-      const { packs } = await opts.listPacks();
-      roster = packs.map((p) => ({
+      const { packs, installed_versions = [] } = await opts.listPacks();
+      const listed = new Set(packs.map((p) => p.slug));
+      roster = packs.map((p): DepPackInfo => ({
         slug: p.slug,
         publisher: p.publisher,
         name: p.name,
-        installed: p.installed,
-        requires: p.requires,
-        ...(p.manifest?.service_kind !== undefined ? { service_kind: p.manifest.service_kind } : {}),
-        // Carry the manifest so the dialog can derive the grant picker for a
-        // connection-backed dep (§7.1/§7.2).
-        ...(p.manifest !== undefined ? { manifest: p.manifest } : {}),
-      }));
+        // At any version: an update shows what it changes on the pack's own page, and the server takes none without that.
+        installed: p.installed || p.installed_any_version === true,
+        ...(p.service_kind !== undefined ? { service_kind: p.service_kind } : {}),
+      })).concat(installed_versions.filter((p) => !listed.has(p.slug)).map((p) => ({
+        slug: p.slug, publisher: p.publisher ?? '', name: p.name ?? p.slug, installed: true,
+      })));
     } catch {
-      // Non-fatal — a missing dep degrades to "install from its page".
+      // Non-fatal — a missing dep degrades to a link to its own page.
     }
   };
 
@@ -552,29 +579,28 @@ export const mountRecipeDiscovery = (
     dialog = mountRecipeInstallDialog({
       ...(programDialog !== null ? { programAccess: programDialog } : {}),
       ...(opts.scrollRoot !== undefined ? { scrollRoot: opts.scrollRoot } : {}),
+      ...(opts.listSignIns !== undefined ? { listSignIns: opts.listSignIns } : {}),
       host: opts.host,
       document: doc,
-      installPack: async (slug, requires, installScope) => {
+      installPack: async (install) => {
         let result: Awaited<ReturnType<RecipePackInstallCaller>>['result'];
         try {
-          ({ result } = await installPack({
-            slug,
-            granted_permissions: requires,
-            ...(installScope !== undefined ? { install_scope: installScope } : {}),
-          }));
+          ({ result } = await installPack(install));
         } catch (error) {
           // D-410 ruling 17 — cancelled at the warning of what it would let an AI automation's records start.
           if ((error as { code?: unknown } | null)?.code === 'aborted') return { ok: false, cancelled: true };
           throw error;
         }
-        return result.ok
-          ? { ok: true }
-          : { ok: false, ...(result.failure?.message !== undefined ? { message: result.failure.message } : {}) };
+        if (result.ok) return { ok: true };
+        const message = result.failure?.code === 'review_stale'
+          ? 'A Pack this Recipe needs changed after you looked at it. Cancel, then press Install again to look at the new one.'
+          : result.failure?.message;
+        return { ok: false, ...(message !== undefined ? { message } : {}) };
       },
-      installRecipe: async (recipeId) => {
-        const result = await installOrCancel(recipeId);
+      installRecipe: async (...install) => {
+        const result = await installOrCancel(...install);
         if (result === 'cancelled') return { ok: false, cancelled: true };
-        return result.ok ? { ok: true } : { ok: false, message: result.failure.message };
+        return result.ok || openedItsPack(result.failure) ? { ok: true } : { ok: false, message: result.failure.message };
       },
       onInstalled: () => {
         void refreshInstalled();
@@ -586,6 +612,7 @@ export const mountRecipeDiscovery = (
       returnFocus: (recipeId) => {
         panel.focusAction(recipeId);
       },
+      openPack,
       serviceKindLabel: (k) => SERVICE_KIND_LABEL[k] ?? k,
     });
   }
@@ -627,12 +654,12 @@ export const mountRecipeDiscovery = (
       // recipe is already present locally, so the intent isn't swallowed by
       // card install state.
       if (row !== undefined) {
-        await runRecipeInstall(row);
+        await runRecipeInstall(row, undefined, true);
         return;
       }
       // Unknown to the corpus (or corpus fetch failed) — fall back to the panel,
-      // which can still act if the row happens to be on the page.
-      return panel.clickInstall(recipeId);
+      // which can still show it if the row happens to be on the page.
+      panel.clickPreview(recipeId);
     });
   }
 
@@ -698,9 +725,12 @@ const ensureDialogStyles = (doc: Document): void => {
   const style = doc.createElement('style');
   style.setAttribute(DIALOG_STYLES_MARKER, '');
   // Join the shared {Access × Audience} grant-picker CSS — the co-install dialog
-  // renders `renderInstallGrantPicker` for a connection-backed dep (§7.1/§7.2).
-  // …and the program-access dialog's, which follows a recipe install that brought
-  // in a pack running a program on the server.
-  style.textContent = `${RECIPE_DIALOG_STYLES}\n${INSTALL_GRANT_PICKER_STYLES}\n${CLI_GRANT_DIALOG_STYLES}`;
+  // renders `renderInstallGrantPicker` for a connection-backed dep (§7.1/§7.2) —
+  // and the connection picker's, which its row starts with. …and the
+  // program-access dialog's, which follows a recipe install that brought in a pack
+  // running a program on the server.
+  style.textContent = [
+    RECIPE_DIALOG_STYLES, INSTALL_CONNECT_PICKER_STYLES, INSTALL_GRANT_PICKER_STYLES, CLI_GRANT_DIALOG_STYLES,
+  ].join('\n');
   doc.head?.appendChild?.(style);
 };

@@ -183,6 +183,7 @@ export const isReceptionHighAssuranceAuditKind = (
 export type ReceptionTableName =
   | 'public_endpoint_registry'
   | 'public_endpoint_access_log'
+  | 'reception_program'
   | 'reception_file_download_link'
   | 'reception_file_download_set'
   // 9e5a949857 — a reviewed copy of a note, shared through a download link (one row per link). Created with
@@ -233,6 +234,7 @@ export type ReceptionTableName =
 export const RECEPTION_TABLES: ReadonlyArray<ReceptionTableName> = [
   'public_endpoint_registry',
   'public_endpoint_access_log',
+  'reception_program',
   'reception_file_download_link',
   'reception_file_download_set',
   'reception_note_share',

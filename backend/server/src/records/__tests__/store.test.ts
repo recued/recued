@@ -296,7 +296,7 @@ describe('D-221 fixed Records store', () => {
         unset: [],
       },
       principal: 'owner',
-    })).toThrow(/no effective change/);
+    })).toThrow('The record has these values already, so nothing was changed.');
     // The permitting case: a genuinely different number still updates, so this
     // is -0 collapsing rather than the number path refusing edits.
     expect(store.execute({
@@ -761,7 +761,7 @@ describe('D-221 fixed Records store', () => {
       binding: bindings().upsert,
       args: { id: 'stale-upsert', expected_version: 2, values: values('stale') },
       principal: 'owner',
-    })).toThrow(/stale Records version/);
+    })).toThrow(/written for version 2 of these records, newer than the installed pack, which is at version 1/);
     expect(store.getNamespace(OWNER)?.quota).toMatchObject({
       row_count: 0,
       payload_bytes: 0,

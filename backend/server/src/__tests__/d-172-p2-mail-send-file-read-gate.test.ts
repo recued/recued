@@ -226,6 +226,11 @@ const errorsContainCode = (errors: readonly unknown[], code: string): boolean =>
 const firstError = (errors: readonly unknown[]): RecipeError =>
   errors[0] as RecipeError;
 
+/** Refused before step 1 since D-402 ruling 20 (2026-12-22), by the same fence the step is refused by. The message is
+ *  the short one a contract's app reads, so the cause is in the details. */
+const KEPT_FROM_FILES = { needs: ['data.file'], denials: [{
+  decision: { code: 'scope_not_in_restrictions', detail: expect.stringContaining("path 'data.file'") as string } }] };
+
 // ────────────────────────────────────────────────────────────────
 // Tests
 // ────────────────────────────────────────────────────────────────
@@ -457,13 +462,88 @@ describe('D-172 P2 (F2) — mail-send attachment read is policy-gated for data-f
     });
 
     expect(result.success).toBe(false);
-    const err = firstError(result.errors);
-    expect(err.message).toContain('Gateway refused dispatch');
     // The deny is the scope fence over the derived `data.file` path — NOT the
     // allowlist (data-file-read IS granted here).
-    expect(err.message).toContain('scope_not_in_restrictions');
-    expect(err.message).toContain('data.file');
+    expect(firstError(result.errors).details).toMatchObject(KEPT_FROM_FILES);
     expect(mailSendSpy).not.toHaveBeenCalled();
+  });
+
+  // ────────────────────────────────────────────────────────────────
+  // An attachments REFERENCE (2026-12-22). The probe sees the raw text of a
+  // step's input, and `send-composed-mail` hands over `{{config.attachments}}`
+  // on every run, so an email with nothing attached was refused behind every
+  // contract that does not open files.
+  // ────────────────────────────────────────────────────────────────
+
+  describe('attachments handed over as a reference, behind a contract that does not open files', () => {
+    const FILE = 'file:deadbeefdeadbeefdeadbeefdeadbeef';
+    const send = async (attachments: unknown, config: Record<string, unknown> = {}, loop = false) => {
+      const base = buildMailSendRecipe(attachments as string);
+      const recipe = {
+        ...base,
+        variables: { attachments: null },
+        // An earlier step whose output holds no file, for the references to it.
+        steps: [
+          { id: 'made', transform: 'template', template: 'no file' },
+          { ...base.steps[0], ...(loop ? { foreach: [{ file: null }] } : {}) },
+        ],
+      } as unknown as RecipeDefinition;
+      const snapshot = buildSnapshot(['mail-send', 'data-file-read'], ['data.mail.*']);
+      const { deps, mailSendSpy } = makeHarness(recipe, snapshot);
+      const result = await handleExecute(deps, {
+        recipe_id: recipe.recipe_id,
+        trigger_source: 'mcp',
+        execution_source: mcpSource,
+        contract_snapshot: snapshot,
+        config,
+      });
+      expect(mailSendSpy).not.toHaveBeenCalled();
+      return result;
+    };
+
+    it.each([
+      ['is not given', {}],
+      ['is null', { attachments: null }],
+      ['is an empty list', { attachments: [] }],
+      ['is empty text', { attachments: '' }],
+    ])('asks the owner about the email when the setting %s', async (_name, config) => {
+      const result = await send('{{config.attachments}}', config);
+      expect(result.errors).toEqual([]);
+      expect(result.awaiting_approval).toBeDefined();
+    });
+
+    it.each([
+      ['one file', FILE],
+      ['a list of files', [FILE]],
+      ['one file object', { kind: 'temp', path: 'letter.pdf' }],
+    ])('refuses the email when the setting holds %s', async (_name, attachments) => {
+      const result = await send('{{config.attachments}}', { attachments });
+      expect(firstError(result.errors).details).toMatchObject(KEPT_FROM_FILES);
+      expect(result.awaiting_approval).toBeUndefined();
+    });
+
+    // A step's output or a loop's item can turn into a file after this probe, so
+    // only the run's own settings, fixed before its first step, may count as empty.
+    it.each([
+      ["a step's output", '{{step.made.result.file}}'],
+      ['a setting beside a step', '{{config.attachments}}{{step.made.result.file}}'],
+    ])('still counts %s as a file, though it is empty now', async (_name, reference) => {
+      const result = await send(reference);
+      expect(firstError(result.errors).details).toMatchObject(KEPT_FROM_FILES);
+      expect(result.awaiting_approval).toBeUndefined();
+    });
+
+    it("still counts a loop's item as a file, though it is empty now", async () => {
+      const result = await send('{{item.file}}', {}, true);
+      // A loop keeps a refusal with its item; an email let through would ask the owner.
+      expect(result.steps.at(-1)).toMatchObject({ foreach: { items: 1, failed: 1 } });
+      expect(result.awaiting_approval).toBeUndefined();
+    });
+
+    it('counts one file object written straight into the step', async () => {
+      const result = await send({ kind: 'temp', path: 'letter.pdf' });
+      expect(firstError(result.errors).details).toMatchObject(KEPT_FROM_FILES);
+    });
   });
 
   // ────────────────────────────────────────────────────────────────

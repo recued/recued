@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { BridgeCommand, ExecutionSource } from '@recued/contracts';
+import { readBrowserFailure, type BridgeCommand, type ExecutionSource } from '@recued/contracts';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
 import { createBridgeDomAdapter } from '../bridges/dom-adapter.js';
 import { createPageReadStore } from '../bridges/page-outline.js';
+import { browserPage } from '../bridges/browser-routing.js';
+import { projectBrowserAgentEvidence } from '../browser-agent-evidence.js';
+import { resolveBrowserActInput } from '../browser-tool-arguments.js';
 import type { BrowserFiles } from '../bridges/browser-files.js';
 import { createPublicFileFetch } from '../http-toolkit/http-actions.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
@@ -31,6 +34,13 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
   const bytes = pdf();
   beforeAll(async () => {
     server = createServer((req, res) => {
+      if (req.url === '/dialog') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html><title>Items</title><button onclick="document.querySelector(\'dialog\').show()">Open editor</button>'
+          + '<button dialog>Unrelated</button><a href="/rows/1">View details</a>'
+          + '<dialog><label>Title<input value="First draft"></label></dialog>');
+        return;
+      }
       if (req.url === '/continuation') {
         res.writeHead(200, { 'content-type': 'text/html' }); res.end('<!doctype html><title>Start</title><a id="login" href="/continuation-login">Login</a>'); return;
       }
@@ -132,6 +142,60 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
     expect(tab.page.split(':')[0]).toBe(String(initial.page).split(':')[0]);
     expect(tab.reads.at(-1)?.outline).toContain('Saved the requested value');
     expect(t.commands.slice(before).some(command => ['list_tabs', 'open_tab'].includes(command.action))).toBe(false);
+  }, 40_000);
+
+  const dialogPage = async () => {
+    await fixture.reset(`${base}/dialog`);
+    const t = harness();
+    const first = await t.run('dom-inspect', { form: 'outline' });
+    const ref = /\[button: Open editor\]\((e\d+)/.exec(String(first.outline))?.[1];
+    expect(ref).toBeDefined();
+    const tool = { name: 'recued-core/act-on-web-page', tier: 2, description: '', topic_tags: [],
+      classification: 'unknown', concurrency_safe: false,
+      arg_schema: { properties: { steps: { 'x-recued-browser-act-direct': true } } } } as const;
+    const open = (target: string, seconds = 2) => {
+      const args = resolveBrowserActInput(tool, { page: browserPage('fixture', String(first.page)), steps: [
+        { do: 'click', ref: target }, { do: 'wait', success_when: { shows: '[dialog]' }, seconds }, { do: 'read' },
+      ] }, '{}') as { steps: unknown[] };
+      return t.run('dom-act', { page: first.page, steps: args.steps });
+    };
+    return { t, first, ref: ref!, open };
+  };
+
+  it('waits for a newly visible dialog and stops before a second click while it is open', async () => {
+    const { t, first, ref, open } = await dialogPage();
+    // A literal dialog attribute is present throughout. Clicking the
+    // unrelated button must time out at the appearance check.
+    const other = /\[button: Unrelated\]\((e\d+)/.exec(String(first.outline))![1]!;
+    await expect(open(other, 0.1)).rejects.toMatchObject({ code: 'DOM_CHECK_FAILED' });
+    expect(t.commands.filter(c => c.action === 'click')).toHaveLength(1);
+    const result = await open(ref);
+    expect(result.tabs).toMatchObject([{ reads: [{ outline: expect.stringContaining('First draft') }] }]);
+    expect(t.commands.filter(c => c.action === 'click')).toHaveLength(2);
+    const before = t.commands.length;
+    const stop = await open(ref).then(() => undefined, (error: unknown) => error) as { code: string; message: string };
+    expect(stop).toMatchObject({ code: 'DOM_CHECK_FAILED' });
+    // What Chat shows the model for this stop: the open dialog, not the probe's CSS.
+    const failure = readBrowserFailure(stop)!;
+    const error = { error_id: 'probe', code: stop.code, source: { ingredient_slug: failure.slug }, message: stop.message, details: failure.details };
+    const [shown] = projectBrowserAgentEvidence({ recipe_id: 'act-on-web-page', success: false, errors: [error] }).errors;
+    expect(shown!.message).toMatch(new RegExp('^Stopped at step 1 of 4: A dialog is already open, so the click did not run\\. If verifying, compare the '
+      + 'displayed values in browser_observation\\.view with the request and answer if complete\\. If it blocks the task, close or answer it first as '
+      + 'authorized\\. No step was confirmed complete\\.'));
+    expect(t.commands[before]).toMatchObject({ action: 'wait_for_element', args: { until: 'gone' } });
+    expect(t.commands.slice(before).some(c => c.action === 'click')).toBe(false);
+  }, 40_000);
+
+  it('keeps a missed dialog check after navigation separate from a stale click on the previous page', async () => {
+    const { t, first, ref, open } = await dialogPage();
+    const view = /\[link: View details\]\((e\d+)/.exec(String(first.outline))![1]!;
+    await expect(open(view, 0.3)).rejects.toMatchObject({ code: 'DOM_CHECK_FAILED' });
+    expect(fixture.page.url()).toBe(`${base}/rows/1`);
+    expect(t.commands.filter(c => c.action === 'click')).toHaveLength(1);
+
+    const before = t.commands.length;
+    await expect(open(ref)).rejects.toMatchObject({ code: 'DOM_SELECTOR_NOT_FOUND' });
+    expect(t.commands.slice(before).some(c => c.action === 'click')).toBe(false);
   }, 40_000);
 
   it('reports selector cardinality through the real Bridge and reads a requested later item', async () => {

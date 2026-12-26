@@ -15,11 +15,13 @@ import {
   compileTriggerSugarEntry,
   eventPatternSegments,
   eventPatternSettings,
+  FILE_EVENT_SENT,
   matchesTriggerDispatchFilter,
   parseTriggerOn,
   recipeEventTriggerNotes,
   resolveEventPatternSettings,
   settingOfEventSegment,
+  triggerDispatchRejection,
   validateRecipeEventTriggerEntry,
   whereToDispatchFilter,
 } from '../trigger-sugar.js';
@@ -203,6 +205,38 @@ describe('matchesTriggerDispatchFilter', () => {
     expect(matchesTriggerDispatchFilter(
       { filter: { 'record.stage': 'won' } }, doorbellPayload,
     )).toBe(true);
+  });
+
+  it('D-417 slice 3 — a filter on what a file\'s name is like lets nothing through that does not say every value it names', () => {
+    const filter = { 'record.origin': 'mail_attachment', 'record.sent': false, 'record.name_shape': 'invoice.pdf' };
+    const file = { platform: 'file', record_id: 'file:1', record: { origin: 'mail_attachment', sent: false, name_shape: 'invoice.pdf' } };
+    expect(matchesTriggerDispatchFilter({ filter }, file)).toBe(true);
+    for (const name of ['origin', 'sent', 'name_shape'] as const) {
+      const { [name]: _gone, ...record } = file.record;
+      expect(matchesTriggerDispatchFilter({ filter }, { ...file, record }), name).toBe(false);
+    }
+    // A file with no name says `null`; an event without its record says nothing.
+    expect(matchesTriggerDispatchFilter({ filter }, { ...file, record: { ...file.record, name_shape: null } })).toBe(false);
+    expect(matchesTriggerDispatchFilter({ filter }, { platform: 'file', record_id: 'file:1' })).toBe(false);
+    expect(triggerDispatchRejection({ filter }, { platform: 'file', record_id: 'file:1' }))
+      .toEqual({ reason: 'payload_filter', field: 'record.origin' });
+    // Any other filter on a file passes what the event does not say, as it did.
+    expect(matchesTriggerDispatchFilter({ filter: { 'record.origin': 'mail_attachment' } }, { platform: 'file', record_id: 'file:1' })).toBe(true);
+  });
+
+  // The owner, 2026-12-22 ("yes"): before, the Sent copy of an email started every automation on received files.
+  it('⛔ D-417 — a file the owner sent in an email starts only what asks for one', () => {
+    const file = (record: Record<string, unknown>) => ({ platform: 'file', record_id: 'file:1', record: { origin: 'mail_attachment', name_shape: 'invoice.pdf', ...record } });
+    for (const row of [{}, { filter: { 'record.origin': 'mail_attachment' } }, { filter: { 'record.name_shape': 'invoice.pdf' } }, { fields: ['filename'] }]) {
+      expect(triggerDispatchRejection(row, file({ sent: true })), JSON.stringify(row)).toEqual({ reason: 'payload_filter', field: FILE_EVENT_SENT });
+      expect(matchesTriggerDispatchFilter(row, file({ sent: false })), JSON.stringify(row)).toBe(true);
+      // One that came another way says nothing of an email.
+      expect(matchesTriggerDispatchFilter(row, file({})), JSON.stringify(row)).toBe(true);
+    }
+    const asks = { filter: { [FILE_EVENT_SENT]: true } };
+    expect([true, false].map((sent) => matchesTriggerDispatchFilter(asks, file({ sent })))).toEqual([true, false]);
+    // It is a file's: another record's field of that name is its own.
+    expect(matchesTriggerDispatchFilter({}, { platform: 'mail', record_id: 'mail:1', record: { sent: true } })).toBe(true);
   });
 
   it('record_id narrowing works on EVERY source (always present)', () => {

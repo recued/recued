@@ -1084,6 +1084,7 @@ describe('D-145 PB7 — engine.decoder_unavailable failure event', () => {
       'invalid_output',
       'cooldown',
       'model_unavailable',
+      'model_refused',
       'output_limit',
     ]);
     expect(new Set(TRANSPARENCY_DECODER_UNAVAILABLE_REASONS).size).toBe(

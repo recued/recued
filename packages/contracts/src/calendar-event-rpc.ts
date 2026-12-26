@@ -1,9 +1,9 @@
+import type { CalendarEventRepeat } from './calendar-repeat.js';
 import type { CollectionRecord } from './collections.js';
 import { parseAddress, splitAddressList } from './contact.js';
-import { calendarDayMs, localDayAsDateOnly } from './due-day.js';
 import { mailRecipientInvalidReason } from './mail.js';
-import { zonedWallClockToEpochMs } from './zoned-wall-clock.js';
 import type { Task } from './work-entities.js';
+import type { PursuitDay } from './yours.js';
 
 export interface CalendarEventGuest {
   email: string;
@@ -171,6 +171,18 @@ export interface CalendarEventDetails {
   }>;
   /** The provider's complete count when the displayed list is bounded. */
   attendee_count?: number;
+  /** 2026-12-24 — the alerts set on the event itself, in minutes before it starts, the earliest first (`calendarEventAlerts`).
+   *  `[]` wants none. Absent: nothing is set on it, or a server from before that. */
+  alerts?: readonly number[];
+}
+
+/** 2026-12-24 — what alerts the owner before an event besides its own `alerts`, and who sends those. */
+export interface CalendarEventAlertSource {
+  /** Recued's alert before every event with a time (Settings, What you are notified about), in minutes; `null` when it is off. */
+  usual: number | null;
+  /** `recued`: an event of Recued's own calendar, where its own alert comes from Recued, in place of the usual one. `calendar`: its
+   *  connected calendar sends its own, and Recued the usual one as well. */
+  sent_by: 'recued' | 'calendar';
 }
 
 /** D-407 slice 5 (§4.1, Q4, Q5) — the event's *Occasion* tick, from the calendar side. Present only on a server that
@@ -202,6 +214,9 @@ export interface CalendarEventSnapshot {
   time_block_appointment?: { appointment: import('./calendar-time-block.js').CalendarTimeBlockAddress; available: boolean };
   /** D-407 slice 5 — the *Occasion* tick (`CalendarEventOccasion`); absent from an older server. */
   occasion?: CalendarEventOccasion;
+  /** 2026-12-24 — who alerts the owner before this event. Absent from an older server, which sends no alert of an event in
+   *  Recued's own calendar: the app then offers none. */
+  alert?: CalendarEventAlertSource;
   /** One-off timed event eligible for a lead-time reminder in Recued. */
   reminder_event?: import('./reminder.js').ReminderEventReference;
   /** The eligible event can also supply the deadline of a Recued task. */
@@ -237,11 +252,15 @@ export interface CalendarEventSnapshot {
     series_id: string;
     revision: string;
     remaining_count: number;
+    /** Omitted too for a series that repeats by date ("the 15th"): its dates keep no weekday to move from. */
     reschedule?: {
       /** Upcoming, still-scheduled occurrences in series order. Week offsets include skipped dates. */
       occurrences: Array<{ source_id: string; week_offset: number }>;
       previous_start_at?: number;
     };
+    /** 2026-12-24 — the event's alert can be changed, on this date or on it and every later one. Those are the dates of the whole
+     *  event, its other weekdays too: how many they are, this one included, and the weekdays (none for one that repeats by date). */
+    alert?: { count: number; days: PursuitDay[] };
   };
   /** Omitted by older servers and local editors, which support every patch field. */
   editable_fields?: Array<keyof CalendarEventPatch>;
@@ -312,8 +331,11 @@ export interface CalendarEventPatch {
    *  not: read back on the event as `marked_private` (Q8). */
   marked_private?: boolean;
   /** D-407 slice 4 — its one alert, in minutes before it, written as the provider's own; `null` for none. */
-  alert_minutes?: number | null;
+  alert_minutes?: CalendarEventAlertSetting;
 }
+/** 2026-12-24 — what an event's alert is set to: the minutes before it, `null` for none, or `'usual'` for nothing set on the event, so
+ *  the owner's usual alert comes. The last is for Recued's own calendar only: a connected one has a default of its own. */
+export type CalendarEventAlertSetting = number | null | 'usual';
 /** The most minutes before an event its alert may come: four weeks, Google's limit. */
 export const CALENDAR_EVENT_ALERT_MINUTES_MAX = 40_320;
 /** An event alert's minutes: a whole number from 0 to four weeks. */
@@ -353,12 +375,16 @@ export type CalendarLocalSeriesChangeRequest = CalendarEventDeleteRequest & { se
   | { action: 'skip' }
   | { action: 'end'; expected_series_revision: string }
   | { action: 'reschedule'; expected_series_revision: string; dates: CalendarLocalSeriesDate[] }
+  /** 2026-12-24 — the alert of this date, or with `following` of every later one too, on each of the event's weekdays. */
+  | { action: 'alert'; alert_minutes: CalendarEventAlertSetting; following?: true }
 );
 
 export interface CalendarLocalSeriesChangeResult {
   snapshot: CalendarEventSnapshot;
   cancelled_record_ids: string[];
   rescheduled_record_ids?: string[];
+  /** The dates whose alert is now the one asked for. */
+  alerted_record_ids?: string[];
 }
 
 export interface CalendarEventDeleteResult extends CalendarEventRef {
@@ -382,14 +408,19 @@ export interface CalendarEventDestination {
   /** Present only when this live destination can send and track invitations. */
   can_invite?: true;
   invitation_unavailable_reason?: string;
-  /** The verified destination can create a weekly series. */
+  /** The verified destination can repeat an event every week. */
   can_repeat_weekly?: true;
+  /** 2026-12-23 — and every month. A server from before that names none. */
+  can_repeat_monthly?: true;
 }
 
 export interface CalendarEventDestinations {
   destinations: CalendarEventDestination[];
   unavailable: Array<{ slug: string; reason: string }>;
   task_blocks_available?: true;
+  /** 2026-12-24 — Recued's alert before every event with a time, in minutes, `null` when it is off (`CalendarEventAlertSource`).
+   *  Absent from an older server: the form then offers no alert. */
+  usual_alert_minutes?: number | null;
 }
 
 /** Identity of the saved task that reserved the block. Task edits retain this key. */
@@ -435,7 +466,7 @@ export interface CalendarEventCreateRequest {
   is_all_day: boolean;
   /** Recued keeps this relationship for an explicitly scheduled, one-off timed block. */
   task?: CalendarTaskIdentity;
-  repeat?: CalendarEventWeeklyRepeat;
+  repeat?: CalendarEventRepeat;
   guests?: CalendarEventGuest[];
   /** Explicit owner intent; required together with a nonempty guest list. */
   send_invitations?: true;
@@ -444,39 +475,6 @@ export interface CalendarEventCreateRequest {
   /** D-407 slice 4 — its one alert, minutes before it; `null` for none. Absent: the calendar's own default. */
   alert_minutes?: number | null;
 }
-
-export interface CalendarEventWeeklyRepeat {
-  frequency: 'weekly';
-  /** Inclusive date in the event's time zone. */
-  until_date?: string;
-}
-
-export const normalizeCalendarEventWeeklyRepeat = (value: unknown): CalendarEventWeeklyRepeat => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Choose a weekly repeat.');
-  const { frequency, until_date } = value as Record<string, unknown>;
-  if (frequency !== 'weekly') throw new Error('Choose a weekly repeat.');
-  if (until_date === undefined) return { frequency };
-  if (typeof until_date !== 'string' || calendarDayMs(until_date) === null) throw new Error('Choose a valid repeat end date.');
-  return { frequency, until_date };
-};
-
-/** Weekly repetition inherits the DTSTART weekday and local time. A timed
- * RRULE uses a UTC cutoff, and a date-only DTSTART uses a date-only cutoff. */
-export const calendarEventWeeklyRule = (
-  repeat: CalendarEventWeeklyRepeat,
-  event: Pick<CalendarEventCreateRequest, 'start_at' | 'is_all_day' | 'timezone'>,
-): string => {
-  const rule = 'RRULE:FREQ=WEEKLY';
-  if (repeat.until_date === undefined) return rule;
-  const untilDay = calendarDayMs(repeat.until_date);
-  const firstDay = event.is_all_day ? event.start_at : localDayAsDateOnly(event.start_at, event.timezone);
-  if (untilDay === null || untilDay < firstDay) throw new Error('The repeat end date must be on or after the first event.');
-  if (event.is_all_day) return `${rule};UNTIL=${repeat.until_date.replaceAll('-', '')}`;
-  const until = zonedWallClockToEpochMs(`${repeat.until_date}T23:59:59`, event.timezone);
-  if (until === null) throw new Error('Choose a valid repeat end date.');
-  const utc = new Date(Math.max(until, event.start_at)).toISOString().slice(0, 19).replace(/[-:]/g, '');
-  return `${rule};UNTIL=${utc}Z`;
-};
 
 export interface CalendarEventCreated {
   slug: string;

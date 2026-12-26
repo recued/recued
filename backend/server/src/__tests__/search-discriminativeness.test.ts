@@ -18,7 +18,7 @@
  *  a tag-namespace special case could never have caught `or`.
  */
 import { describe, expect, it } from 'vitest';
-import { rankSearchable } from '@recued/contracts';
+import { rankSearchable, rankSearchableScored } from '@recued/contracts';
 
 type Entry = { name: string; description?: string; tags?: string[] };
 const project = (e: Entry) => e;
@@ -74,5 +74,25 @@ describe('non-discriminating term filtering', () => {
   it('does not disturb an already-precise query', () => {
     const got = rankSearchable(corpus, project, 'buildings', 200);
     expect(got.map((e) => e.name)).toEqual(['list-buildings']);
+  });
+});
+
+describe('rankSearchableScored — each ranked with the score it ranked by (D-347 §13)', () => {
+  it('ranks as rankSearchable does, scoring only the terms that discriminate', () => {
+    // `pack` matches all 100 and is dropped: `list-buildings` scores for `buildings` alone, slug 3 + description 1.
+    expect(rankSearchableScored(corpus, project, 'pack buildings', 200)).toEqual([{ item: corpus[0], score: 4 }]);
+    const tiny: Entry[] = [
+      { name: 'invoice-list', description: 'list invoices', tags: [] },
+      { name: 'invoice-send', description: 'send an invoice', tags: [] },
+    ];
+    expect(rankSearchableScored(tiny, project, 'invoice send', 10)).toEqual([
+      { item: tiny[1], score: 8 },
+      { item: tiny[0], score: 4 },
+    ]);
+    for (const query of ['pack', 'buildings or properties', 'record buildings']) {
+      expect(rankSearchableScored(corpus, project, query, 200).map((ranked) => ranked.item))
+        .toEqual(rankSearchable(corpus, project, query, 200));
+    }
+    expect(rankSearchableScored(corpus, project, 'pack', 3).map((ranked) => ranked.score)).toEqual([2, 2, 2]);
   });
 });

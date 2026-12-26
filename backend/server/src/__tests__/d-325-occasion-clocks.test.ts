@@ -120,6 +120,25 @@ describe('D-325 actual annual occasion clocks', () => {
     expect(f.history.occasions()[0]!.source_next_on).toBeNull(); expect(await b.block.listOpenAsks()).toEqual([]);
     f.at('2027-10-18T12:00Z'); await b.sender.tick(); expect(f.rows.all()).toHaveLength(1);
   });
+  it.each([
+    ['at 18:00 keeps its hours', { start_at: Date.parse('2026-10-20T18:00:00-07:00'), end_at: Date.parse('2026-10-20T20:00:00-07:00'), is_all_day: false },
+      { from: Date.parse('2026-10-20T18:00:00-07:00'), to: Date.parse('2026-10-20T20:00:00-07:00') }, undefined],
+    ['of three days keeps all three', { start_at: Date.parse('2026-10-20'), end_at: Date.parse('2026-10-23'), is_all_day: true },
+      { from: Date.parse('2026-10-20T00:00:00-07:00'), to: Date.parse('2026-10-23T00:00:00-07:00') }, '2026-10-20'],
+  ])('a yearly event %s, though its yearly clock counts the one day alone', async (_name, dates, when, day) => {
+    const zone = () => 'America/Los_Angeles'; const f = fixture(); const table = createCalendarTable({ db: f.db, slug: 'home' }); const calendars = () => [{ slug: 'home', table }];
+    table.upsert({ size_bytes: 0, event: { source_id: 'yearly', ical_uid: 'yearly', calendar_id: 'home', summary: 'Residents’ meeting', ...dates, timezone: zone(),
+      status: 'confirmed', recurrence_rule: 'FREQ=YEARLY', created_at: f.now(), updated_at: f.now() } });
+    f.declarations(declaredOccasions({ calendars, timeZone: zone, now: f.now })); await f.boot().sender.tick();
+    const query = createSituationQuery({ sources: buildSituationSources({ db: f.db, work: f.work, reminders: f.reminders, calendars, now: f.now, timeZone: zone }),
+      sourceForCollection: situationSourceAccess, now: f.now });
+    const { clusters } = await query({ time: { from: f.now(), to: f.now() + 8 * 86_400_000 } }, { owner: true,
+      grants: { isVerbOpGranted: () => true, isCollectionReadGranted: () => true, isTopicReadGranted: () => true } });
+    const items = clusters.flatMap(cluster => cluster.items);
+    // One item, with the clock among its evidence: the two were joined.
+    expect(items.map(item => [item.ref.collection, item.what.value, item.when.value, item.when_day])).toEqual([['calendar', 'Residents’ meeting', when, day]]);
+    expect(items[0]!.when.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ collection: 'occasion', field: 'rules.date' })]));
+  });
   it('keeps one occasion across years for a series whose every occurrence has its own UID, as Graph lists it', () => {
     const f = fixture();
     const declared = (year: number) => {
@@ -179,7 +198,21 @@ describe('D-325 actual annual occasion clocks', () => {
     const f = fixture(); const occasion = f.history.saveOccasion({ title: 'Summer party', month_day: '10-24', people: [], muted: false, rules: [] }, f.now());
     const b = f.boot(); await b.sender.tick();
     const ask = (await b.block.getAsk(f.points.control(f.rows.byOccasion(occasion.id)[0]!.id).current_ask_id!))!;
-    expect(ask.message.text).toMatch(/^Summer party\. /u); expect(ask.message.text).not.toContain('Summer party · Summer party');
+    expect(ask.message.text).toBe('Summer party is on Saturday 24 October.');
+  });
+  // 2026-12-24 — "Mia Reyes · birthday. next on: Sat 2 Jan. Due Sat 2 Jan.": the day twice, and a birthday is not due.
+  it('says a contact’s birthday as a sentence: ahead, the day before and on the day, and what to do before it with its own day', async () => {
+    const f = fixture(); const said = async (id: string, b: ReturnType<typeof f.boot>, index = 0) =>
+      (await b.block.getAsk(f.points.control(f.rows.byOccasion(id)[index]!.id).current_ask_id!))!.message.text;
+    // Kept private otherwise: a date with a person in it.
+    const mia = f.history.saveOccasion({ title: 'Mia Reyes · birthday', month_day: '10-24', people: ['mia'], private: false, muted: false, rules: [] }, f.now());
+    const ana = f.history.saveOccasion({ title: 'Ana birthday', month_day: '10-24', people: ['ana'], private: false, muted: false,
+      rules: [{ ...habit(), when: { kind: 'expiry', field: 'next_on', offset: { amount: 4, unit: 'days' } } }] }, f.now());
+    const b = f.boot(); await b.sender.tick();
+    expect(await said(mia.id, b)).toBe('Mia Reyes’s birthday is on Saturday 24 October.');
+    expect(await said(ana.id, b)).toBe('Buy flowers · Ana birthday. Due Tue 20 Oct. Ana birthday is on Saturday 24 October. Mark it done in Recued.');
+    f.at('2026-10-24T12:00Z'); await b.sender.tick();
+    expect(await said(mia.id, b)).toBe('Mia Reyes’s birthday is today.');
   });
   it('renames a declared occasion’s default rule with its contact', async () => {
     const f = fixture(); const contacts = createContactStore(f.db); contacts.upsertManual({ email: 'ana@example.test', name: 'Ana', birthday: '--10-24' });

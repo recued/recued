@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attachmentFilename, sendDiscordAttachment } from './attachments.js';
 import { fitText } from './fit-text.js';
+import { quotedMessage } from './quoted-message.js';
 import {
   DEFAULT_TIMEOUT_MS,
   downloadToFile,
@@ -116,6 +117,8 @@ const composeDiscordText = (msg: {
   const tail = msg.link_url ? `\n${msg.link_url}` : '';
   return `${head}${msg.text}${tail}`;
 };
+/** A message `composeDiscordText` gave a title. */
+const TITLED = /^\*\*([^\n]+)\*\*\n([\s\S]+)$/u;
 
 interface DiscordMessageEnvelope {
   id?: string;
@@ -218,6 +221,10 @@ const interactionUserId = (payload: Record<string, unknown>): string | null => {
   return null;
 };
 
+/** No preview card for a link. ⛔ To draw one, the messenger opens the address as the message arrives: before its owner has
+ *  read it, or answered what it asks. An AI may have written that address, with what it read inside it (D-419 review). */
+const NO_PREVIEW = { flags: 1 << 2 } as const;
+
 export const createDiscordTransport = (
   options: DiscordTransportOptions = {},
 ): InteractiveTransport => {
@@ -238,7 +245,7 @@ export const createDiscordTransport = (
       `${API_BASE}/channels/${encodeURIComponent(message.recipient)}/messages`,
       {
         headers: headers(message.token),
-        body: JSON.stringify({ content: fitDiscord(text),
+        body: JSON.stringify({ content: fitDiscord(text), ...NO_PREVIEW,
           ...(message.lossless ? { allowed_mentions: { parse: [], replied_user: false } } : {}),
           ...(message.delivery_id ? { nonce: message.delivery_id, enforce_nonce: true } : {}),
           ...(message.reply_to_message_id ? { message_reference: {
@@ -324,6 +331,7 @@ export const createDiscordTransport = (
         body: JSON.stringify({
           content: fitDiscord(composeDiscordText(prompt)),
           components,
+          ...NO_PREVIEW,
         }),
         timeoutMs,
         fetchImpl,
@@ -342,7 +350,7 @@ export const createDiscordTransport = (
       + `/messages/${encodeURIComponent(ref.vendor_message_id)}`,
       {
         headers: headers(ref.token),
-        body: JSON.stringify({ content: fitDiscord(ref.text), components: [] }),
+        body: JSON.stringify({ content: fitDiscord(ref.text), components: [], ...NO_PREVIEW }),
         timeoutMs,
         fetchImpl,
       },
@@ -364,7 +372,12 @@ export const createDiscordTransport = (
     if (text.length === 0 && media.length === 0) return null;
     const result: ParsedInbound = { from: a.id, text };
     const reference = env.message_reference as { message_id?: unknown } | undefined;
-    if (typeof reference?.message_id === 'string') result.reply_to_message_id = reference.message_id;
+    if (typeof reference?.message_id === 'string') {
+      result.reply_to_message_id = reference.message_id;
+      const replied = env.referenced_message as { author?: { id?: unknown }; content?: unknown; timestamp?: unknown } | null | undefined;
+      const quoted = quotedMessage(replied?.author?.id, replied?.content, TITLED, Date.parse(String(replied?.timestamp)));
+      if (quoted) result.replied_to = quoted;
+    }
     if (typeof env.id === 'string' && env.id.length > 0) {
       result.vendor_message_id = env.id;
     }

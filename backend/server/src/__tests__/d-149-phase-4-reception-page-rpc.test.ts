@@ -155,6 +155,31 @@ describe('D-149 P4 § A.5.1 — upsert round-trip', () => {
     expect(r2.last_updated_at).toBe(NOW);
   });
 
+  it('guards first creation and same-tick updates without auditing or broadcasting rejected writes', async () => {
+    const { deps, broadcasts, rows, store } = buildDeps();
+    const caller = { instance_id: 'paired-editor' };
+    const read = () => handleReceptionPageGet(deps, undefined, caller);
+    const save = (name: string, expected_revision: string | undefined) => handleReceptionPageUpsert(deps, {
+      config: { ...validConfig(), display_overrides: { ...validConfig().display_overrides, display_name: name } }, expected_revision,
+    }, caller);
+    const empty = await read();
+    await save('Studio', empty.revision);
+    await expect(save('Older setup', empty.revision)).rejects.toMatchObject({ code: 'reception_page_changed' });
+    const first = await read();
+    await save('New studio', first.revision);
+    const next = await read();
+    expect(next.last_updated_at).toBe(first.last_updated_at);
+    await expect(save('Old draft', first.revision)).rejects.toMatchObject({ code: 'reception_page_changed' });
+    expect((await read()).config?.display_overrides.display_name).toBe('New studio');
+    store.disable('__reception_page__', NOW);
+    expect(await read()).toMatchObject({ config: null, unavailable: true });
+    await expect(save('Stale', next.revision)).rejects.toMatchObject({ code: 'reception_page_changed' });
+    await expect(save('New', empty.revision)).rejects.toMatchObject({ code: 'reception_page_changed' });
+    expect(store.loadReceptionPageConfigForSettings()?.display_overrides.display_name).toBe('New studio');
+    expect(broadcasts).toHaveLength(2);
+    expect(rows).toHaveLength(2);
+  });
+
   it('get after upsert reads back the stored config', async () => {
     const { deps } = buildDeps();
     const cfg = validConfig();

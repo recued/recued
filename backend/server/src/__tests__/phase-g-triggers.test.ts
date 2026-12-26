@@ -142,6 +142,30 @@ describe('event triggers — rpc handler', () => {
     expect(res.trigger.enabled).toBe(true);
   });
 
+  it('D-417 slice 3 — create takes a filter with a pattern, and refuses one it could not match on', async () => {
+    const store = createEventTriggersStore(db);
+    let made = 0;
+    const deps = { store, genId: () => `t-${made += 1}`, now: () => 1_000 };
+    const create = (extra: Record<string, unknown>) => handleTriggersCreate(deps,
+      { recipe_id: 'r-1', publisher_id: 'local', pattern: 'data.file.received.file.created', ...extra } as never);
+    const filter = { 'record.origin': 'mail_attachment', 'record.sent': false, 'record.pages': 2 };
+    const { trigger } = await create({ filter });
+    expect(trigger.filter).toEqual(filter);
+    expect(store.get('t-1')?.filter).toEqual(filter);
+    // Without one, every event of the pattern, as before.
+    expect((await create({})).trigger.filter ?? null).toBeNull();
+
+    for (const wrong of [null, [], {}, 'record.origin', { 'record.origin': ['a'] }, { 'record.origin': { equal: 'a' } }, { 'record.origin': null },
+      { 'record..origin': 'a' }, { 'record.origin ': 'a' }, { '__proto__.x[0]': 'a' }, { ['r'.repeat(201)]: 'a' }, { 'record.origin': 'a'.repeat(2001) },
+      { 'record.pages': Number.NaN }, Object.fromEntries(Array.from({ length: 51 }, (_, n) => [`record.f${n}`, 'a']))]) {
+      await expect(create({ filter: wrong }), JSON.stringify(wrong)?.slice(0, 80)).rejects.toMatchObject({ code: 'bad_request' });
+    }
+    // The shorthand narrows with `where`.
+    await expect(handleTriggersCreate(deps, { recipe_id: 'r-1', publisher_id: 'local', on: 'mail_fact.bill', filter } as never))
+      .rejects.toMatchObject({ code: 'bad_request', message: expect.stringContaining('narrow an `on` with `where`') });
+    expect(store.list()).toHaveLength(2);
+  });
+
   it('update 404s for a missing trigger_id', async () => {
     const store = createEventTriggersStore(db);
     await expect(
@@ -519,6 +543,50 @@ describe('event triggers — dispatcher', () => {
       bus.emit(dealEvent()); // reconciler-style: record_id + at only
       await new Promise((r) => setImmediate(r));
       expect(runRecipe).toHaveBeenCalledOnce();
+    });
+
+    it('D-417 slice 3 — starts on the file its filter names, and on none whose event does not say what its name is like', async () => {
+      const store = createEventTriggersStore(db);
+      const bus = createWarehouseEventBus();
+      const runRecipe = vi.fn().mockResolvedValue(undefined);
+      store.create({ trigger_id: 't-file', recipe_id: 'r-1', publisher_id: 'local', pattern: 'data.file.received.file.created', enabled: true,
+        created_at: 1_000, origin: 'user',
+        filter: { 'record.origin': 'mail_attachment', 'record.name_shape': 'invoice #.pdf' } });
+      const dispatcher = createEventTriggerDispatcher({ bus, store, runtime: { runRecipe } });
+      dispatcher.rebuild();
+      const file = (record: Record<string, unknown> | undefined, n: number) => ({ platform: 'file', slug: 'received', entity_type: 'file',
+        event_kind: 'created' as const, record_id: `file:${n}`, at: 9_000 + n, ...(record !== undefined ? { record } : {}) });
+      const invoice = { origin: 'mail_attachment', sent: false, name_shape: 'invoice #.pdf' };
+      bus.emit(file(undefined, 1));
+      bus.emit(file({ origin: 'mail_attachment', sent: false }, 2));
+      bus.emit(file({ ...invoice, name_shape: 'photo #.jpg' }, 3));
+      bus.emit(file({ ...invoice, sent: true }, 4));
+      await new Promise((r) => setImmediate(r));
+      expect(runRecipe).not.toHaveBeenCalled();
+      bus.emit(file(invoice, 5));
+      await new Promise((r) => setImmediate(r));
+      expect(runRecipe).toHaveBeenCalledOnce();
+    });
+
+    it('⛔ D-417 — on a file the owner sent, starts no automation but one that asks for them, with a filter or without', async () => {
+      const store = createEventTriggersStore(db);
+      const bus = createWarehouseEventBus();
+      const runRecipe = vi.fn().mockResolvedValue(undefined);
+      for (const [recipe_id, filter] of [['any', undefined], ['by-email', { 'record.origin': 'mail_attachment' }], ['sent', { 'record.sent': true }]] as const) {
+        store.create({ trigger_id: `t-${recipe_id}`, recipe_id, publisher_id: 'local', pattern: 'data.file.**.created', enabled: true,
+          created_at: 1_000, origin: 'user', ...(filter !== undefined ? { filter } : {}) });
+      }
+      const dispatcher = createEventTriggerDispatcher({ bus, store, runtime: { runRecipe } });
+      dispatcher.rebuild();
+      const started = async (n: number, sent: boolean): Promise<string[]> => {
+        runRecipe.mockClear();
+        bus.emit({ platform: 'file', slug: 'received', entity_type: 'file', event_kind: 'created', record_id: `file:${n}`, at: 9_000 + n,
+          record: { origin: 'mail_attachment', sent } });
+        await new Promise((r) => setImmediate(r));
+        return runRecipe.mock.calls.map(([call]) => (call as { recipe_id: string }).recipe_id).sort();
+      };
+      expect(await started(1, false)).toEqual(['any', 'by-email']);
+      expect(await started(2, true)).toEqual(['sent']);
     });
 
     it('fields gate blocks a poll event whose changed_fields miss, and record_id narrowing blocks every source', async () => {

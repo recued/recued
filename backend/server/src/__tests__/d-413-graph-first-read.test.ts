@@ -47,6 +47,8 @@ const outlook = (mail: Record<string, GraphMessagePayload[]>, options: {
   gone?: string[];
   failing?: string[];
   ignoreFilter?: boolean;
+  /** The folders its config names; every one of `mail` by default. */
+  named?: { folder_filter?: string[]; sent_mail?: boolean };
 } = {}) => {
   const calls: string[] = [];
   const fetcher: HttpFetcher = async (url) => {
@@ -79,9 +81,10 @@ const outlook = (mail: Record<string, GraphMessagePayload[]>, options: {
     return reply(404, 'nope');
   };
   const folders = Object.keys(mail);
+  const named = options.named ?? { folder_filter: folders };
   const provider = createGraphProvider({
     slug: 'work',
-    config: () => ({ account_slug: 'work', backfill_days: 45, poll_seconds: 30, folder_filter: folders }),
+    config: () => ({ account_slug: 'work', backfill_days: 45, poll_seconds: 30, ...named }),
     accountStore: store({ 'graph.work.access_token': 'at', 'graph.work.expires_at': String(Date.now() + 3_600_000),
       'graph.work.refresh_token': 'rt',
       ...Object.fromEntries(folders.map((f) => [`graph.work.delta_link.headers_v1.${f}`, `${BASE}/me/mailFolders/${f}/messages/delta?$deltatoken=x`])) }),
@@ -122,6 +125,24 @@ const read = async (g: ReturnType<typeof outlook>, held: Held, opts: { stopAt?: 
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const windowOf = (from: number, to: number) => `receivedDateTime ge ${iso(from)} and receivedDateTime lt ${iso(to)}`;
+
+describe('an Outlook mailbox\'s sent mail (2026-12-24)', () => {
+  const mail = () => ({ inbox: [msg('i1', 2)], sentitems: [msg('s1', 3)] });
+  const readBy = async (named: { folder_filter?: string[]; sent_mail?: boolean }, held: Record<string, GraphMessagePayload[]> = mail()) => {
+    const g = outlook(held, { named });
+    const { stored } = await read(g, new Map());
+    return { stored: stored.sort(), folders: [...new Set(g.listings().map((l) => l.folder))], sent: g.provider.sentMail };
+  };
+  it('comes in beside the inbox where it was asked for, and once where its owner named it', async () => {
+    await expect(readBy({ sent_mail: true })).resolves.toEqual({ stored: ['i1', 's1'], folders: ['inbox', 'sentitems'], sent: 'on' });
+    await expect(readBy({ folder_filter: ['SentItems', 'inbox'], sent_mail: true }, { inbox: [msg('i1', 2)], SentItems: [msg('s1', 3)] }))
+      .resolves.toEqual({ stored: ['i1', 's1'], folders: ['SentItems', 'inbox'], sent: 'on' });
+  });
+  it('stays out where it was not, and the mailbox says so', async () => {
+    await expect(readBy({})).resolves.toEqual({ stored: ['i1'], folders: ['inbox'], sent: 'off' });
+    await expect(readBy({ folder_filter: ['inbox'] })).resolves.toMatchObject({ stored: ['i1'], sent: 'off' });
+  });
+});
 
 describe('D-413 slice 2 — an Outlook first read', () => {
   it('lists ids a month at a time, newest month first across the folders, before it reads anything', async () => {

@@ -103,10 +103,10 @@ export const createProjectConversations = (deps: MailConversationReadDeps & {
     const unread = thread_id === null ? latest : mailbox.list({
       platform: 'mail', slug, filters: { thread_id, is_read: false }, limit: 1,
     })[0];
-    const { subject, from, received_at, snippet, record_id } = mailConversationItem(latest);
+    const { subject, from, sender_name, received_at, snippet, record_id } = mailConversationItem(latest);
     return { ...link, latest: {
       email: { slug, record_id, conversation: { thread_id, incarnation, ...(single ? { single_message: single } : {}) } },
-      subject, from, received_at, snippet,
+      subject, from, ...(sender_name !== undefined ? { sender_name } : {}), received_at, snippet,
       unread: !!unread && mailConversationThreadId(unread) === thread_id && unread.hot_fields.is_read === false,
     } };
   };

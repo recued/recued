@@ -5,25 +5,18 @@
  *  the two places it must NOT, both of which are inversions of a sibling.
  */
 
+import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { piiEgress } from '@recued/gateway';
 
-import {
-  aliasCasePromptForAuthoring,
-  DRAFT_EGRESS_MAX_ROWS,
-  type CaseDraftEgressDeps,
-} from '../execution-case-draft-egress.js';
+import { aliasCasePromptForAuthoring, type CaseDraftEgressDeps } from '../execution-case-draft-egress.js';
+import { createChatPiiSlotOrderingSeeder } from '../chat-pii-slot-ordering.js';
+import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 
 const PROMPT = 'email Delphine Rowntree the quarterly report';
 
 const deps = (over: Partial<CaseDraftEgressDeps> = {}): CaseDraftEgressDeps => ({
-  harvest: (async () => ({
-    rows: [{
-      candidates: [
-        { value: 'Delphine Rowntree', kind: 'name' as const },
-      ],
-    }],
-  })) as unknown as CaseDraftEgressDeps['harvest'],
+  candidates: async () => [{ value: 'Delphine Rowntree', kind: 'name' }],
   ledgers: piiEgress.createSessionLedgerStore(),
   ...over,
 });
@@ -54,23 +47,13 @@ describe('D-219 — the request reaches the authoring model aliased', () => {
     expect(result.prompt.startsWith('email pii.')).toBe(true);
   });
 
-  it('harvests the session\'s OWN rows, within the declared bounds', async () => {
+  it('reads the session\'s OWN rows', async () => {
     // ⚠ X1 governs the PII layer reading OTHER sessions. The ledger, the
-    // harvest and the text are all one session here, which is the same
+    // values and the text are all one session here, which is the same
     // own-session read the slot-ordering seeder already performs.
-    const harvest = vi.fn(
-      async (_input: { session_id: string; max_rows: number }) =>
-        ({ rows: [] }),
-    );
-    await aliasCasePromptForAuthoring(
-      deps({ harvest: harvest as never }),
-      { session_id: 's-target', prompt: PROMPT },
-    );
-    expect(harvest).toHaveBeenCalledTimes(1);
-    expect(harvest.mock.calls[0]![0]).toMatchObject({
-      session_id: 's-target',
-      max_rows: DRAFT_EGRESS_MAX_ROWS,
-    });
+    const candidates = vi.fn(async (_session_id: string) => []);
+    await aliasCasePromptForAuthoring(deps({ candidates }), { session_id: 's-target', prompt: PROMPT });
+    expect(candidates.mock.calls).toEqual([['s-target']]);
   });
 
   it('seeds the numbering so an alias means the same person as in the transcript', async () => {
@@ -85,25 +68,65 @@ describe('D-219 — the request reaches the authoring model aliased', () => {
   });
 });
 
+describe('D-219 — a chat that used a tool, as the server keeps it', () => {
+  it('sends its request, with the name only the tool\'s answer knew masked', async () => {
+    // Every learned job has tool calls. From 2026-09-04 to 2026-12-25 a chat with one counted as not
+    // read whole, so no request was ever sent, and each draft was written without it.
+    const db = new Database(':memory:');
+    try {
+      ensureChatSchema(db);
+      const store = createChatStore(db);
+      store.createSession({ id: 's1', now: 1 });
+      const row = {
+        session_id: 's1', turn_id: 't1', target_server: 'self' as const,
+        picker_at_send: {
+          display_name: 'Self', signature: { server_kind: 'recued' as const, version: '1', instance_id: 'draft' },
+        },
+        model_used: { provider: 'test', model_id: 'test/model' },
+        execution_source: {
+          channel: 'chat' as const, actor: 'user_self' as const, chat_session_id: 's1', user_id: 'local',
+        },
+      };
+      await store.appendMessage({ ...row, id: 'ask', role: 'user', content: PROMPT, ts: 10 });
+      const call = await store.toolCalls!.start({
+        ...row, id: 'call', role: 'tool', tool_name: 'contact.search', content: 'contact.search', ts: 11,
+      });
+      await store.appendMessage({
+        ...row, id: `${call}:result`, role: 'tool', content: 'contact.search: Delphine Rowntree', ts: 12,
+        tool_call_settlements: [{ message_id: call, state: 'succeeded' }],
+        retained_alias_candidates: [{ value: 'Delphine Rowntree', kind: 'name' }],
+      });
+      await store.finalizeMessageSource!({ session_id: 's1', message_id: 'ask', candidates: [] });
+      expect(await aliasCasePromptForAuthoring(
+        deps({ candidates: store.readAliasCandidates!, seedSlotOrdering: createChatPiiSlotOrderingSeeder({ store }) }),
+        { session_id: 's1', prompt: PROMPT },
+      )).toEqual({ prompt: 'email pii.Person1 the quarterly report', aliased: true });
+    } finally { db.close(); }
+  });
+});
+
 describe('D-219 — the two inversions', () => {
-  it('⛔ FAILS CLOSED when the harvest fails — never the raw text', async () => {
+  it('⛔ FAILS CLOSED when the chat could not be read whole — never the raw text', async () => {
     // ⛔⛔ THE INVERSION. `createChatPiiSlotOrderingSeeder` fails OPEN by
     // design: an unseeded ledger degrades legibility and gates no leak. Here
-    // the harvest IS the protection, so "we could not tell which spans are
-    // personal" must never resolve to "send it anyway".
-    for (const harvest of [
-      (async () => { throw new Error('vault locked'); }),
-      (async () => { throw new Error('store gone'); }),
+    // the values ARE the protection, so "we could not tell which spans are
+    // personal" must never resolve to "send it anyway". A gap (undefined) is
+    // such a case too: the aliaser finds no name by itself, so one it was not
+    // given would go out as it is, reported as `aliased: true`.
+    for (const candidates of [
+      async () => { throw new Error('vault locked'); },
+      async () => { throw new Error('store gone'); },
+      async () => undefined,
     ]) {
       const result = await aliasCasePromptForAuthoring(
-        deps({ harvest: harvest as never }),
+        deps({ candidates }),
         { session_id: 's1', prompt: PROMPT },
       );
       expect(result.aliased).toBe(false);
       expect(result.prompt).toBe('');
       expect(result.prompt).not.toMatch(/delphine|rowntree/iu);
     }
-    // The permitting witness: a WORKING harvest still yields the text, so this
+    // The permitting witness: a WORKING read still yields the text, so this
     // cannot pass against a build that returns nothing unconditionally.
     const ok = await aliasCasePromptForAuthoring(
       deps(), { session_id: 's1', prompt: PROMPT },
@@ -134,49 +157,5 @@ describe('D-219 — the two inversions', () => {
       deps(), { session_id: 's1', prompt: '   ' },
     );
     expect(result).toEqual({ prompt: '', aliased: true });
-  });
-});
-
-describe('D-219 — a PARTIAL harvest is a failure, not a weaker success', () => {
-  it('⛔ fails closed when the scan was truncated', async () => {
-    // ⛔⛔ CODEX FOUND THIS, AND MY OWN TESTS MISSED IT because they only
-    // exercised a THROWN harvest. A scan truncated at 256 rows / 1 MiB / 250 ms
-    // — or one whose row failed finalization — RETURNS SUCCESSFULLY with that
-    // row's candidates absent. The aliaser is seed-driven with no fresh-value
-    // discovery, so an unlisted address is simply not aliased: the request went
-    // out byte-for-byte RAW while reporting `aliased: true`.
-    //
-    // The store's own contract names the rule: a cutoff "weakens enhancement
-    // coverage but NEVER MAKES RETURNED RAW BYTES ELIGIBLE FOR EGRESS".
-    const result = await aliasCasePromptForAuthoring(
-      deps({
-        harvest: (async () => ({
-          // Note the candidate IS present — this is not a no-match case. The
-          // point is that a partial scan cannot vouch for what it did NOT read.
-          rows: [{ candidates: [{ value: 'Delphine Rowntree', kind: 'name' }] }],
-          partial: true,
-        })) as never,
-      }),
-      { session_id: 's1', prompt: PROMPT },
-    );
-    expect(result.aliased).toBe(false);
-    expect(result.prompt).toBe('');
-  });
-
-  it('the permitting witness: a COMPLETE harvest still aliases and returns', async () => {
-    // Without this the test above passes against a build that refuses
-    // everything — which would silently disable the whole feature.
-    const result = await aliasCasePromptForAuthoring(
-      deps({
-        harvest: (async () => ({
-          rows: [{ candidates: [{ value: 'Delphine Rowntree', kind: 'name' }] }],
-          partial: false,
-        })) as never,
-      }),
-      { session_id: 's1', prompt: PROMPT },
-    );
-    expect(result.aliased).toBe(true);
-    expect(result.prompt).not.toMatch(/delphine|rowntree/iu);
-    expect(result.prompt).toMatch(/pii\./u);
   });
 });

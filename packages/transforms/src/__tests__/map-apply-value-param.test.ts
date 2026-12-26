@@ -87,6 +87,8 @@ describe('apply-mode value-param injection (the heal pins)', () => {
       join: 'array',
       // Reads a whole event; `map` hands it the row when no `field` is named.
       event_when: 'event',
+      // The same, for a row's amount and the field that names its currency.
+      amount_text: 'row',
     });
     for (const [target, param] of Object.entries(APPLY_VALUE_PARAM)) {
       expect(TRANSFORM_SCHEMAS[target], `schema for ${target}`).toBeDefined();

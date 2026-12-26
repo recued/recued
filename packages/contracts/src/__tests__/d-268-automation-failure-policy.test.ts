@@ -68,7 +68,7 @@ describe('D-268 classifyAutomationFailure', () => {
     // `packages/engine/src/types.ts`: "Zero-retry policy: the user decides when
     // to re-run, manually." There is no step-level retry, so without this bucket
     // Recued would retry nothing at all.
-    it.each(['NETWORK_ERROR', 'API_RATE_LIMITED', 'API_SERVER_ERROR', 'STEP_TIMEOUT'])(
+    it.each(['NETWORK_ERROR', 'API_RATE_LIMITED', 'API_SERVER_ERROR', 'STEP_TIMEOUT', 'API_REFUSED'])(
       '%s runs to the breaker',
       (code) => {
         expect(classifyAutomationFailure({ code })).toEqual({

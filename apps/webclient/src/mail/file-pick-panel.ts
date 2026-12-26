@@ -117,7 +117,7 @@ const openFilePickPanel = async (
         const already = !!version_id && attached.has(version_id);
         const choice = !already && version_id && content_hash && selection_revision
           ? { message: { record_id, file_id, content_hash, selection_revision } } : undefined;
-        const description = (item.from || 'Unknown sender') + ' · ' + formatClientDateTime(item.received_at);
+        const description = (item.from || 'Unknown sender') + ' · ' + formatClientDateTime(item.received_at, { includeSeconds: false });
         option(item.filename, description, version_id, choice, already ? 'Already attached' : item.unavailable_reason);
       }
       feedback.textContent = threadLoading ? 'Checking saved attachments…' : threadError ? ''

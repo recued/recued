@@ -138,3 +138,27 @@ it('refuses to overwrite a newer recovery revision when keeping late edits for l
   expect(checkpoint.keepForLater()).toBe(false); expect(checkpoint.id()).toBe(row.id); expect(store.get(row.id)).toEqual(newer);
   checkpoint.suspend(); expect(store.get(row.id)).toEqual(newer);
 });
+
+it('keeps a repeating draft as it was chosen, and its request as it was sent', () => {
+  const row = pending(), repeat = { frequency: 'monthly' as const, on: [{ nth: 3, weekday: 'mon' as const }] };
+  const repeating = (draftRepeat: object, sent: object) => parseCalendarRecovery({ ...row, values: { ...row.values,
+    draft: { ...row.values.draft, repeat: draftRepeat }, request: { ...row.values.request!, repeat: sent } } }, now);
+  // 1 November 2026 is a first Sunday, whatever Monday it was chosen on.
+  const first = { frequency: 'monthly', on: [{ nth: 1, weekday: 'sun' }] };
+  expect(repeating(repeat, first)?.values).toMatchObject({ draft: { repeat }, request: { repeat: first } });
+  expect(repeating(repeat, repeat)).toBeNull();
+  expect(repeating({ ...repeat, on: [] }, first)).toBeNull();
+  // A draft from before an event could repeat every month.
+  expect(repeating({ frequency: 'weekly', until_date: '2026-12-01' }, { frequency: 'weekly', until_date: '2026-12-01' })?.values.request).toMatchObject({ repeat: { frequency: 'weekly', until_date: '2026-12-01' } });
+});
+
+it('2026-12-24: keeps the alert chosen, and a pending save only with that very alert', () => {
+  const row = pending(), withAlert = (alert: unknown, sent?: unknown) => parseCalendarRecovery({ ...row, values: { ...row.values,
+    draft: { ...row.values.draft, ...(alert === undefined ? {} : { alert }) }, request: { ...row.values.request, ...(sent === undefined ? {} : { alert_minutes: sent }) } } }, now);
+  expect(withAlert('30', 30)?.values).toMatchObject({ draft: { alert: '30' }, request: { alert_minutes: 30 } });
+  expect(withAlert('none', null)?.values.request?.alert_minutes).toBeNull();
+  expect(withAlert(undefined)?.values.draft).not.toHaveProperty('alert');
+  for (const [alert, sent] of [['30', 15], ['30', undefined], [undefined, 30], ['none', undefined], ['none', 0], ['soon', undefined], ['', undefined], [30, 30], ['40321', 40321]]) {
+    expect(withAlert(alert, sent)).toBeNull();
+  }
+});

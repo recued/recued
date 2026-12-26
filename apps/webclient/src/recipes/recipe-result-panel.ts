@@ -34,6 +34,7 @@
 
 
 import type {
+  AmountCurrency,
   RecipeOutputAction,
   RecipeRunnabilityEntry,
   ResolvedFilterDescriptor,
@@ -44,26 +45,46 @@ import type {
   TableColumnControl,
 } from '@recued/contracts';
 import {
-  isResolvedRecordColumnsDescriptor, NUMERIC_FIELD_KINDS, tableColumnInputType,
+  humanizeAskField, isResolvedRecordColumnsDescriptor, tableColumnInputType,
 } from '@recued/contracts';
 import { copyRecipeRunSummary, renderRecipeRunSummary, RUN_SUMMARY_COPY_ATTR } from './recipe-run-summary.js';
 import type { RunReviewWorkspace } from '../shell/route.js';
 import { renderRunNeedsOffer } from '../shell/run-needs-offer.js';
 import { RUN_REVIEW_LABEL, RUN_REVIEW_LINK_ATTR, runReviewHref } from '../logs/run-review.js';
 import {
+  answerParts,
+  listNotice,
+  moreFields,
+  type AnswerColumn,
+  hasLongText,
+  phoneTextClass,
+  displayText,
+  formatCardValue,
   formatValue,
+  orDash,
+  readableTime,
   renderAiAnalysisBlock,
   renderCopyableBlock,
   renderJsonBlock,
   renderLinkButtonBlock,
   renderRecordFieldsBlock,
+  renderWebLink,
+  saysNothing,
+  skippedResultSection,
+  withoutTechnicalRows,
+  type WithoutTechnicalRows,
   // The one reader of a column's path, shared with the reception table block
   // and the server's text output so the three cannot disagree again.
+  cellCurrency,
+  isNumericColumn,
   tableFieldValue,
+  TABLE_EDGES,
+  tableEdgeStyles,
 } from '@recued/renderer';
 import {
   e,
   formatRecipeRunFacts,
+  incompleteRunLabel,
   runFailureReason,
   canSubmitTableEdit,
   formatClientDateTime,
@@ -100,6 +121,13 @@ import {
   renderProvenance,
   renderReferenceIdentity,
 } from '@recued/ui-shared';
+import { aiAnalysisStyles } from '@recued/ui-shared/markdown';
+import {
+  RESULT_CODES_TOGGLE_ATTR,
+  resultCodeColumns,
+  resultCodesShown,
+} from './result-code-columns.js';
+import { deliveryNote } from './delivery-note.js';
 
 
 /** The host attribute every surface embedding the panel must stamp on its
@@ -299,12 +327,95 @@ ${REFERENCE_PROVENANCE_STYLES}
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-label {
   color: var(--fg-muted);
 }
+/* A web address (\`web-link.ts\`). With the padding, all of a table row's height opens it. */
+[${RECIPE_RESULT_HOST_ATTR}] .web-link {
+  display: inline-block;
+  margin-block: -6px;
+  padding-block: 6px;
+  color: var(--accent);
+}
+/* A tap in passing must not open another site on a screen on a wall. */
+[${RESULT_DISPLAY_MODE_ATTR}] .web-link {
+  color: inherit;
+  text-decoration: none;
+  pointer-events: none;
+}
+/* A record has a line for each of its fields (\`plain-words.ts\`). */
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-value {
+  white-space: pre-line;
+}
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-value {
   color: var(--fg);
   overflow-wrap: anywhere;
 }
+/* A browser moves a \`dd\` in by 40 px, which a phone has not got. */
+[${RECIPE_RESULT_HOST_ATTR}] dd.recipes-result-value {
+  margin: 0;
+}
+[${RECIPE_RESULT_HOST_ATTR}] p.recipes-result-value {
+  margin: 0;
+  font-size: 12px;
+}
+/* A service's whole answer: its tables and its other fields, one under the other. */
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-answer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-answer h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+}
+/* Keep the extra fields in the first readable cell and within reach on a narrow screen. */
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-more summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  padding-block: 6px;
+  white-space: nowrap;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-more .recipes-result-list {
+  width: min(16rem, 56vw);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-more .recipes-result-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+/* A page inspection can return 40,000 characters. Keep the rest of the answer
+   and the run controls close by, with the complete text in reach of the keyboard. */
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-reading,
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table-wrap.is-long {
+  max-height: min(46vh, 32rem);
+  overflow: auto;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-reading {
+  display: block;
+  box-sizing: border-box;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-reading:focus-visible,
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table-wrap.is-long thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  z-index: 1;
+}
+/* The room below keeps the ring around a link in the last row whole. */
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table-wrap {
   overflow-x: auto;
+  padding-bottom: 4px;
 }
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table {
   width: 100%;
@@ -321,6 +432,20 @@ ${REFERENCE_PROVENANCE_STYLES}
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table th {
   color: var(--fg-muted);
   font-weight: 650;
+}
+/* D-282 B7. A column of nothing but codes is drawn and left out by this one
+   rule until its tick is set, so the tick needs no second painting. */
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-codes:not(:has([${RESULT_CODES_TOGGLE_ATTR}]:checked)) .is-code {
+  display: none;
+}
+[${RECIPE_RESULT_HOST_ATTR}] .recipes-result-codes-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
 }
 /* A grouped table stays ONE table — the group row is a heading inside the body,
    not a second table and not a column. It has to read as a break in the list
@@ -394,6 +519,10 @@ ${REFERENCE_PROVENANCE_STYLES}
 [${RESULT_DISPLAY_MODE_ATTR}] .recipes-result-table-wrap {
   scrollbar-width: none;
 }
+/* Nobody at a screen on a wall copies an id. */
+[${RESULT_DISPLAY_MODE_ATTR}] .recipes-result-codes-toggle {
+  display: none;
+}
 [${RECIPE_RESULT_HOST_ATTR}]:fullscreen {
   background: var(--bg-default);
   color: var(--fg-default);
@@ -437,6 +566,7 @@ ${REFERENCE_PROVENANCE_STYLES}
   gap: 10px;
 }
 [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-grid .recipes-result-table-wrap {
+  --table-edge-room: 0px;
   max-height: min(62vh, 640px);
   overflow: auto;
   border: 1px solid var(--border);
@@ -707,20 +837,8 @@ ${REFERENCE_PROVENANCE_STYLES}
   padding-left: 20px;
   overflow-wrap: anywhere;
 }
-[${RECIPE_RESULT_HOST_ATTR}] .ai-json {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  margin: 0;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: 12px/1.45 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-}
+${aiAnalysisStyles(`[${RECIPE_RESULT_HOST_ATTR}] .ai-block`)}
+${tableEdgeStyles(`[${RECIPE_RESULT_HOST_ATTR}]:not([${RESULT_DISPLAY_MODE_ATTR}]) :is(.recipes-result-table-wrap, .ai-block .ai-table)`)}
 /* Shared-block label/value list (\`packages/renderer\` summary + record_fields).
    This panel renders summary / table / checklist with its OWN
    \`recipes-result-*\` markup, but delegates record_fields to the shared block.
@@ -917,6 +1035,20 @@ ${REFERENCE_PROVENANCE_STYLES}
     grid-template-columns: 1fr;
     gap: 2px;
   }
+  /* In a table that scrolls, each column shrinks to its longest word: a sentence stood one word to a line. With this a day with its
+     time takes two lines, and a comment three or four. */
+  [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table .is-text {
+    min-width: 12ch;
+  }
+  [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table .is-long-text {
+    min-width: 24ch;
+  }
+  /* A thumb needs the height, as the next row has a link too. The name of a site can be longer than the screen is wide. */
+  [${RECIPE_RESULT_HOST_ATTR}] .recipes-result-table .web-link {
+    min-height: 44px;
+    max-width: 36ch;
+    overflow-wrap: break-word;
+  }
 }
 @media (max-width: 520px) {
   [${RECIPE_RESULT_HOST_ATTR}] .copy-btn {
@@ -1034,6 +1166,7 @@ export interface RecipeResultPanelPresentation {
   readonly heading?: string | null;
   /** Render recipe ids, origin, and source recipe. Default true. */
   readonly show_provenance?: boolean;
+  readonly provenance_in_summary?: boolean;
   /** Render duration and engine step count beside status. Default true. */
   readonly show_run_metrics?: boolean;
   /** Use concise app navigation copy instead of "Return to X result". */
@@ -1046,10 +1179,14 @@ export interface RecipeResultPanelPresentation {
 }
 
 export type RenderedOutputSection = {
+  readonly list_note?: string;
+  readonly list_setting?: string;
   type: string;
   data: unknown;
   label?: unknown;
   source?: unknown;
+  answerExtras?: readonly AnswerColumn[];
+  partial?: boolean;
 } & Record<string, unknown>;
 
 export type { RecipeOutputAction } from '@recued/contracts';
@@ -1402,18 +1539,18 @@ export const findResultTableSelect = (
 ): ResultTableSelect | null =>
   resultTableSelects(result, recipeId).find((entry) => entry.key === key) ?? null;
 
-const displayValue = (value: unknown): string => {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return String(value);
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+const displayValue = (value: unknown): string => displayText(value, readableTime);
+const textOrLink = (text: string): string => renderWebLink(text) ?? e(text);
+
+const readingRegion = (label: string): string => `role="region" aria-label="${e(label)}" tabindex="0"`;
+
+/** Keep short answers in the normal reading order. A dozen short lines can fill
+ *  a phone as readily as a long paragraph. */
+const readingText = (text: string, label: string): string => {
+  if (text.length < 600 && text.split(/\r\n?|\n/u, 13).length <= 12) return e(text);
+  return `<span class="recipes-result-reading" ${readingRegion(label)}>${e(text)}</span>`;
 };
+const answerText = (text: string, label: string): string => renderWebLink(text) ?? readingText(text, label);
 
 type ResultFileArtifactValidation =
   | { ok: true; artifact: ResultFileArtifact }
@@ -1555,6 +1692,8 @@ const displayResultFileMoney = (
   return `${amountMinor.toLocaleString('en-US')} ${currency.toUpperCase()} in the smallest coins`;
 };
 
+/** What stands over a section: its own heading, else what it is to a reader. ⛔ "Table", "Text" and "Copyable" name how a section is
+ *  drawn, which anyone sees, so a section with nothing else to say has no heading. */
 const sectionTitle = (section: RenderedOutputSection): string => {
   if (typeof section.label === 'string' && section.label.trim().length > 0) {
     return section.label;
@@ -1567,15 +1706,14 @@ const sectionTitle = (section: RenderedOutputSection): string => {
     case 'summary':
       return 'Summary';
     case 'table':
-      return 'Table';
+    case 'copyable':
+      return '';
     case 'checklist':
       return 'Checklist';
-    case 'copyable':
-      return 'Copyable';
     case 'ai_analysis':
       return 'What the AI found';
     case 'text':
-      return 'Text';
+      return section.data !== null && typeof section.data === 'object' ? 'Details' : '';
     case 'button':
       return 'Actions';
     case 'file_artifact':
@@ -1986,23 +2124,28 @@ const renderFileArtifactResultSection = (
     .join('')}</div>`;
 };
 
+/** The currency a result names beside an amount: a code, or `null` for one that could not be found out. */
+const amountCurrency = (value: unknown): AmountCurrency => (value === null || typeof value === 'string' ? value : undefined);
+
 const renderSummaryResultSection = (
   section: RenderedOutputSection,
+  renderValue: (text: string, label: string) => string = textOrLink,
 ): string => {
   const data = asRecord(section.data);
   const fields = Array.isArray(data?.fields) ? data.fields : [];
-  if (fields.length === 0) {
-    return `<pre class="recipes-result-pre">${e(displayValue(section.data))}</pre>`;
-  }
+  if (fields.length === 0) return '<p class="recipes-detail-note">Nothing came back.</p>';
   return `
     <dl class="recipes-result-list">
       ${fields.map((field) => {
         const row = asRecord(field);
         if (row === null) return '';
+        const label = displayValue(row.label);
+        const value = readableTime(typeof row.format === 'string'
+          ? formatCardValue(row.value, row.format, amountCurrency(row.currency), readableTime) : displayValue(row.value));
         return `
           <div class="recipes-result-row">
-            <dt class="recipes-result-label">${e(displayValue(row.label))}</dt>
-            <dd class="recipes-result-value">${e(displayValue(row.value))}</dd>
+            <dt class="recipes-result-label">${e(label)}</dt>
+            <dd class="recipes-result-value">${renderValue(orDash(value), label)}</dd>
           </div>
         `;
       }).join('')}
@@ -2041,6 +2184,9 @@ interface ResultTableColumn {
   numeric: boolean;
   type: 'text' | 'action';
   format: string | undefined;
+  /** Of an authored money column: its currency, and the field of a row that holds that row's own. */
+  currency?: AmountCurrency;
+  currency_field?: string;
   control: TableColumnControl | undefined;
   options: readonly string[] | undefined;
   /** For a ref column — the entity it points at, so an editable cell is a
@@ -2050,6 +2196,9 @@ interface ResultTableColumn {
   references: string | undefined;
 }
 
+/** In a window of its own a list looks complete where the window ends. So a whole answer's list stands on the page as other tables
+ *  do, up to the length of a service's usual page. A longer one, such as a web table of 500 rows, says how many rows there are. */
+const MOST_ROWS_ON_THE_PAGE = 100;
 const renderTableResultSection = (
   section: RenderedOutputSection,
   registry: ResultActionRegistry,
@@ -2105,7 +2254,7 @@ const renderTableResultSection = (
         // STRING "1200.0000", so a runtime typeof test left-aligns every
         // amount in a ledger.
         kind: column.kind,
-        numeric: NUMERIC_FIELD_KINDS.has(column.kind),
+        numeric: isNumericColumn(column),
         // An authored column may say HOW an editable cell accepts input. It is
         // presentation only — the grid ships strings either way, and the recipe
         // and store are what refuse a value that is not a real choice.
@@ -2136,9 +2285,11 @@ const renderTableResultSection = (
         field: row.field,
         label: typeof row.label === 'string' ? row.label : row.field,
         kind: undefined,
-        numeric: false,
+        numeric: isNumericColumn(row),
         type: row.type === 'action' ? 'action' as const : 'text' as const,
         format: typeof row.format === 'string' ? row.format : undefined,
+        currency: amountCurrency(row.currency),
+        ...(typeof row.currency_field === 'string' ? { currency_field: row.currency_field } : {}),
         control: undefined,
         options: undefined,
         references: undefined,
@@ -2241,7 +2392,7 @@ const renderTableResultSection = (
       const rows = buckets.get(key) ?? [];
       out.push({
         row: null, rowIndex: -1,
-        groupLabel: key === UNGROUPED ? '\u2014' : key,
+        groupLabel: key === UNGROUPED ? '\u2014' : readableTime(key),
         groupCount: rows.length,
       });
       out.push(...rows);
@@ -2289,10 +2440,47 @@ const renderTableResultSection = (
     </div>
     ${editState.error === null ? '' : `<p role="alert" class="recipes-result-file-error">${e(editState.error)}</p>`}`;
 
+  // D-282 B7 — a column of nothing but codes is for an AI's next step. It stays
+  // in the table, left out by the stylesheet, and the tick under the list names
+  // it and brings it back.
+  const codeColumns = resultCodeColumns(columns, displayRows, editable);
   const columnCount = columns.length + Number(selectable) + Number(canCompose);
-  const wideTable = columnCount >= 5 || groupField !== null;
-  const table = `
-    <div class="recipes-result-table-wrap" data-recued-scroll-rail${wideTable ? ` ${RECIPE_RESULT_WIDE_TABLE_ATTR}` : ''}>
+  const wideTable = columnCount - codeColumns.size >= 5 || groupField !== null;
+  // On a phone a wide table scrolls in its box, and so may a smaller one with a long text. Its texts get a wider column there.
+  const scrollsOnPhone = wideTable || hasLongText(columns, displayRows);
+  const cellClass = (column: ResultTableColumn, text = ''): string => {
+    const classes = [
+      ...(column.numeric ? ['is-numeric'] : []),
+      ...(codeColumns.has(column) ? ['is-code'] : []),
+      ...(scrollsOnPhone ? phoneTextClass(text) : []),
+    ];
+    return classes.length === 0 ? '' : ` class="${classes.join(' ')}"`;
+  };
+  // What a screen reader calls a row: its first cell in words, not its id.
+  const nameColumn = columns.find((column) => column.type !== 'action' && !codeColumns.has(column));
+  const rowName = (row: unknown, id: string): string => {
+    const cell = nameColumn === undefined ? undefined : tableFieldValue(row, nameColumn.field);
+    return cell === undefined || cell === null || cell === '' ? id
+      : formatValue(cell, nameColumn!.format, cellCurrency(row, nameColumn!), readableTime);
+  };
+  const answerLabel = typeof section.answerLabel === 'string' ? section.answerLabel : null;
+  const extras = (row: unknown): string => {
+    if (!section.answerExtras) return '';
+    const fields = moreFields(row, section.answerExtras);
+    return fields.length === 0 ? '' : `<details class="recipes-result-more">
+      <summary>${fields.length} more ${fields.length === 1 ? 'field' : 'fields'}</summary>
+      ${renderSummaryResultSection({ type: 'summary', data: { fields } }, answerText)}
+    </details>`;
+  };
+  const isLong = answerLabel !== null && displayRows.length > MOST_ROWS_ON_THE_PAGE;
+  // Safari needs a tab stop on the scrolling box. Even a few columns
+  // can overflow, depending on the words, zoom and available width.
+  const region = suppressActions ? '' : ` ${readingRegion(answerLabel || sectionTitle(section) || 'Table')}`;
+  const scrollHint = section.partial
+    ? `${section.list_note ? '' : displayRows.length.toLocaleString('en-US') + ' rows. '}Scroll inside the table to see the rows here.`
+    : `${displayRows.length.toLocaleString('en-US')} rows. Scroll inside the table to see them all.`;
+  const plainTable = `
+    <div class="recipes-result-table-wrap${isLong ? ' is-long' : ''}"${region} data-recued-scroll-rail${wideTable ? ` ${RECIPE_RESULT_WIDE_TABLE_ATTR}` : ''}>
       <table class="recipes-result-table">
         <thead>
           <tr>${selectable ? `<th class="recipes-result-select-cell"><input type="checkbox"
@@ -2304,7 +2492,7 @@ const renderTableResultSection = (
     tableSelectAllState(selectState!) === 'some' ? ' data-indeterminate="true"' : ''}${
     selectState!.busy || selectState!.selectable.length === 0 ? ' disabled' : ''} /></th>` : ''}${
     columns.map((column) =>
-      `<th${column.numeric ? ' class="is-numeric"' : ''}>${e(column.label)}</th>`).join('')}${
+      `<th${cellClass(column)}>${e(column.label)}</th>`).join('')}${
     canCompose ? '<th class="recipes-result-grid-row-actions">Row</th>' : ''}</tr>
         </thead>
         <tbody>
@@ -2329,7 +2517,7 @@ const renderTableResultSection = (
                 ${RECIPES_ROUTE_ACTION_ATTR}="result-select-toggle"
                 ${RECIPES_ROUTE_RESULT_SELECT_ATTR}="${e(selectKey(recipeId, selectDescriptor!))}"
                 ${RECIPES_ROUTE_RESULT_SELECT_ROW_ATTR}="${e(id)}"
-                aria-label="Select ${e(id)}"${
+                aria-label="Select ${e(rowName(row, id))}"${
           isTableRowSelected(selectState!, id) ? ' checked' : ''}${
           selectState!.busy ? ' disabled' : ''} /></td>`;
       })()}
@@ -2429,9 +2617,9 @@ const renderTableResultSection = (
                     ${RECIPES_ROUTE_RESULT_GRID_CELL_ATTR}="${address}"${refCell}
                     value="${e(typed)}" aria-label="${e(column.label)}"${disabled} /></td>`;
                 }
-                return `<td${column.numeric ? ' class="is-numeric"' : ''}>${column.type === 'action'
-                  ? renderResultActionControls(cell, registry)
-                  : e(formatValue(cell, column.format))}</td>`;
+                if (column.type === 'action') return `<td${cellClass(column)}>${renderResultActionControls(cell, registry)}</td>`;
+                const text = formatValue(cell, column.format, cellCurrency(row, column), readableTime);
+                return `<td${cellClass(column, text)}>${textOrLink(text)}${column === nameColumn ? extras(row) : ''}</td>`;
               }).join('')}
               ${canCompose ? `<td class="recipes-result-grid-row-actions">
                 <button type="button" class="recipes-button recipes-result-grid-remove"
@@ -2444,8 +2632,19 @@ const renderTableResultSection = (
           `).join('')}
         </tbody>
       </table>
-    </div>
+      ${TABLE_EDGES}
+    </div>${isLong ? `<p class="recipes-detail-note">${scrollHint}</p>` : ''}
   `;
+  // A plain table has no number of its own, so its heading and its codes tell
+  // two lists of one result apart.
+  const codesKey = `${recipeId}#codes-${[sectionTitle(section),
+    ...[...codeColumns].map((column) => column.field)].join('|')}`;
+  const table = codeColumns.size === 0 ? plainTable : `<div class="recipes-result-codes">
+    ${plainTable}
+    <label class="recipes-result-codes-toggle"><input type="checkbox"
+      ${RESULT_CODES_TOGGLE_ATTR}="${e(codesKey)}"${resultCodesShown(codesKey) ? ' checked' : ''} />
+      <span>Show codes: ${e([...codeColumns].map((column) => column.label).join(', '))}</span></label>
+  </div>`;
   // D-282 B6 — the action bar under a selectable table. The COUNT is in the
   // status line because the count is what an owner checks before pressing a
   // button that acts on all of them.
@@ -2532,8 +2731,38 @@ const renderChecklistResultSection = (
   `;
 };
 
-const renderPlainResultSection = (section: RenderedOutputSection): string =>
-  `<pre class="recipes-result-pre">${e(displayValue(section.data))}</pre>`;
+/** A text, or whatever else a step came back with. */
+const renderPlainResultSection = (
+  section: RenderedOutputSection,
+  registry: ResultActionRegistry,
+  recipeId: string,
+): string => {
+  const { data } = section, original = asRecord(section.originalJson);
+  const raw = (): string => renderJsonBlock(original === null ? data : original.data, 'Raw data');
+  const empty = '<p class="recipes-detail-note">Nothing came back.</p>';
+  if (data === null || typeof data !== 'object') {
+    if (original === null) return `<pre class="recipes-result-pre">${answerText(displayValue(data), sectionTitle(section))}</pre>`;
+    if (data == null) return empty;
+    return (saysNothing(data) ? empty : `<p class="recipes-result-value">${answerText(displayValue(data), sectionTitle(section))}</p>`) + raw();
+  }
+  if (saysNothing(data)) return empty + (original === null && Object.keys(data).length === 0 ? '' : raw());
+  const parts = answerParts(data);
+  const first = parts[0];
+  if (Array.isArray(data) && first && 'fields' in first) {
+    const items = first.fields[0]?.value;
+    if (saysNothing(items)) return empty + raw();
+    const unchanged = Array.isArray(items) && items.length === data.length;
+    return `<p class="recipes-result-value">${readingText(displayValue(items), sectionTitle(section))}</p>` + (original === null && unchanged ? '' : raw());
+  }
+  const shown = parts.map((part) => {
+    if ('note' in part) return section.list_note ? '' : `<p class="recipes-detail-note">${e(part.note)}</p>`;
+    if ('fields' in part) return renderSummaryResultSection({ type: 'summary', data: part }, answerText);
+    const table = { type: 'table', label: part.label, data: part, answerLabel: part.label || sectionTitle(section),
+      answerExtras: part.extra, list_note: section.list_note, partial: Boolean(section.list_note) || parts.some((one) => 'note' in one) };
+    return `${part.label === '' ? '' : `<h4>${e(part.label)}</h4>`}${renderTableResultSection(table, registry, false, recipeId)}`;
+  });
+  return `<div class="recipes-result-answer">${shown.join('') || empty}${raw()}</div>`;
+};
 
 /** The label is deliberately NOT passed: this panel already renders it as the card's <h3>
  *  (`sectionTitle` above), and the shared block renders a label of its own — passing it here
@@ -2541,6 +2770,9 @@ const renderPlainResultSection = (section: RenderedOutputSection): string =>
  *  for any host that owns its own chrome (`packages/renderer` `label.ts`). */
 const renderCopyableResultSection = (section: RenderedOutputSection): string =>
   renderCopyableBlock(section.data);
+
+/** The start of the ids of a filter form's boxes, for the one that draws them and the one that wires them. */
+export const resultFilterIdPrefix = (descriptor: Pick<ResolvedFilterDescriptor, 'section_index'>): string => `result-filter-${descriptor.section_index}`;
 
 const renderFilterResultSection = (
   section: RenderedOutputSection,
@@ -2550,6 +2782,8 @@ const renderFilterResultSection = (
    *  boolean, not the grid map: the filter has no business knowing what a grid
    *  is — only that running would destroy work the owner has not committed. */
   gridsDirty = false,
+  /** The host offers one of the stored records by its name (`wireResultFilterRefPickers`). Without that a box takes its id. */
+  recordRefPickers = false,
 ): string => {
   const descriptor = resolvedFilterDescriptor(section);
   if (descriptor === null) {
@@ -2570,7 +2804,8 @@ const renderFilterResultSection = (
       ? state.draft_values[field]
       : undefined;
     return renderVariableWidget(toWidgetShape(field, definition, value), {
-      idPrefix: `result-filter-${descriptor.section_index}`,
+      idPrefix: resultFilterIdPrefix(descriptor),
+      recordRefPicker: recordRefPickers,
     });
   }).join('');
   // ⛔⛔ Searching or paging re-runs the recipe, and a new result RESETS every
@@ -2631,9 +2866,9 @@ const renderFilterResultSection = (
 
 const PLAIN_RESULT_SECTION_TYPES = new Set(['text']);
 
-const renderUnsupportedResultSection = (section: RenderedOutputSection): string => `
+const renderUnsupportedResultSection = (section: RenderedOutputSection, registry: ResultActionRegistry, recipeId: string): string => `
   <p class="recipes-detail-note">Unsupported output section type: ${e(section.type)}</p>
-  ${renderPlainResultSection(section)}
+  ${renderPlainResultSection(section, registry, recipeId)}
 `;
 
 export const renderRecipeResultSection = (
@@ -2658,16 +2893,13 @@ export const renderRecipeResultSection = (
   // twice ("unreadable cells", "refused rows"), and a check-only preview table skipped
   // on real imports made it three. Absent data with no entity to derive columns from
   // means the author chose not to show this block; honour it by drawing nothing.
-  if (
-    section.type === 'table'
-    && (section.data === null || section.data === undefined)
-    && !isResolvedRecordColumnsDescriptor(section.record_columns)
-  ) {
-    return '';
-  }
+  // The same goes for a note, a checklist and a summary, which are also made by a step
+  // of the recipe itself: skipped, they drew a card headed "Text" with nothing in it.
+  if (skippedResultSection(section)) return '';
   const body =
     section.type === 'summary'
-      ? renderSummaryResultSection(section)
+      // A step's whole answer where a card was meant: `to_summary` was left out.
+      ? Array.isArray(asRecord(section.data)?.fields) ? renderSummaryResultSection(section) : renderPlainResultSection(section, registry, recipeId)
       : section.type === 'table'
         ? renderTableResultSection(
             section,
@@ -2684,7 +2916,7 @@ export const renderRecipeResultSection = (
           : section.type === 'copyable'
             ? renderCopyableResultSection(section)
             : section.type === 'ai_analysis'
-              ? renderAiAnalysisBlock(section.data)
+              ? renderAiAnalysisBlock(section.data, undefined, readableTime)
               : section.type === 'button'
                 ? renderResultActionControls(section.data, registry)
                 : section.type === 'file_preview'
@@ -2707,7 +2939,7 @@ export const renderRecipeResultSection = (
                   : section.type === 'json'
                     ? renderJsonBlock(section.data)
                   : section.type === 'filter'
-                    ? renderFilterResultSection(section, recipeId, filterStates, gridsDirty)
+                    ? renderFilterResultSection(section, recipeId, filterStates, gridsDirty, recordRefPickers)
                   // Schema-bound field list. Host-resolved and non-interactive,
                   // so it renders from the SAME shared block every other
                   // surface uses — this panel owning a second copy is how a new
@@ -2717,15 +2949,27 @@ export const renderRecipeResultSection = (
                   : section.type === 'record_fields'
                     ? renderRecordFieldsBlock(section.record_fields, { audience: 'owner' })
                 : PLAIN_RESULT_SECTION_TYPES.has(section.type)
-                  ? renderPlainResultSection(section)
-                  : renderUnsupportedResultSection(section);
+                  ? renderPlainResultSection(section, registry, recipeId)
+                  : renderUnsupportedResultSection(section, registry, recipeId);
+  const title = sectionTitle(section);
   return `
     <article class="recipes-result-card" ${RECIPES_ROUTE_RESULT_SECTION_ATTR}="${e(section.type)}">
-      <h3>${e(sectionTitle(section))}</h3>
+      ${title === '' ? '' : `<h3>${e(title)}</h3>`}${section.list_note ? `<p class="recipes-detail-note">${e(listNotice(section))}</p>` : ''}
       ${body}
     </article>
   `;
 };
+
+/** Below the result: what a reader has to know about it, and closed, how the recipe works. */
+const renderBelowResult = (notes: readonly string[], technical: WithoutTechnicalRows<never>['technical']): string =>
+  notes.map((note) => `<p class="recipes-detail-note">${e(note)}</p>`).join('') + (technical.length === 0 ? '' : `
+    <article class="recipes-result-card" ${RECIPES_ROUTE_RESULT_SECTION_ATTR}="technical">
+      <details class="json-details">
+        <summary class="json-summary">Technical details</summary>
+        ${renderSummaryResultSection({ type: 'summary', data: { fields: technical } })}
+      </details>
+    </article>
+  `);
 
 const resultAwaitingApproval = (result: ServerExecuteResponse): boolean => {
   return result.awaiting_approval === true;
@@ -2783,16 +3027,17 @@ export const renderRecipeResultPanel = (
       : resultAwaitingApproval(result)
         ? 'Awaiting approval'
         : result.success
-          ? 'Run completed'
+          ? incompleteRunLabel(result) ?? 'Run completed'
           : 'Run returned errors';
   // Only where the status says "Run returned errors": a hold and a terminated
   // run say what they are already.
   const failureReason = result !== null && status === 'Run returned errors'
     ? runFailureReason(result.errors)
     : null;
-  const sections = result === null || resultAwaitingApproval(result) || resultTerminated(result)
+  const incomplete = result !== null && status === incompleteRunLabel(result);
+  const { sections, notes, technical } = withoutTechnicalRows(result === null || resultAwaitingApproval(result) || resultTerminated(result)
     ? []
-    : resultOutputSections(result);
+    : resultOutputSections(result));
   const dedupeRows = sections.some((section) =>
     section.type === 'filter'
     && resolvedFilterDescriptor(section)?.paging !== undefined,
@@ -2829,16 +3074,18 @@ export const renderRecipeResultPanel = (
     : `<button type="button" class="recipes-button recipes-result-fullscreen-toggle"
         ${RECIPES_ROUTE_ACTION_ATTR}="toggle-result-fullscreen"
         aria-pressed="false">Fullscreen</button>`;
+  // The status above already says how it ended. A failed run can have nothing to show, too.
+  const nothingToShow = '<p class="recipes-detail-note">There is nothing to show for this run.</p>';
   const body = result === null
     ? empty
     : resultTerminated(result)
-      ? '<p class="recipes-detail-note">The run stopped before producing renderable output.</p>'
+      ? nothingToShow
       : resultAwaitingApproval(result)
         // The page follows the run (`held-run-follow.ts`): once the hold is
         // answered, the run's own result — or that it was declined — replaces this.
         ? '<p class="recipes-detail-note">This run is waiting for approval. Once it is approved, its result shows here.</p>'
         : sections.length > 0
-          ? sections.map((section) => renderRecipeResultSection(
+          ? (sections.map((section) => renderRecipeResultSection(
               section,
               registry,
               filterStates,
@@ -2849,8 +3096,8 @@ export const renderRecipeResultPanel = (
               recordRefPickers,
               presentation.display_mode === true,
               selectStates,
-            )).join('')
-          : '<p class="recipes-detail-note">The run completed without renderable output.</p>';
+            )).join('') || nothingToShow) + renderBelowResult(notes, technical)
+          : nothingToShow;
   // ⛔⛔ Per-item failures inside a `foreach`. A foreach is continue-on-error, so
   // these never reach `errors[]` and never make `success` false — which is
   // correct (a partial write is not a failed run) and is exactly why a month
@@ -2860,15 +3107,18 @@ export const renderRecipeResultPanel = (
   const refused = result === null ? [] : (result.steps as ReadonlyArray<{
     id?: string; foreach?: { items: number; failed: number };
   }>).filter((step) => step.foreach !== undefined && step.foreach.failed > 0);
+  const missed = deliveryNote(result?.steps, sections);
+  const delivery = missed ? `<p class="recipes-result-refused" role="alert">${e(missed)}</p>` : '';
   const refusedNote = refused.length === 0
     ? ''
     : `<p class="recipes-result-refused" role="alert"
         ${RECIPES_ROUTE_RESULT_REFUSED_ATTR}="${refused.reduce((n, s) => n + s.foreach!.failed, 0)}">
-        ${refused.map((step) => {
-          const { items, failed } = step.foreach!;
-          return `${e(String(failed))} of ${e(plural(items, 'item'))} in `
-            + `<code>${e(step.id ?? '?')}</code> ${failed === items ? 'were all refused' : 'were refused'}`;
-        }).join('; ')}. Nothing else in this run reports it — the step succeeded.
+        ${e(refused.map(({ id, foreach }) => {
+          const { items, failed } = foreach!;
+          const step = id === undefined ? 'one step' : `“${humanizeAskField(id)}”`;
+          return failed < items ? `${failed} of ${plural(items, 'item')} in ${step} did not go through`
+            : items === 1 ? `The one item in ${step} did not go through` : `None of the ${items} items in ${step} went through`;
+        }).join('. '))}.${incomplete ? '' : ' The rest of the run went on.'}
       </p>`;
   const provenance = panel === null || presentation.show_provenance === false
     ? ''
@@ -2911,7 +3161,8 @@ export const renderRecipeResultPanel = (
         ? ''
         : `<p class="recipes-result-reason" ${RECIPES_ROUTE_RESULT_REASON_ATTR}>${e(failureReason)}</p>`}
     </div>`;
-  const needs = result === null || failureReason === null ? '' : renderRunNeedsOffer(result);
+  // D-321 P2 / C2 — what the failed step needed, or items the run went on past.
+  const needs = failureReason === null && !incomplete ? '' : renderRunNeedsOffer(result);
   const resultOptions = presentation.recipe_detail && (fullscreenControl || displayModeControl)
     ? `<details class="recipes-library-actions" name="recipe-detail-actions" ${RECIPES_ROUTE_MENU_ATTR}="result-options">
         <summary class="recipes-button">Result options</summary>
@@ -2927,18 +3178,18 @@ export const renderRecipeResultPanel = (
   const header = presentation.recipe_detail
     ? `<div class="recipes-result-header">
         <div class="recipes-result-heading">${heading}${receipt}</div>${tools}
-      </div>${needs}${refusedNote}`
-    : heading + receipt + needs + refusedNote + tools;
+      </div>${needs}${refusedNote}${delivery}`
+    : heading + receipt + needs + refusedNote + delivery + tools;
   return `
-    <section class="recipes-detail-section recipes-result-panel" ${RECIPE_RESULT_HOST_ATTR}${
+    <section class="recipes-detail-section recipes-result-panel" tabindex="-1" ${RECIPE_RESULT_HOST_ATTR}${
     presentation.display_mode === true ? ` ${RESULT_DISPLAY_MODE_ATTR}` : ''}
       ${RECIPES_ROUTE_RESULT_PANEL_ATTR}="${panel === null ? '' : e(panel.render_recipe_id)}">
       ${header}
       ${fullscreenExit}
       ${body}
       ${result === null ? '' : `<div class="recipes-result-details">
-        ${renderRecipeRunSummary(result)}
-        ${provenance}
+        ${renderRecipeRunSummary(result, presentation.provenance_in_summary ? provenance : '')}
+        ${presentation.provenance_in_summary ? '' : provenance}
       </div>`}
     </section>
   `;
@@ -3114,7 +3365,7 @@ export const resultFilterRunConfig = (
   if (mode === 'search') {
     const issues = validateOutputFilterDraft(descriptor, state);
     if (issues.length > 0) {
-      throw new Error(issues.map((issue) => `${issue.key}: ${issue.message}`).join('; '));
+      throw new Error(issues.map((issue) => `${issue.label}: ${issue.message}`).join('; '));
     }
     return {
       config: outputFilterSearchConfig(descriptor, state),

@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { installGrantModelFromManifest } from '../settings/install-grant-picker.js';
-import { recipeConsentLine } from '../settings/packs-install-dialog.js';
+import { recipeConsentLine } from '../settings/install-recipe-list.js';
 
 const manifest = {
   pack_slug: 'fleet-money', publisher: 'recued-core', version: 1,

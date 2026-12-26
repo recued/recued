@@ -2,7 +2,7 @@ import { isCustomerJobArchived,isCustomerSignoffArchived,jobArchiveTableExists }
 /** Shared durable follow-up engine. Customer mail is prepared privately;
  * ordinary mail approval and send claims remain the only delivery path. */
 import type Database from 'better-sqlite3';
-import { parseMailDraftContent,SIGNOFF_REMINDER_REFERENCE_PREFIX,COMPLETION_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,CUSTOMER_ACCOUNT_PAYMENT_REMINDER_REFERENCE_PREFIX,
+import { customerFollowupsPlace,parseMailDraftContent,SIGNOFF_REMINDER_REFERENCE_PREFIX,COMPLETION_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,CUSTOMER_ACCOUNT_PAYMENT_REMINDER_REFERENCE_PREFIX,
   type QuoteSignoffReminder,type QuoteSignoffReminderSetInput,type QuoteSignoffReminderListInput,
   type QuoteSignoffReminderDraftResult,type ApprovalLinkConfig } from '@recued/contracts';
 import { QuoteSignoffError } from './quote-signoff-service.js';
@@ -19,7 +19,8 @@ export interface CustomerReminderListResult<T> { reminders: Array<{ request: T;r
 type CustomerReminderDeps<T extends CustomerReminderRequest> = {
   db: Database.Database;codec: PreapprovalCodec;now: () => number;
   identify: (request: T) => string;message: (request: T,link: string) => { subject: string;body: string };
-  notificationText?: (request: T) => string;
+  /** What the owner's notice says is due, after the customer. Absent: the quote. */
+  notificationSubject?: (request: T) => string;
   assertReady?: (request: T,reference?: string) => void;reserveDraft?: (request: T,reference: string) => void;
 } & ({
   kind: 'offer' | 'completion';endpoints: PublicEndpointRegistryStore;
@@ -27,24 +28,29 @@ type CustomerReminderDeps<T extends CustomerReminderRequest> = {
   requests: { get: (id: string) => T;approvalConfig: (id: string) => ApprovalLinkConfig };
 } | {
   kind: 'payment';requests: { get: (id: string) => T };current: (request: T) => boolean;fingerprint: (request: T) => string | null;
-  invoiceLine: (request: T) => string;
+  invoiceLine: (request: T) => string;earlierInvoiceLine: (request: T) => string;
 } | {
   kind: 'account_payment';requests: { capture: (id: string) => Promise<() => T> };
-  current: (request: T) => boolean;fingerprint: (request: T) => string | null;invoiceLine: (request: T) => string;
+  current: (request: T) => boolean;fingerprint: (request: T) => string | null;invoiceLine: (request: T) => string;earlierInvoiceLine: (request: T) => string;
 });
+/** How a reminder wrote its amounts and days before 2026-12-24 ("640.0000 GBP recorded outstanding; due 2026-11-10"). One the
+ *  owner prepared before updating is still held to that line, so it can still be sent. */
+export const EARLIER_WRITING = [(amount: string,currency: string) => `${amount} ${currency}`,(day: string) => day,true] as const;
+/** Where the owner's notice says the due follow-up stands, for a channel that cannot open it. */
+const FOLLOWUPS_PAGE = 'Reception → Customer work → Follow-ups';
 const REMINDER_TARGETS = {
   offer: { table: 'quote_signoff_reminders',idColumn: 'signoff_id',requestTable: 'quote_signoffs',
     prefix: SIGNOFF_REMINDER_REFERENCE_PREFIX,errorPrefix: 'quote_signoff_reminder',
-    notificationTitle: 'Customer sign-off needs follow-up',location: 'Reception → Customer sign-offs' },
+    notificationTitle: 'Customer sign-off needs follow-up',queue: 'signoff' },
   completion: { table: 'quote_completion_reminders',idColumn: 'completion_id',requestTable: 'quote_completion_signoffs',
     prefix: COMPLETION_REMINDER_REFERENCE_PREFIX,errorPrefix: 'quote_completion_reminder',
-    notificationTitle: 'Customer completion needs follow-up',location: 'Reception → Customer jobs' },
+    notificationTitle: 'Customer completion needs follow-up',queue: 'completion' },
   payment: { table: 'quote_payment_reminders',idColumn: 'signoff_id',requestTable: 'quote_signoffs',
     prefix: PAYMENT_REMINDER_REFERENCE_PREFIX,errorPrefix: 'quote_payment_reminder',
-    notificationTitle: 'Customer payment needs follow-up',location: 'Reception → Customer jobs' },
+    notificationTitle: 'Customer payment needs follow-up',queue: 'payment' },
   account_payment: { table: 'customer_account_payment_reminders',idColumn: 'account_id',requestTable: 'customer_accounts',
     prefix: CUSTOMER_ACCOUNT_PAYMENT_REMINDER_REFERENCE_PREFIX,errorPrefix: 'customer_account_payment_reminder',
-    notificationTitle: 'Customer account payment needs follow-up',location: 'Reception → Customer jobs → Customer accounts' },
+    notificationTitle: 'Customer account payment needs follow-up',queue: 'account-payment' },
 } as const;
 
 interface Settings { share_url?: string; sender_mail_instance?: string; recipient_email?: string;draft_binding?: string }
@@ -320,14 +326,15 @@ export const createCustomerReminderService = <T extends CustomerReminderRequest>
         if (fresh.due_at > deps.now() || !isCurrent(request, config)) stopped();deps.assertReady?.(request,reference(row));
         if (paymentKind) {
           if (!config.draft_binding || deps.fingerprint(request) !== config.draft_binding) stale();
-          if (typeof input.body_text !== 'string' || !input.body_text.includes(deps.invoiceLine(request))) {
+          const text = input.body_text;
+          if (typeof text !== 'string' || !text.includes(deps.invoiceLine(request)) && !text.includes(deps.earlierInvoiceLine(request))) {
             invalid('Keep the invoice reference, recorded balance and due date in the reminder. Save a new follow-up if the invoice changed.');
           }
         }
       };
       assert(); return assert;
     },
-    async sweep(notify: (message: { title: string; text: string }) => Promise<void>, isQuiet = (_now: number) => false,
+    async sweep(notify: (message: { title: string; text: string; link_url: string }) => Promise<void>, isQuiet = (_now: number) => false,
       readCurrent?: (id: string) => Promise<CustomerReminderState>): Promise<void> {
       if (sweeping || isQuiet(deps.now())) return;
       sweeping = true;
@@ -351,9 +358,8 @@ export const createCustomerReminderService = <T extends CustomerReminderRequest>
                 WHERE ${target.idColumn}=? AND revision=? AND notified_at IS NULL`)
                 .run(deps.now(), current.request_id, current.revision).changes > 0;
             }).immediate();
-            if (claimed) await notify({ title: target.notificationTitle,
-              text: deps.notificationText?.(item.request)
-                ?? `${item.request.customer} — ${item.request.quote_label}. Review the follow-up in ${target.location}.` });
+            if (claimed) await notify({ title: target.notificationTitle,link_url: customerFollowupsPlace(target.queue),
+              text: `${item.request.customer} — ${deps.notificationSubject?.(item.request) ?? item.request.quote_label}. Review the follow-up in ${FOLLOWUPS_PAGE}.` });
           }
           cursor = page.next_cursor;
         } while (cursor);

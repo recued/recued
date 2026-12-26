@@ -64,8 +64,12 @@ const attrOf = (selector: string): string | null =>
   selector.match(/^\[([\w-]+)\]$/)?.[1] ?? null;
 
 const makeFakeEl = (tag: string): FakeEl => {
+  let ownText = '';
   const el: FakeEl = {
-    tagName: tag.toUpperCase(), className: '', textContent: '', type: '',
+    tagName: tag.toUpperCase(), className: '', type: '',
+    // As in a page: writing a text takes the children away.
+    get textContent() { return ownText; },
+    set textContent(value) { ownText = value; el.children = []; },
     disabled: false, value: '', attrs: new Map(), children: [], parent: null,
     listeners: new Map(),
     get firstChild() { return el.children[0] ?? null; },
@@ -423,6 +427,30 @@ describe('streamed-token painting', () => {
   /** ⛔ A FAILURE-CLASS transparency event paints a notice OUTSIDE the bubble,
    *  so it must fall through to the full render however cheap the fast path
    *  looks. The reference-equality check on `turn_failures` is what catches it. */
+  // 2026-12-25 — the raw mark stood there until the answer was finished, with and without a tool row above it.
+  it('shows a mark of a read as its words until the finished answer names it', async () => {
+    const words = (el: FakeEl): string => (el.children.length > 0 ? el.children.map(words).join('') : el.textContent);
+    const h = mount();
+    await tick();
+    await h.route.openSession('chat_1');
+    await h.route.sendMessage('what did the boiler cost?');
+    await tick();
+    const mark = `[source](#source/src_${'a'.repeat(24)})`;
+    // The first token is the full render's, the next ones the cheap path's.
+    h.publish(token(`It cost €900 ${mark}`));
+    await tick();
+    expect(words(contentNode(h.root)!)).toBe('It cost €900 source');
+    h.publish(token(', in May [sou'));
+    await tick();
+    expect(words(contentNode(h.root)!)).toBe('It cost €900 source, in May sou');
+    // A tool row rebuilds the bubble by the other path.
+    h.publish({ kind: 'chat.tool_call_started', session_id: 'chat_1', turn_id: 't1', tool_name: 'core.data.mail.list',
+      tier: 1, args: {}, call_id: 'live-call', cursor: 3 } as unknown as ServerEvent);
+    await tick();
+    expect(words(contentNode(h.root)!)).toBe('It cost €900 source, in May sou');
+    h.route.dispose();
+  });
+
   it('falls back to a full render when a turn failure paints', async () => {
     const h = mount();
     await tick();

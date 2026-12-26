@@ -120,6 +120,13 @@ const KERNEL_SENDS: ReadonlyMap<string, OpTermDeclaration> = new Map<string, OpT
     promises: { from: args('subject', 'body') },
     purpose: { is: 'notice' },
   }],
+  ['core.mail.document-reminder.send', {
+    term: 'send',
+    counterparty: { kind: 'person', from: args('to') },
+    discloses: { from: args('subject', 'body', 'documents') },
+    measure: { kind: 'count' },
+    promises: { from: args('subject', 'body') },
+  }],
   ['core.peer.ask', {
     term: 'send',
     counterparty: { kind: 'account', from: args('connection') },

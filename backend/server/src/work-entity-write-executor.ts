@@ -81,6 +81,7 @@ import type {
   Note,
   Project,
   RecipeDefinition,
+  RecipeErrorCode,
   Task,
   WorkEntityConflictResolution,
   WorkEntityKind,
@@ -409,6 +410,8 @@ export type WorkEntityVendorWriteDispatchOutcome =
       /** True when a pending write was staged and remains (the local
        *  edit persists as honest dirty state). */
       staged: boolean;
+      /** What a recipe step calls this failure (`stepFailure`), when that is known better than `kind` says it. */
+      recipe_code?: RecipeErrorCode;
     }
   | {
       /** D-192 — the post-write ASSERT failed: the vendor does NOT hold what we
@@ -469,6 +472,8 @@ export type WorkEntityReadThroughWriteDispatchOutcome =
        *  only handle on the new record — surfacing it is what stops a retry
        *  from minting a duplicate. */
       source_record_id?: string;
+      /** What a recipe step calls this failure (`stepFailure`), when that is known better than `kind` says it. */
+      recipe_code?: RecipeErrorCode;
     }
   | {
       ok: false;
@@ -1036,7 +1041,22 @@ export type WorkEntityTargetedReadOutcome =
       kind: 'config' | 'policy' | 'error' | 'unavailable';
       reason: string;
       error_code?: 'API_NOT_FOUND';
+      recipe_code?: RecipeErrorCode;
     };
+
+/** What the app said, in the word a recipe step has for it: an ended sign-in, a rate limit. Without it every failure here
+ *  reached the step as a network error (until 2026-12-25).
+ *
+ *  ⛔ A create that got no answer may have been made, and running it again makes a second one, so it is said to be unsure.
+ *  A change or a delete is safe to run again: both read the record first. */
+const stepFailure = (
+  failed: { readonly recipe_code?: RecipeErrorCode },
+  operation: WorkEntityVendorWriteOperation,
+): { readonly recipe_code?: RecipeErrorCode } =>
+  failed.recipe_code === undefined || (failed.recipe_code === 'ACTION_DELIVERY_UNCERTAIN' && operation !== 'create')
+    ? {} : { recipe_code: failed.recipe_code };
+/** The app made it, or may have: only what became of it is not known here. */
+const MAY_BE_MADE = { recipe_code: 'ACTION_DELIVERY_UNCERTAIN' } as const;
 
 /** The dep subset a targeted READ needs — the read-resolution consumers
  *  (chat/MCP work-entity read tools) construct this without the write
@@ -1366,6 +1386,7 @@ export const createWorkEntitySourceWriteExecutor = (
     // A declaration migration owns cleanup. Reporting this as staged would make
     // WorkEntityVendorWriteError tell the caller to retry the obsolete route.
     staged: false,
+    ...(providerInteractionMayHaveCompleted && prepared.operation === 'create' ? MAY_BE_MADE : {}),
   });
 
   /** Read-through routes have the same in-flight replacement hazard as mirror
@@ -1420,6 +1441,7 @@ export const createWorkEntitySourceWriteExecutor = (
         : 'No provider mutation was sent after the declaration changed. ')
       + 'Do not retry unchanged: run work.search and pass the returned qualified id unchanged.',
     staged: false,
+    ...(providerInteractionMayHaveCompleted && prepared.operation === 'create' ? MAY_BE_MADE : {}),
   });
 
   /** Resolve the write context — declaration + bound catalog manifest + connection
@@ -1972,7 +1994,8 @@ export const createWorkEntitySourceWriteExecutor = (
       return supersededOutcome(prepared, createSuperseded, true);
     }
     if (!invoked.ok) {
-      return { ok: false, kind: invoked.kind === 'unavailable' ? 'error' : invoked.kind, reason: invoked.reason, staged: false };
+      return { ok: false, kind: invoked.kind === 'unavailable' ? 'error' : invoked.kind, reason: invoked.reason, staged: false,
+        ...stepFailure(invoked, 'create') };
     }
     const record = extractRecord(invoked.raw, prepared.writeOp.resultPath);
     // The create RESPONSE may be a different shape than record reads
@@ -1994,6 +2017,7 @@ export const createWorkEntitySourceWriteExecutor = (
           + `'${createIdPath}' record id — the vendor record may exist unlinked; `
           + 'the next sync cycle will mirror it',
         staged: false,
+        ...MAY_BE_MADE,
       };
     }
     // Best-effort vendor-truth stamp — a clean projection gives the
@@ -2056,6 +2080,7 @@ export const createWorkEntitySourceWriteExecutor = (
         kind: beforeRead.kind === 'unavailable' ? 'error' : beforeRead.kind,
         reason: `read-before-delete failed: ${beforeRead.reason}`,
         staged: false,
+        ...stepFailure(beforeRead, 'delete'),
       };
     }
     const beforeId = getByDotPath(beforeRead.record, prepared.declaration.remote.id);
@@ -2189,6 +2214,7 @@ export const createWorkEntitySourceWriteExecutor = (
         kind: read.kind === 'unavailable' ? 'error' : read.kind,
         reason: `read-before-write failed: ${read.reason}`,
         staged: true,
+        ...stepFailure(read, operation),
       };
     }
     // The record must BE the targeted record before anything compares
@@ -2292,7 +2318,8 @@ export const createWorkEntitySourceWriteExecutor = (
       return supersededOutcome(prepared, writeSuperseded, true);
     }
     if (!written.ok) {
-      return { ok: false, kind: written.kind === 'unavailable' ? 'error' : written.kind, reason: written.reason, staged: true };
+      return { ok: false, kind: written.kind === 'unavailable' ? 'error' : written.kind, reason: written.reason, staged: true,
+        ...stepFailure(written, operation) };
     }
 
     // 5 — post-write verify: consume the write response when it
@@ -2404,6 +2431,7 @@ export const createWorkEntitySourceWriteExecutor = (
         kind: invoked.kind === 'unavailable' ? 'error' : invoked.kind,
         reason: invoked.reason,
         staged: false,
+        ...stepFailure(invoked, 'create'),
       };
     }
     const record = extractRecord(invoked.raw, prepared.writeOp.resultPath);
@@ -2422,6 +2450,7 @@ export const createWorkEntitySourceWriteExecutor = (
           + 'sync cycle, so the new vendor record cannot be addressed. Find it at the provider '
           + 'before retrying: a retry will create a second one',
         staged: false,
+        ...MAY_BE_MADE,
       };
     }
     // Project the create response when it is a full record; otherwise read the
@@ -2554,6 +2583,7 @@ export const createWorkEntitySourceWriteExecutor = (
         kind: beforeRead.kind === 'unavailable' ? 'error' : beforeRead.kind,
         reason: `read-before-write failed: ${beforeRead.reason}`,
         staged: false,
+        ...stepFailure(beforeRead, prepared.operation),
       };
     }
     const beforeId = getByDotPath(beforeRead.record, prepared.declaration.remote.id);
@@ -2714,6 +2744,7 @@ export const createWorkEntitySourceWriteExecutor = (
         kind: written.kind === 'unavailable' ? 'error' : written.kind,
         reason: written.reason,
         staged: false,
+        ...stepFailure(written, prepared.operation),
       };
     }
 

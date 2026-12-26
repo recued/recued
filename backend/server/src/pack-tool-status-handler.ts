@@ -164,7 +164,7 @@ export const handlePacksToolStatus = async (
    *  script whose interpreter nothing reaches would only fail inside `env`. */
   const stateWithoutRange = (at: Located): Pick<PackToolStatus, 'state' | 'detail'> => {
     if (resolveBinary(at.target) === undefined) return { state: 'missing' };
-    const interpreter = at.path === undefined ? undefined : unreachableInterpreter(at.path, at.folders ?? []);
+    const interpreter = at.path === undefined ? undefined : unreachableInterpreter(at.path, at.folders ?? [], undefined, platform);
     if (interpreter === undefined) return { state: 'ready' };
     return { state: 'broken', detail: `It starts with ${interpreter}, which the server cannot find on its PATH or beside it.` };
   };

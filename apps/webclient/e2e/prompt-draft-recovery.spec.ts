@@ -194,6 +194,7 @@ test('requires successful persistence and read-back before closing and blocks di
     await page.evaluate(() => { document.documentElement.dataset.draftRead = 'blocked'; });
     await form(page).getByRole('button', { name: 'Keep draft for later', exact: true }).click(); await expect(form(page).getByRole('alert')).toContainText('could not be confirmed');
     await page.evaluate(() => { delete document.documentElement.dataset.draftRead; document.documentElement.dataset.draftWrite = 'blocked'; });
+    page.once('dialog', dialog => dialog.accept());
     await form(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(form(page).getByRole('alert')).toContainText('could not be discarded');
     await page.evaluate(() => { delete document.documentElement.dataset.draftWrite; }); await keep(page);
     expect((await stored(page))[0]?.values.title).toBe('Kestrel storage retry'); expect(f.creates).toEqual([]); expect(f.conversationCount()).toBe(0);

@@ -1,6 +1,6 @@
 {
   "recipe_id": "control-device-home-assistant",
-  "version": 2,
+  "version": 3,
   "chat_exposed": true,
   "ttl": 0,
   "metadata": {
@@ -55,6 +55,11 @@
     "recued-core.home-assistant"
   ],
   "steps": [
+    {
+      "id": "action_guard",
+      "guard": "{{config.action}} is_empty",
+      "fail_reason": "Choose what to do with the device in What to do."
+    },
     {
       "id": "target_text",
       "transform": "trim",

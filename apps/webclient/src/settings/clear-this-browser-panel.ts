@@ -166,6 +166,7 @@ export interface MountClearThisBrowserPanelOptions {
    *  (DD#5). When omitted the key store is left in place; the `done`
    *  state's result row reflects that. */
   crypto_keys_wiper?: () => Promise<void>;
+  onReviewClear?: () => void;
   /** Fires at the durable local-credential clear boundary, before later
    * privacy cleanup can fail. Best-effort inside `clearThisBrowser`. */
   onLocalCredentialsCleared?: () => void;
@@ -183,6 +184,7 @@ export interface MountClearThisBrowserPanelOptions {
 }
 
 export interface ClearThisBrowserPanelMount {
+  dismissReview(): void;
   /** Current state — primary surface for tests + host introspection. */
   getState(): ClearThisBrowserPanelState;
   /** Tear down the panel DOM + remove event listeners. Idempotent. */
@@ -299,6 +301,7 @@ export const mountClearThisBrowserPanel = (
 
   // ── Transitions ──────────────────────────────────────────────────
   const transitionTo = (next: ClearThisBrowserPanelState): void => {
+    if (next === 'confirm' && !disposed) opts.onReviewClear?.();
     if (disposed) return;
     state = next;
     wrapper.setAttribute(CLEAR_THIS_BROWSER_PANEL_STATE_ATTR, state);
@@ -381,7 +384,9 @@ export const mountClearThisBrowserPanel = (
     btn.innerHTML = renderActionLabel(icon, label);
     btn.className = `rx-btn rx-btn-${variant} rx-btn-sm clear-this-browser-btn clear-this-browser-btn-${variant}`;
     if (disabledFlag) btn.disabled = true;
-    btn.addEventListener('click', onClick);
+    btn.addEventListener('click', () => {
+      if (!disposed && !btn.disabled && btn.isConnected !== false) onClick();
+    });
     return btn;
   };
 
@@ -676,6 +681,7 @@ export const mountClearThisBrowserPanel = (
 
   return {
     getState: () => state,
+    dismissReview: () => { if (!disposed && state === 'confirm') transitionTo('idle'); },
     dispose: () => {
       if (disposed) return;
       disposed = true;

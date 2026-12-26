@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { buildUpdatesSurfaceLink, resolvePublicBaseUrl } from '../ask-landing-answer-link.js';
+import { UPDATES_PLACE } from '../ask-landing-answer-link.js';
 import {
   createUpdateOwnerAlertSink,
   describeUpdateOwnerAlert,
@@ -114,32 +114,16 @@ describe('owner-facing update alert', () => {
     const notify = vi.fn(async () => undefined);
     const ask = vi.fn();
     const block = { notify, ask };
-    const sink = createUpdateOwnerAlertSink(
-      block,
-      () => 'https://home.example.net/#settings/updates',
-    );
+    const sink = createUpdateOwnerAlertSink(block, UPDATES_PLACE);
 
     sink(updateApplied);
 
     expect(notify).toHaveBeenCalledOnce();
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({
       title: 'Server update completed',
-      link_url: 'https://home.example.net/#settings/updates',
+      link_url: '#settings/updates',
     }));
     expect(ask).not.toHaveBeenCalled();
-  });
-
-  it('reads the link when the alert fires, so an address that appears later is used', () => {
-    const notify = vi.fn(async (_message: { link_url?: string }) => undefined);
-    let link: string | undefined;
-    const sink = createUpdateOwnerAlertSink({ notify }, () => link);
-
-    sink(updateApplied);
-    link = 'https://alice.recued.net/#settings/updates';
-    sink(updateApplied);
-
-    expect(notify.mock.calls.map(([message]) => message.link_url))
-      .toEqual([undefined, 'https://alice.recued.net/#settings/updates']);
   });
 
   it('contains notification failure and reports it without throwing into recovery', async () => {
@@ -147,16 +131,5 @@ describe('owner-facing update alert', () => {
       autoRevert,
       async () => { throw new Error('all owner channels are unavailable'); },
     )).resolves.toBe(false);
-  });
-});
-
-describe('the Update Owner Alert deep link', () => {
-  it('builds the real Settings -> Updates route as an absolute URL', () => {
-    expect(buildUpdatesSurfaceLink(resolvePublicBaseUrl('https://home.example.net/')))
-      .toBe('https://home.example.net/#settings/updates');
-  });
-
-  it('omits the link when this server has no public base URL', () => {
-    expect(buildUpdatesSurfaceLink(resolvePublicBaseUrl('http://localhost:4711'))).toBeNull();
   });
 });

@@ -2,9 +2,12 @@ import {
   DOCUMENT_CHECKLIST_ITEM_MAX, type DocumentUploadTarget, type MonthlyDocumentChange, type MonthlyDocumentChangeResult,
   type MonthlyDocumentCycle, type MonthlyDocumentRead, type MonthlyDocumentSettings, type MonthlyDocumentTemplate, type MonthlyDocumentView,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import {
+  SECRET_STATE_ATTR, paintSecretLink, secretLink, secretLinkText, secretState, secretToggleLabel,
+} from '../shell/secret-on-screen.js';
 import { MONTHLY_DOCUMENT_STYLES } from './document-monthly-styles.js';
 
 export const DOCUMENT_MONTHLY_BOARD_ACTION = 'records-monthly-document-board';
@@ -98,6 +101,8 @@ export const createMonthlyDocumentDialog = (opts: {
       const cycles = new Map<string, MonthlyDocumentCycle>();
       // The generated text belongs to the selected client and reporting month.
       let shareUrl = '';
+      // The link paints its server's address and a mask until Show (`../shell/secret-on-screen.ts`).
+      let shareUrlShown = false;
       let reminder = '';
       let selected: string | undefined;
       let definition: MonthlyDocumentTemplate | undefined;
@@ -177,7 +182,7 @@ export const createMonthlyDocumentDialog = (opts: {
         }
         const scroll = detailScroll.scrollTop;
         const expiry = row.link_expires_at ? `<p class="monthly-documents-muted">
-          Link expires ${e(new Date(row.link_expires_at).toLocaleString())}.</p>` : '';
+          Link expires ${e(formatClientDateTime(row.link_expires_at))}.</p>` : '';
         context.innerHTML = `${button('back', 'Back to requests')}
           <h3 tabindex="-1" data-monthly-client-heading>${e(row.client_name)} · ${e(monthName(row.period))}</h3>
           ${row.client_email ? `<p class="monthly-documents-muted">${e(row.client_email)}</p>` : ''}
@@ -188,8 +193,8 @@ export const createMonthlyDocumentDialog = (opts: {
           </div>${feedback('cycle')}`;
         detailScroll.innerHTML = `${shareUrl ? `<div class="monthly-documents-output">
             <div class="monthly-documents-output-row">
-              <label>Share link <input type="text" data-monthly-copy-text readonly value="${e(shareUrl)}"></label>
-              ${button('copy-link', 'Copy link')}
+              <label>Share link <input type="text" data-monthly-copy-text readonly value="${e(secretLinkText(shareUrl, shareUrlShown))}" ${SECRET_STATE_ATTR}="${secretState(shareUrlShown)}"></label>
+              ${button('copy-link', 'Copy link')}${button('show-link', secretToggleLabel(shareUrlShown, 'the link'))}
           </div>${expiry}<p role="status" data-monthly-copy-status hidden></p>
           </div>` : expiry}
           ${reminder ? `<div class="monthly-documents-output">
@@ -211,6 +216,8 @@ export const createMonthlyDocumentDialog = (opts: {
                 ${row.request ? `<span class="monthly-documents-muted">${itemStates[item.state]}</span>` : ''}</div>
                 ${item.target ? button('item', action, { value: String(index), name: `${action}: ${item.label}` }) : ''}</li>`;
             }).join('')}</ul>` : ''}`;
+        const linkField = detailScroll.querySelector<HTMLInputElement>('[data-monthly-copy-text]');
+        if (linkField && shareUrl) paintSecretLink(linkField, shareUrl, shareUrlShown);
         detailScroll.scrollTop = scroll;
       };
       const paint = (focus?: string, fallback?: string) => {
@@ -292,7 +299,7 @@ export const createMonthlyDocumentDialog = (opts: {
       };
       const copy = async (input: HTMLInputElement | HTMLTextAreaElement, done: string) => {
         let statusText = done;
-        try { await opts.document.defaultView!.navigator.clipboard.writeText(input.value); }
+        try { await opts.document.defaultView!.navigator.clipboard.writeText(secretLink(input) || input.value); }
         catch {
           if (!current() || !input.isConnected) return;
           input.focus();
@@ -325,6 +332,10 @@ export const createMonthlyDocumentDialog = (opts: {
         const action = (event.target as Element).closest<HTMLButtonElement>('[data-monthly-action]')?.dataset;
         const row = cycle();
         switch (action?.monthlyAction) {
+          case 'show-link':
+            shareUrlShown = !shareUrlShown;
+            paint('[data-monthly-action="show-link"]');
+            break;
           case 'board':
             void run(() => board(period), {
               focus: '[data-monthly-period]', fallback: '[data-monthly-action="board"]',
@@ -413,6 +424,7 @@ export const createMonthlyDocumentDialog = (opts: {
                 || result.cycle.series_id !== row.series_id || result.cycle.period !== row.period) return;
               cycles.set(row.series_id, result.cycle);
               shareUrl = result.share_url_once ?? '';
+              shareUrlShown = false;
               detailScroll.scrollTop = 0;
             }, { focus: '[data-monthly-action="copy-link"]', fallback: '[data-monthly-client-heading]', write: true });
             break;

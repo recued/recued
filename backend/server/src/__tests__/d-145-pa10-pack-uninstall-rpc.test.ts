@@ -47,8 +47,10 @@ import {
 import { composePackUninstallRpcDeps } from '../composition/bin/wire-pack-uninstall-rpc-deps.js';
 import {
   handlePacksUninstall,
+  previewPackUninstall,
   makePackUninstallHandlers,
 } from '../pack-uninstall-handler.js';
+import { recordPackInventory, removePackInventory } from '../pack-inventory.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
 import {
   createMcpBodyVisibilityStore,
@@ -629,6 +631,139 @@ describe('D-145 PA10 follow-on (pack-install-registry) — uninstall respects pa
     expect(result.result.failure?.code).toBe('unexpected');
     expect(result.result.failure?.message).toContain('listForPack boom');
     expect(result.result.removed.recipes).toEqual([]);
+  });
+});
+
+describe('packs.uninstall — it takes only what nothing else has (D-182, amended 2026-12-23)', () => {
+  /** Install made packs the way an install leaves them, in this order; `app` = the pack brings an app of its own. */
+  const setup = (...packs: Array<{ slug: string; recipes: string[]; app?: boolean; publisher?: string; version?: number }>) => {
+    const contractStore = createContractStore(db);
+    contractStore.seedSchema(D165_CONTRACT_SCHEMA);
+    const install = ({ slug, recipes, app, publisher = 'recued-core', version = 1 }: (typeof packs)[number]) => {
+      for (const id of recipes) recipeStore.save({ ...recipeDef(id), version }, publisher, 'pair-sync', 1, slug);
+      recordPackInventory(contractStore, {
+        pack_slug: slug, publisher, pack_version: 1, installed_at: 1,
+        contents: app ? [{ type: 'ingredient', ingredient_id: `${slug}-app`, ingredient_version: 1 }] : [],
+      });
+    };
+    packs.forEach(install);
+    return {
+      contractStore,
+      install,
+      remove: async (pack_slug: string) => (await handlePacksUninstall({ recipeStore, contractStore, packDir }, { pack_slug })).result,
+      rows: () => Object.fromEntries(recipeStore.listStored().map((row) => [row.recipe_id, row.pack_slug])),
+    };
+  };
+
+  it('only the recipes of its own go; the shared one is filed under the other, the same copy', async () => {
+    const h = setup({ slug: 'first', recipes: ['shared', 'own-first'] }, { slug: 'second', recipes: ['shared', 'own-second'] });
+    const before = recipeStore.getStored('shared');
+    const deleted: string[] = [];
+    recipeStore.addOnDeleted!((id) => deleted.push(id));
+    const result = await h.remove('second');
+    expect(result).toEqual({ ok: true, removed: { recipes: ['own-second'], body_grants: [] } });
+    expect(h.rows()).toEqual({ shared: 'first', 'own-first': 'first' });
+    expect(recipeStore.getStored('shared')).toEqual({ ...before, pack_slug: 'first' });
+    // What the server removes with a recipe (settings, schedules, automations) hangs off this.
+    expect(deleted).toEqual(['own-second']);
+    expect((await h.remove('first')).removed.recipes).toEqual(['own-first', 'shared']);
+    expect(h.rows()).toEqual({});
+  });
+
+  it('of several that have it, the one installed last gets it, whichever of them goes', async () => {
+    const h = setup(...['one', 'two', 'three', 'four'].map((slug) => ({ slug, recipes: ['shared'] })));
+    await h.remove('two'); // holds nothing, and is no longer one of them
+    expect(h.rows()).toEqual({ shared: 'four' });
+    await h.remove('four');
+    expect(h.rows()).toEqual({ shared: 'three' });
+    await h.remove('three');
+    expect(h.rows()).toEqual({ shared: 'one' });
+  });
+
+  it.each([
+    ['the other pack is gone from the installed packs', {}, {}, (h: ReturnType<typeof setup>) => { removePackInventory(h.contractStore, 'first'); }],
+    ['the pack being removed ties its recipes to an app it brings', {}, { app: true }, undefined],
+    ['the other one does', { app: true }, {}, undefined],
+    ['the other had a different recipe under that id', { publisher: 'mara' }, { publisher: 'ines' }, undefined],
+  ] as const)('it goes with the pack when %s', async (_why, first, second, then) => {
+    const h = setup({ slug: 'first', recipes: ['shared'], ...first }, { slug: 'second', recipes: ['shared'], ...second });
+    then?.(h);
+    expect((await h.remove('second')).removed.recipes).toEqual(['shared']);
+    expect(h.rows()).toEqual({});
+  });
+
+  it('a removed pack has no claim left when it is installed again without the recipe', async () => {
+    const h = setup({ slug: 'first', recipes: ['shared'] }, { slug: 'second', recipes: ['shared'] });
+    await h.remove('first');
+    h.install({ slug: 'first', recipes: ['own-first'] });
+    expect((await h.remove('second')).removed.recipes).toEqual(['shared']);
+    expect(h.rows()).toEqual({ 'own-first': 'first' });
+  });
+
+  describe('a recipe the owner had on its own stays theirs', () => {
+    const own = (version = 1, publisher = 'recued-core', source: 'pair-sync' | 'inline' = 'pair-sync') =>
+      recipeStore.save({ ...recipeDef('mine'), version, ttl: 11 }, publisher, source, 5);
+    const stored = () => recipeStore.getStored('mine');
+
+    it.each([
+      ['the same version', 1],
+      ['a newer one', 2],
+    ])('the copy in use, when the pack has %s', async (_which, version) => {
+      own();
+      const h = setup({ slug: 'first', recipes: ['mine', 'own-first'], version });
+      const inUse = stored()!, deleted: string[] = [];
+      recipeStore.addOnDeleted!((id) => deleted.push(id));
+      expect(await h.remove('first')).toEqual({ ok: true, removed: { recipes: ['own-first'], body_grants: [] } });
+      expect(stored()).toEqual({ ...inUse, pack_slug: null });
+      expect(deleted).toEqual(['own-first']);
+    });
+
+    it.each([
+      ['has an older version', 3, 'recued-core', 'pair-sync', {}],
+      ['has another publisher\'s recipe under the same id', 1, 'kitchen', 'pair-sync', { version: 9 }],
+      ['replaced one they had changed', 1, 'recued-core', 'inline', { version: 9 }],
+      ['ties its recipes to an app it brings', 1, 'recued-core', 'pair-sync', { app: true, version: 9 }],
+    ] as const)('their own copy, when the pack %s', async (_why, version, publisher, source, pack) => {
+      own(version, publisher, source);
+      const theirs = stored(), h = setup({ slug: 'first', recipes: ['mine'], ...pack });
+      expect(stored()).not.toEqual(theirs);
+      expect((await h.remove('first')).removed.recipes).toEqual([]);
+      expect(stored()).toEqual(theirs);
+    });
+
+    it('once no other pack has it, and it is counted among what goes only for a pack that brought it', async () => {
+      own();
+      const h = setup({ slug: 'first', recipes: ['mine'] }, { slug: 'second', recipes: ['mine'] });
+      const counted = async (pack_slug: string) => (await previewPackUninstall({ recipeStore, contractStore: h.contractStore, packDir,
+        getRecipeOwnedState: () => ({ schedules: { listByRecipe: () => [{}] } }) as never }, { pack_slug })).schedules;
+      expect(await counted('second')).toBe(0);
+      await h.remove('second');
+      expect(h.rows()).toEqual({ mine: 'first' });
+      expect(await counted('first')).toBe(0);
+      await h.remove('first');
+      expect(h.rows()).toEqual({ mine: null });
+      // And again: a pack that takes it over later gives it back too.
+      h.install({ slug: 'third', recipes: ['mine'], app: true });
+      await h.remove('third');
+      expect(h.rows()).toEqual({ mine: null });
+    });
+
+    it('also from a pack whose installation was never recorded', async () => {
+      own();
+      recipeStore.save(recipeDef('mine'), 'recued-core', 'pair-sync', 1, 'half-installed');
+      const h = setup();
+      expect((await h.remove('half-installed')).ok).toBe(true);
+      expect(h.rows()).toEqual({ mine: null });
+    });
+
+    it('a run it stops is said in the result, as for any recipe that stays', async () => {
+      own();
+      const h = setup({ slug: 'first', recipes: ['mine', 'own-first'], app: true });
+      const blocked = (recipe_id: string) => ({ recipe_id, before: 'runnable', after: 'blocked' });
+      const { result } = await handlePacksUninstall({ recipeStore, contractStore: h.contractStore, packDir,
+        computeWouldWorsen: () => ['mine', 'own-first'].map(blocked) as never }, { pack_slug: 'first' });
+      expect((result as { would_disable?: unknown }).would_disable).toEqual([blocked('mine')]);
+    });
   });
 });
 

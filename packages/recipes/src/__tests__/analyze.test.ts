@@ -199,6 +199,13 @@ describe('analyzeRecipe — reference extraction', () => {
     expect(r.config_variables).toEqual(['thresholds']);
   });
 
+  it('a name with a hyphen, a space or a tab in it is found too', () => {
+    const r = analyzeRecipe({
+      steps: [{ id: 'a', transform: 'template', template: '{{config.headers.content-type}} {{\tcontext.page.Last Name }}' }],
+    });
+    expect([r.config_variables, r.context_refs]).toEqual([['headers'], ['page']]);
+  });
+
   it('format hints are stripped', () => {
     // {{config.amount:currency}} → "amount"
     const r = analyzeRecipe({

@@ -137,13 +137,18 @@ describe('splitAddressList', () => {
 });
 
 describe('fallbackDisplayName', () => {
-  it('returns the local-part of an email', () => {
-    expect(fallbackDisplayName('bob@x.com')).toBe('bob');
-    expect(fallbackDisplayName('bob.smith@example.org')).toBe('bob.smith');
-  });
+  it.each([
+    ['bob.smith@example.org', 'Bob Smith'], ['zoë_åberg@example.org', 'Zoë Åberg'], ['weber-jonas@example.org', 'Weber Jonas'], ['anna.maria.lopez@example.org', 'Anna Maria Lopez'],
+  ])('%s spells %s', (address, name) => { expect(fallbackDisplayName(address)).toBe(name); });
+
+  it.each([
+    ['bob@x.com', 'bob'], ['j.weber@x.com', 'j.weber'], ['good.morning@x.com', 'good.morning'], ['a1.team7@x.com', 'a1.team7'],
+    ['bob.smith+shop@x.com', 'bob.smith+shop'], ['karl.anton.fritz.otto.hansen@x.com', 'karl.anton.fritz.otto.hansen'],
+  ])('%s spells nobody, so its first part stands', (address, name) => { expect(fallbackDisplayName(address)).toBe(name); });
 
   it('returns the input unchanged when no @ is present', () => {
     expect(fallbackDisplayName('not-an-email')).toBe('not-an-email');
+    expect(fallbackDisplayName('bob.smith')).toBe('bob.smith');
   });
 });
 

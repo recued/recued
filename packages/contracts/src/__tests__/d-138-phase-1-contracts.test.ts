@@ -608,6 +608,10 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // event-triggers / auto-run arm-disarm) are owner-surface
       // autonomous-execution policy.
       'auto_run.',
+      // D-348 — only the paired owner can read, dismiss or arm an arrival offer.
+      'automation.arrival_offers.',
+      // D-348 slice 4c — only the paired owner answers a suggestion: an AI that could would approve its own.
+      'automation.arrival_suggestions.',
       // The owner's controls for a particular CRM deal (its automation pauses).
       'automation.deal_pauses.',
       // Fixture rehearsals and the reviewed configuration writes they lead to
@@ -706,6 +710,8 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // Accepted intake responses contain arbitrary visitor-authored values;
       // the full-shape read RPC is owner-local and never an MCP surface.
       'form_response.',
+      // D-419 — a goal's words, its number and what waits in its automations are the owner's to read and to set.
+      'goals.',
       'housekeeping.',
       'ingredient.',
       // R26.4 Delta 3 (D-148 § A.11) — Key Health + Rotation Center

@@ -734,6 +734,7 @@ const submissionStore = (email: string): FixtureStore => ({
   context: {
     reception_submission: { email },
     reception_order: { order_id: 'ord-1' },
+    reception_record: { reference_id: 'sub-1', endpoint_id: 'ep-1' },
   },
   config: { template: 'thanks' },
 });
@@ -820,6 +821,17 @@ describe('N.14 door_submission projection class', () => {
     expect(isOpenProjectionRefusal(result)).toBe(false);
     if (isOpenProjectionRefusal(result)) return;
     expect(result.projection.args[0]?.roots[0]?.origin).toBe('door_submission');
+  });
+
+  it('reception_record roots classify under the same flag, and only there', () => {
+    const args = { store: submissionStore('v@example.test'), mergedArgs: { to: '{{context.reception_record.reference_id}}' } };
+    const result = computeDoor({ ...args, doorSubmissionTrusted: true });
+    expect(isOpenProjectionRefusal(result)).toBe(false);
+    if (isOpenProjectionRefusal(result)) return;
+    expect(result.projection.args[0]?.roots[0]?.origin).toBe('door_submission');
+    // Anywhere else a caller could have written it.
+    const elsewhere = computeDoor(args);
+    expect(isOpenProjectionRefusal(elsewhere) && elsewhere.refused).toContain('untrusted_door_submission');
   });
 
   it('other context roots still refuse even with the door flag set', () => {

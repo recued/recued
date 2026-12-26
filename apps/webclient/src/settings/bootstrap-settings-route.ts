@@ -1,3 +1,4 @@
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { BACKUP_WORKSPACE_STYLES } from './backup-workspace-styles.js';
 import { SERVERS_WORKSPACE_STYLES } from './servers-workspace-styles.js';
 import { NOTIFICATIONS_WORKSPACE_STYLES } from './notifications-workspace-styles.js';
@@ -95,6 +96,7 @@ import {
 import {
   mountServerAddressPanel,
   type ServerAddressPanelMount,
+  type MountServerAddressPanelOptions,
 } from './server-address-panel.js';
 import {
   TLS_RENEW_PANEL_STYLES,
@@ -275,6 +277,7 @@ import {
   type SellerSettingsUpdateCaller,
   type SellerStripeSynchronizeCaller,
   type SellerProviderTierSynchronizeCaller,
+  type SellerProviderImportCaller,
 } from './seller-page.js';
 import type { SellerAddress } from './seller-navigation.js';
 import {
@@ -323,11 +326,13 @@ import {
   type HostnamesPanelMount,
   type HostnamesRemoveCaller,
   type HostnamesSetAddressUseCaller,
+  type HostnamesSetProgramCaller,
   type HostnamesUpdateCaller,
   type HostnamesVerifyOwnershipCaller,
   type NetworkLocalUrlsCaller,
   type NetworkPortMappingCaller,
 } from './hostnames.js';
+import type { ReceptionProgramCallers } from './hostnames-paths.js';
 import {
   CUSTOM_DOMAINS_PANEL_STYLES,
   mountCustomDomainsPanel,
@@ -369,6 +374,7 @@ import {
   type ArchiveDownloadFn,
   type ArchiveUploadFn,
 } from './archive-backup-panel.js';
+import type { BackupView } from './backup-overview.js';
 import { mountRemoteBackups, type RemoteBackupsPorts } from './remote-backups-panel.js';
 import type { ArchiveNoteRecoveryPorts } from './archive-note-recovery-panel.js';
 import type { ArchiveImportReceiptController } from './archive-import-receipt.js';
@@ -458,7 +464,7 @@ export interface BootstrapSettingsRouteOptions {
    *  hide it from exactly the users most likely to move their server.
    *
    *  Absent → no section (a boot with no profile-aware store or token store). */
-  serverAddressDeps?: {
+  serverAddressDeps?: Pick<MountServerAddressPanelOptions, 'saves' | 'connectedProfile'> & {
     listProfiles: () => Promise<ReadonlyArray<WebclientServerProfile>>;
     tokenStore: import('../storage/token-store.js').WebclientTokenStore;
     retarget: (
@@ -494,6 +500,8 @@ export interface BootstrapSettingsRouteOptions {
    *  activated when it exists; stale or unavailable ids safely fall back to
    *  the first mounted Server tab. */
   initialServerTabId?: string | null;
+  /** Request a real route transition before mutating a guarded section. */
+  requestNavigation?: (hash: string) => void;
   /** Optional intent-specific view within AI / Models. The normal settings
    * route stays on `manage`; Chat links to the focused `chat-setup` journey. */
   initialAiModelsView?: AiModelsInitialView | null;
@@ -694,7 +702,7 @@ export interface BootstrapSettingsRouteOptions {
    *  itself when the server does not name it. */
   closeDayDelivery?: Omit<CloseDayPanelOptions, 'host' | 'document'>;
   /** D-325 §15.7 — "last time" in Privacy → Learning. */
-  lastTime?: Omit<LastTimePanelOptions, 'host' | 'document'>;
+  lastTime?: Omit<LastTimePanelOptions, 'host' | 'document' | 'onUnavailable'>;
   householdDelivery?: Omit<HouseholdDeliveryPanelOptions, 'host' | 'document'>;
   quietHoursGetCaller?: QuietHoursGetCaller;
   quietHoursSetCaller?: QuietHoursSetCaller;
@@ -708,6 +716,7 @@ export interface BootstrapSettingsRouteOptions {
   mailChatDoorMailboxesCaller?: MountMailChatDoorPanelOptions['runListMailboxes'];
   serverTimeZoneGetCaller?: ServerTimeZoneGetCaller;
   serverTimeZoneSetCaller?: ServerTimeZoneSetCaller;
+  onServerZoneRead?: (zone: string) => void;
   notificationsDescribeCaller?: NotificationsDescribeCaller;
   browserReminderDevice?: BrowserPushDevice;
   browserApprovalDevice?: BrowserPushDevice;
@@ -744,6 +753,7 @@ export interface BootstrapSettingsRouteOptions {
   aiModelsDefaultModelPrefSetCaller?: ChatDefaultModelPrefSetCaller;
   /** D-174 D14 — server LLM config read (`server.getLLMConfig`) for BYOK
    *  slots + free pool. */
+  aiAccountsCaller?: import('@recued/contracts').AiAccountCaller;
   aiModelsGetLLMConfigCaller?: AiModelsLlmConfigGetCaller;
   /** D-174 R28 — field-level LLM config writes (one slot / pool entry per
    *  call) so concurrent edits don't clobber the whole config blob. */
@@ -823,6 +833,7 @@ export interface BootstrapSettingsRouteOptions {
   /** D-196 S4 — owner-clicked Stripe entitlement Initialize/Synchronize. */
   sellerStripeSynchronizeCaller?: SellerStripeSynchronizeCaller;
   sellerProviderTierSynchronizeCaller?: SellerProviderTierSynchronizeCaller;
+  sellerProviderImportCaller?: SellerProviderImportCaller;
   /** D-196 §4.9 / I-7 — owner-clicked one-time paid-`llm_gateway` route-rights
    *  acknowledgment. Optional so older paired servers keep the gateway read-only. */
   sellerAcknowledgeLlmGatewayPaidCaller?: SellerAcknowledgeLlmGatewayPaidCaller;
@@ -1004,6 +1015,11 @@ export interface BootstrapSettingsRouteOptions {
    *  `unknown_method` and the section stays out. */
   hostnamesAddressUsesCaller?: HostnamesAddressUsesCaller;
   hostnamesSetAddressUseCaller?: HostnamesSetAddressUseCaller;
+  /** D-425 — "What opens here" on each name: `collection.hostname.setProgram`.
+   *  Absent → it is not offered. */
+  hostnamesSetProgramCaller?: HostnamesSetProgramCaller;
+  /** D-426 § 6 — Programs at a path. */
+  receptionPrograms?: ReceptionProgramCallers;
   /** LAN-URL kickstart (slice 2) — `network.local_urls` rpc caller for the
    *  Hostnames panel's read-only "Reachable on your network" section. Forwarded
    *  independently of the hostname CRUD caller group (the section is a separate
@@ -1093,6 +1109,9 @@ export interface SettingsRoute {
   hasUnsavedChanges(): boolean;
   /** Contextual copy for the shell's shared leave guard. */
   unsavedChangesPrompt(): string | null;
+  /** Unsaved or still-running work in Coming up, Agenda or Close the day. Their server timezone links leave through
+   *  the shell's departure checks, which ask first (2026-10-22); Quiet hours' link keeps this instance instead. */
+  hasDeliveryWork(): boolean;
   /** Activate a rail section in place — the Back/Forward counterpart to the
    *  rail's own `onAddressChange` push. `null` selects the first registered
    *  section (the bare `#settings` landing). Returns false for an id this
@@ -1102,6 +1121,8 @@ export interface SettingsRoute {
   navigateToSection(sectionId: string | null): boolean;
   /** Reveal an existing panel without disposing any Settings drafts. */
   navigateToSetting(settingId: string, sectionId?: string): boolean;
+  /** The server's timezone was saved outside Settings (`shell/timezone-offer.ts`): read it again, drafts kept. */
+  refreshServerClock(): void;
   /** Opts user-started Settings writes into the shell's in-flight leave
    * guard without misclassifying them as unsaved drafts. */
   inFlightWorkPrompt(): string | null;
@@ -1374,15 +1395,6 @@ export const SETTINGS_ROUTE_STYLES = `
   font-size: 12px;
   color: var(--muted);
 }
-/* Devices → "Add a device" is the page's way to its other half, drawn as the
-   button it is. ⛔ It was the browser's default blue link, 78×16, under a
-   table of full-size buttons. */
-.settings-devices-add-hint {
-  margin: 12px 0 0;
-}
-.settings-devices-add-hint a.rx-btn {
-  text-decoration: none;
-}
 /* In-section sub-tab strip (Privacy / Server) — underline-active, same
    language as the Housekeeping / AI-Models panel tabs. */
 [${SETTINGS_ROUTE_ROOT_ATTR}] .settings-subtabs {
@@ -1422,10 +1434,7 @@ export const SETTINGS_ROUTE_STYLES = `
     min-height: 44px;
   }
 }
-/* Two panels draw a button with no class of its own: Servers' "Change
-   address" and the timezone's retry. A finger's height on a phone. ⛔ 22px. */
 @media (max-width: 640px) {
-  [${SETTINGS_ROUTE_ROOT_ATTR}] [data-server-address-panel] button,
   [${SETTINGS_ROUTE_ROOT_ATTR}] [data-recued-server-timezone-retry] {
     min-height: 44px;
   }
@@ -1710,9 +1719,15 @@ export const bootstrapSettingsRoute = (
    *  toggles visibility off `SETTINGS_ROUTE_ACTIVE_ATTR`. */
   const buildSectionTabs = (
     section: HTMLElement,
-    tabs: ReadonlyArray<{ id: string; label: string }>,
+    tabs: ReadonlyArray<{
+      id: string;
+      label: string;
+      setup?: (button: HTMLButtonElement, setAvailable: (available: boolean) => void) => void;
+      onChoose?: (button: HTMLElement) => void;
+    }>,
     tabListLabel: string,
     initialTabId?: string | null,
+    onTabChoice?: (id: string) => void,
   ): Record<string, HTMLElement> => {
     const hosts: Record<string, HTMLElement> = {};
     if (tabs.length === 0) return hosts;
@@ -1727,7 +1742,7 @@ export const bootstrapSettingsRoute = (
     strip.setAttribute('role', 'tablist');
     strip.setAttribute('aria-label', tabListLabel);
     strip.setAttribute('aria-orientation', 'horizontal');
-    const items: Array<{ id: string; btn: HTMLElement; panel: HTMLElement }> = [];
+    const items: Array<{ id: string; btn: HTMLElement; panel: HTMLElement; choose: () => void }> = [];
     const activate = (id: string): void => {
       for (const it of items) {
         const active = it.id === id;
@@ -1753,25 +1768,37 @@ export const bootstrapSettingsRoute = (
       btn.setAttribute('aria-controls', panelDomId);
       btn.className = 'settings-subtab';
       btn.textContent = tab.label;
-      btn.addEventListener('click', () => activate(tab.id));
+      // Finder also activates a tab with click(). Its own destination and
+      // focus take precedence over the tab's ordinary navigation.
+      const choose = () => {
+        tab.onChoose?.(btn);
+        onTabChoice?.(tab.id);
+      };
+      btn.addEventListener('click', event => {
+        if (btn.hidden) return;
+        activate(tab.id);
+        if (event.isTrusted) choose();
+      });
       btn.addEventListener('keydown', (event) => {
-        const currentIndex = items.findIndex((item) => item.id === tab.id);
+        const available = items.filter(item => !item.btn.hidden);
+        const currentIndex = available.findIndex((item) => item.id === tab.id);
         if (currentIndex < 0) return;
         let nextIndex: number | null = null;
         if (event.key === 'ArrowRight') {
-          nextIndex = (currentIndex + 1) % items.length;
+          nextIndex = (currentIndex + 1) % available.length;
         } else if (event.key === 'ArrowLeft') {
-          nextIndex = (currentIndex - 1 + items.length) % items.length;
+          nextIndex = (currentIndex - 1 + available.length) % available.length;
         } else if (event.key === 'Home') {
           nextIndex = 0;
         } else if (event.key === 'End') {
-          nextIndex = items.length - 1;
+          nextIndex = available.length - 1;
         }
         if (nextIndex === null) return;
         event.preventDefault();
-        const next = items[nextIndex]!;
+        const next = available[nextIndex]!;
         activate(next.id);
         next.btn.focus();
+        next.choose();
       });
       strip.appendChild(btn);
       const panel = doc.createElement('div');
@@ -1780,14 +1807,26 @@ export const bootstrapSettingsRoute = (
       panel.setAttribute('id', panelDomId);
       panel.setAttribute('role', 'tabpanel');
       panel.setAttribute('aria-labelledby', tabDomId);
-      items.push({ id: tab.id, btn, panel });
+      items.push({ id: tab.id, btn, panel, choose });
+      tab.setup?.(btn, available => {
+        if (btn.hidden === !available) return;
+        const held = doc.activeElement === btn || panel.contains?.(doc.activeElement);
+        btn.hidden = !available;
+        // An optional feature may disappear after a refresh or retry.
+        if (!available && btn.getAttribute('aria-selected') === 'true') {
+          const fallback = items.find(item => !item.btn.hidden);
+          if (!fallback) return;
+          activate(fallback.id);
+          if (held) { fallback.btn.focus?.({ preventScroll: true }); fallback.choose(); }
+        }
+      });
       hosts[tab.id] = panel;
     }
     section.appendChild(strip);
     for (const it of items) section.appendChild(it.panel);
     const requestedTabId = initialTabId?.trim();
     const initialTab =
-      items.find((item) => item.id === requestedTabId)?.id ?? items[0]!.id;
+      items.find(item => item.id === requestedTabId && !item.btn.hidden)?.id ?? items[0]!.id;
     activate(initialTab);
     return hosts;
   };
@@ -1807,14 +1846,8 @@ export const bootstrapSettingsRoute = (
     const accountSection = doc.createElement('section');
     accountSection.setAttribute(SETTINGS_ROUTE_SECTION_ATTR, 'account');
 
-    const accountSectionHeading = doc.createElement('h2');
-    accountSectionHeading.textContent = 'Account';
-    accountSection.appendChild(accountSectionHeading);
-
-    const accountHost = doc.createElement('div');
-    accountSection.appendChild(accountHost);
     accountBinding = mountAccountBindingPanel({
-      host: accountHost,
+      host: accountSection,
       document: doc,
       runBindingStatus: opts.accountBindingStatusCaller as AccountBindingStatusCaller,
       runBind: opts.accountBindCaller as AccountBindCaller,
@@ -1834,6 +1867,12 @@ export const bootstrapSettingsRoute = (
         : {}),
     });
 
+    // The loading panel may be too short for the initial deep-link scroll.
+    void accountBinding.whenLoaded().then(() => {
+      if (!disposed && doc.activeElement === accountSection) {
+        accountSection.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+      }
+    });
     registerSubview('account', 'Account', accountSection);
   }
 
@@ -1852,24 +1891,33 @@ export const bootstrapSettingsRoute = (
 
     const serversHint = doc.createElement('p');
     serversHint.textContent =
-      'If a server moved to a new address, change it here. The new address has to answer and prove it is the same server before anything is saved.';
+      'Manage the addresses saved in this browser.';
     serversSection.appendChild(serversHint);
 
     const serversHost = doc.createElement('div');
     serversSection.appendChild(serversHost);
 
     const {
-      listProfiles, tokenStore, retarget, activeProfileId, onActiveAddressChanged,
+      listProfiles, tokenStore, retarget, activeProfileId, onActiveAddressChanged, connectedProfile, saves,
     } = opts.serverAddressDeps;
     serverAddressPanel = mountServerAddressPanel({
       host: serversHost,
       document: doc,
       listProfiles,
-      deps: { tokenStore, retarget },
+      deps: { tokenStore, retarget, listProfiles },
       ...(activeProfileId !== undefined ? { activeProfileId } : {}),
       ...(onActiveAddressChanged !== undefined ? { onActiveAddressChanged } : {}),
+      ...(connectedProfile !== undefined ? { connectedProfile } : {}),
+      ...(saves !== undefined ? { saves } : {}),
     });
 
+    // The first deep-link scroll can only account for the loading message.
+    // Reveal the loaded list while the section still owns that focus.
+    void serverAddressPanel.ready.then(() => {
+      if (!disposed && doc.activeElement === serversSection) {
+        serversSection.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+    });
     registerSubview('servers', 'Servers', serversSection);
   }
 
@@ -1903,13 +1951,46 @@ export const bootstrapSettingsRoute = (
 
     const manualCard = doc.createElement('div'); manualCard.setAttribute('data-backup-card', 'manual');
     const manualHeading = doc.createElement('h3'); manualHeading.textContent = 'Back up or restore';
-    manualCard.appendChild(manualHeading); backupSection.appendChild(manualCard);
-
-    if (opts.archiveRemoteBackups) {
-      const remoteHost = doc.createElement('div'); backupSection.appendChild(remoteHost);
-      archiveRemote = mountRemoteBackups({ host: remoteHost, document: doc, ports: opts.archiveRemoteBackups,
-        onRestore: stagedName => archiveBackup?.openStagedRestore(stagedName) ?? false });
-    }
+    manualCard.appendChild(manualHeading);
+    const ports = opts.archiveRemoteBackups;
+    const checklist = doc.createElement('section');
+    let manualTab: HTMLButtonElement | undefined;
+    if (ports) {
+      const overview = doc.createElement('div');
+      overview.className = 'backup-overview';
+      backupSection.appendChild(overview);
+      const buttons = new Map<BackupView, HTMLButtonElement>();
+      const address = (id: BackupView) => notifyAddressChange(settingsFinderHash({ section: 'backup', id }), 'replace');
+      const choice = (id: BackupView, label: string) => ({
+        id, label,
+        setup(button: HTMLButtonElement) { buttons.set(id, button); },
+        onChoose(button: HTMLElement) {
+          address(id);
+          button.focus?.({ preventScroll: true });
+          backupSection.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+        },
+      });
+      const tabs = [choice('backup-restore', 'Back up & restore')];
+      if (ports.unattended) tabs.push(choice('automatic-backups', 'Automatic backups'));
+      tabs.push(choice('remote-backups', 'Saved copies'));
+      if (ports.health || ports.integrity || ports.watchdog || ports.drills) tabs.push(choice('backup-health', 'Health & checks'));
+      const panels = buildSectionTabs(backupSection, tabs, 'Backup settings');
+      manualTab = buttons.get('backup-restore');
+      panels['backup-restore']!.appendChild(manualCard);
+      // Only explicit jumps switch views. A late read or completed job must
+      // never pull focus away from the editor the owner is now using.
+      const show = (id: BackupView) => {
+        const button = buttons.get(id);
+        if (button) { button.click(); address(id); }
+      };
+      archiveRemote = mountRemoteBackups({
+        host: backupSection, document: doc, ports, workspace: { overview, panels, show },
+        onRestore: stagedName => archiveBackup?.openStagedRestore(stagedName, () => show('backup-restore')) ?? false,
+      });
+      // A restored server can need several fixes. Keep this one receipt
+      // available while the owner reviews each affected panel in turn.
+      backupSection.appendChild(checklist);
+    } else backupSection.appendChild(manualCard);
 
     const archiveHost = doc.createElement('div');
     manualCard.appendChild(archiveHost);
@@ -1923,7 +2004,7 @@ export const bootstrapSettingsRoute = (
       runStatus: opts.archiveStatusCaller as ArchiveStatusCaller,
       runImport: opts.archiveImportCaller as ArchiveImportCaller,
       ...(opts.archiveNoteRecovery === undefined ? {} : { noteRecovery: opts.archiveNoteRecovery }),
-      ...(archiveRemote === null ? {} : { remoteTarget: () => archiveRemote!.target() }),
+      ...(archiveRemote === null ? {} : { remoteTarget: () => archiveRemote!.target(), manualStorage: archiveRemote.storage, checklist }),
       ...(opts.archiveImportReceipt === undefined ? {} : { importReceipt: opts.archiveImportReceipt }),
       ...(opts.archiveRemoteBackups === undefined ? {} : { restoreReadiness: {
         ports: opts.archiveRemoteBackups,
@@ -1948,7 +2029,11 @@ export const bootstrapSettingsRoute = (
         : {}),
     });
 
-    registerSubview('backup', 'Backup & Recovery', backupSection);
+    registerSubview('backup', 'Backup & Recovery', backupSection, {
+      // A plain #settings/backup address always returns to the manual
+      // actions. The finder selects its more specific destination next.
+      onActivate: () => manualTab?.click(),
+    });
   }
 
   // ── AI / Models section (D-174 D14) ──────────────────────────────
@@ -1991,6 +2076,7 @@ export const bootstrapSettingsRoute = (
     const aiHost = doc.createElement('div');
     aiSection.appendChild(aiHost);
     aiModels = mountAiModelsPage({
+      aiAccountsCaller: opts.aiAccountsCaller,
       host: aiHost,
       document: doc,
       ...(opts.initialAiModelsView !== undefined
@@ -2132,10 +2218,7 @@ export const bootstrapSettingsRoute = (
       // D-196 1d — the GENERIC recipe runner, not a per-action seller rpc: an
       // owner action on an order costs a recipe, never a new backend method.
       ...(opts.recipeExecuteCaller !== undefined
-        ? {
-            runRecipe: opts.recipeExecuteCaller,
-            reloadOrders: () => { void sellerPage?.refresh(); },
-          }
+        ? { runRecipe: opts.recipeExecuteCaller }
         : {}),
       ...(opts.sellerOfferStateTransitionCaller !== undefined
         ? { runTransitionOfferState: opts.sellerOfferStateTransitionCaller }
@@ -2179,6 +2262,7 @@ export const bootstrapSettingsRoute = (
       ...(opts.sellerStripeSynchronizeCaller !== undefined
         ? { runSynchronizeStripeEntitlements: opts.sellerStripeSynchronizeCaller }
         : {}),
+      ...(opts.sellerProviderImportCaller !== undefined ? { runProviderImport: opts.sellerProviderImportCaller } : {}),
       ...(opts.sellerProviderTierSynchronizeCaller !== undefined
         ? { runSynchronizeProviderTiers: opts.sellerProviderTierSynchronizeCaller }
         : {}),
@@ -2287,11 +2371,8 @@ export const bootstrapSettingsRoute = (
   let lastTime: ReturnType<typeof mountLastTimePanel> | null = null;
 
   // ── Housekeeping section (D-132/D-133 trust core) ────────────────
-  // Per-topic AI-trust radios + pool policy + schedule + Run-now. The
-  // promotion/drift banners, MCP-exposure overrides, and the destructive
-  // topic-reset are deferred (left unfed / gated by the mount) to a
-  // follow-on slice; the LLM-result-cache card stays in AI / Models for
-  // now. Mounts only when the four read/write seams are all wired.
+  // One owner for the producer and schedule views. Build the tabs once
+  // the required reads succeed, keeping both panels mounted across visits.
   let housekeepingPanel: HousekeepingPanelMount | null = null;
   const hkConfigRead = opts.housekeepingPanelConfigReadCaller;
   const hkConfigWrite = opts.housekeepingPanelConfigWriteCaller;
@@ -2300,14 +2381,42 @@ export const bootstrapSettingsRoute = (
   if (hkConfigRead && hkConfigWrite && hkStatusRead && hkTrustRead) {
     const hkSection = doc.createElement('section');
     hkSection.setAttribute(SETTINGS_ROUTE_SECTION_ATTR, 'housekeeping');
-    // No section-level <h2>: the housekeeping panel renders its own
-    // header (title + summary + the internal tab strip), so a second
-    // "Housekeeping" heading here would be a redundant double-title.
-    const hkHost = doc.createElement('div');
-    hkSection.appendChild(hkHost);
     registerSubview('housekeeping', 'Housekeeping', hkSection);
     housekeepingPanel = mountHousekeepingPanel({
-      host: hkHost,
+      host: hkSection,
+      createWorkspace() {
+        hkSection.innerHTML = '';
+        const overview = doc.createElement('div');
+        hkSection.appendChild(overview);
+        const view = (id: string, label: string) => {
+          const detail = doc.createElement('span');
+          return {
+            id, label,
+            setup(button: HTMLButtonElement) {
+              detail.id = button.id + '-detail';
+              detail.setAttribute('aria-live', 'polite');
+              button.setAttribute('aria-label', label);
+              button.setAttribute('aria-describedby', detail.id);
+              button.appendChild(detail);
+            },
+            onChoose(button: HTMLElement) {
+              notifyAddressChange(settingsFinderHash({ section: 'housekeeping', id }), 'replace');
+              button.focus({ preventScroll: true });
+              hkSection.scrollIntoView({ block: 'start', inline: 'nearest' });
+            },
+            describe(text: string) {
+              if (detail.textContent !== text) detail.textContent = text;
+            },
+          };
+        };
+        const producers = view('ai-producers', 'AI producers');
+        const schedule = view('idle-schedule', 'Idle schedule');
+        const hosts = buildSectionTabs(hkSection, [producers, schedule], 'Housekeeping settings');
+        return {
+          overview, producers: hosts[producers.id]!, schedule: hosts[schedule.id]!,
+          describeProducers: producers.describe, describeSchedule: schedule.describe,
+        };
+      },
       runConfigRead: hkConfigRead,
       runConfigWrite: hkConfigWrite,
       runStatusRead: hkStatusRead,
@@ -2338,16 +2447,10 @@ export const bootstrapSettingsRoute = (
     });
   }
 
-  // ── Work Entities section (D-145 PA11) ───────────────────────────
+  // ── Privacy section                  ───────────────────────────
 
-  // ── Privacy section (directory — R29) ─────────────────────────────
-  // Recued's privacy model is architectural: your data lives on your
-  // server and PII is aliased on every AI route automatically (D-191
-  // retired the per-scope "egress policy" — there is nothing to configure
-  // here). So Privacy is a DIRECTORY: a framing of the always-on baseline
-  // + curated links to each control's real home, plus the two things that
-  // genuinely live only here — the chat thought-stream disclosure
-  // (Transparency, folded in) and the local browser wipe (This browser).
+  // Keep the controls here. Related destinations come after the owner's
+  // settings, with the destructive local reset in its own final section.
   const privacySection = doc.createElement('section');
   privacySection.setAttribute(SETTINGS_ROUTE_SECTION_ATTR, 'privacy');
 
@@ -2358,25 +2461,114 @@ export const bootstrapSettingsRoute = (
   registerSubview('privacy', 'Privacy', privacySection);
   opts.root.appendChild(routeRoot);
 
-  // ── Framing — the always-on baseline (no toggle) ──────────────────
-  const privacyIntro = doc.createElement('div');
-  privacyIntro.className = 'privacy-intro';
-  const introBaseline = doc.createElement('p');
-  introBaseline.textContent =
-    'Your data lives on your server. Before any turn reaches an AI model, '
-    + 'Recued automatically aliases identifying details — names, emails, '
-    + 'addresses — then swaps the real values back into the reply. There is '
-    + 'no privacy switch to flip: it is how every route works.';
-  const introDirectory = doc.createElement('p');
-  introDirectory.textContent =
-    'The controls for what AI can see and do live where you use them. '
-    + 'Here is where to find each. You can pause all AI at any time from '
-    + 'the pause button in the top bar.';
-  privacyIntro.appendChild(introBaseline);
-  privacyIntro.appendChild(introDirectory);
-  privacySection.appendChild(privacyIntro);
+  const privacyLink = (id: string, label: string): HTMLAnchorElement => {
+    const link = doc.createElement('a');
+    const href = settingsFinderHash({ section: 'privacy', id });
+    link.setAttribute('href', href);
+    link.textContent = label;
+    link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!finder.reveal(id, 'privacy')) return;
+      event.preventDefault();
+      notifyAddressChange(href, 'push');
+    });
+    return link;
+  };
+  const jumps = doc.createElement('nav');
+  jumps.setAttribute('aria-label', 'Privacy sections');
+  jumps.className = 'privacy-jumps';
+  privacySection.appendChild(jumps);
 
-  // ── Directory — curated links to each control's real home ─────────
+  if (opts.learningPrefsGetCaller && opts.learningPrefsSetCaller) {
+    const learningBlock = doc.createElement('div');
+    learningBlock.setAttribute(SETTINGS_ROUTE_PRIVACY_LEARNING_ATTR, '');
+    const learningHeading = doc.createElement('h3');
+    learningHeading.textContent = 'Learning';
+    learningBlock.appendChild(learningHeading);
+    privacySection.appendChild(learningBlock);
+    const learningHost = doc.createElement('div');
+    learningBlock.appendChild(learningHost);
+    learningPanel = mountLearningPanel({
+      historyLink: privacyLink,
+      onReviewForget: () => panel.dismissReview(),
+      host: learningHost,
+      document: doc,
+      runPrefsGet: opts.learningPrefsGetCaller,
+      runPrefsSet: opts.learningPrefsSetCaller,
+      ...(opts.learningCasesListCaller !== undefined
+        && opts.learningCaseForgetCaller !== undefined
+        ? {
+            runCasesList: opts.learningCasesListCaller,
+            runCaseForget: opts.learningCaseForgetCaller,
+          }
+        : {}),
+      ...(opts.learningDraftRecipeCaller !== undefined
+        && opts.onLearningDraftReady !== undefined
+        ? {
+            runDraftRecipe: opts.learningDraftRecipeCaller,
+            onDraftReady: opts.onLearningDraftReady,
+            ...(opts.learningDraftConfirmation !== undefined
+              ? { draftConfirmation: opts.learningDraftConfirmation }
+              : {}),
+          }
+        : {}),
+      ...(opts.learningFlowForgetCaller !== undefined && opts.learningFlowRecipeCaller !== undefined
+        && opts.onLearningFlowDraftReady !== undefined
+        ? {
+            runFlowForget: opts.learningFlowForgetCaller,
+            runFlowRecipe: opts.learningFlowRecipeCaller,
+            onFlowDraftReady: opts.onLearningFlowDraftReady,
+          }
+        : {}),
+    });
+  }
+  if (opts.lastTime) {
+    const lastTimeHost = doc.createElement('div');
+    lastTimeHost.className = 'privacy-last-time';
+    privacySection.appendChild(lastTimeHost);
+    const lastTimeLink = privacyLink('last-time', 'Last time');
+    jumps.appendChild(lastTimeLink);
+    lastTime = mountLastTimePanel({
+      host: lastTimeHost, document: doc, ...opts.lastTime,
+      onUnavailable: () => lastTimeLink.remove(),
+    });
+  }
+
+  if (
+    opts.transparencyPrefsGetCaller !== undefined
+    && opts.transparencyPrefsSetCaller !== undefined
+  ) {
+    jumps.appendChild(privacyLink('transparency', 'Transparency'));
+    const transparencyBlock = doc.createElement('div');
+    transparencyBlock.setAttribute(SETTINGS_ROUTE_PRIVACY_TRANSPARENCY_ATTR, '');
+    const transparencyHeading = doc.createElement('h3');
+    transparencyHeading.textContent = 'Transparency';
+    transparencyBlock.appendChild(transparencyHeading);
+    const transparencyHost = doc.createElement('div');
+    transparencyBlock.appendChild(transparencyHost);
+    privacySection.appendChild(transparencyBlock);
+    transparencyPanel = mountTransparencyPanel({
+      host: transparencyHost,
+      document: doc,
+      runPrefsGet: opts.transparencyPrefsGetCaller,
+      runPrefsSet: opts.transparencyPrefsSetCaller,
+    });
+    const receipts = doc.createElement('a'); receipts.href = '#yours/proposals'; receipts.textContent = 'Receipt extraction and source controls'; transparencyBlock.appendChild(receipts);
+  }
+
+  const related = doc.createElement('h3');
+  related.textContent = 'Related settings';
+  privacySection.appendChild(related);
+  const intro = doc.createElement('div');
+  intro.className = 'privacy-intro';
+  const baseline = doc.createElement('p');
+  baseline.textContent = 'Your data lives on your server. Recued replaces identifying details such as names and email addresses with aliases before sending a turn to an AI model.';
+  const pause = doc.createElement('p');
+  pause.textContent = 'For an emergency stop, open Account & servers, choose the running server, then review Pause server. It also stops schedules, account sync and incoming webhooks.';
+  intro.appendChild(baseline);
+  intro.appendChild(pause);
+  privacySection.appendChild(intro);
+
   const directory = doc.createElement('ul');
   directory.className = 'privacy-directory';
   directory.setAttribute(SETTINGS_ROUTE_PRIVACY_DIRECTORY_ATTR, '');
@@ -2423,113 +2615,30 @@ export const bootstrapSettingsRoute = (
     '#settings/ai-models',
     null,
     'AI / Models',
-    'Which model your turns use; override per turn in the chat picker.',
+    'Choose a model for Chat and manage background AI.',
   );
   addDirectoryEntry(
     '#logs',
     null,
-    'Runs',
+    'Logs',
     'A log of everything the AI has done.',
   );
   privacySection.appendChild(directory);
 
-  // ── Transparency — chat thought-stream disclosure (folded in) ─────
-  // Real per-pair config with no other home; gated on both prefs callers
-  // (the same gated-mount shape it had as a standalone rail section).
-  if (
-    opts.transparencyPrefsGetCaller !== undefined
-    && opts.transparencyPrefsSetCaller !== undefined
-  ) {
-    const transparencyBlock = doc.createElement('div');
-    transparencyBlock.setAttribute(SETTINGS_ROUTE_PRIVACY_TRANSPARENCY_ATTR, '');
-    const transparencyHeading = doc.createElement('h3');
-    transparencyHeading.textContent = 'Transparency';
-    transparencyBlock.appendChild(transparencyHeading);
-    const transparencyHost = doc.createElement('div');
-    transparencyBlock.appendChild(transparencyHost);
-    privacySection.appendChild(transparencyBlock);
-    transparencyPanel = mountTransparencyPanel({
-      host: transparencyHost,
-      document: doc,
-      runPrefsGet: opts.transparencyPrefsGetCaller,
-      runPrefsSet: opts.transparencyPrefsSetCaller,
-    });
-    const receipts = doc.createElement('a'); receipts.href = '#yours/proposals'; receipts.textContent = 'Receipt extraction and source controls'; transparencyBlock.appendChild(receipts);
-  }
-
-  // ── Learning — whether Recued asks how a multi-step turn turned out ─
-  // D-219 slice 9c. Sits beside Transparency because both answer "what
-  // does Recued do around my turns"; this one governs the PRINCIPAL signal
-  // (⚠ not the only one — an independently verified outcome is strong evidence
-  // and does not run through the ask; the panel's copy says so)
-  // that becomes precedent, so it is a real control rather than a
-  // display preference.
-  // D-325 §15.7 — "Last time" (P21) is learning too, so it joins this block.
-  const hasLearningPrefs = opts.learningPrefsGetCaller !== undefined && opts.learningPrefsSetCaller !== undefined;
-  let learningBlock: HTMLDivElement | null = null;
-  if (hasLearningPrefs || opts.lastTime) {
-    learningBlock = doc.createElement('div');
-    learningBlock.setAttribute(SETTINGS_ROUTE_PRIVACY_LEARNING_ATTR, '');
-    const learningHeading = doc.createElement('h3');
-    learningHeading.textContent = 'Learning';
-    learningBlock.appendChild(learningHeading);
-    privacySection.appendChild(learningBlock);
-  }
-  if (
-    learningBlock !== null
-    && opts.learningPrefsGetCaller !== undefined
-    && opts.learningPrefsSetCaller !== undefined
-  ) {
-    const learningHost = doc.createElement('div');
-    learningBlock.appendChild(learningHost);
-    learningPanel = mountLearningPanel({
-      host: learningHost,
-      document: doc,
-      runPrefsGet: opts.learningPrefsGetCaller,
-      runPrefsSet: opts.learningPrefsSetCaller,
-      ...(opts.learningCasesListCaller !== undefined
-        && opts.learningCaseForgetCaller !== undefined
-        ? {
-            runCasesList: opts.learningCasesListCaller,
-            runCaseForget: opts.learningCaseForgetCaller,
-          }
-        : {}),
-      ...(opts.learningDraftRecipeCaller !== undefined
-        && opts.onLearningDraftReady !== undefined
-        ? {
-            runDraftRecipe: opts.learningDraftRecipeCaller,
-            onDraftReady: opts.onLearningDraftReady,
-            ...(opts.learningDraftConfirmation !== undefined
-              ? { draftConfirmation: opts.learningDraftConfirmation }
-              : {}),
-          }
-        : {}),
-      ...(opts.learningFlowForgetCaller !== undefined && opts.learningFlowRecipeCaller !== undefined
-        && opts.onLearningFlowDraftReady !== undefined
-        ? {
-            runFlowForget: opts.learningFlowForgetCaller,
-            runFlowRecipe: opts.learningFlowRecipeCaller,
-            onFlowDraftReady: opts.onLearningFlowDraftReady,
-          }
-        : {}),
-    });
-  }
-  if (learningBlock !== null && opts.lastTime) {
-    const lastTimeHost = doc.createElement('div'); learningBlock.appendChild(lastTimeHost);
-    lastTime = mountLastTimePanel({ host: lastTimeHost, document: doc, ...opts.lastTime });
-  }
-
-  // ── This browser — clear local device data + crypto keys ──────────
-  // Local-only, destructive (two-tap guard), no server rpc. Lives only
-  // here; placed last so it sits away from the directory links.
+  jumps.appendChild(privacyLink('this-browser', 'This browser'));
   const thisBrowserBlock = doc.createElement('div');
+  thisBrowserBlock.className = 'privacy-local';
   const thisBrowserHeading = doc.createElement('h3');
   thisBrowserHeading.textContent = 'This browser';
   thisBrowserBlock.appendChild(thisBrowserHeading);
+  const localScope = doc.createElement('p');
+  localScope.textContent = 'Clearing this browser leaves learned requests and saved steps on the server.';
+  thisBrowserBlock.appendChild(localScope);
   const thisBrowserHost = doc.createElement('div');
   thisBrowserBlock.appendChild(thisBrowserHost);
   privacySection.appendChild(thisBrowserBlock);
   const panel = mountClearThisBrowserPanel({
+    onReviewClear: () => learningPanel?.dismissReview(),
     host: thisBrowserHost,
     document: doc,
     localStore: opts.localStore,
@@ -2560,14 +2669,38 @@ export const bootstrapSettingsRoute = (
     const devicesSection = doc.createElement('section');
     devicesSection.setAttribute(SETTINGS_ROUTE_SECTION_ATTR, 'devices');
 
-    // No section-level <h2>: `renderDevicesPage` wraps its table in an
-    // `rx-section` with its own "Devices" title + hint, so a second
-    // heading here would be a redundant double-title (mirrors the
-    // Housekeeping panel's own-header handling).
+    // Keep the title, Add link and search field mounted across roster reads
+    // so a response never steals their focus or interrupts typing.
+    const header = doc.createElement('div');
+    header.className = 'settings-devices-header';
+    const heading = doc.createElement('h2');
+    heading.textContent = 'Devices';
+    header.appendChild(heading);
+    // The server tab owns pairing and its connection prerequisites.
+    const addLink = doc.createElement('div');
+    addLink.className = 'settings-devices-add-hint';
+    addLink.setAttribute(SETTINGS_ROUTE_DEVICES_ADD_LINK_ATTR, 'true');
+    const anchor = doc.createElement('a');
+    anchor.className = 'rx-btn rx-btn-primary';
+    anchor.setAttribute('href', '#settings/server/connect-device');
+    anchor.textContent = DEVICES_ADD_LINK_LABEL;
+    addLink.appendChild(anchor);
+    header.appendChild(addLink);
+    devicesSection.appendChild(header);
+
+    const filter = doc.createElement('input');
+    filter.type = 'search';
+    filter.className = 'settings-devices-filter';
+    filter.setAttribute('aria-label', 'Filter devices');
+    filter.placeholder = 'Filter by name, type or ID';
+    filter.hidden = true;
+    devicesSection.appendChild(filter);
+
     const devicesPageHost = doc.createElement('div');
     devicesSection.appendChild(devicesPageHost);
     devicesPage = mountDevicesPage({
       host: devicesPageHost,
+      toolbar: { heading, filter },
       // Both narrowed above by `canMountDevicesPage`.
       runPairList: opts.pairListCaller as PairListCaller,
       runPairRevoke: opts.pairRevokeCaller as PairRevokeCaller,
@@ -2587,22 +2720,6 @@ export const bootstrapSettingsRoute = (
       // panels consume.
       ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
     });
-
-    // ⛔ THE OTHER HALF OF THIS PAGE'S QUESTION, WHICH IT CANNOT ANSWER. Devices
-    // says what IS paired; "how do I add another" is the same question's other
-    // half, and it lives with its prerequisites — a certificate, a forwarded
-    // port, an address that resolves — because the act depends on all of them.
-    // Duplicating the flow here would mean a reader could follow it and fail on
-    // a prerequisite this page never mentions.
-    const addLink = doc.createElement('p');
-    addLink.className = 'settings-devices-add-hint';
-    addLink.setAttribute(SETTINGS_ROUTE_DEVICES_ADD_LINK_ATTR, 'true');
-    const anchor = doc.createElement('a');
-    anchor.className = 'rx-btn rx-btn-secondary';
-    anchor.setAttribute('href', '#settings/server/connect-device');
-    anchor.textContent = DEVICES_ADD_LINK_LABEL;
-    addLink.appendChild(anchor);
-    devicesSection.appendChild(addLink);
 
     registerSubview('devices', 'Devices', devicesSection);
   }
@@ -2671,10 +2788,64 @@ export const bootstrapSettingsRoute = (
     notifSectionHeading.textContent = 'Approval & notifications';
     notifSection.appendChild(notifSectionHeading);
 
+    // Each editor publishes its own confirmed state. Keeping the editors
+    // mounted also lets a finder result open a tab without restarting a read.
+    const quietWindow = doc.createElement('p');
+    quietWindow.className = 'notification-window';
+    quietWindow.hidden = true;
+    notifSection.appendChild(quietWindow);
+    const streamHost = doc.createElement('div');
+    streamHost.className = 'notification-stream';
+    notifSection.appendChild(streamHost);
+    const choice = (id: string, label: string, schedule = false) => {
+      const detail = doc.createElement('span');
+      let show: ((available: boolean) => void) | undefined;
+      return {
+        id, label,
+        setup(button: HTMLButtonElement, setAvailable: (available: boolean) => void) {
+          show = setAvailable;
+          button.className += schedule ? ' notification-schedule' : ' notification-choice';
+          if (schedule) setAvailable(false);
+          else {
+            detail.id = button.id + '-detail';
+            button.setAttribute('aria-label', label);
+            button.setAttribute('aria-describedby', detail.id);
+            button.appendChild(detail);
+          }
+        },
+        onChoose(button: HTMLElement) {
+          // Keep Reload and Forward on this editor without inserting an
+          // extra history entry for each arrow key.
+          if (id === 'quiet-hours' && serverTimeZone?.followsHost()) void quietHours?.refreshClock();
+          notifyAddressChange(settingsFinderHash({ section: 'notifications', id }), 'replace');
+          button.focus?.({ preventScroll: true });
+          notifSection.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+        },
+        available: (value: boolean) => show?.(value),
+        describe: (text: string) => { if (detail.textContent !== text) detail.textContent = text; },
+      };
+    };
+    const channels = choice('notification-channels', 'Channels');
+    const timing = choice('reminder-policy', 'Reminder timing');
+    const quiet = choice('quiet-hours', 'Quiet hours');
+    const household = choice('household-delivery', 'Household');
+    const agenda = choice('agenda', 'Agenda', true);
+    const closing = choice('close-day', 'Close the day', true);
+    const upcoming = choice('coming-up', 'Coming up', true);
+    const tabs = [channels];
+    if (opts.kindPolicyGetCaller && opts.kindPolicySetCaller) tabs.push(timing);
+    if (opts.quietHoursGetCaller && opts.quietHoursSetCaller) tabs.push(quiet);
+    if (opts.householdDelivery) tabs.push(household);
+    if (opts.agendaDelivery) tabs.push(agenda);
+    if (opts.closeDayDelivery) tabs.push(closing);
+    if (opts.situationDelivery) tabs.push(upcoming);
+    const hosts = buildSectionTabs(notifSection, tabs, 'Notification settings');
+    const channelHost = hosts[channels.id]!;
     const notifPanelHost = doc.createElement('div');
-    notifSection.appendChild(notifPanelHost);
+    channelHost.appendChild(notifPanelHost);
     notifications = mountNotificationsPanel({
       host: notifPanelHost,
+      onSummaryChange: channels.describe,
       document: doc,
       // Both narrowed above by `canMountNotifications`.
       runDescribe: opts.notificationsDescribeCaller as NotificationsDescribeCaller,
@@ -2713,8 +2884,8 @@ export const bootstrapSettingsRoute = (
       ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
     });
 
-    if (opts.browserReminderDevice) disposeBrowserReminders = mountBrowserPushPanel(notifSection, opts.browserReminderDevice, 'reminder');
-    if (opts.browserApprovalDevice) disposeBrowserApprovals = mountBrowserPushPanel(notifSection, opts.browserApprovalDevice, 'approval');
+    if (opts.browserReminderDevice) disposeBrowserReminders = mountBrowserPushPanel(channelHost, opts.browserReminderDevice, 'reminder');
+    if (opts.browserApprovalDevice) disposeBrowserApprovals = mountBrowserPushPanel(channelHost, opts.browserApprovalDevice, 'approval');
 
     // D-269 step 2 — the per-kind reminder policy. ⛔ Shipped without this, so
     // the offset D-269 set out to stop being a constant WAS one the owner could
@@ -2723,9 +2894,10 @@ export const bootstrapSettingsRoute = (
     // question that precedes "and when may it reach me".
     if (opts.kindPolicyGetCaller !== undefined && opts.kindPolicySetCaller !== undefined) {
       const kindHost = doc.createElement('div');
-      notifSection.appendChild(kindHost);
+      hosts[timing.id]!.appendChild(kindHost);
       kindPolicy = mountKindPolicyPanel({
         host: kindHost,
+        onSummaryChange: timing.describe,
         document: doc,
         runGet: opts.kindPolicyGetCaller,
         runSet: opts.kindPolicySetCaller,
@@ -2736,23 +2908,28 @@ export const bootstrapSettingsRoute = (
       });
     }
 
-    // D-325 §15.7 — what the owner is sent about their days is another answer to "what am I told
-    // about", so it sits with the kinds, above the quiet hours that hold it. D-338 §9 — in the
-    // order of what each is for: the Agenda (your day), then "Coming up" (what changed ahead),
-    // whose card also holds "Due today" (a nudge on a day no Agenda lists).
+    // Only advertise the schedules this server offers. With streams, the
+    // Agenda's link to Today remains available above every editor.
     if (opts.agendaDelivery) {
-      const host = doc.createElement('div'); notifSection.appendChild(host);
-      agendaDelivery = mountAgendaPanel({ host, document: doc, ...opts.agendaDelivery });
+      agendaDelivery = mountAgendaPanel({
+        host: hosts[agenda.id]!, document: doc, ...opts.agendaDelivery,
+        streamHost, onAvailabilityChange: agenda.available,
+      });
     }
-    // D-343 slice 4 (ruling 19) — the evening's message, beside the morning's, until D-340's stream.
-    // Its card goes straight into the section: a server that names no Close the day sees it leave,
-    // and with no host of its own it leaves no empty slot (and gap) between the other two.
     if (opts.closeDayDelivery) {
-      closeDayDelivery = mountCloseDayPanel({ host: notifSection, document: doc, ...opts.closeDayDelivery });
+      closeDayDelivery = mountCloseDayPanel({
+        host: hosts[closing.id]!, document: doc, ...opts.closeDayDelivery,
+        onAvailabilityChange: available => {
+          closing.available(available);
+          opts.closeDayDelivery?.onAvailabilityChange?.(available);
+        },
+      });
     }
     if (opts.situationDelivery) {
-      const host = doc.createElement('div'); notifSection.appendChild(host);
-      situationDelivery = mountSituationDeliveryPanel({ host, document: doc, ...opts.situationDelivery });
+      situationDelivery = mountSituationDeliveryPanel({
+        host: hosts[upcoming.id]!, document: doc, ...opts.situationDelivery,
+        onAvailabilityChange: upcoming.available,
+      });
     }
 
     // D-269 step 3 — quiet hours joins the section that already pairs approval
@@ -2761,19 +2938,29 @@ export const bootstrapSettingsRoute = (
     // into the same section host under the same gate".
     if (opts.quietHoursGetCaller !== undefined && opts.quietHoursSetCaller !== undefined) {
       const quietHost = doc.createElement('div');
-      notifSection.appendChild(quietHost);
+      hosts[quiet.id]!.appendChild(quietHost);
       quietHours = mountQuietHoursPanel({
         host: quietHost,
+        onSummaryChange: (scope, savedWindow) => {
+          serverTimeZone?.refreshPreview();
+          quiet.describe(scope);
+          quietWindow.hidden = !savedWindow;
+          quietWindow.textContent = savedWindow ?? '';
+        },
         document: doc,
         runGet: opts.quietHoursGetCaller,
         runSet: opts.quietHoursSetCaller,
       });
     }
 
-    // Last: the household is reached in addition to the owner, never instead.
     if (opts.householdDelivery) {
-      const host = doc.createElement('div'); notifSection.appendChild(host);
-      householdDelivery = mountHouseholdDeliveryPanel({ host, document: doc, ...opts.householdDelivery });
+      householdDelivery = mountHouseholdDeliveryPanel({
+        host: hosts[household.id]!, document: doc, ...opts.householdDelivery,
+        onSummaryChange: text => {
+          if (text === null) household.available(false);
+          else household.describe(text);
+        },
+      });
     }
     // Back on the page, the household card catches up on what changed while it
     // was hidden (an asset shared, a connection added), without a Loading swap.
@@ -2884,9 +3071,10 @@ export const bootstrapSettingsRoute = (
     opts.housekeepingPanelStatusReadCaller !== undefined;
   const canMountStorageSpace = opts.storageKindsCaller !== undefined
     && opts.storagePurgePreviewCaller !== undefined && opts.storagePurgeRunCaller !== undefined;
+  const canMountTlsCertificates = opts.tlsDomainListCaller !== undefined && opts.tlsDomainUploadCaller !== undefined;
+  const hasCertificates = canMountTlsCertificates || opts.tlsRenewCaller !== undefined || opts.certPinWatcher !== undefined;
   const wantsServerSection =
-    opts.tlsRenewCaller !== undefined
-    || opts.certPinWatcher !== undefined
+    hasCertificates
     || canMountHostnames
     || canMountReachability
     || canMountKeyHealth
@@ -2901,19 +3089,9 @@ export const bootstrapSettingsRoute = (
     serverSectionHeading.textContent = 'Server';
     serverSection.appendChild(serverSectionHeading);
 
-    // Sub-tabs: Exposure / Reachability / Hostnames / Certificates / Key
-    // Health — each present only when its surface mounts. Exposure leads:
-    // it's the headline control (the "MCP has no UI" + reception on/off the
-    // owner couldn't find), and the default tab on a cold `#settings/server`
-    // load. TLS renew + cert-pin overlap share the Certificates tab (both
-    // are cert lifecycle).
-    const canMountTlsCertificates =
-      opts.tlsDomainListCaller !== undefined
-      && opts.tlsDomainUploadCaller !== undefined;
-    const hasCertificates =
-      opts.tlsRenewCaller !== undefined
-      || opts.certPinWatcher !== undefined
-      || canMountTlsCertificates;
+    // Connect a device leads. An exact Exposure link must also show its
+    // loading and retry states while the finder waits for the target row.
+    const exposureDestination = opts.initialSettingId === 'webclient' || opts.initialSettingId === 'root-url';
     // D-269 step 1 — the server's own timezone. Both callers required: the panel
     // is read-then-write and a read-only half would render a control that
     // silently does nothing.
@@ -2929,7 +3107,12 @@ export const bootstrapSettingsRoute = (
         // no caller, so it is the one Server tab that always mounts.
         { id: 'connect-device', label: SERVER_SUBTAB_LABELS['connect-device'] },
         ...(canMountExposure
-          ? [{ id: 'exposure', label: SERVER_SUBTAB_LABELS.exposure }]
+          ? [{
+              id: 'exposure', label: SERVER_SUBTAB_LABELS.exposure,
+              onChoose(button: HTMLElement) {
+                button.parentElement?.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+              },
+            }]
           : []),
         // ⛔ NO REACHABILITY TAB. It was a DESTINATION for a diagnostic — the
         // shape D-272 already argued against — it only ever mounted for
@@ -2938,27 +3121,50 @@ export const bootstrapSettingsRoute = (
         // detail under an answer the reader already has.
 
         ...(canMountHostnames
-          ? [{ id: 'hostnames', label: SERVER_SUBTAB_LABELS['hostnames'] }]
+          ? [{
+              id: 'hostnames', label: SERVER_SUBTAB_LABELS['hostnames'],
+              onChoose(button: HTMLElement) { scrollSettingsTarget(button); },
+            }]
           : []),
         ...(hasCertificates
-          ? [{ id: 'certificates', label: SERVER_SUBTAB_LABELS['certificates'] }]
+          ? [{
+              id: 'certificates', label: SERVER_SUBTAB_LABELS.certificates,
+              onChoose(button: HTMLElement) { scrollSettingsTarget(button); },
+            }]
           : []),
         ...(canMountServerTimeZone
-          ? [{ id: 'timezone', label: SERVER_SUBTAB_LABELS['timezone'] }]
+          ? [{
+              id: 'timezone', label: SERVER_SUBTAB_LABELS['timezone'],
+              onChoose(button: HTMLElement) { scrollSettingsTarget(button); },
+            }]
           : []),
         ...(canMountKeyHealth
-          ? [{ id: 'key-health', label: SERVER_SUBTAB_LABELS['key-health'] }]
+          ? [{
+              id: 'key-health', label: SERVER_SUBTAB_LABELS['key-health'],
+              onChoose(button: HTMLElement) { scrollSettingsTarget(button); },
+            }]
           : []),
         ...(canMountMaintenance
-          ? [{ id: 'maintenance', label: SERVER_SUBTAB_LABELS['maintenance'] }]
+          ? [{
+              id: 'maintenance', label: SERVER_SUBTAB_LABELS['maintenance'],
+              onChoose(button: HTMLElement) { scrollSettingsTarget(button); },
+            }]
           : []),
         // D-403 — what takes space, by kind, and the purge the owner runs.
         ...(canMountStorageSpace
-          ? [{ id: 'storage', label: SERVER_SUBTAB_LABELS.storage }]
+          ? [{
+              id: 'storage', label: SERVER_SUBTAB_LABELS.storage,
+              onChoose(button: HTMLElement) {
+                if (button.parentElement) scrollSettingsTarget(button.parentElement);
+              },
+            }]
           : []),
       ],
       'Server sections',
-      opts.initialServerTabId,
+      exposureDestination ? 'exposure' : opts.initialServerTabId,
+      // A tab chosen after a search must replace the previous destination
+      // without remounting the panels or discarding an open editor.
+      id => notifyAddressChange(settingsFinderHash({ section: 'server', id }), 'replace'),
     );
 
     {
@@ -2996,6 +3202,12 @@ export const bootstrapSettingsRoute = (
       connectDevice = mountConnectDevicePanel({
         host: serverHosts['connect-device']!,
         document: doc,
+        ...(canMountExposure ? {
+          webclientAccess: {
+            href: settingsFinderHash({ section: 'server', id: 'webclient' }),
+            reveal: () => finder.reveal('webclient', 'server'),
+          },
+        } : {}),
         lanPort,
         publicPort: DEFAULT_PUBLIC_PORT_FALLBACK,
         // The one call that knows either port for real. Both fields are
@@ -3138,12 +3350,9 @@ export const bootstrapSettingsRoute = (
               },
             }
           : {}),
-        // D-273 audit P2-5 — is `/webclient/` served publicly? Derived from the
-        // exposure read the Server section already holds, so no new rpc.
-        // ⛔ A REACHABLE PORT IS NOT A REACHABLE APP: the bootstrap-derived
-        // exposure leaves `webclient.public` FALSE, so a stock install answers
-        // 404 from the internet while every other signal says the address works.
-        ...(opts.exposureGetCaller !== undefined
+        // A read-only installation may lack the Exposure panel. Otherwise
+        // use its accepted state for the initial read and all later changes.
+        ...(!canMountExposure && opts.exposureGetCaller !== undefined
           ? {
               readWebclientPublicExposed: async (): Promise<boolean | undefined> => {
                 const res = await (opts.exposureGetCaller as ExposureGetCaller)();
@@ -3181,11 +3390,18 @@ export const bootstrapSettingsRoute = (
       // beside the server's other operating parameters rather than under
       // Account: it is a declared fact ABOUT THE MACHINE's relationship to its
       // owner, not an inference from either one's clock.
+      const timezoneHost = doc.createElement('div');
+      serverHosts['timezone']!.appendChild(timezoneHost);
       serverTimeZone = mountServerTimeZonePanel({
-        host: serverHosts['timezone']!,
+        host: timezoneHost,
         document: doc,
         runGet: opts.serverTimeZoneGetCaller as ServerTimeZoneGetCaller,
         runSet: opts.serverTimeZoneSetCaller as ServerTimeZoneSetCaller,
+        quietPolicy: () => quietHours?.confirmedPolicy() ?? null,
+        onClockRead: (clock, changed) => {
+          opts.onServerZoneRead?.(clock.resolved_zone);
+          if (changed) void quietHours?.refreshClock();
+        },
       });
     }
 
@@ -3197,6 +3413,8 @@ export const bootstrapSettingsRoute = (
       let exposureServerUrl: string | undefined;
       const mountedExposure = mountExposurePanel({
         host: serverHosts['exposure']!,
+        onWebclientAccess: enabled => connectDevice?.setWebclientAccess(enabled),
+        onExposureChange: () => { void hostnames?.refreshPaths(); },
         // D-272 — the LAN bind posture moved here from Connect a device. It is a
         // finding about what is open, not a step toward connecting anything.
         ...(opts.networkLocalUrlsCaller !== undefined
@@ -3269,12 +3487,31 @@ export const bootstrapSettingsRoute = (
       })();
     }
 
+    const destination = (section: string, id: string, label: string) => {
+      const href = settingsFinderHash({ section, id });
+      return {
+        label, href,
+        reveal() {
+          if (!finder.reveal(id, section)) return false;
+          notifyAddressChange(href, 'push');
+          return true;
+        },
+      };
+    };
+
     if (canMountHostnames) {
       // R27 delta-B — compose the Pro DDNS gate context: `published` + the
       // `<handle>.recued.net` hostname from `pro_convenience.status`, and the
       // self-disconnect check from the dialed `server_url` in the local store.
       // Needs the ddns callers AND the pro-convenience caller; absent → the
       // panel gets no context caller and renders no Pro DDNS section.
+      const dialedServer = async (): Promise<string | null> => {
+        try {
+          return (await opts.localStore.get('server_url')) ?? null;
+        } catch {
+          return null;
+        }
+      };
       const ddnsControlContextCaller: (() => Promise<DdnsControlContext>) | undefined =
         opts.ddnsStatusCaller !== undefined
         && opts.ddnsSetEnabledCaller !== undefined
@@ -3283,12 +3520,7 @@ export const bootstrapSettingsRoute = (
               const pro = await opts.accountProConvenienceStatusCaller!();
               const ddnsHostname = pro.ddns_hostname ?? null;
               const published = pro.items.ddns.state === 'active';
-              let serverUrl: string | null = null;
-              try {
-                serverUrl = (await opts.localStore.get('server_url')) ?? null;
-              } catch {
-                serverUrl = null;
-              }
+              const serverUrl = await dialedServer();
               return {
                 published,
                 ddnsHostname,
@@ -3300,6 +3532,10 @@ export const bootstrapSettingsRoute = (
           : undefined;
       hostnames = mountHostnamesPanel({
         host: serverHosts['hostnames']!,
+        ...(canMountExposure ? { exposure: destination('server', 'exposure', 'Exposure') } : {}),
+        ...(opts.receptionPrograms ? { paths: opts.receptionPrograms } : {}),
+        ...(canMountTlsCertificates ? { certificates: destination('server', 'certificates', 'Review certificates') } : {}),
+        ...(opts.customDomainPreflightCaller ? { customDomains: destination('server', 'custom-domains', 'Connect a domain') } : {}),
         document: doc,
         runList: opts.hostnamesListCaller as HostnamesListCaller,
         runGet: opts.hostnamesGetCaller as HostnamesGetCaller,
@@ -3316,6 +3552,15 @@ export const bootstrapSettingsRoute = (
           : {}),
         ...(opts.hostnamesSetAddressUseCaller !== undefined
           ? { runSetAddressUse: opts.hostnamesSetAddressUseCaller }
+          : {}),
+        ...(opts.hostnamesSetProgramCaller !== undefined
+          ? {
+              program: {
+                run: opts.hostnamesSetProgramCaller,
+                // The same question as for pausing the Pro address.
+                mayCutOff: async (hostname) => ddnsPauseWouldSelfDisconnect(await dialedServer(), hostname),
+              },
+            }
           : {}),
         ...(opts.reachabilityExternalProbeCaller !== undefined
           ? { runExternalProbe: opts.reachabilityExternalProbeCaller }
@@ -3367,27 +3612,8 @@ export const bootstrapSettingsRoute = (
 
     if (hasCertificates) {
       const certsHost = serverHosts['certificates']!;
-      // First in the tab: the installed-cert list + the BYO upload form. It
-      // leads because it is the only thing on this tab a user can be BLOCKED
-      // on — renewal and pin-staleness are both about certs that already
-      // exist. `onUploaded` refreshes Hostnames so the row's cert-expiry chip
-      // reflects the upload without a reload.
-      if (canMountTlsCertificates) {
-        const certsPanelHost = doc.createElement('div');
-        certsHost.appendChild(certsPanelHost);
-        tlsCertificates = mountTlsCertificatesPanel({
-          host: certsPanelHost,
-          document: doc,
-          runList: opts.tlsDomainListCaller!,
-          runUpload: opts.tlsDomainUploadCaller!,
-          ...(opts.tlsDomainRemoveCaller !== undefined
-            ? { runRemove: opts.tlsDomainRemoveCaller }
-            : {}),
-          ...(opts.now !== undefined ? { now: opts.now } : {}),
-          onUploaded: () => { void hostnames?.refresh?.(); },
-        });
-      }
-
+      // Renewal belongs to the server. The domain inventory and its upload
+      // editor remain mounted independently, including during a pin change.
       if (opts.tlsRenewCaller !== undefined) {
         const tlsPanelHost = doc.createElement('div');
         certsHost.appendChild(tlsPanelHost);
@@ -3404,12 +3630,30 @@ export const bootstrapSettingsRoute = (
 
       if (opts.certPinWatcher !== undefined) {
         const certPinHost = doc.createElement('div');
+        certPinHost.className = 'tls-pin-host';
         certsHost.appendChild(certPinHost);
         certPinStale = mountCertPinStalePanel({
           host: certPinHost,
           document: doc,
           watcher: opts.certPinWatcher,
           ...(opts.now !== undefined ? { now: opts.now } : {}),
+        });
+      }
+
+      if (canMountTlsCertificates) {
+        const certsPanelHost = doc.createElement('div');
+        certsHost.appendChild(certsPanelHost);
+        tlsCertificates = mountTlsCertificatesPanel({
+          host: certsPanelHost,
+          document: doc,
+          runList: opts.tlsDomainListCaller!,
+          runUpload: opts.tlsDomainUploadCaller!,
+          ...(opts.tlsDomainRemoveCaller !== undefined
+            ? { runRemove: opts.tlsDomainRemoveCaller }
+            : {}),
+          ...(opts.now !== undefined ? { now: opts.now } : {}),
+          ...(canMountHostnames ? { hostnames: destination('server', 'hostnames', 'Review hostnames') } : {}),
+          onUploaded: () => { void hostnames?.refresh?.(); },
         });
       }
     }
@@ -3423,6 +3667,10 @@ export const bootstrapSettingsRoute = (
         document: doc,
         loadHealth: opts.keyHealthLoader!,
         runRotate: opts.keyRotateCaller!,
+        destinations: {
+          ...(opts.tlsRenewCaller ? { tls_private_key: destination('server', 'certificate-renewal', 'Review server certificate') } : {}),
+          ...(canMountDevicesPage ? { webclient_token: destination('devices', 'devices', 'Review devices') } : {}),
+        },
         // D-212 §7.10 — the keyfile posture card renders only when the
         // host wired a `system.status` reader.
         ...(opts.systemStatusLoader !== undefined
@@ -3509,11 +3757,31 @@ export const bootstrapSettingsRoute = (
       revealNavigationOwner();
     }) ?? null;
   };
+  const sellerWork = (): boolean =>
+    sellerPage?.hasInFlightWork() === true || !!sellerPage?.unsavedChangesPrompt();
   const activateSubview = (
     id: string,
     behaviour: { scroll: boolean },
   ): void => {
+    if (id === 'server' && serverTimeZone?.followsHost() && !serverTimeZone.hasUnsavedChanges()) {
+      void serverTimeZone.refresh();
+    }
+    if (id === 'notifications' && serverTimeZone?.followsHost()
+      && subviews.find(sv => sv.id === 'notifications')?.section.getAttribute(SETTINGS_ROUTE_ACTIVE_ATTR) !== 'true') {
+      // The machine can move without the owner editing the saved mode.
+      void quietHours?.refreshClock();
+    }
     if (id !== 'ai-models') aiModels?.closeModelComparison();
+    devicesPage?.dismissReview();
+    if (id !== 'account') accountBinding?.dismissReview();
+    if (id !== 'updates') updatesPage?.dismissReview();
+    if (id !== 'servers') serverAddressPanel?.dismissReview();
+    // A section or finder navigation ends unconfirmed destructive reviews.
+    // Leave the editor, completed drafts and in-flight writes alone.
+    if (privacySection.getAttribute(SETTINGS_ROUTE_ACTIVE_ATTR) === 'true') {
+      learningPanel?.dismissReview();
+      panel.dismissReview();
+    }
     for (const sv of subviews) {
       sv.section.setAttribute(
         SETTINGS_ROUTE_ACTIVE_ATTR,
@@ -3562,6 +3830,10 @@ export const bootstrapSettingsRoute = (
     }
     item.addEventListener('click', () => {
       finder.cancelReveal();
+      if (sellerWork() && opts.requestNavigation) {
+        opts.requestNavigation(serializeShellRoute('settings', sv.id));
+        return;
+      }
       activateSubview(sv.id, { scroll: false });
       // The rail is real navigation, so it owes the address bar a history
       // entry — otherwise Back from a section's own deep link (a Seller
@@ -3581,14 +3853,38 @@ export const bootstrapSettingsRoute = (
   const initialSubviewId = deepLinked
     ? (requestedSectionId as string)
     : (subviews[0]?.id ?? null);
+  // Mount the finder before positioning a deep link. In browsers without
+  // scroll anchoring its late insertion would push the active form down.
+  const finder = mountSettingsFinder({ host: finderHost, content: viewsHost, document: doc,
+    activateSection: section => activateSubview(section, { scroll: false }),
+    requestNavigation: entry => {
+      if (!opts.requestNavigation || (entry.section !== 'seller' && !sellerWork())) return false;
+      opts.requestNavigation(settingsFinderHash(entry));
+      return true;
+    },
+    onOpen: entry => notifyAddressChange(settingsFinderHash(entry), 'push'),
+  });
   if (initialSubviewId !== null) {
     activateSubview(initialSubviewId, { scroll: deepLinked });
   }
-
-  const finder = mountSettingsFinder({ host: finderHost, content: viewsHost, document: doc,
-    activateSection: section => activateSubview(section, { scroll: false }),
-    onOpen: entry => notifyAddressChange(settingsFinderHash(entry), 'push'),
-  });
+  // Add a device links directly here. A normal visit to Server still
+  // starts at the section heading and its full tab list.
+  if (initialSubviewId === 'server' && opts.initialServerTabId === 'connect-device') {
+    connectDevice?.focusNewDevice();
+  } else if (initialSubviewId === 'server' && (
+    (opts.initialServerTabId === 'key-health' && keyHealth) || (opts.initialServerTabId === 'hostnames' && hostnames)
+    || (opts.initialServerTabId === 'timezone' && serverTimeZone)
+    || (opts.initialServerTabId === 'maintenance' && maintenance)
+    || (opts.initialServerTabId === 'certificates' && hasCertificates)
+  )) {
+    const tab = viewsHost.querySelector?.<HTMLElement>(`[data-recued-settings-subtab="${opts.initialServerTabId}"]`);
+    tab?.focus?.({ preventScroll: true });
+    if (tab) scrollSettingsTarget(tab);
+  } else if (initialSubviewId === 'server' && opts.initialServerTabId === 'storage' && storageSpace) {
+    const tab = viewsHost.querySelector?.<HTMLElement>('[data-recued-settings-subtab="storage"]');
+    tab?.focus?.({ preventScroll: true });
+    if (tab?.parentElement) scrollSettingsTarget(tab.parentElement);
+  }
   if (opts.initialSettingId) finder.restore(opts.initialSettingId, opts.initialSectionId ?? undefined);
 
   doc.defaultView?.addEventListener?.('resize', scheduleNavigationReveal);
@@ -3617,7 +3913,9 @@ export const bootstrapSettingsRoute = (
       if (hostnames?.hasInFlightWork() === true) return true;
       if (aiModels?.hasInFlightWork() === true) return true;
       if (accountBinding?.hasInFlightWork() === true) return true;
+      if (sellerPage?.hasInFlightWork()) return true;
       if (devicesPage?.hasInFlightWork() === true) return true;
+      if (serverAddressPanel?.hasInFlightWork()) return true;
       if (updatesPage?.hasInFlightWork() === true) return true;
       if (learningPanel?.hasInFlightWork() === true) return true;
       if (transparencyPanel?.hasInFlightWork() === true) return true;
@@ -3631,7 +3929,8 @@ export const bootstrapSettingsRoute = (
     },
     hasUnsavedChanges: () => {
       if (disposed) return false;
-      return notifications?.hasUnsavedChanges() === true
+      return serverAddressPanel?.hasUnsavedChanges() === true
+        || notifications?.hasUnsavedChanges() === true
         || quietHours?.hasUnsavedChanges() === true
         || situationDelivery?.hasUnsavedChanges() === true
         || agendaDelivery?.hasUnsavedChanges() === true
@@ -3644,10 +3943,17 @@ export const bootstrapSettingsRoute = (
         || customDomains?.hasUnsavedChanges() === true
         || hostnames?.hasUnsavedChanges() === true
         || storageSpace?.hasUnsavedChanges() === true
+        || !!sellerPage?.unsavedChangesPrompt()
+        || devicesPage?.hasUnsavedChanges() === true
         || learningPanel?.hasUnsavedChanges() === true;
     },
+    hasDeliveryWork: () => !disposed && [situationDelivery, agendaDelivery, closeDayDelivery]
+      .some(panel => panel?.hasUnsavedChanges() === true || panel?.hasInFlightWork() === true),
     unsavedChangesPrompt: () => {
       if (disposed) return null;
+      const sellerPrompt = sellerPage?.unsavedChangesPrompt();
+      if (sellerPrompt) return sellerPrompt;
+      if (serverAddressPanel?.hasUnsavedChanges()) return 'Discard unsaved server address changes?';
       if (notifications?.hasUnsavedChanges() === true) {
         return 'Discard the unsaved notification verification phrase?';
       }
@@ -3663,12 +3969,31 @@ export const bootstrapSettingsRoute = (
       if (customDomains?.hasUnsavedChanges() === true) return 'Discard the unsaved custom domain?';
       if (hostnames?.hasUnsavedChanges() === true) return 'Discard the unsaved hostname changes?';
       if (storageSpace?.hasUnsavedChanges() === true) return 'Discard the unfinished Storage deletion choices?';
+      if (devicesPage?.hasUnsavedChanges() === true) return 'Discard your unsaved device names?';
+      if (learningPanel?.hasEditedInstructions()) return 'Discard your unsaved recipe instructions and any finished drafts?';
       return learningPanel?.hasUnsavedChanges() === true
         ? 'Discard the finished recipe draft?'
         : null;
     },
     inFlightWorkPrompt: () => {
       if (disposed) return null;
+      if (serverAddressPanel?.hasInFlightWork()) {
+        return serverAddressPanel.hasUnsavedChanges()
+          ? 'A server address is still saving. Leave Settings and discard other address drafts?'
+          : 'A server address is still saving. Leave Settings while it finishes?';
+      }
+      if (sellerPage?.hasInFlightWork()) {
+        if (sellerPage.getState().subpage === 'offers') {
+          return 'The offer is still updating. Leaving will hide the result. Leave anyway?';
+        }
+        if (sellerPage.getState().subpage === 'tiers') {
+          return 'The package is still updating. Leaving will hide the result. Leave anyway?';
+        }
+        if (sellerPage.getState().subpage === 'orders') {
+          return 'The order is still closing. Leaving will hide the result. Leave anyway?';
+        }
+        return 'Customer access is still updating. Leaving may lose the result and its one-off link. Leave anyway?';
+      }
       if (notifications?.hasInFlightWork() === true) {
         return 'A notification setting is still updating. Leave Settings anyway?';
       }
@@ -3710,7 +4035,7 @@ export const bootstrapSettingsRoute = (
         : null;
     },
     navigateToSection: (sectionId: string | null): boolean => {
-      if (disposed) return false;
+      if (disposed || sellerWork()) return false;
       finder.cancelReveal();
       retireSearchReturn();
       const target = sectionId === null || sectionId.trim().length === 0
@@ -3721,9 +4046,12 @@ export const bootstrapSettingsRoute = (
       return true;
     },
     navigateToSetting: (settingId, sectionId) => {
-      if (disposed) return false;
+      if (disposed || sellerWork()) return false;
       if (opts.searchReturn && (settingId !== opts.initialSettingId || sectionId !== opts.initialSectionId)) retireSearchReturn();
       return finder.reveal(settingId, sectionId);
+    },
+    refreshServerClock: () => {
+      if (!disposed) void serverTimeZone?.refresh();
     },
     dispose: () => {
       if (disposed) return;

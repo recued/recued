@@ -51,6 +51,15 @@ test('keeps keyboard focus on the release change when its comparison reflows', a
   await expect(saved).toBeFocused();
 });
 
+test('lists what the save says of a release draft, as an ordinary save does', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page);
+  await draft(page, '"{{data.contact.ada@example.com.rows}}"');
+  await expect(page.locator('[data-recued-recipe-editor-status]')).toHaveText(
+    'Release draft saved with 1 warning. The active recipe changes only after testing and activation.');
+  await expect(page.locator('[data-recued-recipe-editor-issue]')).toContainText('{{data.contact.ada@example.com.rows}} is always empty');
+});
+
 test('completes an activation review without taking focus back from the editor', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await open(page, 'hold-prepare');

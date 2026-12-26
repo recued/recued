@@ -593,6 +593,8 @@ describe('loop-final empty recovery', () => {
     readonly dispatches: number;
     readonly promptBodies: readonly string[];
     readonly assistant: Awaited<ReturnType<ChatStore['listMessages']>>[number] | undefined;
+    /** What a goal's turn, or one that carries an approval's outcome, is told: did its model answer? */
+    readonly answered: true | undefined;
   }> => {
     const promptBodies: string[] = [];
     let calls = 0;
@@ -632,7 +634,7 @@ describe('loop-final empty recovery', () => {
     });
     store.createSession({ id: sessionId, now: 1000 });
 
-    await orchestrator.runTurn({
+    const { answered } = await orchestrator.runTurn({
       session_id: sessionId,
       message: 'find peter',
       picker_state: { current: 'self' },
@@ -644,6 +646,7 @@ describe('loop-final empty recovery', () => {
       dispatches,
       promptBodies,
       assistant: messages.find((m) => m.role === 'assistant'),
+      answered,
     };
   };
 
@@ -714,6 +717,7 @@ describe('loop-final empty recovery', () => {
     expect(result.dispatches).toBe(1);
     expect(streamedDelta()).toBe('Found Peter.');
     expect(result.assistant?.content).toBe('Found Peter.');
+    expect(result.answered).toBe(true);
     expectRoundLifecycle(['completed'], 'completed', 'round 1 done ✓');
 
     const first = packetAt(result.promptBodies, 0);
@@ -743,6 +747,7 @@ describe('loop-final empty recovery', () => {
     expect(result.dispatches).toBe(1);
     expect(streamedDelta()).toContain('returned an empty reply twice');
     expect(result.assistant?.content).toContain('returned an empty reply twice');
+    expect(result.answered).toBeUndefined();
     expect(result.assistant?.content).not.toContain('I will check these messages.');
     expect(result.assistant?.tool_calls?.[0]).toMatchObject({
       tool_name: 'mail.search',
@@ -806,6 +811,7 @@ describe('loop-final empty recovery', () => {
     expect(result.calls).toBe(4);
     expect(result.dispatches).toBe(2);
     expect(streamedDelta()).toContain('returned another empty reply');
+    expect(result.answered).toBeUndefined();
     expect(result.assistant?.content).not.toContain('I have checked the first set.');
     expectRoundLifecycle(['continue', 'aborted'], 'output_unreadable', 'round 2 aborted');
   });

@@ -96,6 +96,18 @@ describe('a loaded conversation folds tool rows into the answer that lists them'
 });
 
 describe('a tool result read for a person', () => {
+  it('shows a missed notification on an immediate and a later card, once even when the recipe says it', () => {
+    const read = (answer: unknown) => readToolResult(`${TOOL}: ${JSON.stringify(answer)}`).summary;
+    const delivery = { failed_channels: ['whatsapp', 'whatsapp'] };
+    const note = [{ label: 'Note', value: 'Couldn’t send to WhatsApp.' }];
+    expect(read({ ok: true, result: { output: { render: [] } }, ...delivery })).toEqual(note);
+    expect(read({ steps: [delivery], output: { render: [] } })).toEqual(note);
+    const fields = [{ label: 'Could not send to', value: ['whatsapp'] }];
+    expect(read({ steps: [delivery], output: { render: [{ type: 'summary', data: { fields } }] } }))
+      .toEqual([{ label: 'Could not send to', value: 'WhatsApp' }]);
+    expect(read({ steps: [{ skipped: true, ...delivery }, { failed_channels: [] }] })).toEqual([]);
+  });
+
   it('leads with the recipe\'s own summary fields and keeps the raw body', () => {
     const readable = readToolResult(`control-device-home-assistant: ${RESULT}`);
     expect(readable.summary).toEqual([
@@ -103,6 +115,11 @@ describe('a tool result read for a person', () => {
       { label: 'Devices matched', value: '1' },
     ]);
     expect(readable.raw).toContain('"private": true');
+    // An amount reads as it does on the run's own page.
+    const priced = { output: { render: [{ type: 'summary', data: { fields: [{ label: 'Pipeline', value: 48_500, format: 'currency' }] } }] } };
+    expect(readToolResult(`${TOOL}: ${JSON.stringify(priced)}`).summary).toEqual([{ label: 'Pipeline', value: '$48,500.00' }]);
+    const inEuros = JSON.stringify(priced).replace('"format":"currency"', '"format":"currency","currency":"EUR"');
+    expect(readToolResult(`${TOOL}: ${inEuros}`).summary).toEqual([{ label: 'Pipeline', value: '€48,500.00' }]);
     // A chat tool result wraps the run as `{ ok, result }`.
     expect(readToolResult(`${TOOL}: ${JSON.stringify({ ok: true, result: JSON.parse(RESULT) })}`).summary)
       .toHaveLength(2);

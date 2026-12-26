@@ -299,9 +299,12 @@ export interface CollectionHealth {
   /** Adapter-specific queue depth — IMAP fetch backlog, file scan
    *  queue, webhook in-flight count. 0 when the adapter is caught up. */
   pending_queue_size: number;
-  /** Rolling count of errors in the last 24 h. Cycles back to 0
-   *  across the day boundary. */
+  /** Rolling count of errors in the last 24 h. */
   error_count_24h: number;
+  /** A whole sync has succeeded since the last of these errors, so they say
+   *  nothing of what the instance holds now. Absent when none has, or when
+   *  the adapter cannot say. */
+  synced_since_errors?: true;
   state: CollectionState;
   /** Phase 7 (D-110) — per-instance authentication/configuration state,
    *  independent from `state` because a credential-backed collection can be
@@ -489,7 +492,16 @@ export interface MailSyncStatus {
   first_read?: MailFirstRead;
   /** D-413 slice 3 — where the mailbox's mail starts now (absent on older servers, and for an account that only sends). */
   history?: MailHistory;
+  /** Whether a mailbox read folder by folder (IMAP, Outlook) brings in its sent mail. Absent for Gmail's, which always does,
+   *  while the mailbox is not running, and on older servers. */
+  sent_mail?: MailSentState;
 }
+
+/** 2026-12-24 — a mailbox over IMAP or at Outlook is read folder by folder, and its Sent folder is one of them: `'on'`, it
+ *  comes in; `'off'`, only its inbox or the folders its owner named do; `'not_found'`, it should come in, and its IMAP
+ *  server marks no such folder. Without it Recued knows only what was written to the owner: no email of theirs can be
+ *  followed up. */
+export type MailSentState = 'on' | 'off' | 'not_found';
 
 /** D-413 slice 2 — a mailbox's first read: it lists the mailbox's window, then reads newest first what the mailbox does
  *  not hold, paced, beside the mail that keeps arriving. */
@@ -624,8 +636,8 @@ export interface CollectionSourceFreshness {
    *  should compare against its own decision window. */
   age_ms: number | null;
   /** The instance cannot currently be trusted to be current regardless of
-   *  time — auth is not healthy, the adapter is in `error`, or it logged
-   *  errors in the last 24 h. */
+   *  time — auth is not healthy, the adapter is in `error`, or it met an
+   *  error it has not synced since. */
   degraded: boolean;
   /** Adapter backlog at read time. `> 0` means records are known to be
    *  outstanding — the strongest available "this read is incomplete" signal,
@@ -657,7 +669,7 @@ export const deriveCollectionSourceFreshness = (
   const degraded =
     (health.auth_state !== undefined && health.auth_state !== 'healthy')
     || health.state === 'error'
-    || health.error_count_24h > 0;
+    || (health.error_count_24h > 0 && health.synced_since_errors !== true);
   const stale =
     degraded || last_success_at === null || pending > 0 || (age_ms ?? 0) > staleAfterMs;
   return { last_success_at, age_ms, degraded, pending, stale };

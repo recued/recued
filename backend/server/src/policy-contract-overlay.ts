@@ -267,7 +267,7 @@ export interface ContractOverlayResolver {
    *  collection — i.e. every owner / unbound / unconfigured path reads all (the read
    *  fence is opt-in via explicit collection revokes). The non-collection scope
    *  families (`connection.*` / `data.enrichment.*` / `data.shared.*` /
-   *  `data.memory.*`) stay admitted via `scopeRestrictionsFromReadableCollections`'s
+   *  `data.memory.*` / `data.records.*`) stay admitted via `scopeRestrictionsFromReadableCollections`'s
    *  keep-patterns — only raw-collection reads narrow, exactly as the retired
    *  overlay-cell fence did.
    *
@@ -526,7 +526,7 @@ export const createContractOverlayResolver = (
       // A governed door: derive the fence from the SAME read-grant checker the native
       // read tools use (one source of truth). The granted readable-collection set →
       // `scopeRestrictionsFromReadableCollections` (which keeps `connection.*` /
-      // `data.enrichment.*` / `data.shared.*` / `data.memory.*` admitted and narrows only
+      // `data.enrichment.*` / `data.shared.*` / `data.memory.*` / `data.records.*` admitted and narrows only
       // raw collections, exactly as the retired overlay-cell fence did). A door defaults
       // to fencing the owner-default-only collections (`data.webhook`) — consistent with
       // the read-grant checker — and honours explicit per-collection revokes on top.

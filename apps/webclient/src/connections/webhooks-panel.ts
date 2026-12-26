@@ -3,9 +3,11 @@
  * Profile descriptors drive every field and instruction. Secret values exist
  * only in a transient form/credential-write request or a one-time generated
  * response; persisted views expose field names/version metadata but cannot
- * carry the values back.
+ * carry the values back. A one-time response paints hidden until the owner
+ * presses Show (`../shell/secret-on-screen.ts`); Copy works without it.
  */
 
+import { formatClientDateTime, formatExactDateTime } from '@recued/ui-shared';
 import {
   MAX_ACTIVE_WEBHOOK_CREDENTIAL_VERSIONS,
   MAX_WEBHOOK_DEAD_LETTER_REASON_LENGTH,
@@ -74,9 +76,18 @@ import {
 } from '../contracts/trigger-preapproval-panel.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
+import { copyText } from '../shell/copy-text.js';
+import { SECRET_STATE_ATTR, secretState, secretText, secretToggleLabel } from '../shell/secret-on-screen.js';
 // D-201 Slice 10AX — the owner's closing in the words Kitchen uses too.
 import { ownerClosedDoorClause } from './webhook-door-words.js';
+import {
+  OWN_NETWORK_CONTAINER_NOTE,
+  OWN_NETWORK_NOTE,
+  webhookAddressList,
+  type WebhookAddressRow,
+} from './webhook-addresses.js';
 import { deliveryExpectationSummary, openWebhookDeliveryExpectation } from './webhook-delivery-expectation.js';
+import { readWebhookMessages } from './webhook-messages.js';
 
 export const WEBHOOKS_PANEL_ATTR = 'data-recued-webhooks-panel';
 export const WEBHOOKS_PANEL_NEW_ATTR = 'data-recued-webhooks-new';
@@ -94,6 +105,10 @@ export const WEBHOOKS_PANEL_FIELD_ATTR = 'data-recued-webhooks-field';
 export const WEBHOOKS_PANEL_CARD_ATTR = 'data-recued-webhooks-card';
 export const WEBHOOKS_PANEL_ACTION_ATTR = 'data-recued-webhooks-action';
 export const WEBHOOKS_PANEL_ENDPOINT_ATTR = 'data-recued-webhooks-endpoint';
+/** D-201 Slice 10CC — the addresses its sender can have, and one of them (the
+ *  value is `WebhookAddressRow.key`). */
+export const WEBHOOKS_PANEL_ADDRESSES_ATTR = 'data-recued-webhooks-addresses';
+export const WEBHOOKS_PANEL_ADDRESS_ATTR = 'data-recued-webhooks-address';
 export const WEBHOOKS_PANEL_ERROR_ATTR = 'data-recued-webhooks-error';
 export const WEBHOOKS_PANEL_ONE_TIME_ATTR = 'data-recued-webhooks-one-time';
 export const WEBHOOKS_PANEL_DELIVERIES_ATTR = 'data-recued-webhooks-deliveries';
@@ -122,7 +137,7 @@ export const WEBHOOKS_PANEL_RETIRE_DEAD_LETTERS_ATTR = 'data-recued-webhooks-ret
 export const WEBHOOKS_PANEL_EVENTS_EDITOR_ATTR = 'data-recued-webhooks-events-editor';
 export const WEBHOOKS_PANEL_EVENTS_NOTICE_ATTR = 'data-recued-webhooks-events-notice';
 
-const WEBHOOK_WORKSPACE_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+const WEBHOOK_WORKSPACE_MEDIA = '(min-width: 1100px)';
 const WEBHOOK_ROSTER_ROWS_ATTR = 'data-webhook-roster-rows';
 const WEBHOOK_ROSTER_ROW_ATTR = 'data-webhook-roster-row';
 const WEBHOOK_DETAIL_ATTR = 'data-webhook-detail';
@@ -132,7 +147,7 @@ export const WEBHOOKS_PANEL_STYLES = `
 [${WEBHOOKS_PANEL_ATTR}] { display: grid; gap: 14px; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-head { display:flex; gap:12px; align-items:center; justify-content:space-between; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-head>button {flex:none;white-space:nowrap}
-@media(max-width:600px){[${WEBHOOKS_PANEL_ATTR}] .wh-head{align-items:flex-start;flex-direction:column}}
+@media(max-width:600px){[${WEBHOOKS_PANEL_ATTR}] .wh-head:has(.wh-copy){flex-direction:column;align-items:flex-start}}
 [${WEBHOOKS_PANEL_ATTR}] .wh-head h2 { margin:0; font-size:18px; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-copy { margin:3px 0 0; color:var(--muted); font-size:13px; line-height:1.45; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-actions { display:flex; flex-wrap:wrap; gap:8px; }
@@ -163,6 +178,11 @@ export const WEBHOOKS_PANEL_STYLES = `
 [${WEBHOOKS_PANEL_ATTR}] dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 12px; margin:0; font-size:12px; }
 [${WEBHOOKS_PANEL_ATTR}] dt { color:var(--muted); }
 [${WEBHOOKS_PANEL_ATTR}] dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+[${WEBHOOKS_PANEL_ADDRESSES_ATTR}] { display:grid; gap:9px; border-top:1px solid var(--border); padding-top:10px; }
+[${WEBHOOKS_PANEL_ADDRESSES_ATTR}] h4 { margin:0; font-size:14px; }
+[${WEBHOOKS_PANEL_ADDRESS_ATTR}] { display:grid; gap:6px; }
+[${WEBHOOKS_PANEL_ADDRESS_ATTR}] + [${WEBHOOKS_PANEL_ADDRESS_ATTR}] { border-top:1px solid var(--border); padding-top:9px; }
+[${WEBHOOKS_PANEL_ADDRESS_ATTR}] h5 { margin:0; font-size:13px; }
 [${WEBHOOKS_PANEL_ENDPOINT_ATTR}] { display:block; padding:8px; border-radius:7px; background:var(--surface-sunk); overflow-wrap:anywhere; user-select:all; font-size:12px; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-note { margin:0; border-left:3px solid var(--accent); padding:8px 10px; background:var(--surface-sunk); font-size:12px; line-height:1.45; }
 [${WEBHOOKS_PANEL_ERROR_ATTR}] { border:1px solid var(--danger,#b44); border-radius:7px; padding:9px; color:var(--danger,#b44); font-size:12px; }
@@ -174,37 +194,47 @@ export const WEBHOOKS_PANEL_STYLES = `
 [${WEBHOOKS_PANEL_DELIVERY_ATTR}], [${WEBHOOKS_PANEL_EVENT_ATTR}], [${WEBHOOKS_PANEL_REJECTION_ATTR}], [${WEBHOOKS_PANEL_DEAD_LETTER_ATTR}], [${WEBHOOKS_PANEL_CLOSED_DEAD_LETTER_ATTR}] { border:1px solid var(--border); border-radius:7px; padding:9px; display:grid; gap:7px; background:var(--surface-sunk); }
 [${WEBHOOKS_PANEL_PAYLOAD_ATTR}] { margin:0; padding:9px; border-radius:7px; overflow:auto; max-height:320px; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--surface); font-size:11px; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-empty { padding:20px; border:1px dashed var(--border-strong); border-radius:9px; text-align:center; color:var(--muted); font-size:13px; }
+[${WEBHOOKS_PANEL_ATTR}], [${WEBHOOKS_PANEL_CARD_ATTR}] { scroll-margin-block-start:8px; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-back { justify-self:start; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-workspace {
   display:grid; grid-template-columns:minmax(290px, 36%) minmax(0, 1fr); gap:16px;
-  block-size:clamp(340px, calc(100dvh - 368px), 800px);
+  block-size:clamp(452px, calc(100dvh - 360px), 800px);
 }
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster,
 [${WEBHOOKS_PANEL_ATTR}] .wh-workspace [${WEBHOOK_DETAIL_ATTR}] {
   min-width:0; min-height:0; border:1px solid var(--border); border-radius:var(--wc-radius, 9px);
   background:var(--surface);
 }
-[${WEBHOOKS_PANEL_ATTR}] .wh-roster { display:grid; grid-template-rows:auto minmax(0, 1fr); }
+[${WEBHOOKS_PANEL_ATTR}] .wh-workspace .wh-roster { display:grid; grid-template-rows:auto minmax(0, 1fr); }
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster-filters {
-  display:grid; grid-template-columns:minmax(0, 1fr) minmax(120px, 44%); align-items:end; gap:10px;
-  padding:14px; border-bottom:1px solid var(--border);
+  display:grid; grid-template-columns:minmax(0, 1fr) minmax(126px, 44%); align-items:end; gap:10px;
+  padding:10px; border-bottom:1px solid var(--border);
 }
-[${WEBHOOKS_PANEL_ATTR}] [${WEBHOOK_ROSTER_ROWS_ATTR}] {
-  min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; padding:6px;
+[${WEBHOOKS_PANEL_ATTR}] [${WEBHOOK_ROSTER_ROWS_ATTR}] { padding:4px; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-workspace [${WEBHOOK_ROSTER_ROWS_ATTR}] {
+  min-height:0; overflow:auto; scrollbar-gutter:stable;
 }
-[${WEBHOOKS_PANEL_ATTR}] button[${WEBHOOK_ROSTER_ROW_ATTR}] {
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster button[${WEBHOOK_ROSTER_ROW_ATTR}] {
   display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:8px;
-  width:100%; min-height:52px; border-color:transparent; text-align:start; margin-block:2px;
+  width:100%; min-height:50px; padding:6px 10px; border-color:transparent; text-align:start;
 }
-[${WEBHOOKS_PANEL_ATTR}] button[${WEBHOOK_ROSTER_ROW_ATTR}]:hover { background:var(--surface-sunk); }
-[${WEBHOOKS_PANEL_ATTR}] button[${WEBHOOK_ROSTER_ROW_ATTR}][aria-current="true"] {
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster button[${WEBHOOK_ROSTER_ROW_ATTR}]:not(:hover, [aria-current]) {
+  border-radius:0;
+}
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster button[${WEBHOOK_ROSTER_ROW_ATTR}] + button { border-top-color:var(--border); }
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster .wh-pill { white-space:nowrap; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster button[${WEBHOOK_ROSTER_ROW_ATTR}]:hover { background:var(--surface-sunk); }
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster button[${WEBHOOK_ROSTER_ROW_ATTR}][aria-current="true"] {
   border-color:var(--accent); background:var(--accent-soft);
 }
 [${WEBHOOKS_PANEL_ATTR}] [${WEBHOOK_ROSTER_ROW_ATTR}]:focus-visible {
   outline:2px solid var(--accent); outline-offset:-2px;
 }
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster-label { display:grid; gap:2px; min-width:0; }
-[${WEBHOOKS_PANEL_ATTR}] .wh-roster-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-roster-name {
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+  font-size:13px; overflow:hidden; overflow-wrap:anywhere;
+}
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster-environment { color:var(--muted); font-size:12px; text-transform:capitalize; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster-attention { color:var(--warning, #b87b00); }
 [${WEBHOOKS_PANEL_ATTR}] .wh-roster-empty { margin:0; padding:16px; }
@@ -212,7 +242,7 @@ export const WEBHOOKS_PANEL_STYLES = `
   display:grid; grid-template-rows:minmax(0, 1fr); overflow:hidden;
 }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-body {
-  overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; scroll-padding-block-start:64px;
+  overflow:auto; scrollbar-gutter:stable; scroll-padding-block-start:64px;
 }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-body > [${WEBHOOKS_PANEL_CARD_ATTR}] { border:0; border-radius:0; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-body > [${WEBHOOKS_PANEL_CARD_ATTR}] > .wh-card-head {
@@ -224,7 +254,33 @@ export const WEBHOOKS_PANEL_STYLES = `
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-options .wh-pill { white-space:nowrap; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-body > .wh-detail-back { margin:12px 16px 0; }
 [${WEBHOOKS_PANEL_ATTR}] .wh-detail-empty { grid-row:1 / -1; place-self:center; padding:20px; text-align:center; }
-[${WEBHOOKS_PANEL_ATTR}] .wh-detail-body :is(h3, button, a, dd) { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+[${WEBHOOKS_PANEL_ATTR}] [${WEBHOOK_DETAIL_ATTR}] :is(h3, button, a, dd) { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages { display:grid; min-width:0; gap:8px; scroll-margin-top:8px; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages > section { gap:8px; padding-top:0; border-top:0; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages :is(section, button, pre) { scroll-margin-block:8px; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages > section > .wh-copy { margin:0; }
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages button[aria-expanded="true"] {
+  border-color:var(--accent); background:var(--accent-soft);
+}
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages .wh-card-head h4 { margin:0; font-size:14px; }
+[${WEBHOOKS_PANEL_CARD_ATTR}] .wh-messages > section > .wh-card-head:first-child {
+  align-items:center; flex-direction:row;
+}
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages [${WEBHOOKS_PANEL_DELIVERY_ATTR}] > dl {
+  grid-template-columns:minmax(0, 35%) minmax(0, 1fr); gap:4px 8px;
+}
+[${WEBHOOKS_PANEL_ATTR}] .wh-messages [${WEBHOOKS_PANEL_DELIVERY_ATTR}] > dl > dd:not(:last-child) { margin:0; }
+[${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] .wh-detail-options { justify-content:space-between; }
+@media(max-width:640px) {
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] > [${WEBHOOKS_PANEL_CARD_ATTR}] { gap:8px; }
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] > [${WEBHOOKS_PANEL_CARD_ATTR}] > .wh-copy { margin:0; }
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] > [${WEBHOOKS_PANEL_CARD_ATTR}] > .wh-card-head {
+    display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center;
+  }
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] .wh-detail-options { display:contents; }
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] .wh-detail-options .wh-pill { grid-row:2; justify-self:start; white-space:normal; }
+  [${WEBHOOKS_PANEL_ATTR}] > [${WEBHOOK_DETAIL_ATTR}] .wh-detail-back { grid-area:1 / 2 / 3; }
+}
 `;
 
 export type WebhooksListCaller = () => Promise<{
@@ -434,12 +490,16 @@ export const blockerLabel: Record<WebhookIngressReadinessBlocker, string> = {
   credentials_incomplete: 'Add all the keys it needs',
   credential_shape_invalid: 'Replace or retire the keys that are wrong',
   registration_incomplete: 'Say you have set it up at the other service',
-  registration_endpoint_changed: 'Update the one true address, then say so again',
+  registration_endpoint_changed: 'Your server no longer has the address the other service was given: give it the new one, then say so again',
   event_selection_empty: 'Pick at least one event',
   profile_runtime_unavailable: 'This server does not know how to talk to that service',
   paired_connection_unavailable: 'Bring back, or pick, the Connection it needs',
   paired_connection_rebind_required: 'Show it is still the same account, then link it up again',
   listener_unavailable: 'The part that listens for webhooks is not running',
+  // D-201 Slice 10CC — it read as the line above, which names no way on.
+  webhooks_switched_off: 'Webhooks from the internet are switched off: set webhooks_enabled = true under [bootstrap] in config.toml, then restart your server',
+  own_network_disabled: 'Tick LAN for /webhooks under Settings → Server → Exposure, so that messages from your own network come in',
+  own_network_listener_unavailable: 'Your server is not listening in your own network. See Settings → Server → Exposure',
   public_url_unavailable: 'Your server needs a public https address for webhooks. See Settings → Server → Hostnames',
   // Raised when either half is off (`compose-listeners.ts` runtime readiness),
   // so the label names both. Until 2026-10-10 it named only the environment
@@ -786,6 +846,15 @@ export const unprovenElsewhereStrayEndpointsText = (count: number): string => {
     + 'so here.';
 };
 
+/** One line of a message's facts. A number is an instant: hours and minutes to read, the second in its title. */
+const appendFact = (doc: Document, list: HTMLDListElement, label: string, value: string | number): void => {
+  const term = doc.createElement('dt'); term.textContent = label;
+  const description = doc.createElement('dd');
+  description.textContent = typeof value === 'number' ? formatClientDateTime(value) : value;
+  if (typeof value === 'number') description.setAttribute('title', formatExactDateTime(value));
+  list.appendChild(term); list.appendChild(description);
+};
+
 /** D-201 Slice 10AN (the owner's call, 2026-11-20) — messages refused for
  *  their signature, none verified since: what Recued does about it, or what
  *  the owner can. The webhook read healthy while it refused every message.
@@ -799,7 +868,7 @@ export const unprovenElsewhereStrayEndpointsText = (count: number): string => {
 export const refusingText = (
   refusing: NonNullable<WebhookIngressView['health']['refusing']>,
   registrationMode: WebhookIngressView['registration_mode'],
-  when: (at: number) => string = (at) => new Date(at).toLocaleString(),
+  when: (at: number) => string = (at) => formatClientDateTime(at),
   /** D-201 Slice 10AQ (10AM finding 24) — earlier setups still at the service. */
   strays = 0,
   /** D-201 Slice 10AU (10AS finding 28) — the webhook's profile: what the owner
@@ -1218,11 +1287,12 @@ export const mountWebhooksPanel = (
   root.setAttribute(WEBHOOKS_PANEL_ATTR, '');
   options.host.appendChild(root);
 
-  const { workspace } = options;
-  const desktopWorkspace = workspace ? doc.defaultView?.matchMedia?.(WEBHOOK_WORKSPACE_MEDIA) : undefined;
+  // Embedded cards and saved-search returns have no responsive list navigation.
+  const desktopWorkspace = options.workspace ? doc.defaultView?.matchMedia?.(WEBHOOK_WORKSPACE_MEDIA) : undefined;
+  const workspace = desktopWorkspace && options.workspace;
   let selectedWebhook = workspace?.initialSelection ?? null;
   let rosterScroll: ListScrollPosition | undefined;
-  const showsWebhookDetails = () => desktopWorkspace?.matches === true || selectedWebhook !== null;
+  let rosterPageScroll: ListScrollPosition | undefined;
   const rosterRows = () => workspace ? root.querySelector<HTMLElement>(`[${WEBHOOK_ROSTER_ROWS_ATTR}]`) : null;
   const detailBody = () => workspace ? root.querySelector<HTMLElement>('.wh-detail-body') : null;
 
@@ -1270,6 +1340,9 @@ export const mountWebhooksPanel = (
     ingress_id: string;
     credentials: Readonly<Record<string, string>>;
   } | null = null;
+  // The one-time values paint only after the owner pressed Show (shell/secret-on-screen.ts); each
+  // new set starts hidden again. Copy copies a value without painting it.
+  let oneTimeShown = false;
   let retentionNotice: {
     ingress_id: string;
     result: WebhookDeliveryRetentionPruneResponse['result'];
@@ -1280,7 +1353,7 @@ export const mountWebhooksPanel = (
   let connectionRebindIngressId: string | null = null;
   const deliveryInspectors = new Map<string, DeliveryInspectorState>();
   const closeDeliveryView = (ingressId: string): void => {
-    if (showsWebhookDetails()) deliveryInspectors.delete(ingressId);
+    if (workspace) deliveryInspectors.delete(ingressId);
     else deliveryInspectors.clear();
   };
   let rejectionInspector: RejectionInspectorState | null = null;
@@ -1371,6 +1444,13 @@ export const mountWebhooksPanel = (
     return null;
   };
 
+  const copyLine = (text: string): HTMLElement => {
+    const line = doc.createElement('p');
+    line.className = 'wh-copy';
+    line.textContent = text;
+    return line;
+  };
+
   const contextualizeCardActions = (
     start: HTMLElement,
     ingress: WebhookIngressView,
@@ -1417,7 +1497,11 @@ export const mountWebhooksPanel = (
       'door-open': 'door-close',
       'door-close': 'door-open',
     };
-    const actions = [pending.action, successors[pending.action]]
+    const actions = [
+      pending.action,
+      // D-201 Slice 10CC — one button per address, each the same step.
+      successors[pending.action.startsWith('manual-confirm:') ? 'manual-confirm' : pending.action],
+    ]
       .filter((action): action is string => action !== undefined);
     let candidate: HTMLButtonElement | null = null;
     for (const action of actions) {
@@ -1513,11 +1597,13 @@ export const mountWebhooksPanel = (
   const focusCardAction = (ingressId: string, action: string): void => {
     const card = renderedCard(ingressId);
     if (card === null) {
-      if (selectedWebhook === null && desktopWorkspace?.matches) focusListTarget(rosterRow(ingressId));
+      if (workspace && selectedWebhook === null) focusListTarget(rosterRow(ingressId));
       return;
     }
-    focusRendered(card, (element) =>
+    const target = findDescendant(card, (element) =>
       element.getAttribute?.(WEBHOOKS_PANEL_ACTION_ATTR) === action);
+    focusListTarget(target);
+    if (workspace) target?.scrollIntoView({ block: 'nearest' });
   };
 
   const focusCardItemAction = (
@@ -1531,8 +1617,10 @@ export const mountWebhooksPanel = (
     const item = findDescendant(card, (element) =>
       element.getAttribute?.(itemAttribute) === itemId);
     if (item === null) return;
-    focusRendered(item, (element) =>
+    const target = findDescendant(item, (element) =>
       element.getAttribute?.(WEBHOOKS_PANEL_ACTION_ATTR) === action);
+    focusListTarget(target);
+    if (workspace) target?.scrollIntoView({ block: 'nearest' });
   };
 
   const applyListResult = (result: Awaited<ReturnType<WebhooksListCaller>>): void => {
@@ -1805,7 +1893,8 @@ export const mountWebhooksPanel = (
 
   const mutate = async (operation: () => Promise<unknown>, owner?: HTMLElement, ingressId?: string): Promise<void> => {
     if (busy || disposed || (owner !== undefined && !root.contains(owner))) return;
-    const errorOwner = showsWebhookDetails() ? ingressId : undefined;
+    const errorOwner = workspace ? ingressId : undefined;
+    const previousSelection = selectedWebhook;
     rememberActionFocus();
     pendingCompletionFocus = null;
     busy = true;
@@ -1834,6 +1923,13 @@ export const mountWebhooksPanel = (
         }
       }
     }
+    // A retirement or final cleanup can remove the row. A direct link to an
+    // unknown ID still gets an unavailable detail, and a new selection wins.
+    if (!disposed && workspace && previousSelection !== null && previousSelection === selectedWebhook
+      && !ingresses.some(ingress => ingress.ingress_id === previousSelection)) {
+      selectedWebhook = null;
+      workspace.onSelect(null);
+    }
     busy = false;
     mutationInFlight = false;
     if (!disposed) render();
@@ -1841,7 +1937,7 @@ export const mountWebhooksPanel = (
 
   const inspect = async (ingressId: string, operation: () => Promise<unknown>): Promise<void> => {
     if (busy || disposed) return;
-    const errorOwner = showsWebhookDetails() ? ingressId : undefined;
+    const errorOwner = workspace ? ingressId : undefined;
     rememberActionFocus();
     busy = true;
     inspectingIngress = ingressId;
@@ -1869,13 +1965,14 @@ export const mountWebhooksPanel = (
   ): void => {
     if (!canInspectDeliveries) return;
     void inspect(ingressId, async () => {
-      const response = await options.runDeliveryList!({
-        ingress_id: ingressId,
-        limit: 10,
-        ...(cursor !== undefined ? { cursor } : {}),
-      });
+      const { messages: response, listed } = await readWebhookMessages(
+        { runDeliveryList: options.runDeliveryList!, runList: options.runList },
+        ingressId, ingresses.find((ingress) => ingress.ingress_id === ingressId), cursor,
+      );
+      if (disposed) return;
+      if (listed !== null) applyListResult(listed);
       const state = deliveryInspectors.get(ingressId);
-      if (disposed || state === undefined) return;
+      if (state === undefined) return;
       if (response.deliveries.some((delivery) => delivery.ingress_id !== ingressId)) {
         throw new Error('These messages came back from the wrong webhook');
       }
@@ -2285,17 +2382,10 @@ export const mountWebhooksPanel = (
       return inspector;
     }
 
-    const appendRow = (list: HTMLDListElement, label: string, value: string): void => {
-      const term = doc.createElement('dt');
-      term.textContent = label;
-      const description = doc.createElement('dd');
-      description.textContent = value;
-      list.appendChild(term);
-      list.appendChild(description);
-    };
+    const appendRow = (list: HTMLDListElement, label: string, value: string | number): void => appendFact(doc, list, label, value);
     const timestamp = (value: number | null): string => value === null
       ? 'Not given'
-      : new Date(value).toLocaleString();
+      : formatClientDateTime(value);
 
     if (state.detail !== null) {
       const inspectedDeliveryId = state.detail.delivery.delivery_id;
@@ -2322,7 +2412,7 @@ export const mountWebhooksPanel = (
 
       const delivery = state.detail.delivery;
       const deliveryMeta = doc.createElement('dl');
-      appendRow(deliveryMeta, 'Received', timestamp(delivery.received_at));
+      appendRow(deliveryMeta, 'Received', delivery.received_at);
       appendRow(deliveryMeta, 'Profile', delivery.profile_id);
       appendRow(deliveryMeta, 'Environment', delivery.environment);
       appendRow(deliveryMeta, 'How it arrived', delivery.transport_assurance);
@@ -2365,7 +2455,7 @@ export const mountWebhooksPanel = (
         appendRow(eventMeta, 'Selected', event.selected_for_dispatch ? 'Yes' : 'No');
         appendRow(eventMeta, 'Event at the service', event.provider_event_id ?? 'Not given');
         appendRow(eventMeta, 'What it was about', event.provider_resource_id ?? 'Not given');
-        appendRow(eventMeta, 'Occurred', timestamp(event.provider_occurred_at));
+        appendRow(eventMeta, 'Occurred', event.provider_occurred_at ?? 'Not given');
         appendRow(eventMeta, 'What was sent can be cleared out',
           kept && event.payload_retained ? 'Not while you keep it' : timestamp(event.payload_expires_at));
         eventNode.appendChild(eventMeta);
@@ -2413,7 +2503,7 @@ export const mountWebhooksPanel = (
       const deliveryNode = doc.createElement('article');
       deliveryNode.setAttribute(WEBHOOKS_PANEL_DELIVERY_ATTR, delivery.delivery_id);
       const deliveryMeta = doc.createElement('dl');
-      appendRow(deliveryMeta, 'Received', timestamp(delivery.received_at));
+      appendRow(deliveryMeta, 'Received', delivery.received_at);
       appendRow(deliveryMeta, 'Assurance', delivery.transport_assurance);
       appendRow(deliveryMeta, 'Events', String(delivery.event_count));
       appendRow(deliveryMeta, 'What was sent', delivery.raw_body_retained ? 'Retained' : 'Not kept');
@@ -2482,15 +2572,8 @@ export const mountWebhooksPanel = (
       return inspector;
     }
 
-    const appendRow = (list: HTMLDListElement, label: string, value: string): void => {
-      const term = doc.createElement('dt');
-      term.textContent = label;
-      const description = doc.createElement('dd');
-      description.textContent = value;
-      list.appendChild(term);
-      list.appendChild(description);
-    };
-    const timestamp = (value: number): string => new Date(value).toLocaleString();
+    const appendRow = (list: HTMLDListElement, label: string, value: string | number): void => appendFact(doc, list, label, value);
+    const timestamp = (value: number): string => formatClientDateTime(value);
     if (state.rejections.length === 0) {
       const empty = doc.createElement('p');
       empty.className = 'wh-copy';
@@ -2508,8 +2591,8 @@ export const mountWebhooksPanel = (
         'Tries counted (at least this many)',
         String(rejection.recorded_attempt_count),
       );
-      appendRow(metadata, 'First one', timestamp(rejection.first_recorded_at));
-      appendRow(metadata, 'Last one', timestamp(rejection.last_recorded_at));
+      appendRow(metadata, 'First one', rejection.first_recorded_at);
+      appendRow(metadata, 'Last one', rejection.last_recorded_at);
       appendRow(metadata, 'Profile', rejection.profile_id);
       appendRow(metadata, 'Environment', rejection.environment);
       appendRow(
@@ -2677,15 +2760,8 @@ export const mountWebhooksPanel = (
       inspector.appendChild(unavailable);
       return inspector;
     }
-    const appendRow = (list: HTMLDListElement, label: string, value: string): void => {
-      const term = doc.createElement('dt');
-      term.textContent = label;
-      const description = doc.createElement('dd');
-      description.textContent = value;
-      list.appendChild(term);
-      list.appendChild(description);
-    };
-    const timestamp = (value: number): string => new Date(value).toLocaleString();
+    const appendRow = (list: HTMLDListElement, label: string, value: string | number): void => appendFact(doc, list, label, value);
+    const timestamp = (value: number): string => formatClientDateTime(value);
     if (state.dead_letters.length === 0) {
       const empty = doc.createElement('p');
       empty.className = 'wh-copy';
@@ -2699,7 +2775,7 @@ export const mountWebhooksPanel = (
       node.setAttribute(WEBHOOKS_PANEL_DEAD_LETTER_ATTR, key);
       const metadata = doc.createElement('dl');
       appendRow(metadata, 'Kind of event', deadLetter.provider_event_type);
-      appendRow(metadata, 'Received', timestamp(deadLetter.received_at));
+      appendRow(metadata, 'Received', deadLetter.received_at);
       appendRow(
         metadata,
         'What did not happen',
@@ -2715,7 +2791,7 @@ export const mountWebhooksPanel = (
         // since 10AG; an older one's 10W states.
         deadLetter.held_try_again ?? deadLetter.step_in_doubt,
       ));
-      appendRow(metadata, 'Gave up', timestamp(deadLetter.dead_lettered_at));
+      appendRow(metadata, 'Gave up', deadLetter.dead_lettered_at);
       appendRow(metadata, 'What was sent', deadLetter.payload_retained ? 'Kept' : 'Not kept');
       node.appendChild(metadata);
 
@@ -2801,7 +2877,7 @@ export const mountWebhooksPanel = (
         node.setAttribute(WEBHOOKS_PANEL_CLOSED_DEAD_LETTER_ATTR, deadLetterKey(deadLetter));
         const metadata = doc.createElement('dl');
         appendRow(metadata, 'Kind of event', deadLetter.provider_event_type);
-        appendRow(metadata, 'Received', timestamp(deadLetter.received_at));
+        appendRow(metadata, 'Received', deadLetter.received_at);
         appendRow(
           metadata,
           'What did not happen',
@@ -2809,7 +2885,7 @@ export const mountWebhooksPanel = (
             ? 'Handing it to its recipes'
             : `Its run of ${deadLetter.recipe_id ?? 'a recipe'}`,
         );
-        appendRow(metadata, 'Closed', timestamp(deadLetter.closure?.closed_at ?? deadLetter.dead_lettered_at));
+        appendRow(metadata, 'Closed', deadLetter.closure?.closed_at ?? deadLetter.dead_lettered_at);
         appendRow(metadata, 'Why', deadLetter.closure === undefined
           ? 'Not recorded'
           : closureText(deadLetter.closure, deadLetter.last_error_code));
@@ -2912,6 +2988,7 @@ export const mountWebhooksPanel = (
             ingress_id: ingress.ingress_id,
             credentials: response.one_time_generated_credentials,
           };
+          oneTimeShown = false;
         }
         credentialIngressId = null;
       });
@@ -3230,7 +3307,7 @@ export const mountWebhooksPanel = (
         // point repair belongs to the persisted ingress card; keeping this form
         // open would invite a duplicate ingress after a partial failure.
         showCreate = false;
-        if (workspace && showsWebhookDetails()) {
+        if (workspace) {
           selectedWebhook = created.ingress.ingress_id;
           workspace.onSelect(selectedWebhook);
         }
@@ -3250,6 +3327,7 @@ export const mountWebhooksPanel = (
               ingress_id: created.ingress.ingress_id,
               credentials: written.one_time_generated_credentials,
             };
+            oneTimeShown = false;
           }
         }
       });
@@ -3353,6 +3431,128 @@ export const mountWebhooksPanel = (
     return notice;
   };
 
+  /** D-201 Slice 10CC — one address: who can reach it, Copy, and the owner's
+   *  word that the sender has it. */
+  const addressRow = (
+    ingress: WebhookIngressView,
+    address: WebhookAddressRow,
+    primary: boolean,
+  ): HTMLElement => {
+    const row = doc.createElement('div');
+    row.setAttribute(WEBHOOKS_PANEL_ADDRESS_ATTR, address.key);
+    const label = doc.createElement('h5');
+    label.textContent = address.in_use ? `${address.label} · its sender has this one` : address.label;
+    row.appendChild(label);
+    row.appendChild(copyLine(address.hint));
+    const url = doc.createElement('code');
+    url.setAttribute(WEBHOOKS_PANEL_ENDPOINT_ATTR, '');
+    url.textContent = address.url;
+    row.appendChild(url);
+    if (!address.offered) return row;
+    const rowActions = doc.createElement('div');
+    rowActions.className = 'wh-actions';
+    const named = (control: HTMLButtonElement): HTMLButtonElement => {
+      control.setAttribute('aria-label', `${control.textContent}: ${address.label}, for ${ingress.display_name}`);
+      return control;
+    };
+    const copied = copyLine('');
+    copied.setAttribute('role', 'status');
+    const copy = named(button(doc, 'Copy', `address-copy:${address.key}`));
+    copy.addEventListener('click', () => {
+      void copyText(doc, address.url).then((ok) => {
+        if (disposed || !root.contains(copied)) return;
+        copied.textContent = ok ? 'Copied.' : 'Could not copy it. Select it and copy it by hand.';
+      });
+    });
+    rowActions.appendChild(copy);
+    if (!address.in_use) {
+      const confirm = named(button(
+        doc,
+        ingress.registration_state === 'registered' ? 'Its sender has this one now' : 'I have set up this address',
+        // The public one keeps the name every card's button has.
+        address.key === 'public' ? 'manual-confirm' : `manual-confirm:${address.key}`,
+        primary,
+      ));
+      confirm.disabled = busy || !ingress.readiness.credentials_complete;
+      if (!ingress.readiness.credentials_complete) confirm.title = blockerLabel.credentials_incomplete;
+      confirm.addEventListener('click', () => {
+        void mutate(() => options.runManualConfirm({
+          ingress_id: ingress.ingress_id,
+          endpoint_url: address.url,
+        }), confirm);
+      });
+      rowActions.appendChild(confirm);
+    }
+    row.appendChild(rowActions);
+    row.appendChild(copied);
+    return row;
+  };
+
+  /** D-201 Slice 10CC — the addresses its sender can have. Null for a webhook
+   *  whose sender is always on the internet, and from an older server: the card
+   *  then shows its one address and one button, as before.
+   *  @param asking the owner has yet to say which one the sender was given. */
+  const addressesSection = (
+    ingress: WebhookIngressView,
+    asking: boolean,
+    ownerSettings: WebhookOwnerProfileSettings | null,
+  ): HTMLElement | null => {
+    const list = webhookAddressList(ingress);
+    if (list === null) return null;
+    const fold = (summary: string, open = false): HTMLDetailsElement => {
+      const details = doc.createElement('details');
+      details.open = open;
+      const line = doc.createElement('summary');
+      line.textContent = summary;
+      details.appendChild(line);
+      return details;
+    };
+    const section = doc.createElement('section');
+    section.setAttribute(WEBHOOKS_PANEL_ADDRESSES_ATTR, ingress.ingress_id);
+    const heading = doc.createElement('h4');
+    heading.textContent = asking ? 'Give its sender one of these addresses' : 'The address its sender has';
+    section.appendChild(heading);
+    if (asking) {
+      const instructions = doc.createElement('p');
+      instructions.className = 'wh-note';
+      instructions.textContent = ownerSettings === null
+        ? 'Recued cannot show the owner settings. Keep this closed.'
+        : formatOwnerText(webhookOwnerTextForEnvironment(
+            ownerSettings.manual_confirmation_instructions,
+            ingress.environment,
+          ), ingress);
+      section.appendChild(instructions);
+    }
+    // Once its sender has one, the others are a change of mind.
+    const others = asking ? section : fold('Give its sender another address');
+    const first = list.rows.findIndex((row) => row.offered);
+    for (const [index, row] of list.rows.entries()) {
+      (row.in_use ? section : others).appendChild(addressRow(ingress, row, asking && index === first));
+    }
+    const notes = asking || (ingress.own_network?.confirmed_url ?? null) !== null ? section : others;
+    if (list.in_container) notes.appendChild(copyLine(OWN_NETWORK_CONTAINER_NOTE));
+    if (list.rows.some((row) => row.key !== 'public')) notes.appendChild(copyLine(OWN_NETWORK_NOTE));
+    for (const { side, blockers } of list.missing) {
+      const needs = fold(
+        side === 'public' ? 'What it needs to take messages from the internet'
+          : 'What it needs to take messages from your own network',
+        // Neither side takes any: that is the first thing to see.
+        asking && list.missing.length > 1,
+      );
+      const items = doc.createElement('ul');
+      for (const blocker of blockers) {
+        const item = doc.createElement('li');
+        item.className = 'wh-copy';
+        item.textContent = blockerLabel[blocker];
+        items.appendChild(item);
+      }
+      needs.appendChild(items);
+      others.appendChild(needs);
+    }
+    if (others !== section) section.appendChild(others);
+    return section;
+  };
+
   const ingressCard = (ingress: WebhookIngressView, closeDetails?: HTMLButtonElement): HTMLElement => {
     const profile = descriptorFor(ingress.profile_id);
     const ownerSettings = profile === null ? null : ownerSettingsFor(profile);
@@ -3388,8 +3588,13 @@ export const mountWebhooksPanel = (
     card.appendChild(head);
 
     const status = doc.createElement('p'); status.className = 'wh-copy';
-    status.textContent = `${ingress.environment} · ${ingress.health.status.replaceAll('_', ' ')} · Last delivery: ${ingress.health.last_delivery_at === null ? 'none' : new Date(ingress.health.last_delivery_at).toLocaleString()}`;
+    status.textContent = `${ingress.environment} · ${ingress.health.status.replaceAll('_', ' ')} · Last delivery: ${ingress.health.last_delivery_at === null ? 'none' : formatClientDateTime(ingress.health.last_delivery_at)}`;
     card.appendChild(status);
+    const messages = closeDetails ? doc.createElement('div') : null;
+    if (messages) {
+      messages.className = 'wh-messages';
+      card.appendChild(messages);
+    }
     const expectation = expectationSection(ingress);
     if (expectation) card.appendChild(expectation);
     // D-201 Slice 10AQ (10AM findings 7 and 23) — setups left at the other
@@ -3472,6 +3677,13 @@ export const mountWebhooksPanel = (
       section.appendChild(list);
       card.appendChild(section);
     }
+    // D-201 Slice 10CC — the addresses its sender can have, in the owner's own
+    // network and on the internet, each with its own button.
+    const addresses = ingress.registration_mode === 'manual' && profileModeAvailable
+      && (ingress.registration_state === 'manual_pending' || ingress.registration_state === 'registered')
+      ? addressesSection(ingress, needsManualConfirmation, ownerSettings)
+      : null;
+    if (addresses !== null) card.appendChild(addresses);
     const configuration = doc.createElement('details');
     configuration.open = expandedConfigurations.has(ingress.ingress_id) || ingress.registration_state === 'manual_pending';
     configuration.addEventListener('toggle', () => {
@@ -3536,7 +3748,7 @@ export const mountWebhooksPanel = (
     }
     row('Last message', ingress.health.last_delivery_at === null
       ? 'No messages yet'
-      : new Date(ingress.health.last_delivery_at).toLocaleString());
+      : formatClientDateTime(ingress.health.last_delivery_at));
     row('Test message', ingress.readiness.test_delivery_supported
       ? 'Recued can pretend to send one from outside'
       : ownerSettings === null
@@ -3551,22 +3763,47 @@ export const mountWebhooksPanel = (
         : 'verified'})`).join(', ') || 'None');
     configuration.appendChild(detail);
 
-    const endpoint = doc.createElement('code');
-    endpoint.setAttribute(WEBHOOKS_PANEL_ENDPOINT_ATTR, '');
-    endpoint.textContent = ingress.endpoint_url ?? 'No public https address yet';
-    configuration.appendChild(endpoint); card.appendChild(configuration);
+    if (addresses === null) {
+      const endpoint = doc.createElement('code');
+      endpoint.setAttribute(WEBHOOKS_PANEL_ENDPOINT_ATTR, '');
+      endpoint.textContent = ingress.endpoint_url ?? 'No public https address yet';
+      configuration.appendChild(endpoint);
+    }
+    card.appendChild(configuration);
     const preapprovals = preapprovalHost(ingress);
     if (preapprovals !== null) card.appendChild(preapprovals);
 
     if (oneTime?.ingress_id === ingress.ingress_id) {
       const callout = doc.createElement('div');
       callout.setAttribute(WEBHOOKS_PANEL_ONE_TIME_ATTR, '');
-      callout.textContent = 'Copy these now. Recued will not show them again.';
+      callout.textContent = 'Copy these now. Recued will not show them again. They stay hidden on screen unless you show them.';
+      const copied = doc.createElement('p');
+      copied.setAttribute('role', 'status');
+      copied.className = 'wh-note';
       for (const [key, value] of Object.entries(oneTime.credentials)) {
         const secret = doc.createElement('code');
-        secret.textContent = `${key}: ${value}`;
+        secret.setAttribute(SECRET_STATE_ATTR, secretState(oneTimeShown));
+        secret.textContent = `${key}: ${secretText(value, oneTimeShown)}`;
         callout.appendChild(secret);
+        const copy = button(doc, `Copy ${key}`, `one-time-copy:${key}`);
+        copy.addEventListener('click', () => {
+          void copyText(doc, value).then((ok) => {
+            if (disposed || !root.contains(copied)) return;
+            copied.textContent = ok ? `Copied ${key}.`
+              : `Could not copy ${key}. Show the secrets, then select it and copy it by hand.`;
+          });
+        });
+        callout.appendChild(copy);
       }
+      const toggle = button(doc, secretToggleLabel(oneTimeShown, 'the secrets'), 'one-time-show');
+      toggle.addEventListener('click', () => {
+        if (disposed || !root.contains(toggle)) return;
+        oneTimeShown = !oneTimeShown;
+        rememberActionFocus(toggle);
+        render();
+      });
+      callout.appendChild(toggle);
+      callout.appendChild(copied);
       card.appendChild(callout);
       if (ingress.registration_mode === 'manual'
         && ownerSettings?.generated_credential_instructions) {
@@ -3595,7 +3832,7 @@ export const mountWebhooksPanel = (
       notice.setAttribute(WEBHOOKS_PANEL_ERROR_ATTR, '');
       notice.setAttribute('role', 'alert');
       notice.textContent = webhookError;
-      if (closeDetails) card.insertBefore(notice, configuration);
+      if (messages) messages.appendChild(notice);
       else card.appendChild(notice);
     }
     const testDeliveryNotice = testDeliveryNotices.get(ingress.ingress_id);
@@ -3603,11 +3840,11 @@ export const mountWebhooksPanel = (
       const notice = doc.createElement('div');
       notice.setAttribute(WEBHOOKS_PANEL_TEST_ATTR, ingress.ingress_id);
       notice.className = 'wh-note';
-      notice.textContent = `Test message ${testDeliveryNotice.delivery_id} arrived and was kept at ${new Date(testDeliveryNotice.observed_at).toLocaleString()}. It went the same way a real one would.`;
+      notice.textContent = `Test message ${testDeliveryNotice.delivery_id} arrived and was kept at ${formatClientDateTime(testDeliveryNotice.observed_at)}. It went the same way a real one would.`;
       card.appendChild(notice);
     }
 
-    if (needsManualConfirmation) {
+    if (needsManualConfirmation && addresses === null) {
       const instructions = doc.createElement('p');
       instructions.className = 'wh-note';
       instructions.textContent = ingress.endpoint_url === null
@@ -3686,7 +3923,7 @@ export const mountWebhooksPanel = (
       });
       actions.appendChild(rotate);
     }
-    if (needsManualConfirmation) {
+    if (needsManualConfirmation && addresses === null) {
       const confirm = button(
         doc,
         ingress.registration_state === 'registered'
@@ -3802,7 +4039,7 @@ export const mountWebhooksPanel = (
         || !ingress.readiness.can_enable
         || (ingress.intake_state !== 'enabled'
           && ingress.intake_state !== 'degraded');
-      sendTest.title = 'Sends a signed message to your public address. Recipes tied to this may run.';
+      sendTest.title = 'Sends a signed message to the address its sender has. Recipes tied to this may run.';
       sendTest.addEventListener('click', () => {
         if (busy || disposed || !root.contains(sendTest)) return;
         testDeliveryNotices.delete(ingress.ingress_id);
@@ -3822,8 +4059,21 @@ export const mountWebhooksPanel = (
       });
       actions.appendChild(sendTest);
     }
-    const messageActions = closeDetails ? doc.createElement('div') : actions;
+    const messageActions = messages ? doc.createElement('div') : actions;
     messageActions.className = 'wh-actions';
+    // The read has already repainted the loading state. Reveal the new controls
+    // now, never when a late response could pull the user away from another row.
+    const revealMessages = () => {
+      if (!messages) return;
+      const current = renderedCard(ingress.ingress_id);
+      const group = current?.querySelector('.wh-messages');
+      if (!workspace || !current || !group) return;
+      // Keep the webhook name in sight when there is room for the first
+      // receipt below the controls, including when a long name wraps.
+      const roomForReceipt = !desktopWorkspace?.matches && workspace.scrollRoot.clientHeight
+        - (group.getBoundingClientRect().bottom - current.getBoundingClientRect().top) >= 150;
+      (roomForReceipt ? current : group).scrollIntoView({ block: 'start' });
+    };
     if (canInspectDeliveries) {
       const inspecting = deliveryInspectors.has(ingress.ingress_id);
       const deliveries = button(
@@ -3831,6 +4081,7 @@ export const mountWebhooksPanel = (
         inspecting ? 'Hide the messages that got through' : 'See the messages that got through',
         'deliveries',
       );
+      deliveries.setAttribute('aria-expanded', String(inspecting));
       deliveries.disabled = busy;
       deliveries.addEventListener('click', () => {
         if (inspecting) {
@@ -3839,7 +4090,7 @@ export const mountWebhooksPanel = (
           focusCardAction(ingress.ingress_id, 'deliveries');
           return;
         }
-        if (!showsWebhookDetails()) deliveryInspectors.clear();
+        if (!workspace) deliveryInspectors.clear();
         deliveryInspectors.set(ingress.ingress_id, {
           deliveries: [],
           next_cursor: null,
@@ -3849,6 +4100,7 @@ export const mountWebhooksPanel = (
         rejectionInspector = null;
         deadLetterInspector = null;
         loadDeliveries(ingress.ingress_id);
+        revealMessages();
       });
       messageActions.appendChild(deliveries);
     }
@@ -3859,6 +4111,7 @@ export const mountWebhooksPanel = (
         inspecting ? 'Hide the turned-away messages' : 'See the turned-away messages',
         'rejections',
       );
+      rejections.setAttribute('aria-expanded', String(inspecting));
       rejections.disabled = busy;
       rejections.addEventListener('click', () => {
         if (inspecting) {
@@ -3876,6 +4129,7 @@ export const mountWebhooksPanel = (
         closeDeliveryView(ingress.ingress_id);
         deadLetterInspector = null;
         loadRejectedDeliveries(ingress.ingress_id);
+        revealMessages();
       });
       messageActions.appendChild(rejections);
     }
@@ -3893,6 +4147,7 @@ export const mountWebhooksPanel = (
             : 'See the messages that did not reach their recipes',
         'dead-letters',
       );
+      deadLetters.setAttribute('aria-expanded', String(inspecting));
       deadLetters.disabled = busy;
       deadLetters.addEventListener('click', () => {
         if (inspecting) {
@@ -3913,10 +4168,11 @@ export const mountWebhooksPanel = (
         closeDeliveryView(ingress.ingress_id);
         rejectionInspector = null;
         loadDeadLetters(ingress.ingress_id);
+        revealMessages();
       });
       messageActions.appendChild(deadLetters);
     }
-    if (closeDetails && messageActions.childElementCount > 0) card.insertBefore(messageActions, configuration);
+    if (messages && messageActions.childElementCount > 0) messages.prepend(messageActions);
     if (canEditEvents(ingress)) {
       const editing = eventsEditor?.ingress_id === ingress.ingress_id;
       const editEvents = button(
@@ -4159,8 +4415,7 @@ export const mountWebhooksPanel = (
       card.appendChild(rotation);
     }
     const showMessages = (inspector: HTMLElement) => {
-      if (closeDetails) card.insertBefore(inspector, configuration);
-      else card.appendChild(inspector);
+      (messages ?? card).appendChild(inspector);
     };
     if (deliveryInspectors.has(ingress.ingress_id)) showMessages(inspectorView(ingress));
     if (rejectionInspector?.ingress_id === ingress.ingress_id) {
@@ -4169,6 +4424,7 @@ export const mountWebhooksPanel = (
     if (deadLetterInspector?.ingress_id === ingress.ingress_id) {
       showMessages(deadLetterInspectorView(ingress));
     }
+    if (messages?.childElementCount === 0) messages.remove();
     if (eventsEditor?.ingress_id === ingress.ingress_id && canEditEvents(ingress)) {
       card.appendChild(eventsEditorView(ingress));
     }
@@ -4210,6 +4466,7 @@ export const mountWebhooksPanel = (
     if (!workspace || disposed || showCreate || typingEditor(root) || expectationEditor?.pending()) return false;
     const previous = selectedWebhook;
     if (previous === ingressId) return true;
+    if (previous === null) rosterPageScroll = readListScroll(workspace.scrollRoot);
     expectationEditor?.close();
     selectedWebhook = ingressId;
     clearActionFocus();
@@ -4217,19 +4474,21 @@ export const mountWebhooksPanel = (
     if (ingressId !== null) {
       const title = webhookTitle(ingressId) ?? root.querySelector<HTMLElement>(`[${WEBHOOK_BACK_ATTR}]`);
       focusListTarget(title);
-      if (!rosterRows()) title?.scrollIntoView?.({ block: 'nearest' });
+      if (!desktopWorkspace?.matches) root.scrollIntoView({ block: 'start' });
+      else title?.scrollIntoView({ block: 'nearest' });
     } else if (previous !== null) {
       const target = rosterRow(previous) ?? webhookTitle(previous) ?? searchField()
         ?? findDescendant(root, (node) => node.tagName === 'H2');
+      restoreListScroll(workspace.scrollRoot, rosterPageScroll);
       focusListTarget(target);
-      if (!rosterRows()) target?.scrollIntoView?.({ block: 'nearest' });
+      target?.scrollIntoView({ block: 'nearest' });
     }
     return true;
   };
 
-  const webhookFilters = (desktop: boolean): HTMLElement => {
+  const webhookFilters = (): HTMLElement => {
     const filters = doc.createElement('div');
-    filters.className = desktop ? 'wh-roster-filters' : 'wh-filters';
+    filters.className = workspace ? 'wh-roster-filters' : 'wh-filters';
     const searchLabel = doc.createElement('label');
     searchLabel.textContent = 'Search webhooks';
     const search = doc.createElement('input');
@@ -4269,7 +4528,7 @@ export const mountWebhooksPanel = (
     return back;
   };
 
-  const selectedContent = (back?: HTMLButtonElement): HTMLElement => {
+  const selectedContent = (back: HTMLButtonElement): HTMLElement => {
     const selected = ingresses.find((ingress) => ingress.ingress_id === selectedWebhook);
     if (selected) return ingressCard(selected, back);
     const empty = doc.createElement('p');
@@ -4281,40 +4540,39 @@ export const mountWebhooksPanel = (
     return empty;
   };
 
-  const splitView = (visible: readonly WebhookIngressView[], filters: HTMLElement): HTMLElement => {
-    const split = doc.createElement('div');
-    split.className = 'wh-workspace';
-    const roster = doc.createElement('section');
-    roster.setAttribute('aria-label', 'Webhook list');
-    roster.className = 'wh-roster';
-    roster.appendChild(filters);
-    const rows = doc.createElement('div');
-    rows.setAttribute(WEBHOOK_ROSTER_ROWS_ATTR, '');
-    roster.appendChild(rows);
-    split.appendChild(roster);
-
+  const webhookDetails = (split: boolean): HTMLElement => {
     const details = doc.createElement('section');
     details.setAttribute('aria-label', 'Webhook details');
     details.setAttribute(WEBHOOK_DETAIL_ATTR, selectedWebhook ?? '');
-    let editing = false;
     if (selectedWebhook !== null) {
-      const back = closeWebhookDetails(true);
+      const back = closeWebhookDetails(split);
       const content = selectedContent(back);
-      editing = Boolean(typingEditor(content));
-      back.disabled = editing;
-      const body = doc.createElement('div');
-      body.className = 'wh-detail-body';
+      back.disabled = Boolean(typingEditor(content));
+      const body = split ? doc.createElement('div') : details;
+      if (split) {
+        body.className = 'wh-detail-body';
+        details.appendChild(body);
+      }
       if (!content.contains(back)) body.appendChild(back);
       body.appendChild(content);
-      details.appendChild(body);
     } else {
       const empty = doc.createElement('p');
       empty.className = 'wh-copy wh-detail-empty';
       empty.textContent = 'Select a webhook to see its health, recipes, and messages.';
       details.appendChild(empty);
     }
-    split.appendChild(details);
+    return details;
+  };
 
+  const webhookRoster = (visible: readonly WebhookIngressView[], editing: boolean): HTMLElement => {
+    const roster = doc.createElement('section');
+    roster.setAttribute('aria-label', 'Webhook list');
+    roster.className = 'wh-roster';
+    const filters = webhookFilters();
+    roster.appendChild(filters);
+    const rows = doc.createElement('div');
+    rows.setAttribute(WEBHOOK_ROSTER_ROWS_ATTR, '');
+    roster.appendChild(rows);
     if (editing) {
       for (const field of filters.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select')) field.disabled = true;
     }
@@ -4355,7 +4613,7 @@ export const mountWebhooksPanel = (
       empty.setAttribute('role', 'status');
       rows.appendChild(empty);
     }
-    return split;
+    return roster;
   };
 
   const render = (): void => {
@@ -4389,10 +4647,12 @@ export const mountWebhooksPanel = (
     heading.tabIndex = -1;
     heading.textContent = 'Webhooks coming in';
     copy.appendChild(heading);
-    const subtitle = doc.createElement('p');
-    subtitle.className = 'wh-copy';
-    subtitle.textContent = 'Make a signed address for messages to arrive at, set it up at the other service, then switch it on yourself.';
-    copy.appendChild(subtitle);
+    if (!workspace || showCreate || ingresses.length === 0) {
+      const subtitle = doc.createElement('p');
+      subtitle.className = 'wh-copy';
+      subtitle.textContent = 'Make a signed address for messages to arrive at, set it up at the other service, then switch it on yourself.';
+      copy.appendChild(subtitle);
+    }
     head.appendChild(copy);
     const newButton = button(doc, 'New webhook', 'new', true);
     newButton.setAttribute(WEBHOOKS_PANEL_NEW_ATTR, '');
@@ -4408,7 +4668,7 @@ export const mountWebhooksPanel = (
     });
     head.appendChild(newButton);
     root.appendChild(head);
-    if (ingresses.length && !showsWebhookDetails()) root.appendChild(webhookFilters(false));
+    if (ingresses.length && !workspace) root.appendChild(webhookFilters());
     if (error) {
       const errorNode = doc.createElement('div');
       errorNode.setAttribute(WEBHOOKS_PANEL_ERROR_ATTR, '');
@@ -4450,15 +4710,7 @@ export const mountWebhooksPanel = (
     }
     const visible = ingresses.filter(ingress => (!filterQuery || [ingress.display_name, ingress.profile_id, ingress.environment].join(' ').toLowerCase().includes(filterQuery.toLowerCase()))
       && (!filterStatus || (filterStatus === 'attention' ? needsAttention(ingress) : ingress.intake_state === filterStatus)));
-    if (!showCreate && desktopWorkspace?.matches && ingresses.length > 0) {
-      root.appendChild(splitView(visible, webhookFilters(true)));
-    } else if (!showCreate && selectedWebhook !== null) {
-      const content = selectedContent();
-      const back = closeWebhookDetails(false);
-      back.disabled = Boolean(typingEditor(content));
-      root.appendChild(back);
-      root.appendChild(content);
-    } else if (!showsWebhookDetails()) {
+    if (!workspace) {
       for (const ingress of visible) root.appendChild(ingressCard(ingress));
       if (ingresses.length && !visible.length) {
         const empty = doc.createElement('p');
@@ -4466,6 +4718,16 @@ export const mountWebhooksPanel = (
         empty.setAttribute('role', 'status');
         root.appendChild(empty);
       }
+    } else if (!showCreate && desktopWorkspace?.matches && ingresses.length > 0) {
+      const split = doc.createElement('div');
+      split.className = 'wh-workspace';
+      const details = webhookDetails(true);
+      split.append(webhookRoster(visible, Boolean(typingEditor(details))), details);
+      root.appendChild(split);
+    } else if (!showCreate && selectedWebhook !== null) {
+      root.appendChild(webhookDetails(false));
+    } else if (!showCreate && ingresses.length > 0) {
+      root.appendChild(webhookRoster(visible, false));
     }
     // A webhook gone or retired takes its pre-approvals' panel with it.
     for (const [ingressId, item] of preapprovalPanels) {
@@ -4474,6 +4736,8 @@ export const mountWebhooksPanel = (
       item.host.remove();
       preapprovalPanels.delete(ingressId);
     }
+    const completed = !busy ? pendingActionFocus?.action : undefined;
+    const completingWrite = completed !== undefined && pendingCompletionFocus !== null;
     restoreActionFocus();
     // Moving its panel into the new card drops focus to <body>: put it back where it was.
     if (focusedPreapproval !== null && focusedPreapproval.isConnected
@@ -4481,7 +4745,8 @@ export const mountWebhooksPanel = (
       focusedPreapproval.focus({ preventScroll: true });
     }
     if (focusedFilter) {
-      const field = root.querySelector<HTMLInputElement>(`[data-webhook-filter="${focusedFilter}"]`); field?.focus({ preventScroll: true });
+      const field = root.querySelector<HTMLInputElement>(`[data-webhook-filter="${focusedFilter}"]`);
+      focusListTarget(field ?? (selectedWebhook ? webhookTitle(selectedWebhook) : null));
       if (focusedFilter === 'query' && typeof caret === 'number') field?.setSelectionRange(caret, caret);
     }
     if (doc.activeElement === null || doc.activeElement === doc.body) {
@@ -4493,7 +4758,17 @@ export const mountWebhooksPanel = (
     const nextDetail = detailBody();
     if (nextRows) restoreListScroll(nextRows, rosterScroll);
     if (nextDetail) restoreListScroll(nextDetail, detailScroll);
-    if (workspace && (nextRows || previousRows)) restoreListScroll(workspace.scrollRoot, pageScroll);
+    if (workspace) {
+      restoreListScroll(workspace.scrollRoot, pageScroll);
+      const target = doc.activeElement;
+      if (target && root.contains(target)) {
+        if (completed === 'delivery-open' && target.getAttribute(WEBHOOKS_PANEL_ACTION_ATTR) === 'deliveries-back') {
+          target.closest(`[${WEBHOOKS_PANEL_DELIVERIES_ATTR}]`)?.scrollIntoView({ block: 'start' });
+        } else if (completingWrite || completed === 'event-open') {
+          target.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
   };
 
   const refresh = (): Promise<void> => {
@@ -4533,8 +4808,6 @@ export const mountWebhooksPanel = (
   const onWorkspaceMediaChange = (): void => {
     if (disposed || showCreate) return;
     const editor = typingEditor(root);
-    // Finish an inline edit opened on the narrow list before adopting the desktop roster.
-    if (editor && desktopWorkspace?.matches && selectedWebhook === null) return;
     // The same inline form can move between the desktop pane and the narrow card.
     const fields = Array.from(editor?.querySelectorAll<HTMLInputElement>('input') ?? []);
     const focused = fields.findIndex((field) => field === doc.activeElement);

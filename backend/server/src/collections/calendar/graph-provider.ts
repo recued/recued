@@ -52,7 +52,7 @@ import {
 } from '../../provider-pagination-guard.js';
 
 import { inviteUidFromExchangeId } from './exchange-invite-uid.js';
-import { calendarSyncFailureOf, listedWindow } from './provider.js';
+import { calendarSyncFailureOf, listedWindow, windowMoveMs } from './provider.js';
 import type {
   CalendarBookingAvailability,
   CalendarProvider,
@@ -88,7 +88,9 @@ import {
   type ProviderPollScheduler,
   type ProviderPollStop,
 } from '../draining-interval.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
+import { htmlShownText } from '../../shown-text/shown-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Config
@@ -318,15 +320,12 @@ const mapReminders = (
   return [{ method: 'popup', minutes: event.reminderMinutesBeforeStart }];
 };
 
-const stripHtml = (html: string): string =>
-  html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-
 const extractDescription = (event: GraphCalEvent): string | undefined => {
   const body = event.body;
   if (body?.content) {
     if (body.contentType === 'html') {
-      const stripped = stripHtml(body.content);
-      return stripped.length > 0 ? stripped : undefined;
+      const shown = htmlShownText(body.content);
+      return shown.length > 0 ? shown : undefined;
     }
     return body.content;
   }
@@ -487,7 +486,7 @@ export const createGraphCalProvider = (
   const nowOf = (): number => opts.now?.() ?? Date.now();
 
   let lastSuccessfulSyncAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
   let accessToken = '';
   let pollStop: ProviderPollStop | null = null;
@@ -526,8 +525,8 @@ export const createGraphCalProvider = (
    *  and replaced only on a 410, so an event past that window's end was never
    *  seen by a poll again. Ninety days after enrolment no new meeting arrived
    *  but through a restart's scan, and none deleted was removed. Due again once
-   *  half the forward horizon (at least a day) has passed, or when the window
-   *  is not on record: a link seeded before this rule. */
+   *  the window has moved a week (`windowMoveMs`), or when it is not on record:
+   *  a link seeded before this rule. */
   const readDeltaWindow = async (calendarId: string): Promise<{ start?: string; end?: string; seeded_at?: unknown } | null> => {
     const raw = await opts.accountStore.get(deltaWindowKey(calendarId));
     if (!raw) return null;
@@ -537,8 +536,7 @@ export const createGraphCalProvider = (
   const deltaWindowDue = async (calendarId: string, now: number): Promise<boolean> => {
     const seededAt = (await readDeltaWindow(calendarId))?.seeded_at;
     if (typeof seededAt !== 'number' || !Number.isFinite(seededAt)) return true;
-    const reseedAfterMs = Math.max(86_400_000, (opts.config.expansion_future_days * 86_400_000) / 2);
-    return now - seededAt >= reseedAfterMs;
+    return now - seededAt >= windowMoveMs(opts.config.expansion_future_days);
   };
 
   const ensureToken = async (force: boolean): Promise<string | undefined> => {
@@ -557,7 +555,7 @@ export const createGraphCalProvider = (
   };
 
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, {
       err: err instanceof Error ? err.message : String(err),
     });
@@ -1311,7 +1309,7 @@ export const createGraphCalProvider = (
     health(): CalendarProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize,
         pending_series_expansions: 0,
       };

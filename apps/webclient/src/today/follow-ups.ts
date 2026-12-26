@@ -1,5 +1,5 @@
 import { mailFollowUpHref, mailFollowUpTimeHref, mailFollowUpLabel, type MailFollowUp, type MailFollowUpCursor } from '@recued/contracts';
-import { e, renderActionIcon } from '@recued/ui-shared';
+import { e, formatClientDateTime, renderActionIcon } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { readFollowUpPage, followUpNeedsAttention, followUpResultHref, type MailFollowUpListCaller } from '../mail/mail-follow-up-search.js';
 
@@ -9,7 +9,7 @@ const ROW = 'data-today-follow-up';
 const TIMING = 'data-today-follow-up-timing';
 type FollowUpFocus = { row: string | null; control: string };
 
-const time = (at: number) => `<time datetime="${new Date(at).toISOString()}">${e(new Date(at).toLocaleString())}</time>`;
+const time = (at: number) => `<time datetime="${new Date(at).toISOString()}">${e(formatClientDateTime(at, { includeSeconds: false }))}</time>`;
 
 const renderWatch = (watch: MailFollowUp, compact: boolean, expanded: boolean): string => {
   const href = e(followUpResultHref(watch));

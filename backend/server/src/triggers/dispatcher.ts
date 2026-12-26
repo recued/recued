@@ -51,6 +51,7 @@ import type { NotificationMessage } from '@recued/notification';
 import { presentAutomationFailure } from '../automation-failure.js';
 import {
   decideAutomationFailure,
+  describeFilesUnsavedNotice,
   type AutomationUnitRef,
 } from '../automation-failure-reporter.js';
 import { selectTriggerEvent, triggerEventRejection, isTriggerRunOutcomeLoop } from '../automation-start-decisions.js';
@@ -102,6 +103,8 @@ export type TriggerRunOutcome =
       held?: true;
       /** The recipe's own trigger gate declined to act. */
       declined?: true;
+      /** D-348 §8.7 — completed, with this many files it was to save left unsaved (`filesUnsavedOf`). */
+      files_unsaved?: number;
     };
 
 /** How a started fire ended here — the `trigger_fired` entry's `detail`. */
@@ -200,6 +203,9 @@ export interface EventTriggerDispatcherDeps {
    *  an episode, and the disarm. Absent ⇒ failures are recorded on the trigger
    *  row and reach nobody, which is the pre-D-268 behaviour. */
   onAutomationFailure?: (notice: NotificationMessage, unit: AutomationUnitRef) => void;
+  /** D-268 — the trigger's automation as the app names it (`automationNameOf`), for its notices. Absent, or
+   *  undefined, ⇒ they name the recipe id. */
+  automationName?: (trigger: EventTrigger) => string | undefined;
   /** D-315 §6.4 — told of every fire its `trigger_fired` entry records. The
    *  mail facts list links a run to the EMAIL that caused it through this: the
    *  entry names only the record, which for a fact is the thing, shared by
@@ -340,11 +346,21 @@ export const createEventTriggerDispatcher = (
     errorsByTrigger.delete(trigger_id);
   };
 
-  const unitOf = (trigger: EventTrigger): AutomationUnitRef => ({
-    kind: 'trigger',
-    id: trigger.trigger_id,
-    recipe_id: trigger.recipe_id,
-  });
+  const unitOf = (trigger: EventTrigger): AutomationUnitRef => {
+    let name: string | undefined;
+    try {
+      name = deps.automationName?.(trigger);
+    } catch {
+      // A name that could not be read leaves the recipe id, as before; the notice still goes.
+      name = undefined;
+    }
+    return {
+      kind: 'trigger',
+      id: trigger.trigger_id,
+      recipe_id: trigger.recipe_id,
+      ...(name !== undefined && name !== '' ? { name } : {}),
+    };
+  };
 
   /** D-268 — classify one failed fire, move the 24h counter, and hand the owner
    *  the one notice this episode owes.
@@ -600,6 +616,17 @@ export const createEventTriggerDispatcher = (
             ? 'declined'
             : 'completed',
       );
+      // D-348 §8.7 (ruled 2026-12-20) — it completed, but some files it was to save were not: the owner hears of it
+      // once for this run, and nothing moves toward stopping the trigger.
+      const unsaved = outcome !== undefined && 'files_unsaved' in outcome ? outcome.files_unsaved ?? 0 : 0;
+      if (unsaved > 0) {
+        const unit = unitOf(trigger);
+        try {
+          deps.onAutomationFailure?.(describeFilesUnsavedNotice({ unit, unsaved, run_id: runId }), unit);
+        } catch {
+          // Telling the owner is best-effort, as for a failure's notice.
+        }
+      }
       return true;
     } catch (err) {
       // ⛔ NOT RUN IS NOT FAILED. No `last_error`, no count toward the cap, no
@@ -804,6 +831,10 @@ export const createEventTriggerDispatcher = (
         const driver = deps.getPreapprovalDriver?.();
         const trigger = deps.getPreapprovalDriver ? deps.store.get(subscribed.trigger_id) : subscribed;
         if (!trigger) return;
+        // A case event belongs only to the exact user rule captured at the milestone.
+        // Broad collection and catch-all subscriptions must never receive one.
+        if (incoming.platform === 'case' && (trigger.origin !== 'user' || trigger.trigger_id !== incoming.record?.trigger_id
+          || trigger.pattern !== eventPath(incoming.platform, incoming.slug, incoming.entity_type, incoming.event_kind))) return;
         // Older installed copies of the document matcher also subscribe to every
         // new file. A targeted upload already has a destination. Keep the event
         // available to scanners and other file consumers.
@@ -902,7 +933,16 @@ export const createEventTriggerDispatcher = (
             if (trace) reportTrace(trace, traceSkip('vault_locked'));
             return;
           }
-          candidate = driver.captureTrigger(trigger, event) ?? undefined;
+          try {
+            candidate = driver.captureTrigger(trigger, event) ?? undefined;
+          } catch (error) {
+            // The bus drops what a listener throws, so the event would be gone with nothing said: no run, no error on
+            // the automation, no line in its trace (2026-12-24). It is a start that failed, and says so as one.
+            void settle(trigger, event, () => Promise.reject(error), trace).catch((unsaid) => {
+              console.warn('[event-triggers] a failed start could not be recorded', unsaid);
+            });
+            return;
+          }
           if (!candidate) {
             if (trace) reportTrace(trace, traceSkip('not_admitted'));
             return;
@@ -1021,7 +1061,14 @@ export const createEventTriggerDispatcher = (
       if (!matchesTriggerDispatchFilter(trigger, { record_id: event.record_id, at: event.at, platform: event.platform,
         slug: event.slug, entity_type: event.entity_type, prev: event.prev, record: event.record, changed_fields: event.changed_fields })) return true;
       const driver = deps.getPreapprovalDriver?.();
-      const candidate = driver?.captureTrigger(trigger, event);
+      let candidate: object | null | undefined;
+      try {
+        candidate = driver?.captureTrigger(trigger, event);
+      } catch (error) {
+        // As for an event off the bus: a start that failed says so, and the revision is delivered again.
+        await settle(trigger, event, () => Promise.reject(error));
+        return false;
+      }
       if (driver && !candidate) return true;
       let entered = false;
       const settled = await settle(trigger, event, async () => {

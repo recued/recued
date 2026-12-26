@@ -22,6 +22,7 @@ if (new URLSearchParams(location.search).has('automation')) {
       return { dishes: Array.isArray(result?.dishes) ? result.dishes : [] };
     },
     schedulesCreateCaller: args => call('schedules.create', args),
+    autoRunListCaller: async () => ({ entries: [] }),
     schedulesListCaller: async () => {
       const result = await call('schedules.list', {});
       return { schedules: Array.isArray(result?.schedules) ? result.schedules : [] };

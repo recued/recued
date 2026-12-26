@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type {
   RecordsDuplicateList, RecordsDuplicateListRequest, RecordsDuplicateMergeRequest, RecordsDuplicateReceipt,
   RecordsDuplicateReview, RecordsDuplicateReviewRequest, RecordsDuplicateScope, RecordsDuplicateUndoRequest,
@@ -187,7 +188,7 @@ export const openRecordsDuplicates = (doc: Document, scope: RecordsDuplicateScop
         const list = node('ul');
         for (const receipt of results.history) {
           const row = node('li');
-          const date = new Date(receipt.merged_at).toLocaleString();
+          const date = formatClientDateTime(receipt.merged_at);
           row.append(node('strong', `Merged into ${receipt.kept_label ?? receipt.kept_id}`),
             node('p', `${date} · Merged record ${receipt.removed_id}`));
           if (receipt.undone_at !== undefined) row.append(node('p', 'Undone'));

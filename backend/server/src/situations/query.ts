@@ -4,7 +4,7 @@ import { PROSE_FUNCTION_WORDS } from '@recued/middleware-prompt-cache';
 import { SITUATION_TOOL_MAX_ITEMS } from '@recued/contracts';
 import type {
   SituationCluster, SituationDimension, SituationFact, SituationItem,
-  SituationQuery, SituationReason, SituationRef, SituationResult, SituationVerdict, SituationWindow,
+  SituationQuery, SituationReason, SituationRef, SituationResult, SituationTargetDay, SituationVerdict, SituationWindow,
   Sphere,
 } from '@recued/contracts';
 import type { ReadGrantChecker } from '../read-grant-checker.js';
@@ -58,7 +58,7 @@ const KEYWORD_HIT_BONUS = 500;
 /** A source holds more records than one read may. The owner keeps the rest of
  * the result with the source named in `partial`; a scoped contract is refused,
  * so no partial result or private count reaches it. */
-export class SituationScanBoundError extends Error {}
+export class SituationScanBoundError extends Error { readonly code = 'BAD_INPUT'; }
 export interface SituationLinks { refs: readonly SituationRef[]; subjects: readonly SituationRef[]; related: readonly SituationRef[] }
 /** §6.3 — how an indexed read finds a source's records. Every method may name
  * more records than a read needs, never fewer. */
@@ -83,12 +83,24 @@ export interface SituationSource {
   /** Called only after BOTH source grants pass. No private count escapes.
    * With `only`, it reads just those records, named by their facts' `ref.id`. */
   read(query: SituationQuery, signal?: AbortSignal, context?: SituationReadContext, only?: ReadonlySet<string>): Promise<readonly SituationFact[]> | readonly SituationFact[];
+  /** 2026-12-25 — what it brings to a question about a day, in the words a read names what it looked at with
+   *  (`SituationResult.looked_at`); absent for one that is not about a day. */
+  covers?: string;
   /** Without an index the source is read whole. */
   index?: SituationSourceIndex;
   /** Extra source-owned retrieval text. Built fresh behind source grants for
    * each query; it explains text relevance without changing saved facts. */
   textMatcher?(query: SituationQuery): { candidates: Iterable<string>; matches(fact: SituationFact): boolean; keywordHits?(fact: SituationFact): number };
+  /** 2026-12-25 — the asset source's pursuits still worked toward whose own target date is one of these days, the soonest
+   *  first, each milestone with its pursuit: read only for a question about a time, behind the source's grants. */
+  targetDays?(days: SituationDays): ReadonlyArray<{ ref: SituationRef; pursuit: string; on: string; private?: true; of?: { ref: SituationRef; name: string } }>;
+  /** 2026-12-23 (D-342 §97) — the task source's open tasks with a due day ahead of the day's own, for none of the pursuits
+   *  `listed` names, the soonest first: read only on a read that lists pursuits, behind the source's grants. */
+  ahead?(query: SituationQuery, listed: ReadonlySet<string>)
+    : ReadonlyArray<NonNullable<SituationResult['tasks_ahead']>[number] & { ref: SituationRef }>;
 }
+/** The first and the last day a read covers, both included, on the reader's clock. */
+export interface SituationDays { first: string; last: string }
 export interface SituationReadContext {
   grants: ReadGrantChecker;
   /** Owner may see unknown spheres. A scoped door must declare its spheres. */
@@ -98,6 +110,11 @@ export interface SituationReadContext {
   spheres?: readonly Sphere[];
   referenceSphere?: (ref: SituationRef) => Sphere | undefined;
   last_time_opted_in?: boolean;
+  /** 2026-12-25 — host-only: the result names what it read (`looked_at`), for a caller that will answer from it: of the
+   *  sources read, those this says yes to. */
+  names_as_read?: (collection: string) => boolean;
+  /** 2026-12-25 — host-only: the same reads' days, for the pursuits whose own date is one of them (`target_days`). */
+  days_read?: SituationDays;
   memoryAllowed?: (cluster: SituationCluster) => boolean;
   /** Host-only view policy, after grants and the inference limit, before item
    * and cluster caps. Return a reordered subset of supplied objects, or null. */
@@ -117,6 +134,9 @@ export interface SituationReadContext {
   peekPursuitSteps?: true;
   signal?: AbortSignal;
 }
+/** The owner reading their own records in the app: every source, nothing fenced. */
+export const ownerReadContext: SituationReadContext = { owner: true,
+  grants: { isVerbOpGranted: () => true, isCollectionReadGranted: () => true, isTopicReadGranted: () => true } };
 export interface SituationQueryDeps {
   sources: readonly SituationSource[];
   now?: () => number;
@@ -202,6 +222,8 @@ const itemOf = (fact: SituationFact, reasons: Set<SituationReason>, query: Situa
   ...(fact.part_of ? { part_of: fact.part_of } : {}),
   // 2026-12-06 (D-342 §39) — a milestone's date and the days left to it.
   ...(fact.milestone ? { milestone: fact.milestone } : {}),
+  // 2026-12-23 (D-342 §96) — a pursuit's open tasks with a due day, the soonest first.
+  ...(fact.open_tasks ? { open_tasks: fact.open_tasks } : {}),
   ...(fact.context ? { context: fact.context } : {}),
   ...tripOf(fact.trip),
 });
@@ -221,6 +243,11 @@ export const createSituationQuery = (deps: SituationQueryDeps) => async (
    * out, and nothing derived from it outlives it. */
   const isOver = (fact: SituationFact): boolean => fact.valid_until !== undefined && fact.valid_until <= current;
   const asksThePast = ((query.surface ?? 'tool') === 'tool' || context.throughTheDay === true) && window.from < current;
+  /** 2026-12-25 — what will be over before the time asked about begins is not due in it: asked about a day three weeks
+   * off, the tool gave every event, booking and birthday until then, each `near` or `outside`. What stays to be done (a
+   * task, a promise, a bill) has no end, and is due until it is done. The suggestions' own run is read as it was. */
+  const asksAhead = (query.surface ?? 'tool') === 'tool' && query.include_pursuits !== true && window.from > current;
+  const isOverByThen = (fact: SituationFact): boolean => asksAhead && fact.valid_until !== undefined && fact.valid_until <= window.from;
   // A record read from email is `derived` too, so basis cannot tell a record from a
   // check; checks come only from `relate`, which drops every one that is over.
   const inAskedPast = (fact: SituationFact): boolean => asksThePast && fact.when !== undefined && intersects(fact.when, window);
@@ -369,9 +396,12 @@ export const createSituationQuery = (deps: SituationQueryDeps) => async (
     if (!clock.represents) continue;
     const canonicalKey = refKey(clock.represents); const canonical = factsById.get(canonicalKey);
     if (!canonical || canonical === clock) continue;
+    // 2026-12-25 — an event keeps its own hours. Its yearly clock knows the day alone, so a residents' meeting held every year at
+    //   18:00 stood as "All day" on Today, in the morning's message and in what Chat was told.
+    const dated = canonical.ref.collection === 'calendar' ? canonical : clock;
     factsById.set(canonicalKey, { ...canonical,
-      when: clock.when ?? canonical.when, act_by: clock.act_by ?? canonical.act_by,
-      ...(clock.when_day ? { when_day: clock.when_day } : {}),
+      when: dated.when ?? canonical.when, act_by: clock.act_by ?? canonical.act_by,
+      ...(dated.when_day ? { when_day: dated.when_day } : {}),
       consequence: canonical.consequence === 'floor' || clock.consequence === 'floor' ? 'floor' : 'routine',
       subjects: uniqueRefs([...canonical.subjects, ...clock.subjects]), related: uniqueRefs([...canonical.related, ...clock.related]),
       evidence: [...canonical.evidence, ...clock.evidence], missing: canonical.missing || clock.missing,
@@ -422,7 +452,7 @@ export const createSituationQuery = (deps: SituationQueryDeps) => async (
     const state = fact.kind === 'asset_state';
     // D-342 §5 — a pursuit is what the owner is working toward, beside the window: never due either.
     const pursuit = fact.kind === 'pursuit';
-    const due = !state && !pursuit && !over && situationDue(fact, window);
+    const due = !state && !pursuit && !over && !isOverByThen(fact) && situationDue(fact, window);
     const named = querySubjects.has(refKey(fact.ref)) || fact.subjects.some(ref => querySubjects.has(refKey(ref)))
       || Boolean(query.place && fact.place?.key === query.place.key)
       || fact.people.some(id => askedIds.has(id) || namedIds.has(id))
@@ -547,7 +577,8 @@ export const createSituationQuery = (deps: SituationQueryDeps) => async (
   // One tool call returns at most SITUATION_TOOL_MAX_ITEMS items, best first. A group it cuts
   // counts the rest in its own `omitted`, as the result's `omitted` counts every match not shown.
   let room = SITUATION_TOOL_MAX_ITEMS;
-  const visibleClusters = !tool ? context.everyItem ? clusters : clusters.slice(0, Math.min(query.surface === 'push' ? 2 : 5, query.limit_clusters ?? 5))
+  // A push names two groups of its day, and two that need something now though their own day is ahead.
+  const visibleClusters = !tool ? context.everyItem ? clusters : clusters.slice(0, Math.min(query.surface === 'push' ? 4 : 5, query.limit_clusters ?? 5))
     : clusters.slice(0, query.limit_clusters ?? clusters.length).flatMap(cluster => {
       if (room <= 0) return [];
       const items = cluster.items.slice(0, room); room -= items.length;
@@ -569,7 +600,28 @@ export const createSituationQuery = (deps: SituationQueryDeps) => async (
     if (involved.size < 2) continue;
     ambiguous.push({ name: person.entry, choices: uniqueRefs(picked.filter(fact => fact.people.some(id => involved.has(id))).map(fact => fact.ref)) });
   }
-  return { clusters: visibleClusters.map(({ score: _score, ...cluster }) => cluster),
+  // 2026-12-23 (D-342 §97; the owner chose "Mornings see all dated tasks") — a read that lists pursuits gets the owner's
+  //   dated tasks ahead, for none of the pursuits it lists, behind the task source's grants and the door's spheres; first,
+  //   so a read cut to fit still has them (the due list goes before them, `withSituationDue`).
+  const listed = new Set(visibleClusters.flatMap(cluster => cluster.items
+    .flatMap(item => item.kind === 'pursuit' ? [item.ref.id] : [])));
+  const sphereOf = (ref: SituationRef): Sphere | undefined => context.referenceSphere?.(ref);
+  const refAllowed = (ref: SituationRef): boolean => context.owner || context.all_spheres === true
+    || ((sphere: Sphere | undefined) => sphere !== undefined && context.spheres?.includes(sphere) === true)(sphereOf(ref));
+  const tasksAhead = query.include_pursuits !== true ? [] : sources.flatMap(source => source.ahead?.(query, listed) ?? [])
+    .filter(task => refAllowed(task.ref)).map(({ ref: _ref, ...task }) => task);
+  // 2026-12-25 — and one of a time, the pursuits whose own date is in it, behind the asset source's grants and the door's
+  //   spheres; a milestone's pursuit by its own.
+  const { days_read } = context;
+  const targetDays = days_read === undefined ? [] : sources.flatMap(source => source.targetDays?.(days_read) ?? [])
+    .filter(({ ref }) => refAllowed(ref)).map(({ pursuit, of, on, private: hidden }): SituationTargetDay => ({ pursuit,
+      ...(of && refAllowed(of.ref) ? { milestone_of: of.name } : {}), on, ...(hidden ? { private: true as const } : {}) }));
+  return { ...(tasksAhead.length ? { tasks_ahead: tasksAhead } : {}),
+    // Only a source this caller may read, and that finished: one named in `partial` was not read whole.
+    ...(context.names_as_read ? { looked_at: sources.flatMap(source => source.covers && !partial.has(source.collection)
+      && context.names_as_read!(source.collection) ? [source.covers] : []) } : {}),
+    ...(targetDays.length ? { target_days: targetDays } : {}),
+    clusters: visibleClusters.map(({ score: _score, ...cluster }) => cluster),
     omitted: picked.length - visibleClusters.reduce((sum, cluster) => sum + cluster.items.length, 0), ambiguous,
     ...(partial.size ? { partial: [...partial].sort() } : {}) };
 };

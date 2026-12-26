@@ -1,273 +1,123 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1050" viewBox="0 0 1440 1050" role="img" aria-labelledby="title desc">
-  <title id="title">Recued control-plane diagram</title>
-  <desc id="desc">Recued sits as a local control plane between your own systems, the people who reach you, outside AI agents, and AI providers. The server runs on your machine, encrypted at rest. It holds your data (mail, calendar, files, contacts, tasks, notes, CRM, the things you own, memory and timeline) and runs jobs of its own: a chat you reach in the app, by email, in Slack or Telegram, and recipes that run by hand, on a schedule, or when something happens. Agents, people and Recued's own jobs all pass one gate: a contract holds one key and grants nothing until you choose, unknown callers fail closed, and one master pause halts everything. AI writes ask you first, in the app, by email, Slack or Telegram, one at a time, per batch, or per session, and every call is logged before it runs. Account keys stay on your server or a broker you pick, never in Recued's cloud. AI calls round-trip through an LLM boundary with personal data aliased before it leaves and restored locally. Running work can be watched, killed, or paused.</desc>
-  <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#f8fafc"/>
-      <stop offset="1" stop-color="#eef2f7"/>
-    </linearGradient>
-    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="124%">
-      <feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="#0f172a" flood-opacity="0.07"/>
-    </filter>
-    <style>
-      .ink   { fill: #0f172a; }
-      .muted { fill: #475569; }
-      .soft  { fill: #64748b; }
-      .brand { fill: #c1440e; }
-      .accent{ fill: #0e7490; }
-      .ok    { fill: #15803d; }
-      .warn  { fill: #b45309; }
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="795" viewBox="0 0 1060 795" role="img" aria-labelledby="t d">
+<title id="t">Recued holds the boundary</title>
+<desc id="d">Who asks: you, your AI apps, people who reach you, customers, other Recued servers, and Recued’s own work. Every call passes one gate on your own machine, in this order: contract, your yes, record, run. What it reaches: your data, your accounts, the people you write to, your computer and home, and AI models, where known names are swapped first.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Liberation Sans",sans-serif}.b{font-weight:600}.panel,.gate{stroke-width:2}.i{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.l{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.dash{stroke-dasharray:5 5}.bg{fill:#f8fafc}.num{fill:#ffffff}.card{fill:#ffffff;stroke:#d9dde3}.panel{fill:#ffffff;stroke:#0e7490}.sunk{fill:#f1f5f8;stroke:#e2e6ea}.tile{fill:#ecf7fa;stroke:#bfe0e8}.gate{fill:#fff6ec;stroke:#ea580c}text.strong,.f-strong{fill:#18181b}.s-strong{stroke:#18181b}text.body,.f-body{fill:#3f3f46}.s-body{stroke:#3f3f46}text.muted,.f-muted{fill:#62626b}.s-muted{stroke:#62626b}text.teal,.f-teal{fill:#0e7490}.s-teal{stroke:#0e7490}text.green,.f-green{fill:#15803d}.s-green{stroke:#15803d}text.orange,.f-orange{fill:#b3410c}.s-orange{stroke:#b3410c}text.amber,.f-amber{fill:#b45309}.s-amber{stroke:#b45309}text.go,.f-go{fill:#16a34a}.s-go{stroke:#16a34a}text.learn,.f-learn{fill:#f59e0b}.s-learn{stroke:#f59e0b}text.stop,.f-stop{fill:#dc2626}.s-stop{stroke:#dc2626}@media (prefers-color-scheme:dark){.bg{fill:#09090b}.num{fill:#2b1a0e}.card{fill:#1a1a1e;stroke:#3a3a41}.panel{fill:#151518;stroke:#22a7bb}.sunk{fill:#232328;stroke:#3a3a41}.tile{fill:#10282e;stroke:#1f5563}.gate{fill:#2b1a0e;stroke:#f97316}text.strong,.f-strong{fill:#fafafa}.s-strong{stroke:#fafafa}text.body,.f-body{fill:#d4d4d8}.s-body{stroke:#d4d4d8}text.muted,.f-muted{fill:#a4a4ad}.s-muted{stroke:#a4a4ad}text.teal,.f-teal{fill:#35c6da}.s-teal{stroke:#35c6da}text.green,.f-green{fill:#4ade80}.s-green{stroke:#4ade80}text.orange,.f-orange{fill:#fdba74}.s-orange{stroke:#fdba74}text.amber,.f-amber{fill:#fbbf24}.s-amber{stroke:#fbbf24}text.go,.f-go{fill:#4ade80}.s-go{stroke:#4ade80}text.learn,.f-learn{fill:#fbbf24}.s-learn{stroke:#fbbf24}text.stop,.f-stop{fill:#f87171}.s-stop{stroke:#f87171}}</style>
+<rect class="bg" width="1060" height="795" rx="14"/>
+<text x="24" y="47.3" class="strong b" font-size="25">Recued holds the boundary</text>
+<text x="24" y="71.5" class="body" font-size="14.5">Whoever asks, every call passes one gate on your own machine. Only then does it reach your accounts, your files or an AI model.</text>
+<text x="24" y="110.5" class="teal b" font-size="14.5">Who asks</text>
+<text x="778" y="110.5" class="green b" font-size="14.5">What it reaches</text>
+<rect class="card" x="24" y="122" width="258" height="117.8" rx="12"/>
+<g class="i s-teal" transform="translate(38 135) scale(0.75)"><circle cx="12" cy="8" r="4"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></g>
+<text x="64" y="150" class="strong b" font-size="15">You</text>
+<text x="38" y="170.6" class="muted" font-size="12.5">Ask, approve or stop it from anywhere.</text>
+<text x="38" y="192.6" class="body" font-size="12.5">In the web app and on your phone, by</text><text x="38" y="209.6" class="body" font-size="12.5">email, in Slack, Telegram or Discord.</text>
+<rect class="card" x="24" y="252.8" width="258" height="151.8" rx="12"/>
+<g class="i s-teal" transform="translate(38 265.8) scale(0.75)"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></g>
+<text x="64" y="280.7" class="strong b" font-size="15">Your AI apps</text>
+<text x="38" y="301.4" class="muted" font-size="12.5">One contract each. It grants nothing</text><text x="38" y="318.4" class="muted" font-size="12.5">until you choose.</text>
+<text x="38" y="340.4" class="body" font-size="12.5">Claude Code, Claude Desktop, Codex,</text><text x="38" y="357.4" class="body" font-size="12.5">Cursor, Cline, Gemini CLI, OpenClaw,</text><text x="38" y="374.4" class="body" font-size="12.5">or any other MCP app.</text>
+<rect class="card" x="24" y="417.5" width="258" height="151.8" rx="12"/>
+<g class="i s-teal" transform="translate(38 430.5) scale(0.75)"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4m-7 8 2 2 4-4"/></g>
+<text x="64" y="445.5" class="strong b" font-size="15">People who reach you</text>
+<text x="38" y="466.1" class="muted" font-size="12.5">On pages and links you share. What</text><text x="38" y="483.1" class="muted" font-size="12.5">they send waits for you.</text>
+<text x="38" y="505.1" class="body" font-size="12.5">Bookings, waitlists, intake forms, file</text><text x="38" y="522.1" class="body" font-size="12.5">drops, quotes and sign-offs, polls,</text><text x="38" y="539.1" class="body" font-size="12.5">sign-ups, checklists.</text>
+<rect class="card" x="24" y="582.3" width="258" height="134.8" rx="12"/>
+<g class="i s-teal" transform="translate(38 595.3) scale(0.75)"><path d="m3 9 1-4h16l1 4v1a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0Z"/><path d="M5 13v8h14v-8M10 21v-5h4v5"/></g>
+<text x="64" y="610.2" class="strong b" font-size="15">Customers and peers</text>
+<text x="38" y="630.9" class="muted" font-size="12.5">Sell access through your own Stripe.</text><text x="38" y="647.9" class="muted" font-size="12.5">Recued takes no cut.</text>
+<text x="38" y="669.9" class="body" font-size="12.5">Paid tools, and questions from</text><text x="38" y="686.9" class="body" font-size="12.5">another Recued.</text>
+<rect class="card" x="778" y="122" width="258" height="139" rx="12"/>
+<g class="i s-green" transform="translate(792 135) scale(0.75)"><path d="M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2"/></g>
+<text x="818" y="150" class="strong b" font-size="15">Your accounts</text>
+<text x="792" y="170.6" class="muted" font-size="12.5">Keys stay on your server, or with a</text><text x="792" y="187.6" class="muted" font-size="12.5">broker you pick.</text>
+<text x="792" y="209.6" class="body" font-size="12.5">Mail, calendar, CRM, accounting,</text><text x="792" y="226.6" class="body" font-size="12.5">payments, cloud files, shops, or any</text><text x="792" y="243.6" class="body" font-size="12.5">other API or MCP server.</text>
+<rect class="card" x="778" y="274" width="258" height="105" rx="12"/>
+<g class="i s-green" transform="translate(792 287) scale(0.75)"><path d="m21 3-7 18-4-7-7-4 18-7ZM10 14 21 3"/></g>
+<text x="818" y="302" class="strong b" font-size="15">People you write to</text>
+<text x="792" y="322.6" class="muted" font-size="12.5">With your yes, or by your own rule.</text>
+<text x="792" y="344.6" class="body" font-size="12.5">By email, in Slack or Discord, by text</text><text x="792" y="361.6" class="body" font-size="12.5">message, or with a link you share.</text>
+<rect class="card" x="778" y="392" width="258" height="122" rx="12"/>
+<g class="i s-green" transform="translate(792 405) scale(0.75)"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></g>
+<text x="818" y="420" class="strong b" font-size="15">Your computer and home</text>
+<text x="792" y="440.6" class="muted" font-size="12.5">Only sites and programs you allow.</text>
+<text x="792" y="462.6" class="body" font-size="12.5">Web pages in your own browser,</text><text x="792" y="479.6" class="body" font-size="12.5">command-line tools, coding agents,</text><text x="792" y="496.6" class="body" font-size="12.5">Office files, smart home.</text>
+<rect class="card" x="778" y="527" width="258" height="190" rx="12"/>
+<g class="i s-green" transform="translate(792 540) scale(0.75)"><path d="M12 3c.8 5 3.2 7.5 9 9-5.8 1.5-8.2 4-9 9-.8-5-3.2-7.5-9-9 5.8-1.5 8.2-4 9-9Z"/></g>
+<text x="818" y="555" class="strong b" font-size="15">AI models</text>
+<text x="792" y="575.6" class="muted" font-size="12.5">Known names, emails and</text><text x="792" y="592.6" class="muted" font-size="12.5">addresses are swapped first, and</text><text x="792" y="609.6" class="muted" font-size="12.5">put back on your server.</text>
+<rect class="sunk" x="792" y="620" width="90.3" height="24" rx="6"/>
+<text x="801" y="637.1" class="strong b" font-size="12.5">Maya Quinn</text>
+<path class="l s-amber" d="M889.3 632h16"/>
+<path class="l s-amber" d="M900.3 627L905.3 632L900.3 637"/>
+<rect class="gate" x="912.3" y="620" width="71.6" height="24" rx="6"/>
+<text x="921.3" y="637.1" class="orange b" font-size="12.5">Person 1</text>
+<text x="792" y="665.6" class="body" font-size="12.5">A local model, your API keys, a</text><text x="792" y="682.6" class="body" font-size="12.5">plan you already have like</text><text x="792" y="699.6" class="body" font-size="12.5">ChatGPT, or free tiers.</text>
+<path class="l s-teal" d="M282 180.9H287Q296 180.9 296 189.9V640.6Q296 649.6 287 649.6H282"/>
+<path class="l s-teal" d="M282 328.6H296"/>
+<path class="l s-teal" d="M282 493.4H296"/>
+<path class="l s-teal" d="M296 422H311"/>
+<path class="l s-teal" d="M306 417L311 422L306 427"/>
+<path class="l s-green" d="M748 394.3H763"/>
+<path class="l s-green" d="M775 191.5H772Q763 191.5 763 200.5V444Q763 453 772 453H775"/>
+<path class="l s-green" d="M763 326.5H775"/>
+<path class="l s-green" d="M770 186.5L775 191.5L770 196.5"/>
+<path class="l s-green" d="M770 321.5L775 326.5L770 331.5"/>
+<path class="l s-green" d="M770 448L775 453L770 458"/>
+<path class="l s-amber dash" d="M751 469.5H747Q756 469.5 756 478.5V613Q756 622 765 622H775"/>
+<path class="l s-amber" d="M770 617L775 622L770 627"/>
+<path class="l s-amber" d="M756 464.5L751 469.5L756 474.5"/>
+<rect class="panel" x="328" y="122" width="404" height="595" rx="16"/>
+<text x="346" y="154.7" class="strong b" font-size="19">Recued</text>
+<text x="714" y="153.6" class="teal b" font-size="13" text-anchor="end">on your own machine</text>
+<text x="346" y="184" class="strong b" font-size="14">Its own work</text>
+<text x="346" y="202.6" class="muted" font-size="12.5">When you ask, on a schedule, or when something happens.</text>
+<rect class="tile" x="346" y="216" width="67" height="29" rx="8"/>
+<g class="i s-teal" transform="translate(354 222.5) scale(0.667)"><path d="M21 11a8 8 0 0 1-8 8H7l-4 3V7a4 4 0 0 1 4-4h6a8 8 0 0 1 8 8Z"/><path d="M7 8h10M7 12h7"/></g>
+<text x="375" y="235.6" class="strong b" font-size="12.5">Chat</text>
+<rect class="tile" x="420" y="216" width="87.1" height="29" rx="8"/>
+<g class="i s-teal" transform="translate(428 222.5) scale(0.667)"><path d="M9 6h12M9 12h12M9 18h12"/><path d="m3 6 1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2"/></g>
+<text x="449" y="235.6" class="strong b" font-size="12.5">Recipes</text>
+<rect class="tile" x="514.1" y="216" width="73" height="29" rx="8"/>
+<g class="i s-teal" transform="translate(522.1 222.5) scale(0.667)"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></g>
+<text x="543.1" y="235.6" class="strong b" font-size="12.5">Goals</text>
+<rect class="tile" x="346" y="252" width="130.7" height="29" rx="8"/>
+<g class="i s-teal" transform="translate(354 258.5) scale(0.667)"><path d="M12 3c.8 5 3.2 7.5 9 9-5.8 1.5-8.2 4-9 9-.8-5-3.2-7.5-9-9 5.8-1.5 8.2-4 9-9Z"/></g>
+<text x="375" y="271.6" class="strong b" font-size="12.5">AI automations</text>
+<rect class="tile" x="483.7" y="252" width="92.4" height="29" rx="8"/>
+<g class="i s-teal" transform="translate(491.7 258.5) scale(0.667)"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></g>
+<text x="512.7" y="271.6" class="strong b" font-size="12.5">Your day</text>
+<path class="l s-teal" d="M530 298V317"/><path class="l s-teal" d="M525 312L530 317L535 312"/>
+<path class="l s-green" d="M530 527V546"/>
+<path class="l s-green" d="M525 541L530 546L535 541"/>
+<path class="l s-green" d="M525 532L530 527L535 532"/>
+<g class="i s-teal" transform="translate(346 566) scale(0.708)"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 4 18 4 18 0V5M3 12c0 4 18 4 18 0"/></g>
+<text x="371" y="580.5" class="strong b" font-size="14.5">Your data</text>
+<text x="714" y="580.1" class="teal b" font-size="12.5" text-anchor="end">encrypted at rest</text>
+<text x="346" y="600.6" class="body" font-size="12.5">Mail, calendar, files, contacts, tasks, notes, projects, bookings,</text><text x="346" y="617.6" class="body" font-size="12.5">CRM, the things you own, pursuits, memory.</text>
+<g class="i s-teal" transform="translate(346 647) scale(0.708)"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></g>
+<text x="371" y="661.5" class="strong b" font-size="14.5">Logs</text>
 
-      .panel      { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1.4; }
-      .panel-soft { fill: #f1f5f9; stroke: #e2e8f0; stroke-width: 1.4; }
-      .core       { fill: #ffffff; stroke: #0e7490; stroke-width: 2.4; }
-      .core-soft  { fill: #f0fdfa; stroke: #99f6e4; stroke-width: 1.3; }
-      .guard      { fill: #fff7ed; stroke: #fb923c; stroke-width: 1.6; }
-      .approval   { fill: #fef2f2; stroke: #fca5a5; stroke-width: 1.4; }
-      .chip       { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1.2; }
-      .chip-soft  { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1.1; }
-
-      .title    { font: 700 32px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .subtitle { font: 400 16.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .core-ttl { font: 700 25px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .label    { font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .small    { font: 400 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .chiptext { font: 500 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .tiny     { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .pill     { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-      .eyebrow  { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: 1.4px; }
-
-      .flow-local { fill: none; stroke: #15803d; stroke-width: 2.2; marker-start: url(#aGreen); marker-end: url(#aGreen); }
-      .flow-in    { fill: none; stroke: #0e7490; stroke-width: 2.4; marker-end: url(#aTeal); }
-      .flow-mcp   { fill: none; stroke: #0e7490; stroke-width: 2.4; marker-start: url(#aTeal); marker-end: url(#aTeal); }
-      .flow-ai    { fill: none; stroke: #b45309; stroke-width: 2.2; stroke-dasharray: 6 6; marker-start: url(#aAmber); marker-end: url(#aAmber); }
-    </style>
-    <marker id="aTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0e7490"/>
-    </marker>
-    <marker id="aGreen" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/>
-    </marker>
-    <marker id="aAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#b45309"/>
-    </marker>
-  </defs>
-
-  <rect width="1440" height="1050" fill="url(#bgGrad)"/>
-
-  <!-- Header -->
-  <g transform="translate(64 50)">
-    <text class="brand title" x="0" y="0" dominant-baseline="hanging">Recued holds the boundary</text>
-    <text class="subtitle muted" x="2" y="58">A local control plane between any AI, the people who reach you, and the accounts and data on machines you own.</text>
-  </g>
-
-  <!-- ================= CENTER: Recued server ================= -->
-  <rect class="core" x="470" y="128" width="500" height="738" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(470 128)">
-    <text class="accent eyebrow" x="30" y="34">LOCAL CONTROL PLANE</text>
-    <text class="ink core-ttl" x="30" y="64">Recued</text>
-    <text class="soft small" x="30" y="88">Runs on your machine, encrypted at rest. It also does jobs of its own.</text>
-
-    <!-- Your data + its own jobs -->
-    <rect class="core-soft" x="30" y="100" width="210" height="140" rx="10"/>
-    <text class="ink label" x="48" y="130">Your data</text>
-    <text class="muted small" x="48" y="158">Mail · calendar · files</text>
-    <text class="muted small" x="48" y="180">contacts · tasks · notes</text>
-    <text class="muted small" x="48" y="202">CRM · things you own</text>
-    <text class="muted small" x="48" y="224">memory + timeline</text>
-
-    <rect class="core-soft" x="260" y="100" width="210" height="140" rx="10"/>
-    <text class="ink label" x="278" y="130">Chat + recipes</text>
-    <text class="muted small" x="278" y="158">Chat in the app, by email,</text>
-    <text class="muted small" x="278" y="180">Slack or Telegram. Recipes</text>
-    <text class="muted small" x="278" y="202">run by hand, on a schedule,</text>
-    <text class="muted small" x="278" y="224">or when something happens.</text>
-
-    <!-- Gate (the throat) -->
-    <rect class="guard" x="30" y="256" width="440" height="128" rx="10"/>
-    <rect x="30" y="268" width="5" height="104" rx="2.5" fill="#c1440e"/>
-    <text class="ink label" x="52" y="288">Contracts + Gateway</text>
-    <text class="brand tiny" x="452" y="282" text-anchor="end">every call passes here</text>
-    <text class="muted small" x="52" y="318">One boundary for agents, people, and Recued's own jobs.</text>
-    <text class="muted small" x="52" y="342">A contract holds one key and grants nothing until you choose.</text>
-    <text class="muted small" x="52" y="366">Unknown callers fail closed. One master pause halts everything.</text>
-
-    <!-- Approvals + Logs -->
-    <rect class="approval" x="30" y="408" width="210" height="140" rx="10"/>
-    <text class="ink label" x="48" y="438">Approvals</text>
-    <text class="muted small" x="48" y="466">AI writes ask you first.</text>
-    <text class="muted small" x="48" y="488">Answer in the app, email,</text>
-    <text class="muted small" x="48" y="510">Slack or Telegram: one,</text>
-    <text class="muted small" x="48" y="532">a batch, or a session.</text>
-
-    <rect class="panel-soft" x="260" y="408" width="210" height="140" rx="10"/>
-    <text class="ink label" x="278" y="438">Logs — audit trail</text>
-    <text class="muted small" x="278" y="466">Allowed · denied · blocked ·</text>
-    <text class="muted small" x="278" y="488">approved — every call lands,</text>
-    <text class="muted small" x="278" y="510">recorded before it runs</text>
-
-    <!-- Governed-path band -->
-    <rect x="30" y="566" width="440" height="124" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 4"/>
-    <text class="soft tiny" x="42" y="592">THE GATE RUNS ONCE, IN ORDER</text>
-    <g>
-      <rect class="chip" x="42" y="604" width="92" height="32" rx="8"/>
-      <text class="ink tiny" x="88" y="624" text-anchor="middle">contract</text>
-      <text class="soft tiny" x="142" y="624" text-anchor="middle">›</text>
-      <rect class="chip" x="150" y="604" width="92" height="32" rx="8"/>
-      <text class="ink tiny" x="196" y="624" text-anchor="middle">ask if needed</text>
-      <text class="soft tiny" x="250" y="624" text-anchor="middle">›</text>
-      <rect class="chip" x="258" y="604" width="92" height="32" rx="8"/>
-      <text class="ink tiny" x="304" y="624" text-anchor="middle">record</text>
-      <text class="soft tiny" x="358" y="624" text-anchor="middle">›</text>
-      <rect class="chip" x="366" y="604" width="92" height="32" rx="8"/>
-      <text class="ink tiny" x="412" y="624" text-anchor="middle">run</text>
-    </g>
-    <text class="soft tiny" x="42" y="668">Writes and outward calls wait for approval. Keys decrypt only to run.</text>
-
-    <text class="soft tiny" x="30" y="710">Recued's cloud gives your server a name and a certificate.</text>
-    <text class="soft tiny" x="30" y="728">Your data never passes through it.</text>
-  </g>
-
-  <!-- ================= LEFT-TOP: Your systems ================= -->
-  <rect class="panel" x="56" y="128" width="350" height="412" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(56 128)">
-    <circle cx="26" cy="34" r="5" class="ok"/>
-    <text class="ink label" x="40" y="40">Your systems</text>
-    <text class="muted small" x="24" y="70">Reached through Connections and packs —</text>
-    <text class="muted small" x="24" y="90">scoped outbound endpoints.</text>
-
-    <g transform="translate(24 108)">
-      <rect class="chip" x="0"   y="0"   width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="25">API / OAuth</text>
-      <rect class="chip" x="168" y="0"   width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="25">Mail · Calendar</text>
-      <rect class="chip" x="0"   y="50"  width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="75">CRM · Accounting</text>
-      <rect class="chip" x="168" y="50"  width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="75">Payments</text>
-      <rect class="chip" x="0"   y="100" width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="125">Files</text>
-      <rect class="chip" x="168" y="100" width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="125">MCP servers</text>
-      <rect class="chip" x="0"   y="150" width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="175">CLI tools</text>
-      <rect class="chip" x="168" y="150" width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="175">Coding agents</text>
-      <rect class="chip" x="0"   y="200" width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="225">Notifications</text>
-      <rect class="chip" x="168" y="200" width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="225">Webhooks</text>
-    </g>
-
-    <text class="ok tiny" x="24" y="376">Keys stay on your server, or with a broker you pick —</text>
-    <text class="ok tiny" x="24" y="394">never in Recued's cloud.</text>
-  </g>
-
-  <!-- ================= LEFT-BOTTOM: Reception ================= -->
-  <rect class="panel" x="56" y="566" width="350" height="300" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(56 566)">
-    <circle cx="26" cy="34" r="5" class="accent"/>
-    <text class="ink label" x="40" y="40">Reception &amp; Messenger</text>
-    <text class="muted small" x="24" y="70">Where people, and you, reach your server.</text>
-
-    <g transform="translate(24 90)">
-      <rect class="chip" x="0"   y="0"   width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="25">Booking · intake</text>
-      <rect class="chip" x="168" y="0"   width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="25">File drop</text>
-      <rect class="chip" x="0"   y="50"  width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="75">Quotes · sign-offs</text>
-      <rect class="chip" x="168" y="50"  width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="75">Approval link</text>
-      <rect class="chip" x="0"   y="100" width="150" height="40" rx="8"/><text class="ink chiptext" x="16" y="125">Slack · Telegram</text>
-      <rect class="chip" x="168" y="100" width="150" height="40" rx="8"/><text class="ink chiptext" x="184" y="125">Email chat</text>
-    </g>
-
-    <text class="soft tiny" x="24" y="250">Requests land in your Reception inbox — writes wait</text>
-    <text class="soft tiny" x="24" y="268">for review. Visitors see declared fields only,</text>
-    <text class="soft tiny" x="24" y="286">never your private data.</text>
-  </g>
-
-  <!-- ================= RIGHT-TOP: External agents ================= -->
-  <rect class="panel" x="1034" y="128" width="350" height="370" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(1034 128)">
-    <circle cx="26" cy="34" r="5" class="accent"/>
-    <text class="ink label" x="40" y="40">External agents</text>
-    <text class="muted small" x="24" y="70">Any MCP app reaches your tools, and</text>
-    <text class="muted small" x="24" y="90">chat apps that speak the OpenAI API.</text>
-
-    <rect class="chip" x="24" y="108" width="302" height="44" rx="8"/>
-    <text class="ink chiptext" x="40" y="135">Claude Code · Claude Desktop · Codex</text>
-    <rect class="chip" x="24" y="162" width="302" height="44" rx="8"/>
-    <text class="ink chiptext" x="40" y="189">Cursor · Cline · OpenClaw · your own</text>
-    <rect class="chip" x="24" y="216" width="142" height="44" rx="8"/>
-    <text class="ink chiptext" x="40" y="243">Peer Recued</text>
-    <rect class="chip" x="184" y="216" width="142" height="44" rx="8"/>
-    <text class="ink chiptext" x="200" y="243">Customers</text>
-
-    <text class="soft tiny" x="24" y="290">They receive contracted tools —</text>
-    <text class="soft tiny" x="24" y="308">never your account keys.</text>
-    <text class="soft tiny" x="24" y="334">Sell access in tiers through your own</text>
-    <text class="soft tiny" x="24" y="352">Stripe. Recued takes no cut.</text>
-  </g>
-
-  <!-- ================= RIGHT-BOTTOM: LLM boundary ================= -->
-  <rect class="panel" x="1034" y="520" width="350" height="346" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(1034 520)">
-    <circle cx="26" cy="34" r="5" class="warn"/>
-    <text class="ink label" x="40" y="40">LLM boundary</text>
-    <text class="muted small" x="24" y="70">Chat, AI steps and background AI</text>
-    <text class="muted small" x="24" y="90">all route through policy.</text>
-
-    <rect class="guard" x="24" y="106" width="302" height="64" rx="10"/>
-    <text class="ink chiptext" x="42" y="134">PII aliased before egress</text>
-    <text class="soft tiny" x="42" y="156">Person1 · m1@d1.invalid · addresses + links</text>
-
-    <g transform="translate(24 190)">
-      <rect class="chip" x="0"   y="0" width="96" height="44" rx="8"/><text class="ink chiptext" x="48"  y="27" text-anchor="middle">Local model</text>
-      <rect class="chip" x="103" y="0" width="96" height="44" rx="8"/><text class="ink chiptext" x="151" y="27" text-anchor="middle">BYOK slots</text>
-      <rect class="chip" x="206" y="0" width="96" height="44" rx="8"/><text class="ink chiptext" x="254" y="27" text-anchor="middle">Free pool</text>
-    </g>
-
-    <text class="soft tiny" x="24" y="268">The model sees only aliases —</text>
-    <text class="soft tiny" x="24" y="286">Recued restores the real values locally.</text>
-    <text class="soft tiny" x="24" y="312">Facts on file go to the model first, and</text>
-    <text class="soft tiny" x="24" y="330">a plain lookup needs no model at all.</text>
-  </g>
-
-  <!-- ================= FLOWS ================= -->
-  <!-- systems <-> server : local read/write -->
-  <path class="flow-local" d="M 406 300 C 432 300 444 300 470 300"/>
-  <!-- reception -> server : public ingress (into the gate) -->
-  <path class="flow-in"   d="M 406 716 C 448 710 452 482 470 456"/>
-  <!-- agents <-> server : MCP call / result (into the gate) -->
-  <path class="flow-mcp"  d="M 1034 260 C 1000 284 994 432 970 456"/>
-  <!-- server <-> LLM : PII-shielded round trip -->
-  <path class="flow-ai"   d="M 970 610 C 1000 626 1008 646 1034 660"/>
-
-  <!-- flow labels -->
-  <g transform="translate(438 282)">
-    <rect x="-44" y="-13" width="88" height="24" rx="7" fill="#f1f7f3" stroke="#bbf7d0" stroke-width="1"/>
-    <text class="ok pill" x="0" y="4" text-anchor="middle">read / write</text>
-  </g>
-  <g transform="translate(438 606)">
-    <rect x="-52" y="-13" width="104" height="24" rx="7" fill="#ecfeff" stroke="#a5f3fc" stroke-width="1"/>
-    <text class="accent pill" x="0" y="4" text-anchor="middle">public ingress</text>
-  </g>
-  <g transform="translate(1002 354)">
-    <rect x="-38" y="-13" width="76" height="24" rx="7" fill="#ecfeff" stroke="#a5f3fc" stroke-width="1"/>
-    <text class="accent pill" x="0" y="4" text-anchor="middle">MCP call</text>
-  </g>
-  <g transform="translate(1002 632)">
-    <rect x="-46" y="-13" width="92" height="24" rx="7" fill="#fff7ed" stroke="#fed7aa" stroke-width="1"/>
-    <text class="warn pill" x="0" y="4" text-anchor="middle">PII shielded</text>
-  </g>
-
-  <!-- ================= FOOTER: legend + story ================= -->
-  <rect class="panel-soft" x="56" y="896" width="1328" height="128" rx="14" filter="url(#cardShadow)"/>
-  <g transform="translate(80 896)">
-    <!-- legend -->
-    <line x1="0" y1="34" x2="30" y2="34" stroke="#15803d" stroke-width="2.4"/>
-    <text class="soft tiny" x="40" y="38">Local read / write — keys never leave</text>
-
-    <line x1="338" y1="34" x2="368" y2="34" stroke="#0e7490" stroke-width="2.4"/>
-    <text class="soft tiny" x="378" y="38">Inbound ask — agents &amp; people</text>
-
-    <rect x="676" y="28" width="30" height="12" rx="3" fill="#fff7ed" stroke="#fb923c" stroke-width="1.4"/>
-    <text class="soft tiny" x="716" y="38">Contract + approval gate</text>
-
-    <line x1="980" y1="34" x2="1010" y2="34" stroke="#b45309" stroke-width="2.4" stroke-dasharray="6 5"/>
-    <text class="soft tiny" x="1020" y="38">AI round-trip — PII shielded</text>
-
-    <!-- story -->
-    <text class="ink small" x="0" y="80" font-weight="600">The whole story:</text>
-    <text class="muted small" x="124" y="80">Agents and people ask, and Recued does jobs of its own. All of it passes one gate: grants are checked, personal data is shielded,</text>
-    <text class="muted small" x="124" y="104">and writes wait for your yes. Recued acts locally with your keys and records every run. Live work can be watched, killed, or paused.</text>
-  </g>
+<text x="346" y="681.6" class="body" font-size="12.5">Every call: who asked, what it read and what it changed.</text><text x="346" y="698.6" class="body" font-size="12.5">Undo what can be undone.</text>
+<rect class="gate" x="314" y="323" width="432" height="198" rx="14"/>
+<text x="330" y="352.9" class="orange b" font-size="16">One gate for every call</text>
+<circle class="f-orange" cx="339" cy="375" r="9"/>
+<text class="num b" x="339" y="379.2" font-size="11.5" text-anchor="middle">1</text>
+<text x="356" y="379.6" class="strong b" font-size="13.5">Contract</text>
+<text x="425" y="379.1" class="body" font-size="13">May this caller use this tool?</text>
+<circle class="f-orange" cx="339" cy="401" r="9"/>
+<text class="num b" x="339" y="405.2" font-size="11.5" text-anchor="middle">2</text>
+<text x="356" y="405.6" class="strong b" font-size="13.5">Your yes</text>
+<text x="425" y="405.1" class="body" font-size="13">By default, what writes, sends or deletes waits.</text><text x="425" y="423.1" class="body" font-size="13">Say yes once, for this chat, or for up to 30 days.</text>
+<circle class="f-orange" cx="339" cy="445" r="9"/>
+<text class="num b" x="339" y="449.2" font-size="11.5" text-anchor="middle">3</text>
+<text x="356" y="449.6" class="strong b" font-size="13.5">Record</text>
+<text x="425" y="449.1" class="body" font-size="13">It goes into Logs before it runs.</text>
+<circle class="f-orange" cx="339" cy="471" r="9"/>
+<text class="num b" x="339" y="475.2" font-size="11.5" text-anchor="middle">4</text>
+<text x="356" y="475.6" class="strong b" font-size="13.5">Run</text>
+<text x="425" y="475.1" class="body" font-size="13">With your key, which the caller never sees.</text>
+<text x="330" y="503.1" class="orange b" font-size="13">Unknown callers are refused. One switch pauses everything.</text>
+<rect class="sunk" x="24" y="733" width="1012" height="40" rx="12"/>
+<text x="530" y="757.1" class="body" font-size="13" text-anchor="middle">Recued’s cloud can give your server a name and a certificate. Your data never passes through it.</text>
 </svg>

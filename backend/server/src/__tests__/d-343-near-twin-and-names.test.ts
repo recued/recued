@@ -19,6 +19,33 @@ describe('D-343 — a miscopied long id', () => {
     expect(ungroundedArgumentsDetail(found)).toContain(`the evidence has ${JSON.stringify(real)}, a character or two from it; if that is the one, send it.`);
   });
 
+  // 2026-12-24 — live, Agnes sent this id with its middle left out seven times in one turn: the id has "85602d" and "8593a4" and it
+  // read on from the wrong "85". Each was refused with no word of what was wrong.
+  const boiler = 'commitment-occurrence-ecd8b6c1c2cafa8aaf525ce0b68ef8593a4d24acdf85602d01a596e25130f999';
+  const near = (id: string, ...shown: readonly string[]) => {
+    const packet = JSON.stringify(shown.map((one) => ({ id: one })));
+    const found = ungroundedArgumentsInCall({ kind: 'commitment', id, done: false }, packet, { tool: 'work.update', packet });
+    expect(found).toHaveLength(1); return { near: found[0]!.near, said: ungroundedArgumentsDetail(found) };
+  };
+
+  it('names the one it is but for a piece left out or sent twice', () => {
+    for (const whole of [boiler, `we1:commitment:recued.commitment:local:${boiler}`]) {
+      for (const piece of ['', '93a4d24acdf8593a4d24acdf85']) {
+        const { near: named, said } = near(whole.replace('93a4d24acdf85', piece), whole, real);
+        expect(named).toBe(whole);
+        expect(said).toContain(`\`id\`: the evidence has "${whole}", the same but for a piece left out or sent twice; if that is the one, send it.`);
+      }
+    }
+  });
+
+  it('names none when the piece is most of it, when more than a piece differs, or when two would do', () => {
+    const without = (from: number, to: number) => boiler.slice(0, from) + boiler.slice(to);
+    expect(near(without(30, 74), boiler).near).toBeUndefined();
+    expect(near(without(30, 73), boiler).near).toBe(boiler);
+    expect(near(without(53, 66).replace('ecd8', 'ecd9'), boiler).near).toBeUndefined();
+    expect(near(without(53, 66), boiler, boiler.replace('93a4d24acdf85', '0'.repeat(13))).near).toBeUndefined();
+  });
+
   it('names none for a value far from any, or near two', () => {
     const far = `asset-idempotent-${'0'.repeat(64)}`;
     const packet = JSON.stringify({ a: real });
@@ -37,5 +64,16 @@ describe('D-343 — "Ticks off" names the task', () => {
     expect(episodeRecordTickOffs(args, { item: { t1: 'Spanish lesson' } })).toEqual(['Spanish lesson']);
     expect(episodeRecordTickOffs(args)).toEqual(['Did the Spanish lesson']);
     expect(tier1CallDetails('episode.record', args, { item: { t1: 'Spanish lesson' } }).args).toMatchObject({ 'Ticks off': ['Spanish lesson'] });
+  });
+  // 2026-12-24 (D-343 §10.61) — and what else its yes closes, a bill or a booking: only what the ask says it closes, never one skipped.
+  it('and the bills and bookings the ask says it closes, in the order they were said', () => {
+    const day = { day: '2026-11-15', records: [{ title: 'Paid the power bill', outcome: 'done', item: { collection: 'commitment', id: 'c1' } }, ...args.records,
+      { title: 'Renewed my passport', outcome: 'done', item: { collection: 'commitment', id: 'c2' } },
+      { title: 'Had my hair cut', outcome: 'done', item: { collection: 'booking', id: 'b1' } },
+      { title: 'Did not call the bank', outcome: 'skipped', item: { collection: 'commitment', id: 'c3' } }] };
+    const labels = { item: { t1: 'Spanish lesson' }, closes: { c1: 'Pay the Acme Power bill', b1: 'Haircut', c3: 'Call the bank' } };
+    expect(episodeRecordTickOffs(day, labels)).toEqual(['Pay the Acme Power bill', 'Spanish lesson', 'Haircut']);
+    // With no labels (an ask from before them), nothing but the tasks is said to be closed.
+    expect(episodeRecordTickOffs(day)).toEqual(['Did the Spanish lesson']);
   });
 });

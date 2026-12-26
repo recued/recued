@@ -18,7 +18,10 @@
 import { settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import { CollectionStoppedError } from './stop-signal.js';
 
-export type ProviderPollStop = () => Promise<void> | void;
+export type ProviderPollStop = (() => Promise<void> | void) & {
+  /** D-423 — start a pass now, unless one is running. Absent for a test's scheduler. */
+  readonly now?: () => void;
+};
 
 /** One pass of a provider's poll loop. `signal` aborts when the loop stops; it
  *  is optional because test schedulers call the pass bare, and a provider then
@@ -42,7 +45,7 @@ export interface StartDrainingIntervalOptions {
 
 export const startDrainingInterval = (
   options: StartDrainingIntervalOptions,
-): (() => Promise<void>) => {
+): (() => Promise<void>) & { readonly now: () => void } => {
   let inFlight: Promise<void> | null = null;
   let stopped = false;
   let stopPromise: Promise<void> | null = null;
@@ -84,7 +87,7 @@ export const startDrainingInterval = (
   timer.unref?.();
   if (options.fireImmediate) runTick();
 
-  return (): Promise<void> => {
+  const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
     clearInterval(timer);
@@ -95,4 +98,5 @@ export const startDrainingInterval = (
       : Promise.resolve();
     return stopPromise;
   };
+  return Object.assign(stop, { now: runTick });
 };

@@ -25,7 +25,7 @@ describe('sources bound to an answer', () => {
       created_at: 100, updated_at: 400, field_sources: { 'readings.length': { kind: 'owner', ref: 'owner', at: 300 } },
       readings: { length: { value: 31, unit: 'm', as_of: 0, evidence: [] } }, observations: {} };
     const citation = sourceCitation({ kind: 'asset', asset_id: ASSET_ID }, 'Hose', sourceReadVersion(entity), 500);
-    const result = { found: true, entity, ...sourceCitationHint(citation) };
+    const result = { found: true, entity, ...sourceCitationHint(citation, 'internal_function_call') };
     const body = JSON.parse(composeChatMainTurnPromptParts({ available_tools: [], content: { chat_tail: [], user_message: 'Which times are observations?' },
       prior_tool_calls: [{ tool_name: 'work.read', tier: 1, args: { kind: 'asset', id: ASSET_ID }, status: 'ok', result,
         started_at: 499, completed_at: 500 }] }).body);
@@ -40,7 +40,7 @@ describe('sources bound to an answer', () => {
 
   it('keeps written and explicitly observed dates intact through the file packet and retained-reference guidance', () => {
     const text = 'Measured 24 meters on 2018-09-10. Note written on 2019-11-12.';
-    const result = { status: 'read', body: text, next_offset: null, ...sourceCitationHint(file) };
+    const result = { status: 'read', body: text, next_offset: null, ...sourceCitationHint(file, 'internal_function_call') };
     const packet = { available_tools: [], source_citations: [asset, file],
       content: { chat_tail: [{ role: 'assistant' as const, content: `[file](#source/${file.id})` }], user_message: 'Which date belongs to the observation?' },
       prior_tool_calls: [{ tool_name: 'document.read', tier: 1 as const, args: { file_ref: FILE_REF }, status: 'ok' as const, result,
@@ -87,6 +87,21 @@ describe('sources bound to an answer', () => {
     const sent = JSON.stringify(aliasEntityPayloadForEgress(reads.sources, 'chat_source_reference', plan));
     expect(sent).not.toContain(ASSET_ID); expect(sent).not.toContain(FILE_REF);
     expect(sent).toContain('pii.'); expect(sent).toContain(`#source/${file.id}`); expect(sent).toContain('"kind":"file"');
+  });
+
+  it('D-417 (F3) — keeps that guidance beside a lookup of the message\'s file by its id, not beside a search', () => {
+    const brief = briefAsPriorToolCall({ intent: 'Compare the two', constraints: [], findings: ['Saved length: about 25 meters'],
+      pending: [], completed: [] });
+    const lookup = (args: Record<string, unknown>) => ({ tool_name: 'file.search', tier: 1 as const, args, status: 'ok' as const,
+      result: { files: [] }, started_at: 1000, completed_at: 1001 });
+    const noteOf = (args: Record<string, unknown>): string => {
+      const packet = { available_tools: [], source_citations: [asset, file], prior_tool_calls: [brief, lookup(args)],
+        content: { chat_tail: [{ role: 'assistant' as const, content: `[asset](#source/${asset.id}) [note](#source/${file.id})` }],
+          user_message: 'Compare the current saved length with the attached note.' } };
+      return String(JSON.parse(composeChatMainTurnPromptParts(packet).body).prior_tool_calls[0].result.note);
+    };
+    expect(noteOf({ file_id: FILE_REF })).toContain('read that specific file once');
+    expect(noteOf({ query: 'note' })).not.toContain('read that specific file once');
   });
 
   it('permits a targeted missing-source read without turning an old asset value into document evidence', () => {

@@ -34,8 +34,12 @@
  *  Spec: D-177 § N.10 / N.3 / N.4; landing order P5a. */
 
 import { canonicalJSONStringify } from '@recued/crypto/canonical-json';
-import { ANY_ARGUMENT, approvalValueLabel, nameValuesIn, type ApprovalValueLabels } from './ask-detail-label.js';
+import { sha256Hex } from '@recued/crypto/hash';
+import { ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, isIdKey, KNOWN_FIELD_NAMES, nameValuesIn, type ApprovalValueLabels } from './ask-detail-label.js';
+import { dueDayIso } from './due-day.js';
 import { describeEncodedEmail } from './encoded-email.js';
+import { splitUnseen } from './unseen-letters.js';
+import { MAIL_SOURCE_LABEL, splitMailHtml } from './mail-compose/html-words.js';
 import type { Actor, Channel, ExecutionSource } from './commits.js';
 import type { RiskTier } from './ingredient.js';
 
@@ -108,7 +112,24 @@ export interface BatchedApprovalItem {
   readonly canonical_payload_hash: string;
   readonly summary: string;
   readonly args_preview?: Record<string, unknown>;
+  /** In place of a preview too long to keep (`BATCH_ARGS_PREVIEW_MAX_BYTES`): every field of the call, a long one by how it
+   *  begins (`heldArgsPreview`). */
+  readonly args_brief?: ArgsBrief;
 }
+
+/** 2026-12-25 — one field of a call whose arguments are too long to be kept beside it whole. */
+export interface BriefField {
+  readonly path: readonly string[];
+  /** A short value, as the call sends it. */
+  readonly value?: unknown;
+  /** A long one: how it begins, as a list says it (an HTML email by its words), and what it hides from a reader… */
+  readonly begins?: string;
+  readonly hides?: string;
+  readonly html?: true;
+  /** …and a mark of the whole, by which two calls send the same or not. */
+  readonly whole?: string;
+}
+export type ArgsBrief = readonly BriefField[];
 
 /** The one reviewable payload shape — uniform across every gated surface
  *  (recipe step, chat tool call, MCP native call). Spec-pinned (N.10). */
@@ -247,10 +268,14 @@ export const batchAskKeyMatches = (
  *  reviews). */
 export const BATCH_ASK_MAX_MEMBERS = 50;
 
-/** Per-member `args_preview` byte cap (canonical JSON length). An
- *  over-sized preview is OMITTED — the one-line `summary` still renders,
- *  and the member is otherwise unaffected. Keeps the durable row + the
- *  rendered ask bounded. */
+/** Per-member `args_preview` byte cap (canonical JSON length). In place of
+ *  an over-sized one stands its brief (`heldArgsPreview`), in the same room:
+ *  every field, a long one by how it begins. Keeps the durable row + the
+ *  rendered ask bounded.
+ *
+ *  ⛔ Until 2026-12-25 nothing stood there: two emails of over 4,096 bytes
+ *  read "1. (args unavailable) 2. (args unavailable)" in Telegram, above the
+ *  button that sends them. */
 export const BATCH_ARGS_PREVIEW_MAX_BYTES = 4096;
 
 /** Display cap for the enumerated items block in the ask body — beyond
@@ -381,13 +406,6 @@ const ID_KEEP = 8;
 /** Beyond this an id-ish value is clipped even when it is not a UUID. */
 const ID_VALUE_CLIP = 12;
 
-/** A leaf key whose value is a handle rather than a decision input.
- *  Matched on the LAST dotted segment, so `metadata.form_definition_id`
- *  qualifies and a field merely nested under one does not. */
-const ID_KEY_RE = /(?:^|[._-])(id|ids|uuid|guid|hash|etag|token|ref)$/i;
-
-const isIdKey = (label: string): boolean => ID_KEY_RE.test(label);
-
 /** Does this token read as machine entropy rather than as words? Three
  *  independent tells, any one of which is enough: it is hex, it mixes case
  *  inside a single unbroken token (base64url ids do; English does not), or
@@ -467,8 +485,9 @@ const isScalar = (v: unknown): boolean => v === null || typeof v !== 'object';
 //  value in the owner's zone, resolved server-side (D-270's detail rows).
 //
 //  ⚠ The range is the guard against a `*_at` that is not milliseconds: epoch
-//  SECONDS for today are ~1.8e9 and stay a number, as does anything past year
-//  5138. `value` is untouched — commonality is decided on it, never on this.
+//  SECONDS for today are ~1.8e9 and are read as what they are (`namedMomentMs`);
+//  anything past year 5138 stays a number. `value` is untouched — commonality is
+//  decided on it, never on this.
 
 const INSTANT_MS_MIN = 1e11; // 1973-03-03
 const INSTANT_MS_MAX = 1e14; // year 5138
@@ -480,16 +499,37 @@ const pad2 = (n: number): string => String(n).padStart(2, '0');
 /** A raw leaf key that names an instant: `at`, or ending `_at`. */
 const isInstantKey = (key: string): boolean => /(?:^|_)at$/.test(key);
 
+const TIME_WORDS: ReadonlySet<string> = new Set(['at', 'time', 'date', 'timestamp', 'ts', 'start', 'end', 'until', 'since', 'deadline', 'due', 'expires', 'expiry', 'expiration']);
+
+/** The moment an outside service's number names, in milliseconds: Gmail's `startTime: 1798909200000`, Datadog's `end: 1798909200`.
+ *  Nobody can check such a number, and an AI that worked it out is off by hours or days now and then (2026-12-26).
+ *  ⛔ Only under a name that ends as a time's does, and only 13 digits (milliseconds) or 10 (seconds) of this century: a phone number
+ *  in `to` is neither. Ten digits of an `expiration` are a length (Vercel keeps a snapshot 2592000000 ms), so they stay a number.
+ *  Whoever writes it keeps the number behind it: it is a reading of the value, and the number is what is sent. */
+export const namedMomentMs = (key: string, value: unknown): number | undefined => {
+  const digits = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  if (!/^[1-4]\d{9}(?:\d{3})?$/.test(digits)) return undefined;
+  // `created_at_after` and `status_change_at_ms` are times; `insert_after` names a neighbour.
+  const last = key.replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z\d]+/).filter(word => !/^(?:|after|before|ms)$/.test(word)).at(-1) ?? '';
+  const seconds = digits.length === 10;
+  if (!TIME_WORDS.has(last) || (seconds && last.startsWith('expir') && last !== 'expires')) return undefined;
+  const ms = Number(digits) * (seconds ? 1000 : 1);
+  return ms < Date.UTC(2100, 0, 1) ? ms : undefined;
+};
+
 /** `17 Oct 2026, 09:00 UTC` (seconds only when there are some), or undefined
- *  when `key` / `v` is not a millisecond instant. */
+ *  when `key` / `v` is not a moment. A due kept as a day alone is
+ *  that day (`dueDayIso`): "15 Jan 2027, 00:00 UTC" named a time nobody set. */
 const renderInstant = (key: string, v: unknown): string | undefined => {
-  if (!isInstantKey(key) || typeof v !== 'number' || !Number.isInteger(v)) return undefined;
-  if (v < INSTANT_MS_MIN || v >= INSTANT_MS_MAX) return undefined;
-  const d = new Date(v);
+  const own = isInstantKey(key) && typeof v === 'number' && Number.isInteger(v) && v >= INSTANT_MS_MIN && v < INSTANT_MS_MAX;
+  const ms = own ? v : namedMomentMs(key, v);
+  if (ms === undefined) return undefined;
+  const d = new Date(ms);
+  if (own && /(?:^|_)(?:due|promised_for)_at$/.test(key) && dueDayIso(ms) !== null) return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]!} ${d.getUTCFullYear()}`;
   const seconds = d.getUTCSeconds();
   return `${pad2(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]!} ${d.getUTCFullYear()}, `
     + `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`
-    + `${seconds !== 0 ? `:${pad2(seconds)}` : ''} UTC`;
+    + `${seconds !== 0 ? `:${pad2(seconds)}` : ''} UTC${own ? '' : ` (${String(v).trim()})`}`;
 };
 
 /** A value that reads as a person: an address, or a name beside one (`Mia <mia@example.com>`). */
@@ -515,21 +555,21 @@ const addressesBelow = (v: unknown, depth = 0, found: string[] = []): string[] =
  *  scalar as itself, a list of scalars comma-joined (no brackets — the
  *  reader needs to know WHO gets the mail, not that `to` is an array), a
  *  list of objects count-prefixed, an object as `{k: v · k: v}`. */
-const renderInline = (v: unknown, depth = 0): string => {
+const renderInline = (v: unknown, depth = 0, max = VALUE_CLIP): string => {
   if (typeof v === 'string') {
-    return v.trim() === '' ? EMPTY_MARK : clip(neutralize(v), VALUE_CLIP);
+    return v.trim() === '' ? EMPTY_MARK : clip(neutralize(v), max);
   }
   if (v === null) return NULL_MARK;
-  if (typeof v !== 'object') return clip(String(v), VALUE_CLIP);
+  if (typeof v !== 'object') return clip(String(v), max);
   if (depth >= MAX_INLINE_DEPTH) {
     // D-336 (spec §42) — the cut never hides whom a call goes to: the addresses below it read in
     // its place. SendGrid's `personalizations: 1: {to: 1: …}` hid its every recipient.
     const people = addressesBelow(v);
-    return people.length > 0 ? clip(people.map(neutralize).join(', '), VALUE_CLIP) : '…';
+    return people.length > 0 ? clip(people.map(neutralize).join(', '), max) : '…';
   }
   if (Array.isArray(v)) {
     if (v.length === 0) return EMPTY_MARK;
-    const body = v.map((e) => renderInline(e, depth + 1)).join(', ');
+    const body = v.map((e) => renderInline(e, depth + 1, max)).join(', ');
     // The count leads ANY collection the clip would cut — the decision is
     // "did this get truncated?", never "what type are the elements?".
     // Gating it on element type left the highest-stakes field in the
@@ -538,17 +578,17 @@ const renderInline = (v: unknown, depth = 0): string => {
     // brackets are gone (a reader needs to know WHO gets the mail, not
     // that `to` is an array), so the count is the ONLY cardinality signal
     // left — it cannot be optional.
-    return v.every(isScalar) && body.length <= VALUE_CLIP
+    return v.every(isScalar) && body.length <= max
       ? body
-      : clip(`${v.length}: ${body}`, VALUE_CLIP);
+      : clip(`${v.length}: ${body}`, max);
   }
   const entries = Object.entries(v as Record<string, unknown>);
   if (entries.length === 0) return EMPTY_MARK;
   return clip(
     `{${entries
-      .map(([k, val]) => `${neutralize(k)}: ${renderInstant(k, val) ?? renderInline(val, depth + 1)}`)
+      .map(([k, val]) => `${neutralize(k)}: ${renderInstant(k, val) ?? renderInline(val, depth + 1, max)}`)
       .join(FIELD_SEP)}}`,
-    VALUE_CLIP,
+    max,
   );
 };
 
@@ -570,9 +610,17 @@ interface PreviewField {
   readonly id: string;
   readonly label: string;
   readonly value: unknown;
-  readonly rendered: string;
+  /** The value in words, at most this long, and what it hides from a reader (`splitUnseen`). Only what is shown is read: a
+   *  list can cover a hundred long emails. */
+  readonly read: (max: number) => { readonly text: string; readonly hidden?: string };
+  /** Nothing in it: unset, or present and blank. */
+  readonly blank?: typeof NULL_MARK | typeof EMPTY_MARK;
+  /** Of a long value whose beginning alone is known (`BriefField`): the mark of the whole. */
+  readonly whole?: string;
   /** D-336 (spec §41) — it reads as someone the owner knows: never folded away as an id. */
   readonly named?: true;
+  /** 2026-12-25 — an email's text written in HTML: it reads as its words, and its source is in Recued. */
+  readonly html?: true;
 }
 
 /** Flatten resolved args into labeled leaves, nested plain objects
@@ -601,34 +649,104 @@ const toFields = (
       out.push(...toFields(v, next, depth + 1, labels));
       continue;
     }
-    const label = next.map(neutralize).join('.');
-    // A nested key's own labels are a top-level argument's, so only `ANY_ARGUMENT` names it.
-    const known = approvalValueLabel(labels, path.length === 0 ? k : ANY_ARGUMENT, v);
-    const inside = known === undefined ? nameValuesIn(v, labels) : v;
-    // D-336 (spec §42) — an encoded email reads as whom it goes to and its subject.
-    const encoded = known === undefined
-      ? describeEncodedEmail(v, (address) => approvalValueLabel(labels, ANY_ARGUMENT, address))
-      : undefined;
-    out.push({
-      // `id` is the RAW path — identity must not be neutralized (two keys
-      // differing only by a middot are different keys). `label` is the
-      // rendering, so it is.
-      id: JSON.stringify(next),
-      label,
-      value: v,
-      // ⚠ `rendered` is shortened; `value` is NOT. Commonality across batch
-      // members is decided on `value`, so two different uuids can never
-      // hoist into "All N share" on the strength of a shared 8-char prefix.
-      rendered: known !== undefined
-        ? clip(neutralize(known), VALUE_CLIP)
-        : encoded !== undefined
-          ? clip(neutralize(encoded), VALUE_CLIP)
-          : renderInstant(k, v) ?? shortenIdentifiers(label, renderInline(inside)),
-      ...(known !== undefined || inside !== v ? { named: true as const } : {}),
-    });
+    // An email written in HTML: `body_format` beside it says so.
+    out.push(leafField(next, v, labels, k === 'body' && args.body_format === 'html' && typeof v === 'string' && v.trim() !== ''));
   }
   return out;
 };
+
+/** One leaf, by its RAW path. */
+const leafField = (path: readonly string[], v: unknown, labels?: ApprovalValueLabels, html = false): PreviewField => {
+  const key = path.at(-1) ?? '';
+  const label = path.map(neutralize).join('.');
+  // A nested key's own labels are a top-level argument's, so only `ANY_ARGUMENT` names it.
+  const known = approvalValueLabel(labels, path.length === 1 ? key : ANY_ARGUMENT, v);
+  const inside = known === undefined ? nameValuesIn(v, labels) : v;
+  let read: { readonly shown: unknown; readonly hidden?: string; readonly encoded?: string } | undefined;
+  return {
+    // `id` is the RAW path — identity must not be neutralized (two keys
+    // differing only by a middot are different keys). `label` is the
+    // rendering, so it is.
+    id: JSON.stringify(path),
+    label,
+    value: v,
+    // ⚠ What `read` gives is shortened; `value` is NOT. Commonality across batch
+    // members is decided on `value`, so two different uuids can never
+    // hoist into "All N share" on the strength of a shared 8-char prefix.
+    read: (max) => {
+      read ??= {
+        // 2026-12-25 — an email written in HTML reads as its words, several of them as one alone does (`mailHtmlWords`).
+        ...(html ? splitMailHtml(v as string) : splitUnseen(inside)),
+        // D-336 (spec §42) — an encoded email reads as whom it goes to and its subject.
+        encoded: known === undefined ? describeEncodedEmail(v, (address) => approvalValueLabel(labels, ANY_ARGUMENT, address)) : undefined,
+      };
+      const { shown, hidden, encoded } = read, named = known ?? encoded;
+      return {
+        text: named !== undefined ? clip(neutralize(named), max) : renderInstant(key, v) ?? shortenIdentifiers(label, renderInline(shown, 0, max)),
+        ...(hidden !== undefined ? { hidden } : {}),
+      };
+    },
+    ...(known === undefined ? blankOf(v) : {}),
+    ...(known !== undefined || inside !== v ? { named: true as const } : {}),
+    ...(html ? { html: true as const } : {}),
+  };
+};
+
+/** A field's value as a line says it. 2026-12-25 — what it hides stands behind it, past any cut. */
+const said = (field: PreviewField, max = VALUE_CLIP): string => {
+  const { text, hidden } = field.read(max);
+  return hidden === undefined ? text : `${text} (hidden in it: ${clip(neutralize(hidden), VALUE_CLIP)})`;
+};
+
+const blankOf = (v: unknown): Pick<PreviewField, 'blank'> => v === null ? { blank: NULL_MARK }
+  : (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0) || (isPlainRecord(v) && Object.keys(v).length === 0) ? { blank: EMPTY_MARK } : {};
+
+/** A leaf's value is kept whole beside its call up to this many characters of JSON; a longer one by how it begins. */
+const BRIEF_VALUE_MAX = 200;
+
+/** 2026-12-25 — what is kept of a held call's arguments, for whoever says yes to it among others: all of them, or in the same
+ *  room (`BATCH_ARGS_PREVIEW_MAX_BYTES`) every field, a long one by how it begins. Nothing where even that has no room. */
+export const heldArgsPreview = (args: Record<string, unknown>): { readonly args_preview?: Record<string, unknown>; readonly args_brief?: ArgsBrief } => {
+  const fits = (kept: unknown): boolean => new TextEncoder().encode(JSON.stringify(kept)).length <= BATCH_ARGS_PREVIEW_MAX_BYTES;
+  if (fits(args)) return { args_preview: args };
+  const fields = toFields(args).map((field) => ({ field, json: canonicalKey(field.value) }));
+  for (const max of [1_200, 600, 300, VALUE_CLIP]) {
+    const brief = fields.map(({ field, json }): BriefField => {
+      const path = JSON.parse(field.id) as string[];
+      if (json !== undefined && json.length <= BRIEF_VALUE_MAX) return { path, value: field.value };
+      const { text, hidden } = field.read(max);
+      return { path, begins: text, ...(hidden !== undefined ? { hides: clip(hidden, VALUE_CLIP) } : {}), ...(field.html === true ? { html: true as const } : {}),
+        ...(json !== undefined ? { whole: sha256Hex(json) } : {}) };
+    });
+    if (fits(brief)) return { args_brief: brief };
+  }
+  return {};
+};
+
+/** The short values of a brief, as the arguments they are. */
+export const briefShortArgs = (brief: ArgsBrief): Record<string, unknown> => {
+  const args: Record<string, unknown> = {};
+  for (const { path, value, begins } of brief) {
+    if (begins !== undefined) continue;
+    let into = args;
+    for (const key of path.slice(0, -1)) into = (Object.hasOwn(into, key) ? into[key] : into[key] = {}) as Record<string, unknown>;
+    into[path.at(-1) ?? ''] = value;
+  }
+  return args;
+};
+
+/** The fields of one call of a list; undefined where nothing of its arguments is known. */
+const fieldsOf = (item: Pick<BatchedApprovalItem, 'args_preview' | 'args_brief'>, labels?: ApprovalValueLabels): PreviewField[] | undefined =>
+  item.args_preview !== undefined ? toFields(item.args_preview, [], 0, labels)
+    : !Array.isArray(item.args_brief) ? undefined
+    : item.args_brief.map(({ path, value, begins, hides, html, whole }: BriefField) => begins === undefined ? leafField(path, value, labels) : {
+      id: JSON.stringify(path),
+      label: path.map(neutralize).join('.'),
+      value: undefined,
+      read: (max) => ({ text: clip(neutralize(begins), max), ...(hides !== undefined ? { hidden: hides } : {}) }),
+      whole: whole ?? '',
+      ...(html === true ? { html: true as const } : {}),
+    });
 
 /** One-line human rendering of a resolved-args object — the member
  *  `summary` (N.10 items), and the fallback line for any surface without
@@ -636,12 +754,13 @@ const toFields = (
  *  placeholder so a summary is never the empty string. */
 export const summarizeArgsPreview = (
   args: Record<string, unknown> | undefined,
+  brief?: ArgsBrief,
 ): string => {
-  if (args === undefined) return '(args unavailable)';
-  const fields = toFields(args);
+  const fields = fieldsOf({ ...(args !== undefined ? { args_preview: args } : {}), ...(brief !== undefined ? { args_brief: brief } : {}) });
+  if (fields === undefined) return '(args unavailable)';
   if (fields.length === 0) return '(no args)';
   return clip(
-    fields.map((f) => `${f.label}: ${f.rendered}`).join(FIELD_SEP),
+    fields.map((f) => `${f.label}: ${said(f)}`).join(FIELD_SEP),
     SUMMARY_CLIP,
   );
 };
@@ -706,9 +825,8 @@ const foldLabel = (
  *     declared this and nothing filled it" and "this is deliberately
  *     blank" are different facts about what approve will commit, and on a
  *     delete `filter` being one or the other is the whole decision. */
-const renderFieldLines = (fields: readonly PreviewField[]): string => {
-  const isBlank = (f: PreviewField): boolean =>
-    f.rendered === NULL_MARK || f.rendered === EMPTY_MARK;
+const renderFieldLines = (fields: readonly PreviewField[], words: (label: string) => string = (label) => label, max = VALUE_CLIP): string => {
+  const isBlank = (f: PreviewField): boolean => f.blank !== undefined;
   // A person named in an id's place is what the call is aimed at, not bookkeeping (D-336 §41).
   const idFields = fields.filter((f) => !isBlank(f) && isIdKey(f.label) && f.named !== true);
   // Fold only when something else survives to read. Otherwise the fold
@@ -737,10 +855,10 @@ const renderFieldLines = (fields: readonly PreviewField[]): string => {
       // empty string (an empty object renders `(empty)` and an empty
       // string folds onto the `empty:` line), so `<path>:` with nothing
       // after it can only be a group.
-      lines.push(`  ${parent}:`);
-      for (const f of run) lines.push(`    ${leafName(f.label)}: ${f.rendered}`);
+      lines.push(`  ${words(parent)}:`);
+      for (const f of run) lines.push(`    ${words(leafName(f.label))}: ${said(f, max)}`);
     } else {
-      for (const f of run) lines.push(`  ${f.label}: ${f.rendered}`);
+      for (const f of run) lines.push(`  ${words(f.label)}: ${said(f, max)}`);
     }
     i = end;
   }
@@ -749,19 +867,19 @@ const renderFieldLines = (fields: readonly PreviewField[]): string => {
     lines.push(
       `  ids: `
         + idFields
-          .map((f) => `${foldLabel(f, fields)}: ${f.rendered}`)
+          .map((f) => `${words(foldLabel(f, fields))}: ${said(f, max)}`)
           .join(FIELD_SEP),
     );
   }
-  const absent = fields.filter((f) => f.rendered === NULL_MARK);
-  const empty = fields.filter((f) => f.rendered === EMPTY_MARK);
+  const absent = fields.filter((f) => f.blank === NULL_MARK);
+  const empty = fields.filter((f) => f.blank === EMPTY_MARK);
   if (absent.length > 0) {
     lines.push(
-      `  not set: ${absent.map((f) => foldLabel(f, fields)).join(', ')}`,
+      `  not set: ${absent.map((f) => words(foldLabel(f, fields))).join(', ')}`,
     );
   }
   if (empty.length > 0) {
-    lines.push(`  empty: ${empty.map((f) => foldLabel(f, fields)).join(', ')}`);
+    lines.push(`  empty: ${empty.map((f) => words(foldLabel(f, fields))).join(', ')}`);
   }
   return lines.join('\n');
 };
@@ -785,19 +903,29 @@ const commonFieldIds = (
   if (first === undefined) return new Set();
   const common = new Set<string>();
   for (const field of first) {
-    const key = canonicalKey(field.value);
     // A value we cannot canonicalize is a value whose equality we cannot
     // prove — so it is not common, and it stays on every item line.
     // Hoisting fails toward showing MORE, never toward asserting a
     // sameness nobody checked.
-    if (key === undefined) continue;
     const inAll = rest.every((fields) => {
       const match = fields.find((f) => f.id === field.id);
-      return match !== undefined && canonicalKey(match.value) === key;
+      return match !== undefined && sameValue(field, match);
     });
     if (inAll) common.add(field.id);
   }
   return common;
+};
+
+/** Whether two calls send the same in a field: by their whole values, or by the mark kept of one (`BriefField`). */
+const sameValue = (a: PreviewField, b: PreviewField): boolean => {
+  const marked = a.whole !== undefined || b.whole !== undefined;
+  const keyOf = (field: PreviewField): string | undefined => {
+    if (field.whole !== undefined) return field.whole === '' ? undefined : field.whole;
+    const key = canonicalKey(field.value);
+    return key === undefined || !marked ? key : sha256Hex(key);
+  };
+  const key = keyOf(a);
+  return key !== undefined && keyOf(b) === key;
 };
 
 /** Canonical JSON of a value, or `undefined` when it has none.
@@ -815,6 +943,9 @@ const canonicalKey = (value: unknown): string | undefined => {
   }
 };
 
+/** One call of a list: its line to fall back on, and its arguments, or how each of them begins. */
+export type ListedCall = Pick<BatchedApprovalItem, 'summary' | 'args_preview' | 'args_brief'>;
+
 /** Render the batched-approval ask body (the N.10 items rendering).
  *  Returns the block appended to the base ask sentence; the caller owns
  *  the surrounding message. Three shapes, by what the reader is doing:
@@ -831,34 +962,38 @@ const canonicalKey = (value: unknown): string | undefined => {
  *     showed it as 12 lines of indistinguishable text.)
  *
  *  Falls back to the durable `summary` lines whenever any member lacks a
- *  structured preview (an over-sized preview is dropped upstream) — a
+ *  structured preview and a brief of one (`heldArgsPreview`) — a
  *  partial hoist across a partly-known set could assert a shared value
  *  over a member nobody can see.
  *
  *  `labels` shows a value the owner knows by another name that way: a
  *  mailbox's name as its address. Sameness is still decided on raw values. */
 export const renderBatchItemsBlock = (
-  items: ReadonlyArray<Pick<BatchedApprovalItem, 'summary' | 'args_preview'>>,
+  items: ReadonlyArray<ListedCall>,
   labels?: ApprovalValueLabels,
   /** D-410 slice 10, part 3 — what answers every item, as the tail past the shown ones says it: "approving" for an
    *  approval of several, "your answer" for a held batch, which is answered Release or Hold. */
   answering = 'approving',
+  /** 2026-12-16 (D-342) — a field's name as the reader is shown it, the field itself unchanged: an AI tool's call reads
+   *  its arguments as its card names them ("Ended as", not "ended_as"), each still read as its own key (a date, an id). */
+  words: (label: string) => string = (label) => label,
+  /** How much of one value a line shows. */
+  max = VALUE_CLIP,
 ): string => {
   // A batch row always carries at least one member, so this is
   // unreachable — but every branch below indexes `items[0]`, and an
   // exported pure helper should not throw on the empty case.
   if (items.length === 0) return '';
 
-  const perItem = items.every((i) => i.args_preview !== undefined)
-    ? items.map((i) => toFields(i.args_preview as Record<string, unknown>, [], 0, labels))
-    : undefined;
+  const read = items.map((item) => fieldsOf(item, labels));
+  const perItem = read.every((fields) => fields !== undefined) ? read : undefined;
 
   if (items.length === 1) {
-    const only = items[0] as Pick<BatchedApprovalItem, 'summary' | 'args_preview'>;
+    const only = items[0] as ListedCall;
     const fields = perItem?.[0];
     return fields === undefined || fields.length === 0
       ? `  ${only.summary}`
-      : renderFieldLines(fields);
+      : renderFieldLines(fields, words, max);
   }
 
   const shown = items.slice(0, BATCH_ASK_RENDER_MAX_ITEMS);
@@ -885,7 +1020,7 @@ export const renderBatchItemsBlock = (
     const first = perItem[0] as readonly PreviewField[];
     return [
       `  All ${items.length} are the same call:`,
-      renderFieldLines(first),
+      renderFieldLines(first, words, max),
     ].join('\n');
   }
 
@@ -896,7 +1031,7 @@ export const renderBatchItemsBlock = (
   if (sharedFields.length > 0) {
     lines.push(
       `  All ${items.length} share: `
-        + sharedFields.map((f) => `${f.label}: ${f.rendered}`).join(FIELD_SEP),
+        + sharedFields.map((f) => `${words(f.label)}: ${said(f, max)}`).join(FIELD_SEP),
     );
   }
   shown.forEach((item, i) => {
@@ -909,11 +1044,93 @@ export const renderBatchItemsBlock = (
           // member carries item 1's recipient. It means the opposite —
           // the member has nothing beyond the shared line.
           ? '(only the shared fields)'
-          : fields.map((f) => `${f.label}: ${f.rendered}`).join(FIELD_SEP)),
+          : fields.map((f) => `${words(f.label)}: ${said(f, max)}`).join(FIELD_SEP)),
     );
   });
   if (overflowLine !== undefined) lines.push(overflowLine);
   return lines.join('\n');
+};
+
+/** 2026-12-24 — the calls of one approval as a message lists them (Telegram, Slack, email). The app's card keeps the
+ *  block above, every value under its own key. Here a field has its name in words and an empty one says so in words; a
+ *  field `leave_out` names has no place, as on the card (a recipe's retry key); and one `internal` names, which no person
+ *  can read, is named at the end without its value. ⛔ Named, never dropped, and only beside something to read: a call
+ *  that says nothing but an id shows it.
+ *
+ *  2026-12-25 — read once, then written as long as a message has room for: with at most so many characters of one value. */
+export const batchItemsPlainLister = (
+  items: ReadonlyArray<ListedCall>,
+  opts: {
+    readonly labels?: ApprovalValueLabels;
+    /** What answers every item (`renderBatchItemsBlock`). */
+    readonly answering?: string;
+    readonly leave_out?: (key: string) => boolean;
+    readonly internal?: (key: string, value: unknown) => boolean;
+  } = {},
+): ((value_max?: number) => string) => {
+  const read = items.map((item) => fieldsOf(item, opts.labels)?.filter((field) => opts.leave_out?.(field.label) !== true));
+  const all = read.filter((fields) => fields !== undefined);
+  if (items.length === 0 || all.length < items.length) {
+    const listed = renderBatchItemsBlock(items, opts.labels, opts.answering);
+    return () => listed;
+  }
+  const blankWord = (field: PreviewField): string | undefined =>
+    field.blank === NULL_MARK ? 'not set' : field.blank === EMPTY_MARK ? 'empty' : undefined;
+  const isInternal = (field: PreviewField): boolean => field.named !== true && opts.internal?.(field.label, field.value) === true;
+  const folds = all.every((fields) => fields.some((field) => blankWord(field) === undefined && !isInternal(field)));
+  const perItem = folds ? all.map((fields) => fields.filter((field) => !isInternal(field))) : all;
+  const name = (field: PreviewField): string =>
+    approvalFieldLabel(!Object.hasOwn(KNOWN_FIELD_NAMES, field.label) && typeof field.value === 'number' && isInstantKey(leafName(field.label))
+      ? field.label.replace(/_at$/, '') : field.label);
+  const common = commonFieldIds(perItem);
+  const shared = (perItem[0] as readonly PreviewField[]).filter((field) => common.has(field.id));
+  const told = shared.filter((field) => blankWord(field) === undefined);
+  const names = (fields: readonly PreviewField[]): string => [...new Set(fields.map(name))].join(', ');
+  const absent = shared.filter((field) => field.blank === NULL_MARK);
+  const empty = shared.filter((field) => field.blank === EMPTY_MARK);
+  const folded = [...new Set((folds ? all.flat().filter(isInternal) : []).map(name)), ...(all.flat().some((field) => field.html === true) ? [MAIL_SOURCE_LABEL] : [])];
+  return (max = VALUE_CLIP) => {
+    let cut = false;
+    const say = (field: PreviewField): string => {
+      const { text } = field.read(max);
+      cut ||= field.whole !== undefined ? text.endsWith('…') : text.length < field.read(Infinity).text.length;
+      return `${name(field)}: ${blankWord(field) ?? said(field, max)}`;
+    };
+    const lines: string[] = [];
+    if (items.length === 1) {
+      lines.push(...told.map((field) => `  ${say(field)}`));
+    } else if (perItem.every((fields) => fields.every((field) => common.has(field.id)))) {
+      lines.push(`  All ${items.length} are the same${told.length > 0 ? `: ${told.map(say).join(FIELD_SEP)}` : ''}`);
+    } else {
+      if (told.length > 0) lines.push(`  For all ${items.length}: ${told.map(say).join(FIELD_SEP)}`);
+      perItem.slice(0, BATCH_ASK_RENDER_MAX_ITEMS).forEach((fields, index) => {
+        const own = fields.filter((field) => !common.has(field.id));
+        lines.push(`  ${index + 1}. ${own.length > 0 ? own.map(say).join(FIELD_SEP) : '(only what all share)'}`);
+      });
+      const more = items.length - BATCH_ASK_RENDER_MAX_ITEMS;
+      if (more > 0) lines.push(`  …and ${more} more (${opts.answering ?? 'approving'} covers all ${items.length})`);
+    }
+    if (absent.length > 0) lines.push(`  Not set: ${names(absent)}`);
+    if (empty.length > 0) lines.push(`  Empty: ${names(empty)}`);
+    if (cut) lines.push('  Where it says “…”, the rest is in Recued.');
+    if (folded.length > 0) lines.push(`  ${internalReferencesLine(folded)}`);
+    return lines.join('\n');
+  };
+};
+
+/** The same at a glance: each value as short as the card's list has it. */
+export const renderBatchItemsPlainly = (items: ReadonlyArray<ListedCall>, opts: Parameters<typeof batchItemsPlainLister>[1] = {}): string =>
+  batchItemsPlainLister(items, opts)();
+
+/** 2026-12-24 — how a message says the values no person can read (`isInternalReference`), each by its name: "and 2
+ *  internal references in Recued: Signoff ID, Expected plan hash". 2026-12-25 — the source of an email written in HTML is
+ *  folded beside them and is no reference: "and in Recued: Body, exactly as it is sent (HTML)". */
+export const internalReferencesLine = (names: readonly string[]): string => {
+  const isSource = (name: string): boolean => name.endsWith(MAIL_SOURCE_LABEL)
+    || name.endsWith('Encoded file') || name.endsWith('Original record changes');
+  const ids = names.filter((name) => !isSource(name)), sources = names.filter(isSource).join(', ');
+  if (ids.length === 0) return `and in Recued: ${sources}`;
+  return `and ${ids.length} internal reference${ids.length === 1 ? '' : 's'} in Recued: ${ids.join(', ')}${sources === '' ? '' : `; also there: ${sources}`}`;
 };
 
 /** Project a batch row onto the spec-pinned {@link BatchedApprovalPayload}
@@ -934,6 +1151,7 @@ export const projectBatchedApprovalPayload = (
     canonical_payload_hash: m.canonical_payload_hash,
     summary: m.summary,
     ...(m.args_preview !== undefined ? { args_preview: m.args_preview } : {}),
+    ...(m.args_brief !== undefined ? { args_brief: m.args_brief } : {}),
   })),
   payload_version: row.payload_version,
 });

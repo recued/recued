@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { ASSET_SEARCH_TERMS, PURSUIT_CLASS_ID, PURSUIT_TARGET_KINDS, assetSearchTerms, AssetValidationError, pursuitAmountIn, readPursuitAmount,
+  pursuitTargetInOneGo,
   type AssetClassPreset, type AssetCreateInput, type AssetPatch, type AssetRule, type AssetRuleOffset } from '@recued/contracts';
 import { createAssetClassStore, type AssetClassStore } from './asset-classes.js';
 
@@ -39,6 +40,11 @@ const remind = (schedule: AssetRule['schedule']): string[] => [...new Set([
   ...schedule.before.map(point => point.amount ? `${span(point)} before` : 'on the day'),
   ...(schedule.on_day ? ['on the day'] : []), ...(schedule.after ? [`then every ${span(schedule.after)}`] : []),
 ])];
+/** A reminder a type brings, as the owner reads it: "Test alarm: 1 month after last tested on; remind on the day". */
+export const typeReminderWords = (rule: AssetRule): string => {
+  const times = remind(rule.schedule);
+  return `${rule.title}: ${due({ ...rule.when, field: rule.when.field.replaceAll('_', ' ') })}${times.length ? `; remind ${times.join(', ')}` : ''}`;
+};
 /** Whether creating one of this type needs the contact who holds it (§15.3). */
 export const assetTypeNeedsHolder = (type: Pick<AssetClassPreset, 'id' | 'fields'>): boolean =>
   ['passport', 'id_card', 'visa', 'driving_licence'].includes(type.id) || type.fields.settings.holder_required === true;
@@ -161,6 +167,22 @@ export const pursuitTargetText = (classId: string | null | undefined, attributes
   return `Type \`pursuit\` keeps under \`target\` one number and what it counts${own ? `, in a unit its progress (${own}) can be read in` : ''}, `
     + `such as ${example ? JSON.stringify(example) : '"20 units", "9.65 s" or "1:59:30"'}, not ${JSON.stringify(words)}`
     + `${/\d/u.test(words) ? '' : ': words with no number are not a target'}.`;
+};
+/** 2026-12-22 (D-342 §87; case 1's year 2, its ninth run: the close made the half with the target "21.1 km, without
+ *  stopping" and no `target_kind`, a total, so its one progress read as not kept up from its third week and no morning
+ *  asked for more than "your usual 1.2 km") — a target done in one go is a best: a write that sends a target or a kind
+ *  is refused when the two make it a total, read with the one on file (`prior`) for the one it leaves alone. As a
+ *  total, it would add up over time. A change that sends neither is not held to it, nor what the owner types. */
+export const pursuitOneGoText = (classId: string | null | undefined,
+  attributes: Readonly<Record<string, unknown>> | undefined,
+  prior?: Readonly<Record<string, unknown>>): string | null => {
+  const sends = (name: string): boolean => attributes !== undefined && Object.hasOwn(attributes, name);
+  if (classId !== PURSUIT_CLASS_ID || (!sends('target') && !sends('target_kind'))) return null;
+  const target = sends('target') ? attributes!.target : prior?.target;
+  const kind = sends('target_kind') ? attributes!.target_kind : prior?.target_kind;
+  if (typeof target !== 'string' || kind === 'best' || !pursuitTargetInOneGo(target)) return null;
+  return `Type \`pursuit\` keeps a target done in one go, such as ${JSON.stringify(target.trim())}, as a best: `
+    + 'it does not add up over time, and its progress is the best so far. Send `target_kind` "best" with it.';
 };
 /** 2026-12-07 (D-342 §42) — a pursuit's target as a number and what it counts, in the form an AI's writes of it are held
  *  to ({@link pursuitTargetText}); none for one kept in words, which no pace can be read against. 2026-12-11 (D-342 §56)

@@ -13,9 +13,9 @@
  *  Spec: D-410 §12 (slice 12e). */
 import {
   AI_AUTOMATION_TENANT_VISIT, aiAutomationAddressOf, aiAutomationContractorRequestSettles, aiAutomationReplyTerms,
-  aiAutomationTenantVisitSettles, type AiAutomationPreparedCall, type AiAutomationVoice,
+  aiAutomationTenantVisitSettles, type AiAutomationPreparedCall,
 } from './ai-automation.js';
-import { aiAutomationAskRows, type AiAutomationAskRow, type GridDecision } from './ai-automation-grid.js';
+import { aiAutomationAskText, aiAutomationAskRows, type AiAutomationAskRow, type GridDecision } from './ai-automation-grid.js';
 import type { AiAutomationLearnAtom } from './ai-automation-learning.js';
 import type { TenantContractorNews, TenantRequestBeforeNewEmail } from './ai-automation-playbook.js';
 import {
@@ -181,7 +181,7 @@ export const aiAutomationContractorRequestCall = (input: AiAutomationContractorR
     settles: aiAutomationContractorRequestSettles(input.contract_id, input.reported_at),
     rows: [
       { label: 'Email', value: email.body },
-      ...(input.ai_line !== undefined ? [{ label: 'AI line', value: input.ai_line }] : []),
+      ...(input.ai_line !== undefined ? [{ label: 'Ends with', value: input.ai_line }] : []),
       { label: 'To', value: `${input.contractor.name.trim()}, ${to}` },
       { label: 'Subject', value: email.subject },
       ...(email.left_out.length > 0 ? [{
@@ -208,7 +208,6 @@ export const aiAutomationTenantVisitEmail = (input: {
   readonly tenant?: string;
   readonly contractor: string;
   readonly visit: TenantVisit;
-  readonly voice?: AiAutomationVoice;
   readonly reply_subject?: string;
 }): { readonly subject: string; readonly body: string } | undefined => {
   const when = aiAutomationTenantVisitWords(input.visit);
@@ -216,13 +215,12 @@ export const aiAutomationTenantVisitEmail = (input: {
   const tenant = textOf(input.tenant);
   const contractor = textOf(input.contractor) ?? 'The contractor';
   const subject = textOf(input.reply_subject);
-  const us = input.voice === 'owner' ? 'me' : 'us';
   return {
     subject: subject === undefined ? AI_AUTOMATION_TENANT_VISIT_SUBJECT : /^re:/iu.test(subject) ? subject : `Re: ${subject}`,
     body: [
       `Hello${tenant !== undefined ? ` ${tenant}` : ''},`,
       `${contractor} will come on ${when}, to see to the repair you reported.`,
-      `If no one can be in then, please reply to let ${us} know, and another day will be arranged.`,
+      'If no one can be in then, please reply to say so, and another day will be arranged.',
     ].join('\n\n'),
   };
 };
@@ -270,7 +268,6 @@ export const aiAutomationTenantVisitCall = (input: {
   readonly tenant?: string;
   readonly contractor: string;
   readonly visit: TenantVisit;
-  readonly voice?: AiAutomationVoice;
   readonly reply_subject?: string;
   /** The contractor's answer named a cost or asked something (`tenantVisitCheckOf`): the owner reads it first. */
   readonly check?: keyof typeof AI_AUTOMATION_TENANT_VISIT_CHECK_WORDS;
@@ -304,7 +301,7 @@ export const aiAutomationTenantVisitCall = (input: {
         : input.check !== undefined ? { send_rule: AI_AUTOMATION_TENANT_VISIT_CHECK_WORDS[input.check] } : {}),
     rows: [
       { label: 'Notice', value: email.body },
-      ...(input.ai_line !== undefined ? [{ label: 'AI line', value: input.ai_line }] : []),
+      ...(input.ai_line !== undefined ? [{ label: 'Ends with', value: input.ai_line }] : []),
       { label: 'To', value: to },
       { label: 'Subject', value: email.subject },
       { label: 'The contractor\'s day', value: when },
@@ -324,6 +321,9 @@ export const AI_AUTOMATION_TENANT_VISIT_ATOM: AiAutomationLearnAtom = { op: AI_A
 /** The kind of a tenant's request's ask, whose handler is wired at every boot, so one raised before a restart is
  *  answered after. */
 export const AI_AUTOMATION_TENANT_REQUEST_ASK_KIND = 'ai_automation.tenant_request';
+
+/** 2026-12-24 — a question that tells its news first, so no notice says the same beside it. */
+const withLead = (lead: string, text: string): string => (lead === '' ? text : `${lead}\n\n${text}`);
 
 /** A contractor's email's answers: send it, or the owner arranges the repair themselves (ruling 34). */
 export const AI_AUTOMATION_CONTRACTOR_ASK_OPTIONS = [
@@ -377,20 +377,23 @@ export const parseAiAutomationTenantRequestAskPayload = (value: unknown): AiAuto
   return { case_id, action_id, send: send as AiAutomationTenantRequestSend };
 };
 
-/** A contractor's email's ask: the email whole, then why it asks. */
+/** A contractor's email's ask: the repair it is about (`aiAutomationTenantRepairAskLead`), the email whole, then why it
+ *  asks. */
 export const aiAutomationContractorAskMessage = (
   contractor: Pick<AiAutomationContractor, 'name'>, rows: readonly AiAutomationAskRow[], why: readonly AiAutomationAskRow[],
+  lead = '',
 ): { readonly title: string; readonly text: string } => ({
   title: `Email ${contractor.name.trim()} about a repair?`,
-  text: [...rows, ...why].map((row) => `${row.label}: ${row.value}`).join('\n'),
+  text: withLead(lead, aiAutomationAskText(rows, why)),
 });
 
-/** A visit's notice's ask. */
+/** A visit's notice's ask: what the contractor said (`aiAutomationContractorNotice`'s sentence), the notice whole, then
+ *  why it asks. */
 export const aiAutomationTenantVisitAskMessage = (
-  rows: readonly AiAutomationAskRow[], why: readonly AiAutomationAskRow[],
+  rows: readonly AiAutomationAskRow[], why: readonly AiAutomationAskRow[], lead = '',
 ): { readonly title: string; readonly text: string } => ({
   title: 'Tell the tenant the day the contractor comes?',
-  text: [...rows, ...why].map((row) => `${row.label}: ${row.value}`).join('\n'),
+  text: withLead(lead, aiAutomationAskText(rows, why)),
 });
 
 // ────────────────────────────────────────────────────────────────

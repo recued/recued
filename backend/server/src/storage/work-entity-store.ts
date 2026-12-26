@@ -6,8 +6,9 @@ import { editTaskChecklist } from './task-checklist.js';
 import { createTaskDuplicateStore, ensureTaskDuplicateSchema, TASK_DUPLICATE_TABLE } from './task-duplicates.js';
 import { createNoteVersionStore, ensureNoteVersionSchema, noteHasLocalHistory, type NoteVersionFiles } from './note-version-store.js';
 import { createNoteProcedureStore, ensureNoteProcedureSchema, type NoteProcedureStore } from './note-procedure-store.js';
-import { ensureAssetLoanSchema, settleAssetLoanOnStatusChange } from './asset-loan-store.js';
-import { ensureAssetServiceVisitSchema } from './asset-service-visit-store.js';
+import { currentAssetLoan, ensureAssetLoanSchema, settleAssetLoanOnStatusChange, type AssetLoanNow } from './asset-loan-store.js';
+import { createAssetKitReservationStore } from './asset-kit-reservation-store.js';
+import { createAssetServiceVisitStore, ensureAssetServiceVisitSchema, type AssetServices } from './asset-service-visit-store.js';
 import { ensureAssetContentsCheckSchema } from './asset-contents-check-store.js';
 import { ensureAssetInventorySchema } from './asset-inventory-store.js';
 import { createAssetReadingHistory, ensureAssetReadingCorrections } from './asset-reading-history.js';
@@ -58,7 +59,7 @@ import {
   workEntitySearchableText,
 } from '../work-entity-searchable-text.js';
 import {
-  ASSET_SOURCE_RANKS, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, AssetValidationError, validateAsset, canonicalJSONStringify,
+  ASSET_SOURCE_RANKS, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, PURSUIT_CLASS_ID, AssetValidationError, validateAsset, canonicalJSONStringify,
   type Asset, type AssetContributionKind, type AssetEvidence, type AssetFactSource, type AssetPatch, type AssetWriteSource, type AssetCondition, type AssetReading, type AssetAttributeReadingCommand, type AssetAddEvidenceCommand,
   CONFLICT_POLICIES,
   COMMITMENT_AMOUNT_REGEX,
@@ -100,6 +101,7 @@ import {
   type CommitmentViewFilters,
   calendarDayMs,
   localDayAsDateOnly,
+  timedDueMs,
   type TaskListFilter,
   type TaskCommitmentBlocker,
   WORK_ENTITY_KINDS,
@@ -242,6 +244,7 @@ const TABLE_FOR_KIND: Record<WorkEntityKind, string> = {
 // ────────────────────────────────────────────────────────────────
 
 export class WorkEntityValidationError extends Error {
+  readonly code = 'WORK_ENTITY_INVALID';
   readonly field?: string;
   constructor(message: string, field?: string) {
     super(message);
@@ -250,7 +253,12 @@ export class WorkEntityValidationError extends Error {
   }
 }
 
+/** A word that is not in its closed list, said with the words that are: whoever wrote it cannot guess them. */
+const unknownWord = (what: string, value: unknown, allowed: ReadonlySet<string>, field = what): WorkEntityValidationError =>
+  new WorkEntityValidationError(`unknown ${what} '${String(value)}' (one of ${[...allowed].join(', ')})`, field);
+
 export class SourceRegistrationError extends Error {
+  readonly code = 'SOURCE_REGISTRATION_INVALID';
   constructor(message: string) {
     super(message);
     this.name = 'SourceRegistrationError';
@@ -1132,6 +1140,16 @@ export const unambiguousDateMs = (text: string): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
+/** A due date someone wrote, as the store keeps it: `unambiguousDateMs`, and a TIME
+ *  that falls on midnight UTC a millisecond past it (`timedDueMs`). There alone it
+ *  would be the whole day: "by 7:00 PM" in Chicago was kept as "the next day"
+ *  (2026-12-24). Midnight written in UTC stays the day, as recipes and other apps
+ *  write one. */
+export const dueTextMs = (text: string): number | null => {
+  const ms = unambiguousDateMs(text);
+  return ms !== null && /T.*[+-](?!00:?00$)\d{2}:?\d{2}$/iu.test(text.trim()) ? timedDueMs(ms) : ms;
+};
+
 /** A stored text date as epoch ms, or null when it names none. What
  *  `unambiguousDateMs` reads, and a date-time with NO zone as well — the
  *  repair cannot refuse what is already stored:
@@ -1547,6 +1565,7 @@ export interface ProjectWriteInput extends WorkEntitySourceIdentityInput {
 }
 
 export interface WorkEntityListQuery {
+  asset_parent_search?: true;
   /** Commitment-only exact blocking membership, before pagination and count. */
   blocks_project_id?: string;
   /** Note-only exact membership, applied before pagination and count. */
@@ -1598,11 +1617,18 @@ export interface WorkEntityContactRelationshipSummary {
   projects: WorkEntityRelationshipCounts;
 }
 
+/** A task, promise or booking as its reminder needs it (`listDueBetween`): when it is due, promised for or starts. */
+export interface WorkDue {
+  readonly id: string;
+  readonly title: string;
+  readonly anchor_at: number;
+}
+
 const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 1000;
 
 // `asset_class` is read by `assetListWhere` alone, which validates it there.
-type NormalizedListQuery = Omit<Required<WorkEntityListQuery>, 'task_filter' | 'commitment_filter' | 'time_zone' | 'asset_class'> & {
+type NormalizedListQuery = Omit<Required<WorkEntityListQuery>, 'task_filter' | 'commitment_filter' | 'time_zone' | 'asset_class' | 'asset_parent_search'> & {
   task_filter: TaskListFilter | null;
   commitment_filter: CommitmentViewFilters | null;
   time_zone: string | undefined;
@@ -1684,6 +1710,7 @@ const buildListWhere = (
 ): { sql: string; params: unknown[] } => {
   const clauses: string[] = [];
   const params: unknown[] = [];
+  const projectFilters = parentProjectFilter && !taskFilters;
   if (q.commitment_filter !== null) {
     if (!commitmentFilters) throw new WorkEntityValidationError('commitment_filter requires commitments', 'commitment_filter');
     const { direction, status } = q.commitment_filter;
@@ -1775,9 +1802,9 @@ const buildListWhere = (
       );
       params.push(...q.booking_lifecycle_states);
     }
-  } else if ((!taskFilters && !commitmentFilters && !noteFilters && q.search.length > 0) || q.booking_lifecycle_states.length > 0) {
+  } else if ((!taskFilters && !projectFilters && !commitmentFilters && !noteFilters && q.search.length > 0) || q.booking_lifecycle_states.length > 0) {
     throw new WorkEntityValidationError(
-      'search requires tasks, notes, bookings or commitments; booking_lifecycle_states requires bookings',
+      'search requires tasks, projects, notes, bookings or commitments; booking_lifecycle_states requires bookings',
       q.search.length > 0 ? 'search' : 'booking_lifecycle_states',
     );
   }
@@ -1785,6 +1812,11 @@ const buildListWhere = (
     const pattern = `%${escapeLike(q.search.toLowerCase())}%`;
     clauses.push(`(js_lower(statement) LIKE ? ESCAPE '\\' OR js_lower(id) LIKE ? ESCAPE '\\' OR js_lower(COALESCE(counterparty_contact_id, '')) LIKE ? ESCAPE '\\')`);
     params.push(pattern, pattern, pattern);
+  }
+  if (projectFilters && q.search.length > 0) {
+    const pattern = `%${escapeLike(q.search.toLowerCase())}%`;
+    clauses.push(`(js_lower(title) LIKE ? ESCAPE '\\' OR js_lower(COALESCE(description, '')) LIKE ? ESCAPE '\\')`);
+    params.push(pattern, pattern);
   }
   if ((taskFilters || noteFilters) && q.search.length > 0) {
     const pattern = `%${escapeLike(q.search.toLowerCase())}%`;
@@ -1886,7 +1918,18 @@ const projectSourceRowIdentity = (
 /** The asset list and sphere selection share visibility and literal search. */
 export const assetListWhere = (query?: WorkEntityListQuery) => {
   const norm = normalizeListQuery(query); const where = buildListWhere({ ...norm, search: '' });
-  if (norm.search) { where.sql += ' AND (instr(js_lower(name),?)>0 OR instr(js_lower(COALESCE(class_id,\'\')),?)>0)'; where.params.push(norm.search.toLowerCase(), norm.search.toLowerCase()); }
+  if (norm.search) {
+    const term = norm.search.toLowerCase();
+    where.sql += ` AND (instr(js_lower(name),?)>0 OR instr(js_lower(COALESCE(class_id,'')),?)>0`;
+    where.params.push(term, term);
+    if (query?.asset_parent_search) {
+      where.sql += ` OR instr(js_lower(COALESCE(serial_number,'')),?)>0 OR EXISTS (
+        SELECT 1 FROM json_each(data_blob,'$.anchors') AS place
+        WHERE json_extract(place.value,'$.kind')='place' AND instr(js_lower(COALESCE(json_extract(place.value,'$.name'),'')),?)>0)`;
+      where.params.push(term, term);
+    }
+    where.sql += ')';
+  }
   const scope = query?.asset_class;
   if (scope !== undefined) {
     if (!scope || typeof scope.id !== 'string' || !scope.id || (scope.match !== 'only' && scope.match !== 'except')) throw new WorkEntityValidationError('invalid asset class scope', 'asset_class');
@@ -2285,10 +2328,7 @@ const validateDateField = (field: string, value: unknown): void => {
 const validateTaskInput = (input: TaskWriteInput): void => {
   validateText('title', input.title, TASK_TITLE_MAX, true);
   if (input.priority !== undefined && !TASK_PRIORITY_SET.has(input.priority)) {
-    throw new WorkEntityValidationError(
-      `unknown priority '${input.priority}'`,
-      'priority',
-    );
+    throw unknownWord('priority', input.priority, TASK_PRIORITY_SET);
   }
   if (input.due_at !== undefined && !Number.isFinite(input.due_at)) {
     throw new WorkEntityValidationError('due_at must be a finite number', 'due_at');
@@ -2377,10 +2417,7 @@ const validateBookingInput = (input: BookingWriteInput): void => {
     input.lifecycle_state !== undefined
     && !BOOKING_LIFECYCLE_STATE_SET.has(input.lifecycle_state)
   ) {
-    throw new WorkEntityValidationError(
-      `unknown lifecycle_state '${input.lifecycle_state}'`,
-      'lifecycle_state',
-    );
+    throw unknownWord('lifecycle_state', input.lifecycle_state, BOOKING_LIFECYCLE_STATE_SET);
   }
   // Same money contract as `commitment` — one nullable value object,
   // both halves or neither, enforced again by the table CHECK. Reusing
@@ -2407,44 +2444,29 @@ const validateCommitmentInput = (input: CommitmentWriteInput): void => {
   validateDateField('promised_at', input.promised_at);
   validateDateField('promised_for_at', input.promised_for_at);
   if (!COMMITMENT_DIRECTION_SET.has(input.direction)) {
-    throw new WorkEntityValidationError(
-      `unknown direction '${input.direction}'`,
-      'direction',
-    );
+    throw unknownWord('direction', input.direction, COMMITMENT_DIRECTION_SET);
   }
   validateText('statement', input.statement, COMMITMENT_STATEMENT_MAX, true);
   if (
     input.lifecycle_state !== undefined
     && !COMMITMENT_LIFECYCLE_STATE_SET.has(input.lifecycle_state)
   ) {
-    throw new WorkEntityValidationError(
-      `unknown lifecycle_state '${input.lifecycle_state}'`,
-      'lifecycle_state',
-    );
+    throw unknownWord('lifecycle_state', input.lifecycle_state, COMMITMENT_LIFECYCLE_STATE_SET);
   }
   if (
     input.due_status !== undefined
     && !COMMITMENT_DUE_STATUS_SET.has(input.due_status)
   ) {
-    throw new WorkEntityValidationError(
-      `unknown due_status '${input.due_status}'`,
-      'due_status',
-    );
+    throw unknownWord('due_status', input.due_status, COMMITMENT_DUE_STATUS_SET);
   }
   if (
     input.expiry_policy !== undefined
     && !COMMITMENT_EXPIRY_POLICY_SET.has(input.expiry_policy)
   ) {
-    throw new WorkEntityValidationError(
-      `unknown expiry_policy '${input.expiry_policy}'`,
-      'expiry_policy',
-    );
+    throw unknownWord('expiry_policy', input.expiry_policy, COMMITMENT_EXPIRY_POLICY_SET);
   }
   if (!COMMITMENT_DERIVATION_SET.has(input.derivation)) {
-    throw new WorkEntityValidationError(
-      `unknown derivation '${input.derivation}'`,
-      'derivation',
-    );
+    throw unknownWord('derivation', input.derivation, COMMITMENT_DERIVATION_SET);
   }
   if (
     input.derivation_confidence !== undefined
@@ -2485,10 +2507,7 @@ const validateCommitmentInput = (input: CommitmentWriteInput): void => {
     }
     for (const [i, entry] of input.evidence_blob.entries()) {
       if (!COMMITMENT_EVIDENCE_KIND_SET.has(entry.kind)) {
-        throw new WorkEntityValidationError(
-          `unknown evidence kind '${String(entry.kind)}'`,
-          `evidence_blob[${i}].kind`,
-        );
+        throw unknownWord('evidence kind', entry.kind, COMMITMENT_EVIDENCE_KIND_SET, `evidence_blob[${i}].kind`);
       }
       // Common fields on every family (`CommitmentEvidenceBase`).
       if (typeof entry.full_target_id !== 'string' || entry.full_target_id.length === 0) {
@@ -2647,7 +2666,7 @@ const validateProjectInput = (input: ProjectWriteInput): void => {
     throw new WorkEntityValidationError('Choose a positive time budget in whole minutes.', 'time_budget_minutes');
   }
   if (input.state !== undefined && !PROJECT_STATE_SET.has(input.state)) {
-    throw new WorkEntityValidationError(`unknown state '${input.state}'`, 'state');
+    throw unknownWord('state', input.state, PROJECT_STATE_SET);
   }
 };
 
@@ -2706,7 +2725,8 @@ export interface WorkEntityStore {
   /** Run `write`, then roll back everything it wrote: what a write would do, or why
    * it would be refused, with nothing written. */
   dryRun<T>(write: () => T): T;
-  recordAttributeReading(input: AssetAttributeReadingCommand, source: AssetWriteSource, now?: number): Asset;
+  recordAttributeReading(input: AssetAttributeReadingCommand, source: AssetWriteSource, now?: number,
+    claim?: (asset: Asset, replay: boolean) => void): Asset;
   addAssetEvidence(input: AssetAddEvidenceCommand, retainAttachment: (assetId: string) => AssetEvidence, now?: number): Asset;
   ensureAsset(input: AssetWriteInput & { id: string }, now?: number): { asset: Asset; created: boolean };
   readAsset(id: string): Asset | null;
@@ -2739,11 +2759,16 @@ export interface WorkEntityStore {
    *  the reminder service sends). By name: the first `limit`, and how many in all.
    *  Optional so a test double need not carry it; the store this server builds does. */
   listHouseholdAssets?(limit: number): { assets: Array<{ id: string; name: string }>; total: number };
-  /** The assets the asset list shows that name a holder, newest-updated first, at
-   *  most `limit`: what `work.search` matches a holder's name against, since a name
-   *  is never indexed. Optional so a test double need not carry it; the store this
-   *  server builds does. */
+  /** The assets the asset list shows that name a holder or are out on loan, newest-updated
+   *  first, at most `limit`: what `work.search` matches a holder's or a borrower's name
+   *  against, since a name is never indexed. Optional so a test double need not carry it;
+   *  the store this server builds does. */
   listAssetsWithHolder?(limit: number): Asset[];
+  /** What is kept beside an asset's own fields and `work.read` tells with them: the loan it is
+   *  out on (its own, or that of the kit it went out with), and its recorded services, newest
+   *  first, with what they cost in all. Optional as above. */
+  assetLoan?(asset: Pick<Asset, 'id' | 'created_at'>): AssetLoanNow | undefined;
+  assetServices?(id: string, latest: number): AssetServices | undefined;
   deleteAsset(id: string, opts?: { tombstone?: boolean; now?: number }): boolean;
   walkByAssetId(after_id: string, batch_size: number): Asset[];
   /** ID-ordered active/lent assets with an assigned class, using the ordinary
@@ -2930,6 +2955,10 @@ export interface WorkEntityStore {
   readBooking(id: string): Booking | null;
   listBookings(query?: WorkEntityListQuery): Booking[];
   listConfirmedBookingOverlaps(startAt: number, endAt: number, limit: number): CalendarBookingOverlap[];
+  /** ⛔ Every open task, promise or booking due in `[from, until]`, soonest first: what their reminders are about
+   *  (`work-entity-reminder-sweep.ts`). By date and with no limit: the lists above give the rows changed last, 100 of
+   *  them unless asked for more, and a deadline outside those was never told of. */
+  listDueBetween(kind: 'task' | 'commitment' | 'booking', from: number, until: number): WorkDue[];
   listReceptionBookingBusy(input: {
     endpoint_id: string;
     window_start: number;
@@ -3092,6 +3121,8 @@ export interface WorkEntityStore {
    *  (all sync_states), for the removal-dialog "[N] records" preview.
    *  Cheap COUNT; no row materialization. */
   countRecordsForSource(source_id: string): number;
+  /** Repair a previously omitted mirror flag without emitting a new task event. */
+  reconcileTaskCompletion(sourceId: string, connection: string, completedState: string): number;
   // ── dirty-write state (D-192 P4 — spec § Conflict model) ───────
   /** Stage a Recued-originated dirty-write on a row. A DEDICATED
    *  channel, deliberately outside the full-row upsert column set: a
@@ -3415,7 +3446,11 @@ export const createWorkEntityStore = (
     indexWorkEntity('asset', written);
     return written;
   };
-  const checkAssetParent = (asset: Asset): void => {
+  const checkAssetParent = (asset: Asset, previous: Asset | null): void => {
+    // Retirement reconciles asynchronously, including after a restart. A new link or a
+    // reactivated part must not join a cascade after its owner has reviewed the set.
+    let joining = (asset.status === 'active' || asset.status === 'lent') && (!previous || previous.belongs_to !== asset.belongs_to
+      || previous.retirement !== asset.retirement || (previous.status !== 'active' && previous.status !== 'lent'));
     const seen = new Set([asset.id]);
     let id = asset.belongs_to;
     while (id !== undefined) {
@@ -3425,6 +3460,11 @@ export const createWorkEntityStore = (
       if (!parent || parent.deleted_at != null || !['live', 'stale_unreachable'].includes(parent.sync_state)) {
         throw new AssetValidationError('belongs_to must name a live asset', 'belongs_to');
       }
+      if (joining && parent.class_id === PURSUIT_CLASS_ID && parent.status === 'retired'
+        && db.prepare('SELECT 1 FROM asset_retirement_job WHERE asset_id=?').get(id)) {
+        throw new AssetValidationError('This pursuit is ending. Refresh before adding or bringing back a part.', 'belongs_to');
+      }
+      joining = joining && parent.retirement === 'part';
       id = parent.belongs_to;
     }
   };
@@ -3547,7 +3587,7 @@ export const createWorkEntityStore = (
       draft.rules = [...rows.values()];
     }
     if (held.length) throw new AssetFieldHeldError(held);
-    validateAsset(draft); checkAssetParent(draft);
+    validateAsset(draft); checkAssetParent(draft, existing);
     if (existing && existing.status !== draft.status) settleAssetLoanOnStatusChange(db, draft, now);
     if (existing && JSON.stringify(existing) === JSON.stringify(draft)) return existing;
     const written = persistAsset(draft, { ...existing, ...input }, now);
@@ -3564,7 +3604,7 @@ export const createWorkEntityStore = (
     }
     return written;
   })();
-  const recordAttributeReading: WorkEntityStore['recordAttributeReading'] = (input, source, now = Date.now()) => db.transaction(() => {
+  const recordAttributeReading: WorkEntityStore['recordAttributeReading'] = (input, source, now = Date.now(), claim) => db.transaction(() => {
     const validField = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(value) && !['constructor', 'prototype'].includes(value);
     if (source.kind !== 'owner' || input.action !== 'asset.record_attribute_reading') throw new AssetValidationError('Recording an attribute requires the owner');
     if (!validField(input.attribute) || input.attribute === ASSET_DOCUMENT_DETAILS_ATTRIBUTE || !validField(input.field)) throw new AssetValidationError('Choose an ordinary text attribute and a valid reading field');
@@ -3579,9 +3619,12 @@ export const createWorkEntityStore = (
     const sourcePath = `attributes.${input.attribute}`; const path = `readings.${input.field}`;
     const reading: AssetReading = { ...input.reading, evidence: [{ collection: 'asset', id: asset.id, field: sourcePath, value: input.expected_source.value }] };
     const revision = `attribute:${createHash('sha256').update(canonicalJSONStringify({ input, source })).digest('hex')}`;
-    // The operation identity lives in the existing field receipt, so this
-    // optional capability needs no new table, trigger, or work on plain edits.
-    if (asset.field_sources[path]?.kind === 'owner' && asset.field_sources[path]?.revision === revision) {
+    if (asset.class_id === 'body' && (input.field === 'height' || input.field === 'weight'))
+      throw new AssetValidationError('Use the Body measurement form for height and weight.');
+    const replay = asset.field_sources[path]?.kind === 'owner' && asset.field_sources[path]?.revision === revision;
+    // Claim the owner's request in this transaction. A failed precondition or write rolls the claim back.
+    claim?.(asset, replay);
+    if (replay) {
       if (canonicalJSONStringify(asset.readings[input.field]) !== canonicalJSONStringify(reading)) throw new AssetValidationError('This reading field changed. Refresh and review its current value.');
       return asset;
     }
@@ -3754,8 +3797,20 @@ export const createWorkEntityStore = (
   };
   const listAssetsWithHolder: NonNullable<WorkEntityStore['listAssetsWithHolder']> = limit => {
     const { where } = assetListWhere();
-    return (db.prepare(`SELECT * FROM ${ASSET_TABLE} ${where.sql} AND holder_contact IS NOT NULL ORDER BY updated_at DESC,id ASC LIMIT ?`)
+    return (db.prepare(`SELECT * FROM ${ASSET_TABLE} ${where.sql} AND (holder_contact IS NOT NULL
+        OR id IN (SELECT asset_id FROM asset_loan WHERE closed_at IS NULL)) ORDER BY updated_at DESC,id ASC LIMIT ?`)
       .all(...where.params, limit) as AssetRow[]).map(rowToAsset);
+  };
+  let assetKits: ReturnType<typeof createAssetKitReservationStore> | undefined;
+  const assetLoan: NonNullable<WorkEntityStore['assetLoan']> = asset => {
+    const loan = currentAssetLoan(db, assetKits ??= createAssetKitReservationStore(db), asset);
+    return loan && { borrower_id: loan.borrower_id, lent_at: loan.lent_at, due_on: loan.due_on,
+      ...(loan.asset_id !== asset.id ? { kit_id: loan.asset_id } : {}) };
+  };
+  const serviceVisits = createAssetServiceVisitStore(db);
+  const assetServices: NonNullable<WorkEntityStore['assetServices']> = (id, latest) => {
+    const { visits, recorded } = serviceVisits.latest(id, latest);
+    return recorded === 0 ? undefined : { visits, recorded, ...serviceVisits.costSummary(id) };
   };
   // Each row climbs its parents only while its audience is unset, so it ends on the
   // first audience it has; the depth bound stands in for the no-cycles rule.
@@ -3782,6 +3837,7 @@ export const createWorkEntityStore = (
     db.prepare('DELETE FROM asset_contents_check WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_loan WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_loan_reservation WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_lending_block_request WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_lending_block WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_lending_pause WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_repair_hold WHERE asset_id=?').run(id);
@@ -3791,6 +3847,7 @@ export const createWorkEntityStore = (
     db.prepare('DELETE FROM asset_observation_delivery WHERE binding_id IN (SELECT id FROM asset_observation_binding WHERE asset_id=?)').run(id);
     db.prepare('DELETE FROM asset_observation_binding WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_reading_history WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_reading_request WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_reading_correction WHERE asset_id=?').run(id);
     if (hasFileVersionBindings()) db.prepare("DELETE FROM file_attachment_bindings WHERE kind='asset_evidence' AND owner_id=?").run(id);
     db.prepare('DELETE FROM asset_observation_handoff WHERE asset_id=?').run(id);
@@ -3823,7 +3880,9 @@ export const createWorkEntityStore = (
       ORDER BY id`).all({ after, size: Math.min(MAX_LIST_LIMIT, Math.max(1, limit)) }) as Array<AssetRow & { evidence_page_end: string }>;
     return { assets: rows.map(rowToAsset), cursor: rows[0]?.evidence_page_end ?? after };
   };
-  if (!(db.prepare('PRAGMA table_info(asset_observation_binding)').all() as { name: string }[]).some(row => row.name === 'recipe_hash')) db.exec('ALTER TABLE asset_observation_binding ADD COLUMN recipe_hash TEXT');
+  const bindingColumns = db.prepare('PRAGMA table_info(asset_observation_binding)').all() as { name: string }[];
+  if (!bindingColumns.some(row => row.name === 'recipe_hash')) db.exec('ALTER TABLE asset_observation_binding ADD COLUMN recipe_hash TEXT');
+  if (!bindingColumns.some(row => row.name === 'revision')) db.exec('ALTER TABLE asset_observation_binding ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
   const bindAssetObservations: WorkEntityStore['bindAssetObservations'] = binding => {
     const asset = readAsset(binding.asset_id);
     if (!asset || asset.deleted_at != null) throw new AssetValidationError('A live asset is required');
@@ -3839,7 +3898,8 @@ export const createWorkEntityStore = (
     const prior = db.prepare('SELECT asset_id,actor_ref,source_ref FROM asset_observation_binding WHERE id=?').get(binding.id) as Pick<AssetObservationBinding, 'asset_id' | 'actor_ref' | 'source_ref'> | undefined;
     if (prior && (prior.asset_id !== binding.asset_id || prior.actor_ref !== binding.actor_ref || prior.source_ref !== binding.source_ref)) throw new AssetValidationError('Binding identities cannot be reassigned');
     db.prepare(`INSERT INTO asset_observation_binding(id,asset_id,actor_ref,source_ref,fields,enabled,recipe_hash) VALUES(@id,@asset_id,@actor_ref,@source_ref,@fields,@enabled,@recipe_hash)
-      ON CONFLICT(id) DO UPDATE SET fields=excluded.fields,enabled=excluded.enabled,recipe_hash=excluded.recipe_hash`).run({ ...binding, recipe_hash: binding.recipe_hash ?? null, fields: JSON.stringify(binding.fields), enabled: binding.enabled ? 1 : 0 });
+      ON CONFLICT(id) DO UPDATE SET fields=excluded.fields,enabled=excluded.enabled,recipe_hash=excluded.recipe_hash,revision=revision+1
+      WHERE fields IS NOT excluded.fields OR enabled IS NOT excluded.enabled OR recipe_hash IS NOT excluded.recipe_hash`).run({ ...binding, recipe_hash: binding.recipe_hash ?? null, fields: JSON.stringify(binding.fields), enabled: binding.enabled ? 1 : 0 });
   };
   const moveAssetObservations: WorkEntityStore['moveAssetObservations'] = (from, to) => db.transaction(() => {
     if (from === to || !readAsset(to)) throw new AssetValidationError('Move observations to another live asset');
@@ -3861,8 +3921,8 @@ export const createWorkEntityStore = (
         WHERE json_extract(e.value, '$.collection')='file' AND json_extract(e.value, '$.id')=b.version_id
       )`).run(to, from, to, to);
   })();
-  type ObservationBindingRow = Omit<AssetObservationBinding, 'fields' | 'enabled' | 'recipe_hash'> & { fields: string; enabled: number; recipe_hash: string | null };
-  const observationBinding = ({ recipe_hash, ...row }: ObservationBindingRow): AssetObservationBinding =>
+  type ObservationBindingRow = Omit<AssetObservationBinding, 'fields' | 'enabled' | 'recipe_hash'> & { fields: string; enabled: number; recipe_hash: string | null; revision: number };
+  const observationBinding = ({ recipe_hash, revision: _revision, ...row }: ObservationBindingRow): AssetObservationBinding =>
     ({ ...row, ...(recipe_hash ? { recipe_hash } : {}), fields: JSON.parse(row.fields) as string[], enabled: row.enabled === 1 });
   const listAssetObservationBindings: WorkEntityStore['listAssetObservationBindings'] = id =>
     (db.prepare('SELECT * FROM asset_observation_binding WHERE asset_id=? ORDER BY actor_ref,source_ref').all(id) as ObservationBindingRow[]).map(observationBinding);
@@ -5290,12 +5350,13 @@ export const createWorkEntityStore = (
     const slotStart = input.slot_start_at ?? null;
     const slotEnd = input.slot_end_at ?? null;
     if ((slotStart === null) !== (slotEnd === null)) {
-      throw new Error(
+      throw new WorkEntityValidationError(
         'writeBooking: slot_start_at and slot_end_at must be supplied together (a half-populated slot is a corrupt time, not a partly known one)',
+        'slot_start_at',
       );
     }
     if (slotStart !== null && slotEnd !== null && slotEnd <= slotStart) {
-      throw new Error('writeBooking: slot_end_at must be after slot_start_at');
+      throw new WorkEntityValidationError('writeBooking: slot_end_at must be after slot_start_at', 'slot_end_at');
     }
     const before = input.id === undefined ? undefined : bookingById.get(id) as BookingRow | undefined;
     const reception_record_id = before?.reception_record_id ?? input.reception_record_id ?? null;
@@ -5462,6 +5523,17 @@ export const createWorkEntityStore = (
       .all(...where.params, norm.limit, norm.offset) as BookingRow[];
     return rows.map(projectBooking);
   };
+
+  const dueBetween = (table: string, title: string, due: string, open: string) => db.prepare(
+    `SELECT id, ${title} AS title, ${due} AS anchor_at FROM ${table}
+     WHERE ${open} AND ${due} BETWEEN ? AND ? AND sync_state = 'live' AND deleted_at IS NULL ORDER BY ${due}, id`);
+  const dueStatements = {
+    task: dueBetween(TASK_TABLE, 'title', 'due_at', 'done = 0'),
+    // D-325 — a promise made by an occasion or an asset has reminders of its own.
+    commitment: dueBetween(COMMITMENT_TABLE, 'statement', 'promised_for_at', "lifecycle_state = 'pending' AND derivation <> 'rule_emitted'"),
+    booking: dueBetween(BOOKING_TABLE, 'title', 'slot_start_at', "lifecycle_state NOT IN ('cancelled', 'completed', 'no_show')"),
+  };
+  const listDueBetween: WorkEntityStore['listDueBetween'] = (kind, from, until) => dueStatements[kind].all(from, until) as WorkDue[];
 
   const findBooking: WorkEntityStore['findBooking'] = (predicate, q) => {
     for (const b of listBookings(q)) {
@@ -6093,7 +6165,7 @@ export const createWorkEntityStore = (
     countCommitments,
     writeAsset, ensureAsset, dryRun, readAsset, readAssets, readAssetEffective, readAssetsEffective,
     hasDefaultAssetProjection() { return this.readAssetEffective === readAssetEffective && this.readAssetsEffective === readAssetsEffective; },
-    listAssets, listAssetIdsOnLoan, assetCandidates, countAssets, listHouseholdAssets, listAssetsWithHolder, deleteAsset, walkByAssetId, walkAssetsForClassUpdates, walkAssetsForEvidenceRefresh,
+    listAssets, listAssetIdsOnLoan, assetCandidates, countAssets, listHouseholdAssets, listAssetsWithHolder, assetLoan, assetServices, deleteAsset, walkByAssetId, walkAssetsForClassUpdates, walkAssetsForEvidenceRefresh,
     listAssetChildren: id => (db.prepare(`SELECT * FROM ${ASSET_TABLE} WHERE belongs_to=? AND deleted_at IS NULL ORDER BY id`).all(id) as AssetRow[]).map(rowToAsset),
     listPursuitTasks,
     bindAssetObservations, moveAssetObservations, listAssetObservationBindings, listAssetObservationBindingsForAssets, allowAssetAutomaticUpdates, assetObservationHandoffs, writeAssetObservations, assetReadingHistory, assetReadingHistories, withAssetReadingHistories, assetReadingAt, recordAttributeReading, addAssetEvidence,
@@ -6104,6 +6176,7 @@ export const createWorkEntityStore = (
     ensureBooking,
     readBooking,
     listBookings,
+    listDueBetween,
     listConfirmedBookingOverlaps,
     listReceptionBookingBusy,
     listUnassignedReceptionBookingBusy,
@@ -6146,6 +6219,12 @@ export const createWorkEntityStore = (
       checkQuerySpelling(db, WORK_ENTITY_FTS_TABLE, query),
     deleteRecordsForSource,
     countRecordsForSource,
+    reconcileTaskCompletion: (sourceId, connection, completedState) => db.prepare(
+      `UPDATE ${TASK_TABLE} SET done = 1, source_record_hash = NULL
+       WHERE source_id = ? AND connection_id = ? AND source_record_id IS NOT NULL
+         AND state = ? AND done = 0 AND pending_write_blob IS NULL
+         AND sync_state = 'live' AND deleted_at IS NULL`,
+    ).run(sourceId, connection, completedState).changes,
     stagePendingWrite,
     clearPendingWrite,
   };

@@ -446,6 +446,20 @@ describe('D-166 contract_id lifecycle RPCs', () => {
     ]);
   });
 
+  it('names the public form in both lists without renaming the contract the next boot must find', async () => {
+    const { store, handlers } = makeHarness();
+    const display_name = 'Reception door — reschedule-booking-managed';
+    const door = await mintContract(handlers, {
+      display_name, scope: { channels: ['reception'], actors: ['anonymous'] }, door_types: ['reception'],
+    });
+    const other = await mintContract(handlers, { display_name, scope: {}, door_types: ['mcp'] });
+    const listed = await listContracts(handlers, { derived_doors_only: true, limit: 10 });
+    expect(listed.contracts).toMatchObject([{ contract_id: door.contract_id, display_name: 'Public form — Reschedule a booking' }]);
+    expect((await listContracts(handlers, { contract_id: door.contract_id })).contracts).toEqual(listed.contracts);
+    expect((await listContracts(handlers, { contract_id: other.contract_id })).contracts).toEqual([other]);
+    expect(createContractDefinitionStore(store, { now: () => now }).get(door.contract_id)?.display_name).toBe(display_name);
+  });
+
   it('pages authored standing contracts with an opaque keyset cursor', async () => {
     const { handlers } = makeHarness();
 

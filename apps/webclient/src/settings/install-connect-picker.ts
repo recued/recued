@@ -19,7 +19,8 @@
  *  COLLAPSED one-liner ("Will connect: <connection>") with a "Use a different
  *  connection" expander → a radio list of candidates + a "Don't connect now" option
  *  + a deep-link to enroll a NEW connection. With NO candidate it renders just the
- *  enroll deep-link + "install now, connect later" hint.
+ *  enroll deep-link + "install now, connect later" hint, unless the service asks
+ *  for no key: the install then sets the connection up itself, and this says so.
  *
  *  "Set up a new connection" is a DEEP-LINK to the existing BYO enroll form
  *  (`#connections/others/enroll/<vendor>`), identical to the readiness control's
@@ -29,7 +30,14 @@
 
 import { serializeShellRoute } from '../shell/route.js';
 import { connectionsEnrollAddress } from '../connections/connections-navigation.js';
-import type { ConnectionRequirement, EndpointCandidate } from '@recued/contracts';
+import {
+  findEndpointCandidates,
+  getSeededConnectionRequirements,
+  signInLabel,
+  type ConnectionRequirement,
+  type ConnectionView,
+  type EndpointCandidate,
+} from '@recued/contracts';
 
 /** The section wrapper — carries no value (presence marks the Connect section). */
 export const INSTALL_CONNECT_ATTR = 'data-recued-install-connect';
@@ -56,6 +64,9 @@ const COPY = {
   hint: 'You can install it now and set up the connection later.',
   summary_prefix: 'Will connect: ',
   carried_prefix: 'Keeps using: ',
+  keyless: (address: string): string =>
+    `It asks for no key, so installing sets this up for you, at ${address}.`,
+  checking: 'Checking its connection…',
   current_gone: (name: string): string =>
     `This Pack used “${name}”, which is no longer set up. Pick the connection to use.`,
   none_label: 'Not now. Just install it',
@@ -63,6 +74,31 @@ const COPY = {
   none_option: 'Do not connect now, just install it',
   arrow: ' →',
   also_heading: (vendor: string): string => `Also let it use, as your other ${vendor} packs do:`,
+};
+
+/** D-194 2b-2 / D-192 — the (single, v1) connection a pack needs, from its own
+ *  manifest (`connection_requirements[]`), so a pack that declares one is
+ *  recognized with no code edit. An explicit `[]` says it needs none; only a pack
+ *  without the field (one not yet migrated, like onedrive) falls back to the
+ *  interim compile-time seed. */
+export const connectRequirementOf = (
+  slug: string,
+  declared: readonly ConnectionRequirement[] | undefined,
+): ConnectionRequirement | undefined =>
+  declared !== undefined ? declared[0] : getSeededConnectionRequirements(slug)[0];
+
+/** D-194 2b-2 — the owner's api connections whose endpoint matches the
+ *  requirement, one Recued signs in for itself first, then one a broker does. */
+export const connectCandidates = (
+  requirement: ConnectionRequirement | undefined,
+  connections: ReadonlyArray<ConnectionView>,
+): EndpointCandidate[] => {
+  const rank = (name: string): number => {
+    const type = connections.find((view) => view.name === name)?.auth_type;
+    return type === 'oauth2_refresh' ? 0 : type === 'managed_oauth' ? 1 : 2;
+  };
+  return requirement === undefined ? [] : findEndpointCandidates(requirement, connections)
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 };
 
 /** The connection to pre-select when the dialog opens: the first endpoint
@@ -104,6 +140,26 @@ export const resolveChosenConnection = (
   return defaultChosenConnection(candidates);
 };
 
+/** What an install does about a pack's connection when the owner has none for its service: sets one
+ *  up at that address, since the service asks for no key; or the preview, which says so, is on its
+ *  way. Undefined when it is theirs to set up. */
+export type ConnectionSetUpByInstall = { readonly address: string } | 'checking';
+
+export const connectionSetUpByInstall = (
+  packSlug: string,
+  requirement: ConnectionRequirement,
+  /** Of `packs.install_preview`. An older server never sends it. */
+  keyless: ReadonlyArray<{ readonly pack_slug: string; readonly address: string }> | undefined,
+  previewLoading = false,
+): ConnectionSetUpByInstall | undefined =>
+  previewLoading && requirement.auth.type === 'none' && requirement.per_org !== true
+    ? 'checking'
+    : keyless?.find((connection) => connection.pack_slug === packSlug);
+
+/** Said of the packs an install brings in: their connections go in with them. */
+export const alsoConnectsNote = (addresses: readonly string[]): string =>
+  `Also connects to ${addresses.join(', ')}, which ${addresses.length === 1 ? 'asks' : 'ask'} for no key.`;
+
 export interface RenderInstallConnectPickerOptions {
   /** DOM document seam (mirrors the dialog's). */
   document: Document;
@@ -111,8 +167,15 @@ export interface RenderInstallConnectPickerOptions {
   requirement: ConnectionRequirement;
   /** D-322 — keep the pack service when several APIs share the same vendor. */
   packSlug?: string;
+  /** The pack's name, which often writes the service's ("Fleet - Home Assistant"). */
+  packName?: string;
+  /** False where a link away would lose what is being installed: the recipe
+   *  dialog in Discover offers a new connection once the install is through. */
+  linksToSetUp?: boolean;
   /** Existing endpoint-match candidates (empty ⇒ enroll-only). */
   candidates: readonly EndpointCandidate[];
+  /** With no candidate: what the install does about it (`connectionSetUpByInstall`). */
+  setUpByInstall?: ConnectionSetUpByInstall | undefined;
   /** The currently-picked connection name, or undefined = "don't connect now". */
   chosen: string | undefined;
   /** Whether the "Use a different connection" expander is open. */
@@ -142,10 +205,10 @@ export const renderInstallConnectPicker = (
   opts: RenderInstallConnectPickerOptions,
 ): HTMLElement => {
   const { document: doc, requirement, candidates, chosen, expanded, disabled } = opts;
-  const vendor = requirement.vendor;
+  const vendor = signInLabel(requirement.vendor, requirement.vendor, opts.packName === undefined ? [] : [opts.packName]);
   const enrollHref = opts.packSlug === undefined
-    ? serializeShellRoute('connections', 'others', 'enroll', vendor)
-    : connectionsEnrollAddress(vendor, { slug: opts.packSlug }).hash;
+    ? serializeShellRoute('connections', 'others', 'enroll', requirement.vendor)
+    : connectionsEnrollAddress(requirement.vendor, { slug: opts.packSlug }).hash;
 
   /** D-320 slice 2j — the shared connections beside the pick, ticked unless the
    *  owner unticked one. A first install only (an update keeps its list), and
@@ -199,16 +262,24 @@ export const renderInstallConnectPicker = (
   };
 
   if (candidates.length === 0) {
-    // No reusable connection — enroll, or install now and connect later.
-    const empty = doc.createElement('p');
-    empty.className = 'packs-dialog-connect-empty';
-    empty.textContent = COPY.empty(vendor);
-    section.appendChild(empty);
-    section.appendChild(enrollLink(COPY.enroll_empty(vendor)));
-    const hint = doc.createElement('p');
-    hint.className = 'packs-dialog-connect-hint';
-    hint.textContent = COPY.hint;
-    section.appendChild(hint);
+    const line = (className: string, text: string): HTMLElement => {
+      const p = doc.createElement('p');
+      p.className = className;
+      p.textContent = text;
+      section.appendChild(p);
+      return p;
+    };
+    if (opts.setUpByInstall === 'checking') {
+      line('packs-dialog-connect-hint', COPY.checking);
+    } else if (opts.setUpByInstall !== undefined) {
+      line('packs-dialog-connect-summary', COPY.summary_prefix + vendor).setAttribute(INSTALL_CONNECT_SUMMARY_ATTR, '');
+      line('packs-dialog-connect-hint', COPY.keyless(opts.setUpByInstall.address));
+    } else {
+      // No reusable connection — enroll, or install now and connect later.
+      line('packs-dialog-connect-empty', COPY.empty(vendor));
+      if (opts.linksToSetUp !== false) section.appendChild(enrollLink(COPY.enroll_empty(vendor)));
+      line('packs-dialog-connect-hint', COPY.hint);
+    }
     return section;
   }
 
@@ -244,8 +315,9 @@ export const renderInstallConnectPicker = (
   }
 
   // Expanded — radio list of candidates + a "don't connect" option + enroll.
-  // A shared radio group name makes the options mutually exclusive.
-  const groupName = 'packs-dialog-connect-choice';
+  // A shared radio group name makes the options mutually exclusive, within one
+  // pack: the recipe dialog can ask for several.
+  const groupName = `packs-dialog-connect-choice-${opts.packSlug ?? ''}`;
   const list = doc.createElement('ul');
   list.className = 'packs-dialog-connect-list';
 
@@ -284,7 +356,7 @@ export const renderInstallConnectPicker = (
   );
   section.appendChild(list);
   appendAlso(section);
-  section.appendChild(enrollLink(COPY.enroll_more));
+  if (opts.linksToSetUp !== false) section.appendChild(enrollLink(COPY.enroll_more));
   return section;
 };
 

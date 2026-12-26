@@ -37,7 +37,8 @@ const TENANCY: AiAutomationTenancy = {
   contract_id: CONTRACT, live: true, tenant_name: 'Ana Lima', unit: 'Flat 2, Harbour House', balance: '950.0000',
   tenant_email: 'ana@example.test',
 };
-const AI_LINE = 'Written by our AI assistant.';
+/** 2026-12-24 — Recued words it itself: no AI wrote it. */
+const AI_LINE = 'Sent by an AI assistant.';
 const SUBJECT = 'Rent reminder: Flat 2, Harbour House';
 const body = (reminder: number, due_on = '2026-12-01', tenancy: Partial<AiAutomationTenancy> = {}): string =>
   `${aiAutomationRentReminderEmail({ tenancy: { ...TENANCY, ...tenancy }, currency: 'GBP', due_on, reminder })!.body}\n\n${AI_LINE}`;
@@ -70,7 +71,7 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; tenancies?: AiAuto
   const pause: { now?: string } = {};
   const auto = { on: opts.autoOn === true };
   const sent: Array<{ slug: string; input: MailSendInput }> = [];
-  const mail: { fails?: string; claim?: string } = {};
+  const mail: { fails?: string; claim?: string; imap?: boolean } = {};
   const claims = new Map<string, string>();
   const stored = new Map<string, RentReminderMail>();
   const asks: Array<{ ask_id: string; message: { title: string; text: string }; options: readonly unknown[];
@@ -112,6 +113,12 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; tenancies?: AiAuto
       }
       sent.push({ slug, input });
       claims.set(input.reconciliation_id!, 'sent');
+      // An IMAP account that reads its inbox alone: its send names the Message-ID, and the thread its headers give.
+      if (mail.imap === true) {
+        const message_id = `<r${String(sent.length)}@business.test>`;
+        return { source_id: message_id, message_id, sent_at: clock.t, _id: null, _collection: 'data.mail',
+          thread_id: (input.references?.[0] ?? input.in_reply_to ?? message_id).replace(/[<>]/gu, '') };
+      }
       return { source_id: `src_${String(sent.length)}`, message_id: `gm_${String(sent.length)}`, sent_at: clock.t, _id: null,
         _collection: 'data.mail', thread_id: 'thr_1' };
     },
@@ -249,7 +256,8 @@ describe('D-410 slice 12e, its fourth part — a reminder, asked of the owner ev
     const [ask] = w.asks;
     expect(ask!.message.title).toBe('Send a rent reminder to Ana Lima?');
     expect(ask!.message.text).toContain(`Reminder: ${body(1).slice(0, -AI_LINE.length - 2)}`);
-    expect(ask!.message.text).toContain(`AI line: ${AI_LINE}`);
+    expect(ask!.message.text).toContain(`Ends with: ${AI_LINE}`);
+    expect(ask!.message.text).not.toMatch(/Its grid|rank \d of 5/u);
     expect(ask!.message.text).toContain('To: ana@example.test');
     expect(ask!.message.text).toContain('Which: Reminder 1 of 2 for the rent due on 1 December 2026');
     expect(ask!.message.text).toContain('Your setting: you approve each rent reminder');
@@ -362,6 +370,36 @@ describe('D-410 slice 12e, its fourth part — the statement read fresh', () => 
     expect(w.actions(w.caseOf().case_id).map((action) => action.outcome)).toEqual(['withdrawn', 'approved']);
   });
 
+  // 2026-12-24 — Rental Book keeps one currency for the whole pack, so the automation need not name one of its own.
+  it('with no currency of its own, a reminder and a notice say Rental Book\'s, as its owner set it last', async () => {
+    const own = { settings: { tenant_requests: { rent: { from: 'gmail-main' } } }, tenancies: [{ ...TENANCY, currency: 'GBP' }] };
+    const w = await opened(own);
+    await w.tick(R1);
+    expect(w.asks[0]!.message.text).toContain('your statement shows £950.00 owing');
+    // Set to another there since it asked: the yes sends nothing, and the reminder is asked again as it is now.
+    w.tenancies.get(CONTRACT)!.currency = 'EUR';
+    await w.answer(1, 'yes');
+    expect(w.sent).toEqual([]);
+    expect(w.asks[1]!.message.text).toContain('your statement shows €950.00 owing');
+    await w.answer(2, 'yes');
+    expect(w.sent[0]!.input.body_text).toContain('your statement shows €950.00 owing');
+    const failed = await opened(own);
+    await failed.tick(R1);
+    failed.mail.fails = 'refused';
+    failed.mail.claim = 'unknown';
+    await failed.answer(1, 'yes');
+    expect(failed.notices.map((notice) => notice.message.text)).toEqual([expect.stringContaining('(Ana Lima, £950.00 owing) needs you')]);
+  });
+
+  it('its own currency goes before Rental Book\'s; with neither, the amount is said with its two decimals and no sign', async () => {
+    const own = await opened({ tenancies: [{ ...TENANCY, currency: 'EUR' }] });
+    await own.tick(R1);
+    expect(own.asks[0]!.message.text).toContain('your statement shows £950.00 owing');
+    const neither = await opened({ settings: { tenant_requests: { rent: { from: 'gmail-main' } } } });
+    await neither.tick(R1);
+    expect(neither.asks[0]!.message.text).toContain('your statement shows 950.00 owing');
+  });
+
   it('paid in full since it asked: the yes sends nothing, and the case watches again', async () => {
     const w = await opened();
     await w.tick(R1);
@@ -416,6 +454,24 @@ describe('D-410 slice 12e, its fourth part — the next reminders, in the tenanc
         in_reply_to: '<r2@mail.example>', references: ['<r1@mail.example>', '<r2@mail.example>'] });
       expect(w.lifeOf()).toMatchObject({ reminders: 3, due_on: '2027-01-01', slot: 1 });
     });
+
+  it('though no copy of it ever lands, the thread stays the first one\'s, month after month', async () => {
+    const w = await opened();
+    w.mail.imap = true;
+    for (const [n, at] of [R1, R2, J1, J2].entries()) {
+      await w.tick(at);
+      await w.answer(n + 1, 'yes');
+    }
+    expect(w.sent.map(({ input }) => [input.in_reply_to, input.references])).toEqual([
+      [undefined, undefined],
+      ['<r1@business.test>', ['<r1@business.test>']],
+      ['<r2@business.test>', ['<r1@business.test>', '<r2@business.test>']],
+      ['<r3@business.test>', ['<r1@business.test>', '<r2@business.test>', '<r3@business.test>']],
+    ]);
+    const threadKey = mailThreadLinkKey({ slug: 'gmail-main', thread_id: 'r1@business.test', seed_record_id: 'any' });
+    expect(w.store.caseByThread(threadKey)?.case_id).toBe(w.caseOf().case_id);
+    expect(await w.store.details(w.caseOf().case_id)).toMatchObject({ thread_id: 'r1@business.test' });
+  });
 
   it('its email can land before its send has counted it; another reply\'s, or none of Recued\'s, moves nothing', async () => {
     const w = await opened();

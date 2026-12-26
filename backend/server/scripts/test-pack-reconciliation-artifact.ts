@@ -156,7 +156,9 @@ const ASK_KIND = 'packs.unrunnable.ping';
 const NOTICE_TITLE = 'Packs need updating';
 /** The ledger pack arm 3 holds. */
 const HELD_PACK: PackSlug = 'yt-dlp';
-const PACK_DETAIL_LINK = `https://home.example.net/#packs/${HELD_PACK}`;
+/** A notice names a page of the owner's app, whether or not the server has a public address: only what goes out by email
+ *  or a messenger carries that address (`packages/notification`). */
+const packPage = (slug: string): string => `#packs/${slug}`;
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 const say = (message: string): void => console.log(`[pack-artifact] ${message}`);
@@ -641,6 +643,8 @@ const assertMigrated = (
         // snapshot is always empty. `d-259-pack-reconciliation.test.ts` pins the
         // same; this copy is a release gate vitest never runs, so it was missed.
         dependency_snapshot: { schema_version: 1, dependencies: [] },
+        // Which of its operations the vendor bills for each call: none of these packs has one.
+        paid_operations: [],
       },
       `${fixture.slug} inventory changed beyond the approved version bump`,
     );
@@ -955,14 +959,13 @@ const runServeArm = async (
     assertMigrated(before, atFirstIntake, fixtures);
     assertLedgerReport(first.output(), 'first artifact boot');
     // What the ledger leaves alone is still the owner's to update, so the boot
-    // names it. This server has no public name and the notice carries no link:
-    // a dead link reads as "nothing here".
+    // names it, with the pack's page.
     const notice = await pollUntil('out-of-ledger owner notification', () =>
       packNotices(dbPath).at(-1) ?? null, 20_000);
     for (const slug of OUT_OF_LEDGER_PACKS) {
       assert.match(String(notice.text ?? ''), new RegExp(slug), `owner notice does not name ${slug}`);
     }
-    assert.equal(notice.link_url, undefined, 'a server with no public name linked the notice');
+    assert.equal(notice.link_url, packPage(OUT_OF_LEDGER_PACKS[0]), 'owner notification opens the pack that needs an update');
   } finally {
     await stopArtifact(first);
   }
@@ -1199,7 +1202,7 @@ const runHeldArm = async (
     );
     const notice = await pollUntil('unrunnable-pack owner notification', () =>
       packNotices(dbPath).at(-1) ?? null, 20_000);
-    assert.equal(notice.link_url, PACK_DETAIL_LINK, 'owner notification links to the held pack');
+    assert.equal(notice.link_url, packPage(HELD_PACK), 'owner notification opens the held pack');
     assert.match(
       String(notice.text ?? ''),
       new RegExp(HELD_PACK),

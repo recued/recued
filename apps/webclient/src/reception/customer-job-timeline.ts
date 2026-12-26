@@ -1,5 +1,6 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import { focusCustomerWorkspace,restoreCustomerWorkspaceControl } from './customer-workspace-focus.js';
-import { CUSTOMER_JOB_TIMELINE_CATEGORIES,type Conn,type ServerRpcRegistry,type CustomerJobTimeline,
+import { CUSTOMER_JOB_TIMELINE_CATEGORIES,customerDayText,exactAmountText,type Conn,type ServerRpcRegistry,type CustomerJobTimeline,
   type CustomerJobTimelineCategory,type CustomerJobTimelineEvent } from '@recued/contracts';
 
 export type CustomerJobTimelineConn = Conn<Pick<ServerRpcRegistry,'reception.jobs.timeline'>>;
@@ -32,24 +33,25 @@ export const mountCustomerJobTimeline = (opts: { host: HTMLElement;document: Doc
   const controls = () => { refresh.disabled = busy || !jobId;close.disabled = busy;apply.disabled = busy;search.disabled = busy;filter.disabled = busy;
     newer.disabled = busy || stalePage || !page.previous.length;older.disabled = busy || stalePage || !next;opts.onStateChanged(); };
   const finish = () => { root.hidden = true;generation++;selected = null;jobId = null;returnFocus?.();controls(); };
-  const format = (value: number) => new Date(value).toLocaleString();
+  const format = (value: number) => formatClientDateTime(value);
   const render = (report: CustomerJobTimeline) => {
+    const money = (amount: string) => exactAmountText(amount,report.job.currency);
     heading.textContent = `Job timeline — ${report.job.quote_label} · ${report.job.customer}`;summary.replaceChildren();
-    add('p','Job '+report.job_id,summary);add('p','Captured '+format(report.captured_at),summary);
+    add('p','Captured '+format(report.captured_at),summary);
     add('p','Current work: '+report.job.work.replaceAll('_',' '),summary);
-    add('p',report.job.agreement ? !report.billing_available ? 'Current balances need review in Records.' : 'Current amount owed: '+(report.job.payment.outstanding ?? 'unavailable')+' '+report.job.currency+'; refund owed: '+(report.job.payment.status === 'unavailable' ? 'unavailable' : report.job.payment.refund_due ?? '0.0000')+' '+report.job.currency+'.' : 'No work or invoice was released.',summary);
+    add('p',report.job.agreement ? !report.billing_available ? 'Current balances need review in Records.' : 'Current amount owed: '+money(report.job.payment.outstanding ?? 'unavailable')+'; refund owed: '+money(report.job.payment.status === 'unavailable' ? 'unavailable' : report.job.payment.refund_due ?? '0.0000')+'.' : 'No work or invoice was released.',summary);
     for (const issue of report.issues) { const warning = add('p',issue,summary);warning.setAttribute('data-timeline-issue',''); }
     if (report.job.archive?.archived_at != null) add('p',report.job.archive.needs_review ? 'Archived job changed. Review closeout to restore it.' : 'This job is archived.',summary);
-    const details = add('details','',summary);add('summary','What this timeline includes',details);report.notes.forEach(note => add('p',note,details));
+    const details = add('details','',summary);add('summary','What this timeline includes',details);report.notes.forEach(note => add('p',note,details));add('p','Job code: '+report.job_id,details);
     for (const row of report.schedules) add('p',`Saved ${row.kind} follow-up: ${row.due_at === null ? 'paused or not scheduled' : format(row.due_at)}.`,details);
     if (report.schedules.length) add('p','Open follow-ups to check whether these saved settings can run.',details);
     list.replaceChildren();
     for (const event of report.events) {
       const item = add('li','',list);item.setAttribute('data-timeline-event',event.event_id);add('h4',event.title,item);
       add('p',event.recorded_at === null ? 'Save time not available' : 'Recorded '+format(event.recorded_at),item);
-      if (event.business_date) add('p',event.business_date.label+': '+event.business_date.value,item);
+      if (event.business_date) add('p',event.business_date.label+': '+customerDayText(event.business_date.value),item);
       for (const line of event.details) add('pre',line,item);
-      if (event.run_id) { const run = add('a','View owner review in Runs',item);run.setAttribute('href','#logs/'+encodeURIComponent(event.run_id)); }
+      if (event.run_id) { const run = add('a','View owner review in Logs',item);run.setAttribute('href','#logs/'+encodeURIComponent(event.run_id)); }
       if (event.action) {
         const open = button(event.action === 'receipt' ? 'View sign-off receipt' : event.action === 'payment_history' ? 'View invoice history' : 'Review closeout',item);
         open.addEventListener('click',() => {
@@ -70,7 +72,7 @@ export const mountCustomerJobTimeline = (opts: { host: HTMLElement;document: Doc
       if (disposed || current !== generation) return;
       if (report.job_id !== id || report.job.job_id !== id) throw new Error('The timeline belongs to another job. Refresh and try again.');
       selected = report;stalePage = false;page = { cursor: desired.cursor,previous: [...desired.previous] };next = report.next_cursor;render(report);
-      status.textContent = `${report.events.length} activity entries on this page; ${report.matching_events} match this view.`;
+      status.textContent = `${counted(report.events.length, 'activity entry', 'activity entries')} on this page; ${counted(report.matching_events, 'matches', 'match')} this view.`;
     } catch (error) {
       if (!disposed && current === generation) { stalePage = true;status.textContent = (error instanceof Error ? error.message : 'The job timeline could not be loaded.')
         +(selected ? ' Previously loaded activity remains visible. Refresh the timeline to retry.' : ' Refresh the timeline to retry.'); }

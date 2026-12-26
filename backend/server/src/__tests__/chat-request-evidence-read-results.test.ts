@@ -3,7 +3,7 @@
  *  and left no room for the approval states, which are added last. */
 import { expect, it } from 'vitest';
 import type { InternalToolRegistry, ToolEntry } from '@recued/contracts';
-import { boundRequestEvidence, readerRequestRecords, withoutCurrentReadResults, type RequestExecutionEvidence } from '../chat-request-evidence.js';
+import { boundRequestEvidence, browserCallOnlyReads, readerRequestRecords, withoutCurrentReadResults, type RequestExecutionEvidence } from '../chat-request-evidence.js';
 
 const tool = (name: string, classification: 'read' | 'write'): ToolEntry => ({ name, tier: 1, description: name, classification,
   arg_schema: { type: 'object', properties: {}, additionalProperties: true }, topic_tags: ['fixture'], concurrency_safe: classification === 'read' });
@@ -77,4 +77,52 @@ it('leaves out what the reader already has or what holds nothing', () => {
     .toHaveProperty('coverage', { scope: 'selected_same_session_requests', incomplete: true });
   expect(readerRequestRecords({ current_request: request, successful_calls_for_current_request: [], earlier_requests: [],
     successful_actions_for_earlier_requests: [], recorded_assistant_replies: [] })).toBeUndefined();
+});
+
+// ── 2026-12-20 — browser task P64 (a 64,000-token window): each read of the same page left a receipt of its guidance and
+//    statuses, and every batch that stopped partway an outcome repeating the owner's request, three to five copies a
+//    packet. That was the room the newest read of the page lacked when the trim cut it to a preview.
+it('a browser batch that only read keeps its call and drops its result; one that clicked or saved a file keeps it', () => {
+  const browser = (name: string, steps: unknown[]) => ({ invocation_id: `i-${name}`, completed_for_request_id: 't2',
+    tool_name: 'recued-core/act-on-web-page', args: { page: 'p-1', steps }, result: { success: true, browser_guidance: { note: name } },
+    started_at: 3, completed_at: 4 });
+  const read = browser('read', [{ do: 'read', form: 'outline' }]);
+  const table = browser('table', [{ do: 'table' }, { do: 'data', source: 'latest', pipeline: [{ transform: 'slice', start: 0, end: 10 }] }]);
+  const click = browser('click', [{ do: 'click', ref: 'e1' }, { do: 'read', form: 'outline' }]);
+  const download = browser('download', [{ do: 'download', ref: 'e2' }]);
+  // Each batch parses: a step list that did not would keep its result for that reason alone.
+  expect([read, table, click, download].map((r) => browserCallOnlyReads(r.tool_name, r.args))).toEqual([true, true, false, false]);
+  const kept = withoutCurrentReadResults({ ...evidence, successful_calls_for_current_request: [read, table, click, download] }, registry)
+    .successful_calls_for_current_request;
+  const { result: _read, ...readCall } = read;
+  expect(kept).toEqual([readCall, (({ result: _table, ...call }) => call)(table), click, download]);
+  expect(browserCallOnlyReads('files.read', { page: 'p-1', steps: [{ do: 'read' }] })).toBeUndefined();
+  expect(browserCallOnlyReads('recued-core/act-on-web-page', { page: 'p-1', steps: [{ do: 'fly' }] })).toBeUndefined();
+  expect(browserCallOnlyReads('recued-core/act-on-web-page', { page: 'p-1' })).toBeUndefined();
+});
+
+it('a failed attempt or outcome for the current request leaves out its copy of the request; others keep theirs', () => {
+  const earlier = { request_id: 't1', message_id: 'm1', text: 'Rename EVENT-7 to Review.', received_at: 1 };
+  const outcome = (owner: typeof request) => ({ invocation_id: `i-${owner.request_id}`, request_id: owner.request_id, owner_request: owner,
+    tool_name: 'mail.send', args: { to: 'x' }, attempt_started_at: 3, attempt_state: 'failed', outcome: 'unknown', resolution: 'unavailable' });
+  const attempt = { invocation_id: 'i-a', request_id: 't2', owner_request: request, tool_name: 'mail.send', args: {}, state: 'failed',
+    effect_confirmation: 'not_established_by_failed_state', started_at: 3, updated_at: 4 };
+  const approved = { observation: 'available', observed_at: 5, scope: 'same_session_approved_not_dispatched', incomplete: false,
+    actions: [{ plan_id: 'p-3', approved_for_request_id: 't2', owner_request: request, tool_name: 'mail.send', args: {},
+      approval_status: 'approved' }] };
+  const records = readerRequestRecords({ ...evidence, successful_calls_for_current_request: [], earlier_requests: [earlier],
+    resolved_action_outcomes: [outcome(request), outcome(earlier)], unsuccessful_action_attempts: [attempt],
+    approved_actions: approved } as never) as Record<string, any>;
+  const { owner_request: _outcomeCopy, ...forNow } = outcome(request);
+  const { owner_request: _attemptCopy, ...attemptNow } = attempt;
+  expect(records.current_request).toEqual(request);
+  expect(records.resolved_action_outcomes).toEqual([forNow, outcome(earlier)]);
+  expect(records.unsuccessful_action_attempts).toEqual([attemptNow]);
+  // An approval state keeps its copy (D-343 §10.47): a continuation's turn reads which request a held write answered.
+  expect(records.approved_actions).toEqual(approved);
+  expect(records.pending_approvals).toEqual(evidence.pending_approvals);
+  // A copy that differs from the current request is not its copy, though the id matches.
+  const edited = { ...request, text: 'Read the contract.' };
+  expect((readerRequestRecords({ ...evidence, resolved_action_outcomes: [outcome(edited)] } as never) as Record<string, any>)
+    .resolved_action_outcomes).toEqual([outcome(edited)]);
 });

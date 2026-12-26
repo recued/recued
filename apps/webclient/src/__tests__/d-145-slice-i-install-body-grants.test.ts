@@ -286,6 +286,9 @@ const setupMount = (
 const INSTALL_BODY_GRANTS_LABEL =
   'This Pack will be able to read:';
 const CONTACT_BODY_GRANT = 'data.contact.engagements.body_content';
+/** What the page says for that key; one it has no words for is shown as it is. */
+const CONTACT_BODY_WORDS = 'What your emails, meeting notes and call notes with your contacts say';
+const inWords = (key: string): string => (key === CONTACT_BODY_GRANT ? CONTACT_BODY_WORDS : key);
 const LONG_DOTTED_BODY_GRANT =
   'data.contact.engagements.body_content.extremely.long.closed.list.slug.v2026';
 
@@ -396,7 +399,7 @@ const expectInstallBodyDisclosure = (
   expect(list).not.toBeNull();
   const items = installBodyGrantItemsFor(root);
   expect(items).toHaveLength(grants.length);
-  expect(items.map((item) => item.textContent)).toEqual(grants);
+  expect(items.map((item) => item.textContent)).toEqual(grants.map(inWords));
   expect(items.map((item) =>
     item.getAttribute(PACKS_DIALOG_BODY_GRANT_ATTR),
   )).toEqual(grants);
@@ -520,6 +523,7 @@ describe('D-145 Slice I - DOM position invariant', () => {
     const { host, mount } = setupMount([
       installableBodyGrantEntry('collision-pack', grants, {
         manifest: collisionManifest,
+        requires: ['install_bulk_pack', 'mail_send'],
       }),
       baseEntry({
         manifest: baseManifest({
@@ -578,7 +582,7 @@ describe('D-145 Slice I - parity with Slice G', () => {
 
     mount.clickInstall('same-pack');
     const dialogItems = installBodyGrantItemsFor(dialogFor(host));
-    expect(dialogItems.map((item) => item.textContent)).toEqual(grants);
+    expect(dialogItems.map((item) => item.textContent)).toEqual(grants.map(inWords));
     expect(dialogItems.map((item) =>
       item.getAttribute(PACKS_DIALOG_BODY_GRANT_ATTR),
     )).toEqual(grants);
@@ -592,7 +596,7 @@ describe('D-145 Slice I - parity with Slice G', () => {
     const row = rowFor(host, 'same-pack');
     const deleteItems = deleteBodyGrantItemsFor(row);
     expect(PACKS_ROW_DELETE_BODY_GRANT_ATTR).not.toBe(PACKS_DIALOG_BODY_GRANT_ATTR);
-    expect(deleteItems.map((item) => item.textContent)).toEqual(grants);
+    expect(deleteItems.map((item) => item.textContent)).toEqual(grants.map(inWords));
     expect(deleteItems.map((item) =>
       item.getAttribute(PACKS_ROW_DELETE_BODY_GRANT_ATTR),
     )).toEqual(grants);
@@ -644,7 +648,7 @@ describe('D-145 Slice I - read-only surface', () => {
     const { items } = expectInstallBodyDisclosure(dialogFor(host), grants);
     for (const [idx, item] of items.entries()) {
       expect(item.tagName).toBe('LI');
-      expect(item.textContent).toBe(grants[idx]!);
+      expect(item.textContent).toBe(inWords(grants[idx]!));
       expect(item.listeners.size).toBe(0);
       expect(item.children).toEqual([]);
     }
@@ -671,7 +675,7 @@ describe('D-145 Slice I - defensive shape', () => {
     mount.clickInstall('ordered-pack');
 
     const { items } = expectInstallBodyDisclosure(dialogFor(host), grants);
-    expect(items.map((item) => item.textContent)).toEqual(grants);
+    expect(items.map((item) => item.textContent)).toEqual(grants.map(inWords));
   });
 
   it('renders a single long dotted grant key through textContent exactly', async () => {

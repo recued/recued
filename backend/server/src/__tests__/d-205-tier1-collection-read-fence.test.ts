@@ -204,7 +204,7 @@ const searchCollectionTool = async (
   ctx: ChatDispatchContext,
 ) => {
   const probe = vi.fn().mockReturnValue([
-    { record_id: 'm1', hot: { subject: SECRET_NAME }, rank: 1, snippet: SECRET_NAME },
+    { record_id: 'm1', hot_fields: { subject: SECRET_NAME }, rank: 1, snippet: SECRET_NAME },
   ]);
   const collection =
     platform === 'mail'
@@ -337,9 +337,9 @@ describe('D-205 #3 — work.search / work.read fence per KIND (task/note/commitm
 // is off and where; any other contract only that it is not available. Both keep the three
 // loads: not an empty result, tell the user, do not retry.
 describe('the read refusals, for the owner and for an app', () => {
-  it('a data collection: the owner reads its switch on Entities, an app no grant', () => {
+  it('a data collection: the owner reads its switch on Ops, an app no grant', () => {
     const owner = collectionReadFencedHint('task', true);
-    expect(owner).toContain('Reading the task collection is turned off for you. To allow it, turn on "Your tasks" under Self (you) → Entities on the Contracts page.');
+    expect(owner).toContain('Reading the task collection is turned off for you. To allow it, turn on "Your tasks" under Self (you) → Actions on the Contracts page.');
     expect(owner).toMatch(/NOT an empty result/);
     expect(owner).toMatch(/Tell the owner that, and do not retry this call\./);
     const app = collectionReadFencedHint('task', false);
@@ -357,7 +357,7 @@ describe('the read refusals, for the owner and for an app', () => {
 
   it('the verb: the owner reads its own switch on Ops, an app no grant', () => {
     const owner = workEntityReadVerbOpFencedHint(true);
-    expect(owner).toContain('turn on "Read tasks, notes and more" under Self (you) → Ops on the Contracts page.');
+    expect(owner).toContain('turn on "Read tasks, notes and more" under Self (you) → Actions on the Contracts page.');
     expect(owner).not.toMatch(/data\./);
     const app = workEntityReadVerbOpFencedHint(false);
     expect(app).toContain('Reading work items is not available for this contract.');

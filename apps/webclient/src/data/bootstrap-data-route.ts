@@ -1,4 +1,4 @@
-import { focusNextInDialog, renderActionIcon } from '@recued/ui-shared';
+import { focusNextInDialog, renderActionIcon, formatClientDateTime } from '@recued/ui-shared';
 
 import { settingsSearchResults } from '../settings/settings-search.js';
 import { settingsFinderHash, type SettingsFinderTarget } from '../settings/settings-finder-targets.js';
@@ -19,6 +19,7 @@ import { createBookingReaderContinuity, type BookingReaderPosition } from './boo
 import { createSearchRecordPreviewSurface } from './search-record-preview-surface.js';
 import { createCommitmentChat, createWorkRecordChat } from './commitment-chat.js';
 import { createCommitmentFollowUp } from './commitment-follow-up.js';
+import { reopenedWords } from './commitment-reopened.js';
 import { createRefundCreditReview, REFUND_CREDIT_STYLES, type RefundCreditCallers } from './refund-credit-review.js';
 import { CUSTOMER_WATCH_ACTION, CUSTOMER_WATCH_STYLES, createCustomerDecisionWatchEditor, type CustomerDecisionWatchCallers } from './customer-decision-watch.js';
 import { DOCUMENT_EXPIRING_ACTION, DOCUMENT_UPLOAD_ACTION, DOCUMENT_UPLOAD_STYLES, createDocumentUploadDialog, type DocumentUploadCallers } from './document-upload-request.js';
@@ -43,6 +44,8 @@ import { createMailFollowUpSearch, followUpResultHref } from '../mail/mail-follo
 import { SEARCH_OPEN_FOLLOW_UP, SEARCH_MANAGE_FOLLOW_UP, SEARCH_MORE_FOLLOW_UPS, SEARCH_REFRESH_FOLLOW_UPS, SEARCH_FOLLOW_UP_ID, SEARCH_FOLLOW_UP_FILTER } from '../mail/mail-follow-up-search-view.js';
 import { isUniversalSearchResultType, parseMailFollowUpFilters, mailFollowUpHref, mailFollowUpTaskRef, type UniversalSearchResultType } from '@recued/contracts';
 import { createTaskReplyWatchSlots, taskReplyWatchSlot } from '../mail/task-reply-watch.js';
+import { SEARCH_WORKSPACE_STYLES } from './search-workspace-styles.js';
+import { rememberSearchPosition } from './search-position.js';
 import { SEARCH_TYPE_ATTR, SEARCH_CLEAR_TYPE_ACTION, retireSearchTypeCounts } from './universal-search-filter.js';
 import { createReminderSearch } from '../reminders/reminder-search.js';
 import { createReminderSearchTriage, SEARCH_TRIAGE_ACTION, SEARCH_TRIAGE_FIELD, SEARCH_TRIAGE_FOCUS } from '../reminders/reminder-search-triage.js';
@@ -337,6 +340,7 @@ import {
   closeDialogTransition,
   filterAndSortEntities,
   formFromCanonicalSchema,
+  formForEdit,
   formFromCanonicalSchemaWithExtension,
   getCanonicalSchema,
   getVendorEntityForScope,
@@ -380,7 +384,8 @@ import { createNoteVersionsDialog, NOTE_VERSIONS_STYLES, type NoteVersionCallers
 import type { NoteProcedureCallers } from './note-procedure-route.js';
 import { createNoteShareDialog, type NoteShareCallers } from './note-share-dialog.js';
 import { createNoteMarkdownImport, NOTE_MARKDOWN_IMPORT_STYLES, type NoteMarkdownImportCallers } from './note-markdown-import.js';
-import { createDeletedWorkSurface, DELETED_WORK_STYLES, renderDeleteWorkAction, type DeletedWorkCallers } from './deleted-work.js';
+import { createDeletedWorkSurface, renderDeleteWorkAction, type DeletedWorkCallers, type DeletedWorkNavigation } from './deleted-work.js';
+import { DELETED_WORK_STYLES } from './deleted-work-view.js';
 import {
   ENTITY_DETAIL_PANEL_STYLES,
   FORM_RENDERER_STYLES,
@@ -618,7 +623,8 @@ import {
   SEARCH_OPEN_CONTACT_ACTION,
   SEARCH_MORE_CONTACTS_ACTION,
   SEARCH_CONTACT_EMAIL_ATTR,
-  SEARCH_RETRY_ACTION,
+  SEARCH_RETRY_ACTION, SEARCH_REFRESH_ACTION, SEARCH_FILTER_ACTION, SEARCH_RESULT_TYPE, SEARCH_RETRY_SOURCE,
+  type SearchRetrySource,
   SEARCH_DID_YOU_MEAN_ACTION,
   SEARCH_DID_YOU_MEAN_QUERY_ATTR,
   SEARCH_RECORD_ID_ATTR,
@@ -1011,6 +1017,10 @@ export type DataTaskMarkDoneCaller = (
 export type DataCommitmentCloseCaller = (
   args: { id: string; outcome: 'fulfill' | 'cancel' },
 ) => Promise<{ entity: Extract<WorkEntity, { _kind: 'commitment' }> }>;
+/** D-343 §10.64 — a commitment closed by mistake, open again; `days_corrected`: the days whose records said that it was done. */
+export type DataCommitmentReopenCaller = (
+  args: { id: string },
+) => Promise<{ entity: Extract<WorkEntity, { _kind: 'commitment' }>; days_corrected?: readonly string[] }>;
 export type DataWorkEntityDeleteCaller = (
   args: WorkEntityDeleteRpcRequest,
 ) => Promise<WorkEntityDeleteRpcResponse>;
@@ -1408,9 +1418,11 @@ export interface BootstrapDataRouteOptions {
   taskChecklistSetCheckedCaller?: (args: TaskChecklistSetCheckedRequest) => Promise<TaskChecklistSetCheckedResponse>;
   taskHandoffCallers?: TaskHandoffCallers;
   commitmentCloseCaller?: DataCommitmentCloseCaller;
+  commitmentReopenCaller?: DataCommitmentReopenCaller;
   refundCreditCallers?: RefundCreditCallers;
   workEntityDeleteCaller?: DataWorkEntityDeleteCaller;
   deletedWorkCallers?: DeletedWorkCallers;
+  deletedWorkNavigation?: DeletedWorkNavigation;
   manageRescheduleLinkCaller?: DataManageRescheduleLinkCaller;
   contactListCaller?: DataContactListCaller;
   contactRecipientGroupCallers?: ContactRecipientGroupCallers;
@@ -1677,6 +1689,8 @@ export interface BootstrapDataRouteOptions {
   /** D-410 part 5d, step 4a — with a Files record (`#data/files/record/<slug>/<id>/preview`): open its preview once its
    *  page is open, as a document search's hit does. */
   initialFilePreview?: true;
+  /** 2026-12-25 — with a Files record (`…/<id>/new-version`): open the version somebody sent for it, to look at and add. */
+  initialFileNewVersion?: true;
   initialRecordsTarget?: RecordsRecordAddress;
   /** The address's third segment (`#data/<tab>/<entity>/<detail>`), for a tab
    *  with a third level: Mail facts is `#data/mail_fact/<view>/<detail>`. */
@@ -4015,7 +4029,7 @@ const parseProjectTimeBudget = (value: string): number => {
   return minutes;
 };
 
-const formDefinitionForKind = (
+export const formDefinitionForKind = (
   kind: WorkEntityKind,
   source: SourceRegistration | undefined,
   mode?: 'create' | 'edit',
@@ -4034,7 +4048,7 @@ const formDefinitionForKind = (
         (field) => field.name !== 'done' && field.name !== 'completed_at',
       ) }
     : kind === 'commitment'
-      ? { ...definition, fields: definition.fields.filter(field => field.name !== 'lifecycle_state') }
+      ? { ...definition, fields: (mode === 'edit' ? formForEdit(definition) : definition).fields.filter(field => field.name !== 'lifecycle_state') }
       : definition;
   const recuedTaskEditor = kind === 'task' && source?.id === RECUED_BUILTIN_SOURCE_ID('task') && mode !== undefined;
   const fields = [...editable.fields];
@@ -4125,9 +4139,10 @@ const maybeAddMonetaryValue = (
 ): void => {
   const amount = nonEmptyString(values.monetary_amount);
   const currency = nonEmptyString(values.monetary_currency);
-  if (amount !== undefined && currency !== undefined) {
-    out.monetary_value = { amount, currency };
+  if ((amount === undefined) !== (currency === undefined)) {
+    throw new Error('Fill in the amount and its currency, or leave both empty.');
   }
+  if (amount !== undefined) out.monetary_value = { amount, currency };
 };
 
 const shouldPersistSourceExtensionValue = (value: unknown): boolean => {
@@ -4165,7 +4180,7 @@ const sourceExtensionValuesFromEntity = (
   return out;
 };
 
-const projectWorkEntityUpsert = (
+export const projectWorkEntityUpsert = (
   kind: WorkEntityKind,
   state: WorkEntityPageState,
   definition: FormDefinition,
@@ -4298,16 +4313,20 @@ const projectWorkEntityUpsert = (
     //
     // D-210 A.2 — the slot IS a dialog field now: the booking owns its own
     // time, so this is where the owner edits it (including for a phone
-    // booking they mint by hand). Both keys are forwarded whenever either
-    // is present — `booking-update` refuses a half-supplied pair rather
-    // than half-applying it, so a partial edit must reach the server as a
-    // partial edit and be REFUSED, not be silently completed here from the
-    // stale value the dialog happens to be holding.
+    // booking they mint by hand). Half a pair is REFUSED, never completed
+    // from the stale value the dialog happens to be holding: here in words
+    // (2026-12-25), and by the server for everyone else.
     case 'booking':
       setIfDefined(out, 'title', nonEmptyString(values.title));
       setIfDefined(out, 'lifecycle_state', nonEmptyString(values.lifecycle_state));
       setIfDefined(out, 'slot_start_at', when('slot_start_at'));
       setIfDefined(out, 'slot_end_at', when('slot_end_at'));
+      if ((out.slot_start_at === undefined) !== (out.slot_end_at === undefined)) {
+        throw new Error('Fill in when the booking starts and when it ends, or leave both empty.');
+      }
+      if (out.slot_start_at !== undefined && (out.slot_end_at as number) <= (out.slot_start_at as number)) {
+        throw new Error('A booking ends after it starts.');
+      }
       maybeAddMonetaryValue(out, values);
       setIfDefined(out, 'counterparty_contact_id', nonEmptyString(values.counterparty_contact));
       break;
@@ -6254,9 +6273,8 @@ const formResponseDate = new Intl.DateTimeFormat(undefined, { year: 'numeric', m
 const renderFormResponseTime = (timestamp: number, compact = false): string => {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return e(String(timestamp));
-  const time = date.toLocaleString();
-  const label = compact ? formResponseDate.format(date) : time;
-  return `<time datetime="${e(date.toISOString())}"${compact ? ` title="${e(time)}"` : ''}>${e(label)}</time>`;
+  const label = compact ? formResponseDate.format(date) : formatClientDateTime(date);
+  return `<time datetime="${e(date.toISOString())}"${compact ? ` title="${e(formatClientDateTime(date))}"` : ''}>${e(label)}</time>`;
 };
 
 type FormResponseListFilters = Readonly<{
@@ -6965,7 +6983,7 @@ const renderWorkEntitySurface = (
    *  section is then omitted rather than asserting an empty past. */
   historyHtml: string,
   taskCompletion?: { done: boolean; can_change: boolean; busy?: boolean; notice?: string },
-  commitmentLifecycle?: { state: string; can_change: boolean; can_fulfill?: boolean; can_cancel?: boolean },
+  commitmentLifecycle?: { state: string; can_change: boolean; can_fulfill?: boolean; can_cancel?: boolean; can_reopen?: boolean },
   loadedCount?: number,
   taskDetailsOpen = false,
   noteDetailsOpen = false,
@@ -7260,6 +7278,7 @@ export const bootstrapDataRoute = (
       // 2026-08-28 — universal search across every collection.
       UNIVERSAL_SEARCH_STYLES,
       DOCUMENT_SEARCH_STYLES,
+      SEARCH_WORKSPACE_STYLES,
       // D-221 — full-ref, schema-driven pack Records owner explorer.
       RECORDS_EXPLORER_STYLES,
       RECORDS_CHANGE_REVIEW_STYLES,
@@ -7303,6 +7322,7 @@ export const bootstrapDataRoute = (
   routeRoot.setAttribute(COLLECTION_RAIL_COLLAPSED_ATTR, String(collectionsCollapsed));
   const collectionRailToggleLabel = (): string => collectionsCollapsed ? 'Show collections' : 'Collapse collections';
   const usesCollectionPicker = (): boolean => collectionPickerBreakpoint?.matches === true
+    || (activeLens === 'data' && (activeTab === 'search' || activeTab === 'recently-deleted') && collectionRailBreakpoint?.matches === false)
     || (collectionsCollapsed && collectionCollapseBreakpoint?.matches === true);
   const isCollectionRailToggle = (element: Element | null | undefined): boolean =>
     element?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === COLLECTION_RAIL_TOGGLE_ACTION;
@@ -7317,8 +7337,7 @@ export const bootstrapDataRoute = (
   const projectWorkspaceBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   const desktopToolbar = opts.desktopToolbar;
   const desktopToolbarBreakpoint = desktopToolbar ? workListReaderBreakpoint : undefined;
-  const usesDesktopToolbar = (): boolean => desktopToolbarBreakpoint?.matches === true
-    && (activeLens === 'memory' || activeTab !== 'search');
+  const usesDesktopToolbar = (): boolean => desktopToolbarBreakpoint?.matches === true;
   let renderedToolbarLens = '';
   let renderedToolbarRail = '';
   const syncDesktopToolbar = (lens: string, rail: string): void => {
@@ -7461,6 +7480,11 @@ export const bootstrapDataRoute = (
       : 'contact';
   const deletedWork = createDeletedWorkSurface({
     callers: opts.deletedWorkCallers,
+    navigation: opts.deletedWorkNavigation,
+    root: routeRoot,
+    initial: activeTab === 'recently-deleted' ? { kind: opts.initialEntityId, id: opts.initialDetailId } : undefined,
+    scrollHost: () => workSearchScrollHost(),
+    onAddressChange: () => syncDataHash(),
     active: () => !disposed && activeLens === 'data' && activeTab === 'recently-deleted',
     changed: () => render(),
   });
@@ -7575,9 +7599,9 @@ export const bootstrapDataRoute = (
       const day = series.is_all_day ? new Date(series.start_at).toISOString().slice(0, 10)
         : calendarDateIn(series.start_at, calendarAgenda.snapshot().zone);
       calendarAgenda.showDay(day, slug);
-      calendarSeriesNotice = series.local ? 'Weekly series created on this server.' : invitations_requested
-        ? 'Weekly series created in Google Calendar. Guest invitations requested. Events appear as this calendar syncs.'
-        : 'Weekly series created in Google Calendar. Events appear as this calendar syncs.';
+      calendarSeriesNotice = series.local ? 'Series created on this server.' : invitations_requested
+        ? 'Series created in Google Calendar. Guest invitations requested. Events appear as this calendar syncs.'
+        : 'Series created in Google Calendar. Events appear as this calendar syncs.';
       render();
       routeRoot.querySelector<HTMLElement>('[data-calendar-series-notice]')?.focus({ preventScroll: true });
     },
@@ -8177,6 +8201,8 @@ export const bootstrapDataRoute = (
   let taskReader = createTaskReaderContinuity();
   let commitmentMode: 'read' | 'edit' = 'read';
   let commitmentNotice: string | undefined;
+  // D-343 §10.64 — the one just closed that has left this list; its Undo stands beside that notice, and goes with it.
+  let commitmentClosedHere: { id: string; notice: string; undoing?: boolean } | null = null;
   let commitmentDiscardToReader = false;
   let commitmentReader = createCommitmentReaderContinuity();
   let commitmentContactLabels: Record<string, string> = {};
@@ -8939,6 +8965,12 @@ export const bootstrapDataRoute = (
   // absent when the search simply has not run.
   let universalSearchQuery = opts.savedView?.definition.tab === 'search' ? opts.savedView.definition.query : '';
   let universalSearchSourcesOpen = false;
+  let searchGroupOrder: string[] = [];
+  let searchFrame: number | undefined;
+  let restoringSearchPage = false;
+  let renderedSearchSequence = -1;
+  let renderedSearchType = -1;
+  let searchRechecked: SearchRetrySource | undefined;
   let universalSearchType: UniversalSearchResultType = opts.savedView?.definition.tab === 'search' ? opts.savedView.definition.result_type ?? 'all' : 'all';
   let universalReminderStatus: ReminderSearchStatus = opts.savedView?.definition.tab === 'search' ? opts.savedView.definition.reminder_state ?? 'all' : 'all';
   const reminderDates = createReminderDateSearch({ initial: opts.savedView?.definition.tab === 'search' ? opts.savedView.definition.reminder_dates : undefined,
@@ -8961,7 +8993,12 @@ export const bootstrapDataRoute = (
   let pendingDocumentSearchRestore: { fileId: string; scrollTop: number } | null = null;
   let pendingDocumentSearchFocus: string | null = null;
   const documentSearch = createDocumentContentSearch(opts.documentSearchCallers, () => {
-    if (activeLens === 'data' && activeTab === 'search') render();
+    if (disposed || activeLens !== 'data' || activeTab !== 'search') return;
+    render();
+    const heading = routeRoot.querySelector<HTMLElement>('[data-document-search-focus="heading"]');
+    if (heading && doc.activeElement === heading && documentSearch.state().phase === 'held') {
+      heading.closest('.rq-document-search')?.scrollIntoView?.({ block: 'nearest' });
+    }
   });
   documentSearch.setQuery(universalSearchQuery);
   let universalSearchGroups: CollectionSearchGroup[] | undefined;
@@ -9595,7 +9632,7 @@ export const bootstrapDataRoute = (
   }, { initialFilters: opts.savedView?.definition.tab === 'search' ? opts.savedView.definition.run_filters : undefined, now: opts.now });
   const captureSearchState = () => ({
     universalSearchSourcesOpen: routeRoot.querySelector<HTMLDetailsElement>('.rq-sources')?.open ?? universalSearchSourcesOpen,
-    universalSearchQuery, universalSearchType, universalReminderStatus, universalSearchGroups, universalSearchWorkGroups, universalExactLink,
+    universalSearchQuery, universalSearchType, universalReminderStatus, universalSearchGroups, universalSearchWorkGroups, universalExactLink, searchGroupOrder,
     universalSearchContacts, universalSearchContactTotal, universalSearchContactOffset,
     universalSearchContactMore, universalSearchContactError, universalSearchContactUnsupported,
     universalSearchWorkError, universalSearchWorkUnsupported,
@@ -9626,7 +9663,7 @@ export const bootstrapDataRoute = (
   }
 
   if (savedSearchReturn && activeTab === 'search' && savedSearchReturn.returnHash === doc.defaultView?.location.hash) {
-    ({ universalSearchSourcesOpen, universalSearchQuery, universalSearchType, universalReminderStatus, universalSearchGroups, universalSearchWorkGroups, universalExactLink,
+    ({ universalSearchSourcesOpen, universalSearchQuery, universalSearchType, universalReminderStatus, universalSearchGroups, universalSearchWorkGroups, universalExactLink, searchGroupOrder,
       universalSearchContacts, universalSearchContactTotal, universalSearchContactOffset,
       universalSearchContactMore, universalSearchContactError, universalSearchContactUnsupported,
       universalSearchWorkError, universalSearchWorkUnsupported,
@@ -9656,6 +9693,7 @@ export const bootstrapDataRoute = (
       prompts: savedSearchReturn.state.pending.prompts || savedNavigationSearch?.focus.action === SEARCH_OPEN_PROMPT
         || savedNavigationSearch?.focus.action === SEARCH_OPEN_RECOVERY_DRAFT && savedNavigationSearch.destinationHash.startsWith('#automation/schedules') };
     pendingUniversalSearchFocus = false;
+    restoringSearchPage = true;
     // The saved-view wrapper adds its tools after the child mounts. Restore
     // after that synchronous layout, before any user event, so scroll anchoring
     // cannot add the tools' height to the retained position.
@@ -10700,7 +10738,7 @@ export const bootstrapDataRoute = (
     const cloudSource = cloudSources.find(source => cloudFileSourceSlug(source.source_id) === explorerSelectedSlug);
     const cloudBrowse = cloudSource ? `<p role="status">${cloudSource.last_synced_at === null
       ? 'This source has not finished syncing yet.'
-      : `Last synced ${e(new Date(cloudSource.last_synced_at).toLocaleString())}.${cloudSource.stale ? ' This file list may be out of date.' : ''}`}</p>
+      : `Last synced ${e(formatClientDateTime(cloudSource.last_synced_at))}.${cloudSource.stale ? ' This file list may be out of date.' : ''}`}</p>
       <p>These files stay in the connected source. Import saves a separate copy in Files.</p>
       ${cloudSource.authentication_connection && CONNECTION_NAME_REGEX.test(cloudSource.authentication_connection)
         ? `<p><a class="data-button" href="${e(connectionsFileAuthenticationAddress(cloudSource.authentication_connection).hash)}">Manage authentication</a></p>` : ''}
@@ -11059,6 +11097,14 @@ export const bootstrapDataRoute = (
     const projectLinkFocus = oldProjectLinkFocus?.getAttribute('data-action');
     const revealAssetSearchFocus = pendingAssetSearchRestore?.reveal === true || pendingDraftSearchRestore?.reveal === true || pendingChatSearchRestore?.reveal === true || pendingReminderSearchRestore?.reveal === true;
     const revealRunSearchFocus = pendingNavigationSearchRestore?.focus.action === SEARCH_OPEN_RUN || pendingNavigationSearchRestore?.focus.action === SEARCH_OPEN_CONNECTION || pendingNavigationSearchRestore?.focus.action === SEARCH_OPEN_SAVED_VIEW || pendingNavigationSearchRestore?.focus.action === SEARCH_OPEN_SETTING;
+    const sameResults = activeLens === 'data' && activeTab === 'search' && renderedActiveTab === 'search'
+      && renderedSearchSequence === universalSearchSeq && renderedSearchType === universalSearchTypeGeneration;
+    const revealDocument = pendingDocumentSearchRestore || documentFocus === 'heading' && doc.activeElement?.getAttribute?.(DOCUMENT_SEARCH_FOCUS) !== 'heading';
+    const rememberPosition = sameResults && !restoringSearchPage ? rememberSearchPosition(routeRoot, workSearchScrollHost(), doc.activeElement,
+      Boolean(revealDocument || pendingNavigationSearchRestore || pendingReminderSearchRestore || pendingChatSearchRestore
+        || pendingDraftSearchRestore || pendingAssetSearchRestore || pendingContactSearchRestore || pendingRecentSourceRestore || pendingWorkSearchRestore)) : undefined;
+    renderedSearchSequence = activeTab === 'search' ? universalSearchSeq : -1;
+    renderedSearchType = universalSearchTypeGeneration;
     const searchScrollTop = activeTab === 'search' ? pendingNavigationSearchRestore?.scrollTop ?? pendingReminderSearchRestore?.scrollTop ?? pendingChatSearchRestore?.scrollTop ?? pendingDraftSearchRestore?.scrollTop ?? pendingDocumentSearchRestore?.scrollTop ?? pendingAssetSearchRestore?.scrollTop ?? pendingContactSearchRestore?.scrollTop ?? pendingRecentSourceRestore?.scrollTop ?? pendingWorkSearchRestore?.scrollTop
       ?? (renderedActiveTab === 'search' && routeRoot.querySelector?.('.rq-search') ? workSearchScrollHost()?.scrollTop : undefined) : undefined;
     const contactActivityPosition = activeLens === 'data' && activeTab === 'contact' && contactDetail?.email === contactActivity.email()
@@ -11196,7 +11242,14 @@ export const bootstrapDataRoute = (
       && activeElement.closest?.('.rq-search') ? [DATA_ROUTE_ACTION_ATTR, SEARCH_WORK_KIND_ATTR, SEARCH_WORK_ID_ATTR,
         RECENT_WORK_KIND, RECENT_WORK_ID, PINNED_WORK_KIND, PINNED_WORK_ID, RECORD_PIN_KEY,
         SEARCH_GROUP_PLATFORM_ATTR, SEARCH_GROUP_SLUG_ATTR, SEARCH_RECORD_ID_ATTR, SEARCH_RECIPE_ID_ATTR,
-        SEARCH_PACK_SLUG_ATTR, SEARCH_DID_YOU_MEAN_QUERY_ATTR, SEARCH_CONTACT_EMAIL_ATTR, SEARCH_ASSET_ID_ATTR, SEARCH_DRAFT_ID_ATTR, SEARCH_RECOVERY_DRAFT_KEY, SEARCH_CHAT_SESSION_ATTR, SEARCH_CHAT_MESSAGE_ATTR, SEARCH_REMINDER_ID_ATTR, SEARCH_FOLLOW_UP_ID, SEARCH_DECISION_KEY, SEARCH_RUN_ID, SEARCH_CONNECTION_KEY, SEARCH_SAVED_VIEW_ID, SEARCH_SETTING_ID, EXACT_LINK_KEY_ATTR].map(attribute => [attribute, activeElement.getAttribute(attribute)] as const) : null;
+        SEARCH_PACK_SLUG_ATTR, SEARCH_DID_YOU_MEAN_QUERY_ATTR, SEARCH_CONTACT_EMAIL_ATTR, SEARCH_ASSET_ID_ATTR, SEARCH_DRAFT_ID_ATTR, SEARCH_RECOVERY_DRAFT_KEY, SEARCH_CHAT_SESSION_ATTR, SEARCH_CHAT_MESSAGE_ATTR, SEARCH_REMINDER_ID_ATTR, SEARCH_PROMPT_ID, SEARCH_FOLLOW_UP_ID, SEARCH_DECISION_KEY, SEARCH_RUN_ID, SEARCH_CONNECTION_KEY, SEARCH_SAVED_VIEW_ID, SEARCH_SETTING_ID, EXACT_LINK_KEY_ATTR, SEARCH_RETRY_SOURCE, SEARCH_RESULT_TYPE, 'data-record-result-preview'].map(attribute => [attribute, activeElement.getAttribute(attribute)] as const) : null;
+    const selectedPromptId = pendingNavigationSearchRestore?.focus.action === SEARCH_OPEN_PROMPT
+      ? pendingNavigationSearchRestore.focus.id : focusedSearchControl?.find(([key]) => key === SEARCH_PROMPT_ID)?.[1];
+    if (selectedPromptId && sameResults && !promptOpenError) {
+      const prompts = promptSearch.state();
+      if (prompts.loaded && !prompts.loading && !prompts.error && !prompts.matches.some(row => row.schedule_id === selectedPromptId))
+        promptOpenError = 'The scheduled prompt you selected is no longer in these results. Review the current matches.';
+    }
     // D-315 — Mail facts keys each focusable control; restored after the repaint.
     const focusedMailFactsKey = renderedActiveTab === 'mail_fact'
       ? mailFacts.captureFocus(activeElement)
@@ -11935,6 +11988,7 @@ export const bootstrapDataRoute = (
               can_change: canCloseCommitment(workEntityDialogEntity, 'fulfill') || canCloseCommitment(workEntityDialogEntity, 'cancel'),
               can_fulfill: canCloseCommitment(workEntityDialogEntity, 'fulfill'),
               can_cancel: canCloseCommitment(workEntityDialogEntity, 'cancel'),
+              can_reopen: canReopenCommitment(workEntityDialogEntity),
             } : undefined,
             workEntities.length,
             taskDetailsOpen,
@@ -12060,6 +12114,7 @@ export const bootstrapDataRoute = (
           )
         : activeTab === 'search'
           ? renderUniversalSearch({
+              rechecked: searchRechecked, groupOrder: searchGroupOrder,
               sourcesOpen: universalSearchSourcesOpen, query: universalSearchQuery, exactLink: universalExactLink, exactLinkOpening: universalExactOpening, exactLinkError: universalExactError, resultType: universalSearchType, debouncing: universalSearchTimer !== null,
               recordSearchAvailable: opts.collectionSearchAllCaller !== undefined, workSearchAvailable: opts.workEntitySearchCaller !== undefined,
               ...(opts.recentSearches ? { recentSearches: opts.recentSearches.list() } : {}),
@@ -12304,13 +12359,17 @@ export const bootstrapDataRoute = (
     const lensSwitcher = renderLensSwitcher(activeLens, DATA_ROUTE_ACTION_ATTR,
       memoryExporting || memoryFilteringOrigin !== null || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy()
       || deletedWork.isRestoring());
+    const searchPage = activeLens === 'data' && activeTab === 'search';
+    const deletedPage = activeLens === 'data' && activeTab === 'recently-deleted';
+    const compactNavigation = searchPage || deletedPage;
+    routeRoot.setAttribute('data-compact-navigation', String(compactNavigation));
     const inlineToolbar = toolbarInHeader ? '' : lensSwitcher + railToggle;
     const collectionToolbar = activeLens === 'data'
       ? `<div class="data-collection-toolbar" data-inline-data-toolbar>${inlineToolbar}</div>`
       : desktopToolbar ? `<div class="data-memory-toolbar" data-inline-data-toolbar>${inlineToolbar}</div>` : lensSwitcher;
     const markup = `
       ${opts.hideHeading ? '' : `<header class="data-header">
-        <h1 class="data-title" ${DATA_ROUTE_HEADING_ATTR}>Data</h1>
+        <h1 class="data-title" ${DATA_ROUTE_HEADING_ATTR}>${searchPage ? 'Search' : deletedPage ? 'Recently deleted' : 'Data'}</h1>
       </header>`}
       ${routeReturn}
       ${activeTab === 'task' && opts.taskBlockerNavigation?.target() && !workEntityState.dialog ? '<aside class="task-blocker-return"><button type="button" data-task-blocker-back-today>Back to Today</button></aside>' : ''}
@@ -12327,18 +12386,20 @@ export const bootstrapDataRoute = (
         ? `<p><button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="return-recent-source-search">Back to search</button></p>` : ''}
       ${activeTab !== 'booking' && !projectChildReturn && workSearchReturn && workEntityState.dialog === null
         ? `<p><button type="button" ${DATA_ROUTE_ACTION_ATTR}="return-work-search">Back to search</button></p>` : ''}
-      ${compactFactReader ? '' : collectionToolbar}
+      ${compactNavigation ? `<div class="rq-navigation">${collectionToolbar}${renderCollectionHeader(activeTab, collectionNavigationLocked, collectionGroups)}</div>`
+        : compactFactReader ? '' : collectionToolbar}
       <div class="data-collection-workspace${activeLens === 'data' ? ' data-collection-workspace--split' : ''}">
       ${activeLens === 'memory' ? '' : renderTabs(activeTab, collectionNavigationLocked, collectionRailBreakpoint?.matches === true, collectionGroups)}
       <div class="data-collection-content">
-      ${activeLens === 'memory' || compactFactReader ? '' : renderCollectionHeader(activeTab, collectionNavigationLocked, collectionGroups,
+      ${activeLens === 'memory' || compactFactReader || compactNavigation ? '' : renderCollectionHeader(activeTab, collectionNavigationLocked, collectionGroups,
         workListKind ? { kind: workListKind, can_create: canCreateWorkEntity(workEntityState, sources) }
           : compactContactLayout ? { kind: 'contact' }
             : isReceivedTab(activeTab) ? { kind: 'form_response' }
               : activeTab === 'mail_fact' || activeTab === 'records' ? { kind: activeTab } : undefined)}
       ${loading && activeLens !== 'memory' && activeTab !== 'calendar' && activeTab !== 'recently-deleted' ? '<p class="data-loading">Loading data...</p>' : ''}
       ${renderErrors(activeLens === 'data' && activeTab === 'contact' && contactDetail && contactActivity.enabled() ? { ...errors, timeline: undefined } : errors)}
-      ${activeLens === 'data' && activeTab === 'commitment' && !workEntityState.dialog && commitmentNotice ? `<p role="status">${e(commitmentNotice)}</p>` : ''}
+      ${activeLens === 'data' && activeTab === 'commitment' && !workEntityState.dialog && commitmentNotice ? `<p role="status" tabindex="-1" data-commitment-list-notice>${e(commitmentNotice)}${
+        commitmentClosedHere?.notice === commitmentNotice ? ` <button type="button" class="data-button" ${SHARED_ACTION_ATTR}="undo-commitment-close"${commitmentClosedHere.undoing ? ' disabled' : ''}>Undo</button>` : ''}</p>` : ''}
       ${compactNoteLayout || mailOwnsSphereFilter || activeTab === 'contact' ? ''
         : scopedWorkListKind ? sphereErrorNotice : (compactTaskLayout ? '' : sphereFilterHtml) + sphereNotice}
       ${activeLens === 'memory'
@@ -12357,8 +12418,10 @@ export const bootstrapDataRoute = (
     const picker = routeRoot.querySelector<HTMLSelectElement>(`[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
     const reminderHost = workReminder.preservedHost() ?? mailReminders.preservedHost();
     const previewSlot = savedFilePreviewPane?.preservedSlot();
+    const deletedSearch = deletedPage && deletedWorkFocus?.key === 'search'
+      ? routeRoot.querySelector<HTMLInputElement>('#data-deleted-search') : null;
     const preserved = reminderHost?.isConnected ? reminderHost
-      : previewSlot?.isConnected ? previewSlot : crmSearch ?? formResponseSearch ?? picker;
+      : previewSlot?.isConnected ? previewSlot : crmSearch ?? formResponseSearch ?? deletedSearch ?? picker;
     const previousCollectionRail = routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_TABLIST_ATTR}]`);
     if (previousCollectionRail && !usesCollectionPicker()) collectionRailScrollTop = previousCollectionRail.scrollTop;
     readerPassage.captureFocus();
@@ -12372,6 +12435,7 @@ export const bootstrapDataRoute = (
         ? `[${reminderHost?.hasAttribute(MAIL_REMINDER_CREATE_HOST) ? MAIL_REMINDER_CREATE_HOST : RECORD_REMINDER_HOST}]`
         : preserved === previewSlot ? SAVED_FILE_PREVIEW_SLOT_SELECTOR
         : preserved === crmSearch ? `[${DATA_ROUTE_ACTION_ATTR}="contact-import-search"]`
+        : preserved === deletedSearch ? '#data-deleted-search'
         : preserved === formResponseSearch ? `[${FORM_RESPONSE_SEARCH_ATTR}]`
         : `[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
       if (nextControl && reconcileNativeField(routeRoot, nextRoot, preserved, nextControl)) {
@@ -12380,6 +12444,11 @@ export const bootstrapDataRoute = (
         }
         if (preserved === formResponseSearch && formResponseSearch.value !== (nextControl as HTMLInputElement).value) {
           formResponseSearch.value = (nextControl as HTMLInputElement).value;
+        }
+        if (preserved === deletedSearch && deletedSearch) {
+          const incoming = nextControl as HTMLInputElement;
+          if (deletedSearch.value !== incoming.value) deletedSearch.value = incoming.value;
+          deletedSearch.readOnly = incoming.readOnly;
         }
         if (preserved === picker && picker) {
           const nextPicker = nextControl as HTMLSelectElement;
@@ -13349,7 +13418,7 @@ export const bootstrapDataRoute = (
     if (activeLens === 'data' && activeTab === 'note') noteBulk.restoreFocus(routeRoot, focusedNoteBulk);
     noteBulk.mount(routeRoot);
     if (activeLens === 'data' && activeTab === 'files') fileBatch.restoreFocus(routeRoot, focusedFileBatch);
-    if (deletedWorkFocus !== null) deletedWork.restoreFocus(routeRoot, deletedWorkFocus);
+    if (deletedPage) deletedWork.restoreFocus(deletedWorkFocus);
     if (activeLens === 'data' && activeTab === 'mail_fact') {
       mailFacts.restoreFocus(routeRoot, focusedMailFactsKey, mailFactsViewport, !loading);
     }
@@ -13466,12 +13535,32 @@ export const bootstrapDataRoute = (
       focusDataTab(pendingFormResponseDiscardTabFocus);
       if (!loading) pendingFormResponseDiscardTabFocus = null;
     }
-    if (activeTab === 'search' && searchScrollTop !== undefined) {
+    // Record only groups that made it to a frame, never intermediate
+    // renders of the same batch. Resolve the current DOM in the callback.
+    // Keep the saved scroll offset through the initial redraw. Temporary
+    // loading messages are not part of the layout the reader left behind.
+    if (searchPage && searchFrame === undefined && (restoringSearchPage || universalSearchType === 'all' && !universalExactLink)) {
+      searchFrame = doc.defaultView?.requestAnimationFrame?.(() => {
+        searchFrame = undefined;
+        restoringSearchPage = false;
+        if (disposed || activeTab !== 'search' || activeLens !== 'data' || universalSearchType !== 'all'
+          || renderedSearchSequence !== universalSearchSeq || universalExactLink) return;
+        searchGroupOrder = Array.from(routeRoot.querySelectorAll<HTMLElement>('[data-search-place]'), row => row.dataset.searchPlace!);
+      });
+    }
+    // Run again after onViewChange below if that moved the page: the saved-data page above takes this
+    // view's header there (Search's is shorter than Data's), and the browser's scroll anchoring carries
+    // a position set before it away from where the reader left the search.
+    const restoreSearchScroll = activeTab === 'search' && searchScrollTop !== undefined ? (): void => {
       const scrollHost = workSearchScrollHost();
       if (scrollHost) scrollHost.scrollTop = searchScrollTop;
       const owner = doc.activeElement as HTMLElement | null;
-      if ((owner?.tagName === 'BUTTON' || searchFocusFallback || revealAssetSearchFocus || revealRunSearchFocus) && owner?.closest?.('.rq-search')) owner.scrollIntoView?.({ block: 'nearest' });
-    }
+      const anchored = rememberPosition?.(scrollHost);
+      if (!anchored && (owner?.tagName === 'BUTTON' || searchFocusFallback || revealAssetSearchFocus || revealRunSearchFocus || revealDocument)
+        && owner?.closest?.('.rq-search')) owner.scrollIntoView?.({ block: 'nearest' });
+      if (owner?.closest?.('.rq-matches')) owner.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    } : undefined;
+    restoreSearchScroll?.();
     if (activeLens === 'data' && activeTab === 'reminder' && reminderScrollTop !== undefined) {
       const host = workSearchScrollHost(); if (host) host.scrollTop = reminderScrollTop;
       const pane = reminderPane();
@@ -13585,7 +13674,9 @@ export const bootstrapDataRoute = (
       const control = focus ? [...routeRoot.querySelectorAll<HTMLElement>('[' + focus.attribute + ']')].find(element => element.getAttribute(focus.attribute) === focus.key) : null;
       (control ?? routeRoot.querySelector<HTMLElement>('[data-recued-collection-detail-heading], [role="alert"]'))?.focus({ preventScroll: true });
     }
+    const searchScrolled = restoreSearchScroll ? workSearchScrollHost()?.scrollTop : undefined;
     opts.onViewChange?.(currentView());
+    if (restoreSearchScroll && workSearchScrollHost()?.scrollTop !== searchScrolled) restoreSearchScroll();
   };
 
   /** An exact run → Data address should land keyboard and screen-reader users
@@ -16281,9 +16372,10 @@ export const bootstrapDataRoute = (
       focus: { action, attribute, id }, scrollTop: scrollTop ?? workSearchScrollHost()?.scrollTop ?? 0 });
   };
 
-  const selectUniversalSearchType = (type: UniversalSearchResultType): void => {
+  const selectUniversalSearchType = (type: UniversalSearchResultType, fromMatches = false): void => {
     if (disposed || activeLens !== 'data' || activeTab !== 'search' || type === universalSearchType || searchWriting()) return;
     searchReminderTriage.reset(); searchPromptBulk.resetSelection();
+    searchRechecked = undefined;
     universalSearchType = type; universalSearchTypeGeneration++;
     promptOpenSequence++; promptOpening = undefined; promptOpenError = undefined;
     if (type === 'follow_up' && universalSearchTimer === null) void followUpSearch.load(universalSearchQuery.trim(), false, false);
@@ -16302,11 +16394,16 @@ export const bootstrapDataRoute = (
     recoveryDraftError = undefined;
     pendingWorkSearchRestore = null; pendingContactSearchRestore = null;
     pendingAssetSearchRestore = null; pendingDraftSearchRestore = null; pendingChatSearchRestore = null; pendingReminderSearchRestore = null; pendingNavigationSearchRestore = null;
-    render(); routeRoot.querySelector<HTMLElement>(`[${SEARCH_TYPE_ATTR}]`)?.focus({ preventScroll: true });
+    render();
+    const chip = fromMatches ? routeRoot.querySelector<HTMLElement>('.rq-matches [aria-pressed="true"]') : null;
+    const control = chip ?? routeRoot.querySelector<HTMLElement>(`[${SEARCH_TYPE_ATTR}]`);
+    control?.focus({ preventScroll: true });
+    control?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     opts.onViewChange?.(currentView());
   };
 
   const retireUniversalSearch = (finishHistory = true, promptQuery?: string): void => {
+    searchRechecked = undefined; searchGroupOrder = [];
     decisionSearch.reset(); decisionOpenSequence++; decisionOpening = undefined; decisionOpenError = undefined;
     savedViewSearch.reset(); savedViewOpenSequence++; savedViewOpening = undefined; savedViewOpenError = undefined;
     connectionSearch.reset(); connectionOpenSequence++; connectionOpening = undefined; connectionOpenError = undefined;
@@ -16352,7 +16449,6 @@ export const bootstrapDataRoute = (
 
   const runUniversalSearch = async (resume = { records: true, work: true, contacts: true, capabilities: true, drafts: true, chats: true, reminders: true, prompts: false, decisions: false, runs: true, connections: true, savedViews: true, followUps: true }): Promise<void> => {
     if (disposed || activeLens !== 'data' || activeTab !== 'search') return;
-    const caller = opts.collectionSearchAllCaller;
     const query = universalSearchQuery.trim();
     savedViewOpenSequence++; savedViewOpening = undefined; savedViewOpenError = undefined;
     connectionOpenSequence++; connectionOpening = undefined; connectionOpenError = undefined;
@@ -16401,17 +16497,33 @@ export const bootstrapDataRoute = (
     recentSearchCandidate = query;
     recentSearchNotice = undefined;
     universalSearchNavigation = navigationGeneration;
+    searchRechecked = undefined;
+    await Promise.all([loadSearchSources(query, seq, resume), followUpSearch.load(query, false, resume.followUps), resume.contacts ? loadUniversalContactSearch(true) : Promise.resolve(), assetSearch.load(query), resume.drafts ? draftSearch.load(query) : Promise.resolve(), (resume.chats || savedChatSearch) ? chatSearch.load(query) : Promise.resolve(), resume.reminders ? loadReminderSearch() : Promise.resolve(), promptSearch.load(query, resume.prompts), decisionSearch.load(query, resume.decisions), runSearch.load(query, false, resume.runs), connectionSearch.load(query, resume.connections), savedViewSearch.load(query, resume.savedViews)]);
+  };
+
+  // A failed source belongs to the current query. Reuse its reader without
+  // advancing the query epoch or invalidating other groups and page cursors.
+  const loadSearchSources = async (
+    query: string, seq: number,
+    resume: { records: boolean; work: boolean; capabilities: boolean; contacts: boolean },
+    retry?: SearchRetrySource,
+  ): Promise<void> => {
+    const caller = opts.collectionSearchAllCaller;
     const isCurrent = (): boolean => !disposed
       && seq === universalSearchSeq && universalSearchNavigation === navigationGeneration
       && activeLens === 'data' && (activeTab === 'search' || workSearchReturn?.sequence === seq || contactSearchReturn?.sequence === seq || documentSearchReturn?.sequence === seq)
       && query === universalSearchQuery.trim();
     if (resume.records) {
       universalSearchLoading = true; universalSearchGroups = undefined;
-      universalSearchDidYouMean = undefined; universalSearchAbsentWords = undefined; universalSearchError = undefined;
+      universalSearchDidYouMean = undefined; universalSearchAbsentWords = undefined;
+      if (!retry) universalSearchError = undefined;
     }
     if (resume.capabilities) {
-      universalSearchCapabilitiesLoading = true; universalSearchCapabilitiesError = undefined;
-      universalSearchRecipes = []; universalSearchPacks = [];
+      universalSearchCapabilitiesLoading = true;
+      if (!retry) {
+        universalSearchCapabilitiesError = undefined;
+        universalSearchRecipes = []; universalSearchPacks = [];
+      }
     }
     if (resume.contacts) {
       universalSearchContacts = []; universalSearchContactTotal = 0; universalSearchContactOffset = 0;
@@ -16420,13 +16532,14 @@ export const bootstrapDataRoute = (
     }
     if (resume.work) {
       universalSearchWorkGroups = undefined; universalSearchWorkLoading = opts.workEntitySearchCaller !== undefined;
-      universalSearchWorkError = undefined; universalSearchWorkLoadingKinds.clear();
+      if (!retry) universalSearchWorkError = undefined;
+      universalSearchWorkLoadingKinds.clear();
       universalSearchWorkOffsets.clear(); universalSearchWorkPageSeq.clear();
     }
     // A new local search retires any marketplace answer: it belonged to the
     // previous query, and leaving it up would attach cloud results to words the
     // owner never sent.
-    if (universalSearchMarketQuery !== query) {
+    if (!retry && universalSearchMarketQuery !== query) {
       universalSearchMarket = [];
       universalSearchMarketError = undefined;
     }
@@ -16452,6 +16565,7 @@ export const bootstrapDataRoute = (
       } finally {
         if (isCurrent()) {
           universalSearchLoading = false;
+          if (retry && !universalSearchError) searchRechecked = retry;
           if (activeTab === 'search') render();
         }
       }
@@ -16462,6 +16576,7 @@ export const bootstrapDataRoute = (
         const result = await opts.workEntitySearchCaller({ query });
         if (!isCurrent()) return;
         universalSearchWorkUnsupported = false;
+        universalSearchWorkError = undefined;
         universalSearchWorkGroups = result.groups.some(group => group.kind === 'booking') ? result.groups
           : [...result.groups, { kind: 'booking', matches: [], more: false, offset: 0, error: 'Bookings search is unavailable on this server. Update your Recued server to search bookings.' }];
         for (const group of result.groups) universalSearchWorkOffsets.set(group.kind, group.offset + group.matches.length);
@@ -16469,11 +16584,12 @@ export const bootstrapDataRoute = (
         if (!isCurrent()) return;
         // A server before 26.10.28 cannot search these kinds. Retrying cannot help, so it is not a
         // failure: the box says to update the server, and the rest completes the search.
-        if (classifyRpcError(error).code === 'unknown_method') universalSearchWorkUnsupported = true;
+        if (classifyRpcError(error).code === 'unknown_method') { universalSearchWorkUnsupported = true; universalSearchWorkError = undefined; }
         else universalSearchWorkError = `Tasks, notes, projects, commitments and bookings could not be searched. ${humanizeRpcError(error)}`;
       } finally {
         if (isCurrent()) {
           universalSearchWorkLoading = false;
+          if (retry && !universalSearchWorkError && !universalSearchWorkUnsupported) searchRechecked = retry;
           if (activeTab === 'search') render();
         }
       }
@@ -16557,10 +16673,11 @@ export const bootstrapDataRoute = (
         };
       });
       universalSearchCapabilitiesLoading = false;
+      if (retry && !capabilityErrors.length) searchRechecked = retry;
       universalSearchCapabilitiesError = capabilityErrors.length > 0 ? capabilityErrors.join(' ') : undefined;
       if (activeTab === 'search') render();
     })();
-    await Promise.all([recordSearch, workSearch, capabilitySearch, followUpSearch.load(query, false, resume.followUps), resume.contacts ? loadUniversalContactSearch(true) : Promise.resolve(), assetSearch.load(query), resume.drafts ? draftSearch.load(query) : Promise.resolve(), (resume.chats || savedChatSearch) ? chatSearch.load(query) : Promise.resolve(), resume.reminders ? loadReminderSearch() : Promise.resolve(), promptSearch.load(query, resume.prompts), decisionSearch.load(query, resume.decisions), runSearch.load(query, false, resume.runs), connectionSearch.load(query, resume.connections), savedViewSearch.load(query, resume.savedViews)]);
+    await Promise.all([recordSearch, workSearch, capabilitySearch]);
   };
 
   const loadUniversalContactSearch = async (replace = false): Promise<void> => {
@@ -16573,20 +16690,23 @@ export const bootstrapDataRoute = (
       && query === universalSearchQuery.trim() && universalSearchNavigation === navigationGeneration
       && (activeTab === 'search' || workSearchReturn?.sequence === sequence || contactSearchReturn?.sequence === sequence || documentSearchReturn?.sequence === sequence);
     const previous = universalSearchContacts;
-    let offset = replace ? 0 : universalSearchContactOffset;
-    const goal = replace ? Math.max(5, previous.length) : offset + 10;
+    const loaded = universalSearchContactOffset;
+    let offset = replace ? 0 : loaded;
+    const goal = replace && !universalSearchContactError ? Math.max(5, previous.length) : loaded ? loaded + 10 : 5;
     const matches: ContactRecord[] = replace ? [] : [...previous];
     let total = universalSearchContactTotal;
     universalSearchContactLoading = true; universalSearchContactError = undefined;
     if (activeTab === 'search') render();
     try {
       do {
-        const result = await caller({ query, offset, limit: Math.min(100, goal - offset) });
+        const result = await caller({ query, offset, limit: Math.min(100, (offset < loaded ? loaded : goal) - offset) });
         if (!current()) return;
         if (!Array.isArray(result.contacts) || !Number.isSafeInteger(result.total) || result.total < 0
           || result.total > offset && result.contacts.length === 0) throw new Error('The contact search page could not be confirmed. Try again.');
         const known = new Set(matches.map(contact => contact.email));
-        matches.push(...result.contacts.filter(contact => !known.has(contact.email)));
+        for (const contact of result.contacts) {
+          if (!known.has(contact.email)) { matches.push(contact); known.add(contact.email); }
+        }
         offset += result.contacts.length; total = result.total;
       } while (offset < total && offset < goal);
       universalSearchContacts = matches; universalSearchContactTotal = total;
@@ -16621,20 +16741,25 @@ export const bootstrapDataRoute = (
       && (activeTab === 'search' || workSearchReturn?.sequence === sequence || contactSearchReturn?.sequence === sequence || documentSearchReturn?.sequence === sequence);
     universalSearchWorkLoadingKinds.add(kind);
     if (activeTab === 'search') render();
-    let offset = replace ? 0 : universalSearchWorkOffsets.get(kind) ?? group.matches.length;
-    const goal = replace ? Math.max(5, group.matches.length) : offset + 10;
+    const loaded = universalSearchWorkOffsets.get(kind) ?? group.matches.length;
+    let offset = replace ? 0 : loaded;
+    // Returning from a reader only refreshes the range already displayed.
+    // A retry after More must also reach the page the owner asked for.
+    const goal = replace && !group.error ? Math.max(5, group.matches.length) : loaded ? loaded + 10 : 5;
     const matches = replace ? [] : [...group.matches];
     let more = true;
     try {
       do {
-        const result = await caller({ query, kind, limit: Math.min(50, goal - offset), offset });
+        const result = await caller({ query, kind, limit: Math.min(50, (offset < loaded ? loaded : goal) - offset), offset });
         if (!current()) return;
         const page = result.groups.find(value => value.kind === kind);
         if (!page || page.offset !== offset) throw new Error('The search page could not be confirmed. Try again.');
         if (page.error) throw new Error(page.error);
         if (page.more && page.matches.length === 0) throw new Error('The search page did not advance. Try again.');
         const known = new Set(matches.map(match => match.id));
-        matches.push(...page.matches.filter(match => !known.has(match.id)));
+        for (const match of page.matches) {
+          if (!known.has(match.id)) { matches.push(match); known.add(match.id); }
+        }
         offset += page.matches.length;
         more = page.more;
       } while (more && offset < goal);
@@ -16746,6 +16871,7 @@ export const bootstrapDataRoute = (
   // replace, and neither remounts the shell. Reads state so the URL always
   // matches what's rendered; history failures remain best-effort.
   const currentDeepLinkEntity = (): string | undefined => {
+    if (activeTab === 'recently-deleted') return deletedWork.targetId();
     if (activeTab === 'reminder') return remindersSurface.detailId();
     // D-205 #2b — the scan page is the reserved `scan` literal; otherwise the
     // open contact's email. Only one of the two can be open at a time.
@@ -16815,7 +16941,7 @@ export const bootstrapDataRoute = (
    * The shared controller therefore cannot mistake first paint for a new detail
    * visit, while later source-record canonicalization remains a replace. */
   const initialDataEntity = activeLens === 'data'
-    ? opts.initialRecordsTarget?.id ?? opts.initialEntityId
+    ? activeTab === 'recently-deleted' ? deletedWork.targetId() : opts.initialRecordsTarget?.id ?? opts.initialEntityId
     : undefined;
   const dataHistory = createHierarchicalHistory({
     initial: dataAddress(
@@ -16827,6 +16953,7 @@ export const bootstrapDataRoute = (
         ? recordsRecordAddress(opts.initialRecordsTarget)
         : viewingAllInboxes()
         ? ALL_INBOXES_HREF
+        : activeTab === 'recently-deleted' ? deletedWork.address()
         : activeTab === 'mail_fact'
         ? serializeShellRoute('data', activeTab, ...mailFacts.addressSegments())
         : activeTab === 'note' && opts.sharedNoteLaunch
@@ -16866,6 +16993,7 @@ export const bootstrapDataRoute = (
             })
         : viewingAllInboxes()
           ? ALL_INBOXES_HREF
+        : activeTab === 'recently-deleted' ? deletedWork.address()
         : activeTab === 'mail_fact'
           ? serializeShellRoute('data', activeTab, ...mailFacts.addressSegments())
         : exactSourceRecordTab !== null
@@ -17050,6 +17178,7 @@ export const bootstrapDataRoute = (
       formResponseNextCursor = null;
       formResponseHasLoadedMore = false;
     }
+    if (activeTab === 'recently-deleted' && tab !== activeTab) deletedWork.leave();
     activeTab = tab;
     contactDialog = null;
     contactDialogReturnFocus = null;
@@ -17363,6 +17492,7 @@ export const bootstrapDataRoute = (
   // D-198 Slice 1b — switch the Data | Memory lens. Orthogonal to the tab; the
   // Data lens preserves its active tab + open detail when you come back.
   const selectLens = async (lens: 'data' | 'memory'): Promise<void> => {
+    if (deletedWork.isRestoring()) return;
     if (workReminder.block()) return;
     if (projectWork?.taskActions.busy()) { focusProjectTaskStatus(); return; }
     if (lens !== activeLens && !beforeLeaveFileRename()) return;
@@ -17440,6 +17570,7 @@ export const bootstrapDataRoute = (
     mailBulk.reset();
     retireContactEmailOpen();
     rememberContactActivity();
+    if (activeTab === 'recently-deleted' && lens === 'memory') deletedWork.leave();
     activeLens = lens;
     recentSourceReturn = null; pendingRecentSourceRestore = null;
     calendarWorkReturn = null;
@@ -20411,6 +20542,10 @@ export const bootstrapDataRoute = (
     opts.commitmentCloseCaller !== undefined && commitmentWritable(entity)
     && (entity.lifecycle_state === 'pending' || entity.lifecycle_state === 'expired'
       && (outcome === 'cancel' || entity.expiry_policy !== 'strict_expire'));
+  // One that Recued keeps itself; one from another app is opened again there.
+  const canReopenCommitment = (entity: Extract<WorkEntity, { _kind: 'commitment' }>): boolean =>
+    opts.commitmentReopenCaller !== undefined && commitmentWritable(entity) && entity.source_id === RECUED_BUILTIN_SOURCE_ID('commitment')
+    && (entity.lifecycle_state === 'fulfilled' || entity.lifecycle_state === 'cancelled');
 
   const canEditTask = (entity: Extract<WorkEntity, { _kind: 'task' }>): boolean => Boolean(opts.workEntityGetCaller && opts.workEntityUpsertCaller
     && opts.workEntitySourceListCaller && entity.sync_state === 'live' && entity.deleted_at == null && !entity.pending_write
@@ -21609,17 +21744,18 @@ export const bootstrapDataRoute = (
     error?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const changeCommitmentLifecycle = async (outcome: 'fulfill' | 'cancel'): Promise<void> => {
+  const changeCommitmentLifecycle = async (outcome: 'fulfill' | 'cancel' | 'reopen'): Promise<void> => {
     const dialog = workEntityState.dialog;
     const opened = workEntityDialogEntity;
-    const close = opts.commitmentCloseCaller;
+    const close = opts.commitmentCloseCaller, reopen = opts.commitmentReopenCaller;
     if (disposed || activeLens !== 'data' || activeTab !== 'commitment' || dialog?.mode !== 'edit'
       || dialog.submitting || workEntityDiscardGuardOpen || opened?._kind !== 'commitment'
-      || opened.id !== dialog.entity_id || pendingWorkEntityDialogOpen || !close || !canCloseCommitment(opened, outcome)) return;
+      || opened.id !== dialog.entity_id || pendingWorkEntityDialogOpen
+      || (outcome === 'reopen' ? !canReopenCommitment(opened) : !canCloseCommitment(opened, outcome))) return;
     const inline = showWorkListReader();
     if (inline && (hasDataInFlightWork() || workReminder.block() || !mailMessageSurface.beforeLeave())) return;
     if (hasUnsavedWorkEntityDialog()) {
-      workEntityState = setDialogSubmitErrorTransition(workEntityState, 'Save or discard your edits before closing the commitment.');
+      workEntityState = setDialogSubmitErrorTransition(workEntityState, `Save or discard your edits before ${outcome === 'reopen' ? 'reopening' : 'closing'} the commitment.`);
       render(); focusTaskCompletionError(); return;
     }
     const seq = workEntityDialogOpenSeq;
@@ -21631,16 +21767,18 @@ export const bootstrapDataRoute = (
     opaqueMutationsInFlight += 1;
     render();
     try {
-      const { entity } = await close({ id: opened.id, outcome });
+      const { entity, days_corrected } = outcome === 'reopen' ? await reopen!({ id: opened.id })
+        : { ...await close!({ id: opened.id, outcome }), days_corrected: undefined };
       if (!stillHere()) return;
       if (entity._kind !== 'commitment' || entity.id !== opened.id
         || entity.source_id !== opened.source_id || entity.source_record_id !== opened.source_record_id || entity.created_at !== opened.created_at
-        || entity.lifecycle_state !== (outcome === 'fulfill' ? 'fulfilled' : 'cancelled')) {
-        throw new Error('The server did not confirm the close. Reopen the commitment to check it.');
+        || entity.lifecycle_state !== (outcome === 'reopen' ? 'pending' : outcome === 'fulfill' ? 'fulfilled' : 'cancelled')) {
+        throw new Error(outcome === 'reopen' ? 'The server did not confirm that it is open again. Close this page and come back to check it.'
+          : 'The server did not confirm the close. Reopen the commitment to check it.');
       }
       const status = commitmentViewFilters.status;
       const currentList = list && showWorkListReader() ? workReaderScope() : null;
-      if (list && currentList?.key === list.key && currentList.ready !== false && !entity.pending_write
+      if (outcome !== 'reopen' && list && currentList?.key === list.key && currentList.ready !== false && !entity.pending_write
         && (status === 'open' || status === 'overdue')) {
         const index = currentList.ids.indexOf(opened.id);
         if (index >= 0) {
@@ -21650,14 +21788,16 @@ export const bootstrapDataRoute = (
           workEntities = workEntities.filter(row => row._kind !== 'commitment' || row.id !== opened.id);
           workEntityTotal = Math.max(workEntities.length, workEntityTotal - 1);
           workEntityState = setDialogSubmittingTransition(workEntityState, false);
+          const notice = outcome === 'fulfill' ? 'Commitment marked fulfilled.' : 'Commitment cancelled.';
+          commitmentClosedHere = canReopenCommitment(entity) ? { id: entity.id, notice } : null;
           closeWorkEntityDialog(false, false, false, false, {
-            focusId: currentList.ids[index + 1] ?? currentList.ids[index - 1] ?? opened.id,
-            notice: outcome === 'fulfill' ? 'Commitment marked fulfilled.' : 'Commitment cancelled.',
+            focusId: currentList.ids[index + 1] ?? currentList.ids[index - 1] ?? opened.id, notice,
           });
           return;
         }
       }
-      workEntityDialogEntity = entity; commitmentMode = 'read'; commitmentNotice = undefined;
+      workEntityDialogEntity = entity; commitmentMode = 'read';
+      commitmentNotice = outcome === 'reopen' ? reopenedWords(entity.statement, days_corrected) : undefined;
       workEntityState = openEditDialogTransition(workEntityState, entity, getCanonicalSchema('commitment'));
       workEntityDialogOriginal = { ...(workEntityState.dialog?.values ?? {}) };
       render(); captureWorkEntityDialogBaseline();
@@ -21670,6 +21810,25 @@ export const bootstrapDataRoute = (
       workEntityState = setDialogSubmitErrorTransition(workEntityState, errMessage(error));
       render(); focusTaskCompletionError();
     } finally { opaqueMutationsInFlight -= 1; }
+  };
+
+  /** The list's own Undo: the closed one is open again, and back in the list. */
+  const undoCommitmentClose = async (): Promise<void> => {
+    const closed = commitmentClosedHere, reopen = opts.commitmentReopenCaller;
+    const here = (): boolean => !disposed && activeLens === 'data' && activeTab === 'commitment' && !workEntityState.dialog && commitmentClosedHere === closed;
+    if (!closed || !reopen || closed.notice !== commitmentNotice || !here() || hasDataInFlightWork()) return;
+    opaqueMutationsInFlight += 1; closed.undoing = true; render();
+    let answered: Awaited<ReturnType<typeof reopen>> | null = null, refused = '';
+    try { answered = await reopen({ id: closed.id }); }
+    catch (error) { refused = errMessage(error); }
+    finally { opaqueMutationsInFlight -= 1; closed.undoing = false; }
+    if (!here()) { if (!disposed) render(); return; }
+    commitmentNotice = answered ? reopenedWords(answered.entity.statement, answered.days_corrected) : refused;
+    commitmentClosedHere = answered ? null : { ...closed, notice: refused };
+    if (answered) {
+      pendingWorkReaderListReturn = { kind: 'commitment', id: closed.id, scrollTop: workSearchScrollHost()?.scrollTop ?? 0 };
+      pendingLoadPromise = refreshActive(true); await pendingLoadPromise;
+    } else { render(); routeRoot.querySelector<HTMLElement>('[data-commitment-list-notice]')?.focus?.({ preventScroll: true }); }
   };
 
   const changeTaskCompletion = async (done: boolean, evidence?: TaskCompletionEvidenceInput): Promise<void> => {
@@ -24173,6 +24332,29 @@ export const bootstrapDataRoute = (
       explorerRecords = savedFiles.snapshot().files.map(savedFileRecord);
     }
   };
+  /** The dialog that asks somebody for a new version of the open file, and shows the one they sent. */
+  const openFileVersionRequest = (): void => {
+    const current = fileLifecycle;
+    if (!current?.preview?.can_request_version || !opts.fileUsageCaller) return;
+    const id = current.fileId;
+    const currentFile = () => !disposed && activeLens === 'data' && activeTab === 'files'
+      && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === id;
+    if (!currentFile()) return;
+    fileVersionRequest.open(id, {
+      current: currentFile,
+      restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${FILE_VERSION_REQUEST_ACTION}"]`)?.focus(),
+      // The panel behind the dialog said a version waits: it says how it stands now.
+      declined: () => { if (currentFile() && !fileLifecycle?.busy) pendingLoadPromise = loadFileUsage(); },
+      accepted: versionKey => {
+        const state = fileLifecycle;
+        if (!currentFile() || !state || state.fileId !== id) return;
+        pendingLoadPromise = writeFileVersion(state, 'upload-version', () => opts.fileUsageCaller!({ record_id: id }),
+          preview => preview.version_history?.current_version_key === versionKey
+            || !!preview.version_history?.older.some(row => row.version_key === versionKey), 'New file version saved.');
+      },
+    });
+  };
+
   const loadFileUsage = async (error?: string, refreshVersion = false): Promise<void> => {
     const fileId = explorerDetail?.record_id;
     if (!fileId || !opts.fileUsageCaller || activeTab !== 'files') return;
@@ -26139,7 +26321,11 @@ export const bootstrapDataRoute = (
       if (workEntityState.dialog) closeWorkEntityDialog(); else returnToWorkSearch();
       return;
     }
-    if (action === SEARCH_CLEAR_TYPE_ACTION) { selectUniversalSearchType('all'); return; }
+    if (action === SEARCH_FILTER_ACTION || action === SEARCH_CLEAR_TYPE_ACTION) {
+      const type = action === SEARCH_FILTER_ACTION ? target.getAttribute(SEARCH_RESULT_TYPE) : 'all';
+      if (typeof type === 'string' && isUniversalSearchResultType(type)) selectUniversalSearchType(type, true);
+      return;
+    }
     if (action === SEARCH_CLEAR_RUN_FILTERS) {
       if (activeLens === 'data' && activeTab === 'search' && !searchWriting() && runSearch.setFilters({})) {
         runOpenSequence++; runOpening = undefined; runOpenError = undefined;
@@ -26554,12 +26740,13 @@ export const bootstrapDataRoute = (
       const name = action.slice(DOCUMENT_SEARCH_ACTION.length);
       if (name === 'back') returnToDocumentSearch();
       else if (name === 'open') { const id = target.getAttribute(DOCUMENT_SEARCH_FILE); if (id) void openDocumentSearchFile(id); }
-      else if (activeTab === 'search') {
+      else if (activeTab === 'search' && universalSearchTimer === null && !searchWriting()) {
         pendingDocumentSearchFocus = 'heading';
         documentSearch.setQuery(universalSearchQuery);
         if (name === 'start') void documentSearch.start();
         else if (name === 'continue') void documentSearch.start('cursor');
         else if (name === 'more') void documentSearch.start('offset');
+        else if (name === 'stop') documentSearch.stop();
         else if (name === 'retry') void documentSearch.retry();
         else if (name === 'check') void documentSearch.check();
       }
@@ -26716,8 +26903,24 @@ export const bootstrapDataRoute = (
       }
       return;
     }
-    if (action === SEARCH_RETRY_ACTION) {
-      void runUniversalSearch();
+    if (action === SEARCH_RETRY_ACTION || action === SEARCH_REFRESH_ACTION) {
+      const query = universalSearchQuery.trim();
+      if (activeLens !== 'data' || activeTab !== 'search' || !query || universalSearchTimer !== null
+        || universalExactLink || searchWriting()) return;
+      if (action === SEARCH_REFRESH_ACTION) {
+        void runUniversalSearch();
+        return;
+      }
+      const source = target.getAttribute(SEARCH_RETRY_SOURCE);
+      if (source !== 'records' && source !== 'work' && source !== 'capabilities') return;
+      const failed = source === 'records' ? universalSearchError && !universalSearchLoading
+        : source === 'work' ? universalSearchWorkError && !universalSearchWorkLoading
+        : universalSearchCapabilitiesError && !universalSearchCapabilitiesLoading;
+      if (!failed) return;
+      searchRechecked = undefined;
+      void loadSearchSources(query, universalSearchSeq, {
+        records: source === 'records', work: source === 'work', capabilities: source === 'capabilities', contacts: false,
+      }, source);
       return;
     }
     if (action === SEARCH_DID_YOU_MEAN_ACTION) {
@@ -27283,22 +27486,7 @@ export const bootstrapDataRoute = (
       }, target);
       else if (action === 'file-version-download' && version) pendingLoadPromise = downloadFile(version.file_id);
       else if (action === 'file-version-history') { fileLifecycle = { ...current, historyOpen: !current.historyOpen }; render(); }
-      else if (action === FILE_VERSION_REQUEST_ACTION && current.preview.can_request_version && opts.fileUsageCaller) {
-        const id = current.fileId;
-        const currentFile = () => !disposed && activeLens === 'data' && activeTab === 'files'
-          && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === id;
-        fileVersionRequest.open(id, {
-          current: currentFile,
-          restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${FILE_VERSION_REQUEST_ACTION}"]`)?.focus(),
-          accepted: versionKey => {
-            const state = fileLifecycle;
-            if (!currentFile() || !state || state.fileId !== id) return;
-            pendingLoadPromise = writeFileVersion(state, 'upload-version', () => opts.fileUsageCaller!({ record_id: id }),
-              preview => preview.version_history?.current_version_key === versionKey
-                || !!preview.version_history?.older.some(row => row.version_key === versionKey), 'New file version saved.');
-          },
-        });
-      }
+      else if (action === FILE_VERSION_REQUEST_ACTION) openFileVersionRequest();
       else if (action === 'file-update-check-original') { pendingLoadPromise = checkOriginalFile(current, target); }
       else if (action === 'file-update-open' || action === 'file-update-add' || action === 'file-update-replace' || action === 'file-update-cancel') {
         const mode = action === 'file-update-open' ? 'choose' : action === 'file-update-add' ? 'add_version'
@@ -28059,14 +28247,16 @@ export const bootstrapDataRoute = (
     }
     if (action === 'load-task-updates') { void loadTaskUpdates(); return; }
     if (action === 'load-task-completion-history') { void loadTaskCompletionHistory(); return; }
-    if (action === 'fulfill-work-entity-commitment' || action === 'cancel-work-entity-commitment') {
+    if (action === 'undo-commitment-close') { void undoCommitmentClose(); return; }
+    if (action === 'fulfill-work-entity-commitment' || action === 'cancel-work-entity-commitment' || action === 'reopen-work-entity-commitment') {
       if (target.closest?.('details[data-commitment-section="actions"]')) target.focus({ preventScroll: true });
-      pendingLoadPromise = changeCommitmentLifecycle(action === 'fulfill-work-entity-commitment' ? 'fulfill' : 'cancel');
+      pendingLoadPromise = changeCommitmentLifecycle(action === 'fulfill-work-entity-commitment' ? 'fulfill' : action === 'reopen-work-entity-commitment' ? 'reopen' : 'cancel');
       return;
     }
   };
 
   const onInput = (ev: Event): void => {
+    if (activeLens === 'data' && activeTab === 'recently-deleted' && deletedWork.handleInput(ev)) return;
     const dateInput = ev.target as HTMLInputElement | null;
     if (activeLens === 'data' && activeTab === 'search' && dateInput?.getAttribute?.(SEARCH_TRIAGE_FIELD) === 'triage-at') {
       searchReminderTriage.handleChange(dateInput); return;
@@ -28156,8 +28346,11 @@ export const bootstrapDataRoute = (
       for (const button of Array.from(runs?.querySelectorAll('button') ?? [])) button.disabled = true;
       for (const select of Array.from(runs?.querySelectorAll('select') ?? [])) select.disabled = true;
       if (target.value.trim() === '') finishRecentSearch();
+      // Even re-entering a saved query starts the debounce. Retire controls
+      // guarded by that timer immediately so a visible click cannot be lost.
+      retireSearchTypeCounts(routeRoot);
       if (universalSearchQuery.trim() !== target.value.trim()) {
-        retireUniversalSearch(false, target.value); retireSearchTypeCounts(routeRoot);
+        retireUniversalSearch(false, target.value);
         const prompts = routeRoot.querySelector<HTMLElement>(`[${SEARCH_PROMPT_GROUP}]`);
         prompts?.setAttribute('aria-busy', 'true');
         for (const row of Array.from(prompts?.querySelectorAll<HTMLElement>(`[${SEARCH_PROMPT_ID}]`) ?? [])) row.setAttribute('aria-disabled', 'true');
@@ -29328,6 +29521,13 @@ export const bootstrapDataRoute = (
             }
           });
         }
+        if (opts.initialFileNewVersion === true && activeTab === 'files') {
+          return openExplorerRecord(initialEntityId).then(async () => {
+            if (disposed || activeTab !== 'files' || explorerDetail?.record_id !== initialEntityId || !explorerDetail.record) return;
+            await loadFileUsage();
+            openFileVersionRequest();
+          });
+        }
         return openExplorerRecord(initialEntityId);
       }
       // Only the crm drill-down still opens a `data.timeline` from the deep link.
@@ -29419,7 +29619,10 @@ export const bootstrapDataRoute = (
     if (activeLens === 'data' && activeTab === 'mail_fact' && mailFacts.isBusy()) return;
     // D-324 — nor a time being changed or a cancel waiting for its answer.
     if (activeLens === 'data' && activeTab === 'reminder' && remindersSurface.isBusy()) return;
-    if (activeLens === 'data' && activeTab === 'recently-deleted' && deletedWork.holdsList()) return;
+    if (activeLens === 'data' && activeTab === 'recently-deleted') {
+      void deletedWork.checkForUpdates();
+      return;
+    }
     if (activeLens === 'data' && activeTab === 'project' && projectWork
       && (projectWork.taskActions.holdsList() || Object.values(projectWork.sections).some(section => section.loading))) return;
     if (activeLens === 'data' && activeTab === 'records'
@@ -29845,6 +30048,7 @@ export const bootstrapDataRoute = (
       closeContactInteraction(); rememberContactActivity(); contactActivity.dispose();
       flushEditorDrafts(); noteDraft.suspend(); suspendWorkDrafts();
       disposed = true;
+      if (searchFrame !== undefined) doc.defaultView?.cancelAnimationFrame?.(searchFrame);
       releaseProjectRecipientDialog();
       recentWorkPanel.reset(); pinnedWorkPanel.reset(); recordPins.reset(); sourceRecordCopy.reset();
       workReaderCopy.reset();
@@ -29955,6 +30159,7 @@ export const bootstrapDataRoute = (
       desktopToolbar?.rail.removeEventListener('click', onClick);
       syncDesktopToolbar('', '');
       routeRoot.removeEventListener('toggle', onNoteRelatedToggle, true);
+      deletedWork.leave();
       routeRoot.removeEventListener('input', onInput);
       routeRoot.removeEventListener('input', onReadingActivity);
       routeRoot.removeEventListener('wheel', onReadingActivity);

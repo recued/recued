@@ -29,6 +29,7 @@ import {
   learnedContextWindow,
   knownContextWindow,
   maxProvenAcceptedInput,
+  maxProvenAcceptedInputWithin,
   minKnownContextWindow,
   minLearnedContextWindow,
   noteTokenRatio,
@@ -37,6 +38,9 @@ import {
   noteContextAccepted,
   noteContextRefused,
   provenAcceptedInput,
+  provenAcceptedInputWithin,
+  provenRoomWithin,
+  maxProvenRoomWithin,
   imageInputSeen,
   noteImageInput,
 } from '../index.js';
@@ -844,6 +848,133 @@ describe('learned context window', () => {
       noteContextAccepted(b, 90_000);
       expect(maxProvenAcceptedInput([a, b, c])).toBe(90_000);
       expect(maxProvenAcceptedInput([c])).toBeUndefined();
+    });
+
+    it('2026-12-21 — the fitted floor is the MAXIMUM input that left the room, over the same set', () => {
+      noteContextAccepted(a, 100_000, 47_000);
+      noteContextAccepted(b, 150_000, 70_000);
+      expect(maxProvenAcceptedInputWithin([a, b, c], 55_712)).toBe(100_000);
+      expect(maxProvenAcceptedInputWithin([a, b, c], 70_000)).toBe(150_000);
+      expect(maxProvenAcceptedInputWithin([c], 70_000)).toBeUndefined();
+    });
+  });
+
+  // 2026-12-21 (the owner: "do step 1") — a floor is an input that left the reply its room, not every input taken.
+  //   On the bench's 64,000 window the provider took packets past the window (its own is larger), and 43 of 302
+  //   budgets stood on them, at 136,734–158,575 estimated tokens.
+  describe('the fitted floor', () => {
+    const s = slot({ base_url: 'https://fitted.test' });
+
+    it('⛔ is the largest input the provider counted within the room; refusals still see every input taken', () => {
+      noteContextAccepted(s, 100_000, 47_000);
+      noteContextAccepted(s, 150_000, 70_000);   // taken, but past a 55,712-token room
+      noteContextAccepted(s, 16_000, 10_000);
+      expect(provenAcceptedInputWithin(s, 55_712)).toBe(100_000);
+      expect(provenAcceptedInputWithin(s, 70_000)).toBe(150_000);
+      expect(provenAcceptedInputWithin(s, 9_999)).toBeUndefined();
+      expect(provenAcceptedInput(s)).toBe(150_000);
+    });
+
+    it('counts an input the provider did not count at our estimate, as before', () => {
+      noteContextAccepted(s, 90_000);
+      expect(provenAcceptedInputWithin(s, 1)).toBe(90_000);
+      noteContextAccepted(s, 120_000, 50_000);
+      expect(provenAcceptedInputWithin(s, 55_712)).toBe(120_000);
+      expect(provenAcceptedInputWithin(s, 49_999)).toBe(90_000);
+    });
+
+    it('an input another beats adds nothing: a larger one the provider counted no higher', () => {
+      noteContextAccepted(s, 120_000, 50_000);
+      noteContextAccepted(s, 100_000, 52_000);
+      expect(provenAcceptedInputWithin(s, 52_000)).toBe(120_000);
+      expect(provenAcceptedInputWithin(s, 51_999)).toBe(120_000);
+      expect(provenAcceptedInputWithin(s, 49_999)).toBeUndefined();
+    });
+
+    it('⛔ a long session whose largest packets overfilled the room keeps its fitted floor', () => {
+      // At a steady ratio no input beats another, so every call stays until the cap; keeping only the largest would
+      // drop every packet that fit. Estimates 40,000 … 159,400, counted at half: the truth in 55,712 is 111,400.
+      for (let i = 0; i < 200; i += 1) noteContextAccepted(s, 40_000 + i * 600, (40_000 + i * 600) / 2);
+      const fitted = provenAcceptedInputWithin(s, 55_712);
+      expect(fitted).toBeDefined();
+      expect(fitted!).toBeLessThanOrEqual(111_400);
+      // A dropped step leaves the room the step before it: about 1,900 apart once 200 inputs share 64 places.
+      expect(fitted!).toBeGreaterThanOrEqual(111_400 - 3_800);
+    });
+
+    it('records the provider\'s count from a success', async () => {
+      const msgs: LLMMessage[] = [{ role: 'user', content: 'x'.repeat(30_000) }];
+      const estimated = estimateConservativeMessagesTokens(msgs);
+      const { adapter } = adapterThat(() => ({ ...OK, usage: { ...OK.usage, input_tokens: 9_000 } }));
+      await completeWithFallbacks(adapter, s, msgs, OPTIONS);
+      expect(provenAcceptedInputWithin(s, 9_000)).toBe(estimated);
+      expect(provenAcceptedInputWithin(s, 8_999)).toBeUndefined();
+    });
+  });
+
+  // 2026-12-21 (the owner: "Ratio fix, then A/B") — a main call may fill the room a counted input left. With the floor
+  //   alone, the fold calls' lower ratio held browser task P's main calls at 64,000 to the largest packet sent so far:
+  //   a median 7,776 of the room's provider tokens unused, and the page just read cut to a preview.
+  describe('the room a counted input left', () => {
+    const s = slot({ base_url: 'https://room.test' });
+
+    it('⛔ is the largest input counted within the room plus what it left, one estimated token a provider token', () => {
+      noteContextAccepted(s, 100_000, 47_000);
+      noteContextAccepted(s, 150_000, 70_000);   // taken, but past a 55,712-token room
+      noteContextAccepted(s, 16_000, 10_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(108_712);
+      expect(provenAcceptedInputWithin(s, 55_712)).toBe(100_000);   // the floor itself is unchanged
+      expect(provenRoomWithin(s, 70_000)).toBe(150_000);
+      expect(provenRoomWithin(s, 9_999)).toBeUndefined();
+    });
+
+    it('credits nothing past an input the provider did not count, as before', () => {
+      noteContextAccepted(s, 90_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(90_000);
+      noteContextAccepted(s, 100_000, 50_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(105_712);
+      noteContextAccepted(s, 120_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(120_000);
+    });
+
+    it('⛔ a refusal at or under the credited room withdraws it to the input counted; one above it keeps it', () => {
+      noteContextAccepted(s, 100_000, 47_000);
+      noteContextRefused(s, 130_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(108_712);
+      noteContextRefused(s, 108_712);
+      expect(provenRoomWithin(s, 55_712)).toBe(100_000);
+      // Never under the input the provider counted, whatever was refused.
+      noteContextRefused(s, 50_000);
+      expect(provenRoomWithin(s, 55_712)).toBe(100_000);
+    });
+
+    it('⛔ through completeWithFallbacks: a window stated in the provider\'s tokens under the floor is discarded, and the room is still withdrawn', async () => {
+      const a: LLMMessage[] = [{ role: 'user', content: 'x'.repeat(200_000) }];
+      const anchor = estimateConservativeMessagesTokens(a);
+      const accepted = adapterThat(() => ({ ...OK, usage: { ...OK.usage, input_tokens: 47_000 } }));
+      await completeWithFallbacks(accepted.adapter, s, a, OPTIONS);
+      expect(provenRoomWithin(s, 55_712)).toBe(anchor + 8_712);
+      // A strict 64,000 window (vLLM's message, as the bench's enforced cell sends it) refuses a packet inside that room.
+      const b: LLMMessage[] = [{ role: 'user', content: 'x'.repeat(210_000) }];
+      expect(estimateConservativeMessagesTokens(b)).toBeLessThanOrEqual(anchor + 8_712);
+      const refused = adapterThat(() => { throw rejection(JSON.stringify({ error: {
+        message: "This model's maximum context length is 64000 tokens. However, you requested 66000 tokens (62000 in the "
+          + 'messages, 4000 in the completion). Please reduce the length of the messages or completion.',
+        type: 'invalid_request_error', param: 'messages', code: 'context_length_exceeded' } })); });
+      await expect(completeWithFallbacks(refused.adapter, s, b, OPTIONS)).rejects.toThrow();
+      expect(learnedContextWindow(s)).toBeUndefined();   // 64,000 sits under a floor of about 100,000 estimated tokens
+      expect(provenRoomWithin(s, 55_712)).toBe(anchor);
+    });
+
+    it('over a candidate set, the MAXIMUM', () => {
+      const a = slot({ base_url: 'https://room-a.test' });
+      const b = slot({ base_url: 'https://room-b.test' });
+      const c = slot({ base_url: 'https://room-c.test' });
+      noteContextAccepted(a, 100_000, 47_000);
+      noteContextAccepted(b, 150_000, 70_000);
+      expect(maxProvenRoomWithin([a, b, c], 55_712)).toBe(108_712);
+      expect(maxProvenRoomWithin([a, b, c], 70_000)).toBe(150_000);
+      expect(maxProvenRoomWithin([c], 70_000)).toBeUndefined();
     });
   });
 });

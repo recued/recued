@@ -6,8 +6,8 @@ import { receptionCustomerJobAddress,receptionSignoffAddress,receptionInboxTarge
 import { mountCustomerReceivablesAging,type CustomerReceivablesAgingConn } from './customer-receivables-aging.js';
 import { mountCustomerJobTimeline,type CustomerJobTimelineConn } from './customer-job-timeline.js';
 import { mountCustomerJobCloseout,type CustomerJobCloseoutConn } from './customer-job-closeout.js';
-import { customerRefundBalanceLines } from '@recued/contracts';
-import { stampZone } from '@recued/ui-shared';
+import { customerDayText, customerRefundBalanceLines, exactAmountText } from '@recued/contracts';
+import { renderActionIcon, stampZone } from '@recued/ui-shared';
 import { CUSTOMER_JOB_FILTERS, QUOTE_SIGNOFF_SEARCH_MAX, type Conn, type ServerRpcRegistry,
   type CustomerJob, type CustomerJobArchiveFilter, type CustomerJobFilter, type CustomerJobsListResult, type PurchaseRequest } from '@recued/contracts';
 import type { QuoteSignoffConn } from './quote-signoff-panel.js';
@@ -31,6 +31,11 @@ export type CustomerJobsConn = CustomerJobBalanceConn & CustomerReceivablesAging
 const filters: Record<CustomerJobFilter,string> = { all: 'All jobs',waiting_customer: 'Waiting on the customer',
   owner_review: 'Needs owner review',in_progress: 'Work in progress',corrections: 'Corrections requested',
   complete: 'Work complete',unpaid: 'Unpaid balance',overdue: 'Overdue payment',needs_attention: 'Needs attention' };
+const archiveLabels: Record<CustomerJobArchiveFilter, string> = {
+  active: 'Active jobs',
+  archived: 'Archived jobs',
+  all: 'Active and archived jobs',
+};
 const workLabels: Record<CustomerJob['work'],string> = { not_released: 'Work not released',in_progress: 'Work in progress',complete: 'Work complete',unavailable: 'Work status unavailable' };
 
 export interface CustomerJobsBoardState { search: string;filter: CustomerJobFilter;archive: CustomerJobArchiveFilter;cursor?: string;previous: Array<string | undefined> }
@@ -43,6 +48,7 @@ export interface CustomerJobsPanelOptions { host: HTMLElement;document: Document
 export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   const { document: doc,conn } = opts;
   const root = doc.createElement('section');root.setAttribute('data-customer-jobs','');if(opts.jobId)root.setAttribute('data-job-detail','');opts.host.appendChild(root);
+  if (!opts.jobId && !opts.workspace) root.setAttribute('data-customer-jobs-board', '');
   const add = (tag: string,text: string,host: HTMLElement = root) => { const node = doc.createElement(tag);node.textContent = text;host.appendChild(node);return node; };
   const button = (text: string,host: HTMLElement = root) => { const node = doc.createElement('button');node.type = 'button';node.textContent = text;host.appendChild(node);return node; };
   const link = (text: string,href: string,host: HTMLElement) => { const node = add('a',text,host);node.setAttribute('href',href);return node; };
@@ -67,53 +73,107 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
     [data-customer-jobs] pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
     [data-customer-jobs] :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     [data-jobs-board]{display:grid;gap:16px;min-width:0}
-    [data-customer-jobs] form[aria-label="Find customer jobs"]{grid-template-columns:minmax(180px,1fr) auto auto;align-items:end}
-    [data-job-more-filters]>summary{cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:8px;min-height:42px}
-    [data-job-more-filters][open]{display:flex;gap:10px;align-items:end}
-    [data-job-more-filters][open]>summary{align-self:end}
-    [data-customer-jobs] .job-summary{grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1.3fr) auto;align-items:center;padding:16px}
-    [data-customer-jobs] .job-summary h3{font-size:16px}
-    [data-customer-jobs] .job-summary p{font-size:13px;color:var(--fg-muted)}
-    [data-customer-jobs] .job-summary .job-flags{color:var(--accent);font-weight:650}
     [data-customer-jobs] a{color:var(--accent);text-underline-offset:3px}
-    [data-customer-jobs] .job-primary-action{display:inline-flex;padding:9px 12px;background:var(--accent);color:var(--on-accent,#fff);border-radius:8px;text-decoration:none}
-    [aria-label="Job quick views"]{flex-wrap:nowrap!important;overflow-x:auto;max-width:100%;padding-bottom:4px}
-    [aria-label="Job quick views"] button{flex-shrink:0}
     [data-customer-jobs] .job-billing-list{display:grid}
     [data-customer-jobs] .job-invoice{display:grid;gap:10px;padding:14px;border:1px solid var(--border);border-radius:8px}
-    @media(max-width:900px){[data-customer-jobs] .job-summary{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}[data-customer-jobs] form[aria-label="Find customer jobs"]{grid-template-columns:minmax(0,1fr) auto}[data-job-more-filters]{grid-column:1/-1;grid-row:2}}
-    @media(max-width:640px){[data-customer-jobs] .job-summary{grid-template-columns:1fr}[data-customer-jobs] form[aria-label="Find customer jobs"]{grid-template-columns:minmax(0,1fr) auto}.job-search-field{grid-column:1/-1}[data-job-more-filters]{grid-column:2;grid-row:2}[data-job-more-filters][open]{grid-column:1/-1;display:grid}[data-customer-jobs] form[aria-label="Find customer jobs"]>.job-actions{grid-column:1;grid-row:2;flex-wrap:nowrap}}
     @media(max-width:640px){[data-customer-jobs] .job-statuses{grid-template-columns:1fr}}
     ${CUSTOMER_JOB_WORKSPACE_STYLES}
   `);
-  const board = add('div','');board.setAttribute('data-jobs-board','');
-  const heading = add('h2',opts.jobId ? 'Customer job' : 'Customer jobs',board);
-  if (!opts.jobId) add('p','Track work, customer replies and payment.',board);
+  const board = add('div', '');
+  board.setAttribute('data-jobs-board', '');
   board.hidden = !!opts.workspace;
+  const toolbar = opts.jobId ? board : add('header', '', board);
+  if (!opts.jobId) toolbar.className = 'job-board-toolbar';
+  const heading = add('h2', opts.jobId ? 'Customer job' : 'Customer jobs', toolbar);
 
-  const form = doc.createElement('form');form.setAttribute('aria-label','Find customer jobs');board.appendChild(form);form.hidden = !!opts.jobId;
-  const searchLabel = add('label','Search customer, quote or invoice',form);const search = doc.createElement('input');search.type = 'search';search.maxLength = QUOTE_SIGNOFF_SEARCH_MAX;searchLabel.appendChild(search);
-  const filterField=add('div','',form);filterField.className = 'job-filter-field';const filterLabel = add('label','Show jobs',filterField);const filter = doc.createElement('select');filter.id = 'recued-customer-jobs-filter';
-  filterLabel.setAttribute('for',filter.id);filterField.appendChild(filter);
-  for (const value of CUSTOMER_JOB_FILTERS) { const option = doc.createElement('option');option.value = value;option.textContent = filters[value];filter.appendChild(option); }
-  const archiveField=add('div','',form);archiveField.className = 'job-filter-field';const archiveLabel = add('label','Job history',archiveField);const archiveFilter = doc.createElement('select');archiveFilter.id = 'recued-customer-jobs-history';archiveLabel.setAttribute('for',archiveFilter.id);archiveField.appendChild(archiveFilter);
-  for (const [value,text] of [['active','Active jobs'],['archived','Archived jobs'],['all','Active and archived jobs']]) { const option = doc.createElement('option');option.value = value!;option.textContent = text!;archiveFilter.appendChild(option); }
-  const formActions = add('div','',form);formActions.className = 'job-actions';
-  const submit = button('Search jobs',formActions);submit.type = 'submit';const refresh = button('Refresh jobs',formActions);
-  const quick = add('nav','',board);quick.setAttribute('aria-label','Job quick views');quick.className = 'job-actions';quick.hidden = !!opts.jobId;
-  const quickButtons = new Map<CustomerJobFilter,HTMLButtonElement>();
-  for (const value of ['all','owner_review','overdue','waiting_customer','needs_attention'] as const) {
-    const node = button(value === 'owner_review' ? 'Needs review' : value === 'waiting_customer' ? 'Waiting' : filters[value],quick);
-    quickButtons.set(value,node);node.addEventListener('click',() => { filter.value = value;form.requestSubmit(); });
+  const form = doc.createElement('form');
+  form.setAttribute('aria-label', 'Find customer jobs');
+  form.hidden = !!opts.jobId;
+  toolbar.appendChild(form);
+  const searchField = add('div', '', form);
+  searchField.className = 'job-search-field';
+  const search = doc.createElement('input');
+  search.type = 'search';
+  search.maxLength = QUOTE_SIGNOFF_SEARCH_MAX;
+  search.placeholder = 'Customer or ref.';
+  search.setAttribute('aria-label', 'Search customer, quote or invoice');
+  searchField.appendChild(search);
+  const submit = button('Search', searchField);
+  submit.type = 'submit';
+  submit.setAttribute('aria-label', 'Search jobs');
+  const refresh = button('', form);
+  refresh.className = 'job-board-refresh';
+  refresh.setAttribute('aria-label', 'Refresh jobs');
+  refresh.title = 'Refresh jobs';
+  refresh.innerHTML = renderActionIcon('refresh');
+  const filterToggle = button('Filters', form);
+  filterToggle.setAttribute('aria-expanded', 'false');
+  filterToggle.setAttribute('aria-controls', 'customer-jobs-filters');
+  const filterFields = add('div', '', form);
+  filterFields.id = 'customer-jobs-filters';
+  filterFields.className = 'job-filter-fields';
+  filterFields.hidden = true;
+  const setFiltersOpen = (open: boolean) => {
+    filterFields.hidden = !open;
+    filterToggle.setAttribute('aria-expanded', String(open));
+  };
+  filterToggle.addEventListener('click', () => setFiltersOpen(filterFields.hidden));
+  filterFields.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    event.preventDefault();
+    setFiltersOpen(false);
+    filterToggle.focus();
+  });
+  const filter = doc.createElement('select');
+  filter.id = 'customer-jobs-status';
+  const statusField = add('div', '', filterFields);
+  add('label', 'Show jobs', statusField).setAttribute('for', filter.id);
+  statusField.appendChild(filter);
+  for (const value of CUSTOMER_JOB_FILTERS) {
+    const option = doc.createElement('option');
+    option.value = value;
+    option.textContent = filters[value];
+    filter.appendChild(option);
   }
+  const archiveFilter = doc.createElement('select');
+  archiveFilter.id = 'customer-jobs-history';
+  const historyField = add('div', '', filterFields);
+  add('label', 'Job history', historyField).setAttribute('for', archiveFilter.id);
+  historyField.appendChild(archiveFilter);
+  for (const [value, text] of Object.entries(archiveLabels)) {
+    const option = doc.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    archiveFilter.appendChild(option);
+  }
+  const applyFilters = button('Apply filters', filterFields);
+  applyFilters.type = 'submit';
 
   const accountsOpen = button('Customer accounts');accountsOpen.hidden = true;
   const agingOpen = button('Receivables aging');agingOpen.hidden = true;
   const retryJob=button('Retry job view',board);retryJob.hidden=true;retryJob.addEventListener('click',()=>{if(!loading)void load();});
-  const message = add('p',opts.jobId ? 'Loading this job…' : 'Loading customer jobs…',board);message.setAttribute('role','status');message.setAttribute('aria-live','polite');
-  const list = add('div','',board);list.setAttribute('data-job-list','');
-  const historyInteraction = guardCustomerHistoryInteraction(doc,list);
-  const paging = add('div','',board);paging.hidden = !!opts.jobId;paging.className = 'job-actions';const newer = button('Newer jobs',paging);const older = button('Older jobs',paging);
+  const resultsBar = opts.jobId ? board : add('div', '', board);
+  if (!opts.jobId) resultsBar.className = 'job-board-results';
+  const resultsStatus = opts.jobId ? board : add('div', '', resultsBar);
+  if (!opts.jobId) resultsStatus.className = 'job-board-result-status';
+  const message = add('p', opts.jobId ? 'Loading this job…' : 'Loading customer jobs…', resultsStatus);
+  const announcement = opts.jobId ? message : resultsStatus;
+  announcement.setAttribute('role', 'status');
+  announcement.setAttribute('aria-live', 'polite');
+  announcement.tabIndex = -1;
+  const appliedFilters = add('p', '', resultsStatus);
+  appliedFilters.className = 'job-board-applied-filters';
+  appliedFilters.hidden = true;
+  const paging = add('nav', '', resultsBar);
+  paging.setAttribute('aria-label', 'Customer jobs pages');
+  paging.className = 'job-board-paging';
+  const newer = button('Newer', paging);
+  newer.setAttribute('aria-label', 'Newer jobs');
+  const older = button('Older', paging);
+  older.setAttribute('aria-label', 'Older jobs');
+  const list = add('div', '', board);
+  list.setAttribute('data-job-list', '');
+  const historyInteraction = guardCustomerHistoryInteraction(doc, list);
   let disposed = false;let loading = false;let generation = 0;let nextCursor: string | undefined;
   type Page = { cursor?: string;previous: Array<string | undefined> };
   let page: Page = { cursor: opts.initialState?.cursor,previous: opts.initialState?.previous ?? [] };let pending: Page | undefined;
@@ -147,7 +207,7 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
       && !paymentStatement.hasOpenEmail() && !paymentStatement.hasInFlightWork() });
   accountsOpen.addEventListener('click',() => { if (!boardBusy() && !closeout?.isOpen() && !aging?.isOpen() && !timeline?.isOpen()) void accounts.open(() => accountsOpen.focus()); });
   let receiptReturnJob: string | null = null;
-  const receipts = mountQuoteSignoffReceipt({ document: doc,host: root,
+  const receipts = mountQuoteSignoffReceipt({ document: doc,host: root,timeZone: opts.payment?.serverTimeZone,
     read: id => conn('reception.signoff.receipt',{ signoff_id: id }),returnFocus: () => {
       if (disposed) return;
       if (timelineReceiptReturn) { const back = timelineReceiptReturn;timelineReceiptReturn = undefined;back();return; }
@@ -169,11 +229,16 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   // Keep board actions from replacing a source and its return to the captured report.
   const boardBusy = (): boolean => inFlight() || aging?.hasOpenSource() === true;
   const controls = () => {
-    const busy = boardBusy();accountsOpen.disabled = busy;agingOpen.disabled = busy;submit.disabled = busy;refresh.disabled = busy;
+    const busy = boardBusy();accountsOpen.disabled = busy;agingOpen.disabled = busy;submit.disabled = busy;refresh.disabled = busy;applyFilters.disabled = busy;
     const sameQuery = query.search === displayedQuery.search && query.filter === displayedQuery.filter && query.archive === displayedQuery.archive;
-    newer.disabled = loading || busy || !sameQuery || page.previous.length === 0;older.disabled = loading || busy || !sameQuery || !nextCursor;
+    newer.disabled = busy || !sameQuery || page.previous.length === 0;
+    older.disabled = busy || !sameQuery || !nextCursor;
+    // Keep focus on the activating control until a page is ready.
+    for (const button of [newer, older]) {
+      if (loading && !button.disabled) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
+    }
     paging.hidden = !!opts.jobId || (!page.previous.length && !nextCursor);
-    for (const [value,node] of quickButtons) { node.setAttribute('aria-pressed',String(value === query.filter));node.disabled = busy; }
   };
   const canReviewJob = () => !accounts.hasUnsavedChanges() && !accounts.hasOpenEmail() && !paymentStatement.hasUnsavedChanges() && !paymentStatement.hasOpenEmail()
     && !paymentHistory.hasUnsavedChanges() && !paymentHistory.hasOpenEmail() && !completions.hasUnsavedChanges()
@@ -208,28 +273,65 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   const dueLabel = (invoice: CustomerJob['invoices'][number]) => {
     const value = invoice.follow_up?.invoice;if (value?.availability !== 'current') return '';
     let age = 0;try { const timeZone=opts.payment?.serverTimeZone?.();if(timeZone){const day = new Intl.DateTimeFormat('sv-SE',{timeZone}).format(new Date(capturedAt));age = Math.floor((Date.parse(day+'T00:00:00Z')-Date.parse(value.due_on+'T00:00:00Z'))/86400000);} } catch { /* Keep the server-supplied overdue state when a zone is unavailable. */ }
-    return `Due ${value.due_on}${value.overdue ? age > 0 ? ` · ${age} days overdue` : ' · overdue' : ''}`;
+    return `Due ${customerDayText(value.due_on)}${value.overdue ? age > 0 ? ` · ${age} ${age === 1 ? 'day' : 'days'} overdue` : ' · overdue' : ''}`;
   };
   const reviewTarget = (job: CustomerJob) => job.completion_matches_agreement && job.completion?.review === 'waiting' ? job.completion.completion_id : job.offer.signoff_id;
   const renderSummary = (job: CustomerJob) => {
-    const card = add('article','',list);card.setAttribute('data-job-id',job.job_id);card.className = 'job-summary';
-    const identity = add('div','',card);add('h3',`${job.quote_label} — ${job.customer}`,identity);
-    if (job.quote_reference) add('p',job.quote_reference,identity);
-    const flags = add('p','',identity);flags.className = 'job-flags';flags.textContent = [job.archive?.archived_at ? 'Archived' : '',job.needs_owner_review ? 'Needs review' : '',job.corrections ? 'Corrections requested' : '',job.payment.overdue ? 'Overdue' : '',job.waiting_customer ? 'Waiting on customer' : '',job.needs_attention ? 'Needs attention' : '',job.offer.availability!=='current' ? 'Offer '+job.offer.availability : ''].filter(Boolean).join(' · ');
-    add('p',workLabels[job.work],card);
-    const money = add('div','',card);add('p',job.payment.status === 'not_invoiced' ? 'No invoice released' : job.payment.outstanding === null ? 'Balance needs review' : `${job.payment.outstanding} ${job.currency} outstanding`,money);
-    const overdue = job.invoices.filter(i=>i.follow_up?.invoice.availability === 'current' && i.follow_up.invoice.overdue);
-    const dueInvoice=overdue[0] ?? [...job.invoices].filter(i=>i.follow_up?.invoice.availability==='current' && i.follow_up.invoice.status==='open').sort((a,b)=>a.due_on.localeCompare(b.due_on))[0];
-    if(dueInvoice)add('p',dueLabel(dueInvoice),money);
-    if (job.payment.refund_due && job.payment.refund_due !== '0.0000') add('p',`Refund owed: ${job.payment.refund_due} ${job.currency}`,money);
-    const actions = add('div','',card);actions.className = 'job-actions';
-    const jobLink=(text:string,tab:CustomerJobTab)=>{const a=link(text,receptionCustomerJobAddress(job.job_id,tab).hash,actions);a.addEventListener('click',event=>{const click=event as MouseEvent;if(opts.onOpenJob && !click.ctrlKey && !click.metaKey && !click.shiftKey && !click.altKey && !click.button){event.preventDefault();opts.onOpenJob(job.job_id,tab);}});return a;};
-    jobLink('Open job','overview').setAttribute('data-job-open',job.job_id);
-    const next=job.needs_owner_review ? link('Review reply',receptionInboxTargetAddress(reviewTarget(job)),actions)
-      : job.waiting_customer ? link('View request',receptionSignoffAddress(job.offer.signoff_id),actions)
-      : job.billing?.can_issue_balance && !job.archive?.archived_at ? jobLink('Review balance invoice', 'billing')
-      : jobLink(job.payment.overdue ? 'Review payment' : job.corrections ? 'Review corrections' : 'View activity',job.payment.overdue ? 'billing' : 'activity');
+    const card = add('article', '', list);
+    card.setAttribute('data-job-id', job.job_id);
+    card.className = 'job-summary';
+    const jobLink = (text: string, tab: CustomerJobTab, host: HTMLElement) => {
+      const a = link(text, receptionCustomerJobAddress(job.job_id, tab).hash, host);
+      a.addEventListener('click', event => {
+        const click = event as MouseEvent;
+        if (opts.onOpenJob && !click.ctrlKey && !click.metaKey && !click.shiftKey && !click.altKey && !click.button) {
+          event.preventDefault();
+          opts.onOpenJob(job.job_id, tab);
+        }
+      });
+      return a;
+    };
+    const archived = job.archive?.archived_at != null;
+    const title = add('h3', '', card);
+    const overview = jobLink('', 'overview', title);
+    overview.setAttribute('data-job-open', job.job_id);
+    add('span', `${job.quote_label} — ${job.customer}`, overview).className = 'job-summary-title';
+    const metadata = [job.quote_reference, archived ? 'Archived' : '', job.needs_attention ? 'Needs attention' : ''].filter(Boolean);
+    if (metadata.length) add('span', ' ' + metadata.join(' · '), overview).className = 'job-summary-meta';
+
+    const facts = add('div', '', card);
+    facts.className = 'job-summary-facts';
+    const fact = (label: string, value: string) => {
+      const group = add('div', '', facts);
+      add('span', label, group).className = 'job-summary-label';
+      add('p', value, group);
+      return group;
+    };
+    fact('Work', workLabels[job.work]);
+    const reply = [
+      job.needs_owner_review ? 'Needs review' : '',
+      job.corrections ? 'Corrections requested' : '',
+      job.waiting_customer ? 'Waiting on customer' : '',
+      job.offer.availability !== 'current' ? `Offer ${job.offer.availability}` : '',
+    ].filter(Boolean).join(' · ');
+    fact('Customer reply', reply || (job.offer_reply === 'received' ? 'Offer reply received'
+      : job.offer_reply === 'unavailable' ? 'Offer reply unavailable' : 'No offer reply recorded'));
+    const money = fact('Payment', job.payment.status === 'not_invoiced' ? 'No invoice released'
+      : job.payment.outstanding === null ? 'Balance needs review' : `${exactAmountText(job.payment.outstanding, job.currency)} outstanding`);
+    const overdue = job.invoices.find(invoice => invoice.follow_up?.invoice.availability === 'current' && invoice.follow_up.invoice.overdue);
+    const dueInvoice = overdue ?? job.invoices.filter(invoice => invoice.follow_up?.invoice.availability === 'current'
+      && invoice.follow_up.invoice.status === 'open').sort((a, b) => a.due_on.localeCompare(b.due_on))[0];
+    if (dueInvoice) add('p', dueLabel(dueInvoice), money).className = 'job-summary-meta';
+    if (job.payment.overdue && !overdue) add('p', 'Overdue', money).className = 'job-summary-meta';
+    if (job.payment.refund_due && job.payment.refund_due !== '0.0000') add('p', `Refund owed: ${exactAmountText(job.payment.refund_due, job.currency)}`, money);
+
+    const next = job.needs_owner_review ? link('Review reply', receptionInboxTargetAddress(reviewTarget(job)), card)
+      : job.waiting_customer ? link('View request', receptionSignoffAddress(job.offer.signoff_id), card)
+      : job.billing?.can_issue_balance && !archived ? jobLink('Review balance invoice', 'billing', card)
+      : jobLink(job.payment.overdue ? 'Review payment' : job.corrections ? 'Review corrections' : 'View activity',
+        job.payment.overdue ? 'billing' : 'activity', card);
     next.className = 'job-primary-action';
+    if (job.needs_owner_review) next.classList.add('job-review-action');
   };
   const createPurchaseOverview = (callers: PurchaseRequestCallers, dialog: ReturnType<typeof createPurchaseRequestDialog>, job: CustomerJob) => {
     const section = doc.createElement('section');
@@ -266,7 +368,7 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
     const appendRow = (row: PurchaseRequest, host: HTMLElement) => {
       const item = add('li', '', host);
       add('strong', row.supplier, item);
-      add('span', row.amount + ' ' + row.currency, item).className = 'job-purchase-amount';
+      add('span', exactAmountText(row.amount, row.currency), item).className = 'job-purchase-amount';
       add('span', purchaseState[row.state], item).className = 'job-purchase-state';
     };
     const setMoreVisible = (visible: boolean) => {
@@ -361,10 +463,11 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         : job.payment.amount_refunded && job.payment.amount_refunded !== '0.0000' && job.payment.outstanding === '0.0000' ? 'Balance settled after recorded refund'
         : job.payment.status === 'credited' ? 'Balance cleared with invoice credits'
         : job.payment.status === 'paid' ? (job.billing && job.billing.unbilled_total !== '0.0000' ? 'Issued invoices paid' : 'Recorded paid in full')
-          : `${job.payment.outstanding} ${job.currency} outstanding${job.payment.overdue ? ' · overdue' : ''}`,balance);
-    if (job.payment.amount_paid !== null) add('p',`Recorded paid: ${job.payment.amount_paid} ${job.currency}`,balance);
-    if (job.payment.amount_credited) add('p',`Recorded credits: ${job.payment.amount_credited} ${job.currency}`,balance);
-    if (job.payment.amount_refund_credited!==undefined && job.payment.outstanding!==null) add('p',`Customer still owes: ${job.payment.outstanding} ${job.currency}`,balance);
+        : job.payment.outstanding === null ? 'Balance needs review'
+          : `${exactAmountText(job.payment.outstanding,job.currency)} outstanding${job.payment.overdue ? ' · overdue' : ''}`,balance);
+    if (job.payment.amount_paid !== null) add('p',`Recorded paid: ${exactAmountText(job.payment.amount_paid,job.currency)}`,balance);
+    if (job.payment.amount_credited) add('p',`Recorded credits: ${exactAmountText(job.payment.amount_credited,job.currency)}`,balance);
+    if (job.payment.amount_refund_credited!==undefined && job.payment.outstanding!==null) add('p',`Customer still owes: ${exactAmountText(job.payment.outstanding,job.currency)}`,balance);
     customerRefundBalanceLines(job.payment,job.currency).forEach(line=>add('p',line,balance));
     if (job.needs_attention) add('p',job.payment.refund_due && job.payment.refund_due !== '0.0000' ? 'A refund is owed. Record it after returning the money to the customer.' : 'This job needs attention. Review unavailable records or ended reviews before continuing.',status).className = 'job-overview-warning';
     const actions = add('div', '', status);
@@ -445,7 +548,7 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
     add('summary', 'Agreement details', agreement);
     const agreementBody = add('div', '', agreement);
     agreementBody.className = 'job-agreement-details';
-    const facts = [job.quote_reference ? `Quote ${job.quote_reference}` : '', job.agreed_total === null ? '' : `Agreed total: ${job.agreed_total} ${job.currency}`].filter(Boolean);
+    const facts = [job.quote_reference ? `Quote ${job.quote_reference}` : '', job.agreed_total === null ? '' : `Agreed total: ${exactAmountText(job.agreed_total, job.currency)}`].filter(Boolean);
     if (facts.length) add('p', facts.join(' · '), agreementBody).className = 'job-agreement-facts';
     const scope = add('div', '', agreementBody);
     add('h4', job.agreed_scope === null ? 'Offered scope' : 'Agreed scope', scope);
@@ -519,7 +622,7 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
       const progress = add('section', '', actions);
       progress.className = 'job-invoice';
       add('h3', 'Billing schedule', progress);
-      add('p', `Agreed ${job.agreed_total} ${job.currency} · Invoiced ${job.billing.invoiced_total} ${job.currency} · Still to invoice ${job.billing.unbilled_total} ${job.currency}`, progress);
+      add('p', `Agreed ${exactAmountText(job.agreed_total!, job.currency)} · Invoiced ${exactAmountText(job.billing.invoiced_total, job.currency)} · Still to invoice ${exactAmountText(job.billing.unbilled_total, job.currency)}`, progress);
       if (job.billing.unbilled_total !== '0.0000' && !job.billing.can_issue_balance) {
         add('p', 'The balance can be issued after you review the customer’s completion acceptance.', progress);
       }
@@ -544,7 +647,7 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
       add('h3', invoice.billing_stage === 'deposit' ? `Deposit invoice · ${invoice.invoice_ref}`
         : invoice.billing_stage === 'balance' ? `Balance invoice · ${invoice.invoice_ref}` : invoice.invoice_ref, group);
       const balance = invoice.follow_up?.invoice;
-      add('p',balance?.availability === 'current' ? `${balance.outstanding} ${invoice.currency} outstanding · ${dueLabel(invoice)}` : 'Balance needs review',group);
+      add('p',balance?.availability === 'current' ? `${exactAmountText(balance.outstanding,invoice.currency)} outstanding · ${dueLabel(invoice)}` : 'Balance needs review',group);
       const tools = add('div','',group);tools.className = 'job-actions';
       if(invoice.invoice_id)link('Open invoice record',customerInvoiceRecordAddress(invoice.invoice_id),tools);
       for (const node of [...actions.children]) if (node.getAttribute('data-job-action')?.endsWith(':'+invoice.signoff_id)) tools.appendChild(node);
@@ -579,8 +682,14 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
     if(report.job_id!==opts.jobId || report.job && report.job.job_id!==opts.jobId)throw new Error('This response belongs to another job. Retry this job view.');
     return {captured_at:report.captured_at,jobs:report.job ? [report.job] : []};
   };
-  const load = async (desired = pending ?? page) => {
-    if (disposed) return;const current = ++generation;const savedQuery = { ...query };pending = desired;loading = true;controls();
+  const load = async (desired = pending ?? page, origin?: HTMLButtonElement) => {
+    if (disposed) return;
+    const current = ++generation;
+    const savedQuery = { ...query };
+    const pagingFromControl = !!origin && origin !== applyFilters && desired.cursor !== page.cursor;
+    pending = desired;
+    loading = true;
+    controls();
     try {
       const result: CustomerJobsListResult = opts.jobId ? await readSelectedJob() : await conn('reception.jobs.list',{ limit: 50,...(savedQuery.search ? { search: savedQuery.search } : {}),
         ...(savedQuery.filter !== 'all' ? { filter: savedQuery.filter } : {}),...(savedQuery.archive !== 'active' ? { archive: savedQuery.archive } : {}),...(desired.cursor ? { cursor: desired.cursor } : {}) });
@@ -607,24 +716,57 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         ? 'More saved jobs remain to check. Choose Older jobs to keep looking.'
         : savedQuery.search || savedQuery.filter !== 'all' || savedQuery.archive !== 'active' || desired.cursor || (result.scanned_jobs ?? 0)>0
           ? 'No customer jobs match this view.' : 'No customer jobs yet. Start with a customer quote.',list);
-        if (!opts.jobId && !savedQuery.search && savedQuery.filter === 'all' && savedQuery.archive === 'active') link('Start a customer quote','#reception/signoffs/new',list);
+        if (!opts.jobId && !result.scan_limited && !desired.cursor && !savedQuery.search && savedQuery.filter === 'all'
+          && savedQuery.archive === 'active' && !(result.scanned_jobs ?? 0)) link('Start a customer quote','#reception/signoffs/new',list);
+      }
+      message.hidden=!!opts.jobId && result.jobs.length>0;
+      message.textContent = opts.jobId ? result.jobs[0] ? `${workLabels[result.jobs[0].work]} · ${exactAmountText(result.jobs[0].payment.outstanding ?? 'Unavailable', result.jobs[0].currency)} outstanding` : 'This job is unavailable.' : `${result.jobs.length} ${result.jobs.length === 1 ? 'job' : 'jobs'} on this page.`
+        +(result.scan_limited && result.next_cursor ? ' More jobs remain to check for this view. Choose Older jobs to continue.' : '');
+      const view = [
+        savedQuery.search ? `“${savedQuery.search}”` : '',
+        savedQuery.filter !== 'all' ? filters[savedQuery.filter] : '',
+        savedQuery.archive !== 'active' ? archiveLabels[savedQuery.archive] : '',
+      ].filter(Boolean);
+      appliedFilters.textContent = view.join(' · ');
+      appliedFilters.hidden = !view.length;
+      if (origin && doc.activeElement === origin) {
+        if (pagingFromControl) {
+          board.scrollIntoView({ block: 'start' });
+          (list.querySelector<HTMLElement>('[data-job-open]') ?? announcement).focus({ preventScroll: true });
+        } else if (origin === applyFilters) {
+          setFiltersOpen(false);
+          filterToggle.focus({ preventScroll: true });
+        }
       }
       opts.onBoardStateChanged?.();
-      message.hidden=!!opts.jobId && result.jobs.length>0;
-      message.textContent = opts.jobId ? result.jobs[0] ? `${workLabels[result.jobs[0].work]} · ${result.jobs[0].payment.outstanding ?? 'Unavailable'} ${result.jobs[0].currency} outstanding` : 'This job is unavailable.' : `${result.jobs.length} ${result.jobs.length === 1 ? 'job' : 'jobs'} on this page.`
-        +(result.scan_limited && result.next_cursor ? ' More jobs remain to check for this view. Choose Older jobs to continue.' : '');
     } catch (error) { if (!disposed && current === generation) {retryJob.hidden=!opts.jobId;message.hidden=false;message.textContent = (error instanceof Error ? error.message : 'Customer jobs could not be loaded. Try again.')
       + (hasLoaded ? ' Previously loaded jobs remain visible. Refresh jobs to retry this view.' : '');} }
     finally { if (!disposed && current === generation) { loading = false;controls(); } }
   };
-  form.addEventListener('submit',event => { event.preventDefault();if (boardBusy()) return;query = { search: search.value.trim(),filter: filter.value as CustomerJobFilter,archive: archiveFilter.value as CustomerJobArchiveFilter };pending = undefined;void load({ previous: [] }); });
-  refresh.addEventListener('click',() => { if (!boardBusy()) void load(); });
-  older.addEventListener('click',() => { if (!loading && !boardBusy() && nextCursor) void load({ cursor: nextCursor,previous: [...page.previous,page.cursor] }); });
-  newer.addEventListener('click',() => { if (!loading && !boardBusy() && page.previous.length) void load({ cursor: page.previous.at(-1),previous: page.previous.slice(0,-1) }); });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (boardBusy()) return;
+    query = { search: search.value.trim(), filter: filter.value as CustomerJobFilter, archive: archiveFilter.value as CustomerJobArchiveFilter };
+    const origin = event.submitter === applyFilters ? applyFilters : undefined;
+    origin?.focus({ preventScroll: true });
+    void load({ previous: [] }, origin);
+  });
+  refresh.addEventListener('click', () => {
+    if (boardBusy()) return;
+    if (pending && pending.cursor !== page.cursor) refresh.focus({ preventScroll: true });
+    void load(pending ?? page, refresh);
+  });
+  older.addEventListener('click', () => {
+    if (loading || older.disabled || boardBusy() || !nextCursor) return;
+    older.focus({ preventScroll: true });
+    void load({ cursor: nextCursor, previous: [...page.previous, page.cursor] }, older);
+  });
+  newer.addEventListener('click', () => {
+    if (loading || newer.disabled || boardBusy() || !page.previous.length) return;
+    newer.focus({ preventScroll: true });
+    void load({ cursor: page.previous.at(-1), previous: page.previous.slice(0, -1) }, newer);
+  });
   const interval = setInterval(() => { if (!disposed && root.isConnected && !opts.workspace && !loading && !inFlight()) void load();reminders?.update();paymentReminders?.update();accounts.update(); },20_000);
-  searchLabel.className = 'job-search-field';
-  const moreFilters = add('details','',form);moreFilters.setAttribute('data-job-more-filters','');add('summary','Filters',moreFilters);const filterFields=add('div','',moreFilters);filterFields.className = 'job-filter-fields';filterFields.append(filterField,archiveField);
-  if (query.filter !== 'all' || query.archive !== 'active') (moreFilters as HTMLDetailsElement).open = true;
   controls();
   if (opts.workspace === 'accounts') void accounts.open(opts.onCloseWorkspace);
   else if (opts.workspace === 'receivables') void aging?.open(opts.onCloseWorkspace ?? (()=>{}));

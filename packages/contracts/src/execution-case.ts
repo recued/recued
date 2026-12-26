@@ -28,6 +28,7 @@
 
 import type { BrowserActSecret } from './browser-act.js';
 import type { BrowserClickModifier, BrowserClickPoint } from './bridge.js';
+import { isPackActionTool } from './chat.js';
 
 // ────────────────────────────────────────────────────────────────
 // §4.1 — Outcome report
@@ -721,8 +722,18 @@ export const nonCoreRoundDepth = (flow: {
   // flows would simply stop producing offers with nothing to show why.
   const viaRecipe = new Set((flow.recipe_steps ?? []).map((step) => step.ordinal));
   const qualifying = new Set<number>();
+  // D-428 §5.3 — a pack's action called again a round later opened one more file or record: more of the same step,
+  // no further one. (Only a read gets here twice: a write done again refuses the flow.)
+  const packActions = new Map<string, number>();
   for (let i = 0; i < n; i += 1) {
-    if (tiers[i] !== 1 || viaRecipe.has(i)) qualifying.add(rounds[i]!);
+    if (tiers[i] === 1 && !viaRecipe.has(i)) continue;
+    const tool = flow.tool_sequence[i]!, round = rounds[i]!;
+    if (isPackActionTool(tool)) {
+      const first = packActions.get(tool);
+      if (first !== undefined && first < round) continue;
+      packActions.set(tool, round);
+    }
+    qualifying.add(round);
   }
   return qualifying.size;
 };
@@ -1130,7 +1141,7 @@ export const PII_ALIAS_NOTICE =
   + 'A trailing fragment (`pii.PersonN.firstname`) is a piece the owner already'
   + ' typed, included so you can tell which entity it is. It is a label, not the'
   + ' value.\n'
-  + '⛔ Never rebuild a real value from those fragments. A reconstructed address'
+  + 'Never rebuild a real value from those fragments. A reconstructed address'
   + ' or name is wrong even when it looks right, and it will not resolve — pass'
   + ' the alias instead.\n'
   + 'A place alias (`pii.AddressN`) hides which place a record names. It may be the'
@@ -1287,6 +1298,9 @@ export interface ExecutionCaseLearnedEntry {
   request: string[];
   /** Empty when nothing about this case currently reaches a model. */
   flows: ExecutionCasePrecedentCard['flows'];
+  /** What a pack's action is called for the owner ("Qdrant: Search points"), by its name in `flows`. The model reads the
+   *  name. None for an action whose pack is gone. */
+  action_titles?: Readonly<Record<string, string>>;
   /** ⛔ Derived from `flows.length`, never from a separate predicate. A second
    *  eligibility test would be a second opinion about the same question, and
    *  the two would disagree the first time either changed. */

@@ -67,7 +67,7 @@ export interface ExecutionCaseProposalCriticDeps {
   anchorStore: ExecutionSpanAnchorStore;
   caseStore: ExecutionCaseStore;
   interventionStore: CaseInterventionStore;
-  registry: InternalToolRegistry;
+  registry: Pick<InternalToolRegistry, 'getByName'>;
   experiment: ExecutionCaseExperimentDefinition;
   ensureCasesCurrent?: () => Promise<void>;
   resolveScope(input: {

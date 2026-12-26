@@ -51,8 +51,9 @@ import {
   type CliToolState,
   type CliToolVersionPolicy,
 } from '@recued/contracts';
-import { createCliBinaryPathResolver } from './cli-binary-reachability.js';
+import { createCliBinaryPathResolver, pathOfEnvironment } from './cli-binary-reachability.js';
 import { withFoldersAfterPath } from './cli-owner-location.js';
+import { programFileStart } from './windows-program-start.js';
 import { envForOthers } from './supervision/env-for-others.js';
 import {
   killProcessGroup,
@@ -206,13 +207,6 @@ const firstLine = (text: string): string | undefined => {
   return line.length > DIAGNOSTIC_LINE_MAX ? `${line.slice(0, DIAGNOSTIC_LINE_MAX)}…` : line;
 };
 
-/** A variable from `env`, whose names are case-insensitive on Windows. */
-const envValue = (env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined => {
-  if (platform !== 'win32') return env[name];
-  const key = Object.keys(env).find((k) => k.toUpperCase() === name);
-  return key === undefined ? undefined : env[key];
-};
-
 const errorCode = (err: unknown): string => {
   const code = (err as NodeJS.ErrnoException | null)?.code;
   if (typeof code === 'string' && code.length > 0) return code;
@@ -274,12 +268,15 @@ export const createCliToolStatus = (options: CliToolStatusOptions = {}): CliTool
         ownCwd = mkdtempSync(join(tmpdir(), 'recued-probe-'));
         cwd = ownCwd;
       }
-      child = spawn(path, [...args], {
+      const start = programFileStart(path, args, pathOfEnvironment(env, platform), { cwd, platform });
+      child = spawn(start.command, [...start.args], {
         shell: false,
         // The probe leads its own process group, so a timeout stops anything
-        // it started too.
-        detached: true,
+        // it started too. Not on Windows, where that opens a window, and the
+        // kill needs none (`runForeground` in the executor).
+        detached: platform !== 'win32',
         windowsHide: true,
+        windowsVerbatimArguments: start.windowsVerbatimArguments,
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd,
         env: { ...env, PWD: cwd },
@@ -365,7 +362,7 @@ export const createCliToolStatus = (options: CliToolStatusOptions = {}): CliTool
         return { state: 'unreadable', binary, probe_result: { kind: 'not_run' } };
       }
       const env = withFoldersAfterPath(envOf(), extraPath ?? [], platform);
-      const PATH = envValue(env, 'PATH', platform) ?? '';
+      const PATH = pathOfEnvironment(env, platform);
       // The file an action would start (the executor launches what this same
       // resolver finds), so the version read is the version an action runs.
       const path = createCliBinaryPathResolver({ path: PATH, platform })(binary);

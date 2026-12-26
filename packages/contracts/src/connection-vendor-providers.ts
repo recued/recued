@@ -885,11 +885,26 @@ export interface VendorOAuthConfig {
    *  When unset (falsy) the flow stays exactly as before (no challenge, no
    *  verifier). */
   supports_pkce?: boolean;
+  /** The provider sends a REAL account's sign-in only to an `https` address
+   *  with a name, and takes `http://localhost` for a test account alone
+   *  (Intuit's pages, read 2026-12-24). At localhost such a sign-in comes back
+   *  through app.recued.com: `vendorOAuthCallbackUrlForPwa`'s `https_only`.
+   *  Unset: the provider takes `http://localhost` for every account. */
+  production_callback_https_only?: boolean;
   /** Optional tenant API origin returned by the token endpoint. When present,
    * initial exchange requires the declared field and refresh may atomically
    * update `config.base_url`. Unregistered response fields stay inert. */
   runtime_base?: VendorOAuthRuntimeBaseConfig;
 }
+
+/** Whether the sign-in being made may come back to an `https` address only.
+ *  `null` is an app of the owner's own at a provider Recued does not know: the
+ *  owner registered what the form printed, so the page's own address stands. */
+export const vendorNeedsHttpsCallback = (
+  provider: ConnectionVendorProvider | null,
+  opts: { sandbox: boolean },
+): boolean =>
+  provider?.oauth.production_callback_https_only === true && !opts.sandbox;
 
 // ────────────────────────────────────────────────────────────────
 // Sandbox-aware endpoint resolver (D-130)
@@ -1250,6 +1265,7 @@ const QUICKBOOKS_PROVIDER: ConnectionVendorProvider = {
     // challenge; the redirect-pin + claim_secret still bound token theft.
     // No sandbox_authorize_url/token — QBO shares OAuth URLs across
     // environments; the sandbox split is the API host (realm_base).
+    production_callback_https_only: true,
   },
   realm_base: {
     production: QUICKBOOKS_API_BASE_PRODUCTION,
@@ -1268,7 +1284,8 @@ const QUICKBOOKS_PROVIDER: ConnectionVendorProvider = {
  *  introspection endpoint. BYO Google Cloud OAuth app. */
 const GOOGLE_PROVIDER: ConnectionVendorProvider = {
   vendor: 'google',
-  display_name: 'Google Drive',
+  // Whose sign-in it is, for every pack of a Google service: Drive's, Gmail's, YouTube's (2026-12-24).
+  display_name: 'Google',
   description:
     'Cloud file storage — list, read, and download documents from a Drive folder (e.g. a receipts/invoices folder); uploads ask. OAuth 2.0 via your own Google Cloud app.',
   default_base_url: GOOGLE_DRIVE_API_BASE,

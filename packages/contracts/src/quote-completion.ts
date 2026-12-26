@@ -53,6 +53,8 @@ export interface QuoteCompletionSummary {
   response: QuoteCompletionResponse;
   owner_action: { action: 'close' | 'reopen'; recorded_at: number } | null;
   review?: 'not_queued' | 'waiting' | 'running' | 'closed';
+  /** The run of that review. Absent until it is queued; older servers omit it. */
+  review_run_id?: string;
 }
 export interface QuoteCompletionPrepareResult {
   completion: QuoteCompletionSummary;

@@ -72,16 +72,16 @@
  *  emit `automation_rule_changed`. */
 
 import { randomUUID } from 'node:crypto';
-import type { ConnectionVendorEntity, RecipeDefinition } from '@recued/contracts';
+import type { AiAutomationInbox, ConnectionVendorEntity, EventTrigger, RecipeDefinition } from '@recued/contracts';
 import {
   compileTriggerSugarEntry,
   eventPatternSegments,
+  isAiAutomationInbox,
   resolveEventPatternSettings,
   settingOfEventSegment,
 } from '@recued/contracts';
 import { extractVariableDefault } from '@recued/engine';
-import { isValidPattern } from '@recued/warehouse-events';
-import type { EventTrigger } from '@recued/contracts';
+import { eventPath, isValidPattern } from '@recued/warehouse-events';
 import type { EventTriggersStore } from './store.js';
 
 /** The stored-recipe subset the reconciler reads. Matches
@@ -115,6 +115,7 @@ export interface ReconcileDeclarativeTriggersDeps {
 
 /** The slice of a dish the reconciler reads. */
 export interface ReconcilerDish {
+  readonly ai_automation?: { readonly inbox?: AiAutomationInbox };
   readonly dish_id: string;
   readonly recipe_id: string;
   /** The settings a run of the dish reads: its group's under its own
@@ -247,6 +248,7 @@ export const recipeTriggerDeclarations = (
   recipe: { recipe_id: string; publisher_id: string; definition: RecipeDefinition },
   vendorEntities: ReadonlyArray<Pick<ConnectionVendorEntity, 'vendor' | 'entity' | 'crm_alias'>>,
   settings: Readonly<Record<string, unknown>> = {},
+  inbox?: AiAutomationInbox,
 ): { declarations: Declaration[]; skipped: number } => {
   const declarations: Declaration[] = [];
   let skipped = 0;
@@ -256,6 +258,11 @@ export const recipeTriggerDeclarations = (
   if (!Array.isArray(entries)) return { declarations, skipped };
   for (const entry of entries) {
     if (entry === null || typeof entry !== 'object') {
+      skipped += 1;
+      continue;
+    }
+    // A changed recipe must never widen a guided setup's one mailbox.
+    if (inbox !== undefined && (!isAiAutomationInbox(inbox) || typeof entry.on === 'string' || entry.event !== 'data.mail.**.created')) {
       skipped += 1;
       continue;
     }
@@ -288,7 +295,7 @@ export const recipeTriggerDeclarations = (
       continue;
     }
     // RAW form.
-    const pattern = entry.event;
+    const pattern = inbox ? eventPath('mail', inbox.slug, 'message', 'created') : entry.event;
     if (typeof pattern !== 'string' || pattern.length === 0) {
       skipped += 1;
       continue;
@@ -377,6 +384,7 @@ export const reconcileDeclarativeTriggers = (
         { recipe_id: row.recipe_id, publisher_id: row.publisher_id, definition },
         vendorEntities,
         dish.config_overlay,
+        dish.ai_automation?.inbox,
       );
       skipped += recipe.skipped;
       for (const d of recipe.declarations) declare({ ...d, dish_id: dish.dish_id });

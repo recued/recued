@@ -37,6 +37,7 @@ import { htmlEscape, renderReceptionOutputBlocks, type ReceptionOutputBlock } fr
 import { RECEPTION_LOOKUP_PATH } from './visitor-lookup-mint.js';
 
 export interface ReceptionLookupHandlerDeps {
+  readonly timeZone?: () => string;
   readonly getCredentialStore: () => ReceptionManageCredentialStore;
   readonly findRecord: (record_id: string) => FormSubmissionSummary | null;
   readonly now: () => number;
@@ -319,7 +320,7 @@ export const createReceptionLookupHandler = (
           // under it.
           ? '<h1 class="rcp-name">Your request</h1><div class="rcp-lookup-output">'
             + (blocksUsedAi ? AI_NOTICE_HTML : '')
-            + renderReceptionOutputBlocks(blocks)
+            + renderReceptionOutputBlocks(blocks, deps.timeZone?.())
             + '</div>'
           : substrateBody,
       ),

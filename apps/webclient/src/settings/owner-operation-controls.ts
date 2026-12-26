@@ -14,6 +14,7 @@ import {
   isApprovalBelowRiskFloor,
   isOpLiftBasis,
   isOpLiftLevel,
+  madePackTool,
   type ActionRank,
   type BulkPackManifest,
   type OpLiftBasis,
@@ -31,6 +32,7 @@ import {
 } from '@recued/contracts';
 
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { actionName } from './install-names.js';
 import { createOwnerChecksPanel, OWNER_CHECK_STYLES, type OwnerChecksRpc } from './owner-check-controls.js';
 
 export const OWNER_OPERATION_ATTR = 'data-recued-owner-operation-defaults';
@@ -263,8 +265,8 @@ const ownerOperationErrorMessage = (err: unknown): string => {
     const floor = details?.floor;
     return typeof floor === 'string'
       ? `Asking cannot be set lower than the ${typeof risk === 'string' ? `${risk} ` : ''}`
-        + `least this operation allows (${floor}).`
-      : 'Asking cannot be set lower than this operation allows.';
+        + `least this action allows (${floor}).`
+      : 'Asking cannot be set lower than this action allows.';
   }
   if (errorCode(err) === 'owner_operation_risk_downgrade_confirm') {
     const before = details?.previous_risk ?? details?.declared_risk;
@@ -416,12 +418,12 @@ export const createOwnerOperationController = (
    *  9). Below the proposal, what it unlocks shows under it: before it is written, with Rank it and Cancel, and after,
    *  as the owner was told, until they move it back. */
   const renderRank = (
-    row: HTMLElement, ingredient_id: string, operation_id: string, proposal: RankProposal,
+    row: HTMLElement, ingredient_id: string, operation_id: string, called: string, proposal: RankProposal,
     owner: OwnerOperationView | undefined, key: string,
   ): void => {
     const select = opts.document.createElement('select');
     select.setAttribute(OWNER_OPERATION_RANK_ATTR, '');
-    select.setAttribute('aria-label', `How much ${operation_id} does, as your AI automations rank it`);
+    select.setAttribute('aria-label', `How much “${called}” does, as your AI automations rank it`);
     select.setAttribute('title', `Recued ranks it ${rankLabel(proposal.rank)}: ${proposal.because}`);
     const recued = opts.document.createElement('option');
     recued.setAttribute('value', '');
@@ -484,7 +486,7 @@ export const createOwnerOperationController = (
 
   /** D-410 slice 9, part 3 — the lift select, the words of a lift that holds, and the proof block. */
   const renderLift = (
-    row: HTMLElement, ingredient_id: string, operation_id: string, view: OwnerOperationLiftView,
+    row: HTMLElement, ingredient_id: string, operation_id: string, called: string, view: OwnerOperationLiftView,
     owner: OwnerOperationView | undefined, key: string,
   ): void => {
     if ('unavailable' in view) {
@@ -497,7 +499,7 @@ export const createOwnerOperationController = (
     const select = opts.document.createElement('select');
     select.setAttribute(OWNER_OPERATION_LIFT_ATTR, '');
     select.className = 'owner-operation-lift-line';
-    select.setAttribute('aria-label', `Whether ${operation_id} still asks every time`);
+    select.setAttribute('aria-label', `Whether “${called}” still asks every time`);
     const none = opts.document.createElement('option');
     none.setAttribute('value', '');
     none.textContent = 'Asks every time';
@@ -729,8 +731,8 @@ export const createOwnerOperationController = (
       line.setAttribute(OWNER_OPERATION_UNMATCHED_ATTR, '');
       line.className = 'owner-operation-note';
       line.textContent = pack.installed
-        ? 'Your server does not know this Pack’s operations yet. Install the Pack again, or restart the server.'
-        : 'Install this Pack to choose what its operations do by default.';
+        ? 'Your server does not know this Pack’s actions yet. Install the Pack again, or restart the server.'
+        : 'Install this Pack to choose what its actions do by default.';
       root.appendChild(line);
       return root;
     }
@@ -757,7 +759,8 @@ export const createOwnerOperationController = (
         const identity = opts.document.createElement('div');
         identity.className = 'owner-operation-identity';
         const name = opts.document.createElement('span');
-        name.textContent = operation.operation_key;
+        const called = madePackTool(operation.operation_id) ?? actionName(operation.operation_key);
+        name.textContent = called;
         identity.appendChild(name);
         const id = opts.document.createElement('code');
         id.textContent = operation.operation_id;
@@ -766,7 +769,7 @@ export const createOwnerOperationController = (
 
         const risk = opts.document.createElement('select');
         risk.setAttribute(OWNER_OPERATION_RISK_ATTR, '');
-        risk.setAttribute('aria-label', `Your risk setting for ${operation.operation_id}`);
+        risk.setAttribute('aria-label', `Your risk setting for “${called}”`);
         const packRiskOption = opts.document.createElement('option');
         packRiskOption.setAttribute('value', '');
         packRiskOption.textContent = `Pack · ${riskLabel(operation.risk_tier)}`;
@@ -793,7 +796,7 @@ export const createOwnerOperationController = (
 
         const approval = opts.document.createElement('select');
         approval.setAttribute(OWNER_OPERATION_APPROVAL_ATTR, '');
-        approval.setAttribute('aria-label', `When you want to be asked about ${operation.operation_id}`);
+        approval.setAttribute('aria-label', `When you want to be asked about “${called}”`);
         const packApprovalOption = opts.document.createElement('option');
         packApprovalOption.setAttribute('value', '');
         packApprovalOption.textContent = packApproval === undefined
@@ -827,11 +830,11 @@ export const createOwnerOperationController = (
 
         // D-410 slice 9 — the owner's rank, beside Risk and Approval (§3.4, 9). A server older than it sends no proposal.
         if (operation.rank_proposal !== undefined) {
-          renderRank(row, ingredient.ingredient_id, operation.operation_id, operation.rank_proposal, owner, key);
+          renderRank(row, ingredient.ingredient_id, operation.operation_id, called, operation.rank_proposal, owner, key);
         }
 
         // D-410 slice 9, part 3 — an op that asks every time: its lift, and its checks' proof (§3.4, 9 and 10).
-        if (operation.lift !== undefined) renderLift(row, ingredient.ingredient_id, operation.operation_id, operation.lift, owner, key);
+        if (operation.lift !== undefined) renderLift(row, ingredient.ingredient_id, operation.operation_id, called, operation.lift, owner, key);
         // D-410 slice 9, piece 3 — the actions that ran on the owner's word: prove it, or keep it (§8, §17).
         if (operation.owner_word !== undefined) renderOwnerWord(row, key, operation);
         // D-410 ruling 16, part 4 — an op that declares a term and writes: Recued's checks, and the owner's own (§3.8).
@@ -864,7 +867,7 @@ export const createOwnerOperationController = (
           const stale = opts.document.createElement('span');
           stale.setAttribute(OWNER_OPERATION_STALE_ATTR, '');
           stale.className = 'owner-operation-warning';
-          stale.textContent = 'The Pack changed this operation after you looked at it.';
+          stale.textContent = 'The Pack changed this action after you looked at it.';
           row.appendChild(stale);
         }
         const rowError = rowErrors.get(key);

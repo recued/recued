@@ -171,7 +171,7 @@ describe('collection-explorer — schema-driven list', () => {
       },
     }));
     expect(timed).not.toContain('All day');
-    expect(timed).toContain(new Date(now + 3 * 3_600_000).toLocaleTimeString(undefined, { timeStyle: 'medium' }));
+    expect(timed).toContain(new Date(now + 3 * 3_600_000).toLocaleTimeString(undefined, { timeStyle: 'short' }));
     expect(timed).toContain(`device time: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
   });
 
@@ -379,6 +379,15 @@ describe('collection-explorer — record detail', () => {
       })],
     }));
     expect(watched).toContain('/docs/notes.txt');
+  });
+
+  // 2026-12-25 — a photo cleaned for a customer stood beside the owner's under the same name, and only the owner's has
+  // the place in it. The badge is not a warning: nothing is wrong with the file.
+  it('⛔ says which of two files of one name Recued made', () => {
+    const html = (origin?: string): string => renderCollectionExplorer(base({ collection: 'file', records: [mkRecord({
+      record_id: 'file:one', hot_fields: { filename: 'IMG_0412.jpg', ...(origin === undefined ? {} : { origin }) } })] }));
+    expect(html('tool_output')).toContain('IMG_0412.jpg</span><span class="col-explorer-state col-explorer-made">Made by Recued</span>');
+    for (const yours of ['webclient_upload', undefined]) expect(html(yours)).not.toContain('Made by Recued');
   });
 
   // A recipe references a stored record ONLY by its id

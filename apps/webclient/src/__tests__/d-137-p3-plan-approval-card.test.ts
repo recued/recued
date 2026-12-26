@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../automation/prompt-schedules-panel.js', () => import('./fixtures/prompt-schedules-panel-stub.js'));
 import type {
   AiAutomationCaseView,
@@ -108,6 +108,7 @@ interface FakeEl {
   querySelectorAll(selector: string): FakeEl[];
   appendChild(c: FakeEl): FakeEl;
   append(...c: FakeEl[]): void;
+  replaceChildren(...children: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
   remove(): void;
   addEventListener(type: string, fn: () => void): void;
@@ -172,6 +173,14 @@ const makeFakeEl = (tag: string): FakeEl => {
     },
     append(...c) {
       for (const child of c) el.appendChild(child);
+    },
+    replaceChildren(...children) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      el.textContent = '';
+      for (const child of children) {
+        child.remove();
+        el.appendChild(child);
+      }
     },
     removeChild(c) {
       const idx = el.children.indexOf(c);
@@ -997,6 +1006,26 @@ describe('a reloaded conversation shows its tool calls as the live one does', ()
     ...assistantMessage(id), role: 'tool', contributor: 'model', content, turn_id: 'turn_1', ...extra,
   });
 
+  it('names a cut on the closed card and lets the reader open the fields without opening technical details', async () => {
+    const render = [{ type: 'text', label: 'Customers', list_note: 'Recued read 1 row. There is more.',
+      data: [{ name: 'Casey Lee', city: 'Seattle', role: 'Clerk', team: 'A', shop: 'Pine', country: 'US',
+        floor: 2, desk: 4, email: 'casey@example.com' }] }];
+    const h = mountChatRoute({ messages: [
+      { ...assistantMessage('reply', 'The directory is ready.'), turn_id: 'turn_1', tool_calls: [
+        { tool_name: TOOL, tier: 2, args: {}, status: 'ok', run_id: 'run_1', started_at: 1 },
+      ] },
+      tool('settle:run_1', 'directory: ' + JSON.stringify({ output: { render } }), { ts: 9_000 }),
+    ] });
+    await openMountedRoute(h);
+    const [card] = collectByAttr(h.root, CHAT_ROUTE_LATE_RESULT_ATTR);
+    const heading = allText(card!.firstChild!);
+    expect(heading).toContain('Customers: Recued read 1 row. There is more.');
+    expect(heading).toContain('Show all 9 fields');
+    expect(heading).not.toContain('casey@example.com');
+    const list = card!.children.find((child) => child.tagName.toLowerCase() === 'dl');
+    expect(allText(list!)).toContain('casey@example.com');
+  });
+
   it('folds the calls into the answer, shows the late result readably, and keeps a lone call as a row', async () => {
     const h = mountChatRoute({
       messages: [
@@ -1333,6 +1362,25 @@ describe('D-137 P3 plan-approval chat route', () => {
     h.route.dispose();
   });
 
+  // 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — a milestone's ending by what it is: on the wedding's evening
+  //   this card read "Change a thing you own", the milestone a "Thing".
+  it('names a milestone\'s ending as one, and the milestone as what it is (D-342 §81)', async () => {
+    const h = mountChatRoute({ messages: [assistantMessage('msg_anchor', 'Anchor.')] });
+    await openMountedRoute(h);
+    h.publish(planProposed({
+      plan_id: 'plan_milestone', turn_id: 'turn_milestone', tool: 'work.update', tier: 1, held: true,
+      args: { kind: 'asset', id: 'm-1', ended_as: 'reached' },
+      value_labels: { id: { 'm-1': 'Play at Ciara’s wedding' }, kind: { asset: 'Milestone' }, ended_as: { reached: 'Reached' } },
+    }));
+    await tick();
+    const card = requirePlanCard(h.root, 'plan_milestone');
+    expect(allText(requireChildClass(card, 'chat-plan-card-tool'))).toBe('Mark a milestone reached');
+    const rows = requireChildClass(card, 'chat-plan-card-details').children.map((row) => row.children.map((cell) => cell.textContent));
+    expect(rows[0]).toEqual(['Milestone', 'Play at Ciara’s wedding']);
+    expect(rows.map(([label]) => label)).toEqual(['Milestone', 'Ended as']);
+    h.route.dispose();
+  });
+
   it('names the thing a held update changes and the kind of thing it is, keeping the id in the technical bits (2026-10-25)', async () => {
     // ⛔ Live: an approved reading was shown as "id: we1:asset:…e1a798e8…" under "Work update".
     const h = mountChatRoute({ messages: [assistantMessage('msg_anchor', 'Anchor.')] });
@@ -1356,13 +1404,14 @@ describe('D-137 P3 plan-approval chat route', () => {
     expect(allText(requireChildClass(named, 'chat-plan-card-tool'))).toBe('Change a thing you own');
     // Named as what it is, and its kind left to the title (2026-10-27): it read "Kind: asset"
     // and "Id: Family car".
-    expect(rows(named).map(([label]) => label)).toEqual(['Thing', 'Readings']);
-    expect(rows(named)[0]).toEqual(['Thing', 'Family car']);
+    // 2026-12-23 — a reading's parts are rows, as in a message; it showed as JSON.
+    expect(rows(named)).toEqual([['Thing', 'Family car'], ['Readings odometer value', expect.any(String)], ['Readings odometer unit', expect.any(String)]]);
     expect(allText(requireChildClass(named, 'chat-plan-card-details'))).not.toContain('e1a798e8');
     expect(allText(requireChildClass(named, 'chat-plan-card-args'))).toContain('e1a798e8');
     const unnamed = requirePlanCard(h.root, 'plan_unnamed');
     expect(allText(requireChildClass(unnamed, 'chat-plan-card-tool'))).toBe('Tick a task off');
-    expect(rows(unnamed)).toEqual([['Task', 'task-1'], ['Done', 'Yes']]);
+    // Its title says it is done.
+    expect(rows(unnamed)).toEqual([['Task', 'task-1']]);
     h.route.dispose();
   });
 
@@ -1385,11 +1434,11 @@ describe('D-137 P3 plan-approval chat route', () => {
       .map((row) => row.children.map((cell) => cell.textContent));
     const change = requirePlanCard(h.root, 'plan_contact');
     expect(allText(requireChildClass(change, 'chat-plan-card-tool'))).toBe('Change a contact');
-    expect(rows(change)).toEqual([['Contact', 'Mia'], ['Birthday', '2015-06-02']]);
+    expect(rows(change)).toEqual([['Contact', 'Mia'], ['Birthday', '2 Jun 2015']]);
     expect(allText(requireChildClass(change, 'chat-plan-card-details'))).not.toContain('_recued.invalid');
     const added = requirePlanCard(h.root, 'plan_new_contact');
     expect(allText(requireChildClass(added, 'chat-plan-card-tool'))).toBe('Add a contact');
-    expect(rows(added)).toEqual([['Email', 'sam.ortiz@example.test'], ['Name', 'Sam Ortiz']]);
+    expect(rows(added)).toEqual([['Name', 'Sam Ortiz'], ['Email', 'sam.ortiz@example.test']]);
     h.route.dispose();
   });
 
@@ -3371,6 +3420,33 @@ describe('D-343 slice 5 — a day’s records, once kept, read as the day’s ch
     h.route.dispose();
   });
 
+  // 2026-12-25 (D-343 §10.66) — "leave the run out": it records nothing, so its card keeps saying what comes off the day.
+  it('asks what it takes off a day already recorded, and once done still says it', async () => {
+    const leave = { day: '2026-11-06', records: [], left_out: [{ collection: 'asset', id: 'run' }] };
+    const rows = [['Removes', 'Run (skipped)'], ['Already recorded', 'Big shop']];
+    const h = mountChatRoute();
+    await openMountedRoute(h);
+    h.publish(planProposed({ plan_id: 'plan_leave', turn_id: 'turn_leave', tool: 'episode.record', tier: 1, held: true, args: leave,
+      value_labels: { takes_off: { 'ep-1': 'Run (skipped)' }, recorded_before: { 0: 'Big shop' } } }));
+    h.publish(messageComplete('turn_leave', assistantMessage('msg_plan_leave', 'Shall I take the run off your day?')));
+    await tick();
+    const shown = () => requireChildClass(requirePlanCard(h.root, 'plan_leave'), 'chat-plan-card-details').children.map(row => row.children.map(cell => cell.textContent));
+    expect(allText(requireChildClass(requirePlanCard(h.root, 'plan_leave'), 'chat-plan-card-tool'))).toBe('Change your day’s record, Fri 6 Nov');
+    expect(shown()).toEqual(rows);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await vi.waitFor(() => { expect(requirePlanCard(h.root, 'plan_leave').getAttribute('data-status')).toBe('approved'); });
+    h.publish({ kind: 'chat.tool_call_started', session_id: 'chat_1', turn_id: 'turn_off', tool_name: 'episode.record', tier: 1, args: leave,
+      plan_id: 'plan_leave', cursor: 4 });
+    h.publish({ kind: 'chat.tool_call_completed', session_id: 'chat_1', turn_id: 'turn_off', tool_name: 'episode.record', tier: 1, status: 'ok',
+      result_ref: 'chat_1:turn_off:episode.record', plan_id: 'plan_leave', cursor: 5 });
+    await tick();
+    const receipt = allText(collectByAttr(requirePlanCard(h.root, 'plan_leave'), CHAT_ROUTE_PLAN_RECEIPT_ATTR)[0]!);
+    expect(receipt).toContain('Done'); expect(receipt).not.toContain('Your day is recorded');
+    expect(collectByAttr(requirePlanCard(h.root, 'plan_leave'), CHAT_ROUTE_PLAN_CHECKLIST_ATTR)).toHaveLength(0);
+    expect(shown()).toEqual(rows);
+    h.route.dispose();
+  });
+
   it('asks with the day’s Done and Skipped, and once they are kept shows them ticked off in its result, in place of its details', async () => {
     const h = mountChatRoute();
     await openMountedRoute(h);
@@ -3442,6 +3518,11 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
   const buttonsOf = (card: FakeEl) => requireChildClass(card, 'chat-plan-card-actions')
     .children.filter((child) => child.tagName === 'BUTTON').map((child) => child.textContent);
   const rows = (card: FakeEl) => collectByAttr(card, CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR);
+  const said = (card: FakeEl) => rows(card).map((row) => allText(row).replace(/\s+/gu, ' ').trim());
+  const lines = (h: RouteHarness) => said(groupCards(h)[0]!);
+  /** The card's lines before its list: what it does, then what it says of all of them. */
+  const above = (h: RouteHarness) => [allText(requireChildClass(groupCards(h)[0]!, 'chat-plan-card-tool')),
+    ...collectByAttr(h.root, CHAT_ROUTE_PLAN_GROUP_ATTR)[0]!.children.filter((child) => child.className === 'chat-plan-card-hint').slice(1).map((child) => allText(child))];
 
   it('carries the group from the live proposal, a reload and a late answer', () => {
     expect(onlyPlanCard(reduceChatThreadEvent(hydrated(), task(1))).group).toBe(GROUP);
@@ -3454,6 +3535,191 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
     expect(onlyPlanCard(recovered).group).toBe(GROUP);
     const late = applyPlanResolution(hydrated(), chatPlan({ plan_id: 'plan_t1', status: 'approved', hold: { run_id: 'run-1', group: GROUP } }));
     expect(onlyPlanCard(late).group).toBe(GROUP);
+  });
+
+  // 2026-12-23 — one yes is for all of them, and the card listed their names alone.
+  describe('several calendar events', () => {
+    const at = Date.parse('2027-01-12T10:00:00Z'), timezone = 'Europe/Madrid';
+    beforeEach(() => { vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ timeZone: timezone } as Intl.ResolvedDateTimeFormatOptions); });
+    afterEach(() => { vi.restoreAllMocks(); });
+    const event = (n: number, summary: string, more: Record<string, unknown> = {}, sameTime?: Record<string, string>) => task(n, { tool: 'calendar.create',
+      args: { summary, start_at: at, end_at: at + 3_600_000, timezone, ...more }, ...(sameTime ? { value_labels: { same_time: sameTime } } : {}) });
+    const change = (n: number, args: Record<string, unknown>, labels: Record<string, Record<string, string>> = {}) => task(n, { tool: 'calendar.update',
+      args: { source_id: `e${String(n)}`, ...args }, value_labels: { source_id: { [`e${String(n)}`]: `History, Tue ${String(n)} Jan 2027, 11:30–12:45` }, ...labels } });
+    const weekly = { repeat_weekly_on: ['tue'], repeat_until: '2027-04-02' };
+
+    it('says on each line when it is, and beneath it the dates, the place and what is on the calendar then', async () => {
+      const h = mountChatRoute({});
+      await stage(h, [event(1, 'Football', { ...weekly, location: 'Pitch 2' }), event(2, 'Dentist', {}, { 0: 'History, Tue 12 Jan 2027, 11:30–12:45', 1: 'A private event, Tue 12 Jan 2027, 11:00–12:00' })]);
+      expect(lines(h)).toEqual(['• Football, every Tue, 11:00–12:00 From 12 Jan to 30 Mar 2027 (12 dates) · Location: Pitch 2',
+        '• Dentist, Tue 12 Jan 2027, 11:00–12:00 At the same time: History, Tue 12 Jan 2027, 11:30–12:45 · A private event, Tue 12 Jan 2027, 11:00–12:00']);
+      // One of them happens once, so together they are no "weekly calendar event".
+      expect(above(h)).toEqual(['Add a calendar event']);
+      // Answered, it still says what was agreed to; what is at the same time was for the answer.
+      h.publish(planResolved(chatPlan({ plan_id: 'plan_t2', turn_id: 'turn_round', tool: 'calendar.create', tier: 1, status: 'approved', resolved_at: 4_000,
+        hold: { run_id: 'run-2', group: GROUP } })));
+      await vi.waitFor(() => expect(lines(h)[1]).not.toContain('At the same time'));
+      expect(lines(h)[1]).toContain('Dentist, Tue 12 Jan 2027, 11:00–12:00');
+      h.route.dispose();
+    });
+
+    it('names the room an update empties on its own card and by position on a shared one', async () => {
+      const labels = { empties: { fields: 'Location (now: Room 4)' } };
+      const single = mountChatRoute({ messages: [assistantMessage('msg_anchor', 'Anchor.')] });
+      await openMountedRoute(single);
+      single.publish(planProposed({ plan_id: 'room', turn_id: 'calendar', tool: 'calendar.update', tier: 1, held: true,
+        args: { source_id: 'e2', location: '' }, value_labels: labels }));
+      await tick();
+      const rows = requireChildClass(requirePlanCard(single.root, 'room'), 'chat-plan-card-details').children;
+      expect(rows[0]!.children.map((cell) => cell.textContent)).toEqual(['Empties', 'Location (now: Room 4)']);
+      single.route.dispose();
+
+      const group = mountChatRoute({});
+      await stage(group, [change(1, { location: 'Room 2' }), change(2, { location: '' }, labels)]);
+      expect(above(group)).toEqual(['Change a calendar event', 'Empties: 2. Location (now: Room 4)']);
+      group.route.dispose();
+    });
+
+    it('says once, above the list, what is the same for all of them', async () => {
+      const cancelled = mountChatRoute({});
+      await stage(cancelled, [change(12, { status: 'cancelled' }), change(19, { status: 'cancelled' })]);
+      expect(above(cancelled)).toEqual(['Change a calendar event', 'For all 2: New status: cancelled']);
+      expect(lines(cancelled)).toEqual(['• History, Tue 12 Jan 2027, 11:30–12:45', '• History, Tue 19 Jan 2027, 11:30–12:45']);
+      cancelled.route.dispose();
+
+      const moved = mountChatRoute({});
+      await stage(moved, [change(12, { location: 'Room 5' }, { location: { 'Room 5': 'Room 12 → Room 5' } }), change(19, { location: 'Room 5', status: 'confirmed' }, { location: { 'Room 5': 'Room 12 → Room 5' } })]);
+      expect(above(moved)).toEqual(['Change a calendar event', 'For all 2: Location: Room 12 → Room 5']);
+      expect(lines(moved)).toEqual(['• History, Tue 12 Jan 2027, 11:30–12:45', '• History, Tue 19 Jan 2027, 11:30–12:45 New status: confirmed']);
+      moved.route.dispose();
+    });
+
+    it('says what changes for each where they differ, those behind "Show all" too', async () => {
+      const h = mountChatRoute({});
+      await stage(h, [1, 2, 3, 4, 5, 6].map((n) => change(n, { location: `Room ${String(n)}` })));
+      expect(above(h)).toEqual(['Change a calendar event']);
+      expect(lines(h)[0]).toBe('• History, Tue 1 Jan 2027, 11:30–12:45 Location: Room 1');
+      expect(lines(h)[5]).toBe('• History, Tue 6 Jan 2027, 11:30–12:45 Location: Room 6');
+      h.route.dispose();
+    });
+
+    it('says nothing of all of them where one cannot be shown, and is titled by those that can', async () => {
+      const message = assistantMessage('msg_kept', 'I asked once for all of them.');
+      const kept = (n: number, args: unknown, payload_available: boolean) => ({ plan: chatPlan({ plan_id: `plan_t${String(n)}`, turn_id: 'turn_round', tool: 'calendar.create', tier: 1,
+        args, hold: { run_id: `run-${String(n)}`, group: GROUP } }), message_id: message.id, payload_available });
+      const football = { summary: 'Football', start_at: at, end_at: at + 3_600_000, timezone, ...weekly };
+      // Its details may be gone, or there and not to be trusted.
+      const h = mountChatRoute({ messages: [message], plans: [kept(1, null, false), kept(2, football, false), kept(3, football, true), kept(4, football, true)] });
+      await openMountedRoute(h);
+      expect(above(h)).toEqual(['Add a weekly calendar event']);
+      expect(lines(h)).toEqual([...Array(2).fill('• Recued cannot show this one'), ...Array(2).fill('• Football, every Tue, 11:00–12:00 From 12 Jan to 30 Mar 2027 (12 dates)')]);
+      h.route.dispose();
+    });
+  });
+
+  // 2026-12-23 (the owner: yes to "I'd show those details there too") — a task showed no due date, and a contact no phone number.
+  describe('several of any other kind', () => {
+    type Labels = Record<string, Record<string, string>>;
+    const write = (tool: string, args: Record<string, unknown>, value_labels?: Labels, more: Partial<Omit<PlanProposedEvent, 'kind'>> = {}) =>
+      (n: number) => task(n, { tool, args, ...(value_labels !== undefined ? { value_labels } : {}), ...more });
+    const change = (id: string, name: string, args: Record<string, unknown>, labels: Labels = {}) => write('work.update', { kind: 'task', id, ...args }, { id: { [id]: name }, ...labels });
+    const shown = async (...writes: Array<(n: number) => PlanProposedEvent>) => {
+      const h = mountChatRoute({});
+      await stage(h, writes.map((one, index) => one(index + 1)));
+      const card = { above: above(h), lines: lines(h) };
+      h.route.dispose();
+      return card;
+    };
+
+    it('says a new task\'s due date on its line, and the rest of what each sends beneath it', async () => {
+      expect(await shown(write('work.create', { kind: 'task', title: 'Essay outline', due_at: 1 }, { due_at: { 1: 'Fri 8 Jan' } }),
+        write('work.create', { kind: 'task', body: 'Customer number 4711', title: 'Pay the gas bill', pursuit_ids: ['p1'] }, { pursuit_ids: { p1: 'Keep the house' } }),
+        // An empty field of a new one sets nothing.
+        write('work.create', { kind: 'task', title: 'Buy stamps', body: '', pursuit_ids: [] }))).toEqual({ above: ['Add a task'],
+        lines: ['• Essay outline, due Fri 8 Jan', '• Pay the gas bill Details: Customer number 4711 · Counts toward: Keep the house', '• Buy stamps'] });
+    });
+
+    it('says a contact\'s phone number, email and birthday, and what a change clears', async () => {
+      expect((await shown(write('contact.write', { email: 'ana@example.com', name: 'Ana Ruiz', phone: '+34 600 000 000', birthday: '--03-04' }),
+        write('contact.write', { target_id: 'c2', phone: '' }, { target_id: { c2: 'Bo' } }), write('contact.write', { email: 'office@example.com' }))).lines)
+        .toEqual(['• Ana Ruiz Email: ana@example.com · Phone: +34 600 000 000 · Birthday: 4 Mar', '• Bo Phone: (empty)', '• Email: office@example.com']);
+    });
+
+    it('says which record each change is for, which one it ticks off, and the due date it takes away', async () => {
+      const dentist = change('t1', 'Call the dentist', { done: true });
+      expect(await shown(dentist, change('t2', 'Pay the gas bill', { due_at: 1 }, { due_at: { 1: 'Mon 11 Jan → Fri 15 Jan' } }),
+        change('t3', 'Read chapter 3', { title: 'Read chapters 3 and 4', clear_due_at: true }, { clear_due_at: { true: 'Fri 8 Jan → no due date' } }))).toEqual({ above: ['Change a task'],
+        lines: ['• Call the dentist Done: Yes', '• Pay the gas bill Due: Mon 11 Jan → Fri 15 Jan', '• Read chapter 3 New name: Read chapters 3 and 4 · Due: Fri 8 Jan → no due date'] });
+      // Where they all are, the title says it.
+      expect(await shown(dentist, change('t2', 'Pay the gas bill', { done: true }))).toEqual({ above: ['Tick a task off'], lines: ['• Call the dentist', '• Pay the gas bill'] });
+    });
+
+    it('says a new occasion\'s date on its line, and once what they all carry', async () => {
+      const birthday = (title: string, on: string) => write('work.create', { kind: 'occasion', title, on, repeat: 'yearly', private: false });
+      expect(await shown(birthday('Mum’s birthday', '2027-03-04'), birthday('Dad’s birthday', '2027-06-09'))).toEqual({
+        above: ['Add an occasion', 'For all 2: Private: No, shown by name · Reminders: A week before, and on the day'],
+        lines: ['• Mum’s birthday, Thu 4 Mar, every year', '• Dad’s birthday, Wed 9 Jun, every year'] });
+    });
+
+    it('tells two days\' records and two saved facts apart, with what a save contradicts', async () => {
+      const day = (on: string, title: string) => write('episode.record', { day: on, records: [{ title, outcome: 'done' }] });
+      expect((await shown(day('2026-12-22', 'Ran 5 km'), day('2026-12-21', 'Swam'))).lines).toEqual(['• Tue 22 Dec 2026 Done: Ran 5 km', '• Mon 21 Dec 2026 Done: Swam']);
+      expect((await shown(write('memory.write', { summary: 'Mia is Dana’s sister' }, undefined, { memory_conflicts: [{ kind: 'contradicts', memory_id: 'm1', summary: 'Mia is Dana’s daughter' }] }),
+        write('memory.write', { summary: 'Mia likes tea', body: 'Green, no sugar' }))).lines).toEqual(['• Mia is Dana’s sister Contradicts: "Mia is Dana’s daughter"', '• Mia likes tea Details: Green, no sugar']);
+      expect((await shown(write('memory.forget', { memory_id: 'm1' }, { memory_id: { m1: 'Mia likes tea' } }), write('memory.forget', { memory_id: 'm2', reason: 'Wrong' }, { memory_id: { m2: 'Bo likes tea' } }))).lines)
+        .toEqual(['• Mia likes tea', '• Bo likes tea Reason: Wrong']);
+    });
+
+    it('says which recipe or request each schedule runs, and when on its line', async () => {
+      const weekly = (recipe: string, name: string, cron: string, words: string, more: Record<string, unknown> = {}) =>
+        write('recipe.schedule', { recipe_id: recipe, mode: 'recurring', cron_expression: cron, ...more }, { recipe_id: { [recipe]: name }, cron_expression: { [cron]: words } });
+      expect(await shown(weekly('me/weekly', 'Weekly report', '0 8 * * 1', 'Every Monday at 08:00'), weekly('me/rent', 'Pay the rent', '0 9 1 * *', 'On the 1st of each month at 09:00', { enabled: false }),
+        write('recipe.schedule', { recipe_id: 'me/party', mode: 'one_shot', run_at: 'x' }, { recipe_id: { 'me/party': 'Send the invitations' }, run_at: { x: 'Fri 15 Jan 2027, 08:00, once' } })))
+        .toEqual({ above: ['Schedule a recipe'], lines: ['• Weekly report, every Monday at 08:00', '• Pay the rent, on the 1st of each month at 09:00 Status: Off until you turn it on',
+          '• Send the invitations, Fri 15 Jan 2027, 08:00, once'] });
+      const request = (title: string, prompt: string) => write('schedule.run_prompt', { title, prompt, mode: 'recurring', time_zone: 'Europe/Madrid', cron_expression: '30 7 * * *', notify_on_done: true },
+        { cron_expression: { '30 7 * * *': 'Every day at 07:30' } });
+      expect(await shown(request('Morning summary', 'Summarise my day.'), request('Weather', 'Will it rain?'))).toEqual({ above: ['Schedule an AI request', 'For all 2: Notifies you when it finishes: Yes'],
+        lines: ['• Morning summary, every day at 07:30 Request: Summarise my day.', '• Weather, every day at 07:30 Request: Will it rain?'] });
+      const change = (id: string, name: string, args: Record<string, unknown>, labels: Labels = {}) => write('schedule.update', { schedule_id: id, expected_revision: 3, ...args }, { schedule_id: { [id]: name }, ...labels });
+      expect((await shown(change('ps_1', 'Morning summary, every weekday at 07:30', { cron_expression: '0 8 * * *' }, { cron_expression: { '0 8 * * *': 'Every day at 08:00' } }),
+        change('ps_2', 'Weather, every day at 07:30', { title: 'Rain' }))).lines).toEqual(['• Morning summary, every weekday at 07:30 New times: Every day at 08:00', '• Weather, every day at 07:30 New name: Rain']);
+    });
+
+    it('knows a note with no title by its text, an email by whom it goes to, and any other by its first field', async () => {
+      expect((await shown(write('work.create', { kind: 'note', body: 'The key is under the pot' }), write('work.create', { kind: 'note', title: 'Wifi', body: 'On the fridge' }))).lines)
+        .toEqual(['• The key is under the pot', '• Wifi Details: On the fridge']);
+      expect((await shown(write('recipe.stop', { run_id: 'run-9' }), write('recipe.stop', { recipe_id: 'me/weekly', run_id: 'run-8' }))).lines).toEqual(['• Run id: run-9', '• me/weekly Run id: run-8']);
+      // What an automation's reply answers is left to the technical bits, as on its own card.
+      const reply = (to: string) => write('case.reply', { body: `Hello ${to}`, to, answers: { slug: 'work', record_id: `mail:${to}` } });
+      const replies = await shown(reply('ana@shop.example'), reply('bo@shop.example'));
+      expect(replies.lines).toEqual(['• ana@shop.example Message: Hello ana@shop.example', '• bo@shop.example Message: Hello bo@shop.example']);
+      expect(replies.above).toHaveLength(1);
+      const comment = (text: string) => write('case.comment_reply', { text, parent_id: `under ${text}`, reply_to: `to ${text}` });
+      expect((await shown(comment('Thanks'), comment('See you'))).lines).toEqual(['• Text: Thanks', '• Text: See you']);
+      // Only a reply's: any other write says all it sends.
+      const mail = (subject: string) => write('mail.reply', { subject, reply_to: `me+${subject}@example.com` });
+      expect((await shown(mail('a'), mail('b'))).lines).toEqual(['• a Reply to: me+a@example.com', '• b Reply to: me+b@example.com']);
+    });
+
+    it('keeps each write\'s own details where one of them cannot be shown', async () => {
+      const message = assistantMessage('msg_kept', 'I asked once for all of them.');
+      const kept = (n: number, title: string, body: string, payload_available: boolean) => ({ plan: chatPlan({ plan_id: `plan_t${String(n)}`, turn_id: 'turn_round', tool: 'work.create', tier: 1,
+        args: { kind: 'task', title, body }, hold: { run_id: `run-${String(n)}`, group: GROUP } }), message_id: message.id, payload_available });
+      const h = mountChatRoute({ messages: [message], plans: [kept(1, 'Gone', 'x', false), kept(2, 'Call Ann', 'About Friday', true), kept(3, 'Call Ben', 'About Monday', true)] });
+      await openMountedRoute(h);
+      expect(lines(h)).toEqual(['• Recued cannot show this one', '• Call Ann Details: About Friday', '• Call Ben Details: About Monday']);
+      h.route.dispose();
+    });
+
+    it('lists the parts of a thing as rows, not as code', async () => {
+      expect((await shown(write('work.create', { kind: 'asset', title: 'Passport', dates: { expires_on: '2030-01-01' }, attributes: { country: 'Ireland' } }), write('work.create', { kind: 'asset', title: 'Road bike' }))).lines)
+        .toEqual(['• Passport Dates expires on: 2030-01-01 · Attributes country: Ireland', '• Road bike']);
+      // An empty one sets nothing on a new thing; on a change it is said.
+      expect((await shown(write('work.create', { kind: 'asset', title: 'Passport', dates: {}, conditions: [] }),
+        write('work.update', { kind: 'asset', id: 'a1', attributes: { color: null }, conditions: [] }, { id: { a1: 'Road bike' } }))).lines)
+        .toEqual(['• Passport', '• Road bike Attributes color: Not set · Conditions: (none)']);
+    });
   });
 
   it('paints one card for the three: each write listed, one answer for all, sent through the first', async () => {
@@ -3470,7 +3736,7 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
     expect(allText(card!)).toContain('One yes for all 3');
     expect(allText(card!)).toContain('Saying yes does all 3 now, each once');
     expect(allText(card!)).toContain('You can also answer it from your phone or your messages.');
-    expect(rows(card!).map((row) => allText(row).trim())).toEqual(['• Call guest 1', '• Call guest 2', '• Call guest 3']);
+    expect(said(card!)).toEqual(['• Call guest 1', '• Call guest 2', '• Call guest 3']);
     expect(buttonsOf(card!)).toEqual(['Say yes to all 3', ALLOW, 'Don’t approve']);
     expect(allText(card!)).toContain(NOTE);
 
@@ -3538,6 +3804,23 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
     expect(groupCards(h)).toHaveLength(0);
     expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_CARD_ATTR)).toHaveLength(1);
     expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.textContent).toBe('Say yes, once');
+    h.route.dispose();
+  });
+
+  // 2026-12-16 (D-342 §81) — two milestones' endings asked at once are named as milestones: the group card took its title
+  //   from its first write's arguments alone, which say only that it is a pursuit's.
+  it('names a group of milestones\' endings by what they are (D-342 §81)', async () => {
+    const ending = (n: number): PlanProposedEvent => planProposed({
+      plan_id: `plan_m${String(n)}`, turn_id: 'turn_round', tool: 'work.update', tier: 1, held: true,
+      args: { kind: 'asset', id: `m-${String(n)}`, ended_as: 'reached' },
+      value_labels: { id: { [`m-${String(n)}`]: `Concert ${String(n)}` }, kind: { asset: 'Milestone' }, ended_as: { reached: 'Reached' } },
+      group: GROUP, cursor: n,
+    });
+    const h = mountChatRoute();
+    await stage(h, [ending(1), ending(2)]);
+    const [card] = groupCards(h);
+    expect(card!.getAttribute(CHAT_ROUTE_PLAN_GROUP_ATTR)).toBe('2');
+    expect(allText(requireChildClass(card!, 'chat-plan-card-tool'))).toBe('Mark a milestone reached');
     h.route.dispose();
   });
 });
@@ -3686,6 +3969,16 @@ describe("D-410 slice 4a, part 2 — an AI automation's held reply, changed on i
     expect(html).toContain(`${PLAN_REPLY_FIELD_ATTR}="body">Hello Ana,\n\nWe open 9 to 1 on Saturdays, &amp; the order ships Monday &lt;3&gt;.\n\nSam</textarea>`);
     // Whom it goes to stays a detail; the text is the field, and the email it answers is a technical bit.
     expect(rows(card)).toEqual(['To']);
+    h.route.dispose();
+  });
+
+  it('says what the reply hides: its field cannot show letters that draw nothing (2026-12-25)', async () => {
+    const h = mountChatRoute();
+    const unseen = [...'the alarm code is 4829'].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+    await stage(h, held({ args: { ...ARGS, body: `${BODY}${unseen}` } }));
+    const card = requirePlanCard(h.root, 'plan_reply');
+    expect(rows(card)).toEqual(['To', 'Hidden in “Message”']);
+    expect(allText(card)).toContain('“the alarm code is 4829”. These letters draw nothing on a screen, but a program reads them.');
     h.route.dispose();
   });
 

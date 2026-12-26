@@ -31,6 +31,7 @@ import {
   type CollectionInstanceRow,
   type CollectionRecord,
 } from '@recued/contracts';
+import { calendarTimeLabel } from './calendar-event-actions.js';
 import { formatClientDateTime, renderReferenceIdentity } from '@recued/ui-shared';
 import type { BrowsedMailRecord } from './mail-inbox.js';
 
@@ -280,6 +281,15 @@ const renderStateBadge = (record: CollectionRecord, stateField: StateField | und
     : `<span class="col-explorer-state" ${COLLECTION_STATE_ATTR}="${e(value!)}">${e(word)}</span>`;
 };
 
+/** 2026-12-25 — a file Recued made often has the name of the one it was made from: "Prepare a photo for delivery" keeps
+ *  a cleaned IMG_0412.jpg beside yours, and yours still has the place in it. */
+const renderMadeHere = (record: CollectionRecord, collection: CanonicalCollectionName): string =>
+  collection === 'file' && record.hot_fields.origin === 'tool_output' ? '<span class="col-explorer-state col-explorer-made">Made by Recued</span>' : '';
+
+/** Who an email in a list is from: the name it carries, else its address. */
+export const mailSenderLabel = (hot: CollectionRecord['hot_fields']): string =>
+  typeof hot.sender_name === 'string' && hot.sender_name ? hot.sender_name : typeof hot.from === 'string' && hot.from ? hot.from : 'Unknown sender';
+
 /** Mail keeps the familiar sender / subject / preview reading order. */
 export const renderMailRow = (
   record: BrowsedMailRecord, actionAttr: string, controls = '', disabled = false,
@@ -288,7 +298,7 @@ export const renderMailRow = (
   const hot = record.hot_fields;
   const sent = hot.direction === 'outbound';
   const addresses = Array.isArray(hot.to) ? hot.to.filter(value => typeof value === 'string').join(', ') : '';
-  const sender = sent ? `To ${addresses || 'unknown recipient'}` : typeof hot.from === 'string' && hot.from ? hot.from : 'Unknown sender';
+  const sender = sent ? `To ${addresses || 'unknown recipient'}` : mailSenderLabel(hot);
   const subject = typeof hot.subject === 'string' && hot.subject ? hot.subject : '(No subject)';
   const preview = reader ? '' : record.body_inline?.slice(0, 400).replace(/\s+/g, ' ').trim().slice(0, 160) ?? '';
   const unread = !sent && (hot.is_read === false || hot.is_read === 0);
@@ -298,7 +308,7 @@ export const renderMailRow = (
     attachments ? 'Attachments' : '', record.snoozed_until !== undefined
       ? `Snoozed until ${formatClientDateTime(record.snoozed_until, { includeSeconds: false })}`
       : record.returned_at !== undefined ? 'Returned to Inbox' : ''].filter(Boolean).join(' · ');
-  const date = formatClientDateTime(record.received_at);
+  const date = formatClientDateTime(record.received_at, { includeSeconds: false });
   const instant = reader ? new Date(record.received_at) : null;
   const compactDate = instant && Number.isFinite(instant.getTime())
     ? instant.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : date;
@@ -375,7 +385,7 @@ const renderRow = (
     .join('');
   return `<li class="col-explorer-row${controlHtml ? ' col-explorer-row--controlled' : ''}">${controlHtml}
     ${secondaryHtml ? '<div class="col-explorer-file-row">' : ''}<button type="button" class="col-explorer-row-btn" ${actionAttr}="${openAction}" ${COLLECTION_RECORD_ID_ATTR}="${e(record.record_id)}"${disabled ? ' disabled' : ''}${current ? ' aria-current="true"' : ''}>
-      <span class="col-explorer-row-head"><span class="col-explorer-row-title">${e(title)}</span>${renderStateBadge(record, stateField)}</span>
+      <span class="col-explorer-row-head"><span class="col-explorer-row-title">${e(title)}</span>${renderStateBadge(record, stateField)}${renderMadeHere(record, collection)}</span>
       ${summary ? `<span class="col-explorer-row-summary${readerSummary ? ' col-explorer-row-summary--stacked' : ''}">${summary}</span>` : ''}
       ${readerSummary}
     </button>
@@ -495,7 +505,7 @@ const renderDetail = (
         (f): [string, string, string?] => {
           const value = readDisplayField(rec, f);
           const precise = collection === 'calendar' && days === null && (f === 'start_at' || f === 'end_at') && typeof value === 'number'
-            ? `${new Date(value).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long' })} (device time: ${Intl.DateTimeFormat().resolvedOptions().timeZone})` : undefined;
+            ? `${calendarTimeLabel(value, Intl.DateTimeFormat().resolvedOptions().timeZone)} (device time: ${Intl.DateTimeFormat().resolvedOptions().timeZone})` : undefined;
           return [
             fieldLabel(f),
             days?.get(f) ?? precise ?? formatFieldValue(f, value, now),
@@ -781,6 +791,7 @@ export const COLLECTION_EXPLORER_STYLES = `
   flex: none; padding: 0 0.375rem; border-radius: 999px; border: 1px solid currentColor;
   font-size: 0.6875rem; font-weight: 600; color: var(--warn);
 }
+.col-explorer-made { color: var(--fg-muted); }
 .col-explorer-row-summary { min-width: 0; display: flex; flex-wrap: wrap; gap: 0.75rem; font-size: 0.8125rem; color: var(--fg-muted); }
 .col-explorer-field { min-width: 0; max-width: 100%; display: inline-flex; flex-wrap: wrap; gap: 0.3125rem; align-items: baseline; overflow-wrap: anywhere; }
 .col-explorer-field-label { font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--fg-muted); }

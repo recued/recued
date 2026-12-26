@@ -8,9 +8,12 @@
  *  unknown. */
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ChatDispatchResult, InternalToolRegistry, ToolEntry } from '@recued/contracts';
-import { failedRunEffectsKnown, refusedCallEffectsKnown } from '../chat-failed-run-outcome.js';
+import { ACTED_ON_WORDS_INSTRUCTION } from '../chat-acted-on-words.js';
+import { emailNotSent, errorWordsIn, failedActionWhy, failedRunEffectsKnown, refusedCallEffectsKnown, unconfirmedActionNotice } from '../chat-failed-run-outcome.js';
 import { BRIEF_INSTRUCTION, __clearSessionBriefs, __clearUnfoldedUserMessages } from '../chat-rolling-brief.js';
+import { heldResultCall } from '../chat-held-results.js';
 import { runChatTurn } from '../chat-turn-executor.js';
+import { calledActionTitle } from '../recipe-tool-name.js';
 
 beforeEach(() => { __clearSessionBriefs(); __clearUnfoldedUserMessages(); });
 
@@ -226,6 +229,8 @@ const turnAfter = async (failed: ChatDispatchResult): Promise<string> => {
       if (String(input['llm.system_prompt']).startsWith(BRIEF_INSTRUCTION)) {
         return { body: { intent: 'Save the note.', constraints: [], pending: [], findings: ['The note reads as saved.'] } };
       }
+      // D-347 §19 — beside the note, what else the request it acted on says is read in a call of its own.
+      if (input['llm.system_prompt'] === ACTED_ON_WORDS_INSTRUCTION) return { body: { keep: [], open: [] } };
       const body = { response: calls < 2 ? '' : ANSWER, events: [], tool_calls: calls++ < 2
         ? [{ tool: calls === 1 ? act.name : look.name, args: { page: 'P1' } }] : [] };
       return { body };
@@ -247,13 +252,24 @@ describe('the answer after a failed run', () => {
 
   it('still carries the notice when an attempted action went unacknowledged', async () => {
     const answer = await turnAfter({ ok: true, result: run(unacknowledged), run_failed: { detail: 'The run failed.' } });
-    expect(answer).toContain('did not confirm completion');
-    expect(answer.endsWith(ANSWER)).toBe(true);
+    expect(answer).toBe(`An action ended with an error, so it may not have gone through. Check before you ask for it again.\n\n${ANSWER}`);
   });
 
   it('still carries the notice when the dispatch itself failed, with no record of what ran', async () => {
     expect(await turnAfter({ ok: false, reason: 'execution_error', detail: 'Transport failed after dispatch; outcome unknown.' }))
-      .toContain('did not confirm completion');
+      .toBe(`An action ended with an error, so it may not have gone through: Transport failed after dispatch; outcome unknown. Check before you ask for it again.\n\n${ANSWER}`);
+  });
+
+  // 2026-12-22 — a web search refused for one wrong field put the notice before what a goal's look-up had found, on the goal's page.
+  it('is the model\'s answer alone when what failed was a pack\'s action that only reads', async () => {
+    expect(await turnAfter({ ok: false, reason: 'execution_error', detail: 'HTTP 404', only_read: true })).toBe(ANSWER);
+  });
+
+  // 2026-12-24 — nor before a scheduled request's answer, sent to its owner's phone, when a web search by a recipe had timed out.
+  it('is the model\'s answer alone when what failed was a recipe that only reads, and not when Recued cannot say so', async () => {
+    const failed: ChatDispatchResult = { ok: true, result: run({ code: 'HTTP_TIMEOUT', message: 'The search did not answer in time.' }), run_failed: { detail: 'The run failed.' } };
+    expect(await turnAfter({ ...failed, only_read: true })).toBe(ANSWER);
+    expect(await turnAfter(failed)).toContain('ended with an error, so it may not have gone through');
   });
 });
 
@@ -289,5 +305,153 @@ describe('D-410 slice 1c — a call refused at its record did nothing', () => {
   it('the answer after a refused run, or a refused direct call, is the model\'s alone', async () => {
     expect(await turnAfter({ ok: true, result: run(refusedAtRecord), run_failed: { detail: 'The run failed.' } })).toBe(ANSWER);
     expect(await turnAfter(refusedDirectly)).toBe(ANSWER);
+  });
+});
+
+// 2026-12-24 — asked "Whom should we contact today?", the AI of a repair shop's owner also tried the staff's own list, which refuses
+// everybody else at its first step, and in "Should we cancel Noa Prat's booking?" a recipe whose pack is not installed. Both answers
+// were right and opened with "An action attempt returned an error and did not confirm completion".
+const FOR_THE_STAFF = 'This is for people in the shop app, each with a key of their own. In Recued, use “Whom to contact”.';
+const step = (id: string, type: string, more: Record<string, unknown> = {}) => ({ id, type, skipped: false, duration_ms: 0, ...more });
+const stopped = step('staff_only', 'transform', { error: { error_id: 'see-who-to-contact:staff_only:1', code: 'RECIPE_FAIL_ON_TRIGGERED', message: FOR_THE_STAFF,
+  severity: 'error', source: { recipe_id: 'see-who-to-contact', step_id: 'staff_only', ingredient_slug: null }, details: {}, retryable: false } });
+const stoppedAfter = (...before: Array<ReturnType<typeof step>>) => ({ recipe_id: 'see-who-to-contact', success: false, steps: [...before, stopped] });
+const NEEDS = "Recipe 'list-todays-bookings' needs a pack that is not installed: recued-core.calcom. Install it and run again.";
+const refusedForPack: ChatDispatchResult = { ok: false, reason: 'execution_error', detail: NEEDS, missing_packs: ['recued-core.calcom'] };
+const offered: ChatDispatchResult = { ok: true, result: { status: 'needs_pack', message: NEEDS, hint: 'The pack is in the Recued marketplace.' },
+  run_failed: { detail: NEEDS }, missing_packs: ['recued-core.calcom'], install_offers: [{ kind: 'pack', slug: 'calcom', name: 'Scheduling - Cal.com', publisher: 'recued-core', recipes: [] }] };
+
+describe('a run that reached nothing did nothing', () => {
+  it('stopped at a check of its own, with only steps that compute, or none, before it', () => {
+    expect(failedRunEffectsKnown(stoppedAfter())).toBe(true);
+    expect(failedRunEffectsKnown(stoppedAfter(step('now', 'transform'), step('open', 'guard'), step('save', 'ingredient', { skipped: true })))).toBe(true);
+  });
+
+  it('⛔ is unknown once anything else ran, whatever became of it', () => {
+    for (const ran of [step('save', 'ingredient'), step('ahead', 'prefetch'), step('new', 'some-later-kind'), step('odd', 'transform', { type: undefined })])
+      expect(failedRunEffectsKnown(stoppedAfter(ran)), ran.type).toBe(false);
+    // A run that names no failed step says nothing about what ran.
+    expect(failedRunEffectsKnown({ success: false, steps: [step('now', 'transform')] })).toBe(false);
+    expect(failedRunEffectsKnown({ success: false, steps: [] })).toBe(false);
+  });
+
+  it('refused for a pack that is not installed, as the refusal or as the offer made of it', () => {
+    expect(refusedCallEffectsKnown(refusedForPack)).toBe(true);
+    expect(refusedCallEffectsKnown(offered)).toBe(true);
+    expect(refusedCallEffectsKnown({ ok: false, reason: 'execution_error', detail: NEEDS, missing_packs: [] })).toBe(false);
+  });
+
+  it('so the answer is the model\'s alone', async () => {
+    expect(await turnAfter({ ok: true, result: stoppedAfter(), run_failed: { detail: FOR_THE_STAFF } })).toBe(ANSWER);
+    expect(await turnAfter(refusedForPack)).toBe(ANSWER);
+    expect(await turnAfter(offered)).toBe(ANSWER);
+    expect(await turnAfter({ ok: true, result: stoppedAfter(step('save', 'ingredient')), run_failed: { detail: FOR_THE_STAFF } }))
+      .toContain(`ended with an error, so it may not have gone through: ${FOR_THE_STAFF} Check`);
+  });
+});
+
+// 2026-12-25 — the notice said "An action attempt returned an error and did not confirm completion": neither what was tried nor why
+// it failed, on the page and in a scheduled request's answer on the phone.
+describe('the notice says which action failed, and why', () => {
+  it('one action, with its reason or without one', () => {
+    expect(unconfirmedActionNotice([{ title: 'Send an email', why: 'The mail server refused the password.' }]))
+      .toBe('“Send an email” ended with an error, so it may not have gone through: The mail server refused the password. Check before you ask for it again.');
+    expect(unconfirmedActionNotice([{ title: 'Send an email' }]))
+      .toBe('“Send an email” ended with an error, so it may not have gone through. Check before you ask for it again.');
+  });
+
+  it('one that was tried again and ran: what to check is whether it was done twice', () => {
+    expect(unconfirmedActionNotice([{ title: 'Send an email', why: 'The server closed the connection.', ran_too: true }]))
+      .toBe('One try of “Send an email” ended with an error: The server closed the connection. Check that it was not done twice.');
+  });
+
+  it('several, a line each, and the same failure once', () => {
+    const mail = { title: 'Send an email', why: 'The mail server refused the password.' };
+    expect(unconfirmedActionNotice([mail, { title: 'Add a calendar event' }, mail])).toBe([
+      'These ended with an error, so they may not have gone through. Check before you ask for them again:',
+      '- “Send an email”: The mail server refused the password.', '- “Add a calendar event”'].join('\n'));
+  });
+
+  it('the reason is one closed line, and none when the error says nothing', () => {
+    expect(failedActionWhy('The calendar is not connected\n  (code 401)')).toBe('The calendar is not connected (code 401).');
+    expect(failedActionWhy('Is it switched on?')).toBe('Is it switched on?');
+    expect(failedActionWhy('x'.repeat(500))).toHaveLength(200);
+    for (const nothing of [undefined, '', '  ', 'The run failed.', 'the run did not complete']) expect(failedActionWhy(nothing)).toBeUndefined();
+  });
+
+  // A run the owner approved comes back to the conversation as its whole result in JSON. On a real server the line read
+  // "“Send a composed email” ended with an error, so it may not have gone through: {"recipe_id":"send-composed-mail",…".
+  const mailRefused = { recipe_id: 'send-composed-mail', recipe_hash: 'fe10e497', success: false, output: { render: [{ type: 'summary', data: null }], sidebar: [] },
+    steps: [{ id: 'send', type: 'ingredient', skipped: false, duration_ms: 22, error: { error_id: 'send-composed-mail:send:1', severity: 'error',
+      source: { recipe_id: 'send-composed-mail', step_id: 'send', ingredient_slug: 'mail-send' }, code: 'ACTION_DELIVERY_UNCERTAIN',
+      message: 'SMTP submission failed. Check the account and "provider" response.' } }] };
+  it('a run that ended after its approval: the error\'s words, never the run\'s data', async () => {
+    const held = heldResultCall({ session_id: 'notice', run_id: 'run-1', tool_name: 'recued-core/send-composed-mail', tier: 2, args: {}, outcome: 'failed',
+      result: mailRefused, called_at: 1, settled_at: 2 });
+    expect(held.detail).toMatch(/^\{/u);
+    const result = await runChatTurn({ session_id: 'notice', turn_id: 'after', picker_target: 'self', dispatch_peer_name: null, available_tools: [],
+      held_results: [held], content: { chat_tail: [], user_message: 'The held action settled.' }, correction_context: [], model_layer: 'byok' }, {
+      registry: { list: () => [], listByTier: () => [], getByName: () => null, dispatch: async () => { throw Error('none'); }, subscribeRefresh: () => () => {} },
+      rollingBriefEnabled: () => true, now: () => 1000, emit() {}, recipeTitle: () => 'Send a composed email',
+      dispatchTool: async (): Promise<ChatDispatchResult> => ({ ok: true, result: {} }),
+      executeAiCall: async (_manifest, input) => ({ body: String(input['llm.system_prompt']).startsWith(BRIEF_INSTRUCTION)
+        ? { intent: 'Send the email.', constraints: [], pending: [], findings: [] }
+        : input['llm.system_prompt'] === ACTED_ON_WORDS_INSTRUCTION ? { keep: [], open: [] }
+          : { response: 'The email did not go out.', events: [], tool_calls: [] } }),
+    });
+    expect(result.assistant_content).toBe('“Send a composed email” ended with an error, so it may not have gone through: SMTP submission failed. '
+      + 'Check the account and "provider" response. Check before you ask for it again.\n\nThe email did not go out.');
+  });
+
+  // 2026-12-25 — the mail server switched off on a real server: "… may not have gone through: … so nothing was sent. Check before …".
+  const step = (id: string, type: string, code?: string) => ({ id, type, skipped: false, duration_ms: 1,
+    error: code === undefined ? null : { code, message: 'The outgoing mail server could not be reached, so this email was not sent.' } });
+  it('an email that certainly did not go out is said so, and nobody is sent to check', () => {
+    const why = 'The outgoing mail server could not be reached, so this email was not sent.';
+    const title = 'Send a composed email';
+    for (const code of ['MAIL_SEND_NETWORK_FAILED', 'MAIL_SEND_AUTH_FAILED', 'MAIL_SEND_RECIPIENT_INVALID', 'MAIL_SEND_MESSAGE_REFUSED'] as const) {
+      const run = { success: false, steps: [step('words', 'transform'), step('send', 'ingredient', code)] };
+      // The run's own result, and its text as an approved run hands it back.
+      expect([emailNotSent(run), emailNotSent(JSON.stringify(run))]).toEqual(['alone', 'alone']);
+    }
+    expect(unconfirmedActionNotice([{ title, why, not_sent: 'alone' }])).toBe(`“${title}” ended with an error: ${why}`);
+    expect(unconfirmedActionNotice([{ title, why, not_sent: 'alone', ran_too: true }])).toBe(`One try of “${title}” ended with an error: ${why}`);
+    expect(unconfirmedActionNotice([{ title, why, not_sent: 'alone' }, { title: 'Weekly note', why, not_sent: 'alone' }]))
+      .toBe(`These ended with an error:\n- “${title}”: ${why}\n- “Weekly note”: ${why}`);
+  });
+
+  it('⛔ what ran before that email may have acted, and any other error leaves it open', () => {
+    const why = 'The outgoing mail server could not be reached, so this email was not sent.';
+    const wrote = { success: false, steps: [step('save', 'ingredient'), step('send', 'ingredient', 'MAIL_SEND_NETWORK_FAILED')] };
+    expect(emailNotSent(wrote)).toBe('after_other_steps');
+    expect(unconfirmedActionNotice([{ title: 'Weekly note', why, not_sent: 'after_other_steps' }]))
+      .toBe(`“Weekly note” ended with an error: ${why} Check what it had done before that, before you ask for it again.`);
+    // Not a proof: no answer from the mail server, a copy that failed after the email went, another step's error beside it.
+    for (const code of ['ACTION_DELIVERY_UNCERTAIN', 'MAIL_SEND_APPEND_FAILED', 'MAIL_SEND_CLAIM_UNRESOLVED', 'NETWORK_ERROR']) {
+      expect(emailNotSent({ steps: [step('send', 'ingredient', code)] })).toBeUndefined();
+    }
+    expect(emailNotSent({ steps: [step('post', 'ingredient', 'NETWORK_ERROR'), step('send', 'ingredient', 'MAIL_SEND_NETWORK_FAILED')] })).toBeUndefined();
+    for (const nothing of [undefined, null, {}, { steps: [] }, { steps: 'send' }, 'The mail server refused it.', JSON.stringify(wrote).slice(0, 90)]) {
+      expect(emailNotSent(nothing)).toBeUndefined();
+    }
+    // One certain and one not: the careful line, for both.
+    expect(unconfirmedActionNotice([{ title: 'A', why, not_sent: 'alone' }, { title: 'B' }])).toContain('so they may not have gone through. Check before');
+  });
+
+  it('a result cut before its error, or with none, gives no reason; an error\'s own words stay as they are', () => {
+    const text = JSON.stringify(mailRefused);
+    for (const cut of [text.slice(0, 60), text.slice(0, text.indexOf('SMTP') + 9), '{"success":false}', '{']) expect(failedActionWhy(errorWordsIn(cut))).toBeUndefined();
+    expect(errorWordsIn('The calendar is read only.')).toBe('The calendar is read only.');
+    // A message that stands before the error (what the run was asked) is not the error's.
+    expect(errorWordsIn('{"message":"Hello","errors":[{"code":"X","message":"The door is closed."}]}')).toBe('The door is closed.');
+  });
+
+  it('names the recipe that ran by its name, a tool by what it does, and nothing by an address', () => {
+    const name = (ref: string) => ref === 'recued-core/move-a-visit' || ref === 'move-a-visit' ? 'Move a visit' : undefined;
+    expect(calledActionTitle(name, { tool_name: 'recipe.run', tier: 1, args: { recipe_id: 'move-a-visit' } })).toBe('Move a visit');
+    expect(calledActionTitle(name, { tool_name: 'recued-core/move-a-visit', tier: 2, args: {} })).toBe('Move a visit');
+    expect(calledActionTitle(name, { tool_name: 'recipe.schedule', tier: 1, args: { recipe_id: 'move-a-visit' } })).toBe('Schedule a recipe');
+    expect(calledActionTitle(name, { tool_name: 'calendar.update', tier: 1, args: {} })).toBe('Change a calendar event');
+    expect(calledActionTitle(name, { tool_name: 'acme.orders.refund.create', tier: 1, args: {} })).toBeUndefined();
   });
 });

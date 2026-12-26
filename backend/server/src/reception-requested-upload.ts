@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { RpcError, validateDropLinkConfig, type DropLinkConfig, type EndpointSummary } from '@recued/contracts';
+import { DROP_LINK_DISPLAY_NAME_MAX, RpcError, validateDropLinkConfig, type DropLinkConfig, type EndpointSummary } from '@recued/contracts';
 import type { InboundFileCollection } from './collections/file/inbound-file-collection.js';
 import { generateBearerSecret, generateEndpointId } from './ports/reception/token-primitives.js';
 import { computeBearerHmac } from './ports/reception/server-secret-pepper.js';
@@ -12,8 +12,32 @@ export interface RequestedUploadEndpointOptions {
   checkEnable?: (endpoint: EndpointSummary, now: number) => void;
 }
 
+export const oneLine = (value: string, max: number): string => value.trim().replace(/\s+/g, ' ').slice(0, max);
+
+/** The name an owner typed for a link that asks for files, as its page shows it; '' when they left it empty. */
+export const typedSender = (value: unknown): string => {
+  if (typeof value !== 'string') throw new RpcError('bad_request', 'Write your name as text.', 400);
+  return oneLine(value, DROP_LINK_DISPLAY_NAME_MAX);
+};
+
+/** Who asks, as the person who sends a file reads it: the name typed for the last link that asks for files, else the
+ *  Reception page's. A reminder's own link carries the name it was given, and no owner typed that one. */
+export const createKnownSender = (db: Database.Database, endpoints: PublicEndpointRegistryStore) => {
+  const lastTyped = db.prepare(`
+    SELECT json_extract(e.metadata_blob,'$.sender_name') FROM public_endpoint_registry e
+    LEFT JOIN reception_document_checklists c USING(endpoint_id)
+    WHERE e.kind='drop_link' AND json_extract(e.metadata_blob,'$.sender_name') IS NOT NULL AND c.reminder_id IS NULL
+    ORDER BY e.created_at DESC LIMIT 1
+  `).pluck();
+  return (): string | undefined => (lastTyped.get() as string | undefined)
+    || oneLine(endpoints.loadReceptionPageConfigForSettings()?.display_overrides.display_name ?? '', DROP_LINK_DISPLAY_NAME_MAX) || undefined;
+};
+
+/** What a link that asks for files keeps: an upload link's own settings, and who asks, as its page says it. */
+export interface RequestedUploadConfig extends DropLinkConfig { readonly sender_name?: string }
+
 /** The caller joins endpoint minting and the target binding in one transaction. */
-export const makeRequestedUploadEndpoint = (endpoints: PublicEndpointRegistryStore, config: DropLinkConfig,
+export const makeRequestedUploadEndpoint = (endpoints: PublicEndpointRegistryStore, config: RequestedUploadConfig,
   purpose: string, expires_at: number, now: number, options: RequestedUploadEndpointOptions) => {
   const invalid = validateDropLinkConfig(config)[0];
   if (invalid) throw new RpcError('bad_request', invalid.detail, 400);

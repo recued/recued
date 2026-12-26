@@ -567,6 +567,9 @@ export const runIngredientPreview = async (
   if (!draft) {
     return { ok: false, code: 'draft_not_found', message: `no draft '${draftId}'` };
   }
+  if (args.expected_revision !== undefined && args.expected_revision !== draft.revision) {
+    return { ok: false, code: 'conflict', message: 'This draft changed. Review the latest version.' };
+  }
   if (!isCompositionLike(draft.body)) {
     return { ok: false, code: 'invalid_draft', message: `draft '${draftId}' body is not a previewable composition (no operations)` };
   }

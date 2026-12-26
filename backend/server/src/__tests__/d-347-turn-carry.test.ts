@@ -9,16 +9,17 @@
 import Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { deriveSubDEK } from '@recued/crypto';
-import type { ChatDispatchReason, ChatPriorToolCall, InternalToolRegistry, ToolEntry } from '@recued/contracts';
+import type { ApprovalValueLabels, ChatDispatchReason, ChatPriorToolCall, InternalToolRegistry, ToolEntry } from '@recued/contracts';
 
-import { createChatOrchestrator, HELD_RESULT_TURN_NOTE } from '../chat-orchestrator.js';
-import { heldRoundReply } from '../chat-turn-executor.js';
+import { ACTED_ON_WORDS_INSTRUCTION } from '../chat-acted-on-words.js';
+import { createChatOrchestrator, HELD_RESULT_TURN_NOTE, HELD_WRITE_CARRIES_ON_DETAIL } from '../chat-orchestrator.js';
+import { heldRoundQuestions, heldRoundReply } from '../chat-turn-executor.js';
 import { closingFollowUpNote } from '../chat-closing-day.js';
 import { __clearSessionBriefs, __clearUnfoldedUserMessages, appendUnfoldedUserMessage, briefAfterWait, dropStatementsAfter,
   dropStatementsSaidBefore, peekUnfoldedUserMessages, restoreUnfoldedUserMessages, statementMark, UNFOLDED_MESSAGE_LIMIT } from '../chat-rolling-brief.js';
 import {
-  UNLEARNED_BUDGET_TOKENS, carriedResults, carryIsAllowed, carryRefusal, closingFoldDue, closingFoldLimit, parseStoredCarry,
-  refusedBeforeRunning, toolKind, withoutStaleReads, writeOutcome,
+  UNLEARNED_BUDGET_TOKENS, carriedResults, carryIsAllowed, carryRefusal, closingFoldDue, closingFoldLimit, isCatalogSearch,
+  parseStoredCarry, refusedBeforeRunning, spentCatalogSearch, toolKind, withoutStaleReads, writeOutcome,
 } from '../chat-turn-carry.js';
 import { createChatStore, ensureChatSchema, type ChatStore } from '../storage/chat-store.js';
 
@@ -148,14 +149,20 @@ const conversation = (turns: ReadonlyArray<{ tool: string; result: unknown; writ
   /** 2026-12-05 — refused for this reason (`invalid_args`, …), or failed as it ran (`execution_error`). */
   refused?: ChatDispatchReason;
   /** 2026-12-11 — a second tool the turn calls, in a round of its own, once the first's result is in. */
-  then?: string }>,
+  then?: string;
+  /** 2026-12-16 — the arguments the model calls `tool` with (none, `{}`, unless given). */
+  args?: Readonly<Record<string, unknown>>;
+  /** 2026-12-22 — what the round that calls `tool` says beside the call (none, `''`, unless given). */
+  say?: string }>,
   options: { carry?: boolean; statements?: boolean;
     /** 2026-11-30 — each brief call waits until `releaseBriefs()`, so the next turn takes it over. */
     holdBriefs?: boolean;
     /** D-337 §7.10 — the calls a turn carries on the owner's own message, by turn. */
     untold?: Readonly<Record<number, readonly ChatPriorToolCall[]>>;
     /** 2026-11-30 — what the situation access answers for a turn's source (a managed run's own context). */
-    situation?: Record<string, unknown> } = {}) => {
+    situation?: Record<string, unknown>;
+    /** 2026-12-16 (D-342 §81) — the host's names for a work call's record, for the turn's own line about it. */
+    titleLabels?: (tool: string, args: unknown) => ApprovalValueLabels | undefined } = {}) => {
   // A session of its own: the user's statements wait in module state keyed by session, and one waiting a
   // third turn forces a fold, so a session shared across tests would fold on another test's statements.
   const sid = `s-${String(++conversations)}`;
@@ -189,6 +196,8 @@ const conversation = (turns: ReadonlyArray<{ tool: string; result: unknown; writ
     }
   };
   let briefCalls = 0;
+  /** 2026-12-19 — each brief call's packet, in order: what the fold read. */
+  const briefPackets: Array<Record<string, unknown>> = [];
   let releaseBriefs = (): void => {};
   const briefsHeld = options.holdBriefs === true ? new Promise<void>((resolve) => { releaseBriefs = resolve; }) : undefined;
   let id = 0;
@@ -203,22 +212,27 @@ const conversation = (turns: ReadonlyArray<{ tool: string; result: unknown; writ
       const packet = JSON.parse(String(input['llm.prompt'])) as Record<string, unknown>;
       if ('tool_results_since' in packet) {
         briefCalls += 1;
+        briefPackets.push(packet);
         if (briefsHeld) await briefsHeld;
         return { body: { intent: 'Look up the retainer', constraints: [], pending: [], findings: [FACT], completed: [] } };
       }
+      // What else a message acted on says, read beside the note (D-347 §19): nothing here.
+      if (input['llm.system_prompt'] === ACTED_ON_WORDS_INSTRUCTION) return { body: { keep: [], open: [] } };
       packets[turn]!.push(packet);
       const planned = turns[turn]!;
       const made = ((packet.prior_tool_calls ?? []) as Array<{ tool_name: string }>).map((c) => c.tool_name);
       const next = !made.includes(planned.tool) ? planned.tool
         : planned.then !== undefined && !made.includes(planned.then) ? planned.then : undefined;
-      return { body: { response: next === undefined ? 'Done.' : '', events: [], tool_calls: next === undefined ? [] : [{ tool: next, args: {} }] } };
+      return { body: { response: next === undefined ? 'Done.' : next === planned.tool ? planned.say ?? '' : '', events: [],
+        tool_calls: next === undefined ? [] : [{ tool: next, args: next === planned.tool ? planned.args ?? {} : {} }] } };
     },
     carriedHeldResults: async () => {
       const calls = options.untold?.[turn];
       return calls === undefined ? undefined : { calls, run_ids: new Set<string>(), told: () => undefined };
     },
     ...(options.situation ? { getSituationAccess: () => ({ namesPrivateIn: () => false, toolRoundCap: () => undefined,
-      ...options.situation }) as never } : {}) });
+      ...options.situation }) as never } : {}),
+    ...(options.titleLabels ? { titleLabels: options.titleLabels } : {}) });
   let orchestrator = orchestratorOf();
   /** A server restart: the process's memory gone, a new orchestrator over the same store. */
   const restart = () => { __clearUnfoldedUserMessages(); __clearSessionBriefs(); orchestrator = orchestratorOf(); };
@@ -230,7 +244,8 @@ const conversation = (turns: ReadonlyArray<{ tool: string; result: unknown; writ
   /** Turn `n`'s decisions about its carry: `carried_raw`, `carry_due` or `carry_refused:<reason>`. */
   const carryTrail = (n: number) => trails[n]!.filter((d) => /^carr(ied_raw|y_due|y_refused)/.test(d))
     .map((d) => /^[a-z_]+(?::[a-z_]+)?/.exec(d)![0]);
-  return { db, store: full, sid, send, packets, briefs: () => briefCalls, carryTrail, restart, releaseBriefs: () => releaseBriefs() };
+  return { db, store: full, sid, send, packets, briefs: () => briefCalls, briefPackets, carryTrail, trails, restart,
+    releaseBriefs: () => releaseBriefs() };
 };
 
 /** 2026-12-05 — `n` messages of the owner's saved before the conversation's first turn here, which that turn's rebuild of
@@ -385,6 +400,23 @@ describe('D-337 slice Z — a turn carrying the conversation on from an approval
     // Nothing to drop: the same brief, so nothing is saved.
     const settled = { ...brief, pending: [], findings: facts };
     expect(briefAfterWait(settled)).toBe(settled);
+  });
+
+  // 2026-12-24 (D-347 §17) — the nine waits the folds of case 1's three recorded years filed, in five wordings: all follow
+  //   the host's own words for a held call (`HELD_WRITE_CARRIES_ON_DETAIL`), and none went.
+  it('a call sent for approval, or sent back until one is answered, goes too; what someone else sent for approval stays', () => {
+    const waits = ['The episode.record call for 2027-01-16 was sent for approval and awaits its outcome; it runs automatically once approved.',
+      'episode.record for 2027-08-28 was sent for approval and awaits its outcome; it runs automatically once approved — do not call it again this turn.',
+      'work.update on the half marathon pursuit with progress 17.3 km (as_of 2028-08-19) and where_i_am "Longest run without stopping is 17.3 km." was '
+        + 'sent for approval and runs by itself once approved — do not call it again and do not ask them to tell you when it is done.',
+      'My proposed change was sent for approval: rename the pursuit to "Run 50 km without stopping", target 50 km (best). It runs by itself once approved.',
+      'work.update on the half marathon pursuit returned not_asked_yet: it must be made after the user approves the 2028-07-15 record.',
+      `work.create: ${HELD_WRITE_CARRIES_ON_DETAIL}`];
+    const facts = [FACT, 'The quote was sent for approval to the landlord on 3 May', 'The leave form was sent to the owner for approval of the dates',
+      'The 30 April closing date for that application is now the nearer thing they are waiting on, before the 31 July answer from the college.',
+      'The washing machine runs by itself overnight', 'episode.record for 2027-02-06 succeeded: 4 records written'];
+    const brief = { intent: 'x', constraints: [], completed: [], pending: [], findings: [...waits, ...facts] };
+    expect(briefAfterWait(brief).findings).toEqual(facts);
   });
 
   it('a turn that opens holding the calls its conversation waited on clears them, for later turns too', async () => {
@@ -596,6 +628,29 @@ describe('2026-11-30 (the season drive) — what waits is what the owner said, a
     expect(((c.packets[1]![0]!.prior_tool_calls ?? []) as Array<{ tool_name: string }>).map((call) => call.tool_name)).not.toContain('context.brief');
     c.db.close();
   });
+
+  it('§14 — having answered, it folds nothing, and the owner\'s next turn reads nothing older', async () => {
+    // 2026-12-20 (the owner: "Stop writing it"). Its fold, run after the suggestions had gone, wrote a third of what
+    // the morning wrote; the owner's next turn read its findings, or the conversation's older brief beside the
+    // morning's results raw (here), as today's.
+    const own = (source?: { channel?: string }) => source?.channel === 'schedule';
+    const c = conversation([
+      { tool: 'fixture.create_record', result: { record_id: 'note-1', saved: true }, write: true },
+      { tool: 'fixture.lookup', result: { note: FACT } }, { tool: 'fixture.other', result: { note: 'x' } }],
+    { situation: { runStartsFresh: own } });
+    await c.send('Save the Vale note.');
+    expect(c.briefs()).toBe(1);
+    await c.send('My agenda for today goes to me with your suggestions.', scheduledRun(1));
+    expect(c.briefs()).toBe(1);
+    expect(c.trails[1]!.filter((d) => d.startsWith('fresh_run_answered:'))).toHaveLength(1);
+    await c.send('And the levy?');
+    const next = c.packets[2]![0]!;
+    expect(((next.prior_tool_calls ?? []) as Array<{ tool_name: string }>).map((call) => call.tool_name)).toEqual([]);
+    expect(JSON.stringify(next)).not.toContain('274 units');
+    // What the conversation said stays: the morning's reply is in the tail.
+    expect((next.chat_tail as unknown[]).length).toBeGreaterThan(0);
+    c.db.close();
+  });
 });
 
 // 2026-12-05 (the owner: "build together", the year on all fixes) — no fold of the year's "Your day" was ever stored: each
@@ -679,15 +734,15 @@ describe('2026-12-05 — a close\'s mark of the waiting statements', () => {
     const mark = statementMark('m1');
     appendUnfoldedUserMessage('m1', 'Ran 5 km.');
     appendUnfoldedUserMessage('m1', 'That is everything.');
-    expect(dropStatementsAfter('m1', mark)).toEqual({ dropped: 2, left: 1 });
+    expect(dropStatementsAfter('m1', mark)).toEqual({ taken: [{ text: 'Ran 5 km.' }, { text: 'That is everything.' }], left: 1 });
     expect(peekUnfoldedUserMessages('m1')).toEqual(['No calls before nine.']);
     // Again: nothing more to take.
-    expect(dropStatementsAfter('m1', mark)).toEqual({ dropped: 0, left: 1 });
+    expect(dropStatementsAfter('m1', mark)).toEqual({ taken: [], left: 1 });
   });
   it('a list it leaves empty goes, counters and all: the next mark starts it anew', () => {
     const mark = statementMark('m2');
     appendUnfoldedUserMessage('m2', 'Ran 5 km.');
-    expect(dropStatementsAfter('m2', mark)).toEqual({ dropped: 1, left: 0 });
+    expect(dropStatementsAfter('m2', mark)).toEqual({ taken: [{ text: 'Ran 5 km.' }], left: 0 });
     expect(peekUnfoldedUserMessages('m2')).toEqual([]);
     expect(statementMark('m2')).toEqual({ gen: 0, seq: 0 });
   });
@@ -697,7 +752,7 @@ describe('2026-12-05 — a close\'s mark of the waiting statements', () => {
     // A restart's rebuild numbers the saved messages anew, the earlier first.
     restoreUnfoldedUserMessages('m3', [{ text: 'No calls before nine.', ts: 1 }, { text: 'Ran 5 km.', ts: 2 }, { text: 'Spanish too.', ts: 3 }], null, null);
     expect(statementMark('m3').gen).not.toBe(mark.gen);
-    expect(dropStatementsAfter('m3', mark)).toEqual({ dropped: 0, left: 3 });
+    expect(dropStatementsAfter('m3', mark)).toEqual({ taken: [], left: 3 });
     expect(peekUnfoldedUserMessages('m3')).toHaveLength(3);
   });
 });
@@ -710,20 +765,20 @@ describe('2026-12-11 — what an evening close\'s record takes, by when it was s
     appendUnfoldedUserMessage('t1', 'Move today\'s strength session to tomorrow at 16:00.', 1_000);
     appendUnfoldedUserMessage('t1', 'No time on this one.');
     appendUnfoldedUserMessage('t1', 'Said after midnight.', 3_000);
-    expect(dropStatementsSaidBefore('t1', 2_000)).toEqual({ dropped: 1, left: 2 });
+    expect(dropStatementsSaidBefore('t1', 2_000)).toEqual({ taken: [{ text: 'Move today\'s strength session to tomorrow at 16:00.', at: 1_000 }], left: 2 });
     expect(peekUnfoldedUserMessages('t1')).toEqual(['No time on this one.', 'Said after midnight.']);
     // Again: nothing more to take.
-    expect(dropStatementsSaidBefore('t1', 2_000)).toEqual({ dropped: 0, left: 2 });
+    expect(dropStatementsSaidBefore('t1', 2_000)).toEqual({ taken: [], left: 2 });
   });
   it('a list it leaves empty goes, counters and all', () => {
     appendUnfoldedUserMessage('t2', 'Ran 5 km.', 1_000);
-    expect(dropStatementsSaidBefore('t2', 2_000)).toEqual({ dropped: 1, left: 0 });
+    expect(dropStatementsSaidBefore('t2', 2_000)).toEqual({ taken: [{ text: 'Ran 5 km.', at: 1_000 }], left: 0 });
     expect(peekUnfoldedUserMessages('t2')).toEqual([]);
     expect(statementMark('t2')).toEqual({ gen: 0, seq: 0 });
   });
   it('a list rebuilt after a restart knows when each was said, from its saved message', () => {
     restoreUnfoldedUserMessages('t3', [{ text: 'Move today\'s strength session.', ts: 1_000 }, { text: 'Later.', ts: 3_000 }], null, null);
-    expect(dropStatementsSaidBefore('t3', 2_000)).toEqual({ dropped: 1, left: 1 });
+    expect(dropStatementsSaidBefore('t3', 2_000)).toEqual({ taken: [{ text: 'Move today\'s strength session.', at: 1_000 }], left: 1 });
     expect(peekUnfoldedUserMessages('t3')).toEqual(['Later.']);
   });
 });
@@ -880,7 +935,7 @@ describe('D-343 §10.49 — the waiting line says first what the turn\'s writes 
     // A failed one: the answer opens with the host's notice that an attempt returned an error, as before.
     const failed = conversation([{ tool: 'episode.record', result: {}, write: true, held: true }, { tool: 'calendar.update', result: {}, write: true }]);
     await failed.send('Approved: Change a calendar event.', { held_results: [moved({ status: 'error', reason: 'execution_error', result: undefined })] });
-    expect(await replyOf(failed)).toMatch(new RegExp(`^An action attempt returned an error and did not confirm completion\\..*\\n\\n${WAITS.replace(/[.]/g, '\\.')}$`, 's'));
+    expect(await replyOf(failed)).toBe(`“Change a calendar event” ended with an error, so it may not have gone through. Check before you ask for it again.\n\n${WAITS}`);
     failed.db.close();
     const no = conversation([{ tool: 'episode.record', result: {}, write: true, held: true }, { tool: 'calendar.update', result: {}, write: true }]);
     await no.send('Declined: Change a calendar event.', { held_results: [moved({ status: 'error', reason: 'plan_cancelled', result: undefined })] });
@@ -892,12 +947,193 @@ describe('D-343 §10.49 — the waiting line says first what the turn\'s writes 
     read.db.close();
   });
 
+  // 2026-12-22 (§10.49 amended; the owner chose "Keep its questions") — case 1's year 2, part 2: the close's "Tell me if
+  //   you want it marked as reached", of the degree place offered, beside the day's record, went with the reply.
+  const OFFERED = 'Saturday\'s record is ready for your approval: the big shop, the walk and the run. I\'ve also put the '
+    + 'interview under Thursday 15 June, toward getting your place.\n\nThe college offering you a place, starting Monday '
+    + '9 October, is what that place pursuit was working toward. Tell me if you want it marked as reached, or left as it is.';
+  const PLACE = 'The college offering you a place, starting Monday 9 October, is what that place pursuit was working toward. '
+    + 'Tell me if you want it marked as reached, or left as it is.';
+  it('keeps what the held reply asked the owner, paragraph by paragraph, once, and nothing that says a write ran', () => {
+    // A question pointing back ("it") keeps the sentence before it in its paragraph; the paragraph of claims goes.
+    expect(heldRoundQuestions(OFFERED)).toEqual([PLACE]);
+    expect(heldRoundQuestions('Recorded below.\n- Did you do the Big shop?\n- And the cinema with Alex?\n'
+      + 'Did you do the Big shop? Say if you\'d rather the date were the October one.')).toEqual(
+      ['Did you do the Big shop?', 'And the cinema with Alex?', 'Say if you\'d rather the date were the October one.']);
+    // Three questions at most, a paragraph's kept sentences joined as they were.
+    expect(heldRoundQuestions('Shall I call it "done?" Let me know which. One. Two? Three? Four?'))
+      .toEqual(['Shall I call it "done?" Let me know which. Two?']);
+    expect(heldRoundQuestions('The day is ready for your approval.')).toEqual([]);
+    expect(heldRoundQuestions('')).toEqual([]);
+  });
+
+  it('a sentence saying the turn wrote something is dropped, as a question or as the one a question points back to', () => {
+    expect(heldRoundQuestions('I\'ve recorded your day — anything else? I have also moved the run, all right?')).toEqual([]);
+    expect(heldRoundQuestions('I\'ve put the walk down for today. Did you do it at 09:00?')).toEqual(['Did you do it at 09:00?']);
+    expect(heldRoundQuestions('Your day is recorded. The half now shows 9.5 km. Anything for next time?'))
+      .toEqual(['Anything for next time?']);
+    expect(heldRoundQuestions('The half marathon now reads 9.5 km. Did you run it all?')).toEqual(['Did you run it all?']);
+    // What is not so yet is no claim: kept for the question pointing back to it.
+    expect(heldRoundQuestions('Today\'s record is on hold for one thing: the Big shop. Did you do it, skip it, or should it be '
+      + 'left out?')).toEqual(['Today\'s record is on hold for one thing: the Big shop. Did you do it, skip it, or should it be '
+      + 'left out?']);
+    expect(heldRoundQuestions('Your day is not recorded yet. Did you do them?'))
+      .toEqual(['Your day is not recorded yet. Did you do them?']);
+    // A question naming what it asks about keeps nothing before it.
+    expect(heldRoundQuestions('The run counts toward the half. Is there anything to know about the run for next time?'))
+      .toEqual(['Is there anything to know about the run for next time?']);
+  });
+
+  it('a held round\'s question follows the waiting line, and the next turn reads it', async () => {
+    const c = conversation([{ tool: 'episode.record', result: {}, write: true, held: true, say: OFFERED },
+      { tool: 'fixture.lookup', result: { note: FACT } }]);
+    await c.send('They offered me a place!');
+    expect(await replyOf(c)).toBe(`${WAITS}\n\n${PLACE}`);
+    await c.send('Yes, mark it reached.');
+    expect(JSON.stringify(c.packets[1]![0]!.chat_tail)).toContain('Tell me if you want it marked as reached');
+    c.db.close();
+    // With nothing asked, the waiting line alone, as before.
+    const quiet = conversation([{ tool: 'episode.record', result: {}, write: true, held: true, say: 'Your day is ready.' }]);
+    await quiet.send('That was the day.');
+    expect(await replyOf(quiet)).toBe(WAITS);
+    quiet.db.close();
+  });
+
   it('a write of the turn\'s own that ran in an earlier round is said too', async () => {
     // The turn's first round moves the session (a write let through without asking), its second holds the day's record.
     const c = conversation([{ tool: 'calendar.update', result: { updated: true }, write: true, then: 'episode.record' },
       { tool: 'episode.record', result: {}, write: true, held: true }]);
     await c.send('Move it, then record the day.');
     expect(await replyOf(c)).toBe(`Done: Change a calendar event. ${WAITS}`);
+    c.db.close();
+  });
+});
+
+/** 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — the turn's own line names a pursuit's or a milestone's change as
+ *  its card does. On the wedding's evening it read "Waiting for your approval: Change a thing you own.", the owner having
+ *  just written "Mum cried", and at Christmas "Done: Change a thing you own." before the day's record. */
+describe('D-342 §81 — the turn\'s line names a milestone\'s ending as its card does', () => {
+  beforeEach(() => { __clearSessionBriefs(); __clearUnfoldedUserMessages(); });
+
+  const ENDING = { kind: 'asset', id: 'm-1', ended_as: 'reached' };
+  /** The host's read of the record (`workTitleLabels`): m-1 is a milestone. */
+  const titleLabels = (tool: string, args: unknown): ApprovalValueLabels | undefined =>
+    tool === 'work.update' && (args as { id?: unknown }).id === 'm-1' ? { kind: { asset: 'Milestone' } } : undefined;
+  const replyOf = async (c: { store: ChatStore; sid: string }): Promise<string | undefined> =>
+    (await c.store.listMessagePage(c.sid, 50)).messages.filter((m) => m.role === 'assistant').at(-1)?.content;
+  const ON = 'Once you answer it, this conversation carries on by itself.';
+
+  it('waits for "Mark a milestone reached"; with no names from the host, the call\'s arguments still say a pursuit\'s', async () => {
+    const named = conversation([{ tool: 'work.update', args: ENDING, result: {}, write: true, held: true }], { titleLabels });
+    await named.send('That\'s the wedding milestone reached!');
+    expect(await replyOf(named)).toBe(`Waiting for your approval: Mark a milestone reached. ${ON}`);
+    named.db.close();
+    const unnamed = conversation([{ tool: 'work.update', args: ENDING, result: {}, write: true, held: true }]);
+    await unnamed.send('That\'s the wedding milestone reached!');
+    expect(await replyOf(unnamed)).toBe(`Waiting for your approval: Mark a pursuit reached. ${ON}`);
+    unnamed.db.close();
+  });
+
+  it('the turn after the yes says the milestone\'s ending is done, then that the day\'s record waits', async () => {
+    const c = conversation([{ tool: 'episode.record', result: {}, write: true, held: true }, { tool: 'work.update', result: {}, write: true }],
+      { titleLabels });
+    await c.send('Approved: Mark a milestone reached.',
+      { held_results: [call('work.update', { updated: true }, { args: ENDING, started_at: 3, completed_at: 4 })] });
+    expect(await replyOf(c)).toBe(`Done: Mark a milestone reached. Waiting for your approval: Record your day. ${ON}`);
+    c.db.close();
+  });
+});
+
+// 2026-12-19 (D-347 §13; the owner: "look into One evening brief of yours also hit the cap") — case 1's check-in 5 searched
+//   the catalog once, and its 66,962 characters rode raw, unused, in each evening's calls for 11 weeks, until check-in 16's
+//   evening fold read them and was cut at 16,000 tokens.
+describe('D-347 §13 — a catalog search rides to the next turn and no further, and no closing fold reads it', () => {
+  beforeEach(() => { __clearSessionBriefs(); __clearUnfoldedUserMessages(); });
+  const CATALOG = { query: 'keep a preference', match_count: 1,
+    matches: [{ recipe_slug: 'fixture.prefs', description: 'Keep a preference.', args_schema: {} }] };
+  const searched = (packet: Record<string, unknown> | undefined): boolean =>
+    JSON.stringify(packet?.prior_tool_calls ?? []).includes('fixture.prefs');
+
+  it('a catalog search, and one the turn opened with, told by when it started', () => {
+    const carriedIn = [call('tools.search', CATALOG, { started_at: 10 }), call('fixture.lookup', { note: FACT }, { started_at: 11 })];
+    const spent = spentCatalogSearch(carriedIn);
+    expect([isCatalogSearch(carriedIn[0]!), isCatalogSearch(carriedIn[1]!)]).toEqual([true, false]);
+    // The one carried in, or a copy of it; not this turn's own, nor another result carried in.
+    expect([spent({ ...carriedIn[0]! }), spent(call('tools.search', CATALOG, { started_at: 20 })), spent(carriedIn[1]!)])
+      .toEqual([true, false, false]);
+  });
+
+  it('rides to the next turn, which reads it, and to none after it', async () => {
+    const c = conversation([{ tool: 'tools.search', result: CATALOG }, { tool: 'fixture.lookup', result: { note: FACT } },
+      { tool: 'fixture.other', result: { note: 'The levy is 318 units.' } }]);
+    await c.send('Find a way to keep a preference.');
+    expect(c.carryTrail(0)).toEqual(['carried_raw']);
+    expect(await c.store.readSessionCarry!(c.sid)).toContain('fixture.prefs');
+    await c.send('Look up the retainer.');
+    expect(searched(c.packets[1]![0])).toBe(true);
+    const carried = await c.store.readSessionCarry!(c.sid) ?? '';
+    expect(carried).toContain('274 units');
+    expect(carried).not.toContain('fixture.prefs');
+    await c.send('Now look up the levy.');
+    expect(searched(c.packets[2]![0])).toBe(false);
+    expect(JSON.stringify(c.packets[2]![0]!.prior_tool_calls)).toContain('274 units');
+    expect(c.briefs()).toBe(0);
+    c.db.close();
+  });
+
+  it('the stored carry drops it as the next turn reads it, though that turn makes no call', async () => {
+    const c = conversation([{ tool: 'tools.search', result: CATALOG }, { tool: 'tools.search', result: CATALOG },
+      { tool: 'fixture.lookup', result: { note: FACT } }]);
+    await c.send('Find a way to keep a preference.');
+    // Its planned call is in its packet already: the turn answers without one, and runs no closing block.
+    await c.send('Which one was it?');
+    expect(c.packets[1]).toHaveLength(1);
+    expect(searched(c.packets[1]![0])).toBe(true);
+    expect(await c.store.readSessionCarry!(c.sid)).toBeNull();
+    await c.send('Look up the retainer.');
+    expect(searched(c.packets[2]![0])).toBe(false);
+    c.db.close();
+  });
+
+  it('the fold that closes a turn reads no catalog search, and nothing of it rides after', async () => {
+    // No window is learned here, so the threshold is 80% of the stand-in's: the report alone passes it.
+    const large = { note: 'A long report.', text: 'x'.repeat(2 * UNLEARNED_BUDGET_TOKENS) };
+    const c = conversation([{ tool: 'tools.search', result: CATALOG, then: 'fixture.report' }, { tool: 'fixture.report', result: large }]);
+    await c.send('Find a way to keep a preference, and read the long report.');
+    expect(c.carryTrail(0)).toEqual(['carry_due']);
+    expect(c.briefs()).toBe(1);
+    const since = JSON.stringify(c.briefPackets[0]!.tool_results_since);
+    expect(since).toContain('A long report.');
+    expect(since).not.toContain('fixture.prefs');
+    expect(await c.store.readSessionCarry!(c.sid)).toBeNull();
+    c.db.close();
+  });
+
+  it('is nothing to close: where no carry is kept, a turn that only searched the catalog runs no fold', async () => {
+    const c = conversation([{ tool: 'tools.search', result: CATALOG }], { carry: false });
+    await c.send('Find a way to keep a preference.');
+    expect(c.packets[0]!.length).toBeGreaterThan(1);
+    expect(c.briefs()).toBe(0);
+    // Nothing lost, so no gap declared: counted as something to fold, it would be one the fold could not hold.
+    expect(c.trails[0]!.filter((d) => /^(nothing_to_close|carry_incomplete|capture_failed)/.test(d)).map((d) => d.split(':')[0]))
+      .toEqual(['nothing_to_close']);
+    c.db.close();
+  });
+
+  it('a turn that takes a held fold over is given what that turn held, without the catalog search it had read', async () => {
+    // A source read never rides raw (§ 3), so the turn that reads one closes with a fold; it is held here, and the next
+    //   turn takes it over, the results riding to it raw.
+    const c = conversation([{ tool: 'tools.search', result: CATALOG }, { tool: 'work.read', result: { note: FACT } },
+      { tool: 'fixture.lookup', result: { note: 'The levy is 318 units.' } }], { holdBriefs: true });
+    await c.send('Find a way to keep a preference.');
+    const second = c.send('Read the retainer.');
+    await vi.waitFor(() => expect(c.briefs()).toBe(1));
+    expect(JSON.stringify(c.briefPackets[0]!.tool_results_since)).not.toContain('fixture.prefs');
+    const third = c.send('And the levy?');
+    await vi.waitFor(() => expect(c.packets[2]!.length).toBeGreaterThan(0));
+    c.releaseBriefs(); await third; await second;
+    expect(JSON.stringify(c.packets[2]![0]!.prior_tool_calls)).toContain('274 units');
+    expect(searched(c.packets[2]![0])).toBe(false);
     c.db.close();
   });
 });

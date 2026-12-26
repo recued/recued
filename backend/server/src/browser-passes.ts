@@ -11,6 +11,7 @@
  *  is untouched: a pass not kept is friction (the next write asks), never harm. */
 
 import {
+  browserCodePassKey,
   browserPassActsOf,
   browserPassElementOf,
   browserPassHostOf,
@@ -154,6 +155,40 @@ export const recordBrowserPassAnswer = (
   if (suggested && deps?.preflightNotifier !== undefined) {
     void deps.preflightNotifier.notify(browserPassSuggestedNotice(offer.key,
       offer.browser_name !== undefined ? { name: offer.browser_name } : undefined)).catch(() => undefined);
+  }
+};
+
+/** D-423 P3c — keep "Always allow codes from <sender> here", said where a step waited for the code. `answer` names that
+ *  question, so an answer told twice gives one pass. */
+export const allowCodesFrom = (
+  store: BrowserPassStore | undefined,
+  offer: BrowserPassOffer,
+  sender: string,
+  answer: string,
+  now: number = Date.now(),
+): void => {
+  try {
+    store?.grantForDecision({ approval_ref: JSON.stringify(['browser_secret', answer]), offer: { ...offer, key: browserCodePassKey(offer.key, sender) }, kind: 'always', now });
+  } catch (error) {
+    console.warn(`[browser-passes] the pass for sign-in codes on ${offer.host} was not kept: `
+      + (error instanceof Error ? error.message : String(error)));
+  }
+};
+
+/** D-423 P3b — the live pass for this key in this conversation, its use not counted: what a question offers, and says, goes
+ *  by it. One that cannot be read does not stand. */
+export const standingBrowserPass = (
+  store: BrowserPassStore | undefined,
+  key: BrowserPassKey,
+  channel_session_id: string | undefined,
+  now: number = Date.now(),
+): BrowserPassRow | undefined => {
+  if (store === undefined) return undefined;
+  const hash = browserPassKeyHash(key);
+  try {
+    return store.listPasses(now).find((pass) => pass.key_hash === hash && (pass.kind === 'always' || pass.channel_session_id === channel_session_id));
+  } catch {
+    return undefined;
   }
 };
 

@@ -73,6 +73,25 @@ beforeEach(() => {
 });
 afterEach(() => { db.close(); });
 
+describe('who wrote, in followed work', () => {
+  it('is the name an email gives beside its address, for the owner alone: the AI that reviews the work reads the address', async () => {
+    const seeded = mail.get('seed')!;
+    mail.set('seed', { ...seeded, hot_fields: { ...seeded.hot_fields, sender_name: 'Grace Miller' } });
+    const created = await follow();
+    expect(created.sources.map(({ record_id, from, sender_name }) => ({ record_id, from, sender_name }))).toEqual([
+      { record_id: 'coworker', from: 'client@example.test', sender_name: undefined },
+      { record_id: 'seed', from: 'client@example.test', sender_name: 'Grace Miller' },
+    ]);
+    // One row for the conversation, by its first match.
+    expect(service.search('Acme').emails).toMatchObject([{ record_id: 'seed', from: 'client@example.test', sender_name: 'Grace Miller' }]);
+    const reviewed = await service.review(created.work.id, created.work.revision);
+    expect(reviewed.work.brief).not.toBeNull();
+    const told = JSON.stringify(ai.mock.calls);
+    expect(told).toContain('client@example.test');
+    expect(told).not.toContain('Grace Miller');
+  });
+});
+
 describe('deleting followed work', () => {
   it('removes the workbook and its reviewed sources after a revision check; following again starts new work', async () => {
     const created = await follow();
@@ -155,6 +174,16 @@ describe('stored workbooks are bound to their rows', () => {
 });
 
 describe('a locked server', () => {
+  it('withholds a page if the server locks while the summaries are being opened', async () => {
+    await follow();
+    const open = codec.open.bind(codec);
+    vi.spyOn(codec, 'open').mockImplementationOnce(async sealed => {
+      const record = await open(sealed);
+      unlocked = false;
+      return record;
+    });
+    await expect(service.list()).rejects.toMatchObject({ code: 'server_locked' });
+  });
   it('names followed work, while pre-approval keeps its own message', async () => {
     const created = await follow();
     unlocked = false;

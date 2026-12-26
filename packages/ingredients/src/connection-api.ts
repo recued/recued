@@ -119,6 +119,9 @@ import {
 import { assertUrlSafe, composeApiUrl, interpolateUrl, UrlRefInvalidError } from './url-template.js';
 import { CrossOriginRedirectError, fetchOriginPinned } from './origin-pinned-fetch.js';
 import { parseChunkedWalkInput, runChunkedUpload } from './chunked-upload-runner.js';
+import { connectionAuthSecrets } from './connection-auth-secrets.js';
+import { hideValues } from './hide-values.js';
+import { graphqlRefusal } from './graphql-refusal.js';
 import {
   discardResponseBody,
   readBoundedResponseBytes,
@@ -1181,37 +1184,89 @@ export const injectConnectionApiAuth = (
   );
 };
 
+/** What an app says when it refuses a call fits in this many characters, read from at most this much of its answer. */
+const REFUSAL_REASON_MAX_CHARS = 300;
+const REFUSAL_BODY_MAX_BYTES = 64 * 1024;
+
+/** What stands at the end of a path in an answer, or undefined where the answer does not go that far. */
+const within = (body: unknown, ...path: ReadonlyArray<string | number>): unknown =>
+  path.reduce<unknown>((at, step) => (Array.isArray(at) || isRecord(at) ? (at as Record<string | number, unknown>)[step] : undefined), body);
+
+/** The sentence in a refusal's body, wherever the app keeps it: `message` (n8n, HubSpot, GitHub), `error.message` (Google,
+ *  Stripe), a list of errors (Salesforce), errors by field (Shopify), `description` (Telegram), `detail` (RFC 9457), a
+ *  `Detail` in a `Fault` (QuickBooks), one for each record that was sent (Xero), or plain text. */
+const refusalWords = (body: unknown): string | undefined => {
+  if (typeof body === 'string') return body;
+  if (Array.isArray(body)) return refusalWords(body[0]);
+  if (!isRecord(body)) return undefined;
+  const { error, errors } = body;
+  const [field, wrong] = isRecord(errors) ? Object.entries(errors)[0] ?? [] : [];
+  const fieldWords = refusalWords(wrong);
+  // QuickBooks' `Message` and Xero's outer one only name the kind of error. Its `Detail` ends in " : null" where it has no more to say.
+  const detail = within(body, 'Fault', 'Error', 0, 'Detail');
+  const found = [typeof detail === 'string' ? detail.replace(/\s*:\s*null$/u, '') : undefined, within(body, 'Fault', 'Error', 0, 'Message'),
+    within(body, 'Elements', 0, 'ValidationErrors', 0, 'Message'),
+    isRecord(error) ? error.message : undefined, body.message, body.error_description, body.description, body.detail,
+    fieldWords !== undefined ? `${field}: ${fieldWords}` : isRecord(errors) ? undefined : refusalWords(errors),
+    body.title, body.msg, error, body.Detail, body.Message];
+  return found.find((text): text is string => typeof text === 'string' && text.trim().length > 0);
+};
+
+/** The app's own reason for refusing a call, on one line, or undefined when it gave none a person could use.
+ *
+ *  ⛔ WITHOUT IT NOBODY CAN ACT ON A REFUSAL. n8n answers *"Cannot delete a published workflow. Unpublish it before
+ *  deleting."*; the owner and their AI read "n8n returned 409 Conflict". Never a web page, and never the call's own
+ *  credentials. Read inside the call's own time limit; a body that cannot be read leaves the refusal as it was.
+ *  ⚠ Model-facing (chat-prompt log): the app's words, as any result of its is. */
+const refusalReason = async (response: Response, auth: ConnectionAuth): Promise<string | undefined> => {
+  const type = response.headers.get('content-type') ?? '';
+  if (!/json|text\/plain/iu.test(type)) return undefined;
+  let words: string | undefined;
+  try {
+    const { text } = await readBoundedResponseText(response, REFUSAL_BODY_MAX_BYTES);
+    words = refusalWords(/json/iu.test(type) ? JSON.parse(text) as unknown : text);
+  } catch {
+    return undefined;
+  }
+  if (words === undefined) return undefined;
+  // Blanked before the cut, or a credential across the cut would leave its first half.
+  const line = hideValues(words, connectionAuthSecrets(auth)).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim();
+  const chars = [...line];
+  // "404 Not Found: Not Found" says it twice.
+  return line === '' || line.toLowerCase() === response.statusText.toLowerCase() ? undefined
+    : chars.length <= REFUSAL_REASON_MAX_CHARS ? line : `${chars.slice(0, REFUSAL_REASON_MAX_CHARS - 1).join('')}…`;
+};
+
 /** Map an HTTP response to the right error code per spec § 4.1
  *  + the existing executeHTTP convention (D-040). For write-tier
  *  calls, 5xx becomes `ACTION_DELIVERY_UNCERTAIN` because the
  *  server may have committed before the ack failed; the user must
  *  verify in-system before retrying. */
-const classifyHttpError = (
+const classifyHttpError = async (
   response: Response,
   slug: string,
   isWrite: boolean,
-): void => {
+  auth: ConnectionAuth,
+  redirected: boolean,
+): Promise<void> => {
   if (response.ok) return;
   const status = response.status;
+  // `refused`: the app answered this request and said no, so nothing was done. Not a 408 (the request did not arrive
+  // whole), nor an answer behind a redirect (a POST may have done its work and sent the reader to a page that is gone).
+  const refused = status >= 400 && status < 500 && status !== 408 && !redirected ? { refused: true } : {};
+  const said = status < 500 && status !== 429 ? await refusalReason(response, auth) : undefined;
+  const returned = `${slug} returned ${[status, response.statusText].filter(Boolean).join(' ')}${said !== undefined ? `: ${said}` : ''}`;
   if (status === 401 || status === 403) {
-    throw new IngredientError(
-      'OAUTH_EXPIRED',
-      `${slug} returned ${status} ${response.statusText}`,
-      { status },
-    );
+    throw new IngredientError('OAUTH_EXPIRED', returned, { status, ...refused });
   }
   if (status === 404) {
-    throw new IngredientError(
-      'API_NOT_FOUND',
-      `${slug} returned 404 ${response.statusText}`,
-      { status },
-    );
+    throw new IngredientError('API_NOT_FOUND', returned, { status, ...refused });
   }
   if (status === 429) {
     throw new IngredientError(
       'API_RATE_LIMITED',
       `${slug} rate limited (429)`,
-      { status },
+      { status, ...refused },
     );
   }
   if (status >= 500) {
@@ -1228,11 +1283,7 @@ const classifyHttpError = (
       { status },
     );
   }
-  throw new IngredientError(
-    'NETWORK_ERROR',
-    `${slug} returned ${status} ${response.statusText}`,
-    { status },
-  );
+  throw new IngredientError('NETWORK_ERROR', returned, { status, ...refused });
 };
 
 /** Quote only plain JSON integer literals that JavaScript cannot represent
@@ -2449,6 +2500,8 @@ export const createConnectionApiHandler = (
      *  problem. */
     const attempt = async (): Promise<{
       readonly response: Response;
+      /** The answer came from another address than the one the call went to. */
+      readonly redirected: boolean;
       finish(): void;
     }> => {
       await deps.beforeRequest?.(call, {
@@ -2484,7 +2537,7 @@ export const createConnectionApiHandler = (
           body: body as BodyInit | undefined,
           signal: controller.signal,
         }, baseOrigin);
-        return { response, finish };
+        return { response, finish, redirected: response.url !== '' && response.url !== url.toString() };
       } catch (e) {
         finish();
         if (e instanceof IngredientError) throw e;
@@ -2610,7 +2663,7 @@ export const createConnectionApiHandler = (
     // ────────────── status classification + body parse ──────────────
     if (response.status === 401 || response.status === 403) await observe('auth_failed', liveAuth);
     else if (response.status === 429 || response.status >= 500) await observe('unreachable', liveAuth);
-    classifyHttpError(response, call.slug, isWrite);
+    await classifyHttpError(response, call.slug, isWrite, liveAuth, pending.redirected);
 
     // SMB-finance slice 3 — response_capture (storage-gdrive `file.download`):
     // read the raw response BODY rather than JSON/text-parsing it, and return
@@ -2655,6 +2708,19 @@ export const createConnectionApiHandler = (
       own(params, '__rc_json_unsafe_integers') === 'string',
     );
     const result = parsed.value;
+    // D-428 §5.3 — GraphQL can answer with errors on HTTP 200. As in refusalReason, remove
+    // this request's credentials before the gateway quotes or cuts any of the messages.
+    const query = own(params, 'body.query');
+    if (typeof query === 'string' && isRecord(result)) {
+      const errors = [result.errors, graphqlRefusal(result, query)].flat().filter(isRecord);
+      const keys = errors.length > 0 ? connectionAuthSecrets(liveAuth) : [];
+      const clean = (said: unknown): unknown => typeof said === 'string' ? hideValues(said, keys) : said;
+      for (const error of errors) {
+        for (const key of ['message', 'field', 'path']) {
+          if (Object.hasOwn(error, key)) error[key] = Array.isArray(error[key]) ? error[key].map(clean) : clean(error[key]);
+        }
+      }
+    }
     const declaredLen = response.headers.get('content-length');
     const bytesIn = declaredLen !== null && Number.isFinite(Number(declaredLen))
       ? Number(declaredLen)

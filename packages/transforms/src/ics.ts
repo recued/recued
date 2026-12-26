@@ -156,6 +156,9 @@ export interface IcsParseOptions {
   /** The owner's own addresses, for `you` and `others_count`. */
   readonly addresses?: readonly string[];
   readonly collectDuplicateUids?: boolean;
+  /** How many events to read, for a reader that takes more than
+   *  `ICS_MAX_EVENTS`: a school year has an event for each lesson. */
+  readonly maxEvents?: number;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -1068,7 +1071,7 @@ export const parseIcs = (input: string | Uint8Array, opts: IcsParseOptions = {})
           seenUids.add(uid);
         }
       }
-      if (events.length >= ICS_MAX_EVENTS) continue;
+      if (events.length >= (opts.maxEvents ?? ICS_MAX_EVENTS)) continue;
       const event = readEvent(component, ctx, mine, problems);
       if (event !== null) events.push(event);
     }

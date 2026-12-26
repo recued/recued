@@ -17,6 +17,7 @@
  *  its closing `}}` — the math tests below are the proof that subtraction is untouched.
  */
 import { describe, expect, it } from 'vitest';
+import { resolveValue } from '@recued/contracts';
 import { getTransform } from '../index.js';
 
 const map = getTransform('map')!;
@@ -31,6 +32,27 @@ const ROW = {
   a: 10, b: 4, plain: '250', 'odd-num': '30000',
   nested: { 'sub-key': 'deep' }, list: [{ 'inner-key': 'x' }],
 };
+
+describe('map expression — a name is read as a run reads it', () => {
+  // The pattern a map had for names was too narrow three times: a hyphen, a number first, and a column with a space in it.
+  const COLUMNS = ['First name', 'Größe', 'from/to', 'a:b', 'who?', '@type', 'price (€)', 'e-mail', '0', 'net total.Q1 2026'];
+  const deep = (name: string, value: unknown): Record<string, unknown> =>
+    name.split('.').reduceRight<unknown>((inner, key) => ({ [key]: inner }), value) as Record<string, unknown>;
+
+  it.each(COLUMNS)('%j: alone, in a text, with a format, in arithmetic and with a filter', (name) => {
+    const row = deep(name, 1250), entry = (text: string) => resolveValue(text, { vault: {}, config: {}, context: {}, meta: {}, step: {}, item: row });
+    for (const text of [`{{item.${name}}}`, `{{ item.${name} }}`, `Is {{item.${name}}}.`, `Is {{item.${name}:number}}.`, `{{item.${name}:number}}`]) {
+      expect(run(text, [row]), text).toEqual([entry(text)]);
+    }
+    expect(run(`Is {{item.${name}}}.`, [row])).toEqual(['Is 1250.']);
+    expect(run(`{{item.${name}}} * 2`, [row])).toEqual([2500]);
+    expect(run(`{{item.${name} | number}}`, [deep(name, '30')])).toEqual([30]);
+  });
+
+  it('what names nothing of the entry stays as it is', () => {
+    for (const text of ['{{items.a}}', '{{other}} and {{item', 'item.a', 'Is {{item.a | number}}.']) expect(run(text, [{ a: 1 }]), text).toEqual([text]);
+  });
+});
 
 describe('map expression — kebab-case item keys', () => {
   it('resolves a hyphenated key instead of emitting the template', () => {
@@ -76,6 +98,11 @@ describe('map expression — the math path is unaffected by the widening', () =>
     expect(run('{{item.a}} / {{item.b}}', [ROW])).toEqual([2.5]);
     expect(run('{{item.a}} * {{item.b}}', [ROW])).toEqual([40]);
     expect(run('{{item.a}} + {{item.b}}', [ROW])).toEqual([14]);
+  });
+
+  it('a ref with a format is text, so nothing is worked out around it', () => {
+    expect(run('{{item.a:number}} * {{item.b}}', [ROW])).toEqual(['10 * 4']);
+    expect(run('{{item.a:currency}} / 2', [ROW])).toEqual(['$10.00 / 2']);
   });
 
   it('the plain-key coercion path did not regress', () => {

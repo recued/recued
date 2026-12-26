@@ -27,6 +27,7 @@ export interface SeedEvent {
   /** Defaults to the first calendar. */
   calendar?: string;
   attendees?: CanonicalEvent['attendees'];
+  organizer?: CanonicalEvent['organizer'];
   location?: string;
   /** Stored as days: `start_at` a UTC midnight, `minutes` whole days. */
   is_all_day?: boolean;
@@ -81,6 +82,7 @@ export const createTestCalendarStack = async (opts: {
         end_at: event.start_at + (event.minutes ?? 30) * 60_000, timezone: 'UTC', is_all_day: event.is_all_day === true,
         status: 'confirmed', created_at: 1, updated_at: 1,
         ...(event.attendees ? { attendees: event.attendees } : {}),
+        ...(event.organizer ? { organizer: event.organizer } : {}),
         ...(event.location ? { location: event.location } : {}),
       } as CanonicalEvent,
       size_bytes: 0,

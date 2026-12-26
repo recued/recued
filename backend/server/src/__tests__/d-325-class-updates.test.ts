@@ -419,6 +419,27 @@ describe('D-325 class update scan', () => {
     expect(f.work.readAsset('a')?.settings.class_version).toBe(4);
   });
 
+  it('offers a smoke alarm kept with the yearly test the monthly one, in plain words, and changes nothing before the yes', async () => {
+    const f = fixture(); const now = f.service.classes.get('smoke_alarm')!;
+    // As the type's first version made it: once a year, announced a month before.
+    const yearly = now.rules.map(rule => rule.id !== 'service' ? rule : { ...rule,
+      when: { kind: 'interval' as const, field: 'last_tested_on', every: { amount: 12, unit: 'months' as const } },
+      schedule: { ...rule.schedule, before: [{ amount: 1, unit: 'months' as const }] } });
+    const kept = (id: string, patch: { pinned?: boolean } = {}) => f.put(id, { class_id: 'smoke_alarm', ...structuredClone(now.fields), dates: { last_tested_on: '2026-10-01' },
+      settings: { class_version: 1, class_rule_ids: ['service', 'battery'] }, rules: yearly.map(rule => rule.id === 'service' ? { ...rule, ...patch } : rule) });
+    kept('hall'); kept('landing', { pinned: true });
+    await f.read();
+    const every = (id: string) => (f.work.readAsset(id)!.rules.find(rule => rule.id === 'service')!.when as { every: unknown }).every;
+    expect([every('hall'), every('landing')]).toEqual([{ amount: 12, unit: 'months' }, { amount: 12, unit: 'months' }]);
+    const offer = (id: string) => f.offers().find(row => row.payload.asset_id === id)!;
+    expect(offer('hall').explanation).toBe('The type Smoke or CO alarm has changed. Accept to use what it brings now.\n'
+      + 'Test alarm: 1 month after last tested on; remind on the day, then every 1 month\n'
+      + 'Replace alarm battery: when battery low is reported; remind on the day, then every 1 month');
+    expect(offer('landing').explanation).toContain('Accept to use what it brings now. The reminder you changed yourself stays as it is.\n');
+    await f.service.command({ action: 'proposal.accept', ids: [offer('hall').id, offer('landing').id] }, owner);
+    expect([every('hall'), every('landing')]).toEqual([{ amount: 1, unit: 'months' }, { amount: 12, unit: 'months' }]);
+  });
+
   for (const change of ['new-version', 'removed-preset'] as const) it(`rejects acceptance after ${change} without another refresh`, async () => {
     const f = fixture(); f.service.classes.register(preset()); f.put('subject', { class_id: 'fixture_class' });
     await f.read(); const offer = f.offers()[0]!; const current = f.work.readAsset('subject');

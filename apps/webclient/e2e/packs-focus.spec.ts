@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import { clickActionGlyph } from './helpers/action-glyph.js';
 
@@ -18,6 +18,9 @@ const PACK_DIALOG = 'data-recued-packs-dialog';
 const PACK_DIALOG_INSTALL = 'data-recued-packs-dialog-install';
 const PACK_DIALOG_CANCEL = 'data-recued-packs-dialog-cancel';
 const PACK_DIALOG_PERMISSION = 'data-recued-packs-dialog-permission';
+
+/** The page of an installed pack with recipes opens on Use, also while they load; Delete is under Manage. */
+const openManage = (page: Page): Promise<void> => page.getByRole('tab', { name: 'Manage', exact: true }).click();
 
 let rigScript = '';
 
@@ -352,6 +355,7 @@ test('Packs transfers focus through Delete reveal and Cancel', async ({ page }) 
   const card = page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`);
   await card.focus();
   await page.keyboard.press('Enter');
+  await openManage(page);
 
   const deleteButton = page.locator(`[${PACK_DELETE}="${PACK_SLUG}"]`);
   await deleteButton.focus();
@@ -373,6 +377,7 @@ test('Packs transfers focus through Delete reveal and Cancel', async ({ page }) 
 test('Packs glyphs retain Delete confirmation and submit removal once', async ({ page }) => {
   await page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`).focus();
   await page.keyboard.press('Enter');
+  await openManage(page);
   const remove = page.locator(`[${PACK_DELETE}="${PACK_SLUG}"]`);
   const confirm = page.locator(`[${PACK_DELETE_CONFIRM}="${PACK_SLUG}"]`);
   await clickActionGlyph(page, remove);
@@ -399,6 +404,7 @@ test('Packs keeps Confirm focused while deleting and lands on Install', async ({
   const card = page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`);
   await card.focus();
   await page.keyboard.press('Enter');
+  await openManage(page);
 
   await page.locator(`[${PACK_DELETE}="${PACK_SLUG}"]`).click();
   const confirmButton = page.locator(
@@ -430,6 +436,7 @@ test('Packs restores Confirm focus when deleting fails', async ({ page }) => {
   const card = page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`);
   await card.focus();
   await page.keyboard.press('Enter');
+  await openManage(page);
 
   await page.locator(`[${PACK_DELETE}="${PACK_SLUG}"]`).click();
   const confirmButton = page.locator(
@@ -494,7 +501,7 @@ test('Packs preserves the active permission while Install consent repaints', asy
   await expect(permission).toBeFocused();
 });
 
-test('Packs keeps Install focused while submitting and lands on Delete', async ({ page }) => {
+test('Packs keeps Install focused while submitting and lands on Use', async ({ page }) => {
   const card = page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`);
   await card.focus();
   await page.keyboard.press('Enter');
@@ -524,7 +531,7 @@ test('Packs keeps Install focused while submitting and lands on Delete', async (
       __packsFocusRig: { finishInstall(): void };
     }).__packsFocusRig.finishInstall();
   });
-  await expect(page.locator(`[${PACK_DELETE}="${PACK_SLUG}"]`)).toBeFocused();
+  await expect(page.getByRole('tab', { name: 'Use', exact: true })).toBeFocused();
 });
 
 test('Packs restores Install focus when submission fails', async ({ page }) => {

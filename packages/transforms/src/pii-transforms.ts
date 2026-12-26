@@ -3,13 +3,13 @@
  *
  * The recipe-callable unified path for the reversible PII alias comfort layer.
  * They wrap the SAME alias substrate (`aliasFields` / `scanContent` /
- * `restoreArgs`) the chat-mode Gateway egress aliaser uses (D-167 P1), but the
+ * `restoreArgsWithAuthority`) the chat-mode Gateway egress aliaser uses (D-167 P1), but the
  * ledger lives in a pure-RAM run-local store (`PiiLedgerStore`) keyed by an
  * opaque `ledger_handle` rather than a session. A recipe opts in explicitly by
  * tagging fields on the `pii-protect` step — `MetaField.privacy` is never
  * inspected here; the recipe author chooses which fields are PII.
  *
- *   pii-protect: { data, fields? }        → { aliased, ledger_handle }
+ *   pii-protect: { data, fields?, known? } → { aliased, ledger_handle }
  *   pii-restore: { data, ledger_handle }  → { restored }
  *
  * A recipe replaces a `hash_replace` / `hash_restore` pair with `pii-protect` /
@@ -30,9 +30,11 @@ import type { PiiAliasableData, PiiFieldTag } from '@recued/contracts';
 import {
   aliasFields,
   aliasFieldsBatch,
+  hideNamesSaidAlone,
   scanContent,
   preScanReservePii,
-  restoreArgs,
+  derivePiiRestoreAuthority,
+  restoreArgsWithAuthority,
   getFallbackPiiLedgerStore,
   type Ledger,
   type PiiLedgerStore,
@@ -56,19 +58,19 @@ const resolveStore = (ctx: TransformContext): PiiLedgerStore =>
  *  let raw PII reach the LLM under the illusion of protection. The recipe
  *  validator's `pii_protect_bad_field_tag` error catches this statically too;
  *  this is the runtime backstop for a tag that only resolves at run time. */
-const requireFieldTags = (raw: unknown): PiiFieldTag[] => {
+const requireFieldTags = (raw: unknown, name = 'fields'): PiiFieldTag[] => {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) {
-    throw new Error('pii-protect `fields` must be an array of { path, kind } tags');
+    throw new Error(`pii-protect \`${name}\` must be an array of { path, kind } tags`);
   }
   return raw.map((f, i) => {
     if (!f || typeof f !== 'object' || Array.isArray(f)) {
-      throw new Error(`pii-protect fields[${i}] must be a { path, kind } object`);
+      throw new Error(`pii-protect ${name}[${i}] must be a { path, kind } object`);
     }
     const path = (f as { path?: unknown }).path;
     const kind = (f as { kind?: unknown }).kind;
     if (typeof path !== 'string' || path.length === 0) {
-      throw new Error(`pii-protect fields[${i}] needs a non-empty 'path' string`);
+      throw new Error(`pii-protect ${name}[${i}] needs a non-empty 'path' string`);
     }
     if (!isEntityFieldPrivacy(kind)) {
       // Do NOT echo the kind VALUE: transform params are resolved before the
@@ -77,7 +79,7 @@ const requireFieldTags = (raw: unknown): PiiFieldTag[] => {
       // validator (which sees the static literal, not resolved data) is free to
       // name the value.
       throw new Error(
-        `pii-protect fields[${i}] has a kind outside the 9 privacy kinds `
+        `pii-protect ${name}[${i}] has a kind outside the 9 privacy kinds `
         + '(email/name/org/phone/address/url/external_id/account_id/content)',
       );
     }
@@ -119,6 +121,14 @@ export const piiProtect: TransformFn = (p, ctx) => {
   // `aliasFieldsBatch` (a batch invokes the per-element aliasers repeatedly).
   const scanned = preScanReservePii(ledger, data).value;
 
+  // `known`: `{ data, fields }`, what else a `content` text can have a name from — the senders of the mails a line was made
+  // of. It only tells the ledger what to look for, and goes on nowhere.
+  let around: unknown;
+  if (p.known !== undefined && p.known !== null) {
+    const known = p.known as { data?: unknown; fields?: unknown };
+    around = aliasFields(ledger, { data: known.data }, requireFieldTags(known.fields, 'known.fields').map((tag) => ({ ...tag, path: `data.${tag.path}` })));
+  }
+
   // A top-level array is a D-162 batch — one shared ledger across items, so
   // identical real values across items collapse to one alias number; `fields`
   // paths are relative to EACH element. `aliasFieldsBatch` runs a list-wide
@@ -127,9 +137,14 @@ export const piiProtect: TransformFn = (p, ctx) => {
   // single value is aliased directly. A `content` tag is also matched against
   // the host's known values (`ctx.piiKnownValues`, D-316 amendment); if that
   // match cannot complete, this throws before anything is emitted.
-  const aliased = Array.isArray(scanned)
+  const whole = Array.isArray(scanned)
     ? aliasFieldsBatch(ledger, scanned, fields, undefined, ctx.piiKnownValues)
     : protectUnit(ledger, scanned, fields, ctx.piiKnownValues);
+  // "Marcus: I'll send it" beside an attendee called Marcus Reyes.
+  const aliased = hideNamesSaidAlone(ledger, whole, fields, around);
+
+  // A bare `Person3` in the answer is then the `pii.Person3` this text showed, unless the text says "Person3" itself.
+  ledger.unprefixed = derivePiiRestoreAuthority(ledger, JSON.stringify(aliased) ?? '').unprefixed;
 
   return { aliased, ledger_handle: handle };
 };
@@ -141,7 +156,14 @@ export const piiRestore: TransformFn = (p, ctx) => {
   // gone once the originating run ended; restoring is then a no-op, never an
   // error (hard invariant — restore must not fail).
   if (!ledger) return { restored: p.data };
-  // `restoreArgs` walks strings / objects / arrays uniformly, so one call
-  // covers the single-value AND the D-162 batch-list shapes.
-  return { restored: restoreArgs(ledger, p.data as PiiAliasableData) };
+  // The walk covers strings / objects / arrays uniformly, so one call covers the
+  // single-value AND the D-162 batch-list shapes. ⛔ Not a bare `m2`: the check for
+  // text of its own does not see the recipe's words around the hidden text ("the
+  // price per m2"). Nobody writes `Person1` or `Address1` there but as an alias.
+  return {
+    restored: restoreArgsWithAuthority(
+      { ledger, unprefixed: ledger.unprefixed },
+      p.data as PiiAliasableData,
+    ),
+  };
 };

@@ -8,7 +8,8 @@
  *  - `deriveBootstrapDerivedExposureState` (P1): seeds the initial
  *    resolution from explicit operator gestures (`bootstrap.webhooks_enabled`
  *    + `RECUED_PUBLIC_REACHABLE`) so configured webhook listeners stay
- *    reachable after the path-routed migration.
+ *    reachable after the path-routed migration. Webhooks from the owner's own
+ *    network need neither (D-201 Slice 10CC).
  *  - `assertLanListenerBoundOrExit` (P2): fails boot when the LAN
  *    listener required by resolution didn't bind. The substrate's
  *    graceful-degradation flow (§ A.18) intentionally swallows bind
@@ -23,8 +24,9 @@ import type {
 
 /** Boot-time inputs that influence the initial exposure state. */
 export interface BootstrapDerivedExposureStateInput {
-  /** `loadedConfig.bootstrap.webhooks_enabled`: enables webhooks LAN (and
-   *  webhooks public when paired with public_reachable). */
+  /** `loadedConfig.bootstrap.webhooks_enabled`: enables webhooks public when
+   *  paired with public_reachable. The LAN bit no longer needs it (D-201 Slice
+   *  10CC). */
   webhooks_enabled: boolean;
   /** `RECUED_PUBLIC_REACHABLE` env var (parsed to boolean). When true,
    *  the legacy single-listener flow served every path on the public
@@ -52,11 +54,17 @@ export interface BootstrapDerivedExposureStateInput {
  *  | ws          | ✓                    | ✓ iff public_reachable                    |
  *  | mcp         | ✓                    | — (ack-gated; user toggles via Settings)  |
  *  | llm_gateway | ✓                    | ✓ iff public_reachable                    |
- *  | webhooks    | ✓ iff webhooks_enabled | ✓ iff webhooks_enabled AND public_reachable |
+ *  | webhooks    | ✓                    | ✓ iff webhooks_enabled AND public_reachable |
  *  | reception   | —                    | — (D-149 opt-in)                          |
  *  | oauth       | —                    | — (D-165 opt-in)                          |
  *  | ask         | —                    | — (D-158 opt-in)                          |
  *  | webclient   | ✓                    | — (R26.2 D3: never auto-public)           |
+ *
+ *  🔑 `/webhooks` starts on for the LAN (D-201 Slice 10CC, the owner's ruling
+ *  of 2026-12-24: "internal should also work too"). It answers 404 until the
+ *  owner makes a webhook, gives its sender an address in their own network and
+ *  lets messages in; the vendor doors on the same path still need
+ *  `webhooks_enabled` and refuse unless publicly reachable.
  *
  *  🔑 `/llm_gateway` widens with `public_reachable` — a FOURTH path, not the
  *  three the input doc above names. That is deliberate and matches the
@@ -80,15 +88,14 @@ export const deriveBootstrapDerivedExposureState = (
   input: BootstrapDerivedExposureStateInput,
 ): ExposureState => {
   const { webhooks_enabled, public_reachable } = input;
-  const webhooksLan = webhooks_enabled;
-  const webhooksPublic = webhooksLan && public_reachable;
+  const webhooksPublic = webhooks_enabled && public_reachable;
   return {
     resolution: {
       health: { lan: true, public: public_reachable },
       ws: { lan: true, public: public_reachable },
       mcp: { lan: true, public: false },
       llm_gateway: { lan: true, public: public_reachable },
-      webhooks: { lan: webhooksLan, public: webhooksPublic },
+      webhooks: { lan: true, public: webhooksPublic },
       reception: { lan: false, public: false },
       // D-165 — vendor OAuth callback is a new opt-in public surface
       // (no legacy operator gesture maps to it). Stays off in the

@@ -153,7 +153,9 @@ describe('⛔ D-339 slices 11 and 13 — the seam: the page sends the owner\'s m
       'const recorded = await options.change({ action: \'asset.update\', id: asset.id, patch });',
       'if (recorded.failed?.length) throw', 'await bodyChat.send({ session_id: conversation.session_id, text, source });',
       'editorIntent++; editor = undefined; dirty = false; editorReturnFocus = undefined;', 'bodyChat.openChat(conversation.session_id);'];
-    const at = order.map((step) => route.indexOf(step));
+    // Other editors also dismiss a draft. Only consider the send path.
+    const send = route.indexOf(order[0]!);
+    const at = order.map((step) => route.indexOf(step, send));
     expect(at.every((index) => index > 0), JSON.stringify(at)).toBe(true);
     expect([...at].sort((a, b) => a - b)).toEqual(at);
     // The approval is the Body's conversation and what went, under its own setting.

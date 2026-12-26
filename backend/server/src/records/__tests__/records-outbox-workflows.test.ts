@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash, recordsCatalogSlug } from '@recued/ingredient-authoring';
 import type { RecipeDefinition, RecordsExecutionBinding, RecordsSchemaSnapshot } from '@recued/contracts';
+import { RECORDS_OUTBOX_EVENT_KIND, RECORDS_WATCHER_RECUED_EVENT_PATHS } from '@recued/contracts';
 
 import { composeRecordsOutbox } from '../../composition/bin/wire-records-outbox.js';
 import type { BackgroundServiceRegistry } from '../../composition/bin/wire-background-services.js';
@@ -18,12 +19,13 @@ import { stampExecuteResponseAuditRun, type ExecuteResponse, type InternalExecut
 import { deriveRecordsSubscriberBindings } from '../subscribers.js';
 import { createRecordsStore, type RecordsStore } from '../store.js';
 
-const run = vi.hoisted(() => ({ minted: [] as string[] }));
+const run = vi.hoisted(() => ({ minted: [] as string[], requests: [] as unknown[] }));
 vi.mock('../../execute-handler.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../execute-handler.js')>()),
   handleExecute: async (_deps: unknown, request: { recipe_id: string }, internal: InternalExecuteOverrides = {}) => {
     const run_id = `run-${run.minted.length + 1}`;
     run.minted.push(run_id);
+    run.requests.push(request);
     internal.onRunMinted?.(run_id);
     const response: ExecuteResponse = { recipe_id: request.recipe_id, recipe_hash: 'fixture', success: true,
       output: { render: [], sidebar: [] }, steps: [], errors: [], duration_ms: 1 };
@@ -66,6 +68,7 @@ describe('D-410 ruling 23, step 23b — a Records row\'s watcher runs are knots 
 
   beforeEach(async () => {
     run.minted = [];
+    run.requests = [];
     stops = [];
     joined = [];
     db = new Database(':memory:');
@@ -138,5 +141,12 @@ describe('D-410 ruling 23, step 23b — a Records row\'s watcher runs are knots 
     // Step 23d — what the first run was given, kept for a replay: the watcher's event as the run had it.
     expect(first.given?.event).toMatchObject({ type: 'record.created', pack_ref: `${OWNER.publisher}/${OWNER.pack_slug}`,
       kind: 'job', id: 'job-a' });
+    // D-416 §3 — the run is read as a records watcher's by its kind, and every field of its event is one D-416 reads as
+    // Recued's: a field added to the event is named there, or it carries.
+    const started = run.requests[0] as { execution_source?: { event_kind?: string }; context?: { event?: object } };
+    expect(started.execution_source?.event_kind).toBe(RECORDS_OUTBOX_EVENT_KIND);
+    expect(Object.keys(started.context?.event ?? {})).toContain('id');
+    expect(Object.keys(started.context?.event ?? {}).filter((field) => !RECORDS_WATCHER_RECUED_EVENT_PATHS.includes(field)))
+      .toEqual([]);
   });
 });

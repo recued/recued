@@ -359,7 +359,7 @@ describe('computeStepCacheKey', () => {
     const k1 = await computeStepCacheKey(seed, r1);
     const k2 = await computeStepCacheKey(seed, r2);
     expect(k1).toBe(k2);
-    expect(k1.startsWith('v1:step:abc123:')).toBe(true);
+    expect(k1.startsWith('v2:step:abc123:')).toBe(true);
   });
 
   it('same source, different dep values → different key', async () => {

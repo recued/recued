@@ -16,13 +16,13 @@ const calls=(page:Page,method:string)=>page.evaluate(method=>window.__exposureOw
 const workPrompt='An Exposure setting is still updating. Leave Settings anyway?';
 const draftPrompt='Discard the unfinished Exposure confirmation?';
 const activate=async(page:Page)=>{await cell(page).focus();await cell(page).press('Space');};
-const open=async(page:Page,width:number,options:{publicLan?:boolean;missingAddress?:boolean;publicWebhook?:boolean}={})=>{
+const open=async(page:Page,width:number,options:{publicLan?:boolean;missingAddress?:boolean;publicWebhook?:boolean;webclientRoot?:boolean}={})=>{
  await page.setViewportSize({width,height:900});
  const state:ExposureState={resolution:applyPreset('lan_only',{acknowledged:false}),derived_preset_label:'lan_only',public_mcp_acknowledgement:{acknowledged:false},last_changed_at:FIXED_NOW,changed_by_client_id:'device-current'};
  if(options.publicWebhook)state.resolution.webhooks.public=true;
  const presets=Object.fromEntries(['lan_only','public','maintenance'].map(preset=>[preset,applyPreset(preset as ExposurePreset,{acknowledged:false})])) as Record<ExposurePreset,ExposureState['resolution']>;
  await page.addInitScript(({initial,presets,options})=>{
-  let state=initial;let apex:RootApexMode='not_found';const controls:OwnershipState={calls:[],prompts:[],refuse:null};window.__exposureOwnership=controls;
+  let state=initial;let apex:RootApexMode=options.webclientRoot?'serve_webclient':'not_found';const controls:OwnershipState={calls:[],prompts:[],refuse:null};window.__exposureOwnership=controls;
   window.confirm=message=>{controls.prompts.push(message??'');return false;};
   Object.assign(window,{__connectionsFixture:async(method:string,args:unknown)=>{
    if(method==='exposure.get')return{result:{state:structuredClone(state),apex_mode:apex,has_public_address:!options.missingAddress}};
@@ -48,6 +48,36 @@ const openConfirmation=async(page:Page,kind:'mcp'|'ws'|'chain'='mcp')=>{
 const errors=new WeakMap<Page,string[]>();
 test.beforeEach(({page})=>{const list:string[]=[];errors.set(page,list);page.on('pageerror',e=>list.push(e.message));});
 test.afterEach(({page})=>{expect(errors.get(page)).toEqual([]);});
+
+test('Reviewing the web app keeps the switch, refusal and retry in view as the root warning clears', async ({ page }) => {
+  await open(page, 390, { webclientRoot: true });
+  await page.setViewportSize({ width: 390, height: 620 });
+  const warning = panel(page).locator('[data-recued-exposure-apex-warning]');
+  await warning.getByRole('button', { name: 'Review /webclient' }).click();
+  const remote = cell(page, 'webclient', 'public');
+  const method = 'exposure.set_path_resolution';
+  await page.evaluate(method => {
+    window.__exposureOwnership.refuse = method;
+    window.__app.holdRpcResponses?.(method);
+  }, method);
+  await remote.press('Space');
+  await expect(progress(page)).toBeFocused();
+  await expect(progress(page)).toBeInViewport();
+  await release(page, method);
+  const error = panel(page).locator('[data-recued-exposure-path="webclient"]').getByRole('alert');
+  await expect(error).toBeInViewport();
+  await expect(remote).toBeFocused();
+  await expect(remote).not.toBeChecked();
+  await page.evaluate(() => { window.__exposureOwnership.refuse = null; });
+  await remote.press('Space');
+  await expect(progress(page)).toBeInViewport();
+  await release(page, method);
+  await expect(warning).toHaveCount(0);
+  await expect(error).toHaveCount(0);
+  await expect(remote).toBeChecked();
+  await expect(remote).toBeFocused();
+  await expect(remote).toBeInViewport({ ratio: 1 });
+});
 
 for(const width of[390,1280]){
  test(`Exposure keeps the changed switch on focused progress until acknowledgement at ${width}px`,async({page})=>{

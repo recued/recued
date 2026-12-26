@@ -1,5 +1,6 @@
 import { canonicalizeEmail, parseAddress } from './contact.js';
 import { mailRecipientInvalidReason } from './mail.js';
+import { responderFields } from './mail-follow-up-fields.js';
 
 /** One chosen responder and the reviewed To/Cc participant set, excluding self. */
 export interface MailFollowUpWaitingFor { address: string; recipients: string[] }
@@ -10,7 +11,7 @@ export const mailFollowUpRecipients = (to: readonly string[], cc: readonly strin
 export const readMailFollowUpWaitingFor = (raw: unknown): MailFollowUpWaitingFor | null => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>, address = email(value.address);
-  if (Object.keys(value).some(key => !['address', 'recipients'].includes(key)) || !address
+  if (Object.keys(value).some(key => !responderFields.includes(key)) || !address
     || !Array.isArray(value.recipients) || !value.recipients.length || value.recipients.length > 20
     || value.recipients.some(item => !email(item))) return null;
   const recipients = [...new Set(value.recipients.map(email))].sort();

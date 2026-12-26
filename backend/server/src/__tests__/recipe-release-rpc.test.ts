@@ -34,6 +34,7 @@ it('releases only a saved, tested and reviewed draft through paired RPC; ordinar
     const candidate = regressionRecipe(); candidate.steps[0] = { id: 'count',transform: 'count',input: [] };
     const saved = await rpc(owner,'recipe.release.save',{ recipe_id: active.recipe_id,expected_revision: 0,expected_active_digest: digest(active),request_id: crypto.randomUUID(),candidate });
     expect(saved.error).toBeUndefined(); expect(recipes.get(active.recipe_id)).toEqual(active);
+    expect(saved.result).not.toHaveProperty('op_warnings');
     expect(await rpc(owner,'recipe.save',{ recipe: candidate })).toMatchObject({ error: { code: 'recipe_release_required' } });
     const result = await rpc(owner,'recipe.release.test',{ recipe_id: active.recipe_id,expected_revision: 1,draft_revision: 1,run_id: crypto.randomUUID() });
     expect(result.error).toBeUndefined(); const qualified = result.result as RecipeReleaseView; expect(qualified.qualification).not.toBeNull();
@@ -46,5 +47,9 @@ it('releases only a saved, tested and reviewed draft through paired RPC; ordinar
     const restored = await rpc(owner,'recipe.release.restore',{ recipe_id: active.recipe_id,expected_revision: 2,expected_active_digest: digest(candidate),request_id: crypto.randomUUID(),sequence: 1 });
     expect(restored).toMatchObject({ result: { revision: 3,qualification: null,saved_draft: { recipe: active } } });
     expect(recipes.get(active.recipe_id)).toEqual(candidate);
+    // What an ordinary save says of a recipe it keeps, a saved draft says too.
+    const names = regressionRecipe(); names.steps[0] = { id: 'count',transform: 'count',input: '{{data.contact.ada@example.com.rows}}' };
+    const drafted = await rpc(owner,'recipe.release.save',{ recipe_id: active.recipe_id,expected_revision: 3,expected_active_digest: digest(candidate),request_id: crypto.randomUUID(),candidate: names });
+    expect(drafted).toMatchObject({ result: { revision: 4,op_warnings: [expect.stringContaining('{{data.contact.ada@example.com.rows}} is always empty')] } });
   } finally { for (const ws of sockets) ws.terminate(); await server.close(); f.close(); }
 },20000);

@@ -625,4 +625,30 @@ describe('D-165 op-identity binding — backend connection-drift E2E', () => {
     expect(await gatewayRows(log)).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('the second ask is the owner\'s to answer: its Approve sends the re-authored step once, and its receipt says so', async () => {
+    const recipe = driftRecipe();
+    const { deps, recipeStore, log, checkpoints } = setup(recipe, {
+      [CONN_A]: GRANTED,
+      [CONN_B]: GRANTED,
+    });
+    // As the server runs: each hold keeps a durable receipt, which its answer claims.
+    const receipts = createGatedActionStore(createInMemoryCollection<GatedActionRecord>());
+    deps.gatedActionStore = receipts;
+    const resumer = createPreflightResumer({ getExecuteDeps: () => deps, auditLog: log, gatedActionStore: receipts });
+    const context: PreflightAskContext = { recipe_id: recipe.recipe_id, gated_step_id: GATED_STEP };
+
+    await pause(deps, recipe.recipe_id, CONN_A);
+    const reauthored = driftRecipe();
+    (reauthored.steps[0] as { connection?: string }).connection = CONN_B;
+    recipeStore.register(reauthored);
+    await resumer.resumeRun(checkpoints.write.mock.calls[0]?.[0] as Checkpoint, context);
+    const cp2 = checkpoints.write.mock.calls[1]?.[0] as Checkpoint;
+    expect(await receipts.list()).toMatchObject([{ status: 'awaiting_approval', current_checkpoint_id: cp2.checkpoint_id }]);
+
+    await resumer.resumeRun(cp2, context);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((await log.get(cp2.run_id))?.commit_status).toBe('succeeded');
+    expect(await receipts.list()).toMatchObject([{ status: 'succeeded' }]);
+  });
 });

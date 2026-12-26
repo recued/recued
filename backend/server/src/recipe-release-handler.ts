@@ -1,6 +1,8 @@
 import { RpcError, regressionObject, regressionText, regressionBytes, RECIPE_RELEASE_LIMITS,
   type HandlerSlice, type ServerRpcRegistry } from '@recued/contracts';
 import { normalizeRegressionRecipe } from '@recued/engine';
+import { validateRecipe } from '@recued/recipes';
+import { checkInlineOpSteps, saveAdvisories } from './op-step-save-check.js';
 import type { WsClient } from './ws-server.js';
 import type { ClientTokenStore } from './pairing/client-tokens.js';
 import type { RecipeRegressionRunner } from './recipe-regression-handler.js';
@@ -42,8 +44,11 @@ export const makeRecipeReleaseHandlers = (deps: RecipeReleaseDeps | undefined, r
     },
     'recipe.release.save': async (raw,client) => {
       const { current,actor } = owner(client), value = input(raw,['recipe_id','expected_revision','expected_active_digest','request_id','candidate']);
-      return current.store.save({ recipe_id: id(value.recipe_id),expected_revision: number(value.expected_revision,true),
-        expected_active_digest: id(value.expected_active_digest),request_id: requestId(value.request_id),candidate: normalizeRegressionRecipe(value.candidate) },actor,() => { owner(client); });
+      const candidate = normalizeRegressionRecipe(value.candidate);
+      const saved = await current.store.save({ recipe_id: id(value.recipe_id),expected_revision: number(value.expected_revision,true),
+        expected_active_digest: id(value.expected_active_digest),request_id: requestId(value.request_id),candidate },actor,() => { owner(client); });
+      const warnings = saveAdvisories(validateRecipe(candidate).issues,checkInlineOpSteps(candidate).warnings);
+      return warnings.length > 0 ? { ...saved,op_warnings: warnings } : saved;
     },
     'recipe.release.restore': async (raw,client) => {
       const { current,actor } = owner(client), value = input(raw,['recipe_id','expected_revision','expected_active_digest','request_id','sequence']);

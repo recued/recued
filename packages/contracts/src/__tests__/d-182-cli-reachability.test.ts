@@ -5,10 +5,10 @@
  *  so a self-restricted owner (`actor: user_self` running under a contract they
  *  minted to limit themselves) resolves to that contract's row — NOT the
  *  unrestricted owner row — and the self-restriction is honoured, not bypassed.
- *  An unrestricted owner (no contract) is the owner principal. A server-derived
- *  scheduled fire is the owner's unattended execution and resolves to that SAME
- *  principal; every other contract-free non-owner source remains `null` ⇒ the
- *  resolver denies (fail-closed). */
+ *  An unrestricted owner (no contract) is the owner principal. A run of an
+ *  automation the owner switched on (a schedule, an event trigger, a timer) is the
+ *  owner's unattended execution and resolves to that SAME principal; every other
+ *  contract-free non-owner source remains `null` ⇒ the resolver denies (fail-closed). */
 
 import { describe, expect, it } from 'vitest';
 
@@ -17,6 +17,8 @@ import {
   cliPrincipalFromExecutionSource,
 } from '../cli-reachability.js';
 import { aiAutomationTurnSource } from '../ai-automation.js';
+import { AUTO_RUN_TICK_EVENT_KIND, type ExecutionSource } from '../commits.js';
+import { triggeredRunOf } from '../trigger-preapproval.js';
 
 describe('D-182 §7.2 cliPrincipalFromExecutionSource — contract-first principal mapping', () => {
   it('the UNRESTRICTED owner (user_self, no contract) → the owner principal', () => {
@@ -71,6 +73,49 @@ describe('D-182 §7.2 cliPrincipalFromExecutionSource — contract-first princip
     })).toBeNull();
     // an empty actor (a dispatch with no execution_source) is also denied.
     expect(cliPrincipalFromExecutionSource({ actor: '' })).toBeNull();
+  });
+
+  // D-417 Q7 (the owner, 2026-12-22: "yes") — as a schedule does. Before, a virus scan started by an arriving file, and
+  // every shipped recipe that runs a program on a timer, was refused.
+  it('the run of an event trigger, or of a timer, that the owner switched on → the owner principal', () => {
+    const trigger = { channel: 'reactive', actor: 'system', event_kind: 'data.file.received.file.created', source_recipe: 'scan', trigger_id: 'trg_1' };
+    const timer = { channel: 'reactive', actor: 'system', event_kind: AUTO_RUN_TICK_EVENT_KIND, source_recipe: 'transcribe', dish_id: 'dsh_1' };
+    for (const run of [trigger, timer]) {
+      expect(cliPrincipalFromExecutionSource(run)).toBe(CLI_REACHABILITY_OWNER_PRINCIPAL);
+      // The same automation the owner's yes to its writes names.
+      expect(triggeredRunOf(run as ExecutionSource)).toBeDefined();
+      expect(cliPrincipalFromExecutionSource({ ...run, contract_id: 'contract_other' })).toBe('contract_other');
+    }
+  });
+
+  it('⛔ a reactive run no automation started, or one that says so only in part → null', () => {
+    const trigger = { channel: 'reactive', actor: 'system', event_kind: 'data.mail.work.message.created', source_recipe: 'r1', trigger_id: 'trg_1' };
+    const turn = aiAutomationTurnSource({
+      dish_id: 'dsh_docs', recipe_id: 'r1', case_id: 'case_1', incident_rank: 'routine',
+      settings: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'free_pool' },
+    });
+    const none = [
+      // A fire of the server's own, a replay, and a timer nobody switched on for a dish.
+      { ...trigger, trigger_id: undefined },
+      { ...trigger, trigger_id: undefined, event_kind: 'workflow_replay' },
+      { ...trigger, trigger_id: undefined, event_kind: AUTO_RUN_TICK_EVENT_KIND },
+      // A dish another reactive run carries names no timer.
+      { ...trigger, trigger_id: undefined, dish_id: 'dsh_1' },
+      { ...trigger, trigger_id: '' },
+      { ...trigger, source_recipe: undefined },
+      { ...trigger, channel: 'housekeeping' },
+      { ...trigger, actor: 'anonymous' },
+      // Inside an AI automation a model steers, and its grid decides, whatever started it.
+      { ...turn, trigger_id: 'trg_1' },
+      { ...trigger, ai_automation: {} },
+    ];
+    for (const run of none) expect(cliPrincipalFromExecutionSource(run as never), JSON.stringify(run)).toBeNull();
+  });
+
+  it('⛔ a schedule\'s run is the owner\'s only as the server itself starts it', () => {
+    const run = { channel: 'schedule', actor: 'system', cron: '0 9 * * *', source_recipe: 'daily-briefing' };
+    expect(cliPrincipalFromExecutionSource(run)).toBe(CLI_REACHABILITY_OWNER_PRINCIPAL);
+    expect(cliPrincipalFromExecutionSource({ ...run, actor: 'anonymous' })).toBeNull();
   });
 
   it('a contract in force still wins over the schedule owner-automation fallback', () => {

@@ -376,7 +376,7 @@ describe('D-269 step 2 — the policy is SUPPLIED, not merely accepted', () => {
 
   it('⛔ the policy-store FORWARD survives; the reader itself is driven', () => {
     // Reading the policy's `enabled` from the wrong place left this green when
-    // it grepped the composer — `d-269-reminder-composition-drive.test.ts` reds.
+    // it grepped the composer — `d-269-due-status-composition.test.ts` reds.
     expect(read('backend/server/src/serve/start-schedulers.ts'))
       .toContain('notificationKindPolicyStore');
   });

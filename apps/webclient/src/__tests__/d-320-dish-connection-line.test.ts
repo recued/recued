@@ -115,6 +115,13 @@ it('prefills a dish’s inherited settings and saves an override only when the v
   expect(update).toHaveBeenLastCalledWith({ dish_id: 'dsh_main', config_overlay: { note: 'Local note' } });
 });
 
+it('an optional number emptied over the group’s value is saved as none, so the group’s does not come back', async () => {
+  const grouped = dish({ group_id: 'dgrp_projects', config_overlay: {}, inherited_config: { limit: 5 } });
+  const { options, update } = open({ mode: 'settings', dish: grouped, start: grouped.config_overlay });
+  await options.onConfirm({ limit: null }, {});
+  expect(update).toHaveBeenLastCalledWith({ dish_id: 'dsh_main', config_overlay: { limit: null } });
+});
+
 describe("D-320 — the dish form's Connection line", () => {
   it('draws a line where there is a choice and leaves every connection setting out', () => {
     const { options } = open({ mode: 'settings', dish: dish(), start: { note: 'x' }, slots: [HUBSPOT, WISE] });

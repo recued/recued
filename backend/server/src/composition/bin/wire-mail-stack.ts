@@ -26,6 +26,7 @@ import type { FileReadDeps } from '../../collections/file/file-read-handler.js';
 import type {
   MailInboundAttachmentDeps,
   MailReceiver,
+  MailRecordsRemoval,
   MailStoredContext,
   MailUpsertContext,
 } from '../../collections/mail/mail-collection.js';
@@ -272,8 +273,8 @@ export const composeMailBoot = (
       senderCheck: mailboxSenderCheck(deps.checkerPins),
       ...(factIngest
         ? {
-            onRecordsRemoved: (slug: string, recordIds: readonly string[]) =>
-              factIngest.onRecordsRemoved(slug, recordIds),
+            onRecordsRemoved: (slug: string, recordIds: readonly string[], removal?: MailRecordsRemoval) =>
+              factIngest.onRecordsRemoved(slug, recordIds, removal),
             onRecordRekeyed: (slug: string, from: string, to: string) =>
               factIngest.onRecordRekeyed(slug, from, to),
           }

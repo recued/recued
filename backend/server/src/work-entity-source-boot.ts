@@ -602,6 +602,28 @@ const catalogMatchesConnectionKind = (
   return false;
 };
 
+const googleTaskCompletion = {
+  kind: 'completion_status', field: 'status', open: 'needsAction', done: 'completed',
+} as const;
+
+// Installed v3 catalogs used the pinned Google Tasks schema, but only mapped
+// status to the free-form state. Keep the installed catalog intact. Restrict
+// compatibility to that exact source, including the list/read operation pair.
+const googleTasksMirror = (decl: WorkEntitySourceDeclaration): boolean =>
+  decl.kind === 'task' && decl.source_id_template === 'google-tasks.${connection_id}.task'
+  && decl.contract_source?.kind === 'google_discovery'
+  && decl.contract_source.sha256 === '817b523db9410d477f2a53cbe54edd5df00558b79ccb620f3532ab67692f04b7'
+  && decl.sync.mode === 'read_only' && (decl.sync.posture ?? 'records') === 'records'
+  && decl.ops.list === 'task.search.all' && decl.ops.read === 'task.read'
+  && decl.projection.canonical.state === 'status' && decl.projection.canonical.completed_at === 'completed';
+
+const withCompletion = (decl: WorkEntitySourceDeclaration): WorkEntitySourceDeclaration => {
+  if (!googleTasksMirror(decl) || decl.projection.canonical.done !== undefined) return decl;
+  return { ...decl, projection: { ...decl.projection, canonical: {
+    ...decl.projection.canonical, done: googleTaskCompletion,
+  } } };
+};
+
 /** Resolve the declarations that apply to one connection row: its bound catalog
  *  manifest's `work_entity_sources` (when the caller wires the resolver), then
  *  the legacy kernel compatibility registry for its vendor, deduped by
@@ -619,7 +641,7 @@ export const desiredWorkEntitySourcesFor = (
     manifest?.work_entity_sources !== undefined
     && catalogMatchesConnectionKind(row, manifest)
   ) {
-    declarations.push(...manifest.work_entity_sources);
+    declarations.push(...manifest.work_entity_sources.map(withCompletion));
   }
   if (vendor !== null) {
     declarations.push(...(KERNEL_WORK_ENTITY_SOURCE_DECLARATIONS[vendor] ?? []));
@@ -784,6 +806,14 @@ const reconcileConnectionSources = (
   }
   for (const d of desired) {
     const existing = store.getSource(d.id);
+    const signal = d.declaration.projection.canonical.done;
+    if (existing?.source_kind === 'connection' && existing.top_tier_kind === 'task'
+      && googleTasksMirror(d.declaration) && signal && typeof signal === 'object'
+      && !Array.isArray(signal) && signal.kind === 'completion_status'
+      && signal.field === googleTaskCompletion.field && signal.done === googleTaskCompletion.done
+      && signal.open === googleTaskCompletion.open) {
+      store.reconcileTaskCompletion(d.id, connection_name, signal.done);
+    }
     if (d.sync_posture === 'read_through') {
       // A pack-declaration migration from records to read-through is a
       // DATA-RETENTION
@@ -808,9 +838,10 @@ const reconcileConnectionSources = (
       seedSyncState(syncState, d.id, d.declaration);
     }
     if (existing !== null) {
-      if ((existing.sync_posture ?? 'records') === d.sync_posture) continue;
+      if ((existing.sync_posture ?? 'records') === d.sync_posture && existing.source_label === d.source_label) continue;
       // Preserve owner-controlled exposure/enabled state and the runtime write
-      // capability probe while changing only the declaration-owned posture.
+      // capability probe while changing only what the declaration owns: the
+      // posture, and the name it gives the source.
       store.registerSource({
         ...existing,
         source_label: d.source_label,

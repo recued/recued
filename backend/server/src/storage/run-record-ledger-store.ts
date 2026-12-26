@@ -22,8 +22,8 @@
 import type Database from 'better-sqlite3';
 import type { RecordsPackRef } from '@recued/contracts';
 import {
-  isLedgerRecordRef, ledgerRecordKey,
-  type LedgerRecordRef, type LedgerRunKind, type LedgerStamp, type RunLedgerEntry,
+  isLedgerRecordRef, ledgerRecordKey, readStartingEmail, unconfirmedSenderOf,
+  type LedgerRecordRef, type LedgerRunKind, type LedgerStamp, type RunLedgerEntry, type UnconfirmedSender,
 } from '@recued/contracts';
 
 export interface RunLedgerRun {
@@ -34,6 +34,8 @@ export interface RunLedgerRun {
   readonly dish_id?: string;
   readonly trigger_id?: string;
   readonly schedule_id?: string;
+  /** D-428 §5.3 — see `RunLedgerEntry.starting_email`. */
+  readonly starting_email?: UnconfirmedSender;
 }
 
 /** D-410 slice 4b — the record whose event started a run. */
@@ -98,7 +100,8 @@ export const ensureRunRecordLedgerSchema = (db: Database.Database): void => {
       dish_id TEXT,
       trigger_id TEXT,
       schedule_id TEXT,
-      at INTEGER NOT NULL
+      at INTEGER NOT NULL,
+      starting_email TEXT
     );
     CREATE INDEX IF NOT EXISTS ${TABLE}_record ON ${TABLE} (record_key, at);
     CREATE INDEX IF NOT EXISTS ${TABLE}_run ON ${TABLE} (run_id, entry_id);
@@ -112,17 +115,19 @@ export const ensureRunRecordLedgerSchema = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS ${START_TABLE}_record ON ${START_TABLE} (record_key);
   `);
   // 9d — the rule that fired, on a table made before it (9b's, unreleased): its starts name none.
-  const startColumns = db.prepare(`PRAGMA table_info(${START_TABLE})`).all() as Array<{ name: string }>;
-  if (!startColumns.some((column) => column.name === 'trigger_id')) {
-    db.exec(`ALTER TABLE ${START_TABLE} ADD COLUMN trigger_id TEXT`);
-  }
+  const lacks = (table: string, name: string): boolean =>
+    !(db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((column) => column.name === name);
+  if (lacks(START_TABLE, 'trigger_id')) db.exec(`ALTER TABLE ${START_TABLE} ADD COLUMN trigger_id TEXT`);
+  // D-428 §5.3 — on a table made before it: its entries say nothing of an email.
+  if (lacks(TABLE, 'starting_email')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN starting_email TEXT`);
 };
 
 export const createRunRecordLedgerStore = (db: Database.Database): RunRecordLedgerStore => {
   ensureRunRecordLedgerSchema(db);
   const insert = db.prepare(`INSERT INTO ${TABLE}
-    (record_key, record_json, action, operation_id, run_id, run_kind, recipe_id, dish_id, trigger_id, schedule_id, at)
-    VALUES (@record_key, @record_json, @action, @operation_id, @run_id, @run_kind, @recipe_id, @dish_id, @trigger_id, @schedule_id, @at)`);
+    (record_key, record_json, action, operation_id, run_id, run_kind, recipe_id, dish_id, trigger_id, schedule_id, at, starting_email)
+    VALUES (@record_key, @record_json, @action, @operation_id, @run_id, @run_kind, @recipe_id, @dish_id, @trigger_id, @schedule_id, @at,
+      @starting_email)`);
   const forgetEntries = db.prepare(`DELETE FROM ${TABLE} WHERE record_key = ?`);
   const forgetStarts = db.prepare(`DELETE FROM ${START_TABLE} WHERE record_key = ?`);
   // A pack's records, by their keys' prefix (`records:<publisher>/<pack_slug>/`): a slug holds no `/`.
@@ -159,6 +164,7 @@ export const createRunRecordLedgerStore = (db: Database.Database): RunRecordLedg
       ...(text('dish_id') !== undefined ? { dish_id: text('dish_id')! } : {}),
       ...(text('trigger_id') !== undefined ? { trigger_id: text('trigger_id')! } : {}),
       ...(text('schedule_id') !== undefined ? { schedule_id: text('schedule_id')! } : {}),
+      ...((doubt) => (doubt !== undefined ? { starting_email: doubt } : {}))(unconfirmedSenderOf(readStartingEmail(row.starting_email))),
     };
   };
   const stampAll = db.transaction((stamps: readonly LedgerStamp[], run: RunLedgerRun) => {
@@ -170,6 +176,7 @@ export const createRunRecordLedgerStore = (db: Database.Database): RunRecordLedg
         record_key, record_json: JSON.stringify(stamp.record), action: stamp.action, operation_id: stamp.operation_id,
         run_id: run.run_id, run_kind: run.run_kind, recipe_id: run.recipe_id ?? null, dish_id: run.dish_id ?? null,
         trigger_id: run.trigger_id ?? null, schedule_id: run.schedule_id ?? null, at: run.at,
+        starting_email: run.starting_email ?? null,
       });
     }
   });

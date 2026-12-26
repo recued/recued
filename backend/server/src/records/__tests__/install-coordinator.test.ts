@@ -18,7 +18,8 @@ import { createLocalManifestStore } from '../../ingredient-authoring/local-manif
 import { createRecipeStore } from '../../recipe-store.js';
 import { handlePacksUninstall } from '../../pack-uninstall-handler.js';
 import { getInstalledPack, recordPackInventory } from '../../pack-inventory.js';
-import { createContractStore } from '../../storage/contract-store.js';
+import { createContractGrantEntryStore } from '../../storage/contract-grant-entry-store.js';
+import { createContractScanFn, createContractStore } from '../../storage/contract-store.js';
 import {
   installRecordsPackAtomic,
   uninstallRecordsPackAtomic,
@@ -30,6 +31,12 @@ import {
   recordsOwnerPolicyDigest,
   recordsRoutePlanDigest,
 } from '../review-fence.js';
+import {
+  ownerSwitchesOffInRun,
+  recordsActionsOffAtInstall,
+  recordsOperationAnswer,
+  recordsOperationReachable,
+} from '../reachability.js';
 import { createRecordsStore } from '../store.js';
 
 const composition = (slot = 's1'): CompositionIngredient => ({
@@ -844,6 +851,115 @@ describe('D-221 Records atomic pack install coordinator', () => {
     });
     expect(h.recordsStore.getNamespace(owner)?.state).toMatchObject({ state: 'ready', version: 2 });
     expect(h.recordsStore.getNamespace(owner)?.quota.row_count).toBe(1);
+    h.db.close();
+  });
+});
+
+// 2026-12-24 — a pack installed at Read refused the owner's first "save a quote", while its Access tab showed every action
+// on and no switch in the app changed it. The owner's own switch decides it now, and the tab shows what the level left off.
+describe("what the level chosen at the install leaves off, and the owner's own switch for it", () => {
+  const owner = { publisher: 'publisher-a', pack_slug: 'job-status-board' };
+  const CREATE = 'publisher-a.job-status-board.job.create';
+  const GET = 'publisher-a.job-status-board.job.get';
+
+  const installed = async (access: 'read' | 'write') => {
+    const h = harness();
+    const catalog = await recordsCatalogSlug(owner);
+    const install = (level: 'read' | 'write') => installRecordsPackAtomic(h, {
+      manifest: manifest(owner.publisher),
+      composition: composition(),
+      verified_publisher: owner.publisher,
+      recipes: [{ recipe: businessRecipe('create-job', owner.publisher, catalog), publisher_id: owner.publisher, version: 1 }],
+      install_scope: { access: level, scope: 'owner' },
+    });
+    await install(access);
+    const deps = {
+      records: h.recordsStore,
+      manifest: (slug: string) => h.localManifestStore.getManifest(slug),
+      scan: createContractScanFn(h.contractStore),
+    };
+    const binding = (key: string) =>
+      h.localManifestStore.getManifest(catalog)!.surfaces!.records!.executes[key] as RecordsExecutionBinding;
+    return {
+      h, catalog, install, deps,
+      switches: createContractGrantEntryStore(h.contractStore),
+      answer: (principal: string | null, key: string) => recordsOperationAnswer(deps, principal, catalog, key, binding(key)),
+      may: (principal: string | null, key: string) => recordsOperationReachable(deps, principal, catalog, key, binding(key)),
+      offAtInstall: () => [...recordsActionsOffAtInstall(deps.scan, h.localManifestStore.getManifest(catalog)!)],
+    };
+  };
+
+  it("at Read, what writes is off for the owner until their own switch for it is on", async () => {
+    const { h, switches, answer, may } = await installed('read');
+    expect([answer('user_self', 'job.get'), answer('user_self', 'job.create')]).toEqual([true, 'switched_off']);
+    expect([may('user_self', 'job.get'), may('user_self', 'job.create')]).toEqual([true, false]);
+    // Another action's switch, or this one's off, changes nothing.
+    switches.set('user_self', GET, true, 1_000);
+    switches.set('user_self', CREATE, false, 1_000);
+    expect(answer('user_self', 'job.create')).toBe('switched_off');
+    switches.set('user_self', CREATE, true, 1_000);
+    expect([answer('user_self', 'job.create'), may('user_self', 'job.create')]).toEqual([true, true]);
+    h.db.close();
+  });
+
+  it('⛔ an app stays inside the level, whatever its own switch or the owner\'s says, and a run with no contract gets nothing', async () => {
+    const { h, switches, answer } = await installed('read');
+    switches.set('user_self', CREATE, true, 1_000);
+    switches.set('ct_app', CREATE, true, 1_000);
+    expect([answer('ct_app', 'job.get'), answer('ct_app', 'job.create')]).toEqual([true, false]);
+    expect([answer(null, 'job.get'), answer(null, 'job.create')]).toEqual([false, false]);
+    h.db.close();
+  });
+
+  it('⛔ no switch opens a pack that is not ready', async () => {
+    const { h, switches, answer } = await installed('read');
+    switches.set('user_self', CREATE, true, 1_000);
+    h.recordsStore.orphanNamespace(owner, h.recordsStore.getNamespace(owner)!.state_generation);
+    expect([answer('user_self', 'job.get'), answer('user_self', 'job.create')]).toEqual([false, false]);
+    h.db.close();
+  });
+
+  it('the list a page shows says which actions the level left off, and none at Write', async () => {
+    const read = await installed('read');
+    expect(read.offAtInstall()).toEqual(['job.create']);
+    // Installed again at Write, over the same pack: nothing is left off.
+    await read.install('write');
+    expect([read.offAtInstall(), read.answer('user_self', 'job.create')]).toEqual([[], true]);
+    read.h.db.close();
+    const write = await installed('write');
+    expect(write.offAtInstall()).toEqual([]);
+    write.h.db.close();
+  });
+
+  it('a run that stops at the first one names the others its steps use, but not what its settings leave out or what is on', async () => {
+    const { h, catalog, deps, switches } = await installed('read');
+    const step = (id: string, operation: string, ingredient = catalog) => ({ id, ingredient, input: { operation, args: {} } });
+    const recipe = (steps: unknown[]) => ({ recipe_id: 'r', steps }) as unknown as RecipeDefinition;
+    const others = (steps: unknown[], leftOut: string[] = []) =>
+      ownerSwitchesOffInRun(deps, recipe(steps), new Set(leftOut), catalog, 'job.other');
+    expect(others([step('look', 'job.get'), step('add', 'job.create'), step('again', 'job.create')])).toEqual([CREATE]);
+    expect(others([step('add', 'job.create')], ['add'])).toEqual([]);
+    expect(others([step('add', 'job.create', 'another-pack')])).toEqual([]);
+    expect(ownerSwitchesOffInRun(deps, recipe([step('add', 'job.create')]), new Set(), catalog, 'job.create')).toEqual([]);
+    switches.set('user_self', CREATE, true, 1_000);
+    expect(others([step('add', 'job.create')])).toEqual([]);
+    h.db.close();
+  });
+
+  it('deleting the pack forgets what the owner switched on, not what they switched off, and nobody else\'s switch', async () => {
+    const { h, install, switches, answer } = await installed('read');
+    switches.set('user_self', CREATE, true, 1_000);
+    switches.set('user_self', GET, false, 1_000);
+    switches.set('user_self', 'publisher-b.job-status-board.job.create', true, 1_000);
+    switches.set('ct_app', CREATE, true, 1_000);
+    // An update or a second install keeps it.
+    await install('read');
+    expect(answer('user_self', 'job.create')).toBe(true);
+    await uninstallRecordsPackAtomic(h, { owner });
+    expect([switches.get('user_self', CREATE), switches.get('user_self', GET)]).toEqual([undefined, false]);
+    expect([switches.get('user_self', 'publisher-b.job-status-board.job.create'), switches.get('ct_app', CREATE)]).toEqual([true, true]);
+    await install('read');
+    expect(answer('user_self', 'job.create')).toBe('switched_off');
     h.db.close();
   });
 });

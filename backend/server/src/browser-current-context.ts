@@ -3,6 +3,8 @@ import { BROWSER_DATA_REF, BROWSER_COLLECT_MAX_PAGES, BROWSER_COLLECT_MAX_ITEMS,
   isBrowserReadState, isBrowserInteractionTargets,
   isBrowserPostActionState, isBrowserFailureObservation, isBrowserActValuePath, parseBrowserActSteps, type BrowserControlItem, type BrowserInteractionTargets, type BrowserLinkedTableFields, type BrowserLinkedRow,
   type BrowserActStep, type BrowserPlaybackObservation, type ChatPriorToolCall } from '@recued/contracts';
+import { observedRowChange } from './browser-row-change.js';
+import { finalBrowserViewPosition } from './browser-read-context.js';
 import { browserPageOwner, browserTabKey } from './bridges/browser-routing.js';
 import { browserBlankRequestedOutput, browserManualActivationPattern } from './bridges/browser-field-evidence.js';
 import { isJsonTextArea, observedJsonRowInput } from './browser-json-rows.js';
@@ -362,15 +364,21 @@ const excludesRows = (sentence: string) => /\b(?:exclude|except|omit|skip|withou
 
 /** Link the captured listing rows to their own observed controls. All links
  * must be exact and unique so the row order and the action scope agree. */
-const linkedRowChoices = (rows: readonly BrowserLinkedRow[], targets: BrowserInteractionTargets | undefined) => {
+const linkedRowChoices = (rows: readonly BrowserLinkedRow[], targets: BrowserInteractionTargets | undefined,
+  display?: BrowserLinkedTableFields['display']) => {
   if (targets?.scope !== 'page' || !targets.source_complete || !targets.items_complete) return;
   const contexts = new Set(targets.contexts?.filter(context => context.kind === 'row').map(context => context.id));
-  const choices = rows.flatMap(row => {
+  const choices = rows.flatMap((row, index) => {
     const url = sitemapAddress(row.url);
     if (!url) return [];
     const [item, duplicate] = targets.items.filter(item => item.href === url && item.tag === 'a'
       && item.actions.includes('click') && !item.disabled && !item.frame_path && item.context && contexts.has(item.context));
-    return item && !duplicate ? [{ text: row.text, ref: item.ref, url }] : [];
+    if (!item || duplicate) return [];
+    const values = display?.rows[index];
+    const text = values && display && row.text.startsWith(values.join(' ') + ' ')
+      ? values.map((value, i) => i ? display.columns[i] + ' ' + value : value).join(' | ') + ' | ' + row.text.slice(values.join(' ').length + 1)
+      : row.text;
+    return [{ text, ref: item.ref, url }];
   });
   if (choices.length === rows.length && new Set(choices.map(choice => choice.ref)).size === rows.length) return choices;
 };
@@ -467,9 +475,29 @@ function requestedConfigurations(page: Record<string, unknown>, controls: Browse
       : 'The named action was observed for each requested configuration. Use the corresponding views for the results.' };
 }
 
+type FormRead = { page: string; observation: string; dialog: boolean; action: 'read' | 'open' | 'dismiss' | 'submit' };
+
+/** Reference the explicit dialog read, including immediately after dismissal.
+ * Reading an editor is evidence of its contents, never proof of persistence. */
+function dialogReadback(reads: Map<number, FormRead>, submitted: Map<number, string>, last: number) {
+  const current = reads.get(last);
+  const source = current?.action === 'dismiss' ? last - 1 : last;
+  const editor = reads.get(source), list = reads.get(source - 1);
+  if (!editor?.dialog || editor.action !== 'open' || editor.page !== current?.page
+    || !list || list.dialog || list.page !== editor.page) return;
+  const submit = list.action === 'submit' ? source - 1 : list.action === 'read' ? source - 2 : undefined;
+  if (!submit || submitted.get(submit) !== editor.page || !reads.get(submit - 1)?.dialog) return;
+  return { submit_call: submit, page_read_call: source - 1, source_call: source, observation_id: editor.observation,
+    note: 'A full page read after submission was followed by a complete dialog read. Check the requested record and fields against that observation, including selected and unchecked states. '
+      + 'If it verifies everything requested and no action remains, answer now with tool_calls:[] without opening or submitting again. A click alone cannot confirm a save.' };
+}
+
 /** Facts from the latest retained usable observation in each owning tab. */
 export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTool?: string,
   attachments: readonly { file_ref: string }[] = [], request = '', screenshotTool?: string): Record<string, unknown> | undefined => {
+  const review = /\b(?:re-?open(?:ed|ing)?|read[ -]?back|open\b[^.!?\n]{0,80}\bagain)\b/iu.test(request)
+    ? { reads: new Map<number, FormRead>(), submitted: new Map<number, string>() } : undefined;
+  const comparisons: Parameters<typeof observedRowChange>[0] = [];
   const emptyComputation = latestEmptyComputation(calls);
   const normalizedRequest = normalizeMention(request);
   const act = actTool && /^(recued-core|kitchen)\/act-on-web-page$/.test(actTool) ? actTool : undefined;
@@ -500,6 +528,17 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
     const parsed = object(call.args) && run.recipe_id === 'act-on-web-page' ? parseBrowserActSteps(call.args.steps) : undefined;
     if (!parsed?.ok || parsed.steps.some(step => step.do !== 'data')) groupedControls = undefined;
     const postActions = passiveViews(run);
+    const steps = review && parsed?.ok && call.status === 'ok' && run.success === true ? parsed.steps : undefined;
+    const action = steps && postActions.find(({ value }) => value.action_status === 'acknowledged' && value.view_status === 'fresh'
+      && (value.check_status === 'passed' || value.check_status === 'not_requested') && object(value.target)
+      && value.target.source === 'kept_read' && steps[Number(value.after_step) - 1]?.do === 'click')?.value;
+    const target = action && object(action.target) ? action.target : undefined;
+    if (review && steps && action && target?.type === 'submit' && handle(action.current_page)
+      && review.reads.get(index)?.page === action.before_page && browserTabKey(action.current_page) === browserTabKey(String(action.before_page))
+      && steps.slice(0, Number(action.after_step) - 1).some(step => step.do === 'type')
+      && steps.slice(Number(action.after_step)).every(step => step.do === 'wait' || step.do === 'read')) {
+      review.submitted.set(index + 1, action.current_page);
+    }
     const add = (v: unknown, page: unknown, url: unknown, position: number, observedUrl?: unknown, playbackTail = false) => {
       const read = orderedRead(v);
       if (!object(v) || !read || read.state.source !== 'bridge_read' || !handle(page)) return;
@@ -541,8 +580,36 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
         }
         linkedCollections.set(tab, collections);
       }
-      if (read.context.current_for_controls !== true || typeof url !== 'string' || url.length > 2_048) return;
+      if (typeof url !== 'string' || url.length > 2_048) return;
       const frame = targets?.frame_documents && namedFrameForRequest(targets.frame_documents, normalizedRequest, page);
+      const ownedListing = (v.page === undefined || v.page === page) && (v.url === undefined || v.url === url);
+      if (act && calls.length >= 3 && index >= calls.length - 3 && Number.isInteger(position)
+        && call.status === 'ok' && run.success === true && !frame && ownedListing && !v.page_range
+        && read.state.scope.kind === 'page' && read.state.scope.form === 'outline' && read.state.complete
+        && !read.state.truncated && read.state.loading === false && read.state.settled === true
+        && (read.state.document_response_status ?? 200) < 400 && typeof v.outline === 'string'
+        && index === calls.length - 3 + comparisons.length
+        && (position === 21 || parsed?.ok && position === parsed.steps.length)) {
+        const receipt = postActions[0]?.value;
+        comparisons.push({ page, url, observation: String(read.context.observation_id), outline: v.outline, targets, extraction,
+          ...(parsed?.ok ? { steps: parsed.steps } : {}), ...(receipt ? { action: receipt } : {}) });
+      }
+      const editable = !frame && targets?.items.some(item => !item.disabled && !item.readonly && item.actions.includes('type')) === true;
+      // Earlier reads can establish a sequence, but never supply live controls.
+      if (review && steps && position === steps.length && steps.at(-1)?.do === 'read' && !frame && ownedListing
+        && read.state.scope.kind === 'page' && read.state.scope.form === 'outline' && read.state.complete
+        && !read.state.truncated && read.state.loading === false && read.state.settled === true
+        && (read.state.document_response_status ?? 200) < 400 && targets?.source_complete && typeof v.outline === 'string') {
+        const dialog = targets.scope === 'dialog' && targets.items_complete && editable;
+        const click = action && action.current_page === page && action.before_page === page && target?.type === 'button'
+          && action.after_step === 1 && steps.slice(1).every(step => step.do === 'wait' || step.do === 'read');
+        const kind = dialog && click ? 'open' : targets.scope !== 'page' ? undefined
+          : review.submitted.get(index + 1) === page ? 'submit'
+          : steps.every(step => step.do === 'wait' || step.do === 'read') ? 'read'
+          : click && target?.label === 'Close' ? 'dismiss' : undefined;
+        if (kind) review.reads.set(index + 1, { page, observation: String(read.context.observation_id), dialog, action: kind });
+      }
+      if (read.context.current_for_controls !== true) return;
       const choices = targets && !frame && read.state.loading === false && isBrowserControlEvidence(v.control_evidence)
         ? v.control_evidence.items : undefined;
       const fields = read.state.loading === false && read.context.latest_for_same_scope === true ? v.field_evidence : undefined;
@@ -585,10 +652,8 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
       const selection = !frame && rows && address && linked?.table_fields
         ? linkedTableSelection(request, linked.table_fields, rows) : undefined;
       const linkedReads = !frame ? (selection?.rows ?? rows)?.map(({ url }) => ({ do: 'read' as const, url, form: 'text' as const })) : undefined;
-      const editable = !frame && targets?.items.some(item => !item.disabled && !item.readonly && item.actions.includes('type')) === true;
-      const ownedListing = (v.page === undefined || v.page === page) && (v.url === undefined || v.url === url);
       const rowChoices = !frame && ownedListing && read.state.settled === true
-        && (read.state.document_response_status ?? 200) < 400 && rows ? linkedRowChoices(rows, targets) : undefined;
+        && (read.state.document_response_status ?? 200) < 400 && rows ? linkedRowChoices(rows, targets, linked?.table_fields?.display) : undefined;
       const observation = { position: order, value, fields, choices, fullDocument, editable, linkedReads, rowChoices,
         ...(selection ? { linkedScope: selection.evidence } : {}) };
       if (!latest.has(tab) || latest.get(tab)!.position <= order) latest.set(tab, observation);
@@ -612,7 +677,8 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
             && observed.step === receipt.step && observed.page === receipt.page)) searchReceipts.push(receipt);
         }
       }
-      add(value.view, value.view.page, value.view.url, Number(value.after_step ?? value.step) + 0.5);
+      add(value.view, value.view.page, value.view.url,
+        value.view_after_reads === true ? finalBrowserViewPosition : Number(value.after_step ?? value.step) + 0.5);
       if (call.status !== 'ok' || run.success !== true) continue;
       const observation = configuredView(value, parsed, index + 1);
       if (!observation) continue;
@@ -741,6 +807,10 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
     pages.push(withControls && JSON.stringify({ ...result, pages: [...pages, withControls] }).length <= 6_000
       ? withControls : value);
     result.omitted_tabs--;
+  }
+  if (review && pages.some(page => page.page === review.reads.get(calls.length)?.page && page.source_call === calls.length)) {
+    const evidence = dialogReadback(review.reads, review.submitted, calls.length);
+    if (evidence && JSON.stringify({ ...result, dialog_readback: evidence }).length <= 6_000) result.dialog_readback = evidence;
   }
   if (nativeForm) {
     const existing = pages.find(page => page.page === nativeForm.page && page.url === nativeForm.url);
@@ -935,6 +1005,14 @@ export const browserCurrentContext = (calls: readonly ChatPriorToolCall[], actTo
         media.screenshot = { tool: screenshotTool, args: { page: page.page, ref: player.ref, capture: 'element', filename } };
         if (JSON.stringify(context).length > 5_400) delete media.screenshot;
       }
+    }
+  }
+  const change = observedRowChange(comparisons);
+  if (change) {
+    const page = pages.find(item => item.observation_id === change.after_observation && item.source_call === calls.length);
+    if (page && JSON.stringify(change).length <= 600) {
+      page.observed_row_change = change;
+      if (JSON.stringify(context).length > 6_000) delete page.observed_row_change;
     }
   }
   return context;

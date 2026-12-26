@@ -1439,7 +1439,7 @@ describe('D-410 slice 10, part 4 — its AI line, on its settings (§5; ruling 9
     const h = rig();
     expect(block(h).textContent).toContain(A.heading);
     expect(block(h).textContent).toContain(A.lead);
-    expect(field(h).value).toBe('Written by our AI assistant.');
+    expect(field(h).value).toBe('Written by an AI assistant.');
     expect(field(h).getAttribute('maxlength')).toBe('200');
     expect(field(h).getAttribute('aria-label')).toBe('Its AI line: Support desk');
     expect(block(h).textContent).toContain(A.recued);
@@ -1468,7 +1468,7 @@ describe('D-410 slice 10, part 4 — its AI line, on its settings (§5; ruling 9
     await settle();
     expect(field(h).value).toBe(OWN);
     expect(h.doc.activeElement).toBe(field(h));
-    type(h, 'Written by our AI assistant.');
+    type(h, 'Written by an AI assistant.');
     act(h, 'save')!.click();
     expect(h.saves[1]!.change).toEqual({ kind: 'ai-line', line: undefined });
   });
@@ -2411,11 +2411,10 @@ describe('D-410 slice 12e, its fifth part — an email automation\'s tenants\' s
     expect(h.alerts()).toEqual([W.tenantsInvalidEmail(TENANT_REPAIR_KIND_WORDS.gas)]);
     h.type('contractor:gas:email', '');
     h.choose('rent:from', 'gmail-main');
-    h.enter('rent:currency');
-    expect(h.alerts()).toEqual([W.tenantsInvalidCurrency]);
     h.type('rent:currency', '£');
     h.save().dispatch('click');
     expect(h.alerts()).toEqual([W.tenantsInvalidCurrency]);
+    expect(h.field('rent:currency')!.getAttribute('aria-invalid')).toBe('true');
     // Enter mid-composition sends nothing.
     h.type('rent:currency', 'GBP');
     h.enter('rent:currency', true);
@@ -2425,6 +2424,36 @@ describe('D-410 slice 12e, its fifth part — an email automation\'s tenants\' s
       contractors: { gas: { name: 'Gas Fitters' } }, rent: { from: 'gmail-main', currency: 'GBP' },
     } }]);
     h.panel.dispose();
+  });
+
+  // 2026-12-24 — Rental Book keeps one currency for the whole pack: the owner says it there, and need not say it here.
+  it('rent with its currency left blank is kept without one: it is Rental Book\'s, and the box says so', async () => {
+    const h = tenants();
+    h.offers[0]!.resolve(OFFERS);
+    await settle();
+    h.tick(true);
+    h.choose('rent:from', 'gmail-main');
+    expect(h.text()).toContain('Left blank, it is the currency you set in Rental Book with “Set the currency”.');
+    h.enter('rent:currency');
+    expect(h.alerts()).toEqual([]);
+    const kept = { rent: { from: 'gmail-main' } };
+    expect(h.saves.map((one) => one.change)).toEqual([{ kind: 'tenant-requests', setting: kept }]);
+    h.panel.dispose();
+    // One it had is taken out again; kept without one, it shows a blank box, and saved as it is it sends nothing.
+    const own = tenants({ settings: { ...KEPT, tenant_requests: { rent: { from: 'gmail-main', currency: 'EUR' } } } as DishAiAutomation });
+    own.offers[0]!.resolve(OFFERS);
+    await settle();
+    own.type('rent:currency', ' ');
+    own.save().dispatch('click');
+    expect(own.saves.map((one) => one.change)).toEqual([{ kind: 'tenant-requests', setting: kept }]);
+    own.panel.dispose();
+    const without = tenants({ settings: { ...KEPT, tenant_requests: kept } as DishAiAutomation });
+    without.offers[0]!.resolve(OFFERS);
+    await settle();
+    expect(without.field('rent:currency')!.value).toBe('');
+    without.save().dispatch('click');
+    expect(without.saves).toEqual([]);
+    without.panel.dispose();
   });
 
   it('rent: no mailbox it can use leaves it off and says why; a held one kept says its reminders wait; another automation '

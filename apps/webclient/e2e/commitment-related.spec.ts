@@ -33,9 +33,9 @@ test('desktop Edit Commitment saves a new contact and cleared deadline and keeps
     const evidence = record.locator('[data-commitment-section="evidence"]');
     await evidence.locator('summary').click();
     const editor = page.getByRole('dialog', { name: 'Edit Commitment', exact: true });
-    const statement = editor.getByRole('textbox', { name: 'Statement', exact: true });
-    const contact = editor.getByRole('combobox', { name: 'Counterparty contact', exact: true });
-    const deadline = editor.getByLabel('Promised for at', { exact: true });
+    const statement = editor.getByRole('textbox', { name: 'What is promised', exact: true });
+    const contact = editor.getByRole('combobox', { name: 'With', exact: true });
+    const deadline = editor.getByLabel('Deadline', { exact: true });
     const save = editor.getByRole('button', { name: 'Save', exact: true });
     const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
     await edit.press('Enter');

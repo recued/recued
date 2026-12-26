@@ -315,6 +315,7 @@ describe('proReachability — the Pro card', () => {
     const store = memoryStore();
     store.putVerdict(verdict('alice.recued.net', { https_ok: false }));
     expect(service({ store, rows: [pro] }).proReachability()).toEqual({ reachable: true });
+    expect(service({ store, rows: [{ ...pro, program_port: 8791 }] }).proReachability()).toEqual({ reachable: true });
   });
 
   it('is not reachable when nothing answered, or while the public listener is down', () => {
@@ -340,10 +341,14 @@ describe('probeDue — asks the cloud about fleet-issued names only, when due', 
         row('own.example.com', { cert_source: 'byo_uploaded' }),
         row('proxied.example.com', { cert_source: 'byo_external', tls_topology: 'upstream_terminated' }),
         row('off.recued.net', { enabled: false }),
+        // Whether visitors get in is asked for a program's name as well (D-425).
+        row('program.recued.net', { program_port: 8791 }),
       ],
     });
     await svc.probeDue();
-    expect(probe.mock.calls).toEqual([['alice.recued.net', 443], ['shop.example.com', 443]]);
+    expect(probe.mock.calls).toEqual([
+      ['alice.recued.net', 443], ['shop.example.com', 443], ['program.recued.net', 443],
+    ]);
   });
 
   it('re-probes a reached name after 6 hours and any other after 30 minutes', async () => {
@@ -480,6 +485,29 @@ describe('handed-out addresses — kept by someone else, so they move only when 
       hostname: 'shop.example.com', hostname_unusable: true,
     });
     expect(store.pins().customer_access).toMatchObject({ hostname: 'shop.example.com', by: 'owner' });
+  });
+
+  it('leaves out a name that opens another program, wherever an address of Recued\'s is meant (D-425)', () => {
+    const store = memoryStore();
+    const rows = [row('alice.recued.net'), row('shop.example.com')];
+    const svc = service({ store, rows, configured: 'https://shop.example.com' });
+    svc.setAddressUse('webhooks', 'shop.example.com');
+    expect(svc.baseUrls('ask')).toEqual(['https://shop.example.com', 'https://alice.recued.net']);
+    rows[1] = row('shop.example.com', { program_port: 8791 });
+
+    expect(svc.addressChoices()).toEqual([{ hostname: 'alice.recued.net', base_url: 'https://alice.recued.net' }]);
+    expect(svc.ownBaseUrls()).toEqual(['https://alice.recued.net']);
+    expect(svc.baseUrls('ask')).toEqual(['https://alice.recued.net']);
+    expect(svc.handOut('reception').base_url).toBe('https://alice.recued.net');
+    // Kept for a use before: reported, never replaced.
+    expect(svc.handOut('webhooks')).toEqual({
+      use: 'webhooks', source: 'owner', base_url: null, hostname: 'shop.example.com', hostname_unusable: true,
+    });
+    expect(() => svc.setAddressUse('reception', 'shop.example.com')).toThrow(AddressChoiceError);
+
+    // With no other name there is no address at all, and nothing can be made public.
+    rows[0] = row('alice.recued.net', { program_port: 8792 });
+    expect(svc.ownBaseUrls()).toEqual([]);
   });
 
   it('refuses a name that cannot be picked, and goes back to automatic on null', () => {

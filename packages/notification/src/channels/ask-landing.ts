@@ -219,6 +219,9 @@ export interface AskLandingDetail {
   edit?: AskLandingEditControl;
   /** D-409 — an AI step wrote this value, so it is shown whole (`ServerPendingAskDetail.ai_written`). */
   ai_written?: true;
+  /** 2026-12-24 — the approval card keeps it under "The technical bits" (`ServerPendingAskDetail.detail`). The `/ask`
+   *  page never has one. */
+  detail?: true;
 }
 
 /** The rendered form control for one editable arg. */

@@ -75,8 +75,13 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 const handleSave = (
   store: DraftStore,
-  args: IngredientDraftSaveArgs,
+  request: IngredientDraftSaveArgs,
 ): IngredientDraftSaveResult => {
+  const guarded = isPlainObject(request) && 'commit' in request;
+  const args = guarded ? request.commit : request;
+  if (guarded && ('body' in request || 'draft_id' in request)) {
+    return { ok: false, code: 'bad_request', message: 'Choose one draft save format.' };
+  }
   if (!isPlainObject(args) || !('body' in args) || !isPlainObject(args.body)) {
     return { ok: false, code: 'bad_request', message: 'ingredient.draft.save: body must be an object' };
   }
@@ -85,13 +90,34 @@ const handleSave = (
     || Buffer.byteLength(JSON.stringify(args.pack), 'utf8') > INGREDIENT_DRAFT_PACK_MAX_BYTES)) {
     return { ok: false, code: 'bad_request', message: 'ingredient.draft.save: pack must be a small object' };
   }
-  const result = store.save({
-    ...(typeof args.draft_id === 'string' && args.draft_id !== '' ? { draft_id: args.draft_id } : {}),
+  const values = {
     ...(typeof args.title === 'string' ? { title: args.title } : {}),
     body: args.body,
     ...(args.pack !== undefined ? { pack: args.pack } : {}),
-  });
+  };
+  let result;
+  if (guarded) {
+    const commit = request.commit;
+    if (commit && typeof commit.request_id === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(commit.request_id)
+      && !('draft_id' in commit) && !('revision' in commit)) {
+      result = store.commit({ ...values, draft_id: commit.request_id }, null);
+    } else if (commit && !('request_id' in commit) && typeof commit.draft_id === 'string'
+      && commit.draft_id && typeof commit.revision === 'string' && commit.revision) {
+      result = store.commit({ ...values, draft_id: commit.draft_id }, commit.revision);
+    } else {
+      return { ok: false, code: 'bad_request', message: 'A new draft ID or the current draft revision is required.' };
+    }
+  } else {
+    result = store.save({
+      ...values,
+      ...(typeof args.draft_id === 'string' && args.draft_id !== '' ? { draft_id: args.draft_id } : {}),
+    });
+  }
   if ('error' in result) {
+    if (result.error === 'conflict') {
+      return { ok: false, code: 'conflict', message: 'The draft changed or was removed. Your edits are still here.' };
+    }
     return result.error === 'too_large'
       ? { ok: false, code: 'too_large', message: 'ingredient.draft.save: body exceeds the draft size cap' }
       : { ok: false, code: 'limit_reached', message: 'ingredient.draft.save: per-pair draft limit reached' };
@@ -159,6 +185,15 @@ const handleDelete = (
   store: DraftStore,
   args: IngredientDraftDeleteArgs,
 ): IngredientDraftDeleteResult => {
+  if (isPlainObject(args) && 'reviewed' in args) {
+    const review = args.reviewed;
+    if ('draft_id' in args || !isPlainObject(review) || typeof review.draft_id !== 'string' || !review.draft_id
+      || typeof review.revision !== 'string' || !review.revision) {
+      return { ok: false, code: 'bad_request', message: 'Review the current pack draft before discarding it.' };
+    }
+    return store.delete(review.draft_id, review.revision) ? { ok: true, deleted: true }
+      : { ok: false, code: 'conflict', message: 'This pack draft changed or was removed. Check the latest version.' };
+  }
   if (!isPlainObject(args) || typeof args.draft_id !== 'string' || args.draft_id === '') {
     return { ok: false, code: 'bad_request', message: 'ingredient.draft.delete: draft_id is required' };
   }

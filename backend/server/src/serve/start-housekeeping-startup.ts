@@ -38,15 +38,6 @@ export interface StartHousekeepingStartupOptions {
   readonly storage: HousekeepingStartupStorageContext;
   /** D-188 — the owner's pause, for a vendor's live stream (Salesforce's). */
   readonly isServerPaused?: () => boolean;
-  /** D-269 step 4 — called once when quiet hours ends, with a digest recomputed
-   *  from anchor rows. Threaded from the caller, which owns the notification
-   *  block. Absent ⇒ no card. */
-  /** D-269 — the booking / calendar reminder sink, threaded from the caller
-   *  that owns the notification block. */
-  readonly notifyReminder?: (message: { title: string; text: string }) => void;
-  readonly onQuietHoursReleased?: (
-    digest: import('@recued/contracts').QuietHoursDigest,
-  ) => void;
   readonly app: HousekeepingStartupAppContext;
   readonly collection: HousekeepingStartupCollectionContext;
   readonly upstreamMergeRegistry: UpstreamMergeRegistry | undefined;
@@ -119,10 +110,6 @@ export const startHousekeepingStartup = async (
   });
 
   return startServeHousekeepingScheduler({
-    ...(options.notifyReminder ? { notifyReminder: options.notifyReminder } : {}),
-    ...(options.onQuietHoursReleased
-      ? { onQuietHoursReleased: options.onQuietHoursReleased }
-      : {}),
     storage,
     app,
     collection: options.collection,

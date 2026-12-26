@@ -37,7 +37,8 @@ import { createPreflightResumer } from '../preflight-resumer.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createRecordsStore } from '../records/store.js';
 import { raiseRoundGather, type DeferredHold, type RoundMember } from '../chat-gather.js';
-import { registerRunQuestionHandler } from '../run-question.js';
+import { createGatedActionStore, type GatedActionRecord } from '../gated-action-store.js';
+import { registerRunQuestionHandler, runQuestionReceiptOutcome } from '../run-question.js';
 import { stopAllowing } from '../stop-allowing.js';
 import { projectRunResultForAgent, RAN_WITHOUT_ASKING_MESSAGE, ranWithoutAskingSentence } from '../run-result-agent-projection.js';
 import { createSessionGrantResolver } from '../session-grant-resolver.js';
@@ -84,7 +85,8 @@ const recipeOf = (steps: unknown[], extra: Record<string, unknown> = {}): Recipe
   variables: {}, prefetch_steps: [], steps, output: { sidebar: [] },
 } as unknown as RecipeDefinition);
 
-const fixture = (steps: unknown[] = [ADD], extra: Record<string, unknown> = {}, pack_slug: string | null = null) => {
+const fixture = (steps: unknown[] = [ADD], extra: Record<string, unknown> = {}, pack_slug: string | null = null,
+  over: Partial<ExecuteHandlerDeps> = {}) => {
   const db = new Database(':memory:');
   const records = createRecordsStore(db, { now: () => Date.now() });
   records.installNamespace({ owner: NOTES, version: 1, storage_schema_hash: 'a'.repeat(64), declaration_hash: 'b'.repeat(64),
@@ -131,7 +133,10 @@ const fixture = (steps: unknown[] = [ADD], extra: Record<string, unknown> = {}, 
     list: vi.fn(async () => [...rows.values()]),
     size: vi.fn(async () => rows.size),
   } as unknown as CheckpointStore;
+  // As the server runs: every hold keeps a durable receipt, which an answer claims before anything goes out.
+  const receipts = createGatedActionStore(createInMemoryCollection<GatedActionRecord>());
   const deps = {
+    gatedActionStore: receipts,
     recipeStore: stored, baseVault: {}, recordsStore: records, instanceId: 'd-402-f3',
     executorConfig: { manifests, bridgeDispatcherRef: () => ({ dispatch: sent, cancel: vi.fn(), canResolve: vi.fn(() => false) }) },
     opAdmissionGate: createOpAdmissionGate({ grantEntryStore, definitionStore }),
@@ -144,8 +149,9 @@ const fixture = (steps: unknown[] = [ADD], extra: Record<string, unknown> = {}, 
     // An AI app's run resumes only under its contract's authority as it stands then (as the server reads it).
     approvalResumeAuthority: { resolve: ({ execution_source }: { execution_source: ExecutionSource }) => ({
       admitted: true, execution_source, contract_snapshot: APP_SNAPSHOT() }) },
+    ...over,
   } as unknown as ExecuteHandlerDeps;
-  const resumer = createPreflightResumer({ getExecuteDeps: () => deps, auditLog });
+  const resumer = createPreflightResumer({ getExecuteDeps: () => deps, auditLog, gatedActionStore: receipts });
   registerPreflightHandler(block, { checkpointStore, resumer });
   registerRunQuestionHandler(block as never, { checkpointStore, resumer, store: triggerPreapprovals });
   const notes = () => records.ownerSearch({ owner: NOTES, entity: 'note', filters: {}, limit: 20 }).records.map((row) => row.id).sort();
@@ -159,7 +165,7 @@ const fixture = (steps: unknown[] = [ADD], extra: Record<string, unknown> = {}, 
     const [ask] = await open();
     await block.submitAnswer({ ask_id: ask!.ask_id, option, via: 'ui' });
   };
-  return { recipe, run, notes, open, answer, rows, triggerPreapprovals, browserPasses, clicks, sent, jobs,
+  return { recipe, run, notes, open, answer, rows, receipts, triggerPreapprovals, browserPasses, clicks, sent, jobs,
     version: triggerPreapprovalRecipeSha256(recipe) };
 };
 
@@ -257,6 +263,17 @@ describe('D-402 slice F3d — an AI app\'s run', () => {
     expect(f.triggerPreapprovals.listCallers()).toMatchObject([{ caller: { kind: 'ai_app', contract_id: 'k-claude' }, uses: 1 }]);
   });
 
+  it('"Ask me at each step": the write asks at its step, and its Approve runs it', async () => {
+    const f = fixture();
+    await f.run('n1', APP_SOURCE);
+    await f.answer('run_each_step');
+    expect(f.notes()).toEqual([]);
+    expect((await f.open()).map((ask) => ask.handler_kind)).not.toContain(RUN_QUESTION_ASK_KIND);
+    await f.answer('approve');
+    expect(f.notes()).toEqual(['n1']);
+    expect(await f.open()).toEqual([]);
+  });
+
   it('the app\'s "Always" covers its later runs, never your chats\', and once ended from your chat it asks again', async () => {
     const f = fixture();
     expect((await f.run('n1', APP_SOURCE)).awaiting_approval).toBe(true);
@@ -274,6 +291,60 @@ describe('D-402 slice F3d — an AI app\'s run', () => {
       { caller: { kind: 'ai_app', contract_id: 'k-claude' }, recipe_id: 'add-note', by: 'owner_chat' }).preapprovals).toBe(1);
     expect((await f.run('n4', APP_SOURCE)).awaiting_approval).toBe(true);
     expect(f.notes()).toEqual(['n1', 'n2']);
+  });
+});
+
+describe('D-402 — what the owner reads once the question is answered: how the run ended, never "could not prove"', () => {
+  const closed = async (f: ReturnType<typeof fixture>) =>
+    Object.fromEntries((await f.receipts.list()).map((row) => [row.gated_step_id, [row.status, row.status_message]]));
+  const READS_FIRST = [{ id: 'title', transform: 'slice', array: ['Morning note'], start: 0, end: 1 }, ADD];
+  const FINISHED = ['succeeded', 'The run finished.'];
+  const CHECK = 'Some of its steps may have gone ahead, so check Logs before running it again.';
+
+  it.each([['the asking step first', [ADD], 'add'], ['a step that reads first', READS_FIRST, 'title']] as const)(
+    '"Yes, this time" and "Always", %s: the run finished', async (_name, steps, first) => {
+      for (const answer of ['run_once', 'run_always']) {
+        const f = fixture([...steps]);
+        await f.run('n1', APP_SOURCE);
+        await f.answer(answer);
+        expect(f.notes()).toEqual(['n1']);
+        expect(await closed(f)).toEqual({ [first]: FINISHED });
+      }
+    });
+
+  it('"Ask me at each step", a step that reads first: it says the run now asks; the step\'s own receipt says it ran', async () => {
+    const f = fixture(READS_FIRST);
+    await f.run('n1', APP_SOURCE);
+    await f.answer('run_each_step');
+    const started = ['succeeded', 'The run started and now asks you about one of its steps. That step has not run yet.'];
+    expect(await closed(f)).toEqual({ title: started, add: ['awaiting_approval', 'Waiting for owner approval.'] });
+    await f.answer('approve');
+    expect(f.notes()).toEqual(['n1']);
+    expect(await closed(f)).toMatchObject({ title: started, add: ['succeeded', expect.any(String)] });
+  });
+
+  it('"Ask me at each step", then Deny at the step: denied, nothing having run', async () => {
+    const f = fixture();
+    await f.run('n1', APP_SOURCE);
+    await f.answer('run_each_step');
+    await f.answer('deny');
+    expect(f.notes()).toEqual([]);
+    expect(await closed(f)).toMatchObject({ add: ['denied', expect.any(String)] });
+  });
+
+  it('a run that stops on an error: failed, and to check before running it again', async () => {
+    const f = fixture([{ ...ADD, input: { operation: 'create', args: { id: '{{context.note_id}}', values: {} } } }]); // no title
+    await f.run('n1', APP_SOURCE);
+    await f.answer('run_once');
+    expect(f.notes()).toEqual([]);
+    expect(await closed(f)).toEqual({ add: ['failed', `The run stopped on an error. ${CHECK}`] });
+  });
+
+  it('the words for the ends the runs above do not reach', () => {
+    expect(runQuestionReceiptOutcome({ success: false, run_terminated: 'cancelled' } as never))
+      .toMatchObject({ status: 'cancelled', status_message: `The run was stopped before it finished. ${CHECK}` });
+    expect(runQuestionReceiptOutcome({ success: false, awaiting_peer: true } as never))
+      .toMatchObject({ status: 'succeeded', status_message: 'The run started and now waits for someone else\'s answer.' });
   });
 });
 
@@ -444,6 +515,44 @@ describe('D-402 slice F5 (§7.10) — the run says what ran without asking, and 
     expect(ranWithoutAskingSentence({ writes: [{ by: 'trigger', count: 1 }] }))
       .toBe('What it changed ran without asking the user, since the user approved ahead what this runs.');
     expect(ranWithoutAskingSentence({ writes: [] })).toBeUndefined();
+  });
+});
+
+describe('D-402 ruling 19 — what a yes lets go ahead is shown where it can be known before the run', () => {
+  const NOTE = { ...ADD, input: { operation: 'create', args: { id: 'n1', values: { title: 'Morning note' } } } };
+  const CLICK = { id: 'click', op: 'core.dom.click', args: { target: 'https://example.test/*', page: '7:ABCDEF0123', ref: 'e12' } };
+  const KNOWN_AS_IT_RUNS = 'only known as it runs. To see them before each step goes ahead, choose “Ask me at each step”.';
+  const asked = async (steps: unknown[]) => {
+    const heldCallDetails = vi.fn(() => [{ label: 'title', value: 'Morning note' }]);
+    const f = fixture(steps, {}, null, { heldCallDetails } as Partial<ExecuteHandlerDeps>);
+    expect((await f.run('n1')).awaiting_approval).toBe(true);
+    const calls = (heldCallDetails.mock.calls as unknown as Array<[Checkpoint]>).map(([checkpoint]) => checkpoint);
+    return { text: (await f.open())[0]!.message.text, calls };
+  };
+
+  it('a pack\'s own action the recipe fixes: its row, read by the action the step makes and the values it will be given', async () => {
+    const { text, calls } = await asked([NOTE]);
+    expect(text).toContain('it will: add a note.\n\n- Title: Morning note\n\n');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ gated_step_id: 'add', step_state: { add: { input: { id: 'n1', values: { title: 'Morning note' } } } },
+      approved_target: { ingredient_slug: 'f3-notes' } });
+  });
+
+  it('⛔ a click: which button is pressed is the page\'s to say, so the question shows no row of it, and says so', async () => {
+    const { text, calls } = await asked([CLICK]);
+    expect(text).toContain(`The details are ${KNOWN_AS_IT_RUNS}`);
+    expect(calls).toEqual([]);
+    // Beside an action it can show, it says there is more.
+    const both = await asked([NOTE, CLICK]);
+    expect(both.text).toContain('- Title: Morning note');
+    expect(both.text).toContain(`Some details are ${KNOWN_AS_IT_RUNS}`);
+  });
+
+  it('⛔ a step that asks all the same is no part of what a yes lets go ahead: its values wait for its own question', async () => {
+    const remove = { id: 'remove', ingredient: 'f3-notes', input: { operation: 'delete', args: { id: 'n1' } } };
+    const { text, calls } = await asked([NOTE, remove]);
+    expect(calls.map((checkpoint) => checkpoint.gated_step_id)).toEqual(['add']);
+    expect(text).not.toContain('only known as it runs');
   });
 });
 

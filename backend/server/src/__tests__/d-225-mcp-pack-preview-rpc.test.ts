@@ -177,7 +177,9 @@ describe('D-225 — mcpPackPreview', () => {
     // not succeed tells us nothing, so it must not render as a decision.
     const name = await enrollMcp();
     const dead: HttpFetcher = async () => { throw new Error('dns failed'); };
-    await expect(preview(name, dead)).rejects.toThrow(/probe did not return a tool list/);
+    await expect(preview(name, dead)).rejects.toThrow(
+      'Recued could not read this server\'s tools. Recued could not reach it: dns failed.',
+    );
   });
 
   it('refuses an unknown connection', async () => {

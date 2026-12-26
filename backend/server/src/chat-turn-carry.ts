@@ -36,6 +36,7 @@ import { partitionPriorToolCalls, tier1CallTitle, type ChatPlanRecord, type Chat
 import { planApproval } from '@recued/gateway';
 import { declinedActionWords, type ActedOnAction } from './chat-rolling-brief.js';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
+import { TOOLS_SEARCH_TOOL_NAME } from './chat-tools-search-name.js';
 import { D214_INTERNAL_TOOL_NAMES } from './execution-case-vocabulary.js';
 
 /** The share of the turn's input budget the next packet may reach before the closing fold runs. */
@@ -210,7 +211,8 @@ export const actedOnActionEntry = (
   if (record === undefined) return { action: action.words, outcome: ACTED_ON_OUTCOME_WORDS.held };
   const { plan, execution } = record;
   const words = plan.args !== null && plan.args !== undefined
-    ? declinedActionWords(plan.tool, tier1CallTitle(plan.tool, plan.args), plan.args, timeZone) : action.words;
+    // 2026-12-16 (D-342 §81) — by the names its ask was given, as its card reads ("Mark a milestone reached").
+    ? declinedActionWords(plan.tool, tier1CallTitle(plan.tool, plan.args, plan.value_labels), plan.args, timeZone) : action.words;
   const outcome: keyof typeof ACTED_ON_OUTCOME_WORDS = plan.hold?.lapsed_at !== undefined ? 'expired'
     : plan.status === 'cancelled'
       ? (plan.hold?.replaced_at !== undefined || plan.hold?.withdrawn !== undefined ? 'withdrawn' : 'declined')
@@ -252,6 +254,22 @@ export const carryIsAllowed = (
 export const carriedResults = (calls: readonly ChatPriorToolCall[]): ChatPriorToolCall[] =>
   calls.filter((call) => !notAResult(call.tool_name));
 
+/** 2026-12-19 (D-347 §13; the owner: "look into One evening brief of yours also hit the cap") — a search of the tool
+ *  catalog (`tools.search`): what tools there are, which every turn is given (`available_tools`) and can search again
+ *  in one call, and nothing of the owner's. It rides to the next turn, to run what it found once the owner answers,
+ *  and no further ({@link spentCatalogSearch}), and no closing fold reads it. Case 1's check-in 5 searched the catalog
+ *  once (66,962 characters: 53 matches, 42 tools turned off), nothing ever used it, and it rode raw in each evening's
+ *  calls for 11 weeks, a third of every packet, until check-in 16's evening passed the closing limit and the fold that
+ *  closed it was cut at 16,000 tokens. */
+export const isCatalogSearch = (call: Pick<ChatPriorToolCall, 'tool_name'>): boolean => call.tool_name === TOOLS_SEARCH_TOOL_NAME;
+
+/** Whether `call` is a catalog search an earlier turn carried in (`carriedIn`, as the turn opened): this turn was the
+ *  next one, so it goes no further. Told by when it started, which a copy of the call keeps. */
+export const spentCatalogSearch = (carriedIn: readonly ChatPriorToolCall[]): ((call: ChatPriorToolCall) => boolean) => {
+  const starts = new Set(carriedIn.filter(isCatalogSearch).map((call) => call.started_at));
+  return (call) => isCatalogSearch(call) && starts.has(call.started_at);
+};
+
 /** 2026-12-11 (D-343 §10.49; the owner: "do the open items") — what a write did, as far as anyone is told: it ran
  *  (`done`), it ran and failed (`failed`), or nothing yet or at all (still waiting for the owner, refused before it ran,
  *  or answered no: `undefined`). A call as saved (`ChatToolCall`) or as a turn reads it (`ChatPriorToolCall`). */
@@ -284,6 +302,24 @@ export const withoutStaleReads = (
   return changed.length === 0 ? [...carried] : carried.filter((read) => isWrite(read.tool_name) || !changed.some((write) =>
     toolKind(write.tool_name) === toolKind(read.tool_name) && write.completed_at >= read.completed_at));
 };
+
+/** 2026-12-24 (D-347 §18; the owner: "fix") — what an evening's close leaves the next turn once its day is recorded: what was
+ *  looked up for something else, without a recall's results or a read a write of the evening may have changed. What the
+ *  evening looked up (`itsOwn`, told by when) goes with its day: the record keeps that, and a later turn looks again. Left to
+ *  ride, some 1,400 characters an evening piled up until a note was written of them all. Its writes stay: they are recorded
+ *  as completed. */
+export const withoutDayReads = (calls: readonly ChatPriorToolCall[], itsOwn: (at: number) => boolean,
+  isWrite: (tool_name: string) => boolean): ChatPriorToolCall[] =>
+  withoutStaleReads(partitionPriorToolCalls(calls).prior.filter((call) => isWrite(call.tool_name) || !itsOwn(call.completed_at)), calls, isWrite);
+
+/** 2026-12-25 (D-347 §18) — how long an evening's close goes on, for what it looks up: until then its turns hand that on raw
+ *  and write no note. Past it, a message is a turn like any other, though the day's record still waits: one left waiting
+ *  overnight had every later message of the conversation taken for the evening's. */
+export const EVENING_MS = 3 * 3_600_000;
+/** And a source read handed on raw is dropped as it is read: an evening's whose owner never answered would open the next
+ *  morning as if it were current. A quick message takes one over sooner, at most as old as the turn that made it is long. */
+export const sourceReadLeftBehind = (now: number) => (call: Pick<ChatPriorToolCall, 'tool_name' | 'completed_at'>): boolean =>
+  SOURCE_READ_TOOLS.has(call.tool_name) && now - call.completed_at > EVENING_MS;
 
 const isPriorToolCall = (value: unknown): value is ChatPriorToolCall => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;

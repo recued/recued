@@ -22,12 +22,14 @@ import {
   ATTENTION_DIALOG_ATTR,
   ATTENTION_ERROR_ANNOUNCER_ATTR,
   ATTENTION_GATEWAY_ASK_CASE_ATTR,
+  ATTENTION_GATEWAY_ASK_GOAL_ATTR,
   ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR,
   ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR,
   ATTENTION_GATEWAY_ASK_DETAILS_ATTR,
   ATTENTION_GATEWAY_ASK_GOES_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR,
+  ATTENTION_GATEWAY_ASK_EMAIL_CODE_ATTR,
   ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR,
   ATTENTION_GATEWAY_ASK_ROW_ATTR,
   ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR,
@@ -2896,9 +2898,12 @@ describe('D-174 - approval attention top-bar adapter', () => {
           details: [
             { label: 'Device', value: 'lock.kitchen_door' },
             { label: 'body.transition', value: '<b>2</b>' },
+            // 2026-12-24 — an id of Recued's own is on the ask's card, under "The technical bits".
+            { label: 'signoff_id', value: '82e274b9-09b4', detail: true },
           ],
         }),
         ask('gw-no-details'),
+        ask('gw-only-an-id', { details: [{ label: 'signoff_id', value: '82e274b9-09b4', detail: true }] }),
       ],
     });
     await handle.whenLoaded();
@@ -2911,6 +2916,7 @@ describe('D-174 - approval attention top-bar adapter', () => {
     // A raw key reads as the card reads it; a value is text, never markup.
     expect(html).toContain('<dt>Body transition</dt>');
     expect(html).toContain('<dd>&lt;b&gt;2&lt;/b&gt;</dd>');
+    expect(html).not.toContain('82e274b9-09b4');
     // The values come before the prose, inside the unlock's own row.
     const rowAt = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-unlock"`);
     const detailsAt = html.indexOf(ATTENTION_GATEWAY_ASK_DETAILS_ATTR);
@@ -2927,6 +2933,7 @@ describe('D-174 - approval attention top-bar adapter', () => {
       asks: () => [
         ask('gw-save', { title: 'Save to memory', chat_plan: { session_id: 'sess-1', plan_id: 'plan-1', changeable: true } }),
         ask('gw-event', { title: 'Add a calendar event', chat_plan: { session_id: 'sess-1', plan_id: 'plan-2' } }),
+        ask('gw-offer', { title: 'Worth remembering?', chat_session_id: 'sess-2' }),
         ask('gw-other'),
       ],
     });
@@ -2943,6 +2950,9 @@ describe('D-174 - approval attention top-bar adapter', () => {
     expect(rowOf('gw-save')).toContain(`${ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR}="gw-save"`);
     expect(rowOf('gw-event')).toContain('href="#chat/session/sess-1/plan/plan-2"');
     expect(rowOf('gw-event')).toContain('aria-label="Review in Chat: Add a calendar event"');
+    // 2026-12-25 — the ask about how an answer turned out leads to the conversation it means.
+    expect(rowOf('gw-offer')).toContain('href="#chat/session/sess-2"');
+    expect(rowOf('gw-offer')).toContain('aria-label="Review in Chat: Worth remembering?"');
     expect(rowOf('gw-other')).not.toContain(ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR);
     // Its answers are still there to press, after the link.
     expect(rowOf('gw-save').indexOf(ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR))
@@ -3027,6 +3037,49 @@ describe('D-174 - approval attention top-bar adapter', () => {
     expect(await open(raised + 5 * 60_000)).toContain('Waiting 5m &middot; Answer to continue');
     expect(await open(raised + 3 * 3_600_000)).toContain('Waiting 3h &middot; Answer to continue');
     expect(await open(raised + 10_000)).toContain('Raised just now &middot; Answer to continue');
+  });
+
+  it('opens the exact prepared run from the bell and offers no inline decision', async () => {
+    let pending = true;
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => pending ? [ask('review', {
+      title: 'Approve: Send an email', owner_review: { kind: 'preapproval', proposal_id: 'pap_review' }, options: [],
+    })] : [] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    await handle.whenLoaded();
+    expect(topbar.innerHTML).toContain('href="#approvals/preapproval/pap_review"');
+    expect(topbar.innerHTML).toContain('Send an email');
+    expect(topbar.innerHTML).not.toContain('Answer to continue');
+    expect(topbar.innerHTML).not.toContain('data-action="gateway-ask-answer"');
+    topbar.fireAction({ 'data-action': 'close-attention' });
+    pending = false;
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    await handle.whenLoaded();
+    expect(topbar.innerHTML).not.toContain('pap_review');
+    handle.dispose();
+  });
+
+  it('removes a review changed elsewhere while the bell stays open and stops checking once it is gone', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    const { handle, runPendingAsksList, topbar } = mountFor({ rows: () => [], asks: () => pending ? [ask('review', {
+      owner_review: { kind: 'preapproval', proposal_id: 'pap_email' }, options: [],
+    })] : [] });
+    try {
+      await handle.whenLoaded();
+      topbar.fireAction({ 'data-action': 'open-attention' });
+      await handle.whenLoaded();
+      expect(topbar.innerHTML).toContain('pap_email');
+      pending = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await handle.refreshApprovals(); // An unrelated repaint must not postpone the read.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(topbar.innerHTML).not.toContain('pap_email');
+      expect(topbar.innerHTML).not.toContain('top-bar-attention-badge');
+      vi.mocked(runPendingAsksList).mockClear();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(runPendingAsksList).not.toHaveBeenCalled();
+    } finally { handle.dispose(); vi.useRealTimers(); }
   });
 
   it('renders pending notification.pending_asks entries in the popover list with gateway labels', async () => {
@@ -3908,6 +3961,70 @@ describe('D-174 - attention row: the action bar cannot squeeze the body', () => 
   });
 });
 
+describe('D-402 ruling 19 — the question before a run, in the tray', () => {
+  it('says what it will do, shows the email it would send, then what the buttons mean; nothing twice', async () => {
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [ask('gw-run', {
+      title: 'Run “Send a composed email”?',
+      text: 'Claude asks to run it. Without asking, it will: send an email to dana@example.com.\n\n- To: dana@example.com\n- Body: Hi Dana, <b>See you.</b>'
+        + '\n\n“Always, for this recipe” also lets later runs go ahead without asking, even when these details change.',
+      details: [{ label: 'to', value: 'dana@example.com' }, { label: 'body', value: 'Hi Dana,\n\n<b>See you.</b>' }],
+      options: [{ id: 'run_once', label: 'Yes, this time' }, { id: 'run_no', label: 'No' }],
+    })] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-run"`);
+    const row = html.slice(at, html.indexOf('</li>', at));
+    const places = ['it will: send an email to dana@example.com.', '<dt>To</dt>', '<dd>Hi Dana,\n\n&lt;b&gt;See you.&lt;/b&gt;</dd>',
+      '“Always, for this recipe” also', '>\n          Yes, this time'].map((part) => row.indexOf(part));
+    expect(places.every((place) => place >= 0), row).toBe(true);
+    expect([...places].sort((a, b) => a - b)).toEqual(places);
+    expect(row).not.toContain('- To:');
+    expect(row).not.toContain('<summary>Details');
+    handle.dispose();
+  });
+
+  it('2026-12-25 — an email written in HTML shows its words; its source is only named, as on the Approvals page', async () => {
+    const folded = 'and in Recued: Body, exactly as it is sent (HTML)';
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [ask('gw-html', {
+      title: 'Run “Send the hall note”?',
+      text: `Hall Helper asks to run it. Without asking, it will: send an email to ella@parker.example.\n\n- Body: Hi Ella, the hall is yours.\n- ${folded}`,
+      details: [{ label: 'body', value: 'Hi Ella,\n\nthe hall is yours.' },
+        { label: 'Body, exactly as it is sent (HTML)', value: '<p>Hi Ella,</p><p>the hall is yours.</p>', detail: true }],
+      options: [{ id: 'run_once', label: 'Yes, this time' }, { id: 'run_no', label: 'No' }],
+    })] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-html"`);
+    const row = html.slice(at, html.indexOf('</li>', at));
+    expect(row).toContain('<dd>Hi Ella,\n\nthe hall is yours.</dd>');
+    expect(row).toContain(folded);
+    expect(row).not.toContain('- Body');
+    expect(row).not.toContain('&lt;p&gt;');
+    handle.dispose();
+  });
+});
+
+describe('2026-12-25 — a value no person can read, in the question before a run in the tray', () => {
+  it('is only named there: the Approvals card keeps it under the technical bits', async () => {
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [ask('gw-run', {
+      title: 'Run “Set the currency”?',
+      text: 'Your chat asks to run it. Without asking, it will: save a value.\n\n- Saved as: Rental book, currency\n- and 1 internal reference in Recued: Key',
+      details: [{ label: 'saved_as', value: 'Rental book, currency' }, { label: 'key', value: 'data.shared.recipe.x', detail: true }],
+      options: [{ id: 'run_once', label: 'Yes, this time' }, { id: 'run_no', label: 'No' }],
+    })] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const at = topbar.innerHTML.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-run"`);
+    const row = topbar.innerHTML.slice(at, topbar.innerHTML.indexOf('</li>', at));
+    expect(row).toContain('<dd>Rental book, currency</dd>');
+    expect(row).toContain('and 1 internal reference in Recued: Key');
+    expect(row).not.toMatch(/data\.shared|- Saved as/u);
+    handle.dispose();
+  });
+});
+
 describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling 15)', () => {
   const automationAsk = (id: string, over: Partial<ServerPendingAsk> = {}): ServerPendingAsk => ask(id, {
     title: 'Approve: Reply to an email',
@@ -3919,14 +4036,16 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling
       '- Reply: Hello Ana, We open at 9.',
       '- To: ana@shop.example',
       '',
-      '- Case: Routine',
-      '- Action: Reply, rank 4 of 5',
+      '- Why: its settings ask you until you have approved this a few times',
+      '- If you deny: the case becomes yours',
       '',
       'Approve?',
     ].join('\n'),
     details: [{ label: 'Reply', value: 'Hello Ana,\n\nWe open at 9.' }, { label: 'To', value: 'ana@shop.example' }],
     ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why: [
-      { label: 'Case', value: 'Routine' }, { label: 'Action', value: 'Reply, rank 4 of 5' },
+      { label: 'Case', value: 'Routine', detail: true }, { label: 'Action', value: 'Reply, rank 4 of 5', detail: true },
+      { label: 'Why', value: 'its settings ask you until you have approved this a few times' },
+      { label: 'If you deny', value: 'the case becomes yours' },
     ] },
     ...over,
   });
@@ -3944,15 +4063,18 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling
     const row = html.slice(at, html.indexOf('</li>', at));
     expect(row).toContain(`${ATTENTION_GATEWAY_ASK_WHY_ATTR}="gw-reply"`);
     expect(row).toContain('<summary>Why it asks (2)</summary>');
-    expect(row).toContain('<dt>Case</dt>');
-    expect(row).toContain('<dd>Routine</dd>');
+    expect(row).toContain('<dt>If you deny</dt>');
+    expect(row).toContain('<dd>its settings ask you until you have approved this a few times</dd>');
+    // 2026-12-24 — how its grid came to it is on the Approvals card, under "The technical bits": never here.
+    expect(row).not.toContain('<dt>Case</dt>');
+    expect(row).not.toContain('rank 4 of 5');
     // The reply whole from the server, with its line breaks (the tray keeps them, as the card does).
     expect(row).toContain('<dd>Hello Ana,\n\nWe open at 9.</dd>');
     expect(ATTENTION_TOPBAR_STYLES).toMatch(/\.attention-row-detail dd \{[^}]*white-space: pre-wrap;/su);
     // The text's clipped copies of those rows are not listed again behind Details: only its Technical line is.
     expect(row).toContain('<summary>Details (1)</summary>');
     expect(row).not.toContain('- Reply:');
-    expect(row).not.toContain('- Case:');
+    expect(row).not.toContain('- Why:');
     // Take over, with what it does, among the row's actions; and its Chat, by the case's Chat.
     expect(row).toContain('Take over to answer the case yourself: its asks are withdrawn, and a reply stays in its Chat as a draft.');
     expect(row).toContain(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-reply"`);
@@ -4051,6 +4173,19 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling
     const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${id}"`);
     return at < 0 ? '' : html.slice(at, html.indexOf('</li>', at));
   };
+
+  it('D-419 §5.11 — an ask names each goal it serves, linked to the goal\'s page', async () => {
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [
+      ask('gw-goal', { goals: [{ goal_id: 'goal_00001', words: 'Ten <new> clients' }] }), ask('gw-other')] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const row = rowOf(topbar.innerHTML, 'gw-goal');
+    expect(row).toContain(`${ATTENTION_GATEWAY_ASK_GOAL_ATTR}="goal_00001"`);
+    expect(row).toContain('href="#automation/goals/goal_00001"');
+    expect(row).toContain('For your goal “Ten &lt;new&gt; clients”');
+    expect(rowOf(topbar.innerHTML, 'gw-other')).not.toContain(ATTENTION_GATEWAY_ASK_GOAL_ATTR);
+    handle.dispose();
+  });
 
   it('D-410 part 5b, step 4 — a lead\'s ask names its case and offers Take over, which leaves it, the case the owner\'s',
     async () => {
@@ -4248,6 +4383,52 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling
     topbar.fireAction({ 'data-action': 'open-ask-record' });
     await tick();
     expect(topbar.innerHTML).not.toContain('role="dialog"');
+    handle.dispose();
+  });
+
+  it('D-423 — a question about a number that came by email says so in the open, and opens that email', async () => {
+    const words = 'This number came by email at 10:42: “Your security code”, from no-reply@bank.example.';
+    const typed = (id: string, ...emails: string[]): ServerPendingAsk => ({
+      ask_id: id, title: 'Approve: Type into a web page', created_at: 1, options: [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }],
+      text: `"Type into a web page" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\nTechnical: recipe a, step b, action dom-write.\n\n${words}\n\nApprove?`,
+      typed_from: { sources: [...emails.map((record_id) => ({ words, email: { slug: 'work', record_id } })), { words }] },
+    });
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [typed('one', 'mail:abc', 'mail:abc'), typed('two', 'mail:abc', 'mail:def'), typed('none')] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const rowOf = (id: string) => {
+      const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${id}"`);
+      return html.slice(at, html.indexOf('</li>', at));
+    };
+    const links = (id: string) => [...rowOf(id).matchAll(/href="(#data\/[^"]+)"[^>]*aria-label="([^"]+)"/gu)].map(([, href, label]) => [href, label]);
+    expect(links('one')).toEqual([['#data/mail/record/work/mail%3Aabc', 'Open the email: Approve: Type into a web page']]);
+    expect(links('two').map(([, label]) => label)).toEqual(['Open email 1: Approve: Type into a web page', 'Open email 2: Approve: Type into a web page']);
+    expect(links('none')).toEqual([]);
+    expect(rowOf('one')).toMatch(/<span class="attention-row-reason">[^<]*This number came by email at 10:42/u);
+    // Following it closes the tray, as every link here does.
+    topbar.fireAction({ 'data-action': 'open-ask-record' });
+    await tick();
+    expect(topbar.innerHTML).not.toContain('role="dialog"');
+    handle.dispose();
+  });
+
+  it('D-423 — the code a yes types is in the open too, from the ask alone', async () => {
+    const email = { slug: 'work', record_id: 'mail:abc' }, words = 'It came by email at 10:42: “Your security code”, from no-reply@bank.example.';
+    const code = (id: string, email_code?: string): ServerPendingAsk => ({
+      ask_id: id, title: 'The sign-in code for bank.example', created_at: 1, text: `A step in “Work” needs the sign-in code bank.example sent you.\n${words}`,
+      options: [{ id: 'browser_secret_offer', label: 'Type it in' }, { id: 'browser_secret_always', label: 'Always allow codes from no-reply@bank.example here' }, { id: 'browser_secret_stop', label: 'Stop the task' }],
+      typed_from: { sources: [{ words, email }], code_in: email }, ...(email_code !== undefined ? { email_code } : {}),
+    });
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [code('one', '482<915'), code('unread')] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect([...topbar.innerHTML.matchAll(new RegExp(`The code: <strong ${ATTENTION_GATEWAY_ASK_EMAIL_CODE_ATTR}="([^"]+)">([^<]+)</strong>`, 'gu'))].map(([, id, digits]) => [id, digits]))
+      .toEqual([['one', '482&lt;915']]);
+    expect(topbar.innerHTML.match(/The code:/gu)).toHaveLength(1);
+    // The tap is the filled button. The yes to every code of this sender allows more, so it is not.
+    expect([...topbar.innerHTML.matchAll(/class="attention-row-action([^"]*)"[^>]*data-ask-id="one"[^>]*>\s*([^<]+?)\s*</gu)].map(([, look, label]) => [label, look!.trim()]))
+      .toEqual([['Type it in', 'attention-row-action--approve'], ['Always allow codes from no-reply@bank.example here', ''], ['Stop the task', '']]);
     handle.dispose();
   });
 

@@ -1,4 +1,5 @@
 /**
+ * D-428 §5.3.6 — bounded discovery for ledger scans with a complete fallback.
  * D-167 PII-Value Registry P4 — pure Aho-Corasick string-set matcher.
  *
  * Design of record: D-167 §2 (ALIASING). The
@@ -166,17 +167,31 @@ export const buildAhoCorasick = (patterns: readonly string[]): AhoCorasick => {
 export const findAhoCorasickMatches = (
   ac: AhoCorasick,
   text: string,
-): readonly AhoCorasickMatch[] => {
+): readonly AhoCorasickMatch[] => findBoundedMatches(ac, text, Infinity)!;
+
+/** Dense or highly overlapping text can yield far more hits than there are
+ * patterns. Let a caller with an exhaustive fallback bound temporary memory.
+ * Never return a partial result that looks like a complete list of hits.
+ * Optional separators are ignored between units. Ends still refer to the
+ * original text, so callers must also skip them when walking back to starts. */
+export const findBoundedMatches = (
+  ac: AhoCorasick,
+  text: string,
+  limit: number,
+  skip?: RegExp,
+): readonly AhoCorasickMatch[] | undefined => {
   if (typeof text !== 'string' || text.length === 0) return [];
   const { goto, fail, out } = ac;
   const matches: AhoCorasickMatch[] = [];
   let node = 0;
   for (let i = 0; i < text.length; i++) {
+    if (skip?.test(text[i]!)) continue;
     const key = fold(text[i]!);
     // Follow fail links until an edge exists (or we're back at root).
     while (node !== 0 && !goto[node]!.has(key)) node = fail[node]!;
     node = goto[node]!.get(key) ?? 0;
     const ending = out[node]!;
+    if (matches.length + ending.length > limit) return undefined;
     for (let k = 0; k < ending.length; k++) {
       matches.push({ end: i + 1, patternIndex: ending[k]! });
     }

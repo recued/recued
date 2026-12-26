@@ -150,6 +150,9 @@ describe('D-410 slice 3 — an AI automation\'s turn, in the real Chat loop', ()
       const opened = JSON.stringify(prior.find((call) => call.tool_name === 'mail.read')?.result);
       expect(opened).toContain('what are your Saturday hours?');
       expect(opened).not.toContain('permission refusal');
+      // ⛔ What it writes goes to a stranger: it gets no address of the app's, and is told to name an email in words (2026-12-25).
+      expect(opened).not.toMatch(/source_url|#data\/|Markdown|a link/u);
+      expect(opened).toContain('An email by its sender and day');
       expect(JSON.stringify(f.packets)).not.toContain('bank PIN');
 
       // Dispatched: the attached read and its own tool; the bank mail, the search and the contact write never ran.

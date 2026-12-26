@@ -97,6 +97,13 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
   };
   return {
     get,
+    /** Read through the same ownership, revision and content checks as get/update. No dependency is pinned by a preview. */
+    contentForUpdate(draftId: string, revision: number, principal: MailDraftPrincipal) {
+      const row = read(draftId, principal);
+      if (row.revision !== revision || !codec.openSync) return undefined;
+      const content = readStoredMailDraftContent(codec.openSync(row.ciphertext!));
+      return preapprovalHash(content) === row.content_hash ? content : undefined;
+    },
     /** D-264 — the provider id of this draft's last export INTO `instance`, or
      *  `null` when it was never exported there.
      *

@@ -169,7 +169,7 @@ export const BROWSER_ACT_STEPS_ARGUMENT_SCHEMA = {
     url_includes: { type: 'string', description: 'Wait: expected URL fragment; cannot combine with selector.' },
     form: { type: 'string', enum: ['outline', 'text', 'transcript'], description: 'Read presentation. transcript reads timed cues of the selected caption tracks of one observed player. Use ref or selector, and omit find and data_format. entries belongs in data_format.' },
     find: { type: 'string', minLength: 1, maxLength: 200, description: 'Read: heading/text search; CSS find requires form:"text". ref or selector instead scopes outline/text to one observed element. Omit find with ref/selector or from.' },
-    from: { type: 'integer', minimum: 0, description: 'Read: use the returned continuation line for outline or text, or next_from for transcript. 0 starts the transcript. Omit find.' },
+    from: { type: 'integer', minimum: 0, description: 'Read: use the returned continuation line for outline or text, or next_from for transcript. 0 starts the transcript. Omit find. Table: the from of a cut table\'s next_step.' },
     chars: { type: 'integer', minimum: 1, maximum: BROWSER_ACT_READ_MAX_CHARS, description: 'Read: maximum characters in this part.' },
     ready_seconds: { type: 'number', exclusiveMinimum: 0, maximum: BROWSER_ACT_MAX_WAIT_SECONDS,
       description: 'Read: observe document readiness for up to these seconds, then capture the requested scope even if it is still loading. Use on one outline or text read.' },

@@ -16,7 +16,9 @@
 
 import { e } from './escape.js';
 
-export const renderBlockLabel = (label?: string): string =>
-  typeof label === 'string' && label.trim().length > 0
+export const renderBlockLabel = (label?: string, listNote?: string): string => {
+  const heading = typeof label === 'string' && label.trim().length > 0
     ? `<h4 class="block-label">${e(label)}</h4>`
     : '';
+  return listNote ? `${heading}<p>${e(listNote)}</p>` : heading;
+};

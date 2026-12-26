@@ -155,6 +155,7 @@ describe('dishStartsLine', () => {
     expect(dishStartsLine({}, [schedule(), schedule({ schedule_id: 'b', cron_expression: '0 9 * * 1-5' })]))
       .toBe('Runs weekdays at 9:00 AM');
     expect(dishStartsLine({ auto_run: { interval_ms: 900_000 } }, [])).toBe('Runs every 15 minutes');
+    expect(dishStartsLine({}, [schedule({ cron_expression: '30 14 * * 2,4' })])).toBe('Runs Tuesday and Thursday at 2:30 PM');
   });
 
   it('the phrase and the sentence say the same thing', () => {

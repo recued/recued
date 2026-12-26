@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AI_AUTOMATION_INVOICE_ASK_KIND, AI_AUTOMATION_INVOICE_ASK_OPTIONS, AI_AUTOMATION_PAYMENT_REMIND, aiAutomationInvoiceCaseKey,
   aiAutomationActionWords, aiAutomationPaymentReminderEmail, aiAutomationPaymentReminderSettles, newGettingPaidCaseLife,
-  type AiAutomationInvoiceFacts,
+  type AiAutomationInvoiceFacts, type InvoiceReminderCoverage, type InvoiceWatchLimit,
 } from '@recued/contracts';
 import type { MailSendInput, MailSendResult } from '../collections/mail/mail-collection.js';
 import { createAiAutomationStore } from '../ai-automation/ai-automation-store.js';
@@ -19,6 +19,11 @@ import {
   AI_AUTOMATION_INVOICE_SWEEP_FIRST_MS, createAiAutomationInvoiceReminders, invoiceBookFactsOf, startAiAutomationInvoiceSweeps,
   type InvoiceReminderMail,
 } from '../ai-automation/invoice-reminders.js';
+import { createInvoiceClaims } from '../ai-automation/invoice-claims.js';
+import { createInvoiceMonitor } from '../ai-automation/invoice-monitor.js';
+import { createPrivateMonitors } from '../ai-automation/private-monitors.js';
+import type { VerifiedBook } from '../ai-automation/verified-invoices.js';
+import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { ensureChatSchema } from '../storage/chat-store.js';
 import { mailThreadLinkKey } from '../storage/mail-work-store.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
@@ -32,7 +37,8 @@ const INVOICE: AiAutomationInvoiceFacts = {
   invoice_key: KEY, ref: 'INV-12', client_name: 'Ana Lima', client_email: 'ana@example.test', currency: 'GBP',
   outstanding: '400.0000', due_on: '2026-12-15', status: 'open',
 };
-const AI_LINE = 'Written by our AI assistant.';
+/** 2026-12-24 — Recued words it itself: no AI wrote it. */
+const AI_LINE = 'Sent by an AI assistant.';
 const body = (reminder: number, facts = INVOICE): string =>
   `${aiAutomationPaymentReminderEmail({ facts, reminder })!.body}\n\n${AI_LINE}`;
 
@@ -41,7 +47,7 @@ afterEach(() => { while (dbs.length > 0) dbs.pop()!.close(); });
 
 type Settings = Record<string, unknown>;
 
-const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutomationInvoiceFacts[] } = {}) => {
+const world = (opts: { scoped?: boolean; autoOn?: boolean; settings?: Settings; invoices?: AiAutomationInvoiceFacts[] } = {}) => {
   const clock = { t: DUE - 10 * DAY };
   const db = new Database(':memory:');
   dbs.push(db);
@@ -66,7 +72,7 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutom
   const pause: { now?: string } = {};
   const auto = { on: opts.autoOn === true };
   const sent: Array<{ slug: string; input: MailSendInput }> = [];
-  const mail: { fails?: string; claim?: string } = {};
+  const mail: { fails?: string; claim?: string; imap?: boolean; before?:()=>void; noReceipt?:boolean; revoked?:boolean; identity?:string } = {};
   const claims = new Map<string, string>();
   const stored = new Map<string, InvoiceReminderMail>();
   const asks: Array<{ ask_id: string; message: { title: string; text: string }; options: readonly unknown[];
@@ -76,7 +82,30 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutom
   const logs: Array<{ message: string; detail?: Record<string, unknown> }> = [];
   const timersChanged = vi.fn();
   const approval: { unavailable: boolean; onCancel?: () => void } = { unavailable: false };
+  const read = (facts:AiAutomationInvoiceFacts) => ({
+    id:facts.invoice_key.slice('invoice-book:'.length),identity:facts.invoice_key,revision:1,facts,
+  });
+  const records:VerifiedBook = {
+    identity:()=>book.broken ? undefined : 'one-book',
+    get:id=>{const f=invoices.get('invoice-book:'+id);return f && read(f);},
+    byRef:ref=>read([...invoices.values()].find(f=>f.ref===ref)!),
+    open:()=>[...invoices.values()].filter(f=>f.status==='open').map(read),
+  };
+  const scopes = () => createInvoiceClaims(db,records,()=>mail.identity ?? 'mailbox-1',()=>true,()=>!mail.revoked);
+  let reservations = opts.scoped ? scopes() : undefined;
+  const checks = (reminders?:InvoiceReminderCoverage,invoice_limit?:InvoiceWatchLimit) => {
+    ensureWorkEntitySchema(db);
+    return createPrivateMonitors({db,work:createWorkEntityStore(db),workspace:'book',key:()=>new Uint8Array(32).fill(7),
+      zone:()=> 'UTC',now:()=>clock.t,allowed:()=>true,activate:()=>true,origin:id=>{
+        if ((!reminders && !invoice_limit) || id!=='draft') throw new Error();
+        return {id,kind:'request',session_id:'chat',message_id:'answer',titles:[],
+          ...(invoice_limit?.kind==='unpaid' && {timing:{kind:'daily',time:'09:00'}}),
+          monitor:{kind:'invoices',...(reminders && {reminders}),...(invoice_limit && {invoice_limit})}};
+      },
+      invoices:createInvoiceMonitor(records,reservations!)});
+  };
   const start = () => createAiAutomationInvoiceReminders({
+    ...(reservations && {claims:reservations,ownerTimeZone:()=> 'UTC'}),
     store: createAiAutomationStore(db, createPreapprovalCodec(() => new Uint8Array(32).fill(7)), () => clock.t),
     dishes: () => (dish.gone === true ? [] : [...dish.before, dish.current]),
     dishById: (dish_id) => (dish.gone !== true && dish_id === dish.current.dish_id ? dish.current
@@ -105,8 +134,17 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutom
         if (mail.claim !== undefined) claims.set(input.reconciliation_id!, mail.claim);
         throw new Error(mail.fails);
       }
+      mail.before?.();
+      input.before_dispatch?.();
       sent.push({ slug, input });
+      if (mail.noReceipt) throw new Error('Lost response');
       claims.set(input.reconciliation_id!, 'sent');
+      // An IMAP account that reads its inbox alone: its send names the Message-ID, and the thread its headers give.
+      if (mail.imap === true) {
+        const message_id = `<r${String(sent.length)}@business.test>`;
+        return { source_id: message_id, message_id, sent_at: clock.t, _id: null, _collection: 'data.mail',
+          thread_id: (input.references?.[0] ?? input.in_reply_to ?? message_id).replace(/[<>]/gu, '') };
+      }
       return { source_id: `src_${String(sent.length)}`, message_id: `gm_${String(sent.length)}`, sent_at: clock.t, _id: null,
         _collection: 'data.mail', thread_id: 'thr_1' };
     },
@@ -127,7 +165,7 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutom
     log: (message, detail) => { logs.push({ message, ...(detail !== undefined ? { detail } : {}) }); },
   });
   let reminders = start();
-  const restart = () => { reminders = start(); };
+  const restart = () => { if (opts.scoped) reservations = scopes(); reminders = start(); return reminders; };
   const caseOf = (key = KEY) => store.gettingPaidCaseOf(key) ?? store.openGettingPaidCases().find((held) =>
     held.life.playbook === 'getting_paid' && held.life.invoice_key === key)!;
   const anyCaseOf = (key = KEY) => {
@@ -162,7 +200,7 @@ const world = (opts: { autoOn?: boolean; settings?: Settings; invoices?: AiAutom
       { thread_id, reconciliation_id: sent[n - 1]!.input.reconciliation_id! });
   };
   return {
-    restart, clock, db, store, dish, invoices, book, followed, boxes, reading, pause, auto, sent, mail, claims, stored, asks, cancelled,
+    restart, checks, clock, db, store, dish, invoices, book, followed, boxes, reading, pause, auto, sent, mail, claims, stored, asks, cancelled,
     notices, logs,
     approval, timersChanged, reminders, caseOf, anyCaseOf, lifeOf, actions, timerAt, tick, answer, land,
   };
@@ -237,7 +275,8 @@ describe('D-410 slice 12b — a reminder, decided once at its case', () => {
     const [ask] = w.asks;
     expect(ask!.message.title).toBe('Send a payment reminder for invoice INV-12?');
     expect(ask!.message.text).toContain(`Reminder: ${aiAutomationPaymentReminderEmail({ facts: INVOICE, reminder: 1 })!.body}`);
-    expect(ask!.message.text).toContain(`AI line: ${AI_LINE}`);
+    expect(ask!.message.text).toContain(`Ends with: ${AI_LINE}`);
+    expect(ask!.message.text).not.toMatch(/Its grid|rank \d of 5/u);
     expect(ask!.message.text).toContain('To: ana@example.test');
     expect(ask!.message.text).toContain('Which: Reminder 1 of 3');
     expect(ask!.options).toEqual(AI_AUTOMATION_INVOICE_ASK_OPTIONS);
@@ -367,6 +406,44 @@ describe('D-410 slice 12b — the next reminders, in the invoice\'s thread', () 
       } }]);
       expect(w.sent).toHaveLength(3);
     });
+
+  // Marcus wrote "I paid this morning" to a business whose mailbox reads INBOX alone, and got the next reminder.
+  it('though no copy of it ever lands, an answer to it is the case\'s, and each next one answers the one before', async () => {
+    const w = await opened();
+    w.mail.imap = true;
+    await w.tick(DUE);
+    await w.answer(1, 'yes');
+    const case_id = w.caseOf().case_id;
+    const threadKey = mailThreadLinkKey({ slug: 'gmail-main', thread_id: 'r1@business.test', seed_record_id: 'any' });
+    expect(w.store.caseByThread(threadKey)?.case_id).toBe(case_id);
+    expect(await w.store.details(case_id)).toMatchObject({ thread_id: 'r1@business.test', reminder_sent: { message_id: 'r1@business.test' } });
+
+    await w.tick(DUE + WEEK);
+    await w.answer(2, 'yes');
+    expect(w.sent[1]!.input).toMatchObject({ in_reply_to: '<r1@business.test>', references: ['<r1@business.test>'] });
+    await w.tick(DUE + 2 * WEEK);
+    await w.answer(3, 'yes');
+    expect(w.sent[2]!.input).toMatchObject({ in_reply_to: '<r2@business.test>', references: ['<r1@business.test>', '<r2@business.test>'] });
+    expect(w.store.caseByThread(threadKey)?.case_id).toBe(case_id);
+    expect(w.lifeOf()).toMatchObject({ reminders: 3, slot: 3 });
+  });
+
+  it('its mailbox switched since: the next answers it by its Message-ID, and never names the old mailbox\'s thread', async () => {
+    const w = await opened();
+    w.mail.imap = true;
+    await w.tick(DUE);
+    await w.answer(1, 'yes');
+    w.mail.imap = false;
+    w.boxes.set('gmail-2', { send_capable: true, receives: true });
+    w.reading.others.add('gmail-2');
+    w.dish.current.ai_automation = { ...w.dish.current.ai_automation, reminds_invoices: { from: 'gmail-2' } };
+    await w.tick(DUE + WEEK);
+    await w.answer(2, 'yes');
+    expect(w.sent[1]).toMatchObject({ slug: 'gmail-2', input: { in_reply_to: '<r1@business.test>', references: ['<r1@business.test>'] } });
+    expect(w.sent[1]!.input.thread_id).toBeUndefined();
+    // Gmail's send gives no Message-ID: the older reminder's is not kept as this one's.
+    expect((await w.store.details(w.caseOf().case_id))!.reminder_sent).toBeUndefined();
+  });
 
   it('its email can land before its send has counted it; one with no thread, or a thread another case holds, leaves it', async () => {
     const w = await opened();
@@ -935,5 +1012,341 @@ describe('D-410 slice 12b, its fourth part — the mailboxes its setting offers'
     first.ai_automation = { ...first.ai_automation, model_source_id: 'slot_1' };
     first.enabled = false;
     expect(w.reminders.mailboxes('dsh_mail')).not.toHaveProperty('reminded_by');
+  });
+});
+describe('Reviewed Invoice Book selections', () => {
+  const choice={desk:'dsh_mail',from:'gmail-main',time_zone:'UTC'};
+  const another=(id:string,change:Partial<AiAutomationInvoiceFacts>={})=>({...INVOICE,invoice_key:'invoice-book:inv_'+id,
+    ref:'INV-'+id,client_email:id+'@example.test',...change});
+  const listWorld=(...invoices:AiAutomationInvoiceFacts[])=>{
+    const w=world({scoped:true,autoOn:true,settings:{reminds_invoices:undefined},invoices:[INVOICE,...invoices]});
+    w.clock.t=DUE+DAY;
+    return {w,api:w.checks()};
+  };
+  const rowCommand=(checked_at:number,proof:string,ref='INV-12')=>({action:'review',time_zone:choice.time_zone,
+    selection:{kind:'invoices',action:'remind_once',desk:choice.desk,from:choice.from,ref},preview:{checked_at,proof}} as const);
+  it('keeps the list ephemeral, shows exclusions and binds each review to one invoice and snapshot',async()=>{
+    const {w,api}=listWorld(another('13'),another('14',{client_email:'Ana <13@EXAMPLE.test>'}),
+      another('15',{due_on:'2026-12-16'}),another('16',{due_on:'2026-06-16'}),another('17'),another('18'));
+    w.followed.ids.add('inv_17');
+    const {payments,checked_at}=api.previewOverdue(choice);
+    expect(payments!.ready.map(r=>r.ref)).toEqual(['INV-12','INV-18']);
+    expect(payments!.excluded.map(r=>r.ref)).toEqual(['INV-13','INV-14','INV-16','INV-17']);
+    const row=payments!.ready[0]!;
+    expect(row).toMatchObject({to:'ana@example.test',body:body(1)});
+    const select=rowCommand(checked_at,row.proof);
+    expect(()=>api.command(rowCommand(checked_at,row.proof,'INV-18'))).toThrow();
+    expect(()=>api.command(rowCommand(checked_at-1,row.proof))).toThrow();
+    expect(()=>api.command({...select,action:'send_once'} as never)).toThrow();
+    const f=w.invoices.get(KEY)!;
+    f.outstanding='91.0000';
+    expect(()=>api.command(select)).toThrow();
+    expect(api.status().entries).toEqual([]);
+    const next=api.previewOverdue(choice);
+    const fresh=next.payments!.ready[0]!;
+    expect(fresh.body).toBe(body(1,f));
+    const {id,revision}=api.command(rowCommand(next.checked_at,fresh.proof));
+    const approve={action:'send_once',id,revision} as const;
+    expect(w.sent).toEqual([]);
+    expect(await api.sendOnce(approve,()=>{})).toMatchObject({one_reminder:'sent'});
+    w.restart();
+    await w.checks().sendOnce(approve,()=>{});
+    expect(w.sent).toHaveLength(1);
+    expect(w.sent[0]!.input).toMatchObject({to:[fresh.to],body_text:fresh.body});
+    expect(w.checks().previewOverdue(choice).payments!.ready.map(r=>r.ref)).toEqual(['INV-18']);
+    expect(w.store.openGettingPaidCases()).toEqual([]);
+  });
+  it('refuses unverified lists, expired rows and a changed balance at the last handoff',async()=>{
+    const {w,api}=listWorld();
+    w.book.broken=true;
+    expect(()=>api.previewOverdue(choice)).toThrow();
+    w.book.broken=false;
+    expect(()=>api.previewOverdue({...choice,refs:['INV-12']})).toThrow();
+    expect(()=>api.previewOverdue({...choice,time_zone:'Asia/Tokyo'})).toThrow();
+    const {checked_at,payments}=api.previewOverdue(choice);
+    w.clock.t+=DAY;
+    expect(()=>api.command(rowCommand(checked_at,payments!.ready[0]!.proof))).toThrow();
+    const next=api.previewOverdue(choice);
+    const {id,revision}=api.command(rowCommand(next.checked_at,next.payments!.ready[0]!.proof));
+    w.mail.before=()=>{w.invoices.get(KEY)!.outstanding='1.0000';};
+    expect(await api.sendOnce({action:'send_once',id,revision},()=>{})).toMatchObject({one_reminder:'not_sent'});
+    expect(w.sent).toEqual([]);
+    w.mail.revoked=true;
+    expect(()=>api.previewOverdue(choice)).toThrow();
+  });
+  it('refuses to silently truncate overdue invoices or choose between duplicate references',()=>{
+    const large=listWorld(...Array.from({length:100},(_,i)=>another(String(100+i))));
+    expect(()=>large.api.previewOverdue(choice)).toThrow(/100/);
+    expect(()=>listWorld(another('13',{ref:'INV-12'})).api.previewOverdue(choice)).toThrow(/unique/);
+  });
+  const single=()=>{
+    const w=world({scoped:true,autoOn:true,settings:{reminds_invoices:undefined}});
+    w.clock.t=DUE+DAY;
+    const api=w.checks();
+    const selection={kind:'invoices',action:'remind_once',ref:'INV-12',desk:'dsh_mail',from:'gmail-main'} as const;
+    const review=()=>api.command({action:'review',time_zone:'UTC',selection});
+    const {id,revision}=review(), ref={id,revision};
+    const approve={...ref,action:'send_once'} as const;
+    return {w,api,selection,review,ref,approve};
+  };
+  it('sends only the exact reviewed message once even on Auto, concurrent approvals and restart',async()=>{
+    const {w,api,selection,ref,review,approve}=single();
+    expect(api.rehearse(ref).items).toContain(body(1));
+    expect(w.sent).toHaveLength(0);
+    expect(()=>api.command({...ref,action:'activate'})).toThrow();
+    expect(()=>api.command({action:'review',time_zone:'UTC',selection:{...selection,refs:['INV-12']} as never})).toThrow();
+    await expect(api.sendOnce({...approve,body:'instead'} as never,()=>{})).rejects.toThrow();
+    const [done]=await Promise.all([api.sendOnce(approve,()=>{}),api.sendOnce(approve,()=>{})]);
+    expect(done).toMatchObject({state:'ended',one_reminder:'sent'});
+    w.restart();
+    expect(await w.checks().sendOnce(approve,()=>{})).toEqual(done);
+    expect(review).toThrow();
+    w.clock.t+=DAY*14;
+    w.checks().tick(()=>false);
+    expect(w.sent).toHaveLength(1);
+    expect(w.sent[0]).toMatchObject({slug:'gmail-main',input:{to:['ana@example.test'],
+      subject:'Payment reminder: invoice INV-12',body_text:body(1)}});
+    expect(w.store.openGettingPaidCases()).toHaveLength(0);
+    expect(w.asks).toHaveLength(0);
+  });
+  it('refreshes a changed balance without approving the earlier amount or a new recipient',async()=>{
+    const {w,api,ref,approve}=single();
+    const f=w.invoices.get(KEY)!;
+    f.outstanding='91.0000';
+    await expect(api.sendOnce(approve,()=>{})).rejects.toThrow();
+    const fresh=api.command({...ref,action:'refresh'});
+    expect(fresh.steps).toContain(body(1,f));
+    await expect(api.sendOnce(approve,()=>{})).rejects.toThrow();
+    f.client_email='different@example.test';
+    await expect(api.sendOnce({...approve,revision:fresh.revision},()=>{})).rejects.toThrow();
+    expect(w.sent).toEqual([]);
+  });
+  it('hides the letter after revocation or mailbox replacement, even with the same sending address',async()=>{
+    const {w,api,approve}=single();
+    w.mail.revoked=true;
+    expect(api.status().can_remind_once).toBeUndefined();
+    expect(JSON.stringify(api.status().entries)).not.toContain('ana@example.test');
+    await expect(api.sendOnce(approve,()=>{})).rejects.toThrow();
+    w.mail.revoked=false;
+    w.mail.identity='replacement';
+    expect(JSON.stringify(api.status().entries)).not.toContain('ana@example.test');
+    await expect(api.sendOnce(approve,()=>{})).rejects.toThrow();
+    expect(w.sent).toEqual([]);
+  });
+  it.each(['paid','paused','access','send grant','customer job','opt-out','owner'])('blocks %s at the provider handoff',async(reason)=>{
+    const {w,api,approve}=single();
+    let owner=true;
+    w.mail.before=()=>{
+      if (reason==='paid') w.invoices.get(KEY)!.status='settled';
+      if (reason==='paused') w.pause.now='paused';
+      if (reason==='access') w.reading.gmail=false;
+      if (reason==='send grant') w.mail.revoked=true;
+      if (reason==='customer job') w.followed.ids.add(KEY.slice('invoice-book:'.length));
+      if (reason==='opt-out') w.db.exec("INSERT INTO contact_mail_automation VALUES ('ana@example.test',1,1)");
+      if (reason==='owner') owner=false;
+    };
+    const done=api.sendOnce(approve,()=>{if (!owner) throw Error('revoked');});
+    if (reason==='owner') await expect(done).rejects.toThrow('revoked');
+    else expect((await done).one_reminder).toBe('not_sent');
+    expect(w.sent).toHaveLength(0);
+  });
+  it('holds an uncertain send across restart and a second review',async()=>{
+    const {w,api,approve,review}=single();
+    w.mail.noReceipt=true;
+    expect((await api.sendOnce(approve,()=>{})).one_reminder).toBe('unknown');
+    w.restart();
+    expect((await w.checks().sendOnce(approve,()=>{})).one_reminder).toBe('unknown');
+    expect(review).toThrow();
+    expect(w.sent).toHaveLength(1);
+  });
+  const invoice = (n:number) => ({...INVOICE,invoice_key:'invoice-book:inv_'+n,ref:'INV-'+n});
+  it('rejects a changed Chat selection, count or action before looking up any invoice, including on edits',()=>{
+    const w=world({scoped:true,autoOn:true,invoices:[invoice(12),invoice(13)],settings:{reminds_invoices:undefined}});
+    w.clock.t=DUE+DAY;
+    const selection={kind:'invoices',action:'reminders',desk:'dsh_mail',from:'gmail-main',through:'2026-12-31'} as const;
+    const command={action:'review',time_zone:'UTC',start_id:'draft'} as const;
+    const current=['INV-12','INV-13'];
+    for (const include of ['fixed','both','future'] as const) {
+      const api=w.checks(include==='future' ? {include} : {include,count:2});
+      const future=include!=='fixed', refs=include==='future'?[]:current;
+      const review=(refs:string[],future:boolean,replaces?:{id:string;revision:number})=>api.command({
+        ...command,selection:{...selection,future,refs},...(replaces && {replaces})});
+      // The fixture throws on an unknown number. A changed scope must fail first.
+      expect(()=>review(['UNKNOWN'],future)).toThrow(/choice or timing changed/);
+      expect(()=>review(current,!future)).toThrow(/choice or timing changed/);
+      expect(()=>api.command({...command,selection:{kind:'invoices',action:'report',timing:{kind:'daily',time:'10:00'}}})).toThrow(/choice or timing changed/);
+      const plan=review(refs,future);
+      expect(plan.state).toBe('review');
+      expect(()=>review(['INV-12'],future,{id:plan.id,revision:plan.revision})).toThrow(/choice or timing changed/);
+      expect(api.status().entries.find(e=>e.id===plan.id)?.revision).toBe(plan.revision);
+    }
+    expect(w.sent).toHaveLength(0);
+  });
+  const prepare = (count=1,future=false) => {
+    const invoices = Array.from({length:count},(_,i)=>invoice(i+12));
+    const w = world({scoped:true,autoOn:true,invoices,settings:{reminds_invoices:undefined}});
+    w.clock.t = DUE + DAY;
+    if (count === 8) {
+      w.followed.ids.add('inv_19');
+      w.invoices.get(invoice(18).invoice_key)!.client_email = 'me@business.test';
+    }
+    const api = w.checks();
+    const plan = api.command({action:'review',time_zone:'UTC',selection:{kind:'invoices',action:'reminders',
+      refs:future ? [] : invoices.map(f=>f.ref),desk:'dsh_mail',from:'gmail-main',through:'2026-12-31',future}});
+    const activate = () => api.command({action:'activate',id:plan.id,revision:plan.revision});
+    return {w,api,plan,activate};
+  };
+  it('rejects changing private alerts to emails, delaying alerts or expanding a future-only review',()=>{
+    const w=world({scoped:true,autoOn:true,invoices:[invoice(12)],settings:{reminds_invoices:undefined}});
+    w.clock.t=DUE+DAY;
+    const watch=w.checks(undefined,{kind:'unpaid',alert_after_days:14});
+    const future=w.checks(undefined,{kind:'new_overdue',through:'2026-12-31'});
+    const draft={action:'review',time_zone:'UTC',start_id:'draft'} as const;
+    const timing={kind:'daily',time:'09:00'} as const;
+    const check={kind:'invoices' as const,action:'watch' as const,refs:['INV-12'],alert_after_days:14,timing};
+    const mail={kind:'invoices' as const,action:'reminders' as const,desk:'dsh_mail',from:'gmail-main',
+      through:'2026-12-31',refs:[],future:true};
+    for (const selection of [mail,{...check,alert_after_days:15},{...check,refs:['INV-12','UNKNOWN']},
+      {...check,timing:{...timing,time:'10:00'}},{...check,timing:{...timing,through:'2027-02-15'}}])
+      expect(()=>watch.command({...draft,selection})).toThrow(/choice or timing changed/);
+    for (const selection of [check,{...mail,refs:['INV-12']},{...mail,through:'2027-01-01'}])
+      expect(()=>future.command({...draft,selection})).toThrow(/choice or timing changed/);
+    expect(watch.status().entries).toEqual([]);
+    expect(watch.command({...draft,selection:check}).state).toBe('review');
+    expect(future.command({...draft,selection:mail}).state).toBe('review');
+    expect(w.sent).toEqual([]);
+    expect(w.asks).toEqual([]);
+  });
+  it('lets the owner supply only the missing hour of a daily watch ending on a fixed day',()=>{
+    const w=world({scoped:true,autoOn:true,invoices:[invoice(12)],settings:{reminds_invoices:undefined}});
+    w.clock.t=DUE+DAY;
+    const through='2026-12-19';
+    const watch=w.checks(undefined,{kind:'daily_until',through});
+    const draft={action:'review',time_zone:'UTC',start_id:'draft'} as const;
+    const timing={kind:'daily',time:'14:15',through} as const;
+    const check={kind:'invoices' as const,action:'watch' as const,refs:['INV-12'],timing};
+    for (const selection of [{...check,refs:['INV-12','INV-13']},{...check,alert_after_days:1},
+      {...check,timing:{...timing,through:'2026-12-20'}},
+      {...check,timing:{kind:'daily' as const,time:timing.time}},{kind:'invoices' as const,action:'report' as const,timing}])
+      expect(()=>watch.command({...draft,selection})).toThrow(/choice or timing changed/);
+    expect(()=>watch.command({...draft,selection:{...check,timing:{...timing,skip_dates:['2026-12-18']}}}))
+      .toThrow(/unsupported setting/);
+    expect(watch.status().entries).toEqual([]);
+    const picked=w.checks(undefined,{kind:'daily_until',through,time:'09:15'});
+    expect(()=>picked.command({...draft,selection:check})).toThrow(/choice or timing changed/);
+    expect(picked.status().entries).toEqual([]);
+    expect(watch.command({...draft,selection:check}).state).toBe('review');
+    expect(w.sent).toEqual([]);
+    expect(w.asks).toEqual([]);
+  });
+  it('flags one unpaid invoice after fourteen local days and keeps monitoring without creating a reminder',()=>{
+    const {w,api} = prepare();
+    const timing = {kind:'daily',time:'09:00'} as const;
+    const selection = {kind:'invoices',action:'watch',refs:['INV-12'],timing,alert_after_days:14} as const;
+    const review = (through?:string) => api.command({action:'review',time_zone:'UTC',
+      selection:{...selection,refs:['INV-12'],timing:{...timing,...(through && {through})}}});
+    expect(()=>review('2026-12-28')).toThrow(/alert date/);
+    const plan = review();
+    expect(plan.steps.join(' ')).toContain('2026-12-30');
+    api.command({action:'activate',id:plan.id,revision:plan.revision});
+    const check = (day:number) => {
+      w.clock.t = DUE + DAY * day;
+      w.checks().tick(()=>false);
+      return api.status().entries.find(item=>item.id===plan.id)!;
+    };
+    expect(check(14).notices.some(n=>n.issue)).toBe(false);
+    expect(check(15).notices[0]).toMatchObject({issue:true,items:[expect.stringContaining('INV-12')]});
+    expect(check(16).notices.filter(n=>n.issue)).toHaveLength(1);
+    w.invoices.get(invoice(12).invoice_key)!.status = 'settled';
+    expect(check(17).state).toBe('ended');
+    expect(w.store.openGettingPaidCases()).toHaveLength(0);
+  });
+  it('reviews eight, keeps both exclusions and starts just six cases across restart and a ninth arrival',async()=>{
+    const {w,api,plan,activate}=prepare(8);
+    const sample=api.rehearse({id:plan.id,revision:plan.revision});
+    expect(sample.heading).toContain('6 eligible for approval · 2 excluded');
+    expect(sample.items.filter(i=>i.includes('Excluded'))).toHaveLength(2);
+    expect(w.store.openGettingPaidCases()).toHaveLength(0);
+    expect(w.asks).toHaveLength(0);
+    expect(w.sent).toHaveLength(0);
+    expect(plan.steps.join(' ')).toContain('8 selected · 6 eligible · 2 excluded');
+    expect(plan.steps.join(' ')).toContain('Customer jobs');
+    const active = activate();
+    expect(activate().id).toBe(active.id);
+    w.invoices.set(invoice(20).invoice_key,invoice(20));
+    const resumed = w.restart();
+    await Promise.all([resumed.sweep(),resumed.sweep()]);
+    expect(w.store.openGettingPaidCases()).toHaveLength(6);
+    expect(w.caseOf(invoice(20).invoice_key)).toBeFalsy();
+    expect(w.dish.current.ai_automation.reminds_invoices).toBeUndefined();
+    await w.tick(DUE+WEEK);
+    expect(w.asks).toHaveLength(1);
+    expect(w.sent).toHaveLength(0);
+    await w.answer(1,'no');
+    await resumed.answer(w.asks[0]!.meta.payload,'yes');
+    expect(w.sent).toHaveLength(0);
+  });
+  it('withdraws when the balance, recipient, settlement or follow-up changes during review', async()=>{
+    for (const cause of ['balance','recipient','settled','customer','pause','end']) {
+      const {w,activate,api}=prepare();
+      const job=activate();
+      await w.reminders.sweep();
+      await w.tick(DUE+WEEK);
+      expect(w.asks).toHaveLength(1);
+      const f = w.invoices.get(KEY)!;
+      if(cause==='balance') f.outstanding='250.00';
+      if(cause==='recipient') f.client_email='new@example.test';
+      if(cause==='settled') Object.assign(f,{status:'settled',outstanding:'0'});
+      if(cause==='customer') w.followed.ids.add('inv_12');
+      if(cause==='pause') api.command({action:'pause',id:job.id,revision:job.revision});
+      if(cause==='end') w.clock.t=Date.UTC(2027,0,1);
+      api.tick(()=>false);
+      await w.answer(1,'yes');
+      expect(w.sent,cause).toHaveLength(0);
+      expect(w.cancelled,cause).toHaveLength(1);
+      if (cause==='settled') expect(api.status().entries[0]?.notices[0]?.items[0]).toContain('settled');
+    }
+  });
+  it('asks on the next reviewed date after downtime and honours the matching approval only once',async()=>{
+    const {w,activate}=prepare();
+    activate();
+    await w.reminders.sweep();
+    await w.tick(DUE+WEEK+DAY);
+    expect(w.asks).toHaveLength(0);
+    await w.tick(DUE+2*WEEK);
+    expect(w.asks).toHaveLength(1);
+    await Promise.all([w.answer(1,'yes'),w.answer(1,'yes')]);
+    expect(w.sent).toHaveLength(1);
+  });
+  it('holds the whole intake when the second claim fails and leaves both invoices available',async()=>{
+    const {w,activate,api}=prepare(1,true);
+    for (const n of [14,15]) {
+      const r = {...invoice(n),due_on:'2026-12-17'};
+      w.invoices.set(r.invoice_key,r);
+    }
+    const started = activate();
+    w.db.exec(`CREATE TEMP TRIGGER fail_second BEFORE INSERT ON automation_invoice_claims
+      WHEN EXISTS (SELECT 1 FROM automation_invoice_claims) BEGIN SELECT RAISE(ABORT,'Interrupted'); END`);
+    w.clock.t += 2*DAY;
+    api.tick(()=>false);
+    expect(api.status().entries.find(item=>item.id===started.id)).toMatchObject({state:'held',notices:[{issue:true}]});
+    expect(w.db.prepare('SELECT invoice_key FROM automation_invoice_claims').all()).toEqual([]);
+    await w.reminders.sweep();
+    expect(w.store.openGettingPaidCases()).toHaveLength(0);
+  });
+
+  it('keeps the current backlog out and takes a new due-date crossing just once',async()=>{
+    const {w,activate,api}=prepare(1,true);
+    const future = {...invoice(14),due_on:'2026-12-17'};
+    w.invoices.set(future.invoice_key,future);
+    activate();
+    w.clock.t += 2*DAY;
+    w.restart();
+    w.checks().tick(()=>false);
+    api.tick(()=>false);
+    await w.reminders.sweep();
+    expect(w.caseOf(KEY)).toBeFalsy();
+    expect(w.caseOf(future.invoice_key)).toBeTruthy();
+    expect(w.store.openGettingPaidCases()).toHaveLength(1);
   });
 });

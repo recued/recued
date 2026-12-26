@@ -149,6 +149,10 @@ export interface AssetObservationInput {
 }
 export interface AssetClassPreset {
   id: string;
+  /** First keyed creation of this class. Shared by edits, absent on legacy classes. */
+  owner_generation?: string;
+  /** Last confirmed owner write. Unlike the version number, this changes when an id is reused. */
+  owner_revision?: string;
   name: string;
   version: number;
   origin: string;
@@ -196,6 +200,7 @@ export const validateAssetClassPreset = (value: AssetClassPreset): void => {
 };
 
 export class AssetValidationError extends Error {
+  readonly code = 'ASSET_INVALID';
   constructor(message: string, readonly field?: string) {
     super(message); this.name = 'AssetValidationError';
   }

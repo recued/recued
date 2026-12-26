@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRuntimeConfigStore } from '@recued/config';
-import { CONTRACT_DEFINITION_SCOPE, D165_CONTRACT_SCHEMA, type ExecutionSource, type RecipeDefinition, type ServerExecuteResponse } from '@recued/contracts';
+import { CONTRACT_DEFINITION_SCOPE, D165_CONTRACT_SCHEMA, PURSUIT_CLASS_ID, type ExecutionSource, type RecipeDefinition, type ServerExecuteResponse } from '@recued/contracts';
 import { createBootTrace } from '../cli/boot-trace.js';
 import { createMcpHttpDispatch, type McpDeps } from '../mcp-server.js';
 import { composeAppContext } from '../serve/compose-app-context.js';
@@ -100,7 +100,7 @@ const fixture = async (mode: Mode, granted = true, maxUses: number | null = 1, s
   const afterTake = (change: () => void) => take.mockImplementation((...args) => {
     const result = nativeTake(...args); change(); return result;
   });
-  return { storage, app, context, peer, contract, definitions, grants, overlay, take, run, call, afterTake, assetQueries, recipe, input,
+  return { storage, app, collection, context, peer, contract, definitions, grants, overlay, take, run, call, afterTake, assetQueries, recipe, input,
     observeAssetQuery: (observe: () => void) => {
       let observed = false;
       prepare.mockImplementation((...args) => {
@@ -238,3 +238,34 @@ describe('scoped situation results through the production gateway', () => {
   });
 });
 
+// 2026-12-25 (D-325) — the calendars as the server composes them: a recipe or an AI app that asks about "today" is told
+// which day it read on the server's clock, what it looked at, and that a calendar is behind.
+describe('what a read of today says it covered, through the production gateway', () => {
+  it('names the day, what was looked at and how current each connected calendar is', async () => {
+    const f = await fixture('query', true, null);
+    f.collection.collectionRegistry.register({ platform: 'calendar', slug: 'family', provider: { kind: 'caldav' }, health: () => ({ platform: 'calendar',
+      slug: 'family', last_indexed_at: 0, pending_queue_size: 0, error_count_24h: 0, state: 'idle', auth_state: 'healthy' }) } as never);
+    const zone = f.collection.serverTimeZone?.() ?? 'UTC';
+    const date = () => new Intl.DateTimeFormat('en-CA', { timeZone: zone }).format(Date.now());
+    // A pursuit whose own date is today is named beside the day; tomorrow's is not (the run may cross midnight).
+    for (const at of [Date.now(), Date.now() + 86_400_000]) {
+      const on = new Intl.DateTimeFormat('en-CA', { timeZone: zone }).format(at);
+      f.storage.workEntityStoreRef!.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, name: `Race of ${on}`, class_id: PURSUIT_CLASS_ID, dates: { target_on: on } } as never);
+    }
+    f.replaceInput({ time: 'today' });
+    const before = date(); const text = await f.run(); const after = date();
+    const found = (value: unknown): Record<string, unknown> | undefined => {
+      if (value === null || typeof value !== 'object') return undefined;
+      if ('looked_at' in value) return value as Record<string, unknown>;
+      for (const inner of Object.values(value)) { const hit = found(inner); if (hit) return hit; }
+      return undefined;
+    };
+    const read = found(JSON.parse(text));
+    expect(read, text.slice(0, 600)).toBeDefined();
+    expect([before, after].some(day => String(read!.day).includes(day)), String(read!.day)).toBe(true);
+    expect(read!.looked_at).toEqual(expect.arrayContaining(['calendar events', 'open tasks', 'bills, deliveries and reservations from email']));
+    expect(read!.calendars).toContainEqual({ name: 'CalDAV (family)', up_to_date: false, last_synced: null });
+    const [on] = /\d{4}-\d{2}-\d{2}/u.exec(String(read!.day))!;
+    expect(read!.target_days).toEqual([{ pursuit: `Race of ${on}`, on }]);
+  });
+});

@@ -30,12 +30,16 @@
  *  + change-event path.
  */
 
-import { isListOfNumbers, listFromTypedText, listSettingChoices, splitSpacedItems } from '@recued/contracts';
-import type { ListChoices, MailboxCollection, MailboxSetting, VariableDefault, ValueHint } from '@recued/contracts';
+import { isListOfNumbers, listFromTypedText, listSettingChoices, recordRefWords, splitSpacedItems } from '@recued/contracts';
+import type {
+  ListChoices, MailboxCollection, MailboxSetting, ProjectSetting, VariableDefault, ValueHint,
+} from '@recued/contracts';
 import { initialRefPickerState } from './ref-picker/model.js';
 import { localToIsoWithOffset } from './form-renderer/read.js';
 import { renderRefPicker } from './ref-picker/render.js';
+import { hasRows, isTableSetting } from './table-setting.js';
 import { e } from './template.js';
+import { settingChoices } from './setting-choices.js';
 
 export type WidgetType =
   /** D-215 slice 5 — an INSTANT picker. Distinct from `text` because a
@@ -88,7 +92,15 @@ export type WidgetType =
    *  (`browser-variable.ts`), holding its lasting id. Never declared: a text setting becomes one when the
    *  server says a browser step takes it as its browser (`ServerRecipeListEntry.browser_settings`,
    *  `asBrowserWidget`). */
-  | 'browser';
+  | 'browser'
+  /** One of the owner's projects, chosen from a list of them by title, or, for a list setting (`list`),
+   *  several of them, ticked (`project-variable.ts`). It holds their ids. Never declared: a setting becomes
+   *  one when the server says its steps use it as a project (`ServerRecipeListEntry.project_settings`,
+   *  `asProjectWidget`). */
+  | 'project'
+  /** Named rows, or a list of records (`table-setting.ts`): the setting is declared `object`, or `json` or `array` with
+   *  a table in it. */
+  | 'table';
 
 export interface WidgetShape {
   key: string;
@@ -97,6 +109,7 @@ export interface WidgetShape {
   help?: string;
   link?: string;
   options?: readonly string[];
+  epochUnit?: 'ms' | 's';
   /** For a `record_ref` — the entity its picker searches. Carried through so
    *  the renderer need not re-read the hint. */
   entity?: string;
@@ -106,6 +119,8 @@ export interface WidgetShape {
   /** For a `mail_template` — the kind of email its starter reads, when the
    *  recipe brings one: the picker offers the owner's templates of that kind. */
   templateType?: string;
+  /** For a `boolean` or `select` — the recipe brings no answer of its own, so none may be chosen. */
+  noPreset?: true;
   /** For a `mailbox` — what it names, and whether a step sends from it (then
    *  only a mailbox that can send is offered). */
   mailbox?: { readonly collection: MailboxCollection; readonly sends: boolean };
@@ -122,6 +137,8 @@ export interface WidgetShape {
    *  comes last and ticked, so the owner sees it rather than losing it on the
    *  next save. `value` above is then the ticked values, in this order. */
   choices?: ReadonlyArray<{ value: string; label: string }>;
+  /** For a `table` — the recipe's own rows, which say what a new row holds. */
+  table?: { readonly declared: unknown };
 }
 
 /** On a list setting's box: `numbers` or `text`, what its items read as.
@@ -132,6 +149,8 @@ export const LIST_VARIABLE_ATTR = 'data-var-list';
  *  every channel set up). Without it, nothing ticked reads as the empty list
  *  the form refuses. */
 export const OPTIONAL_LIST_ATTR = 'data-var-optional';
+/** Where a table is drawn (value = the setting's key): `wireTableSettings` fills it. */
+export const TABLE_VARIABLE_ATTR = 'data-recued-table-variable';
 
 /** Marker on a `file_ref` variable row (value = recipe variable key). Hosts
  *  with a file-inventory search caller attach the shared RefPicker here; hosts
@@ -175,6 +194,11 @@ export interface VariableWidgetRenderOptions {
   /** D-402 slice H2b — render a list of the owner's paired browsers for a `browser` setting instead of
    *  the fallback text box; the host fills it (`wireBrowserVariables`). */
   browserPicker?: boolean;
+  /** Render the owner's projects for a `project` setting (a list, or check boxes for several) instead of
+   *  the fallback text box; the host fills them (`wireProjectVariables`). */
+  projectPicker?: boolean;
+  /** Leave a place for a `table` setting's rows; the host fills it (`wireTableSettings`). */
+  tableEditor?: boolean;
   /** Unique scope when the same variable widgets coexist in nested overlays. */
   idPrefix?: string;
 }
@@ -227,6 +251,30 @@ export const asMailboxWidget = (
  *  may be left empty, `Not set`. */
 export const mailboxPlaceholder = (collection: MailboxCollection, optional: boolean): string =>
   optional ? 'Not set' : collection === 'calendar' ? 'Choose a calendar' : 'Choose a mailbox';
+
+/** Marker on a `project` row (value = the setting's key); present when it may be left empty; and, on a row
+ *  that takes several, the ids it holds, as a JSON list. */
+export const PROJECT_VARIABLE_ATTR = 'data-recued-project-variable';
+export const PROJECT_OPTIONAL_ATTR = 'data-recued-project-optional';
+export const PROJECTS_HELD_ATTR = 'data-recued-projects-held';
+/** What a `project` row says until the owner's projects load, when it holds one. */
+export const PROJECTS_LOADING = 'Loading your projects…';
+
+/** What a `project` row's list says with nothing chosen. */
+export const projectPlaceholder = (optional: boolean): string => (optional ? 'Not set' : 'Choose a project');
+
+/** A setting the server says holds one of the owner's projects, or several
+ *  (`ServerRecipeListEntry.project_settings`), as a `project` widget; any other shape as it is: only a text
+ *  box becomes a list of projects, and only a box for a list becomes check boxes. */
+export const asProjectWidget = (
+  shape: WidgetShape,
+  settings: ReadonlyArray<ProjectSetting> | undefined,
+): WidgetShape => {
+  const setting = shape.type === 'text' ? settings?.find((candidate) => candidate.key === shape.key) : undefined;
+  return setting !== undefined && shape.list === (setting.many ? 'text' : undefined)
+    ? { ...shape, type: 'project' }
+    : shape;
+};
 
 /** Marker on a `record_ref` variable row (value = recipe variable key). */
 export const RECORD_REF_VARIABLE_ATTR = 'data-recued-record-ref-variable';
@@ -329,6 +377,9 @@ export const fileRefDisplayLabel = (
   options: ReadonlyArray<{ id: string; label: string }>,
 ): string => fileRefArrayItem(storedId, options).label;
 
+/** Whether a setting holds nothing at all. */
+const isBlank = (value: unknown): boolean => value === undefined || value === null || value === '';
+
 /** Normalise a `VariableDefault` entry to a renderable widget shape. */
 export const toWidgetShape = (
   key: string,
@@ -352,6 +403,12 @@ export const toWidgetShape = (
         ...choiceListState(value, listChoices, numbers),
       };
     }
+    if (isTableSetting(def.type, def.default, value)) {
+      return {
+        key, label: def.label, type: 'table', help: def.help, link: def.link, optional: def.optional, value,
+        table: { declared: def.default },
+      };
+    }
     return {
       key,
       label: def.label,
@@ -359,6 +416,8 @@ export const toWidgetShape = (
       help: def.help,
       link: def.link,
       options: def.options,
+      ...((def.format === 'epoch_ms' || def.format === 'epoch_s') && (def.type === 'number' || String(def.type) === 'string')
+        ? { epochUnit: def.format === 'epoch_s' ? 's' as const : 'ms' as const } : {}),
       ...(typeof def.entity === 'string' ? { entity: def.entity } : {}),
       ...(isStringRecord(def.entity_filter)
         ? { entityFilter: def.entity_filter }
@@ -368,6 +427,7 @@ export const toWidgetShape = (
         : {}),
       value,
       optional: def.optional,
+      ...((type === 'boolean' || type === 'select') && isBlank(def.default) ? { noPreset: true as const } : {}),
       // Compared as a string, like `long_text`: `'array'` is authored but not a
       // `ValueHintType` member (see `value-hint.ts`).
       ...((def.type as string) === 'array'
@@ -497,6 +557,53 @@ export const renderFileRefArrayItems = (
     .join('');
 };
 
+/** A setting's label, with "optional" beside it when the box may stay blank and the label doesn't say so itself. */
+export const labelHtml = ({ label, optional }: Pick<WidgetShape, 'label' | 'optional'>): string =>
+  `${e(label)}${optional === true && !/\boptional\b/i.test(label) ? ' <span class="var-optional">optional</span>' : ''}`;
+
+/** The check boxes of a grid: each reads back as its `value` (`readWidgetValue`). */
+export const renderChoiceBoxes = (
+  key: string,
+  id: string,
+  boxes: ReadonlyArray<{ readonly value: string; readonly label: string; readonly selected: boolean }>,
+): string => boxes
+  .map((box) => {
+    const optId = `${id}-${box.value}`;
+    return `
+                <label for="${e(optId)}" class="var-multi-opt">
+                  <input
+                    id="${e(optId)}"
+                    type="checkbox"
+                    data-var-key="${e(key)}"
+                    data-var-type="multi"
+                    data-option="${e(box.value)}"
+                    ${box.selected ? 'checked' : ''}
+                  />
+                  <span>${e(box.label)}</span>
+                </label>
+              `;
+  })
+  .join('');
+
+/** What a choice's list offers: the setting's options, or Yes and No.
+ *  ⛔ With none chosen it says so: the first option used to look chosen while nothing was sent. An optional one can go
+ *  back to that. A saved value the setting no longer offers stays in view, as it is what runs. */
+const choicesOf = (
+  { type, options, value, optional, noPreset }: WidgetShape,
+): ReadonlyArray<{ readonly value: string; readonly label: string; readonly selected: boolean }> => {
+  const offered = type === 'boolean'
+    ? [{ value: 'true', label: 'Yes' }, { value: 'false', label: 'No' }]
+    : settingChoices(options ?? []);
+  const chosen = isBlank(value) ? '' : String(value);
+  return [
+    ...(chosen === '' || (optional === true && noPreset === true)
+      ? [{ value: '', label: optional === true ? 'Not set' : 'Choose…' }]
+      : []),
+    ...(chosen === '' || offered.some((one) => one.value === chosen) ? [] : [{ value: chosen, label: chosen }]),
+    ...offered,
+  ].map((one) => ({ ...one, selected: one.value === chosen }));
+};
+
 /** Render a single variable widget. Returns a `<div class="var-row">`
  *  block with label + optional help + the type-specific input. */
 export const renderVariableWidget = (
@@ -512,7 +619,7 @@ export const renderVariableWidget = (
       }</p>`
     : '';
 
-  if (w.type === 'boolean') {
+  if (w.type === 'boolean' && w.noPreset !== true) {
     const checked = w.value === true || w.value === 'true';
     return `
       <div class="var-row var-row-inline">
@@ -524,35 +631,43 @@ export const renderVariableWidget = (
             data-var-type="boolean"
             ${checked ? 'checked' : ''}
           />
-          ${e(w.label)}
-          ${w.optional ? '<span class="var-optional">optional</span>' : ''}
+          ${labelHtml(w)}
         </label>
         ${help}
       </div>
     `;
   }
 
-  if (w.type === 'select') {
-    const options = w.options ?? [];
-    const selected = String(w.value ?? options[0] ?? '');
+  if (w.type === 'select' || w.type === 'boolean') {
     return `
       <div class="var-row">
-        <label for="${e(id)}">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</label>
+        <label for="${e(id)}">${labelHtml(w)}</label>
         ${help}
         <select
           id="${e(id)}"
           data-var-key="${e(w.key)}"
-          data-var-type="select"
+          data-var-type="${w.type}"
         >
-          ${options
+          ${choicesOf(w)
             .map(
-              (opt) =>
-                `<option value="${e(opt)}" ${opt === selected ? 'selected' : ''}>${e(opt)}</option>`,
+              ({ value, label, selected }) =>
+                `<option value="${e(value)}" ${selected ? 'selected' : ''}>${e(label)}</option>`,
             )
             .join('')}
         </select>
+      </div>
+    `;
+  }
+
+  if (w.type === 'table') {
+    const place = options.tableEditor === true
+      ? `<div class="var-table" role="group" aria-labelledby="${e(id)}-label" ${TABLE_VARIABLE_ATTR}="${e(w.key)}"></div>`
+      : '<p class="var-help">This setting holds a table. Change it in the settings of the recipe.</p>';
+    return `
+      <div class="var-row">
+        <span class="var-multi-label" id="${e(id)}-label">${labelHtml(w)}</span>
+        ${help}
+        ${place}
       </div>
     `;
   }
@@ -573,30 +688,10 @@ export const renderVariableWidget = (
       : '';
     return `
       <div class="var-row var-row-multi">
-        <div class="var-multi-label">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</div>
+        <div class="var-multi-label">${labelHtml(w)}</div>
         ${help}
         <div class="var-multi-grid${compact}" data-var-key="${e(w.key)}" data-var-type="multi"${listAttrs}>
-          ${boxes
-            .map((box) => {
-              const optId = `${id}-${box.value}`;
-              const on = current.has(box.value);
-              return `
-                <label for="${e(optId)}" class="var-multi-opt">
-                  <input
-                    id="${e(optId)}"
-                    type="checkbox"
-                    data-var-key="${e(w.key)}"
-                    data-var-type="multi"
-                    data-option="${e(box.value)}"
-                    ${on ? 'checked' : ''}
-                  />
-                  <span>${e(box.label)}</span>
-                </label>
-              `;
-            })
-            .join('')}
+          ${renderChoiceBoxes(w.key, id, boxes.map((box) => ({ ...box, selected: current.has(box.value) })))}
         </div>
       </div>
     `;
@@ -606,9 +701,7 @@ export const renderVariableWidget = (
     const display = w.value === undefined || w.value === null ? '' : String(w.value);
     return `
       <div class="var-row">
-        <label for="${e(id)}">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</label>
+        <label for="${e(id)}">${labelHtml(w)}</label>
         ${help}
         <input
           id="${e(id)}"
@@ -638,13 +731,11 @@ export const renderVariableWidget = (
       : '';
     return `
       <div class="var-row" ${RECORD_REF_VARIABLE_ATTR}="${e(w.key)}" ${RECORD_REF_ENTITY_ATTR}="${e(entity)}"${filterAttr}>
-        <div class="var-multi-label">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</div>
+        <div class="var-multi-label">${labelHtml(w)}</div>
         ${help}
         ${renderRefPicker(initialRefPickerState(selected), {
           pickerId,
-          placeholder: entity === '' ? 'Search records' : `Search ${entity.replace(/_/g, ' ')}`,
+          placeholder: entity === '' ? 'Search records' : `Search ${recordRefWords(entity)}`,
           ariaLabel: `Choose ${w.label}`,
           emptyText: 'No matching records.',
         })}
@@ -661,9 +752,7 @@ export const renderVariableWidget = (
     const held = typeof w.value === 'string' && w.value.length > 0 ? w.value : '';
     return `
       <div class="var-row" ${MAIL_TEMPLATE_VARIABLE_ATTR}="${e(w.key)}" ${MAIL_TEMPLATE_TYPE_ATTR}="${e(w.templateType ?? '')}">
-        <label for="${e(id)}">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</label>
+        <label for="${e(id)}">${labelHtml(w)}</label>
         ${help}
         <select id="${e(id)}" data-var-key="${e(w.key)}" data-var-type="mail_template">
           ${held === ''
@@ -696,6 +785,37 @@ export const renderVariableWidget = (
     `;
   }
 
+  if (w.type === 'project' && options.projectPicker === true) {
+    // What it holds waits here until the host lists the owner's projects: a pure string renderer, and a
+    // value is never lost to a list that has not loaded. An id says nothing to its owner, so the row says
+    // that the projects are loading.
+    const marks = `${PROJECT_VARIABLE_ATTR}="${e(w.key)}"${w.optional ? ` ${PROJECT_OPTIONAL_ATTR}=""` : ''}`;
+    if (w.list !== undefined) {
+      // Nothing ticked reads as an empty list, also where it may stay empty: read as no value at all, the
+      // projects a dish keeps would come back into a run that took each of them away.
+      return `
+      <div class="var-row var-row-multi" ${marks} ${PROJECTS_HELD_ATTR}="${e(JSON.stringify(toFileRefIds(w.value)))}">
+        <div class="var-multi-label" id="${e(id)}-label">${labelHtml(w)}</div>
+        ${help}
+        <div id="${e(id)}" class="var-multi-grid var-multi-grid--titles" role="group" aria-labelledby="${e(id)}-label"
+          data-var-key="${e(w.key)}" data-var-type="multi" ${LIST_VARIABLE_ATTR}="${w.list}">
+          <p class="var-help">${e(PROJECTS_LOADING)}</p>
+        </div>
+      </div>
+    `;
+    }
+    const held = typeof w.value === 'string' ? w.value.trim() : '';
+    return `
+      <div class="var-row" ${marks}>
+        <label for="${e(id)}">${labelHtml(w)}</label>
+        ${help}
+        <select id="${e(id)}" data-var-key="${e(w.key)}" data-var-type="project">
+          <option value="${e(held)}" selected>${e(held === '' ? projectPlaceholder(w.optional === true) : PROJECTS_LOADING)}</option>
+        </select>
+      </div>
+    `;
+  }
+
   if (w.type === 'mailbox' && w.mailbox !== undefined && options.mailboxPicker === true) {
     // The saved name is its own option until the host lists the owner's
     // mailboxes: a pure string renderer, and a value is never lost to a list
@@ -705,9 +825,7 @@ export const renderVariableWidget = (
     return `
       <div class="var-row" ${MAILBOX_VARIABLE_ATTR}="${e(w.key)}" ${MAILBOX_COLLECTION_ATTR}="${collection}"${
         sends ? ` ${MAILBOX_SENDS_ATTR}=""` : ''}${w.optional ? ` ${MAILBOX_OPTIONAL_ATTR}=""` : ''}>
-        <label for="${e(id)}">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</label>
+        <label for="${e(id)}">${labelHtml(w)}</label>
         ${help}
         <select id="${e(id)}" data-var-key="${e(w.key)}" data-var-type="mailbox">
           ${held === ''
@@ -725,9 +843,7 @@ export const renderVariableWidget = (
     const pickerId = fileRefVariablePickerId(w.key, options.idPrefix);
     return `
       <div class="var-row" ${FILE_REF_VARIABLE_ATTR}="${e(w.key)}">
-        <div class="var-multi-label">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</div>
+        <div class="var-multi-label">${labelHtml(w)}</div>
         ${help}
         ${renderRefPicker(initialRefPickerState(selected), {
           pickerId,
@@ -751,9 +867,7 @@ export const renderVariableWidget = (
     const pickerId = fileRefArrayVariablePickerId(w.key, options.idPrefix);
     return `
       <div class="var-row" ${FILE_REF_ARRAY_VARIABLE_ATTR}="${e(w.key)}">
-        <div class="var-multi-label">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</div>
+        <div class="var-multi-label">${labelHtml(w)}</div>
         ${help}
         <ol class="var-file-refs" ${FILE_REF_ARRAY_LIST_ATTR}="${e(w.key)}"
           data-var-key="${e(w.key)}" data-var-type="file_ref_array"
@@ -772,9 +886,7 @@ export const renderVariableWidget = (
   if (w.type === 'textarea') {
     return `
     <div class="var-row">
-      <label for="${e(id)}">${e(w.label)}${
-      w.optional ? ' <span class="var-optional">optional</span>' : ''
-    }</label>
+      <label for="${e(id)}">${labelHtml(w)}</label>
       ${help}
       <textarea
         id="${e(id)}"
@@ -787,9 +899,12 @@ export const renderVariableWidget = (
   }
 
   // text | number | file_ref | file_ref_array fallback (paste durable refs
-  // when the host has no inventory-search caller), and a `mailbox` with no list
-  // to offer: the box the owner typed its name into before.
-  const inputType = w.type === 'number'
+  // when the host has no inventory-search caller), and a `mailbox` or a
+  // `project` with no list to offer: the box the owner typed into before.
+  // Unrecognised saved text stays editable as text. An empty time is distinct from midnight at the epoch.
+  const epochMs = w.epochUnit && !isBlank(w.value) ? Number(w.value) * (w.epochUnit === 's' ? 1000 : 1) : NaN;
+  const epoch = w.epochUnit && (isBlank(w.value) || (/^-?\d+$/u.test(String(w.value)) && Number.isFinite(new Date(epochMs).getTime())));
+  const inputType = epoch ? 'datetime-local' : w.type === 'number'
     ? 'number'
     // D-215 slice 5 — the browser's own instant picker. The control holds a
     // zone-less wall clock; `readWidgetValue` adds the owner's offset before
@@ -801,7 +916,7 @@ export const renderVariableWidget = (
   // `readWidgetValue` splits back. `String([…])` would round-trip through
   // this box only by coincidence, and not at all once a value arrives as a
   // string from a previous pass through the same box.
-  const display = w.type === 'file_ref_array'
+  const display = epoch ? (isBlank(w.value) ? '' : datetimeInputValue(epochMs)) : w.type === 'file_ref_array'
     ? toFileRefIds(w.value).join(', ')
     : w.type === 'datetime'
       ? datetimeInputValue(w.value)
@@ -812,9 +927,7 @@ export const renderVariableWidget = (
           : w.value === undefined || w.value === null ? '' : String(w.value);
   return `
     <div class="var-row">
-      <label for="${e(id)}">${e(w.label)}${
-    w.optional ? ' <span class="var-optional">optional</span>' : ''
-  }</label>
+      <label for="${e(id)}">${labelHtml(w)}</label>
       ${help}
       <input
         id="${e(id)}"
@@ -822,6 +935,7 @@ export const renderVariableWidget = (
         data-var-key="${e(w.key)}"
         data-var-type="${w.type}"
         ${w.list !== undefined ? `${LIST_VARIABLE_ATTR}="${w.list}"` : ''}
+        ${epoch ? `data-epoch-${w.epochUnit}="${e(isBlank(w.value) ? '' : String(w.value))}"` : ''}
         value="${e(display)}"
         ${w.type === 'file_ref' ? 'placeholder="file:…" spellcheck="false"' : ''}
         ${w.type === 'file_ref_array' ? 'placeholder="file:…, file:…" spellcheck="false"' : ''}
@@ -876,14 +990,32 @@ export const readWidgetValue = (el: Element): unknown => {
   const key = (el as HTMLElement).dataset.varKey;
   if (!type || !key) return undefined;
 
-  if (type === 'boolean') {
+  const { epochS, epochMs } = (el as HTMLElement).dataset;
+  const original = epochS ?? epochMs;
+  if (original !== undefined) {
+    const wall = (el as HTMLInputElement).value;
+    const empty = type === 'number' ? null : '';
+    if (!wall) return empty;
+    // Preserve seconds, milliseconds and which occurrence of a repeated hour was saved.
+    const scale = epochS !== undefined ? 1000 : 1;
+    if (original !== '' && datetimeInputValue(Number(original) * scale) === wall) return type === 'number' ? Number(original) : original;
+    const instant = new Date(wall).getTime();
+    if (!Number.isFinite(instant) || datetimeInputValue(instant) !== wall.slice(0, 16)) return empty;
+    const stored = instant / scale;
+    return type === 'number' ? stored : String(stored);
+  }
+  if (type === 'boolean' && (el as HTMLElement).tagName !== 'SELECT') {
     return (el as HTMLInputElement).checked;
   }
+  if (type === 'boolean' || type === 'select') {
+    // ⛔ Nothing chosen is `null`, never No and never the first option.
+    const chosen = (el as HTMLSelectElement).value;
+    return chosen === '' ? null : type === 'boolean' ? chosen === 'true' : chosen;
+  }
   if (type === 'number') {
+    // ⛔ An empty box is `null`, never 0: read as 0, a price cleared to type another was saved as 0.00.
     const raw = (el as HTMLInputElement).value;
-    if (raw === '') return 0;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : 0;
+    return showsNumber(raw) ? Number(raw) : null;
   }
   if (type === 'multi') {
     // Find the container, then every option checkbox inside.
@@ -942,9 +1074,11 @@ export const readWidgetValue = (el: Element): unknown => {
   if (list !== undefined) {
     return listFromTypedText((el as HTMLInputElement).value, { numbers: list === 'numbers' });
   }
-  // text | number(fallthrough handled above) | select | secret
+  // text | secret
   return (el as HTMLInputElement | HTMLSelectElement).value;
 };
+
+const CHOOSE_ONE = 'Choose one';
 
 /** Pure validator — returns an error message if the current value
  *  violates the widget's constraints, or null when it's acceptable.
@@ -972,6 +1106,12 @@ export const validateWidgetValue = (
     return null;
   }
 
+  // A table the recipe brings, also an empty one, is an answer, as it is where a dish runs on its own
+  // (`missingUnattendedSettings`).
+  if (w.type === 'table') {
+    return w.table?.declared !== undefined || hasRows(value) ? null : 'Add at least one row';
+  }
+
   // `datetime` rides the string branch: its control emits a string, and a
   // required-but-empty one was silently valid before this — the same gap the
   // `file_ref_array` clause below closes, in the widget slice 5 shipped
@@ -985,7 +1125,7 @@ export const validateWidgetValue = (
   if (
     w.type === 'text' || w.type === 'textarea' || w.type === 'secret'
     || w.type === 'file_ref' || w.type === 'datetime' || w.type === 'date'
-    || w.type === 'mailbox' || w.type === 'browser'
+    || w.type === 'mailbox' || w.type === 'browser' || w.type === 'project'
   ) {
     if (typeof value !== 'string' || value.trim() === '') return 'Required';
     return null;
@@ -995,15 +1135,17 @@ export const validateWidgetValue = (
     return null;
   }
   if (w.type === 'number') {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return 'Must be a number';
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 'Type a number';
     return null;
   }
   if (w.type === 'boolean') {
-    return null; // always valid
+    // A check box always has an answer.
+    return w.noPreset === true && isBlank(value) ? CHOOSE_ONE : null;
   }
   if (w.type === 'select') {
     const options = w.options ?? [];
     if (options.length === 0) return null;
+    if (isBlank(value)) return CHOOSE_ONE;
     if (typeof value !== 'string' || !options.includes(value)) {
       return `Must be one of ${options.join(', ')}`;
     }
@@ -1023,24 +1165,59 @@ export const validateWidgetValue = (
   return null;
 };
 
-/** D-314 — the first list setting left with nothing ticked where one is
- *  needed, as `Weekdays: tick at least one.`, or null. The settings editor and
- *  the run dialog check this before they save or run. Without it, an empty
- *  weekday list would reach the time watcher as no days, so the recipe would
- *  never run, and nothing on screen would say so. */
-export const choiceListProblem = (
+/** Whether a number box shows a number for this value. Text that reads as one does (`"30"`, as a script
+ *  may have saved it); a browser shows an empty box for any other. */
+const showsNumber = (value: unknown): boolean =>
+  value !== null && value !== undefined && String(value).trim() !== '' && Number.isFinite(Number(value));
+
+/** Whether a number box holds text the browser reads as no number (`12 kg`, `1e`): its value is then
+ *  empty, as if nothing was typed. */
+const holdsUnreadText = (form: ParentNode | undefined, key: string): boolean =>
+  form?.querySelector?.<HTMLInputElement>(`[data-var-type="number"][data-var-key="${key}"]`)?.validity?.badInput === true;
+
+/** The first setting a form has no answer for, and what to do about it, or null. The run form and the settings
+ *  editor check it before they run or save, since nothing on screen would show it later:
+ *  - a list setting with nothing ticked (D-314, `Weekdays: tick at least one.`): an empty weekday list reaches
+ *    the time watcher as no days, so the recipe never runs;
+ *  - a number box that is empty (`Price: type a number.`), unless the setting is optional. One with text in
+ *    it that is no number is asked about either way: left out, what was typed would be lost unsaid;
+ *  - a choice nobody made (`Outcome: choose one.`), unless the setting is optional. */
+export const unansweredSetting = (
   variables: Readonly<Record<string, VariableDefault | undefined>>,
   config: Readonly<Record<string, unknown>>,
-): string | null => {
+  form?: ParentNode,
+): { readonly key: string; readonly text: string } | null => {
   for (const [key, def] of Object.entries(variables)) {
-    if (def === undefined || !isValidValueHint(def)) continue;
+    if (def === undefined) continue;
     const shape = toWidgetShape(key, def, config[key]);
-    if (shape.choices === undefined) continue;
+    if (shape.type === 'number') {
+      if (holdsUnreadText(form, key) || (shape.optional !== true && !showsNumber(shape.value))) {
+        return { key, text: `${shape.label}: type a number.` };
+      }
+      continue;
+    }
+    const choice = shape.type === 'select' || shape.type === 'boolean';
+    if (shape.choices === undefined && !choice) continue;
     const problem = validateWidgetValue(shape, shape.value);
-    if (problem !== null) return `${shape.label}: ${problem.toLowerCase()}.`;
+    if (problem !== null && (!choice || problem === CHOOSE_ONE)) {
+      return { key, text: `${shape.label}: ${problem.toLowerCase()}.` };
+    }
   }
   return null;
 };
+
+/** A form's settings as they leave it. An optional number box left empty, and an optional choice set back to
+ *  "Not set", stand for what the recipe has without them: its default, or nothing (`null`). It is always said:
+ *  a key left out would bring back the value saved underneath, a dish's in a run or a group's in a dish. */
+export const settingsToSend = (
+  variables: Readonly<Record<string, VariableDefault | undefined>>,
+  config: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => Object.fromEntries(Object.entries(config).map(([key, value]) => {
+  const def = variables[key];
+  const emptied = value === null && def !== undefined && isValidValueHint(def)
+    && ['number', 'boolean', 'enum'].includes(def.type) && def.optional === true;
+  return [key, emptied ? def.default ?? null : value];
+}));
 
 // ────────────────────────────────────────────────────────────────
 // helpers

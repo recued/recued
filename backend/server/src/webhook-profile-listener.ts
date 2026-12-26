@@ -8,7 +8,9 @@
 
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { PathRouterListener } from '@recued/server-tls';
 import {
+  isOwnNetworkWebhookUrl,
   webhookProfile,
   webhookProfileAcceptsEventType,
   type WebhookIngressRecord,
@@ -39,6 +41,7 @@ import {
   type WebhookProfileRuntimeContext,
   type WebhookProfileRuntimeRegistry,
 } from './webhook-profile-runtime.js';
+import { requestIsFromOwnNetwork } from './network/request-origin.js';
 
 export const DEFAULT_WEBHOOK_PROFILE_GLOBAL_BODY_BYTES = 1_048_576;
 export const MAX_WEBHOOK_DECODED_PAYLOAD_BYTES = 2_097_152;
@@ -100,6 +103,12 @@ export interface WebhookProfileListenerOptions {
    * exposure state on every request so a later public-path demotion also closes
    * the still-present LAN alias before ingress lookup. */
   isIntakeReachable?: () => boolean | Promise<boolean>;
+  /** D-201 Slice 10CC — whether messages from the owner's own network are
+   * taken now (LAN on for `/webhooks`, the vault unlocked): the gate of a
+   * webhook whose sender was given an address there
+   * (`isOwnNetworkWebhookUrl`), as `isIntakeReachable` is a public one's.
+   * Absent, such a webhook takes nothing. */
+  isOwnNetworkIntakeOpen?: () => boolean | Promise<boolean>;
   /** Resolve from trusted exposure configuration, never Host/Forwarded headers. */
   resolveCanonicalPublicUrl: (input: {
     ingress: WebhookIngressRecord;
@@ -133,6 +142,9 @@ export type WebhookProfileRequestHandler = (
   request: IncomingMessage,
   response: ServerResponse,
   publicId: string,
+  /** D-201 Slice 10CC — the listener the request came in on, from the path
+   * router. Unknown is never the LAN one. */
+  listener?: PathRouterListener,
 ) => Promise<void>;
 
 interface RateBucket {
@@ -928,19 +940,32 @@ export const createWebhookProfileListener = (
     }
   };
 
-  return async (request, response, publicId): Promise<void> => {
+  return async (request, response, publicId, listener): Promise<void> => {
     if (options.isPaused?.()) {
       drainRequest(request);
       writeJson(response, 503, 'server_paused');
       return;
     }
+    // D-201 Slice 10CC — two ways in, each with its own gate, and a webhook
+    // takes messages by the one its sender was given. Asked before the lookup,
+    // so a request neither gate lets in learns nothing about an id.
+    let fromInternetOpen = false;
+    let fromOwnNetworkOpen = false;
     try {
-      if (options.isIntakeReachable && !await options.isIntakeReachable()) {
-        drainRequest(request);
-        writeNotFound(response);
-        return;
-      }
+      fromInternetOpen = options.isIntakeReachable === undefined
+        || await options.isIntakeReachable();
     } catch {
+      fromInternetOpen = false;
+    }
+    try {
+      fromOwnNetworkOpen = listener === 'lan'
+        && options.isOwnNetworkIntakeOpen !== undefined
+        && requestIsFromOwnNetwork(request)
+        && await options.isOwnNetworkIntakeOpen();
+    } catch {
+      fromOwnNetworkOpen = false;
+    }
+    if (!fromInternetOpen && !fromOwnNetworkOpen) {
       drainRequest(request);
       writeNotFound(response);
       return;
@@ -962,6 +987,11 @@ export const createWebhookProfileListener = (
         && ingress.intake_state !== 'degraded'
         && ingress.intake_state !== 'ready'
         && ingress.intake_state !== 'verification_pending')) {
+      writeNotFound(response);
+      return;
+    }
+    const inOwnNetwork = isOwnNetworkWebhookUrl(ingress.confirmed_endpoint_url);
+    if (inOwnNetwork ? !fromOwnNetworkOpen : !fromInternetOpen) {
       writeNotFound(response);
       return;
     }
@@ -1064,14 +1094,21 @@ export const createWebhookProfileListener = (
     }
     let canonicalPublicUrl: string | null;
     try {
-      canonicalPublicUrl = options.resolveCanonicalPublicUrl({
-        ingress,
-        raw_path_and_query: rawPathAndQuery,
-      });
+      // D-201 Slice 10CC — in the owner's own network, the address its sender
+      // was given. A home router may give this computer another address, and a
+      // message that still arrives here is taken all the same: the card says
+      // the old one is gone (`registration_endpoint_changed`).
+      canonicalPublicUrl = inOwnNetwork
+        ? ingress.confirmed_endpoint_url
+        : options.resolveCanonicalPublicUrl({
+            ingress,
+            raw_path_and_query: rawPathAndQuery,
+          });
     } catch {
       canonicalPublicUrl = null;
     }
-    if (!validCanonicalPublicUrl(canonicalPublicUrl)) {
+    if (canonicalPublicUrl === null
+      || (!inOwnNetwork && !validCanonicalPublicUrl(canonicalPublicUrl))) {
       drainRequest(request);
       writeJson(response, 503, 'profile_unavailable');
       return;

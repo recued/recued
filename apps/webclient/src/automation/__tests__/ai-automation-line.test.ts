@@ -1081,22 +1081,21 @@ describe('D-410 slice 12b, its fourth part — a mail automation\'s invoice remi
     expect(off).not.toContain(e(words.reminded_by('Front desk')));
   });
 
-  it('what a client reads: each of its reminders as it goes, in its voice, with its AI line', () => {
+  it('what a client reads: each of its reminders as it goes, with the AI line of an email no AI wrote', () => {
     const html = renderAiAutomationAnswers(view({}, { reminderMailboxes: READ }));
     expect(html).toContain(`<summary>${e(words.text)}</summary>`);
     expect(html).toContain(e(words.text_note));
     for (const reminder of [1, 2, 3]) {
       const sample = aiAutomationPaymentReminderSample(reminder);
       expect(html).toContain(e(sample.subject));
-      expect(html).toContain(e(`${sample.body}\n\nWritten by our AI assistant.`));
+      expect(html).toContain(e(`${sample.body}\n\nSent by an AI assistant.`));
     }
     expect(html).toContain(e('[their name]'));
-    // The owner's voice and line: "me", and theirs; a line turned off, none.
+    // The owner's own line; a line turned off, none.
     const own = renderAiAutomationAnswers(view({ voice: { speaks_for: 'owner', ai_line: 'Sent by my assistant.' } }, { reminderMailboxes: READ }));
-    expect(own).toContain(e(`${aiAutomationPaymentReminderSample(2, 'owner').body}\n\nSent by my assistant.`));
-    expect(own).toContain(e('let me know'));
+    expect(own).toContain(e(`${aiAutomationPaymentReminderSample(2).body}\n\nSent by my assistant.`));
     const bare = renderAiAutomationAnswers(view({ voice: { speaks_for: 'business', ai_line: '' } }, { reminderMailboxes: READ }));
-    expect(bare).not.toContain('Written by our AI assistant.');
+    expect(bare).not.toContain('Written by an AI assistant.');
   });
 
   it('held while the page writes or the owner cannot change it; a paid-documents automation has none', () => {

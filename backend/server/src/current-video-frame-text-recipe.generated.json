@@ -1,6 +1,6 @@
 {
   "recipe_id": "read-current-video-frame-text",
-  "version": 1,
+  "version": 2,
   "ttl": 0,
   "chat_exposed": true,
   "metadata": {
@@ -29,18 +29,21 @@
     "ref": {
       "label": "Video reference",
       "type": "string",
+      "optional": true,
       "help": "Observed eN reference of the video on this page. Use either ref or selector.",
       "default": ""
     },
     "selector": {
       "label": "Video selector",
       "type": "string",
+      "optional": true,
       "help": "Observed CSS selector for exactly one native video. Use either selector or ref.",
       "default": ""
     },
     "bridge_id": {
       "label": "Browser",
       "type": "string",
+      "optional": true,
       "help": "Optional paired browser ID for a page given by URL.",
       "default": ""
     }

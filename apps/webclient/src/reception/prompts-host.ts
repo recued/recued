@@ -575,11 +575,13 @@ export const mountReceptionPromptsHost = (
     if (restore && returnSource) {
       const source = returnSource;
       const actions = Array.from(doc?.querySelectorAll<HTMLElement>('[data-reception-shell-page-main] [data-action]') ?? []);
-      const available = (el: HTMLElement) => !el.matches(':disabled');
+      const available = (el: HTMLElement) => !el.matches(':disabled') && !el.closest('[hidden], details:not([open])');
       const target = actions.find(el => el.dataset.action === source.action && el.dataset.endpointId === source.endpointId && available(el))
         ?? actions.find(el => el.dataset.action === 'reception-open-detail' && el.dataset.endpointId === source.endpointId && available(el))
+        ?? doc?.querySelector<HTMLElement>('[data-inventory-field="query"]')
         ?? actions.find(el => el.dataset.action === 'reception-refresh' && available(el));
       target?.focus({ preventScroll: true });
+      target?.scrollIntoView?.({ block: 'nearest' });
     }
     returnSource = null;
   };

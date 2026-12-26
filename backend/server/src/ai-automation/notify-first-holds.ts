@@ -27,8 +27,14 @@ export interface AiAutomationNotifyHoldsDeps {
   readonly block: PreflightNotifier & Pick<NotificationBlock, 'listUnresolvedAsks'>;
 }
 
+/** The row of an ask that says what its Deny does (`aiAutomationAskRows`), and what a notice calls it: nothing there is
+ *  denied, and its Stop is the owner's no. */
+const DENY_ROW = 'If you deny';
+const STOP_ROW = 'If you stop it';
+
 /** The checkpoint without what its ask offers beside Approve (a site's pass, a trigger's pre-approval, Always allow, Allow
- *  in this chat, Allow this session, an op's own setting): a notice is answered Stop or Stop all, so it offers none. */
+ *  in this chat, Allow this session, an op's own setting): a notice is answered Stop or Stop all, so it offers none, and
+ *  says what a Stop does where an ask says what a Deny does. */
 const withoutOffers = (checkpoint: Checkpoint): Checkpoint => {
   const context = checkpoint.preflight_context;
   if (context === undefined) return checkpoint;
@@ -36,7 +42,9 @@ const withoutOffers = (checkpoint: Checkpoint): Checkpoint => {
     browser_pass: _pass, trigger_preapproval: _trigger, chain_rule_offer: _chain, kind_grant: _kind,
     session_grant: _session, owner_override_offer: _override, ...rest
   } = context as typeof context & { readonly session_grant?: unknown; readonly owner_override_offer?: unknown };
-  return { ...checkpoint, preflight_context: rest };
+  const rows = rest.ai_automation_rows;
+  return { ...checkpoint, preflight_context: { ...rest,
+    ...(Array.isArray(rows) ? { ai_automation_rows: rows.map((row) => row?.label === DENY_ROW ? { ...row, label: STOP_ROW } : row) } : {}) } };
 };
 
 /** An ask's message as a notice says it: titled with when it goes, and closing with "This goes … unless you stop it."
@@ -67,12 +75,12 @@ export const notifyFirstWhatOf = (ask: NotificationMessage): string => {
 
 export const createAiAutomationNotifyHolds = (deps: AiAutomationNotifyHoldsDeps): AiAutomationNotifyHolds => {
   const stop = createNoAskRelease({ resumer: deps.resumer, checkpointStore: deps.checkpointStore });
-  /** Its hold's own ask, without what that offers beside Approve. */
+  /** Its hold's own ask, without what that offers beside Approve, and not saying that it waits for a yes. */
   const askOf = (checkpoint: Checkpoint): NotificationMessage => {
     const raw = checkpoint.raw_op;
     if (raw === undefined) throw new Error('A call held for its time is a raw hold.');
     const plain = withoutOffers(checkpoint);
-    return buildPreflightAsk({ checkpoint: plain, context: rawHoldAskContext(plain, raw) }).message;
+    return buildPreflightAsk({ checkpoint: plain, context: rawHoldAskContext(plain, raw), goes_unless_stopped: true }).message;
   };
   return {
     checkpoint: (checkpoint_id) => deps.checkpointStore.get(checkpoint_id),

@@ -55,6 +55,8 @@ export const DEFAULT_SUBSCRIPTIONS: BroadcastEventKind[] = [
   // D-410 slice 10 — what waits to go changed; Today reads its list again.
   'ai_automation.waiting_changed',
   'approval',
+  // D-419 — a goal changed; a client showing goals reads them again.
+  'goals_changed',
   // Reactive-substrate slice 1 — automation rule mutations (trigger
   // CRUD / auto-run toggle / dispatcher auto-disable). Paired clients
   // subscribe by default so the Automation governance surface stays

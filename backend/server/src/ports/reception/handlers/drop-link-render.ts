@@ -142,23 +142,41 @@ const formatBytes = (n: number): string => {
   return `${n} B`;
 };
 
+const FILE_NAMES: Record<DropLinkAllowedMimeType, string> = {
+  'application/pdf': 'a PDF', 'image/jpeg': 'JPG', 'image/png': 'PNG', 'image/webp': 'WebP', 'image/gif': 'GIF', 'text/plain': 'a text file',
+};
+const either = (names: readonly string[]): string =>
+  names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`;
+
+const REQUIREMENTS_ID = 'rcp-file-requirements';
+/** Which files the page takes, as a person names them: "a PDF, a picture (JPG, PNG, WebP or GIF) or a text file". */
+const renderFileRequirements = (size_cap_bytes: number, allowed_mime_types: ReadonlyArray<DropLinkAllowedMimeType>): string => {
+  const pictures = allowed_mime_types.filter((type) => type.startsWith('image/')).map((type) => FILE_NAMES[type]);
+  const kinds = [
+    ...(allowed_mime_types.includes('application/pdf') ? [FILE_NAMES['application/pdf']] : []),
+    ...(pictures.length > 0 ? [`a picture (${either(pictures)})`] : []),
+    ...(allowed_mime_types.includes('text/plain') ? [FILE_NAMES['text/plain']] : []),
+  ];
+  return `<p class="rcp-meta" id="${REQUIREMENTS_ID}">You can upload ${either(kinds)}, up to ${formatBytes(size_cap_bytes)}.</p>`;
+};
+
 const renderFileField = (
-  size_cap_bytes: number,
   allowed_mime_types: ReadonlyArray<DropLinkAllowedMimeType>,
   id = 'rcp-blob',
   label = 'File',
-  details = 'rcp-file-requirements',
+  requirements = '',
 ): string => {
   const accept = allowed_mime_types.map((m) => htmlEscape(m)).join(',');
   return `<div class="rcp-field rcp-drop-file">
 <label for="${htmlEscape(id)}">${htmlEscape(label)} <span class="rcp-required">*</span></label>
-<input id="${htmlEscape(id)}" name="blob" type="file" accept="${accept}" aria-describedby="${htmlEscape(details)}" required>
-<p class="rcp-meta" id="${htmlEscape(details)}">Up to ${htmlEscape(formatBytes(size_cap_bytes))}. Accepted types: ${htmlEscape(allowed_mime_types.join(', '))}.</p>
-</div>`;
+<input id="${htmlEscape(id)}" name="blob" type="file" accept="${accept}" aria-describedby="${REQUIREMENTS_ID}" required>
+${requirements}</div>`;
 };
 
 export const renderDocumentChecklistHtml = (input: {
   display_name?: string;
+  /** Who asks for the documents, so the client sees where they go. */
+  sender_name?: string;
   items: Array<{
     label: string;
     status: string;
@@ -168,14 +186,18 @@ export const renderDocumentChecklistHtml = (input: {
   allowed_mime_types: ReadonlyArray<DropLinkAllowedMimeType>;
 }): string => `${renderHead(input.display_name ?? 'Document checklist', RECEPTION_PAGE_STYLE_SRC)}
 <body><main class="rcp-shell"><div class="rcp-card">
+<div class="rcp-header"><div>
 <h1 class="rcp-name">${htmlEscape(input.display_name ?? 'Document checklist')}</h1>
+${input.sender_name ? `<p class="rcp-tagline">These documents are for ${htmlEscape(input.sender_name)}.</p>` : ''}
+${input.items.some(({ upload }) => upload) ? renderFileRequirements(input.size_cap_bytes, input.allowed_mime_types) : ''}
+</div></div>
 ${input.items.map(({ label, status, upload }, index) => `
 <section class="rcp-reschedule-current" aria-labelledby="checklist-item-${index}">
 <h2 id="checklist-item-${index}">${htmlEscape(label)}</h2>
 <p>${htmlEscape(status)}</p>
 ${upload ? `<form class="rcp-form" method="POST" enctype="multipart/form-data" action="${htmlEscape(upload.action)}">
 <input type="hidden" name="form_nonce" value="${htmlEscape(upload.nonce)}">
-${renderFileField(input.size_cap_bytes, input.allowed_mime_types, `checklist-file-${index}`, `File for ${label}`, `checklist-requirements-${index}`)}
+${renderFileField(input.allowed_mime_types, `checklist-file-${index}`, `File for ${label}`)}
 <button type="submit" class="rcp-button rcp-button-primary">Upload</button>
 </form>` : ''}
 </section>`).join('')}
@@ -236,7 +258,7 @@ ${instructionsBlock}
 <form class="rcp-form rcp-drop-form" method="POST" enctype="multipart/form-data" action="/reception/drop/${htmlEscape(input.endpoint_id)}?t=${encodeURIComponent(input.bearer_secret)}">
 <input type="hidden" name="form_nonce" value="${htmlEscape(input.form_nonce)}">
 <div class="rcp-drop-fields">
-${renderFileField(input.size_cap_bytes, input.allowed_mime_types)}
+${renderFileField(input.allowed_mime_types, undefined, undefined, renderFileRequirements(input.size_cap_bytes, input.allowed_mime_types))}
 ${visitorDetails}
 </div>
 <div class="rcp-drop-actions">

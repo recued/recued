@@ -114,6 +114,8 @@ const createHarness = (input: {
   withPlanApproval?: boolean;
   executeAiCall?: ExecuteChatAiCall;
   piiResolver?: piiEgress.FieldPrivacyResolver;
+  /** The pack actions the contract has switched on. */
+  packActions?: readonly ToolEntry[];
 } = {}) => {
   const entries = input.entries ?? [readEntry('seller/mail-search', 2)];
   const localDispatch = vi.fn<InternalToolRegistry['dispatch']>(async () => (
@@ -127,6 +129,8 @@ const createHarness = (input: {
     subscribeRefresh: () => () => undefined,
   };
 
+  const packActionDispatch = vi.fn(async (): Promise<ChatDispatchResult> => ({ ok: true, result: { source: 'pack' } }));
+
   const db = new Database(':memory:');
   ensureChatSchema(db);
   const orchestrator = createChatOrchestrator({
@@ -139,6 +143,7 @@ const createHarness = (input: {
     now: () => 5_000,
     mintId: () => 'gateway-plan',
     ...(input.executeAiCall ? { executeAiCall: input.executeAiCall } : {}),
+    ...(input.packActions ? { rawOpSource: () => input.packActions!.map((entry) => ({ ...entry, tier: 2 as const })), rawOpDispatch: packActionDispatch } : {}),
     ...(input.piiResolver
       ? {
           piiLedgerStore: piiEgress.createSessionLedgerStore(),
@@ -147,7 +152,7 @@ const createHarness = (input: {
       : {}),
   });
 
-  return { orchestrator, localDispatch };
+  return { orchestrator, localDispatch, packActionDispatch };
 };
 
 const gatewayDispatchArgs = (meter: LlmGatewayToolUsageMeter) => ({
@@ -278,6 +283,36 @@ describe('D-196 llm_gateway shared-turn carriers', () => {
     const seen = String(aiInputs[1]?.['llm.prompt']);
     expect(seen).toContain("'seller/mail-send' is not available for this contract.");
     expect(seen).not.toContain('customer token');
+  });
+
+  it("offers no pack's direct action, and runs none the model names, though the contract has it switched on", async () => {
+    const action = 'recued_op_recued-core.clickup.task.search';
+    const aiInputs: Record<string, unknown>[] = [];
+    const executeAiCall: ExecuteChatAiCall = vi.fn(async (_manifest, input) => {
+      aiInputs.push(input);
+      return {
+        body: aiInputs.length === 1
+          ? { response: '', events: [], tool_calls: [{ tool: action, args: {} }] }
+          : { response: 'not here', events: [], tool_calls: [] },
+      };
+    });
+    const h = createHarness({ executeAiCall, packActions: [readEntry(action, 2)] });
+
+    await h.orchestrator.runLlmGatewayTurn!({
+      session_id: 'gateway-pack-action',
+      user_id: 'customer-token',
+      contract_id: 'customer-contract',
+      content: { chat_tail: [], user_message: 'which tasks are open?' },
+      allowed_tool_names: ['seller/mail-search'],
+      resolve_contract_snapshot: vi.fn(async () => SNAPSHOT),
+      execute_ai_call: executeAiCall,
+      model_layer: 'byok',
+    });
+
+    expect(String(aiInputs[0]?.['llm.prompt'])).not.toContain(action);
+    expect(String(aiInputs[1]?.['llm.prompt'])).toContain(`'${action}' is not available for this contract.`);
+    expect(h.packActionDispatch).not.toHaveBeenCalled();
+    expect(h.localDispatch).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1113,7 +1148,8 @@ describe('D-196 gateway-only tool usage boundary', () => {
       gatewayDispatchArgs(meter),
     );
 
-    expect(result).toEqual({ ok: false, reason: 'execution_error' });
+    // The tool only looks something up, which its failure says (`ChatDispatchResult.only_read`).
+    expect(result).toEqual({ ok: false, reason: 'execution_error', only_read: true });
     expect(h.localDispatch).toHaveBeenCalledTimes(1);
     expect(meter.admit).toHaveBeenCalledTimes(1);
     expect(meter.record).not.toHaveBeenCalled();

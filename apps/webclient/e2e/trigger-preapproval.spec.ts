@@ -28,6 +28,7 @@ const calls = (page: Page, method: string) => page.evaluate((name) =>
 test('a webhook\'s card grants what its recipe may do without asking, and ends it', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 900 });
   const errors = await open(page, 'connection=webhooks&trigger_preapproval=1#connections/webhooks');
+  await page.locator(`[data-webhook-roster-row="${WEBHOOK}"]`).click();
   const card = page.locator(`[data-recued-webhooks-card="${WEBHOOK}"]`);
   await card.getByText(SUMMARY, { exact: true }).click();
   const panel = card.locator(PANEL);

@@ -151,9 +151,35 @@ export type ReceptionIntakeRecipePairView =
 
 export interface ReceptionIntakeRecipePairGetInput {
   readonly endpoint_id: string;
+  /** Resolve the owner permission review without binding or granting anything. */
+  readonly include_review?: boolean;
 }
 
-export type ReceptionIntakeRecipePairGetResult = ReceptionIntakeRecipePairView;
+export type ReceptionPairPermissions =
+  | (Extract<ReceptionDoorBindView, { status: 'needs_consent' }> & {
+      /** Opaque observation of the exact pending scope, never an authorization. */
+      readonly review_id: string;
+    })
+  | Extract<ReceptionDoorBindView, { status: 'refused' }>
+  | {
+      readonly status: 'approved';
+      readonly operation_ids: readonly string[];
+      readonly connection_names: readonly string[];
+      readonly ingredient_ids: readonly string[];
+      readonly standing_closure: boolean;
+      readonly asks_anyway: readonly string[];
+    }
+  | { readonly status: 'restricted' | 'rejoin' | 'unavailable' };
+
+export type ReceptionIntakeRecipePairGetResult = ReceptionIntakeRecipePairView & {
+  readonly review?: {
+    readonly display_name: string;
+    readonly kind: 'intake_form' | 'scheduling_link';
+    readonly availability: 'enabled' | 'disabled' | 'expired' | 'revoked';
+    /** Only a current, matching binding has a permission decision. */
+    readonly permissions?: ReceptionPairPermissions;
+  };
+};
 
 export interface ReceptionIntakeRecipePairBindInput {
   readonly endpoint_id: string;
@@ -168,6 +194,8 @@ export interface ReceptionIntakeRecipePairBindInput {
    *  the recipe does not derive, because the server re-derives the closure from the saved
    *  recipe and this flag only decides whether to PROMPT. */
   readonly confirm_capability?: boolean;
+  /** Refuse confirmation if the observed permission scope has since changed. */
+  readonly expected_review?: string;
   /** D-207 follow-on — the owner grants this door's CONFIRMED closure standing
    *  approval: the ops they just read may run without asking again, on this
    *  door, bounded by tier (`destructive` / `admin` still ask).
@@ -218,7 +246,7 @@ export type ReceptionDoorRefusalReason =
  *  SHUT: an anonymous dispatch with no `contract_id` floors to `PUBLIC_CONTRACT_ID`,
  *  which grants nothing, so every op hard-denies. */
 export type ReceptionDoorBindView =
-  /** Bound and live. `operation_ids` is the complete derived closure — exactly what the
+  /** Permission bound. Endpoint availability is independent. `operation_ids` is the complete derived closure — exactly what the
    *  form may do, and exactly what the owner consented to. */
   | {
       readonly status: 'bound';
@@ -243,6 +271,9 @@ export type ReceptionDoorBindView =
        *  about one this form does not have. */
       readonly asks_anyway?: readonly string[];
       readonly operation_ids: readonly string[];
+      /** The recipe changes something and also answers the visitor, so it can only run with `standing_closure`: a change
+       *  that stopped to ask the owner would leave the visitor without an answer. Confirming without it comes back here. */
+      readonly needs_unattended?: true;
     }
   /** The recipe cannot back a public door at all. The pair is saved; no door exists. */
   | {

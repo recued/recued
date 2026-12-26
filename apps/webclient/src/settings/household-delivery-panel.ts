@@ -5,6 +5,8 @@ import { classifyRpcError } from '../shell/rpc-error-copy.js';
 export const HOUSEHOLD_DELIVERY_PANEL_ATTR = 'data-household-delivery';
 
 export interface HouseholdDeliveryPanelOptions {
+  /** An older server can omit the entire household feature. */
+  onSummaryChange?: (text: string | null) => void;
   host: HTMLElement; document?: Document;
   read(): Promise<NonNullable<YoursSnapshot['household']>>;
   save(input: Extract<YoursCommand, { action: 'household.telegram' | 'household.home_assistant' }>): Promise<unknown>;
@@ -60,6 +62,7 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
     }
   };
   const showReadFeedback = (loading: boolean, error?: unknown) => {
+    opts.onSummaryChange?.(loading ? 'Loading…' : 'Check settings');
     readStatus.setAttribute('role', loading ? 'status' : 'alert');
     readStatus.textContent = loading
       ? confirming ? 'Saved. Checking the current household settings…'
@@ -118,6 +121,7 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
     // §15.7 amendment — sharing is an asset's setting, so the card names the assets
     // it covers and where that is set. An older server sends no list.
     const shared = sharedAssetsOf(value);
+    opts.onSummaryChange?.(!shared ? 'Shared assets' : shared.total === 1 ? '1 shared asset' : `${shared.total} shared assets`);
     const assets = '<a href="#yours/assets">your assets</a>';
     const howTo = `edit it in ${assets} and set Who sees its reminders to Me and my household`;
     const links = shared?.assets.map(row => `<a href="#yours/asset/${encodeURIComponent(row.id)}">${e(row.name)}</a>`) ?? [];
@@ -125,15 +129,20 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
     const named = more > 0 ? `${links.join(', ')} and ${more} more` : links.length > 1 ? `${links.slice(0, -1).join(', ')} and ${links.at(-1)}` : links[0];
     // One card, two destinations. A destination's details show once it is on;
     // until then the card says only what it is and where to connect one.
+    const ha = value.home_assistant;
     root.innerHTML = `<h3>Reminders for shared assets</h3>
-      <p class="hd-lede">Assets you share with your household also send their reminders to the people you live with. Approvals, birthdays and your other reminders reach only you.</p>
+      ${ha ? `<div class="hd-jumps" role="group" aria-label="Go to a household destination">
+        <button type="button" name="jump-telegram" class="rx-btn rx-btn-outline">Telegram group <span aria-hidden="true">↓</span></button>
+        <button type="button" name="jump-home" class="rx-btn rx-btn-outline">Home Assistant <span aria-hidden="true">↓</span></button>
+      </div>` : ''}
+      <p class="hd-lede">Your household gets reminders for shared assets. Approvals, birthdays and other reminders reach only you.</p>
       <p class="hd-shared" data-household-shared>${!shared ? `To share an asset, ${howTo}.` : named ? `Shared now: ${named}. To change one, edit it in ${assets}.`
         : `No asset is shared yet. To share one, ${howTo}.`}</p>
       <section class="hd-block" data-household-telegram><h4>Post them in a Telegram group</h4>
-      <p class="hd-hint">They are posted as messages in the group you choose, for everyone there to read. Nobody answers them there: you mark them done in Recued.</p>
       <form><label class="hd-field"><span>Household group</span><select name="group" class="rx-select" aria-label="Household group"><option value=""${!choice ? ' selected' : ''}>Off</option>
       ${choice && index < 0 ? '<option value="missing" selected disabled>Selected group is unavailable</option>' : ''}
       ${optionLabels(value.telegram_connections, row => row.recipient).map((label, at) => `<option value="${at}"${at === index ? ' selected' : ''}>${e(label)}</option>`).join('')}</select></label>
+      <p class="hd-hint">They are posted as messages in the group you choose, for everyone there to read. Nobody answers them there: you mark them done in Recued.</p>
       ${value.telegram_connections.length ? '' : '<p class="hd-hint">No Telegram group is connected yet. Add one in <a href="#connections">Connections</a>, then choose it here.</p>'}
       <div class="hd-actions"><button type="submit" class="rx-btn rx-btn-secondary rx-btn-sm">${renderActionLabel('save', 'Save household Telegram')}</button></div></form></section>`;
     const telegramForm = root.querySelector('form')!;
@@ -155,7 +164,6 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
         return { action: 'household.telegram', connection_name: row.name, connection_enrolled_at: row.enrolled_at };
       });
     });
-    const ha = value.home_assistant;
     // Nothing to choose from and nothing chosen: someone without Home Assistant
     // reads one line, not an empty form.
     if (ha && !ha.connections.length && !ha.selection && !haDraft && !unconfirmedSaves.has('home_assistant') && confirming?.kind !== 'home_assistant') {
@@ -171,10 +179,10 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
       // reach the list (`household-home-assistant.ts` `context`), and nothing is sent.
       // The household only receives (2026-10-24): ticking one off there changes nothing.
       section.innerHTML = `<h4>Show their tasks on a Home Assistant <span class="hd-nowrap">to-do list</span></h4>
-        <p class="hd-hint">Open tasks for shared assets, like “Service boiler”, show on the to-do list you choose, for your household to see. It sends no messages, and ticking a task off there doesn’t change it in Recued: you mark it done in Recued.</p>
         <form><label class="hd-field"><span>Home Assistant connection</span><select name="ha_connection" class="rx-select" aria-label="Home Assistant connection"><option value=""${!haChoice ? ' selected' : ''}>Off</option>
         ${haChoice && selectedIndex < 0 ? '<option value="missing" selected disabled>Selected connection is unavailable</option>' : ''}
         ${optionLabels(ha.connections, row => row.name).map((label, index) => `<option value="${index}"${index === selectedIndex ? ' selected' : ''}>${e(label)}</option>`).join('')}</select></label>
+        <p class="hd-hint">Open tasks for shared assets, like “Service boiler”, show on the to-do list you choose, for your household to see. It sends no messages, and ticking a task off there doesn’t change it in Recued: you mark it done in Recued.</p>
         ${ha.connections.length ? '' : '<p class="hd-hint">No Home Assistant is connected yet. Add it in <a href="#connections">Connections</a>, then choose it here.</p>'}
         <div class="hd-detail" data-household-entity${haChoice ? '' : ' hidden'}>
         <label class="hd-field" data-household-list hidden><span>To-do list</span><select name="ha_list" class="rx-select" aria-label="To-do list"></select></label>
@@ -214,6 +222,20 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
         });
       });
     }
+    // On small screens jump to the existing form or its connection link.
+    // Neither draft is rebuilt and a jump never selects a destination.
+    const jump = (name: string, selector: string) => {
+      root.querySelector(`[name="${name}"]`)?.addEventListener('click', () => {
+        const block = root.querySelector<HTMLElement>(selector);
+        const target = block?.querySelector<HTMLElement>('select:enabled, a') ?? block?.querySelector('h4');
+        if (!target) return;
+        if (target.tagName === 'H4') target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+      });
+    };
+    jump('jump-telegram', '[data-household-telegram]');
+    jump('jump-home', '[data-household-home-assistant]');
     root.append(readFeedback);
     paintControls();
   };
@@ -302,12 +324,16 @@ export const mountHouseholdDeliveryPanel = (opts: HouseholdDeliveryPanelOptions)
         message(confirmation ? `${labels[confirmation.kind]} saved.` : '');
         if (ownedFeedback) {
           if (confirmation) focusSavedForm(confirmation);
-          else root.querySelector<HTMLElement>('select:not([disabled]),input:not([disabled]),button:not([disabled])')?.focus({ preventScroll: true });
+          // Retry returns to the first editable destination, even when the
+          // navigation buttons precede the forms on a phone.
+          else root.querySelector<HTMLSelectElement>('[data-household-telegram] select:enabled')?.focus();
         }
       } catch (error) {
         if (disposed) return;
         // An unsupported read cannot resolve an earlier uncertain write.
-        if (!confirmation && unconfirmedSaves.size === 0 && classifyRpcError(error).code === 'unknown_method') { disposed = true; root.remove(); return; }
+        if (!confirmation && unconfirmedSaves.size === 0 && classifyRpcError(error).code === 'unknown_method') {
+          disposed = true; opts.onSummaryChange?.(null); root.remove(); return;
+        }
         readFailed = true;
         showReadFeedback(false, error);
         if (confirmation && doc.activeElement === readStatus) retry.focus();
@@ -414,6 +440,7 @@ export const HOUSEHOLD_DELIVERY_PANEL_STYLES = `
 [${HOUSEHOLD_DELIVERY_PANEL_ATTR}] [hidden] {
   display: none !important;
 }
+[${HOUSEHOLD_DELIVERY_PANEL_ATTR}] .hd-jumps { display: none; }
 [${HOUSEHOLD_DELIVERY_PANEL_ATTR}] h3,
 [${HOUSEHOLD_DELIVERY_PANEL_ATTR}] h4 {
   margin: 0;

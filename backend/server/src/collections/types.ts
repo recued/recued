@@ -25,6 +25,9 @@ import type {
 import type { FtsWordCheck } from '@recued/fts';
 import type { StorageGate } from '@recued/storage-gate';
 
+// Chat's word search also takes the same date bounds as a listing. The generic RPC only asks for words.
+export type CollectionWordSearch = CollectionSearchQuery & Pick<CollectionListQuery, 'since' | 'until'>;
+
 /** Outcome of a retention pass. Defined here (not in retention.ts)
  *  so it's part of the `Collection` contract — consumers don't need
  *  a second import path to read the return shape of
@@ -109,7 +112,7 @@ export interface Collection {
   /** FTS5 body search. Results sorted by rank (lowest first per
    *  FTS5 BM25 convention). CAS-stored records are NOT indexed
    *  (documented limit — matches Phase A's shared_store). */
-  search(query: CollectionSearchQuery): CollectionSearchMatch[];
+  search(query: CollectionWordSearch): CollectionSearchMatch[];
   /** Each plain word of a search checked against this collection's own index:
    *  present, or the closest word a record here holds (`checkQuerySpelling`).
    *  The substrate of "did you mean"; it never changes what `search` returns.
@@ -123,6 +126,8 @@ export interface Collection {
 
   // ── Lifecycle + metrics ────────────────────────────────────────
   readonly sync: CollectionSyncAdapter;
+  /** D-423 — a mailbox read on a clock reads what is new now: a question waits for an email on its way. */
+  lookNow?(): void;
   /** Live health snapshot. Surfaced onto the heartbeat envelope
    *  `collections[]` array and via `collection.listEndpoints`. */
   health(): CollectionHealth;

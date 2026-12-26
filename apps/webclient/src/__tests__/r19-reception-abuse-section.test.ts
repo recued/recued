@@ -1,7 +1,7 @@
 /** R19 — Reception ▸ Abuse section mount (`abuse-section.ts`).
  *
  *  The first-class `#reception/abuse` section: subscribes to the shared
- *  page shell, auto-loads the abuse inbox on mount, renders the reused
+ *  page shell, auto-loads the abuse inbox on mount, renders the
  *  `renderAbuseInboxPanel`, and drives refresh / ban / unban / investigate
  *  off the shell + the navigation seam. Driven through the same fake-host
  *  pattern the reception-page-host tests use (no jsdom in webclient
@@ -176,8 +176,8 @@ describe('R19 — mountReceptionAbuseSection', () => {
     ctl.push({ abuse_inbox: loadedInbox() });
     const html = fakeHost.getHtml();
     expect(html).toContain('Abuse Inbox');
-    expect(html).toContain('Spam burst');
-    expect(html).toContain('Currently banned');
+    expect(html).toContain('Request limit reached');
+    expect(html).toContain('Banned IPs');
     // ROUND-TRIP: the rendered buttons must carry the EXACT data-* keys the
     // action handlers read (`dataset.endpointId` / `dataset.sourceIpHash`
     // ← `data-endpoint-id` / `data-source-ip-hash`). A drift here would

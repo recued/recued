@@ -1,6 +1,6 @@
 {
   "recipe_id": "record-asset-evidence-paperless",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -31,8 +31,9 @@
       }
     },
     "binding_id": {
-      "label": "Observation binding id from Yours",
-      "type": "string"
+      "label": "Source set up in Yours",
+      "type": "string",
+      "help": "Recued fills this in when you set it up under Yours."
     },
     "document_id": {
       "label": "Paperless document id",
@@ -50,6 +51,7 @@
     "writer_source_ref": {
       "label": "Reviewed writer source supplied by Yours",
       "type": "string",
+      "optional": true,
       "default": ""
     }
   },

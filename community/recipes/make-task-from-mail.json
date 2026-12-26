@@ -1,0 +1,248 @@
+{
+  "recipe_id": "make-task-from-mail",
+  "chat_exposed": false,
+  "version": 1,
+  "ttl": 0,
+  "requires": [],
+  "metadata": {
+    "name": "Make a task from an email",
+    "description": "Use “Make a task from an email” in Recued. Adds one task for one email, titled with its subject unless you give a title, and linked to its conversation. Pass the email's mailbox and id, or let a mail fact start it to make one from that fact's email. It adds one task per email, however often it runs.",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "tags": [
+      "tasks",
+      "mail",
+      "mail-fact",
+      "personal-organizer",
+      "pack:personal-organizer",
+      "deterministic"
+    ],
+    "budget_ms": 20000
+  },
+  "variables": {
+    "slug": {
+      "label": "Mailbox",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "record_id": {
+      "label": "Email",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "title": {
+      "label": "Title",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The task's title. Leave it empty to use the email's subject."
+    }
+  },
+  "steps": [
+    {
+      "id": "email",
+      "transform": "defaults",
+      "fields": {
+        "mail_slug": {
+          "value": "{{context.event.payload.record.fact.email.slug}}",
+          "fallback": "{{config.slug}}"
+        },
+        "mail_record_id": {
+          "value": "{{context.event.payload.record.fact.email.record_id}}",
+          "fallback": "{{config.record_id}}"
+        }
+      }
+    },
+    {
+      "id": "has_email",
+      "transform": "all",
+      "conditions": [
+        "{{step.email.mail_slug}} is_not_empty",
+        "{{step.email.mail_record_id}} is_not_empty"
+      ],
+      "fail_on": "{{step.has_email}} equal false",
+      "fail_reason": "Choose the email to make a task from: its mailbox and its id, as reading the email shows them."
+    },
+    {
+      "id": "message",
+      "op": "core.mail.get",
+      "cache": "fresh",
+      "args": {
+        "slug": "{{step.email.mail_slug}}",
+        "record_id": "{{step.email.mail_record_id}}",
+        "missing": "refuse"
+      },
+      "fail_on": "{{step.message.record}} is_null",
+      "fail_reason": "That mailbox holds no such email now: it may have been deleted or moved."
+    },
+    {
+      "id": "mail",
+      "transform": "defaults",
+      "fields": {
+        "subject": {
+          "value": "{{step.message.record.hot_fields.subject}}",
+          "fallback": ""
+        },
+        "from": {
+          "value": "{{step.message.record.hot_fields.from}}",
+          "fallback": ""
+        },
+        "thread_id": {
+          "value": "{{step.message.record.hot_fields.thread_id}}",
+          "fallback": ""
+        }
+      }
+    },
+    {
+      "id": "given_title",
+      "transform": "trim",
+      "input": "{{config.title}}"
+    },
+    {
+      "id": "subject_line",
+      "transform": "trim",
+      "input": "{{step.mail.subject}}"
+    },
+    {
+      "id": "title_text",
+      "transform": "default",
+      "value": "{{step.given_title}}",
+      "fallback": "{{step.subject_line}}"
+    },
+    {
+      "id": "title_or_default",
+      "transform": "default",
+      "value": "{{step.title_text}}",
+      "fallback": "Task from an email"
+    },
+    {
+      "id": "task_title",
+      "transform": "truncate",
+      "input": "{{step.title_or_default}}",
+      "max_length": 200
+    },
+    {
+      "id": "body",
+      "transform": "ternary",
+      "if": "{{step.mail.from}}",
+      "then": "From {{step.mail.from}}",
+      "else": ""
+    },
+    {
+      "id": "key",
+      "transform": "template",
+      "template": "make-task-from-mail:{{step.email.mail_slug}}:{{step.email.mail_record_id}}"
+    },
+    {
+      "id": "listed",
+      "op": "core.work-entity.list",
+      "cache": "fresh",
+      "args": {
+        "kind": "task",
+        "sync_states": [
+          "live",
+          "stale_unreachable",
+          "tombstoned"
+        ],
+        "include_deleted": true,
+        "limit": 500
+      }
+    },
+    {
+      "id": "made_here",
+      "transform": "filter",
+      "array": "{{step.listed.entities}}",
+      "field": "source_extension_blob.authored_by_recipe_id",
+      "operator": "equal",
+      "value": "make-task-from-mail"
+    },
+    {
+      "id": "mine",
+      "transform": "filter",
+      "array": "{{step.made_here}}",
+      "mode": "all",
+      "conditions": [
+        {
+          "field": "source_extension_blob.mail_slug",
+          "operator": "equal",
+          "value": "{{step.email.mail_slug}}"
+        },
+        {
+          "field": "source_extension_blob.mail_record_id",
+          "operator": "equal",
+          "value": "{{step.email.mail_record_id}}"
+        }
+      ]
+    },
+    {
+      "id": "found",
+      "transform": "count",
+      "input": "{{step.mine}}"
+    },
+    {
+      "id": "is_new",
+      "transform": "compare",
+      "left": "{{step.found}}",
+      "operator": "equal",
+      "right": 0
+    },
+    {
+      "id": "task",
+      "skip_when": "{{step.is_new}} equal false",
+      "op": "core.work-entity.task.create",
+      "args": {
+        "title": "{{step.task_title}}",
+        "body": "{{step.body}}",
+        "idempotency_key": "{{step.key}}",
+        "linked_mail_thread_id": "{{step.mail.thread_id}}",
+        "source_extension_blob": {
+          "kind": "mail",
+          "mail_slug": "{{step.email.mail_slug}}",
+          "mail_record_id": "{{step.email.mail_record_id}}",
+          "authored_by_recipe_id": "make-task-from-mail"
+        }
+      }
+    },
+    {
+      "id": "outcome",
+      "transform": "ternary",
+      "if": "{{step.is_new}}",
+      "then": "Added to your tasks.",
+      "else": "Already in your tasks: nothing added."
+    },
+    {
+      "id": "card",
+      "transform": "to_summary",
+      "fields": [
+        {
+          "label": "Task",
+          "value": "{{step.task_title}}"
+        },
+        {
+          "label": "From",
+          "value": "{{step.mail.from}}"
+        },
+        {
+          "label": "Outcome",
+          "value": "{{step.outcome}}"
+        },
+        {
+          "label": "Scope",
+          "value": "One task per email. Never replies or sends anything."
+        }
+      ]
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "summary",
+        "source": "step.card"
+      }
+    ]
+  }
+}

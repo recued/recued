@@ -78,6 +78,11 @@ export const isKernelManifest = (
  *  becomes a bypass again. */
 export const GENERATED_PACK_PUBLISHER = 'recued-local' as const;
 
+/** D-418 — the tool behind an action of a pack made from an MCP server's tools (`recued-local.mcp-<hash>.<tool>_<hash>`):
+ *  its name made safe for an id, the one part of such an id a person can read. Undefined for any other action. */
+export const madePackTool = (opId: string): string | undefined =>
+  (opId.startsWith(`${GENERATED_PACK_PUBLISHER}.`) ? /^[^.]+\.mcp-[a-f0-9]{32}\.([^.]+)_[a-f0-9]{8}$/.exec(opId)?.[1] : undefined);
+
 export type IngredientCategory = 'data' | 'ai' | 'action';
 
 export type IngredientSource = 'marketplace' | 'local' | 'imported';

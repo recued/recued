@@ -148,6 +148,18 @@ export const isAiAutomationGrid = (value: unknown): value is AiAutomationGrid =>
   return INCIDENT_RANKS.every((rank) => isGridRow(cells[rank]));
 };
 
+/** 2026-12-25 — a case's sender whose domain only looks like one the owner knows (§2, ruling 14): their address, and the
+ *  domain it is taken for. */
+export interface AiAutomationLookalike {
+  readonly sender: string;
+  readonly of: string;
+}
+
+const lookalikeRead = (value: unknown): AiAutomationLookalike | undefined => {
+  const { sender, of } = (value ?? {}) as { readonly sender?: unknown; readonly of?: unknown };
+  return typeof sender === 'string' && sender !== '' && typeof of === 'string' && of !== '' ? { sender, of } : undefined;
+};
+
 /** The host's word that a run is inside an AI automation (§15.1). The host that starts the automation's work sets it
  *  on the run's source; it is never taken from a caller, a chat message or a model's arguments, and every door that
  *  takes a call from outside builds its own source without it. Nothing sets it in slice 1a, so no run is inside an AI
@@ -166,6 +178,7 @@ export interface AiAutomationSourceContext {
    *  automation starts in rehearsal, and the owner opens Auto through the page's proof, review and activation, which
    *  slice 10 builds; nothing sets this before it. Absent means rehearsal so that a source built without it asks. */
   readonly auto_on?: boolean;
+  readonly draft_only?: true;
   /** D-410 slice 6 — what the automation's AI may read beyond its case and its knowledge set, as the dish allowed it when
    *  the host started the run (§6). Read only through `aiAutomationTurnReachOf`, where a reach that is not one reads as
    *  none: it is not checked here, so a malformed one never takes a run outside its automation. */
@@ -173,6 +186,9 @@ export interface AiAutomationSourceContext {
   /** D-410 slice 6 — the host's word that the case's newest message passed its sender check: only then are the
    *  sender's own records read (§6). Absent: they are not. */
   readonly sender_passed?: true;
+  /** 2026-12-25 — the host's word that the case's sender only looks like someone the owner knows. Read only through
+   *  {@link aiAutomationLookalikeOf}; display alone, since the case's rank already holds what it raises. */
+  readonly lookalike?: AiAutomationLookalike;
   /** D-410 slice 7, part 2 — the dish has notes in its knowledge set, so the turn is offered them (`case.notes`, ruling
    *  26). Absent: it has none, and the turn is not. */
   readonly notes?: true;
@@ -215,6 +231,10 @@ export const aiAutomationInRehearsal = (context: AiAutomationSourceContext): boo
 export const aiAutomationOf = (source: ExecutionSource | undefined): AiAutomationSourceContext | undefined =>
   source !== undefined && source.channel === 'reactive' && source.actor === 'system'
   && isAiAutomationSourceContext(source.ai_automation) ? source.ai_automation : undefined;
+
+/** The sender a run's case was raised for only looking like someone the owner knows, if it was. */
+export const aiAutomationLookalikeOf = (context: AiAutomationSourceContext): AiAutomationLookalike | undefined =>
+  lookalikeRead(context.lookalike);
 
 /** What a send is, for §4's ⚠: in column 4, Auto and Notify first cover a Reply in the case only (§3.3), and only
  *  while the automation's reach is limited (§6); anywhere else the highest a cell gives there is Ask until learned.
@@ -351,6 +371,8 @@ export interface GridDecision {
    *  ask every time (§17.3): its Why names a note that is absent, which would have saved the ask, and What it does
    *  counts it toward that gap. */
   readonly unstated?: readonly AiAutomationPromiseKind[];
+  /** 2026-12-25 — the case's sender only looks like someone the owner knows: its ask says so. */
+  readonly lookalike?: AiAutomationLookalike;
   readonly pieces: readonly string[];
 }
 
@@ -609,13 +631,32 @@ export interface AiAutomationAskRow {
   readonly label: string;
   readonly value: string;
   readonly ai_written?: true;
+  /** 2026-12-24 — how Recued's grid came to it (the case's rank, the action's term and rank, the cell): nothing a reader
+   *  can act on. A message leaves it out, and the app's card keeps it under "The technical bits". */
+  readonly detail?: true;
 }
+
+/** 2026-12-24 — the lines of an ask an AI automation writes itself (a reminder, a contractor's email, an order's
+ *  document): what it would do, why it asks, and what a no does. */
+export const aiAutomationAskText = (rows: readonly AiAutomationAskRow[], why: readonly AiAutomationAskRow[]): string =>
+  [...rows, ...why].filter((row) => row.detail !== true).map((row) => `${row.label}: ${row.value}`).join('\n');
+
+/** 2026-12-24 — why a call asks when its cell alone made it: said in words, since the cell's name is folded away. */
+const cellReason = (decision: GridDecision): string | undefined =>
+  decision.cell === 'ask_every_time'
+    ? `its settings ask you each time in ${decision.incident_rank === 'important' ? 'an' : 'a'} ${INCIDENT_WORDS[decision.incident_rank].toLowerCase()} case`
+    : decision.cell === 'ask_until_learned' ? 'its settings ask you until you have approved this a few times' : undefined;
 
 /** D-410 slice 4a, part 2 — why an AI automation's call asks the owner, as the rows its ask shows in every channel
  *  (§15.5, §17.1): the case's incident rank, the action's term and rank, the cell its grid holds for them, then each
  *  piece that made it ask beyond that cell, in the words its log's Why keeps (rehearsal, §4's cap on column 4, a review,
  *  a term or a promise that asks every time; §8). In a case, what a Deny does: the case becomes the owner's (ruling
- *  15). The sums are slice 8's. */
+ *  15). The sums are slice 8's. 2026-12-24 — the first three are marked as workings (`detail`), and an ask that nothing
+ *  but its cell made says so in a row of its own.
+ *
+ *  2026-12-25 — a sender who only looks like someone the owner knows is said first, on every ask of the case, with how to
+ *  end it for one they do know. ⚠ By the whole address: a messenger makes a link of a bare domain, and this one may be
+ *  a thief's. */
 export const aiAutomationAskRows = (
   decision: GridDecision, options: { readonly inCase: boolean },
 ): AiAutomationAskRow[] => {
@@ -623,16 +664,26 @@ export const aiAutomationAskRows = (
   const term = decision.term !== null && Object.hasOwn(OP_TERMS, decision.term) ? OP_TERMS[decision.term].words : undefined;
   const cell = decision.pieces.find((piece) => piece.startsWith(PIECE_CELL));
   const rows: AiAutomationAskRow[] = [
-    { label: 'Case', value: INCIDENT_WORDS[decision.incident_rank] },
-    { label: 'Action', value: term !== undefined ? `${term}, rank ${String(rank)} of 5` : `Rank ${String(rank)} of 5: ${ACTION_WORDS[rank]}` },
-    { label: 'Its grid', value: cell !== undefined ? cell.slice(PIECE_CELL.length) : `${CELL_WORDS[decision.cell]}, from ${PRESET_WORDS[decision.preset]}` },
+    { label: 'Case', value: INCIDENT_WORDS[decision.incident_rank], detail: true },
+    { label: 'Action', value: term !== undefined ? `${term}, rank ${String(rank)} of 5` : `Rank ${String(rank)} of 5: ${ACTION_WORDS[rank]}`, detail: true },
+    { label: 'Its grid', value: cell !== undefined ? cell.slice(PIECE_CELL.length) : `${CELL_WORDS[decision.cell]}, from ${PRESET_WORDS[decision.preset]}`, detail: true },
   ];
+  const { lookalike } = decision;
+  if (lookalike !== undefined) {
+    rows.push({ label: 'Check the sender', value: `${lookalike.sender} looks like an address at ${lookalike.of}, which you know, but it is not one` });
+  }
+  const workings = rows.length;
   for (const piece of decision.pieces) {
     if (piece.startsWith(PIECE_INCIDENT) || piece.startsWith(PIECE_ACTION) || piece.startsWith(PIECE_CELL)) continue;
     const at = piece.indexOf(': ');
     rows.push(at > 0
       ? { label: `${piece.charAt(0).toUpperCase()}${piece.slice(1, at)}`, value: piece.slice(at + 2) }
       : { label: 'Why', value: piece });
+  }
+  const reason = rows.length === workings && decision.action === 'ask' ? cellReason(decision) : undefined;
+  if (reason !== undefined) rows.push({ label: 'Why', value: reason });
+  if (lookalike !== undefined) {
+    rows.push({ label: 'If you know them', value: 'open them in Contacts, choose Edit, then Save, and Recued stops warning you about them' });
   }
   if (options.inCase) {
     rows.push({ label: 'If you deny', value: 'the case becomes yours, and its AI only drafts in it until you hand it back' });

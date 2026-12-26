@@ -7,6 +7,7 @@
 import Database from 'better-sqlite3';
 import { beforeEach, expect, it } from 'vitest';
 import type { InternalToolRegistry, ToolEntry } from '@recued/contracts';
+import { ACTED_ON_WORDS_INSTRUCTION } from '../chat-acted-on-words.js';
 import { createChatOrchestrator } from '../chat-orchestrator.js';
 import { BRIEF_INSTRUCTION, __clearSessionBriefs, __clearUnfoldedUserMessages } from '../chat-rolling-brief.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -135,6 +136,8 @@ it('a browser act\'s receipt keeps what ran and how it ended, and its pages ride
       if (String(input['llm.system_prompt']).startsWith(BRIEF_INSTRUCTION) || 'tool_results_since' in packet) {
         return { body: { intent: 'Edit the note', constraints: [], pending: [], findings: [] } };
       }
+      // What else a message acted on says, read beside the note (D-347 §19): nothing here.
+      if (input['llm.system_prompt'] === ACTED_ON_WORDS_INSTRUCTION) return { body: { keep: [], open: [] } };
       packets.push({ text, packet });
       return { body: calls++ === 0 ? { response: '', events: [], tool_calls: [{ tool: act.name, args: { page: 'p-1' } }] }
         : { response: 'Saved.', events: [], tool_calls: [] } };
@@ -148,4 +151,40 @@ it('a browser act\'s receipt keeps what ran and how it ended, and its pages ride
     output: { render: [{ data: { steps: ['1. clicked e5'], tabs: [{ page: 'p-1' }] } }] } });
   expect(JSON.stringify(after.packet.request_execution_context)).not.toContain('e43');
   expect(JSON.stringify(after.packet.prior_tool_calls)).toContain('(e43)');
+});
+
+// 2026-12-25 — a recipe's receipt kept its result with the engine's second copy, beside the one in `prior_tool_calls`:
+// three times the same list of rents, each amount as it is stored.
+it('a recipe\'s result stands once in its receipt, and reads as it does in the turn\'s history', async () => {
+  const list: ToolEntry = { name: 'recued-core/list-contracts', tier: 1, description: 'List contracts.', classification: 'write',
+    arg_schema: { type: 'object', properties: {}, additionalProperties: true }, topic_tags: ['records'], concurrency_safe: false };
+  const section = { type: 'summary', data: { fields: [{ label: 'Rent of Mill House', value: '850.0000', format: 'currency' }] } };
+  const result = { recipe_id: 'list-contracts', success: true, output: { render: [section], sidebar: [section] } };
+  const db = new Database(':memory:'); ensureChatSchema(db);
+  const store = createChatStore(db); store.createSession({ id: 'c' }); store.setRollingBriefEnabled(true);
+  const registry: InternalToolRegistry = { list: () => [list], listByTier: () => [list], getByName: (n) => (n === list.name ? list : null),
+    subscribeRefresh: () => () => {}, dispatch: async () => ({ ok: true, result }) };
+  const packets: Array<{ text: string; packet: Record<string, any> }> = [];
+  let id = 0, last = 0, calls = 0;
+  await createChatOrchestrator({ chatStore: store, registry, mintId: () => `id-${String(++id)}`, now: () => (last = Math.max(Date.now(), last + 1)),
+    selfSignature: { server_kind: 'recued', version: 'test', instance_id: 'recipe-records' }, broadcast: { emit: () => {} },
+    executeAiCall: async (_manifest, input) => {
+      const text = String(input['llm.prompt']); const packet = JSON.parse(text) as Record<string, any>;
+      if (String(input['llm.system_prompt']).startsWith(BRIEF_INSTRUCTION) || 'tool_results_since' in packet) {
+        return { body: { intent: 'The rents', constraints: [], pending: [], findings: [] } };
+      }
+      if (input['llm.system_prompt'] === ACTED_ON_WORDS_INSTRUCTION) return { body: { keep: [], open: [] } };
+      packets.push({ text, packet });
+      return { body: calls++ === 0 ? { response: '', events: [], tool_calls: [{ tool: list.name, args: {} }] }
+        : { response: 'Mill House is 850.00.', events: [], tool_calls: [] } };
+    },
+  }).runTurn({ session_id: 'c', message: 'What rent do I get?', picker_state: { current: 'self' } } as never);
+  db.close();
+  const { text, packet } = packets.at(-1)!;
+  const once = { recipe_id: 'list-contracts', success: true, output: { render: [{ ...section, data: { fields: [{ ...section.data.fields[0], value: '850.00' }] } }] } };
+  expect(packet.prior_tool_calls.at(-1).result).toEqual(once);
+  expect(packet.request_execution_context.successful_calls_for_current_request[0].result).toEqual(once);
+  expect(text).not.toContain('850.0000');
+  // The call itself keeps what it returned.
+  expect(result.output.sidebar[0]!.data.fields[0]!.value).toBe('850.0000');
 });

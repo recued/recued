@@ -27,12 +27,13 @@ export const resolvePromptScheduleTiming = (raw: unknown, now: number, allowPast
   if (args.mode !== 'recurring') return bad('Choose one-off or recurring.');
   if (args.run_at !== undefined) return bad('A recurring request cannot have a one-off date.');
   const cron_expression = text(args.cron_expression, 'Schedule', 120);
-  const ranges = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
+  // Sunday is 0 or 7.
+  const ranges = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
   const parts = cron_expression.split(/\s+/);
   if (parts.some(part => part.includes(',') && part.includes('*'))) return bad('Do not combine a step and a list in one cron field.');
   if (parts.length !== 5 || parts.some((part, i) => !part.split(',').every(segment => {
     if (segment === '*') return true;
-    if (/^\*\/[1-9]\d*$/.test(segment)) return Number(segment.slice(2)) <= ranges[i]![1]! + 1;
+    if (/^\*\/[1-9]\d*$/.test(segment)) return Number(segment.slice(2)) <= ranges[i]![1]! + (i === 4 ? 0 : 1);
     if (!/^\d+(?:-\d+)?$/.test(segment)) return false;
     const [a, b = a] = segment.split('-').map(Number);
     return a! >= ranges[i]![0]! && b! <= ranges[i]![1]! && a! <= b!;

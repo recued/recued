@@ -17,8 +17,13 @@ import {
   _resetPiiLedgerState,
   aliasFields,
   aliasFieldsBatch,
+  aliasIdentifierField,
+  buildKnownValueIndex,
   createLedger,
+  restoreInString,
+  scanContent,
 } from '../index.js';
+import type { PiiLedgerStoreSnapshot } from '@recued/contracts';
 import type { TransformContext } from '../types.js';
 
 const ctx = {
@@ -171,6 +176,107 @@ describe('pii-restore — hard invariant: never throw, pass through on miss', ()
   });
 });
 
+// `batch-approve-followups` hides a whole mail row and answers the mail by the `message_id` it gets back. An id has the shape of an
+// address, and came back in lower case: another id, so the reply would have started a thread of its own.
+describe('pii-restore — an address and a phone number come back as they were written', () => {
+  const row = { message_id: '<CAF+XyZ_9@mail.Gmail.com>', from: 'Ada.Lindqvist@Nordwerk.example', text: 'Write to ada.lindqvist@nordwerk.example.' };
+
+  it('a whole row handed over is the same row again: each spelling has a stand-in of its own, under one number', () => {
+    const { aliased, ledger_handle } = doProtect({ row, to: 'ada.lindqvist@nordwerk.example' }, [{ path: 'row', kind: 'content' }, { path: 'to', kind: 'email' }]);
+    expect(aliased).toEqual({ row: { message_id: '<cap_m2@d2.invalid>', from: 'cap_m1@d1.invalid', text: 'Write to m1@d1.invalid.' }, to: 'm1@d1.invalid' });
+    expect(doRestore(aliased, ledger_handle).restored).toEqual({ row, to: 'ada.lindqvist@nordwerk.example' });
+  });
+
+  it('also where a tag names the field, and after the run waited for a yes', () => {
+    const store = createPiiLedgerStore();
+    const fields = [{ path: 'from', kind: 'email' }];
+    const one = protect({ data: { from: 'Ada@Nordwerk.example' }, fields }, { ...ctx, piiLedgerStore: store }) as ProtectOut;
+    const run = { ...ctx, piiLedgerStore: createPiiLedgerStore(JSON.parse(JSON.stringify(store.serialize())) as PiiLedgerStoreSnapshot) };
+    const two = protect({ data: { from: 'ADA@nordwerk.example' }, fields }, run) as ProtectOut;
+    expect([one.aliased, two.aliased]).toEqual([{ from: 'cap_m1@d1.invalid' }, { from: 'cap2_m1@d1.invalid' }]);
+    expect(restore({ data: [one.aliased, two.aliased, 'm1@d1.invalid'], ledger_handle: one.ledger_handle }, run))
+      .toEqual({ restored: [{ from: 'Ada@Nordwerk.example' }, { from: 'ADA@nordwerk.example' }, 'ada@nordwerk.example'] });
+  });
+
+  it('a phone number in each layout, in one text after the other', () => {
+    const run = { ...ctx, piiLedgerStore: createPiiLedgerStore(), piiKnownValues: () => ({ nameOrgIndex: { index: buildKnownValueIndex([]) },
+      isDegraded: () => false, resolveIdentifiers: () => [{ kind: 'phone' as const, value: '+49301234567' }] }) } as TransformContext;
+    const texts = { a: 'Call +49 30 1234567.', b: 'Or 030 1234567, or 030 1234567.', c: 'It is +49301234567.' };
+    const { aliased, ledger_handle } = protect({ data: texts, fields: ['a', 'b', 'c'].map((path) => ({ path, kind: 'content' })) }, run) as ProtectOut;
+    expect(aliased).toEqual({ a: 'Call cap_pii.Phone1.de.', b: 'Or cap2_pii.Phone1.de, or cap2_pii.Phone1.de.', c: 'It is pii.Phone1.de.' });
+    expect(restore({ data: aliased, ledger_handle }, run)).toEqual({ restored: texts });
+  });
+
+  it('the person out of such an address is the person', () => {
+    const { aliased, ledger_handle } = doProtect({ who: 'Ada Lindqvist', from: row.from }, [{ path: 'who', kind: 'name' }, { path: 'from', kind: 'email' }]);
+    expect(aliased).toEqual({ who: 'pii.Person1', from: 'cap_pii.Person1@d1.invalid' });
+    expect(doRestore('cap_pii.Person1 asks. Write to cap_pii.Person1@d1.invalid.', ledger_handle).restored)
+      .toBe('Ada Lindqvist asks. Write to Ada.Lindqvist@Nordwerk.example.');
+  });
+
+  it('a chat keeps the stored form its tools look one up by', () => {
+    const chat = createLedger('chat');
+    expect(aliasIdentifierField(chat, 'email', 'Ada@Nordwerk.example')).toBe('m1@d1.invalid');
+    expect(scanContent(chat, 'Write to ADA@Nordwerk.example.').text).toBe('Write to m1@d1.invalid.');
+    expect(restoreInString(chat, 'm1@d1.invalid')).toBe('ada@nordwerk.example');
+  });
+});
+
+// A briefing mailed "taken on by Person1" to the people of a meeting (live, 2026-12-24, 1 of 5 answers): the chat put such a
+// name back since 2026-10-25, a workflow did not.
+describe('pii-restore — a stand-in the AI wrote without the `pii.` prefix', () => {
+  const fields = [{ path: 'people', kind: 'name' }, { path: 'notes', kind: 'content' }];
+  const told = { people: ['Nina Holt', 'Leo Marsh'], notes: 'Leo Marsh asks the gardener.' };
+
+  it('comes back as the name, wherever it stands', () => {
+    const { aliased, ledger_handle } = doProtect(told, fields);
+    expect(aliased).toEqual({ people: ['pii.Person1', 'pii.Person2'], notes: 'pii.Person2 asks the gardener.' });
+    expect(doRestore({ lines: ['The hedge, taken on by Person2.', 'Person1: done'], who: 'pii.Person1' }, ledger_handle).restored)
+      .toEqual({ lines: ['The hedge, taken on by Leo Marsh.', 'Nina Holt: done'], who: 'Nina Holt' });
+  });
+
+  it('stays as written where the text the AI read says it itself', () => {
+    const { ledger_handle } = doProtect({ ...told, notes: 'Person1 was not in the room, says Leo Marsh.' }, fields);
+    expect(doRestore('Person1 was away; Person2 and pii.Person1 were there.', ledger_handle).restored)
+      .toBe('Person1 was away; Leo Marsh and Nina Holt were there.');
+  });
+
+  it('is read by the text of its own step: a person only a later step showed is not meant', () => {
+    const run = { ...ctx, piiLedgerStore: createPiiLedgerStore() };
+    const one = protect({ data: { people: ['Nina Holt'] }, fields }, run) as ProtectOut;
+    const two = protect({ data: { people: ['Grace Miller'] }, fields }, run) as ProtectOut;
+    expect(two.aliased).toEqual({ people: ['pii.Person2'] });
+    expect(restore({ data: 'Person1, Person2', ledger_handle: one.ledger_handle }, run)).toEqual({ restored: 'Nina Holt, Person2' });
+    expect(restore({ data: 'Person1, Person2', ledger_handle: two.ledger_handle }, run)).toEqual({ restored: 'Person1, Grace Miller' });
+  });
+
+  it('comes back as the street, the company and the phone number too', () => {
+    const { aliased, ledger_handle } = doProtect({ where: 'Hauptstraße 5', firm: 'Nordwerk GmbH', call: '+49 30 1234567' },
+      [{ path: 'where', kind: 'address' }, { path: 'firm', kind: 'org' }, { path: 'call', kind: 'phone' }]);
+    expect(aliased).toEqual({ where: 'pii.Address1', firm: 'pii.Org1', call: 'pii.Phone1.de' });
+    expect(doRestore('Lunch with Org1 at Address1, Phone1.de', ledger_handle).restored).toBe('Lunch with Nordwerk GmbH at Hauptstraße 5, +49 30 1234567');
+  });
+
+  it('leaves "m2" in the answer: square metres, not the second address', () => {
+    const { aliased, ledger_handle } = doProtect({ from: ['a@one.example', 'b@two.example'] }, [{ path: 'from', kind: 'email' }]);
+    expect(aliased).toEqual({ from: ['m1@d1.invalid', 'm2@d2.invalid'] });
+    expect(doRestore('The price per m2, says m2@d2.invalid.', ledger_handle).restored).toBe('The price per m2, says b@two.example.');
+  });
+
+  it('still comes back after the run waited for a yes', () => {
+    const before = createPiiLedgerStore();
+    const { ledger_handle } = protect({ data: told, fields }, { ...ctx, piiLedgerStore: before }) as ProtectOut;
+    const saved = JSON.parse(JSON.stringify(before.serialize())) as PiiLedgerStoreSnapshot;
+    const after = createPiiLedgerStore(saved);
+    expect(restore({ data: 'Person2', ledger_handle }, { ...ctx, piiLedgerStore: after })).toEqual({ restored: 'Leo Marsh' });
+    // Waiting a second time keeps it; a run saved by the version before has no such list and goes on as it did.
+    expect(after.serialize()!.unprefixed).toEqual(saved.unprefixed);
+    const { unprefixed: _, ...older } = saved;
+    expect(restore({ data: 'Person2, pii.Person2', ledger_handle }, { ...ctx, piiLedgerStore: createPiiLedgerStore(older) }))
+      .toEqual({ restored: 'Person2, Leo Marsh' });
+  });
+});
+
 describe('pii-protect — fields handling', () => {
   it('no fields → no-op pass-through that still emits a handle', () => {
     const out = doProtect({ secret: 'keep', n: 5 });
@@ -235,6 +341,34 @@ describe('pii-protect — fields handling', () => {
     expect(aliased.name).toBe('pii.Person1');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe('pii-protect — the places a tag names', () => {
+  it('`[]` is each entry of a list, or the value itself where the run gave no list', () => {
+    const data = { mails: [{ from: 'ada@one.example', to: ['bob@one.example', 'ada@one.example'] }, { from: null }], one: 'ada@one.example' };
+    const out = doProtect(data, ['mails.[].from', 'mails.[].to.[]', 'one.[]', 'none.[].from'].map((path) => ({ path, kind: 'email' })));
+    expect(out.aliased).toEqual({ mails: [{ from: 'm1@d1.invalid', to: ['m2@d1.invalid', 'm1@d1.invalid'] }, { from: null }], one: 'm1@d1.invalid' });
+    expect(doRestore(out.aliased, out.ledger_handle).restored).toEqual(data);
+  });
+
+  it.each([[['who.[]', 'who.[].[]']], [['who.[].[]', 'who.[]']]])('%j: a value two tags name gets one stand-in, not one of the other', (paths) => {
+    const data = { who: [['no address', 'C-17'], 'no address'] };
+    for (const kind of ['email', 'external_id', 'account_id', 'url', 'name']) {
+      const out = doProtect(data, paths.map((path) => ({ path, kind })));
+      expect(JSON.stringify(out.aliased), kind).not.toMatch(/address|C-17/);
+      expect(doRestore(out.aliased, out.ledger_handle).restored, kind).toEqual(data);
+    }
+  });
+
+  it('`known` says what else a text can have in it, and goes on nowhere', () => {
+    const lines = ['Ada Lindqvist: the order', 'Ada Lindqvist: again'], mails = [{ from: 'Ada Lindqvist' }, { from: 'Bo Ek' }];
+    const run = (known?: unknown) => protect({ data: { lines }, fields: [{ path: 'lines.[]', kind: 'content' }], ...(known ? { known } : {}) }, ctx) as ProtectOut;
+    expect(run().aliased).toEqual({ lines });
+    const out = run({ data: { mails }, fields: [{ path: 'mails.[].from', kind: 'name' }] });
+    expect(out).toEqual({ aliased: { lines: ['pii.Person1: the order', 'pii.Person1: again'] }, ledger_handle: expect.any(String) });
+    expect(doRestore(out.aliased, out.ledger_handle).restored).toEqual({ lines });
+    expect(() => run({ data: { mails }, fields: [{ path: 'mails.[].from', kind: 'names' }] })).toThrow('known.fields[0]');
   });
 });
 

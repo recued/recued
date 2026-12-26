@@ -87,7 +87,7 @@ const refusalOutcome = (
   refusal: PeerAskDeliveryRefusal,
 ): Extract<PeerAskDeliveryOutcome, { kind: 'failed' }> => ({
   kind: 'failed',
-  status_message: `The peer refused the approved question: ${refusal.reason}`,
+  status_message: `The other server did not take the question: ${refusal.reason}`,
   result: {
     exchange_ref: exchangeRef,
     status: 'failed',
@@ -186,7 +186,7 @@ const confirmDeliveredReceipt = async (
     run_id: row.run_id,
     gated_step_id: row.gated_step_id,
     exchange_ref: row.exchange_ref,
-    status_message: 'The approved question was handed off to the peer exchange.',
+    status_message: 'The question was sent to the other server.',
   });
 };
 
@@ -214,7 +214,7 @@ export const settleLocallyEndedPeerDeliveryReceipt = async (
       run_id: row.run_id,
       gated_step_id: row.gated_step_id,
       exchange_ref: row.exchange_ref,
-      status_message: 'The approved question was handed off before the peer conversation ended.',
+      status_message: 'The question was sent to the other server. The wait for its answer has ended.',
     });
     if (confirmed === null || !isGatedActionTerminal(confirmed.status)) {
       throw new Error('verified peer handoff receipt did not settle before conversation close');
@@ -224,8 +224,8 @@ export const settleLocallyEndedPeerDeliveryReceipt = async (
   const settled = await gatedActions.finish(row.action_ref, {
     status: 'in_doubt',
     status_message:
-      `The peer conversation ${end === 'timed_out' ? 'timed out' : 'was abandoned'} `
-      + 'before Recued could verify delivery. Inspect Logs before retrying.',
+      `The question ${end === 'timed_out' ? 'got no answer in time' : 'was given up'}, and Recued cannot tell whether the other `
+      + 'server ever had it. Check Logs before you try again.',
     result: {
       exchange_ref: row.exchange_ref,
       status: 'in_doubt',
@@ -405,7 +405,7 @@ const retireUnsendableStaged = async (
     && !isGatedActionTerminal(exactAction.status)) {
       await deps.gatedActions.finish(row.action_ref, {
         status: 'in_doubt',
-        status_message: 'The approved peer handoff could not be recovered before delivery. Inspect Logs before retrying.',
+        status_message: 'Recued could not pick the question up again to send it. Check Logs before you try again.',
         result: {
           exchange_ref: row.exchange_ref,
           status: 'in_doubt',
@@ -515,7 +515,7 @@ export const recoverPeerAskDelivery = async (
         kind: 'delivered',
         outcome: {
           kind: 'dispatched',
-          status_message: 'The approved question was handed off to the peer exchange.',
+          status_message: 'The question was sent to the other server.',
           result: {
             exchange_ref: row.exchange_ref,
             status: 'dispatched',
@@ -564,7 +564,7 @@ export const recoverPeerAskDelivery = async (
           kind: 'deferred',
           outcome: {
             kind: 'in_doubt',
-            status_message: 'The peer accepted the question, but Recued could not persist its delivery receipt.',
+            status_message: 'The other server has the question, but Recued could not record that yet.',
             result: {
               exchange_ref: row.exchange_ref,
               status: 'in_doubt',
@@ -583,7 +583,7 @@ export const recoverPeerAskDelivery = async (
         kind: 'deferred',
         outcome: {
           kind: 'in_doubt',
-          status_message: 'Peer delivery failed without a verifiable refusal; the exact question remains retryable.',
+          status_message: 'The question may not have got through. Recued keeps it, to try again.',
           result: {
             exchange_ref: row.exchange_ref,
             status: 'in_doubt',
@@ -602,7 +602,7 @@ export const recoverPeerAskDelivery = async (
         kind: 'deferred',
         outcome: {
           kind: 'in_doubt',
-          status_message: 'A peer answer arrived while delivery refusal was being settled; its continuation owns the run.',
+          status_message: 'The other server has answered, and the run goes on with its answer.',
           result: {
             exchange_ref: row.exchange_ref,
             status: 'in_doubt',
@@ -622,7 +622,7 @@ export const recoverPeerAskDelivery = async (
         kind: 'deferred',
         outcome: {
           kind: 'in_doubt',
-          status_message: 'A peer answer won the delivery-settlement race; its continuation owns the run.',
+          status_message: 'The other server has answered, and the run goes on with its answer.',
           result: {
             exchange_ref: row.exchange_ref,
             status: 'in_doubt',
@@ -637,7 +637,7 @@ export const recoverPeerAskDelivery = async (
         kind: 'deferred',
         outcome: {
           kind: 'in_doubt',
-          status_message: 'The peer refused the question, but Recued could not durably close its answer route.',
+          status_message: 'The other server did not take the question. Recued has not finished closing it yet.',
           result: {
             exchange_ref: row.exchange_ref,
             status: 'in_doubt',

@@ -48,22 +48,22 @@ export const ROTATION_COPY: Record<
   { confirm_title: string; confirm_body: string; success_title: string }
 > = {
   master_dek_rotate: {
-    confirm_title: 'Replace the main key?',
+    confirm_title: 'Replace the master encryption key?',
     confirm_body:
-      'Everything you have stored will be locked again with a new main key. Recued pauses while it works, and carries on by itself when it is done.',
-    success_title: 'Your main key has been replaced.',
+      'Recued pauses while it encrypts your stored data again with a new master key. All derived keys change too. Recued resumes automatically.',
+    success_title: 'Your master encryption key has been replaced.',
   },
   server_identity_rotate: {
-    confirm_title: 'Replace the key that proves this is your server?',
+    confirm_title: 'Replace the server identity key?',
     confirm_body:
-      'Every device you have paired will have to pair again. Pick a time when that is fine. Until you do it, they will refuse to connect.',
+      'Every paired device will lose access to this server immediately.',
     success_title: 'Done. Pair every device again to get them back.',
   },
   publisher_identity_rotate: {
-    confirm_title: 'Replace the key you sign Recipes with?',
+    confirm_title: 'Replace the publisher identity key?',
     confirm_body:
-      'Every recipe you have published will be re-signed under the new publisher identity + re-uploaded to the marketplace. Consumers who pinned the previous publisher_id will see a "publisher key rotated" badge until they accept the new key.',
-    success_title: 'Publisher identity rotated. Marketplace will surface the rotated badge.',
+      'Recued signs your published Recipes again and uploads them to the Marketplace. People who pinned the old key will see a warning until they accept the new one.',
+    success_title: 'Your publisher identity key has been replaced.',
   },
   tls_renew: {
     confirm_title: 'Renew the TLS cert?',
@@ -89,10 +89,10 @@ export const ROTATION_COPY: Record<
     success_title: 'The webhook secret is swapped. Put the new one into the other service.',
   },
   mark_compromised: {
-    confirm_title: 'Mark this key class as compromised?',
+    confirm_title: 'Report a possible key leak?',
     confirm_body:
-      'The substrate will record the compromise + trigger immediate rotation of the affected class + every dependent class. This is the incident-response path — only continue if you believe the key has been exposed.',
-    success_title: 'Compromise recorded + cascade rotation initiated.',
+      'Recued records the report and immediately starts replacing the affected keys.',
+    success_title: 'Possible leak reported.',
   },
 };
 
@@ -106,7 +106,7 @@ export const ROTATION_ERROR_COPY: Record<RotationErrorCode, string> = {
   rotation_in_progress:
     'A rotation for this key is already running. Wait for it to complete + retry.',
   compromise_already_recorded:
-    'This key class is already marked compromised. Run a per-class rotation directly (instead of re-marking compromise) to cascade dependents.',
+    'A leak has already been reported. Go back to review the key and its replacement options.',
   acme_helper_unavailable:
     'ACME helper is unreachable. Check Settings → Server → Hostnames, under "Your Pro web address", or fall back to the local certbot/caddy hook.',
   subscription_required:

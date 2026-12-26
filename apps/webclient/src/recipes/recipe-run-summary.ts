@@ -64,12 +64,13 @@ export const recipeRunSummary = (result: RunSummaryResponse): string => {
   return lines.join('\n');
 };
 
-export const renderRecipeRunSummary = (result: ServerExecuteResponse): string => {
+export const renderRecipeRunSummary = (result: ServerExecuteResponse, provenance = ''): string => {
   const summary = e(recipeRunSummary(result));
   return `<section class="recipes-run-summary" ${RUN_SUMMARY_ATTR} aria-label="Run summary">
     <button type="button" class="recipes-button" data-action="copy" ${RUN_SUMMARY_COPY_ATTR} data-value="${summary}">Copy run summary</button>
     <p ${STATUS_ATTR} aria-live="polite" aria-atomic="true"></p>
     <details><summary>View run summary</summary>
+      ${provenance}
       <textarea readonly rows="8" aria-label="Run summary text" spellcheck="false">${summary}</textarea>
     </details>
   </section>`;

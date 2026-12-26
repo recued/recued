@@ -8,6 +8,8 @@ import type { CustomerInvoiceCreditPrepareInput,CustomerInvoiceCreditApplyInput,
 import { QuoteSignoffError,type QuoteSignoffService } from './quote-signoff-service.js';
 import type { RecordsStore } from './records/store.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierCreditCorrectionQuestion,earlierInvoiceCreditQuestion } from './earlier-money-questions.js';
+import { creditCorrectionQuestion,invoiceCreditQuestion } from './money-questions.js';
 const OWNER = { publisher: 'recued-core',pack_slug: 'invoice-book' };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const invalid = (message: string): never => { throw new QuoteSignoffError('customer_credit_invalid',message,400); };
@@ -26,7 +28,12 @@ const date = (value: unknown): string => {
     || new Date(value+'T00:00:00Z').toISOString().slice(0,10) !== value) invalid('Choose a valid credit date.');
   return value as string;
 };
-interface Plan { request: CustomerInvoiceCreditPrepareInput;snapshot_hash: string;write_hash: string;credit: CustomerInvoiceCreditRecord }
+interface Plan {
+  request: CustomerInvoiceCreditPrepareInput;snapshot_hash: string;write_hash: string;credit: CustomerInvoiceCreditRecord;
+  /** What the owner was asked, word for word. Missing in a replacement, which its correction asked about, and in one prepared before 2026-12-25. */
+  question?: string;
+}
+const asked = (plan: Plan): string => plan.question ?? earlierInvoiceCreditQuestion(plan.credit);
 interface Row { credit_id: string;request_key: string;signoff_id: string;plan_hash: string;plan_ciphertext: string;created_at: number;applied_at: number | null;run_id: string | null;actor: string | null;applied_credit_hash: string | null }
 interface CorrectionRow {
   correction_id: string;request_key: string;signoff_id: string;credit_id: string;plan_hash: string;
@@ -35,31 +42,10 @@ interface CorrectionRow {
 interface CorrectionPlan {
   request: CustomerCreditCorrectionPrepareInput;snapshot_hash: string;write_hash: string;
   original_identity: string;original_plan_hash: string;correction: CustomerCreditCorrectionRecord;
+  /** What the owner was asked, word for word. Missing in one prepared before 2026-12-25. */
+  question?: string;
 }
-const correctionSummary = (entry: CustomerCreditCorrectionRecord): string => [
-  `Reverse credit ${entry.before.credit_ref} on invoice ${entry.invoice_ref}.`,
-  `Original credit: ${entry.before.amount} ${entry.currency}, issued ${entry.before.issued_on}.`,
-  `Reverse on: ${entry.reversed_on}. Reason shown on customer copies: ${entry.reason}`,
-  ...(entry.replacement ? [`Replacement credit: ${entry.replacement.credit_ref}, ${entry.replacement.amount} ${entry.currency}, issued ${entry.replacement.issued_on}.`,
-    `Replacement reason shown on the customer copy: ${entry.replacement.reason}`] : ['No replacement credit.']),
-  `Recorded paid stays ${entry.before_balance.amount_paid} ${entry.currency}.`,
-  `Net credits: ${entry.before_balance.amount_credited} → ${entry.after_balance.amount_credited} ${entry.currency}.`,
-  `Outstanding: ${entry.before_balance.outstanding} → ${entry.after_balance.outstanding} ${entry.currency}.`,
-  `Invoice status: ${entry.before_balance.status} → ${entry.after_balance.status}.`,
-  'Keep the original credit, invoice total, payment entries and agreed work. Save a linked reversal. Clear cash-payment timing fields.',
-  'This corrects a recorded credit after owner review. It records no payment or refund.',
-].join('\n');
-const summary = (credit: CustomerInvoiceCreditRecord): string => [
-  `Issue invoice credit ${credit.credit_ref} on invoice ${credit.invoice_ref}.`,
-  `Credit: ${credit.amount} ${credit.currency} · ${credit.issued_on}.`,
-  `Recorded paid stays ${credit.before_balance.amount_paid} ${credit.currency}.`,
-  `Credits: ${credit.before_balance.amount_credited} → ${credit.after_balance.amount_credited} ${credit.currency}.`,
-  `Outstanding: ${credit.before_balance.outstanding} → ${credit.after_balance.outstanding} ${credit.currency}.`,
-  `Invoice status: ${credit.before_balance.status} → ${credit.after_balance.status}.`,
-  'Keep the original invoice total, payment entries and agreed work. Clear cash-payment timing fields.',
-  `Reason shown on the customer copy: ${credit.reason}`,
-  'This records an invoice credit after owner review. It records no payment or refund.',
-].join('\n');
+const askedCorrection = (plan: CorrectionPlan): string => plan.question ?? earlierCreditCorrectionQuestion(plan.correction);
 export const createCustomerInvoiceCreditService = (deps: { db: Database.Database;records: RecordsStore;signoffs: QuoteSignoffService;codec: PreapprovalCodec;now: () => number }) => {
   deps.db.exec(`CREATE TABLE IF NOT EXISTS customer_invoice_credits (
     credit_id TEXT PRIMARY KEY,request_key TEXT UNIQUE NOT NULL,signoff_id TEXT NOT NULL,plan_hash TEXT NOT NULL,
@@ -80,10 +66,14 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
   const matchesCreditIdentity = (id: string,expected: string | null): boolean => {
     if (expected === creditIdentity(id)) return true;
     const record = deps.records.ownerGet(OWNER,'credit_note',id);
-    if (!record || ![7,8,9].includes(record._record.version)) return false;
+    // A migration re-stamps a row with the version it reaches and leaves its content, so a credit
+    // applied under an earlier invoice-book keeps the identity it was applied with: try each earlier
+    // version, newest first, down to 6. A release cut raises the version with no schema change
+    // (`bump-changed-since-publish.mjs`), so this names no newest version: [7,8,9] refused every
+    // credit once invoice-book went to 10. A changed record still matches none of them.
+    if (!record || record._record.version<7) return false;
     const changes = deps.db.prepare("SELECT count(*) AS n,max(event_id) AS event_id FROM core_record_outbox WHERE publisher=? AND pack_slug=? AND kind='credit_note' AND pk=?").get(OWNER.publisher,OWNER.pack_slug,id);
-    for (const version of [8,7,6]) {
-      if (version>=record._record.version) continue;
+    for (let version = record._record.version-1; version>=6; version -= 1) {
       const legacy: RecordsFriendlyRecord={ ...record,_record: { ...record._record,version } };
       if (version===6) { if (record.replaces_credit_ref != null) continue;delete legacy.replaces_credit_ref; }
       if (expected===hash({ record: legacy,changes })) return true;
@@ -104,7 +94,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
     currentRow(row);return plan;
   };
   const entry = (row: Row,plan: Plan): CustomerInvoiceCreditRecord => ({ ...plan.credit,applied_at: row.applied_at,...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) });
-  const preview = (row: Row,plan: Plan): CustomerInvoiceCreditPreview => ({ credit: entry(row,plan),review: { credit_id: row.credit_id,expected_plan_hash: row.plan_hash,summary: summary(plan.credit) } });
+  const preview = (row: Row,plan: Plan): CustomerInvoiceCreditPreview => ({ credit: entry(row,plan),review: { credit_id: row.credit_id,expected_plan_hash: row.plan_hash,summary: asked(plan) } });
   const requireCurrent = (plan: Plan) => {
     deps.codec.assertUnlocked();const base = deps.signoffs.invoiceCreditSnapshot(plan.credit.signoff_id);
     if (base.history.snapshot_hash !== plan.snapshot_hash || base.write_hash !== plan.write_hash) return stale();return base;
@@ -115,9 +105,13 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
     changes: deps.db.prepare("SELECT count(*) AS n,max(event_id) AS event_id FROM core_record_outbox WHERE publisher=? AND pack_slug=? AND kind='credit_reversal' AND pk=?").get(OWNER.publisher,OWNER.pack_slug,id) });
   const matchesReversalIdentity = (id: string,expected: string | null) => {
     if (expected===reversalIdentity(id)) return true;
-    const record=deps.records.ownerGet(OWNER,'credit_reversal',id);if (!record || ![8,9].includes(record._record.version)) return false;
+    // As a credit's identity above: each earlier version, down to 7, whatever the newest is.
+    const record=deps.records.ownerGet(OWNER,'credit_reversal',id);if (!record || record._record.version<8) return false;
     const changes=deps.db.prepare("SELECT count(*) AS n,max(event_id) AS event_id FROM core_record_outbox WHERE publisher=? AND pack_slug=? AND kind='credit_reversal' AND pk=?").get(OWNER.publisher,OWNER.pack_slug,id);
-    return [8,7].filter(version=>version<record._record.version).some(version=>expected===hash({ record: { ...record,_record: { ...record._record,version } },changes }));
+    for (let version=record._record.version-1; version>=7; version-=1) {
+      if (expected===hash({ record: { ...record,_record: { ...record._record,version } },changes })) return true;
+    }
+    return false;
   };
   const assertReversalIdentity = (credit: CustomerInvoiceCreditEntry,signoff_id: string) => {
     const applied = appliedCorrectionFor(credit.credit_id);
@@ -143,7 +137,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
     replacement: plan.correction.replacement ? { ...plan.correction.replacement,applied_at: row.applied_at,
       ...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) } : null });
   const correctionPreview = (row: CorrectionRow,plan: CorrectionPlan): CustomerCreditCorrectionPreview => ({ correction: correctionEntry(row,plan),
-    review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: correctionSummary(plan.correction) } });
+    review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: askedCorrection(plan) } });
   const requireCorrectionCurrent = (plan: CorrectionPlan) => {
     deps.codec.assertUnlocked();const base = deps.signoffs.invoiceCreditCorrectionSnapshot(plan.request.signoff_id,plan.request.credit_id);
     const original = rowFor(plan.request.credit_id);
@@ -196,7 +190,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
           signoff_id: history.signoff_id,invoice_id: history.invoice_id,invoice_ref: history.invoice_ref,currency: history.currency,
           before_balance: { amount_paid: history.invoice.amount_paid,amount_credited: history.invoice.amount_credited ?? '0.0000',outstanding: history.invoice.outstanding,status: 'open' },
           after_balance: { amount_paid: history.invoice.amount_paid,amount_credited,outstanding,status: outstanding === '0.0000' ? 'credited' : 'open' },prepared_at: deps.now(),prepared_by,applied_at: null };
-        const plan: Plan = { request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,credit };const plan_hash = hash(plan);const ciphertext = deps.codec.sealSync(plan);requireCurrent(plan);
+        const plan: Plan = { request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,credit,question: invoiceCreditQuestion(credit) };const plan_hash = hash(plan);const ciphertext = deps.codec.sealSync(plan);requireCurrent(plan);
         deps.db.prepare(`INSERT INTO customer_invoice_credits (credit_id,request_key,signoff_id,plan_hash,plan_ciphertext,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING`)
           .run(credit_id,key,credit.signoff_id,plan_hash,ciphertext,credit.prepared_at);
         const row = deps.db.prepare('SELECT * FROM customer_invoice_credits WHERE request_key=?').get(key) as Row | undefined;if (!row) return stale();
@@ -208,7 +202,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
     },
     async apply(input: CustomerInvoiceCreditApplyInput,meta?: StepMeta): Promise<CustomerInvoiceCreditApplyResult> {
       const row = rowFor(uuid(input.credit_id));if (!row) return stale();const plan = await open(row);
-      if (input.expected_plan_hash !== row.plan_hash || input.summary !== summary(plan.credit)) return stale();
+      if (input.expected_plan_hash !== row.plan_hash || input.summary !== asked(plan)) return stale();
       return deps.db.transaction(() => {
         deps.codec.assertUnlocked();const fresh = currentRow(row);const credit = plan.credit;
         const result = (already_applied: boolean): CustomerInvoiceCreditApplyResult => ({ credit_id: row.credit_id,signoff_id: row.signoff_id,invoice_id: credit.invoice_id,already_applied });
@@ -284,7 +278,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
           action: request.action,reason: request.reason,reversed_on: request.reversed_on,before: creditFields(base.credit),replacement,
           before_balance: { amount_paid: history.invoice.amount_paid,amount_credited: history.invoice.amount_credited ?? '0.0000',outstanding: history.invoice.outstanding,status: history.invoice.status === 'credited' ? 'credited' : 'open' },after_balance,
           prepared_at: preparedAt,prepared_by,applied_at: null };
-        const plan: CorrectionPlan = { request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,original_identity: original.applied_credit_hash!,original_plan_hash: original.plan_hash,correction };
+        const plan: CorrectionPlan = { request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,original_identity: original.applied_credit_hash!,original_plan_hash: original.plan_hash,correction,question: creditCorrectionQuestion(correction) };
         const planHash = hash(plan);const ciphertext = deps.codec.sealSync(plan);requireCorrectionCurrent(plan);
         deps.db.prepare('INSERT INTO customer_credit_corrections (correction_id,request_key,signoff_id,credit_id,plan_hash,plan_ciphertext,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING')
           .run(correction_id,key,history.signoff_id,base.credit.credit_id,planHash,ciphertext,preparedAt);
@@ -297,7 +291,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
     },
     async applyCorrection(input: CustomerCreditCorrectionApplyInput,meta?: StepMeta): Promise<CustomerCreditCorrectionApplyResult> {
       const row = correctionRowFor(uuid(input.correction_id));if (!row) return stale();const plan = await openCorrection(row);
-      if (input.expected_plan_hash !== row.plan_hash || input.summary !== correctionSummary(plan.correction)) return stale();
+      if (input.expected_plan_hash !== row.plan_hash || input.summary !== askedCorrection(plan)) return stale();
       return deps.db.transaction(() => {
         deps.codec.assertUnlocked();const fresh = currentCorrectionRow(row);const correction = plan.correction;const replacement = correction.replacement;
         const result = (already_applied: boolean): CustomerCreditCorrectionApplyResult => ({ correction_id: row.correction_id,signoff_id: row.signoff_id,credit_id: row.credit_id,invoice_id: correction.invoice_id,
@@ -346,7 +340,7 @@ export const createCustomerInvoiceCreditService = (deps: { db: Database.Database
       uuid(input.signoff_id);const row = rowFor(uuid(input.credit_id));if (!row || row.signoff_id !== input.signoff_id) return stale();const plan = await open(row);
       return deps.db.transaction((): CustomerInvoiceCreditCopy => {
       deps.codec.assertUnlocked();const fresh = currentRow(row);
-      if (fresh.applied_at === null) invalid('This credit has not been issued. Review it in Runs first.');
+      if (fresh.applied_at === null) invalid('This credit has not been issued. Review it in Logs first.');
       if (!matchesCreditIdentity(row.credit_id,fresh.applied_credit_hash)) return stale();
       const history = deps.signoffs.paymentHistorySnapshot(input.signoff_id);const credit = history.credit_notes?.find(entry => entry.credit_id === row.credit_id);
       const original = creditFields(plan.credit);

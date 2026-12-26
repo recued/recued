@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   RECUED_RECORDS_OP_DECLARATIONS, TRIPWIRE_CLEARED, TRIPWIRE_LIFT_REASON,
-  actionRankFor, amountBesideCurrency, chainMayStandIn, gridAdmission, isCheckpoint, isEveryTimeLiftReason,
+  actionRankFor, amountBesideCurrency, CHANGED_VALUE_LIFT_REASON, MESSAGE_GAP_LIFT_REASON, chainMayStandIn, gridAdmission, isCheckpoint, isEveryTimeLiftReason,
   isTermLiftReason, moneyLikeName, operationTermsOf, operationTripwireOf, opTripwires, proposedRankForOperation,
   rankBelowProposalWords, recuedRecordsOpDeclaration, resolveCatalogOperationPolicy, resolveQualityGateDecision,
   reviewedEachTime, runNobodyWatches, standingClosureAdmits, tripwireStanding,
@@ -135,11 +135,11 @@ describe('at the gate (§3.4, 6): asks every time in a run nobody watches, with 
     })).toMatchObject({ verdict: 'deny' });
   });
 
-  it('no stand-in takes its reason, and a stored hold keeps it', () => {
-    expect(isEveryTimeLiftReason(TRIPWIRE_LIFT_REASON)).toBe(true);
-    expect(isTermLiftReason(TRIPWIRE_LIFT_REASON)).toBe(false);
+  // 2026-12-25 — and a write over a value changed since its automation last wrote it, read off the record.
+  it.each([TRIPWIRE_LIFT_REASON, CHANGED_VALUE_LIFT_REASON, MESSAGE_GAP_LIFT_REASON])('no stand-in takes the reason %s, and a stored hold keeps it', (lift_reason) => {
+    expect(isEveryTimeLiftReason(lift_reason)).toBe(true);
+    expect(isTermLiftReason(lift_reason)).toBe(false);
     expect(isEveryTimeLiftReason('ai_automation_cell')).toBe(false);
-    const lift_reason = TRIPWIRE_LIFT_REASON;
     expect(reviewedEachTime(lift_reason)).toBe(true);
     expect(chainMayStandIn({ slug: 'acme.pay', risk_tier: 'write', provenance: { pre_lift_approval: 'ask', lift_reason }, args: {} }))
       .toBe(false);

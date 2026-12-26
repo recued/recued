@@ -2,15 +2,16 @@
  * Resolution and qualification happen before the realm transaction. */
 import { RpcError, mailTemplateStarters, type BulkPackManifest } from '@recued/contracts';
 import type { BulkPackInstallRecipe } from '@recued/marketplace';
-import type { PackInstallRpcDeps } from './pack-install-handler.js';
+import { installRiskLookups, type PackInstallRpcDeps } from './pack-install-handler.js';
 import type { ContractStore } from './storage/contract-store.js';
 import { recipeReleaseDigest as digest } from './storage/recipe-release-authority.js';
 import { assertRecipeAuthoringGates } from './recipe-save-handler.js';
-import { seedPackRecipeGrants } from './recipe-grant-seed.js';
+import { followPackLevel, ownerSwitchesBefore } from './recipe-grant-seed.js';
 import { assertPackUpdatePermit } from './storage/pack-update-authority.js';
 import { afterLocalCommit } from './local-transaction.js';
 import { hasNonEmptyWebhookDeclarations } from './webhook-declaration-gate.js';
 import { capturePackDependencies } from './pack-dependencies.js';
+import { getInstalledPack } from './pack-inventory.js';
 
 export interface PreparedPackUpdateMember {
   source: 'bundled' | 'marketplace'; manifest: BulkPackManifest; recipes: BulkPackInstallRecipe[];
@@ -78,9 +79,12 @@ export const writePackUpdateGroup = (target: PreparedPackUpdate, deps: PackInsta
     throw new RpcError('pack_update_unsupported','Grouped updates require the built-in stores on the same realm.',409);
   }
   for (const pack of packUpdateMembers(target)) {
-    if (deps.grantEntryStore) seedPackRecipeGrants({ store: deps.recipeStore,grants: deps.grantEntryStore,now: () => now,
-      ...(deps.getManifest ? { getManifest: deps.getManifest } : {}) },pack.recipes.map(entry => entry.recipe!), 'read');
-    for (const entry of pack.recipes) deps.recipeStore.save(entry.recipe!.recipe,entry.recipe!.publisher_id,'pair-sync',now,pack.manifest.slug,permit);
+    const grants = deps.grantEntryStore, recipes = pack.recipes.map(entry => entry.recipe!);
+    const lookups = installRiskLookups(deps,pack.manifest), as = { name: pack.manifest.slug,filedUnder: [pack.manifest.slug] };
+    const switches = grants && ownerSwitchesBefore({ store: deps.recipeStore,grants,isInstalled: name => getInstalledPack(deps.contractStore!,name) !== null,...lookups },as,recipes);
+    for (const recipe of recipes) deps.recipeStore.save(recipe.recipe,recipe.publisher_id,'pair-sync',now,pack.manifest.slug,permit);
+    // Nobody picks a level for a group: each pack keeps the one its last install picked (D-247 D15.1).
+    if (grants && switches) followPackLevel({ grants,now: () => now,...lookups },as,recipes,switches,undefined);
     // Preserve the installed pack's access, connection and inventory metadata.
     const prior = deps.contractStore!.get('installed_pack',[pack.manifest.slug])!;
     deps.contractStore!.put('installed_pack',[pack.manifest.slug],{ ...prior.value as Record<string,unknown>,version: String(pack.manifest.version),installed_at: now,

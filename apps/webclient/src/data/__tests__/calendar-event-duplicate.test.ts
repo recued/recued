@@ -36,6 +36,7 @@ const loaded = async (surface: ReturnType<typeof createCalendarCreateSurface>) =
 describe('calendar duplicate data and timing', () => {
   it('copies reviewed fields without reusing guests, conference links, recurrence or provider identity', () => {
     const source = snapshot(), seed = calendarDuplicateSeed(ref, source);
+    expect(seed).not.toHaveProperty('alert');
     expect(seed).toMatchObject({ summary: 'Planning', description: 'Original\nnotes', location: 'Room 2', zone: 'America/New_York',
       origin: { spanMs: 3_615_123, allDay: false, keepDuration: true } });
     expect(Object.keys(seed).sort()).toEqual(['description', 'location', 'origin', 'summary', 'zone']);
@@ -62,6 +63,15 @@ describe('calendar duplicate data and timing', () => {
     const end = calendarDuplicateEnd(draft, seed.zone, seed.origin)!; expect(end.end).toBe('2030-11-04');
     const times = calendarCreateTimes({ ...draft, ...end }, seed.zone); expect(times.end_at - times.start_at).toBe(3 * DAY_MS);
     expect(calendarDuplicateEnd(draft, seed.zone, { ...seed.origin, keepDuration: false })).toBeNull();
+  });
+
+  it('2026-12-24: copies an alert of the event’s own: one, or none in Recued’s own calendar', () => {
+    const copied = (alerts: number[] | undefined, sent_by: 'recued' | 'calendar') => {
+      const source = snapshot(); return calendarDuplicateSeed(ref, { ...source, alert: { usual: 15, sent_by }, event: { ...source.event, ...(alerts ? { alerts } : {}) } }).alert;
+    };
+    expect([copied([30], 'calendar'), copied([30], 'recued'), copied([], 'recued')]).toEqual(['30', '30', 'none']);
+    // Recued's usual alert came for an Outlook event with none of its own, and comes for the copy.
+    expect([copied([], 'calendar'), copied([1440, 10], 'calendar'), copied(undefined, 'recued')]).toEqual([undefined, undefined, undefined]);
   });
 
   it('refuses an incomplete body, refresh failure, invalid zone and malformed time spans before creating a draft', () => {
@@ -140,6 +150,14 @@ describe('duplicate creation drafts', () => {
       start_at: Date.parse('2026-11-02T14:15:00Z'), end_at: Date.parse('2026-11-02T15:30:00Z') });
     expect(create.mock.calls[0]![0].guests).toBeUndefined(); expect(create.mock.calls[0]![0].send_invitations).toBeUndefined();
     expect(onCreated.mock.calls[0]![1]).toMatchObject({ context: { recordId: id }, keepDuration: false }); surface.dispose();
+  });
+
+  it('2026-12-24: saves a copy with its event’s own alert', async () => {
+    const { surface, create } = form(), source = snapshot(); source.event.alerts = [30];
+    surface.open(calendarDuplicateSeed(ref, source)); await loaded(surface);
+    surface.handleInput(input('start', '2026-11-03T09:00')); surface.handleAction('calendar-create-save');
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0]![0].alert_minutes).toBe(30);
   });
 
   it('keeps an existing ordinary draft instead of replacing it with copied details', async () => {

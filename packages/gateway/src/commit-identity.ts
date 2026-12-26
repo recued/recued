@@ -81,7 +81,8 @@ export const deriveChannelSessionId = (source: ExecutionSource): string => {
     case 'schedule':
       return `schedule:${source.prompt_schedule?.schedule_id ?? source.source_recipe}`;
     case 'reactive':
-      return `reactive:${source.source_recipe}`;
+      // D-419 slice 3 — a goal's own turn runs no recipe: its session is the goal.
+      return source.goal !== undefined ? `goal:${source.goal.goal_id}` : `reactive:${source.source_recipe}`;
     case 'housekeeping':
       return `housekeeping:${source.cycle_id}`;
   }

@@ -23,6 +23,8 @@ export interface MailRecoveryEntry {
   proposalId?: string;
   followUp?: MailFollowUpPreference | null;
   followUpRequestId?: string;
+  /** "Give me 20 seconds to undo sending", as it was ticked. */
+  undoSend?: boolean;
 }
 export const MAIL_RECOVERY_LIMITS = { entries: 8, entryBytes: 256 * 1024, bytes: 1024 * 1024, age: 7 * 86_400_000 } as const;
 const PREFIX = 'recued.mail.compose-recovery.v1:';
@@ -47,6 +49,7 @@ export const parseMailRecovery = (value: unknown, now: number): MailRecoveryEntr
     || values.references !== undefined && !strings(values.references)
     || !string(row.brief, 16_000) || typeof row.copyRecipientsOpen !== 'boolean'
     || row.attempt !== undefined && !string(row.attempt, 80) || row.status !== 'editing' && !row.attempt
+    || row.undoSend !== undefined && typeof row.undoSend !== 'boolean'
     || row.proposalId !== undefined && !string(row.proposalId, 512)) return null;
   let replyContext: MailReplyContext | null = null;
   if (row.replyContext !== null) {
@@ -93,6 +96,7 @@ export const parseMailRecovery = (value: unknown, now: number): MailRecoveryEntr
         ...(values.references ? { references: [...values.references as string[]] } : {}) } },
     brief: row.brief, replyContext, ...(matchesContact ? { contactContext: contactContext! } : {}), copyRecipientsOpen: row.copyRecipientsOpen, saved, ...(prior ? { prior } : {}), status: row.status as MailRecoveryStatus,
     ...(followUp !== undefined ? { followUp } : {}), ...(typeof row.followUpRequestId === 'string' ? { followUpRequestId: row.followUpRequestId } : {}),
+    ...(typeof row.undoSend === 'boolean' ? { undoSend: row.undoSend } : {}),
     ...(row.attempt ? { attempt: row.attempt as string } : {}), ...(row.proposalId ? { proposalId: row.proposalId as string } : {}) };
 };
 

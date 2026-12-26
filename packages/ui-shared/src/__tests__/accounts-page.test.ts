@@ -76,6 +76,8 @@ describe('ACCOUNT_LANES structure', () => {
     expect(seeded['port']).toBe('993');
     expect(seeded['secure']).toBe('true');
     expect(seeded['folders']).toBe('INBOX');
+    // 2026-12-24 — a new mailbox brings in its sent mail too, whatever its server calls that folder.
+    expect(seeded['sent_mail']).toBe('true');
     // No default for an un-seeded text field.
     expect(seeded['host']).toBeUndefined();
   });
@@ -224,8 +226,15 @@ describe('project()', () => {
       username: 'me@fastmail.com',
       password: 'pw',
       folders: ['INBOX', 'Sent'],
+      sent_mail: true,
     });
     expect('smtp' in out).toBe(false);
+  });
+
+  it('IMAP leaves its sent mail out when its owner says so', () => {
+    const v = { name: 'm', host: 'h', username: 'u', password: 'p' };
+    expect(imap().project(withSeed(imap(), { ...v, sent_mail: 'false' }))).toMatchObject({ folders: ['INBOX'], sent_mail: false });
+    expect(imap().project(withSeed(imap(), v))).toMatchObject({ folders: ['INBOX'], sent_mail: true });
   });
 
   it('IMAP builds the smtp block (send-capable) when host is set', () => {
@@ -921,8 +930,7 @@ describe('renderAccountsPanel', () => {
       expect(html).toContain('<strong>Free Gmail, and you own a web domain:</strong>');
       expect(html).toContain('<strong>Free Gmail, no domain:</strong> skip the app.');
       // The no-domain route is complete enough to follow without leaving the page.
-      for (const value of ['imap.gmail.com', 'myaccount.google.com/apppasswords',
-        '[Gmail]/Sent Mail', 'smtp.gmail.com']) {
+      for (const value of ['imap.gmail.com', 'myaccount.google.com/apppasswords', 'smtp.gmail.com']) {
         expect(html).toContain(value);
       }
       expect(html).toContain('Google Calendar has no password option');
@@ -1121,7 +1129,9 @@ describe('renderAccountsPanel', () => {
     });
     expect(html).toContain('myaccount.google.com/apppasswords');
     expect(html).toContain('imap.gmail.com');
-    expect(html).toContain('[Gmail]/Sent Mail');
+    // Its sent mail comes in whatever Gmail calls that folder (2026-12-24), so its name is nothing to type.
+    expect(html).toContain('Also brings in the folder your mail server marks as Sent, whatever its name.');
+    expect(html).not.toContain('[Gmail]/Sent Mail');
   });
 
   it('OAuth form, unknown config (null): preserves the legacy optional-settings path', () => {
@@ -1454,6 +1464,34 @@ describe('D-413 slice 3 — the setup\'s year setting', () => {
     expect(mailHistoryFromChoice('all', NOW)).toBe('all');
     expect(mailHistoryFromChoice(undefined, NOW)).toBe(NOW - 365 * DAY);
     expect(mailHistoryFromChoice('soon', NOW)).toBe(NOW - 365 * DAY);
+  });
+});
+
+describe('the sent mail of a mailbox read over IMAP, on its page (2026-12-24)', () => {
+  const page = (sent_mail: import('@recued/contracts').MailSentState | undefined, extra: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+    renderAccountsPanel({ state: { ...initialAccountsPanelState('mail'), loading: false, stage: 'detail' as const, detailSlug: 'work',
+      rows: [{ slug: 'work', adapterType: 'imap', authState: 'healthy' as const, lastSyncedAt: 1, sentMailAddable: true,
+        mailSync: { access_verified: true, initial_sync_complete: true, ...(sent_mail ? { sent_mail } : {}) }, ...extra }], ...over } });
+
+  it('says when it does not come in, what that costs, and brings it in with one press', () => {
+    const html = page('off');
+    expect(html).toContain('<h3 class="accounts-older-mail-title">Sent mail</h3>');
+    expect(html).toContain('Your sent mail doesn’t come in. Without it, Recued can’t follow up on an email you sent.');
+    expect(html).toContain('it starts no recipe and sends no reply');
+    expect(html).toMatch(/data-action="accounts-sent-mail-add"[^>]*>Bring in sent mail</);
+    expect(page('off', {}, { rowBusy: new Set(['sent-mail:work']) })).toMatch(/data-action="accounts-sent-mail-add"[^>]*aria-busy="true"[^>]*>Starting…</);
+  });
+
+  it('says that the mail server marks no Sent folder, with nothing to press', () => {
+    const html = page('not_found');
+    expect(html).toContain('Recued found no folder marked as Sent on this mail server, so your sent mail doesn’t come in.');
+    expect(html).not.toContain('accounts-sent-mail-add');
+  });
+
+  it('is silent where sent mail comes in, where it is not known, with a sign-in that needs attention, and on a server that cannot add it', () => {
+    for (const html of [page('on'), page(undefined), page('off', { authState: 'expired' }), page('off', { sentMailAddable: undefined })]) {
+      expect(html).not.toContain('data-accounts-sent-mail');
+    }
   });
 });
 

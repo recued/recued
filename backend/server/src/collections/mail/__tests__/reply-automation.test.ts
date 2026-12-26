@@ -57,6 +57,10 @@ describe('source evidence for reply automation', () => {
     const { record } = buildRecord(await source('gmail', []), () => stamp), legacy = structuredClone(record);
     delete legacy.hot_fields.reply_automation;
     expect(mailChangedFields(legacy, record)).toEqual([]);
-    expect(mailChangedFields(legacy, { ...record, body_inline: 'Actually changed text.' })).toEqual(['body']);
+    // D-421: only a draft's words change. A delivered email's are the same, read differently since an update.
+    const withWords = (row: typeof record, body_inline: string, direction: string) => ({ ...row, body_inline, hot_fields: { ...row.hot_fields, direction } });
+    expect(mailChangedFields(legacy, { ...record, body_inline: 'Read differently.' })).toEqual([]);
+    expect(mailChangedFields(withWords(record, 'First', 'draft'), withWords(record, 'Second', 'draft'))).toEqual(['body']);
+    expect(mailChangedFields(withWords(record, 'First', 'draft'), withWords(record, 'Second', 'outbound'))).toEqual(['direction', 'body']);
   });
 });

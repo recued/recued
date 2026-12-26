@@ -13,10 +13,11 @@ import { createReminderStore } from '../storage/reminder-store.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { handleWorkEntityCommitmentClose } from '../work-entity-crud-handler.js';
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
+import { dayWords, isOnWords } from './day-words.js';
 import type { AssetOccurrenceService } from './asset-occurrence-service.js';
 import { assetOccurrenceClock } from './asset-interval-cycle.js';
 import { assetRenewal, assetRuleReadings } from './asset-rule-timing.js';
-import { ruleStatement } from './rule-titles.js';
+import { occasionInWords, ruleStatement } from './rule-titles.js';
 import { reachesPhone } from './reminder-destinations.js';
 import { releasedAtStop, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 
@@ -222,15 +223,25 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
     // D-338 — named by the menu that holds it, as the Agenda and the digest name a private item.
     const title = sensitive ? 'Reminder in Yours' : item.asset.name;
     const clock = item.rule.when;
-    const fact = clock.kind === 'expiry' ? `${clock.field.replaceAll('_', ' ')}: ${item.asset.dates[clock.field] ?? 'unknown'}`
-      : clock.kind === 'interval' ? `last ${clock.field.replaceAll('_', ' ')}: ${item.asset.dates[clock.field] ?? 'unknown'}`
+    const dateOf = (field: string): string => { const day = item.asset.dates[field]; return day ? dayWords(day, today()) : 'unknown'; };
+    const fact = clock.kind === 'expiry' ? `${clock.field.replaceAll('_', ' ')}: ${dateOf(clock.field)}`
+      : clock.kind === 'interval' ? `last ${clock.field.replace(/^last_/u, '').replaceAll('_', ' ')}: ${dateOf(clock.field)}`
       : clock.kind === 'objective' ? `${clock.field.replaceAll('_', ' ')}: ${item.asset.readings[clock.field]?.value ?? 'unknown'} ${clock.unit}; target ${clock.target} ${clock.unit}`
       : `${clock.field.replaceAll('_', ' ')} is ${item.asset.observations[clock.field]?.certainty ?? 'unknown'}`;
+    // 2026-12-24 — a birthday's notice read "Mia Reyes · birthday. next on: Sat 2 Jan. Due Sat 2 Jan.": the day twice, in
+    // a field's name, and a birthday is not due. An occasion is said as one; a date that is the due day itself, once.
+    const statement = ruleStatement(item.rule, item.asset.name);
+    const due = item.due ? `Due ${dayWords(item.due, today())}.` : 'No deadline can be established yet.';
+    const on = item.row.subject_kind === 'occasion' ? item.asset.dates.next_on ?? undefined : undefined;
+    const said = (on !== undefined
+      ? [statement === item.asset.name ? '' : `${statement}.`, item.due && item.due !== on ? due : '', `${occasionInWords(item.asset.name)} ${isOnWords(on, today())}.`]
+      : [`${statement}.`, clock.kind === 'expiry' && item.due && item.asset.dates[clock.field] === item.due ? '' : `${fact.replace(/^./u, first => first.toUpperCase())}.`, due]
+    ).filter(Boolean).join(' ');
     const text = sensitive ? 'An item you track needs attention. Open Yours for the details.'
       : mode === 'question' ? `When was ${item.asset.name} last done? ${item.rule.title}. The date is unknown; no deadline has been assumed. If it was another day, open this item in Yours to give the date.`
       : mode === 'confirm_stop' ? `Stop reminders for ${ruleStatement(item.rule, item.asset.name)}? This is a safety, legal or travel clock. Its obligation stays open.`
       : mode === 'later_choice' ? `The next reminder for ${item.rule.title} is in a week. Choose tomorrow or a month instead, or open the item in Yours to pick a day and time.`
-      : `${ruleStatement(item.rule, item.asset.name)}. ${fact}.${item.due ? ` Due ${item.due}.` : ' No deadline can be established yet.'}${mode !== 'action' ? ''
+      : `${said}${mode !== 'action' ? ''
         : assetRenewal(item.asset, item.rule) ? ' Once renewed, enter the new date in Recued.'
           : clock.kind === 'interval' && clock.mileage ? ' Log the service date and odometer in Yours.' : ' Mark it done in Recued.'}`;
     const base = publicBaseUrl?.();

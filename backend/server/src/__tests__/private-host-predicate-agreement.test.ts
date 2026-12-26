@@ -1,13 +1,17 @@
 /** ⛔⛔ EIGHT COPIES OF "IS THIS HOST REACHABLE FROM THE PUBLIC INTERNET", UNDER
  *  EIGHT NAMES, AND THEY DID NOT AGREE.
  *
- *  THE THREE DRIVEN AS COLUMNS BELOW:
+ *  THE FOUR DRIVEN AS COLUMNS BELOW (the last is a caller of the third's ranges
+ *  with the other answer for what it cannot read, so it is pinned too):
  *    · `apps/bridge/src/pairing/server-url-security.ts`   `isLanLocalHost`
  *      — may this pairing URL carry plaintext?
  *    · `backend/server/src/ask-landing-answer-link.ts`  `isPrivateOrLocalHost`
  *      — is this base URL worth emailing a one-click link to?
  *    · `backend/server/src/network/resolve-lan-address.ts`
  *      `isPubliclyRoutableIpv4` — does this bind expose the LAN listener?
+ *    · the same file's `isOwnNetworkAddress` — did this webhook message come
+ *      from the owner's own network? A yes lets it in, so a name or anything
+ *      unreadable is OUTSIDE, where the bind check says not public.
  *
  *  AND THE FIVE THAT ARE NOT COLUMNS, EACH FOR A STATED REASON — they answer
  *  NEARBY questions, so forcing them into one table would assert an agreement
@@ -72,7 +76,7 @@
 import { describe, expect, it } from 'vitest';
 import { isLanLocalHost } from '../../../../apps/bridge/src/pairing/server-url-security.js';
 import { resolvePublicBaseUrl } from '../ask-landing-answer-link.js';
-import { describeLanBindExposure } from '../network/resolve-lan-address.js';
+import { describeLanBindExposure, isOwnNetworkAddress } from '../network/resolve-lan-address.js';
 
 type HostKind = 'literal' | 'name';
 
@@ -148,6 +152,12 @@ const COPIES: ReadonlyArray<{
     handles: ['literal'],
     notPublic: (h) => !describeLanBindExposure(h).publicly_routable,
   },
+  {
+    at: 'backend/server/src/network/resolve-lan-address.ts isOwnNetworkAddress',
+    // A sender's address, never a name; names are asserted below.
+    handles: ['literal'],
+    notPublic: (h) => isOwnNetworkAddress(h),
+  },
 ];
 
 describe('one private-host predicate, four names, one answer', () => {
@@ -189,6 +199,18 @@ describe('one private-host predicate, four names, one answer', () => {
         `${c.host}: resolve-lan-address started classifying names`,
       ).toBe(false);
     }
+  });
+
+  it('⛔ the one that lets a message in takes no name and nothing it cannot read', () => {
+    for (const host of [
+      ...CASES.filter((c) => c.kind === 'name').map((c) => c.host),
+      '', ' ', 'unknown', '192.168.1', '192.168.1.5:80', '192.168.1.256', '::ffff:8.8.8.8',
+    ]) expect(isOwnNetworkAddress(host), JSON.stringify(host)).toBe(false);
+    expect(isOwnNetworkAddress(null)).toBe(false);
+    expect(isOwnNetworkAddress(undefined)).toBe(false);
+    // The two spellings a socket reports.
+    expect(isOwnNetworkAddress('::ffff:192.168.1.5')).toBe(true);
+    expect(isOwnNetworkAddress('fe80::1%en0')).toBe(true);
   });
 
   it('MUTATION: the harness can see a copy that is one range short', () => {

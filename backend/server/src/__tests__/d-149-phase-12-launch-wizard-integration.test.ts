@@ -183,6 +183,28 @@ const runWizardPlan = async (
 };
 
 describe('D-149 P12 § A.20.1 — Launch Wizard end-to-end (fresh install)', () => {
+  it('reconciles each interrupted creation by device and draft without replaying its credential', async () => {
+    const { deps, store } = buildDeps();
+    const plan = buildLaunchWizardPlan(wizardInput({ drop_link: goodDrop }), NOW);
+    for (const [index, draft] of plan.endpoint_drafts.entries()) {
+      const preview = await handleReceptionEndpointPreviewDraft(deps, draft, CALLER);
+      const input = { ...draft, preview_hash: preview.preview_hash, setup_request_id: String(index).repeat(32) };
+      const saved = await handleReceptionEndpointCreate(deps, input, CALLER);
+      const duplicate = await handleReceptionEndpointCreate(deps, input, CALLER).catch(err => err);
+      expect(duplicate.code).toBe('reception_setup_link_exists');
+      expect(duplicate.details).toEqual({ endpoint_id: saved.endpoint_id, setup_request_id: input.setup_request_id });
+      expect(JSON.stringify(duplicate)).not.toContain(saved.bearer_secret_once);
+      await expect(handleReceptionEndpointCreate(deps, input, { instance_id: 'another' }))
+        .rejects.toMatchObject({ code: 'bad_request' });
+      const changed = { ...draft, metadata: { ...draft.metadata, display_name: 'Another link' } };
+      const next = await handleReceptionEndpointPreviewDraft(deps, changed, CALLER);
+      await expect(handleReceptionEndpointCreate(deps,
+        { ...input, ...changed, preview_hash: next.preview_hash }, CALLER)).rejects.toMatchObject({ code: 'bad_request' });
+      expect(store.findById(saved.endpoint_id)).toMatchObject({ enabled: false, audit_count: 1 });
+    }
+    expect(store.list()).toHaveLength(3);
+  });
+
   it('the wizard input validates clean', () => {
     expect(validateLaunchWizardInput(wizardInput())).toEqual([]);
   });

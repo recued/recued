@@ -17,7 +17,7 @@ const plan = (review_id: string,publisher?: string): PackRemovalPlan => ({ revie
   dependants: scenario === 'blocked' ? [{ inventory_key: 'dependent-pack',pack_slug: 'dependent-pack',version: 2,direct: true,via: [slug] }] : [],
   unknown_dependencies: scenario === 'unknown' ? [{ inventory_key: 'older-pack',pack_slug: 'older-pack',version: 1 }] : [],
   dependencies_kept: [{ inventory_key: 'shared-provider',pack_slug: 'shared-provider',version: 3 }],ingredients: { removed: ['exclusive-catalog'],shared: ['shared-catalog'] },
-  recipes: ['owned-recipe'],bundled_recipes_kept: [],owned: { schedules: 2,automations: 1,recipes_with_settings: 1 },runtime: { would_disable: ['surviving-recipe'],would_degrade: [] },
+  recipes: ['owned-recipe','shipped-recipe'],recipes_that_stay: [{ recipe_id: 'shared-recipe',name: 'Shared recipe',pack_slug: 'other-pack',pack_name: 'Other pack' }],bundled_recipes_kept: ['shipped-recipe'],bundled_recipes_on: [],owned: { schedules: 2,automations: 1,recipes_with_settings: 1 },runtime: { would_disable: ['surviving-recipe'],would_degrade: [] },
   protection: { roots: [slug],release_history: true },prior_attempt_unconfirmed: scenario === 'unconfirmed' });
 const caller: PackRemovalCaller = {
   async review(request) {

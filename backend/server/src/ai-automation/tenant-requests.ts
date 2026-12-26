@@ -15,14 +15,25 @@
  *  - **Rent** (its fourth part, ruling 34). Every live contract, with its tenant's email, for the rent cases the sweep
  *    opens (`live`); and a tenancy's tenant's email, which its reminders go to. ⛔ That email is the reminder's address
  *    alone: no turn is told it (`turnTenantOf` picks its fields), nor any notice.
+ *  - **Its currency** (2026-12-24). Rental Book keeps one for the whole pack, no record of its own but a shared one
+ *    (`RENTAL_BOOK_CURRENCY_KEY`), which its owner sets with its workflow "Set the currency". A tenancy says it, for an
+ *    automation whose setting names none.
  *
  *  Spec: D-410 §12 (slice 12e). */
-import { aiAutomationAddressOf, isTenantContractId, type RentalBookState } from '@recued/contracts';
+import {
+  aiAutomationAddressOf, isTenantContractId, isTenantRentCurrency, recipeBundleSharedKey, type RentalBookState,
+} from '@recued/contracts';
 
 import type { RecordsStore } from '../records/store.js';
 
 /** Rental Book's records, as the owner's own reads find them. */
 export const RENTAL_BOOK_OWNER = { publisher: 'recued-core', pack_slug: 'rental-book' } as const;
+
+/** The shared record Rental Book keeps its currency in, as its workflows write and read it, by the store's own key: without
+ *  the `data.shared.` a recipe writes before it. */
+export const RENTAL_BOOK_CURRENCY_KEY = recipeBundleSharedKey(
+  `${RENTAL_BOOK_OWNER.publisher}/${RENTAL_BOOK_OWNER.pack_slug}`, 'state', 'currency',
+)!.slice('data.shared.'.length);
 
 /** One of Rental Book's tenancies, as a tenant's request reads it. */
 export interface AiAutomationTenancy {
@@ -45,6 +56,8 @@ export interface AiAutomationTenancy {
   readonly balance?: string;
   /** D-410 slice 12e, its fourth part — its tenant's email, as Rental Book holds it: where its rent reminders go. */
   readonly tenant_email?: string;
+  /** The currency Rental Book keeps for the whole pack, by its code (`GBP`). Absent: the owner has not set one there. */
+  readonly currency?: string;
 }
 
 /** D-410 slice 12e, its fourth part — a live tenancy, as rent's sweep reads it: its contract, and its tenant's email. */
@@ -127,9 +140,11 @@ const decimalWords = (sum: { readonly units: bigint; readonly scale: number }): 
   return `${negative ? '-' : ''}${whole}${fraction === '' ? '' : `.${fraction}`}`;
 };
 
-/** Rental Book's tenants and tenancies, read from the owner's records. */
+/** Rental Book's tenants and tenancies, read from the owner's records. `currencyKept`: what its currency's shared record
+ *  holds now, read with each tenancy. */
 export const rentalBookTenancies = (
   records: Pick<RecordsStore, 'getNamespaceState' | 'ownerSearch' | 'ownerGet'>,
+  currencyKept?: () => Promise<unknown>,
 ): AiAutomationTenancies & AiAutomationRentBook => {
   /** Ready: read. Not installed, or uninstalled: none. Anything else throws. */
   const ready = (): boolean => {
@@ -206,6 +221,8 @@ export const rentalBookTenancies = (
       const name = textOf(tenant?.name);
       const address = textOf(building?.address);
       const email = textOf(tenant?.email);
+      // Last, once every row above was read in one go.
+      const currency = await currencyKept?.();
       return {
         contract_id, live: isLive(contract, today),
         ...(start !== undefined && DAY.test(start) ? { start_date: start } : {}),
@@ -216,6 +233,7 @@ export const rentalBookTenancies = (
         ...(address !== undefined ? { address } : {}),
         ...(balance !== undefined ? { balance } : {}),
         ...(email !== undefined ? { tenant_email: email } : {}),
+        ...(typeof currency === 'string' && isTenantRentCurrency(currency) ? { currency: currency.trim().toUpperCase() } : {}),
       };
     },
     live: async (today) => {

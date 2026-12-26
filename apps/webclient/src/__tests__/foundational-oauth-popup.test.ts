@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   OPENER_RELAY_MESSAGE_KIND,
   OAUTH_OPENER_RELAY_STATE_PREFIX,
+  readLoopbackOpenerFromState,
 } from '@recued/contracts';
 import {
   runOAuthPopup,
@@ -82,6 +83,14 @@ describe('runOAuthPopup', () => {
       state: STATE,
     });
     expect(popup.close).toHaveBeenCalled();
+  });
+
+  it('hands on the company that came with the code (QuickBooks)', async () => {
+    const { env, dispatch } = makeEnv();
+    const promise = runOAuthPopup(env, { popup: makePopup(), expectedSenderOrigin: ORIGIN, buildAuthorizeUrl: () => 'x' });
+    await tick();
+    dispatch(ORIGIN, { kind: OPENER_RELAY_MESSAGE_KIND, state: STATE, code: 'CODE-123', realm_id: '9341457273016687' });
+    await expect(promise).resolves.toEqual({ ok: true, code: 'CODE-123', state: STATE, realm_id: '9341457273016687' });
   });
 
   it('returns popup_blocked when the popup is null', async () => {
@@ -204,6 +213,22 @@ describe('runOAuthPopup', () => {
     await tick();
     dispatch(ORIGIN, { kind: OPENER_RELAY_MESSAGE_KIND, state: STATE, code: 'X-CODE' });
     await expect(promise).resolves.toEqual({ ok: true, code: 'X-CODE', state: STATE });
+  });
+
+  it('at localhost with app.recued.com taking the sign-in, the state names this page, and only the whole of it is accepted', async () => {
+    const { env, dispatch } = makeEnv('http://localhost:7717');
+    let minted = '';
+    const promise = runOAuthPopup(env, {
+      popup: makePopup(),
+      expectedSenderOrigin: ORIGIN,
+      buildAuthorizeUrl: (state) => { minted = state; return 'u'; },
+    });
+    await tick();
+    expect(minted.startsWith(`${STATE}.`)).toBe(true);
+    expect(readLoopbackOpenerFromState(minted)).toBe('http://localhost:7717');
+    dispatch(ORIGIN, { kind: OPENER_RELAY_MESSAGE_KIND, state: STATE, code: 'NOT-OURS' });
+    dispatch(ORIGIN, { kind: OPENER_RELAY_MESSAGE_KIND, state: minted, code: 'X-CODE', realm_id: '9341' });
+    await expect(promise).resolves.toEqual({ ok: true, code: 'X-CODE', state: minted, realm_id: '9341' });
   });
 
   it('REJECTS a message forged from the PWA’s own origin (only the callback is trusted)', async () => {

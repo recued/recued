@@ -62,6 +62,8 @@ const featureSearchedWithNone = (entry: SearchedToolResult, opts: SearchedFeatur
   if (entry.tool_name === 'calendar.search') {
     return collections !== null && collections.every((slug) => slug === DEFAULT_LOCAL_CALENDAR_SLUG) ? 'calendar' : null;
   }
+  // D-417 (F3) — one file looked up by its id is no search for files.
+  if (entry.tool_name === 'file.search' && isRecord(entry.args) && typeof entry.args.file_id === 'string') return null;
   if (entry.tool_name === 'file.search') return !isConversationFileSearch(entry) || opts.conversationHoldsFiles === false ? 'file' : null;
   return null;
 };

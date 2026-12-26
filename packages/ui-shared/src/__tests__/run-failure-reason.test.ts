@@ -19,13 +19,15 @@ describe('runFailureReason', () => {
     expect(runFailureReason([])).toBeNull();
   });
 
-  it('⛔ the first error\'s message and its step', () => {
-    expect(runFailureReason([error()])).toBe('notification-send: "slak" is not a channel (step send)');
+  it('⛔ the first error\'s message, and no step: its name means nothing to a person, and the Logs detail says it', () => {
+    expect(runFailureReason([error()])).toBe('notification-send: "slak" is not a channel');
+    expect(runFailureReason([error({ message: 'Project is empty. Choose the project to show.', source: { step_id: 'project_ref_required' } })]))
+      .toBe('Project is empty. Choose the project to show.');
   });
 
   it('says how many more there were', () => {
     expect(runFailureReason([error(), error({ message: 'second' })]))
-      .toBe('notification-send: "slak" is not a channel (step send) · 1 more');
+      .toBe('notification-send: "slak" is not a channel · 1 more');
   });
 
   it('an error with no message says what its code means', () => {

@@ -125,6 +125,8 @@ import {
   type AuthoringFormView,
 } from './authoring-render.js';
 import type { ReceptionPageShell } from './page-shell.js';
+import { createPageReview, type PageReviewSource } from './page-edit-review.js';
+import { createAuthoringWorkspace } from './authoring-workspace.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { buildViewAsVisitorModel, INTAKE_PREVIEW_REQUEST_TYPE_FIELD, type ViewAsVisitorModel } from './view-as-visitor.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
@@ -808,9 +810,11 @@ export const attachFieldDelegator = (
 // Field-edit value coercion
 // ════════════════════════════════════════════════════════════════
 
-/** Coerce a top-level scalar field's raw input by its `control`. */
+/** Coerce a top-level scalar field's raw input by its `control`. An empty
+ *  number box is no number (`NaN`), which the config's own check refuses with
+ *  what is allowed: as 0, it saved a booking page with no notice at all. */
 const coerceScalarValue = (event: FieldDelegateEvent): unknown => {
-  if (event.control === 'number') return Number(event.value);
+  if (event.control === 'number') return event.value === '' ? NaN : Number(event.value);
   if (event.control === 'toggle') return event.checked;
   return event.value;
 };
@@ -821,7 +825,15 @@ const coerceScalarValue = (event: FieldDelegateEvent): unknown => {
  *  field's choices cell is not coerced here: `setIntakeChoicesFromCell`
  *  writes two keys.) */
 const coerceCellValue = (event: FieldDelegateEvent, current: unknown): unknown => {
-  if (event.control === 'number') return Number(event.value);
+  if (event.control === 'number') {
+    if (!event.value) return NaN;
+    if (event.value.includes(':')) {
+      const [hour, minute] = event.value.split(':').map(Number);
+      const minutes = hour! * 60 + minute!;
+      return minutes === 0 && event.rowField === 'end_minute' ? 1440 : minutes;
+    }
+    return Number(event.value);
+  }
   if (event.control === 'toggle') return event.checked;
   if (event.control === 'select') {
     return typeof current === 'number' ? Number(event.value) : event.value;
@@ -986,6 +998,8 @@ export interface AuthoringFormMountOptions {
    *  create. Drives the "Set up" / "New" vs "Edit {singular}" heading.
    *  Accepts either a typed contract config or a plain working object. */
   initialConfig?: object | null;
+  workspace?: boolean;
+  page?: PageReviewSource;
   /** Packet declaration for the link-style kinds' `preview_draft` /
    *  `create` dispatch — the D-145 packet declaration is substrate
    *  separate from the config blob. `reception_page` ignores it (its
@@ -1096,12 +1110,15 @@ export const mountAuthoringForm = (
 ): AuthoringFormMount => {
   const { host, shell, kind } = opts;
   // Prefilled link editors still create a new endpoint. Only the page is updated in place.
-  const isNew = kind !== 'reception_page' || opts.initialConfig == null;
-  const workingConfig = seedWorkingConfig(kind, opts.initialConfig ?? null);
+  let isNew = kind !== 'reception_page' || opts.initialConfig == null;
+  let workingConfig = seedWorkingConfig(kind, opts.initialConfig ?? null);
+  const workspace = opts.workspace ? createAuthoringWorkspace(host) : undefined;
+  const review = opts.page && createPageReview(opts.page, value => seedWorkingConfig('reception_page', value));
   let validation: AuthoringValidationSummary<string> | null = null;
   let disposed = false;
   let lastHtml = '';
   let savedConfig = JSON.stringify(workingConfig);
+  const dirty = () => JSON.stringify(workingConfig) !== savedConfig;
   let busy: 'preview' | 'save' | null = null;
   let error: string | null = null;
   let preview: ViewAsVisitorModel | null = null;
@@ -1163,7 +1180,8 @@ export const mountAuthoringForm = (
     if (disposed) return;
     const html = renderAuthoringForm(
       buildAuthoringView(kind, workingConfig, validation, isNew, approvalTargets),
-      { busy, error, preview, targetsLoading, targetsError,
+      { busy, error, preview, targetsLoading, targetsError, workspace: opts.workspace,
+        pageReview: review?.html(workingConfig),
         localCalendarBookingSupported: shell.getState?.()?.local_calendar_booking_supported === true,
         oneBookingAtATimeSupported: shell.getState?.()?.one_booking_at_a_time_supported === true,
         outlookBookingCalendars: shell.getState?.()?.outlook_booking_calendars },
@@ -1177,12 +1195,13 @@ export const mountAuthoringForm = (
         ? { start: active.selectionStart, end: active.selectionEnd!, direction: active.selectionDirection ?? 'none' } : null;
       host.innerHTML = html;
       lastHtml = html;
+      workspace?.render(validation, dirty());
       if (busy) for (const control of host.querySelectorAll?.<HTMLInputElement | HTMLButtonElement>('input,select,textarea,button') ?? []) {
         if (control.dataset.action !== 'reception-form-cancel') control.disabled = true;
       }
       if (identity && !pendingFocus) {
-        const next = Array.from(host.querySelectorAll?.<HTMLInputElement>('[data-field-key],[data-row-field],[data-action]') ?? []).find(el =>
-          ['fieldKey', 'repeaterKey', 'rowIndex', 'rowField', 'action', 'optionValue'].every(key => el.dataset[key] === identity[key]) && !el.disabled);
+        const next = Array.from(host.querySelectorAll?.<HTMLInputElement>('[data-field-key],[data-row-field],[data-action],[data-edit-jump],[data-section-index]') ?? []).find(el =>
+          ['fieldKey', 'repeaterKey', 'rowIndex', 'rowField', 'action', 'optionValue', 'editJump', 'sectionIndex'].every(key => el.dataset[key] === identity[key]) && !el.disabled);
         if (next && choicesText !== undefined) next.value = choicesText;
         next?.focus({ preventScroll: true });
         if (next && selection && typeof next.selectionStart === 'number') next.setSelectionRange(selection.start, selection.end, selection.direction);
@@ -1210,22 +1229,45 @@ export const mountAuthoringForm = (
         // to the shared owner, which captures one-shot links without navigating.
         opts.onClose?.(result.created);
       } else if (result?.preview && current()) preview = result.preview;
-    }).catch(err => { if (current()) error = humanizeRpcError(err); }).finally(() => {
+    }).catch(async err => {
+      if (!current()) return;
+      if (review && err?.code === 'reception_page_changed') {
+        await review.check();
+        if (current() && review.revision !== undefined) error = 'The page changed. Review your draft before saving again.';
+      } else {
+        error = humanizeRpcError(err);
+        preview = null;
+        if (workspace && action === 'preview') {
+          validation = validateConfigForKind(kind, workingConfig);
+          if (!validation.valid) error = null;
+        }
+      }
+    }).finally(() => {
       if (!current()) return;
       busy = null; render();
       if (!currentFocus?.()) return;
-      const target = error ? host.querySelector?.<HTMLElement>('[role="alert"]')
+      const target = error || (validation && !validation.valid && !preview) || (review && !review.revision) ? host.querySelector?.<HTMLElement>('[role="alert"]')
         : action === 'preview' && preview ? host.querySelector?.<HTMLElement>('.reception-form-preview-region')
           : host.querySelector?.<HTMLElement>(`[data-action="reception-form-${action === 'save' ? 'submit' : 'preview'}"]`);
-      if (target) { if (!target.matches('button')) target.tabIndex = -1; target.focus({ preventScroll: true }); target.scrollIntoView?.({ block: 'nearest' }); }
+      if (target) {
+        if (!target.matches('button')) target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        const narrowReview = workspace && preview && host.ownerDocument.defaultView?.matchMedia?.('(max-width: 999px)').matches;
+        target.scrollIntoView?.({ block: narrowReview ? 'start' : 'nearest' });
+      }
     });
   };
 
-  // Field edits mutate silently — the DOM input already shows the typed
-  // value. Two edits must re-render: the first edit after a failed submit
-  // clears the stale validation summary, and intake target-kind changes
-  // alter which processing controls exist. Every webclient re-render rebuilds
-  // `innerHTML` + loses focus, so keep the exception list explicit.
+  // Every edit invalidates the visitor preview. After a failed submit, keep
+  // remaining errors current even when a row is added or removed.
+  const clearFeedback = () => {
+    error = null;
+    preview = null;
+    if (validation !== null) {
+      const remaining = workspace && validateConfigForKind(kind, workingConfig);
+      validation = remaining && !remaining.valid ? remaining : null;
+    }
+  };
   const onFieldEdit = (event: FieldDelegateEvent): void => {
     if (busy || disposed) return;
     if (event.fieldKey === INTAKE_PREVIEW_REQUEST_TYPE_FIELD) {
@@ -1233,8 +1275,8 @@ export const mountAuthoringForm = (
       return;
     }
     applyFieldDelegateEvent(kind, workingConfig, event);
-    const clearsFeedback = error !== null || preview !== null;
-    error = null; preview = null;
+    const clearsFeedback = error !== null || preview !== null || validation !== null || (review && !review.revision);
+    clearFeedback();
     const approvalChoice = kind === 'approval_link'
       && (event.fieldKey === 'on_action.on_approve_action' || event.fieldKey === 'on_action.target_kind' || event.fieldKey === 'action_kind');
     if (approvalChoice) {
@@ -1242,10 +1284,8 @@ export const mountAuthoringForm = (
       else { targetsRevision++; targetsRequested = false; targetsLoading = false; targetsError = null; }
     }
     const changesVisibleControls = kind === 'intake_form' && intakeFormEditChangesControls(event);
-    if (validation !== null || changesVisibleControls || approvalChoice || clearsFeedback) {
-      validation = null;
-      render();
-    }
+    if (changesVisibleControls || approvalChoice || clearsFeedback) render();
+    else if (workspace) workspace.status(dirty());
   };
 
   /** Resolve the effective packet declaration. The lazy
@@ -1311,7 +1351,17 @@ export const mountAuthoringForm = (
   const openPreview = (requestType?: string): void => {
     if (busy || kind === 'reception_page') return;
     const packet = resolvePacketDeclaration();
-    if (packet === null) return;
+    if (packet === null) {
+      if (workspace) {
+        validation = validateConfigForKind(kind, workingConfig);
+        if (validation.valid) error = 'Check the link settings before previewing.';
+        render();
+        const alert = host.querySelector<HTMLElement>('[role="alert"]');
+        if (alert) { alert.tabIndex = -1; alert.focus(); }
+      }
+      return;
+    }
+    if (!preview) workspace?.rememberPosition();
     const expiresAt = resolveExpiresAt();
     runAction('preview', async () => {
       const result = await shell.runPreview(buildEndpointPreviewDispatch({
@@ -1325,12 +1375,35 @@ export const mountAuthoringForm = (
     });
   };
 
+  const checkPage = () => {
+    if (!review || busy || disposed) return;
+    const check = review.check();
+    render();
+    void check.then(() => { if (!disposed) render(); });
+  };
+  const applyReview = (keepMine: boolean) => {
+    if (!review || busy || disposed) return;
+    const applied = review.apply(workingConfig, keepMine);
+    if (!applied) return;
+    workingConfig = applied.draft;
+    savedConfig = JSON.stringify(applied.saved);
+    isNew = !review.exists;
+    clearFeedback();
+    render();
+    const heading = host.querySelector<HTMLElement>('.reception-form-title');
+    heading?.focus();
+  };
+
   const handlers = {
+    'reception-form-check-page': checkPage,
+    'reception-form-use-saved': () => applyReview(false),
+    'reception-form-keep-mine': () => applyReview(true),
     'reception-form-add-row': (dataset: DOMStringMap) => {
       if (busy) return;
       if (dataset.repeaterKey === undefined) return;
       const key = dataset.repeaterKey;
       addRepeaterRow(workingConfig, key);
+      clearFeedback();
       const rows = getPath(workingConfig, key);
       const newIndex = Array.isArray(rows) ? rows.length - 1 : 0;
       pendingFocus = () => focusRepeaterRow(key, newIndex);
@@ -1341,6 +1414,7 @@ export const mountAuthoringForm = (
       if (dataset.repeaterKey === undefined || dataset.rowIndex === undefined) return;
       const key = dataset.repeaterKey;
       removeRepeaterRow(workingConfig, key, Number(dataset.rowIndex));
+      clearFeedback();
       // The removed row's controls are gone — land focus on the repeater's
       // Add button so keyboard users keep a stable position.
       pendingFocus = () => focusRepeaterAddButton(key);
@@ -1355,17 +1429,22 @@ export const mountAuthoringForm = (
       if (busy) return;
       validation = validateConfigForKind(kind, workingConfig);
       if (!validation.valid) {
+        preview = null;
+        error = null;
         render();
         const alert = host.querySelector?.<HTMLElement>('[role="alert"]');
         if (alert) { alert.tabIndex = -1; alert.focus(); alert.scrollIntoView?.({ block: 'nearest' }); }
         return;
       }
       if (kind === 'reception_page') {
+        const expected = review?.revision;
+        if (review && expected === undefined) return;
         runAction('save', async () => {
           await shell.upsertReceptionPage(
-              buildReceptionPageUpsertDispatch(
-                structuredClone(workingConfig) as unknown as ReceptionPageConfig,
-              ),
+            buildReceptionPageUpsertDispatch(
+              structuredClone(workingConfig) as unknown as ReceptionPageConfig,
+              expected,
+            ),
           );
           return { saved: true };
         });
@@ -1376,7 +1455,12 @@ export const mountAuthoringForm = (
     'reception-form-cancel': () => {
       opts.onClose?.();
     },
-    'reception-form-close-preview': () => { preview = null; render(); host.querySelector?.<HTMLElement>('[data-action="reception-form-preview"]')?.focus({ preventScroll: true }); },
+    'reception-form-close-preview': () => {
+      preview = null;
+      render();
+      workspace?.returnToEditor();
+      host.querySelector?.<HTMLElement>('[data-action="reception-form-preview"]')?.focus({ preventScroll: true });
+    },
     'reception-form-retry-targets': loadApprovalTargets,
   } satisfies Record<AuthoringFormAction, (dataset: DOMStringMap) => void>;
 
@@ -1386,7 +1470,13 @@ export const mountAuthoringForm = (
   });
   const detachFields = attachFieldDelegator(host, onFieldEdit);
   render();
-  const unsubscribe = kind === 'scheduling_link' ? shell.subscribe?.(render) : undefined;
+  let pageChange = shell.getState?.()?.pageChange;
+  const unsubscribe = kind === 'scheduling_link' ? shell.subscribe?.(render)
+    : review ? shell.subscribe?.(state => {
+      if (state.pageChange === pageChange) return;
+      pageChange = state.pageChange;
+      checkPage();
+    }) : undefined;
   if (kind === 'scheduling_link' && shell.getState?.()?.local_calendar_booking_supported === undefined) {
     void shell.loadPage?.().catch(() => {});
   }
@@ -1395,11 +1485,12 @@ export const mountAuthoringForm = (
   return {
     update: render,
     hasInFlightWork: () => busy !== null,
-    hasUnsavedChanges: () => JSON.stringify(workingConfig) !== savedConfig,
+    hasUnsavedChanges: dirty,
     dispose: () => {
       if (disposed) return;
       disposed = true;
       actionRevision++;
+      workspace?.dispose();
       focusOwner?.dispose();
       detachActions();
       detachFields();

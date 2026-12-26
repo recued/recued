@@ -125,6 +125,10 @@ describe('D-137 P1 — TIER1_TOOL_NAMES closed list (§ A.1.1)', () => {
     'work.update',
     // D-343 slice 2 — +1: `episode.record`, the owner's record of a day, one call for the day.
     'episode.record',
+    // D-419 slice 2 — +2: the owner's goals, what there is to read of them and one the AI drafts and their yes starts.
+    'goal.read',
+    'goal.start',
+    'goal.tell',
     // D-172 P2 — +1: `file.search`. Identity-only read over the owner's files,
     // SESSION-SCOPED BY DEFAULT so the model can resolve "that PDF" without
     // being able to reach the whole file store by saying nothing.
@@ -205,6 +209,9 @@ describe('D-137 P1 — TIER1_TOOL_NAMES closed list (§ A.1.1)', () => {
       expect(TIER1_CLASSIFICATIONS[name]).toBe('write');
     }
     expect(TIER1_CLASSIFICATIONS['work.create']).toBe('write');
+    expect(TIER1_CLASSIFICATIONS['goal.read']).toBe('read');
+    expect(TIER1_CLASSIFICATIONS['goal.start']).toBe('write');
+    expect(TIER1_CLASSIFICATIONS['goal.tell']).toBe('write');
   });
 
   it('batch-safe unless two calls in one turn could hit the SAME row (D-164 § 6)', () => {
@@ -232,8 +239,10 @@ describe('D-137 P1 — TIER1_TOOL_NAMES closed list (§ A.1.1)', () => {
     // two contacts: shared identity again (D-336 slice F).
     // A day's records twice in one turn: the same records (D-343 slice 2).
     // Taking an "Always" back twice in one turn ends the same rows (D-402 slice F4).
+    // `goal.start` reads the goal's number before it asks: two in one turn are one question after the other (D-419).
+    // `goal.tell` keeps what is told in that goal's one record: shared identity again.
     const sequential = new Set(['recipe.run', 'recipe.stop', 'recipe.stop_allowing', 'recipe.schedule', 'calendar.update', 'work.update', 'document.read', 'document.search', 'memory.forget', 'contact.write',
-      'episode.record', 'schedule.run_prompt', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.remove']);
+      'episode.record', 'goal.start', 'goal.tell', 'schedule.run_prompt', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.remove']);
     for (const name of TIER1_TOOL_NAMES) {
       expect(TIER1_CONCURRENCY_SAFE[name]).toBe(!sequential.has(name));
     }

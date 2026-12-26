@@ -8,7 +8,7 @@ import {
   supportCaseNextTimerAt, switchAiAutomationCasePlaybook,
   type AiAutomationCaseAction, type AiAutomationCaseEvent, type AiAutomationCaseLife, type SupportCaseLife,
 } from '../ai-automation-playbook.js';
-import { AI_AUTOMATION_REPLY_TOOL } from '../ai-automation.js';
+import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL } from '../ai-automation.js';
 import type { GridDecision } from '../ai-automation-grid.js';
 
 const DAY = 24 * 60 * 60_000;
@@ -312,7 +312,15 @@ describe('D-410 slice 4b — a case\'s header and its items, in the owner\'s wor
   it('a call it made on its own, and one refused: why it was not done, a pause and the owner\'s hold told apart', () => {
     expect(aiAutomationActionWords(action({ tool_name: 'work.create', decision: 'run', outcome: 'auto' })))
       .toEqual({ what: 'A task for you', became: 'Done on its own' });
-    expect(aiAutomationActionWords(action({ decision: 'run', outcome: 'failed' })).became).toBe('Done on its own, and it failed');
+    expect(aiAutomationActionWords(action({ decision: 'run', outcome: 'failed' })).became).toBe('Tried on its own, and it failed');
+    // 2026-12-25 — one that may have reached the customer is never said to have failed, whoever let it go.
+    expect(aiAutomationActionWords(action({ decision: 'run', outcome: 'failed', unconfirmed: true })).became)
+      .toBe('Tried on its own, and Recued could not tell whether it went');
+    expect(aiAutomationActionWords(action({ outcome: 'failed', unconfirmed: true })).became)
+      .toBe('You approved it, and Recued could not tell whether it went');
+    // A send that became a draft, the case being the owner's by then.
+    expect(aiAutomationActionWords(action({ decision: 'run', outcome: 'withdrawn' })).became)
+      .toBe('Withdrawn: you answered in the thread or took the case over');
     expect(aiAutomationActionWords(action({ decision: 'refuse', outcome: 'refused', grid: grid({ paused: true }) })).became)
       .toBe('Not done: the automation was paused');
     expect(aiAutomationActionWords(action({ decision: 'refuse', grid: grid({ held: true }) })).became)
@@ -321,5 +329,19 @@ describe('D-410 slice 4b — a case\'s header and its items, in the owner\'s wor
       .toBe('Not done: its grid does not allow it');
     // A tool this app has no words for is named, never shown blank.
     expect(aiAutomationActionWords(action({ tool_name: 'case.unknown' })).what).toBe('A call of case.unknown');
+  });
+
+  it('a reply it only drafted says so, and that nothing went: it never reads as one the customer received', () => {
+    const words = (tool_name: string, action_rank: number, over: Partial<AiAutomationCaseAction> = {}) =>
+      aiAutomationActionWords(action({
+        tool_name, decision: 'run', outcome: 'auto', grid: { action_rank } as unknown as GridDecision, ...over,
+      }));
+    expect(words(AI_AUTOMATION_REPLY_TOOL, 1)).toEqual({ what: 'A draft reply for you', became: 'Nothing was sent' });
+    expect(words(AI_AUTOMATION_COMMENT_REPLY_TOOL, 1)).toEqual({ what: 'A draft reply for you', became: 'Nothing was posted' });
+    expect(words(AI_AUTOMATION_REPLY_TOOL, 4)).toEqual({ what: 'A reply to the customer', became: 'Done on its own' });
+    expect(words(AI_AUTOMATION_COMMENT_REPLY_TOOL, 4)).toEqual({ what: 'A public reply', became: 'Done on its own' });
+    // A grid of the owner's own can ask before a draft too: what they approved was a draft.
+    expect(words(AI_AUTOMATION_REPLY_TOOL, 1, { decision: 'ask', outcome: 'approved' }))
+      .toEqual({ what: 'A draft reply for you', became: 'You approved it' });
   });
 });

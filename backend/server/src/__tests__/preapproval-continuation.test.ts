@@ -197,7 +197,7 @@ describe('new owner review for unfinished resource changes', () => {
     await f.storage.repository.decide(await f.decision(original.proposal_id), f.responder);
     expect((await f.run(original.future_execution_ref)).success).toBe(false);
     expect(await f.storage.repository.inspect(original.proposal_id)).toMatchObject({
-      execution_status: 'in_doubt', recovery: { eligible: false, reason: expect.stringMatching(/reconciliation/) },
+      execution_status: 'in_doubt', recovery: { eligible: false, reason: expect.stringMatching(/has to be checked before the rest can go on/) },
     });
     await expect(f.service.continuePlan(request(f, original.proposal_id), f.responder)).rejects.toMatchObject({ code: 'preapproval_in_doubt' });
     expect(f.calendarUpdates).toHaveBeenCalledTimes(1);
@@ -593,7 +593,7 @@ describe('new owner review for unfinished resource changes', () => {
     f.calendar.table.upsert({ event: { ...f.calendar.table.get('meeting')!.event, summary: 'Concurrent meeting' }, size_bytes: 0 });
     await f.run(original.future_execution_ref);
     expect(await f.storage.repository.inspect(original.proposal_id)).toMatchObject({
-      execution_status: 'partial', recovery: { eligible: false, reason: expect.stringMatching(/Uncovered or unselected/) },
+      execution_status: 'partial', recovery: { eligible: false, reason: expect.stringMatching(/only when the yes covered everything in it/) },
     });
     await expect(f.service.continuePlan(request(f, original.proposal_id), f.responder)).rejects.toMatchObject({ code: 'preapproval_unsupported' });
   });
@@ -607,7 +607,7 @@ describe('new owner review for unfinished resource changes', () => {
       args: { id: 'b', expected_version: 1, expected_revision: 0, set: { title: 'Concurrent b' } } });
     await f.run(original.future_execution_ref);
     await expect(f.service.continuePlan(request(f, original.proposal_id), f.responder)).rejects.toMatchObject({
-      code: 'preapproval_unsupported', message: expect.stringMatching(/sequential Calendar, Records and plain mail/),
+      code: 'preapproval_unsupported', message: expect.stringMatching(/only with runs that change the calendar or records, or send plain emails/),
     });
   });
 
@@ -623,7 +623,7 @@ describe('new owner review for unfinished resource changes', () => {
       args: { id: 'b', expected_version: 1, expected_revision: 0, set: { title: 'Concurrent b' } } });
     await f.run(original.future_execution_ref);
     expect((await f.storage.repository.inspect(original.proposal_id)).recovery).toMatchObject({
-      eligible: false, reason: expect.stringMatching(/sequential Calendar, Records and plain mail/),
+      eligible: false, reason: expect.stringMatching(/only with runs that change the calendar or records, or send plain emails/),
     });
     await expect(f.service.continuePlan(request(f, original.proposal_id), f.responder))
       .rejects.toMatchObject({ code: 'preapproval_unsupported' });

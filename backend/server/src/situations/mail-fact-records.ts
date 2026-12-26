@@ -30,9 +30,12 @@ export interface MailFactView {
   readonly closed: boolean;
   readonly record: MailFactRecord | null;
   readonly closes: readonly MailFactCloseTo[];
+  /** 2026-12-24 (D-343 §10.61) — when a reservation starts: one still to come has not taken place. */
+  readonly starts_at?: number;
 }
 export interface MailFactClose {
-  read(thing_id: string): MailFactView | null;
+  /** A reservation's start without a zone is on `time_zone`'s clock, as `close` reads it. */
+  read(thing_id: string, time_zone?: string): MailFactView | null;
   /** `at` is when a bill was paid or cancelled, or a task done; a reservation's times without a
    *  zone are on `time_zone`'s clock. */
   close(input: { thing_id: string; to: MailFactCloseTo; at: number; time_zone?: string }): Promise<MailFactRecord>;
@@ -91,12 +94,13 @@ export const createMailFactClose = (deps: { db: Database.Database; mailFacts: Ma
   const closesOf = (type: string): readonly MailFactCloseTo[] =>
     type === 'bill' ? ['done', 'cancelled'] : type === 'reservation' ? ['done', 'cancelled', 'no_show'] : type === 'owner_request' ? [] : ['done'];
   return {
-    read(thing_id) {
+    read(thing_id, time_zone) {
       const thing = deps.mailFacts.getThing(thing_id);
       if (!thing) return null;
       const state = thing.variables.state;
+      const start = thing.type === 'reservation' ? momentOf(thing.variables.starts_at, time_zone ?? 'UTC') : undefined;
       return { type: thing.type, title: titleOf(thing), closed: typeof state === 'string' && CLOSED_STATES.has(state),
-        record: recordOf(thing_id), closes: closesOf(thing.type) };
+        record: recordOf(thing_id), closes: closesOf(thing.type), ...(start !== undefined ? { starts_at: start.at } : {}) };
     },
     async close({ thing_id, to, at, time_zone }) {
       const thing = deps.mailFacts.getThing(thing_id);

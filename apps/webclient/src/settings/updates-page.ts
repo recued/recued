@@ -11,7 +11,8 @@
  *      major bump (the server returns `major-blocked` until `force`);
  *    - exposes the auto/notify/off apply-mode toggle (`update.mode` /
  *      `update.set_mode`), locked when the server pins it via env;
- *    - offers an in-place rollback (`update.rollback`).
+ *    - reviews rollback against the previous installation named by the server
+ *      and directs snapshot restores to the stopped-server path.
  *
  *  DOM-only (vanilla), driven by injected rpc callers so it unit-tests against
  *  the webclient's fake `Document`. Every control is gated: an absent caller
@@ -80,6 +81,9 @@ export const UPDATES_APPLY_WARNING_ATTR = 'data-recued-updates-apply-warning';
 export const UPDATES_MODE_SELECT_ATTR = 'data-recued-updates-mode';
 export const UPDATES_MODE_NOTE_ATTR = 'data-recued-updates-mode-note';
 export const UPDATES_ROLLBACK_BTN_ATTR = 'data-recued-updates-rollback';
+export const UPDATES_ROLLBACK_CONFIRM_ATTR = 'data-recued-updates-rollback-confirm';
+export const UPDATES_ROLLBACK_CANCEL_ATTR = 'data-recued-updates-rollback-cancel';
+export const UPDATES_ROLLBACK_WARNING_ATTR = 'data-recued-updates-rollback-warning';
 export const UPDATES_ROLLBACK_RESULT_ATTR = 'data-recued-updates-rollback-result';
 /** The terminal steps shown instead of the update / rollback button when nothing
  *  restarts the server. */
@@ -403,10 +407,8 @@ export interface UpdatesPageState {
   check: ReleaseCheckResponse | null;
   checkError: string | null;
   applying: boolean;
-  /** The owner pressed "Update to <version>" and the button now asks "Confirm
-   *  update". Consumed by the apply it confirms, and reset by a check that finds
-   *  a different release, so consent never carries over to another version. */
-  confirmArmed: boolean;
+  /** Only the ordinary confirmation. A major release has its own decision. */
+  readonly confirmArmed: boolean;
   applyResult: UpdateApplyResponse | null;
   /** How the last update from this page ended, once a check after it could
    *  say ("Updated to 26.9.28."). Replaces the in-flight apply message. */
@@ -432,6 +434,8 @@ export interface UpdatesPageMount {
   /** Run a check now (mount + Check button + poll all route through this). */
   refresh: () => Promise<void>;
   getState: () => UpdatesPageState;
+  /** The Settings shell retains mounted sections when the owner leaves. */
+  dismissReview: () => void;
   /** User-started writes whose authoritative outcome is not known yet.
    * Availability and mode reads are deliberately excluded. */
   hasInFlightWork: () => boolean;
@@ -563,15 +567,14 @@ const revertReasonCopy = (reason: string, current: string, target: string): stri
     : null;
 
 const APPLY_STATUS_COPY: Readonly<Record<UpdateApplyResponse['status'], string>> = {
-  applying: 'Downloading and verifying the update. This takes a few minutes, longer on a slow connection. '
-    + 'You can leave this page.',
+  applying: 'Downloading and verifying the update. This can take a few minutes on a slow connection.',
   restarting: 'Updating now. The server will restart and be away for a moment.',
   // ⚠ Not "busy": the server defers for several reasons (no supervisor to bring it
   // back, a mismatched installed executable, waiting for idle), and names the one
   // that applied in the `detail` shown after this.
   deferred: 'The update did not start, and the server stays on its current version.',
   busy: 'Another update is already in progress.',
-  'major-blocked': 'This is a major update — review the notes, then confirm below to proceed.',
+  'major-blocked': 'Check for updates again before reviewing this major version.',
   'insufficient-storage': 'Not enough free disk space on the server to apply this update.',
   'download-failed': 'Downloading the update failed.',
   'verify-failed': 'Recued could not check who signed the update it downloaded.',
@@ -579,11 +582,14 @@ const APPLY_STATUS_COPY: Readonly<Record<UpdateApplyResponse['status'], string>>
   'not-applicable': 'This install updates via its image or package, not in place.',
   // ⛔ NOT AN ERROR — the offer changed under the card. The server refused rather
   // than spending a confirmation the owner gave for a different version.
-  'review-stale': 'A newer release was published while you were reading. Reviewing it now — '
-    + 'confirm again to install it.',
+  'review-stale': 'The release changed before installation. Review the current offer before trying again.',
   'not-available': 'No installable update is available right now.',
   'not-configured': 'This server is not set up to update itself yet.',
 };
+
+const NO_OFFER = new Set<UpdateApplyResponse['status']>([
+  'not-available', 'not-applicable', 'not-configured',
+]);
 
 const ROLLBACK_STATUS_COPY: Readonly<Record<UpdateRollbackResponse['status'], string>> = {
   'rolled-back': 'Rolled back to the previous version — the server is restarting.',
@@ -593,10 +599,10 @@ const ROLLBACK_STATUS_COPY: Readonly<Record<UpdateRollbackResponse['status'], st
   'not-applicable': 'This install updates via its image or package, not in place.',
 };
 
-const MODE_OPTION_LABEL: Readonly<Record<UpdateMode, string>> = {
-  auto: 'Automatic — install eligible updates when the server is idle',
-  notify: 'Notify only — tell me, but I apply manually',
-  off: "Off — don't check or apply",
+const MODE_HELP: Readonly<Record<UpdateMode, string>> = {
+  auto: 'Recued can install eligible updates when the server is idle.',
+  notify: 'Recued tells you when an update is available. You choose when to install it.',
+  off: 'Recued skips scheduled checks and automatic installs.',
 };
 
 const MODE_SHORT: Readonly<Record<UpdateMode, string>> = {
@@ -620,12 +626,27 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
   if (doc === undefined) throw new Error('mountUpdatesPage: no document available');
   const { host } = opts;
 
+  type InstallReview = {
+    readonly kind: 'update' | 'major';
+    readonly offer: Readonly<NonNullable<ReleaseCheckResponse['available']>>;
+  };
+  type RollbackReview = {
+    readonly kind: 'rollback';
+    readonly target: Extract<ReleaseCheckResponse['rollback'], { status: 'recorded' }> | null;
+  };
+  type Review = InstallReview | RollbackReview;
+  let review: Review | null = null;
+  let claiming: Review | null = null;
+  // A delayed major-blocked reply must not open a second decision after
+  // navigation, even if the owner returns to the same offer.
+  let reviewEpoch = 0;
+
   const state: UpdatesPageState = {
     phase: 'idle',
     check: null,
     checkError: null,
     applying: false,
-    confirmArmed: false,
+    get confirmArmed() { return review?.kind === 'update'; },
     applyResult: null,
     updateOutcome: null,
     applyPhase: null,
@@ -682,6 +703,11 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     } catch {
       // Focus is a usability handoff; constrained DOM hosts may omit it.
     }
+  };
+
+  const revealReview = (heading: HTMLElement, panel: HTMLElement): void => {
+    focusElement(heading);
+    panel.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
   // ── skeleton (built once; render() updates it from state) ────────────
@@ -971,8 +997,10 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
   setHidden(receiptDiagnosticEl, true);
   setHidden(receiptRecoveryEl, true);
   const currentBlock = make('section', { className: 'updates-version-card' });
-  currentBlock.appendChild(make('h3', { text: 'Current versions' }));
-  const versionEl = make('p', {
+  const installed = make('div', { className: 'updates-installed' });
+  const versions = make('div', { className: 'updates-versions' });
+  const lastCheck = make('p', { className: 'updates-last-check' });
+  const versionEl = make('h3', {
     attrs: { [UPDATES_VERSION_ATTR]: '', tabindex: '-1' },
   });
   // ⛔ THE PAGE SAID WHICH SERVER, NEVER WHICH APP. Checking whether a browser had
@@ -990,15 +1018,15 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     attrs: { type: 'button', [UPDATES_CHECK_BTN_ATTR]: '' },
   });
   checkBtn.addEventListener('click', () => void doCheck());
-  const statusEl = make('p', { attrs: { [UPDATES_STATUS_ATTR]: '' } });
-  const errorEl = make('p', { attrs: { [UPDATES_ERROR_ATTR]: '' } });
+  const statusEl = make('p', { attrs: { [UPDATES_STATUS_ATTR]: '', role: 'status' } });
+  const errorEl = make('p', { attrs: { [UPDATES_ERROR_ATTR]: '', role: 'alert' } });
   setHidden(errorEl, true);
-  const availableEl = make('div', { attrs: { [UPDATES_AVAILABLE_ATTR]: '' } });
+  const availableEl = make('section', { attrs: { [UPDATES_AVAILABLE_ATTR]: '' } });
   setHidden(availableEl, true);
-  const applyResultEl = make('p', { attrs: { [UPDATES_APPLY_RESULT_ATTR]: '' } });
+  const applyResultEl = make('p', { attrs: { [UPDATES_APPLY_RESULT_ATTR]: '', role: 'status' } });
   setHidden(applyResultEl, true);
 
-  const modeBlock = make('div', { className: 'updates-policy-card' });
+  const modeBlock = make('section', { className: 'updates-policy-card' });
   setHidden(modeBlock, true);
   modeBlock.appendChild(make('h3', { text: 'Update policy' }));
   const modeLabel = make('label', { text: 'When updates are available' });
@@ -1018,7 +1046,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
   for (const m of ['auto', 'notify', 'off'] as const) {
     const opt = doc.createElement('option') as HTMLOptionElement;
     opt.value = m;
-    opt.textContent = MODE_OPTION_LABEL[m];
+    opt.textContent = MODE_SHORT[m];
     modeOptions.set(m, opt);
   }
   let shownModes = '';
@@ -1047,52 +1075,77 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
   modeLabel.appendChild(modeSelect);
   modeBlock.appendChild(modeLabel);
   const modeNoteEl = make('p', { attrs: { [UPDATES_MODE_NOTE_ATTR]: '' } });
+  const modeHelp = make('p', { className: 'updates-policy-help' });
+  modeBlock.appendChild(modeHelp);
+  modeNoteEl.setAttribute('role', 'status');
   modeBlock.appendChild(modeNoteEl);
 
-  const rollbackBlock = make('div', { className: 'updates-recovery-card' });
-  rollbackBlock.appendChild(make('h3', { text: 'Recovery' }));
-  rollbackBlock.appendChild(
-    make('p', {
-      // ⛔ CONDITIONAL, NOT A PROMISE. This said the snapshot "is restored" flatly,
-      // regardless of whether the applied release migrated anything or whether a
-      // snapshot exists at all — and a snapshot-restoring rollback is REFUSED
-      // from here anyway (it cannot replace the database file under a live
-      // server; that one is a stopped-server CLI operation). Promising it on the
-      // surface that cannot do it is the worst of both.
-      text: 'If a recent update caused problems, you can return to the previous version. '
-        + 'If that update migrated the database, restoring its pre-update snapshot has to be '
-        + 'done with the server stopped: recued update rollback.',
-    }),
-  );
+  const rollbackBlock = make('section', { className: 'updates-recovery-card' });
+  const recoveryTitle = make('h3', { text: 'Recovery', attrs: { tabindex: '-1' } });
+  rollbackBlock.appendChild(recoveryTitle);
+  const rollbackHelp = make('p');
+  rollbackBlock.appendChild(rollbackHelp);
+  const rollbackWarning = make('p', {
+    className: 'updates-warning',
+    attrs: { [UPDATES_ROLLBACK_WARNING_ATTR]: '', id: 'updates-rollback-impact' },
+  });
+  rollbackBlock.appendChild(rollbackWarning);
+  const rollbackActions = make('div', { className: 'updates-actions' });
   const rollbackBtn = make('button', {
     text: 'Roll back to previous version',
     icon: 'undo',
     className: 'rx-btn rx-btn-danger',
     attrs: { type: 'button', [UPDATES_ROLLBACK_BTN_ATTR]: '' },
   });
-  rollbackBtn.addEventListener('click', () => void doRollback());
-  rollbackBlock.appendChild(rollbackBtn);
+  const cancelRollback = make('button', {
+    text: 'Cancel', icon: 'close', className: 'rx-btn rx-btn-secondary',
+    attrs: { type: 'button', [UPDATES_ROLLBACK_CANCEL_ATTR]: '' },
+  });
+  rollbackBtn.addEventListener('click', () => {
+    if (!canReview() || !canRollback() || opts.runRollback === undefined) return;
+    if (review?.kind === 'rollback') {
+      void confirmReview(review);
+      return;
+    }
+    discardReview();
+    const record = state.check?.rollback;
+    review = { kind: 'rollback', target: record?.status === 'recorded' ? { ...record } : null };
+    render();
+    revealReview(recoveryTitle, rollbackBlock);
+  });
+  cancelRollback.addEventListener('click', () => {
+    if (review?.kind !== 'rollback') return;
+    discardReview();
+    render();
+    focusElement(rollbackBtn);
+  });
+  rollbackActions.appendChild(rollbackBtn);
+  rollbackActions.appendChild(cancelRollback);
+  rollbackBlock.appendChild(rollbackActions);
   const rollbackTerminalNoteEl = make('p', {
     text: TERMINAL_ROLLBACK_COPY,
     attrs: { [UPDATES_ROLLBACK_TERMINAL_NOTE_ATTR]: '' },
   });
   setHidden(rollbackTerminalNoteEl, true);
   rollbackBlock.appendChild(rollbackTerminalNoteEl);
-  const rollbackResultEl = make('p', { attrs: { [UPDATES_ROLLBACK_RESULT_ATTR]: '' } });
+  const rollbackResultEl = make('p', { attrs: { [UPDATES_ROLLBACK_RESULT_ATTR]: '', role: 'status' } });
   setHidden(rollbackResultEl, true);
   rollbackBlock.appendChild(rollbackResultEl);
 
   root.appendChild(credentialRetryEl);
   root.appendChild(tabProgressEl);
   root.appendChild(receiptRecoveryEl);
-  currentBlock.appendChild(versionEl);
-  currentBlock.appendChild(webAppVersionEl);
-  currentBlock.appendChild(checkBtn);
+  versions.appendChild(versionEl);
+  versions.appendChild(webAppVersionEl);
+  versions.appendChild(lastCheck);
+  installed.appendChild(versions);
+  installed.appendChild(checkBtn);
+  currentBlock.appendChild(installed);
   currentBlock.appendChild(statusEl);
   currentBlock.appendChild(errorEl);
+  currentBlock.appendChild(availableEl);
+  currentBlock.appendChild(applyResultEl);
   root.appendChild(currentBlock);
-  root.appendChild(availableEl);
-  root.appendChild(applyResultEl);
   root.appendChild(modeBlock);
   root.appendChild(rollbackBlock);
   host.appendChild(root);
@@ -1329,186 +1382,172 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     return progress;
   };
 
+  const discardReview = (): void => {
+    reviewEpoch++;
+    review = null;
+    claiming = null;
+    if (state.applyResult?.status === 'major-blocked') state.applyResult = null;
+  };
+  const canReview = (): boolean =>
+    !disposed && state.phase !== 'checking' && !state.applying && !state.rollbackBusy
+    && restartsItself() && state.check?.docker?.artifact !== 'docker-baked'
+    && readServerUpdateProgress() === null;
+
+  const canRollback = (): boolean => {
+    const record = state.check?.rollback;
+    // Only legacy servers lack a preview. A modern server reporting that
+    // its record is unavailable must not silently fall back to an unbound call.
+    if (state.phase === 'error' || (state.check === null && opts.runCheck !== undefined)) return false;
+    return record === undefined || (record.status === 'recorded' && !record.requires_snapshot);
+  };
+
+  // Keep each handler tied to the control that is actually on screen. A
+  // detached Confirm must never turn into an initial click on another offer.
+  let currentAction: HTMLElement | null = null;
+  let releaseHeading: HTMLElement | null = null;
+  let notesLink: HTMLElement | null = null;
+
   const renderAvailable = (): void => {
-    const active = (doc as Document & { activeElement?: Element | null })
-      .activeElement;
-    const restoreApplyFocus =
-      active?.hasAttribute?.(UPDATES_APPLY_BTN_ATTR) === true;
-    const restoreCancelFocus =
-      active?.hasAttribute?.(UPDATES_APPLY_CANCEL_ATTR) === true;
-    const restoreForceApplyFocus =
-      active?.hasAttribute?.(UPDATES_FORCE_APPLY_BTN_ATTR) === true;
+    const active = doc.activeElement;
+    const onAction = active != null && active === currentAction;
+    const onHeading = active != null && active === releaseHeading;
+    const onNotes = active != null && active === notesLink;
+    const onCancel = active?.hasAttribute?.(UPDATES_APPLY_CANCEL_ATTR) === true;
+    currentAction = null;
+    releaseHeading = null;
+    notesLink = null;
     clear(availableEl);
-    // The "available" card reflects the LATEST authoritative signal, not just the
-    // last stored check: hide it when the most recent check FAILED (phase
-    // 'error') or when an apply proved the update is no longer installable —
-    // otherwise a cleared rail badge could disagree with a still-visible "Update
-    // now" card (Codex F1/F2).
-    const applyProvedNoUpdate =
-      state.applyResult !== null
-      && (state.applyResult.status === 'not-available'
-        || state.applyResult.status === 'not-applicable'
-        || state.applyResult.status === 'not-configured');
-    const a =
-      state.phase !== 'error' && !applyProvedNoUpdate && state.check?.status === 'update-available'
-        ? state.check.available
-        : undefined;
+    availableEl.removeAttribute('data-compact');
+    const withdrawn = state.applyResult && NO_OFFER.has(state.applyResult.status);
+    const a = !withdrawn && state.phase !== 'error' && state.check?.status === 'update-available'
+      ? state.check.available
+      : undefined;
+    setHidden(availableEl, a === undefined);
     if (a === undefined) {
-      setHidden(availableEl, true);
-      if (restoreApplyFocus || restoreCancelFocus || restoreForceApplyFocus) focusElement(versionEl);
+      if (onAction || onCancel || onHeading || onNotes) focusElement(versionEl);
       return;
     }
-    setHidden(availableEl, false);
-    availableEl.appendChild(make('p', { text: `Version ${a.version} is available.` }));
+    const intent = review?.kind === 'rollback' ? null : review;
+    const major = intent?.kind === 'major';
+    const header = make('div', { className: 'updates-offer-header' });
+    releaseHeading = make('h3', {
+      text: state.applying && applyingToVersion ? `Updating to ${applyingToVersion}`
+        : major ? `Major update to ${a.version}`
+          : intent ? `Review update to ${a.version}` : `Version ${a.version} is available.`,
+      attrs: { tabindex: '-1' },
+    });
+    header.appendChild(releaseHeading);
+    if (a.notes_url.length > 0) {
+      notesLink = make('a', {
+        text: 'Release notes',
+        attrs: { href: a.notes_url, target: '_blank', rel: 'noopener noreferrer' },
+      });
+      header.appendChild(notesLink);
+    }
+    availableEl.appendChild(header);
+    if (onHeading) focusElement(releaseHeading);
+    if (onNotes) focusElement(notesLink ?? releaseHeading);
+
+    const impacts: string[] = [];
     if (a.below_min_supported) {
-      availableEl.appendChild(
-        make('p', { text: '⚠ Your version is below the minimum supported — updating is urgent.' }),
-      );
+      impacts.push('Update as soon as possible. Your version is no longer supported.');
     }
+    if (major) impacts.push('This major update needs your approval. Check the release notes before continuing.');
+    else if (a.is_major) impacts.push('This is a major version update.');
     if (a.migration) {
-      availableEl.appendChild(
-        make('p', {
-          text: 'This release migrates the database on first boot (a snapshot is taken first, so it can be rolled back).',
-        }),
-      );
+      impacts.push('Recued takes a snapshot before it migrates the database. Restoring it requires stopping the server.');
     }
-    if (a.is_major) {
-      availableEl.appendChild(make('p', { text: 'This is a major version update.' }));
-    }
+    if (impacts.length) availableEl.appendChild(make('p', {
+      text: impacts.join(' '), attrs: { id: 'updates-release-impact' },
+    }));
+
     const docker = state.check?.docker;
     if (docker) {
       availableEl.appendChild(make('p', {
         text: docker.artifact === 'docker-baked'
-          ? 'This server is updated by recreating it from the signed image digest:'
-          : 'Signed recovery image for this release:',
+          ? 'Recreate this server using the signed image below.'
+          : 'Signed recovery image for this release',
       }));
-      const pullRef = make('code', { text: docker.pull_ref });
-      pullRef.setAttribute('data-update-docker-pull-ref', '');
-      availableEl.appendChild(pullRef);
+      availableEl.appendChild(make('code', {
+        text: docker.pull_ref, attrs: { 'data-update-docker-pull-ref': '' },
+      }));
     }
-    if (a.notes_url.length > 0) {
-      const link = make('a', { text: 'Release notes' });
-      link.setAttribute('href', a.notes_url);
-      link.setAttribute('target', '_blank');
-      link.setAttribute('rel', 'noopener noreferrer');
-      availableEl.appendChild(link);
-    }
-    // A baked container cannot apply a host registry image in-place. The exact
-    // digest above is the action; rendering a disabled "Update now" control
-    // makes that delegated path look broken rather than intentionally external.
-    if (docker?.artifact === 'docker-baked') {
-      if (restoreApplyFocus || restoreCancelFocus || restoreForceApplyFocus) focusElement(versionEl);
+    if (docker?.artifact === 'docker-baked' || !restartsItself()) {
+      if (docker?.artifact !== 'docker-baked') {
+        availableEl.appendChild(make('p', {
+          text: TERMINAL_UPDATE_COPY, attrs: { [UPDATES_TERMINAL_NOTE_ATTR]: '' },
+        }));
+      }
+      if (onAction || onCancel) focusElement(versionEl);
       return;
     }
-    // A server nothing restarts refuses this apply before it downloads anything.
-    // A button whose only answer is "did not start" reads as a broken update, so
-    // say what works instead, as the baked container above does.
-    if (!restartsItself()) {
+    if (intent) {
       availableEl.appendChild(make('p', {
-        text: TERMINAL_UPDATE_COPY,
-        attrs: { [UPDATES_TERMINAL_NOTE_ATTR]: '' },
+        className: 'updates-warning',
+        text: 'Updating restarts the server. It stops anything still running after a few seconds. '
+          + 'Connected apps reconnect once it is back.',
+        attrs: { [UPDATES_APPLY_WARNING_ATTR]: '', id: 'updates-restart-impact' },
       }));
-      if (restoreApplyFocus || restoreCancelFocus || restoreForceApplyFocus) focusElement(versionEl);
-      return;
     }
-    // ⛔ EVERY UPDATE ASKS ONCE, IN THE SAME WORDS: Update to <version> →
-    // Confirm update → Updating…. A release this server had not been offered
-    // yet used to say "Update now — install early?" under a paragraph about
-    // staged rollout (0%) and cohorts, while any other release installed on one
-    // click. The owner, 2026-09-28: "no one built an app with that message or
-    // flow". The confirm click is still the consent the server needs for such a
-    // release (`confirm_rollout`, sent from doApply); it just is not narrated.
-    const armed = state.confirmArmed && !state.applying;
-    const applyBtn = make('button', {
+    // WebKit can retain a :has() grid after the warning is inserted, putting
+    // Confirm in a zero-width column until a second layout. Set it explicitly.
+    if (!intent && !impacts.length && !docker) availableEl.setAttribute('data-compact', '');
+    const actions = make('div', { className: 'updates-actions' });
+    const elsewhere = !state.applying && readServerUpdateProgress() !== null;
+    const waiting = claiming !== null && claiming === intent;
+    const label = major ? 'Update anyway (major)' : 'Confirm update';
+    const action = make('button', {
       icon: 'download',
-      text: state.applying
-        ? 'Updating…'
-        : readServerUpdateProgress() !== null
-          ? 'Update already in progress'
-          : armed
-            ? 'Confirm update'
-            : `Update to ${a.version}`,
-      className: 'rx-btn rx-btn-primary',
-      attrs: { type: 'button', [UPDATES_APPLY_BTN_ATTR]: '' },
+      text: state.applying ? 'Updating…'
+        : elsewhere ? 'Update already in progress'
+          : waiting ? 'Preparing update…'
+            : intent ? label : `Update to ${a.version}`,
+      className: major ? 'rx-btn rx-btn-danger' : 'rx-btn rx-btn-primary',
+      attrs: { type: 'button', [major ? UPDATES_FORCE_APPLY_BTN_ATTR : UPDATES_APPLY_BTN_ATTR]: '' },
     });
-    if (armed) applyBtn.setAttribute(UPDATES_APPLY_CONFIRM_ATTR, '');
-    const localApplyPending = state.applying;
-    const serverActionElsewhere =
-      !localApplyPending && readServerUpdateProgress() !== null;
-    setDisabled(
-      applyBtn,
-      serverActionElsewhere
-        || opts.runApply === undefined,
-    );
-    if (localApplyPending) {
-      applyBtn.setAttribute('aria-disabled', 'true');
-      applyBtn.setAttribute('aria-busy', 'true');
+    currentAction = action;
+    if (intent) {
+      if (!major) action.setAttribute(UPDATES_APPLY_CONFIRM_ATTR, '');
+      action.setAttribute('aria-describedby',
+        impacts.length ? 'updates-release-impact updates-restart-impact' : 'updates-restart-impact');
+      if (!waiting) action.setAttribute('aria-label', `${label} to ${a.version}`);
     }
-    applyBtn.addEventListener('click', () => {
-      // "Updating…" is only aria-disabled (it keeps focus), so it still takes
-      // clicks. One of those must not arm the NEXT update while this one runs,
-      // or the button comes back as "Confirm update" instead of starting over.
-      if (state.applying) return;
-      if (!state.confirmArmed) {
-        // Ask, do not apply. Re-render so the button says what the next click
-        // will do rather than silently changing meaning.
-        state.confirmArmed = true;
-        render();
+    setDisabled(action, elsewhere || state.phase === 'checking' || state.rollbackBusy || opts.runApply === undefined);
+    if (state.applying || waiting) {
+      action.setAttribute('aria-disabled', 'true');
+      action.setAttribute('aria-busy', 'true');
+    }
+    action.addEventListener('click', () => {
+      if (currentAction !== action || !canReview() || opts.runApply === undefined) return;
+      if (intent) {
+        void confirmReview(intent);
         return;
       }
-      void doApply(false);
+      discardReview();
+      review = { kind: 'update', offer: { ...a } };
+      render();
+      if (releaseHeading) revealReview(releaseHeading, availableEl);
     });
-    availableEl.appendChild(applyBtn);
-    let cancelBtn: HTMLElement | null = null;
-    if (armed && !serverActionElsewhere) {
-      cancelBtn = make('button', {
-        text: 'Cancel',
-        icon: 'close',
-        className: 'rx-btn',
+    actions.appendChild(action);
+    let cancel: HTMLElement | null = null;
+    if (intent) {
+      cancel = make('button', {
+        text: 'Cancel', icon: 'close', className: 'rx-btn rx-btn-secondary',
         attrs: { type: 'button', [UPDATES_APPLY_CANCEL_ATTR]: '' },
       });
-      cancelBtn.addEventListener('click', () => {
-        state.confirmArmed = false;
+      cancel.addEventListener('click', () => {
+        if (intent !== review) return;
+        discardReview();
         render();
+        focusElement(currentAction ?? versionEl);
       });
-      availableEl.appendChild(cancelBtn);
-      // The restart does not wait for work to finish (the drain stops it a few
-      // seconds in), so the owner hears it before confirming, not after.
-      availableEl.appendChild(make('p', {
-        text: 'Updating restarts the server: it stops anything still running after a few seconds, '
-          + 'and connected apps reconnect once it is back.',
-        attrs: { [UPDATES_APPLY_WARNING_ATTR]: '' },
-      }));
+      actions.appendChild(cancel);
     }
-    // The server refuses a major bump until forced; surface an explicit confirm.
-    let forceBtn: HTMLElement | null = null;
-    if (state.applyResult?.status === 'major-blocked') {
-      forceBtn = make('button', {
-        text: 'Update anyway (major)',
-        icon: 'download',
-        className: 'rx-btn rx-btn-danger',
-        attrs: { type: 'button', [UPDATES_FORCE_APPLY_BTN_ATTR]: '' },
-      });
-      setDisabled(
-        forceBtn,
-        serverActionElsewhere,
-      );
-      if (localApplyPending) {
-        forceBtn.setAttribute('aria-disabled', 'true');
-        forceBtn.setAttribute('aria-busy', 'true');
-      }
-      forceBtn.addEventListener('click', () => void doApply(true));
-      availableEl.appendChild(forceBtn);
-    }
-    if (restoreCancelFocus && cancelBtn !== null) focusElement(cancelBtn);
-    else if (restoreApplyFocus || restoreCancelFocus) focusElement(applyBtn);
-    else if (restoreForceApplyFocus) {
-      // A terminal force result removes its one-shot control. Return to the
-      // ordinary action when it remains available instead of dropping focus
-      // into the document body during the rebuild.
-      if (forceBtn !== null) focusElement(forceBtn);
-      else if (!applyBtn.hasAttribute('disabled')) focusElement(applyBtn);
-      else focusElement(versionEl);
+    availableEl.appendChild(actions);
+    if (onCancel || onAction) {
+      if (action.hasAttribute('disabled')) focusElement(versionEl);
+      else if (onCancel && cancel) focusElement(cancel);
+      else focusElement(action);
     }
   };
 
@@ -2131,6 +2170,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     root.setAttribute(UPDATES_PAGE_STATE_ATTR, state.phase);
 
     const tabProgress = renderTabProgress();
+    if (review !== null && !canReview()) discardReview();
     renderCredentialRetry();
     renderReceiptRecovery();
 
@@ -2160,7 +2200,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
         ? 'Waiting for server…'
         : 'Check for updates');
 
-    if (state.phase === 'checking') statusEl.textContent = 'Checking…';
+    if (state.phase === 'checking' || state.phase === 'error') statusEl.textContent = '';
     else if (state.check !== null && state.check.status !== 'update-available') {
       const base = CHECK_STATUS_COPY[state.check.status];
       const diagnostic =
@@ -2182,7 +2222,10 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
 
     renderAvailable();
 
-    if (state.applyError !== null) {
+    if (review?.kind === 'major') {
+      setHidden(applyResultEl, true);
+      applyResultEl.textContent = '';
+    } else if (state.applyError !== null) {
       setHidden(applyResultEl, false);
       applyResultEl.textContent = state.applyError;
     } else if (state.applyResult !== null) {
@@ -2229,36 +2272,79 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
         modeSelect.removeAttribute('aria-disabled');
         modeSelect.removeAttribute('aria-busy');
       }
+      modeHelp.textContent = MODE_HELP[pendingMode ?? state.mode.mode];
       const notes: string[] = [];
-      if (state.mode.env_locked) notes.push('Locked by RECUED_SELF_UPDATE on the server.');
-      else notes.push(`Default for the ${MODE_SHORT[state.mode.channel_default]} setting on this channel.`);
+      if (state.modeBusy) notes.push('Saving…');
+      else if (state.mode.env_locked) notes.push('Locked by RECUED_SELF_UPDATE on the server.');
+      else notes.push(`Channel default · ${MODE_SHORT[state.mode.channel_default]}`);
       if (state.modeError !== null) notes.push(state.modeError);
       modeNoteEl.textContent = notes.join(' ');
     } else {
       setHidden(modeBlock, true);
     }
 
-    setDisabled(
-      rollbackBtn,
-      state.applying
-        || (!state.rollbackBusy && tabProgress !== null)
-        || opts.runRollback === undefined,
-    );
-    if (state.rollbackBusy) {
+    renderRecovery(tabProgress);
+  };
+
+  const renderRecovery = (tabProgress: ServerUpdateTabProgress | null): void => {
+    const rollingBack = review?.kind === 'rollback';
+    const preparing = rollingBack && claiming !== null;
+    const record = state.check?.rollback;
+    const target = record?.status === 'recorded' ? record : null;
+    const baked = state.check?.docker?.artifact === 'docker-baked';
+    const terminal = !state.rollbackBusy && !baked && state.phase !== 'error' && (target?.requires_snapshot === true
+      || (!restartsItself() && canRollback()));
+    const showAction = !baked && !terminal && canRollback();
+    recoveryTitle.textContent = !rollingBack ? 'Recovery' : target
+      ? `Review rollback to ${target.version}` : 'Review rollback';
+    if (baked) rollbackHelp.textContent = 'To go back, recreate the container with the previous image.';
+    else if (record?.status === 'delegated') rollbackHelp.textContent = 'Use the tool that installed this server to go back to a previous version.';
+    else if (record?.status === 'none') rollbackHelp.textContent = 'This server has no previous version to restore.';
+    else if (record?.status === 'unavailable' || state.phase === 'error') {
+      rollbackHelp.textContent = 'The server could not verify the previous version. Check for updates again.';
+    } else if (target?.requires_snapshot) {
+      rollbackHelp.textContent = `Going back to ${target.version} requires restoring the database snapshot. Changes made since that snapshot may be lost.`;
+    } else if (target) {
+      rollbackHelp.textContent = rollingBack
+        ? `The server will go from ${state.check?.current_version} back to ${target.version}.`
+        : `Previous version · ${target.version}`;
+    } else {
+      rollbackHelp.textContent = rollingBack
+        ? 'The server chooses the previous version. This page cannot verify which version is available.'
+        : 'If an update caused problems, you can ask the server to restore the previous version.';
+    }
+    rollbackTerminalNoteEl.textContent = target?.requires_snapshot
+      ? 'Stop the server, run recued update rollback, then start the server again.'
+      : TERMINAL_ROLLBACK_COPY;
+    rollbackWarning.textContent = 'Rolling back restarts the server and can interrupt running work.'
+      + (target ? '' : ' If the database changed, stop the server and run recued update rollback to restore the snapshot.');
+    setHidden(rollbackWarning, !rollingBack);
+    setHidden(cancelRollback, !rollingBack);
+    if (rollingBack) {
+      rollbackBtn.setAttribute(UPDATES_ROLLBACK_CONFIRM_ATTR, '');
+      rollbackBtn.setAttribute('aria-describedby', 'updates-rollback-impact');
+    } else {
+      rollbackBtn.removeAttribute(UPDATES_ROLLBACK_CONFIRM_ATTR);
+      rollbackBtn.removeAttribute('aria-describedby');
+    }
+    setDisabled(rollbackBtn, state.applying || state.phase === 'checking'
+      || (!state.rollbackBusy && tabProgress !== null) || opts.runRollback === undefined);
+    if (state.rollbackBusy || preparing) {
       rollbackBtn.setAttribute('aria-disabled', 'true');
       rollbackBtn.setAttribute('aria-busy', 'true');
     } else {
       rollbackBtn.removeAttribute('aria-disabled');
       rollbackBtn.removeAttribute('aria-busy');
     }
-    setLabel(rollbackBtn, state.rollbackBusy
-      ? 'Rolling back…'
-      : 'Roll back to previous version');
-    // The server refuses a rollback it would not come back from, as it does an
-    // apply; a busy one is already past that gate.
-    const rollbackFromTerminal = !restartsItself() && !state.rollbackBusy;
-    setHidden(rollbackBtn, rollbackFromTerminal);
-    setHidden(rollbackTerminalNoteEl, !rollbackFromTerminal);
+    setLabel(rollbackBtn, state.rollbackBusy ? 'Rolling back…'
+      : preparing ? 'Preparing rollback…'
+        : rollingBack ? 'Confirm rollback' : 'Roll back to previous version');
+    if (rollingBack && target && !preparing) {
+      rollbackBtn.setAttribute('aria-label', `Confirm rollback to ${target.version}`);
+    } else rollbackBtn.removeAttribute('aria-label');
+    setHidden(rollbackBtn, !showAction);
+    setHidden(rollbackActions, !showAction);
+    setHidden(rollbackTerminalNoteEl, !terminal);
     if (state.rollbackError !== null) {
       setHidden(rollbackResultEl, false);
       rollbackResultEl.textContent = state.rollbackError;
@@ -2340,18 +2426,24 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       render();
       return;
     }
+    discardReview();
     state.phase = 'checking';
     state.checkError = null;
     render();
     try {
       const res = await opts.runCheck();
       if (disposed) return;
-      // A new check is a new decision: consent given for the previous
-      // release must not carry over to this one.
-      if (state.check?.available?.version !== res.available?.version) {
-        state.confirmArmed = false;
-      }
       state.check = res;
+      lastCheck.textContent = 'Last check · ' + new Date().toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+      });
+      // A refusal withdraws one offer only. The next completed check owns
+      // availability, even if the server offers the same version again.
+      if (state.applyResult && NO_OFFER.has(state.applyResult.status)) state.applyResult = null;
+      if (state.rollbackResult?.status === 'rolled-back' && !state.rollbackBusy
+        && opts.serverUpdateTabConvergence && readServerUpdateProgress() === null) {
+        state.rollbackResult = null;
+      }
       // ⛔ THE UPDATE'S OWN MESSAGE OUTLIVED IT. `applyResult` was set by the
       // apply and never reset, so after an update finished the page showed the
       // new version under "Updating now. The server will restart and be away for
@@ -2393,6 +2485,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       signalAvailability(res.status === 'update-available');
     } catch (err) {
       if (disposed) return;
+      lastCheck.textContent = '';
       state.phase = 'error';
       state.checkError = humanizeRpcError(err);
       signalAvailability(false);
@@ -2408,52 +2501,67 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     }
   }
 
-  async function doApply(force: boolean): Promise<void> {
-    if (
-      disposed
-      || opts.runApply === undefined
-      || state.applying
-      || state.rollbackBusy
-      || readServerUpdateProgress() !== null
-    ) return;
+  // Both restart paths wait for the same cross-tab lease. Compare the actual
+  // decision after each await, including a cancellation followed by an
+  // identical-looking review. No receipt or server request exists yet.
+  async function confirmReview(intent: Review): Promise<void> {
+    if (intent !== review || claiming !== null || !canReview()) return;
+    const tabs = opts.serverUpdateTabConvergence;
     let lease: CredentialRotationOwnershipLease | null = null;
-    if (
-      opts.serverUpdateTabConvergence?.supportsServerUpdateOwnership === true
-    ) {
-      lease =
-        await opts.serverUpdateTabConvergence.claimServerUpdateOwnership();
-      if (disposed) {
-        lease?.release();
+    if (tabs?.supportsServerUpdateOwnership) {
+      claiming = intent;
+      render();
+      try {
+        lease = await tabs.claimServerUpdateOwnership();
+        if (review !== intent || disposed) return;
+        const progress = await tabs.reconcileServerUpdateProgress();
+        if (review !== intent || disposed) return;
+        if (!lease || progress !== null) {
+          if (intent.kind === 'rollback') state.rollbackError = ROLLBACK_OWNER_CONFLICT_COPY;
+          else state.applyError = UPDATE_OWNER_CONFLICT_COPY;
+          discardReview();
+          render();
+          return;
+        }
+      } catch (error) {
+        if (review === intent && !disposed) {
+          if (intent.kind === 'rollback') state.rollbackError = humanizeRpcError(error);
+          else state.applyError = humanizeRpcError(error);
+          discardReview();
+          render();
+        }
         return;
-      }
-      if (lease === null) {
-        await opts.serverUpdateTabConvergence
-          .reconcileServerUpdateProgress();
-        if (disposed) return;
-        state.applyError = UPDATE_OWNER_CONFLICT_COPY;
-        render();
-        return;
-      }
-      const joinedProgress = await opts.serverUpdateTabConvergence
-        .reconcileServerUpdateProgress();
-      if (disposed) {
-        lease.release();
-        return;
-      }
-      if (joinedProgress !== null) {
-        lease.release();
-        render();
-        return;
+      } finally {
+        if (claiming === intent) claiming = null;
+        if (review !== intent || disposed) lease?.release();
       }
     }
+    if (!canReview() || review !== intent) {
+      lease?.release();
+      if (review === intent) {
+        discardReview();
+        render();
+      }
+      return;
+    }
+    review = null;
+    if (intent.kind === 'rollback') void doRollback(intent, lease);
+    else void doApply(intent, lease);
+  }
+
+  async function doApply(intent: InstallReview, lease: CredentialRotationOwnershipLease | null): Promise<void> {
+    if (!opts.runApply) {
+      lease?.release();
+      return;
+    }
+    const epoch = reviewEpoch;
+    const { offer } = intent;
+    const force = intent.kind === 'major';
     const retryMarker =
       opts.credentialRotationServerUpdateContinuity?.read() ?? null;
-    // The confirm is used up by the apply it confirms: whatever this run's
-    // outcome, the next attempt starts again from "Update to <version>".
-    const ownerConfirmed = state.confirmArmed;
-    state.confirmArmed = false;
+    state.applyResult = null;
     state.updateOutcome = null;
-    applyingToVersion = state.check?.available?.version ?? null;
+    applyingToVersion = offer.version;
     state.applying = true;
     state.applyError = null;
     // ⛔⛔ THE RECEIPT IS MINTED AND LATCHED BEFORE THE REQUEST LEAVES. The server
@@ -2493,7 +2601,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       // `edge` install can resolve to a stable release, so assembling it from
       // what this card shows would mismatch. An older server omits the field, we
       // then send no binding, and the apply behaves exactly as it did before.
-      const reviewed = state.check?.available?.release_identity;
+      const reviewed = offer.release_identity;
       const accepted = await opts.runApply({
         ...(force ? { force: true } : {}),
         // ⛔⛔ THE BINDING AND THE CLAIM TRAVEL AS A PAIR. `strict` says "I bound
@@ -2510,7 +2618,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
         // after confirming it), and a release this server has not been offered
         // yet needs that consent on the wire — a strict apply is refused
         // without it.
-        ...(state.check?.available?.in_rollout_cohort === false && (force || ownerConfirmed)
+        ...(offer.in_rollout_cohort === false
           ? { confirm_rollout: true }
           : {}),
         // ⚠ An older server drops this and mints its own; the reply is still
@@ -2619,24 +2727,30 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
             : {}),
         });
       } else if (state.applyResult.status !== 'applying') {
+        // A synchronous refusal is not a completed restart. Unpark the
+        // local run before clearing its shared marker, or the observer
+        // will start an unrelated check and discard the major review.
+        pendingApplyProgress = null;
         await clearServerUpdateProgress(ownedProgress);
       }
-      // ⛔ THE CONFIRMATIONS DIE WITH THE RELEASE THEY WERE GIVEN FOR. A stale
-      // review means the offer changed under the card; re-arming would carry a
-      // major-bump "yes" onto a version nobody has read the notes for, which is
-      // the whole reason the server refused. Re-check so the card shows what is
-      // actually offered, and make the owner say it again.
-      if (state.applyResult.status === 'review-stale') {
-        state.confirmArmed = false;
-        void doCheck();
+      if (state.applyResult?.status === 'major-blocked') {
+        // Only the refusal of this exact submission can offer a major
+        // override. A later tab event or an old result grants no authority.
+        if (disposed || epoch !== reviewEpoch || state.applyResult !== accepted) {
+          state.applyResult = null;
+        } else if ((accepted.to_version !== undefined && accepted.to_version !== offer.version)
+          || (accepted.release_identity !== undefined && accepted.release_identity !== reviewed)) {
+          state.applyResult = { status: 'review-stale' };
+        } else if (!reviewed) {
+          state.applyError = 'This server did not identify the release. Use the terminal to review and install a major update.';
+        } else if (!force && restartsItself()) {
+          review = { kind: 'major', offer };
+        }
       }
-      // An apply that proves nothing is installable reconciles the rail badge —
-      // otherwise it stays lit against a card the result contradicts (Codex F2).
-      if (
-        state.applyResult.status === 'not-available'
-        || state.applyResult.status === 'not-applicable'
-        || state.applyResult.status === 'not-configured'
-      ) {
+      if (state.applyResult?.status === 'review-stale') {
+        void doCheck();
+      } else if (state.applyResult && NO_OFFER.has(state.applyResult.status)) {
+        // Withdraw only this offer. A completed check clears this refusal.
         signalAvailability(false);
       }
     } catch (err) {
@@ -2657,6 +2771,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       // and the latch is ours to drop.
       const failure = classifyRpcError(err);
       if (failure.kind !== 'in_doubt' && failure.kind !== 'unresponsive') {
+        pendingApplyProgress = null;
         await clearServerUpdateProgress(ownedProgress);
       }
     } finally {
@@ -2677,7 +2792,9 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       }
     }
     if (disposed) return;
+    const showMajor = review?.kind === 'major' && doc.activeElement === currentAction;
     render();
+    if (showMajor && releaseHeading) revealReview(releaseHeading, availableEl);
   }
 
   async function doGetMode(): Promise<void> {
@@ -2715,43 +2832,10 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     render();
   }
 
-  async function doRollback(): Promise<void> {
-    if (
-      disposed
-      || opts.runRollback === undefined
-      || state.rollbackBusy
-      || state.applying
-      || readServerUpdateProgress() !== null
-    ) return;
-    let lease: CredentialRotationOwnershipLease | null = null;
-    if (
-      opts.serverUpdateTabConvergence?.supportsServerUpdateOwnership === true
-    ) {
-      lease =
-        await opts.serverUpdateTabConvergence.claimServerUpdateOwnership();
-      if (disposed) {
-        lease?.release();
-        return;
-      }
-      if (lease === null) {
-        await opts.serverUpdateTabConvergence
-          .reconcileServerUpdateProgress();
-        if (disposed) return;
-        state.rollbackError = ROLLBACK_OWNER_CONFLICT_COPY;
-        render();
-        return;
-      }
-      const joinedProgress = await opts.serverUpdateTabConvergence
-        .reconcileServerUpdateProgress();
-      if (disposed) {
-        lease.release();
-        return;
-      }
-      if (joinedProgress !== null) {
-        lease.release();
-        render();
-        return;
-      }
+  async function doRollback(intent: RollbackReview, lease: CredentialRotationOwnershipLease | null): Promise<void> {
+    if (!opts.runRollback) {
+      lease?.release();
+      return;
     }
     const retryMarker =
       opts.credentialRotationServerUpdateContinuity?.read() ?? null;
@@ -2777,6 +2861,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
     render();
     try {
       const rollbackResult = await opts.runRollback({
+        ...(intent.target ? { expected_commit_id: intent.target.commit_id } : {}),
         operation_id: requestedOperationId,
       });
       if (disposed) {
@@ -2819,6 +2904,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
         });
       } else {
         await clearServerUpdateProgress(ownedProgress);
+        if (intent.target && rollbackResult.status === 'refused') void doCheck();
       }
     } catch (err) {
       state.rollbackError = humanizeRpcError(err);
@@ -2973,10 +3059,15 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
         applyingToVersion = null;
       }
       if (next?.phase === 'completed' && next.baseline !== undefined) {
+        discardReview();
+        lastCheck.textContent = '';
         state.check = {
           status: next.baseline.updateStatus,
           current_version: next.baseline.currentVersion,
           channel: next.baseline.channel,
+          // The baseline does not attest the rollback target. Never turn a
+          // known binding into a legacy unbound action after recovery.
+          ...(state.check?.rollback ? { rollback: { status: 'unavailable' as const } } : {}),
         };
         state.phase = 'checked';
         state.checkError = null;
@@ -3093,11 +3184,17 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
   return {
     refresh: () => doCheck(),
     getState: () => state,
+    dismissReview: () => {
+      const visible = review !== null;
+      discardReview();
+      if (visible) render();
+    },
     hasInFlightWork: () =>
       !disposed && (state.applying || state.modeBusy || state.rollbackBusy),
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      discardReview();
       // ⛔ RELEASE WHAT WE STILL HOLD. An async apply parks its ownership lease
       // here until the terminal bus event arrives; if the route is disposed
       // first — the owner navigates away mid-update — that lease was never
@@ -3108,8 +3205,7 @@ export const mountUpdatesPage = (opts: MountUpdatesPageOptions): UpdatesPageMoun
       pendingRollbackLease?.release();
       pendingRollbackLease = null;
       // ⛔⛔ BUT DO NOT DISCARD A RUN THAT IS STILL GOING. This cleared the latch
-      // unconditionally, and the card above says "You can leave this page" — so
-      // taking that invitation deleted the only pointer to an update still in
+      // unconditionally, so leaving the page deleted the only pointer to a run in
       // progress, for every tab, along with any failure it was about to report.
       // A latch carrying a receipt is answerable by whoever asks the server next;
       // one without a receipt is the pre-D-257 shape that nothing can advance

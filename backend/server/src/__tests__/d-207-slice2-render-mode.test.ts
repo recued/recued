@@ -25,6 +25,7 @@ import { composeReceptionRecipeRunnerAdapter } from '../reception-recipe-runner-
 import type { ReceptionRecipeRunner } from '../reception-recipe-runner.js';
 import { sealFormSubmissionField } from '../ports/reception/form-pii.js';
 import { renderIntakeFormSuccessHtml } from '../ports/reception/handlers/intake-form-render.js';
+import { renderReceptionOutputBlocks } from '../ports/reception/handlers/reception-page-render.js';
 import type { FormSubmissionStore } from '../storage/reception-form-store.js';
 import type { IntakeFormConfig } from '@recued/contracts';
 
@@ -63,6 +64,32 @@ const successPage = (render: ReadonlyArray<{ type: string; data: unknown; label?
     receipt: null,
     render,
   });
+
+it('shows the same named clock on a visitor’s card, table and file, falling back to the server', () => {
+  const instant = '2026-12-25T01:30:00.000Z';
+  const html = (timeZone?: string) => renderIntakeFormSuccessHtml({
+    display_name: 'Acme', success_message: 'Thanks', receipt: null, timeZone,
+    render: [
+      { type: 'summary', data: { fields: [{ label: 'Booked', value: instant, format: 'datetime' }] } },
+      { type: 'table', data: { columns: [{ field: 'start', format: 'datetime' }, { field: 'day', format: 'datetime' }],
+        rows: [{ start: Date.parse(instant), day: '2026-12-28' }] } },
+      { type: 'file_artifact', data: { filename: 'ticket.pdf', mime_type: 'application/pdf',
+        sha256: 'a'.repeat(64), record_id: 'ticket', generated_at: Date.parse(instant) } },
+    ],
+  });
+  const machine = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Tokyo';
+    const page = html('America/Los_Angeles');
+    expect(page.match(/Dec 24, 2026, 05:30 PM PST/g)).toHaveLength(3);
+    expect(page).toContain('Dec 28, 2026');
+    expect(page).not.toContain('Dec 28, 2026,');
+    for (const zone of [undefined, 'No/SuchPlace']) expect(html(zone).match(/Dec 25, 2026, 10:30 AM (?:GMT\+9|JST)/g)).toHaveLength(3);
+    expect(page).toContain(instant);
+  } finally {
+    if (machine === undefined) delete process.env.TZ; else process.env.TZ = machine;
+  }
+});
 
 const CHECKOUT_BUTTON = {
   label: 'Proceed to payment',
@@ -210,6 +237,80 @@ describe('the href fence holds over RUN OUTPUT, not just authored config', () =>
     const html = successPage([{ type: 'text', data: '<img src=x onerror=alert(1)>' }]);
     expect(html).not.toContain('<img src=x');
     expect(html).toContain('&lt;img');
+  });
+});
+
+describe('a visitor reads what came out of the run first', () => {
+  const seen = (html: string): string => html.replace(/<details[\s\S]*?<\/details>/gu, '').replace(/<[^>]+>/gu, ' ').replace(/\s+/gu, ' ').trim();
+  const rows = (...fields: Array<[label: string, value: unknown]>) => ({ type: 'summary', data: { fields: fields.map(([label, value]) => ({ label, value })) } });
+
+  it('how the recipe works stands closed below, and nothing of it is gone', () => {
+    const html = renderReceptionOutputBlocks([rows(['Service', 'Table fitting'], ['Mutation', 'One booking created'], ['Provider cache', 'Disabled'], ['Model calls', 0])]);
+    expect(seen(html)).toBe('Service Table fitting');
+    expect(html).toContain('<summary>Technical details</summary>');
+    expect(html.slice(html.indexOf('Technical details')).replace(/<[^>]+>/gu, ' ').replace(/\s+/gu, ' ').trim())
+      .toBe('Technical details Mutation One booking created Provider cache Disabled Model calls 0');
+  });
+
+  it('a part that a skipped step left empty is no gap on the page', () => {
+    expect(seen(renderReceptionOutputBlocks([rows(['Booked', 'yes']), { type: 'json', label: 'Booking response', data: null }]))).toBe('Booked yes');
+    const nothing = 'There is nothing to show here.';
+    for (const blocks of [[{ type: 'json', label: 'Orders', data: null }], [{ type: 'summary', data: {} }], [{ type: 'record_fields', data: { name: 'Alder' } }], [{ type: 'filter', data: null }],
+      [{ type: 'json', data: { links: [{ href: 'https://example.com/1', rel: 'self' }] } }]]) expect(seen(renderReceptionOutputBlocks(blocks))).toBe(nothing);
+    // How the recipe works is no result either, and stays closed below the sentence.
+    for (const more of [[], [{ type: 'json', data: null }]]) {
+      const html = renderReceptionOutputBlocks([rows(['Mutation', 'None'], ['Provider cache', 'Disabled']), ...more]);
+      expect(seen(html)).toBe(nothing);
+      expect(html).toContain('Provider cache');
+    }
+  });
+
+  it('an empty part beside the only answer does not keep that answer closed and raw', () => {
+    const answer = { type: 'json', data: { total_money: { amount: 1250, currency: 'USD' }, checkout: 'https://shop.example.com/pay/2041' } };
+    for (const empty of [{ type: 'text', data: '' }, { type: 'summary', data: { fields: [] } }, { type: 'ai_analysis', data: null }, { type: 'filter', data: null }, { type: 'record_fields', data: { name: 'Alder' } }]) {
+      const html = renderReceptionOutputBlocks([empty, answer]);
+      expect([empty.type, seen(html)]).toEqual([empty.type, 'Total money $12.50 Checkout shop.example.com /pay/2041']);
+      expect(html).toContain('<a class="web-link" href="https://shop.example.com/pay/2041"');
+    }
+  });
+
+  it('a step that ran and found nothing says so, and one that did not run is no gap', () => {
+    const card = rows(['Account', 'Alder']);
+    expect(seen(renderReceptionOutputBlocks([card, { type: 'json', label: 'Invoices', data: { invoices: [] } }]))).toBe('Account Alder Invoices None');
+    expect(seen(renderReceptionOutputBlocks([card, { type: 'json', label: 'Invoices', data: [] }]))).toBe('Account Alder Invoices None');
+    expect(seen(renderReceptionOutputBlocks([{ type: 'json', data: { open_invoices: [] } }, { type: 'json', data: { paid: 3 } }]))).toBe('Open invoices None Paid 3');
+    expect(seen(renderReceptionOutputBlocks([card, { type: 'json', data: [] }, { type: 'json', label: 'Invoices', data: null }]))).toBe('Account Alder');
+  });
+
+  it('a card that is only a sentence is read as one', () => {
+    expect(seen(renderReceptionOutputBlocks([{ type: 'summary', data: 'Your document is on its way.' }]))).toBe('Your document is on its way.');
+    expect(seen(renderReceptionOutputBlocks([{ type: 'summary', label: 'Pass rate', data: 0 }]))).toBe('Pass rate 0');
+  });
+
+  it('a card that is a whole record, as the quotes give it, shows the price', () => {
+    const html = renderReceptionOutputBlocks([{ type: 'summary', label: 'Price', data: {
+      currency: 'EUR', figures: [{ label: 'Walnut table × 2', amount: '2480.00' }, { label: 'Delivery', amount: '60.00' }], total: '2540.00', valid_until: '2027-01-06',
+    } }]);
+    expect(seen(html)).toBe('Price Currency EUR Figures Label Amount Walnut table × 2 2480.00 Delivery 60.00 Total 2540.00 Valid until 2027-01-06');
+  });
+
+  it('⛔ a button or a file that is not there stays a visible gap, and so does a part nobody knows', () => {
+    const html = seen(renderReceptionOutputBlocks([rows(['Total', '€125.00']), { type: 'link_button', data: null }, { type: 'file_artifact', data: null }, { type: 'hologram', data: { a: 1 } }]));
+    expect(html).toContain('There is no link here.');
+    expect(html).toContain('There is no file here.');
+    expect(html).toContain('hologram');
+  });
+
+  it('an answer in code alone is written out: a table, amounts, links and times on the named clock, once', () => {
+    const html = renderReceptionOutputBlocks([{ type: 'json', label: 'Orders', data: { orders: [{
+      id: 'CAISENgvlJ6jLWAzERDzjyHVybY', number: 'W-2041', created_at: '2026-12-22T09:12:44Z', total_money: { amount: 124000, currency: 'EUR' },
+      items: [{ name: 'Walnut table', quantity: 1 }], receipt_url: 'https://example.com/r/77',
+    }], next_cursor: 'eyJvZmZzZXQiOjJ9' } }], 'Europe/Madrid');
+    expect(seen(html)).toContain('W-2041');
+    for (const shown of ['€1,240.00', 'Dec 22, 2026, 10:12 AM GMT+1', 'Walnut table (Quantity: 1)', 'CAISENgvlJ6jLWAzERDzjyHVybY', 'There may be more.']) expect(seen(html)).toContain(shown);
+    expect(html).toContain('<a class="web-link" href="https://example.com/r/77" target="_blank" rel="noopener noreferrer"');
+    expect(html.match(/>Orders</gu)).toHaveLength(1);
+    expect(html).not.toContain('<pre');
   });
 });
 

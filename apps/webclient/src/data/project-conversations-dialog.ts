@@ -128,7 +128,7 @@ export const openProjectConversationsDialog = (
       const name = latest?.subject.trim() || (latest ? 'Untitled conversation' : 'Conversation unavailable');
       const heading = doc.createElement('strong'); heading.textContent = name;
       const metadata = doc.createElement('div');
-      metadata.textContent = latest ? [entry.mailbox_slug, latest.from, date.format(latest.received_at),
+      metadata.textContent = latest ? [entry.mailbox_slug, latest.sender_name || latest.from, date.format(latest.received_at),
         ...(latest.unread ? ['Unread'] : [])].filter(Boolean).join(' · ') : entry.mailbox_slug;
       row.append(heading, metadata);
       if (latest) {

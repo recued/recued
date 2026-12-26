@@ -1,8 +1,8 @@
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus, type WarehouseEvent } from '@recued/warehouse-events';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { createServer, type Server } from 'node:http';
 import { createInternalToolRegistry } from '@recued/middleware/internal-tool-registry/index.js';
 import { createAuditLogStore, createCheckpointStore, createCommitStore, type AuditEntry } from '@recued/storage';
 import type { Checkpoint, Commit } from '@recued/contracts';
-import { RpcError, isMcpInboundTokenToolAuthorized, opGrantEntry, preapprovalChildPath, type MailDraft } from '@recued/contracts';
+import { OWNER_TOOL_PATH_SCOPE, RpcError, isMcpInboundTokenToolAuthorized, opGrantEntry, preapprovalChildPath, type MailDraft } from '@recued/contracts';
 import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
 import type { IngredientManifest, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalResult, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
 import { createManifestRegistry } from '../manifest-loader.js';
@@ -55,6 +55,7 @@ import { createWsConnect } from '../mcp-ws-connector.js';
 import { createStdioSpawn } from '../mcp-stdio-spawner.js';
 import type { StdioClientHandle } from '@recued/ingredients';
 import { createCliReachabilityResolver, createCliReachabilityStore } from '../storage/cli-reachability-store.js';
+import { createCliInvocationExecutor } from '../cli-invocation-executor.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { createMcpHttpDispatch } from '../mcp-server.js';
 import { createChatInboundTokenStore, ensureChatInboundTokenSchema } from '../storage/chat-inbound-token-store.js';
@@ -72,6 +73,7 @@ import { createCollectionTable } from '../collections/table.js';
 import { GATED_ACTION_TERMINAL_RETENTION_MS } from '../gated-action-store.js';
 import { createLLMConfigManager } from '../llm-config.js';
 import { createQuotaTracker, endpointFingerprint, hydrateEndpointCapabilities } from '@recued/llm';
+import { buildKnownValueIndex } from '@recued/transforms';
 import { createBridgeRegistry } from '../bridges/registry.js';
 import { describeBridgeDomCall } from '../bridges/dom-adapter.js';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
@@ -127,7 +129,7 @@ const mcpCatalog: IngredientManifest = { ...catalog, slug: 'review-mcp', name: '
   surfaces: { api: { transport: 'mcp', default_base_url: '', auth: { kind: 'none' },
     executes: { 'item.write': { kind: 'mcp', tool: 'item.create' } } } } };
 const fixture = async (approval: 'ask' | 'never' = 'ask', holdFirst = false, productionComposition = false, withMail = false,
-  withMcp: boolean | 'websocket' | 'stdio' = false, withCli = false, withAi = false) => {
+  withMcp: boolean | 'websocket' | 'stdio' = false, withCli: boolean | 'by_name' = false, withAi = false) => {
   const provider = { dropResponse: false, rejectJson: false,
     watch: { qualifies: false, count: 0, beforeRespond: undefined as (() => Promise<void>) | undefined } };
   const received: Array<{ url: string; method: string; body: unknown }> = [];
@@ -141,7 +143,8 @@ const fixture = async (approval: 'ask' | 'never' = 'ask', holdFirst = false, pro
   const processDir = withMcp === 'stdio' || withCli ? mkdtempSync(join(tmpdir(), 'd261-process-')) : null;
   if (processDir) directories.push(processDir);
   const processFiles = processDir ? { mcp: join(processDir, 'mcp.mjs'), mcp_log: join(processDir, 'mcp.jsonl'),
-    cli: join(processDir, 'cli.mjs'), cli_log: join(processDir, 'cli.txt') } : null;
+    cli: join(processDir, 'cli.mjs'), cli_log: join(processDir, 'cli.txt'),
+    on_path: join(processDir, 'on-path', 'reviewed-tool'), set: join(processDir, 'set', 'reviewed-tool') } : null;
   if (processFiles) {
     writeFileSync(processFiles.mcp, `import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -154,6 +157,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     writeFileSync(processFiles.cli, `import { appendFileSync, existsSync } from 'node:fs';
 appendFileSync(process.argv[2], process.argv[3] + '\\n');
 if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write('completed');`);
+    for (const [where, file] of [['on the PATH', processFiles.on_path], ['where the owner set it', processFiles.set]] as const) {
+      mkdirSync(dirname(file)); writeFileSync(file, `#!/bin/sh\necho "$2, by the one ${where}" >> "$1"\n`, { mode: 0o755 });
+    }
   }
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -216,6 +222,7 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     } } } } : {}),
   });
   const contracts = createContractStore(db);
+  const readOwnerToolPath = (slug: string) => contracts.get(OWNER_TOOL_PATH_SCOPE, [slug])?.value;
   const llm = createLLMConfigManager(db);
   const llmQuota = createQuotaTracker();
   if (withAi) {
@@ -230,13 +237,15 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
   if (withCli) {
     cliReach.allow('user_self', 'review-cli', 'item.write', now());
     manifests.register({ ...catalog, slug: 'review-cli', name: 'Reviewed local tool',
-      operations: { 'item.write': { operation_id: 'test/cli.item.write', risk_tier: 'write', approval: 'ask', groups: [] } },
+      // As an install hands a catalog over: an option its pack leaves out is there, as `undefined`.
+      operations: { 'item.write': { operation_id: 'test/cli.item.write', risk_tier: 'write', approval: 'ask', groups: [], timeout_ms: undefined } },
       surfaces: { connector: {
         runtime: { transport: 'stdio', wire_protocol: 'cli_invocation', package_ref: 'system_binary:node', entry_point: 'node', expected_protocol_version: 1 },
         lifecycle: { auth: { method: 'none' }, connect: { idempotent: true, startup_timeout_ms: 5000 },
           invoke: { default_method_timeout_ms: 5000 }, disconnect: { graceful_shutdown_timeout_ms: 1000 },
           reconnect_policy: 'manual_only', persistent_connection: false, idle_disconnect_ms: 0 },
-        executes: { 'item.write': { kind: 'cli_invocation', argv_template: [process.execPath, processFiles!.cli, processFiles!.cli_log, '{message}'],
+        executes: { 'item.write': { kind: 'cli_invocation',
+          argv_template: [...(withCli === 'by_name' ? ['reviewed-tool'] : [process.execPath, processFiles!.cli]), processFiles!.cli_log, '{message}'],
           shape: 'text', exit_code_handling: 'zero_is_success' } },
       } } });
   }
@@ -306,7 +315,8 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     connectionApi: { decodeAuth: async () => ({ type: 'none' }), persistAuth: async () => {} },
     ...(withMcp ? { connectionMcp: { decodeAuth: async () => ({ type: 'none' as const }), persistAuth: async () => {}, wsConnect: createWsConnect(),
       spawnStdioMcp: async (spec, options) => { const child = await createStdioSpawn()(spec, options); mcpProcesses.push(child); return child; } } } : {}) },
-    ...(withCli ? { cliReachabilityResolver: createCliReachabilityResolver(cliReach) } : {}),
+    ...(withCli ? { cliReachabilityResolver: createCliReachabilityResolver(cliReach),
+      readOwnerToolPath, cliInvocationExecutor: createCliInvocationExecutor({ readOwnerToolPath }) } : {}),
     connectionStore: connections, connectionOperationProfiles: profileStore,
     // D-319 — as production: an auto-run timer fires as its dish.
     dishStore: sources.dishes,
@@ -1448,11 +1458,14 @@ describe('D-261 production preparation and owner-decision service', () => {
         expect(f.storage.repository.listPrompts(proposal_id)).toHaveLength(1);
       } finally { socket.terminate(); await server.close(); }
     });
-  it.each(['run', 'file', 'file_always', 'contract_file', 'contract_file_last_use', 'contract_file_denied', 'missing_file_bytes', 'changed_model', 'restored_model', 'recreated_source', 'source_at_egress', 'same_source', 'another_slot', 'known_protocol', 'protocol_fallback', 'uncertain', 'pii_fields'] as const)(
+  it.each(['run', 'file', 'file_known_protocol', 'file_always', 'contract_file', 'contract_file_last_use', 'contract_file_denied', 'missing_file_bytes', 'changed_model', 'restored_model', 'recreated_source', 'source_at_egress', 'same_source', 'another_slot', 'known_protocol', 'protocol_fallback', 'uncertain', 'pii_fields', 'known_people'] as const)(
     'one owner decision covers HTTP and the actual AI provider request with required file reads: %s', async scenario => {
-      const fileBacked = ['file', 'file_always', 'contract_file', 'contract_file_last_use', 'contract_file_denied', 'missing_file_bytes'].includes(scenario);
+      const fileBacked = ['file', 'file_known_protocol', 'file_always', 'contract_file', 'contract_file_last_use', 'contract_file_denied', 'missing_file_bytes'].includes(scenario);
       const f = await fixture('ask', false, true, fileBacked, false, false, true);
-      if (scenario === 'known_protocol') hydrateEndpointCapabilities([{ fingerprint: endpointFingerprint(f.llm.getConfig().slot_1!),
+      // Reviewed on one day, run on the next: the AI is told the day of the run.
+      let day = 'Thursday 24 December 2026';
+      f.execution.executorConfig!.ownerClock = () => ({ day, time_zone: 'Europe/Berlin' });
+      if (scenario.endsWith('known_protocol')) hydrateEndpointCapabilities([{ fingerprint: endpointFingerprint(f.llm.getConfig().slot_1!),
         json_mode_unsupported: true, system_role_unsupported: true }]);
       let file: Awaited<ReturnType<NonNullable<typeof f.mail>['fileCollection']['ingest']>> | undefined;
       const bytes = Buffer.from('Reviewed document content.');
@@ -1469,6 +1482,15 @@ describe('D-261 production preparation and owner-decision service', () => {
         const recipe = f.sources.recipes.get(fixtureRecipe.recipe_id)!;
         f.sources.recipes.save({ ...recipe, steps: recipe.steps.map(step => step.id === 'ai'
           ? { ...step, input: { 'llm.data': { author: 'Dana Whitfield', report: 'The reviewed quarterly report.' } }, pii_fields: ['author'] }
+          : step) }, 'core', 'inline');
+      }
+      // Every text of the step is hidden for the review as for the run, the workflow's own words told apart in both.
+      if (scenario === 'known_people') {
+        f.execution.executorConfig!.piiKnownValues = () => ({ resolveIdentifiers: () => [], isDegraded: () => false,
+          nameOrgIndex: { index: buildKnownValueIndex([{ value: 'Dana Whitfield', kind: 'name' }, { value: 'Max', kind: 'name' }]) } });
+        const recipe = f.sources.recipes.get(fixtureRecipe.recipe_id)!;
+        f.sources.recipes.save({ ...recipe, steps: recipe.steps.map(step => step.id === 'ai'
+          ? { ...step, input: { 'llm.data': { author: 'Dana Whitfield', with: 'Max', report: 'The reviewed quarterly report.', written_at: 1798725900000 }, 'llm.focus': 'What Dana did. Max 2 sentences.' } }
           : step) }, 'core', 'inline');
       }
       const server = await startServer(0, { clientTokens: f.clients, preapprovalDeps: f.composed!.handlers });
@@ -1507,6 +1529,7 @@ describe('D-261 production preparation and owner-decision service', () => {
         if (fileBacked) expect(f.mail!.getBytes).not.toHaveBeenCalled();
         await ownerRpc(socket, 'preapproval.decide', { proposal_id, expected_revision: review.revision,
           review_digest: review.review_digest, challenge: review.challenge, decision: 'approve', request_id: randomUUID() });
+        day = 'Friday 25 December 2026';
         const slot = f.llm.getConfig().slot_1!;
         if (file) expect(f.mail!.fileCollection.delete(file.record_id)).toBe(true);
         if (scenario === 'changed_model' || scenario === 'restored_model') f.llm.setSlot1({ ...slot, model: 'unreviewed-model' });
@@ -1538,10 +1561,14 @@ describe('D-261 production preparation and owner-decision service', () => {
         const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
         await scheduler.tick(); await scheduler.tick();
         const status = await f.storage.repository.inspect(proposal_id);
-        const success = ['run', 'file', 'contract_file', 'contract_file_last_use', 'another_slot', 'same_source', 'known_protocol', 'pii_fields'].includes(scenario);
+        const success = ['run', 'file', 'file_known_protocol', 'contract_file', 'contract_file_last_use', 'another_slot', 'same_source', 'known_protocol', 'pii_fields', 'known_people'].includes(scenario);
         const attempted = success || scenario === 'protocol_fallback' || scenario === 'uncertain';
         expect(f.aiReceived, JSON.stringify({ status: status.execution_status, members: status.members })).toHaveLength(attempted ? 1 : 0);
-        if (attempted) expect(f.aiReceived[0]!.model).toBe('reviewed-model');
+        if (attempted) {
+          expect(f.aiReceived[0]!.model).toBe('reviewed-model');
+          expect(JSON.stringify(review.members[1]!.arguments.reviewed_request)).toContain('Today is the day this runs.');
+          expect(JSON.stringify(f.aiReceived[0])).toContain('Today is Friday 25 December 2026.');
+        }
         if (success && fileBacked) {
           expect(JSON.stringify(f.aiReceived[0])).toContain(bytes.toString('base64'));
           expect(f.mail!.getBytes).toHaveBeenCalledTimes(1);
@@ -1554,7 +1581,15 @@ describe('D-261 production preparation and owner-decision service', () => {
           expect(JSON.stringify(f.aiReceived[0])).toContain('HASH_STEP_00000001');
           expect(JSON.stringify(f.aiReceived[0])).not.toContain('Dana Whitfield');
         }
-        if (scenario === 'known_protocol') {
+        if (scenario === 'known_people') {
+          for (const request of [JSON.stringify(review.members[1]!.arguments.reviewed_request), JSON.stringify(f.aiReceived[0])]) {
+            expect(request).toContain('pii.Person1.dana');
+            expect(request).toContain('What Dana did. Max 2 sentences.');
+            expect(request).not.toContain('Whitfield');
+            expect(request).toContain('2026-12-31T15:05:00+01:00');
+          }
+        }
+        if (scenario.endsWith('known_protocol')) {
           expect(f.aiReceived[0]!.response_format).toBeUndefined();
           expect((f.aiReceived[0]!.messages as Array<{ role: string }>).some(message => message.role === 'system')).toBe(false);
         }
@@ -1615,6 +1650,54 @@ describe('D-261 production preparation and owner-decision service', () => {
         }
         expect(await f.block.listOpenAsks()).toHaveLength(0);
       } finally { socket.terminate(); await server.close(); }
+    });
+  it.each(['unset', 'set', 'set_and_only_there', 'set_with_its_interpreter', 'other_copy_changed', 'its_copy_changed',
+    'its_interpreter_changed', 'set_later', 'moved_later', 'cleared_later', 'given_other_folders'] as const)(
+    'an approval in advance is for the program a run starts, where the owner set it: %s', async scenario => {
+      const f = await fixture('ask', false, true, false, false, 'by_name');
+      const files = f.processFiles!;
+      vi.stubEnv('PATH', `${dirname(files.on_path)}${delimiter}${process.env.PATH}`);
+      const setTo = (path: string) => f.contracts.put(OWNER_TOOL_PATH_SCOPE, ['review-cli'], { binary: 'reviewed-tool', path });
+      if (!['unset', 'set_later', 'given_other_folders'].includes(scenario)) setTo(files.set);
+      if (scenario === 'set_and_only_there') rmSync(files.on_path);
+      const interpreter = join(dirname(files.set), 'reviewed-shell');
+      if (scenario.includes('interpreter')) {
+        writeFileSync(interpreter, '#!/bin/sh\nexec /bin/sh "$@"\n', { mode: 0o755 });
+        writeFileSync(files.set, readFileSync(files.set, 'utf8').replace('#!/bin/sh', '#!/usr/bin/env reviewed-shell'));
+      }
+      if (scenario === 'given_other_folders') {
+        const run = f.execution.cliInvocationExecutor!;
+        f.execution.cliInvocationExecutor = call => run({ ...call, path_after: ['/unreviewed'] });
+      }
+      const server = await startServer(0, { clientTokens: f.clients, preapprovalDeps: f.composed!.handlers });
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, { headers: { Authorization: `Bearer ${f.token.token_id}.${f.token.bearer}` } });
+      try {
+        await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+        const { proposal_id } = await ownerRpc<{ proposal_id: string }>(socket, 'preapproval.prepare', f.request());
+        const review = await ownerRpc<PreapprovalReview>(socket, 'preapproval.review', { proposal_id });
+        expect(review.coverage, JSON.stringify(review.uncovered)).toBe('complete');
+        await ownerRpc(socket, 'preapproval.decide', { proposal_id, expected_revision: review.revision,
+          review_digest: review.review_digest, challenge: review.challenge, decision: 'approve', request_id: randomUUID() });
+        if (scenario === 'other_copy_changed') appendFileSync(files.on_path, '# changed\n');
+        if (scenario === 'its_copy_changed') appendFileSync(files.set, '# changed\n');
+        if (scenario === 'its_interpreter_changed') appendFileSync(interpreter, '# changed\n');
+        if (scenario === 'set_later') setTo(files.set);
+        if (scenario === 'moved_later') setTo(files.on_path);
+        if (scenario === 'cleared_later') f.contracts.delete(OWNER_TOOL_PATH_SCOPE, ['review-cli']);
+        const plan = await f.storage.repository.loadExecution(review.future_execution_ref);
+        f.clock.now = plan.target.due_at!;
+        const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
+        await scheduler.tick(); await scheduler.tick();
+        const status = await f.storage.repository.inspect(proposal_id);
+        const ran = existsSync(files.cli_log) ? readFileSync(files.cli_log, 'utf8') : '';
+        const runs = ['unset', 'set', 'set_and_only_there', 'set_with_its_interpreter', 'other_copy_changed'].includes(scenario);
+        // Refused at the launch itself: the step before it has run.
+        const atLaunch = scenario === 'given_other_folders';
+        expect([status.execution_status, ran], JSON.stringify(status)).toEqual(runs
+          ? ['succeeded', `Reviewed CLI write, by the one ${scenario === 'unset' ? 'on the PATH' : 'where the owner set it'}\n`]
+          : [atLaunch ? 'partial' : 'invalidated', '']);
+        expect(f.received.map(call => call.url)).toEqual(runs ? ['/v1/items/a', '/v1/items/b'] : atLaunch ? ['/v1/items/a'] : []);
+      } finally { vi.unstubAllEnvs(); socket.terminate(); await server.close(); }
     });
   it.each(['send', 'send_websocket', 'send_stdio', 'stdio_changed_script', 'schema_before', 'schema_at_egress', 'account_at_egress', 'revoke_at_egress',
     'http_after_check', 'mcp_after_check', 'websocket_after_check', 'uncertain'] as const)(
@@ -1706,6 +1789,48 @@ describe('D-261 production preparation and owner-decision service', () => {
         expect(await f.block.listOpenAsks()).toHaveLength(0);
       } finally { socket.terminate(); await server.close(); }
     });
+  it('lists one saved email on the paired browser and Bridge only until it is decided, edited or discarded', async () => {
+    const f = await fixture('ask', false, true, true);
+    f.sources.recipes.save(JSON.parse(readFileSync('community/recipes/send-composed-mail.json', 'utf8')) as RecipeDefinition,
+      'recued-core', 'inline');
+    const server = await startServer(0, { clientTokens: f.clients, preapprovalDeps: f.composed!.handlers,
+      historyDeps: { listOpenAsks: () => f.block.listOpenAsks(), waitingReviews: f.composed!.waitingReviews } });
+    const sockets: WebSocket[] = [];
+    const connect = async (token: typeof f.token) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, { headers: { Authorization: `Bearer ${token.token_id}.${token.bearer}` } });
+      sockets.push(socket);
+      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+      return socket;
+    };
+    const waiting = async (socket: WebSocket) =>
+      (await ownerRpc<{ asks: import('@recued/contracts').ServerPendingAsk[] }>(socket, 'notification.pending_asks')).asks;
+    try {
+      const browser = await connect(f.token);
+      const bridge = await connect(await f.clients.issue({ client_kind: 'bridge', metadata: { instance_id: 'my-bridge' } }));
+      const unpaired = await connect(await f.clients.issue({ client_kind: 'bridge' }));
+      for (const action of ['approve', 'edit', 'discard']) {
+        const content = { sender_mail_instance: 'work', to: ['client@example.test'], subject: 'Private report', body: 'Hello' };
+        const draft = await ownerRpc<MailDraft>(browser, 'mail.drafts.create', { idempotency_key: 'draft-' + action, content });
+        const { proposal_id } = await ownerRpc<{ proposal_id: string }>(browser, 'preapproval.prepare', { ...f.request(),
+          idempotency_key: 'review-' + action, subject: { kind: 'mail_draft', draft_id: draft.draft_id, draft_revision: draft.revision } });
+        const rows = await waiting(browser);
+        expect(rows).toMatchObject([{ title: 'Approve: Send an email to client@example.test', text: expect.stringContaining('Subject: “Private report”.'),
+          options: [], owner_review: { proposal_id } }]);
+        expect(await waiting(bridge)).toEqual(rows);   // the owner's own paired screens read the same row
+        expect(await waiting(unpaired)).toEqual([]);
+        await expect(ownerRpc(bridge, 'preapproval.review', { proposal_id })).rejects.toThrow('preapproval_invalid_proof');
+        const args = { draft_id: draft.draft_id, expected_revision: draft.revision };
+        if (action === 'edit') await ownerRpc(browser, 'mail.drafts.update', { ...args, content: { ...content, body: 'Revised' } });
+        else if (action === 'discard') await ownerRpc(browser, 'mail.drafts.delete', args);
+        else await ownerRpc(browser, 'preapproval.decide', await f.decision(proposal_id));
+        expect(await waiting(browser)).toEqual([]);
+        expect(await waiting(bridge)).toEqual([]);
+      }
+      expect(await f.block.listOpenAsks()).toEqual([]);
+      expect(f.mail!.sent).toEqual([]);
+    } finally { for (const socket of sockets) socket.terminate(); await server.close(); }
+  });
+
   it.each(['owner', 'contract', 'changed'] as const)('saved draft uses the installed carrier, one review and independent ownership: %s', async actor => {
     const f = await fixture('ask', false, true, true); const mail = f.mail!;
     const carrier = JSON.parse(readFileSync('community/recipes/send-composed-mail.json', 'utf8')) as RecipeDefinition;
@@ -1879,7 +2004,9 @@ describe('D-261 production preparation and owner-decision service', () => {
       const review = await f.storage.repository.review(proposal.proposal_id, f.responder);
       expect(review.members.map(member => member.op_id)).toEqual(['core.mail.send', 'core.storage.data-file-read', 'test/catalog.item.write']);
       expect(review.members[0]!.required_child_ids).toEqual([review.members[1]!.member_id]);
-      expect(review.members[1]!.detail).toContain('text/plain');
+      // What a person reads about the file, and the checksum kept for the technical details.
+      expect(review.members[1]!.detail).toBe(`text/plain · ${file.size_bytes} B. With your yes, Recued keeps its own copy: later changes to the file do not reach it.`);
+      expect(review.members[1]!.resources.map(resource => resource.content_hash)).toEqual([`sha256:${file.blob_hash}`]);
       await f.storage.repository.decide({ proposal_id: review.proposal_id, expected_revision: review.revision, review_digest: review.review_digest,
         challenge: review.challenge, decision: 'approve', request_id: randomUUID() }, f.responder);
       expect(mail.fileCollection.delete(file.record_id)).toBe(true);

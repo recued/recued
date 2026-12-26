@@ -130,6 +130,10 @@ test('keeps a copy beside its source details and checks a lost creation reply wi
     await expect(form(page).getByLabel('Time', { exact: true })).toHaveValue('10:20'); await keep(page);
     const recovery = panel(page).getByRole('region', { name: 'Unfinished scheduled prompts', exact: true });
     await expect(recovery.getByRole('button', { name: 'Resume draft', exact: true })).toBeFocused();
+    const other = await f.seed({ title: saved.title });
+    await go(page, address(other));
+    await expect(card(page, other)).toBeVisible(); await expect(recovery).toHaveCount(0);
+    await go(page, address(saved));
     await recovery.getByRole('button', { name: 'Resume draft', exact: true }).click(); await expect(preview(page)).toContainText('Next runs');
     f.loseNextCreate(); await form(page).getByRole('button', { name: 'Create schedule', exact: true }).click();
     await expect(form(page).getByRole('button', { name: 'Check save', exact: true })).toBeEnabled();
@@ -137,7 +141,8 @@ test('keeps a copy beside its source details and checks a lost creation reply wi
     await page.reload(); await page.waitForFunction(() => window.__app?.ready === true); await searchDraft(page, 'Weekly Kestrel');
     await expect(form(page).getByLabel('Request to run', { exact: true })).toBeDisabled();
     await form(page).getByRole('button', { name: 'Check save', exact: true }).click(); await expect(form(page)).toHaveCount(0);
-    expect(f.creates).toEqual([request, request]); expect(f.scheduleCount()).toBe(2); expect(f.conversationCount()).toBe(2);
+    expect(f.creates).toEqual([request, request]); expect(f.scheduleCount()).toBe(3); expect(f.conversationCount()).toBe(3);
+    expect(request).not.toHaveProperty('copyOf');
     expect(await f.get(saved.schedule_id)).toMatchObject({ revision: 1, title: saved.title });
     expect(f.updates).toEqual([]); expect(f.runs()).toBe(0); expect(await stored(page)).toEqual([]);
   } finally { f.dispose(); }

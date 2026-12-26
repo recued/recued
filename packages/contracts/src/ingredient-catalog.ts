@@ -94,8 +94,10 @@ export interface AuthorizationProvenance {
    *  D-410 slice 1b earned seven more, one for each term that asks every time (`TERM_LIFT_REASONS`,
    *  `op-terms.ts`), and slice 2 one more, a standing tripwire's in a run nobody watches (`money_tripwire`,
    *  `op-tripwires.ts`); both are read everywhere through `isEveryTimeLiftReason`, so a term added there needs no edit
-   *  here. */
-  readonly lift_reason?: 'review_send' | 'review_commitment' | 'review_quote_signoff' | 'review_approval_workflow' | 'review_customer_payment' | 'quality' | 'ai_automation_cell' | EveryTimeLiftReason;
+   *  here.
+   *  D-419 slice 3 — `review_goal`: a goal's own turn would send or change something, which its owner answers each
+   *  time; nothing stands in for that either, so it is read wherever `ai_automation_cell` is. */
+  readonly lift_reason?: 'review_send' | 'review_commitment' | 'review_quote_signoff' | 'review_approval_workflow' | 'review_customer_payment' | 'quality' | 'ai_automation_cell' | 'review_goal' | EveryTimeLiftReason;
 }
 
 /** D-201 Slice 6B3 — the complete portable declaration for provider resource

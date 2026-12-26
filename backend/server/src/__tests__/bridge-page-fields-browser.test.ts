@@ -164,6 +164,35 @@ document.addEventListener('submit', event => {
 });
 </script></body></html>`;
 
+/** D-335 slice Z, D-423 P3c — fields the owner's secrets go into, on a site that marks none of them: one field, a password with a
+ *  "Show" button, a code in a row of boxes (one row hears `input`, one hears the keys), and a field too short for the code. Among
+ *  the boxes of two rows stands one more that nobody sees, as sites set it for robots. */
+const box = (row: string, n: number) => `<input id="${row}${n}" class="${row}" aria-label="Digit ${n}" maxlength="1" inputmode="numeric">`;
+const UNSEEN: Readonly<Record<string, string>> = { a: 'style="display:none"', k: 'aria-hidden="true"' };
+const row = (name: string) => [1, 2, 3, 0, 4, 5, 6].map((n) => (n > 0 ? box(name, n) : `<input id="${name}0" maxlength="1" inputmode="numeric" ${UNSEEN[name]}>`)).join('');
+const CODES = `<!doctype html><html><head><title>Confirm</title></head><body>
+<form><label>Security code <input id="code" name="code"></label></form>
+<form><label>Password <input id="pass" type="password" name="pass"></label><button type="button" id="show">Show</button></form>
+<form><fieldset><legend>Code from your bank</legend>${row('a')}</fieldset><label>Initial <input id="initial" maxlength="1"></label></form>
+<form><fieldset><legend>Code from your email</legend>${row('k')}</fieldset></form>
+<form><div>${[1, 2, 3].map((n) => `<span>${box('g', n)}</span>`).join('')}</div>-<div>${[4, 5, 6].map((n) => `<span>${box('g', n)}</span>`).join('')}</div></form>
+<form><label>Short <input id="short" maxlength="4"></label></form>
+<script>
+  document.querySelector('#show').addEventListener('click', () => { document.querySelector('#pass').type = 'text'; });
+  window.entered = {};
+  for (const name of ['a', 'k', 'g']) {
+    const boxes = [...document.querySelectorAll('.' + name)];
+    const took = () => { window.entered[name] = boxes.map(one => one.value).join(''); };
+    boxes.forEach((one, at) => {
+      if (name !== 'k') one.addEventListener('input', () => { if (one.value) boxes[at + 1]?.focus(); took(); });
+      else one.addEventListener('keydown', event => {
+        if (!/^\\d$/.test(event.key)) return;
+        event.preventDefault(); one.value = event.key; boxes[at + 1]?.focus(); took();
+      });
+    });
+  }
+</script></body></html>`;
+
 const OWNER = '<!doctype html><html data-recued-owner-surface><body><input id="draft" value="pending review"></body></html>';
 
 const PATHS = ['ordinary', 'reviewed'] as const;
@@ -207,7 +236,7 @@ describe('Bridge field read and write in real Chrome', () => {
       response.writeHead(200, { 'content-type': 'text/html',
         ...(request.url === '/enforce-form-policy' ? { 'content-security-policy': "form-action 'none'" } : {}),
         ...(request.url === '/report-form-policy' ? { 'content-security-policy-report-only': "form-action 'none'" } : {}) });
-      const pages: Record<string, string> = { '/owner': OWNER, '/clicks': CLICKS, '/tracked': TRACKED, '/submitters': SUBMITTERS };
+      const pages: Record<string, string> = { '/owner': OWNER, '/clicks': CLICKS, '/tracked': TRACKED, '/submitters': SUBMITTERS, '/codes': CODES };
       if (request.url === '/popup-holder') {
         response.end('<!doctype html><h1>Waiting for submission</h1>');
         return;
@@ -1114,6 +1143,73 @@ describe('Bridge field read and write in real Chrome', () => {
     expect((await fill('#locked', 'changed')).error).toMatchObject({ code: 'value_not_applied',
       message: 'The page put back what the field held, so the value did not go in.' });
   });
+
+  /** A field of `/codes` filled by its page, as a sequence's step fills it, and what a read of the page shows afterwards. */
+  const typing = async () => {
+    const opened = await open('ordinary', '/codes');
+    const page = String((await opened.send('inspect', {})).outputs!.page);
+    const types = (id: string, value: string, secret?: string) =>
+      opened.send('fill', { page, selector: `#${id}`, value, ...(secret !== undefined ? { secret } : {}) });
+    const shown = async (id: string) => {
+      const html = String((await opened.send('inspect', { page })).outputs!.html);
+      return / value="([^"]*)"/.exec(new RegExp(`<input[^>]*\\bid="${id}"[^>]*>`).exec(html)?.[0] ?? html)?.[1];
+    };
+    const held = (ids: readonly string[]) => Promise.all(ids.map((id) => opened.page.locator(`#${id}`).inputValue()));
+    const entered = () => opened.page.evaluate(() => (window as unknown as { entered: Record<string, string> }).entered);
+    return { ...opened, handle: page, types, shown, held, entered };
+  };
+  const ROW = (name: string) => [1, 2, 3, 4, 5, 6].map((n) => `${name}${n}`);
+
+  it('⛔ a secret typed into a field its site does not mark: a read shows that it is filled, never with what', async () => {
+    const { types, shown, held, send, handle, page, click } = await typing();
+    expect(await types('code', '732657', 'sign-in code')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect([await held(['code']), await shown('code')]).toEqual([['732657'], '•••']);
+    expect(await send('read_dom', { page: handle, selector: '#code' })).toMatchObject({ status: 'error', error: { code: 'field_protected' } });
+    expect(pageContentOf(await send('inspect', { page: handle }))).not.toContain('732657');
+    // A password stays hidden when the site shows it.
+    expect(await types('pass', 'Fjord&2026', 'password')).toMatchObject({ status: 'ok' });
+    await click('#show');
+    expect(await page.locator('#pass').getAttribute('type')).toBe('text');
+    expect([await held(['pass']), await shown('pass')]).toEqual([['Fjord&2026'], '•••']);
+    expect(pageContentOf(await send('inspect', { page: handle }))).not.toContain('Fjord');
+  }, 60_000);
+
+  it('what the app typed itself reads as before', async () => {
+    const { types, shown } = await typing();
+    expect(await types('code', '732657')).toMatchObject({ status: 'ok' });
+    expect(await shown('code')).toBe('732657');
+    expect(await types('initial', 'Marie')).toMatchObject({ status: 'ok' });
+    expect(await shown('initial')).toBe('M');
+  }, 60_000);
+
+  it.each(['a', 'k', 'g'])('⛔ a code goes into a row of boxes one sign each, and none of it is read back (row %s)', async (name) => {
+    const { types, shown, held, entered, send, handle } = await typing();
+    expect(await types(`${name}1`, '732657', 'sign-in code')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect([await held(ROW(name)), (await entered())[name]]).toEqual([['7', '3', '2', '6', '5', '7'], '732657']);
+    expect(await Promise.all(ROW(name).map(shown))).toEqual(Array(6).fill('•••'));
+    expect(pageContentOf(await send('inspect', { page: handle }))).not.toMatch(/value="\d"/);
+    expect(await held(['initial', ...(name in UNSEEN ? [`${name}0`] : [])])).toEqual(name in UNSEEN ? ['', ''] : ['']);
+  }, 60_000);
+
+  it('the row is filled from its first box whichever box a step names, and the app reads what it typed there itself', async () => {
+    const { types, shown, held } = await typing();
+    expect(await types('a3', '482-915')).toMatchObject({ status: 'ok' });
+    expect([await held(ROW('a')), await Promise.all(ROW('a').map(shown))]).toEqual([['4', '8', '2', '9', '1', '5'], ['4', '8', '2', '9', '1', '5']]);
+  }, 60_000);
+
+  it('⛔ a code its field or its boxes cannot hold is refused before anything is typed, never cut', async () => {
+    const { types, held } = await typing();
+    expect((await types('a1', '73265718', 'sign-in code')).error).toMatchObject({ code: 'value_not_applied',
+      message: 'The page takes 6 signs in boxes of one here, and the text has 8. Nothing was typed.' });
+    expect((await types('short', '732657', 'sign-in code')).error).toMatchObject({ code: 'value_not_applied',
+      message: 'This field takes 4 signs, and the text has 6. Nothing was typed.' });
+    expect((await types('initial', '732657', 'sign-in code')).error).toMatchObject({ code: 'value_not_applied',
+      message: 'The page takes one sign here, and the text has 6. Nothing was typed.' });
+    expect(await held([...ROW('a'), 'short', 'initial'])).toEqual(Array(8).fill(''));
+    // A password too long for its field goes in cut, as by hand: its site cut it when the owner set it.
+    expect(await types('short', 'Fjord&2026', 'password')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await held(['short'])).toEqual(['Fjor']);
+  }, 60_000);
 
   it('refuses to read or fill the owner client, and leaves it untouched', async () => {
     const { read, fill, page } = await open('ordinary', '/owner');

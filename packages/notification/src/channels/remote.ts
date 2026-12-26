@@ -539,7 +539,7 @@ export const createRemoteChannel = (
       await keep(ask_id);
     },
 
-    async closeAsk(ask_id, note) {
+    async closeAsk(ask_id, note, close) {
       // D-158 P3 — a prompt an earlier process sent is known by its record.
       await loaded;
       const entry = delivered.get(ask_id);
@@ -568,8 +568,10 @@ export const createRemoteChannel = (
         recipient: credential.recipient,
         token: credential.token,
         vendor_message_id: entry.vendor_message_id,
-        // D-343 — why it closed with no answer, beneath what the owner was asked.
-        text: note !== undefined && note.trim() !== '' ? `${entry.close_text}\n\n${note.trim()}` : entry.close_text,
+        // D-343 — how it was answered, beneath what the owner was asked; 2026-12-24 — why it closed with no answer,
+        // above it: beneath a long question it was the last thing read.
+        text: note === undefined || note.trim() === '' ? entry.close_text
+          : close?.unanswered === true ? `${note.trim()}\n\n${entry.close_text}` : `${entry.close_text}\n\n${note.trim()}`,
       });
     },
 

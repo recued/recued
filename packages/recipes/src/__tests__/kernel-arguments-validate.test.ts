@@ -6,6 +6,22 @@ const recipe = (step: Record<string, unknown>) => ({ recipe_id: 'typed-kernel', 
   steps: [{ id: 'result', ...step }] as Record<string, unknown>[], prefetch_steps: [], output: { render: [{ type: 'json', source: 'step.result' }] } });
 const findings = (body: unknown) => validateRecipe(body).issues.filter(issue => issue.code.startsWith('kernel_argument_'));
 describe('explicit kernel argument admission', () => {
+  it('checks literal work fields in op and ingredient steps without closing nested data or dynamic keys', () => {
+    const body = recipe({ op: 'core.work-entity.booking.update', args: {
+      id: 'booking', status: 'confirmed', source_extension_blob: { status: 'local' }, '{{config.key}}': 'later',
+    } });
+    Object.assign(body, {
+      prefetch_steps: [{ id: 'edit', ingredient: 'core-note-update', input: { id: 'note', titl: 'New' } }],
+      trigger_steps: [{ id: 'offer', op: 'core.work-entity.commitment.propose', args: { title: 'Call back' } }],
+    });
+    expect(findings(body)).toMatchObject([
+      { code: 'kernel_argument_unknown', path: 'steps[0].args.status', message: expect.stringMatching(/status.*lifecycle_state/) },
+      { path: 'prefetch_steps[0].input.titl', message: expect.stringMatching(/titl.*title/) },
+      { path: 'trigger_steps[0].args.title', message: expect.stringMatching(/title.*statement/) },
+    ]);
+    expect(findings(recipe({ ingredient: 'project-update', input: { id: 'project', clear_parent_project: true } }))).toEqual([]);
+    expect(findings(recipe({ op: 'core.work-entity.asset.update', args: { id: 'asset', status: 'active' } }))).toEqual([]);
+  });
   it('rejects missing required arguments and wrong literal types in every step phase', () => {
     for (const group of ['steps', 'prefetch_steps', 'trigger_steps']) for (const args of [{}, { source: 42 }, null]) {
       const body = recipe({ op: 'core.storage.csv.inspect', args }); Object.assign(body, { steps: [], [group]: [{ id: 'result', op: 'core.storage.csv.inspect', args }] });

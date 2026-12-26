@@ -14,7 +14,7 @@ import type {
   SessionGrantView,
 } from '@recued/contracts';
 import { RUN_ANCHOR_STATUSES } from '@recued/contracts';
-import { formatClientDateTime } from '@recued/ui-shared';
+import { clientTimeHtml, formatClientDateTime } from '@recued/ui-shared';
 
 import {
   LOGS_ROUTE_ACTIVE_ATTR,
@@ -292,6 +292,8 @@ const mountRoute = (overrides: {
   getCaller?: RunsGetCaller;
   initialRunId?: string;
   initialRecipeId?: string;
+  initialContractId?: string;
+  contractNamesCaller?: Parameters<typeof bootstrapLogsRoute>[0]['contractNamesCaller'];
   chatReturn?: ChatPlanAddress;
   receptionReturn?: string;
   workspaceReturn?: RunReviewWorkspace;
@@ -344,6 +346,8 @@ const mountRoute = (overrides: {
     ...(overrides.initialRunId !== undefined
       ? { initialRunId: overrides.initialRunId }
       : {}),
+    ...(overrides.initialContractId !== undefined ? { initialContractId: overrides.initialContractId } : {}),
+    ...(overrides.contractNamesCaller !== undefined ? { contractNamesCaller: overrides.contractNamesCaller } : {}),
     ...(overrides.initialRecipeId !== undefined
       ? { initialRecipeId: overrides.initialRecipeId }
       : {}),
@@ -449,7 +453,9 @@ describe('D-174 P5 - Runs route', () => {
     );
     expect(shell.innerHTML).toContain('approval requested');
     expect(shell.innerHTML).toContain(formatClientDateTime(NOW - 1_000));
-    expect(shell.innerHTML).not.toContain(new Date(NOW - 1_000).toISOString());
+    // The machine's own form stands in the tag alone, never as text; the second is in the title.
+    expect(shell.innerHTML.replace(/<[^>]*>/g, '')).not.toContain(new Date(NOW - 1_000).toISOString());
+    expect(shell.innerHTML).toContain(clientTimeHtml(NOW - 1_000));
     // R17 — per-row provenance / recipe / approval links moved OUT of the
     // (scannable) table into the detail pane; the feed carries none.
     expect(shell.innerHTML).not.toContain('Audit detail');
@@ -1017,6 +1023,48 @@ describe('D-174 P5 - Runs route', () => {
     expect(summary.detail).toBe('The run stopped to ask boss@acme.test to approve its next action ("The boss\'s yes"). '
       + 'Nothing else has run. The reply from boss@acme.test could not be read as an answer: “Approve it, thanks”; they can '
       + 'reply again with just Approve or Do not approve.');
+  });
+
+  it('a run held for a colleague who wrote back names no time limit, and says what the owner can do (2026-12-25)', () => {
+    const summary = projectRunOutcomeSummary({
+      ...runDetail('awaiting_peer', 'approval-requested', { errors: [] }),
+      waiting_for: {
+        ask_id: 'ask-person-1', run_id: 'run-1', ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create',
+        check_id: 'boss', name: 'The boss\'s yes', from: ['boss@acme.test'], details: [],
+        asked_at: NOW - 90_000_000, expires_at: NOW - 3_600_000, wrote_back_at: NOW - 80_000_000, delivered: ['boss@acme.test'],
+        unread_reply: { by: 'boss@acme.test', at: NOW - 80_000_000, text: 'Why 400? The contract says 350.' },
+      },
+    });
+    expect(summary.detail).toBe('The run stopped to ask boss@acme.test to approve its next action ("The boss\'s yes"). '
+      + 'Nothing else has run. boss@acme.test wrote back: “Why 400? The contract says 350.”.');
+    expect(summary.nextStep).toBe('It carries on by itself once they reply with just Approve, with no time limit. If they asked you '
+      + 'something, answer them yourself, then remind them in Approvals. To stop waiting, cancel it in Approvals. You cannot '
+      + 'answer in their place.');
+  });
+
+  it('an app\'s run its contract keeps from the owner\'s data names the switch and where it is, before it starts or at a step', () => {
+    const refused = (message: string, details: Record<string, unknown> = {}) => projectRunOutcomeSummary(
+      runDetail('failed', 'allowed', { errors: [{ ...recipeError(), message, details }] }));
+    const fence = (path: string) => "Gateway refused dispatch — preflight admission probe denied tool 'mail-send' "
+      + `(scope_not_in_restrictions: path '${path}' not matched by any of [connection.*, data.enrichment.*])`;
+    const turnOn = 'To allow it, turn on “Your mail” for that contract, under Actions on the Contracts page.';
+
+    // Refused before it started: the app read only that it is not available for its contract.
+    const before = refused('"Send a composed email" is not available for this contract.', { needs: ['data.mail'] });
+    expect(before).toMatchObject({ tone: 'danger', title: 'Not allowed', nextStep: turnOn,
+      detail: 'The recipe needs “Your mail”, which the app\'s contract has turned off, so the run did not start.' });
+    // At a step only some of its runs reach: the ones before it have run.
+    const atItsStep = refused(fence('data.mail'));
+    expect(atItsStep).toMatchObject({ title: 'Not allowed', nextStep: turnOn,
+      detail: 'A step it took needs “Your mail”, which the app\'s contract has turned off, so that step was not sent.'
+        + ' Earlier steps may already have changed things.' });
+    expect(refused('x', { needs: ['data.mail', 'data.file'] })).toMatchObject({
+      detail: 'The recipe needs “Your mail” and “Your files”, which the app\'s contract has turned off, so the run did not start.',
+      nextStep: 'To allow it, turn on “Your mail” and “Your files” for that contract, under Actions on the Contracts page.' });
+    expect(refused("'core.storage.data-file-read' is not available for this contract.").nextStep)
+      .toBe('To allow it, turn on “Read a received file” for that contract, under Actions on the Contracts page.');
+    // Data no switch covers reads as any other refusal does.
+    expect(refused(fence('data.time')).nextStep).toBe('Read the error below. To allow it, change that contract on the Contracts page.');
   });
 
   it('uses structured termination, permission, and CLI causes instead of a generic failed outcome', () => {
@@ -2585,6 +2633,53 @@ describe('R17 — Active peek-strip (default #logs view)', () => {
   });
 });
 
+// 2026-12-25 — "Recent activity → Log" on an app's page opened everyone's runs.
+describe('Logs opened from a contract’s page (#logs/contract/<id>)', () => {
+  const contractNamesCaller = async () => ({ contracts: [
+    { contract_id: 'door_alpha', display_name: 'Morning Helper' }, { contract_id: 'door_beta', display_name: 'Desk <Phone>' },
+  ] });
+
+  it('lists only what that one started, says whose runs they are, and lets go of it', async () => {
+    const calls: ExecutionListQuery[] = [];
+    const listCaller = vi.fn<RunsListCaller>(async (query) => {
+      calls.push(query);
+      return { runs: [runRow()], ...(query.contract_id === undefined ? {} : { contract_id: query.contract_id }) };
+    });
+    const replaceState = vi.fn();
+    const rig = mountRoute({ listCaller, initialContractId: 'door_alpha', contractNamesCaller, replaceState });
+    await rig.route.whenLoaded();
+    expect(calls).toEqual([{ limit: 25, contract_id: 'door_alpha' }]);
+    const shell = rig.root.children[0]!;
+    expect(shell.innerHTML).toContain('1 loaded run by Morning Helper');
+    expect(shell.innerHTML).toContain('<option value="door_alpha" selected>Morning Helper</option>');
+    expect(shell.innerHTML).toContain('<option value="door_beta">Desk &lt;Phone&gt;</option>');
+    clickLogsAction(shell, 'clear-filters');
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toEqual({ limit: 25 });
+    expect(replaceState).toHaveBeenCalledWith(null, '', '#logs');
+    await vi.waitFor(() => expect(shell.innerHTML).toContain('1 loaded run ·'));
+    expect(shell.innerHTML).toContain('<option value="" selected>Anyone</option>');
+    rig.route.dispose();
+  });
+
+  it('never shows everyone’s runs as that one’s, when the server does not know the filter', async () => {
+    const rig = mountRoute({ listCaller: vi.fn<RunsListCaller>(async () => ({ runs: [runRow()] })), initialContractId: 'door_alpha', contractNamesCaller });
+    await rig.route.whenLoaded();
+    expect(rig.route.getRuns()).toEqual([]);
+    expect(rig.route.getLoadErrors().feed).toBe('This server is too old to show who ran what. Update it, or press Clear filters to see all runs.');
+    rig.route.dispose();
+  });
+
+  it('has no such field where Logs is opened by itself', async () => {
+    const names = vi.fn(contractNamesCaller);
+    const rig = mountRoute({ listCaller: vi.fn<RunsListCaller>(async () => ({ runs: [runRow()] })) });
+    await rig.route.whenLoaded();
+    expect(rig.root.children[0]!.innerHTML).not.toContain('Run by');
+    expect(names).not.toHaveBeenCalled();
+    rig.route.dispose();
+  });
+});
+
 describe('D-181 slice 5b — error_category chip', () => {
   it('renders the failed/killed error_category chip on feed rows', async () => {
     const listCaller = vi.fn<RunsListCaller>(async () => ({
@@ -2687,6 +2782,11 @@ describe('D-182 — cli failure render', () => {
     expect(html).toContain('earlier tool output trimmed'); // truncation note
     // The structured cli_failure renders; the sibling raw details key does NOT.
     expect(html).not.toContain('super-secret-token');
+    // What went wrong comes first, in words. The step, the action and the code stand under it in small print.
+    const error = html.slice(html.indexOf("exited with code 1</strong>")).replace(/<[^>]*>/gu, ' ').replace(/\s+/gu, ' ');
+    expect(html).toContain("<strong>cli tool &#39;docling&#39; exited with code 1</strong>");
+    expect(error).toMatch(/step transcribe action recued-core\.docling\.document\.to_markdown .*CLI_TOOL_FAILED/u);
+    expect(html).not.toMatch(/error \/ CLI_TOOL_FAILED|retryable (?:true|false)|step n\/a/u);
     rig.route.dispose();
   });
 
@@ -3326,8 +3426,9 @@ describe('Run review workspace continuity', () => {
     expect(html).toContain('Back to history');
     expect(html).toContain('Approvals and decisions');
     expect(html).toContain('Initiated by');
-    expect(html).toContain('Trigger source');
     expect(html).toContain('<details class="logs-technical" data-recued-logs-technical="run-1">');
+    // How a run was started is a code ("extension_ws"): it stands in the fold, and "Initiated by" says it in words.
+    expect(html.indexOf('Trigger source')).toBeGreaterThan(html.indexOf('data-recued-logs-technical-toggle'));
     expect(html).not.toContain('data-recued-logs-filter=');
     expect(html).not.toContain('<table class="logs-table"');
     expect(html).not.toContain('SECRET_OUTPUT_SHOULD_NOT_RENDER');

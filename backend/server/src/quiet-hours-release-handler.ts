@@ -12,7 +12,7 @@
  *
  *  Spec: internal design notes D-269 steps 4–5 + REV 20. */
 
-import { renderQuietHoursDigest, type QuietHoursDigest } from '@recued/contracts';
+import { isQuietHoursDigestEmpty, renderQuietHoursDigest, type QuietHoursDigest } from '@recued/contracts';
 
 export interface QuietHoursReleaseDeps {
   /** D-158's boot sweep, reused verbatim. ⛔ An approval held by quiet hours is
@@ -35,12 +35,18 @@ export interface QuietHoursReleaseDeps {
  *  re-sent yet.
  *
  *  ⛔ BOTH ARE BEST-EFFORT AND INDEPENDENT. A re-delivery failure must not cost
- *  the card, and a card that cannot be delivered must not take the housekeeping
- *  cycle with it — the same contract as every other `notify`. */
+ *  the card, and a card that cannot be delivered must not take the minute's
+ *  reminders with it — the same contract as every other `notify`.
+ *
+ *  ⛔ AND A NIGHT WITH NO DEADLINE STILL RE-DELIVERS (2026-12-24). This was called
+ *  only when there was a card to send, so an approval held on any other night
+ *  waited for a restart. An empty card is not sent: "nothing happened", every
+ *  morning, is the message an owner switches off. */
 export const buildQuietHoursReleaseHandler = (
   deps: QuietHoursReleaseDeps,
 ): ((digest: QuietHoursDigest) => void) => (digest) => {
   void deps.recoverPendingAsks().catch(() => { /* best-effort */ });
+  if (isQuietHoursDigestEmpty(digest)) return;
   void deps.notify({
     title: 'While you were away',
     text: deps.timeZone === undefined

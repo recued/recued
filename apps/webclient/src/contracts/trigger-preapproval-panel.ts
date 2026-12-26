@@ -384,6 +384,9 @@ export const mountTriggerPreapprovalPanel = (options: {
       }
       if (whole || offerable.length === 0) return asking.length > 0 ? form : null;
       form.appendChild(el('p', 'tpa-asks', 'Every time it runs, until you turn it off. A change to the recipe asks you again.'));
+      if (choice.email_starts_it === true) {
+        form.appendChild(el('p', 'tpa-asks', 'An email starts it. When Recued cannot confirm who sent the email, it asks you all the same.'));
+      }
       const wholeId = `grant:${choice.recipe_id}`;
       const wholeActions = el('div', 'tpa-actions');
       const allow = button(wholeId, TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR, 'tpa-primary', 'Allow without asking', () => {

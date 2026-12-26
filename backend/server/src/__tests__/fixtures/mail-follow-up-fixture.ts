@@ -14,6 +14,7 @@ export const MAIL_FOLLOW_UP_NOW = Date.parse('2026-11-23T18:00:00Z');
 export const createMailFollowUpFixture = (ownerToken: () => string = () => 'paired-owner', tasks?: Parameters<typeof createMailFollowUpService>[0]['tasks'],
   /** D-410 slice 12a — whether the mailbox's AI automation holds a watch it was given (ruling 29). */
   opts: {
+    readonly privateDraftAllowed?: Parameters<typeof createMailFollowUpService>[0]['privateDraftAllowed'];
     readonly automationHolds?: Parameters<typeof createMailFollowUpService>[0]['automationHolds'];
     readonly automationFor?: Parameters<typeof createMailFollowUpService>[0]['automationFor'];
     readonly automationSent?: Parameters<typeof createMailFollowUpService>[0]['automationSent'];
@@ -56,6 +57,8 @@ export const createMailFollowUpFixture = (ownerToken: () => string = () => 'pair
       get lastInboundSyncAt() { return inboundSyncAt; } };
   };
   const makeService = () => createMailFollowUpService({ store, mailbox,
+    privateDraftAllowed: (token, mailbox, operation) => allowed && token === ownerToken()
+      && (opts.privateDraftAllowed?.(token, mailbox, operation) ?? true),
     ...(tasks ? { tasks } : {}),
     ...(opts.automationHolds ? { automationHolds: opts.automationHolds } : {}),
     ...(opts.automationFor ? { automationFor: opts.automationFor } : {}),

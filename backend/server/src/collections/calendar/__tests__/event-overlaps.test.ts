@@ -10,8 +10,9 @@ import { createBlobStore } from '../../../storage/blob-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../storage/work-entity-store.js';
 import { createInstanceStore } from '../../instance-store.js';
 import { createCalendarCollection, type CalendarCollection } from '../calendar-collection.js';
+import { CALENDAR_MAX_LIST_LIMIT } from '../calendar-table.js';
 import { createLocalCalendarProvider, LOCAL_CALENDAR_CAPS } from '../local-provider.js';
-import { readBookingCalendarConflicts, readCalendarAvailability, readCalendarOverlaps } from '../event-overlaps.js';
+import { readBookingCalendarConflicts, readCalendarAvailability, readCalendarClashes, readCalendarOverlaps } from '../event-overlaps.js';
 
 const NOW = Date.parse('2026-11-01T09:00:00Z');
 const input: CalendarOverlapRequest = { start_at: NOW, end_at: NOW + 3_600_000, timezone: 'America/Los_Angeles', is_all_day: false };
@@ -219,4 +220,51 @@ it('finds an Outlook conflict synced after confirmation and clears it when the s
     expect(review().conflicts).toEqual([]);
     expect(work.readBooking(booking.id)).toEqual(booking);
   } finally { collections.set('unreadable', missing); }
+});
+
+const HOUR = 3_600_000;
+const weeks = (count: number) => Array.from({ length: count }, (_, week) => ({ start_at: NOW + week * 7 * DAY_MS, end_at: NOW + week * 7 * DAY_MS + HOUR }));
+
+it('finds what holds each date of a repeat, soonest first, and says which dates', async () => {
+  add('work', true);
+  await seed('work', 'third week', { start_at: NOW + 14 * DAY_MS + 60_000, end_at: NOW + 14 * DAY_MS + 120_000 });
+  await seed('local', 'first week', { start_at: NOW - HOUR, end_at: NOW + 1 });
+  await seed('local', 'away', { start_at: NOW + 6 * DAY_MS, end_at: NOW + 22 * DAY_MS });
+  await seed('local', 'between dates', { start_at: NOW + DAY_MS, end_at: NOW + DAY_MS + HOUR });
+  await seed('local', 'ends at the start', { start_at: NOW - HOUR, end_at: NOW });
+  await seed('local', 'ends as the second week starts', { start_at: NOW + 7 * DAY_MS - HOUR, end_at: NOW + 7 * DAY_MS });
+  await seed('local', 'starts as the second week ends', { start_at: NOW + 7 * DAY_MS + HOUR, end_at: NOW + 7 * DAY_MS + 2 * HOUR });
+  await seed('local', 'no length', { start_at: NOW + 60_000, end_at: NOW + 60_000 });
+  expect(readCalendarClashes(deps(), { dates: weeks(4) }).map(({ slug, summary, on }) => [slug, summary, on])).toEqual([
+    ['local', 'first week', [0]], ['local', 'away', [1, 2, 3]], ['work', 'third week', [2]]]);
+  expect(readCalendarClashes(deps(), { dates: [] })).toEqual([]);
+});
+
+it('leaves out the event being moved with its copies, and every event that holds no time', async () => {
+  add('work', true);
+  await seed('local', 'moved', { ical_uid: 'shared' }); await seed('work', 'its copy', { ical_uid: 'shared' });
+  await seed('local', 'free', { availability: 'free' }); await seed('local', 'called off', { status: 'cancelled' });
+  await seed('local', 'all day', { is_all_day: true, start_at: Date.UTC(2026, 10, 1), end_at: Date.UTC(2026, 10, 2) });
+  await seed('work', 'declined', { attendees: [{ email: 'me@example.com', is_self: true, response_status: 'declined' }] });
+  await seed('work', 'someone else declined', { attendees: [{ email: 'ana@example.com', response_status: 'declined' }] });
+  await seed('local', 'mine', { marked_private: true });
+  const found = readCalendarClashes(deps(), { dates: weeks(1), exclude: { slug: 'local', source_id: 'moved' } });
+  expect(found.map(({ summary, marked_private }) => [summary, marked_private])).toEqual([['mine', true], ['someone else declined', undefined]]);
+  // Nothing moved: the event and its copy are one.
+  expect(readCalendarClashes(deps(), { dates: weeks(1) }).filter(({ summary }) => /moved|copy/u.test(summary))).toHaveLength(1);
+  // One with no UID has no copies to know, and still is not in its own way.
+  await seed('local', 'no uid', { ical_uid: '', start_at: NOW + 60_000 });
+  expect(readCalendarClashes(deps(), { dates: weeks(1), exclude: { slug: 'local', source_id: 'no uid' } }).map(({ summary }) => summary)).not.toContain('no uid');
+});
+
+it('reads past one page, adds bookings, and a calendar or Bookings that cannot be read leaves the rest', async () => {
+  const many = CALENDAR_MAX_LIST_LIMIT + 30;
+  for (let i = 0; i < many; i++) await seed('local', `e${i}`, { start_at: NOW + i, end_at: NOW + HOUR });
+  const booking = vi.fn(() => [{ id: 'b', title: 'Haircut', start_at: NOW + 5000, end_at: NOW + HOUR }]);
+  const all = readCalendarClashes(deps(), { dates: weeks(1) }, booking as never);
+  expect(all).toHaveLength(many + 1);
+  expect(all.at(-1)).toEqual({ summary: 'Haircut', start_at: NOW + 5000, end_at: NOW + HOUR, on: [0] });
+  const broken = add('broken', true);
+  vi.spyOn(broken.table, 'listBusy').mockImplementation(() => { throw new Error('unreadable'); });
+  expect(readCalendarClashes(deps(), { dates: weeks(1) }, () => { throw new Error('no table'); })).toHaveLength(many);
 });

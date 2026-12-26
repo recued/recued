@@ -2,6 +2,7 @@ import { canonicalizeEmail, isContactAnnualDate, isMailboxAddress, isMentionOnly
   type ContactAdditionalIdentifiers, type ContactMailAutomationAddress, type ContactRecord, type ContactStopListAddress,
   type ContactStopListEntry, type MailingAddress } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
+import { fileNameOf } from '../shell/file-name.js';
 
 export interface ContactQuickValue { key: string; kind: 'email' | 'phone' | 'address'; value: string }
 export interface ContactQuickActionState {
@@ -180,10 +181,8 @@ export const createContactVCard = (contact: ContactRecord, identifiers?: Contact
     lines.push(date ? `${key}:${date}` : `${key};VALUE=text:${escapeVCardText(value)}`);
   }
   lines.push('END:VCARD');
-  const safeName = Array.from(name.normalize('NFKC').replace(/[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu, ' ').replace(/\s+/gu, ' ').trim())
-    .slice(0, 60).join('').replace(/[. ]+$/u, '');
   return { content: lines.map(foldVCardLine).join('\r\n') + '\r\n',
-    filename: safeName ? `contact-${safeName}.vcf` : 'contact.vcf', mime_type: 'text/vcard;charset=utf-8' };
+    filename: fileNameOf('contact', [name], 'vcf'), mime_type: 'text/vcard;charset=utf-8' };
 };
 
 export { copyText as copyContactText } from '../shell/copy-text.js';

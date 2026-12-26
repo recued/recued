@@ -337,6 +337,15 @@ describe('handleMirrorSearch — files branch (Fork B)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // 2026-12-25 — "Prepare a photo for delivery" keeps a cleaned IMG_0412.jpg beside the owner's, which has the place in it.
+  it('⛔ tells a file Recued made from the owner\'s file of the same name', async () => {
+    const yours = casRecord(`file:${'a'.repeat(32)}`, 'IMG_0412.jpg', NOW - 1000), cleaned = casRecord(`file:${'b'.repeat(32)}`, 'IMG_0412.jpg', NOW);
+    cleaned.hot_fields.origin = 'tool_output';
+    const { results } = await handleMirrorSearch({ registry: registryOf(fakeFileCollection('received', [yours, cleaned])), fileMetaStore: store }, { kind: 'files', query: 'img_0412' });
+    expect(Object.fromEntries(results.map((r) => [r.entity_id, r.sublabel]))).toEqual({
+      [`file:${yours.record_id}`]: undefined, [`file:${cleaned.record_id}`]: 'Made by Recued' });
+  });
+
   it('surfaces a remote mirror row (reversible file:remote id + path sublabel) alongside CAS', async () => {
     const registry = registryOf(
       fakeFileCollection('received', [casRecord('file:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'Roadmap-local.txt', NOW - 1000)]),

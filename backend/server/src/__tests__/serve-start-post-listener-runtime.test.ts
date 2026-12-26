@@ -20,6 +20,8 @@ const runtimeMocks = vi.hoisted(() => ({
   startPostHousekeepingTail: vi.fn(),
   buildSellerAccessReconcileDepsIfReady: vi.fn(),
   wireReminderDelivery: vi.fn(),
+  wireCalendarAlerts: vi.fn(),
+  wireWorkReminders: vi.fn(),
 }));
 
 vi.mock('../serve/wrap-peer-cache.js', () => ({
@@ -69,6 +71,8 @@ vi.mock('../composition/bin/wire-pro-cert-enrollment.js', () => ({
 // D-324 — the reminder minute service builds its store over `db`, a tag here.
 vi.mock('../composition/bin/wire-reminders.js', () => ({
   wireReminderDelivery: runtimeMocks.wireReminderDelivery,
+  wireCalendarAlerts: runtimeMocks.wireCalendarAlerts,
+  wireWorkReminders: runtimeMocks.wireWorkReminders,
 }));
 
 vi.mock('../seller/access-reconcile-deps.js', () => ({
@@ -109,6 +113,8 @@ beforeEach(() => {
   runtimeMocks.startPostHousekeepingTail.mockReset();
   runtimeMocks.buildSellerAccessReconcileDepsIfReady.mockReset();
   runtimeMocks.wireReminderDelivery.mockReset();
+  runtimeMocks.wireCalendarAlerts.mockReset();
+  runtimeMocks.wireWorkReminders.mockReset();
 });
 
 /** ⛔⛔ `composeProCertEnrollment` IS MOCKED, AND FINDING THE RIGHT SEAM TOOK
@@ -156,6 +162,8 @@ const makeOptions = (
     storage: {
       db: { tag: 'db' },
       recipeStore: { tag: 'recipe-store', size: vi.fn(() => 3) },
+      // The Records outbox drain reads its pending deliveries each pass: none.
+      recordsStore: { listPendingDeliveries: vi.fn(() => []) },
       eventBus: { tag: 'event-bus' },
       auditLog: { tag: 'audit-log' },
       workEntityStoreRef: { tag: 'work-entity-store' },
@@ -789,6 +797,66 @@ describe('D-232 § 24 — the retry sweep is REACHED at boot', () => {
     runtimeMocks.startHousekeepingStartup.mockResolvedValue({ scheduler: undefined });
     await startPostListenerRuntime(makeOptions());
     expect(runtimeMocks.wireReminderDelivery).not.toHaveBeenCalled();
+  });
+
+  it('2026-12-24 — the boot starts the alerts before calendar events, silent while paused or locked; with nowhere to send them, not', async () => {
+    runtimeMocks.composeCertStackLate.mockResolvedValue({ tlsCertSource: undefined, tlsRenewerConfigured: false });
+    runtimeMocks.startHousekeepingStartup.mockResolvedValue({ scheduler: undefined });
+    const base = makeOptions(), policies = { get: vi.fn() }, occasionEvents = { tag: 'occasion-events' };
+    const storage = { ...base.storage, notificationKindPolicyStore: policies, quietHoursStore: { tag: 'quiet-hours' } } as never;
+    await startPostListenerRuntime(makeOptions({ storage }));
+    expect(runtimeMocks.wireCalendarAlerts).not.toHaveBeenCalled();
+
+    const notify = vi.fn(async () => { throw new Error('no channel took it'); });
+    let unlocked = true, paused = false;
+    const options = makeOptions({ storage, collection: { ...base.collection, occasionEvents } as never,
+      app: { ...base.app, isVaultUnlocked: () => unlocked } as never, executeDeps: { ...base.executeDeps, isServerPaused: () => paused } as never,
+      notificationBlock: { notify, recoverPendingAsks: vi.fn(async () => undefined), ask: vi.fn(async () => ({ ask_id: 'a1' })), cancelAsk: vi.fn(async () => 'not_open' as const),
+        listOpenAsks: vi.fn(async () => []), registerAskHandler: vi.fn(() => undefined) } as never });
+    await startPostListenerRuntime(options);
+    expect(runtimeMocks.wireCalendarAlerts).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ db: options.storage.db, policies,
+      registry: options.backgroundServices, quietHoursStore: { tag: 'quiet-hours' }, occasionEvents }));
+    const wired = runtimeMocks.wireCalendarAlerts.mock.calls[0]![0] as { mayDeliver: () => boolean; notify: (message: object) => void };
+    expect(wired.mayDeliver()).toBe(true);
+    unlocked = false; expect(wired.mayDeliver()).toBe(false);
+    unlocked = true; paused = true; expect(wired.mayDeliver()).toBe(false);
+    // A message no channel took costs the tick nothing.
+    wired.notify({ title: 'Starting soon', text: 'Maths — 9:00 AM' });
+    await new Promise(resolve => { setImmediate(resolve); });
+    expect(notify).toHaveBeenCalledWith({ title: 'Starting soon', text: 'Maths — 9:00 AM' });
+  });
+
+  it('⛔ D-269 — the boot starts the reminders of tasks, promises and bookings; the end of quiet hours re-sends what it held, then its card', async () => {
+    runtimeMocks.composeCertStackLate.mockResolvedValue({ tlsCertSource: undefined, tlsRenewerConfigured: false });
+    runtimeMocks.startHousekeepingStartup.mockResolvedValue({ scheduler: undefined });
+    const base = makeOptions(), policies = { get: vi.fn() }, quietHoursStore = { tag: 'quiet-hours' }, zones = { tag: 'zones' };
+    const sent: string[] = [];
+    const notificationBlock = { notify: vi.fn(async (m: { title: string; text: string }) => { sent.push(`${m.title} / ${m.text}`); }),
+      recoverPendingAsks: vi.fn(async () => { sent.push('held approvals'); }), ask: vi.fn(async () => ({ ask_id: 'a1' })), cancelAsk: vi.fn(async () => 'not_open' as const),
+      listOpenAsks: vi.fn(async () => []), registerAskHandler: vi.fn(() => undefined) } as never;
+    const boot = async (storage: object) => {
+      const options = makeOptions({ storage: { ...base.storage, notificationKindPolicyStore: policies, quietHoursStore, serverTimeZoneStore: zones, ...storage } as never,
+        app: { ...base.app, isVaultUnlocked: () => false } as never, notificationBlock });
+      await startPostListenerRuntime(options);
+      return options;
+    };
+    // No tasks, promises or bookings on this server: the calendar alone.
+    await boot({ workEntityStoreRef: undefined });
+    expect(runtimeMocks.wireCalendarAlerts).toHaveBeenCalledOnce();
+    expect(runtimeMocks.wireWorkReminders).not.toHaveBeenCalled();
+
+    const options = await boot({});
+    expect(runtimeMocks.wireWorkReminders).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ db: options.storage.db, policies, quietHoursStore,
+      serverTimeZoneStore: zones, registry: options.backgroundServices, workEntityStore: options.storage.workEntityStoreRef }));
+    expect(options.storage.workEntityStoreRef).toBeDefined();
+    const wired = runtimeMocks.wireWorkReminders.mock.calls[0]![0] as { mayDeliver: () => boolean; notify: (message: object) => void; onQuietHoursEnded: (digest: object) => void };
+    expect(wired.mayDeliver()).toBe(false);
+    wired.notify({ title: 'Task due now', text: 'Pay rent — 3:00 PM' });
+    expect(sent).toEqual(['Task due now / Pay rent — 3:00 PM']);
+    sent.length = 0;
+    wired.onQuietHoursEnded({ from: 0, to: 1, time_zone: 'UTC', still_ahead: [{ kind: 'task', id: 't1', title: 'Pay rent', anchor_at: 2 * 3_600_000 }], already_passed: 0 });
+    await new Promise(resolve => { setImmediate(resolve); });
+    expect(sent).toEqual(['held approvals', expect.stringContaining('Pay rent')]);
   });
 
   it('D-325 — the boot runs proactive retention hourly, the first pass at once', async () => {

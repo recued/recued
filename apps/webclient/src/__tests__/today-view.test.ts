@@ -232,6 +232,21 @@ describe('Today projection', () => {
     const html = renderToday(snapshot, false, 'data-action');
     expect(html).toContain('#yours/occasions/occasion/anniversary'); expect(html).toContain('#yours/episodes/episode/dinner');
   });
+  // 2026-12-25 — a lent thing's return day is one to act by; a passport's expiry, passed, is a date that was.
+  it('puts a lent thing that is not back by its day under Overdue, on its day under Today, and says the day', async () => {
+    const dimension = <T>(value: T | null) => ({ value, verdict: 'match' as const, basis: 'declared' as const, evidence: [] });
+    const line = (id: string, on: string, kind = 'asset_loan'): SituationCluster => {
+      const from = new Date(`${on}T00:00:00`).getTime();
+      return { id, subjects: [], span: { from, to: from + 24 * hour }, omitted: 0, items: [{ ref: { collection: 'asset', id, field: 'loan' }, kind,
+        what: dimension(`Due back from Sam · ${id}`), when: dimension({ from, to: from + 24 * hour }), when_day: on, where: dimension(null), who: dimension(null),
+        reasons: ['due'], basis: 'declared', evidence: [], consequence: 'routine', updated_at: now }] };
+    };
+    const clusters = [line('drill', '2026-09-07'), line('ladder', '2026-09-08'), line('tent', '2026-09-10'), line('passport', '2026-09-07', 'asset_rule')];
+    const snapshot = await loadToday({ ...readers([], []), proactiveTodayCaller: async () => ({ situations: { clusters, omitted: 0, ambiguous: [] },
+      occurrences: [], proposal_count: 0, newest_proposal: null, unmatched_replies: [], phone_ready: true }) }, now);
+    expect(Object.fromEntries(snapshot.items.map(item => [item.ref!.id, item.group]))).toEqual({ drill: 'overdue', ladder: 'today', tent: 'next', passport: 'today' });
+    expect(snapshot.items.find(item => item.ref!.id === 'drill')).toMatchObject({ allDay: true, when: new Date('2026-09-07T00:00:00').getTime() });
+  });
   it('merges disjoint date groups and excludes completed, terminal, undated, ended, cancelled and out-of-window records', async () => {
     const snapshot = await loadToday(readers([
       task('overdue', now - hour), task('due-now', now), task('later', now + hour), task('tomorrow', tomorrow),

@@ -1,3 +1,4 @@
+import { formatClientTime } from '@recued/ui-shared';
 import type { PackRemovalPlan,PackRemovalApply,PackRemovalReview,PackRemovalApplyResult,PackRemovalPack } from '@recued/contracts';
 import type { PackRemovalCaller } from './pack-removal-caller.js';
 
@@ -17,6 +18,23 @@ export const removalStopsWarning = (plan: Pick<PackRemovalPlan,'pack' | 'stops'>
       : 'lists it as a pack it needs, with no action that calls it'}`),
   };
 };
+
+/** D-247 D14 — what the owner's own AI still has of the recipes that stay because they come with Recued, so nobody removes a
+ *  pack to take them from their AI and learns later that they are still on. Null where none stay, and from a server before
+ *  2026-12-23, which does not say (a removal there turned them all on). */
+export const keptRecipesNote = (plan: Pick<PackRemovalPlan,'bundled_recipes_kept' | 'bundled_recipes_on'>): string | null => {
+  const kept = plan.bundled_recipes_kept.length;
+  if (!kept || plan.bundled_recipes_on === undefined) return null;
+  const on = plan.bundled_recipes_on.length,off = kept-on;
+  const which = on && off ? `${on} on and ${off} off` : `${kept > 1 ? 'all ' : ''}${on ? 'on' : 'off'}`;
+  return `${kept > 1 ? 'These come with Recued, so they stay' : 'This comes with Recued, so it stays'} on your server: ${which} for your own AI. You can change that on the Contracts page, under Self (you) → Recipes.`;
+};
+
+/** D-182, amended 2026-12-23 — the recipes that stay, each with why: another installed pack has it too, or the owner has it on
+ *  its own. None from a server before that, where a removal took them away. */
+export const recipesThatStay = (plan: Pick<PackRemovalPlan,'recipes_that_stay'>): string[] =>
+  (plan.recipes_that_stay ?? []).map(({ recipe_id,name,pack_slug,pack_name }) =>
+    `${name ?? recipe_id} · ${pack_slug === undefined ? 'you also have it on its own' : `also in ${pack_name ?? pack_slug}`}`);
 
 /** Keeps the review and its recovery request together across panel renders. */
 export const createPackRemovalReview = (options: { document: Document;packSlug: string;
@@ -106,7 +124,7 @@ export const createPackRemovalReview = (options: { document: Document;packSlug: 
     impact.append(action(pendingReview ? 'Retry loading removal review' : 'Review current installation','review',() => { void reload(); }));
     impact.append(disclosures);
     if (plan) {
-      impact.append(node('p',`Remove ${packName(plan.pack)}. Review valid until ${new Date(plan.expires_at).toLocaleTimeString()}.`));
+      impact.append(node('p',`Remove ${packName(plan.pack)}. Review valid until ${formatClientTime(plan.expires_at)}.`));
       if (plan.publisher_choices.length > 1) {
         const label = node('label','Installed publisher '),select = node('select');select.style.cssText = 'min-width:0;max-width:100%';select.setAttribute('data-pack-removal-publisher','');select.setAttribute('data-pack-removal-focus','publisher');select.disabled = busy || applying;
         const choose = node('option','Choose publisher');choose.value = '';select.append(choose);
@@ -125,7 +143,10 @@ export const createPackRemovalReview = (options: { document: Document;packSlug: 
       list(plan.stops ? 'Packs that list it as a dependency' : 'Dependent packs — remove these first',
         plan.dependants.map(pack => `${packName(pack)}${pack.direct ? ' · direct dependency' : ' · via '+pack.via.join(' → ')}`));
       list('Recipes whose stored installation will be removed',plan.recipes);
+      list('Recipes that stay, settings and automations included',recipesThatStay(plan));
       list('Bundled recipes that remain available',plan.bundled_recipes_kept);
+      const kept = keptRecipesNote(plan);
+      if (kept !== null) impact.append(node('p',kept));
       impact.append(node('p',`Also removes ${plan.owned.schedules} schedules, ${plan.owned.automations} automations and saved settings for ${plan.owned.recipes_with_settings} recipes.`));
       list('Dependency packs that stay installed',plan.dependencies_kept.map(packName));
       list('Shared ingredients that stay installed',plan.ingredients.shared);

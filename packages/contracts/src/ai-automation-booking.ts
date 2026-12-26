@@ -16,6 +16,7 @@ import {
 } from './booking-op-terms.js';
 import type { OpRoleSource, OpTermDeclaration } from './op-terms.js';
 import { valueAtPath } from './op-term-checks.js';
+import { fallbackDisplayName } from './contact.js';
 
 /** The booking apps an automation books on, each with its pack's catalog and ops: the read of its free times, by the id
  *  the gate knows it by and the id the chat runs it by, and the ops a booking is made, moved and cancelled with. */
@@ -60,6 +61,16 @@ export interface AiAutomationBookingSetting {
   /** D-410 part 5c, step 4b — the owner's notice period, in hours: a booking moved or cancelled less than this before
    *  it surfaces (§7.5). Absent: *recommended*, 24. */
   readonly notice_hours?: AiAutomationBookingNoticeHours;
+  /** Only offer and book Monday through Friday in the owner's time zone. */
+  readonly weekdays_only?: true;
+  /** Explicit local start days. ISO Monday=1 to Sunday=7. */
+  readonly allowed_days?: readonly number[];
+  /** Starts at noon through 4:59 pm in the owner's time zone. */
+  readonly afternoons_only?: true;
+  /** Ask on a new booking until this desk has a confirmed booking for this verified sender. */
+  readonly ask_first_booking?: true;
+  /** Prepare alternatives for review on a confirmed slot conflict. Never sends a reply. */
+  readonly prepare_alternatives?: true;
 }
 
 /** D-410 part 5c, step 4b — the notice periods an owner chooses among, in hours; 24 to start with (*recommended*). */
@@ -86,7 +97,7 @@ export const parseAiAutomationBookingSetting = (
 ): { readonly booking: AiAutomationBookingSetting } | { readonly error: string } => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { error: 'booking must be an object' };
   const raw = value as Record<string, unknown>;
-  const unknown = Object.keys(raw).filter((key) => key !== 'app' && key !== 'event_type' && key !== 'notice_hours');
+  const unknown = Object.keys(raw).filter((key) => key !== 'app' && key !== 'event_type' && key !== 'notice_hours' && key !== 'afternoons_only' && key !== 'allowed_days' && key !== 'weekdays_only' && key !== 'ask_first_booking' && key !== 'prepare_alternatives');
   if (unknown.length > 0) return { error: `booking does not take ${unknown.join(', ')}` };
   if (!isAiAutomationBookingApp(raw.app)) return { error: `booking.app must be one of ${AI_AUTOMATION_BOOKING_APP_IDS.join(', ')}` };
   const event_type = typeof raw.event_type === 'number' ? String(raw.event_type) : raw.event_type;
@@ -98,7 +109,17 @@ export const parseAiAutomationBookingSetting = (
   if (raw.notice_hours !== undefined && !isAiAutomationBookingNoticeHours(raw.notice_hours)) {
     return { error: `booking.notice_hours must be one of ${AI_AUTOMATION_BOOKING_NOTICE_HOURS.join(', ')}` };
   }
-  return { booking: { app: raw.app, event_type, ...(raw.notice_hours !== undefined ? { notice_hours: raw.notice_hours } : {}) } };
+  if (raw.prepare_alternatives !== undefined && raw.prepare_alternatives !== true) return { error: 'booking.prepare_alternatives must be true or omitted' };
+  if (raw.ask_first_booking !== undefined && raw.ask_first_booking !== true) return { error: 'booking.ask_first_booking must be true or omitted' };
+  if (raw.afternoons_only !== undefined && raw.afternoons_only !== true) return { error: 'booking.afternoons_only must be true or omitted' };
+  if (raw.weekdays_only !== undefined && raw.weekdays_only !== true) return { error: 'booking.weekdays_only must be true or omitted' };
+  if (raw.allowed_days !== undefined && (!validBookingDays(raw.allowed_days)
+    || (raw.weekdays_only && raw.allowed_days.some(n => n > 5)))) return { error: 'Choose one or more valid booking days.' };
+  return { booking: { app: raw.app, event_type,
+    ...(raw.allowed_days && { allowed_days: [...raw.allowed_days].sort((a,b) => a-b) }),
+    ...(raw.prepare_alternatives ? { prepare_alternatives: true as const } : {}),
+    ...(raw.afternoons_only ? { afternoons_only: true as const } : {}),
+    ...(raw.ask_first_booking ? { ask_first_booking: true as const } : {}), ...(raw.weekdays_only ? { weekdays_only: true as const } : {}), ...(raw.notice_hours !== undefined ? { notice_hours: raw.notice_hours } : {}) } };
 };
 
 /** What a turn's source says of the automation's bookings, checked again as anything from a source is: a setting the
@@ -153,7 +174,31 @@ export const AI_AUTOMATION_FREE_TIMES_WORDS = {
   unreadable: 'The booking app\'s answer could not be read as free times, so none are listed.',
 } as const;
 
-/** A day in a zone, as YYYY-MM-DD: the calendar day the instant falls on there. An unknown zone reads as UTC. */
+export const BOOKING_DAY_NAMES = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'] as const;
+export const validBookingDays = (days: unknown): days is number[] => Array.isArray(days)
+  && days.length > 0 && days.length <= 7 && new Set(days).size === days.length
+  && Array.from(days).every(n => Number.isInteger(n) && n >= 1 && n <= 7);
+type DayChoice = Pick<AiAutomationBookingSetting, 'weekdays_only' | 'allowed_days'>;
+export const bookingDays = (setting: DayChoice) => BOOKING_DAY_NAMES.map((_,i) => i+1)
+  .filter(n => (!setting.weekdays_only || n <= 5) && (!setting.allowed_days || setting.allowed_days.includes(n)));
+export const bookingDaysLabel = (setting: DayChoice) => {
+  const days = bookingDays(setting);
+  return days.length === 7 ? 'All available days' : days.join() === '1,2,3,4,5' ? 'Weekdays'
+    : days.map(n => BOOKING_DAY_NAMES[n-1]).join(', ');
+};
+export const bookingDayAllowed = (setting: DayChoice, day: string): boolean => {
+  const weekday = new Date(day + 'T12:00:00Z').getUTCDay();
+  return Number.isInteger(weekday) && bookingDays(setting).includes(weekday || 7);
+};
+
+export const bookingHourAllowed = (setting:Pick<AiAutomationBookingSetting,'afternoons_only'>, at:number, zone:string) => {
+  if (!setting.afternoons_only) return true;
+  try {
+    const hour=Number(new Intl.DateTimeFormat('en-GB',{hour:'2-digit',hourCycle:'h23',timeZone:zone}).format(at));
+    return hour>=12 && hour<17;
+  } catch { return false; }
+};
+
 export const bookingLocalDay = (at: number, zone: string): string => {
   const format = (timeZone: string): string => new Intl.DateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -213,16 +258,18 @@ export const bookingDayFreeTimesArgs = (input: {
  *  start still to come that falls on the day in the owner's zone, once, the earliest first, at most
  *  {@link AI_AUTOMATION_FREE_TIMES_MAX}. Undefined when what it returned is not a list of free times. */
 export const bookingDayFreeStarts = (input: {
+  readonly booking?: AiAutomationBookingSetting;
   readonly app: BookingFreeTimeReader;
   readonly day: string;
   readonly zone: string;
   readonly now: number;
   readonly returned: unknown;
 }): readonly number[] | undefined => {
+  if (input.booking && !bookingDayAllowed(input.booking, input.day)) return [];
   const starts = bookingFreeStarts(input.app, input.returned);
   if (starts === undefined) return undefined;
   return [...new Set(starts)]
-    .filter((at) => at > input.now && bookingLocalDay(at, input.zone) === input.day)
+    .filter((at) => at > input.now && bookingLocalDay(at, input.zone) === input.day && bookingHourAllowed(input.booking??{},at,input.zone))
     .sort((a, b) => a - b)
     .slice(0, AI_AUTOMATION_FREE_TIMES_MAX);
 };
@@ -361,11 +408,14 @@ export const aiAutomationBookingCall = (input: {
   if (action === 'move' && app.move === undefined) return { refusal: AI_AUTOMATION_BOOK_WORDS.calendly_move };
   const start = input.start;
   if (action !== 'cancel' && start === undefined) return { refusal: AI_AUTOMATION_BOOK_WORDS.no_start };
+  if (action !== 'cancel' && start !== undefined &&
+    (!bookingDayAllowed(setting, bookingLocalDay(start, zone)) || !bookingHourAllowed(setting, start, zone)))
+    return { refusal: 'That start is outside the days or hours you chose.' };
   const operation_id = action === 'book' ? app.create : action === 'move' ? app.move! : app.cancel;
   const call = (args: Record<string, unknown>): AiAutomationBookingCall => ({
     operation_id, raw_op_id: operation_id.replace('/', '.'), catalog_slug: app.catalog_slug, args,
   });
-  const name = sender.name !== undefined && sender.name.trim() !== '' ? sender.name.trim() : sender.address.split('@')[0]!;
+  const name = sender.name !== undefined && sender.name.trim() !== '' ? sender.name.trim() : fallbackDisplayName(sender.address);
   switch (setting.app) {
     case 'calcom':
       if (action === 'book') {
@@ -470,7 +520,7 @@ export const aiAutomationBookingMadeOf = (input: {
 /** D-410 part 5c, step 3b — a source with its incident rank raised to at least `rank`, never lowered (§2's floors):
  *  the same source when it is at that rank already or above it, or carries no automation. */
 export const aiAutomationSourceRaisedTo = (source: ExecutionSource, rank: IncidentRank): ExecutionSource => {
-  if (source.channel !== 'reactive' || source.actor !== 'system') return source;
+  if (source.channel !== 'reactive' || source.actor !== 'system' || source.goal !== undefined) return source;
   const automation = aiAutomationOf(source);
   if (automation === undefined || INCIDENT_RANKS.indexOf(automation.incident_rank) >= INCIDENT_RANKS.indexOf(rank)) return source;
   return { ...source, ai_automation: { ...automation, incident_rank: rank } };
@@ -502,6 +552,10 @@ export interface AiAutomationBookingTypesRequest {
   readonly automation_id: string;
   readonly app: BookingFreeTimeReader;
 }
+
+/** The paired owner can choose an appointment type before creating an automation. */
+export type AiAutomationBookingChoicesRequest = AiAutomationBookingTypesRequest
+  | { readonly for_setup: true; readonly app: BookingFreeTimeReader };
 
 /** One thing an app books, by the id the setting keeps and the name the owner reads. */
 export interface AiAutomationBookingType {

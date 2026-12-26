@@ -310,7 +310,7 @@ describe('D-336 slice F — who may write a contact', () => {
     expect(await blind.check({ target_id: DANA, birthday: '1990-03-04' })).toMatchObject({
       ok: false, reason: 'classification_blocked',
       detail: '\'contact.write\' needs "Your contacts", which is turned off for you, so it did not run. '
-        + 'To use it, turn on "Your contacts" under Self (you) → Entities on the Contracts page.',
+        + 'To use it, turn on "Your contacts" under Self (you) → Actions on the Contracts page.',
     });
     const fenced = fixture({ spheres: true });
     expect(await fenced.check({ target_id: DANA, birthday: '1990-03-04' })).toMatchObject({ ok: false, reason: 'classification_blocked' });
@@ -357,11 +357,11 @@ describe('D-336 slice F — the ask, the card and the guide', () => {
     const blind = fixture({ contactsReadable: false });
     expect(await contactAskLabels(blind.deps, { target_id: DANA }, asking())).toBeUndefined();
 
-    // The card: "Change a contact — Contact: Dana Whitfield, Birthday: --03-04".
+    // The card: "Change a contact — Contact: Dana Whitfield, Birthday: 4 Mar".
     expect(tier1CallTitle('contact.write', { target_id: DANA, birthday: '--03-04' })).toBe('Change a contact');
     expect(tier1CallTitle('contact.write', { name: 'Mia' })).toBe('Add a contact');
     expect(tier1CallDetails('contact.write', { target_id: DANA, birthday: '--03-04' }, { target_id: { [DANA]: 'Dana Whitfield' } }))
-      .toEqual({ args: { Contact: DANA, birthday: '--03-04' }, labels: { Contact: { [DANA]: 'Dana Whitfield' } } });
+      .toEqual({ args: { Contact: DANA, birthday: '--03-04' }, labels: { Contact: { [DANA]: 'Dana Whitfield' }, birthday: { '--03-04': '4 Mar' } } });
   });
 
   it('is wired for the check before asking and the card', () => {

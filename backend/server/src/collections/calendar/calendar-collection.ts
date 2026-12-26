@@ -49,6 +49,7 @@ import type { WarehouseEventBus } from '@recued/warehouse-events';
 
 import type { BlobStore } from '../../storage/blob-store.js';
 import { isCollectionRelist, type CollectionInstanceStore, type CollectionRelist } from '../instance-store.js';
+import { createRecentErrors, errorsHealth } from '../recent-errors.js';
 import { createBackfillAuditRecorder } from '../../triggers/backfill-audit.js';
 import {
   createCollectionRetention,
@@ -56,6 +57,7 @@ import {
 } from '../retention.js';
 import {
   createCollectionEmitter,
+  type CollectionEmitOptions,
   type CollectionEventEmitter,
 } from '../events.js';
 import type {
@@ -67,7 +69,8 @@ import {
   CALENDAR_INLINE_CUTOFF_BYTES,
   CALENDAR_MAX_LIST_LIMIT,
   calendarEventChanges,
-  calendarMarkingLearned,
+  calendarMarkingLearned, calendarAlertLearned,
+  calendarNotesReadAnew,
   calendarRuleLearned,
   createCalendarTable,
   standsForCalendarSeries,
@@ -285,7 +288,7 @@ export const createCalendarCollection = (
 
   let state: CollectionState = stateName('idle');
   let lastIndexedAt = 0;
-  let localErrorCount = 0;
+  const errors = createRecentErrors(nowOf);
   let stopSync: (() => Promise<void>) | undefined;
   let startInFlight: Promise<void> | null = null;
   let syncGeneration = 0;
@@ -299,7 +302,7 @@ export const createCalendarCollection = (
   };
 
   const bumpError = (msg: string, err: unknown): void => {
-    localErrorCount++;
+    errors.add();
     log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
   };
 
@@ -348,8 +351,10 @@ export const createCalendarCollection = (
     const toFrom = Math.max(0, nowOf() - from) / DAY_MS;
     return relist() !== undefined ? toFrom : Math.min(days, toFrom);
   };
-  /** An event fetched again after the start date moved back: Recued held it before the purge took it. */
-  const fetchedAgain = (payload: ProviderEventPayload): boolean => {
+  /** An event Recued held before: one fetched again after the start date moved back, which the purge took, or one
+   *  whose row was under another date until now (`correction`). */
+  const heldBefore = (payload: ProviderEventPayload): boolean => {
+    if (payload.correction === true) return true;
     const pending = relist();
     return pending !== undefined && payload.event.end_at < pending.until;
   };
@@ -410,8 +415,11 @@ export const createCalendarCollection = (
       bumpError('calendar auth state write failed', err);
     }
   };
+  /** When a whole sync last succeeded, while none has failed since. */
+  let lastSyncAt: number | null = null;
   provider.onSyncOutcome?.((outcome) => {
     if (closed) return;
+    lastSyncAt = outcome.ok ? outcome.at : null;
     if (outcome.ok) touchSyncClock(outcome.at);
     else if (outcome.failure === 'auth') markCredentialRejected();
     else if (provider.kind === 'ics_feed') {
@@ -456,14 +464,15 @@ export const createCalendarCollection = (
           // lists every stored event again, and each would otherwise wake every
           // `updated` trigger. A correction is no change to the event either:
           // the provider's copy is the same, read differently now; nor is a
-          // series rule or a private marking Recued newly reads.
+          // series rule, a private marking, "no alert" or notes Recued newly reads.
           const changed = calendarEventChanges(prev.event, payload.event)
             .filter(key => key !== 'availability' || prev.event.availability !== undefined);
           if (changed.length > 0 && payload.correction !== true && !calendarRuleLearned(prev.event, payload.event, changed)
-            && !calendarMarkingLearned(prev.event, payload.event, changed)) {
+            && !calendarMarkingLearned(prev.event, payload.event, changed) && !calendarAlertLearned(prev.event, payload.event, changed)
+            && !calendarNotesReadAnew(prev.etag, payload.etag, changed)) {
             emitter.updated(recordId, prev.hot as unknown as Record<string, unknown>, changed);
           }
-        } else emitter.created(recordId, fetchedAgain(payload) ? { in_drain: true } : undefined);
+        } else emitter.created(recordId, heldBefore(payload) ? { in_drain: true } : undefined);
       }));
       afterLocalCommit(db, () => { lastIndexedAt = nowOf(); });
       // If stop raced the synchronous commit, reject anyway: replaying this
@@ -471,7 +480,7 @@ export const createCalendarCollection = (
       // to persist a newer cursor is not.
       assertActive();
       if (opts.onEventUpserted) {
-        const again = !prev && fetchedAgain(payload);
+        const again = !prev && heldBefore(payload);
         try { afterLocalCommit(db, () => withLocalMutationScope(undefined, () => opts.onEventUpserted!(payload, prev?.event ?? null,
           again ? { relisted: true } : undefined))); }
         catch (err) { bumpError(`calendar onEventUpserted hook failed for ${payload.event.source_id}`, err); }
@@ -482,11 +491,11 @@ export const createCalendarCollection = (
   const upsertPayload = async (payload: ProviderEventPayload, shouldContinue?: () => boolean,
     expected_version?: string | null): Promise<void> => { (await prepareUpsert(payload, shouldContinue, expected_version))(); };
 
-  const deleteSource = (source_id: string, expected_version?: string): void => {
+  const deleteSource = (source_id: string, expected_version?: string, options?: CollectionEmitOptions): void => {
     const result = table.delete(source_id, expected_version);
     if (!result.deleted || !result.prior) return;
     const recordId = `cal:${slug}:${source_id}`;
-    afterLocalCommit(db, () => withLocalMutationScope(undefined, () => emitter.deleted(recordId, result.prior!.hot as unknown as Record<string, unknown>)));
+    afterLocalCommit(db, () => withLocalMutationScope(undefined, () => emitter.deleted(recordId, result.prior!.hot as unknown as Record<string, unknown>, options)));
   };
 
   /** Remove the rows inside the window that the provider no longer makes — of
@@ -511,7 +520,8 @@ export const createCalendarCollection = (
       for (const row of rows) if (!keep.has(row.source_id)) stale.push(row.source_id);
       if (rows.length < CALENDAR_MAX_LIST_LIMIT) break;
     }
-    for (const source_id of stale) deleteSource(source_id);
+    const options = 'ical_uid' in snapshot && snapshot.correction ? { in_drain: true } : undefined;
+    for (const source_id of stale) deleteSource(source_id, undefined, options);
   };
 
   const applyFeedSnapshot = async (
@@ -611,7 +621,7 @@ export const createCalendarCollection = (
    *  UID out of Exchange's id (`inviteUidFromExchangeId`, 2026-11-22) get it
    *  now, quietly, as a sync would write them. Until then a join by the
    *  invite's UID found none of them; a delta sync rewrites only what
-   *  changed, and the window re-reads everything only every few weeks. */
+   *  changed, and the window is read again only once a week. */
   const repairExchangeInviteUids = (): void => {
     let rows: CalendarRowSnapshot[];
     try {
@@ -837,7 +847,7 @@ export const createCalendarCollection = (
       last_indexed_at: Math.max(lastIndexedAt, providerHealth.last_successful_sync_at),
       pending_queue_size:
         providerHealth.pending_queue_size + providerHealth.pending_series_expansions,
-      error_count_24h: providerHealth.error_count_24h + localErrorCount,
+      ...errorsHealth([providerHealth, errors.health()], lastSyncAt),
       state,
       event_count: table.eventCount(),
       upcoming_count_24h: table.upcomingCount(now, UPCOMING_WINDOW_MS),

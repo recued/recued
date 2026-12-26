@@ -158,12 +158,17 @@ describe('D-148 W3.5b — production path-routed bin smoke', () => {
 });
 
 describe('D-148 W3.5b Codex P1 fold — bootstrap-derived initial exposure state', () => {
-  it('keeps webhooks off when webhooks_enabled is false (no listener wired)', () => {
-    const state = deriveBootstrapDerivedExposureState({
-      webhooks_enabled: false,
-      public_reachable: false,
-    });
-    expect(state.resolution.webhooks).toEqual({ lan: false, public: false });
+  it('takes webhooks from the LAN alone when webhooks_enabled is false', () => {
+    // D-201 Slice 10CC (the owner's ruling of 2026-12-24) — the switch is for
+    // the internet; the owner's own network never needs it, and the public bit
+    // stays off without it even on a publicly reachable server.
+    for (const public_reachable of [false, true]) {
+      const state = deriveBootstrapDerivedExposureState({
+        webhooks_enabled: false,
+        public_reachable,
+      });
+      expect(state.resolution.webhooks).toEqual({ lan: true, public: false });
+    }
   });
 
   it('enables webhooks LAN when webhooks_enabled is true (LAN-only deployment)', () => {
@@ -205,17 +210,15 @@ describe('D-148 W3.5b Codex P1 fold — bootstrap-derived initial exposure state
       // key: `${webhooks_enabled}/${public_reachable}` → role → [lan, public]
       'false/false': {
         health: [T, F], ws: [T, F], mcp: [T, F], llm_gateway: [T, F],
-        webhooks: [F, F], reception: [F, F], oauth: [F, F], ask: [F, F],
+        webhooks: [T, F], reception: [F, F], oauth: [F, F], ask: [F, F],
         webclient: [T, F],
       },
       'false/true': {
         health: [T, T], ws: [T, T], mcp: [T, F], llm_gateway: [T, T],
-        // ⛔ WEBHOOKS OFF ⇒ NOT PUBLIC, even on a reachable server. The
-        // `webhooksLan &&` conjunct is the only thing enforcing it, and the
-        // webhooks-off test above passes `public_reachable: false`, so that conjunct
-        // never decided — dropping it left the suite green while publishing a
-        // listener for a service that is not running.
-        webhooks: [F, F],
+        // ⛔ WEBHOOKS OFF ⇒ NOT PUBLIC, even on a reachable server: the
+        // `webhooks_enabled &&` conjunct is the only thing enforcing it. The
+        // owner's own network stays open (D-201 Slice 10CC).
+        webhooks: [T, F],
         reception: [F, F], oauth: [F, F], ask: [F, F], webclient: [T, F],
       },
       'true/false': {

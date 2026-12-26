@@ -133,11 +133,9 @@ export const CONTRACTS_DETAIL_STYLES = `
 [data-recued-contracts-detail].contracts-workspace .cg-kind { margin-top: 18px; padding: 14px; border: 1px solid var(--border); border-radius: var(--wc-radius, 6px); background: var(--surface-subtle); }
 [data-recued-contracts-detail].contracts-workspace .cg-axis-note { max-width: 70ch; font-size: 12px; line-height: 1.5; }
 [data-recued-contracts-detail].contracts-workspace .cg-filter-bar { gap: 10px; padding: 0 0 12px; }
-[data-recued-contracts-detail].contracts-workspace .cg-summary { margin-top: 4px; }
-[data-recued-contract-grants] :is(.cg-grant-sidebar, .cg-grant-overview),
-[data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-results { display: contents; }
-[data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation,
-[data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-bar { display: none; }
+[data-recued-contract-grants] :is(.cg-grant-sidebar, .cg-grant-overview) { display: contents; }
+[data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation { display: none; }
+[data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-results { scroll-margin-block-start: 60px; }
 [data-recued-contracts-detail].contracts-workspace .cg-ops-toolbar {
   grid-column: 1 / -1;
   position: sticky;
@@ -162,10 +160,9 @@ export const CONTRACTS_DETAIL_STYLES = `
   align-items: center;
   gap: 0 12px;
 }
-[data-recued-contracts-detail].contracts-workspace [data-grant-view="ops"] .cg-grant-overview .cg-summary { margin: 0; }
-[data-recued-contracts-detail].contracts-workspace [data-grant-view="ops"] .cg-ops-status:has(.cg-error, [data-recued-contract-grants-job-tools-note]) { flex-basis: 100%; }
+[data-recued-contracts-detail].contracts-workspace [data-grant-view="ops"] .cg-ops-status:has(.cg-error, .cg-on[open], [data-recued-contract-grants-job-tools-note]) { flex-basis: 100%; }
 [data-recued-contracts-detail].contracts-workspace .cg-ops-guide { flex: 1 1 135px; }
-[data-recued-contracts-detail].contracts-workspace .cg-ops-guide > summary {
+[data-recued-contracts-detail].contracts-workspace :is(.cg-ops-guide, .cg-on) > summary {
   min-height: 44px;
   padding-block: 12px;
   color: var(--accent);
@@ -178,7 +175,7 @@ export const CONTRACTS_DETAIL_STYLES = `
 @media (min-width: 760px) {
   [data-recued-contracts-detail].contracts-workspace .contracts-detail-meta { grid-template-columns: minmax(0, 1fr) auto auto; }
   [data-recued-contracts-detail].contracts-workspace .contracts-detail-facts { grid-column: auto; }
-  [data-recued-contracts-detail].contracts-workspace .cg-ops-toolbar .cg-filter-input { flex: 0 1 30rem; }
+  [data-recued-contracts-detail].contracts-workspace :is(.cg-ops-toolbar, [data-grant-view="recipes"]) .cg-filter-input { flex: 0 1 30rem; }
 }
 @media (max-width: 600px) {
   [data-recued-contracts-detail].contracts-workspace .contracts-detail-disclosure { padding-inline: 6px; column-gap: 4px; }
@@ -327,8 +324,7 @@ export const CONTRACTS_DETAIL_STYLES = `
   }
   [data-recued-contract-grants] .cg-grant-overview { display: grid; gap: 8px; }
   [data-recued-contracts-detail].contracts-workspace [data-grant-view="ops"] .cg-grant-overview { display: grid; }
-  [data-recued-contracts-detail].contracts-workspace .cg-grant-overview > :is(.cg-summary, .cg-axis-note) { margin: 0; }
-  [data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-results { display: block; }
+  [data-recued-contracts-detail].contracts-workspace .cg-grant-overview > .cg-axis-note { margin: 0; }
   [data-recued-contracts-detail].contracts-workspace .cg-filter-results > .cg-kind:first-child { margin-top: 0; }
   [data-recued-contract-grants] :is(.cg-filter-results, .cg-kind-name[tabindex], .cg-op-ingredient-name[tabindex]) {
     scroll-margin-block-start: 12px;
@@ -348,9 +344,13 @@ export const CONTRACTS_DETAIL_STYLES = `
   [data-recued-contract-grants] .cg-grant-sidebar:not(:has(.cg-error)) {
     position: sticky;
     inset-block-start: 12px;
+    /* It names what is on, which can be longer than the window. */
+    max-block-size: calc(100dvh - var(--wc-header-height, 64px) - 24px);
+    overflow-y: auto;
   }
   [data-recued-contract-grants][data-grant-view="ops"] .cg-grant-sidebar:not(:has(.cg-error)) {
     inset-block-start: calc(var(--wc-control-h) + 20px);
+    max-block-size: calc(100dvh - var(--wc-header-height, 64px) - var(--wc-control-h) - 32px);
   }
 }
 `;

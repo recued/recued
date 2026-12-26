@@ -184,6 +184,9 @@ describe('composeMcpHttpTransport verifier', () => {
     expect(verify).toHaveBeenCalledWith(TOKEN_ID, BEARER);
     expect(clientTokens.touch).toHaveBeenCalledWith(TOKEN_ID);
     expect(bundle.mcpHttpDeps.resolveConcurrencyLimit(STRUCTURED)).toBeUndefined();
+    // ⛔ It costs an Argon2id, and so does one that only begins like a door key.
+    expect(bundle.mcpHttpDeps.cheapToVerify?.(STRUCTURED)).toBe(false);
+    expect(bundle.mcpHttpDeps.cheapToVerify?.(`${MCP_INBOUND_TOKEN_PREFIX}${'A'.repeat(16 - MCP_INBOUND_TOKEN_PREFIX.length)}.${BEARER}`)).toBe(false);
   });
 
   it('projects an inbound door token authored concurrency tier', async () => {
@@ -193,6 +196,7 @@ describe('composeMcpHttpTransport verifier', () => {
 
     expect(await bundle.mcpHttpDeps.verifier(INBOUND_BEARER)).toBe(true);
     expect(bundle.mcpHttpDeps.resolveConcurrencyLimit(INBOUND_BEARER)).toBe(5);
+    expect(bundle.mcpHttpDeps.cheapToVerify?.(INBOUND_BEARER)).toBe(true);
     expect(inboundTokenStore.verifyBearer).toHaveBeenCalledTimes(2);
   });
 

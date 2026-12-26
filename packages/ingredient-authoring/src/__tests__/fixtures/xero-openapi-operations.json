@@ -71243,9 +71243,9 @@
           "type": "string",
           "format": "date-time"
         },
-        "estimateAmount": {
-          "type": "object",
-          "format": null
+        "estimate.value": {
+          "type": "number",
+          "format": "double"
         }
       }
     },

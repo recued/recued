@@ -3,6 +3,7 @@
 import {
   isReceptionFormPairBinding,
   receptionPairBindingEquals,
+  receptionRecipeSells,
   recipeOutputSections,
   type IntakeFormConfig,
   type ReceptionFormPairBinding,
@@ -55,6 +56,9 @@ export type ReceptionIntakeRecipePairResolution =
        *  so there is no AI interaction to disclose because there is no
        *  interaction. The form is broken, not silently AI-powered. */
       readonly uses_ai: boolean;
+      /** Can its recipe sell (`receptionRecipeSells`)? It decides what a visitor is told when the run fails: only
+       *  someone who came to buy needs to hear that nothing was charged. Absent reads as yes. */
+      readonly sells?: boolean;
     }
   | { readonly kind: 'stale' };
 
@@ -134,6 +138,7 @@ export const resolveReceptionIntakeRecipePair = (input: {
       binding: { ...stored.binding },
       renders_response: recipeOutputSections(recipe).length > 0,
       uses_ai: cost.ok && cost.profile.uses_ai,
+      sells: receptionRecipeSells(recipe),
     };
   } catch {
     return { kind: 'stale' };

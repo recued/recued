@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import type {
   BulkPackManifest,
-  InvoiceHoursApplyRequest, InvoiceHoursReviewRequest, InvoiceHoursRow,
+  InvoiceHoursApplyRequest, InvoiceHoursReviewRequest, InvoiceHoursRow, UnbilledHoursOverview,
   PackRemovalApply, PackRemovalPlan, PackRemovalReview,
   PackRepairApply, PackRepairApplyResult, PackRepairEntry, PackRepairPlan, PackRepairReview,
   PackRestoreStage, PackUpdateTestResult, PackUpdateView, RecipeDefinition,
@@ -1126,6 +1126,7 @@ test('Packs contains long installed identity throughout its narrow detail', asyn
   const route = page.locator('[data-recued-packs-route]');
   const surface = route.locator('[data-recued-packs-surface]');
   const panel = surface.locator('[data-recued-packs-panel]');
+  await panel.getByRole('tab', { name: 'Manage', exact: true }).click();
   // The identity line; the recipe-reference line below it shares the class.
   const facts = panel.locator('.packs-detail-facts:not([data-recued-packs-detail-recipe-reference])');
   await expect(facts).toContainText(slug);
@@ -1441,6 +1442,40 @@ test('Pack app views form one keyboard stop and retain focus through load', asyn
   expect(narrowTabs.documentWidth).toBeLessThanOrEqual(narrowTabs.viewportWidth);
 });
 
+test('Pack search and automation updates leave the current result draft intact', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    let reads = 0;
+    window.__connectionsFixture = async method => {
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'dishes.defaults') return { result: { first_setup_supported: true, config_overlay: {} } };
+      if (method !== 'dishes.list') return undefined;
+      return { result: { first_setup_supported: true, dishes: reads++ === 0 ? [] : [{
+        recipe_id: 'installed-mail-digest', dish_id: 'dsh_mail', enabled: false, starts: { enabled: 0, total: 1 },
+      }] } };
+    };
+  });
+  await page.goto(`${HARNESS_URL}?packs=installed&settle_reads=1&packs_recipe_reactive=1&packs_app_views=multi&recipe_result=editable-grid#packs/installed-mail`);
+  const app = page.locator('[data-recued-pack-app]');
+  const amount = app.locator('[data-recued-recipes-result-grid-cell="0:amount"]');
+  await amount.fill('18.60');
+  const calls = await page.evaluate(() => window.__app.rpcCallCount('execute'));
+  const query = app.getByRole('searchbox');
+  await query.fill('digest');
+  await app.getByRole('button', { name: 'Review Mail digest' }).click();
+  await expect(app.getByText('Review automations')).toBeVisible();
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: { kind: 'automation_rule_changed', cursor: 47 } }));
+  await expect(app.getByText('Setup changed. Review in Automation.')).toBeVisible();
+  await expect(app.locator('[data-pack-confirm-starts]')).toBeDisabled();
+  await app.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(app.getByText('Off', { exact: true })).toBeVisible();
+  await expect(query).toHaveValue('digest');
+  await expect(amount).toHaveValue('18.60');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(calls);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('dishes.create'))).toBe(0);
+});
+
+
 test('Pack Use manages trigger recipes without running them outside their precondition', async ({ page }) => {
   await page.goto(
     `${HARNESS_URL}?packs=installed&packs_recipe_reactive=1`
@@ -1664,6 +1699,7 @@ test('Packs hands a failed post-uninstall relist to Retry', async ({ page }) => 
   );
   await page.waitForFunction(() => window.__app?.ready === true);
 
+  await page.getByRole('tab', { name: 'Manage', exact: true }).click();
   const remove = page.locator(
     '[data-recued-packs-row-delete="installed-mail"]',
   );
@@ -1884,11 +1920,10 @@ test('Packs contains long install consent throughout its narrow detail', async (
   await panel.locator('[data-recued-packs-row-install="installed-mail"]').click();
   const dialog = panel.locator('[data-recued-packs-dialog]');
   await expect(dialog.locator('.packs-dialog-heading')).toContainText('PackNN');
-  await expect(dialog.locator('.packs-dialog-list > li')).toContainText(
-    'recipe-identity',
-  );
+  // By their words: the slug and the code are in the closed "Technical details".
+  await expect(dialog.locator('.packs-dialog-list > li')).toContainText(/recipe identity/i);
   await expect(dialog.locator('.packs-dialog-perm-label', {
-    hasText: 'permission-identity',
+    hasText: 'permission identity',
   })).toBeVisible();
   await expect(dialog.locator('[data-recued-install-connect]')).toBeVisible();
   await dialog.locator('[data-recued-install-connect-customize]').click();
@@ -1979,6 +2014,7 @@ test('Desktop pack removal keeps its actions in reach through expiry and receipt
   const content = page.locator('[data-recued-webclient-content]');
   const scrollTop = () => content.evaluate((element) => element.scrollTop);
   const summary = page.getByRole('region', { name: 'Pack summary' });
+  await page.getByRole('tab', { name: 'Manage', exact: true }).click();
   const opener = summary.locator('[data-recued-packs-row-delete="installed-mail"]');
   const review = page.getByRole('region', { name: 'Review pack removal' });
   const heading = review.getByRole('heading', { name: 'Review pack removal' });
@@ -2299,9 +2335,23 @@ const installInvoiceHoursFixture = async (page: Page, entries: InvoiceHoursRow[]
     rate_per_hour: 100, revision: 'a'.repeat(64) };
   const reviews: InvoiceHoursReviewRequest[] = [];
   const submissions: InvoiceHoursApplyRequest[] = [];
+  const prepared = new Set<string>();
   await page.exposeFunction('__invoiceHoursRpc', (method: string, input: unknown) => {
     if (method === 'packs.list') return { result: { packs: [pack], installed_versions: [{ slug: pack.slug, version: pack.version }] } };
     if (method === 'recipe.list') return { result: { recipes } };
+    if (method === 'records.invoice_hours.unbilled') {
+      const available = [...entries, ...next].filter(entry => !prepared.has(entry.id));
+      const amount_cents = available.reduce((sum, row) => sum + row.amount_cents, 0);
+      const minutes = available.reduce((sum, row) => sum + row.minutes, 0);
+      const date = available[0]?.worked_on;
+      const totals = { currency: 'USD', amount_cents, prior_months_cents: 0 };
+      return { result: {
+        through: (input as { through: string }).through, has_retainer_time: false, unpriced_entries: 0,
+        totals: date ? [totals] : [],
+        engagements: date ? [{ engagement_id: engagement.id, client: engagement.client, label: engagement.label,
+          from: date, through: available.at(-1)!.worked_on, minutes, ...totals }] : [],
+      } satisfies UnbilledHoursOverview };
+    }
     if (method === 'records.invoice_hours.engagements') return { result: { engagements: [engagement] } };
     if (method === 'records.invoice_hours.review') {
       const request = input as InvoiceHoursReviewRequest;
@@ -2314,8 +2364,13 @@ const installInvoiceHoursFixture = async (page: Page, entries: InvoiceHoursRow[]
       submissions.push(request);
       if (submissions.length === 1) return { error: { code: 'connection_lost', message: 'Acknowledgement lost.' } };
       const selected = [...entries, ...next].filter(row => request.entries.some(entry => entry.id === row.id));
+      for (const row of selected) prepared.add(row.id);
       return { result: { items: selected.map(row => ({ entry_id: row.id, item_id: 'pending-' + row.id })),
         currency: 'USD', total_cents: selected.reduce((sum, row) => sum + row.amount_cents, 0) } };
+    }
+    if (method === 'execute' && (input as { recipe_id?: string }).recipe_id === 'pull-billable-hours') {
+      return { result: { recipe_id: 'pull-billable-hours', recipe_hash: 'h', success: true, output: { render: [], sidebar: [] },
+        steps: [], errors: [], duration_ms: 5 } };
     }
     return undefined;
   });
@@ -2337,13 +2392,30 @@ test('Invoice Book reviews specific hours and retries the same selection after a
     { id: 'pm', revision: 'c'.repeat(64), worked_on: '2026-12-02', task: 'Workshop',
       description: 'Afternoon work', minutes: 30, amount_cents: 5000 },
   ];
-  const { operation, dialog, engagement, submissions } = await installInvoiceHoursFixture(page, entries);
+  const { operation, dialog, engagement, submissions, reviews } = await installInvoiceHoursFixture(page, entries);
+  const overview = page.getByRole('region', { name: 'Unbilled hours' });
+  const shortcut = overview.getByRole('button', { name: /Review hours for Acme/ });
+  await expect(overview).toContainText(/USD\s+125\.00/);
+  expect(await overview.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await shortcut.click();
+  await expect(dialog.getByRole('checkbox', { name: /Morning work/ })).toBeFocused();
+  expect(reviews[0]).toEqual({ engagement_id: 'support', from: '2026-12-02', through: '2026-12-02' });
+  await expect(dialog.getByRole('button', { name: 'Create pending items' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(shortcut).toBeFocused();
   await operation.click();
   await dialog.getByRole('button', { name: 'Use recipe options' }).click();
   const recipeModal = page.locator('[data-recued-run-modal]');
   await expect(recipeModal).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(recipeModal).toHaveCount(0);
+  // Run from that window instead: "View result" closes it and leads to the result on the pack's page behind it.
+  await operation.click();
+  await dialog.getByRole('button', { name: 'Use recipe options' }).click();
+  await recipeModal.getByRole('button', { name: 'Run', exact: true }).click();
+  await recipeModal.getByRole('button', { name: 'View result', exact: true }).first().click();
+  await expect(recipeModal).toHaveCount(0);
+  await expect(page.getByLabel('Current result', { exact: true })).toBeFocused();
   await operation.click();
   await dialog.getByLabel('Engagement').selectOption('support');
   await dialog.getByLabel('From', { exact: true }).fill('2026-12-01');
@@ -2364,6 +2436,7 @@ test('Invoice Book reviews specific hours and retries the same selection after a
   await expect(morning).toBeChecked();
   await create.click();
   await expect(dialog.getByRole('status')).toContainText(/Created 1 pending item for USD\s+75\.00/);
+  await expect(overview).toContainText(/USD\s+50\.00/);
   expect(submissions).toHaveLength(2);
   expect(submissions[0]).toEqual(submissions[1]);
   expect(submissions[0]).toMatchObject({ engagement_id: 'support', engagement_revision: engagement.revision,
@@ -2387,14 +2460,12 @@ test('Invoice Book keeps billing scope and retry feedback in view while reviewin
     id: 'handoff', revision: 'd'.repeat(64), worked_on: '2026-12-03', task: 'Handoff',
     description: 'Final review', minutes: 30, amount_cents: 5000,
   }];
-  const { operation, dialog, engagement, reviews, submissions } = await installInvoiceHoursFixture(page, entries, next);
-  await operation.click();
-  await dialog.getByLabel('Engagement').selectOption('support');
+  const { dialog, engagement, reviews, submissions } = await installInvoiceHoursFixture(page, entries, next);
+  await page.getByRole('button', { name: /Review hours for Acme/ }).press('Enter');
   const from = dialog.getByLabel('From', { exact: true });
   const through = dialog.getByLabel('Through', { exact: true });
-  await from.fill('2026-12-01');
-  await through.fill('2026-12-31');
-  await dialog.getByRole('button', { name: 'Review hours', exact: true }).press('Enter');
+  await expect(from).toHaveValue('2026-12-02');
+  await expect(through).toHaveValue('2026-12-03');
   const first = dialog.getByRole('checkbox', { name: 'Select Session 1 on 2026-12-02', exact: true });
   await first.check();
   await dialog.getByRole('button', { name: 'Load more hours', exact: true }).scrollIntoViewIfNeeded();
@@ -2410,7 +2481,7 @@ test('Invoice Book keeps billing scope and retry feedback in view while reviewin
   await expect(through).toBeInViewport({ ratio: 1 });
   await expect(dialog.getByRole('columnheader', { name: 'Work', exact: true })).toBeInViewport({ ratio: 1 });
   const billing = dialog.getByRole('complementary', { name: 'Billing summary', exact: true });
-  await expect(billing.getByText('2026-12-01 to 2026-12-31', { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(billing.getByText('2026-12-02 to 2026-12-03', { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(billing.getByText(/2 selected.*125\.00/u)).toBeInViewport({ ratio: 1 });
   expect(submissions).toHaveLength(0);
 
@@ -2434,8 +2505,12 @@ test('Invoice Book keeps billing scope and retry feedback in view while reviewin
   await expect(dialog.getByRole('status')).toContainText(/Created 2 pending items for USD\s+125\.00/u);
   expect(submissions).toHaveLength(2);
   expect(submissions[0]).toMatchObject({ engagement_id: 'support', engagement_revision: engagement.revision,
-    from: '2026-12-01', through: '2026-12-31', entries: [
+    from: '2026-12-02', through: '2026-12-03', entries: [
       { id: entries[0]!.id, revision: entries[0]!.revision }, { id: next[0]!.id, revision: next[0]!.revision },
     ] });
   expect(submissions[1]).toEqual(submissions[0]);
+  const overview = page.getByRole('region', { name: 'Unbilled hours' });
+  await expect(overview).toContainText(/USD\s+825\.00/u);
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(overview.getByRole('button', { name: /Review hours for Acme/ })).toBeFocused();
 });

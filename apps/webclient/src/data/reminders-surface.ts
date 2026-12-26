@@ -38,7 +38,7 @@ import {
   type CalendarEventRef, type CalendarEventSnapshot,
   type ReminderFollowUpCreateRequest, type ReminderFollowUpCreateResult,
 } from '@recued/contracts';
-import { e, stampZone } from '@recued/ui-shared';
+import { e, stampZone, counted } from '@recued/ui-shared';
 import type { TaskReadyReminderCallers } from './task-ready-reminder.js';
 import { confirmedReminderEventHref } from '../calendar/event-context.js';
 
@@ -849,7 +849,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     return `
       <ol class="reminders-list reminders-queue" role="list" aria-label="${showState ? 'Matching reminders' : 'Reminders still to ring'}">${rows}</ol>
       <div class="reminders-list-footer">
-        <p class="reminders-subtle">${state.paging ? `Showing ${state.reminders.length} of ${state.matchedCount} matching reminders · ${state.count} waiting in all.`
+        <p class="reminders-subtle">${state.paging ? `Showing ${state.reminders.length} of ${counted(state.matchedCount, 'matching reminder')} · ${state.count} waiting in all.`
           : state.count > state.reminders.length ? `Showing the first ${state.reminders.length} of ${state.count}.` : `${state.count} waiting.`}</p>
         ${state.moreError ? `<p role="alert" class="reminders-error">${e(state.moreError)}</p>` : ''}
         ${state.nextCursor ? `<button type="button" class="data-button" ${act('reminders-more')} ${focus('more')}

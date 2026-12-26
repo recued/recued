@@ -6,6 +6,7 @@ import { lookupReceptionStaticAsset } from '../../../backend/server/src/ports/re
 import { installCustomerWorkFixture } from './fixtures/customer-work.js';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { MASKED_LINK, pasteAfterKeyboardCopy } from './helpers/secret-link.js';
 import type {} from './harness/quote-signoff-harness.js';
 
 declare global { interface Window { __finishSignoffCopy?: () => void } }
@@ -117,7 +118,7 @@ test('explains added-work replacement before preparation and publishes the revie
   await page.getByLabel('Invoice reference', { exact: true }).fill('INV-ADD');
   await page.getByRole('button', { name: 'Prepare added-work preview', exact: true }).click();
   await expect(page.locator('[data-signoff-preview] h3')).toBeFocused();
-  await expect(page.locator('[data-signoff-preview]')).toContainText('150.0000 GBP');
+  await expect(page.locator('[data-signoff-preview]')).toContainText('New total: £150.00');
   await page.getByRole('button', { name: 'Publish sign-off link', exact: true }).click();
   const calls = await page.evaluate(() => window.__quoteSignoff.calls);
   expect(calls.find(call => call.method === 'reception.signoff.prepare_addition')?.payload).toMatchObject({ parent_signoff_id: 'a1fecd4e-42ce-42a2-b7e7-731ce51a01b2' });
@@ -149,7 +150,7 @@ test('mobile request cards keep precise money and one main action without overfl
   await page.goto(`${APP}?jobs=6#reception/signoffs`);
   const card = page.locator('[data-signoff-history] article').first();
   await expect(card.getByRole('link', { name: 'Open job', exact: true })).toBeVisible();
-  await expect(card.locator('.signoff-amount')).toHaveText('120.0000 GBP');
+  await expect(card.locator('.signoff-amount')).toHaveText('£120.00');
   await expect(card.locator('[data-signoff-state]')).toHaveText('Work and invoice released');
   await expect(card.getByText('Quote Q-1', { exact: true })).toBeVisible();
   await expect(card.locator('a:visible,button:visible,summary:visible')).toHaveCount(2);
@@ -171,7 +172,9 @@ test('copies the exact link to the browser clipboard and shows expiry and feedba
   await expect(card.locator('time')).toHaveAttribute('datetime', /Z$/);
   await card.getByRole('button', { name: 'Copy link', exact: true }).click();
   await expect(card.getByRole('status')).toHaveText('Link copied.');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await card.getByLabel('Customer sign-off link', { exact: true }).inputValue());
+  // The field paints a mask (`../src/shell/secret-on-screen.ts`); Copy still copies the whole link.
+  await expect(card.getByLabel('Customer sign-off link', { exact: true })).toHaveValue(MASKED_LINK);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('https://studio.example.test/r/signoff/fixture-token');
   await card.screenshot({ path: info.outputPath('signoff-link-ready.png') });
 });
 
@@ -183,6 +186,8 @@ test('selects the visible link for manual copying when clipboard access fails', 
   await expect(input).toBeFocused();
   expect(await input.evaluate((node: HTMLInputElement) => node.selectionEnd! - node.selectionStart!)).toBe((await input.inputValue()).length);
   await expect(card.getByRole('status')).toContainText('The link is selected');
+  // The field paints a mask (`../src/shell/secret-on-screen.ts`), but copying it by hand copies the whole link.
+  expect(await pasteAfterKeyboardCopy(page, input)).toBe('https://studio.example.test/r/signoff/fixture-token');
 });
 
 test('a stalled clipboard falls back to manual selection after its deadline', async ({ page }) => {

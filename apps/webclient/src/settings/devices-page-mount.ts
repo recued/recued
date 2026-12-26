@@ -73,6 +73,7 @@ import {
 } from '@recued/ui-shared/account';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { DEVICES_WORKSPACE_STYLES } from './devices-workspace-styles.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -105,6 +106,8 @@ export interface MountDevicesPageOptions {
   /** Element the renderer mounts into. Owned wholesale — innerHTML
    *  is overwritten on every state transition. */
   host: HTMLElement;
+  /** Stable controls provided by the Settings route. */
+  toolbar?: { heading: HTMLElement; filter: HTMLInputElement };
   /** `pair.list` rpc caller for mount, manual checks, broadcasts, and
    *  reconciliation after a successful revoke. */
   runPairList: PairListCaller;
@@ -143,6 +146,8 @@ export interface DevicesPageMount {
    *  command or current roster refresh.
    *  Initial, broadcast, manual, and retry reads alone are excluded. */
   hasInFlightWork(): boolean;
+  hasUnsavedChanges(): boolean;
+  dismissReview(): void;
   pendingOperation(): 'rename' | 'revoke' | null;
   /** Synchronous teardown — clears host + detaches the click
    *  listener. */
@@ -156,7 +161,6 @@ export interface DevicesPageMount {
 interface MountState {
   rows: DevicesPageRow[];
   renamingInstanceId?: string;
-  renameDraft?: string;
   renameSaving?: boolean;
   renameError?: string;
   confirmingInstanceId?: string;
@@ -230,7 +234,11 @@ export const mountDevicesPage = (
     loading: true,
   };
   let disposed = false;
+  // Only edited names belong here. An untouched field follows a label
+  // changed on another client, and never creates a leave prompt.
+  const drafts = new Map<string, string>();
   let revokeInFlight = false;
+  let reviewInvalidated = false;
   let listRevision = 0;
   let resolveRevokeRoster: (() => void) | null = null;
 
@@ -263,7 +271,9 @@ export const mountDevicesPage = (
     const candidate = findAction(action, instanceId);
     if (candidate === null) return false;
     candidate.focus({ preventScroll: true });
-    candidate.scrollIntoView?.({ block: 'nearest' });
+    const review = candidate.closest?.<HTMLElement>('.account-devices-confirm-panel');
+    if (review) scrollSettingsTarget(review, 'center');
+    else candidate.scrollIntoView?.({ block: 'nearest' });
     return true;
   };
 
@@ -300,7 +310,7 @@ export const mountDevicesPage = (
   const focusRecoveredRoster = (): void => {
     if (focusAction('revoke-device')) return;
     if (typeof host.querySelector !== 'function') return;
-    const heading = host.querySelector<HTMLElement>(
+    const heading = options.toolbar?.heading ?? host.querySelector<HTMLElement>(
       '#account-devices .rx-section-title',
     );
     if (heading === null) return;
@@ -316,28 +326,37 @@ export const mountDevicesPage = (
       || doc.activeElement === doc.body;
   };
 
-  /** The rename field the owner is typing in, if one is open. Its value is
-   *  read back before every render, which replaces the whole table. */
   const renameInput = (): HTMLInputElement | null => {
     if (typeof host.querySelector !== 'function') return null;
     return host.querySelector<HTMLInputElement>('[data-rename-input]');
   };
 
+  const rememberName = (): void => {
+    const id = state.renamingInstanceId;
+    if (id === undefined || state.renameSaving) return;
+    const input = renameInput();
+    if (input?.getAttribute('data-instance-id') !== id) return;
+    const row = state.rows.find(device => device.instance_id === id);
+    if (row && input.value !== row.display_name) drafts.set(id, input.value);
+    else drafts.delete(id);
+  };
+
   const render = (): void => {
     if (disposed) return;
-    // A refresh mid-rename must not take the typed name with it.
-    const typed = renameInput();
-    if (typed !== null && typed.getAttribute('data-instance-id') === state.renamingInstanceId) {
-      state = { ...state, renameDraft: typed.value };
+    const filter = options.toolbar?.filter;
+    if (filter) {
+      filter.hidden = state.rows.length < 6 && !filter.value && host.ownerDocument?.activeElement !== filter;
     }
+    const draft = state.renamingInstanceId === undefined ? undefined : drafts.get(state.renamingInstanceId);
     const pageState: DevicesPageState = {
       rows: state.rows,
+      ...(filter ? { workspace: { filter: filter.value || '', drafts } } : {}),
       selfRemovalHint: DEVICES_SELF_REMOVAL_HINT,
       ...(options.runPairRename !== undefined ? { renameAvailable: true } : {}),
       ...(state.renamingInstanceId !== undefined
         ? {
           renamingInstanceId: state.renamingInstanceId,
-          ...(state.renameDraft !== undefined ? { renameDraft: state.renameDraft } : {}),
+          ...(draft !== undefined ? { renameDraft: draft } : {}),
           ...(state.renameSaving === true ? { renameSaving: true } : {}),
           ...(state.renameError !== undefined ? { renameError: state.renameError } : {}),
         }
@@ -349,7 +368,7 @@ export const mountDevicesPage = (
           : {}),
       },
       // A list that never loaded is not an empty one: no "No paired devices yet."
-      ...(state.listError && state.lastSuccessfulAt === undefined
+      ...(state.lastSuccessfulAt === undefined
         ? { listUnavailable: true }
         : {}),
       ...(state.confirmingInstanceId !== undefined
@@ -436,16 +455,17 @@ export const mountDevicesPage = (
     input.focus({ preventScroll: true });
     if (select) {
       input.select?.();
-      input.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      scrollSettingsTarget(input.closest?.('form') ?? input, 'center');
     } else if (typeof selection?.start === 'number' && typeof selection.end === 'number') {
       input.setSelectionRange?.(selection.start, selection.end, selection.direction ?? undefined);
     } else input.setSelectionRange?.(input.value.length, input.value.length);
   };
 
   const closeRename = (instanceId: string): void => {
+    if (instanceId !== state.renamingInstanceId || state.renameSaving) return;
+    drafts.delete(instanceId);
     setState({
       renamingInstanceId: undefined,
-      renameDraft: undefined,
       renameSaving: false,
       renameError: undefined,
     });
@@ -459,20 +479,21 @@ export const mountDevicesPage = (
     if (disposed || rename === undefined || state.renameSaving === true) return;
     if (state.renamingInstanceId !== instanceId) return;
     const selection = renameSelection(renameInput());
-    const typed = renameInput()?.value ?? state.renameDraft ?? '';
+    rememberName();
+    const typed = renameInput()?.value ?? drafts.get(instanceId) ?? '';
     const name = typed.trim();
     if (name.length === 0 || name.length > DEVICE_NAME_MAX_CHARS) {
       setState({
-        renameDraft: typed,
         renameError: `Type a name of 1 to ${DEVICE_NAME_MAX_CHARS} characters.`,
       });
       focusRenameInput(false, selection);
       return;
     }
-    setStatePreservingFocus({ renameDraft: typed, renameSaving: true, renameError: undefined });
+    setStatePreservingFocus({ renameSaving: true, renameError: undefined });
     focusAction('save-rename', instanceId);
+    let saved: { display_name: string };
     try {
-      await rename({ instance_id: instanceId, display_name: name });
+      saved = await rename({ instance_id: instanceId, display_name: name });
     } catch (err) {
       if (disposed) return;
       const save = findAction('save-rename', instanceId);
@@ -486,12 +507,12 @@ export const mountDevicesPage = (
       return;
     }
     if (disposed) return;
+    drafts.delete(instanceId);
     // Show the new name at once; the roster read confirms it.
     setStatePreservingFocus({
       rows: state.rows.map((row) =>
-        row.instance_id === instanceId ? { ...row, display_name: name } : row),
+        row.instance_id === instanceId ? { ...row, display_name: saved.display_name } : row),
       renamingInstanceId: undefined,
-      renameDraft: undefined,
       renameSaving: false,
       renameError: undefined,
     });
@@ -536,13 +557,37 @@ export const mountDevicesPage = (
     const rows = response.devices
       .filter((d) => d.revoked_at === null)
       .map((d) => toDevicesPageRow(d, options.currentInstanceId));
+    const firstRead = state.lastSuccessfulAt === undefined;
+    const byId = new Map(rows.map(row => [row.instance_id, row]));
+    for (const [id, name] of drafts) {
+      const row = byId.get(id);
+      if (!row || row.display_name === name) drafts.delete(id);
+    }
+    const reviewed = state.rows.find(row => row.instance_id === state.confirmingInstanceId);
+    const next = reviewed && byId.get(reviewed.instance_id);
+    // Never transfer consent across a change of identity, including when
+    // the same ID returns with a different label or pairing.
+    if (reviewed && (!next || reviewed.display_name !== next.display_name
+      || reviewed.kind !== next.kind || reviewed.paired_at !== next.paired_at)) {
+      reviewInvalidated = true;
+    }
     setStatePreservingFocus({
       rows,
+      ...(reviewInvalidated && !state.revokingInstanceId
+        ? { confirmingInstanceId: undefined, revokeError: undefined } : {}),
+      ...(state.renamingInstanceId && !byId.has(state.renamingInstanceId) && !state.renameSaving
+        ? { renamingInstanceId: undefined, renameError: undefined } : {}),
       loading: false,
       listError: undefined,
       listRetrying: false,
       lastSuccessfulAt: (options.now ?? Date.now)(),
     });
+    // The deep link may have scrolled an empty, short page. Once the rows
+    // arrive, align the title only while the section still owns focus.
+    if (firstRead && options.toolbar) {
+      const section = host.closest?.<HTMLElement>('[data-recued-settings-section="devices"]');
+      if (section && section === host.ownerDocument.activeElement) scrollSettingsTarget(section);
+    }
     if (revision === listRevision) settleRevokeRoster();
   };
 
@@ -560,7 +605,8 @@ export const mountDevicesPage = (
   // ── Revoke pipeline ──────────────────────────────────────────
   const doRevoke = async (instanceId: string): Promise<void> => {
     if (disposed || revokeInFlight) return;
-    if (isSelfInstance(instanceId)) return;
+    if (isSelfInstance(instanceId) || state.confirmingInstanceId !== instanceId
+      || state.renamingInstanceId === instanceId || reviewInvalidated) return;
     revokeInFlight = true;
     try {
       setState({
@@ -579,14 +625,15 @@ export const mountDevicesPage = (
         const detail = humanizeRpcError(err);
         setStatePreservingFocus({
           revokingInstanceId: undefined,
-          // Keep `confirmingInstanceId` set so the user can Cancel or
-          // retry from the same expanded panel (DD#3).
+          // Retry inline only if the original review still applies.
+          ...(reviewInvalidated ? { confirmingInstanceId: undefined } : {}),
           revokeError: REVOKE_ERROR_COPY(detail),
         });
         if (returnAction !== undefined) focusAction(returnAction, instanceId);
         return;
       }
       if (disposed) return;
+      drafts.delete(instanceId);
       const advanceFocus = focusedRevokeAction(instanceId) !== undefined;
       // Render the accepted receipt immediately, then let pair.list reconcile
       // the row's authoritative `revoked_at` state. The receipt survives both
@@ -612,6 +659,20 @@ export const mountDevicesPage = (
     }
   };
 
+  const dismissReview = (): void => {
+    if (disposed || !state.confirmingInstanceId) return;
+    reviewInvalidated = true;
+    if (!state.revokingInstanceId) setState({ confirmingInstanceId: undefined, revokeError: undefined });
+  };
+
+  const onFilter = (): void => {
+    // Keep parked edits by ID, but never hide a live confirmation behind a filter.
+    setState({
+      ...(!state.renameSaving ? { renamingInstanceId: undefined, renameError: undefined } : {}),
+      ...(!state.revokingInstanceId ? { confirmingInstanceId: undefined, revokeError: undefined } : {}),
+    });
+  };
+
   // ── Delegated click listener ─────────────────────────────────
   const onClick = (event: Event): void => {
     const target = event.target as
@@ -621,7 +682,7 @@ export const mountDevicesPage = (
       | null;
     if (!target?.closest) return;
     const actionEl = target.closest('[data-action]') as HTMLElement | null;
-    if (!actionEl) return;
+    if (!actionEl || actionEl.isConnected === false) return;
     const action = actionEl.getAttribute('data-action');
     const instanceId = actionEl.getAttribute('data-instance-id') ?? '';
     if (action === 'refresh-devices') {
@@ -640,10 +701,14 @@ export const mountDevicesPage = (
     }
     if (action === 'revoke-device') {
       // R30 defect #1 — never open a confirm for our own instance.
-      if (!instanceId || isSelfInstance(instanceId) || revokeInFlight) return;
+      if (!instanceId || isSelfInstance(instanceId) || revokeInFlight
+        || !state.rows.some(row => row.instance_id === instanceId)
+        || (state.renameSaving && state.renamingInstanceId === instanceId)) return;
+      reviewInvalidated = false;
       // DD#2 — single-row confirm. Opening a new confirm collapses any
       // existing one + clears stale error copy.
       setState({
+        ...(!state.renameSaving ? { renamingInstanceId: undefined, renameError: undefined } : {}),
         confirmingInstanceId: instanceId,
         revokingInstanceId: undefined,
         revokeError: undefined,
@@ -660,7 +725,7 @@ export const mountDevicesPage = (
       // The cancel button is disabled mid-rpc, but a defensive guard
       // here keeps the state-machine deterministic if a stray click
       // slips through (e.g. a fake DOM in tests).
-      if (state.revokingInstanceId !== undefined) return;
+      if (state.revokingInstanceId !== undefined || state.confirmingInstanceId !== instanceId) return;
       setState({
         confirmingInstanceId: undefined,
         revokeError: undefined,
@@ -680,10 +745,10 @@ export const mountDevicesPage = (
     if (action === 'rename-device') {
       if (!instanceId || options.runPairRename === undefined || state.renameSaving === true) return;
       const row = state.rows.find((candidate) => candidate.instance_id === instanceId);
-      if (row === undefined) return;
+      if (row === undefined || state.revokingInstanceId === instanceId) return;
       setState({
+        ...(!state.revokingInstanceId ? { confirmingInstanceId: undefined, revokeError: undefined } : {}),
         renamingInstanceId: instanceId,
-        renameDraft: row.display_name,
         renameSaving: false,
         renameError: undefined,
       });
@@ -726,6 +791,8 @@ export const mountDevicesPage = (
     }
   };
 
+  options.toolbar?.filter.addEventListener('input', onFilter);
+  host.addEventListener('input', rememberName);
   host.addEventListener('click', onClick);
   host.addEventListener('submit', onSubmit);
   host.addEventListener('keydown', onKeyDown as EventListener);
@@ -745,6 +812,9 @@ export const mountDevicesPage = (
 
   return {
     refresh,
+    dismissReview,
+    hasUnsavedChanges: () => !disposed && [...drafts.keys()].some(id =>
+      !state.renameSaving || state.renamingInstanceId !== id),
     hasInFlightWork: () => !disposed && (revokeInFlight || state.renameSaving === true),
     pendingOperation: () => disposed ? null : state.renameSaving === true ? 'rename' : revokeInFlight ? 'revoke' : null,
     dispose: () => {
@@ -752,6 +822,9 @@ export const mountDevicesPage = (
       disposed = true;
       settleRevokeRoster();
       if (unsubscribePairList) unsubscribePairList();
+      options.toolbar?.filter.removeEventListener('input', onFilter);
+      host.removeEventListener('input', rememberName);
+      drafts.clear();
       host.removeEventListener('click', onClick);
       host.removeEventListener('submit', onSubmit);
       host.removeEventListener('keydown', onKeyDown as EventListener);
@@ -877,7 +950,6 @@ export const DEVICES_PAGE_STYLES = `
   gap: 6px;
 }
 .account-devices-confirm-heading { margin: 0; font-weight: 600; }
-.account-devices-confirm-list { margin: 0; padding-left: 18px; color: var(--fg-muted); }
 .account-devices-confirm-recover { margin: 0; color: var(--fg-muted); font-size: 12px; }
 .account-devices-confirm-actions { display: flex; gap: 8px; margin-top: 4px; }
 .account-devices-confirm-status { margin: 0; color: var(--fg-muted); }

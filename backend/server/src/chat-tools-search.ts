@@ -28,15 +28,17 @@
  *  `*.search` primitives. */
 
 import {
+  goalWakeOf,
   type ChatDispatchContext,
   type ChatDispatchResult,
   type ExecutionSource,
   type InstallOffer,
   type InternalToolRegistry,
+  type ScoredSearchable,
   type ToolEntry,
   type ToolTier,
 } from '@recued/contracts';
-import { searchToolCatalog } from '@recued/recipes';
+import { searchToolCatalogScored } from '@recued/recipes';
 import {
   anyCatalogModeUsesToolsSearch,
   catalogModeUsesToolsSearch,
@@ -48,7 +50,7 @@ import {
 } from './chat-doc-search.js';
 import { TOOLS_SEARCH_TOOL_NAME } from './chat-tools-search-name.js';
 import type { InstalledMatchText } from './install-offers/match.js';
-import { rawOpLookupInputSchema, type RawOpToolEntry } from './raw-op-tool-catalog.js';
+import { rawOpEntryForGoal, rawOpLookupInputSchema, type RawOpToolEntry } from './raw-op-tool-catalog.js';
 import { forwardedRegistryHooks } from './registry-forwarding.js';
 
 /** D-323 — the marketplace offers for one search: its query, and what it found
@@ -71,6 +73,17 @@ export { TOOLS_SEARCH_TOOL_NAME };
  *  push an equal-scoring rival out of the result set entirely (round-13
  *  audit, T4 § 6.4). Uncapped, ties still order the list but nothing is
  *  hidden. The model may still bound the count itself via `limit`. */
+
+/** 2026-12-19 (D-347 §13; the owner: "yes to both") — a keyword search lists every match, best first, and gives the
+ *  `args_schema` only to one scoring at least this share of the top match's score; one past it is listed by name and
+ *  description, and an exact search of its name gives the schema. A switched-off match past the band of its own list
+ *  is named alone. By score, never by place: ties share the band, so no name pushes a rival out of it (the ruling
+ *  above), and nothing is hidden. Measured on 48 searches of a 400-tool install: the result's median 28,074 characters
+ *  to 11,881 (p90 56,128 to 25,885), the recipe wanted in the band in 44 of the 47 that found it; a model run 96 times
+ *  an arm on them called it in 32 runs and 37 (2 after a lookup), median 68,081 prompt tokens a run to 58,787. Live, in
+ *  Recued's own chat turn (48 requests, each on an install of 124 callable and 276 switched off): the recipe wanted
+ *  called in 29 of 48, as in both runs before; as many main calls; prompt tokens 12 to 17% fewer. */
+export const TOOLS_SEARCH_SCHEMA_BAND = 0.5;
 
 /** The synthetic Tier-1 catalog entry. Hand-built (not a closed-list
  *  `Tier1ToolName`) because this tool is chat-index-mode-only. */
@@ -111,6 +124,22 @@ export const TOOLS_SEARCH_TOOL_ENTRY: ToolEntry = {
 // the found recipe to the user instead.
 const TOOLS_SEARCH_MATCHES_GUIDANCE =
   'These are invocable tool definitions. Call the one you need NOW by its `recipe_slug` with args matching its `args_schema` — EMIT that tool call; do not describe or summarize the recipe to the user instead of running it. You already have everything required; do not search again for it.';
+/** D-347 §13 — told when a match is listed without its schema (`TOOLS_SEARCH_SCHEMA_BAND`). The banded result's
+ *  guidance as measured, whose matches guidance's "do not search again" would contradict the lookup, and the last
+ *  sentence the live check showed it needs: without a stop, live turns searched again with other words, 2.92 times a
+ *  run against 2.34, in 6.35 main calls against 5.74, and sent more prompt in all than before the band; with it, 2.04
+ *  and 5.77. */
+const TOOLS_SEARCH_BAND_LOOKUP =
+  ' One listed without an `args_schema` matched less well: if it is the one you need, search its exact `recipe_slug` '
+  + 'alone to get its `args_schema`, then call it.';
+const TOOLS_SEARCH_BANDED_MATCHES_GUIDANCE =
+  'These are invocable tools, best match first. Call the one you need NOW by its `recipe_slug` with args matching its '
+  + '`args_schema` — EMIT that tool call; do not describe or summarize the recipe to the user instead of running it.'
+  + TOOLS_SEARCH_BAND_LOOKUP + ' Every installed match is listed: do NOT retry tools.search with reworded queries.';
+/** D-347 §13 — told when a switched-off match past its band is named alone. */
+const TOOLS_SEARCH_TURNED_OFF_LOOKUP =
+  ' One named by its `recipe_slug` alone matched less well: if it could be the one that fits, search that '
+  + '`recipe_slug` alone to see what it does and where to turn it on.';
 const TOOLS_SEARCH_EXACT_GUIDANCE =
   'Call this tool by its recipe_slug with args matching args_schema. You have its definition.';
 const TOOLS_SEARCH_EXACT_AMBIGUOUS_GUIDANCE =
@@ -128,6 +157,11 @@ const TOOLS_SEARCH_DOCS_ONLY_GUIDANCE =
 // Exported for the qualification bench, which answers a search with it.
 export const TOOLS_SEARCH_NO_MATCH_GUIDANCE =
   'No installed recipe tool or action matches this request. Do NOT retry tools.search with reworded queries. Handle it with the core tools already listed, answer the user from your own knowledge, or tell the user that no matching recipe or action is installed.';
+
+/** D-419 slice 3 — told a goal's own turn when nothing it may use matches: nobody is there to install or to turn on what
+ *  would. ⚠ Model-facing: internal design notes. */
+export const TOOLS_SEARCH_GOAL_NO_MATCH_GUIDANCE =
+  'Nothing this goal may use does that. Do NOT search again with other words: go on without it, or leave it to the user as a task.';
 
 /** D-323 — nothing installed matches, and the marketplace has something that
  *  would. ⛔ THE MODEL CANNOT INSTALL AND MUST NOT SAY IT DID. The offers are
@@ -150,11 +184,12 @@ const TOOLS_SEARCH_INSTALLABLE_ADDENDUM =
  *  the owner (Self (you) → Recipes or Ops on the Contracts page). The owner asked that their
  *  own turns know everything: before, an installed recipe they had switched off was simply
  *  absent from the search, and the model told them nothing installed could do it. */
-const TOOLS_SEARCH_TURNED_OFF_GUIDANCE =
+const turnedOffGuidance = (lookUp: boolean): string =>
   'No recipe or action you can call matches this request, but the installed ones in "turned_off" '
   + 'do. They are switched off for the owner, so you cannot call them. Name the one that fits, say '
   + 'what it would do, and tell the owner to turn it on where its "turn_on_under" says and to let you '
-  + 'know once it is on, so you can carry on. Do NOT retry tools.search with reworded queries.';
+  + 'know once it is on, so you can carry on.' + (lookUp ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '')
+  + ' Do NOT retry tools.search with reworded queries.';
 const TOOLS_SEARCH_TURNED_OFF_ADDENDUM =
   ' The installed ones in "turned_off" match too, but are switched off for the owner: if one fits '
   + 'better, name it and tell the owner to turn it on where its "turn_on_under" says and to let you '
@@ -167,10 +202,11 @@ const TOOLS_SEARCH_INSTALLABLE_GUIDANCE =
  *  matches guidance: that one says to call a match NOW, and on a new server
  *  the match for "rent collection" was Open commitments. The model still may,
  *  when one of them does the job. */
-const TOOLS_SEARCH_PARTIAL_MATCHES_GUIDANCE =
+const partialMatchesGuidance = (lookUp: boolean): string =>
   'These installed tools share words with the request, but none is about what it asks. If one of '
-  + 'them does what the user asked, call it now by its `recipe_slug`. If none does, do not call '
-  + 'them. ' + TOOLS_SEARCH_INSTALLABLE_ADDENDUM + ' Do NOT retry tools.search with reworded queries.';
+  + 'them does what the user asked, call it now by its `recipe_slug`.' + (lookUp ? TOOLS_SEARCH_BAND_LOOKUP : '')
+  + ' If none does, do not call them. ' + TOOLS_SEARCH_INSTALLABLE_ADDENDUM
+  + ' Do NOT retry tools.search with reworded queries.';
 
 const resolveToolsSearchLimit = (raw: unknown): number => {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return Number.POSITIVE_INFINITY;
@@ -312,14 +348,29 @@ const dispatchToolsSearch = (
     const matchesExact = (entry: SearchableToolEntry): boolean =>
       hasSlug ? entry.name === query : entry.mcpBinding?.tool === query;
     const exact = catalog.some(matchesExact) || offCatalog.some(matchesExact);
-    const search = (entries: readonly SearchableToolEntry[]) => {
+    const search = (entries: readonly SearchableToolEntry[]): ReadonlyArray<ScoredSearchable<SearchableToolEntry>> => {
       const scoped = connection === undefined ? entries : entries.filter((entry) =>
         entry.mcpBinding !== undefined && boundCatalogs?.has(entry.mcpBinding.catalogSlug) === true);
-      return exact ? scoped.filter(matchesExact) : searchToolCatalog(scoped, rawQuery, limit);
+      // An exact lookup ranks nothing: what it names is the answer.
+      return exact
+        ? scoped.filter(matchesExact).map((item) => ({ item, score: 0 }))
+        : searchToolCatalogScored(scoped, rawQuery, limit);
     };
-    const matches = search(catalog);
-    const offMatches = search(offCatalog);
+    const ranked = search(catalog);
+    const rankedOff = search(offCatalog);
+    const matches = ranked.map(({ item }) => item);
+    const offMatches = rankedOff.map(({ item }) => item);
     const discover = !exact && connection === undefined;
+    // D-347 §13 — the band of a list, drawn from its own top score: on a keyword search only. An exact or a
+    //   connection's search shows each in full, as before.
+    const inBand = (list: ReadonlyArray<ScoredSearchable<SearchableToolEntry>>) => {
+      const floor = TOOLS_SEARCH_SCHEMA_BAND * (list[0]?.score ?? 0);
+      return ({ score }: ScoredSearchable<SearchableToolEntry>): boolean => !discover || score >= floor;
+    };
+    const matchInBand = inBand(ranked);
+    const offInBand = inBand(rankedOff);
+    const lookUpMatch = !ranked.every(matchInBand);
+    const lookUpOff = !rankedOff.every(offInBand);
     const connectionGuidance = connection === undefined ? '' : ' Pass the returned connection as the tool’s connection argument.';
     const tabOf = new Map(turnedOff.map(({ entry, tab }) => [entry.name, tab] as const));
     const placeOf = new Map(turnedOff.flatMap(({ entry, turn_on_under }) => turn_on_under !== undefined ? [[entry.name, turn_on_under] as const] : []));
@@ -328,14 +379,17 @@ const dispatchToolsSearch = (
     // both — but a tool is a thing the model can DO, so it leads. Doc hits are
     // capped hard (`DOC_MATCH_LIMIT`) so they can never crowd the matches that
     // let the turn actually accomplish something.
-    const docs = discover ? searchDocIndex(rawQuery) : [];
+    // D-419 slice 3 — never for a goal's own turn: it finds what its owner let it use, and nobody is there to follow a
+    // guide's steps or to install a pack.
+    const forGoal = goalWakeOf(ctx?.execution_source) !== undefined;
+    const docs = discover && !forGoal ? searchDocIndex(rawQuery) : [];
     // D-323 — asked on unscoped keyword searches, with what it found installed: the source
     // offers nothing when something installed does it (ruling P2), and decides
     // that by the request's subject. ⛔ NOT by `matches.length`: the search
     // above counts any word found as letters ("rent" in "current"), and gated
     // on it, four of six requests only the marketplace serves were offered
     // nothing (spec §3a). A failing source offers nothing.
-    const offers = discover && installOffers !== undefined
+    const offers = discover && !forGoal && installOffers !== undefined
       // Something installed and switched off does it too: the owner turns it on, and is not
       // offered a pack for what they already have.
       ? await installOffers(rawQuery, [...matches, ...offMatches].map((entry) => ({
@@ -350,11 +404,14 @@ const dispatchToolsSearch = (
         query: rawQuery,
         ...(connection !== undefined ? { connection } : {}),
         match_count: matches.length,
-        matches: matches.map((entry) => ({
-          recipe_slug: entry.name,
-          description: entry.description,
-          args_schema: discover ? entry.arg_schema : rawOpLookupInputSchema(entry),
-        })),
+        matches: ranked.map((scored) => {
+          const item = forGoal ? rawOpEntryForGoal(scored.item) : scored.item;
+          return {
+            recipe_slug: item.name,
+            description: item.description,
+            ...(matchInBand(scored) ? { args_schema: discover || forGoal ? item.arg_schema : rawOpLookupInputSchema(item) } : {}),
+          };
+        }),
         // ⚠ Omitted entirely when empty rather than sent as `[]`. An empty key
         // still costs packet budget on every no-doc search, and an absent one
         // cannot be misread as "the docs say nothing about this".
@@ -366,11 +423,14 @@ const dispatchToolsSearch = (
         // them can be called. The turn's answer carries these to the owner.
         ...(offMatches.length > 0
           ? {
-              turned_off: offMatches.map((entry) => ({
-                recipe_slug: entry.name,
-                description: entry.description,
-                turn_on_under: placeOf.get(entry.name) ?? `Self (you) → ${tabOf.get(entry.name) ?? 'Recipes'} on the Contracts page`,
-              })),
+              turned_off: rankedOff.map((scored) => offInBand(scored)
+                ? {
+                  recipe_slug: scored.item.name,
+                  description: scored.item.description,
+                  turn_on_under: placeOf.get(scored.item.name)
+                    ?? `Self (you) → ${tabOf.get(scored.item.name) === 'Ops' ? 'Actions' : 'Recipes'} on the Contracts page`,
+                }
+                : { recipe_slug: scored.item.name }),
             }
           : {}),
         ...(offers.length > 0
@@ -390,11 +450,12 @@ const dispatchToolsSearch = (
               + connectionGuidance
               + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
           : matches.length > 0
-            ? (offers.length > 0 ? TOOLS_SEARCH_PARTIAL_MATCHES_GUIDANCE : TOOLS_SEARCH_MATCHES_GUIDANCE)
+            ? (offers.length > 0 ? partialMatchesGuidance(lookUpMatch)
+              : lookUpMatch ? TOOLS_SEARCH_BANDED_MATCHES_GUIDANCE : TOOLS_SEARCH_MATCHES_GUIDANCE)
               + connectionGuidance
-              + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
+              + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM + (lookUpOff ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '') : '')
             : offMatches.length > 0
-              ? TOOLS_SEARCH_TURNED_OFF_GUIDANCE
+              ? turnedOffGuidance(lookUpOff)
             : connection !== undefined
               ? 'No callable tool matching this query was found on the requested connection.'
             : docs.length > 0
@@ -408,7 +469,7 @@ const dispatchToolsSearch = (
                 : TOOLS_SEARCH_DOCS_ONLY_GUIDANCE)
               : offers.length > 0
                 ? TOOLS_SEARCH_INSTALLABLE_GUIDANCE
-                : TOOLS_SEARCH_NO_MATCH_GUIDANCE,
+                : forGoal ? TOOLS_SEARCH_GOAL_NO_MATCH_GUIDANCE : TOOLS_SEARCH_NO_MATCH_GUIDANCE,
       },
     };
   };

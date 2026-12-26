@@ -23,13 +23,16 @@
  *  internal design notes. */
 
 import { e } from './escape.js';
-import { formatValue } from './format.js';
+import { TABLE_EDGES } from './table-edges.js';
+import { displayClock, displayWrite, formatCardValue, formatValue } from './format.js';
 import { renderBlockError, renderEmptyCollection } from './block-error.js';
 import { renderBlockLabel } from './label.js';
 import { renderActionGroupInline } from './action.js';
-import { tableFieldValue } from './table-field.js';
-import type { TableData } from './types.js';
-import { NUMERIC_FIELD_KINDS, type ResolvedRecordColumnsDescriptor } from '@recued/contracts';
+import { hasLongText, phoneTextClass } from './phone-columns.js';
+import { cellCurrency, isNumericColumn, tableFieldValue } from './table-field.js';
+import type { RenderContext, TableData } from './types.js';
+import { textOrLink } from './web-link.js';
+import type { ResolvedRecordColumnsDescriptor } from '@recued/contracts';
 
 /** Find the rows in whatever the source produced.
  *
@@ -85,7 +88,12 @@ export const renderTableBlock = (
   label?: string,
   resolvedColumns?: ResolvedRecordColumnsDescriptor,
   groupBy?: string,
+  context: RenderContext = {},
+  /** The page shows these rows nowhere else, so a list in a cell is written out. */
+  whole = false,
+  listNote?: string,
 ): string => {
+  const clock = displayClock(context), write = displayWrite(context);
   if (!data || typeof data !== 'object') return renderBlockError('table', 'invalid data');
   const d = data as Partial<TableData>;
   // Entity-derived columns win when the block declared an entity; a table that
@@ -98,9 +106,7 @@ export const renderTableBlock = (
           ...resolvedColumns.columns.map((column) => ({
             field: column.field,
             label: column.label,
-            // Quantities read right-aligned. From the declared KIND, never the
-            // runtime value: money is a `decimal` returned as a string.
-            ...(NUMERIC_FIELD_KINDS.has(column.kind) ? { numeric: true } : {}),
+            kind: column.kind,
             ...(column.format !== undefined ? { format: column.format } : {}),
           })),
           // ⛔ An ACTION column survives an entity binding. Actions are not
@@ -121,16 +127,23 @@ export const renderTableBlock = (
     return renderBlockError('table', 'no columns to draw — the block declared none and'
       + ' no entity schema supplied any');
   }
-  if (rows.length === 0) return renderEmptyCollection(resolvedColumns?.entity);
+  if (rows.length === 0) return renderEmptyCollection(resolvedColumns?.entity, label, listNote);
 
+  const numeric = columns.map((column) => isNumericColumn(column) ? ['is-numeric'] : []);
+  const scrollsOnPhone = columns.length >= 5 || hasLongText(columns, rows);
+  const cellClass = (index: number, text = ''): string => {
+    const classes = [...numeric[index]!, ...(scrollsOnPhone ? phoneTextClass(text) : [])];
+    return classes.length === 0 ? '' : ` class="${classes.join(' ')}"`;
+  };
   const renderRow = (row: unknown): string => `
               <tr>
                 ${columns
-                  .map((c) => {
-                    const cell = tableFieldValue(row, c.field);
-                    return `<td${(c as { numeric?: boolean }).numeric === true ? ' class="is-numeric"' : ''}>${c.type === 'action'
-                      ? renderActionGroupInline(cell)
-                      : e(formatValue(cell, c.format))}</td>`;
+                  .map((c, index) => {
+                    const cell = tableFieldValue(row, c.field), currency = cellCurrency(row, c);
+                    if (c.type === 'action') return `<td${cellClass(index)}>${renderActionGroupInline(cell)}</td>`;
+                    const text = whole ? formatCardValue(cell, c.format, currency, write, true, clock)
+                      : formatValue(cell, c.format, currency, write, clock, context.audience === 'public' ? Infinity : undefined);
+                    return `<td${cellClass(index, text)}>${textOrLink(text, context)}</td>`;
                   })
                   .join('')}
               </tr>
@@ -146,22 +159,22 @@ export const renderTableBlock = (
     : groupRows(rows, groupBy)
       .map((group) => `
               <tr class="group-row" data-group="${e(group.key)}">
-                <th scope="rowgroup" colspan="${columns.length}">${e(group.label)} <span class="group-count">${group.rows.length}</span></th>
+                <th scope="rowgroup" colspan="${columns.length}">${e(write(group.label))} <span class="group-count">${group.rows.length}</span></th>
               </tr>
               ${group.rows.map(renderRow).join('')}
             `)
       .join('');
 
+  // A wide table scrolls inside this box. Safari lets the keyboard into a scrolling box only if the box is a stop of its own.
   return `
     <div class="block table-block"${groupBy === undefined ? '' : ` data-group-by="${e(groupBy)}"`}>
-      ${renderBlockLabel(label)}
-      <div class="table-wrap">
+      ${renderBlockLabel(label, listNote)}
+      <div class="table-wrap" role="region" aria-label="${e(String(label ?? '').trim() || 'Table')}" tabindex="0">
         <table class="data-table">
           <thead>
             <tr>
               ${columns
-                .map((c) => `<th${
-                  (c as { numeric?: boolean }).numeric === true ? ' class="is-numeric"' : ''}>${e(String(c.label ?? c.field ?? ''))}</th>`)
+                .map((c, index) => `<th${cellClass(index)}>${e(String(c.label ?? c.field ?? ''))}</th>`)
                 .join('')}
             </tr>
           </thead>
@@ -169,6 +182,7 @@ export const renderTableBlock = (
             ${body}
           </tbody>
         </table>
+        ${TABLE_EDGES}
       </div>
     </div>
   `;

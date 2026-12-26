@@ -3,7 +3,7 @@
 import type { NotificationBlock } from '@recued/notification';
 import { settleDoorConnections } from '../../recipe-capability-wiring.js';
 import type { ExecuteHandlerDeps } from '../../execute-handler.js';
-import type { PreapprovalHandlerDeps } from '../../preapproval-handler.js';
+import { requirePreapprovalOwner, type PreapprovalHandlerDeps } from '../../preapproval-handler.js';
 import { createPreapprovalActivations, type PreapprovalAutomationDeps } from '../../storage/preapproval-activations.js';
 import { createPreapprovalService, type PreapprovalServiceDeps } from '../../preapproval-service.js';
 import { createPreapprovalOriginAuthority } from '../../preapproval-origin-authority.js';
@@ -119,6 +119,7 @@ export const composePreapproval = (deps: {
     ...(deps.isDealPaused ? { isDealPaused: deps.isDealPaused } : {}),
     ...(deps.settleRecoveredTrigger ? { settleRecovered: deps.settleRecoveredTrigger } : {}) });
   deps.execution.preapprovalRuntime = runtime;
+  deps.execution.mailDraftForApproval = drafts.contentForUpdate;
   deps.execution.mailDraft = async (method, raw, meta) => drafts.kernel(method, raw, meta);
   // D-264 — wired only when the mail stack is up, because the export needs a
   // live collection registry to reach the mailbox. Absent ⇒ the kernel case
@@ -149,8 +150,23 @@ export const composePreapproval = (deps: {
       registry: deps.mail?.registry, validateRead: service.validateReconciliationRead, now: deps.now,
       ...(calendar ? { calendar } : {}) }),
     ...(localUndo ? { localUndo } : {}), ...(localChanges ? { localChanges } : {}) };
+  // The paired Bridge reads the same title and locator as the owner. It
+  // never acquires a webclient identity or the ability to open or decide a review.
+  const waitingReviews = async (client?: import('../../ws-server.js').WsClient) => {
+    if (!client) return [];
+    try {
+      if (client.client_kind === 'bridge') {
+        const token = client.client_token_id ? deps.clientTokens.get(client.client_token_id) : null;
+        if (!token || token.client_kind !== 'bridge' || token.revoked_at !== null
+          || !client.token_instance_id || token.metadata?.instance_id !== client.token_instance_id) return [];
+      } else {
+        requirePreapprovalOwner(client, deps.clientTokens, deps.ownerId);
+      }
+      return await deps.storage.repository.waitingReviews();
+    } catch { return []; } // Leave ordinary prompts available when locked or unpaired.
+  };
   composed = true;
-  return { service, runtime, driver, outbox, handlers, autoRunStatus: activations.describeAutoRun,
+  return { service, runtime, driver, outbox, handlers, waitingReviews, autoRunStatus: activations.describeAutoRun,
     triggerStatus: activations.describeTrigger, scheduleStatus: activations.describeSchedule,
     releaseScheduleReview: (futureRef: string) => activations.releaseScheduleReview(futureRef,
       (ref, reason) => deps.storage.repository.cancelExecution(ref, reason)),

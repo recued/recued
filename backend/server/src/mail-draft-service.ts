@@ -1,6 +1,6 @@
 /** Saved draft access uses the calling principal's ordinary operation grants.
  * A draft method never requests or decides a future approval. */
-import { RpcError, type StepMeta } from '@recued/contracts';
+import { parseMailDraftDelete, parseMailDraftUpdate, RpcError, type StepMeta } from '@recued/contracts';
 import type { MailDraftPrincipal, MailDraftStore } from './storage/mail-drafts.js';
 import type { PreapprovalOrigin } from './preapproval-model.js';
 import type { createPreapprovalOriginAuthority } from './preapproval-origin-authority.js';
@@ -30,6 +30,10 @@ export const createMailDraftService = (deps: {
     principalFor(origin, `core.mail.draft.${method === 'get' || method === 'list' ? 'read' : method}`);
   return {
     principal,
+    contentForUpdate(draftId: string, revision: number, meta: StepMeta) {
+      const origin = createPreapprovalRequestOrigin(deps.origin, meta, 'core.mail.draft.update');
+      return deps.store.contentForUpdate(draftId, revision, principal(origin, 'update'));
+    },
     prepareUndoRestore: deps.store.prepareUndoRestore,
     /** D-264 — the principal a `core.mail.draft.save-to-mailbox` runs under. */
     saveToMailboxPrincipal: (origin: PreapprovalOrigin): MailDraftPrincipal =>
@@ -45,3 +49,23 @@ export const createMailDraftService = (deps: {
   };
 };
 export type MailDraftService = ReturnType<typeof createMailDraftService>;
+
+/** Resolve only for an approval comparison or just before the local write. The request's
+ *  identity contains the field names and revision, never a copy of the saved message. */
+export const draftForChange = (
+  args: Readonly<Record<string, unknown>>, meta: StepMeta, read: MailDraftService['contentForUpdate'],
+) => {
+  const { keep, ...change } = args;
+  const whole = keep === undefined ? parseMailDraftUpdate(args) : undefined;
+  const { draft_id, expected_revision } = whole ?? parseMailDraftDelete({ draft_id: args.draft_id, expected_revision: args.expected_revision });
+  const before = read(draft_id, expected_revision, meta);
+  if (!before) throw new RpcError('mail_draft_stale', 'The draft changed. Reload before saving or scheduling.', 409);
+  if (whole) return { before, request: whole };
+  const content = change.content;
+  if (!Array.isArray(keep) || !content || typeof content !== 'object' || Array.isArray(content)
+    || keep.some(key => typeof key !== 'string' || Object.hasOwn(content, key))) {
+    throw new RpcError('BAD_INPUT', 'Invalid saved draft fields.', 400);
+  }
+  const kept = Object.fromEntries(keep.filter(key => Object.hasOwn(before, key)).map(key => [key, before[key]]));
+  return { before, request: parseMailDraftUpdate({ ...change, content: { ...content, ...kept } }) };
+};

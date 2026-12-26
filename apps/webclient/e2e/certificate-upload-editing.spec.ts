@@ -836,9 +836,32 @@ for (const kind of ['upload', 'remove'] as const) {
           }, kind);
           await retry.press('Enter'); await expect(progress).toBeFocused();
           expect(await page.evaluate(method => window.__app.releaseRpcResponses?.(method), method)).toBe(1);
-          await expect(panel(page).getByRole('heading', { name: 'Installed certificates', exact: true })).toBeFocused();
-        } else await expect(panel(page).getByRole('heading', { name: 'Installed certificates', exact: true })).toBeFocused();
+          await expect(panel(page).getByRole('heading', { name: 'Domain certificates', exact: true })).toBeFocused();
+        } else await expect(panel(page).getByRole('heading', { name: 'Domain certificates', exact: true })).toBeFocused();
       });
     }
   }
 }
+
+// Secret on screen: the private key stays the box's value, but the box paints discs until Show,
+// focused or not. The certificate and the chain are public, so they stay painted.
+test('Certificates paints the private key as discs until Show, and Show and Hide keep the keyboard', async ({ page }) => {
+  await open(page, 390);
+  const key = control(page, 'private_key_pem');
+  const cover = (field: Field) => control(page, field)
+    .evaluate((box) => getComputedStyle(box).getPropertyValue('-webkit-text-security'));
+  expect(await cover('private_key_pem')).toBe('none');
+  for (const field of fields) await control(page, field).fill(drafts[field]);
+  await key.focus();
+  expect(await cover('private_key_pem')).toBe('disc');
+  for (const field of ['domain', 'cert_pem', 'chain_pem'] as const) expect(await cover(field)).toBe('none');
+  await panel(page).getByRole('button', { name: 'Show the key', exact: true }).click();
+  const hide = panel(page).getByRole('button', { name: 'Hide the key', exact: true });
+  await expect(hide).toBeFocused();
+  expect(await cover('private_key_pem')).toBe('none');
+  await expect(key).toHaveValue(drafts.private_key_pem);
+  await hide.press('Enter');
+  await expect(panel(page).getByRole('button', { name: 'Show the key', exact: true })).toBeFocused();
+  expect(await cover('private_key_pem')).toBe('disc');
+});
+

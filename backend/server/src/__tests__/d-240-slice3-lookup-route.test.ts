@@ -52,6 +52,7 @@ const drive = async (opts: {
   readonly found?: FormSubmissionSummary | null;
   readonly method?: string;
   readonly run?: ReceptionLookupHandlerDeps['runLookupRecipe'];
+  readonly timeZone?: () => string;
 }): Promise<Captured & { peekArgs: unknown[] }> => {
   const peekArgs: unknown[] = [];
   const captured: Captured = { status: 0, headers: {}, body: '' };
@@ -69,6 +70,7 @@ const drive = async (opts: {
     getCredentialStore: () => store,
     findRecord: () => (opts.found === undefined ? record() : opts.found),
     now: () => NOW,
+    timeZone: opts.timeZone,
     ...(opts.run === undefined ? {} : { runLookupRecipe: opts.run }),
   });
 
@@ -221,6 +223,13 @@ describe('D-240 slice 3b — a bound viewback recipe replaces the substrate stat
     expect(out.status).toBe(200);
     expect(out.body).toContain('Shipped on Tuesday');
     expect(out.body).not.toContain('We have your request');
+  });
+
+  it('shows the owner’s named time zone on a lookup result', async () => {
+    const fields = [{ label: 'Ready', format: 'datetime', value: '2026-12-25T01:30:00Z' }];
+    const out = await drive({ timeZone: () => 'America/New_York',
+      run: async () => ({ kind: 'completed', render: [{ type: 'summary', data: { fields } }], uses_ai: false }) });
+    expect(out.body).toContain('Dec 24, 2026, 08:30 PM EST');
   });
 
   it('⛔⛔ hands the recipe the PROJECTED state, never the sealed submission', async () => {

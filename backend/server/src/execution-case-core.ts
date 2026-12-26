@@ -17,6 +17,9 @@ import {
   EXECUTION_CASE_MIN_DISTINCT_ROUNDS,
   nonCoreRoundDepth,
   EXECUTION_CASE_RECURRENCE_FLOOR,
+  isPackActionTool,
+  isTier1ToolName,
+  TIER1_CLASSIFICATIONS,
   type ExecutionCase,
   type ExecutionCaseFeedbackKind,
   type ExecutionCaseCard,
@@ -874,11 +877,6 @@ export const historicalOutcomeForObservations = (
   )[0]!.outcome;
 };
 
-/** Everything admission requires that the OWNER cannot supply by answering:
- *  the span closed, the identity is present, the flow is real, and the
- *  observation is not one of the excluded kinds. Split out so offerability and
- *  eligibility cannot drift — a prompt that offers what admission would refuse
- *  is worse than no prompt, because the owner answers and nothing happens. */
 /** D-219 — WHY an observation is not offerable, as a closed vocabulary.
  *
  *  ⛔ The diagnostics reported `offerable_observations: 0` and nothing else, so
@@ -887,8 +885,8 @@ export const historicalOutcomeForObservations = (
  *  unknown tool tier) before this existed. A counter that says WHICH gate refused
  *  turns that into a reading.
  *
- *  ⚠ Order matters and mirrors the gate exactly — the FIRST refusal wins, because
- *  that is the one a reader has to fix first. */
+ *  ⚠ Order matters: the FIRST refusal wins, because that is the one a reader has
+ *  to fix first. */
 export type ExecutionCaseRefusalReason =
   | 'span_open'
   | 'no_governing_contract'
@@ -913,36 +911,6 @@ export type ExecutionCaseRefusalReason =
   | 'below_call_floor'
   | 'outcome_contradicts';
 
-/** The gate's own reasoning, exposed. Returns `null` when the observation would
- *  be offered. Pure; shares every predicate with {@link passesStructuralGate} and
- *  {@link executionCaseOfferableVerdicts} rather than restating them. */
-/** The OPERATION a flow step performed, rather than the transport that carried
- *  it.
- *
- *  ⛔⛔ `recipe.run` IS A DISPATCHER, AND `tool_sequence` RECORDS TOOL NAMES. Two
- *  DIFFERENT recipes sent through it both record the string `recipe.run`, so a
- *  procedure reads as one tool called twice and slice 8 excludes it as a retry.
- *  Measured on bench 181: a lean-core run reached `add-customer`,
- *  `list-customers` and `open-rental-contract` through the dispatcher and lost
- *  its observation to `repeated_tool: 1` with nothing retried.
- *
- *  ⚠ THE PENALTY IS MODE-COUPLED, which is why it went unnoticed. Under a `full`
- *  catalog every recipe is listed and the model calls it by SLUG, which already
- *  names itself; under `lean-core` recipes arrive via `tools.search` and the
- *  dispatcher is the closer route. The identity has been on the flow since V21
- *  (`recipe_steps`) for the CARD to render — this check simply never read it.
- *
- *  ⚠ KEYED BY ORDINAL, never matched by name — the same discipline
- *  `annotateRecipeSteps` states: a flow can pair one dispatch and leave another
- *  unpaired, and a deduped ref then attaches to whichever step you guess.
- *
- *  ⚠ NORMALISED TO THE BARE ID because the two routes qualify differently — a
- *  slug step records `recued-core/add-unit` while a dispatched one may record
- *  `add-unit` or `rental-book/add-unit`. Without this, the SAME recipe run twice
- *  by different routes would read as two operations and slip past the check the
- *  fix exists to serve. ⚠ The residual risk is two publishers' same-named
- *  recipes in one flow colliding into a false `repeated_tool`; that errs toward
- *  EXCLUSION, which is the safe direction here and is what happens today anyway. */
 /** Tools whose REPEAT says nothing about the procedure, so slice 8 must not read
  *  one as a retry.
  *
@@ -970,6 +938,33 @@ const FLOW_REPEAT_EXEMPT_TOOLS: ReadonlySet<string> = new Set([
   REQUEST_DISSECTION_TOOL_NAME,
 ]);
 
+/** The OPERATION a flow step performed, rather than the transport that carried
+ *  it.
+ *
+ *  ⛔⛔ `recipe.run` IS A DISPATCHER, AND `tool_sequence` RECORDS TOOL NAMES. Two
+ *  DIFFERENT recipes sent through it both record the string `recipe.run`, so a
+ *  procedure reads as one tool called twice and slice 8 excludes it as a retry.
+ *  Measured on bench 181: a lean-core run reached `add-customer`,
+ *  `list-customers` and `open-rental-contract` through the dispatcher and lost
+ *  its observation to `repeated_tool: 1` with nothing retried.
+ *
+ *  ⚠ THE PENALTY IS MODE-COUPLED, which is why it went unnoticed. Under a `full`
+ *  catalog every recipe is listed and the model calls it by SLUG, which already
+ *  names itself; under `lean-core` recipes arrive via `tools.search` and the
+ *  dispatcher is the closer route. The identity has been on the flow since V21
+ *  (`recipe_steps`) for the CARD to render — this check simply never read it.
+ *
+ *  ⚠ KEYED BY ORDINAL, never matched by name — the same discipline
+ *  `annotateRecipeSteps` states: a flow can pair one dispatch and leave another
+ *  unpaired, and a deduped ref then attaches to whichever step you guess.
+ *
+ *  ⚠ NORMALISED TO THE BARE ID because the two routes qualify differently — a
+ *  slug step records `recued-core/add-unit` while a dispatched one may record
+ *  `add-unit` or `rental-book/add-unit`. Without this, the SAME recipe run twice
+ *  by different routes would read as two operations and slip past the check the
+ *  fix exists to serve. ⚠ The residual risk is two publishers' same-named
+ *  recipes in one flow colliding into a false `repeated_tool`; that errs toward
+ *  EXCLUSION, which is the safe direction here and is what happens today anyway. */
 const flowStepIdentity = (
   tool: string,
   ordinal: number,
@@ -980,7 +975,83 @@ const flowStepIdentity = (
   return slash === -1 ? id : id.slice(slash + 1);
 };
 
-export const executionCaseRefusalReason = (
+/** ⛔ D-219 slice 8 — A REPEATED TOOL IS A RETRY, NOT A PROCEDURE.
+ *
+ *  `[send, send]`, `[search, send, search, send]`, `[search, write] × 5`: the
+ *  model went round again, and there is nothing in that worth short-circuiting.
+ *  Measured on bench traffic, 16.4% of otherwise-eligible candidates repeat a
+ *  tool, and every observed shape was floundering rather than discovery.
+ *
+ *  ⚠ NO "UNLESS STRONG EVIDENCE" ESCAPE, deliberately. Six of the nine
+ *  surviving evidence kinds are strong and they are the only ones that admit in
+ *  practice, so the exception would fire on essentially every real case and
+ *  neutralise the rule. Excluding is the conservative direction — a missing case
+ *  costs nothing, a case that teaches "send it twice" does not.
+ *
+ *  Beside our own bookkeeping above, two repeats are no retry:
+ *
+ *  1. IN THE SAME ROUND (2026-08-20). A retry has seen how the first one went;
+ *     calls issued together have seen nothing of each other. MEASURED on bench
+ *     149: one round looked up "Orin Hale" and "Treatglen Bench", two different
+ *     people, and all 9 of that task's observations were refused for it.
+ *
+ *  2. A CORE READ COUNTS ONCE (owner ruling, 2026-08-21):
+ *
+ *         contact.search  →  contact.read × 3  →  act on each
+ *
+ *     List, get the details of each, then do the work: the three reads are what
+ *     MAKE it a procedure. ⛔ A READ, not any core tool. In August the two were
+ *     the same but for `memory.write`; since then core tools create tasks and
+ *     appointments, and doing THAT again a round later is the retry this rule is
+ *     about. The contract's list says which core tools read; `recipe.run` is
+ *     none of them, whatever it ran.
+ *
+ *  3. A PACK'S OWN READ COUNTS ONCE (D-428 §5.3, 2026-12-25). Opening the
+ *     template and then the data with the same action of an office pack is the
+ *     same list-then-details. Its write again a round later is a retry.
+ *
+ *  `[mail.search, send, mail.search, send]` stays refused: the search counts
+ *  once, the send was done again.
+ *
+ *  ⛔ FAIL-CLOSED WHEN UNKNOWN. `round_ordinals` and `tool_tiers` are EMPTY when
+ *  unknown, never synthesised: without the rounds every repeat refuses, and
+ *  without the tiers no repeat is a read. */
+const repeatsAnOperation = (flow: FlowPattern): boolean => {
+  const sequence = flow.tool_sequence ?? [];
+  const rounds = flow.round_ordinals ?? [];
+  const tiers = flow.tool_tiers ?? [];
+  const roundsKnown = rounds.length === sequence.length;
+  const recipes = new Map(
+    (flow.recipe_steps ?? []).map((step) => [step.ordinal, step.recipe_id]),
+  );
+  const isRead = (ordinal: number, tool: string): boolean =>
+    tiers[ordinal] === (isPackActionTool(tool) ? 2 : 1)
+    && (isTier1ToolName(tool)
+      ? TIER1_CLASSIFICATIONS[tool] === 'read'
+      : flow.abstract_steps[ordinal] === 'READ');
+  const firstRound = new Map<string, number>();
+  for (const [ordinal, tool] of sequence.entries()) {
+    if (FLOW_REPEAT_EXEMPT_TOOLS.has(tool)) continue;
+    const identity = flowStepIdentity(tool, ordinal, recipes);
+    const round = roundsKnown ? rounds[ordinal]! : 0;
+    const first = firstRound.get(identity);
+    if (first === undefined) firstRound.set(identity, round);
+    else if (!roundsKnown || (round > first && !isRead(ordinal, tool))) return true;
+  }
+  return false;
+};
+
+/** Everything admission requires that the OWNER cannot supply by answering:
+ *  the span closed, the identity is present, the flow is real, and the
+ *  observation is not one of the excluded kinds. `null` when none of it refuses.
+ *
+ *  ⛔ THE ONE LIST, read by the gate AND by the reason the diagnostics report. A
+ *  prompt that offers what admission would refuse is worse than no prompt,
+ *  because the owner answers and nothing happens. Until 2026-12-25 each had its
+ *  own copy, and both repeat rules of August reached only the reported one: the
+ *  jobs they were made for were still never asked about, and the reason given
+ *  (`below_call_floor`) was not the one refusing them. */
+const structuralRefusal = (
   observation: CaseSourceObservation,
 ): ExecutionCaseRefusalReason | null => {
   if (!observation.span_closed) return 'span_open';
@@ -988,133 +1059,6 @@ export const executionCaseRefusalReason = (
   if (!observation.principal_key) return 'no_principal';
   if (!observation.request_shape.intent_facets[0]) return 'no_intent_facet';
   if (observation.flow_pattern.exact_signature.length === 0) return 'no_flow_signature';
-  // ⚠ SPLIT, not one `excluded_evidence`. The three are excluded for three
-  // DIFFERENT reasons (a breakage is not a lesson / a denial is a moment / silence
-  // is not evidence), so a reader who sees one lumped code still has to go and
-  // find out which — and that is the step this whole counter exists to remove.
-  if (observation.evidence_kinds.includes('execution_failure')) {
-    return 'excluded_execution_failure';
-  }
-  if (observation.evidence_kinds.includes('gateway_denial')) {
-    return 'excluded_gateway_denial';
-  }
-  if (observation.evidence_kinds.includes('abandoned')) return 'excluded_abandoned';
-  const seq = observation.flow_pattern.tool_sequence ?? [];
-  const seqRecipes = new Map(
-    (observation.flow_pattern.recipe_steps ?? []).map((step) => [step.ordinal, step.recipe_id]),
-  );
-  // ⛔⛔ A REPEAT IS ONLY A RETRY IF IT CAME LATER. `round_ordinals` exists to
-  // make exactly this distinction and this check never read it — its own
-  // contract doc says "equal adjacent values mean 'issued together,
-  // independently'; increasing values mean 'the second waited for the first'.
-  // That distinction is what a procedure is worth learning FOR."
-  //
-  // MEASURED on bench 149: one round emitted `contact.search("Orin Hale")` and
-  // `contact.search("Treatglen Bench")` — two DIFFERENT people looked up in
-  // parallel, which is a fan-out and not a retry of anything. All 9 of that
-  // task's observations were refused `repeated_tool`, so no execution case ever
-  // materialized and the D-214 experiment measured an empty population.
-  //
-  // ⚠ THIS WIDENS WHAT IS ADMITTED, the same direction (and the same standard)
-  // as the `FLOW_REPEAT_EXEMPT_TOOLS` argument above: the flows in question are
-  // genuine procedures being thrown away. What it does NOT do is admit a real
-  // retry — an identity reappearing in a LATER round still refuses, which is
-  // the shape slice 8 exists to catch.
-  //
-  // ⛔ FAIL-CLOSED WHEN THE ROUNDS ARE UNKNOWN. `round_ordinals` is "EMPTY when
-  // unknown, never synthesised … treat an empty array as 'no information', not
-  // 'all one round'". A misaligned or absent array therefore falls back to the
-  // original any-repeat rule rather than silently admitting everything — which
-  // is what reading it as one round would do.
-  const flowRounds = observation.flow_pattern.round_ordinals ?? [];
-  const roundsKnown = flowRounds.length === seq.length;
-  // ⛔⛔ A REPEATED CORE READ COUNTS ONCE — IT DOES NOT DISQUALIFY (owner ruling,
-  // 2026-08-21). The shape it protects is the ordinary one:
-  //
-  //     contact.search  →  contact.read × 3  →  act on each
-  //
-  // list, get the details of each, then do the work. That is a straightforward
-  // procedure and the three reads are what MAKE it one — refusing the whole flow
-  // because a core read appeared twice threw away the case it was describing.
-  //
-  // ⚠ NARROWER THAN THE TIER-1 EXEMPTION THIS FUNCTION ALREADY REJECTED, and
-  // deliberately so. `FLOW_REPEAT_EXEMPT_TOOLS` warns that "exempting all Tier-1
-  // tools would re-admit `[mail.search, send, mail.search, send]`, which is the
-  // shape slice 8 exists to refuse" — and it still does: `mail.search` is core
-  // and now counts once, but `send` is a RECIPE, so its repeat still refuses the
-  // flow. Only the core half is forgiven; the procedure half is untouched.
-  //
-  // ⚠ CORE MEANS THE SAME THING IT MEANS TO `nonCoreRoundDepth` — Tier-1 AND not
-  // dispatched via a recipe. A recipe reached through the `recipe.run` umbrella
-  // is Tier-1 by tool name and is NOT core work, which is exactly the collapse
-  // `flowStepIdentity` exists to undo; reading tier alone here would re-open it.
-  //
-  // ⛔ FAIL-CLOSED WHEN THE TIERS ARE UNKNOWN, like the rounds above: an absent
-  // or misaligned `tool_tiers` cannot tell core from procedure, so the repeat
-  // refuses as it did before rather than being forgiven on a guess.
-  const flowTiers = observation.flow_pattern.tool_tiers ?? [];
-  const tiersKnown = flowTiers.length === seq.length;
-  const isCoreStep = (ordinal: number): boolean =>
-    tiersKnown && flowTiers[ordinal] === 1 && !seqRecipes.has(ordinal);
-  const seenAtRound = new Map<string, number>();
-  for (const [ordinal, tool] of seq.entries()) {
-    if (FLOW_REPEAT_EXEMPT_TOOLS.has(tool)) continue;
-    const identity = flowStepIdentity(tool, ordinal, seqRecipes);
-    const priorRound = seenAtRound.get(identity);
-    if (priorRound !== undefined) {
-      if (!roundsKnown) return 'repeated_tool';
-      const round = flowRounds[ordinal]!;
-      // Same round ⇒ a fan-out, never a retry. A later round ⇒ a retry, UNLESS
-      // the step is core work, which counts once. Either way the identity keeps
-      // its FIRST round: "counts once" means the first occurrence stands.
-      if (round > priorRound && !isCoreStep(ordinal)) return 'repeated_tool';
-      continue;
-    }
-    seenAtRound.set(identity, roundsKnown ? flowRounds[ordinal]! : 0);
-  }
-  // ⛔ ZERO IS NOT "SHALLOW" — it is `nonCoreRoundDepth`'s FAIL-CLOSED value,
-  // returned when `round_ordinals` / `tool_tiers` are empty or misaligned (a
-  // pre-V22 row, or a tool the registry could not resolve a tier for). A flow
-  // six rounds deep and a flow the compiler could not measure both refuse here,
-  // and reporting them as one reason sent an investigation looking for a
-  // shallow chain that did not exist. Split, so the counter names which.
-  const depth = nonCoreRoundDepth(observation.flow_pattern);
-  if (depth === 0) {
-    // ⛔⛔ ZERO HAS TWO CAUSES AND THIS SPLIT ONLY NAMED ONE — reproducing,
-    // inside the split, the exact confusion the comment above says it exists to
-    // remove. `nonCoreRoundDepth` returns 0 BOTH when the positional arrays are
-    // empty/misaligned (genuinely unmeasurable) AND when every step is a Tier-1
-    // core tool (perfectly measurable, and the answer is zero). Bench 165 runs
-    // `[contact.search, mail.search]` — two core tools, fully measured — and was
-    // reported as `round_depth_unmeasurable`, sending the reader after broken
-    // data that was never broken.
-    //
-    // ⚠ REPORTING ONLY. Both still refuse, and neither becomes admissible here;
-    // what changes is which of the two a counter names, which is the whole
-    // reason the reason-code exists.
-    const measurable = observation.flow_pattern.tool_sequence.length > 0
-      && (observation.flow_pattern.round_ordinals ?? []).length
-        === observation.flow_pattern.tool_sequence.length
-      && (observation.flow_pattern.tool_tiers ?? []).length
-        === observation.flow_pattern.tool_sequence.length;
-    return measurable ? 'no_non_core_rounds' : 'round_depth_unmeasurable';
-  }
-  if (depth < EXECUTION_CASE_MIN_DISTINCT_ROUNDS) return 'below_round_depth';
-  return executionCaseOfferableVerdicts(observation).length > 0
-    ? null
-    : 'below_call_floor';
-};
-
-const passesStructuralGate = (
-  observation: CaseSourceObservation,
-): boolean => {
-  if (!observation.span_closed) return false;
-  if (
-    !observation.governing_contract_id
-    || !observation.principal_key
-    || !observation.request_shape.intent_facets[0]
-    || observation.flow_pattern.exact_signature.length === 0
-  ) return false;
   // ⛔ D-219 slice 3 — EXCLUSIONS. An observation carrying either of these is
   // not a case AT ALL, rather than a case with negative evidence.
   //
@@ -1151,60 +1095,64 @@ const passesStructuralGate = (
   // `abandoned` both survived it, so system-observed negatives did NOT all go.
   // With `abandoned` excluded, `flow_superseded` is the one that remains, and it
   // remains deliberately.
-  if (
-    observation.evidence_kinds.includes('execution_failure')
-    || observation.evidence_kinds.includes('gateway_denial')
-    || observation.evidence_kinds.includes('abandoned')
-  ) return false;
-  // ⛔ D-219 slice 8 — A REPEATED TOOL IS A RETRY, NOT A PROCEDURE.
   //
-  // `[send, send]`, `[search, send, search, send]`, `[search, write] × 5`: the
-  // model went round again, and there is nothing in that worth short-circuiting.
-  // Measured on bench traffic, 16.4% of otherwise-eligible candidates repeat a
-  // tool, and every observed shape was floundering rather than discovery.
-  //
-  // ⚠ NO "UNLESS STRONG EVIDENCE" ESCAPE, deliberately. Six of the nine
-  // surviving evidence kinds are strong and they are the only ones that admit in
-  // practice, so the exception would fire on essentially every real case and
-  // neutralise the rule. It also could not discriminate the case worth
-  // protecting: a legitimate `[send, send]` to two different recipients looks
-  // identical to a double-send retry, because the difference is in ARGUMENTS the
-  // observation does not record. Excluding is the conservative direction — a
-  // missing case costs nothing, a case that teaches "send it twice" does not.
-  //
-  // ⚠ AMENDED 2026-08-18 — `tools.search` IS EXEMPT, and the rule above is why
-  // rather than an exception to it. Slice 8's own examples are `[send, send]`
-  // and `[search, send, search, send]`, where `search` is a DATA read
-  // (`mail.search`, `contact.search`): going back for more records IS
-  // floundering. `tools.search` is not a data read — it is CATALOG DISCOVERY,
-  // the only way to reach a Tier-2 recipe at all whenever the resolved catalog
-  // mode OMITS Tier-2 entries — `lean-core` does, and read
-  // `CHAT_CATALOG_SMART_DEFAULT_BY_SOURCE` for which mode ships. So a second
-  // discovery call is
-  // the model reaching a SECOND recipe, which is the exact opposite of a retry.
-  //
-  // ⛔ WITHOUT THIS THE GATE CONTRADICTS THE CATALOG MODE. A multi-recipe flow
-  // needs one discovery per recipe it did not already know, so under lean-core
-  // the deeper the procedure the more certainly it is excluded — and depth is
-  // what V22 requires. Measured on bench task 181: the model was offered 13
-  // core primitives plus `tools.search` and NO recipe entry, and an earlier run
-  // that did reach the recipes called `tools.search` three times.
-  //
-  // ⚠ NARROW BY NAME, NOT BY TIER. Exempting all Tier-1 tools would re-admit
-  // `[mail.search, send, mail.search, send]`, which is precisely the shape the
-  // slice measured and refused.
-  const sequence = observation.flow_pattern.tool_sequence ?? [];
-  const sequenceRecipes = new Map(
-    (observation.flow_pattern.recipe_steps ?? []).map((step) => [step.ordinal, step.recipe_id]),
-  );
-  const seen = new Set<string>();
-  for (const [ordinal, tool] of sequence.entries()) {
-    if (FLOW_REPEAT_EXEMPT_TOOLS.has(tool)) continue;
-    const identity = flowStepIdentity(tool, ordinal, sequenceRecipes);
-    if (seen.has(identity)) return false;
-    seen.add(identity);
+  // ⚠ SPLIT, not one `excluded_evidence`. The three are excluded for three
+  // DIFFERENT reasons (a breakage is not a lesson / a denial is a moment / silence
+  // is not evidence), so a reader who sees one lumped code still has to go and
+  // find out which — and that is the step this whole counter exists to remove.
+  if (observation.evidence_kinds.includes('execution_failure')) {
+    return 'excluded_execution_failure';
   }
-  return true;
+  if (observation.evidence_kinds.includes('gateway_denial')) {
+    return 'excluded_gateway_denial';
+  }
+  if (observation.evidence_kinds.includes('abandoned')) return 'excluded_abandoned';
+  if (repeatsAnOperation(observation.flow_pattern)) return 'repeated_tool';
+  return null;
+};
+
+const passesStructuralGate = (observation: CaseSourceObservation): boolean =>
+  structuralRefusal(observation) === null;
+
+/** The gate's own reasoning, exposed. Returns `null` when the observation would
+ *  be offered. Pure; it asks {@link structuralRefusal} and
+ *  {@link executionCaseOfferableVerdicts} rather than restating them. */
+export const executionCaseRefusalReason = (
+  observation: CaseSourceObservation,
+): ExecutionCaseRefusalReason | null => {
+  const refusal = structuralRefusal(observation);
+  if (refusal !== null) return refusal;
+  // ⛔ ZERO IS NOT "SHALLOW" — it is `nonCoreRoundDepth`'s FAIL-CLOSED value,
+  // returned when `round_ordinals` / `tool_tiers` are empty or misaligned (a
+  // pre-V22 row, or a tool the registry could not resolve a tier for). A flow
+  // six rounds deep and a flow the compiler could not measure both refuse here,
+  // and reporting them as one reason sent an investigation looking for a
+  // shallow chain that did not exist. Split, so the counter names which.
+  const depth = nonCoreRoundDepth(observation.flow_pattern);
+  if (depth === 0) {
+    // ⛔⛔ ZERO HAS TWO CAUSES AND THIS SPLIT ONLY NAMED ONE — reproducing,
+    // inside the split, the exact confusion the comment above says it exists to
+    // remove. `nonCoreRoundDepth` returns 0 BOTH when the positional arrays are
+    // empty/misaligned (genuinely unmeasurable) AND when every step is a Tier-1
+    // core tool (perfectly measurable, and the answer is zero). Bench 165 runs
+    // `[contact.search, mail.search]` — two core tools, fully measured — and was
+    // reported as `round_depth_unmeasurable`, sending the reader after broken
+    // data that was never broken.
+    //
+    // ⚠ REPORTING ONLY. Both still refuse, and neither becomes admissible here;
+    // what changes is which of the two a counter names, which is the whole
+    // reason the reason-code exists.
+    const measurable = observation.flow_pattern.tool_sequence.length > 0
+      && (observation.flow_pattern.round_ordinals ?? []).length
+        === observation.flow_pattern.tool_sequence.length
+      && (observation.flow_pattern.tool_tiers ?? []).length
+        === observation.flow_pattern.tool_sequence.length;
+    return measurable ? 'no_non_core_rounds' : 'round_depth_unmeasurable';
+  }
+  if (depth < EXECUTION_CASE_MIN_DISTINCT_ROUNDS) return 'below_round_depth';
+  return executionCaseOfferableVerdicts(observation).length > 0
+    ? null
+    : 'below_call_floor';
 };
 
 const isStructurallyEligible = (

@@ -23,7 +23,7 @@
  *    — breaks the accidental direct self-loop while leaving staged
  *    chains (kickoff → handler → next) intact. */
 
-import type { KnotWorkflowRef, RunExitReason } from '@recued/contracts';
+import { unconfirmedSenderOf, type KnotWorkflowRef, type RunExitReason, type StartingEmail } from '@recued/contracts';
 import {
   RUN_OUTCOME_PLATFORM,
   type WarehouseEventBus,
@@ -52,6 +52,9 @@ export interface RunOutcomeInput {
   /** D-410 ruling 23, step 23b — the workflow the run is a knot of, and its branch (`record.workflow_id`,
    *  `record.branch_id`), so the knot its end starts joins it (`workflow-knots.ts`). */
   workflow?: KnotWorkflowRef;
+  /** D-428 §5.3 — the email the run goes back to. Said (`record.starting_email`) when nothing confirms its sender: no
+   *  standing yes counts in a run that this one's end starts either. */
+  starting_email?: StartingEmail;
 }
 
 /** Emit a run-outcome event. Best-effort — never throws into the
@@ -87,6 +90,7 @@ export const emitRunOutcome = (
         ...(input.workflow !== undefined
           ? { workflow_id: input.workflow.workflow_id, branch_id: input.workflow.branch_id }
           : {}),
+        ...((doubt) => (doubt !== undefined ? { starting_email: doubt } : {}))(unconfirmedSenderOf(input.starting_email)),
       },
     });
   } catch { /* best-effort — outcome events never break the run path */ }

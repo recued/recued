@@ -1,7 +1,7 @@
 {
   "recipe_id": "stalled-projects",
   "chat_exposed": true,
-  "version": 1,
+  "version": 2,
   "ttl": 60,
   "metadata": {
     "name": "Stalled projects",
@@ -109,15 +109,29 @@
       "right": 0
     },
     {
+      "id": "next_action_prompt_pii_protect",
+      "transform": "pii-protect",
+      "data": { "intervention_text": "{{step.intervention_text}}" },
+      "fields": [
+        { "path": "intervention_text", "kind": "content" }
+      ]
+    },
+    {
       "id": "next_action_prompt",
       "skip_when": "{{step.any_intervention}} not_equal true",
       "op": "core.ai.generate",
       "args": {
-        "llm.data": "Projects with no recent activity or no next action: {{step.intervention_text}}",
+        "llm.data": "Projects with no recent activity or no next action: {{step.next_action_prompt_pii_protect.aliased.intervention_text}}",
         "llm.template_type": "next_action_prompt",
         "llm.tone": "concise",
         "llm.model_hint": "fast"
       }
+    },
+    {
+      "id": "next_action_prompt_pii_restore",
+      "transform": "pii-restore",
+      "data": "{{step.next_action_prompt}}",
+      "ledger_handle": "{{step.next_action_prompt_pii_protect.ledger_handle}}"
     },
     {
       "id": "card",
@@ -126,7 +140,7 @@
         { "label": "Stall-signaled projects", "value": "{{step.stalled_count:number}}" },
         { "label": "Projects with no next action", "value": "{{step.gap_count:number}}" },
         { "label": "Intervention list (union)", "value": "{{step.intervention_text}}" },
-        { "label": "Suggested next-action prompt", "value": "{{step.next_action_prompt.content}}" }
+        { "label": "Suggested next-action prompt", "value": "{{step.next_action_prompt_pii_restore.restored.content}}" }
       ]
     }
   ],

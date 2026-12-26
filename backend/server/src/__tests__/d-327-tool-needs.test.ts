@@ -29,6 +29,8 @@ import {
   BOOKING_UPDATE_OP_ID,
   CALENDAR_CREATE_OP_ID,
   CALENDAR_UPDATE_OP_ID,
+  COMMITMENT_CANCEL_OP_ID,
+  COMMITMENT_FULFILL_OP_ID,
   FENCED_EMPTY_CONTAINER,
   MEMORY_READ_OP_ID,
   MEMORY_WRITE_OP_ID,
@@ -103,9 +105,16 @@ const EXPECTED: Readonly<Record<Tier1ToolName, readonly string[]>> = {
   'calendar.update': [CALENDAR_UPDATE_OP_ID],
   // A booking and an occasion are checked against their own switches too (D-343, D-407). A mail fact's close is
   // checked per fact type (`mailFactCloseOps`), so no fixed switch names it here.
-  'work.update': [...Object.values(WORK_ENTITY_UPDATE_OP_ID), ASSET_UPDATE_OP_ID, TASK_MARK_DONE_OP_ID, BOOKING_UPDATE_OP_ID, OCCASION_UPDATE_OP_ID],
+  // 2026-12-24 (D-343 §10.61) — and a commitment kept or cancelled, checked since D-343 slice 1.
+  'work.update': [...Object.values(WORK_ENTITY_UPDATE_OP_ID), ASSET_UPDATE_OP_ID, TASK_MARK_DONE_OP_ID, COMMITMENT_FULFILL_OP_ID, COMMITMENT_CANCEL_OP_ID,
+    BOOKING_UPDATE_OP_ID, OCCASION_UPDATE_OP_ID],
   // D-343 slice 2 — a cited item's read switch is checked too, for the kind it is.
-  'episode.record': [EPISODE_RECORD_OP_ID, 'core.work-entity.task.mark-done'],
+  // 2026-12-24 (D-343 §10.61) — what the day's yes closes, each by its own close (`ownCloseOf`).
+  'episode.record': [EPISODE_RECORD_OP_ID, TASK_MARK_DONE_OP_ID, COMMITMENT_FULFILL_OP_ID, BOOKING_UPDATE_OP_ID],
+  // D-419 slice 2 — nothing beyond their own switches: the owner's own calls only, by their source.
+  'goal.read': [],
+  'goal.start': [],
+  'goal.tell': [],
   'file.search': fencedCollection('file.search'),
   // Each step meets its own op gate inside the run; the tool checks nothing first.
   'recipe.run': [],

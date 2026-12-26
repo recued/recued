@@ -11,6 +11,12 @@ export const DOCUMENT_INTAKE_DROP_CONFIG = 'document_request';
 export const DOCUMENT_CHECKLIST_DROP_CONFIG = 'document_checklist';
 export const DOCUMENT_CHECKLIST_ITEM_MAX = 20;
 export const DOCUMENT_EXPIRY_LOOKAHEAD_DAYS = 30;
+/** Where the text of a reminder about missing documents takes its upload link (`core.mail.document-reminder.send`,
+ *  2026-12-24). The server makes the link and puts it here as the email leaves, so a run, the question about it and the
+ *  audit trail all hold these words and never the link. */
+export const DOCUMENT_REMINDER_LINK_MARK = '[new upload link]';
+/** What such a step's `upload_link` says for a link the server makes; an address in its place is the owner's own. */
+export const DOCUMENT_REMINDER_NEW_LINK = 'new';
 
 export const isDocumentUploadEndpoint = (endpoint: EndpointSummary | null): boolean => {
   const ref = endpoint?.packet_declaration.source_query_ref;
@@ -131,19 +137,54 @@ export interface DocumentChecklistRead {
 
 export interface SharedDocumentChecklist {
   client_name: string;
+  /** Who asks, as the client's page names them: what the owner typed for the last shared list, else the
+   *  name of their Reception page. Absent while they gave neither. */
+  sender_name?: string;
   open: boolean;
   candidates: DocumentChecklistSelection[];
   next_cursor?: string;
+  /** The newest link of this request that has not ended. */
   active?: {
     endpoint_id: string;
     expires_at: number;
     enabled: boolean;
+    /** A reminder made this link and took it to the client by email: the owner was never shown it. */
+    from_reminder?: true;
+    /** How many links before this one have not ended either (a reminder leaves the one before it to its own end).
+     *  Revoking the link closes them all. Absent when there is none. */
+    older_links?: number;
     items: Array<{ label: string; state: 'needed' | 'under_review' | 'received' | 'unavailable' }>;
   };
 }
 
+/** What `core.mail.document-reminder.send` answers. Never the link: the email alone carries it. */
+export interface DocumentReminderResult {
+  message_id: string;
+  sent_at: number;
+  /** A reminder of these same documents went to this client before and its link still works, so no email went out and no
+   *  link was made. */
+  already_sent: boolean;
+  /** When the link in the client's email ends. Null for an email sent before with a link the owner gave. */
+  link_ends_at: number | null;
+}
+
+/** What `core.mail.document-reminder.status` answers: whether a reminder of these documents is due, so a run that would
+ *  send nothing does not ask the owner first. */
+export interface DocumentReminderStatus {
+  /** As in {@link DocumentReminderResult}. */
+  already_sent: boolean;
+  /** Which of them the client has handed in, by their records' ids. They wait for the owner's look, so an email that asks
+   *  for the documents leaves these out; when it is all of them, there is nothing to ask for. */
+  handed_in: string[];
+  /** The email that already went, and when its link ends. Null where there is none. */
+  message_id: string | null;
+  sent_at: number | null;
+  link_ends_at: number | null;
+}
+
 export type DocumentChecklistChange = { target: DocumentUploadTarget } & (
-  | { action: 'create'; items: DocumentChecklistSelection[] }
+  /** An app that does not send `sender_name` gets the one `SharedDocumentChecklist` names. */
+  | { action: 'create'; items: DocumentChecklistSelection[]; sender_name?: string }
   | { action: 'revoke'; endpoint_id: string }
 );
 

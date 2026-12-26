@@ -80,10 +80,13 @@ const canonicalFieldToFormField = (
 ): FormField => ({
   name: f.name,
   type: f.type,
-  label: humanizeName(f.name),
-  required: f.nullable !== true && f.auto !== true,
-  hidden: f.auto === true,
+  label: f.label ?? humanizeName(f.name),
+  required: f.nullable !== true && f.auto !== true && f.unasked !== true,
+  hidden: f.auto === true || f.unasked === true,
   enum_values: f.enum_values,
+  enum_labels: f.choice_labels,
+  own_choices: f.own_choices,
+  set_once: f.set_once,
   item_type: f.item_type,
   item_enum_values: f.item_enum_values,
   max_length: f.max_length,
@@ -92,9 +95,26 @@ const canonicalFieldToFormField = (
   max: f.max,
   integer: f.integer,
   default: f.default,
-  description: f.description,
+  description: f.help,
   origin,
 });
+
+/** The same form for a record that exists: without what an edit keeps as it was made. Until 2026-12-25 "Who owes" could be
+ *  changed there, and Save kept the old. */
+export const formForEdit = (form: FormDefinition): FormDefinition =>
+  ({ ...form, fields: form.fields.filter((field) => field.set_once !== true) });
+
+/** What the same field is called wherever else a person fills it in, and its choices in words. */
+export const canonicalFieldWords = (
+  schema: CanonicalSchema,
+  name: string,
+): { readonly label: string; readonly choices: readonly { readonly value: string; readonly label: string }[] } => {
+  const field = schema.fields.find((f) => f.name === name);
+  const label = field?.label ?? schema.relationships.find((r) => r.name === name)?.label ?? humanizeName(name);
+  const choices = (field?.enum_values ?? []).filter((value) => field?.own_choices?.includes(value) !== true)
+    .map((value) => ({ value, label: field?.choice_labels?.[value] ?? humanizeName(value) }));
+  return { label, choices };
+};
 
 /** Map a canonical relationship into a `ref` (cardinality 'one') or
  *  `array<ref>` (cardinality 'many') form field. The `ref_target`
@@ -108,22 +128,20 @@ const canonicalRelationshipToFormField = (
     ? {
         name: r.name,
         type: 'array' as const,
-        label: humanizeName(r.name),
+        label: r.label ?? humanizeName(r.name),
         required: r.nullable !== true,
         hidden: false,
         item_type: 'ref' as const,
         ref_target: r.ref,
-        description: r.description,
         origin,
       }
     : {
         name: r.name,
         type: 'ref' as const,
-        label: humanizeName(r.name),
+        label: r.label ?? humanizeName(r.name),
         required: r.nullable !== true,
         hidden: false,
         ref_target: r.ref,
-        description: r.description,
         origin,
       };
 

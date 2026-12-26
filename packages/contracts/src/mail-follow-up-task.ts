@@ -1,11 +1,12 @@
 import type { MailFollowUp } from './mail-follow-up.js';
+import { continuationFields, taskRefFields } from './mail-follow-up-fields.js';
 import type { WorkEntity } from './work-entities.js';
 
 export interface MailFollowUpTaskRef { id: string; source_id: string; source_record_id?: string; created_at: number }
 export const readMailFollowUpTaskRef = (raw: unknown): MailFollowUpTaskRef | null => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
-  if (Object.keys(value).some(key => !['id', 'source_id', 'source_record_id', 'created_at'].includes(key))
+  if (Object.keys(value).some(key => !taskRefFields.includes(key))
     || typeof value.id !== 'string' || !value.id || value.id.length > 2048 || typeof value.source_id !== 'string' || !value.source_id || value.source_id.length > 2048
     || value.source_record_id !== undefined && (typeof value.source_record_id !== 'string' || !value.source_record_id || value.source_record_id.length > 4096)
     || !Number.isSafeInteger(value.created_at)) return null;
@@ -48,7 +49,7 @@ export const readMailFollowUpTaskContinuation = (raw: unknown): MailFollowUpTask
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>, ref = readMailFollowUpTaskRef(value.task_ref);
   const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-  if (Object.keys(value).some(key => !['watch_id', 'draft_id', 'task_ref', 'link_version', 'task_hash', 'replacement_hash'].includes(key))
+  if (Object.keys(value).some(key => !continuationFields.includes(key))
     || typeof value.watch_id !== 'string' || !new RegExp('^mfw_' + uuid + '$').test(value.watch_id)
     || typeof value.draft_id !== 'string' || !new RegExp('^mad_' + uuid + '$').test(value.draft_id)
     || !ref || !Number.isSafeInteger(value.link_version) || (value.link_version as number) < 0

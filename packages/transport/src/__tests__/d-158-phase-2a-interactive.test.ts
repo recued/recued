@@ -392,6 +392,7 @@ describe('D-158 P2a Telegram sendPrompt and closePrompt', () => {
       message_id: 77,
       text: 'Closed',
       reply_markup: { inline_keyboard: [] },
+      link_preview_options: { is_disabled: true },
     });
   });
 });

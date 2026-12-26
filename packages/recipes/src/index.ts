@@ -84,6 +84,7 @@ export type {
 export { summarizeRecipePiiPosture } from './summarize-pii.js';
 export { referencePath as formatReferencePath } from './validate/reference-locations.js';
 export { RESERVED_STEP_IDS } from './validate/constants.js';
+export { REFERENCE_READS_NOTHING } from './validate/named-records.js';
 export type { SummarizePiiOptions } from './summarize-pii.js';
 
 // Phase 7 (D-110) — install-time caps validator for file-write /
@@ -154,6 +155,7 @@ export {
   buildTier2ToolEntry,
   buildTier2Catalog,
   searchToolCatalog,
+  searchToolCatalogScored,
   createManifestKindLookup,
   createOpKindLookup,
 } from './chat-catalog.js';

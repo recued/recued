@@ -5,6 +5,7 @@ import {
 } from '../files/offline-file-transfer.js';
 import { OFFLINE_COPY_DIALOG_STYLES } from './offline-copy-dialog.js';
 import { offlineFilesHref } from './offline-copy-view.js';
+import { OfflineCopyChangedError } from '../storage/offline-copy-store.js';
 import type { OfflineFileStore } from './offline-file-store.js';
 
 export interface OfflineFileSaveOptions {
@@ -23,14 +24,23 @@ export const saveOfflineFileCopy = async (
   signal.throwIfAborted();
   if (expectedRevision === undefined && baseline.copy?.file) return 'existing';
   if (expectedRevision !== undefined && baseline.copy?.revision !== expectedRevision) {
-    throw new Error('This offline copy changed in another tab. Reopen it and try again.');
+    throw new OfflineCopyChangedError();
   }
   if (opts.document.defaultView?.navigator.onLine === false) {
     throw new Error('Reconnect to your server and try again.');
   }
   await verifyOfflineLaunch(opts.document);
   const meta = await resolveOfflineFile(selection, opts.callers, signal);
-  if (baseline.copy?.file && baseline.copy.selectionRevision === meta.selection_revision) return 'current';
+  if (baseline.copy?.file && baseline.copy.selectionRevision === meta.selection_revision) {
+    // No write will run the store's revision and clear checks on this path.
+    // The server can agree with a copy that disappeared during the request.
+    const current = await opts.store.prepare(selection.record_id);
+    await opts.verifyPair();
+    signal.throwIfAborted();
+    if (!current.copy?.file || current.copy.revision !== baseline.copy.revision
+      || current.clearGeneration !== baseline.clearGeneration) throw new OfflineCopyChangedError();
+    return 'current';
+  }
   const file = await readOfflineFile(meta, opts.callers, signal);
   await opts.verifyPair();
   signal.throwIfAborted();

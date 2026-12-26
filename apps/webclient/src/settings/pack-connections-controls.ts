@@ -16,7 +16,14 @@
  *  injected callers, a host re-render hook, a sync `renderForPack` over cached
  *  state that loads on first sight. */
 
-import type { ConnectionView, PackListEntry, RpcRequest, RpcResponse, ServerRpcRegistry } from '@recued/contracts';
+import {
+  CONNECTION_NAME_REGEX,
+  type ConnectionView,
+  type PackListEntry,
+  type RpcRequest,
+  type RpcResponse,
+  type ServerRpcRegistry,
+} from '@recued/contracts';
 import {
   connectionRemovalRecipeChanges,
   connectionRemovalRecipeSentence,
@@ -372,8 +379,13 @@ export const createPackConnectionsController = (
       el(note, 'span', undefined, COPY.held_by_after);
     }
     if (slot.connections.length === 0) el(block, 'p', 'pc-note', COPY.none_yet);
+    // Installing with no connection leaves the pack's own name for its service on the list, as the way to set the first one
+    // up. Where no connection can have that name (`hetzner_cloud`), it says nothing once there is one.
+    const hasOne = slot.connections.some(({ enrolled }) => enrolled);
+    const shown = slot.connections.filter(({ connection_name, enrolled }) =>
+      enrolled || !hasOne || CONNECTION_NAME_REGEX.test(connection_name));
     const list = el(block, 'ul', 'pc-list');
-    for (const connection of slot.connections) {
+    for (const connection of shown) {
       const change = { pack_slug: packSlug, slot: slot.slot, connection_name: connection.connection_name };
       const key = `${packSlug}::${slot.slot}::${connection.connection_name}`;
       const isBusy = busy.has(key) || access.busy();

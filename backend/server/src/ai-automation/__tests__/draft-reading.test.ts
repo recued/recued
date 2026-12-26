@@ -9,6 +9,7 @@ import {
   AI_AUTOMATION_DRAFT_FIGURES_MAX, AI_AUTOMATION_DRAFT_FIGURES_SYSTEM_PROMPT, AI_AUTOMATION_DRAFT_PROMISES_MAX,
   AI_AUTOMATION_DRAFT_READING_MANIFEST, AI_AUTOMATION_DRAFT_READING_SYSTEM_PROMPT, aiAutomationAgreedTotalOf,
   aiAutomationDraftMisread, aiAutomationDraftPriced, aiAutomationPriceHeld, aiAutomationPriceHeldLost, aiAutomationPriceNote,
+  aiAutomationTenantNote,
   aiAutomationQuoteProblems, buildAiAutomationDraftFiguresInput, buildAiAutomationDraftReadingInput,
   parseAiAutomationDraftFigures, parseAiAutomationDraftReading,
 } from '../draft-reading.js';
@@ -160,6 +161,37 @@ describe('the tripwire: a part neither the notes nor the case\'s emails hold (§
       ],
       variables: {},
     });
+  });
+});
+
+describe('2026-12-24 — a tenant\'s repair, as its case\'s turn was told it, is one more note of what the reply may say', () => {
+  const PASSED = 'The tenant\'s repair has been passed on to the owner, who is arranging it.';
+  it('says where the repair stands, and nothing when none is reported', () => {
+    expect(aiAutomationTenantNote({ repair: 'none' })).toBeUndefined();
+    expect(aiAutomationTenantNote({ repair: 'asking' })!.text).toBe('Once the tenant has said what is wrong, where, since when'
+      + ' and when someone can get in, their repair is passed on to the owner, who arranges it.');
+    expect(aiAutomationTenantNote({ repair: 'with_owner' })).toEqual({ memory_id: 'note-repair', text: PASSED });
+    expect(aiAutomationTenantNote({ repair: 'contractor_asked' })!.text)
+      .toBe(`${PASSED} A contractor has been asked for a day to come, and the tenant will be told the day.`);
+    // Two days with no answer: the reply is an update, and promises no day.
+    expect(aiAutomationTenantNote({ repair: 'contractor_asked', contractor_late: true })!.text)
+      .toBe(`${PASSED} A contractor has been asked for a day to come, and has not answered yet: no day is set.`);
+    expect(aiAutomationTenantNote({ repair: 'booked', visit: { date: '2027-01-14', time: '16:30' } })!.text)
+      .toBe(`${PASSED} A contractor comes on Thursday 14 January 2027, at 16:30 (Thursday 14 January, at 16:30). If the tenant`
+        + ' cannot be in then, the owner arranges another day.');
+  });
+
+  it('holds the visit\'s day as a reply writes it, with its year or without, and no other day or time', () => {
+    const { text } = aiAutomationTenantNote({ repair: 'booked', visit: { date: '2027-01-14', time: '16:30' } })!;
+    const unheld = (date: string) => {
+      const reading = parseAiAutomationDraftReading({ promises: [{ kind: 'booking', date, stated: true }], variables: {} }, [], [text],
+        undefined, [text]);
+      return reading.read ? reading.promises[0]!.unheld : 'unread';
+    };
+    for (const date of ['Thursday 14 January 2027, at 16:30', 'Thursday 14 January at 16:30', 'Thursday, 14 January', '14 January']) {
+      expect([date, unheld(date)]).toEqual([date, []]);
+    }
+    for (const date of ['Friday 15 January', 'Thursday 14 January at 9:00', 'tomorrow']) expect([date, unheld(date)]).toEqual([date, ['date']]);
   });
 });
 

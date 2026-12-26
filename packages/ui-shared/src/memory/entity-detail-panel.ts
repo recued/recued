@@ -28,8 +28,11 @@
  *
  *  Spec: D-128 §A.4 + Phase 5. */
 
+import { formatLoggedMinutes } from '../work-entity-page/project-overview.js';
+import { formatClientDateTime } from '../date-time.js';
 import {
   contactInteractionLabel,
+  humanizeAskField,
   readContactInteraction,
   type ConnectionVendorEntity,
   type ConnectionVendorEntityMetaField,
@@ -510,7 +513,7 @@ const renderTimelineEntry = (
         data-kind="${e(entry.kind)}">
       <span class="memory-timeline-entry-source">${e(label)}</span>
       <span class="memory-timeline-entry-kind">${e(interaction ? contactInteractionLabel(interaction.kind) : entry.kind)}</span>
-      <span class="memory-timeline-entry-time">${e(interaction ? new Date(interaction.occurred_at).toLocaleString() : formatRelativeTime(entry.ts, now))}</span>
+      <span class="memory-timeline-entry-time">${e(interaction ? formatClientDateTime(interaction.occurred_at) : formatRelativeTime(entry.ts, now))}</span>
       ${recipeBadge}
       ${attribution}
       ${summaryLine}
@@ -518,6 +521,22 @@ const renderTimelineEntry = (
       ${actions?.(entry) ?? ''}
     </li>
   `;
+};
+
+// A day in a record is a calendar date. Reading it in the browser's zone could move it to yesterday.
+const rollupDay = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
+// A sum of money comes as the store keeps it, "1200.0000". Its card names the currency. It is written from that text: a number
+// would lose the pence of a very long sum. The type library this package is built with knows numbers only.
+const rollupAmount = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) as unknown as { format(sum: string): string };
+const rollupValue = (key: string, value: unknown): string => {
+  if (key.endsWith('_minutes') && typeof value === 'number') return formatLoggedMinutes(value);
+  // A code such as "0007.0000" is no sum.
+  if (typeof value === 'string' && /^-?(?:0|[1-9]\d*)\.\d{4}$/u.test(value)) return rollupAmount.format(value);
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(value)) {
+    const date = new Date(value);
+    if (Number.isFinite(date.getTime()) && date.toISOString().startsWith(value)) return rollupDay.format(date);
+  }
+  return summarizeEnrichmentValue(value);
 };
 
 /** D-226 — what each installed pack says about this identity, right now.
@@ -553,12 +572,13 @@ export const renderRollupsSection = (
     `;
   }
   const cards = rollups.map((rollup) => {
-    const label = rollup.label ?? rollup.pack_slug;
+    const pack = rollup.pack_slug.split('-').map(humanizeAskField).join(' ');
+    const label = rollup.label ?? pack;
     const rows = Object.entries(rollup.value)
       .map(([key, value]) => `
         <div class="memory-rollup-row">
-          <span class="memory-rollup-key">${e(key)}</span>
-          <span class="memory-rollup-value">${e(summarizeEnrichmentValue(value))}</span>
+          <span class="memory-rollup-key">${e(humanizeAskField(key.replace(/_minutes$/u, '_time')))}</span>
+          <span class="memory-rollup-value">${e(rollupValue(key, value))}</span>
         </div>
       `).join('');
     const partial = rollup.complete
@@ -573,7 +593,7 @@ export const renderRollupsSection = (
         </header>
         ${rows === '' ? '<p class="memory-entity-detail-empty">Nothing yet.</p>' : `<div class="memory-rollup-rows">${rows}</div>`}
         ${partial}
-        <footer class="memory-rollup-card-footer">${e(rollup.publisher)}/${e(rollup.pack_slug)}</footer>
+        ${rollup.label ? `<footer class="memory-rollup-card-footer">${e(pack)}</footer>` : ''}
       </article>
     `;
   }).join('');

@@ -1,3 +1,5 @@
+import { wireOwnerDueMark } from '../composition/bin/wire-reminders.js';
+import { createNotificationKindPolicyStore } from '../storage/notification-kind-policy-store.js';
 import { createCollectionAuthenticationService } from '../collection-authentication-service.js';
 import { createCollectionOAuthAppSwitchService } from '../collection-oauth-app-switch.js';
 import { createOAuthPermissionCleanupService } from '../oauth-permission-cleanup.js';
@@ -59,10 +61,9 @@ import { createHeldMailFactEvents, type HeldMailFactEvents } from '../mail-facts
 import { createInstanceStore } from '../collections/instance-store.js';
 import { createCalendarEventCreationStore } from '../storage/calendar-event-creations.js';
 import type { CalendarCollection } from '../collections/calendar/calendar-collection.js';
-import { createOccasionCalendarSync, occasionOwningEvent, openBookingsByInvite, ownerCalendarWriter, type OccasionCalendarSync } from '../situations/occasion-calendar-sync.js';
+import { createOccasionCalendarSync, occasionEventFacts, openBookingsByInvite, ownerCalendarWriter, type OccasionCalendarSync, type OccasionEventFacts } from '../situations/occasion-calendar-sync.js';
 import { createOccasionEventAdoption, type OccasionEventAdoption } from '../situations/occasion-event-adoption.js';
 import type { OccasionCalendarChoice } from '@recued/contracts';
-import { occasionIsPrivate } from '@recued/contracts';
 import { createBackfillStateLookup } from '../triggers/backfill-state.js';
 import { bootEventKeep, createBootEventRecorder, type BootEventRecorder } from '../triggers/boot-events.js';
 import { createEventTriggersStore, type EventTriggersStore } from '../triggers/store.js';
@@ -93,10 +94,20 @@ import { createOAuthAppRenewalService } from '../oauth-app-renewal-service.js';
 import type { OAuthProviderConfig } from '../collections/mail/oauth.js';
 import { contactExcludedFromProactive, executionSourceContractId, oauthAppIssuerForProvider, resolveServerTimeZone } from '@recued/contracts';
 import { createServerTimeZoneStore } from '../storage/server-timezone-store.js';
-import type { IngredientManifest, MailFactEmailRef } from '@recued/contracts';
+import type { IngredientManifest, KnownSenderDomain, MailFactEmailRef } from '@recued/contracts';
 import type { ConnectionStoreSqlite } from '../storage/connection-store.js';
 import type { ContactStore } from '../storage/contact-store.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
+import type { ChatStore } from '../storage/chat-store.js';
+import {
+  createArrivalMeasureTask,
+  type ArrivalMeasureMailRow,
+} from '../arrival-measure.js';
+import { createArrivalFileRows } from '../arrival-file-rows.js';
+import { createOwnSentFiles } from '../collections/mail/own-sent-files.js';
+import type { ArrivalOfferSources } from '../arrival-offers.js';
+import { createArrivalMeasureStore } from '../storage/arrival-measure-store.js';
+import type { HousekeepingTaskInstance } from '../housekeeping/registry.js';
 import type { CascadeEngine } from '../storage/enrichment-cascade.js';
 import type { EnrichmentStore } from '../storage/enrichment-store.js';
 import { preparationNotesReady } from '../situations/agenda-prep-notes.js';
@@ -111,7 +122,7 @@ import { readCalendarFollowUp } from '../collections/calendar/meeting-follow-ups
 import { createServiceAppointmentCalendar } from '../collections/calendar/service-appointments.js';
 import { createTaskEventDeadlineReconciler } from '../work-entity-task-event-deadlines.js';
 import { createAssetOccurrenceService, type AssetOccurrenceService } from '../situations/asset-occurrence-service.js';
-import { createOwnerCompletionWriter } from '../situations/owner-completion.js';
+import { createCommitmentReopenWriter, createOwnerCompletionWriter } from '../situations/owner-completion.js';
 import { createConditionReminderLookup, createReminderDateGuard, createRenewalFulfillGuard } from '../situations/renewal-guard.js';
 import { createMailFactClose } from '../situations/mail-fact-records.js';
 import { createClosingRecords } from '../situations/closing-records.js';
@@ -144,12 +155,12 @@ import { occasionRuleSituation, resolveRuleSituation, ruleSituation } from '../s
 import { createClusterSummary } from '../situations/cluster-summary.js';
 import { createScheduledSituations, mailboxHealthOf, type ScheduledSituations } from '../situations/scheduled-situations.js';
 import { handleNotificationSend } from '../notification-handler.js';
-import { createSituationQuery } from '../situations/query.js';
+import { createSituationQuery, ownerReadContext } from '../situations/query.js';
 import { createSituationNamedPeople, createSituationPeopleFor } from '../situations/named-people.js';
 import { recordDigestResponse } from '../situations/measures.js';
 import { buildSituationSources, situationSourceAccess } from '../situations/sources.js';
 import { createAssetClassStore } from '../situations/asset-classes.js';
-import { asksWhoTravels, relateTravelDocuments, travelDocumentsVisible } from '../situations/travel-document-relations.js';
+import { asksWhoTravels, isTripCheckOf, relateTravelDocuments, travelDocumentsVisible } from '../situations/travel-document-relations.js';
 import { createReminderStore } from '../storage/reminder-store.js';
 import { createCalendarTable } from '../collections/calendar/calendar-table.js';
 import { createCollectionTable } from '../collections/table.js';
@@ -202,6 +213,8 @@ export interface ComposeCollectionContextOptions {
   /** D-315 — mail facts. Undefined on a dbless boot: mail is then not read
    *  for facts, and nothing else changes. */
   mailFactStore: MailFactStore | undefined;
+  /** D-348 §8 slice 0 — the chat, whose owner's own turns the dark measure reads once. Absent ⇒ nothing is measured. */
+  chatStore?: ChatStore;
   /** D-339 slice 10 — Records, which a Body reading's line reads its days from. Absent ⇒ every
    *  reading's line is its history. */
   recordsStore?: Pick<RecordsStore, 'ownerSearch'>;
@@ -344,10 +357,17 @@ export interface CollectionContext extends ConnectionNotificationBundle {
   assetOccurrences?: AssetOccurrenceService;
   assetReminders?: AssetReminderService;
   yours?: YoursService;
+  /** What an occasion makes of the calendar event it holds, for the alerts before events (`event-alerts.ts`). */
+  occasionEvents?: OccasionEventFacts;
   scheduledSituations?: ScheduledSituations;
   episodeRuntime?: EpisodeRuntime;
   proactiveLearning?: ProactiveLearning;
   proactiveRetention?: ProactiveRetention;
+  /** D-348 §8 slice 0 — the dark measure of handlings keyed on what arrived: a housekeeping task, registered by the
+   *  housekeeping composer (`wire-housekeeping-substrate.ts`). */
+  arrivalMeasure?: HousekeepingTaskInstance;
+  /** D-348 §8 slice 2 — what path 1's offers are made from (`arrival-offers.ts`), when the scan is built. */
+  arrivalOfferSources?: ArrivalOfferSources;
   situationStore?: SituationStore;
   querySituation?: ReturnType<typeof createSituationQuery>;
   /** D-338 — the server's zone, read per call: the clock a day a caller names is read on. */
@@ -377,6 +397,7 @@ export const composeCollectionContext = (
     warehouseBus,
     contactStore,
     mailFactStore,
+    chatStore,
     gateRegistry,
     accountStore,
     eventBus,
@@ -409,6 +430,8 @@ export const composeCollectionContext = (
   // registry has no dependency on any stack, so the early declaration is
   // order-safe.
   const collectionRegistry = createCollectionRegistry();
+  // D-417 — one for every mailbox: a copy of what one sent can come in to another.
+  const ownSentFiles = db ? createOwnSentFiles({ db, registry: collectionRegistry }) : undefined;
 
   const inboundFileCollection = (() => {
     if (!db || !cacheBlobs || !gateRegistry) return undefined;
@@ -741,6 +764,7 @@ export const composeCollectionContext = (
             fileIngestor: inboundFileCollection,
             attach: attachFile,
             attachDeps: { annotationDeps, registry: collectionRegistry },
+            ...(ownSentFiles ? { ownSentFiles } : {}),
           }
         : undefined,
   });
@@ -832,6 +856,7 @@ export const composeCollectionContext = (
       settings: await createNotificationSettingsStore(createSQLiteCollection<NotificationSettings>(db, 'notification_settings')).get(),
       channel, rows, isHousehold: row => createHouseholdDeliveryStore(db).isHousehold(row) }) } : {}),
     ...(options.chatNotices !== undefined ? { notices: options.chatNotices } : {}),
+    ...(auditLog ? { auditLog } : {}),
   });
 
   const situationStore = db ? createSituationStore(db, warehouseBus) : undefined;
@@ -840,6 +865,13 @@ export const composeCollectionContext = (
   let occasionEventAdoption: OccasionEventAdoption | undefined;
   let assetOccurrences: AssetOccurrenceService | undefined;
   let assetReminders: AssetReminderService | undefined;
+  // 2026-12-24 (D-343 §10.62) — the boiler's own date moves with the owner's Done. A minute later, the chat had read the
+  //   old one and asked for a second yes to set the date the first had just kept (1 of 8 evenings live).
+  //   (D-343 §10.63) — and back with one they say was not done.
+  const clocksWithOwner = (commitment: { readonly id: string }): void => {
+    void assetOccurrences?.reconcileClosed(commitment.id)
+      .catch((error: unknown) => console.warn('[assets] immediate clock reconcile failed; the minute service will retry', error));
+  };
   // D-340 slice 3 — the owner's reminders wait for the daily stream that carries them. The scheduler is
   // composed after the reminders, so it answers through this once it exists.
   const streamHold: { current?: () => boolean } = {};
@@ -864,7 +896,9 @@ export const composeCollectionContext = (
         store: workEntityStore,
         ...(calendarTaskTiming ? { calendarTaskTiming } : {}),
         ...(calendarStack ? { calendarFollowUp: ref => readCalendarFollowUp(calendarStack, ref) } : {}),
-        ...(db ? { ownerCompletionWrite: createOwnerCompletionWriter(db, workEntityStore),
+        ...(db ? { onOwnerDue: wireOwnerDueMark({ db, policies: createNotificationKindPolicyStore(db) }),
+          ownerCompletionWrite: createOwnerCompletionWriter(db, workEntityStore),
+          commitmentReopenWrite: createCommitmentReopenWriter(db, workEntityStore, serverTimeZone),
           commitmentFulfillGuard: createRenewalFulfillGuard(db, workEntityStore),
           aiAssetDateGuard: createReminderDateGuard(db, workEntityStore),
           conditionOfReminder: createConditionReminderLookup(db, workEntityStore), assetTypes: assetTypes(db) } : {}),
@@ -882,6 +916,7 @@ export const composeCollectionContext = (
           try { await assetOccurrences?.retireAsset(asset.id); }
           catch (error) { console.warn('[assets] retirement reconcile failed; the minute service will retry', error); }
         },
+        onOwnerFulfilled: clocksWithOwner, onOwnerReopened: clocksWithOwner,
         ...(enrichmentCascade ? { cascade: enrichmentCascade } : {}),
         ...(options.getWorkEntityWriteExecutor
           ? { getWriteExecutor: options.getWorkEntityWriteExecutor }
@@ -1063,7 +1098,15 @@ export const composeCollectionContext = (
       // 2026-12-11 (D-342 §53) — a pause started on a pursuit's page is kept in the closing records the chat writes to, made
       //   below this service: read when a pause is started.
       ...(options.closingRecordsRef ? { closingRecords: () => options.closingRecordsRef!.current } : {}),
+      // The one query, as Today asks it: only this trip's own checks come back, so no limit on a list can leave one out.
+      ...(querySituation ? { tripChecks: async trip => {
+        const { clusters } = await querySituation({ time: Date.now(), subjects: [trip.subject] }, { ...ownerReadContext,
+          projectClusterItems: items => { const own = items.filter(item => isTripCheckOf(item, trip.subject)); return own.length ? own : null; } });
+        return { checks: clusters.flatMap(cluster => cluster.items), covered: createAssetClassStore(db).list()
+          .some(preset => preset.travel_validity?.some(rule => rule.destination_countries.includes(trip.destination_country))) };
+      } } : {}),
       isVaultUnlocked, timeZone: serverTimeZone }) : undefined;
+  const occasionEvents = db && yours ? occasionEventFacts(db, id => yours.history.occasion(id)) : undefined;
   // D-343 slice 1 — the chat changes an occasion as Yours' "Save occasion" does. Only the owner's
   // own call reaches here (`OCCASION_UPDATE_OP_ID`, which no contract grants), and the change it
   // carries is theirs (ruling 16), so Yours takes it as the owner's own.
@@ -1075,8 +1118,7 @@ export const composeCollectionContext = (
     // D-407 slice 4 — the calendar occasions put their events in, when this server writes them.
     ...(occasionCalendar && situationStore ? { calendar: () => situationStore.readSetting<OccasionCalendarChoice | null>('occasion_calendar', null) } : {}),
     // D-407 slice 5 — an event an occasion holds, private as that occasion is.
-    ...(db ? { eventPrivate: (() => { const holder = occasionOwningEvent(db); return (slug: string, source_id: string) => {
-      const owner = yours.history.occasion(holder(slug, source_id) ?? ''); return owner ? occasionIsPrivate(owner) : false; }; })() } : {}),
+    ...(occasionEvents ? { eventPrivate: occasionEvents.isPrivate } : {}),
     save: async (occasion, by) => {
       if (by.actor !== 'user_self' || executionSourceContractId(by) !== undefined) throw new Error('Only the owner changes an occasion');
       return yours.command({ action: 'occasion.save', occasion }, { channel: 'user', actor: 'user_self',
@@ -1094,7 +1136,8 @@ export const composeCollectionContext = (
       timeZone: serverTimeZone,
       // Yours, Today and Contracts refresh on any `warehouse` change; a day closed from a messenger
       // or the chat left them stale until a reload.
-      onRecorded: (episodes) => { for (const episode of episodes) eventBus.emit({ kind: 'warehouse', collection: 'episode', op: 'update', id: episode.id }); } });
+      onRecorded: (episodes) => { for (const episode of episodes) eventBus.emit({ kind: 'warehouse', collection: 'episode', op: 'update', id: episode.id }); },
+      onTakenOff: (ids) => { for (const id of ids) eventBus.emit({ kind: 'warehouse', collection: 'episode', op: 'delete', id }); } });
   }
 
   const scheduledSituations = db && workEntityStore && situationStore && querySituation && yours
@@ -1128,7 +1171,20 @@ export const composeCollectionContext = (
   // D-340 §3.6 — the daily and weekly streams take over from the Agenda and Coming up, once, carrying
   // over what the owner had. A store that cannot be written keeps sending as before.
   if (scheduledSituations) {
-    try { scheduledSituations.takeOverStreams(); } catch (error) { console.warn('[situations] The streams could not take over', error); }
+    const takeOver = () => {
+      try { scheduledSituations.takeOverStreams(); } catch (error) { console.warn('[situations] The streams could not take over', error); }
+    };
+    // A new server can still receive a backup before enrollment. Writing the
+    // default streams now would put owner settings in an empty warehouse.
+    // Migrate once on first unlock instead. Already enrolled servers (even
+    // locked ones) retain their ordinary startup migration.
+    if (keys?.state() === 'uninitialized' && vaultStateBus) {
+      const detach = vaultStateBus.subscribe(next => {
+        if (next !== 'unlocked') return;
+        detach();
+        takeOver();
+      });
+    } else takeOver();
   }
   // D-338 — the Agenda's AI suggestions skip a day the Agenda has nothing on: no model call. The
   // chat is composed first, so its schedules are ready here.
@@ -1279,6 +1335,32 @@ export const composeCollectionContext = (
       key: keys.keyProvider('server-data'), ...(connectionStore ? { connections: connectionStore, connectionKey: keys.keyProvider('connection') } : {}) });
   }
 
+  // D-348 §8 slice 0 — in housekeeping, each idle cycle: the owner's own turns that came since, each row once, then
+  // a count over them with the runs their calls made and the facts of the emails they handled (`arrival-measure.ts`).
+  const scanOwnerTurnCalls = chatStore?.scanOwnerTurnCalls;
+  const arrivalMailRow = (slug: string, record_id: string): ArrivalMeasureMailRow | null =>
+    collectionRegistry.get('mail', slug)?.get(record_id) ?? null;
+  const arrivalKnownDomains = (): Iterable<KnownSenderDomain> => contactStore?.listSenderDomains() ?? [];
+  const arrivalFiles = db ? createArrivalFileRows({ db, registry: collectionRegistry }) : undefined;
+  const arrivalMeasure: HousekeepingTaskInstance | undefined = db && arrivalFiles && scanOwnerTurnCalls && auditLog && mailFactStore
+    ? createArrivalMeasureTask({
+        db, chat: { scanOwnerTurnCalls }, audit: auditLog, facts: mailFactStore,
+        mailRow: arrivalMailRow, knownDomains: arrivalKnownDomains,
+        ...arrivalFiles,
+        isVaultUnlocked, ...(isServerPaused ? { isServerPaused } : {}),
+      })
+    : undefined;
+  // D-348 §8 slice 2 — what path 1's offers are made from: the patterns the scan's last count kept, and the runs,
+  // facts, mail rows and (D-417 slice 3) files it read them from. The listeners add the recipes and arming
+  // (`compose-listeners.ts`).
+  const arrivalOfferSources: ArrivalOfferSources | undefined = db && arrivalFiles && arrivalMeasure !== undefined && auditLog && mailFactStore
+    ? (() => {
+        const store = createArrivalMeasureStore(db);
+        return { db, patterns: () => store.listPatterns(), files: { ...arrivalFiles, patterns: () => store.listFilePatterns() },
+          audit: auditLog, facts: mailFactStore, mailRow: arrivalMailRow, knownDomains: arrivalKnownDomains };
+      })()
+    : undefined;
+
   return {
     ...(occasionEventAdoption ? { occasionEventAdoption } : {}),
     inboundFileCollection,
@@ -1291,6 +1373,7 @@ export const composeCollectionContext = (
     ...(collectionAuthentication ? { collectionAuthentication } : {}),
     ...(collectionOAuthAppSwitch ? { collectionOAuthAppSwitch } : {}),
     mailFactWriter,
+    ...(arrivalOfferSources ? { arrivalOfferSources } : {}),
     mailFactTriggerRoom,
     emailAnswerHook,
     mailChatDoor,
@@ -1313,10 +1396,12 @@ export const composeCollectionContext = (
     ...(assetOccurrences ? { assetOccurrences } : {}),
     ...(assetReminders ? { assetReminders } : {}),
     ...(yours ? { yours } : {}),
+    ...(occasionEvents ? { occasionEvents } : {}),
     ...(scheduledSituations ? { scheduledSituations } : {}),
     ...(episodeRuntime ? { episodeRuntime } : {}),
     ...(proactiveLearning ? { proactiveLearning } : {}),
     ...(proactiveRetention ? { proactiveRetention } : {}),
+    ...(arrivalMeasure ? { arrivalMeasure } : {}),
     ...(situationStore ? { situationStore } : {}),
     ...(spheres ? { spheres } : {}),
     ...(querySituation ? { querySituation } : {}),

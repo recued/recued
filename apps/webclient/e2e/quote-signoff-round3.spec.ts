@@ -58,7 +58,7 @@ for (const kind of ['quote','completion'] as const) {
   });
   test(`closes the visible ${kind} share state after cancellation`,async ({page}) => {
     const share=await publish(page,kind);
-    if(kind==='quote')await openSignoffRequestDetails(card(page));
+    await openSignoffRequestDetails(kind === 'quote' ? card(page) : page.locator('[data-completion-history] article').first());
     const cancel=kind==='quote'?card(page).getByRole('button',{name:'Cancel request',exact:true}):page.locator('[data-completion-history]').getByRole('button',{name:'Cancel completion request',exact:true});
     await cancel.click();
     await expect(share.getByRole('heading',{name:'Link unavailable',exact:true})).toBeVisible();

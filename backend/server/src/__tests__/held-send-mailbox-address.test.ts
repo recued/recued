@@ -15,7 +15,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ANY_ARGUMENT, isCheckpoint, type Checkpoint, type ExecutionSource, type IngredientManifest, type RecipeDefinition,
 } from '@recued/contracts';
-import { PREFLIGHT_HANDLER_KIND } from '@recued/gateway';
+import { PREFLIGHT_HANDLER_KIND, runQuestionRowLines } from '@recued/gateway';
 import {
   createAuditLogStore, createBatchAskStore, createInMemoryCollection, type ActivityEntry, type AuditEntry,
 } from '@recued/storage';
@@ -367,5 +367,35 @@ describe('a held send names whom it goes to as the contact the address is', () =
     const text = await askText([await sendTo({ to: ['mia.whitfield@example.test'] }), await sendTo({ to: ['dana@example.com'] })]);
     expect(text).toContain('Mia Whitfield <mia.whitfield@example.test>');
     expect(text).toContain('Dana <dana@example.com>');
+  });
+});
+
+/** 2026-12-25 — asked in Chat to set the Rental Book's currency, the AI ran its workflow, and the question said
+ *  "Key: data.shared.recipe.recued-core_rental-book.state.currency". */
+describe('a record a workflow keeps for itself is named, and its key is folded', () => {
+  const KEY = 'data.shared.recipe.recued-core_rental-book.state.currency';
+  const holdNote = (ingredient: string, input: Record<string, unknown>) => hold({
+    ...SEND_RECIPE, recipe_id: 'set-currency', variables: {}, steps: [{ id: 'send', ingredient, input }],
+  } as unknown as RecipeDefinition, { slug: ingredient, risk_tier: 'write' }, {});
+
+  it('the card and the message say its name, with the whole key under the technical bits', async () => {
+    const checkpoint = await holdNote('shared-write', { key: KEY, value: 'GBP' });
+    const rows = await cardRows(checkpoint);
+    expect(rows).toEqual([
+      { label: 'saved_as', value: 'Rental book, currency' }, { label: 'value', value: 'GBP' }, { label: 'key', value: KEY, detail: true },
+    ]);
+    expect(runQuestionRowLines(rows).trim()).toBe(
+      '- Saved as: Rental book, currency\n- Value: GBP\n- and 1 internal reference in Recued: Key');
+    // The call keeps it.
+    expect(heldInput(checkpoint).key).toBe(KEY);
+  });
+
+  it('so for a change and a removal; ⛔ never for a removal by a beginning, whose reach the owner reads', async () => {
+    for (const [ingredient, input] of [['shared-patch', { key: KEY, set: { code: 'EUR' } }], ['shared-delete', { key: KEY }]] as const) {
+      expect(await cardRows(await holdNote(ingredient, input))).toContainEqual({ label: 'saved_as', value: 'Rental book, currency' });
+    }
+    const all = await holdNote('shared-delete-prefix', { prefix: 'data.shared.recipe.' });
+    expect(all.preflight_context?.value_labels).toBeUndefined();
+    expect(await cardRows(all)).toEqual([{ label: 'prefix', value: 'data.shared.recipe.' }]);
   });
 });

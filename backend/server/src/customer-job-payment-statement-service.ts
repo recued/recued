@@ -67,7 +67,7 @@ export const createCustomerJobPaymentStatementService = (deps: {
       if (typeof input.sender_mail_instance !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(input.sender_mail_instance)
         || typeof input.recipient_email !== 'string' || input.recipient_email.length > 254
         || !/^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/.test(input.recipient_email)) invalid('Choose a mail account and one customer email address.');
-      const core = customerJobPaymentStatementLines(statement).join('\n');
+      const core = customerJobPaymentStatementLines(statement,deps.signoffs.ownerTimeZone()).join('\n');
       const reference = CUSTOMER_JOB_PAYMENT_STATEMENT_REFERENCE_PREFIX + hash([statement.statement_hash,input.sender_mail_instance,input.recipient_email]);
       const content = parseMailDraftContent({ sender_mail_instance: input.sender_mail_instance,to: [input.recipient_email],
         subject: `Job payment statement: ${statement.quote_reference ?? statement.quote_label}`.replace(/[\r\n]/g,' ').slice(0,200),

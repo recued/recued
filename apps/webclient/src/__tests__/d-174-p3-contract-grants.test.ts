@@ -34,6 +34,9 @@ import {
   CONTRACT_GRANTS_RISK_ATTR,
   CONTRACT_GRANTS_SOURCE_ATTR,
   CONTRACT_GRANTS_SUMMARY_ATTR,
+  CONTRACT_GRANTS_NAMED_AT_ONCE,
+  CONTRACT_GRANTS_NOTHING_ON,
+  CONTRACT_GRANTS_ON_LINE_ATTR,
   CONTRACT_GRANTS_AI_TOOLS_GROUP,
   CONTRACT_GRANTS_AI_TOOLS_NOTE,
   CONTRACT_GRANTS_OLDER_KEY_NOTE,
@@ -44,6 +47,7 @@ import {
   CONTRACT_GRANTS_NEED_ATTR,
   CONTRACT_GRANTS_NEEDS_ATTR,
   CONTRACT_GRANTS_NEEDS_STATUS_ATTR,
+  CONTRACT_GRANTS_OUTSIDE_NOTE_ATTR,
   CONTRACT_GRANTS_TITLE_ATTR,
   mountContractGrantsPanel,
   type GrantCatalogOperationsCaller,
@@ -51,12 +55,15 @@ import {
   type GrantRegistryDescribeCaller,
   type GrantWriteCaller,
 } from '../contracts/contract-grants-panel.js';
+import { OUTSIDE_PACK_ACCESS_NOTE } from '../contracts/grant-op-universe.js';
 import {
   CONTRACT_KEY_CONFIRM_ATTR,
   CONTRACT_KEY_CREATE_ATTR,
+  CONTRACT_KEY_SHOW_ATTR,
   CONTRACT_KEY_TURN_OFF_ATTR,
   CONTRACT_KEY_VALUE_ATTR,
 } from '../contracts/contract-key-panel.js';
+import { SECRET_MASK } from '../shell/secret-on-screen.js';
 import { PERMISSIONS_PANEL_HOST_ATTR } from '../settings/permissions-panel.js';
 import {
   bootstrapContractsRoute,
@@ -85,6 +92,7 @@ import {
   READABLE_COLLECTIONS,
   TIER1_TOOL_NAMES,
   collectionGrantEntry,
+  isGrantableKernelOp,
   opGrantEntry,
   peerLabelGrantEntry,
   primitiveGrantEntry,
@@ -370,6 +378,7 @@ interface PanelOpts {
   explicitGrantRowsOnly?: boolean;
   /** D-327 — an agreement that is its key's whole authority. */
   keyAgreement?: boolean;
+  onGrantWritten?: (entry_key: string) => void;
   /** D-327 — an older app contract, whose key keeps the tools it was made with. */
   keyKeepsItsTools?: boolean;
   withCatalog?: boolean;
@@ -394,6 +403,7 @@ interface PanelOpts {
     window_days: number;
     oldest_scanned_at: number | null;
     underivable: readonly string[];
+    needs?: ReadonlyArray<{ recipe_id: string; switches: ReadonlyArray<{ entry: string; always: boolean; when?: string }> }>;
   };
   /** D-247 D11 — the caller is wired but REJECTS. */
   usageRejects?: boolean;
@@ -486,6 +496,7 @@ const mountPanelWith = (opts: PanelOpts = {}) => {
     runGrantWrite,
     ...(opts.explicitGrantRowsOnly === true ? { explicitGrantRowsOnly: true } : {}),
     ...(opts.keyAgreement === true ? { keyAgreement: true } : {}),
+    ...(opts.onGrantWritten !== undefined ? { onGrantWritten: opts.onGrantWritten } : {}),
     ...(opts.keyKeepsItsTools === true ? { keyKeepsItsTools: true } : {}),
     ...(opts.withCatalog === false ? {} : { runCatalogOperations }),
     ...(opts.withRegistry === false ? {} : { runRegistryDescribe }),
@@ -633,12 +644,15 @@ describe('contract-grants panel — universe split across Ops / Entities', () =>
     ).map((g) => g.getAttribute('data-kind'));
     expect(entityKinds).toEqual(['topic']);
     expect(cellFor(entitiesRootEl(panel), topicGrantEntry(PUBLIC_TOPIC))).toBeDefined();
+    // A topic by the name Housekeeping gives it, its key beneath, as an action has it (2026-12-25: 61 bare keys).
+    expect(panel.getEntries().find((entry) => entry.label === PUBLIC_TOPIC)).toMatchObject({ title: 'Thread signals' });
   });
 
-  it('effective = explicit row ?? author default (read on / write off / public on / private off / normal collection ON)', async () => {
+  it('effective = explicit row ?? author default (a pack’s action off / public on / private off / normal collection ON)', async () => {
     const { panel } = mountPanelWith();
     await panel.whenLoaded();
-    expect(panel.getEffective(READ_OP)).toBe('on');
+    // An app has a pack's action once the owner switches it on, a read too: the call is refused until then.
+    expect(panel.getEffective(READ_OP)).toBe('off');
     expect(panel.getEffective(WRITE_OP)).toBe('off');
     expect(panel.getEffective(topicGrantEntry(PUBLIC_TOPIC))).toBe('on');
     expect(panel.getEffective(topicGrantEntry(PRIVATE_TOPIC))).toBe('off');
@@ -649,8 +663,15 @@ describe('contract-grants panel — universe split across Ops / Entities', () =>
     expect(panel.getEffective(collectionGrantEntry('mail'))).toBe('on');
   });
 
+  it('the owner’s own AI has every action of a pack until they switch it off', async () => {
+    const { panel } = mountPanelWith({ contractId: OWNER_CONTRACT_ID });
+    await panel.whenLoaded();
+    expect(panel.getEffective(READ_OP)).toBe('on');
+    expect(panel.getEffective(WRITE_OP)).toBe('on');
+  });
+
   it('an explicit revoke row beats a permissive author default', async () => {
-    const { panel } = mountPanelWith({ seed: { [READ_OP]: false } });
+    const { panel } = mountPanelWith({ contractId: OWNER_CONTRACT_ID, seed: { [READ_OP]: false } });
     await panel.whenLoaded();
     expect(panel.getEffective(READ_OP)).toBe('off');
     expect(panel.isExplicit(READ_OP)).toBe(true);
@@ -782,7 +803,7 @@ describe('contract-grants panel — write / reconcile + chrome', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const { doc, panel } = mountPanelWith({ writeGate: gate });
+    const { doc, panel } = mountPanelWith({ contractId: OWNER_CONTRACT_ID, writeGate: gate });
     await panel.whenLoaded();
     const initial = collectByAttr(
       opsRootEl(panel),
@@ -815,13 +836,13 @@ describe('contract-grants panel — write / reconcile + chrome', () => {
   });
 
   it('toggling an author-default-ON op writes an explicit false + reconciles', async () => {
-    const { panel, store, runGrantWrite } = mountPanelWith();
+    const { panel, store, runGrantWrite } = mountPanelWith({ contractId: OWNER_CONTRACT_ID });
     await panel.whenLoaded();
     expect(panel.getEffective(READ_OP)).toBe('on');
 
     await panel.toggleEntry(READ_OP);
     expect(runGrantWrite).toHaveBeenCalledWith({
-      contract_id: 'door_x',
+      contract_id: OWNER_CONTRACT_ID,
       entry_key: READ_OP,
       granted: false,
     });
@@ -859,7 +880,7 @@ describe('contract-grants panel — write / reconcile + chrome', () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    const { panel } = mountPanelWith({ writeGate: gate });
+    const { panel } = mountPanelWith({ contractId: OWNER_CONTRACT_ID, writeGate: gate });
     await panel.whenLoaded();
     expect(panel.getEffective(READ_OP)).toBe('on');
 
@@ -922,6 +943,31 @@ describe('contract-grants panel — write / reconcile + chrome', () => {
     expect(entSummary?.textContent).toBe('1 of 2 granted');
     // And the collections really did land in Ops rather than vanishing.
     expect(cellFor(opsRootEl(panel), collectionGrantEntry('mail'))).toBeDefined();
+  });
+
+  it('finds a recipe by its name in a narrow window too, and gives no count before the list is there', async () => {
+    const recipe = (recipe_id: string, name: string) => ({ recipe_id, publisher_id: 'recued-core',
+      source: 'pair-sync' as const, recipe: { metadata: { name, description: name } } });
+    const { panel } = mountPanelWith({ operationFilterDebounceMs: 0,
+      recipes: [recipe('send-composed-mail', 'Send a composed email'), recipe('weekly-tasks', 'Plan the week')] });
+    const root = panel.recipesRoot as unknown as FakeEl;
+    const status = collectByAttr(root, 'data-recued-contract-grants-recipe-filter-status')[0]!;
+    const opsStatus = collectByAttr(opsRootEl(panel), CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR)[0]!;
+    // "0 recipes" beside "Loading…" read as "you have none".
+    expect([status.textContent, opsStatus.textContent]).toEqual(['', '']);
+    await panel.whenLoaded();
+    expect(status.textContent).toBe('2 recipes');
+    expect(opsStatus.textContent).toMatch(/^[1-9]\d* actions$/);
+
+    const input = collectByAttr(root, 'data-recued-contract-grants-recipe-filter')[0]!;
+    input.value = 'COMPOSED email';
+    input.dispatch('input');
+    expect(status.textContent).toBe('1 of 2 recipes');
+    expect(cellFor(root, 'recipe.recued-core/send-composed-mail')).toBeDefined();
+    expect(cellFor(root, 'recipe.recued-core/weekly-tasks')).toBeUndefined();
+    input.value = 'nothing like it';
+    input.dispatch('input');
+    expect(allText(root)).toContain('No recipes match “nothing like it”.');
   });
 
   it('debounces the Ops type-along filter and keeps the input focused/stable', async () => {
@@ -989,8 +1035,8 @@ describe('contract-grants panel — degrade + lifecycle', () => {
     const { panel } = mountPanelWith({ grantReadRejects: true });
     await panel.whenLoaded();
     expect(panel.getState()).toBe('error');
-    expect(collectByAttr(opsRootEl(panel), CONTRACT_GRANTS_ERROR_ATTR)[0]?.textContent).toContain(
-      'grant_read offline',
+    expect(collectByAttr(opsRootEl(panel), CONTRACT_GRANTS_ERROR_ATTR)[0]?.textContent).toBe(
+      'Recued could not load what you have said yes to: grant_read offline',
     );
     expect(
       collectByAttr(entitiesRootEl(panel), CONTRACT_GRANTS_ERROR_ATTR)[0]?.textContent,
@@ -1170,6 +1216,7 @@ describe('contracts route delta 3 — Ops/Entities tabs', () => {
 
     expect(collectByAttr(root, CONTRACTS_ROUTE_TAB_ATTR).map((tab) =>
       tab.getAttribute('data-tab'))).toEqual(['ops', 'entities']);
+    expect(collectByAttr(root, CONTRACTS_ROUTE_TAB_ATTR).map((tab) => tab.textContent)).toEqual(['Actions', 'Records']);
     const panel = ctx.route.contractGrantsPanel();
     expect(panel?.getEffective(READ_OP)).toBe('off');
     await panel?.toggleEntry(READ_OP);
@@ -1551,13 +1598,15 @@ describe('D-327 follow-on — every switch says what it is, every AI tool what i
     collectByAttr(needsLine(root, toolKey) ?? root, CONTRACT_GRANTS_NEED_ATTR)
       .find((b) => b.getAttribute('data-entry') === needKey);
 
-  it('shows Recued’s title beside the id, and the whole sentence on hover', async () => {
+  it('leads with Recued’s title, the id under it, and the whole sentence on hover', async () => {
     const { panel } = mountPanelWith({});
     await panel.whenLoaded();
     const cell = cellFor(opsRootEl(panel), opGrantEntry('core.work-entity.task.create'))!;
-    expect(collectByAttr(cell, CONTRACT_GRANTS_TITLE_ATTR)[0]?.textContent).toBe('Create a task');
-    // The id stays the name: it is what the docs and the MCP tool list call it.
-    expect(allText(cell)).toContain('core.work-entity.task.create');
+    const title = collectByAttr(cell, CONTRACT_GRANTS_TITLE_ATTR)[0]!;
+    // The id stays in the row: it is what the docs and the MCP tool list call it.
+    expect(title.parent!.children.map((part) => part.textContent)).toEqual(['Create a task', 'core.work-entity.task.create']);
+    expect(CONTRACT_GRANTS_PANEL_STYLES).toMatch(/\.cg-cell-text > \.cg-cell-name \{[^}]*font-size: 11px/);
+    expect(CONTRACT_GRANTS_PANEL_STYLES).toMatch(/\.cg-cell-title \{[^}]*font-size: 13px/);
     expect(cell.title).toContain(KERNEL_OP_GUIDE['core.work-entity.task.create']!.summary);
     // The join the owner could not see, from the needed switch's side.
     expect(cell.title).toContain('AI tools that need this: work.create (to add tasks).');
@@ -1567,6 +1616,70 @@ describe('D-327 follow-on — every switch says what it is, every AI tool what i
     expect(get.title).toContain('Lets a recipe read one item');
     expect(read.title).toContain('Lets an AI read and search');
     expect(read.title).toContain('AI tools that need this: work.search, work.read.');
+  });
+
+  /** What is on, as the reader sees it at the top of a tab: its lines, and whether they are shown without a press. */
+  const whatIsOn = (root: FakeEl): { shown: boolean; lines: string[]; details: FakeEl & { open?: boolean } } => {
+    const details = collectByAttr(root, CONTRACT_GRANTS_SUMMARY_ATTR)[0]!.parent as FakeEl & { open?: boolean };
+    return { shown: details.open === true, details,
+      lines: collectByAttr(details, CONTRACT_GRANTS_ON_LINE_ATTR).map((line) => line.children.map((part) => part.textContent).join('')) };
+  };
+
+  it('names at the top what is switched on, in the plain names, and says which of it still waits for another switch', async () => {
+    const { panel } = mountPanelWith({ keyAgreement: true, seed: Object.fromEntries([
+      primitiveGrantEntry('calendar.search'), primitiveGrantEntry('work.create'),
+      opGrantEntry('core.data.calendar.search'), READ_OP, WRITE_OP, collectionGrantEntry('calendar'),
+      'recipe.recued-core/weekly-tasks',
+    ].map((entry) => [entry, true])), recipes: [{ recipe_id: 'weekly-tasks', publisher_id: 'recued-core', source: 'pair-sync',
+      recipe: { metadata: { name: 'Plan the week' } } }] });
+    await panel.whenLoaded();
+    // A pack writes no plain name for an operation, so its own name stands for them, never an id.
+    expect(whatIsOn(opsRootEl(panel))).toMatchObject({ shown: true, lines: [
+      'AI tools: Search your calendar · Add a task, note or more (needs another switch)',
+      'Actions: Search calendar events · HubSpot (2 actions)',
+      'Collections: Your calendar',
+    ] });
+    expect(whatIsOn(panel.recipesRoot as unknown as FakeEl).lines).toEqual(['Recipes it can run: Plan the week']);
+    expect(whatIsOn(entitiesRootEl(panel)).lines).toEqual([CONTRACT_GRANTS_NOTHING_ON]);
+
+    await panel.toggleEntry(opGrantEntry('core.work-entity.task.create'));
+    await panel.toggleEntry(READ_OP);
+    expect(whatIsOn(opsRootEl(panel)).lines.slice(0, 2)).toEqual([
+      'AI tools: Search your calendar · Add a task, note or more',
+      'Actions: Search calendar events · Create a task · HubSpot (1 action)',
+    ]);
+  });
+
+  it('keeps a long list of what is on behind its count, and open once the reader opened it', async () => {
+    const many = KERNEL_OP_REGISTRY.filter((op) => isGrantableKernelOp(op.op)).slice(0, CONTRACT_GRANTS_NAMED_AT_ONCE + 1).map((op) => opGrantEntry(op.op));
+    const mount = async (on: readonly string[]) => {
+      const { panel } = mountPanelWith({ keyAgreement: true, seed: Object.fromEntries(on.map((entry) => [entry, true])) });
+      await panel.whenLoaded();
+      return panel;
+    };
+    expect(whatIsOn(opsRootEl(await mount(many.slice(1)))).shown).toBe(true);
+    const panel = await mount(many);
+    const list = whatIsOn(opsRootEl(panel));
+    expect(list.shown).toBe(false);
+    list.details.open = true;
+    await panel.toggleEntry(collectionGrantEntry('mail'));
+    expect(whatIsOn(opsRootEl(panel))).toMatchObject({ shown: true, details: list.details });
+    expect(whatIsOn(opsRootEl(panel)).lines.at(-1)).toBe('Collections: Your mail');
+    // A keyboard that stands on the count still does when the page is drawn again.
+    const count = list.details.children[0]!;
+    count.focus();
+    const focused = vi.spyOn(count, 'focus');
+    await panel.refresh();
+    expect(focused).toHaveBeenCalled();
+  });
+
+  it('names no AI tool for an older contract, whose key keeps the ones it was made with', async () => {
+    const { panel } = mountPanelWith({ keyKeepsItsTools: true, seed: { [primitiveGrantEntry('work.search')]: true } });
+    await panel.whenLoaded();
+    const { lines } = whatIsOn(opsRootEl(panel));
+    expect(lines[0]).toBe('This key keeps its original AI tools.');
+    expect(lines.join(' ')).not.toContain('Search tasks, notes and more');
+    expect(lines[1]).toMatch(/^Actions: /);
   });
 
   it('heads the AI tools group above every entity group, and says what the tools are', async () => {
@@ -1629,6 +1742,39 @@ describe('D-327 follow-on — every switch says what it is, every AI tool what i
     await older.panel.whenLoaded();
     expect(older.panel.getEffective('recipe.recued-core/read-web-text')).toBe('on');
     expect(notes(older.panel)).toEqual(none);
+  });
+
+  it('says why a recipe\'s switch stays off in the server\'s words, and not that anything could not be loaded', async () => {
+    const recipes = [{ recipe_id: 'overdue-invoice-chase', publisher_id: 'recued-core', source: 'pair-sync' as const,
+      recipe: { metadata: { name: 'Chase overdue invoices', description: 'Chase overdue invoices' } } }];
+    const { panel, runGrantWrite } = mountPanelWith({ keyAgreement: true, recipes });
+    await panel.whenLoaded();
+    vi.mocked(runGrantWrite).mockRejectedValueOnce(new Error('"Chase overdue invoices" cannot be turned on in a contract: it repeats a step.'));
+    await panel.toggleEntry('recipe.recued-core/overdue-invoice-chase');
+    const shown = () => collectByAttr(panel.recipesRoot as unknown as FakeEl, CONTRACT_GRANTS_ERROR_ATTR).map((line) => line.textContent);
+    expect(shown()).toEqual(['Recued could not change that: "Chase overdue invoices" cannot be turned on in a contract: it repeats a step.']);
+    // It goes with the next change that is made.
+    await panel.toggleEntry('recipe.recued-core/overdue-invoice-chase');
+    expect(shown()).toEqual([]);
+  });
+
+  it('D-420 §10 — its page hears of each switch once it is written, and of none the server refused', async () => {
+    const onGrantWritten = vi.fn();
+    const recipes = [{ recipe_id: 'overdue-invoice-chase', publisher_id: 'recued-core', source: 'pair-sync' as const,
+      recipe: { metadata: { name: 'Chase overdue invoices', description: 'Chase overdue invoices' } } }];
+    const { panel, runGrantWrite } = mountPanelWith({ keyAgreement: true, recipes, onGrantWritten });
+    await panel.whenLoaded();
+    await panel.toggleEntry('recipe.recued-core/overdue-invoice-chase');
+    expect(onGrantWritten.mock.calls).toEqual([['recipe.recued-core/overdue-invoice-chase']]);
+    vi.mocked(runGrantWrite).mockRejectedValueOnce(new Error('refused'));
+    await panel.toggleEntry('recipe.recued-core/overdue-invoice-chase');
+    expect(onGrantWritten).toHaveBeenCalledTimes(1);
+    // A person's phone holds this key as well as an AI app does; the owner's own chat is "the AI".
+    const said = (of: typeof panel): string => JSON.stringify(collectByAttr(of.recipesRoot as unknown as FakeEl, CONTRACT_GRANTS_AXIS_NOTE_ATTR).map((n) => n.textContent));
+    expect(said(panel)).toContain('lets whoever has this contract’s key find it and run it. One that changes something asks you first');
+    const own = mountPanelWith({ contractId: 'user_self', recipes });
+    await own.panel.whenLoaded();
+    expect(said(own.panel)).toContain('lets the AI find it and run it. One that changes something asks you first');
   });
 
   it('lists what an AI tool needs, each one on or off, and a click switches it in place', async () => {
@@ -1702,6 +1848,80 @@ describe('D-327 follow-on — every switch says what it is, every AI tool what i
     expect(needButton(root, mail, collectionGrantEntry('file'))?.textContent).toBe('+ Your files (to list attachments)');
   });
 
+  describe('a recipe\'s row says what else it needs: allowing it allows its steps, never the owner\'s data they touch', () => {
+    const recipe = (recipe_id: string, name: string) => ({ recipe_id, publisher_id: 'recued-core',
+      source: 'pair-sync' as const, recipe: { metadata: { name, description: name } } });
+    const recipes = [recipe('send-composed-mail', 'Send a composed email'), recipe('weekly-tasks', 'Plan the week'),
+      recipe('tasks-from-mail', 'Tasks from mail'), recipe('read-web-text', 'Read web text')];
+    const usage = { operations: [], window_days: 30, oldest_scanned_at: null, underivable: [], needs: [
+      { recipe_id: 'send-composed-mail', switches: [{ entry: 'data.mail', always: true }, { entry: 'data.file', always: false, when: 'to attach files' }] },
+      { recipe_id: 'weekly-tasks', switches: [{ entry: 'data.task', always: false }] },
+      { recipe_id: 'tasks-from-mail', switches: [{ entry: 'data.task', always: false }, { entry: 'data.mail', always: true }] },
+    ] };
+    const EMAIL = 'recipe.recued-core/send-composed-mail';
+    const WEEK = 'recipe.recued-core/weekly-tasks';
+    const recipesOf = (panel: { recipesRoot: HTMLElement }): FakeEl => panel.recipesRoot as unknown as FakeEl;
+    const statusOf = (root: FakeEl, entry: string) =>
+      collectByAttr(needsLine(root, entry)!, CONTRACT_GRANTS_NEEDS_STATUS_ATTR)[0];
+
+    it('beside its own switch, as the AI tools say it, and a click turns the real one on', async () => {
+      const { panel, runGrantWrite } = mountPanelWith({ keyAgreement: true, recipes, usage });
+      await panel.whenLoaded();
+      const root = recipesOf(panel);
+      expect(allText(needsLine(root, EMAIL)!)).toContain('Also needs:');
+      expect(needButton(root, EMAIL, 'data.mail')?.textContent).toBe('+ Your mail');
+      expect(needButton(root, EMAIL, 'data.file')?.textContent).toBe('+ Your files (to attach files)');
+      expect(needsLine(root, 'recipe.recued-core/read-web-text')).toBeUndefined();
+      // Off: what it would need, and no warning yet.
+      expect(statusOf(root, EMAIL)).toBeUndefined();
+
+      // On without it: the trap. The owner approved a run and it stopped on an error.
+      await panel.toggleEntry(EMAIL);
+      expect(statusOf(recipesOf(panel), EMAIL)?.getAttribute('data-state')).toBe('blocked');
+      expect(statusOf(recipesOf(panel), EMAIL)?.textContent).toBe('Every run is refused until Your mail is on.');
+
+      needButton(recipesOf(panel), EMAIL, 'data.mail')!.click();
+      await panel.whenLoaded(); await tick(10);
+      expect(runGrantWrite).toHaveBeenCalledWith({ contract_id: 'door_x', entry_key: 'data.mail', granted: true });
+      expect(needButton(recipesOf(panel), EMAIL, 'data.mail')?.textContent).toBe('✓ Your mail');
+      // The files matter only to an email that carries some, which its button says: no warning.
+      expect(statusOf(recipesOf(panel), EMAIL)).toBeUndefined();
+      expect(cellFor(opsRootEl(panel), 'data.mail')!.getAttribute('data-effective')).toBe('on');
+    });
+
+    it('one only some of its runs need says so, not that every run is refused', async () => {
+      const { panel } = mountPanelWith({ keyAgreement: true, recipes, usage });
+      await panel.whenLoaded();
+      await panel.toggleEntry(WEEK);
+      expect(statusOf(recipesOf(panel), WEEK)?.textContent).toBe('Some runs are refused until Your tasks is on.');
+      // One every run needs, and one only some do: first what refuses every run, then the other.
+      const both = 'recipe.recued-core/tasks-from-mail';
+      await panel.toggleEntry(both);
+      expect(statusOf(recipesOf(panel), both)?.textContent).toBe('Every run is refused until Your mail is on.');
+      needButton(recipesOf(panel), both, 'data.mail')!.click();
+      await panel.whenLoaded(); await tick(10);
+      expect(statusOf(recipesOf(panel), both)?.textContent).toBe('Some runs are refused until Your tasks is on.');
+    });
+
+    it('⛔ not on a row whose runs no data switch limits: the owner\'s own, a customer template, a public form or webhook', async () => {
+      for (const opts of [{ contractId: 'user_self' }, { explicitGrantRowsOnly: true }]) {
+        const { panel } = mountPanelWith({ ...opts, recipes, usage });
+        await panel.whenLoaded();
+        expect(needsLine(recipesOf(panel), EMAIL), JSON.stringify(opts)).toBeUndefined();
+      }
+    });
+
+    it('a server that does not say, or cannot be read, leaves the row as it was', async () => {
+      const { needs: _needs, ...older } = usage;
+      for (const opts of [{ usage: older }, { usageRejects: true }, {}]) {
+        const { panel } = mountPanelWith({ keyAgreement: true, recipes, ...opts });
+        await panel.whenLoaded();
+        expect(cellFor(recipesOf(panel), EMAIL), JSON.stringify(Object.keys(opts))).toBeDefined();
+        expect(needsLine(recipesOf(panel), EMAIL), JSON.stringify(Object.keys(opts))).toBeUndefined();
+      }
+    });
+  });
+
   it('shows the note of a tool that checks no switch of its own', async () => {
     const { panel } = mountPanelWith({});
     await panel.whenLoaded();
@@ -1726,8 +1946,10 @@ describe('D-327 follow-on — every switch says what it is, every AI tool what i
     await panel.whenLoaded();
     const cell = cellFor(opsRootEl(panel), READ_OP)!;
     expect(cell.title).toBe('Read one HubSpot deal by id.');
-    // No Recued title for a pack's own op: the id and the author's words are all.
-    expect(collectByAttr(cell, CONTRACT_GRANTS_TITLE_ATTR)).toHaveLength(0);
+    // The action in words over its code, as Recued's own switches are named.
+    const [title] = collectByAttr(cell, CONTRACT_GRANTS_TITLE_ATTR);
+    expect(title!.textContent).toBe('Read deal');
+    expect(title!.parent!.children.map((part) => part.textContent)).toEqual(['Read deal', READ_OP]);
   });
 
   it('finds a switch by its plain title', async () => {
@@ -1778,6 +2000,28 @@ describe('D-247 D11 — the op row shows what a revoke would actually cost', () 
 
   const usedLine = (panel: { opsRoot: HTMLElement }): FakeEl | undefined =>
     collectByAttr(opsRootEl(panel), CONTRACT_GRANTS_STILL_USED_ATTR)[0];
+
+  // 2026-12-25 — a pack installed at “Read only” showed the app's yes as on, and its recipe as able to run the action.
+  it.each([['an app', {}], ['a key of its own', { keyAgreement: true }], ['a customer template', { explicitGrantRowsOnly: true }]])(
+    'an action the pack’s access leaves out is off for %s, says why, and claims no recipe can run it', async (_who, kind) => {
+      const { panel, runGrantWrite } = mountPanelWith({
+        ...kind,
+        catalog: { ingredients: catalog.ingredients.map((ingredient) => ({ ...ingredient,
+          operations: ingredient.operations.map((op) => (op.operation_id === WRITE_OP ? { ...op, off_at_install: true as const } : op)) })) },
+        seed: { [WRITE_OP]: true, [READ_OP]: true, ...ALLOW_CHASE },
+        recipes: RECIPES,
+        usage: usageFor({ could: ['overdue-invoice-chase'], count: 0, recipes: [] }),
+      });
+      await panel.whenLoaded();
+      const box = (key: string) => collectByAttr(cellFor(opsRootEl(panel), key)!, CONTRACT_GRANTS_CELL_TOGGLE_ATTR)[0]!;
+      expect([box(WRITE_OP).checked, box(WRITE_OP).getAttribute('disabled'), box(READ_OP).checked, box(READ_OP).getAttribute('disabled')])
+        .toEqual([false, '', true, null]);
+      expect(allText(cellFor(opsRootEl(panel), WRITE_OP)!)).toContain('stays off');
+      expect(collectByAttr(opsRootEl(panel), CONTRACT_GRANTS_OUTSIDE_NOTE_ATTR).map(allText)).toEqual([OUTSIDE_PACK_ACCESS_NOTE]);
+      expect(usedLine(panel)).toBeUndefined();
+      await panel.toggleEntry(WRITE_OP);
+      expect(runGrantWrite).not.toHaveBeenCalled();
+    });
 
   it('names the recipes ALLOWED HERE that could reach it, and the runs that DID', async () => {
     const { panel } = mountPanelWith({
@@ -2113,7 +2357,21 @@ describe('D-327 — an agreement is its key\'s whole authority', () => {
       chat_mode: null,
     });
     expect(keyPanel.getState()).toBe('active');
-    expect(collectByAttr(root, CONTRACT_KEY_VALUE_ATTR)[0]?.textContent).toBe('recued_secret_1');
+    // The key paints as a mask until the owner presses Show, and is not in the page meanwhile
+    // (shell/secret-on-screen.ts): a screen-reading AI or a screen share sees only the mask.
+    const keyValue = (): FakeEl | undefined => collectByAttr(root, CONTRACT_KEY_VALUE_ATTR)[0];
+    const showKey = (): FakeEl => collectByAttr(root, CONTRACT_KEY_SHOW_ATTR)[0]!;
+    expect(keyValue()?.textContent).toBe(SECRET_MASK);
+    expect(keyValue()?.getAttribute('data-recued-secret')).toBe('hidden');
+    expect(allText(root)).not.toContain('recued_secret_1');
+    expect(showKey().textContent).toBe('Show key');
+    showKey().click();
+    expect(keyValue()?.textContent).toBe('recued_secret_1');
+    expect(keyValue()?.getAttribute('data-recued-secret')).toBe('shown');
+    expect(showKey().textContent).toBe('Hide key');
+    showKey().click();
+    expect(keyValue()?.textContent).toBe(SECRET_MASK);
+    expect(allText(root)).not.toContain('recued_secret_1');
 
     collectByAttr(root, CONTRACT_KEY_TURN_OFF_ATTR)[0]!.click();
     expect(keys.revoke).not.toHaveBeenCalled();

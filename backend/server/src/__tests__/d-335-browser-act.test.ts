@@ -24,6 +24,7 @@ import type { BrowserFiles } from '../bridges/browser-files.js';
 import { createBridgeDomAdapter, describeBridgeDomCall, PAGE_UNCHANGED_NOTE, PICK_NOT_REVIEWABLE_MESSAGE } from '../bridges/dom-adapter.js';
 import { createBrowserBatchAdmissions, type BrowserBatchAdmissions } from '../bridges/browser-batch-admission.js';
 import { createPageReadStore } from '../bridges/page-outline.js';
+import { createPagesRead } from '../bridges/pages-read.js';
 import { createBrowserFlowRecorder } from '../bridges/browser-flow-record.js';
 import type { BrowserSecretRequest, BrowserSecretSource } from '../bridges/browser-secrets.js';
 import { describeReviewedDom } from '../preapproval-dom.js';
@@ -1478,6 +1479,39 @@ describe('D-335 slice Z — a step that types a secret the model never holds', (
     const keyFor = async (value: string) => (await run([{ do: 'type', ref: 'e5', secret: 'password', submit: true }], bridge(),
       source({ value, from: 'owner' }).source)).requests.find((r) => r.action === 'submit')!.idempotency_key;
     expect(await keyFor('hunter2')).toBe(await keyFor('correct horse battery staple'));
+  });
+
+  it('D-423 P3c — the command says that its text is a secret; a text that went into a page is told as used, never a password or a PIN', async () => {
+    const typing = async (step: object, value: string) => {
+      const typed = vi.fn(), { requests, error } = await run([{ do: 'type', ref: 'e5', submit: true, ...step }], bridge(), { ...source({ value, from: 'owner' }).source, typed });
+      return [error, requests.find((r) => r.action === 'submit')?.args.secret, typed.mock.calls];
+    };
+    expect(await typing({ secret: 'sign-in code' }, '482915')).toEqual([undefined, 'sign-in code', [['482915']]]);
+    expect(await typing({ secret: 'password' }, 'hunter2')).toEqual([undefined, 'password', []]);
+    expect(await typing({ secret: 'PIN' }, '4821')).toEqual([undefined, 'PIN', []]);
+    expect(await typing({ value: '482915' }, '')).toEqual([undefined, undefined, [['482915']]]);
+  });
+
+  it.each([['dom-act', { steps: [{ do: 'type', ref: 'e3', value: 'Marlow Vans' }] }], ['dom-write', { ref: 'e3', value: 'Marlow Vans' }]])(
+    'D-423 P3c — a page the app typed on counts as one it has open, though it read nothing of it (%s)', async (slug, input) => {
+      const pagesRead = createPagesRead(); pagesRead.readAs('run-1', 'app:a');
+      const acted_on = { url: 'https://online.bank.example/pay', title: 'Pay', role: 'text field', label: 'Pay to', protected: false };
+      const manifest = KERNEL_MANIFESTS.find((one) => one.slug === slug)!;
+      const adapter = createBridgeDomAdapter({ pagesRead, manifests: { get: (name) => KERNEL_MANIFESTS.find((one) => one.slug === name) ?? null },
+        getDispatcher: () => ({ dispatch: async (request) => ok(request.action === 'fill' ? { filled: true, acted_on } : {}), cancel: vi.fn(), canResolve: () => false }) });
+      await adapter({ slug, risk_tier: 'write', output: manifest.output, input: { target: '*://*/*', page: PAGE, ...input },
+        stepMeta: { recipe_id: 'pay', step_id: 'type', run_id: 'run-1' } });
+      expect(pagesRead.of('app:a')).toEqual([{ url: acted_on.url, title: 'Pay', text: '', at: expect.any(Number) }]);
+    });
+
+  it('D-423 P3c — the owner’s yes to a held step is for that step, not for another of its run', async () => {
+    const approved = async (approved_step: string) => {
+      const given = source({ value: '482915', from: 'email' });
+      await withRunAbortContext({ run_id: 'run-z', signal: new AbortController().signal, approved_step },
+        () => run([{ do: 'type', ref: 'e5', secret: 'sign-in code' }], bridge(), given.source));
+      return given.asked.map((request) => request.approved);
+    };
+    expect([await approved('act'), await approved('another')]).toEqual([[true], [undefined]]);
   });
 
   it('no secret given stops the step before anything is typed; nor is one typed on a page that is no web site', async () => {

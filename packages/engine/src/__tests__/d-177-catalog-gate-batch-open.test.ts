@@ -13,6 +13,7 @@ import {
   BATCH_ARGS_PREVIEW_MAX_BYTES,
   PreflightRequiredSignal,
   canonicalArgHash,
+  heldArgsPreview,
   isPreflightRequiredSignal,
   projectResolvedArgs,
 } from '@recued/contracts';
@@ -606,7 +607,7 @@ describe('D-177 catalog-gate batch and open modes', () => {
     expect(signal.open_projection_preview).toBe(computation.preview);
   });
 
-  it('omits args_preview for oversized payloads while keeping action hashes', async () => {
+  it('carries how an oversized payload begins in place of args_preview, and keeps the action hashes', async () => {
     const args = baseArgs({
       note: 'x'.repeat(BATCH_ARGS_PREVIEW_MAX_BYTES + 100),
     });
@@ -622,6 +623,8 @@ describe('D-177 catalog-gate batch and open modes', () => {
     expect(signal.arg_shape_hash).toBe(expectedHashes.arg_shape_hash);
     expect(signal.canonical_payload_hash).toBe(expectedHashes.canonical_payload_hash);
     expect(signal.args_preview).toBeUndefined();
+    expect(signal.args_brief).toEqual(heldArgsPreview(projectResolvedArgs(args)).args_brief);
+    expect(signal.args_brief?.find(({ path }) => path[0] === 'note')?.begins).toMatch(/^xxx/u);
   });
 
   it('does not attempt a batch claim when the resumed dispatch re-evaluates to admit', async () => {

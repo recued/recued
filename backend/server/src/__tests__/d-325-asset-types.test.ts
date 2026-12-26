@@ -72,6 +72,16 @@ describe('D-325 — a type of thing, as an AI is told it', () => {
       { title: 'Cancel or renew before notice ends', due: '1 month before renews_on', remind: ['1 month before', 'on the day', 'then every 1 month'] });
   });
 
+  it('has a smoke alarm tested every month, on its day, and a boiler serviced every year, said a month before', () => {
+    expect(describeAssetType(starter('smoke_alarm')).reminders).toEqual([
+      { title: 'Test alarm', due: '1 month after last_tested_on', remind: ['on the day', 'then every 1 month'] },
+      { title: 'Replace alarm battery', due: 'when battery_low is reported', remind: ['on the day', 'then every 1 month'] },
+    ]);
+    expect(describeAssetType(starter('boiler')).reminders).toEqual([
+      { title: 'Service boiler', due: '12 months after last_serviced_on', remind: ['1 month before', 'on the day', 'then every 1 month'] },
+    ]);
+  });
+
   it('marks a reminder that sends nothing as off', () => {
     const quiet: AssetRule = { ...starter('passport').rules[0]!, muted: true };
     expect(describeAssetType({ ...starter('passport'), rules: [quiet] }).reminders[0]).toMatchObject({ off: true });

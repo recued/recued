@@ -37,7 +37,8 @@ const conversation = (all: ToolEntry[]) => {
   const inner: InternalToolRegistry = {
     list: () => all, listByTier: (tier) => all.filter((e) => e.tier === tier),
     getByName: (name) => all.find((e) => e.name === name) ?? null,
-    dispatch: vi.fn(), subscribeRefresh: () => () => undefined,
+    // A call always comes back with a result: the page named in the message is read before the model is asked.
+    dispatch: vi.fn(async () => ({ ok: true as const, result: {} })), subscribeRefresh: () => () => undefined,
   };
   let reads = 0;
   const orchestrator = createChatOrchestrator({ chatStore: store, registry: wrapRegistryWithToolsSearch(inner, { enabled: true }),

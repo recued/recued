@@ -1,6 +1,6 @@
 {
   "recipe_id": "check-device-health-home-assistant",
-  "version": 2,
+  "version": 3,
   "chat_exposed": true,
   "ttl": 60,
   "metadata": {
@@ -388,7 +388,7 @@
       "args": {
         "channels": "{{config.channels}}",
         "title": "Home Assistant: {{step.low_count:number}} low battery, {{step.unavailable_count:number}} unavailable",
-        "text": "{{step.low_count:number}} device(s) below {{config.battery_threshold}}% battery and {{step.unavailable_count:number}} unavailable for {{config.unavailable_hours}} hours or more. Open the device health check in Recued for the list."
+        "text": "{{step.low_count:number}} device(s) below {{config.battery_threshold}}% battery and {{step.unavailable_count:number}} unavailable for {{config.unavailable_hours}} hour(s) or more. Open the device health check in Recued for the list."
       }
     },
     {
@@ -397,7 +397,7 @@
       "fields": [
         { "label": "Status", "value": "{{step.status_text}}" },
         { "label": "Low batteries", "value": "{{step.low_count:number}} below {{config.battery_threshold}}%" },
-        { "label": "Unavailable", "value": "{{step.unavailable_count:number}} for {{config.unavailable_hours}} hours or more" },
+        { "label": "Unavailable", "value": "{{step.unavailable_count:number}} for {{config.unavailable_hours}} hour(s) or more" },
         { "label": "Entities checked", "value": "{{step.entity_count:number}}" },
         { "label": "Scope", "value": "Read-only; nothing in Home Assistant was changed." }
       ]

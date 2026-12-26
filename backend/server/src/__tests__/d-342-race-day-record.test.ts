@@ -6,8 +6,9 @@
 import { describe, expect, it } from 'vitest';
 import { closingContinuedNote, closingDayNote, closingFollowUpNote } from '../chat-closing-day.js';
 
-const ANOTHER_DAY = 'Something they say they did on another day ("I ran the race on Sunday") goes in that call too, with that day '
-  + 'as its record\'s `day`.';
+// 2026-12-23 (D-343 §10.55) — or that happened, with a second example.
+const ANOTHER_DAY = 'Something they say they did, or that happened, on another day ("I ran the race on Sunday", '
+  + '"I heard back from the club on Thursday") goes in that call too, with that day as its record\'s `day`.';
 const items = [
   { title: 'Learn Spanish', ref: { collection: 'asset', id: 'a1' } },
   { title: 'Run a half marathon', ref: { collection: 'asset', id: 'a2' }, past_date: '2026-12-06' },

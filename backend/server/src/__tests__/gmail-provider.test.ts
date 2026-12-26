@@ -7,7 +7,7 @@
 
 import { readFileSync } from 'node:fs';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   canonicalizeGmail,
   createGmailProvider,
@@ -23,7 +23,7 @@ import {
 import { CollectionStoppedError } from '../collections/stop-signal.js';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../collections/mail/oauth.js';
 import type {
-  MailProvider, MailSentReconciliationQuery, MailStoredMessages, MailSyncOutcome, ProviderSyncEvent,
+  MailProvider, MailSentReconciliationQuery, MailStoredMessages, MailSyncOutcome, ProviderSyncEvent, ProviderSyncOptions,
 } from '../collections/mail/provider.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -707,6 +707,123 @@ describe('GmailProvider — incremental sync', () => {
     expect(events.filter((e) => e.recovered !== undefined)).toEqual([]);
     expect(store.data.get('gmail.work.history_id')).toBe('105');
     await provider.close();
+  });
+
+  it('D-423 — looks now when a question waits for a code: while it syncs, and not before or after', async () => {
+    const store = makeStore({ 'gmail.work.access_token': 'at-seed', 'gmail.work.expires_at': String(Date.now() + 3600_000), 'gmail.work.refresh_token': 'rt', 'gmail.work.history_id': '100' });
+    const now = vi.fn();
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig,
+      fetcher: async () => ({ status: 200, ok: true, async json() { return { historyId: '100' }; }, async text() { return '{}'; } }),
+      scheduler: () => Object.assign(() => undefined, { now }) });
+    await provider.connect();
+    provider.lookNow!();
+    expect(now).not.toHaveBeenCalled();
+    const stop = await provider.startSync(async () => undefined);
+    provider.lookNow!();
+    expect(now).toHaveBeenCalledOnce();
+    await stop();
+    provider.lookNow!();
+    expect(now).toHaveBeenCalledOnce();
+    await provider.close();
+  });
+
+  // D-348 §8.8 4e, ruled 2026-12-20: Gmail's Trash counts as deleted here, on every read. Live, a trash came back at
+  // once: Gmail records it as TRASH added and INBOX removed, and the second's read stored the email again, labelled
+  // TRASH, its facts read again. Each record below is shaped as Gmail records the change.
+  const seededStore = (history_id: string) => makeStore({
+    'gmail.work.access_token': 'at-seed',
+    'gmail.work.expires_at': String(Date.now() + 3600_000),
+    'gmail.work.refresh_token': 'rt',
+    'gmail.work.history_id': history_id,
+  });
+  const historyFetcher = (historyBody: unknown, labels: Record<string, string[]> = {}): HttpFetcher => {
+    const raw = makeRfc822Base64Url({ subject: 'trash' });
+    return async (url) => {
+      if (url.includes('/history')) {
+        return { status: 200, ok: true, async json() { return historyBody; }, async text() { return '{}'; } };
+      }
+      const match = url.match(/\/messages\/(id-[A-Z0-9]+)/);
+      if (match && labels[match[1]]) {
+        const id = match[1];
+        return { status: 200, ok: true,
+          async json() { return { id, threadId: 't', raw, internalDate: '1', labelIds: labels[id] }; },
+          async text() { return '{}'; } };
+      }
+      return { status: 404, ok: false, async json() { return {}; }, async text() { return 'nope'; } };
+    };
+  };
+  const syncOnce = async (
+    store: ReturnType<typeof makeStore>, fetcher: HttpFetcher, syncOpts?: ProviderSyncOptions,
+    log?: (level: string, msg: string) => void,
+  ): Promise<string[]> => {
+    const events: ProviderSyncEvent[] = [];
+    const provider = createGmailProvider({
+      slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig, fetcher,
+      scheduler: () => () => undefined, ...(log ? { log } : {}),
+    });
+    await provider.connect();
+    await provider.startSync(async (e) => { events.push(e); }, syncOpts);
+    await provider.close();
+    return events.map((e) => `${e.kind}:${e.source_id}`);
+  };
+
+  it('reads a message in Trash as deleted: a trash read back stays gone, one added in Trash is never held, a restore comes back', async () => {
+    const store = seededStore('200');
+    const fetcher = historyFetcher({
+      history: [
+        // A trash: TRASH added, INBOX removed, one record.
+        { id: '201',
+          labelsAdded: [{ message: { id: 'id-T', threadId: 't' }, labelIds: ['TRASH'] }],
+          labelsRemoved: [{ message: { id: 'id-T', threadId: 't' }, labelIds: ['INBOX'] }] },
+        // A message added already in Trash: sent and deleted, or deleted on arrival, before this read.
+        { id: '202', messagesAdded: [{ message: { id: 'id-N', threadId: 't' } }] },
+        // A restore: INBOX added, TRASH removed.
+        { id: '203',
+          labelsAdded: [{ message: { id: 'id-R', threadId: 't' }, labelIds: ['INBOX'] }],
+          labelsRemoved: [{ message: { id: 'id-R', threadId: 't' }, labelIds: ['TRASH'] }] },
+      ],
+      historyId: '204',
+    }, { 'id-T': ['UNREAD', 'TRASH'], 'id-N': ['TRASH'], 'id-R': ['INBOX', 'UNREAD'] });
+    expect(await syncOnce(store, fetcher)).toEqual([
+      'deleted:id-T', // TRASH added
+      'deleted:id-T', // INBOX removed: read in Trash, so still deleted, not stored again
+      'deleted:id-N', // added, but in Trash: never held
+      'updated:id-R', 'updated:id-R', // out of Trash: read back, as a restore is (its facts return silently, D-315 §5)
+    ]);
+    expect(store.data.get('gmail.work.history_id')).toBe('204');
+  });
+
+  it('removes the copies an earlier read kept in Trash, once per mailbox, and reads the history as well', async () => {
+    const store = seededStore('300');
+    const fetcher = historyFetcher({
+      history: [{ id: '301', messagesAdded: [{ message: { id: 'id-A', threadId: 't' } }] }], historyId: '302',
+    }, { 'id-A': ['INBOX'] });
+    const asked: string[] = [];
+    const syncOpts: ProviderSyncOptions = { storedLabelled: async (label) => { asked.push(label); return ['id-K1', 'id-K2']; } };
+    expect(await syncOnce(store, fetcher, syncOpts)).toEqual(['deleted:id-K1', 'deleted:id-K2', 'created:id-A']);
+    expect(store.data.get('gmail.work.kept_trash_removed')).toBe('2');
+    // Once: the next start asks nothing.
+    store.data.set('gmail.work.history_id', '300');
+    expect(await syncOnce(store, fetcher, syncOpts)).toEqual(['created:id-A']);
+    expect(asked).toEqual(['TRASH']);
+  });
+
+  it('leaves the kept Trash for the next sync when the held copies cannot be listed, reading the history all the same', async () => {
+    const store = seededStore('400');
+    const fetcher = historyFetcher({
+      history: [{ id: '401', messagesAdded: [{ message: { id: 'id-A', threadId: 't' } }] }], historyId: '402',
+    }, { 'id-A': ['INBOX'] });
+    const warned: string[] = [];
+    let fail = true;
+    const syncOpts: ProviderSyncOptions = {
+      storedLabelled: async () => { if (fail) throw new Error('disk busy'); return ['id-K1']; },
+    };
+    expect(await syncOnce(store, fetcher, syncOpts, (level, msg) => { if (level === 'warn') warned.push(msg); })).toEqual(['created:id-A']);
+    expect(store.data.get('gmail.work.kept_trash_removed')).toBeUndefined();
+    expect(warned.some((m) => /kept in Trash/.test(m))).toBe(true);
+    fail = false;
+    expect(await syncOnce(store, fetcher, syncOpts)).toEqual(['deleted:id-K1', 'created:id-A']);
+    expect(store.data.get('gmail.work.kept_trash_removed')).toBe('1');
   });
 
   it('reseeds watermark from profile when none stored', async () => {

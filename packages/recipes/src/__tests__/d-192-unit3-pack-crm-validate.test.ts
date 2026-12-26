@@ -82,15 +82,15 @@ describe('D-192 unit-3 — validator dispatches pack CRM aliases via the live re
 
   it('UNBOUND: a pack per-vendor `data.<vendor>.*` alias silently fails to validate (not registered)', () => {
     // The D-129 per-vendor alias returns null when the vendor is not in the
-    // registry — no hard error, but no scope tracked either. With the live
-    // registry it dispatches and the scope is validated.
-    const unbound = codes(validateRecipe(recipeWithRef(packVendorRef)));
+    // registry, so nothing about it is checked. With the live registry it
+    // dispatches, and its topic and scope are.
+    const unknownTopic = packVendorRef.replace('engagement_score_per_contact', 'no_such_topic');
+    const unbound = codes(validateRecipe(recipeWithRef(unknownTopic)));
     setVendorAliasRegistryResolver(() => liveRegistry);
-    const bound = codes(validateRecipe(recipeWithRef(packVendorRef)));
-    // Bound run touches the dynamics scope's read_connection hint; unbound
-    // does not even recognise the alias.
-    expect(bound).toContain('read_connection_permission_missing');
-    expect(unbound).not.toContain('read_connection_permission_missing');
+    const bound = codes(validateRecipe(recipeWithRef(unknownTopic)));
+    expect(bound).toContain('enrichment_topic_unknown');
+    expect(unbound).not.toContain('enrichment_topic_unknown');
+    expect(codes(validateRecipe(recipeWithRef(packVendorRef)))).not.toContain('enrichment_scope_unsupported');
   });
 
   it('BOUND: an unknown crm_alias segment still hard-errors (dispatch is registry-driven, not blanket-pass)', () => {

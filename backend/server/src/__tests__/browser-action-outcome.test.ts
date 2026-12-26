@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, bridgeElementChangedMessage, readBrowserFailure, type ChatPriorToolCall, type RecipeDefinition } from '@recued/contracts';
 import { executeRecipe, type ExecutionContext } from '@recued/engine';
-import { createBridgeDomAdapter } from '../bridges/dom-adapter.js';
+import { createBridgeDomAdapter, translateDispatchOutcome } from '../bridges/dom-adapter.js';
 import { createPageReadStore } from '../bridges/page-outline.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { composeChatMainTurnPromptParts } from '../chat-turn-executor.js';
@@ -10,6 +10,19 @@ import type { DispatchOutcome, DispatchRequest } from '../bridges/dispatcher.js'
 
 const page = '7:OUTCOME', url = 'https://example.org/app/';
 const html = '<main><h1>Welcome</h1><a ref="e14" href="/login">Login</a></main>';
+
+it('requires multiple matches for the attempted click and a confirmed ref change before explaining ambiguity', () => {
+  const click = (ref: string, count: number, message = BRIDGE_PAGE_CHANGED_MESSAGE) => () =>
+    translateDispatchOutcome({ kind: 'completed', bridge_client_token_id: 'owner', attempts: 1,
+      result: { command_id: 'c', duration_ms: 1, bridge_version: 'local', idempotency_key_seen: false, status: 'error',
+        error: { code: 'selector_not_found', message, ambiguous_ref: { ref, count, buttons: false } } } },
+    'dom-click', { action: 'click', marker: '', selector: '', index: 1, element: { ref: 'e14' } });
+  expect(click('e14', 3)).toThrow('3 elements match the earlier selection. Nothing was clicked in this step.');
+  expect(click('e14', 1)).toThrow(BRIDGE_PAGE_CHANGED_MESSAGE);
+  expect(click('e15', 2)).toThrow(BRIDGE_PAGE_CHANGED_MESSAGE);
+  expect(click('e14', 2, BRIDGE_PAGE_GONE_MESSAGE)).toThrow(BRIDGE_PAGE_GONE_MESSAGE);
+});
+
 const native = (result: unknown) => {
   const recipe = result && typeof result === 'object' && 'recipe_id' in result ? String(result.recipe_id) : 'act-on-web-page';
   const call: ChatPriorToolCall = { tool_name: `recued-core/${recipe}`, tier: 2, args: {}, status: 'error', result, started_at: 1, completed_at: 2 };
@@ -96,7 +109,7 @@ it('adds the existing control correction from a refused fill\'s passive observat
   expect(failure?.details.batch_progress).not.toHaveProperty('recovery');
   expect(failure?.details.batch_progress).not.toHaveProperty('next_step');
   expect(native(run).control_correction).toMatchObject({ ref: 'e14', kind: 'link', supported_actions: ['click'] });
-  expect(native(run).browser_state).toMatchObject({ action_status: 'refused', application_outcome: 'unverified', view_status: 'fresh' });
+  expect(native(run).browser_state).toMatchObject({ action_status: 'not_performed', application_outcome: 'unverified', view_status: 'fresh' });
   expect(dispatch.mock.calls.map(([request]) => request.action)).toEqual(['inspect', 'fill', 'reread']);
 });
 
@@ -106,7 +119,7 @@ it('preserves the Bridge document refusal without rereading the unavailable hand
   const failure = readBrowserFailure({ ...run.errors[0], browser_failure: { slug: 'dom-act', details: run.errors[0]?.details } });
   expect(failure?.details.batch_progress).toMatchObject({ failed_step: 1, completed_steps: [],
     effects: [{ step: 1, attempted: 1, acknowledged: 0 }], page_state: 'unknown' });
-  expect(native(run).browser_state).toMatchObject({ before_page: page, action_status: 'refused',
+  expect(native(run).browser_state).toMatchObject({ before_page: page, action_status: 'not_performed',
     transition: 'unknown', view_status: 'unavailable', reason: 'document_unavailable' });
   expect(native(run).browser_state).not.toHaveProperty('current_page');
   expect(dispatch.mock.calls.map(([request]) => request.action)).toEqual(['inspect', 'fill']);

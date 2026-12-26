@@ -1,7 +1,9 @@
+import { createHash, randomUUID } from 'node:crypto';
 import {
-  DAY_MS, eventSpanIn, localCalendarWeeklySpans, localCalendarWeeklySpansForWeeks, LOCAL_CALENDAR_WEEKLY_LIMIT, RpcError,
-  type CalendarCollectionCaps, type CalendarEventCreateRequest, type CalendarEventSnapshot,
-  type CalendarLocalSeriesChangeRequest, type CalendarLocalSeriesDate, type CanonicalEvent,
+  calendarAlertReminders, calendarEventAlerts, calendarWallClockValue, DAY_MS, eventSpanIn, isCalendarEventAlertMinutes, localCalendarSeries,
+  localCalendarWeeklySpansForWeeks, LOCAL_CALENDAR_WEEKLY_LIMIT, PURSUIT_DAYS, RpcError,
+  type CalendarCollectionCaps, type CalendarEventCreateRequest, type CalendarEventRef, type CalendarEventSnapshot,
+  type CalendarLocalSeriesChangeRequest, type CalendarLocalSeriesDate, type CanonicalEvent, type LocalCalendarSeries, type PursuitDay,
 } from '@recued/contracts';
 import { commitLocalTransaction } from '../../local-transaction.js';
 import { resourceReviewHash } from '../../resource-review.js';
@@ -11,8 +13,21 @@ import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import type { CalendarRowSnapshot } from './calendar-table.js';
 import type { CreateEventInput } from './provider.js';
 
-const seriesIdentity = /^local-weekly-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
-const seriesUid = (id: string) => `${id}@local.recued`;
+const seriesIdentity = /^local-(?:weekly|dates)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+export const seriesUid = (id: string) => `${id}@local.recued`;
+/** The series a file's repeating event becomes on one weekday, or on the dates it names by number (`weekday` null),
+ *  named from the file's event ID, so importing the file again finds it. `copy` is 0, and one more for each time the
+ *  event is imported again after its series ended. */
+export const importedSeriesId = (uid: string, weekday: number | null, copy: number): string => {
+  const hex = createHash('sha256').update(JSON.stringify([uid, weekday, copy])).digest('hex');
+  return `local-${weekday === null ? 'dates' : 'weekly'}-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+};
+/** The later dates of a series on one weekday can be moved together. "The 15th" would become one weekday's. */
+const keepsWeekday = (series: string): boolean => /^local-weekly-/iu.test(series);
+/** One date of a series as this calendar keeps it. Its number is its week, which rescheduling counts by. */
+export const seriesDate = <T extends object>(series: string, week: number, event: T, now: number) => ({
+  ...event, source_id: `${series}-${week + 1}`, ical_uid: seriesUid(series), recurring_event_id: series, created_at: now, updated_at: now,
+});
 const occurrenceNumber = (source: string): number => Number(source.slice(source.lastIndexOf('-') + 1));
 const seriesOf = (event: CanonicalEvent): string | undefined => {
   const id = event.recurring_event_id;
@@ -21,30 +36,37 @@ const seriesOf = (event: CanonicalEvent): string | undefined => {
   return /^[1-9]\d*$/u.test(number) && Number(number) <= LOCAL_CALENDAR_WEEKLY_LIMIT ? id : undefined;
 };
 
-export const saveLocalWeeklySeries = async (
+/** The series a repeating event is kept as; a repeat that cannot be kept is refused with its reason. */
+export const localSeriesOf = (input: CalendarEventCreateRequest): LocalCalendarSeries[] => {
+  try { return localCalendarSeries(input.repeat!, input); }
+  catch (error) { throw new RpcError('invalid_args', error instanceof Error ? error.message : 'Check the repeat dates.', 400); }
+};
+
+/** Save a repeating event: a series for each of its weekdays, so one can later be moved or ended without the others, or one
+ * for an event by date, all in one transaction. Returns the first series. */
+export const saveLocalSeries = async (
   store: CalendarEventCreationStore, collection: CalendarCollection, input: CalendarEventCreateRequest,
   draft: CreateEventInput, hash: string, now: number, verifyBinding: () => void,
 ): Promise<string | undefined> => {
   if (!input.repeat || collection.provider.kind !== 'local' || !collection.prepareVerifiedUpsert || collection.stopped) {
-    throw new RpcError('forbidden', 'This local calendar cannot save a weekly series.', 403);
+    throw new RpcError('forbidden', 'This local calendar cannot save a repeating event.', 403);
   }
-  let spans: ReturnType<typeof localCalendarWeeklySpans>;
-  try { spans = localCalendarWeeklySpans(input.repeat, input); }
-  catch (error) { throw new RpcError('invalid_args', error instanceof Error ? error.message : 'Check the repeat dates.', 400); }
-  const series = `local-weekly-${input.creation_id}`;
+  const all = localSeriesOf(input);
+  const idOf = (index: number, id: string) => `local-${all[index]!.weekday ? 'weekly' : 'dates'}-${id}`;
+  const first = idOf(0, input.creation_id);
   const description_bytes = Buffer.byteLength(draft.description ?? '');
-  const writes = await Promise.all(spans.map((span, index) => collection.prepareVerifiedUpsert!({
-    event: {
-      ...draft, ...span, source_id: `${series}-${index + 1}`, ical_uid: seriesUid(series),
-      recurring_event_id: series, created_at: now, updated_at: now,
-    },
-    description_bytes,
-  }, null)));
-  const saved = store.saveLocalSeries({ id: input.creation_id, hash, source: series, now }, writes, () => {
+  const writes = await Promise.all(all.flatMap(({ dates }, index) => {
+    const series = index === 0 ? first : idOf(index, randomUUID());
+    return dates.map(({ week, ...span }) => collection.prepareVerifiedUpsert!({
+      event: seriesDate(series, week, { ...draft, ...span }, now),
+      description_bytes,
+    }, null));
+  }));
+  const saved = store.saveLocalSeries({ id: input.creation_id, hash, source: first, now }, writes, () => {
     verifyBinding();
     if (collection.stopped) throw new RpcError('resource_changed', 'This local calendar stopped. Reopen the calendar before saving.', 409);
   });
-  return saved ? series : undefined;
+  return saved ? first : undefined;
 };
 
 const mayChange = (deps: CalendarDispatcherDeps, slug: string, collection: CalendarCollection,
@@ -54,7 +76,7 @@ const mayChange = (deps: CalendarDispatcherDeps, slug: string, collection: Calen
     && instance?.adapter_type === 'local' && instance.auth_state === 'healthy' && instance.config.native_write_enabled !== false
     && (instance.caps as CalendarCollectionCaps)[capability] === 'yes';
 };
-const upcoming = (event: CanonicalEvent, now: number): boolean => eventSpanIn(event, event.timezone).start > now;
+export const upcoming = (event: Pick<CanonicalEvent, 'start_at' | 'end_at' | 'is_all_day' | 'timezone'>, now: number): boolean => eventSpanIn(event, event.timezone).start > now;
 const activeRows = (rows: CalendarRowSnapshot[]) => rows.filter(row => row.event.status !== 'cancelled');
 const seriesRows = (collection: CalendarCollection, event: CanonicalEvent, series: string) => collection.table.listSnapshots({
   ical_uid: seriesUid(series), recurring_event_id: series, calendar_id: event.calendar_id,
@@ -69,6 +91,21 @@ const precedingStart = (rows: CalendarRowSnapshot[], source: string): number | u
 const weekOffset = (source: string, anchor: string) => occurrenceNumber(source) - occurrenceNumber(anchor);
 const revisionOf = (rows: CalendarRowSnapshot[]): string =>
   resourceReviewHash(rows.map(row => [row.source_id, row.resource_version]));
+/** 2026-12-24 — this date of an event and every later one, on each of its weekdays: the dates of this series, and of the series saved
+ *  with it under the same title. */
+const eventFrom = (collection: CalendarCollection, { event }: CalendarRowSnapshot): CalendarRowSnapshot[] =>
+  collection.table.listRepeatingSavedAt(event.created_at, event.start_at)
+    .filter(row => seriesOf(row.event) !== undefined && row.event.calendar_id === event.calendar_id
+      && (row.event.recurring_event_id === event.recurring_event_id || row.event.summary === event.summary));
+/** The weekdays those dates are on, from Monday; none for an event that repeats by date. */
+const weekdaysOf = (rows: CalendarRowSnapshot[]): PursuitDay[] => {
+  if (rows.some(({ event }) => !keepsWeekday(event.recurring_event_id!))) return [];
+  const on = new Set(rows.map(({ event }) => {
+    const day = new Date(`${calendarWallClockValue(event.start_at, event.is_all_day ? 'UTC' : event.timezone).slice(0, 10)}T00:00:00Z`).getUTCDay();
+    return PURSUIT_DAYS[(day + 6) % 7]!;
+  }));
+  return PURSUIT_DAYS.filter(day => on.has(day));
+};
 
 export const localWeeklySeriesReview = (
   deps: CalendarDispatcherDeps, slug: string, collection: CalendarCollection, row: CalendarRowSnapshot,
@@ -79,9 +116,12 @@ export const localWeeklySeriesReview = (
     || !upcoming(row.event, now)) return undefined;
   const members = seriesRows(collection, row.event, series);
   const rows = activeRows(following(members, row.source_id)).filter(item => upcoming(item.event, now));
+  const editable = mayChange(deps, slug, collection, 'update_event');
+  const all = editable ? eventFrom(collection, row) : [];
   return {
     series_id: series, revision: revisionOf(rows), remaining_count: rows.length,
-    ...(mayChange(deps, slug, collection, 'update_event') ? {
+    ...(editable ? { alert: { count: all.length, days: weekdaysOf(all) } } : {}),
+    ...(keepsWeekday(series) && editable ? {
       reschedule: {
         occurrences: rows.map(({ source_id }) => ({ source_id, week_offset: weekOffset(source_id, row.source_id) })),
         previous_start_at: precedingStart(members, row.source_id),
@@ -121,23 +161,69 @@ const validateDates = (series: CalendarRowSnapshot[], pending: CalendarRowSnapsh
   if (proposed.some((span, index) => span.start_at !== dates[index]!.start_at || span.end_at !== dates[index]!.end_at)) changed();
 };
 
+const namesDate = (input: CalendarLocalSeriesChangeRequest): boolean => !!input
+  && typeof input.slug === 'string' && !!input.slug && input.slug.length <= 256
+  && typeof input.source_id === 'string' && !!input.source_id && input.source_id.length <= 4096
+  && typeof input.series_id === 'string' && seriesIdentity.test(input.series_id)
+  && typeof input.expected_version === 'string' && !!input.expected_version && input.expected_version.length <= 256
+  && typeof input.expected_incarnation === 'string' && !!input.expected_incarnation && input.expected_incarnation.length <= 256;
+
+/** 2026-12-24 — the alert of one date, or of it and every later date of the event. Nothing else on those dates changes, so a date
+ *  that changed meanwhile keeps that change; the one the owner chose is still the one they saw. */
+const setAlert = async (
+  deps: CalendarDispatcherDeps, input: Extract<CalendarLocalSeriesChangeRequest, { action: 'alert' }>,
+): Promise<string[]> => {
+  const { alert_minutes: minutes } = input;
+  if (!namesDate(input) || minutes !== null && minutes !== 'usual' && !isCalendarEventAlertMinutes(minutes)
+    || input.following !== undefined && input.following !== true) {
+    throw new RpcError('invalid_args', 'Choose an alert from the start up to four weeks before.', 400);
+  }
+  const collection = deps.getCollection(input.slug);
+  if (!collection?.prepareVerifiedUpsert || !mayChange(deps, input.slug, collection, 'update_event')) {
+    throw new RpcError('forbidden', 'Changing a repeating event requires a writable Recued calendar.', 403);
+  }
+  const reminders = calendarAlertReminders(minutes), wanted = calendarEventAlerts({ reminders })?.join();
+  const inspect = () => {
+    if (deps.getCollection(input.slug) !== collection || !mayChange(deps, input.slug, collection, 'update_event')
+      || deps.instances.getIncarnation?.('calendar', input.slug) !== input.expected_incarnation) return changed();
+    const anchor = collection.table.get(input.source_id);
+    if (!anchor || seriesOf(anchor.event) !== input.series_id || anchor.event.status === 'cancelled'
+      || !upcoming(anchor.event, (deps.now ?? Date.now)())) return changed();
+    const rows = input.following ? eventFrom(collection, anchor) : [anchor];
+    const pending = rows.filter(row => calendarEventAlerts(row.event)?.join() !== wanted);
+    // Already so, as after a lost answer: nothing to write.
+    if (pending.length && anchor.resource_version !== input.expected_version) return changed();
+    return { rows, pending };
+  };
+  const { rows, pending } = inspect();
+  if (!pending.length) return rows.map(row => row.record_id);
+  const now = (deps.now ?? Date.now)();
+  const writes = await Promise.all(pending.map(row => collection.prepareVerifiedUpsert!({
+    event: { ...row.event, reminders, updated_at: now },
+    description_bytes: row.size_bytes,
+  }, row.resource_version)));
+  const db = writes[0]!.db;
+  return commitLocalTransaction(db, () => {
+    const current = inspect();
+    if (current.pending.length) for (const write of writes) write.apply();
+    return current.rows.map(row => row.record_id);
+  });
+};
+
 export const changeLocalWeeklySeries = async (
   deps: CalendarDispatcherDeps, input: CalendarLocalSeriesChangeRequest,
 ): Promise<string[]> => {
-  if (!input || typeof input.slug !== 'string' || !input.slug || input.slug.length > 256
-    || typeof input.source_id !== 'string' || !input.source_id || input.source_id.length > 4096
-    || typeof input.series_id !== 'string' || !seriesIdentity.test(input.series_id)
-    || typeof input.expected_version !== 'string' || !input.expected_version || input.expected_version.length > 256
-    || typeof input.expected_incarnation !== 'string' || !input.expected_incarnation || input.expected_incarnation.length > 256
+  if (input?.action === 'alert') return setAlert(deps, input);
+  if (!namesDate(input)
     || (input.action !== 'skip' && input.action !== 'end' && input.action !== 'reschedule')
     || input.action !== 'skip' && (typeof input.expected_series_revision !== 'string' || !/^[0-9a-f]{64}$/u.test(input.expected_series_revision))
-    || input.action === 'reschedule' && !validReschedule(input.dates)) {
-    throw new RpcError('invalid_args', 'Choose a current weekly occurrence to change.', 400);
+    || input.action === 'reschedule' && !(keepsWeekday(input.series_id) && validReschedule(input.dates))) {
+    throw new RpcError('invalid_args', 'Choose a current date of a repeating event to change.', 400);
   }
   const collection = deps.getCollection(input.slug);
   const capability = input.action === 'reschedule' ? 'update_event' : 'delete_event';
   if (!collection?.prepareVerifiedUpsert || !mayChange(deps, input.slug, collection, capability)) {
-    throw new RpcError('forbidden', 'Weekly changes require a writable Recued calendar.', 403);
+    throw new RpcError('forbidden', 'Changing a repeating event requires a writable Recued calendar.', 403);
   }
   const inspect = () => {
     if (deps.getCollection(input.slug) !== collection || !mayChange(deps, input.slug, collection, capability)
@@ -191,4 +277,36 @@ export const changeLocalWeeklySeries = async (
     }
     return current.rows.map(row => row.record_id);
   });
+};
+
+/** 2026-12-24 — the alert of a repeating event of Recued's own calendar on one date and every later one, for Chat and AI apps, as the
+ *  event's own page sets it. */
+export interface OwnerSeriesAlerts {
+  /** The dates `set` is for, the one named first among them: how many, their weekdays, and the alerts each has. Throws `set`'s refusal. */
+  dates(ref: CalendarEventRef): { readonly count: number; readonly days: readonly PursuitDay[]; readonly source_ids: readonly string[];
+    readonly alerts: ReadonlyArray<readonly number[] | undefined> };
+  /** Returns how many dates have it now. */
+  set(ref: CalendarEventRef, alert_minutes: number | null): Promise<number>;
+}
+export const ownerSeriesAlerts = (deps: CalendarDispatcherDeps): OwnerSeriesAlerts => {
+  const find = ({ slug, source_id }: CalendarEventRef) => {
+    const collection = deps.getCollection(slug), row = collection?.table.get(source_id);
+    const review = collection && row ? localWeeklySeriesReview(deps, slug, collection, row) : undefined;
+    if (!collection || !row || !review?.alert) {
+      throw new RpcError('invalid_args', 'That date is over, cancelled or not a repeating event of the local calendar. Use its next date.', 400);
+    }
+    return { collection, row, review: { ...review, alert: review.alert } };
+  };
+  return {
+    dates: ref => {
+      const { collection, row, review } = find(ref), rows = eventFrom(collection, row);
+      return { ...review.alert, source_ids: rows.map(date => date.source_id), alerts: rows.map(({ event }) => calendarEventAlerts(event)) };
+    },
+    set: async (ref, alert_minutes) => {
+      const { row, review } = find(ref);
+      const changedIds = await setAlert(deps, { ...ref, action: 'alert', series_id: review.series_id, following: true, alert_minutes,
+        expected_version: row.resource_version, expected_incarnation: deps.instances.getIncarnation?.('calendar', ref.slug) ?? changed() });
+      return changedIds.length;
+    },
+  };
 };

@@ -1,5 +1,5 @@
 import { allDayEventDays, DAY_MS, type CalendarAvailabilityResult, type CalendarOverlapRequest, type CalendarOverlapResult } from '@recued/contracts';
-import { e, renderActionLabel } from '@recued/ui-shared';
+import { e, renderActionLabel, counted } from '@recued/ui-shared';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 
@@ -68,7 +68,7 @@ export const renderCalendarOverlapResults = (
   let body = result.events.length
     ? list(result.events.slice(0, 3))
     : `<p>${partial ? 'No overlapping events found in the data checked.' : 'No overlapping saved events found.'}</p>`;
-  if (result.events.length > 3) body += `<details class="calendar-overlap-more"><summary>Show ${result.events.length - 3} more saved events</summary>${list(result.events.slice(3))}</details>`;
+  if (result.events.length > 3) body += `<details class="calendar-overlap-more"><summary>Show ${counted(result.events.length - 3, 'more saved event')}</summary>${list(result.events.slice(3))}</details>`;
   if (options.includeBookings) body += bookingContent(result.bookings, result.timezone, options.bookingActions);
   const warnings = result.sources.filter(source => source.status === 'stale' || source.status === 'unavailable');
   if (warnings.length) body += `<ul class="calendar-overlap-notices">${warnings.map(source => `<li>${e(source.name)}: ${source.status === 'unavailable' ? 'could not be read' : 'sync is incomplete or out of date'}${source.last_synced_at === null ? '; no successful sync recorded' : `; last synced ${e(syncDate(source.last_synced_at, result.timezone))}`}.</li>`).join('')}</ul>`;

@@ -50,6 +50,8 @@ export interface MailWork {
 export interface MailWorkSource extends MailWorkEmailRef {
   subject: string;
   from: string;
+  /** The name the email gives, as the mail lists show it; its sender wrote it. */
+  sender_name?: string;
   date: string;
   /** True when not present in the previous reviewed source set, or changed. */
   changed: boolean;
@@ -72,7 +74,19 @@ export interface MailWorkDetail {
 }
 export interface MailWorkSummary {
   id: string; title: string; status: MailWorkStatus; updated_at: number; needs_review: boolean;
+  /** Older servers only report needs_review. A change can be mail or owner context. */
+  review_reason?: 'first' | 'changed';
 }
+
+/** Keep the list and the return from a detail on the same small, owner-visible projection. */
+export const mailWorkSummary = (work: MailWork, needsReview: boolean): MailWorkSummary => {
+  const attention = work.status === 'active' && needsReview;
+  return {
+    id: work.id, title: work.title, status: work.status, updated_at: work.updated_at, needs_review: attention,
+    ...(attention ? { review_reason: work.brief ? 'changed' : 'first' } : {}),
+  };
+};
+
 export interface MailWorkCursor { updated_at: number; id: string }
 export interface MailWorkListRequest { before?: MailWorkCursor; email?: MailWorkEmailRef }
 export interface MailWorkListResult {
@@ -160,7 +174,7 @@ export interface MailWorkUpdateRequest {
 export interface MailWorkDeleteRequest { id: string; expected_revision: number }
 export interface MailWorkDeleteResult { id: string; deleted: true }
 export interface MailWorkSearchResult {
-  emails: Array<MailWorkEmailRef & { subject: string; from: string; thread_id: string | null }>;
+  emails: Array<MailWorkEmailRef & { subject: string; from: string; sender_name?: string; thread_id: string | null }>;
   warnings: string[];
 }
 export const MAIL_WORK_REVIEW_TIMEOUT_MS = 120_000;

@@ -74,6 +74,8 @@ export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionA
   return `<section data-file-lifecycle role="region" aria-label="File management" aria-busy="${state.busy}" tabindex="-1">
     <h3>File management</h3>
     ${state.error ? `<p role="alert">${escape(state.error)}</p>` : ''}
+    ${requestVersion && p?.version_arrived && showVersions ? `<p role="status">A new version of this file has arrived.</p>
+      <p>${button('file-update-request-version', 'Look at the new version')}</p>` : ''}
     ${!p ? `<p>${state.busy ? 'Checking where this file is used…' : 'Recued cannot tell where this file is used.'}</p>${button('file-usage', 'Retry')}` : `
       ${impact ? `<p>${impact.message_count} ${impact.message_count === 1 ? 'message' : 'messages'} in ${impact.conversation_count} ${impact.conversation_count === 1 ? 'conversation' : 'conversations'} · ${impact.queued_count} queued · ${impact.delivery_count} pending deliveries</p>
       ${impact.usages.length ? `<ul>${impact.usages.map(u => `<li><a href="${escape(u.message_id

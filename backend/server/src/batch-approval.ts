@@ -59,11 +59,13 @@ import {
   BATCH_ASK_MAX_MEMBERS,
   SESSION_GRANT_RISK_TIERS,
   deriveOriginUnit,
+  gatheredWarnings,
   executionSourceContractId,
   isDoorDispatchSource,
   summarizeArgsPreview,
 } from '@recued/contracts';
 import type {
+  ArgsBrief,
   BatchAskKey,
   BatchAskRecord,
   AuthorizationProvenance,
@@ -119,6 +121,7 @@ export interface BatchHoldRegistration {
   readonly arg_shape_hash: string;
   readonly canonical_payload_hash: string;
   readonly args_preview?: Record<string, unknown>;
+  readonly args_brief?: ArgsBrief;
   /** The durable checkpoint this hold pauses on (already written). */
   readonly checkpoint: Checkpoint;
   /** The structured ask-body fields off the signal (tool/risk/reason).
@@ -379,7 +382,7 @@ export const createBatchApprovalCoordinator = (
    *  is. Every member's labels are read in, so each line names its own. For the render only;
    *  a member that cannot be read adds none. */
   const withMemberLabels = async (row: BatchAskRecord, checkpoint: Checkpoint): Promise<Checkpoint> => {
-    if (row.members.length < 2 || checkpoint.preflight_context === undefined) return checkpoint;
+    if (row.members.length < 2) return checkpoint;
     const merged = new Map<string, Map<string, string>>();
     const add = (labels: unknown): void => {
       if (labels === null || typeof labels !== 'object' || Array.isArray(labels)) return;
@@ -391,18 +394,22 @@ export const createBatchApprovalCoordinator = (
         }
       }
     };
-    add(checkpoint.preflight_context.value_labels);
+    add(checkpoint.preflight_context?.value_labels);
+    // D-429 §3.2 — preserve positions, including a member we can no longer read.
+    const each = new Map([[checkpoint.checkpoint_id, checkpoint.preflight_context?.held_details]]);
     for (const member of row.members) {
       if (member.checkpoint_id === checkpoint.checkpoint_id) continue;
       try {
-        add((await deps.checkpointStore.get(member.checkpoint_id))?.preflight_context?.value_labels);
+        const context = (await deps.checkpointStore.get(member.checkpoint_id))?.preflight_context;
+        add(context?.value_labels);
+        each.set(member.checkpoint_id, context?.held_details);
       } catch {
         // A label is never worth the ask.
       }
     }
-    if (merged.size === 0) return checkpoint;
+    const held_details = gatheredWarnings(row.members.map((member) => each.get(member.checkpoint_id)));
     const value_labels = Object.fromEntries([...merged].map(([key, known]) => [key, Object.fromEntries(known)]));
-    return { ...checkpoint, preflight_context: { ...checkpoint.preflight_context, value_labels } };
+    return { ...checkpoint, preflight_context: { ...checkpoint.preflight_context, held_details, ...(merged.size ? { value_labels } : {}) } };
   };
 
   const raiseBatchAsk = async (
@@ -460,6 +467,7 @@ export const createBatchApprovalCoordinator = (
           ...(m.args_preview !== undefined
             ? { args_preview: m.args_preview }
             : {}),
+          ...(m.args_brief !== undefined ? { args_brief: m.args_brief } : {}),
         })),
         unit: { kind: row.unit_kind, id: row.unit_id },
       },
@@ -684,10 +692,11 @@ export const createBatchApprovalCoordinator = (
           run_id: reg.run_id,
           ...(reg.action_ref !== undefined ? { action_ref: reg.action_ref } : {}),
           canonical_payload_hash: reg.canonical_payload_hash,
-          summary: summarizeArgsPreview(reg.args_preview),
+          summary: summarizeArgsPreview(reg.args_preview, reg.args_brief),
           ...(reg.args_preview !== undefined
             ? { args_preview: reg.args_preview }
             : {}),
+          ...(reg.args_brief !== undefined ? { args_brief: reg.args_brief } : {}),
         };
 
         const createFresh = async (): Promise<RegisterHoldResult> => {

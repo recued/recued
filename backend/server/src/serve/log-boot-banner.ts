@@ -194,10 +194,9 @@ ${otherDeviceBlock}` : '';
   // running unaliased.
   const autoPiiBlock = autoPiiDisabled
     ? `
-  ${WARN}  PII aliasing is OFF (Settings ${EM_DASH} Privacy).
-     Recipes send personal data to models WITHOUT aliasing, and recipe
-     disclosures will not claim auto-protection. Re-enable
-     "Alias personal data before sending it to models" to restore it.
+  ${WARN}  Hiding people from the AI is OFF (Settings ${EM_DASH} Privacy).
+     Workflows hand names, addresses and phone numbers to the AI as they
+     are. Turn "Hide people from the AI in workflows" on to change that.
 `
     : '';
 

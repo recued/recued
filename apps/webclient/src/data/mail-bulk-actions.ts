@@ -1,6 +1,7 @@
 import type { CollectionRecord, MailMessageState, MailMessageStateChange } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 import type { DataCollectionGetCaller } from './bootstrap-data-route.js';
+import { mailSenderLabel } from './collection-explorer.js';
 import type { MailMessageCallers } from './mail-message-surface.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -86,7 +87,7 @@ export const createMailBulkActions = (deps: {
     if (selected.has(row.record_id)) return;
     if (selected.size >= MAIL_BULK_LIMIT) { error = `Choose up to ${MAIL_BULK_LIMIT} emails at a time.`; return; }
     const email: Selected = { binding: binding(row), subject: String(row.hot_fields.subject || '(No subject)'),
-      sender: String(row.hot_fields.from || 'Unknown sender'), checking: true };
+      sender: mailSenderLabel(row.hot_fields), checking: true };
     selected.set(row.record_id, email); queue.push(email);
   };
   const toggle = (id: string, checked: boolean): void => {

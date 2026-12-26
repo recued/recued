@@ -304,6 +304,20 @@ describe('D-320 — the Access tab Connections block', () => {
     expect(fix.getAttribute('href')).toBe('#connections/others');
   });
 
+  it('leaves out a name that no connection can have once the pack has a connection, and no other name', async () => {
+    const own = ['hubspot_crm', 'hubspot-key'].map((name) => entry(name, name, false, false));
+    const rows = async (connections: ReturnType<typeof entry>[]) => {
+      const m = mount({
+        ...fakeServer({ listed: [], candidates: [] }).callers,
+        list: async () => ({ pack_slug: PACK, slots: [{ slot: 'hubspot_crm', catalogs: ['c'], connections, candidates: [], vendor: 'hubspot' }] }),
+      });
+      await m.settle();
+      return all(m.block!, PACK_CONNECTIONS_ROW_ATTR).map((row) => row.getAttribute(PACK_CONNECTIONS_ROW_ATTR));
+    };
+    expect(await rows(own)).toEqual(['hubspot_crm', 'hubspot-key']);
+    expect(await rows([...own, entry('work', 'Work', true)])).toEqual(['hubspot-key', 'work']);
+  });
+
   it('shows nothing for a pack that signs in to nothing, or a server without the calls', async () => {
     const empty = mount({
       list: async () => ({ pack_slug: PACK, slots: [] }),

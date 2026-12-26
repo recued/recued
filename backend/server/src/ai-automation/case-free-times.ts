@@ -12,7 +12,7 @@ import {
   BOOKING_APP_NAMES,
   aiAutomationFreeTimesDay,
   aiAutomationTurnBookingOf,
-  bookingDayFreeStarts,
+  aiAutomationOf, bookingDays, type AiAutomationBookingSetting, bookingDayAllowed, bookingDayFreeStarts,
   bookingDayFreeTimesArgs,
   type ChatDispatchContext,
   type ChatDispatchResult,
@@ -24,6 +24,8 @@ import { caseLookupConnection, type CaseLookupDeps } from './case-lookup.js';
 
 export interface CaseFreeTimesDeps extends Pick<CaseLookupDeps, 'manifestOf' | 'contractScan' | 'enrolled' | 'rawOpDispatch'> {
   /** The owner's IANA zone, read per call. */
+  readonly availableAt?: (desk:string,at:number)=>boolean;
+  readonly currentBooking?: (id: string) => AiAutomationBookingSetting | undefined;
   readonly timeZone: () => string;
   readonly now?: () => number;
 }
@@ -44,8 +46,20 @@ export const runCaseFreeTimes = async (
   const raw = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
   const now = (deps.now ?? Date.now)();
   const zone = deps.timeZone();
+  const source = aiAutomationOf(ctx.execution_source);
+  const current = () => {
+    if (!source || source.hiring || !deps.currentBooking) return true;
+    const live = deps.currentBooking(source.automation_id);
+    return live && live.app === booking.app && live.event_type === booking.event_type
+      && live.afternoons_only === booking.afternoons_only && bookingDays(live).join() === bookingDays(booking).join()
+      && zone === deps.timeZone();
+  };
+  const changed = { ok: false as const, reason: 'invalid_args' as const, detail: 'The booking rules changed. Check again.' };
+  if (!current()) return changed;
   const asked = aiAutomationFreeTimesDay(raw.day, { now, zone });
   if ('refusal' in asked) return { ok: false, reason: 'invalid_args', detail: asked.refusal };
+  if (!bookingDayAllowed(booking, asked.day)) return { ok: false, reason: 'invalid_args',
+    detail: booking.allowed_days ? 'Choose one of the selected booking days in the owner’s time zone.' : 'This automation offers appointments Monday through Friday only. Choose a weekday in the owner’s time zone.' };
   const app = AI_AUTOMATION_BOOKING_APPS[booking.app];
   if (!freeTimesInstalled(deps, app.catalog_slug, app.free_times.operation_id)) {
     return { ok: false, reason: 'connection_unavailable', detail: AI_AUTOMATION_FREE_TIMES_WORDS.no_app };
@@ -59,7 +73,8 @@ export const runCaseFreeTimes = async (
   }, ctx);
   // The gate's refusal, or the app's error, as it came; a read held for the owner is told as the raw op tells it.
   if (!read.ok || read.run_held !== undefined) return read;
-  const starts = bookingDayFreeStarts({ app: booking.app, day: asked.day, zone, now, returned: read.result });
+  if (!current()) return changed;
+  const starts = bookingDayFreeStarts({ booking, app: booking.app, day: asked.day, zone, now, returned: read.result });
   if (starts === undefined) return { ok: false, reason: 'execution_error', detail: AI_AUTOMATION_FREE_TIMES_WORDS.unreadable };
   return {
     ok: true,
@@ -67,7 +82,7 @@ export const runCaseFreeTimes = async (
       // Step 3c — the day's weekday, so the turn never names it from its own count (measured: a "Saturday" read as the 13th).
       day: asked.day, weekday: new Intl.DateTimeFormat('en-GB', { weekday: 'long', timeZone: 'UTC' }).format(Date.parse(`${asked.day}T12:00:00Z`)),
       time_zone: zone, app: BOOKING_APP_NAMES[booking.app],
-      free: starts.map((at) => formatIsoWithOffset(at, zone)),
+      free: starts.filter(t => source && deps.availableAt?.(source.automation_id,t) !== false).map((at) => formatIsoWithOffset(at, zone)),
     },
   };
 };

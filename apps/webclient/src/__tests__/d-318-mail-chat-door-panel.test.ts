@@ -17,7 +17,10 @@ import {
   MAIL_CHAT_DOOR_DEFAULTS,
   MAIL_CHAT_ENROL_CODE_TTL_MS,
   type MailChatDoorCheckResult,
+  type MailChatDoorRecentArgs,
   type MailChatDoorRecentRequest,
+  type MailChatDoorRecentResult,
+  MAIL_CHAT_TEST_TTL_MS,
   type MailChatDoorSettings,
   type MailChatEnrolledSender,
 } from '@recued/contracts';
@@ -240,7 +243,13 @@ const mount = (options: {
   });
   const runGet = vi.fn(async () => current);
   const runCheck = vi.fn(async () => options.check ?? { ready: true, checks: [] });
-  const runRecent = vi.fn(async () => ({ requests: options.recent?.() ?? [] }));
+  const runRecent = vi.fn(async (args?: MailChatDoorRecentArgs): Promise<MailChatDoorRecentResult> => {
+    const requests = options.recent?.() ?? [];
+    if (!args) return { requests };
+    return { requests, test: {
+      status: 'watching', code: 'abd2345600001234', request: args.test.code ? requests[0] ?? null : null,
+    } };
+  });
   const panel = mountMailChatDoorPanel({
     host: host as unknown as HTMLElement,
     document: fakeDocument,
@@ -410,14 +419,14 @@ describe('switching the email chat on', () => {
     await flush();
     expect(h.runCheck).toHaveBeenCalledWith({ chat_mailbox: CHAT, owner_mailboxes: [CHAT] });
     expect(h.sets).toEqual([{ chat_mailbox: CHAT, owner_mailboxes: [CHAT] }]);
-    expect(allText(h.host)).toContain('Email chat is on. Write to yourself at recued@chat.example.');
+    expect(allText(h.host)).toContain('recued@chat.example Write from Yourself at this mailbox');
     expect(allText(h.host)).toContain('Send an email to yourself, recued@chat.example, with the subject');
   });
 
   it('§8.18 — one mailbox keeps the prefix on: no control turns it off, and Save never sends none', async () => {
     const h = mount({ settings: { ...ON, owner_mailboxes: [CHAT, 'me'] } });
     await flush();
-    expect(allText(h.host)).toContain('Email chat is on. Write to recued@chat.example from itself or me@owner.example.');
+    expect(allText(h.host)).toContain('Write from recued@chat.example or me@owner.example');
     const prefixOn = one(h.host, MAIL_CHAT_DOOR_PREFIX_ON_ATTR);
     expect(prefixOn.checked).toBe(true);
     expect(prefixOn.disabled).toBe(true);
@@ -467,7 +476,7 @@ describe('switching the email chat on', () => {
     expect(h.runCheck).toHaveBeenCalledWith({ chat_mailbox: CHAT, owner_mailboxes: ['me'] });
     expect(h.sets).toEqual([{ chat_mailbox: CHAT, owner_mailboxes: ['me'] }]);
     expect(h.host.getAttribute(MAIL_CHAT_DOOR_STATE_ATTR)).toBe('on');
-    expect(allText(h.host)).toContain('Email chat is on. Write to recued@chat.example from me@owner.example.');
+    expect(allText(h.host)).toContain('Write from me@owner.example');
     expect(allText(h.host)).toContain('send an email to recued@chat.example with the subject');
     expect(byAttr(h.host, MAIL_CHAT_DOOR_TEST_ATTR).flatMap((section) => allText(section).match(/\bask: ping\b/g) ?? []))
       .toEqual(['ask: ping']);
@@ -742,6 +751,93 @@ describe('Email chat drafts during background reads', () => {
 });
 
 describe('the test round trip', () => {
+  it('uses the saved prefix, keeps a failed test separate from a successful recent email and retries the same code', async () => {
+    const h = mount({ settings: ON });
+    await flush();
+    const prefix = one(h.host, MAIL_CHAT_DOOR_PREFIX_ATTR);
+    prefix.value = 'draft:';
+    prefix.dispatchEvent({ type: 'input' });
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    const code = 'abd2345600001234';
+    expect(one(h.host, 'data-recued-mail-chat-door-test-subject').textContent).toBe(`ask: ping ${code}`);
+    h.runRecent.mockRejectedValueOnce(new Error('offline'));
+    await h.tick();
+    expect(allText(h.host)).toContain('Retry to check the same email');
+    const sent = request({ state: 'proven', chat: 'admitted', answer: 'sent' });
+    h.runRecent.mockResolvedValueOnce({
+      requests: [sent], test: { status: 'watching', code, request: { ...sent, answer: 'failed' } },
+    });
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    expect(h.runRecent.mock.calls.at(-1)?.[0]?.test).toEqual({
+      chat_mailbox: ON.chat_mailbox, chat_address: ON.chat_address, ask_prefix: 'ask:', code,
+    });
+    expect(allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR))).toContain('The answer could not be sent');
+    expect(allText(one(h.host, MAIL_CHAT_DOOR_RECENT_ATTR))).toContain('Answer sent');
+    expect(one(h.host, MAIL_CHAT_DOOR_PREFIX_ATTR)).toBe(prefix);
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('never claims a historical email after a failed start or on an older server', async () => {
+    const history = [request({ state: 'proven', chat: 'admitted', answer: 'sent' })];
+    const h = mount({ settings: ON, recent: () => history });
+    await flush();
+    h.runRecent.mockRejectedValueOnce(new Error('offline'));
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    const status = () => allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR));
+    expect(status()).toContain('Could not start');
+    expect(status()).not.toContain('Answer sent');
+    h.runRecent.mockResolvedValueOnce({ requests: history });
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    expect(status()).toContain('only show recent emails');
+    expect(status()).not.toContain('Answer sent');
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('ignores a response stopped in flight and offers a fresh attempt on expiry', async () => {
+    const h = mount({ settings: ON });
+    await flush();
+    let finish!: (result: MailChatDoorRecentResult) => void;
+    h.runRecent.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    expect(byAttr(h.host, 'data-recued-mail-chat-door-test-subject')).toHaveLength(0);
+    one(h.host, 'data-recued-mail-chat-door-test-stop').click();
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    finish({ requests: [], test: { status: 'expired' } });
+    await flush();
+    expect(allText(h.host)).toContain('Waiting for your email');
+    await h.tick(MAIL_CHAT_TEST_TTL_MS);
+    expect(allText(h.host)).toContain('This test has ended');
+    expect(h.timers).toHaveLength(0);
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    expect(h.runRecent.mock.calls.at(-1)?.[0]?.test.code).toBeUndefined();
+    expect(allText(h.host)).toContain('Waiting for your email');
+  });
+
+  it('discards a delayed poll and its history after the chat mailbox changes', async () => {
+    const h = mount({ settings: ON });
+    await flush();
+    one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
+    await flush();
+    let finish!: (result: MailChatDoorRecentResult) => void;
+    h.runRecent.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await h.tick();
+    h.serve(current => ({ ...current, chat_mailbox: 'other', chat_address: 'other@chat.example' }));
+    await h.panel.refresh();
+    const old = request({ state: 'proven', chat: 'admitted', answer: 'sent' });
+    finish({ requests: [old], test: { status: 'watching', code: 'abd2345600001234', request: old } });
+    await flush();
+    expect(allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR))).toContain('other@chat.example');
+    expect(allText(h.host)).not.toContain('Answer sent');
+    expect(byAttr(h.host, MAIL_CHAT_DOOR_RECENT_ATTR)).toHaveLength(0);
+    expect(h.timers).toHaveLength(0);
+  });
+
   it('shows each step as the door saw it, and stops watching once it settles', async () => {
     let requests: MailChatDoorRecentRequest[] = [request({ arrived_at: AT - 60_000, state: 'proven', chat: 'admitted', answer: 'sent', answered_at: AT - 30_000 })];
     const h = mount({ settings: ON, recent: () => requests });
@@ -779,7 +875,7 @@ describe('the test round trip', () => {
     await flush();
     await h.tick(MAIL_CHAT_DOOR_TEST_HINT_MS);
     expect(allText(h.host)).toContain(
-      'Nothing has arrived yet. Check it went to recued@chat.example, and that its subject begins with “ask:”.');
+      'No match yet. Check the sender, destination and full subject, including the code.');
     requests = [request({ arrived_at: AT + 1_000, state: 'ignored', reason: 'not_addressed' })];
     await h.tick();
     expect(byAttr(h.host, MAIL_CHAT_DOOR_TEST_STEP_ATTR).map((step) => step.textContent)[1])
@@ -794,7 +890,7 @@ describe('the test round trip', () => {
     });
     await flush();
     const words = allText(one(h.host, MAIL_CHAT_DOOR_RECENT_ATTR));
-    expect(words).toContain('09:31 · me@owner.example · Not answered: the email chat is paused.');
+    expect(words).toContain('09:31 me@owner.example Not answered: the email chat is paused.');
   });
 });
 
@@ -814,7 +910,7 @@ describe('D-318 step 8 — addresses Recued does not read', () => {
     await flush();
     expect(h.runCheck).toHaveBeenCalledWith({ chat_mailbox: CHAT, owner_mailboxes: [] });
     expect(h.sets).toEqual([{ chat_mailbox: CHAT, owner_mailboxes: [] }]);
-    expect(allText(h.host)).toContain('but no address can write to it yet: add one below');
+    expect(allText(h.host)).toContain('Add and confirm a sender below before testing');
     expect(one(h.host, MAIL_CHAT_DOOR_ENROL_ATTR)).toBeDefined();
   });
 
@@ -852,7 +948,7 @@ describe('D-318 step 8 — addresses Recued does not read', () => {
     // Settled: it stops looking.
     expect(h.timers).toEqual([]);
     // It can write now.
-    expect(allText(h.host)).toContain(`Write to recued@chat.example from me@owner.example or ${ME}.`);
+    expect(allText(h.host)).toContain(`Write from me@owner.example or ${ME}`);
   });
 
   it('refuses what is not an address without asking the server', async () => {
@@ -893,9 +989,10 @@ describe('D-318 step 8 — addresses Recued does not read', () => {
     await flush();
     // Microsoft's stamp names no checker.
     expect(allText(h.host)).toContain('must pass the sender check by Microsoft.');
-    expect(allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR))).toContain(`From ${ME}, send an email to recued@chat.example`);
+    expect(allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR))).toContain(`Write from ${ME}`);
     one(h.host, MAIL_CHAT_DOOR_TEST_START_ATTR).click();
     await flush();
+    expect(allText(one(h.host, MAIL_CHAT_DOOR_TEST_ATTR))).toContain(`From ${ME}, send an email to recued@chat.example`);
     requests = [request({ from: ME, arrived_at: AT + 1 })];
     await h.tick();
     expect(byAttr(h.host, MAIL_CHAT_DOOR_TEST_STEP_ATTR).map((step) => step.textContent)).toContain('Checking who sent it…');
@@ -922,7 +1019,7 @@ describe('D-318 step 8 — addresses Recued does not read', () => {
     const h = mount({ settings: before as MailChatDoorSettings });
     await flush();
     expect(h.host.getAttribute(MAIL_CHAT_DOOR_STATE_ATTR)).toBe('on');
-    expect(allText(h.host)).toContain('Email chat is on. Write to recued@chat.example from me@owner.example.');
+    expect(allText(h.host)).toContain('Write from me@owner.example');
     expect(byAttr(h.host, MAIL_CHAT_DOOR_ENROL_ATTR)).toEqual([]);
     expect(h.timers).toEqual([]);
   });

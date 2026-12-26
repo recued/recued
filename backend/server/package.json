@@ -1,6 +1,6 @@
 {
   "name": "@recued/server",
-  "version": "26.12.14",
+  "version": "26.12.26",
   "description": "Personal automation server — data warehouse + scheduler + MCP host",
   "license": "AGPL-3.0-only",
   "homepage": "https://recued.com",
@@ -83,14 +83,18 @@
     "@recued/storage-gate": "*",
     "@recued/transforms": "*",
     "@recued/transport": "*",
+    "@recued/ui-shared": "*",
     "@recued/warehouse-events": "*",
     "@types/mailparser": "^3.4.6",
+    "@types/sax": "1.2.7",
     "@types/ws": "^8.18.1",
     "@zone-eu/mailsplit": "^5.4.14",
     "aws4fetch": "^1.0.20",
     "better-sqlite3": "^12.8.0",
     "esbuild": "^0.28.2",
     "mailparser": "^3.9.8",
-    "postject": "^1.0.0-alpha.6"
+    "parse5": "8.0.1",
+    "postject": "^1.0.0-alpha.6",
+    "sax": "1.6.1"
   }
 }

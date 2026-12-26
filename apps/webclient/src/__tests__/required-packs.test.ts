@@ -49,23 +49,21 @@ describe('recipeRequiredPacks', () => {
 });
 
 const roster: DepPackInfo[] = [
-  { slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', installed: true, requires: ['read_connection_hubspot'], service_kind: 'entity_platform' },
-  { slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, requires: ['install_bulk_pack', 'read_connection_salesforce'], service_kind: 'entity_platform' },
+  { slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', installed: true, service_kind: 'entity_platform' },
+  { slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, service_kind: 'entity_platform' },
 ];
 
 describe('resolveRecipeDeps / missingDeps', () => {
-  it('joins required packs against the roster (installed + name + requires + type)', () => {
+  it('joins required packs against the roster (installed + name + type)', () => {
     const resolved = resolveRecipeDeps(recipeRequiredPacks(recipe(['recued-core.hubspot', 'recued-core.salesforce'])), roster);
     expect(resolved).toHaveLength(2);
     const hs = resolved.find((d) => d.pack === 'hubspot')!;
-    expect(hs).toMatchObject({ name: 'HubSpot', installed: true, known: true, service_kind: 'entity_platform' });
-    expect(hs.requires).toEqual(['read_connection_hubspot']);
+    expect(hs).toMatchObject({ name: 'HubSpot', installed: true, service_kind: 'entity_platform' });
   });
 
-  it('marks a pack not in the roster as unknown + not-installed (marketplace-only edge)', () => {
+  it('names a pack not in the roster by its slug, not installed (marketplace-only edge)', () => {
     const resolved = resolveRecipeDeps(recipeRequiredPacks(recipe(['acme.thirdparty'])), roster);
-    expect(resolved[0]).toMatchObject({ pack: 'thirdparty', name: 'thirdparty', known: false, installed: false });
-    expect(resolved[0].requires).toEqual([]);
+    expect(resolved[0]).toMatchObject({ pack: 'thirdparty', name: 'thirdparty', installed: false });
   });
 
   it('missingDeps returns only the not-installed ones', () => {
@@ -76,15 +74,5 @@ describe('resolveRecipeDeps / missingDeps', () => {
   it('preserves the pinned min_version through resolution', () => {
     const resolved = resolveRecipeDeps(recipeRequiredPacks(recipe(['recued-core.salesforce@4'])), roster);
     expect(resolved[0].min_version).toBe(4);
-  });
-
-  it('carries a known pack manifest through (drives the co-install grant picker); unknown packs have none', () => {
-    const manifest = { manifest_version: 2, slug: 'hubspot', publisher: 'recued-core', name: 'HubSpot', description: '', version: 1, recipes: [], requires: [], tags: [] } as unknown as DepPackInfo['manifest'];
-    const withManifest: DepPackInfo[] = [{ ...roster[0], manifest }];
-    const [hs] = resolveRecipeDeps(recipeRequiredPacks(recipe(['recued-core.hubspot'])), withManifest);
-    expect(hs.manifest).toBe(manifest);
-    // An unknown (not-in-roster) dep carries no manifest → no picker.
-    const [unknown] = resolveRecipeDeps(recipeRequiredPacks(recipe(['acme.thirdparty'])), withManifest);
-    expect(unknown.manifest).toBeUndefined();
   });
 });

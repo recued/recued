@@ -51,6 +51,7 @@ import { createCustomerPaymentReceiptService,type CustomerPaymentReceiptService 
 import type { AuditLogStore } from '@recued/storage';
 import type { NotificationBlock } from '@recued/notification';
 import type { TrustFooterDeploymentMode } from '@recued/contracts';
+import { createDocumentArrivalNotice } from '../../reception-document-arrivals.js';
 import { createReceptionTurnedAwayNotice } from '../../reception-turned-away-notice.js';
 import type { EventBus } from '../../events/bus.js';
 import type { KeyManager } from '../../key-manager.js';
@@ -533,7 +534,7 @@ export const composeReceptionSubstrate = async (
       fireImmediate: true, tick: async () => {
         if (!receptionKeyProvider() || receptionSweepsPaused()) return;
         await getQuoteSignoffReminderService().sweep(
-          message => deps.executeDeps!.preflightNotifier!.notify({ ...message, link_url: '#reception/signoffs' }),
+          message => deps.executeDeps!.preflightNotifier!.notify(message),
           at => shouldSuppressForQuietHours({ policy: quietHours.read(), instant: at,
             timeZone: resolveServerTimeZone(zone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
         );
@@ -556,7 +557,7 @@ export const composeReceptionSubstrate = async (
       fireImmediate: true, tick: async () => {
         if (!receptionKeyProvider() || receptionSweepsPaused()) return;
         await getQuoteCompletionReminderService().sweep(
-          message => deps.executeDeps!.preflightNotifier!.notify({ ...message, link_url: '#reception/jobs' }),
+          message => deps.executeDeps!.preflightNotifier!.notify(message),
           at => shouldSuppressForQuietHours({ policy: quietHours.read(), instant: at,
             timeZone: resolveServerTimeZone(zone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
         );
@@ -596,7 +597,7 @@ export const composeReceptionSubstrate = async (
     deps.backgroundServices.registerInterval({ name: 'customer-account-payment-reminders',intervalMs: 60_000,fireImmediate: true,tick: async () => {
       if (!receptionKeyProvider() || receptionSweepsPaused()) return;
       await getCustomerAccountPaymentReminderService().sweep(
-        message => deps.executeDeps!.preflightNotifier!.notify({ ...message,link_url: '#reception/jobs' }),
+        message => deps.executeDeps!.preflightNotifier!.notify(message),
         at => shouldSuppressForQuietHours({ policy: quietHours.read(),instant: at,
           timeZone: resolveServerTimeZone(zone.read(),Intl.DateTimeFormat().resolvedOptions().timeZone) }),
       );
@@ -633,7 +634,7 @@ export const composeReceptionSubstrate = async (
       fireImmediate: true, tick: async () => {
         if (!receptionKeyProvider() || receptionSweepsPaused()) return;
         await getQuotePaymentReminderService().sweep(
-          message => deps.executeDeps!.preflightNotifier!.notify({ ...message, link_url: '#reception/jobs' }),
+          message => deps.executeDeps!.preflightNotifier!.notify(message),
           at => shouldSuppressForQuietHours({ policy: quietHours.read(), instant: at,
             timeZone: resolveServerTimeZone(zone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
         );
@@ -653,8 +654,8 @@ export const composeReceptionSubstrate = async (
   const getCustomerJobTimelineService = getQuoteSignoffService && getQuoteCompletionService && getCustomerPaymentCorrectionService && getCustomerInvoiceCreditService && getCustomerRefundService && deps.db && deps.recordsStore
     ? () => jobTimeline ??= createCustomerJobTimelineService({ db: deps.db!,records: deps.recordsStore!,codec: createPreapprovalCodec(receptionKeyProvider),now: Date.now,rpc: () => receptionRpcDepsBase }) : undefined;
   let receivablesAging: CustomerReceivablesAgingService | undefined;
-  const getCustomerReceivablesAgingService = getQuoteSignoffService && deps.db
-    ? () => receivablesAging ??= createCustomerReceivablesAgingService({ db: deps.db!,signoffs: getQuoteSignoffService(),codec: createPreapprovalCodec(receptionKeyProvider),now: Date.now,
+  const getCustomerReceivablesAgingService = getQuoteSignoffService && deps.db && deps.recordsStore
+    ? () => receivablesAging ??= createCustomerReceivablesAgingService({ db: deps.db!,records: deps.recordsStore!,signoffs: getQuoteSignoffService(),codec: createPreapprovalCodec(receptionKeyProvider),now: Date.now,
       timeZone: () => resolveServerTimeZone(createServerTimeZoneStore(deps.db!).read(),Intl.DateTimeFormat().resolvedOptions().timeZone) }) : undefined;
   const documentUploads = await (async () => {
     const { db, recordsStore, dropBlobStore, inboundFileCollection, blobStore, dropLinkNonceStore, attachFileDeps, executeDeps } = deps;
@@ -678,6 +679,24 @@ export const composeReceptionSubstrate = async (
     const { createFileVersionRequests } = await import('../../reception-file-version-requests.js');
     return createFileVersionRequests({ db, endpoints: registryStore, drops: dropBlobStore, files: inboundFileCollection, now: Date.now });
   })();
+  if ((documentUploads || fileVersionRequests) && deps.notifier && deps.db) {
+    const quietHours = createQuietHoursStore(deps.db);
+    const zone = createServerTimeZoneStore(deps.db);
+    const tellArrivals = createDocumentArrivalNotice({
+      ...(documentUploads ? { takeArrivals: documentUploads.takeArrivals } : {}),
+      ...(fileVersionRequests ? { takeVersions: fileVersionRequests.takeArrivals } : {}),
+      auditLog, notifier: deps.notifier, now: Date.now,
+      isQuiet: at => shouldSuppressForQuietHours({ policy: quietHours.read(), instant: at,
+        timeZone: resolveServerTimeZone(zone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
+      ...(deps.getOwnerBaseUrl ? { getPublicBaseUrl: deps.getOwnerBaseUrl } : {}),
+    });
+    deps.backgroundServices.registerInterval({ name: 'document-arrivals', intervalMs: 60_000,
+      fireImmediate: true, tick: async () => {
+        if (!receptionKeyProvider() || receptionSweepsPaused()) return;
+        await tellArrivals();
+      },
+    });
+  }
   const canReceiveDocumentUpload = (endpointId: string) => {
     const endpoint = registryStore.findById(endpointId);
     if (isFileVersionRequestEndpoint(endpoint)) return fileVersionRequests?.canReceive(endpointId) ?? false;
@@ -791,6 +810,16 @@ export const composeReceptionSubstrate = async (
       : {}),
     ...(composePropose ? { composePropose } : {}),
   };
+
+  // 2026-12-24 — a reminder about missing documents makes its own link, by the rules of one the owner shares.
+  if (documentUploads && deps.executeDeps && deps.db) {
+    const { createDocumentReminders } = await import('../../document-reminders.js');
+    const { reminderLinkDoor } = await import('../../reception-rpc-handler.js');
+    const { createMailSendClaimStore } = await import('../../storage/mail-send-claim-store.js');
+    const reminders = createDocumentReminders({ uploads: documentUploads, claims: createMailSendClaimStore(deps.db),
+      door: reminderLinkDoor(receptionRpcDepsBase), now: Date.now });
+    deps.executeDeps.getDocumentReminders = () => reminders;
+  }
 
   // D-210 A.8 slice 4b-ii — the booking-PII key stream is RETIRED here. A
   // booking's fields are sealed under the FORM-submission key below, because a
@@ -1373,7 +1402,10 @@ export const composeReceptionSubstrate = async (
       : {}),
   };
 
+  // The owner's clock can change while the server is running. Read it when a visitor gets their result.
+  const pageZone = deps.db ? createServerTimeZoneStore(deps.db) : undefined;
   const receptionPortDeps: ReceptionPortHandlerDeps = {
+    ...(pageZone ? { timeZone: () => resolveServerTimeZone(pageZone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) } : {}),
     ...(purchaseRequests ? { checkPurchaseReviewLink: purchaseRequests.checkLink, getPurchaseReviewFiles: () => purchaseRequests } : {}),
     ...(bookingIntake ? { bookingIntake } : {}),
     ...(availabilityPolls ? { availabilityPolls } : {}),

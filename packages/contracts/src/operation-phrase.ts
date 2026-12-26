@@ -23,6 +23,8 @@
  *  Salesforce opportunity", "Current a…") would cost the owner's trust in the
  *  sentence. Never widen this list to make coverage look better. */
 
+import { getVendorProvider } from './connection-vendor-providers.js';
+
 /** Action heads that read as imperatives. Composition happens only for these;
  *  everything else keeps the exact id. */
 const OPERATION_VERBS = new Set([
@@ -80,12 +82,34 @@ const CATALOG_WORD_CASING: Readonly<Record<string, string>> = {
  *  `Adobe Sign Agreement Workflows`; `hubspot-catalog` → `HubSpot`. The
  *  `-catalog` suffix is a packaging detail and never part of what the owner
  *  recognises. */
-const vendorLabel = (catalogSlug: string): string =>
-  catalogSlug.replace(/-catalog$/, '').split('-').filter(Boolean)
+export const vendorLabel = (catalogSlug: string): string =>
+  catalogSlug.replace(/-catalog$/, '').split(/[-_]/).filter(Boolean)
     .map(part => Object.hasOwn(CATALOG_WORD_CASING, part)
       ? CATALOG_WORD_CASING[part]!
       : part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ');
+
+/** What to call a sign-in: its vendor's display name; else the vendor as its
+ *  packs' own names write it (`paypal` in "Checkout Orders - PayPal" is
+ *  "PayPal", `azure-devops` in "Azure DevOps Build" is "Azure DevOps"); else the
+ *  vendor's own words (`openai_admin` is "OpenAI Admin"), else the slot. Found by
+ *  a visual pass: the grid read "paypal · 3 connections" beside "HubSpot · 2
+ *  connections". */
+export const signInLabel = (vendor: string | undefined, slot: string, packNames: readonly string[]): string => {
+  if (vendor === undefined) return slot;
+  const provider = getVendorProvider(vendor)?.display_name;
+  if (provider !== undefined && provider.length > 0) return provider;
+  const letters = [...vendor.replace(/[^a-z0-9]/gi, '')];
+  if (letters.length > 0) {
+    // The vendor's letters, one separator allowed between any two of them.
+    const pattern = new RegExp(`\\b${letters.join('[\\s._-]?')}\\b`, 'i');
+    for (const name of packNames) {
+      const found = pattern.exec(name)?.[0];
+      if (found !== undefined) return found;
+    }
+  }
+  return vendorLabel(vendor) || vendor;
+};
 
 /** Compose an owner-facing phrase, or return `operation_id` unchanged when the
  *  identifier does not carry a recognisable verb + entity. */

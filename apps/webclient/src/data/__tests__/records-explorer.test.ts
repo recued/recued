@@ -9,12 +9,14 @@ import type {
   RecordsSchemaSnapshot,
 } from '@recued/contracts';
 import { RECORDS_QUOTA_NO_LIMIT } from '@recued/contracts';
+import { formatClientDateTime, formatExactDateTime } from '@recued/ui-shared';
 import { bootstrapDataRoute } from '../bootstrap-data-route.js';
 import { initialRecordsBrowseState } from '../records-view-controls.js';
 import {
   RECORDS_EXPLORER_STYLES,
   RECORDS_KIND_PANEL_ATTR,
   renderRecordsExplorer,
+  renderTriggeredRun,
   type RecordsExplorerState,
 } from '../records-explorer.js';
 
@@ -33,6 +35,21 @@ const schema: RecordsSchemaSnapshot = {
     },
   },
 };
+
+describe('a recipe a change started', () => {
+  const started = (last_attempt?: { outcome: 'skipped' | 'awaiting_approval'; run_id?: string }) =>
+    renderTriggeredRun({ recipe_id: 'stamp-decision-review', status: 'delivered', ...(last_attempt ? { last_attempt } : {}) });
+
+  it('opens the run it started, one that found nothing to do included', () => {
+    expect(started({ outcome: 'skipped', run_id: 'run-1' })).toMatch(/· Skipped <a href="[^"]*run-1[^"]*">Open run<\/a>/);
+    expect(started({ outcome: 'awaiting_approval', run_id: 'run-2' })).toMatch(/· Paused for approval <a href="[^"]*run-2/);
+  });
+
+  it('and offers none where the recipe never ran', () => {
+    expect(started({ outcome: 'skipped' })).toBe('<code>stamp-decision-review</code> · Skipped');
+    expect(started()).toBe('<code>stamp-decision-review</code> · Delivered');
+  });
+});
 
 const namespace = (publisher: string): RecordsNamespaceView => ({
   owner: { publisher, pack_slug: 'same-board' },
@@ -975,5 +992,62 @@ describe('what runs nobody watched made or changed', () => {
   it('says nothing for a record no such run touched', () => {
     expect(renderRecordsExplorer(state({ detail: record }))).not.toContain('data-records-made-or-changed');
     expect(renderRecordsExplorer(state({ detail: record, madeOrChanged: [] }))).not.toContain('data-records-made-or-changed');
+  });
+});
+
+describe('a kind whose names are hidden in the list', () => {
+  // A client's document request, as the shipped pack declares it: every name on it is personal, its id included.
+  const at = (iso: string) => `<time datetime="${iso}" title="${formatExactDateTime(iso)}">${formatClientDateTime(iso)}</time>`;
+  const field = (key: string, privacy?: string, kind = 'string') => ({ key, slot: key, kind, required: false, ...(privacy ? { privacy } : {}) });
+  const requestSchema = { decimal_scale: 4, entities: { request: { kind: 'request', fields: [
+    field('id', 'external_id', 'id'), field('endpoint_ref', 'external_id'), field('client_name', 'name'), field('client_email', 'email'),
+    field('matter', 'content'), field('status'), field('note', 'content'), field('opened_at', undefined, 'datetime'), field('due_at', undefined, 'datetime'),
+  ] } } } as unknown as RecordsSchemaSnapshot;
+  const request = (id: string, name: string, opened_at: string, due_at?: string) => ({ id, endpoint_ref: `ref-${id}`, client_name: name,
+    client_email: `${name.toLowerCase()}@example.test`, matter: 'Tax 2026', status: 'open', note: 'Hello', opened_at, ...(due_at ? { due_at } : {}),
+    _record: { entity: 'request', version: 1, revision: 1, created_at: 1_800_000_000_000, updated_at: 1_800_000_000_100 } }) as unknown as RecordsFriendlyRecord;
+  const ana = request('5f0c9e11aa', 'Ana', '2026-12-20T18:03:27.000Z', '2026-12-30T00:00:00.000Z');
+  const ben = request('77d1b2c3ee', 'Ben', '2026-12-21T09:40:00.000Z');
+  const shown = (layout: Parameters<typeof renderRecordsExplorer>[2], over: Parameters<typeof state>[0] = {}) => {
+    const base = state();
+    return renderRecordsExplorer(state({ selectedNamespace: { ...base.selectedNamespace!, schema: requestSchema },
+      kinds: [{ kind: 'request', rows: 2, payload_bytes: 42 }], selectedKind: 'request', records: [ana, ben], ...over }), '', layout);
+  };
+  const read = (html: string) => html.replace(/<[^>]*>/gu, ' ').replace(/\s+/gu, ' ');
+  const note = 'Names and other personal details are hidden in this list. Open a record to see them.';
+
+  it.each([['on a phone', { compact: true }], ['beside an open record', { inspector: {} }], ['as a table', {}]] as const)(
+    'tells two of them apart %s, and prints neither a name nor an id', (_where, layout) => {
+      const html = shown(layout, 'inspector' in layout ? { detail: ben } : {});
+      const from = html.indexOf(note);
+      const list = html.slice(from, html.indexOf('inspector' in layout ? 'records-detail--inspector' : '</section>', from));
+      expect(list).toContain(note);
+      expect(list).toContain(at('2026-12-20T18:03:27.000Z'));
+      expect(list).toContain(at('2026-12-21T09:40:00.000Z'));
+      expect(list).toContain('Dec 30, 2026');
+      expect(read(list)).not.toMatch(/5f0c9e11aa|77d1b2c3ee|Ana|Ben|Tax 2026|example\.test/u);
+    });
+
+  it('labels the word it leads with, and says the same to a screen reader', () => {
+    const html = shown({ compact: true });
+    expect(html).toContain('<strong><b>Status</b> open</strong>');
+    expect(html).toContain(`aria-description="Status open · Opened at ${formatClientDateTime(ana.opened_at as string)} · Due at Dec 30, 2026"`);
+  });
+
+  it('heads the open record with its own name, and prints its times to be read', () => {
+    const detail = shown({ inspector: {} }, { detail: ana }).split('records-detail--inspector')[1]!;
+    expect(detail).toContain('<h3 id="records-detail-title" tabindex="-1">Ana</h3>');
+    expect(detail).toContain(`<dd>${at('2026-12-20T18:03:27.000Z')}</dd>`);
+    expect(detail.slice(0, detail.indexOf('<pre>'))).not.toMatch(/>[^<]*\d{4}-\d\d-\d\dT\d\d:/u);
+    expect(shown({ inspector: {} }, { detail: { ...ana, matter: null } as unknown as RecordsFriendlyRecord })).toContain('<dd>—</dd>');
+  });
+
+  it('keeps a named record as it was: its name, its id small, and no note where only other details are hidden', () => {
+    const named = renderRecordsExplorer(state(), '', { compact: true });
+    expect(named).toContain('<strong>Prepare quote</strong>');
+    expect(named).toContain('<small>job-1</small>');
+    expect(named).toContain('aria-description="Prepare quote"');
+    expect(schema.entities.job!.fields.some(one => one.privacy)).toBe(true);
+    expect(named).not.toContain(note);
   });
 });

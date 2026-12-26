@@ -351,73 +351,6 @@ export const WEBCLIENT_POLISH_STYLES = `
   [data-recued-webclient-shell] [data-recued-webclient-content] .oauth-apps :is(.oauth-app-usage, .oauth-app-renewal, .oauth-permissions) button { width: 100%; margin: 4px 0; padding: 6px 8px; }
   [data-recued-webclient-shell] [data-recued-webclient-content] .oauth-apps :is(.oauth-app-usage [role="group"], [data-permission-group], [data-permission-cleanup-preview], [data-permission-cleanup-task]) { padding: 12px; }
 }
-/* Identity settings share caption tracks and the setup control scale. */
-[data-recued-webclient-shell] [data-recued-webclient-content] :is([data-recued-settings-section="account"], [data-recued-settings-section="servers"]) { --wc-control-h: 40px; gap: 16px; font-size: 13px; line-height: 1.5; }
-[data-recued-webclient-shell] [data-recued-webclient-content] :is([data-recued-settings-section="account"], [data-recued-settings-section="servers"]) > h2 { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.3; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] { gap: 16px; min-width: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-card { min-width: 0; padding: 16px; gap: 12px; border-radius: var(--wc-radius-lg, 14px); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] h3 { font-size: 16px; font-weight: 600; line-height: 1.4; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-kv, .account-bind-pro-item) { display: grid; grid-template-columns: 160px minmax(0, 1fr); align-items: start; gap: 4px 12px; min-width: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-k, .account-bind-pro-label) { min-width: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-v, .account-bind-pro-value) { min-width: 0; overflow-wrap: anywhere; word-break: normal; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-pro-value, .account-bind-pro-state, .account-bind-pro-detail, .account-bind-dashboard-inline) { grid-column: 2; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-pro-items { gap: 12px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-conflict { padding: 12px; gap: 12px; border-radius: var(--wc-radius, 9px); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-actions { gap: 8px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(button, .account-bind-dashboard-link) { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: var(--wc-control-h, 40px); padding: 6px 12px; border-radius: var(--wc-radius, 9px); font-size: 12px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-card > .account-bind-dashboard-link { align-self: flex-start; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .rx-btn-primary { color: var(--on-accent); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-panel] { gap: 16px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-row] { padding: 16px; border-radius: var(--wc-radius-lg, 14px); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] .server-address-name { font-size: 16px; font-weight: 600; line-height: 1.4; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] :is(.server-address-caption, .server-address-field > span) { font-size: 12px; line-height: 1.5; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] .server-address-field { gap: 6px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-input] { height: var(--wc-control-h, 40px); min-height: var(--wc-control-h, 40px); padding: 0 10px; border-radius: var(--wc-radius, 9px); font-size: 13px; line-height: 1.4; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] .server-address-actions { gap: 8px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-row] button { min-height: var(--wc-control-h, 40px); padding: 6px 12px; border-radius: var(--wc-radius, 9px); font-size: 12px; line-height: 1.4; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-status] { border-radius: var(--wc-radius, 9px); font-size: 13px; line-height: 1.5; }
-@media (max-width: 640px) {
-  [data-recued-webclient-shell] [data-recued-webclient-content] :is([data-recued-settings-section="account"], [data-recued-settings-section="servers"]) { --wc-control-h: 44px; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-card,
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-settings-section="servers"] [data-server-address-row] { padding: 12px; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-kv, .account-bind-pro-item) { grid-template-columns: minmax(0, 1fr); }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] :is(.account-bind-pro-value, .account-bind-pro-state, .account-bind-pro-detail, .account-bind-dashboard-inline) { grid-column: auto; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-actions { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-account-binding-panel] .account-bind-card > .account-bind-dashboard-link { align-self: stretch; }
-}
-/* Backup forms keep the same label track even when a time or count control is
-   shorter than a storage selector. Native disclosures and file controls stay native. */
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] { --wc-control-h: 40px; gap: 16px; font-size: 13px; line-height: 1.5; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] > h2 { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.3; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] h3 { margin: 0 0 12px; font-size: 16px; font-weight: 600; line-height: 1.4; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] :is([data-backup-card], [data-unattended-backups], [data-backup-history-card]) { padding: 16px; margin-block: 16px; border-radius: var(--wc-radius-lg, 14px); min-width: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-backup-card] { margin-block: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-unattended-backups] { margin-top: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-backup-disclosure] { margin-block: 16px; border-radius: var(--wc-radius, 9px); min-width: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-backup-disclosure] > summary { padding: 10px 12px; font-size: 13px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-backup-disclosure-body] { padding: 0 12px 12px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-backup-disclosure="tools"] [data-backup-disclosure-body] > div + div { padding-top: 16px; margin-top: 16px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-remote-backups] label:has(> :is(select, input:not([type="checkbox"]))) { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: center; gap: 6px 12px; margin-block: 12px; min-width: 0; font-size: 12px; line-height: 1.5; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-remote-backups] :is(select, input:not([type="checkbox"])) { width: 100%; min-width: 0; max-width: 100%; min-height: var(--wc-control-h, 40px); padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); font-size: 13px; line-height: 1.4; background: var(--surface); color: var(--fg); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-remote-backups] :is(input[type="number"], input[type="time"]) { max-width: 12rem; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] label:has(> input[type="checkbox"]) { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 8px; min-height: var(--wc-control-h, 40px); margin-block: 8px; font-size: 13px; line-height: 1.5; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] input[type="checkbox"] { grid-column: 1; grid-row: 1; width: 18px; min-width: 18px; height: 18px; min-height: 18px; padding: 0; margin: 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] button { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: var(--wc-control-h, 40px); padding: 6px 12px; border-radius: var(--wc-radius, 9px); font-size: 12px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] .rx-btn-primary { color: var(--on-accent); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] :is([data-archive-import-check], [data-archive-import-dismiss]) { margin: 4px 8px 4px 0; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] .archive-backup-block { gap: 12px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] .archive-backup-field { gap: 6px; }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] :is(.archive-backup-manifest, textarea, .archive-backup-field input[type="text"]) { border-radius: var(--wc-radius, 9px); }
-[data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] .archive-backup-actions { flex-wrap: wrap; gap: 8px; }
-@media (max-width: 640px) {
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] { --wc-control-h: 44px; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] :is([data-backup-card], [data-unattended-backups], [data-backup-history-card]) { padding: 12px; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-remote-backups] label:has(> :is(select, input:not([type="checkbox"]))) { grid-template-columns: minmax(0, 1fr); }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] [data-remote-backups] :is(input[type="number"], input[type="time"]) { max-width: 100%; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] button { width: 100%; margin: 4px 0; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] :is([data-archive-import-check], [data-archive-import-dismiss]) { margin: 4px 0; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-backup-workspace] .archive-backup-actions > button { margin: 0; }
-}
 /* Authentication choices share tracks rather than taking their widths from
    their labels. Component variants still own selected and busy states. */
 [data-recued-webclient-shell] [data-recued-webclient-content] .auth-management {
@@ -1610,7 +1543,6 @@ export const WEBCLIENT_POLISH_STYLES = `
   }
   html[data-recued-owner-surface] [data-recued-logs-route] :is(.logs-inline-link, .logs-row-links a, .logs-detail-meta a),
   html[data-recued-owner-surface] [data-recued-seller-page] :is([data-recued-seller-back], [data-recued-seller-collection-item-link]),
-  html[data-recued-owner-surface] [data-recued-account-binding-panel] .account-bind-dashboard-inline,
   html[data-recued-owner-surface] .memory-row-run-link,
   html[data-recued-owner-surface] [data-recued-tool-call-link] {
     min-height: 44px;

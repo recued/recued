@@ -11,7 +11,7 @@ import {
   type SpreadsheetImportDeclaration,
   type VariableDefault,
 } from '@recued/contracts';
-import { e, renderVariableWidget, toWidgetShape } from '@recued/ui-shared';
+import { e, labelHtml, renderVariableWidget, toWidgetShape } from '@recued/ui-shared';
 
 import {
   DELIMITER_CANDIDATES,
@@ -206,8 +206,7 @@ const renderColumnRow = (
       : '';
   return `<div class="sheet-import-map-row" ${SHEET_IMPORT_ROW_ATTR}="${e(variable)}"${
     problem === undefined ? '' : ' data-problem="true"'}>
-    <label class="sheet-import-map-label" for="${e(id)}">${e(variableLabel(variable, def))}${
-      optional ? '<span class="var-optional">optional</span>' : ''}</label>
+    <label class="sheet-import-map-label" for="${e(id)}">${labelHtml({ label: variableLabel(variable, def), optional })}</label>
     <select id="${e(id)}" class="sheet-import-select" ${SHEET_IMPORT_COLUMN_ATTR}="${e(variable)}"${
       problem === undefined ? '' : ` aria-invalid="true" aria-describedby="${e(id)}-problem"`}>${options}</select>
     <div class="sheet-import-map-notes">${sampleLine}${sourceNote}${problem === undefined

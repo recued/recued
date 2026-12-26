@@ -10,7 +10,7 @@
  *    body_text > 64 KB → CAS blob via `blob_hash` (not FTS-indexed).
  *
  *  Hot fields (hand-specified per D-106 #2; no auto-promotion):
- *    { from, to, cc, subject, thread_id, folder, direction, is_read,
+ *    { from, to, cc, subject, thread_id, folder, direction, came_in?, is_read,
  *      has_attachments, labels?, message_id, rfc_message_id?,
  *      reconciliation_id? }
  *
@@ -32,6 +32,9 @@ import { readConfinedTempBytes } from '../../execution/run-scratch.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { MAIL_RFC_MESSAGE_ID_HOT_FIELD } from './mail-twin-resolver.js';
+import type { OwnSentFiles } from './own-sent-files.js';
+import { storedReplyAutomation } from './reply-automation.js';
+import { withoutWithheld } from './withheld-text.js';
 import type Database from 'better-sqlite3';
 import type { StorageGate } from '@recued/storage-gate';
 import type { ActivityEntry, AuditLogStore } from '@recued/storage';
@@ -99,6 +102,7 @@ import {
   type MailMutationResult,
   type InitialScanProgress,
   type MailStoredIds,
+  type MailStoredLabelled,
   type MailStoredMessage,
   type MailStoredMessages,
   type MailSyncOutcome,
@@ -107,6 +111,7 @@ import {
 // The auth-vs-transient discriminant for `classifySyncFailure`. Same module the
 // providers throw from, so the classification cannot drift from the thrower.
 import { OAuthError } from './oauth.js';
+import { provedNotSent } from './unanswered-send.js';
 import {
   createCollectionTable,
   INLINE_CUTOFF_BYTES,
@@ -114,6 +119,7 @@ import {
   type CollectionTable,
 } from '../table.js';
 import { createCollectionEmitter } from '../events.js';
+import { createRecentErrors, errorsHealth } from '../recent-errors.js';
 import {
   createCollectionRetention,
   type CollectionRetention,
@@ -146,6 +152,8 @@ import {
   MAIL_SENT_RECONCILIATION_MAX_ATTACHMENT_BYTES,
   normalizeRfcMessageId,
   mailReplyParentId,
+  mailSenderName,
+  MAIL_SENDER_NAME_FIELD,
   type MailProvider,
 } from './provider.js';
 import {
@@ -165,6 +173,9 @@ export interface MailCollectionConfig {
   /** D-413 slice 3 — where the mailbox's history starts (its year setting): a date (unix-ms), or `'all'` for all mail.
    *  Absent on a mailbox enrolled before slice 3, which keeps its window of `backfill_days` counted back from now. */
   history_from?: number | 'all';
+  /** 2026-12-24 — when the owner had the sent mail of a mailbox that read its inbox alone brought in (unix-ms). What they
+   *  sent before then is old mail whenever it is read, never news. */
+  sent_mail_since?: number;
 }
 
 export interface MailInboundFileIngestor {
@@ -181,6 +192,8 @@ export interface MailInboundAttachmentDeps {
   attach: MailAttachFileFn;
   attachDeps: AttachFileDeps;
   authored_by?: string;
+  /** D-417 — the files Recued itself sent. Absent: no email that came in is known as a copy of one it sent. */
+  ownSentFiles?: OwnSentFiles;
 }
 
 /** D-315 — an attachment the ingest materialized into `data.file`. */
@@ -229,6 +242,26 @@ export interface MailUpsertContext {
    *  ingest failed is absent (the failure is a collection error already). */
   readonly attachments: readonly MailUpsertAttachment[];
 }
+
+/** D-348 — how rows left the mailbox (`onRecordsRemoved`). A row the provider reported gone (deleted, Gmail's Trash
+ *  included, or moved out of the folders read) or the owner deleted here can come back, restored or moved back or
+ *  fetched again by a later change; its Message-ID says it is the same email then. */
+export interface MailRecordsRemoval {
+  /** The owner's purge by date, in Storage (D-403): fetched again, a copy is `relisted`, never news. */
+  readonly purged?: true;
+  /** Each removed row's Message-ID as stored (`rfc_message_id`, normalized), by record id, where it had one. */
+  readonly message_ids?: Readonly<Record<string, string>>;
+}
+
+/** D-348 — rows that went any way but the owner's purge, with the Message-ID each had. */
+const removalOf = (rows: readonly CollectionRecord[]): MailRecordsRemoval => {
+  const message_ids: Record<string, string> = {};
+  for (const row of rows) {
+    const id = row.hot_fields.rfc_message_id;
+    if (typeof id === 'string' && id.length > 0) message_ids[row.record_id] = id;
+  }
+  return { message_ids };
+};
 
 /** D-315 — a row that landed for the first time, before its attachments are
  *  fetched: what a hook needs to record that it is news, so a stop or a crash
@@ -305,8 +338,10 @@ export interface CreateMailCollectionOptions {
    *  collection's `delete`, or retention (age or storage pressure). Called
    *  once the rows are gone; what was derived from them goes too (a mail
    *  fact follows its email, ruling 29). Errors are swallowed via
-   *  `bumpError`, like `onMessageUpserted`. */
-  onRecordsRemoved?: (slug: string, record_ids: readonly string[]) => void;
+   *  `bumpError`, like `onMessageUpserted`. D-348: `removal` says how they
+   *  went, with each one's Message-ID, so an email read here that comes back
+   *  is not news. */
+  onRecordsRemoved?: (slug: string, record_ids: readonly string[], removal?: MailRecordsRemoval) => void;
   onBeforeRetention?: (slug: string, cutoff: number) => void | Promise<void>;
   /** D-315 — a row re-keyed by a provider-verified move (IMAP and Graph
    *  mint a new id on move): the message is the same, only its id changed. */
@@ -427,6 +462,33 @@ export const resolveMailMessageDirection = (
   return 'unknown';
 };
 
+/** What an email's row keeps of who sent it. `direction` reads `outbound` for the sender line alone, which is anyone's to
+ *  write, so one that came in to the mailbox says so too (`came_in`): the mailbox filed it as incoming, or a server that
+ *  handed it on left its `Received` line, which no sender can leave out. What the owner sends goes to their Sent folder
+ *  with neither, and has neither when they file it elsewhere. */
+export const mailDirectionFields = (msg: CanonicalMessage, accountEmail = ''): { direction: MailMessageDirection; came_in?: true } => {
+  const direction = resolveMailMessageDirection(msg, accountEmail);
+  const senderLineOnly = direction === 'outbound' && msg.direction !== 'outbound';
+  return senderLineOnly && (msg.direction === 'inbound' || msg.headers?.received !== undefined)
+    ? { direction, came_in: true } : { direction };
+};
+
+/** D-417 — whether an email, as its row says it, is one its mailbox's owner sent, or is still writing: the files in it
+ *  did not come to them. One they sent only to themself did: a scanner or a phone may send what it makes so.
+ *
+ *  ⛔ Never by the sender line of one that came in: no automation starts on a file the owner sent, so a stranger could keep
+ *  a file from the owner's virus scan by writing the owner's address there. A copy of an email Recued itself sent comes in
+ *  too, and is known by Recued's record of the send (`own-sent-files.ts`). */
+export const mailSentByOwner = (
+  email: { readonly direction?: unknown; readonly came_in?: unknown; readonly to?: unknown; readonly cc?: unknown }, accountEmail: string,
+): boolean => {
+  if (email.direction === 'draft') return true;
+  if (email.direction !== 'outbound' || email.came_in === true) return false;
+  const account = normalizeMailAddress(accountEmail);
+  const recipients = [email.to, email.cc].flatMap((list): unknown[] => (Array.isArray(list) ? list : []));
+  return recipients.length === 0 || recipients.some((address) => normalizeMailAddress(String(address)) !== account);
+};
+
 /** Compose the FTS-indexed text for a mail record — sender + recipients +
  *  subject + body — so a "mail from / about <person or term>" query matches
  *  the SENDER / SUBJECT, not just the body. The mail-table analog of the
@@ -444,8 +506,9 @@ export const mailFtsText = (record: CollectionRecord): string => {
       for (const x of v) if (typeof x === 'string' && x.length > 0) parts.push(x);
     }
   };
-  // ⛔⛔ SUBJECT AND BODY FIRST, ADDRESSES LAST — THE ORDER IS THE SNIPPET.
-  // `snippet()` returns a TOKEN window centred on the match, and this blob used
+  // Subject and body first, addresses last: the order was the snippet, until a
+  // search stopped returning one (2026-08-28, `table.ts`).
+  // `snippet()` returned a TOKEN window centred on the match, and this blob used
   // to open with from/to/cc: `ops@sandhurst-bench.test` alone tokenises to four
   // terms, so the address lines ate 8 of the 15 available tokens and the window
   // closed BEFORE the sentence that answered the question.
@@ -464,6 +527,8 @@ export const mailFtsText = (record: CollectionRecord): string => {
   push(hot.subject);
   if (record.body_inline) parts.push(record.body_inline);
   push(hot.from);
+  // A search never hands this text out, so an AI that finds an email by the name still reads only the address.
+  push(hot[MAIL_SENDER_NAME_FIELD]);
   push(hot.to);
   push(hot.cc);
   return parts.join('\n');
@@ -487,10 +552,11 @@ export const MAIL_SENDER_CHECK_FIELD = 'sender_check';
 export const storedSenderCheck = (value: unknown): 'pass' | 'fail' | 'unknown' =>
   value === 'v1:pass' ? 'pass' : value === 'v1:fail' ? 'fail' : 'unknown';
 
-/** Hot fields that classify a message rather than describe it: their first
- *  appearance on a message stored before them is not an update, or every
- *  re-listed message would wake every `updated` trigger once. */
-const CLASSIFYING_HOT_FIELDS: ReadonlySet<string> = new Set([MAIL_CHAT_CONVERSATION_FIELD, MAIL_SENDER_CHECK_FIELD, 'reply_automation', 'delivery_report', 'delivery_report_original_id', 'delivery_report_unverified', 'reply_to_kind']);
+/** Hot fields that classify a message rather than describe it, and the
+ *  sender's name, which older rows lack: their first appearance on a message
+ *  stored before them is not an update, or every re-listed message would wake
+ *  every `updated` trigger once. */
+const CLASSIFYING_HOT_FIELDS: ReadonlySet<string> = new Set([MAIL_CHAT_CONVERSATION_FIELD, MAIL_SENDER_CHECK_FIELD, 'reply_automation', 'delivery_report', 'delivery_report_original_id', 'delivery_report_unverified', 'reply_to_kind', 'came_in', MAIL_SENDER_NAME_FIELD]);
 
 /** D-410 slice 10 — the addresses a plain reading finds in an address header, bare and lower-cased. A display name
  *  holding an `@` adds one more, which only ever makes the header read as naming someone else. */
@@ -513,6 +579,13 @@ export const mailReplyToClass = (msg: Pick<CanonicalMessage, 'from' | 'headers'>
 export const storedReplyTo = (value: unknown): 'from' | 'other' | 'unknown' =>
   value === 'v1:from' ? 'from' : value === 'v1:other' ? 'other' : 'unknown';
 
+/** D-421 — once delivered, an email's words never change, only a draft's do: a
+ *  different text for the same Message-ID is Recued reading it differently
+ *  since an update, and no news to anything that waits for a change. */
+const isSameDelivery = (prev: CollectionRecord, next: CollectionRecord): boolean =>
+  typeof prev.hot_fields.rfc_message_id === 'string' && prev.hot_fields.rfc_message_id === next.hot_fields.rfc_message_id
+    && prev.hot_fields.direction !== 'draft' && next.hot_fields.direction !== 'draft';
+
 /** D-124 — what changed between a message's stored row and the row it
  *  becomes: its hot fields by name, and `body` and `received_at`. Nothing,
  *  for a message listed again as it was — a restart's scan reads every stored
@@ -522,7 +595,8 @@ export const mailChangedFields = (prev: CollectionRecord, next: CollectionRecord
     .filter((key) => !CLASSIFYING_HOT_FIELDS.has(key))
     .sort();
   const changed = keys.filter((key) => !isDeepStrictEqual(prev.hot_fields[key], next.hot_fields[key]));
-  if ((prev.body_inline ?? null) !== (next.body_inline ?? null) || (prev.blob_hash ?? null) !== (next.blob_hash ?? null)) {
+  if (!isSameDelivery(prev, next)
+    && ((prev.body_inline ?? null) !== (next.body_inline ?? null) || (prev.blob_hash ?? null) !== (next.blob_hash ?? null))) {
     changed.push('body');
   }
   if (prev.received_at !== next.received_at) changed.push('received_at');
@@ -539,14 +613,16 @@ export const buildRecord = (
 ): { record: CollectionRecord; bodyBytes: number } => {
   const bodyText = msg.body_text ?? '';
   const bodyBytes = Buffer.byteLength(bodyText, 'utf8');
+  const senderName = mailSenderName(msg);
   const hotFields: Record<string, unknown> = {
     from: msg.from,
+    ...(senderName !== undefined ? { [MAIL_SENDER_NAME_FIELD]: senderName } : {}),
     to: msg.to,
     cc: msg.cc,
     subject: msg.subject,
     thread_id: msg.thread_id,
     folder: pickPrimaryFolder(msg.folder_or_label, msg.labels),
-    direction: resolveMailMessageDirection(msg, accountEmail),
+    ...mailDirectionFields(msg, accountEmail),
     // Retain only the classification; raw headers remain in memory.
     reply_automation: msg.reply_automation === 'automatic' ? 'v1:automatic' : msg.reply_automation === 'unmarked' ? 'v1:unmarked' : 'v1:unknown',
     // D-410 slice 10 — whom it asks its replies to go to: only the classification, as for `reply_automation`. Not
@@ -671,6 +747,9 @@ export interface MailSendInput {
    *  run — they just do not get a plaintext copy of a field the seal exists to
    *  hold. ⇒ [[provenance_that_lies_is_worse_than_absent]] */
   redact_audit_recipients?: boolean;
+  /** 2026-12-24 — the secret of a private link this message carries. No provider text that repeats it is logged or put in
+   *  the `mail_send` audit row (`withoutWithheld`). Set by the caller that made the link, never from a wire or recipe input. */
+  withhold?: string;
   /** Trusted host assertion after asynchronous account/attachment reads.
    * Wire and recipe inputs never populate this callback. */
   before_dispatch?: () => void;
@@ -727,6 +806,20 @@ export interface MailSendResult {
  *  WHICH carrier it came from, so the audit can say so; absent means a record. */
 type ResolvedAttachment = OutgoingAttachment & { blob_hash: string; run_scoped?: boolean };
 
+/** Two files with one name in an email: a mail program that saves them all keeps only one.
+ *  The later ones leave with a number, `image (2).jpg`. */
+const withDistinctNames = (files: readonly ResolvedAttachment[]): ResolvedAttachment[] => {
+  const used = new Set<string>();
+  return files.map((file) => {
+    let filename = file.filename;
+    for (let n = 2; used.has(filename.toLowerCase()); n += 1) {
+      filename = file.filename.replace(/(\.[^.]+)?$/, ` (${String(n)})$1`);
+    }
+    used.add(filename.toLowerCase());
+    return { ...file, filename };
+  });
+};
+
 /** D-127 P1.6 — `MailCollection` extends `Collection` with the
  *  mail-specific surface. The rpc handler runtime-checks the
  *  presence of `send` to narrow from the generic registry's
@@ -747,6 +840,8 @@ export interface MailCollection extends Collection {
   /** D-413 slice 2 — pause the first read (it stops before its next email; mail that arrives keeps coming in), or
    *  resume it: it lists again and reads only what is still missing. */
   setFirstReadPaused(paused: boolean): Promise<void>;
+  /** Whether its sent mail comes in, for a mailbox read folder by folder (`MailProvider.sentMail`). */
+  readonly sentMail?: import('@recued/contracts').MailSentState | undefined;
   /** D-413 slice 4 — the date of the oldest email the mailbox holds, `null` when it holds none. */
   oldestStoredAt(): number | null;
   /** Settles once the sync started last has caught up with the mailbox — its
@@ -772,6 +867,8 @@ export interface MailCollection extends Collection {
   /** D-406 — a message's place in its thread in this mailbox (`CollectionTable.threadPlace`), which every
    *  `mail.read` result carries. ⛔ Declared and forwarded here for the reason `neighbours` is. */
   threadPlace(record_id: string): { index: number; total: number } | null;
+  /** The messages of these threads received after `since`, the newest first (`CollectionTable.inThreads`). */
+  inThreads(thread_ids: readonly string[], since: number): CollectionRecord[];
   /** A unique retained message with this normalized RFC Message-ID in this mailbox. */
   findReplyOriginal(messageId: string): CollectionRecord | null;
 
@@ -839,6 +936,11 @@ export interface MailCollection extends Collection {
    *  bare provider-normalised address, so the count is precise + exact
    *  regardless of mailbox size. READ-ONLY. */
   countFrom(email: string): number;
+  /** The newest email stored here that this address sent; `null` when it sent none. */
+  newestFrom(email: string): CollectionRecord | null;
+  /** Whether the owner has written to this address from this mailbox: an email that went out to it (`mailSentByOwner`),
+   *  and none a program answered with on its own. */
+  wroteTo(email: string): boolean;
   /** Whether a file named by this email's id alone — the legacy attachment
    *  source id (`mail-attachment-source-id.ts`) — may hold another mailbox's
    *  attachment: this mailbox is IMAP and another mailbox's table holds a row
@@ -952,7 +1054,7 @@ export const createMailCollection = (
     // D-413 slice 5 — nothing deletes mail by age (D-403): only the owner's purge by date, in Storage
     // (`pruneBefore`, which this serves). Retention is off, as a watched folder's is.
     config: () => ({ retentionDays: 0 }),
-    onPruned: (record_ids) => notifyRemoved(record_ids),
+    onPruned: (record_ids) => notifyRemoved(record_ids, { purged: true }),
     ...(opts.onBeforeRetention ? { beforePrune: cutoff => opts.onBeforeRetention!(slug, cutoff) } : {}),
   });
 
@@ -963,7 +1065,7 @@ export const createMailCollection = (
    *  verified move gives an email a new id while its attachments download,
    *  and the upsert's hook reads it there. */
   const upserting = new Map<symbol, string>();
-  let localErrorCount = 0;
+  const errors = createRecentErrors(nowOf);
   let stopSync: (() => Promise<void>) | undefined;
   /** Unsubscribe for the provider's per-attempt outcome stream. */
   let stopOutcomes: (() => void) | undefined;
@@ -1003,7 +1105,7 @@ export const createMailCollection = (
   };
 
   const bumpError = (msg: string, err: unknown): void => {
-    localErrorCount++;
+    errors.add();
     log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
   };
 
@@ -1239,6 +1341,7 @@ export const createMailCollection = (
     // asks for one invite. A copy of an invite this email already carried is
     // stored as the email has it, and starts nothing.
     const invitesSeen = new Set<string>();
+    const sent = mailSentByOwner({ ...mailDirectionFields(msg, provider.accountEmail), to: msg.to, cc: msg.cc }, provider.accountEmail);
     for (const [idx, part] of attachments.entries()) {
       if (!shouldContinue()) return materialized;
       const sourcePartId = part.source_part_id || `part-${idx}`;
@@ -1278,6 +1381,7 @@ export const createMailCollection = (
           mime_type: mimeType,
           origin: 'mail_attachment',
           source_id: keepLegacy ? legacySourceId : scopedMailAttachmentSourceId(slug, mailRecordId, sourcePartId),
+          sent: sent || deps.ownSentFiles?.sent(msg, () => createHash('sha256').update(bytes).digest('hex')) === true,
           // D-124 — an old email's attachment, stored by the mailbox's first
           // scan, is past mail's: it starts no received-file trigger. Nor does
           // an attachment already stored under its legacy name and now renamed
@@ -1327,10 +1431,10 @@ export const createMailCollection = (
     return materialized;
   };
 
-  /** D-315 — tell the derivation hooks which rows went. */
-  const notifyRemoved = (record_ids: readonly string[]): void => {
+  /** D-315 — tell the derivation hooks which rows went; D-348 — and how. */
+  const notifyRemoved = (record_ids: readonly string[], removal: MailRecordsRemoval): void => {
     if (!opts.onRecordsRemoved || record_ids.length === 0) return;
-    try { opts.onRecordsRemoved(slug, record_ids); }
+    try { opts.onRecordsRemoved(slug, record_ids, removal); }
     catch (err) { bumpError(`mail onRecordsRemoved hook failed for ${record_ids.length} record(s)`, err); }
   };
 
@@ -1433,6 +1537,10 @@ export const createMailCollection = (
     const pending = relist();
     return pending !== undefined && receivedAt < pending.until;
   };
+  /** 2026-12-24 — one the owner sent before this mailbox's sent mail was added (`MailCollectionConfig.sent_mail_since`). The
+   *  provider's own word that it was sent (its Sent folder), never From. */
+  const sentBeforeAdded = (msg: CanonicalMessage, receivedAt: number): boolean =>
+    msg.direction === 'outbound' && receivedAt < (opts.config().sent_mail_since ?? 0);
   /** The mailbox's listing window in days: its backfill, never reaching back past its sync start date. */
   const listingDays = (): number => {
     const days = opts.config().backfill_days;
@@ -1531,6 +1639,24 @@ export const createMailCollection = (
     return ids;
   };
 
+  /** 2026-12-20 — the copies this mailbox holds whose labels name `label`, by `source_id`, newest first: what Gmail
+   *  removes once, the copies an earlier read kept in its Trash. Read in full before anything changes, so a page
+   *  boundary cannot skip a row. */
+  const storedLabelled: MailStoredLabelled = async (label) => {
+    const ids: string[] = [];
+    let before: { received_at: number; record_id: string } | undefined;
+    for (;;) {
+      const rows = table.list({ platform: 'mail', slug, limit: MAX_LIST_LIMIT, ...(before ? { before } : {}) });
+      for (const row of rows) {
+        if (Array.isArray(row.hot_fields.labels) && row.hot_fields.labels.includes(label)) ids.push(row.source_id);
+      }
+      const last = rows.at(-1);
+      if (rows.length < MAX_LIST_LIMIT || !last) break;
+      before = { received_at: last.received_at, record_id: last.record_id };
+    }
+    return ids;
+  };
+
   const upsertMessage = async (
     msg: CanonicalMessage,
     shouldContinue: () => boolean,
@@ -1543,7 +1669,7 @@ export const createMailCollection = (
     const from = provider.kind === 'smtp' ? undefined : syncFrom();
     if (from !== undefined && record.received_at < from && table.get(record.record_id) === null) return;
     // D-403 — one the owner's purge took, fetched again now the start date moved back: never news.
-    const relisted = provider.kind !== 'smtp' && fetchedAgain(record.received_at);
+    const relisted = provider.kind !== 'smtp' && (fetchedAgain(record.received_at) || sentBeforeAdded(msg, record.received_at));
     // D-413 ruling 5 — received after the first read began: news although that read still runs.
     const fresh = !relisted && receivedDuringFirstRead(msg);
     const freshly = fresh ? { received_during_first_read: true } as const : undefined;
@@ -1695,14 +1821,14 @@ export const createMailCollection = (
       if (rows.length < MAX_LIST_LIMIT || !last) break;
       before = { received_at: last.received_at, record_id: last.record_id };
     }
-    const removed: string[] = [];
+    const removed: CollectionRecord[] = [];
     for (const recordId of gone) {
       const prev = table.delete(recordId);
       if (!prev) continue;
       emitter.deleted(recordId, prev.hot_fields);
-      removed.push(recordId);
+      removed.push(prev);
     }
-    notifyRemoved(removed);
+    notifyRemoved(removed.map((row) => row.record_id), removalOf(removed));
     for (const change of reflagged) {
       const prev = table.get(change.record_id);
       if (!prev) continue;
@@ -1730,7 +1856,7 @@ export const createMailCollection = (
       const prev = table.delete(recordId);
       if (prev) {
         emitter.deleted(recordId, prev.hot_fields);
-        notifyRemoved([recordId]);
+        notifyRemoved([recordId], removalOf([prev]));
       }
       return;
     }
@@ -2009,7 +2135,7 @@ export const createMailCollection = (
     const startLive = async (): Promise<void> => {
       try {
         const stop = await provider.startSync((event) =>
-          onSyncEvent(event, shouldContinue), { storedMessages, storedIds, listingStart });
+          onSyncEvent(event, shouldContinue), { storedMessages, storedIds, storedLabelled, listingStart });
         if (!shouldContinue()) {
           try { await stop(); } catch { /* stale start teardown */ }
           return;
@@ -2240,7 +2366,7 @@ export const createMailCollection = (
       slug,
       last_indexed_at: Math.max(lastIndexedAt, providerHealth.last_successful_sync_at),
       pending_queue_size: providerHealth.pending_queue_size,
-      error_count_24h: providerHealth.error_count_24h + localErrorCount,
+      ...errorsHealth([providerHealth, errors.health()], lastInboundSyncAt),
       state,
     };
   };
@@ -2495,13 +2621,14 @@ export const createMailCollection = (
       ) {
         detail.recipients = recipients;
       }
+      const kept = ({ code, message }: { code: string; message: string }) => ({ code, message: withoutWithheld(message, args.withhold) });
       if (extras.warnings && extras.warnings.length > 0) {
         detail.warnings = verification ? extras.warnings.map(({ code }) => ({ code, message: 'Verification email warning.' }))
-          : extras.warnings;
+          : extras.warnings.map(kept);
       }
       if (extras.error) {
         detail.error = verification ? { code: extras.error.code, message: 'Verification email could not be confirmed.' }
-          : extras.error;
+          : kept(extras.error);
       }
       // D-127 follow-on — engine-supplied step identity. Both fields are
       // optional in the audit detail shape; direct rpc callers (no
@@ -2761,7 +2888,7 @@ export const createMailCollection = (
           blob_hash: file.blob_hash,
         });
       }
-      if (kept.length > 0) resolvedAttachments = kept;
+      if (kept.length > 0) resolvedAttachments = withDistinctNames(kept);
     }
 
     // ── D-207 slice 3d — the pre-dispatch claim ──────────────────────────────
@@ -2925,12 +3052,16 @@ export const createMailCollection = (
           }
           : {}),
       };
-      const boundary = provider.kind === 'smtp' || unattended ? {
+      const boundary = provider.kind === 'smtp' || unattended || args.withhold !== undefined ? {
+        ...(args.withhold !== undefined ? { withhold: args.withhold } : {}),
         ...(provider.kind === 'smtp' && reviewed ? { revalidate: () => reviewed.beforeMailProvider(slug, args) } : {}),
         assertActive: provider.kind === 'smtp' || verification || args.recheck_before_provider_dispatch === true
           ? () => { assertPreapprovalOrdinaryRun(); assertHandoff(); beforeDispatch(); assertHandoff(); }
           : assertAutomatedRecipientsAllowed,
       } : undefined;
+      if (resolvedAttachments !== undefined && resolvedAttachments.length > 0) {
+        opts.inboundAttachmentDeps?.()?.ownSentFiles?.sending(slug, args.subject, resolvedAttachments.map((file) => file.blob_hash));
+      }
       meta = boundary ? await provider.send(outgoing, boundary) : await provider.send(outgoing);
     } catch (err) {
       // ⛔ THE CLAIM SURVIVES THIS. A `provider.send` that THROWS does not mean the
@@ -2946,7 +3077,7 @@ export const createMailCollection = (
       // whether it went out, and nothing re-sends until they answer or source truth
       // settles it.
       if (reconciliationId !== undefined && claimRevision !== null) {
-        const notSent = err instanceof IngredientError && err.details?.not_sent === true;
+        const notSent = provedNotSent(err);
         try {
           const ended = { reconciliation_id: reconciliationId, expected_revision: claimRevision, now: nowOf() };
           if (notSent) claims.markNotSent(ended);
@@ -2959,8 +3090,8 @@ export const createMailCollection = (
       const code = err instanceof IngredientError ? err.code : 'UNKNOWN';
       const message = err instanceof Error ? err.message : String(err);
       await emitAudit(buildDetail(false, '', { error: { code, message } }));
-      const blockedLocally = err instanceof IngredientError && err.details?.dispatch_blocked === true;
-      if (reviewed && !blockedLocally) throw new IngredientError('ACTION_DELIVERY_UNCERTAIN',
+      const nothingLeft = provedNotSent(err) || (err instanceof IngredientError && err.details?.dispatch_blocked === true);
+      if (reviewed && !nothingLeft) throw new IngredientError('ACTION_DELIVERY_UNCERTAIN',
         'The reviewed mail provider did not confirm delivery. Check this attempt before sending again.', { slug });
       throw err;
     }
@@ -3072,6 +3203,7 @@ export const createMailCollection = (
     gate,
     sync,
     get mailboxAccessVerified() { return mailboxAccessVerified; },
+    get sentMail() { return provider.sentMail; },
     firstRead: firstReadStatus,
     setFirstReadPaused,
     get lastInboundSyncAt() { return lastInboundSyncAt; },
@@ -3097,9 +3229,9 @@ export const createMailCollection = (
     accountEmail: provider.accountEmail,
     upsert: (record) => { table.upsert(record); },
     delete: (record_id) => {
-      const removed = table.delete(record_id) !== null;
-      if (removed) notifyRemoved([record_id]);
-      return removed;
+      const prev = table.delete(record_id);
+      if (prev !== null) notifyRemoved([record_id], removalOf([prev]));
+      return prev !== null;
     },
     get: (record_id) => table.get(record_id),
     ...(inboxSnooze ? { inboxSnooze } : {}),
@@ -3111,6 +3243,7 @@ export const createMailCollection = (
     oldestStoredAt: () => table.oldestReceivedAt(),
     search: (query: CollectionSearchQuery): CollectionSearchMatch[] => table.search(query),
     checkSpelling: (query: string) => table.checkSpelling(query),
+    lookNow: () => { provider.lookNow?.(); },
     // ⛔ MUST BE FORWARDED HERE, NOT JUST ON THE TABLE. The chat handler iterates
     // `registry.list()`, which yields these Collection wrappers — a method that
     // exists only on CollectionTable is invisible to it, and the call silently
@@ -3118,7 +3251,15 @@ export const createMailCollection = (
     // an empty result, then reported the PROPOSAL as the outcome.
     neighbours: (query: Parameters<typeof table.neighbours>[0]) => table.neighbours(query),
     threadPlace: (record_id: string) => table.threadPlace(record_id),
+    inThreads: (thread_ids: readonly string[], since: number) => table.inThreads(thread_ids, since),
     countFrom: (email: string): number => table.countByAddress('from', email),
+    newestFrom: (email: string): CollectionRecord | null => table.newestByAddress('from', email),
+    wroteTo: (email: string): boolean => {
+      const address = extractAddress(email);
+      return table.someWithPhrase(address, (hot) => hot.direction === 'outbound' && mailSentByOwner(hot, provider.accountEmail)
+        && storedReplyAutomation(hot.reply_automation) !== 'automatic'
+        && [hot.to, hot.cc].some((list) => Array.isArray(list) && list.some((one) => extractAddress(String(one)) === address)));
+    },
     legacyAttachmentsAmbiguous,
     health,
     runRetention,

@@ -1,14 +1,15 @@
 /** Provider request identity, shared by review and the last egress check. */
 import { createHash } from 'node:crypto';
 import { RpcError, parsePreapprovalJson, type PreapprovalJson } from '@recued/contracts';
-import type { ContentPart, LLMProviderInvocation, LLMSlot, PinnedSlot } from '@recued/llm';
+import { dayTold, type ContentPart, type LLMProviderInvocation, type LLMSlot, type PinnedSlot } from '@recued/llm';
 import { preapprovalHash } from './preapproval-invocations.js';
 import type { FileContentSnapshot } from './collections/file/file-snapshot.js';
 
 export const llmSourceMaterial = (slot: LLMSlot | undefined): PreapprovalJson | null => {
   if (!slot) return null;
-  const { api_key, ...fields } = slot;
-  return parsePreapprovalJson(JSON.parse(JSON.stringify({ ...fields, credential_hash: preapprovalHash(api_key) })));
+  const { api_key, ai_connection_status: _state, ...fields } = slot;
+  const identity = slot.ai_connection_id ? 'connection:' + slot.ai_connection_id : api_key;
+  return parsePreapprovalJson(JSON.parse(JSON.stringify({ ...fields, credential_hash: preapprovalHash(identity) })));
 };
 
 export interface ReviewedAiSnapshot {
@@ -25,10 +26,15 @@ export const readReviewedAiSnapshot = (value: unknown): ReviewedAiSnapshot | nul
 // pure prompt builder. It is never sent to a provider or used to read bytes.
 export const reviewedAiMediaMarker = (file: FileContentSnapshot): string => `reviewed-file:${file.blob_hash}:${file.size_bytes}`;
 
+/** A run may be reviewed on one day and run on another. Its AI is told the day it runs, and that one sentence stands in the
+ *  review as this: everything else of the request has to be what was reviewed. */
+const DAY_OF_THE_RUN = 'Today is the day this runs.';
+
 export const describeAiProviderRequest = (request: LLMProviderInvocation, file?: FileContentSnapshot): PreapprovalJson => {
   if (request.match.source.kind !== 'slot') throw new RpcError('preapproval_unresolved', 'Choose a configured model slot for this reviewed execution.', 409);
+  const anyDay = (text: string): string => (request.today === undefined ? text : text.replace(dayTold(request.today), DAY_OF_THE_RUN));
   const part = (content: ContentPart): unknown => {
-    if (content.type === 'text') return content;
+    if (content.type === 'text') return { ...content, text: anyDay(content.text) };
     if (content.source.kind !== 'base64') throw new RpcError('preapproval_unresolved', 'Save remote AI media before requesting review; its content can change.', 409);
     const { data, media_type } = content.source;
     if (file && data === reviewedAiMediaMarker(file)) {
@@ -41,7 +47,7 @@ export const describeAiProviderRequest = (request: LLMProviderInvocation, file?:
   };
   return parsePreapprovalJson(JSON.parse(JSON.stringify({ version: 1,
     adapter: request.match.adapterKey, source: request.match.source, slot: llmSourceMaterial(request.match.slot),
-    messages: request.messages.map(message => ({ ...message,
+    messages: request.messages.map(message => ({ ...message, content: anyDay(message.content),
       ...(message.content_parts ? { content_parts: message.content_parts.map(part) } : {}) })), options: request.options,
   })));
 };

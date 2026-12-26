@@ -74,6 +74,8 @@ export interface MailConversationItem {
   size_bytes: number;
   to: string[];
   from: string;
+  /** The sender's name, when the email carries one; absent for an email stored before Recued kept it. */
+  sender_name?: string;
   subject: string;
   received_at: number;
   direction: 'inbound' | 'outbound' | 'unknown';
@@ -118,6 +120,8 @@ export interface MailMessageSnapshot extends MailMessageRef {
   /** The original Message-ID when it identifies just this message in this mailbox. */
   reply_draft_message_id?: string;
   from: string;
+  /** The sender's name, when the email carries one. The sender writes it: in an open email it stands beside the address, never alone. */
+  sender_name?: string;
   to: string[];
   cc: string[];
   subject: string;

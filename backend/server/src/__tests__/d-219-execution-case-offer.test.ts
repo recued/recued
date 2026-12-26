@@ -114,10 +114,14 @@ describe('D-219 slice 6b-ii — asking the owner', () => {
           { tool_name: 'acme/invoice-book', risk_tier: 'write', tier: 2, round_index: 0 },
         ]),
       }],
+      // ⚠ Deep enough without the second send, so the repeat is what refuses it. Until 2026-12-25
+      // this row repeated nothing and was two rounds deep.
       ['a repeated tool', {
         flow_pattern: deriveExecutionFlowPattern([
+          { tool_name: 'acme/invoice-book', risk_tier: 'write', tier: 2, round_index: 0 },
           { tool_name: 'acme/ledger-post', risk_tier: 'write', tier: 2, round_index: 1 },
           { tool_name: 'mail.send', risk_tier: 'write', tier: 2, round_index: 2 },
+          { tool_name: 'mail.send', risk_tier: 'write', tier: 2, round_index: 3 },
         ]),
       }],
       ['an unclosed span', { span_closed: false }],
@@ -156,24 +160,26 @@ describe('D-219 slice 6b-ii — asking the owner', () => {
     expect(d.ask, 'a thrice-discovered three-recipe chain should still be offerable').toBe(true);
   });
 
-  it('⛔ the exemption is BY NAME — a repeated data search is still a retry', () => {
-    // The mutation-killer for the test above. `[mail.search, send, mail.search,
-    // send]` is the shape slice 8 measured and refused; exempting Tier 1 as a
-    // CLASS rather than `tools.search` by name would re-admit it, and this test
-    // is the only thing standing between those two one-line implementations.
-    const d = decideExecutionCaseOffer(
+  it('⛔ searching again and SENDING again is a retry; searching again to do something else is not', () => {
+    // `[mail.search, send, mail.search, send]` is the shape slice 8 measured and refused. The
+    // repeated search counts once (owner ruling, 2026-08-21), so the send alone decides: the two
+    // jobs differ in nothing but their last step.
+    const askedWithLast = (last: string) => decideExecutionCaseOffer(
       observation({
         flow_pattern: deriveExecutionFlowPattern([
-          { tool_name: 'mail.search', risk_tier: 'read', tier: 1, round_index: 0 },
+          { tool_name: 'acme/invoice-book', risk_tier: 'write', tier: 2, round_index: 0 },
           { tool_name: 'acme/ledger-post', risk_tier: 'write', tier: 2, round_index: 1 },
           { tool_name: 'mail.search', risk_tier: 'read', tier: 1, round_index: 2 },
+          { tool_name: 'mail.send', risk_tier: 'write', tier: 2, round_index: 3 },
+          { tool_name: 'mail.search', risk_tier: 'read', tier: 1, round_index: 4 },
+          { tool_name: last, risk_tier: 'write', tier: 2, round_index: 5 },
         ]),
       }),
       NONE,
       keyOf,
     );
-    expect(d.ask, 'a repeated DATA search is still floundering').toBe(false);
-    expect(d.reason).toBe('not_a_candidate');
+    expect(askedWithLast('mail.send')).toEqual({ ask: false, verdicts: [], reason: 'not_a_candidate' });
+    expect(askedWithLast('acme/file-note').ask).toBe(true);
   });
 
   it('⛔ never quotes the request back — the ask can reach Slack or Telegram', async () => {
@@ -183,8 +189,11 @@ describe('D-219 slice 6b-ii — asking the owner', () => {
     const o = observation({
       root_request: 'email dominic@example.com the salary review for Wren',
     });
-    await offerExecutionCase(r.raise, o, decideExecutionCaseOffer(o, NONE, keyOf), 'turn-1');
+    await offerExecutionCase(r.raise, o, decideExecutionCaseOffer(o, NONE, keyOf), 'turn-1', undefined,
+      { at: Date.parse('2026-12-25T22:05:00Z'), time_zone: 'Europe/Berlin' });
     const raised = JSON.stringify(r.calls[0]);
+    // Which answer it means is said by when it was asked.
+    expect(raised).toContain('what you asked on Fri 25 Dec at 23:05');
     expect(raised).not.toContain('@');
     expect(raised).not.toContain('salary');
     expect(raised).not.toContain('Wren');

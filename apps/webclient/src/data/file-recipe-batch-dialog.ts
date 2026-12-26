@@ -3,7 +3,9 @@ import type {
   FileRecipeBatchSettingValue, FileRecipeBatchStart, RecipeBatchItemState,
 } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
-import { readWidgetValue, renderVariableWidget, toWidgetShape } from '@recued/ui-shared/variable-widgets';
+import {
+  readWidgetValue, renderVariableWidget, toWidgetShape, unansweredSetting,
+} from '@recued/ui-shared/variable-widgets';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 import { serializeShellRoute } from '../shell/route.js';
@@ -232,7 +234,17 @@ export const createFileRecipeBatchDialog = (doc: Document, callers?: FileRecipeB
         const recipe = chosenRecipe();
         if (!review || !recipe || recipe.missing_saved_settings.length) return;
         if (!request) {
-          const settings = Object.fromEntries(Array.from(content.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-var-key]'))
+          const inputs = Array.from(content.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-var-key]'));
+          // An emptied number is asked for, also an optional one that had a value: left out, every file would
+          // run with that value, and the box shows none.
+          const unanswered = unansweredSetting(
+            Object.fromEntries(recipe.settings.map(({ key, hint, value }) =>
+              [key, value === undefined ? hint : { ...hint, optional: false }])),
+            Object.fromEntries(inputs.map(input => [input.dataset.varKey!, readWidgetValue(input)])),
+            content,
+          );
+          if (unanswered !== null) { report(unanswered.text); return; }
+          const settings = Object.fromEntries(inputs
             .flatMap(input => {
               if (input.value === '' && (input.type === 'number' || input.tagName === 'SELECT')) return [];
               const key = input.dataset.varKey!;

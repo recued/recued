@@ -40,10 +40,10 @@ beforeEach(() => {
 });
 afterEach(() => db.close());
 
-const arrive = (slug: string, id: string, received_at: number, is_read: boolean, thread_id: string | null = 'quote'): ProjectConversationMailRef => {
+const arrive = (slug: string, id: string, received_at: number, is_read: boolean, thread_id: string | null = 'quote', named: { sender_name?: string } = {}): ProjectConversationMailRef => {
   collections.get(slug)!.upsert({
     record_id: id, source_id: `native-${id}`, received_at, modified_at: received_at, size_bytes: 100,
-    hot_fields: { subject: 'Quote ' + id, from: 'Alex <alex@example.test>', is_read, thread_id },
+    hot_fields: { subject: 'Quote ' + id, from: 'alex@example.test', ...named, is_read, thread_id },
     body_inline: 'Retained reply.',
   });
   return { slug, record_id: id, conversation: { thread_id, incarnation: enrollments.get(slug)!,
@@ -64,13 +64,14 @@ it('links a thread once per mailbox and projects new synced replies and unread m
   const separate = service.link({ ...project, email: otherMail });
   expect(separate.link_id).not.toBe(work.link_id);
 
-  const reply = arrive('work', '3', first + 2, true);
+  const reply = arrive('work', '3', first + 2, true, 'quote', { sender_name: 'Alex Reed' });
   const page = await handlers['work_entity.project.conversations.list'](project, web);
   expect(page.can_edit).toBe(true);
   expect(page.conversations).toHaveLength(2);
   expect(page.conversations.find(row => row.link_id === work.link_id)).toMatchObject({
-    mailbox_slug: 'work', latest: { email: reply, subject: 'Quote 3', snippet: 'Retained reply.', unread: true },
+    mailbox_slug: 'work', latest: { email: reply, subject: 'Quote 3', from: 'alex@example.test', sender_name: 'Alex Reed', snippet: 'Retained reply.', unread: true },
   });
+  expect(page.conversations.find(row => row.link_id === separate.link_id)?.latest).not.toHaveProperty('sender_name');
   expect(page.conversations.find(row => row.link_id === separate.link_id)).toMatchObject({
     mailbox_slug: 'other', latest: { email: otherMail, unread: false },
   });

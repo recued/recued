@@ -4,6 +4,12 @@ const STORE = 'copies';
 const SCOPE_INDEX = 'scope';
 const CLEAR_GENERATION = 'clear-generation';
 
+export class OfflineCopyChangedError extends Error {
+  constructor(message = 'This offline copy changed in another tab. Reopen it and try again.') {
+    super(message);
+  }
+}
+
 export interface OfflineCopyFile {
   readonly filename: string;
   readonly mimeType: string;
@@ -24,7 +30,7 @@ type SaveBaseline<Summary> = {
 
 export interface OfflineCopyStore<Summary extends OfflineCopySummary> {
   list(): Promise<Summary[]>;
-  hasCopies(): Promise<boolean>;
+  count(): Promise<number>;
   read(id: string): Promise<Copy<Summary> | undefined>;
   prepare(id: string): Promise<SaveBaseline<Summary>>;
   save(copy: Copy<Summary>, baseline: SaveBaseline<Summary>, signal: AbortSignal): Promise<void>;
@@ -107,7 +113,7 @@ export const createOfflineCopyStore = <Summary extends OfflineCopySummary>(
       const request = store.get(key) as IDBRequest<ScopedCopy | undefined>;
       request.onsuccess = () => {
         if (request.result?.revision !== revision) {
-          failure = new Error('This offline copy changed in another tab. Reopen it and try again.');
+          failure = new OfflineCopyChangedError();
           abort();
           return;
         }
@@ -122,7 +128,7 @@ export const createOfflineCopyStore = <Summary extends OfflineCopySummary>(
     const generation = store.get(CLEAR_GENERATION) as IDBRequest<string | undefined>;
     generation.onsuccess = () => {
       if (generation.result !== save.baseline.clearGeneration) {
-        failure = new Error('This browser was cleared. Reopen the original to save it again.');
+        failure = new OfflineCopyChangedError('This browser was cleared. Reopen the original to save it again.');
         abort();
       } else {
         checkCopy();
@@ -134,8 +140,9 @@ export const createOfflineCopyStore = <Summary extends OfflineCopySummary>(
     list: () => database(db => runIndexedDbStoreRequest<ScopedCopy[]>(
       db, STORE, 'readonly', store => store.index(SCOPE_INDEX).getAll(scope),
     )),
-    hasCopies: () => database(async db =>
-      (await runIndexedDbStoreRequest(db, STORE, 'readonly', store => store.index(SCOPE_INDEX).count(scope))) > 0),
+    count: () => database(db => runIndexedDbStoreRequest(
+      db, STORE, 'readonly', store => store.index(SCOPE_INDEX).count(scope),
+    )),
     read: async id => (await prepare(id)).copy,
     prepare,
     save: (copy, baseline, signal) => change(copy.id, baseline.copy?.revision, (store, key) => {

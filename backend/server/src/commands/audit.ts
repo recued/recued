@@ -38,7 +38,7 @@ export async function cmdAudit(deps: AuditCommandDeps, sub?: string): Promise<vo
     if (activities.length === 0) { console.log('No activities.'); return; }
     for (const a of activities) {
       const time = new Date(a.timestamp).toISOString().slice(0, 19);
-      console.log(`  ${time}  ${a.action.padEnd(20)}  ${a.target}${a.detail ? `  ${a.detail}` : ''}`);
+      console.log(`  ${time}  ${a.action.padEnd(20)}  ${a.target}${a.detail ? `  ${a.detail}` : ''}${a.caller ? `  by ${a.caller}` : ''}`);
     }
     return;
   }

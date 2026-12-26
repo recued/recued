@@ -290,6 +290,12 @@ export interface ExposureStateMachine {
    *  `applyPreset` / `setPathResolution` minus the validation + audit
    *  emit. */
   reapply(): Promise<ExposureState>;
+  /** Bring the listeners in line with the state as it stands, and leave the
+   *  state alone: a name began or stopped opening another program (D-425).
+   *  ⛔ Not through the coordinator directly: this waits for a change that is
+   *  being applied, where a caller of the coordinator would put the choices
+   *  from before it back. */
+  rebind(): Promise<void>;
   /** Snap the toggle grid to a named preset. Threads the active
    *  acknowledgement so `applyPreset('public', ...)` only flips
    *  `/mcp.public` when ack is well-formed; otherwise it stays false
@@ -439,6 +445,12 @@ export const createExposureStateMachine = (
           'exposure_preset_apply',
           true,
         );
+      }),
+
+    rebind: () =>
+      guarded(async () => {
+        const { resolution } = await loadOrInit();
+        await opts.listener.apply({ resolution, bind_addresses: opts.bind_addresses });
       }),
 
     applyPreset: ({ preset, lockout_confirmation_phrase, changed_by_client_id, reason }) =>

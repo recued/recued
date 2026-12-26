@@ -5,7 +5,7 @@ import { FILE_PREVIEW_MAX_BYTES, FILE_PREVIEW_TEXT_CHARACTERS, filePreviewKind,
 import { renderPdfPreview, type PdfPreviewPosition } from './file-preview-pdf.js';
 import { renderDocxPreview } from './file-preview-docx.js';
 import { renderXlsxPreview, type XlsxPreviewPosition } from './file-preview-xlsx.js';
-import { renderActionIcon } from '@recued/ui-shared';
+import { renderActionIcon, formatClientDateTime } from '@recued/ui-shared';
 import { isCsvPreview, mountCsvPreview } from './csv-preview.js';
 import { mountPreviewConversion } from './file-preview-conversion.js';
 import { mountSearchablePdf, type PdfOcrCaller } from './file-searchable-pdf.js';
@@ -353,7 +353,7 @@ export const openFilePreview = (
     };
     const date = (value: number | undefined) => {
       const date = typeof value === 'number' ? new Date(value) : undefined;
-      return date && Number.isFinite(date.getTime()) ? date.toLocaleString() : undefined;
+      return date && Number.isFinite(date.getTime()) ? formatClientDateTime(date) : undefined;
     };
     if (infoView === 'details') {
       infoTitle.textContent = 'File details'; row('Name', known?.filename ?? target.filename);

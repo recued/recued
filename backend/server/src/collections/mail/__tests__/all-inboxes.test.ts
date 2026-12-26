@@ -50,11 +50,11 @@ function fixture() {
       health: () => ({ platform: 'mail', slug, state: 'connected', last_indexed_at: NOW, error_count_24h: 0, pending_queue_size: 0 }),
       ...(snooze ? { inboxSnooze: snooze } : {}),
     });
-    const put = (id: string, opts: { folder?: string; at?: number; read?: boolean } = {}) => {
+    const put = (id: string, opts: { folder?: string; at?: number; read?: boolean; sender_name?: string } = {}) => {
       const received_at = opts.at ?? RECEIVED;
       const record: CollectionRecord = {
         record_id: id, source_id: id, received_at, modified_at: received_at, size_bytes: 11, body_inline: 'Saved email',
-        hot_fields: { subject: id, from: 'sender@example.test', thread_id: id,
+        hot_fields: { subject: id, from: 'sender@example.test', ...(opts.sender_name === undefined ? {} : { sender_name: opts.sender_name }), thread_id: id,
           folder: opts.folder ?? (kind === 'graph' ? INBOX_ID : 'INBOX'), is_read: opts.read ?? false },
       };
       table.upsert(record);
@@ -82,7 +82,8 @@ describe('All inboxes', () => {
       const other = f.addMailbox('z-gmail', 'gmail');
       const gmailIds = Array.from({ length: 27 }, (_, i) => `mail-${i + 10}`).reverse();
       gmailIds.forEach(id => gmail.put(id));
-      graph.put('mail-36'); graph.put('mail-30'); graph.put('mail-25', { read: true }); graph.put('mail-20');
+      graph.put('mail-36'); graph.put('mail-30'); graph.put('mail-25', { read: true });
+      graph.put('mail-20', { sender_name: 'Riverside Garage' });
       other.put('mail-36');
       gmail.put('archive', { folder: 'IMPORTANT', at: NOW });
       graph.put('unverified-label', { folder: 'Inbox', at: NOW });
@@ -108,6 +109,7 @@ describe('All inboxes', () => {
       expect(first.next).toMatchObject({ slug: 'm-outlook', record_id: 'mail-25', received_at: RECEIVED });
       const next = await f.read({ unread: false, before: first.next! });
       expect(next.rows.map(row => [row.slug, row.record_id])).toEqual([['m-outlook', 'mail-20'], ['z-gmail', 'mail-36']]);
+      expect(next.rows.map(row => [row.from, row.sender_name])).toEqual([['sender@example.test', 'Riverside Garage'], ['sender@example.test', undefined]]);
       expect(next.next).toBeUndefined();
       expect(f.lookups).toEqual(['https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=id']);
 

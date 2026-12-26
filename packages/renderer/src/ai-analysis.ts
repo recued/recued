@@ -2,38 +2,34 @@
  *
  *  The renderer cherry-picks common fields produced by contracted
  *  AI functions (`summary`, `category`, `score`, `confidence`,
- *  `sentiment`, `reasoning`, `key_points`) and falls back to a
- *  pretty-printed JSON view when the shape isn't recognised. Strings
- *  render as plain text; primitives coerce via `String`. */
+ *  `sentiment`, `reasoning`, `key_points`). Any other shape is written
+ *  whole, a line for each field; a draft, `{ content }`, is its text.
+ *  Only an answer and its prose fields can use Markdown. */
 
+import { aiMarkdown } from './ai-markdown.js';
 import { e } from './escape.js';
 import { renderBlockEmpty } from './block-error.js';
+import { displayText, formatCardValue, type WriteText } from './format.js';
 import { renderBlockLabel } from './label.js';
 
-export const renderAiAnalysisBlock = (data: unknown, label?: string): string => {
+/** `write` is `readableTime` on a page in the reader's own browser. */
+export const renderAiAnalysisBlock = (data: unknown, label?: string, write?: WriteText): string => {
   if (data === null || data === undefined) return renderBlockEmpty('ai_analysis');
-  if (typeof data === 'string') {
-    return `
-      <div class="block ai-block">
-        ${renderBlockLabel(label)}
-        <p class="ai-text">${e(data)}</p>
-      </div>
-    `;
-  }
-  if (typeof data !== 'object') {
-    return `
-      <div class="block ai-block">
-        ${renderBlockLabel(label)}
-        <p class="ai-text">${e(String(data))}</p>
-      </div>
-    `;
-  }
+  const heading = renderBlockLabel(label);
+  const prose = (text: string, name: string): string => {
+    const html = aiMarkdown(text, heading !== '');
+    return html ? `<div class="${name} ai-markdown">${html}</div>` : `<p class="${name}">${e(text)}</p>`;
+  };
+  const point = (value: unknown): string => typeof value === 'string'
+    ? aiMarkdown(value, heading !== '') ?? e(value).replace(/\r\n?|\n/gu, '<br>')
+    : e(displayText(value, write));
+  if (typeof data !== 'object') return `<div class="block ai-block">${heading}${prose(String(data), 'ai-text')}</div>`;
 
   const d = data as Record<string, unknown>;
   const parts: string[] = [];
 
   if (typeof d.summary === 'string') {
-    parts.push(`<p class="ai-summary">${e(d.summary)}</p>`);
+    parts.push(prose(d.summary, 'ai-summary'));
   }
   if (typeof d.category === 'string') {
     parts.push(
@@ -56,19 +52,19 @@ export const renderAiAnalysisBlock = (data: unknown, label?: string): string => 
     );
   }
   if (typeof d.reasoning === 'string') {
-    parts.push(`<p class="ai-reasoning">${e(d.reasoning)}</p>`);
+    parts.push(prose(d.reasoning, 'ai-reasoning'));
   }
   if (Array.isArray(d.key_points)) {
     parts.push(
       `<ul class="ai-points">${d.key_points
-        .map((p) => `<li>${e(String(p))}</li>`)
+        .map((p) => `<li>${point(p)}</li>`)
         .join('')}</ul>`,
     );
   }
 
   if (parts.length === 0) {
-    parts.push(`<pre class="ai-json">${e(JSON.stringify(d, null, 2))}</pre>`);
+    parts.push(`<p class="ai-text">${e(formatCardValue(d, undefined, undefined, write, true))}</p>`);
   }
 
-  return `<div class="block ai-block">${renderBlockLabel(label)}${parts.join('')}</div>`;
+  return `<div class="block ai-block">${heading}${parts.join('')}</div>`;
 };

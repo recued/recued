@@ -5,6 +5,7 @@ import {
 } from '@recued/contracts';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { paintSecretLink, secretLink, secretToggleLabel, toggleSecretLink } from '../shell/secret-on-screen.js';
 
 export const CALENDAR_BUSY_SHARE_ACTION = 'calendar-share-busy-times';
 
@@ -178,9 +179,12 @@ export const createCalendarBusyShareDialog = (doc: Document, callers?: CalendarB
       const urlLabel = text('label', 'Subscription link');
       urlLabel.append(url);
       const copy = button('Copy link');
+      // The link paints its server's address and a mask until Show (`../shell/secret-on-screen.ts`).
+      const showLink = button('Show the link');
+      showLink.addEventListener('click', () => toggleSecretLink(url, showLink));
       const subscribeHint = text('p', 'Add this URL as a calendar subscription.');
       subscribeHint.className = 'share-muted';
-      issued.append(urlLabel, copy, subscribeHint);
+      issued.append(urlLabel, copy, showLink, subscribeHint);
 
       const linksSection = doc.createElement('section');
       const linksList = doc.createElement('ul');
@@ -279,12 +283,14 @@ export const createCalendarBusyShareDialog = (doc: Document, callers?: CalendarB
       };
       const clearShownLink = () => {
         shown = undefined;
-        url.value = '';
+        paintSecretLink(url, '');
         issued.remove();
       };
-      const setShownLink = (result: CalendarBusyShareIssued) => {
+      // A new link starts hidden; an active link's own "Show link" is the owner asking to see it.
+      const setShownLink = (result: CalendarBusyShareIssued, revealed = false) => {
         shown = result.link.link_id;
-        url.value = result.share_url;
+        paintSecretLink(url, result.share_url, revealed);
+        showLink.textContent = secretToggleLabel(revealed, 'the link');
       };
       const perform = async (label: string, action: () => Promise<HTMLElement | undefined>, write?: 'create' | 'revoke') => {
         if (!alive() || busy) return;
@@ -353,7 +359,7 @@ export const createCalendarBusyShareDialog = (doc: Document, callers?: CalendarB
             if (!alive()) return undefined;
             if (result.link.link_id !== link.link_id) throw new Error('Refresh calendars and links to confirm which link is active.');
             closeConfirmation?.();
-            setShownLink(result); status.textContent = '';
+            setShownLink(result, true); status.textContent = '';
             row.insertBefore(issued, confirmation);
             return url;
           });
@@ -416,7 +422,7 @@ export const createCalendarBusyShareDialog = (doc: Document, callers?: CalendarB
         const linkId = shown;
         const stillShown = () => alive() && view === 'links' && shown === linkId;
         try {
-          await doc.defaultView!.navigator.clipboard.writeText(url.value);
+          await doc.defaultView!.navigator.clipboard.writeText(secretLink(url));
           if (stillShown()) status.textContent = 'Link copied.';
         } catch {
           if (stillShown()) { url.focus(); url.select(); status.textContent = 'Select and copy the subscription URL.'; }

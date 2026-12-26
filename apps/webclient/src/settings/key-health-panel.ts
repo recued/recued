@@ -17,7 +17,7 @@
  *    - `managed_elsewhere` — no inline action; a pointer to the surface
  *      that owns it (`tls_private_key` → the TLS cert panel;
  *      `webclient_token` → Settings → Devices).
- *    - `unavailable`       — greyed; the substrate isn't loaded on this
+ *    - `unavailable`       — inventory only. Rotation is unavailable on this
  *      server (e.g. Master DEK / publisher identity / webhook secrets —
  *      the engine would return `key_not_loaded`).
  *
@@ -46,7 +46,7 @@
  *      busy ── !ok / threw ──▶ error
  *      busy ── de-pair + transport drop ──▶ done (re-pair variant)
  *      done ── Close ──▶ loading              (re-fetch so banners refresh)
- *      error ── Back ──▶ idle
+ *      error ── Back ──▶ idle (reload first after a leak report)
  *
  *  ── D-212 §7.10: the keyfile posture rides along ────────────────────
  *
@@ -66,6 +66,7 @@
  *  D-212 § 7.10 (standing posture surface). */
 
 import {
+  ROTATION_OP_KEY_CLASS,
   type KeyClass,
   type KeyHealthEntry,
   type KeyHealthView,
@@ -122,43 +123,35 @@ export const KEYFILE_POSTURE_REMEDIATION_ATTR = 'data-recued-keyfile-posture-rem
 const KEY_CLASS_INFO: Record<KeyClass, { label: string; description: string }> = {
   server_identity_key: {
     label: 'Server identity key',
-    description:
-      'The key that proves this is your server. Every paired device remembers it. Replacing it makes them all pair again.',
+    description: 'Identifies your server to devices.',
   },
   tls_private_key: {
     label: 'TLS certificate key',
-    description:
-      'The private key behind your https certificate. Replacing it means getting a new certificate.',
+    description: 'Secures HTTPS connections. A new key requires a new certificate.',
   },
   master_dek: {
     label: 'Master encryption key',
-    description:
-      'The main key that locks everything. Every other key, and everything you have stored, is locked with it. Replacing it locks all of it again with the new one.',
+    description: 'Protects stored data and the keys derived from it.',
   },
   sub_dek: {
     label: 'Derived encryption keys',
-    description:
-      'Keys made from the main key. They are replaced when it is. There is nothing separate to do.',
+    description: 'These change whenever you replace the master encryption key.',
   },
   publisher_identity_key: {
     label: 'Publisher identity key',
-    description:
-      'Signs the Recipes you share in the Marketplace. Replacing it signs them all again with the new key.',
+    description: 'Signs the Recipes you publish in the Marketplace.',
   },
   webclient_token: {
     label: 'Client tokens',
-    description:
-      'The sign-in for each device you have paired.',
+    description: 'Each paired device uses its own token to sign in.',
   },
   webhook_secret: {
     label: 'Webhook secrets',
-    description:
-      'The secret each service uses so Recued knows a message really came from them.',
+    description: 'Verify which service sent an incoming webhook.',
   },
 };
 
-/** Deliberate display order: the class you can act on here first, then
- *  the ones managed on another surface, then the inventory-only rest. */
+/** Stable order within each group. */
 const KEY_HEALTH_DISPLAY_ORDER: ReadonlyArray<KeyClass> = [
   'server_identity_key',
   'tls_private_key',
@@ -169,11 +162,32 @@ const KEY_HEALTH_DISPLAY_ORDER: ReadonlyArray<KeyClass> = [
   'webhook_secret',
 ];
 
-/** Where a `managed_elsewhere` class is actually rotated. */
-const WHERE_MANAGED: Partial<Record<KeyClass, string>> = {
-  tls_private_key: 'Get a new certificate under Certificates.',
-  webclient_token: 'Replace a device’s sign-in under Settings, then Devices.',
+const GROUPS: ReadonlyArray<[RotationAvailability, string]> = [
+  ['available', 'Manage here'],
+  ['managed_elsewhere', 'Managed elsewhere'],
+  ['unavailable', 'Replacement unavailable here'],
+];
+
+const STATUS_LABELS: Record<KeyHealthEntry['status'], string> = {
+  healthy: 'No alerts reported',
+  warning: 'Needs attention',
+  overdue: 'Rotation overdue',
 };
+
+// key.health can overlay a recorded leak on the default healthy status.
+// Display one assessment, keeping independent expiry and rotation dates.
+const keyStatus = (entry: KeyHealthEntry | undefined) => {
+  if (!entry) return { kind: 'unknown', label: 'Status unavailable' };
+  if (entry.compromise_alert) return { kind: 'reported', label: 'Possible leak reported' };
+  if (entry.expiry_warning && entry.status !== 'overdue') return { kind: 'warning', label: 'Expiry warning' };
+  return { kind: entry.status, label: STATUS_LABELS[entry.status] };
+};
+
+interface KeyDestination {
+  href: string;
+  label: string;
+  reveal(): boolean;
+}
 
 /** The no-selector rotate op for each class that exposes a "Rotate now"
  *  button. `tls_private_key` / `webclient_token` are managed elsewhere;
@@ -201,15 +215,12 @@ const ROTATE_OP_FOR_CLASS: Partial<Record<KeyClass, ArgFreeRotateOp>> = {
 
 const COPY = {
   intro_heading: 'Key Health',
-  intro_body:
-    'Every key this server holds, and what you can do with each one. Replacing a key happens on the server and is written down. Some keys are handled elsewhere, or are not on this machine at all.',
   loading: 'Loading key health…',
   load_error_heading: 'Recued could not load your keys.',
   busy: 'Rotating…',
-  unavailable_note:
-    'This key is not on this server, so you cannot replace it here.',
+  unavailable_note: 'Replacement is unavailable here. Review this key on the server.',
   depair_warning:
-    'That includes the browser you are using now. You will be signed out, and every device will have to pair again using the terminal and your 24 words.',
+    'You will be signed out of this browser. Every device will have to pair again using the server terminal and your 24 words.',
   depair_done_heading: 'Your server has a new identity key.',
   depair_done_body:
     'Every device, including this one, has to pair again using the terminal and your 24 words. This browser is no longer trusted.',
@@ -250,6 +261,8 @@ export interface MountKeyHealthPanelOptions {
   loadHealth: KeyHealthLoader;
   /** `key.rotate` rpc caller. */
   runRotate: KeyRotateCaller;
+  /** Only offer routes actually mounted by this host. */
+  destinations?: Partial<Record<'tls_private_key' | 'webclient_token', KeyDestination>>;
   /** D-212 §7.10 — `system.status` rpc caller. Optional: absent → the
    *  keyfile posture card is not rendered at all.
    *
@@ -370,6 +383,7 @@ export const mountKeyHealthPanel = (
   let readFocusTarget: HTMLElement | null = null;
   let postureList: HTMLElement | null = null;
   let postureCard: HTMLElement | null = null;
+  let recoveryDetails: HTMLDetailsElement | null = null;
   // D-212 §7.10 — posture state, independent of the page state machine.
   // `null` here means "no seam wired" (render nothing); every other value
   // is something we can honestly show.
@@ -406,6 +420,7 @@ export const mountKeyHealthPanel = (
     if (load === undefined) return;
     const token = (postureToken += 1);
     posture = 'loading';
+    recoveryDetails = null;
     try {
       const status = await load();
       if (disposed || token !== postureToken) return;
@@ -524,12 +539,9 @@ export const mountKeyHealthPanel = (
     return btn;
   };
 
-  const renderCard = (key_class: KeyClass): HTMLElement => {
+  const renderCard = (key_class: KeyClass, availability: RotationAvailability): HTMLElement => {
     const info = KEY_CLASS_INFO[key_class];
-    const entry: KeyHealthEntry = view?.key_health[key_class] ?? { status: 'healthy' };
-    const availability: RotationAvailability =
-      view?.availability[key_class] ?? 'unavailable';
-
+    const entry = view?.key_health[key_class];
     const card = doc.createElement('div');
     card.setAttribute(KEY_HEALTH_CARD_ATTR, '');
     card.setAttribute(KEY_HEALTH_CARD_CLASS_ATTR, key_class);
@@ -540,19 +552,30 @@ export const mountKeyHealthPanel = (
     title.textContent = info.label;
     card.appendChild(title);
 
-    const desc = doc.createElement('p');
-    desc.className = 'key-health-card-desc';
-    desc.textContent = info.description;
-    card.appendChild(desc);
-
     const meta = doc.createElement('div');
     meta.className = 'key-health-card-meta';
-    const statusChip = doc.createElement('span');
-    statusChip.setAttribute(KEY_HEALTH_STATUS_ATTR, entry.status);
-    statusChip.className = `key-health-chip key-health-chip-${entry.status}`;
-    statusChip.textContent = entry.status;
-    meta.appendChild(statusChip);
-    if (entry.last_rotated_at !== undefined) {
+    const status = keyStatus(entry);
+    const reported = status.kind === 'reported';
+    const chip = doc.createElement('span');
+    chip.setAttribute(KEY_HEALTH_STATUS_ATTR, status.kind);
+    chip.className = `key-health-chip key-health-chip-${status.kind}`;
+    chip.textContent = status.label;
+    if (reported) {
+      chip.setAttribute(KEY_HEALTH_COMPROMISE_BANNER_ATTR, '');
+      chip.setAttribute('role', 'alert');
+    }
+    meta.appendChild(chip);
+    if (reported && entry?.status === 'overdue') {
+      const overdue = doc.createElement('span');
+      overdue.textContent = STATUS_LABELS.overdue;
+      meta.appendChild(overdue);
+    }
+    if (entry?.expiry_warning && status.kind !== 'warning') {
+      const expiry = doc.createElement('span');
+      expiry.textContent = 'Expiry warning';
+      meta.appendChild(expiry);
+    }
+    if (entry?.last_rotated_at !== undefined) {
       const rotated = doc.createElement('span');
       rotated.className = 'key-health-card-rotated';
       rotated.textContent = `Last rotated ${formatRotatedAt(entry.last_rotated_at)}`;
@@ -560,15 +583,10 @@ export const mountKeyHealthPanel = (
     }
     card.appendChild(meta);
 
-    if (entry.compromise_alert) {
-      const banner = doc.createElement('p');
-      banner.setAttribute(KEY_HEALTH_COMPROMISE_BANNER_ATTR, '');
-      banner.setAttribute('role', 'alert');
-      banner.className = 'key-health-compromise-banner';
-      banner.textContent =
-        'You said this key may have leaked. Replace it to clear the warning. If you cannot replace it here, sort it out yourself.';
-      card.appendChild(banner);
-    }
+    const desc = doc.createElement('p');
+    desc.className = 'key-health-card-desc';
+    desc.textContent = info.description;
+    card.appendChild(desc);
 
     const actions = doc.createElement('div');
     actions.className = 'key-health-card-actions';
@@ -577,7 +595,7 @@ export const mountKeyHealthPanel = (
       const rotateOp = ROTATE_OP_FOR_CLASS[key_class];
       if (rotateOp !== undefined) {
         const rotateButton = makeButton(
-          'Replace it now',
+          'Replace key',
           'refresh',
           KEY_HEALTH_ROTATE_BTN_ATTR,
           key_class,
@@ -591,40 +609,58 @@ export const mountKeyHealthPanel = (
             transitionTo('confirm');
           },
         );
-        rotateButton.setAttribute('aria-label', `Rotate ${info.label} now`);
+        rotateButton.setAttribute('aria-label', `Replace key (${info.label})`);
         actions.appendChild(rotateButton);
       }
-      const compromiseButton = makeButton(
-        'Say it may have leaked',
-        'shield-alert',
-        KEY_HEALTH_COMPROMISE_BTN_ATTR,
-        key_class,
-        'danger',
-        () => {
-          pendingActionFocus = {
-            attr: KEY_HEALTH_COMPROMISE_BTN_ATTR,
-            value: key_class,
-          };
-          pendingAction = { op: 'mark_compromised', key_class };
-          transitionTo('confirm');
-        },
-      );
-      compromiseButton.setAttribute(
-        'aria-label',
-        `Mark ${info.label} compromised`,
-      );
-      actions.appendChild(compromiseButton);
-    } else {
+      if (!reported) {
+        const compromiseButton = makeButton(
+          'Report possible leak',
+          'shield-alert',
+          KEY_HEALTH_COMPROMISE_BTN_ATTR,
+          key_class,
+          'danger',
+          () => {
+            pendingActionFocus = {
+              attr: KEY_HEALTH_COMPROMISE_BTN_ATTR,
+              value: key_class,
+            };
+            pendingAction = { op: 'mark_compromised', key_class };
+            transitionTo('confirm');
+          },
+        );
+        compromiseButton.setAttribute(
+          'aria-label',
+          `Report possible leak (${info.label})`,
+        );
+        actions.appendChild(compromiseButton);
+      }
+    } else if (availability === 'managed_elsewhere') {
+      const destination = key_class === 'tls_private_key' || key_class === 'webclient_token'
+        ? opts.destinations?.[key_class] : undefined;
+      if (destination) {
+        const link = doc.createElement('a');
+        link.className = 'key-health-link';
+        link.setAttribute('href', destination.href);
+        link.textContent = destination.label;
+        link.addEventListener('click', event => {
+          if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          if (disposed || state !== 'idle' || !wrapper.contains(link) || destination.reveal()) event.preventDefault();
+        });
+        actions.appendChild(link);
+      } else {
+        const note = doc.createElement('p');
+        note.className = 'key-health-card-note';
+        note.textContent = 'These controls are unavailable in this session.';
+        actions.appendChild(note);
+      }
+    }
+    if (reported && actions.children.length === 0) {
       const note = doc.createElement('p');
       note.className = 'key-health-card-note';
-      note.textContent =
-        availability === 'managed_elsewhere'
-          ? WHERE_MANAGED[key_class] ?? 'Looked after somewhere else.'
-          : COPY.unavailable_note;
+      note.textContent = COPY.unavailable_note;
       actions.appendChild(note);
     }
-
-    card.appendChild(actions);
+    if (actions.children.length > 0) card.appendChild(actions);
     return card;
   };
 
@@ -644,35 +680,21 @@ export const mountKeyHealthPanel = (
     const title = doc.createElement('h4');
     title.className = 'key-health-card-title';
     title.textContent = 'Keyfile';
-    card.appendChild(title);
-
-    const desc = doc.createElement('p');
-    desc.className = 'key-health-card-desc';
-    desc.textContent =
-      'The file this server uses to unlock its own keys when it starts. It '
-      + 'protects every key below.';
-    card.appendChild(desc);
-
-    const meta = doc.createElement('div');
-    meta.className = 'key-health-card-meta';
+    const header = doc.createElement('div');
+    header.className = 'keyfile-posture-header';
+    header.appendChild(title);
     const chip = doc.createElement('span');
-    // ⚠ Own tone classes rather than the rotation chips' severity classes:
-    // those reference `--success-bg` / `--warning-bg` / `--warning`, none of
-    // which the canonical D-174 token set defines (it ships `--ok-bg` /
-    // `--warn-bg` / `--danger-bg`, and `--success` / `--warn` resolve to
-    // neutral `--fg` on purpose — "no new hues"). Inheriting them would
-    // inherit a chip that renders with no background at all.
     chip.className = `keyfile-posture-chip keyfile-posture-chip-${view_.tone}`;
     chip.textContent = view_.status;
-    meta.appendChild(chip);
-    card.appendChild(meta);
+    header.appendChild(chip);
+    card.appendChild(header);
 
-    const detail = doc.createElement('p');
-    detail.className = 'keyfile-posture-detail';
-    detail.textContent = view_.detail;
-    card.appendChild(detail);
-
-    if (view_.consequence !== null) {
+    if (view_.consequence === null) {
+      const detail = doc.createElement('p');
+      detail.className = 'keyfile-posture-detail';
+      detail.textContent = view_.detail;
+      card.appendChild(detail);
+    } else {
       const consequence = doc.createElement('p');
       consequence.setAttribute(KEYFILE_POSTURE_CONSEQUENCE_ATTR, '');
       consequence.setAttribute('role', 'alert');
@@ -686,7 +708,14 @@ export const mountKeyHealthPanel = (
       remediation.setAttribute(KEYFILE_POSTURE_REMEDIATION_ATTR, '');
       remediation.className = 'keyfile-posture-remediation';
       remediation.textContent = view_.remediation;
-      card.appendChild(remediation);
+      const details = doc.createElement('details');
+      details.open = recoveryDetails?.open ?? false;
+      recoveryDetails = details;
+      const summary = doc.createElement('summary');
+      summary.textContent = 'How to seal the keyfile';
+      details.appendChild(summary);
+      details.appendChild(remediation);
+      card.appendChild(details);
     }
 
     return card;
@@ -730,25 +759,42 @@ export const mountKeyHealthPanel = (
     heading.textContent = COPY.intro_heading;
     heading.setAttribute('tabindex', '-1');
     readFocusTarget = heading;
-    const body = doc.createElement('p');
-    body.className = 'key-health-help';
-    body.textContent = COPY.intro_body;
     wrapper.appendChild(heading);
-    wrapper.appendChild(body);
 
-    const list = doc.createElement('div');
-    list.className = 'key-health-list';
-    // D-212 §7.10 — first, deliberately: it is the protection the whole
-    // list below inherits, and burying it under seven rotation cards is
-    // how a standing disclosure stops standing.
-    const keyfileCard = renderKeyfilePostureCard();
-    if (keyfileCard !== null) list.appendChild(keyfileCard);
-    postureList = list;
-    postureCard = keyfileCard;
-    for (const key_class of KEY_HEALTH_DISPLAY_ORDER) {
-      list.appendChild(renderCard(key_class));
+    // Keep the independent posture read anchored ahead of outstanding reports.
+    // Every class appears once, with the actions the server actually allows.
+    const overview = doc.createElement('div');
+    overview.className = 'key-health-overview';
+    postureList = overview;
+    postureCard = renderKeyfilePostureCard();
+    if (postureCard) overview.appendChild(postureCard);
+    wrapper.appendChild(overview);
+    const groups = new Map<RotationAvailability, HTMLElement>();
+    for (const key of KEY_HEALTH_DISPLAY_ORDER) {
+      const entry = view?.key_health[key];
+      const availability = entry ? view?.availability[key] ?? 'unavailable' : 'unavailable';
+      const card = renderCard(key, availability);
+      if (entry?.compromise_alert) {
+        overview.appendChild(card);
+        continue;
+      }
+      let group = groups.get(availability);
+      if (!group) {
+        group = doc.createElement('div');
+        group.className = 'key-health-list';
+        groups.set(availability, group);
+      }
+      group.appendChild(card);
     }
-    wrapper.appendChild(list);
+    for (const [availability, label] of GROUPS) {
+      const list = groups.get(availability);
+      if (!list) continue;
+      const title = doc.createElement('h3');
+      title.className = 'key-health-group-title';
+      title.textContent = label;
+      wrapper.appendChild(title);
+      wrapper.appendChild(list);
+    }
   };
 
   const renderConfirm = (): void => {
@@ -758,14 +804,29 @@ export const mountKeyHealthPanel = (
       return;
     }
     const copy = ROTATION_COPY[action.op];
+    const report = action.op === 'mark_compromised';
+    const key = report ? action.key_class : ROTATION_OP_KEY_CLASS[action.op];
+    const name = key === 'tls_private_key' ? KEY_CLASS_INFO[key].label : KEY_CLASS_INFO[key].label.toLowerCase();
     const heading = doc.createElement('h3');
     heading.className = 'key-health-title';
-    heading.textContent = copy.confirm_title;
+    heading.textContent = report ? `Report a possible leak of the ${name}?` : copy.confirm_title;
 
     const body = doc.createElement('p');
     body.className = 'key-health-help key-health-help-confirm';
     body.setAttribute('role', 'alert');
     body.textContent = copy.confirm_body;
+    let confirmLabel = `Replace ${name}`;
+    if (report) {
+      // Per-device and per-vendor rotations require an explicit selector.
+      const manual = key === 'webclient_token' || key === 'webhook_secret';
+      confirmLabel = manual ? 'Record leak report' : 'Report and replace';
+      if (manual) {
+        body.textContent = `Recued records the report. You must replace each affected ${key === 'webclient_token' ? 'device token' : 'webhook secret'} separately.`;
+      } else {
+        const op = key === 'sub_dek' ? 'master_dek_rotate' : ROTATE_OP_FOR_CLASS[key];
+        if (op) body.textContent += ` ${ROTATION_COPY[op].confirm_body}`;
+      }
+    }
     wrapper.appendChild(heading);
     wrapper.appendChild(body);
 
@@ -797,7 +858,7 @@ export const mountKeyHealthPanel = (
     );
     actions.appendChild(cancelButton);
     actions.appendChild(
-      makeButton('Yes, continue', action.op === 'mark_compromised' ? 'shield-alert' : 'refresh', KEY_HEALTH_CONFIRM_BTN_ATTR, '', 'danger', () => {
+      makeButton(confirmLabel, report ? 'shield-alert' : 'refresh', KEY_HEALTH_CONFIRM_BTN_ATTR, '', 'danger', () => {
         pendingRotatePromise = runRotate(action);
       }),
     );
@@ -836,8 +897,7 @@ export const mountKeyHealthPanel = (
 
     const result = lastSuccess;
     heading.textContent = result ? ROTATION_COPY[result.op].success_title : 'Done.';
-    body.textContent =
-      'Done, and written down.';
+    body.textContent = 'Recued recorded this change in the audit log.';
     wrapper.appendChild(heading);
     wrapper.appendChild(body);
 
@@ -890,13 +950,13 @@ export const mountKeyHealthPanel = (
   const renderError = (): void => {
     const heading = doc.createElement('h3');
     heading.className = 'key-health-title key-health-title-error';
-    heading.textContent = 'Rotation failed.';
+    const reporting = pendingAction?.op === 'mark_compromised';
+    heading.textContent = reporting ? 'Check the leak report.' : 'Rotation failed.';
     const hint = doc.createElement('p');
     hint.className = 'key-health-help';
-    hint.textContent = remediationFor(
-      lastErrorCode,
-      lastErrorMessage || 'Unknown error — check server logs + retry.',
-    );
+    hint.textContent = reporting && lastErrorCode !== 'compromise_already_recorded'
+      ? 'The server may have saved the report. Go back to check the latest key status.'
+      : remediationFor(lastErrorCode, lastErrorMessage || 'Check the server logs and try again.');
 
     const errBox = doc.createElement('p');
     errBox.setAttribute('role', 'alert');
@@ -915,6 +975,12 @@ export const mountKeyHealthPanel = (
     const back = makeButton('Back', 'undo', KEY_HEALTH_BACK_BTN_ATTR, '', 'secondary', () => {
       const focusTarget = pendingActionFocus;
       pendingAction = null;
+      // markCompromised writes the ledger before it attempts replacement.
+      // A failure may have changed the available actions on this key.
+      if (reporting) {
+        pendingLoadPromise = runLoad();
+        return;
+      }
       transitionTo('idle');
       if (focusTarget !== null) {
         focusIfSupported(findBtn(focusTarget.attr, focusTarget.value));
@@ -962,7 +1028,9 @@ export const mountKeyHealthPanel = (
         break;
     }
     const target = keepReadFocus && state === 'idle' && pendingActionFocus !== null
-      ? findBtn(pendingActionFocus.attr, pendingActionFocus.value) ?? readFocusTarget
+      ? findBtn(pendingActionFocus.attr, pendingActionFocus.value)
+        ?? findBtn(KEY_HEALTH_ROTATE_BTN_ATTR, pendingActionFocus.value)
+        ?? readFocusTarget
       : readFocusTarget;
     if ((keepReadFocus || keepRotationFocus) && target && (target.getClientRects?.().length ?? 1) > 0) {
       focusIfSupported(target);
@@ -1092,9 +1160,6 @@ export const KEY_HEALTH_PANEL_STYLES = `
   border-radius: 5px;
   background: var(--bg-elev);
 }
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-card-unavailable {
-  opacity: 0.6;
-}
 [${KEY_HEALTH_PANEL_ATTR}] .key-health-card-title {
   margin: 0;
   font-size: 13px;
@@ -1111,37 +1176,9 @@ export const KEY_HEALTH_PANEL_STYLES = `
   align-items: center;
   flex-wrap: wrap;
 }
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-chip {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-chip-healthy {
-  background: var(--success-bg);
-  color: var(--success);
-}
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-chip-warning {
-  background: var(--warning-bg);
-  color: var(--warning);
-}
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-chip-overdue {
-  background: var(--danger-bg);
-  color: var(--danger);
-}
 [${KEY_HEALTH_PANEL_ATTR}] .key-health-card-rotated {
   font-size: 12px;
   color: var(--fg-muted);
-}
-[${KEY_HEALTH_PANEL_ATTR}] .key-health-compromise-banner {
-  margin: 0;
-  padding: 6px 8px;
-  background: var(--danger-bg);
-  color: var(--danger);
-  border-radius: 4px;
-  font-weight: 600;
 }
 [${KEY_HEALTH_PANEL_ATTR}] .key-health-card-note {
   margin: 0;
@@ -1192,18 +1229,6 @@ export const KEY_HEALTH_PANEL_STYLES = `
 [${KEY_HEALTH_PANEL_ATTR}] .keyfile-posture-card-unreported,
 [${KEY_HEALTH_PANEL_ATTR}] .keyfile-posture-card-unreadable {
   border-left-style: dashed;
-}
-[${KEY_HEALTH_PANEL_ATTR}] .keyfile-posture-chip {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 10px;
-  background: var(--surface-sunk);
-  color: var(--fg);
-}
-[${KEY_HEALTH_PANEL_ATTR}] .keyfile-posture-chip-unsealed {
-  background: var(--danger-bg);
-  color: var(--danger);
 }
 [${KEY_HEALTH_PANEL_ATTR}] .keyfile-posture-detail {
   margin: 0;

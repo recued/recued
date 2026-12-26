@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CollectionListQuery, CollectionRecord, MailLabelCatalog } from '@recued/contracts';
+import { formatClientDateTime, formatExactDateTime } from '@recued/ui-shared';
+import { renderMailRow } from '../data/collection-explorer.js';
 import { createMailInbox, defaultMailInboxFilters, MAIL_INBOX_PAGE_SIZE, mailInboxMemory } from '../data/mail-inbox.js';
 
 const row = (n: number): CollectionRecord => ({
@@ -127,5 +129,65 @@ describe('mailbox filters and page continuity', () => {
     inbox.reconcile(changed); expect(inbox.snapshot()!.records.some(row => row.record_id === changed.record_id)).toBe(false);
     await inbox.refresh(); expect(inbox.snapshot()!.pages).toBe(2);
     expect(inbox.snapshot()!.records.some(row => row.record_id === changed.record_id)).toBe(false);
+  });
+});
+
+it('a row says the day and the minute an email came, never the second', () => {
+  const email = { ...row(1), received_at: Date.UTC(2026, 11, 20, 14, 5, 37) };
+  const said = formatClientDateTime(email.received_at, { includeSeconds: false });
+  expect(formatExactDateTime(email.received_at)).toContain(':37');
+  for (const html of [renderMailRow(email, 'data-action'),
+    renderMailRow(email, 'data-action', undefined, undefined, { action: 'open', focusAttr: 'data-f', current: false, tabStop: false, busy: false })]) {
+    expect(html).toContain(said);
+    expect(html).not.toContain(':37');
+  }
+});
+
+describe('a snoozed conversation in "All saved mail"', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** What the server answers: the saved emails, those of the snoozed conversation with the time it comes back. */
+  const snoozed = () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const { rows } = fixture(3);
+    const until = Date.now() + 3_600_000;
+    const state = { until: until as number | undefined, showing: true, reads: 0 };
+    const inbox = createMailInbox(async () => {
+      state.reads++;
+      return { records: rows.map(row => row.record_id === 'mail-002' && state.until !== undefined ? { ...row, snoozed_until: state.until } : row) };
+    }, () => {}, undefined, {
+      list: async () => { throw new Error('The Inbox view was not asked for.'); },
+      change: async () => { throw new Error('No snooze was changed.'); },
+      canRefresh: () => state.showing,
+    });
+    const words = () => inbox.snapshot()!.records.map(row => renderMailRow(row, 'data-action').includes(
+      `Snoozed until ${formatClientDateTime(until, { includeSeconds: false })}`));
+    return { inbox, state, until, words };
+  };
+
+  it('stays in the list and says the day and time it comes back, until it is back', async () => {
+    const { inbox, state, until, words } = snoozed();
+    await inbox.select('work', true, true);
+    expect(words()).toEqual([false, true, false]);
+    // Nothing is read again before then, and once it is back the row no longer says so.
+    await vi.advanceTimersByTimeAsync(3_599_000); expect(state.reads).toBe(1);
+    state.until = undefined;
+    await vi.advanceTimersByTimeAsync(until - Date.now()); expect(state.reads).toBe(2);
+    expect(words()).toEqual([false, false, false]);
+    await vi.advanceTimersByTimeAsync(3_600_000); expect(state.reads).toBe(2);
+    inbox.dispose();
+  });
+
+  it('leaves the list alone while an email is open, and asks again where this clock is ahead of the server\'s', async () => {
+    const { inbox, state, until, words } = snoozed();
+    await inbox.select('work', true, true);
+    state.showing = false;
+    await vi.advanceTimersByTimeAsync(until - Date.now()); expect(state.reads).toBe(1);
+    state.showing = true;
+    // Still snoozed by the server's clock.
+    await vi.advanceTimersByTimeAsync(5000); expect(state.reads).toBe(2); expect(words()).toEqual([false, true, false]);
+    state.until = undefined;
+    await vi.advanceTimersByTimeAsync(5000); expect(state.reads).toBe(3); expect(words()).toEqual([false, false, false]);
+    inbox.dispose();
   });
 });

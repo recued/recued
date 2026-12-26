@@ -215,7 +215,8 @@ export interface WorkEntityListRpcRequest {
   include_deleted?: boolean;
   limit?: number;
   offset?: number;
-  /** Task/booking/commitment search across the complete result set, before pagination. */
+  /** Search of tasks, projects, bookings, assets and commitments across the complete result set, before pagination.
+   *  Projects since 2026-12-25: an earlier server refuses it with `bad_request`. */
   search?: string;
   /** Task-only completion, resolved date window, and ordering. */
   task_filter?: TaskListFilter;

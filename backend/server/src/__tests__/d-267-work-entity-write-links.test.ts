@@ -141,7 +141,7 @@ describe('D-267 — a recipe-written work entity is reachable from data.timeline
 
   it('task-update links the same task, so the feed is a history and not one row', async () => {
     const rows = await runWorkEntity('task-update', {
-      id: 'patch', ingredient: 'task-update', input: { id: 'task-1', patch: { title: 'Ship it' } },
+      id: 'patch', ingredient: 'task-update', input: { id: 'task-1', title: 'Ship it' },
     });
     expect(rows).toContainEqual({ entity_id: 'task:task-1', kind: 'execution.write' });
   });

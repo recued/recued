@@ -74,7 +74,8 @@ export const mountBackupWatchdog = (options: {
     const changed = hasDraft(), discardDisabled = disposed || busy || !changed;
     if (!disposed && discardDisabled && doc.activeElement === discard) enabled.focus();
     discard.disabled = discardDisabled;
-    draftStatus.textContent = changed ? 'Unsaved monitor changes.' : 'No unsaved monitor changes.';
+    const message = changed ? 'Unsaved monitor changes.' : 'No unsaved monitor changes.';
+    if (draftStatus.textContent !== message) draftStatus.textContent = message;
     save.disabled = disposed || busy || !current || current.state === 'unavailable';
     remove.disabled = save.disabled || !current?.configured;
     if (setupFeedback) feedback.textContent = changed

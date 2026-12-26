@@ -39,7 +39,14 @@
  *
  *  Spec: D-268. */
 
-import { classifyAutomationFailure, type AutomationFailureBasis, type RunNeed } from '@recued/contracts';
+import {
+  classifyAutomationFailure,
+  deriveRunYield,
+  runFilesUnsaved,
+  runYieldIsTotalRefusal,
+  type AutomationFailureBasis,
+  type RunNeed,
+} from '@recued/contracts';
 import type { NotificationBlock, NotificationMessage } from '@recued/notification';
 import type { ExecuteResponse } from './types.js';
 
@@ -117,6 +124,31 @@ const handOffFix = (code: string | undefined, run_id: string | undefined): Autom
 const unitLabel = (unit: AutomationUnitRef): string =>
   unit.name !== undefined && unit.name !== '' ? unit.name : unit.recipe_id;
 
+/** The automation's name as the app writes it outside its recipe's group (`by-recipe.ts`): its recipe's name, after
+ *  its dish's own name when it has one (`repo: recued-dev · Watch a repo`; a recipe's only dish has none, D-319).
+ *  The owner, of notices titled with a recipe id (`save-mail-attachments failed`), 2026-12-21: *"fix it"*.
+ *
+ *  ⚠ Takes the lookups as a thunk and swallows their throw: a notice whose name could not be read still goes, under
+ *  the recipe id, as before. Undefined when neither name is known. */
+export const automationNameOf = (
+  lookup: () => {
+    readonly recipe?: { readonly metadata?: { readonly name?: unknown } } | null;
+    readonly dish?: { readonly name?: unknown } | null;
+  },
+): string | undefined => {
+  let found: ReturnType<typeof lookup>;
+  try {
+    found = lookup();
+  } catch {
+    return undefined;
+  }
+  const words = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+  const recipe = words(found.recipe?.metadata?.name);
+  const dish = words(found.dish?.name);
+  return dish !== undefined && recipe !== undefined ? `${dish} · ${recipe}` : dish ?? recipe;
+};
+
 /** The one-line reason, trimmed so a phone notification stays readable. A long
  *  provider message is a document and belongs behind the link. */
 const REASON_MAX = 240;
@@ -152,8 +184,10 @@ export const automationFixFor = (
     switch (need.kind) {
       case 'switch':
         return {
-          text: `${need.label ?? 'Its pack'} runs a program on your server that is switched off for you: `
-            + 'turn it on under Self (you) on its Access tab.',
+          text: need.entry_keys !== undefined
+            ? `What it does in ${need.label ?? 'its pack'} is switched off for you: turn it on under Self (you) on that pack’s Access tab.`
+            : `${need.label ?? 'Its pack'} runs a program on your server that is switched off for you: `
+              + 'turn it on under Self (you) on its Access tab.',
           link_url,
         };
       case 'program':
@@ -206,6 +240,34 @@ export const describeAutomationFailureNotice = (input: {
     link_url: input.fix?.link_url ?? automationRuleLink(input.unit),
   };
 };
+
+/** D-348 §8.7 (ruled 2026-12-20) — how many files an unattended run left unsaved when it completed: the failed
+ *  items of its file-saving loops (`runFilesUnsaved`). 0 for a run that failed, was held or skipped its mail, and
+ *  for one whose every item failed, which is a total refusal the breaker handles. */
+export const filesUnsavedOf = (result: Pick<ExecuteResponse, 'success' | 'errors' | 'steps'>): number => {
+  if (!result.success || automatedMailSkipReason(result) !== undefined) return 0;
+  if (runYieldIsTotalRefusal(deriveRunYield(result.steps))) return 0;
+  return runFilesUnsaved(result.steps);
+};
+
+/** `#logs/<run-id>`: the run's own page, whose card says which files were not saved and why. */
+export const runLogLink = (run_id: string): string => `#logs/${encodeURIComponent(run_id)}`;
+
+/** D-348 §8.7 (ruled 2026-12-20) — the notice for an unattended run that saved some of its files and not others.
+ *  The owner, of an armed save that kept some of an email's files: tell them, and keep it running.
+ *
+ *  ⛔ NOT A FAILURE: no counter moves and nothing stops, since the run did the rest of its job. One per run, never
+ *  one per episode: each run's unsaved files are other files, and the owner saves each by hand. */
+export const describeFilesUnsavedNotice = (input: {
+  readonly unit: AutomationUnitRef;
+  readonly unsaved: number;
+  readonly run_id?: string | undefined;
+}): NotificationMessage => ({
+  title: `${unitLabel(input.unit)} did not save every file`,
+  text: `${input.unsaved === 1 ? 'One file' : `${input.unsaved} files`} could not be saved. `
+    + 'The run says which and why. The automation keeps running.',
+  link_url: input.run_id !== undefined && input.run_id !== '' ? runLogLink(input.run_id) : automationRuleLink(input.unit),
+});
 
 /** Decide what a just-failed unattended run means. Pure.
  *

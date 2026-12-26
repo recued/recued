@@ -1,4 +1,4 @@
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { clearSearchNavigationReturn, readSearchNavigationReturn, saveSearchNavigationReturn } from '../shell/search-navigation-return.js';
 import { createRunSearch, SEARCH_OPEN_RUN, runSearchHref, type RunSearchState, type RunSearchCallers } from './run-search.js';
 import { describeRunSearchFilters } from './run-search-filters.js';
@@ -62,7 +62,7 @@ export const renderRunSearchReview = (review: RunSearchReview | undefined, selec
   if (index < 0) return '';
   const filters = describeRunSearchFilters(search.filters ?? {}), scope = search.scope;
   const window = scope?.started_from !== undefined && scope.started_before !== undefined
-    ? `<p>Run start window: ${e(new Date(scope.started_from).toLocaleString())} through ${e(new Date(scope.started_before - 1).toLocaleString())}.</p>` : '';
+    ? `<p>Run start window: ${e(formatClientDateTime(scope.started_from))} through ${e(formatClientDateTime(scope.started_before - 1))}.</p>` : '';
   return `<nav class="logs-search-review" ${RUN_SEARCH_REVIEW_HOST} aria-label="Matching run navigation" aria-busy="${busy || search.loading}">
     <p id="logs-search-review-position" data-run-review-position role="status" tabindex="-1">Run ${index + 1} of ${search.matches.length} loaded</p>
     <p>${search.query ? `Search: “${e(search.query)}”` : 'All run names'}${filters ? ` · ${e(filters)}` : ''}</p>${window}

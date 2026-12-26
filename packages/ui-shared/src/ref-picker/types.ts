@@ -141,8 +141,11 @@ export interface RefPickerRenderConfig {
 export interface WireRefPickerOptions {
   /** Inventory lookup. */
   search: RefPickerSearchCaller;
-  /** Fired on every committed selection change (a pick, or a clear). */
-  onChange?: (selection: RefPickerSelection | null) => void;
+  /** In a form where a stale choice can submit a write, typing clears the old
+   * ID, blur keeps the query and a pointer choice commits on click. */
+  explicitChoice?: boolean;
+  /** Explicit choices also report the sublabel that the owner picked. */
+  onChange?: (selection: RefPickerOption | null) => void;
   /** Pre-selected value (a deep-link, a stored id). */
   initialValue?: RefPickerSelection | null;
   /** Render config — the renderers reuse it on every surgical repaint. */

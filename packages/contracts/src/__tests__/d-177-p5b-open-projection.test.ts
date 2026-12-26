@@ -161,12 +161,28 @@ describe('computeOpenProjection origin classification', () => {
     expect(result.preview.pinned).toEqual([{ label: 'to', value: '"config@example.test"' }]);
   });
 
+  it('so is the only address of a list, and one of two is not', () => {
+    // The phone read "to ← config.recipient_email: june@home.example" under "To: june@home.example" (2026-12-24).
+    const lines = (to: unknown) => expectProjection(compute({ mergedArgs: { to } })).preview.pinned;
+    expect(lines(['{{config.x}}'])).toEqual([{ label: 'to', value: '["config@example.test"]' }]);
+    expect(lines(['{{config.x}}', 'b@example.test']).map(({ label }) => label)).toEqual(['to', 'to ← config.x']);
+  });
+
   it('a value built from its source keeps the source line: it says something new', () => {
     const result = expectProjection(compute({ mergedArgs: { to: 'Dear {{config.x}}' } }));
     expect(result.preview.pinned).toEqual([
       { label: 'to', value: '"Dear config@example.test"' },
       { label: 'to ← config.x', value: '"config@example.test"' },
     ]);
+  });
+
+  // 2026-12-25 — a loop over people written into the recipe: "as long as these stay exactly as they are now: To: {{item.to}}".
+  it('a value that follows from what the recipe itself says is told so, never by the name the recipe calls it', () => {
+    const steps = [{ id: 'people', transform: 'default', value: [{ email: 'ella@example.test' }], fallback: [] },
+      { id: 'send', ingredient: 'mail.send', foreach: '{{step.people}}' }];
+    for (const [to, value] of [['{{item.email}}', 'as the recipe has it'], [['{{item.email}}'], 'as the recipe has it'], ['ella@example.test', '"ella@example.test"']] as const) {
+      expect(expectProjection(compute({ mergedArgs: { to }, steps, gatedStepId: 'send' })).preview.pinned).toEqual([{ label: 'to', value }]);
+    }
   });
 
   it('the preview is never cut: the renderer folds, caps and says what it left out', () => {

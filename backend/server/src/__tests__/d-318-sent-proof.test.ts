@@ -12,7 +12,10 @@
 
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MAIL_CHAT_BURST_MAX, type MailSentByMessageIdResult } from '@recued/contracts';
+import {
+  MAIL_CHAT_BURST_MAX, MAIL_CHAT_TEST_TTL_MS, mailChatTestSubject, type MailSentByMessageIdResult,
+} from '@recued/contracts';
+import { handleMailChatDoorRecent } from '../collections/mail/chat-door-handler.js';
 
 import type { MailStoredContext, MailUpsertAttachment } from '../collections/mail/mail-collection.js';
 import { mailHeaderMap, normalizeRfcMessageId, type CanonicalMessage } from '../collections/mail/provider.js';
@@ -179,6 +182,60 @@ const runUntilSettled = async (proof: MailChatSentProof, id = ID, limitMs = 2 * 
   }
   return proof.get(CHAT, id);
 };
+
+describe('Email chat test watches', () => {
+  it('keeps the exact request through same-time arrivals, a reused subject and rotation out of Recent', () => {
+    const h = harness();
+    const ofRequest = (_chat: string, id: string) => ({
+      state: id === ID ? 'failed' as const : 'sent' as const, sent_at: id === ID ? null : clock,
+    });
+    const base = { chat_mailbox: CHAT, chat_address: null, ask_prefix: 'ask:' };
+    const read = (code?: string) => handleMailChatDoorRecent(
+      { store: h.door, requests: h.proof, answers: { ofRequest } }, { test: { ...base, code } },
+    );
+    const watch = read().test;
+    if (watch?.status !== 'watching') throw new Error('Missing test reference');
+    const subject = mailChatTestSubject(base.ask_prefix, watch.code);
+    const other = (n: number, title: string): void => store(h, request({
+      subject: title, source_id: `other-${n}`, rfc_message_id: `<other-${n}@owner.example>`,
+    }), stored({ record_id: `mail:other-${n}` }));
+    other(0, `${subject} extra`);
+    other(1, `ask: unrelated ${watch.code}`);
+    expect(read(watch.code).test).toEqual(watch);
+    store(h, request({ subject }), stored());
+    for (let i = 2; i < 13; i++) other(i, i === 2 ? subject : 'ask: unrelated');
+    const result = read(watch.code);
+    expect(result.requests).toHaveLength(10);
+    expect(result.requests.every(item => item.answer === 'sent')).toBe(true);
+    expect(result.test).toEqual({ ...watch, request: {
+      arrived_at: clock, from: OWNER_ADDRESS, state: 'pending', proof: null, reason: null,
+      chat: null, chat_reason: null, sender_auth: 'unknown', answer: 'failed', answered_at: null,
+    } });
+    expect(JSON.stringify(result)).not.toContain(ID);
+    expect(JSON.stringify(result)).not.toContain(subject);
+  });
+
+  it('keeps simultaneous tests independent, applies sender proof, and expires stale references', async () => {
+    const h = harness();
+    h.door.setAskPrefix(null);
+    const base = { chat_mailbox: CHAT, chat_address: null, ask_prefix: null };
+    const first = h.proof.test(base);
+    const second = h.proof.test(base);
+    if (first.status !== 'watching' || second.status !== 'watching') throw new Error('Missing test reference');
+    expect(first.code).not.toBe(second.code);
+    land(h, request({ subject: mailChatTestSubject(null, second.code), from: 'other@foreign.example' }), stored());
+    await h.proof.tick();
+    expect(h.proof.test({ ...base, code: first.code })).toEqual(first);
+    expect(h.proof.test({ ...base, code: second.code })).toMatchObject({ request: { reason: 'not_owner' } });
+    expect(h.admit).not.toHaveBeenCalled();
+    h.door.setChatMailbox('another');
+    expect(h.proof.test({ ...base, code: second.code }).status).toBe('changed');
+    expect(h.proof.test({ ...base, chat_mailbox: 'another', code: second.code }).status).toBe('expired');
+    h.door.setChatMailbox(CHAT);
+    clock += MAIL_CHAT_TEST_TTL_MS;
+    expect(h.proof.test({ ...base, code: first.code }).status).toBe('expired');
+  });
+});
 
 describe('D-318 step 2 — proof (a), the owner’s Sent record', () => {
   it('proves a request by the owner’s Sent record, once, and hands it on once', async () => {

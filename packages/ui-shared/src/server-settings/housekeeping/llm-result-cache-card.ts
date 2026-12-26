@@ -51,6 +51,7 @@
  *
  *  Spec: D-145 § A.7.10 + PA11 widening note. */
 
+import { jobName } from './job-name.js';
 import { e } from '../../template.js';
 import { button } from '../../primitives/button.js';
 import { inlineError } from '../../primitives/message.js';
@@ -116,7 +117,7 @@ const renderPerTopicTable = (
           .map(
             (row) => `
           <tr data-topic="${e(row.topic)}">
-            <td><code>${e(row.topic)}</code></td>
+            <td><span>${e(jobName(row.topic))}</span></td>
             <td>${row.entry_count.toLocaleString()}</td>
             <td>${row.hit_count.toLocaleString()}</td>
             <td>${e(formatCacheHitRate(row.entry_count, row.hit_count))}</td>

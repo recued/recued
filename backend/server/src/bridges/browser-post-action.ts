@@ -1,4 +1,4 @@
-import { BROWSER_POST_ACTION_CHARS, isBrowserControlEvidence, isBrowserFieldEvidence, isBrowserExtractionTargets, isBrowserInteractionTargets, isBrowserPostActionState, isBrowserFailureObservation, isBrowserReadState,
+import { BROWSER_POST_ACTION_CHARS, isBrowserRecordBlock, isBrowserControlEvidence, isBrowserFieldEvidence, isBrowserExtractionTargets, isBrowserInteractionTargets, isBrowserPostActionState, isBrowserFailureObservation, isBrowserReadState,
   type BrowserPostActionState, type BrowserFailureObservation, type BrowserCurrentView } from '@recued/contracts';
 import { outlineForPreview } from './page-outline.js';
 
@@ -51,13 +51,19 @@ const boundView = <T extends { view?: BrowserCurrentView }>(out: T): T => {
 };
 
 /** Not a completed planned read or a claim of application success. */
-export const browserPostActionState = (state: Omit<BrowserPostActionState, 'view' | 'view_status' | 'reason'>,
+export const browserPostActionState = ({ view_after_reads, ...state }: Omit<BrowserPostActionState, 'view' | 'view_status' | 'reason'>,
   read?: Record<string, unknown>, reason: BrowserPostActionState['reason'] = 'read_failed'): BrowserPostActionState => {
   const unavailable: BrowserPostActionState = { ...state, view_status: 'unavailable', reason };
   if (!read) return unavailable;
   const view = currentView(read, state.current_page);
   if (!view) return { ...unavailable, reason: 'not_fresh' };
-  const out = boundView<BrowserPostActionState>({ ...state, view_status: 'fresh', view });
+  const out = boundView<BrowserPostActionState>({ ...state, view_status: 'fresh', view,
+    ...(view_after_reads ? { view_after_reads } : {}) });
+  // The index yields to every existing piece of evidence, including controls.
+  if (out.view && isBrowserRecordBlock(read.record_block)) {
+    const indexed = { ...out, view: { ...out.view, record_block: read.record_block } };
+    if (isBrowserPostActionState(indexed)) return indexed;
+  }
   return isBrowserPostActionState(out) ? out : { ...unavailable, reason: 'not_fresh' };
 };
 

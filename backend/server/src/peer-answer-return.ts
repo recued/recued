@@ -185,7 +185,7 @@ export const continueRecordedPeerAnswer = (
           run_id: row.run_id,
           gated_step_id: row.gated_step_id,
           exchange_ref: row.exchange_ref,
-          status_message: 'The peer received the question and returned an authenticated answer.',
+          status_message: 'The other server received the question and has answered.',
         });
         // Receipt terminality and peer-answer continuation are separate facts.
         // A still-dispatching receipt is normally confirmed here; if boot

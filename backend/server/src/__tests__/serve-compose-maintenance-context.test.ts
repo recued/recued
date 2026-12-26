@@ -138,6 +138,8 @@ describe('composeMaintenanceContext', () => {
       gate: options.storage.gateRegistry?.schedules,
       auditLog: options.storage.auditLog,
       eventBus: options.storage.eventBus,
+      // Why a run a schedule started, and a step held, ended.
+      runExitOf: expect.any(Function),
     });
 
     const scheduleOptions = maintenanceMocks.createScheduleStore.mock

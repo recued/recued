@@ -60,7 +60,7 @@ const QUICKBOOKS_FIELDS: readonly ConnectionField[] = [
     label: 'Environment',
     type: 'select',
     options: CONNECTION_SANDBOX_FLAG_VALUES,
-    help: 'Pick "sandbox" for Intuit Development keys + a sandbox company, or "production" for Production keys + a real company. Sets the QuickBooks API host.',
+    help: 'Pick "production" for your real company, with the Production keys of your Intuit app. Intuit shows those once you have filled in the app\'s details and it has approved your answers to its questionnaire. Pick "sandbox" for a test company, with the Development keys.',
   },
   {
     key: 'config.base_url',
@@ -82,13 +82,13 @@ const QUICKBOOKS_FIELDS: readonly ConnectionField[] = [
     key: 'auth.client_id',
     label: 'OAuth Client ID',
     type: 'text',
-    help: 'From your Intuit app — developer.intuit.com → your app → Keys & OAuth → Client ID (use the Development or Production keys matching the environment above).',
+    help: 'At developer.intuit.com, open your app, then Keys and credentials. Choose Production for a real company or Development for a test company, and turn on Show credentials.',
   },
   {
     key: 'auth.client_secret',
     label: 'OAuth Client Secret',
     type: 'secret',
-    help: 'From your Intuit app — Keys & OAuth → Client Secret.',
+    help: 'On the same page at Intuit, beside the Client ID.',
   },
   // Single token endpoint — shared across sandbox + production (unlike
   // Salesforce). Fixed + hidden.

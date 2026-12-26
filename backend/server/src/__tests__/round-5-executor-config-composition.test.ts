@@ -44,6 +44,7 @@ import type { AnnotationStore } from '../storage/annotation-store.js';
 import { createAnnotationStore } from '../storage/annotation-store.js';
 import { createBlobStore } from '../storage/blob-store.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
+import { createServerTimeZoneStore } from '../storage/server-timezone-store.js';
 import { createKernelAdapter } from '@recued/ingredients';
 import { createIngredientExecutor } from '@recued/ingredients';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
@@ -60,6 +61,7 @@ import { handleFileRead } from '../collections/file/file-read-handler.js';
 import { createServerRecipePath } from './helpers/server-recipe-path.js';
 import type { CsvTransformResult, CsvInspectResult } from '@recued/contracts';
 import type { CacheStore } from '@recued/cache';
+import type { VirusScanDeps } from '../file-virus-scan.js';
 import type { ConnectionStoreSqlite } from '../storage/connection-store.js';
 import type { ContactStore } from '../storage/contact-store.js';
 import type { EngagementRateControlStore } from '../storage/engagement-rate-control-store.js';
@@ -123,6 +125,7 @@ const alwaysTopLevelKeys = [
   'llmQuota',
   'manifests',
   'onTokenUsage',
+  'ownerClock',
   'resolveLlmConfig',
   // D-250 § D — ALWAYS top-level, and deliberately not conditional like the
   // two hooks above it. Those feed the daily budget counter, which lives on
@@ -155,6 +158,8 @@ const alwaysKernelKeys = [
   'aiAutomationHand',
   'preapprovalRequest',
   'mailDraft',
+  // 2026-12-26 — what a changed draft keeps where a box was left blank. Always wired, as `mailDraft` is.
+  'draftForChange',
   'kitchenDraftImport',
   'kitchenDraftFromJob',
   'kitchenDraft',
@@ -164,6 +169,10 @@ const alwaysKernelKeys = [
   // `mailDraftSaveToMailbox` dep absent and the call raises rather than the key
   // vanishing from this shape.
   'mailDraftSaveToMailbox',
+  // 2026-12-24 — a client's document reminder: its service comes with Reception, composed after this config, and is read
+  // per call as the payment services are.
+  'mailDocumentReminderSend',
+  'mailDocumentReminderStatus',
   'collectionGet',
   'collectionList',
   'collectionSearch',
@@ -758,6 +767,22 @@ describe('composeExecutorConfig top-level shape', () => {
   });
 });
 
+describe('the day and the clock a workflow\'s AI step is given', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('is the owner\'s, where a server elsewhere has another, and follows a changed setting', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-25T23:30:00Z') });
+    const db = makeDb();
+    const { config } = await composeWith({ db });
+    const zone = createServerTimeZoneStore(db);
+    zone.write('fixed', 'Asia/Tokyo', 1);
+    // The comma after the weekday comes and goes with the version of Node.
+    expect(config.ownerClock?.()).toEqual({ day: expect.stringMatching(/^Saturday,? 26 December 2026$/u), time_zone: 'Asia/Tokyo' });
+    zone.write('fixed', 'America/Los_Angeles', 2);
+    expect(config.ownerClock?.()).toEqual({ day: expect.stringMatching(/^Friday,? 25 December 2026$/u), time_zone: 'America/Los_Angeles' });
+  });
+});
+
 describe('composeExecutorConfig llmManager derivation', () => {
   it('keeps token hooks present and undefined when llmManager is absent', async () => {
     const { config } = await composeWith({ llmManager: undefined });
@@ -1145,6 +1170,51 @@ describe('composeExecutorConfig kernel dispatcher shape', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('gates the forward and attachment reads on the mail reads (D-348 slice 1)', async () => {
+    expectAbsent(kernelOf((await composeWith()).config), ['mailForwardCompose', 'mailAttachmentsRead']);
+    const registry = createCollectionRegistry();
+    const kernel = kernelOf((await composeWith({
+      mailMessageReads: {
+        message: { getCollection: () => undefined, listMailInstances: async () => ({ instances: [] }) },
+        attachments: { registry, getIncarnation: () => null },
+      },
+    })).config);
+    expectPresentFunctions(kernel, ['mailForwardCompose', 'mailAttachmentsRead']);
+    // An email no mailbox holds: the forward refuses it, as one email's; the file read answers found: false.
+    await expect(kernel.mailForwardCompose?.({ slug: 'work', record_id: 'mail:1' })).rejects.toMatchObject({
+      code: 'MAIL_FORWARD_UNAVAILABLE',
+    });
+    await expect(kernel.mailAttachmentsRead?.({ slug: 'work', record_id: 'mail:1' })).resolves.toMatchObject({
+      found: false, file_ids: [],
+    });
+  });
+
+  it('gates the two reads of one stored file on the file view, and the email on the database too (D-417 slice 2)', async () => {
+    expectAbsent(kernelOf((await composeWith()).config), ['fileDescribe', 'mailFileCompose']);
+    const storedFiles = () => ({ views: { getFileView: () => null } });
+    const db = new BetterSqlite3(':memory:');
+    const kernel = kernelOf((await composeWith({ storedFiles, db })).config);
+    expectPresentFunctions(kernel, ['fileDescribe', 'mailFileCompose']);
+    // No such file: the description says so, and the email is refused, as that one file's.
+    await expect(kernel.fileDescribe?.({ file_id: 'file:1' })).resolves.toMatchObject({ found: false, file_id: 'file:1' });
+    await expect(kernel.mailFileCompose?.({ file_id: 'file:1' })).rejects.toMatchObject({ code: 'FILE_UNAVAILABLE' });
+    db.close();
+    // What went is known from the database: without one there is no email to write.
+    const without = kernelOf((await composeWith({ storedFiles, db: undefined })).config);
+    expectPresentFunctions(without, ['fileDescribe']);
+    expectAbsent(without, ['mailFileCompose']);
+  });
+
+  it('gates the virus check on the server\'s own runs, and says so while it is still starting (D-417)', async () => {
+    expectAbsent(kernelOf((await composeWith()).config), ['fileScan']);
+    let started: VirusScanDeps | undefined;
+    const kernel = kernelOf((await composeWith({ virusScan: () => started })).config);
+    expectPresentFunctions(kernel, ['fileScan']);
+    await expect(kernel.fileScan?.({ file_ids: ['file:1'] })).rejects.toMatchObject({ code: 'unavailable' });
+    started = { fileOf: () => ({ filename: 'a.pdf', verdict: 'clean' }), scans: () => [], run: async () => null };
+    await expect(kernel.fileScan?.({ file_ids: ['file:1'] })).resolves.toEqual({ clean: true, files: 1 });
   });
 
   it('uses the same canonical store to complete a store-only reception approval', async () => {
@@ -1971,6 +2041,19 @@ describe('CSV operations through the composed server', () => {
     expect(again.content_hash).toBe(selected.content_hash); expect(again.file_ref).not.toBe(selected.file_ref);
     const final = await f.run('inspect', { source: diff.file_ref });
     expect(final.source.content_hash).toBe(diff.content_hash);
+  });
+
+  it('runs a labeled multi-source reconcile recipe through kernel admission and reopens its output', async () => {
+    const f = await fixture();
+    const first = await f.seed('id,day\n001,Mon\n001,Mon\n');
+    const second = await f.seed('day,id\nMon,001\nTue,001\n');
+    const result = await f.run('reconcile', { keys: ['id', 'day'], sources: [
+      { file_ref: first, membership_column: 'First report' },
+      { file_ref: second, membership_column: 'Second report' },
+    ] });
+    expect(await f.read(result.file_ref)).toBe('id,day,First report,Second report\n001,Mon,1,1\n001,Tue,0,1\n');
+    expect(result.sources).toMatchObject([{ file_ref: first, membership_column: 'First report' },
+      { file_ref: second, membership_column: 'Second report' }]);
   });
 
   it('keeps a 100000-row file out of recipe state and returns a complete reusable result', async () => {

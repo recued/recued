@@ -5,6 +5,7 @@ import { classifyRpcError } from '../shell/rpc-error-copy.js';
 export const SITUATION_DELIVERY_PANEL_ATTR = 'data-situation-delivery';
 
 export interface SituationDeliveryPanelOptions {
+  onAvailabilityChange?: (available: boolean) => void;
   host: HTMLElement; document?: Document;
   read: () => Promise<SituationDeliveryStatus>;
   save: (settings: SituationDeliverySettings) => Promise<unknown>;
@@ -46,6 +47,7 @@ export const mountSituationDeliveryPanel = (opts: SituationDeliveryPanelOptions)
   const doc = opts.document ?? document;
   const root = doc.createElement('section');
   root.setAttribute(SITUATION_DELIVERY_PANEL_ATTR, '');
+  if (opts.onAvailabilityChange) root.hidden = true;
   opts.host.appendChild(root);
   // The form stays connected. Native time controls hold incomplete segments
   // outside `value`, so retaining a string cannot preserve an in-progress edit.
@@ -276,7 +278,7 @@ export const mountSituationDeliveryPanel = (opts: SituationDeliveryPanelOptions)
       if (disposed || ownGeneration !== generation) return;
       // D-340 slice 2 — the streams took over: Coming up is a part of them, set on Today, and the
       // Agenda's card says so. This card leaves.
-      if (next.streams) { disposed = true; root.remove(); return; }
+      if (next.streams) { disposed = true; opts.onAvailabilityChange?.(false); root.remove(); return; }
       status = next;
       unconfirmedSave = false;
       paint();
@@ -287,12 +289,17 @@ export const mountSituationDeliveryPanel = (opts: SituationDeliveryPanelOptions)
       // already being edited instead of removing its form.
       if (!status && classifyRpcError(error).code === 'unknown_method') {
         disposed = true;
+        opts.onAvailabilityChange?.(false);
         root.remove();
         return;
       }
       message(error instanceof Error ? error.message : String(error), true);
       retry.hidden = false;
     } finally {
+      if (!disposed && ownGeneration === generation && root.hidden) {
+        root.hidden = false;
+        opts.onAvailabilityChange?.(true);
+      }
       if (!disposed && ownGeneration === generation && retryOwned && doc.activeElement === notice) {
         (retry.hidden ? saveButton : retry).focus({ preventScroll: true });
       }

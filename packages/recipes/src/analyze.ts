@@ -18,7 +18,7 @@
  *  All returned arrays are deduped and sorted for deterministic output.
  */
 
-import { getKernelOp, stripCorePrefix } from '@recued/contracts';
+import { getKernelOp, refsInJson, stripCorePrefix } from '@recued/contracts';
 
 import { aiStepDispatch } from './step-dispatch.js';
 
@@ -121,11 +121,7 @@ export const analyzeRecipe = (input: unknown): RecipeSummary => {
   const contextSet = new Set<string>();
   const metaSet = new Set<string>();
 
-  const refRe = /\{\{\s*([a-z_]+)\.([a-zA-Z_][a-zA-Z0-9_.]*?)(?::[a-z]+)?\s*\}\}/g;
-  let match: RegExpExecArray | null;
-  while ((match = refRe.exec(serialized)) !== null) {
-    const ns = match[1];
-    const path = match[2];
+  for (const { ns, path } of refsInJson(serialized)) {
     // First segment is the variable / field name; nested paths collapse to the root
     const rootField = path.split('.')[0];
     if (!rootField) continue;

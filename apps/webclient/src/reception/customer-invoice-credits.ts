@@ -1,9 +1,15 @@
 import { setCustomerReviewLink } from './customer-review-link.js';
+import { addRecordCodes } from './customer-record-codes.js';
 import { mountCustomerCreditCorrections } from './customer-credit-corrections.js';
-import { CUSTOMER_INVOICE_CREDIT_RECIPE,customerInvoiceCreditLines,type Conn,type ServerRpcRegistry,
+import { CUSTOMER_INVOICE_CREDIT_RECIPE,customerDayText,customerInvoiceCreditLines,exactAmountText,type Conn,type ServerRpcRegistry,
   type CustomerPaymentHistory,type CustomerInvoiceCreditPreview,type CustomerInvoiceCreditCopy } from '@recued/contracts';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 import { downloadReceiptHtml } from './quote-signoff-receipt.js';
+import { fileNameOf } from '../shell/file-name.js';
+
+export const invoiceCreditFileName = ({ credit,invoice_ref,customer }: CustomerInvoiceCreditCopy): string =>
+  fileNameOf(credit.reversal ? 'reversed-invoice-credit' : credit.replaces_credit_id ? 'corrected-invoice-credit' : 'invoice-credit',
+    [invoice_ref,customer,credit.reversal?.reversed_on ?? credit.issued_on],'html');
 export type CustomerInvoiceCreditsConn = Conn<Pick<ServerRpcRegistry,
   'reception.signoff.invoice.credit.correction.prepare' | 'reception.signoff.invoice.credit.correction.history' | 'reception.signoff.invoice.credit.prepare' | 'reception.signoff.invoice.credit.history' | 'reception.signoff.invoice.credit.copy'>>;
 const escape = (value: string) => value.replace(/[&<>"']/g,char => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[char]!);
@@ -29,7 +35,7 @@ export const mountCustomerInvoiceCredits = (opts: { document: Document;host: HTM
   const prepare = doc.createElement('button');prepare.type = 'submit';prepare.textContent = 'Preview invoice credit';editor.appendChild(prepare);
   const close = button('Close invoice credit',editor,() => reset());const editorActions=add('div','',editor);editorActions.className='financial-actions';editorActions.appendChild(prepare);editorActions.appendChild(close);const status = add('p','',root);status.setAttribute('role','status');status.setAttribute('aria-live','polite');
   const preview = add('div','',editor);preview.setAttribute('data-invoice-credit-preview','');const review = button('Review invoice credit',editor,() => { void submit(); });review.hidden = true;
-  const runs = add('a','Review credit in Runs',editor);runs.hidden = true;
+  const runs = add('a','Review credit in Logs',editor);runs.hidden = true;
   const historyStatus = add('p','');historyStatus.setAttribute('role','status');const historyHost = add('div','');historyHost.setAttribute('data-invoice-credit-history','');
   const actions = add('div','');actions.className = 'financial-actions';const refresh = button('Refresh invoice credits',actions,() => { void loadHistory(cursor,[...previous]); });
   const newer = button('Newer invoice credits',actions,() => { if (previous.length) void loadHistory(previous.at(-1),previous.slice(0,-1)); });
@@ -37,7 +43,7 @@ export const mountCustomerInvoiceCredits = (opts: { document: Document;host: HTM
   const copyHost = add('section','');copyHost.hidden = true;copyHost.setAttribute('data-invoice-credit-copy','');add('h3','Customer invoice credit',copyHost);const copyLines = add('div','',copyHost);
   const copyActions = add('div','',copyHost);copyActions.className = 'financial-actions';
   const print = button('Print invoice credit',copyActions,() => printCopy());const download = button('Download invoice credit',copyActions,() => {
-    if (copy && !disposed) { try { downloadReceiptHtml(doc,root,`invoice-credit-${copy.copy_hash.slice(0,16)}.html`,customerInvoiceCreditHtml(copy)); } catch { status.textContent = 'The credit copy could not be downloaded. Try Print instead.'; } }
+    if (copy && !disposed) { try { downloadReceiptHtml(doc,root,invoiceCreditFileName(copy),customerInvoiceCreditHtml(copy)); } catch { status.textContent = 'The credit copy could not be downloaded. Try Print instead.'; } }
   });
   let corrections: ReturnType<typeof mountCustomerCreditCorrections> | null = null;let creditButtons: HTMLButtonElement[] = [];
   let disposed = false;let busy = false;let dirty = false;let queued = false;let generation = 0;let historyGeneration = 0;let loading = false;
@@ -76,12 +82,11 @@ export const mountCustomerInvoiceCredits = (opts: { document: Document;host: HTM
     try { const result = await opts.conn('reception.signoff.invoice.credit.history',{ signoff_id:id,limit:50,...(requested ? { cursor:requested } : {}) });if (disposed || current !== historyGeneration) return;
       if (result.credits.some(credit => credit.signoff_id !== id)) throw new Error('Credit history does not match this invoice.');
       cursor = requested;previous = trail;nextCursor = result.next_cursor;historyHost.replaceChildren();creditButtons = [];
-      for (const credit of result.credits) { const card = add('article','',historyHost);card.setAttribute('data-credit-id',credit.credit_id);add('h4',credit.credit_ref,card);
-        add('p',credit.applied_at === null ? 'Prepared only — no credit issued.' : `Issued ${credit.issued_on} · ${credit.amount} ${credit.currency}`,card);add('p',`Reason: ${credit.reason}`,card);
-        add('p',`Outstanding: ${credit.before_balance.outstanding} → ${credit.after_balance.outstanding} ${credit.currency}.`,card);
-        if (credit.run_id) add('p',`Reviewed run: ${credit.run_id}`,card);
-        if (credit.replaces_credit_id) add('p',`Replaces credit: CR-${credit.replaces_credit_id}`,card);
-        if (credit.reversal) add('p',`Reversed on ${credit.reversal.reversed_on}: ${credit.reversal.reason}${credit.reversal.replacement_credit_id ? ` · Replacement: CR-${credit.reversal.replacement_credit_id}` : ''}`,card);
+      for (const credit of result.credits) { const card = add('article','',historyHost);card.setAttribute('data-credit-id',credit.credit_id);add('h4',`Credit of ${exactAmountText(credit.amount,credit.currency)}`,card);
+        add('p',credit.applied_at === null ? 'Prepared only — no credit issued.' : `Issued ${customerDayText(credit.issued_on)}`,card);add('p',`Reason: ${credit.reason}`,card);
+        add('p',`Outstanding: ${exactAmountText(credit.before_balance.outstanding,credit.currency)} → ${exactAmountText(credit.after_balance.outstanding,credit.currency)}.`,card);
+        if (credit.replaces_credit_id) add('p','Replaces an earlier credit.',card);
+        if (credit.reversal) add('p',`Reversed on ${customerDayText(credit.reversal.reversed_on)}: ${credit.reversal.reason}${credit.reversal.replacement_credit_id ? ' · A new credit replaces it.' : ''}`,card);
         if (credit.applied_at !== null) {
           creditButtons.push(button('View customer credit copy',card,() => { void readCopy(credit.credit_id); }));
           const currentCredit = history?.credit_notes?.find(entry => entry.credit_id === credit.credit_id);
@@ -89,6 +94,8 @@ export const mountCustomerInvoiceCredits = (opts: { document: Document;host: HTM
             if (!disposed && !busy && editor.hidden && history && opts.canReview()) { copy = null;copyHost.hidden = true;clearPrint();corrections?.open(history,currentCredit); }
           }));
         }
+        addRecordCodes(doc,card,[['Credit',credit.credit_ref],['Replaces credit',credit.replaces_credit_id && `CR-${credit.replaces_credit_id}`],
+          ['Replaced by',credit.reversal?.replacement_credit_id && `CR-${credit.reversal.replacement_credit_id}`],['Reviewed run',credit.run_id]]);
       }
       historyStatus.textContent = result.credits.length ? `Invoice credit history page ${previous.length+1}.` : 'No invoice credits recorded.';
     } catch (error) { if (!disposed && current === historyGeneration) historyStatus.textContent = message(error); }
@@ -107,12 +114,12 @@ export const mountCustomerInvoiceCredits = (opts: { document: Document;host: HTM
       const matches = inventory.recipes.filter(row => row.recipe_id === CUSTOMER_INVOICE_CREDIT_RECIPE && row.recipe.recipe_id === CUSTOMER_INVOICE_CREDIT_RECIPE && row.publisher_id === 'recued-core' && row.version >= 1 && row.recipe.version === row.version && row.recipe.metadata?.recipe_bundle === 'recued-core/reception-approval');
       if (matches.length !== 1) throw new Error('Update Reception — Approval from Packs before reviewing invoice credits.');
       const result = await opts.payment.execute({ recipe_id:CUSTOMER_INVOICE_CREDIT_RECIPE,config:{ ...target.review } });if (disposed || current !== generation) return;
-      if (result.awaiting_approval === true) { queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.credit.signoff_id));status.textContent = 'Invoice credit is waiting for owner approval. Review the balance change in Runs.'; }
+      if (result.awaiting_approval === true) { queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.credit.signoff_id));status.textContent = 'Invoice credit is waiting for owner approval. Review the balance change in Logs.'; }
       else if (result.success === true && result.run_terminated === undefined) {
         const saved = await opts.conn('reception.signoff.invoice.credit.history',{ signoff_id:target.credit.signoff_id,limit:100 });if (disposed || current !== generation) return;
-        if (!saved.credits.some(credit => credit.credit_id === target.credit.credit_id && credit.applied_at !== null)) throw new Error('The run finished but this credit is unconfirmed. Check Runs and refresh.');
+        if (!saved.credits.some(credit => credit.credit_id === target.credit.credit_id && credit.applied_at !== null)) throw new Error('The run finished but this credit is unconfirmed. Check Logs and refresh.');
         dirty = false;applied = true;status.textContent = 'Invoice credit issued. Refreshing balances.';await loadHistory(undefined,[]);
-      } else throw new Error('The invoice credit was not issued. Check Runs before trying again.');
+      } else throw new Error('The invoice credit was not issued. Check Logs before trying again.');
     } catch (error) { if (!disposed && current === generation) status.textContent = message(error); }
     finally { if (!disposed && current === generation) { busy = false;controls();opts.onStateChanged();if (applied) { reset();opts.onChanged(); } } }
   };

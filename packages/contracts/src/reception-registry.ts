@@ -277,6 +277,8 @@ export interface ReceptionEndpointPreviewResult {
 }
 
 export interface ReceptionEndpointCreateInput {
+  /** A random 128-bit key per wizard draft. A retry can recover its ID, never its bearer. */
+  readonly setup_request_id?: string;
   readonly kind: ReceptionEndpointKind;
   readonly packet_declaration: PacketDeclaration;
   readonly expires_at?: number | null;
@@ -642,6 +644,9 @@ export const RECEPTION_RPC_METHODS = [
   'reception.intake_details.list',
   'reception.intake_details.get',
   'reception.intake_details.review',
+  'reception.program.list',
+  'reception.program.set',
+  'reception.program.remove',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — reception_page singleton config rpcs. Read +
   // upsert the per-server singleton row's config blob; the rpc surface
@@ -713,6 +718,8 @@ export type ReceptionRpcErrorCode =
   | 'allowed_action_unknown_for_kind'
   // D-149 P4 § A.5.1 reception_page singleton validation codes
   | 'reception_page_config_invalid'
+  | 'reception_page_changed'
+  | 'reception_setup_link_exists'
   // D-149 P5 § A.5.2 scheduling_link metadata validation. Emitted when
   // a caller-supplied `metadata` blob (passed through endpoint.create /
   // preview_draft for kind='scheduling_link') fails
@@ -782,6 +789,8 @@ export const RECEPTION_RPC_ERROR_CODES: ReadonlyArray<ReceptionRpcErrorCode> = [
   'transformation_unknown',
   'allowed_action_unknown_for_kind',
   'reception_page_config_invalid',
+  'reception_page_changed',
+  'reception_setup_link_exists',
   'scheduling_link_config_invalid',
   'intake_form_config_invalid',
   'drop_link_config_invalid',

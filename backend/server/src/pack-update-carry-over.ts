@@ -1,6 +1,8 @@
 /** D-294 — what an update carries over: the choices an install made, read
  *  back so the update dialog STARTS at them rather than at a fresh install's
- *  defaults. (The Access tier is `currentPackAccess`, D-293.)
+ *  defaults.
+ *
+ *  ── The Access level: {@link packCurrentAccess}, below.
  *
  *  ── Who may use it: who a pack is shared with NOW, read back from its install
  *  fan-out rows, so an update's "Who may use it" choice STARTS there.
@@ -28,7 +30,15 @@
  *  share and are not read here; the fan-out leaves them alone
  *  (`setForSourcePack`), so they survive the update as they are. */
 
-import { OWNER_CONTRACT_ID, type InstallAccessTier, type InstallAudienceSelection } from '@recued/contracts';
+import {
+  installGrantableOps,
+  normalizeBulkPackInstallPlan,
+  OWNER_CONTRACT_ID,
+  type BulkPackManifest,
+  type IngredientManifest,
+  type InstallAccessTier,
+  type InstallAudienceSelection,
+} from '@recued/contracts';
 
 import { gateGrantGoverningContractId } from './grant-governing-contract.js';
 import {
@@ -38,10 +48,55 @@ import {
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
 import { createPackConnectionDefaultStore } from './storage/pack-connection-default-store.js';
 import { createContractDefinitionStore } from './storage/contract-definition-store.js';
+import { packsSharing, type GrantEntryRow } from './storage/contract-grant-entry-store.js';
 import type { ContractStore } from './storage/contract-store.js';
 import type { LocalManifestStore } from './ingredient-authoring/local-manifest-store.js';
 import { getInstalledPack } from './pack-inventory.js';
-import { currentPackAccess, installedCompositionCatalogs } from './pack-operation-update-diff.js';
+import {
+  compositionPackCurrentAccess,
+  currentPackAccess,
+  installedCompositionCatalogs,
+  recordsPackCurrentAccess,
+} from './pack-operation-update-diff.js';
+import { currentPackRecipeAccess } from './recipe-grant-seed.js';
+import type { RecipeStore } from './recipe-store.js';
+
+/** The Access level a pack holds NOW, where an update's choice starts and what an update nobody picked a level for keeps:
+ *  what its granted actions tell (`currentPackAccess`, D-293), else its recipes' own switches (`currentPackRecipeAccess`,
+ *  D-247 D15.1). `records` is a Records pack's catalog, whose id its grants and its recipes are kept under. */
+export const packCurrentAccess = (
+  deps: {
+    readonly contractStore: ContractStore;
+    readonly localManifestStore?: Pick<LocalManifestStore, 'getManifest'> | undefined;
+    readonly recipeStore: RecipeStore;
+    readonly getManifest?: ((slug: string) => IngredientManifest | undefined) | undefined;
+  },
+  manifest: BulkPackManifest,
+  records?: Parameters<typeof recordsPackCurrentAccess>[2],
+): InstallAccessTier | undefined => {
+  const { contractStore, localManifestStore: installed } = deps;
+  const byActions = installed === undefined
+    ? undefined
+    : records === undefined
+      ? compositionPackCurrentAccess(contractStore, installed, manifest)
+      : recordsPackCurrentAccess(contractStore, installed, records);
+  // A pack of actions alone has no recipe to ask.
+  const includes = normalizeBulkPackInstallPlan(manifest).recipes.map(({ slug }) => slug);
+  if (byActions !== undefined || includes.length === 0) return byActions;
+  const name = records?.catalog.slug ?? manifest.slug;
+  return currentPackRecipeAccess({
+    store: deps.recipeStore,
+    contractStore,
+    isInstalled: (other) => getInstalledPack(contractStore, other) !== null,
+    getManifest: (slug) => deps.getManifest?.(slug) ?? installed?.getManifest(slug) ?? undefined,
+  }, {
+    name,
+    filedUnder: [...new Set([manifest.slug, name])],
+    includes,
+    // No recipe listed leaves the actions its level grants: none, for a pack of recipes alone.
+    onlyRecipes: installGrantableOps(manifest, new Map()).length === 0,
+  });
+};
 
 export const currentPackAudience = (input: {
   contractStore: ContractStore;
@@ -54,14 +109,14 @@ export const currentPackAudience = (input: {
   const shared = new Set<string>();
   for (const row of input.contractStore.scan('contract_grant', [])) {
     if (row.segments.length !== 2) continue;
-    const value = row.value as { granted?: unknown; source_pack?: unknown } | null;
-    if (value?.source_pack !== input.sourcePack) continue;
+    const value = row.value as Partial<GrantEntryRow> | null;
+    if (!packsSharing(value).includes(input.sourcePack)) continue;
     const contractId = row.segments[0]!;
     if (contractId === OWNER_CONTRACT_ID) {
-      if (value.granted === false) owner = false;
+      if (value?.granted === false) owner = false;
       continue;
     }
-    if (value.granted === true) shared.add(contractId);
+    if (value?.granted === true) shared.add(contractId);
   }
   if (shared.size === 0) return { owner, all_customers: false, all_other_contracts: false };
 

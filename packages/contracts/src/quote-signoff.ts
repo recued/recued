@@ -120,6 +120,8 @@ export interface QuoteSignoffSummary {
   state: QuoteSignoffState;
   /** Owner review is separate from the customer's recorded acceptance. */
   release_review?: 'not_queued' | 'waiting' | 'running' | 'closed';
+  /** The run of that review. Absent until it is queued; older servers omit it. */
+  release_run_id?: string;
   /** Present on the owner's list; older servers may omit it. */
   response?: QuoteSignoffResponse;
   /** Computed from the current quote and clock, including while awaiting review. */

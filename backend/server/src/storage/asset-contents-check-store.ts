@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
   RECUED_BUILTIN_SOURCE_ID, RpcError, type Asset, type AssetContentsCheck, type AssetContentsCheckRequest,
-  type AssetContentsCheckView, type AssetContentsFinding, type AssetContentsPart, type AssetContentsReview, type YoursKitReservationPart,
+  type AssetContentsResolution, type AssetCheckIdentity, type AssetContentsCheckView, type AssetContentsFinding,
+  type AssetContentsPart, type AssetContentsReview, type YoursKitReservationPart,
 } from '@recued/contracts';
 import { createAssetKitReservationStore } from './asset-kit-reservation-store.js';
 import { listCurrentKitParts, openAssetLendingPause, openAssetLoan } from './asset-loan-store.js';
@@ -16,10 +17,14 @@ export const ensureAssetContentsCheckSchema = (db: Database.Database): void => {
     checked_at INTEGER NOT NULL,
     request_digest TEXT NOT NULL,
     parts_json TEXT NOT NULL,
+    context_json TEXT,
     PRIMARY KEY (asset_id, asset_created_at, id)
   );
   CREATE INDEX IF NOT EXISTS idx_asset_contents_check_history
-    ON asset_contents_check(asset_id, asset_created_at, checked_at DESC, id DESC)`);
+    ON asset_contents_check(asset_id, asset_created_at, checked_at DESC, id DESC);
+  CREATE TABLE IF NOT EXISTS asset_contents_stopped_request (operation TEXT PRIMARY KEY)`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('asset_contents_check') WHERE name='context_json'").get())
+    db.exec('ALTER TABLE asset_contents_check ADD COLUMN context_json TEXT');
 };
 
 const PAGE_SIZE = 20;
@@ -34,18 +39,25 @@ const canCheck = (asset: Asset) => kept(asset) && asset.source_id === RECUED_BUI
 const changed = () => new RpcError('resource_changed', 'The kit or its loans changed. Refresh the parts and review them again.', 409);
 const invalid = (message: string) => new RpcError('bad_request', message, 400);
 
-type CheckRow = { id: string; checked_at: number; request_digest: string; parts_json: string };
-const describe = (row: CheckRow): AssetContentsCheck => ({
-  id: row.id, checked_at: row.checked_at, parts: JSON.parse(row.parts_json) as AssetContentsCheck['parts'],
-});
+type Context = { operation: string; kit: AssetCheckIdentity; returned?: AssetContentsCheck['returned'] };
+type CheckRow = { id: string; checked_at: number; request_digest: string; parts_json: string; context_json: string | null };
+const describe = (row: CheckRow, operation?: string): AssetContentsCheck => {
+  const context: Context | undefined = row.context_json ? JSON.parse(row.context_json) : undefined;
+  if (operation && context?.operation !== operation) throw changed();
+  return { id: row.id, checked_at: row.checked_at, parts: JSON.parse(row.parts_json) as AssetContentsCheck['parts'],
+    ...(context && { kit: context.kit }), ...(context?.returned && { returned: context.returned }) };
+};
+const operationFor = (kit: Asset, id: string, user: string) => hash([user, kit.id, kit.created_at, id]);
 
 export const createAssetContentsCheckStore = (db: Database.Database,
   work: Pick<WorkEntityStore, 'readAsset' | 'listAssetChildren'>,
 ): {
   snapshot: (assetId: string, offset: number) => AssetContentsCheckView | undefined;
   review: (kit: Asset, bookedParts?: readonly YoursKitReservationPart[]) => AssetContentsReview | undefined;
-  get: (kit: Asset, id: string) => AssetContentsCheck | undefined;
-  save: (input: AssetContentsCheckRequest, now: number, bookedParts?: readonly YoursKitReservationPart[]) => AssetContentsCheck;
+  get: (kit: Asset, id: string, user?: string) => AssetContentsCheck | undefined;
+  save: (input: AssetContentsCheckRequest, now: number, bookedParts?: readonly YoursKitReservationPart[],
+    user?: string, returned?: AssetContentsCheck['returned']) => AssetContentsCheck;
+  resolve: (input: { asset_id: string; asset_created_at: number; request_id: string }, user: string) => AssetContentsResolution;
   latestCurrent: (kit: Asset) => AssetContentsCheck | undefined;
 } => {
   const kits = createAssetKitReservationStore(db);
@@ -53,21 +65,24 @@ export const createAssetContentsCheckStore = (db: Database.Database,
     ORDER BY rowid DESC LIMIT ? OFFSET ?`);
   const byId = db.prepare('SELECT * FROM asset_contents_check WHERE asset_id=? AND asset_created_at=? AND id=?');
   const insert = db.prepare(`INSERT INTO asset_contents_check
-    (asset_id, asset_created_at, id, checked_at, request_digest, parts_json) VALUES (?,?,?,?,?,?)`);
+    (asset_id, asset_created_at, id, checked_at, request_digest, parts_json, context_json) VALUES (?,?,?,?,?,?,?)`);
 
   const review = (kit: Asset, bookedParts?: readonly YoursKitReservationPart[]): AssetContentsReview | undefined => {
     if (!canCheck(kit)) return;
     const parts = (bookedParts ?? listCurrentKitParts(work, kit.id)).map(part => {
       const current = work.readAsset(part.id);
-      const same = current && current.created_at === part.created_at && current.deleted_at == null;
+      const same = !!current && current.created_at === part.created_at && current.deleted_at == null;
       const kitLoan = same ? kits.openPartLoan(part) : undefined;
       const loan = same ? openAssetLoan(db, part.id) ?? (kitLoan?.asset_id !== kit.id ? kitLoan : undefined) : undefined;
-      const shown: AssetContentsPart = { id: part.id, name: part.name,
+      const shown: AssetContentsPart = { id: part.id, name: same ? current.name : part.name,
+        ...(same && current.serial_number && { serial_number: current.serial_number }),
         ...(loan || same && current?.status === 'lent' ? { loan: { due_on: loan?.due_on ?? null } } : {}) };
-      return { shown, created_at: part.created_at, loan_id: loan?.id };
+      return { shown, created_at: part.created_at, current: same, loan_id: loan?.id };
     });
     if (!parts.length && !openAssetLendingPause(db, kit)) return;
-    return { revision: hash([kit.id, kit.created_at, kit.name, parts]), parts: parts.map(part => part.shown) };
+    const identity = { id: kit.id, created_at: kit.created_at, name: kit.name,
+      ...(kit.serial_number && { serial_number: kit.serial_number }) };
+    return { kit: identity, revision: hash([identity, parts]), parts: parts.map(part => part.shown) };
   };
 
   // Follow-up checks follow save order, even when two checks share a clock tick.
@@ -91,17 +106,33 @@ export const createAssetContentsCheckStore = (db: Database.Database,
     const current = review(kit);
     const rows = history.all(kit.id, kit.created_at, PAGE_SIZE + 1, offset) as CheckRow[];
     if (!current && !rows.length) return;
-    return { asset_id: kit.id, ...(current ? { review: current } : {}), checks: rows.slice(0, PAGE_SIZE).map(describe),
+    return { asset_id: kit.id, ...(current ? { review: current } : {}), checks: rows.slice(0, PAGE_SIZE).map(row => describe(row)),
       ...(rows.length > PAGE_SIZE ? { next_offset: offset + PAGE_SIZE } : {}) };
   });
 
-  const get = (kit: Asset, id: string): AssetContentsCheck | undefined => {
+  const get = (kit: Asset, id: string, user?: string): AssetContentsCheck | undefined => {
     if (kit.deleted_at != null || typeof id !== 'string' || !UUID.test(id)) return;
     const row = byId.get(kit.id, kit.created_at, id) as CheckRow | undefined;
-    return row && describe(row);
+    return row && describe(row, user === undefined ? undefined : operationFor(kit, id, user));
   };
 
-  const save = db.transaction((input: AssetContentsCheckRequest, now: number, bookedParts?: readonly YoursKitReservationPart[]): AssetContentsCheck => {
+  // A checked return calls save inside the transaction that closes the loan,
+  // retains the photo and places holds. Resolution takes the same write lock.
+  const stopped = db.prepare('SELECT 1 FROM asset_contents_stopped_request WHERE operation=?');
+  const resolve = db.transaction((input: { asset_id: string; asset_created_at: number; request_id: string },
+    user: string): AssetContentsResolution => {
+    if (!user || typeof input.asset_id !== 'string' || typeof input.request_id !== 'string' || !UUID.test(input.request_id))
+      throw invalid('Choose the original contents check.');
+    const kit = work.readAsset(input.asset_id);
+    if (!kit || kit.deleted_at != null || kit.created_at !== input.asset_created_at) throw changed();
+    const check = get(kit, input.request_id, user);
+    if (check) return { status: 'saved', check };
+    db.prepare('INSERT OR IGNORE INTO asset_contents_stopped_request (operation) VALUES (?)')
+      .run(operationFor(kit, input.request_id, user));
+    return { status: 'stopped' };
+  }).immediate;
+  const save = db.transaction((input: AssetContentsCheckRequest, now: number, bookedParts?: readonly YoursKitReservationPart[],
+    user = '', returned?: AssetContentsCheck['returned']): AssetContentsCheck => {
     if (!input || typeof input.asset_id !== 'string' || !input.asset_id
       || typeof input.request_id !== 'string' || !UUID.test(input.request_id)
       || typeof input.expected_revision !== 'string' || !REVISION.test(input.expected_revision) || !Array.isArray(input.findings)) {
@@ -109,6 +140,8 @@ export const createAssetContentsCheckStore = (db: Database.Database,
     }
     const kit = work.readAsset(input.asset_id);
     if (!kit || kit.deleted_at != null) throw changed();
+    const operation = operationFor(kit, input.request_id, user);
+    if (stopped.get(operation)) throw new RpcError('resource_changed', 'This contents check was stopped before delivery.', 409);
     const findings = new Map<string, AssetContentsFinding>();
     for (const finding of input.findings) {
       if (!finding || typeof finding.part_id !== 'string' || !finding.part_id || findings.has(finding.part_id)
@@ -121,10 +154,12 @@ export const createAssetContentsCheckStore = (db: Database.Database,
     const prior = byId.get(kit.id, kit.created_at, input.request_id) as CheckRow | undefined;
     if (prior) {
       if (prior.request_digest !== digest) throw new RpcError('conflict', 'This check was already saved with different results.', 409);
-      return describe(prior);
+      const saved = describe(prior, prior.context_json ? operation : undefined);
+      if (saved.returned || returned) throw changed();
+      return saved;
     }
     const current = review(kit, bookedParts);
-    if (!current || current.revision !== input.expected_revision) throw changed();
+    if (!current?.kit || current.revision !== input.expected_revision) throw changed();
     const expected = current.parts.filter(part => !part.loan);
     if (findings.size !== expected.length || expected.some(part => !findings.has(part.id))) {
       throw invalid('Check every part that is available.');
@@ -132,9 +167,10 @@ export const createAssetContentsCheckStore = (db: Database.Database,
     const parts: AssetContentsCheck['parts'] = current.parts.map(part => ({
       ...part, outcome: part.loan ? 'on_loan' : findings.get(part.id)!,
     }));
-    insert.run(kit.id, kit.created_at, input.request_id, now, digest, JSON.stringify(parts));
-    return { id: input.request_id, checked_at: now, parts };
+    const context = { kit: current.kit, ...(returned && { returned }) };
+    insert.run(kit.id, kit.created_at, input.request_id, now, digest, JSON.stringify(parts), JSON.stringify({ operation, ...context }));
+    return { id: input.request_id, checked_at: now, parts, ...context };
   }).immediate;
 
-  return { snapshot, review, get, save, latestCurrent };
+  return { snapshot, review, get, save, resolve, latestCurrent };
 };

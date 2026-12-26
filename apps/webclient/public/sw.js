@@ -113,7 +113,7 @@ const CACHE_PREFIX = 'webclient-';
 // relationship is asserted separately instead of expressed here.
 importScripts('./share-target-receiver.js');
 
-const CACHE_NAME = 'webclient-shell-v137';
+const CACHE_NAME = 'webclient-shell-v141';
 const SHARE_TARGET_URL = new URL('share-file', self.registration.scope).href;
 
 /** Pre-cache list — the app shell. Network-only for everything else.

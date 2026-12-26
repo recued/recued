@@ -65,6 +65,7 @@ import type {
 import {
   sweepMcpRecipeCallbackRetention,
 } from '../../mcp-recipe-callback.js';
+import type { OwnerCheckPersonAskStore } from '../../storage/owner-check-person-store.js';
 import type { SharedStore } from '../../storage/shared-store.js';
 import type { ChatInboundTokenStore } from '../../storage/chat-inbound-token-store.js';
 import type {
@@ -78,7 +79,7 @@ import type { GatedActionStore } from '../../gated-action-store.js';
 import type { McpActionStore } from '../../mcp-action-store.js';
 import type { PreflightRunSettled } from '../../preflight-resumer.js';
 import { expiredHoldSettlement, expiredRunSettlement } from '../../chat-held-writes.js';
-import type { Checkpoint } from '@recued/contracts';
+import { startingEmailOf, type Checkpoint } from '@recued/contracts';
 import type { WebhookDeliveryStore } from '../../storage/webhook-delivery-store.js';
 import type { EngagementStore } from '../../storage/engagement-store.js';
 import type { RecuedPlanStore } from '@recued/storage';
@@ -127,6 +128,8 @@ export interface ComposeRetentionPrunersDeps {
   /** D-329 — an expired raw-op hold settles the AI app's action, and the chat's held write. */
   readonly mcpActionStore?: Pick<McpActionStore, 'finish'> | undefined;
   readonly chatRunSettledSink?: ((settled: PreflightRunSettled) => void) | undefined;
+  /** 2026-12-25 — the asks a colleague's held calls wait on: one still open keeps its hold, however old. */
+  readonly colleagueAsks?: Pick<OwnerCheckPersonAskStore, 'waitingFor'> | undefined;
   /** D-410 ruling 23, step 23a — an expired approval ends its knot: the exit, kept beside the knot's decisions. */
   readonly runDecisions?: KnotExitStore | undefined;
   /** D-410 ruling 23, step 23a — and an expired held run's run-outcome event, which nothing published. */
@@ -596,6 +599,7 @@ export const composeRetentionPruners = (
         ? { gatedActionStore: deps.gatedActionStore }
         : {}),
       ...(deps.mcpActionStore !== undefined ? { mcpActionStore: deps.mcpActionStore } : {}),
+      ...(deps.colleagueAsks !== undefined ? { colleagueAsks: deps.colleagueAsks } : {}),
       ...(deps.chatRunSettledSink !== undefined || deps.runDecisions !== undefined
         ? {
             onRawOpExpired: (checkpoint: Checkpoint) => {
@@ -622,7 +626,7 @@ export const composeRetentionPruners = (
       ...(deps.executionCaseLifecycle || deps.chatRunSettledSink !== undefined || deps.runDecisions !== undefined
         || deps.warehouseBus !== undefined
         ? {
-            onExpired: async (entry) => {
+            onExpired: async (entry, checkpoint) => {
               // D-410 ruling 23, step 23a — the expired approval ends the run where nothing published it: its
               // run-outcome event says so, `failed` with nobody having answered, and its exit is kept.
               endHeldRun({
@@ -634,6 +638,7 @@ export const composeRetentionPruners = (
                 run_id: entry.run_id, recipe_id: entry.recipe_id, dish_id: entry.dish_id,
                 reason: 'nobody_answered', ...(entry.run_mode !== undefined ? { run_mode: entry.run_mode } : {}),
                 ...(entry.errors?.[0] !== undefined ? { error: (entry.errors[0] as { message: string }).message } : {}),
+                ...startingEmailOf(checkpoint),
               });
               // D-337 slice R — the conversation that started a held recipe run hears that its
               // approval expired, as it hears a held write's (`onRawOpExpired` above).
@@ -696,7 +701,7 @@ export const composeRetentionPruners = (
             const n = result.expired;
             const recoverable = result.recoverable_run_ids ?? [];
             const nextStep = recoverable.length > 0
-              ? 'Open Runs to request approval again for an eligible saved step.'
+              ? 'Open Logs to request approval again for an eligible saved step.'
               : 'Re-run the recipe, or ask the AI again, to try again, or raise the window in '
                 + 'Settings → Recipes (Pending-approval staleness window).';
             try {

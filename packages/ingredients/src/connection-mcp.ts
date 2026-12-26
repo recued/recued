@@ -80,6 +80,8 @@ import type {
   ToolProgress,
 } from '@recued/contracts';
 import { createMcpProgressReceiver, withMcpProgressToken } from './mcp-progress.js';
+import { connectionAuthSecrets } from './connection-auth-secrets.js';
+import { hideValues } from './hide-values.js';
 import type { ConnectionHandlerCtx, ConnectionKindHandler } from './connection.js';
 import { IngredientError, type ResolvedCall } from './types.js';
 import { resolveTimeoutMs, isWriteRiskTier } from './timeout.js';
@@ -354,6 +356,22 @@ interface McpClient {
   toolHeaderBindings?: Map<string, McpHttpHeaderBinding[]>;
 }
 
+/** D-428 §5.3 — take the connection's own keys out of the error fields the gateway quotes.
+ *  This is the transport's freshly parsed answer, before either audience's length limit. */
+const toolError = (result: unknown, keys: readonly string[]) => {
+  if (typeof result === 'string') result = hideValues(result, keys);
+  if (result !== null && typeof result === 'object') {
+    const error = result as Record<string, unknown>;
+    if (typeof error.message === 'string') error.message = hideValues(error.message, keys);
+    if (Array.isArray(error.content)) {
+      for (const part of error.content) {
+        if (typeof part?.text === 'string') part.text = hideValues(part.text, keys);
+      }
+    }
+  }
+  return { status: 'tool_error' as const, result, headers: undefined };
+};
+
 /** Map a JSON-RPC response envelope to the spec § 4.2 output shape —
  * shared by all transports. A server-returned error envelope, or the MCP
  * `CallToolResult.isError` form, maps to `tool_error`; otherwise `result`
@@ -361,9 +379,10 @@ interface McpClient {
 const envelopeToShape = (
   envelope: JsonRpcResponse,
   isToolCall: boolean,
+  keys: readonly string[],
 ): { status: 'ok' | 'tool_error'; result: unknown; headers: undefined } => {
   if (envelope.error) {
-    return { status: 'tool_error', result: envelope.error, headers: undefined };
+    return toolError(envelope.error, keys);
   }
   // MCP tools/call reports an invoked-tool failure inside a successful
   // JSON-RPC result (`CallToolResult.isError`), not as a JSON-RPC error
@@ -376,7 +395,7 @@ const envelopeToShape = (
     && !Array.isArray(envelope.result)
     && (envelope.result as { isError?: unknown }).isError === true
   ) {
-    return { status: 'tool_error', result: envelope.result, headers: undefined };
+    return toolError(envelope.result, keys);
   }
   // 2026-07-28 polymorphic results. Recued consumes only `complete`; anything
   // else (today, MRTR's `input_required`) is a request for more input, not an
@@ -494,10 +513,11 @@ export type WsConnect = (
  *  stdin when ready; the OS pipe buffers it). Rejects on spawn failure
  *  (ENOENT, …) or abort. The implementation MUST use `shell: false` + an
  *  explicit args array (no shell parsing) and curate a minimal env
- *  (PATH/HOME + the record's `config.env`). The command is user-enrolled
+ *  (PATH/HOME + the spec's `env`), and MUST hide the spec's `secrets` in
+ *  whatever it reports of the program's own output. The command is user-enrolled
  *  (Settings → Connections), never pack-injected — see the handler. */
 export type StdioSpawn = (
-  spec: { command: string; args: string[]; env?: Record<string, string> },
+  spec: StdioMcpLaunchSpec,
   opts: { signal?: AbortSignal },
 ) => Promise<StdioClientHandle>;
 
@@ -651,6 +671,13 @@ const openLegacyMcpSseHandle = async (
   };
 };
 
+/** Named so that the handler reports a step that ran out of time. */
+const mcpTimeoutError = (what: string, timeoutMs: number): Error => {
+  const err = new Error(`MCP ${what} timed out after ${timeoutMs}ms`);
+  err.name = 'AbortError';
+  return err;
+};
+
 /** A long-lived MCP session over one stream channel (a `ws` socket or a
  *  stdio child), bound to one pooled connection record. Owns the JSON-RPC
  *  request/response correlation (by `id`) over the multiplexed channel +
@@ -793,9 +820,7 @@ class McpStreamSession {
     return new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        const err = new Error(`MCP request timed out after ${timeoutMs}ms`);
-        err.name = 'AbortError';
-        reject(err);
+        reject(mcpTimeoutError('request', timeoutMs));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer,
         ...(onProgress ? { progress: createMcpProgressReceiver(id, onProgress) } : {}) });
@@ -894,51 +919,101 @@ class McpStreamSession {
   }
 }
 
-/** Modern-first stream negotiation. The discovery connection is disposable on
- * fallback because some legacy stdio servers exit when their first request is
- * not `initialize`, while others return a normal method-not-found response.
- * Opening a fresh legacy connection handles both behaviors and prevents a
- * partially observed modern probe from contaminating the legacy lifecycle. */
+/** A server of the current revision that refused what this client asked for. The
+ * older handshake would not help. */
+class McpModernRefusal extends Error {}
+
+/** Whether the channel answers `server/discover` as a server of the current
+ * revision does. */
+const speaksModernMcp = async (
+  session: McpStreamSession,
+  allocId: () => number,
+  timeoutMs: number,
+  clientInfo: McpImplementationInfo,
+): Promise<boolean> => {
+  const discover = await session.request(
+    allocId(),
+    'server/discover',
+    { _meta: modernMcpRequestMeta(clientInfo) },
+    Math.min(timeoutMs, MCP_NEGOTIATION_PROBE_TIMEOUT_MS),
+  );
+  if (
+    discover.jsonrpc === '2.0'
+    && discover.error === undefined
+    && selectMcpDiscoverVersion(discover.result) === MCP_MODERN_PROTOCOL_VERSION
+  ) {
+    session.selectProtocolVersion(MCP_MODERN_PROTOCOL_VERSION);
+    return true;
+  }
+  if (isModernMcpProtocolError(discover)) {
+    throw new McpModernRefusal(
+      `MCP modern version negotiation failed: ${discover.error?.message ?? 'protocol error'}`,
+    );
+  }
+  return false;
+};
+
+/** Settle on a revision over the first channel. False when the older lifecycle
+ * needs a fresh one; throws when it stayed silent for all of its time.
+ *
+ * ⛔ A channel that has said NOTHING is not given up. Its program may still be
+ * starting: `npx` downloads it first. Closing it then throws the download away,
+ * and leaves npm's lock behind, which holds up the next start for a minute
+ * (measured 2026-12-22: 68 s instead of 19). The specification asks for no
+ * fresh start here either: "does not respond within a reasonable timeout […]
+ * Fall back to the `initialize` handshake" (2026-07-28, stdio). */
+const settleOnFirstChannel = async (
+  session: McpStreamSession,
+  allocId: () => number,
+  timeoutMs: number,
+  clientInfo: McpImplementationInfo,
+): Promise<boolean> => {
+  const startedAt = Date.now();
+  const left = (): number => timeoutMs - (Date.now() - startedAt);
+  /** Undefined when the request failed: no answer in time, or the channel ended. */
+  const answered = async (asked: Promise<boolean>): Promise<boolean | undefined> => {
+    try {
+      return await asked;
+    } catch (error) {
+      if (isRunCancellation(error) || error instanceof McpModernRefusal) throw error;
+      return undefined;
+    }
+  };
+
+  const modern = await answered(speaksModernMcp(session, allocId, timeoutMs, clientInfo));
+  if (modern !== undefined || session.isClosed || left() <= 0) return modern === true;
+  if (await answered(session.ensureLegacyInitialized(allocId, left()).then(() => true))) return true;
+  if (session.isClosed) return false;
+  if (left() <= 0) throw mcpTimeoutError('request', timeoutMs);
+  // It is up now and refuses the older handshake, so it may speak only the current one.
+  return await answered(speaksModernMcp(session, allocId, left(), clientInfo)) === true;
+};
+
+/** Modern-first stream negotiation. A first channel that answered, or ended, is
+ * disposable on fallback because some legacy stdio servers exit when their first
+ * request is not `initialize`, while others return a normal method-not-found
+ * response. Opening a fresh legacy connection handles both behaviors and prevents
+ * a partially observed modern probe from contaminating the legacy lifecycle. */
 const openNegotiatedMcpStreamSession = async (
   open: () => Promise<McpStreamHandle>,
   allocId: () => number,
   timeoutMs: number,
   clientInfo: McpImplementationInfo = MCP_CLIENT_INFO,
 ): Promise<McpStreamSession> => {
-  let modernSession: McpStreamSession | undefined;
-  let modernProtocolError: Error | undefined;
+  let first: McpStreamSession | undefined;
+  let settled = false;
   try {
-    modernSession = new McpStreamSession(await open());
-    const discover = await modernSession.request(
-      allocId(),
-      'server/discover',
-      { _meta: modernMcpRequestMeta(clientInfo) },
-      Math.min(timeoutMs, MCP_NEGOTIATION_PROBE_TIMEOUT_MS),
-    );
-    if (
-      discover.jsonrpc === '2.0'
-      && discover.error === undefined
-      && selectMcpDiscoverVersion(discover.result) === MCP_MODERN_PROTOCOL_VERSION
-    ) {
-      modernSession.selectProtocolVersion(MCP_MODERN_PROTOCOL_VERSION);
-      return modernSession;
-    }
-    if (isModernMcpProtocolError(discover)) {
-      modernProtocolError = new Error(
-        `MCP modern version negotiation failed: ${discover.error?.message ?? 'protocol error'}`,
-      );
-    }
+    first = new McpStreamSession(await open());
+    settled = await settleOnFirstChannel(first, allocId, timeoutMs, clientInfo);
+    if (settled) return first;
   } catch (error) {
-    if (isRunCancellation(error)) {
-      modernSession?.close();
-      throw error;
-    }
-    // No positive modern evidence: retry on a fresh connection using the
-    // legacy lifecycle. Auth/server failures during ordinary calls still fail
+    // A channel that did not open is no evidence of a revision: the fresh one
+    // below says why. Auth/server failures during ordinary calls still fail
     // normally; this catch is confined to the version probe.
+    if (first !== undefined || isRunCancellation(error)) throw error;
+  } finally {
+    if (!settled) first?.close();
   }
-  modernSession?.close();
-  if (modernProtocolError !== undefined) throw modernProtocolError;
 
   const legacySession = new McpStreamSession(await open());
   try {
@@ -1034,11 +1109,7 @@ export const parseMcpToolListPage = (
   return { ok: true, tools, descriptors };
 };
 
-const streamProbeTimeoutError = (timeoutMs: number): Error => {
-  const err = new Error(`MCP stream probe timed out after ${timeoutMs}ms`);
-  err.name = 'AbortError';
-  return err;
-};
+const streamProbeTimeoutError = (timeoutMs: number): Error => mcpTimeoutError('stream probe', timeoutMs);
 
 const streamProbeStoppedError = (): Error => {
   const err = new Error('MCP stream probe stopped: the server is stopping');
@@ -1084,6 +1155,8 @@ export const probeMcpStreamTools = async (
   };
   const openBounded = async (): Promise<McpStreamHandle> => {
     if (signal?.aborted) throw streamProbeStoppedError();
+    // ⛔ Before `open`: with no time left nothing would close what it starts.
+    const timeLeft = remainingMs();
     const controller = new AbortController();
     let openTimer: ReturnType<typeof setTimeout> | undefined;
     whenStopped(() => controller.abort());
@@ -1112,7 +1185,7 @@ export const probeMcpStreamTools = async (
       openTimer = setTimeout(() => {
         controller.abort();
         reject(streamProbeTimeoutError(timeoutMs));
-      }, remainingMs());
+      }, timeLeft);
     });
     const openStopped = new Promise<never>((_resolve, reject) => {
       whenStopped(() => reject(streamProbeStoppedError()));
@@ -1410,6 +1483,9 @@ export interface StdioMcpLaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** D-418: values in this spec the program may print back. Only
+   *  `withStdioLaunchSecrets` sets it, on the spec a program is started with. */
+  secrets?: readonly string[];
 }
 
 export type StdioMcpLaunchSpecResult =
@@ -1439,7 +1515,8 @@ export const resolveStdioMcpLaunchSpec = (
     };
   }
   const cmd = command.trim();
-  if (cmd.includes('/') && !cmd.startsWith('/')) {
+  // `C:/Program Files/…` is an absolute path on Windows, and how many write one in JSON.
+  if (cmd.includes('/') && !/^(?:[a-z]:)?\//i.test(cmd)) {
     return {
       ok: false,
       code: 'command_must_be_absolute_or_bare',
@@ -1484,6 +1561,35 @@ export const resolveStdioMcpLaunchSpec = (
   return {
     ok: true,
     spec: env === undefined ? { command: cmd, args } : { command: cmd, args, env },
+  };
+};
+
+/** How an argument refers to a value the connection keeps encrypted. */
+export const stdioSecretReference = (env_name: string): string => `\${${env_name}}`;
+
+/** D-418: the spec a program is STARTED with. The connection's encrypted values
+ *  go into its environment, and `${NAME}` in an argument becomes the value of that
+ *  name. A name the connection doesn't hold stays as it was written: nothing here
+ *  is a shell.
+ *
+ *  ⛔ For the two places that start a program, the live call and the probe, and
+ *  nowhere else. `describeConnectionMcpRequest`, the session key and the process
+ *  identity all read the spec without the values, so no hash and no review of a
+ *  call is ever made from a key. Replacing a key still starts a new program: the
+ *  session key includes the encrypted form. */
+export const withStdioLaunchSecrets = (
+  spec: StdioMcpLaunchSpec,
+  auth: ConnectionAuth,
+): StdioMcpLaunchSpec => {
+  const held = new Map(auth.type === 'env'
+    ? auth.variables.map(({ env_name, value }) => [env_name, value] as const)
+    : []);
+  const env = { ...spec.env, ...Object.fromEntries(held) };
+  return {
+    command: spec.command,
+    args: spec.args.map((arg) => arg.replace(/\$\{([^{}]+)\}/g, (whole, name: string) => held.get(name) ?? whole)),
+    ...(spec.env === undefined && held.size === 0 ? {} : { env }),
+    secrets: Object.values(env),
   };
 };
 
@@ -1806,6 +1912,8 @@ export const createConnectionMcpHandler = (
   // Per-record client state. Modern HTTP entries are bookkeeping; legacy
   // HTTP+SSE, websocket, and stdio entries carry a live stream session.
   const clientPool = new Map<string, McpClient>();
+  // A reused socket authenticated when it opened. Its token can differ from today's.
+  const handshakeKeys = new WeakMap<McpStreamSession, readonly string[]>();
   const ended = () => new IngredientError('run_killed', 'The run ended before its MCP session opened.');
   // An open that lands after the lifetime ended finds its pool slot gone, as a
   // superseded one does; it closes its channel the same way, and says why.
@@ -1923,11 +2031,13 @@ export const createConnectionMcpHandler = (
     const endpointStr = endpointUrl.toString();
     const targetKey = JSON.stringify([endpointStr, sessionAccountKey(record)]);
     return openSession(record.pk, targetKey, 'websocket', async () => {
+      let keys: readonly string[] = [];
       const openHandle = async (): Promise<WsClientHandle> => {
         // Decode + refresh auth for every physical connection. Legacy fallback
         // deliberately opens a fresh connection after the modern probe.
         const auth = await deps.decodeAuth(record);
         const liveAuth = await ensureFreshAuth(record, auth);
+        keys = connectionAuthSecrets(liveAuth);
         const url = new URL(endpointStr);
         const headers: Record<string, string> = {};
         injectAuthHeaders(liveAuth, headers, url);
@@ -1942,11 +2052,9 @@ export const createConnectionMcpHandler = (
           clearTimeout(connectTimer);
         }
       };
-      return openNegotiatedMcpStreamSession(
-        openHandle,
-        () => nextRequestId++,
-        timeoutMs,
-      );
+      const session = await openNegotiatedMcpStreamSession(openHandle, () => nextRequestId++, timeoutMs);
+      handshakeKeys.set(session, keys);
+      return session;
     });
   };
 
@@ -2027,7 +2135,7 @@ export const createConnectionMcpHandler = (
       // Pool bump after a successful wire.
       const entry = clientPool.get(record.pk);
       if (entry) entry.last_used_at = now();
-      return envelopeToShape(envelope, d.method === 'tools/call');
+      return envelopeToShape(envelope, d.method === 'tools/call', handshakeKeys.get(session) ?? []);
     } catch (e) {
       evictIfDead(record.pk);
       if (isConnectionAdmissionError(e)) throw e;
@@ -2042,7 +2150,7 @@ export const createConnectionMcpHandler = (
   const spawnStdioSession = (
     record: ConnectionRow,
     spawnStdio: StdioSpawn,
-    spec: { command: string; args: string[]; env?: Record<string, string> },
+    spec: StdioMcpLaunchSpec,
     targetKey: string,
     timeoutMs: number,
   ): Promise<McpStreamSession> =>
@@ -2085,13 +2193,20 @@ export const createConnectionMcpHandler = (
     }
     const spawnStdio = deps.spawnStdioMcp;
     const spec = readStdioCommand(record, call);
+    // Before anything starts, as the other transports do: a locked server refuses
+    // the call here, instead of reporting a write that may have gone out.
+    const auth = await deps.decodeAuth(record);
     // Stable reuse-key: command + args + env. A re-enrollment that changes
     // any of these respawns rather than reusing the stale child.
     const targetKey = JSON.stringify([spec.command, spec.args, spec.env ?? null,
       deps.processIdentity?.(spec) ?? null, sessionAccountKey(record)]);
 
     let session: McpStreamSession;
-    try { session = await spawnStdioSession(record, spawnStdio, spec, targetKey, d.timeoutMs); }
+    try {
+      session = await spawnStdioSession(
+        record, spawnStdio, withStdioLaunchSecrets(spec, auth), targetKey, d.timeoutMs,
+      );
+    }
     catch (error) {
       evictIfDead(record.pk);
       if (isConnectionAdmissionError(error)) throw error;
@@ -2121,7 +2236,7 @@ export const createConnectionMcpHandler = (
       ctx?.setBytes(bytesIn, bytesOut);
       const entry = clientPool.get(record.pk);
       if (entry) entry.last_used_at = now();
-      return envelopeToShape(envelope, d.method === 'tools/call');
+      return envelopeToShape(envelope, d.method === 'tools/call', connectionAuthSecrets(auth));
     } catch (e) {
       evictIfDead(record.pk);
       if (isConnectionAdmissionError(e)) throw e;
@@ -2139,6 +2254,7 @@ export const createConnectionMcpHandler = (
     record: ConnectionRow,
     url: URL,
     baseHeaders: Record<string, string>,
+    auth: ConnectionAuth,
     timeoutMs: number,
     fetchImpl: typeof fetch,
   ): Promise<RecuedMcpProtocolVersion> => {
@@ -2333,6 +2449,7 @@ export const createConnectionMcpHandler = (
       if (clientPool.get(record.pk) !== client) throw superseded();
       client.session?.close();
       client.session = legacySession;
+      handshakeKeys.set(legacySession, connectionAuthSecrets(auth));
       client.protocolVersion = MCP_LEGACY_PROTOCOL_VERSION;
       return client.protocolVersion;
     } catch (error) {
@@ -2348,7 +2465,7 @@ export const createConnectionMcpHandler = (
 
   const negotiateHttpProtocol = async (
     client: McpClient, record: ConnectionRow, url: URL,
-    headers: Record<string, string>, timeoutMs: number, fetchImpl: typeof fetch,
+    headers: Record<string, string>, auth: ConnectionAuth, timeoutMs: number, fetchImpl: typeof fetch,
   ): Promise<RecuedMcpProtocolVersion> => {
     if (client.protocolVersion !== undefined) return client.protocolVersion;
     const waiting = client.protocolFlight;
@@ -2360,10 +2477,10 @@ export const createConnectionMcpHandler = (
         if (client.protocolFlight === waiting) delete client.protocolFlight;
         // No tool/resource request has been sent. Retry only negotiation,
         // with the waiting caller's transport fence and credentials.
-        return negotiateHttpProtocol(client, record, url, headers, timeoutMs, fetchImpl);
+        return negotiateHttpProtocol(client, record, url, headers, auth, timeoutMs, fetchImpl);
       }
     }
-    const flight = negotiateHttpProtocolOnce(client, record, url, headers, timeoutMs, fetchImpl);
+    const flight = negotiateHttpProtocolOnce(client, record, url, headers, auth, timeoutMs, fetchImpl);
     client.protocolFlight = flight;
     try { return await flight; }
     finally { if (client.protocolFlight === flight) delete client.protocolFlight; }
@@ -2466,6 +2583,7 @@ export const createConnectionMcpHandler = (
       record,
       url,
       headers,
+      liveAuth,
       timeoutMs,
       fetchImpl,
     );
@@ -2508,7 +2626,7 @@ export const createConnectionMcpHandler = (
           new TextEncoder().encode(requestBody).byteLength,
         );
         client.last_used_at = now();
-        return envelopeToShape(envelope, method === 'tools/call');
+        return envelopeToShape(envelope, method === 'tools/call', handshakeKeys.get(session) ?? []);
       } catch (error) {
         evictIfDead(record.pk);
         if (isConnectionAdmissionError(error)) throw error;
@@ -2769,7 +2887,7 @@ export const createConnectionMcpHandler = (
     // ────────────── shape ──────────────
     // Spec § 4.2 — shared `envelopeToShape` (see its JSDoc); identical
     // mapping for the websocket path.
-    return envelopeToShape(envelope, method === 'tools/call');
+    return envelopeToShape(envelope, method === 'tools/call', connectionAuthSecrets(liveAuth));
   };
 
   // ── D-232 § 22 — EVERY DISPATCH IS A HEALTH PROBE, AND THE HONEST ONE ──

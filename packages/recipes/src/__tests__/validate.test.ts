@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { validateRecipe, isValidRecipe, assertValidRecipe } from '../validate.js';
-import type { RecipeDefinition } from '@recued/contracts';
+import { resolveValue, type RecipeDefinition } from '@recued/contracts';
 
 // ────────────────────────────────────────────────────────────────
 // Known-good sample — a realistic deal risk recipe
@@ -496,6 +496,44 @@ describe('references', () => {
       ],
     };
     expect(codesOf(validateRecipe(m))).toContain('vault_ref_in_recipe');
+  });
+  describe('⛔ however the vault is written', () => {
+    /** The errors of a recipe that is good but for the text in its one step. */
+    const errorsOf = (text: string): string[] => validateRecipe({ ...goodRecipe, prefetch_steps: [], steps: [{ id: 's', transform: 'count', input: text }],
+      output: { sidebar: [{ type: 'summary', source: 'step.s' }] } }).issues.filter(({ severity }) => severity === 'error').map(({ code }) => code);
+
+    it('what a run fills in, the check refuses', () => {
+      // Until 2026-12-25 `{{vault}}` passed, and a run gave out all the vault holds. Here: every text of up to seven of
+      // these pieces, alone and inside a sentence, run on a vault that holds something.
+      const pieces = ['{{', '}}', 'vault', '.k-1', ' ', '{', ':date'];
+      const stores = { vault: { 'k-1': 'the secret' }, config: {}, context: {}, meta: {}, step: {} };
+      let gaveItOut = 0;
+      const passed: string[] = [];
+      const tryIt = (text: string): void => {
+        if (!JSON.stringify(resolveValue(text, stores) ?? null).includes('the secret')) return;
+        gaveItOut += 1;
+        if (errorsOf(text).length === 0) passed.push(text);
+      };
+      const grow = (text: string, left: number): void => {
+        if (text.includes('vault') && text.includes('}}')) { tryIt(text); tryIt(`Key: ${text}.`); }
+        if (left > 0) for (const piece of pieces) grow(text + piece, left - 1);
+      };
+      grow('{{', 6);
+      expect(gaveItOut).toBeGreaterThan(500);
+      expect(passed).toEqual([]);
+    }, 60_000);
+
+    it.each(['{{\tvault.k-1 }}', '{{\n vault}}', '{{\u00a0vault.k-1\u00a0}}', '{{vault.other-author.token}}'])('%j is refused', (text) => {
+      expect(errorsOf(text)).toEqual(['vault_ref_in_recipe']);
+    });
+
+    it('put together from two names it is refused as well', () => {
+      expect(errorsOf('{{v{{config.max_days_since_activity}}ault}}')).toEqual(['nested_template']);
+    });
+
+    it.each(['{{step.s.vault}}', '{{config.verbose.vault}}', '{{vault-door.x}}', 'the vault'])('%s is no name of the vault', (text) => {
+      expect(errorsOf(text)).toEqual([]);
+    });
   });
   it('{{account.X}} → unknown_namespace (D-125 P5.2 retired account.*)', () => {
     const m = {
@@ -1124,6 +1162,15 @@ describe('phase 2: orphan prefetch', () => {
   it('used prefetch step → no orphan_prefetch', () => {
     const result = validateRecipe(goodRecipe);
     expect(issuesOf(result, 'orphan_prefetch').length).toBe(0);
+  });
+  it('a step only the currency of the amounts reads is used', () => {
+    const prefetch_steps = [...(goodRecipe.prefetch_steps ?? []), { id: 'company', ingredient: 'x-reader', input: {} }];
+    const recipe = { ...goodRecipe, prefetch_steps, steps: [...goodRecipe.steps, { id: 'code', transform: 'default', value: '{{step.company.code}}', fallback: 'EUR' }] };
+    const flagged = (currency: unknown) => validateRecipe({ ...recipe, metadata: { ...goodRecipe.metadata, currency } } as never).issues
+      .filter(({ code, message }) => code.startsWith('orphan_') && /'(?:company|code)'/.test(message)).map(({ message }) => message);
+    expect(flagged('{{step.code}}')).toEqual([]);
+    expect(flagged(undefined)).toEqual(["step 'code' output is not referenced downstream or in output"]);
+    expect(flagged('{{step.company.code}}')).toEqual(["step 'code' output is not referenced downstream or in output"]);
   });
 });
 
@@ -2116,6 +2163,26 @@ describe('phase 3: to_table inner shape', () => {
     });
     const result = validateRecipe(recipe);
     expect(issuesOf(result, 'table_column_field_required').length).toBe(1);
+  });
+  it('currency_field names a row\'s field, on a money column only; metadata.currency is a code or one reference', () => {
+    const found = (column: object, currency?: unknown) => {
+      const result = validateRecipe({ ...goodRecipe, metadata: { ...goodRecipe.metadata, ...(currency === undefined ? {} : { currency }) },
+        steps: [{ id: 'days_since', transform: 'to_table', array: '{{step.contacts}}', columns: [{ field: 'amount', label: 'Amount', ...column }] },
+          ...goodRecipe.steps.filter(({ id }) => id === 'ai_analysis')] });
+      return codesOf(result).filter((code) => /^(?:table_column_)?currency_/u.test(code));
+    };
+    const money = { format: 'currency', currency_field: 'properties.deal_currency_code' };
+    expect(found(money, 'EUR')).toEqual([]);
+    expect(found(money, '{{step.deal.currency}}')).toEqual([]);
+    for (const wrong of [{ ...money, format: 'number' }, { currency_field: 'code' }, { ...money, currency_field: '' }, { ...money, currency_field: 7 }]) {
+      expect(found(wrong)).toEqual(['table_column_currency_field']);
+    }
+    for (const wrong of ['euro', '', 'in {{step.deal.currency}}', '{{step.a}}{{step.b}}', '{{step.a:currency}}', 978, null, ['EUR']]) {
+      expect(found(money, wrong)).toEqual(['currency_invalid']);
+    }
+    // A reference to a step the recipe does not have is found where every other one is.
+    expect(codesOf(validateRecipe({ ...goodRecipe, metadata: { ...goodRecipe.metadata, currency: '{{step.acount.currency}}' } })))
+      .toContain('undeclared_step_ref');
   });
   it('column missing label → table_column_no_label info', () => {
     const recipe = singleStepRecipe({

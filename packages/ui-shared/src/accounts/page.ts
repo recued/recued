@@ -321,7 +321,14 @@ const IMAP_PROVIDER: AccountProvider = {
       label: 'Folders',
       type: 'string-list',
       default: 'INBOX',
-      help: 'Which folders to bring in, separated by commas. For example: INBOX, Sent. Gmail keeps sent mail in [Gmail]/Sent Mail.',
+      help: 'Which folders to bring in, separated by commas.',
+    },
+    {
+      key: 'sent_mail',
+      label: 'Sent mail',
+      type: 'boolean',
+      default: 'true',
+      help: 'Also brings in the folder your mail server marks as Sent, whatever its name. Without it, Recued can’t follow up on an email you sent.',
     },
     {
       key: 'smtp_host',
@@ -358,6 +365,7 @@ const IMAP_PROVIDER: AccountProvider = {
       username: (v['username'] ?? '').trim(),
       password: v['password'] ?? '',
       folders: splitAccountList(v['folders']),
+      sent_mail: (v['sent_mail'] ?? 'true') === 'true',
       history_from: mailHistoryFromChoice(v.history, Date.now()),
     };
     const smtpHost = (v['smtp_host'] ?? '').trim();
@@ -687,6 +695,8 @@ export interface AccountRow {
   firstReadPausable?: boolean;
   /** D-413 slice 3 — this lane can move the mailbox's start further back, from its page. */
   historyMovable?: boolean;
+  /** Whether this app can ask the server to bring in the mailbox's sent mail. */
+  sentMailAddable?: boolean;
   /** D-410 ruling 28 — an IMAP mailbox's sender check: whether its server's checker is pinned. Absent: not read, or not
    *  an IMAP mailbox, and its page shows no such section. */
   checkerPin?: MailCheckerPin;
@@ -1530,7 +1540,7 @@ const renderConnectionSuccess = (
       title = `${providerLabel} is ready`;
       badge = 'Initial sync complete';
       description = 'The initial mail import finished. Recued will keep checking for new mail.';
-      if (row.lastSyncedAt !== undefined && row.lastSyncedAt !== null) detail = `Last checked ${new Date(row.lastSyncedAt).toLocaleString()}.`;
+      if (row.lastSyncedAt !== undefined && row.lastSyncedAt !== null) detail = `Last checked ${formatClientDateTime(row.lastSyncedAt)}.`;
     }
   } else if (row.lastSyncedAt === undefined || row.lastSyncedAt === null) {
     syncState = 'pending';
@@ -1545,7 +1555,7 @@ const renderConnectionSuccess = (
     description = isFeed ? 'This read-only feed is available in Calendar.' : lane.id === 'mail'
       ? 'Mail is available in Chat. The initial import may still be running.'
       : 'The first sync finished. This account is now available in Chat.';
-    detail = `Last brought in ${new Date(row.lastSyncedAt).toLocaleString()}.`;
+    detail = `Last brought in ${formatClientDateTime(row.lastSyncedAt)}.`;
   }
 
   const primary = syncState === 'unknown'
@@ -1851,7 +1861,8 @@ export const checkerPinWords = (pin: MailCheckerPin, address: string): { readonl
     case 'unpinned':
       return {
         line: 'Not pinned. Recued cannot tell whether this mailbox\'s server checks who sent each email, so no sender here is'
-          + ' confirmed, and each AI automation\'s reply to its mail asks you.',
+          + ' confirmed. Each AI automation\'s reply to its mail asks you. A recipe that its mail starts asks you too, even with'
+          + ' “Always allow”. An email from a tenant or a customer is handled as a stranger\'s.',
         hint: `Pinning takes one email: Recued shows a code, and you send it to ${address} from another address of yours.`,
       };
     case 'waiting':
@@ -1867,7 +1878,8 @@ export const checkerPinWords = (pin: MailCheckerPin, address: string): { readonl
     case 'no_stamp':
       return {
         line: 'Your email came with no check on it: this mailbox\'s server does not check who sends its mail, so no sender'
-          + ' here can be confirmed, and each AI automation\'s reply to its mail asks you.',
+          + ' here can be confirmed. Each AI automation\'s reply to its mail asks you. A recipe that its mail starts asks you too,'
+          + ' even with “Always allow”.',
       };
     case 'failed':
       return {
@@ -1908,6 +1920,33 @@ const renderCheckerPin = (row: AccountRow, state: AccountsPanelState): string =>
         ${pin.state === 'waiting' ? `<p class="accounts-checker-pin-code" data-accounts-checker-pin-code>${e(pin.code)}</p>` : ''}
         ${words.hint !== undefined ? inlineHint(words.hint) : ''}
         <div class="accounts-form-actions">${actions.join('')}</div>
+      </section>`;
+};
+
+/** 2026-12-24 — on the page of a mailbox, over IMAP or at Outlook, that reads its inbox alone, as its setup did until then:
+ *  bringing in what the owner sent, without which no email of theirs can be followed up. */
+const renderSentMail = (row: AccountRow, state: AccountsPanelState): string => {
+  const sent = row.mailSync?.sent_mail;
+  if (sent === undefined || sent === 'on' || row.authState !== 'healthy') return '';
+  const busy = state.rowBusy.has(`sent-mail:${row.slug}`);
+  const why = 'Without it, Recued can’t follow up on an email you sent.';
+  if (sent === 'not_found') {
+    return `
+      <section class="accounts-older-mail" data-accounts-sent-mail data-state="not_found">
+        <h3 class="accounts-older-mail-title">Sent mail</h3>
+        <p>Recued found no folder marked as Sent on this mail server, so your sent mail doesn’t come in. ${why}</p>
+      </section>`;
+  }
+  if (!row.sentMailAddable) return '';
+  return `
+      <section class="accounts-older-mail" data-accounts-sent-mail data-state="off">
+        <h3 class="accounts-older-mail-title">Sent mail</h3>
+        <p>Your sent mail doesn’t come in. ${why}</p>
+        ${inlineHint('It comes in as old mail, from where this mailbox’s history starts: it starts no recipe and sends no reply.')}
+        <div class="accounts-form-actions">
+          ${button({ label: busy ? 'Starting…' : 'Bring in sent mail', action: 'accounts-sent-mail-add', data: { slug: row.slug }, size: 'sm',
+            ariaDisabled: busy, ariaBusy: busy })}
+        </div>
       </section>`;
 };
 
@@ -1974,7 +2013,7 @@ const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace 
   const synced =
     !hasSynced
       ? row.authState === 'healthy' && !row.cloudSource?.stale ? 'Waiting for first sync' : 'No successful sync yet'
-      : inWorkspace ? formatClientDateTime(lastSyncedAt, { includeSeconds: false }) : new Date(lastSyncedAt).toLocaleString();
+      : inWorkspace ? formatClientDateTime(lastSyncedAt, { includeSeconds: false }) : formatClientDateTime(lastSyncedAt);
   // Re-sync is independent of authorization. A mailbox offers it once its first
   // import is done: before that, a restart would only start the import over.
   const lifecycle = !row.cloudSource && row.adapterType !== 'smtp' && (lane.id !== 'mail' || row.mailSync?.initial_sync_complete === true);
@@ -1997,6 +2036,7 @@ const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace 
       </dl>
       ${row.adapterType === 'ics_feed' && row.authState === 'degraded'
         ? inlineHint(hasSynced ? 'The last synced events are still available in Calendar.' : 'Check the feed link and refresh to load its events.') : ''}
+      ${renderSentMail(row, state)}
       ${renderOlderMail(row, state)}
       ${renderCheckerPin(row, state)}
       ${rowErr ? inlineError(rowErr) : ''}
@@ -2176,7 +2216,7 @@ const oauthAppGuide = (
         <ul>
           <li><strong>Google Workspace</strong> (a work or school account): make the app below as <strong>Internal</strong>. There is nothing to publish, and its sign-in does not expire after 7 days — that only happens to an External app left in Testing.</li>
           <li><strong>Free Gmail, and you own a web domain:</strong> make the app below as <strong>External</strong> and publish it.</li>
-          <li><strong>Free Gmail, no domain:</strong> skip the app. For mail, go back and pick <strong>IMAP / SMTP</strong>: host <code>imap.gmail.com</code>, port 993, your Gmail address, and an app password from <code>myaccount.google.com/apppasswords</code> (turn on 2-Step Verification first). Add <code>[Gmail]/Sent Mail</code> to Folders. To send, add SMTP host <code>smtp.gmail.com</code>, port 465. Google Calendar has no password option, so it needs Workspace or your own domain.</li>
+          <li><strong>Free Gmail, no domain:</strong> skip the app. For mail, go back and pick <strong>IMAP / SMTP</strong>: host <code>imap.gmail.com</code>, port 993, your Gmail address, and an app password from <code>myaccount.google.com/apppasswords</code> (turn on 2-Step Verification first). To send, add SMTP host <code>smtp.gmail.com</code>, port 465. Google Calendar has no password option, so it needs Workspace or your own domain.</li>
         </ul>
       </div>`
       : `

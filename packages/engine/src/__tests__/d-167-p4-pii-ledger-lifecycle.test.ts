@@ -168,6 +168,7 @@ describe('D-167 P4 — engine per-run PII ledger lifecycle', () => {
       get: (h) => base.get(h),
       restoreAll: base.restoreAll,
       serialize: base.serialize,
+      fork: base.fork,
       dispose() {
         disposeCount += 1;
         base.dispose();
@@ -195,6 +196,7 @@ describe('D-167 P4 — engine per-run PII ledger lifecycle', () => {
       get: (h) => base.get(h),
       restoreAll: base.restoreAll,
       serialize: base.serialize,
+      fork: base.fork,
       dispose() { base.dispose(); },
     };
     const ctx = makeCtx(piiRecipe(), spy);
@@ -213,6 +215,7 @@ describe('D-167 P4 — engine per-run PII ledger lifecycle', () => {
       get: (h) => base.get(h),
       restoreAll: base.restoreAll,
       serialize: base.serialize,
+      fork: base.fork,
       dispose() { disposeCount += 1; base.dispose(); },
     };
     // Generous budget so the run wins the race and resolves normally. The store
@@ -254,6 +257,7 @@ describe('D-167 P4 — engine per-run PII ledger lifecycle', () => {
       get: (h) => base.get(h),
       restoreAll: base.restoreAll,
       serialize: base.serialize,
+      fork: base.fork,
       dispose() { disposeCount += 1; base.dispose(); },
     };
 

@@ -11,7 +11,7 @@ for (const width of [280, 1280]) {
     await page.goto(BASE.replace('preapproval=1', 'preapproval=continuation') + '&local_receipt=1#approvals/preapproval/' + PARENT);
     const route = page.locator('[data-recued-preapproval-route]');
     await expect(route.locator('[data-local-mutation-receipt]')).toContainText('Records change confirmed');
-    await expect(route).toContainText('Completed first row: succeeded');
+    await expect(route).toContainText('Completed first row: done');
     await page.reload();
     await expect(route.locator('[data-local-mutation-receipt]')).toContainText('Records change confirmed');
     expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
@@ -24,11 +24,11 @@ for (const width of [280, 1280]) {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(BASE.replace('preapproval=1', 'preapproval=continuation') + '#approvals/preapproval/' + PARENT);
     const route = page.locator('[data-recued-preapproval-route]');
-    await expect(route).toContainText('Execution: partial');
+    await expect(route).toContainText('Partly done');
     const prepare = route.getByRole('button', { name: 'Prepare continuation review', exact: true });
     await expect(prepare).toBeEnabled(); await prepare.focus(); await page.keyboard.press('Enter');
     await expect(page).toHaveURL(new RegExp(CHILD + '$'));
-    await expect(route).toContainText('Execution: prepared');
+    await expect(route).toContainText('Waits for your answer');
     await expect(route.locator('[data-preapproval-completed]')).toContainText('Completed first row');
     await expect(route.locator('[data-preapproval-completed]')).toContainText('original-commit');
     await expect(route.locator('[data-preapproval-resource-review]')).toHaveCount(1);
@@ -49,7 +49,7 @@ test('lost continuation preparation recovers its saved review after reload witho
   await page.reload();
   await route.getByRole('link', { name: 'Open continuation review', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(CHILD + '$'));
-  await expect(route).toContainText('Execution: prepared');
+  await expect(route).toContainText('Waits for your answer');
   expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-preapproval-continuation-attempts')!).length)).toBe(1);
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
 });
@@ -125,7 +125,7 @@ for (const [route, activation, approveButton] of [
     await dialog.getByRole('button', { name: 'Look at this run', exact: true }).click();
     const review = page.locator('[data-recued-preapproval-route]');
     await expect(review.getByRole('button', { name: approveButton })).toBeEnabled();
-    await expect(review).toContainText('yes to the next run only');
+    await expect(review).toContainText('yes to the next run only. Later runs still ask you as usual. If you decline, the next run still comes, and asks you then if it has to.');
     expect(await page.evaluate(() => window.__app.rpcCallCount('auto_run.update'))).toBe(0);
     expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
     const attempts = await page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-preapproval-prepare-attempts')!));
@@ -133,12 +133,12 @@ for (const [route, activation, approveButton] of [
     expect(attempts[0]).toMatchObject({ subject: { recipe_id: 'autorun-live-1', config: {} }, activation });
     if (activation.kind === 'next_schedule') expect(attempts[0].dispatch_deadline).toBeGreaterThan(Date.now() + 6 * 86_400_000);
     await review.getByRole('button', { name: approveButton }).click();
-    await expect(review).toContainText('Execution: active');
+    await expect(review).toContainText('Approved, not run yet');
     await page.goto(`${BASE}&recipes=installed&automation=rules&run_palette=autorun&preapproval_automation=1#${route}`);
     await page.getByRole('link', { name: 'Look at this run', exact: true }).click();
-    await expect(review).toContainText('Execution: active');
+    await expect(review).toContainText('Approved, not run yet');
     await review.getByRole('button', { name: 'Take back this yes' }).click();
-    await expect(review).toContainText('Execution: cancelled');
+    await expect(review).toContainText('Cancelled');
     expect(errors).toEqual([]);
   });
 }
@@ -172,7 +172,7 @@ test('a saved mail draft reopens, updates and schedules through the same owner r
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
   expect(await page.evaluate(() => window.__app.rpcCallCount('schedules.create'))).toBe(0);
   await review.getByRole('button', { name: 'Say yes and schedule it' }).click();
-  await expect(review).toContainText('Execution: active');
+  await expect(review).toContainText('Approved, not run yet');
   expect(errors).toEqual([]);
 });
 
@@ -236,14 +236,49 @@ test('manual recipe scheduling prepares one review before any activation or appr
   await page.goBack(); await expect(page.locator('[data-recued-recipes-route]')).toBeVisible();
   await page.goForward(); await expect(review).toBeVisible();
 });
+// 2026-12-25 — "Decline" stood beside "Cancel action", which did the same, and nothing said that the automation's run still comes.
+test('a no to the next run of an automation says that the run still comes', async ({ page }) => {
+  await page.goto(`${BASE}&recipes=installed&automation=rules&preapproval_automation=1#automation/schedules/browser-schedule`);
+  await page.getByRole('button', { name: 'Look at the next run', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Look at the next run' }).getByRole('button', { name: 'Look at this run', exact: true }).click();
+  const review = page.locator('[data-recued-preapproval-route]');
+  await expect(review.getByRole('button', { name: /^(Say yes and schedule it|Decline|Cancel.*)$/ })).toHaveText(['Say yes and schedule it', 'Decline']);
+  await expect(review).toContainText('Decide by');
+  await expect(review).not.toContainText(/\d:\d\d:\d\d/);
+  await review.getByRole('button', { name: 'Decline', exact: true }).click();
+  await expect(review.locator('[data-review-status]')).toHaveText('Declined');
+  await expect(review).toContainText('The run itself comes as usual, and asks you then if it has to.');
+  await expect(review).toContainText('You declined ·');
+  await expect(review.getByRole('heading', { name: 'What happened' })).toHaveCount(0);
+  await expect(review).not.toContainText('not done yet');
+  await expect(review.getByRole('button', { name: /Decline|Say yes/ })).toHaveCount(0);
+});
 test('expired review content retains its outcome without reopening an approval', async ({ page }) => {
   await page.goto(`${BASE}&preapproval_retired=1#approvals/preapproval/pap_browser`);
   const review = page.locator('[data-recued-preapproval-route]');
-  await expect(review).toContainText('Execution: expired');
+  await expect(review).toContainText('Its time has passed');
   await expect(review).toContainText('This stopped being valid');
-  await expect(review).toContainText('decision and operation outcomes remain available');
+  await expect(review).toContainText('What you decided and what was done stay here');
   await expect(review.getByRole('checkbox')).toHaveCount(0);
   await expect(review.getByRole('button', { name: /Approve|Schedule|Revoke/ })).toHaveCount(0);
+});
+
+test('the phone bell opens the saved review and drops it after the decision without a new ask', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${BASE}#approvals`);
+  const bell = page.locator('[data-recued-attention-topbar] .top-bar-attention-bell');
+  const row = page.locator('[data-recued-attention-gateway-ask="ask_browser"]');
+  await bell.click();
+  await expect(row).toContainText('saved email');
+  await expect(row.getByRole('button')).toHaveCount(0);
+  await row.getByRole('link', { name: 'Read and decide' }).click();
+  await expect(page).toHaveURL(/#approvals\/preapproval\/pap_browser$/);
+  await page.locator('[data-recued-preapproval-route]').getByRole('button', { name: 'Decline', exact: true }).click();
+  await expect(page.locator('[data-review-status]')).toHaveText('Declined');
+  await bell.click();
+  await expect(row).toHaveCount(0);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('notification.submitAnswer'))).toBe(0);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
 });
 
 test('one protected ask opens the complete review, schedules once, survives reload and revokes unused approval', async ({ page }) => {
@@ -251,7 +286,7 @@ test('one protected ask opens the complete review, schedules once, survives relo
   await page.goto(`${BASE}#approvals`);
   const card = page.locator('[data-recued-preapproval-ask]');
   await expect(card).toBeVisible(); await expect(card.getByRole('button')).toHaveCount(0);
-  await card.getByRole('link', { name: 'Look at this run' }).click();
+  await card.getByRole('link', { name: 'Read and decide' }).click();
   const review = page.locator('[data-recued-preapproval-route]');
   await expect(review).toContainText('Scheduling assistant');
   await expect(review).toContainText('Office MCP client');
@@ -259,9 +294,9 @@ test('one protected ask opens the complete review, schedules once, survives relo
   await expect(review.locator('img')).toHaveCount(0);
   await expect(review).toContainText('report.pdf'); await expect(review).toContainText('test/crm.record');
   for (const [op, riskText] of [
-    ['core.mail.send', 'This writes things.'],
-    ['core.storage.data-file-read', 'This only looks at things.'],
-    ['test/crm.record', 'This writes things.'],
+    ['core.mail.send', 'Makes changes'],
+    ['core.storage.data-file-read', 'Read only'],
+    ['test/crm.record', 'Makes changes'],
   ]) {
     await expect(review.locator('article').filter({ hasText: op }).locator('[data-preapproval-risk]'))
       .toHaveText(riskText);
@@ -271,14 +306,14 @@ test('one protected ask opens the complete review, schedules once, survives relo
   await review.getByRole('button', { name: 'Say yes and schedule it' }).evaluate(button => {
     (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click();
   });
-  await expect(review).toContainText('Execution: active');
+  await expect(review).toContainText('Approved, not run yet');
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
   expect(await page.evaluate(() => window.__app.rpcCallCount('notification.submitAnswer'))).toBe(0);
-  await page.reload(); await expect(review).toContainText('Execution: active');
+  await page.reload(); await expect(review).toContainText('Approved, not run yet');
   await expect(review).toContainText('Quarterly report'); await expect(review).toContainText('report.pdf');
   await expect(review.getByRole('button', { name: 'Say yes and schedule it' })).toHaveCount(0);
   await review.getByRole('button', { name: 'Take back this yes' }).click();
-  await expect(review).toContainText('Execution: cancelled');
+  await expect(review).toContainText('Cancelled');
   expect(errors).toEqual([]);
 });
 
@@ -287,20 +322,28 @@ test('changing scope requires a refreshed review and retains the required child'
   const review = page.locator('[data-recued-preapproval-route]');
   await review.getByRole('checkbox', { name: 'Record delivery' }).uncheck();
   await expect(review.getByRole('button', { name: 'Say yes and schedule it' })).toBeDisabled();
-  await review.getByRole('button', { name: 'Bring this up to date' }).click();
+  await review.getByRole('button', { name: 'Save selection' }).click();
   await expect(review).toContainText('This does not cover everything');
   await expect(review.getByRole('checkbox', { name: 'Send reviewed email' })).toBeChecked();
-  await expect(review).toContainText('Also needs to read or do: report.pdf');
+  await expect(review.getByRole('article', { name: 'report.pdf' })).toContainText('Required by');
   await expect(review.getByRole('button', { name: 'Say yes and schedule it' })).toBeEnabled();
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
 });
 
 test('a lost decision response can be reconciled without another approval', async ({ page }) => {
-  await page.goto(`${BASE}&preapproval_reply=lost#approvals/preapproval/pap_browser`);
+  await page.setViewportSize({ width: 390, height: 480 });
+  await page.goto(`${BASE.replace('preapproval=1', 'preapproval=resources')}&preapproval_reply=lost#approvals/preapproval/pap_browser`);
   const review = page.locator('[data-recued-preapproval-route]');
   await review.getByRole('button', { name: 'Say yes and schedule it' }).click();
   await expect(review.getByRole('alert')).toContainText('Decision response was lost');
-  await review.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await expect(review).toContainText('Execution: active');
+  const check = review.getByRole('button', { name: 'Check status', exact: true });
+  await expect(check).toBeFocused();
+  await expect(check).toBeInViewport({ ratio: 1 });
+  await expect(review.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(review.getByRole('button', { name: 'Say yes and schedule it' })).toBeDisabled();
+  await expect(review.getByRole('button', { name: 'Decline' })).toBeDisabled();
+  await expect(review.getByRole('checkbox').first()).toBeDisabled();
+  await check.press('Enter');
+  await expect(review).toContainText('Approved, not run yet');
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
 });

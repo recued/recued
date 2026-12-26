@@ -15,10 +15,63 @@ test('Updates keyboard Cancel returns to the unarmed action without applying or 
   await boot(page);
   await press(apply(page));
   await expect(apply(page)).toHaveText('Confirm update');
+  // Before any further focus or scroll can repair the review layout.
+  await expect(apply(page)).toBeInViewport({ ratio: 1 });
+  await expect(page.locator('[data-recued-updates-apply-warning]')).toBeInViewport({ ratio: 1 });
   await press(cancel(page));
   await expect(cancel(page)).toHaveCount(0);
   await expect(apply(page)).toHaveText('Update to 26.8.1');
   await expect(apply(page)).toBeFocused();
+  expect(await page.evaluate(() => [window.__app.rpcCallCount('update.apply'), window.__app.rpcCallCount('update.rollback')])).toEqual([0, 0]);
+});
+
+test('a pending check retires Confirm and cannot spend it on a new release', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 480 });
+  await boot(page);
+  await press(apply(page));
+  await expect(page.getByRole('heading', { name: 'Review update to 26.8.1' })).toBeFocused();
+  await expect(page.locator('[data-recued-updates-apply-warning]')).toBeInViewport({ ratio: 1 });
+  await expect(apply(page)).toHaveAccessibleName('Confirm update to 26.8.1');
+  await page.evaluate(() => {
+    Object.assign(window, { __connectionsFixture: async (method: string) => method === 'update.check'
+      ? { result: { status: 'update-available', current_version: '26.8.0', channel: 'stable',
+        available: { version: '26.8.2', release_identity: 'stable:26.8.2', migration: true,
+          is_major: false, below_min_supported: false, in_rollout_cohort: true, auto_apply_eligible: true, notes_url: '' } } }
+      : undefined });
+    window.__app.holdRpcResponses?.('update.check');
+  });
+  await press(page.locator('[data-recued-updates-check]'));
+  await expect(apply(page)).toBeDisabled();
+  await expect(cancel(page)).toHaveCount(0);
+  await apply(page).dispatchEvent('click');
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('update.check'))).toBe(1);
+  await expect(apply(page)).toHaveText('Update to 26.8.2');
+  await press(apply(page));
+  await expect(apply(page)).toHaveAccessibleDescription(/migrates the database.*restarts the server/);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('update.apply'))).toBe(0);
+});
+
+test('switching Settings pages drops reviews and rollback can be cancelled without a request', async ({ page }) => {
+  await boot(page);
+  const rollback = page.locator('[data-recued-updates-rollback]');
+  const leaveAndReturn = async () => {
+    await page.evaluate(() => window.__app.setHash('#settings/account'));
+    await expect(rollback).toBeHidden();
+    await page.evaluate(() => window.__app.setHash('#settings/updates'));
+    await expect(rollback).toBeVisible();
+  };
+  await press(apply(page));
+  await leaveAndReturn();
+  await expect(apply(page)).toHaveText('Update to 26.8.1');
+  await press(rollback);
+  await expect(page.getByRole('heading', { name: 'Review rollback' })).toBeFocused();
+  await expect(rollback).toHaveAccessibleDescription(/restarts the server/);
+  await leaveAndReturn();
+  await expect(rollback).toHaveText('Roll back to previous version');
+  await press(rollback);
+  await press(page.locator('[data-recued-updates-rollback-cancel]'));
+  await expect(rollback).toBeFocused();
+  await expect(rollback).toHaveText('Roll back to previous version');
   expect(await page.evaluate(() => [window.__app.rpcCallCount('update.apply'), window.__app.rpcCallCount('update.rollback')])).toEqual([0, 0]);
 });
 

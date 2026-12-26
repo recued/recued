@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { AI_RESULT_FIELDS } from '@recued/contracts';
-import { extractJSON, parseJSONObject, parseContractedOutput } from '../parse.js';
+import { extractJSON, joinAnswerParts, parseContractedOutput, parseJSONArray, parseJSONObject } from '../parse.js';
 
 describe('extractJSON', () => {
   it('returns null for empty input', () => {
@@ -59,6 +59,47 @@ describe('parseJSONObject', () => {
 
   it('parses object in code fence', () => {
     expect(parseJSONObject('```json\n{"ok": true}\n```')).toEqual({ ok: true });
+  });
+});
+
+/** 2026-12-22 — deepseek-flash, looking something up for a goal: both of its tries were one closing brace short in each call,
+ *  the turn failed, and nothing was looked up. Two more of 593 saved answers held a raw line break in a text. */
+describe('an answer with a slip in its marks', () => {
+  const search = (query: string) => ({ tool: 'web.search', args: { body: { query, limit: 8 } } });
+  const whole = JSON.stringify({ response: 'Looking.', tool_calls: [search('gym insurance'), search('seguro gimnasio')] });
+
+  it('a call one closing brace short, before the next one and before the end of the list', () => {
+    // As it was written, the rest of the answer after it included.
+    expect(parseJSONObject('{"response":"Looking.","tool_calls":[{"tool":"web.search","args":{"body":{"query":"gym insurance","limit":8}},'
+      + '{"tool":"web.search","args":{"body":{"query":"seguro gimnasio","limit":8}}]}],"nothing_outstanding":false}')).toEqual(JSON.parse(whole));
+    expect(parseJSONObject('{"response":"Looking.","events":[],"tool_calls":[{"tool":"a","args":{"body":{"q":1}} , \n {"tool":"b","args":{"q":2}}]}'))
+      .toEqual({ response: 'Looking.', events: [], tool_calls: [{ tool: 'a', args: { body: { q: 1 } } }, { tool: 'b', args: { q: 2 } }] });
+    expect(parseJSONArray('[{"id":1,"found":{"a":1},{"id":2,"found":{"a":2}}]')).toEqual([{ id: 1, found: { a: 1 } }, { id: 2, found: { a: 2 } }]);
+  });
+
+  it('a line break or a tab in a text, written as it is', () => {
+    expect(parseJSONObject('{"response":"One.\n\nTwo:\t\\"so\\" \\\\\n","n":1}')).toEqual({ response: 'One.\n\nTwo:\t"so" \\\n', n: 1 });
+    expect(parseJSONObject('{"response":"One.\\\nTwo"}')).toEqual({ response: 'One.\nTwo' });
+    expect(parseJSONObject('{"response":"One\nTwo","tool_calls":[{"tool":"a","args":{"q":"x"}]}')).toEqual({ response: 'One\nTwo', tool_calls: [{ tool: 'a', args: { q: 'x' } }] });
+  });
+
+  it('⛔ an answer cut short is no answer, wherever it ends', () => {
+    for (const text of [whole, whole.replaceAll('8}}}', '8}}'), whole.replace('Looking.', 'Look\ning.')]) {
+      expect(parseJSONObject(text), text).toEqual(expect.objectContaining({ tool_calls: [search('gym insurance'), search('seguro gimnasio')] }));
+      // The whole of it ends at its last mark; every shorter one leaves the first `{` open.
+      for (let end = 0; end < text.length; end++) expect(parseJSONObject(text.slice(0, end)), text.slice(0, end)).toBeNull();
+    }
+  });
+
+  it('⛔ no other slip is guessed at', () => {
+    for (const text of [
+      '{"tool_calls":[{"tool":"a","args":{"x":1}}},{"tool":"b","args":{"x":2}}]}', // one brace too many
+      '{"tool_calls":[{"tool":"a","args":{"x":{"y":1},{"tool":"b","args":{"x":2}}]}', // two short
+      '{"tool_calls":[{"tool":"a","args":{"x":1,{"tool":"b","args":{"x":2}}]}', // none written
+      '{"args":{"x":{"y":1},{"z":2}}', // no list around it
+      '{"tool_calls":[{"tool":"a","args":{"x":[1,2}}]}', // a bracket of the other kind
+      '{"response":"a",,"n":1}', '{"response":"a" "n":1}', '{"response":}',
+    ]) expect(parseJSONObject(text), text).toBeNull();
   });
 });
 
@@ -223,11 +264,83 @@ describe('extractJSON — scanner edge cases', () => {
     const input = '{"msg": "a: b, c"}';
     expect(extractJSON(input)).toBe('{"msg": "a: b, c"}');
   });
+
+  it.each([['ends there', ''], ['goes on in words', ' and that is all']])('⛔ takes the first of two whole answers when the text %s', (_name, after) => {
+    // deepseek-flash, 2026-12-22: two envelopes in one message, the second written without the first one's results.
+    expect(parseJSONObject(`{"response":"","tool_calls":[{"tool":"goal.add_task","args":{"title":"a } b"}}]}\n\n{"response":"Done"}${after}`))
+      .toEqual({ response: '', tool_calls: [{ tool: 'goal.add_task', args: { title: 'a } b' } }] });
+    expect(parseJSONArray(`[{"tool":"a"}]\n[{"tool":"b"}]${after}`)).toEqual([{ tool: 'a' }]);
+  });
+});
+
+/** 2026-12-22 — deepseek-flash, working on a goal: the object is closed after its thoughts, and the rest comes as the next
+ *  one. Read by their first part, seven such answers were asked for again, and an eighth ended its turn with nothing done. */
+describe('joinAnswerParts', () => {
+  const read = (text: string): Record<string, unknown> => joinAnswerParts(text, parseJSONObject(text)!);
+  const SEARCH = { tool: 'mail.search', args: { query: 'Acme' } }; const READ = { tool: 'goal.record', args: {} };
+  it('what it says or calls in a later part', () => {
+    expect(read(`{"reasoning":"Two offers."}\n{"response":"Both are ready.","events":[],"tool_calls":${JSON.stringify([SEARCH])}}`))
+      .toEqual({ reasoning: 'Two offers.', response: 'Both are ready.', events: [], tool_calls: [SEARCH] });
+    expect(read('{"reasoning":"Found."}\n\n{"response":"3 to 4 weeks.","nothing_outstanding":true}')).toEqual({ reasoning: 'Found.', response: '3 to 4 weeks.', nothing_outstanding: true });
+    // Begun again, after a slip it noticed itself.
+    expect(read(`{"reasoning":"a","response":"","events":[]},{"kind":"x"}]}\n\nWait [sic], let me redo it: {"reasoning":"b","response":"c","tool_calls":${JSON.stringify([SEARCH])}}</end>`))
+      .toEqual({ reasoning: 'a', response: '', events: [], tool_calls: [SEARCH] });
+  });
+  it('only its calls, as a list or one by one', () => {
+    expect(read(`{"reasoning":"a"}</p>\n<p name="response">I read [your] mail.</p>\n<p name="tool_calls">${JSON.stringify([SEARCH, READ])}]}</p>`)).toEqual({ reasoning: 'a', tool_calls: [SEARCH, READ] });
+    expect(read(`{"reasoning":"a","tool_calls":null}\n${JSON.stringify(SEARCH)}\n${JSON.stringify(READ)}`)).toEqual({ reasoning: 'a', tool_calls: [SEARCH, READ] });
+  });
+  it.each([
+    ['the first of two whole answers', `{"response":"Done"}\n{"response":"Done again"}`, { response: 'Done' }],
+    ['one with calls of its own', `{"response":"","tool_calls":${JSON.stringify([READ])}}{"tool_calls":${JSON.stringify([SEARCH])}}`, { response: '', tool_calls: [READ] }],
+    ['one that calls nothing and says so', `{"response":"Done","tool_calls":[]}${JSON.stringify(SEARCH)}`, { response: 'Done', tool_calls: [] }],
+    ['one that says nothing is outstanding', `{"response":"Done","nothing_outstanding":true}{"tool_calls":${JSON.stringify([SEARCH])}}`, { response: 'Done', nothing_outstanding: true }],
+    ['what is no Chat answer', `{"name":"Acme"}{"name":"Bolt","tool_calls":${JSON.stringify([SEARCH])}}`, { name: 'Acme' }],
+    ['one with words after it', '{"reasoning":"a","response":"Done"} [1] {x}', { reasoning: 'a', response: 'Done' }],
+  ])('⛔ leaves as it is %s', (_name, text, whole) => { expect(read(text)).toEqual(whole); });
+  it('gives up on a text of brackets', () => {
+    const started = performance.now(); expect(read(`{"reasoning":"a"}${'['.repeat(100_000)}`)).toEqual({ reasoning: 'a' }); expect(performance.now() - started).toBeLessThan(2_000);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────
 // parseContractedOutput — validator rejection paths
 // ────────────────────────────────────────────────────────────────
+
+describe('an answer after the thinking its provider let through', () => {
+  const DEEPSEEK = '<｜end▁of▁thinking｜>';
+  const draft = '{"response":"Done.","tool_calls":[{"tool":"goal.keep_result","args":{"title":"Offers"}}]}';
+  const answer = '{"response":"Done.","tool_calls":[{"tool":"goal.keep_result","args":{"title":"Offers"}},{"tool":"goal.end_turn","args":{"next":"wait"}}]}';
+
+  it.each([DEEPSEEK, '</think>'])('is what stands after %s, not the draft before it', (mark) => {
+    expect(parseJSONObject(`${draft}\n\nWait — I must include end_turn last.${mark}${answer}`)).toEqual(JSON.parse(answer));
+    expect(parseJSONObject(`${draft}\nOnce more.${mark}\n\`\`\`json\n${answer}\n\`\`\``)).toEqual(JSON.parse(answer));
+    expect(parseJSONArray(`[{"id":1}] No, both.${mark}[{"id":1},{"id":2}]`)).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(parseJSONObject(`${draft} No.${mark}{"response":"Second draft"} No.${mark}${answer}`)).toEqual(JSON.parse(answer));
+  });
+
+  it('is read though the draft before it is broken', () => {
+    expect(parseJSONObject(`{"response":"Done."," "} } ...]}\nI emitted an invalid structure.${DEEPSEEK}${answer}`)).toEqual(JSON.parse(answer));
+  });
+
+  it('may be in parts itself', () => {
+    const parts = `${draft}\nAgain, clean.${DEEPSEEK}{"reasoning":"Two are left."}{"response":"Done.","tool_calls":[]}`;
+    expect(joinAnswerParts(parts, parseJSONObject(parts)!)).toEqual({ reasoning: 'Two are left.', response: 'Done.', tool_calls: [] });
+  });
+
+  it('is none when it was cut short: the draft does not run in its place', () => {
+    expect(parseJSONObject(`${draft}\nAgain.${DEEPSEEK}${answer.slice(0, -20)}`)).toBeNull();
+  });
+
+  it('is the whole text when that only speaks of the mark', () => {
+    for (const said of [`It ends its thinking with ${DEEPSEEK}.`, `After ${DEEPSEEK} {"a":1} is the answer.`]) {
+      const whole = JSON.stringify({ response: said });
+      expect(parseJSONObject(whole)).toEqual({ response: said });
+      expect(parseJSONObject(`\`\`\`json\n${whole}\n\`\`\``)).toEqual({ response: said });
+    }
+    expect(parseJSONObject(`${draft} That was all.${DEEPSEEK} Done.`)).toEqual(JSON.parse(draft));
+  });
+});
 
 describe('parseContractedOutput — ai-classify rejection paths', () => {
   it('rejects missing reasoning', () => {

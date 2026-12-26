@@ -9,7 +9,7 @@ import { aiAutomationModelPref } from './ai-automation-service.js';
 
 /** D-410 slice 12g, its second part, its third step — a comment's case's turn (ruling 35): no email is attached, since
  *  its case has none; it reads its thread with `case.comment`. Queued in the case's own Chat, under the source the host
- *  filled, on the dish's model. */
+ *  filled, on the dish's model. `ended` settles once that turn is over, however it ended. */
 export const startAiAutomationCommentTurn = async (
   chat: ChatRpcDeps,
   args: {
@@ -20,10 +20,12 @@ export const startAiAutomationCommentTurn = async (
     readonly model_source_id: ChatModelSourceId;
   },
   now: () => number = Date.now,
-): Promise<{ turn_id: string }> => {
+): Promise<{ turn_id: string; ended: Promise<void> }> => {
   if (!chat.store.getSession(args.session_id)) chat.store.createSession({ id: args.session_id, title: args.title, now: now() });
-  return new Promise<{ turn_id: string }>((resolve, reject) => {
+  return new Promise<{ turn_id: string; ended: Promise<void> }>((resolve, reject) => {
     let accepted = false;
+    let over: () => void = () => undefined;
+    const ended = new Promise<void>((done) => { over = done; });
     chat.orchestrator.runTurn({
       session_id: args.session_id,
       message: args.message,
@@ -31,13 +33,13 @@ export const startAiAutomationCommentTurn = async (
       mail_refs: [],
       automation_source: args.source,
       model_pref: aiAutomationModelPref(args.model_source_id),
-      on_accepted: (ack) => { accepted = true; resolve({ turn_id: ack.turn_id }); },
+      on_accepted: (ack) => { accepted = true; resolve({ turn_id: ack.turn_id, ended }); },
     }).then((full) => {
-      if (!accepted) resolve({ turn_id: full.turn_id });
+      if (!accepted) resolve({ turn_id: full.turn_id, ended });
     }).catch((error: unknown) => {
       if (!accepted) reject(error instanceof Error ? error : new Error(String(error)));
       else console.error('[ai-automation] comment case turn failed after it was accepted', error instanceof Error ? error.name : '');
-    });
+    }).finally(() => { over(); });
   });
 };
 

@@ -107,9 +107,7 @@ export const describeKeyfilePosture = (
         tone: 'sealed',
         status: 'Sealed by this machine',
         detail:
-          'Your computer’s own secret store holds the secret that unlocks '
-          + 'this keyfile, and it sits outside the '
-          + 'data folder. So copying that folder does not copy the secret.',
+          'The machine stores the secret that unlocks this keyfile outside the server’s data folder.',
         consequence: null,
         remediation: null,
       };
@@ -132,13 +130,12 @@ export const describeKeyfilePosture = (
         // only condition.
         status: '⚠ UNSEALED',
         detail:
-          'The key that opens everything sits in plain sight, in the server’s own data '
-          + 'folder, with nothing protecting it.',
+          'The server stores the keyfile without protection.',
         consequence:
-          'Your things are still locked, but the key sits in the same folder: '
+          'The unprotected key sits in the same folder as your data, so '
           + 'anyone who copies that whole folder gets everything in it. Only a '
           + 'copy that leaves the keyfile out, such as a database-only backup, '
-          + 'keeps this protection.',
+          + 'stays protected.',
         remediation: UNSEALED_REMEDIATION,
       };
     case null:

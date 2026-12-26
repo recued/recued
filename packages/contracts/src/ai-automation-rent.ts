@@ -7,8 +7,9 @@
  *  what it shows owing, in the owner's currency, and the day the month's rent fell due. Every reminder asks the owner
  *  (`AI_AUTOMATION_RENT_ALWAYS_ASKS`) and is never learned: Rental Book knows of a payment only once the owner records it,
  *  so a reminder sent on its own could chase a tenant who has paid. A No sends nothing and hands nothing over: the next
- *  reminder is asked in its time. The day of the month and the currency are the automation's setting
- *  (`AiAutomationTenantRentSetting`), since Rental Book keeps neither; nothing in Rental Book changes.
+ *  reminder is asked in its time. The day of the month is the automation's setting (`AiAutomationTenantRentSetting`),
+ *  since Rental Book keeps none. The currency can be, and left blank there it is the one Rental Book keeps for the whole
+ *  pack (2026-12-24, `aiAutomationRentCurrencyOf`).
  *
  *  Its key is its own (`aiAutomationRentCaseKey`) until its first reminder's own email lands back in the mailbox; then it
  *  is that email's thread's, so the tenant's reply lands in the case, read for what they say of paying
@@ -17,12 +18,11 @@
  *  Spec: D-410 §12 (slice 12e). */
 import {
   aiAutomationAddressOf, aiAutomationRentReminderSettles, aiAutomationReplyTerms, type AiAutomationPreparedCall,
-  type AiAutomationVoice,
 } from './ai-automation.js';
-import { aiAutomationAskRows, type AiAutomationAskRow, type GridDecision } from './ai-automation-grid.js';
+import { aiAutomationAskText, aiAutomationAskRows, type AiAutomationAskRow, type GridDecision } from './ai-automation-grid.js';
 import { aiAutomationInvoiceAmountWords, aiAutomationInvoiceClientOf, aiAutomationInvoiceDayWords } from './ai-automation-invoice.js';
 import { RENT_TIMING } from './ai-automation-playbook.js';
-import { isTenantContractId } from './ai-automation-tenant-request.js';
+import { isTenantContractId, type AiAutomationTenantRentSetting } from './ai-automation-tenant-request.js';
 
 /** A rent case's key until its first reminder's email lands, and the case takes that email's thread's: the case's own
  *  id, never a thread's (a thread's key is a hash), an invoice's nor an order's. */
@@ -43,7 +43,16 @@ export interface AiAutomationRentTenancy {
   readonly balance?: string;
   /** The tenant's email, as Rental Book holds it. Absent: none. */
   readonly tenant_email?: string;
+  /** The currency Rental Book keeps for the whole pack, by its code (`GBP`), as the owner said it there once. Absent: not
+   *  said. */
+  readonly currency?: string;
 }
+
+/** The currency a tenancy's amounts are said in (2026-12-24): the automation's own when its setting names one, else the
+ *  one Rental Book keeps. Undefined: said nowhere, and an amount goes without one (`950.50`). */
+export const aiAutomationRentCurrencyOf = (
+  rent: Pick<AiAutomationTenantRentSetting, 'currency'> | undefined, tenancy: Pick<AiAutomationRentTenancy, 'currency'> | undefined,
+): string | undefined => rent?.currency ?? tenancy?.currency;
 
 /** Whether a statement shows rent owing: a balance above zero. */
 export const aiAutomationRentOwes = (balance: string | undefined): boolean => {
@@ -61,16 +70,15 @@ export const aiAutomationRentReminderSubject = (unit?: string): string =>
   unit !== undefined && unit.trim() !== '' ? `Rent reminder: ${unit.trim()}` : 'Rent reminder';
 
 /** ⚠ What every tenant reads (ruling 34's "in fixed words from the statement", *recommended* words): one reminder's text,
- *  by its place among its month's reminders (1, 7 days after the rent fell due; 2, 14 days after) and whom the automation
- *  speaks for (§1). Nothing in it reads the clock: an ask the owner answers the next day sends the text they read. Its
+ *  by its place among its month's reminders (1, 7 days after the rent fell due; 2, 14 days after), with neither "us" nor
+ *  "me" in it, as an invoice's reminder has. Nothing in it reads the clock: an ask the owner answers the next day sends the text they read. Its
  *  AI line is added as it goes, as a reply's is. Undefined when the statement shows no amount, or the day is none. */
 export const aiAutomationRentReminderEmail = (input: {
   readonly tenancy: Pick<AiAutomationRentTenancy, 'tenant_name' | 'unit' | 'balance'>;
-  readonly currency: string;
+  readonly currency: string | undefined;
   /** The day the month's rent fell due (`YYYY-MM-DD`). */
   readonly due_on: string;
   readonly reminder: number;
-  readonly voice?: AiAutomationVoice;
 }): { readonly subject: string; readonly body: string } | undefined => {
   const { tenancy } = input;
   const amount = tenancy.balance === undefined ? undefined : aiAutomationInvoiceAmountWords(tenancy.balance, input.currency);
@@ -78,26 +86,25 @@ export const aiAutomationRentReminderEmail = (input: {
   if (amount === undefined || due === undefined) return undefined;
   return rentReminderWords({
     name: tenancy.tenant_name?.trim() ?? '', unit: tenancy.unit?.trim() ?? '', amount, due,
-  }, input.reminder, input.voice);
+  }, input.reminder);
 };
 
 /** A reminder's words from what its statement gives them, each as a tenant reads it. */
 const rentReminderWords = (
   parts: { readonly name: string; readonly unit: string; readonly amount: string; readonly due: string },
-  reminder: number, voice: AiAutomationVoice | undefined,
+  reminder: number,
 ): { readonly subject: string; readonly body: string } => {
-  const us = voice === 'owner' ? 'me' : 'us';
   const rent = parts.unit !== '' ? `the rent for ${parts.unit}` : 'your rent';
   const said = reminder <= 1
     ? `This is a reminder that ${rent} was due on ${parts.due}, and your statement shows ${parts.amount} owing.`
     : `This is a reminder that ${rent} was due on ${parts.due}, and your statement still shows ${parts.amount} owing. Could you`
-      + ` let ${us} know when it will be paid?`;
+      + ' reply with the day it will be paid?';
   return {
     subject: aiAutomationRentReminderSubject(parts.unit),
     body: [
       `Hello${parts.name !== '' ? ` ${parts.name}` : ''},`,
       said,
-      `If you have already paid it, thank you, and please reply to let ${us} know.`,
+      'If you have already paid it, thank you, and please reply to say so.',
     ].join('\n\n'),
   };
 };
@@ -112,16 +119,15 @@ export const AI_AUTOMATION_RENT_REMINDER_WORDS = {
   tenant_changed: 'the tenant\'s email in Rental Book changed since its first reminder went',
 } as const;
 
-/** What one reminder is (`aiAutomationRentReminderCall`): the tenancy as Rental Book holds it now, the owner's currency,
- *  the month and which of its reminders, the mailbox it goes from, the automation's voice and the AI line it goes with.
- *  `sent_to`: the address its case's earlier reminders went to, when one went. */
+/** What one reminder is (`aiAutomationRentReminderCall`): the tenancy as Rental Book holds it now, the currency its amount
+ *  is said in (`aiAutomationRentCurrencyOf`), the month and which of its reminders, the mailbox it goes from and the AI
+ *  line it goes with. `sent_to`: the address its case's earlier reminders went to, when one went. */
 export interface AiAutomationRentReminderInput {
   readonly tenancy: AiAutomationRentTenancy;
-  readonly currency: string;
+  readonly currency: string | undefined;
   readonly due_on: string;
   readonly reminder: number;
   readonly from: string;
-  readonly voice?: AiAutomationVoice;
   readonly ai_line?: string;
   readonly sent_to?: string;
 }
@@ -138,7 +144,6 @@ export const aiAutomationRentReminderCall = (input: AiAutomationRentReminderInpu
   if (!aiAutomationRentOwes(tenancy.balance)) return { ok: false, reason: 'invalid_args', detail: words.nothing_owed };
   const email = aiAutomationRentReminderEmail({
     tenancy, currency: input.currency, due_on: input.due_on, reminder: input.reminder,
-    ...(input.voice !== undefined ? { voice: input.voice } : {}),
   });
   if (email === undefined || !isTenantContractId(tenancy.contract_id) || !Number.isSafeInteger(input.reminder)
     || input.reminder < 1 || input.reminder > RENT_TIMING.reminders) {
@@ -158,7 +163,7 @@ export const aiAutomationRentReminderCall = (input: AiAutomationRentReminderInpu
     rows: [
       { label: 'Reminder', value: email.body },
       // What Recued adds below it as it goes (§5): the owner reads the reminder as it will arrive.
-      ...(input.ai_line !== undefined ? [{ label: 'AI line', value: input.ai_line }] : []),
+      ...(input.ai_line !== undefined ? [{ label: 'Ends with', value: input.ai_line }] : []),
       { label: 'To', value: to },
       ...(changed ? [{ label: 'Earlier reminders went to', value: aiAutomationAddressOf(input.sent_to!) }] : []),
       { label: 'Subject', value: email.subject },
@@ -234,7 +239,7 @@ export const aiAutomationRentAskMessage = (
   const unit = tenancy.unit?.trim() ?? '';
   return {
     title: `Send a rent reminder${name !== '' ? ` to ${name}` : unit !== '' ? ` for ${unit}` : ''}?`,
-    text: [...rows, ...why].map((row) => `${row.label}: ${row.value}`).join('\n'),
+    text: aiAutomationAskText(rows, why),
   };
 };
 
@@ -245,7 +250,7 @@ export const aiAutomationRentNotice = (
   tenancy: Pick<AiAutomationRentTenancy, 'tenant_name' | 'unit' | 'balance'> | undefined, currency: string | undefined,
   because: string, handed_over: boolean,
 ): { readonly title: string; readonly text: string } => {
-  const owing = tenancy?.balance !== undefined && currency !== undefined && aiAutomationRentOwes(tenancy.balance)
+  const owing = tenancy?.balance !== undefined && aiAutomationRentOwes(tenancy.balance)
     ? aiAutomationInvoiceAmountWords(tenancy.balance, currency) : undefined;
   const about = [tenancy?.tenant_name?.trim() ?? '', owing !== undefined ? `${owing} owing` : ''].filter((part) => part !== '');
   const unit = tenancy?.unit?.trim() ?? '';

@@ -363,4 +363,20 @@ describe('one invite starts one run', () => {
     const event = box.fileEvents.find((e) => e.event_kind === 'created')!;
     expect(event.record).toMatchObject({ filename: 'invite.ics', mime_type: 'text/calendar', origin: 'mail_attachment', size: INVITE.length });
   });
+
+  it('D-417 slice 3 — and what its name is like, and whether it went out with an email the owner sent; its row keeps neither', async () => {
+    const box = await openMailbox();
+    const files = [part('Statement 2026-11.pdf', 'application/pdf', PDF, 'p1')];
+    await box.receive(message('came', files));
+    await box.receive({ ...message('sent', files), from: 'me@owner.example', to: ['books@accountant.example'] });
+    // A scanner that sends what it scans from the owner's own mailbox to itself.
+    await box.receive({ ...message('to-me', files), from: 'me@owner.example', to: ['me@owner.example'] });
+    const said = box.fileEvents.filter((e) => e.event_kind === 'created').map((e) => e.record as Record<string, unknown>);
+    expect(said.map((record) => [record.name_shape, record.sent])).toEqual([
+      ['statement #-#.pdf', false], ['statement #-#.pdf', true], ['statement #-#.pdf', false],
+    ]);
+    const rows = box.files.list({ platform: 'file', slug: 'received', limit: 10 });
+    expect(rows).toHaveLength(3);
+    for (const row of rows) for (const field of ['name_shape', 'sent']) expect(row.hot_fields).not.toHaveProperty(field);
+  });
 });

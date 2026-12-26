@@ -17,6 +17,7 @@ import { createOpenAIAdapter } from '../adapters/openai.js';
 import { answeredByAnotherModel } from '../call-outcome.js';
 import { executeLLM } from '../executor.js';
 import { createQuotaTracker } from '../quota.js';
+import { THINKING_OUTPUT_ALLOWANCE } from '../router.js';
 import type { LLMSlot, TokenUsage } from '../types.js';
 
 describe('a model that answered under another name, or another model', () => {
@@ -117,8 +118,14 @@ describe('a source\'s last call', () => {
     const metered: TokenUsage[] = [];
     const quota = await run(createQuotaTracker(), { onTokenUsage: (u) => metered.push(u) });
     expect(quota.lastCall!('slot_1')?.result).toBe('output_limit');
-    expect(metered).toEqual([expect.objectContaining({ total_tokens: 4900, attribution: { kind: 'slot', slot_key: 'slot_1' } })]);
-    expect(quota.tokensToday('slot_1')).toBe(4900);
+    // 2026-12-19 (D-344 room to think) — asked once more with room, and 2026-12-25 a last time with thinking off, which
+    //   this provider spends the same way: the failure stands, and all three calls are counted, as one.
+    const caps = vi.mocked(globalThis.fetch).mock.calls.map((call) => (JSON.parse(String((call[1] as RequestInit).body)) as
+      { max_tokens?: number; max_completion_tokens?: number; reasoning_effort?: string }));
+    expect(caps.map((body) => body.max_completion_tokens ?? body.max_tokens)).toEqual([4000, THINKING_OUTPUT_ALLOWANCE, 4000]);
+    expect(caps.map((body) => body.reasoning_effort)).toEqual([undefined, undefined, 'none']);
+    expect(metered).toEqual([expect.objectContaining({ total_tokens: 14_700, attribution: { kind: 'slot', slot_key: 'slot_1' } })]);
+    expect(quota.tokensToday('slot_1')).toBe(14_700);
   });
 
   it('keeps nothing when the call never reached the provider', async () => {

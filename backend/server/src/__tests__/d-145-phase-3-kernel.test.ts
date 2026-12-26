@@ -102,6 +102,30 @@ const mkCall = (slug: string, input: Record<string, unknown>): ResolvedCall => (
   output: {},
 });
 
+describe('workflow writes check the entire input before saving', () => {
+  it('refuses a task status and names state, without writing even the title', async () => {
+    const written: string[] = [];
+    const call = createKernelAdapter({
+      taskCreate: async input => { written.push(input.title); return { task: fakeTask(input) }; },
+    });
+    await expect(call(mkCall('task-create', { title: 'Ship', status: 'active' })))
+      .rejects.toMatchObject({ code: 'BAD_INPUT', message: expect.stringMatching(/status.*state/) });
+    expect(written).toEqual([]);
+    await expect(call(mkCall('task-create', { title: 'Ship', state: 'active', source_extension_blob: { status: 'local' } })))
+      .resolves.toMatchObject({ task: { state: 'active' } });
+  });
+
+  it('refuses an entire update even through the core alias, preserving the old note', async () => {
+    let note = fakeNote();
+    const call = createKernelAdapter({
+      noteUpdate: async input => { note = fakeNote(input); return { note }; },
+    });
+    await expect(call(mkCall('core-note-update', { id: note.id, body: 'new', project_id: 'a' })))
+      .rejects.toMatchObject({ code: 'BAD_INPUT', message: expect.stringContaining('project_id') });
+    expect(note.body).toBe('note');
+  });
+});
+
 // ────────────────────────────────────────────────────────────────
 // SERVER_NOT_REACHABLE — every PA3 slug surfaces the standard error
 // when the dispatcher slot is unwired (ext-only / dbless harnesses).

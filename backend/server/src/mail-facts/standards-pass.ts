@@ -30,6 +30,7 @@ import {
   type MailFactValue,
 } from '@recued/contracts';
 
+import { countryCode } from '../situations/country-place.js';
 import { jsonLdNodes, MARKUP_MAX_DEPTH, microdataNodes, schemaTypeName, type SchemaNode } from './html-scan.js';
 import { byWhatItSays, thingGroups } from './matching.js';
 import { identityValueKey, normalizeValue } from './normalize.js';
@@ -225,13 +226,13 @@ const parcelRead = (node: SchemaNode, order: SchemaNode | undefined): StandardsR
 
 const orderRead = (node: SchemaNode): StandardsRead => {
   const offers = Array.isArray(node.acceptedOffer) ? node.acceptedOffer : node.acceptedOffer !== undefined ? [node.acceptedOffer] : [];
-  const items = offers
-    .map((offer) => ({
-      name: firstText(at(offer, 'itemOffered.name'), at(offer, 'itemOffered')),
-      quantity: textOf(at(offer, 'eligibleQuantity.value')),
-      price: moneyOf(at(offer, 'price'), at(offer, 'priceCurrency')),
-    }))
-    .filter((item) => item.name !== undefined);
+  // An item carries only what its shop wrote: most give no quantity, and a field left `undefined` is no plain JSON.
+  const items = offers.flatMap((offer) => {
+    const name = firstText(at(offer, 'itemOffered.name'), at(offer, 'itemOffered'));
+    const quantity = textOf(at(offer, 'eligibleQuantity.value'));
+    const price = moneyOf(at(offer, 'price'), at(offer, 'priceCurrency'));
+    return name === undefined ? [] : [{ name, ...(quantity !== undefined ? { quantity } : {}), ...(price !== undefined ? { price } : {}) }];
+  });
   return {
     type: 'purchase',
     values: {
@@ -269,9 +270,11 @@ const reservationRead = (node: SchemaNode, type: string): StandardsRead => {
   let start: unknown;
   let end: unknown;
   let location: string | undefined;
+  let country: string | undefined;
   switch (type) {
     case 'LodgingReservation':
       provider = firstText(reservedFor);
+      country = countryCode(textOf(at(reservedFor, 'address.addressCountry')));
       start = node.checkinTime ?? node.checkinDate;
       end = node.checkoutTime ?? node.checkoutDate;
       location = placeOf(reservedFor);
@@ -336,6 +339,8 @@ const reservationRead = (node: SchemaNode, type: string): StandardsRead => {
       ...(firstText(reservedFor) !== undefined ? { for: firstText(reservedFor) } : {}),
       ...(startText !== undefined ? { start: startText } : {}),
       ...(endText !== undefined ? { end: endText } : {}),
+      // By its code: in one line of address, "CA" is California as well as Canada.
+      ...(country !== undefined ? { country } : {}),
       ...(textOf(node.url) !== undefined ? { url: textOf(node.url) } : {}),
     },
   };

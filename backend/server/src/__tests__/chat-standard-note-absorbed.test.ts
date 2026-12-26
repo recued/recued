@@ -99,7 +99,7 @@ it.each([true, false])('tells the owner an action attempt did not confirm comple
     },
   });
   expect(result.assistant_content).toContain('The current title is Review.');
-  expect(result.assistant_content.includes('did not confirm completion')).toBe(failure);
+  expect(result.assistant_content.includes('ended with an error, so it may not have gone through: Transport failed after dispatch; outcome unknown.')).toBe(failure);
 });
 
 it('discloses a failed held action in a one-shot continuation without dispatching it again', async () => {
@@ -120,7 +120,7 @@ it('discloses a failed held action in a one-shot continuation without dispatchin
       calls++; return { body: { response: 'The current state needs checking.', events: [], tool_calls: [] } };
     },
   });
-  expect(calls).toBe(1); expect(result.assistant_content).toContain('did not confirm completion');
+  expect(calls).toBe(1); expect(result.assistant_content).toContain('ended with an error, so it may not have gone through: Outcome unknown.');
   expect(result.assistant_content).toContain('The current state needs checking.');
 });
 

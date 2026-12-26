@@ -1,3 +1,4 @@
+import { counted } from '@recued/ui-shared';
 import {
   runHistoryOutcomeKind, validRunYield,
   type ActiveExecutionEntry,
@@ -37,13 +38,13 @@ export const historyOutcome = (row: Pick<RunFeedRow, 'status' | 'run_yield' | 'e
       const tally = row.run_yield!;
       const stopped = typeof tally.stopped_at === 'string' && tally.stopped_at.length > 0;
       return { kind, label: kind === 'refused' ? 'All items failed' : 'Partial result', tone: 'accent',
-        note: `${tally.items_failed} of ${tally.items_total} items failed.${stopped ? ' Ended early.' : ''}` };
+        note: `${tally.items_failed} of ${counted(tally.items_total, 'item')} failed.${stopped ? ' Ended early.' : ''}` };
     }
     case 'finished': {
       const tally = row.run_yield;
       if (!validRunYield(tally)) return { kind: 'finished', label: 'Finished', tone: 'ok', note: 'Item results were not recorded.' };
       return { kind: 'finished', label: 'Finished', tone: 'ok', ...(tally.items_total > 0
-        ? { note: `${tally.items_total} items attempted; no item errors.` } : {}) };
+        ? { note: `${counted(tally.items_total, 'item')} attempted; no item errors.` } : {}) };
     }
     default: {
       const exhaustive: never = kind;

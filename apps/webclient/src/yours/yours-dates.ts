@@ -1,10 +1,17 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { isAssetDate, type EpisodeInput, type YoursServiceAppointmentEvent } from '@recued/contracts';
 
 export const yoursCalendarDate = (on: string): string => isAssetDate(on)
   ? new Date(`${on}T12:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : on;
 
-export const yoursDateTime = (at: number): string => new Date(at).toLocaleString(undefined,
-  { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+/** D-325 — when a lent thing is due back, in the words of the On loan list: "Overdue" once its day has passed. */
+export const returnWords = (due_on: string, state: 'overdue' | 'today' | 'upcoming' | 'undated'): string =>
+  `${state === 'overdue' ? 'Overdue' : state === 'today' ? 'Due today' : 'Due back'} ${yoursCalendarDate(due_on)}`;
+/** The same words where only the date is sent: the server's day says if it has passed. */
+export const returnDateWords = (due_on: string, today: string | undefined): string =>
+  returnWords(due_on, today === undefined || due_on > today ? 'upcoming' : due_on < today ? 'overdue' : 'today');
+
+export const yoursDateTime = (at: number): string => formatClientDateTime(at);
 
 export const serviceAppointmentDate = (event: Pick<YoursServiceAppointmentEvent, 'start_at' | 'is_all_day'>): string => {
   const start = new Date(event.start_at);

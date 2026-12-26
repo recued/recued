@@ -379,7 +379,7 @@ describe('D-136 P7.G — renderHousekeepingTopicResetModal', () => {
     });
     expect(html).toContain('role="dialog"');
     expect(html).toContain('aria-modal="true"');
-    expect(html).toContain('aria-label="Reset enrichment topic summary"');
+    expect(html).toContain('aria-label="Reset Mail summary"');
     expect(html).toContain('tabindex="-1"');
   });
 });

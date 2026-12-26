@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ActiveExecutionEntry, RunAnchorStatus, RunYield } from '@recued/contracts';
+import { incompleteRunLabel } from '@recued/ui-shared';
 import { activeWorkGroups, historyOutcome } from '../logs/run-management.js';
 
 const tally = (total: number, failed: number, stopped_at?: string | null): RunYield => ({
@@ -14,8 +15,21 @@ describe('History outcomes', () => {
   it('separates a successful finish, partial result, all refused and recipe stop', () => {
     expect(outcome('succeeded', tally(12, 0)).kind).toBe('finished');
     expect(outcome('succeeded', tally(12, 3))).toMatchObject({ kind: 'partial', label: 'Partial result', note: '3 of 12 items failed.' });
+    expect(outcome('succeeded', tally(1, 1)).note).toBe('1 of 1 item failed.');
+    expect(outcome('succeeded', tally(1, 0)).note).toBe('1 item attempted; no item errors.');
     expect(outcome('succeeded', tally(12, 12))).toMatchObject({ kind: 'refused', label: 'All items failed' });
     expect(outcome('succeeded', tally(0, 0, 'nothing_new'))).toMatchObject({ kind: 'stopped', label: 'Stopped early' });
+  });
+
+  // The run dialog and the result panel say the same of the same run (2026-12-24).
+  it('has the run dialog’s words for a run whose items failed', () => {
+    const steps = (items: number, failed: number) =>
+      [{ id: 's', type: 'connector', skipped: false, duration_ms: 1, error: null, foreach: { items, failed } }];
+    const run_needs = [{ kind: 'program' as const, step_id: 's', problem: 'not_found' as const }];
+    for (const [items, failed] of [[12, 3], [12, 12]] as const) {
+      expect(incompleteRunLabel({ success: true, steps: steps(items, failed), run_needs }))
+        .toBe(outcome('succeeded', tally(items, failed)).label);
+    }
   });
 
   it('keeps old, zero, and malformed tallies distinct', () => {

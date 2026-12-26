@@ -91,9 +91,12 @@ const inMemoryCheckpointStore = (): CheckpointStore => {
   } as unknown as CheckpointStore;
 };
 
-/** One chat session on the owner's server, with "Allow this session" pressed
- *  on its first send. */
-const session = async (extra: Partial<ExecuteHandlerDeps> = {}) => {
+/** One chat session on the owner's server, with "Allow this session" (or the
+ *  plain "Approve") pressed on its first send. */
+const session = async (
+  extra: Partial<ExecuteHandlerDeps> = {},
+  answer: 'allow_session' | 'approve' = 'allow_session',
+) => {
   const askStore = createAskStore(createInMemoryCollection<PendingAsk>());
   const block = createNotificationBlock({
     askStore,
@@ -165,13 +168,13 @@ const session = async (extra: Partial<ExecuteHandlerDeps> = {}) => {
     };
   };
 
-  // The first send holds and offers "Allow this session"; the owner presses it.
+  // The first send holds and offers "Allow this session"; the owner presses it, or "Approve".
   const first = await send(FIRST);
   expect(first.held).toBe(true);
   expect(first.ask!.options.map((o) => o.id)).toContain('allow_session');
-  await block.submitAnswer({ ask_id: first.ask!.ask_id, option: 'allow_session', via: 'ui' });
+  await block.submitAnswer({ ask_id: first.ask!.ask_id, option: answer, via: 'ui' });
   const grants = definitionStore.listSessionGrants(`mcp:${APP_TOKEN}`);
-  expect(grants, 'pressing it mints one grant').toHaveLength(1);
+  expect(grants, 'only "Allow this session" mints a grant').toHaveLength(answer === 'allow_session' ? 1 : 0);
   expect(sent, 'the approved send went out').toHaveLength(1);
   return { send, sent, grants, firstAsk: first.ask! };
 };
@@ -250,5 +253,22 @@ describe('"Allow this session" on an AI app\'s send', () => {
     expect(next.held).toBe(true);
     expect(next.asked).toBe(true);
     expect(sent).toHaveLength(1);
+  });
+});
+
+/** The held call waits on the server, and the owner's yes runs that one. The app
+ *  is handed nothing it could present a second time, so there is no approval to
+ *  replay or to spend on other arguments: each further call is held for itself. */
+describe('a plain "Approve" on an AI app\'s send covers that one call', () => {
+  it.each([
+    ['the very same email a second time', {}],
+    ['another recipient', { to: ['someone.else@example.com'] }],
+    ['the same recipient with a new text', { body: 'a different text' }],
+  ] as const)('%s asks again, and nothing more is sent', async (_name, change) => {
+    const { send, sent } = await session({}, 'approve');
+    const next = await send({ ...FIRST, ...change });
+    expect(next.held).toBe(true);
+    expect(next.asked).toBe(true);
+    expect(sent.map((m) => m.to)).toEqual([FIRST.to]);
   });
 });

@@ -38,6 +38,11 @@ import type { StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
 
 import type { BlobStore } from '../../storage/blob-store.js';
+import type { CalendarEventCreationStore } from '../../storage/calendar-event-creations.js';
+import { ownerRepeatingEvents, type OwnerRepeatingEvents } from './event-create-handler.js';
+import { ownerSeriesAlerts, type OwnerSeriesAlerts } from './local-weekly-series.js';
+import { eventAlertsIn } from './provider.js';
+import { readCalendarClashes, type CalendarClash, type CalendarClashRequest } from './event-overlaps.js';
 import {
   createInstanceStore,
   type CollectionInstanceRecord,
@@ -161,6 +166,13 @@ export interface CalendarStack {
   /** D-336 (spec §48) — the calendar on an account that a chat create naming none goes on
    *  (`defaultCalendarFor`): its main one, or its only writable one. Throws the refusal. */
   defaultCalendar(input: { slug: string }): Promise<string>;
+  /** 2026-12-23 — what is on the owner's calendars, and among their confirmed bookings, at given times (`readCalendarClashes`),
+   *  for a chat write's approval. Not a kernel slot. */
+  clashes(readBookings?: Parameters<typeof readCalendarClashes>[2]): (input: CalendarClashRequest) => CalendarClash[];
+  /** 2026-12-23 — repeating events for the chat, saved as the owner's New event form saves one. Not a kernel slot. */
+  repeatingEvents(creations: CalendarEventCreationStore): OwnerRepeatingEvents;
+  /** 2026-12-24 — the alert of a repeating event on a date and every later one, for the chat. Not a kernel slot. */
+  seriesAlerts: OwnerSeriesAlerts;
   /** Feed to `collectionDeps.calendarEnroll`. Carries `onEnrolled`/
    *  `onDeleted` hooks that maintain the live-collection map. */
   enrollDeps: CalendarEnrollDeps;
@@ -430,6 +442,7 @@ export const composeCalendarStack = (
     instances,
     getCollection: (slug) => live.get(slug),
     ...(bundle.ownerTimeZone ? { ownerTimeZone: bundle.ownerTimeZone } : {}),
+    ...(bundle.now ? { now: bundle.now } : {}),
   };
 
   // Kernel slots type events as `Record<string, unknown>` (the loose
@@ -564,13 +577,19 @@ export const composeCalendarStack = (
     writeChecks: {
       create: (input) => { checkCalendarCreate(dispatchDeps, input); },
       update: (input) => {
-        const { existing, patch } = checkCalendarUpdate(dispatchDeps, input as Parameters<typeof checkCalendarUpdate>[1]);
-        const { summary, start_at, end_at, is_all_day, marked_private } = existing.event;
-        return { changes: calendarUpdateChanges(existing.event, patch), event: { ...(summary !== undefined ? { summary } : {}), start_at, end_at,
-          ...(is_all_day !== undefined ? { is_all_day } : {}), ...(marked_private !== undefined ? { marked_private } : {}) } };
+        const { collection, existing, patch } = checkCalendarUpdate(dispatchDeps, input as Parameters<typeof checkCalendarUpdate>[1]);
+        const { summary, start_at, end_at, is_all_day, marked_private, location, timezone, status, recurring_event_id, recurrence_rule } = existing.event;
+        const { kind } = collection.provider, set = eventAlertsIn(kind, existing.event);
+        return { changes: calendarUpdateChanges(existing.event, patch, kind), alert: { ...(set ? { set } : {}), sent_by: kind === 'local' ? 'recued' : 'calendar' }, event: { ...(summary !== undefined ? { summary } : {}), start_at, end_at,
+          ...(is_all_day !== undefined ? { is_all_day } : {}), ...(marked_private !== undefined ? { marked_private } : {}),
+          ...(location !== undefined ? { location } : {}), ...(timezone !== undefined ? { timezone } : {}), status,
+          ...(recurring_event_id || recurrence_rule ? { is_recurring: true as const } : {}) } };
       },
     },
     defaultCalendar: (input) => defaultCalendarFor(dispatchDeps, input),
+    clashes: (readBookings) => (input) => readCalendarClashes(dispatchDeps, input, readBookings),
+    repeatingEvents: (creations) => ownerRepeatingEvents(dispatchDeps, creations),
+    seriesAlerts: ownerSeriesAlerts(dispatchDeps),
     enrollDeps,
     startAll,
     disposeAll,

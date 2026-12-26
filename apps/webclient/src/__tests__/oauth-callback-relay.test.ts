@@ -17,6 +17,8 @@ import {
   OAUTH_OPENER_RELAY_VALUE,
   OAUTH_OPENER_RELAY_STATE_PREFIX,
   WEBCLIENT_OAUTH_CALLBACK_PATH,
+  openerRelayState,
+  readLoopbackOpenerFromState,
   readOpenerRelayTarget,
 } from '@recued/contracts';
 import {
@@ -73,6 +75,12 @@ const makeWin = (href: string, opts?: { opener?: boolean }): FakeWin => {
 };
 
 describe('evaluateOpenerRelay (pure decision — drift-guarded by contract constants)', () => {
+  it('⛔ hands on the company QuickBooks names beside the code: its address is made of it, and no later answer has it', () => {
+    expect(evaluateOpenerRelay(query({ code: 'C', realmId: '9341457273016687' })).message)
+      .toEqual({ kind: OPENER_RELAY_MESSAGE_KIND, state: STATE, code: 'C', realm_id: '9341457273016687' });
+    expect(evaluateOpenerRelay(query({ code: 'C' })).message).not.toHaveProperty('realm_id');
+  });
+
   it('relays the code on a well-formed callback', () => {
     const out = evaluateOpenerRelay(query({ code: 'auth-code-123' }));
     expect(out.status).toBe('ok');
@@ -154,10 +162,18 @@ describe('runOAuthCallbackRelay (DOM bootstrap)', () => {
     expect(replaced).toContain(WEBCLIENT_OAUTH_CALLBACK_PATH);
   });
 
-  it('does not throw when there is no opener', () => {
-    const { win, posted } = makeWin(href(query({ code: 'abc' })), { opener: false });
+  it('⛔ with no opener it does not say the sign-in is complete: nobody got the code', () => {
+    const { win, posted, els } = makeWin(href(query({ code: 'abc' })), { opener: false });
     expect(() => runOAuthCallbackRelay(win)).not.toThrow();
     expect(posted).toHaveLength(0);
+    expect(els.status).toEqual({ textContent: 'This sign-in could not be handed back to Recued.', className: 'err' });
+    expect(els.message.textContent).toContain('Start it again in Recued');
+  });
+
+  it('with no opener a refusal still reads as the provider\'s', () => {
+    const { win, els } = makeWin(href(query({ error: 'access_denied' })), { opener: false });
+    runOAuthCallbackRelay(win);
+    expect(els.status.textContent).toBe('The other service said something went wrong.');
   });
 
   it('self-closes after relaying to the opener (so the opener needn\'t close it across COOP)', () => {
@@ -262,6 +278,51 @@ describe('opener_origin (R26.2 Option A) — the page on app.recued.com', () => 
     void runOAuthCallbackRelay(win);
     expect(posted[0]!.msg).toMatchObject({ code: 'frag-code' });
     expect(readCallbackParams(`${OAUTH_CLOUD_CALLBACK_URL}?code=q#code=f`).get('code')).toBe('q');
+  });
+});
+
+/** A real QuickBooks company from a page at localhost: Intuit sends its sign-in
+ *  to https only and registers no address with a query string, so app.recued.com
+ *  takes it and the page at localhost is named in the `state`. */
+describe('a page at localhost named in the state — the page on app.recued.com', () => {
+  const OPENER = 'http://localhost:7717';
+  const comesBack = (state: string, extra: Record<string, string> = { code: 'abc' }): string =>
+    cloudHref(new URLSearchParams({ state, ...extra }));
+
+  it('posts the code and the company to that page, and nowhere else', () => {
+    const state = openerRelayState('nonce', OPENER, CLOUD);
+    const { win, posted, replaced, closeCalls } = makeWin(comesBack(state, { code: 'abc', realmId: '9341' }));
+    void runOAuthCallbackRelay(win);
+    expect(posted).toEqual([{
+      msg: { kind: OPENER_RELAY_MESSAGE_KIND, state, code: 'abc', realm_id: '9341' },
+      target: OPENER,
+    }]);
+    expect(replaced).toEqual([new URL(OAUTH_CLOUD_CALLBACK_URL).pathname]);
+    expect(closeCalls()).toBe(1);
+  });
+
+  it('⛔ follows the contract rule exactly: a page at localhost, or its own origin', () => {
+    const naming = (address: string): string => `${STATE}.${Buffer.from(address).toString('base64url')}`;
+    const states = [
+      ...[OPENER, 'http://127.0.0.1:7717', 'http://[::1]:7717', 'https://localhost:8443'].map((at) => openerRelayState('nonce', at, CLOUD)),
+      ...['https://evil.example', 'http://192.168.1.50:7717', 'https://localhost.evil.example', 'http://localhost@evil.example',
+        'http://localhost:7717/', 'HTTP://LOCALHOST:7717', 'javascript:alert(1)', 'ftp://localhost', '*', ''].map(naming),
+      STATE, `${STATE}.`, `${STATE}.%%%`,
+    ];
+    for (const state of states) {
+      expect(resolveOpenerRelayTarget(new URLSearchParams({ state }), CLOUD), state).toBe(readLoopbackOpenerFromState(state) ?? CLOUD);
+    }
+    // Both kinds are among them, or the comparison would say nothing.
+    expect(new Set(states.map((state) => readLoopbackOpenerFromState(state) === null)).size).toBe(2);
+  });
+
+  it('an opener the registered address names stands above one in the state', () => {
+    const registered = 'https://192.168.1.50:8443';
+    const { win, posted } = makeWin(cloudHref(query({
+      code: 'abc', state: openerRelayState('nonce', OPENER, CLOUD), [OAUTH_OPENER_ORIGIN_PARAM]: registered,
+    })));
+    void runOAuthCallbackRelay(win);
+    expect(posted[0]!.target).toBe(registered);
   });
 });
 

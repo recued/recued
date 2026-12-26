@@ -13,6 +13,9 @@ export const AGENDA_PANEL_ATTR = 'data-situation-agenda';
  *  `unknown_method`, and the card leaves the page. Amended 2026-11-03: daily or weekly, offered
  *  only by a server that names its frequency. */
 export interface AgendaPanelOptions {
+  /** When Today owns the schedules, keep its link outside the editor tabs. */
+  streamHost?: HTMLElement;
+  onAvailabilityChange?: (available: boolean) => void;
   host: HTMLElement; document?: Document;
   read: () => Promise<SituationAgendaStatus>;
   save: (settings: SituationAgendaSettings) => Promise<unknown>;
@@ -192,7 +195,7 @@ export const mountAgendaPanel = (opts: AgendaPanelOptions) => {
     dirty = unconfirmedSave || time.validity.badInput || !sameSettings(settings(), agenda.settings);
   };
   // A server without the Agenda: the card leaves, and with it any claim to the page.
-  const leave = () => { disposed = true; generation += 1; root.remove(); };
+  const leave = () => { disposed = true; generation += 1; opts.onAvailabilityChange?.(false); root.remove(); };
   const adopt = (status: SituationAgendaStatus) => { agenda = status; };
   const paint = () => {
     if (!agenda || disposed) return;
@@ -204,8 +207,11 @@ export const mountAgendaPanel = (opts: AgendaPanelOptions) => {
       lede.replaceChildren('Your Agenda, Coming up and Close the day are now part of your daily and weekly streams. ');
       node('a', 'Set them on Today', lede).href = '#today/stream'; lede.append('.');
       lede.setAttribute('data-agenda-moved', '');
+      opts.onAvailabilityChange?.(false);
+      if (opts.streamHost && root.parentElement !== opts.streamHost) opts.streamHost.appendChild(root);
       return;
     }
+    opts.onAvailabilityChange?.(true);
     editor.hidden = false;
     if (time.validity.badInput) dirty = true;
     // A refreshed read can also confirm a save whose acknowledgement read failed. It must
@@ -315,6 +321,7 @@ export const mountAgendaPanel = (opts: AgendaPanelOptions) => {
       // rather than removing its form.
       if (!agenda && classifyRpcError(error).code === 'unknown_method') { leave(); return; }
       root.hidden = false;
+      opts.onAvailabilityChange?.(true);
       message(error instanceof Error ? error.message : String(error), true);
       retry.hidden = false;
     } finally {

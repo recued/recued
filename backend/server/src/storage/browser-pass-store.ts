@@ -197,7 +197,9 @@ const parseKey = (json: string): BrowserPassKey | undefined => {
       || (principal?.kind === 'ai_app' && typeof principal.contract_id === 'string' && principal.contract_id.length > 0);
     // D-402 slice H4c — a browser, when the key names one, is a lasting id.
     const browserOk = value.browser === undefined || (typeof value.browser === 'string' && value.browser.length > 0);
-    return principalOk && browserOk && typeof value.recipe === 'string' && value.recipe.length > 0
+    // D-423 P3b — the sender of the sign-in codes it is for, when the key names one.
+    const codeOk = value.code_from === undefined || (typeof value.code_from === 'string' && value.code_from.length > 0);
+    return principalOk && browserOk && codeOk && typeof value.recipe === 'string' && value.recipe.length > 0
       && typeof value.site === 'string' && value.site.length > 0 ? value : undefined;
   } catch {
     return undefined;

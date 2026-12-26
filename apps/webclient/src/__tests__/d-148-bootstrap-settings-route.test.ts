@@ -177,7 +177,10 @@ const makeFakeElement = (tagName: string): FakeElement => {
     className: '',
     value: '',
     readOnly: false,
-    innerHTML: '',
+    get innerHTML() { return ''; },
+    set innerHTML(value: string) {
+      if (value === '') while (el.firstChild) el.removeChild(el.firstChild);
+    },
     type: '',
     children,
     parent: null,
@@ -593,6 +596,9 @@ describe('D-148 § A.4.1 — bootstrapSettingsRoute: construction', () => {
     expect(route.hasInFlightWork()).toBe(false);
     expect(route.inFlightWorkPrompt()).toBeNull();
 
+    await Promise.resolve();
+    findByAttr(host, UPDATES_ROLLBACK_BTN_ATTR)!.click();
+    expect(route.hasInFlightWork()).toBe(false);
     findByAttr(host, UPDATES_ROLLBACK_BTN_ATTR)!.click();
     expect(route.hasInFlightWork()).toBe(true);
     expect(route.inFlightWorkPrompt()).toBe(
@@ -1573,10 +1579,8 @@ describe('D-156 P5 — bootstrapSettingsRoute: Devices roster (pair.list + pair.
     });
     const devices = findByAttrValue(host, SETTINGS_ROUTE_SECTION_ATTR, 'devices');
     expect(devices).not.toBeNull();
-    // The `renderDevicesPage` renderer supplies its own "Devices" section
-    // title (via the rx-section primitive), so the route no longer stamps
-    // a redundant section-level <h2> (would be a double heading).
-    expect(devices?.children.find((c) => c.tagName === 'H2')).toBeUndefined();
+    // The title and Add link live outside the roster that refreshes.
+    expect(devices?.children[0]?.children.find((c) => c.tagName === 'H2')?.textContent).toBe('Devices');
     expect(route.devicesPage()).not.toBeNull();
     route.dispose();
     expect(host.children.length).toBe(0);
@@ -2506,28 +2510,9 @@ describe('D-272 — the router step is answered by the reachability probe', () =
       localStore: createInMemoryWebclientLocalStore(),
       ...over,
     } as BootstrapSettingsRouteOptions);
-    // ⚠ LAST, not first. This fake's `innerHTML = ''` does not drop children, so
-    // a re-rendered panel sits after the one it replaced; in a browser only the
-    // new one exists. Reading the first would assert against the state BEFORE
-    // the thing under test happened, and pass while nothing worked.
-    //
-    // ⛔⛔ AND "LAST MATCH IN THE HOST" CANNOT SAY "THIS RENDER HAS NONE." Taking
-    // the last button anywhere under the host answers "what is the newest button
-    // that ever existed", which is the same thing right up until a render stops
-    // drawing one — then it hands back a button from a render that is gone, and
-    // an `toBeUndefined()` fails against a stale node. Every query is scoped to
-    // the CURRENT panel root instead, so absence is expressible.
-    const currentPanel = (): FakeElement => {
-      const panels = findAllByAttr(host, 'data-recued-connect-device-panel');
-      return panels[panels.length - 1]!;
-    };
-    const routerStep = (): FakeElement => {
-      const steps = findAllByAttr(currentPanel(), 'data-recued-connect-device-step-key')
-        .filter((el) => el.getAttribute('data-recued-connect-device-step-key') === 'router');
-      return steps[steps.length - 1]!;
-    };
-    const checkButton = (): FakeElement | undefined =>
-      findAllByAttr(currentPanel(), 'data-recued-connect-device-check')[0];
+    const currentPanel = () => findAllByAttr(host, 'data-recued-connect-device-panel')[0]!;
+    const routerStep = () => findByAttrValue(currentPanel(), 'data-recued-connect-device-step-key', 'router')!;
+    const checkButton = () => findAllByAttr(currentPanel(), 'data-recued-connect-device-check')[0];
     return {
       host,
       route,

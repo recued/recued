@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { SavedDataView, SavedDataViewDefinition } from '@recued/contracts';
 import { SEARCH_TYPE_LABELS } from './universal-search-filter.js';
 import { REMINDER_STATUS_LABELS } from '../reminders/reminder-search.js';
@@ -59,5 +60,5 @@ export const savedViewAlertSummary = (view: Pick<SavedDataView, 'definition' | '
   const status = alert.status === 'unavailable'
     ? `Alerts waiting for your ${view.definition.tab === 'records' ? 'records' : 'tasks'}` : 'Alerts on';
   return `${status}${view.definition.tab === 'task' ? ` · ${alert.time_zone}` : ''}${alert.last_checked_at === null ? ''
-    : ` · Checked ${new Date(alert.last_checked_at).toLocaleString()}`}`;
+    : ` · Checked ${formatClientDateTime(alert.last_checked_at)}`}`;
 };

@@ -10,9 +10,12 @@ const API_VERSION = 'v1beta';
 /** Google Gemini adapter. Uses the generateContent endpoint.
  *  Gemini expects contents shaped as `[{ role, parts: [{ text }] }]` with role values
  *  of "user" or "model" (system is a separate `system_instruction` field). */
-export const createGoogleAdapter = (): LLMAdapter => ({
+export const createGoogleAdapter = (oauth?: { project: string }): LLMAdapter => ({
   provider: 'google',
   async complete(slot, messages, options) {
+    if (oauth && (slot.base_url || slot.provider !== 'google' || !slot.api_key || !oauth.project)) {
+      throw new LLMError('AI_LLM_UNAVAILABLE', 'Invalid Gemini API account destination.');
+    }
     const baseUrl = joinApiBase(slot.base_url ?? DEFAULT_BASE_URL, API_VERSION);
     const url = `${baseUrl}/${API_VERSION}/models/${encodeURIComponent(options.model)}:generateContent`;
 
@@ -35,7 +38,8 @@ export const createGoogleAdapter = (): LLMAdapter => ({
     const response = await callProvider(
       url,
       {
-        'x-goog-api-key': slot.api_key,
+        ...(oauth ? { authorization: 'Bearer ' + slot.api_key, 'x-goog-user-project': oauth.project }
+          : { 'x-goog-api-key': slot.api_key }),
         'content-type': 'application/json',
       },
       body,

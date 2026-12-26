@@ -113,6 +113,26 @@ describe('D-225 Slice 1 — mcp decompose', () => {
     expect((decompose(mixed).catalog as IngredientManifest).surfaces?.api?.transport).toBe('mcp');
   });
 
+  // 2026-12-23 — an AI was told no field of 965 actions whose pack lists them, and guessed.
+  it('an API action\'s plain list goes on its call, and never on the operation, whose hash an owner\'s rulings are tied to', () => {
+    const rest = { kind: 'rest', method: 'POST', path_template: '/a/{{id}}' }; const args = ['id', 'query.page', 'body.on', { key: 'body.n', type: 'number' }, { key: 'body.name', required: true }];
+    const catalog = decompose(composition({ operations: [
+      { op: 'a.listed', bind: rest, args }, { op: 'a.none', bind: rest, args: [] }, { op: 'a.silent', bind: rest, args: undefined },
+      { op: 'a.schema', bind: rest, args, request_schema: { type: 'object', properties: { id: {} } } },
+      { op: 'a.graph', bind: { kind: 'graphql', operation_type: 'query', endpoint_path: '/g', query: 'query ($first: Int) { a }' }, args: [{ key: 'first', type: 'number' }] },
+      { op: 'a.mcp', bind: { kind: 'mcp', tool: 't' }, args: ['title'] },
+    ].map((one) => ({ ingredient: 'peer', risk: 'read', approval: 'never', ...one })) })).catalog!;
+    const call = (op: string) => catalog.surfaces!.api!.executes![op] as unknown as Record<string, unknown>;
+    // What an address must have is required, and what an entry says is; a plain name in a body has no type that anyone knows.
+    expect(call('a.listed')).toEqual({ ...rest, request_schema: { type: 'object', required: ['id', 'body.name'],
+      properties: { id: { type: 'string' }, 'query.page': { type: 'string' }, 'body.on': {}, 'body.n': { type: 'number' }, 'body.name': {} } } });
+    expect(call('a.none')).toEqual({ ...rest, request_schema: { type: 'object', properties: {} } });
+    expect(call('a.graph').variables_schema).toEqual({ type: 'object', properties: { first: { type: 'number' } } });
+    for (const op of ['a.silent', 'a.schema']) expect(call(op), op).toEqual(rest);
+    expect(call('a.mcp')).toEqual({ kind: 'mcp', tool: 't' });
+    for (const op of ['a.listed', 'a.none', 'a.graph']) expect(catalog.operations![op]!.request_schema, op).toBeUndefined();
+  });
+
   it('still refuses a 1x1 graphql composition — only rest and mcp lower here', () => {
     const gql = composition({
       ingredients: [{ slug: 'peer', kind: 'http', http: { base: 'https://api.example.com' } }],

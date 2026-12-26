@@ -21,6 +21,7 @@ import type {
   FieldDerivation,
   GraphQLExecutionBinding,
   GraphQLOperationType,
+  IngredientDraft,
   IngredientDraftBasePack,
   IngredientDraftSummary,
   IngredientEntity,
@@ -92,6 +93,8 @@ import {
   DEFAULT_INSTALL_AUDIENCE,
   resolveInstallAudienceSelection,
 } from '../../settings/install-grant-picker.js';
+import { packWorkspaceStyles } from './pack-workspace-styles.js';
+import { changedDraftValues, operationField } from './pack-draft-review.js';
 import { humanizeRpcError } from '../../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../../shell/route.js';
 
@@ -480,6 +483,7 @@ interface IngredientBuilderState {
   installStage: 'idle' | 'installing' | 'installed' | 'error';
   installResult?: IngredientInstallResult;
   installMessage: string;
+  installedSummary?: string;
   installWarnings: AuthoringValidationIssue[];
   /** D-182 §7.1 (inc 5b.2) — the install grant picker's selected Access tier
    *  (default `read`). Sent as `install_scope.access` when the reviewed draft is
@@ -512,9 +516,7 @@ interface IngredientBuilderState {
    *  completion must NOT report the draft clean ('Saved') — those keystrokes
    *  are not in the saved body. */
   editEpoch: number;
-  /** UI-only — bumped by every input that affects the install manifest,
-   *  including Publish metadata that deliberately does not dirty/re-review
-   *  the composition draft. */
+  /** Includes access choices made after the draft was checked. */
   installInputEpoch: number;
   /** UI-only — the editEpoch value at the last CLEAN point (fresh/blank
    *  state, draft applied, save completed with no interim edits). Dirty ⇔
@@ -1829,6 +1831,7 @@ export const INGREDIENT_BUILDER_STYLES = `
     padding-left: 6px;
   }
 }
+${packWorkspaceStyles}
 `;
 
 const RISK_TIERS: readonly OperationRiskTier[] = [
@@ -2022,6 +2025,7 @@ const clearInstallState = (state: IngredientBuilderState): void => {
   state.installStage = 'idle';
   state.installResult = undefined;
   state.installMessage = '';
+  delete state.installedSummary;
   state.installWarnings = [];
   // D-182 §7.1 (inc 5b.2) — editing/re-reviewing invalidates the install grant
   // selection too: reset the Access tier to the `read` default so a prior
@@ -2055,11 +2059,8 @@ const markDirty = (state: IngredientBuilderState): void => {
   topbarSyncByState.get(state)?.();
 };
 
-const markInstallDirty = (state: IngredientBuilderState): void => {
-  state.installInputEpoch += 1;
-  clearInstallState(state);
-};
-
+// Pack metadata travels with the saved body. Changing it invalidates
+// validation, preview and any access choices made for the old revision.
 /** D-170 — every per-kind flat binding field on the draft, with neutral
  *  defaults. `bindingDraftFields` overlays the active kind's values onto this. */
 type BindingDraftFields = Pick<
@@ -3082,11 +3083,9 @@ const packDependenciesFromText = (text: string): PackDependency[] => {
 };
 
 /** D-333 — the pack a draft installs as, kept with the draft so reopening it does not fall
- *  back to defaults: recipes reach a pack by `<publisher>.<slug>`. Pack dependencies that do not
- *  parse yet are left out rather than refusing the save. */
+ *  back to defaults: recipes reach a pack by `<publisher>.<slug>`. */
 const packIdentityOf = (state: IngredientBuilderState): Record<string, unknown> => {
-  let dependencies: PackDependency[] | undefined;
-  try { dependencies = packDependenciesFromText(state.packDependenciesText); } catch { dependencies = undefined; }
+  const dependencies = packDependenciesFromText(state.packDependenciesText);
   return {
     slug: state.packSlug,
     publisher: state.packPublisher,
@@ -3095,7 +3094,7 @@ const packIdentityOf = (state: IngredientBuilderState): Record<string, unknown> 
     tags: packTagsFromText(state.packTagsText),
     pack_kind: state.packKind,
     ...(state.packServiceKind !== '' ? { service_kind: state.packServiceKind } : {}),
-    ...(dependencies !== undefined ? { dependencies } : {}),
+    dependencies,
   };
 };
 
@@ -3879,7 +3878,7 @@ const addPill = (
 };
 
 /** Build one operation card (`<details>` keyed on the row id). The summary is
- *  the at-a-glance header (kind pill, name, verb, risk/approval pills, Remove);
+ *  the at-a-glance header (kind pill, name, binding, risk and approval).
  *  the body is the labeled field grid + the nested Advanced details. */
 const renderOperationCard = (
   doc: Document,
@@ -3964,11 +3963,11 @@ const renderOperationCard = (
   if (verbText.length > 0) {
     const verb = doc.createElement('span');
     verb.className = 'ingredient-builder-op-card-verb';
-    verb.textContent = verbText;
+    verb.textContent = entry.bindingKind === 'rest' ? `${entry.restMethod} ${entry.restPathTemplate}` : verbText;
     summary.appendChild(verb);
   }
 
-  addPill(doc, summary, entry.risk_tier);
+  addPill(doc, summary, entry.risk_tier, entry.risk_tier === 'destructive');
   addPill(doc, summary, `approval: ${entry.approval}`);
 
   const remove = makeButton(
@@ -3981,8 +3980,10 @@ const renderOperationCard = (
   remove.disabled = state.rows.length <= 1;
   remove.setAttribute(INGREDIENT_BUILDER_REMOVE_ROW_ATTR, entry.id);
   remove.setAttribute('aria-label', `Remove operation ${operationLabel}`);
-  summary.appendChild(remove);
-
+  const row = doc.createElement('div');
+  row.className = 'ingredient-builder-operation';
+  row.appendChild(card);
+  row.appendChild(remove);
   card.appendChild(summary);
 
   const body = doc.createElement('div');
@@ -4108,7 +4109,7 @@ const renderOperationCard = (
     reviewed: checkbox,
     arguments: argumentFocusTargets,
   });
-  return card;
+  return row;
 };
 
 const renderTable = (
@@ -4640,6 +4641,7 @@ const reviewBannerText = (
 };
 
 const issueText = (issue: AuthoringValidationIssue): string => {
+  if (issue.code === 'tags_thin') return 'Optional · Add a third tag to help people find this pack.';
   const path = issue.path.length > 0 ? `${issue.path}: ` : '';
   return `${issue.severity} ${issue.code} ${path}${issue.message}`;
 };
@@ -4759,6 +4761,7 @@ const renderReviewIssues = (
   doc: Document,
   host: HTMLElement,
   disclosure: ReviewIssuesDisclosure,
+  repair: (issue: AuthoringValidationIssue) => HTMLButtonElement | undefined,
 ): ((desktopLayout: boolean) => HTMLElement | undefined) | undefined => {
   host.setAttribute('role', 'region');
   host.setAttribute('aria-label', 'Validation issues');
@@ -4770,7 +4773,10 @@ const renderReviewIssues = (
     const item = doc.createElement('div');
     item.setAttribute(INGREDIENT_BUILDER_REVIEW_ISSUE_ATTR, issue.code);
     item.setAttribute('data-severity', issue.severity);
-    item.textContent = issueText(issue);
+    item.textContent = issue.code === 'composition_operation_op_required'
+      ? 'Enter an operation name.' : issueText(issue);
+    const action = repair(issue);
+    if (action) item.appendChild(action);
     detail.appendChild(item);
     return { item, severity: issue.severity };
   });
@@ -4859,7 +4865,16 @@ const previewStatusText = (state: IngredientBuilderState): string => {
       : 'You cannot preview this until the draft is saved and checked';
   }
   if (!preview.ok) return `Preview failed: ${preview.code}`;
-  if (!preview.execution.executed) return `Preview skipped: ${preview.execution.reason}`;
+  if (!preview.execution.executed) {
+    const reason = {
+      mutation: 'Preview never runs changes.',
+      no_connection: 'Set up the connection to test this read.',
+      connector_surface: 'Connector operations cannot run here.',
+      unsupported_binding: 'This operation cannot run as a single request.',
+      preview_unavailable: 'This server cannot run previews.',
+    }[preview.execution.reason];
+    return `Plan only · No request sent. ${reason}`;
+  }
   if (preview.execution.outcome === 'error') {
     return `Preview error: ${preview.execution.error.code}`;
   }
@@ -4922,7 +4937,7 @@ const saveButtonLabel = (state: IngredientBuilderState): string =>
     ? 'Saving'
     : state.saveStage === 'reviewing'
       ? 'Validating'
-      : state.saveStage === 'saved'
+      : state.saveStage === 'saved' || (state.draftId !== undefined && !draftHasUnsavedContent(state))
         ? 'Saved'
         : 'Save';
 
@@ -4948,11 +4963,13 @@ const renderDraftPicker = (
   wrap.className = 'ingredient-builder-draft-picker';
 
   const field = doc.createElement('div');
-  field.className = 'ingredient-builder-field';
+  field.className = 'pack-chooser';
   const label = doc.createElement('label');
-  label.textContent = 'In progress';
+  label.textContent = 'Drafts';
+  label.setAttribute('for', 'pack-choose-draft');
   field.appendChild(label);
   const select = doc.createElement('select');
+  select.id = 'pack-choose-draft';
   select.setAttribute(INGREDIENT_BUILDER_DRAFT_PICKER_ATTR, '');
   select.setAttribute(
     INGREDIENT_BUILDER_FOCUS_FIELD_ATTR,
@@ -4972,6 +4989,13 @@ const renderDraftPicker = (
     option.textContent = draftSummaryLabel(draft);
     if (draft.draft_id === state.draftId) option.selected = true;
     select.appendChild(option);
+  }
+  // The body receipt may arrive before the list, including for invalid saves.
+  if (state.draftId && !state.drafts.some(draft => draft.draft_id === state.draftId)) {
+    const current = doc.createElement('option');
+    current.value = state.draftId;
+    current.textContent = state.title || state.slug || 'Current draft';
+    select.appendChild(current);
   }
   select.value = state.draftId ?? '';
   select.addEventListener('change', () => {
@@ -5005,12 +5029,12 @@ const renderDraftPicker = (
   // cue hides entirely via :empty (the ● comes from the ::before dot).
   // Suppressed while busy — the Save label carries Saving/Validating, and the
   // epoch only reconciles at completion.
-  const saved = state.saveStage === 'saved';
+  const saved = state.saveStage === 'saved' || (state.draftId !== undefined && !draftHasUnsavedContent(state));
   const busy = state.saveStage === 'saving' || state.saveStage === 'reviewing';
   const dirty = doc.createElement('span');
   dirty.className = 'ingredient-builder-dirty-dot';
   dirty.textContent = !busy && draftHasUnsavedContent(state) ? 'Unsaved' : '';
-  draftActions.appendChild(dirty);
+  host.appendChild(dirty);
 
   const save = makeButton(
     doc,
@@ -5028,7 +5052,7 @@ const renderDraftPicker = (
   save.setAttribute('aria-busy', String(busy));
   save.setAttribute(INGREDIENT_BUILDER_SAVE_ATTR, '');
   save.setAttribute('title', 'Save and check the draft (⌘S or Ctrl+S)');
-  draftActions.appendChild(save);
+  host.appendChild(save);
 
   const refresh = makeButton(
     doc,
@@ -5096,7 +5120,7 @@ const renderPackDescription = (
 
   const update = (value: string): void => {
     state.packDescription = value;
-    markInstallDirty(state);
+    markDirty(state);
   };
   // The two controls edit the same single-paragraph value. The expanded control wraps it.
   const initialText = state.packDescription.replace(/\r\n?|\n/g, ' ');
@@ -5182,7 +5206,7 @@ const renderPackSettings = (
     target === 'setup' ? 'Connection setup' : 'Publish details',
     target === 'setup'
       ? 'Choose how this Pack reaches its service, then say what it sends and what comes back.'
-      : 'Finish naming the Pack, filling in its Marketplace details, and setting what it does by default, before you preview it.',
+      : 'Changes to these details need a new check.',
   );
   const grid = doc.createElement('div');
   grid.className = 'ingredient-builder-pack-grid ingredient-builder-card';
@@ -5320,8 +5344,7 @@ const renderPackSettings = (
   // target === 'publish' — the marketplace / install metadata. The editor always
   // produces a pack: a single ingredient (a simple endpoint, a one-call cli) is
   // itself the minimal pack — there is no non-pack install mode.
-  // `default_grants` is a COMPOSITION field (install-grant override) that feeds
-  // the decompose/review, so it uses markDirty (not markInstallDirty).
+
   const defaultGrantsInput = makeTextInputWithAttr(
     doc,
     state.packDefaultGrantsText,
@@ -5341,7 +5364,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packSlug = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   );
   const publisherInput = makeTextInputWithAttr(
@@ -5351,7 +5374,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packPublisher = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   );
   // D-333 — changes to an installed pack install over it: another slug or publisher would
@@ -5377,7 +5400,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packKind = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   ));
 
@@ -5389,7 +5412,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packServiceKind = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   ));
 
@@ -5402,7 +5425,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packTagsText = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   ));
 
@@ -5413,7 +5436,7 @@ const renderPackSettings = (
     '',
     (next) => {
       state.packDependenciesText = next;
-      markInstallDirty(state);
+      markDirty(state);
     },
   ));
 
@@ -5435,15 +5458,14 @@ const renderPreviewDetail = (
     host.appendChild(detail);
     return detail;
   }
-  appendText(doc, detail, 'span', `${preview.risk_tier} / ${preview.approval}`);
+  appendText(doc, detail, 'span', `${preview.operation_key} · ${preview.risk_tier} · approval ${preview.approval}`);
   appendText(doc, detail, 'code', preview.target.request);
   appendText(
     doc,
     detail,
     'span',
-    `Auth ${preview.target.auth.model}`
-      + (preview.target.auth.connection === null ? '' : ` via ${preview.target.auth.connection}`)
-      + (preview.target.auth.connection_enrolled ? '' : ' (not set up yet)'),
+    preview.target.auth.connection === null ? `Authentication · ${preview.target.auth.model}`
+      : `Connection · ${preview.target.auth.connection}${preview.target.auth.connection_enrolled ? '' : ' (not set up yet)'}`,
   );
   if (preview.execution.executed && preview.execution.outcome === 'ok') {
     appendText(doc, detail, 'span', `${plural(preview.execution.mapping_preview.length, 'mapping')} checked`);
@@ -5463,6 +5485,7 @@ const renderInstallDetail = (
   detail.className = 'ingredient-builder-install-detail';
   if (result !== undefined) {
     if (result.ok) {
+      if (state.installedSummary) appendText(doc, detail, 'strong', state.installedSummary);
       appendText(doc, detail, 'span', `${plural(result.ingredient_ids.length, 'ingredient')} installed`);
       if (result.installed.kind === 'pack') {
         appendText(doc, detail, 'code', result.installed.pack_slug);
@@ -5512,9 +5535,26 @@ const renderWorkflow = (
 } => {
   const section = doc.createElement('section');
   section.className = 'ingredient-builder-workflow';
-  const workflowHeading = appendText(doc, section, 'h2', 'Publish');
+  section.setAttribute('data-pack-checked', '');
+  const workflowHeading = appendText(doc, section, 'h2', 'Review and install');
+  const brief = doc.createElement('div');
+  brief.className = 'pack-install-brief';
+  const connection = state.connection.trim() || (state.ingredientKind === 'cli' ? 'CLI' : 'No connection selected');
+  appendText(doc, brief, 'strong', `${state.basePack ? 'Update' : 'Install'} ${state.packPublisher.trim() || KITCHEN_PACK_PUBLISHER}.${state.packSlug.trim() || packSlugFor(state.slug)}`);
+  appendText(doc, brief, 'span', `${plural(state.rows.length, 'operation')} · ${connection}`);
+  const previewNote = appendText(doc, brief, 'span', '');
+  const syncPreviewNote = (): void => {
+    const result = state.preview;
+    previewNote.textContent = result?.ok ? result.execution.executed
+      ? result.execution.outcome === 'ok' ? 'Preview ran' : 'Preview failed'
+      : 'Plan only · No request sent' : state.previewStage === 'previewing' ? 'Preview in progress'
+        : state.previewStage === 'error' ? 'Preview failed' : 'No preview run';
+  };
+  syncPreviewNote();
+  section.appendChild(brief);
   const previewSection = doc.createElement('section');
   previewSection.className = 'ingredient-builder-publish-preview';
+  previewSection.setAttribute('data-pack-checked', '');
   appendText(doc, previewSection, 'h2', 'Preview');
   const previewStatus = doc.createElement('div');
   previewStatus.className = 'ingredient-builder-workflow-status';
@@ -5524,6 +5564,7 @@ const renderWorkflow = (
   let renderedPreviewBtn: HTMLButtonElement | undefined;
   const clearRenderedPreview = (): void => {
     invalidatePreview();
+    syncPreviewNote();
     previewStatus.textContent = previewStatusText(state);
     previewDetail?.remove();
     previewDetail = undefined;
@@ -5553,6 +5594,13 @@ const renderWorkflow = (
     const effectiveAccess = grantModel.accessOptions.includes(state.installAccess)
       ? state.installAccess
       : grantModel.defaultAccess;
+    const audience = state.installAudience;
+    const who = [
+      audience.owner && 'owner', audience.all_customers && 'all customers',
+      audience.all_other_contracts && 'all other contracts',
+      ...(audience.customer_tier_ids ?? []), ...(audience.contract_ids ?? []),
+    ].filter(Boolean).join(', ');
+    appendText(doc, brief, 'span', `${effectiveAccess} access · ${who || 'No selected audience'}`);
     section.appendChild(
       renderInstallGrantPicker({
         document: doc,
@@ -5683,7 +5731,7 @@ const renderWorkflow = (
       controls.appendChild(install);
       section.insertBefore(previewSection, installFooter);
     }
-    workflowHeading.textContent = desktop ? 'Install' : 'Publish';
+    workflowHeading.textContent = 'Review and install';
     focused?.focus({ preventScroll: true });
     if (selection && selection[0] !== null && selection[1] !== null) {
       argsInput.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
@@ -5821,6 +5869,18 @@ export const bootstrapIngredientBuilderRoute = (
   let nextFieldId = state.entityFields.length;
   let operationSearch = '';
   let fieldSearch = '';
+  const searches = new Map<string, { operations: string; fields: string }>();
+  let undo: { label: string; restore: () => void } | undefined;
+  let snapshot: IngredientDraft | undefined;
+  let opening: string | undefined;
+  let openSequence = 0;
+  let recovery: { id: string; kind: 'missing' | 'open' | 'conflict' | 'upgrade' | 'uncertain'; message: string } | undefined;
+  let comparison: string[] | undefined;
+  let comparisonSequence = 0;
+  let createId: string | undefined;
+  const rememberFilters = (): void => {
+    if (snapshot) searches.set(snapshot.draft_id, { operations: operationSearch, fields: fieldSearch });
+  };
   const listActions: Array<{ list: HTMLElement; header: HTMLElement; add: HTMLButtonElement }> = [];
   const placeListActions = (): void => {
     // Move Add to keep keyboard order aligned with the layout. The search input stays connected.
@@ -5871,6 +5931,7 @@ export const bootstrapIngredientBuilderRoute = (
       const matches = new Set(rows.filter(row => JSON.stringify(row).toLowerCase().includes(query)).map(row => row.id));
       for (const el of Array.from(parent.querySelectorAll?.<HTMLElement>(`[${attr}]`) ?? [])) {
         const shown = matches.has(el.getAttribute(attr) ?? '');
+        if (kind === 'operations' && el.parentElement) el.parentElement.hidden = !shown;
         el.hidden = !shown;
         if (shown) el.style?.removeProperty('display'); else el.style?.setProperty('display', 'none');
         if (kind === 'fields') {
@@ -6142,7 +6203,10 @@ export const bootstrapIngredientBuilderRoute = (
     }
     measureEditorLayout();
     if (focused) {
-      focused.scrollIntoView?.({ block: 'nearest' });
+      // Center moved workflow controls. Nearest can leave the fractional
+      // bottom edge clipped after the two-column preview becomes a stack.
+      focused.scrollIntoView?.({ block: focused.closest?.('.ingredient-builder-workflow, .ingredient-builder-publish-preview')
+        ? 'center' : 'nearest' });
       const scroller = workspaceScroller();
       const overlap = (topbarEl?.getBoundingClientRect().bottom ?? 0) - focused.getBoundingClientRect().top;
       if (overlap > 0 && scroller) scroller.scrollTop -= overlap + 4;
@@ -6200,6 +6264,18 @@ export const bootstrapIngredientBuilderRoute = (
     basePack?: IngredientDraftBasePack,
     pack?: Record<string, unknown>,
   ): void => {
+    rememberFilters();
+    const filters = draftId ? searches.get(draftId) : undefined;
+    operationSearch = filters?.operations ?? '';
+    fieldSearch = filters?.fields ?? '';
+    snapshot = undefined;
+    createId = undefined;
+    opening = undefined;
+    undo = undefined;
+    recovery = undefined;
+    comparison = undefined;
+    comparisonSequence++;
+    openSequence++;
     const drafts = state.drafts;
     const draftsStage = state.draftsStage;
     const draftsError = state.draftsError;
@@ -6287,12 +6363,48 @@ export const bootstrapIngredientBuilderRoute = (
     options.onDraftChange?.(next.draftId);
   };
 
+  const invalidate = (message: string, id = state.draftId, kind: NonNullable<typeof recovery>['kind'] = 'conflict'): void => {
+    if (!id) return;
+    recovery = { id, kind, message };
+    comparison = undefined;
+    comparisonSequence++;
+    previewGeneration++;
+    state.saveStage = 'error';
+    state.status = kind === 'upgrade' ? 'Server update needed' : 'Review needed';
+    state.review = undefined;
+    state.reviewIssues = [];
+    clearPreviewState(state);
+    if (state.installStage !== 'installed') clearInstallState(state);
+    announce(message);
+  };
+
+  const checkList = (drafts: IngredientDraftSummary[], expected: IngredientDraft | undefined): boolean => {
+    if (!expected?.revision || snapshot !== expected || recovery || opening || state.saveStage === 'saving') return false;
+    const row = drafts.find(draft => draft.draft_id === expected.draft_id);
+    if (row?.revision === expected.revision) return false;
+    invalidate(row ? 'A newer version of this draft is available.' : 'This draft is no longer in Kitchen.');
+    return true;
+  };
+
+  // Regaining focus must not replace a focused field or an in-progress search
+  // just to refresh a list. Only repaint if the visible revision is stale.
+  const checkOnFocus = (): void => {
+    const expected = snapshot;
+    if (!expected || recovery || opening || saveInFlight || installFlight || disposed) return;
+    void options.conn('ingredient.draft.list', undefined).then(({ drafts }) => {
+      if (disposed || !checkList(drafts, expected)) return;
+      state.drafts = drafts;
+      rerender();
+    }).catch(() => { /* Guarded writes still verify the revision on the server. */ });
+  };
+
   const refreshDrafts = (queueWhenBusy = false): void => {
     if (disposed) return;
     if (state.draftsStage === 'loading') {
       if (queueWhenBusy === true) draftRefreshQueued = true;
       return;
     }
+    const expected = snapshot;
     state.draftsStage = 'loading';
     state.draftsError = '';
     rerender();
@@ -6306,6 +6418,8 @@ export const bootstrapIngredientBuilderRoute = (
     };
     void options.conn('ingredient.draft.list', undefined)
       .then((result) => {
+        if (disposed) return;
+        checkList(result.drafts, expected);
         state.drafts = result.drafts;
         state.draftsStage = 'loaded';
         state.draftsError = '';
@@ -6325,80 +6439,112 @@ export const bootstrapIngredientBuilderRoute = (
     rerender();
   };
 
+  const checkDraft = async (draft: IngredientDraft, epoch: number, source: 'Saved' | 'Opened'): Promise<void> => {
+    if (!draft.revision) {
+      invalidate('Update the server to save or install a versioned draft.', draft.draft_id, 'upgrade');
+      rerender();
+      return;
+    }
+    if (draft.base_pack && !draft.base_pack.identity && source === 'Opened') {
+      invalidate('The installed pack is no longer available to edit. You can keep this work as a copy.');
+      rerender();
+      return;
+    }
+    state.saveStage = 'reviewing';
+    state.status = source === 'Saved' ? 'Saved · Checking…' : 'Checking…';
+    rerender();
+    try {
+      const result = await options.conn('ingredient.compose.decompose', {
+        draft_id: draft.draft_id, expected_revision: draft.revision,
+      });
+      if (disposed || snapshot !== draft || recovery || opening) return;
+      if (!result.ok && (result.code === 'conflict' || result.code === 'draft_not_found')) {
+        invalidate(result.message);
+      } else if (state.editEpoch !== epoch) {
+        state.review = undefined;
+        state.reviewIssues = [];
+        state.saveStage = 'idle';
+        state.status = source === 'Saved' ? 'Saved — you have changed things since' : 'Opened — you have unsaved changes';
+      } else {
+        state.review = result.review;
+        state.reviewIssues = result.ok ? [] : result.issues;
+        state.saveStage = result.ok ? 'saved' : 'error';
+        state.status = result.ok ? `${source} and checked`
+          : result.code === 'validation_failed' ? 'Saved · Needs fixes' : result.message;
+        if (result.ok) state.previewOperationKey ||= firstOperationKey(state.rows);
+      }
+    } catch (error) {
+      if (disposed || snapshot !== draft || recovery || opening) return;
+      state.saveStage = 'error';
+      state.status = `Saved · Check unavailable. ${errorMessage(error)}`;
+    }
+    rerender();
+    announce(state.status);
+    if (state.saveStage === 'error') revealIssues();
+  };
+
   const loadDraft = (draftId: string): void => {
     if (draftId.trim().length === 0) {
       newDraft();
       return;
     }
+    const sequence = ++openSequence;
+    const epoch = state.editEpoch;
+    opening = draftId;
     state.newConfirmPending = false;
-    state.status = 'Opening…';
-    state.saveStage = 'idle';
-    clearPreviewState(state);
-    clearInstallState(state);
+    const pending = state.drafts.find(row => row.draft_id === draftId);
+    state.status = pending?.title ? `Opening ${pending.title}…` : 'Opening…';
     rerender();
-    // The generation this load is CURRENTLY entitled to act on. Starts at the
-    // dispatch value; applyDraftState (below) bumps the global counter for
-    // THIS load, so the entitlement advances with it — while any OTHER swap
-    // bumping the counter orphans both the continuation and the catch.
-    let genEntitled = draftGeneration;
+    const canApply = (): boolean => {
+      if (disposed || sequence !== openSequence) return false;
+      opening = undefined;
+      if (state.editEpoch === epoch) return true;
+      // Typing on a direct link before its first body arrives creates local
+      // work. It has never loaded the requested row and cannot update it.
+      if (!snapshot && state.draftId) {
+        delete state.draftId;
+        options.onDraftChange?.(undefined);
+      }
+      state.status = 'Opening cancelled. Your edits are still here.';
+      rerender();
+      announce(state.status);
+      return false;
+    };
+    const failed = (message: string, missing = false): void => {
+      if (recovery?.kind === 'uncertain' || recovery?.kind === 'conflict') {
+        recovery = { ...recovery, message };
+        state.status = 'Review needed';
+        rerender();
+        return;
+      }
+      recovery = { id: draftId, kind: missing ? 'missing' : 'open', message };
+      state.status = 'Could not open draft';
+      rerender();
+      announce(message);
+    };
     void options.conn('ingredient.draft.get', { draft_id: draftId })
-      .then(async (result) => {
-        if (disposed || draftGeneration !== genEntitled) return;
+      .then((result) => {
+        if (!canApply()) return;
         if (!result.ok) {
-          state.status = result.message;
-          rerender();
+          failed(result.code === 'not_found' ? 'This draft is no longer in Kitchen.' : result.message, result.code === 'not_found');
           return;
         }
-        applyDraftState(result.draft.body, result.draft.title, result.draft.draft_id, result.draft.base_pack, result.draft.pack);
-        genEntitled = draftGeneration;
-        const epochAtLoad = state.editEpoch;
-        state.saveStage = 'reviewing';
-        state.status = 'Checking…';
-        rerender();
-
-        const decompose = await options.conn('ingredient.compose.decompose', {
-          draft_id: result.draft.draft_id,
-        });
-        if (disposed || draftGeneration !== genEntitled) return;
-        const staleEdits = state.editEpoch !== epochAtLoad;
-        if (decompose.ok && staleEdits) {
-          // Edits landed while validating — the verdict describes a body the
-          // editor no longer shows. Don't dress the chip 'Valid' next to an
-          // 'Unsaved' dot; leave the review pending until the next save.
-          state.review = undefined;
-          state.reviewIssues = [];
-          state.saveStage = 'idle';
-          state.status = 'Opened — you have unsaved changes';
-        } else {
-          state.review = decompose.review;
-          state.reviewIssues = decompose.ok ? [] : decompose.issues;
-          state.saveStage = decompose.ok ? 'saved' : 'error';
-          if (decompose.ok) {
-            state.status = 'Opened and checked';
-            state.previewOperationKey = state.previewOperationKey || firstOperationKey(state.rows);
-          } else if (decompose.code === 'validation_failed') {
-            state.status = 'Check failed';
-          } else {
-            state.status = decompose.message;
-          }
+        const draft = result.draft;
+        if (draft.draft_id !== draftId) {
+          failed('The server returned a different draft.');
+          return;
         }
-        rerender();
-        announce(state.status);
-        if (!decompose.ok) revealIssues();
+        applyDraftState(draft.body, draft.title, draft.draft_id, draft.base_pack, draft.pack);
+        snapshot = draft;
+        return checkDraft(draft, state.editEpoch, 'Opened');
       })
       .catch((error: unknown) => {
-        if (disposed || draftGeneration !== genEntitled) return;
-        state.saveStage = 'error';
-        state.status = errorMessage(error);
-        state.review = undefined;
-        state.reviewIssues = [];
-        rerender();
-        announce(state.status);
+        if (canApply()) failed(errorMessage(error));
       });
   };
 
   const runPreview = (): void => {
-    if (!canPreview(state) || state.draftId === undefined) return;
+    if (!canPreview(state) || !snapshot?.revision || opening || recovery) return;
     previewGeneration += 1;
     const previewGenerationAtDispatch = previewGeneration;
     const draftGenerationAtDispatch = draftGeneration;
@@ -6416,7 +6562,7 @@ export const bootstrapIngredientBuilderRoute = (
     state.preview = undefined;
     rerender();
     void options.conn('ingredient.preview', {
-      draft_id: state.draftId,
+      draft_id: snapshot.draft_id, expected_revision: snapshot.revision,
       operation_key: state.previewOperationKey,
       args: args.value,
     })
@@ -6427,6 +6573,11 @@ export const bootstrapIngredientBuilderRoute = (
           || draftGeneration !== draftGenerationAtDispatch
           || state.editEpoch !== editEpochAtDispatch
         ) return;
+        if (!result.ok && (result.code === 'conflict' || result.code === 'draft_not_found')) {
+          invalidate(result.message);
+          rerender();
+          return;
+        }
         state.preview = result;
         state.previewStage = result.ok ? 'ready' : 'error';
         state.previewError = result.ok ? '' : result.message;
@@ -6451,7 +6602,9 @@ export const bootstrapIngredientBuilderRoute = (
   const runInstall = (): void => {
     if (installFlight !== null) return;
     const blocked = installBlockedReason(state);
-    if (blocked !== null || state.draftId === undefined) return;
+    if (blocked !== null || !snapshot?.revision || opening || recovery || saveInFlight) return;
+    const reviewed = { draft_id: snapshot.draft_id, revision: snapshot.revision };
+    const checked = snapshot;
     const flight = {
       draftGeneration,
       editEpoch: state.editEpoch,
@@ -6464,7 +6617,7 @@ export const bootstrapIngredientBuilderRoute = (
     state.installResult = undefined;
     state.installWarnings = [];
     rerender();
-    void options.conn('ingredient.draft.get', { draft_id: state.draftId })
+    void options.conn('ingredient.draft.get', { draft_id: reviewed.draft_id })
       .then(async (draft) => {
         if (
           disposed
@@ -6473,9 +6626,10 @@ export const bootstrapIngredientBuilderRoute = (
           || state.editEpoch !== flight.editEpoch
           || state.installInputEpoch !== flight.installInputEpoch
         ) return;
-        if (!draft.ok) {
-          state.installStage = 'error';
-          state.installMessage = draft.message;
+        if (recovery || opening || snapshot !== checked) return;
+        if (!draft.ok || draft.draft.draft_id !== reviewed.draft_id || draft.draft.revision !== reviewed.revision
+          || JSON.stringify(draft.draft.base_pack?.identity) !== JSON.stringify(checked.base_pack?.identity)) {
+          invalidate('The draft or its installed pack changed. Check the latest version before installing.');
           return;
         }
         // D-182 §7.1/§7.2 — send the picked Access tier + Scope as `install_scope`
@@ -6498,12 +6652,20 @@ export const bootstrapIngredientBuilderRoute = (
                 audience: state.installAudience,
               }
             : undefined;
-        const manifest = installManifestFor(state, draft.draft.body);
+        const manifest = installManifestFor(state, checked.body);
+        const op = state.rows.find(row => row.operation === state.previewOperationKey);
+        const binding = op?.bindingKind === 'rest' ? `${op.restMethod} ${op.restPathTemplate}` : op?.operation;
+        const submitted = [
+          state.title.trim(), `Revision ${reviewed.revision.slice(0, 8)}`, plural(state.rows.length, 'operation'),
+          binding, installScope ? `${installScope.access} access` : undefined,
+        ].filter(Boolean).join(' · ');
         installRequestSent = true;
         const result = await options.conn('ingredient.install', {
-          manifest,
-          ...(installScope !== undefined ? { install_scope: installScope } : {}),
-          ...(state.copyOf !== undefined ? { copy_of: state.copyOf } : {}),
+          reviewed: {
+            ...reviewed, manifest,
+            ...(installScope !== undefined ? { install_scope: installScope } : {}),
+            ...(state.copyOf !== undefined ? { copy_of: state.copyOf } : {}),
+          },
         });
         if (
           disposed
@@ -6512,10 +6674,15 @@ export const bootstrapIngredientBuilderRoute = (
         ) return;
         const newerEdits = state.editEpoch !== flight.editEpoch
           || state.installInputEpoch !== flight.installInputEpoch;
+        if (!result.ok && result.code === 'conflict') {
+          invalidate(result.message);
+          return;
+        }
         state.installResult = result;
         state.installWarnings = result.ok ? result.warnings : result.issues;
         if (result.ok) {
           state.installStage = 'installed';
+          state.installedSummary = submitted;
           const receipt = result.installed.kind === 'pack'
             ? `Installed pack ${result.installed.pack_slug}`
             : `Installed action ${result.installed.ingredient_id}`;
@@ -6524,23 +6691,30 @@ export const bootstrapIngredientBuilderRoute = (
             : receipt;
           // D-333 — installed: the work in progress is done, so it leaves Kitchen. Edits
           // made meanwhile are work not yet installed, so that draft stays.
-          const finished = state.draftId;
-          if (!newerEdits && finished !== undefined) {
-            void options.conn('ingredient.draft.delete', { draft_id: finished }).then((removed) => {
-              // An edit since the install is a new version: its next save keeps it in progress.
-              if (
-                !removed.ok
-                || disposed
-                || state.draftId !== finished
-                || state.editEpoch !== flight.editEpoch
-                || state.installInputEpoch !== flight.installInputEpoch
-              ) return;
-              delete state.draftId;
-              state.status = 'Installed';
-              options.onDraftChange?.(undefined);
-              refreshDrafts();
+          if (!newerEdits && snapshot === checked) {
+            // Keep the receipt even if the draft changed while we waited.
+            void options.conn('ingredient.draft.delete', { reviewed }).then((removed) => {
+              if (disposed || snapshot !== checked || draftGeneration !== flight.draftGeneration) return;
+              if (!removed.ok || !removed.deleted) {
+                state.installMessage = `${receipt} · Draft cleanup skipped`;
+                invalidate('The draft changed or was removed during installation. Check Kitchen for the latest version.');
+              } else {
+                const edited = state.editEpoch !== flight.editEpoch || state.installInputEpoch !== flight.installInputEpoch;
+                // A keystroke after dispatch cannot resurrect the deleted row.
+                snapshot = undefined;
+                delete state.draftId;
+                createId = undefined;
+                state.status = edited ? 'Installed · Save your new edits as a new draft' : 'Installed';
+                options.onDraftChange?.(undefined);
+              }
+              refreshDrafts(true);
               rerender();
-            }).catch(() => { /* it stays in progress; Kitchen can discard it */ });
+            }).catch(() => {
+              if (disposed || snapshot !== checked) return;
+              state.installMessage = `${receipt} · Could not confirm draft removal`;
+              invalidate('Check Kitchen before saving more changes.');
+              rerender();
+            });
           }
         } else {
           state.installStage = 'error';
@@ -6566,7 +6740,9 @@ export const bootstrapIngredientBuilderRoute = (
         const newerEdits = state.editEpoch !== flight.editEpoch
           || state.installInputEpoch !== flight.installInputEpoch;
         state.installStage = 'error';
-        const message = errorMessage(error);
+        const message = installRequestSent
+          ? `Install not confirmed. Check Packs before retrying. ${errorMessage(error)}`
+          : errorMessage(error);
         state.installMessage = newerEdits
           ? `${message} — newer edits pending`
           : message;
@@ -6585,14 +6761,21 @@ export const bootstrapIngredientBuilderRoute = (
     // saveStage alone can't gate reentry: markDirty resets it to 'idle' on a
     // mid-save field edit, which would let Cmd+S start a SECOND overlapping
     // save/decompose chain. The flag tracks the actual flight.
-    if (saveInFlight) return;
+    if (saveInFlight || installFlight || opening || recovery) return;
+    if (state.draftId && !snapshot?.revision) {
+      invalidate('Reopen this draft to load its revision.', state.draftId, 'upgrade');
+      rerender();
+      return;
+    }
     if (state.saveStage === 'saving' || state.saveStage === 'reviewing') return;
     // Advanced-field JSON (groups / editable args / pagination details /
     // extra operation JSON) parses here — surface a bad field as a save
     // error instead of throwing out of the click handler mid-"Saving".
     let body: CompositionIngredient;
+    let pack: Record<string, unknown>;
     try {
       body = buildComposition(state);
+      pack = packIdentityOf(state);
     } catch (error: unknown) {
       state.saveStage = 'error';
       state.status = errorMessage(error);
@@ -6601,6 +6784,7 @@ export const bootstrapIngredientBuilderRoute = (
       rerender();
       return;
     }
+    previewGeneration++;
     state.saveStage = 'saving';
     state.status = 'Saving…';
     state.review = undefined;
@@ -6616,85 +6800,91 @@ export const bootstrapIngredientBuilderRoute = (
     // not stomp the one now shown.
     const epochAtSave = state.editEpoch;
     const genAtDispatch = draftGeneration;
-    void options.conn('ingredient.draft.save', {
-      ...(state.draftId !== undefined ? { draft_id: state.draftId } : {}),
-      ...(state.title.trim().length > 0 ? { title: state.title.trim() } : {}),
-      body,
-      pack: packIdentityOf(state),
-    })
-      .then(async (result) => {
-        if (disposed || draftGeneration !== genAtDispatch) return;
-        if (!result.ok) {
+    const values = {
+      ...(state.title.trim() ? { title: state.title.trim() } : {}),
+      body, pack,
+    };
+    const prior = snapshot;
+    const commit = prior?.revision
+      ? { ...values, draft_id: prior.draft_id, revision: prior.revision }
+      : { ...values, request_id: createId ??= crypto.randomUUID() };
+    const id = 'draft_id' in commit ? commit.draft_id : commit.request_id;
+    const active = (): boolean => !disposed && draftGeneration === genAtDispatch;
+    // Reconcile a lost reply by reading the exact request id. Only a
+    // matching write can advance the editor's clean baseline.
+    const submit = async () => {
+      try {
+        return await options.conn('ingredient.draft.save', { commit });
+      } catch (error) {
+        if (!active()) return;
+        const seen = await options.conn('ingredient.draft.get', { draft_id: id });
+        if (!seen.ok) throw error;
+        if (seen.draft.revision && seen.draft.revision !== prior?.revision
+          && seen.draft.title === values.title
+          && JSON.stringify(seen.draft.body) === JSON.stringify(values.body)
+          && JSON.stringify(seen.draft.pack) === JSON.stringify(values.pack)) return seen;
+        if (prior && seen.draft.revision === prior.revision) throw error;
+        invalidate('A different version was saved. Compare it before continuing.', id);
+        rerender();
+        return;
+      }
+    };
+    void submit().then(async result => {
+      if (!active() || !result) return;
+      if (!result.ok) {
+        if (result.code === 'conflict') invalidate(result.message, id);
+        else {
           state.saveStage = 'error';
-          state.status = result.message;
-          state.reviewIssues = [];
-          rerender();
-          return;
-        }
-
-        state.draftId = result.draft.draft_id;
-        // Edit→Kitchen — a first save assigns a server draft id; surface it so
-        // the kitchen route can update the URL to `#kitchen/pack/<draft_id>`
-        // (a fresh draft's URL was `#kitchen/pack`). saveDraft sets draftId
-        // directly rather than via applyDraftState, so fire the hook here too.
-        options.onDraftChange?.(state.draftId);
-        state.saveStage = 'reviewing';
-        state.status = 'Checking…';
-        rerender();
-
-        const decompose = await options.conn('ingredient.compose.decompose', {
-          draft_id: result.draft.draft_id,
-        });
-        if (disposed || draftGeneration !== genAtDispatch) return;
-        const staleEdits = state.editEpoch !== epochAtSave;
-        if (decompose.ok && staleEdits) {
-          // The verdict is for a superseded body — report the save without
-          // dressing the chip 'Valid' next to an 'Unsaved' dot.
-          state.review = undefined;
-          state.reviewIssues = [];
-          state.saveStage = 'idle';
-          state.status = 'Saved — you have changed things since';
-          state.previewOperationKey = state.previewOperationKey || firstOperationKey(state.rows);
-          refreshDrafts(true);
-        } else {
-          state.review = decompose.review;
-          state.reviewIssues = decompose.ok ? [] : decompose.issues;
-          state.saveStage = decompose.ok ? 'saved' : 'error';
-          if (decompose.ok) {
-            // Everything through epochAtSave is durable — new clean baseline.
-            state.cleanEpoch = epochAtSave;
-            state.status = 'Saved and checked';
-            state.previewOperationKey = state.previewOperationKey || firstOperationKey(state.rows);
-            refreshDrafts(true);
-          } else if (decompose.code === 'validation_failed') {
-            state.status = 'Check failed';
-          } else {
-            state.status = decompose.message;
-          }
+          // A server before 26.12.26 does not know this way to save, and answers that the draft has no body.
+          state.status = result.message === 'ingredient.draft.save: body must be an object'
+            ? 'Update your Recued server to save this pack. Keep this page open, then press Save again.' : result.message;
         }
         rerender();
         announce(state.status);
-        if (!decompose.ok) revealIssues();
-      })
-      .catch((error: unknown) => {
-        if (disposed || draftGeneration !== genAtDispatch) return;
-        state.saveStage = 'error';
-        state.status = humanizeRpcError(error);
-        state.review = undefined;
-        state.reviewIssues = [];
+        return;
+      }
+      if (prior && result.draft.draft_id !== prior.draft_id) {
+        invalidate('The server returned a different draft.', id);
         rerender();
-        announce(state.status);
-      })
-      .finally(() => {
-        saveInFlight = false;
-      });
+        return;
+      }
+      snapshot = prior?.base_pack
+        ? { ...result.draft, base_pack: prior.base_pack } : result.draft;
+      state.cleanEpoch = epochAtSave;
+      state.draftId = snapshot.draft_id;
+      createId = undefined;
+      options.onDraftChange?.(state.draftId);
+      refreshDrafts(true);
+      await checkDraft(snapshot, epochAtSave, 'Saved');
+    }).catch((error: unknown) => {
+      if (!active()) return;
+      state.saveStage = 'error';
+      state.status = humanizeRpcError(error);
+      if (!prior) invalidate('Save could not be confirmed. Retry opening this draft before creating another.', id, 'uncertain');
+      rerender();
+      announce(state.status);
+    }).finally(() => {
+      saveInFlight = false;
+    });
   };
 
   const removeOperation = (entry: OperationFamilyRowDraft): void => {
-    const renderedIds = [...renderedOperationFocusTargets.keys()];
+    const visible = new Set(state.rows.filter(item =>
+      JSON.stringify(item).toLowerCase().includes(operationSearch.trim().toLowerCase())).map(item => item.id));
+    const renderedIds = [...renderedOperationFocusTargets.keys()].filter(id => visible.has(id));
     const renderedIndex = renderedIds.indexOf(entry.id);
     const stateIndex = state.rows.indexOf(entry);
     if (renderedIndex < 0 || stateIndex < 0) return;
+    const wasOpen = state.opCardOpen.get(entry.id) ?? !entry.reviewed;
+    const advanced = state.opAdvancedOpen.get(entry.id);
+    undo = { label: entry.operation || 'Operation', restore: () => {
+      state.rows.splice(stateIndex, 0, entry);
+      state.opCardOpen.set(entry.id, wasOpen);
+      if (advanced !== undefined) state.opAdvancedOpen.set(entry.id, advanced);
+      state.activeSection = 'operations';
+      if (!JSON.stringify(entry).toLowerCase().includes(operationSearch.trim().toLowerCase())) operationSearch = '';
+      pendingRemovedOperationFocusId = entry.id;
+    } };
     state.rows.splice(stateIndex, 1);
     // Prune the removed row's open override — row ids can be re-minted.
     state.opCardOpen.delete(entry.id);
@@ -6707,10 +6897,18 @@ export const bootstrapIngredientBuilderRoute = (
   };
 
   const removeEntityField = (entry: EntityFieldRowDraft): void => {
-    const renderedIds = [...renderedEntityFieldFocusTargets.keys()];
+    const visible = new Set(state.entityFields.filter(item =>
+      JSON.stringify(item).toLowerCase().includes(fieldSearch.trim().toLowerCase())).map(item => item.id));
+    const renderedIds = [...renderedEntityFieldFocusTargets.keys()].filter(id => visible.has(id));
     const renderedIndex = renderedIds.indexOf(entry.id);
     const stateIndex = state.entityFields.indexOf(entry);
     if (renderedIndex < 0 || stateIndex < 0) return;
+    undo = { label: entry.field_path || 'Field', restore: () => {
+      state.entityFields.splice(stateIndex, 0, entry);
+      state.activeSection = 'data';
+      if (!JSON.stringify(entry).toLowerCase().includes(fieldSearch.trim().toLowerCase())) fieldSearch = '';
+      pendingRemovedEntityFieldFocus = { fieldId: entry.id };
+    } };
     state.entityFields.splice(stateIndex, 1);
     const survivors = renderedIds.filter((id) => id !== entry.id);
     pendingRemovedEntityFieldFocus = {
@@ -6760,6 +6958,73 @@ export const bootstrapIngredientBuilderRoute = (
     );
     tab?.focus?.({ preventScroll: true });
     if (scroller) scroller.scrollTop = sectionScrollPositions.get(id) ?? 0;
+  };
+
+  const repairIssue = (issue: AuthoringValidationIssue): HTMLButtonElement | undefined => {
+    const path = issue.path;
+    const op = /operations\[(\d+)\]/.exec(path);
+    const argument = /\.args\[(\d+)\]/.exec(path);
+    const field = /entities(?:\.([^.[\]]+)|\[['"]?([^'"]+)['"]?\])\.fields\[(\d+)\]/.exec(path);
+    const row = op ? state.rows[Number(op[1])] : undefined;
+    const entity = field ? state.entityFields.filter(item => item.entity.trim() === (field[1] ?? field[2]))[Number(field[3])] : undefined;
+    const key = path.split('.').at(-1) ?? '';
+    const setup: Record<string, string> = {
+      base: INGREDIENT_BUILDER_HTTP_BASE_ATTR, connection: INGREDIENT_BUILDER_CONNECTION_ATTR,
+      tool: INGREDIENT_BUILDER_CLI_TOOL_ATTR, result_path: INGREDIENT_BUILDER_HTTP_RESULT_PATH_ATTR,
+    };
+    let section: SectionId;
+    let selector: string;
+    let label: string;
+    if (row) {
+      const control = operationField(path, row.bindingKind);
+      section = 'operations';
+      selector = `[${INGREDIENT_BUILDER_ROW_ATTR}="${row.id}"] [${INGREDIENT_BUILDER_FIELD_ATTR}="${control}"], `
+        + `[${INGREDIENT_BUILDER_OPERATION_ADVANCED_FIELD_ATTR}="${row.id}:${control}"]`;
+      if (argument) {
+        const name = key === 'type' || key === 'affects_target' ? key : 'key';
+        selector = `[${INGREDIENT_BUILDER_OPERATION_ARG_FIELD_ATTR}="${row.id}:${argument[1]}:${name}"]`;
+      }
+      label = key === 'op' ? 'Fix operation name' : `Edit operation ${Number(op![1]) + 1}`;
+    } else if (entity) {
+      const control = /^[a-z_]+$/.test(key) ? key : 'field_path';
+      const target = `[${INGREDIENT_BUILDER_ENTITY_ROW_ATTR}="${entity.id}"]`;
+      selector = `${target} [${INGREDIENT_BUILDER_ENTITY_FIELD_ATTR}="${control}"], `
+        + `${target} + tr [${INGREDIENT_BUILDER_ENTITY_FIELD_ATTR}="${control}"]`;
+      section = 'data';
+      label = 'Edit data field';
+    } else if (path.includes('default_grants') || key === 'tags') {
+      section = 'publish';
+      selector = `[${key === 'tags' ? INGREDIENT_BUILDER_PACK_TAGS_ATTR : INGREDIENT_BUILDER_DEFAULT_GRANTS_ATTR}]`;
+      label = key === 'tags' ? 'Edit tags' : 'Edit grants';
+    } else if (Object.hasOwn(setup, key)) {
+      section = 'setup';
+      selector = `[${setup[key]}]`;
+      label = 'Edit connection';
+    } else if (key === 'slug') {
+      section = 'overview';
+      selector = `[${INGREDIENT_BUILDER_SLUG_ATTR}]`;
+      label = 'Edit slug';
+    } else return undefined;
+    return makeButton(doc, label, 'secondary', 'sm', () => {
+      if (row) {
+        operationSearch = '';
+        state.opCardOpen.set(row.id, true);
+      }
+      if (entity) fieldSearch = '';
+      state.activeSection = section;
+      rerender();
+      const control = content.querySelector?.<HTMLElement>(selector)
+        ?? (row && path.includes('.bind') ? content.querySelector?.<HTMLElement>(
+          `[${INGREDIENT_BUILDER_ROW_ATTR}="${row.id}"] [${INGREDIENT_BUILDER_FIELD_ATTR}="${primaryBindingField(row).field}"]`,
+        ) : undefined)
+        ?? (row ? renderedOperationFocusTargets.get(row.id)?.firstField
+          : entity ? renderedEntityFieldFocusTargets.get(entity.id)?.firstField : undefined);
+      if (!control) return;
+      const panel = control.closest?.('details');
+      if (panel) panel.open = true;
+      control.focus();
+      control.scrollIntoView?.({ block: 'center' });
+    });
   };
 
   const rerender = (): void => {
@@ -6826,18 +7091,18 @@ export const bootstrapIngredientBuilderRoute = (
 
     const header = doc.createElement('div');
     header.className = 'ingredient-builder-header';
-    const eyebrow = appendText(doc, header, 'span', 'Pack builder');
-    eyebrow.className = 'ingredient-builder-eyebrow';
-    routeHeading = appendText(doc, header, 'h1', 'Pack editor');
+    const draftName = (): string => state.title.trim() || state.slug.trim() || 'New pack';
+    const destination = (): string => {
+      const slug = state.packSlug.trim() || packSlugFor(state.slug.trim() || 'local-ingredient');
+      return `${state.basePack ? 'Updates ' : ''}${state.packPublisher.trim() || KITCHEN_PACK_PUBLISHER}.${slug}`;
+    };
+    routeHeading = appendText(doc, header, 'h1', draftName());
+    routeHeading.setAttribute('aria-label', 'Pack editor');
     routeHeading.setAttribute(INGREDIENT_BUILDER_HEADING_ATTR, '');
     routeHeading.tabIndex = -1;
-    const subtitle = appendText(
-      doc,
-      header,
-      'span',
-      'Build something reusable, check it, and install it.',
-    );
-    subtitle.className = 'ingredient-builder-subtitle';
+    const target = appendText(doc, header, 'span', destination());
+    target.className = 'pack-destination';
+    target.title = target.textContent ?? '';
     topbar.appendChild(header);
 
     const pickerRefs = renderDraftPicker(
@@ -6847,6 +7112,8 @@ export const bootstrapIngredientBuilderRoute = (
     draftRefreshBtn = pickerRefs.refreshBtn;
     newDraftBtn = pickerRefs.newBtn;
     const statusRefs = renderStatusLine(doc, state, topbar);
+    if (recovery || opening || installFlight) saveBtn.setAttribute('aria-disabled', 'true');
+    if (recovery || opening) saveBtn.textContent = 'Save';
 
     // Section nav: the mini-app menu, INSIDE the sticky topbar so switching
     // sections never requires scrolling back up. Every section renders (its
@@ -6887,6 +7154,20 @@ export const bootstrapIngredientBuilderRoute = (
       nav.appendChild(tab);
     }
     topbar.appendChild(nav);
+    if (undo) {
+      const notice = doc.createElement('div');
+      notice.className = 'pack-undo';
+      notice.setAttribute('role', 'status');
+      appendText(doc, notice, 'span', `Removed ${undo.label}`);
+      notice.appendChild(makeButton(doc, 'Undo', 'secondary', 'sm', () => {
+        if (!undo) return;
+        undo.restore();
+        undo = undefined;
+        markDirty(state);
+        rerender();
+      }));
+      topbar.appendChild(notice);
+    }
     content.appendChild(topbar);
     topbarEl = topbar;
 
@@ -6897,6 +7178,17 @@ export const bootstrapIngredientBuilderRoute = (
     // guarded button must not read as an actionable 'Save', and the
     // completion (epoch-checked) reports the pending edits.
     topbarSyncByState.set(state, () => {
+      if (routeHeading) routeHeading.textContent = draftName();
+      target.textContent = destination();
+      target.title = destination();
+      issuesPanel?.setAttribute('hidden', '');
+      content.querySelector?.('.pack-suggestions')?.setAttribute('hidden', '');
+      if (!installFlight) {
+        for (const stale of Array.from(content.querySelectorAll?.<HTMLElement>('[data-pack-checked]') ?? [])) {
+          stale.setAttribute('hidden', '');
+        }
+        content.querySelector?.('[data-pack-recheck]')?.removeAttribute('hidden');
+      }
       pickerRefs.dirtyCue.textContent = draftHasUnsavedContent(state) ? 'Unsaved' : '';
       statusRefs.chip.setAttribute('data-state', reviewChipState(state));
       statusRefs.chip.textContent = reviewBannerText(state.review, state.reviewIssues);
@@ -6913,12 +7205,94 @@ export const bootstrapIngredientBuilderRoute = (
       statusRefs.status.removeAttribute?.('data-state');
     });
 
+    if (recovery) {
+      const problem = recovery;
+      const panel = doc.createElement('section');
+      panel.className = 'pack-recovery';
+      panel.setAttribute('role', 'alert');
+      panel.setAttribute('data-pack-recovery', problem.kind);
+      const openFailed = problem.kind === 'missing' || problem.kind === 'open';
+      const unavailable = !snapshot && state.draftId === problem.id && !draftHasUnsavedContent(state) && openFailed;
+      appendText(doc, panel, 'h2', unavailable ? 'Draft unavailable'
+        : problem.kind === 'upgrade' ? 'Update required' : 'Your work is still here');
+      appendText(doc, panel, 'p', problem.message);
+      if (comparison) {
+        appendText(doc, panel, 'strong', 'Opened version → latest saved version');
+        for (const change of comparison) appendText(doc, panel, 'code', change);
+      }
+      const actions = doc.createElement('div');
+      panel.appendChild(actions);
+      if (snapshot && problem.kind === 'conflict') {
+        actions.appendChild(makeButton(doc, 'Compare', 'secondary', 'sm', () => {
+          const sequence = ++comparisonSequence;
+          const opened = snapshot!;
+          void options.conn('ingredient.draft.get', { draft_id: problem.id }).then(result => {
+            if (disposed || comparisonSequence !== sequence || problem !== recovery) return;
+            comparison = result.ok ? changedDraftValues(opened, result.draft) : ['No saved version available.'];
+            rerender();
+          }).catch(error => {
+            if (disposed || comparisonSequence !== sequence || problem !== recovery) return;
+            comparison = [errorMessage(error)];
+            rerender();
+          });
+        }));
+      }
+      actions.appendChild(makeButton(doc, problem.kind === 'conflict' ? 'Reopen latest' : 'Retry', 'secondary', 'sm', () => {
+        if (draftHasUnsavedContent(state) && !doc.defaultView?.confirm('Discard local edits and open the saved version?')) return;
+        loadDraft(problem.id);
+      }));
+      if (openFailed && !unavailable) {
+        actions.appendChild(makeButton(doc, 'Keep editing', 'primary', 'sm', () => {
+          recovery = undefined;
+          opening = undefined;
+          openSequence++;
+          state.status = 'Opening cancelled';
+          if (snapshot && !draftHasUnsavedContent(state)) void checkDraft(snapshot, state.editEpoch, 'Opened');
+          else rerender();
+        }));
+      } else if (!unavailable && problem.kind !== 'upgrade') {
+        actions.appendChild(makeButton(doc, 'Save as copy', 'primary', 'sm', () => {
+          if (saveInFlight || installFlight || opening) return;
+          rememberFilters();
+          delete state.basePack;
+          delete state.draftId;
+          state.packSlug = `${state.packSlug.trim() || packSlugFor(state.slug)}-copy`;
+          state.packPublisher = KITCHEN_PACK_PUBLISHER;
+          state.title = `${draftName()} (copy)`;
+          snapshot = undefined;
+          createId = undefined;
+          recovery = undefined;
+          comparison = undefined;
+          draftGeneration++;
+          markDirty(state);
+          options.onDraftChange?.(undefined);
+          saveDraft();
+        }));
+      } else if (unavailable) {
+        actions.appendChild(makeButton(doc, 'New pack', 'primary', 'sm', newDraft));
+      }
+      const kitchen = doc.createElement('a');
+      kitchen.setAttribute('href', '#kitchen');
+      kitchen.textContent = 'Kitchen';
+      actions.appendChild(kitchen);
+      content.appendChild(panel);
+      if (unavailable) {
+        topbar.remove();
+        routeHeading = undefined;
+        panel.tabIndex = -1;
+        if (restoreHeadingFocus) panel.focus?.();
+        return;
+      }
+    }
+
     // Validation issues — host-level, right under the sticky topbar, so a
     // failed save is REASONS-visible from whichever section the user saved in
     // (they used to render inside the Overview view only, invisible from the
     // other four sections). The disclosure follows the current review report
     // through rerenders and starts collapsed for a new set of messages.
-    const issues = visibleReviewIssues(state);
+    const allIssues = visibleReviewIssues(state);
+    const tagSuggestion = allIssues.find(issue => issue.code === 'tags_thin' && issue.severity === 'info');
+    const issues = tagSuggestion ? allIssues.filter(issue => issue !== tagSuggestion) : allIssues;
     issuesPanel = undefined;
     placeReviewIssues = undefined;
     if (issues.length > 0) {
@@ -6927,8 +7301,14 @@ export const bootstrapIngredientBuilderRoute = (
       }
       const issuesHost = doc.createElement('div');
       issuesHost.className = 'ingredient-builder-review-host';
-      placeReviewIssues = renderReviewIssues(doc, issuesHost, reviewIssuesDisclosure);
-      content.appendChild(issuesHost);
+      placeReviewIssues = renderReviewIssues(doc, issuesHost, reviewIssuesDisclosure, repairIssue);
+      if (issues.every(issue => issue.severity === 'info')) {
+        const suggestions = doc.createElement('details');
+        suggestions.className = 'pack-suggestions';
+        appendText(doc, suggestions, 'summary', plural(issues.length, 'suggestion'));
+        suggestions.appendChild(issuesHost);
+        content.appendChild(suggestions);
+      } else content.appendChild(issuesHost);
       issuesPanel = issuesHost;
     } else {
       reviewIssuesDisclosure = undefined;
@@ -7046,7 +7426,7 @@ export const bootstrapIngredientBuilderRoute = (
       rerenderOperationField,
       rerenderOperationArgument,
     );
-    prependListToolbar(operations, 'operations', 'Operation families', authoredOperationRows(state.rows).length, add);
+    prependListToolbar(operations, 'operations', 'Operations', authoredOperationRows(state.rows).length, add);
     operationsView.appendChild(operations);
 
     // ── Data fields — entity schema.
@@ -7079,7 +7459,7 @@ export const bootstrapIngredientBuilderRoute = (
       removeEntityField,
       rerenderEntityField,
     );
-    fieldToolbarEl = prependListToolbar(entitySection, 'fields', 'Entity fields', state.entityFields.length, addField);
+    fieldToolbarEl = prependListToolbar(entitySection, 'fields', 'Data fields', state.entityFields.length, addField);
     dataView.appendChild(entitySection);
     fieldTableWraps = Array.from(entitySection.querySelectorAll?.<HTMLElement>('.ingredient-builder-table-wrap') ?? []);
     editorLayoutObserver?.observe(topbar);
@@ -7088,10 +7468,24 @@ export const bootstrapIngredientBuilderRoute = (
 
     // ── Publish — pack metadata + (once validated) preview / install.
     const publishView = view('publish');
-    placePublishDescription = renderPackSettings(doc, state, publishView, rerender, 'publish').placeDescription;
+    const settingsFirst = desktop?.matches && !isInstalledAndDone(state);
+    const publishSettings = (): void => {
+      placePublishDescription = renderPackSettings(doc, state, publishView, rerender, 'publish').placeDescription;
+    };
+    if (settingsFirst) publishSettings();
+    const recheck = appendText(doc, publishView, 'p', 'Save changes to check this version before preview or install.');
+    recheck.setAttribute('data-pack-recheck', '');
+    recheck.className = 'pack-recheck';
+    recheck.hidden = true;
+    if (!isWorkflowReady(state) && !isInstalledAndDone(state) && state.installMessage) {
+      const receipt = appendText(doc, publishView, 'p', state.installMessage);
+      receipt.setAttribute(INGREDIENT_BUILDER_INSTALL_STATUS_ATTR, '');
+      receipt.className = 'pack-receipt';
+      if (state.installedSummary) appendText(doc, publishView, 'p', state.installedSummary);
+    }
     if (isInstalledAndDone(state)) {
       installedLink = renderInstalledDone(doc, state, publishView);
-    } else if (!isWorkflowReady(state)) {
+    } else if (!isWorkflowReady(state) && !recovery) {
       // The Preview/Install workflow only renders once reviewed — say WHY it's
       // absent instead of ending the section silently.
       const hint = doc.createElement('p');
@@ -7101,7 +7495,7 @@ export const bootstrapIngredientBuilderRoute = (
       } — Preview and Install unlock once the server review passes.`;
       publishView.appendChild(hint);
     }
-    if (isWorkflowReady(state)) {
+    if (isWorkflowReady(state) && !recovery && !opening) {
       const workflowRefs = renderWorkflow(
         doc,
         state,
@@ -7119,10 +7513,12 @@ export const bootstrapIngredientBuilderRoute = (
           // offered-tier guard needed: the picker only renders the tiers in
           // `grantModel.accessOptions`, so a real change event carries an offered
           // tier; a connection-backed draft is the only path that reaches here.
+          state.installInputEpoch++;
           state.installAccess = tier;
           rerender();
         },
         (audience) => {
+          state.installInputEpoch++;
           state.installAudience = resolveInstallAudienceSelection(audience);
           rerender();
         },
@@ -7135,6 +7531,14 @@ export const bootstrapIngredientBuilderRoute = (
       const scroller = workspaceScroller();
       if (scroller) editorLayoutObserver?.observe(scroller);
     }
+    if (!settingsFirst) publishSettings();
+    if (tagSuggestion) {
+      const tip = appendText(doc, publishView, 'p', issueText(tagSuggestion));
+      tip.className = 'pack-suggestions';
+      tip.setAttribute('data-pack-checked', '');
+    }
+    const tips = content.querySelector?.<HTMLElement>('details.pack-suggestions');
+    if (tips) publishView.appendChild(tips);
     syncDesktopLayout();
     if (restoreHeadingFocus) {
       routeHeading.focus({ preventScroll: true });
@@ -7236,6 +7640,7 @@ export const bootstrapIngredientBuilderRoute = (
   };
 
   rerender();
+  doc.defaultView?.addEventListener?.('focus', checkOnFocus);
   host.addEventListener?.('focusin', onEditorFocus);
   desktop?.addEventListener?.('change', syncDesktopLayout);
   if (focusHeadingOnMount) {
@@ -7292,6 +7697,7 @@ export const bootstrapIngredientBuilderRoute = (
       if (typeof docEvents.removeEventListener === 'function') {
         docEvents.removeEventListener('keydown', onKeydown as EventListener);
       }
+      doc.defaultView?.removeEventListener?.('focus', checkOnFocus);
       host.removeEventListener?.('focusin', onEditorFocus);
       editorLayoutObserver?.disconnect();
       desktop?.removeEventListener?.('change', syncDesktopLayout);

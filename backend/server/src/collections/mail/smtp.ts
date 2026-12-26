@@ -167,9 +167,13 @@ export const submitSmtp = async (opts: {
         : err?.code === 'EENVELOPE' || (typeof err?.responseCode === 'number' && err.responseCode >= 500
           && err.responseCode < 600 && err.responseCode !== 530 && err.responseCode !== 535)
           ? 'MAIL_SEND_RECIPIENT_INVALID' : 'MAIL_SEND_NETWORK_FAILED';
-      throw new IngredientError(code, 'SMTP submission failed. Check the account and provider response.', {
+      const syscall = (error as { syscall?: unknown } | null)?.syscall, proven = smtpProvablyNotAccepted(error);
+      throw new IngredientError(code, !proven ? 'SMTP submission failed. Check the account and provider response.'
+        : syscall === 'connect' || syscall === 'getaddrinfo' ? 'The outgoing mail server could not be reached, so this email was not sent.'
+          : err?.code === 'EAUTH' ? 'The outgoing mail server refused the sign-in, so this email was not sent.'
+          : 'The outgoing mail server did not take this email, so it was not sent.', {
         kind: opts.kind, slug: opts.slug, smtp_code: err?.code, smtp_response_code: err?.responseCode,
-        ...(smtpProvablyNotAccepted(error) ? { not_sent: true } : {}),
+        ...(proven ? { not_sent: true } : {}),
       });
     }
     return { meta, raw };

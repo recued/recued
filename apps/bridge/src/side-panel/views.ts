@@ -23,6 +23,7 @@
  *  side-panel tests can query without coupling to className. */
 
 import { renderAskCard } from '@recued/ui-shared/approval-card';
+import { resolveClickRoute } from '../notifications/dispatcher.js';
 
 // ⚠ THE BRANCH CHOICE LIVES IN ONE PLACE, and it is a pure function so it can
 // be tested exhaustively without a DOM — this repo has no jsdom, and a shim big
@@ -109,6 +110,9 @@ export interface SitesHandlers {
   onBlockedProblem?: (problem: string) => void | Promise<void>;
   onKeepProblem?: (problem: string) => void | Promise<void>;
 }
+
+/** Hours and minutes, as on every page of the app; the machine value stands in `datetime`. */
+const shortTime = (at: Date): string => at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 /** Hands a form's problem to its handler, whose failures are its own. */
 const reportProblem = (report: ((problem: string) => void | Promise<void>) | undefined, problem: string): void => {
@@ -1569,7 +1573,7 @@ export const renderApprovalsSection = (
   doc: Document,
   frame: SidePanelStoreState['approvals'],
   now: number,
-  opts?: { onAnswer?: ApprovalAnswerHandler },
+  opts?: { onAnswer?: ApprovalAnswerHandler; serverUrl?: string | null },
 ): HTMLElement => {
   const { section, heading, body } = buildSectionShell(doc, 'approvals', 'Approvals');
   // 2026-11-04 — how many wait, beside the title, now that approvals lead the panel.
@@ -1580,6 +1584,22 @@ export const renderApprovalsSection = (
     count.setAttribute('aria-label', `${frame.items.length} waiting`);
     heading.appendChild(count);
   }
+  const appendReview = (card: HTMLElement, item: typeof frame.items[number]): void => {
+    if (!item.owner_review) return;
+    appendListItem(doc, card, 'approvals', nonBlankTitle(item.title) ?? 'Waiting for your review',
+      formatRelative(item.created_at, now), [item.text]);
+    const route = resolveClickRoute({
+      kind: 'open_webclient', path: `/#approvals/preapproval/${encodeURIComponent(item.owner_review.proposal_id)}`,
+    }, { server_url: opts?.serverUrl ?? null });
+    if (!route.url) return;
+    const link = doc.createElement('a');
+    link.className = 'review-link';
+    link.setAttribute('href', route.url);
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    link.textContent = 'Read and decide';
+    card.appendChild(link);
+  };
   const approvals = approvalsBody({
     error: frame.error,
     itemCount: frame.items.length,
@@ -1610,6 +1630,13 @@ export const renderApprovalsSection = (
     // re-fetch (the mount rebuilds on every store change).
     const onAnswer = opts.onAnswer;
     for (const item of frame.items) {
+      if (item.owner_review) {
+        const card = doc.createElement('div');
+        card.className = 'card';
+        appendReview(card, item);
+        body.appendChild(card);
+        continue;
+      }
       body.appendChild(
         renderAskCard(
           doc,
@@ -1641,6 +1668,7 @@ export const renderApprovalsSection = (
     const card = doc.createElement('div');
     card.className = 'card';
     for (const item of frame.items) {
+      if (item.owner_review) { appendReview(card, item); continue; }
       const title = nonBlankTitle(item.title);
       const primary = title ?? item.text;
       const secondary: string[] = [];
@@ -1691,7 +1719,7 @@ export const renderBridgeDiagnosticSection = (
   if (frame.last_successful_refresh_at !== null) {
     const timestamp = doc.createElement('time');
     const date = new Date(frame.last_successful_refresh_at);
-    timestamp.textContent = date.toLocaleString();
+    timestamp.textContent = shortTime(date); timestamp.title = date.toLocaleString();
     timestamp.setAttribute('datetime', date.toISOString());
     freshness.appendChild(timestamp);
   } else {
@@ -1798,7 +1826,7 @@ export const renderBridgeDiagnosticSection = (
     id.textContent = entry.command_id;
     const started = doc.createElement('time');
     const date = new Date(entry.started_at);
-    started.textContent = Number.isFinite(date.getTime()) ? `Started ${date.toLocaleString()}` : 'Start time unavailable';
+    started.textContent = Number.isFinite(date.getTime()) ? `Started ${shortTime(date)}` : 'Start time unavailable';
     if (Number.isFinite(date.getTime())) started.setAttribute('datetime', date.toISOString());
     row.appendChild(id); row.appendChild(started); pending.appendChild(row);
   }
@@ -1833,7 +1861,7 @@ export const renderBridgeDiagnosticSection = (
     status.textContent = labels[entry.status];
     const recorded = doc.createElement('time');
     const date = new Date(entry.stored_at);
-    recorded.textContent = Number.isFinite(date.getTime()) ? `Recorded ${date.toLocaleString()}` : 'Recorded time unavailable';
+    recorded.textContent = Number.isFinite(date.getTime()) ? `Recorded ${shortTime(date)}` : 'Recorded time unavailable';
     if (Number.isFinite(date.getTime())) recorded.setAttribute('datetime', date.toISOString());
     row.appendChild(id); row.appendChild(status); row.appendChild(recorded);
     const explanation = confirmedOutcomeGuidance(entry);

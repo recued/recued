@@ -23,6 +23,18 @@ it('decodes selected days and monthly dates while leaving unrepresentable clock 
     expect(readPromptRepeat(expression).frequency).toBe('custom');
 });
 
+// Sunday is 0 or 7: a 7 showed as a custom schedule, "Days 6,7".
+it('reads Sunday written as 7 as the Sunday the form offers, and keeps that spelling while the days stay', () => {
+  expect(readPromptRepeat('0 10 * * 7')).toMatchObject({ frequency: 'weekly', weekday: '0', clock: '10:00' });
+  expect(readPromptRepeat('0 10 * * 6,7')).toMatchObject({ frequency: 'selected_days', selectedWeekdays: ['0', '6'] });
+  expect(readPromptRepeat('0 10 * * 5-7')).toMatchObject({ frequency: 'selected_days', selectedWeekdays: ['0', '5', '6'] });
+  expect(describePromptCron('0 10 * * 6,7')).toBe('Sunday, Saturday at 10:00');
+  const read = readPromptRepeat('0 10 * * 6,7');
+  expect(promptRepeatCron({ ...read, cron: '0 10 * * 6,7' })).toBe('0 10 * * 6,7');
+  expect(promptRepeatCron({ ...read, cron: '0 10 * * 6,7', clock: '11:00' })).toBe('0 11 * * 0,6');
+  for (const days of ['8', '6-8', '7-1']) expect(readPromptRepeat(`0 10 * * ${days}`).frequency).toBe('custom');
+});
+
 it('serializes selected days and month dates and rejects empty selections or invalid active dates', () => {
   expect(promptDraftTiming(values({ frequency: 'selected_days', selectedWeekdays: ['4', '2'] })))
     .toEqual({ mode: 'recurring', time_zone: 'America/New_York', cron_expression: '15 9 * * 2,4' });

@@ -675,6 +675,17 @@ describe('D-335 slice J — sending a form, and a CAPTCHA the page shows', () =>
     expect(t.calls).toEqual([{ func: 'fillPageField', args: ['', 'cats', read.url, 'e2', true] }]);
   });
 
+  it.each([
+    ['fill', 'sign-in code', 'code', { write: { outputs: { filled: true } } }, preW(BRIDGE_FILL_OUTPUT_KEYS), false],
+    ['submit', 'sign-in code', 'code', { write: sent, after: landed }, preW(BRIDGE_SUBMIT_OUTPUT_KEYS), true],
+    ['fill', 'password', 'other', { write: { outputs: { filled: true } } }, preW(BRIDGE_FILL_OUTPUT_KEYS), false],
+    ['fill', 'PIN', 'other', { write: { outputs: { filled: true } } }, preW(BRIDGE_FILL_OUTPUT_KEYS), false],
+  ] as const)('says that a text is the owner’s secret, so the page hides it (%s, a %s)', async (action, secret, as, answers, expects, sends) => {
+    const t = run(action, { value: '482915', secret }, expects, answers);
+    expect((await t.out).status).toBe('ok');
+    expect(t.calls[0]).toEqual({ func: 'fillPageField', args: ['', '482915', read.url, 'e2', sends, null, null, null, as] });
+  });
+
   it('a form the page would not send is a confirmed failure, and nothing is watched', async () => {
     const t = run('submit', {}, preW(BRIDGE_SUBMIT_OUTPUT_KEYS),
       { write: { not_applied: 'The form was not sent: q: Please fill in this field.' }, after: landed });

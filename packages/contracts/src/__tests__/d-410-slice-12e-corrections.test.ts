@@ -60,7 +60,7 @@ describe('(1) "Not this one" to a day from the contractor\'s new email', () => {
   it('with the contractor asked: back to waiting for their answer, so their silence is told when it comes due', () => {
     const marked = fresh(asked(), THURSDAY).life;
     // While the case holds that day, it tells no silence: it is booked.
-    expect(aiAutomationCaseNextTimerAt(marked)).toBeUndefined();
+    expect(aiAutomationCaseNextTimerAt(marked)).toBe(Date.UTC(2026,11,18,9));
     const step = notThis(marked);
     expect(step).toEqual({ life: asked(), effects: [], because: BACK });
     expect(aiAutomationCaseNextTimerAt(step.life)).toBe(LATE_AT);

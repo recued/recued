@@ -342,6 +342,11 @@ describe('canonicalizeGraphEvent', () => {
       body: { contentType: 'html', content: '<p>Hello <b>world</b></p>' },
     };
     expect(canonicalizeGraphEvent(ev, 'cal').description).toBe('Hello world');
+    // D-421: what Outlook shows, line by line, without styles and hidden words.
+    const notes = '<html><head><style>p {margin:0}</style></head><body><p>Agenda</p><p style="display:none">Hidden</p>'
+      + '<a href="https://teams.example.com/join">Join</a></body></html>';
+    expect(canonicalizeGraphEvent({ ...ev, body: { contentType: 'html', content: notes } }, 'cal').description)
+      .toBe('Agenda\nJoin <https://teams.example.com/join>');
   });
 
   it('drops attendees missing email', () => {
@@ -1294,8 +1299,7 @@ describe('GraphCalProvider — startSync', () => {
     const seedOk = { status: 200, body: { value: [event('past-the-old-end', '2026-12-30')], '@odata.deltaLink': reseeded } };
 
     it('polls the old link once more, then seeds today\'s window and delivers its walk', async () => {
-      // mkConfig's forward horizon is 30 days: due after 15.
-      const h = setup(JSON.stringify({ seeded_at: NOW - 16 * DAY }), seedOk);
+      const h = setup(JSON.stringify({ seeded_at: NOW - 7 * DAY }), seedOk);
       const emitted: CalendarSyncEvent[] = [];
       const stop = await h.provider.startSync(async (e) => { emitted.push(e); });
       expect(emitted.map((e) => e.source_id)).toEqual(['changed-meanwhile', 'past-the-old-end', 'cal-1']);
@@ -1326,8 +1330,8 @@ describe('GraphCalProvider — startSync', () => {
       await stop();
     });
 
-    it('leaves a link seeded less than half the horizon ago alone', async () => {
-      const h = setup(JSON.stringify({ seeded_at: NOW - 14 * DAY }), seedOk);
+    it('leaves a link seeded less than a week ago alone', async () => {
+      const h = setup(JSON.stringify({ seeded_at: NOW - 7 * DAY + 1 }), seedOk);
       const stop = await h.provider.startSync(async () => {});
       expect(h.calls.filter((c) => isSeed(c.url))).toHaveLength(0);
       expect(h.store.data.get(linkKey)).toBe(drained);
@@ -1335,7 +1339,7 @@ describe('GraphCalProvider — startSync', () => {
     });
 
     it('keeps the old link when the new seed fails, and tries again on the next tick', async () => {
-      const h = setup(JSON.stringify({ seeded_at: NOW - 16 * DAY }), { status: 503, body: { error: 'busy' } });
+      const h = setup(JSON.stringify({ seeded_at: NOW - 7 * DAY }), { status: 503, body: { error: 'busy' } });
       const synced: CalendarSyncOutcome[] = [];
       h.provider.onSyncOutcome!((outcome) => { synced.push(outcome); });
       const stop = await h.provider.startSync(async () => {});
@@ -1343,6 +1347,52 @@ describe('GraphCalProvider — startSync', () => {
       expect(synced.at(-1)).toMatchObject({ ok: false });
       await h.tick();
       expect(h.calls.filter((c) => isSeed(c.url)).length).toBeGreaterThanOrEqual(2);
+      await stop();
+    });
+
+    // Seeded again after half the 90 days, the dates ahead shrank to 45 days, and a booking page's to 44 (2026-12-23).
+    it('a weekly meeting keeps its dates ahead, and a booking page its days, as the days pass', async () => {
+      const weekly = Array.from({ length: 45 }, (_, week) => new Date(NOW + (week * 7 + 1) * DAY).toISOString().slice(0, 10));
+      let now = NOW;
+      let seeds = 0;
+      const fetcher: HttpFetcher = async (url) => {
+        const parsed = new URL(url);
+        const from = parsed.searchParams.get('startDateTime');
+        const until = parsed.searchParams.get('endDateTime');
+        const delta = parsed.pathname.endsWith('/calendarView/delta');
+        if (delta && from !== null) seeds += 1;
+        // A link tells of the events that changed, and none does here.
+        const value = parsed.pathname.endsWith('/me/calendars') ? [{ id: 'cal-1', name: 'Work' }]
+          : from === null ? []
+          : weekly.filter((day) => `${day}T11` > from && `${day}T10` < until!).map((day) => event(`team-${day}`, day));
+        const body = { value, ...(delta ? { '@odata.deltaLink': drained } : {}) };
+        return { status: 200, ok: true, async json() { return body; }, async text() { return JSON.stringify(body); } };
+      };
+      const store = seedStore();
+      store.data.set('graph.work.expires_at', String(NOW + 1_000 * DAY));
+      let tick: (() => unknown) | undefined;
+      const config = mkConfig({ expansion_future_days: 90, expansion_past_days: 30 });
+      const provider = createGraphCalProvider({
+        slug: 'work', config, accountStore: store, providerConfig, fetcher,
+        scheduler: (fn) => { tick = fn; return () => undefined; }, now: () => now,
+      });
+      cleanup.push(() => provider.close());
+      const held = new Map<string, number>();
+      await provider.initialScan({
+        ...config, backfill_days: 30,
+        onEvent: async (p) => { held.set(p.event.source_id, p.event.start_at); return true; },
+      });
+      const stop = await provider.startSync(async (e) => { if (e.payload) held.set(e.source_id, e.payload.event.start_at); });
+      const before = seeds;
+      for (let day = 1; day <= 200; day++) {
+        now = NOW + day * DAY;
+        await tick!();
+        // The window ends 90 days ahead: at most a week since it was seeded, and a week between two meetings.
+        expect(Math.max(...held.values())).toBeGreaterThan(NOW + (day + 90 - 14) * DAY);
+        // And a day in from its end, for a booking page.
+        expect(provider.bookingAvailability!()[0]!.synced!.end).toBeGreaterThan(NOW + (day + 90 - 8) * DAY);
+      }
+      expect(seeds - before).toBe(28);
       await stop();
     });
   });

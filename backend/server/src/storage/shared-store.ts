@@ -124,6 +124,8 @@ export interface SharedStore {
     opts: WriteOptions,
   ): Promise<SharedCompareAndSetResult>;
   read(key: string): Promise<SharedRecord | null>;
+  /** For a pending approval only. Does not touch last_read_at or open a blob. */
+  readForApproval?(key: string): { value: unknown; revision: number | null } | undefined;
   /** `''` lists the whole durable tier (what the rpc's `data.shared.` root
    *  browse strips to). Any other prefix is exact-or-descendant; a trailing
    *  dot means descendants only. */
@@ -910,6 +912,13 @@ export const createSharedStore = (opts: CreateSharedStoreOptions): SharedStore =
       const { result, delta } = apply.immediate();
       reportDelta(delta);
       return result;
+    },
+
+    readForApproval(key) {
+      assertValidKey(key);
+      const row = readStmt.get(key) as { value_inline: string | null; cas_revision: number | null } | undefined;
+      if (row?.value_inline == null) return undefined;
+      return { value: JSON.parse(row.value_inline), revision: row.cas_revision };
     },
 
     async read(key) {

@@ -70,13 +70,16 @@ const RECIPE: RecipeDefinition = {
     supported_platforms: ['test'],
     tags: ['test', 'form-response', 'cache'],
   },
-  variables: {},
+  variables: { leave_out: false },
   prefetch_steps: [],
   steps: [
     {
       id: 'response',
       ingredient: INGREDIENT_SLUG,
       input: { submission_id: 'submission-1' },
+      // Only some runs take it, so its data is checked at the step, where the caches are. A step every run takes is
+      // refused before the run starts (D-402 ruling 20), and would never reach them.
+      skip_when: '{{config.leave_out}} equal true',
     },
   ],
   output: { sidebar: [] },
@@ -161,7 +164,8 @@ describe('form-response-get — L2 cache never bypasses live admission', () => {
       .includes("'core.data.form-response.get' is not available for this contract."))).toBe(true);
     expect(harness.formResponseGet).toHaveBeenCalledOnce();
     expect(harness.isOpGranted).toHaveBeenCalledTimes(2);
-    expect(harness.isOpGranted).toHaveBeenLastCalledWith(SOURCE, OP_ID);
+    // 'within': it is a step of the recipe the app runs, not an action the app called by its name.
+    expect(harness.isOpGranted).toHaveBeenLastCalledWith(SOURCE, OP_ID, 'within');
   });
 
   it('rechecks the data.form_response scope after an authorized cache warm', async () => {

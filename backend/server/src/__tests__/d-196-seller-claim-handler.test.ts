@@ -186,6 +186,8 @@ describe('D-196 S3b seller claim HTTP handler', () => {
     expect(outcome).toEqual({ action_taken: 'view', outcome: 'ok' });
     expect(res.statusCode).toBe(200);
     expect(res.body).toContain('Reveal access token');
+    // Revealing is the only Show this page has (its policy runs no script), so it warns first.
+    expect(res.body).toContain('Reveal it only when nothing is recording or sharing your screen');
     expect(res.body).toContain(`value="${CLAIM}"`);
     expect(res.body).not.toContain(BEARER);
     expect(consume).not.toHaveBeenCalled();

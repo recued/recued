@@ -21,6 +21,7 @@ import {
 } from '../chat-execution-case-finalizer.js';
 import { createChatStreamMiddlewares } from '../chat-stream-middleware.js';
 import { composeExecutionCases } from '../composition/bin/wire-execution-cases.js';
+import { handlePendingAsks } from '../history-handler.js';
 import {
   createExecutionCaseOfferLifecycle,
   executionCaseOfferEnabled,
@@ -263,10 +264,10 @@ const fixture = (options: { withOfferSwitch?: boolean; browser?: BrowserFlowReco
   };
 };
 
-/** One complete turn: a request, two distinct governed calls, finalization. */
+/** One complete turn: a request, its governed calls (each a round of its own), finalization. */
 const runTurn = async (
   f: ReturnType<typeof fixture>,
-  input: { root: string; session?: string; turn: string; prompt?: string },
+  input: { root: string; session?: string; turn: string; prompt?: string; tools?: readonly string[] },
 ): Promise<void> => {
   const session = input.session ?? 's1';
   await f.anchorStore.openSpan({
@@ -280,18 +281,10 @@ const runTurn = async (
   // ⚠ V22 — three distinct NON-core rounds, or admission refuses and every test
   // below reads as "the offer never fired" for a reason that has nothing to do
   // with its subject.
-  addActivity(f.db, {
-    id: `${input.root}-a`, at: 101, session, turn: input.turn,
-    tool: 'acme/invoice-book', round: 0,
-  });
-  addActivity(f.db, {
-    id: `${input.root}-b`, at: 102, session, turn: input.turn,
-    tool: 'acme/ledger-post', round: 1,
-  });
-  addActivity(f.db, {
-    id: `${input.root}-c`, at: 103, session, turn: input.turn,
-    tool: 'mail.send', round: 2,
-  });
+  (input.tools ?? ['acme/invoice-book', 'acme/ledger-post', 'mail.send']).forEach((tool, round) =>
+    addActivity(f.db, {
+      id: `${input.root}-${round}`, at: 101 + round, session, turn: input.turn, tool, round,
+    }));
   await f.lifecycle.finalizeTurn({ session_id: session, turn_id: input.turn });
 };
 
@@ -333,6 +326,24 @@ describe('D-219 slice 9c — when the offer is raised', () => {
     expect(f.notifications.asks.size).toBe(1);
     expect(f.notifications.open().map((ask) => ask.ask_id))
       .toEqual([first!.ask_id]);
+  });
+
+  it('asks about a job that looked in the files twice, and keeps it when the owner says it was right', async () => {
+    // Owner ruling of 2026-08-21: a repeated core read counts once. Until 2026-12-25 only the
+    // reason in the diagnostics followed it, and this job was never asked about.
+    const f = fixture();
+    await runTurn(f, { root: 'r1', turn: 't1',
+      tools: ['file.search', 'file.search', 'acme/invoice-book', 'acme/ledger-post', 'mail.send'] });
+    const raised = await f.offers.offerForTurn({ session_id: 's1', turn_id: 't1' });
+    await f.notifications.answer(raised!.ask_id, 'accepted');
+    expect((await f.caseStore.listAll()).map((row) => row.flows[0]!.user_acceptances)).toEqual([1]);
+  });
+
+  it('stays quiet about a job that sent the same thing again', async () => {
+    const f = fixture();
+    await runTurn(f, { root: 'r1', turn: 't1',
+      tools: ['file.search', 'mail.send', 'acme/invoice-book', 'acme/ledger-post', 'mail.send'] });
+    expect(await f.offers.offerForTurn({ session_id: 's1', turn_id: 't1' })).toBeNull();
   });
 
   it('does not ask about a turn that did nothing', async () => {
@@ -589,6 +600,78 @@ describe('D-219 slice 9c — the seams that carry it', () => {
     // same kind, which would record the owner's one verdict twice.
     composed.publishExecutionCaseOfferNotifier(notifications.notifier);
     expect(registered).toEqual([EXECUTION_CASE_OFFER_ASK_KIND]);
+  });
+
+  it('says when the owner asked, in their time zone: with two conversations open, "to answer that" meant neither', async () => {
+    const db = new Database(':memory:'); cleanups.push(() => db.close()); schema(db);
+    const key = keyProvider(); const anchorStore = createExecutionSpanAnchorStore(db, key); let zone = 'America/New_York';
+    const composed = composeExecutionCases({ db, chatKeyProvider: key, registry: registry(), timeZone: () => zone,
+      getSpanAnchorDeps: () => ({ store: anchorStore, mintRootRequestId: () => 'unused' }) });
+    const notifications = fakeNotifier();
+    composed.publishExecutionCaseOfferNotifier(notifications.notifier);
+    const turn = async (root: string, session: string, prompt: string) => {
+      await runTurn({ db, anchorStore, lifecycle: composed.lifecycle } as unknown as ReturnType<typeof fixture>, { root, session, turn: `t-${root}`, prompt });
+      // A turn that carries the request on, an hour later, is not when it was asked.
+      await anchorStore.anchorTurn({ session_id: session, turn_id: `t-${root}-2`, root_request_id: root, now: 3_600_100 });
+      await composed.getExecutionCaseOfferLifecycle()!.offerForTurn({ session_id: session, turn_id: `t-${root}` });
+      return notifications.open().find(ask => ask.handler_payload.session_id === session)!.text;
+    };
+    // `runTurn` opens the request at the epoch, which is the evening before in New York.
+    expect(await turn('r1', 's1', 'send the quarterly report to Wren')).toBe('Recued worked through 3 steps to answer what you asked on Wed 31 Dec at 19:00.'
+      + ' Telling it how the result turned out lets it go straight there next time.');
+    zone = 'Europe/Berlin';
+    expect(await turn('r2', 's2', 'send the yearly report to Wren')).toContain('to answer what you asked on Thu 1 Jan at 01:00.');
+  });
+
+  describe('a job done with a pack\'s own actions (D-428 §5.3)', () => {
+    // Chat calls them beside its registry, which knows none of them: until 2026-12-25 one such call left the job unjudged.
+    const act = (op: string): string => `recued_op_acme.office.document.${op}`;
+    const CLASS: Record<string, 'read' | 'write'> = { [act('view')]: 'read', [act('copy')]: 'write', [act('batch')]: 'write' };
+    const office = () => {
+      const db = new Database(':memory:'); cleanups.push(() => db.close()); schema(db);
+      const key = keyProvider(); const anchorStore = createExecutionSpanAnchorStore(db, key); const state = { installed: true };
+      const composed = composeExecutionCases({ db, chatKeyProvider: key, registry: registry(),
+        packActionOf: (name) => (state.installed && CLASS[name] !== undefined
+          ? { name, tier: 2, description: '', arg_schema: {}, topic_tags: [], classification: CLASS[name]!, risk_tier: CLASS[name]!, concurrency_safe: false }
+          : null),
+        getSpanAnchorDeps: () => ({ store: anchorStore, mintRootRequestId: () => 'unused' }) });
+      const notifications = fakeNotifier();
+      composed.publishExecutionCaseOfferNotifier(notifications.notifier);
+      const ask = async (tools: readonly string[]) => {
+        await runTurn({ db, anchorStore, lifecycle: composed.lifecycle } as unknown as ReturnType<typeof fixture>, { root: 'r1', turn: 't1', tools });
+        return composed.getExecutionCaseOfferLifecycle()!.offerForTurn({ session_id: 's1', turn_id: 't1' });
+      };
+      return { state, composed, notifications, ask };
+    };
+
+    it.each([
+      ['fills a copy of a file from another one', [act('view'), act('view'), act('copy'), act('batch')], true],
+      ['and sends it', ['file.search', act('view'), act('batch'), 'mail.send'], true],
+      ['only opens files, however many', [act('view'), act('view'), act('view'), act('view')], false],
+      ['makes the same change again', [act('view'), act('copy'), act('batch'), act('batch')], false],
+      ['calls one that is not installed', [act('view'), act('copy'), act('batch'), act('gone')], false],
+    ])('one that %s', async (_what, tools, asked) => {
+      expect(await office().ask(tools) !== null).toBe(asked);
+    });
+
+    it('is kept, and rests while its pack is not installed', async () => {
+      const f = office();
+      await f.notifications.answer((await f.ask([act('view'), act('copy'), act('batch')]))!.ask_id, 'accepted');
+      const flows = async () => (await f.composed.caseStore.listAll()).flatMap((row) => row.flows.map((flow) => [flow.tools, flow.stale]));
+      const tools = [act('view'), act('copy'), act('batch')];
+      expect(await flows()).toEqual([[tools, false]]);
+      f.state.installed = false; await f.composed.compiler.rebuild();
+      expect((await flows()).filter(([, stale]) => stale === false)).toEqual([]);
+      f.state.installed = true; await f.composed.compiler.rebuild();
+      expect(await flows()).toEqual([[tools, false]]);
+    });
+  });
+
+  it('the app is told which conversation the ask is about, and no other ask names one', async () => {
+    const pending = (ask_id: string, handler_kind: string) => ({ ask_id, message: { text: 'Worth remembering?' }, options: [], handler_kind,
+      handler_payload: { session_id: 's1' }, status: 'open', created_at: ask_id === 'offer' ? 2 : 1, fanout_channels: [] });
+    const { asks } = await handlePendingAsks({ listOpenAsks: async () => [pending('offer', EXECUTION_CASE_OFFER_ASK_KIND), pending('other', 'peer.ask')] } as never);
+    expect(asks.map(ask => [ask.ask_id, ask.chat_session_id])).toEqual([['offer', 's1'], ['other', undefined]]);
   });
 
   it('the chat stream builds the finalizer WITH its offer halves', async () => {

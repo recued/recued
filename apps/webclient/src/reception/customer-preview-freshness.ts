@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { customerRequestClock, type CustomerRequestClock } from './customer-request-clock.js';
 
 /** Both saved deadlines use the response's server clock and monotonic elapsed
@@ -40,7 +41,7 @@ export const mountCustomerPreviewFreshness = (opts: {
     else if (hasReview) {
       message.appendChild(doc.createTextNode('Review valid until '));
       const time = doc.createElement('time'); time.dateTime = new Date(expiresAt!).toISOString();
-      time.textContent = new Date(expiresAt!).toLocaleString(undefined, { timeZoneName: 'short' }); message.appendChild(time);
+      time.textContent = formatClientDateTime(expiresAt!); message.appendChild(time);
       message.appendChild(doc.createTextNode('. The customer link deadline is shown separately above.'));
     }
     refresh.textContent = failed ? opts.refreshLabel.replace(/^Refresh /,'Retry ') : opts.refreshLabel;

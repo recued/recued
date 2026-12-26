@@ -240,7 +240,7 @@ const readThreeCounted = async (share: number): Promise<string[]> => {
       main++; order.push('main');
       const attempted = estimateConservativeMessagesTokens([{ role: 'system', content: String(input['llm.system_prompt']) },
         { role: 'user', content: String(input['llm.prompt']) }]);
-      noteContextAccepted(slot, attempted);
+      noteContextAccepted(slot, attempted, Math.floor(attempted * share));
       noteTokenRatio(slot, attempted, Math.floor(attempted * share));
       const next = ['a', 'b', 'c'][main - 1];
       return { body: next ? { response: '', events: [], tool_calls: [{ tool: read.name, args: { name: next } }] }
@@ -272,7 +272,7 @@ const countedEndpoint = (share: number) => {
     count: (input: Record<string, unknown>) => {
       const attempted = estimateConservativeMessagesTokens([{ role: 'system', content: String(input['llm.system_prompt']) },
         { role: 'user', content: String(input['llm.prompt']) }]);
-      noteContextAccepted(slot, attempted);
+      noteContextAccepted(slot, attempted, Math.floor(attempted * share));
       noteTokenRatio(slot, attempted, Math.floor(attempted * share));
     },
   };

@@ -25,6 +25,38 @@ test.beforeEach(({ page }) => {
 });
 test.afterEach(({ page }) => { expect(pageErrors.get(page)).toEqual([]); });
 
+test('Kitchen keeps a filtered handoff and its focus across a trip to the editor', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 620 });
+  await page.addInitScript(() => {
+    const common = { ready: true, problems: 0, revision: 1, created_at: 1, updated_at: 2, from: 'VS Code' };
+    const recipe = { ...common, kind: 'recipe', title: 'Send a composed email', draft_id: 'import-fixture' };
+    Object.assign(window, { __connectionsFixture: async (method: string) => {
+      if (method === 'kitchen.draft.list') return { result: { items: [
+        recipe, { ...recipe, kind: 'pack', draft_id: 'twin' },
+        { ...recipe, draft_id: 'other', title: 'Other recipe' },
+        { ...recipe, draft_id: 'elsewhere', from: 'Kitchen' },
+      ], next: null } };
+      return undefined;
+    } });
+  });
+  await page.goto(url('recipe', '#kitchen'));
+  const list = home(page);
+  const search = list.getByRole('searchbox');
+  await search.fill('composed');
+  await list.getByRole('button', { name: 'Recipes', exact: true }).click();
+  await list.getByRole('combobox').selectOption('VS Code');
+  const choices = list.getByRole('link', { name: /^Continue / });
+  await expect(choices).toHaveCount(1);
+  await choices.click();
+  await expect(recipeName(page)).toHaveValue('Send a composed email');
+  await page.locator('[data-recued-kitchen-route-label]').click();
+  await expect(search).toHaveValue('composed');
+  await expect(choices).toHaveCount(1);
+  await expect(choices).toBeFocused();
+  await list.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(choices).toHaveCount(4);
+});
+
 test('Kitchen lists work an AI app handed over and opens it straight in the recipe editor', async ({ page }) => {
   await page.goto(url('recipe', '#kitchen'));
   await expect(home(page).getByRole('heading', { name: 'In progress', exact: true })).toBeVisible();
@@ -34,7 +66,7 @@ test('Kitchen lists work an AI app handed over and opens it straight in the reci
   await expect(row).toContainText('From VS Code · edited 2 min ago');
   await expect(row).toContainText('Ready to save');
 
-  await row.getByRole('link', { name: 'Continue', exact: true }).click();
+  await row.getByRole('link', { name: /^Continue / }).click();
   await expect(recipeEditor(page)).toBeVisible();
   expect(hash(page)).toBe('#kitchen/import/import-fixture');
   await expect(recipeName(page)).toHaveValue('Send a composed email');
@@ -151,9 +183,10 @@ test('Discard in the Kitchen list removes the item after asking', async ({ page 
   // `confirm` blocks the click until it is answered, so answer it from the handler.
   let asked = '';
   page.once('dialog', (dialog) => { asked = dialog.message(); void dialog.accept(); });
-  await clickActionGlyph(page, row.getByRole('button', { name: 'Discard', exact: true }));
+  await clickActionGlyph(page, row.getByRole('button', { name: /^Discard / }));
   await expect(row).toHaveCount(0);
-  expect(asked).toBe('Discard "Send a composed email"? It is removed from Kitchen and cannot be brought back.');
+  expect(asked).toContain('Discard "Send a composed email"?');
+  expect(asked).toContain('Recipe · From VS Code');
   await expect(home(page).getByRole('status')).toHaveText('Nothing in progress.');
 });
 
@@ -172,7 +205,7 @@ test('changes to a saved recipe are kept in Kitchen, listed there, and gone once
   await page.locator('[data-recued-kitchen-route-label]').click();
   const row = home(page).locator('[data-recued-kitchen-home-item="work:work-new"]');
   await expect(row).toContainText('Changes to your recipe');
-  await row.getByRole('link', { name: 'Continue', exact: true }).click();
+  await row.getByRole('link', { name: /^Continue / }).click();
   await expect.poll(() => hash(page)).toBe('#kitchen/recipe/autorun-live-1');
   await expect(recipeName(page)).toHaveValue(`${saved}, changed`);
   await expect(changes).toBeVisible();
@@ -214,7 +247,10 @@ test('another author\'s pack opens in Kitchen as a copy of your own, beside the 
     .toHaveText('Recipes use it as acme-inc.acme-market');
   const copy = page.locator('[data-recued-packs-detail-kitchen-copy="acme-market"]');
   await expect(copy).toHaveText('Edit a copy in Kitchen');
-  await expect(page.getByText("Your copy takes this pack's operations and data fields. Its recipes stay with this pack.")).toBeVisible();
+  await expect(page.getByText("Your copy takes this pack's actions and data fields. Its recipes stay with this pack.")).toBeVisible();
+  // 2026-12-25 — that sentence made the buttons' column as wide as itself, and left the pack's name 130 of 950 pixels.
+  expect(await page.locator('[data-recued-packs-detail-section="identity"]').evaluate((card) =>
+    card.querySelector('.packs-detail-overview')!.getBoundingClientRect().width / card.getBoundingClientRect().width)).toBeGreaterThan(0.4);
   await expect(page.locator('[data-recued-packs-detail-kitchen-edit]')).toHaveCount(0);
   await copy.click();
   await expect.poll(() => hash(page)).toBe('#kitchen/pack/copy-1');

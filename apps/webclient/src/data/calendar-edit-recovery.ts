@@ -1,4 +1,4 @@
-import { DAY_MS, type CalendarEventDetails, type CalendarEventSnapshot, type CalendarEventUpdateRequest } from '@recued/contracts';
+import { DAY_MS, isCalendarEventAlertMinutes, type CalendarEventDetails, type CalendarEventSnapshot, type CalendarEventUpdateRequest } from '@recued/contracts';
 import { calendarEventDraft, calendarEventPatch, type CalendarEventDraft } from './calendar-event-draft.js';
 import { createDraftRecoveryStore, type DraftRecoveryEntry, type DraftRecoveryStorage, type DraftRecoveryTicket } from './draft-recovery.js';
 
@@ -14,15 +14,18 @@ const text = (value: unknown, max = 4096): value is string => typeof value === '
 const id = (value: unknown): value is string => text(value) && value.length > 0;
 const time = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
-const fields = ['summary', 'description', 'location', 'start', 'end', 'startChoice', 'endChoice'] as const;
-const eventFields = ['record_id', 'source_id', 'calendar_id', 'summary', 'description', 'location', 'start_at', 'end_at', 'updated_at', 'timezone', 'is_all_day', 'status', 'is_recurring'] as const;
+const fields = ['summary', 'description', 'location', 'start', 'end', 'startChoice', 'endChoice', 'alert'] as const;
+const longFields: ReadonlyArray<string> = ['summary', 'description', 'location', 'alert'];
+const eventFields = ['record_id', 'source_id', 'calendar_id', 'summary', 'description', 'location', 'start_at', 'end_at', 'updated_at', 'timezone', 'is_all_day', 'status', 'is_recurring', 'alerts'] as const;
 export const calendarEditOriginal = (slug: string, snapshot: CalendarEventSnapshot): CalendarEditOriginal => ({
   slug, incarnation: snapshot.incarnation!, resource_version: snapshot.resource_version, providerCheck: snapshot.editable_fields !== undefined,
   ...(snapshot.occurrence_edit === 'allowed' ? { occurrence_edit: snapshot.occurrence_edit } : {}),
   event: Object.fromEntries(eventFields.map(key => [key, snapshot.event[key]])) as unknown as CalendarEventDetails,
 });
 export const parseCalendarEditRecovery = (input: unknown, now: number): CalendarEditEntry | null => {
-  const row = object(input), original = object(row?.original), event = object(original?.event), values = object(row?.values), draft = object(values?.draft);
+  const row = object(input), original = object(row?.original), event = object(original?.event), values = object(row?.values);
+  // A copy kept before 2026-12-24 says nothing of the event's alert.
+  const kept = object(values?.draft), draft: Record<string, unknown> | null = kept && { alert: '', ...kept };
   if (!row || !original || !event || !values || !draft || !text(row.id, 40) || !row.id.startsWith('ced_') || !uuid(row.id.slice(4))
     || !Number.isSafeInteger(row.revision) || Number(row.revision) < 1 || !id(row.sourceId) || row.sourceId !== original.slug
     || !time(row.updatedAt) || row.updatedAt > now + 60_000 || !['editing', 'pending', 'unknown'].includes(String(row.status))
@@ -33,7 +36,8 @@ export const parseCalendarEditRecovery = (input: unknown, now: number): Calendar
     || !['summary', 'description', 'location'].every(key => text(event[key], 1_000_000))
     || !time(event.start_at) || !time(event.end_at) || event.end_at <= event.start_at || !time(event.updated_at)
     || typeof event.is_all_day !== 'boolean' || typeof event.is_recurring !== 'boolean' || !['confirmed', 'tentative', 'cancelled'].includes(String(event.status))
-    || !fields.every(key => text(draft[key], ['summary', 'description', 'location'].includes(key) ? 1_000_000 : 64)) || !text(values.calendarName)
+    || event.alerts !== undefined && !(Array.isArray(event.alerts) && event.alerts.every(isCalendarEventAlertMinutes))
+    || !fields.every(key => text(draft[key], longFields.includes(key) ? 1_000_000 : 64)) || !text(values.calendarName)
     || row.status !== 'editing' && !uuid(row.attempt)) return null;
   const base: CalendarEditOriginal = { slug: row.sourceId, incarnation: original.incarnation, resource_version: original.resource_version, providerCheck: original.providerCheck,
     ...(original.occurrence_edit === 'allowed' ? { occurrence_edit: original.occurrence_edit } : {}),

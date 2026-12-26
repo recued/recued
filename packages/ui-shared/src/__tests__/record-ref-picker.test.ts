@@ -44,6 +44,13 @@ describe('record_ref variable widget', () => {
     expect(html).toContain('Search customer');
   });
 
+  it('names another pack’s records by their kind alone', () => {
+    const html = renderVariableWidget(toWidgetShape('ledger_account', { label: 'Bank account', type: 'record_ref',
+      entity: 'recued-core.month-end-closer.bank_account' } as never), { recordRefPicker: true });
+    expect(html).toContain('placeholder="Search bank account"');
+    expect(html).toContain('data-recued-record-ref-entity="recued-core.month-end-closer.bank_account"');
+  });
+
   it('seeds a selected id as its own label, for the host to resolve', () => {
     // A PURE string renderer: the inventory has not been consulted, so a
     // stale id shows as an id rather than silently as somebody's name.

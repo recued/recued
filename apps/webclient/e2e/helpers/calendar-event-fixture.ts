@@ -27,6 +27,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         end_at: Date.parse(day ? '2026-11-03T00:00:00Z' : '2026-10-28T17:00:12.345Z'),
         timezone: 'America/Los_Angeles', is_all_day: day, status: 'confirmed', is_recurring: false },
       resource_version: 'v1', incarnation: 'local-calendar-1', editable: !connected || editableRemote,
+      alert: { usual: 15, sent_by: connected ? 'calendar' : 'recued' },
       ...(!connected ? { deletable: true as const } : {}),
       ...(connected && !editableRemote ? { read_only_reason: 'Edit this event in its connected calendar.' } : {}),
     };
@@ -45,16 +46,16 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
     };
     if (editableRemote) {
       saved.provider_verified = true;
-      saved.editable_fields = ['summary', 'location', 'start_at', 'end_at', ...(mode === 'editable-outlook' ? [] : ['description' as const])];
+      saved.editable_fields = ['summary', 'location', 'start_at', 'end_at', 'alert_minutes', ...(mode === 'editable-outlook' ? [] : ['description' as const])];
       saved.edit_notice = mode === 'editable-outlook' ? 'Changes are saved to Outlook. Edit rich notes and online-meeting details in Outlook; they are kept when saving other fields.'
-        : 'Changes are saved to this Google calendar. Google is asked to notify existing guests.';
+        : 'Changes are saved to this Google calendar. Google is asked to notify existing guests, unless only the alert changes.';
     }
     if (occurrence) {
       saved.event.is_recurring = true;
       saved.editable = false;
       saved.occurrence_edit = 'allowed';
       saved.read_only_reason = 'Edit recurring events in their connected calendar.';
-      saved.edit_notice = 'Google will be asked to notify existing guests.';
+      saved.edit_notice = 'Google will be asked to notify existing guests, unless only the alert changes.';
     }
     if (cancellable) saved.occurrence_cancel = { series_id: 'weekly-planning', notify_attendees: true };
     if (invited) {
@@ -212,7 +213,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
       if (method === 'collection.calendar.event.destinations') return { result: { destinations: [
         { slug, calendar_id: slug, name: connected ? 'Work calendar' : 'On this server', provider, incarnation: 'local-calendar-1', ...(connected ? { can_invite: true } : {}) },
         ...(agenda ? [{ slug: 'work', calendar_id: 'work', name: 'Work calendar', provider: 'gcal', incarnation: 'work-calendar-1', can_invite: true }] : []),
-      ], unavailable: [] } };
+      ], unavailable: [], usual_alert_minutes: 15 } };
       if (method === 'contact.search.local') return { result: { contacts: (String(args?.query ?? '').toLowerCase().includes('ada')
         ? [{ email: 'ada@example.com', name: 'Ada Lovelace' }] : []), total: 1 } };
       if (method === 'collection.calendar.event.create') {
@@ -323,7 +324,9 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
           || request.source_id !== saved.event.source_id || (occurrence && request.scope !== 'occurrence')) {
           return { error: { code: 'resource_changed', message: 'The event changed since you opened it. Your draft is kept.' } };
         }
-        saved = { ...saved, resource_version: `v${++version}`, event: { ...saved.event, ...request.patch, updated_at: 1_700_000_000_000 + version } };
+        const { alert_minutes: alert, ...patch } = request.patch, { alerts, ...event } = saved.event;
+        const kept = alert === undefined ? alerts : alert === 'usual' ? undefined : alert === null ? [] : [alert];
+        saved = { ...saved, resource_version: `v${++version}`, event: { ...event, ...patch, ...(kept ? { alerts: kept } : {}), updated_at: 1_700_000_000_000 + version } };
         if (behavior === 'lost') return { error: { code: 'timeout', message: 'The save reply was lost.' } };
         return { result: view() };
       }

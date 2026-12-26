@@ -717,7 +717,7 @@ describe('fleet money model — revision drive (customer · worker · runner)', 
     expect(() => run(B.jobUpdate, {
       id: 'j1', expected_version: PACK.version, expected_revision: j._record.revision,
       set: { customer: j.customer }, unset: [],
-    })).toThrow(/no effective change/);
+    })).toThrow(/has these values already/u);
   });
 
   it('§10 → the correction replay key refuses a different target under the same ID', () => {

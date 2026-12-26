@@ -1,5 +1,5 @@
 import type { Asset, AssetEvidence, AssetFactSource, AssetReading, AssetRule } from './assets.js';
-import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE } from './asset-documents.js';
+import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetDocumentDetails } from './asset-documents.js';
 
 /** Independent capabilities: none of these types enrolls a maintained index. */
 export type AssetFactGroup = 'attributes' | 'settings' | 'dates' | 'readings' | 'observations';
@@ -32,18 +32,21 @@ export const ASSET_FACT_CONTEXT_REQUEST_SCHEMA = {
   },
 } as const;
 
+/** A question about the owner's situation that cannot be read, with the code a recipe step has for it. */
+export const refusedInput = (message: string): Error => Object.assign(new Error(message), { code: 'BAD_INPUT' });
+
 export const parseAssetFactContextRequest = (raw: unknown): AssetFactContextRequest => {
   const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-  if (!object(raw) || Object.keys(raw).some(key => key !== 'root') || !object(raw.root)) throw new Error('Choose an asset fact or rule');
+  if (!object(raw) || Object.keys(raw).some(key => key !== 'root') || !object(raw.root)) throw refusedInput('Choose an asset fact or rule');
   const root = raw.root;
-  if (typeof root.asset_id !== 'string' || !root.asset_id.trim() || root.asset_id.length > 2000) throw new Error('Choose an asset fact or rule');
+  if (typeof root.asset_id !== 'string' || !root.asset_id.trim() || root.asset_id.length > 2000) throw refusedInput('Choose an asset fact or rule');
   if (root.kind === 'rule' && Object.keys(root).every(key => ['kind', 'asset_id', 'rule_id'].includes(key)) && typeof root.rule_id === 'string' && root.rule_id.length > 0 && root.rule_id.length <= 500)
     return { root: { kind: 'rule', asset_id: root.asset_id, rule_id: root.rule_id } };
   if (root.kind === 'field' && Object.keys(root).every(key => ['kind', 'asset_id', 'group', 'field'].includes(key))
     && (root.group === 'attributes' || root.group === 'settings' || root.group === 'dates' || root.group === 'readings' || root.group === 'observations')
     && typeof root.field === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(root.field) && !['constructor', 'prototype', ASSET_DOCUMENT_DETAILS_ATTRIBUTE].includes(root.field))
     return { root: { kind: 'field', asset_id: root.asset_id, group: root.group, field: root.field } };
-  throw new Error('Choose an ordinary fact or a saved rule');
+  throw refusedInput('Choose an ordinary fact or a saved rule');
 };
 
 export type AssetFactContextNode =
@@ -90,6 +93,8 @@ export interface AssetFactContext {
  * The server mints provenance and the evidence receipt; text is never parsed. */
 export interface AssetAttributeReadingCommand {
   action: 'asset.record_attribute_reading';
+  /** Required for a paired save. Binds the draft to the asset and rule effects shown at review. */
+  review_revision?: string;
   id: string;
   request_id: string;
   attribute: string;
@@ -99,9 +104,19 @@ export interface AssetAttributeReadingCommand {
   reading: Omit<AssetReading, 'evidence'>;
 }
 
+// The file token covers the bytes and filename. Asset identity and the owner's
+// description of the attachment can change independently of that token.
+export const assetEvidenceReview = (asset: Asset, fileId: string) => ({
+  created_at: asset.created_at, name: asset.name, serial_number: asset.serial_number ?? null,
+  class_id: asset.class_id ?? null, status: asset.status, document: assetDocumentDetails(asset, fileId),
+});
+
 /** Cite an exact file selection for a saved observation, or update one citation after review. */
 export interface AssetAddEvidenceCommand {
   action: 'asset.add_evidence';
+  /** Required together on the paired wire. Older internal callers already own the live asset. */
+  request_id?: string;
+  reviewed?: ReturnType<typeof assetEvidenceReview>;
   id: string;
   path: `${'readings' | 'observations'}.${string}`;
   expected: { value: NonNullable<Asset['readings'][string] | Asset['observations'][string]>; source: AssetFactSource | null };

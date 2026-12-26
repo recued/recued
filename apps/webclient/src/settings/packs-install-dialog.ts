@@ -40,7 +40,7 @@ import type {
 } from '@recued/contracts';
 // Same byte formatter the Records explorer uses — these are the same quota
 // ceilings, shown one screen earlier.
-import { describeTestedRange, formatPressureBytes, installRecipeRiskFromPreview, isRecordsQuotaUnlimited, THING_PAGE_SETUPS } from '@recued/contracts';
+import { describeTestedRange, formatPressureBytes, installRecipeRiskFromPreview, isRecordsQuotaUnlimited, permissionWords, signInLabel, THING_PAGE_SETUPS } from '@recued/contracts';
 import {
   ACCESS_LABEL,
   OWN_NEEDS_WHAT,
@@ -50,7 +50,9 @@ import {
   type InstallAudienceOption,
   type InstallGrantPickerModel,
 } from './install-grant-picker.js';
-import { renderInstallConnectPicker } from './install-connect-picker.js';
+import { ownAiAfterInstall, ownAiCanUse, renderInstallRecipeList, type BroughtInPack, type InstallPreviewRecipe } from './install-recipe-list.js';
+import { alsoConnectsNote, connectionSetUpByInstall, renderInstallConnectPicker } from './install-connect-picker.js';
+import { bodyGrantInWords, grantNamer, operationNamed, recipeNamer } from './install-names.js';
 import { programConsequence, programDisplayName, programStateText } from './pack-programs-controls.js';
 import {
   groupCollisionsByOtherPack,
@@ -74,6 +76,8 @@ import {
 export const PACKS_DIALOG_ATTR = 'data-recued-packs-dialog';
 export const PACKS_DIALOG_SLUG_ATTR = 'data-recued-packs-dialog-slug';
 export const PACKS_DIALOG_PERMISSION_ATTR = 'data-recued-packs-dialog-permission';
+/** The fold with what the lists above it are called inside Recued: each recipe's slug and version, each permission's code. */
+export const PACKS_DIALOG_TECHNICAL_ATTR = 'data-recued-packs-dialog-technical';
 /** D-305 — on a permission row the pack's dependencies need: which packs need it. */
 export const PACKS_DIALOG_PERMISSION_NEEDED_BY_ATTR = 'data-recued-packs-dialog-permission-needed-by';
 /** D-310 — the list of the packs an install brings in with it. */
@@ -94,10 +98,6 @@ export const PACKS_DIALOG_MISSING_PACKS_ATTR = 'data-recued-packs-dialog-missing
  *  the preview names it (`install_refusal`); Install is held and points here.
  *  Value: the refusal's code (`version_mismatch` when it needs a newer Recued). */
 export const PACKS_DIALOG_INSTALL_REFUSAL_ATTR = 'data-recued-packs-dialog-install-refusal';
-/** D-247 D15 — the "installing makes N recipes reachable" disclosure. Carries
- *  `data-count`, and each row carries `data-recipe` + `data-class`, so a test can
- *  assert the NAMES and the D10 class rather than a rendered sentence. */
-export const INSTALL_RECIPE_DISCLOSURE_ATTR = 'data-recued-install-recipe-disclosure';
 export const PACKS_DIALOG_BODY_GRANT_ATTR = 'data-recued-packs-dialog-body-grant';
 export const PACKS_DIALOG_INSTALL_BTN_ATTR = 'data-recued-packs-dialog-install';
 export const PACKS_DIALOG_CANCEL_BTN_ATTR = 'data-recued-packs-dialog-cancel';
@@ -180,19 +180,18 @@ const DIALOG_COPY = {
     'Look at what this update changes, then say what it may connect to and what it may do.',
   permissions_label: 'This Pack needs:',
   body_grants_label: 'This Pack will be able to read:',
-  recipes_label_prefix: 'Will install ',
-  recipes_label_suffix: ' recipes:',
+  recipes_label: (count: number) => (count === 1 ? 'Will install 1 recipe:' : `Will install ${count} recipes:`),
   no_recipes: 'No Recipes to install.',
-  required_permission_note: '(always required)',
+  technical_label: 'Technical details',
   install_label: 'Install',
   installing_label: 'Installing…',
   update_label: 'Update',
   updating_label: 'Updating…',
   cancel_label: 'Cancel',
   // Slice C — cross-pack collision copy.
-  collision_heading: '⚠ Recipe slug overlap with other packs:',
+  collision_heading: 'Other packs include these recipes too:',
   collision_followup:
-    'Installing this Pack replaces anything with the same name. Removing either Pack takes those away for good.',
+    'Your server keeps one copy of each, and installing this pack replaces it. When you remove a pack, the review shows which of its recipes stay with another pack.',
   recipe_collision_prefix: ' — also in ',
   // Slice J — install-side overlap copy (additive framing).
   grant_overlap_heading:
@@ -212,9 +211,9 @@ const DIALOG_COPY = {
   records_review_heading: 'What happens to your records',
   operation_diff_heading: 'What this update changes in what the Pack can do',
   operation_diff_renames:
-    'A renamed operation shows as removed and added. Nothing ties the two names together, so a rule you set stays with the old name.',
-  operation_diff_your_rules: 'Operations you set rules for',
-  operation_diff_nothing: 'No operation changes.',
+    'A renamed action shows as removed and added. Nothing ties the two names together, so a rule you set stays with the old name.',
+  operation_diff_your_rules: 'Actions you set rules for',
+  operation_diff_nothing: 'Its actions stay the same.',
 } as const;
 
 const capitalized = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
@@ -234,22 +233,23 @@ type OperationDiffItem = NonNullable<PackListEntry['operation_diff']>['items'][n
 /** One line of the diff, in words. */
 const operationDiffLine = (item: OperationDiffItem): string => {
   const rule = item.owner_policy === undefined ? null : ruleText(item.owner_policy);
+  const name = operationNamed(item.operation_id);
   if (item.change === 'removed') {
     return rule === null
-      ? `${item.operation_id} — was ${operationFacts(item.installed)}`
-      : `${item.operation_id} — removed. Your rule (${rule}) is kept but does nothing, unless it comes back.`;
+      ? `${name} — was ${operationFacts(item.installed)}`
+      : `${name} — removed. Your rule (${rule}) is kept but does nothing, unless it comes back.`;
   }
   if (item.change === 'added') {
     return rule === null
-      ? `${item.operation_id} — ${operationFacts(item.incoming)}`
-      : `${item.operation_id} — back. Your rule (${rule}) applies to it again.`;
+      ? `${name} — ${operationFacts(item.incoming)}`
+      : `${name} — back. Your rule (${rule}) applies to it again.`;
   }
   const was = operationFacts(item.installed);
   const now = operationFacts(item.incoming);
   const moved = was === now ? 'definition changed, same risk and approval' : `${was} → ${now}`;
   return rule === null
-    ? `${item.operation_id} — ${moved}`
-    : `${item.operation_id} — changed (${moved}). Your rule (${rule}) still applies.`;
+    ? `${name} — ${moved}`
+    : `${name} — changed (${moved}). Your rule (${rule}) still applies.`;
 };
 
 /** Render the update's operation diff; false when the server sent none. */
@@ -415,16 +415,6 @@ export const resolveInstallDialogAudience = (
 // Render
 // ════════════════════════════════════════════════════════════════
 
-/** D-247 D15 — one row of the server-resolved install preview. */
-export interface InstallPreviewRecipe {
-  readonly publisher_id: string;
-  readonly recipe_id: string;
-  readonly name: string;
-  readonly grant_class: 'constraining' | 'read_adapter' | 'open_adapter' | 'unknown';
-  readonly top_risk: 'read' | 'write' | 'admin' | 'destructive' | null;
-  readonly operation_ids: readonly string[];
-}
-
 /** D-247 D15 — the disclosure list, and D15.1's per-recipe tier.
  *
  *  ⛔ `resolved: false` ⇒ the dialog renders NOTHING rather than a count it
@@ -437,9 +427,14 @@ export interface InstallPreview {
   readonly resolved: boolean;
   readonly will_enable: readonly InstallPreviewRecipe[];
   readonly hidden_count: number;
+  /** What each recipe the pack brings is called, hidden ones included. Absent from a server that cannot say. */
+  readonly recipe_names?: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
   /** D-320 slice 2j — the connections every other installed pack of its sign-in
    *  lists: offered ticked beside "Will connect". Absent from a server without it. */
   readonly shared_connections?: ReadonlyArray<{ readonly connection_name: string; readonly display_name: string }>;
+  /** The connections the install sets up by itself, its own and those of the packs it brings in: their service asks
+   *  for no key. Absent from a server that leaves each to the owner. */
+  readonly keyless_connections?: ReadonlyArray<{ readonly pack_slug: string; readonly address: string }>;
   /** D-295 — the webhooks this install needs chosen. Absent from a server that
    *  cannot say; empty when none are needed. */
   readonly webhook_plan?: readonly PackWebhookPlanEntry[];
@@ -522,6 +517,8 @@ export interface InstallDependencyPack {
   readonly needs?: { readonly access: 'write' | 'all'; readonly by: readonly string[] };
   /** D-310 REV 2 — what its OWN workflows need from its own Access, when more than Read. */
   readonly own_needs?: 'write' | 'all';
+  /** D-247 D15.1 — the Recipes it offers to AIs. Absent from an older server, and for one this install only updates. */
+  readonly recipes?: BroughtInPack['recipes'];
 }
 
 /** D-310 — the packs in the list the owner gives an Access choice: not one the
@@ -655,9 +652,9 @@ const INSTALL_REFUSAL_NOTICE_ID = 'packs-dialog-install-refusal';
  *
  *  ⛔ A LINK, NOT AN INSTALL — for the reason the run surfaces' offer gives
  *  (`shell/pack-install-offer.ts`): an Install here would have to invent that
- *  pack's consent. And a pack an install does not bring in is left out on
- *  purpose: Federated Projects is installed deliberately, as the entry point of
- *  the meeting packs that call it. */
+ *  pack's consent. No shipped pack needs it since 2026-12-24, when the meeting
+ *  packs began to bring Federated Projects in: it is for a pack of another
+ *  author, or an older copy of a shipped one. */
 const renderMissingPacks = (
   doc: Document,
   packName: string,
@@ -698,8 +695,15 @@ const renderMissingPacks = (
  *  adds and changes things in it. Install all gives it Read + write." D-310 REV 2 —
  *  and what its OWN workflows do: "Some of its own workflows add and change
  *  things." When its dialog offers less than that, the line says those steps will
- *  be refused, as D-310's did. */
-export const dependencyAccessText = (pack: InstallDependencyPack, verb = 'Install all'): string => {
+ *  be refused, as D-310's did. D-247 D15.1 — and how many of its Recipes the
+ *  owner's own AI gets with it, where that is not all of them: nobody picked its
+ *  level here, so the row is where they learn it. */
+const dependencyAccessText = (
+  pack: InstallDependencyPack,
+  verb: string,
+  /** The Recipes the owner's own AI has once all of it is installed, and whether "You" is ticked. */
+  ownAi: { readonly has: ReadonlySet<string>; readonly ticked: boolean },
+): string => {
   const said: string[] = [];
   if (pack.needs !== undefined) {
     const what = pack.needs.access === 'write'
@@ -714,6 +718,12 @@ export const dependencyAccessText = (pack: InstallDependencyPack, verb = 'Instal
   said.push(short
     ? `${verb} gives it ${ACCESS_LABEL[given]}, the most it offers, so those steps will be refused.`
     : `${verb} gives it ${ACCESS_LABEL[given]}.`);
+  const recipes = pack.recipes ?? [];
+  const on = recipes.filter(({ recipe_id }) => ownAi.has.has(recipe_id)).length;
+  if (on < recipes.length) {
+    const can = ownAiCanUse(on, recipes.length, 'its');
+    said.push(`${can.charAt(0).toUpperCase()}${can.slice(1)}${ownAi.ticked ? ' then' : ', since “You” is not ticked in step 2'}.`);
+  }
   return said.join(' ');
 };
 
@@ -728,7 +738,8 @@ const renderDependencyPacks = (
   packs: readonly InstallDependencyPack[],
   audienceChosenAbove: boolean,
   installing: boolean,
-  isUpdate = false,
+  isUpdate: boolean,
+  ownAi: { readonly has: ReadonlySet<string>; readonly ticked: boolean },
 ): HTMLElement => {
   // The verb is the button's: an update brings them in when it updates.
   const verb = isUpdate ? 'Update' : 'Install all';
@@ -771,7 +782,7 @@ const renderDependencyPacks = (
       access.className = 'packs-dialog-dep-needs';
       if (pack.access_options.length > 0) {
         access.setAttribute(PACKS_DIALOG_DEPENDENCY_NEEDS_ATTR, pack.pack_slug);
-        access.textContent = dependencyAccessText(pack, verb);
+        access.textContent = dependencyAccessText(pack, verb, ownAi);
         // Its dialog offers less than the actions need: those steps will be refused.
         const wanted = highestNeed(pack.needs?.access, pack.own_needs);
         if (wanted !== undefined && TIER_ORDER.indexOf(neededDependencyAccess(pack)) < TIER_ORDER.indexOf(wanted)) {
@@ -781,6 +792,13 @@ const renderDependencyPacks = (
         access.textContent = 'Nothing to choose for it.';
       }
       item.appendChild(access);
+      const keyless = props.installPreview?.keyless_connections?.find((connection) => connection.pack_slug === pack.pack_slug);
+      if (keyless !== undefined) {
+        const connects = doc.createElement('p');
+        connects.className = 'packs-dialog-dep-note';
+        connects.textContent = alsoConnectsNote([keyless.address]);
+        item.appendChild(connects);
+      }
       const own = doc.createElement('button');
       own.type = 'button';
       own.className = 'rx-btn rx-btn-secondary rx-btn-sm packs-dialog-dep-install';
@@ -1155,64 +1173,6 @@ const renderWebhookChoices = (
   return section;
 };
 
-/** D-247 D10 — the consent line for one recipe the install will enable.
- *
- *  ⛔⛔ THE VERB GOES BEFORE THE TIER, and the "still asks" clause is not
- *  optional. `key-identity-brief-honeycomb` wraps `auth.read` at ADMIN tier and
- *  is a read-only brief — "grants auth.read (admin)" is TRUE and reads far
- *  scarier than the act. And every sentence in this class describes what the AI
- *  can now SEE AND CALL, never what the owner has approved: a contract grant is
- *  ACCESS, and the refund still asks. Without the trailing clause, "grants
- *  destructive" is read as consent to the act by exactly the owner this copy
- *  exists for. */
-export const recipeConsentLine = (r: InstallPreviewRecipe): string => {
-  if (r.grant_class === 'constraining') {
-    return `${r.name} — a narrower capability than the operations it uses`;
-  }
-  if (r.grant_class === 'unknown') {
-    // ⚠ Honest blank over a confident wrong label: what this reaches could not
-    // be derived, and guessing would be a sentence the owner acts on.
-    return `${r.name} — what this can reach could not be determined`;
-  }
-  const op = r.operation_ids[0] ?? 'its operation';
-  const tier = r.top_risk ?? 'read';
-  const verb = tier === 'read' ? 'read' : tier === 'write' ? 'write' : tier === 'admin' ? 'administer' : 'destroy';
-  return r.grant_class === 'read_adapter'
-    ? `${r.name} — lets the AI ${verb} via \`${op}\` (${tier}) with no added constraint`
-    : `${r.name} — lets the AI ${verb} via \`${op}\` (${tier}) with no added constraint; each call still asks`;
-};
-
-/** D-247 D15 — name the recipes, never just a number. "3 recipes will be
- *  enabled" tells the owner nothing they can act on; the names are what let them
- *  cancel or go tighten one afterwards. */
-const renderInstallRecipeDisclosure = (
-  doc: Document,
-  recipes: readonly InstallPreviewRecipe[],
-): HTMLElement => {
-  const box = doc.createElement('div');
-  box.setAttribute(INSTALL_RECIPE_DISCLOSURE_ATTR, '');
-  box.setAttribute('data-count', String(recipes.length));
-  box.className = 'pid-recipe-disclosure';
-  const head = doc.createElement('p');
-  head.className = 'pid-recipe-disclosure-head';
-  // ⚠ "reachable", not "approved" — the grant is ACCESS and nothing else.
-  head.textContent = recipes.length === 1
-    ? 'Installing lets the AI use 1 Recipe:'
-    : `Installing lets the AI use ${recipes.length} Recipes:`;
-  box.appendChild(head);
-  const list = doc.createElement('ul');
-  list.className = 'pid-recipe-disclosure-list';
-  for (const r of recipes) {
-    const li = doc.createElement('li');
-    li.setAttribute('data-recipe', r.recipe_id);
-    li.setAttribute('data-class', r.grant_class);
-    li.textContent = recipeConsentLine(r);
-    list.appendChild(li);
-  }
-  box.appendChild(list);
-  return box;
-};
-
 export interface PacksInstallDialogProps {
   /** D-321 C1 — the programs the pack runs, as this server has them (the pack
    *  page's Programs block read them). Absent or empty: nothing is said. */
@@ -1239,6 +1199,8 @@ export interface PacksInstallDialogProps {
   /** Slice C — this pack's recipe collisions (undefined / empty ⇒ no
    *  callout, no per-recipe markers). */
   collision: PackRecipeCollision | undefined;
+  /** What another pack is called, by its slug. Absent ⇒ its slug. */
+  packName?(slug: string): string;
   /** Slice J — this pack's body-grant overlap with other INSTALLED packs. */
   grantOverlap: PackGrantOverlap | undefined;
   /** The active dialog's permission selection (host-seeded default-checked
@@ -1593,7 +1555,7 @@ export const renderPacksInstallDialog = (
             `Pack risk: ${item.incoming.risk}`,
             `Pack approval: ${item.incoming.approval ?? 'automatic'}`,
           ];
-      row.textContent = `${item.operation_id} — ${item.change === 'changed'
+      row.textContent = `${operationNamed(item.operation_id)} — ${item.change === 'changed'
         ? 'Changed'
         : 'Removed'} · ${[...ownerParts, ...incomingParts].join(' · ')}`;
       if (item.change === 'removed') hasRemoved = true;
@@ -1761,18 +1723,20 @@ export const renderPacksInstallDialog = (
   recipesP.textContent =
     pack.recipe_count === 0
       ? DIALOG_COPY.no_recipes
-      : `${DIALOG_COPY.recipes_label_prefix}${pack.recipe_count}${DIALOG_COPY.recipes_label_suffix}`;
+      : DIALOG_COPY.recipes_label(pack.recipe_count);
   container.appendChild(recipesP);
-  // Recipe slug list (compact one-liner per slug). Bounded by
+  // The recipes by name, one line each. Bounded by
   // BULK_PACK_MAX_RECIPES = 50, so a vertical list is acceptable
   // without virtualization.
+  const recipeName = recipeNamer(props.installPreview);
+  const packName = props.packName ?? ((slug: string) => slug);
   if (pack.recipe_count > 0) {
     const recipeList = doc.createElement('ul');
     recipeList.className = 'packs-dialog-list';
     for (const ref of pack.manifest.recipes) {
       const li = doc.createElement('li');
       // Slice C — recipes that collide with at least one other pack
-      // get an inline marker after the version pin ("also in pack-x").
+      // get an inline marker after the name ("also in Pack X").
       // The marker is rendered as a sibling `<span>` child so the
       // attribute selector hits cleanly + screen-readers announce
       // both nodes in order. Two-child shape mirrors the SI scope
@@ -1783,50 +1747,48 @@ export const renderPacksInstallDialog = (
       if (others !== undefined && others.length > 0) {
         const baseSpan = doc.createElement('span');
         baseSpan.className = 'packs-dialog-recipe-base';
-        baseSpan.textContent = `${ref.slug} (v${ref.version})`;
+        baseSpan.textContent = recipeName(ref.slug);
         li.appendChild(baseSpan);
         const marker = doc.createElement('span');
         marker.setAttribute(PACKS_DIALOG_RECIPE_COLLISION_ATTR, ref.slug);
         marker.className = 'packs-dialog-recipe-collision';
         marker.textContent =
-          `${DIALOG_COPY.recipe_collision_prefix}${others.join(', ')}`;
+          `${DIALOG_COPY.recipe_collision_prefix}${others.map(packName).join(', ')}`;
         li.appendChild(marker);
       } else {
-        li.textContent = `${ref.slug} (v${ref.version})`;
+        li.textContent = recipeName(ref.slug);
       }
       recipeList.appendChild(li);
     }
     container.appendChild(recipeList);
   }
 
-  // Permissions checkbox section
-  const permsHeading = doc.createElement('p');
-  permsHeading.className = 'packs-dialog-summary packs-dialog-perms-heading';
-  permsHeading.textContent = DIALOG_COPY.permissions_label;
-  container.appendChild(permsHeading);
-
+  // Permissions checkbox section. ⛔ `install_bulk_pack` is not in it: pressing Install is
+  // that permission (the host sends it with every install), and the page asked for it with a
+  // ticked box nobody could untick. It stays named under "Technical details".
   const permList = doc.createElement('ul');
   permList.className = 'packs-dialog-perm-list';
-  // Always render the always-required permission first + disabled.
-  // Subsequent permissions in manifest order, dedup-aware so a
-  // manifest that lists `install_bulk_pack` explicitly doesn't paint
-  // two rows for the same slug.
-  const seen = new Set<string>();
-  const rows: Array<{ slug: string; required: boolean; neededBy?: readonly string[] }> = [
-    { slug: ALWAYS_REQUIRED_PERMISSION, required: true },
-  ];
-  seen.add(ALWAYS_REQUIRED_PERMISSION);
+  // In manifest order, dedup-aware so a manifest that lists one twice doesn't
+  // paint two rows for it.
+  const seen = new Set<string>([ALWAYS_REQUIRED_PERMISSION]);
+  const rows: Array<{ slug: string; neededBy?: readonly string[] }> = [];
   for (const perm of pack.requires) {
     if (seen.has(perm)) continue;
     seen.add(perm);
-    rows.push({ slug: perm, required: false });
+    rows.push({ slug: perm });
   }
   // D-305 — then what the packs it brings in need. The install refuses without them,
   // so a dialog that listed only the pack's own could never succeed for such a pack.
   for (const dependency of props.installPreview?.dependency_requires ?? []) {
     if (seen.has(dependency.permission)) continue;
     seen.add(dependency.permission);
-    rows.push({ slug: dependency.permission, required: false, neededBy: dependency.needed_by });
+    rows.push({ slug: dependency.permission, neededBy: dependency.needed_by });
+  }
+  if (rows.length > 0 || props.permissionsLoading === true) {
+    const permsHeading = doc.createElement('p');
+    permsHeading.className = 'packs-dialog-summary packs-dialog-perms-heading';
+    permsHeading.textContent = DIALOG_COPY.permissions_label;
+    container.appendChild(permsHeading);
   }
   for (const row of rows) {
     const item = doc.createElement('li');
@@ -1836,37 +1798,25 @@ export const renderPacksInstallDialog = (
     checkbox.type = 'checkbox';
     checkbox.setAttribute(PACKS_DIALOG_PERMISSION_ATTR, row.slug);
     checkbox.checked = props.selection.has(row.slug);
-    if (row.required || installing) {
-      checkbox.disabled = true;
-    }
-    // Defensive: if the host ever reaches a state where the always-
-    // required entry was un-selected (shouldn't happen given seed +
-    // the toggle guard), force the checkbox state to checked so the
-    // visible UI matches what the rpc will receive.
-    if (row.required && !checkbox.checked) {
-      checkbox.checked = true;
-    }
+    if (installing) checkbox.disabled = true;
     checkbox.addEventListener('change', () => {
       props.onTogglePermission(row.slug);
     });
+    const words = doc.createElement('span');
+    words.className = 'packs-dialog-perm-words';
     const text = doc.createElement('span');
     text.className = 'packs-dialog-perm-label';
-    text.textContent = row.slug;
-    label.appendChild(checkbox);
-    label.appendChild(text);
-    if (row.required) {
-      const note = doc.createElement('span');
-      note.className = 'packs-dialog-perm-note';
-      note.textContent = ` ${DIALOG_COPY.required_permission_note}`;
-      label.appendChild(note);
-    }
+    text.textContent = permissionWords(row.slug, (vendor) => signInLabel(vendor, vendor, [pack.name])) ?? row.slug;
+    words.appendChild(text);
     if (row.neededBy !== undefined) {
       const note = doc.createElement('span');
       note.className = 'packs-dialog-perm-note';
       note.setAttribute(PACKS_DIALOG_PERMISSION_NEEDED_BY_ATTR, row.slug);
       note.textContent = ` ${neededByNote(row.neededBy)}`;
-      label.appendChild(note);
+      words.appendChild(note);
     }
+    label.appendChild(checkbox);
+    label.appendChild(words);
     item.appendChild(label);
     permList.appendChild(item);
   }
@@ -1880,7 +1830,25 @@ export const renderPacksInstallDialog = (
     item.appendChild(checking);
     permList.appendChild(item);
   }
-  container.appendChild(permList);
+  if (permList.children.length > 0) container.appendChild(permList);
+
+  // Folded, never dropped (D-270): what the lists above are called inside Recued.
+  const technical = doc.createElement('details');
+  technical.className = 'packs-dialog-technical';
+  technical.setAttribute(PACKS_DIALOG_TECHNICAL_ATTR, '');
+  const technicalSummary = doc.createElement('summary');
+  technicalSummary.textContent = DIALOG_COPY.technical_label;
+  technical.appendChild(technicalSummary);
+  for (const [label, codes] of [
+    ['Recipes', pack.recipe_count === 0 ? [] : pack.manifest.recipes.map((ref) => `${ref.slug} (v${ref.version})`)],
+    ['Permissions', [ALWAYS_REQUIRED_PERMISSION, ...rows.map((row) => row.slug)]],
+  ] as const) {
+    if (codes.length === 0) continue;
+    const line = doc.createElement('p');
+    line.textContent = `${label}: ${codes.join(', ')}`;
+    technical.appendChild(line);
+  }
+  container.appendChild(technical);
 
   // D-194 2b-2 — the connection section for a pack that declares a
   // connection requirement (the interim seed — onedrive today). Sits just above
@@ -1893,7 +1861,10 @@ export const renderPacksInstallDialog = (
         document: doc,
         requirement: props.connectionRequirement,
         packSlug: pack.slug,
+        packName: pack.name,
         candidates: props.connectionCandidates,
+        setUpByInstall: connectionSetUpByInstall(pack.slug, props.connectionRequirement,
+          props.installPreview?.keyless_connections, props.vendorPermissionsLoading === true),
         chosen: props.chosenConnection,
         expanded: props.connectExpanded,
         ...(isUpdate && pack.current_connection !== undefined ? { current: pack.current_connection } : {}),
@@ -1958,20 +1929,27 @@ export const renderPacksInstallDialog = (
   // consent, unchanged.
   const preview = props.installPreview;
   const grantModel = installDialogGrantModel(pack.manifest, preview);
-  if (preview?.resolved === true && preview.will_enable.length > 0) {
-    container.appendChild(renderInstallRecipeDisclosure(doc, preview.will_enable));
-  }
+  const audience = resolveInstallDialogAudience(props.audiencePick);
+  const access = grantModel === null ? 'read' : resolveInstallDialogAccess(props.accessPick, grantModel);
+  // D-247 D15.1 — which Recipes the owner's own AI has once this and the packs it brings in are installed.
+  const ownLevel = audience.owner ? access : 'none';
+  const broughtIn = dependencyPacksToChoose(preview).map((brought): BroughtInPack =>
+    ({ name: brought.name, access: neededDependencyAccess(brought), recipes: brought.recipes ?? [] }));
   if (grantModel !== null) {
     container.appendChild(
       renderInstallGrantPicker({
         document: doc,
         model: grantModel,
-        access: resolveInstallDialogAccess(props.accessPick, grantModel),
+        access,
+        nameOf: grantNamer(preview),
+        ...(preview?.resolved === true && preview.will_enable.length > 0
+          ? { recipeList: renderInstallRecipeList({ document: doc, recipes: preview.will_enable, level: ownLevel, broughtIn, isUpdate }) }
+          : {}),
         ...(isUpdate && pack.current_access !== undefined
           && grantModel.accessOptions.includes(pack.current_access)
           ? { carriedOver: pack.current_access }
           : {}),
-        audience: resolveInstallDialogAudience(props.audiencePick),
+        audience,
         ...(props.customerTierOptions !== undefined
           ? { customerTierOptions: props.customerTierOptions }
           : {}),
@@ -1996,7 +1974,8 @@ export const renderPacksInstallDialog = (
   // none is shown and none is sent.
   if ((preview?.dependency_packs?.length ?? 0) > 0) {
     container.appendChild(
-      renderDependencyPacks(doc, props, preview!.dependency_packs!, grantModel !== null, installing, isUpdate),
+      renderDependencyPacks(doc, props, preview!.dependency_packs!, grantModel !== null, installing, isUpdate,
+        { has: ownAiAfterInstall(preview!.will_enable, ownLevel, broughtIn), ticked: audience.owner }),
     );
   }
 
@@ -2017,7 +1996,7 @@ export const renderPacksInstallDialog = (
     for (const key of grants) {
       const li = doc.createElement('li');
       li.setAttribute(PACKS_DIALOG_BODY_GRANT_ATTR, key);
-      li.textContent = key;
+      li.textContent = bodyGrantInWords(key);
       grantsList.appendChild(li);
     }
     container.appendChild(grantsList);
@@ -2049,7 +2028,7 @@ export const renderPacksInstallDialog = (
       const li = doc.createElement('li');
       li.setAttribute(PACKS_DIALOG_GRANT_OVERLAP_ITEM_ATTR, entry.grantKey);
       li.textContent =
-        `${entry.grantKey}${GRANT_OVERLAP_ALSO_VIA_PREFIX}${entry.otherPackSlugs.join(', ')}`;
+        `${bodyGrantInWords(entry.grantKey)}${GRANT_OVERLAP_ALSO_VIA_PREFIX}${entry.otherPackSlugs.map(packName).join(', ')}`;
       overlapList.appendChild(li);
     }
     overlapSection.appendChild(overlapList);
@@ -2089,11 +2068,9 @@ export const renderPacksInstallDialog = (
       const li = doc.createElement('li');
       li.setAttribute(PACKS_DIALOG_COLLISION_GROUP_ATTR, group.otherPackSlug);
       li.className = 'packs-dialog-collision-group';
-      // Per-other-pack one-liner: "pack-x: recipe-a, recipe-b". Pack
-      // slugs are bounded short identifiers; comma-join keeps the
-      // line compact + readable. Slug list inherits manifest order.
+      // Per-other-pack one-liner: "Pack X: Recipe A, Recipe B", in manifest order.
       li.textContent =
-        `${group.otherPackSlug}: ${group.recipeSlugs.join(', ')}`;
+        `${packName(group.otherPackSlug)}: ${group.recipeSlugs.map(recipeName).join(', ')}`;
       groupList.appendChild(li);
     }
     calloutSection.appendChild(groupList);

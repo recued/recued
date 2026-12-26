@@ -15,6 +15,7 @@
  *  Spec: D-123 §5.2 +
  *  internal design notes §R25 (LOCKED). */
 
+import { jobName } from './job-name.js';
 import type {
   HousekeepingLastStatus,
   HousekeepingTaskStatus,
@@ -34,6 +35,8 @@ export interface HousekeepingTaskStatusTableProps {
   /** Add visual cell labels and explicit table roles for Maintenance's narrow
    *  card layout. Other hosts retain the original table by default. */
   responsive?: boolean;
+  /** Distinguish the failed and routine task groups when both are shown. */
+  tableLabel?: string;
   /** "now" for the relative-time formatter. Tests pass a fixed
    *  timestamp so renders are deterministic. */
   now: number;
@@ -76,6 +79,7 @@ const renderRow = (
   now: number,
   showRunNow: boolean,
   responsive: boolean,
+  showCost: boolean,
 ): string => {
   const state = status.state;
   const lastRun =
@@ -88,23 +92,24 @@ const renderRow = (
   // indistinguishable from one that has no AI in it at all.
   const lastCost =
     state?.last_run_tokens != null ? formatTokens(state.last_run_tokens) : '—';
+  const id = `<div class="housekeeping-task-id">${e(jobName(status.meta.id))}</div>`;
+  const description = `<div class="housekeeping-task-desc">${e(status.meta.description)}</div>`;
   const errorBlock = state?.last_error
     ? `<div class="housekeeping-task-error">${e(state.last_error)}</div>`
     : '';
   return `
     <tr class="housekeeping-task-row" data-task-id="${e(status.meta.id)}" data-task-status="${e(lastStatus)}"${tableRole(responsive, 'row')}>
       <td class="housekeeping-task-name"${tableRole(responsive, 'cell')}>
-        <div class="housekeeping-task-id">${e(status.meta.id)}</div>
-        <div class="housekeeping-task-desc">${e(status.meta.description)}</div>
+        ${responsive ? description + id : id + description}
       </td>
       <td class="housekeeping-task-status"${tableRole(responsive, 'cell')}>${cellLabel(responsive, 'State')}${e(STATUS_LABELS[lastStatus])}${errorBlock}</td>
       <td class="housekeeping-task-last"${tableRole(responsive, 'cell')}>${cellLabel(responsive, 'Last run')}${e(lastRun)}</td>
-      <td class="housekeeping-task-cost"${tableRole(responsive, 'cell')}>${cellLabel(responsive, 'Cost')}${e(lastCost)}</td>
+      ${showCost ? `<td class="housekeeping-task-cost"${tableRole(responsive, 'cell')}>${cellLabel(responsive, 'Cost')}${e(lastCost)}</td>` : ''}
       ${showRunNow
         ? `<td class="housekeeping-task-action"${tableRole(responsive, 'cell')}>${button({
             label: 'Run now',
             icon: 'play',
-            ariaLabel: `Run ${status.meta.id} now`,
+            ariaLabel: `Run ${jobName(status.meta.id)} now`,
             size: 'xs',
             action: 'housekeeping-run-now-open',
             data: { 'task-id': status.meta.id },
@@ -120,6 +125,8 @@ export const renderHousekeepingTaskStatusTable = (
   const filtered = props.tasks.filter((t) => t.meta.kind === props.kind);
   const showRunNow = props.showRunNow ?? false;
   const responsive = props.responsive ?? false;
+  // Leave room for the error when the whole group has no token measurements.
+  const showCost = !responsive || filtered.some(task => task.state?.last_run_tokens != null);
   const column = responsive ? ' scope="col" role="columnheader"' : '';
   if (filtered.length === 0) {
     const hint =
@@ -129,18 +136,18 @@ export const renderHousekeepingTaskStatusTable = (
     return `<p class="housekeeping-task-empty">${e(hint)}</p>`;
   }
   return `
-    <table class="housekeeping-task-table"${responsive ? ' role="table" aria-label="Maintenance tasks"' : ''}>
+    <table class="housekeeping-task-table"${responsive ? ` role="table" aria-label="${e(props.tableLabel ?? 'Maintenance tasks')}"` : ''}>
       <thead${tableRole(responsive, 'rowgroup')}>
         <tr${tableRole(responsive, 'row')}>
           <th${column}>Task</th>
           <th${column}>State</th>
           <th${column}>Last run</th>
-          <th${column}>Cost</th>
+          ${showCost ? `<th${column}>Cost</th>` : ''}
           ${showRunNow ? `<th${column}>${responsive ? '<span class="sr-only">Actions</span>' : ''}</th>` : ''}
         </tr>
       </thead>
       <tbody${tableRole(responsive, 'rowgroup')}>
-        ${filtered.map((t) => renderRow(t, props.now, showRunNow, responsive)).join('')}
+        ${filtered.map((t) => renderRow(t, props.now, showRunNow, responsive, showCost)).join('')}
       </tbody>
     </table>
   `;

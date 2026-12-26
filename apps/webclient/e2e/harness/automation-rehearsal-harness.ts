@@ -182,7 +182,8 @@ const panel = query.has('route') ? bootstrapAutomationRoute({ root: host, initia
     last_started_at: null, last_finished_at: null, config_overlay: {}, variables: {} }] : [] }) })
   : mountAutomationRehearsalPanel({ host, target, call, beginWork });
 addEventListener('query-rehearsal-work', () => { window.document.body.dataset.busy = String(panel.hasInFlightWork()); window.document.body.dataset.leases = String(leases);
-  window.document.body.dataset.unsaved = String('hasUnsavedChanges' in panel ? panel.hasUnsavedChanges() : panel.hasInFlightWork()); });
+  // The route counts a rehearsal's unsaved form as work in flight; its own `hasUnsavedChanges` is a goal's form.
+  window.document.body.dataset.unsaved = String(query.has('route') ? panel.hasInFlightWork() : panel.hasUnsavedChanges()); });
 addEventListener('dispose-rehearsal', () => panel.dispose());
 addEventListener('refresh-automation', () => { if ('refresh' in panel) void panel.refresh(); });
 persist();

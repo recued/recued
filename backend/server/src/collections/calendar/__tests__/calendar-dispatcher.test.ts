@@ -534,6 +534,14 @@ describe('calendar dispatcher — write handlers', () => {
     expect(h.upserted).toHaveLength(1);
   });
 
+  it('passes zero and nonempty date strings through to the calendar', async () => {
+    for (const times of [{ start_at: 0, end_at: 60000 }, { start_at: '2027-01-14T15:00:00Z', end_at: '2027-01-14T16:00:00Z' }]) {
+      const event = { calendar_id: 'cal-1', summary: 'Choir', timezone: 'UTC', is_all_day: false, status: 'confirmed', ...times };
+      await handleCalendarCreate(h.deps, { slug: 'work', calendar_id: 'cal-1', event: event as CreateEventInput });
+      expect(h.calls.create.at(-1)?.event).toMatchObject(times);
+    }
+  });
+
   // ⛔ Graph's `iCalUId` is read-only: an Outlook event made from an invite
   // carries Exchange's own id, and the Calendar Invites recipe never found it
   // again by the invite's UID (2026-11-26).

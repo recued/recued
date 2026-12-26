@@ -1,16 +1,22 @@
 import { setImmediate } from 'node:timers/promises';
 import {
   assetDateAt, assetServiceDueReason, calendarDayMs, dueSpan, eventSpanIn, evaluateAssetRuleClock, getMailFactBuiltinType, nextAnnualDate, occasionNextDate, occasionTimeOn, occasionWaitingForNext, isDateOnlyDue, contactExcludedFromProactive, isContactAnnualDate,
-  shiftAssetDate, type Asset, type ContactRecord, type MailFactThing, type Occasion, type SituationFact, type SituationPlace, type SituationQuery, type SituationRef, type Sphere,
-  type WorkEntity, type AssetReading, type BodyGoal, type BodyGoalProgress, isAssetDate, pursuitIsMilestone, MILESTONE_URGENT_DAYS } from '@recued/contracts';
+  shiftAssetDate, type Asset, type ContactRecord, type MailFactThing, type Occasion, type SituationFact, type SituationPlace, type SituationQuery, type SituationRef, type SituationResult, type Sphere,
+  type WorkEntity, type AssetReading, type BodyGoal, type BodyGoalProgress, isAssetDate, pursuitIsMilestone,
+  MILESTONE_URGENT_DAYS, readBodyGoal, dueDayIso } from '@recued/contracts';
+import { pursuitTargetNumber } from './asset-types.js';
 import { ASSET_TABLE, BOOKING_TABLE, COMMITMENT_TABLE, NOTE_TABLE, TASK_TABLE, type WorkEntityStore } from '../storage/work-entity-store.js';
 import { createAssetOccurrenceStore } from '../storage/asset-occurrence-store.js';
-import { createPursuitMilestoneReviews, milestoneCandidate, pursuitFirstProgress } from './pursuit-milestones.js';
+import { createPursuitMilestoneReviews, milestoneCandidate, milestoneIdeaWithoutDay, pursuitFirstProgress } from './pursuit-milestones.js';
 import { pursuitPausedUntil } from './pursuit-pause.js';
-import { pursuitLastDone, pursuitPartsCounted } from './pursuit-schedule.js';
-import { createPursuitStepOffers, pursuitDayMs, STEP_BALANCE_DAYS, STEPS_A_MORNING } from './pursuit-steps.js';
-import { createPursuitPaceOffers, paceOfferSignature, pursuitPace } from './pursuit-pace.js';
+import { pursuitLastDone, pursuitMilestoneFacts, pursuitNoDays, pursuitPartsCounted, pursuitSessions, pursuitStepScale } from './pursuit-schedule.js';
+import { createPursuitDateChecks } from './pursuit-evening-asks.js';
+import { createPursuitStepOffers, pursuitDayMs, STEP_BALANCE_DAYS, stepAfterBreak, STEPS_A_MORNING, stepsBetween,
+  type StepCandidate, type StepScale } from './pursuit-steps.js';
+import { createPursuitPaceOffers, paceOfferSignature, pursuitPace, type PursuitPaceInput, pursuitTargetDone,
+  pursuitWholeOn } from './pursuit-pace.js';
 import { createAssetClockStore } from '../storage/asset-clock-store.js';
+import { assetsLentOut, openAssetLoan } from '../storage/asset-loan-store.js';
 import type { ReminderStore } from '../storage/reminder-store.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
 import type { ContactStore } from '../storage/contact-store.js';
@@ -29,12 +35,12 @@ export const PURSUIT_PART_OF_MAX = 4;
 import { assetRuleTimings, isTravelDocument, isVisa } from './asset-rule-timing.js';
 import { situationAssetDetails } from './asset-details.js';
 import { bodyGoalProgress } from './body-goals.js';
-import { bodyRangeStates, bodyRangeStateTitle } from './body-range-states.js';
+import { bodyAsksEasy, bodyRangeStates, bodyRangeStateTitle } from './body-range-states.js';
 import { rememberAssetDetailsRead } from './asset-projection-provenance.js';
 import { placeCountry } from './country-place.js';
 import { ruleStatement } from './rule-titles.js';
 import { bookingInviteUid, occasionOwningEvent, occasionOwningInvite } from './occasion-calendar-sync.js';
-import { ASSET_SEARCH_TERMS, BODY_CLASS_ID, BODY_RANGES_SETTING, PURSUIT_CLASS_ID, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt } from '@recued/contracts';
+import { ASSET_LOAN_KIND, ASSET_SEARCH_TERMS, BODY_CLASS_ID, BODY_RANGES_SETTING, PURSUIT_CLASS_ID, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt } from '@recued/contracts';
 import { assetSearchTermsFromJson, readAssetTypeSearchTerms } from '../asset-search-terms.js';
 
 const PAGE = 500;
@@ -43,10 +49,24 @@ const BOUND = 20_000;
 const DAY = 86_400_000;
 /** A day's weekday as a model reads it beside the date ("Sat" for 2026-11-28). */
 const weekdayOf = (day: string): string => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' });
+/** The last instant a read lists tasks by their due day, as the day's own: a day after the last day it reads (a day's due
+ *  starts at local midnight, up to a day from its stored instant), the overdue too; none for a chat message
+ *  (`prefetch`), which keeps only what it names. 2026-12-23 (D-342 §96) — a pursuit's open tasks are those after it. */
+const tasksListedTo = (query: SituationQuery): number | undefined => query.surface === 'prefetch' ? undefined
+  : (typeof query.time === 'number' ? query.time : query.time.to) + DAY;
 /** A pursuit's recorded day carries what was recorded in the owner's words: each record's title, at
  *  most this long, and at most this many a day (D-343 slice 5, amended 2026-11-30). */
 const RECORDED_TITLE_CHARS = 80;
+/** 2026-12-22 (D-342 §39 amended again) — and while a date is near (its own or a milestone's in its tree), this long:
+ *  what it still needs is often after the first 80 ("…wrote the whole personal statement in one go: w…"). */
+const RECORDED_NEAR_TITLE_CHARS = 300;
 const RECORDED_TITLES_A_DAY = 3;
+/** 2026-12-23 (D-342 §96) — the most open tasks with a due day a listed pursuit carries for the morning. */
+export const PURSUIT_OPEN_TASKS_MAX = 3;
+/** 2026-12-23 (D-342 §97) — the most of the owner's dated tasks ahead the morning's read lists (`tasks_ahead`), and how
+ *  many days off at most: as near as a milestone counts near ({@link MILESTONE_URGENT_DAYS}). */
+export const TASKS_AHEAD_MAX = 3;
+export const TASKS_AHEAD_DAYS = MILESTONE_URGENT_DAYS;
 /** 2026-12-06 (D-342 §36) — the most days of a pursuit's records the morning reads, whatever their age; the episodes read to
  *  find them and its noes; how far back a no stays its answer; and the most noes read. */
 export const RECORDED_DAYS_MAX = 10;
@@ -82,8 +102,20 @@ export interface SituationSourcesDeps {
    *  a body goal's progress here is the one its page shows. Absent: the reading's own history. */
   readingDays?(asset: Asset, field: string, limit: number, since: number): ReadonlyArray<AssetReading & { day: string }> | undefined;
 }
+/** 2026-12-25 — what each source brings to a question about a day, in words for a model (`SituationSource.covers`). Each
+ *  says what its reader below leaves out: a finished task, a kept promise, a closed booking and a reminder already sent are
+ *  in no read, so a day gone by must not read as if they were looked for. A note is on no day and an episode is put
+ *  together from the rest, so neither is named. ⛔ Nor pursuits: one has no rule (D-342 ruling 3), so its target date is in
+ *  no read but the suggestions' own (`include_pursuits`). ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const COVERS: Readonly<Record<string, string>> = {
+  calendar: 'calendar events', task: 'open tasks', reminder: 'reminders still to come', commitment: 'open promises',
+  booking: 'open bookings', contact: 'birthdays and anniversaries', occasion: 'other occasions',
+  asset: 'renewals, expiries and other dates of what the owner holds, lent things due back, and pursuits\' target days', mail_fact: 'bills, deliveries and reservations from email',
+};
 /** D-339 slice 17 — a range state holds while it holds: re-read each time, it has no end of its own. */
 const RANGE_STATE_OPEN_END = 8.64e15;
+/** The last day a date on file can name. A question with an open end reaches past it. */
+const LAST_DATE = Date.parse('9999-12-31');
 export const buildSituationSources = (deps: SituationSourcesDeps): SituationSource[] => {
   const now = deps.now ?? Date.now;
   const occurrences = createAssetOccurrenceStore(deps.db);
@@ -111,6 +143,9 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
   //   which they offer a step on (`pursuit-steps.ts`).
   const milestones = createPursuitMilestoneReviews(deps.db);
   const steps = createPursuitStepOffers(deps.db);
+  // 2026-12-16 (D-342 §84 slice 4) — the evening that asked whether a date still stands, by the pursuit or milestone it is
+  //   the date of: two noes before it end that date's last weeks no more.
+  const dateChecks = createPursuitDateChecks(deps.db);
   // 2026-12-07 (D-342 §42) — and, of a far-behind pursuit, whether this morning offers a smaller goal (`pursuit-pace.ts`).
   const paceOffers = createPursuitPaceOffers(deps.db);
   /** 2026-11-30 (the owner: "100 lessons in two years would be nice") — a pursuit's first progress on file. */
@@ -125,12 +160,13 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
    *  their words with their reason when they gave one; the tasks for it they finished (§35) as days they did it; every no
    *  they gave it in the last {@link RECORDED_SAID_NO_DAYS} days, with why (`said_no`); and the step a morning last gave
    *  it, when nothing came of it from that day (`no_answer`). */
-  const recordedDays = (id: string, liftedAt?: number): SituationFact['recorded'] => {
+  const recordedDays = (id: string, liftedAt?: number, near = false): SituationFact['recorded'] => {
     const zone = deps.timeZone(); const today = assetDateAt(now(), zone);
     const yearAgo = shiftAssetDate(today, { amount: RECORDED_SAID_NO_DAYS, unit: 'days' }, -1);
+    const most = near ? RECORDED_NEAR_TITLE_CHARS : RECORDED_TITLE_CHARS;
     const words = (text: string): string => {
       const said = text.trim().replace(/\s+/gu, ' ');
-      return said.length > RECORDED_TITLE_CHARS ? `${said.slice(0, RECORDED_TITLE_CHARS - 1)}…` : said;
+      return said.length > most ? `${said.slice(0, most - 1)}…` : said;
     };
     const withReason = (title: string, reason?: string): string => (reason?.trim() ? `${words(title)} (${words(reason)})` : words(title));
     // Each day's outcome, and what the owner recorded for it in their own words.
@@ -172,12 +208,56 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       ...(saidNo.length ? { said_no: saidNo.slice(0, RECORDED_SAID_NO_MAX).map(([day, said]) => label(day, [said])) } : {}),
       ...(noAnswer.length ? { no_answer: noAnswer } : {}) };
   };
+  /** A task's title as the morning reads it, on a pursuit (§96) or ahead (§97): its words, to `recorded`'s length. */
+  const taskTitle = (text: string): string => {
+    const said = text.trim().replace(/\s+/gu, ' ');
+    return said.length > RECORDED_TITLE_CHARS ? `${said.slice(0, RECORDED_TITLE_CHARS - 1)}…` : said;
+  };
+  /** 2026-12-23 (D-342 §96; the owner chose "Fix it, rerun part 1") — a pursuit's open tasks with a due day, for the
+   *  morning: those after the day's own (`tasksListedTo`), the soonest first, at most {@link PURSUIT_OPEN_TASKS_MAX},
+   *  each by its title, its due day and the days left to it on the owner's clock. Case 1's year 3 made the first-year
+   *  essay a task for its pursuit, due 5 March: no morning read it until five days after. */
+  const pursuitOpenTasks = (id: string, after: number | undefined): NonNullable<SituationFact['open_tasks']> => {
+    const zone = deps.timeZone(); const today = calendarDayMs(assetDateAt(now(), zone)) ?? 0;
+    return deps.work.listPursuitTasks([id]).flatMap((task) => !task.done && task.deleted_at == null && task.due_at !== undefined
+      && task.pursuit_ids?.includes(id) === true && (after === undefined || task.due_at > after)
+      ? [{ task, due: dueDayIso(task.due_at) ?? assetDateAt(task.due_at, zone) }] : [])
+      .sort((a, b) => a.due.localeCompare(b.due) || a.task.created_at - b.task.created_at || a.task.id.localeCompare(b.task.id))
+      .slice(0, PURSUIT_OPEN_TASKS_MAX)
+      .map(({ task, due }) => ({ title: taskTitle(task.title), due, days_left: Math.round(((calendarDayMs(due) ?? today) - today) / DAY) }));
+  };
+  /** 2026-12-23 (D-342 §97; the owner chose "Mornings see all dated tasks") — the owner's open tasks with a due day after
+   *  the day's own (`tasksListedTo`) and at most {@link TASKS_AHEAD_DAYS} days off, for none of the pursuits the read lists
+   *  (a listed one carries its own, §96), the soonest first, at most {@link TASKS_AHEAD_MAX}. In case 1's year 3 the close
+   *  made the first-year essay a task twice in three, due 5 March, for no pursuit: no morning read it. */
+  type TaskAhead = NonNullable<SituationResult['tasks_ahead']>[number] & { ref: SituationRef };
+  const tasksAhead = (query: SituationQuery, listed: ReadonlySet<string>): TaskAhead[] => {
+    const after = tasksListedTo(query); if (after === undefined) return [];
+    const zone = deps.timeZone(); const today = calendarDayMs(assetDateAt(now(), zone)) ?? 0;
+    return openIds('task', 'due_at>? AND due_at<?', after, today + (TASKS_AHEAD_DAYS + 2) * DAY).flatMap((id) => {
+      const task = readOpen('task', id);
+      if (task?._kind !== 'task' || task.due_at === undefined || task.pursuit_ids?.some((each) => listed.has(each)) === true) return [];
+      const due = dueDayIso(task.due_at) ?? assetDateAt(task.due_at, zone);
+      const days_left = Math.round(((calendarDayMs(due) ?? today) - today) / DAY);
+      return days_left <= TASKS_AHEAD_DAYS ? [{ task, due, days_left }] : [];
+    }).sort((a, b) => a.due.localeCompare(b.due) || a.task.created_at - b.task.created_at || a.task.id.localeCompare(b.task.id))
+      .slice(0, TASKS_AHEAD_MAX)
+      .map(({ task, due, days_left }) => ({ ref: { collection: 'task', id: task.id }, title: taskTitle(task.title), due, days_left }));
+  };
   const place = (value: string | undefined): SituationPlace | undefined => value?.trim()
     ? deps.place?.(value) ?? { key: `label:${value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('en')}`, name: value.trim() } : undefined;
   const scope = (item: SituationFact, source_key: string, own?: Sphere): SituationFact => {
     const sphere = deps.sphere?.(item.ref, source_key) ?? own; return sphere ? { ...item, sphere } : item;
   };
   const span = (date: number) => { const due = dueSpan(date, deps.timeZone()); return { from: due.start, to: due.end }; };
+  /** Who has a lent thing. One the owner keeps out of what Recued brings up, or who is no longer on file, is not named. */
+  const borrowerOf = (id: string): { id: string; name: string } | undefined => {
+    const contact = deps.contacts?.getByContactIdResolved(id) ?? deps.contacts?.get(id);
+    return contact && !contactExcludedFromProactive(contact) ? { id, name: contact.name ?? contact.email } : undefined;
+  };
+  /** Chat's own block (`prefetch`) takes in every line that has a word of the message, and "back" is an everyday word. */
+  const loanTitle = (query: SituationQuery, thing: string, borrower?: string): string => query.surface === 'prefetch'
+    ? `Lent ${borrower === undefined ? 'out' : `to ${borrower}`} · ${thing}` : `Due back${borrower === undefined ? '' : ` from ${borrower}`} · ${thing}`;
   // §6.3 — a place names an item by its resolved key, or a chat message by the
   // resolved name's every word. Each distinct label resolves once per read.
   const placeNamed = (query: SituationQuery): ((label: unknown) => boolean) | null => {
@@ -209,6 +289,7 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
   };
   const source = (collection: string, read: SituationSource['read'], grant_collection?: string): SituationSource => ({
     id: collection, collection, verb_op: situationSourceReadOp(collection)!, ...(grant_collection ? { grant_collection } : {}), read,
+    ...(COVERS[collection] !== undefined ? { covers: COVERS[collection] } : {}),
   });
   const workFacts = (rows: WorkEntity[], query: SituationQuery): SituationFact[] => {
     // Only commitments carry questions, so the other work sources skip the read.
@@ -294,8 +375,8 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       if (query.changed_since !== undefined) add('updated_at>?', query.changed_since);
       // A day's due starts at local midnight, up to a day from its stored instant.
       // A chat message keeps only what it names, so it seeds nothing by date.
-      const timed = query.surface !== 'prefetch';
-      if (kind === 'task') { if (timed) add('due_at<=?', window.to + DAY); add(IN('assigned_contact_id'), persons); add(IN('parent_project_id'), ids(query.subjects ?? [], 'project')); }
+      const timed = query.surface !== 'prefetch'; const tasksTo = tasksListedTo(query);
+      if (kind === 'task') { if (tasksTo !== undefined) add('due_at<=?', tasksTo); add(IN('assigned_contact_id'), persons); add(IN('parent_project_id'), ids(query.subjects ?? [], 'project')); }
       else if (kind === 'note') add(`EXISTS (SELECT 1 FROM json_each(related_contact_ids) WHERE ${IN('value')})`, persons);
       else if (kind === 'commitment') {
         add(IN('counterparty_contact_id'), persons);
@@ -318,7 +399,7 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
   });
   const sources: SituationSource[] = (['task', 'note', 'commitment', 'booking'] as const).map(kind => ({
     ...source(kind, async (query, signal, _context, only) => workFacts(only ? [...only].flatMap(id => readOpen(kind, id) ?? []) : await rowsOf(kind, signal), query)),
-    index: workIndex(kind) }));
+    index: workIndex(kind), ...(kind === 'task' ? { ahead: tasksAhead } : {}) }));
   const pendingReminders = deps.db.prepare("SELECT reminder_id FROM reminders WHERE state='pending' AND (at<=? OR updated_at>?)");
   const reminderTexts = deps.db.prepare("SELECT reminder_id,text FROM reminders WHERE state='pending'");
   sources.push({ ...source('reminder', (_query, _signal, _context, only) => (only ? [...only].flatMap(id => deps.reminders.get(id) ?? []).filter(row => row.state === 'pending')
@@ -467,12 +548,61 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
     // 2026-12-12 (D-342 §64) — a peek (`peekPursuitSteps`) marks the steps this read would and takes nothing: no review, no
     //   step offered, no smaller goal. It asks only whether a step is due.
     const peek = context?.peekPursuitSteps === true;
+    // 2026-12-16 (D-342 §84; the owner: "yes go ahead") — what moves a pursuit's steps off their floor: its milestones
+    //   ahead, its own date, and where it stands against its number (`pursuitStepScale`), as its page and the evening
+    //   read them. 2026-12-21 (D-342 §95) — read once a pursuit, for its step, its break, its milestone idea's and its
+    //   step's size.
+    const scales = new Map<string, StepScale | undefined>();
+    const scaleOf = (asset: Asset): StepScale | undefined => {
+      if (scales.has(asset.id)) return scales.get(asset.id);
+      const last_done = lastDoneOf.get(asset.id); const at = now();
+      const zone = deps.timeZone(); const progress = deps.work.assetReadingHistory(asset.id, 'progress', 10_000);
+      const pace = pursuitPace(asset, { history: progress, ...(last_done !== undefined ? { lastDone: last_done } : {}),
+        now: at, timeZone: zone, unjudged: true });
+      const target_on = typeof asset.dates.target_on === 'string' ? asset.dates.target_on : undefined;
+      // 2026-12-16 (D-342 §84 slice 4) — less a date two noes running ended the last weeks of, as the evening reads it.
+      const scale = pursuitStepScale(asset, { parts: (id) => deps.work.listAssetChildren(id), ...(pace ? { pace } : {}),
+        target_reached: pursuitTargetDone(asset, progress, pursuitDayMs(at, zone)),
+        date_since: steps.dateSince(asset.id, target_on, pursuitDayMs(asset.created_at, zone), pursuitDayMs(at, zone)),
+        noes: pursuitNoDays((scope, limit) => history.listedEpisodes(scope, limit), asset, zone),
+        ...(last_done !== undefined ? { last_done } : {}),
+        checked: (of) => {
+          const check = dateChecks.asked(of);
+          return check ? calendarDayMs(check.day) ?? undefined : undefined;
+        },
+        now: at, time_zone: zone });
+      scales.set(asset.id, scale);
+      return scale;
+    };
+    // Each pursuit offered a step's rhythm, as the morning took it, and the steps it brings from one day to another.
+    const stepCandidates = new Map<string, StepCandidate>();
+    const stepsOf = (id: string): Pick<PursuitPaceInput, 'steps'> => {
+      const candidate = stepCandidates.get(id);
+      return candidate !== undefined ? { steps: (from, to, apart) => stepsBetween(candidate, from, to, apart) } : {};
+    };
+    /** 2026-12-24 (D-342 §102) — what is on record done for a pursuit offered a step, and what makes a break for it. */
+    const sessionsOf = (asset: Asset): Pick<PursuitPaceInput, 'sessions' | 'isBreak'> => {
+      const candidate = stepCandidates.get(asset.id);
+      return candidate === undefined ? {} : { isBreak: (last, next) => stepAfterBreak(candidate, last, next),
+        sessions: pursuitSessions((scope, limit) => history.listedEpisodes(scope, limit), asset, deps.timeZone(),
+          (id) => deps.work.listAssetChildren(id), (ids) => deps.work.listPursuitTasks(ids)) };
+    };
     const review = query.include_pursuits === true && !peek ? milestones.take(offerable.flatMap((asset) => {
       if (pursuitIsMilestone(asset) || !pursuitMilestoneIdeas(asset.settings) || pausedOf.get(asset.id) !== undefined) return [];
       // 2026-12-06 (D-342 §40) — its age, from the first sign of it: when it was made, or its first progress if earlier (one
       //   brought in with years of lessons is no week old). The first idea comes a week after that.
+      // 2026-12-16 (D-342 §84 slice 3) — and what its next idea waits for: a few weeks of sessions, no milestone ahead on its
+      //   path, one set or taken since its last idea, and no break (`pursuitMilestoneFacts`).
+      const last_done = lastDoneOf.get(asset.id); const last_idea = milestones.lastIdea(asset.id);
+      // 2026-12-21 (D-342 §95) — and, on one that comes up, its step scale, for its break as its step reads it.
+      const scale = pursuitCadence(asset.settings) !== undefined ? scaleOf(asset) : undefined;
+      const facts = pursuitMilestoneFacts(asset, { episodes: (scope, limit) => history.listedEpisodes(scope, limit),
+        parts: (id) => deps.work.listAssetChildren(id), tasks: (ids) => deps.work.listPursuitTasks(ids),
+        progress: (id) => deps.work.assetReadingHistory(id, 'progress', 100), ...(last_done !== undefined ? { last_done } : {}),
+        ...(last_idea !== undefined ? { last_idea_at: last_idea.said_at } : {}),
+        ...(scale !== undefined ? { scale } : {}), now: now(), time_zone: deps.timeZone() });
       const candidate = milestoneCandidate(asset, Math.min(asset.created_at, firstProgress(asset)?.as_of ?? asset.created_at), (day) => calendarDayMs(day) ?? undefined,
-        lastDoneOf.get(asset.id));
+        last_done, facts);
       return candidate ? [candidate] : [];
     }), now()) : undefined;
     // Each after its own How often (weekly when unset), in days on the owner's clock; 2026-12-05, on one of its Days of week.
@@ -528,16 +658,46 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       });
       return days.length > 0 ? Math.min(...days) : undefined;
     };
+    // 2026-12-22 (D-342 §39 amended again; the owner chose "Near date first") — its own date, within
+    //   MILESTONE_URGENT_DAYS and still ahead: the date it is to be done by, not a checkpoint on its path.
+    const ownNearOf = (asset: Asset): number | undefined => {
+      const on = typeof asset.dates.target_on === 'string' ? calendarDayMs(asset.dates.target_on) : null;
+      return on !== null && on !== undefined && on >= today && on - today <= MILESTONE_URGENT_DAYS * DAY
+        ? on : undefined;
+    };
+    // 2026-12-22 (D-342 §39 amended a third time; the owner chose "Fix day-before step") — its own date today or
+    //   tomorrow, and not before the first day the run lists (a "tomorrow" Agenda's), for one with no number to
+    //   reach: a race's day is the race, not a date to have it done by.
+    const firstDay = calendarDayMs(assetDateAt(typeof query.time === 'number' ? query.time : query.time.from,
+      deps.timeZone())) ?? today;
+    const lastDayOf = (asset: Asset): 'today' | 'tomorrow' | undefined => {
+      if (typeof asset.dates.target_on !== 'string' || pursuitTargetNumber(asset.attributes) !== undefined
+        || readBodyGoal(asset.settings) !== undefined) return undefined;
+      const on = calendarDayMs(asset.dates.target_on);
+      if (on === null || on === undefined || on < firstDay) return undefined;
+      return on === today ? 'today' : on === today + DAY ? 'tomorrow' : undefined;
+    };
     // 2026-12-08 (D-342 §47) — none with How often Off: the owner took it off.
     const stepIds = query.include_pursuits === true ? (peek ? steps.peekUpTo : steps.takeUpTo)(offerable.flatMap((asset) => {
       const cadence = pursuitCadence(asset.settings);
       if (pursuitIsMilestone(asset) || cadence === undefined || pausedOf.get(asset.id) !== undefined) return [];
-      const last_done = lastDoneOf.get(asset.id); const urgent_on = urgentOf(asset);
+      const last_done = lastDoneOf.get(asset.id); const own_on = ownNearOf(asset);
+      const near = [urgentOf(asset), own_on].filter((on): on is number => on !== undefined);
+      const urgent_on = near.length > 0 ? Math.min(...near) : undefined;
       // 2026-12-11 (D-342 §54) — and the parts counted in it: of it and one of them, the morning offers one a step.
       const counted_parts = pursuitPartsCounted(asset, (id) => deps.work.listAssetChildren(id)).map((part) => part.id);
-      return [{ id: asset.id, every_days: PURSUIT_HOW_OFTEN_DAYS[cadence], days: pursuitDays(asset.settings),
+      // 2026-12-16 (D-342 §84) — and what moves its steps off their floor (`scaleOf`).
+      const scale = scaleOf(asset);
+      const candidate: StepCandidate = { id: asset.id, every_days: PURSUIT_HOW_OFTEN_DAYS[cadence],
+        days: pursuitDays(asset.settings),
         ...(last_done !== undefined ? { last_done } : {}), load: loadOf(asset), ...(urgent_on !== undefined ? { urgent_on } : {}),
-        ...(counted_parts.length > 0 ? { counted_parts } : {}) }];
+        ...(own_on !== undefined ? { own_on } : {}),
+        ...(counted_parts.length > 0 ? { counted_parts } : {}), ...(scale !== undefined ? { scale } : {}) };
+      stepCandidates.set(asset.id, candidate);
+      // 2026-12-24 (D-342 §103) — and the day of its own date, for a best near enough to do the whole of it then.
+      const whole_on = pursuitWholeOn(asset, { history: deps.work.assetReadingHistory(asset.id, 'progress', 10_000), now: now(),
+        timeZone: deps.timeZone(), ...sessionsOf(asset) });
+      return [{ ...candidate, ...(whole_on !== undefined ? { whole_on } : {}) }];
     }), now(), deps.timeZone(), STEPS_A_MORNING) : [];
     /** 2026-12-02 (the year time-lapse) — the review mark, with the idea the pursuit's last review gave and its day on the
      *  owner's clock, so the morning gives a different one: the piano had "Look into a Grade 2 piano exam" four times. */
@@ -556,20 +716,37 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
         }
       }
       reached.sort((a, b) => b[0].localeCompare(a[0]));
-      const mark = { ...(last !== undefined ? { last_idea: last.idea, last_on: assetDateAt(last.said_at, deps.timeZone()) } : {}),
+      // 2026-12-16 (D-342 §84 slice 3) — the idea without its day: the day was the model's, never the owner's ("the May date
+      //   has passed", year 6 c28, of an idea not taken).
+      const mark = { ...(last !== undefined ? { last_idea: milestoneIdeaWithoutDay(last.idea), last_on: assetDateAt(last.said_at, deps.timeZone()) } : {}),
         ...(reached.length > 0 ? { reached: reached.slice(0, 10).map(([, words]) => words) } : {}) };
       return Object.keys(mark).length > 0 ? mark : true;
     };
     /** 2026-11-30 (the owner: "or should there be a spanish (last lesson 1d ago)?") — why the pursuit offered a step is
-     *  due: the How often they chose, and the day they last did it, with how many days ago, on their clock. */
-    const stepDue = (asset: Asset): NonNullable<SituationFact['suggest_step']> => {
+     *  due: the How often they chose, and the day they last did it, on their clock. 2026-12-16 (D-342 §84; the owner:
+     *  "maybe we can simplify to without needing a day count") — no longer how many days ago; after a break
+     *  (`stepAfterBreak`: "we probably need a better restart policy"), that it is a return after one. 2026-12-24 (D-342
+     *  §102) — or by the sizes on record, as its pace reads them (`returning`): what else was kept for it is no session. */
+    const stepDue = (asset: Asset, returning = false): NonNullable<SituationFact['suggest_step']> => {
       const zone = deps.timeZone(); const done = lastDoneOf.get(asset.id);
       // A marked pursuit is never Off: the step candidates leave those out.
       const how = pursuitCadence(asset.settings) ?? 'weekly';
-      if (done === undefined) return { how_often: how };
+      const last_day = lastDayOf(asset); const lastDay = last_day !== undefined ? { last_day } : {};
+      if (done === undefined) return { how_often: how, ...lastDay };
       const day = assetDateAt(done, zone);
-      return { how_often: how, last_done: `${weekdayOf(day)} ${day}`,
-        days_since: Math.round((pursuitDayMs(now(), zone) - pursuitDayMs(done, zone)) / DAY) };
+      // 2026-12-21 (D-342 §95) — a break against the days from its last session to the step due after it.
+      const candidate = stepCandidates.get(asset.id)
+        ?? { every_days: PURSUIT_HOW_OFTEN_DAYS[how], days: pursuitDays(asset.settings) };
+      const back = returning || stepAfterBreak(candidate, pursuitDayMs(done, zone), pursuitDayMs(now(), zone));
+      return { how_often: how, last_done: `${weekdayOf(day)} ${day}`, ...(back ? { after_break: true as const } : {}),
+        ...lastDay };
+    };
+    /** Whether this reader may be told a person's name: the rule an item's `people` are kept by (`personAllowed`, `query.ts`). */
+    const mayName = (id: string): boolean => {
+      const verb = situationSourceReadOp('contact')!;
+      if (!context?.grants.isVerbOpGranted(verb) || !context.grants.isCollectionReadGranted('contact')) return false;
+      if (context.owner || context.all_spheres) return true;
+      const sphere = context.referenceSphere?.({ collection: 'contact', id }); return sphere !== undefined && context.spheres?.includes(sphere) === true;
     };
     const canReadParent = (parent: Asset): boolean => {
       const sphere = deps.sphere?.({ collection: 'asset', id: parent.id }, `work:${parent.source_id}`) ?? parent.sphere_override ?? parent.sphere;
@@ -591,13 +768,45 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       }
       return names;
     };
+    /** 2026-12-24 (D-342 §39 amended a fourth time) — how many steps a near milestone has left, this morning's one of them,
+     *  up to its day: those of the nearest pursuit it is part of that has a step this morning. None with no such step, or
+     *  with its day gone by or more than {@link MILESTONE_URGENT_DAYS} off. The request had left near to the model, which
+     *  took a form due in 41 days as "not near", and in 27, with four and three weekly steps left: it closed unsent. */
+    const stepsLeftTo = (asset: Asset, daysLeft: number): number | undefined => {
+      if (daysLeft < 0 || daysLeft > MILESTONE_URGENT_DAYS) return undefined;
+      const seen = new Set([asset.id]);
+      for (let id = asset.belongs_to; id && !seen.has(id);) {
+        seen.add(id);
+        const candidate = stepIds.includes(id) ? stepCandidates.get(id) : undefined;
+        if (candidate !== undefined) return 1 + stepsBetween(candidate, today, today + daysLeft * DAY);
+        const parent = deps.work.readAsset(id);
+        if (!parent || parent.class_id !== PURSUIT_CLASS_ID || parent.deleted_at != null) return undefined;
+        id = parent.belongs_to;
+      }
+      return undefined;
+    };
+    const offers: Array<{ asset: Asset; item: SituationFact; offer: { later_date: string } | { offer_smaller: true } }> = [];
+    /** 2026-12-24 (D-342 §102) — the offers this morning makes, once it is read: each target and date's one offer. After a
+     *  bad night, a state of the body the read lists (`bodyAsksEasy`), the request gives none ("one gentle step … and no
+     *  offer"), so none is taken: until then such a morning used it up. */
+    const settleOffers = (): void => {
+      if (result.some(bodyAsksEasy)) return;
+      for (const { asset, item, offer } of offers) {
+        if (item.pace !== undefined && paceOffers.take(asset.id, paceOfferSignature(asset), now())) item.pace = { ...item.pace, ...offer };
+      }
+    };
     const add = (asset: Asset): void => {
       if (!['active', 'lent'].includes(asset.status)) return;
       const subject = { collection: 'asset', id: asset.id };
       const base = fact(subject, asset.name, 'asset', asset.updated_at);
       base.subjects = [subject]; base.people = asset.holder_contact ? [asset.holder_contact] : [];
       // Every item this asset produces carries its own fields, whatever its class.
-      base.details = situationAssetDetails(asset, goalProgressOf(asset));
+      // 2026-12-24 (D-342 §39 amended a fourth time) — a pursuit's texts in full where this morning asks something of it, a
+      //   step or a milestone idea, or a date is near. Cut at 200 characters, Where I am hid "Still to do: page, reference,
+      //   form, sending it" 13 days before the form was due, and "No running until Saturday 11 May" after a sprain: its
+      //   step on 6 April was "a slow jog or a brisk walk".
+      base.details = situationAssetDetails(asset, goalProgressOf(asset),
+        stepIds.includes(asset.id) || asset.id === review || stepCandidates.get(asset.id)?.urgent_on !== undefined);
       if (query.surface === 'tool' || query.surface === 'prefetch' && context?.citeAssetDetails === true) rememberAssetDetailsRead(asset, base.details, now());
       if (isTravelDocument(asset)) base.travel_document = {
         ...(asset.holder_contact ? { holder: asset.holder_contact } : {}), issued_on: asset.dates.issued_on, expires_on: asset.dates.expires_on,
@@ -638,6 +847,18 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
         if (clock.question) item.missing = true;
         result.push(scope(item, `work:${asset.source_id}`, asset.sphere_override ?? asset.sphere));
       }
+      // 2026-12-25 — what is lent out has a day of its own: the one it is due back, and until its return is recorded. What
+      //   went out with its kit is due back with it, on the kit's line. Nothing had said so on the day.
+      const loan = asset.status === 'lent' ? openAssetLoan(deps.db, asset.id) : undefined;
+      const back = loan?.due_on ? calendarDayMs(loan.due_on) : null;
+      if (loan?.due_on && back !== null) {
+        // Named by the loan: "Not needed" to this one leaves the next one of the same thing in Today.
+        const person = borrowerOf(loan.borrower_id); const when = span(back); const ref = { ...subject, field: `loan.${loan.id}` };
+        result.push(scope({ ...base, ref, kind: ASSET_LOAN_KIND,
+          title: loanTitle(query, asset.name, person && mayName(person.id) ? person.name : undefined),
+          people: person ? [person.id] : [], when, when_day: loan.due_on, act_by: when.from, evidence: [ref] },
+        `work:${asset.source_id}`, asset.sphere_override ?? asset.sphere));
+      }
       // D-339 slice 17 — a reading outside the owner's own range is a state, as the summary's are: shown while
       // it holds, at the top of Today and in the daily stream. Worked out on this read, never written.
       if (asset.class_id === BODY_CLASS_ID) {
@@ -662,17 +883,25 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
         //   Friday gave the piano one, "Christmas is in 8 days", in answers of 244 s and 188 s. Replayed, 8 answers a day:
         //   4 and 4 such steps listed, 0 and 0 not, with as many lines for the day's own items and shorter answers.
         if (stepIds.length === 0 && review === undefined) return;
-        const recorded = recordedDays(asset.id, pursuitPauseLiftedAt(asset.settings));
+        // 2026-12-22 (D-342 §39 amended again) — in full while a date is near: replayed on case 1's mornings
+        //   (deepseek-flash), the degree's step asked the tutor for the reference 0 of 3 → 6 of 6 on 22 April, and 4
+        //   of 4 on the 29th.
+        const recorded = recordedDays(asset.id, pursuitPauseLiftedAt(asset.settings),
+          stepCandidates.get(asset.id)?.urgent_on !== undefined);
         // 2026-11-30 — with its first progress on file, when that is not the progress now: how far, and how fast.
         const first = firstProgress(asset); const progress = asset.readings.progress;
         const since = first && progress && first.as_of < progress.as_of && (first.value !== progress.value || first.unit !== progress.unit)
           ? { value: first.value, unit: first.unit, on: assetDateAt(first.as_of, deps.timeZone()) } : undefined;
         const chain = partOf(asset);
+        // 2026-12-23 (D-342 §96) — its open tasks with a due day, as the owner's switches for reading work and tasks allow.
+        const openTasks = context?.grants.isVerbOpGranted('core.work-entity.read') === true && context.grants.isCollectionReadGranted('task')
+          ? pursuitOpenTasks(asset.id, tasksListedTo(query)) : [];
         // 2026-12-06 (D-342 §39) — a milestone's date, and the days left to it on the owner's clock.
         const milestoneOn = pursuitIsMilestone(asset) && typeof asset.dates.target_on === 'string' && isAssetDate(asset.dates.target_on)
           ? asset.dates.target_on : undefined;
         const daysLeft = milestoneOn === undefined ? undefined
           : Math.round(((calendarDayMs(milestoneOn) ?? 0) - (calendarDayMs(assetDateAt(now(), deps.timeZone())) ?? 0)) / DAY);
+        const stepsLeft = daysLeft === undefined ? undefined : stepsLeftTo(asset, daysLeft);
         // 2026-12-07 (D-342 §42) — on a pursuit offered a step: where it stands against a number to reach by a day, and,
         //   far behind, whether this morning offers a smaller goal or a later date.
         //   2026-12-07 (§42 slice 2) — none the morning it is offered a milestone idea (a goal over a year out can be): replayed,
@@ -680,22 +909,38 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
         // 2026-12-11 (D-342 §56 slice 4, decision 4) — and a best's: what is left and the days left, marked `best`, never judged
         //   or offered smaller. Replayed on a morning of the current build, 6 answers an arm: the step named it 5 of 6 ("0.55 s to
         //   go in 120 days"), never "behind" and no offer, as told by the words for `unknown`; with words of its own, 4 of 6.
-        const pace = !peek && stepIds.includes(asset.id) && asset.id !== review ? pursuitPace(asset, { history: deps.work.assetReadingHistory(asset.id, 'progress', 10_000),
-          lastDone: lastDoneOf.get(asset.id), now: now(), timeZone: deps.timeZone(), unjudged: true }) : undefined;
-        const offerSmaller = pace?.state === 'far_behind'
-          && paceOffers.take(asset.id, paceOfferSignature(asset), now());
-        result.push(scope({ ...base, kind: 'pursuit', ...(recorded ? { recorded } : {}), ...(since ? { progress_since: since } : {}),
+        // 2026-12-18 (D-342 §86) — and, behind or far behind, the size of the bigger step its line asks for (`size`).
+        const read = !peek && stepIds.includes(asset.id) && asset.id !== review ? pursuitPace(asset, { history: deps.work.assetReadingHistory(asset.id, 'progress', 10_000),
+          lastDone: lastDoneOf.get(asset.id), now: now(), timeZone: deps.timeZone(), unjudged: true, size: true,
+          // 2026-12-21 (D-342 §95) — over the steps that come before its date, as the morning brings them.
+          ...stepsOf(asset.id),
+          // 2026-12-24 (D-342 §102) — and what is on record of it, for the way back after a long break.
+          ...sessionsOf(asset) }) : undefined;
+        const { returning, later_date, ...pace } = read ?? {};
+        // 2026-12-24 (D-342 §103) — on a goal's own day, a return after a break has its mark alone: given what was left, 2
+        //   of 7 replayed mornings asked for that much.
+        const paced = read !== undefined && !(returning === true && read.days_left === 0);
+        const step = stepIds.includes(asset.id) ? stepDue(asset, returning) : undefined;
+        const item = scope({ ...base, kind: 'pursuit', ...(recorded ? { recorded } : {}), ...(since ? { progress_since: since } : {}),
           ...(asset.id === review ? { review_milestone: reviewMark(asset.id) } : {}),
           // 2026-12-12 (D-342 §57; the owner: "the role of recued is to be the glue, and leave the decisions to the model &
           //   user") — the marks carry no order. The host keeps the turns (which two are due); which fits the day, or
           //   none, is the model's. With an order, the order won: after a short night it gave the climb marked 1 in 6 of 8
           //   mornings and the book marked 2 in none, and 4 of 8 even when told to give "the one that best suits a tired
           //   day, whatever its order". With none, the book in 16 of 16, whichever was listed first.
-          ...(stepIds.includes(asset.id) ? { suggest_step: stepDue(asset) } : {}),
-          ...(pace ? { pace: { ...pace, ...(offerSmaller ? { offer_smaller: true as const } : {}) } } : {}),
+          ...(step ? { suggest_step: step } : {}),
+          ...(paced ? { pace: pace as NonNullable<SituationFact['pace']> } : {}),
           ...(chain.length > 0 ? { part_of: chain } : {}),
-          ...(milestoneOn !== undefined && daysLeft !== undefined ? { milestone: { on: milestoneOn, days_left: daysLeft } } : {}) },
-          `work:${asset.source_id}`, asset.sphere_override ?? asset.sphere));
+          ...(milestoneOn !== undefined && daysLeft !== undefined
+            ? { milestone: { on: milestoneOn, days_left: daysLeft, ...(stepsLeft !== undefined ? { steps_left: stepsLeft } : {}) } }
+            : {}),
+          ...(openTasks.length > 0 ? { open_tasks: openTasks } : {}) },
+          `work:${asset.source_id}`, asset.sphere_override ?? asset.sphere);
+        result.push(item);
+        // 2026-12-24 (D-342 §102) — a later date where its own no longer fits a pursuit coming back from a break, or §42's
+        //   offer; none on a return after a break, when the request gives none.
+        const offer = later_date !== undefined ? { later_date } : read?.state === 'far_behind' ? { offer_smaller: true as const } : undefined;
+        if (offer !== undefined && step?.after_break !== true) offers.push({ asset, item, offer });
       }
       else if (result.length === beforeRules) result.push(scope(base, `work:${asset.source_id}`, asset.sphere_override ?? asset.sphere));
     };
@@ -712,6 +957,7 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       for (const raw of page) add(deps.work.readAssetEffective(raw.id, canReadParent)!);
       cursor = page.at(-1)!.id; await check(result.length, signal);
     }
+    settleOffers();
     return result;
   });
   // §6.3 — the stored act-by finds what is due; names, holders and changes
@@ -720,6 +966,7 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
   // Rule titles and own place labels come from the clock index, current for
   // every evaluated asset; the unevaluated ones are read whatever they say.
   const holders = deps.db.prepare(`SELECT id FROM ${ASSET_TABLE} WHERE holder_contact=?`);
+  const lentOut = assetsLentOut(deps.db);
   const pursuits = deps.db.prepare(`SELECT id FROM ${ASSET_TABLE} WHERE class_id=? AND status IN ('active','lent')
     AND deleted_at IS NULL AND sync_state IN ('live','stale_unreachable')`);
   const changed = deps.db.prepare(`SELECT id FROM ${ASSET_TABLE} WHERE updated_at>?`);
@@ -731,11 +978,13 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
   assets.textMatcher = query => {
     const text = situationText(query); const types = readAssetTypeSearchTerms(deps.db); const rules = clocks.ruleTitles();
     const terms = new Map<string, string>(); const hits = new Map<string, number>(); const candidates = new Set<string>();
+    const lent = new Set(lentOut.all());
     for (const row of assetNames.all() as Array<{ id: string; name: string; class_id: string | null; terms: string }>) {
       const hints = [...(types.get(row.class_id ?? '') ?? []), ...assetSearchTermsFromJson(row.terms)].join(' ');
       terms.set(row.id, hints);
       hits.set(row.id, text.hits(hints));
-      if (text.title(`${row.name} ${hints}`) || rules.get(row.id)?.some(title => text.title(`${title} · ${row.name} ${hints}`))) candidates.add(row.id);
+      if (text.title(`${row.name} ${hints}`) || rules.get(row.id)?.some(title => text.title(`${title} · ${row.name} ${hints}`))
+        || lent.has(row.id) && text.title(`${loanTitle(query, row.name, borrowerOf(openAssetLoan(deps.db, row.id)!.borrower_id)?.name)} ${hints}`)) candidates.add(row.id);
     }
     // Search metadata must remain usable when the bounded model projection
     // omits an array, a long string, or all of an asset's details.
@@ -747,14 +996,16 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
     seed: (query, people) => {
       const window = typeof query.time === 'number' ? { from: query.time, to: query.time } : query.time;
       const unevaluated = clocks.unevaluated(deps.timeZone());
-      const ids = new Set(query.surface === 'prefetch' ? unevaluated : clocks.candidates({ ...window, now: now(), zone: deps.timeZone() }));
+      const ids = new Set(query.surface === 'prefetch' ? unevaluated : [...clocks.candidates({ ...window, now: now(), zone: deps.timeZone() }),
+        // A day past the window: no zone is further from UTC, and one named too many is left out by its own day.
+        ...lentOut.dueBy(new Date(Math.min(window.to + 86_400_000, LAST_DATE)).toISOString().slice(0, 10))]);
       const named = placeNamed(query);
       if (named) {
         const roots = [...clocks.places().filter(row => row.places.some(named)).map(row => row.asset_id), ...unevaluated];
         if (roots.length) for (const row of descendants.all(JSON.stringify([...new Set(roots)])) as { id: string }[]) ids.add(row.id);
       }
       for (const ref of query.subjects ?? []) if (ref.collection === 'asset') ids.add(ref.id);
-      for (const person of people) for (const row of holders.all(person) as { id: string }[]) ids.add(row.id);
+      for (const person of people) for (const id of [...(holders.all(person) as { id: string }[]).map(row => row.id), ...lentOut.to(person)]) ids.add(id);
       if (query.changed_since !== undefined) for (const row of changed.all(query.changed_since) as { id: string }[]) ids.add(row.id);
       // D-342 §5 — the owner's active pursuits, whatever the window: they have no clock to find them by.
       if (query.include_pursuits === true) for (const row of pursuits.all(PURSUIT_CLASS_ID) as { id: string }[]) ids.add(row.id);
@@ -779,8 +1030,25 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       return row && row.subject_kind !== 'occasion' ? [row.asset_id] : [];
     }),
   };
+  /** 2026-12-25 — the pursuits still worked toward whose own date is one of these days (`SituationSource.targetDays`). */
+  assets.targetDays = ({ first, last }) => (pursuits.all(PURSUIT_CLASS_ID) as { id: string }[]).flatMap(({ id }) => {
+    const asset = deps.work.readAsset(id); const on = asset?.dates.target_on;
+    if (!asset || typeof on !== 'string' || !isAssetDate(on) || on < first || on > last) return [];
+    const parent = pursuitIsMilestone(asset) && asset.belongs_to !== undefined ? deps.work.readAsset(asset.belongs_to) : undefined;
+    const of = parent && parent.deleted_at == null ? parent : undefined;
+    return [{ ref: { collection: 'asset', id }, pursuit: asset.name, on, ...(of ? { of: { ref: { collection: 'asset', id: of.id }, name: of.name } } : {}),
+      ...(asset.settings.sensitive === true || of?.settings.sensitive === true ? { private: true as const } : {}) }];
+  }).sort((a, b) => a.on.localeCompare(b.on) || a.pursuit.localeCompare(b.pursuit) || a.ref.id.localeCompare(b.ref.id));
   sources.push(assets);
-  const calendar = source('calendar', async (_query, signal, _context, only) => {
+  /** How long ago an event may have ended and still be read: a day, or back to the first day the tool asks about.
+   *  ⛔ Until 2026-12-25 always a day, whatever was asked: "what was on last Tuesday" came back empty, and "yesterday"
+   *  without its morning, though this read said a past span returns what ended in it (2026-10-23e). */
+  const eventsEndedAfter = (query: SituationQuery): number => {
+    const from = typeof query.time === 'number' ? query.time : query.time.from;
+    return ((query.surface ?? 'tool') === 'tool' ? Math.min(now(), from) : now()) - DAY;
+  };
+  const calendar = source('calendar', async (query, signal, _context, only) => {
+    const endedAfter = eventsEndedAfter(query);
     const result: SituationFact[] = [];
     const add = (slug: string, row: CalendarRowSnapshot): void => {
       if (row.hot.status === 'cancelled') return;
@@ -800,11 +1068,11 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       const tables = new Map(deps.calendars().map(source => [source.slug, source.table]));
       for (const id of only) {
         const colon = id.indexOf(':'); const row = colon > 0 ? tables.get(id.slice(0, colon))?.getByRecordId(id.slice(colon + 1)) : null;
-        if (row && row.hot.end_at > now() - DAY) add(id.slice(0, colon), row);
+        if (row && row.hot.end_at > endedAfter) add(id.slice(0, colon), row);
       }
       await check(result.length, signal);
     } else for (const source of deps.calendars()) for (let offset = 0; ; offset += PAGE) {
-      const page = source.table.listSnapshots({ end_after: now() - DAY, order_by: 'start_at', offset, limit: PAGE });
+      const page = source.table.listSnapshots({ end_after: endedAfter, order_by: 'start_at', offset, limit: PAGE });
       for (const row of page) add(source.slug, row);
       await check(result.length, signal); if (page.length < PAGE) break;
     }
@@ -816,17 +1084,17 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
     seed: (query, people) => {
       const window = typeof query.time === 'number' ? { from: query.time, to: query.time } : query.time;
       const found = new Set((query.subjects ?? []).filter(ref => ref.collection === 'calendar').map(ref => ref.id));
-      const text = situationText(query); const named = placeNamed(query);
+      const text = situationText(query); const named = placeNamed(query); const endedAfter = eventsEndedAfter(query);
       for (const source of deps.calendars()) {
         for (const filter of [...(query.surface !== 'prefetch' ? [{ start_until: window.to + DAY + 1 }] : []),
           ...(query.changed_since !== undefined ? [{ modified_since: query.changed_since }] : [])]) {
           for (let offset = 0; ; offset += PAGE) {
-            const page = source.table.listSnapshots({ end_after: now() - DAY, ...filter, order_by: 'start_at', offset, limit: PAGE });
+            const page = source.table.listSnapshots({ end_after: endedAfter, ...filter, order_by: 'start_at', offset, limit: PAGE });
             for (const row of page) found.add(`${source.slug}:${row.record_id}`);
             if (page.length < PAGE) break;
           }
         }
-        if (query.text?.trim() || named || people.size) for (const line of source.table.situationLines(now() - DAY, people.size > 0)) {
+        if (query.text?.trim() || named || people.size) for (const line of source.table.situationLines(endedAfter, people.size > 0)) {
           if (query.text?.trim() && text.title(line.summary) || named?.(line.location) || line.attendees.some(email => people.has(email))) found.add(`${source.slug}:${line.record_id}`);
         }
       }

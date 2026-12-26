@@ -223,8 +223,8 @@ export const parseDataEntityRef = (
   return { collection, entity_id };
 };
 
-/** Trailing per-record sidecar tags — keep in sync with the engine's
- *  `parseAnnotationLinkRef` grammar (`shared-prefetch.ts`). */
+/** Trailing per-record sidecar tags — keep in sync with
+ *  `parseAnnotationLinkRef`'s grammar (`record-refs.ts`). */
 const ANNOTATION_LINK_TAGS = new Set(['annotations', 'links', 'inbound_links']);
 
 /** First path segments that are vendor read-side alias namespaces

@@ -69,6 +69,9 @@ test('Updates rollback glyph keeps the pending command single-flight', async ({ 
   await expect(rollback).toBeVisible();
   await hold(page, 'update.rollback');
   await clickActionGlyph(page, rollback);
+  await expect(rollback).toHaveText('Confirm rollback');
+  expect(await calls(page, 'update.rollback')).toBe(0);
+  await clickActionGlyph(page, rollback);
   await expect(rollback).toHaveText('Rolling back…');
   await expect(rollback).toBeDisabled();
   await clickActionGlyph(page, rollback);
@@ -152,9 +155,9 @@ test('Permission Save glyph submits the chosen policy once and keeps the failed 
   await expect(rules.locator('[data-recued-permissions-create-denied]')).toBeChecked();
 });
 
-for (const [hash, query, taskId] of [
-  ['#settings/server/maintenance', '', 'audit-compaction'],
-  ['#settings/housekeeping', 'housekeeping=ready', 'enrichment.summary'],
+for (const [hash, query, taskId, job] of [
+  ['#settings/server/maintenance', '', 'audit-compaction', 'Audit compaction'],
+  ['#settings/housekeeping', 'housekeeping=ready', 'enrichment.summary', 'Mail summary'],
 ] as const) {
   test(`${taskId} Run and Cancel glyphs preserve review and dispatch the selected task once`, async ({ page }) => {
     await boot(page, query);
@@ -166,7 +169,7 @@ for (const [hash, query, taskId] of [
       } });
       window.__app.setHash(hash);
     }, hash);
-    const trigger = page.getByRole('button', { name: `Run ${taskId} now`, exact: true });
+    const trigger = page.getByRole('button', { name: `Run ${job} now`, exact: true });
     await clickActionGlyph(page, trigger);
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();

@@ -100,6 +100,8 @@ export const NOTIFY_FIRST_CLOSED_NOTES = {
   owner_answered: 'Withdrawn before its time: you answered in the thread yourself. It did not go.',
   taken_over: 'Withdrawn before its time: you took the case over. It did not go.',
   newer_message: 'Withdrawn before its time: the customer wrote again. It did not go.',
+  goal_over: 'Withdrawn before its time: Recued no longer works on the goal it was for. It did not go.',
+  goal_moved_on: 'Withdrawn before its time: the goal it was for no longer needs it. It did not go.',
   stopped_with_all: 'Stopped with the others: you chose Stop all. It did not go.',
   answered_in_chat: 'You answered it in its chat.',
   gone: 'It no longer waits to go.',

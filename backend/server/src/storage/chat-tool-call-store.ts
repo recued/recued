@@ -19,6 +19,8 @@ export interface ChatToolCallSettlement {
   denied?: true;
   /** The call never ran because its approval expired unanswered (`state: 'failed'`). */
   expired?: true;
+  /** The call only looks something up, so its failure changed nothing (`state: 'failed'`). */
+  only_read?: true;
   /** D-410 ruling 22 — it waited for a colleague, and this is how its wait ended. */
   colleague?: ChatToolCallColleague;
 }
@@ -60,12 +62,13 @@ export const settleChatToolCall = (
   // refused record vanishes from every reader rather than reading as not denied.
   const denied = settlement.denied === true ? `, '$.tool_call.denied', json('true')` : '';
   const expired = settlement.expired === true ? `, '$.tool_call.expired', json('true')` : '';
+  const onlyRead = settlement.only_read === true ? `, '$.tool_call.only_read', json('true')` : '';
   // D-410 ruling 22 — the colleague it waited for, and how; only when there was one, for the same reason.
   const colleague = settlement.colleague !== undefined ? `, '$.tool_call.colleague', json(@colleague)` : '';
   db.prepare(`UPDATE chat_messages
     SET metadata_blob = json_set(metadata_blob,
       '$.tool_call.state', @state, '$.tool_call.updated_at',
-      MAX(@ts, COALESCE(json_extract(metadata_blob, '$.tool_call.updated_at'), @ts))${denied}${expired}${colleague})
+      MAX(@ts, COALESCE(json_extract(metadata_blob, '$.tool_call.updated_at'), @ts))${denied}${expired}${onlyRead}${colleague})
     WHERE message_id = @message_id AND session_id = @session_id
       AND role = 'tool' AND json_valid(metadata_blob)
       AND json_extract(metadata_blob, '$.tool_call.state') IN ('running', 'held', 'interrupted')

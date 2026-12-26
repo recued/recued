@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { noticeUiLink } from '../history-handler.js';
 import {
-  aiAutomationCaseLink, aiAutomationCaseNotice, aiAutomationNoticeDelivery, aiAutomationPageLink, aiAutomationUnratedNotice,
+  aiAutomationCaseLink, aiAutomationCaseNotice, aiAutomationNoticeDelivery, aiAutomationPageLink, aiAutomationUnratedNotice, aiAutomationUnworkedNotice,
   sendAiAutomationNotice,
 } from '../serve/compose-ai-automation.js';
 
@@ -36,6 +36,32 @@ describe('D-410 slice 4b — a case\'s notice reads what was read in the words i
     expect(SUPPORT_VARIABLE_WORDS).toMatchObject({
       problem: 'the problem', about: 'about', tried: 'already tried', fix_offered: 'the fix offered',
     });
+  });
+
+  // 2026-12-24 — a tenant's own sentence, read whole, was said as "It's getting worse..".
+  it('what was read ends as its writer ended it, in one full stop; a lead\'s line too', () => {
+    const read = (variables: Record<string, string>) => aiAutomationCaseNotice({
+      ...notice, kind: 'surfaced', because: 'it asks', variables }).text.split('\n').at(-1);
+    expect(read({ problem: 'The tap drips. It\'s getting worse.' })).toBe('What it read: the problem: The tap drips. It\'s getting worse.');
+    expect(read({ problem: 'The tap drips.', about: 'the kitchen. ' })).toBe('What it read: the problem: The tap drips; about: the kitchen.');
+    expect(read({ problem: 'Can you help?' })).toBe('What it read: the problem: Can you help?');
+    expect(aiAutomationCaseNotice({ ...notice, kind: 'lead', because: 'read', variables: { need: 'Oak desks.', scope: '20 units.' } }).text)
+      .toContain('is a lead: Oak desks, 20 units. The automation keeps answering');
+  });
+
+  it('an email from a tenant\'s address that nothing confirmed: whose, why it was a stranger\'s, and where to change that', () => {
+    const tap = { ...notice, title: 'Kitchen tap', kind: 'surfaced' as const, because: 'your notes do not cover what the customer asks',
+      variables: { problem: 'the tap drips' } };
+    const head = '“Kitchen tap” needs you: your notes do not cover what the customer asks. The case is yours now: the automation only'
+      + ' drafts in it until you hand it back.\nWhat it read: the problem: the tap drips.\n';
+    expect(aiAutomationCaseNotice({ ...tap, unconfirmed_tenant: { name: 'Leo Park', unpinned: true } }).text).toBe(head
+      + 'It came from the address of your tenant Leo Park, but this mailbox\'s sender check is not pinned. Recued could not confirm'
+      + ' the sender, so it was handled as a stranger\'s. Pin the check in Connections → Mail, on the mailbox\'s page.');
+    expect(aiAutomationCaseNotice({ ...tap, unconfirmed_tenant: {} }).text).toBe(head
+      + 'It came from the address of one of your tenants, but Recued could not confirm the sender, so it was handled as a stranger\'s.');
+    expect(aiAutomationCaseNotice({ ...notice, kind: 'critical', because: 'the automation rated it Critical', unconfirmed_tenant: { name: 'Leo Park' } }).text)
+      .toBe('“Late parcel” is a Critical case: the automation rated it Critical.\nIt came from the address of your tenant Leo Park, but'
+        + ' Recued could not confirm the sender, so it was handled as a stranger\'s.');
   });
 
   it('D-410 slice 12e, its seventh part: a surfaced case its step did not hand over never says it is the owner\'s now', () => {
@@ -184,6 +210,19 @@ describe('D-410 slice 4b — a notice\'s place, as each channel reads it', () =>
   it('not kept: no extras, so nothing claims a history row that is not there', () => {
     expect(aiAutomationNoticeDelivery({ message, place: chat, publicBaseUrl: 'https://desk.example' }))
       .toEqual({ message: { ...message, link_url: 'https://desk.example/#chat/session/chat%201' }, history_link: 'https://desk.example/#chat/session/chat%201' });
+  });
+
+  it('emails that could not be started: which ones, and that they are the owner\'s to answer', () => {
+    expect(aiAutomationUnworkedNotice([{ subject: 'Opening hours' }], 'Front desk')).toEqual({ title: 'AI automation: an email has no reply',
+      text: 'Your AI automation “Front desk” could not start work on “Opening hours”, so it has no reply. It is yours to answer.' });
+    expect(aiAutomationUnworkedNotice([{}]).text)
+      .toBe('Your AI automation could not start work on an email, so it has no reply. It is yours to answer.');
+    expect(aiAutomationUnworkedNotice([{ subject: 'Opening hours' }, {}, { subject: 'A cake for Friday' }], 'Front desk')).toEqual({
+      title: 'AI automation: emails have no reply',
+      text: ['Your AI automation “Front desk” could not start work on 3 emails, so they have no reply. They are yours to answer:',
+        '- “Opening hours”', '- “A cake for Friday”', 'and 1 more'].join('\n') });
+    expect(aiAutomationUnworkedNotice([{}, {}]).text)
+      .toBe('Your AI automation could not start work on 2 emails, so they have no reply. They are yours to answer.');
   });
 
   it('messages not rated: the automation named when its name can be read, and the advice follows it', () => {

@@ -66,6 +66,7 @@ import {
   type SalesforceSearchDeps,
 } from './_salesforce-search.js';
 import { resolveEngagementTzHint } from '../hubspot/engagement-shared.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Public types
@@ -358,9 +359,10 @@ export const projectEmailMessageEngagementRow = (
   }
   const relatedToId = readSalesforceId(raw.RelatedToId);
   if (relatedToId !== null) meta.related_to_id = relatedToId;
-  const text = typeof raw.TextBody === 'string' ? raw.TextBody : '';
-  const html = typeof raw.HtmlBody === 'string' ? raw.HtmlBody : '';
-  const body = text.length > 0 ? text : html;
+  const body = emailShownText({
+    text: typeof raw.TextBody === 'string' ? raw.TextBody : '',
+    html: typeof raw.HtmlBody === 'string' ? raw.HtmlBody : '',
+  });
   const bodyPreview = pickBodyPreviewShared(body);
   if (bodyPreview !== null) meta.body_preview = bodyPreview;
 

@@ -11,7 +11,8 @@ export const calendarMeetingHref = (value: string | undefined): string | null =>
 
 export const calendarTimeLabel = (at: number, zone: string): string => {
   try {
-    return new Intl.DateTimeFormat(undefined, { timeZone: zone, dateStyle: 'full', timeStyle: 'long' }).format(at);
+    return new Intl.DateTimeFormat(undefined, { timeZone: zone, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+      hour: 'numeric', minute: '2-digit', timeZoneName: 'short', ...(at % 60_000 ? { second: '2-digit' as const } : {}) }).format(at);
   } catch { return `${new Date(at).toISOString()} (event time zone unavailable)`; }
 };
 export const calendarDayLabel = (day: string): string =>

@@ -1,5 +1,5 @@
 import { intakeRequestedItemLabels, type FormResponse } from '@recued/contracts';
-import { escapeHtml } from '@recued/ui-shared';
+import { escapeHtml, clientTimeHtml } from '@recued/ui-shared';
 
 interface FormResponseFieldView {
   readonly name: string;
@@ -65,7 +65,7 @@ export const renderFormResponseVisitorDetails = (note: FormResponse['visitor_det
   const received = new Date(note.received_at);
   return `<section aria-label="Visitor update">
     <h3 class="data-section-title">Visitor update</h3>
-    <p><time datetime="${received.toISOString()}">${escapeHtml(received.toLocaleString())}</time> ·
+    <p>${clientTimeHtml(received)} ·
       ${note.reviewed_at === null ? 'Needs review in Reception Inbox' : 'Reviewed'}</p>
     <p style="white-space: pre-wrap; overflow-wrap: anywhere;">${escapeHtml(note.text)}</p>
   </section>`;

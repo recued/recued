@@ -26,6 +26,11 @@
  *     hard case, and it is behind the injected {@link SpanContinuationResolver}
  *     port rather than guessed here.
  *
+ *     2026-12-25 — when Recued itself carries the turn on with a held call's
+ *     answer (D-337), nothing is guessed: the turn names the one it continues
+ *     ({@link SpanAnchorExplicitContinuation}), and is marked so
+ *     (`SpanCarriedOn`), for the learner to read the two as one job.
+ *
  *  ⛔ **Why a port, and why the default is `undefined`.** At before-turn time we
  *  cannot tell whether the user's new message resumes the pending plan or
  *  starts something unrelated. Guessing wrong in the "continue" direction fails
@@ -45,7 +50,7 @@
  */
 
 import type { Middleware, TurnContext } from '@recued/middleware';
-import type { ExecutionSpanAnchorStore } from './storage/execution-span-anchor-store.js';
+import type { ExecutionSpanAnchorStore, SpanCarriedOn } from './storage/execution-span-anchor-store.js';
 
 export const SPAN_ANCHOR_MIDDLEWARE_ID = 'd214-span-anchor';
 
@@ -64,6 +69,8 @@ export const SPAN_ANCHOR_EXPLICIT_CONTINUATION_STATE_KEY =
 
 export interface SpanAnchorExplicitContinuation {
   origin_turn_id: string;
+  /** Set when Recued carried the turn on (D-337), not the owner's words. */
+  carried_on?: SpanCarriedOn;
 }
 
 /** What the hook remembers across the turns of one stream. `last_turn_id` is
@@ -114,10 +121,9 @@ const readExplicitContinuation = (
   if (raw === undefined || raw === null || typeof raw !== 'object') {
     return undefined;
   }
-  const origin_turn_id =
-    (raw as Partial<SpanAnchorExplicitContinuation>).origin_turn_id;
+  const { origin_turn_id, carried_on } = raw as Partial<SpanAnchorExplicitContinuation>;
   return typeof origin_turn_id === 'string' && origin_turn_id.length > 0
-    ? { origin_turn_id }
+    ? { origin_turn_id, ...(carried_on !== undefined ? { carried_on } : {}) }
     : undefined;
 };
 
@@ -194,6 +200,7 @@ export const createSpanAnchorSource = (
           turn_id: ctx.turn_id,
           root_request_id: explicitOrigin.root_request_id,
           origin_turn_id: explicitOriginTurnId!,
+          ...(explicit?.carried_on !== undefined ? { carried_on: explicit.carried_on } : {}),
           now,
         });
         ctx.state.set(SPAN_ANCHOR_STATE_KEY, {
@@ -202,6 +209,9 @@ export const createSpanAnchorSource = (
         } satisfies SpanAnchorStreamState);
         return;
       }
+      // A turn Recued carried on opens no request: the latest words in its history are another
+      // turn's (a Telegram or email conversation's, whose turns are not anchored).
+      if (explicit?.carried_on !== undefined) return;
 
       // (3) Cross-stream continuation — only when a durable correlation says
       // so. Absent resolver ⇒ falls through to a fresh root (fails safe).

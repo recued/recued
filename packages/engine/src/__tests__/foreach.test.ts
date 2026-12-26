@@ -105,6 +105,23 @@ describe('step-level foreach', () => {
     ]);
   });
 
+  it('prints its entry in a longer text, with a format, and in a map of its own the inner one', async () => {
+    const texts = async (items: unknown[], step: Record<string, unknown>) => {
+      const ctx = mkCtx();
+      ctx.ingredientExecutor = async (_slug, input) => resolveInput(ctx, input).text;
+      const log = await runStep({ id: 'each', foreach: items, ...step } as unknown as Parameters<typeof runStep>[0], ctx);
+      return (log.result as { result: unknown }[]).map(({ result }) => result);
+    };
+    const write = (text: string) => ({ ingredient: 'shared-write', input: { text } });
+    expect(await texts(['ada', 'bo'], write('Dear {{item}},'))).toEqual(['Dear ada,', 'Dear bo,']);
+    expect(await texts([0.5, 1], write('{{item:percent}} of it'))).toEqual(['50% of it', '100% of it']);
+    expect(await texts(['ada'], { transform: 'template', template: 'Dear {{item}},' })).toEqual(['Dear ada,']);
+    expect(await texts([['ada', 'bo'], ['cy']], { transform: 'map', array: '{{item}}', expression: 'Dear {{item}},' }))
+      .toEqual([['Dear ada,', 'Dear bo,'], ['Dear cy,']]);
+    // A condition on the entry is asked for each one, not once for the step, where there is no entry and this one holds.
+    expect(await texts([1, 5], { ...write('{{item}}'), skip_when: '{{item:number}} not_equal 5' })).toEqual([null, 5]);
+  });
+
   it('continue-on-error: a failing iteration does not halt the step', async () => {
     const ctx = mkCtx();
     const executor: IngredientExecutor = async (_slug, input) => {
@@ -345,7 +362,7 @@ describe('a foreach reports how many items it refused', () => {
    *  item written" identical at every surface above the step output. Three
    *  defects shipped in one pack that way, each reporting success having written
    *  nothing. */
-  const mk = async (outcomes: ReadonlyArray<'ok' | 'fail' | 'paused'>) => {
+  const mk = async (outcomes: ReadonlyArray<'ok' | 'fail' | 'paused'>, ingredient = 'shared-write') => {
     const ctx = mkCtx();
     (ctx.stores.step as Record<string, unknown>).arr = outcomes.map((o, i) => ({ id: String(i), o }));
     ctx.ingredientExecutor = async (_slug, input) => {
@@ -355,10 +372,25 @@ describe('a foreach reports how many items it refused', () => {
       return { ok: true };
     };
     return runStep({
-      id: 'write_each', ingredient: 'shared-write',
+      id: 'write_each', ingredient,
       input: { o: '{{item.o}}' }, foreach: '{{step.arr}}',
     } as unknown as Parameters<typeof runStep>[0], ctx);
   };
+
+  it('keeps delivery misses beside the loop count and out of its entries, only for a notification', async () => {
+    const answers = [{ delivered_to: [], failed: ['slack'] }, { delivered_to: ['in_app'], failed: ['slack', 'email'] }];
+    for (const ingredient of ['core-notification-send', 'notification-send', 'read-report']) {
+      let index = 0;
+      const ctx = mkCtx({ ingredientExecutor: async () => answers[index++]! });
+      const items = ['one', 'two'];
+      const log = await runStep({ id: 'send', ingredient, input: {}, foreach: items } as unknown as Parameters<typeof runStep>[0], ctx);
+      expect(log.foreach).toEqual({ items: 2, failed: 0 });
+      expect(log.failed_channels).toEqual(ingredient === 'read-report' ? undefined : ['slack', 'email']);
+      const expected = items.map((item, i) => ({ ok: true, result: answers[i], item }));
+      expect(log.result).toEqual(expected);
+      expect(ctx.stores.step.send).toEqual(expected);
+    }
+  });
 
   it('counts the failures alongside the total', async () => {
     expect((await mk(['ok', 'fail', 'ok', 'fail', 'fail'])).foreach)
@@ -376,6 +408,15 @@ describe('a foreach reports how many items it refused', () => {
   it('counts paused emails separately within the total failures', async () => {
     expect((await mk(['paused', 'paused'])).foreach).toEqual({ items: 2, failed: 2, mail_paused: 2 });
     expect((await mk(['paused', 'fail'])).foreach).toEqual({ items: 2, failed: 2, mail_paused: 1 });
+  });
+
+  it('counts the files a loop of file saves left unsaved, and no other loop’s failures (D-348 §8.7)', async () => {
+    // `core.storage.file.save-to-folder` reaches the engine as its kernel ingredient.
+    expect((await mk(['ok', 'fail', 'ok'], 'file-save-to-folder')).foreach)
+      .toEqual({ items: 3, failed: 1, files_unsaved: 1 });
+    expect((await mk(['fail', 'fail'], 'file-put-ref')).foreach).toEqual({ items: 2, failed: 2, files_unsaved: 2 });
+    expect((await mk(['ok', 'ok'], 'file-save-to-folder')).foreach).toEqual({ items: 2, failed: 0 });
+    expect((await mk(['ok', 'fail'], 'file-move')).foreach).toEqual({ items: 2, failed: 1 });
   });
 
   it('reports zero failures on a clean run, and a clean EMPTY one', async () => {

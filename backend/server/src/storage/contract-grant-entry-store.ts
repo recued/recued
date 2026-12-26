@@ -28,6 +28,8 @@
  *  Spec: D-187 AMENDMENT block; handover
  *  `handover_grant_foundation_slice3_amended.md`. */
 
+import { isRecipeSwitchDecision, type RecipeSwitchDecision } from '@recued/contracts';
+
 import type { ContractStore } from './contract-store.js';
 
 /** The `contract_grant` scope name (a `composite_keys` entry in the contract schema —
@@ -53,7 +55,26 @@ export interface GrantEntryRow {
    *  (door `scope.operation_ids`), owner, or manual row — those are NEVER touched
    *  by {@link ContractGrantEntryStore.clearForSourcePack}. */
   source_pack?: string;
+  /** D-182 §7.2, amended 2026-12-23 — the other packs shared with this agreement that include the entry too
+   *  ({@link packsSharing}). Never without a `source_pack`. */
+  other_packs?: string[];
+  /** D-247 D15.1 — what decided a recipe's switch on the owner's own contract. Nothing
+   *  else carries it: an app's share is told by `source_pack`. */
+  decided_by?: RecipeSwitchDecision;
 }
+
+/** The packs an entry is shared by, from its stored row: each one shared with that agreement that includes it. None for a
+ *  row the owner or a door set. ⛔ Ask this, never `source_pack` alone: that is only the first of them. */
+export const packsSharing = (row: { readonly source_pack?: unknown; readonly other_packs?: unknown } | null | undefined): readonly string[] =>
+  typeof row?.source_pack === 'string'
+    ? [row.source_pack, ...(Array.isArray(row.other_packs) ? row.other_packs.filter((pack): pack is string => typeof pack === 'string') : [])]
+    : [];
+
+/** The same, as a row keeps it. */
+const sharedBy = ([source_pack, ...other_packs]: readonly string[]): Pick<GrantEntryRow, 'source_pack' | 'other_packs'> => ({
+  ...(source_pack !== undefined ? { source_pack } : {}),
+  ...(other_packs.length > 0 ? { other_packs } : {}),
+});
 
 /** Typed accessor over the `contract_grant` scope — the durable backing for the
  *  unified per-contract grant set (the grant resolver + the D-174 R22 transpose UIs
@@ -67,14 +88,17 @@ export interface ContractGrantEntryStore {
    *  to `undefined` too — a corrupt value can never read as a hard error; it falls to
    *  the resolver's defined default (fail-safe). */
   get(contract_id: string, entry_key: string): boolean | undefined;
+  /** The same row whole: when it was set, and what decided it. */
+  getRow(contract_id: string, entry_key: string): GrantEntryRow | undefined;
   /** Pin an entry's grant under a contract — idempotent upsert of
    *  `{ granted, set_at: now[, source_pack] }`. `granted: true` grants, `false` records
    *  an explicit revoke (survives the boot reconcile). `source_pack` (D-182 §7.2) stamps
    *  the row as a pack fan-out grant so {@link clearForSourcePack} can later drop exactly
    *  it; OMIT it for mint-fold / owner / manual writes (they must stay untouched by a pack
-   *  uninstall). Throws on an empty id (a degenerate key the structural gate would reject —
+   *  uninstall). `decided_by` (D-247 D15.1) says what decided one of the owner's own recipe
+   *  switches. Throws on an empty id (a degenerate key the structural gate would reject —
    *  fail loud with a clear error). `now` is epoch-ms. */
-  set(contract_id: string, entry_key: string, granted: boolean, now: number, source_pack?: string): void;
+  set(contract_id: string, entry_key: string, granted: boolean, now: number, source_pack?: string, decided_by?: RecipeSwitchDecision): void;
   /** D-294 — a pack fan-out write: pin the row stamped `source_pack`, UNLESS a row
    *  is already there WITHOUT a stamp. Returns true iff it wrote.
    *
@@ -83,8 +107,11 @@ export interface ContractGrantEntryStore {
    *  minted scope, a customer template's copy — and it outranks a pack-level share.
    *  The fan-out used {@link set}, which replaces the row: an owner's revoke came
    *  back as a grant, and a door's own grant was stamped as the pack's, so the next
-   *  update or uninstall DELETED it. A row another pack stamped is still replaced
-   *  (one stamp per row, as before). */
+   *  update or uninstall DELETED it.
+   *
+   *  A row another pack shares becomes one both share, so removing either leaves the
+   *  other's. Until 2026-12-23 a row had room for one: removing that pack took the
+   *  entry from an app the other was still shared with. */
   setForSourcePack(
     contract_id: string,
     entry_key: string,
@@ -95,12 +122,14 @@ export interface ContractGrantEntryStore {
   /** D-247 — seed a row ONLY when none exists. Returns true iff it wrote.
    *  ⛔ Atomic: `get`-then-`set` races another process and can overwrite an
    *  explicit revoke written between the two calls. */
-  setIfAbsent(contract_id: string, entry_key: string, granted: boolean, now: number): boolean;
+  setIfAbsent(contract_id: string, entry_key: string, granted: boolean, now: number, decided_by?: RecipeSwitchDecision): boolean;
+  /** Copy every row of one agreement to another, whole: the packs that share each, when it was set and what decided it. */
+  copyContract(from_contract_id: string, to_contract_id: string): void;
   /** Clear an entry's row under a contract — subsequent reads fall back to the resolver
    *  default. Idempotent: returns `true` iff a row was removed. */
   clear(contract_id: string, entry_key: string): boolean;
-  /** D-182 §7.2 — clear EVERY row (across all contracts) stamped with this
-   *  `source_pack` — the isolated revoke for the "Install for everyone" op-admission
+  /** D-182 §7.2 — take this pack off EVERY row (across all contracts) it shares, and clear
+   *  the ones no other pack shares — the isolated revoke for the "Install for everyone" op-admission
    *  fan-out. Used at pack uninstall AND as the pre-clean of a reinstall (replace, not
    *  append), so a `for-everyone → for-you` reinstall drops the prior per-door grants.
    *  A row with NO `source_pack` (a mint-fold door grant, an owner/manual row) is NEVER
@@ -114,7 +143,7 @@ export interface ContractGrantEntryStore {
    *  malformed rows so the surface shows only well-formed grants. */
   listForContract(
     contract_id: string,
-  ): Array<{ entry_key: string; granted: boolean; set_at?: number; source_pack?: string }>;
+  ): Array<{ entry_key: string } & GrantEntryRow>;
   /** Every contract that has a row for `entry_key` (grants AND revokes) — the
    *  TRANSPOSE of {@link listForContract} (the topic/op-detail "column" across
    *  contracts, for the D-174 R22 topic-detail UI). `entry_key` is segment 1, not the
@@ -128,12 +157,30 @@ export interface ContractGrantEntryStore {
 
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
 
+const rowFrom = (row: Partial<GrantEntryRow>, granted: boolean): GrantEntryRow => ({
+  granted,
+  ...(typeof row.set_at === 'number' ? { set_at: row.set_at } : {}),
+  ...sharedBy(packsSharing(row)),
+  ...(isRecipeSwitchDecision(row.decided_by) ? { decided_by: row.decided_by } : {}),
+});
+
 /** Wrap a {@link ContractStore} as the `ContractGrantEntryStore`. Stateless — every
  *  call forwards to the shared store handle; safe to construct more than once over the
  *  same store (mirrors `createContractEnrichmentVisibilityStore`). */
 export const createContractGrantEntryStore = (
   contractStore: ContractStore,
 ): ContractGrantEntryStore => {
+  const write = (contract_id: string, entry_key: string, row: GrantEntryRow): void => {
+    if (!contract_id) throw new Error('contract_grant_contract_id_required');
+    if (!entry_key) throw new Error('contract_grant_entry_key_required');
+    if (!isBool(row.granted)) {
+      throw new Error(`contract_grant_granted_invalid: '${String(row.granted)}' — must be a boolean`);
+    }
+    // `contract_grant` is an `override` merge_rule scope (not `tightening_only`), so
+    // `put` runs only the structural value-shape gate + an idempotent upsert keyed on
+    // (scope, segments) — no aggregate loosen-check fires.
+    contractStore.put(CONTRACT_GRANT_SCOPE, [contract_id, entry_key], row);
+  };
   const store: ContractGrantEntryStore = {
     realmDatabase: contractStore.realmDatabase,
     get(contract_id, entry_key) {
@@ -143,8 +190,13 @@ export const createContractGrantEntryStore = (
       const value = row.value as Partial<GrantEntryRow> | null;
       return isBool(value?.granted) ? value.granted : undefined;
     },
+    getRow(contract_id, entry_key) {
+      if (!contract_id || !entry_key) return undefined;
+      const value = contractStore.get(CONTRACT_GRANT_SCOPE, [contract_id, entry_key])?.value as Partial<GrantEntryRow> | null | undefined;
+      return isBool(value?.granted) ? rowFrom(value, value.granted) : undefined;
+    },
 
-    setIfAbsent(contract_id, entry_key, granted, now) {
+    setIfAbsent(contract_id, entry_key, granted, now, decided_by) {
       if (!contract_id) throw new Error('contract_grant_contract_id_required');
       if (!entry_key) throw new Error('contract_grant_entry_key_required');
       if (!isBool(granted)) {
@@ -157,43 +209,32 @@ export const createContractGrantEntryStore = (
       return contractStore.putIfAbsent(
         CONTRACT_GRANT_SCOPE,
         [contract_id, entry_key],
-        { granted, set_at: now } satisfies GrantEntryRow,
+        { granted, set_at: now, ...(decided_by ? { decided_by } : {}) } satisfies GrantEntryRow,
       );
     },
-    set(contract_id, entry_key, granted, now, source_pack) {
-      if (!contract_id) {
-        throw new Error('contract_grant_contract_id_required');
-      }
-      if (!entry_key) {
-        throw new Error('contract_grant_entry_key_required');
-      }
-      if (!isBool(granted)) {
-        throw new Error(`contract_grant_granted_invalid: '${String(granted)}' — must be a boolean`);
-      }
-      // `contract_grant` is an `override` merge_rule scope (not `tightening_only`), so
-      // `put` runs only the structural value-shape gate + an idempotent upsert keyed on
-      // (scope, segments) — no aggregate loosen-check fires. `source_pack` is written only
-      // when provided (a pack fan-out grant); mint-fold / owner / manual writes omit it.
-      contractStore.put(
-        CONTRACT_GRANT_SCOPE,
-        [contract_id, entry_key],
-        {
-          granted,
-          set_at: now,
-          ...(source_pack ? { source_pack } : {}),
-        } satisfies GrantEntryRow,
-      );
+    set(contract_id, entry_key, granted, now, source_pack, decided_by) {
+      // `source_pack` is written only when provided (a pack fan-out grant); mint-fold /
+      // owner / manual writes omit it.
+      write(contract_id, entry_key, {
+        granted,
+        set_at: now,
+        ...(source_pack ? { source_pack } : {}),
+        ...(decided_by ? { decided_by } : {}),
+      });
     },
 
     setForSourcePack(contract_id, entry_key, granted, now, source_pack) {
       if (!source_pack) throw new Error('contract_grant_source_pack_required');
       const existing = contractStore.get(CONTRACT_GRANT_SCOPE, [contract_id, entry_key]);
-      if (
-        existing !== null
-        && (existing.value as Partial<GrantEntryRow> | null)?.source_pack === undefined
-      ) return false;
-      store.set(contract_id, entry_key, granted, now, source_pack);
+      const value = existing?.value as Partial<GrantEntryRow> | null | undefined;
+      if (existing !== null && value?.source_pack === undefined) return false;
+      const packs = value?.granted === granted ? packsSharing(value) : [];
+      write(contract_id, entry_key, { granted, set_at: now, ...sharedBy([...new Set([...packs, source_pack])]) });
       return true;
+    },
+
+    copyContract(from_contract_id, to_contract_id) {
+      for (const { entry_key, ...row } of store.listForContract(from_contract_id)) write(to_contract_id, entry_key, row);
     },
 
     clear(contract_id, entry_key) {
@@ -213,11 +254,15 @@ export const createContractGrantEntryStore = (
       for (const row of rows) {
         if (row.segments.length !== GRANT_ENTRY_SEGMENT_COUNT) continue;
         const value = row.value as Partial<GrantEntryRow> | null;
-        if (value?.source_pack !== source_pack) continue;
+        const packs = packsSharing(value);
+        if (!packs.includes(source_pack)) continue;
         const contract_id = row.segments[0];
         const entry_key = row.segments[ENTRY_KEY_SEGMENT];
         if (!contract_id || !entry_key) continue;
-        if (contractStore.delete(CONTRACT_GRANT_SCOPE, [contract_id, entry_key])) removed += 1;
+        const left = packs.filter((pack) => pack !== source_pack);
+        if (left.length > 0 && isBool(value?.granted)) {
+          write(contract_id, entry_key, rowFrom({ ...value, source_pack: left[0]!, other_packs: left.slice(1) }, value.granted));
+        } else if (contractStore.delete(CONTRACT_GRANT_SCOPE, [contract_id, entry_key])) removed += 1;
       }
       return removed;
     },
@@ -232,21 +277,14 @@ export const createContractGrantEntryStore = (
       // scan returns exactly this contract's rows (the seg_key codec keeps the scan on a
       // `.` boundary, so a contract id `door` never bleeds into `doorway`).
       const rows = contractStore.scan(CONTRACT_GRANT_SCOPE, [contract_id]);
-      const out: Array<{ entry_key: string; granted: boolean; set_at?: number; source_pack?: string }> = [];
+      const out: Array<{ entry_key: string } & GrantEntryRow> = [];
       for (const row of rows) {
         if (row.segments.length !== GRANT_ENTRY_SEGMENT_COUNT) continue;
         const entry_key = row.segments[ENTRY_KEY_SEGMENT];
         if (!entry_key) continue;
         const value = row.value as Partial<GrantEntryRow> | null;
         if (!isBool(value?.granted)) continue;
-        const set_at = value.set_at;
-        const source_pack = value.source_pack;
-        out.push({
-          entry_key,
-          granted: value.granted,
-          ...(typeof set_at === 'number' ? { set_at } : {}),
-          ...(typeof source_pack === 'string' ? { source_pack } : {}),
-        });
+        out.push({ entry_key, ...rowFrom(value, value.granted) });
       }
       // Ascending by entry_key — deterministic surface order.
       return out.sort((a, b) =>

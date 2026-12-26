@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { RecipeDefinition, WebhookConsumerBindingRecord } from '@recued/contracts';
 import { RpcError } from '@recued/contracts';
+import { createKernelAdapter } from '@recued/ingredients';
 
 import {
   makeRecipeSaveHandlers,
@@ -199,6 +200,62 @@ const webhookConsumer = (): {
 };
 
 describe('validateRecipeInline', () => {
+  it('gives the same correction before saving a workflow or writing a task', async () => {
+    const { store, saveCalls } = inMemoryStore();
+    const recipe = recipeWith('task-fields', [{
+      id: 'has_greeting', op: 'core.work-entity.task.create', args: { title: 'Ship', status: '{{config.greeting}}' },
+    }]);
+    const result = validateRecipeInline(recipe);
+    const issue = result.issues.find(i => i.path === 'steps[0].args.status');
+    expect(result.ok).toBe(false);
+    expect(issue).toMatchObject({ severity: 'error', message: expect.stringMatching(/status.*state/) });
+    expect(() => saveRecipeInline({ store }, recipe)).toThrow(issue!.message);
+    expect(saveCalls).toEqual([]);
+
+    const taskCreate = vi.fn(async () => { throw new Error('unexpected write'); });
+    const dispatch = createKernelAdapter({ taskCreate });
+    await expect(dispatch({ slug: 'task-create', risk_tier: 'write', input: { title: 'Ship', status: 'active' }, output: {} }))
+      .rejects.toMatchObject({ code: 'BAD_INPUT', message: issue!.message });
+    expect(taskCreate).not.toHaveBeenCalled();
+  });
+
+  it('refuses a weekly reminder at save and at run instead of setting it just once', async () => {
+    const { store, saveCalls } = inMemoryStore();
+    const once = { text: 'Water the plants', at: '2031-05-02T10:00:00+01:00' };
+    const args = { ...once, repeat: 'weekly' };
+    const recipe = recipeWith('weekly-reminder', [{ id: 'has_greeting', op: 'core.reminder.create', args }]);
+    const refusal = /reminder.*repeat/;
+    expect.soft(() => saveRecipeInline({ store }, recipe)).toThrow(refusal);
+    expect.soft(saveCalls).toHaveLength(0);
+
+    const reminderCreate = vi.fn();
+    const dispatch = createKernelAdapter({ reminderCreate });
+    const call = { slug: 'reminder-create', risk_tier: 'read' as const, input: args, output: {} };
+    await expect(dispatch(call)).rejects.toMatchObject({ code: 'BAD_INPUT', message: expect.stringMatching(refusal) });
+    expect(reminderCreate).not.toHaveBeenCalled();
+    await dispatch({ ...call, input: once });
+    expect(reminderCreate).toHaveBeenCalledWith({ text: once.text, at: Date.parse(once.at), origin: {} });
+  });
+
+  it('refuses a misspelled reminder field at save and at run before applying the rest of the change', async () => {
+    const { store, saveCalls } = inMemoryStore();
+    const args = { reminder_id: 'r1', at: '2031-05-02T10:00:00+01:00', txt: 'Call Jo' };
+    const recipe = recipeWith('change-reminder', [{ id: 'has_greeting', op: 'core.reminder.update', args }]);
+    const correction = /reminder.*txt.*text/;
+    expect.soft(() => saveRecipeInline({ store }, recipe)).toThrow(correction);
+    expect.soft(saveCalls).toHaveLength(0);
+
+    const reminderUpdate = vi.fn(async () => ({ updated: true, message: 'Changed.' }));
+    const dispatch = createKernelAdapter({ reminderUpdate });
+    const call = { slug: 'core-reminder-update', risk_tier: 'write' as const, input: args, output: {} };
+    await expect(dispatch(call)).rejects.toMatchObject({ code: 'BAD_INPUT', message: expect.stringMatching(correction) });
+    expect(reminderUpdate).not.toHaveBeenCalled();
+
+    const { txt, ...rest } = args;
+    await dispatch({ ...call, input: { ...rest, text: txt } });
+    expect(reminderUpdate).toHaveBeenCalledWith({ reminder_id: 'r1', at: Date.parse(args.at), text: 'Call Jo' });
+  });
+
   it('returns { ok: true, issues: [] } for a valid recipe (no throw)', () => {
     const result = validateRecipeInline(validRecipe('valid-recipe'));
     expect(result.ok).toBe(true);
@@ -443,6 +500,28 @@ describe('saveRecipeInline', () => {
     expect(result.op_warnings).toBeDefined();
     expect(result.op_warnings?.some((w) => w.includes('acme.widgets'))).toBe(true);
     expect(saveCalls).toHaveLength(1);
+  });
+
+  it('keeps a recipe that names a contact no recipe reads by name, and says so once, before the op-step notes', () => {
+    const { store, saveCalls } = inMemoryStore();
+    const named = '{{data.contact.ada@example.com.name}}';
+    const recipe = recipeWith('names-a-contact', [
+      { id: 'has_greeting', transform: 'coalesce', values: [named, `Dear ${named}`] },
+      { id: 'read', op: 'acme.widgets.gadget.read', args: {} },
+    ]);
+    const { op_warnings } = saveRecipeInline({ store }, recipe);
+    expect(saveCalls).toHaveLength(1);
+    expect(op_warnings).toEqual([
+      expect.stringMatching(/^\{\{data\.contact\.ada@example\.com\.name\}\} is always empty: .*core\.contact\.resolve/u),
+      expect.stringContaining('acme.widgets'),
+    ]);
+    // The editor's own check says it at each place, and as the check's word only.
+    const { ok, issues } = validateRecipeInline(recipe);
+    expect(ok).toBe(true);
+    expect(issues.filter((issue) => issue.message.includes('is always empty'))).toEqual([
+      { path: 'steps[0].values[0]', message: op_warnings![0], severity: 'warn' },
+      { path: 'steps[0].values[1]', message: op_warnings![0], severity: 'warn' },
+    ]);
   });
 
   it('D-182 — persists a Tier-P op recipe with NO warning when depends_on covers it', () => {

@@ -566,6 +566,40 @@ export const toFtsMatch = (raw: string): string | null => {
   return tokens.map(quoteToken).join(' ');
 };
 
+/** A query written with a capital OR or AND between its terms (`INV-101 OR INV-102`), each side made safe as {@link toFtsMatch}
+ *  does; null when it is not one. For a store that takes FTS5 as written: it does so only until a side has punctuation, an
+ *  invoice number or an address, and every word demanded instead, "or" included, finds nothing. An AI then reads that the
+ *  client never wrote (2026-12-22, two models).
+ *
+ *  What stands in quotation marks stays one phrase. Without that, `Cruz & Co OR "INV-103"` still demanded all of it: the `&` is
+ *  what FTS5 cannot read, and the quotes kept this from helping (2026-12-23).
+ *
+ *  ⛔ No brackets or NOT: what those ask for is not kept by this reading, so they stay as they were. */
+export const toFtsExpression = (raw: string): string | null => {
+  // Every other part is what stood between two quotation marks.
+  const parts = raw.split(/"([^"]*)"/u);
+  const open = parts.filter((_, at) => at % 2 === 0);
+  if (!open.some((part) => /\s(?:OR|AND)\s/u.test(part)) || open.some((part) => /["()]|\sNOT\s/u.test(part))) return null;
+  const sides: string[][] = [[]];
+  parts.forEach((part, at) => {
+    if (at % 2 === 1) {
+      const words = wordTokens(part).map((word) => word.replace(/\*$/u, ''));
+      if (words.length > 0) sides.at(-1)!.push(quoteToken(words.join(' ')));
+      return;
+    }
+    part.split(/\sOR(?=\s)/u).forEach((side, nth) => {
+      if (nth > 0) sides.push([]);
+      sides.at(-1)!.push(...wordTokens(side.replace(/(\s)AND(?=\s)/gu, '$1')).map(quoteToken));
+    });
+  });
+  return sides.some((side) => side.length === 0) ? null : sides.map((side) => side.join(' ')).join(' OR ');
+};
+
+/** A query without the names of an email's fields, as Gmail takes them (`from:billing@acme.example`, `subject: invoice`). The index
+ *  keeps one text for a message, so such a name was one more word to find, and "everything from this client" found nothing
+ *  (2026-12-23). The words asked for stay. */
+export const withoutFieldNames = (raw: string): string => raw.replace(/(^|[\s("])(?:from|to|cc|bcc|subject):\s*(?=\S)/giu, '$1');
+
 /** English function words that carry no retrieval signal in a natural-language
  *  question. Consulted ONLY by the relaxation rungs below — never by
  *  `toFtsMatch`, so the exact rung still demands every word the caller typed.

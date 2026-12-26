@@ -1,8 +1,7 @@
 /** Quiet canvas scale for the Inbox and the two Records lenses. Scoped to
  * Reception so embedded inbox panels keep their host's existing layout. */
 const route = '[data-recued-reception-route]';
-const records = `${route} [data-recued-reception-records]`;
-const responses = `${route} [data-recued-reception-responses]`;
+const recordsRoute = `${route}:has([data-recued-reception-records-section])`;
 const inbox = `${route} [data-recued-reception-inbox-workspace]`;
 const inboxRoute = `${route}:has([data-recued-reception-inbox-workspace])`;
 const review = `${route} [data-recued-reception-inbox-workspace="review"]`;
@@ -64,48 +63,17 @@ ${inbox} .reception-inbox-decision-options .reception-inbox-reason { margin: 0 0
 ${inbox} .reception-inbox-decision-options .reception-inbox-btn { margin-block-end: 6px; }
 ${inbox} .reception-inbox-decision-footer .reception-inbox-detail-actions { margin: 0; padding: 0; border: 0; }
 
-${route} [data-recued-reception-records-section], ${records} .reception-records-shell { min-width: 0; gap: 16px; font-size: 13px; line-height: 1.5; }
-${route} .reception-records-lenses { max-width: 100%; }
-${route} .reception-records-lens, ${records} :is(.reception-records-chip, .reception-records-details-button, .reception-records-action),
-${responses} [data-recued-reception-response-action]:not([data-recued-reception-response-action="open"]),
-${responses} .reception-responses-automation-actions a {
-  min-height: var(--wc-control-h, 40px); padding: 8px 12px; border-radius: var(--wc-radius, 9px); font-size: 12px; line-height: 1.4;
+${recordsRoute} .reception-route-subtitle { display: none; }
+${recordsRoute} :is(.reception-route-header, [data-recued-reception-route-tabs]) { margin-bottom: 8px; }
+@media (min-width: 900px) {
+  ${recordsRoute} { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 22px; }
+  ${recordsRoute} :is(.reception-route-header, [data-recued-reception-route-tabs]) { margin-bottom: 0; }
+  ${recordsRoute} > [data-recued-reception-route-content] { grid-column: 1 / -1; }
 }
-${records} .reception-records-filters { gap: 12px; align-items: start; }
-${records} .reception-records-chipset { min-width: 0; max-width: 100%; flex-wrap: wrap; }
-${records} .reception-records-chip { flex: 1 0 auto; padding-inline: 8px; white-space: nowrap; overflow-wrap: normal; }
-${records} .reception-records-row { min-width: 0; padding: 16px; gap: 12px; border-radius: var(--wc-radius, 9px); }
-${records} .reception-records-row-head { gap: 8px 12px; }
-${records} .reception-records-row-foot { min-width: 0; gap: 8px 16px; align-items: center; overflow-wrap: anywhere; }
-${records} .reception-records-details { gap: 12px; padding-top: 12px; }
-${records} .reception-records-answer { grid-template-columns: 168px minmax(0, 1fr); gap: 8px 16px; }
-${records} :is(.reception-records-error, .reception-records-details-error) { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-${records} .reception-records-action { border: 1px solid var(--border); background: var(--surface); color: var(--fg); }
-
-${responses} { font-size: 13px; line-height: 1.5; gap: 16px; }
-${responses} [data-recued-reception-response-detail] { display: grid; min-width: 0; gap: 16px; }
-${responses} [data-recued-reception-response-action="close"] { justify-self: start; }
-${responses} .reception-responses-header { gap: 12px; }
-${responses} .reception-responses-header h2 { font-size: 16px; }
-${responses} .reception-responses-list { margin: 0; gap: 8px; }
-${responses} .reception-responses-list li { border-radius: var(--wc-radius, 9px); }
-${responses} .reception-responses-list button { padding: 16px; gap: 8px 16px; }
-${responses} .reception-responses-meta, ${responses} .reception-responses-fields {
-  min-width: 0; margin: 0; padding: 16px; gap: 16px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
-}
-${responses} .reception-responses-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-${responses} .reception-responses-fields > div { display: grid; min-width: 0; grid-template-columns: 168px minmax(0, 1fr); gap: 8px 16px; }
-${responses} :is(.reception-responses-meta, .reception-responses-fields) dt { font-size: 12px; font-weight: 600; text-transform: none; letter-spacing: normal; }
-${responses} :is(.reception-responses-meta, .reception-responses-fields) dd { margin: 4px 0 0; overflow-wrap: anywhere; }
-${responses} .reception-responses-fields dd { margin: 0; }
-${responses} h3 { margin: 0; font-size: 14px; }
-${responses} .reception-responses-automation { gap: 16px; padding: 16px; border-radius: var(--wc-radius, 9px); align-items: center; }
 @media (max-width: 640px) {
-  ${route} .reception-inbox-head, ${route} .reception-inbox-list, ${route} .reception-inbox-detail,
-  ${records} .reception-records-row, ${responses} .reception-responses-list button,
-  ${responses} .reception-responses-meta, ${responses} .reception-responses-fields, ${responses} .reception-responses-automation { padding: 12px; }
-  ${records} .reception-records-answer, ${responses} .reception-responses-fields > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  ${responses} .reception-responses-meta { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  ${recordsRoute} [data-recued-reception-route-tabs] { gap: 1px; padding-inline: 2px; justify-content: space-between; }
+  ${recordsRoute} [data-recued-reception-route-tabs] .reception-route-tab { padding-inline: 4px; font-size: 12px; }
+  ${route} .reception-inbox-head, ${route} .reception-inbox-list, ${route} .reception-inbox-detail { padding: 12px; }
   ${route} .reception-inbox-detail-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
 }
 @media (min-width: 900px) {

@@ -323,6 +323,11 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     kind: 'knowledge', group: 'yours', label: 'Your knowledge', items: one<{ n: number }>('SELECT count(*) AS n FROM user_memory').n,
     item_words: 'notes', hold: 'yours' as const,
   }));
+  /** D-419 — the owner's goals, each with its readings and its trail: kept until the owner deletes the goal, on its page. */
+  const goalsKind = (): StorageKindRow | undefined => optional(() => {
+    const { n } = one<{ n: number }>('SELECT count(*) AS n FROM goals');
+    return n > 0 ? { kind: 'goals', group: 'yours', label: 'Your goals', items: n, item_words: 'goals', hold: 'yours' as const } : undefined;
+  });
 
   /** A copy's items, oldest and the last 30 days, from its table: `received_at` is indexed on every
    *  copy but a calendar's, whose table is small. Absent when the table is not there yet. */
@@ -422,7 +427,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     const kinds = [
       ...recordsKinds(since),
       historyKind(since),
-      runsKind(since), readingsKind(since), conversationsKind(since), derivedKind(since), knowledgeKind(),
+      runsKind(since), readingsKind(since), conversationsKind(since), derivedKind(since), knowledgeKind(), goalsKind(),
       webhooksKind(since), visitsKind(since), formPostsKind(since), onceKind(),
       ...gatedKinds(since),
     ].filter((kind): kind is StorageKindRow => kind !== undefined);

@@ -10,6 +10,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import Database from 'better-sqlite3';
+import { createSQLiteCollection } from '../sqlite-collection.js';
 import { describe, expect, it } from 'vitest';
 import type { MemoryListRequest } from '@recued/contracts';
 import { createInMemoryCollection } from '@recued/storage';
@@ -308,6 +310,32 @@ const depsWithUser = (auditRows: AuditEntry[] = []): UserDeps => {
 };
 
 describe('memory.create — owner authorship', () => {
+  it('reconciles a lost note reply across store openings without recreating changed or deleted notes', async () => {
+    const db = new Database(':memory:');
+    const deps = depsWithUser();
+    const open = () => createUserMemoryStore(createSQLiteCollection<UserMemoryRow>(db, 'user_memory'), fakeBlobs(), { db });
+    const request = { kind: 'note', summary: 'Shop hours', body: 'Closed Saturday', note_request_id: '14f0c5e7-8907-49e1-b848-1dd6fce2cc89' };
+    try {
+      deps.userMemoryStore = open();
+      const [saved, retry] = await Promise.all([handleMemoryCreate(deps, request), handleMemoryCreate(deps, request)]);
+      expect(saved).toEqual(retry);
+      deps.userMemoryStore = open();
+      expect(await handleMemoryCreate(deps, request)).toEqual(saved);
+      expect(deps.events).toHaveLength(1);
+      expect((await handleMemoryList(deps, {})).entries.map(e => e.memory_id)).toEqual([saved.memory_id]);
+      await expect(handleMemoryCreate(deps, { ...request, body: 'Open' })).rejects.toMatchObject({code:'conflict'});
+      await expect(handleMemoryCreate(deps, { ...request, kind: 'procedure' })).rejects.toMatchObject({code:'bad_request'});
+      await handleMemoryUpdate(deps, { memory_id: saved.memory_id, body: 'Closed Sunday' });
+      await expect(handleMemoryCreate(deps, request)).rejects.toMatchObject({code:'conflict'});
+      expect((await handleMemoryGet(deps, saved)).body).toBe('Closed Sunday');
+      await handleMemoryDelete(deps, { memory_id: saved.memory_id });
+      await expect(handleMemoryCreate(deps, request)).rejects.toMatchObject({code:'conflict'});
+      expect((await handleMemoryList(deps, {})).entries).toHaveLength(0);
+      const separate = await handleMemoryCreate(deps, { ...request, note_request_id: 'aa9b00bd-8587-4c74-b3bd-f2dd8dc46e77' });
+      expect(separate.memory_id).not.toBe(saved.memory_id);
+    } finally { db.close(); }
+  });
+
   it('stamps user_self server-side, mints an id, and emits memory:user', async () => {
     const deps = depsWithUser();
     const res = await handleMemoryCreate(deps, {

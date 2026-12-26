@@ -56,7 +56,7 @@ describe('D-338 a notification to the owner\'s chat goes out as a notice and is 
     expect(result).toMatchObject({ status: 'ok', result: { message_id: 102 } });
     // A numeric chat id is asked about as the string a chat's binding keeps.
     expect(asked).toEqual([{ vendor: 'telegram', recipient: '3001', token: 'BOT-TOKEN', message: AGENDA }]);
-    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Notice · Agenda · Sat 7 Nov\n\n${AGENDA.text}\n\n${RULE}` });
+    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Notice · Agenda · Sat 7 Nov\n\n${AGENDA.text}\n\n${RULE}`, link_preview_options: { is_disabled: true } });
     expect(recorded).toEqual(['102']);
   });
 
@@ -68,7 +68,7 @@ describe('D-338 a notification to the owner\'s chat goes out as a notice and is 
     await handler(row('slack', { channel_id: 'C1' }), AGENDA, call);
 
     expect(asked).toEqual([{ vendor: 'slack', recipient: 'C1', token: 'xoxb-1', message: AGENDA }]);
-    expect(vendor.sent[0]!.body).toEqual({ channel: 'C1', text: `*Notice · Agenda · Sat 7 Nov*\n${AGENDA.text}\n\n${RULE}` });
+    expect(vendor.sent[0]!.body).toEqual({ channel: 'C1', text: `*Notice · Agenda · Sat 7 Nov*\n${AGENDA.text}\n\n${RULE}`, unfurl_links: false, unfurl_media: false });
     expect(recorded).toEqual(['1730000000.0001']);
   });
 
@@ -81,7 +81,7 @@ describe('D-338 a notification to the owner\'s chat goes out as a notice and is 
 
     // The channel id as the chat's binding keeps it (trimmed), and the link stays the notification's.
     expect(asked).toEqual([{ vendor: 'discord', recipient: '555', token: 'BOT-d', message: { ...AGENDA, link_url: 'https://x.test/today' } }]);
-    expect(vendor.sent[0]!.body).toEqual({ content: `**Notice · Agenda · Sat 7 Nov**\n${AGENDA.text}\n\n${RULE}\nhttps://x.test/today` });
+    expect(vendor.sent[0]!.body).toEqual({ content: `**Notice · Agenda · Sat 7 Nov**\n${AGENDA.text}\n\n${RULE}\nhttps://x.test/today`, flags: 4 });
     expect(recorded).toEqual(['991']);
   });
 
@@ -105,7 +105,7 @@ describe('D-338 every other notification goes as before', () => {
     await handler(row('telegram', { chat_id: 3001 }), AGENDA, call);
 
     expect(prepare).toHaveBeenCalledTimes(1);
-    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Agenda · Sat 7 Nov\n\n${AGENDA.text}` });
+    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Agenda · Sat 7 Nov\n\n${AGENDA.text}`, link_preview_options: { is_disabled: true } });
   });
 
   it('a hook that fails costs the notice, never the notification', async () => {
@@ -116,7 +116,7 @@ describe('D-338 every other notification goes as before', () => {
     const result = await handler(row('telegram', { chat_id: 3001 }), AGENDA, call);
 
     expect(result).toMatchObject({ status: 'ok' });
-    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Agenda · Sat 7 Nov\n\n${AGENDA.text}` });
+    expect(vendor.sent[0]!.body).toEqual({ chat_id: 3001, text: `Agenda · Sat 7 Nov\n\n${AGENDA.text}`, link_preview_options: { is_disabled: true } });
   });
 
   it('a notice the messenger refused is not recorded', async () => {

@@ -24,6 +24,7 @@ import { browserNumericSchema, executeBrowserNumeric, isBrowserCurrencyMarkerRep
 import { BROWSER_DATA_LIMITS, browserDataError, browserDataJson, browserDataSourceIssues, collectionSourceCounts, completeUnscopedBrowserRead, createBrowserDataStore,
   browserDataDocumentsAtAddress, browserDataRows, browserLinkedRead, isBrowserDataDocumentAddress,
   type BrowserDataAccess, type BrowserDataSource, type BrowserDataStore, type BrowserDataValue, type BrowserJsonRowSources,
+  type BrowserTableNextStep,
   type BrowserRowLinks } from './browser-data-store.js';
 
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -595,6 +596,12 @@ interface BrowserDataComputation extends BrowserDataValue {
   join_coverage?: Array<BrowserJoinCoverage & { operation: number }>;
   query_diagnostics?: { issues: BrowserQueryIssue[]; truncated: boolean; note: string };
   filter_branch?: BrowserFilterBranch;
+  /** 2026-12-20 — a literal filter's text, when it matched nothing in one table capture cut short: the row it asks
+   *  for may lie past the capture, and a read can find it on the whole page (`find_past_capture`). */
+  capture_find?: { page: string; find: string };
+  /** 2026-12-21 — and, when the Bridge said where that capture's next rows start, the Act step that reads them
+   *  (`next_rows`). */
+  capture_next?: BrowserTableNextStep;
   group_members?: BrowserGroupMembers;
   enrichment_input?: BrowserEnrichmentSelection | null;
   filtered_enrichment?: NonNullable<BrowserDataFailure['filtered_enrichment']> & { operation: number };
@@ -1477,6 +1484,20 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
     store.keep(scope, saved.value, saved.sources, saved.parents, tableSchema(saved.value), positionalSchema(saved.value),
       { jsonRowSources: saved.jsonRowSources, comparisonIssues: saved.comparisonIssues,
         projectedRowLinks: linksFor(saved.value) }).descriptor.data_ref]));
+  // 2026-12-20 — a literal filter that matched nothing in one table capture cut short: the row it asks for may lie
+  // past the capture's first rows (bench AR64, "Box 1517" in a 2,000-box list: Qwen sent the same table and filter
+  // until the turn was stopped, 0 of 8 right). Its text lets a read search the whole page.
+  const cutTable = !result.descriptor.source_complete && Array.isArray(value) && value.length === 0
+    && sources.length === 1 && sources[0]!.kind === 'table' && sources[0]!.truncated ? sources[0] : undefined;
+  const literal = cutTable === undefined ? undefined
+    : (step.pipeline ?? []).map(browserLiteralFilter).find(filter => filter !== undefined && typeof filter.value !== 'boolean');
+  const findText = literal === undefined ? '' : String(literal.value).trim();
+  // A read's find is text unless it reads as CSS (`dom-adapter.ts` `isFindSelector`): text that opens on a letter or a
+  // digit is never `#…`, `.…` or `[…]`. A tag-led one (`table.x`) still would be; its read refuses it with the reason.
+  const capture_find = cutTable !== undefined && findText.length <= 200 && /^[\p{L}\p{N}]/u.test(findText)
+    ? { page: cutTable.page, find: findText } : undefined;
+  // 2026-12-21 — any filter, not only a literal one: the rows after the capture's are read by the same table step.
+  const capture_next = cutTable?.next_step;
   const [firstOp, nextOp] = step.pipeline ?? [];
   const equality_selection = selected && original?.descriptor.source_complete && result.descriptor.source_complete
     && !step.return && !step.select && (!firstOp?.array || firstOp.array === '$input')
@@ -1495,6 +1516,8 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
   return { ...result, ...(retained.size ? { retained_data } : {}),
     ...(branchValues.length ? { branch_values: Object.fromEntries(branchValues) } : {}),
     ...(equality_selection ? { equality_selection } : {}),
+    ...(capture_find ? { capture_find } : {}),
+    ...(capture_next ? { capture_next } : {}),
     ...(currencyOutput && !step.return && (!step.select || step.select.includes(currencyOutput.field)) ? { currency_output: currencyOutput } : {}),
     ...(enrichmentInput === undefined ? {} : { enrichment_input: enrichmentInput }),
     ...(queryIssues.length || queryIssuesTruncated ? { query_diagnostics: { issues: queryIssues, truncated: queryIssuesTruncated,
@@ -1728,9 +1751,21 @@ function checkRepeatedConcat(options: BrowserDataPipelineOptions, step: BrowserD
     refs.push(op.other.data_ref);
     append.push(op);
   }
-  if (refs.length < 2 || new Set(refs).size !== refs.length) return;
+  if (refs.length < 2) return;
   const { data_ref: source, derived_from } = latest.descriptor;
   const operand = step.source === undefined ? refs.indexOf(source) + 1 : 0;
+  if (new Set(refs).size !== refs.length) {
+    // Identical table snapshots can share one retained ref. Distinct capture
+    // names still matter: neither collapse them nor add an implicit extra copy.
+    if (operand && options.latestIsCapture && latest.descriptor.sources[0]?.kind === 'table') {
+      const names = options.step.pipeline?.slice(0, refs.length).map(op => browserDataAlias(op.other));
+      if (names?.every(Boolean) && new Set(names).size === refs.length) {
+        throw browserDataError('Named inputs share a table snapshot and the implicit starting table is already listed. '
+          + 'Set source to the first intended data_ref and append each remaining input in order, including any intended repeats.');
+      }
+    }
+    return;
+  }
   if (operand === 0) {
     const [parent] = derived_from ?? [];
     if (transform !== 'table.concat' || !parent || derived_from?.length !== 1 || !refs.includes(parent)
@@ -2393,7 +2428,7 @@ const resultSourceDocument = ({ value, descriptor }: BrowserDataValue) => {
   };
 };
 
-export const browserDataResult = (result: BrowserDataValue & Partial<Pick<BrowserDataComputation, 'input_source' | 'join_coverage' | 'numeric_operations' | 'ranking' | 'currency_output' | 'query_diagnostics' | 'filter_branch' | 'group_members' | 'filtered_enrichment' | 'rate_selection' | 'retained_data' | 'branch_values' | 'bound_as'>>,
+export const browserDataResult = (result: BrowserDataValue & Partial<Pick<BrowserDataComputation, 'input_source' | 'join_coverage' | 'numeric_operations' | 'ranking' | 'currency_output' | 'query_diagnostics' | 'filter_branch' | 'capture_find' | 'capture_next' | 'group_members' | 'filtered_enrichment' | 'rate_selection' | 'retained_data' | 'branch_values' | 'bound_as'>>,
   maxChars = Infinity): Record<string, unknown> => {
   const source = resultSourceDocument(result), linked = browserLinkedRead(result);
   const withSource = (answer: Record<string, unknown>) => {
@@ -2416,6 +2451,8 @@ export const browserDataResult = (result: BrowserDataValue & Partial<Pick<Browse
     ...(result.join_coverage ? { join_coverage: result.join_coverage } : {}),
     ...(result.query_diagnostics ? { query_diagnostics: result.query_diagnostics } : {}),
     ...(result.filter_branch ? { filter_branch: result.filter_branch } : {}),
+    ...(result.capture_find ? { capture_find: result.capture_find } : {}),
+    ...(result.capture_next ? { capture_next: result.capture_next } : {}),
     ...(result.group_members ? { group_members: result.group_members } : {}),
     ...(result.filtered_enrichment ? { filtered_enrichment: result.filtered_enrichment } : {}),
     ...(result.rate_selection ? { rate_selection: result.rate_selection } : {}),

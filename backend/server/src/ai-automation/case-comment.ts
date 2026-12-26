@@ -1,7 +1,8 @@
 /** D-410 slice 12g, its second part, its third step — a comment's case's own tools (§7.5, §12 slice 12g; ruling 35).
  *
- *  Its turn reads the thread as Recued keeps it (`case.comment`): each comment in the order it was posted, whose it is
- *  (the owner's, the commenter's who opened the case, another commenter's), its words, and which have no answer yet. No
+ *  Its turn reads the thread as Recued keeps it (`case.comment`): the title of the video it is under, and each comment in
+ *  the order it was posted, whose it is (the owner's, the commenter's who opened the case, another commenter's), its
+ *  words, and which have no answer yet. No
  *  commenter's name goes to the model: their words reach it as this tool's result, which the privacy layer aliases as it
  *  aliases any, never in the turn's own message.
  *
@@ -88,7 +89,7 @@ const commentCaseOf = (deps: CaseCommentCaseDeps, source: ExecutionSource | unde
 const sameAuthor = (a: CommentAuthor | undefined, b: CommentAuthor): boolean =>
   a !== undefined && (a.channel_id !== undefined && b.channel_id !== undefined ? a.channel_id === b.channel_id : a.name === b.name);
 
-/** `case.comment`: the thread, in the order it was posted. */
+/** `case.comment`: the video's title, and the thread in the order it was posted. */
 export const readCaseComment = async (deps: CaseCommentCaseDeps, source: ExecutionSource | undefined): Promise<ChatDispatchResult> => {
   const held = commentCaseOf(deps, source);
   if (held === null) return { ok: false, reason: 'classification_blocked', detail: AI_AUTOMATION_COMMENT_WORDS.not_comment };
@@ -96,6 +97,7 @@ export const readCaseComment = async (deps: CaseCommentCaseDeps, source: Executi
   return {
     ok: true,
     result: {
+      ...(held.life.video_title !== undefined ? { video: held.life.video_title } : {}),
       comments: thread.map((one, i) => ({
         comment: i + 1,
         by: one.by === 'owner' ? 'the owner' : sameAuthor(one.author, held.life.author)
@@ -113,6 +115,22 @@ export const prepareCaseCommentRead = (deps: CaseCommentCaseDeps, source: Execut
   commentCaseOf(deps, source) === null
     ? { ok: false, reason: 'classification_blocked', detail: AI_AUTOMATION_COMMENT_WORDS.not_comment }
     : { ok: true, args: {}, terms: [{ term: 'look_draft' }], settles: '' };
+
+/** A reply to one of the case's comments waits for the owner: asked at its case, or by the pack it goes through. */
+const replyWaits = async (deps: CaseCommentCaseDeps, held: CommentCase, comment_id: string): Promise<boolean> =>
+  deps.waitingAskFor(held.case_id, aiAutomationCommentReplySettles(held.life.connection, held.life.thread_id, comment_id)) !== null
+  || (!held.life.handed_over && (await deps.pendingPackReplies(held)).some((reply) =>
+    reply.reply_to === comment_id && reply.reply_revision === held.life.reply_revision));
+
+/** 2026-12-24 — the comments of a case that have no reply, by their ids: none was posted since, and none waits for the
+ *  owner (a reply answers the newest, for all that has no answer yet). None in a case the owner holds, or a closed one. */
+export const commentsLeftOpen = async (deps: CaseCommentCaseDeps, case_id: string): Promise<readonly string[]> => {
+  const held = deps.caseById(case_id);
+  if (held === null || held.life.playbook !== 'comment' || held.life.closed || held.life.handed_over) return [];
+  const open = (await deps.commentThreadOf(case_id)).flatMap((one) => one.by === 'commenter' && one.unanswered ? [one.comment_id] : []);
+  const newest = open.at(-1);
+  return newest === undefined || await replyWaits(deps, held as CommentCase, newest) ? [] : open;
+};
 
 /** `case.comment_reply`'s preparation, at its case: the text the turn gave, and from the case the thread it goes under and
  *  the comment it answers (its newest from someone other than the owner). `asking`: the call is being asked for, so a
@@ -139,14 +157,12 @@ export const prepareCaseCommentReply = async (
   if (asking && !answering.unanswered) {
     return { ok: false, reason: 'classification_blocked', detail: AI_AUTOMATION_COMMENT_WORDS.answered };
   }
-  if (asking) {
-    const waiting = deps.waitingAskFor(held.case_id, settles) !== null || (!held.life.handed_over
-      && (await deps.pendingPackReplies(held)).some((reply) =>
-        reply.reply_to === answering.comment_id && reply.reply_revision === held.life.reply_revision));
-    if (waiting) return { ok: false, reason: 'classification_blocked', detail: AI_AUTOMATION_COMMENT_WORDS.waiting };
+  if (asking && await replyWaits(deps, held, answering.comment_id)) {
+    return { ok: false, reason: 'classification_blocked', detail: AI_AUTOMATION_COMMENT_WORDS.waiting };
   }
-  // What its ask shows: the comment it answers, and the reply whole.
+  // What its ask shows: the video, the comment it answers, and the reply whole.
   const rows = [
+    ...(held.life.video_title !== undefined ? [{ label: 'Video', value: held.life.video_title }] : []),
     ...(held.life.discord ? [{ label: 'Discord channel', value: held.life.discord.channel_id }] : []),
     { label: held.life.discord ? 'Message' : 'Comment', value: answering.text }, { label: 'Reply', value: text, ai_written: true as const }];
   // A case the owner holds keeps it as a draft: a look, nothing posted (ruling 15).
@@ -314,7 +330,7 @@ export const runCaseCommentReply = async (
   const automation = aiAutomationOf(source);
   // This one write keeps the reviewed target across a pack approval, including a restart. No extra YouTube arguments.
   const comment_reply = { connection, reply_to, ...(held.life.reply_revision !== undefined ? { reply_revision: held.life.reply_revision } : {}) };
-  const marked = source?.channel === 'reactive' && automation?.comment === true
+  const marked = source?.channel === 'reactive' && source.goal === undefined && automation?.comment === true
     ? { ...ctx, execution_source: { ...source, ai_automation: { ...automation, comment_reply } } }
     : ctx;
   const out = await deps.rawOpDispatch(`${OP_TOOL_PREFIX}${op.raw_op_id}`, { connection, ...sent }, marked, {

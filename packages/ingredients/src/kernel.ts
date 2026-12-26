@@ -34,18 +34,22 @@
  *      `shared.*` / `collection.*` methods. Absent paired server
  *      → `server_not_reachable`. */
 
+import { mailSendFailure } from './mail-send-failure.js';
 import { IngredientError, type ResolvedCall } from './types.js';
 import type { Adapter } from './dispatch.js';
 import type { StepMeta } from '@recued/contracts';
 import type { QuoteSignoffReleaseInput, QuoteSignoffReleaseResult } from '@recued/contracts';
-import type { ReminderView } from '@recued/contracts';
+import type {
+  ReminderCreateInput, ReminderCreateResult, ReminderOrigin, ReminderUpdateInput, ReminderUpdateResult, ReminderView,
+} from '@recued/contracts';
+import { checkWorkWriteFields } from './work-entity-input.js';
 import type { AssetCreateInput, AssetUpdateInput, AssetObservationInput } from '@recued/contracts';
 import {
-  parseCsvInspectInput, parseCsvTransformInput,
-  type CsvInspectInput, type CsvInspectResult, type CsvTransformInput, type CsvTransformResult,
+  parseCsvInspectInput, parseCsvFileTransformInput,
+  type CsvInspectInput, type CsvInspectResult, type CsvFileTransformInput, type CsvTransformResult,
   parsePreparePreapproval,
   parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete,
-  type MailDraft,
+  type MailDraft, type MailDraftUpdateRequest,
   normalizeMailSend,
   type PreparePreapproval,
   type PreapprovalResult,
@@ -58,6 +62,14 @@ import {
   MAIL_FACT_LIST_OF,
   type MailFact,
   type MailFactGetResult,
+  MAIL_FORWARD_NOTE_MAX,
+  DOCUMENT_REMINDER_NEW_LINK,
+  type DocumentReminderResult,
+  type DocumentReminderStatus,
+  type MailFileComposeResult,
+  type MailForwardComposeResult,
+  type StoredFileDescription,
+  type MailAttachmentsReadResult,
   type MailFactListInput,
   type MailFactListOf,
   type MailFactThing,
@@ -241,6 +253,17 @@ const withCreateOrigin = <T extends {
   if (stepMeta?.work_entity_write_preadmitted === true) {
     out.work_entity_write_preadmitted = true;
   }
+  return out;
+};
+
+/** 2026-12-25 — an update's handler learns who asks, from the run alone: the owner's own hand is told apart from an automation's
+ *  (`onOwnerDue`). A value the recipe wrote is dropped, as in `withCreateOrigin`. */
+const withUpdateOrigin = <T extends { id: string; origin_execution_source?: ExecutionSource }>(
+  input: T, stepMeta: { execution_source?: ExecutionSource } | undefined,
+): T => {
+  const out = { ...input };
+  delete out.origin_execution_source;
+  if (stepMeta?.execution_source !== undefined) out.origin_execution_source = stepMeta.execution_source;
   return out;
 };
 
@@ -872,7 +895,7 @@ export interface KernelDispatchers {
    *  count and completely different facts — over a customer list, conflating
    *  them answers "no such customer" about a spelling mistake. */
   csvInspect?: (input: CsvInspectInput) => Promise<CsvInspectResult>;
-  csvTransform?: (input: CsvTransformInput, scope: { run_id?: string; step_id?: string }) => Promise<CsvTransformResult>;
+  csvTransform?: (input: CsvFileTransformInput, scope: { run_id?: string; step_id?: string }) => Promise<CsvTransformResult>;
   csvFilter?: (input: {
     record_id?: string;
     slug?: string;
@@ -952,6 +975,14 @@ export interface KernelDispatchers {
   fileSaveToFolder?: (input: { file_id: string; folder: string; name?: string }) => Promise<{
     ok: true; folder: string; path: string; name: string; renamed: boolean; bytes_written: number; message: string;
   }>;
+  /** D-417 slice 2 — backs `file-describe`: one stored file's details by its id
+   *  alone, wherever it is kept. `found: false` when no such file is here. */
+  fileDescribe?: (input: { file_id: string }) => Promise<StoredFileDescription>;
+  /** D-417 — backs `file-scan`: resolves when every one of these stored files is
+   *  clean, scanned now by the scan installed on this server if none has checked
+   *  it. Else it rejects: `FILE_UNAVAILABLE` for a file that is not clean, and
+   *  `NOT_CONFIGURED` when no scan is installed. */
+  fileScan?: (input: { file_ids: readonly string[] }) => Promise<{ clean: true; files: number }>;
   /** D-244 — backs `csv-stats`: per-column summary of one stored CSV, as a
    *  VALUE. Deliberately not the `csvstat` CLI on the stdout-capture arm — that
    *  would hand back a FILE, costing three steps to read a small result — and it
@@ -1468,6 +1499,26 @@ export interface KernelDispatchers {
   mailBodyRead?: (input: { slug: string; record_id: string; max_chars?: number }) =>
     Promise<{ body: string | null; found: boolean; size_bytes: number; truncated: boolean }>;
 
+  /** D-348 slice 1 — backs `mail-forward-compose`: a forward of one email, whole,
+   *  its subject and text as the app's Forward writes them and every file it came
+   *  with, the original checked at its mailbox first. A read: nothing is sent. An
+   *  email it cannot carry whole is refused (`MAIL_FORWARD_UNAVAILABLE`); a mailbox
+   *  that cannot send keeps its own code. */
+  mailForwardCompose?: (input: { slug: string; record_id: string; note?: string; recipient?: string }) =>
+    Promise<MailForwardComposeResult>;
+
+  /** D-348 slice 1 — backs `mail-attachments-read`: the files saved from one
+   *  email, each checked against that email's own mailbox, as the app lists them.
+   *  `found: false` for an email the mailbox does not hold. */
+  mailAttachmentsRead?: (input: { slug: string; record_id: string }) =>
+    Promise<MailAttachmentsReadResult>;
+
+  /** D-417 slice 2 — backs `mail-file-compose`: an email that carries one stored
+   *  file, and whether it already went to `recipient`. A read: nothing is sent. A
+   *  file the email could not carry is refused (`FILE_UNAVAILABLE`). */
+  mailFileCompose?: (input: { file_id: string; subject?: string; message?: string; recipient?: string }) =>
+    Promise<MailFileComposeResult>;
+
   // ── D-239 mail write-back ────────────────────────────────────────
   //
   // The first `data.mail` ops that change a message that already exists.
@@ -1547,16 +1598,7 @@ export interface KernelDispatchers {
   /** D-324 — backs `core.reminder.create`: one reminder, rung once by the
    *  server at `at`. `origin` is stamped by the adapter from `stepMeta`, never
    *  from the step's own args. */
-  reminderCreate?: (input: {
-    text: string;
-    at: number;
-    origin?: { channel?: string; vendor?: string; recipe_id?: string };
-  }) => Promise<{
-    reminder: ReminderView;
-    when: string;
-    quiet_hours_note?: string;
-    confirmation: string;
-  }>;
+  reminderCreate?: (input: ReminderCreateInput & { origin?: ReminderOrigin }) => Promise<ReminderCreateResult>;
   /** D-324 — backs `core.reminder.list`: the waiting ones, soonest first. */
   reminderList?: (input: { include_delivered?: boolean; limit?: number }) => Promise<{
     reminders: ReminderView[];
@@ -1564,14 +1606,7 @@ export interface KernelDispatchers {
     delivered?: ReminderView[];
   }>;
   /** D-324 — backs `core.reminder.update`: a waiting reminder's words or time. */
-  reminderUpdate?: (input: { reminder_id: string; text?: string; at?: number }) => Promise<{
-    updated: boolean;
-    reason?: 'not_found' | 'not_pending';
-    reminder?: ReminderView;
-    when?: string;
-    quiet_hours_note?: string;
-    message: string;
-  }>;
+  reminderUpdate?: (input: ReminderUpdateInput) => Promise<ReminderUpdateResult>;
   /** D-324 — backs `core.reminder.cancel`: withdraws a waiting reminder. */
   reminderCancel?: (input: { reminder_id: string }) => Promise<{
     cancelled: boolean;
@@ -1604,6 +1639,8 @@ export interface KernelDispatchers {
   preapprovalRequest?: (input: PreparePreapproval, meta: StepMeta | undefined) => Promise<PreapprovalResult>;
   mailDraft?: (method: 'create' | 'get' | 'update' | 'delete', input: unknown,
     meta: StepMeta | undefined) => Promise<MailDraft | { deleted: true }>;
+  /** Complete an engine-authored draft change under the caller's update permission. */
+  draftForChange?: (input: Record<string, unknown>, meta: StepMeta) => MailDraftUpdateRequest;
   kitchenDraftImport?: (input: unknown, meta: StepMeta | undefined) => Promise<import('@recued/contracts').KitchenDraftImportReceipt>;
   /** D-402 slice A5 — an AI app's job, kept for its draft, made into a recipe draft that is Recued's. */
   kitchenDraftFromJob?: (input: unknown, meta: StepMeta | undefined) => Promise<import('@recued/contracts').KitchenDraftFromJobReceipt>;
@@ -1797,6 +1834,26 @@ export interface KernelDispatchers {
     step_id?: string;
   }) => Promise<{ notified: boolean; reason?: string }>;
 
+  /** 2026-12-24 — backs `mail-document-reminder-send`: an email about the documents a client still owes, with an upload
+   *  link the server makes for it and puts where the body says `DOCUMENT_REMINDER_LINK_MARK`. `link` is the owner's own,
+   *  for an email that carries that one and no new one.
+   *  ⛔ A link the server makes is never an input and never returned: a recipe, a stored run and an AI see the mark in its
+   *  place. */
+  mailDocumentReminderSend?: (input: {
+    request: string;
+    documents: string[];
+    link?: string;
+    to: string;
+    sender_mail_instance: string;
+    subject: string;
+    body: string;
+    recipe_id?: string;
+    step_id?: string;
+    run_id?: string;
+  }) => Promise<DocumentReminderResult>;
+  /** Backs `mail-document-reminder-status`: whether such a reminder is due. A read. */
+  mailDocumentReminderStatus?: (input: { request: string; documents: string[]; link?: string }) => Promise<DocumentReminderStatus>;
+
   // ── Work-entity recipe reads + D-145 PA3 CRUD dispatcher slots ───
   /** Recipe-callable polymorphic read. `parent_project_id` is exact and is
    *  admitted only for task/project, keeping federation reads scoped before
@@ -1880,6 +1937,8 @@ export interface KernelDispatchers {
     parent_project_id?: string;
     blocks_task_ids?: readonly string[];
     source_extension_blob?: Record<string, unknown>;
+    /** Who asks, from the run (`withUpdateOrigin`). */
+    origin_execution_source?: ExecutionSource;
   }) => Promise<{ task: Task }>;
   taskDelete?: (input: {
     id: string;
@@ -1964,6 +2023,8 @@ export interface KernelDispatchers {
     derivation_confidence?: number;
     blocks_task_ids?: readonly string[];
     blocks_project_ids?: readonly string[];
+    /** Who asks, from the run (`withUpdateOrigin`). */
+    origin_execution_source?: ExecutionSource;
   }) => Promise<{ commitment: Commitment }>;
   commitmentFulfill?: (input: {
     id: string;
@@ -2118,7 +2179,8 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
     dispatchers.assertReadScope?.(slug, call.stepMeta?.execution_source);
     // §5 — a `core-<bare>` kernel alias (e.g. `core-notification-send`) dispatches
     // to the same case as its bare slug; `slug` stays the raw value for error context.
-    switch (stripCorePrefix(slug)) {
+    const operation = stripCorePrefix(slug);
+    switch (operation) {
       case 'approval-workflow-continue': {
         if (!dispatchers.approvalWorkflowContinue) throw new IngredientError('SERVER_NOT_REACHABLE', 'Workflow approvals are unavailable.', { slug });
         const input = call.input as Record<string, unknown>;
@@ -2250,6 +2312,21 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         if (!dispatchers.mailDraft) throw new IngredientError('SERVER_NOT_REACHABLE', 'Saved drafts are unavailable.', { slug });
         const action = stripCorePrefix(slug).slice('mail-draft-'.length);
         const method = action === 'read' ? 'get' : action as 'create' | 'update' | 'delete';
+        if (method === 'update' && call.stepMeta?.keep_draft_fields) {
+          const fields = call.stepMeta.keep_draft_fields;
+          const { keep, content } = call.input;
+          if (!content || typeof content !== 'object' || !Array.isArray(keep)
+            || keep.length !== fields.length || fields.some((key, index) => keep[index] !== key)) {
+            throw new IngredientError('BAD_INPUT', 'The draft fields changed after review.', { slug });
+          }
+          if (!dispatchers.draftForChange) throw new IngredientError('SERVER_NOT_REACHABLE', 'Saved drafts are unavailable.', { slug });
+          const request = dispatchers.draftForChange(call.input, call.stepMeta);
+          const saved = await dispatchers.mailDraft('update', request, call.stepMeta);
+          if (!('content' in saved)) return saved;
+          // Changing a draft does not grant permission to read it. Echo only fields the recipe supplied.
+          const supplied = Object.entries(saved.content).filter(([key]) => Object.hasOwn(content, key));
+          return { ...saved, content: Object.fromEntries(supplied), kept: keep };
+        }
         const parse = { create: parseMailDraftCreate, get: parseMailDraftGet, update: parseMailDraftUpdate, delete: parseMailDraftDelete }[method];
         return dispatchers.mailDraft(method, parse(call.input), call.stepMeta);
       }
@@ -2876,8 +2953,8 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
       }
       case 'csv-transform': {
         if (!dispatchers.csvTransform) throw new IngredientError('SERVER_NOT_REACHABLE', 'CSV operations require a paired server', { slug });
-        let input: CsvTransformInput;
-        try { input = parseCsvTransformInput(call.input); }
+        let input: CsvFileTransformInput;
+        try { input = parseCsvFileTransformInput(call.input); }
         catch (error) { throw new IngredientError('BAD_INPUT', (error as Error).message, { slug }); }
         return dispatchers.csvTransform(input, {
           ...(call.stepMeta?.run_id ? { run_id: call.stepMeta.run_id } : {}),
@@ -3167,6 +3244,22 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           run_id,
         });
       }
+      // D-417 — the virus check a recipe asks for before it uses a file.
+      case 'file-scan': {
+        if (!dispatchers.fileScan) {
+          throw new IngredientError(
+            'SERVER_NOT_REACHABLE',
+            'file-scan unavailable — no paired server or file-scan dispatcher',
+            { slug },
+          );
+        }
+        const { file_ids } = call.input as { file_ids?: unknown };
+        // ⛔ A list that is not one is refused, never read as "no files": that would pass a check nothing was put to.
+        if (!Array.isArray(file_ids) || file_ids.some((id) => typeof id !== 'string' || id.trim().length === 0)) {
+          throw new IngredientError('BAD_INPUT', 'file-scan: file_ids must be a list of file ids', { slug });
+        }
+        return dispatchers.fileScan({ file_ids: (file_ids as string[]).map((id) => id.trim()) });
+      }
       case 'file-set-scan-status': {
         // D-173 P5 (scan-gate part B) — the post-scan write-back. Patches a
         // data.file.received record's scan_status to the scanner verdict. The
@@ -3323,6 +3416,23 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         }
         const input = call.input as { slug: string; path: string };
         return dispatchers.fileStat(input);
+      }
+      case 'file-describe': {
+        if (!dispatchers.fileDescribe) {
+          throw new IngredientError(
+            'SERVER_NOT_REACHABLE',
+            'file-describe unavailable — no paired server or file-describe dispatcher',
+            { slug },
+          );
+        }
+        const input = call.input as { file_id?: unknown; missing?: unknown };
+        if (typeof input.file_id !== 'string' || input.file_id.trim().length === 0) {
+          throw new IngredientError('BAD_INPUT', 'file-describe: file_id is required', { slug });
+        }
+        const refuseGone = refusesMissing(input.missing, slug);
+        const file = await dispatchers.fileDescribe({ file_id: input.file_id.trim() });
+        if (refuseGone && !file.found) throw goneFile(slug);
+        return file;
       }
 
       // D-117 Phase 6 — calendar dispatcher slots. Reads hit the
@@ -4118,14 +4228,17 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
-        const input = call.input as { slug?: unknown; record_id?: unknown };
+        const input = call.input as { slug?: unknown; record_id?: unknown; missing?: unknown };
         if (typeof input.slug !== 'string' || input.slug.length === 0) {
           throw new IngredientError('BAD_INPUT', 'mail-get: slug is required', { slug });
         }
         if (typeof input.record_id !== 'string' || input.record_id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'mail-get: record_id is required', { slug });
         }
-        return dispatchers.mailGet({ slug: input.slug, record_id: input.record_id });
+        const refuseGone = refusesMissing(input.missing, slug);
+        const message = await dispatchers.mailGet({ slug: input.slug, record_id: input.record_id });
+        if (refuseGone && (message?.record ?? null) === null) throw goneMail(slug);
+        return message;
       }
 
       case 'mail-fact-get': {
@@ -4191,6 +4304,96 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           slug: input.slug,
           record_id: input.record_id,
           ...(input.max_chars != null ? { max_chars: input.max_chars as number } : {}),
+        });
+      }
+
+      // D-417 slice 2 — an email that carries one stored file.
+      case 'mail-file-compose': {
+        if (!dispatchers.mailFileCompose) {
+          throw new IngredientError(
+            'SERVER_NOT_REACHABLE',
+            'mail-file-compose unavailable — no paired server or mail-file-compose dispatcher',
+            { slug },
+          );
+        }
+        const input = call.input as { file_id?: unknown; subject?: unknown; message?: unknown; recipient?: unknown };
+        if (typeof input.file_id !== 'string' || input.file_id.trim().length === 0) {
+          throw new IngredientError('BAD_INPUT', 'mail-file-compose: file_id is required', { slug });
+        }
+        // Words left out are none; words that are there must be text, never dropped without a word.
+        const words = (field: 'subject' | 'message'): string => {
+          const value = input[field];
+          if (value === undefined || value === null) return '';
+          if (typeof value !== 'string') {
+            throw new IngredientError('BAD_INPUT', `mail-file-compose: ${field} must be text`, { slug });
+          }
+          return value.trim();
+        };
+        const subject = words('subject');
+        const message = words('message');
+        // The one address it goes to, for its reconciliation id; absent when it goes to several, or by hand.
+        if (input.recipient != null && (typeof input.recipient !== 'string' || input.recipient.trim().length === 0)) {
+          throw new IngredientError('BAD_INPUT', 'mail-file-compose: recipient must be one address', { slug });
+        }
+        return dispatchers.mailFileCompose({
+          file_id: input.file_id.trim(),
+          ...(subject ? { subject } : {}),
+          ...(message ? { message } : {}),
+          ...(typeof input.recipient === 'string' ? { recipient: input.recipient.trim() } : {}),
+        });
+      }
+
+      // D-348 slice 1 — one email as a recipe forwards it or saves its files.
+      case 'mail-forward-compose':
+      case 'mail-attachments-read': {
+        const forward = slug === 'mail-forward-compose';
+        const dispatch = forward ? dispatchers.mailForwardCompose : dispatchers.mailAttachmentsRead;
+        if (!dispatch) {
+          throw new IngredientError(
+            'SERVER_NOT_REACHABLE',
+            `${slug} unavailable — no paired server or ${slug} dispatcher`,
+            { slug },
+          );
+        }
+        const input = call.input as {
+          slug?: unknown; record_id?: unknown; note?: unknown; recipient?: unknown; missing?: unknown;
+        };
+        if (typeof input.slug !== 'string' || input.slug.length === 0) {
+          throw new IngredientError('BAD_INPUT', `${slug}: slug (the email's mailbox) is required`, { slug });
+        }
+        if (typeof input.record_id !== 'string' || input.record_id.length === 0) {
+          throw new IngredientError('BAD_INPUT', `${slug}: record_id (the email) is required`, { slug });
+        }
+        if (!forward) {
+          const refuseGone = refusesMissing(input.missing, slug);
+          const files = await dispatchers.mailAttachmentsRead!({ slug: input.slug, record_id: input.record_id });
+          if (refuseGone && !files.found) throw goneMail(slug);
+          return files;
+        }
+        // An empty or absent note is none; one that is there must be text the
+        // forward can carry, never dropped without a word.
+        if (input.note != null && typeof input.note !== 'string') {
+          throw new IngredientError('BAD_INPUT', 'mail-forward-compose: note must be text', { slug });
+        }
+        const note = typeof input.note === 'string' ? input.note.trim() : '';
+        if (note.length > MAIL_FORWARD_NOTE_MAX) {
+          throw new IngredientError(
+            'BAD_INPUT',
+            `mail-forward-compose: the note is longer than ${MAIL_FORWARD_NOTE_MAX} characters`,
+            { slug },
+          );
+        }
+        // The one address the forward goes to, for its reconciliation id; absent or
+        // null when it goes to several, or when the recipe proves nothing.
+        if (input.recipient != null && (typeof input.recipient !== 'string' || input.recipient.trim().length === 0)) {
+          throw new IngredientError('BAD_INPUT', 'mail-forward-compose: recipient must be one address', { slug });
+        }
+        const recipient = typeof input.recipient === 'string' ? input.recipient.trim() : undefined;
+        return dispatchers.mailForwardCompose!({
+          slug: input.slug,
+          record_id: input.record_id,
+          ...(note ? { note } : {}),
+          ...(recipient !== undefined ? { recipient } : {}),
         });
       }
 
@@ -4425,6 +4628,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as { text?: unknown; at?: unknown };
         if (typeof input.text !== 'string' || input.text.trim().length === 0) {
           throw new IngredientError('BAD_INPUT', 'reminder-create: text is required', { slug });
@@ -4433,7 +4637,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         // where a reminder was set is engine-stamped, so a recipe cannot claim to
         // have set it somewhere it did not.
         const source = call.stepMeta?.execution_source;
-        const origin: { channel?: string; vendor?: string; recipe_id?: string } = {};
+        const origin: ReminderOrigin = {};
         if (source !== undefined) origin.channel = source.channel;
         if (source !== undefined && 'vendor' in source && typeof source.vendor === 'string') origin.vendor = source.vendor;
         if (typeof call.stepMeta?.recipe_id === 'string' && call.stepMeta.recipe_id.length > 0) {
@@ -4465,11 +4669,12 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as { reminder_id?: unknown; text?: unknown; at?: unknown };
         if (typeof input.reminder_id !== 'string' || input.reminder_id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'reminder-update: reminder_id is required', { slug });
         }
-        const args: Parameters<NonNullable<KernelDispatchers['reminderUpdate']>>[0] = { reminder_id: input.reminder_id };
+        const args: ReminderUpdateInput = { reminder_id: input.reminder_id };
         // An empty value is no change: a form leaves the field it did not use blank.
         if (typeof input.text === 'string' && input.text.trim().length > 0) args.text = input.text;
         if (input.at !== undefined && input.at !== null && input.at !== '') args.at = readReminderAt(input.at, slug, 'at');
@@ -5468,51 +5673,41 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         try {
           return await dispatchers.mailSend(dispatchInput);
         } catch (err) {
-          // Translate the rpc-layer "slug not registered" error
-          // (`RpcError('not_found')` from `requireMailCollection`) into
-          // a recipe-friendly typed code so the surface is consistent
-          // with the other MAIL_SEND_* codes from P1.2.
-          if (isCollectionNotFoundError(err)) {
-            throw new IngredientError(
-              'MAIL_INSTANCE_NOT_FOUND',
-              `mail-send: '${dispatchInput.instance}' is not a registered mail account`,
-              { slug, sender_mail_instance: dispatchInput.instance },
-            );
-          }
-          // D-145 engine-wiring slice 3b.3 — a send that fails in
-          // flight (provider 5xx, malformed ack, SMTP socket drop /
-          // timeout) is genuine uncertain delivery: the message may
-          // already be queued or sent. The gmail / graph / imap
-          // providers surface every such failure as the single
-          // `MAIL_SEND_NETWORK_FAILED` bucket — normalise it to the
-          // `ACTION_DELIVERY_UNCERTAIN` code the commit Gateway keys on
-          // (`isInDoubtError`) so the commit records `in_doubt`, not a
-          // wrong `failed` that would invite a blind double-send retry.
-          // Confirmed pre-send failures (`MAIL_SEND_AUTH_FAILED` /
-          // `MAIL_SEND_RECIPIENT_INVALID` / capability + self-loop
-          // guards) keep their codes — those genuinely never sent. The
-          // original code is preserved in `details.mail_send_code`.
-          // (Honours the slice-3b.2 cross-slice obligation: every
-          // executor capable of uncertain delivery surfaces
-          // `ACTION_DELIVERY_UNCERTAIN`.) Other errors — confirmed-
-          // failure `IngredientError`s, rpc transport errors —
-          // propagate unchanged.
-          if (
-            err instanceof IngredientError
-            && err.code === 'MAIL_SEND_NETWORK_FAILED'
-          ) {
-            throw new IngredientError(
-              'ACTION_DELIVERY_UNCERTAIN',
-              err.message,
-              {
-                ...(err.details ?? {}),
-                slug,
-                mail_send_code: 'MAIL_SEND_NETWORK_FAILED',
-              },
-            );
-          }
-          throw err;
+          throw mailSendFailure(err, slug, dispatchInput.instance);
         }
+      }
+
+      // 2026-12-24 — a reminder about the documents a client still owes. The
+      // server makes an upload link for it and puts it where the body holds
+      // `DOCUMENT_REMINDER_LINK_MARK`; no output carries that link.
+      case 'mail-document-reminder-send':
+      case 'mail-document-reminder-status': {
+        const input = call.input as Record<string, unknown>;
+        const text = (field: string): string => requireKernelString(input[field], field, slug);
+        const documents = input.documents;
+        if (!Array.isArray(documents) || !documents.length || !documents.every((id) => typeof id === 'string' && id.length > 0)) {
+          throw new IngredientError('BAD_INPUT', `${slug}: documents must name at least one document`, { slug });
+        }
+        const upload_link = optionalKernelString(input.upload_link, 'upload_link', slug);
+        const look = { request: text('request'), documents: documents as string[],
+          ...(upload_link !== undefined && upload_link !== DOCUMENT_REMINDER_NEW_LINK ? { link: upload_link } : {}) };
+        const { mailDocumentReminderSend, mailDocumentReminderStatus } = dispatchers;
+        if (slug === 'mail-document-reminder-status') {
+          if (mailDocumentReminderStatus) return mailDocumentReminderStatus(look);
+        } else if (mailDocumentReminderSend) {
+          const sender_mail_instance = text('sender_mail_instance');
+          try {
+            return await mailDocumentReminderSend({
+              ...look, sender_mail_instance, to: text('to'), subject: text('subject'), body: text('body'),
+              ...(call.stepMeta?.recipe_id ? { recipe_id: call.stepMeta.recipe_id } : {}),
+              ...(call.stepMeta?.step_id ? { step_id: call.stepMeta.step_id } : {}),
+              ...(call.stepMeta?.run_id ? { run_id: call.stepMeta.run_id } : {}),
+            });
+          } catch (err) {
+            throw mailSendFailure(err, slug, sender_mail_instance);
+          }
+        }
+        throw new IngredientError('SERVER_NOT_REACHABLE', `${slug} unavailable`, { slug });
       }
 
       // D-210 §7 — notify a booking's visitor of a change (e.g. a reschedule).
@@ -5781,6 +5976,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['taskCreate']>>[0];
         if (typeof input.title !== 'string' || input.title.length === 0) {
           throw new IngredientError('BAD_INPUT', 'task-create: title is required', { slug });
@@ -5796,11 +5992,12 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['taskUpdate']>>[0];
         if (typeof input.id !== 'string' || input.id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'task-update: id is required', { slug });
         }
-        const out = await dispatchers.taskUpdate(input);
+        const out = await dispatchers.taskUpdate(withUpdateOrigin(input, call.stepMeta));
         return { task: stampOne(out.task as unknown as Record<string, unknown>, 'task', out.task.id) };
       }
       case 'task-delete': {
@@ -5861,6 +6058,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['noteCreate']>>[0];
         if (typeof input.body !== 'string' || input.body.length === 0) {
           throw new IngredientError('BAD_INPUT', 'note-create: body is required', { slug });
@@ -5876,6 +6074,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['noteUpdate']>>[0];
         if (typeof input.id !== 'string' || input.id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'note-update: id is required', { slug });
@@ -5912,6 +6111,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields('commitment-create', call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['commitmentCreate']>>[0];
         if (typeof input.direction !== 'string') {
           throw new IngredientError('BAD_INPUT', `${slug}: direction is required`, { slug });
@@ -5933,11 +6133,12 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['commitmentUpdate']>>[0];
         if (typeof input.id !== 'string' || input.id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'commitment-update: id is required', { slug });
         }
-        const out = await dispatchers.commitmentUpdate(input);
+        const out = await dispatchers.commitmentUpdate(withUpdateOrigin(input, call.stepMeta));
         return { commitment: stampOne(out.commitment as unknown as Record<string, unknown>, 'commitment', out.commitment.id) };
       }
       case 'commitment-fulfill': {
@@ -5979,6 +6180,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['projectCreate']>>[0];
         if (typeof input.title !== 'string' || input.title.length === 0) {
           throw new IngredientError('BAD_INPUT', 'project-create: title is required', { slug });
@@ -5994,6 +6196,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['projectUpdate']>>[0];
         if (typeof input.id !== 'string' || input.id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'project-update: id is required', { slug });
@@ -6030,6 +6233,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['bookingCreate']>>[0];
         if (typeof input.title !== 'string' || input.title.length === 0) {
           throw new IngredientError('BAD_INPUT', 'booking-create: title is required', { slug });
@@ -6062,6 +6266,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        checkWorkWriteFields(operation, call);
         const input = call.input as Parameters<NonNullable<KernelDispatchers['bookingUpdate']>>[0];
         if (typeof input.id !== 'string' || input.id.length === 0) {
           throw new IngredientError('BAD_INPUT', 'booking-update: id is required', { slug });
@@ -6091,10 +6296,11 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
       case 'asset-create':
       case 'asset-update': {
         const input = call.input as AssetCreateInput | AssetUpdateInput;
-        const isCreate = slug === 'asset-create';
+        const isCreate = operation === 'asset-create';
         if (isCreate ? !dispatchers.assetCreate : !dispatchers.assetUpdate) {
           throw new IngredientError('SERVER_NOT_REACHABLE', `${slug} unavailable`, { slug });
         }
+        checkWorkWriteFields(operation, call);
         if (!input.source || input.source.kind !== 'extracted') {
           throw new IngredientError('BAD_INPUT', `${slug}: recipe facts require an explicit extracted source; owner confirmation is a direct owner action`, { slug });
         }
@@ -6334,6 +6540,33 @@ const parseCustomerAccessTarget = (
  *
  *  Throws `BAD_INPUT` for missing-side or empty-side ref so the recipe
  *  surface sees a typed error before the dispatcher round-trips. */
+/** D-348 §8.7, ruled 2026-12-20 — `missing: 'refuse'` on `mail-get` / `mail-attachments-read`: an email its
+ *  mailbox no longer holds is `MAIL_MESSAGE_GONE`, which an automation reports to the owner and keeps running past
+ *  (`automation-failure-policy.ts`), as an armed forward's `MAIL_FORWARD_UNAVAILABLE` is. A recipe's `fail_on` over
+ *  the empty answer stops as `not_a_failure`, so an armed save or task whose email had gone was never heard of. Left
+ *  out, the read answers as it always has: `{ record: null }`, `found: false`. */
+const refusesMissing = (missing: unknown, slug: string): boolean => {
+  if (missing === undefined || missing === null) return false;
+  if (missing === 'refuse') return true;
+  throw new IngredientError('BAD_INPUT', `${slug}: missing is 'refuse', or left out`, { slug });
+};
+
+const goneMail = (slug: string): IngredientError =>
+  new IngredientError(
+    'MAIL_MESSAGE_GONE',
+    'That mailbox holds no such email now: it may have been deleted or moved.',
+    { slug },
+  );
+
+/** D-417 slice 2 — the same for a file (`file-describe`): `FILE_UNAVAILABLE`, told to the owner, the automation
+ *  kept running. */
+const goneFile = (slug: string): IngredientError =>
+  new IngredientError(
+    'FILE_UNAVAILABLE',
+    'No such file is on this server now: it may have been deleted, moved or renamed.',
+    { slug },
+  );
+
 const parseEntityRef = (
   raw: unknown,
   field: string,
@@ -6433,20 +6666,4 @@ const readReminderAt = (raw: unknown, slug: string, field: string): number => {
     `${slug}: ${field} is a date-time with its offset (2026-10-16T15:00:00-04:00) or epoch milliseconds`,
     { slug },
   );
-};
-
-/** D-127 P2.1 — duck-type the rpc-layer "slug not registered" error.
- *  `RpcError` lives in `@recued/contracts` but importing it here would
- *  pull every recipe surface against the rpc namespace. Instead we
- *  recognize the shape: `{ code: 'not_found', message: string }`.
- *  Translating to `MAIL_INSTANCE_NOT_FOUND` is purely a recipe-
- *  surface ergonomic — the rpc reason is preserved in the inner
- *  message via the dispatcher chain. */
-const isCollectionNotFoundError = (err: unknown): boolean => {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: unknown; message?: unknown };
-  if (e.code !== 'not_found') return false;
-  if (typeof e.message !== 'string') return false;
-  return e.message.includes('COLLECTION_NOT_FOUND')
-    || e.message.includes('not found');
 };

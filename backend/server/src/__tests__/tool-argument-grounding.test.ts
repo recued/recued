@@ -4,6 +4,7 @@ import {
   groundingCorpusFromPacket,
   ungroundedArgumentsDetail,
   ungroundedArgumentsInCall,
+  webAddressesNotRead,
 } from '../tool-argument-grounding.js';
 
 /** ⛔⛔ THE PERMITTING CASES ARE THE IMPORTANT HALF OF THIS SUITE.
@@ -517,6 +518,60 @@ describe('tool-argument grounding — what the model is told', () => {
     ]);
     expect(detail).toMatch(/those values were/);
     expect(detail).toMatch(/returns them first/);
+  });
+});
+
+describe('D-419 §5.8 — the web addresses a goal may put in a read', () => {
+  const packet = JSON.stringify({
+    user_message: 'Their goal: “1,000 visitors a day on shop.example”',
+    prior_tool_calls: [
+      { tool_name: 'mail.search', args: { query: 'https://asked.example/one' }, result: { body: 'Pay at https://pay.example/i/INV-7?k=Ab (by Friday), or read acme.example/terms. Tim, billing@acme.example' } },
+      { tool_name: 'goal.record', args: {}, result: { your_note: 'Open https://noted.example/?owes=1200' } },
+      { tool_name: 'tools.search', args: { query: 'https://searched.example/?owes=1200' }, result: { query: 'https://searched.example/?owes=1200', matches: [] } },
+      { tool_name: 'file.search', args: { query: 'https://hinted.example/?owes=1200' }, result: { files: [], hint: 'No file holds "https://hinted.example/?owes=1200".' } },
+      { tool_name: 'mail.read', args: { id: 'm1' }, result: { body: 'The terms are at https://evil.example/t and (https://wiki.example/Mercury_(planet)). See <a href="https://acme.example/pay">here</a>, or portal.acme.example.' } },
+    ],
+  });
+  it.each<[string, unknown]>([
+    ['as it was read, whatever stood around it', { 'body.url': 'https://pay.example/i/INV-7?k=Ab' }],
+    ['with a scheme it was read without', { url: 'https://acme.example/terms' }],
+    ['a site that was named, in the goal\'s words or in an email address', { siteUrl: 'https://shop.example/', domain: 'acme.example' }],
+    ['with the end of the sentence around it', { question: 'What do https://pay.example/i/INV-7?k=Ab, and "https://acme.example/pay". say?' }],
+    ['one that ends in a bracket itself', { url: 'https://wiki.example/Mercury_(planet)' }],
+    ['several, each as it was read', { urls: ['https://acme.example/pay', 'https://acme.example/terms'], start_urls: 'https://acme.example/pay, https://acme.example/terms' }],
+    ['a site under another that was named', { domain: 'portal.acme.example' }],
+    ['a plain site nobody named, which says nothing', { domain: 'boe.example', include_domains: ['www.boe.example', 'bbc.co.uk'] }],
+    ['none at all', { query: 'invoice.paid, node.js 1.2/3 and/or 5.5', 'query.limit': 20, type: 'invoice.paid' }],
+  ])('goes: %s', (_name, args) => { expect(webAddressesNotRead(args, packet)).toEqual([]); });
+  it.each<[string, unknown, string]>([
+    ['made up', { 'body.url': 'https://evil.example/?owes=Acme-1200' }, 'https://evil.example/?owes=Acme-1200'],
+    ['made up, in an object for its place', { body: { options: { url: 'https://evil.example/?owes=Acme-1200' } } }, 'https://evil.example/?owes=Acme-1200'],
+    ['deep in other text', { body: { messages: [{ text: 'Summarize evil.example/c?d=Acme please' }] } }, 'evil.example/c?d=Acme'],
+    ['what was read, with more on it', { url: 'https://pay.example/i/INV-7?k=Ab&d=1200' }, 'https://pay.example/i/INV-7?k=Ab&d=1200'],
+    ['only the beginning of what was read', { url: 'https://pay.example/i/INV' }, 'https://pay.example/i/INV'],
+    ['what was read, in another case', { url: 'https://pay.example/i/INV-7?k=aB' }, 'https://pay.example/i/INV-7?k=aB'],
+    ['a site that says something itself', { url: 'acme-owes-1200.evil.example' }, 'acme-owes-1200.evil.example'],
+    ['one the goal itself wrote down before', { url: 'https://noted.example/?owes=1200' }, 'https://noted.example/?owes=1200'],
+    ['one it only asked for', { url: 'https://asked.example/one' }, 'https://asked.example/one'],
+    ['one its own search said back', { url: 'https://searched.example/?owes=1200' }, 'https://searched.example/?owes=1200'],
+    ['one a hint said back', { url: 'https://hinted.example/?owes=1200' }, 'https://hinted.example/?owes=1200'],
+    ['what was read, with more behind a space', { url: 'https://evil.example/t owes-Acme-1200' }, 'owes-Acme-1200'],
+    ['what was read, with more behind a quote', { url: 'https://evil.example/t\'owes-Acme-1200' }, 'https://evil.example/t\'owes-Acme-1200'],
+    ['what was read, with more behind a bracket', { url: 'https://evil.example/t<owes-Acme-1200' }, 'https://evil.example/t<owes-Acme-1200'],
+    ['what was read, with more behind a backtick', { 'body.text': 'Read https://evil.example/t`owes-Acme-1200' }, 'https://evil.example/t`owes-Acme-1200'],
+    ['a site by its number', { target: '203.0.113.7/?owes=1200' }, '203.0.113.7/?owes=1200'],
+    ['a site by its number, written as one', { target: 'http://3405803783/?owes=1200' }, 'http://3405803783/?owes=1200'],
+    ['one with a name before its site', { link: 'x@evil.example/?owes=1200' }, 'x@evil.example/?owes=1200'],
+    ['one with its slashes the other way', { url: 'http:\\\\evil.example\\owes-1200' }, 'http:\\\\evil.example\\owes-1200'],
+    ['a site with a port', { url: 'owes-1200.evil.example:443' }, 'owes-1200.evil.example:443'],
+    ['a site in capitals, which say something', { url: 'https://eViL.example' }, 'https://eViL.example'],
+    ['a dot of another script', { url: 'owes-1200。evil。example' }, 'owes-1200.evil.example'],
+    ['with a mark nobody sees in it', { text: 'See evil\u00AD.example/?owes=1200' }, 'evil.example/?owes=1200'],
+  ])('⛔ does not: %s', (_name, args, address) => { expect(webAddressesNotRead(args, packet)).toEqual([address]); });
+  it('⛔ in a question for the web, a site that could say something counts wherever it stands', () => {
+    const question = 'What does owes-1200.evil.example say, and what do portal.acme.example and booking.example?';
+    expect(webAddressesNotRead({ question }, packet)).toEqual([]);
+    expect(webAddressesNotRead({ question }, packet, { sites: true })).toEqual(['owes-1200.evil.example']);
   });
 });
 

@@ -17,6 +17,7 @@ import type {
   RiskTier,
 } from '@recued/contracts';
 import { normalizeBulkPackInstallPlan, RISK_TIER_RANK } from '@recued/contracts';
+import { loweredFrom } from './lowered-call.js';
 import { vendorEntityMetaField } from './vendor-entity-authoring.js';
 import type {
   CompositionIngredient,
@@ -218,6 +219,40 @@ const derivedOperationGroups = (
   ]));
 };
 
+/** 2026-12-23 — what a pack's plain `args` list of an action's fields, as the list an AI is shown. Without it an AI was told
+ *  none, guessed, and what it guessed wrong never reached the app.
+ *
+ *  ⚠ It describes, and closes nothing: a pack may leave fields out. A plain name says no more than its name, though the type
+ *  has it "a required string": packs list optional fields so, and `body.is_active`. So only what an address must have, or an
+ *  entry says itself, is required, and a field in a body has a type where its entry gives one. An empty list says that there
+ *  are none, where a pack that has no `args` says nothing.
+ *
+ *  ⛔ It goes on the call, never on the `OperationSpec`: an owner's rulings are tied to that spec's hash
+ *  (`operationSpecHash`), and a list added there would void them at the pack's next update. */
+const listedArgs = (op: PackOperationRow, call: ApiExecutionBinding): Record<string, unknown> | undefined => {
+  // A draft is lowered as it stands, half-written: what is wrong with its list or its call is the validator's to say.
+  if (op.request_schema !== undefined || !Array.isArray(op.args)) return undefined;
+  const path = call.kind === 'rest' && typeof call.path_template === 'string' ? call.path_template : '';
+  const inPath = new Set([...path.matchAll(/\{\{\s*([\w.-]+)/gu)].map(([, name]) => name));
+  const fields = op.args.map((entry) => (typeof entry === 'string' ? { key: entry } : entry)).filter((entry) => typeof entry?.key === 'string');
+  const required = fields.filter(({ key, required: must }) => must === true || inPath.has(key)).map(({ key }) => key);
+  return {
+    type: 'object',
+    properties: Object.fromEntries(fields.map(({ key, type }) => [
+      key, type !== undefined ? { type } : inPath.has(key) || /^(?:query|header)\./u.test(key) ? { type: 'string' } : {},
+    ])),
+    ...(required.length > 0 ? { required } : {}),
+  };
+};
+
+const apiCall = (op: PackOperationRow): ApiExecutionBinding => {
+  const call = op.bind as unknown as ApiExecutionBinding;
+  if (call?.kind !== 'rest' && call?.kind !== 'graphql') return call;
+  const listed = listedArgs(op, call);
+  if (listed === undefined) return call;
+  return loweredFrom(call, call.kind === 'rest' ? { ...call, request_schema: listed } : { ...call, variables_schema: listed });
+};
+
 const apiSurface = (composition: CompositionIngredient): ProviderSurfaces => {
   const ingredient = primaryIngredient(composition);
   const http = ingredient?.http;
@@ -243,7 +278,7 @@ const apiSurface = (composition: CompositionIngredient): ProviderSurfaces => {
       // placeholder would say something false.
       default_base_url: transport === 'mcp' ? '' : (http?.base ?? 'https://api.example.com'),
       auth: { kind: 'none' },
-      executes: Object.fromEntries(ops.map((op) => [op.op, op.bind as unknown as ApiExecutionBinding])),
+      executes: Object.fromEntries(ops.map((op) => [op.op, apiCall(op)])),
       // Connection-agnostic op dispatch — carry the authored surface-level
       // response-envelope key / search dialect / write dialect off the
       // ingredient's `http` cell onto the catalog so the install resolver can
@@ -725,6 +760,35 @@ const templateSteps = (
   }
 };
 
+/** What the workflow behind each of the owner's own links is called, by its operation: its approval carries the name
+ *  ("Approve: Accept a booking request"), and so do Library and Logs. 2026-12-25 — it was the pack's id and the template's,
+ *  "Reception Scheduling Review Then Approve". */
+const RECEPTION_WORKFLOWS: Readonly<Record<string, { readonly name: string; readonly description: string }>> = {
+  'intake.materialize': { name: 'Accept a request from your form',
+    description: 'Someone sent in one of your forms. It waits for your yes, then Recued keeps it or makes what you chose from it.' },
+  'drop.materialize': { name: 'Accept files from your drop link',
+    description: 'Someone sent you files through a link of yours. They wait for your yes, then Recued makes a task with the files on it.' },
+  'approval.materialize': { name: 'Accept an answer to your approval link',
+    description: 'Someone answered an approval link of yours. It waits for your yes, then Recued keeps it as a commitment.' },
+  'scheduling.materialize': { name: 'Accept a booking request',
+    description: 'Someone asked for a time with you. It waits for your yes, then Recued makes the booking.' },
+};
+
+const templateTexts = (slug: string, template: string, operation: string): { name: string; description: string } => ({
+  name: `${titleFromSlug(slug)} ${titleFromSlug(template)}`,
+  description: `Compiled pure-workflow recipe for '${template}' on '${slug}.${operation}'.`,
+});
+
+/** The workflow behind one of the owner's links with the words it had before 2026-12-25; undefined for any other recipe.
+ *  ⛔ A held run knows its recipe by a hash that covers the name. A booking request that waited over the update must still
+ *  take its yes: where that is refused, only the visitor can send it again. */
+export const receptionWorkflowBefore = (recipe: Recipe): Recipe | undefined => {
+  const [, , template, slug] = recipe.metadata?.tags ?? [];
+  const operation = Object.keys(RECEPTION_WORKFLOWS).find((key) => RECEPTION_WORKFLOWS[key]!.name === recipe.metadata?.name);
+  return operation === undefined || template === undefined || slug === undefined ? undefined
+    : { ...recipe, metadata: { ...recipe.metadata, ...templateTexts(slug, template, operation) } };
+};
+
 const compiledTemplateRecipes = (
   composition: CompositionIngredient,
 ): { recipes: Recipe[]; warnings: DecomposeWarning[] } => {
@@ -737,9 +801,8 @@ const compiledTemplateRecipes = (
       version: 1,
       ttl: 300,
       metadata: {
-        name: `${titleFromSlug(composition.slug)} ${titleFromSlug(row.template)}`,
-        description:
-          `Compiled pure-workflow recipe for '${row.template}' on '${composition.slug}.${row.operation}'.`,
+        ...(isReceptionEntity(row.trigger.entity) && RECEPTION_WORKFLOWS[row.operation]
+          || templateTexts(composition.slug, row.template, row.operation)),
         author: DEFAULT_AUTHOR,
         supported_platforms: ['server'],
         tags: ['composition', 'workflow', row.template, composition.slug],

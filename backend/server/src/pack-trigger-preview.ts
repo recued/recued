@@ -53,7 +53,7 @@ export const triggersSwitchedOff = (input: {
         .filter(({ row }) => input.preview.store.ownerEnabled(row.trigger_id))
         .map(({ row }) => row.trigger_id));
       if (on.size === 0) continue;
-      const keys = [...new Set(recipeTriggerDeclarations(recipe, vendors, dish.config_overlay).declarations
+      const keys = [...new Set(recipeTriggerDeclarations(recipe, vendors, dish.config_overlay, dish.ai_automation?.inbox).declarations
         .map((declaration) => declarationKey({ ...declaration, dish_id: dish.dish_id })))];
       const carried = carriedTriggerFor(rows, keys);
       const switchedOff = rows.some(({ key, row }) =>

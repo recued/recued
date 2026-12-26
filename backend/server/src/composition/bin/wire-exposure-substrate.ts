@@ -6,9 +6,10 @@
  *    1. **First-boot seed.** `deriveBootstrapDerivedExposureState`
  *       derives the initial `ExposureState` from the operator's explicit
  *       gestures — `bootstrap.webhooks_enabled` + `RECUED_PUBLIC_REACHABLE`.
- *       Without this seed the lan_only baseline keeps `webhooks.lan` +
- *       `webhooks.public` false, so the path-router 404s every
- *       `/v1/webhooks/*` / `/v1/connection/webhook/*` ingress.
+ *       Without this seed the lan_only baseline keeps `webhooks.public`
+ *       false, so the public listener's router 404s every `/v1/webhooks/*` /
+ *       `/v1/connection/webhook/*` ingress. (`webhooks.lan` is on in both
+ *       since D-201 Slice 10CC.)
  *       With W3.9 persistence the seed is the FIRST-BOOT only — subsequent
  *       boots load Mary's persisted preset from SQLite.
  *

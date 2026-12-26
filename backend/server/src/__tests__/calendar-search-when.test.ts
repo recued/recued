@@ -100,26 +100,26 @@ describe('calendar.search — when each event happens, on the turn\'s clock', ()
     // A search and a listing both write it.
     for (const args of [{ query: 'budget' }, {}]) {
       const m = (await search(args, 'America/Los_Angeles'))['Q3 budget review']!;
-      expect(m.when).toBe('2026-08-27 06:40–07:40 (UTC-07:00)');
+      expect(m.when).toBe('Thursday 2026-08-27 06:40–07:40 (UTC-07:00)');
       // The instant it is read from stays as it was.
       expect(m.hot_fields.start_at).toBe(1_787_838_000_000);
     }
     // East of UTC the same instant is still the 27th, on a different clock.
     expect((await search({ query: 'budget' }, 'Asia/Kolkata'))['Q3 budget review']!.when)
-      .toBe('2026-08-27 19:10–20:10 (UTC+05:30)');
+      .toBe('Thursday 2026-08-27 19:10–20:10 (UTC+05:30)');
   });
 
   it('⛔ an all-day event is its own day, never the evening before', async () => {
     const search = calendarSearch([HOLIDAY]);
     // Stored at UTC midnight, which is 16:00 on the 23rd in Los Angeles.
     expect((await search({ query: 'holiday' }, 'America/Los_Angeles'))['Office holiday']!.when)
-      .toBe('2026-12-24, all day');
+      .toBe('Thursday 2026-12-24, all day');
   });
 
   it('carries the offset of the event\'s own date, not today\'s', async () => {
     const search = calendarSearch([WINTER_PLANNING]);
     expect((await search({ query: 'planning' }, 'America/Los_Angeles'))['Winter planning']!.when)
-      .toBe('2026-12-03 10:00–11:00 (UTC-08:00)');
+      .toBe('Thursday 2026-12-03 10:00–11:00 (UTC-08:00)');
   });
 
   it('writes nothing when the dispatch names no clock (an MCP caller keeps its own)', async () => {

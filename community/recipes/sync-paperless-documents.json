@@ -1,6 +1,6 @@
 {
   "recipe_id": "sync-paperless-documents",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -140,7 +140,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{item.id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{item._record.revision}}",
         "set": {
           "last_result": "Connection points to another Paperless server; reconnect before syncing"
@@ -154,7 +154,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{item.id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{item._record.revision}}",
         "set": {
           "busy": true,
@@ -992,7 +992,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{item.link.id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{item.link._record.revision}}",
         "set": {
           "asset_id": "{{item.asset_id}}",
@@ -1074,7 +1074,7 @@
         },
         {
           "label": "Automation",
-          "value": "Complete the first import, then schedule this recipe with the same connection saved on its dish. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
+          "value": "Complete the first import, then schedule this recipe with the same connection. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
         }
       ]
     }
@@ -1087,11 +1087,13 @@
       },
       {
         "type": "table",
-        "source": "step.table"
+        "source": "step.table",
+        "label": "Documents checked"
       },
       {
         "type": "table",
-        "source": "step.changed_source_table"
+        "source": "step.changed_source_table",
+        "label": "Documents from another server"
       }
     ]
   }

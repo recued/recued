@@ -125,6 +125,9 @@ export interface CatalogOperationView {
    *  dependency binds; absent otherwise. Same admission the gate
    *  (`deriveAllowedOperations`) computes — one shared definition, no drift. */
   also_reads?: DependencyReadAdmission[];
+  /** 2026-12-24 — an action of a pack on its own records that the Access level chosen at the install leaves off for the
+   *  owner, until their own switch for it is on. Without it the owner's switch showed on, and the run was refused. */
+  off_at_install?: true;
 }
 
 /** One catalog-form ingredient + its operations, for the picker's two-level

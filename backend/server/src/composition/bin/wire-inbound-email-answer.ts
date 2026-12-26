@@ -78,6 +78,7 @@ import { settleWithin, STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
 import { mailMayTrigger } from '../../mail-facts/mail-ingest.js';
 import { repliedClosingTitle } from '../../chat-closing-day.js';
 import { emailQuotedLines, type EmailClosingReply, type EmailCloseDayOutcome } from '../../email-close-day.js';
+import { automaticMailSign } from '../../mail-chat-door/filters.js';
 import { mailChatHtmlOwnText } from '../../mail-chat-door/html-text.js';
 
 /** What the person typed in their reply to an ask, read as the email chat reads a request (D-318): from the HTML when
@@ -85,6 +86,13 @@ import { mailChatHtmlOwnText } from '../../mail-chat-door/html-text.js';
  *  then the answer's own reading of it (`emailReplyText`). A closing reply is read from its text alone (below). */
 const repliedText = (msg: CanonicalMessage): string => emailReplyText(
   msg.body_html !== undefined && msg.body_html.trim() !== '' ? mailChatHtmlOwnText(msg.body_html).text : msg.body_text);
+
+/** Whether a machine wrote a colleague's reply (out of office, a read receipt): nobody's word, so the ask's time runs on.
+ *  ⛔ A mailing list's own marks are not enough: what a person sends through a group address carries them too. */
+const machineReply = (headers: CanonicalMessage['headers']): boolean => {
+  const sign = automaticMailSign(headers);
+  return sign === 'precedence' ? headers?.precedence?.trim().toLowerCase() === 'auto_reply' : sign !== null && sign !== 'list-id';
+};
 
 /** Who sends asks and who answers them, read from the
  *  `connection.notification.email` record at each message. */
@@ -214,8 +222,9 @@ export interface ComposeInboundEmailAnswerDeps {
     } | undefined;
     readonly answer: (input: { readonly ask_id: string; readonly by: string; readonly answer: 'yes' | 'no' })
       => Promise<{ readonly outcome: { readonly kind: string } }>;
-    /** A proven reply that named no answer, kept for the owner to see (2026-12-05). */
-    readonly unread?: (input: { readonly ask_id: string; readonly by: string; readonly text: string }) => unknown;
+    /** A proven reply that named no answer, kept for the owner to see (2026-12-05), and told to them; an `automatic` one
+     *  (out of office) is only kept (2026-12-25). */
+    readonly unread?: (input: { readonly ask_id: string; readonly by: string; readonly text: string; readonly automatic?: boolean }) => unknown;
     /** D-410 ruling 23, step 23f — a proven reply to an ask a newer version replaced: they are told so, once. */
     readonly replaced?: (input: { readonly ask_id: string; readonly to: string; readonly in_reply_to?: string }) => Promise<unknown>;
   };
@@ -378,9 +387,11 @@ export const composeInboundEmailAnswer = (
     }
     const reply = parseEmailReply({ subject: msg.subject, body_text: repliedText(msg) }, OWNER_CHECK_PERSON_OPTIONS);
     if (reply === null) {
-      // Their answer could not be read: the owner sees it on the wait, instead of the ask lapsing with no word.
-      deps.personAsks!.unread?.({ ask_id, by: proof.by, text: repliedText(msg) });
-      log?.('info', 'inbound email reply to a colleague\'s ask names no answer', { ask_id });
+      // No answer, but no silence either: the owner is told, and the ask no longer lapses. An out-of-office reply is only
+      // shown on the wait.
+      const automatic = machineReply(msg.headers);
+      deps.personAsks!.unread?.({ ask_id, by: proof.by, text: repliedText(msg), ...(automatic ? { automatic } : {}) });
+      log?.('info', 'inbound email reply to a colleague\'s ask names no answer', { ask_id, ...(automatic ? { automatic } : {}) });
       return;
     }
     const answered = await deps.personAsks!.answer({ ask_id, by: proof.by, answer: reply.option === 'approve' ? 'yes' : 'no' });

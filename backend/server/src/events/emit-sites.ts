@@ -311,12 +311,17 @@ export const emitEntitlement = (
  *  the next reader concludes the channel is selectable here. */
 export const emitNotification = (
   bus: EventBus | undefined,
-  args: { body: { text: string; title?: string; link_url?: string; mentions?: readonly { text: string; ref: { collection: string; id: string } }[] } },
+  args: {
+    body: { text: string; title?: string; link_url?: string; mentions?: readonly { text: string; ref: { collection: string; id: string } }[] };
+    /** The kept notice this is, when it was written down first. */
+    activity_id?: string;
+  },
 ): void => {
   if (!bus) return;
   try {
     bus.emit({
       kind: 'notification.notify',
+      ...(args.activity_id !== undefined ? { activity_id: args.activity_id } : {}),
       ...(args.body.title !== undefined ? { title: args.body.title } : {}),
       text: args.body.text,
       ...(args.body.link_url !== undefined ? { link_url: args.body.link_url } : {}),

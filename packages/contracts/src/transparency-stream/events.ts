@@ -203,6 +203,8 @@ export type TransparencyEvent =
        *  main-turn call, `'tool_loop'` = a reinvoke after tools ran).
        *  § B.15 user-must-see failure. */
       readonly kind: 'engine.decoder_unavailable';
+      /** Safe classification only. Account labels and provider replies stay on the server. */
+      readonly scheduled_model_issue?: import('../prompt-schedule.js').PromptModelIssue;
       readonly reason: TransparencyDecoderUnavailableReason;
       readonly site: TransparencyDecoderUnavailableSite;
       /** Absolute UTC cooldown expiry; absent when the deadline is unknown. */
@@ -374,6 +376,7 @@ export const TRANSPARENCY_COST_HALT_REASONS: ReadonlyArray<TransparencyCostHaltR
  *  the AIOutput failed validation; `'provider_failure'` = everything
  *  else (thrown provider / network / executor error); 'cooldown' = an otherwise
  *  eligible source is temporarily blocked after a provider failure;
+ *  `'model_refused'` = the provider explicitly declined the request.
  *  `'model_unavailable'` = the provider said it does not have the model the
  *  owner chose (retired, renamed or mistyped), so the owner must choose another
  *  (2026-11-16: before, it read as `provider_failure`, "the AI provider failed
@@ -389,6 +392,7 @@ export type TransparencyDecoderUnavailableReason =
   | 'invalid_output'
   | 'cooldown'
   | 'model_unavailable'
+  | 'model_refused'
   | 'output_limit';
 export const TRANSPARENCY_DECODER_UNAVAILABLE_REASONS: ReadonlyArray<TransparencyDecoderUnavailableReason> = [
   'no_source',
@@ -396,6 +400,7 @@ export const TRANSPARENCY_DECODER_UNAVAILABLE_REASONS: ReadonlyArray<Transparenc
   'invalid_output',
   'cooldown',
   'model_unavailable',
+  'model_refused',
   'output_limit',
 ];
 

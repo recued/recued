@@ -393,6 +393,15 @@ describe('D-149 follow-on — applyFieldDelegateEvent', () => {
     expect(config.max_lead_time_days).toBe(45);
   });
 
+  it('⛔ an emptied number field is refused with what is allowed, never saved as 0', () => {
+    const config = seedWorkingConfig('scheduling_link', validScheduling());
+    applyFieldDelegateEvent('scheduling_link', config,
+      fieldEvent({ control: 'number', fieldKey: 'min_advance_notice_hours', value: '' }));
+    // As 0, the page would take bookings that start now.
+    expect(validateConfigForKind('scheduling_link', config).failures)
+      .toMatchObject([{ code: 'min_advance_notice_out_of_range' }]);
+  });
+
   it('the approval-notification sender writes through the nested field path', () => {
     const config = seedWorkingConfig('scheduling_link', null);
     applyFieldDelegateEvent(

@@ -19,6 +19,8 @@ let call: (slug: string, input: Record<string, unknown>) => Promise<Record<strin
 const commands: string[] = [];
 const answers: unknown[] = [];
 
+// Cold Chrome can spend up to 180 s registering the extension worker.
+// Allow time for the fixture build and launch too. Each action test keeps its own deadline.
 beforeAll(async () => {
   server = createServer((request, response) => {
     const path = new URL(request.url!, base ?? 'http://fixture').pathname;
@@ -71,7 +73,7 @@ beforeAll(async () => {
         channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 'post-action-chrome', turn_id,
       } }) as Promise<Record<string, any>>;
   };
-}, 90_000);
+}, 240_000);
 afterAll(async () => { await chrome?.close(); await new Promise<void>(resolve => server?.close(() => resolve())); });
 
 const read = async (path: string) => {

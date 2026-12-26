@@ -118,7 +118,7 @@ export interface LlmSubstrate {
 export const composeLlmSubstrate = (deps: ComposeLlmSubstrateDeps): LlmSubstrate => {
   const { db, keys, envLlmConfig } = deps;
 
-  const llmAdapterRegistry = createLLMAdapterRegistry();
+
   const llmEmbeddingsAdapterRegistry = createDefaultEmbeddingsRegistry();
   const llmTranscriptionAdapterRegistry = createDefaultTranscriptionRegistry();
   const emptyTabProbe = async (): Promise<Set<WebChatTab>> => new Set();
@@ -153,6 +153,8 @@ export const composeLlmSubstrate = (deps: ComposeLlmSubstrateDeps): LlmSubstrate
       llmConfig = envLlmConfig;
     }
   }
+
+  const llmAdapterRegistry = createLLMAdapterRegistry({ connected: llmManager?.aiConnections?.complete });
 
   // D-262 follow-on — the quota tracker, built AFTER the config manager so it
   // can be hydrated from the persisted snapshot and write back through it.
@@ -241,12 +243,15 @@ export const composeLlmSubstrate = (deps: ComposeLlmSubstrateDeps): LlmSubstrate
             provider: entry.provider,
             model: entry.model,
             api_key: entry.api_key,
+            ai_connection_id: entry.ai_connection_id,
             ...(entry.base_url !== undefined ? { base_url: entry.base_url } : {}),
             ...(entry.system_role_ok !== undefined
               ? { system_role_ok: entry.system_role_ok } : {}),
             ...(entry.native_json_ok !== undefined
               ? { native_json_ok: entry.native_json_ok } : {}),
             ...(entry.image_input_ok === true ? { image_input_ok: true } : {}),
+            ...(entry.output_room !== undefined ? { output_room: entry.output_room } : {}),
+            ...(entry.context_window_stated !== undefined ? { context_window_stated: entry.context_window_stated } : {}),
           },
           source: { kind: 'pool', entry_id: entry.id },
         });
@@ -259,6 +264,9 @@ export const composeLlmSubstrate = (deps: ComposeLlmSubstrateDeps): LlmSubstrate
       ...(slot.system_role_ok === false ? { system_role_unsupported: true } : {}),
       ...(slot.native_json_ok === false ? { json_mode_unsupported: true } : {}),
       ...(slot.image_input_ok === true ? { image_input_seen: true } : {}),
+      // 2026-12-20 — D-344 room to think: the room an endpoint needed, and a window a refusal stated.
+      ...(slot.output_room !== undefined ? { output_room: slot.output_room } : {}),
+      ...(slot.context_window_stated !== undefined ? { context_window: slot.context_window_stated } : {}),
     })));
 
     onEndpointCapabilityLearned((note) => {
@@ -277,6 +285,9 @@ export const composeLlmSubstrate = (deps: ComposeLlmSubstrateDeps): LlmSubstrate
             ...(note.image_input_seen !== undefined
               ? { image_input_ok: note.image_input_seen }
               : {}),
+            // 2026-12-20 — likewise only an announcement about room or a stated window moves those (`false` deletes).
+            ...(note.output_room !== undefined ? { output_room: note.output_room } : {}),
+            ...(note.context_window !== undefined ? { context_window_stated: note.context_window } : {}),
           });
         }
       } catch {

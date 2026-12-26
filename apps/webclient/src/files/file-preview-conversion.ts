@@ -1,3 +1,4 @@
+import { serializeLogsRunAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import type { FilePreviewConversionAvailability, FilePreviewConversionRequest, FilePreviewConversionResult,
   FilePreviewConverter, FilePreviewRequest, FilePreviewResult } from '@recued/contracts';
@@ -43,8 +44,8 @@ export const mountPreviewConversion = (host: PreviewConversionHost): void => {
   const approvals = doc.createElement('a'); approvals.href = '#approvals'; approvals.target = '_blank'; approvals.rel = 'noopener';
   approvals.textContent = 'Review approval (new tab)'; approvals.hidden = true;
   const activity = doc.createElement('p'); activity.hidden = true;
-  const activityLink = doc.createElement('a'); activityLink.href = '#logs'; activityLink.target = '_blank'; activityLink.rel = 'noopener';
-  activityLink.textContent = 'View Activity (new tab)';
+  const activityLink = doc.createElement('a'); activityLink.target = '_blank'; activityLink.rel = 'noopener';
+  activityLink.textContent = 'View this run (new tab)'; activityLink.hidden = true;
   activity.append('Conversion continues if you close this preview. ', activityLink);
   controls.append(label, action, packs, refresh);
   panel.append(heading, explanation, remote, controls, status, approvals, activity);
@@ -91,6 +92,8 @@ export const mountPreviewConversion = (host: PreviewConversionHost): void => {
     status.setAttribute('role', result.state === 'failed' ? 'alert' : 'status');
     busy = result.state === 'running' || result.state === 'awaiting_approval';
     activity.hidden = !busy;
+    activityLink.hidden = result.run_id === undefined;
+    if (result.run_id !== undefined) activityLink.href = serializeLogsRunAddress({ runId: result.run_id });
     action.disabled = reader.disabled = busy;
     if (busy) timer = setTimeout(() => { void check(); }, 1500);
   };
@@ -117,7 +120,7 @@ export const mountPreviewConversion = (host: PreviewConversionHost): void => {
     explanation.textContent = 'A document reader can convert this file to text. Conversion may need your approval. Images, layout and some content may be omitted.';
     requestId ??= crypto.randomUUID();
     busy = true; action.disabled = reader.disabled = true; action.textContent = 'Preparing conversion…';
-    activity.hidden = false;
+    activity.hidden = false; activityLink.hidden = true;
     status.setAttribute('role', 'status'); status.textContent = 'Preparing the reader. Any required approval appears in Approvals.';
     const request = { action: 'start' as const, record_id: host.target.record_id, selection_revision: host.target.selection_revision!,
       request_id: requestId, converter: reader.value as FilePreviewConverter };

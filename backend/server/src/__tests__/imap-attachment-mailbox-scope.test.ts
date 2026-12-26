@@ -17,6 +17,8 @@ import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMailMessageAttachments, mailAttachmentVersion, mailConversationAttachments } from '../collections/mail/message-attachments.js';
+import { composeMailForward, FORWARD_FILE_TOO_BIG_REASON, readMailAttachmentFiles } from '../mail-recipe-reads.js';
+import { MAIL_SEND_ATTACHMENT_MAX_BYTES } from '@recued/contracts';
 import { makeFileReadRpcHandlers } from '../file-read-rpc-handler.js';
 import type { WsClient } from '../ws-server.js';
 
@@ -24,7 +26,7 @@ import type { AnnotationRpcDeps } from '../annotation-handler.js';
 import { attachFile } from '../collections/file/attach-file.js';
 import { createInboundFileCollection, inboundFileRecordId } from '../collections/file/inbound-file-collection.js';
 import { createInstanceStore } from '../collections/instance-store.js';
-import { legacyAttachmentsAmbiguousIn } from '../collections/mail/mail-attachment-source-id.js';
+import { legacyAttachmentsAmbiguousIn, mailAttachmentEmailIn } from '../collections/mail/mail-attachment-source-id.js';
 import { createMailCollection, type MailCollection } from '../collections/mail/mail-collection.js';
 import type {
   CanonicalMessage,
@@ -100,16 +102,18 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const mailbox = (slug: string, scan: CanonicalMessage[] = [], sendCapable = false) => {
+  /** `fetchable`: the provider reads an email back from the mailbox, as Forward checks it (D-348). */
+  const mailbox = (slug: string, scan: CanonicalMessage[] = [], sendCapable = false, fetchable = false,
+    kind: 'imap' | 'gmail' = 'imap') => {
     /** The attachments each upsert handed its hook (D-315). */
     const upserted: string[][] = [];
     const sent: OutgoingMessage[] = [];
     instances.upsert({
-      platform: 'mail', slug, adapter_type: 'imap', config: {}, caps: {}, auth_state: 'healthy', last_synced_at: null,
+      platform: 'mail', slug, adapter_type: kind, config: {}, caps: {}, auth_state: 'healthy', last_synced_at: null,
     } as never);
     let sync: ProviderSyncCallback | null = null;
     const provider: MailProvider = {
-      kind: 'imap', slug, sendCapable, mutationCapable: false, accountEmail: `${slug}@example.com`,
+      kind, slug, sendCapable, mutationCapable: false, accountEmail: `${slug}@example.com`,
       async connect() {},
       async close() {},
       async initialScan(opts) { for (const message of scan) if (!(await opts.onMessage(message))) break; },
@@ -118,6 +122,7 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
         return async () => { sync = null; };
       },
       health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0 }),
+      ...(fetchable ? { async fetchMessage(source_id: string) { return scan.find((message) => message.source_id === source_id) ?? null; } } : {}),
       ...(sendCapable ? { async send(message: OutgoingMessage) {
         sent.push(message);
         return { source_id: 'sent', message_id: '<sent@example.com>', sent_at: NOW, thread_id: 't-7' };
@@ -510,6 +515,38 @@ describe('two IMAP mailboxes holding an email under one id', () => {
   });
 });
 
+describe('D-417 — the email an attachment came with', () => {
+  it('is in the mailbox that holds it when the file is named by the email alone, as every Gmail attachment is', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([part('%PDF-1.4 work invoice')])]);
+    const home = w.mailbox('home', [email([part('%PDF-1.4 statement')], { source_id: '18f3a' })], false, false, 'gmail');
+    await work.collection.sync.start();
+    await home.collection.sync.start();
+    const emailOf = mailAttachmentEmailIn(w.registry);
+    const id = home.collection.list({ platform: 'mail', slug: 'home', limit: 10 })[0]!.record_id;
+    const source = w.files.get(legacyFile(id))!.source_id;
+    expect(source).toBe(`${id}:part-0`);
+    expect(emailOf(source)).toEqual({ slug: 'home', record_id: id });
+    // One named with its mailbox says it itself.
+    const own = work.row().record_id;
+    expect(emailOf(w.files.get(scopedFile('work', own))!.source_id)).toEqual({ slug: 'work', record_id: own });
+  });
+
+  it('⛔ names no mailbox once two IMAP accounts hold the id, or when none holds the email', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([], { has_attachments: true })]);
+    await work.collection.sync.start();
+    const id = work.row().record_id;
+    const source = w.files.get(await w.legacyAttachment(id, '%PDF-1.4 work invoice'))!.source_id;
+    const emailOf = mailAttachmentEmailIn(w.registry);
+    expect(emailOf(source)).toEqual({ slug: 'work', record_id: id });
+    await w.mailbox('home', [email([])]).collection.sync.start();
+    expect(emailOf(source)).toEqual({ slug: null, record_id: id });
+    expect(emailOf('mail:gone:part-0')).toEqual({ slug: null, record_id: 'mail:gone' });
+    expect(emailOf('upload-1')).toBeUndefined();
+  });
+});
+
 describe('reading an email’s attachments', () => {
   it('gives a shared id only this mailbox’s own files — never the legacy file, which may be the other account’s', async () => {
     const w = world();
@@ -633,5 +670,90 @@ describe('a received-file trigger, when an email’s attachment is filed again',
 
     expect(w.stored()).toEqual([scopedFile('work', id)]);
     expect(trigger.runs).toEqual([scopedFile('work', id)]);
+  });
+});
+
+describe('D-348 slice 1 — a recipe reading an email’s files (core.mail.attachments-read)', () => {
+  const deps = (w: ReturnType<typeof world>) => ({ registry: w.registry, annotations: w.annotations, blobs: w.blobs,
+    getIncarnation: (slug: string) => w.instances.getIncarnation!('mail', slug) });
+
+  it('gives only this mailbox’s own file, by the id a send attaches and a save takes', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([part('%PDF-1.4 work')])]);
+    const home = w.mailbox('home', [email([part('%PDF-1.4 home')])]);
+    await work.collection.sync.start();
+    await home.collection.sync.start();
+    const id = work.row().record_id;
+    expect(home.row().record_id).toBe(id);
+
+    await expect(readMailAttachmentFiles(deps(w), { slug: 'work', record_id: id })).resolves.toEqual({
+      found: true,
+      attachments: [{ file_id: scopedFile('work', id), filename: 'invoice.pdf', mime_type: 'application/pdf', size: 13 }],
+      file_ids: [scopedFile('work', id)],
+      unavailable: [],
+      warnings: [],
+      truncated: false,
+    });
+    await expect(readMailAttachmentFiles(deps(w), { slug: 'home', record_id: id })).resolves.toMatchObject({
+      file_ids: [scopedFile('home', id)],
+    });
+  });
+
+  it('lists a file it holds no copy of apart, never among those to send or save', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([part('invoice')])]);
+    await work.collection.sync.start();
+    const id = work.row().record_id;
+    vi.spyOn(w.blobs, 'has').mockResolvedValueOnce(false);
+    await expect(readMailAttachmentFiles(deps(w), { slug: 'work', record_id: id })).resolves.toEqual({
+      found: true,
+      attachments: [],
+      file_ids: [],
+      unavailable: [{ file_id: scopedFile('work', id), filename: 'invoice.pdf', reason: expect.stringContaining('bytes are missing') }],
+      warnings: [],
+      truncated: false,
+    });
+  });
+
+  it('warns of an email that reports files none of which are saved, and answers found: false for one it does not hold', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([], { has_attachments: true })]);
+    await work.collection.sync.start();
+    const id = work.row().record_id;
+    await expect(readMailAttachmentFiles(deps(w), { slug: 'work', record_id: id })).resolves.toMatchObject({
+      found: true, file_ids: [], warnings: ['This email reports attachments, but no attachment files are available yet.'],
+    });
+    await expect(readMailAttachmentFiles(deps(w), { slug: 'work', record_id: 'mail:0123456789abcdef0123456789abcdef' }))
+      .resolves.toMatchObject({ found: false, file_ids: [], warnings: [] });
+  });
+
+  it('forwards an email with only this mailbox’s own file, and refuses one too big to send rather than drop it', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([part('%PDF-1.4 work')])], true, true);
+    const home = w.mailbox('home', [email([part('%PDF-1.4 home')])]);
+    await work.collection.sync.start();
+    await home.collection.sync.start();
+    const id = work.row().record_id;
+    const forwardDeps = {
+      message: {
+        getCollection: (slug: string) => w.registry.get('mail', slug) as MailCollection | undefined,
+        listMailInstances: async () => ({ instances: [{ slug: 'work', send_capable: true, auth_state: 'healthy' }] }),
+      },
+      attachments: deps(w),
+    };
+    const forward = await composeMailForward(forwardDeps, { slug: 'work', record_id: id });
+    expect(forward).toMatchObject({
+      subject: 'Fwd: Invoice',
+      attachments: [scopedFile('work', id)],
+      files: [{ file_id: scopedFile('work', id), filename: 'invoice.pdf', mime_type: 'application/pdf', size: 13 }],
+    });
+    expect(forward.body).toContain('From: billing@vendor.example');
+
+    const lifecycle = w.files.attachmentLifecycle!;
+    const selection = lifecycle.selection.bind(lifecycle);
+    vi.spyOn(lifecycle, 'selection').mockImplementation((file_id) => ({ ...selection(file_id), size: MAIL_SEND_ATTACHMENT_MAX_BYTES + 1 }));
+    await expect(composeMailForward(forwardDeps, { slug: 'work', record_id: id })).rejects.toMatchObject({
+      code: 'MAIL_FORWARD_UNAVAILABLE', message: FORWARD_FILE_TOO_BIG_REASON,
+    });
   });
 });

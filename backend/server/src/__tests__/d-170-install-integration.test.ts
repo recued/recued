@@ -309,6 +309,22 @@ describe('D-170 install integration — wide composition in an app_pack', () => 
     });
   });
 
+  it('keeps which of its operations cost a call each, which the catalog does not say', async () => {
+    const { operations, ...rest } = wideComposition();
+    const paidOf = async (paid: string) => {
+      await env.install(appPack({ ...rest, operations: operations.map((row) => (row.op === paid ? { ...row, spends_per_call: true } : row)) }));
+      return env.contractStore.get('installed_pack', ['acme-crm'])?.value;
+    };
+    expect(await paidOf('deal.read')).toMatchObject({ paid_operations: ['deal.read'] });
+    expect(await paidOf('none')).toMatchObject({ paid_operations: [] });
+  });
+
+  it('keeps what the pack signs in to, whose manifest no server has at hand', async () => {
+    const requirement = { api_base: 'https://api.acme.example', vendor: 'acme_crm', auth: { type: 'bearer' as const } };
+    await env.install({ ...appPack(wideComposition()), connection_requirements: [requirement] } as BulkPackManifest);
+    expect(env.contractStore.get('installed_pack', ['acme-crm'])?.value).toMatchObject({ sign_in: { name: 'Acme CRM', requirement, slot: 'acme' } });
+  });
+
   it('stamps a third-party body and grant ids with verified pack provenance', async () => {
     const manifest = {
       ...appPack(wideComposition()),

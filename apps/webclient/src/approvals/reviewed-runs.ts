@@ -3,15 +3,10 @@ import { preapprovalNeedsChecking, type Conn, type PreapprovalHistoryView, type 
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { createApprovalReviewLayout } from './review-layout.js';
+import { RUN_STATE_WORDS, runStateWords } from './run-words.js';
 
 export const preapprovalHref = (proposalId?: string): string =>
   serializeShellRoute('approvals', 'preapproval', proposalId);
-
-const statusLabels = {
-  prepared: 'Prepared', active: 'Active', running: 'Running', held: 'Held', succeeded: 'Completed',
-  partial: 'Partially completed', failed: 'Failed', in_doubt: 'Outcome checked', cancelled: 'Cancelled',
-  expired: 'Expired', invalidated: 'Invalidated',
-} as const;
 
 interface RunRow {
   id: string;
@@ -29,7 +24,7 @@ const runRow = (run: PreapprovalInspection): RunRow => {
   const outcome = undo ? ('draft_id' in undo ? 'Send undone' : 'Waiting to send')
     : needsChecking ? 'Needs checking'
       : stopped ? (stopped.kind === 'review' ? 'Needs review' : 'Skipped')
-        : run.status === 'awaiting_owner' ? 'Awaiting review' : statusLabels[run.execution_status];
+        : run.status === 'awaiting_owner' ? RUN_STATE_WORDS.prepared : runStateWords(run);
   return {
     id: run.proposal_id,
     title: run.run_title ?? run.reviewed?.recipe.display_name ?? run.retired_review?.recipe_name
@@ -78,7 +73,7 @@ export const reviewedRunsBackLink = (doc: Document, owner: object, proposalId: s
   const visit = matchingVisit(owner, view);
   const link = doc.createElement('a');
   link.href = preapprovalHref();
-  link.textContent = visit?.selectedId === proposalId ? 'Back to reviewed runs' : 'Every run you have looked at';
+  link.textContent = visit?.selectedId === proposalId ? 'Back to the runs' : 'Runs you have looked at';
   link.onclick = event => {
     if (!view || !plainClick(event) || visit?.selectedId !== proposalId || historyVisits.get(owner) !== visit) return;
     event.preventDefault();
@@ -172,7 +167,7 @@ export const mountReviewedRuns = (opts: { root: HTMLElement; document: Document;
     return element;
   };
   const refresh = button('Refresh');
-  const frame = createApprovalReviewLayout(doc, host, { title: 'Run reviews', view: 'runs', refresh });
+  const frame = createApprovalReviewLayout(doc, host, { title: 'Runs you have looked at', view: 'runs', refresh });
   const controls = doc.createElement('div');
   controls.className = 'reviewed-runs-toolbar';
   const field = doc.createElement('div');

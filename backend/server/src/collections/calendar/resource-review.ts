@@ -30,10 +30,10 @@ export const captureCalendarResource = (deps: CalendarDispatcherDeps,
   }
   const normalized = operation === 'calendar-update'
     ? normalizeCalendarMutationPatch(input.patch as Partial<CanonicalEvent>, row.event) : undefined;
-  // D-407 slice 4 — a marking taken away and no alert left are kept as no field, as the event reads back.
+  // D-407 slice 4 — a marking taken away is kept as no field, as the event reads back, and so is no alert on a connected calendar.
   const patch = normalized === undefined ? undefined : { ...normalized,
     ...(normalized.marked_private === false ? { marked_private: undefined } : {}),
-    ...(normalized.reminders !== undefined && normalized.reminders.length === 0 ? { reminders: undefined } : {}) };
+    ...(!local && normalized.reminders?.length === 0 ? { reminders: undefined } : {}) };
   const keys = new Set(['summary', 'start_at', 'end_at', 'timezone', 'is_all_day', 'status', 'location',
     ...Object.keys(patch ?? {})]);
   const before: Record<string, unknown> = {};

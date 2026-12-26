@@ -32,6 +32,7 @@
 import type { RecipeDefinition, RecipeStep } from '@recued/contracts';
 import { collectRefs, stepType } from '@recued/contracts';
 import { canonicalHash, canonicalize } from '@recued/cache';
+import { withCardFormats } from './card-formats.js';
 
 /** A single `{{ns.path}}` dependency — the execute-time resolver will
  *  walk `ns` + `path` in the live NamespaceStores to read the current
@@ -83,7 +84,8 @@ export interface StepSeed {
  *  added 10 s apart got a `joined_at` 12 min old; 269 such steps shipped). An
  *  author who wants a fixed time passes one in, and the steps downstream of it
  *  cache on the value itself. `date_format` / `date_parse` stay: neither reads
- *  the clock (`"now"` is not a date to them). */
+ *  the time (`"now"` is not a date to them). They do read the owner's ZONE, named
+ *  or not, so it is in every key (`computeStepCacheKey`). */
 const PURE_TRANSFORMS: ReadonlySet<string> = new Set([
   // Collection
   'filter', 'sort', 'map', 'reduce', 'unique', 'flatten', 'slice',
@@ -111,6 +113,16 @@ const PURE_TRANSFORMS: ReadonlySet<string> = new Set([
   'find', 'pluck', 'sum', 'min_by', 'max_by', 'percent', 'join',
 ]);
 
+/** `Sent {{step.sent_at:relative}}` prints "Sent 3 days ago", counted from the time it is read. ⛔ The key holds the date, not
+ *  the day it is read on, so a text that said "today" said so again tomorrow, for as long as it was read daily (found
+ *  2026-12-22; no shipped recipe has one in a sentence, and a reference alone prints the raw date). A transform that holds
+ *  one is never cached. */
+const RELATIVE_HINT = /:relative\s*\}\}/u;
+
+/** A reference inside a reference, `{{config.names.{{config.who}}}}`: `collectRefs` finds neither of the two, so the key would
+ *  be the same whoever `who` is. The validator refuses one; a recipe sent along with its run is not validated. Never kept. */
+const NESTED_REF = /\{\{[^{}]*\{\{/u;
+
 /** Prepare a step for sourceHash by folding in out-of-band fields the
  *  caller supplied — currently just `ingredient_version`. Kept as a
  *  stable chokepoint so the hash contract evolves in ONE place if we
@@ -128,7 +140,8 @@ const normalizeStepForHash = (
   if (ingredientVersion != null && step.ingredient) {
     return { ...step, __ingredient_version: ingredientVersion };
   }
-  return step;
+  // A card kept from before its values' formats counted is not this one.
+  return step.transform === 'to_summary' ? withCardFormats(step) : step;
 };
 
 export interface AnalyzeStepOptions {
@@ -163,6 +176,10 @@ export const analyzeStep = async (
     : null;
   const sourceHash = await canonicalHash(normalizeStepForHash(raw, ingredientVersion));
 
+  if (NESTED_REF.test(JSON.stringify(step))) {
+    return { id, kind, cacheable: false, ingredientCandidate: false, sourceHash, refs };
+  }
+
   let cacheable = false;
   let ingredientCandidate = false;
   if (kind === 'transform') {
@@ -174,7 +191,8 @@ export const analyzeStep = async (
     // change — and each hit slides the 24 h expiry. 48 shipped steps.
     const applied = name === 'map' ? raw.apply : undefined;
     cacheable = PURE_TRANSFORMS.has(name)
-      && (applied === undefined || (typeof applied === 'string' && PURE_TRANSFORMS.has(applied)));
+      && (applied === undefined || (typeof applied === 'string' && PURE_TRANSFORMS.has(applied)))
+      && !RELATIVE_HINT.test(JSON.stringify(step));
   } else if (kind === 'guard') {
     cacheable = true;
   } else if (kind === 'ingredient') {
@@ -208,7 +226,13 @@ export const analyzeSteps = async (
  *  without threading full NamespaceStores. */
 export interface DepResolver {
   resolve(ref: RefPath): unknown;
+  /** The currency the recipe says its amounts are in (`currencyIn`); undefined when it says nothing. */
+  currency?(): unknown;
 }
+
+/** What every step reads, whether it says so or not: a date step that names no `time_zone`, and a `{{…:date}}` in any text,
+ *  use the owner's. ⛔ Left out of the key, a step printed the old day after the owner changed their time zone (2026-12-22). */
+const OWNER_ZONE: RefPath = { ns: 'context', path: 'server.time_zone' };
 
 /** Build the step cache key: `sha256(sourceHash + sha256(canonical(deps)))`.
  *  Content-addressable — two steps across different recipes with the
@@ -222,14 +246,20 @@ export const computeStepCacheKey = async (
   // collectRefs. Use the ref's `ns.path` as the object key so the
   // canonical hash is stable regardless of insertion order.
   const depValues: Record<string, unknown> = {};
-  for (const ref of seed.refs) {
+  for (const ref of [OWNER_ZONE, ...seed.refs]) {
     depValues[`${ref.ns}.${ref.path}`] = resolver.resolve(ref);
   }
+  // ⛔ A step writes amounts in the recipe's currency without a reference to it: "Pipeline: €12,000" read from an account in
+  // euros would come back for one in dollars with the same total. A recipe that names no currency keeps the key it had.
+  const currency = resolver.currency?.();
+  if (currency !== undefined) depValues['metadata.currency'] = currency;
   const depsHash = await canonicalHash(depValues);
   // Prefix with a version tag so future key-format changes don't
   // silently collide with old entries. Stores will show orphan old-
   // format entries after an upgrade; LRU evicts them naturally.
-  return `v1:step:${seed.sourceHash}:${depsHash}`;
+  // v2 (2026-12-24): a v1 entry of a step that names a stored record sits under the key of "no such record", with what the
+  // record said then. It would answer for the record once that is deleted.
+  return `v2:step:${seed.sourceHash}:${depsHash}`;
 };
 
 /** Sanity helper for tests and the execute.ts integration: canonicalize

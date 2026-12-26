@@ -1685,6 +1685,225 @@ describe('D-201 Slices 1 / 5A / 5B2B / 7D / 7E / 8A / 8G webhook control-plane R
       .toBe('manual_pending');
   });
 
+  describe('Slice 10CC — an address in the own network', () => {
+    const HOME = 'http://192.168.1.20:7777/v1/webhooks/opaquePublicId_0123456789abcdef';
+    const COMPUTER = 'http://127.0.0.1:7777/v1/webhooks/opaquePublicId_0123456789abcdef';
+    /** Nothing public at all: no switch, no address, no listener. */
+    const atHome = (input: {
+      own?: false;
+      readiness?: Record<string, unknown>;
+      network?: Record<string, unknown>;
+    } = {}): WebhookIngressRpcDeps['runtimeReadiness'] => () => ({
+      endpoint_url: null,
+      profile_runtime_available: true,
+      paired_connection_available: true,
+      listener_available: false,
+      switched_on: false,
+      public_reachability_enabled: false,
+      tls_ready: false,
+      clock_ready: true,
+      test_delivery_supported: true,
+      vault_unlocked: true,
+      server_unpaused: true,
+      ...input.readiness,
+      ...(input.own === false ? {} : {
+        own_network: {
+          addresses: [{ url: HOME, kind: 'network' }, { url: COMPUTER, kind: 'computer' }],
+          confirmed_stands: true,
+          listener_available: true,
+          enabled: true,
+          in_container: false,
+          ...input.network,
+        },
+      }),
+    });
+    const PUBLIC_DOWN = [
+      'webhooks_switched_off',
+      'public_url_unavailable',
+      'public_reachability_disabled',
+      'tls_unavailable',
+    ];
+    const camera = async (deps: WebhookIngressRpcDeps, environment: 'live' | 'test' = 'live') => {
+      const created = await handleWebhookIngressCreate(deps, {
+        display_name: 'Front door camera',
+        profile_id: 'generic.static-header-token.v1',
+        environment,
+        registration_mode: 'manual',
+        selected_event_types: ['delivery'],
+      }, owner);
+      await handleWebhookCredentialWrite(deps, {
+        ingress_id: created.ingress.ingress_id,
+        credentials: { header_name: 'X-Camera', header_token: 'camera-secret' },
+      }, owner);
+      return created.ingress.ingress_id;
+    };
+    const view = async (deps: WebhookIngressRpcDeps, ingressId: string) =>
+      (await handleWebhookIngressGet(deps, { ingress_id: ingressId }, owner)).ingress!;
+
+    it('is offered, confirmed and used on a server with nothing public', async () => {
+      const deps = makeDeps();
+      deps.runtimeReadiness = atHome();
+      const id = await camera(deps);
+      expect(await view(deps, id)).toMatchObject({
+        endpoint_url: null,
+        own_network: {
+          addresses: [{ url: HOME, kind: 'network' }, { url: COMPUTER, kind: 'computer' }],
+          confirmed_url: null,
+          blockers: [],
+        },
+        // Only the owner's own next step stands between it and ready.
+        readiness: { blockers: ['registration_incomplete'], public_blockers: PUBLIC_DOWN },
+      });
+      // Nothing to confirm on the public side, as before the slice.
+      await expect(handleWebhookManualRegistrationConfirm(deps, { ingress_id: id }, owner))
+        .rejects.toMatchObject({ code: 'webhook_not_ready', details: { blockers: ['public_url_unavailable'] } });
+      const confirmed = await handleWebhookManualRegistrationConfirm(deps, {
+        ingress_id: id,
+        endpoint_url: HOME,
+      }, owner);
+      expect(confirmed.ingress).toMatchObject({
+        registration_state: 'registered',
+        intake_state: 'ready',
+        own_network: { confirmed_url: HOME, blockers: [] },
+        readiness: { can_enable: true, blockers: [], public_blockers: PUBLIC_DOWN },
+      });
+      await expect(handleWebhookIngressEnable(deps, { ingress_id: id }, owner)).resolves
+        .toMatchObject({ ingress: { intake_state: 'enabled', health: { status: 'healthy' } } });
+    });
+
+    it('⛔ takes from the owner only an address this server derives itself', async () => {
+      const deps = makeDeps();
+      deps.runtimeReadiness = atHome();
+      const id = await camera(deps);
+      for (const wrong of [
+        'http://203.0.113.9/v1/webhooks/opaquePublicId_0123456789abcdef',
+        'https://hooks.example/v1/webhooks/opaquePublicId_0123456789abcdef',
+        `${HOME}/`,
+        '',
+      ]) {
+        await expect(handleWebhookManualRegistrationConfirm(deps, {
+          ingress_id: id,
+          endpoint_url: wrong,
+        }, owner), wrong).rejects.toMatchObject({ code: 'conflict' });
+      }
+      await expect(handleWebhookManualRegistrationConfirm(deps, {
+        ingress_id: id,
+        endpoint_url: 7 as never,
+      }, owner)).rejects.toMatchObject({ code: 'bad_request' });
+      expect(deps.store.get(id)?.confirmed_endpoint_url).toBeNull();
+    });
+
+    it('⛔ is offered to no sender that is always on the internet', async () => {
+      const deps = makeDeps();
+      // Even were one derived, the store refuses it for this profile.
+      deps.runtimeReadiness = atHome({ own: false });
+      const created = await createStripe(deps);
+      await handleWebhookCredentialWrite(deps, {
+        ingress_id: created.ingress.ingress_id,
+        credentials: { endpoint_secret: 'whsec_write-only' },
+      }, owner);
+      const stripe = await view(deps, created.ingress.ingress_id);
+      expect(stripe.own_network).toBeUndefined();
+      expect(stripe.readiness.blockers).toEqual(expect.arrayContaining(PUBLIC_DOWN));
+      deps.runtimeReadiness = atHome();
+      await expect(handleWebhookManualRegistrationConfirm(deps, {
+        ingress_id: created.ingress.ingress_id,
+        endpoint_url: HOME,
+      }, owner)).rejects.toMatchObject({ code: expect.any(String) });
+      expect(deps.store.get(created.ingress.ingress_id)?.confirmed_endpoint_url).toBeNull();
+    });
+
+    it('is held up by its own side alone, and says which', async () => {
+      const deps = makeDeps();
+      deps.runtimeReadiness = atHome();
+      const id = await camera(deps);
+      await handleWebhookManualRegistrationConfirm(deps, { ingress_id: id, endpoint_url: HOME }, owner);
+      await handleWebhookIngressEnable(deps, { ingress_id: id }, owner);
+
+      deps.runtimeReadiness = atHome({ network: { enabled: false } });
+      expect(await view(deps, id)).toMatchObject({
+        own_network: { blockers: ['own_network_disabled'] },
+        readiness: { can_enable: false, blockers: ['own_network_disabled'] },
+        health: { status: 'degraded' },
+      });
+      deps.runtimeReadiness = atHome({ network: { listener_available: false } });
+      expect((await view(deps, id)).readiness.blockers).toEqual(['own_network_listener_unavailable']);
+      // The home router gave this computer another address.
+      deps.runtimeReadiness = atHome({ network: { confirmed_stands: false } });
+      expect(await view(deps, id)).toMatchObject({
+        own_network: { confirmed_url: HOME, blockers: [] },
+        readiness: { registration_endpoint_matches: false, blockers: ['registration_endpoint_changed'] },
+        health: { status: 'degraded' },
+      });
+      // What both sides need still counts.
+      deps.runtimeReadiness = atHome({ readiness: { vault_unlocked: false } });
+      expect((await view(deps, id)).readiness.blockers).toEqual(['vault_locked']);
+      deps.runtimeReadiness = atHome();
+      expect(await view(deps, id)).toMatchObject({ health: { status: 'healthy' } });
+    });
+
+    it('goes to the public address when the owner says the sender has that one, and back', async () => {
+      const deps = makeDeps();
+      const PUBLIC = 'https://hooks.example/v1/webhooks/opaquePublicId_0123456789abcdef';
+      const both = (network: Record<string, unknown> = {}) => atHome({
+        readiness: {
+          endpoint_url: PUBLIC,
+          listener_available: true,
+          switched_on: true,
+          public_reachability_enabled: true,
+          tls_ready: true,
+        },
+        network,
+      });
+      deps.runtimeReadiness = both();
+      const id = await camera(deps);
+      // An app from before the slice names no address: the public one, as then.
+      expect((await handleWebhookManualRegistrationConfirm(deps, { ingress_id: id }, owner)).ingress)
+        .toMatchObject({ own_network: { confirmed_url: null }, readiness: { can_enable: true } });
+      expect(deps.store.get(id)?.confirmed_endpoint_url).toBe(PUBLIC);
+      // LAN off for webhooks holds up no webhook on the internet.
+      deps.runtimeReadiness = both({ enabled: false });
+      expect((await view(deps, id)).readiness.blockers).toEqual([]);
+      deps.runtimeReadiness = both();
+      for (const [url, confirmedUrl] of [[HOME, HOME], [PUBLIC, null]] as const) {
+        expect((await handleWebhookManualRegistrationConfirm(deps, {
+          ingress_id: id,
+          endpoint_url: url,
+        }, owner)).ingress.own_network?.confirmed_url).toBe(confirmedUrl);
+        expect(deps.store.get(id)?.confirmed_endpoint_url).toBe(url);
+      }
+    });
+
+    it('a test message goes to the address the sender has', async () => {
+      const deps = makeDeps();
+      deps.runtimeReadiness = atHome();
+      const id = await camera(deps, 'test');
+      await handleWebhookManualRegistrationConfirm(deps, { ingress_id: id, endpoint_url: HOME }, owner);
+      await handleWebhookIngressEnable(deps, { ingress_id: id }, owner);
+      const deliver = vi.fn(async () => ({
+        delivery_id: 'whd_testdelivery0000000000000000000',
+        observed_at: 2_000_000_000_123,
+      }));
+      deps.testDelivery = { supports: () => true, deliver };
+      await handleWebhookIngressTestDelivery(deps, { ingress_id: id }, owner);
+      expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ endpoint_url: HOME }));
+    });
+
+    it('says that a server in a container cannot see its computer’s own address', async () => {
+      const deps = makeDeps();
+      deps.runtimeReadiness = atHome({
+        network: { in_container: true, addresses: [{ url: COMPUTER, kind: 'computer' }] },
+      });
+      const id = await camera(deps);
+      expect((await view(deps, id)).own_network).toEqual({
+        addresses: [{ url: COMPUTER, kind: 'computer' }],
+        confirmed_url: null,
+        blockers: [],
+        in_container: true,
+      });
+    });
+  });
+
   it('registers the ingress and accepted-delivery control-plane methods', () => {
     const handlers = makeWebhookIngressHandlers(makeDeps());
     expect(handlers?.methods).toEqual([

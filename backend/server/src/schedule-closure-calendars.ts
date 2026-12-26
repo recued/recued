@@ -12,12 +12,11 @@ import type { ScheduleStore } from './schedule-store.js';
 
 export const isWorkingDayCron = (cron: string): boolean => readMonthlyWorkingDay(cron.trim().split(/\s+/)) !== null;
 
-export const workingDayTimingChanged = (
+export const hasNewTiming = (
   current: Schedule, next: Pick<Schedule, 'cron_expression' | 'working_day_closed_dates' | 'working_day_calendar'>,
-): boolean => (isWorkingDayCron(current.cron_expression) || isWorkingDayCron(next.cron_expression))
-  && (current.cron_expression !== next.cron_expression
-    || JSON.stringify(current.working_day_closed_dates) !== JSON.stringify(next.working_day_closed_dates)
-    || preapprovalHash(current.working_day_calendar ?? null) !== preapprovalHash(next.working_day_calendar ?? null));
+): boolean => current.cron_expression !== next.cron_expression
+  || JSON.stringify(current.working_day_closed_dates) !== JSON.stringify(next.working_day_closed_dates)
+  || preapprovalHash(current.working_day_calendar ?? null) !== preapprovalHash(next.working_day_calendar ?? null);
 
 const stale = (): never => { throw new RpcError('resource_changed', 'The calendar, linked bookings, or schedules changed. Review the calendar again.', 409); };
 
@@ -33,7 +32,7 @@ export const resolveWorkingDayCalendar = (store: ScheduleStore, choice: unknown,
   return { calendar_id: calendar.calendar_id, closed_dates: calendar.closed_dates };
 };
 
-export const nextWorkingDayRun = (store: ScheduleStore, schedule: Schedule, now: number, zone?: string): number | null =>
+export const nextRecurringRun = (store: ScheduleStore, schedule: Schedule, now: number, zone?: string): number | null =>
   nextScheduledOccurrence(schedule, now, at => store.wasPreapprovalOccurrenceConsumed?.(schedule.schedule_id, `due:${at}`) === true, zone);
 
 const lastAdmittedRun = (store: ScheduleStore, id: string): number => {
@@ -46,9 +45,11 @@ const lastAdmittedRun = (store: ScheduleStore, id: string): number => {
   return Number.isSafeInteger(at) ? at : Number.NEGATIVE_INFINITY;
 };
 
-/** A calendar change can move an already handled monthly occurrence later.
+/** New times count from this minute on: read against the last run, an hour that had already gone by would count as
+ * missed and run at once. A skip stays only where the schedule still runs.
+ * A calendar change can move an already handled monthly occurrence later.
  * Advance through the moved slot, also when the original run is still settling. */
-export const applyWorkingDayTimingEdit = (store: ScheduleStore, current: Schedule, timing: Schedule, now: number, zone?: string): Schedule => {
+export const applyNewTiming = (store: ScheduleStore, current: Schedule, timing: Schedule, now: number, zone?: string): Schedule => {
   const parts = timing.cron_expression.trim().split(/\s+/);
   const dates = workingDayClosedDates(timing);
   const edited: Schedule = {
@@ -58,11 +59,11 @@ export const applyWorkingDayTimingEdit = (store: ScheduleStore, current: Schedul
     skipped_occurrences: timing.skipped_occurrences?.filter(at => at <= now || cronMatchesAt(parts, new Date(at), zone, dates)),
   };
   if (current.cron_expression === timing.cron_expression && (current.working_day_calendar || timing.working_day_calendar)) {
-    const next = nextWorkingDayRun(store, edited, now, zone);
+    const next = nextRecurringRun(store, edited, now, zone);
     const last = Math.max(current.last_run_at ?? Number.NEGATIVE_INFINITY, lastAdmittedRun(store, current.schedule_id));
     if (next !== null && Number.isFinite(last)) {
       const month = new Intl.DateTimeFormat('en', { year: 'numeric', month: 'numeric', timeZone: zone }).format;
-      const prior = nextWorkingDayRun(store, current, now, zone);
+      const prior = nextRecurringRun(store, current, now, zone);
       const slot = cronMatchesAt(parts, new Date(Math.floor(last / 60_000) * 60_000), zone, workingDayClosedDates(current));
       if (month(next) === month(last) && next !== prior && (slot || prior === null || month(prior) !== month(last))) {
         edited.recurrence_effective_at = next;
@@ -115,11 +116,11 @@ const planChange = (deps: CalendarDeps, input: WorkingDayCalendarDraft) => {
       throw new RpcError('conflict', 'Remove the next run’s approval before editing its closure calendar.', 409);
     }
     const zone = scheduleCronZone(schedule, serverZone);
-    const updated = applyWorkingDayTimingEdit(store, schedule, {
+    const updated = applyNewTiming(store, schedule, {
       ...schedule, working_day_calendar: { calendar_id: draft.calendar_id, closed_dates: draft.closed_dates },
     }, now, zone);
-    updated.next_run_at = nextWorkingDayRun(store, updated, now, zone);
-    const previousRun = schedule.next_run_at ?? nextWorkingDayRun(store, schedule, now, zone);
+    updated.next_run_at = nextRecurringRun(store, updated, now, zone);
+    const previousRun = schedule.next_run_at ?? nextRecurringRun(store, schedule, now, zone);
     if (previousRun !== updated.next_run_at) changes.push({
       schedule_id: schedule.schedule_id, recipe_id: schedule.recipe_id,
       ...(schedule.dish_id ? { dish_id: schedule.dish_id } : {}),

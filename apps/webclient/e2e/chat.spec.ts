@@ -1966,7 +1966,7 @@ test('a reviewed write stays explicit from approval through the Chat handoff', a
 test('a safe-check closure keeps focus on its durable receipt', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?chat=session&chat_diagnosis_response=slow`,
+    `${HARNESS_URL}?chat=session&hold_rpc=chat.data_diagnosis.resolve`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await openChatHistory(page);
@@ -2039,20 +2039,37 @@ test('a safe-check closure keeps focus on its durable receipt', async ({ page })
   await expect(closeResolved).not.toHaveAttribute('disabled');
   await expect(closeResolved).toHaveAttribute('aria-disabled', 'true');
   await expect(closeResolved).toHaveAttribute('aria-busy', 'true');
-  await expect(receipt.locator(
+  const uncertain = receipt.locator(
     `[${CHAT_DATA_DIAGNOSIS_ANSWER_ACTION}]`
     + '[data-action="resolve-still_uncertain"]',
-  )).toHaveAttribute('aria-disabled', 'true');
-  await closeResolved.evaluate((button: HTMLButtonElement) => {
+  );
+  await expect(uncertain).toHaveAttribute('aria-disabled', 'true');
+  // Keep the actual saving button so a late click reaches the old control.
+  const saving = await closeResolved.evaluateHandle((button: HTMLButtonElement) => {
     button.click();
     button.click();
+    return button;
   });
-  await expect.poll(() => page.evaluate(
+  const finishSave = async () => {
+    expect(await page.evaluate(
+      () => window.__app.releaseRpcResponses?.('chat.data_diagnosis.resolve'),
+    )).toBe(1);
+  };
+  await finishSave();
+  await expect(receipt).toHaveAttribute('data-resolution', 'resolved');
+  await saving.evaluate(button => button.click());
+  expect(await page.evaluate(
     () => window.__app.rpcCallCount('chat.data_diagnosis.resolve'),
   )).toBe(1);
-  await expect(receipt).toHaveAttribute('data-resolution', 'resolved');
   await expect(receipt).toHaveAttribute('tabindex', '-1');
   await expect(receipt).toHaveAttribute('role', 'status');
+  await expect(receipt).toBeFocused();
+
+  // The current receipt still accepts a deliberate change.
+  await uncertain.click();
+  await expect(uncertain).toHaveText('Saving…');
+  await finishSave();
+  await expect(receipt).toHaveAttribute('data-resolution', 'still_uncertain');
   await expect(receipt).toBeFocused();
 });
 

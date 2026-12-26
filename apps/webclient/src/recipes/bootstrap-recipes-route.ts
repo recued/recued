@@ -139,11 +139,13 @@ import {
   RunModal,
   wireConfigEditorOverlay,
   plainSettingText,
+  toFileRefIds,
   type SettingValueText,
   type ConfigEditorOverlayHandle,
   type ConnectionLineSlot,
   type MailboxVariableCallers,
   type BrowserVariableCallers,
+  type ProjectVariableCallers,
   type MailTemplateVariableCallers,
   type RecipeCardState,
   type RecipeCardTriggerKind,
@@ -164,10 +166,12 @@ import {
   hierarchicalAddress,
   hierarchicalLevel,
 } from '../shell/hierarchical-navigation.js';
+import { permissionsInWords } from '../settings/install-names.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { runPageContextFromOutput, type RunPageContext } from '../shell/run-page-context.js';
 import {
   recipeRequiredConnections,
+  retiredConnectionsOf,
   type RequiredConnection,
 } from '@recued/contracts';
 import {
@@ -214,6 +218,7 @@ import {
   RECIPES_ROUTE_RESULT_FILTER_PAGE_ATTR,
   RECIPES_ROUTE_RESULT_GRID_ATTR,
   RECIPES_ROUTE_RESULT_GRID_ROW_ATTR,
+  RECIPES_ROUTE_RESULT_PANEL_ATTR,
   RECIPES_ROUTE_RESULT_SELECT_ATTR,
   RECIPES_ROUTE_RESULT_SELECT_ROW_ATTR,
   RECIPES_ROUTE_MENU_ATTR,
@@ -256,8 +261,14 @@ import {
   restoreResultTableEditCellFocus,
   restoreResultTableEditSubmitFocus,
   syncResultTableEditChrome,
+  wireResultFilterRefPickers,
   wireResultTableEditRefPickers,
 } from './result-table-edit-host.js';
+import {
+  captureResultCodesTickFocus,
+  rememberResultCodesTick,
+  restoreResultCodesTickFocus,
+} from './result-code-columns.js';
 import {
   RESULT_FULLSCREEN_ACTION,
   domFullscreenApi,
@@ -749,6 +760,10 @@ export interface BootstrapRecipesRouteOptions {
   mailboxCallers?: MailboxVariableCallers;
   /** D-402 slice H2b — the owner's paired browsers, for a dish's browser settings (`pair.browsers`). */
   browserCallers?: BrowserVariableCallers;
+  /** The owner's projects, for a setting that holds one or several
+   *  (`project_settings`) in the dish form and the run dialog. Absent ⇒ the
+   *  setting is a text box. */
+  projectCallers?: ProjectVariableCallers;
   /** D-292 — uploads a file for the guided spreadsheet import. Absent ⇒ that
    *  flow offers only files already in Recued. */
   sheetImportUploadCaller?: SheetImportUploader;
@@ -1406,6 +1421,28 @@ const RECIPES_ROUTE_STYLES = `
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-pii-steps {
+  min-width: 0;
+  max-width: 100%;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-pii-steps summary {
+  box-sizing: border-box;
+  padding: 4px 0;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted);
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-pii-steps .recipes-pii-detail {
+  display: block;
+  margin-bottom: 4px;
+}
+@media (max-width: 560px) {
+  [${RECIPES_ROUTE_HOST_ATTR}] .recipes-pii-steps summary {
+    min-height: 44px;
+    padding-block: 13px;
+  }
+}
 [${RECIPES_ROUTE_HOST_ATTR}] .recipe-card {
   display: flex;
   min-width: 0;
@@ -1864,13 +1901,19 @@ export const projectRecipeCardState = (
   installed: true,
 });
 
+/** The connection a recipe names, or, for one only its permission asks for, the one for that service. The permission has
+ *  the pack's word for it (`open_meteo`), or an older one the recipe maps to that; a connection has the name its owner
+ *  or its install gave it (`open-meteo`). */
 const connectionIsEnrolled = (
   need: RequiredConnection,
   enrolled: ReadonlyArray<ConnectionView>,
-): ConnectionView | undefined =>
-  enrolled.find(
-    (c) => c.name === need.name && (need.kind === null || c.kind === need.kind),
-  );
+  retired: Readonly<Record<string, string>>,
+): ConnectionView | undefined => {
+  const plain = (word: unknown): string | undefined => (typeof word === 'string' ? word.replaceAll('_', '-') : undefined);
+  const service = plain(retired[need.name] ?? need.name);
+  return enrolled.find((c) => c.name === need.name && (need.kind === null || c.kind === need.kind))
+    ?? (need.kind === null ? enrolled.find((c) => plain(c.name) === service || plain(c.vendor) === service) : undefined);
+};
 
 /** UX-review flow-10 — render the "Connections" need line for a recipe's
  *  provenance. Empty when the recipe needs none. When `enrolled` is null
@@ -1878,6 +1921,7 @@ const connectionIsEnrolled = (
 const renderConnectionsNeed = (
   needed: ReadonlyArray<RequiredConnection>,
   enrolled: ReadonlyArray<ConnectionView> | null,
+  retired: Readonly<Record<string, string>>,
 ): string => {
   if (needed.length === 0) return '';
   const items = needed
@@ -1885,7 +1929,7 @@ const renderConnectionsNeed = (
       const label =
         need.kind !== null ? `${need.name} (${need.kind})` : need.name;
       if (enrolled === null) return e(label);
-      const match = connectionIsEnrolled(need, enrolled);
+      const match = connectionIsEnrolled(need, enrolled, retired);
       return match !== undefined
         ? `${e(match.display_name || label)} — connected`
         : `${e(label)} — needs setup`;
@@ -1893,7 +1937,7 @@ const renderConnectionsNeed = (
     .join(', ');
   const anyMissing =
     enrolled === null
-    || needed.some((need) => connectionIsEnrolled(need, enrolled) === undefined);
+    || needed.some((need) => connectionIsEnrolled(need, enrolled, retired) === undefined);
   const cta = anyMissing
     ? ` <a class="recipes-inline-link" href="#connections" ${RECIPES_ROUTE_CONNECTIONS_LINK_ATTR}>Set up in Connections</a>`
     : '';
@@ -1986,7 +2030,7 @@ const recipeGrantSummary = (
   const unresolved = declared !== null && declared.unresolved.length > 0
     ? `<div ${RECIPES_ROUTE_RECORDS_ATTR}="unresolved"><strong>Unresolved operations:</strong> ${e(declared.unresolved.join(', '))} — the pack that declares them is not installed, so what they do can't be shown.</div>`
     : '';
-  const needs = requires.length > 0 ? requires.join(', ') : 'This Recipe asks for no permissions.';
+  const needs = permissionsInWords(requires).join(' · ') || 'This Recipe asks for no permissions.';
   const connectionsLine = renderConnectionsNeed(
     // ⛔ THE SERVER'S PROJECTION, NOT A LOCAL WALK. Deriving this needs the
     // step bodies, and a list row no longer carries them — re-walking the
@@ -1996,6 +2040,7 @@ const recipeGrantSummary = (
     (entry.required_connections as RequiredConnection[] | undefined)
       ?? recipeRequiredConnections(entry.recipe as never),
     enrolledConnections,
+    retiredConnectionsOf(entry.recipe),
   );
   return `
     <div><strong>Needs:</strong> ${e(needs)}</div>
@@ -2048,8 +2093,9 @@ const renderRunnabilityLine = (
   `;
 };
 
-/** The per-recipe PII posture line: tone pill + headline + per-step
- *  detail. Empty when the recipe has no entry. */
+/** The per-recipe PII posture line: tone pill, headline and warnings. What
+ *  each step hides names steps and fields, for whoever writes the recipe, so
+ *  it stands folded. Empty when the recipe has no entry. */
 const renderPiiLine = (
   summary: RecipePiiPostureSummary | undefined,
 ): string => {
@@ -2066,18 +2112,14 @@ const renderPiiLine = (
       : tone === 'auto'
         ? 'Personal details, protected by Recued'
         : 'About personal details';
-  const detail = [
-    ...(summary.headline !== '' ? [summary.headline] : []),
-    ...summary.auto_protected.map((l) => l.message),
-    ...summary.warnings.map((l) => l.message),
-    ...summary.infos.map((l) => l.message),
-  ]
-    .map((line) => `<span class="recipes-pii-detail">${e(line)}</span>`)
-    .join('');
+  const lines = (said: readonly string[]): string =>
+    said.map((line) => `<span class="recipes-pii-detail">${e(line)}</span>`).join('');
+  const byStep = [...summary.auto_protected, ...summary.infos].map((l) => l.message);
   return `
     <div ${RECIPES_ROUTE_PII_ATTR}="${e(tone)}">
       <span class="recipes-pii-pill recipes-pii-pill--${e(tone)}">${e(pillCopy)}</span>
-      ${detail}
+      ${lines([...(summary.headline !== '' ? [summary.headline] : []), ...summary.warnings.map((l) => l.message)])}
+      ${byStep.length === 0 ? '' : `<details class="recipes-pii-steps"><summary>What each AI step gets</summary>${lines(byStep)}</details>`}
     </div>
   `;
 };
@@ -2095,11 +2137,11 @@ const toRecordsUsagePack = (entry: PackListEntry): RecordsUsagePack => ({
 const packageSource = (entry: ServerRecipeListEntry): string => {
   switch (entry.source) {
     case 'bundled':
-      return 'Bundled';
+      return 'Comes with Recued';
     case 'pair-sync':
-      return 'Pair-synced';
+      return 'Installed';
     case 'inline':
-      return 'Inline';
+      return 'Saved here';
   }
 };
 
@@ -2125,6 +2167,8 @@ const RECIPE_TRIGGER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: 'url', label: 'On page' },
   { value: 'manual', label: 'Manual' },
 ];
+/** The word the list and its filter use for a kind, on a workflow's own page too. */
+const triggerWord = (kind: string): string => RECIPE_TRIGGER_OPTIONS.find((option) => option.value === kind)?.label ?? kind;
 
 /** Pack options group the installed recipes by every pack each one is attached
  *  to — the owning `metadata.recipe_bundle` AND its `depends_on` packs, both
@@ -2286,7 +2330,7 @@ const renderCompactRecipeRow = (
   const name = recipeDisplayName(entry);
   const id = e(entry.recipe_id);
   const trigger = deriveTriggerKind(entry);
-  const triggerLabel = RECIPE_TRIGGER_OPTIONS.find(option => option.value === trigger)?.label ?? trigger;
+  const triggerLabel = triggerWord(trigger);
   const packs = recipePackRefs(entry.recipe);
   const readiness = runnability?.get(entry.recipe_id);
   return `<li class="recipes-compact-row" ${RECIPES_ROUTE_RECIPE_CARD_ATTR}="${id}"
@@ -2644,7 +2688,7 @@ const renderRelatedRecipeRow = (
     <li ${RECIPES_ROUTE_RELATED_ROW_ATTR}="${e(entry.recipe_id)}">
       <div>
         <span class="recipes-related-title">${e(name)}</span>
-        <span class="recipes-related-meta">${e(deriveTriggerKind(entry))} · ${renderPackageSource(entry)}${automationText !== '' ? ` · ${automationText}` : ''}</span>
+        <span class="recipes-related-meta">${e(triggerWord(deriveTriggerKind(entry)))} · ${renderPackageSource(entry)}${automationText !== '' ? ` · ${automationText}` : ''}</span>
       </div>
       <div class="recipes-related-actions">
         <a class="recipes-button"
@@ -2884,7 +2928,7 @@ const renderRecipeDetail = (
                   <span class="recipes-detail-name">${e(name)}</span>
                 </h1>
                 <p class="recipes-detail-meta">v${entry.version} · ${e(entry.publisher_id)}${fromPack !== '' ? ` · ${fromPack}` : ''} · ${renderPackageSource(entry)}
-                  <span class="recipe-card-badge recipe-card-badge--${e(triggerKind)}">${e(triggerKind)}</span>
+                  <span class="recipe-card-badge recipe-card-badge--${e(triggerKind)}">${e(triggerWord(triggerKind))}</span>
                 </p>
               </div>
               <details class="recipes-library-actions" name="recipe-detail-actions" ${RECIPES_ROUTE_MENU_ATTR}="detail:${e(entry.recipe_id)}">
@@ -3210,6 +3254,9 @@ export const bootstrapRecipesRoute = (
   /** The owner's mail templates by id: a dish's line names its template. */
   let templateNames: ReadonlyMap<string, string> | null = null;
   let templateNamesRequested = false;
+  /** …and their projects: it names a project by its title. */
+  let projectTitles: ReadonlyMap<string, string> | null = null;
+  let projectTitlesRequested = false;
   const resetDishState = (): void => {
     dishMenuOpen = null;
     dishConfirmingRemove = null;
@@ -3470,6 +3517,7 @@ export const bootstrapRecipesRoute = (
       && recipePreapprovals.host.contains?.(activeElement) === true ? activeElement : null;
     const focusedResultFilterAction = captureResultFilterActionFocus(activeElement);
     const focusedResultGridSubmitKey = captureResultTableEditSubmitFocus(activeElement);
+    const focusedResultCodesKey = captureResultCodesTickFocus(activeElement);
     const focusedDetailRecipeId = activeElement?.getAttribute?.(
       RECIPES_ROUTE_DETAIL_HEADING_ATTR,
     ) ?? null;
@@ -3643,6 +3691,9 @@ export const bootstrapRecipesRoute = (
             syncResultTableEditChrome(gridRoot, next);
           },
         });
+        resultGridRefPickers.push(...wireResultFilterRefPickers(routeRoot, {
+          search: resultRecordSearch, active: activeResultFilter, onChange: takeResultFilterValue,
+        }));
       }
       placeRecipePreapprovals(selected.recipe_id, recipePreapprovalsShownBefore);
       const reviewedScroll = shownPanel === reviewedResult?.panel ? pendingRunReviewScroll : undefined;
@@ -3653,6 +3704,9 @@ export const bootstrapRecipesRoute = (
         return;
       }
       if (restoreResultTableEditSubmitFocus(routeRoot, focusedResultGridSubmitKey)) {
+        return;
+      }
+      if (restoreResultCodesTickFocus(routeRoot, focusedResultCodesKey)) {
         return;
       }
       if (restoreResultTableEditCellFocus(routeRoot, focusedCell)) {
@@ -4347,7 +4401,7 @@ export const bootstrapRecipesRoute = (
           label: 'Activation',
           value: actionKind === 'manual'
             ? 'Manual'
-            : `Reactive · ${deriveTriggerKind(entry)}`,
+            : ['Reactive', triggerWord(deriveTriggerKind(entry))].filter((word, at, all) => all.indexOf(word) === at).join(' · '),
         },
         {
           label: 'Source',
@@ -4717,6 +4771,7 @@ export const bootstrapRecipesRoute = (
         ? { recordRefSearch: runRecordRefSearch }
         : {}),
       ...(opts.mailboxCallers !== undefined ? { mailboxes: opts.mailboxCallers } : {}),
+      ...(opts.projectCallers !== undefined ? { projects: opts.projectCallers } : {}),
       // Quick-schedule via the L1 run modal (R24) — wiring the schedule
       // callers lights up the Schedule tab; trigger / auto-run management
       // stays at #automation, with a lightweight bundled sibling toggle in
@@ -4744,6 +4799,12 @@ export const bootstrapRecipesRoute = (
         returnFocusToRunButton();
       },
       onRan: showRunResultAndFollow,
+      // Only a recipe's own page shows the result (`showRunResult`): from the list there is none behind the window.
+      ...(routeRecipeIdAtOpen !== null ? { onViewResult: () => {
+        const panel = routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_ROUTE_RESULT_PANEL_ATTR}]`);
+        panel?.focus?.({ preventScroll: true });
+        panel?.scrollIntoView?.({ block: 'start' });
+      } } : {}),
     });
     if (prefill?.config !== undefined) {
       let configText = '{}';
@@ -4779,11 +4840,28 @@ export const bootstrapRecipesRoute = (
 
   // ── D-319 — "Running as" ────────────────────────────────────────
 
-  /** A dish line names a mail template by the owner's name for it. */
-  const settingValueText: SettingValueText = (key, type, value) =>
-    type === 'mail_template'
-      ? typeof value === 'string' ? templateNames?.get(value) ?? null : null
-      : plainSettingText(key, type, value);
+  /** A dish line names a mail template by the owner's name for it, and a project by its title. */
+  const settingValueTextOf = (entry: ServerRecipeListEntry): SettingValueText => (key, type, value) => {
+    if (type === 'mail_template') return typeof value === 'string' ? templateNames?.get(value) ?? null : null;
+    if (opts.projectCallers === undefined || entry.project_settings?.some((setting) => setting.key === key) !== true) {
+      return plainSettingText(key, type, value);
+    }
+    return plainSettingText(key, type, toFileRefIds(value).flatMap((id) => projectTitles?.get(id) ?? []));
+  };
+
+  /** The owner's project titles, read as the template names below are. */
+  const ensureProjectTitles = (entry: ServerRecipeListEntry): void => {
+    if (opts.projectCallers === undefined || projectTitlesRequested || (entry.project_settings?.length ?? 0) === 0) return;
+    projectTitlesRequested = true;
+    void opts.projectCallers.list().then(
+      ({ projects }) => {
+        if (disposed) return;
+        projectTitles = new Map(projects.map((project) => [project.id, project.title]));
+        render();
+      },
+      () => {},
+    );
+  };
 
   /** The owner's template names, read once a recipe with a template setting
    *  shows its dishes; again after a Settings save (it may name a new one). */
@@ -4809,6 +4887,7 @@ export const bootstrapRecipesRoute = (
   /** The selected recipe's "Running as" section (§5.1). */
   const runningAsFor = (entry: ServerRecipeListEntry): string => {
     ensureTemplateNames(entry);
+    ensureProjectTitles(entry);
     return renderRunningAs({
       recipe_id: entry.recipe_id,
       recipe_name: recipeDisplayName(entry),
@@ -4833,7 +4912,7 @@ export const bootstrapRecipesRoute = (
       confirmingRemove: dishConfirmingRemove,
       errors: dishErrors,
       failureHref: serializeShellRoute('automation', entry.recipe_id),
-      valueText: settingValueText,
+      valueText: settingValueTextOf(entry),
       // A timer's window opens on the server's clock (D-269).
       ...(opts.serverTimeZone?.() !== undefined ? { timeZone: opts.serverTimeZone()! } : {}),
     });
@@ -4965,6 +5044,7 @@ export const bootstrapRecipesRoute = (
       ...(opts.mailTemplateCallers !== undefined ? { mailTemplates: opts.mailTemplateCallers } : {}),
       ...(opts.mailboxCallers !== undefined ? { mailboxes: opts.mailboxCallers } : {}),
       ...(opts.browserCallers !== undefined ? { browsers: opts.browserCallers } : {}),
+      ...(opts.projectCallers !== undefined ? { projects: opts.projectCallers } : {}),
       ...(connectionSlots !== undefined ? { connectionSlots } : {}),
       ...(aiModels !== undefined ? { aiModels } : {}),
       onCreated: (made, scheduleError) => {
@@ -4976,6 +5056,7 @@ export const bootstrapRecipesRoute = (
       },
       onSaved: () => {
         templateNamesRequested = false;
+        projectTitlesRequested = false;
         if (!disposed) void refreshAutomation();
       },
       onClose: () => { dishFormHandle = null; },
@@ -5172,6 +5253,21 @@ export const bootstrapRecipesRoute = (
       error: null,
     });
     if (repaint) render();
+  };
+
+  /** What a person typed or chose in the form of a result. No repaint: it would replace the box they are in. */
+  const takeResultFilterValue = (form: HTMLElement | null | undefined, filterKey: string, variableKey: string, value: unknown): void => {
+    setResultFilterValue(filterKey, variableKey, value, false);
+    const state = resultFilterStates.get(filterKey);
+    for (const control of Array.from(form?.querySelectorAll?.(
+      `[${RECIPES_ROUTE_RESULT_FILTER_PAGE_ATTR}]`,
+    ) ?? [])) {
+      (control as HTMLButtonElement).disabled = state?.dirty === true;
+    }
+    const error = form?.querySelector?.(
+      `[${RECIPES_ROUTE_RESULT_FILTER_ERROR_ATTR}]`,
+    ) as HTMLElement | null | undefined;
+    if (error) error.style.display = 'none';
   };
 
   /** Locate an editable grid's descriptor + its seed data in the rendered
@@ -5835,17 +5931,7 @@ export const bootstrapRecipesRoute = (
         && filterKey !== null
         && variableKey !== undefined
         && variableKey.length > 0) {
-      setResultFilterValue(filterKey, variableKey, readWidgetValue(target0), false);
-      const state = resultFilterStates.get(filterKey);
-      for (const control of Array.from(filterRoot?.querySelectorAll?.(
-        `[${RECIPES_ROUTE_RESULT_FILTER_PAGE_ATTR}]`,
-      ) ?? [])) {
-        (control as HTMLButtonElement).disabled = state?.dirty === true;
-      }
-      const error = filterRoot?.querySelector?.(
-        `[${RECIPES_ROUTE_RESULT_FILTER_ERROR_ATTR}]`,
-      ) as HTMLElement | null | undefined;
-      if (error) error.style.display = 'none';
+      takeResultFilterValue(filterRoot, filterKey, variableKey, readWidgetValue(target0));
       return;
     }
     // Installed-recipes search filters the in-memory list BEFORE markup is
@@ -5949,6 +6035,7 @@ export const bootstrapRecipesRoute = (
   routeRoot.addEventListener('click', onClick);
   routeRoot.addEventListener('input', onInput);
   routeRoot.addEventListener('change', onFilterChange);
+  routeRoot.addEventListener('change', rememberResultCodesTick);
   routeRoot.addEventListener('keydown', onKeyDown);
   desktopMedia?.addEventListener?.('change', onDesktopMediaChange);
 
@@ -6121,6 +6208,7 @@ export const bootstrapRecipesRoute = (
       routeRoot.removeEventListener('click', onClick);
       routeRoot.removeEventListener('input', onInput);
       routeRoot.removeEventListener('change', onFilterChange);
+      routeRoot.removeEventListener('change', rememberResultCodesTick);
       routeRoot.removeEventListener('keydown', onKeyDown);
       desktopMedia?.removeEventListener?.('change', onDesktopMediaChange);
       // ⛔ The one listener not on routeRoot. Discarding the root drops the

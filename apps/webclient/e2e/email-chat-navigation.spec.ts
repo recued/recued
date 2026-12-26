@@ -111,7 +111,7 @@ for(const width of [390,1280]){
  test(`Email chat releases setup ownership after successful enable and confirmed turn-off at ${width}px`,async({page})=>{
   await open(page,width,false);await activate(page);await at(page,'chat-pick').selectOption('recued-chat');await panel(page).locator('[data-recued-mail-chat-door-owner-pick="me"]').check();await at(page,'confirm').check();
   await press(page,'turn-on');await expect(panel(page)).toHaveAttribute('data-recued-mail-chat-door-state','on');
-  await expect(panel(page).getByText('Waiting for your email…',{exact:true})).toBeVisible();expect(await unloadBlocked(page)).toBe(false);
+  await expect(panel(page).getByText('This server can only show recent emails.',{exact:true})).toBeVisible();expect(await unloadBlocked(page)).toBe(false);
   await press(page,'turn-off');await press(page,'keep-on');expect(await calls(page,'collection.mail.chat_door.set')).toHaveLength(1);
   await press(page,'turn-off');await press(page,'turn-off-confirm');await expect(panel(page)).toHaveAttribute('data-recued-mail-chat-door-state','off');
   expect(await unloadBlocked(page)).toBe(false);await leave(page);await expect(page).toHaveURL(/#chat$/);
@@ -128,7 +128,7 @@ for(const width of [390,1280]){
   await expect(at(page,'retry')).toHaveAttribute('aria-busy','true');await expect(at(page,'retry')).toBeFocused();
   await at(page,'retry').press('Enter');expect(await calls(page,'collection.mail.chat_door.get')).toHaveLength(3);
   await release(page,'collection.mail.chat_door.get');await expect(panel(page)).toHaveAttribute('data-recued-mail-chat-door-state','on');
-  await expect(at(page,'retry')).toHaveCount(0);await expect(at(page,'prefix')).toHaveValue('later:');await expect(at(page,'prefix-on')).toBeFocused();
+  await expect(at(page,'retry')).toHaveCount(0);await expect(at(page,'prefix')).toHaveValue('later:');await expect(at(page,'test-start')).toBeFocused();
   expect(await unloadBlocked(page)).toBe(true);expect(await calls(page,'collection.mail.chat_door.set')).toEqual([]);
  });
 

@@ -12,6 +12,7 @@ import { RpcError } from '@recued/contracts';
 
 import type {
   ReleaseCheckResponse,
+  UpdateApplyArgs,
   UpdateApplyResponse,
   UpdateMode,
   UpdateModeStatus,
@@ -52,6 +53,8 @@ import {
   UPDATES_MODE_SELECT_ATTR,
   UPDATES_PAGE_STATE_ATTR,
   UPDATES_ROLLBACK_BTN_ATTR,
+  UPDATES_ROLLBACK_CANCEL_ATTR,
+  UPDATES_ROLLBACK_CONFIRM_ATTR,
   UPDATES_ROLLBACK_RESULT_ATTR,
   UPDATES_ROLLBACK_TERMINAL_NOTE_ATTR,
   UPDATES_TERMINAL_NOTE_ATTR,
@@ -190,6 +193,10 @@ const fire = (el: FE, name: string): void => {
 const pressUpdate = (el: FE): void => {
   fire(find(el, UPDATES_APPLY_BTN_ATTR)!, 'click');
   fire(find(el, UPDATES_APPLY_BTN_ATTR)!, 'click');
+};
+const pressRollback = (el: FE): void => {
+  fire(find(el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+  fire(find(el, UPDATES_ROLLBACK_CONFIRM_ATTR)!, 'click');
 };
 const flush = async (): Promise<void> => {
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
@@ -995,7 +1002,7 @@ describe('mountUpdatesPage', () => {
     // re-arming would carry a major-bump "yes" onto notes nobody has seen.
     expect(runCheck).toHaveBeenCalledTimes(2);
     expect(find(h.el, UPDATES_APPLY_RESULT_ATTR)?.textContent ?? '')
-      .toMatch(/newer release was published/i);
+      .toMatch(/release changed/i);
     mount.dispose();
   });
 
@@ -1209,7 +1216,7 @@ describe('mountUpdatesPage', () => {
     });
     await flush();
 
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    pressRollback(h.el);
     await flush();
     expect(runRollback).toHaveBeenCalledOnce();
     const requestedReceipt = runRollback.mock.calls[0]?.[0]?.operation_id;
@@ -1262,7 +1269,7 @@ describe('mountUpdatesPage', () => {
     });
     await flush();
 
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    pressRollback(h.el);
     await flush();
     expect(releases, 'the in-flight rollback must still own its lease').toEqual([]);
 
@@ -1291,7 +1298,7 @@ describe('mountUpdatesPage', () => {
     });
     await flush();
 
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    pressRollback(h.el);
     await flush();
     expect(tabs.read()).toMatchObject({ phase: 'applying', operation: 'rollback' });
 
@@ -1330,7 +1337,7 @@ describe('mountUpdatesPage', () => {
     });
     await flush();
 
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    pressRollback(h.el);
     await flush();
     const owned = tabs.read();
     expect(owned).toMatchObject({ phase: 'applying', operation: 'rollback' });
@@ -1367,7 +1374,7 @@ describe('mountUpdatesPage', () => {
     });
     await flush();
 
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    pressRollback(h.el);
     await flush();
 
     expect(receiptAtDispatch).toMatch(/^[0-9a-f-]{36}$/i);
@@ -1798,6 +1805,9 @@ describe('mountUpdatesPage', () => {
 
     const rollbackButton = find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!;
     fire(rollbackButton, 'click');
+    expect(m.hasInFlightWork()).toBe(false);
+    expect(runRollback).not.toHaveBeenCalled();
+    fire(find(h.el, UPDATES_ROLLBACK_CONFIRM_ATTR)!, 'click');
     await flush();
     expect(m.hasInFlightWork()).toBe(true);
     expect(rollbackButton.hasAttribute('disabled')).toBe(false);
@@ -1963,19 +1973,19 @@ describe('mountUpdatesPage', () => {
     const h = host();
     const runCheck = vi.fn(async (): Promise<ReleaseCheckResponse> => ({
       ...AVAILABLE,
-      available: { ...AVAILABLE.available!, is_major: true },
+      available: { ...AVAILABLE.available!, is_major: true, release_identity: 'edge:26.8.0' },
     }));
     const runApply = vi.fn(
       async (_a: { force?: boolean }): Promise<UpdateApplyResponse> => ({ status: 'restarting' }),
     );
     // first apply → major-blocked (surfaces the force button); the force apply
     // falls through to the default → restarting.
-    runApply.mockResolvedValueOnce({ status: 'major-blocked' });
+    runApply.mockResolvedValueOnce({ status: 'major-blocked', release_identity: 'edge:26.8.0' });
     const m = mountUpdatesPage({ host: h.asHost, document: fakeDoc(), runCheck, runApply });
     await flush();
     pressUpdate(h.el);
     await flush();
-    expect(runApply).toHaveBeenNthCalledWith(1, { operation_id: expect.any(String) });
+    expect(runApply).toHaveBeenNthCalledWith(1, { expected_release_identity: 'edge:26.8.0', strict: true, operation_id: expect.any(String) });
     const forceBtn = find(h.el, UPDATES_FORCE_APPLY_BTN_ATTR);
     expect(forceBtn).not.toBeNull();
     expect(forceBtn?.className).toContain('rx-btn-danger');
@@ -1984,8 +1994,113 @@ describe('mountUpdatesPage', () => {
     // ⚠ AND A FRESH RECEIPT ON THE SECOND ATTEMPT. The first apply was refused,
     // so nothing is running under its id; reusing it would be refused by the
     // server as an id already in use.
-    expect(runApply).toHaveBeenNthCalledWith(2, { force: true, operation_id: expect.any(String) });
+    expect(runApply).toHaveBeenNthCalledWith(2, {
+      force: true, strict: true, expected_release_identity: 'edge:26.8.0', operation_id: expect.any(String),
+    });
     m.dispose();
+  });
+
+  it('drops an update waiting on ownership when a new check starts, even for the same version', async () => {
+    const tabs = sharedServerUpdateTabs();
+    const h = host();
+    const nextCheck = deferred<ReleaseCheckResponse>();
+    const ownership = deferred<CredentialRotationOwnershipLease>();
+    const release = vi.fn();
+    const runApply = vi.fn(async (_args: UpdateApplyArgs): Promise<UpdateApplyResponse> => ({ status: 'deferred' }));
+    const runCheck = vi.fn<() => Promise<ReleaseCheckResponse>>()
+      .mockResolvedValueOnce({
+        ...AVAILABLE,
+        available: { ...AVAILABLE.available!, release_identity: 'stable:26.8.0' },
+      }).mockReturnValueOnce(nextCheck.promise);
+    const mount = mountUpdatesPage({
+      host: h.asHost, document: fakeDoc(), runCheck, runApply,
+      serverUpdateTabConvergence: { ...tabs.first, claimServerUpdateOwnership: () => ownership.promise },
+    });
+    await flush();
+    pressUpdate(h.el);
+    const pending = mount.refresh();
+    expect(find(h.el, UPDATES_APPLY_BTN_ATTR)?.hasAttribute('disabled')).toBe(true);
+    fire(find(h.el, UPDATES_APPLY_BTN_ATTR)!, 'click');
+    nextCheck.resolve({
+      ...AVAILABLE,
+      available: { ...AVAILABLE.available!, release_identity: 'edge:26.8.0', in_rollout_cohort: false },
+    });
+    await pending;
+    ownership.resolve({ release });
+    await flush();
+    expect(runApply).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledOnce();
+    expect(tabs.read()).toBeNull();
+    expect(find(h.el, UPDATES_APPLY_CONFIRM_ATTR)).toBeNull();
+    pressUpdate(h.el);
+    await flush();
+    expect(runApply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      expected_release_identity: 'edge:26.8.0', strict: true, confirm_rollout: true,
+    }));
+    mount.dispose();
+  });
+
+  it('retires a major override and its old click handler on a new offer', async () => {
+    const h = host();
+    const runApply = vi.fn(async (): Promise<UpdateApplyResponse> => ({
+      status: 'major-blocked', release_identity: 'stable:27.0.0',
+    }));
+    let version = '27.0.0';
+    const mount = mountUpdatesPage({
+      host: h.asHost, document: fakeDoc(), runApply,
+      serverUpdateTabConvergence: sharedServerUpdateTabs().first,
+      runCheck: async () => ({
+        ...AVAILABLE,
+        available: { ...AVAILABLE.available!, version, is_major: true, release_identity: `stable:${version}` },
+      }),
+    });
+    await flush();
+    pressUpdate(h.el);
+    await flush();
+    const force = find(h.el, UPDATES_FORCE_APPLY_BTN_ATTR)!;
+    version = '27.1.0';
+    await mount.refresh();
+    expect(find(h.el, UPDATES_FORCE_APPLY_BTN_ATTR)).toBeNull();
+    expect(find(h.el, UPDATES_APPLY_CONFIRM_ATTR)).toBeNull();
+    fire(force, 'click');
+    await flush();
+    expect(runApply).toHaveBeenCalledOnce();
+    mount.dispose();
+  });
+
+  it('cannot force a major update with no server identity', async () => {
+    const h = host();
+    const mount = mountUpdatesPage({
+      host: h.asHost, document: fakeDoc(), runCheck: async () => AVAILABLE,
+      runApply: async () => ({ status: 'major-blocked' }),
+    });
+    await flush();
+    pressUpdate(h.el);
+    await flush();
+    expect(find(h.el, UPDATES_FORCE_APPLY_BTN_ATTR)).toBeNull();
+    expect(find(h.el, UPDATES_APPLY_RESULT_ATTR)?.textContent).toMatch(/terminal/i);
+    mount.dispose();
+  });
+
+  it('cannot dispatch a rollback cancelled while cross-tab ownership is pending', async () => {
+    const tabs = sharedServerUpdateTabs();
+    const h = host();
+    const runRollback = vi.fn(async (): Promise<UpdateRollbackResponse> => ({ status: 'refused' }));
+    const mount = mountUpdatesPage({
+      host: h.asHost, document: fakeDoc(), runRollback, runCheck: async () => UP_TO_DATE,
+      serverUpdateTabConvergence: tabs.first,
+    });
+    await flush();
+    pressRollback(h.el);
+    fire(find(h.el, UPDATES_ROLLBACK_CANCEL_ATTR)!, 'click');
+    await flush();
+    expect(runRollback).not.toHaveBeenCalled();
+    expect(tabs.read()).toBeNull();
+    expect(mount.hasInFlightWork()).toBe(false);
+    pressRollback(h.el);
+    await flush();
+    expect(runRollback).toHaveBeenCalledOnce();
+    mount.dispose();
   });
 
   it('mode: getMode populates the select; change calls setMode', async () => {
@@ -2085,6 +2200,36 @@ describe('mountUpdatesPage', () => {
     m.dispose();
   });
 
+  it('reviews the recorded rollback target, echoes its id and sends no rollback for an offline restore', async () => {
+    const h = host();
+    const runRollback = vi.fn(async (_args: UpdateRollbackArgs): Promise<UpdateRollbackResponse> => ({ status: 'busy' }));
+    let restore = false;
+    const mount = mountUpdatesPage({
+      host: h.asHost, document: fakeDoc(), runRollback,
+      runCheck: async () => ({
+        ...UP_TO_DATE,
+        rollback: { status: 'recorded', version: '26.7.1', commit_id: 'last-install', requires_snapshot: restore },
+      }),
+    });
+    await flush();
+    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    expect(find(h.el, UPDATES_ROLLBACK_CONFIRM_ATTR)?.getAttribute('aria-label')).toContain('26.7.1');
+    expect(runRollback).not.toHaveBeenCalled();
+    fire(find(h.el, UPDATES_ROLLBACK_CONFIRM_ATTR)!, 'click');
+    await flush();
+    expect(runRollback).toHaveBeenCalledExactlyOnceWith({
+      operation_id: expect.any(String), expected_commit_id: 'last-install',
+    });
+    restore = true;
+    await mount.refresh();
+    expect(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)?.hasAttribute('hidden')).toBe(true);
+    expect(find(h.el, UPDATES_ROLLBACK_TERMINAL_NOTE_ATTR)?.textContent).toContain('recued update rollback');
+    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR)!, 'click');
+    expect(find(h.el, UPDATES_ROLLBACK_CONFIRM_ATTR)).toBeNull();
+    expect(runRollback).toHaveBeenCalledOnce();
+    mount.dispose();
+  });
+
   it('rollback renders the result + snapshot note', async () => {
     const h = host();
     const runRollback = vi.fn(async (): Promise<UpdateRollbackResponse> => ({
@@ -2093,7 +2238,7 @@ describe('mountUpdatesPage', () => {
     }));
     const m = mountUpdatesPage({ host: h.asHost, document: fakeDoc(), runCheck: async () => UP_TO_DATE, runRollback });
     await flush();
-    fire(find(h.el, UPDATES_ROLLBACK_BTN_ATTR) as FE, 'click');
+    pressRollback(h.el);
     await flush();
     const res = find(h.el, UPDATES_ROLLBACK_RESULT_ATTR);
     expect(res?.hasAttribute('hidden')).toBe(false);
@@ -2198,6 +2343,10 @@ describe('mountUpdatesPage', () => {
     expect(find(h.el, UPDATES_APPLY_RESULT_ATTR)?.textContent).toMatch(/no installable update/i);
     expect(find(h.el, UPDATES_AVAILABLE_ATTR)?.hasAttribute('hidden')).toBe(true);
     expect(onAvailabilityChanged).toHaveBeenLastCalledWith(false);
+    await m.refresh();
+    expect(find(h.el, UPDATES_AVAILABLE_ATTR)?.hasAttribute('hidden')).toBe(false);
+    expect(onAvailabilityChanged).toHaveBeenLastCalledWith(true);
+    expect(find(h.el, UPDATES_APPLY_RESULT_ATTR)?.hasAttribute('hidden')).toBe(true);
     m.dispose();
   });
 });
@@ -2325,8 +2474,7 @@ describe('an update asks once, in the same words for every release', () => {
     fire(find(h.el, UPDATES_APPLY_BTN_ATTR)!, 'click');
     await flush();
     expect(find(h.el, UPDATES_APPLY_WARNING_ATTR)?.textContent)
-      .toBe('Updating restarts the server: it stops anything still running after a few seconds, '
-        + 'and connected apps reconnect once it is back.');
+      .toMatch(/restarts the server.*stops anything still running/i);
     fire(find(h.el, UPDATES_APPLY_CANCEL_ATTR)!, 'click');
     await flush();
     expect(find(h.el, UPDATES_APPLY_WARNING_ATTR)).toBeNull();

@@ -53,7 +53,8 @@ import { isSellerOrderKey } from './seller-order.js';
 // D-410 slice 12g — a comment on the owner's YouTube channel (ruling 35).
 import {
   isDiscordCommentChannel, isDiscordSnowflake, type DiscordCommentChannel,
-  COMMENT_POSTED_KEPT, commentAuthorOf, commentReadMarkOf, commentThreadNews, isYouTubeChannelId, isYouTubeCommentId, type CommentAuthor,
+  COMMENT_POSTED_KEPT, commentAuthorOf, commentReadMarkOf, commentThreadNews, commentVideoTitleOf, isYouTubeChannelId, isYouTubeCommentId,
+  type CommentAuthor,
   type CommentNews, type CommentReadMark, type CommentThreadRead,
 } from './ai-automation-comment.js';
 // D-410 slice 12d — a store's order (ruling 31).
@@ -81,6 +82,26 @@ export const AI_AUTOMATION_PLAYBOOKS = [
 export type AiAutomationPlaybookId = typeof AI_AUTOMATION_PLAYBOOKS[number];
 export const isAiAutomationPlaybookId = (value: unknown): value is AiAutomationPlaybookId =>
   (AI_AUTOMATION_PLAYBOOKS as readonly unknown[]).includes(value);
+
+/** Each kind of case in the owner's words: "Normal invoice case", or a goal that counts "only its invoice cases". */
+export const AI_AUTOMATION_PLAYBOOK_WORDS: Readonly<Record<AiAutomationPlaybookId, string>> = {
+  support: 'support', sales: 'sales', booking: 'booking', order: 'order',
+  // D-410 slice 12a — "Normal follow-up case · Waiting for a reply".
+  outreach: 'follow-up',
+  // D-410 slice 12b — "Normal invoice case · Reminding them".
+  getting_paid: 'invoice',
+  // D-410 slice 12c — "Normal errand case · Asked you".
+  errand: 'errand',
+  // D-410 slice 12d — "Important store order case · Paid, not sent yet".
+  store_order: 'store order',
+  // D-410 slice 12e — "Important tenant request case · With you".
+  tenant_request: 'tenant request',
+  // D-410 slice 12e, its fourth part — "Normal rent case · Reminding them".
+  rent: 'rent',
+  hiring: 'hiring',
+  // D-410 slice 12g — "Critical comment case · To answer".
+  comment: 'comment',
+};
 
 /** A variable the conversation has to establish (§7.1), read from each message by the automation's own pass. */
 export interface AiAutomationPlaybookVariable {
@@ -390,8 +411,13 @@ export const AI_AUTOMATION_PLAYBOOK_VARIABLES: Readonly<Record<AiAutomationPlayb
 export const aiAutomationLeadLine = (variables: Readonly<Record<string, string | boolean>>): string =>
   SALES_LEAD_VARIABLES.map((name) => variables[name])
     .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-    .map((value) => value.trim())
+    // One read as a sentence ends in the line's own full stop.
+    .map((value) => value.trim().replace(/[\s.]+$/u, ''))
     .join(', ');
+
+/** 2026-12-24 — what an automation set to one job leaves alone (§7.4): mail nobody waits on, marked as a list's or a bulk
+ *  sender's, or from an address no person reads. A person's own email is always worked. */
+const LEAVES_ALONE = ' A newsletter or a receipt with nothing to answer is closed without a reply, unless it matters more.';
 
 /** D-410 part 5a, step 3 — the owner's words for each pick of the playbook an automation's cases follow (§7.4), as the
  *  switch-on form, its line on the Automation page and its What it does say them: its name in a list, and what it
@@ -402,15 +428,16 @@ export const AI_AUTOMATION_PLAYBOOK_PICK_WORDS: Readonly<Record<AiAutomationPlay
 }>> = {
   support: {
     label: 'Support',
-    does: 'Each case is support: a problem with something, a bill, a refund, or how to use something.',
+    does: `Each case is support: a problem with something, a bill, a refund, or how to use something.${LEAVES_ALONE}`,
   },
   sales: {
     label: 'Sales',
-    does: 'Each case is sales: buying, prices or a quote.',
+    does: `Each case is sales: buying, prices or a quote.${LEAVES_ALONE}`,
   },
   booking: {
     label: 'Booking',
-    does: 'Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books on its own.',
+    does: 'Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books'
+      + ` on its own.${LEAVES_ALONE}`,
   },
   per_case: {
     label: 'Both: its AI picks for each email',
@@ -900,6 +927,8 @@ export interface CommentCaseLife extends AiAutomationCaseLifeBase, CommentReadMa
   /** YouTube top comment or Discord root message. */
   readonly thread_id: string;
   readonly video_id?: string;
+  /** That video's title, read after the case opens: "Can I freeze it?" does not say what. Absent: not read. */
+  readonly video_title?: string;
   /** The commenter whose comment opened the case: its sender. */
   readonly author: CommentAuthor;
   /** When its thread last moved: a comment, or a reply under it. */
@@ -1058,6 +1087,8 @@ export interface TenantRequestCaseLife extends AiAutomationCaseLifeBase {
   readonly contractor_heard?: true;
   /** The owner was told the contractor had not answered in `contractor_late_ms`: told once. */
   readonly contractor_late_told?: true;
+  readonly visit_check_at?: number;
+  readonly repair_review?: 'cancelled' | 'completion';
   /** The day the contractor gave, with its time when they gave one: kept while the case is booked. */
   readonly visit?: TenantVisit;
   /** D-410 slice 12e, its sixth part — that day was read from an email the contractor wrote new, not in reply to
@@ -1524,7 +1555,7 @@ export type AiAutomationCaseEvent =
     /** The reply was the wait's reminder: the wait goes on from when it began, so it still closes after 7 days. */
     readonly reminder?: boolean;
   }
-  | { readonly kind: 'timer'; readonly at: number }
+  | { readonly kind: 'timer'; readonly at: number; readonly remaining_invoice_slots_only?: true }
   | { readonly kind: 'no'; readonly at: number; readonly cause: AiAutomationNoCause }
   | { readonly kind: 'take_over'; readonly at: number }
   | { readonly kind: 'hand_back'; readonly at: number }
@@ -1591,6 +1622,7 @@ export type AiAutomationCaseEvent =
   }
   /** D-410 slice 12e, its seventh part — the owner said no to telling the tenant `visit`, a day from the contractor's new
    *  email (`visit_new_email`): it is not this repair's, so the case goes back to how it was before it. */
+  | { readonly kind: 'visit_cancelled'; readonly at:number }
   | { readonly kind: 'visit_not_this'; readonly at: number; readonly visit: TenantVisit }
   /** D-410 slice 12e, its fourth part — what a rent case's book or its owner did (`RentFact`, ruling 34); for a day of
    *  the month moved, the new one. */
@@ -1808,6 +1840,7 @@ export const stepSupportCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a support case is no tenant\'s request' };
     case 'rent':
@@ -1823,7 +1856,7 @@ const NO_WORDS: Readonly<Record<AiAutomationNoCause, string>> = {
   refused_who: 'a call named a record that is not this sender\'s',
   refused_how_much: 'a call asked for more than is left',
   refused_other: 'a call was refused at its record',
-  vendor_error: 'the vendor refused the call',
+  vendor_error: 'an action failed, or could not be confirmed',
 };
 
 /** D-410 slice 12a — one event in an outreach case (§7.5; ruling 29). Its person's reply moves the case to support or
@@ -1903,6 +1936,7 @@ export const stepOutreachCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'an outreach case is no tenant\'s request' };
     case 'rent':
@@ -2009,6 +2043,20 @@ export const stepGettingPaidCase = (
         return { life: { ...life, state: 'overdue', slot: life.slot + 1, handed_over: true }, effects: ['surface', 'hand_over'],
           because: broken ? 'the date they promised passed, after its last reminder' : 'still unpaid after its last reminder' };
       }
+      // A reviewed selection keeps the displayed dates even after downtime or a promise.
+      // Each slot lasts its scheduled minute. A missed slot never creates a fresh ask.
+      if (event.remaining_invoice_slots_only && (event.at >= life.next_at + 60_000
+        || life.next_at !== life.due_at + life.slot * timing.every_ms)) {
+        let slot = life.slot;
+        while (slot < timing.reminders && life.due_at + slot * timing.every_ms + 60_000 <= event.at) slot++;
+        const next_at = life.due_at + slot * timing.every_ms;
+        if (slot < timing.reminders && next_at <= event.at) {
+          return {life:{...life,state:'due',slot:slot+1,reminded:true,next_at:next_at+timing.every_ms},
+            effects:life.reminded ? ['withdraw','remind'] : ['remind'],because:'the next reviewed reminder is due'};
+        }
+        return {life:{...life,state:'due',slot,reminded:false,next_at},
+          effects:life.reminded ? ['withdraw'] : [],because:'skipped elapsed reminder dates'};
+      }
       // A timer that came late (the server was off) asks one reminder, and the next a full week after it. One still
       // waiting for its time is withdrawn first: a new one says how late it is now.
       const following = life.next_at + timing.every_ms;
@@ -2053,6 +2101,7 @@ export const stepGettingPaidCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'an invoice\'s case is no tenant\'s request' };
     case 'rent':
@@ -2218,6 +2267,7 @@ export const stepErrandCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'an errand\'s case is no tenant\'s request' };
     case 'rent':
@@ -2388,6 +2438,7 @@ export const stepSalesCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a sales case is no tenant\'s request' };
     case 'rent':
@@ -2499,6 +2550,7 @@ export const stepBookingCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a booking case is no tenant\'s request' };
     case 'rent':
@@ -2596,6 +2648,7 @@ export const stepOrderCase = (life: OrderCaseLife, event: AiAutomationCaseEvent)
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'an order\'s case is no tenant\'s request' };
     case 'rent':
@@ -2689,6 +2742,7 @@ export const stepCommentCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a comment\'s case is no tenant\'s request' };
     case 'rent':
@@ -2758,6 +2812,7 @@ export const stepStoreOrderCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a store order\'s case is no tenant\'s request' };
     case 'rent':
@@ -2950,6 +3005,10 @@ export const stepTenantRequestCase = (
       const due = tenantRequestCaseNextTimerAt(life, timing);
       if (due === undefined) return { life, effects: [], because: 'nothing waits on a timer' };
       if (event.at < due) return { life, effects: [], because: 'not yet due' };
+      if (life.state === 'booked') {
+        return { life:{...life,handed_over:true,repair_review:'completion'},
+          effects:['withdraw','surface','hand_over'],because:'the visit date has passed. Check whether the repair is done' };
+      }
       // Part 3 — the contractor has not answered: the owner is told, once.
       if (life.state === 'contractor_asked') {
         return { life: { ...life, contractor_late_told: true }, effects: ['surface'], contractor: 'late',
@@ -3000,6 +3059,15 @@ export const stepTenantRequestCase = (
       return stepContractorReply(life, event, time_zone);
     // Its seventh part — the owner said a day from the contractor's new email is not this repair's: the case as it was
     // before that day, its silence about the repair told again when it comes due.
+    case 'visit_cancelled': {
+      if (life.closed || life.state !== 'booked' || !life.visit)
+        return { life,effects:[],because:'there is no current visit' };
+      const next = {...life};
+      forgetContractor(next);
+      return { life:{...next,state:'with_owner',handed_over:true,repair_review:'cancelled'},
+        effects:['withdraw','surface',...(life.handed_over ? [] : ['hand_over' as const])],
+        because:'the visit was cancelled. Arrange another visit or confirm the repair is finished' };
+    }
     case 'visit_not_this': {
       const before = life.before_new_email;
       if (life.closed || life.visit_new_email !== true || before === undefined || !sameTenantVisit(life.visit, event.visit)) {
@@ -3009,9 +3077,10 @@ export const stepTenantRequestCase = (
       delete (next as { visit?: TenantVisit }).visit;
       delete (next as { visit_new_email?: true }).visit_new_email;
       delete (next as { before_new_email?: TenantRequestBeforeNewEmail }).before_new_email;
+      delete (next as {visit_check_at?:number}).visit_check_at;
       const back = tenantBeforeNewEmailOf(before);
       return {
-        life: { ...next, ...(back.visit !== undefined ? { visit: back.visit } : {}),
+        life: { ...next, ...(back.visit !== undefined ? { visit: back.visit,...visitDeadline(back.visit,time_zone) } : {}),
           ...(back.visit_new_email === true ? { visit_new_email: true as const } : {}),
           ...(back.before_new_email !== undefined ? { before_new_email: back.before_new_email } : {}) },
         effects: [], because: 'you said the day from the contractor\'s new email is not this repair\'s: the case is as it was before it',
@@ -3045,6 +3114,7 @@ export const tenantRequestCaseNextTimerAt = (
   life: TenantRequestCaseLife, timing: TenantRequestTiming = TENANT_REQUEST_TIMING,
 ): number | undefined => {
   if (life.closed || life.handed_over) return undefined;
+  if (life.state === 'booked' && life.visit && !life.repair_review) return life.visit_check_at;
   if (life.state === 'reported') return life.reported_at === undefined ? undefined : life.reported_at + timing.owner_after_ms;
   if (life.state === 'contractor_asked' && life.contractor_asked_at !== undefined && life.contractor_heard !== true
     && life.contractor_late_told !== true) return life.contractor_asked_at + timing.contractor_late_ms;
@@ -3054,7 +3124,7 @@ export const tenantRequestCaseNextTimerAt = (
 /** D-410 slice 12e, its third part — what a case keeps of its contractor, dropped: a repair asked about afresh. */
 const forgetContractor = (life: TenantRequestCaseLife): void => {
   for (const field of [
-    'contractor_asked_at', 'contractor_heard', 'contractor_late_told', 'visit', 'visit_new_email', 'before_new_email',
+    'visit_check_at','repair_review','contractor_asked_at', 'contractor_heard', 'contractor_late_told', 'visit', 'visit_new_email', 'before_new_email',
   ] as const) {
     delete (life as { -readonly [K in typeof field]?: unknown })[field];
   }
@@ -3102,6 +3172,12 @@ const localClockOf = (at: number, zone: string): string => {
  *  job's (an invoice, their opening hours), so their silence about this repair is still told (*recommended*). Its ninth
  *  part — one its pass read as about another job (`other_job`, against the repair it was given) is told the same, and
  *  moves nothing: no day it gives is booked, nor a job it turns down given back (*recommended*). */
+const visitDeadline = (visit:TenantVisit,zone?:string) => {
+  const day = shiftDay(visit.date,1);
+  const at = day && gettingPaidDayAt(day,zone);
+  return at ? {visit_check_at:at} : {};
+};
+
 const stepContractorReply = (
   life: TenantRequestCaseLife, event: Extract<AiAutomationCaseEvent, { kind: 'contractor_reply' }>, time_zone?: string,
 ): AiAutomationCaseStep<TenantRequestCaseLife> => {
@@ -3128,6 +3204,8 @@ const stepContractorReply = (
     return told('other_job', 'the contractor wrote a new email about another job: nothing was done with it');
   }
   if (life.closed) return told('request_done', 'the contractor answered about a repair that is done');
+  if (life.repair_review === 'cancelled' && life.state === 'with_owner')
+    return told('earlier','this visit was cancelled. Check before arranging another');
   const heard: TenantRequestCaseLife = { ...life, contractor_heard: true };
   // A new email that books nothing and declines nothing may be another job's: it is not their answer to this one.
   const heardIfAbout = event.new_email === true ? life : heard;
@@ -3135,6 +3213,9 @@ const stepContractorReply = (
   if (event.read.declines === true) {
     const next: TenantRequestCaseLife = { ...unmarked(heard), state: 'with_owner' };
     delete (next as { visit?: TenantVisit }).visit;
+    delete (next as {visit_check_at?:number}).visit_check_at;
+    if (life.state === 'booked') return told('declined','the contractor cancelled the visit: arrange another',
+      {...next,repair_review:'cancelled'});
     return told('declined', 'the contractor cannot do it: yours to arrange', next);
   }
   const visit = tenantVisitFromRead(event.read, event.at, time_zone);
@@ -3144,13 +3225,14 @@ const stepContractorReply = (
     return { life: event.new_email === true ? life : unmarked(heard), effects: [], because: 'the contractor keeps the day' };
   }
   const moved = life.state === 'booked';
+  const deadline = visitDeadline(visit,time_zone);
   const where = event.new_email === true ? ', in a new email' : '';
   // Its seventh part — a day from a new email keeps what it replaces, for the owner's no to put back, and counts as no
   // answer of theirs until then.
   return {
     life: event.new_email === true
-      ? { ...life, state: 'booked', visit, visit_new_email: true as const, before_new_email: tenantBeforeNewEmailOf(life) }
-      : { ...unmarked(heard), state: 'booked', visit },
+      ? { ...life, state: 'booked', visit, ...deadline, visit_new_email: true as const, before_new_email: tenantBeforeNewEmailOf(life) }
+      : { ...unmarked(heard), state: 'booked', visit, ...deadline },
     effects: ['surface'], contractor: moved ? 'moved' : 'booked',
     ...(life.handed_over ? {} : { visit: true as const }),
     because: moved ? `the contractor moved the visit${where}` : `the contractor gave a day${where}`,
@@ -3323,6 +3405,7 @@ export const stepRentCase = (
     case 'tenant_request_done':
     case 'contractor_asked':
     case 'contractor_reply':
+    case 'visit_cancelled':
     case 'visit_not_this':
       return { life, effects: [], because: 'a rent case is no tenant\'s request' };
   }
@@ -3718,6 +3801,7 @@ export const parseAiAutomationCaseLife = (value: unknown): AiAutomationCaseLife 
   if (raw.playbook === 'comment') {
     const author = commentAuthorOf(raw.author);
     const mark = commentReadMarkOf(raw);
+    const video_title = commentVideoTitleOf(raw.video_title);
     const quiet_since = time('quiet_since');
     if (raw.youtube_channel_id !== undefined && (raw.discord !== undefined || !isYouTubeChannelId(raw.youtube_channel_id))) return newSupportCaseLife();
     if (raw.discord !== undefined && (!isDiscordCommentChannel(raw.discord) || !isDiscordSnowflake(raw.thread_id)
@@ -3734,7 +3818,8 @@ export const parseAiAutomationCaseLife = (value: unknown): AiAutomationCaseLife 
       ...(raw.reply_revision !== undefined ? { reply_revision: raw.reply_revision } : {}),
       ...(raw.youtube_channel_id !== undefined ? { youtube_channel_id: raw.youtube_channel_id } : {}),
       ...(raw.discord !== undefined ? { discord: raw.discord } : {}),
-      ...(raw.video_id !== undefined ? { video_id: raw.video_id as string } : {}), author,
+      ...(raw.video_id !== undefined ? { video_id: raw.video_id as string } : {}),
+      ...(raw.video_id !== undefined && video_title !== undefined ? { video_title } : {}), author,
       read_to: mark.read_to, read_edge: mark.read_edge, posted: mark.posted,
       ...(quiet_since !== undefined ? { quiet_since } : {}),
       closed: raw.closed, handed_over: raw.handed_over, reopened: raw.reopened as number,
@@ -3797,6 +3882,8 @@ export const parseAiAutomationCaseLife = (value: unknown): AiAutomationCaseLife 
       ...(contractor_asked_at !== undefined ? { contractor_asked_at } : {}),
       ...(raw.contractor_heard === true ? { contractor_heard: true as const } : {}),
       ...(raw.contractor_late_told === true ? { contractor_late_told: true as const } : {}),
+      ...(visit && time('visit_check_at') !== undefined && {visit_check_at:time('visit_check_at')!}),
+      ...((raw.repair_review === 'cancelled' || raw.repair_review === 'completion') && {repair_review:raw.repair_review}),
       ...(visit !== undefined ? { visit } : {}),
       ...(visit !== undefined && raw.visit_new_email === true ? { visit_new_email: true as const } : {}),
       ...(visit !== undefined && raw.visit_new_email === true && before_new_email !== undefined ? { before_new_email } : {}),
@@ -3871,6 +3958,9 @@ export interface AiAutomationCaseAction {
    *  over, or the customer wrote again before a reply waiting for its time went (§4.1). Absent on an entry withdrawn
    *  before why was kept, and on a reply kept as a draft in a case the owner holds. */
   readonly withdrawn_because?: ChatPlanWithdrawal;
+  /** 2026-12-25 — a reply that failed (`outcome: 'failed'`) with nothing to prove it never went (D-207): it may have
+   *  reached its customer, so it is never said to have failed. */
+  readonly unconfirmed?: true;
   readonly decided_at: number;
   readonly settled_at?: number;
 }
@@ -3898,6 +3988,9 @@ export interface AiAutomationLogEntry extends AiAutomationCaseAction {
   readonly case_id: string;
   /** The case's Chat. Null: the case has none yet. */
   readonly chat_session_id: string | null;
+  /** The case's name: its Chat's title as the owner knows it now, for an email's case the email's subject. It can be a
+   *  stranger's words: shown as text and cut, never as a link or as Recued's own. Absent when it has none. */
+  readonly case_name?: string;
 }
 
 /** Where the next page of an automation's log starts: after this entry, the oldest the last page showed. */
@@ -3949,11 +4042,22 @@ const ACTION_WHAT: Readonly<Record<string, string>> = {
   [AI_AUTOMATION_TENANT_VISIT]: 'The contractor\'s day told to the tenant',
 };
 
+/** 2026-12-24 — a reply its case kept as a draft for the owner, and what became of it: the owner holds the case, or its
+ *  automation only drafts. The grid ranks it "look or draft" (§3.1). Nobody received it, so its entry never reads as a
+ *  reply that went. */
+const DRAFT_WHAT = 'A draft reply for you';
+const DRAFT_BECAME: Readonly<Record<string, string>> = {
+  [AI_AUTOMATION_REPLY_TOOL]: 'Nothing was sent',
+  [AI_AUTOMATION_COMMENT_REPLY_TOOL]: 'Nothing was posted',
+};
+
 /** D-410 slice 10 — what a withdrawn entry says, by why. */
 const WITHDRAWN_BECAUSE_WORDS: Readonly<Record<ChatPlanWithdrawal, string>> = {
   owner_answered: 'Withdrawn: you answered in the thread',
   taken_over: 'Withdrawn: you took the case over',
   newer_message: 'Withdrawn: the customer wrote again',
+  goal_over: 'Withdrawn: Recued no longer works on the goal it was for',
+  goal_moved_on: 'Withdrawn: the goal it was for no longer needed it',
 };
 
 /** D-410 slice 12b — the calls whose entry withdrawn with no why kept was withdrawn by the automation itself, never by
@@ -3981,16 +4085,21 @@ const withdrawnWords = (because: string | undefined, tool_name: string): string 
  *  it. A refusal says why it was not done: a pause, the owner holding the case (ruling 15), or its grid; a withdrawal,
  *  why it was withdrawn (slice 10). */
 export const aiAutomationActionWords = (
-  action: Pick<AiAutomationCaseAction, 'tool_name' | 'decision' | 'outcome' | 'grid' | 'withdrawn_because'>,
+  action: Pick<AiAutomationCaseAction, 'tool_name' | 'decision' | 'outcome' | 'grid' | 'withdrawn_because' | 'unconfirmed'>,
 ): { readonly what: string; readonly became: string } => {
-  const what = Object.hasOwn(ACTION_WHAT, action.tool_name) ? ACTION_WHAT[action.tool_name]! : `A call of ${action.tool_name}`;
+  const drafted = action.grid?.action_rank === 1 && Object.hasOwn(DRAFT_BECAME, action.tool_name)
+    ? DRAFT_BECAME[action.tool_name] : undefined;
+  const what = drafted !== undefined ? DRAFT_WHAT
+    : Object.hasOwn(ACTION_WHAT, action.tool_name) ? ACTION_WHAT[action.tool_name]! : `A call of ${action.tool_name}`;
   if (action.decision === 'refuse' || action.outcome === 'refused') {
     const why = action.grid?.paused === true ? 'the automation was paused'
       : action.grid?.held === true ? 'the case was yours' : 'its grid does not allow it';
     return { what, became: `Not done: ${why}` };
   }
+  const failed = action.unconfirmed === true ? 'and Recued could not tell whether it went' : 'and it failed';
   if (action.decision === 'run') {
-    return { what, became: action.outcome === 'failed' ? 'Done on its own, and it failed' : 'Done on its own' };
+    return { what, became: action.outcome === 'failed' ? `Tried on its own, ${failed}`
+      : action.outcome === 'withdrawn' ? withdrawnWords(action.withdrawn_because, action.tool_name) : drafted ?? 'Done on its own' };
   }
   switch (action.outcome) {
     case undefined: return { what, became: 'Waiting for your answer' };
@@ -3999,7 +4108,7 @@ export const aiAutomationActionWords = (
     case 'denied': return { what, became: 'You denied it' };
     case 'expired': return { what, became: 'Nobody answered it in time' };
     case 'withdrawn': return { what, became: withdrawnWords(action.withdrawn_because, action.tool_name) };
-    case 'failed': return { what, became: 'You approved it, and it failed' };
+    case 'failed': return { what, became: `You approved it, ${failed}` };
     case 'auto': return { what, became: 'Done on its own' };
     case 'went': return { what, became: 'Done after you were told: nobody stopped it' };
   }
@@ -4047,6 +4156,8 @@ export interface AiAutomationWaitingList {
 /** A case as the owner reads it (§7, §17): its header (the rank, where it stands in its playbook, whether it is handed
  *  over, and the variables its automation's pass has read) and its log. */
 export interface AiAutomationCaseView {
+  /** Omitted by older servers. An owner can report a cancellation only for this visit. */
+  readonly visit_revision?: string;
   readonly case_id: string;
   /** The automation's dish. */
   readonly automation_id: string;
@@ -4081,6 +4192,33 @@ export interface AiAutomationCaseView {
   readonly waiting?: readonly AiAutomationCaseWaiting[];
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+/** View flow includes cases without a Chat or a proposed action. Pages are newest first. */
+export interface AutomationCaseCursor { readonly updated_at: number; readonly case_id: string }
+export interface AutomationCasesRequest { readonly automation_id: string; readonly cursor?: AutomationCaseCursor }
+export interface AutomationCasesPage {
+  readonly cases: readonly (AutomationCaseCursor & { readonly name?: string })[];
+  readonly next_cursor?: AutomationCaseCursor;
+}
+export interface AutomationEventCursor { readonly at: number; readonly position: number }
+export interface AutomationHistoryRequest {
+  readonly automation_id: string;
+  readonly case_id: string;
+  readonly cursor?: AutomationEventCursor;
+}
+export type AutomationCaseEvent = AutomationEventCursor & (
+  | { readonly kind: 'mail' | 'comment' | 'owner_comment' }
+  | { readonly kind: 'milestone'; readonly name: string; readonly unconfirmed: boolean }
+  | { readonly kind: 'action' | 'outcome'; readonly action: AiAutomationCaseAction }
+);
+export interface AutomationHistoryPage {
+  /** Current position only. No messages, variables, tool arguments or reconstructed historical settings. */
+  readonly current: Pick<AiAutomationCaseView, 'case_id' | 'automation_id' | 'chat_session_id' | 'rank' | 'life'
+    | 'timer_at' | 'waiting' | 'created_at' | 'updated_at'>;
+  readonly pending: number;
+  readonly events: readonly AutomationCaseEvent[];
+  readonly next_cursor?: AutomationEventCursor;
 }
 
 /** Which case: by its id, or by its Chat. */

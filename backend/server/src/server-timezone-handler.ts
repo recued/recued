@@ -64,10 +64,9 @@ export const makeServerTimeZoneHandlers = (
 
   /** One projection for both methods, so a `set` response can never describe a
    *  different world than the `get` that follows it. */
-  const project = (): ServerTimeZoneGetResponse => {
-    const host = hostZone();
-    const setting = deps.store.read();
+  const project = (setting = deps.store.read(), host = hostZone()): ServerTimeZoneGetResponse => {
     return {
+      supports_timezone_compare: true,
       // ⚠ The WIRE always carries a setting, even when the row is absent, so a
       // client has something to render. The absent-row distinction is preserved
       // where it matters — `updated_at: 0` says "never set", and a wall-clock
@@ -81,9 +80,11 @@ export const makeServerTimeZoneHandlers = (
   return {
     methods: ['server.timezone.get', 'server.timezone.set'],
     handlers: {
-      'server.timezone.get': async (_args, client): Promise<ServerTimeZoneGetResponse> => {
+      'server.timezone.get': async (args, client): Promise<ServerTimeZoneGetResponse> => {
         requireRegisteredClient(client);
-        return project();
+        // Browser and server timezone databases can expand the same alias differently.
+        return args?.preview_zone === undefined ? project()
+          : { ...project(), canonical_zone: canonicalizeIanaZone(args.preview_zone) };
       },
 
       'server.timezone.set': async (args, client): Promise<ServerTimeZoneSetResponse> => {
@@ -100,7 +101,16 @@ export const makeServerTimeZoneHandlers = (
               );
             })();
 
-        const prior = deps.store.read();
+        const expected = req.expected;
+        if (expected !== undefined) {
+          const saved = expected?.setting;
+          if (typeof expected?.resolved_zone !== 'string' || !expected.resolved_zone
+            || (saved !== null && (!saved || (saved.mode !== 'fixed' && saved.mode !== 'follows_host')
+              || (saved.zone !== null && typeof saved.zone !== 'string') || !Number.isFinite(saved.updated_at)))) {
+            throw new RpcError('bad_request', 'The saved timezone and proposed clock are required.');
+          }
+        }
+        const prior = expected === undefined ? deps.store.read() : expected.setting;
         // ⚠ ABSENT `zone` KEEPS THE STORED ONE; an explicit `null` clears it.
         // The difference matters: flipping to `follows_host` must not discard
         // what the owner typed (they may flip back tomorrow), but an owner who
@@ -114,7 +124,8 @@ export const makeServerTimeZoneHandlers = (
         // Storing the CANONICAL id is what lets the picker show them
         // `America/Panama` and makes the mistake visible at the moment it is
         // made. (`'PST'` canonicalises to `America/Los_Angeles` and is fine.)
-        const zone = requested === null ? null : canonicalizeIanaZone(requested);
+        const zone = requested === null || (mode === 'follows_host' && req.zone === undefined)
+          ? requested : canonicalizeIanaZone(requested);
 
         if (requested !== null && zone === null) {
           throw new RpcError(
@@ -137,8 +148,16 @@ export const makeServerTimeZoneHandlers = (
           );
         }
 
-        deps.store.write(mode, zone, now());
-        return project();
+        const host = hostZone();
+        if (expected === undefined) return project(deps.store.write(mode, zone, now()), host);
+        const stamp = now();
+        const target = resolveServerTimeZone({ mode, zone, updated_at: stamp }, host);
+        const written = target === expected.resolved_zone
+          ? deps.store.writeIfCurrent(expected.setting, mode, zone, stamp) : null;
+        if (!written) {
+          throw new RpcError('conflict', 'The server clock changed. Review the saved timezone before saving.', 409, method);
+        }
+        return project(written, host);
       },
     },
   };

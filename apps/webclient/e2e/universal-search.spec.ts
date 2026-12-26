@@ -321,7 +321,7 @@ test('native work failures and late replies preserve other results without sendi
   await expect(page.getByRole('alert')).toContainText('Installed packs could not be searched.');
   await expect(page.locator('.rq-empty')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Look for/ })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh all', exact: true }).click();
   await expect.poll(() => calls(page, 'work')).toHaveLength(6);
   await release(page, 'work', 5); await release(page, 'records', 5);
   await release(page, 'recipes', 5); await release(page, 'packs', 5);
@@ -344,7 +344,7 @@ test('a server that cannot search tasks and notes says what it searched and stil
   await expect(scope).toHaveText('Contacts, mail, calendar, files, installed recipes and packs. Update your Recued server to search tasks, notes, projects, commitments and bookings too.');
   await expect(page.locator('.rq-empty')).toContainText('No matches in the searched sources');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Try again', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Retry tasks/ })).toHaveCount(0);
   await input(page).fill('kestrel'); await expect.poll(() => calls(page, 'work')).toEqual(['unfindable', 'kestrel']);
   await release(page, 'work', 1, 'match');
   await expect(scope).toHaveText('Contacts, tasks, notes, projects, commitments, bookings, mail, calendar, files, installed recipes and packs.');
@@ -374,7 +374,7 @@ test('contact search settles independently, retains failed pages, and retires la
   await expect.poll(() => calls(page, 'contacts')).toEqual(['Northwind', 'Northwind']);
   await release(page, 'contacts', 1, 'match');
   await expect(group.getByRole('alert')).toHaveCount(0);
-  await group.getByRole('button', { name: 'More contacts', exact: true }).click();
+  // Retry revalidates the saved range and continues through the failed page.
   await expect.poll(() => calls(page, 'contacts-page')).toHaveLength(2);
   await input(page).fill('new query');
   await expect.poll(() => calls(page, 'contacts')).toHaveLength(3);

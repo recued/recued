@@ -199,7 +199,7 @@ describe('contract.recipeOpUsage — the rpc that makes both halves read', () =>
     const handler = await build([], false);
     const out = await handler!({} as never, {} as never);
     expect(out).toEqual({
-      operations: [], window_days: 30, oldest_scanned_at: null, underivable: [],
+      operations: [], window_days: 30, oldest_scanned_at: null, underivable: [], needs: [],
     });
   });
 });

@@ -15,6 +15,7 @@
 import {
   closeSync,
   existsSync,
+  fchmodSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -91,9 +92,10 @@ const ATOMIC_TEMP_NAME = /\.tmp\.\d+\.[0-9a-f]{16}$/;
  *      that `catch`, which is what `sweepAtomicWriteTemps` is for.
  *
  *  0600 from creation, never chmod'd after: the file is owner-only for its
- *  whole life, including the window before the rename.
+ *  whole life, including the window before the rename. Only `mode` changes that,
+ *  for a file another program owns, which has to keep the mode it had.
  */
-export const writeFileAtomicSync = (path: string, body: string | Buffer): void => {
+export const writeFileAtomicSync = (path: string, body: string | Buffer, mode?: number): void => {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const tmp = atomicTempPath(path);
@@ -107,6 +109,7 @@ export const writeFileAtomicSync = (path: string, body: string | Buffer): void =
         if (written === 0) throw new Error(`short write while publishing ${path}`);
         offset += written;
       }
+      if (mode !== undefined) fchmodSync(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

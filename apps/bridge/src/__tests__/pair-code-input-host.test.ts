@@ -32,6 +32,8 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { generateRecoveryKey } from '@recued/crypto';
 
 import {
@@ -50,6 +52,7 @@ import {
   BRIDGE_PAIR_CODE_INPUT_REQUIREMENT_ID,
   BRIDGE_PAIR_CODE_INPUT_RECOVERY_PREFIX,
   BRIDGE_PAIR_CODE_INPUT_WAITING_ATTR,
+  BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION,
 } from '../pairing/pair-code-input-host.js';
 import {
   createBridgeWorkerPairing,
@@ -90,6 +93,7 @@ const makeFakeSplash = () => {
   let submitBtn: FakeButton | null = null;
   let statusEl: FakeStatus | null = null;
   let recoveryCounter: { textContent: string } | null = null;
+  const showFocus = vi.fn();
 
   const decodeHtml = (s: string): string =>
     s
@@ -166,6 +170,11 @@ const makeFakeSplash = () => {
       if (selector === `#${BRIDGE_PAIR_CODE_INPUT_SUBMIT_ID}`) return submitBtn;
       if (selector === `#${BRIDGE_PAIR_CODE_INPUT_STATUS_ID}`) return statusEl;
       if (selector === '.rx-recovery-word-count') return recoveryCounter;
+      if (selector === `[data-action="${BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"]`) {
+        return html.includes(`data-action="${BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"`)
+          ? { focus: showFocus }
+          : null;
+      }
       return null;
     },
   } as unknown as HTMLElement;
@@ -239,6 +248,14 @@ const makeFakeSplash = () => {
       };
       fire('click', target);
     },
+    fireShowWordsClick: (): void => {
+      const target = {
+        closest: (selector: string) =>
+          selector === `[data-action="${BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"]` ? {} : null,
+      };
+      fire('click', target);
+    },
+    getShowFocus: () => showFocus,
   };
 };
 
@@ -800,6 +817,42 @@ describe('mountBridgePairCodeInputHost — field updates', () => {
     const { fake } = await mountOver(buildWorker().worker);
     fake.fireRecoveryWord(0, realRecoveryKey);
     expect(fake.getRecoveryCounter()?.textContent).toBe('24 of 24 words entered.');
+  });
+});
+
+// Secret on screen: what was typed stays each box's value, but the boxes paint discs. The cover is
+// inline on every box, and the side panel's stylesheet lifts it only from the box being typed in.
+describe('mountBridgePairCodeInputHost — recovery words on screen', () => {
+  const coveredBoxes = (html: string): number => html.match(/-webkit-text-security:disc/g)?.length ?? 0;
+
+  it('covers the typed words until Show, keeps the keyboard on the button, and Hide covers them again', async () => {
+    const { fake } = await mountOver(buildWorker().worker);
+    fake.fireRecoveryWord(0, realRecoveryKey);
+    let html = fake.getHtml();
+    expect(html).toContain('class="rx-recovery-words" data-recued-secret="hidden"');
+    expect(coveredBoxes(html)).toBe(24);
+    expect(html).toContain(`data-action="${BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}">Show the words</button>`);
+
+    fake.fireShowWordsClick();
+    html = fake.getHtml();
+    expect(html).toContain('data-recued-secret="shown"');
+    expect(coveredBoxes(html)).toBe(0);
+    expect(html).toContain('>Hide the words</button>');
+    expect(fake.getShowFocus()).toHaveBeenCalledTimes(1);
+
+    fake.fireShowWordsClick();
+    expect(coveredBoxes(fake.getHtml())).toBe(24);
+    expect(fake.getShowFocus()).toHaveBeenCalledTimes(2);
+  });
+
+  it('the side panel stylesheet uncovers only the box being typed in', () => {
+    const css = readFileSync(
+      fileURLToPath(new URL('../../public/side-panel/pairing.css', import.meta.url)),
+      'utf8',
+    );
+    expect(css).toMatch(
+      /\.rx-recovery-words\[data-recued-secret="hidden"\] input:focus \{\s*-webkit-text-security: none !important;/u,
+    );
   });
 });
 

@@ -45,6 +45,7 @@ interface FakeEl {
   setAttribute(k: string, v: string): void;
   getAttribute(k: string): string | null;
   appendChild(c: FakeEl): FakeEl;
+  replaceChildren(...children: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
   remove(): void;
   addEventListener(type: string, fn: () => void): void;
@@ -95,6 +96,14 @@ const makeFakeEl = (tag: string): FakeEl => {
       c.parent = el;
       el.children.push(c);
       return c;
+    },
+    replaceChildren(...children) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      el.textContent = '';
+      for (const child of children) {
+        child.remove();
+        el.appendChild(child);
+      }
     },
     removeChild(c) {
       const idx = el.children.indexOf(c);

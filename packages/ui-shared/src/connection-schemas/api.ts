@@ -11,26 +11,20 @@
  *  vocabulary is one more copy to fall behind. `AUTH_TYPES` derives from
  *  `CONNECTION_AUTH_TYPES`. */
 
-import {
-  CONNECTION_AUTH_TYPES,
-  CONNECTION_SIGNING_SCHEMES,
-  type ConnectionAuthType,
-} from '@recued/contracts';
+import { API_FORM_AUTH_TYPES, CONNECTION_SIGNING_SCHEMES } from '@recued/contracts';
 
 import type { ConnectionSchema } from './types.js';
 
-/** The ENROLLABLE auth types — every `ConnectionAuth` discriminant except
- *  `none`, which is not something an owner fills a form in for.
+/** The ENROLLABLE auth types: contracts' `API_FORM_AUTH_TYPES`, which a pack's
+ *  hint is checked against too.
  *
  *  ⚠ **DERIVED, not copied (D-218).** This was a hand-kept list, and so were the
  *  contracts descriptor list and the connection handler's set. Widening
  *  `ConnectionAuth` left all three silently short and every one of them still
- *  typechecked — a subset always does. The exclusion of `none` is now WRITTEN
- *  DOWN rather than implied by an omission, so a future type joins the form
+ *  typechecked — a subset always does. The exclusions are WRITTEN DOWN there
+ *  rather than implied by an omission, so a future type joins the form
  *  automatically and leaving one out has to be a decision. */
-const AUTH_TYPES = CONNECTION_AUTH_TYPES.filter(
-  (t): t is Exclude<ConnectionAuthType, 'none'> => t !== 'none',
-);
+const AUTH_TYPES = API_FORM_AUTH_TYPES;
 
 const ifAuth = (...types: readonly string[]): (v: Record<string, string>) => boolean => {
   const set = new Set<string>(types);

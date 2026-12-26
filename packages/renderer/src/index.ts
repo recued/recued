@@ -29,18 +29,27 @@
 export { escapeHtml, e } from './escape.js';
 export {
   formatValue,
-  formatCurrency,
+  formatCardValue,
   formatDate,
   formatRelative,
+  readableTime,
+  displayText,
+  type WriteText,
 } from './format.js';
+export { fieldsIn, isPlainRecord, nameFields, plainWords, saysNothing, type PlainField } from './plain-words.js';
 export { renderBlockEmpty, renderBlockError } from './block-error.js';
 export { renderBlockLabel } from './label.js';
-export { renderSummaryBlock } from './summary.js';
+export { orDash, renderSummaryBlock } from './summary.js';
 export { renderChecklistBlock } from './checklist.js';
 export { renderTableBlock } from './table.js';
-export { tableFieldValue } from './table-field.js';
+export { TABLE_EDGES, tableEdgeStyles } from './table-edges.js';
+export { cellCurrency, isNumericColumn, tableFieldValue } from './table-field.js';
 export { renderAiAnalysisBlock } from './ai-analysis.js';
-export { renderTextBlock } from './text.js';
+export { listPage, MAY_HAVE_MORE } from '@recued/contracts';
+export { renderTextBlock, wholeAnswerText } from './text.js';
+export { isResultCodeColumn, resultCodeColumns, type ResultCodeColumnProbe } from './code-columns.js';
+export { answerParts, answerWords, listNotice, moreFields, type AnswerColumn, type AnswerPart } from './whole-answer.js';
+export { skippedResultSection, withoutTechnicalRows, type WithoutTechnicalRows } from './technical-rows.js';
 export { renderCopyableBlock } from './copyable.js';
 export {
   renderActionGroupInline,
@@ -49,6 +58,8 @@ export {
 } from './action.js';
 export { renderFileArtifactBlock } from './file-artifact.js';
 export { renderLinkButtonBlock } from './link-button.js';
+export { renderWebLink } from './web-link.js';
+export { hasLongText, phoneTextClass } from './phone-columns.js';
 export { renderJsonBlock } from './json.js';
 export {
   renderFilterBlock,
@@ -71,6 +82,7 @@ export type {
   TableData,
 } from './types.js';
 
+import { isPlainRecord } from './plain-words.js';
 import { renderSummaryBlock } from './summary.js';
 import { renderChecklistBlock } from './checklist.js';
 import { renderTableBlock } from './table.js';
@@ -92,6 +104,7 @@ import type { RenderContext } from './types.js';
 
 export interface SectionBlock {
   kind: SectionKind | string;
+  list_note?: string;
   data: unknown;
   label?: string;
   /** D-222 host-derived metadata for a resolved filter section. */
@@ -110,23 +123,31 @@ export const renderSection = (
   block: SectionBlock,
   context: RenderContext = {},
 ): string => {
+  // The gateway names the app to its owner. A public visitor only needs the count.
+  const note = context.audience === 'public'
+    ? block.list_note?.replace(/^Recued read ([\d,]+) rows?\./u, (_, n: string) => `${n} ${n === '1' ? 'row was' : 'rows were'} read.`)
+    : block.list_note;
   switch (block.kind) {
     // `label` reaches EVERY kind that can show a heading. It used to reach two, and the
     // other kinds silently dropped it — see `label.ts`. `button` / `link_button` are
     // excluded on purpose: their labels live per-action inside the data, not on the section.
-    case 'summary':     return renderSummaryBlock(block.data, block.label);
+    // Quotes give their card the whole record they worked out. The app writes it out, and a visitor needs the price as well.
+    // "Your document is on its way." is a card's whole content in six recipes.
+    case 'summary':     return ['string', 'number', 'boolean'].includes(typeof block.data)
+      || (context.audience === 'public' && isPlainRecord(block.data) && !Array.isArray(block.data.fields))
+      ? renderTextBlock(block.data, block.label, context) : renderSummaryBlock(block.data, block.label, context);
     case 'checklist':   return renderChecklistBlock(block.data, block.label);
     case 'table':       return renderTableBlock(block.data, block.label,
       isResolvedRecordColumnsDescriptor(block.record_columns) ? block.record_columns : undefined,
-      typeof block.group_by === 'string' ? block.group_by : undefined);
+      typeof block.group_by === 'string' ? block.group_by : undefined, context, false, note);
     case 'ai_analysis': return renderAiAnalysisBlock(block.data, block.label);
-    case 'text':        return renderTextBlock(block.data, block.label);
+    case 'text':        return renderTextBlock(block.data, block.label, context, note);
     case 'copyable':    return renderCopyableBlock(block.data, block.label, context);
     case 'button':      return renderButtonBlock(block.data, context);
     case 'file_artifact': return renderFileArtifactBlock(block.data, context, block.label);
     case 'file_preview': return renderFilePreviewBlock(block.data, block.label);
     case 'link_button': return renderLinkButtonBlock(block.data);
-    case 'json':        return renderJsonBlock(block.data, block.label);
+    case 'json':        return renderJsonBlock(block.data, block.label, note);
     case 'filter':      return renderFilterBlock(block.filter, context, block.label);
     case 'record_fields':
       return renderRecordFieldsBlock(block.record_fields, context, block.label);

@@ -100,7 +100,7 @@ export const localUpdateUndoControl = (
     tell(confirmed ? 'Undone. The change was reversed.'
       : result.status === 'denied' ? 'Undo declined. The original change remains.'
         : result.status === 'failed' ? 'Undo failed. The original change remains.'
-          : 'Undo outcome is unknown. This approval will not run again.');
+          : 'Recued cannot tell whether the change was undone. It will not try again.');
     open.hidden = result.status !== 'denied' && result.status !== 'failed';
     if (!open.hidden) open.textContent = 'Review undo again';
     if (result.status === 'unknown' || (result.status === 'completed' && !confirmed)) retryResult();

@@ -88,6 +88,14 @@ describe('buildStepGraph — basics', () => {
     expect(g.nodes.self.depends_on).toEqual([]);
   });
 
+  it.each(['{{step.deal.next-page}}', '{{ step.deal.Last Name:date }}', '{{\tstep.deal}}', '{{step.deal.contact[email]}}'])('%j waits for the step it reads', (ref) => {
+    const g = buildStepGraph({
+      prefetch_steps: [{ id: 'deal', ingredient: 'x', input: {} }],
+      steps: [{ id: 'use', transform: 'template', template: ref }],
+    });
+    expect(g.nodes.use.depends_on).toEqual(['deal']);
+  });
+
   it('ignores path segments and format hints in refs', () => {
     const g = buildStepGraph({
       prefetch_steps: [{ id: 'deal', ingredient: 'x', input: {} }],

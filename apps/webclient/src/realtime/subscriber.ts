@@ -33,6 +33,8 @@ export const WEBCLIENT_DEFAULT_SUBSCRIPTIONS: ReadonlyArray<BroadcastEventKind> 
   // D-410 slice 10 — what waits to go changed (a call held for its time kept, told, gone or stopped): ids only, so
   // Today's "Waiting to go" reads its list again with `ai_automation.waiting.list`.
   'ai_automation.waiting_changed',
+  // D-419 — a goal was looked at, changed or ended: ids only, so the Automation page reads its goals again.
+  'goals_changed',
   // D-174 — #approvals deep queue. The route also opens the legacy
   // `approval.subscribe` push path, but the D-121 bus emits per-id
   // `approval` pending/resolved invalidations; subscribe so paired

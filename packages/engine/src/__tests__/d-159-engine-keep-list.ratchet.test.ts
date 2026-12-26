@@ -38,6 +38,8 @@ const SRC = resolve(__dirname, '..'); // packages/engine/src
 // @recued/ingredients, so the engine no longer owns it. The fence is
 // NARROWER than before this D, not wider.)
 const KEEP_FILES = [
+  // A card's fields with the format their value is written with, for the step runner and the cache key.
+  'card-formats.ts',
   'catalog-gateway.ts',
   'condition.ts',
   // D-232 — gateway-routed local recipe invocation: the cycle guard.
@@ -50,6 +52,8 @@ const KEEP_FILES = [
   'execute.ts',
   'index.ts',
   'lane.ts',
+  // What a result page can say about how much of a list was read and shown.
+  'list-coverage.ts',
   'prefetch.ts',
   'preflight.ts',
   // Kitchen's fixture-only deterministic executor reuses the real step core;
@@ -64,7 +68,11 @@ const KEEP_FILES = [
   // Shared in-process checkpoint derivation, including phase and loop state.
   'resume-from-approval.ts',
   'run-mode.ts',
+  // D-402 ruling 19 — the steps a run's settings alone decide, worked out before it by the step runner's transform code.
+  'settled-steps.ts',
   'shared-prefetch.ts',
+  // D-182 — a step's arguments with the owner's settings filled in, an optional one left blank left out.
+  'step-args.ts',
   'step-runner.ts',
   'step-seed.ts',
   'store-safety.ts',

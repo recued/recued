@@ -108,6 +108,15 @@ describe('D-407 — the occasion sends its alert itself', () => {
     expect(late.sent).toEqual([]);
   });
 
+  it('2026-12-24: "At the time" is sent then, once, and for five minutes after', async () => {
+    const f = clock(); f.history.saveOccasion(lee({ alert_minutes: 0 }), at('07:00'));
+    await f.time('10:29'); expect(f.sent).toEqual([]);
+    await f.time('10:30'); await f.time('10:31');
+    expect(f.sent.map(message => message.text)).toEqual(['Dr. Lee, today at 10:30']);
+    const late = clock(); late.history.saveOccasion(lee({ alert_minutes: 0 }), at('07:00'));
+    await late.time('10:35'); expect(late.sent).toEqual([]);
+  });
+
   it('none for a muted occasion or one with a person kept out; a send no channel took is tried again', async () => {
     const f = clock({ excluded: ['contact-kept-out'] });
     f.history.saveOccasion(lee({ title: 'Muted', muted: true }), at('07:00'));

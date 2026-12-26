@@ -14,7 +14,7 @@
  *    - `buildApprovalLinkSourceView` projects the config into the
  *      `ApprovalLinkSourceView` the packet builder consumes. The
  *      expiry_display is derived from the registry row's expires_at +
- *      now so the visitor sees an honest "expires in X days" hint. */
+ *      now so the visitor sees an honest "expires in about X days". */
 
 import {
   validateApprovalLinkConfig,
@@ -113,20 +113,19 @@ export const buildApprovalLinkPacketRawInput = (
   return raw;
 };
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 
-/** Format the expiry as a coarse-grained "expires in X days" / "expires
- *  in X hours" hint. Visitor-facing string; never leaks the precise
- *  expiry timestamp (the URL token's lifetime is server-internal). */
+/** How long the link still works, as its visitor reads it. Coarse on purpose: the precise moment stays
+ *  server-internal. Rounded to the nearest day, and to the hour in the last two days, as the owner's own
+ *  view of the same link says it (`customer-request-expiry.ts`): rounding down told the visitor of a
+ *  7-day link "6 days" in the minute it was made. */
 const formatExpiryDisplay = (expires_at: number | null, now: number): string => {
-  if (expires_at === null) return 'no expiration';
+  if (expires_at === null) return 'This link does not expire.';
   const remaining = expires_at - now;
-  if (remaining <= 0) return 'expired';
-  const days = Math.floor(remaining / DAY_MS);
-  if (days >= 2) return `expires in ${days} days`;
-  if (days === 1) return 'expires in 1 day';
-  const hours = Math.floor(remaining / (60 * 60 * 1000));
-  if (hours >= 2) return `expires in ${hours} hours`;
-  if (hours === 1) return 'expires in 1 hour';
-  return 'expires within the hour';
+  if (remaining <= 0) return 'This link has expired.';
+  if (remaining < HOUR_MS) return 'This link expires within the hour.';
+  if (remaining >= 2 * DAY_MS) return `This link expires in about ${Math.round(remaining / DAY_MS)} days.`;
+  const hours = Math.round(remaining / HOUR_MS);
+  return `This link expires in about ${hours === 1 ? 'an hour' : `${hours} hours`}.`;
 };

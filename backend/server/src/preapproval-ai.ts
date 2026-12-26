@@ -4,6 +4,7 @@ import { RpcError, isBatchCapableAISlug, parsePreapprovalJson } from '@recued/co
 import { buildLLMCompletionRequest, createQuotaTracker, describeInitialLLMProviderRequest, describeLLMAvailability, describeLLMMatch,
   isEmbeddingsManifest, matchLLM, prepareLLMInput } from '@recued/llm';
 import { resolveDispatchSlot } from '@recued/ingredients';
+import { piiShieldFor } from './auto-pii-apply.js';
 import type { PreapprovalCall, PreapprovalRuntimeIdentity } from './preapproval-dispatch-description.js';
 import type { createPreapprovalMail, PreapprovalDomainContext } from './preapproval-mail.js';
 import { extractFileRecordId, extractTempFileRef, fileToContentPart, type ServerExecutorConfig } from './server-executor.js';
@@ -38,7 +39,8 @@ export const createPreapprovalAi = (deps: { db: Database.Database; executor: Ser
     }
     // The executor's own known-value matcher: the request reviewed here must be
     // the one `executeLLM` builds, alias for alias (`beforeAiProvider` compares).
-    const prepared = prepareLLMInput(call.manifest, input, deps.executor.piiKnownValues);
+    const clock = deps.executor.ownerClock?.();
+    const prepared = prepareLLMInput(call.manifest, input, deps.executor.piiKnownValues, piiShieldFor({ own: { step: call.own_words } }), clock);
     if (prepared.empty) return fail('This empty AI batch has no future provider operation to approve.');
     const existing = context.plan?.members.find(member => preapprovalPathKey(member.invocation_path) === preapprovalPathKey(call.path));
     const expected = readReviewedAiSnapshot(existing?.dispatch_snapshot);
@@ -55,8 +57,8 @@ export const createPreapprovalAi = (deps: { db: Database.Database; executor: Ser
     if (!identity) return fail('The reviewed model source is unavailable.');
     const pin: PreapprovalDependency = { kind: identity.kind, key: identity.key, incarnation: identity.incarnation,
       revision: identity.revision, content_hash: identity.content_hash, until_phase: 'terminal' };
-    const completion = buildLLMCompletionRequest(call.manifest, prepared, match);
-    const request = describeAiProviderRequest({ match, ...describeInitialLLMProviderRequest(match.slot, completion.messages, completion.options) }, file);
+    const completion = buildLLMCompletionRequest(call.manifest, prepared, match, undefined, clock?.day);
+    const request = describeAiProviderRequest({ match, today: clock?.day, ...describeInitialLLMProviderRequest(match.slot, completion.messages, completion.options) }, file);
     const snapshot = parsePreapprovalJson({ kind: 'ai_request', version: 1, slot: slotKey, request });
     return { family: 'ai', binding: parsePreapprovalJson({ source: pin, request }), dispatch_snapshot: snapshot,
       connection_id: identity.incarnation, account_id: `${slotKey}:${match.slot.provider}`,

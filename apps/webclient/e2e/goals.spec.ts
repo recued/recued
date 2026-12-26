@@ -1,0 +1,483 @@
+/** D-419 — a goal in the app: set by hand, looked over and started; its page, with its number, what waits for the owner, its
+ *  automations and the work Recued does on it itself; its line at the top of Automation's Overview; and which goal an
+ *  approval serves. The server's own goal service answers (`helpers/goals-fixture.ts`). */
+import { expect, test, type Page } from '@playwright/test';
+import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { BRIEF, goalDay, heldReminder, OWED_GOAL, REMIND, setupGoals, SIGNED_GOAL } from './helpers/goals-fixture.js';
+import { GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_RECORD_TOOL, GOAL_TASK_TOOL } from '@recued/contracts';
+
+installFullAppHooks();
+
+const NOW = goalDay('2027-01-05');
+const open = async (page: Page, hash: string, query = ''): Promise<void> => {
+  await page.goto(`${HARNESS_URL}?automation=rules&review_clock=browser${query}${hash}`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+};
+/** Where one of the owner's emails opens in the app: what a result of a goal's may link. */
+const EMAIL = '#data/mail/record/work/mail%3A0123456789abcdef0123456789abcdef';
+const fits = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+const goalPage = (page: Page) => page.locator('[data-goal-page]');
+
+test('open quotes suggest an editable goal on Automation without starting it or turning on AI', async ({ page }) => {
+  const recipe_id = 'quotes-won-in-period', measure = 'Quotes won';
+  const fx = await setupGoals(page, NOW, {
+    numbers: [{ recipe_id, name: 'Quotes won in a period', measure, takes_date: true,
+      settings: [{ key: 'from_day', label: 'Count wins from', type: 'date', required: true }] }],
+    opportunities: { actions: [], ideas: [{ kind: 'quotes', reason: '3 open quotes worth 6,000 USD. 2 won this month.',
+      words: 'Win more quotes this month', number: { kind: 'recipe', recipe_id, measure, config: { from_day: '2027-01-01' } },
+      target: { way: 'up', value: 3 }, target_on: '2027-01-31' }] },
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation');
+  const suggested = page.getByRole('list', { name: 'Suggested goals' });
+  await expect(suggested).toContainText('3 open quotes worth 6,000 USD. 2 won this month.');
+  expect(await fits(page)).toBe(true);
+  await suggested.getByRole('link', { name: 'Set a goal for quotes' }).click();
+  await expect(page.getByLabel('What do you want to reach?')).toHaveValue('Win more quotes this month');
+  await expect(page.getByLabel('Count wins from')).toHaveValue('2027-01-01');
+  await expect(page.getByLabel('By the end of')).toHaveValue('2027-01-31');
+  await expect(page.getByLabel('This number')).toHaveValue('3');
+  await expect(page.getByRole('radio', { name: 'It only watches' })).toBeChecked();
+  expect(fx.calls.some(one => one.method === 'goals.save')).toBe(false);
+  await page.getByLabel('This number').fill('4');
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+  await expect(goalPage(page)).toContainText('Not started yet.');
+  expect(fx.calls.find(one => one.method === 'goals.save')?.args.draft).toMatchObject({
+    target: { value: 4, way: 'up' }, number: { recipe_id, measure, config: { from_day: '2027-01-01' } },
+  });
+  expect(fx.calls.some(one => one.method === 'goals.start')).toBe(false);
+});
+
+test('a document goal keeps a zero target, and an old link cannot start it again', async ({ page }) => {
+  const recipe_id = 'documents-to-confirm', measure = 'Documents to confirm';
+  const ideas = [{ kind: 'documents' as const, reason: '2 documents to confirm for 1 client.',
+    words: 'Confirm every document on open client requests', number: { kind: 'recipe' as const, recipe_id, measure, config: {} },
+    target: { way: 'down' as const, value: 0 }, target_on: '2027-01-12' }];
+  const fx = await setupGoals(page, NOW, { opportunities: { ideas, actions: [] },
+    numbers: [{ recipe_id, name: 'Documents to confirm', measure, takes_date: false, settings: [] }] });
+  await open(page, '#automation');
+  await page.getByRole('link', { name: 'Set a goal for client documents' }).click();
+  await expect(page.getByLabel('It has to go')).toHaveValue('down');
+  await expect(page.getByLabel('This number')).toHaveValue('0');
+  await expect(page.getByLabel('By the end of')).toHaveValue('2027-01-12');
+  ideas.length = 0;
+  await page.reload();
+  await expect(page.getByText('This suggestion is no longer available.')).toBeVisible();
+  await page.getByRole('button', { name: 'Back to Overview' }).click();
+  await expect(page.getByRole('link', { name: 'Set a goal', exact: true })).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Suggested goals' })).toHaveCount(0);
+  expect(fx.calls.some(one => one.method === 'goals.save' || one.method === 'goals.start')).toBe(false);
+});
+
+test('Today shows only client work to act on, opens the exact record and prepares a reminder without sending it', async ({ page }) => {
+  const incarnation = 'a'.repeat(32);
+  const reminder = { kind: 'remind' as const, label: 'Ana Ruiz', detail: 'Mortgage · 1 missing document', id: 'ana', incarnation,
+    recipient: 'ana@example.test', documents: ['Payslip'] };
+  const fx = await setupGoals(page, NOW, { opportunities: { ideas: [], actions: [
+    { kind: 'review', label: 'Ana Ruiz', detail: 'Mortgage · Passport', id: 'passport', incarnation },
+    reminder,
+    { kind: 'quote', label: 'Lee', detail: 'Build · Expires 2027-01-07', id: 'build', incarnation },
+  ] } });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, '#today', '&data=today');
+  const work = page.getByRole('region', { name: 'Client work' });
+  await expect(work).toBeVisible();
+  const sphere = page.getByRole('combobox', { name: 'Today sphere' });
+  await sphere.selectOption('personal');
+  await expect(work).toHaveCount(0);
+  await sphere.selectOption('professional');
+  await work.getByText('1 quote expires within two days').click();
+  await expect(work.getByRole('link', { name: /Review quote for Lee/ })).toHaveAttribute('href', '#data/records/recued-core/quote-pipeline/quote/build/incarnation/' + incarnation);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await work.getByText('1 request needs a reminder').click();
+  await work.getByRole('button', { name: /Prepare reminder for Ana Ruiz/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Chase the missing documents' });
+  await expect(dialog).toContainText('Prefilled from Today for Ana Ruiz (ana@example.test) · Mortgage · 1 missing document · Payslip');
+  await expect(dialog.getByRole('button', { name: 'Send reminder' })).toBeVisible();
+  expect(JSON.parse(await dialog.locator('[data-recued-run-modal-config]').inputValue())).toEqual({ request_id: 'ana' });
+  expect(fx.calls.some(one => one.method === 'execute')).toBe(false);
+  // A correction to the recipient must invalidate the open form, even with the same request and missing count.
+  reminder.recipient = 'other@example.test';
+  await dialog.getByLabel('Sender account').fill('work');
+  await dialog.getByRole('button', { name: 'Send reminder' }).click();
+  await expect(dialog).toContainText('This request changed.');
+  expect(fx.calls.some(one => one.method === 'execute')).toBe(false);
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await work.getByText('1 document awaits your review').click();
+  expect(await fits(page)).toBe(true);
+  expect(fx.calls.filter(one => one.method.startsWith('goals.')).every(one =>
+    one.method === 'goals.opportunities' && one.args.view === 'today')).toBe(true);
+  await work.getByRole('link', { name: /Review file for Ana Ruiz.*Passport/ }).click();
+  await expect(page).toHaveURL(/#data\/records\/recued-core\/client-document-intake\/required_doc\/passport\/incarnation\/a{32}$/u);
+});
+
+test('a goal is set by hand, looked over with the steps that ask, and started', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation', '&trigger_preapproval=1');
+  const goals = page.getByRole('region', { name: 'Goals', exact: true });
+  await expect(goals).toContainText('Say what you want to reach, and by when.');
+  await goals.getByRole('link', { name: 'Set a goal', exact: true }).click();
+  await expect(page).toHaveURL(/#automation\/goals\/new$/u);
+  const words = page.getByLabel('What do you want to reach?');
+  await expect(words).toBeFocused();
+  await words.fill(OWED_GOAL.words);
+
+  // The number: its recipe's own settings, and what it is today before anything starts.
+  const number = page.getByLabel('Which number');
+  await number.focus();
+  await number.selectOption({ label: 'Still owed, from What clients owe by a day' });
+  await expect(number).toBeFocused();
+  await expect(page.getByLabel('Currency')).toHaveValue('EUR');
+  await page.getByRole('button', { name: 'See what it is today', exact: true }).click();
+  await expect(page.getByText('Choose the day first: this number counts up to it.')).toBeVisible();
+  await expect(page.getByLabel('By the end of')).toBeFocused();
+  await page.getByLabel('By the end of').fill('2027-01-31');
+  await page.getByRole('button', { name: 'See what it is today', exact: true }).click();
+  await expect(page.getByText('It is 3,000 EUR today.')).toBeVisible();
+  await page.getByLabel('It has to go').selectOption('down');
+  await page.getByLabel('This number').fill('0');
+
+  await page.getByLabel('Add an automation').selectOption({ label: 'Remind clients' });
+  await page.getByRole('button', { name: 'Add it', exact: true }).click();
+  await expect(page.getByLabel('How it helps (optional)')).toBeFocused();
+  await page.keyboard.type('It asks for what is late.');
+  // Recued works on a new goal too, unless its owner wants it only watched.
+  await expect(page.getByRole('radio', { name: 'It works on it too' })).toBeChecked();
+  expect(await fits(page)).toBe(true);
+  await page.getByRole('radio', { name: 'It only watches' }).check();
+  await expect(page.getByLabel('AI turns a day')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+
+  // Its page, before it starts: nothing was read or counted yet.
+  await expect(page).toHaveURL(/#automation\/goals\/[0-9a-f-]{36}$/u);
+  await expect(page.getByRole('heading', { name: OWED_GOAL.words, exact: true })).toBeFocused();
+  await expect(goalPage(page)).toContainText('Not started yet.');
+  await expect(goalPage(page)).toContainText('Down to 0 by 31 January.');
+  expect(fx.calls.find((call) => call.method === 'goals.save')!.args.draft).toEqual(OWED_GOAL);
+  const automation = page.locator('[data-goal-automation="dish:dsh_remind_clients"]');
+  await expect(automation.getByRole('link', { name: 'Remind clients', exact: true })).toHaveAttribute('href', '#automation/dishes/dsh_remind_clients');
+
+  // Which steps ask: the panel its own page has.
+  await automation.getByText('Which of its steps ask you', { exact: true }).click();
+  await automation.getByLabel('Post a note to the team').check();
+  await automation.getByRole('button', { name: 'Allow without asking', exact: true }).click();
+  await expect(automation).toContainText('Without asking:');
+
+  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await expect(goalPage(page)).toContainText('It is at 3,000 EUR, and it is too soon to tell.');
+  await expect(goalPage(page)).toContainText('27 days left.');
+  await expect(page.getByRole('button', { name: 'Start', exact: true })).toHaveCount(0);
+  await expect(automation).toContainText('No runs since it is in this goal.');
+  // What it may do without asking is still open there.
+  await expect(automation).toContainText('Without asking:');
+  expect(await fits(page)).toBe(true);
+
+  await page.getByRole('link', { name: 'Back to Overview', exact: true }).click();
+  await expect(page).toHaveURL(/#automation$/u);
+  await expect(goals.getByRole('link', { name: OWED_GOAL.words, exact: true })).toBeVisible();
+  await expect(goals).toContainText('Just started');
+  expect(await fits(page)).toBe(true);
+});
+
+test('a goal that is behind says what waits for a yes, each is answered there, and each approval says the goal', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  const goal = await fx.start(OWED_GOAL, goalDay('2027-01-01'));
+  await fx.raise([heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal), heldReminder('ask-berg', 'Berg', goalDay('2027-01-04'), goal)]);
+  fx.service.runEnded('dish:dsh_remind_clients', false, goalDay('2027-01-04', '09:00'));
+  for (const day of ['02', '03', '04', '05']) await fx.look(goalDay(`2027-01-${day}`, '08:00'), 2_950);
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  // In Automation's Overview, above the list its filters are of.
+  await open(page, '#automation');
+  const line = page.locator(`[data-goal-line="${goal.goal_id}"]`);
+  await expect(line).toContainText('Behind');
+  await expect(line).toContainText('2 steps wait for your yes, the oldest since 3 January.');
+  await line.getByRole('link', { name: OWED_GOAL.words, exact: true }).click();
+
+  await expect(page).toHaveURL(new RegExp(`#automation/goals/${goal.goal_id}$`, 'u'));
+  await expect(page.locator('.goal-where')).toHaveText(/^It is at 2,950 EUR, and an even pace would be at [\d,.]+ EUR today\. 2 steps wait for your yes, the oldest since 3 January\. 27 days left\.$/u);
+  const waits = page.locator('[data-goal-wait]');
+  await expect(waits).toHaveCount(2);
+  await expect(waits.first()).toContainText('“Remind clients”, since 3 January');
+  await expect(waits.first()).toContainText('Send Acme a reminder?');
+  // It is this goal's page: the approval does not say so again.
+  await expect(waits.first()).not.toContainText('For your goal');
+  await waits.first().getByRole('button', { name: 'Approve: Send Acme a reminder?', exact: true }).click();
+  await expect(waits).toHaveCount(1);
+  await expect(waits.first()).toContainText('Send Berg a reminder?');
+  await expect(page.getByRole('heading', { name: '1 step waits for your yes, since 4 January' })).toBeFocused();
+  expect(fx.calls.filter((call) => call.method === 'notification.submitAnswer').map((call) => call.args)).toEqual([{ ask_id: 'ask-acme', option_id: 'approve' }]);
+  await expect(page.locator('.goal-trail')).toContainText('You said yes: Send Acme a reminder?');
+
+  // Elsewhere, an approval says which goal it serves: in Approvals, and in the tray on every page.
+  await page.getByRole('button', { name: /waiting|approval|attention/iu }).first().click();
+  const tray = page.locator('[data-recued-attention-gateway-ask-goal]');
+  await expect(tray).toHaveText(`For your goal “${goal.words}”`);
+  await page.evaluate(() => { location.hash = '#approvals'; });
+  const link = page.locator('[data-recued-ask-goal]');
+  await expect(link).toHaveText(`For your goal “${goal.words}”`);
+  await link.click();
+  await expect(page).toHaveURL(new RegExp(`#automation/goals/${goal.goal_id}$`, 'u'));
+});
+
+test('a number only the owner knows is answered on its page', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  const goal = await fx.start(SIGNED_GOAL, goalDay('2027-01-02'), 2);
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  const answer = page.locator('form[data-goal-answer]');
+  await expect(answer.getByRole('heading', { name: 'How many have signed so far?' })).toBeVisible();
+  await expect(answer).toContainText('It has waited for your answer since 4 January.');
+  await answer.getByLabel('What is the number today?').fill('4');
+  // What changes elsewhere while it is typed leaves it alone.
+  await fx.look(goalDay('2027-01-05', '09:00'));
+  await expect.poll(() => fx.calls.filter((call) => call.method === 'goals.get').length).toBeGreaterThan(1);
+  await expect(answer.getByLabel('What is the number today?')).toHaveValue('4');
+  await answer.getByRole('button', { name: 'Save it', exact: true }).click();
+  await expect(page.locator('.goal-number')).toContainText('From 2 on 2 January, up to 10 by 31 March.');
+  await expect(answer).not.toContainText('It has waited');
+  await expect(answer.getByLabel('What is the number today?')).toHaveValue('');
+  expect(fx.calls.findLast((call) => call.method === 'goals.answer')!.args).toEqual({ goal_id: goal.goal_id, value: 4 });
+});
+
+test('a goal is changed under its form without losing what is typed, leaving asks first, and it is ended and deleted', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  const goal = await fx.start(OWED_GOAL, goalDay('2027-01-01'));
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const words = page.getByLabel('What do you want to reach?');
+  await expect(words).toBeFocused();
+  await words.fill('Every invoice paid by 31 January');
+  const reads = fx.calls.filter((call) => call.method === 'goals.get').length;
+  await fx.look(goalDay('2027-01-05', '09:30'), 2_000);
+  await expect.poll(() => fx.calls.filter((call) => call.method === 'goals.get').length).toBeGreaterThan(reads);
+  await expect(words).toHaveValue('Every invoice paid by 31 January');
+  await expect(page.locator('.goal-body')).toBeHidden();
+
+  // Leaving with it unsaved asks first, in the browser's own box.
+  const asked: string[] = [];
+  page.on('dialog', async (dialog) => { asked.push(dialog.message()); await dialog.dismiss(); });
+  await page.getByRole('link', { name: 'Back to Overview', exact: true }).click();
+  await expect.poll(() => asked).toEqual(['Leave without saving your goal?']);
+  await expect(page).toHaveURL(new RegExp(`#automation/goals/${goal.goal_id}$`, 'u'));
+  await expect(words).toHaveValue('Every invoice paid by 31 January');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Every invoice paid by 31 January', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeFocused();
+
+  // An old page's change is refused, and says so.
+  await fx.service.end(goal.goal_id, 3);
+  await expect(goalPage(page)).toContainText('You ended it on 5 January, at 2,000 EUR. The goal was 0 EUR.');
+  await page.getByRole('link', { name: 'Back to Overview', exact: true }).click();
+  const ended = page.locator('.goals-ended');
+  await expect(ended.getByText('Ended (1)', { exact: true })).toBeVisible();
+  await expect(ended.getByRole('link')).toBeHidden();
+  await ended.getByText('Ended (1)', { exact: true }).click();
+  await ended.getByRole('link', { name: 'Every invoice paid by 31 January' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(goalPage(page)).toContainText('Its automations stay. This cannot be undone.');
+  await expect(page.getByRole('button', { name: 'Keep it', exact: true })).toBeFocused();
+  await page.getByRole('button', { name: 'Delete it', exact: true }).click();
+  await expect(page).toHaveURL(/#automation(?:\/all)?$/u);
+  await expect(page.locator('[data-goal-line]')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Goals', exact: true })).toContainText('Say what you want to reach');
+});
+
+test('Recued works on a goal too: what it reads and how much, what it prepared, and the owner pausing it and letting it go on', async ({ page, context }) => {
+  const fx = await setupGoals(page, NOW);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation/goals/new');
+  await page.getByLabel('What do you want to reach?').fill(OWED_GOAL.words);
+  await page.getByLabel('Which number').selectOption({ label: 'Still owed, from What clients owe by a day' });
+  await page.getByLabel('It has to go').selectOption('down');
+  await page.getByLabel('This number').fill('0');
+  await page.getByLabel('By the end of').fill('2027-01-31');
+
+  // What it reads starts from what the number and the automations work with, until the owner ticks.
+  const mail = page.getByRole('checkbox', { name: 'Your mail' }); const calendar = page.getByRole('checkbox', { name: 'Your calendar' });
+  await expect(page.getByRole('checkbox', { name: 'Invoice Book' })).toBeChecked(); await expect(mail).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: /^HubSpot/u })).toBeDisabled();
+  await expect(page.getByRole('checkbox', { name: /^The web/u })).toBeDisabled();
+  await expect(page.getByRole('link', { name: 'Add a web search pack first' })).toHaveAttribute('href', '#packs');
+  await page.getByLabel('Add an automation').selectOption({ label: 'Remind clients' });
+  await page.getByRole('button', { name: 'Add it', exact: true }).click();
+  await expect(mail).toBeChecked();
+  await calendar.focus(); await page.keyboard.press('Space');
+  await expect(calendar).toBeChecked(); await expect(calendar).toBeFocused();
+  await expect(page.getByLabel('Its AI')).toHaveValue('');
+  await expect(page.locator('[data-goal-model-info]')).toContainText('model-1');
+  await page.getByLabel('AI turns a day').fill('1');
+  expect(await fits(page)).toBe(true);
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+  const work = page.locator('.goal-work');
+  await expect(work).toContainText('Once you start it, Recued works on it too: up to 1 AI turn a day, then it asks you whether to go on.');
+  await expect(work).toContainText('It reads by itself: Your mail, Your calendar, Invoice Book.');
+  expect(fx.calls.find((call) => call.method === 'goals.save')!.args.draft).toMatchObject({
+    work: { uses: { kinds: ['mail', 'calendar'], packs: ['recued-core.invoice-book'] }, quota: { turns: 1, past: 'ask' } } });
+
+  // Its first turn: a result, a task, and more to do. Its turns for the day are used up then.
+  fx.state.turn = async (call) => {
+    await call(GOAL_KEEP_TOOL, { title: 'Call list for 2 clients', text: `- **Acme**: 3 invoices, says [their email](${EMAIL})\n- Berg: 1 invoice` });
+    await call(GOAL_TASK_TOOL, { title: 'Call Acme', note: 'They have not answered.' });
+    await call(GOAL_END_TOOL, { next: 'work', then: 'Write to Berg' });
+  };
+  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await expect(work).toContainText('It used its one AI turn for today. It goes on tomorrow morning, or today if you let it.');
+  await expect(work).toContainText('AI turns today: 1 of 1.');
+  await expect(work.getByRole('link', { name: 'Call Acme' })).toHaveAttribute('href', '#data/task/task%3A1');
+  await expect(work.getByRole('link', { name: 'See its turns in Chat' })).toHaveAttribute('href', /^#chat\/session\/goal_/u);
+  await expect(page.locator('.goal-trail')).toContainText('It started because you started it. Next: Write to Berg.');
+
+  // What it prepared: read, taken, and still open after the page was painted again.
+  await work.getByText('Call list for 2 clients').click();
+  await expect(work.locator('.goal-result-text strong')).toHaveText('Acme');
+  await expect(work.getByRole('link', { name: 'their email' })).toHaveAttribute('href', EMAIL);
+  await work.getByRole('button', { name: 'Copy', exact: true }).click();
+  await expect(work.getByRole('status')).toHaveText('Copied.');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('- **Acme**: 3 invoices, says their email\n- Berg: 1 invoice');
+  expect(await fits(page)).toBe(true);
+
+  fx.state.turn = async (call) => { await call(GOAL_END_TOOL, { next: 'wait', then: 'See who has paid', waiting_for: 'Berg to answer', until: '2027-01-07' }); };
+  await work.getByRole('button', { name: 'Go on today', exact: true }).click();
+  await expect(work).toContainText('It waits for: Berg to answer. Then: See who has paid. It looks again on 7 January, or sooner when something happens.');
+  await expect(work).toContainText('AI turns today: 2 of 2.');
+  await expect(work.locator('.goal-result-text')).toBeVisible();
+
+  await work.getByRole('button', { name: 'Pause its work', exact: true }).click();
+  await expect(work).toContainText('You paused its work.');
+  await work.getByRole('button', { name: 'Let it go on', exact: true }).click();
+  await expect(work.getByRole('button', { name: 'Pause its work', exact: true })).toBeVisible();
+
+  await work.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(work.getByRole('button', { name: 'Keep it', exact: true })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(work.getByRole('button', { name: 'Delete', exact: true })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await work.getByRole('button', { name: 'Delete it', exact: true }).click();
+  await expect(work.locator('[data-goal-result]')).toHaveCount(0);
+  expect(fx.calls.filter((call) => call.method === 'goals.remove_result')).toHaveLength(1);
+});
+
+test('what only the owner knows: typed while the page is painted again, told once, and read by its next turn', async ({ page }) => {
+  const fx = await setupGoals(page, NOW); const read: Record<string, unknown>[] = [];
+  fx.state.turn = async (call) => {
+    read.push(await call(GOAL_RECORD_TOOL, {}) as Record<string, unknown>);
+    await call(GOAL_END_TOOL, { next: 'wait', then: 'Look for an insurer', waiting_for: 'where the gym is', until: '2027-01-07' });
+  };
+  const goal = await fx.start({ ...OWED_GOAL, work: { uses: { kinds: [], packs: [] }, quota: { turns: 10, past: 'ask' } } }, goalDay('2027-01-01'));
+  const watched = await fx.start(OWED_GOAL, goalDay('2027-01-01'));
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  const box = page.getByLabel('Tell it something'); const tell = page.getByRole('button', { name: 'Tell it', exact: true });
+  await expect(page.locator('.goal-work')).toContainText('It waits for: where the gym is.');
+  await tell.click(); await expect(box).toBeFocused(); expect(fx.calls.some((call) => call.method === 'goals.tell')).toBe(false);
+
+  // What is typed stays, with the cursor in it, while the page changes around it.
+  await box.pressSequentially('The gym is in Seville,');
+  await fx.raise([heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal)]); await expect(page.locator('[data-goal-wait]')).toHaveCount(1);
+  await expect(box).toBeFocused(); await page.keyboard.type(' and has no policy yet.');
+  const said = 'The gym is in Seville, and has no policy yet.'; await expect(box).toHaveValue(said);
+  await page.setViewportSize({ width: 390, height: 844 }); expect(await fits(page)).toBe(true);
+  await tell.focus(); await page.keyboard.press('Enter');
+  await expect(box).toHaveValue(''); await expect(page.locator('.goal-tell').getByRole('status')).toHaveText('Told. Its next turn reads it.');
+  await expect(page.locator('.goal-trail')).toContainText(`You told it: “${said}”`); await expect(page.locator('.goal-trail')).toContainText('It started because you told it something');
+  expect(fx.calls.filter((call) => call.method === 'goals.tell').map((call) => call.args)).toEqual([{ goal_id: goal.goal_id, text: said }]);
+  expect(read.at(-1)!.the_user_told_you).toMatchObject([{ what: said }]);
+  await box.fill('More'); await expect(page.locator('.goal-tell').getByRole('status')).toHaveText('');
+  // Leaving with something typed asks first.
+  const asked: string[] = []; page.once('dialog', async (dialog) => { asked.push(dialog.message()); await dialog.dismiss(); });
+  await page.getByRole('link', { name: 'Back to Overview', exact: true }).click();
+  await expect.poll(() => asked).toEqual(['Leave without telling your goal what you wrote?']); await expect(box).toHaveValue('More'); await box.fill('');
+
+  // A goal that only watches has nobody to tell.
+  await open(page, `#automation/goals/${watched.goal_id}`);
+  await expect(page.locator('.goal-automations')).toBeVisible(); await expect(page.getByLabel('Tell it something')).toHaveCount(0);
+});
+
+test('what a goal asks the web: ticked apart, each question on its page, and each answer with the pages it is from', async ({ page }) => {
+  const fx = await setupGoals(page, NOW); fx.state.web = true;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation/goals/new');
+  await page.getByLabel('What do you want to reach?').fill(OWED_GOAL.words);
+  await page.getByLabel('Which number').selectOption({ label: 'Still owed, from What clients owe by a day' });
+  await page.getByLabel('It has to go').selectOption('down');
+  await page.getByLabel('This number').fill('0');
+  await page.getByLabel('By the end of').fill('2027-01-31');
+  // It may be ticked now, and nothing ticks it but the owner.
+  const web = page.getByRole('checkbox', { name: /^The web/u });
+  await expect(web).toBeEnabled(); await expect(web).not.toBeChecked(); await expect(page.getByRole('link', { name: 'Add a web search pack first' })).toHaveCount(0);
+  await web.check(); await expect(web).toBeChecked();
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+  const work = page.locator('.goal-work'); await expect(work).toContainText('It reads by itself: The web, Invoice Book.');
+
+  const LATE = 'How soon may a business charge interest on a late invoice in Spain?'; const LAWYER = 'What does a payment order cost in Spain?';
+  let asked = false;
+  fx.state.turn = async (call, looks_up) => {
+    if (looks_up) {
+      await call('recued-core/read-web-address', { address: 'https://law.example/late-payment' });
+      return 'From the day after it was due.';
+    }
+    if (!asked) for (const question of [LATE, LAWYER]) await call(GOAL_LOOK_UP_TOOL, { question });
+    asked = true; await call(GOAL_END_TOOL, { next: 'wait', then: 'Write to Berg', until: '2027-01-07' });
+  };
+  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await expect(work.locator('[data-goal-result]')).toHaveCount(2);
+  await expect(page.locator('.goal-trail')).toContainText(`It asked the web: “${LATE}”`); await expect(page.locator('.goal-trail')).toContainText(`It asked the web: “${LAWYER}”`);
+  // The answer names no page, so the page it went to is under it, and opens on its own.
+  const answer = work.locator('[data-goal-result]').filter({ hasText: LATE });
+  await expect(answer).toContainText('Looked up on the web,'); await answer.getByText(LATE).click();
+  await expect(answer.locator('.goal-result-text')).toContainText('From the day after it was due.'); await expect(answer.locator('.goal-result-text')).toContainText('Where it looked:');
+  const link = answer.getByRole('link', { name: 'https://law.example/late-payment' });
+  await expect(link).toHaveAttribute('href', 'https://law.example/late-payment'); await expect(link).toHaveAttribute('target', '_blank'); await expect(link).toHaveAttribute('rel', /noopener/u);
+  expect(await fits(page)).toBe(true);
+});
+
+test('what a goal’s own work asks for waits on its page among its automations’ steps, and says whose it is', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  const goal = await fx.start({ ...OWED_GOAL, work: { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' } } }, goalDay('2027-01-01'));
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  await expect(page.locator('.goal-work')).toContainText('Recued’s own work');
+  await fx.raise([heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal)]);
+  await fx.raiseOwn(goal.goal_id, { ...heldReminder('ask-own', 'Berg', goalDay('2027-01-04'), goal), title: 'Send an email to billing@berg.example?', note_prompt: 'optional' });
+  const waits = page.locator('[data-goal-wait]');
+  await expect(waits).toHaveCount(2);
+  await expect(waits.first()).toContainText('“Remind clients”, since 3 January');
+  await expect(waits.last()).toContainText('Recued’s own work, since 4 January');
+  // Its own work reads what its owner writes beside their answer; an automation's step takes none.
+  await expect(waits.first().getByRole('textbox')).toHaveCount(0);
+  await waits.last().getByLabel('Add a note (optional)').fill('They paid yesterday. Thank them instead.');
+  await waits.last().getByRole('button', { name: /^Deny/u }).click();
+  await expect(waits).toHaveCount(1);
+  expect(fx.calls.findLast((call) => call.method === 'notification.submitAnswer')!.args).toEqual({ ask_id: 'ask-own', option_id: 'deny', note: 'They paid yesterday. Thank them instead.' });
+});
+
+test('a goal that is over asks about each automation its suggestions switched on: one stays on, one is switched off', async ({ page }) => {
+  const fx = await setupGoals(page, NOW); fx.state.automations[`dish:${BRIEF}`] = { ...fx.state.automations[`dish:${BRIEF}`]!, on: true };
+  const goal = await fx.start({ ...OWED_GOAL, automations: [...OWED_GOAL.automations, { ref: { kind: 'dish', dish_id: BRIEF }, counts: { kind: 'all' } }] }, goalDay('2027-01-01'));
+  await fx.over(goal);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  const remind = page.locator('[data-goal-automation]').filter({ hasText: 'Remind clients' }); const digest = page.locator('[data-goal-automation]').filter({ hasText: 'Morning digest' });
+  await expect(remind).toContainText('It was switched on for this goal, and still runs.');
+  await expect(digest.getByRole('button', { name: 'Switch it off', exact: true })).toBeVisible();
+  expect(await fits(page)).toBe(true);
+
+  // Its answer takes the question away: the focus goes to the automation it was about.
+  await digest.getByRole('button', { name: 'Switch it off', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(digest).toContainText('Off'); await expect(digest.getByRole('button')).toHaveCount(0);
+  await expect(digest.getByRole('link', { name: 'Morning digest', exact: true })).toBeFocused();
+  await expect(remind.getByRole('button', { name: 'Keep it on', exact: true })).toBeVisible();
+  await remind.getByRole('button', { name: 'Keep it on', exact: true }).click();
+  await expect(remind.getByRole('button')).toHaveCount(0); await expect(remind.locator('.goal-state')).toHaveCount(0);
+  await expect(page.locator('.goal-trail')).toContainText('You switched off “Morning digest”.'); await expect(page.locator('.goal-trail')).toContainText('You kept “Remind clients” on.');
+  expect(fx.calls.filter((call) => call.method === 'goals.keep_automation').map((call) => call.args)).toEqual([
+    { goal_id: goal.goal_id, automation: `dish:${BRIEF}`, keep: false }, { goal_id: goal.goal_id, automation: `dish:${REMIND}`, keep: true }]);
+});
+
+test('a server from before goals shows Automation as it was', async ({ page }) => {
+  await open(page, '#automation');
+  await expect(page.locator('.automation-overview-toolbar')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Goals', exact: true })).toHaveCount(0);
+  await expect(page.locator('.goals')).toBeHidden();
+});

@@ -16,10 +16,12 @@ import { SELLER_PROVIDERS, sellerProviderFor, type ExecutionSource } from '@recu
 
 import {
   createSellerProviderTierProvider,
+  importSellerProviderTiers,
   synchronizeSellerProviderTiers,
   tierSeedOperationId,
   type SellerProviderTierProvider,
 } from '../seller/provider-tier-sync.js';
+import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractStore, type ContractStore } from '../storage/contract-store.js';
 import { createSellerStore, type SellerStore } from '../storage/seller-store.js';
 
@@ -71,6 +73,112 @@ beforeEach(() => {
   sellerStore = createSellerStore(db);
   contractIds = ['ct_1', 'ct_2', 'ct_3'];
   tierIds = ['tier_1', 'tier_2', 'tier_3'];
+});
+
+describe('reviewed package imports', () => {
+  const target = { provider: 'lemonsqueezy', door_id: 'main', door_type: 'mcp', store_id: '202' } as const;
+  const client = (provider: SellerProviderTierProvider) => {
+    const deps = { provider, sellerStore, contractStore, now: () => NOW };
+    return {
+      review: async () => {
+        const result = await importSellerProviderTiers(deps, { ...target, phase: 'review' }, OWNER);
+        if (!('phase' in result)) throw new Error('Expected a read-only review');
+        return result;
+      },
+      apply: (revision: string, deactivate_tier_ids: string[] = []) =>
+        importSellerProviderTiers(deps, { ...target, phase: 'apply', revision, deactivate_tier_ids }, OWNER),
+    };
+  };
+
+  it('keeps a missing package with customers active until explicitly selected in a current review', async () => {
+    await sync(seam({ lemonsqueezy: [lsProduct('701', 'Workshop')] }), { ...target, store_id: '101' });
+    const original = sellerStore.getTier('tier_1')!;
+    const grants = createContractGrantEntryStore(contractStore);
+    grants.set(original.template_contract_id, 'records.read', true, NOW);
+    grants.set(original.template_contract_id, 'records.write', false, NOW);
+    const customer = sellerStore.upsertCustomer({
+      customer_id: 'reader', lifecycle_source: 'lemonsqueezy', source_customer_id: 'reader',
+      door_id: 'main', tier_id: original.tier_id, contract_id: 'ct_reader', access_state: 'active', now: NOW,
+    });
+    const provider = seam({ lemonsqueezy: [lsProduct('802', 'Studio')] });
+    const { review, apply } = client(provider);
+    const first = await review();
+    expect(first.items).toMatchObject([
+      { change: 'create', display_name: 'Studio', tier_id: null },
+      { change: 'missing', tier_id: 'tier_1', display_name: 'Workshop', customer_count: 1, template_grant_count: 1 },
+    ]);
+    expect(sellerStore.listTiers()).toEqual([original]);
+    await expect(sync(provider, target)).rejects.toMatchObject({ kind: 'conflict' });
+    await expect(apply(first.revision, ['other'])).rejects.toMatchObject({ kind: 'conflict' });
+    expect(sellerStore.listTiers()).toEqual([original]);
+    await expect(apply(first.revision)).resolves.toMatchObject({ orphaned_tier_ids: [] });
+    expect(sellerStore.getTier('tier_1')).toEqual(original);
+    await expect(apply(first.revision, ['tier_1'])).rejects.toMatchObject({ kind: 'conflict' });
+    const current = await review();
+    await expect(apply(current.revision, ['tier_1'])).resolves.toMatchObject({ orphaned_tier_ids: ['tier_1'] });
+    expect(sellerStore.getTier('tier_1')?.active).toBe(false);
+    expect(sellerStore.listCustomers()).toEqual([customer]);
+    expect(grants.get(original.template_contract_id, 'records.read')).toBe(true);
+  });
+
+  it('refuses changed catalog, target or customer membership even when the clock does not advance', async () => {
+    const provider = seam({ lemonsqueezy: [lsProduct('802', 'Studio')] });
+    const { review, apply } = client(provider);
+    const initial = await review();
+    await expect(client(seam({ lemonsqueezy: [] })).apply(initial.revision)).rejects.toMatchObject({ kind: 'conflict' });
+    await expect(importSellerProviderTiers({ sellerStore, contractStore, provider }, {
+      ...target, store_id: '303', phase: 'apply', revision: initial.revision, deactivate_tier_ids: [],
+    }, OWNER)).rejects.toMatchObject({ kind: 'conflict' });
+    expect(sellerStore.listTiers()).toEqual([]);
+    await apply(initial.revision);
+    const [tier] = sellerStore.listTiers();
+    const empty = client(seam({ lemonsqueezy: [] }));
+    const old = await empty.review();
+    sellerStore.upsertCustomer({
+      customer_id: 'reader', lifecycle_source: 'lemonsqueezy', source_customer_id: 'reader',
+      door_id: 'main', tier_id: tier!.tier_id, contract_id: 'ct_reader', access_state: 'grace', now: NOW,
+    });
+    await expect(empty.apply(old.revision, [tier!.tier_id])).rejects.toMatchObject({ kind: 'conflict' });
+    expect(sellerStore.listTiers()).toEqual([tier]);
+  });
+
+  it('reviews a changed Stripe feature ID while keeping the package and its current template', async () => {
+    const stripe = { provider: 'stripe', door_id: 'main', door_type: 'mcp' } as const;
+    await sync(seam({ stripe: [feature('basic', 'Basic')] }), stripe);
+    const provider = seam({ stripe: [{ ...feature('basic', 'New label'), id: 'feat_replacement' }] });
+    const deps = { sellerStore, contractStore, provider, now: () => NOW };
+    const review = await importSellerProviderTiers(deps, { ...stripe, phase: 'review' }, OWNER);
+    if (!('phase' in review)) throw new Error('Expected review');
+    expect(review.items).toMatchObject([{ change: 'update', display_name: 'Basic', tier_id: 'tier_1' }]);
+    expect(sellerStore.getTier('tier_1')?.external_entitlement_id).toBe('feat_basic');
+    await importSellerProviderTiers(deps, {
+      ...stripe, phase: 'apply', revision: review.revision, deactivate_tier_ids: [],
+    }, OWNER);
+    expect(sellerStore.getTier('tier_1')).toMatchObject({
+      external_entitlement_id: 'feat_replacement', display_name: 'Basic', template_contract_id: 'ct_1',
+    });
+  });
+
+  it('blocks a competing legacy write and checks for an independent edit during discovery', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(ok => { release = ok; });
+    const provider = seam({ lemonsqueezy: [lsProduct('802', 'Studio')] });
+    const { revision } = await client(provider).review();
+    const pending = client({ ...provider, async listRecords(input) {
+      await held;
+      return provider.listRecords(input);
+    } }).apply(revision);
+    try {
+      await expect(sync(provider, { ...target, store_id: '101' })).rejects.toMatchObject({ kind: 'conflict' });
+      sellerStore.upsertTier({
+        tier_id: 'local', lifecycle_source: 'lemonsqueezy', door_id: 'main', entitlement_key: '701',
+        display_name: 'Workshop', template_contract_id: 'ct_local', now: NOW,
+      });
+    } finally { release(); }
+    await expect(pending).rejects.toMatchObject({ kind: 'conflict' });
+    expect(sellerStore.listTiers().map(t => t.tier_id)).toEqual(['local']);
+    expect((await client(provider).review()).items).toHaveLength(2);
+  });
 });
 
 describe('synchronizeSellerProviderTiers — one fold, three identities', () => {

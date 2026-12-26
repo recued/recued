@@ -522,10 +522,9 @@ test('desktop calendar workspace keeps a pending sign-in review on its calendar'
   const checking = review.getByText('Checking sign-in and account access…', { exact: true });
   const releaseReview = () => page.evaluate(() => window.__app.releaseRpcResponses!('collection.connection.managedOAuth'));
   await workspaceRow(page, 'calendar', 1).getByRole('button').click();
-  await manage.click();
-  await expect(review.getByRole('listitem').filter({ hasText: 'desk-calendar-1@example.test' })).toBeVisible();
+  // Manage authentication requests the account context as soon as it opens.
   await page.evaluate(() => window.__app.holdRpcResponses!('collection.connection.managedOAuth'));
-  await review.getByRole('button', { name: 'Review permissions', exact: true }).click();
+  await manage.click();
   await expect(checking).toBeVisible();
   await other.click();
   await inspector.getByRole('button', { name: 'Close details', exact: true }).click();
@@ -694,10 +693,56 @@ test('Connections Webhooks restores its filtered row and scroll through Back and
   await expect(card).toHaveCount(1);
   await page.getByRole('button', { name: 'Back to webhooks', exact: true }).click();
   await expect(page).toHaveURL(/#connections\/webhooks$/);
-  await expect(card.getByRole('heading', { name: 'Delivery 19', exact: true })).toBeFocused();
-  await expect(card).toHaveCount(20);
+  await expect(card).toHaveCount(0);
+  await expect(roster.getByRole('button')).toHaveCount(20);
+  await expect(row).toBeFocused();
+  await expect(row).toBeInViewport({ ratio: 1 });
   await expect(search).toHaveValue('Delivery');
   await expect(status).toHaveValue('enabled');
+});
+
+test('Connections Webhooks on a short phone reveals received messages and returns to the filtered list', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?connection=webhooks&webhook_workspace=1#connections/webhooks`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const roster = page.getByRole('region', { name: 'Webhook list', exact: true });
+  const search = roster.getByRole('searchbox', { name: 'Search webhooks' });
+  await expect(roster.getByRole('button')).toHaveCount(21);
+  await search.fill('Delivery 01');
+  const match = roster.getByRole('button', { name: /^Delivery 01/ });
+  await expect(match).toBeInViewport({ ratio: 1 });
+  await match.click();
+  const detail = page.getByRole('region', { name: 'Webhook details', exact: true });
+  const history = detail.locator(`[${WEBHOOKS_ACTION}="deliveries"]`);
+  await expect(roster).toHaveCount(0);
+  await expect(history).toBeInViewport({ ratio: 1 });
+  await page.evaluate(() => window.__app.holdRpcResponses?.('webhook.delivery.list'));
+  await history.click();
+  await expect(detail.getByText('Loading the messages that got through…')).toBeInViewport();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('webhook.delivery.list'))).toBe(1);
+  const messages = detail.locator(`[${WEBHOOKS_DELIVERY}]`);
+  await expect(messages).toHaveCount(2);
+  await expect(messages.first()).toBeInViewport({ ratio: 1 });
+  await expect(history).toBeFocused();
+  const inspect = messages.nth(1).locator(`[${WEBHOOKS_ACTION}="delivery-open"]`);
+  await inspect.click();
+  const back = detail.locator(`[${WEBHOOKS_ACTION}="deliveries-back"]`);
+  await expect(back).toBeFocused();
+  await expect(detail.getByRole('heading', { name: 'About this message' })).toBeInViewport();
+  await back.click();
+  await expect(inspect).toBeFocused();
+  await expect(inspect).toBeInViewport({ ratio: 1 });
+  await detail.locator(`[${WEBHOOKS_ACTION}="deliveries-close"]`).click();
+  await expect(history).toBeFocused();
+  await expect(history).toBeInViewport({ ratio: 1 });
+  await page.goBack();
+  await expect(match).toBeFocused();
+  await expect(match).toBeInViewport({ ratio: 1 });
+  await expect(search).toHaveValue('Delivery 01');
+  await page.goForward();
+  await expect(detail.getByRole('heading', { name: 'Delivery 01', exact: true })).toBeFocused();
+  await expect(history).toHaveAttribute('aria-expanded', 'false');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('webhook.ingress.list'))).toBe(1);
 });
 
 test('Connections Webhooks keeps held message history and test receipts with the initiating webhook', async ({ page }) => {
@@ -808,6 +853,7 @@ test('Connections webhook messages that did not reach their recipes: closed with
     `${HARNESS_URL}?connection=webhooks&webhook_dead_letters=1#connections/webhooks`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.getByRole('button', { name: /^Signed test deliveries/ }).click();
   const card = page.locator(`[${WEBHOOKS_CARD}]`);
   const open = card.locator(`[${WEBHOOKS_ACTION}="dead-letters"]`);
   await expect(open).toHaveText('See the messages that did not reach their recipes (2)');
@@ -864,6 +910,7 @@ test('Connections webhook messages that did not reach their recipes: the closed 
     `${HARNESS_URL}?connection=webhooks&webhook_dead_letters=1#connections/webhooks`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.getByRole('button', { name: /^Signed test deliveries/ }).click();
   const card = page.locator(`[${WEBHOOKS_CARD}]`);
   await card.locator(`[${WEBHOOKS_ACTION}="dead-letters"]`).click();
   const items = card.locator('[data-recued-webhooks-dead-letter]');
@@ -974,6 +1021,8 @@ test('Connections webhook events: a typed name the service grammar takes, Enter 
   await expect(created.locator(`[${WEBHOOKS_ACTION}="events-edit"]`)).toBeFocused();
 
   // Changing an existing one keeps the name it took outside the known list.
+  await panel.getByRole('button', { name: 'Back to webhooks' }).click();
+  await panel.getByRole('button', { name: /^Repository events/ }).click();
   const card = page.locator(`[${WEBHOOKS_CARD}]`, { hasText: 'Repository events' });
   await card.locator(`[${WEBHOOKS_ACTION}="events-edit"]`).click();
   const editor = card.locator('[data-recued-webhooks-events-editor]');
@@ -1058,7 +1107,7 @@ test('Connections webhook inventory failures can refresh without claiming the in
   await expect(panel).toContainText('Loading webhooks…');
   expect(await page.evaluate(() => window.__app.rpcCallCount('webhook.ingress.list'))).toBe(2);
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('webhook.ingress.list'))).toBe(1);
-  await expect(panel.locator(`[${WEBHOOKS_CARD}]`)).toContainText('Signed test deliveries');
+  await expect(panel.getByRole('button', { name: /^Signed test deliveries/ })).toBeVisible();
   await expect(panel.getByRole('alert')).toHaveCount(0);
   await expect(panel.locator(`[${WEBHOOKS_NEW}]`)).toBeEnabled();
   await expect(heading).toBeFocused();

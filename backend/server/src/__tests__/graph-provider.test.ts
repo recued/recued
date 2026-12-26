@@ -5,7 +5,7 @@
  *  `@removed` tombstones.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   canonicalizeGraph,
   createGraphProvider,
@@ -218,20 +218,27 @@ describe('GraphProvider — initialScan', () => {
       'graph.work.expires_at': String(Date.now() + 3600_000),
       'graph.work.refresh_token': 'rt',
     });
+    const now = vi.fn();
     const provider = createGraphProvider({
       slug: 'work',
       config: () => mkConfig(),
       accountStore: store,
       providerConfig,
       fetcher,
-      scheduler: () => () => undefined,
+      scheduler: () => Object.assign(() => undefined, { now }),
     });
     try {
       await provider.connect();
       await provider.initialScan({ backfill_days: 7, onMessage: async () => true });
       const events: ProviderSyncEvent[] = [];
+      provider.lookNow!();
       const stop = await provider.startSync(async (event) => { events.push(event); });
+      // D-423 — a question that waits for a sign-in code has it look now: while it syncs, and not before or after.
+      expect(now).not.toHaveBeenCalled();
+      provider.lookNow!();
       await stop();
+      provider.lookNow!();
+      expect(now).toHaveBeenCalledOnce();
 
       expect(events).toEqual([
         expect.objectContaining({ kind: 'updated', source_id: 'arrived-during-scan' }),

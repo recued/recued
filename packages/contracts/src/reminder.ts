@@ -327,6 +327,17 @@ export interface ReminderCreateResult {
   confirmation: string;
 }
 
+/** A workflow sets a one-time reminder. The adapter adds its origin from the run. */
+export type ReminderCreateInput = Pick<ReminderCreateRequest, 'text' | 'at'>;
+
+/** A workflow's `core.reminder.update` after the adapter reads the time.
+ *  Only the owner's reminder screen can also change the lead time. */
+export interface ReminderUpdateInput {
+  reminder_id: string;
+  text?: string;
+  at?: number;
+}
+
 /** `core.reminder.update` and `reminder.update` answer with this. */
 export interface ReminderUpdateResult {
   updated: boolean;

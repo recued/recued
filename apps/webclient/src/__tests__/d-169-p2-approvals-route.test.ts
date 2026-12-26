@@ -58,6 +58,7 @@ import {
   ASK_CARD_AGE_ATTR,
   ASK_CARD_GOES_ATTR,
   ASK_CARD_CASE_ATTR,
+  ASK_CARD_GOAL_ATTR,
   ASK_CARD_HELD_CALL_ATTR,
   ASK_CARD_CASE_HELD_ATTR,
   ASK_CARD_CHAT_LINK_ATTR,
@@ -66,6 +67,7 @@ import {
   ASK_CARD_OPTION_ATTR,
   ASK_CARD_TAKE_OVER_ATTR,
   ASK_CARD_RECORD_LINK_ATTR,
+  ASK_CARD_TYPED_FROM_ATTR,
   ASK_CARD_WHY_ATTR,
   APPROVAL_CARD_ACTION_ATTR,
   APPROVAL_CARD_ATTR,
@@ -2268,6 +2270,27 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask in Approvals (rulin
     route.dispose();
   });
 
+  it('D-423 — a question about a number that came by email opens that email', async () => {
+    const typed_from = { sources: [{ words: 'This number came by email at 10:42.', email: { slug: 'work', record_id: 'mail:abc' } }] };
+    const text = '"Type into a web page" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\n'
+      + 'Technical: recipe type-into-web-page, step type, action dom-write.\n\nThis number came by email at 10:42.\n\nApprove?';
+    const { root, route } = mountFor({ runList: vi.fn(async () => ({ asks: [ask('a1', { text, typed_from }), ask('a2')] })) });
+    await route.asksPanel().whenLoaded();
+    const [from, ...others] = collectByAttr(root, ASK_CARD_TYPED_FROM_ATTR);
+    expect(others).toEqual([]);
+    expect(collectByAttr(from!, 'href').map((el) => [el.getAttribute('href'), el.textContent])).toEqual([['#data/mail/record/work/mail%3Aabc', 'Open the email']]);
+    route.dispose();
+  });
+
+  it('D-419 §5.11 — its card names the goal it serves, linked to the goal\'s page', async () => {
+    const runList = vi.fn(async () => ({ asks: [ask('a1', { goals: [{ goal_id: 'goal_00001', words: 'Ten new clients' }] }), ask('a2')] }));
+    const { root, route } = mountFor({ runList });
+    await route.asksPanel().whenLoaded();
+    expect(collectByAttr(root, ASK_CARD_GOAL_ATTR).map((el) => [el.tagName, el.getAttribute('href'), el.textContent]))
+      .toEqual([['A', '#automation/goals/goal_00001', 'For your goal “Ten new clients”']]);
+    route.dispose();
+  });
+
   it('D-410 slice 10, part 3 — a held batch lists each call\'s case by its number, linked to the case\'s Chat', async () => {
     const runList = vi.fn(async () => ({ asks: [
       ask('b1', {
@@ -2555,7 +2578,7 @@ describe('D-410 ruling 16, part 5c-3 — Approvals lists the runs waiting for a 
   };
   const textOf = (el: FakeEl): string => el.textContent + el.children.map(textOf).join('');
   type Wait = typeof WAIT & { delivery_error?: string; unread_reply?: { by: string; at: number; text: string };
-    reminded_at?: number; conversation?: { session_id?: string } };
+    wrote_back_at?: number; reminded_at?: number; conversation?: { session_id?: string } };
   const waitsWorld = (waits: Wait[], remind?: PersonWaitsCallers['remind']) => {
     let listed = [...waits];
     const callers = {
@@ -2584,6 +2607,33 @@ describe('D-410 ruling 16, part 5c-3 — Approvals lists the runs waiting for a 
     const none = waitsWorld([WAIT]);
     await vi.waitFor(() => expect(firstByAttr(none.mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
     expect(firstByAttr(none.mounted.root, PERSON_WAIT_UNREAD_ATTR)).toBeUndefined();
+  });
+
+  it('a colleague who wrote back: no time limit, their words, and what the owner can do; an open page reads it when the notice comes (2026-12-25)', async () => {
+    const at = (ms: number): string => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const listed: Wait[][] = [[WAIT], [{ ...WAIT, wrote_back_at: 1_700_000_600_000, unread_reply: { by: 'boss@acme.test', at: 1_700_000_600_000,
+      text: 'Why 400? The contract says 350.' } }]];
+    const list = vi.fn(async () => ({ waits: listed.length > 1 ? listed.shift()! : listed[0]! }));
+    const mounted = mountFor({ personWaits: { list, cancel: vi.fn(async () => ({ cancelled: true })) } });
+    await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    const words = (): string => textOf(firstByAttr(mounted.root, PERSON_WAIT_ATTR)!);
+    expect(words()).toContain(`It waits until ${at(WAIT.expires_at)}; no answer by then refuses the action.`);
+    // Another notice reads nothing again; the one that opens this page does.
+    mounted.sub!.fire('notification.notify', { kind: 'notification.notify', text: 'A task now matches.', link_url: '#today', cursor: 1 });
+    await tick();
+    expect(list).toHaveBeenCalledTimes(1);
+    mounted.sub!.fire('notification.notify', { kind: 'notification.notify', text: 'boss wrote back', link_url: '#approvals', cursor: 2 });
+    await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAIT_UNREAD_ATTR)).toBeDefined());
+    expect(words()).toContain('It waits with no time limit, as they wrote back.');
+    expect(words()).not.toContain('no answer by then');
+    expect(textOf(firstByAttr(mounted.root, PERSON_WAIT_UNREAD_ATTR)!)).toBe(`boss@acme.test wrote back on ${at(1_700_000_600_000)}: `
+      + '“Why 400? The contract says 350.”. Only Approve or Do not approve counts as their answer. If they asked you something, '
+      + 'answer them yourself, then remind them.');
+    expect(collectByAttr(firstByAttr(mounted.root, PERSON_WAIT_ATTR)!, ASK_CARD_OPTION_ATTR)).toEqual([]);
+    mounted.route.dispose();
+    mounted.sub!.fire('notification.notify', { kind: 'notification.notify', text: 'later', link_url: '#approvals', cursor: 3 });
+    await tick();
+    expect(list).toHaveBeenCalledTimes(2);
   });
 
   it('names the check, whom it asked, the action and until when; no Approve, and Cancel asks once more', async () => {
@@ -2634,6 +2684,31 @@ describe('D-410 ruling 16, part 5c-3 — Approvals lists the runs waiting for a 
     await tick();
     expect(firstByAttr(none.mounted.root, PERSON_WAITS_ATTR)?.hidden).toBe(true);
     none.mounted.route.dispose();
+  });
+
+  it('a server older than colleague waits shows no section; any other failure still says it could not be loaded', async () => {
+    // The hosted app is the newest release while a server can be older: 26.11.29 has no colleague waits and answers
+    // `unknown_method`. Nothing can wait there, so the section stays hidden (2026-12-14). It said "could not be loaded:
+    // This needs a newer Recued server" on every visit to Approvals.
+    const failing = (err: Error) => {
+      const callers = { list: vi.fn(async (): Promise<{ waits: Wait[] }> => { throw err; }), cancel: vi.fn(async () => ({ cancelled: false })) };
+      return { callers, mounted: mountFor({ personWaits: callers }) };
+    };
+    const older = failing(new RpcError('unknown_method', 'Unknown rpc method: collection.operation.listPersonWaits', undefined,
+      'collection.operation.listPersonWaits'));
+    await vi.waitFor(() => expect(older.callers.list).toHaveBeenCalled());
+    await tick();
+    expect(firstByAttr(older.mounted.root, PERSON_WAITS_ATTR)?.hidden).toBe(true);
+    expect(firstByAttr(older.mounted.root, PERSON_WAITS_NOTE_ATTR)).toBeUndefined();
+    older.mounted.route.dispose();
+    // Any other failure is not "none": it is said, as before.
+    const broken = failing(new RpcError('bad_request', 'The waits could not be read.', undefined, 'collection.operation.listPersonWaits'));
+    await vi.waitFor(() => expect(firstByAttr(broken.mounted.root, PERSON_WAITS_NOTE_ATTR)).toBeDefined());
+    const note = firstByAttr(broken.mounted.root, PERSON_WAITS_NOTE_ATTR)!;
+    expect(textOf(note)).toContain('What waits for a colleague could not be loaded');
+    expect(note.getAttribute(PERSON_WAITS_NOTE_ATTR)).toBe('warn');
+    expect(firstByAttr(broken.mounted.root, PERSON_WAITS_ATTR)?.hidden).toBe(false);
+    broken.mounted.route.dispose();
   });
 
   it('ruling 22: a chat call\'s wait opens its chat, not a run; one from a conversation the app cannot open names none', async () => {

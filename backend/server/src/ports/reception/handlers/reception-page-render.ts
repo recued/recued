@@ -40,7 +40,7 @@ import {
   type ReceptionPageCtaButton,
   type ReceptionPagePreferredContactMethod,
 } from '@recued/contracts';
-import { renderSection, type RenderContext } from '@recued/renderer';
+import { renderSection, isPlainRecord, saysNothing, withoutTechnicalRows, type RenderContext } from '@recued/renderer';
 import { RECEPTION_PAGE_STYLE_SRC } from '../static-assets.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -79,6 +79,7 @@ export const RECEPTION_RENDER_CONTEXT: RenderContext = {
 export interface ReceptionOutputBlock {
   readonly type: string;
   readonly data: unknown;
+  readonly list_note?: string;
   readonly label?: string;
 }
 
@@ -99,21 +100,39 @@ export interface ReceptionOutputBlock {
  *  thing it was supposed to hand over. */
 export const renderReceptionOutputBlocks = (
   blocks: ReadonlyArray<ReceptionOutputBlock> | undefined | null,
+  timeZone?: string,
 ): string => {
   if (!Array.isArray(blocks) || blocks.length === 0) return '';
-  return blocks
-    .map((block) =>
-      renderSection(
-        {
-          kind: block.type,
-          data: block.data,
-          ...(typeof block.label === 'string' ? { label: block.label } : {}),
-        },
-        RECEPTION_RENDER_CONTEXT,
-      ),
-    )
-    .join('\n');
+  const draw = (block: ReceptionOutputBlock): string => renderSection(
+    {
+      kind: block.type,
+      data: block.data,
+      list_note: block.list_note,
+      ...(typeof block.label === 'string' ? { label: block.label } : {}),
+    },
+    { ...RECEPTION_RENDER_CONTEXT, timeZone },
+  );
+  // As on the owner's page: what came out of the run first, and how the recipe works below it, closed. Nothing is withheld.
+  const { sections, notes, technical } = withoutTechnicalRows((blocks as readonly ReceptionOutputBlock[]).filter(isForVisitor), 'closed');
+  const shown = sections.map((block) => draw(block.type === 'json' && saysNothing(block.data) ? { ...block, type: 'text' } : block))
+    .filter((html) => html.replace(/<[^>]*>/gu, '').trim() !== '');
+  return [
+    ...(shown.length > 0 ? shown : ['<p class="block">There is nothing to show here.</p>']),
+    ...notes.map((note) => draw({ type: 'text', data: note })),
+    ...(technical.length === 0 ? [] : [`<details class="block technical-details"><summary>Technical details</summary>${draw({ type: 'summary', data: { fields: technical } })}</details>`]),
+  ].join('\n');
 };
+
+/** Blocks that only the owner's page draws. */
+const FOR_THE_OWNER: ReadonlySet<string> = new Set(['filter', 'record_fields']);
+/** Blocks that a skipped step leaves empty. A visitor has no use for them beside the result. Anything they could act on is never
+ *  left out: a file or a button that is missing says so. */
+const LEAVES_NO_GAP: ReadonlySet<string> = new Set(['json', 'text', 'summary', 'checklist', 'table', 'ai_analysis']);
+/** A step that ran and found nothing: "Open invoices: None" is an answer, as long as the list has a name. */
+const foundNothing = ({ type, data, label }: ReceptionOutputBlock): boolean => (type === 'json' || type === 'text')
+  && (isPlainRecord(data) ? Object.values(data).some(Array.isArray) : Array.isArray(data) && (label ?? '').trim() !== '');
+const isForVisitor = (block: ReceptionOutputBlock): boolean => !FOR_THE_OWNER.has(block.type)
+  && (!LEAVES_NO_GAP.has(block.type) || !saysNothing(block.data) || foundNothing(block));
 
 // ────────────────────────────────────────────────────────────────
 // HTML escape
@@ -204,13 +223,14 @@ const renderFooter = (tz_label: string | null, trust_footer?: string | null): st
   return `<div class="rcp-footer">${trustLine}Powered by Recued${timezone}</div>`;
 };
 
-/** A fixed page for expired and revoked links, independent of endpoint data. */
-export const renderReceptionLinkUnavailableHtml = (): string => `${renderHead('Link unavailable')}
+/** A fixed page for expired and revoked links, independent of endpoint data. `newer_link` is for the client whose link it
+ *  was, once a reminder has brought them another (2026-12-24). */
+export const renderReceptionLinkUnavailableHtml = (newer_link = false): string => `${renderHead('Link unavailable')}
 <body>
 <main class="rcp-shell">
 <div class="rcp-card">
 <h1 class="rcp-name">This link is unavailable</h1>
-<p class="rcp-tagline">Ask the sender for a new link.</p>
+<p class="rcp-tagline">${newer_link ? 'A newer email has the link that works now.' : 'Ask the sender for a new link.'}</p>
 ${renderFooter(null)}
 </div>
 </main>

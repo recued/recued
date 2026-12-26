@@ -34,6 +34,7 @@ import type {
   GatewayCallAudit,
   IngredientManifest,
   RecipeDefinition,
+  RecipeErrorCode,
   ScanFn,
 } from '@recued/contracts';
 import {
@@ -41,7 +42,7 @@ import {
   isPreflightRequiredSignal,
 } from '@recued/contracts';
 import type { ExecutionContext } from '@recued/engine';
-import { createTransformContext, runCatalogOperation } from '@recued/engine';
+import { adapterErrorCode, createTransformContext, runCatalogOperation } from '@recued/engine';
 import { getTransform } from '@recued/transforms';
 import type { ServerExecutorConfig } from '../server-executor.js';
 import { createBoundExecutor, createNamespaceStores } from '../server-executor.js';
@@ -290,6 +291,9 @@ export type GatedCatalogOperationOutcome =
        * callers may use it as positive proof that a targeted read found no
        * record, while every untyped or other failure stays inconclusive. */
       error_code?: 'API_NOT_FOUND';
+      /** 2026-12-25 — what a recipe step calls this failure (an ended sign-in, a rate limit, a write whose answer never
+       *  came), for a caller that hands it on to one. It proves nothing: only `error_code` does. */
+      recipe_code?: RecipeErrorCode;
     };
 
 export type RunGatedCatalogOperationFn = (
@@ -418,11 +422,13 @@ export const runGatedCatalogOperation: RunGatedCatalogOperationFn = async (
       && (e as { code?: unknown }).code === 'API_NOT_FOUND'
         ? 'API_NOT_FOUND' as const
         : undefined;
+    const recipeCode = denied ? undefined : adapterErrorCode(e);
     return {
       ok: false,
       kind: denied ? 'policy' : 'error',
       reason: msg,
       ...(errorCode !== undefined ? { error_code: errorCode } : {}),
+      ...(recipeCode !== undefined ? { recipe_code: recipeCode } : {}),
     };
   }
 };

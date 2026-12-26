@@ -366,13 +366,13 @@ import {
   type PackAppRecordRefSearchCaller,
   type PackAppViewMount,
 } from '../packs/pack-app-view.js';
+import { openExpenseClaims, type ExpenseClaimsCaller } from '../packs/expense-claims.js';
+import { mountUnbilledHours, type UnbilledHoursCaller, type UnbilledSelection } from '../packs/unbilled-hours.js';
 import type { ResultFileReadResult } from '../recipes/recipe-result-panel.js';
 // R22 — value imports for the Installed section's service_kind kind-grouping.
 // D-194 2b-2 — the pack's connection requirement (interim seed) + the
 // endpoint-match candidate lookup that feeds the install dialog's Connect section.
 import {
-  findEndpointCandidates,
-  getSeededConnectionRequirements,
   isPackServiceKind,
   packCopyFor,
   parseDependsOn,
@@ -403,6 +403,8 @@ import {
   INSTALL_CONNECT_CANDIDATE_ATTR,
   INSTALL_CONNECT_CUSTOMIZE_ATTR,
   INSTALL_CONNECT_NONE_ATTR,
+  connectCandidates,
+  connectRequirementOf,
   resolveChosenConnection,
 } from './install-connect-picker.js';
 // R2 — the install/consent dialog RENDER + its attrs / copy / failure-copy /
@@ -431,6 +433,7 @@ import {
   resolveInstallDialogAudience,
 } from './packs-install-dialog.js';
 import type { InstallMailTemplateChoice, InstallPreview, InstallWebhookChoice, InstallWebhookDoorChoice } from './packs-install-dialog.js';
+import { bodyGrantInWords, packTopics } from './install-names.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 // Slice C — cross-pack recipe collision detection. Pure function over
 // the panel's `packs` array; recomputed on every render (cheap: bounded
@@ -527,6 +530,7 @@ import {
   installDisclosureBlocks,
   uninstallDisclosureBlocks,
   type PackDisclosureBlock,
+  counted,
 } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
@@ -620,6 +624,7 @@ export {
   PACKS_DIALOG_SLUG_ATTR,
   PACKS_DIALOG_PERMISSION_ATTR,
   PACKS_DIALOG_BODY_GRANT_ATTR,
+  PACKS_DIALOG_TECHNICAL_ATTR,
   PACKS_DIALOG_INSTALL_BTN_ATTR,
   PACKS_DIALOG_CANCEL_BTN_ATTR,
   PACKS_DIALOG_ERROR_ATTR,
@@ -962,10 +967,12 @@ export interface MountPacksPanelOptions {
    *  so the one-modal-at-a-time rule holds across the whole route rather than
    *  per panel. Absent ⇒ the actions bar is omitted. */
   openMonthlyRetainers?: (trigger: HTMLElement) => void;
+  expenseClaims?: ExpenseClaimsCaller;
+  unbilledHours?: UnbilledHoursCaller;
   openRunModal?: (
     entry: ServerRecipeListEntry,
     onRan?: (result: import('@recued/contracts').ServerExecuteResponse) => void,
-    prefill?: { config?: Record<string, unknown>; context?: Record<string, unknown> },
+    prefill?: { config?: Record<string, unknown>; context?: Record<string, unknown>; unbilled?: UnbilledSelection },
   ) => void;
   /** `data.file.read` — the authenticated owner read behind a Use-tab file
    *  card's preview / download. Absent ⇒ those controls render disabled. */
@@ -1108,6 +1115,7 @@ export interface PacksPanelMount {
   /** Re-run the Use tab's open view for an external refresh signal. Pack task
    *  results refresh themselves when the owner returns. No-op when unmounted. */
   refreshAppView(): void;
+  refreshUnbilledHours(): void;
   /** D-321 W2 — the packs' needs changed: redraw "Packs it uses". */
   packNeedsChanged(): void;
   /** The Use tab's open view, or null when it isn't mounted. Test surface. */
@@ -1146,6 +1154,8 @@ export interface PacksPanelMount {
   /** True while a pack mutation or Use-tab result lifecycle still owns the
    *  active detail. Forwarded to the Packs route's shell leave guard. */
   hasInFlightWork(): boolean;
+  /** Checking automation settings or saving a reviewed selection. */
+  isActivating?(): boolean;
   /** True while the Use tab holds editable result rows not yet saved. */
   hasUnsavedChanges(): boolean;
   /** Host-driven refresh — re-issues `runList`. Use after a known pack
@@ -1295,10 +1305,8 @@ const COPY = {
    *  believes an empty answer stops looking, while a reader who sees "loading"
    *  waits. The window is a local disk read, but the sentence outlives it in
    *  whoever read it. */
-  detail_operation_defaults_loading: 'Loading this Pack’s operations…',
+  detail_operation_defaults_loading: 'Loading this Pack’s actions…',
   detail_operation_defaults_unavailable: 'This server cannot show what it may do to start with.',
-  recipes_label: 'recipes',
-  body_grants_label: 'body content',
   publisher_prefix: 'by ',
   // Slice B — Delete affordance + two-stage confirm strip.
   delete_label: 'Delete',
@@ -1331,7 +1339,6 @@ const COPY = {
   detail_unavailable_label: 'This server does not have that Pack.',
   detail_recipes_loading_label: 'Loading what this Pack can do…',
   // D-289 — pack-shipped saved Data views.
-  saved_views_label: 'saved views',
   saved_view_label: 'saved view',
   detail_saved_views_note: 'These appear in Data under “From packs”. The Pack sets their name and settings; you can hide one there.',
   detail_recipes_error_prefix: 'Recued could not load what this Pack can do.',
@@ -1677,6 +1684,17 @@ export const mountPacksPanel = (
   /** Slug the mounted app view belongs to, so a pack switch tears it down
    *  instead of leaving one pack's views over another pack's page. */
   let appViewSlug: string | null = null;
+  let unbilled: ReturnType<typeof mountUnbilledHours> | undefined;
+  let claimLife: AbortController | undefined;
+  const releaseAppView = () => {
+    claimLife?.abort();
+    claimLife = undefined;
+    unbilled?.dispose();
+    unbilled = undefined;
+    appView?.dispose();
+    appView = null;
+    appViewSlug = null;
+  };
   /** A route-hydrated generated view belongs to the first mount of its exact
    * pack only. A later roster rebuild must preserve live app state, not replay
    * the original deep-link selection. */
@@ -1711,9 +1729,7 @@ export const mountPacksPanel = (
     recipesLoading = false;
     recipesError = null;
     surfaceMemo = null;
-    appView?.dispose();
-    appView = null;
-    appViewSlug = null;
+    releaseAppView();
   };
 
   /** A pack with nothing to open: what a pack that is not installed has. */
@@ -1761,11 +1777,21 @@ export const mountPacksPanel = (
     return value;
   };
 
+  /** Whether a pack's app is still on its way: installed, with recipes of its own, and its recipes or its manifest not
+   *  read yet. The page then holds Use's place and says that it loads. It opened on Detail and changed to Use two or three
+   *  seconds later, under the reader's eyes (2026-12-25). Of the 383 shipped packs with recipes, 14 have only hidden ones
+   *  and settle on Detail; the 701 without any never wait. A read that failed is said on Detail, as before. */
+  const appOnItsWay = (pack: PackListEntry): boolean =>
+    pack.recipe_count > 0
+    && appSurfaceFor(pack) === null
+    && (installedRecipes !== null || (opts.runRecipeList !== undefined && recipesError === null))
+    && (pack.manifest !== undefined || opts.runResolvePack !== undefined);
+
   /** What the detail actually shows. Defaults to Use for a pack that has one,
    *  falls back to Detail otherwise, and never strands the user on a Use tab
    *  that has just stopped existing (an uninstall mid-visit). */
-  const effectiveDetailTab = (surface: PackAppSurface | null): PacksDetailTab => {
-    const canUse = surface !== null && hasAppSurface(surface);
+  const effectiveDetailTab = (surface: PackAppSurface | null, onItsWay: boolean): PacksDetailTab => {
+    const canUse = onItsWay || (surface !== null && hasAppSurface(surface));
     if (!detailTabPinned) return canUse ? 'use' : 'detail';
     return activeDetailTab === 'use' && !canUse ? 'detail' : activeDetailTab;
   };
@@ -1863,6 +1889,9 @@ export const mountPacksPanel = (
    *  `installed_versions`, never in `packs[]`) — so re-derive `installed` from
    *  the roster set here, keeping the detail's Install↔Uninstall affordance
    *  correct across an install/uninstall without a re-resolve. */
+  /** What another pack is called, or its slug while the page doesn't hold it. */
+  const packNameOf = (slug: string): string => findPackBySlug(slug)?.name ?? slug;
+
   const findPackBySlug = (slug: string): PackListEntry | undefined => {
     if (pendingAddEntry?.slug === slug) {
       const installedVersion = rosterInstalledVersions.get(slug);
@@ -2400,6 +2429,8 @@ export const mountPacksPanel = (
         findBtn(PACKS_ROW_DELETE_BTN_ATTR, focus.slug),
         findBtn(PACKS_ROW_INSTALL_BTN_ATTR, focus.slug),
         findBtn(PACKS_RETRY_BTN_ATTR),
+        // A pack with recipes opens on Use, where Delete is not.
+        findSelectedDetailTab(),
         findBtn(PACKS_DETAIL_BACK_ATTR),
       ];
     } else if (focus.kind === 'cancel') {
@@ -2667,7 +2698,9 @@ export const mountPacksPanel = (
         typeof confirm === 'function'
         && !confirm.call(
           doc.defaultView,
-          'Something is still happening. Leave anyway?',
+          appView.activating()
+            ? 'Stop setting up automations and leave? A save already sent may still finish.'
+            : 'Something is still happening. Leave anyway?',
         )
       ) return;
     }
@@ -2701,6 +2734,9 @@ export const mountPacksPanel = (
     pendingAddManifestHash = null;
     detailResolveError = null;
     initialAppViewPending = false;
+    // Back hides the detail host without tearing down the whole route.
+    // A confirmed departure must also stop unsent starts in that host.
+    releaseAppView();
     selectedSlug = slug;
     activeDetailTab = 'detail';
     lastManageTab = 'detail';
@@ -2984,43 +3020,21 @@ export const mountPacksPanel = (
     setGrantAudienceInternal(installAudienceFromLegacyScope(scope));
   };
 
-  /** D-194 2b-2 / D-192 — the (single, v1) connection this pack needs. Read from
-   *  the pack's OWN manifest (`connection_requirements[]`, forwarded on the list
-   *  entry), so a pack that declares one — e.g. Dynamics — is recognized with no
-   *  code edit; falls back to the interim compile-time seed
-   *  (`getSeededConnectionRequirements`, still the home for onedrive until the
-   *  D-166 seed→manifest migration). undefined ⇒ the pack declares none → the
-   *  dialog renders no Connect section. */
+  /** The connection this pack needs (`connectRequirementOf`), read from its row:
+   *  reaching through `manifest` for a scalar is what kept the 36 KB field on
+   *  every list entry. undefined ⇒ it needs none → no Connect section. */
   const dialogConnectionRequirement = (
     slug: string,
-  ): ConnectionRequirement | undefined => {
-    // The manifest is authoritative WHEN THE FIELD IS PRESENT — even an explicit
-    // `[]` means "this pack declares no connection" (→ no Connect section), NOT
-    // "fall through to the seed". Only a MISSING field (a not-yet-migrated pack
-    // like onedrive) defers to the interim compile-time seed.
-    // Projected on the row (see PackListEntry); reaching through `manifest`
-    // for a scalar is what kept the 36 KB field on every list entry.
-    const manifestReqs = findPackBySlug(slug)?.connection_requirements;
-    return manifestReqs !== undefined
-      ? manifestReqs[0]
-      : getSeededConnectionRequirements(slug)[0];
-  };
+  ): ConnectionRequirement | undefined =>
+    connectRequirementOf(slug, findPackBySlug(slug)?.connection_requirements);
 
-  /** D-194 2b-2 — the existing api connections whose endpoint matches the
-   *  requirement (`findEndpointCandidates`, step 2a), read from the readiness
-   *  controller's cached list (null before it loads → empty). Recomputed per
-   *  render so a reuse candidate appears the moment the connection list resolves. */
+  /** The owner's connections it could use, from the readiness controller's cached
+   *  list (null before it loads → empty). Recomputed per render so a reuse
+   *  candidate appears the moment the connection list resolves. */
   const dialogConnectionCandidates = (
     requirement: ConnectionRequirement | undefined,
-  ): EndpointCandidate[] => {
-    const views = connectionsReadiness.connections() ?? [];
-    const rank = (name: string): number => {
-      const type = views.find(view => view.name === name)?.auth_type;
-      return type === 'oauth2_refresh' ? 0 : type === 'managed_oauth' ? 1 : 2;
-    };
-    return requirement === undefined ? [] : findEndpointCandidates(requirement, views)
-      .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
-  };
+  ): EndpointCandidate[] =>
+    connectCandidates(requirement, connectionsReadiness.connections() ?? []);
 
   /** D-194 2b-2 — the connection the install will bind to. Shared by the render
    *  (the picker's `chosen`) + submit (the rpc's `chosen_connection`) so the two
@@ -3405,9 +3419,10 @@ export const mountPacksPanel = (
         installedNow = submittingSlug;
       } catch (err) {
         if (disposed) return;
-        // D-410 ruling 17 — Cancel at the warning of what this install would let an AI automation's records start:
-        // nothing was sent, so the dialog stays as the owner left it (a tested update's review too), and nothing is
-        // said. Only the warning ends this call so: no signal is passed that could abort it.
+        // D-410 ruling 17 — Cancel at the warning of what this install would let an AI automation's records start, or
+        // at the question before it replaces a recipe of the owner's own: nothing was installed, so the dialog stays as
+        // the owner left it (a tested update's review too), and nothing is said. Only those two end this call so: no
+        // signal is passed that could abort it.
         if ((err as { code?: unknown } | null)?.code === 'aborted') {
           disclosure = priorDisclosure;
           return;
@@ -3784,7 +3799,7 @@ export const mountPacksPanel = (
     if (copy?.leavesRecipes === true) {
       const note = doc.createElement('p');
       note.className = 'packs-detail-note';
-      note.textContent = 'Your copy takes this pack\'s operations and data fields. Its recipes stay with this pack.';
+      note.textContent = 'Your copy takes this pack\'s actions and data fields. Its recipes stay with this pack.';
       parent.appendChild(note);
     }
     if (kitchenEditError?.slug === slug) {
@@ -3884,6 +3899,7 @@ export const mountPacksPanel = (
       ...(dependenciesLoadingFor(pack) ? { permissionsLoading: true } : {}),
       onInstallDependency: (packSlug) => installDependencySeparately(packSlug),
       collision,
+      packName: packNameOf,
       grantOverlap,
       selection: dialogPermissions.get(pack.slug) ?? new Set<string>(),
       accessPick: dialogGrantAccess.get(pack.slug) ?? updateStartAccess(pack.slug, grantModelFor(pack)),
@@ -3960,7 +3976,7 @@ export const mountPacksPanel = (
         : COPY.row_collision_recipes_plural;
     collisionP.textContent =
       `${COPY.row_collision_prefix}${count}${suffix}`
-      + collision.otherPackSlugs.join(', ');
+      + collision.otherPackSlugs.map(packNameOf).join(', ');
     return collisionP;
   };
 
@@ -4049,7 +4065,7 @@ export const mountPacksPanel = (
       for (const key of grants) {
         const li = doc.createElement('li');
         li.setAttribute(PACKS_ROW_DELETE_BODY_GRANT_ATTR, key);
-        li.textContent = key;
+        li.textContent = bodyGrantInWords(key);
         grantsList.appendChild(li);
       }
       removalDisclosures.appendChild(grantsList);
@@ -4087,7 +4103,7 @@ export const mountPacksPanel = (
           entry.grantKey,
         );
         li.textContent =
-          `${entry.grantKey}${GRANT_OVERLAP_ALSO_VIA_PREFIX}${entry.otherPackSlugs.join(', ')}`;
+          `${bodyGrantInWords(entry.grantKey)}${GRANT_OVERLAP_ALSO_VIA_PREFIX}${entry.otherPackSlugs.map(packNameOf).join(', ')}`;
         overlapList.appendChild(li);
       }
       overlapSection.appendChild(overlapList);
@@ -4411,17 +4427,20 @@ export const mountPacksPanel = (
   /** The pack roster and its installed recipe bodies are independent reads.
    *  Keep the latter visible while unresolved: otherwise a failure looks like
    *  a capability-only pack whose Use surface simply does not exist. */
+  const recipesLoadingLine = (): HTMLElement => {
+    const status = doc.createElement('p');
+    status.setAttribute(PACKS_DETAIL_RECIPES_STATUS_ATTR, '');
+    status.setAttribute('role', 'status');
+    status.className = 'packs-detail-note';
+    status.textContent = COPY.detail_recipes_loading_label;
+    return status;
+  };
   const renderRecipesLoadState = (): void => {
     if (opts.runRecipeList === undefined || installedRecipes !== null) return;
     const box = doc.createElement('div');
     box.className = 'packs-detail-recipes-state';
     if (recipesError === null) {
-      const status = doc.createElement('p');
-      status.setAttribute(PACKS_DETAIL_RECIPES_STATUS_ATTR, '');
-      status.setAttribute('role', 'status');
-      status.className = 'packs-detail-note';
-      status.textContent = COPY.detail_recipes_loading_label;
-      box.appendChild(status);
+      box.appendChild(recipesLoadingLine());
     } else {
       const error = doc.createElement('p');
       error.setAttribute(PACKS_DETAIL_RECIPES_ERROR_ATTR, '');
@@ -4462,6 +4481,11 @@ export const mountPacksPanel = (
     }
     const collision = computePackRecipeCollisions(packs).get(pack.slug);
     const grantOverlap = computePackGrantOverlaps(packs).get(pack.slug);
+    const appSurface = appSurfaceFor(pack);
+    const onItsWay = appOnItsWay(pack);
+    const showUse = onItsWay || (appSurface !== null && hasAppSurface(appSurface));
+    const shownTab = effectiveDetailTab(appSurface, onItsWay);
+    const using = pack.installed && shownTab === 'use' && dialogOpenFor !== pack.slug && confirmingDeleteFor !== pack.slug;
 
     const makeDetailSection = (
       id: string,
@@ -4502,11 +4526,12 @@ export const mountPacksPanel = (
       header.appendChild(makeBadge(SERVICE_KIND_LABEL[kind] ?? kind, 'neutral'));
     }
     overview.appendChild(header);
+    if (using) identity.setAttribute('data-pack-use-heading', '');
     const facts = doc.createElement('p');
     facts.className = 'packs-detail-facts';
     facts.textContent =
       `${pack.slug} · ${COPY.publisher_prefix}${pack.publisher} · v${pack.version}`;
-    overview.appendChild(facts);
+    if (!using) overview.appendChild(facts);
     // D-333 — what a recipe writes to use this pack: `depends_on` and each step's `op` name it.
     const reference = doc.createElement('p');
     reference.className = 'packs-detail-facts';
@@ -4517,11 +4542,11 @@ export const mountPacksPanel = (
     referenceLead.textContent = 'Recipes use it as ';
     reference.appendChild(referenceLead);
     reference.appendChild(referenceName);
-    overview.appendChild(reference);
+    if (!using) overview.appendChild(reference);
     // Repo link — issues / support route to the author's repo (the
     // marketplace hosts no issue tracking); absent on most bundled packs.
     const repo = pack.repo;
-    if (typeof repo === 'string' && repo.length > 0) {
+    if (!using && typeof repo === 'string' && repo.length > 0) {
       const repoLink = doc.createElement('a');
       repoLink.setAttribute(PACKS_DETAIL_REPO_LINK_ATTR, '');
       repoLink.className = 'rx-link packs-detail-repo';
@@ -4539,7 +4564,7 @@ export const mountPacksPanel = (
       appendHistoryAction(actions,pack.slug);
     }
     appendKitchenEditAction(actions, pack);
-    identity.appendChild(actions);
+    if (!using) identity.appendChild(actions);
     wrapper.appendChild(identity);
     if (removalWorkspace?.firstChild) wrapper.appendChild(removalWorkspace);
     // Inline consent dialog directly under the Install affordance.
@@ -4569,7 +4594,8 @@ export const mountPacksPanel = (
       );
     }
 
-    renderRecipesLoadState();
+    // Use says it itself, where the app will stand.
+    if (!onItsWay || shownTab !== 'use') renderRecipesLoadState();
 
     // ── NEEDS — what this pack needs before its actions run, by its type, above
     // the tabs so it shows on Use as well as under Manage (D-321; the scope's
@@ -4612,7 +4638,7 @@ export const mountPacksPanel = (
       needsShown += 1;
     }
     // D-321 W2 — the one section that can sit beside Programs or Connection.
-    const uses = installed ? renderPackUses(pack) : null;
+    const uses = installed ? renderPackUses(pack, using) : null;
     if (uses !== null) {
       needs.appendChild(uses);
       needsShown += 1;
@@ -4661,10 +4687,6 @@ export const mountPacksPanel = (
     const content = doc.createElement('div');
     content.className = 'packs-detail-content';
     wrapper.appendChild(content);
-    const appSurface = appSurfaceFor(pack);
-    const showUse = appSurface !== null && hasAppSurface(appSurface);
-    const shownTab = effectiveDetailTab(appSurface);
-
     const makeTabButton = (
       id: PacksDetailTab,
       label: string,
@@ -4718,6 +4740,7 @@ export const mountPacksPanel = (
           if (shownTab === 'use') return;
           lastManageTab = shownTab;
           activeDetailTab = 'use';
+          appView?.refreshAutomations();
         } else {
           if (shownTab !== 'use') return;
           activeDetailTab = lastManageTab;
@@ -4754,8 +4777,9 @@ export const mountPacksPanel = (
       // `showUse` branch, so a capability pack (`adyen-checkout`, `ripgrep` —
       // ops for other recipes to call, nothing to open) never offers one. A
       // pinned seat whose pack has no app surface would land the owner on a
-      // management page they did not ask for.
-      if (opts.onTogglePin !== undefined) {
+      // management page they did not ask for. Nor while its app is still on its
+      // way: it may turn out to have none.
+      if (opts.onTogglePin !== undefined && !onItsWay) {
         const pinned = (opts.pinnedApps?.() ?? []).includes(pack.slug);
         const pin = doc.createElement('button');
         pin.setAttribute('type', 'button');
@@ -4845,9 +4869,28 @@ export const mountPacksPanel = (
       // than re-rendered with the panel: a whole-panel repaint mid-run would
       // otherwise discard the result the person is reading. Remounted only when
       // the pack changes.
-      if (appViewSlug !== pack.slug && appView !== null) {
-        appView.dispose();
-        appView = null;
+      if (appViewSlug !== pack.slug && appView !== null) releaseAppView();
+      const claims = opts.expenseClaims;
+      if (pack.installed && pack.publisher === 'recued-core' && pack.slug === 'expense-ledger' && claims) {
+        const open = doc.createElement('button');
+        open.type = 'button';
+        open.className = 'rx-btn rx-btn-outline';
+        open.textContent = 'Reimbursements';
+        open.addEventListener('click', () => {
+          claimLife?.abort();
+          claimLife = new AbortController();
+          openExpenseClaims(doc, claims, claimLife.signal);
+        });
+        tabPanel.appendChild(open);
+      }
+      if (pack.installed && pack.publisher === 'recued-core' && pack.slug === 'invoice-book'
+        && opts.unbilledHours && opts.openRunModal) {
+        const pull = appSurface?.operations.find(item => item.recipe_id === 'pull-billable-hours')?.entry;
+        if (pull && pull.publisher_id === pack.publisher && pull.pack_slug === pack.slug) {
+          unbilled ??= mountUnbilledHours(doc, opts.unbilledHours,
+            selection => opts.openRunModal?.(pull, undefined, { unbilled: selection }), opts.subscribe);
+          tabPanel.appendChild(unbilled.root);
+        }
       }
       if (appView === null && appSurface !== null) {
         appViewSlug = pack.slug;
@@ -4937,6 +4980,8 @@ export const mountPacksPanel = (
       } else if (appView !== null) {
         // Same pack, panel repainted around it — re-adopt the existing node.
         appView.adopt(tabPanel);
+      } else {
+        tabPanel.appendChild(recipesLoadingLine());
       }
     } else if (shownTab === 'permissions') {
       // D-211 global owner replacements. They are pack-wide defaults shared by
@@ -5014,11 +5059,9 @@ export const mountPacksPanel = (
       const declares = makeDetailSection('declares', COPY.detail_declares_label);
       const counts = doc.createElement('p');
       counts.className = 'packs-detail-counts';
-      const parts: string[] = [`${pack.recipe_count} ${COPY.recipes_label}`];
+      const parts: string[] = [counted(pack.recipe_count, 'recipe')];
       if (pack.body_visibility_grant_count > 0) {
-        parts.push(
-          `${pack.body_visibility_grant_count} ${COPY.body_grants_label}`,
-        );
+        parts.push(counted(pack.body_visibility_grant_count, 'kind of text it may read', 'kinds of text it may read'));
       }
       // D-289 — saved views the pack ships. READ-ONLY here: this surface
       // answers "what did this Pack add?", and the only control that applies
@@ -5032,8 +5075,7 @@ export const mountPacksPanel = (
         .filter((content): content is Extract<PackContentRef, { type: 'saved_view' }> =>
           content.type === 'saved_view');
       if (declaredViews.length > 0) {
-        parts.push(`${declaredViews.length} ${declaredViews.length === 1
-          ? COPY.saved_view_label : COPY.saved_views_label}`);
+        parts.push(counted(declaredViews.length, COPY.saved_view_label));
       }
       counts.textContent = parts.join(' · ');
       declares.appendChild(counts);
@@ -5067,11 +5109,11 @@ export const mountPacksPanel = (
       about.appendChild(desc);
       // Unresolved Discover pack ⇒ no tags yet; `ensureDetailResolved` fills the
       // manifest in and the About section re-renders with them.
-      const tags = pack.tags ?? [];
-      if (tags.length > 0) {
+      const topics = packTopics(pack.tags ?? [], `${pack.name} ${pack.description}`);
+      if (topics.length > 0) {
         const tagsP = doc.createElement('p');
         tagsP.className = 'packs-detail-tags';
-        tagsP.textContent = tags.join(' · ');
+        tagsP.textContent = topics.join(' · ');
         about.appendChild(tagsP);
       }
       const collisionNotice = renderCollisionNotice(collision);
@@ -5170,7 +5212,7 @@ export const mountPacksPanel = (
    *  state as the list says it: not installed (`missing_packs`, the rule a run
    *  is refused with), what it needs (its badges), or ready. For one that is
    *  not ready, the actions waiting on it. Null when it uses none. */
-  const renderPackUses = (pack: PackListEntry): HTMLElement | null => {
+  const renderPackUses = (pack: PackListEntry, compact: boolean): HTMLElement | null => {
     const recipeNames = new Map((installedRecipes ?? []).map((entry) => [
       entry.recipe_id,
       typeof entry.recipe.metadata?.name === 'string' && entry.recipe.metadata.name.trim() !== ''
@@ -5216,6 +5258,7 @@ export const mountPacksPanel = (
     section.appendChild(note);
     const list = doc.createElement('ul');
     list.className = 'packs-uses-list';
+    let ready = true;
     for (const [slug, waiting] of used) {
       const row = packs.find((entry) => entry.slug === slug);
       const notInstalled = missing.has(slug)
@@ -5230,6 +5273,7 @@ export const mountPacksPanel = (
       const ownLabel = ownMissing.length > 0 ? usesMissingLabel(ownMissing) : undefined;
       const blocking = labels.filter((label) => label !== ownLabel);
       const state = notInstalled ? 'not_installed' : blocking.length > 0 ? 'needs' : 'ready';
+      if (state !== 'ready' || ownLabel) ready = false;
       const item = doc.createElement('li');
       item.setAttribute(PACKS_DETAIL_USES_PACK_ATTR, slug);
       item.setAttribute(PACKS_DETAIL_USES_STATE_ATTR, state);
@@ -5259,6 +5303,15 @@ export const mountPacksPanel = (
       list.appendChild(item);
     }
     section.appendChild(list);
+    if (compact && ready) {
+      const summary = doc.createElement('summary');
+      summary.textContent = `${used.size} supporting ${used.size === 1 ? 'pack' : 'packs'} ready`;
+      const details = doc.createElement('details');
+      details.setAttribute('data-pack-ready', '');
+      details.appendChild(summary);
+      details.appendChild(section);
+      return details;
+    }
     return section;
   };
 
@@ -5505,6 +5558,7 @@ export const mountPacksPanel = (
   return {
     getState: () => state,
     refreshAppView: () => appView?.refresh(),
+    refreshUnbilledHours: () => { void unbilled?.refresh(); },
     packNeedsChanged: () => {
       if (!disposed) render();
     },
@@ -5587,6 +5641,7 @@ export const mountPacksPanel = (
     getSelectedSlug: () => selectedSlug,
     clickSelectPack: (slug: string) => selectPack(slug),
     clickBackToList: () => selectPack(null),
+    isActivating: () => appView?.activating() === true,
     hasInFlightWork: () =>
       installationRepair?.hasInFlightWork() === true ||
       [...updateReviews.values()].some(review => review.panel.hasInFlightWork()) ||
@@ -5624,11 +5679,7 @@ export const mountPacksPanel = (
       ownerOperations.dispose();
       // The Use tab's app view holds its own listener + in-flight run token;
       // disposing it is what stops a late run painting into a removed tree.
-      if (appView !== null) {
-        appView.dispose();
-        appView = null;
-        appViewSlug = null;
-      }
+      releaseAppView();
       // Slice D — drop broadcast subscriptions BEFORE detaching the
       // wrapper so any in-flight event listener can't try to render
       // into a removed DOM tree. Each unsubscribe call is wrapped
@@ -6118,8 +6169,8 @@ export const PACKS_PANEL_STYLES = `
   margin: 0;
   padding: 0;
   list-style: none;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.45;
 }
 [${PACKS_PANEL_ATTR}] .packs-dialog-list > li {
   box-sizing: border-box;
@@ -6156,8 +6207,8 @@ export const PACKS_PANEL_STYLES = `
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-sunk);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 [${PACKS_PANEL_ATTR}] .packs-dialog-si-list {
@@ -6223,15 +6274,39 @@ export const PACKS_PANEL_STYLES = `
   margin: 0;
   accent-color: var(--accent);
 }
+[${PACKS_PANEL_ATTR}] .packs-dialog-perm-words {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
 [${PACKS_PANEL_ATTR}] .packs-dialog-perm-label {
   min-width: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  font-size: 12px;
-  word-break: break-word;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 [${PACKS_PANEL_ATTR}] .packs-dialog-perm-note {
   color: var(--fg-muted);
   font-size: 11px;
+}
+[${PACKS_PANEL_ATTR}] .packs-dialog-technical {
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+[${PACKS_PANEL_ATTR}] .packs-dialog-technical > summary {
+  width: fit-content;
+  padding: 4px 0;
+  cursor: pointer;
+}
+[${PACKS_PANEL_ATTR}] .packs-dialog-technical > p {
+  margin: 4px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 [${PACKS_PANEL_ATTR}] .packs-dialog-deps {
   display: grid;
@@ -6549,8 +6624,8 @@ export const PACKS_PANEL_STYLES = `
 [${PACKS_PANEL_ATTR}] .packs-dialog-collision-list {
   margin: 0;
   padding-left: 18px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.45;
 }
 [${PACKS_PANEL_ATTR}] .packs-dialog-collision-group {
   word-break: break-word;

@@ -13,6 +13,7 @@ import {
   encodeSupersededCaseHistory,
   EXECUTION_CASE_COMPILER_VERSION,
   executionCaseKey,
+  executionCaseOfferableVerdicts,
   historicalOutcomeForObservations,
   isExecutionCaseIntentGrounded,
   measureRuntimeComposition,
@@ -1021,12 +1022,12 @@ describe('slice 8 keys on the OPERATION, not the transport that carried it', () 
   // fail-closed branch; that is why none of them noticed this, and why none of
   // them changed when it was fixed.
   const viaRounds = (
-    steps: Array<{ tool: string; round: number; tier?: number; recipe?: string }>,
+    steps: Array<{ tool: string; round: number; tier?: number; recipe?: string; risk?: 'read' }>,
   ) => observation('9', {
     flow_pattern: deriveExecutionFlowPattern(
       steps.map((st) => ({
         tool_name: st.tool,
-        risk_tier: 'write' as const,
+        risk_tier: st.risk ?? 'write' as const,
         dependency_ordinals: [],
         round_index: st.round,
         tier: st.tier ?? 1,
@@ -1127,6 +1128,61 @@ describe('slice 8 keys on the OPERATION, not the transport that carried it', () 
       flow_pattern: { ...base.flow_pattern, round_ordinals: [] },
     };
     expect(executionCaseRefusalReason(stripped)).toBe('repeated_tool');
+  });
+
+  /** 2026-12-25 — WHAT IS ASKED AND KEPT, not only the reason reported. The gate held its own copy
+   *  of the repeat rule, so every test above was green while a job that opened two files was never
+   *  asked about: each of them asserts the REASON. Every row below ends in three recipes of its own
+   *  round, which is depth enough, so the repeat alone decides. */
+  const thenThreeRecipes = (from: number) =>
+    ['acme/invoice-book', 'acme/ledger-post', 'acme/file-note']
+      .map((tool, i) => ({ tool, round: from + i, tier: 2 }));
+  const outcomeOf = (job: CaseSourceObservation) => ({
+    reason: executionCaseRefusalReason(job),
+    offered: executionCaseOfferableVerdicts(job),
+    kept: rebuildExecutionCases([{ ...job, evidence_kinds: ['typed_acceptance'] }]).cases.length,
+  });
+
+  it.each([
+    ['two files opened one after the other', [
+      { tool: 'file.search', round: 0 }, { tool: 'document.read', round: 1 },
+      { tool: 'document.read', round: 2 }, ...thenThreeRecipes(3)]],
+    ['two people looked up in one go', [
+      { tool: 'contact.search', round: 0 }, { tool: 'contact.search', round: 0 }, ...thenThreeRecipes(1)]],
+    ['two letters written in one go', [
+      { tool: 'acme/write-letter', round: 0, tier: 2 }, { tool: 'acme/write-letter', round: 0, tier: 2 },
+      ...thenThreeRecipes(1)]],
+    ['earlier chats searched twice, a core read the closed list does not name', [
+      { tool: 'recall.search', round: 0, risk: 'read' as const },
+      { tool: 'recall.search', round: 1, risk: 'read' as const }, ...thenThreeRecipes(2)]],
+  ])('asks about, and keeps, a job with %s', (_, steps) => {
+    expect(outcomeOf(viaRounds(steps))).toEqual({
+      reason: null, offered: ['accepted', 'corrected', 'rejected', 'undone'], kept: 1,
+    });
+  });
+
+  it.each([
+    ['the same letter written again later', [
+      { tool: 'acme/write-letter', round: 0, tier: 2 }, ...thenThreeRecipes(1),
+      { tool: 'acme/write-letter', round: 4, tier: 2 }]],
+    ['a recipe run again later, though it only reads', [
+      { tool: 'acme/list-invoices', round: 0, tier: 2, risk: 'read' as const },
+      { tool: 'acme/list-invoices', round: 1, tier: 2, risk: 'read' as const }, ...thenThreeRecipes(2)]],
+    // Core tools could only read when the ruling was made, but for `memory.write`.
+    ['the same task created again later', [
+      { tool: 'work.create', round: 0 }, { tool: 'work.create', round: 1 }, ...thenThreeRecipes(2)]],
+    ['a dispatcher used twice that does not say what it ran', [
+      { tool: 'recipe.run', round: 0, risk: 'read' as const },
+      { tool: 'recipe.run', round: 1, risk: 'read' as const }, ...thenThreeRecipes(2)]],
+  ])('neither asks about nor keeps a job with %s', (_, steps) => {
+    expect(outcomeOf(viaRounds(steps))).toEqual({ reason: 'repeated_tool', offered: [], kept: 0 });
+  });
+
+  it.each(['round_ordinals', 'tool_tiers'] as const)('keeps no repeated read while its %s are unknown', (unknown) => {
+    const job = viaRounds([
+      { tool: 'document.read', round: 0 }, { tool: 'document.read', round: 1 }, ...thenThreeRecipes(2)]);
+    expect(outcomeOf({ ...job, flow_pattern: { ...job.flow_pattern, [unknown]: [] } }))
+      .toEqual({ reason: 'repeated_tool', offered: [], kept: 0 });
   });
 
   /** ⛔⛔ ZERO HAS TWO CAUSES AND THE SPLIT ONLY NAMED ONE — reproducing, inside

@@ -49,6 +49,8 @@ export interface MailAllInboxesRow {
   record_id: string;
   received_at: number;
   from: string;
+  /** The sender's name, when the email carries one; absent for an email stored before Recued kept it. */
+  sender_name?: string;
   subject: string;
   is_read: boolean | null;
 }

@@ -48,7 +48,7 @@ describe('(a) a contractor\'s answer in a new email of theirs', () => {
   it('a day books the visit as from Recued\'s thread, marked as from a new email; the tenant to be told, the owner asked', () => {
     const step = fresh(asked(), THURSDAY);
     // Its seventh part — and not their answer until the owner says yes: what it replaced is kept, for their no to put back.
-    expect(step).toEqual({ life: { ...asked(), state: 'booked', visit: booked().visit, visit_new_email: true,
+    expect(step).toEqual({ life: { ...asked(), state: 'booked', visit: booked().visit, visit_check_at:Date.UTC(2026,11,18,9), visit_new_email: true,
       before_new_email: { state: 'contractor_asked' } }, effects: ['surface'], contractor: 'booked', visit: true,
       because: 'the contractor gave a day, in a new email' });
     // Moved by another new email: marked; by Recued's own thread: not.
@@ -72,8 +72,8 @@ describe('(a) a contractor\'s answer in a new email of theirs', () => {
 
   it('declined: back with the owner, its day and its mark gone', () => {
     const marked = fresh(asked(), THURSDAY).life;
-    expect(fresh(marked, { declines: true })).toEqual({ life: { ...asked(), state: 'with_owner', contractor_heard: true },
-      effects: ['surface'], contractor: 'declined', because: 'the contractor cannot do it: yours to arrange' });
+    expect(fresh(marked, { declines: true })).toEqual({ life: { ...asked(), state: 'with_owner', contractor_heard: true, repair_review:'cancelled' },
+      effects: ['surface'], contractor: 'declined', because: 'the contractor cancelled the visit: arrange another' });
     expect(answer(marked, { declines: true }).life).not.toHaveProperty('visit_new_email');
   });
 
@@ -111,7 +111,7 @@ describe('(a) a contractor\'s answer in a new email of theirs', () => {
     const marked = fresh(asked(), THURSDAY).life;
     expect(parseAiAutomationCaseLife(JSON.parse(JSON.stringify(marked)))).toEqual(marked);
     expect(parseAiAutomationCaseLife({ ...marked, visit: { date: '2026-02-30' } })).not.toHaveProperty('visit_new_email');
-    expect(parseAiAutomationCaseLife({ ...marked, visit_new_email: 'yes' })).toEqual({ ...asked(), state: 'booked', visit: booked().visit });
+    expect(parseAiAutomationCaseLife({ ...marked, visit_new_email: 'yes' })).toEqual({ ...asked(), state: 'booked', visit: booked().visit, visit_check_at:Date.UTC(2026,11,18,9) });
     const done = stepTenantRequestCase(marked, { kind: 'message', at: T0 + DAY, read: { repair_done: true }, authenticated: true }).life;
     const again = stepTenantRequestCase(done, { kind: 'message', at: T0 + 10 * DAY, read: { repair: 'the boiler is off' }, authenticated: true }).life;
     expect(again).toMatchObject({ state: 'reported' });

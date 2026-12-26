@@ -21,6 +21,7 @@ import {
   type TornSaga,
   type TornSagaWrite,
 } from '../saga-reconciliation.js';
+import { momentInWords } from '../in-doubt-reconciliation.js';
 import {
   wrapWithCommitGateway,
   type CommitGatewayDeps,
@@ -325,6 +326,48 @@ describe('detectTornSaga', () => {
     ]);
   });
 
+  // D-428 § 5.3 — every GraphQL call is a POST to one path. A run that stopped after two reads of a shop told its owner
+  // that "2 changes had already gone through: POST /admin/api/…".
+  it('tells the reads of a GraphQL pack from its changes, and names a change', () => {
+    const shop = {
+      ...hubspotCatalog(), slug: 'shopify',
+      operations: {
+        'order.read': op('recued-core/shopify.order.read', 'read'),
+        'order.create': op('recued-core/shopify.order.create', 'write'),
+        'order.note.update': op('recued-core/shopify.order.note.update', 'write'),
+      },
+      surfaces: { api: { executes: {
+        'order.read': { kind: 'graphql', operation_type: 'query', endpoint_path: '/graphql.json', query: 'query R { order { id } }' },
+        'order.create': { kind: 'graphql', operation_type: 'mutation', endpoint_path: '/graphql.json', query: 'mutation C { orderCreate { order { id } } }' },
+        'order.note.update': { kind: 'graphql', operation_type: 'mutation', endpoint_path: '/graphql.json', query: 'mutation N { orderUpdate { order { id } } }' },
+      } } },
+    } as unknown as IngredientManifest;
+    const call = (commit_id: string, query: string, rest: Partial<Commit> = {}, path = '/graphql.json') => commit({
+      commit_id, ingredient: 'shopify', args: { connection_kind: 'api', method: 'POST', path, 'body.query': query, connection: 'shop' }, ...rest });
+    const torn = (commits: Commit[]) => detectTornSaga({ run_id: 'run-1', recipe_id: 'recipe-1', commits, getManifest: manifestLookup({ shopify: shop }) });
+
+    const read = call('read', 'query R { order { id } }');
+    expect(torn([read, call('refused', 'mutation N { orderUpdate { order { id } } }', { status: 'failed' })])).toBeNull();
+
+    const saga = torn([read, call('made', 'mutation C { orderCreate { order { id } } }', { output: { result: { data: { orderCreate: { order: { id: '7' } } } } } }),
+      call('refused', 'mutation N { orderUpdate { order { id } } }', { status: 'failed', dispatched_at: DISPATCHED_AT + 1 })])!;
+    expect(saga.landed_writes).toEqual([expect.objectContaining({
+      commit_id: 'made', operation_key: 'order.create', operation_id: 'recued-core/shopify.order.create', risk_tier: 'write', unambiguous: true })]);
+    expect(saga.failed_writes.map(write => write.commit_id)).toEqual(['refused']);
+    const { text } = buildSagaAsk(saga, new Map()).message;
+    expect(text).toContain('1 change had already gone through: Create order · Shopify (shop)');
+    expect(text).toContain('It stopped at: Update order note · Shopify (shop)');
+    expect(text).not.toContain('POST');
+
+    // An answer from before the pack was updated: a query is still a read, any other document may have changed something.
+    const older = [call('old-read', ' query R { order { id name } }'), call('shorthand', '{ order { id } }'),
+      call('with-a-comment', '# The order by its number\nquery R($id: ID!) { order(id: $id) { id name } }'),
+      call('old-change', 'mutation C { orderCreate { order { id name } } }'), call('elsewhere', 'mutation C { orderCreate { order { id } } }', {}, '/other.json'),
+      call('a-field-called-query', '{filter}', {}, '/notes')];
+    expect(torn(older)!.landed_writes.map(write => [write.commit_id, write.operation_id]))
+      .toEqual([['old-change', 'POST /graphql.json'], ['elsewhere', 'POST /other.json'], ['a-field-called-query', 'POST /notes']]);
+  });
+
   it('keeps unmatched non-GET api calls as unclassified writes and drops unmatched GET calls', () => {
     const saga = detectTornSaga({
       run_id: 'run-1',
@@ -503,8 +546,11 @@ describe('buildSagaAsk', () => {
     expect(ask.options).toEqual([SAGA_ASK_OPTIONS.undo, SAGA_ASK_OPTIONS.keep]);
     // Composed from the write's own catalog slug + operation key — the raw
     // `operation_id` remains the fallback for anything uncomposable.
-    expect(ask.message.text).toContain("Create deal · HubSpot on 'hubspot1'");
-    expect(ask.message.text).toContain('re-run the recipe');
+    const at = momentInWords(DISPATCHED_AT);
+    expect(ask.message).toEqual({ title: 'Stopped after changes were made',
+      text: `“recipe-1” stopped before its end, and 2 changes had already gone through: Create deal · HubSpot (hubspot1) on ${at}; `
+        + `PATCH /drifted/write (hubspot1) on ${at}. “Undo” takes back delete deal 31337 on 'hubspot1'. Recued cannot take back the other `
+        + 'change. You are asked before anything is undone. If you run it again, it starts from the beginning.' });
     expect(ask.handler.kind).toBe(SAGA_HANDLER_KIND);
     expect(ask.handler.payload).toEqual({
       run_id: 'run-1',
@@ -520,8 +566,7 @@ describe('buildSagaAsk', () => {
     const ask = buildSagaAsk(saga(), new Map());
 
     expect(ask.options).toEqual([SAGA_ASK_OPTIONS.keep]);
-    expect(ask.message.text).toContain('cannot be undone automatically');
-    expect(ask.message.text).toContain('re-run the recipe');
+    expect(ask.message.text).toContain('Recued cannot take it back. If you run it again, it starts from the beginning.');
     expect(ask.handler.payload).toEqual({
       run_id: 'run-1',
       recipe_id: 'recipe-1',
@@ -530,6 +575,24 @@ describe('buildSagaAsk', () => {
       plans: [],
     });
   });
+});
+
+// 2026-12-25 — "Recipe 'x' failed, but 1 action had already gone through: … at 2026-06-01T10:00:00.000Z. 1 call crashed unconfirmed
+// (…) … 1 other side-effect also completed (mail-send). … To retry the failed part, re-run the recipe." was written for engineers.
+it('says what went through, where it stopped and what is unknown in words, by the names its owner knows', () => {
+  const manifests = { 'hubspot-catalog': hubspotCatalog(), 'mail-send': { slug: 'mail-send', name: 'Send mail' } as never };
+  const found = detectTornSaga({ run_id: 'run-1', recipe_id: 'recipe-1', recipe_title: 'Open a deal for a new customer',
+    commits: [commit({ commit_id: 'commit-create' }),
+      commit({ commit_id: 'commit-mail', ingredient: 'mail-send', tool: 'mail-send', args: {}, dispatched_at: DISPATCHED_AT + 1 }),
+      commit({ commit_id: 'commit-mail-2', ingredient: 'mail-send', tool: 'mail-send', args: {}, status: 'in_doubt', dispatched_at: DISPATCHED_AT + 2 })],
+    getManifest: manifestLookup(manifests) })!;
+  const told = buildSagaAsk({ ...found, failed_writes: [tornWrite({ operation_key: 'deal.update', operation_id: 'recued-core/hubspot.deal.update' })] },
+    new Map([['commit-create', plan('commit-create')]])).message;
+  expect(told.text).toBe('“Open a deal for a new customer” stopped before its end, and 1 change had already gone through: '
+    + 'Create deal · HubSpot (hubspot1) on 1 June 2026 at 10:00 UTC. It stopped at: Update deal · HubSpot (hubspot1). '
+    + 'Recued cannot tell whether this went through: Send mail. It asks you about it separately. Also done: Send mail. '
+    + '“Undo” takes it back. You are asked before anything is undone. If you run it again, it starts from the beginning.');
+  expect(`${told.title ?? ''} ${told.text}`).not.toMatch(/recipe|crash|side-effect|re-run|mail-send|\dT\d/iu);
 });
 
 const answer = (option: string): Answer => ({

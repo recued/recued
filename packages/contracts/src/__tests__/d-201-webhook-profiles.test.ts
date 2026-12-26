@@ -13,6 +13,7 @@ import {
   MAX_WEBHOOK_EVENT_TYPE_GRAMMAR_CHARACTERS,
   WEBHOOK_PROFILE_IDS,
   WEBHOOK_PROFILE_REGISTRY,
+  isOwnNetworkWebhookUrl,
   isWebhookProfileId,
   sameWebhookEventTypeGrammar,
   validateWebhookEventTypeGrammar,
@@ -22,6 +23,7 @@ import {
   validateWebhookRequirement,
   validateWebhookRequirements,
   validateWebhookTriggerBindings,
+  webhookOwnNetworkSupported,
   webhookProfile,
   webhookProfileAcceptsEventType,
   webhookProfileRequiresPairedConnection,
@@ -244,6 +246,30 @@ describe('D-201 trusted portable profile registry', () => {
   // D-201 Slice 10AW (10AS finding 8) — the kind of connection a webhook pairs
   // with is the profile's: readiness, a connection's deletion and the
   // registration all read it there.
+  /** Slice 10CC (the owner, 2026-12-24: a webhook may be public "and internal
+   *  should also work too"). ⛔ One that is always sent from the internet must
+   *  never be offered an address nothing out there can reach. */
+  it('names every profile whose sender can stand in the owner’s own network', () => {
+    const inside = WEBHOOK_PROFILE_IDS.filter((id) =>
+      webhookOwnNetworkSupported(WEBHOOK_PROFILE_REGISTRY[id], 'manual'));
+    expect([...inside].sort()).toEqual([
+      'cal.webhook.v1',
+      'generic.http-basic.v1',
+      'generic.raw-body-hmac-sha256.v1',
+      'generic.static-header-token.v1',
+      'generic.timestamped-raw-body-hmac-sha256.v1',
+      'github.webhook.v1',
+      'recued-peer.exchange.v1',
+    ]);
+    // Registered by a call to the service, so the service is on the internet.
+    for (const mode of ['managed_endpoint', 'operation_bound'] as const) {
+      expect(webhookOwnNetworkSupported(WEBHOOK_PROFILE_REGISTRY['github.webhook.v1'], mode)).toBe(false);
+    }
+    expect(isOwnNetworkWebhookUrl('http://192.168.1.20:7717/v1/webhooks/x')).toBe(true);
+    expect(isOwnNetworkWebhookUrl('https://hooks.example/v1/webhooks/x')).toBe(false);
+    expect(isOwnNetworkWebhookUrl(null)).toBe(false);
+  });
+
   it('names the kind of connection each paired profile reads, and refuses one that cannot be read', () => {
     expect(webhookPairedConnectionKind(WEBHOOK_PROFILE_REGISTRY['telegram.bot-webhook.v1'])).toBe('notification');
     for (const profileId of ['stripe.event.v1', 'paddle.notification.v1', 'github.webhook.v1',

@@ -7,6 +7,7 @@ import { dependencyPack, packDependencyGraph, readPackDependencies } from './pac
 import { privateByoDropIds, removePackInventory } from './pack-inventory.js';
 import { createLocalManifestStore } from './ingredient-authoring/local-manifest-store.js';
 import { createMcpBodyVisibilityStore } from './storage/mcp-body-visibility-store.js';
+import { packsSharing } from './storage/contract-grant-entry-store.js';
 import { retirePackUpdates } from './storage/pack-update-authority.js';
 import { packRemovalActive, readPackRemovalEvidence } from './storage/pack-removal-store.js';
 import { recipeReleaseDigest as digest } from './storage/recipe-release-authority.js';
@@ -170,7 +171,7 @@ export const preparePackRepairs = async (deps: PackUninstallRpcDeps, codec: Prea
     // Keep them on the existing removal path rather than skipping those hooks.
     const hasView = snapshot.views.some(item => { try { const view: unknown = JSON.parse(String(item.data));return object(view) && object(view.pack) && view.pack.slug === entry.pack.pack_slug; } catch { return true; } });
     if (hasView || snapshot.classes.some(item => typeof item.origin === 'string' && item.origin.startsWith('pack:') && item.origin.endsWith('/' + entry.pack.pack_slug))
-      || scope('contract_grant').some(item => value(item.value).source_pack === key)) block('specialized_cleanup', 'Pack-owned views, classes or customer grants require the existing removal flow and its cleanup hooks.');
+      || scope('contract_grant').some(item => packsSharing(value(item.value)).includes(key))) block('specialized_cleanup', 'Pack-owned views, classes or customer grants require the existing removal flow and its cleanup hooks.');
     const ids = entry.ingredients.map(item => item.id);
     const shared = new Set(scope('installed_pack').filter(item => item.segments[0] !== key).flatMap(item => strings(value(item.value).ingredient_ids)));
     const removed = action === 'finish_local_cleanup' ? ids.filter(id => !shared.has(id)) : [];

@@ -139,7 +139,10 @@ const makeFakeHost = () => {
       button.focus();
     },
     focusOutside: (): void => { focusedTarget = { outside: true }; },
-    typeRename: (value: string): void => { renameValue = value; },
+    typeRename: (value: string): void => {
+      renameValue = value;
+      for (const listener of listeners.input ?? []) listener({} as Event);
+    },
     submitRename: (instanceId: string): void => {
       fire('submit', {
         hasAttribute: (name: string) => name === 'data-rename-form',
@@ -740,8 +743,8 @@ describe('mountDevicesPage — dispose', () => {
       now: () => FIXED_NOW,
     });
     await flush();
-    // Click, plus the rename form's submit and Escape.
-    expect(fakeHost.listenerCount()).toBe(3);
+    // Click, input, submit and Escape are all delegated to the host.
+    expect(fakeHost.listenerCount()).toBe(4);
 
     mount.dispose();
     expect(fakeHost.getHtml()).toBe('');
@@ -1196,7 +1199,9 @@ describe('mountDevicesPage — manual refresh and last successful check', () => 
       await flush(); fakeHost.clickAction('revoke-device', 'inst-A'); fakeHost.focusAction(action, 'inst-A');
       const read = mount.refresh();
       expect(fakeHost.getFocusedAction()).toEqual({ action, instanceId: 'inst-A' });
-      settleList(background, outcome); await read;
+      if (outcome === 'success') background.resolve({ devices: [buildDevice({ connected: false })] });
+      else settleList(background, outcome);
+      await read;
       expect(fakeHost.getFocusedAction()).toEqual({ action, instanceId: 'inst-A' });
       expect(fakeHost.getHtml()).toContain('role="alertdialog"');
       expect(runPairRevoke).not.toHaveBeenCalled();
@@ -1214,6 +1219,24 @@ describe('mountDevicesPage — manual refresh and last successful check', () => 
       const focus = fakeHost.getFocusedTarget();
       manual.resolve({ devices: [buildDevice({})] }); await flush();
       expect(fakeHost.getFocusedTarget()).toEqual(focus);
+    } finally { mount.dispose(); }
+  });
+
+  it('requires a fresh review after a remote rename and refuses a stale confirmation', async () => {
+    const fake = makeFakeHost();
+    const runPairRevoke = vi.fn();
+    const runPairList = vi.fn()
+      .mockResolvedValueOnce({ devices: [buildDevice({})] })
+      .mockResolvedValueOnce({ devices: [buildDevice({ display_name: 'Office phone' })] });
+    const mount = mountDevicesPage({ host: fake.host, runPairList, runPairRevoke });
+    try {
+      await flush();
+      fake.clickAction('revoke-device', 'inst-A');
+      await mount.refresh();
+      expect(fake.getHtml()).toContain('Office phone');
+      expect(fake.getHtml()).not.toContain('role="alertdialog"');
+      fake.clickAction('confirm-revoke', 'inst-A');
+      expect(runPairRevoke).not.toHaveBeenCalled();
     } finally { mount.dispose(); }
   });
 

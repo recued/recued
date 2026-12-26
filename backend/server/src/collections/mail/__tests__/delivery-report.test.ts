@@ -5,7 +5,7 @@ import { canonicalizeImap } from '../imap-provider.js';
 import { createGraphProvider } from '../graph-provider.js';
 import { buildRecord, mailChangedFields } from '../mail-collection.js';
 import type { CanonicalMessage, MailProvider } from '../provider.js';
-import { deliveryReportMime } from '../../../__tests__/fixtures/mail-delivery-report-fixture.js';
+import { deliveryReportMime, gmailDeliveryReportMime } from '../../../__tests__/fixtures/mail-delivery-report-fixture.js';
 
 const providers: MailProvider[] = [];
 afterEach(async () => { for (const provider of providers.splice(0)) await provider.close(); });
@@ -27,6 +27,25 @@ describe('bounded structured delivery reports', () => {
     const raw = deliveryReportMime({ returnedType: 'message/rfc822', action: 'delayed', status: '4.2.2' }).toString().replace('550 5.1.1 No such user', '451 Mailbox\r\n full');
     const report = await parseDeliveryReport(Buffer.from(raw));
     expect(report?.recipients).toEqual([{ address: 'alex@example.test', action: 'delayed', status: '4.2.2', reason: '451 Mailbox full' }]);
+  });
+
+  // Live, 2026-12-23: the first email a goal sent that did not arrive came back like this, and was read as an answer.
+  it('reads the report Gmail itself sends, formatted and with a picture', async () => {
+    const msg = await canonicalizeGmail({ id: 'gmail-report', threadId: 'the-same-conversation', labelIds: ['INBOX'], raw: gmailDeliveryReportMime().toString('base64url') });
+    expect(msg.delivery_report_unverified).toBeFalsy();
+    expect(storedDeliveryReport(msg.delivery_report)).toEqual({ version: 1, original_message_id: 'CAsent=1P=dw@mail.example.test', original_from: 'owner@example.test',
+      original_recipients: ['accounts@gym.example.test'], recipients: [{ address: 'accounts@gym.example.test', action: 'failed', status: '5.1.2',
+        reason: 'DNS Error: DNS type \'mx\' lookup of gym.example.test responded with code NXDOMAIN Domain name not found: gym.example.test' }] });
+  });
+
+  it.each([
+    ['only as a web page', { readByAPerson: ['Content-Type: text/html; charset=utf-8', '', '<p>It was not delivered.</p>'] }, true],
+    ['with no type of its own', { readByAPerson: ['Content-Description: Notification', '', 'It was not delivered.'] }, true],
+    ['as an email of somebody else', { readByAPerson: ['Content-Type: message/rfc822', '', 'Subject: Hello', '', 'Hi.'] }, false],
+    ['as a file', { readByAPerson: ['Content-Type: application/octet-stream', '', 'AAAA'] }, false],
+    ['from two different return paths', { returnPath: '<somebody@example.test>' }, false],
+  ])('a report whose words for a person come %s: read only where nothing contradicts it', async (_how, how, read) => {
+    expect((await parseDeliveryReport(gmailDeliveryReportMime(how)))?.recipients[0]?.address).toBe(read ? 'accounts@gym.example.test' : undefined);
   });
 
   it('keeps a correlatable but ambiguous machine report review-only instead of choosing conflicting fields', async () => {

@@ -30,8 +30,9 @@ export const OUTPUT_TYPES: ReadonlySet<OutputType> = new Set(OUTPUT_TYPE_VOCABUL
 //
 // D-103 adds `shared` (cache-tier volatile, LRU+TTL) and `data` (gateway to
 // `data.shared.*` durable records). The validator accepts both at the root;
-// sub-namespace shape (data.shared.* is the only supported path under data)
-// is checked by the pre-fetch resolver at runtime.
+// which of the records under them a run reads by name is contracts'
+// `namedRecordKind`, and `validateNamesRead` warns of the rest (all of
+// `shared` is among the rest).
 //
 // D-115 adds `trigger` — outputs of `trigger_steps` ingredients are surfaced
 // to prefetch + steps as `{{trigger.<step_id>.<field>}}`. Reference resolution
@@ -161,15 +162,22 @@ export const KERNEL_REQUIRED_INPUTS: Record<string, readonly string[]> = {
   'enrichment-list': ['topic'],
   'enrichment-upsert': ['id', 'topic'],
   'exchange-status': ['exchange_ref'],
+  'file-describe': ['file_id'],
+  'file-scan': ['file_ids'],
   'file-render-markdown-template': ['template_file_ref'],
   'file-set-scan-status': ['record_id'],
   'form-response-get': ['submission_id'],
   'form-response-set-state': ['submission_id'],
   'ics-read': ['record_id'],
   'link-create': ['kind'],
+  'mail-attachments-read': ['record_id', 'slug'],
   'mail-body-read': ['record_id', 'slug'],
+  'mail-document-reminder-send': ['body', 'documents', 'request', 'sender_mail_instance', 'subject', 'to'],
+  'mail-document-reminder-status': ['documents', 'request'],
   'mail-draft-save-to-mailbox': ['draft_id'],
   'mail-fact-get': ['id'],
+  'mail-file-compose': ['file_id'],
+  'mail-forward-compose': ['record_id', 'slug'],
   'mail-get': ['record_id', 'slug'],
   'mail-send': ['body', 'sender_mail_instance', 'subject'],
   'mail-thread-reader': ['slug', 'thread_id'],

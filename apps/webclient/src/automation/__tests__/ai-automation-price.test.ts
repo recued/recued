@@ -239,6 +239,15 @@ describe('D-410 part 5e, step 1 — the prices block', () => {
     expect(aiAutomationPriceControls(line({ price: { ...open, recipes: [] } }))).toContain('None of your recipes can work out a price yet');
   });
 
+  it('an email to try it on says who sent it: the name it gives, else its address', () => {
+    const email = (record_id: string, sender_name?: string) => ({ slug: 'work', record_id, from: 'office@kx-services.example',
+      ...(sender_name ? { sender_name } : {}), subject: 'Ten platters' });
+    const form: AiAutomationPriceForm = { ...aiAutomationPriceFormOf(KEPT), mail: { query: 'platters', warnings: [], emails: [email('a', 'Grace Miller'), email('b')] } };
+    const html = aiAutomationPriceControls(line({ price: { recipes: [RECIPE], form },
+      actions: { open: 'open', try: 'try', keep: 'keep', cancel: 'cancel', remove: 'remove', largestSave: 'save', search: 'search' } }));
+    expect([...html.matchAll(/Ten platters — ([^<(]*) \(work\)/g)].map((match) => match[1])).toEqual(['Grace Miller', 'office@kx-services.example']);
+  });
+
   it('the largest total typed that is not one stays as typed, saying what one is', () => {
     const html = aiAutomationPriceControls(line({ price: { largest: { currency: 'GB', amount: '100', problem: 'Not one.' } } }));
     expect(html).toContain('value="GB"');

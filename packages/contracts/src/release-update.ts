@@ -36,6 +36,12 @@ export interface ReleaseCheckResponse {
   /** The running version + channel, echoed for the UI card. */
   current_version: string;
   channel: 'stable' | 'edge';
+  /** Local rollback evidence, independent of feed availability. Older
+   * servers omit this. The commit id is opaque and belongs to the installed
+   * update, not to a new rollback request. */
+  rollback?:
+    | { status: 'recorded'; version: string; commit_id: string; requires_snapshot: boolean }
+    | { status: 'none' | 'unavailable' | 'delegated' };
   /** Present iff `status === 'update-available'`. */
   available?: {
     version: string;
@@ -288,6 +294,9 @@ export interface UpdateApplyResponse {
 export type UpdateRollbackStatus = 'rolled-back' | 'refused' | 'busy' | 'not-configured' | 'not-applicable';
 
 export interface UpdateRollbackArgs {
+  /** Echo the reviewed installation's commit id. A subsequent installation,
+   * even of the same version, must get its own review. */
+  expected_commit_id?: string;
   /** Caller-reserved receipt, known before the request leaves. Current servers
    *  validate freshness and use it as the `rolled_back` ledger id; older servers
    *  ignore it and their reply remains authoritative. */

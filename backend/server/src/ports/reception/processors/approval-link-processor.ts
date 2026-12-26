@@ -156,7 +156,7 @@ const isAffirmativeOutcome = (wire: string): boolean => {
 
 /** Render the wire string into the user-facing response line that lands
  *  in the commitment statement + the notify summary. */
-const describeOutcome = (wire: string): string => {
+const describeOutcome = (wire: string, options: ApprovalLinkConfig['options']): string => {
   const { head, rest } = splitOutcome(wire);
   switch (head) {
     case 'approve':
@@ -166,7 +166,8 @@ const describeOutcome = (wire: string): string => {
     case 'confirm':
       return rest === 'yes' ? 'Confirmed attendance' : 'Declined attendance';
     case 'pick':
-      return `Selected option: ${rest}`;
+      // 2026-12-26 — in the words the visitor picked, as their own receipt says it: the owner read "Selected option: opt_b".
+      return `Selected option: ${options?.find(({ id }) => id === rest)?.label || rest}`;
     case 'answer':
       return rest.length > 0 ? `Answered: ${rest}` : 'Answered';
     default:
@@ -285,7 +286,7 @@ export const createApprovalLinkSubmissionProcessor = (
           });
 
           const affirmative = isAffirmativeOutcome(outcomeWire);
-          const outcomeSummary = describeOutcome(outcomeWire);
+          const outcomeSummary = describeOutcome(outcomeWire, config.options);
           const onApprove = config.on_action.on_approve_action;
           let createdCommitmentId: string | undefined;
 

@@ -74,7 +74,7 @@ export const readAiAutomationPriceField = (key: string | null): AiAutomationPric
 export type AiAutomationPriceSettingPick = AiAutomationPriceInput | 'value';
 
 export interface PriceEmailChoices {
-  readonly emails: readonly (AiAutomationPriceEmailRef & { readonly from: string; readonly subject: string })[];
+  readonly emails: readonly (AiAutomationPriceEmailRef & { readonly from: string; readonly sender_name?: string; readonly subject: string })[];
   readonly warnings: readonly string[];
 }
 
@@ -332,7 +332,7 @@ const mailMarkup = (line: AiAutomationPriceLine, mail: PriceMail, locked: boolea
   const options = mail.emails.map(row => {
     const key = emailKey(row);
     const selected = mail.selected && emailKey(mail.selected) === key ? ' selected' : '';
-    return `<option value="${e(key)}"${selected}>${e(row.subject || '(No subject)')} — ${e(row.from)} (${e(row.slug)})</option>`;
+    return `<option value="${e(key)}"${selected}>${e(row.subject || '(No subject)')} — ${e(row.sender_name || row.from)} (${e(row.slug)})</option>`;
   });
   return `<label class="automation-ai-model">Find an email
     <input type="search" maxlength="240" autocomplete="off" ${field(line, { kind: 'search' })} value="${e(mail.query)}"${disabled}></label>

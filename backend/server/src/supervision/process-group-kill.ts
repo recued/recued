@@ -28,7 +28,7 @@ const isSafeLeaderPid = (pid: number): boolean =>
 
 const taskkillTree = (pid: number): void => {
   try {
-    const child = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    const child = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     child.on('error', () => { /* taskkill unavailable — best-effort */ });
   } catch {
     /* synchronous spawn failure / process already gone — best-effort */

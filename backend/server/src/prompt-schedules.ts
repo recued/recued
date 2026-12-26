@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { isChatModelSourceId, type ChatModelHint, type ChatModelRoutingLayer, type ChatModelSourceId } from '@recued/contracts';
+import { isPromptModelIssue, isPromptScheduleModel, type ChatModelHint, type ChatModelRoutingLayer, type ChatModelSourceId, type PromptScheduleModel } from '@recued/contracts';
 import { RpcError, readReminderEventReference, type CalendarFollowUpPromptAnchor, type CalendarFollowUpPromptIssue,
   type PromptSchedule, type PromptScheduleInput,
   type PromptScheduleTarget, type PromptScheduleUpdate, type ScheduledPromptOrigin,
@@ -9,12 +9,13 @@ import { nextCronMatch } from '@recued/scheduler';
 import { encodeChatContentForStorage, decodeChatContentFromStorage,
   type ChatKeyProvider, type ChatStore } from './storage/chat-store.js';
 import type { ChatTurnQueue } from './chat-turn-queue.js';
-import type { ChatOrchestrator, ChatBroadcastEmitter, BroadcastChatEvent } from './chat-orchestrator.js';
-import { readPromptScheduleOutcome, promptScheduleWorkStamp, scheduleTurnSql } from './prompt-schedule-outcome.js';
+import type { ChatOrchestrator, ChatBroadcastEmitter, BroadcastChatEvent, ChatTurnInput } from './chat-orchestrator.js';
+import { readPromptRunOutcome, readPromptScheduleOutcome, promptScheduleWorkStamp, scheduleTurnSql } from './prompt-schedule-outcome.js';
 import { ensureHeldResultSchema } from './storage/chat-held-result-store.js';
 import { resolvePromptScheduleTiming, previewPromptScheduleTiming } from './prompt-schedule-timing.js';
-import { createPromptScheduleHealthStore, currentPromptQueueIssue, type PromptScheduleQueueFailure, type PromptScheduleFailureSignal } from './prompt-schedule-health.js';
-import { ensurePromptScheduleDoneTables } from './prompt-schedule-done.js';
+import { createPromptScheduleHealthStore, currentPromptQueueIssue, type PromptScheduleQueueFailure, type PromptScheduleFailureNotice, type PromptScheduleFailureSignal } from './prompt-schedule-health.js';
+import { readPromptScheduleFailedAction } from './prompt-schedule-failed-action.js';
+import { ensurePromptScheduleDoneTables, promptScheduleTellsRun } from './prompt-schedule-done.js';
 import { createPromptScheduleSkipClock } from './prompt-schedule-skip.js';
 import { createPromptScheduleBulk, type PromptScheduleMutationHooks } from './prompt-schedule-bulk.js';
 import { createPromptSchedulePause } from './prompt-schedule-pause.js';
@@ -63,6 +64,15 @@ const text = (value: unknown, name: string, max: number): string => {
 };
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 
+/** D-344 — a slot's current speed, read as a turn starts. The saved choice owns the pin. */
+export type ModelPrefFor = (source_id: ChatModelSourceId) => { current: ChatModelRoutingLayer; model_hint?: ChatModelHint };
+/** The model a scheduled prompt or a goal (D-419) was given, as Chat's picker sends one; none is Chat's own default. A slot
+ *  stays pinned after it is removed: the default resolver can drop a stale pin, which could spend from another account. */
+export const chosenModelPref = (chosen: PromptScheduleModel | undefined, prefFor: ModelPrefFor | undefined): ChatTurnInput['model_pref'] =>
+  (chosen === undefined ? undefined
+    : chosen === 'account_pool' ? { current: 'byok', model_hint: 'fast' }
+      : { ...(prefFor?.(chosen) ?? { current: chosen === 'free_pool' ? 'free_pool' as const : 'byok' as const }), source_id: chosen });
+
 /** Uses the existing chat queue and cron clock. No second agent or execution store. */
 export const createPromptSchedules = (deps: {
   db: Database.Database; store: ChatStore; queue: ChatTurnQueue;
@@ -71,11 +81,10 @@ export const createPromptSchedules = (deps: {
   broadcast?: ChatBroadcastEmitter | undefined; now?: () => number;
   recordChange?: (action: string, id: string, revision: number) => void;
   readPlans: (session: string, turn: string) => Promise<ReadonlyArray<import('@recued/contracts').ChatPlanRecord>>;
-  /** D-344 slice D — the turn's model preference for a schedule's model, as the chat's picker sends
-   *  it, read against the live configuration when the run starts. Absent: the schedule's model is kept
-   *  but its runs take the chat's default. */
-  modelPrefFor?: (source_id: ChatModelSourceId) => { current: ChatModelRoutingLayer; model_hint?: ChatModelHint;
-    source_id?: ChatModelSourceId };
+  hasAccountPool?: () => boolean;
+  modelPrefFor?: ModelPrefFor;
+  /** An installed recipe's name (`recipeToolTitle`), for the notice of an action that failed. */
+  recipeTitle?: (recipe_ref: string) => string | undefined;
 }) => {
   const { db, store, queue } = deps;
   const now = deps.now ?? Date.now;
@@ -199,11 +208,35 @@ export const createPromptSchedules = (deps: {
         calendar_issue: calendarState && calendarState !== 'started' ? calendarState : undefined } : {}) };
   };
   const runs = createPromptScheduleRuns({ db, get, decode, readPlans: deps.readPlans });
+  type StoredRoute = { model_routing_layer: string | null; model_routing_source_id: string | null };
+  const conversationChoice = (row: StoredRoute): PromptSchedule['chat_model_override'] =>
+    row.model_routing_layer === null ? undefined : row.model_routing_layer === 'free_pool' ? 'free_pool'
+      : row.model_routing_source_id === 'slot_1' || row.model_routing_source_id === 'slot_2' ? row.model_routing_source_id : 'automatic';
+  const routingJoin = `FROM chat_prompt_schedules s
+    LEFT JOIN chat_sessions c ON c.session_id=s.session_id AND c.model_routing_overridden=1`;
+  /** Owner-only change preview, including managed prompts. Read the saved
+   * title and choice without loading turn history, plans or tool results. */
+  const modelRoutes = async () => {
+    const rows = db.prepare(`SELECT s.schedule_id, s.session_id, s.payload, s.enabled,
+      c.model_routing_layer, c.model_routing_source_id ${routingJoin} ORDER BY s.rowid DESC`)
+      .all() as Array<StoredRoute & Pick<Row, 'schedule_id' | 'session_id' | 'payload' | 'enabled'>>;
+    return Promise.all(rows.map(async row => {
+      const { title, model_source_id } = await decode<PromptSchedule>(row.payload, row.session_id, row.schedule_id);
+      return { title, enabled: row.enabled === 1, model_source_id, chat_model_override: conversationChoice(row) };
+    }));
+  };
   // A managed schedule is its owner's to show: every list but the owner's leaves it out.
   const list = async (session?: string, access: PromptScheduleOwnerAccess = {}): Promise<PromptSchedule[]> => {
-    const ids = db.prepare(`SELECT schedule_id FROM chat_prompt_schedules${session ? ' WHERE session_id=?' : ''} ORDER BY rowid DESC`)
-      .all(...(session ? [session] : [])) as Array<{ schedule_id: string }>;
-    const schedules = await Promise.all(ids.map(r => get(r.schedule_id)));
+    const ids = db.prepare(`SELECT s.schedule_id, c.model_routing_layer, c.model_routing_source_id
+      ${routingJoin} ${session ? 'WHERE s.session_id=?' : ''} ORDER BY s.rowid DESC`)
+      .all(...(session ? [session] : [])) as Array<StoredRoute & { schedule_id: string }>;
+    const schedules = await Promise.all(ids.map(async r => {
+      const schedule = await get(r.schedule_id);
+      // Only the editor needs this read-time override. Never persist it in an occurrence.
+      const override = conversationChoice(r);
+      if (override) schedule.chat_model_override = override;
+      return schedule;
+    }));
     return access.managed ? schedules : schedules.filter(schedule => schedule.managed_by === undefined);
   };
   const validate = (raw: unknown, allowPast = false): PromptScheduleInput => {
@@ -213,10 +246,10 @@ export const createPromptSchedules = (deps: {
     const { title: _title, prompt: _prompt, creation_id: _creation, notify_on_done: notify, model_source_id: model, ...timing } = args;
     if (notify !== undefined && typeof notify !== 'boolean') return bad('Notify when done must be true or false.');
     // D-344 slice D — the model its runs use: a slot, the free pool, or `null` for the chat's default.
-    if (model !== undefined && model !== null && !isChatModelSourceId(model)) return bad('Model must be slot_1, slot_2, free_pool or null.');
+    if (model !== undefined && model !== null && !isPromptScheduleModel(model)) return bad('Model must be slot_1, slot_2, free_pool, account_pool or null.');
     return { title, prompt, ...resolvePromptScheduleTiming(timing, now(), allowPast).timing,
       ...(notify !== undefined ? { notify_on_done: notify } : {}),
-      ...(isChatModelSourceId(model) ? { model_source_id: model } : {}) };
+      ...(isPromptScheduleModel(model) ? { model_source_id: model } : {}) };
   };
   const next = (input: PromptScheduleInput): number | null => input.mode === 'one_shot'
     ? Date.parse(input.run_at!) : nextCronMatch(input.cron_expression!.split(' '), Math.floor(now() / 60000) * 60000 + 60000, undefined, input.time_zone);
@@ -472,11 +505,13 @@ export const createPromptSchedules = (deps: {
     assertActive();
     // D-341 slice B3 — the version of the text this occurrence runs, from its own snapshot: a
     // pre-approval for an edited prompt never covers a run of the old one, nor the other way round.
-    const origin: ScheduledPromptOrigin = { schedule_id: saved.schedule_id, occurrence_id: key,
+    const origin: ScheduledPromptOrigin = {
+      ...(saved.model_source_id === 'account_pool' ? { account_pool: true as const } : {}),
+      schedule_id: saved.schedule_id, occurrence_id: key,
       revision: occurrence.revision, due_at: occurrence.due_at, cron: saved.cron_expression ?? 'one_shot',
       ...(manual ? { trigger: 'manual' as const } : {}), prompt_sha256: await promptVersionOf(saved.prompt) };
     // D-344 slice D — the schedule's model, as the chat's picker sends one; else the chat's default.
-    const model_pref = saved.model_source_id && deps.modelPrefFor ? deps.modelPrefFor(saved.model_source_id) : undefined;
+    const model_pref = chosenModelPref(saved.model_source_id || undefined, deps.modelPrefFor);
     let calendarRefs: import('@recued/contracts').ChatCalendarRef[] | undefined;
     if (saved.calendar_follow_up) {
       const anchor = saved.calendar_follow_up;
@@ -596,6 +631,11 @@ export const createPromptSchedules = (deps: {
         // D-338 — an owned run with nothing to do is not queued: no model call, nothing written in
         // its conversation. The clock moves on as if it had run. A run already admitted is kept.
         const gate = !admitted && saved.managed_by !== undefined && saved.mode === 'recurring' ? runGates.get(saved.managed_by) : undefined;
+        // 2026-12-16 (the pursuits demo's fifth year: "Your day" said its suggestions did not start) — a gated clock moves on
+        //   from the occurrence it took or skipped, never from the time this pass got there: the gate's reads can outlast a
+        //   later occurrence (a server woken just before its stream's time), which `now()` would step over, and the message
+        //   waiting for it waits for nothing. One it then lags is gated as the latest of them on the next pass (below).
+        const gated = saved.managed_by !== undefined && saved.mode === 'recurring' && runGates.has(saved.managed_by);
         // 2026-12-01 — a gated clock later occurrences have passed too is gated as the latest of them
         // (`currentOccurrence`), whose day its owner decides by: moved there, it is taken again in this pass.
         if (gate) {
@@ -619,7 +659,7 @@ export const createPromptSchedules = (deps: {
               const current = row(before.schedule_id);
               if (closed() || !current || current.revision !== before.revision || current.enabled !== 1 || current.next_run_at !== before.next_run_at) return;
               db.prepare('UPDATE chat_prompt_schedules SET next_run_at=? WHERE schedule_id=?')
-                .run(nextCronMatch(saved.cron_expression!.split(' '), now() + 60000, undefined, saved.time_zone), before.schedule_id);
+                .run(nextCronMatch(saved.cron_expression!.split(' '), before.next_run_at! + 60000, undefined, saved.time_zone), before.schedule_id);
             }).immediate();
             continue;
           }
@@ -664,7 +704,7 @@ export const createPromptSchedules = (deps: {
           if (!current || current.revision !== before.revision || current.enabled !== 1) {
             cancelQueued(before.schedule_id); return;
           }
-          const nextAt = saved.mode === 'one_shot' ? null : nextCronMatch(saved.cron_expression!.split(' '), now() + 60000, undefined, saved.time_zone);
+          const nextAt = saved.mode === 'one_shot' ? null : nextCronMatch(saved.cron_expression!.split(' '), (gated ? at : now()) + 60000, undefined, saved.time_zone);
           db.prepare('UPDATE chat_prompt_schedules SET enabled=?, next_run_at=? WHERE schedule_id=?')
             .run(saved.mode === 'one_shot' ? 0 : 1, nextAt, before.schedule_id);
         }).immediate();
@@ -693,14 +733,21 @@ export const createPromptSchedules = (deps: {
   // Raw recovery metadata is only a hint: a verified local receipt can prove
   // that an action completed even while its stored execution status is unknown.
   const isFailureCurrent = async (signal: PromptScheduleFailureSignal): Promise<boolean> => {
+    // A lookup that failed in a run whose answer is sent: the answer tells it.
+    if (signal.source_kind === 'tool' && store.toolCalls?.get(signal.source_id)?.only_read) return !promptScheduleTellsRun(db, signal.schedule_id, signal.turn_id);
     if (signal.source_kind !== 'plan') return true;
     const record = (await deps.readPlans(signal.session_id, signal.turn_id)).find(value => value.plan.plan_id === signal.source_id);
     return record?.execution?.status === 'failed' || record?.execution?.status === 'unknown';
   };
+  /** 2026-12-25 — the action a failure notice is about, and why it failed (`prompt-schedule-failed-action.ts`). */
+  const failedAction = (notice: PromptScheduleFailureNotice) => readPromptScheduleFailedAction(notice,
+    notice.failure_key === null ? undefined : health.signal(notice.failure_key), { store, readPlans: deps.readPlans, recipeTitle: deps.recipeTitle });
   const recordFailure = (event: BroadcastChatEvent): void => {
     if (event.kind === 'chat.transparency' && event.event && typeof event.event === 'object'
       && 'kind' in event.event && event.event.kind === 'engine.decoder_unavailable'
-      && health.recordTurnFailure(event.session_id, event.turn_id)) announce(event.session_id);
+      && health.recordTurnFailure(event.session_id, event.turn_id,
+        'scheduled_model_issue' in event.event && isPromptModelIssue(event.event.scheduled_model_issue)
+          ? event.event.scheduled_model_issue : null)) announce(event.session_id);
   };
   /** D-341 slice B3 — a scheduled prompt as its pre-approvals name it: its title, and the version
    *  of its text now (`promptVersionOf`). Null once removed. */
@@ -710,14 +757,17 @@ export const createPromptSchedules = (deps: {
     const saved = await decode<PromptSchedule>(found.payload, found.session_id, id);
     return { title: saved.title, prompt_sha256: await promptVersionOf(saved.prompt) };
   };
-  return { list, get, create, update, control, bulk, runNow, previewSkip, changeSkip, runs, previewPause: pauseClock.preview, pauseUntil: pauseClock.change, tick, beforeDeleteSession, isFailureCurrent, recordFailure,
-    promptVersion, forEvent,
+  return { list, get, create, update, control, bulk, runNow, previewSkip, changeSkip, runs, previewPause: pauseClock.preview, pauseUntil: pauseClock.change, tick, beforeDeleteSession, isFailureCurrent, failedAction, recordFailure,
+    promptVersion, forEvent, modelRoutes,
+    /** How a run came out, with the turns that carried its conversation on (`readPromptRunOutcome`). */
+    runOutcome: (schedule: Pick<PromptSchedule, 'schedule_id' | 'session_id'>, run_turn_id: string) =>
+      readPromptRunOutcome(db, schedule, run_turn_id, deps.readPlans),
     setCalendarReader: (reader: CalendarReminderReader | undefined): void => { calendar = reader; },
     setRunGate: (owner: 'agenda', gate: PromptScheduleRunGate | undefined): void => {
       if (gate) runGates.set(owner, gate); else runGates.delete(owner);
     },
     heldNoticeIds: health.heldNoticeIds,
     preview: (raw: unknown) => ({ ...previewPromptScheduleTiming(raw, now()), notify_on_done_available: true as const,
-      model_choice_available: true as const }) };
+      model_choice_available: true as const, ...(deps.hasAccountPool?.() ? { account_pool_available: true as const } : {}) }) };
 };
 export type PromptSchedules = ReturnType<typeof createPromptSchedules>;

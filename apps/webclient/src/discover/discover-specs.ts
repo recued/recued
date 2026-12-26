@@ -28,6 +28,19 @@ import {
   type DiscoverSpec,
 } from './discover-model.js';
 import type { CatalogPackRow, CatalogRecipeRow } from './catalog-client.js';
+import type { PackServiceKind } from '@recued/contracts';
+
+/** A pack's type, as Discover names it on a badge or a filter. A type the page doesn't know shows as it is. */
+export const SERVICE_KIND_LABEL: Readonly<Record<string, string>> = {
+  entity_platform: 'Platform',
+  tool_function: 'Tools',
+  cli: 'CLI',
+  channel_door: 'Channel',
+  ai_connection: 'AI connection',
+  mcp_door: 'MCP server',
+  storage: 'Storage',
+  workflow: 'Workflow',
+} satisfies Record<PackServiceKind, string>;
 
 /** Score bump applied to certified-publisher rows on the `popular` sort. Worth
  *  about 50 installs — a soft nudge, not a hard pin.

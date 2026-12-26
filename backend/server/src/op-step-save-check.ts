@@ -50,6 +50,7 @@ import {
   parseOpId,
   uncoveredOpDependencies,
 } from '@recued/contracts';
+import { REFERENCE_READS_NOTHING, type ValidationIssue } from '@recued/recipes';
 
 /** The canonical-convention vocab the dispatch lowering validates against
  *  (`lowerCanonicalConventionOpStep` family check + the resolver's verb check).
@@ -76,6 +77,13 @@ export interface OpStepSaveCheck {
    *  pack resolves at dispatch iff installed). */
   warnings: string[];
 }
+
+/** What a save says of a recipe it keeps all the same (`op_warnings`): each reference that is empty on every run, once,
+ *  then the op-step advisories. `issues` are `parseRecipe`'s. */
+export const saveAdvisories = (issues: readonly ValidationIssue[], opWarnings: readonly string[]): string[] => [
+  ...new Set(issues.filter((issue) => issue.code === REFERENCE_READS_NOTHING).map((issue) => issue.message)),
+  ...opWarnings,
+];
 
 /** Validate the op-steps of an inline-authored recipe at the save boundary.
  *  Pure — never throws; the caller decides how `errors` / `warnings` surface

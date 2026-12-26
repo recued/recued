@@ -368,7 +368,7 @@ describe('packs panel — detail (marketplace resolve + install/uninstall)', () 
     // answer about a pack with plenty to change. Loading and empty are different
     // facts and must not share a sentence.
     const whileResolving = text(host);
-    expect(whileResolving).toContain('Loading this Pack’s operations');
+    expect(whileResolving).toContain('Loading this Pack’s actions');
     expect(whileResolving).not.toContain('nothing to change here');
 
     land();
@@ -377,7 +377,7 @@ describe('packs panel — detail (marketplace resolve + install/uninstall)', () 
 
     // Backfilled in place, and the loading state is gone — it was a state, not a
     // permanent label.
-    expect(text(host)).not.toContain('Loading this Pack’s operations');
+    expect(text(host)).not.toContain('Loading this Pack’s actions');
   });
 
   it('D-333 — says what a recipe writes to use the pack', async () => {
@@ -675,7 +675,7 @@ describe('packs panel — detail (marketplace resolve + install/uninstall)', () 
     await tick();
     expect(findByAttrValue(host, PACKS_DETAIL_KITCHEN_EDIT_ATTR, 'mkt-pack')).toBeNull();
     const button = findByAttrValue(host, PACKS_DETAIL_KITCHEN_COPY_ATTR, 'mkt-pack');
-    expect(text(host)).toContain('Your copy takes this pack\'s operations and data fields. Its recipes stay with this pack.');
+    expect(text(host)).toContain('Your copy takes this pack\'s actions and data fields. Its recipes stay with this pack.');
     button!.click();
     await tick();
     expect(copyPack).toHaveBeenCalledWith(withComposition);
@@ -825,7 +825,7 @@ describe('packs panel — detail (marketplace resolve + install/uninstall)', () 
     await tick();
     m.clickInstall('mkt-pack');
     await tick();
-    expect(text(findByAttr(host, PACKS_DIALOG_OPERATION_DIFF_ATTR)!)).toContain('acme.deal.create — Write · Ask');
+    expect(text(findByAttr(host, PACKS_DIALOG_OPERATION_DIFF_ATTR)!)).toContain('Create deal (acme.deal.create) — Write · Ask');
     expect(m.getDialogAccessTier()).toBe('write');
     // D-294 — and "Who may use it" at who has the pack now.
     expect(m.getDialogAudience()).toEqual({ owner: false, all_customers: true, all_other_contracts: false });

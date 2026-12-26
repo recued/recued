@@ -7,6 +7,7 @@ import { lastTimeStateText } from '../yours/last-time-words.js';
  * Yours → Episodes (P17). The once-only question that turns it on waits in the bell. */
 export interface LastTimePanelOptions {
   host: HTMLElement; document?: Document;
+  onUnavailable?: () => void;
   read: () => Promise<YoursLearningStatus>;
   save: (choice: 'on' | 'off') => Promise<unknown>;
 }
@@ -21,9 +22,9 @@ export const mountLastTimePanel = (opts: LastTimePanelOptions) => {
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, parent: HTMLElement = root) => {
     const value = doc.createElement(tag); if (text !== undefined) value.textContent = text; parent.appendChild(value); return value;
   };
-  node('h4', 'Last time');
-  node('p', 'Offers in your overview what you did around this date before, such as flowers before a yearly trip, and suggests yearly occasions and habits from what you did among your proposals in Yours. It reads only your own records.');
-  node('p', 'A kind of offer reaches your overview only once it has proved useful often enough, at a rate you accept in Yours → Episodes.');
+  node('h3', 'Last time');
+  node('p', 'Use your own records to suggest yearly occasions and habits in Yours and reminders in your overview, such as buying flowers before an annual trip.');
+  node('p', 'You choose how often a suggestion must prove useful in Yours → Episodes.');
   const state = node('p'); state.setAttribute('data-last-time-state', '');
   const choose = (label: string, choice: 'on' | 'off') => {
     const button = node('button', label); button.type = 'button'; button.dataset.lastTimeChoice = choice;
@@ -117,7 +118,12 @@ export const mountLastTimePanel = (opts: LastTimePanelOptions) => {
     catch (error) {
       if (disposed || ownGeneration !== generation) return;
       // A server without the read predates this panel: leave it out, as Yours does.
-      if (!status && classifyRpcError(error).code === 'unknown_method') { disposed = true; root.remove(); return; }
+      if (!status && classifyRpcError(error).code === 'unknown_method') {
+        disposed = true;
+        root.remove();
+        opts.onUnavailable?.();
+        return;
+      }
       readFailed = true; retry.hidden = false;
       say(classifyRpcError(error).copy, true);
     } finally {

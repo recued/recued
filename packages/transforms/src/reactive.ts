@@ -18,7 +18,7 @@
  *  Spec: D-115 §"Tier 2 transforms (starter set)".
  */
 
-import { runYieldIsTotalRefusal } from '@recued/contracts';
+import { runYieldIsTotalRefusal, wallClockAt } from '@recued/contracts';
 import type { TransformFn } from './types.js';
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -263,24 +263,22 @@ export const recipe_succeeded_since: TransformFn = (p) => {
 };
 
 /** Calendar-aware business-hours gate. True iff `now` falls inside
- *  the declared window:
+ *  the declared window, on the owner's clock:
  *    - `weekdays`  — array of 0 (Sunday) - 6 (Saturday). Absent = any day.
- *    - `start_hour`, `end_hour` — 0-23 range in the host's local TZ.
- *                                 Absent = any time of day.
+ *    - `start_hour`, `end_hour` — 0-23. Absent = any time of day.
  *
- *  Explicit TZ handling is out of scope for this pure transform —
- *  recipes that need cross-TZ gating pre-compute `now` in the target
- *  TZ and hand it in. */
-export const time_within_window: TransformFn = (p) => {
+ *  ⛔ It was the server's clock: on one in UTC, an email that came at four in
+ *  the afternoon in Los Angeles was out of hours (2026-12-22). */
+export const time_within_window: TransformFn = (p, ctx) => {
   const now = Number(p.now);
   if (!Number.isFinite(now)) return false;
-  const d = new Date(now);
+  const at = wallClockAt(now, ctx.timeZone);
   if (Array.isArray(p.weekdays)) {
     const allowed = p.weekdays.map((n) => Number(n));
-    if (!allowed.includes(d.getDay())) return false;
+    if (!allowed.includes(at.day)) return false;
   }
   if (isNum(p.start_hour) || isNum(p.end_hour)) {
-    const h = d.getHours();
+    const h = at.hour;
     const start = isNum(p.start_hour) ? p.start_hour : 0;
     const end = isNum(p.end_hour) ? p.end_hour : 24;
     if (h < start || h >= end) return false;

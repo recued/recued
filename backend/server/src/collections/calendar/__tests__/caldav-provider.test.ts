@@ -360,10 +360,12 @@ describe('parseRRuleString', () => {
     expect(p.count).toBe(5);
   });
 
-  it('parses BYDAY into weekday indices', () => {
-    const p = parseRRuleString('FREQ=WEEKLY;BYDAY=MO,WE,FR');
-    expect(p.byday).toBeInstanceOf(Set);
-    expect([...p.byday!].sort()).toEqual([1, 3, 5]);
+  it('parses BYDAY into weekdays, and which one of its month', () => {
+    expect(parseRRuleString('FREQ=WEEKLY;BYDAY=MO,WE,FR').byday.map((d) => d.weekday)).toEqual([1, 3, 5]);
+    expect(parseRRuleString('FREQ=MONTHLY;BYDAY=1MO,-1FR,SU').byday)
+      .toEqual([{ weekday: 1, nth: 1 }, { weekday: 5, nth: -1 }, { weekday: 0, nth: 0 }]);
+    // A week has no first Monday: some apps write one, and mean every Monday.
+    expect(parseRRuleString('FREQ=WEEKLY;BYDAY=1MO').byday).toEqual([{ weekday: 1, nth: 0 }]);
   });
 
   it('parses UNTIL into unix-ms', () => {
@@ -438,6 +440,69 @@ describe('expandRRule', () => {
       const dow = new Date(at).getUTCDay();
       expect([1, 3]).toContain(dow);
     }
+  });
+
+  // RFC 5545 §3.8.5.3's own examples: only the week's first day differs between the first two.
+  it.each([
+    ['19970805', 'FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO', ['08-05', '08-10', '08-19', '08-24']],
+    ['19970805', 'FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU', ['08-05', '08-17', '08-19', '08-31']],
+    ['19970902', 'FREQ=WEEKLY;INTERVAL=2;COUNT=8;WKST=SU;BYDAY=TU,TH', ['09-02', '09-04', '09-16', '09-18', '09-30', '10-02', '10-14', '10-16']],
+    ['19970901', 'FREQ=WEEKLY;INTERVAL=2;UNTIL=19971224T000000Z;WKST=SU;BYDAY=MO,WE,FR', ['09-01', '09-03', '09-05', '09-15', '09-17', '09-19',
+      '09-29', '10-01', '10-03', '10-13', '10-15', '10-17', '10-27', '10-29', '10-31', '11-10', '11-12', '11-14', '11-24', '11-26', '11-28',
+      '12-08', '12-10', '12-12', '12-22']],
+    // From a Wednesday, with no week start named: Monday's.
+    ['20270106', 'FREQ=WEEKLY;INTERVAL=2;COUNT=5;BYDAY=MO,WE', ['01-06', '01-18', '01-20', '02-01', '02-03']],
+  ])('counts every other week by calendar weeks: %s %s', (day, rule, dates) => {
+    const dtstart = Date.UTC(Number(day.slice(0, 4)), Number(day.slice(4, 6)) - 1, Number(day.slice(6)), 9);
+    const { instances } = expandRRule(dtstart, rule, [], { windowStart: dtstart, windowEnd: dtstart + 200 * 86_400_000 });
+    expect(instances.map((at) => new Date(at).toISOString().slice(5, 16))).toEqual(dates.map((date) => `${date}T09:00`));
+  });
+
+  // Months and years: RFC 5545 §3.8.5.3's own examples and dates, then what calendar apps write. Until 2026-12-23
+  // "the first Friday" was the start's day of each month.
+  it.each([
+    ['19970905', 'FREQ=MONTHLY;COUNT=10;BYDAY=1FR', '1997-09-05 1997-10-03 1997-11-07 1997-12-05 1998-01-02 1998-02-06 1998-03-06 1998-04-03 1998-05-01 1998-06-05'],
+    ['19970907', 'FREQ=MONTHLY;INTERVAL=2;COUNT=10;BYDAY=1SU,-1SU', '1997-09-07 1997-09-28 1997-11-02 1997-11-30 1998-01-04 1998-01-25 1998-03-01 1998-03-29 1998-05-03 1998-05-31'],
+    ['19970922', 'FREQ=MONTHLY;COUNT=6;BYDAY=-2MO', '1997-09-22 1997-10-20 1997-11-17 1997-12-22 1998-01-19 1998-02-16'],
+    ['19970928', 'FREQ=MONTHLY;BYMONTHDAY=-3', '1997-09-28 1997-10-29 1997-11-28 1997-12-29 1998-01-29 1998-02-26'],
+    ['19970930', 'FREQ=MONTHLY;COUNT=10;BYMONTHDAY=1,-1', '1997-09-30 1997-10-01 1997-10-31 1997-11-01 1997-11-30 1997-12-01 1997-12-31 1998-01-01 1998-01-31 1998-02-01'],
+    ['19970910', 'FREQ=MONTHLY;INTERVAL=18;COUNT=10;BYMONTHDAY=10,11,12,13,14,15', '1997-09-10 1997-09-11 1997-09-12 1997-09-13 1997-09-14 1997-09-15 1999-03-10 1999-03-11 1999-03-12 1999-03-13'],
+    ['19970902', 'FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13', '1998-02-13 1998-03-13 1998-11-13 1999-08-13 2000-10-13'],
+    ['19970904', 'FREQ=MONTHLY;COUNT=3;BYDAY=TU,WE,TH;BYSETPOS=3', '1997-09-04 1997-10-07 1997-11-06'],
+    ['19970929', 'FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2', '1997-09-29 1997-10-30 1997-11-27 1997-12-30 1998-01-29 1998-02-26 1998-03-30'],
+    ['20070115', 'FREQ=MONTHLY;BYMONTHDAY=15,30;COUNT=5', '2007-01-15 2007-01-30 2007-02-15 2007-03-15 2007-03-30'],
+    ['19970310', 'FREQ=YEARLY;INTERVAL=2;COUNT=10;BYMONTH=1,2,3', '1997-03-10 1999-01-10 1999-02-10 1999-03-10 2001-01-10 2001-02-10 2001-03-10 2003-01-10 2003-02-10 2003-03-10'],
+    ['19970519', 'FREQ=YEARLY;BYDAY=20MO', '1997-05-19 1998-05-18 1999-05-17'],
+    ['19970313', 'FREQ=YEARLY;BYMONTH=3;BYDAY=TH', '1997-03-13 1997-03-20 1997-03-27 1998-03-05 1998-03-12 1998-03-19 1998-03-26'],
+    ['19961105', 'FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8', '1996-11-05 2000-11-07 2004-11-02'],
+    // Exchange's first Monday, and the 31st and 29 February with nothing named: a month without the day has none.
+    ['20270104', 'FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1', '2027-01-04 2027-02-01 2027-03-01 2027-04-05'],
+    ['20270131', 'FREQ=MONTHLY', '2027-01-31 2027-03-31 2027-05-31 2027-07-31'],
+    ['20240229', 'FREQ=YEARLY;COUNT=2', '2024-02-29 2028-02-29'],
+    ['20270104', 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR', '2027-01-04 2027-01-05 2027-01-06 2027-01-07 2027-01-08 2027-01-11'],
+  ])('puts a repeat on the days it names: %s %s', (day, rule, dates) => {
+    const dtstart = Date.UTC(Number(day.slice(0, 4)), Number(day.slice(4, 6)) - 1, Number(day.slice(6)), 9);
+    const expected = dates.split(' ').map((date) => `${date}T09:00`);
+    const from = (windowStart: number) => expandRRule(dtstart, rule, [], { windowStart, windowEnd: dtstart + 4_000 * 86_400_000 })
+      .instances.map((at) => new Date(at).toISOString().slice(0, 16));
+    const all = from(dtstart);
+    expect(all.slice(0, expected.length)).toEqual(expected);
+    if (rule.includes('COUNT')) expect(all).toHaveLength(expected.length);
+    // The same dates when they are asked for from years after the start.
+    const later = dtstart + 1_500 * 86_400_000;
+    expect(from(later)).toEqual(all.filter((at) => Date.parse(`${at}Z`) >= later));
+  });
+
+  it('ends on an interval no calendar reaches, and reads a wrong one as every month', () => {
+    const dtstart = Date.UTC(2027, 0, 4, 9);
+    const dates = (rule: string) => expandRRule(dtstart, rule, [], { windowStart: dtstart, windowEnd: dtstart + 60 * 86_400_000 }).instances.length;
+    expect(dates('FREQ=MONTHLY;INTERVAL=99999999999')).toBe(1);
+    expect(dates('FREQ=MONTHLY;INTERVAL=-1')).toBe(3);
+  });
+
+  it.each(['FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO', 'FREQ=YEARLY;BYYEARDAY=100'])('shows only the start of a rule it cannot count: %s', (rule) => {
+    const dtstart = Date.UTC(2026, 3, 23);
+    expect(expandRRule(dtstart, rule, [], { windowStart: winStart, windowEnd: winEnd })).toEqual({ instances: [dtstart], partial: true });
   });
 
   it('unknown FREQ returns partial=true and dtstart-only', () => {

@@ -1,3 +1,5 @@
+import { isLoweredFrom } from './lowered-call.js';
+
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 /** A dotted legacy diagnostic cannot identify which operation owns a prefix.
  * Include every lowered name, even malformed/dangling bindings, before joining. */
@@ -20,7 +22,7 @@ export const graphqlIssueLocations = (operations: unknown, executes: unknown, ca
   const add = (code: string, path: string, target: string) => { const key = JSON.stringify([code, path]); candidates.set(key, [...(candidates.get(key) ?? []), target]); };
   for (const [index, row] of operations.entries()) {
     if (!object(row) || typeof row.op !== 'string' || !object(row.bind) || row.bind.kind !== 'graphql'
-      || counts.get(row.op) !== 1 || !Object.hasOwn(executes, row.op) || executes[row.op] !== row.bind) continue;
+      || counts.get(row.op) !== 1 || !Object.hasOwn(executes, row.op) || !isLoweredFrom(executes[row.op], row.bind)) continue;
     for (const field of ['operation_type', 'query', 'endpoint_path', 'result_data_path']) {
       if (!uniqueLegacyOwner(bindingNames, row.op + '.' + field, row.op)) continue;
       add('CATALOG_BINDING_INVALID', 'surfaces.api.executes.' + row.op + '.' + field, 'operations[' + index + '].bind.' + field);

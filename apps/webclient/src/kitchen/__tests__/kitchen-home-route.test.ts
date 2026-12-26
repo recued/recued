@@ -10,7 +10,7 @@ const work = (over: Partial<KitchenWorkItem>): KitchenWorkItem => ({
   updated_at: NOW - 120_000, from: 'Kitchen', ready: true, problems: 0, ...over,
 });
 const pack = (over: Partial<IngredientDraftSummary>): IngredientDraftSummary => ({
-  draft_id: 'p1', title: 'Bookings', slug: 'bookings', surface: null, operation_count: 2,
+  draft_id: 'p1', revision: 'v1', title: 'Bookings', slug: 'bookings', surface: null, operation_count: 2,
   created_at: NOW - 7_200_000, updated_at: NOW - 3_600_000, ...over,
 });
 const rows = (root: FakeEl): FakeEl[] => allOf(root).filter((el) => el.attrs.has(KITCHEN_HOME_ITEM_ATTR));
@@ -22,7 +22,7 @@ const mount = (over: {
 } = {}) => {
   const root = new FakeEl('main');
   const discardWork = vi.fn(async () => ({ discarded: true }));
-  const discardPack = vi.fn(async () => ({ ok: true }));
+  const discardPack = vi.fn(async () => ({ ok: true as const, deleted: true }));
   mountKitchenHomeRoute({
     root: root as unknown as HTMLElement,
     listWork: over.listWork ?? (async () => ({ items: over.items ?? [] })),
@@ -44,7 +44,7 @@ describe('Kitchen home (D-333)', () => {
     expect(byText(root, 'a', 'Packs').getAttribute('href')).toBe('#packs');
     await settle();
     expect(statusOf(root)).toBe('Nothing in progress.');
-    expect(allOf(root).some((el) => el.tag === 'h2')).toBe(false);
+    expect(rows(root)).toHaveLength(0);
   });
 
   it('lists work in progress from every origin, newest first, by what it is and who started it', async () => {
@@ -63,8 +63,8 @@ describe('Kitchen home (D-333)', () => {
     expect(listed[1]!.textContent).toContain('New pack · edited 1 h ago');
     expect(listed[2]!.textContent).toContain('From VS Code · edited yesterday');
     expect(listed[2]!.textContent).toContain('3 problems to fix');
-    expect(byText(listed[0]!, 'a', 'Continue').getAttribute('href')).toBe('#kitchen/import/w1');
-    expect(byText(listed[1]!, 'a', 'Continue').getAttribute('href')).toBe('#kitchen/pack/p1');
+    expect(allOf(listed[0]!).find(el => el.tag === 'a')!.getAttribute('href')).toBe('#kitchen/import/w1');
+    expect(allOf(listed[1]!).find(el => el.tag === 'a')!.getAttribute('href')).toBe('#kitchen/pack/p1');
   });
 
   it('labels a draft of changes to an installed pack', async () => {
@@ -72,7 +72,7 @@ describe('Kitchen home (D-333)', () => {
     await settle();
     const [row] = rows(root);
     expect(row!.textContent).toContain('Changes to your pack · edited 1 h ago');
-    expect(byText(row!, 'a', 'Continue').getAttribute('href')).toBe('#kitchen/pack/p2');
+    expect(allOf(row!).find(el => el.tag === 'a')!.getAttribute('href')).toBe('#kitchen/pack/p2');
   });
 
   it('continues changes to a saved recipe on the recipe itself', async () => {
@@ -80,7 +80,7 @@ describe('Kitchen home (D-333)', () => {
     await settle();
     const [row] = rows(root);
     expect(row!.textContent).toContain('Changes to your recipe · edited 2 min ago');
-    expect(byText(row!, 'a', 'Continue').getAttribute('href')).toBe('#kitchen/recipe/daily-brief');
+    expect(allOf(row!).find(el => el.tag === 'a')!.getAttribute('href')).toBe('#kitchen/recipe/daily-brief');
   });
 
   it('discards an item from either store after confirming, and says when nothing is left', async () => {
@@ -91,7 +91,7 @@ describe('Kitchen home (D-333)', () => {
     expect(discardWork).toHaveBeenCalledWith('w1', 3);
     byText(rows(root)[0]!, 'button', 'Discard').click();
     await settle();
-    expect(discardPack).toHaveBeenCalledWith('p1');
+    expect(discardPack).toHaveBeenCalledWith('p1', 'v1');
     expect(rows(root)).toHaveLength(0);
     expect(statusOf(root)).toBe('Nothing in progress.');
   });
@@ -109,6 +109,36 @@ describe('Kitchen home (D-333)', () => {
     const { root } = mount({ listWork: async () => { throw rpcError('unknown_method'); }, drafts: [pack({})] });
     await settle();
     expect(rows(root).map((row) => row.attrs.get(KITCHEN_HOME_ITEM_ATTR))).toEqual(['pack:p1']);
+  });
+
+  it('leaves an older pack available to continue without offering an unguarded discard', async () => {
+    const { revision: _, ...legacy } = pack({});
+    const { root } = mount({ drafts: [legacy] });
+    await settle();
+    const row = rows(root)[0]!;
+    expect(allOf(row).find(el => el.tag === 'a')?.getAttribute('href')).toBe('#kitchen/pack/p1');
+    expect(allOf(row).some(el => el.tag === 'button')).toBe(false);
+  });
+
+  it('rechecks a lost discard reply using just the affected list without repeating the mutation', async () => {
+    const root = new FakeEl('main');
+    const listWork = vi.fn(async () => ({ items: [work({})] }));
+    const listPacks = vi.fn().mockResolvedValueOnce({ drafts: [pack({})] }).mockResolvedValue({ drafts: [] });
+    const discardPack = vi.fn(async () => { throw rpcError('timeout'); });
+    mountKitchenHomeRoute({
+      root: root as unknown as HTMLElement, document: fakeDocument(), confirm: () => true,
+      listWork, listPacks, discardPack, discardWork: vi.fn(),
+    });
+    await settle();
+    byText(rows(root)[1]!, 'button', 'Discard').click();
+    await settle();
+    byText(rows(root)[1]!, 'button', 'Discard').click();
+    byText(root, 'button', 'Check status').click();
+    await settle();
+    expect(rows(root).map(row => row.getAttribute(KITCHEN_HOME_ITEM_ATTR))).toEqual(['work:w1']);
+    expect(listWork).toHaveBeenCalledTimes(1);
+    expect(listPacks).toHaveBeenCalledTimes(2);
+    expect(discardPack).toHaveBeenCalledTimes(1);
   });
 
   it('words the age coarsely', () => {

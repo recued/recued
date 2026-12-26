@@ -4,14 +4,16 @@ import { normalizeMailSend } from './mail-compose/normalize.js';
 import { MAIL_MESSAGE_SUBJECT_MAX } from './mail.js';
 import { PREAPPROVAL_LIMITS, parsePreapprovalJson, type PreapprovalJson } from './preapproval.js';
 import { parseMailFollowUpPreference } from './mail-follow-up-send.js';
+import { hasUnknownFollowUpFields } from './mail-follow-up-fields.js';
 import { normalizeMailReplyMessageId } from './mail-compose/message.js';
+import { approvalFieldLabel } from './ask-detail-label.js';
 
 export type MailDraftContent = Record<string, PreapprovalJson> & {
   sender_mail_instance: string; to: string[]; subject: string; body: string; body_format: 'text' | 'html';
 };
 /** Local draft preferences are not arguments to the send recipe. */
 export const mailDraftRecipeConfig = (content: MailDraftContent): Record<string, PreapprovalJson> => {
-  const { follow_up: _preference, ...message } = content;
+  const { follow_up: _preference, undo_send: _tick, ...message } = content;
   return message;
 };
 export interface MailDraft {
@@ -42,10 +44,26 @@ export const parseMailDraftId = (value: unknown): string => typeof value === 'st
   && /^mad_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value) ? value : bad('Invalid saved draft ID.');
 const revision = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
   ? value : bad('The current draft revision is required.');
+const contentFields = [
+  'sender_mail_instance', 'to', 'cc', 'bcc', 'subject', 'body', 'body_format',
+  'in_reply_to', 'references', 'reply_to', 'reconciliation_id', 'attachments', 'follow_up', 'undo_send',
+];
+export const hasUnknownMailDraftFields = (content: Record<string, unknown>): boolean =>
+  Object.keys(content).some(key => !contentFields.includes(key)) || hasUnknownFollowUpFields(content.follow_up);
 const parseContent = (value: unknown, stored: boolean): MailDraftContent => {
-  const raw = object(value, ['sender_mail_instance', 'to', 'cc', 'bcc', 'subject', 'body', 'body_format',
-    'in_reply_to', 'references', 'reply_to', 'reconciliation_id', 'attachments', 'follow_up']);
-  parsePreapprovalJson(raw);
+  const raw = object(value, contentFields);
+  try { parsePreapprovalJson(raw); }
+  catch (error) {
+    // Give a misspelled preference the same refusal when its setting resolved to undefined.
+    if (hasUnknownFollowUpFields(raw.follow_up)) parseMailFollowUpPreference(raw.follow_up);
+    // A recipe reference can resolve to undefined, also inside a list or a group.
+    // Say which field failed without quoting any part of the message.
+    for (const [key, field] of Object.entries(raw)) {
+      try { parsePreapprovalJson(field, 1); }
+      catch { bad(`The draft needs a value for ${approvalFieldLabel(key)}.`); }
+    }
+    throw error;
+  }
   if (raw.body_format !== undefined && raw.body_format !== 'text' && raw.body_format !== 'html') bad('Body format must be text or html.');
   const normalized = normalizeMailSend(raw, stored ? { storedRecipients: true } : {});
   if (normalized.subject.length > MAIL_MESSAGE_SUBJECT_MAX) bad('The draft subject is too long.');
@@ -65,6 +83,9 @@ const parseContent = (value: unknown, stored: boolean): MailDraftContent => {
     }
     if (durable.length) content.attachments = durable;
   }
+  // The owner's tick for "Give me 20 seconds to undo sending". It says how their window sends the draft, never that it may go.
+  if (raw.undo_send !== undefined && typeof raw.undo_send !== 'boolean') bad('Undo Send must be on or off.');
+  if (raw.undo_send === true) content.undo_send = true;
   if (new TextEncoder().encode(JSON.stringify(content)).length > PREAPPROVAL_LIMITS.plan_bytes) bad('The saved draft is too large for review.');
   return content;
 };

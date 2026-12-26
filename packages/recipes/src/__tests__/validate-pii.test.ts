@@ -193,13 +193,21 @@ describe('validateRecipePii', () => {
         { id: 'mails', ingredient: 'mail-list' },
         // ai-prompt has no llm.pii_fields.
         { id: 'prompt', ingredient: 'ai-prompt', pii_fields: ['subject'], input: { 'llm.prompt': '{{step.mail}}' } },
-        // A list inside llm.data, not a batch call: no tag path crosses it.
-        { id: 'nested', ingredient: 'ai-classify', pii_fields: ['subject'], input: { 'llm.data': { mails: '{{step.mails}}' } } },
+        // It has them for `llm.data` alone.
+        { id: 'beside', ingredient: 'ai-classify', pii_fields: ['subject'], input: { 'llm.data': {}, 'llm.context': '{{step.mail}}' } },
       ]);
-      expect(issues.map((i) => i.step_id)).toEqual(['prompt', 'nested']);
+      expect(issues.map((i) => i.step_id)).toEqual(['prompt', 'beside']);
       for (const issue of issues) {
         expect(issue.message).toContain('give the text a `content` tag in a pii-protect / pii-restore bracket upstream');
       }
+    });
+
+    it('points at the path of a list inside llm.data', () => {
+      const [issue] = namesContent([
+        { id: 'mails', ingredient: 'mail-list' },
+        { id: 'nested', ingredient: 'ai-classify', pii_fields: ['subject'], input: { 'llm.data': { mails: '{{step.mails}}' } } },
+      ]);
+      expect(issue!.message).toContain("tag 'mails.[].subject' `content` in llm.pii_fields instead");
     });
 
     it('says nothing when no source calls the field free text', () => {

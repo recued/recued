@@ -1,7 +1,7 @@
 /** A recipe as Chat names it: `<publisher>/<recipe_id>` for a Tier 2 tool, or
  *  the bare recipe id. */
 
-import type { ToolTier } from '@recued/contracts';
+import { tier1CallTitle, type ToolTier } from '@recued/contracts';
 import { recipeActsInBrowser } from './bridges/browser-flow-record.js';
 import type { RecipeStore } from './recipe-store.js';
 
@@ -45,6 +45,27 @@ export const recipeToolActsInBrowser = (
   return recipe !== undefined && recipe !== null && recipeActsInBrowser(recipe);
 };
 
+/** The recipe a chat call runs: the one `recipe.run` carries inline, else the name of an installed one (a recipe's own
+ *  tool, Tier 2, or `recipe.run` by its id). Undefined for any other call: scheduling or stopping one runs nothing then. */
+const recipeOfCall = (call: { readonly tool_name: string; readonly tier: ToolTier; readonly args: unknown }): string | object | undefined => {
+  const args = call.args !== null && typeof call.args === 'object' && !Array.isArray(call.args)
+    ? call.args as Record<string, unknown> : {};
+  if (call.tool_name !== 'recipe.run') return call.tier === 2 && call.tool_name.trim() !== '' ? call.tool_name : undefined;
+  if (args.recipe !== undefined) return args.recipe !== null && typeof args.recipe === 'object' && !Array.isArray(args.recipe) ? args.recipe : undefined;
+  return typeof args.recipe_id === 'string' && args.recipe_id.trim() !== '' ? args.recipe_id : undefined;
+};
+
+/** 2026-12-24 — whether a chat call ran a recipe that only reads (`ChatToolCallRecord.only_read`). False when that cannot be
+ *  shown: no lookup wired, no such recipe, or a lookup that failed. */
+export const calledRecipeOnlyReads = async (
+  onlyReads: ((recipe: string | object) => Promise<boolean>) | undefined,
+  call: { readonly tool_name: string; readonly tier: ToolTier; readonly args: unknown },
+): Promise<boolean> => {
+  const recipe = recipeOfCall(call);
+  if (onlyReads === undefined || recipe === undefined) return false;
+  try { return await onlyReads(recipe); } catch { return false; }
+};
+
 /** D-402 slice A4 — whether a chat call ran a recipe that acts in a web page
  *  (`ChatToolCall.browser`): a recipe's own tool (Tier 2), `recipe.run` naming an installed one, or
  *  `recipe.run` carrying one inline. False for scheduling or stopping one (that runs nothing then),
@@ -55,17 +76,10 @@ export const calledRecipeActsInBrowser = (
   call: { readonly tool_name: string; readonly tier: ToolTier; readonly args: unknown },
 ): boolean => {
   if (actsInBrowser === undefined) return false;
-  const args = call.args !== null && typeof call.args === 'object' && !Array.isArray(call.args)
-    ? call.args as Record<string, unknown> : {};
-  if (call.tool_name === 'recipe.run' && args.recipe !== null && typeof args.recipe === 'object'
-    && !Array.isArray(args.recipe)) {
-    return recipeActsInBrowser(args.recipe as { steps?: unknown; prefetch_steps?: unknown });
-  }
-  const ref = call.tool_name === 'recipe.run'
-    ? args.recipe === undefined && typeof args.recipe_id === 'string' ? args.recipe_id : undefined
-    : call.tier === 2 ? call.tool_name : undefined;
-  if (ref === undefined || ref.trim() === '') return false;
-  try { return actsInBrowser(ref); } catch { return false; }
+  const recipe = recipeOfCall(call);
+  if (recipe === undefined) return false;
+  if (typeof recipe === 'object') return recipeActsInBrowser(recipe as { steps?: unknown; prefetch_steps?: unknown });
+  try { return actsInBrowser(recipe); } catch { return false; }
 };
 
 /** A recipe's name has no length limit; the one kept with each call that ran it does. */
@@ -100,3 +114,14 @@ export const calledRecipeTitle = (
   return chars.length > CALLED_RECIPE_TITLE_MAX
     ? `${chars.slice(0, CALLED_RECIPE_TITLE_MAX - 1).join('').trimEnd()}…` : chars.join('');
 };
+
+/** 2026-12-25 — what a chat call did, as its owner reads it: the installed recipe it ran, by its name, else what the tool does
+ *  ("Send an email", D-329). Undefined for a pack's action called by its own name, and for one written on the spot. */
+export const calledActionTitle = (
+  recipeTitle: ((recipe_ref: string) => string | undefined) | undefined,
+  call: { readonly tool_name: string; readonly tier: ToolTier; readonly args: unknown },
+  /** The names the call's ask was given (`tier1CallTitle`). */
+  labels?: unknown,
+): string | undefined =>
+  (call.tier === 2 || call.tool_name === 'recipe.run' ? calledRecipeTitle(recipeTitle, call) : undefined)
+    ?? tier1CallTitle(call.tool_name, call.args, labels);

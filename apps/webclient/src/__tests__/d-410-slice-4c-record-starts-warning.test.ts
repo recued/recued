@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   RECORD_STARTS_ACTION_ATTR, RECORD_STARTS_ASK_FIRST_ATTR, RECORD_STARTS_ERROR_ATTR, RECORD_STARTS_LINE_ATTR,
-  RECORD_STARTS_WARNING_ATTR, mayGainRecordStarts, withRecordStartsWarning,
+  RECORD_STARTS_WARNING_ATTR, mayGainRecordStarts, openRecordStartsWarning, withRecordStartsWarning,
 } from '../automation/record-starts-warning.js';
 
 type Listener = (event: { preventDefault(): void }) => void;
@@ -347,5 +347,34 @@ describe('D-410 ruling 17 — the dialog', () => {
     expect(await pending).toEqual({ done: 'triggers.update' });
     expect(h.methods()).toEqual(['ai_automation.record_starts.preview', 'collection.contract.revokeTriggerPreapproval',
       'collection.contract.revokeTriggerPreapproval', 'triggers.update']);
+  });
+});
+
+// The question before the marketplace's version replaces the owner's own recipe (`replace-own-recipes.test.ts`) has two ways
+// to go on.
+describe('the dialog with a second word to go on', () => {
+  const opened = () => {
+    const doc = new FakeDoc();
+    const chosen = vi.fn();
+    const answer = openRecordStartsWarning(doc as unknown as Document, { title: 'T', intro: 'I', blocks: [] },
+      async () => undefined, 'Keep both', { words: 'Replace', chosen });
+    const press = (words: string): void => doc.body.find(RECORD_STARTS_ACTION_ATTR).find((button) => button.textContent === words)!.click();
+    return { doc, chosen, answer, press };
+  };
+
+  it('has it between Cancel and the first; pressed, it says so before it goes on', async () => {
+    const h = opened();
+    expect(h.doc.body.find(RECORD_STARTS_ACTION_ATTR).map((button) => button.textContent)).toEqual(['Cancel', 'Replace', 'Keep both']);
+    h.press('Replace');
+    expect(h.chosen).toHaveBeenCalledOnce();
+    expect(await h.answer).toBe(true);
+    expect(h.doc.body.find(RECORD_STARTS_WARNING_ATTR)).toEqual([]);
+  });
+
+  it.each([['Keep both', true], ['Cancel', false]] as const)('%s leaves it unsaid', async (words, goesOn) => {
+    const h = opened();
+    h.press(words);
+    expect(await h.answer).toBe(goesOn);
+    expect(h.chosen).not.toHaveBeenCalled();
   });
 });

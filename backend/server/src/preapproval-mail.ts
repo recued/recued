@@ -1,6 +1,6 @@
 /** Mail and its required reads participate in the common invocation graph. */
 import type Database from 'better-sqlite3';
-import { MAIL_SEND_ATTACHMENT_MAX_BYTES, RpcError, normalizeMailSend, parsePreapprovalJson, preapprovalChildPath,
+import { MAIL_SEND_ATTACHMENT_MAX_BYTES, RpcError, formatPressureBytes, normalizeMailSend, parsePreapprovalJson, preapprovalChildPath,
   type IngredientManifest, isTempFileRef} from '@recued/contracts';
 import { describePreapprovalInvocation, type PreapprovalCall, type PreapprovalNormalAdmission,
   type PreapprovalRuntimeIdentity } from './preapproval-dispatch-description.js';
@@ -71,7 +71,9 @@ export const createPreapprovalMail = (deps: {
       revision: 1, content_hash: `sha256:${snapshot.file.blob_hash}` };
     return { family: 'kernel', binding: frozen, dispatch_snapshot: frozen, connection_id: null, account_id: null,
       resources: [resource], dependencies: [snapshot.source], children: [], child_inventory: { complete: true }, nested_recipe: null,
-      label: snapshot.file.filename, detail: `${snapshot.file.mime_type} · ${snapshot.file.size_bytes} bytes · SHA-256 ${snapshot.file.blob_hash}. Approval keeps an independent copy for this execution.` };
+      // The checksum is in `resources`, which a review shows under its technical details.
+      label: snapshot.file.filename, detail: `${snapshot.file.mime_type} · ${formatPressureBytes(snapshot.file.size_bytes)}. `
+        + 'With your yes, Recued keeps its own copy: later changes to the file do not reach it.' };
   };
   return {
     fileChild(call: PreapprovalCall, context: PreapprovalDomainContext, slot: string, index: number, recordId: string) {

@@ -238,7 +238,7 @@ const applyFile = (
     try {
       const didChange = isNew || update !== undefined;
       const afterCommit: Array<() => void> = [];
-      const writeOptions = { deferNotifications: (notify: () => void) => { afterCommit.push(notify); } };
+      const writeOptions = { saved_by_owner: true as const, deferNotifications: (notify: () => void) => { afterCommit.push(notify); } };
       run(() => {
         let saved = contact;
         if (writeContact && didChange && saved?.contact_id && isMentionOnlyEmail(saved.email) && entry.email) {

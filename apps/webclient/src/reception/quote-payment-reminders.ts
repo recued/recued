@@ -1,4 +1,4 @@
-import type { Conn,ServerRpcRegistry,QuotePaymentReminderTarget,QuoteSignoffSummary } from '@recued/contracts';
+import { customerDayText,exactAmountText,type Conn,type ServerRpcRegistry,type QuotePaymentReminderTarget,type QuoteSignoffSummary } from '@recued/contracts';
 import { mountCustomerReminders,type CustomerReminderOptions,type CustomerReminderRequest } from './customer-reminders.js';
 
 export type QuotePaymentReminderConn = Conn<Pick<ServerRpcRegistry,
@@ -8,7 +8,7 @@ export type QuotePaymentReminderOptions = CustomerReminderOptions;
 const request = (invoice: QuotePaymentReminderTarget): CustomerReminderRequest => ({
   request_id: invoice.signoff_id,customer: invoice.customer,quote_label: invoice.quote_label,quote_reference: invoice.invoice_ref,
   ...(invoice.invoice.availability === 'current'
-    ? { detail: `${invoice.invoice.outstanding} ${invoice.currency} recorded outstanding · due ${invoice.invoice.due_on}` } : {}),
+    ? { detail: `${exactAmountText(invoice.invoice.outstanding,invoice.currency)} still to pay · due ${customerDayText(invoice.invoice.due_on)}` } : {}),
 });
 export const mountQuotePaymentReminders = (opts: QuotePaymentReminderOptions & {
   host: HTMLElement;document: Document;conn: QuotePaymentReminderConn;

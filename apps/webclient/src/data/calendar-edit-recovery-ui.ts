@@ -19,7 +19,8 @@ export const renderCalendarEditRecoveries = (props: {
       const values = entry.values.draft, comparison = props.comparison?.entry.id === entry.id ? props.comparison : null;
       const instant = (value: string) => {
         const at = Number(value); if (!value || !Number.isSafeInteger(at)) return 'Choose a time when resuming';
-        try { return new Intl.DateTimeFormat(undefined, { timeZone: original.event.timezone, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, timeZoneName: 'short' }).format(at); }
+        try { return new Intl.DateTimeFormat(undefined, { timeZone: original.event.timezone, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+          ...(at % 60_000 ? { second: '2-digit' as const } : {}), ...(at % 1000 ? { fractionalSecondDigits: 3 as const } : {}), timeZoneName: 'short' }).format(at); }
         catch { return new Date(at).toISOString(); }
       };
       return `<article data-calendar-edit-recovery="${entry.id}"><h4>${e(values.summary || 'Untitled event')}</h4>

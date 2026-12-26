@@ -23,7 +23,7 @@ afterEach(() => {
   while (databases.length > 0) databases.pop()!.close();
 });
 
-const makeHarness = async () => {
+const makeHarness = async (base = 'https://hooks.example.test') => {
   const db = new Database(':memory:');
   databases.push(db);
   const ingressStore = createWebhookIngressStore(db, {
@@ -45,7 +45,7 @@ const makeHarness = async () => {
     header_name: 'x-test-token',
     header_token: 'test-delivery-secret',
   });
-  const endpoint = `https://hooks.example.test/v1/webhooks/${created.public_id}`;
+  const endpoint = `${base}/v1/webhooks/${created.public_id}`;
   ingressStore.confirmManualRegistration(created.ingress_id, {
     requires_handshake: false,
     endpoint_url: endpoint,
@@ -228,6 +228,39 @@ describe('D-201 profile-aware test delivery', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(5);
     expect(harness.deliveryStore.listDeliveries(harness.ingress.ingress_id))
       .toHaveLength(5);
+  });
+
+  it('goes to the address in the own network its sender was given (Slice 10CC)', async () => {
+    const harness = await makeHarness('http://192.168.1.20:7777');
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 202 }));
+    const service = createWebhookTestDeliveryService({
+      ingressStore: harness.ingressStore,
+      deliveryStore: harness.deliveryStore,
+      profiles: harness.profiles,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      newNonce: () => NONCE,
+    });
+    // Sent, and then refused for want of the durable row, as on the public side.
+    await expect(service.deliver({
+      ingress: harness.ingress,
+      endpoint_url: harness.endpoint,
+    })).rejects.toMatchObject({ code: 'not_observed' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect((fetchImpl.mock.calls as unknown[][])[0]?.[0])
+      .toBe(`http://192.168.1.20:7777/v1/webhooks/${harness.ingress.public_id}`);
+    // A public address over plain http is still none.
+    const publicOne = await makeHarness();
+    await expect(createWebhookTestDeliveryService({
+      ingressStore: publicOne.ingressStore,
+      deliveryStore: publicOne.deliveryStore,
+      profiles: publicOne.profiles,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      newNonce: () => NONCE,
+    }).deliver({
+      ingress: publicOne.ingress,
+      endpoint_url: publicOne.endpoint.replace('https:', 'http:'),
+    })).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it('does not trust a success-shaped response without the local durable row', async () => {

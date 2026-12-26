@@ -437,6 +437,8 @@ describe('composeRetentionPruners D-410 ruling 23, step 23a — an expired appro
     const cp: Checkpoint = {
       checkpoint_id: 'cp-recipe', run_id: 'run-recipe', recipe_id: 'kitchen/remove-event',
       gated_step_id: 'remove', step_state: {}, created_at: 1,
+      // D-428 §5.3 — an email that failed its sender check started it, which its outcome says.
+      starting_email: 'failed',
     };
     let deleted = false;
     let current = { ...buildAuditEntry({
@@ -474,7 +476,7 @@ describe('composeRetentionPruners D-410 ruling 23, step 23a — an expired appro
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0]![0]).toMatchObject({ platform: 'run', slug: 'kitchen/remove-event', entity_type: 'dsh_rm',
       event_kind: 'failed', record_id: 'run-recipe', record: { outcome: 'failed', reason: 'nobody_answered',
-        workflow_id: 'wf_bill', branch_id: 'run-first' } });
+        workflow_id: 'wf_bill', branch_id: 'run-first', starting_email: 'failed' } });
     expect(runDecisions.recordExit).toHaveBeenCalledWith({ chain_id: 'run-recipe', kind: 'run', reason: 'nobody_answered',
       recipe_id: 'kitchen/remove-event', dish_id: 'dsh_rm' });
     expect(workflowStates.knotEnded).toHaveBeenCalledWith('run-recipe', 'nobody_answered');
@@ -526,6 +528,39 @@ describe('composeRetentionPruners D-410 ruling 23, step 23a — an expired appro
     expect(deleted).toBe(true);
     expect(runDecisions.recordExit).toHaveBeenCalledWith({ chain_id: 'run-raw', kind: 'call', reason: 'nobody_answered',
       conversation: { channel: 'chat', session_id: 's1' } });
+  });
+});
+
+describe('composeRetentionPruners checkpoint-stale-prune — a call held for a colleague who wrote back', () => {
+  it('is kept while their ask is open, however old, and cleared once it is not', async () => {
+    const NOW = Date.parse('2026-12-25T09:00:00.000Z');
+    const raw: Checkpoint = {
+      checkpoint_id: 'cp-raw', run_id: 'run-raw', step_state: {}, created_at: NOW - 40 * 86_400_000,
+      raw_op: {
+        op_id: 'acme.pay', catalog_slug: 'acme', operation: 'pay', connection_name: 'acme', op_args: {}, risk_tier: 'write',
+        waiting_for: 'colleague', execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 's1', user_id: 'owner' },
+      },
+    } as Checkpoint;
+    const remove = vi.fn(async () => undefined);
+    let open: { checkpoint_id: string } | undefined = { checkpoint_id: 'cp-raw' };
+    const colleagueAsks = { waitingFor: vi.fn((_run_id: string) => open) };
+    const registrations = composeWithDeps({
+      checkpointStore: { list: vi.fn(async () => [raw]), get: vi.fn(async () => raw), delete: remove },
+      auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => undefined), logActivity: vi.fn(async () => undefined) },
+      gatedActionStore: createGatedActionStore(createInMemoryCollection<GatedActionRecord>(), { newActionRef: () => 'action-raw', now: () => NOW }),
+      colleagueAsks, runtimeConfig: { get: vi.fn(() => 30) }, now: () => NOW,
+    });
+    const tick = registrations.find((r) => r.name === 'checkpoint-stale-prune')!.tick;
+    await tick();
+    expect(colleagueAsks.waitingFor).toHaveBeenCalledWith('run-raw');
+    expect(remove).not.toHaveBeenCalled();
+    // An ask of the run's at a later hold is not this one's; none at all: it was lost.
+    open = { checkpoint_id: 'cp-newer' };
+    await tick();
+    expect(remove).toHaveBeenCalledTimes(1);
+    open = undefined;
+    await tick();
+    expect(remove).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -36,6 +36,25 @@
  *    (duplicate records, double charges, re-deletions) — the approval
  *    UX forces the user to verify state before re-approving.
  *
+ *  2026-12-20 — what "zero-retry" means now (re-read for D-344): no call
+ *  is replayed blindly, but a call is asked again in bounded cases, each
+ *  at most once:
+ *  - a refusal, which generated nothing and bills nothing: a refused
+ *    thinking switch, system role or larger cap is asked again without
+ *    it (`executor.ts`);
+ *  - a failed source goes to the next one the owner configured (the
+ *    cascade), and the chat tries a fast network failure, which came
+ *    with no answer, once more (`isFastNetworkFailure`,
+ *    `chat-turn-executor.ts`);
+ *  - BILLED TWICE: a reply cut at Recued's own cap (`max_tokens`), its
+ *    answer missing or unfinished, is asked once more with room (16,000:
+ *    one cut by thinking since 2026-12-19, any cut since 2026-12-20), and
+ *    one cut at room once more with what its known window leaves
+ *    (`withMoreRoomOnce`, `windowRoom`). The cap is Recued's number, not
+ *    the owner's, and the cut output could not be used; both calls are
+ *    counted. Nothing is written twice: a cut reply that is asked again
+ *    is dropped whole, so no tool call in it runs.
+ *
  *  Partial-response recovery:
  *  - Not implemented today. Non-streaming `response.json()` is all-or-
  *    nothing: if the TCP connection drops mid-body, there is literally no

@@ -3,6 +3,7 @@ import {
   BROWSER_COLLECT_VALUE_CHARS, browserCollectNeedsStructure, isBrowserCalendarDate, parseBrowserCollectSelector,
   type BrowserCollectSpec, type BrowserCollectSelectorPart, type BrowserLinkedRow, type BrowserLinkedTableFields,
 } from '@recued/contracts';
+import { rowSubtitle } from './browser-outline-details.js';
 import { outlinePage, parseInspectHtml, type OutlineElement } from './page-outline.js';
 
 type Value = string | string[] | null;
@@ -226,7 +227,7 @@ const linkName = (node: OutlineElement) => words(attribute(node, 'aria-label') ?
 
 /** A simple native table binds its visible header to the same cells in each
  * captured link row. Complex headers and merged or incomplete cells stay out. */
-const simpleTableCells = (table: OutlineElement, rows: OutlineElement[]) => {
+const simpleTableCells = (table: OutlineElement, rows: OutlineElement[], display = false) => {
   if (table.attrs['data-recued-table-layout'] !== '1' || table.structuralIncomplete
     || ['presentation', 'none', 'grid', 'treegrid'].includes(attribute(table, 'role') ?? '')) return;
   const heads = query(table, ':scope > thead');
@@ -235,18 +236,43 @@ const simpleTableCells = (table: OutlineElement, rows: OutlineElement[]) => {
   const cells = (row: OutlineElement, headings = false): OutlineElement[] => {
     if (row.structuralIncomplete || row.attrs['aria-colindex'] !== undefined || row.attrs['aria-rowindex'] !== undefined) return [];
     const items = row.children.filter((child): child is OutlineElement => child.kind === 'element');
-    return items.every(cell => (headings ? cell.tag === 'th' && ['', 'col'].includes(attribute(cell, 'scope') ?? '')
-      : cell.tag === 'td' || cell.tag === 'th' && attribute(cell, 'scope') === 'row')
+    return items.every((cell, index) => (headings ? cell.tag === 'th' && ['', 'col'].includes(attribute(cell, 'scope') ?? '')
+      : cell.tag === 'td' || cell.tag === 'th' && (attribute(cell, 'scope') === 'row'
+        || display && !index && cell.attrs.scope === undefined))
       && !cell.structuralOnly && !cell.structuralIncomplete && !['headers', 'aria-colindex', 'aria-colspan', 'aria-rowspan'].some(key => key in cell.attrs)
       && ['colspan', 'rowspan'].every(key => (cell.attrs[key] ?? '1') === '1')) ? items : [];
   };
   const names = cells(header[0]!, true).map(textOf);
+  if (display && names.at(-1) === '') names[names.length - 1] = '[action]';
   if (!names.length || names.length > 8 || new Set(names.map(name => name.toLowerCase())).size !== names.length
     || names.some(name => !name || name.length > 80 || name.endsWith('…'))) return;
   const body = rows.map(row => cells(row));
   if (body.some(row => row.length !== names.length)) return;
   return { names, body };
 };
+
+// Keep data collection, status/date selection and their stricter header rules
+// unchanged. The display can omit an unnamed, dedicated action column.
+function displayFields(table: OutlineElement, rows: OutlineElement[]): BrowserLinkedTableFields | undefined {
+  const cells = simpleTableCells(table, rows, true);
+  if (!cells || cells.names.length < 3 || cells.names.length > 7) return;
+  const columns = cells.names.slice(0, -1);
+  if (columns.some(name => name.length > 40)) return;
+  const values: string[][] = [];
+  for (const [index, row] of cells.body.entries()) {
+    const subtitle = rowSubtitle(rows[index]!);
+    const last = row.at(-1)!;
+    if (!subtitle || last.children.length !== 1 || last.children[0]?.kind !== 'element'
+      || last.children[0].tag !== 'a' || row[0]?.tag !== 'th' || subtitle.label !== textOf(row[0])) return;
+    const rest = row.slice(1, -1);
+    if (!rest.every(cell => cell.tag === 'td' && cell.children.length === 1 && cell.children[0]?.kind === 'text'
+      && cell.attrs['data-recued-rendered-text'] === undefined)) return;
+    const parts = [subtitle.label, ...rest.map(textOf)];
+    if (parts.some(value => !value || value.length > 120 || value.includes('…'))) return;
+    values.push(parts);
+  }
+  return { display: { columns, rows: values } };
+}
 
 const linkedTableFields = (table: OutlineElement, rows: OutlineElement[]): BrowserLinkedTableFields | undefined => {
   const cells = simpleTableCells(table, rows);
@@ -496,7 +522,7 @@ export const browserCollectHint = (html: string, url: string, options?: { minimu
           const body = bodies[0].children.filter(child => child.kind === 'element');
           return body.length === elements.length && body.every((row, index) => row === elements[index]);
         });
-        if (table) table_fields = linkedTableFields(table, elements);
+        if (table) table_fields = linkedTableFields(table, elements) ?? displayFields(table, elements);
       }
     }
     return { step: best.step, rows_in_snapshot: best.rows_in_snapshot, ...(linked_rows ? { linked_rows } : {}),

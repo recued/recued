@@ -33,7 +33,9 @@
  *  continuation resolver unwired), so *"this turn's root differs from the root
  *  the open offer names"* is a durable correlation that says the owner has moved
  *  past it. When the root cannot be resolved, nothing is retired — a kept ask is
- *  the safe failure, a wrongly-cancelled one loses the answer.
+ *  the safe failure, a wrongly-cancelled one loses the answer. A turn that Recued
+ *  carries on with a held call's answer (D-337) has the root of the turn it
+ *  continues, so it retires no question about its own job.
  */
 
 import {
@@ -54,6 +56,7 @@ import type {
 import {
   EXECUTION_CASE_OFFER_ASK_KIND,
   decideExecutionCaseOffer,
+  type ExecutionCaseOfferAsked,
   offerExecutionCase,
   type RaiseExecutionCaseOfferAsk,
 } from './execution-case-offer.js';
@@ -132,6 +135,9 @@ export interface ExecutionCaseOfferLifecycleDeps {
   /** D-335 slice W3 — the browser steps of the owner's chat turns, and where a flow the owner keeps
    *  goes. Both absent ⇒ the ask is as it was. */
   browserFlows?: Pick<BrowserFlowRecorder, 'stepsFor' | 'forget'>;
+  /** 2026-12-25 — when a request was made, for the ask to say which one it is about. Absent, or
+   *  undefined for a request ⇒ the ask names none. */
+  askedAt?: (root_request_id: string) => ExecutionCaseOfferAsked | undefined;
   keepBrowserFlow?: (flow: { session_id: string; root_request_id: string; kept_at: number; steps: BrowserFlowStep[] })
     => Promise<unknown>;
 }
@@ -228,7 +234,6 @@ export const createExecutionCaseOfferLifecycle = (
         new Set(existingCase ? [deps.caseKeyOf(observation)] : []),
         deps.caseKeyOf,
       );
-      if (!decision.ask) return null;
       // ⛔ AT MOST ONE OPEN OFFER PER SPAN. `update` runs per middleware turn,
       // and while today's chat path runs exactly one turn per user message
       // (nothing calls `requestContinue`), a stream that ever ran several would
@@ -240,11 +245,17 @@ export const createExecutionCaseOfferLifecycle = (
       // and re-raising is the same supersession shape the batch-approval JOIN
       // uses, and it costs nothing on the single-turn path — the observation id
       // is identical, so the ask is simply left alone.
+      //
+      // 2026-12-25 — cancelled whatever the later flow is: when it is one that
+      // nobody is asked about (the job went on, and its next change was refused),
+      // an answer to the open ask would have been filed under nothing.
+      let asked = false;
       for (const open of await openOffersForSession(input.session_id)) {
         if (open.root_request_id !== root) continue;
-        if (open.observation_id === observation.observation_id) return null;
-        await deps.notifier.cancelAsk(open.ask_id);
+        if (open.observation_id === observation.observation_id) asked = true;
+        else await deps.notifier.cancelAsk(open.ask_id);
       }
+      if (asked || !decision.ask) return null;
       // D-335 slice W3 — the steps this request did in the owner's browser, over all its turns: an
       // action held for approval ran in a turn of its own.
       const browserSteps = deps.browserFlows?.stepsFor(input.session_id,
@@ -255,6 +266,7 @@ export const createExecutionCaseOfferLifecycle = (
         decision,
         input.turn_id,
         browserSteps > 0 ? { steps: browserSteps } : undefined,
+        deps.askedAt?.(root),
       );
     },
 

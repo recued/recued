@@ -22,6 +22,8 @@
  *  correctness matters — malformed steps produce an empty graph entry.
  */
 
+import { refsInJson } from '@recued/contracts';
+
 export type StepPhase = 'prefetch' | 'sequential';
 
 export interface StepPosition { phase: StepPhase; index: number }
@@ -65,11 +67,6 @@ export interface ForwardRef {
   to_index: number;
 }
 
-/** Step reference pattern. Same shape as validate.ts but narrower — we only
- *  care about the step id (first segment after `step.`). Format hints
- *  (`:currency`, etc.) are stripped. */
-const STEP_REF_RE = /\{\{\s*step\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\.[a-zA-Z0-9_.]*)?(?::[a-z]+)?\s*\}\}/g;
-
 const hasNode = (nodes: Record<string, StepNode>, id: string): boolean =>
   Object.prototype.hasOwnProperty.call(nodes, id);
 
@@ -93,17 +90,11 @@ const setNode = (
 };
 
 /** Extract unique step ids referenced anywhere in a step's JSON blob.
- *  We serialize the step (minus its own id) and walk with a regex — this
- *  catches refs in any field depth without special-casing each transform. */
+ *  We serialize the step (minus its own id) — this catches refs in any
+ *  field depth without special-casing each transform. */
 const extractStepRefs = (step: Record<string, unknown>): Set<string> => {
   const { id: _id, ...rest } = step;
-  const refs = new Set<string>();
-  const serialized = JSON.stringify(rest);
-  let match: RegExpExecArray | null;
-  while ((match = STEP_REF_RE.exec(serialized)) !== null) {
-    refs.add(match[1]);
-  }
-  return refs;
+  return new Set(refsInJson(JSON.stringify(rest)).flatMap(({ ns, path }) => (ns === 'step' && path !== '' ? [path.split('.')[0]!] : [])));
 };
 
 const readStepId = (step: unknown): string | null => {

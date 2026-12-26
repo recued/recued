@@ -20,6 +20,7 @@ const stores = { vault: {}, config: { door: 'main' }, context: {}, meta: {}, ste
 const resolve = (merged: Record<string, unknown>) =>
   resolveDeep(merged, stores, { deferVault: true }) as Record<string, unknown>;
 const issue = KERNEL_MANIFESTS.find((m) => m.slug === 'customer-access-issue') as IngredientManifest;
+const changeEvent = KERNEL_MANIFESTS.find((m) => m.slug === 'calendar-update') as IngredientManifest;
 const pass = {
   lifecycle_source: 'manual', door_id: '{{config.door}}', source_customer_id: 'a@example.com',
   entitlement_key: 'day', email: 'a@example.com',
@@ -39,7 +40,7 @@ describe('the action-identity basis', () => {
   it('is exactly what the real executor hands the kernel adapter', async () => {
     let received: Record<string, unknown> | undefined;
     const run = createIngredientExecutor({
-      manifestLoader: async (slug) => (slug === issue.slug ? issue : null),
+      manifestLoader: async (slug) => [issue, changeEvent].find((one) => one.slug === slug) ?? null,
       kernelAdapter: async (call) => {
         received = call.input as Record<string, unknown>;
         return {};
@@ -51,6 +52,12 @@ describe('the action-identity basis', () => {
       await run(issue.slug, step, undefined, undefined, undefined);
       expect(actionIdentityBasis(issue, step, resolve, { surfaceDispatch: false })).toEqual(received);
     }
+    // 2026-12-25 — a change to an event leaves out what was given no value. A review that still read it as a change was
+    // refused: "The resource changed after it was reviewed."
+    const move = { slug: 'local', source_id: '7', patch: { summary: 'Choir', location: '{{config.place}}', description: null } };
+    await run(changeEvent.slug, move, undefined, undefined, undefined);
+    expect(received).toStrictEqual({ ...received, patch: { summary: 'Choir', description: null } });
+    expect(actionIdentityBasis(changeEvent, move, resolve, { surfaceDispatch: false })).toStrictEqual(received);
   });
 
   it('a provider slot keeps its placeholders, as its dispatch and pre-approvals do', () => {

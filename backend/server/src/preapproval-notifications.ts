@@ -1,6 +1,6 @@
 /** D-261 prompts project the same proposal/decision as the owner UI. They
  * cannot turn a generic notification answer into a grant. */
-import { PREAPPROVAL_NOTIFICATION_HANDLER } from '@recued/contracts';
+import { PREAPPROVAL_NOTIFICATION_HANDLER, preapprovalRunComesAnyway, preapprovalTitle } from '@recued/contracts';
 import { preflightAskHolds } from '@recued/gateway';
 import { createProtectedAskController, type NotificationBlock } from '@recued/notification';
 import type { PreapprovalRepository, PreapprovalPrompt } from './storage/preapproval-repository.js';
@@ -23,7 +23,7 @@ export const closeStoppedHoldAsks = async (deps: {
     for (const { checkpoint_id, run_id } of stopped) {
       const receipt = await deps.gatedActions?.getByCheckpoint(checkpoint_id);
       if (receipt?.run_id === run_id) await deps.gatedActions!.finish(receipt.action_ref, {
-        status: 'cancelled', status_message: 'The enclosing reviewed execution stopped.', result: null,
+        status: 'cancelled', status_message: 'The run it belongs to was stopped.', result: null,
         awaiting_checkpoint: { run_id, checkpoint_id },
       });
     }
@@ -48,8 +48,12 @@ export const createPreapprovalNotifications = (deps: {
       const projection = deps.repository.projectPrompt(ask.ask_id, ask.handler_payload);
       if (projection.kind === 'pending') return null;
       if (projection.kind === 'stopped') return projection;
+      // "Cancel action" did what "Decline" does, and is no longer offered. A page opened before that can still send it: the
+      // question it answers has the one no, and would else stay open for good.
+      const { decision } = projection.receipt;
       return { kind: 'decision', decision_id: projection.receipt.decision_id,
-        answer: { option: projection.receipt.decision, answered_at: projection.receipt.decided_at },
+        answer: { option: decision === 'cancel' && !ask.options.some(option => option.id === 'cancel') ? 'deny' : decision,
+          answered_at: projection.receipt.decided_at },
         via: projection.channel === 'webclient' ? 'ui' : 'telegram' };
     },
   });
@@ -70,12 +74,17 @@ export const createPreapprovalNotifications = (deps: {
       }
       if (!current) return;
       const link = deps.reviewLink(proposalId);
-      await controller.ask({ title: 'Review future execution',
-        text: 'Review the selected operations and their required reads before this action runs.',
-        ...(link ? { link_url: link } : {}) }, [
-        { id: 'approve', label: 'Review and approve' },
+      // ⚠ A question asked before an update keeps the words it was asked in: a replay is taken only word for word, and one
+      // that is refused is tried again and again, with its form for a messenger never sent.
+      const asked = await deps.block.getAsk(current.ask_id);
+      const reviewed = asked ? undefined : (await deps.repository.inspect(proposalId)).reviewed;
+      await controller.ask(asked?.message ?? { title: reviewed ? preapprovalTitle(reviewed) : 'Approve in advance',
+        text: reviewed && preapprovalRunComesAnyway(reviewed.activation.kind)
+          ? 'Read what its next run would do, then answer. Without your yes that run comes as usual, and asks you then if it has to.'
+          : 'Read what it would do, then answer. Nothing runs before your yes.',
+        ...(link ? { link_url: link } : {}) }, asked?.options ?? [
+        { id: 'approve', label: 'Read and approve' },
         { id: 'deny', label: 'Decline' },
-        { id: 'cancel', label: 'Cancel action' },
       ], promptPayload(current), { intent: 'interactive' }, {
         reserved_ask_id: current.ask_id,
         // Exact replay redelivers an interrupted notification from this

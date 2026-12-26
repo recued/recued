@@ -6,7 +6,8 @@
  *  words, the facts and the seams the page builds them in. */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import type { Asset, BodyGoalProgress } from '@recued/contracts';
+import { workEntityIdFromIdempotencyKey, type Asset, type BodyGoalProgress, type YoursSnapshot } from '@recued/contracts';
+import { checkBodyEdit } from '../yours/body-edits.js';
 import { goalAskWords, goalLineWords, goalProgressWords, goalTimeWords } from '../yours/body-goal-words.js';
 import { bodyNumbersText } from '../yours/body-numbers-text.js';
 import { PURSUIT_FACTS, pursuitFacts } from '../yours/pursuits.js';
@@ -64,10 +65,17 @@ describe('⛔ D-339 slice 15 — the seams on the page', () => {
   const route = readFileSync(new URL('../yours/bootstrap-yours-route.ts', import.meta.url), 'utf8');
   const editor = readFileSync(new URL('../yours/pursuit-editor.ts', import.meta.url), 'utf8');
 
-  it('shows a reading\'s goal on a Body from the server\'s progress, and offers Set a goal, or Change goal, on a body-composition reading with a value', () => {
-    expect(route).toMatch(/const goalField = isBody && isBodyGoalField\(name\) \? name : undefined;/u);
-    expect(route).toMatch(/snapshot\?\.goal_progress\?\.find\(row => row\.goal\.asset_id === asset\.id && row\.goal\.reading === goalField\)/u);
-    expect(route).toMatch(/if \(goalField && reading\) button\(actions, goal \? 'Change goal' : 'Set a goal'/u);
+  // The controls and actual outgoing requests are exercised in e2e/yours.spec.ts.
+  const body: Pick<Asset, 'id' | 'readings' | 'settings'> = { id: goal.asset_id, settings: {},
+    readings: { weight: { value: 58.1, unit: 'kg', as_of: NOW.getTime(), evidence: [] } } };
+  const state = (row: BodyGoalProgress) => ({ assets: [body], goal_progress: [row] }) as YoursSnapshot;
+
+  it('verifies a lost create by request identity even when another goal has exactly the same target', () => {
+    const edit = { action: 'goal.set', asset_id: goal.asset_id, reading: 'weight', target: goal.target,
+      target_on: '2027-06-01', idempotency_key: 'weight-1', expected: { unit: 'kg', goal: null } } as const;
+    expect(checkBodyEdit(edit, state(progress())).saved).toBeUndefined();
+    const id = workEntityIdFromIdempotencyKey('asset', edit.idempotency_key)!;
+    expect(checkBodyEdit(edit, state(progress({ pursuit_id: id }))).saved?.id).toBe(id);
   });
 
   it('a goal pursuit is not a Body, and its progress reading is its Body\'s, so its page leaves it out', () => {
@@ -76,11 +84,13 @@ describe('⛔ D-339 slice 15 — the seams on the page', () => {
     expect(editor).toMatch(/if \(goal\) \{\s+row\.hidden = true; counted\.hidden = true;/u);
   });
 
-  it('sends the goal\'s number, never its start, which the server takes from the Body', () => {
-    const save = route.slice(route.indexOf("if (value.type === 'goal') {"), route.indexOf("if (value.type === 'reading' || value.type === 'condition') {"));
-    expect(save).toMatch(/action: 'goal\.set', asset_id: value\.body_id, reading: value\.field, target: number/u);
-    // No `start` or `start_day` key goes with it.
-    expect(save).not.toMatch(/\bstart(?:_day)?\s*:/u);
+  it('checks the submitted goal fields after a lost reply while preserving an independent date edit', () => {
+    const edit = { action: 'goal.set', asset_id: goal.asset_id, reading: 'weight', pursuit_id: 'goal-1', target: 57,
+      expected: { unit: 'kg', goal: { unit: 'kg', target: 56, target_on: null } } } as const;
+    const saved = state(progress());
+    expect(checkBodyEdit(edit, saved).saved?.id).toBe('goal-1');
+    expect(checkBodyEdit({ ...edit, target_on: null }, saved).saved).toBeUndefined();
+    expect(checkBodyEdit(edit, state(progress({ goal: { ...goal, unit: 'lb' } }))).saved).toBeUndefined();
   });
 
   it('a looks-reached proposal is marked reached or kept going, with nothing to review and no correction', () => {

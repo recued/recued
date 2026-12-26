@@ -9,9 +9,9 @@
  *
  *  A batch held and approved carries `preflight_admitted` and opens what its ask listed. One the
  *  gateway admitted with no ask to stand in for (the owner's own policy, or an exact session
- *  grant) has no admission here and opens as before: the owner chose that. So does one a
- *  pre-approval let through (D-402 ruling 18): an "Always" covers opening a page at an address the
- *  run finds as it goes, within its recipe's sites.
+ *  grant) has no admission here and opens as before: the owner chose that. One a pre-approval let
+ *  through opens as before too (D-402 ruling 18): an "Always" covers opening a page at an address
+ *  the run finds as it goes, within its recipe's sites.
  *
  *  In memory, for a few minutes: the run reads it as it starts, right after the gateway admitted
  *  it. Keyed by the run and the call's page and steps, so another call of the same run never reads
@@ -21,7 +21,12 @@ import { canonicalJSONStringify } from '@recued/crypto/canonical-json';
 
 /** What an admission lets a batch open: a new tab on any site (an approval stands in), or on these
  *  sites only (by origin, as a pass names one); none for a batch let through because it only reads. */
-export type BrowserBatchAdmission = { readonly open: 'any' } | { readonly open: ReadonlySet<string> };
+export interface BrowserBatchAdmission {
+  readonly open: 'any' | ReadonlySet<string>;
+  /** D-423 P3b — whether the owner is asked before this text is typed at this step. For a text a step takes from an earlier
+   *  result: a pass, or a yes to the run, was given before anyone knew it, and covers no sign-in code that has just come. */
+  readonly asksBeforeTyping?: (text: string, step: number) => Promise<boolean>;
+}
 
 export interface BrowserBatchAdmissions {
   record(run_id: string, input: unknown, admission: BrowserBatchAdmission): void;

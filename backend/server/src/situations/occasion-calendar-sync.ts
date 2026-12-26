@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { calendarDayMs, isOccasionTimeZone, occasionIsPrivate, occasionNextDate, occasionTimeOn, RpcError, zoneOffsetMsAt,
-  type CalendarEventPatch, type Occasion, type OccasionCalendarChoice, type OccasionInput } from '@recued/contracts';
+  type CalendarEventAlertSetting, type CalendarEventPatch, type Occasion, type OccasionCalendarChoice, type OccasionInput } from '@recued/contracts';
 import type { CalendarDispatcherDeps } from '../collections/calendar/calendar-dispatcher.js';
 import { createOwnerCalendarEvent } from '../collections/calendar/event-create-handler.js';
 import { getCalendarEvent } from '../collections/calendar/local-event-handler.js';
@@ -22,7 +22,8 @@ import type { CalendarEventCreationStore } from '../storage/calendar-event-creat
 export interface OccasionEventFields {
   summary: string; description: string; location: string;
   start_at: number; end_at: number; timezone: string; is_all_day: boolean;
-  marked_private: boolean; alert_minutes: number | null;
+  /** The occasion's own alert, or what stands where it has none (`OccasionCalendarWriter.noAlert`). */
+  marked_private: boolean; alert_minutes: CalendarEventAlertSetting;
 }
 /** The calendar writes the bond needs. The composition root makes them the owner's own create, edit and delete, so an
  *  occasion's event is written as the owner's Calendar writes any event (idempotent create, versioned edit). Each
@@ -37,6 +38,10 @@ export interface OccasionCalendarWriter {
    *  alone never decides it: a missing row is not proof, and an occasion taken out of the calendar on a wrong guess
    *  would leave its event behind, and a second one when ticked again. */
   gone(slug: string, calendar_id: string, source_id: string): Promise<boolean>;
+  /** 2026-12-24 — what an occasion with no alert of its own sets on its event. In Recued's calendar, nothing: the owner's usual one
+   *  comes while the occasion is not muted (`usualAlert`), and "None" set on the event itself stays theirs. Another calendar is told
+   *  none, or its own default would come as well. */
+  noAlert(slug: string): null | 'usual';
 }
 /** An event's when, as a calendar holds it. A whole-day event starts at the UTC midnight of its day. */
 export interface StoredEvent { start_at: number; end_at: number; is_all_day: boolean; timezone: string; status: string }
@@ -76,9 +81,10 @@ export const ownerCalendarWriter = (deps: { calendar: CalendarDispatcherDeps; cr
     async create(choice, creation_id, fields) {
       const incarnation = deps.calendar.instances.getIncarnation?.('calendar', choice.slug);
       if (!incarnation) throw new Error(`The calendar ${choice.name} is not connected`);
-      const { marked_private, ...rest } = fields;
+      const { marked_private, alert_minutes, ...rest } = fields;
       const made = await createOwnerCalendarEvent(deps.calendar, deps.creations, { slug: choice.slug, calendar_id: choice.calendar_id,
-        expected_incarnation: incarnation, creation_id, ...rest, ...(marked_private ? { marked_private: true as const } : {}) });
+        expected_incarnation: incarnation, creation_id, ...rest, ...(marked_private ? { marked_private: true as const } : {}),
+        ...(alert_minutes === 'usual' ? {} : { alert_minutes }) });
       if (!('snapshot' in made)) throw new Error('An occasion needs one calendar event.');
       return { source_id: made.snapshot.event.source_id, marked_private: kept(choice.slug, made.snapshot.event.source_id) };
     },
@@ -119,6 +125,7 @@ export const ownerCalendarWriter = (deps: { calendar: CalendarDispatcherDeps; cr
         return error instanceof RpcError && error.code === 'not_found' && error.message.startsWith('CALENDAR_EVENT_NOT_FOUND');
       }
     },
+    noAlert: slug => deps.calendar.instances.get('calendar', slug)?.adapter_type === 'local' ? 'usual' : null,
   };
 };
 
@@ -154,6 +161,15 @@ export const occasionHoldingEvent = (db: Database.Database): ((slug: string, sou
     const found = row.get(slug, source_id) as { occasion_id: string; adopted: string | null } | undefined;
     return found === undefined ? undefined
       : { occasion_id: found.occasion_id, ...(found.adopted ? { adopted: JSON.parse(found.adopted) as AdoptedEvent } : {}) };
+  };
+};
+/** The exact calendar record an owner reviewed. A failed sync must not hide a live link. */
+export const occasionEventLink = (db: Database.Database) => {
+  ensureOccasionEventTables(db);
+  const query = db.prepare('SELECT slug,source_id,adopted FROM proactive_occasion_events WHERE occasion_id=?');
+  return (id: string) => {
+    const row = query.get(id) as { slug: string; source_id: string; adopted: string | null } | undefined;
+    return row && { slug: row.slug, source_id: row.source_id, adopted: row.adopted !== null };
   };
 };
 /** D-407 slice 5 — the bond takes an event the occasion did not write, in place of any it held: an occasion waiting for
@@ -214,13 +230,37 @@ export const occasionOwningEvent = (db: Database.Database): ((slug: string, sour
   return (slug, source_id) => (owner.get(slug, source_id) as { occasion_id: string } | undefined)?.occasion_id;
 };
 
+/** What an occasion makes of an event it holds. */
+export interface OccasionEventFacts {
+  /** D-407 slice 5 — private as the occasion is, whatever its calendar marks it. */
+  isPrivate(slug: string, source_id: string): boolean;
+  /** 2026-12-24 — whether the owner's usual alert comes for an event the occasion wrote: not while it is muted. Undefined for an
+   *  event it did not write, whose alert is its own. */
+  usualAlert(slug: string, source_id: string): boolean | undefined;
+}
+export const occasionEventFacts = (db: Database.Database, read: (id: string) => Occasion | null | undefined): OccasionEventFacts => {
+  const holder = occasionOwningEvent(db);
+  const wrote = db.prepare('SELECT 1 FROM proactive_occasion_events WHERE slug=? AND source_id=? AND adopted IS NULL');
+  const occasionOf = (slug: string, source_id: string): Occasion | undefined => {
+    const id = holder(slug, source_id);
+    return id === undefined ? undefined : read(id) ?? undefined;
+  };
+  return {
+    isPrivate: (slug, source_id) => { const occasion = occasionOf(slug, source_id); return occasion !== undefined && occasionIsPrivate(occasion); },
+    usualAlert: (slug, source_id) => {
+      const occasion = wrote.get(slug, source_id) === undefined ? undefined : occasionOf(slug, source_id);
+      return occasion && occasion.muted !== true;
+    },
+  };
+};
+
 /** What an occasion's event says it is. */
 export const OCCASION_EVENT_NOTE = 'An occasion in Recued.';
 /** A failed write is tried again after this long, not every minute. */
 const RETRY_MS = 5 * 60_000;
 
 /** An occasion's event on its date: at its time for an hour, else the whole day; private and alerted as it is. */
-export const occasionEventFields = (occasion: Occasion, on: string, ownerZone: string): OccasionEventFields => {
+export const occasionEventFields = (occasion: Occasion, on: string, ownerZone: string, noAlert: null | 'usual' = null): OccasionEventFields => {
   const at = occasionTimeOn(occasion, on);
   const allDay = at === undefined;
   const start = allDay ? calendarDayMs(on)! : at;
@@ -230,7 +270,7 @@ export const occasionEventFields = (occasion: Occasion, on: string, ownerZone: s
     timezone: allDay ? ownerZone : String(occasion.time_zone), is_all_day: allDay,
     marked_private: occasionIsPrivate(occasion),
     // A muted occasion's event keeps its date, and no alert.
-    alert_minutes: occasion.muted ? null : occasion.alert_minutes ?? null,
+    alert_minutes: occasion.muted ? noAlert : occasion.alert_minutes ?? noAlert,
   };
 };
 
@@ -273,6 +313,9 @@ export const createOccasionCalendarSync = (deps: OccasionCalendarSyncDeps): Occa
     return row !== undefined && row.tried === tried && deps.now() - row.at < RETRY_MS;
   };
   const triedFor = (occasion: Occasion | undefined): string => JSON.stringify([occasion?.updated_at ?? 'deleted', deps.choice()]);
+  /** ⛔ An event in Recued's calendar was written with no alert as "none" until 2026-12-24, and the usual one came all the same. Read
+   *  against what is wanted now it differs, so it is written once more, or it would have gone silent. */
+  const fieldsOf = (occasion: Occasion, on: string, slug: string): OccasionEventFields => occasionEventFields(occasion, on, deps.timeZone(), deps.writer.noAlert(slug));
   const hashOf = (fields: OccasionEventFields): string => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
   /** What was last written, kept whole so an edit sends only what changed. */
   const writtenOf = (fields: OccasionEventFields): string => JSON.stringify(fields);
@@ -335,12 +378,12 @@ export const createOccasionCalendarSync = (deps: OccasionCalendarSyncDeps): Occa
       deps.save({ ...input, in_calendar: false }); drop(link);
       return 'gone';
     }
-    if (whenOf(event) === whenOf(before) || whenOf(occasionEventFields(occasion, on, deps.timeZone())) !== whenOf(before)) return undefined;
+    if (whenOf(event) === whenOf(before) || whenOf(fieldsOf(occasion, on, link.slug)) !== whenOf(before)) return undefined;
     const moved = movedTo(occasion, event);
     const saved = deps.save(moved.input);
     // The event already holds the new when: it is recorded as written, the rest as it was, so only what the owner
     // changes in Recued is sent. Its date is the link's even when the phone moved it into the past: a past event stays.
-    const now = occasionEventFields(saved, moved.on, deps.timeZone());
+    const now = fieldsOf(saved, moved.on, link.slug);
     put({ ...link, cycle: moved.on, shape: shapeOf(now),
       written: writtenOf({ ...before, start_at: now.start_at, end_at: now.end_at, is_all_day: now.is_all_day, timezone: now.timezone }) });
     return saved;
@@ -358,8 +401,11 @@ export const createOccasionCalendarSync = (deps: OccasionCalendarSyncDeps): Occa
       if (await deps.writer.gone(link.slug, link.calendar_id, link.source_id)) drop(link);
       return;
     }
-    if (whenOf(event) === whenOf(before)) return;
+    // Older editors could change the time without releasing the appointment.
+    // Heal that disagreement from the event, even when the event has not moved.
     const moved = movedTo(occasion, event);
+    if (whenOf(event) === whenOf(before) && moved.on === on && moved.input.time === occasion.time
+      && moved.input.time_zone === occasion.time_zone) return;
     deps.save(moved.input);
     // Moved into the past: it happened, and the link goes, as for any past date.
     if (moved.on < today) { drop(link); return; }
@@ -382,7 +428,7 @@ export const createOccasionCalendarSync = (deps: OccasionCalendarSyncDeps): Occa
         if (on === null) { if (link) await removeFuture(link, today); return; }
       }
     }
-    const fields = occasionEventFields(occasion, on, deps.timeZone());
+    const fields = fieldsOf(occasion, on, choice.slug);
     const written = writtenOf(fields); const shape = shapeOf(fields);
     if (link && (link.slug !== choice.slug || link.calendar_id !== choice.calendar_id || link.shape !== shape)) { await removeFuture(link, today); link = undefined; }
     // The last one happened: the next gets an event of its own.
@@ -428,7 +474,7 @@ export const createOccasionCalendarSync = (deps: OccasionCalendarSyncDeps): Occa
       const link = get(occasion.id); const choice = deps.choice();
       // D-407 slice 5 — an event the occasion did not write carries none of its alert: the occasion sends it.
       return link !== undefined && !link.adopted && choice !== null && wanted(occasion, choice) && link.cycle === on
-        && link.written === writtenOf(occasionEventFields(occasion, on, deps.timeZone()));
+        && link.written === writtenOf(fieldsOf(occasion, on, link.slug));
     },
     events() {
       // Each event under the calendar it is in, which a changed choice has not moved yet; a failure under that calendar,

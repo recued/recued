@@ -32,7 +32,7 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  AI_AUTOMATION_LEAD_ASK_KIND, aiAutomationLeadCrmOf, aiAutomationLeadLine, fallbackDisplayName, reminderMailReference,
+  AI_AUTOMATION_LEAD_ASK_KIND, aiAutomationLeadCrmOf, aiAutomationLeadLine, emailLocalPart, reminderMailReference,
   SALES_LEAD_NEED_WORDS, SALES_LEAD_VARIABLES, TASK_COMPLETION_NOTE_MAX, TASK_TITLE_MAX, workEntityIdFromIdempotencyKey,
   type AiAutomationLeadCrm, type AiAutomationLeadRecord, type AiAutomationLeadRun, type CollectionRecord, type Task, type TaskCreateInput,
   type TaskMailUpdateRequest,
@@ -95,11 +95,11 @@ const capital = (text: string): string => text.charAt(0).toUpperCase() + text.sl
 
 /** A contact's name as a lead reads it: on one line, at most 120 characters. None when it says no more than the
  *  address a lead with no name shows already: empty, an address, or the address's own first part, which is what a
- *  contact made from mail is named until someone names them (`fallbackDisplayName`: a sender's From name does not
- *  reach the contacts today). */
+ *  contact made from mail is called where the address spells no name (`fallbackDisplayName`: a sender's From name is
+ *  not taken). */
 export const aiAutomationLeadName = (value: string | null | undefined, address: string): string | undefined => {
   const name = (value ?? '').replace(/\s+/gu, ' ').trim().slice(0, 120).trim();
-  return name !== '' && !name.includes('@') && name.toLowerCase() !== fallbackDisplayName(address).toLowerCase()
+  return name !== '' && !name.includes('@') && name.toLowerCase() !== emailLocalPart(address).toLowerCase()
     ? name : undefined;
 };
 

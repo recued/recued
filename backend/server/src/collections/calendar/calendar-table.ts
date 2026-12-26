@@ -51,13 +51,16 @@ import {
   dropFtsTable,
   indexRecord as ftsIndexRecord,
   deleteRecord as ftsDeleteRecord,
+  toFtsExpression,
   type FtsWordCheck,
 } from '@recued/fts';
 // One definition of the trailing-`*` prefix convention, shared with the generic
 // collection table — see the note on `toFtsMatch`.
 import {
   applyRecencyFloor,
+  plainWordPrefixes,
   relaxToPresentPrefixTokens,
+  searchScope,
   toFtsMatch,
 } from '../table.js';
 import type {
@@ -180,6 +183,16 @@ export const calendarRuleLearned = (before: CanonicalEvent, after: CanonicalEven
 export const calendarMarkingLearned = (before: CanonicalEvent, after: CanonicalEvent, changed: readonly string[]): boolean =>
   changed.length === 1 && changed[0] === 'marked_private' && before.marked_private === undefined && after.marked_private === true;
 
+/** 2026-12-24 — nor is "no alert" at Google, which was read like its calendar's default. */
+export const calendarAlertLearned = (before: CanonicalEvent, after: CanonicalEvent, changed: readonly string[]): boolean =>
+  changed.length === 1 && changed[0] === 'reminders' && before.reminders === undefined && after.reminders?.length === 0;
+
+/** D-421 — nor are notes Recued reads differently since an update: the provider's version of the event
+ *  is the one stored. */
+export const calendarNotesReadAnew = (
+  before: string | null | undefined, after: string | null | undefined, changed: readonly string[],
+): boolean => changed.length === 1 && changed[0] === 'description' && typeof after === 'string' && before === after;
+
 export const calendarEventChanges = (before: CanonicalEvent, after: CanonicalEvent): string[] => {
   const a = JSON.parse(JSON.stringify(before)) as Record<string, unknown>;
   const b = JSON.parse(JSON.stringify(after)) as Record<string, unknown>;
@@ -241,7 +254,7 @@ export interface CalendarListQuery {
   /** D-315 slice 7 — every row of one iCalendar UID: a one-off event, or each
    *  stored occurrence of a series. How a recipe finds the event an emailed
    *  invite is about, wherever its time has moved. */
-  ical_uid?: string;
+  ical_uid?: string | readonly string[];
   recurring_event_id?: string;
   /** Filter on event status. */
   status?: CanonicalEvent['status'];
@@ -258,7 +271,9 @@ export interface CalendarListQuery {
  *  `prev` carries: `source_id` is the row's address, not one of its fields. */
 export type CalendarListRow = CalendarRecordHotFields & { readonly source_id: string };
 
-export interface CalendarSearchQuery {
+type CalendarSearchScope = Pick<CalendarListQuery, 'calendar_id' | 'start_since' | 'start_until'>;
+
+export interface CalendarSearchQuery extends CalendarSearchScope {
   /** Raw FTS5 MATCH expression. Callers sanitize user input. */
   query: string;
   limit?: number;
@@ -284,6 +299,23 @@ export interface CalendarSearchMatch {
   body_truncated?: boolean;
   /** D-407 Q8 — the event's own calendar marks it private (`CanonicalEvent.marked_private`). */
   marked_private?: true;
+  /** 2026-12-24 — the alerts set on the event itself (`CanonicalEvent.reminders`). */
+  reminders?: CanonicalEvent['reminders'];
+}
+
+export interface CalendarOutsideDates {
+  count: number;
+  distance: number;
+  start_at: number;
+  end_at: number;
+  is_all_day: boolean;
+}
+
+interface CalendarSearchPage {
+  matches: CalendarSearchMatch[];
+  more: boolean;
+  /** Only count outside a window if every calendar has missed it. */
+  outsideDates?: () => CalendarOutsideDates | undefined;
 }
 
 export interface CalendarCollectionTable {
@@ -318,14 +350,22 @@ export interface CalendarCollectionTable {
    *  (current + prior payloads + inline body + etag), so a reader gets
    *  `prior` without a second round-trip per event. */
   listSnapshots(query: CalendarListQuery): CalendarRowSnapshot[];
+  /** 2026-12-24 — the events that start in `[from, until)` with an alert set on them, soonest first (`event-alerts.ts`). */
+  listWithAlerts(from: number, until: number): CalendarRowSnapshot[];
+  /** 2026-12-24 — the dates from `from` on of the repeating events saved at one moment, soonest first: Recued's own calendar keeps
+   *  one event as a series for each of its weekdays, all with the same `created_at` (`local-weekly-series.ts`). */
+  listRepeatingSavedAt(created_at: number, from: number): CalendarRowSnapshot[];
   /** Upcoming saved events with a pending guest. The caller verifies which guest owns the reply. */
   invitationCandidates(query: {
     now: number; today: number; after?: CalendarNeedsReplyCursor;
   }): Iterable<{ record_id: string; event: CanonicalEvent }>;
   /** Indexed explicit links to one mailbox-qualified email, newest changes first. */
   listMailLinks(target: import('@recued/contracts').SavedWorkAddress, limit: number): CalendarRowSnapshot[];
+  /** Short samples of event titles and descriptions for the languages to try after a search misses. */
+  languageSamples(query: Pick<CalendarListQuery, 'calendar_id' | 'start_since' | 'start_until' | 'limit'>): string[];
   /** FTS5 search over summary + description + location. */
   search(query: CalendarSearchQuery): CalendarSearchMatch[];
+  searchPage(query: CalendarSearchQuery): CalendarSearchPage;
   /** Each plain word of a search checked against this calendar's index — see
    *  `CollectionTable.checkSpelling`. */
   checkSpelling(query: string): FtsWordCheck[];
@@ -917,12 +957,8 @@ export const createCalendarTable = (
     };
   };
 
-  const buildListQuery = (
-    query: CalendarListQuery, busyOnly = false,
-  ): { sql: string; params: unknown[] } => {
-    const where: string[] = busyOnly
-      ? ["status <> 'cancelled'", "COALESCE(json_extract(record_payload, '$.availability'), 'busy') <> 'free'"]
-      : [];
+  const calendarScope = (query: CalendarSearchScope) => {
+    const where: string[] = [];
     const params: unknown[] = [];
     if (query.start_since !== undefined) {
       where.push('start_at >= ?');
@@ -932,6 +968,18 @@ export const createCalendarTable = (
       where.push('start_at < ?');
       params.push(query.start_until);
     }
+    if (query.calendar_id !== undefined) {
+      where.push('calendar_id = ?');
+      params.push(query.calendar_id);
+    }
+    return { where, params };
+  };
+
+  const buildListQuery = (
+    query: CalendarListQuery, busyOnly = false,
+  ): { sql: string; params: unknown[] } => {
+    const { where, params } = calendarScope(query);
+    if (busyOnly) where.push("status <> 'cancelled'", "COALESCE(json_extract(record_payload, '$.availability'), 'busy') <> 'free'");
     if (query.end_after !== undefined) {
       where.push('end_at > ?');
       params.push(query.end_after);
@@ -944,13 +992,10 @@ export const createCalendarTable = (
       where.push('modified_at > ?');
       params.push(query.modified_since);
     }
-    if (query.calendar_id !== undefined) {
-      where.push('calendar_id = ?');
-      params.push(query.calendar_id);
-    }
     if (query.ical_uid !== undefined) {
-      where.push('ical_uid = ?');
-      params.push(query.ical_uid);
+      const uids = [query.ical_uid].flat();
+      where.push(`ical_uid IN (${uids.map(() => '?').join(', ')})`);
+      params.push(...uids);
     }
     if (query.recurring_event_id !== undefined) {
       where.push("json_extract(record_payload, '$.recurring_event_id') = ?");
@@ -982,6 +1027,20 @@ export const createCalendarTable = (
     const rows = db.prepare(sql).all(...params) as Row[];
     return rows.map((row) => ({ ...rowHotFields(row), source_id: row.source_id }));
   };
+
+  const alerting = db.prepare(`
+    SELECT * FROM ${tableName}
+    WHERE start_at >= ? AND start_at < ? AND status <> 'cancelled' AND json_array_length(record_payload, '$.reminders') > 0
+    ORDER BY start_at, record_id`);
+  const listWithAlerts: CalendarCollectionTable['listWithAlerts'] = (from, until) =>
+    (alerting.all(from, until) as Row[]).map(rowToSnapshot);
+
+  const savedTogether = db.prepare(`
+    SELECT * FROM ${tableName}
+    WHERE start_at >= ? AND is_recurring = 1 AND status <> 'cancelled' AND json_extract(record_payload, '$.created_at') = ?
+    ORDER BY start_at, record_id`);
+  const listRepeatingSavedAt: CalendarCollectionTable['listRepeatingSavedAt'] = (created_at, from) =>
+    (savedTogether.all(from, created_at) as Row[]).map(rowToSnapshot);
 
   const invitations = db.prepare(`
     SELECT record_id, record_payload FROM ${tableName}
@@ -1024,7 +1083,37 @@ export const createCalendarTable = (
     return rows.map(rowToSnapshot);
   };
 
-  const search = (query: CalendarSearchQuery): CalendarSearchMatch[] => {
+  // Read only the first part of the text the index has. A full snapshot decodes two event payloads and a large
+  // description. Each sample walks an existing index in reverse, without sorting every event to find the latest.
+  const languageSamples: CalendarCollectionTable['languageSamples'] = (query) => {
+    const windowed = query.start_since !== undefined || query.start_until !== undefined;
+    const recent = windowed ? 'WHERE start_at >= @since AND start_at < @until ORDER BY start_at DESC'
+      : query.calendar_id ? 'WHERE calendar_id = @calendar ORDER BY rowid DESC' : 'ORDER BY modified_at DESC';
+    // With both filters, look only at a bounded set inside the time window and discard other calendars before
+    // reading the text. A sparse calendar may give no hint, but never a language from a different calendar.
+    return db.prepare(`SELECT substr(summary, 1, 160) || char(10) || substr(coalesce(body_inline, ''), 1, 360)
+      FROM ${tableName} WHERE rowid IN (SELECT rowid FROM ${tableName} ${recent} LIMIT @limit)
+      AND (@calendar IS NULL OR calendar_id = @calendar)`).pluck().all({
+      since: query.start_since ?? Number.MIN_SAFE_INTEGER, until: query.start_until ?? Number.MAX_SAFE_INTEGER,
+      calendar: query.calendar_id ?? null, limit: calendarListLimit(query.limit),
+    }) as string[];
+  };
+
+  // Called only after a miss inside the dates. A single SQLite MIN takes the event
+  // columns from the nearest row. Count all the hits without loading any event text.
+  const outsideDates = (query: CalendarSearchQuery, expr: string): CalendarOutsideDates | undefined => {
+    const row = db.prepare(`
+      SELECT count(*) AS count, start_at, end_at, is_all_day,
+        min(CASE WHEN start_at < @since THEN @since - start_at ELSE start_at - @until END) AS distance
+      FROM ${ftsName} JOIN ${tableName} ON record_id = key
+      WHERE ${ftsName} MATCH @expr AND (@calendar IS NULL OR calendar_id = @calendar)
+        AND (start_at < @since OR start_at >= @until)
+    `).get({ expr, calendar: query.calendar_id ?? null, since: query.start_since ?? null, until: query.start_until ?? null }) as
+      Omit<CalendarOutsideDates, 'is_all_day'> & { is_all_day: number };
+    return row.count ? { ...row, is_all_day: row.is_all_day === 1 } : undefined;
+  };
+
+  const searchPage = (query: CalendarSearchQuery): CalendarSearchPage => {
     const limit = calendarListLimit(query.limit);
     // FTS5 MATCH parses its argument as a query expression, so a raw query
     // with punctuation (an email's `.`/`@`, a stray quote, a colon) is a
@@ -1037,27 +1126,25 @@ export const createCalendarTable = (
     // any caller probing whether this store holds a term. Now shares the one
     // definition in `collections/table.ts`, which quotes each token (protecting
     // FTS5 reserved words) and preserves `*` as a real prefix operator.
-    const ftsQuery = toFtsMatch(query.query);
-    if (ftsQuery === null) return [];
+    // Its OR and AND are kept where the query was written with them, as mail's are.
+    const ftsQuery = toFtsExpression(query.query) ?? toFtsMatch(query.query);
+    if (ftsQuery === null) return { matches: [], more: false };
     // The FTS column (index 1) contains summary + description + location +
     // attendee / organizer text (see ftsTextFor).
     // The index answers WHICH ROWS; the `SELECT *` below answers what is in
     // them. No `snippet()` — that round-trip was already being made.
-    const sql = `
-      SELECT key, rank
-      FROM ${ftsName}
-      WHERE ${ftsName} MATCH ?
-      ORDER BY rank
-      LIMIT ?
-    `;
-    const stmt = db.prepare(sql);
-    let matches = stmt.all(ftsQuery, limit) as Array<{
-      key: string;
-      rank: number;
-    }>;
+    const { where, params } = calendarScope(query);
+    const scope = searchScope(ftsName, tableName, where, params);
+    // A repeating meeting is many rows of one text and one rank. Inside dates the earliest of them comes first:
+    // an owner who asks when the next one is means the nearest, not the first one that was synced.
+    const dated = query.start_since !== undefined || query.start_until !== undefined;
+    const stmt = db.prepare(`SELECT key, rank ${scope.from} ORDER BY rank${dated ? ', start_at' : ''} LIMIT ?`);
+    // Ask for one extra key on a scoped page, never an extra description or a slot from the recency floor.
+    const ranked = (expr: string) => stmt.all(expr, ...params, where.length ? limit + 1 : limit) as Array<{ key: string; rank: number }>;
+    let matches = ranked(ftsQuery);
     // Which expression produced `matches` — the recency floor must rerun the
     // SAME one or it would surface rows relevance never considered.
-    let usedExpr: string | null = ftsQuery;
+    let usedExpr = ftsQuery;
     if (matches.length === 0) {
       // Same empty-result rung as the generic collection table: retry over the
       // tokens the index actually holds, in prefix form. An empty calendar and
@@ -1066,24 +1153,33 @@ export const createCalendarTable = (
       const relaxed = relaxToPresentPrefixTokens(db, ftsName, query.query);
       if (relaxed !== null) {
         try {
-          matches = stmt.all(relaxed, limit) as typeof matches;
+          matches = ranked(relaxed);
           usedExpr = relaxed;
         } catch {
           matches = [];
-          usedExpr = null;
         }
       }
     }
+    if (!matches.length) {
+      if (!dated) return { matches: [], more: false };
+      return { matches: [], more: false, outsideDates: () => {
+        const exact = outsideDates(query, ftsQuery);
+        // A plural counts too. If the retry dropped a word, the dates alone do not explain the miss.
+        if (exact || usedExpr === ftsQuery || usedExpr !== plainWordPrefixes(query.query).join(' ')) return exact;
+        return outsideDates(query, usedExpr);
+      } };
+    }
+    const more = where.length ? matches.length > limit : matches.length === limit;
+    if (matches.length > limit) matches.pop();
     // Same floor as the generic table, keyed on `modified_at`: a rescheduled or
     // corrected event is the calendar's version of a superseding mail, and its
-    // `received_at` can be months older than the change that matters.
-    if (usedExpr !== null) {
-      matches = applyRecencyFloor(db, {
-        ftsName, tableName, dateColumn: 'modified_at',
-        expr: usedExpr, limit, matches,
-      });
-    }
-    if (matches.length === 0) return [];
+    // `received_at` can be months older than the change that matters. Inside dates
+    // it takes no place from the next meeting: not for a later one of the same
+    // rank, and not the only one.
+    if (!dated || limit > 1) matches = applyRecencyFloor(db, {
+      ftsName, tableName, dateColumn: 'modified_at',
+      expr: usedExpr, limit, matches, scope, ties: !dated,
+    });
     const placeholders = matches.map(() => '?').join(',');
     const rows = db
       .prepare(`SELECT * FROM ${tableName} WHERE record_id IN (${placeholders})`)
@@ -1093,7 +1189,7 @@ export const createCalendarTable = (
     // one long description cannot take the turn, across the set so a wide search
     // cannot blow the packet. Spent in rank order — the tail degrades first.
     let bodyBudget = CALENDAR_BODY_TOTAL_CHARS;
-    return matches
+    const page = matches
       .map((m) => {
         const row = byId.get(m.key);
         if (!row) return null;
@@ -1114,6 +1210,7 @@ export const createCalendarTable = (
           bodyBudget -= text.length;
           body = cut ? { body: text, body_truncated: true } : { body: text };
         }
+        const { marked_private, reminders } = JSON.parse(row.record_payload) as CanonicalEvent;
         return {
           record_id: m.key,
           source_id: row.source_id,
@@ -1121,10 +1218,12 @@ export const createCalendarTable = (
           hot: rowHotFields(row),
           rank: m.rank,
           ...body,
-          ...((JSON.parse(row.record_payload) as CanonicalEvent).marked_private === true ? { marked_private: true as const } : {}),
+          ...(marked_private === true ? { marked_private: true as const } : {}),
+          ...(reminders !== undefined ? { reminders } : {}),
         };
       })
       .filter((x): x is CalendarSearchMatch => x !== null);
+    return { matches: page, more };
   };
 
   const totalBytes = (): number => {
@@ -1254,9 +1353,13 @@ export const createCalendarTable = (
     list,
     listBusy,
     listSnapshots,
+    languageSamples,
+    listWithAlerts,
+    listRepeatingSavedAt,
     invitationCandidates,
     listMailLinks: (target, limit) => mailLinks.list(target, limit).map(row => rowToSnapshot(row as Row)),
-    search,
+    search: query => searchPage(query).matches,
+    searchPage,
     checkSpelling: (query: string): FtsWordCheck[] => checkQuerySpelling(db, ftsName, query),
     summarizeParticipant,
     totalBytes,

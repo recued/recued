@@ -11,6 +11,7 @@ import { canonicalRecipeDefinition } from '@recued/recipes';
 import type { CommitGatewayDeps } from '@recued/gateway';
 import { IngredientError, mergeManifestStepInput, mergeManifestStepOutput } from '@recued/ingredients';
 import { hashStepPiiFields } from '@recued/transforms';
+import { ownWordsOf } from './auto-pii-apply.js';
 import type { createPreapprovalService } from './preapproval-service.js';
 import type { PreapprovalStorage } from './storage/preapproval-storage.js';
 import type { ExecuteResponse } from './types.js';
@@ -381,6 +382,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
         const input = resolveActualInput(call);
         const description = preparation.describe({ manifest, slug: call.slug,
           input: parsePreapprovalJson(input) as PreparedInvocation['input'], catalog: call.catalog,
+          own_words: ownWordsOf(mergeManifestStepInput(manifest.input, call.input, { trustedSurfaceDispatch: false }), host.stores.config),
           output: mergeManifestStepOutput(manifest.output, call.output), connection_name: call.connection_name,
           origin: run.plan.origin, recipe: snapshot, path: call.stepMeta!.invocation_path! });
         if (description.kind !== 'resolved') return refuse(description.reason);
@@ -575,11 +577,14 @@ export const createPreapprovalExecutionRuntime = (deps: {
           },
           async beforeCliProvider(call) {
             const binding = preparation.manifest(call.slug)?.surfaces?.connector?.executes?.[call.operation_key];
+            // The pack's own call, from where the owner set its program.
+            const expected = binding?.kind === 'cli_invocation'
+              ? deps.service.locateProgram({ ...call, binding, path_after: undefined }) : undefined;
             if (current() !== frame || frame.member.family !== 'cli' || !frame.call.catalog
               || frame.gateway_resolved || frame.member.op_id !== call.operation_id
               || call.slug !== frame.call.slug || path(call.stepMeta) !== path(frame.call.stepMeta)
               || preapprovalHash(call.args) !== preapprovalHash(frame.member.input)
-              || !binding || preapprovalHash(call.binding) !== preapprovalHash(binding)) {
+              || !expected || preapprovalHash([call.binding, call.path_after ?? []]) !== preapprovalHash([expected.binding, expected.path_after ?? []])) {
               return refuse('The CLI process has no matching unused reviewed invocation.');
             }
             await validateClaim(frame, true);
@@ -659,7 +664,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
               const result = nested.result as ExecuteResponse | null;
               if (!result || typeof result.success !== 'boolean' || !Array.isArray(result.errors)) return refuse('The nested result is invalid.');
               if (nested.claim) await repository.settleMember(nested.claim, { status: result.success ? 'succeeded' : 'failed',
-                result, message: result.success ? 'Completed.' : 'The nested recipe failed.' });
+                result, message: result.success ? 'Completed.' : 'The workflow it starts failed.' });
               if (!result.success) throw new Error('The nested recipe failed.');
               return result;
             }

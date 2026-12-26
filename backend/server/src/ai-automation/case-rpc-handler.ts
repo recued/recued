@@ -11,7 +11,7 @@
 import {
   AI_AUTOMATION_AUTO_NOT_SWITCHED_OVER, AI_AUTOMATION_AUTO_REVIEW_MOVED,
   AI_AUTOMATION_PRICE_WRITTEN_INPUTS, AI_AUTOMATION_RECORD_START_CHANGES, isAiAutomationBookingApp, parseAiAutomationPriceInputs, parseAiAutomationPriceSource,
-  RpcError, type AiAutomationCaseRef, type AiAutomationLogRequest, type AiAutomationPriceEmailRef,
+  RpcError, isLiveCaseGroup, isChatModelSourceId, type AiAutomationCaseRef, type AiAutomationLogRequest, type AiAutomationPriceEmailRef,
   type AiAutomationPriceInputs, type AiAutomationPriceSourceDraft,
   type AiAutomationRecordStartsPreviewRequest, type HandlerSlice, type ServerRpcRegistry,
 } from '@recued/contracts';
@@ -21,18 +21,24 @@ import type { AiAutomationService } from './ai-automation-service.js';
 import type { WsClient } from '../ws-server.js';
 
 type Methods = 'ai_automation.case.get' | 'ai_automation.case.take_over' | 'ai_automation.case.hand_back'
+  | 'ai_automation.cases.list' | 'ai_automation.case.history'
+  | 'ai_automation.cases.attention' | 'ai_automation.case.offer'
+  | 'ai_automation.case.change_reminder'
+  | 'ai_automation.playbooks.list' | 'ai_automation.playbooks.save' | 'ai_automation.playbook.versions' | 'ai_automation.playbook.draft'
+  | 'ai_automation.playbook.results'
+  | 'ai_automation.cases.live' | 'ai_automation.case.explain_mail' | 'ai_automation.case.alternatives'
   | 'ai_automation.log.list' | 'ai_automation.what_it_does' | 'ai_automation.setup' | 'ai_automation.record_starts.preview'
   | 'ai_automation.price_source.try' | 'ai_automation.price_source.set'
   | 'ai_automation.learned.list' | 'ai_automation.learned.end' | 'ai_automation.action.wrong_call' | 'ai_automation.rehearsal.presets'
-  | 'ai_automation.knowledge.read' | 'ai_automation.waiting.list' | 'ai_automation.booking.types'
+  | 'ai_automation.knowledge.read' | 'ai_automation.waiting.list' | 'ai_automation.booking.types' | 'ai_automation.template.suggest'
   | 'ai_automation.auto.review' | 'ai_automation.auto.switch_on' | 'ai_automation.auto.turn_off'
   | 'ai_automation.limits.history' | 'ai_automation.notify_first.messages' | 'ai_automation.invoice_reminders.mailboxes'
   // D-410 slice 12e, its fifth part — the owner's Done on a tenant's request, and what its setting offers.
-  | 'ai_automation.case.done' | 'ai_automation.tenant_requests.offers';
+  | 'ai_automation.case.visit_cancelled' | 'ai_automation.case.done' | 'ai_automation.tenant_requests.offers';
 
 /** What the controls need of the service. */
 export type AiAutomationCaseControls = Pick<
-  AiAutomationService, 'caseView' | 'takeOver' | 'handBack' | 'logPage' | 'whatItDoes' | 'setup' | 'recordStartsPreview'
+  AiAutomationService, 'casesPage' | 'caseHistory' | 'caseView' | 'takeOver' | 'handBack' | 'logPage' | 'whatItDoes' | 'setup' | 'recordStartsPreview'
   | 'tryPriceSource' | 'setPriceSource' | 'learnedRules' | 'endLearnedRule' | 'wrongCall' | 'rehearsalPresets' | 'knowledgeRead'
   | 'waitingList'
   | 'bookingTypes'
@@ -40,7 +46,7 @@ export type AiAutomationCaseControls = Pick<
   | 'limitsHistory' | 'dayMessages'
   | 'reminderMailboxes'
   | 'requestDone' | 'tenantRequestsOffers'
->;
+> & Partial<Pick<AiAutomationService, 'visitCancelled' | 'suggestTemplate' | 'results' | 'playbookShelf' | 'savePlaybook' | 'versions' | 'changeReminder' | 'attention' | 'offer' | 'liveCases' | 'explainMail' | 'alternatives'>>;
 
 /** The words for a case that is not there: deleted with its dish, or never was. */
 export const AI_AUTOMATION_CASE_GONE = 'That case is no longer there.';
@@ -54,6 +60,13 @@ export const AI_AUTOMATION_GONE = 'That AI automation is no longer there.';
 
 /** An id the store minted (`case_<uuid>`), or a Chat's id: text, no longer than this, with no control characters. */
 const ID_MAX = 256;
+
+// Only the existing paired-owner reads can list choices before an automation exists.
+const setupOrId = (args: Record<string, unknown>): string | null => {
+  if (args.for_setup === undefined) return idOf(args.automation_id, 'the automation');
+  if (args.for_setup === true && args.automation_id === undefined) return null;
+  throw new RpcError('bad_request', 'Choose an existing automation or start a new one.', 400);
+};
 
 const idOf = (value: unknown, what: string): string => {
   // eslint-disable-next-line no-control-regex
@@ -178,19 +191,155 @@ export const makeAiAutomationCaseRpcHandlers = (
       throw new RpcError('unauthorized', 'A case is worked from a paired webclient.', 401);
     }
   };
+  const numberOf = (value: unknown): number => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new RpcError('bad_request', 'Provide a valid page position.', 400);
+    }
+    return value;
+  };
   const gone = (): never => { throw new RpcError('not_found', AI_AUTOMATION_CASE_GONE, 404); };
   return {
     methods: [
       'ai_automation.case.get', 'ai_automation.case.take_over', 'ai_automation.case.hand_back', 'ai_automation.log.list',
+      'ai_automation.cases.list', 'ai_automation.case.history',
+      'ai_automation.cases.live', 'ai_automation.case.explain_mail', 'ai_automation.case.alternatives',
+      'ai_automation.playbook.results',
+      'ai_automation.playbooks.list', 'ai_automation.playbooks.save', 'ai_automation.playbook.versions', 'ai_automation.playbook.draft',
+      'ai_automation.case.change_reminder',
+      'ai_automation.cases.attention', 'ai_automation.case.offer',
       'ai_automation.what_it_does', 'ai_automation.setup', 'ai_automation.record_starts.preview',
       'ai_automation.price_source.try', 'ai_automation.price_source.set',
       'ai_automation.learned.list', 'ai_automation.learned.end', 'ai_automation.action.wrong_call', 'ai_automation.rehearsal.presets',
-      'ai_automation.knowledge.read', 'ai_automation.waiting.list', 'ai_automation.booking.types',
+      'ai_automation.knowledge.read', 'ai_automation.waiting.list', 'ai_automation.booking.types', 'ai_automation.template.suggest',
       'ai_automation.auto.review', 'ai_automation.auto.switch_on', 'ai_automation.auto.turn_off',
       'ai_automation.limits.history', 'ai_automation.notify_first.messages', 'ai_automation.invoice_reminders.mailboxes',
-      'ai_automation.case.done', 'ai_automation.tenant_requests.offers',
+      'ai_automation.case.visit_cancelled', 'ai_automation.case.done', 'ai_automation.tenant_requests.offers',
     ],
     handlers: {
+      'ai_automation.cases.attention': async (raw, client) => {
+        owner(client);
+        const a = argsOf(raw, ['cursor']);
+        const cursor = a.cursor === undefined ? undefined : argsOf(a.cursor, ['since', 'case_id']);
+        if (!cases.attention) return gone();
+        return cases.attention(cursor ? { cursor: {
+          since: numberOf(cursor.since), case_id: idOf(cursor.case_id, 'the case'),
+        } } : {});
+      },
+      'ai_automation.case.offer': async (raw, client) => {
+        owner(client);
+        const a = argsOf(raw, ['automation_id', 'case_id', 'conflict_id', 'edit', 'confirm','afternoons']);
+        const review = (value: unknown) => {
+          const r = argsOf(value, ['review_id', 'body']);
+          if (typeof r.body !== 'string' || !r.body.trim() || r.body.length > 4096) {
+            throw new RpcError('bad_request', 'Check the reply again.', 400);
+          }
+          return { review_id: idOf(r.review_id, 'the review'), body: r.body };
+        };
+        if (!cases.offer || (a.afternoons!==undefined && a.afternoons!==true) || (a.edit !== undefined && a.confirm !== undefined)) {
+          throw new RpcError('bad_request', 'Review the reply before sending.', 400);
+        }
+        return cases.offer({
+          automation_id: idOf(a.automation_id, 'the automation'), case_id: idOf(a.case_id, 'the case'),
+          conflict_id: idOf(a.conflict_id, 'the availability check'),
+          ...(a.afternoons===true && {afternoons:true}),
+          ...(a.edit !== undefined && { edit: review(a.edit) }),
+          ...(a.confirm !== undefined && { confirm: review(a.confirm) }),
+        });
+      },
+      'ai_automation.case.change_reminder': async (raw,client)=>{
+        owner(client);
+        const a=argsOf(raw,['automation_id','case_id','id','due_at','minutes']);
+        if (!cases.changeReminder || (a.minutes!==1440 && a.minutes!==2880)) {
+          throw new RpcError('bad_request','Choose one day or two days.',400);
+        }
+        return cases.changeReminder({automation_id:idOf(a.automation_id,'the automation'),case_id:idOf(a.case_id,'the case'),
+          id:numberOf(a.id),due_at:numberOf(a.due_at),minutes:a.minutes});
+      },
+      'ai_automation.playbooks.list':async(raw,client)=>{
+        owner(client);
+        argsOf(raw,[]);
+        if (!cases.playbookShelf) return gone();
+        return cases.playbookShelf();
+      },
+      'ai_automation.playbooks.save':async(raw,client)=>{
+        owner(client);
+        if (!cases.savePlaybook) return gone();
+        const input=argsOf(raw,['id','revision','reusable','draft','base','remove','request_id']);
+        if ('request_id' in input && ('revision' in input || 'id' in input || 'remove' in input)) {
+          throw new RpcError('bad_request','Only new copies can use a save request ID.',400);
+        }
+        if ('remove' in input) {
+          if (input.remove!==true || Object.keys(input).length!==3) throw new RpcError('bad_request','Check this draft.',400);
+          return cases.savePlaybook({remove:true,id:idOf(input.id,'the draft'),revision:idOf(input.revision,'the revision')});
+        }
+        if (input.id!==undefined || input.revision!==undefined) {
+          idOf(input.id,'the draft'); idOf(input.revision,'the revision');
+        }
+        return cases.savePlaybook(raw);
+      },
+      'ai_automation.playbook.versions':async(raw,client)=>{
+        owner(client);
+        if (!cases.versions) return gone();
+        return cases.versions(idOf(argsOf(raw,['automation_id']).automation_id,'the automation'));
+      },
+      'ai_automation.playbook.draft':async(raw,client)=>{
+        owner(client);
+        if (!cases.versions) return gone();
+        const a=argsOf(raw,['automation_id','version','draft','rule']);
+        const automation_id=idOf(a.automation_id,'the automation');
+        return cases.versions(automation_id,{automation_id,version:idOf(a.version,'the version'),
+          draft:a.draft===null ? null:idOf(a.draft,'the draft'),rule:a.rule===null ? null:idOf(a.rule,'a rule')});
+      },
+      'ai_automation.playbook.results':async(raw,client)=>{
+        owner(client);
+        const a=argsOf(raw,['automation_id','version','compare','days']);
+        if (!cases.results) return gone();
+        if (a.days!==7 && a.days!==30) throw new RpcError('bad_request','Choose 7 or 30 days.',400);
+        return cases.results({automation_id:idOf(a.automation_id,'the automation'),version:idOf(a.version,'the version'),
+          ...(a.compare!==undefined && {compare:idOf(a.compare,'the previous version')}),days:a.days});
+      },
+      'ai_automation.cases.live': async (raw, client) => {
+        owner(client);
+        const a = argsOf(raw,['automation_id','cursor','group','review']);
+        const cursor = a.cursor === undefined ? undefined : argsOf(a.cursor,['updated_at','case_id']);
+        if (!cases.liveCases || (a.review !== undefined && typeof a.review !== 'boolean') ||
+            ((cursor || a.group !== undefined) && !isLiveCaseGroup(a.group))) {
+          throw new RpcError('bad_request','Choose a group of cases.',400);
+        }
+        return cases.liveCases({ automation_id:idOf(a.automation_id,'the automation'), review:a.review === true,
+          ...(isLiveCaseGroup(a.group) && { group:a.group }),
+          ...(cursor && { cursor:{ updated_at:numberOf(cursor.updated_at), case_id:idOf(cursor.case_id,'the case') } }) });
+      },
+      'ai_automation.case.explain_mail': async (raw, client) => {
+        owner(client);
+        const a = argsOf(raw,['automation_id','slug','record_id']);
+        if (!cases.explainMail) return gone();
+        return cases.explainMail({ automation_id:idOf(a.automation_id,'the automation'), slug:idOf(a.slug,'the mailbox'),
+          record_id:idOf(a.record_id,'the email') });
+      },
+      'ai_automation.case.alternatives': async (raw, client) => {
+        owner(client);
+        const a = argsOf(raw,['automation_id','case_id','conflict_id','reviewed']);
+        if (!cases.alternatives || (a.reviewed !== undefined && (typeof a.reviewed !== 'string' || !a.reviewed || a.reviewed.length>1000))) {
+          throw new RpcError('bad_request','Check the draft again.',400);
+        }
+        return cases.alternatives({ automation_id:idOf(a.automation_id,'the automation'), case_id:idOf(a.case_id,'the case'),
+          conflict_id:idOf(a.conflict_id,'the availability check'), ...(typeof a.reviewed === 'string' && { reviewed:a.reviewed }) });
+      },
+      'ai_automation.cases.list': async (raw, client) => {
+        owner(client);
+        const args = argsOf(raw, ['automation_id', 'cursor']);
+        const cursor = args.cursor === undefined ? undefined : argsOf(args.cursor, ['updated_at', 'case_id']);
+        return cases.casesPage({ automation_id: idOf(args.automation_id, 'the automation'),
+          ...(cursor && { cursor: { updated_at: numberOf(cursor.updated_at), case_id: idOf(cursor.case_id, 'the case') } }) });
+      },
+      'ai_automation.case.history': async (raw, client) => {
+        owner(client);
+        const args = argsOf(raw, ['automation_id', 'case_id', 'cursor']);
+        const cursor = args.cursor === undefined ? undefined : argsOf(args.cursor, ['at', 'position']);
+        return cases.caseHistory({ automation_id: idOf(args.automation_id, 'the automation'), case_id: idOf(args.case_id, 'the case'),
+          ...(cursor && { cursor: { at: numberOf(cursor.at), position: numberOf(cursor.position) } }) });
+      },
       'ai_automation.case.get': async (raw, client) => { owner(client); return cases.caseView(refOf(raw)); },
       'ai_automation.case.take_over': async (raw, client) => {
         owner(client);
@@ -201,6 +350,12 @@ export const makeAiAutomationCaseRpcHandlers = (
         return await cases.handBack(idOf(argsOf(raw, ['case_id']).case_id, 'the case\'s id')) ?? gone();
       },
       // D-410 slice 12e, its fifth part — the owner says a tenant's request is done (ruling 32).
+      'ai_automation.case.visit_cancelled': async (raw,client) => {
+        owner(client);
+        const {case_id,revision} = argsOf(raw,['case_id','revision']);
+        if (!cases.visitCancelled) throw new RpcError('unavailable','Visit changes are unavailable.',503);
+        return await cases.visitCancelled(idOf(case_id,'a case'),idOf(revision,'the visit revision')) ?? gone();
+      },
       'ai_automation.case.done': async (raw, client) => {
         owner(client);
         const done = await cases.requestDone(idOf(argsOf(raw, ['case_id']).case_id, 'the case\'s id'));
@@ -289,8 +444,8 @@ export const makeAiAutomationCaseRpcHandlers = (
         if (!client.instance_id || client.client_kind !== 'webclient') {
           throw new RpcError('unauthorized', 'What an AI automation knows is read from a paired webclient.', 401);
         }
-        const automation_id = idOf(argsOf(raw, ['automation_id'], 'Provide the automation.').automation_id, 'the automation');
-        const read = await cases.knowledgeRead(automation_id);
+        const args = argsOf(raw, ['automation_id', 'for_setup'], 'Provide the automation.');
+        const read = await cases.knowledgeRead(setupOrId(args));
         if (read === null) throw new RpcError('not_found', AI_AUTOMATION_GONE, 404);
         return read;
       },
@@ -303,14 +458,23 @@ export const makeAiAutomationCaseRpcHandlers = (
         return cases.waitingList();
       },
       // D-410 part 5c, step 4a — what a booking app can book, for where an automation's bookings go.
+      'ai_automation.template.suggest': async (raw, client) => {
+        owner(client);
+        const { description, model } = argsOf(raw, ['description', 'model'], 'Describe the automation.');
+        if (!cases.suggestTemplate || !isChatModelSourceId(model) || typeof description !== 'string'
+          || !description.trim() || description.length > 1600) {
+          throw new RpcError('bad_request', 'Choose a model and describe the automation in up to 1,600 characters.', 400);
+        }
+        return cases.suggestTemplate({ model, description: description.trim() });
+      },
       'ai_automation.booking.types': async (raw, client) => {
         if (!client.instance_id || client.client_kind !== 'webclient') {
           throw new RpcError('unauthorized', 'Where an AI automation books is chosen from a paired webclient.', 401);
         }
-        const args = argsOf(raw, ['automation_id', 'app'], 'Provide the automation and the booking app.');
-        const automation_id = idOf(args.automation_id, 'the automation');
+        const args = argsOf(raw, ['automation_id', 'for_setup', 'app'], 'Provide the automation and the booking app.');
+        const automation_id = setupOrId(args);
         if (!isAiAutomationBookingApp(args.app)) throw new RpcError('bad_request', 'Name a booking app: calcom, acuity or calendly.', 400);
-        const types = await cases.bookingTypes({ automation_id, app: args.app });
+        const types = await cases.bookingTypes(automation_id === null ? { for_setup: true, app: args.app } : { automation_id, app: args.app });
         if (types === null) throw new RpcError('not_found', AI_AUTOMATION_GONE, 404);
         return types;
       },

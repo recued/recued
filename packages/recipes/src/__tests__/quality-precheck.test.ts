@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { qualityPrecheck, type QualityFinding } from '../quality-precheck.js';
+import { validateRecipe } from '../validate.js';
 
 const codes = (f: QualityFinding[]) => f.map((x) => x.check);
 const critical = (f: QualityFinding[]) => f.filter((x) => x.severity === 'critical');
@@ -45,12 +46,23 @@ describe('qualityPrecheck — orphans', () => {
     });
     expect(codes(qualityPrecheck(r))).toContain('orphan_step');
   });
+
+  it('counts what the currency of the amounts reads', () => {
+    const orphans = (currency?: string) => codes(qualityPrecheck(mkRecipe({
+      metadata: { ...mkRecipe().metadata, currency },
+      prefetch_steps: [...mkRecipe().prefetch_steps, { id: 'company', ingredient: 'company-reader', input: {} }],
+      steps: [...mkRecipe().steps, { id: 'code', transform: 'default', value: 'EUR', fallback: 'USD' }],
+    }))).filter((code) => code.startsWith('orphan_'));
+    expect(orphans()).toEqual(['orphan_prefetch', 'orphan_step']);
+    expect(orphans('{{step.company.code}}')).toEqual(['orphan_step']);
+    expect(orphans('{{step.code}}')).toEqual(['orphan_prefetch']);
+  });
 });
 
 describe('qualityPrecheck — vault leak', () => {
-  it('critical on vault ref in transform step', () => {
+  it.each(['{{vault.hubspot.token}}', '{{ vault.hubspot.token }}', '{{vault}}'])('critical on %s in transform step', (text) => {
     const r = mkRecipe({
-      steps: [{ id: 'bad', transform: 'template', text: '{{vault.hubspot.token}}' }],
+      steps: [{ id: 'bad', transform: 'template', text }],
     });
     const f = qualityPrecheck(r);
     expect(codes(f)).toContain('vault_leak');
@@ -564,6 +576,19 @@ describe('qualityPrecheck — pii_protect_bad_field_tag', () => {
       output: { sidebar: [{ type: 'summary', source: 'step.protect' }] },
     });
     expect(codes(qualityPrecheck(r))).toContain('pii_protect_bad_field_tag');
+  });
+
+  it('a tag of `known`, which says what else a text can hold, is held to the same', () => {
+    const withKnown = (known: unknown) => mkRecipe({
+      steps: [{ id: 'protect', transform: 'pii-protect', data: '{{step.deal}}', fields: [{ path: 'note', kind: 'content' }], known }],
+      output: { sidebar: [{ type: 'summary', source: 'step.protect' }] },
+    });
+    for (const fields of [[{ path: 'mails.[].from', kind: 'names' }], ['mails'], 'mails']) {
+      const known = { data: { mails: '{{step.mails}}' }, fields };
+      expect(qualityPrecheck(withKnown(known)).find((x) => x.check === 'pii_protect_bad_field_tag')?.detail, JSON.stringify(fields)).toContain('known.fields');
+      if (Array.isArray(fields)) expect(validateRecipe(withKnown(known)).issues.find((x) => x.code === 'pii_protect_bad_field_tag')).toMatchObject({ severity: 'error', path: 'steps[0].known.fields[0]' });
+    }
+    expect(codes(qualityPrecheck(withKnown({ data: { mails: '{{step.mails}}' }, fields: [{ path: 'mails.[].from', kind: 'name' }] })))).not.toContain('pii_protect_bad_field_tag');
   });
 
   it('valid tag -> no pii_protect_bad_field_tag', () => {

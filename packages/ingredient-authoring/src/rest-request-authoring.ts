@@ -1,6 +1,7 @@
 import { BULK_PACK_MAX_CONNECTION_REQUIREMENTS, publisherMayDeclare, validateConnectionRequirementShape, type RestExecutionBinding } from '@recued/contracts';
 import { restMergeQueryProblems, restStaticRequestProblems, restRequestPathSuffix } from '@recued/ingredients/rest-request-policy';
 import type { ValidationIssue } from '@recued/ingredients/validate';
+import { isLoweredFrom } from './lowered-call.js';
 
 export interface RestRequestField { key: string; type: 'object' | 'array'; description: string }
 type Field = Omit<RestRequestField, 'key'>;
@@ -39,7 +40,7 @@ export const restRequestIssueLocations = (operations: unknown, executes: unknown
   const locations = new Map<string, Pick<ValidationIssue, 'path' | 'reference_span'>>();
   if (!Array.isArray(operations) || !object(executes)) return locations;
   for (const [index, row] of operations.entries()) {
-    if (!object(row) || typeof row.op !== 'string' || !object(row.bind) || row.bind.kind !== 'rest' || executes[row.op] !== row.bind) continue;
+    if (!object(row) || typeof row.op !== 'string' || !object(row.bind) || row.bind.kind !== 'rest' || !isLoweredFrom(executes[row.op], row.bind)) continue;
     for (const problem of [...restStaticRequestProblems(row.bind, row.op), ...restMergeQueryProblems(row.bind, row.op)]) {
       const suffix = restRequestPathSuffix(problem.path), catalogPath = 'surfaces.api.executes.' + row.op + suffix;
       locations.set(JSON.stringify([catalogPath, problem.message]), { path: 'operations[' + index + '].bind' + suffix,

@@ -456,7 +456,15 @@ export const createBlobStore = (root: string, options: BlobStoreOptions = {}): B
         };
         // 0600: this is the one place a keyed blob's plaintext exists as a file,
         // so it is owner-only for the moment it does.
-        await pipeline(decryptGen(), createWriteStream(destPath, { mode: 0o600 }));
+        const writer = createWriteStream(destPath, { mode: 0o600 });
+        // The source can fail while the writer is still opening the file.
+        // Wait for close before unlinking so a late open cannot recreate it.
+        const closed = new Promise<void>(resolve => writer.once('close', resolve));
+        try {
+          await pipeline(decryptGen(), writer);
+        } finally {
+          await closed;
+        }
       } catch (err) {
         // Tag mismatch / torn read / write failure — never leave (possibly
         // unverified) plaintext at destPath for a consumer.

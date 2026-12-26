@@ -80,6 +80,21 @@ describe('native situation saved-field provenance', () => {
     expect(result.source_citations?.[0]?.read_at).toBe(NOW);
   });
 
+  it('gives an AI app the same facts and their limits, with no mark of the app\'s to copy', async () => {
+    const f = fixture(); const handler = buildChatTier1Handlers(f.deps)['situation.query']!;
+    const here = await f.run(f.field());
+    const there = await handler(f.field(), { ...ctx, channel: 'mcp_wire', execution_source: owner });
+    if (!there.ok) throw new Error(there.reason);
+    const mine = here.result as any, theirs = there.result as any;
+    expect(theirs.fact_context).toEqual(mine.fact_context);
+    expect(mine.citation_sources).not.toHaveLength(0); expect(theirs).not.toHaveProperty('citation_sources');
+    expect(JSON.stringify(theirs)).not.toMatch(/#source|Copy the returned|Copy its complete/u);
+    expect(theirs.citation_hint).toMatch(/^Where it matters, say in your own words which record, document or email a claim comes from\./u);
+    for (const limit of ['not a complete asset', 'computed situation dimension', 'Keep these roles distinct.']) {
+      expect(mine.citation_hint).toContain(limit); expect(theirs.citation_hint).toContain(limit);
+    }
+  });
+
   it('leaves speculative prefetch outside explicit-query citation authority', async () => {
     const f = fixture();
     const native = await f.query({ time: NOW, text: 'Projection', surface: 'prefetch' }, f.access.context(owner, 'core.situation.prefetch'));

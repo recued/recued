@@ -216,19 +216,37 @@ export function countOutstandingOccurrences(
   pauseUntil?: number,
   closedDates?: readonly string[],
 ): { count: number; capped: boolean } {
+  const { count, capped } = scanOutstandingOccurrences(
+    cronExpression, lastRunAt, now, limit, timeZone, skipped, pauseUntil, closedDates);
+  return { count, capped };
+}
+
+/** That count, with the last occurrence it reached. */
+function scanOutstandingOccurrences(
+  cronExpression: string,
+  lastRunAt: number,
+  now: number,
+  limit: number,
+  timeZone?: string,
+  skipped: readonly number[] = [],
+  pauseUntil?: number,
+  closedDates?: readonly string[],
+): { count: number; capped: boolean; last?: number } {
   const parts = cronExpression.trim().split(/\s+/);
   if (parts.length !== 5 || limit <= 0) return { count: 0, capped: false };
   let count = 0;
+  let last: number | undefined;
   let at = lastRunAt;
   for (;;) {
     // Step strictly forward: `nextCronMatch` returns the current minute
     // when it matches, so starting at `at` would count it again.
     const match = nextCronMatch(parts, at + 60_000, undefined, timeZone, closedDates);
-    if (match === null || match > now) return { count, capped: false };
+    if (match === null || match > now) return { count, capped: false, last };
     at = match;
     if (pausedMinute(parts, pauseUntil, match, timeZone) || skippedMinute(parts, skipped, match, timeZone)) continue;
     count += 1;
-    if (count >= limit) return { count, capped: true };
+    last = match;
+    if (count >= limit) return { count, capped: true, last };
   }
 }
 
@@ -252,16 +270,20 @@ export function countMissedCycles(
   now: number,
   serverTimeZone?: string,
 ): number | 'unknown' {
+  const missed = scanMissedCycles(schedule, now, serverTimeZone);
+  return missed === null ? 'unknown' : Math.max(0, missed.count - 1);
+}
+
+/** Every occurrence the schedule missed; null when that cannot be read. */
+function scanMissedCycles(schedule: ScheduleForCatchUp, now: number, serverTimeZone?: string):
+{ count: number; capped: boolean; last?: number } | null {
   const last = scheduleHandledThrough(schedule);
-  if (last === null) return 'unknown';
-  const parts = schedule.cron_expression.trim().split(/\s+/);
-  if (parts.length !== 5) return 'unknown';
-  const { count } = countOutstandingOccurrences(
+  if (last === null || schedule.cron_expression.trim().split(/\s+/).length !== 5) return null;
+  return scanOutstandingOccurrences(
     schedule.cron_expression, last, now, AUDIT_OCCURRENCE_LIMIT,
     scheduleCronZone(schedule, serverTimeZone), schedule.skipped_occurrences, schedule.pause_until_at,
     workingDayClosedDates(schedule),
   );
-  return Math.max(0, count - 1);
 }
 
 /** Build the audit metadata payload that rides on a catch-up fire's
@@ -274,6 +296,10 @@ export interface BackfillMetadata {
    *  bumped it. Lets operators see the actual outage window without
    *  computing it from two rows. */
   last_run_at_before: number;
+  /** When this run was due: the last occurrence that was missed. A step
+   *  that keeps a weekly rhythm counts from it, for this run stands in
+   *  for that one, however late it starts. Absent when nothing says. */
+  due_at?: number;
 }
 
 export function buildBackfillMetadata(
@@ -281,9 +307,11 @@ export function buildBackfillMetadata(
   now: number,
   serverTimeZone?: string,
 ): BackfillMetadata {
+  const missed = scanMissedCycles(schedule, now, serverTimeZone);
   return {
-    missed_cycles: countMissedCycles(schedule, now, serverTimeZone),
+    missed_cycles: missed === null ? 'unknown' : Math.max(0, missed.count - 1),
     last_run_at_before: schedule.last_run_at!,
+    ...(missed?.last !== undefined && !missed.capped ? { due_at: missed.last } : {}),
   };
 }
 

@@ -27,11 +27,14 @@ import {
   isOwnerDefaultOnlyEntry,
   ownerOnlyAdjustedAuthorDefault,
   isGeneratedPackOpEntry,
+  isMarketplacePackOpEntry,
   isThirdPartyPackOpEntry,
   OWNER_DEFAULT_ONLY_GRANT_ENTRIES,
   resolveGrantEntry,
 } from '../grant-resolve.js';
 import { OWNER_CONTRACT_ID } from '../contract-definition.js';
+import { TIER1_TOOL_NAMES } from '../chat.js';
+import { KERNEL_OP_REGISTRY } from '../kernel-op-registry.js';
 
 describe('grant-entry taxonomy — format', () => {
   it('formats each kind with its prefix (op verbatim)', () => {
@@ -297,5 +300,22 @@ describe('§ 234.4p.16e — EVERY Tier-P pack op is owner-default-only', () => {
     // Non-op entry kinds are untouched.
     expect(isThirdPartyPackOpEntry('data.mail')).toBe(false);
     expect(isThirdPartyPackOpEntry('enrichment.embedding')).toBe(false);
+  });
+
+  it('covers a marketplace pack’s action, whose id has a slash after the publisher', () => {
+    const entry = opGrantEntry('recued-core/clickup.task.update');
+    expect(isMarketplacePackOpEntry(entry)).toBe(true);
+    // For an app: off until its owner switches it on, whatever the contract gives by default.
+    expect(ownerOnlyAdjustedAuthorDefault(entry, 'door_abc', true)).toBe(false);
+    expect(resolveGrantEntry(true, ownerOnlyAdjustedAuthorDefault(entry, 'door_abc', true))).toBe(true);
+    // For the owner: on.
+    expect(ownerOnlyAdjustedAuthorDefault(entry, OWNER_CONTRACT_ID, false)).toBe(true);
+  });
+
+  it('takes none of Recued’s own actions and tools for a marketplace pack’s, nor a recipe for an action', () => {
+    const own = [...KERNEL_OP_REGISTRY.map(({ op }) => opGrantEntry(op)), ...TIER1_TOOL_NAMES.map(primitiveGrantEntry)];
+    expect(own.length).toBeGreaterThan(200);
+    expect(own.filter(isMarketplacePackOpEntry)).toEqual([]);
+    expect(isMarketplacePackOpEntry('recipe.recued-core/weekly-review')).toBe(false);
   });
 });

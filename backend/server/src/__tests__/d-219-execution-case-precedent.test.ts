@@ -882,6 +882,18 @@ describe('D-219 item 2 — what the OWNER sees', () => {
     expect(entry.request_observations).toBe(row!.request_observations);
   });
 
+  it('adds what the owner knows a tool by, beside the name the model reads', async () => {
+    const f = fixture();
+    await acceptedTurn(f, { root: 'r1', turn: 't1' });
+    const [row] = await f.caseStore.listAll();
+    const plain = executionCaseLearnedEntry(row!);
+    const [named, ...others] = plain.flows[0]!.tools_that_may_be_needed;
+    expect(others.length).toBeGreaterThan(0);
+    expect(executionCaseLearnedEntry(row!, undefined, (tool) => (tool === named ? 'Qdrant: Search points' : undefined)))
+      .toEqual({ ...plain, action_titles: { [named!]: 'Qdrant: Search points' } });
+    expect(executionCaseLearnedEntry(row!, undefined, () => undefined)).toEqual(plain);
+  });
+
   it('lists an INERT case rather than hiding it', async () => {
     // A case whose flows are all stale reaches no model, but it is real and
     // retained. Dropping it from the page would make the surface under-report

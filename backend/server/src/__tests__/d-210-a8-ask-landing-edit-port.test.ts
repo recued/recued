@@ -11,6 +11,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import type { InboxItem } from '@recued/contracts';
 import type { PendingAsk } from '@recued/notification';
 
 import {
@@ -190,17 +191,21 @@ describe('D-210 A.8 3d-2c — /ask POST routing', () => {
     expect(h.submitEditedApproval).not.toHaveBeenCalled();
   });
 
-  it('keeps an empty edit form combined with session allowance on the narrow approval path', async () => {
-    const approve = vi.fn(async () => ({ released: true }));
+  // ⛔ NO FIELD IN THE BODY IS NOT "NOTHING CHANGED": a box the owner unticked posts nothing at all.
+  it.each([
+    ['a box that was unticked', true, true, []],
+    ['nothing changed', false, false, [expect.objectContaining({ hold_id: 'cp-1', edits: {}, allow: true })]],
+  ] as const)('keeps an edit form without a field on the narrow path when it also allows this session: %s', async (_label, is_all_day, refused, approved) => {
+    const approve = vi.fn(async (_input: unknown) => ({ released: true }));
     const h = harness({ submitEditedApproval: createAskLandingEditApproval({
-      findHoldItem: async () => { throw new Error('Session allowance must be refused before lookup'); },
+      findHoldItem: async () => ({ operation_id: 'acme/diary', args: { is_all_day }, arg_schema: { fields: [{ key: 'is_all_day', type: 'boolean', label: 'All day', required: false }] } }) as unknown as InboxItem,
       approve, timeZone: 'UTC',
     }) });
     const res = await post(h, { form_nonce: h.nonce(), ask_id: 'ask-1', option: 'allow_session', edit_form: '1' });
-    expect(res.ended).toContain('allowing this session');
+    expect(res.ended.includes('Changing a value cannot be combined with allowing this session')).toBe(refused);
+    expect(approve.mock.calls.map(([input]) => input)).toEqual(approved);
     expect(h.submitEditedApproval).toHaveBeenCalledOnce();
     expect(h.submitAnswer).not.toHaveBeenCalled();
-    expect(approve).not.toHaveBeenCalled();
   });
 
   it('routes a marked form with no edit fields through validation and consumes its nonce', async () => {

@@ -83,7 +83,7 @@ const schedule = async (page: Page) => {
   await editor(page).getByRole('combobox', { name: 'Reply check interval', exact: true }).selectOption('172800000');
   await editor(page).getByRole('checkbox', { name: 'Notify me when a reply arrives', exact: true }).check();
   await reviewSchedule(editor(page));
-  await expect(review(page)).toContainText('48 hours after this email is actually sent');
+  await expect(review(page)).toContainText('48 hours after this email was sent');
 };
 
 test('can undo a reviewed send after reload and reopen the original draft', async ({ page }) => {
@@ -104,8 +104,12 @@ test('can undo a reviewed send after reload and reopen the original draft', asyn
     const approvals = review(page);
     const undo = approvals.getByRole('button', { name: 'Undo Send', exact: true });
     await expect(undo).toHaveCount(0);
+    // In the words for an email, not in those for a run.
+    await expect(approvals.locator('[data-review-status]')).toHaveText('Not sent yet');
     await approvals.getByRole('button', { name: 'Approve send', exact: true }).click();
     await expect(undo).toBeVisible();
+    await expect(approvals).toContainText('You said yes');
+    await expect(approvals).toContainText('Send: Renewal check: waiting to send');
     await page.reload();
     await expect(approvals).toContainText('Sending in 20 seconds');
     await expect(undo).toBeInViewport();
@@ -115,6 +119,8 @@ test('can undo a reviewed send after reload and reopen the original draft', asyn
     await expect(dialog.locator('[data-form-array-item="to"]').first()).toHaveValue('alex@example.test');
     await expect(dialog.locator('[data-form-field="subject"]')).toHaveValue('Renewal check');
     await expect(dialog.getByRole('textbox', { name: 'Body', exact: true })).toHaveValue('Please confirm Tuesday.');
+    await openMailOptions(dialog);
+    await expect(optIn).toBeChecked();
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]!.activation).toEqual({ kind: 'mail_undo_send' });
     expect((await f.drafts.list({}, f.principal)).drafts).toHaveLength(1);
@@ -122,6 +128,71 @@ test('can undo a reviewed send after reload and reopen the original draft', asyn
     await f.tick();
     expect(f.attempts).toHaveLength(0);
     expect(f.deliveries).toHaveLength(0);
+  } finally { f.dispose(); }
+});
+
+test('Undo Send stays on the screen while its 20 seconds run, on a phone and on a computer', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    await page.getByRole('button', { name: 'New mail', exact: true }).click();
+    const dialog = editor(page);
+    await dialog.getByRole('button', { name: 'Add To', exact: true }).click();
+    await dialog.locator('[data-form-array-item="to"]').first().fill('alex@example.test');
+    await dialog.locator('[data-form-field="subject"]').fill('Renewal check');
+    await dialog.getByRole('textbox', { name: 'Body', exact: true }).fill(Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join('\n'));
+    await openMailOptions(dialog);
+    await dialog.getByRole('checkbox', { name: 'Give me 20 seconds to undo sending', exact: true }).check();
+    await dialog.getByRole('button', { name: 'Review send', exact: true }).click();
+    const approvals = review(page);
+    const undo = approvals.getByRole('button', { name: 'Undo Send', exact: true });
+    const lastControl = approvals.locator('summary').last();
+    await approvals.getByRole('button', { name: 'Approve send', exact: true }).click();
+
+    await expect(undo).toBeInViewport({ ratio: 1 });
+    await expect(approvals.getByRole('timer')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(undo).toBeFocused();
+
+    for (const size of [{ width: 390, height: 844 }, { width: 1280, height: 800 }]) {
+      await page.setViewportSize(size);
+      const scrollTo = (end: boolean) => approvals.evaluate((host, down) => {
+        let scroller = host.parentElement!;
+        while (scroller.scrollHeight <= scroller.clientHeight + 1 && scroller.parentElement) scroller = scroller.parentElement;
+        scroller.scrollTop = down ? scroller.scrollHeight : 0;
+        return scroller.scrollTop;
+      }, end);
+      const free = (control: Locator) => control.evaluate(element => {
+        const box = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+      });
+      expect(await scrollTo(false)).toBe(0);
+      await expect(undo).toBeInViewport({ ratio: 1 });
+      // At the start of the page the bar has its own place: nothing lies under it.
+      const bar = (await undo.locator('..').boundingBox())!;
+      const [title, facts] = [(await approvals.locator('header').boundingBox())!, (await approvals.locator('.approval-review-summary').boundingBox())!];
+      expect(title.y + title.height).toBeLessThanOrEqual(bar.y);
+      expect(bar.y + bar.height).toBeLessThanOrEqual(facts.y);
+
+      expect(await scrollTo(true)).toBeGreaterThan(200);
+      await expect(undo).toBeInViewport({ ratio: 1 });
+      expect(await free(undo)).toBe(true);
+      expect(await free(lastControl)).toBe(true);
+      await lastControl.focus();
+      await page.keyboard.press('Shift+Tab');
+      await expect(undo).toBeFocused();
+      await scrollTo(true);
+    }
+
+    // Pressed too late, from the end of the page: the answer comes into view, and the bar is gone.
+    f.time(f.now() + 20_000);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(1);
+    await undo.click();
+    const tooLate = approvals.getByRole('alert');
+    await expect(tooLate).toHaveText('This email is no longer waiting to send. Check its delivery status.');
+    await expect(tooLate).toBeInViewport({ ratio: 1 });
+    await expect(undo).toHaveCount(0);
+    await expect(approvals.getByRole('timer')).toHaveCount(0);
   } finally { f.dispose(); }
 });
 
@@ -181,9 +252,9 @@ test('the scheduled composer keeps its message, delivery choices and focus throu
 test('reviews a scheduled follow-up and counts from the delayed confirmed send through Sent sync and restart', async ({ page }) => {
   const f = await boot(page);
   try {
-    await schedule(page); await expect(review(page)).toContainText('Notify you when a recipient replies');
+    await schedule(page); await expect(review(page)).toContainText('You are told when somebody replies.');
     expect(f.sendStore.activeIds()).toEqual([]); expect(f.deliveries).toEqual([]);
-    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Execution: active');
+    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Approved, not run yet');
     const activation = f.requests[0]!.activation; if (activation.kind !== 'one_shot') throw Error('Missing one-off schedule');
     f.time(activation.run_at + 5 * 60000); await page.clock.setFixedTime(new Date(f.now())); await f.tick();
     expect(f.deliveries).toHaveLength(1); expect((await f.service.list()).watches).toEqual([]);
@@ -243,6 +314,34 @@ test('a scheduled edit keeps the reply and send time, and saves the edit if the 
   } finally { f.dispose(); }
 });
 
+// 2026-12-25 — the page said nothing of the first email after a no.
+test('declining an edit says that the first email is still scheduled and keeps the edit in Drafts', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    const plannedAt = f.now() + 60_000;
+    const { prepared } = await f.prepare({
+      sender_mail_instance: 'work', to: ['alex@example.test'], subject: 'Estimate', body: 'Original estimate.', body_format: 'text',
+    }, plannedAt);
+    await f.decide(prepared.proposal_id);
+    await page.evaluate(id => { location.hash = '#approvals/preapproval/' + id; }, prepared.proposal_id);
+    await review(page).getByRole('button', { name: 'Edit scheduled email', exact: true }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit scheduled email', exact: true });
+    await edit.locator('textarea[data-form-field="body"]').fill('Corrected estimate.');
+    await edit.getByRole('button', { name: 'Review scheduled changes', exact: true }).click();
+    await expect(review(page).getByRole('button', { name: /^(Approve and replace scheduled email|Decline|Cancel.*)$/ }))
+      .toHaveText(['Approve and replace scheduled email', 'Decline']);
+    await review(page).getByRole('button', { name: 'Decline', exact: true }).click();
+    await expect(review(page).locator('[data-review-status]')).toHaveText('Declined');
+    await expect(review(page)).toContainText('Original email: Still scheduled. Your changes are saved in Drafts.');
+    await expect(review(page)).not.toContainText('Nothing was done');
+    await review(page).getByRole('button', { name: 'Open saved draft', exact: true }).click();
+    await expect(page.getByRole('dialog').locator('textarea[data-form-field="body"]')).toHaveValue('Corrected estimate.');
+    f.time(plannedAt);
+    await f.tick();
+    expect(f.deliveries.map(({ message }) => message.body_text)).toEqual(['Original estimate.']);
+  } finally { f.dispose(); }
+});
+
 test('reviewing an edit after its original send time keeps the changed message as a draft', async ({ page }) => {
   const f = await boot(page);
   try {
@@ -272,8 +371,8 @@ test('reviewing an edit after its original send time keeps the changed message a
 test('taking back approval for a scheduled watched email leaves no delivery or active watch', async ({ page }) => {
   const f = await boot(page);
   try {
-    await schedule(page); await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Execution: active');
-    await review(page).getByRole('button', { name: 'Take back this yes', exact: true }).click(); await expect(review(page)).toContainText('Execution: cancelled');
+    await schedule(page); await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Approved, not run yet');
+    await review(page).getByRole('button', { name: 'Take back this yes', exact: true }).click(); await expect(review(page)).toContainText('Cancelled');
     const activation = f.requests[0]!.activation; if (activation.kind !== 'one_shot') throw Error('Missing one-off schedule');
     f.time(activation.run_at); await f.tick(); expect(f.deliveries).toEqual([]); expect(f.sendStore.activeIds()).toEqual([]); expect((await f.service.list()).watches).toEqual([]);
   } finally { f.dispose(); }
@@ -289,9 +388,9 @@ test('schedules the saved follow-up and moves its selected task after Sent sync 
     await keepTask.check();
     await reviewSchedule(replyEditor(page));
     await expect(review(page)).toContainText(/even if someone replies first[\s\S]*Watch for a reply[\s\S]*Keep tracking “Get revised estimate”/);
-    await expect(review(page)).toContainText('the task stays linked to its current reply watch');
+    await expect(review(page)).toContainText('the task stays with the email before it');
     await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click();
-    await expect(review(page)).toContainText('Execution: active');
+    await expect(review(page)).toContainText('Approved, not run yet');
     const request = f.requests[0]!;
     expect(request.subject).toMatchObject({ kind: 'mail_draft', draft_id: draft.draft_id });
     if (request.activation.kind !== 'one_shot') throw new Error('Missing one-off schedule');
@@ -417,9 +516,9 @@ test('reviews each send stage by keyboard on a short phone and opens the reply t
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]?.subject).toMatchObject({ send_if_no_reply: true });
     await expect(review(page)).toContainText(/Skip if they’ve replied[\s\S]*Watch for a reply[\s\S]*Keep tracking “Get revised estimate”/);
-    await expect(review(page)).toContainText('Notify you when a recipient replies.');
+    await expect(review(page)).toContainText('You are told when somebody replies.');
     await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click();
-    await expect(review(page)).toContainText('Execution: active');
+    await expect(review(page)).toContainText('Approved, not run yet');
     const activation = f.requests[0]!.activation;
     if (activation.kind !== 'one_shot') throw new Error('Missing one-off schedule');
     f.time(activation.run_at - 60_000);
@@ -427,7 +526,7 @@ test('reviews each send stage by keyboard on a short phone and opens the reply t
     f.time(activation.run_at);
     await f.tick();
     await review(page).getByRole('button', { name: 'Refresh', exact: true }).click();
-    await expect(review(page)).toContainText('Execution: Skipped');
+    await expect(review(page)).toContainText('Skipped');
     await expect(review(page)).toContainText('Skipped because a recipient replied');
     expect(f.deliveries).toEqual([]);
     expect((await f.service.getTask({ id: watch.id })).watch.task_ref).toEqual(watch.task_ref);

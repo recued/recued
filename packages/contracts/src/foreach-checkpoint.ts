@@ -26,6 +26,8 @@ export interface ForeachCheckpointProgress {
   step_id: string;
   /** Index of the item that raised the gate (and therefore runs next). */
   next_index: number;
+  /** D-429 §3.2 — later messages could not be checked. Only this one was shown and approved. */
+  single_message?: true;
   /** Original resolved source length; a changed source fails closed. */
   source_length: number;
   /** SHA-256 of every resolved source item, including the current and

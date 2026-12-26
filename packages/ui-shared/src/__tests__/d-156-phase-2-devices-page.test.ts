@@ -59,6 +59,13 @@ describe('renderDevicesPage — layout', () => {
     expect(html).not.toContain('>Last seen<');
   });
 
+  it('counts one device as one', () => {
+    const found = (...rows: DevicesPageRow[]) => renderDevicesPage(state({ rows, workspace: { filter: 'laptop', drafts: new Map() } }))
+      .match(/Showing [^<]+/u)?.[0];
+    expect(found(row())).toBe('Showing 1 of 1 device');
+    expect(found(row(), row({ instance_id: 'another-client' }))).toBe('Showing 2 of 2 devices');
+  });
+
   it('omits tier-aware widgets retired by D-148 P12', () => {
     const html = renderDevicesPage(state());
     // No Pro/Free badge, no executor-limit copy, no overage / grace

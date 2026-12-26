@@ -95,7 +95,7 @@ const makeDeps = (overrides: Record<string, any> = {}) => {
   const { keys } = makeKeys();
 
   return {
-    publicEndpointRegistryStore: { kind: 'registry-store' },
+    publicEndpointRegistryStore: { kind: 'registry-store', list: () => [] }, // each drain lists it per tick: none
     receptionRegistryCache: {
       invalidate: vi.fn(),
       flush: vi.fn(),
@@ -204,6 +204,26 @@ describe('composeReceptionSubstrate gate matrix', () => {
     const bundle = await composeFromDeps(makeDeps({ [depKey]: undefined }));
 
     expect(bundle).toBeUndefined();
+  });
+
+  it('uses the current clock setting for public recipe results, even after the owner changes it', async () => {
+    const BetterSqlite = (await import('better-sqlite3')).default;
+    const { ensureReceptionSchema } = await import('../storage/reception-store.js');
+    const { createServerTimeZoneStore } = await import('../storage/server-timezone-store.js');
+    const db = new BetterSqlite(':memory:');
+    try {
+      ensureReceptionSchema(db);
+      const settings = createServerTimeZoneStore(db);
+      const { bundle } = await composeDefined({ db, blobStore: undefined });
+      const read = bundle.receptionPortDeps.timeZone;
+      expect(read()).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+      settings.write('fixed', 'America/Los_Angeles', 1);
+      expect(read()).toBe('America/Los_Angeles');
+      settings.write('fixed', 'Asia/Tokyo', 2);
+      expect(read()).toBe('Asia/Tokyo');
+    } finally {
+      db.close();
+    }
   });
 
   it('returns both rpc and port deps when all required handles are present', async () => {
@@ -657,7 +677,7 @@ describe('composeReceptionSubstrate always-on fields', () => {
     const previewStore = deps.previewHashStore;
     const { receptionRpcDeps, receptionPortDeps } = await composeFromDeps(deps);
 
-    deps.publicEndpointRegistryStore = { kind: 'replacement-registry-store' };
+    deps.publicEndpointRegistryStore = { kind: 'replacement-registry-store', list: () => [] };
     deps.receptionRegistryCache = { invalidate: vi.fn(), flush: vi.fn() };
     deps.receptionRateLimiter = { snapshot: vi.fn() };
     deps.previewHashStore = { kind: 'replacement-preview-store' };

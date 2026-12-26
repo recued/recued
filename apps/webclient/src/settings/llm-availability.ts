@@ -17,7 +17,7 @@
  *  static config, so they are intentionally out of scope here.
  */
 
-import { isChatModelHint, isLocalSlotBaseUrl, type ChatModelHint } from '@recued/contracts';
+import { AI_ACCOUNT_NAMES, aiAccountProviderFor, isFreePoolSource, isChatModelHint, isLocalSlotBaseUrl, type ChatModelHint } from '@recued/contracts';
 
 /** The `server.getLLMConfig` payload `config` shape — loosely typed,
  *  matching contracts' `ServerLLMConfig`. */
@@ -53,9 +53,10 @@ export const hasByokSlot = (config: LlmConfigRecord | null): boolean =>
     const slot = getSlot(config, key);
     return (
       slot !== null
+      && !slot.ai_connection_status
       && asString(slot.provider).length > 0
       && asString(slot.model).length > 0
-      && slot.has_key === true
+      && (slot.has_key === true || !!asString(slot.ai_connection_id))
     );
   });
 
@@ -72,7 +73,7 @@ export const hasLocalSlot = (config: LlmConfigRecord | null): boolean =>
 
 /** The free pool has at least one entry that is not explicitly disabled. */
 export const hasEnabledFreePool = (config: LlmConfigRecord | null): boolean =>
-  getPoolEntries(config).some((entry) => entry.enabled !== false);
+  getPoolEntries(config).some((entry) => entry.enabled !== false && !entry.ai_connection_status && isFreePoolSource(entry));
 
 /** § A.14 slot-aware chat routing — a configured BYOK / local slot, projected
  *  for the chat composer's slot-based model picker. */
@@ -98,12 +99,13 @@ export const readLlmSlotDetail = (
   key: LlmSlotKey,
 ): LlmSlotDetail | null => {
   const slot = getSlot(config, key);
-  if (slot === null) return null;
-  const provider = asString(slot.provider);
+  if (slot === null || slot.ai_connection_status) return null;
+  const account = slot.ai_connection_id ? aiAccountProviderFor(slot) : undefined;
+  const provider = account ? AI_ACCOUNT_NAMES[account] : asString(slot.provider);
   const model = asString(slot.model);
   const base_url = asString(slot.base_url);
   const is_local = isLocalSlotBaseUrl(base_url || undefined);
-  const isByok = provider.length > 0 && model.length > 0 && slot.has_key === true;
+  const isByok = provider.length > 0 && model.length > 0 && (slot.has_key === true || !!asString(slot.ai_connection_id));
   if (!isByok && !is_local) return null;
   const speedRaw = asString(slot.speed);
   const speed: ChatModelHint = isChatModelHint(speedRaw)

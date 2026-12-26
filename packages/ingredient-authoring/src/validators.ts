@@ -2429,8 +2429,8 @@ export const validateComposition = (
     });
   }
   // An action that can be held for approval but declares neither reviewable
-  // fields nor request fields: its approval card can name the action and nothing
-  // it would change (`ask-card-default-details.ts` reads one or the other).
+  // fields nor request fields: its approval lists what the call sends under the
+  // raw argument names, with no label and no order of the author's.
   // Info, never blocking — measured 2026-10-04, 536 shipped actions in 79 packs.
   if (isPlainObject(body) && Array.isArray(body.operations)) {
     body.operations.forEach((rawOperation, idx) => {
@@ -2445,7 +2445,7 @@ export const validateComposition = (
         severity: 'info',
         code: 'approval_cannot_show_changes',
         path: `operations[${idx}]`,
-        message: 'this action can be held for approval but declares neither editable_args nor request_schema fields, so its approval card cannot show what it would change',
+        message: 'this action can be held for approval but declares neither editable_args nor request_schema fields, so its approval lists what it would send under raw argument names',
       });
     });
   }

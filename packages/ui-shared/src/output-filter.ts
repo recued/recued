@@ -12,6 +12,7 @@ import type {
 } from '@recued/contracts';
 import {
   isValidValueHint,
+  settingsToSend,
   toWidgetShape,
   validateWidgetValue,
 } from './variable-widgets.js';
@@ -180,8 +181,8 @@ export const setOutputFilterDraftValue = (
 export const validateOutputFilterDraft = (
   descriptor: ResolvedFilterDescriptor,
   state: OutputFilterState,
-): ReadonlyArray<{ key: string; message: string }> => {
-  const issues: Array<{ key: string; message: string }> = [];
+): ReadonlyArray<{ key: string; label: string; message: string }> => {
+  const issues: Array<{ key: string; label: string; message: string }> = [];
   for (const key of descriptor.fields) {
     const definition = descriptor.definitions[key];
     if (definition === undefined) continue;
@@ -190,7 +191,7 @@ export const validateOutputFilterDraft = (
       : undefined;
     const shape = toWidgetShape(key, definition as VariableDefault, value);
     const message = validateWidgetValue(shape, shape.value);
-    if (message !== null) issues.push({ key, message });
+    if (message !== null) issues.push({ key, label: shape.label, message });
   }
   return issues;
 };
@@ -225,7 +226,7 @@ export const outputFilterSearchConfig = (
       : toWidgetShape('cursor', definition).value;
     if (declared === '') config.cursor = '';
   }
-  return config;
+  return settingsToSend(descriptor.definitions, config);
 };
 
 /** A page turn is bound to the last successfully executed values, replacing

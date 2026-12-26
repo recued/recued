@@ -43,6 +43,15 @@ describe('named app enrollment and refresh', () => {
     const body = new URLSearchParams(f.fetcher.mock.calls[0]![1]!.body);
     expect(body.get('client_id')).toBe(app.client_id); expect(body.get('client_secret')).toBe(adapter === 'gmail' ? 'fixture-google-work' : 'fixture-entra-work');
     expect(f.instances.get('mail', 'work')!.config.oauth_app_id).toBe(app.id);
+    // Outlook reads folder by folder: its sent mail comes in too (2026-12-24). Gmail's always does.
+    expect(f.instances.get('mail', 'work')!.config.sent_mail).toBe(adapter === 'graph' ? true : undefined);
+  });
+  it('leaves an Outlook mailbox to the folders its setup names', async () => {
+    const f = fixture();
+    await handleMailEnrollOAuth(f.mail, { adapter: 'graph', account_slug: 'work', code: 'fixture-code', redirect_uri: 'https://app.example.test/callback',
+      oauth_app_id: f.microsoft.id, oauth_client_id: f.microsoft.client_id, folder_filter: ['inbox', 'archive'] });
+    expect(f.instances.get('mail', 'work')!.config).toMatchObject({ folder_filter: ['inbox', 'archive'] });
+    expect(f.instances.get('mail', 'work')!.config).not.toHaveProperty('sent_mail');
   });
   it('pins Google Calendar renewal to its app after a default change, and picks up that app secret rotation', async () => {
     const f = fixture(); await handleCalendarEnrollOAuth(f.calendar, { adapter: 'gcal', slug: 'work', oauth_code: 'fixture-code',

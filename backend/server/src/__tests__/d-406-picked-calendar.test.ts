@@ -51,6 +51,25 @@ const calendars = () => {
 type Matches = { result: { matches: Array<Record<string, unknown>>; note?: string; record_not_found?: string; record_ambiguous?: string } };
 
 describe('calendar.search by record_id: one event exactly', () => {
+  it('links the exact event for Chat in all three reads, keeping internal links off the MCP wire', async () => {
+    const { db, handlers, ids } = calendars();
+    try {
+      const search = handlers['calendar.search']!;
+      for (const args of [{ record_id: ids.first }, { query: 'Lease' }, { start_since: DAY }]) {
+        const { result } = await search(args, ownerCtx) as Matches;
+        expect(result).toHaveProperty('citation_hint', expect.stringContaining('source_url'));
+        expect(result.matches).toContainEqual(expect.objectContaining({
+          record_id: ids.first, source_url: '#data/calendar/record/outlook/' + encodeURIComponent(ids.first),
+        }));
+      }
+      const wire = await search({ record_id: ids.first }, { channel: 'mcp_wire' }) as Matches;
+      expect(wire.result.matches[0]).not.toHaveProperty('source_url');
+      expect(wire.result).not.toHaveProperty('citation_hint');
+      const missing = await search({ record_id: 'cal:none' }, ownerCtx) as Matches;
+      expect(missing.result).not.toHaveProperty('citation_hint');
+    } finally { db.close(); }
+  });
+
   it('the event the id names, not its namesake, with its calendar, ids, time and description', async () => {
     const { db, handlers, ids } = calendars();
     try {

@@ -90,6 +90,17 @@ describe('D-167 enrichment-pii-egress — wrapHousekeepingCtxForRecord', () => {
     expect(result.summary).not.toContain('pii.Person1');
   });
 
+  it('puts the name back where the model wrote its alias without the prefix, unless the call says that word itself', async () => {
+    const answer = { reason: 'Person1 waits for the offer.', people: ['Person1'] };
+    const calls = { llm: vi.fn(async () => answer), llmWithMeta: vi.fn(async () => ({ result: answer, model_id: 'prov:m' })) };
+    const wrapped = wrapHousekeepingCtxForRecord(makeCtx(calls), 'mail', RECORD);
+    const real = { reason: 'Alice Chen waits for the offer.', people: ['Alice Chen'] };
+    expect(await wrapped.llm!(MANIFEST, { 'llm.data': 'note from Alice Chen' })).toEqual(real);
+    expect((await wrapped.llmWithMeta!(MANIFEST, { 'llm.data': 'note from Alice Chen' })).result).toEqual(real);
+    // Its own words, in any field of the call.
+    expect(await wrapped.llm!(MANIFEST, { 'llm.data': 'note from Alice Chen', 'llm.focus': 'whether Person1 is named' })).toEqual(answer);
+  });
+
   it('reuses one alias for a value repeated across the blob (ledger consistency)', async () => {
     let sent: string | undefined;
     const llm = vi.fn(async (_m: IngredientManifest, input: Record<string, unknown>) => {

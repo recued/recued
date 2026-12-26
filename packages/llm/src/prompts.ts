@@ -166,6 +166,51 @@ export const buildContractedPrompt = (
   }
 };
 
+/** What a workflow's AI step is told when it reads people as stand-ins. Without it the answers were right and named
+ *  fewer people ("HS-2061, $9,850" for "HS-2061 Hoshi Trading, $9,850"): of 176 answers of shipped steps, 51 left out
+ *  somebody whom the answer with the names had named; with it 26, and 22 between two answers that both had the names
+ *  (DeepSeek, 2026-12-25). Chat's `PII_ALIAS_NOTICE` says the same for a conversation with tools.
+ *
+ *  ⛔ Added after the hiding, never before: a stand-in in a text that goes through it is taken for a person's. */
+const STAND_INS_TOLD =
+  'Some people, companies, places, addresses, phone numbers and links are written here as codes: `pii.PersonN`, `pii.OrgN`,'
+  + ' `pii.UrlN` or `mN@dN.invalid`, where N is a number. Each code stands for one real name, address or link, and whoever'
+  + ' reads your answer sees the real one in its place. So name everyone and everything as you would by the real name: write'
+  + ' the code, exactly as it stands, wherever the name belongs, and `pii.PersonN.firstname` where the first name alone'
+  + ' belongs, as in the greeting of a letter. There are no codes but the ones you see here: a name that is written out'
+  + ' here stays written out. Say nothing about the codes.';
+
+/** At the end of the instructions; as the instructions, where the call has none. */
+const instruct = (messages: LLMMessage[], text: string): LLMMessage[] => {
+  const [first, ...rest] = messages;
+  return first === undefined || first.role === 'user'
+    ? [{ role: 'system', content: text }, ...messages]
+    : [{ ...first, content: `${first.content}\n\n${text}` }, ...rest];
+};
+
+/** The messages of an AI step, with what to do with stand-ins where it reads any (`prepareLLMInput`'s `shows`). */
+export const tellOfStandIns = (messages: LLMMessage[], shows: boolean): LLMMessage[] =>
+  (shows ? instruct(messages, STAND_INS_TOLD) : messages);
+
+/** The sentence with the day in it, by itself: a review of the request holds it against the day of the run. */
+export const dayTold = (day: string): string => `Today is ${day}.`;
+
+/** What to do with it. Of 276 shipped steps answered with and without the day, a judge who was not told which was which
+ *  found the one with it better in 107 and worse in 70; two answers without it stood 78 to 76 (DeepSeek, 2026-12-25).
+ *  Without "do not mention it" more answers told their reader the date for nothing (15, not 9); without the last sentence,
+ *  2 of 20 counted the "Friday" of an email of the 14th from the 25th. */
+const ABOUT_THE_DAY =
+  ' Use it for what depends on it, such as what is late or how long ago something was, and otherwise do not mention it.'
+  + ' A text from another day counts "today", "tomorrow" or "next week" from its own day.';
+
+/** The messages of a workflow's AI step, with what day it is for the owner. Not told, a model guesses, and does not say so:
+ *  asked which invoices are overdue, who has waited longest, how long ago somebody wrote and whom the owner meets in the
+ *  next days, it was right in 15 of 100 answers, and in 100 of 100 with the day (DeepSeek, 2026-12-25).
+ *
+ *  Last of all: it changes every day, and what stands before it stays the same for the provider's cache. */
+export const tellTheDay = (messages: LLMMessage[], day: string | undefined): LLMMessage[] =>
+  (day === undefined ? messages : instruct(messages, dayTold(day) + ABOUT_THE_DAY));
+
 /** D-116 — Engine-private sentinel inserted between instruction_block
  *  and data_block. Fixed, high-entropy, unlikely to appear in
  *  realistic recipe data. Documented as opaque so recipes can't

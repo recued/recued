@@ -47,7 +47,6 @@ import { createAskLandingPortHandler } from './ask-landing-port.js';
 import {
   createMcpPortHandler,
   type McpSubscriptionsPort,
-  MCP_RATE_LIMIT_PER_MIN,
   MCP_RATE_LIMIT_WINDOW_MS,
   type McpBearerVerifier,
   type McpCatalogDispatch,
@@ -81,7 +80,7 @@ import type {
   TranscriptionAdapterRegistry,
   QuotaTracker,
 } from '@recued/llm';
-import type { RuntimeConfigStore } from '@recued/config';
+import { createRuntimeConfigStore, type RuntimeConfigStore } from '@recued/config';
 import type { ChatInboundTokenStore } from './storage/chat-inbound-token-store.js';
 import type { ContractStore } from './storage/contract-store.js';
 import type { SellerOrderStore } from './storage/seller-order-store.js';
@@ -354,6 +353,8 @@ export interface ServerConfig {
   engagementHealthDeps?: import('./engagement-health-handler.js').EngagementHealthDeps;
   /** D-145 PA10 — `packs.install` rpc deps. */
   packInstallDeps?: import('./pack-install-handler.js').PackInstallRpcDeps;
+  /** D-418 — what taking an MCP server out of an AI app's settings needs. */
+  mcpTakeOutDeps?: import('./mcp-scan/import-handler.js').TakeOutDeps;
   /** D-145 PA10 — `packs.list` rpc deps. */
   packListDeps?: import('./pack-list-handler.js').PackListRpcDeps;
   /** D-259 — `packs.unrunnable` rpc deps. ⛔ Declared and forwarded only on
@@ -430,6 +431,10 @@ export interface ServerConfig {
   recipeRunCaptureDeps?: import('./recipe-run-capture-handler.js').RecipeRunCaptureDeps;
   recipeReleaseDeps?: import('./recipe-release-handler.js').RecipeReleaseDeps;
   automationRehearsalDeps?: import('./automation-rehearsal-handler.js').AutomationRehearsalDeps;
+  arrivalOffersRpcDeps?: import('./arrival-offers-handler.js').ArrivalOffersRpcDeps;
+  /** D-419 slice 1 — the owner's goals. */
+  goalsRpcDeps?: import('./goals-handler.js').GoalsRpcDeps;
+  arrivalSuggestionsRpcDeps?: import('./arrival-suggestions-handler.js').ArrivalSuggestionsRpcDeps;
   permissionRegressionDeps?: import('./permission-regression-handler.js').PermissionRegressionDeps;
   packUpdateDeps?: import('./pack-update-handler.js').PackUpdateDeps;
   /** D-174 #22 — `data.timeline` read pair-RPC deps (Data route
@@ -762,8 +767,9 @@ export interface ServerConfig {
    *  `createMcpPortHandler` instead of the placeholder 404. The
    *  verifier validates the canonical structured client token. The
    *  dispatch closure wraps `mcp-server.ts`'s dispatch with per-request
-   *  `mcpTokenId` derivation. Optional rate limiter — absent → 60 rpc/min default
-   *  (MCP_RATE_LIMIT_PER_MIN). Catalog dispatch is reserved for the
+   *  `mcpTokenId` derivation. Optional rate limiter — absent → the owner's
+   *  `mcp.calls_per_minute`, and `mcp.remote_calls_per_minute` for calls
+   *  from other computers. Catalog dispatch is reserved for the
    *  follow-up that wires `GET /mcp/catalog` token-scoped enumeration. */
   mcpHttpDeps?: {
     verifier: McpBearerVerifier;
@@ -772,6 +778,8 @@ export interface ServerConfig {
      *  bearers. Canonical owner CLI tokens return undefined. */
     resolveConcurrencyLimit?: McpConcurrencyLimitResolver;
     rateLimiter?: RateLimiter;
+    /** Whether a key costs next to nothing to check (`McpPortHandlerOptions.cheap_to_verify`). */
+    cheapToVerify?: (token: string) => boolean;
     catalog?: McpCatalogDispatch;
     /** MCP 2026-07-28 `subscriptions/listen`. Absent → the method falls
      *  through to the dispatcher and answers `-32601` (404 to a modern
@@ -1283,13 +1291,21 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
   // the role dispatches JSON-RPC envelopes through `createMcpPortHandler`
   // (bearer + per-token rate limit). Absent → vendor-agnostic 404 so we
   // don't fingerprint the surface (matches the pre-wire stub shape).
+  // How often one key may ask is the owner's setting, read at each call: a changed config counts at once.
+  const settings = config.runtimeConfig ?? createRuntimeConfigStore({});
+  const callsPerMinute = (): number => settings.get('mcp.calls_per_minute') as number;
   const mcpHandler: PortRequestHandler = config.mcpHttpDeps
     ? createMcpPortHandler({
         verifier: config.mcpHttpDeps.verifier,
         limiter: config.mcpHttpDeps.rateLimiter ?? createRateLimiter({
-          capacity: MCP_RATE_LIMIT_PER_MIN,
+          capacity: callsPerMinute,
           refill_window_ms: MCP_RATE_LIMIT_WINDOW_MS,
         }),
+        remote_limiter: config.mcpHttpDeps.rateLimiter ?? createRateLimiter({
+          capacity: () => (settings.get('mcp.remote_calls_per_minute') as number) || callsPerMinute(),
+          refill_window_ms: MCP_RATE_LIMIT_WINDOW_MS,
+        }),
+        ...(config.mcpHttpDeps.cheapToVerify ? { cheap_to_verify: config.mcpHttpDeps.cheapToVerify } : {}),
         dispatch: config.mcpHttpDeps.dispatch,
         ...(config.mcpHttpDeps.resolveConcurrencyLimit
           ? {
@@ -1327,7 +1343,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
       return null;
     }
   };
-  const webhooksHandler: PortRequestHandler = async (req, res) => {
+  const webhooksHandler: PortRequestHandler = async (req, res, listener) => {
     try {
       const method = req.method ?? 'GET';
       const url = req.url ?? '/';
@@ -1368,7 +1384,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
           });
           return;
         }
-        await config.webhookProfileListener(req, res, publicId);
+        await config.webhookProfileListener(req, res, publicId, listener);
         return;
       }
 
@@ -1625,6 +1641,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
     ...(config.engagementHealthDeps
       ? { engagementHealthDeps: config.engagementHealthDeps }
       : {}),
+    ...(config.mcpTakeOutDeps ? { mcpTakeOutDeps: config.mcpTakeOutDeps } : {}),
     ...(config.packInstallDeps
       ? { packInstallDeps: config.packInstallDeps }
       : {}),
@@ -1669,6 +1686,9 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
     recipeRunCaptureDeps: config.recipeRunCaptureDeps,
     recipeReleaseDeps: config.recipeReleaseDeps,
     automationRehearsalDeps: config.automationRehearsalDeps,
+    arrivalOffersRpcDeps: config.arrivalOffersRpcDeps,
+    goalsRpcDeps: config.goalsRpcDeps,
+    arrivalSuggestionsRpcDeps: config.arrivalSuggestionsRpcDeps,
     permissionRegressionDeps: config.permissionRegressionDeps,
     packUpdateDeps: config.packUpdateDeps,
     timelineRpcDeps: config.timelineRpcDeps,

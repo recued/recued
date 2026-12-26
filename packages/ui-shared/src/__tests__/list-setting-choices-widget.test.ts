@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import type { VariableDefault } from '@recued/contracts';
 import {
-  choiceListProblem,
+  unansweredSetting,
   readWidgetValue,
   renderVariableWidget,
   toWidgetShape,
@@ -77,12 +77,12 @@ describe('weekdays', () => {
     expect(none).toEqual([]);
     expect(validateWidgetValue(shape, none)).toBe('Tick at least one');
     expect(validateWidgetValue(shape, [2])).toBeNull();
-    expect(choiceListProblem({ weekdays: WEEKDAYS }, { weekdays: [] })).toBe('Weekdays: tick at least one.');
+    expect(unansweredSetting({ weekdays: WEEKDAYS }, { weekdays: [] })?.text).toBe('Weekdays: tick at least one.');
   });
 
   it('left alone is fine: the saved value or the default stands', () => {
-    expect(choiceListProblem({ weekdays: WEEKDAYS }, {})).toBeNull();
-    expect(choiceListProblem({ weekdays: WEEKDAYS }, { weekdays: [6, 7] })).toBeNull();
+    expect(unansweredSetting({ weekdays: WEEKDAYS }, {})).toBeNull();
+    expect(unansweredSetting({ weekdays: WEEKDAYS }, { weekdays: [6, 7] })).toBeNull();
   });
 });
 
@@ -129,7 +129,7 @@ describe('notification channels', () => {
       .toBeUndefined();
     expect(readWidgetValue(grid([['slack', true], ['in_app', true]], { varList: 'text', varOptional: '' })))
       .toEqual(['slack', 'in_app']);
-    expect(choiceListProblem({ channels: CHANNELS }, {})).toBeNull();
+    expect(unansweredSetting({ channels: CHANNELS }, {})).toBeNull();
   });
 });
 

@@ -43,7 +43,7 @@ export const mailInboxMemory = (owner: object): InboxMemory => {
   if (!memory) { memory = { views: new Map() }; memories.set(owner, memory); }
   return memory;
 };
-type List = (query: CollectionListQuery) => Promise<{ records: CollectionRecord[] }>;
+type List = (query: CollectionListQuery) => Promise<{ records: BrowsedMailRecord[] }>;
 type InboxList = (query: MailInboxListRequest) => Promise<MailInboxListResult>;
 export type BrowsedMailRecord = CollectionRecord & Partial<MailInboxEntry>;
 interface Mailbox {
@@ -171,10 +171,14 @@ export const createMailInbox = (
     } finally {
       if (!disposed && at === generation) {
         view.loading = false; changed();
-        if (scopedList && (wakeDelay !== undefined || view.error !== undefined)) {
+        // "All saved mail" and a Gmail label show the snoozed emails themselves: read again when the first one comes back. The
+        // server's clock decides; where this one is ahead, look again every 5 seconds, or each minute while the server fails.
+        const snoozed = scopedList ? [] : view.records.flatMap(row => row.snoozed_until ?? []);
+        if (snoozed.length) wakeDelay = Math.max(view.error === undefined ? 5000 : 60_000, Math.min(...snoozed) - Date.now());
+        if (snoozeViews && (wakeDelay !== undefined || scopedList && view.error !== undefined)) {
           const refresh = (): void => {
             if (disposed || at !== generation) return;
-            if (scopedList.canRefresh()) void load(view, false, Math.max(1, view.pages));
+            if (snoozeViews.canRefresh()) void load(view, false, Math.max(1, view.pages));
             else wakeTimer = setTimeout(refresh, 5000);
           };
           wakeTimer = setTimeout(refresh, Math.min(wakeDelay ?? 60_000, 2_147_483_647));

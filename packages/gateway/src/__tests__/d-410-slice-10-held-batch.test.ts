@@ -110,8 +110,9 @@ describe('D-410 slice 10, part 3 — a held batch is asked Release or Hold, in i
       '  2. body: Your order ships on Monday. · to: guest2@shop.example · answers.record_id: mail:2',
       '  3. body: Yes, we deliver to Galway. · to: guest3@shop.example · answers.record_id: mail:3',
     ];
-    const plainList = [1, 2, 3].map((n) => `  ${String(n)}. body: ${BODIES[n - 1]!} · to: guest${String(n)}@shop.example`
-      + ` · answers: · slug: work · record_id: mail:${String(n)}`);
+    // 2026-12-16 (D-342) — each detail by the name the app's card gives it.
+    const plainList = [1, 2, 3].map((n) => `  ${String(n)}. Message: ${BODIES[n - 1]!} · To: guest${String(n)}@shop.example`
+      + ` · Answers: · Slug: work · Record id: mail:${String(n)}`);
     expect(message.title).toBe('Release or hold: Reply to an email, 3 actions');
     expect(message.text).toBe([
       'Your AI automation “Front desk” wants to reply to an email 3 times, past its limits.',

@@ -31,6 +31,10 @@
  *  in a same-origin callback, and the self-served vendor flow relays a `frelay_`
  *  state like the mail one), and each is harmless if it did.
  *
+ *  A third job on app.recued.com since 2026-12-24: a page at localhost whose
+ *  provider sends a real account's sign-in to https only (QuickBooks) names
+ *  itself in the `state`, and the code goes back to it.
+ *
  *  CSRF stays the opener's job for the relay (it minted `state` and verifies the
  *  round-tripped value before calling `enrollOAuth`); the vendor path is gated
  *  by the Ed25519 signature instead. Fail-closed: a `state` that is neither
@@ -50,6 +54,7 @@ const OPENER_RELAY_MESSAGE_KIND = 'recued:oauth-code' as const;
 const OAUTH_OPENER_RELAY_PARAM = 'recued_relay';
 const OAUTH_OPENER_RELAY_VALUE = 'opener';
 const OAUTH_OPENER_ORIGIN_PARAM = 'opener_origin';
+const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
 /** Where the enrollment dialog leaves the server's public key for the popup —
  *  MUST match `oauthJwksKey` in `settings/connections-enroll-panel.ts`. */
 const VENDOR_KEY_PREFIX = 'oauth_jwks_';
@@ -86,28 +91,53 @@ export const evaluateOpenerRelay = (search: URLSearchParams): OAuthRelayOutcome 
     };
   }
   const code = search.get('code') ?? '';
+  // QuickBooks names the company here and in no later answer, and its address is made of it.
+  const realm_id = search.get('realmId');
   return {
-    message: { kind: OPENER_RELAY_MESSAGE_KIND, state, code },
+    message: { kind: OPENER_RELAY_MESSAGE_KIND, state, code, ...(realm_id ? { realm_id } : {}) },
     status: code ? 'ok' : 'missing_code',
   };
 };
 
+/** The loopback address behind the dot of a `state`, or `null` — mirrors the
+ *  contracts `readLoopbackOpenerFromState`. */
+const loopbackOpenerFromState = (state: string): string | null => {
+  const at = state.indexOf('.');
+  if (at < 0) return null;
+  try {
+    const origin = atob(state.slice(at + 1).replace(/-/g, '+').replace(/_/g, '/'));
+    const u = new URL(origin);
+    return (u.protocol === 'http:' || u.protocol === 'https:')
+      && u.origin === origin // canonical bare origins only
+      && LOOPBACK_HOSTNAMES.includes(u.hostname)
+      ? origin
+      : null;
+  } catch {
+    return null;
+  }
+};
+
 /** Where the relay posts: `opener_origin` (R26.2 Option A) ONLY when the query
  *  carries the `recued_relay=opener` marker AND the value is already a canonical
- *  http(s) origin — mirrors the contracts `readOpenerRelayTarget`. Anything
- *  else, including every Microsoft callback (no marker), keeps `ownOrigin`.
+ *  http(s) origin — mirrors the contracts `readOpenerRelayTarget`. Without the
+ *  marker, the loopback address its `state` carries (a real QuickBooks company
+ *  from localhost). Anything else, including every Microsoft callback, keeps
+ *  `ownOrigin`.
  *
  *  Safe to honour: `opener_origin` is part of the redirect URI the owner
  *  registered, which the provider matches byte for byte, so nobody can add one
  *  to a real callback; and the browser delivers the message only if the opener
- *  really is at that origin, so a wrong value just fails to deliver. Read from
- *  the QUERY only — the redirect URI is the query; a fragment is the
- *  provider's. NEVER `'*'`. */
+ *  really is at that origin, so a wrong value just fails to deliver. Nothing
+ *  registered vouches for a `state`, so that one may name LOOPBACK alone: a
+ *  page on the reader's own computer. Read from the QUERY only — the redirect
+ *  URI is the query; a fragment is the provider's. NEVER `'*'`. */
 export const resolveOpenerRelayTarget = (
   search: URLSearchParams,
   ownOrigin: string,
 ): string => {
-  if (search.get(OAUTH_OPENER_RELAY_PARAM) !== OAUTH_OPENER_RELAY_VALUE) return ownOrigin;
+  if (search.get(OAUTH_OPENER_RELAY_PARAM) !== OAUTH_OPENER_RELAY_VALUE) {
+    return loopbackOpenerFromState(search.get('state') ?? '') ?? ownOrigin;
+  }
   const raw = search.get(OAUTH_OPENER_ORIGIN_PARAM);
   if (raw === null || raw.length === 0) return ownOrigin;
   try {
@@ -237,7 +267,7 @@ export const completeVendorCallback = async (
 };
 
 const STATUS_TEXT: Record<
-  OAuthRelayStatus | VendorCallbackStatus | 'vendor_checking',
+  OAuthRelayStatus | VendorCallbackStatus | 'vendor_checking' | 'no_opener',
   { title: string; message: string; ok: boolean }
 > = {
   ok: { title: 'Sign-in complete.', message: 'You can close this window.', ok: true },
@@ -249,6 +279,11 @@ const STATUS_TEXT: Record<
   missing_code: {
     title: 'The code is missing.',
     message: 'The other service did not send a code back. Please try again.',
+    ok: false,
+  },
+  no_opener: {
+    title: 'This sign-in could not be handed back to Recued.',
+    message: 'Start it again in Recued, and finish it in the window it opens.',
     ok: false,
   },
   invalid: {
@@ -375,7 +410,8 @@ export const runOAuthCallbackRelay = async (
         /* opener closed / cross-origin race — non-fatal */
       }
     }
-    render(win, outcome.status);
+    // With no window to hand it to, a code that came is not a finished sign-in.
+    render(win, outcome.status === 'ok' && !relayed ? 'no_opener' : outcome.status);
     // Self-close once we've relayed to an opener that now owns the UX (its
     // "Signing in…" overlay). A script-opened window can always close ITSELF,
     // so this avoids the opener having to call `popup.close()` across a

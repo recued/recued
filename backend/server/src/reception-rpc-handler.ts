@@ -32,7 +32,7 @@ import { handleCustomerPaymentCorrectionPrepare,handleCustomerPaymentCorrectionH
  *  Spec: D-149 § A.3 + § N.3 + § Must Hold I-1 / I-5 /
  *  I-10. */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -50,10 +50,14 @@ import {
   RECEPTION_PAIR_RECIPE_ID_MAX_LENGTH,
   PAID_DOCUMENT_DIRECT_CHECKOUT_CONFIGURATION_METADATA_KEY,
   PACKET_FIELDS_VISIBLE,
+  RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
   RECEPTION_ENDPOINT_KIND_SET,
   RECEPTION_ENDPOINT_KIND_TO_PACKET_KIND,
   RECEPTION_PER_KIND_EXPIRY_MAX_MS,
+  RECEPTION_PROGRAM_LIMIT,
   RECEPTION_RATE_LIMIT_DEFAULTS,
+  isProgramPort,
+  receptionProgramWordError,
   RpcError,
   buildAbuseInbox,
   buildViewAsVisitorPanel,
@@ -108,6 +112,9 @@ import {
   type ReceptionEmergencyDisableAllResult,
   type RecipeDefinition,
   type ReceptionPairBinding,
+  contractLifecycleState,
+  opGrantEntry,
+  type ReceptionPairPermissions,
   type ReceptionDoorBindView,
   type ReceptionIntakeRecipePairBindInput,
   type ReceptionIntakeRecipePairBindResult,
@@ -142,6 +149,8 @@ import {
   type ReceptionPageGetResult,
   type ReceptionPageUpsertInput,
   type ReceptionPageUpsertResult,
+  type ReceptionProgramErrorCode,
+  type ReceptionProgramStatus,
   type ReceptionRpcErrorCode,
   type ReceptionTemplateListResult,
   // D-220 Slice B — pack-shipped intake templates on the list result.
@@ -261,7 +270,7 @@ import {
   renderStatusLinkHtml,
   renderStatusLinkPlaceholderHtml,
 } from './ports/reception/handlers/status-link-render.js';
-import type { PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
+import { receptionPageRevision, type PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
 import {
   resolveConnectionVendor,
   type ConnectionStoreSqlite,
@@ -296,6 +305,9 @@ import {
 } from './reception-manage-mint-handler.js';
 import {
   bindReceptionDoor,
+  planReceptionDoor,
+  opsThatAskAnyway,
+  type ReceptionDoorPlan,
   type ReceptionDoorBindDeps,
 } from './reception-door-bind.js';
 import { retireDoorContract } from './mint-door-contract.js';
@@ -312,6 +324,12 @@ import {
 // ────────────────────────────────────────────────────────────────
 
 export interface ReceptionRpcDeps {
+  /** D-426 § 5 — path settings and the current public listener. */
+  readonly programs?: {
+    store: import('./storage/reception-program-store.js').ReceptionProgramStore;
+    ownPorts(): readonly number[];
+    status(action: 'list' | 'set'): Promise<ReceptionProgramStatus>;
+  };
   readonly schedulingCalendarReader?: SchedulingCalendarEventsReader;
   readonly jobProjects?: import('./work-entity-project-copy.js').ProjectCopyDeps;
   readonly documentUploads?: import('./reception-document-uploads.js').ReceptionDocumentUploads;
@@ -624,6 +642,9 @@ type ReceptionMethods =
   | 'reception.intake_recipe_pair.bind'
   | 'reception.intake_recipe_pair.configure'
   | 'reception.intake_recipe_pair.clear'
+  | 'reception.program.list'
+  | 'reception.program.set'
+  | 'reception.program.remove'
   | 'reception.emergency_disable_all'
   | 'reception.page.get'
   | 'reception.page.upsert'
@@ -665,7 +686,7 @@ const requireCallerInstance = (
   return caller.instance_id;
 };
 
-const badRequest = (code: ReceptionRpcErrorCode | 'bad_request', message: string): RpcError =>
+const badRequest = (code: ReceptionRpcErrorCode | ReceptionProgramErrorCode | 'bad_request', message: string): RpcError =>
   new RpcError(code, message, 400);
 
 const notFound = (method: string, endpoint_id: string): RpcError =>
@@ -1776,6 +1797,35 @@ export const handleReceptionEndpointCreate = async (
     throw badRequest('preview_hash_missing', `${method}: preview_hash is required (Pass-3)`);
   }
 
+  // Recompute the hash from the supplied shape; mismatch → reject.
+  const previewInput: {
+    kind: ReceptionEndpointKind;
+    packet_declaration: PacketDeclaration;
+    expires_at?: number | null;
+    metadata?: Readonly<Record<string, unknown>>;
+  } = { kind, packet_declaration: decl };
+  if (args.expires_at !== undefined) previewInput.expires_at = expires_at;
+  if (args.metadata !== undefined) previewInput.metadata = metadata;
+  const expected = computePreviewHash(previewInput);
+  const setup = args.setup_request_id;
+  if (setup !== undefined) {
+    if (typeof setup !== 'string' || !/^[0-9a-f]{32}$/.test(setup)
+        || !['scheduling_link', 'intake_form', 'drop_link'].includes(kind)) {
+      throw badRequest('bad_request', 'Invalid setup link request.');
+    }
+    // Check before the live form-ID gate. A retried intake form will already
+    // own that ID. Only return the locator, never replay a one-time URL.
+    const prior = deps.getStore().findSetupRequest(setup);
+    if (prior) {
+      if (prior.created_by_client_id !== actor || prior.setup_preview_hash !== expected
+          || args.preview_hash !== expected || prior.revoked_at !== null) {
+        throw badRequest('bad_request', 'This setup request cannot be reused. Check Endpoints.');
+      }
+      throw new RpcError('reception_setup_link_exists', 'This setup link was saved already.', 409,
+        method, { endpoint_id: prior.endpoint_id, setup_request_id: setup });
+    }
+  }
+
   // ── D-220 Slice A2c — two gates over the form this create would publish ─────
   //
   // Placed here, before the preview-hash round-trip, because both are properties
@@ -1815,16 +1865,6 @@ export const handleReceptionEndpointCreate = async (
     }
   }
 
-  // Recompute the hash from the supplied shape; mismatch → reject.
-  const previewInput: {
-    kind: ReceptionEndpointKind;
-    packet_declaration: PacketDeclaration;
-    expires_at?: number | null;
-    metadata?: Readonly<Record<string, unknown>>;
-  } = { kind, packet_declaration: decl };
-  if (args.expires_at !== undefined) previewInput.expires_at = expires_at;
-  if (args.metadata !== undefined) previewInput.metadata = metadata;
-  const expected = computePreviewHash(previewInput);
   if (expected !== args.preview_hash) {
     throw badRequest(
       'preview_hash_mismatch',
@@ -1852,6 +1892,7 @@ export const handleReceptionEndpointCreate = async (
   const bearer_secret = generateBearerSecret();
   const bearer_secret_hmac = computeBearerHmac(bearer_secret, deps.getPepper());
   const created = deps.getStore().create({
+    ...(setup !== undefined ? { setup: { request_id: setup, preview_hash: expected } } : {}),
     endpoint_id,
     kind,
     packet_declaration: decl,
@@ -2118,6 +2159,35 @@ export const handleReceptionEndpointRevoke = async (
   return { ok: true };
 };
 
+/** The door for a document link the server makes itself, for a reminder (2026-12-24, `document-reminders.ts`): the same
+ *  address check, pepper and enable check as a link shared by hand, the same audit rows, the same news to the app. */
+export const reminderLinkDoor = (deps: ReceptionRpcDeps) => {
+  const actor = 'document-reminder';
+  const method = 'core.mail.document-reminder.send';
+  return {
+    options: () => {
+      let baseUrl: string;
+      try { baseUrl = requirePublicShareBaseUrl(deps, method); }
+      catch (error) {
+        if (!(error instanceof RpcError)) throw error;
+        throw new RpcError('not_configured', 'Your server has no public address, so a client could not open the upload link in this email. '
+          + 'Set one under Settings → Server → Hostnames, then send the reminder again.', 503);
+      }
+      return { actor, baseUrl, pepper: deps.getPepper(),
+        checkEnable: (endpoint: EndpointSummary, now: number) => runPreflightEnable(deps, endpoint, now, method) };
+    },
+    made: async (endpoint_id: string): Promise<void> => {
+      await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
+        detail: 'kind=drop_link, purpose=document_reminder', broadcast_op: 'create' });
+      await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
+        detail: 'enabled for a reminder about missing documents', broadcast_op: 'enable' });
+    },
+    close: async (endpoint_id: string): Promise<void> => {
+      await handleReceptionEndpointRevoke(deps, { endpoint_id, reason: 'document_reminder_not_sent' }, { instance_id: actor });
+    },
+  };
+};
+
 export const handleReceptionEndpointExtend = async (
   deps: ReceptionRpcDeps,
   args: ReceptionEndpointExtendInput,
@@ -2284,11 +2354,12 @@ export const handleReceptionEndpointAccessLog = async (
 // ────────────────────────────────────────────────────────────────
 
 const PAIR_GET_KEYS = new Set(['endpoint_id']);
+const PAIR_GET_OPTIONAL_KEYS = new Set(['include_review']);
 const PAIR_BIND_KEYS = new Set(['endpoint_id', 'recipe_id', 'expected_updated_at']);
 /** D-207 slice 1c — the owner has seen the capability widening and accepts it. OPTIONAL:
  *  a first bind and a narrowing never send it, and the closed-args check is an exact key-set
  *  match, so listing it as required would reject every caller that omits it. */
-const PAIR_BIND_OPTIONAL_KEYS = new Set(['confirm_capability', 'standing_closure']);
+const PAIR_BIND_OPTIONAL_KEYS = new Set(['confirm_capability', 'standing_closure', 'expected_review']);
 const PAIR_CONFIGURE_KEYS = new Set([
   'endpoint_id',
   'expected_updated_at',
@@ -2544,6 +2615,23 @@ const describeDoorRefusal = (refusal: ReceptionDoorRefusal): string => {
   }
 };
 
+/** What the door would be with the form's unattended switch on, when that switch is all it lacks. A recipe that changes
+ *  something and also answers the visitor is refused without it (`write_on_responding_door`): its question to the owner would
+ *  leave the visitor with no answer. So the owner is asked for the switch, with the list, instead of being told to change the
+ *  recipe. Until 2026-12-22 only the rpc could turn it on for such a recipe: the page met the refusal first. */
+const unattendedDoorPlan = (
+  plan: ReceptionDoorPlan | { readonly kind: 'refused'; readonly refusal: ReceptionDoorRefusal },
+  input: { readonly endpointId: string; readonly recipeId: string; readonly recipe: RecipeDefinition },
+  door: ReceptionDoorBindDeps,
+): Extract<ReceptionDoorPlan, { kind: 'planned' }> | null => {
+  if (plan.kind !== 'refused' || plan.refusal.reason !== 'write_on_responding_door') return null;
+  const unattended = planReceptionDoor({ ...input, standingClosure: true }, door);
+  return unattended.kind === 'planned' ? unattended : null;
+};
+
+const REJOIN_TO_RUN_UNATTENDED =
+  ' Or clear this pairing and join the recipe again: you can then let it run unattended, so nothing waits for you.';
+
 /** D-207 slice 1c — hang the door on a written pair.
  *
  *  The pair says WHICH recipe a public form runs. On its own that is INERT: an anonymous
@@ -2564,6 +2652,7 @@ const bindPairDoor = (
     readonly actor: string;
     readonly confirm_capability: boolean;
     readonly standing_closure: boolean;
+    readonly assertReview?: (plan: ReceptionDoorPlan) => void;
   },
 ): ReceptionDoorBindView => {
   const result = bindReceptionDoor(
@@ -2573,16 +2662,32 @@ const bindPairDoor = (
       recipe: input.recipe,
       mintedBy: input.actor,
       confirmed: input.confirm_capability,
+      ...(input.assertReview ? { assertReview: input.assertReview } : {}),
       ...(input.standing_closure ? { standingClosure: true } : {}),
     },
     doorDeps,
   );
   if (result.kind === 'refused') {
+    const unattended = unattendedDoorPlan(
+      result,
+      { endpointId: input.endpoint_id, recipeId: input.recipe_id, recipe: input.recipe },
+      doorDeps,
+    );
+    if (unattended !== null && unattended.diff.added.length > 0) {
+      return {
+        status: 'needs_consent',
+        added: unattended.diff.added,
+        removed: unattended.diff.removed,
+        operation_ids: unattended.capability.operation_ids,
+        asks_anyway: opsThatAskAnyway(unattended.capability, doorDeps.resolveOpRisk),
+        needs_unattended: true,
+      };
+    }
     return {
       status: 'refused',
       reason: result.refusal.reason,
       step_id: result.refusal.step_id,
-      detail: describeDoorRefusal(result.refusal),
+      detail: describeDoorRefusal(result.refusal) + (unattended === null ? '' : REJOIN_TO_RUN_UNATTENDED),
     };
   }
   if (result.kind === 'needs_consent') {
@@ -2970,6 +3075,76 @@ const requireConfigurePairObservation = (
   };
 };
 
+/** Project the same diff as bind, including resolved connection slots and risk
+ * exceptions. The row clock alone cannot detect a change in either of those. */
+const pairPermissions = (
+  stored: ReceptionIntakeRecipePairSummary,
+  plan: ReceptionDoorPlan,
+  deps: ReceptionDoorBindDeps,
+): ReceptionPairPermissions => {
+  if (plan.kind === 'refused') {
+    return {
+      status: 'refused', reason: plan.refusal.reason, step_id: plan.refusal.step_id,
+      detail: describeDoorRefusal(plan.refusal),
+    };
+  }
+  const { capability, executionPolicy, existingContractId, diff } = plan;
+  const asks_anyway = opsThatAskAnyway(capability, deps.resolveOpRisk);
+  if (diff.added.length > 0) {
+    const review_id = createHash('sha256').update(JSON.stringify([
+      stored.endpoint_id, stored.binding.pair_revision, stored.updated_at,
+      existingContractId, capability, executionPolicy, diff, asks_anyway,
+    ])).digest('hex');
+    return {
+      status: 'needs_consent', review_id, added: diff.added, removed: diff.removed,
+      operation_ids: capability.operation_ids, asks_anyway,
+    };
+  }
+  if (diff.changed || existingContractId === null) return { status: 'rejoin' };
+  const definition = deps.definitionStore.get(existingContractId);
+  if (!definition || contractLifecycleState(definition, deps.now()) !== 'active'
+    || capability.operation_ids.some(id =>
+      deps.grantEntryStore.get(existingContractId, opGrantEntry(id)) !== true)) {
+    return { status: 'restricted' };
+  }
+  return {
+    status: 'approved', operation_ids: capability.operation_ids,
+    connection_names: capability.connection_names, ingredient_ids: capability.ingredient_ids,
+    standing_closure: definition.door_execution_policy?.standing_closure === true,
+    asks_anyway,
+  };
+};
+
+const readPairPermissions = (
+  deps: ReceptionRpcDeps,
+  stored: ReceptionIntakeRecipePairSummary,
+  recipe: RecipeDefinition,
+): ReceptionPairPermissions => {
+  try {
+    const door = deps.getDoorBindDeps?.();
+    if (!door) return { status: 'unavailable' };
+    const input = { endpointId: stored.endpoint_id, recipeId: stored.binding.recipe_id, recipe };
+    const plan = planReceptionDoor(input, door);
+    const unattended = unattendedDoorPlan(plan, input, door);
+    if (unattended === null) return pairPermissions(stored, plan, door);
+    // An existing standing grant can satisfy the synchronous response check.
+    // It cannot be carried over to a new or widened scope: that is asked for again.
+    if (unattended.diff.added.length > 0) {
+      const asked = pairPermissions(stored, unattended, door);
+      return asked.status === 'needs_consent' ? { ...asked, needs_unattended: true } : asked;
+    }
+    if (!unattended.diff.changed && stored.contract_id
+      && door.definitionStore.get(stored.contract_id)?.door_execution_policy?.standing_closure) {
+      return pairPermissions(stored, unattended, door);
+    }
+    const refused = pairPermissions(stored, plan, door);
+    return refused.status === 'refused' ? { ...refused, detail: refused.detail + REJOIN_TO_RUN_UNATTENDED } : refused;
+  } catch {
+    // A missing catalog or grant store must never imply permission.
+    return { status: 'unavailable' };
+  }
+};
+
 export const handleReceptionIntakeRecipePairGet = async (
   deps: ReceptionRpcDeps,
   args: ReceptionIntakeRecipePairGetInput,
@@ -2977,37 +3152,62 @@ export const handleReceptionIntakeRecipePairGet = async (
 ): Promise<ReceptionIntakeRecipePairGetResult> => {
   const method = 'reception.intake_recipe_pair.get';
   requireCallerInstance(caller, method);
-  const input = requireClosedPairArgs(args, PAIR_GET_KEYS, method);
+  const input = requireClosedPairArgs(args, PAIR_GET_KEYS, method, PAIR_GET_OPTIONAL_KEYS);
+  if (input.include_review !== undefined && typeof input.include_review !== 'boolean') {
+    throw badRequest('intake_recipe_pair_invalid', 'include_review must be a boolean');
+  }
   const endpoint_id = validateEndpointId(input.endpoint_id, method);
   const endpoint = requirePairableEndpoint(deps, endpoint_id, method);
   const store = requireIntakePairStore(deps, method);
   let stored: ReceptionIntakeRecipePairSummary | null;
+  const project = (
+    pair: ReceptionIntakeRecipePairView,
+    recipe?: RecipeDefinition,
+  ): ReceptionIntakeRecipePairGetResult => {
+    if (!input.include_review) return pair;
+    // Claim readiness can yield. Read the endpoint and linked contract again
+    // so an intervening disable or approval is reflected on the owner page.
+    const current = requirePairableEndpoint(deps, endpoint_id, method);
+    const name = current.metadata.display_name;
+    const row = recipe && pair.status === 'ready' ? store.findByEndpoint(endpoint_id) : null;
+    return {
+      ...pair,
+      review: {
+        display_name: typeof name === 'string' ? name : '',
+        kind: current.kind === 'scheduling_link' ? 'scheduling_link' : 'intake_form',
+        availability: current.revoked_at !== null ? 'revoked'
+          : current.expires_at !== null && current.expires_at <= deps.now() ? 'expired'
+            : current.enabled ? 'enabled' : 'disabled',
+        ...(recipe && row ? { permissions: readPairPermissions(deps, row, recipe) } : {}),
+      },
+    };
+  };
   try {
     stored = store.findByEndpoint(endpoint_id);
   } catch (error) {
     if (error instanceof ReceptionIntakeRecipePairStoreError
       && error.code === 'invalid_stored_binding') {
-      return pairView(endpoint_id, 'stale', null);
+      return project(pairView(endpoint_id, 'stale', null));
     }
     throw error;
   }
-  if (stored === null) return pairView(endpoint_id, 'unpaired', null);
+  if (stored === null) return project(pairView(endpoint_id, 'unpaired', null));
   const recipes = deps.getRecipeStore?.();
-  if (!recipes) return pairView(endpoint_id, 'stale', stored);
+  if (!recipes) return project(pairView(endpoint_id, 'stale', stored));
   let recipe: ReturnType<typeof recipes.get>;
   try {
     recipe = recipes.get(stored.binding.recipe_id);
   } catch {
-    return pairView(endpoint_id, 'stale', stored);
+    return project(pairView(endpoint_id, 'stale', stored));
   }
-  if (recipe === null) return pairView(endpoint_id, 'stale', stored);
+  if (recipe === null) return project(pairView(endpoint_id, 'stale', stored));
   // D-210 R-2 slice 4 — the kind fork. `deriveEndpointPairBinding` picks the subject the
   // endpoint's OWN runtime consumer re-derives with, so `ready` here means the same thing it
   // will mean at submit / drain time.
   const derived = deriveEndpointPairBinding(endpoint, recipe);
   if (derived.kind !== 'ready'
     || !receptionPairBindingEquals(stored.binding, derived.binding)) {
-    return pairView(endpoint_id, 'stale', stored);
+    return project(pairView(endpoint_id, 'stale', stored));
   }
   // ── The pair is ready. Only a FORM pair has a claim to project. ──────────────────────
   //
@@ -3015,16 +3215,16 @@ export const handleReceptionIntakeRecipePairGet = async (
   // which also means no yield, which is why it needs no re-proof (the `StillCurrent`
   // re-check below exists to close the race that awaiting the claim's encrypted I/O opens).
   if (isReceptionSchedulingPairBinding(stored.binding)) {
-    return pairView(endpoint_id, 'ready', stored);
+    return project(pairView(endpoint_id, 'ready', stored), recipe);
   }
   const config = intakePairConfigFor(endpoint);
-  if (config === null) return pairView(endpoint_id, 'stale', stored);
+  if (config === null) return project(pairView(endpoint_id, 'stale', stored));
   const claim_configuration_readiness =
     await receptionIntakeRecipePairClaimConfigurationReadiness(deps, recipe);
   if (!receptionIntakeRecipePairStillCurrent(deps, store, recipes, stored)) {
-    return pairView(endpoint_id, 'stale', stored);
+    return project(pairView(endpoint_id, 'stale', stored));
   }
-  return pairView(
+  return project(pairView(
     endpoint_id,
     'ready',
     stored,
@@ -3034,7 +3234,7 @@ export const handleReceptionIntakeRecipePairGet = async (
       config,
       stored,
     ),
-  );
+  ), recipe);
 };
 
 export const handleReceptionIntakeRecipePairBind = async (
@@ -3065,6 +3265,11 @@ export const handleReceptionIntakeRecipePairBind = async (
     );
   }
   const confirm_capability = input.confirm_capability === true;
+  const expectedReview = input.expected_review;
+  if (expectedReview !== undefined && (!confirm_capability || typeof expectedReview !== 'string'
+    || !/^[0-9a-f]{64}$/.test(expectedReview))) {
+    throw badRequest('intake_recipe_pair_invalid', 'expected_review requires a confirmation and review id');
+  }
   // Same posture as `confirm_capability`: a standing approval is a BOOLEAN the
   // owner sets, never a truthy coincidence.
   if (input.standing_closure !== undefined
@@ -3221,6 +3426,18 @@ export const handleReceptionIntakeRecipePairBind = async (
     }
   }
 
+  // A reviewed confirmation is strictly an unchanged re-bind. Reject a
+  // different recipe or revision before CAS, then check the resolved scope
+  // in the synchronous bind before it can retire or mint a contract.
+  const reviewConflict = () => new RpcError(
+    'intake_recipe_pair_conflict', 'Permissions changed. Review them again.', 409,
+  );
+  if (expectedReview !== undefined) {
+    const prior = store.findByEndpoint(endpoint_id);
+    if (!prior || prior.updated_at !== expected_updated_at
+      || !receptionPairBindingEquals(prior.binding, derived.binding)) throw reviewConflict();
+  }
+
   let written: ReturnType<ReceptionIntakeRecipePairStore['compareAndSet']>;
   try {
     written = store.compareAndSet({
@@ -3267,6 +3484,15 @@ export const handleReceptionIntakeRecipePairBind = async (
     actor,
     confirm_capability,
     standing_closure,
+    ...(expectedReview === undefined ? {} : {
+      assertReview: (plan: ReceptionDoorPlan) => {
+        const seen = unattendedDoorPlan(plan, { endpointId: endpoint_id, recipeId: recipe_id, recipe }, doorDeps) ?? plan;
+        const permissions = pairPermissions(written.pair, seen, doorDeps);
+        if (permissions.status !== 'needs_consent' || permissions.review_id !== expectedReview) {
+          throw reviewConflict();
+        }
+      },
+    }),
   });
 
   // The door mint is the moment the ANONYMOUS PUBLIC gains authority on this server, so it
@@ -3667,9 +3893,13 @@ export const handleReceptionPageGet = async (
 ): Promise<ReceptionPageGetResult> => {
   const method = 'reception.page.get';
   requireCallerInstance(caller, method);
-  const stored = deps.getStore().loadReceptionPageSingleton();
-  if (!stored) return { config: null, last_updated_at: null };
-  return { config: stored.config, last_updated_at: stored.last_updated_at };
+  const store = deps.getStore();
+  const stored = store.loadReceptionPageSingleton();
+  if (!stored && store.findById(RECEPTION_PAGE_SINGLETON_ENDPOINT_ID)) {
+    return { config: null, last_updated_at: null, unavailable: true };
+  }
+  const config = stored?.config ?? null;
+  return { config, last_updated_at: stored?.last_updated_at ?? null, revision: receptionPageRevision(config), setup_retry_supported: true };
 };
 
 /** Strict-shape parser for the caller-supplied `ReceptionPageConfig`.
@@ -3758,7 +3988,11 @@ export const handleReceptionPageUpsert = async (
     config,
     now,
     actor_instance_id: actor,
+    expected_revision: args.expected_revision,
   });
+  if (outcome === 'conflict') {
+    throw new RpcError('reception_page_changed', 'The Reception page changed. Review the latest settings before saving.', 409, method);
+  }
   await emitAuditRow(deps, {
     action: 'reception_page.config_updated',
     target: 'reception_page',
@@ -3790,6 +4024,7 @@ export const handleReceptionEmergencyDisableAll = async (
   const actor = requireCallerInstance(caller, method);
   const reason = typeof args?.reason === 'string' ? args.reason : null;
   const disabled_count = deps.getStore().emergencyDisableAll(deps.now())
+    + (deps.programs?.store.disableAll() ?? 0)
     + (deps.availabilityPolls?.closeAll() ?? 0)
     + (deps.sessionSignups?.closeAll() ?? 0)
     + (deps.formCorrections?.cancelAll() ?? 0)
@@ -4738,6 +4973,21 @@ export const handleReceptionComposePropose = async (
 // Slice factory
 // ────────────────────────────────────────────────────────────────
 
+const programsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (!deps.programs) throw new RpcError('not_configured', 'Reception programs are unavailable on this server.', 503);
+  return deps.programs;
+};
+
+const checkProgramWord = (word: unknown, action: 'set' | 'remove'): void => {
+  const error = receptionProgramWordError(word);
+  if (error === 'word_invalid') {
+    throw badRequest(error, 'Use 1 to 40 lowercase letters, numbers or hyphens, beginning with a letter.');
+  }
+  // Owners must always be able to remove a word saved by an older version.
+  if (error && action === 'set') throw badRequest(error, 'Reception already uses this word.');
+};
+
 const calendarBusySharesFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
   requireCallerInstance(client, method);
   if (!deps.calendarBusyShares) throw new RpcError('not_configured', 'Calendar sharing is unavailable on this server.', 503);
@@ -4953,6 +5203,9 @@ export const makeReceptionHandlers = (
       'reception.intake_details.list',
       'reception.intake_details.get',
       'reception.intake_details.review',
+      'reception.program.list',
+      'reception.program.set',
+      'reception.program.remove',
       'reception.emergency_disable_all',
       'reception.page.get',
       'reception.page.upsert',
@@ -5220,7 +5473,7 @@ export const makeReceptionHandlers = (
             const { endpoint_id, share_url_once } = requests.mint(args.record_id, args.revision, {
               actor, pepper: deps.getPepper(), baseUrl: requirePublicShareBaseUrl(deps, method),
               checkEnable: (endpoint, at) => runPreflightEnable(deps, endpoint, at, method),
-            });
+            }, args.sender_name);
             await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
               detail: 'kind=drop_link, purpose=file_version_request', broadcast_op: 'create' });
             await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
@@ -5350,7 +5603,7 @@ export const makeReceptionHandlers = (
           const { endpoint_id, share_url_once } = uploads.shareChecklist(args.target, args.items, {
             actor, baseUrl: requirePublicShareBaseUrl(deps, method), pepper: deps.getPepper(),
             checkEnable: (endpoint, now) => runPreflightEnable(deps, endpoint, now, method),
-          });
+          }, args.sender_name);
           await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
             detail: 'kind=drop_link, purpose=document_checklist', broadcast_op: 'create' });
           await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
@@ -5362,7 +5615,10 @@ export const makeReceptionHandlers = (
           if (!view.active || view.active.endpoint_id !== args.endpoint_id) {
             throw new RpcError('document_request_changed', 'This link changed. Refresh the checklist.', 409);
           }
-          await handleReceptionEndpointRevoke(deps, { endpoint_id: args.endpoint_id, reason: 'document_checklist_revoked' }, client);
+          // All of them: a reminder leaves the link before its own open, and the owner who revokes means the client's way in.
+          for (const endpoint_id of uploads.activeChecklistLinks(args.target)) {
+            await handleReceptionEndpointRevoke(deps, { endpoint_id, reason: 'document_checklist_revoked' }, client);
+          }
           return { view: uploads.readChecklist({ target: args.target }) };
         }
         throw new RpcError('bad_request', 'Choose a shared checklist action.', 400);
@@ -5535,6 +5791,29 @@ export const makeReceptionHandlers = (
         ({ note: await intakeDetailsFor(deps, client, 'reception.intake_details.get').get(args) }),
       'reception.intake_details.review': async (args, client) =>
         intakeDetailsFor(deps, client, 'reception.intake_details.review').review(args),
+      'reception.program.list': async (_args, client) => {
+        const paths = programsFor(deps, client, 'reception.program.list');
+        return { programs: paths.store.list(), ...await paths.status('list') };
+      },
+      'reception.program.set': async (args, client) => {
+        const paths = programsFor(deps, client, 'reception.program.set');
+        checkProgramWord(args?.word, 'set');
+        if (!isProgramPort(args.port)) throw badRequest('bad_request', 'The port must be a whole number from 1 to 65535.');
+        if (args.enabled !== undefined && typeof args.enabled !== 'boolean') {
+          throw badRequest('bad_request', 'The enabled setting must be true or false.');
+        }
+        if (paths.ownPorts().includes(args.port)) {
+          throw badRequest('port_is_recueds', `Port ${String(args.port)} is one Recued itself uses.`);
+        }
+        const program = paths.store.set(args);
+        if (!program) throw badRequest('too_many', `Reception can keep up to ${RECEPTION_PROGRAM_LIMIT} paths.`);
+        return { program, ...await paths.status('set') };
+      },
+      'reception.program.remove': async (args, client) => {
+        const paths = programsFor(deps, client, 'reception.program.remove');
+        checkProgramWord(args?.word, 'remove');
+        return { removed: paths.store.remove(args.word) };
+      },
       'reception.emergency_disable_all': async (args, client) =>
         handleReceptionEmergencyDisableAll(
           deps,

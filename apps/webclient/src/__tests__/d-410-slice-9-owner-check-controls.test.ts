@@ -195,7 +195,7 @@ describe('D-410 ruling 16, part 4 — the Checks block on an op\'s row', () => {
     expect(standing('cfo')).toBe('Not vouching: a payout read back different from what was checked. Test it again.');
     expect(standing('failed')).toBe('Not vouching: its last test failed. A wrong call went through: more than was approved.');
     expect(standing('new')).toBe('Not tested yet: it refuses what fails it, and what it lets through goes ahead on your word.');
-    expect(standing('old')).toBe('Its pack changed this operation: what it stands in for is Recued\'s again until you write it anew.');
+    expect(standing('old')).toBe('Its pack changed this action: what it stands in for is Recued\'s again until you write it anew.');
     expect(standing('off-twice')).toBe('Turned off: a call it would have refused goes ahead, on your word.');
     expect(text(one(opened, OWNER_CHECK_ATTR, 'finance-approval'))).toContain(
       'Reads acme-erp\'s approval.get on erp: the call\'s body.payee is the same as its payee; the call\'s body.amount is at most its approved.');
@@ -548,7 +548,7 @@ describe('D-410 ruling 16, part 5c-1 — a colleague\'s yes on the op\'s row', (
     await ctrl.refresh();
     const opened = openChecks();
     const item = one(opened, OWNER_CHECK_ATTR, 'boss');
-    expect(text(item)).toContain('Asks boss@acme.test or cfo@acme.test to approve each action, and waits up to 24 hours for their answer.');
+    expect(text(item)).toContain('Asks boss@acme.test or cfo@acme.test to approve each action, and waits up to 24 hours for a reply.');
     expect(text(one(opened, OWNER_CHECK_ATTR, 'cfo'))).toContain('Asks cfo@acme.test to approve each action, and waits up to 48 hours');
     // Ruling 22, step 2 — set up by its practice, which has not gone to them yet.
     expect(text(one(item, OWNER_CHECK_STANDING_ATTR))).toBe(
@@ -576,7 +576,8 @@ describe('D-410 ruling 16, part 5c-3 — adding a colleague\'s yes on the op\'s 
     }
     expect(find(row(), OWNER_CHECK_ROW_ADD_ATTR, 'match')).toBeUndefined();
     expect(text(one(row(), OWNER_CHECK_FORM_ATTR, 'add'))).toContain(
-      'Their reply counts only from their own address, when their email domain proves it by DMARC; you cannot answer for them.');
+      'Their reply counts only from their own address, when their email domain proves it by DMARC; you cannot answer for them. '
+      + 'If one writes something else, such as a question, you are told, and the action keeps waiting.');
     // Ruling 22, step 2 — told before writing it that it sends their practice.
     expect(text(one(row(), OWNER_CHECK_PRACTICE_NOTE_ATTR))).toBe('Writing it sends each of them a practice ask now: approving it '
       + 'does nothing, and the first Approve sets this check up. Until then, actions it guards already wait for their yes.');
@@ -589,7 +590,7 @@ describe('D-410 ruling 16, part 5c-3 — adding a colleague\'s yes on the op\'s 
       source: { kind: 'person', from: ['boss@acme.test', 'cfo@acme.test'], within_hours: 48 },
     } });
     expect(text(one(row(), OWNER_CHECK_ATTR, 'the-boss-s-yes'))).toContain(
-      'Asks boss@acme.test or cfo@acme.test to approve each action, and waits up to 48 hours for their answer.');
+      'Asks boss@acme.test or cfo@acme.test to approve each action, and waits up to 48 hours for a reply.');
   });
 
   it('with no wait written it waits as long as Recued does; standing in for Recued\'s checks, it is written past the warning', async () => {

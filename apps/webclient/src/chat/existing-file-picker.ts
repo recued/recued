@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import type { FileAttachmentListRequest, FileAttachmentListResult, FileAttachmentSelection, CloudFileSource, CloudFileSelection, CloudFileListRequest, CloudFileListResult, CloudFileImportRequest } from '@recued/contracts';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 
@@ -142,7 +143,7 @@ export const openExistingFilePicker = (
   const describeSource = (): void => {
     const current = sources.find(item => item.source_id === source.value);
     sourceStatus.textContent = current ? current.last_synced_at === null ? 'This source has not finished syncing yet.'
-      : `Last synced ${new Date(current.last_synced_at).toLocaleString()}${current.stale ? '. This file list may be out of date.' : '.'}`
+      : `Last synced ${formatClientDateTime(current.last_synced_at)}${current.stale ? '. This file list may be out of date.' : '.'}`
       : sources.length ? 'Choose a connected source to import a file.' : 'No connected file sources. Connect one in Settings to browse it here.';
   };
   const loadSources = async (): Promise<void> => {
@@ -193,7 +194,7 @@ export const openExistingFilePicker = (
         const path = 'record_id' in file && file.path ? ` · ${file.path}` : '';
         const exported = 'record_id' in file && file.export_as ? ` · Saves as ${file.export_as.filename}` : '';
         const size = file.size !== undefined && !exported ? ` · ${file.size.toLocaleString()} bytes` : '';
-        label.append(checkbox, doc.createTextNode(`${file.filename}${path}${size}${exported}${attached.has(id) ? ' · Already attached' : reason ? ` · ${reason}` : ''}`));
+        label.append(checkbox, doc.createTextNode(`${file.filename}${'made_here' in file && file.made_here ? ' · Made by Recued' : ''}${path}${size}${exported}${attached.has(id) ? ' · Already attached' : reason ? ` · ${reason}` : ''}`));
         const row = doc.createElement('div'); row.append(label);
         if (preview) {
           const inspect = doc.createElement('button'); inspect.type = 'button'; inspect.textContent = 'Preview';
@@ -235,7 +236,7 @@ export const openExistingFilePicker = (
     } catch (error) {
       if (!ui.alive()) return;
       const ready = readyFiles().length;
-      status.textContent = `${ready} of ${count} files ready to attach. ${error instanceof Error ? error.message : 'Import failed.'} Retry the import or choose another file.`;
+      status.textContent = `${ready} of ${counted(count, 'file')} ready to attach. ${error instanceof Error ? error.message : 'Import failed.'} Retry the import or choose another file.`;
       attachSaved.hidden = ready === 0;
     } finally { importing = false; if (ui.alive()) controls(); }
   };

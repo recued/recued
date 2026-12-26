@@ -92,16 +92,19 @@ const SENDS = [
   'notify-booking-visitor',
   // D-234 § 234.4o — `core.peer.ask`'s backing ingredient.
   'peer-ask',
+  // 2026-12-24 — a reminder to a client about missing documents, with an upload link made for it.
+  'mail-document-reminder-send',
 ] as const;
 
 describe('D-157 outbound-send promise, kept by each op\'s approval (admitByOpRisk)', () => {
-  it('the closed send set is exactly the six RECIPIENT-AUTHORING slugs', () => {
+  it('the closed send set is exactly the seven RECIPIENT-AUTHORING slugs', () => {
     // ⚠ The membership rule is "does the RECIPE author a destination?", NOT
     // "does a packet leave the machine" — `notification-send` does the latter
     // and not the former, which is why it is absent below.
     expect([...OUTBOUND_SEND_INGREDIENT_SLUGS].sort()).toEqual(
       [
         'connection-mcp-write',
+        'mail-document-reminder-send',
         'mail-post',
         'mail-send',
         'notify-booking-visitor',

@@ -1,6 +1,6 @@
 {
   "recipe_id": "configure-paperless-sync",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -41,6 +41,7 @@
     "asset_id": {
       "label": "Existing asset (optional)",
       "type": "string",
+      "optional": true,
       "default": "",
       "page_binding": {
         "kind": "asset",
@@ -679,7 +680,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{item.link_id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{item.revision}}",
         "set": {
           "custom_field_id": "{{config.custom_field_id}}",
@@ -731,7 +732,7 @@
         },
         {
           "label": "Automation",
-          "value": "Complete the first import, then schedule this recipe with the same connection saved on its dish. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
+          "value": "Complete the first import, then schedule this recipe with the same connection. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
         },
         {
           "label": "Selected documents",

@@ -5,8 +5,10 @@
  *  pack overwrites the first pack's stored row (the engine's
  *  `markInstalled` upserts by slug). The collision is silent — the user
  *  who installed both packs has no surface telling them which pack's
- *  recipe-version actually landed, and uninstalling either pack
- *  removes the shared slug from the store entirely.
+ *  recipe-version actually landed. Removing the pack that holds the row
+ *  leaves it with the other one, unless either brings an app of its own
+ *  (`recipesThatStay` on the server; until 2026-12-23 it was always
+ *  deleted).
  *
  *  This module computes per-pack collision facts off the `packs.list`
  *  rpc response (which already carries every pack's full manifest). The

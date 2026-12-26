@@ -300,6 +300,9 @@ export interface PreapprovalCapabilities {
   decision_channels: Array<'webclient' | 'telegram'>;
   limits: PreapprovalLimits;
   reviewed_run_history?: true;
+  local_change_history?: true;
+  /** A saved draft keeps the owner's "Give me 20 seconds to undo sending". An older server refuses such a draft. */
+  draft_undo_send?: true;
 }
 
 const bad = (): never => { throw new RpcError('bad_request', 'Invalid pre-approval request.', 400); };

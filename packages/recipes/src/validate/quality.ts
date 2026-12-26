@@ -49,8 +49,10 @@ export const validateQualityChecks = (r: Record<string, unknown>, add: AddFn): v
     if (aiStepDispatch(steps[i]) !== undefined) aiStepIndices.push(i);
   }
 
-  checkOrphanPrefetch(prefetch, steps, output, add);
-  checkOrphanSteps(steps, output, add);
+  // `metadata.currency` reads the step that finds the currency of the recipe's amounts.
+  const reads = { ...output, currency: (r.metadata as Record<string, unknown> | undefined)?.currency };
+  checkOrphanPrefetch(prefetch, steps, reads, add);
+  checkOrphanSteps(steps, reads, add);
   checkGuardBeforeAi(steps, aiStepIndices, add);
   checkHashPairing(steps, aiStepIndices, add);
   checkPiiAliasing(steps, aiStepIndices, add);
@@ -64,6 +66,7 @@ export const validateQualityChecks = (r: Record<string, unknown>, add: AddFn): v
   detectDuplicateStepContent(prefetch, 'prefetch_steps', add);
   detectDuplicateStepContent(steps, 'steps', add);
   checkOptionalButRequired(r, prefetch, steps, add);
+  checkListsWithoutHeading(output, add);
   checkListWithoutRowAction(steps, output, add);
   checkListPagingUnreachable(r, output, add);
 };
@@ -244,13 +247,12 @@ const checkPiiAliasing = (steps: StepArr, aiStepIndices: number[], add: AddFn): 
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
-    if (s.transform !== 'pii-protect' || !Array.isArray(s.fields)) continue;
-    const fields = s.fields as unknown[];
-    for (let j = 0; j < fields.length; j++) {
-      const problem = piiFieldTagProblem(fields[j]);
+    if (s.transform !== 'pii-protect') continue;
+    for (const [at, tags] of [['fields', s.fields], ['known.fields', (s.known as { fields?: unknown } | null | undefined)?.fields]] as const) for (const [j, tag] of (Array.isArray(tags) ? tags : []).entries()) {
+      const problem = piiFieldTagProblem(tag);
       if (problem) {
-        add('error', 'pii_protect_bad_field_tag', `steps[${i}].fields[${j}]`,
-          `pii-protect field tag #${j} ${problem} — that field would NOT be aliased and its real value would reach the LLM; pii-protect rejects this at run time (fail closed), so fix or remove the tag`);
+        add('error', 'pii_protect_bad_field_tag', `steps[${i}].${at}[${j}]`,
+          `pii-protect ${at === 'fields' ? 'field' : at} tag #${j} ${problem} — that field would NOT be aliased and its real value would reach the LLM; pii-protect rejects this at run time (fail closed), so fix or remove the tag`);
       }
     }
   }
@@ -569,6 +571,25 @@ const checkListWithoutRowAction = (
       + ' — add an `actions` column (`{ field: "actions", type: "action" }`) whose cells'
       + ' carry a `recipe.run` descriptor, and the row opens a detail recipe in the'
       + ' result panel. See community/recipes/list-buildings.json.');
+  }
+};
+
+/** Lists on one page that nothing tells apart: since 2026-12-25 the app no longer writes "Table" over a list, so one without a
+ *  `label` stands there without a heading. One list alone needs none, the card above it says what it is. Of the shipped recipes
+ *  with two or more lists 181 had such a list, 452 lists in all; they have their headings since the same day.
+ *
+ *  `info`: the recipe works. The shipped ones are held to it by `recipe-corpus-validity.test.ts`. */
+const checkListsWithoutHeading = (output: Record<string, unknown>, add: AddFn): void => {
+  const lists = outputSections(output).flatMap((section, index) => (section?.type === 'table'
+    ? [{ index, heading: typeof section.label === 'string' ? section.label.trim().toLowerCase() : '' }] : []));
+  if (lists.length < 2) return;
+  const at = Array.isArray(output.render) ? 'output.render' : 'output.sidebar';
+  for (const { index, heading } of lists) {
+    if (heading !== '' && !lists.some((other) => other.index < index && other.heading === heading)) continue;
+    add('info', 'table_without_heading', `${at}[${index}]`,
+      `this page shows ${lists.length} lists and this one has ${heading === '' ? 'no heading' : 'the heading of another'}, so a reader cannot tell them apart`
+      + ' — give it a `label` that says in two to four words what is in it, and that is still true when the list is empty'
+      + ' ("Unpaid invoices").');
   }
 };
 

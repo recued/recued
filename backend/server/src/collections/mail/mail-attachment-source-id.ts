@@ -76,3 +76,18 @@ export const legacyAttachmentsAmbiguousIn = (registry: Pick<CollectionRegistry, 
     try { return mailbox.legacyAttachmentsAmbiguous(record_id); }
     catch { return true; }
   };
+
+/** The email an attachment's source names, with its mailbox: the one it names, else the one that holds the email.
+ *  Every Gmail and Outlook attachment names none, nor does an IMAP one stored before they did. ⛔ `slug: null` when no
+ *  mailbox holds the email or another may hold one under its id: never a guess. `undefined`: no email's attachment. */
+export const mailAttachmentEmailIn = (registry: Pick<CollectionRegistry, 'get' | 'list'>) =>
+  (sourceId: string): { readonly slug: string | null; readonly record_id: string } | undefined => {
+    const source = parseMailAttachmentSourceId(sourceId);
+    if (source === null) return undefined;
+    const record_id = source.mail_record_id;
+    if (source.slug !== null) return { slug: source.slug, record_id };
+    const ambiguous = legacyAttachmentsAmbiguousIn(registry);
+    const mailbox = registry.list().find((held) => held.platform === 'mail' && held.get(record_id) !== null
+      && !ambiguous(held.slug, record_id));
+    return { slug: mailbox?.slug ?? null, record_id };
+  };

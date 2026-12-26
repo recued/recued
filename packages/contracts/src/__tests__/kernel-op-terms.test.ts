@@ -31,7 +31,7 @@ describe('a kernel op\'s terms, derived', () => {
   it('a send sends, and only a send (`OUTBOUND_SEND_INGREDIENT_SLUGS`)', () => {
     for (const entry of writes) expect([entry.op, termsOf(entry).includes('send')]).toEqual([entry.op, sends(entry)]);
     expect(writes.filter(sends).map((entry) => entry.op).sort())
-      .toEqual(['core.mail.notify-booking-visitor', 'core.mail.send', 'core.peer.ask']);
+      .toEqual(['core.mail.document-reminder.send', 'core.mail.notify-booking-visitor', 'core.mail.send', 'core.peer.ask']);
   });
 
   it('a review keeps its term: a customer payment changes what is owed, a quote\'s release accepts it', () => {
@@ -193,6 +193,14 @@ describe('the pieces this slice named (pinned)', () => {
       term: 'send',
       counterparty: { kind: 'person', from: [{ arg: 'to' }, { arg: 'cc' }, { arg: 'bcc' }] },
       discloses: { from: [{ arg: 'subject' }, { arg: 'body' }, { arg: 'attachments' }] },
+      measure: { kind: 'count' },
+      promises: { from: [{ arg: 'subject' }, { arg: 'body' }] },
+    }]);
+    // 2026-12-24 — a client's document reminder: whom it reaches, and what the client reads.
+    expect(kernelOpTerms('core.mail.document-reminder.send')).toEqual([{
+      term: 'send',
+      counterparty: { kind: 'person', from: [{ arg: 'to' }] },
+      discloses: { from: [{ arg: 'subject' }, { arg: 'body' }, { arg: 'documents' }] },
       measure: { kind: 'count' },
       promises: { from: [{ arg: 'subject' }, { arg: 'body' }] },
     }]);

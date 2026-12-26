@@ -147,6 +147,7 @@ const codexJsonlAdapter = (): CliSemanticProgressAdapter => {
   let ordinal = 0;
   let terminalSeen = false;
   let sessionId: string | undefined;
+  let failureText: string | undefined;
   const adapter = lineAdapter((line) => {
     if (line.length === 0 || line[0] !== '{') return false;
     let row: Record<string, unknown>;
@@ -158,6 +159,12 @@ const codexJsonlAdapter = (): CliSemanticProgressAdapter => {
     // Codex `exec --json` emits JSONL events. Only completed work units and
     // terminal turn records advance liveness; deltas/log messages do not.
     const type = row.type;
+    // Why a turn failed ("… Please log out and sign in again.") is printed here and not on stderr. An `error`
+    // record can also be a retry, so the last one wins: `turn.failed` ends the stream.
+    if (type === 'error' || type === 'turn.failed') {
+      const message = (type === 'error' ? row : asRecord(row.error))?.message;
+      if (typeof message === 'string' && message.length > 0) failureText = message.slice(0, MAX_FAILURE_CHARS);
+    }
     // The session (thread) id opens the stream, on a new run and on a resumed
     // one alike. A fact, not progress. The first one wins.
     if (type === 'thread.started') {
@@ -190,6 +197,7 @@ const codexJsonlAdapter = (): CliSemanticProgressAdapter => {
     ...adapter,
     facts: (): Readonly<Record<string, string>> =>
       (sessionId === undefined ? {} : { session_id: sessionId }),
+    failure: (): string | undefined => failureText,
   };
 };
 

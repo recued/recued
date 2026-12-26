@@ -35,6 +35,7 @@ export const installPromptRecoveryFixture = async (page: Page) => {
   let skipFault: 'none' | 'lost' | 'refuse' | 'hold-before' | 'bad-ack' = 'none';
   let skipPreviewFault: 'none' | 'fail' | 'hold' | 'bad-ack' = 'none';
   let releaseSkip: (() => void) | undefined, releaseSkipPreview: (() => void) | undefined;
+  let controlFault: 'none' | 'not-applied' | 'lost' | 'wrong-target' = 'none';
   let updateFault: 'none' | 'lost' | 'refuse' | 'hold-before' | 'hold-after' | 'not-applied' | 'bad-ack' = 'none';
   let releaseUpdate: (() => void) | undefined, completedUpdates = 0;
   let capability: 'current' | 'old' | 'missing' = 'current', fault: 'none' | 'lost' | 'refuse' | 'hold' | 'bad-ack' = 'none';
@@ -99,7 +100,12 @@ export const installPromptRecoveryFixture = async (page: Page) => {
           throw new RpcError('bad_request', 'This server does not support these optional fields.', 400);
       }
       const handler = handlers[method as keyof typeof handlers] as (args: never, client: never) => Promise<unknown>;
+      const control = ['chat.schedule.pause', 'chat.schedule.resume', 'chat.schedule.remove'].includes(method) ? controlFault : 'none';
+      if (control !== 'none') controlFault = 'none';
+      if (control === 'not-applied') throw new RpcError('timeout', 'No reply received.', 504);
       let result = await handler(args as never, client);
+      if (control === 'lost') throw new RpcError('timeout', 'No reply received.', 504);
+      if (control === 'wrong-target') result = { ...result as object, session_id: 'wrong-session' };
       if (method === 'chat.schedules.bulk.apply' && holdBulk) { holdBulk = false; await new Promise<void>(done => { releaseBulk = done; }); }
       if(bulkReviewOutcome==='hold')await new Promise<void>(done=>{releaseBulkPreview=done;});
       if(bulkOutcome==='lost')throw new RpcError('timeout','The bulk change reply was lost.',504);
@@ -167,6 +173,7 @@ export const installPromptRecoveryFixture = async (page: Page) => {
     releaseSkip: () => { if (!releaseSkip) throw Error('No held skip.'); const done = releaseSkip; releaseSkip = undefined; done(); },
     releaseSkipPreview: () => { if (!releaseSkipPreview) throw Error('No held skip preview.'); const done = releaseSkipPreview; releaseSkipPreview = undefined; done(); },
     skip: (action: 'skip_next' | 'undo_skip', input: unknown) => service.changeSkip(action, input),
+    nextControl: (value: typeof controlFault) => { controlFault = value; },
     nextUpdate: (value: typeof updateFault) => { updateFault = value; }, updatePending: () => releaseUpdate !== undefined,
     completedUpdates: () => completedUpdates,
     releaseUpdate: () => { if (!releaseUpdate) throw Error('No held update.'); const done = releaseUpdate; releaseUpdate = undefined; done(); },

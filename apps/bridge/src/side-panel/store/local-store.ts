@@ -283,6 +283,8 @@ export interface SidePanelStoreState {
     text: string;
     options: ReadonlyArray<{ id: string; label: string }>;
     created_at: number;
+    /** A locator only. The decision belongs to the paired web app. */
+    owner_review?: import('@recued/contracts').ServerPendingAsk['owner_review'];
     /** D-234 § 234.3 — "read the thing this is about". ⚠ THIS FIELD WAS MISSING
      *  AND THE LINK HAS NEVER RENDERED ON BRIDGE: this struct is an enumerating
      *  copier, and `ServerPendingAsk.link_url` exists precisely because the
@@ -298,6 +300,10 @@ export interface SidePanelStoreState {
      *  not. */
     body?: string;
     resource_review?: import('@recued/contracts').ResourceReview;
+    /** D-423 — where a number it types came from, and the sign-in code a yes types. ⛔ The code is on no live frame, only on
+     *  the list the server is asked for (`notification.pending_asks`), and in this store's memory while the ask is open. */
+    typed_from?: import('@recued/contracts').TypedFrom;
+    email_code?: string;
   }>;
   diagnostic: SidePanelDiagnosticFrame;
   /** Local feedback for copying diagnostics; polling does not overwrite it. */

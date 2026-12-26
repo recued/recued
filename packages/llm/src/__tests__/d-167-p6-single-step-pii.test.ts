@@ -86,6 +86,15 @@ describe('D-167 P6.0 executeLLM single-step pii_fields', () => {
     });
   });
 
+  it('restores a person the model wrote without the `pii.` prefix, unless a text of the call says it itself', async () => {
+    const answer = '{"category":"x","confidence":0.9,"reasoning":"Person1 asks for a price per m2"}';
+    const asked = { 'llm.data': { who: 'Nina Holt' }, 'llm.pii_fields': { who: 'name' } };
+    const ask = (more: Record<string, unknown>) => executeLLM(baseManifest, classifyInput({ ...asked, ...more }), makeDeps(fakeAdapter([answer])));
+
+    expect(await ask({})).toMatchObject({ reasoning: 'Nina Holt asks for a price per m2' });
+    expect(await ask({ 'llm.context': 'Person1 is the first person on the form.' })).toMatchObject({ reasoning: 'Person1 asks for a price per m2' });
+  });
+
   it('leaves the prompt unchanged when llm.pii_fields is absent', async () => {
     const adapter = fakeAdapter([
       '{"category":"x","confidence":0.9,"reasoning":"raw"}',
@@ -356,8 +365,20 @@ describe('D-167 P6.1 — single-step batch PII', () => {
     ]);
   });
 
+  it('hands each record back as it was, its address in the spelling it had, though another record writes it otherwise', async () => {
+    const adapter = fakeAdapter([
+      '[{"email":"cap_m1@d1.invalid","category":"x","confidence":0.9,"reasoning":"a"},{"email":"m1@d1.invalid","category":"x","confidence":0.9,"reasoning":"b"}]',
+    ]);
+    const rows = [{ email: 'Alice@Acme.com', message_id: '<CAF+XyZ_9@mail.Gmail.com>' }, { email: 'alice@acme.com', message_id: '' }];
+    const result = await executeLLM(baseManifest, {
+      'llm.data': rows, 'llm.id_field': 'email', 'llm.categories': ['x'], 'llm.pii_fields': { email: 'email', message_id: 'content' },
+    }, makeDeps(adapter));
+    expect(result).toEqual([{ ...rows[0], category: 'x', confidence: 0.9, reasoning: 'a' }, { ...rows[1], category: 'x', confidence: 0.9, reasoning: 'b' }]);
+    expect(messagesText(adapter)).not.toMatch(/acme|gmail/iu);
+  });
+
   it('rejects fail-closed when a normalizing-kind id_field collapses two raw values to one alias', async () => {
-    // A NORMALIZING kind (email lowercases) maps two distinct raw id_field values
+    // A NORMALIZING kind (a link's host lowercases) maps two distinct raw id_field values
     // to one canonical -> one alias -> the N.2 duplicate-id check rejects the batch
     // fail-closed. Stricter than un-aliased D-162 (which treats them as distinct),
     // but never a leak. (Codex review MED.)
@@ -366,10 +387,10 @@ describe('D-167 P6.1 — single-step batch PII', () => {
     await expect(executeLLM(
       baseManifest,
       {
-        'llm.data': [{ email: 'Alice@Acme.com' }, { email: 'alice@acme.com' }],
-        'llm.id_field': 'email',
+        'llm.data': [{ page: 'https://Acme.com/x' }, { page: 'https://acme.com/x' }],
+        'llm.id_field': 'page',
         'llm.categories': ['x'],
-        'llm.pii_fields': { email: 'email' },
+        'llm.pii_fields': { page: 'url' },
       },
       makeDeps(adapter),
     )).rejects.toMatchObject({ code: 'AI_OUTPUT_INVALID' });

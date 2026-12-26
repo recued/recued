@@ -198,6 +198,8 @@ interface RosterCacheEntry {
    *  The roster leaves them out, but the boot installs them, so a caller that
    *  lists installed rows has to know which ones to leave out too. */
   core: ReadonlyMap<string, string>;
+  /** Every pack in those sources, the core features too. */
+  bySlug: ReadonlyMap<string, BulkPackManifest>;
 }
 const rosterCache = new Map<string, RosterCacheEntry>();
 
@@ -258,6 +260,7 @@ const loadRoster = (packDir?: string, moduleDir?: string): RosterCacheEntry => {
     fingerprint,
     manifests: all.filter((manifest) => !isCoreFeaturePack(manifest)),
     core: new Map(all.filter(isCoreFeaturePack).map((manifest) => [manifest.slug, manifest.publisher])),
+    bySlug,
   };
   rosterCache.set(key, entry);
   return entry;
@@ -280,6 +283,13 @@ export const coreFeaturePackPublishers = (
   packDir?: string,
   moduleDir?: string,
 ): ReadonlyMap<string, string> => loadRoster(packDir, moduleDir).core;
+
+/** Every bundled pack by slug, core features included: what {@link resolveBundledPackManifest} finds, for a caller that
+ *  looks up many (it checks the tree for changes at each lookup). ⛔ Shared with every other caller: read only. */
+export const bundledPacksBySlug = (
+  packDir?: string,
+  moduleDir?: string,
+): ReadonlyMap<string, BulkPackManifest> => loadRoster(packDir, moduleDir).bySlug;
 
 /** D-319 — the packs on the bundled roster that ship a recipe, as
  *  `<publisher>.<slug>` (the `missing_packs` form) with their names. The

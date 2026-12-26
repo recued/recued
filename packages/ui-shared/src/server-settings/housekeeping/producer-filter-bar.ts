@@ -16,6 +16,7 @@
  *
  *  Spec: internal design notes §R25 (LOCKED) points 2 + 5/7E. */
 
+import { jobName } from './job-name.js';
 import type { HousekeepingTaskStatus } from '@recued/contracts';
 import { ENRICHMENT_REGISTRY, isAiSurfaceEnrichment } from '@recued/contracts';
 import { e } from '../../template.js';
@@ -75,7 +76,7 @@ export const filterProducers = (
     if (cost === 'computed' && isAiSurfaceRow(status)) return false;
     if (needle === '') return true;
     const topic = topicFromTaskId(status.meta.id).toLowerCase();
-    if (topic.includes(needle)) return true;
+    if (topic.includes(needle) || jobName(topic).toLowerCase().includes(needle)) return true;
     return producerOneLiner(status).toLowerCase().includes(needle);
   });
 };

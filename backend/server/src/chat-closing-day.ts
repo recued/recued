@@ -1,4 +1,4 @@
-import { TIER1_CLASSIFICATIONS, addDays, zonedWallClockToEpochMs } from '@recued/contracts';
+import { TIER1_CLASSIFICATIONS, addDays, episodeRecordOnlyLeavesOut, zonedWallClockToEpochMs } from '@recued/contracts';
 import type { StatementMark } from './chat-rolling-brief.js';
 /** D-343 slice 3 (§3.3, rulings 5, 6 and 12) — the closing instructions. The owner closes a day by
  *  replying to their Agenda (D-338) or their daily stream (D-340), or to their evening notice (slice 4),
@@ -26,7 +26,9 @@ const pad = (value: number): string => String(value).padStart(2, '0');
 
 /** The JSON object a quoted reply leads the model's message with (`{"reply_to": …, "message": …}`).
  *  A file's marker may follow it, so it is read up to its own closing brace. */
-const leadingObject = (text: string): Record<string, unknown> | undefined => {
+const leadingObject = (text: string): Record<string, unknown> | undefined => leadingJson(text)?.value;
+/** The same, with what follows it. */
+const leadingJson = (text: string): { readonly value: Record<string, unknown>; readonly rest: string } | undefined => {
   if (!text.startsWith('{')) return undefined;
   let depth = 0; let quoted = false; let escaped = false;
   for (let i = 0; i < text.length; i += 1) {
@@ -35,8 +37,10 @@ const leadingObject = (text: string): Record<string, unknown> | undefined => {
     if (ch === '"') quoted = true;
     else if (ch === '{') depth += 1;
     else if (ch === '}' && (depth -= 1) === 0) {
-      try { const value: unknown = JSON.parse(text.slice(0, i + 1)); return value !== null && typeof value === 'object' ? value as Record<string, unknown> : undefined; }
-      catch { return undefined; }
+      try {
+        const value: unknown = JSON.parse(text.slice(0, i + 1));
+        return value !== null && typeof value === 'object' ? { value: value as Record<string, unknown>, rest: text.slice(i + 1) } : undefined;
+      } catch { return undefined; }
     }
   }
   return undefined;
@@ -109,11 +113,28 @@ export interface ClosingItem {
   /** 2026-12-02 — a pursuit with a number it works toward (`attributes.target`, in its `progress`): a number the owner says
    *  that reaches it is asked about as reaching the pursuit. */
   readonly has_target?: true;
+  /** 2026-12-20 (D-342 §92) — a pursuit with a number it works toward and a target date still to come (its `progress`
+   *  names both): a number the owner says that reaches it before then is asked about as reached early, unless the day
+   *  itself is the goal (a race, an exam). */
+  readonly early_target?: true;
   /** 2026-12-07 (D-343 §10.43) — an open task listed for a record to cite (`cite_tasks`): the day it is due, as
    *  YYYY-MM-DD; none for a task with no date. */
   readonly due?: string;
   /** 2026-12-13 (D-342 §77) — a pursuit the close listed that ended while it was open, and how (`keptClosingItems`). */
   readonly ended?: 'reached' | 'let_go';
+  /** 2026-12-15 (D-342 §80) — a milestone (`pursuitIsMilestone`): the pursuit it is a checkpoint on the path of, as the
+   *  close names it ("Pursuit in Yours" for a private one). Reached or done on the owner's word, it ends as reached, and
+   *  that pursuit goes on. */
+  readonly milestone_of?: string;
+  /** 2026-12-16 (D-342 §84 slice 4) — the date the evening notice asked whether it still stands (YYYY-MM-DD), two noes
+   *  running having ended its last weeks: the close acts on what the owner says of it ({@link DATE_STANDS_STEP}). */
+  readonly date_asked?: string;
+  /** 2026-12-22 (D-343 §10.54; the owner chose "Both") — the step this morning gave this pursuit, from its
+   *  time on ("at 09:00: write and send the email asking your tutor …"), so a record of what the owner did "as this
+   *  morning said" goes on the pursuit it was for. Case 1's year 2: "At 09:00, as this morning said, I asked my tutor
+   *  … for a reference", the degree application's step, was recorded under Work that helps people, the day's other
+   *  pursuit, and the application's next morning read it as untouched for two weeks. */
+  readonly morning_step?: string;
 }
 /** D-343 (2026-11-15) — a record already kept for the day that cites none of its items ("Went for a
  *  walk"), from any conversation. */
@@ -128,8 +149,34 @@ export type ClosingDay = readonly ClosingItem[] & { readonly recorded_other?: re
   readonly cite_tasks?: readonly ClosingItem[] };
 /** The most pursuits a note lists beside the day's items. */
 const CITE_ONLY_MAX = 12;
+/** 2026-12-24 (D-343 §10.61; the owner: "if it is closable now, the item itself should already carry a close method, so what
+ *  remain is how the close action is recorded?", then "yes go ahead, close bills and bookings too") — what the record's call
+ *  does to what it records as done. It ticked off tasks alone, so an evening told of a paid bill was answered "the Acme Power
+ *  bill is marked paid" with the bill still open (live, 5 of 5 evenings, two models).
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const CLOSES_STEP = 'That call also closes what it records as done (a task is ticked off, a bill or other commitment marked done, a booking '
+  + 'completed): do not call work.update for it.';
 /** 2026-12-07 (D-343 §10.43) — the most open tasks a note lists beside the day's items (`cite_tasks`). */
 export const CITE_TASKS_MAX = 12;
+/** 2026-12-24 (D-343 §10.61) — how far past its days a close looks for a bill or another commitment they may have seen to
+ *  before its day, as far as it looks for a task due soon. */
+export const CITE_AHEAD_DAYS = 14;
+/** 2026-12-24 (D-343 §10.61; the owner: "yes go ahead, close bills and bookings too") — whether an item of the days after is
+ *  one they can have done already, so `cite_tasks` lists it: a commitment, or what an email told of (a bill, a parcel). Not a
+ *  booking or a reservation, which takes place on its day. Live, "Paid the City Water bill" three days before it was due had
+ *  no ref to cite: recorded with no item, the bill still open. */
+export const doneBeforeItsDay = (item: { readonly ref: { readonly collection: string }; readonly kind: string }): boolean =>
+  item.ref.collection === 'commitment' || (item.ref.collection === 'mail_fact' && item.kind !== 'reservation');
+/** The open tasks a close lists, with what else is due after its days put among them by day: before the first with no day,
+ *  or a later one. At most {@link CITE_TASKS_MAX}. */
+export const withDueAhead = (tasks: readonly ClosingItem[], ahead: readonly ClosingItem[]): ClosingItem[] => {
+  const listed = [...tasks];
+  for (const item of ahead) {
+    const at = listed.findIndex((other) => other.due === undefined || (item.due !== undefined && other.due > item.due));
+    listed.splice(at < 0 ? listed.length : at, 0, item);
+  }
+  return listed.slice(0, CITE_TASKS_MAX);
+};
 
 /** D-343 (2026-11-15) — a day's items with what is already recorded for it, whichever conversation
  *  recorded it (two channels closing one day): an item a record cites is marked, and a record that
@@ -154,6 +201,14 @@ export const withRecorded = (items: readonly ClosingItem[],
   return Object.assign(marked, { ...(other.length > 0 ? { recorded_other: other } : {}), ...(cite.length > 0 ? { cite_only: cite.map(mark) } : {}),
     ...(tasks.length > 0 ? { cite_tasks: tasks.map(mark) } : {}) });
 };
+/** 2026-12-22 (D-343 §10.54; the owner chose "Both") — at most `CITE_ONLY_MAX` pursuits to cite, in their
+ *  order: each this morning gave a step kept, the others up to the room left. */
+const citeKept = (cite: readonly ClosingItem[]): ClosingItem[] => {
+  let room = CITE_ONLY_MAX - cite.filter((item) => item.morning_step !== undefined).length;
+  return cite.filter((item) => item.morning_step !== undefined || room-- > 0);
+};
+/** 2026-12-22 (D-343 §10.54) — a morning step that opens with its time's word ("at 09:00: …"). */
+const STEP_AT = /^(?:at|from|around|about) /iu;
 /** At most `CLOSING_ITEMS_MAX` items, keeping what is recorded with no item. */
 const capItems = (items: readonly ClosingItem[] | undefined): ClosingDay | undefined => {
   if (items === undefined) return undefined;
@@ -162,7 +217,7 @@ const capItems = (items: readonly ClosingItem[] | undefined): ClosingDay | undef
   const tasks = (items as ClosingDay).cite_tasks;
   const capped = items.slice(0, CLOSING_ITEMS_MAX);
   return Object.assign(capped, { ...(other !== undefined && other.length > 0 ? { recorded_other: other } : {}),
-    ...(cite !== undefined && cite.length > 0 ? { cite_only: cite.slice(0, CITE_ONLY_MAX) } : {}),
+    ...(cite !== undefined && cite.length > 0 ? { cite_only: citeKept(cite) } : {}),
     ...(tasks !== undefined && tasks.length > 0 ? { cite_tasks: tasks.slice(0, CITE_TASKS_MAX) } : {}) });
 };
 /** 2026-12-13 (D-342 §77; the owner: "do #3") — a close's items as a note after its first lists them again (the answer to
@@ -196,17 +251,48 @@ export const keptClosingItems = (kept: readonly ClosingItem[], fresh: readonly C
   return Object.assign(kept.map(current), { ...(cite.length > 0 ? { cite_only: cite.map(current) } : {}),
     ...(tasks.length > 0 ? { cite_tasks: tasks.map(current) } : {}) });
 };
-/** 2026-12-02 — whether a close's items hold a pursuit with a target number. */
-const anyTarget = (items: readonly ClosingItem[] | undefined): boolean => targetsOf(items).length > 0;
+/** 2026-12-02 — whether a close's items hold a pursuit with a target number. 2026-12-20 (D-342 §92) — one its date is
+ *  still to come for too: the turns after its record are told what reaching it early brings. */
+const anyTarget = (items: readonly ClosingItem[] | undefined): boolean => targetsOf(items).length > 0 || earlyOf(items).length > 0;
 /** 2026-12-04 — the pursuits of a close's items a number they say can reach, by the name their line has: the step that
  *  asks whether one is reached names them. Told "a pursuit's target", the year's pilot asked it of the half marathon after
  *  a 21.1 km long run, its race still to come, its line naming the date and its own record (prefetched) the number. */
 const targetsOf = (items: readonly ClosingItem[] | undefined): string[] => items === undefined ? []
   : [...new Set([...items, ...((items as ClosingDay).cite_only ?? [])].filter(item => item.has_target === true).map(item => item.title))];
+/** 2026-12-20 (D-342 §92) — the pursuits of a close's items with a number their target date is still to come for, by name. */
+const earlyOf = (items: readonly ClosingItem[] | undefined): string[] => items === undefined ? []
+  : [...new Set([...items, ...((items as ClosingDay).cite_only ?? [])].filter(item => item.early_target === true).map(item => item.title))];
 /** Names as a sentence lists them: "A", "A or B", "A, B or C". */
 const eitherOf = (names: readonly string[]): string => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)!}`;
 /** 2026-12-02 — whether a close's items hold a pursuit whose target date has come. */
 const anyPastDate = (items: readonly ClosingItem[] | undefined): boolean => items !== undefined && items.some(item => item.past_date !== undefined);
+/** 2026-12-15 (D-342 §80) — whether one of them is a milestone. */
+const anyPastMilestone = (items: readonly ClosingItem[] | undefined): boolean =>
+  items !== undefined && items.some(item => item.past_date !== undefined && item.milestone_of !== undefined);
+/** 2026-12-25 (D-342 §107) — whether one of them, or of those it cites, is a milestone whose date is still to come. */
+const anyMilestoneAhead = (items: readonly ClosingItem[] | undefined): boolean => items !== undefined
+  && [...items, ...((items as ClosingDay).cite_only ?? [])].some(item => item.milestone_of !== undefined
+    && item.past_date === undefined && item.ended === undefined);
+/** 2026-12-16 (D-342 §84 slice 4) — whether one of them, or of those it cites, has a date the notice asked whether it
+ *  still stands. */
+const anyDateAsked = (items: readonly ClosingItem[] | undefined): boolean =>
+  items !== undefined && [...items, ...((items as ClosingDay).cite_only ?? [])].some(item => item.date_asked !== undefined);
+/** 2026-12-16 (D-342 §84 slice 4; the spec: "Two noes running in the every-due-day stretch end it: the close asks once whether
+ *  the date still stands (kept, moved, or let go), and the scale follows the answer") — what the close does with what the
+ *  owner says of a date the evening notice asked about: the notice asks, once, so the close asks nothing of it. A milestone
+ *  let go is ended "in this turn", and "they approve it before it ends": without them a let-go was promised with no call
+ *  in 2 of 6 draws of one row ("I'll let the milestone … go"), with them in 0 of 18. "In this turn" said of every answer
+ *  let a move take the wedding's calendar event along (3 of 6 on one row; 0 of 6 with "sent alone" as here). */
+export const DATE_STANDS_STEP = 'If they say whether a date the notice asked about still stands (marked so): if they keep it, change nothing; if they '
+  + 'move it, set the new date first, with work.update on that pursuit or milestone (`dates`: {"target_on": "YYYY-MM-DD"}), sent alone; if they let '
+  + 'a milestone go, end it first, in this turn, with work.update and `ended_as` (`let_go`), sent alone: they approve it before it ends (a pursuit '
+  + 'ends only once they say they are done with it). The day\'s record comes after their yes. If they say nothing of it, do not ask: the notice asked.';
+/** 2026-12-25 (D-342 §107) — §80's rule for a milestone reached before its date, which had only the ending step's "are done
+ *  with one they reached": the pursuits demo's hundred hours, told as reached nine weeks early, went into the pursuit's
+ *  progress and where I am, was called "noted", and stayed ahead. Replayed on the turns of ten such evenings that change
+ *  the pursuit itself (deepseek-flash): ended in 2 of 15, with this in 15 of 15; on 54 evenings that reached none, never. */
+export const MILESTONE_AHEAD_STEP = ' A milestone (marked "a milestone of" its pursuit) they say they reached, or call done, ends the same way, '
+  + 'by its own ref, even before its date: the pursuit it is a milestone of goes on, and noting it in that pursuit\'s where I am does not end it.';
 const anyRecorded = (items: readonly ClosingItem[] | undefined): boolean =>
   items !== undefined && (items.some(item => item.recorded !== undefined) || ((items as ClosingDay).recorded_other?.length ?? 0) > 0
     || [...((items as ClosingDay).cite_only ?? []), ...((items as ClosingDay).cite_tasks ?? [])].some(item => item.recorded !== undefined));
@@ -235,6 +321,15 @@ export const withoutClosingNotes = (message: string): string => {
   return at >= 0 && message.endsWith(']') ? message.slice(0, at) : message;
 };
 
+/** 2026-12-24 (D-347 §18) — what the owner wrote in a reply that quotes a day's notice, without the notice: Recued wrote
+ *  that, and the record of the day holds it. A reply to anything else stays whole: what it quotes is what it is about. */
+export const withoutDayNotice = (statement: string): string => {
+  const reply = leadingJson(statement); const quote = reply?.value.reply_to; const message = reply?.value.message;
+  if (typeof message !== 'string' || quote === null || typeof quote !== 'object' || (quote as { role?: unknown }).role !== 'notice') return statement;
+  const { text } = quote as { text?: unknown };
+  return typeof text === 'string' && TITLE.test(text.split('\n', 1)[0]!.trim()) ? `${message}${reply!.rest}` : statement;
+};
+
 /** How to close the day, or days, a quoted notice is about: a line for the model's copy of the
  *  message, as the email door's note is (`mailChatMailNote`). Given the day's items, it lists each
  *  with its ref, so the model cites them and sees what was left out without reading the day
@@ -250,7 +345,7 @@ export const closingDayNote = (quote: ClosingQuote, items?: readonly ClosingItem
     + `If the message tells you how ${one ? 'that day' : 'those days'} went, close ${one ? 'it' : 'each'}:\n`
     + numbered([
       ...(listed ? [] : [`Read ${one ? 'the day' : 'each day'} with situation.query (time ${one ? quote.from : 'that day'}) for each item's ref.`]),
-      ...closingSteps(quote, listed, true, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay),
+      ...closingSteps(quote, listed, true, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)),
     ])
     + ']';
 };
@@ -272,12 +367,14 @@ export const closingFollowUpNote = (quote: ClosingQuote, items?: readonly Closin
       // 2026-11-30 — a day proposed again keeps the pursuit each item served.
       + 'Each item done or skipped, in their words, with its ref and, for one that served a pursuit, that pursuit\'s ref as `pursuit`; '
       // 2026-12-13 (D-342 §78) — never one of their other pursuits, though what they said of one is recorded, as the
-      //   record step says.
-      + 'anything else they did, with no item; a pursuit among the items they said nothing of in `left_out`, by its ref (their '
+      //   record step says. 2026-12-23 (D-343 §10.56) — and one they said to leave out, as the record step says.
+      + 'anything else they did, with no item; a pursuit among the items they said nothing of, or said to leave out, in'
+      + ' `left_out`, by its ref (their '
       + 'other pursuits were not asked about and never go in it, though what they said of one is still recorded, citing it); '
-      // 2026-12-04 — and something done on another day, kept on it again.
-      + 'something they did on another day, with that day as its record\'s `day`. '
-      + 'That call also ticks off each task recorded as done: do not call work.update for it.]';
+      // 2026-12-04 — and something done on another day, kept on it again; 2026-12-23 (D-343 §10.55), or something that
+      //   happened then, as the record step says.
+      + 'something they did, or that happened, on another day, with that day as its record\'s `day`. '
+      + `${CLOSES_STEP}]`;
   }
   return `${CLOSING_NOTE_OPENINGS.followUp}${quote.title}”, about ${days}, `
     + 'which is not recorded yet.'
@@ -285,7 +382,7 @@ export const closingFollowUpNote = (quote: ClosingQuote, items?: readonly Closin
     + citeBlock(items)
     // D-343 ruling 24 — asked once, it closes now; an item still not mentioned is left out.
     + `Close ${one ? 'it' : 'each day'} now:\n`
-    + `${numbered(closingSteps(quote, listed, false, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay))}]`;
+    + `${numbered(closingSteps(quote, listed, false, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)))}]`;
 };
 
 /** 2026-12-02 (the owner: "go ahead with 1 and 2") — a close with a pursuit's target, once its day is recorded: the turns
@@ -298,13 +395,18 @@ export const closingRecordedNote = (quote: ClosingQuote, owner: boolean,
   { target = true, sentBack = [] }: { readonly target?: boolean; readonly sentBack?: readonly ClosingSentBack[] } = {}): string => {
   const one = quote.from === quote.to;
   return `${CLOSING_NOTE_OPENINGS.recorded}${quote.title}”, about ${one ? quote.from : `${quote.from} to ${quote.to}`}, is recorded: `
-    + `do not record ${one ? 'that day' : 'those days'} again${owner ? ', only something new they tell you of it' : ''}.`
+    + `do not record ${one ? 'that day' : 'those days'} again${owner
+      // 2026-12-25 (D-343 §10.66) — or something to leave out of it: read as forbidden, "leave it out" was looked up in the
+      //   tools for two rounds, then the day sent again without it.
+      ? ', only something new they tell you of it, or one they now want left out (`left_out`)' : ''}.`
     + sentBackSentence(sentBack)
     // 2026-12-11 (D-342 §56 slice 2; the owner: "reaching the goal does not mean that the pursuit is stopped, and user may
     //   want to keep the pursuit even after the goal is reached, such as long term habits") — ended only once they are done
     //   with it: was "When they say they reached what a pursuit was working toward, end it".
+    // 2026-12-20 (D-342 §91) — and a next target they name for one is its own (`NEXT_TARGET_STEP`): what next is often asked
+    //   beside the record, and answered in the turn after its yes.
     + (!target ? ']' : owner ? ' When they say they are done with a pursuit they reached, end it with work.update and `ended_as` '
-      + '(`reached`), sent alone; reaching its target alone does not end it.]' : ' End a pursuit only once they have said they are done with it.]');
+      + `(\`reached\`), sent alone; reaching its target alone does not end it. ${NEXT_TARGET_STEP}]` : ' End a pursuit only once they have said they are done with it.]');
 };
 
 /** 2026-12-05 (the owner: "do the still open items") — the answer to a reply to the morning's notice that asked about the
@@ -317,7 +419,7 @@ export const closingTentativeNote = (quote: ClosingQuote, items: readonly Closin
   items === undefined || items.length === 0 || quote.from !== quote.to ? ''
     : `${CLOSING_NOTE_OPENINGS.maybe}${quote.title}” went (${quote.from}), and you record it: one episode.record call with day `
       + `${quote.from}, each item done or skipped in their words with its ref, anything else they did as a record of its own with no item, `
-      + `nothing for one they said to leave out; that call also ticks off each task recorded as done. ${itemList(items)}]`;
+      + `nothing for one they said to leave out; that call also closes what it records as done (a task, a bill or other commitment, a booking). ${itemList(items)}]`;
 /** Whether a turn changed something (a write, held or made): a reply to the morning's notice that did was a plan. */
 const changedSomething = (toolNames: readonly string[]): boolean => toolNames.some((name) => name !== 'episode.record'
   && (TIER1_CLASSIFICATIONS as Readonly<Record<string, string>>)[name] === 'write');
@@ -376,20 +478,38 @@ export const closingContinuedNote = (quote: ClosingQuote, items: readonly Closin
     + (listed ? ` ${itemList(items)}\n` : ' ')
     + citeBlock(items)
     + `Carry on closing ${one ? 'it' : 'each day'}:\n`
-    + `${numbered(closingSteps(quote, listed, first, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, true))}]`;
+    + `${numbered(closingSteps(quote, listed, first, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, true, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)))}]`;
 };
 
 /** 2026-12-02 — the tools a turn's calls proposed or ran, for `end`: a call sent back proposed nothing. Live, the record
  *  the model made beside the progress update came back "Not asked: an earlier call in this turn (work.update) is waiting
  *  for the user's approval", counted as proposed all the same, and the turn after the owner's yes carried no note. A call
- *  waiting for the owner is `awaiting_approval`. */
-export const closingToolNames = (calls: ReadonlyArray<{ readonly tool_name: string; readonly status: string; readonly reason?: string }>): string[] =>
-  calls.filter((call) => call.status !== 'error' || call.reason === 'awaiting_approval').map((call) => call.tool_name);
+ *  waiting for the owner is `awaiting_approval`. 2026-12-25 (D-343 §10.66) — nor is one that only takes something off the
+ *  day its record: named here, it would end the close with nothing of the evening recorded. */
+export const closingToolNames = (calls: ReadonlyArray<{ readonly tool_name: string; readonly status: string; readonly reason?: string;
+  readonly args?: unknown }>): string[] =>
+  calls.filter((call) => (call.status !== 'error' || call.reason === 'awaiting_approval')
+    && (call.tool_name !== 'episode.record' || recordsADay(call))).map((call) => call.tool_name);
+/** 2026-12-25 (D-343 §10.66) — whether a call, held or made, is the record of a day: not one that only takes something off it. */
+export const recordsADay = (call: { readonly tool_name: string; readonly args?: unknown }): boolean =>
+  call.tool_name === 'episode.record' && !episodeRecordOnlyLeavesOut(call.args);
+/** D-343 (2026-11-14) — whether a record of that day still waits for the owner among a conversation's plans. */
+export const dayRecordWaits = (plans: ReadonlyArray<{ readonly tool: string; readonly args: unknown; readonly status: string }>,
+  day: string): boolean =>
+  plans.some(({ tool, args, status }) => status === 'proposed' && recordsADay({ tool_name: tool, args })
+    && args !== null && typeof args === 'object' && (args as { day?: unknown }).day === day);
 
 const itemLine = (item: ClosingItem): string => `- ${item.title} ${JSON.stringify({
   collection: item.ref.collection, id: item.ref.id, ...(item.ref.field !== undefined ? { field: item.ref.field } : {}) })}`
   + (item.progress !== undefined ? ` (${item.progress})` : '')
+  // 2026-12-22 (D-343 §10.54) — the step this morning gave it.
+  + (item.morning_step !== undefined
+    ? ` (this morning's step${STEP_AT.test(item.morning_step) ? ' ' : ': '}${item.morning_step})` : '')
+  // 2026-12-15 (D-342 §80) — a milestone, by the pursuit it is one of.
+  + (item.milestone_of !== undefined ? ` (a milestone of ${item.milestone_of})` : '')
   + (item.past_date !== undefined ? ` (its target date, ${item.past_date}, has come)` : '')
+  // 2026-12-16 (D-342 §84 slice 4) — a date the notice asked whether it still stands.
+  + (item.date_asked !== undefined ? ` (the notice asked whether its date, ${item.date_asked}, still stands)` : '')
   + (item.due !== undefined ? ` (due ${item.due})` : '')
   // 2026-12-13 (D-342 §77) — a pursuit ended while the close was open, as the app names its ending.
   + (item.ended !== undefined ? ` (ended: ${item.ended === 'let_go' ? 'let go' : 'reached'})` : '')
@@ -398,12 +518,14 @@ const itemLine = (item: ClosingItem): string => `- ${item.title} ${JSON.stringif
  *  2026-12-07 (D-343 §10.43; the owner: "go ahead", to "Close the day ticks off only tasks on that day's list") — and their
  *  open tasks that are not the day's, for a record of one they did all the same: the §36 season drive's podcast, due on
  *  the Sunday and listened to on the Saturday, was recorded with no item and stayed open, the Sunday asked about it again,
- *  and the Monday's "Spanish done" ticked it off. */
+ *  and the Monday's "Spanish done" ticked it off. 2026-12-24 (D-343 §10.61) — and the bills and other commitments due soon,
+ *  when there are any. */
 const citeBlock = (items: readonly ClosingItem[] | undefined): string => {
   const cite = (items as ClosingDay | undefined)?.cite_only ?? [];
   const tasks = (items as ClosingDay | undefined)?.cite_tasks ?? [];
   return (cite.length > 0 ? `Not asked about, but cite one when what they say is about it — their other pursuits, each with its ref:\n${cite.map(itemLine).join('\n')}\n` : '')
-    + (tasks.length > 0 ? 'Not asked about, but cite one as done when they say they did it — their open tasks due another day or with no date, '
+    + (tasks.length > 0 ? 'Not asked about, but cite one as done when they say they did it — their open tasks'
+      + `${tasks.some((item) => item.ref.collection !== 'task') ? ', bills and other commitments' : ''} due another day or with no date, `
       + `each with its ref:\n${tasks.map(itemLine).join('\n')}\n` : '');
 };
 const itemList = (items: readonly ClosingItem[]): string => `Its items, each with its ref:\n${items.map(itemLine).join('\n')}`
@@ -434,12 +556,25 @@ const NOT_DONE_STEP = 'Then, if something they asked you to do in pending_user_s
  *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
 const CONTINUED_NOT_AN_ANSWER = 'Answering an approval does not answer your question: if you asked it and they have only answered '
   + 'approvals since, record nothing yet. ';
+/** 2026-12-20 (D-342 §91; the owner: "fix and build yes", to "a next goal for a reached pursuit goes on the same pursuit,
+ *  number and date together") — a next target the owner names is the pursuit's own. Live (flash, the closing-day drive's
+ *  reached_next): told "That's the 5 km goal done! Next: 10 km, by … 10 June 2028.", the evening proposed a new "Run 10 km"
+ *  pursuit 6 of 6, linked to nothing, and ended the run as reached 3 of 6 (two running pursuits, or the run's history left
+ *  on an ended one). The same pursuit with a new target keeps its history and its line: a new target replaces a reached
+ *  one (§61), and its date goes with it (§90). In the close's steps beside "Anything else they ask for (a new pursuit …)",
+ *  which the new pursuit followed, and after the record's yes, where the owner answers what next.
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const NEXT_TARGET_STEP = 'A next target they give for one of their pursuits, even one they say they reached or are done with, is that '
+  + 'pursuit\'s new target, not a new pursuit and not its end: set it on that pursuit with work.update, the number as `attributes.target` '
+  + 'and its day, if they give one, as `dates` ({"target_on": "YYYY-MM-DD"}), both in the one call, with `title`, its new name, if its '
+  + 'name says the old target.';
 /** Ask first, then one record that also ticks off what they did: the day is one approval. Before
  *  2026-11-14 it was record first, tick off after, then ask, so a partial reply cost the owner a
  *  record, a tick-off and a second record to approve. `continued`: the turn carrying on after a yes
  *  (`closingContinuedNote`). */
 const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: boolean, recorded = false, pastDate = false,
-  targets: readonly string[] = [], endsDay = false, continued = false): string[] => {
+  targets: readonly string[] = [], endsDay = false, continued = false, pastMilestone = false, dateAsked = false,
+  early: readonly string[] = [], milestoneAhead = false): string[] => {
   const one = quote.from === quote.to;
   const where = listed === 'result' ? 'in this result' : listed ? 'above' : 'on the notice';
   return [
@@ -456,9 +591,27 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       + `${pastDate ? ', or did not say how a pursuit went whose target date has come (marked so)' : ''}, `
       + `ask once about the ones they left out (did they do it, skip it, or should it be left out?)${pastDate ? ' and how that pursuit went' : ''} `
       + 'and record nothing until they answer. '
+      // 2026-12-16 (D-342 §82; the owner: "do redundant-question fix and commit") — an item named in words said of another is mentioned.
+      //   Told "I played at the New Year concert at Mum's today … That's the concert milestone done.", the turn after the
+      //   milestone's yes asked whether they went to the concert: "The calendar event is 'New Year concert at Mum's'. The
+      //   milestone is 'Play at New Year concert at Mum's'. They are distinct items." (its reasoning, live); the pursuits
+      //   demo's wedding asked "how did 'Play the piano again' go today?" of the owner who had just played at it.
+      + 'An item they name is mentioned, even in words they said of another ("we ran the parkrun" mentions the parkrun); one they '
+      + 'do not name is left out, however likely it is that they did it. '
       + (continued ? CONTINUED_NOT_AN_ANSWER : '')
       + 'When they answer, record without asking again, leaving out any item they still did not mention.']
-      : ['Do not ask about the items again: record now, from everything they said about the day, leaving out any item they did not mention.']),
+      // 2026-12-23 (D-343 §10.59; the owner: "Fix it, then rerun") — from their first reply as much as the answer.
+      //   Case 1's year 2, part 3, run 6: "We're off to Connemara next Saturday for a week, so no running until we're
+      //   back on Friday the 6th of October", held for the record by the close's first two turns; the answer "I
+      //   skipped Feel well again today. The rest went as planned." was recorded alone, the pause lost, and the
+      //   morning they drove to Connemara suggested a 22.4 km run. Replayed on that turn (deepseek-flash, 48 draws):
+      //   the pause kept 20 of 47; "since the notice, in their first reply as in this answer" 41 of 46; with "about
+      //   the day and the days ahead" 46 of 46, the rest of its record as before. On six other such turns, 16 draws
+      //   each, the records as before. A turn carrying on after a held write has no answer of its own: "their
+      //   answer".
+      : ['Do not ask about the items again: record now, from everything they said about the day and the days ahead, in '
+        + `their first reply as in ${continued ? 'their' : 'this'} answer, `
+        + 'leaving out any item they did not mention.']),
     // 2026-12-02 (the year time-lapse) — the half marathon's race came and went, the pursuit active 33 weeks after, a
     //   long run offered most mornings, and no evening asked. First, before the record: told it after the record, the end
     //   was proposed beside it, sent back "not asked yet", and the turn after the record's yes (no longer the close's)
@@ -485,17 +638,60 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
     //   the half marathon go? And what would you like to do next with it …"); what next 16 of 16 either way. A sentence for the
     //   turn after ("If you asked them only what they want next …, ask how it went, once") asked it 0 of 4 where it had not
     //   been asked and again 7 of 12 where it had: not built.
+    // 2026-12-20 (D-342 §91; the owner: "fix and build yes") — a new target among what next, set with its date in one call.
+    //   The pursuits demo's year 1: on the birthday "Run 5 km without stopping" came to its date, reached, and the owner said
+    //   "That's the 5 km goal done! Next: 10 km, by the 10 km race in the Phoenix Park next June, Saturday the 10th of June
+    //   2028." Told "if they give it a new date, set that first", the close moved the date alone, and the run read "5 km by
+    //   June 2028", reached, the rest of the year (§90 refuses that call now).
     ...(pastDate ? [`A pursuit whose target date has come (so marked)${first ? ' is asked about with the ones they left out until they say how it '
       + 'went and what they want next with it: ask both together, how it went first, in a question of its own ("How did it go?"), then whether '
-      + 'they want a new date, to keep on with it '
+      + 'they want a new target or date, to keep on with it '
       + 'as it is, or to end it (its day coming does not end it). Once they say' : ''}: only once they say they are done with it, or are `
       + 'letting it go (running it or finishing it is not saying so), end it first, '
-      + 'with work.update and `ended_as` (`reached` or `let_go`), sent alone; if they give it a new date, set that first, with work.update '
-      + '(`dates`: {"target_on": "YYYY-MM-DD"}). The day\'s record comes after their yes.'
+      + 'with work.update and `ended_as` (`reached` or `let_go`), sent alone; if they give it a new target or date, set that first, with '
+      + 'work.update (`attributes.target` for a target, `dates`: {"target_on": "YYYY-MM-DD"} for a date, both in the one call when they '
+      + 'give both). The day\'s record comes after their yes.'
       + (first ? '' : ' If they say only how it went, record the day now and, beside it, ask in a few words what they want next with it: '
-        + 'a new date, keeping on with it as it is, or ending it; running it does not end it.')] : []),
+        + 'a new target or date, keeping on with it as it is, or ending it; running it does not end it.')] : []),
+    // 2026-12-15 (D-342 §80; the owner: "go with #1", to "Close the day would tell the AI that a milestone the owner calls
+    //   reached or done is ended as reached with their approval, not just recorded, and that the piano goes on") — a
+    //   milestone is a checkpoint on its pursuit's path, not a pursuit to keep on with: the pursuits demo's third year
+    //   recorded "That's the Christmas milestone done." as the day's outcome for the milestone, said "That is a beautiful
+    //   milestone to reach", and neither ended it nor asked (1 of 3 years; the other two asked).
+    ...(pastDate && pastMilestone ? ['A milestone (marked "a milestone of" its pursuit) is a checkpoint on that pursuit\'s path, not a pursuit '
+      + 'to keep on with: for it, saying they reached it or did it ("done" says so too) is saying they are done with it, so end the '
+      + 'milestone first, as reached, with work.update and `ended_as` (`reached`), sent alone, without asking what next with it; the day\'s '
+      + 'record comes after their yes. The pursuit it is a milestone of goes on: never end it, or ask whether to, because a milestone of '
+      + 'it was reached.'
+      // 2026-12-21 (D-342 §93; the owner: "fix the milestone date question too") — one not reached by its date is no
+      //   checkpoint to keep as it is: the pursuits demo's case 1 answered "Not yet: climbing the stairs at work without
+      //   getting out of breath is still ahead of me." on its day, and the close recorded it "as not done yet — still
+      //   ahead of you", asking nothing; it stayed "ahead" at 6 March for the rest of the year.
+      + ' One they have not reached by its date ("not yet", "still ahead") is not one to keep as it is, its date gone: beside the day\'s '
+      + 'record, ask whether to give it a new date or let it go; when they leave the date to you, propose one that fits how they are '
+      + 'getting on, with work.update (`dates`: {"target_on": "YYYY-MM-DD"}), sent alone, for their yes.'] : []),
+    // 2026-12-16 (D-342 §84 slice 4) — a date the notice asked whether it still stands: acted on as they answer, before the
+    //   record; never asked again.
+    ...(dateAsked ? [DATE_STANDS_STEP] : []),
+    // 2026-12-17 (D-342 §36; the owner: "take on the still open check-in 8's case") — a cause said first, in a sentence of
+    //   its own ("Still catching up at work. No piano today either."), went in as something else they did and the skip
+    //   kept no reason: replayed, 5 of 8; made the same way from three other days, 6 of 24. With "…, and as the `reason`
+    //   of what it kept them from": 8 of 8, and each made day 8 of 8, "Christmas shopping all day" beside the big shop
+    //   included. "Lovely sunny day today." beside a skip becomes its reason 7 of 24 (2 of 24 before), which the owner
+    //   keeps: "lets keep the 'Lovely sunny day' for the time being, as long as the pursuit progress is heathly, a small
+    //   surprise may make user feel better" (the morning reads a reason about the day as the same step another day).
+    //   Not kept: "something they did that kept them from what they skipped or said no to is also its `reason`" (shipped
+    //   first, the same day): the sunny day 0 of 24, but the shopping went in as the big shop with no reason 11 of 24;
+    //   "(what they did, not what the day was like)" after this one: the sunny day 6 of 23; "…or is said in a sentence of
+    //   its own beside the skip" in the reason clause: 4 of 8, and the shopping 0 of 8.
+    // 2026-12-17 (D-342 §36; the owner: "go ahead", after the eighth piano year) — the eighth year recorded check-in 34's
+    //   "Four weeks to the wedding, and the nerves have got to me." as the no's reason and also as done, citing the
+    //   wedding: a session that did not happen, so its two noes never counted. Replayed on that turn and two made like it,
+    //   2 of 40; with "how they felt or how the day went is never a record of its own", 0 of 40, and no feeling filed as
+    //   done in 200 draws (the rows whose why was kept as before; a sunny day the reason 1 of 8).
     `Then record ${one ? 'the day' : 'each day'} in one episode.record call ${one ? `with day ${quote.from}` : 'per day (ask which day if they do not say)'}: `
-      + `each item done or skipped, in their words without "did" or "didn't" (the outcome says it), with its ref${listed === true ? ' above' : listed === 'result' ? ' from this result' : ''}; anything else they did, with no item; nothing for an item they said to leave out or did not mention`
+      + `each item done or skipped, in their words without "did" or "didn't" (the outcome says it), with its ref${listed === true ? ' above' : listed === 'result' ? ' from this result' : ''}; anything else they did, with no item, `
+      + 'and as the `reason` of what it kept them from; how they felt or how the day went is never a record of its own; nothing for an item they said to leave out or did not mention'
       // 2026-12-11 (D-343 §10.50; the owner: "attend to the still open one") — asked about the items they left out and
       //   answered "That's everything for today.", a close recorded the ones it had asked about as done: live in 3 of the
       //   63 such answers in eight seasons (F's Tuesday, C's and H's Sunday); replayed on seven such turns, 7 of 51. Said
@@ -512,11 +708,22 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   alone dropped "no run today" from 4 of 24 day-2 records; "though … citing it" alone left it in `left_out` 7 of 72;
       //   together the run was kept 72 of 72, and one the evening asked about and they said nothing of still went in
       //   `left_out` (16 of 16).
-      + ', but a pursuit among the items they said nothing of goes in `left_out`, by its ref; their other pursuits were not'
-      + ' asked about and never go in `left_out`, though what they said of one is still recorded, citing it.'
+      // 2026-12-23 (D-343 §10.56; the owner: "Fix, then rerun") — or said to leave out: "Leave Work that helps
+      //   people out: we're away" went in as skipped on case 1's away day in both runs that had it, one reply
+      //   then saying it was left out. Replayed (deepseek-flash): first records with it in `left_out` 8 of 16 as
+      //   it was (the rest refused), 15 of 15; the holidays' skips (Easter, New Year) 16 of 16, none moved there.
+      + ', but a pursuit among the items they said nothing of, or said to leave out, goes in `left_out`, by its ref;'
+      + ' their other pursuits were not asked about and never go in `left_out`, though what they said of one is still'
+      + ' recorded, citing it.'
       // 2026-12-04 (the owner: "go ahead with the order of the fixes") — the year time-lapse's race, run on a Sunday and
       //   told the Saturday after, was kept on the Saturday, its words naming the Sunday (2 of 2).
-      + ' Something they say they did on another day ("I ran the race on Sunday") goes in that call too, with that day as its record\'s `day`.'
+      // 2026-12-23 (D-343 §10.55; the owner: "Fix the close") — or that happened: "The listening line rang during the
+      //   week, and I had a chat with two of their volunteers on Thursday evening" went into no record of its day, and
+      //   the mornings after readied the owner for that chat. Replayed (deepseek-flash): that chat kept 16 of 20 as it
+      //   was, 13 of 13 so; "The interview for the degree was on Thursday" 1 of 8, 7 of 8; nothing on another day where
+      //   the evening told of none (24 of 24). With ", citing the pursuit it was for" after it, the interview 2 of 8.
+      + ' Something they say they did, or that happened, on another day ("I ran the race on Sunday", "I heard back from'
+      + ' the club on Thursday") goes in that call too, with that day as its record\'s `day`.'
       // 2026-12-12 (D-342 §71; the owner: "go ahead") — told the race of a date that had come ("I ran it on Sunday")
       //   after "No run today.", the close kept the race on its Sunday and gave its own day nothing of the run: sent back
       //   (`checkEpisodeRecord`) 10 of 10 live, two thirds of the wait for its answer. Said here, for one day's close:
@@ -527,7 +734,10 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       // 2026-12-06 (D-342 §36; the owner: "so how should a refusal be part of it, recorded and shown as it? (along with
       //   reason if have) so if the reason is I dont have the time/mood today, model can suggest again, but I hated it,
       //   model will suggest something else?") — a no is its own outcome, and why is kept in their words.
-      + ' Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`;'
+      // 2026-12-21 (the owner: "fix the holiday pause too") — and so is a pursuit put aside until a day, which only a no
+      //   with `until` holds off (case 1's holiday, kept as a skip: the walk came on the holiday).
+      + ' Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`,'
+      + ' and so is one of their pursuits they put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), with `until`;'
       // 2026-12-13 (D-342 §73; the owner: "should it be "did not do" for the skipped/let gone Spanish?", then "go ahead
       //   with the said-no wording change") — told "No Spanish — I'm going to let Spanish go for now, there's too much
       //   on.", the close recorded Spanish's day as a no in every season whose let-go went through (N, P, Q). Letting a
@@ -536,10 +746,24 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   ("I hated the last ones") stays a no, and the evening's first call still proposes the ending.
       + ' a pursuit they are letting go is ended, not said no to: what they did not do for it that day is `skipped`,'
       + ' with why they let it go as that record\'s `reason`;'
-      + ' when they say why they skipped something or said no, keep it as its record\'s `reason`, in their words ("no time today").'
+      // 2026-12-17 (D-342 §36; the owner: "do next steps", after §84's seventh piano year) — told a cause and their no
+      //   in their own words ("Slept badly, nerves about the wedding again. No piano tonight either: I don't want to play
+      //   it right now."), the close kept the no as why: replayed as sent, the cause 5 of 16; "the cause they give …, not
+      //   their no itself", 8 of 8. Without "also when … something else they did that day", a cause said earlier and
+      //   recorded as an item of its own ("Christmas shopping all day", as the big shop) went with no reason: 5 of 8;
+      //   with it 6 of 8 (7 of 8 as sent), and seven rows whose why was kept hold 54 of 56 (52 as sent); a bare no keeps
+      //   its words, never the day's other items. A cause said first, in a sentence of its own: the record step's "…, and as
+      //   the `reason` of what it kept them from" (2026-12-17, above). No example: one can be copied
+      //   into a reason the owner did not give (2026-12-06).
+      // 2026-12-17 (D-342 §36; the owner: "go ahead") — "Packing all day, no piano. We fly to Portugal tomorrow for two
+      //   weeks, so no piano until we are back…" kept "packing all day" for its no until then, not the trip: replayed, the
+      //   trip 2 of 8 under the record step's "…, and as the `reason` of what it kept them from" (8 of 8 before it), 1 of 8
+      //   on the eighth year's own turn. With ", and for a no until a date, why it lasts until then": 22 of 24 and 18 of
+      //   24. Not kept: "…, and, if they gave no other why, as the `reason` …" in the record step: 5 of 8 and 3 of 8.
+      + ' when they say why they skipped something or said no, keep the cause they give as its record\'s `reason`, in their words ("no time today"), not their no itself, also when the cause is something else they did that day, and for a no until a date, why it lasts until then.'
       + ' When they skip or say no to a pursuit\'s step and give no reason, you may ask once, in a few words, whether there is anything'
       + ' to know for next time; never ask twice, and record it as they said it.',
-    'That call also ticks off each task recorded as done: do not call work.update for it.',
+    CLOSES_STEP,
     // D-342 ruling 12 (the owner, 2026-11-30): "progress can be updated if provided by user and if the
     // tool allows". The chat's work.update keeps a pursuit's progress and Where I am (D-342 slice 2).
     // 2026-11-30 — a record of an item that served a pursuit counts in its days too (`pursuit`).
@@ -568,14 +792,64 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   with these words what next 6 of 6, the number kept 6 of 6, ended 0 of 6).
       + (targets.length > 0 ? ` When the number they say reaches the target in the line of ${eitherOf(targets)}, reaching it does not end the `
         + 'pursuit: also ask, in a few words, what they want next with it: a new target, keeping on with it as it is, or ending it. '
-        + 'End it only when they say they are done with it, as below.' : ''),
-    'Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply.',
+        + 'End it only when they say they are done with it, as below.' : '')
+      // 2026-12-20 (D-342 §92; the owner: "for something simple like 5km … the goal is reachable in a month rather than the set
+      //   5 months … current may not really allow natural early completion?", then "go ahead with the early finish fix too")
+      //   — a number reached before its target date. Its line named the date alone and nothing was asked (2026-12-04,
+      //   for the race: a 21.1 km long run three weeks before it was asked "Have you reached what you were working
+      //   toward?"): "Run 5 km without stopping" by a birthday six weeks off, reached, was asked nothing (0 of 133
+      //   requests). The day itself as the goal stays the race's, said first and with a race's distances: told the goal
+      //   itself was "a distance run without stopping" and the event after it, flash took the half marathon's 21.1 km
+      //   long run three weeks before its race for one ("since that's the whole distance before your 11 January date,
+      //   what would you like next with it", 2 of 2); told the event first, it asked which it was once in 5 ("Is that
+      //   the race itself, or is 21.1 km what you set out to reach?"), so it is told not to. Told instead to take one
+      //   it cannot tell for an event ("is, or may be, for an event"), it asked nothing of the race 5 of 5, but two of
+      //   three evenings of the run ended in no answer that could be read (5 of their 30 outputs not JSON). As written,
+      //   the race was asked nothing 5 of 5 and the run and the course what next 6 of 6, every answer read.
+      + (early.length > 0 ? ` When the number they say reaches the target in the line of ${eitherOf(early)} before its target date: `
+        + 'if the pursuit is for an event on that date, such as a race (a marathon, a half marathon, a 10 km), an exam or a show, it is '
+        + 'reached on that day, and a number before then is practice for it: ask nothing of it, as the evening of its date asks how it '
+        + 'went. Otherwise, when that number is what it works toward (5 km without stopping, the last unit of a course, a sum saved), it '
+        + 'is reached early, which does not end the pursuit: also ask, in a few words, what they want next with it: a new target, keeping '
+        + 'on with it as it is, or ending it. End it only when they say they are done with it. Do not ask them whether a pursuit is for '
+        + 'an event: tell it from its name and its line.' : '')
+      // 2026-12-23 (D-343 §10.57; the owner: "Build it, then rerun") — where they now stand, with no number. Case 1's
+      //   year 2, part 3: "I'm on the autumn training, from Tuesday the 3rd of October" went in as the day's chat,
+      //   and Work that helps people's Where I am kept the year before's "No idea where to start": the mornings after
+      //   asked when the chat would be and suggested looking up a course already won. Replayed (deepseek-flash):
+      //   mornings with it stale 21 of 61, updated 6 of 55, only its milestone's 14 of 32. The close, 8 draws a turn:
+      //   news evenings 34 of 40 on the pursuit, quiet ones 0 of 40, never the milestone. Told only "where they now
+      //   stand", 8 of 8 went on the milestone; "keeping what it says" kept stale words; without "the dates it means"
+      //   the evening was copied.
+      + ' If they say where they now stand with a pursuit or one of its milestones (a place won on a course, an '
+      + 'application in, a training or a role they are on or start) and the pursuit\'s where I am does not say '
+      + 'it, also update the pursuit with work.update in this turn, without waiting for the record: its '
+      + '`attributes.where_i_am` alone, set to where they stand now, from their words and with the dates it '
+      + 'means (Accepted onto the night course, from 6 March 2028), not the story of their day; a milestone\'s '
+      + 'news goes in the where I am of the pursuit it is a milestone of. A step they did, a day\'s practice or '
+      + 'a lesson is not where they stand.'
+      // 2026-12-23 (D-343 §10.58; the owner: "Fix the milestone date, rerun") — a milestone their news leaves out of
+      //   reach by its date. Case 1's year 2, part 3, run 5: with Where I am "… on the autumn training from Tuesday 3
+      //   October 2028", the milestone "A volunteer listening role at a helpline" kept 1 September until that day had
+      //   come, and the three mornings before it said "confirm your autumn training form is on file … before the 1
+      //   September deadline". Replayed (deepseek-flash), 19 and 26 August with Where I am updated: form and deadline
+      //   lines 17 of 24; with the date moved too, 0 of 19. The close: asked on the news evening 14 of 16, naming the
+      //   milestone and a date; on a quiet evening and where the date still fits 0 of 16; never moved unasked. Told
+      //   only to ask whether to give it a new date, it asked 6 of 8, mostly "Would you like to give it a new date?",
+      //   a yes to which names no date. "By its date": "its target date" put "target date" in every close, which says
+      //   it only of a date that has come.
+      + ' If where they now stand means a milestone of that pursuit can no longer be reached by its date (a role '
+      + 'that only comes after a training starting later), also ask, beside the day\'s record and even before '
+      + 'that date comes, whether to move it to a date you propose that fits, naming the milestone and the date; '
+      + 'on their yes, move it with work.update (`dates`: {"target_on": "YYYY-MM-DD"}), sent alone.',
+    `Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply. ${NEXT_TARGET_STEP}`,
     // 2026-11-30 (the season drive) — "I'm going to let Spanish go" was taken as a day off. Then pointed to Yours, a
     //   pursuit's status being the owner's own control; the owner, the same day: "allow the pursuit to be ended on
     //   owner's request in chat too" (`ended_as`, D-343 ruling 16's one exception, `endsPursuit`).
     // 2026-12-11 (D-342 §56 slice 2) — or are done with one they reached: was "or have reached it".
     'When they say they are letting a pursuit go, or are done with one they reached, end it with work.update and `ended_as` (`let_go` or `reached`), '
-      + 'sent alone: they approve it before it ends.',
+      + 'sent alone: they approve it before it ends.'
+      + (milestoneAhead ? MILESTONE_AHEAD_STEP : ''),
     endsDay ? `Say what you recorded. ${NOT_DONE_STEP}` : 'Say what you recorded.',
   ];
 };
@@ -622,6 +896,22 @@ export const closingSaidUntil = (quote: ClosingQuote, zone: string, today: strin
   if (!isEveningNotice(quote) && quote.to >= today) return undefined;
   const next = addDays(quote.to, 1);
   return next === null ? undefined : zonedWallClockToEpochMs(next, zone) ?? undefined;
+};
+/** 2026-12-21 (D-343 §10.52; case 1's part 2, check-in 33: the centre's interview, five days off, was among the
+ *  evening's items, so the close asked whether it was done and recorded it done) — whether an item of the quoted days'
+ *  read is theirs to account for: one on them, or one before them (overdue). The read also holds what a reminder brought
+ *  in ahead of its day (an occasion reminds a week before it by default), which the notice itself leaves off. A notice
+ *  that lists its reminders (`reminders`) keeps them: they are answered apart. An item with no time stays. */
+export const closingItemDue = (
+  item: { readonly when?: { readonly value: { readonly from: number } | null }; readonly when_day?: string },
+  quote: ClosingQuote, zone: string): boolean => {
+  if (quote.reminders === true) return true;
+  if (item.when_day !== undefined) return item.when_day <= quote.to;
+  const from = item.when?.value?.from;
+  if (from === undefined) return true;
+  const next = addDays(quote.to, 1);
+  const end = next === null ? null : zonedWallClockToEpochMs(next, zone);
+  return end === null || from < end;
 };
 /** A turn's close statements, from what `begin` returned: its close's own, or the close the turn after its record's yes
  *  carries on. Given the turn's zone and day, with when its days end (`said_until`, {@link closingSaidUntil}). */
@@ -679,9 +969,11 @@ export const createOpenClosings = (now: () => number = Date.now,
   };
   return {
     /** The note for a turn's message: a reply to a notice, or the turn after one that asked. `continuation`: a turn
-     *  that carries on after the owner answered a write the conversation held (`held_results`). */
+     *  that carries on after the owner answered a write the conversation held (`held_results`); `answersRecord`: that
+     *  write is a record itself, which says of itself whether it was made. */
     async begin(session_id: string, userMessage: string, today: string,
-      itemsOf?: (quote: ClosingQuote, kept?: readonly ClosingItem[]) => Promise<readonly ClosingItem[] | undefined>, continuation = false)
+      itemsOf?: (quote: ClosingQuote, kept?: readonly ClosingItem[]) => Promise<readonly ClosingItem[] | undefined>, continuation = false,
+      answersRecord = true)
       : Promise<{ line: string; closing?: OpenClosing; records_from?: ClosingQuote; statements?: ClosingStatements }> {
       for (const [key, value] of open) if (now() - value.at > CLOSING_OPEN_MS) open.delete(key);
       // 2026-12-13 (D-342 §77) — the items a close's first turn listed, as they stand now (`keptClosingItems`), for a note
@@ -703,8 +995,12 @@ export const createOpenClosings = (now: () => number = Date.now,
         // 2026-12-02 (D-342 §27 item 4) — the turn after the record's yes: no note, and the close's own records. With a
         //   pursuit's target, the note that the day is recorded (`closingRecordedNote`).
         if (held.proposed === true) {
+          // 2026-12-24 (D-347 §18) — and that its day is recorded, for the turn after another of the evening's yeses (a task
+          //   moved, once the record was made): it belongs to a recorded evening as much, and holds no record to say so.
+          const after = answersRecord || await (recordWaits?.(session_id, held.quote) ?? Promise.resolve(false)).catch(() => false)
+            ? {} : recordedStatements(held);
           return { line: recordedNoteFor(held, false), records_from: held.quote,
-            ...(held.statements_from !== undefined ? { statements: { from: held.statements_from, quote: held.quote } } : {}) };
+            ...(held.statements_from !== undefined ? { statements: { from: held.statements_from, quote: held.quote } } : {}), ...after };
         }
         // Not the morning's (above): a close that ends its days, whose steps ask for what was left undone (§10.48).
         const carried = await standing(held);

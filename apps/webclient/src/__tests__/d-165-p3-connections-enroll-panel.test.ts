@@ -12,8 +12,9 @@
 
 import { createHash } from 'node:crypto';
 import { pickerTestDom } from './helpers/file-download-picker-dom.js';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FoundationalOAuthEnv } from '../connections/foundational-oauth-popup.js';
+import { runOAuthCallbackRelay } from '../connections/oauth-callback-relay.js';
 
 import {
   type ConnectionsCompleteVendorOAuthCaller,
@@ -75,6 +76,7 @@ import {
   SALESFORCE_OAUTH_TOKEN_URL_SANDBOX,
   SALESFORCE_OAUTH_TOKEN_URL_PRODUCTION,
   OAUTH_CLOUD_CALLBACK_URL,
+  openerRelayState,
   RpcError,
   MAX_HEADER_AUTH_ENTRIES,
   getVendorProvider,
@@ -1520,6 +1522,38 @@ describe('D-228 MCP enrollment — generated-pack install scope', () => {
         audience: { owner: true, all_customers: false, all_other_contracts: false },
       },
     });
+    rig.mount.dispose();
+  });
+
+  it('opens for a connection made elsewhere, and never over an unsaved form (D-418)', async () => {
+    const runMcpPackPreview = vi.fn<ConnectionsMcpPackPreviewCaller>(async () => ({ pack_slug: 'mcp-generated-pack', rows: previewRows }));
+    const confirmDiscardDraft = vi.fn(() => false);
+    const rig = mountPanel({ connections: [connection('saved-api')], confirmDiscardDraft, runMcpPackPreview, runMcpPackCommit: vi.fn() });
+    await rig.mount.whenLoaded();
+    rig.click({ action: 'connections-edit', kind: 'api', name: 'saved-api' });
+    rig.field('display_name', 'Unsaved draft');
+    rig.mount.reviewMcpTools('notes');
+    expect(rig.mount.getState().dialog.values.display_name).toBe('Unsaved draft');
+    expect(runMcpPackPreview).not.toHaveBeenCalled();
+
+    confirmDiscardDraft.mockReturnValue(true);
+    rig.mount.reviewMcpTools('notes');
+    await tick();
+    expect(rig.mount.getState().dialog.stage).toBe('closed');
+    expect(runMcpPackPreview).toHaveBeenCalledExactlyOnceWith({ name: 'notes', kind: 'mcp' });
+    expect(rig.getHtml()).toContain('Tools published by “notes”');
+    rig.mount.dispose();
+  });
+
+  it('waits for a change that is being saved (D-418)', async () => {
+    const runMcpPackPreview = vi.fn<ConnectionsMcpPackPreviewCaller>(async () => ({ pack_slug: 'mcp-generated-pack', rows: previewRows }));
+    const rig = mountPanel({ connections: [], runMcpPackPreview, runMcpPackCommit: () => new Promise(() => {}) });
+    await rig.mount.whenLoaded();
+    rig.mount.reviewMcpTools('notes');
+    await tick();
+    rig.click({ action: 'connections-mcp-pack-save' });
+    expect(() => { rig.mount.reviewMcpTools('wiki'); }).toThrow('Finish the current connection action first.');
+    expect(rig.getHtml()).toContain('Tools published by “notes”');
     rig.mount.dispose();
   });
 
@@ -10685,11 +10719,11 @@ describe('D-165 P3 connections enrollment panel — submit', () => {
     enroll.resolve({ connection: connection('slow'), probe: { status: 'ok' } });
     await tick();
 
-    // The newer dialog is intact (not reset to closed), no stale probe banner,
-    // and the stale completion did NOT trigger a re-list.
+    // The newer dialog is intact (not reset to closed) and there is no stale
+    // probe banner. The rows are read once more: the connection was saved.
     expect(mount.getState().dialog.stage).toBe('subtype-picker');
     expect(mount.getState().dialog.recentProbe).toBeNull();
-    expect(calls.runList).toHaveBeenCalledTimes(1);
+    expect(calls.runList).toHaveBeenCalledTimes(2);
     mount.dispose();
   });
 
@@ -11930,6 +11964,208 @@ describe('multi-header auth — repeatable header-list form', () => {
   });
 });
 
+describe("D-418 — a local program's keys", () => {
+  const savedProgram = connection('wiki', {
+    kind: 'mcp', subtype: 'stdio', display_name: 'Wiki', command: 'npx', args: ['wiki-mcp', '${WIKI_KEY}'],
+    env: { LANG: 'en' }, auth_type: 'env', env_names: ['WIKI_KEY', 'WIKI_SPACE'], updated_at: 7,
+  });
+  const openSaved = async () => {
+    const h = mountPanel({ connections: [savedProgram] });
+    await h.mount.whenLoaded();
+    h.click({ action: 'connections-edit', kind: 'mcp', name: 'wiki' });
+    return h;
+  };
+
+  it('sends them apart from the settings that are shown again', async () => {
+    const h = mountPanel({ connections: [] });
+    await h.mount.whenLoaded();
+    h.click({ action: 'connections-open-add' });
+    h.click({ action: 'connections-pick-kind', kind: 'mcp' });
+    h.click({ action: 'connections-pick-subtype', subtype: 'stdio' });
+    h.field('name', 'wiki');
+    h.field('display_name', 'Wiki');
+    h.field('config.command', 'npx');
+    h.field('config.args', '["wiki-mcp", "${WIKI_KEY}"]');
+    h.field('auth.type', 'env', 'SELECT');
+    h.field('auth.variables.0.env_name', 'WIKI_KEY');
+    h.field('auth.variables.0.value', 'made-up-wiki-key');
+    const add = () => h.click({ action: 'connections-add-header', baseKey: 'auth.variables', nameKey: 'env_name' });
+    add();
+    h.field('auth.variables.1.env_name', 'WIKI_SPACE');
+    h.field('auth.variables.1.value', 'team-notes');
+    add();
+    h.field('auth.variables.2.env_name', 'ADDED_BY_MISTAKE');
+    h.click({ action: 'connections-remove-header', baseKey: 'auth.variables', headerIndex: '2', nameKey: 'env_name' });
+    expect(h.getHtml()).toContain('Key 2 name');
+    expect(h.getHtml()).not.toContain('Key 3 name');
+    h.click({ action: 'connections-submit-form' });
+    expect(h.mount.getState().dialog.error).toBeNull();
+    expect(h.calls.runEnroll.mock.calls[0]![0]).toMatchObject({
+      kind: 'mcp', subtype: 'stdio',
+      config: { command: 'npx', args: ['wiki-mcp', '${WIKI_KEY}'] },
+      auth: { type: 'env', variables: [
+        { env_name: 'WIKI_KEY', value: 'made-up-wiki-key' }, { env_name: 'WIKI_SPACE', value: 'team-notes' },
+      ] },
+    });
+    h.mount.dispose();
+  });
+
+  const PROGRAM_NOTE = 'Recued&#39;s computer may have to download its program first, which can take a minute.';
+  const fillProgram = (h: ReturnType<typeof mountPanel>) => {
+    h.click({ action: 'connections-open-add' });
+    h.click({ action: 'connections-pick-kind', kind: 'mcp' });
+    h.click({ action: 'connections-pick-subtype', subtype: 'stdio' });
+    h.field('name', 'wiki');
+    h.field('display_name', 'Wiki');
+    h.field('config.command', 'npx');
+  };
+  const wikiTools = async () => ({ pack_slug: 'mcp-generated-pack', rows: [] });
+
+  it('starts the program no second time for a check the save already made', async () => {
+    const runMcpPackPreview = vi.fn<ConnectionsMcpPackPreviewCaller>(wikiTools);
+    const h = mountPanel({
+      connections: [], runMcpPackPreview, runMcpPackCommit: vi.fn(),
+      runEnroll: async () => ({ connection: savedProgram, probe: { status: 'ok', last_probed_at: FIXED_NOW }, generated_pack: { status: 'minted' } }),
+    });
+    await h.mount.whenLoaded();
+    fillProgram(h);
+    h.click({ action: 'connections-submit-form' });
+    await tick(20);
+    expect(h.calls.runProbe).not.toHaveBeenCalled();
+    expect(h.mount.getState().dialog.recentProbe).toMatchObject({ name: 'wiki', status: 'ok', checked_at: FIXED_NOW });
+    expect(runMcpPackPreview).toHaveBeenCalledOnce();
+    h.mount.dispose();
+  });
+
+  it('says why its tools could not be read, and starts it again only when the owner asks', async () => {
+    const reason = 'Recued could not read this server\'s tools. It did not answer within 90 seconds.';
+    const runMcpPackPreview = vi.fn<ConnectionsMcpPackPreviewCaller>(wikiTools);
+    const h = mountPanel({
+      connections: [], runMcpPackPreview, runMcpPackCommit: vi.fn(),
+      runEnroll: async () => ({ connection: savedProgram, probe: { status: 'unreachable', last_error: 'timed out' }, generated_pack: { status: 'deferred', reason } }),
+    });
+    await h.mount.whenLoaded();
+    fillProgram(h);
+    h.click({ action: 'connections-submit-form' });
+    await tick(20);
+    expect(h.calls.runProbe).not.toHaveBeenCalled();
+    expect(runMcpPackPreview).not.toHaveBeenCalled();
+    expect(h.mount.getState().mcpPackReview).toMatchObject({ connection: { name: 'wiki' }, loading: false, error: reason });
+    h.click({ action: 'connections-mcp-pack-review', kind: 'mcp', name: 'wiki' });
+    await tick(20);
+    expect(runMcpPackPreview).toHaveBeenCalledExactlyOnceWith({ name: 'wiki', kind: 'mcp' });
+    expect(h.mount.getState().mcpPackReview).toMatchObject({ error: null });
+    h.mount.dispose();
+  });
+
+  it('checks it as before on an older server, whose save says nothing of a check', async () => {
+    const runMcpPackPreview = vi.fn<ConnectionsMcpPackPreviewCaller>(wikiTools);
+    const h = mountPanel({
+      connections: [], runMcpPackPreview, runMcpPackCommit: vi.fn(),
+      runProbe: async () => ({ health: { status: 'unreachable' } }),
+      runEnroll: async () => ({ connection: savedProgram, probe: { status: 'unknown' }, generated_pack: { status: 'deferred', reason: 'generated-pack auto-mint: no' } }),
+    });
+    await h.mount.whenLoaded();
+    fillProgram(h);
+    h.click({ action: 'connections-submit-form' });
+    await tick(20);
+    expect(h.calls.runProbe).toHaveBeenCalledOnce();
+    expect(runMcpPackPreview).toHaveBeenCalledOnce();
+    h.mount.dispose();
+  });
+
+  it('says why saving takes a while, and shows the connection although the form was closed meanwhile', async () => {
+    let finish = (): void => {};
+    const saved: ConnectionView[] = [];
+    const h = mountPanel({
+      runList: async () => ({ connections: [...saved] }),
+      runEnroll: () => new Promise((resolve) => { finish = () => resolve({ connection: savedProgram, probe: { status: 'ok' } }); }),
+    });
+    await h.mount.whenLoaded();
+    fillProgram(h);
+    expect(h.getHtml()).not.toContain(PROGRAM_NOTE);
+    h.click({ action: 'connections-submit-form' });
+    expect(h.getHtml()).toContain(`Starting the server. ${PROGRAM_NOTE}`);
+
+    h.click({ action: 'connections-cancel-dialog' });
+    fillProgram(h);
+    h.click({ action: 'connections-submit-form' });
+    expect(h.mount.getState().dialog.error).toBe('Recued is still saving the connection before this one. Try again in a moment.');
+    expect(h.calls.runEnroll).toHaveBeenCalledOnce();
+
+    saved.push(savedProgram);
+    finish();
+    await tick(20);
+    expect(h.mount.getState().connections).toEqual([savedProgram]);
+    expect(h.mount.getState().dialog.values).toMatchObject({ name: 'wiki', 'config.command': 'npx' });
+    h.mount.dispose();
+  });
+
+  // An edit replaces the settings, so one the form doesn't list is gone after it.
+  it('keeps the keys and the hidden settings when only the name shown changes', async () => {
+    const h = await openSaved();
+    expect(h.getHtml()).toContain('Saved for this program: WIKI_KEY, WIKI_SPACE.');
+    h.field('display_name', 'Team wiki');
+    h.click({ action: 'connections-submit-form' });
+    await flushAsync();
+    expect(h.calls.runRotateCredentials).not.toHaveBeenCalled();
+    const { patch } = h.calls.runUpdate.mock.calls[0]![0];
+    expect(patch).toMatchObject({ display_name: 'Team wiki', config: { env: { LANG: 'en' } } });
+    expect(patch).not.toHaveProperty('auth');
+    h.mount.dispose();
+  });
+
+  it('sends only the key the owner replaces', async () => {
+    const h = await openSaved();
+    h.field('auth.variables.0.env_name', 'WIKI_KEY');
+    h.field('auth.variables.0.value', 'made-up-wiki-key-2');
+    h.click({ action: 'connections-submit-form' });
+    await flushAsync();
+    expect(h.calls.runRotateCredentials.mock.calls[0]![0].patch.auth)
+      .toEqual({ type: 'env', variables: [{ env_name: 'WIKI_KEY', value: 'made-up-wiki-key-2' }] });
+    h.mount.dispose();
+  });
+
+  it('edits a hosted server whose key goes in its address', async () => {
+    const h = mountPanel({ connections: [{ kind: 'mcp', name: 'docs', subtype: 'sse', display_name: 'Docs',
+      transport: 'sse', endpoint: 'https://docs.example/mcp', auth_type: 'query', health: { status: 'ok' }, enrolled_at: 1, updated_at: 1 } as never] });
+    await h.mount.whenLoaded();
+    h.click({ action: 'connections-edit', kind: 'mcp', name: 'docs' });
+    h.field('display_name', 'Our docs');
+    h.click({ action: 'connections-submit-form' });
+    await flushAsync();
+    expect(h.mount.getState().dialog.error).toBeNull();
+    expect(h.calls.runUpdate.mock.calls[0]![0].patch).not.toHaveProperty('auth');
+
+    h.click({ action: 'connections-edit', kind: 'mcp', name: 'docs' });
+    h.field('auth.param_name', 'apiKey');
+    h.field('auth.value', 'made-up-docs-key-2');
+    h.click({ action: 'connections-submit-form' });
+    await flushAsync();
+    expect(h.calls.runRotateCredentials.mock.calls[0]![0].patch).toMatchObject({ auth: { type: 'query', param_name: 'apiKey', value: 'made-up-docs-key-2' } });
+    h.mount.dispose();
+  });
+
+  it('moves a key out of the arguments in one save', async () => {
+    const { env_names: _none, ...before } = savedProgram;
+    const h = mountPanel({ connections: [{ ...before, args: ['wiki-mcp', 'made-up-wiki-key'], auth_type: 'none' }] });
+    await h.mount.whenLoaded();
+    h.click({ action: 'connections-edit', kind: 'mcp', name: 'wiki' });
+    h.field('config.args', '["wiki-mcp", "${WIKI_KEY}"]');
+    h.field('auth.type', 'env', 'SELECT');
+    h.field('auth.variables.0.env_name', 'WIKI_KEY');
+    h.field('auth.variables.0.value', 'made-up-wiki-key');
+    h.click({ action: 'connections-submit-form' });
+    await flushAsync();
+    expect(h.mount.getState().dialog.error).toBeNull();
+    expect(h.calls.runRotateCredentials.mock.calls[0]![0].patch).toMatchObject({
+      config: { args: ['wiki-mcp', '${WIKI_KEY}'], env: { LANG: 'en' } },
+      auth: { type: 'env', variables: [{ env_name: 'WIKI_KEY', value: 'made-up-wiki-key' }] },
+    });
+    h.mount.dispose();
+  });
+});
+
 describe('D-223 — a pre-filled box says who filled it', () => {
   const hintingPack = asListRow({
     slug: 'acme-tasks',
@@ -12190,6 +12426,31 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
    *  "Authorization did not finish (error)". The link must come from the
    *  registry entry the server's own start reads: its address (sandbox-aware),
    *  its extra params, its scopes, and PKCE where the vendor uses it. */
+  /** The browser's part once the provider sends the window on: the real callback
+   *  page runs at the address the provider was given, and its message arrives
+   *  only at the page it is addressed to. */
+  const comeBack = async (
+    sentTo: string,
+    openerOrigin: string,
+    deliver: ((ev: { origin: string; data: unknown }) => void) | undefined,
+    more: { realmId?: string } = {},
+  ): Promise<void> => {
+    const asked = new URL(sentTo).searchParams;
+    const at = new URL(String(asked.get('redirect_uri')));
+    for (const [k, v] of Object.entries({ state: String(asked.get('state')), code: 'CODE', ...more })) at.searchParams.set(k, v);
+    await runOAuthCallbackRelay({
+      location: { href: at.toString(), origin: at.origin },
+      history: { replaceState: () => undefined },
+      document: { getElementById: () => null },
+      close: () => undefined,
+      opener: {
+        postMessage: (data: unknown, target: string) => {
+          if (target === openerOrigin) deliver?.({ origin: at.origin, data });
+        },
+      },
+    } as unknown as Window);
+  };
+
   const authorizeRegisteredVendor = async (
     vendor: string,
     fill: Readonly<Record<string, readonly [string, string?]>> = {},
@@ -12226,13 +12487,9 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
     click({ action: 'connections-authorize-vendor', vendor });
     for (let i = 0; i < 6; i += 1) await flushAsync();
     const sentTo = String(popup.location.href);
-    /** The same-origin relay page hands the code back; returns what the
-     *  exchange was sent. */
-    const relay = async (): Promise<Record<string, unknown> | undefined> => {
-      bus.fire?.({
-        origin: 'http://127.0.0.1:7841',
-        data: { kind: 'recued:oauth-code', code: 'CODE', state: 'frelay_nonce' },
-      });
+    /** The callback page hands the code back; returns what the exchange was sent. */
+    const relay = async (more: { realmId?: string } = {}): Promise<Record<string, unknown> | undefined> => {
+      await comeBack(sentTo, 'http://127.0.0.1:7841', bus.fire, more);
       await flushAsync();
       await flushAsync();
       return runComplete.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
@@ -12252,8 +12509,11 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
       const q = new URL(sentTo).searchParams;
       expect(q.get('response_type')).toBe('code');
       expect(q.get('client_id')).toBe('cid');
-      expect(q.get('redirect_uri')).toBe('http://127.0.0.1:7841/webclient/oauth-callback.html');
-      expect(q.get('state')).toBe('frelay_nonce');
+      // A real QuickBooks company's comes back through app.recued.com.
+      const callback = vendor === 'quickbooks'
+        ? OAUTH_CLOUD_CALLBACK_URL : 'http://127.0.0.1:7841/webclient/oauth-callback.html';
+      expect(q.get('redirect_uri')).toBe(callback);
+      expect(q.get('state')).toBe(openerRelayState('nonce', 'http://127.0.0.1:7841', new URL(callback).origin));
       // The vendor's own scopes, which the server's start always requests.
       expect(q.get('scope')).toBe(provider.oauth.scopes.join(' '));
       for (const [k, v] of Object.entries(provider.oauth.authorize_params ?? {})) {
@@ -12271,7 +12531,7 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
       expect(sent).toMatchObject({
         vendor,
         code: 'CODE',
-        redirect_uri: 'http://127.0.0.1:7841/webclient/oauth-callback.html',
+        redirect_uri: callback,
         client_id: 'cid',
         client_secret: 'sec',
         sandbox: false,
@@ -12318,6 +12578,128 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
     expect(values['auth.token_endpoint']).toBe(SALESFORCE_OAUTH_TOKEN_URL_SANDBOX);
     expect(values['config.sandbox']).toBe('sandbox');
     mount.dispose();
+  });
+
+  /** ⛔ The code was passed on and the company was not, so the connection was saved with the form's placeholder, `…/company/REALM_ID`, and
+   *  every call to QuickBooks went to no company at all. */
+  it('QuickBooks: the company chosen at sign-in goes to the exchange, and its address lands in the form', async () => {
+    const company = 'https://sandbox-quickbooks.api.intuit.com/v3/company/9341457273016687';
+    const { mount, relay } = await authorizeRegisteredVendor(
+      'quickbooks', { 'config.sandbox': ['sandbox', 'SELECT'] }, { refresh_token: 'RT-qb', granted_scopes: [], instance_url: company },
+    );
+    expect(await relay({ realmId: '9341457273016687' })).toMatchObject({ vendor: 'quickbooks', sandbox: true, realm_id: '9341457273016687' });
+    expect(mount.getState().dialog.values['config.base_url']).toBe(company);
+    mount.dispose();
+  });
+
+  /** Intuit sends a real company's sign-in to https only, and takes
+   *  `http://localhost` for a test company alone. Before, a Recued that opens
+   *  only on its own computer could not connect a real one: the form printed an
+   *  address Intuit does not register. */
+  describe('QuickBooks at localhost', () => {
+    const HERE = 'http://localhost:7717';
+    const priorLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    beforeEach(() => { Object.defineProperty(globalThis, 'location', { value: { origin: HERE }, configurable: true, writable: true }); });
+    afterEach(() => {
+      if (priorLocation === undefined) delete (globalThis as { location?: unknown }).location;
+      else Object.defineProperty(globalThis, 'location', priorLocation);
+    });
+
+    const openForm = async (runComplete: ConnectionsCompleteVendorOAuthCaller, connections: ConnectionView[] = []) => {
+      const popup = makeFakePopup();
+      const bus: { fire?: (ev: { origin: string; data: unknown }) => void } = {};
+      const copyText = vi.fn(async (_value: string) => {});
+      const f = mountPanel({
+        connections, copyText,
+        oauth: { env: makeFakeOAuthEnv(popup).env, runStart: vi.fn() as never, runComplete, foundationalEnv: { ...loopbackEnv(bus), origin: HERE } },
+      });
+      await f.mount.whenLoaded();
+      return { ...f, popup, bus, copyText };
+    };
+    const handedBack = 'data-oauth-callback-handed-back';
+    const printed = (html: string): string =>
+      /connections-oauth-callback-value">\s*<code>([^<]*)<\/code>/.exec(html)?.[1] ?? '';
+
+    it('⛔ a real company: the form prints, copies and sends app.recued.com, and the code comes back to this page', async () => {
+      const company = 'https://quickbooks.api.intuit.com/v3/company/9341457273016687';
+      const runComplete = vi.fn(async (_args: Parameters<ConnectionsCompleteVendorOAuthCaller>[0]) =>
+        ({ refresh_token: 'RT-qb', granted_scopes: [], instance_url: company }));
+      const { mount, click, field, getHtml, popup, bus, copyText } = await openForm(runComplete);
+      click({ action: 'connections-open-add' });
+      click({ action: 'connections-pick-vendor', vendor: 'quickbooks' });
+      field('name', 'quickbooks'); field('display_name', 'Our books');
+      field('auth.client_id', 'cid'); field('auth.client_secret', 'sec');
+
+      expect(printed(getHtml())).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      expect(getHtml()).toContain(handedBack);
+      // One address for both places, so there is no second one to register.
+      expect(mount.getState().dialog.oauthCallbackAlternateUrl).toBeUndefined();
+      click({ action: 'connections-guide-copy-callback' });
+      expect(copyText).toHaveBeenCalledWith(OAUTH_CLOUD_CALLBACK_URL);
+
+      click({ action: 'connections-authorize-vendor', vendor: 'quickbooks' });
+      for (let i = 0; i < 6; i += 1) await flushAsync();
+      const sentTo = String(popup.location.href);
+      expect(new URL(sentTo).searchParams.get('redirect_uri')).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      await comeBack(sentTo, HERE, bus.fire, { realmId: '9341457273016687' });
+      await flushAsync(); await flushAsync();
+      expect(runComplete.mock.calls.map(([sent]) => sent)).toEqual([expect.objectContaining({
+        vendor: 'quickbooks', code: 'CODE', redirect_uri: OAUTH_CLOUD_CALLBACK_URL, sandbox: false, realm_id: '9341457273016687',
+      })]);
+      expect(mount.getState().dialog.values).toMatchObject({ 'auth.refresh_token': 'RT-qb', 'config.base_url': company });
+      mount.dispose();
+    });
+
+    it('a test company keeps this page\'s own address, and "Environment" changes the one that is printed', async () => {
+      const { mount, click, field, getHtml, popup } = await openForm(vi.fn());
+      click({ action: 'connections-open-add' });
+      click({ action: 'connections-pick-vendor', vendor: 'quickbooks' });
+      field('name', 'quickbooks'); field('display_name', 'Our books');
+      field('auth.client_id', 'cid'); field('auth.client_secret', 'sec');
+      field('config.sandbox', 'sandbox', 'SELECT');
+      expect(printed(getHtml())).toBe(`${HERE}/webclient/oauth-callback.html`);
+      expect(getHtml()).not.toContain(handedBack);
+      expect(mount.getState().dialog.oauthCallbackAlternateUrl).toBe(OAUTH_CLOUD_CALLBACK_URL);
+
+      field('config.sandbox', 'production', 'SELECT');
+      expect(printed(getHtml())).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      expect(getHtml()).toContain(handedBack);
+
+      field('config.sandbox', 'sandbox', 'SELECT');
+      click({ action: 'connections-authorize-vendor', vendor: 'quickbooks' });
+      for (let i = 0; i < 6; i += 1) await flushAsync();
+      const asked = new URL(String(popup.location.href)).searchParams;
+      expect(asked.get('redirect_uri')).toBe(`${HERE}/webclient/oauth-callback.html`);
+      expect(asked.get('state')).toBe('frelay_nonce');
+      mount.dispose();
+    });
+
+    it('a saved connection signs in again at the address of its own kind of company', async () => {
+      const saved = (sandbox: 'sandbox' | 'production'): ConnectionView => ({ kind: 'api', name: `books-${sandbox}`, display_name: 'Our books',
+        auth_type: 'oauth2_refresh', vendor: 'quickbooks', sandbox, base_url: 'https://quickbooks.api.intuit.com/v3/company/1', updated_at: 2 });
+      const { mount, click } = await openForm(vi.fn(), [saved('sandbox'), saved('production')]);
+      click({ action: 'connections-edit', kind: 'api', name: 'books-production' });
+      expect(mount.getState().dialog.oauthCallbackUrl).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      click({ action: 'connections-cancel-dialog' });
+      click({ action: 'connections-edit', kind: 'api', name: 'books-sandbox' });
+      expect(mount.getState().dialog.oauthCallbackUrl).toBe(`${HERE}/webclient/oauth-callback.html`);
+      mount.dispose();
+    });
+
+    it('a refused address is named as the form prints it', async () => {
+      const runComplete = vi.fn(async () => { throw new Error('redirect_uri mismatch'); });
+      const { mount, click, field, popup, bus } = await openForm(runComplete as never);
+      click({ action: 'connections-open-add' });
+      click({ action: 'connections-pick-vendor', vendor: 'quickbooks' });
+      field('name', 'quickbooks'); field('display_name', 'Our books');
+      field('auth.client_id', 'cid'); field('auth.client_secret', 'sec');
+      click({ action: 'connections-authorize-vendor', vendor: 'quickbooks' });
+      for (let i = 0; i < 6; i += 1) await flushAsync();
+      await comeBack(String(popup.location.href), HERE, bus.fire, { realmId: '1' });
+      await flushAsync(); await flushAsync();
+      expect(mount.getState().dialog.oauthError).toContain(`Register ${OAUTH_CLOUD_CALLBACK_URL} exactly`);
+      mount.dispose();
+    });
   });
 });
 

@@ -3,7 +3,9 @@ import { hostname } from 'node:os';
 import { withheldValuesOf } from '../situations/values-on-request.js';
 import { markPrivateSituationItems } from '../situations/model-projection.js';
 import { withBodyNumbers } from '../body-numbers-setting.js';
-import type { BatchAskRecord, ExecutionSource } from '@recued/contracts';
+import { createWorkEntityResolver } from '../work-entity-resolver.js';
+import { createProjectOf } from '../work-row-of.js';
+import type { BatchAskRecord, Commit, ExecutionSource } from '@recued/contracts';
 import { WORKFLOW_QUIET_SETTING } from '@recued/contracts';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import type { BatchApprovalCoordinator } from '../batch-approval.js';
@@ -15,7 +17,9 @@ import {
 } from '../composition/bin/wire-execute-deps.js';
 import { createSeededCatalogOperationProfileStore } from '../connection-operation-profile-boot.js';
 import { heldCheckpointDetails } from '../ask-card-held-op-details.js';
-import { calendarEventApprovalLabel } from '../held-calendar-labels.js';
+import { createRecordNowReader } from '../changed-since-written.js';
+import { calendarEventApprovalLabel, calendarEventNow } from '../held-calendar-labels.js';
+import { calendarsRead } from '../situations/calendars-read.js';
 import { resolveArgEditSchema } from '../preflight-arg-schema-resolver.js';
 import { buildResolverDeps } from '../composition/bin/wire-reception-inbox-deps.js';
 import { createFileRefDescriber, createFileViewResolverFromRegistry } from '../file-view-resolver.js';
@@ -43,17 +47,23 @@ import { createOwnerEmailConnection, createOwnerNotificationConnection, ownerEma
 import { createReminderMailReconciler } from '../reminders/mail-delivery-reconcile.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { MAIL_SENDER_CHECK_FIELD, storedSenderCheck, type MailCollection } from '../collections/mail/mail-collection.js';
+import { handleMailList } from '../collections/mail/enroll.js';
+import { materializeMailBody } from '../mail-body-read-handler.js';
 import { listMailFacts } from '../mail-facts/mail-fact-reads.js';
 import { createOwnerCheckSourceReader } from '../owner-check-sources.js';
+import { createStartingEmailReader } from '../starting-email.js';
+import { aiAutomationCaseOfRun } from '../ai-automation/run-case.js';
 import { createContactStopListStore } from '../storage/contact-stop-list-store.js';
 import { createOwnerCheckAiConfirmer, OWNER_CHECK_AI_CONFIRM_MANIFEST } from '../owner-check-ai-confirm.js';
 import { mailFactAiCallThrough, readMailFactAiEmail } from '../mail-facts/ai-pass.js';
 import { isAiPaused, isByokAllowedForBackground } from '../housekeeping/trust-store.js';
 import { createOwnerCheckPersonMailer } from '../owner-check-person-mail.js';
 import { runOwnerCheckRecipe } from '../owner-check-recipe.js';
-import type { PreflightResumer, TornSagaSweepResult } from '@recued/gateway';
+import { virusScanDepsOf } from '../file-virus-scan.js';
+import { describeCommitOperation, type PreflightResumer, type TornSagaSweepResult } from '@recued/gateway';
 import type { ServerPreflightResumer } from '../preflight-resumer.js';
 import { runTornSagaSweep } from '../saga-server-wiring.js';
+import { recipeToolTitle } from '../recipe-tool-name.js';
 import { createSellerCustomerAccessLifecycle } from '../seller/customer-access-lifecycle.js';
 import {
   runPermanentPassRepairAtBoot,
@@ -61,6 +71,9 @@ import {
 } from '../seller/permanent-pass-repair.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createDataRepairLedger } from '../storage/data-repair-ledger.js';
+import { createProactiveHistoryStore } from '../storage/proactive-history-store.js';
+import { createProactiveProposalStore } from '../storage/proactive-proposal-store.js';
+import { runOccasionTimesOnUtcRepairAtBoot, type OccasionTimesOnUtcBootResult } from '../situations/occasion-times-on-utc.js';
 import { gateCallLedgers } from '../storage/automation-gate-ledger-store.js';
 import {
   noticeWorkEntityTextDatesRepairAtBoot,
@@ -285,6 +298,7 @@ export interface ComposeExecutionContextOptions {
     | 'chatForwardedSenderIndexRef'
     // D-188 — the master pause flag feeds the op-admission gate's pause-deny.
     | 'serverState'
+    | 'goalsRef'
     // D-219 slice 9c — the chat substrate's boot hand-off for the owner-facing
     // execution-case offer. Published here because this composer is where the
     // notification block first exists.
@@ -313,6 +327,7 @@ export interface ComposeExecutionContextOptions {
     CollectionContext,
     | 'watcherDispatcher'
     | 'collectionRegistry'
+    | 'mailCheckerPins'
     | 'notificationDeps'
     | 'calendarStack'
     | 'channelDispatchers'
@@ -328,6 +343,8 @@ export interface ComposeExecutionContextOptions {
     | 'inboundFileCollection'
     | 'uploadStagingRegistry'
     | 'supervisionStack'
+    // D-348 slice 1 — the app's Forward and its list of an email's files, as recipe reads.
+    | 'mailStack'
   >;
   baseVault: Record<string, unknown>;
   lateBound: ExecutionLateBoundRefs;
@@ -338,10 +355,18 @@ export interface ExecutionContext {
   /** D-410 ruling 19 — where the listeners publish the AI's advice on the owner's asks, once they compose it; the
    *  notification block reads it through a getter when an ask is raised or answered. */
   publishAskAdvisor?: (advisor: import('../owner-ask-advice.js').OwnerAskAdvisor | undefined) => void;
+  /** D-410 §15.5 (2026-12-17) — where the listeners publish the line a messenger's ask carries (how many more of its
+   *  kind wait in Approvals), once they compose the asks' kinds; the block reads it as an ask goes. */
+  publishAskMessengerLine?: (line: ((ask_id: string) => Promise<string | undefined>) | undefined) => void;
+  /** The line as the block reads it (`askMessengerLine`): the same function, so a composed test reads what a messenger
+   *  is sent. */
+  askMessengerLine?: (ask_id: string) => Promise<string | undefined>;
   situationAccess?: import('../situations/access.js').SituationAccess;
   executorConfig: ServerExecutorConfig;
   executeDeps: ExecuteHandlerDeps;
   notificationBlock: NotificationBlock | undefined;
+  /** What a call is called for the owner, for the questions a restart raises (`describeCommitOperation`). */
+  describeCommit?: (commit: Commit) => string | null;
   /** D-287 follow-on — one torn-saga disclosure pass for boot recovery.
    *  Absent when the stores it reads are not all present. */
   sagaSweep?: () => Promise<TornSagaSweepResult>;
@@ -352,6 +377,9 @@ export interface ExecutionContext {
   /** The owner's notice for the dates the work-entity store repaired as it
    *  opened. Absent without the notifier and audit log it reports through. */
   workEntityTextDatesNotice?: () => Promise<WorkEntityTextDatesNoticeResult>;
+  /** D-407 slice 2 — the one-off move of the appointments kept on UTC to the owner's clock
+   *  (`occasion-times-on-utc.ts`), with its notice. Absent without the notifier and audit log it tells the owner through. */
+  occasionTimesOnUtcRepair?: () => Promise<OccasionTimesOnUtcBootResult>;
   /** D-319 — the one-time notice naming the recipes on a timer the update
    *  left switched off. Absent without the audit log it writes to or the dish
    *  store it reads; bound without a notifier, it waits and records nothing. */
@@ -445,6 +473,14 @@ export const composeExecutionContext = async (
   // each live handle in boot order so the chat tool getters keep the
   // same late-bound behavior they had in serve-entry.
   lateBound.publishCollectionRegistry(collection.collectionRegistry);
+  // 2026-12-25 — read as each call is made: what a commitment, a booking or a calendar event holds now
+  // (`changed-since-written.ts`).
+  const recordNow = createRecordNowReader(() => storage.workEntityStoreRef,
+    (slug, source_id) => calendarEventNow(collection.collectionRegistry, slug, source_id), {
+      shared: app.sharedStoreRef,
+      records: storage.recordsStore,
+      draft: (id, revision, meta) => lateBound.getExecuteDeps()?.mailDraftForApproval?.(id, revision, meta),
+    });
   const factContext = storage.workEntityStoreRef && storage.db
     ? (await import('../situations/asset-fact-context.js')).createAssetFactContextReader({ work: storage.workEntityStoreRef,
         snapshot: read => storage.db!.transaction(read)(),
@@ -460,6 +496,8 @@ export const composeExecutionContext = async (
         // D-338 — a day a caller names is read on the server's clock unless the chat gives its turn's,
         // and a model is told which items the Agenda keeps private.
         ...(collection.serverTimeZone ? { timeZone: collection.serverTimeZone } : {}),
+        // 2026-12-25 — and a read of a time says how current each connected calendar is, as `calendar.search` does.
+        calendars: () => calendarsRead(collection.collectionRegistry.list().filter(row => row.platform === 'calendar'), Date.now()),
         // D-339 slice 6 — a Body set to "AI reads the numbers only when you allow it" shows a model's
         // general reads the names of its readings and states, never their values.
         // Slice 12a: and the owner's chats their switch for a Body's numbers.
@@ -504,6 +542,11 @@ export const composeExecutionContext = async (
     () => app.crmRecordMirrorStoreRef,
     () => liveVendorRegistry(storage.localManifestStore),
   );
+
+  // D-234 § 234.3 — resolve at delivery time. A deep link opens the
+  // webclient at `<base>/#…`, so it needs an address whose root lands there.
+  const ownerSurfaceLink = (recipe_id: string): string | undefined =>
+    buildOwnerSurfaceLink(storage.publicAddress.baseUrl('root'))?.(recipe_id);
 
   const executorConfig = await composeExecutorConfig({
     // D-407 slice 3 (I4) — a recipe's or an MCP app's read is a model's copy too: an item the Agenda keeps
@@ -556,6 +599,43 @@ export const composeExecutionContext = async (
     cacheStore: app.cacheStore,
     cacheBlobs: app.cacheBlobs,
     serverInstanceId: storage.serverInstanceId,
+    // D-417 slice 2 — `core.storage.file.describe` / `core.mail.file-compose` read one stored file through the view the
+    // app and Chat read. Built per call: the file stores are assigned after this composer runs.
+    storedFiles: () => ({
+      views: createFileViewResolverFromRegistry(
+        collection.collectionRegistry, app.fileMetaStoreRef, app.fileSourceSyncStateRef,
+      ),
+      rootId: (id: string) => collection.inboundFileCollection?.attachmentLifecycle?.rootId(id) ?? id,
+    }),
+    // D-417 — `core.storage.file.scan` runs the scan recipes installed here, through these very runs once they exist.
+    virusScan: () => {
+      const executeDeps = lateBound.getExecuteDeps();
+      return executeDeps !== undefined && collection.inboundFileCollection !== undefined
+        ? virusScanDepsOf(executeDeps, collection.inboundFileCollection) : undefined;
+    },
+    // D-348 slice 1 — `core.mail.forward-compose` / `core.mail.attachments-read` read an email as the app's
+    // Forward and its attachment list do (`collection.mail.message.get` / `.attachments`), from the same deps.
+    ...(collection.mailStack ? (() => {
+      const mailStack = collection.mailStack;
+      const getIncarnation = (slug: string): string | null => mailStack.instances.getIncarnation?.('mail', slug) ?? null;
+      return {
+        mailMessageReads: {
+          message: {
+            getCollection: (slug: string) => collection.collectionRegistry.get('mail', slug) as MailCollection | undefined,
+            listMailInstances: () => handleMailList(mailStack.enrollDeps),
+            getIncarnation,
+            ...(app.cacheBlobs ? { blobs: app.cacheBlobs } : {}),
+            isPaused: () => app.serverState?.isPaused() ?? false,
+          },
+          attachments: {
+            registry: collection.collectionRegistry,
+            ...(app.annotationStoreRef ? { annotations: app.annotationStoreRef } : {}),
+            ...(app.cacheBlobs ? { blobs: app.cacheBlobs } : {}),
+            getIncarnation,
+          },
+        },
+      };
+    })() : {}),
     watcherDispatcher: collection.watcherDispatcher,
     collectionRegistry: collection.collectionRegistry,
     // D-192 remote byte-fetch — the recipe `data-file-read` + ai-* multimodal
@@ -623,6 +703,9 @@ export const composeExecutionContext = async (
       ? createGatedReadGrantResolver(app.contractStoreRef)
       : undefined,
     notificationChannelDispatchers: collection.channelDispatchers,
+    // A recipe's notice is signed with its name, as the owner knows it (2026-12-24).
+    notificationRecipeName: (recipe_id: string) => storage.recipeStore.get(recipe_id)?.metadata?.name,
+    ownerSurfaceLink,
     housekeepingState: app.housekeepingStateRef,
     engagementRateControlStore: app.engagementRateControlStoreRef,
     // ⛔ THE KERNEL GETS THE GUARDED SET. `wire-executor-config` spreads this
@@ -759,10 +842,6 @@ export const composeExecutionContext = async (
   // `/ask/<ask_id>` route serves the landing page (mounted in
   // `composeListeners`). (Hoisted above the messenger channel registry — see
   // there.)
-  // D-234 § 234.3 — the same resolver, per link. A deep link opens the
-  // webclient at `<base>/#…`, so it needs an address whose root lands there.
-  const ownerSurfaceLink = (recipe_id: string): string | undefined =>
-    buildOwnerSurfaceLink(storage.publicAddress.baseUrl('root'))?.(recipe_id);
   const emailChannel = app.connectionStoreRef && emailMailRpc
     ? composeEmailChannel({
         connectionStore: app.connectionStoreRef,
@@ -901,6 +980,10 @@ export const composeExecutionContext = async (
   app.warehouseBus?.subscribe('data.**', (event) => { void workflowStates.recordChanged(event); });
   // D-410 ruling 19 — the AI's advice on the owner's asks, published by the listeners (`publishAskAdvisor`).
   let askAdvisorRef: import('../owner-ask-advice.js').OwnerAskAdvisor | undefined;
+  // D-410 §15.5 (2026-12-17) — the line a messenger's ask carries, published by the listeners
+  // (`publishAskMessengerLine`). Unpublished, no ask carries one.
+  let askMessengerLineRef: ((ask_id: string) => Promise<string | undefined>) | undefined;
+  const askMessengerLine = async (ask_id: string): Promise<string | undefined> => askMessengerLineRef?.(ask_id);
   const executeDepsBundle = composeExecuteDeps({
     getAskAdvisor: () => askAdvisorRef,
     ...(app.isVaultUnlocked ? { isVaultUnlocked: app.isVaultUnlocked } : {}),
@@ -921,10 +1004,13 @@ export const composeExecutionContext = async (
     // public-address decision, so a deployment can never end up with a link on
     // one surface and not the other.
     askAnswerLink,
+    askMessengerLine,
     // D-234 § 234.3 — same resolver, same reason.
     ownerSurfaceLink,
+    ownerAppAddress: () => storage.publicAddress.baseUrl('root'),
     recipeStore: storage.recipeStore,
     recordsStore: storage.recordsStore,
+    readMailBody: (record) => (app.cacheBlobs ? materializeMailBody(record, app.cacheBlobs) : Promise.resolve(record.body_inline ?? null)),
     executorConfig,
     baseVault,
     serverInstanceId: storage.serverInstanceId,
@@ -967,6 +1053,8 @@ export const composeExecutionContext = async (
     workflows: storage.workflowStore,
     // D-410 ruling 23, step 23c — and their states.
     workflowStates,
+    // A project an AI names by the long id it searched for is the one the forms hold by its own.
+    ...(storage.workEntityStoreRef ? { projectOf: createProjectOf(createWorkEntityResolver(storage.workEntityStoreRef)) } : {}),
     // D-410 ruling 16, part 5c — and a colleague's yes: the asks a run waits on, and their answers, which the gate reads.
     ownerCheckPersonAsks: storage.ownerCheckPersonAskStore,
     // D-410 ruling 16, part 5c-2 — emailed to each colleague, from the mailbox the owner's own asks go out from.
@@ -1021,6 +1109,14 @@ export const composeExecutionContext = async (
         };
       },
     }),
+    // D-428 §5.3 — the email a run goes back to, and whether its sender is confirmed.
+    startingEmail: createStartingEmailReader({
+      registry: collection.collectionRegistry,
+      checkerPin: (address) => collection.mailCheckerPins?.get(address).state,
+      caseEmail: (case_id) => app.getAiAutomation?.()?.caseEmail(case_id),
+      caseOfRun: (run_id) => aiAutomationCaseOfRun(storage.runRecordLedgerStore, run_id),
+      writesOf: (record) => storage.runRecordLedgerStore.forRecord(record),
+    }),
     // D-410 slice 6 — the AI automation service, for a case's sender (bound by the listeners).
     getAiAutomation: () => app.getAiAutomation?.(),
     browserPasses: storage.browserPassStore,
@@ -1045,9 +1141,11 @@ export const composeExecutionContext = async (
     // D-336 (spec §52) — what a single held call changes, recorded with the hold so the ask
     // every channel receives says it: the card's own rows, over the installed catalogs.
     // The ask leaves Recued, so a secret-named field's value is hidden there.
-    heldCallDetails: (checkpoint, zone) => {
+    recordNow,
+    heldCallDetails: (checkpoint, zone, source) => {
       const installed = buildResolverDeps(storage.localManifestStore);
       return heldCheckpointDetails({
+        recordNow, manifest: (slug) => executorConfig.manifests.get(slug),
         resolveArgEditSchema: (id, args) => resolveArgEditSchema(id, args, installed),
         lookupRequestSchema: (id) => installed.lookupOperation(id)?.request_schema,
         rawOpOperationId: (catalogSlug, operation) =>
@@ -1059,11 +1157,11 @@ export const composeExecutionContext = async (
           app.fileMetaStoreRef,
           app.fileSourceSyncStateRef,
         )),
-      }, zone, checkpoint, { hideSecrets: true });
+      }, zone, checkpoint, { hideSecrets: true, source });
     },
     // D-336 (spec §52) — a recipe's held calendar change names its event as chat's does.
-    calendarEventLabel: (slug, source_id, zone) =>
-      calendarEventApprovalLabel(collection.collectionRegistry, slug, source_id, zone),
+    calendarEventLabel: (slug, source_id, zone, patch) =>
+      calendarEventApprovalLabel(collection.collectionRegistry, slug, source_id, zone, patch),
     // Document-toolkit — hand the inbound data.file collection to the cli
     // executor so an `output_capture` op (docling parse-in) lands its produced
     // file as a `tool_output` data.file and returns `result.file_ref`.
@@ -1094,6 +1192,8 @@ export const composeExecutionContext = async (
     ...(app.serverState
       ? { isServerPaused: (): boolean => app.serverState!.isPaused() }
       : {}),
+    // D-419 slice 3 — read live: the listeners compose the goals after this.
+    goalWorks: (goal_id) => app.goalsRef?.current?.tools.works(goal_id),
     // D-202 task 4a — the persisted Switch A/B quality kill-switch reader, so the
     // gateway's ask-branch can skip a per-artifact review for a quality-delegated
     // `(recipe, op)`. Read live per dispatch off the same server-state store the
@@ -1219,12 +1319,15 @@ export const composeExecutionContext = async (
 
   return {
     publishAskAdvisor: (advisor) => { askAdvisorRef = advisor; },
+    publishAskMessengerLine: (line) => { askMessengerLineRef = line; },
+    askMessengerLine,
     executorConfig,
     executeDeps,
     ...(situationAccess ? { situationAccess } : {}),
     notificationBlock: executeDepsBundle.notificationBlock,
     getBatch: executeDepsBundle.getBatch,
     reconcileOpenBatch: executeDepsBundle.reconcileOpenBatch,
+    describeCommit: (commit) => describeCommitOperation(commit, slug => executorConfig.manifests.get(slug) ?? undefined),
     // D-287 follow-on — the torn-saga boot sweep, PRE-BOUND HERE because this
     // is the one layer holding all five things it reads: the audit log (failed
     // anchors), the commit log, the annotation store (answered runs), the
@@ -1247,6 +1350,7 @@ export const composeExecutionContext = async (
             listOpenAsks: () => block.listOpenAsks(),
             // `?? undefined` — the map answers `null`, the seam takes `undefined`.
             getManifest: (slug) => executorConfig.manifests.get(slug) ?? undefined,
+            recipeTitle: (recipe_id) => recipeToolTitle(storage.recipeStore, recipe_id),
             log: (message) => { console.warn(message); },
           });
         })(),
@@ -1297,6 +1401,26 @@ export const composeExecutionContext = async (
           const auditLog = storage.auditLog;
           return () => noticeWorkEntityTextDatesRepairAtBoot({
             ledger: createDataRepairLedger(storage.db),
+            auditLog,
+            notifier,
+            now: () => Date.now(),
+          });
+        })(),
+      }
+      : {}),
+    // D-407 slice 2 — the appointments a chat or an AI app kept on UTC, on the owner's clock again, once. ⛔ Bound only
+    // with the notifier: a time that moves is told, so it waits for a boot that can.
+    ...(executeDepsBundle.notificationBlock && storage.auditLog && collection.serverTimeZone
+      ? {
+        occasionTimesOnUtcRepair: (() => {
+          const notifier = executeDepsBundle.notificationBlock;
+          const auditLog = storage.auditLog;
+          const timeZone = collection.serverTimeZone;
+          return () => runOccasionTimesOnUtcRepairAtBoot({
+            db: storage.db,
+            ledger: createDataRepairLedger(storage.db),
+            history: createProactiveHistoryStore(storage.db, createProactiveProposalStore(storage.db)),
+            timeZone,
             auditLog,
             notifier,
             now: () => Date.now(),

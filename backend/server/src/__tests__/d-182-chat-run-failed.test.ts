@@ -43,6 +43,16 @@ describe('a failed run in chat carries what it needed as fixes', () => {
     expect(JSON.stringify((r as { result: unknown }).result)).not.toContain('rg-catalog');
   });
 
+  // 2026-12-24 — a loop goes on past an item that failed, so the run went through: OpenCode was switched off, every
+  // issue failed for it, and the answer offered nothing.
+  it('from a run that went through, past items that needed it', () => {
+    const past = { ...need, went_on: true as const };
+    const r = wrapRecipeRunResult(resp({ success: true, run_needs: [past] }));
+    expect(r).toMatchObject({ ok: true, fixes: [{ kind: 'run_need', need: past }] });
+    expect(r.ok && r.run_failed).toBeUndefined();
+    expect(JSON.stringify((r as { result: unknown }).result)).not.toContain('rg-catalog');
+  });
+
   it('none when the run needed nothing', () => {
     const r = wrapRecipeRunResult(resp({ success: false, errors: [{ code: 'NETWORK_ERROR', message: 'x' }] as never }));
     expect('fixes' in r).toBe(false);

@@ -6,7 +6,7 @@ type AddressUsesFixture={
  links_now:{app:string;answers:string};
  registered_webhooks:number;
 };
-type StatusFixture={calls:Array<{method:string;args:unknown}>;failList:boolean;refuse:string|null;blocked:boolean};
+type StatusFixture={calls:Array<{method:string;args:unknown}>;failList:boolean;failAddresses:boolean;refuse:string|null;blocked:boolean};
 declare global{interface Window{__hostnameStatus:StatusFixture}}
 const panel=(p:Page)=>p.locator('[data-recued-hostnames-panel]');
 const at=(p:Page,name:string)=>panel(p).locator(`[data-recued-hostnames-${name}]`);
@@ -14,10 +14,10 @@ const select=(p:Page,use='reception')=>panel(p).locator(`[data-recued-hostnames-
 const press=async(target:Locator)=>{await target.focus();await target.press('Enter');};
 const release=(p:Page,method:string)=>p.evaluate(method=>window.__app.releaseRpcResponses?.(method),method);
 const calls=(p:Page)=>p.evaluate(()=>window.__hostnameStatus.calls);
-const open=async(p:Page,width:number,failList=false)=>{
- await p.setViewportSize({width,height:900});await p.addInitScript(failList=>{
-  const state:StatusFixture={calls:[],failList,refuse:null,blocked:false};window.__hostnameStatus=state;
-  const row={hostname_id:'fixture-host',hostname:'fixture.example.test',cert_source:'byo_external',verification_method:'dns_txt',ownership_status:'verified',listener_ports:[443],ddns_managed:false,enabled:true,tls_topology:'server_terminated'};
+const open=async(p:Page,width:number,failure?:'list'|'addresses')=>{
+ await p.setViewportSize({width,height:900});await p.addInitScript(failure=>{
+  const state:StatusFixture={calls:[],failList:failure==='list',failAddresses:failure==='addresses',refuse:null,blocked:false};window.__hostnameStatus=state;
+  const row={hostname_id:'fixture-host',cert_expires_at:Date.now()+3*86400000,hostname:'fixture.example.test',cert_source:'byo_external',verification_method:'dns_txt',ownership_status:'verified',listener_ports:[443],ddns_managed:false,enabled:true,tls_topology:'server_terminated'};
   let enabled=true;let response:AddressUsesFixture={uses:['webhooks','reception','customer_access'].map(use=>({use,source:'owner',hostname:row.hostname,base_url:'https://'+row.hostname})),choices:[row.hostname,'other.example.test'].map(hostname=>({hostname,base_url:'https://'+hostname})),links_now:{app:'https://'+row.hostname,answers:'https://'+row.hostname},registered_webhooks:4};
   Object.assign(window,{__connectionsFixture:async(method:string,args:any)=>{
    if(method==='collection.hostname.list')return state.failList?{error:{code:'UNAVAILABLE',message:'Your names could not be checked.'}}:{result:{hostnames:[row]}};
@@ -25,15 +25,25 @@ const open=async(p:Page,width:number,failList=false)=>{
    if(method==='tls_domain.list')return{result:{entries:[]}};
    if(method==='pro_convenience.status')return{result:{entitlement:'entitled',publisher_handle:'alice',ddns_hostname:state.blocked?'alice.recued.cloud':'alice.recued.net',items:{handle:{state:'active'},ddns:{state:'active'},acme:{state:'active'}}}};
    if(method==='ddns.status')return{result:{enabled}};
-   if(method==='collection.hostname.addressUses')return{result:structuredClone(response)};
+   if(method==='collection.hostname.addressUses'){
+    if(state.failAddresses)return{error:{code:'UNAVAILABLE',message:'Addresses could not be checked.'}};
+    return{result:structuredClone(response)};
+   }
    if(['ddns.setEnabled','collection.hostname.setAddressUse'].includes(method)){
     state.calls.push({method,args:structuredClone(args)});if(state.refuse===method)return{error:{code:'UNAVAILABLE',message:'The address change could not be saved.'}};
     if(method==='ddns.setEnabled'){enabled=args.enabled;return{result:{enabled}};}
     response={...response,uses:response.uses.map(u=>u.use===args.use?{...u,hostname:args.hostname,base_url:args.hostname===null?null:'https://'+args.hostname}:u)};return{result:structuredClone(response)};
    }
+   if(method==='collection.hostname.setProgram'){state.calls.push({method,args:structuredClone(args)});return{result:{hostname:{...row,program_port:args.port},public_port:{port:443,listening:true}}};}
    return undefined;
   }});
- },failList);await p.goto(`${HARNESS_URL}?settle_reads=1#settings/server/hostnames`);await p.waitForFunction(()=>window.__app?.ready===true);if(failList)await expect(at(p,'error').first()).toBeVisible();else await expect(at(p,'row')).toBeVisible();await expect(at(p,'ddns-toggle')).toBeVisible();await expect(select(p)).toBeVisible();
+ },failure);
+ await p.goto(`${HARNESS_URL}?settle_reads=1#settings/server/hostnames`);
+ await p.waitForFunction(()=>window.__app?.ready===true);
+ if(failure==='list')await expect(at(p,'error').first()).toBeVisible();
+ else await expect(at(p,'row')).toBeVisible();
+ await expect(at(p,'ddns-toggle')).toBeVisible();
+ await expect(failure==='addresses'?at(p,'address-error'):select(p)).toBeVisible();
 };
 const errors=new WeakMap<Page,string[]>();test.beforeEach(({page})=>{const e:string[]=[];errors.set(page,e);page.on('pageerror',x=>e.push(x.message));});test.afterEach(({page})=>{expect(errors.get(page)).toEqual([]);});
 for(const width of[390,1280]){
@@ -44,7 +54,7 @@ for(const width of[390,1280]){
   await open(page,width);await select(page,'webhooks').focus();await select(page,'webhooks').selectOption('other.example.test');await expect(at(page,'address-cancel-btn')).toBeFocused();await expect(at(page,'address-confirm')).toContainText('4 webhooks');await at(page,'address-cancel-btn').press('Enter');await expect(select(page,'webhooks')).toBeFocused();expect(await calls(page)).toEqual([]);
  });
  test(`Hostnames failed inventory stays distinct from an empty registry at ${width}px`,async({page})=>{
-  await open(page,width,true);await expect(at(page,'empty')).toHaveCount(0);await page.evaluate(()=>{window.__hostnameStatus.failList=false;window.__app.setHash('#chat');});await expect(panel(page)).toHaveCount(0);await page.evaluate(()=>window.__app.setHash('#settings/server/hostnames'));await expect(at(page,'row')).toBeVisible();await expect(at(page,'error')).toHaveCount(0);expect(await calls(page)).toEqual([]);
+  await open(page,width,'list');await expect(at(page,'empty')).toHaveCount(0);await page.evaluate(()=>{window.__hostnameStatus.failList=false;window.__app.setHash('#chat');});await expect(panel(page)).toHaveCount(0);await page.evaluate(()=>window.__app.setHash('#settings/server/hostnames'));await expect(at(page,'row')).toBeVisible();await expect(at(page,'error')).toHaveCount(0);expect(await calls(page)).toEqual([]);
  });
  test(`Hostnames DDNS refusal retains a keyboard retry and outside focus at ${width}px`,async({page})=>{
   await open(page,width);await page.evaluate(()=>{window.__hostnameStatus.refuse='ddns.setEnabled';window.__app.holdRpcResponses?.('ddns.setEnabled');});await press(at(page,'ddns-toggle'));await release(page,'ddns.setEnabled');await expect(at(page,'ddns-error')).toBeVisible();await expect(at(page,'ddns-toggle')).toBeFocused();
@@ -74,3 +84,106 @@ for(const width of[390,1280]){
  });
 
 }
+
+for (const width of [390, 1280]) {
+  test(`A name is led to another program by keyboard alone at ${width}px`, async ({ page, browserName }) => {
+    await open(page, width);
+    await press(at(page, 'program-open'));
+    const form = at(page, 'program-form');
+    const recued = form.getByRole('radio', { name: 'Recued', exact: true });
+    const other = form.getByRole('radio', { name: 'Another program on the computer Recued runs on' });
+    await expect(other).toBeEnabled();
+    await recued.focus();
+    await page.keyboard.press('ArrowDown');
+    // The choice draws the form again: the focus stays on what was chosen.
+    await expect(other).toBeChecked();
+    await expect(other).toBeFocused();
+    await expect(form.getByRole('alert')).toContainText('Opening another program there stops them');
+    await page.keyboard.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
+    const port = form.getByRole('textbox', { name: 'The port of that program' });
+    await expect(port).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(form.getByText('Enter the port of the program: a number from 1 to 65535.')).toBeVisible();
+    await expect(port).toBeFocused();
+    await page.keyboard.type('8791');
+    await expect(form.getByText('Enter the port of the program')).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect(form).toHaveCount(0);
+    await expect(at(page, 'row')).toContainText('Opens the program on port 8791');
+    expect(await calls(page)).toEqual([
+      { method: 'collection.hostname.setProgram', args: { hostname: 'fixture.example.test', port: 8791 } },
+    ]);
+  });
+}
+
+test('Hostnames retries an unknown impact without losing a pending switch-off or its focus', async ({ page }) => {
+  await open(page, 390, 'addresses');
+  await at(page, 'update-open').click();
+  const form = at(page, 'update-form');
+  const enabled = form.getByRole('checkbox', { name: 'Enabled', exact: true });
+  await enabled.uncheck();
+  const original = await enabled.elementHandle();
+  await expect(form.getByRole('alert')).toContainText('Could not check');
+  await page.evaluate(() => {
+    window.__hostnameStatus.failAddresses = false;
+    window.__app.holdRpcResponses?.('collection.hostname.addressUses');
+  });
+  await press(form.getByRole('button', { name: 'Retry' }));
+  await expect(form.getByRole('status')).toBeFocused();
+  await enabled.focus();
+  await release(page, 'collection.hostname.addressUses');
+  await expect(form.getByRole('alert')).toContainText('Reception links');
+  await expect(enabled).not.toBeChecked();
+  expect(await original!.evaluate(node => node.isConnected && node === document.activeElement)).toBe(true);
+  expect(await calls(page)).toEqual([]);
+});
+
+test('Hostnames checks dependencies in place before removal, even after repeated failures', async ({ page }) => {
+  await open(page, 1280, 'addresses');
+  await at(page, 'remove-open').click();
+  const review = at(page, 'remove-confirm-panel');
+  const retry = review.getByRole('button', { name: 'Retry' });
+  await press(retry);
+  await expect(retry).toBeFocused();
+  await page.evaluate(() => { window.__hostnameStatus.failAddresses = false; });
+  await retry.press('Enter');
+  await expect(review.getByRole('alert')).toBeFocused();
+  await expect(review.getByRole('alert')).toContainText('Removing it stops them');
+  await at(page, 'remove-cancel').click();
+  expect(await calls(page)).toEqual([]);
+});
+
+test('Hostnames search reaches the exact service and returns there from linked settings with an unsaved draft', async ({ page, browserName }) => {
+  await open(page, 390);
+  await at(page, 'add-open').click();
+  const draft = panel(page).locator('[data-recued-hostnames-add-field="hostname"]');
+  await draft.fill('draft.example.test');
+  const original = await draft.elementHandle();
+  await panel(page).getByRole('link', { name: 'Review certificates' }).press('Enter');
+  await expect(page.locator('[data-recued-settings-found="certificates"]')).toBeFocused();
+  await page.goBack();
+  await expect(page).toHaveURL(/#settings\/server\/hostnames$/);
+  await expect(panel(page)).toBeFocused();
+  expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  for (const [query, use] of [
+    ['webhook address', 'webhooks'], ['customer access', 'customer_access'], ['Reception links', 'reception'],
+  ]) {
+    await search.fill(query);
+    await search.press('Enter');
+    await expect(panel(page).locator(`[data-recued-hostnames-address-use="${use}"]`)).toBeFocused();
+    await page.keyboard.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
+    await expect(select(page, use)).toBeFocused();
+  }
+  for (const [name, id] of [['Review certificates', 'certificates'], ['Connect a domain', 'custom-domains']]) {
+    const link = panel(page).getByRole('link', { name });
+    await expect(link).toHaveAttribute('href', `#settings/server/find/${id}`);
+    await link.press('Enter');
+    await expect(page.locator(`[data-recued-settings-found="${id}"]`)).toBeFocused();
+    await page.goBack();
+    await expect(page.locator('[data-recued-settings-found="reception-links"]')).toBeFocused();
+    await expect(draft).toHaveValue('draft.example.test');
+  }
+  expect(await calls(page)).toEqual([]);
+});

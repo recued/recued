@@ -61,6 +61,7 @@ const IN_USE: ReadonlyArray<[table: string, clause: string]> = [
   // D-410 slice 12g, its second part, its third step — a comment case's comment still waiting for its pass.
   ['ai_automation_comments', "EXISTS (SELECT 1 FROM ai_automation_cases c JOIN ai_automation_comments m ON m.case_id = c.case_id WHERE c.chat_session_id = s.session_id AND m.state = 'waiting')"],
   // D-410 slice 4a — a case waiting on its customer, whose reminder or close is still to come.
+  ['ai_automation_case_steps', 'EXISTS (SELECT 1 FROM ai_automation_cases c JOIN ai_automation_case_steps f ON f.case_id = c.case_id WHERE c.chat_session_id=s.session_id)'],
   ['ai_automation_cases', 'EXISTS (SELECT 1 FROM ai_automation_cases c WHERE c.chat_session_id = s.session_id AND c.timer_at IS NOT NULL)'],
   ['record_chats', 'EXISTS (SELECT 1 FROM record_chats x WHERE x.chat_session_id = s.session_id)'],
 ];

@@ -308,7 +308,7 @@ describe('discover-panel — server search', () => {
     const panel = mountDiscoverPanel(baseOpts(host, search, { install: { label: 'Install', run } }));
     await panel.whenIdle();
     await panel.clickInstall('local-only');
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ id: 'local-only' }));
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ id: 'local-only' }), expect.any(Function));
     panel.dispose();
   });
 
@@ -546,7 +546,7 @@ describe('recipe-discovery — server search', () => {
     dispose();
   });
 
-  it('renders no dead `type` filter group', async () => {
+  it('offers useful tags from the server without decision numbers or a dead type group', async () => {
     const host = makeEl('div');
     const search = vi.fn(async (): Promise<DiscoverSearchOutcome<CatalogRecipeRow>> => ({
       status: 'ok',
@@ -555,7 +555,8 @@ describe('recipe-discovery — server search', () => {
         total: 1, totalPages: 1, page: 1,
         // The server would never emit a `type` facet; assert the client wouldn't
         // render one even if a stale payload did.
-        facets: { platform: [{ value: 'hubspot', count: 1 }], type: [{ value: 'action', count: 1 }], tag: [{ value: 'sales', count: 1 }] },
+        facets: { platform: [{ value: 'hubspot', count: 1 }], type: [{ value: 'action', count: 1 }],
+          tag: ['d-196', 'sales', 'd1'].map(value => ({ value, count: 1 })) },
       },
     }));
     const { panel, dispose } = mountRecipeDiscovery({
@@ -572,6 +573,8 @@ describe('recipe-discovery — server search', () => {
     const facetKeys = new Set(chips.map((c: any) => c.getAttribute('data-facet')));
     expect(facetKeys.has('type')).toBe(false);
     expect(facetKeys.has('platform')).toBe(true);
+    expect(chips.filter(chip => chip.getAttribute('data-facet') === 'tag').map(chip => chip.getAttribute('data-value')))
+      .toEqual(['sales', 'd1']);
     dispose();
   });
 });
@@ -613,7 +616,11 @@ describe('pack-discovery — Installed only actually filters', () => {
         ],
         // A marketplace pack absent from `packs[]` entirely — the one case a
         // corpus scan cannot find, so it must be synthesized.
-        installed_versions: [{ slug: 'mkt-owned', version: 7 }],
+        installed_versions: [
+          { slug: 'mkt-owned', version: 7 },
+          // D-418 — made from an MCP server's tools: only the server knows its name.
+          { slug: 'mcp-1f', version: 1, name: 'Team notes', description: 'Made from your server.' },
+        ],
       }),
       search: search as never,
       fetchVersions: vi.fn(async () => ({ status: 'ok' as const, versions: new Map() })),
@@ -626,11 +633,16 @@ describe('pack-discovery — Installed only actually filters', () => {
     await panel.whenIdle();
 
     expect(cardIds(host).sort()).toEqual(
-      ['mkt-owned', 'owned', 'owned-other-version'],
+      ['mcp-1f', 'mkt-owned', 'owned', 'owned-other-version'],
     );
-    // The count is the whole point of the complaint: it read 4 (the corpus),
-    // not 3 (what you own).
-    expect(panel.getTotal()).toBe(3);
+    const textOf = (el: any): string => [el.textContent, ...el.children.map(textOf)].join('\n');
+    const shown = textOf(host);
+    expect(shown).toContain('Team notes');
+    expect(shown).toContain('Made from your server.');
+    expect(shown).not.toContain('mcp-1f');
+    // The count is the whole point of the complaint: it read the corpus,
+    // not the 4 you own.
+    expect(panel.getTotal()).toBe(4);
     // ⛔ And the marketplace is not consulted for a filtered page — the roster is
     // the complete answer, so a network round-trip here would be both wasted and
     // wrong (the marketplace cannot know what THIS server has installed).

@@ -46,6 +46,8 @@ import {
   type SellerSettingsUpdateResponse,
   type SellerStripeSynchronizeRequest,
   type SellerStripeSynchronizeResponse,
+  type SellerProviderImportRequest,
+  type SellerProviderImportResponse,
   type SellerProviderTierSynchronizeRequest,
   type SellerProviderTierSynchronizeResponse,
   type ServerRpcRegistry,
@@ -75,6 +77,8 @@ import {
 import {
   SellerProviderTierSynchronizationError,
   synchronizeSellerProviderTiers as synchronizeProviderTiers,
+  importSellerProviderTiers as importProviderTiers,
+  type SynchronizeSellerProviderTiersDeps,
   type SellerProviderTierProvider,
 } from './seller/provider-tier-sync.js';
 import {
@@ -118,7 +122,8 @@ export type SellerOverviewMethods =
   | 'server.seller.bulkAdjustManualTierCustomers'
   | 'server.seller.reapplyManualTier'
   | 'server.seller.synchronizeStripeEntitlements'
-  | 'server.seller.synchronizeProviderTiers';
+  | 'server.seller.synchronizeProviderTiers'
+  | 'server.seller.importProviderTiers';
 
 export interface SellerOverviewHandlerDeps {
   readonly sellerStore: SellerStore;
@@ -524,25 +529,27 @@ const readLlmGateway = (
   }
 };
 
+const importConnections = (provider: SellerProviderTierProvider): NonNullable<SellerOverview['provider_import_connections']> =>
+  Object.fromEntries(SELLER_PROVIDERS.map(({ source }) => {
+    try {
+      return [source, provider.listConnections(source).map(({ name, display_name }) => ({ name, display_name }))];
+    } catch {
+      return [source, []];
+    }
+  }));
+
 const buildReadiness = (
   settings: SellerOverview['settings'],
   llm_gateway: SellerOverviewLlmGateway,
   senderReady: boolean,
-  tierProvider: SellerProviderTierProvider | undefined,
+  connections: SellerOverview['provider_import_connections'],
 ): SellerOverviewReadinessItem[] => {
   // One readiness row per registry provider, all off the one seam: a row is
   // `not_wired` when the seam is absent, `needs_setup` until a connection of
   // that vendor is bound to its seller catalog with the tier-identity read
   // granted, `ready` after.
   const providerReadiness = (spec: SellerProviderSpec): SellerOverviewReadinessItem => {
-    let count: number | null = null;
-    if (tierProvider !== undefined) {
-      try {
-        count = tierProvider.listConnections(spec.source).length;
-      } catch {
-        count = 0;
-      }
-    }
+    const count = connections ? (connections[spec.source]?.length ?? 0) : null;
     const identity = spec.tier_identity === 'entitlement_feature' ? 'entitlement read' : 'product read';
     return {
       key: spec.readiness_key,
@@ -579,7 +586,7 @@ const buildReadiness = (
   {
     key: 'llm_gateway',
     state: llm_gateway.configured ? 'ready' : 'needs_setup',
-    label: 'LLM gateway route',
+    label: 'OpenAI-compatible chat',
     // The `state` tracks route SETUP only — a free door (customer service,
     // booking, internal tooling) is fully ready with a configured route and no
     // acknowledgment (I-6). The paid-access acknowledgment is surfaced here in
@@ -590,8 +597,8 @@ const buildReadiness = (
         ? `Gateway route ${llm_gateway.default_route} is configured; paid access is acknowledged.`
         : `Gateway route ${llm_gateway.default_route} is configured. Selling PAID OpenAI-compatible chat also needs the one-time route-rights acknowledgment below; free access needs none.`
       : llm_gateway.config_readable
-        ? 'Configure an llm_gateway route in Settings -> AI / Models before selling OpenAI-compatible chat.'
-        : 'Unlock or wire Settings -> AI / Models to inspect the llm_gateway route.',
+        ? 'In the server settings, choose where OpenAI-compatible chat requests go.'
+        : 'Recued could not read the server settings to check where chat requests go.',
     href: '#settings/ai-models',
   },
   ];
@@ -625,7 +632,12 @@ export const buildSellerOverview = (
     settings.sender_mail_instance_id,
   );
 
+  const connections = deps.contractStore && deps.providerTierProvider
+    ? importConnections(deps.providerTierProvider) : undefined;
   return {
+    provider_import_connections: connections ?? {},
+    supports_manual_tier_intent: true,
+    supports_settings_compare: true,
     settings,
     tiers,
     customers,
@@ -642,7 +654,7 @@ export const buildSellerOverview = (
       settings,
       llm_gateway,
       senderReady,
-      deps.providerTierProvider,
+      connections,
     ),
     llm_gateway,
     offers,
@@ -880,27 +892,26 @@ export const updateSellerSettings = (
     throw badSellerRequest(method, 'args must be an object');
   }
   const badRequest = (message: string) => badSellerRequest(method, message);
-  const default_grace_hours = optionalNonNegativeInteger(
-    request,
-    'default_grace_hours',
-    badRequest,
-  );
-  const sender_mail_instance_id = optionalStringOrNullField(
-    request,
-    'sender_mail_instance_id',
-    badRequest,
-  );
-  const status_policy_json = optionalRecordField(
-    request,
-    'status_policy_json',
-    badRequest,
-  );
-  const email_policy_json = optionalRecordField(
-    request,
-    'email_policy_json',
-    badRequest,
-  );
+  const patch = (args: Record<string, unknown>) => ({
+    default_grace_hours: optionalNonNegativeInteger(args, 'default_grace_hours', badRequest),
+    sender_mail_instance_id: optionalStringOrNullField(args, 'sender_mail_instance_id', badRequest),
+    status_policy_json: optionalRecordField(args, 'status_policy_json', badRequest),
+    email_policy_json: optionalRecordField(args, 'email_policy_json', badRequest),
+  });
+  const changes = patch(request);
+  let expected: SellerSettingsUpdateRequest['expected'];
+  const prior = request.expected;
+  if (prior !== undefined) {
+    if (!isRecord(prior)) throw badRequest('expected must be an object');
+    const keys = Object.keys(changes).filter(key => request[key] !== undefined);
+    if (!keys.length || Object.keys(prior).length !== keys.length
+      || keys.some(key => !Object.hasOwn(prior, key) || prior[key] === undefined)) {
+      throw badRequest('expected must contain the previous value of each edited setting');
+    }
+    expected = patch(prior);
+  }
 
+  const { sender_mail_instance_id } = changes;
   if (
     sender_mail_instance_id !== undefined
     && sender_mail_instance_id !== null
@@ -913,10 +924,8 @@ export const updateSellerSettings = (
 
   try {
     const settings = deps.sellerStore.upsertSettings({
-      ...(default_grace_hours !== undefined ? { default_grace_hours } : {}),
-      ...(sender_mail_instance_id !== undefined ? { sender_mail_instance_id } : {}),
-      ...(status_policy_json !== undefined ? { status_policy_json } : {}),
-      ...(email_policy_json !== undefined ? { email_policy_json } : {}),
+      ...changes,
+      ...(expected ? { expected } : {}),
       now: deps.now?.() ?? Date.now(),
     });
     return {
@@ -925,6 +934,9 @@ export const updateSellerSettings = (
     };
   } catch (error) {
     if (error instanceof RpcError) throw error;
+    if (error instanceof SellerStoreConflictError) {
+      throw new RpcError('conflict', 'Seller defaults changed. Review the current settings.', 409, method);
+    }
     if (error instanceof SellerStoreValidationError) {
       throw new RpcError(
         'bad_request',
@@ -1053,6 +1065,10 @@ export const upsertSellerManualTier = (
     throw badManualTierRequest('args must be an object');
   }
 
+  const { intent } = request;
+  if (intent !== undefined && intent !== 'create' && intent !== 'edit') {
+    throw badManualTierRequest('intent must be create or edit');
+  }
   const usage_policy_json = optionalRecordField(request, 'usage_policy_json');
   const pass_duration_seconds = optionalNonNegativeIntegerOrNull(
     request,
@@ -1076,6 +1092,7 @@ export const upsertSellerManualTier = (
 
   try {
     const tier = deps.sellerStore.upsertTier({
+      ...(intent ? { intent } : {}),
       tier_id: requiredStringField(request, 'tier_id'),
       door_id: requiredStringField(request, 'door_id'),
       lifecycle_source: 'manual',
@@ -1681,16 +1698,11 @@ export const synchronizeSellerStripeEntitlements = async (
   }
 };
 
-/** D-196 consolidation — the ONE owner-clicked tier seed for every provider.
- *  Same error mapping as the Stripe alias above; a different METHOD so an
- *  older server rejects it outright rather than minting Stripe tiers for a
- *  Paddle request. */
-export const synchronizeSellerProviderTiers = async (
+async function runProviderOperation<T>(
   deps: SellerOverviewHandlerDeps,
-  request: SellerProviderTierSynchronizeRequest,
-  client: WsClient,
-): Promise<SellerProviderTierSynchronizeResponse> => {
-  const method = SELLER_PROVIDER_TIERS_SYNCHRONIZE_METHOD;
+  method: typeof SELLER_PROVIDER_TIERS_SYNCHRONIZE_METHOD | 'server.seller.importProviderTiers',
+  action: (ready: SynchronizeSellerProviderTiersDeps) => Promise<T>,
+): Promise<T> {
   if (!deps.contractStore || !deps.providerTierProvider) {
     throw new RpcError(
       'not_configured',
@@ -1700,20 +1712,15 @@ export const synchronizeSellerProviderTiers = async (
     );
   }
   try {
-    const result = await synchronizeProviderTiers(
-      {
-        sellerStore: deps.sellerStore,
-        contractStore: deps.contractStore,
-        provider: deps.providerTierProvider,
-        ...(deps.now ? { now: deps.now } : {}),
-        ...(deps.newTierId ? { newTierId: deps.newTierId } : {}),
-        ...(deps.newContractId ? { newContractId: deps.newContractId } : {}),
-        mintedBy: deps.mintedBy ?? 'server:seller:provider-tier-sync',
-      },
-      request,
-      stripeSyncExecutionSource(client),
-    );
-    return { ...result, overview: buildSellerOverview(deps) };
+    return await action({
+      sellerStore: deps.sellerStore,
+      contractStore: deps.contractStore,
+      provider: deps.providerTierProvider,
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.newTierId ? { newTierId: deps.newTierId } : {}),
+      ...(deps.newContractId ? { newContractId: deps.newContractId } : {}),
+      mintedBy: deps.mintedBy ?? 'server:seller:provider-tier-sync',
+    });
   } catch (error) {
     if (!(error instanceof SellerProviderTierSynchronizationError)) throw error;
     const status = error.kind === 'bad_request'
@@ -1732,6 +1739,26 @@ export const synchronizeSellerProviderTiers = async (
         : error.kind;
     throw new RpcError(code, `${method}: ${error.message}`, status, method);
   }
+}
+
+export const synchronizeSellerProviderTiers = async (
+  deps: SellerOverviewHandlerDeps,
+  request: SellerProviderTierSynchronizeRequest,
+  client: WsClient,
+): Promise<SellerProviderTierSynchronizeResponse> => {
+  const result = await runProviderOperation(deps, SELLER_PROVIDER_TIERS_SYNCHRONIZE_METHOD,
+    ready => synchronizeProviderTiers(ready, request, stripeSyncExecutionSource(client)));
+  return { ...result, overview: buildSellerOverview(deps) };
+};
+
+export const importSellerProviderTiers = async (
+  deps: SellerOverviewHandlerDeps,
+  request: SellerProviderImportRequest,
+  client: WsClient,
+): Promise<SellerProviderImportResponse> => {
+  const result = await runProviderOperation(deps, 'server.seller.importProviderTiers',
+    ready => importProviderTiers(ready, request, stripeSyncExecutionSource(client)));
+  return 'phase' in result ? result : { phase: 'applied', ...result, overview: buildSellerOverview(deps) };
 };
 
 export const makeSellerOverviewHandlers = (
@@ -1758,6 +1785,7 @@ export const makeSellerOverviewHandlers = (
       'server.seller.reapplyManualTier',
       'server.seller.synchronizeStripeEntitlements',
       'server.seller.synchronizeProviderTiers',
+      'server.seller.importProviderTiers',
     ],
     handlers: {
       'server.seller.getOverview': async () => buildSellerOverview(deps),
@@ -1793,6 +1821,8 @@ export const makeSellerOverviewHandlers = (
         reapplySellerManualTier(deps, request),
       'server.seller.synchronizeStripeEntitlements': async (request, client) =>
         synchronizeSellerStripeEntitlements(deps, request, client),
+      'server.seller.importProviderTiers': (request, client) =>
+        importSellerProviderTiers(deps, request, client),
       'server.seller.synchronizeProviderTiers': async (request, client) =>
         synchronizeSellerProviderTiers(deps, request, client),
     },

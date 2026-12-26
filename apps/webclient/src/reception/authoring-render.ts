@@ -127,6 +127,9 @@ export const AUTHORING_FORM_ACTIONS = [
   'reception-form-cancel',
   'reception-form-close-preview',
   'reception-form-retry-targets',
+  'reception-form-check-page',
+  'reception-form-use-saved',
+  'reception-form-keep-mine',
 ] as const;
 
 export type AuthoringFormAction = (typeof AUTHORING_FORM_ACTIONS)[number];
@@ -244,7 +247,7 @@ const renderTextField = (f: AuthoringTextField): string => {
 const renderNumberField = (f: AuthoringNumberField): string => {
   const { labelHtml, helpHtml } = fieldChrome({ label: f.label, help: f.help });
   const attrs = dataAttrs({ 'field-key': f.key, 'field-control': 'number' });
-  const control = `<input class="reception-form-input reception-form-number" type="number" ${attrs} min="${f.min}" max="${f.max}" value="${f.value}" aria-label="${e(
+  const control = `<input class="reception-form-input reception-form-number" type="number" ${attrs} min="${f.min}" max="${f.max}" value="${Number.isNaN(f.value) ? '' : f.value}" aria-label="${e(
     f.label,
   )}" />`;
   return `<div class="reception-form-field">${labelHtml}${control}${helpHtml}</div>`;
@@ -342,27 +345,15 @@ const repeaterTextCell = (args: {
   )}" aria-label="${e(args.label)}" /></label>`;
 };
 
-/** A repeater cell `<input type="number">`. */
-const repeaterNumberCell = (args: {
-  repeaterKey: string;
-  rowIndex: number;
-  rowField: string;
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-}): string => {
+/** Local clock time in the schedule's zone. An end at midnight represents minute 1440. */
+const repeaterTimeCell = (key: string, index: number, field: 'start_minute' | 'end_minute', label: string, minutes: number) => {
   const attrs = dataAttrs({
-    'repeater-key': args.repeaterKey,
-    'row-index': String(args.rowIndex),
-    'row-field': args.rowField,
-    'field-control': 'number',
+    'repeater-key': key, 'row-index': String(index), 'row-field': field, 'field-control': 'number',
   });
-  return `<label class="reception-form-cell"><span class="reception-form-cell-label">${e(
-    args.label,
-  )}</span><input class="reception-form-input reception-form-number" type="number" ${attrs} min="${args.min}" max="${args.max}" value="${args.value}" aria-label="${e(
-    args.label,
-  )}" /></label>`;
+  const time = Number.isFinite(minutes)
+    ? String(Math.floor(minutes / 60) % 24).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0') : '';
+  return `<label class="reception-form-cell"><span class="reception-form-cell-label">${e(label)}</span>
+    <input class="reception-form-input" type="time" ${attrs} value="${time}" aria-label="${e(label)}" /></label>`;
 };
 
 /** A repeater cell `<select>`. */
@@ -482,9 +473,16 @@ const formSection = (title: string, fields: ReadonlyArray<string>): string =>
   </section>`;
 
 /** The form header — heading + the per-kind description copy. */
-const renderFormHeader = (kind: ReceptionEndpointKind, isNew: boolean): string => {
+const renderFormHeader = (kind: ReceptionEndpointKind, isNew: boolean, workspace?: boolean): string => {
   const copy = RECEPTION_KIND_COPY[kind];
   const heading = isNew ? copy.create_label : `Edit ${copy.singular}`;
+  if (workspace) {
+    const title = kind === 'reception_page' ? (isNew ? 'Set up Reception page' : 'Edit Reception page') : heading;
+    return `<header class="rx-edit-title">
+      <h1 class="reception-form-title" tabindex="-1">${e(title)}</h1>
+      <span data-editor-state></span>
+    </header>`;
+  }
   return `<header class="reception-form-header">
     <h3 class="reception-form-title">${e(heading)}</h3>
     <p class="reception-form-desc">${e(copy.description)}</p>
@@ -496,6 +494,7 @@ const renderFormHeader = (kind: ReceptionEndpointKind, isNew: boolean): string =
  *  + the contract `detail` per failure. */
 const renderValidationSummary = (
   validation: AuthoringValidationSummary<string> | null,
+  workspace?: boolean,
 ): string => {
   if (validation === null || validation.valid) return '';
   return panel({
@@ -506,8 +505,9 @@ const renderValidationSummary = (
     role: 'alert',
     body: `<ul class="reception-form-errors">${validation.failures
       .map(
-        (fail) =>
-          `<li class="reception-form-error"><span class="reception-form-error-msg">${e(
+        (fail, index) => workspace
+          ? `<li class="reception-form-error" data-edit-issue="${index}">${e(fail.message)}</li>`
+          : `<li class="reception-form-error"><span class="reception-form-error-msg">${e(
             fail.message,
           )}</span> <span class="reception-form-error-detail">${e(
             fail.detail,
@@ -526,8 +526,9 @@ const renderFormActions = (
   kind: ReceptionEndpointKind,
   isNew: boolean,
   validation: AuthoringValidationSummary<string> | null,
+  feedback?: AuthoringFeedback,
 ): string => {
-  const submitDisabled = validation !== null && !validation.valid;
+  const submitDisabled = Boolean(feedback?.pageReview) || (validation !== null && !validation.valid);
   const submitLabel =
     kind === 'reception_page'
       ? isNew
@@ -540,7 +541,8 @@ const renderFormActions = (
   if (KIND_IS_LINK_STYLE[kind] && isReceptionEndpointKindAvailable(kind)) {
     children.push(
       button({
-        label: 'Preview as visitor',
+        label: feedback?.workspace ? 'Preview' : 'Preview as visitor',
+        ariaLabel: 'Preview as visitor',
         size: 'sm',
         action: 'reception-form-preview',
       }),
@@ -548,14 +550,17 @@ const renderFormActions = (
   }
   children.push(
     button({
-      label: submitLabel,
+      label: feedback?.workspace && kind === 'reception_page' ? (isNew ? 'Set up' : 'Save') : submitLabel,
+      ariaLabel: submitLabel,
       size: 'sm',
       variant: 'primary',
       action: 'reception-form-submit',
       disabled: submitDisabled,
     }),
-    button({ label: 'Cancel', size: 'sm', action: 'reception-form-cancel' }),
   );
+  const cancel = button({ label: 'Cancel', size: 'sm', action: 'reception-form-cancel' });
+  if (feedback?.workspace) children.unshift(cancel);
+  else children.push(cancel);
   return actionBar({ gap: 8, bordered: true, children });
 };
 
@@ -637,24 +642,8 @@ const renderExplicitWindowCells = (
     value: String(row.day_of_week),
     options: DAY_OF_WEEK_OPTIONS,
   }) +
-  repeaterNumberCell({
-    repeaterKey: key,
-    rowIndex: index,
-    rowField: 'start_minute',
-    label: 'Start time',
-    value: row.start_minute,
-    min: 0,
-    max: 1440,
-  }) +
-  repeaterNumberCell({
-    repeaterKey: key,
-    rowIndex: index,
-    rowField: 'end_minute',
-    label: 'End time',
-    value: row.end_minute,
-    min: 0,
-    max: 1440,
-  });
+  repeaterTimeCell(key, index, 'start_minute', 'Start time', row.start_minute) +
+  repeaterTimeCell(key, index, 'end_minute', 'End time', row.end_minute);
 
 /** § A.5.3 — `intake_form.form_definition.fields` row: name, type,
  *  label, required, enum values. The renderer does not constrain the
@@ -1097,6 +1086,9 @@ const renderFormBody = (view: AuthoringFormView, feedback: AuthoringFeedback): {
  *  binds value edits to; every discrete button carries a typed
  *  `data-action`. */
 export interface AuthoringFeedback {
+  workspace?: boolean;
+  embedded?: boolean;
+  pageReview?: string;
   localCalendarBookingSupported?: boolean;
   oneBookingAtATimeSupported?: boolean;
   outlookBookingCalendars?: readonly OutlookBookingCalendarOption[];
@@ -1109,17 +1101,30 @@ export interface AuthoringFeedback {
 
 export const renderAuthoringForm = (view: AuthoringFormView, feedback: AuthoringFeedback = {}): string => {
   const { body, isNew } = renderFormBody(view, feedback);
+  const actions = renderFormActions(view.kind, isNew, view.validation, feedback);
+  const preview = feedback.preview ? `<section class="reception-form-preview-region" role="region" aria-label="Visitor preview" tabindex="-1">${renderViewAsVisitorView(feedback.preview, 'reception-form-close-preview', 'Back to settings')}</section>` : '';
+  const workspace = feedback.workspace === true;
   return `
     <div class="reception-form" ${dataAttrs({ kind: view.kind })} aria-busy="${Boolean(feedback.busy)}">
-      ${renderFormHeader(view.kind, isNew)}
-      ${renderValidationSummary(view.validation)}
+      ${feedback.embedded ? '' : renderFormHeader(view.kind, isNew, workspace)}
+      ${workspace ? `<div class="rx-edit-bar">
+        <label class="rx-edit-jump"><span>Section</span><select aria-label="Go to section" data-edit-jump></select></label>
+        ${feedback.pageReview
+          ? '<button type="button" class="rx-btn rx-edit-notice" data-edit-review>Review changes</button>'
+          : '<span class="rx-edit-name" data-edit-name></span>'}${actions}
+      </div>
+      <div class="rx-edit-layout${preview ? ' with-preview' : ''}">
+        <nav class="rx-edit-sections" aria-label="Editor sections"></nav>
+        <div class="rx-edit-main">${feedback.pageReview ?? ''}` : ''}
+      ${renderValidationSummary(view.validation, workspace || feedback.embedded)}
       ${feedback.error ? panel({ tone: 'danger', role: 'alert', body: `<p>${e(feedback.error)}</p>` }) : ''}
       ${feedback.targetsLoading ? '<p class="reception-form-help" role="status">Loading linked work…</p>' : ''}
       ${feedback.targetsError ? panel({ tone: 'danger', role: 'alert', body: `<p>${e(feedback.targetsError)}</p>${button({ label: 'Retry linked work', size: 'sm', action: 'reception-form-retry-targets' })}` }) : ''}
       <div class="reception-form-body">${body}</div>
-      ${renderFormActions(view.kind, isNew, view.validation)}
+      ${workspace ? '</div>' : feedback.embedded ? '' : actions}
       ${feedback.busy ? `<p class="reception-form-help" role="status">${feedback.busy === 'preview' ? 'Preparing visitor preview…' : 'Saving…'}</p>` : ''}
-      ${feedback.preview ? `<section class="reception-form-preview-region" role="region" aria-label="Visitor preview" tabindex="-1">${renderViewAsVisitorView(feedback.preview, 'reception-form-close-preview', 'Back to settings')}</section>` : ''}
+      ${preview}
+      ${workspace ? '</div>' : ''}
     </div>
   `;
 };

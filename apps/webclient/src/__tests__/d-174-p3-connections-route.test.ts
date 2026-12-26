@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { formatClientDateTime } from '@recued/ui-shared';
 import type {
   ConnectionSetupGuideRequest,
   ConnectionSetupGuideResult,
@@ -91,6 +92,7 @@ import {
   recipeDoorText,
   ownerSecretAdvice,
 } from '../connections/webhooks-panel.js';
+import { SECRET_MASK } from '../shell/secret-on-screen.js';
 import {
   SETTINGS_ROUTE_CONNECTIONS_LINK_ATTR,
   SETTINGS_ROUTE_SECTION_ATTR,
@@ -1912,6 +1914,134 @@ describe('Connections route (R13–R16 restructure)', () => {
     route.dispose();
   });
 
+  it('gives a webhook its address in the own network, each with its own button (D-201 Slice 10CC)', async () => {
+    const PATH = '/v1/webhooks/opaquePublicId_0123456789abcdef0';
+    const HOME = `http://192.168.1.20:7777${PATH}`;
+    const COMPUTER = `http://127.0.0.1:7777${PATH}`;
+    const base = readyWebhook();
+    const own = {
+      addresses: [
+        { url: HOME, kind: 'network' as const },
+        { url: COMPUTER, kind: 'computer' as const },
+      ],
+      confirmed_url: null as string | null,
+      blockers: [] as const,
+    };
+    let ingress: WebhookIngressView = {
+      ...base,
+      display_name: 'Front door camera',
+      profile_id: 'generic.static-header-token.v1',
+      environment: 'live',
+      paired_connection_id: null,
+      registration_mode: 'manual',
+      endpoint_url: null,
+      selected_event_types: ['delivery'],
+      registration_state: 'manual_pending',
+      intake_state: 'draft',
+      own_network: own,
+      readiness: {
+        ...base.readiness,
+        registration_complete: false,
+        registration_endpoint_matches: false,
+        can_enable: false,
+        blockers: ['registration_incomplete'],
+        public_blockers: ['webhooks_switched_off', 'public_url_unavailable', 'tls_unavailable'],
+      },
+    };
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    const callers = webhookRouteCallers(root, doc, () => [ingress], TEST_WEBHOOK_PROFILE_CAPABILITIES);
+    callers.webhooksManualConfirmCaller = vi.fn(async () => {
+      ingress = {
+        ...ingress,
+        registration_state: 'registered',
+        intake_state: 'ready',
+        own_network: { ...own, confirmed_url: HOME },
+        readiness: {
+          ...ingress.readiness,
+          registration_complete: true,
+          registration_endpoint_matches: true,
+          can_enable: true,
+          blockers: [],
+        },
+      };
+      return { ingress };
+    });
+    const route = bootstrapConnectionsRoute(callers);
+    await route.webhooksPanel()!.refresh();
+
+    const rows = (): string[] => collectByAttr(root, 'data-recued-webhooks-address')
+      .map((row) => row.getAttribute('data-recued-webhooks-address')!);
+    expect(rows()).toEqual(['network', 'computer']);
+    expect(collectByAttr(root, 'data-recued-webhooks-endpoint').map((code) => code.textContent))
+      .toEqual([HOME, COMPUTER]);
+    const text = treeText(root);
+    expect(text).toContain('Give its sender one of these addresses');
+    expect(text).toContain('In your own network');
+    expect(text).toContain('not encrypted on its way');
+    expect(text).toContain('What it needs to take messages from the internet');
+    expect(text).not.toContain('No public https address yet');
+    expect(text).not.toContain('Fix the public https address');
+    // No button for a public address there is not.
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'manual-confirm')).toBeNull();
+    const confirm = findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'manual-confirm:network')!;
+    expect(confirm).toMatchObject({ textContent: 'I have set up this address', disabled: false });
+    expect(confirm.getAttribute('aria-label'))
+      .toBe('I have set up this address: In your own network, for Front door camera');
+    confirm.click();
+    await tick();
+    expect(callers.webhooksManualConfirmCaller).toHaveBeenCalledWith({
+      ingress_id: ingress.ingress_id,
+      endpoint_url: HOME,
+    });
+    const after = treeText(root);
+    expect(after).toContain('In your own network · its sender has this one');
+    expect(after).toContain('Give its sender another address');
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'manual-confirm:network')).toBeNull();
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'manual-confirm:computer'))
+      .toMatchObject({ textContent: 'Its sender has this one now' });
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'enable')).toMatchObject({ disabled: false });
+    route.dispose();
+  });
+
+  it('holds the address buttons until the webhook has its keys', async () => {
+    const base = readyWebhook();
+    const ingress: WebhookIngressView = {
+      ...base,
+      profile_id: 'generic.static-header-token.v1',
+      registration_mode: 'manual',
+      registration_state: 'manual_pending',
+      intake_state: 'draft',
+      own_network: {
+        addresses: [{ url: 'http://127.0.0.1:7777/v1/webhooks/x', kind: 'computer' }],
+        confirmed_url: null,
+        blockers: ['own_network_disabled'],
+        in_container: true,
+      },
+      readiness: {
+        ...base.readiness,
+        credentials_complete: false,
+        registration_complete: false,
+        registration_endpoint_matches: false,
+        can_enable: false,
+        blockers: ['credentials_incomplete', 'registration_incomplete'],
+        public_blockers: [],
+      },
+    };
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    const route = bootstrapConnectionsRoute(
+      webhookRouteCallers(root, doc, [ingress], TEST_WEBHOOK_PROFILE_CAPABILITIES),
+    );
+    await route.webhooksPanel()!.refresh();
+    for (const action of ['manual-confirm', 'manual-confirm:computer']) {
+      expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, action), action).toMatchObject({ disabled: true });
+    }
+    expect(treeText(root)).toContain('Your server runs in a container');
+    expect(treeText(root)).toContain('What it needs to take messages from your own network');
+    route.dispose();
+  });
+
   it('submits a bounded managed connection replacement without provider request fields', async () => {
     const doc = makeFakeDocument();
     const root = doc.createElement('div');
@@ -2165,7 +2295,7 @@ describe('Connections route (R13–R16 restructure)', () => {
 
     const test = findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'test-delivery');
     expect(test?.disabled).toBe(false);
-    expect(treeText(root)).toContain('may run recipes bound to this test ingress');
+    expect(treeText(root)).toContain('may run the recipes tied to this test webhook');
     test?.click();
     await tick();
 
@@ -2539,7 +2669,7 @@ describe('Connections route (R13–R16 restructure)', () => {
     expect(keep().getAttribute('aria-pressed')).toBe('true');
     // Neither the message nor what was sent is cleared out while it is kept.
     expect(treeText(root).match(/Not while you keep it/gu)).toHaveLength(2);
-    expect(treeText(root)).toContain(`Since ${new Date(KEPT_AT).toLocaleString()}, until you stop keeping it`);
+    expect(treeText(root)).toContain(`Since ${formatClientDateTime(KEPT_AT)}, until you stop keeping it`);
     // The list marks it too, and the message reopened from the server is still kept.
     findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'deliveries-back')!.click();
     await tick();
@@ -5982,7 +6112,15 @@ describe('Connections route (R13–R16 restructure)', () => {
       ingress_id: created.ingress_id,
       credentials: {},
     });
+    // The one-time secret paints hidden, and is not in the page, until the owner presses Show.
+    expect(treeText(root)).toContain(`webhook_secret: ${SECRET_MASK}`);
+    expect(treeText(root)).not.toContain(firstSecret);
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'one-time-copy:webhook_secret')).not.toBeNull();
+    const showSecrets = findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'one-time-show')!;
+    expect(showSecrets.textContent).toBe('Show the secrets');
+    showSecrets.click();
     expect(treeText(root)).toContain(`webhook_secret: ${firstSecret}`);
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'one-time-show')!.textContent).toBe('Hide the secrets');
     expect(treeText(root)).toContain('Payload URL');
     expect(treeText(root)).toContain('Content type to application/json');
     expect(treeText(root)).toContain('choose Let me select individual events');
@@ -6019,6 +6157,10 @@ describe('Connections route (R13–R16 restructure)', () => {
       ingress_id: created.ingress_id,
       credentials: {},
     });
+    // A new one-time set starts hidden again, though the last one was shown.
+    expect(treeText(root)).toContain(`webhook_secret: ${SECRET_MASK}`);
+    expect(treeText(root)).not.toContain(rotatedSecret);
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'one-time-show')!.click();
     expect(treeText(root)).toContain(`webhook_secret: ${rotatedSecret}`);
     expect(treeText(root)).not.toContain(firstSecret);
     expect(treeText(root)).toContain('update this same GitHub hook to the new secret');
@@ -6307,6 +6449,9 @@ describe('Connections route (R13–R16 restructure)', () => {
       ingress_id: created.ingress_id,
       credentials: {},
     });
+    expect(treeText(root)).toContain(`secret_token: ${SECRET_MASK}`);
+    expect(treeText(root)).not.toContain('telegram-generated-once');
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'one-time-show')!.click();
     expect(treeText(root)).toContain('secret_token: telegram-generated-once');
     expect(treeText(root)).toContain('as allowed_updates');
     expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'registration-reconcile'))

@@ -15,7 +15,7 @@
  *
  *  Only a held run's approval waits. Every other ask records its answer and runs nothing
  *  now: a missed schedule's "Run them" is a grant the stopped scheduler fires after Resume,
- *  and an in-doubt "No — retry" re-sends nothing.
+ *  and an in-doubt "It did not" re-sends nothing.
  *
  *  Nothing new is asked during a pause either: the catalog gateway refuses a caller the pause
  *  stops before its ask (`operationRefusal`), as the commit gateway and the raw-op door

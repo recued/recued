@@ -17,7 +17,7 @@ import {
   type RecipeDefinition,
 } from '@recued/contracts';
 import {
-  createAuditLogStore, createCommitStore, createInMemoryCollection,
+  createAuditLogStore, createCheckpointStore, createCommitStore, createInMemoryCollection,
   type ActivityEntry, type AuditEntry,
 } from '@recued/storage';
 
@@ -167,7 +167,9 @@ const fixture = (steps: Array<Record<string, unknown>>) => {
     baseVault: {},
     instanceId: 'd-402-f2',
     commitStore,
-    checkpointStore: { write: vi.fn(async (_cp: Checkpoint) => undefined) } as unknown as ExecuteHandlerDeps['checkpointStore'],
+    // A real store: the resend check reads a hold's checkpoint back (`findLiveHeldTwin`). A write-only double made
+    // that check throw and be skipped, so a resend onto a waiting hold ran here as it never would on a server.
+    checkpointStore: createCheckpointStore(createInMemoryCollection<Checkpoint>()),
     auditLog,
     triggerPreapprovals: store,
     preflightNotifier: { ask: vi.fn(async () => ({ ask_id: 'ask-1' })), registerAskHandler: vi.fn(), notify: vi.fn(async () => undefined) },
@@ -227,7 +229,12 @@ describe('D-402 slice F2 — a chat\'s or an AI app\'s held write goes through u
     expect((await f.run(MCP('k-claude'))).awaiting_approval).toBe(true);
     expect(f.clicks()).toEqual([]);
     const mine = f.store.grantCaller({ caller: APP, recipe_id: f.recipe.recipe_id, recipe_sha256: f.version, now: Date.now() });
-    expect((await f.run(MCP('k-claude'))).awaiting_approval).toBeFalsy();
+    // Granted on the store, the first run still waits (a server grants only by answering it, which runs it:
+    // `run-question.ts`), so the same call again in that session folds onto that hold (`findLiveHeldTwin`)…
+    expect((await f.run(MCP('k-claude'))).awaiting_approval).toBe(true);
+    expect(f.clicks()).toEqual([]);
+    // …and the app's call from another session goes through under its own pre-approval.
+    expect((await f.run({ ...MCP('k-claude'), mcp_token_id: 'mcp-token-2' } as ExecutionSource)).awaiting_approval).toBeFalsy();
     expect(f.clicks()).toEqual(['e12']);
     expect(f.store.getCaller(mine.id)?.uses).toBe(1);
   });

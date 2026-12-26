@@ -20,22 +20,20 @@ describe('D-410 slice 12b, its fourth part — a reminder as its setting shows i
     expect(aiAutomationPaymentReminderSample(1)).toEqual({
       subject: 'Payment reminder: invoice [number]',
       body: 'Hello [their name],\n\nThis is a reminder that invoice [number] for [what is owed] is due on [due date].\n\n'
-        + 'If you have already paid it, thank you, and please reply to let us know.',
+        + 'If you have already paid it, thank you, and please reply to say so.',
     });
-    expect(aiAutomationPaymentReminderSample(3, 'owner').body).toContain('or reply to let me know when it will be paid.');
+    expect(aiAutomationPaymentReminderSample(3).body).toContain('or reply with the day it will be paid.');
   });
 
-  it('is what a client reads, word for word, once its invoice gives the parts: for each reminder and either voice', () => {
+  it('is what a client reads, word for word, once its invoice gives the parts, for each reminder', () => {
     const given = (text: string): string => text
       .replaceAll(AI_AUTOMATION_PAYMENT_REMINDER_PARTS.name, 'Ana Lima').replaceAll(AI_AUTOMATION_PAYMENT_REMINDER_PARTS.ref, 'INV-12')
       .replaceAll(AI_AUTOMATION_PAYMENT_REMINDER_PARTS.amount, '£400.00')
       .replaceAll(AI_AUTOMATION_PAYMENT_REMINDER_PARTS.due, '15 December 2026');
     for (const reminder of [1, 2, 3]) {
-      for (const voice of [undefined, 'business', 'owner'] as const) {
-        const sample = aiAutomationPaymentReminderSample(reminder, voice);
-        expect({ subject: given(sample.subject), body: given(sample.body) })
-          .toEqual(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder, ...(voice !== undefined ? { voice } : {}) }));
-      }
+      const sample = aiAutomationPaymentReminderSample(reminder);
+      expect({ subject: given(sample.subject), body: given(sample.body) })
+        .toEqual(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder }));
     }
   });
 });

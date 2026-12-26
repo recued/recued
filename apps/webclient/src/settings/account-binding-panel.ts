@@ -5,13 +5,9 @@
  *  only that token via `account.bind`, and renders Pro-convenience
  *  posture from `pro_convenience.status`.
  *
- *  ⛔ The recued.com session read (`runReadSession` -> the auth Worker's
- *  `/v1/auth/session`) is the ONLY cross-origin call this panel makes, and it
- *  is gated: it runs on refresh ONLY when the paired server holds an account
- *  binding, plus inside the user-initiated connect action. A self-hosted
- *  server with no account never reaches recued.com just because the owner
- *  opened Settings — the Settings route mounts every section eagerly, so an
- *  ungated read made opening ANY settings surface a cloud call.
+ *  Settings mounts every section eagerly. Only read the recued.com
+ *  session for a bound server or an explicit Connect. Opening Settings
+ *  on a local-only server must never trigger a cloud request.
  */
 
 import { RpcError } from '@recued/contracts';
@@ -49,7 +45,7 @@ export const unbindMessage = (result: AccountUnbindResult): string => {
   if (result.cloud === 'released' || result.cloud === 'not_listed') {
     return 'Your server is no longer hooked up to recued.com.';
   }
-  return 'Your server is disconnected here, but recued.com was not told, so it still lists this server. Open the dashboard and use Unbind server to remove it there.';
+  return 'Your server is disconnected here, but recued.com was not told, so it still lists this server. To remove it there, open the dashboard, go to Account and choose Disconnect.';
 };
 
 const BIND_FAILED_COPY = 'Recued could not connect your server to recued.com. Try again.';
@@ -159,6 +155,7 @@ export interface AccountBindingPanelMount {
   connect(): Promise<void>;
   confirmRebind(): Promise<void>;
   cancelRebind(): void;
+  dismissReview(): void;
   unbind(): Promise<void>;
   signOut(): Promise<void>;
   dispose(): void;
@@ -182,6 +179,9 @@ export const ACCOUNT_BINDING_SIGNOUT_ATTR = 'data-recued-account-binding-signout
 export const ACCOUNT_BINDING_SESSION_ATTR = 'data-recued-account-binding-session';
 export const ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR = 'data-recued-account-binding-other-account';
 export const ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR = 'data-recued-account-binding-public-server-note';
+export const ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR = 'data-recued-account-binding-confirm-public';
+export const ACCOUNT_BINDING_CANCEL_PUBLIC_ATTR = 'data-recued-account-binding-cancel-public';
+const RECONNECT_ATTR = 'data-recued-account-binding-reconnect';
 const ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ID = 'account-binding-public-server-note';
 export const ACCOUNT_BINDING_DASHBOARD_LINK_ATTR = 'data-recued-account-binding-dashboard-link';
 export const ACCOUNT_BINDING_FREE_CARD_ATTR = 'data-recued-account-binding-free-card';
@@ -250,21 +250,6 @@ const itemLabel = (item: 'ddns' | 'acme'): string => {
   }
 };
 
-const entitlementLabel = (value: ProConvenienceStatusResponse['entitlement']): string => {
-  switch (value) {
-    case 'entitled':
-      return 'Active';
-    case 'not_entitled':
-      return 'Free';
-    case 'unbound':
-      return 'Waiting for your server';
-    case 'pending':
-      return 'Pending';
-    case 'unavailable':
-      return 'Unavailable';
-  }
-};
-
 // The Pro lifecycle line. The contract today carries only the five
 // `entitlement` states below; the richer paid lifecycle (past-due /
 // suspended / cancelled) arrives with the shared Pro-status feed (treemap
@@ -278,10 +263,11 @@ const lifecycleLabel = (value: ProConvenienceStatusResponse['entitlement']): str
     case 'unbound':
       return 'No account connected';
     case 'pending':
-      return 'Checking what you pay for…';
+      return 'Checking plan…';
     case 'unavailable':
-      return 'Recued cannot tell';
+      return 'Plan unavailable';
   }
+  return unknownProVocabulary(value, 'Plan unavailable');
 };
 
 /** Runtime door for a Pro vocabulary member this bundle has never heard of.
@@ -318,7 +304,7 @@ const itemStateLabel = (state: ProConvenienceItem['state']): string => {
     case 'awaiting-server':
       return 'Waiting for your server';
     case 'awaiting-reachability':
-      return 'Waiting until your server can be reached';
+      return 'Waiting for reachability';
     case 'inactive-free':
       return 'Free account';
     case 'pending':
@@ -340,11 +326,11 @@ const proDetailCopy = (
     case 'entitlement_endpoint_pending':
       return 'Recued cannot check this yet';
     case 'entitlement_unavailable':
-      return "Recued could not check what you pay for";
+      return 'Plan unavailable';
     case 'no_binding':
       return 'Connect your account first';
     case 'not_reachable':
-      return 'Waiting until your server can be reached';
+      return 'Waiting for reachability';
     case 'free_account':
       return 'Included with Pro';
     case 'cert_expired':
@@ -352,16 +338,9 @@ const proDetailCopy = (
     case 'not_provisioned':
       return 'Not set up yet';
     case 'server_disconnected':
-      // Says what to DO, because unlike every other detail here this one is
-      // fixed by the owner rather than waited out.
-      return 'Disconnected from your account — reconnect it below';
+      return 'Disconnected at recued.com';
     case 'handle_on_another_server':
-      // Says WHY, because the state chip beside it already says WHERE. It
-      // deliberately stops short of naming a gesture: the handle does migrate
-      // when another server binds with it as its target, but that is a bind-time
-      // effect, not a button on this card, and copy that implies otherwise sends
-      // people looking for a control that is not here.
-      return 'Only one of your servers can hold the handle at a time';
+      return 'Only one server can use this address at a time';
   }
   return unknownProVocabulary(detail, undefined);
 };
@@ -391,10 +370,43 @@ const renderLabelValue = (
   v.textContent = value;
 };
 
-const cloneState = (state: AccountBindingPanelState): AccountBindingPanelState => ({
-  ...state,
-  errors: { ...state.errors },
-});
+type Conflict = NonNullable<AccountBindingPanelState['conflict']>;
+type Review =
+  | { kind: 'move'; conflict: Conflict }
+  | { kind: 'disconnect' }
+  | { kind: 'public'; hostname: string }
+  | { kind: 'reconnect'; hostname?: string };
+type Reads = Pick<AccountBindingPanelState, 'bindingStatus' | 'session' | 'proStatus' | 'errors'>;
+
+const sameBinding = (a: AccountBindingSummary | null, b: AccountBindingSummary | null): boolean =>
+  a === b || (a !== null && b !== null
+    && a.account_id === b.account_id && a.server_fingerprint === b.server_fingerprint
+    && a.bound_at === b.bound_at && a.rebound_at === b.rebound_at
+    && a.publisher_handle === b.publisher_handle);
+
+const signedIn = (session: AccountBindingAuthSession | null) =>
+  session?.authenticated ? session.user : null;
+
+const disconnected = (pro: ProConvenienceStatusResponse | null): boolean =>
+  pro?.items.ddns.detail === 'server_disconnected';
+
+// A successful bind is a credential exchange. Only the subsequent status read
+// can speak for the public address, and only for the name the owner reviewed.
+const publicResult = (name: string, pro: ProConvenienceStatusResponse | null): string => {
+  if (pro?.entitlement !== 'entitled' || pro.ddns_hostname !== name) {
+    return 'Public address unconfirmed. Refresh status to check again.';
+  }
+  const { ddns, acme } = pro.items;
+  if (ddns.state === 'inactive-elsewhere') return `${name} is still on another server.`;
+  if (ddns.state === 'awaiting-reachability') {
+    return `Waiting for this server to be reachable before setting up ${name}.`;
+  }
+  if (ddns.state !== 'active') return `${name} is not active here yet. Refresh status to check again.`;
+  if (acme.state === 'active') return `This server now holds ${name} and its certificate.`;
+  if (acme.detail === 'cert_expired') return `${name} is active here. The HTTPS certificate has expired.`;
+  if (acme.state === 'pending') return `${name} is active here. HTTPS certificate pending.`;
+  return `${name} is active here. HTTPS is not ready.`;
+};
 
 export const mountAccountBindingPanel = (
   opts: MountAccountBindingPanelOptions,
@@ -407,835 +419,678 @@ export const mountAccountBindingPanel = (
   }
   const doc: Document = docMaybe;
   const dashboardUrl = opts.dashboardUrl ?? DEFAULT_DASHBOARD_URL;
-
-  let state: AccountBindingPanelState = {
-    phase: 'loading',
-    action: 'idle',
-    bindingStatus: null,
-    proStatus: null,
-    session: null,
-    conflict: null,
-    errors: {
-      bindingStatus: null,
-      proStatus: null,
-      session: null,
-      action: null,
-    },
+  const root = append(doc, opts.host, 'div');
+  root.setAttribute(ACCOUNT_BINDING_PANEL_ATTR, '');
+  let state: Omit<AccountBindingPanelState, 'conflict'> = {
+    phase: 'loading', action: 'idle', bindingStatus: null, proStatus: null, session: null,
+    errors: { bindingStatus: null, proStatus: null, session: null, action: null },
     actionMessage: null,
   };
+  let review: Review | null = null;
   let disposed = false;
-  let loadGeneration = 0;
+  let navigation = 0;
   let pendingLoad: Promise<void> = Promise.resolve();
-  let unbindConfirmationOpen = false;
-  let mutationInFlight = false;
+  let detailsOpen = false;
+  let feedbackAt: 'browser' | 'server' | 'public' = 'server';
 
-  const root = doc.createElement('div');
-  root.setAttribute(ACCOUNT_BINDING_PANEL_ATTR, '');
-  opts.host.appendChild(root);
-
-  /** The recued.com account signed in here, when one is. */
-  const signedInUser = (): { id: string; email: string } | null =>
-    state.session?.authenticated === true ? state.session.user : null;
-
-  /** The server is bound, but not to the account signed in here. recued.com
-   *  binds with the session's own user id as `account_id`, so the two compare
-   *  directly. ⛔ The card said "Bound" beside "Signed in as …" and another
-   *  account's name, and the difference surfaced only after pressing Connect. */
-  const boundToAnotherAccount = (): boolean => {
-    const binding = state.bindingStatus?.status === 'bound' ? state.bindingStatus.binding : null;
-    const user = signedInUser();
-    return binding !== null && user !== null && binding.account_id !== user.id;
+  const binding = () => state.bindingStatus?.status === 'bound' ? state.bindingStatus.binding : null;
+  const user = () => signedIn(state.session);
+  const otherOwner = (): boolean => {
+    const owner = binding();
+    const browser = user();
+    return owner !== null && browser !== null && owner.account_id !== browser.id;
   };
-
-  /** An account by the name the owner knows: the email signed in here when it
-   *  is that account, otherwise its handle and id. */
-  const accountName = (value: { account_id: string; publisher_handle?: string }): string => {
-    const user = signedInUser();
-    if (user === null || user.id !== value.account_id) return accountLabel(value);
-    return value.publisher_handle ? `${user.email} (@${value.publisher_handle})` : user.email;
-  };
-
-  /** Another of this account's servers holds its web address. Connecting here
-   *  moves the address, and its certificate, to this server: recued.com hands
-   *  them to whichever of the account's servers connected last. Reported only
-   *  for Pro, the one plan with an address to move. */
-  const addressHeldElsewhere = (): boolean =>
-    state.bindingStatus?.status === 'bound'
-    && !boundToAnotherAccount()
-    && state.proStatus?.items.ddns.state === 'inactive-elsewhere';
-
-  const publicAddress = (): string => state.proStatus?.ddns_hostname ?? 'your web address';
-
   const viewState = (): AccountBindingViewState => {
-    if (state.conflict !== null) return 'conflict';
-    if (state.bindingStatus?.status === 'bound') {
-      return boundToAnotherAccount() ? 'bound-other-account' : 'bound-active';
+    if (review?.kind === 'move') return 'conflict';
+    if (binding()) return otherOwner() ? 'bound-other-account' : 'bound-active';
+    return user() ? 'connected-no-server' : 'not-connected';
+  };
+  const isBusy = (): boolean => state.action !== 'idle' || state.phase === 'loading';
+  const canStart = (): boolean => !disposed && !isBusy();
+  const hasInFlightWork = (): boolean =>
+    !disposed && state.action !== 'idle' && state.action !== 'refreshing';
+
+  const publicName = (): string | undefined => {
+    const pro = state.proStatus;
+    if (!binding() || otherOwner() || pro?.entitlement !== 'entitled'
+      || pro.items.ddns.state !== 'inactive-elsewhere') return undefined;
+    return pro.ddns_hostname || undefined;
+  };
+  const canReconnect = (): boolean => {
+    const pro = state.proStatus;
+    return !!binding() && !!user() && !otherOwner() && !publicName()
+      && (pro?.entitlement === 'entitled' || pro?.entitlement === 'not_entitled' || disconnected(pro));
+  };
+
+  const focusControl = (attr: string, block: ScrollLogicalPosition = 'nearest'): void => {
+    const el = root.querySelector?.<HTMLElement>(`[${attr}]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView?.({ block });
+  };
+
+  const hasFocus = (attr: string): boolean => doc.activeElement?.hasAttribute?.(attr) === true;
+
+  // Action labels come from the shared escaped icon renderer. Keep busy
+  // commands focusable and reject duplicate presses, including glyph clicks.
+  const button = (
+    parent: HTMLElement,
+    attr: string,
+    icon: Parameters<typeof renderActionLabel>[0],
+    label: string,
+    onClick: () => void | Promise<void>,
+    busy = false,
+    style: 'secondary' | 'primary' | 'danger' = 'secondary',
+  ): void => {
+    const el = append(doc, parent, 'button', `rx-btn rx-btn-${style}`);
+    el.setAttribute('type', 'button');
+    el.setAttribute(attr, '');
+    el.innerHTML = renderActionLabel(icon, label);
+    if (isBusy()) el.setAttribute('aria-disabled', 'true');
+    if (busy) el.setAttribute('aria-busy', 'true');
+    if (attr === ACCOUNT_BINDING_CONNECT_ATTR && publicName()) {
+      el.setAttribute('aria-describedby', ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ID);
     }
-    if (state.session?.authenticated === true) return 'connected-no-server';
-    return 'not-connected';
-  };
-
-  const isBusy = (): boolean => state.action !== 'idle';
-
-  const hasReadError = (): boolean =>
-    state.errors.bindingStatus !== null
-    || state.errors.proStatus !== null
-    || state.errors.session !== null;
-
-  const findControl = (attr: string): HTMLElement | null => {
-    if (typeof root.querySelector !== 'function') return null;
-    return root.querySelector<HTMLElement>(`[${attr}]`);
-  };
-
-  const focusControl = (attr: string): void => {
-    const control = findControl(attr);
-    if (control === null) return;
-    control.focus({ preventScroll: true });
-    control.scrollIntoView?.({ block: 'nearest' });
-  };
-
-  const controlHasFocus = (attr: string): boolean => {
-    const active = doc.activeElement as HTMLElement | null | undefined;
-    return active !== null
-      && active !== undefined
-      && typeof active.hasAttribute === 'function'
-      && active.hasAttribute(attr);
-  };
-
-  const focusIsUnowned = (): boolean =>
-    doc.activeElement === null
-    || doc.activeElement === undefined
-    || doc.activeElement === doc.body;
-
-  const setState = (patch: Partial<AccountBindingPanelState>): void => {
-    if (disposed) return;
-    state = { ...state, ...patch };
-    render();
-  };
-
-  const setActionError = (message: string): void => {
-    setState({
-      action: 'idle',
-      errors: { ...state.errors, action: message },
+    el.addEventListener('click', () => {
+      if (!canStart() || el.isConnected === false) return;
+      const action = onClick();
+      if (action) pendingLoad = action;
     });
   };
 
-  const renderStatusSummary = (parent: HTMLElement, binding: AccountBindingSummary): void => {
-    const summary = append(doc, parent, 'div', 'account-bind-summary');
-    summary.setAttribute(ACCOUNT_BINDING_SUMMARY_ATTR, '');
-    renderLabelValue(doc, summary, 'Account', accountLabel(binding));
-    renderLabelValue(doc, summary, 'Connected on', formatTimestamp(binding.bound_at));
-    if (binding.rebound_at !== undefined) {
-      renderLabelValue(doc, summary, 'Reconnected on', formatTimestamp(binding.rebound_at));
-    }
-    if (binding.credential_expires_at !== undefined) {
-      renderLabelValue(doc, summary, 'The key runs out', formatTimestamp(binding.credential_expires_at));
-    }
+  const dashboard = (parent: HTMLElement, attr: string, label: string): void => {
+    const link = append(doc, parent, 'a', 'account-bind-dashboard-link rx-btn rx-btn-secondary');
+    link.setAttribute('href', dashboardUrl);
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    link.setAttribute(attr, '');
+    link.innerHTML = renderActionLabel('external-link', label);
   };
 
-  const renderActions = (parent: HTMLElement): void => {
-    const actions = append(doc, parent, 'div', 'account-bind-actions');
-    // Binding mutations require a confirmed-current status read. When the
-    // latest read failed, the dedicated Retry owns recovery instead of
-    // presenting "Connect" from an unknown/null state.
-    if (
-      state.bindingStatus !== null
-      && state.errors.bindingStatus === null
-    ) {
-      const connect = append(doc, actions, 'button', 'rx-btn rx-btn-primary');
-      connect.setAttribute('type', 'button');
-      connect.setAttribute(ACCOUNT_BINDING_CONNECT_ATTR, '');
-      const connecting = state.action === 'connecting';
-      const user = signedInUser();
-      const connectLabel = connecting
-        ? 'Connecting…'
-        : state.bindingStatus.status !== 'bound'
-          ? 'Connect your recued.com account'
-          : boundToAnotherAccount() && user !== null
-            ? `Move it to ${user.email}`
-            : addressHeldElsewhere()
-              ? 'Make this your public server'
-              : 'Check the connection again';
-      connect.innerHTML = renderActionLabel(
-        state.bindingStatus.status === 'bound' && !boundToAnotherAccount() && !addressHeldElsewhere()
-          ? 'refresh' : 'link',
-        connectLabel,
-      );
-      if (addressHeldElsewhere()) connect.setAttribute('aria-describedby', ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ID);
-      if (isBusy()) connect.setAttribute('aria-disabled', 'true');
-      if (connecting) connect.setAttribute('aria-busy', 'true');
-      connect.addEventListener('click', () => {
-        void connectFlow(false, true);
-      });
-
-      if (state.bindingStatus.status === 'bound') {
-        const unbind = append(doc, actions, 'button', 'rx-btn rx-btn-secondary');
-        unbind.setAttribute('type', 'button');
-        unbind.setAttribute(ACCOUNT_BINDING_UNBIND_ATTR, '');
-        unbind.innerHTML = renderActionLabel('unlink', 'Disconnect');
-        unbind.disabled = isBusy();
-        unbind.addEventListener('click', () => {
-          openUnbindConfirmation(true);
-        });
-      }
-    }
-
-    // Sign out of the recued.com browser session (Worker local-scope signout).
-    // Independent of the server binding: it shows whenever a session is live,
-    // leaves the pairing intact, and is deliberately NOT "Disconnect" (unbind).
-    if (opts.runSignOut !== undefined && state.session?.authenticated === true) {
-      const signOutBtn = append(doc, actions, 'button', 'rx-btn rx-btn-secondary');
-      signOutBtn.setAttribute('type', 'button');
-      signOutBtn.setAttribute(ACCOUNT_BINDING_SIGNOUT_ATTR, '');
-      const signingOut = state.action === 'signing-out';
-      signOutBtn.innerHTML = renderActionLabel('sign-out', signingOut ? 'Signing out…' : 'Sign out');
-      if (isBusy()) signOutBtn.setAttribute('aria-disabled', 'true');
-      if (signingOut) signOutBtn.setAttribute('aria-busy', 'true');
-      signOutBtn.addEventListener('click', () => {
-        void signOutFlow(true);
-      });
-    }
-
-    const dashboard = append(
-      doc,
-      actions,
-      'a',
-      'account-bind-dashboard-link rx-btn rx-btn-secondary',
-    );
-    dashboard.setAttribute('href', dashboardUrl);
-    dashboard.setAttribute('target', '_blank');
-    dashboard.setAttribute('rel', 'noopener noreferrer');
-    dashboard.setAttribute(ACCOUNT_BINDING_DASHBOARD_LINK_ATTR, '');
-    dashboard.innerHTML = renderActionLabel('external-link', 'Open dashboard');
+  const note = (parent: HTMLElement, text: string): HTMLElement => {
+    const p = append(doc, parent, 'p', 'account-note');
+    p.textContent = text;
+    return p;
   };
 
-  const renderReadRecovery = (parent: HTMLElement): void => {
-    const refreshing = state.action === 'refreshing';
-    if (!refreshing && !hasReadError()) return;
-    const retry = append(doc, parent, 'button', 'rx-btn rx-btn-secondary');
-    retry.setAttribute('type', 'button');
-    retry.setAttribute(ACCOUNT_BINDING_RETRY_ATTR, '');
-    retry.innerHTML = renderActionLabel('refresh', refreshing
-      ? 'Checking your account again…'
-      : 'Check your account again');
-    if (refreshing) {
-      retry.setAttribute('aria-disabled', 'true');
-      retry.setAttribute('aria-busy', 'true');
-    }
-    retry.addEventListener('click', () => {
-      void retryAndTrack(true);
-    });
-  };
-
-  const renderConflict = (parent: HTMLElement): void => {
-    if (state.conflict === null) return;
-    const box = append(doc, parent, 'div', 'account-bind-conflict');
-    box.setAttribute('role', 'alertdialog');
-    box.setAttribute('aria-labelledby', 'account-binding-conflict-title');
-    const title = append(doc, box, 'h4');
-    title.setAttribute('id', 'account-binding-conflict-title');
-    title.textContent = 'Two accounts want this server';
-    renderLabelValue(doc, box, 'Current owner', accountName(state.conflict.current_owner));
-    renderLabelValue(doc, box, 'The account asking', accountName(state.conflict.incoming));
-    const actions = append(doc, box, 'div', 'account-bind-actions');
-    const confirm = append(doc, actions, 'button', 'rx-btn rx-btn-primary');
-    confirm.setAttribute('type', 'button');
-    confirm.setAttribute(ACCOUNT_BINDING_CONFIRM_REBIND_ATTR, '');
-    const confirming = state.action === 'confirming';
-    // ⛔ "Yes, move it" did not say where to. The account asking is the one
-    // signed in here whenever this browser asked.
-    const user = signedInUser();
-    const destination = user !== null && user.id === state.conflict.incoming.account_id
-      ? user.email
-      : 'the account asking';
-    confirm.innerHTML = renderActionLabel('link', confirming ? 'Moving…' : `Yes, move it to ${destination}`);
-    if (isBusy()) confirm.setAttribute('aria-disabled', 'true');
-    if (confirming) confirm.setAttribute('aria-busy', 'true');
-    confirm.addEventListener('click', () => {
-      void connectFlow(true, true);
-    });
-    const cancel = append(doc, actions, 'button', 'rx-btn rx-btn-secondary');
-    cancel.setAttribute('type', 'button');
-    cancel.setAttribute(ACCOUNT_BINDING_CANCEL_REBIND_ATTR, '');
-    cancel.innerHTML = renderActionLabel('close', 'Cancel');
-    if (isBusy()) cancel.setAttribute('aria-disabled', 'true');
-    cancel.addEventListener('click', () => cancelRebind(true));
-  };
-
-  const renderUnbindConfirmation = (parent: HTMLElement): void => {
-    if (!unbindConfirmationOpen) return;
-    const box = append(doc, parent, 'div', 'account-bind-conflict');
-    box.setAttribute(ACCOUNT_BINDING_UNBIND_CONFIRMATION_ATTR, '');
-    box.setAttribute('role', 'alertdialog');
-    box.setAttribute('aria-labelledby', 'account-binding-unbind-title');
-    box.setAttribute('aria-describedby', 'account-binding-unbind-description');
-    const title = append(doc, box, 'h4');
-    title.setAttribute('id', 'account-binding-unbind-title');
-    title.textContent = 'Disconnect this server?';
-    const description = append(doc, box, 'p', 'account-bind-message');
-    description.setAttribute('id', 'account-binding-unbind-description');
-    description.textContent =
-      'This unhooks your server from recued.com. This browser stays signed in, and you can hook the server back up later.';
-    const actions = append(doc, box, 'div', 'account-bind-actions');
-    const confirm = append(doc, actions, 'button', 'rx-btn rx-btn-danger');
-    confirm.setAttribute('type', 'button');
-    confirm.setAttribute(ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR, '');
-    const unbinding = state.action === 'unbinding';
-    confirm.innerHTML = renderActionLabel('unlink', unbinding ? 'Disconnecting…' : 'Disconnect server');
-    if (isBusy()) confirm.setAttribute('aria-disabled', 'true');
-    if (unbinding) confirm.setAttribute('aria-busy', 'true');
-    confirm.addEventListener('click', () => {
-      void unbindFlow(true);
-    });
-    const cancel = append(doc, actions, 'button', 'rx-btn rx-btn-secondary');
-    cancel.setAttribute('type', 'button');
-    cancel.setAttribute(ACCOUNT_BINDING_CANCEL_UNBIND_ATTR, '');
-    cancel.innerHTML = renderActionLabel('close', 'Cancel');
-    if (isBusy()) cancel.setAttribute('aria-disabled', 'true');
-    cancel.addEventListener('click', () => cancelUnbind(true));
-  };
-
-  const renderConnectionCard = (parent: HTMLElement): void => {
-    const card = append(doc, parent, 'section', 'account-bind-card');
-    const header = append(doc, card, 'div', 'account-bind-card-head');
-    const title = append(doc, header, 'h3');
-    title.textContent = 'recued.com account';
-    const chip = append(doc, header, 'span', 'account-bind-chip');
-    chip.setAttribute(ACCOUNT_BINDING_STATUS_CHIP_ATTR, viewState());
-
-    switch (viewState()) {
-      case 'bound-active':
-        chip.textContent = 'Connected';
-        break;
-      case 'bound-other-account':
-        chip.textContent = 'On another account';
-        break;
-      case 'connected-no-server':
-        chip.textContent = 'Signed in, but your server is not hooked up';
-        break;
-      case 'conflict':
-        chip.textContent = 'Conflict';
-        break;
-      case 'not-connected':
-        chip.textContent = state.errors.bindingStatus && state.bindingStatus === null
-          ? 'Recued cannot tell'
-          : 'Not connected';
-        break;
-    }
-
-    if (state.errors.session !== null) {
-      renderError(doc, card, 'session', state.errors.session);
-    }
-    if (state.errors.bindingStatus !== null) {
-      renderError(doc, card, 'bindingStatus', state.errors.bindingStatus);
-    }
-    if (state.actionMessage !== null) {
-      const msg = append(doc, card, 'p', 'account-bind-message');
+  const renderFeedback = (parent: HTMLElement, location: typeof feedbackAt): void => {
+    if (feedbackAt !== location) return;
+    if (state.actionMessage) {
+      const msg = append(doc, parent, 'p', 'account-result');
       msg.setAttribute(ACCOUNT_BINDING_ACTION_MESSAGE_ATTR, '');
+      msg.setAttribute('role', 'status');
       msg.textContent = state.actionMessage;
     }
-    if (state.errors.action !== null) {
-      renderError(doc, card, 'action', state.errors.action);
-    }
-    renderReadRecovery(card);
+    if (state.errors.action) renderError(doc, parent, 'action', state.errors.action);
+  };
 
-    if (state.session?.authenticated === true && state.session.user !== null) {
-      const signedIn = append(doc, card, 'p', 'account-bind-message');
-      signedIn.setAttribute(ACCOUNT_BINDING_SESSION_ATTR, '');
-      signedIn.textContent = 'Signed in as ' + state.session.user.email;
-      if (boundToAnotherAccount()) {
-        const elsewhere = append(doc, card, 'p', 'account-bind-message');
-        elsewhere.setAttribute(ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR, '');
-        elsewhere.textContent = `This server is on another recued.com account, not ${state.session.user.email}. Moving it takes it off that account.`;
+  const renderRefresh = (parent: HTMLElement): void => {
+    const refreshing = state.action === 'refreshing';
+    button(parent, ACCOUNT_BINDING_RETRY_ATTR, 'refresh', refreshing ? 'Refreshing…' : 'Refresh status',
+      () => refresh(true), refreshing);
+  };
+
+  const renderReview = (parent: HTMLElement, current: Review): void => {
+    const box = append(doc, parent, 'div', 'account-review');
+    const disconnect = current.kind === 'disconnect';
+    const move = current.kind === 'move';
+    const id = disconnect ? 'unbind' : move ? 'conflict' : 'public';
+    const title = append(doc, box, 'h4');
+    const titleId = `account-binding-${id}-title`;
+    title.setAttribute('id', titleId);
+    box.setAttribute('role', 'alertdialog');
+    box.setAttribute('aria-labelledby', titleId);
+    box.setAttribute('aria-describedby', `account-binding-${id}-description`);
+    const owner = binding();
+    let label: string;
+    let description: string;
+    if (current.kind === 'disconnect') {
+      box.setAttribute(ACCOUNT_BINDING_UNBIND_CONFIRMATION_ATTR, '');
+      title.textContent = 'Disconnect this server?';
+      label = 'Disconnect server';
+      description = `This removes the server from ${owner ? accountLabel(owner) : 'recued.com'}. ${
+        user() ? 'This browser stays signed in.' : 'Your browser pairing stays in place.'
+      } You can connect the server again later.`;
+    } else if (current.kind === 'move') {
+      const { incoming, current_owner } = current.conflict;
+      const browser = user();
+      const destination = browser?.id === incoming.account_id ? browser.email : incoming.account_id;
+      title.textContent = 'Move this server?';
+      renderLabelValue(doc, box, 'Current owner', accountLabel(current_owner));
+      renderLabelValue(doc, box, 'New owner',
+        incoming.publisher_handle ? `${destination} (@${incoming.publisher_handle})` : destination);
+      label = `Move to ${destination}`;
+      description = 'The current account will lose this server. Any public address on the new account may move here from another server.';
+    } else if (current.kind === 'public') {
+      title.textContent = 'Move the public address here?';
+      label = 'Move public address';
+      description = `${current.hostname} will leave your other server. This server will need to be reachable before HTTPS can be set up.`;
+    } else {
+      title.textContent = 'Reconnect this server?';
+      label = 'Reconnect server';
+      description = `Renew the connection to ${user()?.email}. If another server uses this account’s public address, reconnecting can move it here.`;
+    }
+    const detail = note(box, description);
+    detail.setAttribute('id', `account-binding-${id}-description`);
+    renderFeedback(box, disconnect || move ? 'server' : 'public');
+    const actions = append(doc, box, 'div', 'account-actions');
+    const pending = hasInFlightWork();
+    const confirm = disconnect ? ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR
+      : move ? ACCOUNT_BINDING_CONFIRM_REBIND_ATTR : ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR;
+    const cancel = disconnect ? ACCOUNT_BINDING_CANCEL_UNBIND_ATTR
+      : move ? ACCOUNT_BINDING_CANCEL_REBIND_ATTR : ACCOUNT_BINDING_CANCEL_PUBLIC_ATTR;
+    button(actions, confirm, disconnect ? 'unlink' : 'link',
+      pending ? (disconnect ? 'Disconnecting…' : current.kind === 'reconnect' ? 'Reconnecting…' : 'Moving…') : label,
+      () => {
+        if (review !== current) return;
+        return disconnect ? unbindFlow(true) : connectFlow(current, true);
+      }, pending, disconnect ? 'danger' : 'primary');
+    button(actions, cancel, 'close', 'Cancel', () => {
+      if (review === current) cancelReview(true);
+    });
+  };
+
+  const renderIdentity = (): void => {
+    const card = append(doc, root, 'section', 'account-card account-identity');
+    const browser = user();
+    const owner = binding();
+    const browserRow = append(doc, card, 'div', 'account-row');
+    const session = append(doc, browserRow, 'div', 'account-identity-info');
+    append(doc, session, 'h3').textContent = 'This browser';
+    if (state.errors.session) renderError(doc, session, 'session', state.errors.session);
+    else if (browser) {
+      const email = append(doc, session, 'span');
+      email.setAttribute(ACCOUNT_BINDING_SESSION_ATTR, '');
+      email.textContent = 'Signed in as ' + browser.email;
+    } else {
+      note(session, owner
+        ? 'Sign in at recued.com, then refresh status here.'
+        : 'You can use Recued without a recued.com account.');
+    }
+    if (browser && opts.runSignOut) {
+      const signingOut = state.action === 'signing-out';
+      button(browserRow, ACCOUNT_BINDING_SIGNOUT_ATTR, 'sign-out', signingOut ? 'Signing out…' : 'Sign out',
+        () => signOutFlow(true), signingOut);
+    }
+    renderFeedback(browserRow, 'browser');
+
+    const row = append(doc, card, 'div', 'account-row');
+    const identity = append(doc, row, 'div', 'account-identity-info');
+    const head = append(doc, identity, 'div', 'account-heading');
+    append(doc, head, 'h3').textContent = 'Server owner';
+    const chip = append(doc, head, 'span', 'account-status');
+    chip.setAttribute(ACCOUNT_BINDING_STATUS_CHIP_ATTR, viewState());
+    chip.textContent = state.errors.bindingStatus ? 'Unknown' : !owner ? 'Not connected'
+      : otherOwner() ? 'On another account' : disconnected(state.proStatus) ? 'Reconnect needed' : 'Connected';
+    if (owner && !otherOwner() && !disconnected(state.proStatus)) chip.setAttribute('data-tone', 'active');
+    if (state.errors.bindingStatus) renderError(doc, identity, 'bindingStatus', state.errors.bindingStatus);
+    if (owner) {
+      const summary = append(doc, identity, 'span');
+      summary.setAttribute(ACCOUNT_BINDING_SUMMARY_ATTR, '');
+      summary.textContent = owner.publisher_handle ? '@' + owner.publisher_handle : owner.account_id;
+      button(row, ACCOUNT_BINDING_UNBIND_ATTR, 'unlink', 'Disconnect', () => openReview({ kind: 'disconnect' }));
+
+      const details = append(doc, row, 'details', 'account-details');
+      details.open = detailsOpen;
+      details.addEventListener('toggle', () => {
+        if (details.isConnected) detailsOpen = details.open;
+      });
+      append(doc, details, 'summary').textContent = 'Connection details';
+      renderLabelValue(doc, details, 'Account', accountLabel(owner));
+      renderLabelValue(doc, details, 'Connected on', formatTimestamp(owner.bound_at));
+      if (owner.rebound_at !== undefined) renderLabelValue(doc, details, 'Reconnected on', formatTimestamp(owner.rebound_at));
+      if (owner.credential_expires_at !== undefined) {
+        renderLabelValue(doc, details, 'Key expires', formatTimestamp(owner.credential_expires_at));
+      }
+      renderLabelValue(doc, details, 'Server fingerprint', owner.server_fingerprint);
+      if (canReconnect() && !disconnected(state.proStatus) && review?.kind !== 'reconnect') renderReconnect(details);
+      if (otherOwner() && browser && review?.kind !== 'move') {
+        const warning = note(row, `Moving the server to ${browser.email} removes it from the current account.`);
+        warning.setAttribute(ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR, '');
+      }
+    } else if (!state.errors.bindingStatus) {
+      note(identity, 'Connecting can move your account’s public address here from another server.');
+    }
+
+    if (!review) renderFeedback(row, 'server');
+    if (review?.kind !== 'move' && (state.bindingStatus?.status === 'unbound' || (otherOwner() && browser))) {
+      const connecting = state.action === 'connecting';
+      button(row, ACCOUNT_BINDING_CONNECT_ATTR, 'link', connecting ? 'Connecting…'
+        : owner && browser ? `Move server to ${browser.email}` : 'Connect your recued.com account',
+        () => startConnect(true), connecting, 'primary');
+    }
+    if (review?.kind === 'move' || review?.kind === 'disconnect') renderReview(row, review);
+  };
+
+  const renderReconnect = (parent: HTMLElement): void => {
+    button(parent, RECONNECT_ATTR, 'link', 'Reconnect server',
+      () => openReview({ kind: 'reconnect', hostname: state.proStatus?.ddns_hostname }));
+  };
+
+  const renderProItem = (parent: HTMLElement, key: 'ddns' | 'acme', item: ProConvenienceItem, name?: string): void => {
+    const row = append(doc, parent, 'div', 'account-service');
+    row.setAttribute(ACCOUNT_BINDING_PRO_ITEM_ATTR, key);
+    append(doc, row, 'span', 'account-service-label').textContent = itemLabel(key);
+    const chip = append(doc, row, 'span', 'account-status');
+    const expired = item.detail === 'cert_expired';
+    chip.textContent = expired ? 'Certificate expired' : itemStateLabel(item.state);
+    if (item.state === 'active' || item.state === 'error') chip.setAttribute('data-tone', item.state);
+    const value = append(doc, row, 'div', 'account-service-value');
+    if (name) append(doc, value, 'strong').textContent = name;
+    if (item.expires_at !== undefined) {
+      note(value, (expired ? 'Expired ' : 'Expires ') + formatTimestamp(item.expires_at));
+    }
+    if (item.detail && !expired && item.detail !== 'not_reachable'
+      && item.detail !== 'handle_on_another_server' && item.detail !== 'free_account'
+      && item.detail !== 'no_binding' && !disconnected(state.proStatus)) {
+      const detail = proDetailCopy(item.detail);
+      if (detail) note(value, detail);
+    }
+  };
+
+  const renderPublicAccess = (): void => {
+    const card = append(doc, root, 'section', 'account-card account-public');
+    const header = append(doc, card, 'div', 'account-heading');
+    append(doc, header, 'h3').textContent = 'Public access';
+    renderRefresh(header);
+    const pro = state.proStatus;
+    if (state.errors.proStatus) renderError(doc, card, 'proStatus', state.errors.proStatus);
+    if (!pro) {
+      if (!state.errors.proStatus) note(card, 'Refresh status to check the server owner and public address.');
+      renderFeedback(card, 'public');
+      return;
+    }
+    const { ddns, acme } = pro.items;
+    const elsewhere = publicName();
+    if (disconnected(pro)) {
+      note(card, 'recued.com no longer recognizes this server. Sign in as the owner and reconnect it.');
+      if (canReconnect() && review?.kind !== 'reconnect') renderReconnect(card);
+    } else if (pro.entitlement === 'unavailable' || pro.entitlement === 'pending') {
+      note(card, 'The plan and public address could not be verified. Refresh status to try again.');
+    } else if (pro.entitlement === 'unbound') {
+      note(card, 'Connect an account to check its public address and HTTPS certificate.');
+    } else if (pro.entitlement === 'not_entitled') {
+      note(card, 'On the Free plan, you can set up your own domain and HTTPS certificate in Server settings.');
+    } else {
+      const services = append(doc, card, 'div', 'account-services');
+      renderProItem(services, 'ddns', ddns, pro.ddns_hostname);
+      renderProItem(services, 'acme', acme);
+      if (ddns.state === 'awaiting-reachability' || acme.state === 'awaiting-reachability') {
+        note(card, 'Check that this server can be reached from the internet, then refresh status.');
+      } else if (acme.detail === 'cert_expired') {
+        note(card, 'Open Server settings to check certificate renewal.');
+      }
+      if (ddns.state === 'inactive-elsewhere' && review?.kind !== 'public') {
+        const actionable = elsewhere && user();
+        const warning = note(card, actionable
+          ? `Only one server can use ${elsewhere} at a time. Moving it here takes it off your other server.`
+          : elsewhere ? 'Only one server can use this address at a time. Sign in as the server owner to move it here.'
+            : 'Only one server can use this address at a time. Refresh status to confirm its name.');
+        warning.setAttribute('id', ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ID);
+        warning.setAttribute(ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR, '');
+        if (actionable) {
+          button(card, ACCOUNT_BINDING_CONNECT_ATTR, 'link', 'Make this your public server',
+            () => startConnect(true), false, 'primary');
+        }
       }
     }
-
-    const binding = state.bindingStatus?.binding ?? null;
-    if (binding !== null) renderStatusSummary(card, binding);
-    // ⛔ Connecting again moves the address. The button read "Check the
-    // connection again", and on a second server it took the account's web
-    // address and certificate off the first.
-    if (addressHeldElsewhere()) {
-      const note = append(doc, card, 'p', 'account-bind-message');
-      note.setAttribute('id', ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ID);
-      note.setAttribute(ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR, '');
-      note.textContent = `Moves ${publicAddress()} and its certificate here from your other server.`;
-    }
-    renderConflict(card);
-    renderUnbindConfirmation(card);
-    renderActions(card);
+    if (review?.kind === 'public' || review?.kind === 'reconnect') renderReview(card, review);
+    else renderFeedback(card, 'public');
   };
 
-  const renderProItem = (
-    parent: HTMLElement,
-    key: 'ddns' | 'acme',
-    item: ProConvenienceItem,
-    value?: string,
-  ): void => {
-    const row = append(doc, parent, 'div', 'account-bind-pro-item');
-    row.setAttribute(ACCOUNT_BINDING_PRO_ITEM_ATTR, key);
-    const label = append(doc, row, 'span', 'account-bind-pro-label');
-    label.textContent = itemLabel(key);
-    if (value !== undefined && value.length > 0) {
-      const valueEl = append(doc, row, 'span', 'account-bind-pro-value');
-      valueEl.textContent = value;
-    }
-    const stateEl = append(doc, row, 'span', 'account-bind-pro-state');
-    stateEl.textContent = itemStateLabel(item.state);
-    const detailCopy =
-      item.detail !== undefined ? proDetailCopy(item.detail) : undefined;
-    if (detailCopy !== undefined) {
-      const detail = append(doc, row, 'span', 'account-bind-pro-detail');
-      detail.textContent = detailCopy;
-    }
-    if (item.expires_at !== undefined) {
-      const expiry = append(doc, row, 'span', 'account-bind-pro-detail');
-      expiry.textContent = 'Expires ' + formatTimestamp(item.expires_at);
-    }
-  };
-
-  // Free-account card (R27): the marketplace publisher handle is a Free, not a
-  // Pro, item — the same handle string the Pro DDNS/ACME conveniences face. The
-  // proStatus read backs both this card and the Pro card; its error surfaces
-  // ONCE here (the first pro-derived card), then both no-op on a null status.
-  const renderFreeAccountCard = (parent: HTMLElement): void => {
-    const card = append(doc, parent, 'section', 'account-bind-card');
-    card.setAttribute(ACCOUNT_BINDING_FREE_CARD_ATTR, '');
-    const header = append(doc, card, 'div', 'account-bind-card-head');
-    const title = append(doc, header, 'h3');
-    // ⛔ Titled "Free account" with "Your recued.com account is free" on every
-    // plan, so a Pro owner read it beside "Pro — active". The plan is the Pro
-    // card's line; this card is what every account includes.
-    title.textContent = 'Marketplace';
-
-    const blurb = append(doc, card, 'p', 'account-bind-message');
-    blurb.textContent =
-      'Every recued.com account includes a name in the Marketplace, so you can share Recipes and Packs.';
-
-    if (state.errors.proStatus !== null) {
-      renderError(doc, card, 'proStatus', state.errors.proStatus);
-    }
-    if (state.proStatus === null) return;
-
-    const handle = state.proStatus.publisher_handle;
-    if (handle !== undefined && handle.length > 0) {
-      const handleRow = append(doc, card, 'div', 'account-bind-kv');
-      handleRow.setAttribute(ACCOUNT_BINDING_FREE_HANDLE_ATTR, '');
-      const handleKey = append(doc, handleRow, 'span', 'account-bind-k');
-      handleKey.textContent = 'Your Marketplace name';
-      const handleValue = append(doc, handleRow, 'span', 'account-bind-v');
-      handleValue.textContent = '@' + handle;
-
-      const pubRow = append(doc, card, 'div', 'account-bind-kv');
-      const pubKey = append(doc, pubRow, 'span', 'account-bind-k');
-      pubKey.textContent = 'Publishing';
-      const pubValue = append(doc, pubRow, 'span', 'account-bind-v');
-      pubValue.textContent = 'Free';
-      const manage = append(
-        doc,
-        pubRow,
-        'a',
-        'account-bind-dashboard-link account-bind-dashboard-inline',
-      );
-      manage.setAttribute('href', dashboardUrl);
-      manage.setAttribute('target', '_blank');
-      manage.setAttribute('rel', 'noopener noreferrer');
-      manage.setAttribute(ACCOUNT_BINDING_PUBLISHING_LINK_ATTR, '');
-      manage.innerHTML = renderActionLabel('external-link', 'Manage in dashboard');
+  const renderAccountExtras = (): void => {
+    const pro = state.proStatus;
+    if (!pro) return;
+    const extras = append(doc, root, 'div', 'account-extras');
+    const market = append(doc, extras, 'section', 'account-card');
+    market.setAttribute(ACCOUNT_BINDING_FREE_CARD_ATTR, '');
+    append(doc, market, 'h3').textContent = 'Marketplace';
+    if (pro.publisher_handle) {
+      const handle = append(doc, market, 'strong');
+      handle.setAttribute(ACCOUNT_BINDING_FREE_HANDLE_ATTR, '');
+      handle.textContent = '@' + pro.publisher_handle;
+      note(market, 'Publishing Recipes and Packs is free on every plan.');
+      dashboard(market, ACCOUNT_BINDING_PUBLISHING_LINK_ATTR, 'Manage in dashboard');
     } else {
-      const claim = append(doc, card, 'p', 'account-bind-message');
+      const claim = note(market, 'Choose a name to share Recipes and Packs for free.');
       claim.setAttribute(ACCOUNT_BINDING_FREE_CLAIM_ATTR, '');
-      claim.textContent = 'You have not picked a Marketplace name yet.';
-      const link = append(
-        doc,
-        card,
-        'a',
-        'account-bind-dashboard-link rx-btn rx-btn-secondary',
-      );
-      link.setAttribute('href', dashboardUrl);
-      link.setAttribute('target', '_blank');
-      link.setAttribute('rel', 'noopener noreferrer');
-      link.setAttribute(ACCOUNT_BINDING_PUBLISHING_LINK_ATTR, '');
-      link.innerHTML = renderActionLabel('external-link', 'Pick your name in the dashboard');
+      dashboard(market, ACCOUNT_BINDING_PUBLISHING_LINK_ATTR, 'Pick your name in the dashboard');
     }
-  };
-
-  const renderProCard = (parent: HTMLElement): void => {
-    const card = append(doc, parent, 'section', 'account-bind-card');
-    const header = append(doc, card, 'div', 'account-bind-card-head');
-    const title = append(doc, header, 'h3');
-    title.textContent = 'What Pro saves you';
-    if (state.proStatus !== null) {
-      const chip = append(doc, header, 'span', 'account-bind-chip');
-      chip.textContent = entitlementLabel(state.proStatus.entitlement);
-    }
-    const blurb = append(doc, card, 'p', 'account-bind-message');
-    blurb.textContent =
-      'Optional $5.99/mo conveniences that save setup work — a ready-to-use web address and an auto-renewing HTTPS certificate. You can set these up yourself for free instead.';
-    // proStatus errors surface once on the Free card above.
-    if (state.proStatus === null) return;
-
-    const lifecycleRow = append(doc, card, 'div', 'account-bind-kv');
-    lifecycleRow.setAttribute(ACCOUNT_BINDING_PRO_LIFECYCLE_ATTR, '');
-    const lifecycleKey = append(doc, lifecycleRow, 'span', 'account-bind-k');
-    lifecycleKey.textContent = 'Plan';
-    const lifecycleValue = append(doc, lifecycleRow, 'span', 'account-bind-v');
-    lifecycleValue.textContent = lifecycleLabel(state.proStatus.entitlement);
-
-    const items = append(doc, card, 'div', 'account-bind-pro-items');
-    renderProItem(items, 'ddns', state.proStatus.items.ddns, state.proStatus.ddns_hostname);
-    renderProItem(items, 'acme', state.proStatus.items.acme);
-
-    // DDNS on/off + cert renew live on Server ▸ Hostnames (fork 1); Account
-    // reflects status only. The CTA links out to the dashboard for billing —
-    // "Subscribe" when not yet on Pro, "Manage billing" when active.
-    const entitled = state.proStatus.entitlement === 'entitled';
-    const cta = append(
-      doc,
-      card,
-      'a',
-      'account-bind-dashboard-link rx-btn rx-btn-secondary',
-    );
-    cta.setAttribute('href', dashboardUrl);
-    cta.setAttribute('target', '_blank');
-    cta.setAttribute('rel', 'noopener noreferrer');
-    cta.setAttribute(ACCOUNT_BINDING_PRO_SUBSCRIBE_ATTR, '');
-    cta.innerHTML = renderActionLabel('external-link', entitled ? 'Manage billing in dashboard' : 'Subscribe in dashboard');
+    const plan = append(doc, extras, 'section', 'account-card');
+    append(doc, plan, 'h3').textContent = 'Subscription';
+    const lifecycle = append(doc, plan, 'strong');
+    lifecycle.setAttribute(ACCOUNT_BINDING_PRO_LIFECYCLE_ATTR, '');
+    lifecycle.textContent = lifecycleLabel(pro.entitlement);
+    note(plan, 'Pro includes a public web address and an auto-renewing HTTPS certificate for $5.99/month.');
+    dashboard(plan, ACCOUNT_BINDING_PRO_SUBSCRIBE_ATTR,
+      pro.entitlement === 'entitled' ? 'Manage billing in dashboard'
+        : pro.entitlement === 'not_entitled' || pro.entitlement === 'unbound' ? 'Subscribe in dashboard'
+          : 'Check plan in dashboard');
   };
 
   function render(): void {
     if (disposed) return;
     root.setAttribute(ACCOUNT_BINDING_PANEL_STATE_ATTR, state.phase === 'loading' ? 'loading' : viewState());
     clearChildren(root);
+    const head = append(doc, root, 'div', 'account-heading account-title');
+    append(doc, head, 'h2').textContent = 'Account';
+    dashboard(head, ACCOUNT_BINDING_DASHBOARD_LINK_ATTR, 'Open dashboard');
     if (state.phase === 'loading') {
-      const loading = append(doc, root, 'div', 'account-bind-loading');
+      const loading = note(root, 'Loading account status…');
       loading.setAttribute(ACCOUNT_BINDING_LOADING_ATTR, '');
-      loading.textContent = 'Loading account status...';
+      loading.setAttribute('role', 'status');
       return;
     }
-    renderConnectionCard(root);
-    renderFreeAccountCard(root);
-    renderProCard(root);
+    renderIdentity();
+    renderPublicAccess();
+    renderAccountExtras();
   }
 
-  const refresh = async (
-    fromRetry = false,
-    ownFocus = false,
-  ): Promise<void> => {
-    if (fromRetry && (disposed || isBusy())) return;
-    const generation = ++loadGeneration;
-    state = {
-      ...state,
-      phase: fromRetry
-        ? 'ready'
-        : state.bindingStatus === null && state.proStatus === null
-          ? 'loading'
-          : 'ready',
-      action: fromRetry ? 'refreshing' : state.action,
-      errors: {
-        ...state.errors,
-        bindingStatus: null,
-        proStatus: null,
-        session: null,
-      },
-    };
+  const clearFeedback = (): void => {
+    state.errors.action = null;
+    state.actionMessage = null;
+  };
+
+  const openReview = (next: Review): void => {
+    if (!canStart()) return;
+    review = next;
+    clearFeedback();
+    feedbackAt = next.kind === 'disconnect' || next.kind === 'move' ? 'server' : 'public';
     render();
-    if (fromRetry && ownFocus) focusControl(ACCOUNT_BINDING_RETRY_ATTR);
+    focusControl(next.kind === 'disconnect' ? ACCOUNT_BINDING_CANCEL_UNBIND_ATTR
+      : next.kind === 'move' ? ACCOUNT_BINDING_CANCEL_REBIND_ATTR : ACCOUNT_BINDING_CANCEL_PUBLIC_ATTR);
+  };
 
-    // Both server reads first — they are local pair-rpcs and always safe.
-    const [binding, pro] = await Promise.allSettled([
-      opts.runBindingStatus(),
-      opts.runProStatus(),
-    ]);
-    if (disposed || generation !== loadGeneration) return;
-    const nextBindingStatus =
-      binding.status === 'fulfilled' ? binding.value : state.bindingStatus;
-
-    // …then the recued.com session, ONLY when this server is bound to an
-    // account. An unbound server has no account to ask about, so a background
-    // probe would be a cloud call the owner never asked for; `connectFlow`
-    // reads the session explicitly when they press Connect. A skipped read
-    // keeps the last known session (an unbind does not sign the browser out).
-    let session: AccountBindingAuthSession | null = state.session;
-    let sessionError: string | null = null;
-    if (opts.runReadSession !== undefined && nextBindingStatus?.status === 'bound') {
-      try {
-        session = await opts.runReadSession();
-      } catch (err) {
-        sessionError = readErrorMessage(err, 'recued.com');
-      }
-      if (disposed || generation !== loadGeneration) return;
-    }
-
-    const returnFromRetry = fromRetry
-      && ownFocus
-      && controlHasFocus(ACCOUNT_BINDING_RETRY_ATTR);
-    state = {
-      ...state,
-      phase: 'ready',
-      action: fromRetry ? 'idle' : state.action,
-      bindingStatus: nextBindingStatus,
-      proStatus: pro.status === 'fulfilled' ? pro.value : state.proStatus,
-      session,
-      errors: {
-        ...state.errors,
-        bindingStatus: binding.status === 'rejected'
-          ? readErrorMessage(binding.reason, 'server')
-          : null,
-        proStatus: pro.status === 'rejected'
-          ? readErrorMessage(pro.reason, 'server')
-          : null,
-        session: sessionError,
-      },
-    };
+  const cancelReview = (ownFocus: boolean): void => {
+    if (!canStart() || !review) return;
+    const { kind } = review;
+    review = null;
+    clearFeedback();
+    if (kind === 'move' || kind === 'public') state.actionMessage = 'Nothing was moved.';
     render();
-    if (returnFromRetry) {
-      focusControl(hasReadError()
-        ? ACCOUNT_BINDING_RETRY_ATTR
-        : ACCOUNT_BINDING_CONNECT_ATTR);
-    }
+    if (ownFocus) focusControl(kind === 'disconnect' ? ACCOUNT_BINDING_UNBIND_ATTR
+      : kind === 'reconnect' ? RECONNECT_ATTR : ACCOUNT_BINDING_CONNECT_ATTR);
   };
 
-  const refreshAndTrack = (): Promise<void> => {
-    pendingLoad = refresh();
-    return pendingLoad;
-  };
-
-  const retryAndTrack = (ownFocus = false): Promise<void> => {
-    if (disposed || isBusy()) return pendingLoad;
-    pendingLoad = refresh(true, ownFocus);
-    return pendingLoad;
-  };
-
-  const connectFlow = async (
-    confirm_rebind: boolean,
-    ownFocus = false,
-  ): Promise<void> => {
-    if (disposed || isBusy() || mutationInFlight) return;
-    const actionAttr = confirm_rebind
-      ? ACCOUNT_BINDING_CONFIRM_REBIND_ATTR
-      : ACCOUNT_BINDING_CONNECT_ATTR;
-    mutationInFlight = true;
-    try {
-      setState({
-        action: confirm_rebind ? 'confirming' : 'connecting',
-        errors: { ...state.errors, action: null },
-        actionMessage: null,
-      });
-      if (ownFocus) focusControl(actionAttr);
-      const movingAddress = !confirm_rebind && addressHeldElsewhere();
-      const address = publicAddress();
-      // The one place an UNBOUND server may reach the auth Worker: the owner
-      // pressed Connect, so the cloud call is the action they asked for. It
-      // costs no extra request — `mintBindingToken` fetches the same session
-      // itself when it holds no CSRF token — and reading it here lets the card
-      // name who is signed in even when the bind that follows doesn't land.
-      if (opts.runReadSession !== undefined) {
-        try {
-          const session = await opts.runReadSession();
-          if (disposed) return;
-          const preserveActionFocus = ownFocus && controlHasFocus(actionAttr);
-          setState({ session });
-          if (preserveActionFocus) focusControl(actionAttr);
-        } catch {
-          // The mint below fails the same way and owns the error copy.
-        }
-      }
-      const token = await opts.mintBindingToken();
-      const result = await opts.runBind({
-        binding_token: token.binding_token,
-        ...(confirm_rebind ? { confirm_rebind: true } : {}),
-      });
-      if (result.outcome === 'conflict') {
-        const returnToConflict = ownFocus && controlHasFocus(actionAttr);
-        setState({
-          action: 'idle',
-          conflict: result,
-          actionMessage: 'Say yes before this server moves.',
-        });
-        if (returnToConflict) {
-          focusControl(confirm_rebind
-            ? ACCOUNT_BINDING_CONFIRM_REBIND_ATTR
-            : ACCOUNT_BINDING_CANCEL_REBIND_ATTR);
-        }
-        return;
-      }
-      const returnToConnect = ownFocus && controlHasFocus(actionAttr);
-      setState({
-        action: 'idle',
-        conflict: null,
-        actionMessage:
-          result.outcome === 'rebound'
-            ? 'Your server now belongs to this recued.com account.'
-            : 'Your server is hooked up to this recued.com account.',
-      });
-      const refreshPromise = refreshAndTrack();
-      if (returnToConnect) focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      await refreshPromise;
-      // Said only once the fresh read shows it: the move is recued.com's, and
-      // the address lines below show when it points here.
-      if (movingAddress && !disposed && !addressHeldElsewhere()) {
-        setState({ actionMessage: `This server now holds ${address} and its certificate.` });
-      }
-      if (returnToConnect && focusIsUnowned()) {
-        focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      }
-    } catch (err) {
-      const returnToAction = ownFocus && controlHasFocus(actionAttr);
-      setActionError(bindErrorMessage(err));
-      if (returnToAction) focusControl(actionAttr);
-    } finally {
-      mutationInFlight = false;
-    }
-  };
-
-  const cancelRebind = (ownFocus = false): void => {
-    if (disposed || isBusy()) return;
-    const returnToConnect = ownFocus
-      && controlHasFocus(ACCOUNT_BINDING_CANCEL_REBIND_ATTR);
-    setState({
-      conflict: null,
-      actionMessage: 'Nothing was moved.',
-      errors: { ...state.errors, action: null },
-    });
-    if (returnToConnect) focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-  };
-
-  const openUnbindConfirmation = (ownFocus = false): void => {
-    if (disposed || isBusy() || unbindConfirmationOpen) return;
-    const moveToSafeAction = ownFocus
-      && controlHasFocus(ACCOUNT_BINDING_UNBIND_ATTR);
-    unbindConfirmationOpen = true;
+  const dismissReview = (): void => {
+    // Invalidate pending handoffs as well. A late conflict must never open a
+    // confirmation after leaving and returning to Account.
+    navigation++;
+    if (!review) return;
+    review = null;
+    clearFeedback();
     render();
-    if (moveToSafeAction) focusControl(ACCOUNT_BINDING_CANCEL_UNBIND_ATTR);
   };
 
-  const cancelUnbind = (ownFocus = false): void => {
-    if (disposed || isBusy() || !unbindConfirmationOpen) return;
-    const returnToUnbind = ownFocus
-      && controlHasFocus(ACCOUNT_BINDING_CANCEL_UNBIND_ATTR);
-    unbindConfirmationOpen = false;
-    render();
-    if (returnToUnbind) focusControl(ACCOUNT_BINDING_UNBIND_ATTR);
-  };
-
-  // Escape answers an open confirmation the way its Cancel does, with focus
-  // back on the control that opened it. ⛔ Both alert dialogs ignored it.
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape' || event.isComposing || disposed || isBusy()) return;
-    if (state.conflict !== null) {
-      event.preventDefault();
-      cancelRebind(false);
-      focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      return;
-    }
-    if (unbindConfirmationOpen) {
-      event.preventDefault();
-      cancelUnbind(false);
-      focusControl(ACCOUNT_BINDING_UNBIND_ATTR);
-    }
+    if (event.key !== 'Escape' || event.isComposing || !review || !canStart()) return;
+    event.preventDefault();
+    cancelReview(true);
   };
   root.addEventListener('keydown', onKeyDown as EventListener);
 
+  const readStatus = async (): Promise<Reads> => {
+    const [bindingRead, proRead] = await Promise.allSettled([
+      opts.runBindingStatus(), opts.runProStatus(),
+    ]);
+    const bindingStatus = bindingRead.status === 'fulfilled' ? bindingRead.value : null;
+    let proStatus = proRead.status === 'fulfilled' ? proRead.value : null;
+    const errors: Reads['errors'] = {
+      bindingStatus: bindingRead.status === 'rejected' ? readErrorMessage(bindingRead.reason, 'server') : null,
+      proStatus: proRead.status === 'rejected' ? readErrorMessage(proRead.reason, 'server') : null,
+      action: null, session: null,
+    };
+    // Never combine a previous owner's plan with a new binding after a race.
+    const owner = bindingStatus?.binding;
+    if (proStatus && bindingStatus && (bindingStatus.status === 'bound'
+      ? !owner || proStatus.account_id !== owner.account_id || proStatus.entitlement === 'unbound'
+        || (owner.publisher_handle && proStatus.publisher_handle && proStatus.publisher_handle !== owner.publisher_handle)
+      : proStatus.entitlement !== 'unbound')) {
+      proStatus = null;
+      errors.proStatus = 'The server and plan details changed. Refresh status to check again.';
+    }
+    if (!bindingStatus) proStatus = null;
+
+    // Only a confirmed binding warrants a background cloud request. Unbinding
+    // the server leaves the last known browser session alone.
+    let session = state.session;
+    if (!disposed && opts.runReadSession && bindingStatus?.status === 'bound') {
+      try {
+        session = await opts.runReadSession();
+      } catch (err) {
+        errors.session = readErrorMessage(err, 'recued.com');
+        session = null;
+      }
+    }
+    return { bindingStatus, proStatus, session, errors };
+  };
+
+  const applyReads = (reads: Reads): void => {
+    if (!sameBinding(binding(), reads.bindingStatus?.binding ?? null)) detailsOpen = false;
+    review = null;
+    state = { ...reads, phase: 'ready', action: 'idle', actionMessage: null };
+  };
+
+  const refresh = (ownFocus = false): Promise<void> => {
+    if (disposed || state.action !== 'idle') return pendingLoad;
+    feedbackAt = 'public';
+    review = null;
+    clearFeedback();
+    state.action = 'refreshing';
+    render();
+    if (ownFocus) focusControl(ACCOUNT_BINDING_RETRY_ATTR, 'start');
+    pendingLoad = readStatus().then((reads) => {
+      if (disposed) return;
+      const restore = ownFocus && hasFocus(ACCOUNT_BINDING_RETRY_ATTR);
+      applyReads(reads);
+      render();
+      if (restore) focusControl(ACCOUNT_BINDING_RETRY_ATTR, 'start');
+    });
+    return pendingLoad;
+  };
+
+  const begin = (action: AccountBindingActionPhase, attr: string, ownFocus: boolean): void => {
+    state.action = action;
+    clearFeedback();
+    render();
+    if (ownFocus) focusControl(attr);
+  };
+
+  const finish = (attr: string, ownFocus: boolean, destination = attr): void => {
+    if (disposed) return;
+    const restore = ownFocus && hasFocus(attr);
+    state.action = 'idle';
+    render();
+    if (restore) {
+      const next = root.querySelector?.(`[${destination}]`) ? destination : ACCOUNT_BINDING_RETRY_ATTR;
+      // Keep the result and the two service states in view together. Replacing
+      // a long confirmation can otherwise leave just the Refresh button visible.
+      focusControl(next, next === ACCOUNT_BINDING_RETRY_ATTR && feedbackAt === 'public' ? 'start' : 'nearest');
+    }
+  };
+
+  const changed = async (attr: string, ownFocus: boolean): Promise<void> => {
+    const reads = await readStatus();
+    if (disposed) return;
+    applyReads(reads);
+    state.errors.action = 'Account details changed or could not be verified. Review the current status and try again.';
+    finish(attr, ownFocus, ACCOUNT_BINDING_RETRY_ATTR);
+  };
+
+  const connectFlow = async (
+    current: Exclude<Review, { kind: 'disconnect' }> | null,
+    ownFocus: boolean,
+  ): Promise<void> => {
+    if (!canStart() || !state.bindingStatus || review !== current) return;
+    const move = current?.kind === 'move';
+    const publicChange = current?.kind === 'public' || current?.kind === 'reconnect';
+    const attr = move ? ACCOUNT_BINDING_CONFIRM_REBIND_ATTR
+      : publicChange ? ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR : ACCOUNT_BINDING_CONNECT_ATTR;
+    const expectedOwner = binding();
+    const expectedUser = move ? current.conflict.incoming.account_id : user()?.id;
+    const started = navigation;
+    feedbackAt = publicChange ? 'public' : 'server';
+    begin(current ? 'confirming' : 'connecting', attr, ownFocus);
+    try {
+      // The owner's Connect press is the one place we look up a browser
+      // session for an unbound server. Never confirm a move for a new login.
+      if (opts.runReadSession) {
+        const session = await opts.runReadSession();
+        if (disposed) return;
+        state.session = session;
+        if (expectedUser && signedIn(session)?.id !== expectedUser) {
+          return await changed(attr, ownFocus);
+        }
+        if (!signedIn(session)) throw new Error('Sign in at recued.com, then try again.');
+      }
+      if (publicChange) {
+        const latest = await opts.runProStatus();
+        if (disposed) return;
+        if (latest.account_id !== expectedOwner?.account_id || latest.ddns_hostname !== current.hostname
+          || latest.publisher_handle !== state.proStatus?.publisher_handle
+          || latest.entitlement !== state.proStatus?.entitlement
+          || latest.items.ddns.state !== state.proStatus.items.ddns.state
+          || disconnected(latest) !== disconnected(state.proStatus)) {
+          return await changed(attr, ownFocus);
+        }
+      }
+      if (navigation !== started) return finish(attr, false);
+      const token = await opts.mintBindingToken();
+      if (disposed) return;
+      if (navigation !== started) return finish(attr, false);
+      if (expectedOwner || move) {
+        const latest = await opts.runBindingStatus();
+        if (disposed) return;
+        if (latest.status !== state.bindingStatus.status || !sameBinding(expectedOwner, latest.binding)
+          || (move && expectedOwner && (current.conflict.current_owner.account_id !== expectedOwner.account_id
+            || current.conflict.current_owner.server_fingerprint !== expectedOwner.server_fingerprint))) {
+          return await changed(attr, ownFocus);
+        }
+      }
+      if (navigation !== started) return finish(attr, false);
+      const result = await opts.runBind({
+        binding_token: token.binding_token,
+        ...(move ? { confirm_rebind: true } : {}),
+      });
+      if (disposed) return;
+      if (result.outcome === 'conflict') {
+        if (started !== navigation) return finish(attr, false);
+        if ((user() && result.incoming.account_id !== user()?.id)
+          || (expectedOwner && (result.current_owner.account_id !== expectedOwner.account_id
+            || result.current_owner.server_fingerprint !== expectedOwner.server_fingerprint))) {
+          return await changed(attr, ownFocus);
+        }
+        const restore = ownFocus && hasFocus(attr);
+        state.action = 'idle';
+        review = { kind: 'move', conflict: result };
+        feedbackAt = 'server';
+        render();
+        if (restore) focusControl(ACCOUNT_BINDING_CANCEL_REBIND_ATTR);
+        return;
+      }
+      const reads = await readStatus();
+      if (disposed) return;
+      applyReads(reads);
+      if (binding()?.account_id !== result.binding.account_id
+        || binding()?.server_fingerprint !== result.binding.server_fingerprint) {
+        state.errors.action = 'The server connection could not be confirmed. Refresh status to check again.';
+      } else if (disconnected(state.proStatus)) {
+        state.errors.action = 'recued.com still reports this server as disconnected. Refresh status to check again.';
+      } else if (current?.kind === 'public') {
+        state.actionMessage = publicResult(current.hostname, state.proStatus);
+      } else {
+        state.actionMessage = result.outcome === 'rebound'
+          ? 'Your server now belongs to this recued.com account.'
+          : 'Your server is hooked up to this recued.com account.';
+      }
+      finish(attr, ownFocus, ACCOUNT_BINDING_RETRY_ATTR);
+    } catch (err) {
+      state.errors.action = bindErrorMessage(err);
+      finish(attr, ownFocus);
+    }
+  };
+
+  const startConnect = async (ownFocus: boolean): Promise<void> => {
+    if (!canStart() || !state.bindingStatus) return;
+    const hostname = publicName();
+    if (hostname && user()) {
+      openReview({ kind: 'public', hostname });
+      return;
+    }
+    if (binding() && !otherOwner()) return;
+    review = null;
+    await connectFlow(null, ownFocus);
+  };
+
   const unbindFlow = async (ownFocus = false): Promise<void> => {
-    if (disposed || isBusy() || mutationInFlight) return;
-    mutationInFlight = true;
+    const expected = binding();
+    if (!canStart() || !expected) return;
+    const started = navigation;
+    const attr = ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR;
+    feedbackAt = 'server';
+    begin('unbinding', attr, ownFocus);
     try {
-      setState({
-        action: 'unbinding',
-        errors: { ...state.errors, action: null },
-        actionMessage: null,
-      });
-      if (ownFocus) focusControl(ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR);
+      // A different login invalidates the wording of an open Disconnect
+      // review too. Local-only recovery still works when no session is known.
+      if (review?.kind === 'disconnect' && user() && opts.runReadSession) {
+        const session = await opts.runReadSession().catch(() => null);
+        if (disposed) return;
+        if (signedIn(session)?.id !== user()?.id) return await changed(attr, ownFocus);
+      }
+      const latest = await opts.runBindingStatus();
+      if (disposed) return;
+      if (started !== navigation) return finish(attr, false);
+      if (latest.status !== 'bound' || !sameBinding(expected, latest.binding)) return await changed(attr, ownFocus);
       const result = await opts.runUnbind();
-      const advanceToConnect = ownFocus
-        && controlHasFocus(ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR);
-      unbindConfirmationOpen = false;
-      setState({
-        action: 'idle',
-        conflict: null,
-        actionMessage: unbindMessage(result),
-      });
-      const refreshPromise = refreshAndTrack();
-      if (advanceToConnect) focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      await refreshPromise;
-      if (advanceToConnect && focusIsUnowned()) {
-        focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      }
+      if (disposed) return;
+      const reads = await readStatus();
+      if (disposed) return;
+      applyReads(reads);
+      state.actionMessage = unbindMessage(result);
+      finish(attr, ownFocus, ACCOUNT_BINDING_CONNECT_ATTR);
     } catch (err) {
-      const returnToConfirm = ownFocus
-        && controlHasFocus(ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR);
-      setActionError(errMessage(err));
-      if (returnToConfirm) focusControl(ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR);
-    } finally {
-      mutationInFlight = false;
+      state.errors.action = errMessage(err);
+      finish(attr, ownFocus);
     }
   };
 
-  // Signs out of the recued.com browser session ONLY (Worker local scope). The
-  // server↔account binding is untouched — this is not an unbind. After it
-  // resolves, refresh() re-reads the session (now unauthenticated) so the
-  // "Signed in as" line + Sign out button drop away.
   const signOutFlow = async (ownFocus = false): Promise<void> => {
-    if (
-      disposed
-      || isBusy()
-      || mutationInFlight
-      || opts.runSignOut === undefined
-    ) return;
-    mutationInFlight = true;
+    if (!canStart() || !opts.runSignOut || !user()) return;
+    const attr = ACCOUNT_BINDING_SIGNOUT_ATTR;
+    review = null;
+    feedbackAt = 'browser';
+    begin('signing-out', attr, ownFocus);
     try {
-      setState({
-        action: 'signing-out',
-        errors: { ...state.errors, action: null },
-        actionMessage: null,
-      });
-      if (ownFocus) focusControl(ACCOUNT_BINDING_SIGNOUT_ATTR);
       await opts.runSignOut();
-      const advanceToConnect = ownFocus
-        && controlHasFocus(ACCOUNT_BINDING_SIGNOUT_ATTR);
-      // Clear the session LOCALLY the instant sign-out succeeds — do not wait
-      // for (or trust) the follow-up read. This drops the "Signed in as" line +
-      // the Sign out button immediately (no enabled-button window for a
-      // duplicate POST), and survives a failed re-read: refresh() preserves the
-      // previous session on a rejected read, so a stale authenticated value
-      // would otherwise re-appear after the cookie was already cleared.
-      setState({
-        action: 'idle',
-        session: null,
-        actionMessage:
-          'Signed out of recued.com in this browser. Your server is still paired.',
-      });
-      const refreshPromise = refreshAndTrack();
-      if (advanceToConnect) focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      await refreshPromise;
-      if (advanceToConnect && focusIsUnowned()) {
-        focusControl(ACCOUNT_BINDING_CONNECT_ATTR);
-      }
+      if (disposed) return;
+      // Clear the browser session even if the following status read fails.
+      state.session = null;
+      const reads = await readStatus();
+      if (disposed) return;
+      applyReads(reads);
+      state.actionMessage = 'Signed out of recued.com in this browser. Your server is still paired.';
+      finish(attr, ownFocus, ACCOUNT_BINDING_DASHBOARD_LINK_ATTR);
     } catch (err) {
-      const returnToSignOut = ownFocus
-        && controlHasFocus(ACCOUNT_BINDING_SIGNOUT_ATTR);
-      setActionError(errMessage(err));
-      if (returnToSignOut) focusControl(ACCOUNT_BINDING_SIGNOUT_ATTR);
-    } finally {
-      mutationInFlight = false;
+      state.errors.action = errMessage(err);
+      finish(attr, ownFocus);
     }
   };
 
-  render();
-  pendingLoad = refresh();
-
+  void refresh();
   return {
-    getState: () => cloneState(state),
+    getState: () => ({ ...state, errors: { ...state.errors }, conflict: review?.kind === 'move' ? review.conflict : null }),
     viewState,
-    hasInFlightWork: () => !disposed && mutationInFlight,
-    refresh: refreshAndTrack,
+    hasInFlightWork,
+    refresh: () => refresh(),
     whenLoaded: () => pendingLoad,
-    connect: () => connectFlow(false),
-    confirmRebind: () => connectFlow(true),
-    cancelRebind: () => cancelRebind(false),
-    unbind: unbindFlow,
-    signOut: signOutFlow,
+    connect: () => startConnect(false),
+    confirmRebind: () => review?.kind === 'move' ? connectFlow(review, false) : Promise.resolve(),
+    cancelRebind: () => {
+      if (review?.kind === 'move') cancelReview(false);
+    },
+    dismissReview,
+    unbind: () => unbindFlow(),
+    signOut: () => signOutFlow(),
     dispose: () => {
       if (disposed) return;
       disposed = true;
@@ -1245,106 +1100,4 @@ export const mountAccountBindingPanel = (
   };
 };
 
-export const ACCOUNT_BINDING_PANEL_STYLES = `
-[${ACCOUNT_BINDING_PANEL_ATTR}] {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: var(--surface);
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-card-head,
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-actions,
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-item,
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-kv {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] h3,
-[${ACCOUNT_BINDING_PANEL_ATTR}] h4 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-chip {
-  font-size: 11px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px 7px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-k {
-  color: var(--muted);
-  min-width: 112px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-v,
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-state {
-  font-weight: 600;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-value {
-  font-weight: 600;
-  word-break: break-all;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-error {
-  margin: 0;
-  color: var(--danger);
-  font-size: 12px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-message,
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-loading {
-  margin: 0;
-  color: var(--muted);
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-conflict {
-  border: 1px solid var(--danger);
-  border-radius: 8px;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-items {
-  display: grid;
-  gap: 6px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-label {
-  min-width: 64px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-pro-detail {
-  color: var(--muted);
-  font-size: 12px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link {
-  color: var(--accent);
-  text-decoration: none;
-  font-size: 13px;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link > svg { flex-shrink: 0; }
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link[hidden] { display: none; }
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link:hover {
-  text-decoration: underline;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link.rx-btn:hover {
-  text-decoration: none;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-link.rx-btn {
-  box-sizing: border-box;
-}
-[${ACCOUNT_BINDING_PANEL_ATTR}] .account-bind-dashboard-inline {
-  box-sizing: border-box;
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 2px;
-  border-radius: 5px;
-}
-`;
+export { ACCOUNT_BINDING_PANEL_STYLES } from './account-workspace-styles.js';

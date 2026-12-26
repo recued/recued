@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type {
   Conn,
   IntakeDetailsCursor,
@@ -68,8 +69,8 @@ export const mountIntakeDetailsInbox = (
       for (const note of notes) {
         const row = append(list, 'li');
         button(row, note.submission_id, note.form_name, () => void open(note.submission_id))
-          .setAttribute('aria-label', `Open update for ${note.form_name} received ${new Date(note.received_at).toLocaleString()}`);
-        append(row, 'time', new Date(note.received_at).toLocaleString())
+          .setAttribute('aria-label', `Open update for ${note.form_name} received ${formatClientDateTime(note.received_at)}`);
+        append(row, 'time', formatClientDateTime(note.received_at))
           .setAttribute('datetime', new Date(note.received_at).toISOString());
       }
     }
@@ -80,7 +81,7 @@ export const mountIntakeDetailsInbox = (
       const detailTitle = append(article, headingTag === 'h3' ? 'h4' : 'h5', `Update for ${note.form_name}`);
       detailTitle.tabIndex = -1;
       focusTargets.set('note', detailTitle);
-      const meta = append(article, 'p', `Received ${new Date(note.received_at).toLocaleString()} · Reference ${note.submission_id}`);
+      const meta = append(article, 'p', `Received ${formatClientDateTime(note.received_at)} · Reference ${note.submission_id}`);
       meta.className = 'reception-inbox-muted';
       append(article, 'p', note.text).className = 'reception-inbox-visitor-text';
       const actions = append(article, 'div');

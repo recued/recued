@@ -8,19 +8,29 @@
  *    - `shell: false` + an explicit args array → no shell parsing, so no
  *      shell-injection surface. The command is user-enrolled (Settings →
  *      Connections), never pack-injected (packs reference connections by
- *      name; they don't carry executable config).
- *    - A curated MINIMAL env — `PATH` + `HOME` + the record's `config.env`
+ *      name; they don't carry executable config). On Windows a script such
+ *      as `npx.cmd` goes through `cmd.exe`, every argument quoted for it
+ *      (`windows-program-start.ts`).
+ *    - A curated MINIMAL env — `PATH` + `HOME` (on Windows, the few folders
+ *      `npx` works in too) + the spec's own `env`
  *      — NOT a full `process.env` inherit, which would hand a user
  *      subprocess the server's entire environment (potentially other
  *      connections' secrets passed via env).
  *    - Newline-delimited JSON-RPC framing over the child's stdin/stdout
  *      (the MCP stdio transport: one JSON message per line, no embedded
  *      newlines). stderr is drained (so the pipe never fills + blocks the
- *      child) with a bounded tail kept for the close diagnostic.
- *    - SIGTERM → SIGKILL teardown. */
+ *      child) with a bounded tail kept for the close diagnostic. ⛔ That
+ *      tail is the program's own words, and programs quote the key they were
+ *      given ("cannot sign in with …"). It goes into run errors, the audit
+ *      trail and the connection's saved health, so the spec's `secrets` are
+ *      hidden here, before any of those can read it (D-418).
+ *    - SIGTERM → SIGKILL teardown; on Windows the whole tree at once. */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHiddenTail } from '@recued/ingredients';
 import type { StdioClientHandle, StdioSpawn } from '@recued/ingredients';
+import { killProcessGroup } from './supervision/process-group-kill.js';
+import { windowsProgramStart, type ProgramStart } from './windows-program-start.js';
 
 /** Max stderr tail kept for diagnostics (the child's logs go to stderr;
  *  we drain it so the pipe never fills + blocks the child, and surface a
@@ -30,26 +40,50 @@ const STDERR_TAIL_MAX = 4096;
 /** Grace period between SIGTERM and SIGKILL on teardown. */
 const KILL_GRACE_MS = 2000;
 
-/** Build the curated child environment. Deliberately minimal — `PATH` (so
- *  PATH-resolved launchers like `npx`/`uvx`/`node` work) + `HOME` (npm /
- *  uv caches) + the connection's explicit `config.env` — NOT a full
- *  `process.env` inherit (see the file header). */
-export const buildStdioMcpEnvironment = (extra?: Record<string, string>): Record<string, string> => {
+/** What a program is told of its computer. `PATH`: launchers like `npx`/`uvx`/`node` are found there. `HOME`: npm's and uv's
+ *  caches. On Windows those are under `APPDATA` and `LOCALAPPDATA`: without them npm downloads into the owner's home folder,
+ *  and looks for its global programs in one called `${APPDATA}`. A server that drives a browser looks for it in the other
+ *  two. libuv adds `SYSTEMROOT`, `TEMP`, `USERPROFILE` and the like by itself. */
+const COMPUTER = ['PATH', 'HOME'];
+const WINDOWS_COMPUTER = [...COMPUTER, 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'];
+
+/** Build the curated child environment: deliberately minimal, `COMPUTER` + the connection's explicit `config.env`, NOT a
+ *  full `process.env` inherit (see the file header). */
+export const buildStdioMcpEnvironment = (
+  extra: Record<string, string> = {},
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> => {
+  const windows = platform === 'win32';
   const env: Record<string, string> = {};
-  if (process.env.PATH !== undefined) env.PATH = process.env.PATH;
-  if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
-  if (extra) Object.assign(env, extra);
+  for (const name of windows ? WINDOWS_COMPUTER : COMPUTER) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    // Windows reads names in any case: `Path` is `PATH` there, not a second one.
+    const upper = name.toUpperCase();
+    env[windows && WINDOWS_COMPUTER.includes(upper) ? upper : name] = value;
+  }
   return env;
 };
 
+/** On Windows a signal ends the one process it is sent to, and `npx` is three or four: `cmd.exe`, npm, and the server under
+ *  them, which would stay. ⛔ Only while it runs: Windows soon gives the number of an ended one to another program. */
+const stopTree = ({ pid, exitCode, signalCode }: ChildProcessWithoutNullStreams): void => {
+  if (pid !== undefined && exitCode === null && signalCode === null) killProcessGroup(pid);
+};
+
 /** Adapt a spawned child to the portable `StdioClientHandle`. */
-const adaptChild = (child: ChildProcessWithoutNullStreams): StdioClientHandle => {
+const adaptChild = (
+  child: ChildProcessWithoutNullStreams,
+  secrets: readonly string[],
+): StdioClientHandle => {
   let buffer = '';
-  let stderrTail = '';
+  const stderrTail = createHiddenTail(STDERR_TAIL_MAX, secrets);
   // Drain stderr so the pipe never fills + blocks the child; keep a tail
   // for the close diagnostic.
   child.stderr.on('data', (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL_MAX);
+    stderrTail.add(chunk.toString('utf8'));
   });
   // Swallow stdin EPIPE — writing to a child that already exited would
   // otherwise emit an unhandled 'error' on the stdin stream; the pending
@@ -79,7 +113,7 @@ const adaptChild = (child: ChildProcessWithoutNullStreams): StdioClientHandle =>
       child.on('close', (code, signal) => {
         listener({
           code: code ?? undefined,
-          reason: stderrTail.trim() || (signal ? `signal ${signal}` : undefined),
+          reason: stderrTail.text().trim() || (signal ? `signal ${signal}` : undefined),
         });
       });
     },
@@ -87,6 +121,10 @@ const adaptChild = (child: ChildProcessWithoutNullStreams): StdioClientHandle =>
       child.on('error', (err) => listener(err));
     },
     close: () => {
+      if (process.platform === 'win32') {
+        stopTree(child);
+        return;
+      }
       try {
         child.kill('SIGTERM');
         const t = setTimeout(() => {
@@ -116,10 +154,16 @@ export const createStdioSpawn = (): StdioSpawn =>
 
       let child: ChildProcessWithoutNullStreams;
       try {
-        child = spawn(spec.command, spec.args, {
+        const env = buildStdioMcpEnvironment(spec.env);
+        const start: ProgramStart = process.platform === 'win32'
+          ? windowsProgramStart(spec.command, spec.args, env.PATH) : spec;
+        child = spawn(start.command, [...start.args], {
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: buildStdioMcpEnvironment(spec.env),
+          env,
+          windowsVerbatimArguments: start.windowsVerbatimArguments,
+          // A Recued without a window of its own would open one for each program.
+          windowsHide: true,
         });
       } catch (e) {
         reject(e instanceof Error ? e : new Error(String(e)));
@@ -145,7 +189,7 @@ export const createStdioSpawn = (): StdioSpawn =>
       // Wire the spawn / error listeners BEFORE the abort listener so a
       // synchronous-ish 'error' (bad command) is never missed.
       child.once('spawn', () => {
-        finish(() => resolve(adaptChild(child)));
+        finish(() => resolve(adaptChild(child, spec.secrets ?? [])));
       });
       // Pre-start failure (the command doesn't exist / isn't executable).
       child.once('error', (err: Error) => {

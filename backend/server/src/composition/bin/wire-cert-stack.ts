@@ -113,6 +113,7 @@ import type { BootedServerIdentity } from '../../identity/boot.js';
 import type { EventBus } from '../../events/bus.js';
 import type { PairedInstancesStore } from '../../paired-instances-store.js';
 import type { SqliteTlsDomainStore } from '../../tls/domain-store.js';
+import { createHostnameRegistryStore } from '../../storage/hostname-registry.js';
 
 export interface CertStackEarlyDeps {
   /** `undefined` for daemon-only subcommands (start / stop / status /
@@ -174,9 +175,9 @@ export interface CertStackLateDeps {
    *  test harness — the late composer no-ops. */
   tlsDomainStore: SqliteTlsDomainStore | undefined;
   /** Where the server is REACHABLE on the LAN — not what the listener bound,
-   *  which is `0.0.0.0` whenever a LAN address was detected. Feeds the hints
-   *  reader the cert source + renewer share, and those hints are dialled
-   *  (`wss://<addr>:<port>/ws`), so a wildcard here would publish nonsense. */
+   *  which is `0.0.0.0` whenever a LAN address was detected. Feeds the
+   *  passport's address hints, which are dialled (`wss://<addr>:<port>/ws`), so
+   *  a wildcard here would publish nonsense. */
   lanAdvertisedAddress: string;
   /** Listener port the WS server actually opened on. */
   actualPort: number;
@@ -662,10 +663,20 @@ export const composeCertStack = async (
     // consumer. The passport-side composer below omits the filter so
     // first-pin acquisition covers BYO too.
     if (tlsDomainStore) {
+      /** What the daily task and "Renew now" renew: the Pro name's certificate.
+       *
+       *  ⛔ NOT the server's address on its own network. Both asked for that
+       *  one until 2026-12-25, an IP number no certificate is kept under, so no
+       *  Pro certificate was ever renewed (D-425 § 3). Names of the owner's own
+       *  are renewed one by one in `wire-custom-domain-enrollment.ts`. */
+      const renewalHints = (): ServerAddressHintsSnapshot => ({
+        lan: [],
+        ...(currentDdnsHostSnapshot !== null
+          ? { ddns: `wss://${currentDdnsHostSnapshot}/ws` }
+          : {}),
+      });
       tlsCertSourceRef = createSqliteBackedCertSource({
-        readHints: () => ({
-          lan: [`wss://${lanAdvertisedAddress}:${actualPort}/ws`],
-        }),
+        readHints: renewalHints,
         store: tlsDomainStore,
         // D-235 — BOTH fleet-issued sources. The filter's job is to keep
         // user-managed BYO certs out of this consumer, not to name one source;
@@ -704,11 +715,9 @@ export const composeCertStack = async (
         // report from the same provenance-agnostic pool.
       });
 
-      // D-148 § A.6.5 — production `TlsRenewalHook`. Hints reader +
-      // source filter mirror `tlsCertSourceRef` so the two adapters
-      // always agree on which canonical row to operate on — drift
-      // would break the first-cert-pin compare on rotated fingerprints
-      // (`cert_pin_mismatch`).
+      // D-148 § A.6.5 — production `TlsRenewalHook`. Same hints reader and
+      // source filter as `tlsCertSourceRef`, so what is found due is what gets
+      // renewed.
       const acmeDomainIssuer = createAcmeDomainRenewer({
         acme: createRecuedAcmeClientFromRefs({
           cloud_base_url: cloudBaseUrl,
@@ -727,19 +736,15 @@ export const composeCertStack = async (
       });
       initialAcmeDomainIssuerRef = acmeDomainIssuer;
 
+      const names = db ? createHostnameRegistryStore(db) : undefined;
       tlsRenewalHookRef = createDomainBackedTlsRenewalHook({
-        readHints: () => ({
-          lan: [`wss://${lanAdvertisedAddress}:${actualPort}/ws`],
-        }),
+        readHints: renewalHints,
         store: tlsDomainStore,
         renewer: acmeDomainIssuer,
-        // D-235 — see the note on the cert source above. ⚠ This makes the
-        // EXISTING hook renew a custom domain only when it is the canonical
-        // address a client connects to (`resolveCanonicalDomain` picks exactly
-        // one row). A server with the Pro DDNS host as its canonical address
-        // and N custom domains alongside still needs the per-row walker; that
-        // is P4, and until it lands those rows are issued but not renewed.
         sources: ['pro_acme', 'pro_acme_custom'],
+        // The Hostnames page reads the name's row, not the certificate's: left
+        // alone it would go on showing the old date, and then "expired".
+        onRenewed: (renewed) => { names?.setCertificate(renewed); },
       });
     }
 

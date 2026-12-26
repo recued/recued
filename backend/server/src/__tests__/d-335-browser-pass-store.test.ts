@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_PASS_SESSION_TTL_MS,
+  browserCodePassKey,
   browserPassKeyHash,
   type BrowserPassKey,
 } from '@recued/contracts';
@@ -195,5 +196,24 @@ describe('D-402 slice H4c — a pass for a recipe that names its browsers record
     expect(store.use({ ...HOME, browser: 'inst-work' }, undefined, NOW + 1)).toBeUndefined();
     const { browser: _browser, ...anyBrowser } = HOME;
     expect(store.use(anyBrowser, undefined, NOW + 1)).toBeUndefined();
+  });
+});
+
+describe('D-423 P3b — a pass for a sender\'s sign-in codes', () => {
+  const CODES = browserCodePassKey(TYPING, 'no-reply@bank.example');
+  it('kept with its sender, and letting through nothing but their codes on that site', () => {
+    const store = fresh();
+    const pass = store.mint({ key: CODES, host: 'github.com', kind: 'always', now: NOW });
+    expect(store.listPasses(NOW).map(({ pass_id, key }) => [pass_id, key])).toEqual([[pass.pass_id, CODES]]);
+    for (const other of [TYPING, { ...CODES, code_from: undefined }, browserCodePassKey(TYPING, 'codes@other.example'), browserCodePassKey(APP_CLICKS, 'no-reply@bank.example')]) {
+      expect(store.use(other, 'chat:a', NOW + 1)).toBeUndefined();
+    }
+    expect(store.use(CODES, 'chat:a', NOW + 1)?.pass_id).toBe(pass.pass_id);
+  });
+
+  it('three yeses to the same sender\'s codes suggest it, as for any other pass', () => {
+    const store = fresh();
+    expect([answer(store, CODES, 'a', NOW - 2 * DAY), answer(store, CODES, 'b', NOW - DAY), answer(store, CODES, 'c', NOW)].map(({ suggested }) => suggested)).toEqual([false, false, true]);
+    expect(store.listSuggestions(NOW)).toEqual([expect.objectContaining({ key: CODES, host: 'github.com', approvals: 3 })]);
   });
 });

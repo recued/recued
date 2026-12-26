@@ -1,4 +1,4 @@
-import { isChatModelSourceId, readReminderEventReference, type PromptSchedule, type PromptScheduleRunOutcome } from '@recued/contracts';
+import { isPromptScheduleModel, readReminderEventReference, type PromptSchedule, type PromptScheduleRunOutcome } from '@recued/contracts';
 import type { AutomationChip } from './by-recipe.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
@@ -64,7 +64,7 @@ export const readPromptSchedules = (input: unknown): PromptSchedule[] => {
       || !at(row.created_at) || row.next_run_at !== null && !at(row.next_run_at) || row.last_run_at !== null && !at(row.last_run_at)
       || row.last_turn_id !== null && !id(row.last_turn_id) || row.last_status !== null && !queueStatuses.has(row.last_status)
       || row.mode === 'one_shot' && !at(row.run_at) || row.mode === 'recurring' && (typeof row.cron_expression !== 'string' || !row.cron_expression.trim() || row.cron_expression.length > 120)
-      || row.model_source_id !== undefined && row.model_source_id !== null && !isChatModelSourceId(row.model_source_id)
+      || row.model_source_id !== undefined && row.model_source_id !== null && !isPromptScheduleModel(row.model_source_id)
       || row.notify_on_done !== undefined && typeof row.notify_on_done !== 'boolean' || !outcome(row.last_outcome) || !outcome(row.pending_work)
       || row.run_now_available !== undefined && typeof row.run_now_available !== 'boolean'
       || row.bulk_control_available !== undefined && row.bulk_control_available !== true

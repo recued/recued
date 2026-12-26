@@ -74,8 +74,65 @@ it('accepts an acknowledged AJAX submission without claiming application success
   const { act, dispatch } = setup();
   const result = await act([{ do: 'submit', selector: 'button' }, { do: 'read' }]) as any;
   expect(result.post_action).toMatchObject({ action_status: 'acknowledged', check_status: 'not_requested', view_status: 'fresh', application_outcome: 'unverified' });
+  expect(result.post_action).not.toHaveProperty('view_after_reads');
+  expect(isBrowserPostActionState({ ...result.post_action, view_after_reads: false })).toBe(false);
+  expect(isBrowserPostActionState({ ...result.post_action, view_after_reads: true, after_step: 20 })).toBe(false);
   expect(dispatch.mock.calls.map(([r]) => r.action)).toEqual(['submit', 'inspect']);
 });
+
+it.each(['loading', 'after wait', 'clipped after wait'])('orders the final capture after the requested reads (%s)', async kind => {
+  const loading = kind === 'loading', clipped = kind === 'clipped after wait';
+  const prefix = clipped ? Array.from({ length: 42 }, (_, i) =>
+    '<p>Shipping record ' + i + ' with delivery instructions checked against the signed waybill for Seattle.</p>').join('') : '';
+  const more = clipped ? Array.from({ length: 14 }, (_, i) =>
+    '<button ref="e' + (i + 3) + '">Review the delivery instructions and shipping and tax details for order ' + i + '</button>').join('') : '';
+  let captures = 0;
+  const { act } = setup(request => {
+    if (request.action === 'submit') return ok({ page, url, sent: true, moved: false });
+    if (request.action === 'wait_for_element') return ok({ page, url, found: true });
+    const names = ++captures <= 2 ? ['Ada', 'Bob'] : ['Bob', 'Ada'];
+    const buttons = names.map((name, i) => '<button ref="e' + (i + 1) + '">' + name + '</button>').join('');
+    return ok({ page, url, title: 'Addresses', html: '<main>' + prefix + buttons + more + '</main>', loading, truncated: false });
+  });
+  const steps = [{ do: 'submit', selector: 'button' }, { do: 'read' }, { do: 'read' },
+    ...(loading ? [] : [{ do: 'wait', selector: '#updated' }])];
+  const batch = async (actions: unknown[]): Promise<ChatPriorToolCall> => {
+    const data = await act(actions) as { post_action?: unknown };
+    return { tool_name: 'recued-core/act-on-web-page', tier: 2, status: 'ok', started_at: 1, completed_at: 2,
+      args: { page, steps: actions }, result: { recipe_id: 'act-on-web-page', success: true, errors: [],
+        browser_state: data.post_action, output: { render: [{ type: 'json', data }] } } };
+  };
+  const prompt = (calls: ChatPriorToolCall[]) => JSON.parse(composeChatMainTurnPromptParts({
+    available_tools: [{ recipe_slug: 'recued-core/act-on-web-page' }], content: { chat_tail: [], user_message: 'Preview Ada.' },
+    prior_tool_calls: calls }).body);
+  const first = await batch(steps), before = JSON.stringify(first), projected = prompt([first]);
+  expect(captures).toBe(3);
+  const result = projected.prior_tool_calls[0].result, final = result.browser_state;
+  expect(final).toMatchObject({ after_step: 1, view_after_reads: true, application_outcome: 'unverified',
+    view: { read_state: { context: { current_for_controls: true, latest_for_same_scope: true } } } });
+  const reads = result.output.render[0].data.tabs[0].reads;
+  for (const read of reads) {
+    expect(read.read_state.context).toMatchObject({ current_for_controls: false, note: expect.any(String) });
+    expect(read.interaction_targets.items[0]).toMatchObject({ ref: 'e1', label: 'Ada' });
+  }
+  const visible = projected.browser_context.pages[0];
+  expect(visible.observation_id).toBe(final.view.read_state.context.observation_id);
+  const swapped = [{ ref: 'e1', label: 'Bob' }, { ref: 'e2', label: 'Ada' }];
+  if (clipped) {
+    expect(final.view.read_state.scope.kind).toBe('page_part');
+    expect(final.view.omitted).toContain('interaction_targets');
+    expect(visible.controls_observation).toBeUndefined();
+    expect(visible.interaction_targets).toBeUndefined();
+    const recovered = prompt([first, await batch([{ do: 'read' }])]).browser_context.pages[0];
+    expect(recovered.source_call).toBe(2);
+    expect(recovered.interaction_targets.items.slice(0, 2)).toMatchObject(swapped);
+  } else {
+    expect(reads[1].read_state.context.superseded_by).toBe(visible.observation_id);
+    expect(visible.interaction_targets.items).toMatchObject(swapped);
+  }
+  expect(JSON.stringify(first)).toBe(before);
+});
+
 
 it('observes dependent choices once after the checked table read, separately from the table', async () => {
   const title = 'Configuration';

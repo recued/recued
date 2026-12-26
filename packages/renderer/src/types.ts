@@ -6,7 +6,7 @@
  *  HTML and never mutate the input.
  */
 
-import type { OutputType } from '@recued/contracts';
+import type { AmountCurrency, OutputType } from '@recued/contracts';
 
 /** The block vocabulary, DERIVED from the recipe contract's `OutputType`.
  *
@@ -48,13 +48,15 @@ export interface RenderContext {
   interactive?: boolean;
   /** Who reads the output. See `RenderAudience`. Defaults to `'owner'`. */
   audience?: RenderAudience;
+  /** Owner's time zone for a server-rendered public page. Absent or unknown uses the server's zone. */
+  timeZone?: string;
   /** Clock override. When set, renderers that surface relative times
    *  use this instead of `Date.now()`. Tests pass a fixed epoch. */
   now?: number;
 }
 
 export interface SummaryData {
-  fields: Array<{ label: string; value: unknown }>;
+  fields: Array<{ label: string; value: unknown; format?: string; currency?: AmountCurrency }>;
 }
 
 export type ChecklistStatus = 'ok' | 'issue' | 'null';
@@ -76,6 +78,9 @@ export interface TableData {
     label?: string;
     format?: string;
     type?: 'text' | 'action';
+    /** Of a money column: its currency, and the field of a row that holds that row's own (`cellCurrency`). */
+    currency?: AmountCurrency;
+    currency_field?: string;
   }>;
   rows: unknown[];
 }

@@ -179,6 +179,7 @@ export const startPostAppCollectionExecutionRuntime = async (
         ...(execution.reconcileOpenBatch !== undefined
           ? { reconcileOpenBatch: execution.reconcileOpenBatch }
           : {}),
+        ...(execution.describeCommit !== undefined ? { describeCommit: execution.describeCommit } : {}),
         // D-287 follow-on — torn-saga disclosure, pre-bound by the execution
         // composer (see `sagaSweep` there).
         ...(execution.sagaSweep !== undefined
@@ -190,6 +191,9 @@ export const startPostAppCollectionExecutionRuntime = async (
           : {}),
         ...(execution.workEntityTextDatesNotice !== undefined
           ? { workEntityTextDatesNotice: execution.workEntityTextDatesNotice }
+          : {}),
+        ...(execution.occasionTimesOnUtcRepair !== undefined
+          ? { occasionTimesOnUtcRepair: execution.occasionTimesOnUtcRepair }
           : {}),
         // D-319 — pre-bound by the execution composer (see `autoRunTimerRearm`
         // and `autoRunSwitchOnNotice`).

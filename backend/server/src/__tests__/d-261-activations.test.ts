@@ -91,6 +91,22 @@ describe('D-261 activation in actual automation stores', () => {
     expect(f.triggerIngress.pending()).toEqual([]);
   });
 
+  it('takes an event with a field left `undefined` as the same event without it, and still refuses what is no plain JSON', () => {
+    // An order whose shop gave no quantity carried `quantity: undefined`, was refused, and started nothing (2026-12-24).
+    const f = connect(new Database(':memory:'));
+    const trigger = f.triggers.create({ trigger_id: 'unset-field-trigger', recipe_id: fixtureRecipe.recipe_id, publisher_id: 'core',
+      enabled: true, pattern: 'data.test.live.item.updated', created_at: 1_000 });
+    const event = (record: Record<string, unknown>, extra: object = {}): WarehouseEvent => ({ platform: 'test', slug: 'live', entity_type: 'item',
+      event_kind: 'updated', record_id: 'a', at: 1_001, record, ...extra }) as WarehouseEvent;
+    const plain = f.activations.captureTrigger(trigger, event({ items: [{ name: 'Boots' }], note: null }), f.triggerIngress);
+    expect(plain).toMatchObject({ kind: 'ordinary' });
+    expect(f.activations.captureTrigger(trigger, event({ items: [{ name: 'Boots', quantity: undefined }], note: null, more: undefined }, { prev: undefined }),
+      f.triggerIngress)).toEqual(plain);
+    for (const bad of [{ when: new Date(0) }, { count: Number.NaN }, { list: [undefined] }, { act: () => undefined }]) {
+      expect(() => f.activations.captureTrigger(trigger, event(bad), f.triggerIngress)).toThrow('Invalid pre-approval request.');
+    }
+  });
+
   it('retains the first event and its acceptance sequence across a real SQLite reopen and competing root claims', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'd261-trigger-')); dirs.push(dir);
     const path = join(dir, 'realm.sqlite'); const f = connect(new Database(path));

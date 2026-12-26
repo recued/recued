@@ -29,9 +29,9 @@ import {
   ENRICHMENT_REGISTRY,
   enrichmentTopicsForScope,
   isPlatformReferenceScope,
-  parseVendorEntityScope,
   matchVendorEnrichmentAlias,
   matchCrmAlias,
+  refsInJson,
   WORK_ENTITY_KINDS,
   mailTemplateStarters,
   type ConnectionVendorEntity,
@@ -39,11 +39,12 @@ import {
   type EnrichmentDefinition,
   type EnrichmentScope,
   type EnrichmentTopic,
+  type WrittenRef,
 } from '@recued/contracts';
 import { buildStepGraph, findForwardReferences } from '../graph.js';
-import { hasAnyConnectionReadPermission } from './structural.js';
 import { ALLOWED_NAMESPACES } from './constants.js';
 import type { AddFn } from './helpers.js';
+import { PLAIN_REF, REFERENCE_READS_NOTHING, validateNamesRead } from './named-records.js';
 import { referenceLocations, type ReferenceLocation } from './reference-locations.js';
 import { outputVariableBindings } from '../output-variable-bindings.js';
 
@@ -95,8 +96,8 @@ export const validateReferences = (
   }
   const serialized = JSON.stringify(scannable);
   const locate = referenceLocations(scannable, serialized);
-  const at = (match: RegExpExecArray): AddFn => {
-    const location = locate(match.index, match[0].length);
+  const at = ({ index, length }: Pick<WrittenRef, 'index' | 'length'>): AddFn => {
+    const location = locate(index, length);
     return (severity, code, path, message, reference_span) => add(severity, code, path || location?.path || '', message,
       reference_span ?? (path ? undefined : location?.reference_span));
   };
@@ -104,21 +105,30 @@ export const validateReferences = (
   // Nested template detection — `{{ ... {{ ... }} ... }}` is not allowed
   const nested = /\{\{[^{}]*\{\{/.exec(serialized);
   if (nested) {
-    at(nested)('error', 'nested_template', '',
+    at({ index: nested.index, length: nested[0].length })('error', 'nested_template', '',
       'nested {{...{{...}}...}} templates are not allowed — compute the inner value in a step first');
   }
 
-  // Walk all refs
-  const refRe = /\{\{\s*([a-z_]+)\.([a-zA-Z_][a-zA-Z0-9_.]*?)(?::[a-z]+)?\s*\}\}/g;
-  let match: RegExpExecArray | null;
-  while ((match = refRe.exec(serialized)) !== null) {
-    const emit = at(match);
-    const ns = match[1];
-    const path = match[2];
+  const refs = refsInJson(serialized);
+  validateNamesRead(refs, at, { steps: declaredStepIds, settings: declaredVars, autoRun: r.auto_run !== undefined });
+
+  for (const ref of refs) {
+    const { ns, path, raw } = ref, emit = at(ref);
 
     if (ns === 'vault') {
-      emit('error', 'vault_ref_in_recipe', '',
-        `{{vault.${path}}} is not allowed in recipes — only ingredients may reference vault`);
+      emit('error', 'vault_ref_in_recipe', '', `${raw} is not allowed in recipes — only ingredients may reference vault`);
+      continue;
+    }
+
+    // Not a plain name: `validateNamesRead` told the mistake in it, if any. A setting it reads is used, and a memory it
+    // reads needs the permission. ⛔ A real memory's id has hyphens, so until 2026-12-25 none ever asked for it.
+    if (!PLAIN_REF.test(raw)) {
+      const [first] = path.split('.');
+      if (ns === 'config') referencedVars.add(first!);
+      if (ns === 'data' && first === MEMORY_DATA_SUBNAMESPACE && !memoryRefSeen) {
+        memoryRefSeen = true;
+        memoryRefSample = raw;
+      }
       continue;
     }
 
@@ -194,12 +204,8 @@ export const validateReferences = (
           memoryRefSample = `{{${ns}.${path}}}`;
         }
       }
-      // Other data sub-namespaces are warehouse collections (mail,
-      // calendar, file, contact, deal, service, shared) plus per-
-      // collection foreign keys — handled at runtime, no recipe-side
-      // validation required here. `data.enrichment.*` is validated
-      // separately below since the standard ref regex doesn't
-      // accept email-friendly characters in the id segment.
+      // Whether the rest names a record a recipe reads at all is `validateNamesRead`'s part. `data.enrichment.*` is
+      // validated separately below, as this regex doesn't accept email-friendly characters in the id segment.
       continue;
     }
 
@@ -232,19 +238,12 @@ export const validateReferences = (
   // alphanumeric + underscore + dot — too narrow for email-style ids
   // (`bob@x.com`) and message-id style ids (`abc+v1@x.com`). Use a
   // wider character class so contact-keyed enrichments validate.
-  //
-  // D-128 P6 — also tracks platform-reference scopes touched by reads
-  // so the read_connection_* hint at the bottom of the walker can list
-  // the actual vendor names.
-  const platformScopesRead = new Set<string>();
   const enrichmentRefRe = /\{\{\s*data\.enrichment\.([^}\s]+?)\s*\}\}/g;
   let enrichmentMatch: RegExpExecArray | null;
   while ((enrichmentMatch = enrichmentRefRe.exec(serialized)) !== null) {
     const fullPath = enrichmentMatch[1];
     if (typeof fullPath !== 'string') continue;
-    validateEnrichmentRef(`{{data.enrichment.${fullPath}}}`, fullPath, at(enrichmentMatch));
-    const scope = extractPlatformReferenceScope(fullPath);
-    if (scope !== null) platformScopesRead.add(scope);
+    validateEnrichmentRef(`{{data.enrichment.${fullPath}}}`, fullPath, at({ index: enrichmentMatch.index, length: enrichmentMatch[0].length }));
   }
 
   // D-129 Phase 7 — separate scan for the cosmetic alias form
@@ -272,7 +271,7 @@ export const validateReferences = (
   const aliasRefRe = /\{\{\s*data\.([^}\s]+?)\s*\}\}/g;
   let aliasMatch: RegExpExecArray | null;
   while ((aliasMatch = aliasRefRe.exec(serialized)) !== null) {
-    const emit = at(aliasMatch);
+    const emit = at({ index: aliasMatch.index, length: aliasMatch[0].length });
     const fullPath = aliasMatch[1];
     if (typeof fullPath !== 'string') continue;
     // Already-canonical paths flow through the enrichment scanner
@@ -291,7 +290,6 @@ export const validateReferences = (
       const refSample = `{{data.${fullPath}}}`;
       const enrichmentSubpath = crmAliased.canonicalPostData.slice('enrichment.'.length);
       validateEnrichmentRef(refSample, enrichmentSubpath, emit);
-      platformScopesRead.add(`connection.api.${crmAliased.vendor}.${crmAliased.entity}`);
       continue;
     }
 
@@ -318,7 +316,6 @@ export const validateReferences = (
     const refSample = `{{data.${fullPath}}}`;
     const enrichmentSubpath = aliased.canonicalPostData.slice('enrichment.'.length);
     validateEnrichmentRef(refSample, enrichmentSubpath, emit);
-    platformScopesRead.add(`connection.api.${aliased.vendor}.${aliased.entity}`);
   }
 
   // D-120 Phase 4 / D-231 — staged-trust permission gates. The install dialog
@@ -348,33 +345,6 @@ export const validateReferences = (
       'requires',
       `recipe references ${auditRefSample} (\`data.${AUDIT_DATA_SUBNAMESPACE}.*\`) ` +
         `but does not declare \`requires: ["${AUDIT_READ_PERMISSION}"]\` — run history is a distinct disclosure from curated memory, so it carries its own permission`,
-    );
-  }
-
-  // D-128 P6 — `read_connection_<connection_name>` hint for platform-
-  // reference scope reads. Soft-warn so recipes get the nudge without
-  // failing validation; the runtime resolver is the authoritative gate
-  // (returns undefined when the permission isn't declared at install
-  // time). The vendor list in the message helps authors fill in the
-  // right connection_name when the user picks an enrolled connection.
-  // Suppressed when the recipe already declares any read_connection_*
-  // slug (one declaration covers the whole walk — at install the user
-  // approves per-name, the validator just tracks "the recipe knows it
-  // needs the family").
-  if (
-    platformScopesRead.size > 0
-    && !hasAnyConnectionReadPermission(requires)
-  ) {
-    const vendors = vendorsFromScopes(platformScopesRead);
-    add(
-      'warn',
-      'read_connection_permission_missing',
-      'requires',
-      `recipe reads platform-reference scope${platformScopesRead.size > 1 ? 's' : ''} ` +
-        `${[...platformScopesRead].sort().map((s) => `'${s}'`).join(', ')} — declare ` +
-        `\`requires: ["read_connection_<connection_name>"]\` (substitute the user's enrolled ` +
-        `${vendors.length === 1 ? `${vendors[0]} ` : ''}connection name at install) so the ` +
-        `resolver can gate the cross-vendor read path`,
     );
   }
 
@@ -599,38 +569,6 @@ const validateEnrichmentRef = (
   }
 };
 
-/** D-128 P6 — extract a four-segment platform-reference scope from a
- *  `data.enrichment.<…>` path. Mirrors the recognition logic in
- *  `validateEnrichmentRef` (`connection.api.<vendor>.<entity>` only
- *  when both segments fit the identifier regex AND
- *  `isPlatformReferenceScope` accepts the composed string). Returns
- *  null for closed-list scopes + Shape B refs.
- *
- *  Used to drive the `read_connection_*` hint with the actual scopes
- *  the recipe touched — the message lists `'connection.api.hubspot.deal'`
- *  rather than the generic "any platform-reference scope". */
-const extractPlatformReferenceScope = (path: string): string | null => {
-  const segments = path.split('.');
-  if (segments.length < 4) return null;
-  if (segments[0] !== 'connection' || segments[1] !== 'api') return null;
-  const vendorEntity = `connection.api.${segments[2]}.${segments[3]}`;
-  return isPlatformReferenceScope(vendorEntity) ? vendorEntity : null;
-};
-
-/** D-128 P6 — collect unique vendor identifiers from a set of
- *  platform-reference scope strings. Used by the read_connection_*
- *  hint to mention "the user's enrolled hubspot connection name" when
- *  exactly one vendor is touched, falling back to a generic message
- *  for multi-vendor recipes. */
-const vendorsFromScopes = (scopes: ReadonlySet<string>): ReadonlyArray<string> => {
-  const out = new Set<string>();
-  for (const scope of scopes) {
-    const parsed = parseVendorEntityScope(scope);
-    if (parsed !== null) out.add(parsed.vendor);
-  }
-  return [...out].sort();
-};
-
 /** D-130 P7 — classify why a `data.crm.*` path failed the cross-vendor
  *  matcher. Returns null when the shape is too short to be a real
  *  alias attempt (bare `data.crm`, bare `data.crm.<alias>`, or
@@ -691,7 +629,8 @@ const classifyCrmAliasFailure = (
 export const validateForwardReferences = (r: Record<string, unknown>, add: AddFn): void => {
   const graph = buildStepGraph(r);
   const forwards = findForwardReferences(graph);
-  const locations = new Map<string, Map<string, ReferenceLocation>>();
+  type Written = ReferenceLocation & { raw: string; plain: boolean };
+  const locations = new Map<string, Map<string, Written>>();
   for (const f of forwards) {
     const fromNode = graph.nodes[f.from];
     const fromPath = fromNode?.phase === 'prefetch'
@@ -706,19 +645,26 @@ export const validateForwardReferences = (r: Record<string, unknown>, add: AddFn
     if (!locations.has(fromPath)) {
       const rows = fromNode?.phase === 'prefetch' ? r.prefetch_steps : r.steps;
       const step = Array.isArray(rows) ? rows[f.from_index] : undefined;
-      const serialized = JSON.stringify(step), found = new Map<string, ReferenceLocation>();
+      const serialized = JSON.stringify(step), found = new Map<string, Written>();
       if (serialized) {
         const locate = referenceLocations(step, serialized);
-        for (const match of serialized.matchAll(/\{\{\s*step\.([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_]+)*(?::[a-z]+)?\s*\}\}/g)) {
-          const location = locate(match.index, match[0].length);
-          if (location?.reference_span?.target === 'value' && !found.has(match[1]!)) found.set(match[1]!, location);
+        for (const ref of refsInJson(serialized)) {
+          const id = ref.path.split('.')[0]!, location = ref.ns === 'step' ? locate(ref.index, ref.length) : undefined;
+          if (location?.reference_span?.target !== 'value') continue;
+          const written = { ...location, raw: ref.raw, plain: PLAIN_REF.test(ref.raw) };
+          if (!found.has(id) || (written.plain && !found.get(id)!.plain)) found.set(id, written);
         }
       }
       locations.set(fromPath, found);
     }
     const location = locations.get(fromPath)?.get(f.to);
     const path = location ? fromPath + (location.path.startsWith('[') ? '' : '.') + location.path : fromPath;
-    add('error', 'forward_step_ref', path,
-      `step '${f.from}' ${explanation}`, location?.reference_span);
+    // Not a plain name: it passed until 2026-12-25, so it is told.
+    if (location?.plain === false) {
+      add('warn', REFERENCE_READS_NOTHING, path, `${location.raw} is always empty: step '${f.from}' ${explanation}.`, location.reference_span);
+    } else {
+      add('error', 'forward_step_ref', path,
+        `step '${f.from}' ${explanation}`, location?.reference_span);
+    }
   }
 };

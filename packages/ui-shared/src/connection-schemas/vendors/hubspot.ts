@@ -56,6 +56,9 @@ export interface VendorConnectionSchema extends ConnectionSchema {
    *  `initialVendorSchemaValues` is a registry lookup instead of a per-vendor
    *  if-chain. Optional for forward-compat; a schema without it seeds `{}`. */
   initialValues?: Readonly<Record<string, string>>;
+  /** What the form says when a pack of another of this vendor's services opens it (2026-12-24). A form is written for
+   *  one service: Google's for Google Drive, and Gmail, YouTube and Google Sheets sign in with it too. */
+  wordsForPack?: (packName: string, apiBase: string) => { description: string; help: Readonly<Record<string, string>> };
 }
 
 /** Form fields. Order is intentional — reads top-to-bottom in the
@@ -171,9 +174,13 @@ const HUBSPOT_FIELDS: readonly ConnectionField[] = [
   },
 ];
 
-/** The read scopes Recued's own HubSpot reads use. `oauth` is an OAuth-app
- *  scope with nothing to tick on a key, so it is left out. */
-const SERVICE_KEY_READ_SCOPES = HUBSPOT_OAUTH_SCOPES.filter((scope) => scope !== 'oauth');
+/** The read scopes Recued's own HubSpot reads use, and the one that names the
+ *  owner of a deal in the HubSpot Pack's reports. `oauth` is an OAuth-app scope
+ *  with nothing to tick on a key, so it is left out.
+ *
+ *  ⚠ Owners stay out of `HUBSPOT_OAUTH_SCOPES`: every sign-in asks for that list
+ *  and it cannot be trimmed, so an app made without them would be refused. */
+const SERVICE_KEY_READ_SCOPES = [...HUBSPOT_OAUTH_SCOPES.filter((scope) => scope !== 'oauth'), 'crm.objects.owners.read'];
 
 /** The rest of what the HubSpot Pack's operations use: changing contacts
  *  (which HubSpot also checks for notes, tasks and meetings), companies and

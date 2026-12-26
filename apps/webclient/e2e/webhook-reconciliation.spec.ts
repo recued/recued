@@ -3,7 +3,7 @@ import type { WebhookDeliveryDetailView } from '@recued/contracts';
 import { FIXED_NOW, installFullAppHooks } from './helpers/full-app.js';
 import {
   DISABLE_WEBHOOK, DISMISS_STRAYS, LIST_WEBHOOKS, RECOVERY_INGRESS, RECONCILE_WEBHOOK, RETIRE_WEBHOOK,
-  SET_WEBHOOK_DOOR, mixedStrays, openWebhookRecovery, recipeRecoveryRow, recoveryRow, webhookAction, webhookCard, webhookWrites,
+  SET_WEBHOOK_DOOR, mixedStrays, openWebhookRecovery, recipeRecoveryRow, recoveryRosterRow, recoveryRow, webhookAction, webhookCard, webhookWrites,
 } from './helpers/webhook-reconciliation-fixture.js';
 
 installFullAppHooks();
@@ -78,6 +78,7 @@ test('Webhook recovery distinguishes changed endpoints from owned cleanup withou
   await expect(notice).toContainText('it does not remove it');
   await expect(webhookAction(page, 'strays-dismiss')).toBeVisible();
   await webhookCard(page).getByText('Configuration and delivery rules', { exact: true }).click();
+  await page.getByRole('button', { name: 'Back to webhooks', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search webhooks' }).fill('billing');
   expect(await webhookWrites(page)).toEqual([]);
 });
@@ -128,11 +129,13 @@ test('Webhook controls detached by filtering cannot retry cleanup or dismiss end
   await openWebhookRecovery(page, { row: recoveryRow({ intake_state: 'retired', stray_endpoints_given_up: 2, strays: mixedStrays().filter(row => row.given_up) }) });
   const retry = await webhookAction(page, 'cleanup-retry').elementHandle();
   const dismiss = await webhookAction(page, 'strays-dismiss').elementHandle();
+  await page.getByRole('button', { name: 'Back to webhooks', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search webhooks' }).fill('no matching webhook');
   await expect(webhookCard(page)).toHaveCount(0);
   await retry!.evaluate(node => (node as HTMLButtonElement).click());
   await dismiss!.evaluate(node => (node as HTMLButtonElement).click());
   await page.getByRole('searchbox', { name: 'Search webhooks' }).fill('');
+  await recoveryRosterRow(page).click();
   expect(await webhookWrites(page)).toEqual([]);
   await expect(webhookAction(page, 'cleanup-retry')).toBeVisible();
   await expect(webhookAction(page, 'strays-dismiss')).toBeVisible();
@@ -152,6 +155,7 @@ test('Webhook retired endpoint records dismiss once and leave durable panel focu
   await expect(webhookCard(page)).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Webhooks coming in', exact: true })).toBeFocused();
   await expect(page.getByText('No webhooks coming in yet.', { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#connections\/webhooks$/);
 });
 
 test('Webhook failed relist drops configuration authority but retains safe cleanup recovery', async ({ page }) => {
@@ -209,9 +213,11 @@ for (const opening of [true, false]) test(`Webhook recipe ${opening ? 'opening' 
   await expect(page.locator('[data-recued-webhooks-error]')).toContainText('temporarily unavailable');
   await expect(action).toBeFocused();
   const stale = await action.elementHandle();
+  await page.getByRole('button', { name: 'Back to webhooks', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search webhooks' }).fill('no matching webhook');
   await stale!.evaluate(node => (node as HTMLButtonElement).click());
   await page.getByRole('searchbox', { name: 'Search webhooks' }).fill('');
+  await recoveryRosterRow(page).click();
   expect(await webhookWrites(page)).toEqual([expected]);
   await page.evaluate(() => { window.__webhookRecovery.held = []; });
   await action.focus();

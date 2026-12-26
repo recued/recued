@@ -665,6 +665,12 @@ describe('createContactKnownValueIndexBuilder', () => {
     expect(firstOutputString(packet)).toBe('invoice 90210 closed in 2026');
   });
 
+  it.each(['请打+14155550199吧', '전화는 14155550199입니다', '電話は+14155550199です'])('aliases a KNOWN phone in a text written without spaces: %s', async (text) => {
+    const getIndex = createContactKnownValueIndexBuilder(() => fakeStore([{ email: 'diego@x.com', name: 'Diego Okafor', phone: '+14155550199' }]));
+    const { packet } = await egress(withRecall(makePlan(piiEgress.noopFieldPrivacyResolver), getIndex), priorPrompt({ call: memorySearchEntry(text) }));
+    expect(firstOutputString(packet)).toBe(text.replace(/\+?14155550199/, 'pii.Phone1.us'));
+  });
+
   it('still aliases a KNOWN phone (the store lookup is what disambiguates a digit-run)', async () => {
     const getIndex = createContactKnownValueIndexBuilder(() =>
       fakeStore([{ email: 'diego@x.com', name: 'Diego Okafor', phone: '+14155550199' }]),
@@ -693,6 +699,19 @@ describe('createContactKnownValueIndexBuilder', () => {
     );
 
     expect(firstOutputString(packet)).toBe('Will met pii.Person1');
+  });
+
+  // Live, 2026-12-23: a goal was told "An pii.Person1 (goal.send_email) … cap_pii.Person3 shows it to the user".
+  it('a contact named after a desk\'s address hides no word, in what was read or in Recued\'s own instructions; a person\'s name is hidden still', async () => {
+    const getIndex = createContactKnownValueIndexBuilder(() => fakeStore([
+      { email: 'email@mail.crm.example', name: 'email' }, { email: 'support@app.example', name: 'support' }, { email: 'updates@app.example', name: 'updates' },
+      { email: 'recued@post.example', name: 'recued' }, { email: 'karri@app.example', name: 'karri' },
+    ]));
+    const read = 'Karri from support: updates go out by email from support@app.example. Recued sends none.';
+    const user_message = 'An email goes only when Recued has asked. Updates wait.';
+    const { packet } = await egress(withRecall(makePlan(piiEgress.noopFieldPrivacyResolver), getIndex), priorPrompt({ user_message, call: memorySearchEntry(read) }));
+    expect(firstOutputString(packet)).toBe('cap_pii.Person1 from support: updates go out by email from m1@d1.invalid. Recued sends none.');
+    expect((packet as { user_message: string }).user_message).toBe(user_message);
   });
 
   it('resolves recall identifiers only from identifiers present in the recalled text', async () => {
@@ -1102,9 +1121,8 @@ describe('createContactKnownValueIndexBuilder — CRM mirror (Tier 2)', () => {
     // registry says so outright — `fallback_transform: 'local_part'`). So a CRM row for
     // `sales@acme.com` projects the "name" `sales`. Seeding that as a PERSON puts the
     // bare token into the whole-warehouse automaton and aliases EVERY occurrence in
-    // recalled prose. B4 does NOT save us — `sales`/`support`/`billing` are all absent
-    // from the common-word list. This test is the tripwire: if it goes red, the model is
-    // being handed mangled prose.
+    // recalled prose. B4 knows the usual desks (`ROLE_ADDRESS_WORDS`); `harbour` is one it does
+    // not. This test is the tripwire: if it goes red, the model is being handed mangled prose.
     await withStores(
       (mirror) => {
         mirrorRow(mirror, HUBSPOT_CONTACT, 'hubspot_contact_1', {
@@ -1116,8 +1134,8 @@ describe('createContactKnownValueIndexBuilder — CRM mirror (Tier 2)', () => {
           name: 'support',
         });
         mirrorRow(mirror, HUBSPOT_CONTACT, 'hubspot_contact_3', {
-          email: 'billing@acme.example',
-          name: 'billing',
+          email: 'harbour@acme.example',
+          name: 'harbour',
         });
         // …while a REAL person on the same CRM must still be shielded.
         mirrorRow(mirror, HUBSPOT_CONTACT, 'hubspot_contact_4', {
@@ -1130,13 +1148,13 @@ describe('createContactKnownValueIndexBuilder — CRM mirror (Tier 2)', () => {
           plan,
           priorPrompt({
             call: memorySearchEntry(
-              'Q3 sales were up; the support team flagged billing — Ilana Vukovic confirmed',
+              'Q3 sales were up; the support team left the harbour — Ilana Vukovic confirmed',
             ),
           }),
         );
         // The prose survives intact; only the real person is aliased.
         expect(firstOutputString(packet)).toBe(
-          'Q3 sales were up; the support team flagged billing — pii.Person1 confirmed',
+          'Q3 sales were up; the support team left the harbour — pii.Person1 confirmed',
         );
       },
     );

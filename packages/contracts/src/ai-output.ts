@@ -345,6 +345,26 @@ const normalizeToolCall = (call: unknown): unknown => {
   return c;
 };
 
+/** What an answer is made of. */
+const ANSWER_KEYS: ReadonlySet<string> = new Set(['reasoning', 'response', 'events', 'tool_calls', 'nothing_outstanding']);
+/** An answer a model wrote as the text of its answer: `{"reasoning":…,"response":"{\"reasoning\":…,\"tool_calls\":[…]}"}`. Read as it
+ *  stands, the calls inside are never made and its person is shown the JSON (2026-12-23, 2 of 2,103 saved answers, both of
+ *  agnes-3.0-flash; one ended a goal's turn that way, and the JSON became the note its owner reads).
+ *
+ *  ⛔ Only for a text that is one such object and nothing else: at least two of `reasoning`, `response` and `tool_calls`, and no
+ *  key of another kind. JSON a person asked for stays their text. Calls the outer answer makes itself are the ones that count. */
+const answerWithin = (said: Record<string, unknown>): Record<string, unknown> => {
+  const text = typeof said.response === 'string' ? said.response.trim() : '';
+  if (!text.startsWith('{') || !text.endsWith('}')) return said;
+  let inner: unknown;
+  try { inner = JSON.parse(text); } catch { return said; }
+  const own = inner as Record<string, unknown>;
+  const keys = Object.keys(own);
+  if (!keys.every((key) => ANSWER_KEYS.has(key)) || ['reasoning', 'response', 'tool_calls'].filter((key) => keys.includes(key)).length < 2) return said;
+  const calls = Array.isArray(said.tool_calls) && said.tool_calls.length > 0;
+  return { ...own, ...said, response: typeof own.response === 'string' ? own.response : '', ...(calls || own.tool_calls === undefined ? {} : { tool_calls: own.tool_calls }) };
+};
+
 export const coerceAIOutput = (output: unknown): unknown => {
   // A bare array → a list of tool calls with no wrapper at all. ⚠ EACH ELEMENT
   // is normalized: a model that drops the wrapper also tends to drop the
@@ -384,7 +404,7 @@ export const coerceAIOutput = (output: unknown): unknown => {
     return { response: '', events: [], tool_calls: output.map(normalizeToolCall) };
   }
   if (output === null || typeof output !== 'object') return output;
-  const o = output as Record<string, unknown>;
+  const o = answerWithin(output as Record<string, unknown>);
   // A BARE TOOL CALL with none of the wrapper keys, in ANY alias
   // `normalizeToolCall` knows (`{tool,args}`, `{tool_name,args}`,
   // `{name,input}`, `{name,arguments}`).

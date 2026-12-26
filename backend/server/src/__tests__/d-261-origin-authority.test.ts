@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { opGrantEntry } from '@recued/contracts';
+import { opGrantEntry, type RecipeDefinition } from '@recued/contracts';
 import { createContractStore } from '../storage/contract-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
@@ -29,12 +29,18 @@ const fixture = (maxUses?: number) => {
   ensureChatInboundTokenSchema(db);
   const inbound = createChatInboundTokenStore(db);
   const clients = createClientTokenStore(db, { argon2_params: { t: 1, m: 8, p: 1 } });
-  const manifests = { get: (slug: string) => KERNEL_MANIFESTS.find(m => m.slug === slug) ?? null,
-    slugs: () => KERNEL_MANIFESTS.map(m => m.slug) } as ServerExecutorConfig['manifests'];
+  // One pack's Records tool beside the kernel's, and two recipes that use it.
+  const all = [...KERNEL_MANIFESTS, { slug: 'records-shop', kind: 'storage', surfaces: { records: {} } } as unknown as typeof KERNEL_MANIFESTS[number]];
+  const manifests = { get: (slug: string) => all.find(m => m.slug === slug) ?? null,
+    slugs: () => all.map(m => m.slug) } as ServerExecutorConfig['manifests'];
+  const usesRecords = (recipe_id: string) => ({ recipe_id, metadata: { author: 'shop' }, chat_exposed: true,
+    steps: [{ id: 'add', op: 'shop.pack.job.create' }] }) as unknown as RecipeDefinition;
+  const resumeAuthority = createApprovalResumeAuthorityResolver({ manifests, inboundTokenStore: inbound,
+    clientTokens: clients, contractOverlay: overlay, opAdmissionGate: gate, now: () => NOW,
+    recipeStore: { get: id => ['add-job', 'close-job'].includes(id) ? usesRecords(id) : null, getStored: () => null },
+    recordsStore: { isInstalledOperationId: id => id === 'shop.pack.job.create', isInstalledCatalogOperation: () => false } });
   const authority = createPreapprovalOriginAuthority({ realm: 'realm', clientTokens: clients,
-    opAdmissionGate: gate, connections: createConnectionStore(db),
-    resumeAuthority: createApprovalResumeAuthorityResolver({ manifests, inboundTokenStore: inbound,
-      clientTokens: clients, contractOverlay: overlay, opAdmissionGate: gate, now: () => NOW }) });
+    opAdmissionGate: gate, connections: createConnectionStore(db), resumeAuthority });
   const def = definitions.mint({ minted_by: 'owner', display_name: 'Assistant contract',
     ...(maxUses !== undefined ? { max_uses: maxUses } : {}),
     door_types: ['mcp'], scope: { channels: ['mcp'], actors: ['contracted_user'],
@@ -47,7 +53,7 @@ const fixture = (maxUses?: number) => {
     entry_raw_op_id: 'core.preapproval.request', recipe_grant_key: null, display_name: def.contract_id,
     source: { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent', tool_call_id: 'call',
       mcp_token_id: issued.record.token_id, contract_id: def.contract_id } };
-  return { db, authority, origin, inbound, clients, definitions, grants, overlay, gate };
+  return { db, authority, resumeAuthority, origin, inbound, clients, definitions, grants, overlay, gate };
 };
 
 describe('D-261 original authority from live stores', () => {
@@ -83,6 +89,19 @@ describe('D-261 original authority from live stores', () => {
     expect(() => f.authority.resolve(f.origin)).toThrow(/no longer grants raw op/);
   });
 
+  it('⛔ a plan carries the one recipe the owner read, never the others its app was granted, nor their Records tools', () => {
+    const f = fixture(), names = ['shop/add-job', 'shop/close-job'];
+    f.inbound.updateTokenGrants({ token_id: f.origin.credential_id!, grants: { 'shop/add-job': true, 'shop/close-job': true }, now: NOW });
+    const toolsOf = (origin: PreapprovalOrigin) => f.authority.resolve(origin).contract_snapshot?.allowed_tools;
+    // The app's own run of either starts with both, and the tool they use.
+    const run = f.resumeAuthority.resolve({ execution_source: f.origin.source, required_bearer_tool_names: names });
+    expect(run.admitted && run.contract_snapshot?.allowed_tools).toEqual([...names, 'records-shop']);
+    // With the tool, a plan for a recipe the app was never given could be prepared over the same records.
+    expect(toolsOf(f.origin)).toEqual([]);
+    expect(toolsOf(f.authority.bindTargetRecipe(f.origin, 'shop', 'never-granted'))).toEqual([]);
+    expect(toolsOf(f.authority.bindTargetRecipe(f.origin, 'shop', 'close-job'))).toEqual(['shop/close-job']);
+  });
+
   it.each(['revoke', 'rebind', 'delete'] as const)('refuses a %s of the original bearer', action => {
     const f = fixture(); const token_id = f.origin.credential_id!;
     expect(() => f.authority.resolve(f.origin)).not.toThrow();
@@ -90,6 +109,20 @@ describe('D-261 original authority from live stores', () => {
     else if (action === 'rebind') f.inbound.updateTokenContract({ token_id, contract_id: null, now: NOW });
     else f.inbound.deleteToken(token_id);
     expect(() => f.authority.resolve(f.origin)).toThrow();
+  });
+
+  it('takes an email with 20 seconds to undo only from the owner\'s own paired window', async () => {
+    // The page of such an email folds the codes that an AI could have put words into; every other review shows them (D-270).
+    const f = fixture();
+    const { token_id } = await f.clients.issue({ client_kind: 'webclient', metadata: { instance_id: 'browser' } });
+    const window: PreapprovalOrigin = { mode: 'owner', owner_id: 'realm', entry: 'owner_ui', credential_id: token_id, credential_label: 'Browser',
+      entry_tool_grants: [], recipe_grant_key: null, display_name: 'You',
+      source: { channel: 'user', actor: 'user_self', user_id: 'realm', client_token_id: token_id } };
+    const ask = (origin: PreapprovalOrigin) => () => f.authority.validateActivationPermission(origin, { kind: 'mail_undo_send' });
+    expect(ask(window)).not.toThrow();
+    // The owner's chat and a workflow ask through the server's own action. Their review says "You" as well.
+    expect(ask({ ...window, entry: 'kernel' })).toThrow(/your paired webclient/);
+    expect(ask(f.origin)).toThrow(/your paired webclient/);
   });
 
   it('owner interaction does not promote a revoked requester or make a CLI an owner decision surface', async () => {

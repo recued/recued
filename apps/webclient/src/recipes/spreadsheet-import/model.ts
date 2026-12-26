@@ -360,14 +360,19 @@ export const initialSettings = (args: {
 
 /** The value exactly as its widget will SHOW it — so what runs is what was on
  *  screen. A checkbox shows ticked only for `true` / `"true"`, so a saved
- *  `"false"` is sent as `false`, never as a truthy string; a dropdown whose value
- *  is not one of its options shows the first option, so that is what is sent. */
+ *  `"false"` is sent as `false`, never as a truthy string; a choice that is not
+ *  one of the options is the recipe's own, and without one it is none (`null`),
+ *  which the form asks for: never the first option, which nobody chose. */
 const asDisplayed = (def: VariableDefault | undefined, value: unknown): unknown => {
   if (typeof def === 'boolean') return value === true || value === 'true';
   if (!isRecord(def)) return value;
-  if (def.type === 'boolean') return value === true || value === 'true';
+  if (def.type === 'boolean') {
+    const unanswered = [value, def.default].every((one) => one === undefined || one === null || one === '');
+    return unanswered ? null : value === true || value === 'true';
+  }
   if (def.type === 'enum' && Array.isArray(def.options) && def.options.length > 0) {
-    return def.options.some((option) => String(option) === String(value)) ? value : def.options[0];
+    const offered = def.options.map(String);
+    return [value, def.default].find((one) => offered.includes(String(one))) ?? null;
   }
   return value;
 };

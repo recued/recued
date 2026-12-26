@@ -1,15 +1,17 @@
 import {
-  CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, DAY_MS, calendarDayMs, calendarEventWeeklyRule, normalizeCalendarEventGuests,
-  localCalendarWeeklySpans, localDayAsDateOnly,
+  CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, DAY_MS, calendarDayMs, calendarEventRepeatRule, calendarRepeatDays, normalizeCalendarEventGuests,
+  localCalendarRepeatSpans, localDayAsDateOnly,
   type AvailabilityPollEventDraft, type CalendarEventDestination, type CalendarEventDestinations,
   type CalendarEventCreateRequest, type CalendarEventCreateResult, type CalendarEventCreated, type CalendarEventGuest,
-  type CalendarEventSeriesCreated, type CalendarEventWeeklyRepeat,
+  type CalendarEventRepeat, type CalendarEventSeriesCreated,
 } from '@recued/contracts';
 import { e, renderActionLabel } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { createCalendarOverlapPreview, CALENDAR_OVERLAP_STYLES, type CalendarOverlapCaller } from './calendar-overlap-preview.js';
 import { calendarWallClockCandidates, calendarWallClockValue } from './calendar-event-surface.js';
 import { calendarDraftDestination, createCalendarDraftCheckpoint, type CalendarRecoveryStore, type CalendarRecoveryValues } from './calendar-draft-recovery.js';
+import { calendarAlertHint, calendarAlertOptions, calendarAlertSaved, type CalendarAlertEvent } from './calendar-alert-choice.js';
+import { calendarRepeatChosen, calendarRepeatFrom, calendarRepeatOptions } from './calendar-repeat-choice.js';
 import { calendarTaskHref, calendarTaskReference, type CalendarTaskOrigin, type CalendarTaskSeed } from './calendar-task-draft.js';
 import { draftOriginHash } from './draft-origin.js';
 import type { CalendarMailOrigin, CalendarMailSeed } from './calendar-mail.js';
@@ -32,8 +34,12 @@ export interface CalendarCreateDraft {
   destination: string; summary: string; description: string; location: string;
   start: string; end: string; allDay: boolean; startChoice: string; endChoice: string;
   guests: CalendarEventGuest[]; guestQuery: string;
-  repeat?: CalendarEventWeeklyRepeat;
+  /** As it was chosen. What is saved follows the first day (`calendarRepeatFrom`). */
+  repeat?: CalendarEventRepeat;
+  /** Its own alert (`calendar-alert-choice.ts`); absent while none is chosen, and the usual one stands. */
+  alert?: string;
 }
+const cannotRepeat = 'Choose a calendar that supports this repeat, or choose “Does not repeat”.';
 const destinationKey = (destination: CalendarEventDestination) => JSON.stringify([destination.slug, destination.calendar_id]);
 export const calendarCreateTimes = (draft: CalendarCreateDraft, zone: string): { start_at: number; end_at: number } => {
   const read = (key: 'start' | 'end'): number => {
@@ -125,9 +131,15 @@ export const createCalendarCreateSurface = (deps: {
   const paint = (key?: string) => { captureDraft(); if (key) focus = key; deps.render(); };
   const destination = () => destinations.destinations.find(value => destinationKey(value) === draft?.destination);
   const canInvite = () => destination()?.can_invite === true && destination()?.provider !== 'local';
-  const canRepeat = () => Boolean(deps.onSeriesCreated && !duplicate && !mailOrigin && !taskOrigin && !fromPoll
-    && destination()?.can_repeat_weekly === true);
+  const canRepeat = (frequency: CalendarEventRepeat['frequency'] = 'weekly') => Boolean(deps.onSeriesCreated && !duplicate && !mailOrigin && !taskOrigin && !fromPoll
+    && (frequency === 'weekly' ? destination()?.can_repeat_weekly : destination()?.can_repeat_monthly) === true);
   const localRepeat = () => destination()?.provider === 'local';
+  /** Who alerts the owner before this event. Undefined on a server that sends no alerts, or before its calendars are listed. */
+  const alertEvent = (): CalendarAlertEvent | undefined => {
+    const usual = destinations.usual_alert_minutes, provider = destination()?.provider;
+    return !draft || usual === undefined ? undefined : { usual, is_all_day: draft.allDay, no_default: provider === 'caldav',
+      sent_by: provider === undefined || provider === 'local' ? 'recued' : 'calendar' };
+  };
   const clearGuestSearch = () => {
     guestGeneration++; if (guestTimer) clearTimeout(guestTimer); guestTimer = undefined;
     guestOptions = []; guestLoading = false; guestError = '';
@@ -232,7 +244,8 @@ export const createCalendarCreateSurface = (deps: {
     const fields = seed ?? mailSeed ?? taskSeed;
     draft = { destination: '', summary: fields?.summary ?? '', description: fields?.description ?? '', location: fields?.location ?? '',
       start: fields ? '' : start, end: fields ? '' : end,
-      allDay: seed?.origin.allDay ?? false, startChoice: '', endChoice: '', guests: [], guestQuery: '' };
+      allDay: seed?.origin.allDay ?? false, startChoice: '', endChoice: '', guests: [], guestQuery: '',
+      ...(seed?.alert ? { alert: seed.alert } : {}) };
     fromPoll = poll !== undefined;
     if (poll) {
       draft.summary = poll.summary;
@@ -255,8 +268,8 @@ export const createCalendarCreateSurface = (deps: {
       const destination = destinations.destinations.find(value => destinationKey(value) === draft!.destination);
       try {
         if (!destination) throw new Error('Choose a writable calendar.');
-        if (draft.repeat && !canRepeat()) {
-          focus = 'destination'; throw new Error('Choose a calendar that supports weekly events, or turn off repeat.');
+        if (draft.repeat && !canRepeat(draft.repeat.frequency)) {
+          focus = 'destination'; throw new Error(cannotRepeat);
         }
         if ((draft.guests.length || draft.guestQuery.trim()) && !canInvite()) {
           focus = 'destination'; throw new Error('Choose a calendar that can send invitations, or clear the guests to create a personal event.');
@@ -267,12 +280,13 @@ export const createCalendarCreateSurface = (deps: {
         for (const key of ['summary', 'description', 'location'] as const) {
           if (new TextEncoder().encode(draft[key]).length > CALENDAR_EVENT_EDIT_LIMITS[key]) throw new Error(`${key === 'summary' ? 'Title' : key === 'description' ? 'Notes' : 'Location'} is too long.`);
         }
-        const times = calendarCreateTimes(draft, zone);
-        if (draft.repeat) {
+        const times = calendarCreateTimes(draft, zone), repeat = draft.repeat && calendarRepeatFrom(draft.repeat, draft.start);
+        const alert = calendarAlertSaved(draft.alert ?? '');
+        if (repeat) {
           try {
             const event = { ...times, timezone: zone, is_all_day: draft.allDay };
-            if (destination.provider === 'local') localCalendarWeeklySpans(draft.repeat, event);
-            else calendarEventWeeklyRule(draft.repeat, event);
+            if (destination.provider === 'local') localCalendarRepeatSpans(repeat, event);
+            else calendarEventRepeatRule(repeat, event);
           }
           catch (cause) { focus = 'repeatUntil'; throw cause; }
         }
@@ -281,7 +295,7 @@ export const createCalendarCreateSurface = (deps: {
           summary: draft.summary.trim(), description: draft.description, location: draft.location,
           ...times, timezone: zone, is_all_day: draft.allDay,
           ...(taskOrigin && !draft.allDay && destinations.task_blocks_available === true ? { task: calendarTaskReference(taskOrigin) } : {}),
-          ...(draft.repeat ? { repeat: { ...draft.repeat } } : {}),
+          ...(repeat ? { repeat: { ...repeat } } : {}), ...(alert !== undefined ? { alert_minutes: alert } : {}),
           ...(guests.length ? { guests, send_invitations: true as const } : {}) };
       } catch (cause) { error = humanizeRpcError(cause); paint(); return; }
     }
@@ -305,7 +319,7 @@ export const createCalendarCreateSurface = (deps: {
         if (!request.repeat || !series?.source_id || series.calendar_id !== request.calendar_id
           || series.incarnation !== request.expected_incarnation || series.creation_id !== request.creation_id
           || series.start_at !== request.start_at || series.is_all_day !== request.is_all_day) {
-          throw new Error('The saved weekly series could not be confirmed.');
+          throw new Error('The saved series could not be confirmed.');
         }
       } else {
         const snapshot = result.snapshot, event = snapshot?.event;
@@ -352,29 +366,25 @@ export const createCalendarCreateSurface = (deps: {
   };
   const seriesPreview = (): string => {
     if (!draft?.repeat) return '';
+    const repeat = calendarRepeatFrom(draft.repeat, draft.start);
+    const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
+    const refused = (error: unknown) => `<p class="calendar-agenda-muted">${e(humanizeRpcError(error))}</p>`;
     if (localRepeat()) {
-      if (!draft.repeat.until_date) return '';
+      if (!repeat.until_date) return '';
       let times: ReturnType<typeof calendarCreateTimes>;
       try { times = calendarCreateTimes(draft, zone); } catch { return ''; }
       try {
-        const dates = localCalendarWeeklySpans(draft.repeat, { ...times, timezone: zone, is_all_day: draft.allDay });
-        const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
-        const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
+        const dates = localCalendarRepeatSpans(repeat, { ...times, timezone: zone, is_all_day: draft.allDay });
         const labels = dates.slice(0, 3).map(({ start_at }) => draft!.allDay ? date.format(start_at)
           : `${date.format(localDayAsDateOnly(start_at, zone))} · ${time.format(start_at)}`);
         return `<p class="calendar-agenda-muted">${dates.length} ${dates.length === 1 ? 'occurrence' : 'occurrences'} · ${e(zone)}</p><ul>${labels.map(label => `<li>${e(label)}</li>`).join('')}</ul>`;
-      } catch (error) {
-        return `<p class="calendar-agenda-muted">${e(humanizeRpcError(error))}</p>`;
-      }
+      } catch (error) { return refused(error); }
     }
-    const firstDay = calendarDayMs(draft.start.slice(0, 10));
-    const until = draft.repeat.until_date ? calendarDayMs(draft.repeat.until_date) : Infinity;
-    if (firstDay === null || until === null || until < firstDay) return '';
-
-    const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
-    const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
-    const start = draft.start;
-    const dates = [0, 1, 2].map(week => firstDay + week * 7 * DAY_MS).filter(day => day <= until);
+    const start = draft.start, firstDay = calendarDayMs(start.slice(0, 10));
+    if (firstDay === null) return '';
+    let dates: number[];
+    try { dates = calendarRepeatDays(repeat, { start_at: firstDay, is_all_day: true, timezone: 'UTC' }, 3); } catch (error) { return refused(error); }
     const labels = dates.map(day => {
       if (draft!.allDay) return date.format(day);
       const localStart = new Date(day).toISOString().slice(0, 10) + start.slice(10);
@@ -383,6 +393,10 @@ export const createCalendarCreateSurface = (deps: {
     });
     return `<p class="calendar-agenda-muted">First dates in ${e(zone)}</p><ul>${labels.map(label => `<li>${e(label)}</li>`).join('')}</ul>`;
   };
+  const repeatOptions = (): string => calendarRepeatOptions(draft?.repeat, draft?.start ?? '', canRepeat('monthly'))
+    // On a calendar that cannot repeat, a draft that does can only stop.
+    .filter(({ value, selected }) => selected || value === 'none' || canRepeat())
+    .map(({ value, label, selected }) => `<option value="${value}"${selected ? ' selected' : ''}>${e(label)}</option>`).join('');
   const updateSeriesPreview = (target: HTMLElement) => {
     if (!draft?.repeat) return;
     const host = target.closest?.('.calendar-create')?.querySelector(`[${SERIES_PREVIEW}]`);
@@ -393,11 +407,19 @@ export const createCalendarCreateSurface = (deps: {
     const until = draft.repeat?.until_date ?? '';
     const required = localRepeat();
     return `<div class="calendar-create-series">
-      <label class="calendar-create-all-day"><input type="checkbox" ${attr('repeatWeekly')}${draft.repeat ? ' checked' : ''}><span id="calendar-create-label-repeatWeekly">Repeat weekly</span></label>
+      ${field('repeat', 'Repeats', `<select class="data-input" ${attr('repeat')}>${repeatOptions()}</select>`)}
       ${draft.repeat ? `${field('repeatUntil', required ? 'Ends on' : 'Ends on (optional)', `<input type="date" class="data-input" ${attr('repeatUntil')} value="${e(until)}"${required ? ' required' : ''}>`)}
-        ${!canRepeat() && !needsCheck && !loading ? '<p class="calendar-agenda-muted">Choose a calendar that supports weekly events, or turn off repeat.</p>' : ''}
+        ${!canRepeat(draft.repeat.frequency) && !needsCheck && !loading ? `<p class="calendar-agenda-muted">${e(cannotRepeat)}</p>` : ''}
         <div ${SERIES_PREVIEW} aria-live="polite">${seriesPreview()}</div>` : ''}
     </div>`;
+  };
+  const renderAlert = (): string => {
+    const event = alertEvent();
+    if (!event) return '';
+    const hint = calendarAlertHint(event);
+    return field('alert', 'Alert', `<select class="data-input" ${attr('alert')}>${calendarAlertOptions(draft!.alert ?? '', event, true)
+      .map(({ value, label, selected }) => `<option value="${e(value)}"${selected ? ' selected' : ''}>${e(label)}</option>`).join('')}</select>`)
+      + (hint ? `<p class="calendar-agenda-muted">${e(hint)}</p>` : '');
   };
   const duplicateHint = () => !duplicate ? '' : `Original ${duplicate.allDay ? 'span' : 'duration'}: ${calendarDuplicateSpanLabel(duplicate)}. ${duplicate.keepDuration ? 'Changing the start keeps this span until you edit the end.' : 'Dates and times are now set separately.'} Add guests below to review invitations.`;
   const renderGuests = () => {
@@ -425,7 +447,7 @@ export const createCalendarCreateSurface = (deps: {
     const provider = { local: 'On this server', gcal: 'Google Calendar', graph: 'Outlook', caldav: 'CalDAV', ics_feed: 'Calendar feed' };
     const missing = draft.destination && !destination() ? calendarDraftDestination(draft.destination) : null;
     return `${recoveries}<form class="calendar-create" role="region" aria-label="${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}" data-calendar-create-form>
-      <div class="calendar-create-heading"><div><h3>${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}</h3><p class="calendar-agenda-muted">${draft.repeat ? 'Weekly event' : 'One-off event'} · Times in ${e(zone)}</p></div></div>
+      <div class="calendar-create-heading"><div><h3>${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}</h3><p class="calendar-agenda-muted">${draft.repeat ? 'Repeating event' : 'One-off event'} · Times in ${e(zone)}</p></div></div>
       ${taskOrigin ? `<p>For <a href="${e(calendarTaskHref(taskOrigin))}">${e(taskOrigin.label)}</a>. Choose dates and a calendar. Scheduling time does not change the task’s deadline or completion status.</p>` : ''}
       ${mailOrigin ? `<p>From <a href="${e(draftOriginHash(mailOrigin))}">${e(mailOrigin.label)}</a>. Choose dates and a calendar, then add any guests you want to invite.</p>` : ''}
       ${duplicate ? `<p>Copy of <strong>${e(duplicate.context.name)}</strong>. Choose a new date and calendar. The original event stays unchanged.</p>
@@ -455,6 +477,7 @@ export const createCalendarCreateSurface = (deps: {
           ${overlaps.render()}
         </div>
         ${renderSeries()}
+        ${renderAlert()}
       </div>
       <div class="calendar-create-details">
         ${field('location', 'Location (optional)', `<input type="text" class="data-input" ${attr('location')} maxlength="${CALENDAR_EVENT_EDIT_LIMITS.location}" value="${e(draft.location)}">`)}
@@ -463,7 +486,7 @@ export const createCalendarCreateSurface = (deps: {
       </div>
       </fieldset>
       ${!leave ? `<div class="calendar-create-actions calendar-create-footer">${button('save', saving ? 'Saving…' : needsCheck ? 'Check save' : draft.repeat
-        ? (draft.guests.length ? 'Create series and send invitations' : 'Create weekly series')
+        ? (draft.guests.length ? 'Create series and send invitations' : 'Create series')
         : (draft.guests.length ? 'Create and send invitations' : 'Create event'), true)}${button('cancel', 'Cancel')}${!needsCheck ? button('reload', 'Reload calendars') : ''}</div>` : ''}
       ${needsCheck && pending?.send_invitations ? '<p class="calendar-agenda-muted">Checking this save will not create another event or send another set of invitations.</p>' : ''}
       ${leave ? `<div class="calendar-create-discard" role="alertdialog" aria-modal="true" aria-labelledby="calendar-create-leave-title" aria-describedby="calendar-create-leave-copy"><h4 id="calendar-create-leave-title">Leave this event?</h4><p id="calendar-create-leave-copy">${deps.recovery ? 'Keep your draft in this tab for later, discard it, or continue editing.' : 'Your unfinished draft will be lost.'}${needsCheck ? ' This event may already exist in your calendar. Resume to check its original save before creating another.' : ''}</p>${error ? `<p role="alert">${e(error)}</p>` : ''}<div class="calendar-create-actions">${button('keep', 'Keep editing')}${deps.recovery ? button('later', 'Keep draft for later') : ''}${button('discard', 'Discard draft')}</div></div>` : ''}
@@ -609,27 +632,35 @@ export const createCalendarCreateSurface = (deps: {
       if (leave) return target.getAttribute(CALENDAR_CREATE_FIELD) !== null || target.getAttribute(CALENDAR_TIME_FIELD) !== null;
       if (timeFinder.input(target)) return true;
       const fieldName = target.getAttribute(CALENDAR_CREATE_FIELD);
-      if (draft && (fieldName === 'repeatWeekly' || fieldName === 'repeatUntil')) {
+      if (draft && (fieldName === 'repeat' || fieldName === 'repeatUntil')) {
         if (saving || needsCheck) return true;
         const input = target as HTMLInputElement;
-        if (fieldName === 'repeatWeekly') {
-          if (input.checked === Boolean(draft.repeat)) return true;
-          if (input.checked && !canRepeat()) return true;
-          if (input.checked) draft.repeat ??= { frequency: 'weekly' };
-          else delete draft.repeat;
+        if (fieldName === 'repeat') {
+          // A choice is told twice, as input and as change.
+          if (calendarRepeatOptions(draft.repeat, draft.start, true).some(({ value, selected }) => selected && value === input.value)) return true;
+          const repeat = calendarRepeatChosen(input.value, draft.start, draft.repeat?.until_date);
+          if (repeat) draft.repeat = repeat; else delete draft.repeat;
         } else if (draft.repeat && input.value !== (draft.repeat.until_date ?? '')) {
           if (input.value) draft.repeat.until_date = input.value;
           else delete draft.repeat.until_date;
         } else return true;
         if (pending) { pending = null; creationId = crypto.randomUUID(); }
-        if (fieldName === 'repeatWeekly') paint(fieldName);
+        if (fieldName === 'repeat') paint(fieldName);
         else {
           updateSeriesPreview(target);
           captureDraft();
         }
         return true;
       }
-      const key = fieldName as Exclude<keyof CalendarCreateDraft, 'repeat'> | null;
+      if (draft && fieldName === 'alert') {
+        const { value } = target as HTMLSelectElement;
+        if (saving || needsCheck || value === (draft.alert ?? '')) return true;
+        if (value) draft.alert = value; else delete draft.alert;
+        if (pending) { pending = null; if (!fromPoll) creationId = crypto.randomUUID(); }
+        captureDraft();
+        return true;
+      }
+      const key = fieldName as Exclude<keyof CalendarCreateDraft, 'repeat' | 'alert'> | null;
       if (!key || !draft || !(key in draft)) return false;
       if (key === 'guests') return false;
       if (saving || needsCheck || fromPoll && !['summary', 'location', 'description'].includes(key)) return true;
@@ -642,6 +673,8 @@ export const createCalendarCreateSurface = (deps: {
           draft.start = !draft.start ? '' : allDay ? draft.start.slice(0, 10) : `${draft.start}T09:00`;
           draft.end = !draft.end ? '' : allDay ? draft.end.slice(0, 10) : `${draft.end}T10:00`;
           draft.startChoice = draft.endChoice = '';
+          // An hour before a time is not an hour before a day.
+          if (calendarAlertSaved(draft.alert ?? '') !== null) delete draft.alert;
           updateOverlaps(); paint('allDay');
         }
       } else {
@@ -656,7 +689,11 @@ export const createCalendarCreateSurface = (deps: {
             draft[`${key}Choice`] = '';
             const host = target.closest?.('.calendar-create')?.querySelector<HTMLElement>(`[${REPEAT}="${key}"]`);
             if (host) { const choices = repeatedTime(key); host.innerHTML = choices; host.hidden = !choices; }
-            if (key === 'start') updateSeriesPreview(target);
+            if (key === 'start') {
+              const repeats = target.closest?.('.calendar-create')?.querySelector(`[${CALENDAR_CREATE_FIELD}="repeat"]`);
+              if (repeats) repeats.innerHTML = repeatOptions();
+              updateSeriesPreview(target);
+            }
           }
           if (duplicate?.keepDuration && (key === 'start' || key === 'startChoice')) {
             const times = calendarDuplicateEnd(draft, zone, duplicate);

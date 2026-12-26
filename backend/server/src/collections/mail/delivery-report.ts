@@ -22,7 +22,8 @@ export const deliveryMessageId = (raw: unknown): string | null => {
     && Buffer.byteLength(bare) < 996 ? bare : null;
 };
 /** Duplicates matter here. Map-based header readers would silently choose one
- * of two conflicting Message-IDs, recipients or status fields. */
+ * of two conflicting Message-IDs, recipients or status fields. The same
+ * Return-Path twice is no conflict: Gmail delivers its own reports so. */
 const fields = (text: string, messageHeaders = false): Map<string, string> | null => {
   if (Buffer.byteLength(text) > MAX_HEADER_BYTES || /\r(?!\n)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) return null;
   const result = new Map<string, string>(); let key = '';
@@ -35,7 +36,8 @@ const fields = (text: string, messageHeaders = false): Map<string, string> | nul
     if (!match || result.size >= 100) return null;
     key = match[1]!.toLowerCase();
     if (result.has(key)) {
-      if (!messageHeaders || ['from', 'to', 'cc', 'message-id', 'content-type', 'content-transfer-encoding', 'mime-version', 'return-path'].includes(key)) return null;
+      if (!messageHeaders || ['from', 'to', 'cc', 'message-id', 'content-type', 'content-transfer-encoding', 'mime-version'].includes(key)
+        || key === 'return-path' && match[2]!.trim() !== result.get(key)) return null;
       continue;
     }
     result.set(key, match[2]!.trim());
@@ -62,6 +64,9 @@ const addresses = (value: AddressObject | AddressObject[] | undefined): string[]
   if (all.length > 20 || all.some(item => !item.address || !email(item.address))) return null;
   return [...new Set(all.map(item => email(item.address!)!))].sort();
 };
+/** What a report's first part, the one written for a person, comes as (RFC 6522 §3 leaves it open). Gmail's is formatted and
+ * holds a picture (`multipart/related`), Exchange's may be HTML alone. Nothing is read from it. */
+const READ_BY_A_PERSON: ReadonlySet<string> = new Set(['text/plain', 'text/html', 'multipart/alternative', 'multipart/related', 'multipart/mixed']);
 /** A deliberately bounded subset: exactly three top-level parts, with a DSN
  * and returned original headers. Encoded, missing or ambiguous evidence stays
  * review-only. No subject/body heuristics, no inference of delivery success. */
@@ -92,7 +97,7 @@ export const parseDeliveryReport = async (source: Buffer): Promise<MailDeliveryR
     const parts = chunks.map(splitEntity);
     if (parts.some(part => !part)) return undefined;
     const machine = parts[1]!, original = parts[2]!;
-    if (parts[0]!.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'text/plain'
+    if (!READ_BY_A_PERSON.has(parts[0]!.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? 'text/plain')
       || machine.headers.get('content-type')?.trim().toLowerCase() !== 'message/delivery-status'
       || !['text/rfc822-headers', 'message/rfc822'].includes(original.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '')
       || [machine, original].some(part => !['7bit', '8bit', 'binary'].includes(part.headers.get('content-transfer-encoding')?.toLowerCase() ?? '7bit'))) return undefined;

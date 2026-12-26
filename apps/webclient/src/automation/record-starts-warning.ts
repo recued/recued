@@ -98,11 +98,15 @@ const STYLES = `
 
 /** Shows the warning, and settles once the owner has chosen: true to go on (each recipe they chose to make ask first
  *  is turned so first, through `revoke`), false to leave everything as it was. A recipe that cannot be turned so
- *  keeps the dialog open, saying why: nothing goes on that the owner chose to stop. */
+ *  keeps the dialog open, saying why: nothing goes on that the owner chose to stop. The question before the owner's own
+ *  recipe is replaced opens it too, with its own word to go on, or two (`shell/replace-own-recipes.ts`): `other` is told
+ *  when it is the one chosen. */
 export const openRecordStartsWarning = (
   doc: Document,
   warning: AiAutomationRecordStartsWarning,
   revoke: (preapproval_id: string) => Promise<unknown>,
+  goOn = 'Continue',
+  other?: { readonly words: string; readonly chosen: () => void },
 ): Promise<boolean> => new Promise((settle) => {
   const dialog = doc.createElement('dialog');
   dialog.className = 'record-starts-warning';
@@ -171,7 +175,7 @@ export const openRecordStartsWarning = (
   error.hidden = true;
   body.append(error);
   const footer = doc.createElement('footer');
-  const button = (action: 'cancel' | 'continue', words: string): HTMLButtonElement => {
+  const button = (action: 'cancel' | 'other' | 'continue', words: string): HTMLButtonElement => {
     const each = doc.createElement('button');
     each.type = 'button';
     // The app's button look, carried here too: a screen that makes such a change may not load the shared styles.
@@ -182,7 +186,13 @@ export const openRecordStartsWarning = (
     return each;
   };
   const cancel = button('cancel', 'Cancel');
-  const go = button('continue', 'Continue');
+  if (other !== undefined) {
+    button('other', other.words).addEventListener('click', () => {
+      other.chosen();
+      close(true);
+    });
+  }
+  const go = button('continue', goOn);
   dialog.append(style, header, body, footer);
   let busy = false;
   const close = (answer: boolean): void => {
@@ -196,6 +206,8 @@ export const openRecordStartsWarning = (
     event.preventDefault();
     if (!busy) close(false);
   });
+  // Only here: a dialog under this one that listens for Esc would keep the browser from closing this.
+  dialog.addEventListener('keydown', (event) => { if (event.key === 'Escape') event.stopPropagation(); });
   go.addEventListener('click', () => {
     if (busy) return;
     const ids = choices.filter((choice) => choice.ask.checked).flatMap((choice) => choice.ids);

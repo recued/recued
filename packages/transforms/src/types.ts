@@ -1,4 +1,4 @@
-import type { Condition, EnrichmentScope, RecipeOutputAction } from '@recued/contracts';
+import type { AmountCurrency, Condition, EnrichmentScope, RecipeOutputAction } from '@recued/contracts';
 import type { PiiKnownValueSource, PiiLedgerStore } from './pii-alias.js';
 
 export type TransformFn = (params: Record<string, unknown>, context: TransformContext) => unknown;
@@ -30,6 +30,12 @@ export interface TransformContext {
   resolve: (ref: string) => unknown;
   evaluate: (condition: string | Condition) => boolean;
   now: () => Date;
+  /** The owner's IANA zone (`context.server.time_zone`): the clock of a date step that names no `time_zone`, for the text it
+   *  reads and for what it prints. Absent on a host that does not say whose clock it is; the machine's is then all there is. */
+  timeZone?: string;
+  /** The currency the recipe says its amounts are in (`metadata.currency`): a code, or `null` when the run could not find out.
+   *  Undefined when the recipe says nothing. */
+  currency?: AmountCurrency;
   getTransform?: (name: string) => TransformFn | undefined;
   /** D-116 — Engine-provided hook for excluding deliberate pauses from
    *  `metadata.budget_ms`. Transforms that pause deliberately (e.g.
@@ -70,7 +76,13 @@ export type DateUnit = 'days' | 'hours' | 'minutes' | 'seconds';
 export type SortDirection = 'asc' | 'desc';
 
 export interface SortField { field: string; direction: SortDirection }
-export interface TableColumn { field: string; label: string; format?: string; type?: 'text' | 'action' }
+export interface TableColumn {
+  field: string; label: string; format?: string; type?: 'text' | 'action';
+  /** With `format: 'currency'`: the currency of the whole column. `to_table` fills in the recipe's. */
+  currency?: AmountCurrency;
+  /** With `format: 'currency'`: the field of a row that holds that row's own currency. A row without one takes the column's. */
+  currency_field?: string;
+}
 export interface ChecklistItem {
   label: string;
   /** The condition that makes the row a problem. Absent: the row is information. */
@@ -82,4 +94,4 @@ export interface ChecklistItem {
   action?: RecipeOutputAction;
   actions?: RecipeOutputAction[];
 }
-export interface SummaryField { label: string; value: unknown }
+export interface SummaryField { label: string; value: unknown; format?: string; currency?: AmountCurrency }

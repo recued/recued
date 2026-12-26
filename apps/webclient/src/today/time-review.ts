@@ -1,5 +1,5 @@
 import type { TaskTimeChangeRequest, TaskTimeReviewPage, TaskTimeReviewRequest, TaskTimeReviewTimer } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { openTaskTimeEntry, taskTimeElapsedLabel, type TaskTimeCallers } from '../data/task-time.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -14,7 +14,7 @@ export interface TodayTimeReviewCallers extends TaskTimeCallers {
 const renderTimer = (timer: TaskTimeReviewTimer, available: boolean) => `
   <li data-review-timer="${e(timer.timer_id)}">
     <strong>${e(timer.task_title || 'Untitled task')}</strong>${timer.task_done ? ' · Completed' : ''}
-    <div><time datetime="${new Date(timer.started_at).toISOString()}">${e(new Date(timer.started_at).toLocaleString())}</time>
+    <div><time datetime="${new Date(timer.started_at).toISOString()}">${e(formatClientDateTime(timer.started_at))}</time>
       · ${taskTimeElapsedLabel(timer.stopped_at - timer.started_at)} elapsed</div>
     ${available ? '<button type="button" data-review-timer-action="save">Review time</button>' : ''}
     <button type="button" data-review-timer-action="discard">Discard timer</button>

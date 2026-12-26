@@ -12,8 +12,11 @@
 
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { PURSUIT_CLASS_ID, PURSUIT_DAYS, RECUED_BUILTIN_SOURCE_ID, approvalValueLabel, pursuitDays, type Asset, type ExecutionSource } from '@recued/contracts';
-import { ASSET_UPDATE_OP_ID, buildChatTier1Handlers, checkWorkUpdate, workAskLabels, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
+import { PURSUIT_CLASS_ID, PURSUIT_DAYS, RECUED_BUILTIN_SOURCE_ID, TIER1_TOOL_DESCRIPTORS, approvalEventTime, approvalValueLabel, pursuitDays, type Asset, type ExecutionSource } from '@recued/contracts';
+import {
+  ASSET_UPDATE_OP_ID, buildChatTier1Handlers, buildChatToolRegistryInputs, checkWorkUpdate, workAskLabels, workTitleLabels,
+  type ChatToolHandlerDeps,
+} from '../chat-tool-handlers.js';
 import { createWorkEntityStore, ensureWorkEntitySchema, type AssetWriteInput } from '../storage/work-entity-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
@@ -155,6 +158,38 @@ describe('D-342 ruling 7 — the owner’s chat keeps a pursuit’s Where I am a
     expect((await f.update(change('all of it'), approved) as Refused).detail).toContain('not "all of it"');
     expect(f.store.readAsset(f.spanish.id)!.attributes.target).toBe('20 units');
   });
+  // 2026-12-22 (D-342 §87; case 1's year 2, its ninth run: "21.1 km, without stopping" kept as a total).
+  it('refuses a target done in one go as a total, by the kind it sends, else the one it has', async () => {
+    const f = harness();
+    const km = (value: number) => ({ progress: { value, unit: 'km', as_of: NOW - DAY, evidence: [] } });
+    const check = async (id: string, change: Record<string, unknown>) =>
+      (await checkWorkUpdate(f.deps, { kind: 'asset', id, ...change }, inChat) as Refused | null)?.detail;
+    // A best on file keeps new words of one go, with its kind; turned into a total, refused.
+    const best = f.owners({ name: 'Run a half marathon', class_id: PURSUIT_CLASS_ID,
+      attributes: { target: '21.1 km', target_kind: 'best' }, readings: km(1.2) } as never);
+    expect(await check(best.id, { attributes: { target: '21.1 km, without stopping' } })).toBeUndefined();
+    expect(await check(best.id, { attributes: { target: '21.1 km, without stopping', target_kind: 'total' } }))
+      .toContain('as a best: it does not add up over time');
+    expect(await check(best.id, { attributes: { target_kind: 'total' } })).toBeUndefined();
+    // Its kind sent alone, read with the target on file.
+    const oneGo = f.owners({ name: 'Run 10 km', class_id: PURSUIT_CLASS_ID,
+      attributes: { target: '10 km non-stop', target_kind: 'best' }, readings: km(3) } as never);
+    expect(await check(oneGo.id, { attributes: { target_kind: 'total' } }))
+      .toContain('such as "10 km non-stop", as a best');
+    expect(await check(oneGo.id, { attributes: { target_kind: null } }))
+      .toContain('Send `target_kind` "best" with it.');
+    expect(await check(oneGo.id, { attributes: { target: null, target_kind: null } })).toBeUndefined();
+    // A total on file: refused, unless the change makes it a best.
+    const total = f.owners({ name: 'Run 5 km', class_id: PURSUIT_CLASS_ID, attributes: { target: '5 km' },
+      readings: km(1) } as never);
+    expect(await check(total.id, { attributes: { target: '5 km non-stop' } }))
+      .toContain('Send `target_kind` "best" with it.');
+    expect(await check(total.id, { attributes: { target: '5 km non-stop', target_kind: 'best' } })).toBeUndefined();
+    // One kept so before: a change that leaves its target alone is not held to it.
+    const kept = f.owners({ name: 'Run 8 km', class_id: PURSUIT_CLASS_ID,
+      attributes: { target: '8 km without stopping' }, readings: km(2) } as never);
+    expect(await check(kept.id, { readings: { progress: { value: 3, unit: 'km' } } })).toBeUndefined();
+  });
 
   it('covers any thing the owner approves a write to, and none they did not', async () => {
     const f = harness();
@@ -219,14 +254,53 @@ describe('2026-11-30 (the owner: "allow the pursuit to be ended on owner\'s requ
     // A part already ended, and one that does not end with it, are not named.
     f.owners({ name: 'Old course', class_id: PURSUIT_CLASS_ID, belongs_to: f.spanish.id, status: 'retired' });
     f.owners({ name: 'Phrasebook', belongs_to: f.spanish.id, retirement: 'cancel_or_transfer' });
-    expect(await workAskLabels(f.deps, ending(f.spanish.id))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' },
+    expect(await workAskLabels(f.deps, ending(f.spanish.id))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' },
       ended_as: { let_go: 'Let go (Spanish podcast is part of it and ends with it)' } });
-    expect(await workAskLabels(f.deps, ending(podcast.id, 'reached'))).toEqual({ id: { [podcast.id]: 'Spanish podcast' },
+    expect(await workAskLabels(f.deps, ending(podcast.id, 'reached'))).toEqual({ id: { [podcast.id]: 'Spanish podcast' }, kind: { asset: 'Pursuit' },
       ended_as: { reached: 'Reached' } });
     expect(await f.update(ending(f.spanish.id), approved)).toMatchObject({ ok: true, result: { ended_with_it: ['Spanish podcast'] } });
   });
   // 2026-12-07 (D-343 §10.44; the owner: "go ahead") — once ended, a pursuit leaves the pursuits a turn lists, and the turn
   //   after the owner's yes said ""Learn piano" has been marked as reached" when Spanish was (the year on D-343 §10.40).
+  // 2026-12-15 (D-342 §80; the owner: "go with #1") — a milestone's ending names the pursuit it is a milestone of, and says it
+  //   goes on: told only the milestone's name, the turn after the yes said "closed your pursuit" (the pursuits demo).
+  // 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — the ask names what the record is, so its title reads "Mark a
+  //   milestone reached" and its card "Milestone: …", where they read "Change a thing you own" and "Thing: …".
+  it('names a milestone, a pursuit and a thing as what each is, for the title, and for the chat\'s own line', async () => {
+    const f = harness();
+    const concert = f.owners({ name: 'Play at the concert', class_id: PURSUIT_CLASS_ID, belongs_to: f.spanish.id, settings: { milestone: true },
+      dates: { target_on: '2027-09-18' } });
+    const car = f.owners({ name: 'Family car' });
+    expect(await workAskLabels(f.deps, ending(concert.id, 'reached'))).toEqual({ id: { [concert.id]: 'Play at the concert' },
+      kind: { asset: 'Milestone' }, ended_as: { reached: 'Reached' } });
+    expect(workTitleLabels(f.deps, ending(f.spanish.id, 'reached'))).toEqual({ kind: { asset: 'Pursuit' } });
+    expect(workTitleLabels(f.deps, { kind: 'asset', id: car.id, place: 'Garage' })).toBeUndefined();
+    expect(await workAskLabels(f.deps, { kind: 'asset', id: car.id, place: 'Garage' })).toEqual({ id: { [car.id]: 'Family car' } });
+    // One it cannot read names nothing, and the title falls back to the call's arguments.
+    expect(workTitleLabels(f.deps, ending('no-such-asset', 'reached'))).toBeUndefined();
+    expect(workTitleLabels({ ...f.deps, getWorkEntityCrudDeps: () => undefined }, ending(concert.id, 'reached'))).toBeUndefined();
+    // The chat's own line reads it through the registry's inputs, for the work tools alone.
+    const { titleLabels } = buildChatToolRegistryInputs(f.deps);
+    expect(titleLabels('work.update', ending(concert.id, 'reached'))).toEqual({ kind: { asset: 'Milestone' } });
+    expect(titleLabels('memory.write', ending(concert.id, 'reached'))).toBeUndefined();
+  });
+  it('names the pursuit a milestone it ended is a milestone of, and says that pursuit goes on, a private one as a close names it', async () => {
+    const f = harness();
+    const concert = f.owners({ name: 'Play at the concert', class_id: PURSUIT_CLASS_ID, belongs_to: f.spanish.id, settings: { milestone: true } });
+    expect(await f.update(ending(concert.id, 'reached'), approved)).toMatchObject({ ok: true, result: { name: 'Play at the concert',
+      milestone_of: 'Learn Spanish', note: 'A milestone of Learn Spanish, which goes on: only the milestone ended.', fields: ['ended_as'] } });
+    expect(f.store.readAsset(f.spanish.id)!.status).toBe(f.spanish.status);
+    const speech = f.owners({ name: 'Give the best man speech', class_id: PURSUIT_CLASS_ID, settings: { sensitive: true } });
+    const toast = f.owners({ name: 'Practise the toast', class_id: PURSUIT_CLASS_ID, belongs_to: speech.id, settings: { milestone: true } });
+    const hidden = await f.update(ending(toast.id, 'reached'), approved);
+    expect(hidden).toMatchObject({ ok: true, result: { name: 'Practise the toast', milestone_of: 'Pursuit in Yours' } });
+    expect(JSON.stringify(hidden)).not.toContain('best man');
+    // A part that is no milestone names none.
+    const podcast = f.owners({ name: 'Spanish podcast', class_id: PURSUIT_CLASS_ID, belongs_to: f.spanish.id });
+    const part = await f.update(ending(podcast.id, 'reached'), approved);
+    expect(part).toMatchObject({ ok: true, result: { name: 'Spanish podcast' } });
+    expect(JSON.stringify(part)).not.toContain('milestone_of');
+  });
   it('says which pursuit it ended, a private one as a close names it, and names none for another change', async () => {
     const f = harness();
     expect(await f.update(ending(f.spanish.id, 'reached'), approved))
@@ -329,7 +403,7 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
   });
   it('names it on the owner\'s card in Yours\'s words, for a change and for a pursuit it creates', async () => {
     const f = harness();
-    expect(await workAskLabels(f.deps, often(f.spanish.id, 'monthly'))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' },
+    expect(await workAskLabels(f.deps, often(f.spanish.id, 'monthly'))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' },
       how_often: { monthly: 'Monthly' } });
     expect(await workAskLabels(f.deps, { kind: 'asset', type: 'pursuit', title: 'Learn guitar', how_often: 'daily' }))
       .toEqual({ how_often: { daily: 'Daily' } });
@@ -524,11 +598,11 @@ describe('2026-12-05 — the chat sets a pursuit\'s Days of week as Yours does',
   });
   it('names them on the owner\'s card in Yours\'s words, for a change and for a pursuit it creates', async () => {
     const f = harness();
-    expect(await workAskLabels(f.deps, on(f.spanish.id, ['sat', 'sun']))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' },
+    expect(await workAskLabels(f.deps, on(f.spanish.id, ['sat', 'sun']))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' },
       days: { sat: 'Sat', sun: 'Sun' } });
     expect(await workAskLabels(f.deps, { kind: 'asset', type: 'pursuit', title: 'Long run', days: ['sat'] })).toEqual({ days: { sat: 'Sat' } });
     // One that is not a set of days is named by nothing: its write refuses it.
-    expect(await workAskLabels(f.deps, on(f.spanish.id, ['sat', 'sat']))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' } });
+    expect(await workAskLabels(f.deps, on(f.spanish.id, ['sat', 'sat']))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' } });
   });
   it('refuses a thing that is no pursuit, a value that is not a set of days, and the days it already has', async () => {
     const f = harness();
@@ -620,7 +694,7 @@ describe('2026-12-02 — the chat sets a pursuit\'s Ask me in the evening and Pr
   });
   it('names them on the owner\'s card in Yours\'s words, for a change and for a pursuit it creates', async () => {
     const f = harness();
-    expect(await workAskLabels(f.deps, switched(f.spanish.id, { evening: true, private: false }))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' },
+    expect(await workAskLabels(f.deps, switched(f.spanish.id, { evening: true, private: false }))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' },
       evening: { true: 'Ask me in the evening' }, private: { false: 'Not private' } });
     expect(await workAskLabels(f.deps, { kind: 'asset', type: 'pursuit', title: 'Lose 5 kg', private: true }))
       .toEqual({ private: { true: 'Private' } });
@@ -770,6 +844,85 @@ describe('2026-12-12 — a reached target stays on file while they keep on with 
   });
 });
 
+describe('2026-12-20 — a reached target takes a new date only with the new target it is for (D-342 §90)', () => {
+  /** The run at 4.1 km toward 5 km by the birthday, the fastest 100 m at 9.6 s toward 9.65 s (a best), and 5 of 20 books. */
+  const pursuits = (f: ReturnType<typeof harness>) => {
+    const run = f.owners({ name: 'Run 5 km without stopping', class_id: PURSUIT_CLASS_ID, dates: { target_on: '2027-06-19' },
+      attributes: { target: '5 km', where_i_am: 'Ran 4.1 km' }, readings: { progress: { value: 4.1, unit: 'km', as_of: NOW - DAY, evidence: [] } } });
+    const sprint = f.owners({ name: 'Run 100 m in 9.65 s', class_id: PURSUIT_CLASS_ID, dates: { target_on: '2027-06-19' },
+      attributes: { target: '9.65 s', target_kind: 'best' }, readings: { progress: { value: 10.5, unit: 's', as_of: NOW - 40 * DAY, evidence: [] } } });
+    f.owners({ id: sprint.id, readings: { progress: { value: 9.6, unit: 's', as_of: NOW - DAY, evidence: [] } } } as never);
+    const books = f.owners({ name: 'Read 20 books', class_id: PURSUIT_CLASS_ID, dates: { target_on: '2026-12-31' }, attributes: { target: '20 books' },
+      readings: { progress: { value: 5, unit: 'books', as_of: NOW - DAY, evidence: [] } } });
+    return { run, sprint, books };
+  };
+  /** As the year's birthday close sent it: the 5 km reached, and the date of the 10 km race the owner named next. */
+  const birthday = (id: string, attributes: Record<string, unknown> = {}) => ({ kind: 'asset', id, readings: { progress: { value: 5, unit: 'km' } },
+    dates: { target_on: '2028-06-10' }, attributes: { where_i_am: 'Ran the whole 5 km without stopping', ...attributes } });
+  const redated = (id: string, target_on: string) => ({ kind: 'asset', id, dates: { target_on } });
+
+  it('refuses the date alone, before the owner is asked, and writes nothing', async () => {
+    const f = harness(); const { run, sprint } = pursuits(f);
+    const detail = async (args: Record<string, unknown>) => (await checkWorkUpdate(f.deps, args, inChat) as Refused | null)?.detail;
+    // Live (case 1's birthday): reached by the progress the same change sends.
+    expect(await detail(birthday(run.id))).toBe('work.update: Run 5 km without stopping\'s target, 5 km, is reached, so `target_on` '
+      + '2028-06-10 alone would read as 5 km by that day. A new date belongs to the target it is for: send the number the owner named '
+      + 'for it as `target` with the date; if they named none, leave the date as it is and ask them.');
+    // The same target sent again, in its words or in others of its measure, is not a new one.
+    expect(await detail(birthday(run.id, { target: '5 km' }))).toContain('is reached, so `target_on` 2028-06-10 alone');
+    expect(await detail(birthday(run.id, { target: '5000 m' }))).toContain('is reached, so `target_on` 2028-06-10 alone');
+    // A best reached its way, an earlier date as a later one.
+    expect(await detail(redated(sprint.id, '2027-01-30'))).toContain('Run 100 m in 9.65 s\'s target, 9.65 s, is reached, so `target_on` 2027-01-30');
+    // Refused with the owner's yes too: nothing is written.
+    expect((await f.update(birthday(run.id), approved) as Refused).detail).toContain('is reached, so `target_on`');
+    expect(f.store.readAsset(run.id)).toMatchObject({ dates: { target_on: '2027-06-19' }, attributes: { target: '5 km', where_i_am: 'Ran 4.1 km' },
+      readings: { progress: { value: 4.1, unit: 'km' } } });
+    // Reached on file: the date alone, the next evening.
+    f.owners({ id: run.id, readings: { progress: { value: 5, unit: 'km', as_of: NOW, evidence: [] } } } as never);
+    expect(await detail(redated(run.id, '2028-06-10'))).toContain('is reached, so `target_on` 2028-06-10 alone');
+  });
+
+  it('takes a date with the new target it is for, the date on file sent again, and a date for a target not reached', async () => {
+    const f = harness(); const { run, sprint, books } = pursuits(f);
+    const detail = async (args: Record<string, unknown>) => (await checkWorkUpdate(f.deps, args, inChat) as Refused | null)?.detail;
+    expect(await detail(birthday(run.id, { target: '10 km' }))).toBeUndefined();
+    expect(await detail(redated(sprint.id, '2027-09-18'))).toContain('is reached');
+    expect(await detail({ ...redated(sprint.id, '2027-09-18'), attributes: { target: '9.5 s', target_kind: 'best' } })).toBeUndefined();
+    expect(await detail({ ...birthday(run.id), dates: { target_on: '2027-06-19' } })).toBeUndefined();
+    expect(await detail({ ...birthday(run.id), readings: { progress: { value: 4.5, unit: 'km' } } })).toBeUndefined();
+    expect(await detail(redated(books.id, '2027-06-30'))).toBeUndefined();
+    expect(await f.update(birthday(run.id, { target: '10 km' }), approved)).toMatchObject({ ok: true });
+    expect(f.store.readAsset(run.id)).toMatchObject({ dates: { target_on: '2028-06-10' }, attributes: { target: '10 km' },
+      readings: { progress: { value: 5, unit: 'km' } } });
+  });
+});
+
+describe('2026-12-24 — a long distance can be set again for a new day (D-342 §104)', () => {
+  // The owner, told Recued "would count that distance as already reached and plan no training for it": "go ahead".
+  it('takes the marathon again with its new day, sent with its number, and refuses the day alone', async () => {
+    const f = harness();
+    const run = f.owners({ name: 'Run the marathon', class_id: PURSUIT_CLASS_ID, dates: { target_on: '2027-10-16' },
+      attributes: { target: '42.2 km', target_kind: 'best' },
+      readings: { progress: { value: 35.4, unit: 'km', as_of: NOW - 40 * DAY, evidence: [] } } });
+    f.owners({ id: run.id, readings: { progress: { value: 42.2, unit: 'km', as_of: NOW - DAY, evidence: [] } } } as never);
+    const again = (attributes?: Record<string, unknown>) =>
+      ({ kind: 'asset', id: run.id, dates: { target_on: '2028-10-21' }, ...(attributes ? { attributes } : {}) });
+    const detail = async (args: Record<string, unknown>) => (await checkWorkUpdate(f.deps, args, inChat) as Refused | null)?.detail;
+    expect(await detail(again())).toContain('is reached, so `target_on` 2028-10-21 alone would read as 42.2 km by that day');
+    expect(await detail(again({ target: '42.2 km' }))).toBeUndefined();
+    expect(await f.update(again({ target: '42.2 km' }), approved)).toMatchObject({ ok: true });
+    expect(f.store.readAsset(run.id)).toMatchObject({ dates: { target_on: '2028-10-21' }, attributes: { target: '42.2 km' },
+      readings: { progress: { value: 42.2 } } });
+    // A half marathon is often run whole in training: the same number again is still no new goal.
+    const half = f.owners({ name: 'Run a half marathon', class_id: PURSUIT_CLASS_ID, dates: { target_on: '2027-06-12' },
+      attributes: { target: '21.1 km', target_kind: 'best' },
+      readings: { progress: { value: 12, unit: 'km', as_of: NOW - 40 * DAY, evidence: [] } } });
+    f.owners({ id: half.id, readings: { progress: { value: 21.1, unit: 'km', as_of: NOW - DAY, evidence: [] } } } as never);
+    expect(await detail({ kind: 'asset', id: half.id, dates: { target_on: '2028-06-10' }, attributes: { target: '21.1 km' } }))
+      .toContain('is reached, so `target_on`');
+  });
+});
+
 describe('2026-12-12 — a change keeps no time relative to today in a pursuit\'s words (D-342 §65)', () => {
   it('refuses "today" in the Where I am a change writes, with today\'s date, and leaves words already on file alone', async () => {
     const f = harness();
@@ -784,5 +937,64 @@ describe('2026-12-12 — a change keeps no time relative to today in a pursuit\'
     // Words already on file are not the change's: a progress alone is not refused for them.
     f.owners({ id: half.id, attributes: { where_i_am: 'Ran 10 km today' } } as never);
     expect(await detail({ kind: 'asset', id: half.id, readings: { progress: { value: 118, unit: 'min' } } })).toBeUndefined();
+  });
+});
+
+// 2026-12-16 (D-342 §84, the words' fifth; the owner: "yes go ahead") — no promise without the pause. A recorded year's
+//   close, told "Work has been mad, we launch next week. No piano today.", kept the piano skipped and then told the owner
+//   "we'll leave the piano until the launch is behind you": nothing held it off, and it came the next morning it was due.
+describe('2026-12-16 — a close promises no pause it has not kept (D-342 §84)', () => {
+  const until = () => (TIER1_TOOL_DESCRIPTORS['episode.record'].arg_schema as {
+    properties: { records: { items: { properties: { until: { description: string } } } } } }).properties.records.items.properties.until.description;
+
+  it('tells the model only `until` holds a pursuit off, and to offer the pause when the owner names an end that is no day', () => {
+    expect(until()).toContain('Leave it out of a no for today or for one kind of step ("not today", "I hated the drills"). Only a no '
+      + 'with `until` holds a pursuit off: anything else recorded of it is for that day, and it comes up again as usual, so never tell them '
+      + 'you will leave it alone. When they name an end that is not a day ("not until the launch is over"), offer to pause it: ask the '
+      + 'first day it may come up again.');
+    // Replayed (§84's slice 2), "without it, a no or a skip is for that day" put `until` on a skip in 2 of 6 holiday closes.
+    expect(until()).not.toContain('a no or a skip');
+  });
+});
+
+// 2026-12-21 (D-342 §94; the owner: "fix the holiday pause too") — a pursuit put aside until a day is a no until then. The
+//   pursuits demo's case 1 kept "no walks in the park until we're back on Sunday the 8th of August" as a skip, which takes
+//   no `until`, and told the owner nothing would be suggested until then; the walk came the next Saturday, on the holiday.
+describe('2026-12-21 — a pursuit put aside until a day is a no with `until` (D-342 §94)', () => {
+  const outcome = () => (TIER1_TOOL_DESCRIPTORS['episode.record'].arg_schema as {
+    properties: { records: { items: { properties: { outcome: { description: string } } } } } }).properties.records.items.properties.outcome.description;
+
+  it('tells the model a pursuit put aside until a day is `said_no`, which takes `until`', () => {
+    expect(outcome()).toBe('`skipped`: they meant to and did not. `said_no`: they turned it down, a suggestion they did not want ("no, not that", '
+      + '"I hated it"), or one of their pursuits put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), which takes `until`.');
+  });
+});
+
+// 2026-12-23 — a task's approval said "Pursuit ids: we1:asset:…", and "Cancel a booking" its service alone, so two haircuts looked the same.
+describe('2026-12-23 — an approval names a task\'s pursuits, and a booking with its time', () => {
+  const at = Date.parse('2027-01-15T09:00:00Z');
+  it('on the owner\'s clock, as the server holds the call', async () => {
+    const { deps, store, spanish } = harness(), names = buildChatToolRegistryInputs(deps).tier1AskLabels;
+    const clock = { ...(inChat as object), time_zone: 'Europe/Madrid' } as never;
+    expect(await names['work.create']({ kind: 'task', title: 'Practise', pursuit_ids: [spanish.id, 'gone'] }, clock)).toEqual({ pursuit_ids: { [spanish.id]: 'Learn Spanish' } });
+    expect(await names['work.create']({ kind: 'task', title: 'Practise', pursuit_ids: ['gone'] }, clock)).toBeUndefined();
+    const haircut = store.writeBooking({ source_id: RECUED_BUILTIN_SOURCE_ID('booking'), title: 'Haircut', slot_start_at: at, slot_end_at: at + 1_800_000 }, NOW);
+    const cancel = { kind: 'booking', id: haircut.id, state: 'cancelled' };
+    expect(await names['work.update'](cancel, clock)).toEqual({ id: { [haircut.id]: 'Haircut, Fri 15 Jan 2027, 10:00–10:30' } });
+    // An AI app over MCP sends no clock: on the server's, which it names.
+    const server = Intl.DateTimeFormat().resolvedOptions().timeZone, slot = approvalEventTime({ start_at: at, end_at: at + 1_800_000 }, server);
+    expect(await names['work.update'](cancel, mcpUnapproved)).toEqual({ id: { [haircut.id]: `Haircut, ${slot} (${server})` } });
+    // One with no time of its own, by its service alone.
+    const open = store.writeBooking({ source_id: RECUED_BUILTIN_SOURCE_ID('booking'), title: 'Consultation' }, NOW);
+    expect(await names['work.update']({ ...cancel, id: open.id }, clock)).toEqual({ id: { [open.id]: 'Consultation' } });
+    // Its new time, and a promise's, as the owner's clock has them.
+    const from = '2027-01-15T09:00:00Z', to = '2027-01-15T10:00:00.000Z';
+    expect(await names['work.update']({ kind: 'booking', id: open.id, starts_at: from, ends_at: to }, clock))
+      .toEqual({ id: { [open.id]: 'Consultation' }, starts_at: { [from]: 'Fri 15 Jan 2027, 10:00' }, ends_at: { [to]: 'Fri 15 Jan 2027, 11:00' } });
+    expect(await names['work.update']({ kind: 'booking', id: open.id, starts_at: from }, mcpUnapproved))
+      .toEqual({ id: { [open.id]: 'Consultation' }, starts_at: { [from]: `${approvalEventTime({ start_at: at, end_at: at }, server)} (${server})` } });
+    expect(await names['work.create']({ kind: 'commitment', title: 'Send the quote', promised_for_at: from }, clock)).toEqual({ promised_for_at: { [from]: 'Fri 15 Jan 2027, 10:00' } });
+    // A day is contracts' to word.
+    expect(await names['work.create']({ kind: 'commitment', title: 'Send the quote', promised_for_at: '2027-01-15' }, clock)).toBeUndefined();
   });
 });

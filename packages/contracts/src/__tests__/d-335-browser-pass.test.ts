@@ -5,6 +5,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  browserCodePassKey,
+  browserPassOffersRequest,
   BROWSER_PASS_ALWAYS_OPTION_ID,
   BROWSER_PASS_JOB_OPTION_ID,
   BROWSER_PASS_SESSION_OPTION_ID,
@@ -191,5 +193,37 @@ describe('D-402 — "until this job ends", on an AI app\'s ask in a job', () => 
       expect(read, JSON.stringify(job)).toEqual({ key: APP_KEY, host: 'github.com', channel_session_id: 'mcp:tok-1' });
       expect(browserPassOffersJob(read!)).toBe(false);
     }
+  });
+});
+
+describe('D-423 P3b — a pass for a sender\'s sign-in codes on a site', () => {
+  const FROM = 'no-reply@bank.example', CODES = browserCodePassKey(KEY, FROM);
+  const offer = { key: CODES, host: 'github.com', channel_session_id: 'chat:s' };
+
+  it('is who × sender × site, for whichever recipe types the code: never the site\'s own pass', () => {
+    expect(browserCodePassKey({ ...KEY, recipe: 'act-on-web-page' }, FROM)).toEqual(CODES);
+    expect(new Set([KEY, { ...KEY, recipe: CODES.recipe }, CODES, browserCodePassKey(KEY, 'codes@other.example'),
+      browserCodePassKey({ ...KEY, browser: 'inst-home' }, FROM)].map(browserPassKeyHash)).size).toBe(5);
+  });
+
+  it('is one answer, "always", which says whose codes; nothing for a session, a job or a chat', () => {
+    expect(browserPassOptions('github.com', { code_from: FROM, request: true, job: true })).toEqual([{ id: BROWSER_PASS_ALWAYS_OPTION_ID, label: `Always allow codes from ${FROM} here` }]);
+    expect(browserPassOffersRequest(offer)).toBe(false);
+    expect(browserPassOffersJob({ ...offer, key: browserCodePassKey({ ...KEY, principal: { kind: 'ai_app', contract_id: 'ct-1' } }, FROM), channel_session_id: 'mcp:t',
+      job: { channel_session_id: 'job:1', expires_at: 2 } })).toBe(false);
+    expect(describeBrowserPass(CODES)).toBe(`Type sign-in codes from ${FROM} on github.com`);
+    expect(browserPassActsOf(CODES)).toBe(`typing sign-in codes from ${FROM} on github.com`);
+  });
+
+  it('keeps the end of a long address on the button, within Slack\'s 75', () => {
+    const label = (address: string) => browserPassOptions('b.example', { code_from: address })[0]!.label;
+    expect(label(`${'security-notifications-'.repeat(3)}@bank.example`)).toMatch(/^Always allow codes from security-notifications-\S*…@bank\.example here$/);
+    expect(label(`a@${'b'.repeat(80)}.example`)).toMatch(/^Always allow codes from …b+\.example here$/);
+    for (const address of [FROM, `${'x'.repeat(90)}@bank.example`, `a@${'b'.repeat(80)}.example`]) expect(label(address).length).toBeLessThanOrEqual(75);
+  });
+
+  it('an offer keeps the sender, and one whose sender cannot be read is no offer: it would allow the site', () => {
+    expect(readBrowserPassOffer(JSON.parse(JSON.stringify(offer)))).toEqual(offer);
+    for (const code_from of ['', 7, null]) expect(readBrowserPassOffer({ ...offer, key: { ...CODES, code_from } })).toBeUndefined();
   });
 });

@@ -1,4 +1,4 @@
-/** D-148 P6 — MCP port handler: bearer + 60/min rate + JSON-RPC dispatch. */
+/** D-148 P6 — MCP port handler: bearer + rate limits + JSON-RPC dispatch. */
 
 import { describe, expect, it } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -15,6 +15,7 @@ import {
   MCP_MAX_IN_FLIGHT_GLOBAL,
   MCP_MAX_IN_FLIGHT_PER_TOKEN,
   MCP_MAX_LEGACY_SSE_SESSIONS_PER_TOKEN,
+  MCP_PER_IP_BURST,
 } from '../ports/mcp/handler.js';
 
 class FakeRes {
@@ -43,13 +44,16 @@ interface BuildReqOptions {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
+  /** Both ends of its connection. Without it, nobody knows where it came from. */
+  socket?: { remoteAddress: string; localAddress: string };
 }
 
-const buildReq = ({ url = '/mcp', method = 'POST', headers = {}, body = '' }: BuildReqOptions = {}): IncomingMessage => {
+const buildReq = ({ url = '/mcp', method = 'POST', headers = {}, body = '', socket }: BuildReqOptions = {}): IncomingMessage => {
   const stream = Readable.from([Buffer.from(body, 'utf-8')]) as unknown as IncomingMessage;
   (stream as unknown as { url: string }).url = url;
   (stream as unknown as { method: string }).method = method;
   (stream as unknown as { headers: Record<string, string> }).headers = headers;
+  if (socket !== undefined) (stream as unknown as { socket: typeof socket }).socket = socket;
   return stream;
 };
 
@@ -1083,5 +1087,80 @@ describe('createMcpPortHandler', () => {
     );
     expect(res.statusCode).toBe(429);
     expect(res.getHeader('retry-after')).toBeDefined();
+  });
+});
+
+describe('how often a program may ask', () => {
+  const HERE = { remoteAddress: '127.0.0.1', localAddress: '127.0.0.1' };
+  const ELSEWHERE = { remoteAddress: '192.168.1.9', localAddress: '192.168.1.20' };
+  /** Two keys anybody can look up, `door-1` and `door-2`, and one whose check is costly, `owner-1`. */
+  const door = ({ told = true, remote }: { told?: boolean; remote?: number } = {}) => {
+    let t = 0;
+    const checked: string[] = [];
+    const per = (capacity: number, refill_window_ms: number) => createRateLimiter({ capacity, refill_window_ms, now: () => t });
+    const handler = createMcpPortHandler({
+      verifier: (token) => { checked.push(token); return /-\d$/.test(token); },
+      dispatch: async () => ({ jsonrpc: '2.0', id: 1, result: {} }),
+      limiter: per(600, 60_000),
+      ...(remote === undefined ? {} : { remote_limiter: per(remote, 60_000) }),
+      per_ip_limiter: per(MCP_PER_IP_BURST, 10_000),
+      ...(told ? { cheap_to_verify: (token: string) => token.startsWith('door-') } : {}),
+    });
+    const ask = async (key: string | null, socket: typeof HERE, headers: Record<string, string> = {}): Promise<FakeRes> => {
+      const res = new FakeRes();
+      await handler(buildReq({ body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}', socket,
+        headers: { ...(key === null ? {} : { authorization: `Bearer ${key}` }), ...headers } }), res as unknown as ServerResponse);
+      return res;
+    };
+    /** How many of `n` calls made at the same moment are answered, and how the first one refused is. */
+    const answered = async (n: number, ...call: Parameters<typeof ask>): Promise<{ answered: number; refused?: number }> => {
+      let count = 0, refused: number | undefined;
+      for (let i = 0; i < n; i += 1) { const { statusCode } = await ask(...call); if (statusCode === 200) count += 1; else refused ??= statusCode; }
+      return { answered: count, ...(refused === undefined ? {} : { refused }) };
+    };
+    return { ask, answered, checked, pass: (seconds: number) => { t += seconds * 1000; } };
+  };
+  /** On this computer, on another one, and behind a proxy on this one. */
+  const ANYWHERE = [[HERE, {}], [ELSEWHERE, {}], [HERE, { 'x-forwarded-for': '203.0.113.9' }]] as const;
+
+  it('is one limit for each key, wherever it runs, with nothing asked of its address', async () => {
+    for (const [socket, headers] of ANYWHERE) {
+      const { answered, ask, pass } = door();
+      expect(await answered(650, 'door-1', socket, headers)).toEqual({ answered: 600, refused: 429 });
+      expect((await ask('door-1', socket, headers)).headers['ratelimit-policy']).toBe('"key";q=600;w=60');
+      // Another key has its own, and this one has ten more a second later.
+      expect(await answered(100, 'door-2', socket, headers)).toEqual({ answered: 100 });
+      pass(1);
+      expect(await answered(12, 'door-1', socket, headers)).toEqual({ answered: 10, refused: 429 });
+    }
+  });
+
+  it('may be another number for those from elsewhere, also through a proxy on this computer, and is counted apart', async () => {
+    const { answered, ask } = door({ remote: 30 });
+    for (const [key, socket, headers] of [['door-1', ELSEWHERE, {}], ['door-2', HERE, { 'x-forwarded-for': '203.0.113.9' }]] as const) {
+      expect(await answered(40, key, socket, headers)).toEqual({ answered: 30, refused: 429 });
+      expect((await ask(key, socket, headers)).headers['ratelimit-policy']).toBe('"key";q=30;w=60');
+      expect(await answered(600, key, HERE), 'and nothing of it is taken from the program here').toEqual({ answered: 600 });
+    }
+    expect((await ask('door-1', HERE)).headers['ratelimit-policy']).toBe('"key";q=600;w=60');
+  });
+
+  it('⛔ a key whose check is costly, or none at all, is asked for by its address first, wherever it comes from', async () => {
+    for (const [socket, headers] of ANYWHERE) {
+      const { answered, ask, checked } = door();
+      expect(await answered(25, 'owner-1', socket, headers)).toEqual({ answered: 20, refused: 429 });
+      expect(checked, 'and none of the refused ones was checked').toHaveLength(20);
+      expect((await ask('owner-1', socket, headers)).headers['ratelimit-policy']).toBe('"address";q=20;w=10, "key";q=600;w=60');
+      expect((await ask(null, socket, headers)).statusCode).toBe(429);
+      // Whoever has a key that is cheap to check goes on meanwhile, from the same address.
+      expect((await ask('door-1', socket, headers)).statusCode).toBe(200);
+      // Nobody said which keys are cheap: then none is.
+      expect(await door({ told: false }).answered(25, 'door-1', socket, headers)).toEqual({ answered: 20, refused: 429 });
+    }
+  });
+
+  it('a key nobody has is refused as before', async () => {
+    const { ask } = door();
+    for (const [socket, headers] of ANYWHERE) expect((await ask('door-x', socket, headers)).statusCode).toBe(401);
   });
 });

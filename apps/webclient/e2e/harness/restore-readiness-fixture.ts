@@ -16,7 +16,7 @@ export const seedRestoreReadinessReceipt = async (store: WebclientLocalStore): P
 };
 export const restoreReadinessFixture = (mode: string | null, method: string): unknown => {
   if (!mode) return undefined;
-  const now = Date.now(), destination = { connection_name: 'fixture-storage', destination_id: 'current' };
+  const now = Date.now(), destination = { connection_name: 'fixture-storage', destination_id: 'a'.repeat(64) };
   const schedule = { cadence: 'daily', hour_utc: 2, minute_utc: 0, weekday_utc: 0 };
   if (method === 'server.archive.import_status') return { status: mode === 'accepted' ? 'waiting_for_restart' : 'completed' };
   if (method === 'server.archive.destinations') return { destinations: [{ ...destination, bucket: 'fixture-bucket', region: 'fixture', endpoint: 'https://storage.example.test', prefix: 'fixture' }] };

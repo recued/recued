@@ -811,12 +811,15 @@ export const validateReceptionPageFormConfig = (
  *  preview-then-create flow). */
 export interface ReceptionPageUpsertDispatch {
   readonly op: 'reception.page.upsert';
+  readonly expected_revision?: string;
   readonly config: ReceptionPageConfig;
 }
 
 export const buildReceptionPageUpsertDispatch = (
   config: ReceptionPageConfig,
+  expectedRevision?: string,
 ): ReceptionPageUpsertDispatch => ({
+  ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }),
   op: 'reception.page.upsert',
   config,
 });
@@ -1051,7 +1054,7 @@ export const buildSchedulingLinkFormModel = (
       control: 'repeater',
       key: 'available_window_definition.explicit_windows',
       label: 'Availability windows',
-      help: 'The same times every week: a day, a start and an end.',
+      help: 'Choose a day and times for each week. An end time of midnight means the end of that day.',
       rows: (w?.explicit_windows ?? []).map((ew) => ({
         day_of_week: ew.day_of_week,
         start_minute: ew.start_minute,

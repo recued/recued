@@ -4,6 +4,7 @@
  *    schedules.list               list all (optional recipe_id filter)
  *    schedules.create             { recipe_id, publisher_id?, cron_expression, enabled?, dish_id? }
  *    schedules.update             { cron_expression?, enabled?, dish_id? }
+ *    schedules.timing.preview     a repeating schedule's next runs at other times
  *    schedules.reschedule         move a pending one-off run with its saved revision
  *    schedules.skip.preview/change  preview, skip or restore a recurring occurrence
  *    schedules.pause.preview/change preview, set or end a timed pause
@@ -32,6 +33,8 @@ import {
   type Dish,
   type DishWebhookDoorChange,
   type HandlerSlice,
+  type PromptSchedulePreview,
+  type RunExitReason,
   type ServerRpcRegistry,
   type ServerSchedule,
   type ScheduleSkipChange,
@@ -47,8 +50,8 @@ import { estimateSize, type StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
 import type { ScheduleStore } from './schedule-store.js';
 import { nextScheduledOccurrence } from './schedule-occurrence-skip.js';
-import { applyWorkingDayTimingEdit, isWorkingDayCron, nextWorkingDayRun, resolveWorkingDayCalendar,
-  reviewWorkingDayCalendar, saveWorkingDayCalendar, workingDayTimingChanged } from './schedule-closure-calendars.js';
+import { applyNewTiming, hasNewTiming, isWorkingDayCron, nextRecurringRun, resolveWorkingDayCalendar,
+  reviewWorkingDayCalendar, saveWorkingDayCalendar } from './schedule-closure-calendars.js';
 import { readScheduleMailboxSyncRequirement, type ScheduleMailboxSyncReader } from './schedule-mailbox-sync.js';
 import type { DishStore } from './dish-store.js';
 import { retireSchedule } from './schedule-retire.js';
@@ -71,6 +74,8 @@ export interface ScheduleHandlerDeps {
   serverTimeZone?: () => string | undefined;
   preapprovalStatus?: (scheduleId: string) => Pick<ServerSchedule, 'enabled' | 'lifecycle_revision' | 'preapproval'> | null;
   releaseSkipReview?: (futureRef: string) => void;
+  /** Why a run that was held ended; undefined while it waits. Absent ⇒ a held run stays `skipped`, as before. */
+  runExitOf?: (run_id: string) => RunExitReason | undefined;
   /** When provided, schedule creation validates that targets already
    *  exist in the local recipe store. The legacy UI path leaves this
    *  absent for backward compatibility; the recipe-callable
@@ -215,26 +220,29 @@ export const readScheduleWorkingDayClosures = (input: unknown, cron: string): st
   }
 };
 
-export const previewWorkingDaySchedule = (
-  deps: ScheduleHandlerDeps,
-  input: ScheduleWorkingDayPreviewRequest,
-): ScheduleWorkingDayPreview => {
-  if (typeof input?.cron_expression !== 'string' || !isWorkingDayCron(input.cron_expression))
-    throw new RpcError('invalid_cron', 'Choose the first or last working day and a time.', 400);
+/** The closed dates a schedule has at these times: only a working-day one keeps any. */
+const closuresAt = (deps: ScheduleHandlerDeps, cron: string, existing: Schedule | undefined,
+  input: { working_day_closed_dates?: unknown; working_day_calendar?: unknown }) => {
+  const kept = isWorkingDayCron(cron) ? existing : undefined;
+  return {
+    working_day_closed_dates: input.working_day_closed_dates === undefined ? kept?.working_day_closed_dates
+      : readScheduleWorkingDayClosures(input.working_day_closed_dates, cron),
+    working_day_calendar: input.working_day_calendar === undefined ? kept?.working_day_calendar
+      : resolveWorkingDayCalendar(deps.store, input.working_day_calendar, cron),
+  };
+};
+
+/** The next three runs at these times, worked out as saving them would: pauses, skips and approved runs count. */
+const nextRunsAt = (deps: ScheduleHandlerDeps, input: ScheduleWorkingDayPreviewRequest, now: number): ScheduleWorkingDayPreview => {
   const validation = validateCronInterval(input.cron_expression, deps.cronFloorMs ?? MIN_CRON_INTERVAL_MS);
   if (!validation.valid) throw new RpcError('invalid_cron', validation.error ?? 'Choose a valid time.', 400);
-  const now = (deps.now ?? Date.now)();
   const existing = input.schedule_id === undefined ? undefined : deps.store.get(input.schedule_id) ?? undefined;
   if (input.schedule_id !== undefined && (!existing || existing.mode === 'one_shot'))
     throw new RpcError('not_found', 'Choose an existing recurring schedule.', 404);
   const time_zone = scheduleCronZone(existing ?? {}, deps.serverTimeZone?.()) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const dates = readScheduleWorkingDayClosures(input.working_day_closed_dates, input.cron_expression);
-  const calendar = input.working_day_calendar === undefined ? existing?.working_day_calendar
-    : resolveWorkingDayCalendar(deps.store, input.working_day_calendar, input.cron_expression);
-  const candidate = { cron_expression: input.cron_expression, time_zone,
-    working_day_closed_dates: dates, working_day_calendar: calendar };
-  const timing = existing && workingDayTimingChanged(existing, candidate)
-    ? applyWorkingDayTimingEdit(deps.store, existing, { ...existing, ...candidate }, now, time_zone)
+  const candidate = { cron_expression: input.cron_expression, time_zone, ...closuresAt(deps, input.cron_expression, existing, input) };
+  const timing = existing && hasNewTiming(existing, candidate)
+    ? applyNewTiming(deps.store, existing, { ...existing, ...candidate }, now, time_zone)
     : { ...existing, ...candidate, last_run_at: existing?.last_run_at ?? null };
   const consumed = (at: number) => existing !== undefined && deps.store.wasPreapprovalOccurrenceConsumed?.(existing.schedule_id, `due:${at}`) === true;
   const next_runs: number[] = [];
@@ -246,6 +254,26 @@ export const previewWorkingDaySchedule = (
     cursor = at;
   }
   return { time_zone, next_runs };
+};
+
+export const previewWorkingDaySchedule = (
+  deps: ScheduleHandlerDeps,
+  input: ScheduleWorkingDayPreviewRequest,
+): ScheduleWorkingDayPreview => {
+  if (typeof input?.cron_expression !== 'string' || !isWorkingDayCron(input.cron_expression))
+    throw new RpcError('invalid_cron', 'Choose the first or last working day and a time.', 400);
+  return nextRunsAt(deps, input, (deps.now ?? Date.now)());
+};
+
+export const previewScheduleTiming = (
+  deps: ScheduleHandlerDeps,
+  input: { schedule_id?: unknown; cron_expression?: unknown },
+): PromptSchedulePreview => {
+  if (typeof input?.schedule_id !== 'string' || typeof input.cron_expression !== 'string')
+    throw new RpcError('bad_request', 'schedule_id and cron_expression are required.', 400);
+  const calculated_at = (deps.now ?? Date.now)();
+  return { mode: 'recurring', calculated_at,
+    ...nextRunsAt(deps, { schedule_id: input.schedule_id, cron_expression: input.cron_expression }, calculated_at) };
 };
 
 /** ⛔⛔ THIS MUST MOVE IN LOCKSTEP WITH THE MATCHER. A one-shot schedule's
@@ -261,6 +289,11 @@ const oneShotCronExpression = (runAt: number, timeZone?: string): string => {
   const d = new Date(runAt + zoneOffsetMsAt(runAt, timeZone));
   return `${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} *`;
 };
+
+/** What became of the run a schedule's last fire was held for: nothing yet, it went on and finished, or why it ended
+ *  without. */
+const heldRunStatus = (ended: RunExitReason | undefined): Pick<ServerSchedule, 'last_held'> | Pick<ServerSchedule, 'last_status'> =>
+  ended === 'done' ? { last_status: 'success' } : ended === 'failed' ? { last_status: 'error' } : { last_held: ended ?? 'asked' };
 
 /** Attach the settings of the schedule's dish, shown with the row. Derived
  *  at read time — the dish is the source of truth; nothing extra is
@@ -291,9 +324,10 @@ const scheduleWithConfig = (
     ? deps.store.oneShotRescheduleState?.(s, now) : null;
   const occurrenceSkip = deps.store.occurrenceSkips?.view(s, now, timingContext);
   const { skipped_occurrences: _skipped, occurrence_skip_revision: _skipReceipt,
-    pause_until_at: _pauseUntil, pause_revision: _pauseReceipt, ...schedule } = s;
+    pause_until_at: _pauseUntil, pause_revision: _pauseReceipt, held_run_id: heldRun, ...schedule } = s;
   return {
     ...schedule,
+    ...(heldRun !== undefined && deps.runExitOf !== undefined ? heldRunStatus(deps.runExitOf(heldRun)) : {}),
     ...status,
     ...(occurrenceSkip ? { occurrence_skip: occurrenceSkip } : {}),
     ...(pause ? { timed_pause: pause } : {}),
@@ -306,6 +340,11 @@ const scheduleWithConfig = (
   };
 };
 
+/** Why a schedule's change cannot be saved now, as its page shows it. */
+const notSaved = (reason: string | undefined): string => (reason === 'halted'
+  ? 'The server has stopped saving changes, so the schedule stays as it was.'
+  : 'There is no room to save the schedule change. Free up space on the server, then try again.');
+
 const scheduleClockContext = (deps: ScheduleHandlerDeps) => ({
   now: deps.now ?? Date.now,
   serverTimeZone: deps.serverTimeZone,
@@ -313,7 +352,7 @@ const scheduleClockContext = (deps: ScheduleHandlerDeps) => ({
   checkGrowth(bytes: number) {
     if (bytes <= 0 || !deps.gate) return;
     const check = deps.gate.canWrite(bytes);
-    if (!check.ok) throw new RpcError(check.reason ?? 'storage_pressure', 'There is no room to save the schedule change.', 507);
+    if (!check.ok) throw new RpcError(check.reason ?? 'storage_pressure', notSaved(check.reason), 507);
   },
 });
 
@@ -406,7 +445,7 @@ export const rescheduleOneShot = (
   const growth = estimateSize({ ...current, run_at: body.run_at, next_run_at: body.run_at, cron_expression: cron }) - estimateSize(current);
   if (growth > 0 && deps.gate) {
     const check = deps.gate.canWrite(growth);
-    if (!check.ok) throw new RpcError(check.reason ?? 'storage_pressure', `schedule update rejected: ${check.reason}`, 507);
+    if (!check.ok) throw new RpcError(check.reason ?? 'storage_pressure', notSaved(check.reason), 507);
   }
   const updated = deps.store.rescheduleOneShot(body.schedule_id, {
     run_at: body.run_at, cron_expression: cron, expected_revision: body.expected_revision, now: deps.now ?? Date.now,
@@ -589,11 +628,26 @@ export const createSchedule = (
   return { schedule, ...(webhook_doors !== undefined ? { webhook_doors } : {}) };
 };
 
+// Preview and write use the stored exclusions, working-day calendar and
+// server zone. Listed schedules hide the underlying pause and skip state.
+const nextAfterSwitch = (deps: ScheduleHandlerDeps, timing: Schedule, now: number, zone?: string) =>
+  timing.mode === 'one_shot' ? timing.run_at ?? timing.next_run_at : nextRecurringRun(deps.store, timing, now, zone);
+
+export const previewScheduleResume = (deps: ScheduleHandlerDeps, id: string): number | null => {
+  const current = deps.store.get(id);
+  if (!current) throw new RpcError('conflict', 'The schedule changed. Review the dish again.', 409);
+  const now = deps.now?.() ?? Date.now();
+  const timing = current.pause_until_at !== undefined && current.pause_until_at > now
+    ? { ...current, pause_until_at: now } : current;
+  return nextAfterSwitch(deps, timing, now, scheduleCronZone(current, deps.serverTimeZone?.()));
+};
+
 export const updateSchedule = (
   deps: ScheduleHandlerDeps,
   schedule_id: string,
   body: {
     cron_expression?: unknown;
+    expected_cron_expression?: unknown;
     working_day_closed_dates?: unknown;
     working_day_calendar?: unknown;
     enabled?: unknown;
@@ -649,15 +703,14 @@ export const updateSchedule = (
     || body.working_day_calendar !== undefined)) {
     throw new RpcError('bad_request', 'one_shot schedules cannot update cron_expression or closed dates', 400);
   }
-  const workingDay = isWorkingDayCron(cron_expression);
-  const dates = body.working_day_closed_dates !== undefined ? readScheduleWorkingDayClosures(body.working_day_closed_dates, cron_expression)
-    : workingDay ? existing.working_day_closed_dates : undefined;
-  const calendar = body.working_day_calendar !== undefined ? resolveWorkingDayCalendar(deps.store, body.working_day_calendar, cron_expression)
-    : workingDay ? existing.working_day_calendar : undefined;
-  const candidate = { ...existing, cron_expression, working_day_closed_dates: dates, working_day_calendar: calendar };
-  const timingChanged = workingDayTimingChanged(existing, candidate);
+  if (body.expected_cron_expression !== undefined && body.expected_cron_expression !== existing.cron_expression) {
+    throw new RpcError('conflict', 'This schedule changed. Reload it before saving new times.', 409);
+  }
+  const candidate = { ...existing, cron_expression, ...closuresAt(deps, cron_expression, existing, body) };
+  const timingChanged = hasNewTiming(existing, candidate);
+  // The change would cancel the approval, and the schedule it holds would stay off.
   if (timingChanged && deps.preapprovalStatus?.(schedule_id)?.preapproval) {
-    throw new RpcError('conflict', 'Remove the next run’s approval before changing its working-day timing.', 409);
+    throw new RpcError('conflict', 'Remove the next run’s approval before changing when this schedule runs.', 409);
   }
 
   if (cron_expression !== existing.cron_expression) {
@@ -697,7 +750,7 @@ export const updateSchedule = (
   const ownerToggledArm = typeof body.enabled === 'boolean' && (enabled !== existing.enabled || endsTimedPause);
   const pause_until_at = endsTimedPause ? now : existing.pause_until_at;
   const zone = scheduleCronZone(existing, deps.serverTimeZone?.());
-  const timing = timingChanged ? applyWorkingDayTimingEdit(deps.store, existing, { ...candidate, pause_until_at }, now, zone)
+  const timing = timingChanged ? applyNewTiming(deps.store, existing, { ...candidate, pause_until_at }, now, zone)
     : { ...candidate, pause_until_at };
   const updated: Schedule = {
     ...timing,
@@ -707,14 +760,7 @@ export const updateSchedule = (
     ...(ownerToggledArm ? { consecutive_failures: 0 } : {}),
     ...(missed_policy !== null ? { missed_policy } : {}),
     ...(typeof body.dish_id === 'string' ? { dish_id: body.dish_id } : {}),
-    next_run_at: existing.mode === 'one_shot'
-      ? (existing.run_at ?? existing.next_run_at)
-      // ⛔ `undefined`, NOT `''`, when there is no zone at either level.
-      // `cronZoneFor(row, '')` yields an empty string, and `Intl` throws a
-      // RangeError on `timeZone: ''` — an update would take the whole rpc down
-      // rather than fall back to host-local.
-      : workingDay ? nextWorkingDayRun(deps.store, timing, now, zone)
-      : nextScheduleMatch(timing, now + 60_000, zone),
+    next_run_at: nextAfterSwitch(deps, timing, now, zone),
     ...(rearmingOneShot
       ? { last_run_at: null, last_status: null, last_error: null }
       : {}),
@@ -725,7 +771,8 @@ export const updateSchedule = (
   // rejected at writes_blocked.
   if (deps.gate) {
     const prevSize = estimateSize(existing);
-    const newSize = estimateSize(updated);
+    // The minute new times count from is Recued's own note, not something the user made longer.
+    const newSize = estimateSize({ ...updated, recurrence_effective_at: existing.recurrence_effective_at });
     const projected = Math.max(0, newSize - prevSize);
     if (projected > 0) {
       const check = deps.gate.canWrite(projected);
@@ -741,7 +788,7 @@ export const updateSchedule = (
         }
         throw new RpcError(
           check.reason === 'writes_blocked' ? 'storage_pressure' : check.reason ?? 'storage_pressure',
-          `schedule update rejected: ${check.reason}`,
+          notSaved(check.reason),
           507,
         );
       }
@@ -910,6 +957,7 @@ export type ScheduleMethods =
   | 'schedules.list'
   | 'schedules.create'
   | 'schedules.working_days.preview'
+  | 'schedules.timing.preview'
   | 'schedules.closure_calendars.review'
   | 'schedules.closure_calendars.save'
   | 'schedules.update'
@@ -950,7 +998,7 @@ export const makeScheduleHandlers = (
   return {
     methods: [
       'schedules.list', 'schedules.create', 'schedules.update', 'schedules.reschedule', 'schedules.delete',
-      'schedules.skip.preview', 'schedules.skip.change', 'schedules.working_days.preview',
+      'schedules.skip.preview', 'schedules.skip.change', 'schedules.working_days.preview', 'schedules.timing.preview',
       'schedules.closure_calendars.review', 'schedules.closure_calendars.save',
       'schedules.pause.preview', 'schedules.pause.change',
       'schedules.missed', 'schedules.answerMissed',
@@ -979,8 +1027,8 @@ export const makeScheduleHandlers = (
       },
       'schedules.list': async (args, client) => ({
         ...listSchedules(deps, args as { recipe_id?: string }),
-        ...(deps.store.workingDayCalendars && deps.localAutomationOwner?.(client)
-          ? { working_day_calendars: deps.store.workingDayCalendars.list() } : {}),
+        ...(deps.localAutomationOwner?.(client) ? { timing_edit_available: true as const,
+          ...(deps.store.workingDayCalendars ? { working_day_calendars: deps.store.workingDayCalendars.list() } : {}) } : {}),
       }),
       'schedules.create': async (args, client) => {
         if (args.mailbox_sync !== undefined) requireMailboxSyncOwner(client);
@@ -1001,6 +1049,10 @@ export const makeScheduleHandlers = (
       'schedules.working_days.preview': async (args, client) => {
         requireScheduleTimingOwner(client);
         return previewWorkingDaySchedule(deps, args);
+      },
+      'schedules.timing.preview': async (args, client) => {
+        requireScheduleTimingOwner(client);
+        return previewScheduleTiming(deps, args);
       },
       'schedules.skip.preview': async (args, client) => {
         requireScheduleTimingOwner(client);
@@ -1024,9 +1076,8 @@ export const makeScheduleHandlers = (
         if (!args.schedule_id || typeof args.schedule_id !== 'string') {
           throw new RpcError('bad_request', 'schedule_id is required', 400);
         }
-        const result = updateSchedule(deps, args.schedule_id, args);
-        return result.schedule.pause_until_at === undefined ? result
-          : { schedule: scheduleWithConfig(deps, result.schedule, deps.now?.() ?? Date.now()) };
+        // The page puts this row in its list, so it is the list's: its pause, its skip, and what became of a held run.
+        return { schedule: scheduleWithConfig(deps, updateSchedule(deps, args.schedule_id, args).schedule, deps.now?.() ?? Date.now()) };
       },
       'schedules.delete': async (args) => {
         if (!args.schedule_id || typeof args.schedule_id !== 'string') {

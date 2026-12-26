@@ -1,5 +1,5 @@
 import type { EnrichmentScope, NamespaceStores } from '@recued/contracts';
-import { resolveValue } from '@recued/contracts';
+import { currencyIn, ownerTimeZoneIn, resolveValue } from '@recued/contracts';
 import type {
   TransformContext,
   EnrichmentRowSnapshot,
@@ -41,6 +41,8 @@ export const createTransformContext = (
   resolve: (ref: string) => resolveValue(ref, stores),
   evaluate: (cond) => evaluateCondition(cond, stores),
   now: () => new Date(),
+  timeZone: ownerTimeZoneIn(stores),
+  currency: currencyIn(stores),
   getTransform,
   extendBudget: extras?.extendBudget,
   readEnrichmentRow: extras?.readEnrichmentRow,

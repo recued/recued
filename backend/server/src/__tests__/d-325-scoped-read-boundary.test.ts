@@ -31,7 +31,7 @@ const fixture = async () => {
   const access = { context: scoped, fence: scoped,
     fieldVersion: async () => { throw new Error('Unexpected field probe'); },
     read: async () => { throw new Error('Unexpected situation read'); }, prefetch: async () => { throw new Error('Unexpected prefetch'); },
-    isPrivate: () => false, eveningPursuits: () => [], namesPrivateIn: () => false, toolRoundCap: () => undefined,
+    dayOf: (day: string) => day, isPrivate: () => false, eveningPursuits: () => [], namesPrivateIn: () => false, toolRoundCap: () => undefined,
     runStartsFresh: () => false, runTools: () => undefined, runPauseWait: () => undefined, runModelCall: () => undefined, closingPursuits: () => [],
     closingTasks: () => [], endedPursuits: () => [] } as SituationAccess;
   const home = (await dispatchers.commitmentCreate({ statement: 'Family-only secret', direction: 'outbound', derivation: 'user_declared', counterparty_contact_id: 'private-person' })).commitment;

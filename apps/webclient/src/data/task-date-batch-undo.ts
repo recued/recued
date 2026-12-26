@@ -2,7 +2,7 @@ import type {
   TaskDateBatchReview, TaskDateBatchReviewRequest, TaskDateBatchRow, TaskDateBatchUndoRequest,
   TaskDateBatchUndoResult, TaskDateBatchWriteRequest, WorkEntityUpsertRpcResponse,
 } from '@recued/contracts';
-import { e, taskDeadlineLabel } from '@recued/ui-shared';
+import { e, taskDeadlineLabel, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -64,7 +64,7 @@ export const openTaskDateBatchUndo = (opts: {
   const renderReview = (next: TaskDateBatchReview, keepSelected?: ReadonlySet<string>) => {
     review = next;
     const restoreCount = next.rows.filter(row => row.status === 'restorable').length;
-    when.textContent = `Date changes saved ${new Date(next.saved_at).toLocaleString()}`;
+    when.textContent = `Date changes saved ${formatClientDateTime(next.saved_at)}`;
     rows.innerHTML = next.rows.map(row => {
       const title = e(row.title ?? row.task_id);
       const canRestore = row.status === 'restorable';

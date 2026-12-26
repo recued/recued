@@ -54,6 +54,19 @@ describe('same-tab mail form recovery', () => {
     expect(parseMailRecovery({ ...draft, contactContext: { ...draft.contactContext, id: 'bad\nref' } }, NOW)?.contactContext).toBeUndefined();
   });
 
+  it('keeps "Give me 20 seconds to undo sending" as it was, on or off', () => {
+    const { store, storage } = fixture();
+    const kept = (undoSend?: boolean) => {
+      const draft = { ...entry(), ...(undoSend !== undefined ? { undoSend } : {}) };
+      expect(store.save(draft)).toBe(true);
+      return createMailRecoveryStore({ scope: 'paired-server-a', storage, now: () => NOW }).get(draft.id)!;
+    };
+    expect(kept(true).undoSend).toBe(true);
+    expect(kept(false).undoSend).toBe(false);
+    expect(kept(), 'a copy from before this was kept').not.toHaveProperty('undoSend');
+    expect(parseMailRecovery({ ...entry(), undoSend: 'yes' }, NOW)).toBeNull();
+  });
+
   it('round-trips incomplete fields exactly without making them valid send payloads', () => {
     const { store, storage } = fixture();
     const draft = entry(); draft.dialog.values.body = 'Hello 👋\nA second line.\n';

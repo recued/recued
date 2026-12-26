@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, type Asset, type AssetAddEvidenceCommand, type AssetAttributeReadingCommand, type ExecutionSource, type RecipeDefinition } from '@recued/contracts';
+import { assetEvidenceReview, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, type Asset, type AssetAddEvidenceCommand, type AssetAttributeReadingCommand, type ExecutionSource, type RecipeDefinition } from '@recued/contracts';
 import { canonicalJsonString, canonicalRecipeDefinition } from '@recued/recipes';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
@@ -60,7 +60,8 @@ const fixture = async () => {
     mime_type: 'text/plain', origin: 'webclient_upload', source_id: content, scan_status: 'clean' });
   const attach = async (content: string) => {
     const file = await saveFile(content);
-    const link = await command({ action: 'file.attach', asset_id: id, record_id: file.record_id });
+    const link = await command({ action: 'file.attach', asset_id: id, record_id: file.record_id,
+      selection_revision: fileEvidence.selection(file.record_id).selection_revision });
     return { attachment_id: link.id!, evidence: { collection: 'file' as const, id: file.record_id },
       selection_revision: fileEvidence.selection(file.record_id).selection_revision };
   };
@@ -117,12 +118,78 @@ describe('optional attribute reading copies', () => {
     await f.command({ action: 'rule.save', asset_id: f.id, rule: { id: 'inspect_hose', title: 'Inspect hose', enabled: true, muted: false, pinned: true,
       consequence: 'routine', expiry_policy: 'strict_expire', when: { kind: 'objective', field: 'hose_length', target: 20, unit: 'm', direction: 'rising', mode: 'condition', lead_days: 0 },
       reaction: { notify: true, occurrence: 'action', emit: false }, schedule: { before: [], on_day: true } } });
-    const input = f.copy(); await f.command(input);
+    const input = f.copy();
+    const preview = async (draft: AssetAttributeReadingCommand) => (await f.service.snapshot({
+      asset_id: f.id, attribute_reading_review: draft }, 'owner')).attribute_reading_review!;
+    expect((await preview({ ...input, reading: { ...input.reading, value: 15 } })).tasks).toEqual([]);
+    const review = await preview(input);
+    expect(review.tasks).toEqual([{ rule_id: 'inspect_hose', title: 'Inspect hose', effect: 'opens' }]);
+    expect((await f.service.snapshot({ asset_id: f.id })).occurrences).toEqual([]);
+    input.review_revision = review.revision;
+    await f.service.command(input, owner, 'webclient');
     const first = (await f.service.snapshot({ asset_id: f.id })).occurrences;
     expect(first).toHaveLength(1); expect(first[0]).toMatchObject({ rule_id: 'inspect_hose', question: false });
     await f.command(input);
     expect((await f.service.snapshot({ asset_id: f.id })).occurrences.map(row => row.id)).toEqual(first.map(row => row.id));
     expect(f.work.assetReadingHistory(f.id, 'hose_length')).toHaveLength(1);
+  });
+
+  it('checks the original outcome after a lost reply and blocks reusing the ID on another field or value', async () => {
+    const f = await fixture(); const draft = f.copy();
+    const preview = await f.service.snapshot({ asset_id: f.id, attribute_reading_review: draft }, 'owner');
+    const input = { ...draft, review_revision: preview.attribute_reading_review!.revision };
+    f.onAssetChanged.mockRejectedValueOnce(new Error('interrupted'));
+    await expect(f.service.command(input, owner, 'webclient')).rejects.toMatchObject({ code: 'unavailable' });
+    await expect(f.command(f.copy('another_field'))).rejects.toThrow(/already used/);
+    await expect(f.command({ ...input, reading: { ...input.reading, value: 21 } })).rejects.toThrow(/already used/);
+    await f.command({ action: 'asset.update', id: f.id, patch: { readings: {
+      hose_length: { ...input.reading, value: 28, as_of: input.reading.as_of + 1000, evidence: [] },
+    } } });
+    const check = { action: 'asset.attribute_reading.resolve', id: f.id, request_id: input.request_id, asset_created_at: f.read().created_at } as const;
+    const result = await f.command(check);
+    expect(result.attribute_reading_resolution).toEqual({ status: 'saved', field: 'hose_length', reading: input.reading });
+    expect(await f.command(check)).toEqual(result);
+    expect(f.read().readings.hose_length?.value).toBe(28);
+    expect(f.work.assetReadingHistory(f.id, 'another_field')).toEqual([]);
+  });
+
+  it('stops a delayed request on check without allowing a stale or foreign check to take it', async () => {
+    const f = await fixture(); const input = f.copy();
+    const check = { action: 'asset.attribute_reading.resolve', id: f.id, request_id: input.request_id, asset_created_at: f.read().created_at } as const;
+    await expect(f.command({ ...check, asset_created_at: check.asset_created_at - 1 })).rejects.toThrow('no longer available');
+    await f.service.command(check, { ...owner, user_id: 'another' });
+    await f.command(input);
+    const delayed = { ...f.copy('width'), request_id: 'reading-request-late' };
+    const stop = { ...check, request_id: delayed.request_id };
+    expect((await f.command(stop)).attribute_reading_resolution).toEqual({ status: 'stopped' });
+    await expect(f.command(delayed)).rejects.toThrow('stopped');
+    expect((await f.command(stop)).attribute_reading_resolution).toEqual({ status: 'stopped' });
+    expect(f.work.assetReadingHistory(f.id, 'width')).toEqual([]);
+  });
+
+  it('rejects a cached paired editor and a changed asset or draft after review', async () => {
+    const f = await fixture(); const input = f.copy();
+    const paired = (copy: AssetAttributeReadingCommand) => f.service.command(copy, owner, 'webclient');
+    await expect(paired(input)).rejects.toThrow(/review/);
+    const review = await f.service.snapshot({ asset_id: f.id, attribute_reading_review: input }, 'owner');
+    input.review_revision = review.attribute_reading_review!.revision;
+    await expect(paired({ ...input, field: 'width' })).rejects.toThrow(/changed/);
+    await f.command({ action: 'asset.update', id: f.id, patch: { name: 'Other pump', serial_number: 'FP-315' } });
+    await expect(paired(input)).rejects.toThrow(/changed/);
+    expect(f.read().readings).toEqual({});
+  });
+
+  it('keeps typed height and weight off the owner-priority path on a Body', async () => {
+    const f = await fixture();
+    const body = f.work.writeAsset({ id: 'my-body', name: 'Body', source_id: 'recued.asset', class_id: 'body',
+      source: { kind: 'owner', ref: 'paired-owner' }, attributes: { note: 'Paper note' } });
+    for (const [field, unit] of [['height', 'cm'], ['weight', 'kg']] as const) {
+      await expect(f.command({ ...f.copy(field), attribute: 'note', id: body.id,
+        expected_source: { value: 'Paper note', source: body.field_sources['attributes.note'] ?? null },
+        expected_target: { exists: Object.hasOwn(body.readings, field), value: null, source: null },
+        reading: { value: 75, unit, as_of: f.copy().reading.as_of } })).rejects.toThrow('measurement form');
+      expect(f.work.assetReadingHistory(body.id, field)).toEqual([]);
+    }
   });
 
   it('registers context only for a paired owner and preserves the vault boundary', async () => {
@@ -222,6 +289,66 @@ describe('optional attribute reading copies', () => {
     await f.command({ action: 'asset.update', id: f.id, patch: { status: 'retired' }, confirm_retirement: true });
     await expect(f.command(input)).rejects.toThrow('active local asset');
     f.seal(); await expect(f.command(input)).rejects.toThrow(/Unlock/u);
+  });
+
+  const evidenceDraft = async () => {
+    const f = await fixture();
+    await f.command(f.copy());
+    const file = await f.attach('Outdoor hose · 25 m');
+    const asset = f.read();
+    const path = 'readings.hose_length';
+    const request_id = 'evidence-request-001';
+    const draft = { action: 'asset.add_evidence', id: f.id, path, request_id, ...file,
+      reviewed: assetEvidenceReview(asset, file.evidence.id),
+      expected: { value: asset.readings.hose_length!, source: asset.field_sources[path]! } } satisfies AssetAddEvidenceCommand;
+    const check = { action: 'asset.evidence.resolve', id: f.id, request_id, asset_created_at: asset.created_at } as const;
+    return { f, draft, check };
+  };
+
+  it('checks the reviewed document and asset inside the evidence save, including cached paired forms', async () => {
+    const { f, draft, check } = await evidenceDraft();
+    const save = (input: AssetAddEvidenceCommand) => f.service.command(input, owner, 'webclient');
+    await expect(save({ ...draft, request_id: undefined, reviewed: undefined })).rejects.toMatchObject({ code: 'resource_changed' });
+    await f.command({ action: 'file.details', asset_id: f.id, record_id: draft.evidence.id, link_id: draft.attachment_id,
+      expected_details: {}, details: { purpose: 'Old test', revision: 'C' } });
+    await expect(save(draft)).rejects.toThrow('document details changed');
+    const current = { ...draft, reviewed: assetEvidenceReview(f.read(), draft.evidence.id) };
+    await f.command({ action: 'asset.update', id: f.id, patch: { serial_number: 'FP-372' } });
+    await expect(save(current)).rejects.toThrow('asset or document');
+    expect(f.fileEvidence.preview(draft.evidence.id).retained_as_evidence).toBeUndefined();
+    expect((await f.command(check)).evidence_resolution).toEqual({ status: 'stopped' });
+  });
+
+  it('keeps the original cited version through a lost reply, a replacement and a retry', async () => {
+    const { f, draft, check } = await evidenceDraft();
+    await f.service.command(check, { ...owner, user_id: 'another' });
+    f.onAssetChanged.mockRejectedValueOnce(new Error('interrupted'));
+    await expect(f.service.command(draft, owner, 'webclient')).rejects.toMatchObject({ code: 'unavailable' });
+    const cited = f.read().readings.hose_length!.evidence.at(-1)!;
+    const current = await f.replaceFile(draft.evidence.id, 'Corrected report');
+    const replacement = { ...draft, replace_evidence: cited, selection_revision: current.selection_revision,
+      expected: { ...draft.expected, value: f.read().readings.hose_length! } };
+    await expect(f.command(replacement)).rejects.toThrow('already used');
+    const updated = await f.command({ ...replacement, request_id: 'evidence-request-002' });
+    expect(updated.evidence_resolution).toMatchObject({ status: 'saved', replaced: true });
+    const original = await f.command(check);
+    expect(original.evidence_resolution).toEqual({ status: 'saved', path: draft.path, as_of: draft.expected.value.as_of,
+      version_id: cited.id, replaced: false });
+    expect(await f.command(draft)).toEqual(original);
+    expect(f.read().readings.hose_length!.evidence.at(-1)!.id).not.toBe(cited.id);
+    expect(f.work.assetReadingHistory(f.id, 'hose_length')).toEqual([f.read().readings.hose_length]);
+  });
+
+  it('stops late delivery and rolls back a retained file and receipt if the observation comparison fails', async () => {
+    const { f, draft, check } = await evidenceDraft();
+    await expect(f.command({ ...check, asset_created_at: check.asset_created_at - 1 })).rejects.toThrow('asset changed');
+    const other = await f.attach('Second report');
+    await f.command({ ...draft, ...other, request_id: 'evidence-request-003' });
+    await expect(f.command(draft)).rejects.toThrow('observation changed');
+    expect(f.fileEvidence.preview(draft.evidence.id).retained_as_evidence).toBeUndefined();
+    expect((await f.command(check)).evidence_resolution).toEqual({ status: 'stopped' });
+    await expect(f.command({ ...draft, expected: { ...draft.expected, value: f.read().readings.hose_length! } })).rejects.toThrow('stopped');
+    expect(f.read().readings.hose_length!.evidence.at(-1)!.file_version?.source_id).toBe(other.evidence.id);
   });
 
   it('adds file evidence without reclaiming an automatic observation or changing its source and time', async () => {

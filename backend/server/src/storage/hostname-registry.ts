@@ -13,6 +13,7 @@ import {
   HOSTNAME_LISTENER_PORTS,
   canBindHostname,
   isHostnameListenerPort,
+  isProgramPort,
   isSingleLabelProDdnsHostname,
   normalizeHostname,
   projectHostname,
@@ -63,6 +64,7 @@ const HOSTNAME_REGISTRY_COLUMNS = [
   'ddns_managed',
   'enabled',
   'tls_topology',
+  'program_port',
   'created_at',
   'updated_at',
 ] as const;
@@ -92,6 +94,7 @@ const hostnameRegistryTableDdl = (
       ddns_managed INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 0,
       tls_topology TEXT NOT NULL CHECK (tls_topology IN ('server_terminated', 'upstream_terminated')),
+      program_port INTEGER,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     )`;
@@ -157,6 +160,10 @@ export const ensureHostnameRegistrySchema = (db: Database.Database): void => {
   }
   if (!cols.has('delegation_checked_at')) {
     db.exec(`ALTER TABLE hostname_registry ADD COLUMN delegation_checked_at INTEGER`);
+  }
+  // D-425 — checked on read, for the reason above.
+  if (!cols.has('program_port')) {
+    db.exec(`ALTER TABLE hostname_registry ADD COLUMN program_port INTEGER`);
   }
 
   // D-235 — widen the `cert_source` CHECK to admit `recued_acme_custom`.
@@ -273,9 +280,32 @@ export interface HostnameRegistryStore {
     state: CustomDomainDelegationState;
     checked_at?: number;
   }): HostnameProjection | null;
+  /** The certificate served for this name was renewed. A writer of its own for
+   *  the same reason: the owner may have switched the name off meanwhile. */
+  setCertificate(input: {
+    hostname: string;
+    fingerprint: string;
+    expires_at: number;
+  }): HostnameProjection | null;
+  /** D-425 — which program opens under this name; null: Recued. A writer of its
+   *  own once more: enrollment and renewal rewrite rows, and must not give a
+   *  name back to Recued by leaving a field out. */
+  setProgramPort(hostname: string, port: number | null): HostnameProjection | null;
   remove(hostname: string): boolean;
   lookupBinding(hostname: string, topology: HostnameTlsTopology): HostnameStorageRow | null;
 }
+
+/** Who hears of a change to the names, by database and not by store: the
+ *  services that verify a name, or switch it off with a subscription, each
+ *  open a store of their own over the same database. */
+const listeners = new WeakMap<Database.Database, Set<() => void>>();
+
+/** Hear of every change to the names, whoever makes it. Returns how to stop. */
+export const onHostnamesChanged = (db: Database.Database, listener: () => void): (() => void) => {
+  const all = listeners.get(db) ?? new Set();
+  listeners.set(db, all.add(listener));
+  return () => { all.delete(listener); };
+};
 
 export interface CreateHostnameRegistryStoreOptions {
   now?: () => number;
@@ -303,6 +333,7 @@ interface HostnameRegistryDbRow {
   ddns_managed: number;
   enabled: number;
   tls_topology: string;
+  program_port: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -414,6 +445,7 @@ const rowToStorage = (row: HostnameRegistryDbRow): HostnameStorageRow => {
   }
   if (row.verification_token_hash !== null) out.verification_token_hash = row.verification_token_hash;
   if (row.verified_at !== null) out.verified_at = row.verified_at;
+  if (isProgramPort(row.program_port)) out.program_port = row.program_port;
   return out;
 };
 
@@ -427,6 +459,9 @@ export const createHostnameRegistryStore = (
   ensureHostnameRegistrySchema(db);
   const now = options.now ?? (() => Date.now());
   const newId = options.newId ?? (() => randomUUID());
+  const changed = (): void => {
+    for (const listener of listeners.get(db) ?? []) listener();
+  };
 
   const getByHostnameStmt = db.prepare<{ hostname_normalized: string }>(`
     SELECT * FROM hostname_registry WHERE hostname_normalized = @hostname_normalized
@@ -440,13 +475,13 @@ export const createHostnameRegistryStore = (
       cert_blob_id, cert_fingerprint, cert_expires_at, cert_chain_metadata_json,
       cert_provisioning, cert_last_error, delegation_state, delegation_checked_at,
       ownership_status, verification_method, verification_token_hash, verified_at,
-      listener_ports_json, ddns_managed, enabled, tls_topology, created_at, updated_at
+      listener_ports_json, ddns_managed, enabled, tls_topology, program_port, created_at, updated_at
     ) VALUES (
       @hostname_id, @server_identity_id, @hostname_normalized, @cert_source,
       @cert_blob_id, @cert_fingerprint, @cert_expires_at, @cert_chain_metadata_json,
       @cert_provisioning, @cert_last_error, @delegation_state, @delegation_checked_at,
       @ownership_status, @verification_method, @verification_token_hash, @verified_at,
-      @listener_ports_json, @ddns_managed, @enabled, @tls_topology, @created_at, @updated_at
+      @listener_ports_json, @ddns_managed, @enabled, @tls_topology, @program_port, @created_at, @updated_at
     )
     ON CONFLICT(hostname_normalized) DO UPDATE SET
       server_identity_id = excluded.server_identity_id,
@@ -504,6 +539,29 @@ export const createHostnameRegistryStore = (
        SET delegation_state = @delegation_state,
            delegation_checked_at = @delegation_checked_at,
            updated_at = @updated_at
+     WHERE hostname_normalized = @hostname_normalized
+  `);
+  const setCertificateStmt = db.prepare<{
+    hostname_normalized: string;
+    cert_fingerprint: string;
+    cert_expires_at: number;
+    updated_at: number;
+  }>(`
+    UPDATE hostname_registry
+       SET cert_fingerprint = @cert_fingerprint,
+           cert_expires_at = @cert_expires_at,
+           cert_provisioning = 'ready',
+           cert_last_error = NULL,
+           updated_at = @updated_at
+     WHERE hostname_normalized = @hostname_normalized
+  `);
+  const setProgramPortStmt = db.prepare<{
+    hostname_normalized: string;
+    program_port: number | null;
+    updated_at: number;
+  }>(`
+    UPDATE hostname_registry
+       SET program_port = @program_port, updated_at = @updated_at
      WHERE hostname_normalized = @hostname_normalized
   `);
   const deleteStmt = db.prepare<{ hostname_normalized: string }>(`
@@ -628,11 +686,14 @@ export const createHostnameRegistryStore = (
         ddns_managed: input.ddns_managed === true ? 1 : 0,
         enabled: input.enabled === true ? 1 : 0,
         tls_topology,
+        // For a new row only: an update leaves the column alone.
+        program_port: null,
         created_at: existing?.created_at ?? at,
         updated_at: at,
       });
       const out = readProjection(hostname_normalized);
       if (!out) throw new Error('hostname registry: upsert did not persist row');
+      changed();
       return out;
     },
     get,
@@ -646,6 +707,7 @@ export const createHostnameRegistryStore = (
         enabled: enabled ? 1 : 0,
         updated_at: now(),
       });
+      changed();
       return result.changes > 0 ? readProjection(hostname_normalized) : null;
     },
     setOwnership(input) {
@@ -659,6 +721,7 @@ export const createHostnameRegistryStore = (
         verified_at: input.status === 'verified' ? at : null,
         updated_at: at,
       });
+      changed();
       return result.changes > 0 ? readProjection(hostname_normalized) : null;
     },
     setDelegationState(input) {
@@ -672,9 +735,27 @@ export const createHostnameRegistryStore = (
       });
       return result.changes > 0 ? readProjection(hostname_normalized) : null;
     },
+    setCertificate(input) {
+      const hostname_normalized = normalizeOrThrow(input.hostname);
+      const result = setCertificateStmt.run({
+        hostname_normalized,
+        cert_fingerprint: input.fingerprint,
+        cert_expires_at: input.expires_at,
+        updated_at: now(),
+      });
+      return result.changes > 0 ? readProjection(hostname_normalized) : null;
+    },
+    setProgramPort(hostname, port) {
+      const hostname_normalized = normalizeOrThrow(hostname);
+      const result = setProgramPortStmt.run({ hostname_normalized, program_port: port, updated_at: now() });
+      changed();
+      return result.changes > 0 ? readProjection(hostname_normalized) : null;
+    },
     remove(hostname) {
       const hostname_normalized = normalizeOrThrow(hostname);
-      return deleteStmt.run({ hostname_normalized }).changes > 0;
+      const removed = deleteStmt.run({ hostname_normalized }).changes > 0;
+      changed();
+      return removed;
     },
     lookupBinding(hostname, topology) {
       const row = get(hostname);

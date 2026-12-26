@@ -6,6 +6,8 @@ import type { CustomerPaymentCorrectionPrepareInput,CustomerPaymentCorrectionApp
 import { QuoteSignoffError,type QuoteSignoffService } from './quote-signoff-service.js';
 import type { RecordsStore } from './records/store.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierPaymentCorrectionQuestion } from './earlier-money-questions.js';
+import { paymentCorrectionQuestion } from './money-questions.js';
 
 const OWNER = { publisher: 'recued-core',pack_slug: 'invoice-book' };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -41,21 +43,10 @@ export interface CustomerPaymentCorrectionPlan {
   request: CustomerPaymentCorrectionPrepareInput;request_hash: string;snapshot_hash: string;write_hash: string;
   before_invoice: RecordsFriendlyRecord;before_payment: RecordsFriendlyRecord;
   correction: CustomerPaymentCorrectionRecord;invoice_set: Record<string,string | number>;invoice_unset: string[];
+  /** What the owner was asked, word for word. Missing in a group's part and in one prepared before 2026-12-25. */
+  question?: string;
 }
-const summary = (entry: CustomerPaymentCorrectionRecord): string => [
-  `${entry.action === 'void' ? 'Void recorded payment' : 'Correct recorded payment'} ${entry.payment_id} on invoice ${entry.invoice_ref}.`,
-  `Before: ${entry.before.amount} ${entry.currency}, received ${entry.before.received_on}; method ${entry.before.method || '(none)'}; reference ${entry.before.reference || '(none)'}.`,
-  entry.after ? `After: ${entry.after.amount} ${entry.currency}, received ${entry.after.received_on}; method ${entry.after.method || '(none)'}; reference ${entry.after.reference || '(none)'}.`
-    : 'Remove this entry from the active payment ledger; keep its original values in correction history.',
-  `Recorded paid: ${entry.before_balance.amount_paid} → ${entry.after_balance.amount_paid} ${entry.currency}.`,
-  ...(entry.before_balance.amount_credited ? [`Recorded credits stay ${entry.before_balance.amount_credited} ${entry.currency}.`] : []),
-  `Outstanding: ${entry.before_balance.outstanding} → ${entry.after_balance.outstanding} ${entry.currency}.`,
-  `Invoice status: ${entry.before_balance.status} → ${entry.after_balance.status}.`,
-  `Invoice settled date: ${entry.before_balance.settled_on || '(none)'} → ${entry.after_balance.settled_on || '(none)'}.`,
-  'Update payment timing reports from the dates in the corrected payment list.',
-  `Reason: ${entry.reason}`,
-  'Apply the payment and invoice change together after owner review. This changes local records only.',
-].join('\n');
+const asked = (plan: CustomerPaymentCorrectionPlan): string => plan.question ?? earlierPaymentCorrectionQuestion(plan.correction);
 
 /** Preparation records an encrypted preview. Only the governed kernel step applies it. */
 export const createCustomerPaymentCorrectionService = (deps: {
@@ -85,7 +76,7 @@ export const createCustomerPaymentCorrectionService = (deps: {
   const entry = (row: Row,plan: CustomerPaymentCorrectionPlan): CustomerPaymentCorrectionRecord => ({ ...plan.correction,applied_at: row.applied_at,
     ...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) });
   const preview = (row: Row,plan: CustomerPaymentCorrectionPlan): CustomerPaymentCorrectionPreview => ({ correction: entry(row,plan),
-    review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: summary(plan.correction) } });
+    review: { correction_id: row.correction_id,expected_plan_hash: row.plan_hash,summary: asked(plan) } });
   const requireCurrent = (plan: CustomerPaymentCorrectionPlan) => {
     deps.codec.assertUnlocked();const fresh = deps.signoffs.paymentCorrectionSnapshot(plan.request.signoff_id,plan.request.payment_id,plan.request.action);
     if (fresh.history.snapshot_hash !== plan.snapshot_hash || fresh.write_hash !== plan.write_hash) return stale();
@@ -177,7 +168,8 @@ export const createCustomerPaymentCorrectionService = (deps: {
         const fresh = assertRow(replay);if (fresh.applied_at === null) requireCurrent(plan);return preview(fresh,plan);
       }
       const created = deps.db.transaction(() => {
-        const plan = buildPlan(normalized,prepared_by);const correction = plan.correction;
+        const built = buildPlan(normalized,prepared_by);const correction = built.correction;
+        const plan = { ...built,question: paymentCorrectionQuestion(correction) };
         const plan_hash = hash(plan);const plan_ciphertext = deps.codec.sealSync(plan);requireCurrent(plan);
         deps.db.prepare(`INSERT INTO customer_payment_corrections
           (correction_id,request_key,signoff_id,payment_id,plan_hash,plan_ciphertext,created_at) VALUES (?,?,?,?,?,?,?)
@@ -194,7 +186,7 @@ export const createCustomerPaymentCorrectionService = (deps: {
     },
     async apply(input: CustomerPaymentCorrectionApplyInput,meta?: StepMeta): Promise<CustomerPaymentCorrectionApplyResult> {
       const row = rowFor(uuid(input.correction_id));if (!row) return stale();const plan = await open(row);
-      if (input.expected_plan_hash !== row.plan_hash || input.summary !== summary(plan.correction)) return stale();
+      if (input.expected_plan_hash !== row.plan_hash || input.summary !== asked(plan)) return stale();
       return deps.db.transaction(() => {
         deps.codec.assertUnlocked();const freshRow = assertRow(row);
         const result = (already_applied: boolean): CustomerPaymentCorrectionApplyResult => ({ correction_id: row.correction_id,

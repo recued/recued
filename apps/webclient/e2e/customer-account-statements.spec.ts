@@ -1,5 +1,5 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import {openAccountActions} from './customer-work-driver.js';
+import { accountMenuAction, accountTab, openCustomerAccount } from './customer-work-driver.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
@@ -12,14 +12,14 @@ const view = (page: Page) => panel(page).locator('[data-customer-account-stateme
 const email = (page: Page) => view(page).getByRole('form',{ name: 'Prepare account statement email' });
 const open = async (page: Page) => {
   await page.getByRole('link',{ name: 'Customer accounts',exact: true }).click();
-  await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(2);await openAccountActions(page);
+  await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(2);
 };
 const edit = async (page: Page) => {
-  await open(page);await panel(page).getByRole('button',{ name: /^Edit account Morgan/ }).click();
+  await open(page);await openCustomerAccount(page);await (await accountMenuAction(page, 'Edit account and linked jobs')).click();
   await expect(editor(page).getByRole('button',{ name: 'Find customer jobs',exact: true })).toBeEnabled();
 };
 const statement = async (page: Page) => {
-  await open(page);await panel(page).getByRole('button',{ name: /^View account statement for Morgan/ }).click();
+  await open(page);await openCustomerAccount(page);await accountTab(page, 'Statement').click();
   await expect(view(page).getByRole('button',{ name: 'Download account statement',exact: true })).toBeEnabled();
 };
 const reviewEmail = async (page: Page) => {
@@ -45,14 +45,14 @@ test('opens accounts on demand and keeps same-named unlinked jobs out of the sta
   await statement(page);const copy = view(page).locator('[data-account-statement-copy]');
   await expect(copy).toContainText('2 linked jobs');await expect(copy).toContainText('Job: Job 1');await expect(copy).toContainText('Job: Job 2');await expect(copy).not.toContainText('Job: Job 3');
   await expect(copy).toContainText('Currency: GBP');await expect(copy).toContainText('Currency: EUR');
-  await expect(copy).toContainText('Customer still owes: 90.0000 GBP');await expect(copy).toContainText('Refund still owed to customer: 8.0000 GBP');
+  await expect(copy).toContainText('Customer still owes: £90.00');await expect(copy).toContainText('Refund still owed to customer: £8.00');
   expect(await page.evaluate(() => window.__customerAccounts.calls.some(call => call.method === 'execute' || call.method === 'mail.drafts.create'))).toBe(false);
 });
 test('opens account work with exact review and request destinations',async ({ page }) => {
   await open(page);
-  await panel(page).getByRole('link',{ name: /^Open work for Morgan/ }).click();
+  await openCustomerAccount(page);
   const work = page.getByRole('region',{ name: 'Customer account open work',exact: true });
-  await expect(work.getByRole('heading',{ name: /^Open work — Morgan/ })).toBeFocused();
+  await expect(panel(page).getByRole('heading', { name: /^Morgan/, level: 2 })).toBeFocused();
   const review = work.getByRole('region',{ name: 'Needs your action',exact: true });
   await expect(review.getByRole('heading',{ name: 'Job 1',exact: true })).toBeVisible();
   await expect(review).toContainText('Scope change reply recorded');
@@ -68,7 +68,7 @@ test('opens account work with exact review and request destinations',async ({ pa
 });
 test('keeps the loaded account jobs through a timeout and applies the current results on retry', async ({ page }) => {
   await open(page);
-  await panel(page).getByRole('link', { name: /^Open work for Morgan/ }).click();
+  await openCustomerAccount(page);
   const work = page.getByRole('region', { name: 'Customer account open work', exact: true });
   const status = work.getByRole('status');
   const refresh = work.getByRole('button', { name: 'Refresh open work', exact: true });
@@ -116,7 +116,7 @@ test('requires explicit confirmation before saving the chosen jobs',async ({ pag
   await expect(editor(page).getByRole('button',{ name: 'Save customer account',exact: true })).toBeDisabled();
   await editor(page).getByLabel('I confirm these jobs belong to this customer account.').check();
   await editor(page).getByRole('button',{ name: 'Save customer account',exact: true }).click();
-  await expect(panel(page).getByRole('heading',{ name: 'Morgan studio',exact: true })).toBeVisible();
+  await expect(panel(page).getByRole('heading', { name: 'Morgan studio', level: 2, exact: true })).toBeVisible();
   const input = await page.evaluate(() => window.__customerAccounts.calls.find(call => call.method === 'reception.accounts.save')?.payload);
   expect(input).toEqual({ account_id: 'aaaaaaaa-aaaa-aaaa-aaaa-000000000100',expected_revision: 1,customer: 'Morgan studio',job_ids: ['aaaaaaaa-aaaa-aaaa-aaaa-000000000001','aaaaaaaa-aaaa-aaaa-aaaa-000000000002'] });
 });
@@ -166,13 +166,13 @@ test('can remove every job without deleting its invoice history and disables an 
   await edit(page);const chosen = editor(page).getByLabel('Selected account jobs');
   while (await chosen.getByRole('button').count()) await chosen.getByRole('button').first().click();
   await editor(page).getByLabel('I confirm these jobs belong to this customer account.').check();await editor(page).getByRole('button',{ name: 'Save customer account',exact: true }).click();
-  await expect(editor(page)).toBeHidden();await openAccountActions(page);await expect(panel(page).getByRole('button',{ name: /^View account statement for Morgan/ })).toBeDisabled();
+  await expect(editor(page)).toBeHidden();await expect(panel(page).getByRole('button', { name: 'View saved account statement', exact: true })).toBeDisabled();
   await page.getByRole('link',{name:'Jobs',exact:true}).click();await expect(page.locator('[data-job-list] article')).toHaveCount(2);
 });
 test('downloads an escaped, complete offline account statement under the shipped CSP',async ({ page },info) => {
   const errors: string[] = [];page.on('pageerror',error => errors.push(error.message));await statement(page);
   const pending = page.waitForEvent('download');await view(page).getByRole('button',{ name: 'Download account statement',exact: true }).click();
-  const download = await pending;expect(download.suggestedFilename()).toMatch(/^account-statement-[a-f0-9]{16}\.html$/);
+  const download = await pending;expect(download.suggestedFilename()).toMatch(/^account-statement-Morgan .*-\d{4}-\d{2}-\d{2}\.html$/);
   const html = await readFile((await download.path())!,'utf8');expect(html).toContain('&lt;img src=x');expect(html).toContain('&lt;script&gt;alert(1)');
   expect(html).toContain("default-src 'none'");expect(html).toContain('Invoice INV-1');expect(html).toContain('Invoice INV-2');expect(html).not.toMatch(/PRIVATE|<script|<img/);
   await view(page).screenshot({ path: info.outputPath('account-statement.png') });expect(errors).toEqual([]);
@@ -183,7 +183,7 @@ test('prints the isolated copy and restores focus to the current account action'
   const frame = page.frameLocator('[data-account-statement-print]');await expect(frame.locator('html')).toHaveAttribute('data-print-called','true');
   await expect(frame.locator('body')).toContainText('Invoice INV-2');await expect(frame.locator('script,img')).toHaveCount(0);
   await view(page).getByRole('button',{ name: 'Close account statement',exact: true }).click();await expect(page.locator('[data-account-statement-print]')).toHaveCount(0);
-  await expect(panel(page).getByRole('button',{ name: /^View account statement for Morgan/ })).toBeFocused();
+  await expect(accountTab(page, 'Work')).toBeFocused();
 });
 test('keeps exports available when Mail cannot load',async ({ page }) => {
   await page.evaluate(() => window.__customerAccounts.failMail());await statement(page);await expect(view(page)).toContainText('Mail accounts could not be loaded');
@@ -200,7 +200,7 @@ test('rejects incomplete account copies and does not retain an old export after 
   await expect(view(page).locator('[data-account-statement-copy]')).toBeEmpty();
 });
 test('rejects a response belonging to another account',async ({ page }) => {
-  await page.evaluate(() => window.__customerAccounts.invalid());await open(page);await panel(page).getByRole('button',{ name: /^View account statement for Morgan/ }).click();
+  await page.evaluate(() => window.__customerAccounts.invalid());await open(page);await openCustomerAccount(page);await accountTab(page, 'Statement').click();
   await expect(view(page)).toContainText('does not match the selected job or account');await expect(view(page).getByRole('button',{ name: 'Download account statement',exact: true })).toBeDisabled();
 });
 test('prepares a private draft without sending and preserves the normal owner review',async ({ page }) => {
@@ -236,8 +236,8 @@ test('blocks refresh that would discard statement email edits',async ({ page }) 
 });
 test('retains loaded accounts on a failed refresh and retries successfully',async ({ page }) => {
   await open(page);await page.evaluate(() => window.__customerAccounts.failList(true));await panel(page).getByRole('button',{ name: 'Refresh customer accounts',exact: true }).click();
-  await expect(panel(page)).toContainText('Previously loaded accounts remain visible');await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(2);await openAccountActions(page);
-  await page.evaluate(() => window.__customerAccounts.failList(false));await panel(page).getByRole('button',{ name: 'Refresh customer accounts',exact: true }).click();await expect(panel(page)).toContainText('2 customer accounts on this page.');
+  await expect(panel(page)).toContainText('Previously loaded accounts remain visible');await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(2);
+  await page.evaluate(() => window.__customerAccounts.failList(false));await panel(page).getByRole('button',{ name: 'Refresh customer accounts',exact: true }).click();await expect(panel(page)).toContainText('2 accounts');
 });
 test('pages all account identities and returns to the prior page',async ({ page }) => {
   await page.evaluate(() => window.__customerAccounts.many());await page.getByRole('link',{ name: 'Customer accounts',exact: true }).click();await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(25);
@@ -245,12 +245,12 @@ test('pages all account identities and returns to the prior page',async ({ page 
   await panel(page).getByRole('button',{ name: 'Previous accounts',exact: true }).click();await expect(panel(page).locator('[data-customer-account-list] article')).toHaveCount(25);
 });
 test('ignores a late statement after disposal and releases route work',async ({ page }) => {
-  await open(page);await page.evaluate(() => window.__customerAccounts.hold('reception.accounts.statement'));await panel(page).getByRole('button',{ name: /^View account statement for Morgan/ }).click();
+  await open(page);await page.evaluate(() => window.__customerAccounts.hold('reception.accounts.statement'));await openCustomerAccount(page);await accountTab(page, 'Statement').click();
   await expect.poll(() => page.evaluate(() => window.__customerAccounts.pending())).toBe(true);expect(await page.evaluate(() => window.__customerAccounts.hasInFlightWork())).toBe(true);
   await page.evaluate(() => { window.__customerAccounts.dispose();window.__customerAccounts.release(); });await expect(page.locator('[data-customer-jobs]')).toHaveCount(0);
 });
 test('fits a narrow viewport without hiding customer balances or controls',async ({ page }) => {
-  await page.setViewportSize({ width: 390,height: 844 });await statement(page);await expect(view(page)).toContainText('Customer still owes: 90.0000 EUR');
+  await page.setViewportSize({ width: 390,height: 844 });await statement(page);await expect(view(page)).toContainText('Customer still owes: €90.00');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
@@ -259,7 +259,7 @@ for (const outcome of ['cancel','send'] as const) test(`unlocks account controls
   await page.getByRole('dialog').getByRole('button',{ name: outcome === 'send' ? 'Send' : 'Cancel',exact: true }).click();await expect(page.getByRole('dialog')).toBeHidden();
   await expect(email(page).getByRole('button',{ name: 'Review account statement email',exact: true })).toBeEnabled();
   await view(page).getByRole('button',{ name: 'Close account statement',exact: true }).click();
-  await panel(page).getByRole('button',{ name: 'Close customer accounts',exact: true }).click();await expect(page.getByRole('heading',{name:'Customer jobs',exact:true})).toBeFocused();
+  await page.getByRole('link', { name: 'Jobs', exact: true }).click();await expect(page.getByRole('heading',{name:'Customer jobs',exact:true})).toBeFocused();
 });
 
 

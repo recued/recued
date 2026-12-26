@@ -9,7 +9,8 @@ import {
   type FileDownloadSetCreateRequest, type FileDownloadSetCreated, type FileDownloadSetReplaceVersionRequest, type FileDownloadSetSummary,
   type FileDownloadVersionActivity, type FileDownloadVersionSelection,
   type Note, type NoteFilesAddress, type NoteFilesListRequest, type NoteShareCreated, type NoteShareCreateRequest,
-  type NoteShareLink, type NoteShareReview, type NoteShareRevokeRequest, type WorkEntityFilesPage,
+  type ActiveNoteShare, type NoteShareComparison, type NoteShareLink, type NoteShareReview, type NoteShareReviewRequest,
+  type NoteShareRevokeRequest, type WorkEntityFilesPage,
 } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 import { isShareableFileVersion, stageLibraryDownload } from './file-download-content.js';
@@ -46,7 +47,7 @@ type LinkRow = LinkGrant & PinnedFile & FileDownloadActivity & {
 };
 type SetMember = PinnedFile & { file_index: number; revision: string; revision_at: number | null };
 type SetDownloadActivity = FileDownloadVersionActivity & Pick<SetMember, 'file_index' | 'version_key'>;
-type ListEntry = Pick<LinkGrant, 'link_id' | 'expires_at'> & { kind: 'file' | 'set' };
+type ListEntry = Pick<LinkGrant, 'link_id' | 'expires_at'> & { kind: 'file' | 'set' | 'note' };
 
 const FILE_ID = /^file:[a-f0-9]{32}$/;
 const REVISION = /^[a-f0-9]{64}$/;
@@ -83,7 +84,7 @@ const downloadActivity = (row?: FileDownloadActivity): FileDownloadActivity => (
 
 /** Derive the original bearer for an idempotent create retry. Keep its verifier
  * in the row so changing the server key invalidates existing links. */
-const bearerFor = (id: string, pepper: Buffer, kind: ListEntry['kind'] = 'file'): string =>
+const bearerFor = (id: string, pepper: Buffer, kind: 'file' | 'set' = 'file'): string =>
   createHmac('sha256', pepper)
     .update(kind === 'file' ? 'reception:file-download:v1\0' : 'reception:file-download-set:v1\0')
     .update(id).digest('base64url');
@@ -144,6 +145,11 @@ export const createFileDownloadLinks = (deps: {
     FROM reception_file_download_set AS grant
     WHERE @include_sets=1 AND revoked_at IS NULL AND expires_at>@now AND (expires_at, link_id) > (@expires_at, @link_id)
       AND NOT EXISTS (SELECT 1 FROM reception_note_share note WHERE note.link_id=grant.link_id)
+    UNION ALL
+    SELECT grant.link_id, grant.expires_at, 'note' AS kind
+    FROM reception_file_download_set AS grant JOIN reception_note_share note ON note.link_id=grant.link_id
+    WHERE @include_notes=1 AND grant.revoked_at IS NULL AND grant.expires_at>@now
+      AND (grant.expires_at, grant.link_id) > (@expires_at, @link_id)
     ORDER BY expires_at, link_id LIMIT @limit`);
   const insert = db.prepare(`INSERT INTO reception_file_download_link
     (link_id, request_id, input_hash, record_id, version_key, blob_hash, filename, version_saved_at,
@@ -163,6 +169,10 @@ export const createFileDownloadLinks = (deps: {
     VALUES (?, ?, ?, ?, ?, ?)`);
   const byNoteShare = db.prepare<[string], Pick<SharedNote, 'title' | 'body'>>(
     'SELECT title, body FROM reception_note_share WHERE link_id=?');
+  const ownerNoteShare = db.prepare<[string], SharedNote & { created_at: number }>(`
+    SELECT note.note_id, note.note_created_at, note.title, note.body, grant.created_at
+    FROM reception_note_share note JOIN reception_file_download_set grant ON grant.link_id=note.link_id
+    WHERE note.link_id=?`);
   const noteShareLinks = db.prepare<{ note_id: string; note_created_at: number; now: number }, NoteShareLink>(`
     SELECT grant.link_id, note.title, grant.created_at, grant.expires_at
     FROM reception_note_share note JOIN reception_file_download_set grant ON grant.link_id=note.link_id
@@ -406,6 +416,7 @@ export const createFileDownloadLinks = (deps: {
 
     const note: SharedNote = { note_id, note_created_at, title: current.title?.trim() || 'Untitled note', body: current.body };
     const candidates: Array<{ display: NoteShareReview['attachments'][number]; selection?: FileDownloadVersionSelection }> = [];
+    const versions = new Map<string, Set<string>>();
     const files = getFiles();
     let before: NoteFilesListRequest['before'];
     do {
@@ -417,6 +428,9 @@ export const createFileDownloadLinks = (deps: {
             selection_revision: attachment.file.selection_revision };
           try {
             const pinned = pinVersion(selection);
+            const keys = versions.get(pinned.record_id) ?? new Set<string>();
+            keys.add(pinned.version_key);
+            versions.set(pinned.record_id, keys);
             candidates.push({ display: { ...display, filename: pinned.filename, version_saved_at: pinned.version_saved_at,
               available: true }, selection });
             continue;
@@ -429,12 +443,36 @@ export const createFileDownloadLinks = (deps: {
       before = page.next_cursor;
     } while (before !== undefined);
     const revision = createHash('sha256').update(JSON.stringify([note, current.updated_at, candidates])).digest('hex');
-    return { note, candidates, revision };
+    return { note, candidates, revision, versions, incomplete: candidates.some(item => !item.selection) };
   };
-  const reviewNote = db.transaction((input: NoteFilesAddress): NoteShareReview => {
-    const { note, candidates, revision } = planNote(input);
-    return { title: note.title, body: note.body, revision, attachments: candidates.map(candidate => candidate.display),
-      active_links: noteShareLinks.all({ note_id: note.note_id, note_created_at: note.note_created_at, now: now() }) };
+  type Plan = ReturnType<typeof planNote>;
+  const compareFiles = (id: string, plan?: Plan): NoteShareComparison['files'] => setMembers(id).map(file => {
+    const keys = plan?.versions.get(file.record_id);
+    const library = getFiles()?.getLibraryFile(file.record_id);
+    const version_status = versionStatus(file, loadVersion(file));
+    return {
+      filename: file.filename, version_saved_at: file.version_saved_at,
+      version_status,
+      ...(version_status === 'older' && library && { older_version: { record_id: file.record_id, version_key: file.version_key } }),
+      attachment: keys?.has(file.version_key) ? 'same' : !plan || plan.incomplete ? 'unverified'
+        : keys ? 'replaced' : 'detached',
+      ...(library && { library_filename: library.hot_fields.filename,
+        library_saved_at: library.hot_fields.library_version_at ?? library.received_at }),
+    };
+  });
+  const reviewNote = db.transaction((input: NoteShareReviewRequest): NoteShareReview => {
+    const plan = planNote(input);
+    const { note, candidates, revision } = plan;
+    const active_links = noteShareLinks.all({ note_id: note.note_id, note_created_at: note.note_created_at, now: now() });
+    const result: NoteShareReview = { title: note.title, body: note.body, revision, can_compare: true,
+      attachments: candidates.map(candidate => candidate.display), active_links };
+    if (input.compare_link_id !== undefined) {
+      // Match the exact note incarnation before reading a published body.
+      const link = active_links.find(row => row.link_id === input.compare_link_id);
+      if (!link) throw new RpcError('not_found', 'This copy has expired or been revoked. Refresh the list.', 404);
+      result.comparison = { link, body: byNoteShare.get(link.link_id)!.body, files: compareFiles(link.link_id, plan) };
+    }
+    return result;
   }).deferred;
 
   const revokeAll = db.transaction((time: number): number =>
@@ -526,12 +564,13 @@ export const createFileDownloadLinks = (deps: {
       return (activeForFile.all(recordId, now()) as LinkRow[]).filter(row => loadVersion(row) !== undefined)
         .map(row => ({ ...summary(row), download_activity: downloadActivity(row) }));
     },
-    listActive(input: FileDownloadLinkListActiveRequest): FileDownloadLinkListActiveResult {
+    listActive: db.transaction((input: FileDownloadLinkListActiveRequest): FileDownloadLinkListActiveResult => {
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw new RpcError('bad_request', 'Choose a page of download links.', 400);
-      const { cursor, limit = 50, include_sets } = input;
+      const { cursor, limit = 50, include_sets, include_notes } = input;
       if (!Number.isInteger(limit) || limit < 1 || limit > 100
         || (include_sets !== undefined && include_sets !== true)
+        || (include_notes !== undefined && include_notes !== true)
         || (cursor !== undefined && (!cursor || !Number.isSafeInteger(cursor.expires_at) || cursor.expires_at < 1
           || typeof cursor.link_id !== 'string' || !LINK_ID.test(cursor.link_id))))
         throw new RpcError('bad_request', 'Choose a page of download links.', 400);
@@ -542,11 +581,33 @@ export const createFileDownloadLinks = (deps: {
       const rows = activeInLibrary.all({
         now: timestamp, expires_at: cursor?.expires_at ?? timestamp, link_id: cursor?.link_id ?? '', limit: limit + 1,
         include_sets: include_sets === true ? 1 : 0,
+        include_notes: include_notes === true && notes ? 1 : 0,
       }) as ListEntry[];
       const links: ActiveFileDownloadLink[] = [];
       const sets: FileDownloadSetSummary[] = [];
+      const copies: ActiveNoteShare[] = [];
+      const plans = new Map<string, Plan | undefined>();
       const page = rows.slice(0, limit);
       for (const entry of page) {
+        if (entry.kind === 'note') {
+          const saved = ownerNoteShare.get(entry.link_id)!;
+          const { note_id, note_created_at, title, created_at } = saved;
+          const identity = JSON.stringify([note_id, note_created_at]);
+          if (!plans.has(identity)) {
+            try { plans.set(identity, planNote({ note_id, note_created_at })); }
+            catch (cause) {
+              if (!(cause instanceof RpcError) || cause.code !== 'not_found') throw cause;
+              plans.set(identity, undefined);
+            }
+          }
+          const plan = plans.get(identity);
+          const members = compareFiles(entry.link_id, plan);
+          copies.push({ note_id, note_created_at, title, created_at, link_id: entry.link_id, expires_at: entry.expires_at,
+            text_status: !plan ? 'unavailable' : plan.note.title === title && plan.note.body === saved.body ? 'same' : 'changed',
+            file_count: members.length,
+            files_to_review: members.filter(file => file.attachment !== 'same' || file.version_status !== 'current').length });
+          continue;
+        }
         if (entry.kind === 'set') {
           const grant = setById.get(entry.link_id) as LinkGrant;
           sets.push(setSummary(grant, setMembers(grant.link_id)));
@@ -554,18 +615,19 @@ export const createFileDownloadLinks = (deps: {
         }
         const row = byId.get(entry.link_id) as LinkRow;
         const file = files.getLibraryFile(row.record_id);
+        const version_status = versionStatus(row, loadVersion(row));
         links.push({
           ...summary(row),
           record_id: row.record_id,
           current_filename: file?.hot_fields.filename ?? null,
-          version_status: versionStatus(row, loadVersion(row)),
+          version_status, ...(version_status === 'older' && { version_key: row.version_key }),
           download_activity: downloadActivity(row),
         });
       }
       const last = page.at(-1);
       const next_cursor = rows.length > limit && last ? { expires_at: last.expires_at, link_id: last.link_id } : undefined;
-      return { links, ...(sets.length && { sets }), ...(next_cursor && { next_cursor }) };
-    },
+      return { links, ...(sets.length && { sets }), ...(include_notes && notes && { notes: copies }), ...(next_cursor && { next_cursor }) };
+    }).deferred,
     async revoke(input: FileDownloadLinkRevokeRequest): Promise<{ revoked: true }> {
       if (!input || !isFileId(input.record_id) || typeof input.link_id !== 'string' || !LINK_ID.test(input.link_id))
         throw new RpcError('bad_request', 'Choose a download link.', 400);

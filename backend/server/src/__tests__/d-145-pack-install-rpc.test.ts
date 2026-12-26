@@ -228,6 +228,7 @@ describe('makePackInstallHandlers', () => {
       'packs.installBySlug',
       'packs.resolveBySlug',
       'recipe.installBySlug',
+      'recipe.install_preview',
     ]);
     expect(typeof slice?.handlers['packs.reconnect_later']).toBe('function');
     expect(typeof slice?.handlers['packs.install']).toBe('function');

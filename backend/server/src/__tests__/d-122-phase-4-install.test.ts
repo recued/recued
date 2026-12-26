@@ -9,7 +9,7 @@
  *  recipes — that path retired with the runs_on rip.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -123,6 +123,47 @@ describe('D-122 Phase 4 — installBulkPackOnServer', () => {
     expect(result.ok).toBe(false);
     expect(result.failure?.code).toBe('validator_rejected');
     expect(recipeStore.listStored()).toHaveLength(0);
+  });
+
+  it('a failed install leaves a recipe with the packs that had it before, this one among them only if it did', async () => {
+    const install = (pack_slug: string, ...recipes: BulkPackInstallRecipe[]) =>
+      installBulkPackOnServer({ ...buildInput(recipes), pack_slug }, ALL_PERMS, { recipeStore });
+    const bad = resolvedRow('bad-recipe', 1, /* badShape */ true);
+    const packsOf = (id: string) => [recipeStore.getStored(id)?.pack_slug, ...recipeStore.earlierPacks!(id)];
+    await install('pack-a', resolvedRow('both'));
+    await install('pack-b', resolvedRow('both'));
+    await install('pack-b', resolvedRow('only-b'));
+    // Pack A's update fails after both are saved: it had one of them before, never the other.
+    expect((await install('pack-a', resolvedRow('both'), resolvedRow('only-b'), bad)).ok).toBe(false);
+    expect({ both: packsOf('both'), 'only-b': packsOf('only-b') }).toEqual({ both: ['pack-b', 'pack-a'], 'only-b': ['pack-b'] });
+    // The same update without the bad recipe: now it has both.
+    expect((await install('pack-a', resolvedRow('both'), resolvedRow('only-b'))).ok).toBe(true);
+    expect({ both: packsOf('both'), 'only-b': packsOf('only-b') }).toEqual({ both: ['pack-a', 'pack-b'], 'only-b': ['pack-a', 'pack-b'] });
+  });
+
+  it('a failed install gives back what no pack held: the owner\'s own copy as it was, and one that comes with Recued', async () => {
+    writeFileSync(join(dir, 'shipped.json'), JSON.stringify(recipeDef('shipped')));
+    recipeStore = createRecipeStore(dir, db);
+    const written = { ...recipeDef('mine'), version: 7, metadata: { ...recipeDef('mine').metadata, name: 'What I wrote' } } as RecipeDefinition;
+    recipeStore.save(written, 'kitchen', 'inline', 100);
+    const before = recipeStore.getStored('mine');
+    const deleted: string[] = [];
+    recipeStore.addOnDeleted!((id) => deleted.push(id));
+    const rows = ['mine', 'shipped'].map((id) => resolvedRow(id));
+    const install = (...more: BulkPackInstallRecipe[]) => installBulkPackOnServer(buildInput([...rows, ...more]), ALL_PERMS, { recipeStore });
+
+    expect((await install(resolvedRow('bad-recipe', 1, /* badShape */ true))).ok).toBe(false);
+    expect(recipeStore.listStored()).toEqual([before]);
+    expect(recipeStore.getBundled('shipped')).not.toBeNull();
+    expect(deleted).not.toContain('mine');
+
+    // Without the bad one the pack holds both, and an update of it that fails changes nothing.
+    expect((await install()).ok).toBe(true);
+    const held = recipeStore.listStored();
+    expect(held.map((row) => row.pack_slug)).toEqual(['personal-crm-foundation', 'personal-crm-foundation']);
+    expect((await install(resolvedRow('bad-recipe', 1, /* badShape */ true))).ok).toBe(false);
+    expect(recipeStore.listStored().map((row) => [row.recipe_id, row.pack_slug]).sort()).toEqual(held.map((row) => [row.recipe_id, row.pack_slug]).sort());
+    expect(recipeStore.ownCopy!('mine')).toMatchObject({ publisher_id: 'kitchen', version: 7 });
   });
 
   it('rejects on permission denial without touching the store', async () => {

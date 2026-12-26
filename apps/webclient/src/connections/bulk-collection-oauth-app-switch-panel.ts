@@ -2,7 +2,7 @@
  * No tokens enter batch state, and recovery never resumes unstarted writes. */
 import { OAUTH_APP_ID, savedOAuthAppsForIssuer, type AuthenticationCollectionPlatform,
   type OAuthAppConfigSnapshot, type SavedOAuthApp } from '@recued/contracts';
-import { escapeHtml as e } from '@recued/ui-shared';
+import { escapeHtml as e, counted } from '@recued/ui-shared';
 import { createCollectionOAuthAppSwitchPanel } from './collection-oauth-app-switch-panel.js';
 import type { ManagedOAuthCaller } from '../settings/managed-oauth-panel.js';
 import type { AccountsOAuthEnv } from './accounts-lane-panel.js';
@@ -75,7 +75,7 @@ export const createBulkCollectionOAuthAppSwitchPanel = (deps: {
     }).length;
     footer.innerHTML = (error ? '<p role="alert">' + e(error) + '</p>' : '') + (storageWarning ? '<p role="status">' + e(storageWarning) + '</p>' : '')
       + (loading ? '<p role="status">Reading accounts and saved apps…</p>' : '')
-      + (phase === 'review' ? '<p role="status">' + count + ' sign-in groups ready; ' + switched + ' switched. Failed checks keep their saved app.</p>'
+      + (phase === 'review' ? '<p role="status">' + counted(count, 'sign-in group') + ' ready; ' + switched + ' switched. Failed checks keep their saved app.</p>'
         + (stopped ? '<p>Stopped. Remaining groups were not applied. You can explicitly apply verified groups later while their reviews are valid.</p>' : '')
         + button('apply', 'Apply verified groups (' + count + ')', busy() || count === 0)
         + button('status', 'Check switch results', busy() || !history.size)

@@ -69,6 +69,7 @@ import {
   PACKS_DIALOG_ERROR_ATTR,
   PACKS_DIALOG_INSTALL_BTN_ATTR,
   PACKS_DIALOG_PERMISSION_ATTR,
+  PACKS_DIALOG_TECHNICAL_ATTR,
   PACKS_DIALOG_OPERATION_DIFF_ATTR,
   PACKS_DIALOG_OPERATION_DIFF_ITEM_ATTR,
   PACKS_DIALOG_OWNER_OPERATION_REVIEW_ATTR,
@@ -650,7 +651,7 @@ describe('D-145 PA10 follow-on — row rendering', () => {
     )!;
     const text = collectTextContent(declares);
     expect(text).toContain('2 recipes');
-    expect(text).toContain('1 body content');
+    expect(text).toContain('1 kind of text it may read');
   });
 });
 
@@ -669,7 +670,9 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     expect(dialog!.getAttribute(PACKS_DIALOG_SLUG_ATTR)).toBe('test-pack');
   });
 
-  it('dialog renders required permission as checked + disabled', async () => {
+  // Pressing Install is that permission, so the page asks for nothing: it stood there as
+  // "install_bulk_pack (always required)", a ticked box nobody could untick.
+  it('a pack that needs nothing but its install is asked nothing, and the code is still named in the fold', async () => {
     const { host, mount } = setupMount([
       baseEntry({
         manifest: baseManifest({ requires: ['install_bulk_pack'] }),
@@ -678,14 +681,37 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     ]);
     await mount.whenLoaded();
     mount.clickInstall('test-pack');
-    const requiredCheckbox = findByAttrValue(
-      host,
-      PACKS_DIALOG_PERMISSION_ATTR,
-      'install_bulk_pack',
-    );
-    expect(requiredCheckbox).not.toBeNull();
-    expect(requiredCheckbox!.checked).toBe(true);
-    expect(requiredCheckbox!.disabled).toBe(true);
+    expect(findByAttr(host, PACKS_DIALOG_PERMISSION_ATTR)).toBeNull();
+    expect(collectTextContent(findByAttr(host, PACKS_DIALOG_ATTR)!)).not.toContain('This Pack needs:');
+    const fold = findByAttr(host, PACKS_DIALOG_TECHNICAL_ATTR)!;
+    expect(fold.tagName).toBe('DETAILS');
+    expect(fold.hasAttribute('open')).toBe(false);
+    expect(collectTextContent(fold)).toContain('Permissions: install_bulk_pack');
+    expect(mount.getDialogPermissions().has('install_bulk_pack')).toBe(true);
+  });
+
+  it('names what it brings and asks for in words, with the codes in the fold alone', async () => {
+    const requires = ['install_bulk_pack', 'notification_send', 'read_connection_hubspot'];
+    const { host, mount } = setupMount([
+      baseEntry({
+        manifest: baseManifest({ requires, recipes: [{ slug: 'reconcile-meeting-outcomes-minutes', version: 3 }] }),
+        requires,
+        recipe_count: 1,
+      }),
+    ]);
+    await mount.whenLoaded();
+    mount.clickInstall('test-pack');
+    const dialog = findByAttr(host, PACKS_DIALOG_ATTR)!;
+    const labels = flattenChildren(dialog).filter((element) => element.className === 'packs-dialog-perm-label');
+    expect(labels.map((label) => label.textContent)).toEqual(['Send notifications', 'Read your HubSpot connection']);
+    const recipes = flattenChildren(dialog).find((element) => element.className === 'packs-dialog-list')!;
+    expect(recipes.children.map((row) => row.textContent)).toEqual(['Reconcile meeting outcomes minutes']);
+    expect(collectTextContent(dialog)).toContain('Will install 1 recipe:');
+    const fold = findByAttr(dialog, PACKS_DIALOG_TECHNICAL_ATTR)!;
+    expect(collectTextContent(fold)).toContain('Recipes: reconcile-meeting-outcomes-minutes (v3)');
+    expect(collectTextContent(fold)).toContain('Permissions: install_bulk_pack, notification_send, read_connection_hubspot');
+    const codes = /install_bulk_pack|notification_send|read_connection|reconcile-meeting|\(v3\)/g;
+    expect(collectTextContent(dialog).match(codes)).toEqual(collectTextContent(fold).match(codes));
   });
 
   it('dialog renders manifest.requires[] permissions as checked', async () => {
@@ -755,9 +781,7 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     mount.clickInstall('test-pack');
     const grant = findByAttr(host, PACKS_DIALOG_BODY_GRANT_ATTR);
     expect(grant).not.toBeNull();
-    expect(grant!.textContent).toBe(
-      'data.contact.engagements.body_content',
-    );
+    expect(grant!.textContent).toBe('What your emails, meeting notes and call notes with your contacts say');
   });
 
   it('dialog has role=region + aria-labelledby (MINOR 6 fold)', async () => {
@@ -981,15 +1005,15 @@ describe('D-145 PA10 follow-on — install dialog', () => {
         ['acme.users.get_available_account_providers', null],
       ]);
     const copy = collectTextContent(diff!);
-    expect(copy).toContain('Operations you set rules for');
-    expect(copy).toContain('acme.deal.archive — removed. Your rule (approval Always) is kept but does nothing, unless it comes back.');
-    expect(copy).toContain('acme.deal.create — changed (Write · Ask → Destructive · Always). Your rule (risk Admin) still applies.');
+    expect(copy).toContain('Actions you set rules for');
+    expect(copy).toContain('Archive deal (acme.deal.archive) — removed. Your rule (approval Always) is kept but does nothing, unless it comes back.');
+    expect(copy).toContain('Create deal (acme.deal.create) — changed (Write · Ask → Destructive · Always). Your rule (risk Admin) still applies.');
     expect(copy).toContain('Added (1)');
-    expect(copy).toContain('acme.users.get_account_providers — Read · Never');
-    expect(copy).toContain('acme.note.read — definition changed, same risk and approval');
+    expect(copy).toContain('Get account providers users (acme.users.get_account_providers) — Read · Never');
+    expect(copy).toContain('Read note (acme.note.read) — definition changed, same risk and approval');
     expect(copy).toContain('Removed (1)');
     expect(copy).toContain('7 unchanged.');
-    expect(copy).toContain('A renamed operation shows as removed and added');
+    expect(copy).toContain('A renamed action shows as removed and added');
     // The D-211 card would say the same thing twice.
     expect(findByAttr(host, PACKS_DIALOG_OWNER_OPERATION_REVIEW_ATTR)).toBeNull();
   });

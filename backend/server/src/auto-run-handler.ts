@@ -19,6 +19,8 @@
  *  server, so a pre-boot call sees `null` live fields instead of a reference
  *  error (same posture as the `/status` page's `buildSummary`). */
 
+import { createHash } from 'node:crypto';
+import { canonicalJsonString } from '@recued/recipes';
 import {
   RpcError,
   type AutoRunStatusEntry,
@@ -107,7 +109,16 @@ const buildEntry = (
   const circuit = dish_id !== null ? deps.circuitStore.get(dish_id) : null;
   const live = dish_id !== null ? deps.getHandle()?.roster.get(dish_id) : undefined;
   const reviewed = dish_id !== null ? deps.preapprovalStatus?.(dish_id) : null;
+  // A healthy tick can move the next check while a review is open. Bind
+  // only material inputs, including both sources a re-arm would clear.
+  const switchedOn = dish_id !== null && deps.settingsStore.isEnabled(dish_id);
+  const switch_revision = dish && createHash('sha256').update(canonicalJsonString({
+    dish, switchedOn, reviewed, circuit, version: row.recipe.version, timer: row.recipe.auto_run,
+    failures: live?.consecutive_failures ?? circuit?.consecutive_failures ?? 0,
+    tripped: live?.auto_disabled ?? circuit?.auto_disabled ?? false,
+  })).digest('hex');
   return {
+    ...(switch_revision && { switch_revision }),
     recipe_id,
     publisher_id: row.publisher_id,
     dish_id,
@@ -115,7 +126,7 @@ const buildEntry = (
     recipe_name: row.recipe.metadata?.name ?? null,
     interval_ms: row.recipe.auto_run!.interval_ms,
     dynamic: row.recipe.auto_run!.dynamic ?? false,
-    enabled: dish_id === null ? false : reviewed?.enabled ?? deps.settingsStore.isEnabled(dish_id),
+    enabled: reviewed?.enabled ?? switchedOn,
     ...(reviewed?.lifecycle_revision !== undefined ? { lifecycle_revision: reviewed.lifecycle_revision } : {}),
     ...(reviewed?.preapproval ? { preapproval: reviewed.preapproval } : {}),
     config_overlay: dish?.config_overlay ?? {},
@@ -149,7 +160,7 @@ export const listAutoRun = (
 
 export const updateAutoRun = async (
   deps: AutoRunRpcDeps,
-  body: { dish_id?: unknown; recipe_id?: unknown; enabled?: unknown; config_overlay?: unknown },
+  body: { dish_id?: unknown; recipe_id?: unknown; enabled?: unknown; config_overlay?: unknown; expected_switch_revision?: unknown },
 ): Promise<{ entry: AutoRunStatusEntry; webhook_doors?: DishWebhookDoorChange[] }> => {
   if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
     throw new RpcError('bad_request', 'enabled must be a boolean', 400);
@@ -159,6 +170,12 @@ export const updateAutoRun = async (
     throw new RpcError('bad_request', 'config_overlay must be an object', 400);
   }
   const overlay = body.config_overlay as Record<string, unknown> | undefined;
+
+  const expected = body.expected_switch_revision;
+  if (expected !== undefined && (typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)
+      || typeof body.dish_id !== 'string' || !body.dish_id || body.recipe_id !== undefined || body.enabled === undefined)) {
+    throw new RpcError('bad_request', 'A timer review requires a dish, a switch value and a valid revision.', 400);
+  }
 
   // The dish: named, or the recipe's main one.
   let dish: Dish;
@@ -196,6 +213,11 @@ export const updateAutoRun = async (
   }
 
   if (body.enabled !== undefined) {
+    // No await between comparing the reviewed state and the switch/circuit writes.
+    if (expected !== undefined && (!dish.enabled || (dish.ai_automation?.switched_over && dish.ai_automation.paused)
+        || buildEntry(deps, row, dish).switch_revision !== expected)) {
+      throw new RpcError('conflict', 'The dish or timer changed. Refresh and review the timer again.', 409);
+    }
     deps.settingsStore.setEnabled(dish.dish_id, dish.recipe_id, body.enabled);
     if (body.enabled) {
       // Re-arming clears any tripped circuit — "turn it on" must mean it

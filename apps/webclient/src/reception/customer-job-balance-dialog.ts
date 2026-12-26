@@ -1,5 +1,6 @@
-import type {
-  Conn, CustomerJobBalanceIssued, CustomerJobBalancePreview, CustomerJobBalanceRequest, ServerRpcRegistry,
+import {
+  customerDayText, exactAmountText,
+  type Conn, type CustomerJobBalanceIssued, type CustomerJobBalancePreview, type CustomerJobBalanceRequest, type ServerRpcRegistry,
 } from '@recued/contracts';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
@@ -35,11 +36,11 @@ export const createCustomerJobBalanceDialog = (doc: Document, conn: CustomerJobB
         description.textContent = 'Review the invoice for the remaining amount in the customer’s accepted quote.';
         const fields = [
           ['Invoice reference', value.invoice_ref],
-          ['Amount', value.amount + ' ' + value.currency],
-          ['Net', value.net + ' ' + value.currency],
-          ['Included VAT', value.vat_amount + ' ' + value.currency],
-          ['Issue date', value.issued_on],
-          ['Due date', value.due_on],
+          ['Amount', exactAmountText(value.amount, value.currency)],
+          ['Net', exactAmountText(value.net, value.currency)],
+          ['Included VAT', exactAmountText(value.vat_amount, value.currency)],
+          ['Issue date', customerDayText(value.issued_on)],
+          ['Due date', customerDayText(value.due_on)],
         ];
         summary.replaceChildren();
         for (const [label, amount] of fields) {

@@ -22,10 +22,10 @@ export const readPromptRepeat = (expression: string): ReturnType<typeof defaults
   if (parts[4] === '1-5') return { ...result, frequency: 'weekdays', clock, selectedWeekdays: ['1', '2', '3', '4', '5'] };
   const days = new Set<number>();
   for (const term of parts[4]!.split(',')) {
-    if (!/^[0-6](?:-[0-6])?$/.test(term)) return result;
+    if (!/^[0-7](?:-[0-7])?$/.test(term)) return result;
     const [first, last = first] = term.split('-').map(Number);
     if (first! > last!) return result;
-    for (let day = first!; day <= last!; day++) days.add(day);
+    for (let day = first!; day <= last!; day++) days.add(day % 7); // Sunday is 0 or 7.
   }
   const selectedWeekdays = [...days].sort().map(String);
   return { ...result, frequency: selectedWeekdays.length === 1 ? 'weekly' : 'selected_days', clock,

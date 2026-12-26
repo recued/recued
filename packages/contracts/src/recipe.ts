@@ -723,6 +723,10 @@ export interface ResolvedFilterDescriptor {
  *  authored discriminator is `filter`; `record_fields` metadata only when it
  *  is `record_fields`. */
 export type ResolvedOutputSection = {
+  /** How much of the list this section contains. Kept off the step's data, including for a bare array. */
+  list_note?: string;
+  /** The box the owner can change to see more rows. Never an instruction for a public visitor. */
+  list_setting?: string;
   type: string;
   data: unknown;
   label?: string;
@@ -788,6 +792,42 @@ export interface RecipeOutput {
    *  FIRES (`exchange`); the alternatives live in one block so result-XOR-fire
    *  is structural rather than a rule an author must remember. */
   exchange?: RecipeExchangeOutput;
+  /** D-419 §5.2 — the numbers it gives for a goal to follow, beside what it renders. */
+  measures?: RecipeMeasure[];
+}
+
+/** The most numbers one recipe gives. */
+export const RECIPE_MEASURES_MAX = 8;
+export const RECIPE_MEASURE_LABEL_MAX = 80;
+export const RECIPE_MEASURE_NOT_COUNTED_MAX = 200;
+
+/** D-419 §5.2 — one number of a recipe that a goal can follow: the value itself, where a rendered block holds text made
+ *  of it ("USD 7200"), which nothing can compare. A goal takes it only from a recipe proven to read and nothing else,
+ *  with no AI step deciding it (`goal-number.ts`). */
+export interface RecipeMeasure {
+  /** What it is, in the owner's words ("Still owed"): how a goal names it, so each of a recipe's differs. */
+  label: string;
+  /** One `{{step.…}}` ref to a number, or to a decimal as Records gives one ("7200.0000"). */
+  value: string;
+  /** What it is counted in: text ("EUR", "%"), or one ref to it. */
+  unit?: string;
+  /** Whether everything the number counts was read: one ref to true or false, or `true` where a read can only be whole.
+   *  ⛔ A number that is not complete is never taken as a reading. */
+  complete: string | true;
+  /** What this run's number leaves out, as a sentence for the owner ("Invoices in other currencies are not counted: 2."):
+   *  one ref to text, empty when it leaves nothing out. A goal says it wherever it says the number. */
+  not_counted?: string;
+  /** The setting that takes the goal's own date, so a number "by 31 January" and its goal cannot name two days. */
+  date_setting?: string;
+}
+
+/** A measure as a finished run gave it. `value` is null when the ref held no number. */
+export interface ResolvedRecipeMeasure {
+  label: string;
+  value: number | null;
+  unit?: string;
+  complete: boolean;
+  not_counted?: string;
 }
 
 /** D-232 § 19.3 — "output to exchange store and fire".
@@ -952,6 +992,10 @@ export interface RecipeMetadata {
    *  opens). Honored for recued-core's recipes and the owner's Kitchen copies of them, never a third
    *  party's, whose writes could race; one that may ask the owner still asks one at a time. */
   concurrency_safe?: boolean;
+  /** The currency the recipe's amounts are in: a code (`EUR`), or one reference to it (`{{step.currency}}`), read when an amount
+   *  is written. `:currency` in a text, and every money column and card that names no currency of its own, use it. When the
+   *  reference has no answer, amounts have no sign. Absent: US dollars. */
+  currency?: string;
   /** Wall-clock execution budget in milliseconds. When set, the engine
    *  aborts the run with RECIPE_BUDGET_EXCEEDED if the recipe hasn't
    *  completed within this many ms of start. Approval waits are excluded
@@ -1324,7 +1368,7 @@ export interface RecipeDefinition {
    *  carries the why-trail alongside the what. */
   provenance?: boolean;
   /** D-120 Phase 4 — staged-trust permission requests. Recipes that
-   *  reference `{{data.memory.*}}` (or its `data.audit.*` alias)
+   *  reference `{{data.memory.*}}`
    *  must declare `requires: ['read_memory']` so the install dialog
    *  can surface the permission for explicit user approval. Same
    *  pattern as vault scoping — default-deny; the validator hard-

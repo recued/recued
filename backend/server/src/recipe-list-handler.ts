@@ -35,16 +35,18 @@
 const isKernelRecipe = (recipe: { metadata?: { author?: string } } | undefined): boolean =>
   recipe?.metadata?.author === 'recued';
 
+import { extractVariableDefault, stepsLeftOut } from '@recued/engine';
 import { hashRecipe } from '@recued/recipes';
 
 import {
-  buildPackOperationIndex,
+  RpcError,
   deriveRecipeTargeting,
   isProvablyReadOnly,
   recipeSpendsPerRun,
   recipeConsumedEnrichments,
   recipeMailboxSettings,
   recipeBrowserSettings,
+  recipeProjectSettings,
   recipeNotificationChannels,
   recipeRequiredConnections,
   spreadsheetImportOf,
@@ -53,9 +55,9 @@ import {
   type ConnectionKind,
   type MailboxSetting,
   type BrowserSetting,
+  type ProjectSetting,
   type RecipeDefinition,
   type PackOperationIndex,
-  type RecordsUsagePack,
   type SpreadsheetImportDeclaration,
 } from '@recued/contracts';
 import {
@@ -66,11 +68,12 @@ import {
 import type { RecipeStore } from './recipe-store.js';
 import type { WsClient } from './ws-server.js';
 import { createListPager, readListPageRequest } from './list-pager.js';
-import { packCatalogRefs } from './pack-catalog-refs.js';
+import { readPackOperations, type PackOperationSource } from './pack-operation-source.js';
 
 export interface RecipeListHandlerDeps {
   store: RecipeStore;
-  /** The installed pack roster, for the `provably_read_only` projection.
+  /** The operations of the packs this server ships and has installed, for the `provably_read_only` and `spends_per_run`
+   *  projections.
    *
    *  ⛔ WHY THE SERVER DECIDES THIS AND NOT THE CLIENT. The webclient used to
    *  answer it by walking each recipe's steps against a roster built from
@@ -84,7 +87,7 @@ export interface RecipeListHandlerDeps {
    *
    *  Optional: a server without it projects `undefined` and the client keeps
    *  its own full-body answer. */
-  packRoster?: () => readonly RecordsUsagePack[];
+  packOperations?: PackOperationSource;
   /** Epoch ms — the server process's startup time. Used as the
    *  fallback `installed_at` for bundled recipes that don't track
    *  their own first-seen time. */
@@ -123,6 +126,7 @@ const projections = (
   consumed_enrichments: string[];
   mailbox_settings?: MailboxSetting[];
   browser_settings?: BrowserSetting[];
+  project_settings?: ProjectSetting[];
   run_context_targets?: string[];
 } => ({
   ...((): { run_context_targets?: string[] } => {
@@ -133,7 +137,7 @@ const projections = (
   ...(ops === null ? {} : { provably_read_only: isProvablyReadOnly(recipe as never, ops) }),
   // The cost half of the unprompted-run gate, always projected. A kernel op id,
   // or its lowered backing ingredient, names itself; a pack op marked
-  // `spends_per_call` is found through the roster when one is wired.
+  // `spends_per_call` is found through the packs' operations when they are wired.
   spends_per_run: recipeSpendsPerRun(recipe as never, ops ?? undefined),
   // D-292 — judged HERE, on the body with its steps: the guided import's safety
   // check (its preview switch reaches `dry_run`) reads exactly what `listView`
@@ -166,6 +170,12 @@ const projections = (
   ...((): { browser_settings?: BrowserSetting[] } => {
     const settings = recipeBrowserSettings(recipe);
     return settings.length === 0 ? {} : { browser_settings: settings };
+  })(),
+  // The settings that name one of the owner's projects, or several: the settings forms offer the projects by
+  // title for each. Left off a recipe with none, as mailbox settings are.
+  ...((): { project_settings?: ProjectSetting[] } => {
+    const settings = recipeProjectSettings(recipe);
+    return settings.length === 0 ? {} : { project_settings: settings };
   })(),
 });
 
@@ -219,27 +229,15 @@ const bundledEntry = (
   };
 };
 
-/** One request's read of the roster: the packs, and which pack each catalog
- *  belongs to. The catalogs are what let the proof read an INSTALLED recipe,
- *  whose pack ops install lowered onto them (`pack-catalog-refs.ts`). Read
- *  once per request, BEFORE any paging, because naming a Records catalog is a
- *  digest and the pager's compute is synchronous. */
-interface RosterRead {
-  packs: readonly RecordsUsagePack[];
-  catalogs: ReadonlyMap<string, string>;
-}
+/** One request's read of the packs, and the op index it builds. Read once per
+ *  request, BEFORE any paging, because naming a Records catalog is a digest and
+ *  the pager's compute is synchronous. ⛔ BUILT ONCE FOR A LIST, NEVER PER
+ *  RECIPE: a source checkout has ~26k operations, and the webclient's own note
+ *  records that walking them once per recipe cost ~58s of a one-minute sweep. */
+type OperationsRead = (() => PackOperationIndex) | null;
 
-const readRoster = async (deps: RecipeListHandlerDeps): Promise<RosterRead | null> => {
-  if (deps.packRoster === undefined) return null;
-  const packs = deps.packRoster();
-  return { packs, catalogs: await packCatalogRefs(packs) };
-};
-
-/** The op index for one build. ⛔ BUILT ONCE, NEVER PER RECIPE: the roster is
- *  ~26k operations, and the webclient's own note records that walking it once
- *  per recipe cost ~58s of a one-minute sweep. */
-const opsFor = (roster: RosterRead | null): PackOperationIndex | null =>
-  roster === null ? null : buildPackOperationIndex(roster.packs, roster.catalogs);
+const readOperations = async (deps: RecipeListHandlerDeps): Promise<OperationsRead> =>
+  deps.packOperations === undefined ? null : readPackOperations(deps.packOperations);
 
 /** D-119 — `recipe.get`: ONE recipe by id, in the same entry shape
  *  `recipe.list` returns.
@@ -273,7 +271,7 @@ export const getServerRecipe = async (
 ): Promise<{ recipe: FullEntry | null }> => {
   const id = typeof recipe_id === 'string' ? recipe_id.trim() : '';
   if (id === '') return { recipe: null };
-  const ops = opsFor(await readRoster(deps));
+  const ops = (await readOperations(deps))?.() ?? null;
   for (const row of deps.store.listStored()) {
     if (row.recipe_id !== id) continue;
     return { recipe: storedEntry(row, ops) };
@@ -283,17 +281,24 @@ export const getServerRecipe = async (
   return { recipe: bundledEntry(bundled, deps.serverStartedAt, ops) };
 };
 
+/** D-321 C2 (2026-12-24) — the steps these settings leave out, read off the copy a run by this id runs. A setting the form
+ *  does not give has its default, as in the run. */
+export const leftOutBy = (recipe: RecipeDefinition, config: Record<string, unknown>): string[] => {
+  const defaults = Object.entries(recipe.variables ?? {}).map(([key, value]) => [key, extractVariableDefault(value)] as const);
+  return stepsLeftOut(recipe, { vault: {}, context: {}, meta: {}, step: {}, config: { ...Object.fromEntries(defaults), ...config } });
+};
+
 export const listServerRecipes = async (
   deps: RecipeListHandlerDeps,
-): Promise<{ recipes: ListEntry[] }> => buildRecipeList(deps, await readRoster(deps));
+): Promise<{ recipes: ListEntry[] }> => buildRecipeList(deps, await readOperations(deps));
 
 const buildRecipeList = (
   deps: RecipeListHandlerDeps,
-  roster: RosterRead | null,
+  operations: OperationsRead,
 ): { recipes: ListEntry[] } => {
   const seen = new Set<string>();
   const out: FullEntry[] = [];
-  const ops = opsFor(roster);
+  const ops = operations?.() ?? null;
 
   // SQLite-stored (pair-sync / imported) wins on conflict — those are
   // the user's chosen versions, bundled is the fallback.
@@ -347,12 +352,20 @@ export const makeRecipeListHandlers = (
       // neither gets the whole list, unchanged. See `list-pager.ts`.
       'recipe.list': async (args) => {
         const request = readListPageRequest('recipe.list', args);
-        const roster = await readRoster(deps);
-        if (request === null) return buildRecipeList(deps, roster);
-        const page = pager.page(request, () => buildRecipeList(deps, roster).recipes);
+        const operations = await readOperations(deps);
+        if (request === null) return buildRecipeList(deps, operations);
+        const page = pager.page(request, () => buildRecipeList(deps, operations).recipes);
         return { recipes: page.items, next_cursor: page.next_cursor, total: page.total };
       },
-      'recipe.get': async (args) => getServerRecipe(deps, args.recipe_id),
+      'recipe.get': async (args) => {
+        const { config } = args;
+        if (config !== undefined && (config === null || typeof config !== 'object' || Array.isArray(config))) {
+          throw new RpcError('bad_request', 'recipe.get: config, when present, must be an object');
+        }
+        const found = await getServerRecipe(deps, args.recipe_id);
+        if (config === undefined || found.recipe === null) return found;
+        return { ...found, steps_left_out: leftOutBy(found.recipe.recipe, config) };
+      },
     },
   };
 };

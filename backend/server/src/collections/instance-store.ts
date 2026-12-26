@@ -186,6 +186,10 @@ export interface CollectionInstanceStore {
     slug: string,
     from: number | 'all',
   ): CollectionInstanceRecord | null;
+  /** 2026-12-24 — a mailbox over IMAP or at Outlook reads its Sent folder too from its next start (`config.sent_mail`), added
+   *  at `since` (epoch ms, `config.sent_mail_since`). Written in place; `upsert` keeps both, as it keeps where its history
+   *  starts. */
+  updateSentMail?(platform: CollectionPlatform, slug: string, since: number): CollectionInstanceRecord | null;
   /** D-124 Phase 2.1 — flip `backfill_complete` to true. Idempotent —
    *  adapters call this once at their cursor-stable-persist site, and a
    *  second call after restart (where the cursor is already stable) is
@@ -242,12 +246,14 @@ export const isCollectionRelist = (value: unknown): value is CollectionRelist =>
 
 /** ⛔ D-403 — the config keys only their own narrow writers change on a row that exists: the sync start
  *  date (`updateSyncFrom`) and the re-list (`updateRelist`); and D-413's first read, its pause
- *  (`updateFirstReadPaused`) and when it began (`updateFirstReadStartedAt`); and where its history starts (`history_from`,
- *  set at enrolment, moved only further back by its own setter). A whole-row copy is made from a read taken
+ *  (`updateFirstReadPaused`) and when it began (`updateFirstReadStartedAt`); where its history starts (`history_from`,
+ *  set at enrolment, moved only further back by its own setter); and whether a mailbox's Sent folder comes in too, and
+ *  since when (`sent_mail`, `sent_mail_since`, `updateSentMail`). A whole-row copy is made from a read taken
  *  before an await (calendar Re-sync probes between its read and its write; `collection.calendar.update`
  *  takes any config key), so writing its config as it was read would undo a purge's start date made
  *  meanwhile, and the purged copies would come back with the next listing. */
-export const OWNER_HELD_CONFIG_KEYS = ['sync_from', 'relist', 'first_read_paused', 'first_read_started_at', 'history_from'] as const;
+export const OWNER_HELD_CONFIG_KEYS = ['sync_from', 'relist', 'first_read_paused', 'first_read_started_at', 'history_from', 'sent_mail',
+  'sent_mail_since'] as const;
 
 /** The config an upsert writes: the one given, with each owner-held key as the stored row has it (or
  *  without it, for a row that has none). A row's creation sets them as given (D-413 slice 3: a mailbox is enrolled
@@ -373,6 +379,12 @@ export const createInstanceStore = (
   const updateHistoryFromStmt = db.prepare(`
     UPDATE ${TABLE}
        SET config_json = json_set(config_json, '$.history_from', json(@from)),
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
+  const updateSentMailStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = json_set(config_json, '$.sent_mail', json('true'), '$.sent_mail_since', @since),
            updated_at  = @updated_at
      WHERE platform = @platform AND slug = @slug
   `);
@@ -523,6 +535,13 @@ export const createInstanceStore = (
       if (from !== 'all' && (!Number.isSafeInteger(from) || from <= 0)) throw new RangeError('updateHistoryFrom: from must be an epoch ms or "all"');
       return db.transaction(() => {
         const res = updateHistoryFromStmt.run({ platform, slug, from: JSON.stringify(from), updated_at: now() });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateSentMail(platform, slug, since) {
+      return db.transaction(() => {
+        const res = updateSentMailStmt.run({ platform, slug, since, updated_at: now() });
         if (res.changes === 0) return null;
         const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
       }).immediate();

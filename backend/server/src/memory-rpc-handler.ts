@@ -686,6 +686,21 @@ export const handleMemoryCreate = async (
   if (typeof args.kind !== 'string' || args.kind.trim().length === 0) {
     throw new RpcError('bad_request', 'memory.create requires a non-empty kind', 400);
   }
+  if (args.note_request_id !== undefined) {
+    // This opt-in path is limited to the plain text note editor.
+    const { summary, body, note_request_id } = args;
+    if (args.kind !== 'note' || typeof summary !== 'string' || !summary.trim() || summary.length > 120 ||
+        typeof body !== 'string' || !body.trim() || body.length > 4000 ||
+        typeof note_request_id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(note_request_id) ||
+        Object.keys(args).some(k => !['kind','summary','body','note_request_id'].includes(k))) {
+      throw new RpcError('bad_request', 'Check this note and its save request ID.', 400);
+    }
+    if (!deps.userMemoryStore.createNoteOnce) throw new RpcError('not_configured', 'This server cannot verify a note retry.', 501);
+    const saved = await deps.userMemoryStore.createNoteOnce(note_request_id, summary, body);
+    if (!saved) throw new RpcError('conflict', 'The saved note changed or was removed. Check Memory.', 409);
+    if (saved.created) emitMemoryUser(deps.bus, saved.memory_id);
+    return { memory_id: saved.memory_id, provenance_edges_written: 0 };
+  }
 
   const input: UserMemoryCreateInput = { kind: args.kind };
   const summary = coerceOptionalString(args.summary);

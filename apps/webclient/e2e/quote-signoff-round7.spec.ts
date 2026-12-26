@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { openSignoffRequestDetails, selectSignoffView } from './helpers/signoff-request.js';
 import type {} from './harness/quote-signoff-harness.js';
 
 declare global {
@@ -173,7 +173,7 @@ test.describe('3. Phone preparation errors', () => {
       await controls.prepare.click();
       const error = page.getByRole('status').filter({ hasText: 'Fixture preview unavailable. Try again.' });
       await expect(error).toBeFocused(); await expect(controls.prepare).toBeEnabled();
-      const box = (await error.boundingBox())!; expect(box.y).toBeGreaterThanOrEqual(0); expect(box.y + box.height).toBeLessThanOrEqual(844);
+      await expect(error).toBeInViewport({ ratio: 0.95 });
       await expect(page.getByLabel('Complete scope shown to the customer', { exact: true })).toHaveValue('Three drawings and final PDF delivery.');
       await expect(page.getByLabel('Invoice reference', { exact: true })).toHaveValue('INV-NEW');
       if (retainedLink) {
@@ -201,6 +201,7 @@ test.describe('4. Completion read feedback', () => {
   test('a successful read cannot erase an action failure', async ({ page }) => {
     await publish(page, 'completion');
     await page.evaluate(() => window.__quoteSignoff.failCompletion(true));
+    await openSignoffRequestDetails(page.locator('[data-completion-history] article').first());
     await page.getByRole('button', { name: 'Cancel completion request', exact: true }).click();
     const action = page.locator('[data-signoff-completions] > p[role=status]').first();
     await expect(action).toHaveText('Completion unavailable. Try again.');
@@ -237,7 +238,7 @@ test.describe('5. Receipt snapshots', () => {
     await expect.poll(() => content.innerText()).toBe(before);
     await expect(view.getByRole('button', { name: 'Download receipt', exact: true })).toBeEnabled();
     await page.evaluate(() => { window.__quoteSignoff.failReceipt(true); window.__quoteSignoff.release(); });
-    await expect(view.getByRole('status')).toContainText('Receipt unavailable. Try again. Showing snapshot captured');
+    await expect(view.getByRole('status')).toContainText('Receipt unavailable. Try again. Showing it as of');
     await expect.poll(() => content.innerText()).toBe(before);
     expect(await readReceiptDownload(page, view)).toBe(html);
     await view.getByRole('button', { name: 'Print / save PDF', exact: true }).click();
@@ -255,7 +256,7 @@ test.describe('5. Receipt snapshots', () => {
     await page.evaluate(mode => window.__quoteSignoff.receiptMode(mode), mode);
     await view.getByRole('button', { name: 'Refresh receipt', exact: true }).click();
     await expect(view.getByRole('button', { name: 'Refresh receipt', exact: true })).toBeEnabled();
-    await expect(view.getByRole('status')).toContainText('Showing snapshot captured');
+    await expect(view.getByRole('status')).toContainText('Showing it as of');
     await expect.poll(() => content.innerText()).toBe(before);
     await expect(view.getByRole('button', { name: 'Download receipt', exact: true })).toBeEnabled();
     await view.getByRole('button', { name: 'Close receipt', exact: true }).click(); await expect(view).toBeHidden();
@@ -365,6 +366,7 @@ test.describe('6. Native customer reply selection', () => {
     test(kind + ' respects newer editing while a history read is pending', async ({ page }) => {
       const pre = await reply(page, kind); await dragStart(page, pre); await page.mouse.up();
       const original = (await pre.elementHandle())!; await deferHistory(page, kind);
+      await selectSignoffView(page, 'Quote requests');
       const creation = page.locator('[data-signoff-create]');
       if (!await creation.evaluate(node => (node as HTMLDetailsElement).open)) await creation.locator('summary').first().click();
       const field = page.getByLabel('Complete scope shown to the customer', { exact: true });

@@ -1,7 +1,7 @@
 import {
-  allDayEventDays, calendarDayMs, DAY_MS, eventSpanIn, localCalendarWeeklySpansForWeeks,
+  allDayEventDays, calendarAlertReminders, calendarDayMs, calendarEventAlerts, calendarLaterDatesWords, DAY_MS, eventSpanIn, localCalendarWeeklySpansForWeeks,
   CALENDAR_EVENT_EDIT_LIMITS,
-  type CalendarEventDetails, type CalendarEventPatch, type CalendarEventRef,
+  type CalendarEventAlertSetting, type CalendarEventDetails, type CalendarEventPatch, type CalendarEventRef,
   type CalendarEventSnapshot, type CalendarEventUpdateRequest,
   type CalendarEventRespondRequest, type CalendarEventRespondResult, type CalendarEventTimeProposal, type CalendarInvitationResponse,
   type CalendarEventDeleteRequest, type CalendarEventDeleteResult,
@@ -39,7 +39,11 @@ const REPEAT = 'data-calendar-event-repeat';
 const SERIES_FIELD = 'data-calendar-series-field';
 type SeriesReschedule = Extract<CalendarLocalSeriesChangeRequest, { action: 'reschedule' }>;
 type SeriesMoveDraft = { target: Omit<SeriesReschedule, 'dates'>; start: string; startChoice: string };
-import { calendarEventDraft, calendarEventPatch, type CalendarEventDraft, type Field } from './calendar-event-draft.js';
+/** 2026-12-24 — an alert being chosen for one date, or for it and every later one (`following`). */
+type SeriesAlertDraft = { target: Omit<Extract<CalendarLocalSeriesChangeRequest, { action: 'alert' }>, 'alert_minutes' | 'following'>;
+  choice: string; following: boolean };
+import { calendarAlertChoice, calendarAlertComes, calendarAlertHint, calendarAlertOptions, calendarAlertSetting, type CalendarAlertEvent } from './calendar-alert-choice.js';
+import { calendarEventDraft, calendarEventPatch, calendarPatchKey, type CalendarEventDraft, type Field } from './calendar-event-draft.js';
 export { calendarEventDraft, calendarEventPatch, type CalendarEventDraft } from './calendar-event-draft.js';
 export interface CalendarEventCallers {
   overlaps?: CalendarOverlapCaller;
@@ -68,11 +72,11 @@ const deletionRangeLabel = (event: CalendarEventDetails): string => {
   try {
     const date = new Intl.DateTimeFormat(undefined, { timeZone: event.timezone, dateStyle: 'short' });
     const sameDay = date.format(event.start_at) === date.format(event.end_at);
-    const first = new Intl.DateTimeFormat(undefined, { timeZone: event.timezone, dateStyle: 'medium', timeStyle: 'long' });
-    const endOptions: Intl.DateTimeFormatOptions = { timeZone: event.timezone, timeStyle: 'long' };
-    if (!sameDay) endOptions.dateStyle = 'medium';
+    const label = (at: number, day: boolean) => new Intl.DateTimeFormat(undefined, { timeZone: event.timezone,
+      ...(day ? { year: 'numeric', month: 'short', day: 'numeric' } as const : {}), hour: 'numeric', minute: '2-digit',
+      ...(at % 60_000 ? { second: '2-digit' } as const : {}), timeZoneName: 'short' }).format(at);
     // Keep both offsets when a range crosses a repeated daylight-saving hour.
-    return first.format(event.start_at) + ' – ' + new Intl.DateTimeFormat(undefined, endOptions).format(event.end_at);
+    return label(event.start_at, true) + ' – ' + label(event.end_at, !sameDay);
   } catch { return timeLabel(event.start_at, event.timezone) + ' – ' + timeLabel(event.end_at, event.timezone); }
 };
 const durationLabel = (event: CalendarEventDetails): string => {
@@ -86,9 +90,13 @@ const durationLabel = (event: CalendarEventDetails): string => {
 const identityMatches = (ref: CalendarEventRef, recordId: string, value: CalendarEventSnapshot): boolean =>
   value?.event?.source_id === ref.source_id && value.event.record_id === recordId
   && value.record?.source_id === ref.source_id && value.record.record_id === recordId;
+/** Whether an event has the alert asked for, and no other. */
+const hasAlert = (event: CalendarEventDetails, setting: CalendarEventAlertSetting): boolean =>
+  calendarAlertChoice(event.alerts) === calendarAlertChoice(calendarEventAlerts({ reminders: calendarAlertReminders(setting) }));
 const confirmsDraft = (before: Pick<CalendarEventSnapshot, 'event' | 'incarnation' | 'occurrence_edit'>, patch: CalendarEventPatch, after: CalendarEventSnapshot): boolean => {
   const wanted = { ...before.event, ...patch };
   return after.incarnation === before.incarnation
+    && (patch.alert_minutes === undefined || hasAlert(after.event, patch.alert_minutes))
     && Boolean(after.occurrence_edit) === Boolean(before.occurrence_edit)
     && (!before.occurrence_edit || after.provider_verified === true)
     && (['calendar_id', 'summary', 'description', 'location', 'start_at', 'end_at', 'timezone', 'is_all_day', 'status', 'is_recurring'] as const)
@@ -125,6 +133,7 @@ export const createCalendarEventSurface = (deps: {
   let seriesReview: {
     request?: CalendarLocalSeriesChangeRequest;
     move?: SeriesMoveDraft;
+    alert?: SeriesAlertDraft;
     datesExpanded?: boolean;
     count: number;
     status: 'review' | 'unconfirmed' | 'refresh';
@@ -299,13 +308,17 @@ export const createCalendarEventSurface = (deps: {
   const openSeriesReview = (action: CalendarLocalSeriesChangeRequest['action']): void => {
     if (!ref || !snapshot?.incarnation || snapshot.event.status === 'cancelled' || !snapshot.local_weekly_series
       || !deps.callers.changeLocalSeries || draft || removed) return;
-    const { series_id, revision, remaining_count, reschedule } = snapshot.local_weekly_series;
+    const { series_id, revision, remaining_count, reschedule, alert } = snapshot.local_weekly_series;
     const target = { ...ref, series_id, expected_incarnation: snapshot.incarnation, expected_version: snapshot.resource_version };
     if (action === 'reschedule') {
       if (!reschedule?.occurrences.length || !zoneAvailable(snapshot.event)) return;
       const { start, startChoice } = calendarEventDraft(snapshot.event);
       seriesReview = { count: remaining_count, status: 'review',
         move: { start, startChoice, target: { ...target, action, expected_series_revision: revision } } };
+    } else if (action === 'alert') {
+      if (!alert || !snapshot.alert) return;
+      seriesReview = { count: alert.count, status: 'review',
+        alert: { choice: calendarAlertChoice(snapshot.event.alerts), following: alert.count > 1, target: { ...target, action } } };
     } else {
       seriesReview = {
         request: action === 'skip' ? { ...target, action } : { ...target, action, expected_series_revision: revision },
@@ -313,7 +326,7 @@ export const createCalendarEventSurface = (deps: {
         status: 'review',
       };
     }
-    clearCopy(); error = ''; notice = ''; repaint(seriesReview.move ? 'series-start' : 'series-close');
+    clearCopy(); error = ''; notice = ''; repaint(seriesReview.move ? 'series-start' : seriesReview.alert ? 'series-alert' : 'series-close');
   };
   const reviewSeriesDates = (): void => {
     const review = seriesReview, move = review?.move;
@@ -346,10 +359,13 @@ export const createCalendarEventSurface = (deps: {
       repaint('series-start');
     }
   };
-  const fieldAllowed = (key: Field): boolean => {
-    const field = key === 'start' || key === 'startChoice' ? 'start_at' : key === 'end' || key === 'endChoice' ? 'end_at' : key;
-    return snapshot?.editable_fields === undefined || snapshot.editable_fields.includes(field);
-  };
+  const fieldAllowed = (key: Field): boolean =>
+    snapshot?.editable_fields === undefined || snapshot.editable_fields.includes(calendarPatchKey(key));
+  /** Who alerts the owner before the open event. Undefined on a server that sends no alerts. */
+  const alertEvent = (): CalendarAlertEvent | undefined => snapshot?.alert && { ...snapshot.alert, is_all_day: snapshot.event.is_all_day };
+  const alertOptions = (choice: string, event: CalendarAlertEvent): string =>
+    calendarAlertOptions(choice, event, calendarAlertChoice(snapshot!.event.alerts) === '')
+      .map(({ value, label, selected }) => `<option value="${e(value)}"${selected ? ' selected' : ''}>${e(label)}</option>`).join('');
   const overlaps = createCalendarOverlapPreview({ call: deps.callers.overlaps, id: 'edit',
     actionAttr: deps.actionAttr, retryAction: 'calendar-event-overlap-retry',
     onBookingChange: () => { updateOverlaps(); timeFinder.invalidate(); } });
@@ -415,7 +431,7 @@ export const createCalendarEventSurface = (deps: {
       }
       const initial = calendarEventDraft(original.event);
       const changed = (Object.keys(initial) as Field[]).filter(key => entry.values.draft[key] !== initial[key]);
-      if (value.editable_fields && changed.some(key => !value.editable_fields!.includes(key === 'start' || key === 'startChoice' ? 'start_at' : key === 'end' || key === 'endChoice' ? 'end_at' : key)))
+      if (value.editable_fields && changed.some(key => !value.editable_fields!.includes(calendarPatchKey(key))))
         throw new Error('Some kept fields can no longer be edited here. Your kept edits are still available to review and copy.');
       snapshot = value; draft = { ...entry.values.draft }; saveNeedsCheck = false; recoveredUncertain = false; error = ''; notice = '';
       checkpoint.begin(original, draft, entry.values.calendarName, entry as CalendarEditEntry); updateOverlaps(); pendingFocus = { key: 'summary' };
@@ -450,8 +466,7 @@ export const createCalendarEventSurface = (deps: {
         pendingFocus = { key: 'comparison-heading' }; return;
       }
       const patch = calendarEventPatch(value.event, wanted).patch, initial = calendarEventDraft(value.event);
-      const fields = patch ? Object.keys(patch) : (Object.keys(initial) as Field[]).filter(key => wanted[key] !== initial[key])
-        .map(key => key === 'start' || key === 'startChoice' ? 'start_at' : key === 'end' || key === 'endChoice' ? 'end_at' : key);
+      const fields = patch ? Object.keys(patch) : (Object.keys(initial) as Field[]).filter(key => wanted[key] !== initial[key]).map(calendarPatchKey);
       if (value.editable_fields && fields.some(key => !value.editable_fields!.includes(key as keyof CalendarEventPatch)))
         throw new Error('Some kept fields can no longer be edited here. Your kept edits are still available to review and copy.');
       const next: CalendarEditEntry = { ...entry, revision: entry.revision + 1, updatedAt: (deps.now ?? Date.now)(), status: 'editing',
@@ -553,21 +568,27 @@ export const createCalendarEventSurface = (deps: {
   };
   const saveSeriesChange = async (): Promise<void> => {
     const review = seriesReview;
-    const request = review?.request;
     const change = deps.callers.changeLocalSeries;
-    if (!review || !request || review.status === 'refresh' || !change || busy || !snapshot) return;
+    if (!review || review.status === 'refresh' || !change || busy || !snapshot) return;
+    if (review.alert && !review.request) {
+      const alert_minutes = calendarAlertSetting(review.alert.choice);
+      if (alert_minutes === undefined) { error = 'Choose another alert to save.'; repaint('series-alert'); return; }
+      review.request = { ...review.alert.target, alert_minutes, ...(review.alert.following ? { following: true as const } : {}) };
+    }
+    const request = review.request;
+    if (!request) return;
     const sequence = ++generation;
     busy = 'series'; error = ''; repaint('series-confirm');
     try {
       const result = await change(request);
       if (disposed || sequence !== generation) return;
       const saved = result.snapshot;
-      const moved = request.action === 'reschedule';
-      const ids = moved ? result.rescheduled_record_ids : result.cancelled_record_ids;
+      const moved = request.action === 'reschedule', alerted = request.action === 'alert';
+      const ids = moved ? result.rescheduled_record_ids : alerted ? result.alerted_record_ids : result.cancelled_record_ids;
       const confirmed = moved
         ? saved.event.status !== 'cancelled' && saved.event.start_at === request.dates[0]?.start_at
           && saved.event.end_at === request.dates[0]?.end_at && ids?.length === request.dates.length
-        : saved.event.status === 'cancelled';
+        : alerted ? hasAlert(saved.event, request.alert_minutes) : saved.event.status === 'cancelled';
       if (saved.incarnation !== request.expected_incarnation || saved.event.source_id !== request.source_id
         || saved.event.record_id !== recordId || !confirmed
         || !Array.isArray(ids) || !ids.includes(recordId)
@@ -577,9 +598,10 @@ export const createCalendarEventSurface = (deps: {
       snapshot = saved;
       seriesReview = null;
       notice = moved ? `Rescheduled ${ids.length} ${ids.length === 1 ? 'occurrence' : 'occurrences'}.`
+        : alerted ? ids.length === 1 ? 'Alert saved for this date.' : `Alert saved for ${ids.length} dates.`
         : request.action === 'skip' ? 'Occurrence skipped.' : 'Series ended from this date.';
       pendingFocus = { key: 'heading', onlyIfOwned: true };
-      deps.onSaved(saved, moved ? undefined : ids);
+      deps.onSaved(saved, moved || alerted ? undefined : ids);
     } catch (cause) {
       if (disposed || sequence !== generation) return;
       const failure = classifyRpcError(cause);
@@ -1007,6 +1029,26 @@ export const createCalendarEventSurface = (deps: {
       </details>` : ''}
     </section>`;
   };
+  /** 2026-12-24 — the alert of a repeating event of Recued's own calendar: on this date, or on it and every later one. */
+  const renderSeriesAlert = (event: CalendarEventDetails, review: NonNullable<typeof seriesReview>, alert: SeriesAlertDraft): string => {
+    const source = alertEvent();
+    const locked = busy !== null || review.request !== undefined ? ' disabled' : '';
+    const scope = (value: string, label: string, checked: boolean) => `<label><input type="radio" name="calendar-series-alert-dates" value="${value}"
+      ${SERIES_FIELD}="alertDates" ${FOCUS}="series-alert-${value}"${checked ? ' checked' : ''}${locked}> ${e(label)}</label>`;
+    return !source ? '' : `<section class="calendar-event-delete" aria-label="Change alert">
+      <h3>Change alert</h3>
+      <p>${e(deletionRangeLabel(event))}</p>
+      <label class="calendar-event-field">Alert<select class="data-input" ${SERIES_FIELD}="alert" ${FOCUS}="series-alert"${locked}>${alertOptions(alert.choice, source)}</select></label>
+      ${review.count > 1 ? `<fieldset class="calendar-event-dates-choice"><legend>Change it on</legend>
+        ${scope('one', 'This date only', !alert.following)}
+        ${scope('following', calendarLaterDatesWords(review.count, snapshot?.local_weekly_series?.alert?.days ?? []), alert.following)}</fieldset>` : ''}
+      ${error ? `<p role="alert" class="calendar-event-error">${e(error)}</p>` : ''}
+      ${review.status === 'unconfirmed' ? '<p class="calendar-event-hint">Retry saves the same alert.</p>' : ''}
+      <div class="calendar-event-actions">${button('series-close', review.status === 'review' ? 'Cancel' : 'Close')}
+        ${review.status === 'refresh' ? button('series-refresh', 'Refresh event')
+          : button('series-confirm', busy === 'series' ? 'Saving…' : review.status === 'unconfirmed' ? 'Retry change' : 'Save alert', true)}</div>
+    </section>`;
+  };
   const desktopFocus = createCalendarEditorFocus('.calendar-event-edit-footer');
   return {
     reset,
@@ -1049,6 +1091,7 @@ export const createCalendarEventSurface = (deps: {
         return `<div class="calendar-event-date-field">${field(key, label, event.is_all_day ? 'date' : 'datetime-local')}
           <div ${REPEAT}="${key}"${choices ? '' : ' hidden'}>${choices}</div></div>`;
       };
+      const alert = alertEvent(), alertHint = alert ? calendarAlertHint(alert) : '';
       const invitation = snapshot.invitation;
       const showSeparateError = !invitation || (!responseNeedsCheck && !snapshot.refresh_error);
       const errorHtml = error && !deleteNeedsCheck && !seriesReview && !pendingLeave
@@ -1075,8 +1118,12 @@ export const createCalendarEventSurface = (deps: {
               </div>
               ${snapshot.incarnation && (fieldAllowed('start') || fieldAllowed('end')) ? overlaps.render() : ''}
             </div>
-            <label class="calendar-event-field">Description${!fieldAllowed('description') ? ' (read-only)' : ''}<textarea class="data-input" rows="6" maxlength="${CALENDAR_EVENT_EDIT_LIMITS.description}" ${CALENDAR_EVENT_FIELD}="description" ${FOCUS}="description"${busy || pendingLeave || saveNeedsCheck ? ' disabled' : !fieldAllowed('description') ? ' readonly' : ''}>
+            <div class="calendar-event-edit-notes">
+              ${alert && fieldAllowed('alert') ? `<label class="calendar-event-field">Alert<select class="data-input" ${CALENDAR_EVENT_FIELD}="alert" ${FOCUS}="alert"${busy || pendingLeave || saveNeedsCheck ? ' disabled' : ''}>${alertOptions(draft.alert, alert)}</select></label>
+                ${alertHint ? `<p class="calendar-event-hint">${e(alertHint)}</p>` : ''}` : ''}
+              <label class="calendar-event-field">Description${!fieldAllowed('description') ? ' (read-only)' : ''}<textarea class="data-input" rows="6" maxlength="${CALENDAR_EVENT_EDIT_LIMITS.description}" ${CALENDAR_EVENT_FIELD}="description" ${FOCUS}="description"${busy || pendingLeave || saveNeedsCheck ? ' disabled' : !fieldAllowed('description') ? ' readonly' : ''}>
 ${e(draft.description)}</textarea></label>
+            </div>
           </div>
           ${pendingLeave ? `<div class="calendar-event-discard" role="alertdialog" aria-modal="true" aria-labelledby="calendar-event-discard-title" aria-describedby="calendar-event-discard-copy"><h4 id="calendar-event-discard-title">${deps.recovery ? 'Leave this event?' : 'Discard event changes?'}</h4><p id="calendar-event-discard-copy">${deps.recovery ? 'Keep your edits in this tab for later, discard them, or continue editing.' : 'Your unfinished changes will be lost.'}${recoveredUncertain ? ' The earlier save may still complete. Check your calendar before making another change.' : ''}</p>${error ? `<p role="alert" class="calendar-event-error">${e(error)}</p>` : ''}<div class="calendar-event-actions">${button('keep', 'Keep editing')}${deps.recovery ? button('later', 'Keep edits for later') : ''}${button('discard', 'Discard changes')}</div></div>` : ''}
         </div>
@@ -1109,7 +1156,7 @@ ${e(draft.description)}</textarea></label>
       const moving = seriesReview?.move;
       const ending = seriesReview?.request?.action === 'end';
       const seriesTitle = ending ? 'End series from here' : 'Skip this occurrence';
-      const seriesCancellation = seriesReview && !moving
+      const seriesCancellation = seriesReview?.alert ? renderSeriesAlert(event, seriesReview, seriesReview.alert) : seriesReview && !moving
         ? `<section class="calendar-event-delete" aria-label="${seriesTitle}">
           <h3>${seriesTitle}?</h3>
           <p>${e(deletionRangeLabel(event))}</p>
@@ -1133,6 +1180,7 @@ ${e(draft.description)}</textarea></label>
         ? `<details class="calendar-event-more"><summary class="data-button" ${FOCUS}="more">${renderActionLabel('more', 'More')}</summary><div>${poll}${remind}${followUp}${timeBlock}${offline}${deletable() ? button('delete-open', removeLabel) : ''}
           ${managingSeries ? (snapshot.local_weekly_series?.reschedule && zoneAvailable(event)
             ? button('series-reschedule', 'Reschedule this and following') : '')
+            + (snapshot.local_weekly_series?.alert && alert ? button('series-alert', 'Change alert') : '')
             + button('series-skip', 'Skip this occurrence') + button('series-end', 'End series from here') : ''}</div></details>` : '';
       const occasionHtml = !draft && !removed && !reviewingRemoval && snapshot.occasion ? occasionMarkup(snapshot.occasion) : '';
       const quietOffered = !removed && snapshot.provider_verified === true && deps.callers.respond !== undefined
@@ -1168,6 +1216,8 @@ ${e(draft.description)}</textarea></label>
             ${meta(days ? 'All day' : 'Time zone', days ? 'Yes' : zone)}`}
           ${meta('Duration', durationLabel(event))}
           ${event.location ? meta('Location', event.location) : ''}
+          ${alert && event.status !== 'cancelled' && (event.alerts || alert.sent_by === 'recued' || snapshot.editable_fields?.includes('alert_minutes'))
+            ? meta('Alert', calendarAlertComes(calendarAlertChoice(event.alerts), alert)) : ''}
         </dl>
         ${occasionHtml}
         ${people ? `<div class="calendar-event-people">${people}</div>` : ''}
@@ -1279,6 +1329,7 @@ ${e(draft.description)}</textarea></label>
       if ((deleteReview || deleteNeedsCheck) && !['delete-confirm', 'delete-cancel', 'delete-check'].includes(key)) return true;
       if (key === 'series-skip' || key === 'series-end') openSeriesReview(key === 'series-skip' ? 'skip' : 'end');
       if (key === 'series-reschedule') openSeriesReview('reschedule');
+      if (key === 'series-alert') openSeriesReview('alert');
       if (key === 'reschedule-poll' && ref && snapshot?.availability_poll && !draft && !removed) {
         deps.onRescheduleWithPoll?.(ref, snapshot);
       }
@@ -1372,9 +1423,12 @@ ${e(draft.description)}</textarea></label>
     handleInput(target: HTMLElement, _change = false): boolean {
       const seriesField = target.getAttribute(SERIES_FIELD);
       if (seriesField !== null) {
-        const move = seriesReview?.move;
-        if (!move || !snapshot || busy || seriesReview?.request) return true;
+        const move = seriesReview?.move, alert = seriesReview?.alert;
+        if (!snapshot || busy || seriesReview?.request) return true;
         const value = (target as HTMLInputElement | HTMLSelectElement).value;
+        if (alert && seriesField === 'alert') alert.choice = value;
+        else if (alert && seriesField === 'alertDates') alert.following = value === 'following';
+        if (!move) return true;
         if (seriesField === 'start' && move.start !== value) {
           move.start = value; move.startChoice = '';
           const repeat = target.closest('.calendar-event-delete')?.querySelector('[data-calendar-series-repeat]');
@@ -1447,7 +1501,7 @@ ${e(draft.description)}</textarea></label>
         return true;
       }
       if (busy === 'delete') return true;
-      if (seriesReview?.move) {
+      if (seriesReview?.move || seriesReview?.alert) {
         if (!busy) this.handleAction('calendar-event-series-close');
         return true;
       }
@@ -1533,7 +1587,7 @@ export const CALENDAR_EVENT_STYLES = CALENDAR_OVERLAP_STYLES + CALENDAR_TIME_FIN
 .calendar-event-edit-controls { padding-block-start: 1rem; border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
 .calendar-event-save-scope { flex-basis: 100%; margin: 0; }
 .calendar-event-edit-footer { display: grid; gap: 1rem; min-width: 0; }
-.calendar-event-editor :is(.calendar-event-edit-heading,.calendar-event-edit-context,.calendar-event-edit-basics,.calendar-event-edit-details,.calendar-event-edit-schedule,.calendar-event-edit-time) {
+.calendar-event-editor :is(.calendar-event-edit-heading,.calendar-event-edit-context,.calendar-event-edit-basics,.calendar-event-edit-details,.calendar-event-edit-schedule,.calendar-event-edit-time,.calendar-event-edit-notes) {
   display: contents;
 }
 .calendar-event-field { display: grid; gap: .375rem; font-size: .8125rem; min-width: 0; }
@@ -1545,7 +1599,10 @@ export const CALENDAR_EVENT_STYLES = CALENDAR_OVERLAP_STYLES + CALENDAR_TIME_FIN
 .calendar-event-more { position: relative; }
 .calendar-event-more > summary { list-style: none; cursor: pointer; }
 .calendar-event-more > summary::-webkit-details-marker { display: none; }
-.calendar-event-more > div { display: grid; gap: 4px; position: absolute; right: 0; top: calc(100% + .25rem); z-index: 2; padding: .5rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); box-shadow: 0 4px 12px #0002; white-space: nowrap; }
+.calendar-event-more > div { display: grid; gap: 4px; position: absolute; right: 0; top: calc(100% + .25rem); z-index: 2; padding: .5rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); box-shadow: 0 4px 12px #0002; width: max-content; white-space: nowrap; }
+.calendar-event-dates-choice { display: grid; gap: .5rem; min-width: 0; margin: 0; padding: 0; border: 0; font-size: .8125rem; }
+.calendar-event-dates-choice legend { padding: 0; margin-bottom: .375rem; }
+.calendar-event-dates-choice label { display: flex; align-items: baseline; gap: .5rem; min-width: 0; min-height: 28px; }
 .calendar-event-delete { display: grid; gap: .75rem; padding: 1rem; min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); }
 .calendar-series-review { gap: .875rem; }
 .calendar-series-review-head {
@@ -1613,7 +1670,7 @@ export const CALENDAR_EVENT_STYLES = CALENDAR_OVERLAP_STYLES + CALENDAR_TIME_FIN
   .calendar-event-editor :is(.calendar-event-edit-body, .calendar-event-edit-controls) {
     padding: 0; border: 0; background: transparent;
   }
-  .calendar-event-edit-body, .calendar-event-editor .calendar-event-edit-schedule {
+  .calendar-event-edit-body, .calendar-event-editor :is(.calendar-event-edit-schedule, .calendar-event-edit-notes) {
     display: grid; gap: .75rem; min-width: 0; align-content: start;
   }
   .calendar-event-editor :is(.calendar-event-edit-heading, .calendar-event-edit-context, .calendar-event-edit-basics, .calendar-event-edit-details) {

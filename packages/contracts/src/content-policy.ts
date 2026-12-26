@@ -24,6 +24,11 @@ import {
 export const RESERVED_HANDLES: ReadonlySet<string> = new Set([
   // System
   'recued', 'recued-core', 'recued-official', 'recued-team', 'recued-admin',
+  // D-420 § 18 — `recued-workshop` publishes the industries' packs (Auto
+  // Repair, Queue Desk) from an account of the owner's. It keeps the name:
+  // only a claim and a rename ask this list, and publishing asks whose the
+  // account is. Plain `workshop` would read as the same publisher.
+  'recued-workshop', 'workshop',
   // D-225 Slice 2 — the publisher of packs the runtime GENERATES on this
   // machine (`GENERATED_PACK_PUBLISHER`). Reserved so no third party can
   // publish under a handle that reads as locally-minted.
@@ -77,6 +82,10 @@ export const RESERVED_HANDLES: ReadonlySet<string> = new Set([
   'nigger', 'nigga', 'faggot', 'retard', 'whore', 'slut',
   'nazi', 'hitler', 'isis', 'terrorist', 'kill', 'murder', 'rape',
 ]);
+
+/** A name that starts like this reads as Recued's own, whatever follows, so
+ *  nobody can claim one (owner, 2026-12-23). Whoever holds one keeps it. */
+const RESERVED_HANDLE_PREFIX = 'recued-';
 
 export interface ContentIssue {
   code: string;
@@ -134,7 +143,7 @@ export const validatePublisherHandle = (handle: string): ContentIssue[] => {
     issues.push({ code: 'handle_format', field: 'id', message: 'Handle must be lowercase letters, numbers, and hyphens. Must start with a letter and end with a letter or number' });
   }
 
-  if (RESERVED_HANDLES.has(h)) {
+  if (RESERVED_HANDLES.has(h) || h.startsWith(RESERVED_HANDLE_PREFIX)) {
     issues.push({ code: 'handle_reserved', field: 'id', message: `'${h}' is reserved and cannot be used as a publisher handle` });
   }
 

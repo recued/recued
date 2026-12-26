@@ -1,6 +1,6 @@
 /** D-407 slice 3 (D-407 §4.2, §8, §10.3; Q4 ruled 2026-11-20, the owner: "agree all above") — each
  *  occasion is Private or Shown by name. Its own choice (`Occasion.private`) decides; without one, the rule before
- *  decides (a person in it), so an occasion private before stays private. One rule (`occasionIsPrivate`) for its
+ *  decides (a person in it), so an occasion private before stays private; a contact's birthday is named (2026-12-24). One rule (`occasionIsPrivate`) for its
  *  reminders, the Agenda's privacy (`privateRecord`), the events of a yearly series it declares, and what every model
  *  reads: the chat's copy and, new, a recipe's or an MCP app's (the kernel `situation-query`).
  *
@@ -35,6 +35,7 @@ import { createSituationQuery } from '../situations/query.js';
 import { createScheduledSituations } from '../situations/scheduled-situations.js';
 import { buildSituationSources } from '../situations/sources.js';
 import { createAssetOccurrenceStore } from '../storage/asset-occurrence-store.js';
+import { createContactStore } from '../storage/contact-store.js';
 import { createContractStore } from '../storage/contract-store.js';
 import { createOccurrenceReminderStore } from '../storage/occurrence-reminder-store.js';
 import { createProactiveHistoryStore } from '../storage/proactive-history-store.js';
@@ -68,6 +69,13 @@ describe('D-407 slice 3 — one rule for whether an occasion is private', () => 
     expect(occasionIsPrivate({ people: ['ana'], private: 'no' })).toBe(true);
   });
 
+  it('a birthday kept on a contact is shown by name until its owner makes it private; nothing else with a person in it is', () => {
+    const from = (field?: string, collection = 'contact') => ({ people: ['ana'], source: { collection, id: 'ana', ...(field ? { field } : {}) } });
+    expect(occasionIsPrivate(from('birthday'))).toBe(false);
+    expect(occasionIsPrivate({ ...from('birthday'), private: true })).toBe(true);
+    for (const other of [from('anniversary'), from(), from('birthday', 'calendar')]) expect(occasionIsPrivate(other)).toBe(true);
+  });
+
   it('the store keeps true or false, refuses anything else, and adds nothing to an occasion saved without one', () => {
     const db = new Database(':memory:'); cleanups.push(() => { db.close(); });
     const history = createProactiveHistoryStore(db, createProactiveProposalStore(db)); const at = Date.parse('2026-10-17T12:00Z');
@@ -79,7 +87,7 @@ describe('D-407 slice 3 — one rule for whether an occasion is private', () => 
 });
 
 /** The occasion clocks and their reminders as the composition root wires them, with a real notification block. */
-const clocks = () => {
+const clocks = (declared: () => OccasionInput[] = () => []) => {
   const db = new Database(':memory:'); ensureWorkEntitySchema(db); const work = createWorkEntityStore(db); autoRegisterRecuedBuiltinSources(work);
   const history = createProactiveHistoryStore(db, createProactiveProposalStore(db)); const rows = createAssetOccurrenceStore(db);
   const points = createOccurrenceReminderStore(db);
@@ -87,7 +95,7 @@ const clocks = () => {
   const dispatchers = createWorkEntityDispatchers({ store: work, resolver: createWorkEntityResolver(work), now });
   let sender: AssetReminderService | undefined;
   const clockService = createOccasionClockService({ db, work, dispatchers, timeZone: () => 'America/Los_Angeles', now,
-    declared: () => [], excludedPerson: () => false, isVaultUnlocked: () => true, withdraw: id => sender?.withdraw(id), outcome: vi.fn() });
+    declared, excludedPerson: () => false, isVaultUnlocked: () => true, withdraw: id => sender?.withdraw(id), outcome: vi.fn() });
   const occurrences = createAssetOccurrenceService({ db, work, dispatchers, timeZone: () => 'America/Los_Angeles', now,
     withdraw: async id => sender?.withdraw(id) });
   sender = createAssetReminderService({ db, work, dispatchers, occurrences, additionalSubjects: clockService,
@@ -124,6 +132,22 @@ describe('D-407 slice 3 — an occasion\'s own reminder', () => {
     expect((await f.message(reunion.id)).title).toBe('Family reunion');
     expect((await f.message(gathering.id)).title).toBe('Street party');
   });
+  it('names a birthday kept on a contact; an anniversary, and a birthday its owner made private, are Reminder in Yours', async () => {
+    const people = new Database(':memory:'); cleanups.push(() => { people.close(); }); const contacts = createContactStore(people);
+    contacts.upsertManual({ email: 'ana@example.test', name: 'Ana Lima', birthday: '--10-24', anniversary: '--10-24' });
+    contacts.upsertManual({ email: 'bo@example.test', name: 'Bo Hart', birthday: '--10-24' });
+    const declared = declaredOccasions({ contacts, calendars: () => [], timeZone: () => 'UTC' });
+    const f = clocks(() => declared); await f.sender.tick();
+    const of = (title: string) => f.history.occasions().find(row => row.title === title)!;
+    expect(f.history.occasions().map(row => row.title).sort()).toEqual(['Ana Lima · anniversary', 'Ana Lima · birthday', 'Bo Hart · birthday']);
+    for (const title of ['Ana Lima · birthday', 'Bo Hart · birthday']) expect((await f.message(of(title).id)).title).toBe(title);
+    const anniversary = await f.message(of('Ana Lima · anniversary').id);
+    expect(anniversary.title).toBe('Reminder in Yours'); expect(JSON.stringify(anniversary)).not.toContain('Ana');
+    // The owner makes Bo's private: what is sent from then on says nothing of whose it is.
+    const g = clocks(() => declared); const bo = declared.find(row => row.title === 'Bo Hart · birthday')!;
+    g.history.saveOccasion({ ...bo, source_pinned: true, private: true }, g.now()); await g.sender.tick();
+    const kept = await g.message(bo.id!); expect(kept.title).toBe('Reminder in Yours'); expect(JSON.stringify(kept)).not.toContain('Bo');
+  });
 });
 
 /** The owner's day on one connected calendar, as the composition root wires it. */
@@ -132,17 +156,17 @@ const day = () => {
   const contracts = createContractStore(db); const store = createSituationStore(db);
   const history = createProactiveHistoryStore(db, createProactiveProposalStore(db));
   const table = createCalendarTable({ db, slug: 'personal' });
-  const calendars = () => [{ slug: 'personal', table }];
+  const calendars = () => [{ slug: 'personal', table }]; const contacts = createContactStore(db);
   let at = Date.parse('2026-10-19T20:00:00Z');
   const send = vi.fn(async (_message: NotificationSendArgs) => ({ delivered_to: ['in_app', 'telegram'] }));
-  const sources = buildSituationSources({ db, work, reminders: createReminderStore(db), calendars, timeZone: () => 'UTC', now: () => at });
+  const sources = buildSituationSources({ db, work, reminders: createReminderStore(db), contacts, calendars, timeZone: () => 'UTC', now: () => at });
   const query = createSituationQuery({ now: () => at, sources, sourceForCollection: collection => ({ verb_op: 'core.work-entity.read', collection }) });
   const access = createSituationAccess({ contracts, query, now: () => at, isVaultUnlocked: () => true });
   const service = createScheduledSituations({ db, work, store, query, timeZone: () => 'UTC', isVaultUnlocked: () => true, isQuiet: () => false,
     overview: async () => ({ proposal_count: 0, newest_proposal: null, unmatched_replies: [], phone_ready: true }), send, now: () => at, calendars });
   service.bindAccess(access);
   cleanups.push(async () => { await service.stop(); db.close(); });
-  return { db, table, history, service, query, at: () => at, time: (value: number) => { at = value; },
+  return { db, table, contacts, history, service, query, at: () => at, time: (value: number) => { at = value; },
     agenda: async () => {
       service.setSettings({ frequency: 'off', day_of: false }); service.setAgenda({ enabled: true, time: '20:00', day: 'tomorrow' });
       await service.tick(); return send.mock.calls.map(([message]) => message.text);
@@ -190,6 +214,22 @@ describe('D-407 slice 3 — the events of a yearly series follow the occasion it
     expect(f.service.isPrivateItem({ ref: { collection: 'occasion', id: saved.id }, evidence: [] } as unknown as SituationItem)).toBe(true);
     // Beside the title, as in the chat's copy.
     expect(Object.keys(marked.find(item => item.private)!).slice(0, 3)).toEqual(['ref', 'kind', 'private']);
+  });
+});
+
+describe('D-407 slice 3 — a birthday kept on a contact, in the Agenda (2026-12-24)', () => {
+  const birthday = (choice?: boolean) => {
+    const f = day(); f.contacts.upsertManual({ email: 'mia@example.test', name: 'Mia Reyes', birthday: '--10-20' });
+    const [declared] = declaredOccasions({ contacts: f.contacts, calendars: () => [], timeZone: () => 'UTC', now: f.at });
+    // With its own reminder, as Recued saves one for each contact's date: the two are one line.
+    f.history.saveOccasion({ ...declared!, source_active: true, ...(choice === undefined ? {} : { private: choice }) }, f.at());
+    return f;
+  };
+  it('says whose it is, on the day\'s Birthdays line, with nothing set by the owner', async () => {
+    expect(await birthday().agenda()).toEqual(['Birthday: Mia Reyes']);
+  });
+  it('says only that there is a reminder once the owner made it private', async () => {
+    expect(await birthday(true).agenda()).toEqual(['All day · Reminder in Yours']);
   });
 });
 

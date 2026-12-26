@@ -322,6 +322,20 @@ describe('approval_link drain - materialization and effects', () => {
     expect(env.workStore.readCommitment(commitmentId('intent-reject'))).toBeNull();
   });
 
+  /** Found 2026-12-26: the owner read "Selected option: opt_b"; the visitor's own receipt already named it. */
+  it('names a picked option as the visitor read it, and by its id once the option is gone', async () => {
+    const config = baseConfig({ action_kind: 'pick_time', prompt: 'When?', options: [{ id: 'opt_a', label: '9am Mon' }, { id: 'opt_b', label: '2pm Tue' }] });
+    seedEndpoint(env, 'ep-pick', config);
+    const fired: string[] = [];
+    const pick = async (intent_id: string, option_id: string) => {
+      await consumeForConfig(env, { endpoint_id: 'ep-pick', intent_id, config, outcome: { kind: 'pick', option_id } });
+      await processorFor(env, { fireReceptionWorkflow: async (d) => { fired.push(String(d.payload.body)); return { dispatched: true }; } }).drainOnce({ now: NOW, limit: 50 });
+    };
+    await pick('intent-pick', 'opt_b');
+    await pick('intent-gone', 'opt_c');
+    expect(fired).toEqual(['Selected option: 2pm Tue — re: When?', 'Selected option: opt_c — re: When?']);
+  });
+
   it('leads the dispatched statement with the response so a long prompt cannot clamp it away', async () => {
     // ⚠ D-210 Phase C RE-AIMED: asserted on the materialized commitment; now on
     // the dispatched payload's `body` (the projection's statement source).

@@ -1,4 +1,36 @@
+import { isChatModelSourceId, type ChatModelSourceId } from './chat.js';
 import type { ReminderEventReference, ReminderEventIssue } from './reminder.js';
+
+/** A schedule can explicitly opt into spending from connected pool entries.
+ * Existing free-pool selections never opt in when a new account is added. */
+export type PromptScheduleModel = ChatModelSourceId | 'account_pool';
+export const isPromptScheduleModel = (value: unknown): value is PromptScheduleModel =>
+  value === 'account_pool' || isChatModelSourceId(value);
+
+/** No provider diagnostics, account identifiers or labels in failure history or pushes. */
+export type PromptModelIssue = 'account_limit' | 'reconnect' | 'daily_limit' | 'mixed';
+export const isPromptModelIssue = (value: unknown): value is PromptModelIssue =>
+  value === 'account_limit' || value === 'reconnect' || value === 'daily_limit' || value === 'mixed';
+
+export const promptModelRecoveryLink = (issue: PromptModelIssue | 'unavailable') =>
+  issue === 'account_limit' || issue === 'reconnect' ? '#connections/others/ai-accounts' : '#settings/ai-models/providers';
+
+export interface PromptModelOption {
+  model: string;
+  provider: string;
+  /** Display label only, on an owner webclient's read-only preview. */
+  account?: string;
+  status: Exclude<PromptModelIssue, 'mixed'> | 'ready' | 'cooldown' | 'unavailable';
+}
+
+/** Live candidates, never a reservation or a change to the selected source. */
+export interface PromptModelOptions {
+  default_source: ChatModelSourceId | 'automatic';
+  slot_1?: PromptModelOption;
+  slot_2?: PromptModelOption;
+  free_pool: PromptModelOption[];
+  account_pool: PromptModelOption[];
+}
 
 /** Run once after the verified end of this exact calendar event. */
 export interface CalendarFollowUpPromptAnchor {
@@ -22,6 +54,7 @@ export type CalendarFollowUpPromptRequest =
 
 /** Read-only outcome of the latest occurrence, including work held after its chat turn ended. */
 export interface PromptScheduleRunOutcome {
+  model_issue?: PromptModelIssue;
   status: 'queued' | 'running' | 'cancelling' | 'finished' | 'needs_approval'
     | 'failed' | 'interrupted' | 'cancelled' | 'withdrawn' | 'needs_attention';
   reason?: 'turn_failed' | 'tool_failed' | 'outcome_unknown' | 'action_held'
@@ -66,9 +99,11 @@ export interface PromptSchedule {
    *  list and refuses edits from the scheduled-prompt screens and chat's schedule tools; its owner
    *  (the Agenda card) keeps it in step. */
   managed_by?: 'agenda';
+  /** Present on list reads when this conversation overrides the global Chat default. */
+  chat_model_override?: ChatModelSourceId | 'automatic';
   /** D-344 slice D — the model its runs use, as the chat's picker offers it; `null` is the chat's
    *  default. A server since D-344 always names it; one before names nothing, and refuses it in a save. */
-  model_source_id?: import('./chat.js').ChatModelSourceId | null;
+  model_source_id?: PromptScheduleModel | null;
   /** Stable server identity used only to scope a client's unanswered run requests. */
   run_request_scope?: string;
   /** A current clock-driven admission failure. Cleared by a successful admission or timing/control change. */
@@ -183,7 +218,7 @@ export interface PromptScheduleInput extends PromptScheduleTiming {
   notify_on_done?: boolean;
   /** D-344 slice D — the model its runs use; `null` or absent, the chat's default. Send only to a
    *  server whose schedules name it (a preview says so too). */
-  model_source_id?: import('./chat.js').ChatModelSourceId | null;
+  model_source_id?: PromptScheduleModel | null;
 }
 
 /** Read-only times calculated with the server clock and the save-time rules. */
@@ -200,6 +235,8 @@ export interface PromptSchedulePreview {
   notify_on_done_available?: true;
   /** D-344 slice D — this server runs a schedule on the model it names. Absent on servers before it. */
   model_choice_available?: true;
+  account_pool_available?: true;
+  model_options?: PromptModelOptions;
 }
 
 export interface PromptScheduleUpdate {
@@ -213,7 +250,7 @@ export interface PromptScheduleUpdate {
   /** D-338 slice 2 — only to a server whose schedules name it. */
   notify_on_done?: boolean;
   /** D-344 slice D — only to a server whose schedules name it; `null` sets the chat's default. */
-  model_source_id?: import('./chat.js').ChatModelSourceId | null;
+  model_source_id?: PromptScheduleModel | null;
 }
 
 export interface PromptScheduleTarget {
@@ -229,6 +266,8 @@ export interface PromptScheduleRunRequest extends PromptScheduleTarget {
 
 /** Host-authored provenance, never accepted from chat.send or model arguments. */
 export interface ScheduledPromptOrigin {
+  /** Restrict this occurrence to the owner's connected pool entries. */
+  account_pool?: true;
   schedule_id: string;
   occurrence_id: string;
   revision: number;

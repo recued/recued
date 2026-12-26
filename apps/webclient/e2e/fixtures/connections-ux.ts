@@ -61,6 +61,13 @@ export const installConnectionsUxFixture = () => {
         auth_type: auth.type, updated_at: 1, health: { status: 'unknown' } };
       apiRows.push(row); return { result: { connection: row } };
     }
+    // A pack that can use the new API connection once it is saved: the page then asks whether it may.
+    if (method === 'packs.connections.signins') {
+      const connections = apiRows.filter(row => row.base_url === 'https://api.example.test')
+        .map(row => ({ connection_name: row.name, display_name: row.display_name }));
+      return { result: { signins: connections.length === 0 ? [] : [{ slot: 'example', label: 'Example', vendor: 'example', connections,
+        rows: [{ pack_slug: 'example-reports', pack_name: 'Example reports', members: [], cells: Object.fromEntries(connections.map(row => [row.connection_name, 'available'])) }] }] } };
+    }
     if (method === 'collection.connection.probe') return { result: { health: { status: 'unknown', last_error: 'http_status_500', last_probed_at: Date.now() } } };
     if (method === 'packs.list') return { result: { packs: [] } };
     if (method === 'packs.reconnect_later') return { result: { action: 'list', groups: [], unresolved_packs: [] } };

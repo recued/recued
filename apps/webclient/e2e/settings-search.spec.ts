@@ -62,9 +62,17 @@ test('saves a Settings finder and restores phone scroll and focus through Back a
 });
 
 test('retiring edits blocks old links during debounce and the selected type controls which settings can open', async ({ page }) => {
+  await page.clock.install();
   await openSettingsSearch(page); await findSettings(page, 'DND');
+  // Hold the old result through both browser calls. Otherwise the next
+  // query can replace it between checking aria-disabled and clicking it.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await settingQuery(page).fill('timezone');
-  await expect(settingHit(page, 'quiet-hours')).toHaveAttribute('aria-disabled', 'true'); await settingHit(page, 'quiet-hours').dispatchEvent('click'); await expect(page).toHaveURL(/#data\/search$/u);
+  const oldHit = settingHit(page, 'quiet-hours');
+  await expect(oldHit).toHaveAttribute('aria-disabled', 'true');
+  await oldHit.dispatchEvent('click');
+  await expect(page).toHaveURL(/#data\/search$/u);
+  await page.clock.resume();
   await expect(settingHit(page, 'timezone')).toBeVisible(); await expect(settingResults(page)).toHaveAttribute('aria-busy', 'false'); await expect(settingQuery(page)).toBeFocused();
   await settingType(page).selectOption('file'); await expect(settingResults(page)).toHaveCount(0); await settingType(page).selectOption('setting'); await expect(settingHit(page, 'timezone')).toBeVisible();
 });

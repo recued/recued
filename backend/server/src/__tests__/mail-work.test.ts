@@ -486,6 +486,88 @@ describe('following work from email', () => {
     expect((await service.get(first.work.id)).investigation_started).toBe(true);
     expect(ai).not.toHaveBeenCalled();
   });
+  it('reads again when a save lands mid-read, instead of asking the owner to reload what it is loading', async () => {
+    const { work: { id } } = await create();
+    let saves = 0;
+    const save = () => service.update({ id, expected_revision: ++saves, title: `Saved ${saves} during a read` });
+    // Another tab saves while this read decrypts the work, or while it asks Chat about it.
+    const open = codec.open.bind(codec);
+    const saveWhileDecrypting = () => vi.spyOn(codec, 'open')
+      .mockImplementationOnce(async sealed => { const opened = await open(sealed); await save(); return opened; });
+    let saveWhileAskingChat = false;
+    const reader = createMailWorkService({ ...deps, hasInvestigation: async () => {
+      if (saveWhileAskingChat) { saveWhileAskingChat = false; await save(); }
+      return true;
+    } });
+    saveWhileDecrypting();
+    expect((await reader.get(id)).work).toMatchObject({ revision: 2, title: 'Saved 1 during a read' });
+    saveWhileAskingChat = true;
+    expect(await reader.get(id)).toMatchObject({ work: { revision: 3, title: 'Saved 2 during a read' }, investigation_started: true });
+    saveWhileDecrypting();
+    expect((await reader.list()).works).toMatchObject([{ id, title: 'Saved 3 during a read' }]);
+  });
+  it('opens a thread\'s Chat when a save to other followed work lands while it chooses, instead of asking to reload', async () => {
+    // Another tab saves an investigation that follows a different thread.
+    const { work: { id } } = await service.create({ request_id: randomUUID(), email: { slug: 'work', record_id: 'coworker' }, separate: true });
+    let saves = 0;
+    const save = () => service.update({ id, expected_revision: ++saves, title: `Saved ${saves} elsewhere` });
+    const isLink = (value: unknown) => typeof value === 'object' && value !== null && 'thread_key' in value;
+    const seal = codec.seal.bind(codec);
+    const open = codec.open.bind(codec);
+    const links = () => db.prepare('SELECT COUNT(*) AS n FROM mail_thread_chats').get() as { n: number };
+    // The save lands after the choice read every followed work and before the link is written…
+    vi.spyOn(codec, 'seal').mockImplementationOnce(async value => { await save(); return seal(value); });
+    const seed = { slug: 'work', record_id: 'seed' };
+    const opened = await service.threadChat({ email: seed });
+    expect(opened).toMatchObject({ state: 'ready' });
+    expect(links()).toEqual({ n: 1 });
+    await expect(service.threadChat({ email: seed })).resolves.toEqual(opened);
+    // …or while the choice decrypts it.
+    vi.spyOn(codec, 'open').mockImplementationOnce(async ciphertext => { const plain = await open(ciphertext); await save(); return plain; });
+    await expect(service.threadChat({ email: { slug: 'personal', record_id: 'seed' } })).resolves.toMatchObject({ state: 'ready' });
+    expect(links()).toEqual({ n: 2 });
+    expect((await service.get(id)).work).toMatchObject({ revision: 3, title: 'Saved 2 elsewhere' });
+    // A save on every try is answered as the conflict it is, after three tries.
+    let tries = 0;
+    const sealing = vi.spyOn(codec, 'seal').mockImplementation(async value => { if (isLink(value)) { tries++; await save(); } return seal(value); });
+    await expect(service.threadChat({ email: { slug: 'work', record_id: 'coworker' } })).rejects.toMatchObject({ code: 'conflict' });
+    expect(tries).toBe(3);
+    sealing.mockRestore();
+    // A conflict with no save behind it is answered at once: this work never followed the personal thread.
+    const lookups = vi.spyOn(store, 'threadChat');
+    await expect(service.threadChat({ email: { slug: 'personal', record_id: 'seed' }, work_id: id })).rejects.toMatchObject({ code: 'conflict' });
+    expect(lookups).toHaveBeenCalledTimes(1);
+  });
+  it('finds an older Chat link and answers a repeated create when a save lands while they decrypt followed work', async () => {
+    const request = randomUUID();
+    const saved = await create(request);
+    // Another tab saves the investigation while it is being decrypted (not its Chat link, also encrypted).
+    const open = codec.open.bind(codec);
+    let saveWhileDecrypting: (() => Promise<unknown>) | undefined;
+    vi.spyOn(codec, 'open').mockImplementation(async ciphertext => {
+      const plain = await open(ciphertext);
+      const save = typeof plain === 'object' && plain !== null && 'work' in plain ? saveWhileDecrypting : undefined;
+      saveWhileDecrypting = save ? undefined : saveWhileDecrypting;
+      await save?.();
+      return plain;
+    });
+    const saving = (expected_revision: number, title: string) => {
+      saveWhileDecrypting = () => service.update({ id: saved.work.id, expected_revision, title });
+    };
+    // A link saved before links recorded their thread is found by looking through followed work…
+    const thread_key = createHash('sha256').update(JSON.stringify(['work', 'client', null])).digest('hex');
+    const enrollment = createHash('sha256').update('').digest('hex');
+    db.prepare('INSERT INTO mail_thread_chats (thread_key,enrollment,ciphertext) VALUES(?,?,?)')
+      .run(thread_key, enrollment, await codec.seal({ thread_key, enrollment, chat_session_id: saved.chat_session_id }));
+    const readLinked = await service.linkedChatThreadReader(saved.chat_session_id, async () => []);
+    saving(1, 'Saved while Chat looked');
+    await expect(readLinked!()).resolves.toEqual([{ slug: 'work', seed_record_id: 'seed', thread_id: 'client' }]);
+    expect(saveWhileDecrypting).toBeUndefined();
+    // …and a repeated request answers with the work as saved now.
+    saving(2, 'Saved while the request repeated');
+    await expect(create(request)).resolves.toMatchObject({ work: { id: saved.work.id, revision: 3, title: 'Saved while the request repeated' } });
+    expect(saveWhileDecrypting).toBeUndefined();
+  });
   it('persists encrypted, survives reopening, and retries creation without duplicating work', async () => {
     const request = randomUUID();
     const [first, retry] = await Promise.all([create(request), create(request)]);
@@ -524,6 +606,26 @@ describe('following work from email', () => {
     expect(packet.prior_tool_calls[0].result.received_at_iso).toBe(packet.prior_tool_calls[0].result.date);
     expect(packet.prior_tool_calls[2].result.desired_outcome).toContain('still open');
     expect(result.work.brief?.warnings.join(' ')).toContain('offline');
+  });
+  it('distinguishes a first review from later changes without returning private context in list summaries', async () => {
+    const { work } = await create();
+    const summary = async () => (await service.list()).works[0]!;
+    expect(await summary()).toEqual({
+      id: work.id, title: work.title, status: 'active', updated_at: work.updated_at, needs_review: true, review_reason: 'first',
+    });
+    const reviewed = await service.review(work.id, work.revision);
+    expect(await summary()).toMatchObject({ needs_review: false });
+    expect(await summary()).not.toHaveProperty('review_reason');
+    mail.set('reply', message('reply', 'client', 'The deadline has moved to Friday.', 1000));
+    expect(await summary()).toEqual({
+      id: work.id, title: work.title, status: 'active', updated_at: reviewed.work.updated_at, needs_review: true, review_reason: 'changed',
+    });
+    mail.delete('reply');
+    const edited = await service.update({ id: work.id, expected_revision: reviewed.work.revision, owner_notes: 'Private correction' });
+    expect(await summary()).toMatchObject({ needs_review: true, review_reason: 'changed' });
+    await service.update({ id: work.id, expected_revision: edited.work.revision, status: 'archived' });
+    expect(await summary()).toMatchObject({ status: 'archived', needs_review: false });
+    expect(await summary()).not.toHaveProperty('review_reason');
   });
   it('detects new, edited and removed mail but ignores read flags and preserves the saved review', async () => {
     const created = await create();

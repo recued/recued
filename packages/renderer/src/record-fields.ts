@@ -20,6 +20,8 @@ import { e } from './escape.js';
 import { formatValue } from './format.js';
 import { renderBlockError } from './block-error.js';
 import { renderBlockLabel } from './label.js';
+import { orDash } from './summary.js';
+import { renderWebLink } from './web-link.js';
 import type { RenderContext } from './types.js';
 
 export const RECORD_FIELDS_BLOCK_ATTR = 'data-recued-output-record-fields';
@@ -61,9 +63,10 @@ const renderValue = (field: ResolvedRecordField): string => {
   if (field.kind === 'json') return renderStructured(field.value);
   if (field.kind === 'boolean') return field.value === true ? 'Yes' : 'No';
   const format = FORMAT_FOR_KIND[field.kind];
-  return e(format === undefined
+  const text = orDash(format === undefined
     ? formatValue(field.value)
     : formatValue(field.value, format));
+  return renderWebLink(text) ?? e(text);
 };
 
 export const renderRecordFieldsBlock = (

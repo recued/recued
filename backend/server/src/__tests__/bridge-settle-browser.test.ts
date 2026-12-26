@@ -16,7 +16,7 @@ const HTML = `<!doctype html><title>Settle</title><style>
 </style><main><div class="spinner"></div><h1>Notes</h1>
 <div id="modal" role="dialog"><p>Saving your note</p><button id="close">Close</button></div></main>
 <script>document.querySelector('#close').addEventListener('click', () => { const modal = document.querySelector('#modal');
-modal.classList.add('closing'); modal.addEventListener('transitionend', () => { modal.style.display = 'none'; }, { once: true }); });</script>`;
+modal.classList.add('closing'); window.fade = modal.getAnimations()[0]; window.fade.pause(); modal.addEventListener('transitionend', () => { modal.style.display = 'none'; }, { once: true }); });</script>`;
 
 // 2026-11-20 (the owner: "go ahead", a wait at the Bridge) — a click that shows a spinner and "Loading", then the rows.
 const LOADING = `<!doctype html><title>Load</title><style>
@@ -25,7 +25,7 @@ const LOADING = `<!doctype html><title>Load</title><style>
 </style><main><h1>Orders</h1><button id="load">Load</button><div id="rows"></div></main>
 <script>document.querySelector('#load').addEventListener('click', () => { const rows = document.querySelector('#rows');
 rows.innerHTML = '<div class="spinner"></div><p>Loading</p>';
-setTimeout(() => { rows.innerHTML = '<p>Rows loaded: 3 orders</p>'; }, 1500); });</script>`;
+setTimeout(() => { rows.innerHTML = '<p>Rows loaded: 3 orders</p>'; window.rowsLoadedAt = performance.timeOrigin + performance.now(); }, 1500); });</script>`;
 
 const BUILD = `<!doctype html><title>Build</title><main>
 <button id="build" type="button"><span>Build file</span></button>
@@ -87,14 +87,19 @@ describe('a settled read in real Chrome', () => {
     const page = first.outputs!.page;
     expect(String(first.outputs!.html)).toContain('Saving your note');
     expect(await send('click', { page, selector: '#close' }, ['clicked'])).toMatchObject({ status: 'ok', outputs: { clicked: true } });
-    // Read at once, the modal is mid-fade, and still shown.
+    // Not asked to settle, a read during the fade finds the modal still shown. The page holds its fade until then: a read had
+    //   1.5 s to come, and on a busy Mac it came later (2026-12-24).
     expect(String((await send('inspect', { page }, READ_KEYS)).outputs!.html)).toContain('Saving your note');
-    // Asked to settle, the read waits for the fade, though the spinner never stops.
-    const started = Date.now();
+    await fixture.page.evaluate(() => (window as unknown as { fade: Animation }).fade.play());
+    // Asked to settle, the read waits for the fade, though the spinner never stops: one the spinner held would run out
+    //   its settle, and say `settled: false`.
+    // 2026-12-20 — no time limit. One here could only be the 3 s settle itself, the most a read may ask: 1.3 s above
+    //   the 1.6–1.7 s this read takes on an M5, and 85 ms below a read that sat its settle out, so a slow machine
+    //   could fail it and a broken Bridge barely did (the change wait below lost 2 s to one, 1f2d8ece1). That a
+    //   settling read stops at its first still look is pinned without a clock, look by look, in page-settle.test.ts.
     const settled = await send('inspect', { page, settle_ms: 3_000 }, [...READ_KEYS, 'settled']);
     expect(settled).toMatchObject({ status: 'ok', outputs: { settled: true } });
     expect(String(settled.outputs!.html)).not.toContain('Saving your note');
-    expect(Date.now() - started).toBeLessThan(3_000);
     expect(await fixture.page.locator('#modal').isVisible()).toBe(false);
   }, 90_000);
 
@@ -169,13 +174,22 @@ describe('a settled read in real Chrome', () => {
     const page = (await send('inspect', {}, READ_KEYS)).outputs!.page;
     expect(await send('inspect', { page, settle_ms: 3_000 }, [...READ_KEYS, 'settled'])).toMatchObject({ status: 'ok', outputs: { settled: true } });
     expect(await send('click', { page, selector: '#load' }, ['clicked'])).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    // 2026-12-20 — the wait's budget sits far past the rows, so a wait that ends on the change comes back well inside
+    //   it and one that sits the budget out cannot. It was 6 s with 4 s allowed. On an M5 the wait takes 2.0–2.2 s
+    //   (1.5 s the page's own, 0.5 s the Bridge's), alone or beside every other Chrome file; the full suite's Chrome
+    //   lane on the M1 Max, every file there 1.35× its usual time, took 4.2 s (1f2d8ece1). 2.5 s or 6 s more in the
+    //   Bridge's wait failed the old limit and passes this one. A slow wait says whose time it was.
+    const budget = 20_000;
     const started = Date.now();
-    const waited = await send('reread', { page, wait_change_ms: 6_000 }, [...READ_KEYS, 'settled', 'changed']);
-    const took = Date.now() - started;
+    const waited = await send('reread', { page, wait_change_ms: budget }, [...READ_KEYS, 'settled', 'changed']);
+    const ended = Date.now();
     expect(waited).toMatchObject({ status: 'ok', outputs: { changed: true, settled: true } });
     expect(String(waited.outputs!.html)).toContain('Rows loaded');
     expect(String(waited.outputs!.html)).not.toContain('Loading');
-    expect(took).toBeLessThan(4_000);
+    const rowsAt = await fixture.page.evaluate(() => (window as unknown as { rowsLoadedAt?: number }).rowsLoadedAt);
+    expect(ended - started, rowsAt === undefined ? 'the page never drew its rows'
+      : `the page drew its rows ${Math.round(rowsAt - started)} ms in, the Bridge answered ${Math.round(ended - rowsAt)} ms later`)
+      .toBeLessThan(budget / 2);
     // Nothing changes after that read: the next wait runs to its end, and says so.
     const again = Date.now();
     const still = await send('reread', { page, wait_change_ms: 1_200 }, [...READ_KEYS, 'settled', 'changed']);

@@ -271,6 +271,11 @@ test('a pending sample result keeps the current reading position and editor focu
   const scrollTop = () => workspace.evaluate(node => node.scrollTop);
   for (const [index, move] of ['scroll', 'edit', 'releases'].entries()) {
     await page.setViewportSize(move === 'scroll' ? { width: 1120, height: 220 } : desktop);
+    // The resize observer moves the launcher and closes any open popover.
+    // Wait for the move before opening the menu with the keyboard.
+    const launcher = page.getByRole('button', { name: 'Tests & releases', exact: true });
+    await expect.poll(() => launcher.evaluate(button => !!button.closest('[data-recued-recipe-outline]')))
+      .toBe(move !== 'scroll');
     await page.evaluate(() => window.__app.holdRpcResponses!('recipe.simulate'));
     await openTestSection(page);
     await run.press('Enter');

@@ -680,8 +680,8 @@ describe('production boot-reconcile composition', () => {
 
   it('binds update owner alerts to the production notification block and forwards the port', () => {
     expect(source).toMatch(
-      // The link is resolved when an alert fires, from the server's public address.
-      /createUpdateOwnerAlertSink\(\s*execution\.notificationBlock,\s*\(\) => buildUpdatesSurfaceLink\(storage\.publicAddress\.baseUrl\('root'\)\)/,
+      // The page: the block puts it behind the server's public address, as the alert goes, for a channel that is not the app.
+      /createUpdateOwnerAlertSink\(\s*execution\.notificationBlock,\s*UPDATES_PLACE,/,
     );
     expect(source).toMatch(
       /runUpdateBootReconcileImpl\(\{[\s\S]*ownerAlert: updateOwnerAlert/,

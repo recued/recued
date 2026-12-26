@@ -16,7 +16,11 @@ export interface AssetOccurrence {
   trigger_kind: 'rule' | 'retirement';
   created_at: number;
   close_processed_at: number | null;
+  /** When its clock left this round: its condition recovered, or (2026-12-24, D-343 §10.63) its thing's date or usage target
+   *  moved off it. Should it come back, it is due again as a new one, where a round the owner skipped stays skipped. */
   rearmed_at: number | null;
+  /** A cancelled task retained as history after an explicit replacement for this same cycle. */
+  replaced?: true;
 }
 export interface OccurrenceCloseOutcome { occurrence: AssetOccurrence; commitment: Commitment; asset: Asset; rule?: AssetRule }
 export const createAssetOccurrenceStore = (db: Database.Database) => {
@@ -62,7 +66,8 @@ export const createAssetOccurrenceStore = (db: Database.Database) => {
       CREATE INDEX asset_occurrence_asset_rule ON asset_occurrences(subject_kind,asset_id,rule_id,created_at);`);
   })();
   type Row = Omit<AssetOccurrence, 'question'> & { question: number; reaction_kind: string };
-  const decode = ({ subject_kind, reaction_kind: _reaction, ...row }: Row): AssetOccurrence => ({ ...row, question: row.question === 1,
+  const decode = ({ subject_kind, reaction_kind, ...row }: Row): AssetOccurrence => ({ ...row, question: row.question === 1,
+    ...(reaction_kind.startsWith('replaced:') ? { replaced: true } : {}),
     ...(subject_kind === 'occasion' ? { subject_kind } : {}) });
   const get = (id: string): AssetOccurrence | null => {
     const row = db.prepare('SELECT * FROM asset_occurrences WHERE id=?').get(id) as Row | undefined;
@@ -81,6 +86,17 @@ export const createAssetOccurrenceStore = (db: Database.Database) => {
   };
   return {
     get,
+    // Free only the current action slot in the unique cycle key. The original occurrence, commitment,
+    // evidence, deliveries and close events keep their identities. Called in the replacement transaction.
+    archiveCancelledAction(id: string): void {
+      if (db.prepare(`UPDATE asset_occurrences SET reaction_kind='replaced:' || id
+        WHERE id=? AND subject_kind='asset' AND trigger_kind='rule' AND reaction_kind='action'`).run(id).changes !== 1)
+        throw new Error('The task changed. Review this rule again.');
+    },
+    currentAction(asset: string, rule: string, cycle: string): string | undefined {
+      return (db.prepare(`SELECT id FROM asset_occurrences WHERE subject_kind='asset' AND asset_id=? AND rule_id=?
+        AND cycle=? AND reaction_kind='action'`).get(asset, rule, cycle) as { id: string } | undefined)?.id;
+    },
     byCommitment: (id: string): AssetOccurrence | null => {
       const row = db.prepare('SELECT * FROM asset_occurrences WHERE commitment_id=?').get(id) as Row | undefined;
       return row ? decode(row) : null;
@@ -136,6 +152,13 @@ export const createAssetOccurrenceStore = (db: Database.Database) => {
     },
     markCloseProcessed(id: string, at: number): void { db.prepare('UPDATE asset_occurrences SET close_processed_at=? WHERE id=? AND close_processed_at IS NULL').run(at, id); },
     rearm(id: string, at: number): void { db.prepare('UPDATE asset_occurrences SET rearmed_at=? WHERE id=? AND (rearmed_at IS NULL OR rearmed_at<?)').run(at, id, at); },
+    /** 2026-12-24 (D-343 §10.63) — a close taken back: the round as it stood before it, so its next close counts as its first.
+     *  A rule event it had published is published again: the close settled what that one told. */
+    reopen(id: string): void {
+      db.prepare('UPDATE asset_occurrences SET close_processed_at=NULL,rearmed_at=NULL WHERE id=?').run(id);
+      for (const table of ['occurrence_completion_evidence', 'occurrence_close_events']) db.prepare(`DELETE FROM ${table} WHERE occurrence_id=?`).run(id);
+      db.prepare('UPDATE occurrence_rule_events SET delivered=0 WHERE occurrence_id=?').run(id);
+    },
     queueRuleEvent(id: string, at: number): void { db.prepare('INSERT OR IGNORE INTO occurrence_rule_events(occurrence_id,at) VALUES(?,?)').run(id, at); },
     pendingRuleEvents: (): Array<{ occurrence_id: string; at: number }> => db.prepare('SELECT occurrence_id,at FROM occurrence_rule_events WHERE delivered=0 ORDER BY at,occurrence_id').all() as Array<{ occurrence_id: string; at: number }>,
     acknowledgeRuleEvent(id: string): void { db.prepare('UPDATE occurrence_rule_events SET delivered=1 WHERE occurrence_id=?').run(id); },

@@ -174,6 +174,13 @@ export const NOTIFICATIONS_BRIDGE_ROW_ERROR_ATTR =
 export const NOTIFICATIONS_BRIDGE_EMPTY_ATTR =
   'data-recued-notifications-bridge-empty';
 export const NOTIFICATIONS_BRIDGE_LOADING_ATTR = 'data-recued-notifications-bridge-loading';
+/** D-414 — above the paired Bridges' switches: a Bridge with Approvals on
+ *  answers as the owner, whatever drives that computer's screen. Nothing
+ *  enforces it; the owner reads it where they turn Approvals on. */
+export const NOTIFICATIONS_BRIDGE_APPROVAL_NOTE =
+  'A Bridge with Approvals on can approve what an AI asks to do, as you. So can an AI that controls the screen of that Bridge’s computer.';
+export const NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR =
+  'data-recued-notifications-bridge-approval-note';
 export const NOTIFICATIONS_BRIDGE_RETRY_ATTR = 'data-recued-notifications-bridge-retry';
 
 // ════════════════════════════════════════════════════════════════
@@ -220,6 +227,7 @@ export type NotificationsSetBridgeModeCaller = (args: {
 export type NotificationsPanelState = 'loading' | 'ready' | 'error';
 
 export interface MountNotificationsPanelOptions {
+  onSummaryChange?: (text: string) => void;
   /** Host element the panel renders into. The panel appends a single
    *  wrapper div + rebuilds its inner contents across state changes.
    *  `dispose()` drops the wrapper. */
@@ -334,7 +342,7 @@ const COPY = {
   phone_callout_action: 'Turn on a channel below, or add one in',
   phone_callout_other: 'Another channel can carry them: turn one on below, or add one in',
   phone_callout_link: 'Connections',
-  lede: 'Where Recued reaches you. Notify sends you updates; Approvals sends the questions Recued needs answered before it acts.',
+  lede: 'Choose where to get updates and where to answer approval requests.',
   loading: 'Loading the ways Recued can reach you…',
   error_heading: 'Recued could not load the ways it can reach you.',
   toggling_label: 'Updating…',
@@ -1375,6 +1383,11 @@ export const mountNotificationsPanel = (
       group.appendChild(empty);
       return;
     }
+    const note = doc.createElement('p');
+    note.setAttribute(NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR, '');
+    note.className = 'notif-bridge-note';
+    note.textContent = NOTIFICATIONS_BRIDGE_APPROVAL_NOTE;
+    group.appendChild(note);
     for (const br of bridgeRows) group.appendChild(renderBridgeRow(br));
   };
 
@@ -1599,6 +1612,9 @@ export const mountNotificationsPanel = (
 
   const render = (): void => {
     if (disposed) return;
+    opts.onSummaryChange?.(state === 'loading' ? 'Loading…' : state === 'error' ? 'Check channels'
+      : reachesPhone === false ? 'Check phone setup' : reachesPhone ? 'Phone ready'
+      : rows.length === 1 ? '1 channel' : `${rows.length} channels`);
     if (pendingAxisFocus !== null) {
       const focusDoc = doc as Document & {
         activeElement?: Element | null;
@@ -2113,6 +2129,12 @@ export const NOTIFICATIONS_PANEL_STYLES = `
   font-size: 11px;
   color: var(--fg-muted);
   font-style: italic;
+}
+[${NOTIFICATIONS_PANEL_ATTR}] .notif-bridge-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-muted);
 }
 [${NOTIFICATIONS_PANEL_ATTR}] .notif-bridge-row {
   padding: 6px 8px;

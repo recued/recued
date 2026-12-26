@@ -11,6 +11,7 @@
 
 import {
   NOTIFICATION_CHANNEL_NAMES,
+  withUnseenSaid,
   type NotificationChannelName,
   type NotificationCredentialChannel,
 } from '@recued/contracts';
@@ -42,6 +43,15 @@ export interface NotificationMessage {
    *  Every other channel ignores it. */
   mail_ref?: { readonly slug: string; readonly record_id: string };
 }
+
+/** 2026-12-25 — the message with what its texts hide said in them: letters that draw nothing on a screen, which an AI can
+ *  write into a question or a value it asks about. Any other message as it is. */
+export const withHiddenSaid = (message: NotificationMessage): NotificationMessage => {
+  const said = <Part extends { title?: string; text: string }>(part: Part): Part => ({
+    ...part, text: withUnseenSaid(part.text), ...(part.title !== undefined ? { title: withUnseenSaid(part.title) } : {}) });
+  const { plain, chat } = message;
+  return { ...said(message), ...(plain !== undefined ? { plain: said(plain) } : {}), ...(chat !== undefined ? { chat: said(chat) } : {}) };
+};
 
 /** What a text channel shows of a message: its plain words when it has them. */
 export const forTextChannel = (message: NotificationMessage): NotificationMessage => {

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { PAIR_CODE_SUCCESS_LOCK_NAME } from '../src/auth/pair-code-success.js';
+import { SECRET_WORD_MASK } from '../src/shell/secret-on-screen.js';
 import { HARNESS_SERVER_PUBLIC_KEY } from './harness/server-identity.js';
 import { openChatHistory } from './helpers/chat-history.js';
 import {
@@ -298,6 +299,24 @@ test('cold-start credential corruption becomes a safe guided repair and exact re
 
   const recoveryKey = `${Array(23).fill('abandon').join(' ')} art`;
   await firstRecoveryWord.fill(recoveryKey);
+  // Secret on screen: each box keeps its word but paints discs, except the box being typed in,
+  // until "Show the words".
+  const cover = (index: number) => pairForm
+    .locator(`#webclient-pair-code-input-recovery-${index}`)
+    .evaluate((box) => getComputedStyle(box).getPropertyValue('-webkit-text-security'));
+  await firstRecoveryWord.focus();
+  expect(await cover(0)).toBe('none');
+  expect(await cover(1)).toBe('disc');
+  expect(await cover(23)).toBe('disc');
+  await expect(pairForm.locator('#webclient-pair-code-input-recovery-23')).toHaveValue('art');
+  await pairForm.getByRole('button', { name: 'Show the words', exact: true }).click();
+  const hideWords = pairForm.getByRole('button', { name: 'Hide the words', exact: true });
+  await expect(hideWords).toBeFocused();
+  expect(await cover(1)).toBe('none');
+  expect(await cover(23)).toBe('none');
+  await hideWords.press('Enter');
+  await expect(pairForm.getByRole('button', { name: 'Show the words', exact: true })).toBeFocused();
+  expect(await cover(1)).toBe('disc');
   await pairForm.getByRole('button', {
     name: 'Reconnect this browser',
   }).click();
@@ -4305,6 +4324,13 @@ test('an admin-confirmed server replacement reloads safely and completes one ver
 
   const generatedWords = form.locator('.rx-recovery-word-readonly span');
   await expect(generatedWords).toHaveCount(24);
+  // The words paint hidden until "Show the words" (shell/secret-on-screen.ts): every cell the
+  // same mask, so the page holds neither the words nor their lengths.
+  await expect(form.locator('.rx-recovery-words-readonly')).toHaveAttribute('data-recued-secret', 'hidden');
+  expect(new Set(await generatedWords.allTextContents())).toEqual(new Set([SECRET_WORD_MASK]));
+  await form.getByRole('button', { name: 'Show the words', exact: true }).press('Enter');
+  await expect(form.getByRole('button', { name: 'Hide the words', exact: true })).toBeFocused();
+  await expect(form.locator('.rx-recovery-words-readonly')).toHaveAttribute('data-recued-secret', 'shown');
   const newRecoveryKey = (await generatedWords.allTextContents()).join(' ');
   expect(newRecoveryKey.split(' ')).toHaveLength(24);
   expect(newRecoveryKey).not.toBe(recoveryKey);

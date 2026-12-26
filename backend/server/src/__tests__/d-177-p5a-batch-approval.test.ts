@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   BATCH_ASK_MAX_MEMBERS,
+  emptiesDetail,
+  heldArgsPreview,
   type Checkpoint,
   type ExecutionSource,
   type PreflightOverrideOffer,
@@ -326,6 +328,22 @@ const createCrashBatch = async (
 };
 
 describe('createBatchApprovalCoordinator registerHold', () => {
+  it('keeps the earlier change’s warning above a joined batch even when the latest hold has no details', async () => {
+    const first = checkpoint(1), second = checkpoint(2);
+    first.preflight_context = { held_details: [emptiesDetail('Phone')] };
+    const h = harness({ checkpoints: [first, second] });
+    for (const [i, cp] of [first, second].entries()) {
+      await h.coordinator.registerHold(hold(i + 1, {
+        checkpoint: cp, ingredient_slug: 'hubspot-catalog', operation_id: 'contact.update',
+        ask_context: { tool_slug: 'contact.update', risk_tier: 'write', reason: 'Review the contact' },
+        args_preview: { contact_id: String(i), 'body.properties.phone': i ? '123' : '' },
+      }));
+    }
+    const [message] = h.notifier.ask.mock.calls[1]!;
+    expect(message.text).toContain('- Empties: 1. Phone');
+    expect(message.plain?.text).toContain('- Empties: 1. Phone');
+  });
+
   it('re-renders one ask for a fresh open row whose v1 ask never persisted', async () => {
     const cp = checkpoint(1);
     const actions = createGatedActionStore(
@@ -528,6 +546,22 @@ describe('createBatchApprovalCoordinator registerHold', () => {
         expect.objectContaining({ member_id: 'm2', checkpoint_id: 'checkpoint-2' }),
       ],
     });
+  });
+
+  // 2026-12-25 — it read "1. (args unavailable) 2. (args unavailable)" above the button that sends both.
+  it('a call too long to be kept whole is listed by how it begins, beside one that is whole', async () => {
+    const h = harness({});
+    const long = heldArgsPreview({ to: 'user-1@example.test', subject: 'hello 1', body: `Hi one. ${'All of it. '.repeat(600)}` });
+    expect([long.args_preview, long.args_brief === undefined]).toEqual([undefined, false]);
+    await h.coordinator.registerHold(hold(1, { args_preview: undefined, ...long }));
+    await h.coordinator.registerHold(hold(2));
+    const { text } = h.notifier.ask.mock.calls[1]![0] as { text: string };
+    expect(text).not.toContain('unavailable');
+    expect(text).toMatch(/1\. to: user-1@example\.test · subject: hello 1 · body: Hi one\. All of it\. [^]*2\. to: user-2@example\.test · subject: hello 2/u);
+    // Kept with the batch, so a restart's ask says it too.
+    const [first, second] = (await h.batchAskStore.get('batch-1'))!.members;
+    expect([first!.args_brief, first!.args_preview, second!.args_brief]).toEqual([long.args_brief, undefined, undefined]);
+    expect(first!.summary).toMatch(/^to: user-1@example\.test · subject: hello 1 · body: Hi one\./u);
   });
 
   it('links every member receipt to one stable batch while ask ids re-render', async () => {

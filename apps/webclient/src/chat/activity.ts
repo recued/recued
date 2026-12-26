@@ -34,6 +34,14 @@ import {
   classForTransparencyEventKind,
   DEFAULT_TRANSPARENCY_STREAM_SETTINGS,
   defaultRedactionForKind,
+  GOAL_AUTOMATIONS_TOOL,
+  GOAL_BACK_TOOL,
+  GOAL_END_TOOL,
+  GOAL_KEEP_TOOL,
+  GOAL_LOOK_UP_TOOL,
+  GOAL_RECORD_TOOL,
+  GOAL_RESULT_TOOL,
+  GOAL_TASK_TOOL,
   renderTransparencyTemplate,
   tier1CallTitle,
   validateTransparencyEvent,
@@ -106,16 +114,26 @@ interface CallNaming { readonly tool_name: string; readonly args?: unknown; read
 const VERB_FORMS: Readonly<Record<string, readonly [doing: string, done: string]>> = {
   add: ['adding', 'added'], ask: ['asking', 'asked'], cancel: ['cancelling', 'cancelled'],
   change: ['changing', 'changed'], edit: ['editing', 'edited'], forget: ['forgetting', 'forgot'],
+  // 2026-12-16 (D-342 §81) — "Let a pursuit go".
+  let: ['letting', 'let'],
   look: ['looking', 'looked'], mark: ['marking', 'marked'], move: ['moving', 'moved'],
-  pause: ['pausing', 'paused'], read: ['reading', 'read'], record: ['recording', 'recorded'],
-  remove: ['removing', 'removed'], resume: ['resuming', 'resumed'], run: ['running', 'ran'],
-  save: ['saving', 'saved'], schedule: ['scheduling', 'scheduled'], search: ['searching', 'searched'],
-  stop: ['stopping', 'stopped'], tick: ['ticking', 'ticked'],
+  note: ['noting', 'noted'], pause: ['pausing', 'paused'], read: ['reading', 'read'], record: ['recording', 'recorded'],
+  remove: ['removing', 'removed'], reply: ['replying', 'replied'], resume: ['resuming', 'resumed'], run: ['running', 'ran'],
+  save: ['saving', 'saved'], schedule: ['scheduling', 'scheduled'], search: ['searching', 'searched'], send: ['sending', 'sent'],
+  start: ['starting', 'started'], stop: ['stopping', 'stopped'], switch: ['switching', 'switched'], take: ['taking', 'took'],
+  tell: ['telling', 'told'],
+  tick: ['ticking', 'ticked'],
 };
 
 /** Tools of the chat's own that are no AI tool with a card, named here. */
 const CORE_TOOL_TITLES: Readonly<Record<string, string>> = {
   'tools.search': 'Look for the right tool',
+  // 2026-12-22 — the AI's own notes on the request ("used request.dissection ✓").
+  'request.dissection': 'Note what you asked for', 'outcome.report': 'Note how it went',
+  // D-419 — a goal's own steps, in its Chat. The email it writes and the automation it suggests have a card, which names them.
+  [GOAL_RECORD_TOOL]: 'Read where the goal stands', [GOAL_KEEP_TOOL]: 'Save a result', [GOAL_RESULT_TOOL]: 'Read an earlier result',
+  [GOAL_TASK_TOOL]: 'Add a task', [GOAL_BACK_TOOL]: 'Take back what no longer holds', [GOAL_LOOK_UP_TOOL]: 'Ask the web', [GOAL_END_TOOL]: 'Stop for now',
+  [GOAL_AUTOMATIONS_TOOL]: 'Look at your automations',
 };
 
 /** What a call that names a recipe does to it; any other names a recipe it runs. */
@@ -291,6 +309,8 @@ const WITHDRAWN_WORDS: Record<NonNullable<PlanApprovalCard['withdrawn']>, string
   owner_answered: 'withdrawn when you replied',
   taken_over: 'withdrawn when you took the case over',
   newer_message: 'withdrawn when the customer wrote again',
+  goal_over: 'withdrawn when Recued stopped working on the goal it was for',
+  goal_moved_on: 'withdrawn when its goal no longer needed it',
   other: 'withdrawn by the automation',
 };
 

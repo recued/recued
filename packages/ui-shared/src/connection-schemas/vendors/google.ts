@@ -57,7 +57,7 @@ const GOOGLE_FIELDS: readonly ConnectionField[] = [
     label: 'Auth Type',
     type: 'select',
     options: ['oauth2_refresh'],
-    help: 'Google Drive asks you to sign in, and Recued stays signed in for you.',
+    help: 'Google asks you to sign in, and Recued stays signed in for you.',
     hidden: true,
   },
   {
@@ -115,6 +115,16 @@ export const GOOGLE_SCHEMA_INITIAL_VALUES: Readonly<Record<string, string>> = {
   'auth.token_endpoint': GOOGLE_OAUTH_TOKEN_URL,
 };
 
+/** Where the API at `apiBase` is turned on: Google's library has a page for each, named after the API's own host. Two
+ *  share a host, so their pages have names of their own. */
+export const googleApiPage = (apiBase: string): string => {
+  const { hostname, pathname } = new URL(apiBase);
+  const name = hostname !== 'www.googleapis.com' ? hostname
+    : pathname.startsWith('/calendar/') ? 'calendar-json.googleapis.com'
+      : pathname.startsWith('/drive/') ? 'drive.googleapis.com' : undefined;
+  return `console.cloud.google.com/apis/library${name === undefined ? '' : `/${name}`}`;
+};
+
 export const googleSchema: VendorConnectionSchema = {
   vendor: 'google',
   kind: 'api',
@@ -123,4 +133,11 @@ export const googleSchema: VendorConnectionSchema = {
     'Cloud file storage — list, read, and download documents from a Drive folder; uploads ask. OAuth 2.0 via your own Google Cloud app.',
   fields: GOOGLE_FIELDS,
   initialValues: GOOGLE_SCHEMA_INITIAL_VALUES,
+  wordsForPack: (packName, apiBase) => ({
+    description: `The Google sign-in that ${packName} uses.`,
+    help: {
+      'auth.client_id': 'From your Google Cloud app — console.cloud.google.com → APIs & Services → Credentials → OAuth 2.0 Client ID (Web application). '
+        + `In the same project, turn on the API this pack uses: ${googleApiPage(apiBase)}`,
+    },
+  }),
 };

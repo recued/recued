@@ -586,10 +586,17 @@ for (const [button, method, outcome] of [
   test(`D-325: ${outcome} closes the original commitment in Today and survives reopening`, async ({ page }) => {
     await boot(page);
     await page.getByRole('button', { name: button, exact: true }).click();
-    await expect(page.locator('[data-today-task-notice]')).toHaveText(`${outcome} “Deliver the draft to Maya”.`);
+    await expect(page.locator('[data-today-task-notice]')).toHaveText(`${outcome} “Deliver the draft to Maya”. Undo`);
     await expect(page.locator('[data-today-task-notice]')).toBeFocused();
     await expect(page.getByRole('link', { name: 'Deliver the draft to Maya', exact: true })).toHaveCount(0);
-    expect(await mutations(page)).toEqual([{ method, args: { id: 'promise' } }]);
+    // D-343 §10.64 — a wrong press is undone beside the notice, and the list has it again.
+    await page.locator('[data-today-task-notice]').getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect(page.locator('[data-today-task-notice]')).toHaveText('“Deliver the draft to Maya” is open again.');
+    await expect(page.locator('[data-today-task-notice]')).toBeFocused();
+    await expect(page.getByRole('link', { name: 'Deliver the draft to Maya', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: button, exact: true }).click();
+    await expect(page.getByRole('link', { name: 'Deliver the draft to Maya', exact: true })).toHaveCount(0);
+    expect(await mutations(page)).toEqual([method, 'work_entity.commitment.reopen', method].map(call => ({ method: call, args: { id: 'promise' } })));
     await page.reload();
     await expect(page.locator('[data-today-view]')).toHaveAttribute('aria-busy', 'false');
     await expect(page.getByRole('link', { name: 'Deliver the draft to Maya', exact: true })).toHaveCount(0);
@@ -604,7 +611,7 @@ test('D-325: a failed close leaves the commitment open and retryable', async ({ 
   await expect(page.getByRole('link', { name: 'Deliver the draft to Maya', exact: true })).toBeVisible();
   await page.evaluate(() => { delete document.documentElement.dataset.todayWriteFailure; });
   await page.getByRole('button', { name: 'Mark fulfilled Deliver the draft to Maya', exact: true }).click();
-  await expect(page.locator('[data-today-task-notice]')).toHaveText('Done “Deliver the draft to Maya”.');
+  await expect(page.locator('[data-today-task-notice]')).toHaveText('Done “Deliver the draft to Maya”. Undo');
 });
 
 for (const [button, method, state] of [

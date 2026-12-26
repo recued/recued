@@ -420,7 +420,8 @@ export interface CanonicalMessage {
    *  like `headers`: the email chat door measures a request's age with it,
    *  never with a Date line its sender wrote. */
   provider_received_at?: number;
-  /** Plaintext body (canonicalized from HTML when only HTML exists). */
+  /** What the email shows, as text (D-421): from its HTML, without what the
+   *  HTML hides, and from its plain text only when it has no HTML. */
   body_text: string;
   /** Optional raw HTML body. Stored only when the caller enables
    *  HTML ingestion (future commit — Phase D keeps FTS on text). */
@@ -431,12 +432,12 @@ export interface CanonicalMessage {
    *  later CAS ingest; providers never upload bytes to a cloud service. */
   attachments?: InboundMailAttachmentPart[];
   /** D-315 — the sender's display name (`"UPS" <pkginfo@ups.com>` → `UPS`),
-   *  empty or absent when the message gives none. ⚠ IN MEMORY ONLY: never
-   *  stored on the row. The ingest hands it to its derivation hooks, where a
-   *  mail-fact template's sender condition and `from_name` rules read it. */
+   *  empty or absent when the message gives none. The ingest hands it to its
+   *  derivation hooks, where a mail-fact template's sender condition and
+   *  `from_name` rules read it. The row keeps `mailSenderName` of it. */
   from_name?: string;
   /** D-315 — header name (lower case) → its first value, for the mail-fact
-   *  templates that read a header. In memory only, like `from_name`. */
+   *  templates that read a header. In memory only. */
   headers?: Readonly<Record<string, string>>;
 }
 
@@ -453,6 +454,26 @@ export const mailParsedFromName = (
   if (from === undefined) return '';
   const first = 'value' in from ? from : from[0];
   return first?.value[0]?.name?.trim() ?? '';
+};
+
+/** The sender's name as an email's row keeps it (`MAIL_SENDER_NAME_FIELD`) and the app's mail lists show it; undefined
+ *  when the email gives none.
+ *  ⚠ The sender writes it, and in a list it stands where the address stood. So it is one line, without characters that
+ *  turn the reading direction, and a name that holds an address is none: the real address is shown instead. */
+export const mailSenderName = (msg: Pick<CanonicalMessage, 'from_name'>): string | undefined => {
+  const name = [...(msg.from_name ?? '').replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim()].slice(0, 200).join('');
+  return /[\p{L}\p{N}]/u.test(name) && !name.normalize('NFKC').includes('@') ? name : undefined;
+};
+
+/** Absent when the email gives no name, and on a row stored before Recued kept it.
+ *  ⛔ Not for an AI: its mail tools leave it out (`mailFieldsForAi`). The privacy layer hides the addresses it knows, and
+ *  a person's name would stand beside them in clear. */
+export const MAIL_SENDER_NAME_FIELD = 'sender_name';
+
+/** A stored email's fields as an AI's mail tool gives them. */
+export const mailFieldsForAi = (hot: Readonly<Record<string, unknown>>): Record<string, unknown> => {
+  const { [MAIL_SENDER_NAME_FIELD]: _name, ...fields } = hot;
+  return fields;
 };
 
 const ENCODED_WORD = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
@@ -836,8 +857,10 @@ export interface ProviderHealth {
   /** Unix-ms of the last successful fetch / poll / idle tick. 0
    *  before the first success. */
   last_successful_sync_at: number;
-  /** Rolling error count across the last 24 h. */
+  /** Rolling error count across the last 24 h, and when the last one was
+   *  (`recent-errors.ts`). */
   error_count_24h: number;
+  last_error_at?: number;
   /** Depth of the provider's internal fetch / delta queue. */
   pending_queue_size: number;
 }
@@ -898,6 +921,10 @@ export interface InitialScanProgress {
  *  rows. */
 export type MailStoredIds = (from: number, to: number, folder?: string) => Promise<readonly string[]>;
 
+/** 2026-12-20 — the `source_id`s of the copies the mailbox holds whose `labels` hot field names `label`, newest first.
+ *  Supplied by the collection, which owns the rows. */
+export type MailStoredLabelled = (label: string) => Promise<readonly string[]>;
+
 /** 2026-12-01 — what continuous sync may know of the mailbox. Gmail's recovery, when its history position has aged
  *  out, lists the window again and compares it with what the mailbox holds (D-413 slice 1). */
 export interface ProviderSyncOptions {
@@ -905,6 +932,9 @@ export interface ProviderSyncOptions {
   /** D-413 — the stored copies of a date range: one a recovery's listing missed was deleted or moved meanwhile, or
    *  its date differs from the provider's, and is checked on its own. */
   storedIds?: MailStoredIds;
+  /** 2026-12-20 — the copies held under a label: Gmail's once-only look for the copies an earlier read kept in its
+   *  Trash, from before Trash counted as deleted on every read (D-348 §8.8, 4e). */
+  storedLabelled?: MailStoredLabelled;
   /** D-413 — the earliest date (unix-ms) the mailbox lists: its window, never before its start date (D-403's
    *  `sync_from`), to the millisecond. A recovery lists nothing older: a copy from before the start is not stored
    *  again, so listing it would read it in full at every recovery for nothing. Absent ⇒ the provider's configured
@@ -1129,6 +1159,9 @@ export const createMailSyncOutcomeReporter = (deps: {
 export interface MailDispatchBoundary {
   revalidate?(): Promise<void>;
   assertActive(): void;
+  /** `MailSendInput.withhold`: a refusal's words that repeat it are neither logged nor passed on (`withoutWithheld`). It
+   *  travels here and not in the message, because a send-only account keeps the message (`smtp-provider.ts`). */
+  withhold?: string;
 }
 
 export const isOutlookMoveFolderId = (value: unknown): value is string =>
@@ -1200,6 +1233,12 @@ export interface MailProvider {
   /** Begin continuous sync. Returns a stop function that cancels
    *  timers / closes IDLE connections. */
   startSync(cb: ProviderSyncCallback, opts?: ProviderSyncOptions): Promise<() => Promise<void>>;
+  /** Whether a mailbox read folder by folder (IMAP, Outlook) brings in its sent mail. Absent for Gmail's, which always
+   *  does, for one that only sends, and until an IMAP mailbox has connected. */
+  readonly sentMail?: import('@recued/contracts').MailSentState | undefined;
+  /** D-423 — read what is new now, for a provider read on a clock; nothing while a read runs. Absent where the mailbox says
+   *  at once that an email came (IMAP). */
+  lookNow?(): void;
   /** Release connections + timers. Called from
    *  `MailCollection.close()` on drain. Idempotent. */
   close(): Promise<void>;

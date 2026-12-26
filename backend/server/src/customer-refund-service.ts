@@ -6,30 +6,21 @@ import type { CustomerRefundPrepareInput,CustomerRefundAction,CustomerRefundAppl
 import type { RecordsStore } from './records/store.js';
 import type { QuoteSignoffService } from './quote-signoff-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierRefundQuestion } from './earlier-money-questions.js';
+import { refundQuestion } from './money-questions.js';
 import { emptyRefundBalance,refundUnits as units,refundDecimal as decimal,refundEntryFields } from './customer-refund-ledger.js';
 import { createCustomerRefundReceiptMail } from './customer-refund-receipt-mail.js';
 import { createCustomerRefundCorrections } from './customer-refund-correction-service.js';
 import { customerRefundRecordIdentity,matchesCustomerRefundIdentity,issuedCustomerRefund,type IssuedCustomerRefund } from './customer-refund-identity.js';
 const hash=(value: unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-interface Plan { request: CustomerRefundPrepareInput;snapshot_hash: string;write_hash: string;payment_identity: string;action: CustomerRefundAction }
+interface Plan {
+  request: CustomerRefundPrepareInput;snapshot_hash: string;write_hash: string;payment_identity: string;action: CustomerRefundAction;
+  /** What the owner was asked, word for word. Missing in one prepared before 2026-12-25. */
+  question?: string;
+}
+const asked=(plan: Plan): string=>plan.question??earlierRefundQuestion(plan.action);
 interface Row { action_id: string;request_key: string;signoff_id: string;kind: 'credit'|'refund';credit_id: string;payment_id: string;payment_identity: string;
   plan_hash: string;plan_ciphertext: string;created_at: number;applied_at: number|null;run_id: string|null;actor: string|null;applied_record_hash: string|null }
-const summary=(a: CustomerRefundAction)=>[
-  a.kind==='credit' ? `Issue paid invoice credit ${a.credit.credit_ref} on invoice ${a.invoice_ref}.` : `Record refund ${a.refund!.refund_ref} already completed outside Recued on invoice ${a.invoice_ref}.`,
-  `Original payment ${a.payment.payment_id}: ${a.payment.amount} ${a.currency}, received ${a.payment.received_on}.`,
-  `Original invoice total stays ${a.invoice_total} ${a.currency}. Recorded payments stay ${a.amount_paid} ${a.currency}.`,
-  `Unpaid invoice credits stay ${a.amount_credited} ${a.currency}. Customer still owes: ${a.outstanding} ${a.currency}.`,
-  `Paid invoice credit: ${a.credit.amount} ${a.currency} · ${a.credit.issued_on}. Reason: ${a.credit.reason}`,
-  ...(a.refund ? [`Record returned: ${a.refund.amount} ${a.currency} · ${a.refund.returned_on}. Reason: ${a.refund.reason}`,
-    ...(a.refund.method ? [`Method: ${a.refund.method}`] : []),...(a.refund.reference ? [`Refund reference: ${a.refund.reference}`] : [])] : []),
-  `Paid invoice credits: ${a.before.amount_refund_credited} → ${a.after.amount_refund_credited} ${a.currency}.`,
-  `Recorded refunds: ${a.before.amount_refunded} → ${a.after.amount_refunded} ${a.currency}.`,
-  `Refund still owed: ${a.before.refund_due} → ${a.after.refund_due} ${a.currency}.`,
-  `Recorded net received: ${a.before.net_received} → ${a.after.net_received} ${a.currency}.`,
-  `Invoice after all credits: ${a.before.net_invoice_total} → ${a.after.net_invoice_total} ${a.currency}.`,
-  'Keep the original invoice, payments, unpaid credits and agreed work. The customer’s outstanding debt stays unchanged.',
-  'This saves a local record after owner review. It does not send money or contact a payment provider.',
-].join('\n');
 export const createCustomerRefundService=(deps: { db: Database.Database;records: RecordsStore;signoffs: QuoteSignoffService;codec: PreapprovalCodec;now: ()=>number })=>{
   deps.db.exec(`CREATE TABLE IF NOT EXISTS customer_refund_actions (
     action_id TEXT PRIMARY KEY,request_key TEXT UNIQUE NOT NULL,signoff_id TEXT NOT NULL,kind TEXT NOT NULL,credit_id TEXT NOT NULL,payment_id TEXT NOT NULL,payment_identity TEXT NOT NULL,
@@ -52,7 +43,7 @@ export const createCustomerRefundService=(deps: { db: Database.Database;records:
       || plan.action.prepared_at!==row.created_at || plan.request.signoff_id!==row.signoff_id || plan.request.payment_id!==row.payment_id || plan.request.kind!==row.kind) return stale();freshRow(row);return plan;
   };
   const entry=(row: Row,plan: Plan): CustomerRefundAction=>({ ...plan.action,applied_at: row.applied_at,...(row.run_id ? { run_id: row.run_id } : {}),...(row.actor ? { actor: row.actor } : {}) });
-  const preview=(row: Row,plan: Plan): CustomerRefundPreview=>({ action: entry(row,plan),review: { action_id: row.action_id,expected_plan_hash: row.plan_hash,summary: summary(plan.action) } });
+  const preview=(row: Row,plan: Plan): CustomerRefundPreview=>({ action: entry(row,plan),review: { action_id: row.action_id,expected_plan_hash: row.plan_hash,summary: asked(plan) } });
   const assertCredit=(credit: CustomerPaidCreditEntry,signoff_id: string)=>{
     const issued=rowFor(credit.credit_id);
     if (!issued || issued.kind!=='credit' || issued.signoff_id!==signoff_id || issued.applied_at===null || issued.credit_id!==credit.credit_id || issued.payment_id!==credit.payment_id
@@ -106,7 +97,7 @@ export const createCustomerRefundService=(deps: { db: Database.Database;records:
     const ids: string[]=[];seen.clear();while (current) { if (seen.has(current.refund_id)) return stale();seen.add(current.refund_id);ids.push(current.refund_id);current=current.reversal?.replacement_refund_id ? byId.get(current.reversal.replacement_refund_id) : undefined; }
     return ids.length ? ids : [action_id];
   };
-  const mail=createCustomerRefundReceiptMail({ db: deps.db,codec: deps.codec,now: deps.now,copy,assertCurrent: assertDocumentCurrent,relatedActions });
+  const mail=createCustomerRefundReceiptMail({ db: deps.db,codec: deps.codec,now: deps.now,timeZone: deps.signoffs.ownerTimeZone,copy,assertCurrent: assertDocumentCurrent,relatedActions });
   return {
     prepareCorrection: corrections.prepare,applyCorrection: corrections.apply,correctionHistory: corrections.history,
     copy,draft: mail.draft,guardSend: mail.guardSend,
@@ -145,14 +136,14 @@ export const createCustomerRefundService=(deps: { db: Database.Database;records:
         const action: CustomerRefundAction={ action_id,kind: request.kind,signoff_id: history.signoff_id,invoice_id: history.invoice_id,invoice_ref: history.invoice_ref,currency: history.currency,
           invoice_total: history.total,amount_paid: history.invoice.amount_paid,amount_credited: history.invoice.amount_credited??'0.0000',outstanding: history.invoice.outstanding,
           credit,refund,payment,before,after,prepared_at: deps.now(),prepared_by,applied_at: null };
-        const plan: Plan={ request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,payment_identity: identity('payment',payment.payment_id),action };const plan_hash=hash(plan);const ciphertext=deps.codec.sealSync(plan);requireCurrent(plan);
+        const plan: Plan={ request,snapshot_hash: history.snapshot_hash!,write_hash: base.write_hash,payment_identity: identity('payment',payment.payment_id),action,question: refundQuestion(action) };const plan_hash=hash(plan);const ciphertext=deps.codec.sealSync(plan);requireCurrent(plan);
         deps.db.prepare('INSERT INTO customer_refund_actions (action_id,request_key,signoff_id,kind,credit_id,payment_id,payment_identity,plan_hash,plan_ciphertext,created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING').run(action_id,key,history.signoff_id,request.kind,credit.credit_id,payment.payment_id,plan.payment_identity,plan_hash,ciphertext,action.prepared_at);
         const row=deps.db.prepare('SELECT * FROM customer_refund_actions WHERE request_key=?').get(key) as Row|undefined;if (!row) return stale();return { row,plan: row.action_id===action_id ? plan : null };
       }).immediate();
       if (saved.plan) return preview(saved.row,saved.plan);const winner=await open(saved.row);if (hash(winner.request)!==hash(request)) invalid('This preview key was used for different refund fields.');const row=freshRow(saved.row);if (row.applied_at===null) requireCurrent(winner);return preview(row,winner);
     },
     async apply(input: CustomerRefundApplyInput,meta?: StepMeta): Promise<CustomerRefundApplyResult> {
-      const row=rowFor(uuid(input.action_id));if (!row) return stale();const plan=await open(row);if (input.expected_plan_hash!==row.plan_hash || input.summary!==summary(plan.action)) return stale();
+      const row=rowFor(uuid(input.action_id));if (!row) return stale();const plan=await open(row);if (input.expected_plan_hash!==row.plan_hash || input.summary!==asked(plan)) return stale();
       return deps.db.transaction(()=>{
         deps.codec.assertUnlocked();const fresh=freshRow(row);const result=(already_applied: boolean): CustomerRefundApplyResult=>({ action_id: row.action_id,kind: row.kind,signoff_id: row.signoff_id,already_applied });if (fresh.applied_at!==null) return result(true);
         const base=requireCurrent(plan);const a=plan.action;const appliedAt=deps.now();const recorded_at=new Date(appliedAt).toISOString();

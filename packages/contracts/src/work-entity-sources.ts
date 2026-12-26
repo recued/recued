@@ -593,12 +593,14 @@ export interface WorkEntitySourcePreviewField {
  *    the `progress` coercion) and the canonical BOOLEAN is strict
  *    equality against the declared comparand (Planner `done` =
  *    `percentComplete == 100`).
+ *  - `completion_status` — two distinct provider values for open and done.
+ *    Other values cannot establish task completion.
  *  - `transform` (CORE #8e) — the projection-derive class: run one
  *    whitelisted pure transform (`WORK_ENTITY_CANONICAL_TRANSFORM_FNS`)
  *    over a remote text path, deriving a canonical STRING (Confluence
  *    `title ← strip_html(body.storage.value)` — an inline task carries
  *    no title field, only an XHTML body). */
-export const WORK_ENTITY_CANONICAL_DERIVE_KINDS = ['number_equals', 'transform'] as const;
+export const WORK_ENTITY_CANONICAL_DERIVE_KINDS = ['number_equals', 'completion_status', 'transform'] as const;
 export type WorkEntityCanonicalDeriveKind = (typeof WORK_ENTITY_CANONICAL_DERIVE_KINDS)[number];
 
 /** D-192 CORE #8e — the closed whitelist of pure transforms a
@@ -627,6 +629,14 @@ export interface WorkEntityCanonicalNumberEquals {
   value: number;
 }
 
+/** Strict status mapping for a read-only task completion flag. */
+export interface WorkEntityCompletionStatus {
+  kind: 'completion_status';
+  field: string;
+  open: string;
+  done: string;
+}
+
 /** CORE #8e — the `transform` derivation: run one whitelisted pure
  *  transform over a remote text path to derive a canonical string. Row
  *  semantics: absent remote value → the canonical field is absent (the
@@ -648,13 +658,14 @@ export interface WorkEntityCanonicalTransformDerivation {
 /** One declared canonical derivation — the object form of a
  *  `projection.canonical` value (a discriminated union on `kind`). Only
  *  fields in the kind's applicability set may carry one (validator-
- *  gated: `WORK_ENTITY_SOURCE_DERIVABLE_CANONICAL` for `number_equals`,
+ *  gated: `WORK_ENTITY_SOURCE_DERIVABLE_CANONICAL` for boolean results,
  *  `WORK_ENTITY_SOURCE_TRANSFORMABLE_CANONICAL` for `transform`), and a
  *  derived field may NOT be writable: it has no single vendor read path
  *  for the write executor's patch-target fallback, and no closed inverse
  *  exists in v1. */
 export type WorkEntityCanonicalDerivation =
   | WorkEntityCanonicalNumberEquals
+  | WorkEntityCompletionStatus
   | WorkEntityCanonicalTransformDerivation;
 
 export interface WorkEntitySourceProjection {
@@ -662,7 +673,7 @@ export interface WorkEntitySourceProjection {
    *  coalescable fields (`WORK_ENTITY_SOURCE_COALESCABLE_CANONICAL`,
    *  D-192 CORE #8d) — an ordered ARRAY of ≥ 2 remote field paths
    *  (first usable wins); or — for the closed derivable fields — a
-   *  declared `WorkEntityCanonicalDerivation` object: `number_equals`
+   *  declared `WorkEntityCanonicalDerivation` object: a boolean mapping
    *  on `WORK_ENTITY_SOURCE_DERIVABLE_CANONICAL` (CORE #8c) or a
    *  `transform` on `WORK_ENTITY_SOURCE_TRANSFORMABLE_CANONICAL`
    *  (CORE #8e). Keys are closed per kind

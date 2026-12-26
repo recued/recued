@@ -637,6 +637,24 @@ describe('D-130 P2 — projectOpportunityMeta', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('D-130 P2 — SalesforceOpportunityReconciler.listUpdatedSince', () => {
+  it.each([true, false])('projects the currency only when the org supports it (%s)', async (available) => {
+    const selects: string[] = [];
+    const fetcher = async (url: string | URL): Promise<Response> => {
+      const query = new URL(url).searchParams.get('q')!;
+      selects.push(query);
+      if (!available && query.includes('CurrencyIsoCode')) return new Response('No such column', { status: 400 });
+      const row = rawOpportunity(available && query.includes('CurrencyIsoCode') ? { CurrencyIsoCode: 'EUR' } : {});
+      return Response.json({ records: [row], done: true });
+    };
+    const reconciler = new SalesforceOpportunityReconciler({ search: { fetcher: fetcher as typeof fetch, refreshAuth: async () => sampleAuth() } });
+    const out = [];
+    for await (const row of reconciler.listUpdatedSince(sampleSalesforceConnection(), 1, 50)) out.push(reconciler.toMeta(row));
+    expect(selects[0]).toContain('CurrencyIsoCode');
+    expect(out).toHaveLength(1);
+    expect(out[0]?.currency).toBe(available ? 'EUR' : undefined);
+    if (!available) expect(selects).toEqual([selects[0], selects[0]!.replace(', CurrencyIsoCode', '')]);
+  });
+
   it('yields slim records keyed on salesforce_opportunity_<Id> with parsed modified_at', async () => {
     const fetcher = async (): Promise<Response> =>
       new Response(

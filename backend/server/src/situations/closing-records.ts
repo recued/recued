@@ -68,12 +68,20 @@ export interface ClosingRecords {
   pursuit(ref: SituationRef, day?: string, time_zone?: string): ClosingItem | null;
   /** Today on a zone's clock (the server's when none is given): the latest day a record is for. */
   today(time_zone?: string): string;
-  /** A day's records, written together; one the owner said happened on another day (its `day`) is kept on that day. */
-  record(input:{ day: string; records: readonly ClosingRecordInput[]; time_zone?: string }): Episode[];
+  /** A day's records, written together; one the owner said happened on another day (its `day`) is kept on that day.
+   *  2026-12-25 (D-343 §10.66) — `take_off`: the ids of records the owner wants left out of the day after all
+   *  (`RecordedOfDay.id`), gone in the same write; one this call records again is kept. */
+  record(input:{ day: string; records: readonly ClosingRecordInput[]; time_zone?: string; take_off?: readonly string[] }): Episode[];
+  /** 2026-12-25 (D-343 §10.66) — the id a record of that day is kept by: that of the one it replaces, when the day has one. */
+  idOf(day: string, record: ClosingRecordInput): string;
   /** D-343 (2026-11-15) — what is already recorded for a day, from any conversation (a Telegram
    *  chat, the app's, an email's): each record's words, outcome, the item it cites if any, and when
    *  it was written. A record of the same item on the same day replaces it (`recordId`). */
   recorded(day: string, time_zone?: string): RecordedOfDay[];
+  /** 2026-12-24 (D-343 §10.63) — the days whose records say the owner did this item, the latest first, each in its words. */
+  doneOn(ref: SituationRef, time_zone?: string): Array<{ readonly day: string; readonly title: string }>;
+  /** 2026-12-24 (D-343 §10.63) — each of those records says skipped instead, on its own day, under `title` when one is given. */
+  takeBack(ref: SituationRef, title?: string): Episode[];
   /** 2026-11-30 — the pursuits the evening notice of `day` asked about (Ask me in the evening, as often as each one's How
    *  often), still worked toward: each by its ref and name, and whether it is private. None for a day no notice asked. */
   asked(day: string): Array<{ readonly ref: SituationRef; readonly name: string; readonly private: boolean }>;
@@ -87,9 +95,19 @@ export interface ClosingRecords {
   /** 2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda has it on this date -> link it") — the
    *  owner's pursuits they were working toward on `day` (`pursuit`'s rule: still worked toward, or ended that day or
    *  later), each by its ref and name, and whether it is private: what a record of that day can be linked to by name. */
-  pursuitsOn(day: string, time_zone?: string): Array<{ readonly ref: SituationRef; readonly name: string; readonly private: boolean }>;
+  pursuitsOn(day: string, time_zone?: string): Array<{ readonly ref: SituationRef; readonly name: string; readonly private: boolean;
+    /** 2026-12-19 — its progress as it stands, for the record's answer to show beside it (`episode-record-tool`). */
+    readonly progress?: { readonly value: number; readonly unit: string } }>;
+  /** 2026-12-19 (the owner: "fix the still open", case 1's check-in 23) — the pursuits worked toward on `day` whose number
+   *  (`readings.progress`) is dated that day on `time_zone`'s clock and was last set by `by`, the ref a conversation's or an
+   *  app's write keeps (`aiAssetSourceRef`: `chat:<session>`, `mcp:<token>`): a number the owner said there. Not one an app
+   *  or device feeds, nor one the owner typed in Yours. */
+  numberSetOn?(day: string, by: string, time_zone?: string): Array<{ readonly ref: SituationRef; readonly name: string; readonly private: boolean;
+    readonly progress: { readonly value: number; readonly unit: string } }>;
 }
 export interface RecordedOfDay {
+  /** 2026-12-25 (D-343 §10.66) — what `record`'s `take_off` names it by. */
+  readonly id: string;
   readonly title: string; readonly outcome: ClosingOutcome;
   readonly ref?: SituationRef; readonly recorded_at: number;
   /** 2026-11-30 — the pursuit it served, beside its item (its second subject), so a close marks that pursuit recorded too. */
@@ -119,6 +137,8 @@ export const createClosingRecords = (deps: {
   /** A day's records were written (closing from Telegram, Slack or the chat): an open Yours or
    *  Today refreshes from it, as from any warehouse change. */
   onRecorded?: (episodes: readonly Episode[]) => void;
+  /** 2026-12-25 (D-343 §10.66) — and records taken off a day, by their ids. */
+  onTakenOff?: (ids: readonly string[]) => void;
 }): ClosingRecords => {
   const now = deps.now ?? Date.now;
   const resolver = createWorkEntityResolver(deps.work);
@@ -208,6 +228,17 @@ export const createClosingRecords = (deps: {
     const from = zonedWallClockToEpochMs(day, zone); const until = zonedWallClockToEpochMs(isoDay(Date.parse(`${day}T00:00:00Z`) + DAY), zone);
     return from === null || until === null ? [] : deps.history.ownerRecordsIn(from, until);
   };
+  /** The owner's records that say this item was done, the latest first. */
+  const doneRecordsOf = (ref: SituationRef): Episode[] => deps.history.listedEpisodes({ subject: ref }, 100)
+    .filter(episode => episode.assembly_rule === 'owner_record.v1' && episode.outcome === 'done'
+      // Its item is its first subject; one that only served it is another thing's record.
+      && episode.subjects[0]?.collection === ref.collection && episode.subjects[0].id === ref.id);
+  /** The day an item's record is kept on, by its id: read on another zone's clock, its time alone can be the day before's. */
+  const keptOn = (episode: Episode, zone: string): string => {
+    const near = assetDateAt(episode.when.from, zone); const at = Date.parse(`${near}T00:00:00Z`);
+    return [near, isoDay(at - DAY), isoDay(at + DAY)]
+      .find(day => recordId(day, { title: episode.title, item: { ref: episode.subjects[0]!, people: [] } }) === episode.id) ?? near;
+  };
   return {
     item,
     pursuit,
@@ -218,13 +249,22 @@ export const createClosingRecords = (deps: {
       .map(asset => ({ ref: { collection: 'asset', id: asset.id }, name: asset.name, private: asset.settings.sensitive === true })),
     recorded(day, time_zone) {
       return ownerRecordsOf(day, time_zone).flatMap(episode => episode.outcome === 'done' || episode.outcome === 'skipped'
-        ? [{ title: episode.title, outcome: episode.outcome, ...(episode.subjects[0] ? { ref: episode.subjects[0] } : {}),
+        ? [{ id: episode.id, title: episode.title, outcome: episode.outcome, ...(episode.subjects[0] ? { ref: episode.subjects[0] } : {}),
           ...(episode.subjects[1]?.collection === 'asset' ? { pursuit: episode.subjects[1] } : {}),
           // Its id is its item's, its words' or (D-343 §10.46) its words' and its pursuit's.
           cites_item: episode.subjects[0] !== undefined && episode.id !== recordId(day, { title: episode.title })
             && episode.id !== recordId(day, { title: episode.title }, episode.subjects[0].id),
           ...(episode.until !== undefined ? { until: episode.until } : {}), recorded_at: episode.recorded_at }]
         : []);
+    },
+    doneOn: (ref, time_zone) => doneRecordsOf(ref).map(episode => ({ day: keptOn(episode, zoneOf(time_zone)), title: episode.title })),
+    takeBack: (ref, title) => {
+      const at = now();
+      // Why it was done says nothing of why it was not.
+      const saved = deps.db.transaction(() => doneRecordsOf(ref).map(({ reason: _why, ...episode }) =>
+        deps.history.saveEpisode({ ...episode, ...(title !== undefined ? { title } : {}), outcome: 'skipped' }, at)))();
+      if (saved.length > 0) try { deps.onRecorded?.(saved); } catch { /* the records stand */ }
+      return saved;
     },
     pausedUntil(id, time_zone) {
       const asset = deps.work.readAsset(id);
@@ -239,8 +279,18 @@ export const createClosingRecords = (deps: {
       ? episode.subjects.flatMap(subject => (subject.collection === 'asset' ? [subject.id] : [])) : [])),
     pursuitsOn: (day, time_zone) => deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
       .filter(asset => asset.deleted_at == null && pursuit({ collection: 'asset', id: asset.id }, day, time_zone) !== null)
-      .map(asset => ({ ref: { collection: 'asset', id: asset.id }, name: asset.name, private: asset.settings.sensitive === true })),
-    record({ day, records, time_zone }) {
+      .map(asset => { const progress = asset.readings.progress;
+        return { ref: { collection: 'asset', id: asset.id }, name: asset.name, private: asset.settings.sensitive === true,
+          ...(progress && typeof progress.value === 'number' ? { progress: { value: progress.value, unit: progress.unit } } : {}) }; }),
+    numberSetOn: (day, by, time_zone) => deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
+      .filter(asset => asset.deleted_at == null && pursuit({ collection: 'asset', id: asset.id }, day, time_zone) !== null)
+      .flatMap(asset => { const progress = asset.readings.progress;
+        return progress && typeof progress.value === 'number' && asset.field_sources['readings.progress']?.ref === by
+          && assetDateAt(progress.as_of, zoneOf(time_zone)) === day
+          ? [{ ref: { collection: 'asset', id: asset.id }, name: asset.name, private: asset.settings.sensitive === true,
+            progress: { value: progress.value, unit: progress.unit } }] : []; }),
+    idOf,
+    record({ day, records, time_zone, take_off = [] }) {
       const zone = zoneOf(time_zone); const at = now();
       /** A day's span on the zone's clock; a day not begun yet is refused before anything is written. */
       const spanOf = (of: string): { from: number; until: number } => {
@@ -251,13 +301,15 @@ export const createClosingRecords = (deps: {
       // 2026-12-04 — each record on its own day: the call's, or the one the owner said it happened on.
       const spans = new Map([[day, spanOf(day)]]);
       for (const record of records) if (record.day !== undefined && !spans.has(record.day)) spans.set(record.day, spanOf(record.day));
-      const saved = deps.db.transaction(() => records.map(record => {
+      const write = (): Episode[] => records.map(record => {
         const own = record.day ?? day;
         const { from, until } = spans.get(own)!;
         const whole = { from, to: Math.min(until, at) };
         const span = record.item?.when;
-        // An item's own window when it fell on that day and has ended; otherwise the day.
-        const when = span && span.to <= at && span.from < until && span.to > from ? span : whole;
+        // An item's own window when it fell on that day and has ended; otherwise the day. 2026-12-25 — of one begun on an
+        //   earlier day (a concert past midnight, the last day of three), the part from that day on: a day's records are
+        //   found by when they begin, so kept from its start the record was the evening before's, and gone from its own day.
+        const when = span && span.to <= at && span.from < until && span.to > from ? { ...span, from: Math.max(span.from, from) } : whole;
         // The item first (`recorded` reads a record's item as its first subject), then the pursuit it served.
         // 2026-12-06 (D-342 §37) — and every other pursuit it served, each once.
         const refs = [...(record.item ? [record.item.ref] : []), ...[record.pursuit, ...(record.also ?? [])].flatMap((served) => (served ? [served.ref] : []))]
@@ -270,10 +322,14 @@ export const createClosingRecords = (deps: {
           outcome: record.outcome, ...(record.declined && record.outcome === 'skipped' ? { declined: true as const } : {}),
           ...(reason ? { reason } : {}), ...(record.declined && record.until ? { until: record.until } : {}),
           ...(record.item?.place ? { where: deps.history.place(record.item.place) } : {}) }, at);
-      }))();
+      });
+      // What comes off the day goes first, so a record this call writes stays, whatever its id.
+      const saved = deps.db.transaction(() => { for (const id of take_off) deps.history.takeOffDay(id, at); return write(); })();
       // After the commit, so an open Yours or Today re-reads what is there. A failing listener
       // never undoes the records.
       if (saved.length > 0) try { deps.onRecorded?.(saved); } catch { /* the records stand */ }
+      const gone = take_off.filter(id => !saved.some(episode => episode.id === id));
+      if (gone.length > 0) try { deps.onTakenOff?.(gone); } catch { /* they are off the day */ }
       return saved;
     },
   };

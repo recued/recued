@@ -53,7 +53,7 @@ describe('deliberate server-switch continuity', () => {
     expect(safeServerSwitchLandingHash('#kitchen/new/recipe')).toBe('#kitchen/new/recipe');
     expect(safeServerSwitchLandingHash('#kitchen/pack/draft_1')).toBe('#kitchen/pack');
     expect(serverSwitchLandingAreaLabel('#data/files')).toBe('Data · Files');
-    expect(serverSwitchLandingAreaLabel('#logs')).toBe('Runs');
+    expect(serverSwitchLandingAreaLabel('#logs')).toBe('Logs');
   });
 
   it('carries only an opaque target id and consumes it once', () => {

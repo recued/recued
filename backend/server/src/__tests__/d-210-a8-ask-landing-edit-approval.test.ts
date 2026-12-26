@@ -9,7 +9,8 @@
  *  edit is never silently dropped. */
 
 import { describe, expect, it, vi } from 'vitest';
-import type { ArgEditField, InboxItem } from '@recued/contracts';
+import { mergeArgEdits, type ArgEditField, type InboxItem } from '@recued/contracts';
+import { buildConnectionApiBody } from '@recued/ingredients';
 import type { PendingAsk } from '@recued/notification';
 
 import {
@@ -21,7 +22,7 @@ import {
   epochMsToZonedWallClock,
   zonedWallClockToEpochMs,
 } from '../ports/reception/processors/intake-destination-mapping.js';
-import { buildAskLandingDetails } from '../ask-landing-held-op-details.js';
+import { buildAskLandingDetails, createAskLandingDetailResolver, type AskLandingDetailResolverDeps } from '../ask-landing-held-op-details.js';
 
 const PARIS = 'Europe/Paris';
 const SUMMER_MS = Date.UTC(2026, 6, 20, 17, 30); // 19:30 CEST
@@ -188,6 +189,16 @@ describe('D-210 A.8 3d-2c — buildEditsFromSubmission', () => {
   const build = (raw: Record<string, string>, it = SCHEDULING_ITEM) =>
     buildEditsFromSubmission(it, raw, PARIS);
 
+  it('does not add a second copy of an unchanged field inside a dotted argument', () => {
+    const key = 'body.properties.jobtitle';
+    const held = item({
+      args: { 'body.properties': { jobtitle: 'Partner' } },
+      arg_schema: { fields: [field({ key, label: 'Job title' })] },
+    });
+    expect(build({ [key]: 'Partner' }, held)).toEqual({ ok: true, edits: {} });
+    expect(build({ [key]: 'Manager' }, held)).toEqual({ ok: true, edits: { [key]: 'Manager' } });
+  });
+
   it('emits ONLY the fields the owner actually changed', () => {
     const precise = item({ ...SCHEDULING_ITEM,
       args: { ...SCHEDULING_ITEM.args, start_at: SUMMER_MS + 45_123 },
@@ -234,7 +245,7 @@ describe('D-210 A.8 3d-2c — buildEditsFromSubmission', () => {
   it('keeps untouched optional blank text while allowing an explicit clear', () => {
     const held = item({ ...SCHEDULING_ITEM, args: { ...SCHEDULING_ITEM.args, body: ' \n ' } });
     expect(build({ body: ' \r\n ' }, held)).toStrictEqual({ ok: true, edits: {} });
-    expect(build({ body: '' }, held)).toStrictEqual({ ok: true, edits: { body: undefined } });
+    expect(build({ body: '' }, held)).toStrictEqual({ ok: true, edits: { body: null } });
   });
 
   it('does not bypass required validation for matching normalized blank text', () => {
@@ -326,6 +337,44 @@ const ask = (over: Partial<PendingAsk> = {}): PendingAsk => ({
   ...over,
 });
 
+describe('a field the owner empties on the page', () => {
+  /** From what the page submits to what goes out. The hold is saved as JSON in between, which loses an `undefined`. */
+  const sent = (args: Record<string, unknown>, fields: ArgEditField[], raw: Record<string, string>) => {
+    const built = buildEditsFromSubmission(item({ args, arg_schema: { fields } }), raw, PARIS);
+    if (!built.ok) return built.message;
+    const saved = JSON.parse(JSON.stringify(built.edits)) as Record<string, unknown>;
+    return JSON.parse(buildConnectionApiBody(mergeArgEdits(args, saved), new Headers({ 'content-type': 'application/json' }))!) as unknown;
+  };
+  const title = field({ key: 'body.properties.jobtitle', label: 'Job title' });
+  const phone = field({ key: 'body.properties.phone' });
+  const size = field({ key: 'body.properties.size', type: 'number' });
+  const due = field({ key: 'body.properties.due', type: 'datetime' });
+  const note = field({ key: 'body.note' });
+
+  it('is not sent: a text, a number and a time inside a group, and one beside it', () => {
+    const args = { 'body.note': 'Old note', 'body.properties': { jobtitle: 'Partner', size: 12, due: SUMMER_MS, phone: '555' } };
+    expect(sent(args, [note, title, size, due, phone],
+      { [note.key]: '', [title.key]: ' ', [size.key]: '', [due.key]: '', [phone.key]: '555' }))
+      .toEqual({ properties: { phone: '555' } });
+  });
+
+  it('is not sent from a whole body either', () => {
+    expect(sent({ body: { note: 'Old note', properties: { jobtitle: 'Partner', phone: '555' } } }, [note, title, phone],
+      { [note.key]: '', [title.key]: '', [phone.key]: '556' })).toEqual({ properties: { phone: '556' } });
+  });
+
+  it('leaves alone what the workflow sends empty on purpose', () => {
+    expect(sent({ 'body.properties': { jobtitle: '', size: null, due: '', phone: '555' } }, [title, size, due, phone],
+      { [title.key]: '', [size.key]: '', [due.key]: '', [phone.key]: '556' }))
+      .toEqual({ properties: { jobtitle: '', size: null, due: '', phone: '556' } });
+  });
+
+  it('cannot be one the action needs', () => {
+    expect(sent({ 'body.properties': { jobtitle: 'Partner' } }, [{ ...title, required: true }], { [title.key]: '' }))
+      .toBe('Job title is required.');
+  });
+});
+
 describe('D-210 A.8 3d-2c — createAskLandingEditApproval', () => {
   const harness = (over: {
     item?: InboxItem | null;
@@ -368,6 +417,53 @@ describe('D-210 A.8 3d-2c — createAskLandingEditApproval', () => {
     });
   });
 
+  /** 2026-12-26 — the page took the server's own zone, whatever zone the owner is in or the visitor picked the time in. */
+  it('shows and reads a time in the zone the request names, else in the owner’s, as they set it now', async () => {
+    const booking = (timezone?: string) => item({ operation_id: 'recued-core/reception-scheduling.scheduling.materialize',
+      args: { start_at: WINTER_MS, ...(timezone !== undefined ? { timezone } : {}) },
+      arg_schema: { fields: [field({ key: 'start_at', type: 'datetime', label: 'Slot start' })] } });
+    let owner = 'Asia/Tokyo';
+    const page = async (held: InboxItem) => {
+      const shown = await createAskLandingDetailResolver({ findHoldItem: async () => held, timeZone: () => owner, editable: true })(ask());
+      const approve = vi.fn(async () => ({ released: true }));
+      const wall = shown!.details[0]!.edit!.value as string;
+      await createAskLandingEditApproval({ findHoldItem: async () => held, approve, timeZone: () => owner })(
+        { ask: ask(), option: 'approve', rawEdits: { start_at: wall.replace(':30', ':45') } });
+      return [wall, (approve.mock.calls[0] as unknown as [{ edits: unknown }])[0].edits];
+    };
+    const later = { start_at: WINTER_MS + 15 * 60_000 };
+    expect(await page(booking(PARIS))).toEqual(['2026-01-20T18:30', later]);
+    expect(await page(booking())).toEqual(['2026-01-21T02:30', later]);
+    owner = 'America/New_York';
+    expect(await page(booking())).toEqual(['2026-01-20T12:30', later]);
+  });
+
+  it('shows a time given as text and has no box for it, so a yes cannot empty it', async () => {
+    const held = item({ args: { start_at: '2026-07-20T19:30:00+02:00' }, arg_schema: { fields: [field({ key: 'start_at', type: 'datetime', label: 'Slot start' })] } });
+    const shown = await createAskLandingDetailResolver({ findHoldItem: async () => held, timeZone: PARIS, editable: true })(ask());
+    expect(shown!.details).toEqual([{ label: 'Slot start', value: expect.stringContaining('19:30') }]);
+    // An empty one can still be filled in.
+    const empty = await createAskLandingDetailResolver({ findHoldItem: async () => ({ ...held, args: {} }), timeZone: PARIS, editable: true })(ask());
+    expect(empty!.details[0]!.edit).toMatchObject({ control: 'datetime-local', value: '' });
+  });
+
+  /** Found 2026-12-26: a form posts its boxes with every choice, so "Allow this session" was refused to an owner who had touched none. */
+  it('allows later ones with the request as it came, and never with a changed one', async () => {
+    const as_it_came = Object.fromEntries((await createAskLandingDetailResolver({ findHoldItem: async () => SCHEDULING_ITEM, timeZone: PARIS, editable: true })(ask()))!
+      .details.flatMap(({ edit }) => (edit === undefined || edit.control === 'checkbox' ? [] : [[edit.key, edit.value]])));
+    for (const option of ['allow_session', 'allow_trigger']) {
+      const approve = vi.fn(async () => ({ released: true }));
+      const run = createAskLandingEditApproval({ findHoldItem: async () => SCHEDULING_ITEM, timeZone: PARIS, approve });
+      expect(await run({ ask: ask(), option, rawEdits: as_it_came })).toEqual({ ok: true });
+      expect(approve).toHaveBeenLastCalledWith(expect.objectContaining({ edits: {}, allow: true }));
+      expect(await run({ ask: ask(), option, rawEdits: { ...as_it_came, start_at: '2026-07-20T20:00' } })).toMatchObject({ ok: false, message: expect.stringContaining('cannot be combined with allowing') });
+      expect(approve).toHaveBeenCalledTimes(1);
+    }
+    const approve = vi.fn(async () => ({ released: true }));
+    await createAskLandingEditApproval({ findHoldItem: async () => SCHEDULING_ITEM, timeZone: PARIS, approve })({ ask: ask(), option: 'approve', rawEdits: as_it_came });
+    expect((approve.mock.calls[0] as unknown as [object])[0]).not.toHaveProperty('allow');
+  });
+
   it('refuses edits on any option but approve, and says why for allow_session', () => {
     const h = harness();
     return Promise.all([
@@ -383,7 +479,24 @@ describe('D-210 A.8 3d-2c — createAskLandingEditApproval', () => {
     });
   });
 
-  it('refuses a non-preflight ask, a BATCHED ask, and a payload with no checkpoint', async () => {
+  /** Found 2026-12-26: a visitor's request is always a batch of one. The page showed its boxes, and this half refused the press
+   *  of Approve, changed or not: "This request cannot be edited." */
+  it('accepts a batch of one, and refuses exactly where the page offers no boxes', async () => {
+    const batched = ask({ handler_payload: { checkpoint_id: 'cp-1', batch_id: 'b-1' } });
+    const members = (count: number) => async () => ({ members: Array(count).fill({}) });
+    const cases: [string, AskLandingDetailResolverDeps['getBatch'], boolean][] = [['one', members(1), true], ['two', members(2), false], ['none', members(0), false],
+      ['an unknown one', async () => null, false], ['one that cannot be read', async () => { throw new Error('locked'); }, false], ['no reader', undefined, false]];
+    for (const [name, getBatch, accepted] of cases) {
+      const deps = { findHoldItem: async () => SCHEDULING_ITEM, timeZone: PARIS, ...(getBatch !== undefined ? { getBatch } : {}) };
+      const approve = vi.fn(async () => ({ released: true }));
+      expect(await createAskLandingDetailResolver({ ...deps, editable: true })(batched) !== null, `${name}: boxes`).toBe(accepted);
+      const out = await createAskLandingEditApproval({ ...deps, approve })({ ask: batched, option: 'approve', rawEdits: { start_at: '2026-07-20T20:00' } });
+      expect(out.ok, `${name}: accepted`).toBe(accepted);
+      expect(approve, name).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    }
+  });
+
+  it('refuses a non-preflight ask, an ask in a batch it cannot read, and a payload with no checkpoint', async () => {
     const h = harness();
     const cases: PendingAsk[] = [
       ask({ handler_kind: 'noop' }),

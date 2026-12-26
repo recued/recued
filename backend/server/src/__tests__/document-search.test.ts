@@ -20,7 +20,7 @@ import { createInternalToolRegistry } from '@recued/middleware/internal-tool-reg
 import { buildInternalToolMcpAdapter } from '../mcp-internal-tools.js';
 import { createFileAttachmentLifecycle } from '../storage/file-attachment-lifecycle.js';
 import { createOwnerDocumentSearch } from '../owner-document-search.js';
-import { isDocumentSearchResultCurrent } from '../document-search-tool.js';
+import { documentExcerpt, isDocumentSearchResultCurrent } from '../document-search-tool.js';
 import { makeCollectionHandlers } from '../collections/collection-handler.js';
 import type { WsClient } from '../ws-server.js';
 
@@ -236,8 +236,11 @@ describe('saved document content search', () => {
     const external: ChatDispatchContext = { channel: 'mcp_wire', mcp_token_id: 'token',
       execution_source: { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent', mcp_token_id: 'token', contract_id: 'customer', tool_call_id: 'tool-1' },
       contract_snapshot: { contract_id: 'customer', contract_version: 'v1', allowed_tools: [], approval_required: [], scope_restrictions: [], resolved_at: 1 } };
-    execute.mockClear(); await run({ query: 'renewal', scope: 'all' }, external);
+    execute.mockClear(); const theirs = body(await run({ query: 'renewal', scope: 'all' }, external));
     expect(isMetadata(execute.mock.calls[0]![0])).toBe(false);
+    // An AI app opens no address of the app's: it is told to name the document (2026-12-24).
+    expect(theirs.matches).toHaveLength(1);
+    expect(JSON.stringify(theirs.matches)).toContain('say in your own words which record, document or email'); expect(JSON.stringify(theirs)).not.toContain('#source/');
     execute.mockClear();
     await run({ query: 'renewal', scope: 'all' }, { ...external, contract_snapshot: { ...external.contract_snapshot!, contract_version: 'v2' } });
     expect(isMetadata(execute.mock.calls[0]![0])).toBe(false);
@@ -302,17 +305,40 @@ describe('saved document content search', () => {
     expect(JSON.stringify(result)).not.toContain('confidential clause');
   });
 
-  it('runs at most one converter per preparation batch and continues to the next document', async () => {
-    add('First renewal clause.', 'application/pdf'); add('Second renewal clause.', 'application/pdf');
+  // 2026-12-24 — one PDF a call made sixty PDFs sixty calls, though a call never started a file after ten seconds.
+  it('prepares five files a call, PDFs too, and starts none after ten seconds', async () => {
+    for (let n = 1; n <= 8; n++) add(`Renewal clause ${n}.`, 'application/pdf');
+    const conversions = () => execute.mock.calls.filter(([request]) => !isMetadata(request)).length;
     const first = body(await run({ query: 'renewal' }));
-    expect(first.coverage).toMatchObject({ indexed: 1, pending: 1 });
-    expect(execute.mock.calls.filter(([request]) => !isMetadata(request))).toHaveLength(1);
+    expect(first.coverage).toMatchObject({ indexed: 5, pending: 3, converted: 5 });
+    expect(conversions()).toBe(5);
     execute.mockClear();
-    const second = body(await run({ query: 'renewal', cursor: first.next_cursor }));
-    expect(second.matches).toHaveLength(2);
-    expect(second.coverage).toMatchObject({ indexed: 2, pending: 0, converted: 2 });
-    expect(second.partial).toBe(true);
-    expect(execute.mock.calls.filter(([request]) => !isMetadata(request))).toHaveLength(1);
+    // Six seconds a PDF: the second starts at six, the third would at twelve.
+    let at = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => at);
+    try {
+      execute.mockImplementation(async request => { if (!isMetadata(request)) at += 6000; return executeFile(request); });
+      const second = body(await run({ query: 'renewal', cursor: first.next_cursor }));
+      expect(conversions()).toBe(2);
+      expect(second.coverage).toMatchObject({ indexed: 7, pending: 1 });
+      const third = body(await run({ query: 'renewal', cursor: second.next_cursor }));
+      expect(third.matches).toHaveLength(8); expect(third.next_cursor).toBeUndefined(); expect(third.partial).toBe(true);
+      expect(third.coverage).toMatchObject({ indexed: 8, pending: 0, converted: 8 });
+    } finally { clock.mockRestore(); }
+  });
+
+  // 2026-12-24 — a hit read "ship for up to three months …", cut out of "membership".
+  it('cuts the text around a hit at whole words, and text without spaces where it stands', () => {
+    const before = 'You may pause your membership for up to three months in a year if you tell us in writing first, and then the ';
+    const text = `${before}notice period starts again. ${'Every word here is whole. '.repeat(30)}`;
+    const { excerpt, excerpt_offset } = documentExcerpt(text, 'notice');
+    expect(before.slice(-100)).toMatch(/^ause your membership/u); // Where the plain cut falls.
+    expect(excerpt.startsWith('your membership for up to')).toBe(true);
+    expect(text.slice(excerpt_offset, excerpt_offset + excerpt.length)).toBe(excerpt);
+    expect(/(?:Every|word|here|is|whole\.)$/u.test(excerpt)).toBe(true); expect(excerpt.length).toBeGreaterThan(420);
+    const unspaced = documentExcerpt(`${'合同'.repeat(100)}续约通知${'条款'.repeat(300)}`, '续约通知');
+    expect(unspaced).toMatchObject({ excerpt_offset: 100 }); expect(unspaced.excerpt).toHaveLength(480);
+    expect(documentExcerpt('Renewal needs notice.', 'renewal')).toEqual({ excerpt: 'Renewal needs notice.', excerpt_offset: 0 });
   });
 
   it('reports missing converters, unreadable sources, empty extraction and oversize files separately', async () => {

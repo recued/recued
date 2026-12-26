@@ -29,17 +29,12 @@ describe('PII-flow rule table exhaustiveness (§ 7)', () => {
     expect(orphans, 'PII_FLOW_RULES entries with no matching transform schema').toEqual([]);
   });
 
-  it("simple rule classes name args that exist in the transform's schema", () => {
+  it("a rule that names args names those of the transform's schema", () => {
     const broken: string[] = [];
     for (const [name, rule] of Object.entries(PII_FLOW_RULES)) {
       const schema = TRANSFORM_SCHEMAS[name];
       if (!schema) continue;
-      const args =
-        rule.rule === 'pass_array' || rule.rule === 'string_preserve'
-          ? [rule.arg]
-          : rule.rule === 'collapse_render' || rule.rule === 'union_values'
-            ? rule.args
-            : [];
+      const args = 'arg' in rule ? [rule.arg] : 'args' in rule ? rule.args : [];
       for (const arg of args) {
         if (schema[arg] === undefined) broken.push(`${name}.${arg}`);
       }

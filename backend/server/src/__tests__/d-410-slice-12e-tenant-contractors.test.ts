@@ -43,7 +43,8 @@ const TAP = {
   repair: 'the kitchen tap leaks', repair_where: 'the kitchen', repair_since: 'Monday', repair_access: 'any weekday morning',
   repair_kind: 'plumbing', essential: false,
 };
-const AI_LINE = 'Written by our AI assistant.';
+/** 2026-12-24 — Recued words both emails itself: no AI wrote them. */
+const AI_LINE = 'Sent by an AI assistant.';
 /** The email the contractor reads, as Recued writes it from the case and Rental Book. */
 const REQUEST = aiAutomationContractorRequestEmail({ contractor: JOE, unit: TENANCY.unit, address: TENANCY.address, tenant: 'Sam Lee',
   details: TAP }) as { subject: string; body: string };
@@ -165,7 +166,7 @@ const world = (opts: { settings?: Settings; autoOn?: boolean } = {}) => {
     expect(ask, `no ${send} ask`).toBeDefined();
     await contractors.answer(ask!.meta.payload, option);
   };
-  /** The contractor's email offered and raised, as the service does once the repair's notice has gone. */
+  /** The contractor's email offered and raised, as the service does when a repair is told. */
   const offered = async (case_id: string) => {
     const offer = await contractors.offer(case_id);
     await offer.raise();
@@ -195,13 +196,15 @@ const world = (opts: { settings?: Settings; autoOn?: boolean } = {}) => {
     for (const timer of timers.splice(0)) if (!timer.cancelled) timer.run();
     for (const case_id of case_ids) await contractors.withdraw(case_id, 'nothing', undefined, []);
   };
+  /** What an ask opens with, before the email it would send: its news. */
+  const newsOf = (send: AiAutomationTenantRequestSend, nth = 0) => askOf(send, nth)!.message.text.split('\n\n')[0];
   /** The last row of an ask's text: what its No does. */
   const denyRow = (send: AiAutomationTenantRequestSend, nth = 0) => askOf(send, nth)!.message.text.split('\n').at(-1);
   const turnsOf = (case_id: string) => (db.prepare(`SELECT turn_id FROM ai_automation_actions WHERE case_id=? AND tool_name=?
     ORDER BY rowid`).all(case_id, AI_AUTOMATION_TENANT_VISIT) as Array<{ turn_id: string }>).map((row) => row.turn_id);
   return {
     approval, restart, db, store, chats, contractors, clock, dish, tenancy, boxes, reading, pause, auto, stop, sent, mail, claims, stored, asks,
-    cancelled, notices, timers, woke, reported, lifeOf, actions, askOf, answer, offered, asked, replies, runTimers, denyRow, turnsOf,
+    cancelled, notices, timers, woke, reported, lifeOf, actions, askOf, answer, offered, asked, replies, runTimers, newsOf, denyRow, turnsOf,
   };
 };
 
@@ -211,13 +214,16 @@ describe('the contractor\'s email: asked every time ("Ask me each time")', () =>
     const case_id = await w.reported();
     const offer = await w.contractors.offer(case_id);
     expect(offer.says).toBe('asked');
-    // Raised once the repair's notice has gone: nothing is asked before.
+    // Raised when the caller says so (a Critical repair's notice goes first): nothing is asked before.
     expect(w.asks).toEqual([]);
-    await offer.raise();
+    expect(await offer.raise()).toBe(true);
     expect(w.asks).toHaveLength(1);
     const ask = w.asks[0]!;
     expect(ask.meta).toEqual({ kind: AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, payload: { case_id, action_id: expect.any(String), send: 'contractor' } });
     expect(ask.message.title).toBe('Email Joe\'s Plumbing about a repair?');
+    // 2026-12-24 — it opens with the repair, which a notice of its own told beside it.
+    expect(w.newsOf('contractor')).toBe('“Kitchen tap” is a repair to arrange, for Sam Lee in Flat 2, Harbour House: the kitchen tap'
+      + ' leaks.\nThe automation keeps answering the tenant.');
     expect(ask.message.text).toContain(`Email: ${REQUEST.body}`);
     expect(ask.message.text).toContain('To: Joe\'s Plumbing, joe@plumbing.example');
     expect(ask.message.text).toContain(AI_AUTOMATION_CONTRACTOR_ALWAYS_ASKS);
@@ -257,10 +263,11 @@ describe('the contractor\'s email: asked every time ("Ask me each time")', () =>
     expect(w.store.contractorEmailed(case_id, T0, 'JOE@Plumbing.Example')).toBe(true);
     expect(w.store.contractorEmailed(case_id, T0 - DAY, JOE.email)).toBe(false);
     expect(w.actions(case_id).map((action) => action.outcome)).toEqual(['approved']);
-    // Its copy lands in its own thread: that thread is the case's, for the contractor's answer.
+    // Its thread is the case's as it goes, for the contractor's answer: its copy may never land. One that does says the same.
+    const key = mailThreadLinkKey({ slug: 'gmail-main', thread_id: 'th-out-1', seed_record_id: 'copy-1' });
+    expect(w.store.contractorThreadOf(key)).toMatchObject({ case_id, repair_at: T0 });
     await w.contractors.landed({ slug: 'gmail-main', record_id: 'copy-1' },
-      { thread_id: 'th-joe', reconciliation_id: w.sent[0]!.input.reconciliation_id! });
-    const key = mailThreadLinkKey({ slug: 'gmail-main', thread_id: 'th-joe', seed_record_id: 'copy-1' });
+      { thread_id: 'th-out-1', reconciliation_id: w.sent[0]!.input.reconciliation_id! });
     expect(w.store.contractorThreadOf(key)).toMatchObject({ case_id, repair_at: T0 });
   });
 
@@ -399,7 +406,30 @@ describe('the contractor\'s email: asked every time ("Ask me each time")', () =>
 });
 
 describe('the contractor\'s answer, and the day told to the tenant', () => {
-  it('a day: booked, and the tenant\'s notice asked until learned; the owner is told what they said', async () => {
+  // 2026-12-24 — a question that cannot be raised now tells nobody anything: its news goes in the notice, as when nothing asks.
+  it('a repair, and a day, whose question could not be raised are told in a notice', async () => {
+    const w = world();
+    const case_id = await w.reported();
+    // A reply to the tenant waits for the owner too: its question says nothing of the repair.
+    w.store.logAction({ case_id, dish_id: 'dsh_desk', session_id: 's', turn_id: 'turn-1', tool_name: 'case.reply', args_hash: 'h',
+      grid: { automation_id: 'dsh_desk', incident_rank: 'normal', action_rank: 4, term: null, preset: 'balanced',
+        cell: 'ask_every_time', action: 'ask', pieces: [] } });
+    w.approval.unavailable = true;
+    const offer = await w.contractors.offer(case_id);
+    expect(offer.says).toBe('asked');
+    expect(await offer.raise()).toBe(false);
+    w.approval.unavailable = false;
+    const second = await w.reported(2);
+    await w.asked(second);
+    w.approval.unavailable = true;
+    await w.replies(second, { visit_date: '2026-12-17' });
+    expect(w.askOf('visit')).toBeUndefined();
+    expect(w.notices.map((notice) => notice.message)).toEqual([{ title: 'AI automation: the contractor answered',
+      text: 'Joe\'s Plumbing can come on Thursday 17 December 2026, for the repair “Kitchen tap” in Flat 2, Harbour House.'
+        + ' Recued asks you before it tells the tenant.' }]);
+  });
+
+  it('a day: booked, and the tenant\'s notice asked until learned, the question saying what they said', async () => {
     const w = world();
     const case_id = await w.reported();
     await w.asked(case_id);
@@ -411,9 +441,10 @@ describe('the contractor\'s answer, and the day told to the tenant', () => {
     expect(ask.message.text).toContain('Joe\'s Plumbing will come on Thursday 17 December 2026, at 09:00, to see to the repair you reported.');
     expect(ask.message.text).toContain(`If you deny: ${AI_AUTOMATION_TENANT_REQUEST_DENY_WORDS.visit}`);
     expect(ask.message.text).not.toContain('the case becomes yours');
-    expect(w.notices.at(-1)!.message).toEqual({ title: 'AI automation: the contractor answered',
-      text: 'Joe\'s Plumbing can come on Thursday 17 December 2026, at 09:00, for the repair “Kitchen tap” in Flat 2, Harbour House.'
-        + ' Recued asks you before it tells the tenant.' });
+    // 2026-12-24 — the question opens with what they said, so no notice says it beside it.
+    expect(w.newsOf('visit')).toBe('Joe\'s Plumbing can come on Thursday 17 December 2026, at 09:00, for the repair “Kitchen tap”'
+      + ' in Flat 2, Harbour House.');
+    expect(w.notices).toEqual([]);
     await w.answer('visit', 'yes');
     const told = w.sent.at(-1)!;
     expect(told.input).toMatchObject({
@@ -440,12 +471,14 @@ describe('the contractor\'s answer, and the day told to the tenant', () => {
     expect(w.asks.filter((ask) => ask.meta.payload.send === 'visit')).toHaveLength(3);
     expect(w.sent.at(-1)!.input).toMatchObject({ to: ['sam4.lee@mail.example'], automatic: true });
     expect(w.notices.at(-1)!.message.text).toMatch(/ Recued told the tenant\.$/u);
+    const notices = w.notices.length;
     const fifth = await w.reported(5);
     await w.asked(fifth, 4);
     await w.replies(fifth, { visit_date: '2026-12-18', names_cost: true });
     expect(w.asks.filter((ask) => ask.meta.payload.send === 'visit')).toHaveLength(4);
     expect(w.askOf('visit', 3)!.message.text).toContain(AI_AUTOMATION_TENANT_VISIT_CHECK_WORDS.cost);
-    expect(w.notices.at(-1)!.message.text).toMatch(/They name a cost: read their email\. Recued asks you before it tells the tenant\.$/u);
+    expect(w.newsOf('visit', 3)).toMatch(/^Joe's Plumbing can come on Friday 18 December 2026, for the repair “Kitchen tap” in /u);
+    expect(w.notices).toHaveLength(notices);
   });
 
   it.each(['contractor', 'visit'] as const)('checks the current grid before honoring a %s yes', async (send) => {
@@ -538,7 +571,9 @@ describe('the contractor\'s answer, and the day told to the tenant', () => {
     await w.replies(case_id, { visit_date: '2026-12-18', visit_time: '14:00' });
     expect(w.cancelled).toEqual([{ ask_id: w.askOf('visit')!.ask_id, note: expect.stringContaining('the contractor moved the visit') }]);
     expect(w.askOf('visit', 1)!.message.text).toContain('Friday 18 December 2026, at 14:00');
-    expect(w.notices.at(-1)!.message.text).toMatch(/^Joe's Plumbing moved the visit for the repair “Kitchen tap” in Flat 2, Harbour House to Friday 18 December 2026, at 14:00\./u);
+    expect(w.newsOf('visit', 1)).toBe('Joe\'s Plumbing moved the visit for the repair “Kitchen tap” in Flat 2, Harbour House to Friday 18'
+      + ' December 2026, at 14:00.');
+    expect(w.notices).toEqual([]);
   });
 
   it('a day moved away and back is told again, under a key of its own: a send\'s reconciliation id goes once', async () => {
@@ -632,7 +667,7 @@ describe('the contractor\'s answer, and the day told to the tenant', () => {
     w.dish.current.ai_automation = { ...w.dish.current.ai_automation,
       tenant_requests: { contractors: { plumbing: { name: 'Ann\'s Pipes', email: 'ann@pipes.example' } } } };
     await w.replies(case_id, { visit_date: '2026-12-17' });
-    expect(w.notices.at(-1)!.message.text).toMatch(/^The contractor can come on Thursday 17 December 2026/u);
+    expect(w.newsOf('visit')).toMatch(/^The contractor can come on Thursday 17 December 2026/u);
     expect(w.askOf('visit')!.message.text).toContain('The contractor will come on Thursday 17 December 2026');
     // The owner's yes sends what it showed.
     await w.answer('visit', 'yes');
@@ -665,9 +700,8 @@ describe('the contractor\'s answer, and the day told to the tenant', () => {
     expect(w.sent).toHaveLength(sent);
     expect(w.asks.filter((ask) => ask.meta.payload.send === 'visit')).toHaveLength(4);
     expect(w.askOf('visit', 3)!.message.text).toContain(AI_AUTOMATION_TENANT_VISIT_NEW_EMAIL_WORDS);
-    expect(w.notices.at(-1)!.message.text).toBe('Joe\'s Plumbing can come on Friday 18 December 2026, for the repair “Kitchen tap” in'
-      + ' Flat 2, Harbour House. They wrote it in a new email, not in reply to Recued\'s: read it to be sure it is about this repair.'
-      + ' Recued asks you before it tells the tenant.');
+    expect(w.newsOf('visit', 3)).toBe('Joe\'s Plumbing can come on Friday 18 December 2026, for the repair “Kitchen tap” in'
+      + ' Flat 2, Harbour House. They wrote it in a new email, not in reply to Recued\'s: read it to be sure it is about this repair.');
     // The same day in Recued's own thread is this repair's: the mark goes, and the ask waiting is still the owner's.
     await w.replies(fourth, { visit_date: '2026-12-18' });
     expect(w.lifeOf(fourth)).not.toHaveProperty('visit_new_email');
@@ -750,7 +784,7 @@ describe('its seventh part — "Not this one" to a day from the contractor\'s ne
     w.clock.t += HOUR;
     await w.replies(case_id, { visit_date: '2026-12-18' }, { new_email: true });
     expect(w.lifeOf(case_id)).toMatchObject({ state: 'booked', visit: { date: '2026-12-18' }, visit_new_email: true });
-    expect(w.store.caseById(case_id)!.timer_at ?? null).toBeNull();
+    expect(w.store.caseById(case_id)!.timer_at).toBe(Date.UTC(2026,11,19,9));
     expect(w.askOf('visit')!.options).toEqual(AI_AUTOMATION_TENANT_VISIT_ASK_OPTIONS);
     expect(w.denyRow('visit')).toBe('If you deny: Recued does not tell the tenant the day, and waits for the contractor\'s answer'
       + ' about this repair again, telling you if they have not answered 2 days after Recued\'s email');
@@ -869,11 +903,14 @@ describe('its seventh part — "Not this one" to a day from the contractor\'s ne
     const w = world();
     const case_id = await w.reported();
     await w.offered(case_id);
-    await w.contractors.changed(case_id);
+    expect(await w.contractors.changed(case_id, true)).toBe(false);
     expect([w.asks.length, w.cancelled.length]).toEqual([1, 0]);
-    // A correction: what is wrong, as the case holds it now.
+    expect(w.asks[0]!.message.text).not.toContain('asks you again');
+    // A correction: what is wrong, as the case holds it now, and why it is asked again.
     await w.store.rate(case_id, { rank: 'normal', rated: 'normal', forged: false, variables: { repair: 'the bathroom tap leaks' } });
-    await w.contractors.changed(case_id);
+    expect(await w.contractors.changed(case_id, true)).toBe(true);
+    expect(w.asks[1]!.message.text.split('\n')[0])
+      .toBe('Sam Lee corrected what they said. The email below has changed, so Recued asks you again.');
     expect(w.cancelled).toEqual([{ ask_id: w.asks[0]!.ask_id, note: expect.stringContaining('the tenant wrote since') }]);
     expect(w.asks).toHaveLength(2);
     expect(w.asks[1]!.message.text).toContain('What is wrong: the bathroom tap leaks');
@@ -884,8 +921,21 @@ describe('its seventh part — "Not this one" to a day from the contractor\'s ne
     expect(w.sent[0]!.input.body_text).toContain('What is wrong: the bathroom tap leaks');
     // Sent, nothing is asked again.
     await w.store.rate(case_id, { rank: 'normal', rated: 'normal', forged: false, variables: { repair: 'the bath tap leaks' } });
-    await w.contractors.changed(case_id);
+    expect(await w.contractors.changed(case_id, true)).toBe(false);
     expect([w.asks.length, w.cancelled.length]).toEqual([2, 1]);
+  });
+
+  it('…saying the tenant wrote again where they corrected nothing; a question that cannot be raised says nothing for them', async () => {
+    const w = world();
+    const case_id = await w.reported();
+    await w.offered(case_id);
+    await w.store.rate(case_id, { rank: 'normal', rated: 'normal', forged: false, variables: { repair: 'the bathroom tap leaks' } });
+    expect(await w.contractors.changed(case_id)).toBe(true);
+    expect(w.asks[1]!.message.text.split('\n')[0])
+      .toBe('Sam Lee wrote again. The email below has changed, so Recued asks you again.');
+    w.approval.unavailable = true;
+    await w.store.rate(case_id, { rank: 'normal', rated: 'normal', forged: false, variables: { repair: 'the bath tap leaks' } });
+    expect(await w.contractors.changed(case_id, true)).toBe(false);
   });
 
   it('…held back, refused or not to be made now, it stays as asked, its yes saying why it cannot go; in a case the owner took '

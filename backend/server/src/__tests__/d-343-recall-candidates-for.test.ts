@@ -29,4 +29,21 @@ describe('D-343 — the aliases a turn kept go only where the owner\'s recall re
     await expect(store.appendMessage({ ...row, retained_alias_candidates: recallCandidatesFor(telegram, kept) as never })).resolves.toMatchObject({ id: 'a-1' });
     db.close();
   });
+
+  // 2026-12-25 — each AI call's list ends at what a row keeps, but a turn adds them up: two pages of 200 contacts,
+  // read with a model whose later calls leave the earlier page out, and the turn lost its answer.
+  it('and an answer whose turn kept more than a row keeps is stored, with the first of them', async () => {
+    const db = new Database(':memory:'); ensureChatSchema(db);
+    const store = createChatStore(db, () => Buffer.alloc(32, 7));
+    store.createSession({ id: 's-1', title: 'chat' });
+    const many = Array.from({ length: 1_200 }, (_, n) => ({ value: `Ada Nr${n}`, kind: 'name' as const }));
+    const row = { id: 'a-1', session_id: 's-1', role: 'assistant' as const, content: 'That is everybody.',
+      target_server: 'self' as const, picker_at_send: { display_name: 'self' } as never, model_used: { provider: 'x', model_id: 'y' },
+      execution_source: ownerChat, ts: 1 };
+    await expect(store.appendMessage({ ...row, retained_alias_candidates: many })).rejects.toThrow(/invalid retained candidate list/u);
+    await store.appendMessage({ ...row, retained_alias_candidates: recallCandidatesFor(ownerChat, many) });
+    const { rows } = await store.harvestPiiSources!({ session_id: 's-1', max_rows: 9, max_bytes: 1_048_576, max_candidates: 2_000 });
+    expect(rows.map(({ candidates }) => candidates)).toEqual([many.slice(0, 1_024)]);
+    db.close();
+  });
 });

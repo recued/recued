@@ -1,6 +1,6 @@
 import { META_FIELD_TYPES, ENTITY_FIELD_PRIVACY_KINDS, isMetaFieldType, isEntityFieldPrivacy, type ArgEditField } from '@recued/contracts';
 import { resolveArgEditSchema } from './arg-edit-schema.js';
-import { defaultReviewDetails, isSecretShapedKey, DEFAULT_REVIEW_FIELD_MAX } from './approval-review-details.js';
+import { defaultReviewDetails, isSecretShapedKey } from './approval-review-details.js';
 
 export interface ApprovalAuthoringField { key: string; type: 'string' | 'boolean' | 'number' | 'object' | 'array'; description: string; values?: readonly (string | boolean)[] }
 type Field = Omit<ApprovalAuthoringField, 'key'>;
@@ -34,12 +34,12 @@ export interface ApprovalInspectionRow {
 export interface ApprovalInspection {
   mode: 'explicit_allowlist' | 'schema_display_candidates' | 'no_declared_fields' | 'malformed' | 'limited';
   complete: boolean; fields: ApprovalInspectionRow[]; total_fields: number; notes: string[];
-  display_limit: number; limitations: string;
+  limitations: string;
 }
 const limitations = 'Local source metadata only; no held argument values, installed target facets, picker options, grants or actual edit permission are read. Schema display candidates are not an edit allowlist. Actual display depends on carried values and the approval surface. Run this inspection again after source changes.';
 /** Reuses the runtime resolver with no installed entity lookup and synthetic presence only. */
 export const inspectApprovalFields = (operation: unknown): ApprovalInspection => {
-  const result: ApprovalInspection = { mode: 'no_declared_fields', complete: true, fields: [], total_fields: 0, notes: [], display_limit: DEFAULT_REVIEW_FIELD_MAX, limitations };
+  const result: ApprovalInspection = { mode: 'no_declared_fields', complete: true, fields: [], total_fields: 0, notes: [], limitations };
   if (!object(operation)) return { ...result, mode: 'malformed', complete: false, notes: ['Choose a unique operation declaration.'] };
   const entries = operation.editable_args;
   if (entries !== undefined && !Array.isArray(entries)) return { ...result, mode: 'malformed', complete: false, notes: ['editable_args is not an array; no edit or display coverage is inferred.'] };
@@ -90,6 +90,6 @@ export const inspectApprovalFields = (operation: unknown): ApprovalInspection =>
       value_visibility: isSecretShapedKey(key) ? 'Name-based secret hiding in the schema display fallback.' : 'Display-only candidate; actual carried values are unknown.' });
   }
   result.total_fields = result.fields.length;
-  result.notes.push('Only carried fields are displayed at runtime; zero or more than ' + DEFAULT_REVIEW_FIELD_MAX + ' carried review fields produces no summary block. Nothing becomes editable through this fallback.');
+  result.notes.push('Only carried fields are displayed at runtime, and after them every other value the call carries, under its own name. Nothing becomes editable through this fallback.');
   return result;
 };

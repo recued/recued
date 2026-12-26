@@ -50,7 +50,7 @@ import { liveVendorRegistry } from '../../recipe-runnability-handler.js';
 import { createInstanceStore } from '../../collections/instance-store.js';
 import type { EventBus } from '../../events/bus.js';
 import { emitAutomationRule, emitReactiveFire } from '../../events/emit-sites.js';
-import { automatedMailSkipReason } from '../../automation-failure-reporter.js';
+import { automatedMailSkipReason, automationNameOf, filesUnsavedOf } from '../../automation-failure-reporter.js';
 import { handleExecute, type ExecuteHandlerDeps } from '../../execute-handler.js';
 import type { ExecuteResponse, InternalExecuteOverrides } from '../../types.js';
 import type { TriggersRpcDeps } from '../../triggers/handler.js';
@@ -263,7 +263,9 @@ export const composeEventTriggers = (
     }
     if (result.awaiting_approval || result.awaiting_peer) return { held: true, ...ran };
     if (result.trigger_skipped) return { declined: true, ...ran };
-    return ran;
+    // D-348 §8.7 — completed with some of its files unsaved: the dispatcher tells the owner, once for this run.
+    const files_unsaved = filesUnsavedOf(result);
+    return files_unsaved > 0 ? { ...ran, files_unsaved } : ran;
   };
 
   const dispatcher = createEventTriggerDispatcher({
@@ -377,6 +379,11 @@ export const composeEventTriggers = (
     ...(isChatConversationRecord ? { isChatConversationRecord } : {}),
     ...(aiAutomationThreadWorker ? { threadWorker: threadWorkerOver(store, aiAutomationThreadWorker) } : {}),
     ...(onAutomationFailure ? { onAutomationFailure } : {}),
+    // D-268 — its notices name the automation as the app does, not by its recipe id.
+    automationName: (trigger) => automationNameOf(() => ({
+      recipe: executeDeps.recipeStore.get(trigger.recipe_id),
+      dish: trigger.dish_id !== undefined ? executeDeps.dishStore?.get(trigger.dish_id) : undefined,
+    })),
     ...(onFired ? { onFired } : {}),
   });
   // G6 — materialize installed recipes' declarative `event_triggers`

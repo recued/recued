@@ -28,10 +28,12 @@ import type {
   NotificationChannelName,
   RunControlTermination,
 } from '@recued/contracts';
-import { isRemoteFailureKind } from '@recued/contracts';
+import { contractUnavailableSentence, isRemoteFailureKind } from '@recued/contracts';
 import type { ExecuteResponse } from './types.js';
 import { conversationCarriesOn, HELD_CARRIES_ON_MESSAGE } from './chat-carries-on.js';
+import { amountsForAgent } from './agent-amounts.js';
 import { projectBrowserAgentEvidence } from './browser-agent-evidence.js';
+import { signInResultLine } from './mail-sign-in-line.js';
 
 /** The agent-facing guidance for a held-for-approval run. Channel-agnostic —
  *  works for chat (a user to tell) and MCP (an agent acting for a user).
@@ -55,7 +57,7 @@ import { projectBrowserAgentEvidence } from './browser-agent-evidence.js';
  *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
 export const TRIGGER_SKIPPED_MESSAGE =
   "This recipe's trigger condition was not met, so it did NOT run and produced "
-  + 'no result. This is an expected outcome, not a failure. ⛔ The empty output '
+  + 'no result. This is an expected outcome, not a failure. The empty output '
   + 'does NOT mean there is nothing to report — NOTHING WAS CHECKED. Do not '
   + 'present it as an answer, do not say the user has none of whatever this '
   + 'recipe looks for, and do not retry: the trigger will skip again. Tell the '
@@ -91,6 +93,29 @@ const APP_ALWAYS_REASON = 'the user chose “Always” for this app and this rec
  *  the app giving up its own. */
 const STOP_ALLOWING_HINT_CHAT = ' If the user wants to be asked again, recipe.stop_allowing ends that.';
 const STOP_ALLOWING_HINT_APP = ' If the user asks you to check with them first again, recued_stopAllowing gives that up.';
+
+const fieldOf = (value: unknown, key: string): unknown =>
+  (typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined);
+
+/** 2026-12-20 — whether a failed run's one write let through was a browser batch the page took nothing of: the
+ *  Bridge refused its failing step (`refused`; an `uncertain` one may have happened), and no step before it had an
+ *  effect acknowledged (`batch_progress.effects`, which lists every step that is not a read). Nothing ran, so there
+ *  is nothing that "ran without asking"; said beside a login step that found no field, the sentence was read as a
+ *  permission refusal: "I cannot type a password into the page without your approval" (bench 2a05846b, P64-H-r10
+ *  and P64-L-r10). A run with more writes keeps it: the others may have run. The let-through record still holds
+ *  the pass (the owner's run page and the audit read it). */
+const ranNothingOfItsOneWrite = (result: Record<string, unknown>, letThrough: RunLetThrough | undefined,
+  switchWrites: number): boolean => {
+  const writes = letThrough !== undefined
+    ? (letThrough.writes ?? []).reduce((sum, entry) => sum + entry.count, 0) : switchWrites;
+  if (writes !== 1 || result.success !== false || !Array.isArray(result.errors)) return false;
+  return result.errors.some((error) => {
+    const details = fieldOf(error, 'details');
+    const effects = fieldOf(fieldOf(details, 'batch_progress'), 'effects');
+    return fieldOf(fieldOf(details, 'post_action'), 'action_status') === 'refused' && Array.isArray(effects)
+      && effects.every((effect) => fieldOf(effect, 'acknowledged') === 0);
+  });
+};
 
 /** What a run that ran writes without asking says of it, once a run, whatever its counts (a browser
  *  batch is one write): the reasons, and how to take back what stands beyond the run. A run only the
@@ -409,7 +434,7 @@ export const EXCHANGE_ACCEPTED_MESSAGE =
   'This recipe ANSWERED rather than returning a result: the answer has been sent '
   + 'to the other side, and the reference below is how this exchange is looked up '
   + 'later. This is the expected, successful outcome — it is NOT a failure and NOT '
-  + 'an empty result. ⛔ There is no output to report because there was never meant '
+  + 'an empty result. There is no output to report because there was never meant '
   + 'to be one; do NOT tell the user that nothing was found or that the recipe '
   + 'produced nothing. Do not call this tool again. If a further reply is expected, '
   + 'it arrives later as its own separate call — not as a value here.';
@@ -525,7 +550,7 @@ export interface AgentCancelledRunResult {
 export const ITEMS_ALL_REFUSED_MESSAGE =
   'Every item this recipe tried to write was REFUSED. The run reports success '
   + 'because a per-item refusal is not a run failure — but NOTHING WAS WRITTEN. '
-  + '⛔ Do NOT report this as done and do NOT summarise it as a completed action: '
+  + 'Do NOT report this as done and do NOT summarise it as a completed action: '
   + 'no record was created, updated, or saved. Tell the user that every item was '
   + 'refused and that nothing was saved. Do not repeat this exact call — it will '
   + 'be refused again the same way; a refusal of every item is usually a missing '
@@ -540,9 +565,9 @@ export const ITEMS_ALL_REFUSED_MESSAGE =
 export const ITEMS_PARTIALLY_REFUSED_MESSAGE =
   'Some of the items this recipe tried to write were REFUSED. The run reports '
   + 'success because a per-item refusal is not a run failure, so the counts below '
-  + 'are the only place this appears. ⛔ Do NOT report the action as fully '
+  + 'are the only place this appears. Do NOT report the action as fully '
   + 'completed. Tell the user how many items were saved and how many were '
-  + 'refused. ⛔ Do NOT repeat this call to retry the refused ones — it would run '
+  + 'refused. Do NOT repeat this call to retry the refused ones — it would run '
   + 'over the items that already succeeded and can duplicate them.';
 
 /** A run a step's `stop_when` ended early. The run SUCCEEDED and the steps up to
@@ -685,14 +710,8 @@ const collectItemRefusals = (result: object): AgentItemsRefusedAnnotation | null
  *  extension-delegated MCP path, whose result is opaquely typed — a non-object
  *  or a plain result is returned by reference, so it is always safe to wrap
  *  any agent-facing recipe result through here. Pure. */
-/** D-335 slice Q — a run's output as an AI reads it: once. The engine writes every section twice,
- *  `output.render` and `output.sidebar` (the same array: `renderOutput` in
- *  `packages/engine/src/execute.ts`, the old name kept for clients that still read it, such as the
- *  web app's result panel). Serialized for a model, the second copy doubled every recipe result it
- *  read: a page's outline, a mail list, a table. Only what a model is sent drops it, and only when
- *  it is the same as `render`; the result itself, its row and every client keep both. */
-export const withoutRenderAlias = (result: unknown): unknown => {
-  result = projectBrowserAgentEvidence(result);
+/** The sections of a run's output, without the engine's second copy of them. */
+const outputOnce = (result: unknown): unknown => {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
   const output = (result as { output?: unknown }).output;
   if (output === null || typeof output !== 'object' || Array.isArray(output)) return result;
@@ -702,13 +721,62 @@ export const withoutRenderAlias = (result: unknown): unknown => {
   return { ...(result as Record<string, unknown>), output: { ...rest, render } };
 };
 
+/** D-335 slice Q — a run's output as an AI reads it: once. The engine writes every section twice,
+ *  `output.render` and `output.sidebar` (the same array: `renderOutput` in
+ *  `packages/engine/src/execute.ts`, the old name kept for clients that still read it, such as the
+ *  web app's result panel). Serialized for a model, the second copy doubled every recipe result it
+ *  read: a page's outline, a mail list, a table. Only what a model is sent drops it, and only when
+ *  it is the same as `render`; the result itself, its row and every client keep both.
+ *  2026-12-25 — and its amounts read "850.00", not as they are stored ("850.0000", {@link amountsForAgent}). */
+export const withoutRenderAlias = (result: unknown): unknown => amountsForAgent(outputOnce(projectBrowserAgentEvidence(result)));
+
+/** A run's error as an app may read it, when its contract leaves off the data a step touches: only that it is not
+ *  available (the owner, 2026-11-08), never which switch, which data the contract does allow, or how to change it.
+ *  The run's own row keeps all of that for the owner. Every other error is returned as it is, by reference.
+ *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
+export const runErrorForAgent = <E>(error: E): E => {
+  if (error === null || typeof error !== 'object') return error;
+  const { message, details } = error as { message?: unknown; details?: unknown };
+  // Refused before the run started: its message is already the sentence.
+  if (details !== null && typeof details === 'object' && Object.hasOwn(details, 'needs')) return { ...error, details: {} };
+  const tool = typeof message === 'string' ? /denied tool '([^']+)' \(scope_not_in_restrictions: /u.exec(message)?.[1] : undefined;
+  return tool === undefined ? error : { ...error, message: contractUnavailableSentence(`'${tool}'`), details: {} };
+};
+
+/** {@link runErrorForAgent} over a run's result: its errors, and the copy each refused step keeps of its own. */
+const refusalsForAgent = (result: unknown): unknown => {
+  if (result === null || typeof result !== 'object') return result;
+  const { errors, steps } = result as { errors?: unknown; steps?: unknown };
+  const told = Array.isArray(errors) ? errors.map(runErrorForAgent) : [];
+  if (!Array.isArray(errors) || told.every((error, index) => error === errors[index])) return result;
+  return { ...result, errors: told, ...(Array.isArray(steps) ? { steps: steps.map((step: unknown) =>
+    step !== null && typeof step === 'object' && 'error' in step ? { ...step, error: runErrorForAgent(step.error) } : step) } : {}) };
+};
+
 export const projectRunResultForAgent = (
   result: unknown,
   /** The conversation the run was asked from (its `execution_source`), when a chat projects
    *  it: a held run's approval is then said to be answered there when it goes there. */
   options: { readonly conversation?: unknown } = {},
 ): unknown => {
-  result = projectBrowserAgentEvidence(result);
+  result = refusalsForAgent(projectBrowserAgentEvidence(result));
+  // Keep one short sentence on each limited list, without the app's setting label.
+  const output = (result as Partial<ExecuteResponse> | null)?.output;
+  if (Array.isArray(output?.render) && output.render.some((part) => part?.list_setting !== undefined)) {
+    const withoutSetting = (sections: ExecuteResponse['output']['render']) => sections.map(({ list_setting: _box, ...part }) => part);
+    const render = withoutSetting(output.render);
+    result = { ...result as object, output: { ...output, render, ...(Array.isArray(output.sidebar)
+      ? { sidebar: output.sidebar === output.render ? render : withoutSetting(output.sidebar) } : {}) } };
+  }
+  // Delivery failures belong to the owner's card. Preserve the recipe's own output and the model's step shape.
+  const steps = (result as Partial<ExecuteResponse> | null)?.steps;
+  if (Array.isArray(steps) && steps.some((step) => step?.failed_channels !== undefined)) {
+    result = { ...result as object, steps: steps.map((step) => {
+      if (step?.failed_channels === undefined) return step;
+      const { failed_channels: _channels, ...kept } = step;
+      return kept;
+    }) };
+  }
   if (typeof result !== 'object' || result === null) return result;
   // D-341 slice A — the count is the server's; the model reads it as a sentence, on whatever
   // this run's result says (a run held at a later step still did the steps before it). First, so
@@ -718,12 +786,19 @@ export const projectRunResultForAgent = (
   if (Object.hasOwn(result, 'request_pass_writes') || Object.hasOwn(result, 'let_through')) {
     const { request_pass_writes: writes, let_through: letThrough, ...rest } = result as Record<string, unknown>;
     const projected = projectRunResultForAgent(rest, options);
-    const said = ranWithoutAskingSentence(
-      letThrough !== null && typeof letThrough === 'object' ? letThrough as RunLetThrough : undefined,
-      typeof writes === 'number' ? writes : 0,
-    );
+    const record = letThrough !== null && typeof letThrough === 'object' ? letThrough as RunLetThrough : undefined;
+    const count = typeof writes === 'number' ? writes : 0;
+    const said = ranNothingOfItsOneWrite(rest, record, count) ? undefined : ranWithoutAskingSentence(record, count);
     return said !== undefined && projected !== null && typeof projected === 'object'
       ? { ran_without_asking: said, ...(projected as Record<string, unknown>) }
+      : projected;
+  }
+  // D-423 P3a — said beside the answer that passes the code or the link on.
+  if (Object.hasOwn(result, 'sign_in_mail')) {
+    const { sign_in_mail: said, ...rest } = result as Record<string, unknown> & Pick<ExecuteResponse, 'sign_in_mail'>;
+    const projected = projectRunResultForAgent(rest, options);
+    return (said?.kind === 'code' || said?.kind === 'link') && projected !== null && typeof projected === 'object'
+      ? { ...(projected as Record<string, unknown>), note: signInResultLine(said.kind, said.asks_with) }
       : projected;
   }
   // D-321 P2 / C2 — `run_needs` is for the owner's run surfaces (contracts
@@ -884,7 +959,7 @@ export const projectRunResultForAgent = (
         message:
           'This recipe tried to answer and COULD NOT SEND. The reference below is '
           + 'still how the exchange is looked up later, but no answer has reached the '
-          + 'other side. ⛔ Do NOT report this as delivered or successful.',
+          + 'other side. Do NOT report this as delivered or successful.',
       } satisfies AgentExchangeUndeliverableResult;
     }
     return {

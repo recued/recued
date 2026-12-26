@@ -25,9 +25,12 @@ const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 
 /** Anthropic Messages API adapter. Uses /v1/messages.
  *  Handles system-message promotion (Anthropic takes system separately). */
-export const createAnthropicAdapter = (): LLMAdapter => ({
+export const createAnthropicAdapter = (auth: 'api-key' | 'linked-billing' = 'api-key'): LLMAdapter => ({
   provider: 'anthropic',
   async complete(slot, messages, options) {
+    if (auth === 'linked-billing' && (slot.base_url || slot.provider !== 'anthropic' || !slot.api_key)) {
+      throw new LLMError('AI_LLM_UNAVAILABLE', 'Invalid Claude Platform account destination.');
+    }
     const baseUrl = joinApiBase(slot.base_url ?? DEFAULT_BASE_URL, 'v1');
     const url = `${baseUrl}/v1/messages`;
 
@@ -58,8 +61,10 @@ export const createAnthropicAdapter = (): LLMAdapter => ({
     const response = await callProvider(
       url,
       {
-        'x-api-key': slot.api_key,
-        'anthropic-version': ANTHROPIC_VERSION,
+        // A linked customer's token must be the sole billing credential.
+        ...(auth === 'linked-billing'
+          ? { authorization: 'Bearer ' + slot.api_key, 'anthropic-version': '2026-10-21' }
+          : { 'x-api-key': slot.api_key, 'anthropic-version': ANTHROPIC_VERSION }),
         'content-type': 'application/json',
       },
       body,
@@ -245,6 +250,16 @@ export const callProvider = async (
     if (!response.ok) {
       const errorText = await safeReadText(response);
       const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+      // A monthly operator cap and a transient throttle both return 429.
+      // Read the Messages error code before diagnostic text is truncated.
+      if (response.status === 429 && headers['anthropic-version'] && headers.authorization) {
+        let code: unknown;
+        try { code = JSON.parse(errorText)?.error?.details?.error_code; } catch { /* ordinary 429 */ }
+        if (code === 'enforced_spend_limit_reached') {
+          throw new LLMError('AI_LLM_UNAVAILABLE', 'The Claude app operator reached its monthly spending limit.',
+            { status: 429, operator_limit: true });
+        }
+      }
       throw classifyProviderError(response.status, errorText, retryAfterMs);
     }
 

@@ -33,9 +33,19 @@ type State = { row:PromptSchedule; host:HTMLDetailsElement; summary:HTMLElement;
   status:HTMLElement; error:HTMLElement; refresh:HTMLButtonElement; more:HTMLButtonElement;
   runs:PromptScheduleRun[]; cursor:string|null; loaded:boolean; loading:'refresh'|'more'|null; epoch:number; activity:number; stale:boolean; stamp:string };
 const stamp = (row:PromptSchedule) => JSON.stringify([row.last_turn_id,row.last_run_at,row.last_status,row.last_outcome,row.pending_approvals,row.pending_work]);
+// One return per connected workspace. Only an opaque key goes into history,
+// never the prompt, a page cursor or a cached answer.
+const visits = new WeakMap<object, {
+  key: string; hash: string; schedule: string; session: string; created: number; occurrence: string; count: number;
+}>();
+const reveal = (element: HTMLElement) => {
+  element.focus({ preventScroll: true });
+  element.scrollIntoView({ block: 'nearest' });
+};
+
 /** Stable disclosure nodes survive card refreshes. Only explicit Refresh resets
  * paging; background activity leaves older pages in place with a notice. */
-export const createPromptRunsView = (options:{ document:Document; call:PromptRunsClient; busy():boolean }) => {
+export const createPromptRunsView = (options:{ document:Document; call:PromptRunsClient; busy():boolean; owner?: object; canRestore?(): boolean }) => {
   const doc = options.document, states = new Map<string,State>(); let disposed = false;
   const node = <K extends keyof HTMLElementTagNameMap>(tag:K,text:string) => { const el = doc.createElement(tag); el.textContent = text; return el; };
   const format = (value:number,zone:string) => new Date(value).toLocaleString(undefined,{ timeZone:zone,year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'shortOffset' });
@@ -51,6 +61,16 @@ export const createPromptRunsView = (options:{ document:Document; call:PromptRun
     link.href = run.outcome.plan_id ? serializeChatPlanAddress({ sessionId:state.row.session_id,planId:run.outcome.plan_id,
       ...(run.outcome.message_id?{ messageId:run.outcome.message_id }:{}) }) : run.outcome.message_id
       ? serializeChatAnswerAddress({ sessionId:state.row.session_id,messageId:run.outcome.message_id }) : serializeChatSessionAddress({ sessionId:state.row.session_id });
+    const owner = options.owner, view = doc.defaultView;
+    if (owner && view) link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const key = crypto.randomUUID();
+      try {
+        view.history.replaceState({ ...view.history.state, recuedPromptRun: key }, '');
+        visits.set(owner, { key, hash: view.location.hash, schedule: state.row.schedule_id, session: state.row.session_id,
+          created: state.row.created_at, occurrence: run.occurrence_id, count: state.runs.length });
+      } catch { /* The Chat link still works when history storage is unavailable. */ }
+    });
     link.dataset.promptFocus = focusKey(state,run.occurrence_id); li.append(link); return li;
   };
   const paint = (state:State,renderItems=false) => {
@@ -76,13 +96,44 @@ export const createPromptRunsView = (options:{ document:Document; call:PromptRun
       if (kind==='refresh') state.stale=state.activity!==activity;
       if (kind==='more') { state.list.append(...page.runs.map(run=>item(state,run))); paint(state); }
       else paint(state,true);
-      if (kind==='more' && focus && page.runs[0]) Array.from(state.list.querySelectorAll<HTMLElement>('[data-prompt-focus]'))
-        .find(el=>el.dataset.promptFocus===focusKey(state,page.runs[0]!.occurrence_id))?.focus({ preventScroll:true });
+      if (kind==='more' && focus && page.runs[0]) {
+        const first = state.list.children[state.runs.length - page.runs.length]?.querySelector('a');
+        if (first) reveal(first);
+      }
     } catch (failure) {
       if (!disposed && epoch===state.epoch && states.get(state.row.schedule_id)===state) {
         const code = classifyRpcError(failure).code; state.error.textContent = code==='unknown_method'||code==='not_configured'?'Recent runs are unavailable on this server.':humanizeRpcError(failure);
+        if (trigger && (doc.activeElement === trigger || doc.activeElement === doc.body)) reveal(state.error);
       }
     } finally { if (!disposed && epoch===state.epoch && states.get(state.row.schedule_id)===state) { state.loading=null; paint(state); } }
+  };
+  const restore = async (state: State) => {
+    const owner = options.owner, view = doc.defaultView;
+    if (!owner || !view) return;
+    const visit = visits.get(owner);
+    if (!visit || visit.key !== view.history.state?.recuedPromptRun || visit.hash !== view.location.hash) return;
+    visits.delete(owner);
+    if (!options.canRestore?.() || visit.schedule !== state.row.schedule_id || visit.session !== state.row.session_id
+      || visit.created !== state.row.created_at) return;
+    state.host.open = true;
+    // Read the previous range from the beginning. A more recent run may have
+    // shifted the selected occurrence across a page boundary.
+    const pages = Math.ceil(visit.count / 10);
+    for (let page = 0; page <= pages; page++) {
+      const epoch = state.epoch + 1;
+      await load(state, page ? 'more' : 'refresh');
+      if (disposed || state.epoch !== epoch || !state.host.isConnected || !state.host.open || !options.canRestore?.()) return;
+      if (state.error.textContent) { reveal(state.error); return; }
+      const index = state.runs.findIndex(run => run.occurrence_id === visit.occurrence);
+      if (index >= 0 && (state.runs.length >= visit.count || !state.cursor)) {
+        const link = state.list.children[index]?.querySelector('a');
+        if (link) reveal(link);
+        return;
+      }
+      if (!state.cursor) break;
+    }
+    state.error.textContent = 'The run you opened is no longer in this range. Review the current runs.';
+    reveal(state.error);
   };
   return {
     section(row:PromptSchedule):HTMLElement|undefined {
@@ -93,12 +144,13 @@ export const createPromptRunsView = (options:{ document:Document; call:PromptRun
         const host = doc.createElement('details'),summary=node('summary','Recent runs'); host.className='prompt-run-history';
         summary.dataset.promptFocus=row.schedule_id+':history:summary'; host.append(summary);
         const body=doc.createElement('section'); body.setAttribute('role','region'); const status=node('p',''); status.setAttribute('role','status');
-        const error=node('p',''); error.setAttribute('role','alert'); const list=doc.createElement('ol');
+        const error=node('p',''); error.setAttribute('role','alert'); error.tabIndex=-1; const list=doc.createElement('ol');
         const actions=doc.createElement('div'); actions.dataset.promptScheduleActions='';
         const refresh=node('button','Refresh runs'),more=node('button','Load more runs'); refresh.type=more.type='button';
-        refresh.dataset.promptFocus=row.schedule_id+':history:refresh';more.dataset.promptFocus=row.schedule_id+':history:more';actions.append(refresh,more);body.append(status,error,list,actions);host.append(body);
+        refresh.dataset.promptFocus=row.schedule_id+':history:refresh';more.dataset.promptFocus=row.schedule_id+':history:more';actions.append(refresh,more);body.append(status,list,error,actions);host.append(body);
         state={ row,host,summary,body,list,status,error,refresh,more,runs:[],cursor:null,loaded:false,loading:null,epoch:0,activity:0,stale:false,stamp:stamp(row) }; states.set(row.schedule_id,state);
         const kept=state;
+        void restore(kept);
         host.addEventListener('toggle',()=>{ if (host.open && !kept.loaded && kept.loading===null) void load(kept,'refresh'); });
         refresh.addEventListener('click',()=>{ void load(kept,'refresh',refresh); });more.addEventListener('click',()=>{ void load(kept,'more',more); });
       }

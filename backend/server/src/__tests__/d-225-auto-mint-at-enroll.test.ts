@@ -289,6 +289,6 @@ describe('D-225 auto-mint — firstMintGeneratedPack reports, never throws', () 
     const outcome = await firstMintGeneratedPack(deps, { kind: 'mcp', name: 'peer' });
 
     expect(outcome.status).toBe('deferred');
-    expect(outcome).toMatchObject({ reason: expect.stringContaining('probe did not return') });
+    expect(outcome).toMatchObject({ reason: expect.stringContaining('could not read this server') });
   });
 });

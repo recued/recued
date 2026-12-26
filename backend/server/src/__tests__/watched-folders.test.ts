@@ -188,9 +188,13 @@ describe('a watched folder’s files become records', () => {
     expect(created[0]).toMatchObject({
       entity_type: 'file',
       record_id: watchedFileRecordId(SLUG, 'notes.md'),
-      record: { filename: 'notes.md', path: 'notes.md', mime_type: 'text/markdown', size: 12 },
+      // D-417 slice 3 — with what its name is like and the folder it is in there, for a trigger on one kind of file.
+      record: { filename: 'notes.md', path: 'notes.md', mime_type: 'text/markdown', size: 12, name_shape: 'notes.md', folder_shape: '' },
     });
     expect(JSON.stringify(created[0])).not.toContain('private text');
+    const stored = w.collection().get(watchedFileRecordId(SLUG, 'notes.md'))!.hot_fields;
+    expect(stored).not.toHaveProperty('name_shape');
+    expect(stored).not.toHaveProperty('folder_shape');
     // The first walk's events fire no trigger: the dispatcher suppresses a
     // source until its backfill is done, which the stack marks after the walk.
     expect(w.stack.instances.get('file', SLUG)!.backfill_complete).toBe(true);

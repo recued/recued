@@ -1,3 +1,5 @@
+import { exactAmountText } from './amount-text.js';
+import { customerDayText,customerMomentText } from './customer-words.js';
 import { customerRefundBalanceLines,type CustomerRefundBalance } from './customer-refunds.js';
 export const CUSTOMER_INVOICE_CREDIT_RECIPE = 'reception-customer-invoice-credit';
 export interface CustomerInvoiceCreditReversal {
@@ -29,21 +31,21 @@ export interface CustomerInvoiceCreditCopy extends Partial<CustomerRefundBalance
   signoff_id: string;invoice_id: string;invoice_ref: string;business_name: string;customer: string;currency: string;
   credit: CustomerInvoiceCreditEntry;invoice_total: string;amount_paid: string;amount_credited: string;outstanding: string;
 }
-export const customerInvoiceCreditLines = (copy: CustomerInvoiceCreditCopy): string[] => [
+export const customerInvoiceCreditLines = (copy: CustomerInvoiceCreditCopy,timeZone?: string): string[] => [
   `${copy.business_name} · ${copy.customer}`,
   `Invoice ${copy.invoice_ref} · Credit ${copy.credit.credit_ref}`,
-  ...(copy.credit.reversal ? [`Status: Reversed on ${copy.credit.reversal.reversed_on}`,`Reversal reason: ${copy.credit.reversal.reason}`,
+  ...(copy.credit.reversal ? [`Status: Reversed on ${customerDayText(copy.credit.reversal.reversed_on)}`,`Reversal reason: ${copy.credit.reversal.reason}`,
     ...(copy.credit.reversal.replacement_credit_id ? [`Replacement credit: CR-${copy.credit.reversal.replacement_credit_id}`] : [])] : ['Status: Issued']),
   ...(copy.credit.replaces_credit_id ? [`Replaces credit: CR-${copy.credit.replaces_credit_id}`] : []),
-  `Credit issued: ${copy.credit.issued_on}`,
-  `Credit amount: ${copy.credit.amount} ${copy.currency}`,
+  `Credit issued: ${customerDayText(copy.credit.issued_on)}`,
+  `Credit amount: ${exactAmountText(copy.credit.amount,copy.currency)}`,
   `Reason: ${copy.credit.reason}`,
-  `Original invoice total: ${copy.invoice_total} ${copy.currency}`,
-  `Recorded paid: ${copy.amount_paid} ${copy.currency}`,
-  `Total credited: ${copy.amount_credited} ${copy.currency}`,
+  `Original invoice total: ${exactAmountText(copy.invoice_total,copy.currency)}`,
+  `Recorded paid: ${exactAmountText(copy.amount_paid,copy.currency)}`,
+  `Total credited: ${exactAmountText(copy.amount_credited,copy.currency)}`,
   ...customerRefundBalanceLines(copy,copy.currency),
-  `Recorded outstanding: ${copy.outstanding} ${copy.currency}`,
-  `Balance snapshot captured ${new Date(copy.captured_at).toISOString()}.`,
+  `Still to pay: ${exactAmountText(copy.outstanding,copy.currency)}`,
+  `Balance as of ${customerMomentText(copy.captured_at,timeZone)}.`,
   copy.credit.reversal ? 'This credit was reversed. Its original amount no longer reduces the recorded balance.'
     : 'This credit reduces the recorded invoice balance. It records no payment or refund.',
 ];

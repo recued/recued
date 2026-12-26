@@ -167,6 +167,8 @@ export interface MailEnrollDeps {
   mailboxAccessVerified?: (slug: string) => boolean | undefined;
   /** D-413 slice 2 — the running mailbox's first read, while it runs or is paused. */
   firstRead?: (slug: string) => import('@recued/contracts').MailFirstRead | null | undefined;
+  /** Whether a running mailbox over IMAP or at Outlook brings in its sent mail; undefined for any other. */
+  sentMail?: (slug: string) => import('@recued/contracts').MailSentState | undefined;
   /** D-413 slice 2 — pause or resume a running mailbox's first read; false when no mailbox runs under `slug`. */
   setFirstReadPaused?: (slug: string, paused: boolean) => Promise<boolean>;
   now?: () => number;
@@ -208,7 +210,7 @@ export const handleMailEnrollManagedOAuth = async (deps: MailEnrollDeps, args: {
     // keys disjoint even if an owner names an account 'managed-mail-work'.
     config: { account_slug: `managed-mail:${slug}`, account_email: email, managed_oauth: transport.binding,
       ...(backfill !== undefined ? { backfill_days: backfill } : {}),
-      history_from: historyFrom,
+      history_from: historyFrom, ...(provider === 'graph' ? { sent_mail: true } : {}),
       managed_send_enabled: args.send_enabled === true, managed_mutation_enabled: args.mutation_enabled === true },
     caps: PLACEHOLDER_MAIL_CAPS, auth_state: 'healthy', last_synced_at: null });
   try { await deps.onEnrolled?.(toRow(provider, stored.auth_state, slug, null)); }
@@ -313,6 +315,8 @@ export interface EnrollImapInput {
   username?: unknown;
   password?: unknown;
   folders?: unknown;
+  /** Also bring in the folder the server marks as Sent. Absent: only `folders`. */
+  sent_mail?: unknown;
   smtp?: unknown;
   /** Optional config knobs that mirror the gmail / graph enroll shape.
    *  Surface for parity — IMAP rows treat them as opaque pass-through
@@ -392,6 +396,7 @@ export const handleMailEnrollImap = async (
   const username = requireString(args.username, 'username');
   const password = requireString(args.password, 'password');
   const folders = requireFolderArray(args.folders);
+  const sentMail = args.sent_mail === undefined ? false : requireBoolean(args.sent_mail, 'sent_mail');
   const smtp = parseSmtpBlock(args.smtp);
 
   if (deps.instances.get('mail', slug)) {
@@ -422,6 +427,7 @@ export const handleMailEnrollImap = async (
     secure,
     username,
     folders,
+    ...(sentMail ? { sent_mail: true } : {}),
   };
   // Only emit the SMTP block on config when send was enabled. The
   // password field is intentionally stripped — it lives in the account
@@ -784,6 +790,9 @@ export const handleMailEnrollOAuth = async (
   }
   if (Array.isArray(args.folder_filter)) {
     config.folder_filter = args.folder_filter.filter((x) => typeof x === 'string');
+  } else if (adapter === 'graph') {
+    // Outlook reads the folders it is given, else the inbox alone: its sent mail comes in too, as Gmail's does.
+    config.sent_mail = true;
   }
 
   assertApp();
@@ -934,6 +943,7 @@ export const handleMailList = async (
     // once it has read its window.
     const firstRead = capabilities.receive_capable ? deps.firstRead?.(r.slug) ?? null : null;
     const history = capabilities.receive_capable ? mailHistoryOf(r.config as Record<string, unknown>, now) : undefined;
+    const sentMail = capabilities.receive_capable ? deps.sentMail?.(r.slug) : undefined;
     const incarnation = capabilities.receive_capable ? deps.instances.getIncarnation?.('mail', r.slug) : undefined;
     out.push({
       slug: r.slug,
@@ -947,6 +957,7 @@ export const handleMailList = async (
         initial_sync_complete: r.backfill_complete && accessVerified,
         ...(firstRead ? { first_read: firstRead } : {}),
         ...(history ? { history } : {}),
+        ...(sentMail ? { sent_mail: sentMail } : {}),
       },
       ...(syncWatch ? { sync_watch: syncWatch } : {}),
       ...(incarnation ? { receive_incarnation: incarnation } : {}),

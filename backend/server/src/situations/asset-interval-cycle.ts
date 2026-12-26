@@ -12,12 +12,14 @@ export const assetIntervalCycle = (input: {
   const anchor = asset.dates[rule.when.field]; if (!anchor) return undefined;
   const prefix = `${assetIntervalAnchor(asset, rule.when.field)}:`; let cycle = 1; let latest: AssetOccurrence | undefined;
   for (const row of input.occurrences) {
+    if (row.replaced) continue;
     if (row.asset_id !== asset.id || row.trigger_kind !== 'rule' || row.rule_id !== rule.id || !row.cycle.startsWith(prefix)
       || Boolean(row.commitment_id) !== (rule.reaction.occurrence === 'action')) continue;
     const value = Number(row.cycle.slice(prefix.length));
     if (Number.isSafeInteger(value) && value >= cycle) { cycle = value; latest = row; }
   }
-  const closed = latest?.commitment_id ? input.readCommitment(latest.commitment_id) : null;
+  // 2026-12-24 (D-343 §10.63) — one closed as the date moved off it was not skipped: back at that date, it is the one due.
+  const closed = latest?.commitment_id && latest.rearmed_at === null ? input.readCommitment(latest.commitment_id) : null;
   if (closed?.lifecycle_state !== 'expired' && closed?.lifecycle_state !== 'cancelled') return cycle;
   // Skip elapsed cycles directly, retaining the real last-done anchor and the
   // original terminal outcome rather than creating a backlog of missed tasks.
@@ -35,6 +37,12 @@ export const assetIntervalCycle = (input: {
   while (low < high) { const middle = Math.floor((low + high) / 2); if (date(middle) <= today) low = middle + 1; else high = middle; }
   return low;
 };
+
+/** 2026-12-24 (D-343 §10.63) — whether a closed round that is current again is due again, as a new reminder: its thing's date or
+ * usage target had moved off it (`rearmed_at`) and is back. Set back by hand, a boiler's date brought no reminder at all.
+ * Readers and the occurrence service must agree. */
+export const closedRoundIsBack = (rule: AssetRule, row: Pick<AssetOccurrence, 'rearmed_at'>): boolean =>
+  rule.when.kind !== 'condition' && row.rearmed_at !== null;
 
 /** The episode an objective occurrence row belongs to, or undefined for another
  * rule shape or target. The first episode is the plain `field:target` key. */
@@ -72,6 +80,7 @@ export const assetObjectiveCycle = (input: {
   if (rule.when.kind !== 'objective') return undefined;
   let cycle = 1; let latest: AssetOccurrence | undefined;
   for (const row of input.occurrences) {
+    if (row.replaced) continue;
     if (row.trigger_kind !== 'rule' || row.rule_id !== rule.id || Boolean(row.commitment_id) !== (rule.reaction.occurrence === 'action')) continue;
     const value = objectiveCycleNumber(rule, row.cycle);
     if (value !== undefined && value >= cycle) { cycle = value; latest = row; }
@@ -80,4 +89,27 @@ export const assetObjectiveCycle = (input: {
   if (rule.when.mode === 'condition') return latest.rearmed_at !== null ? cycle + 1 : cycle;
   const closed = latest.commitment_id ? input.readCommitment(latest.commitment_id) : null;
   return rule.when.every && (closed?.lifecycle_state === 'cancelled' || closed?.lifecycle_state === 'expired') ? cycle + 1 : cycle;
+};
+
+/** A review and reconciliation must agree about prior acknowledgements, recovery
+ * and cycle selection. Callers supply only the live occurrences for this rule. */
+export const planAssetRule = (input: {
+  asset: Asset; rule: AssetRule; occurrences: readonly AssetOccurrence[]; readings: readonly AssetReading[];
+  readCommitment(id: string): Commitment | null; now: number; timeZone: string;
+}): { effect: 'recover' | 'dismiss' | 'hold' | 'apply'; clock: AssetRuleClock } => {
+  const { asset, rule, now, timeZone, readings, occurrences, readCommitment } = input;
+  const cycle = rule.when.kind === 'interval' ? assetIntervalCycle(input) : assetObjectiveCycle(input);
+  const clock = evaluateAssetRuleClock(asset, rule, { now, timeZone, readings, ...(cycle ? { cycle } : {}) });
+  if (rule.when.kind === 'condition' || (rule.when.kind === 'objective' && rule.when.mode === 'condition')) {
+    if (clock.recovered) return { effect: 'recover', clock };
+    if (clock.expected) return { effect: 'dismiss', clock };
+    if (!clock.active) return { effect: 'hold', clock };
+    const latest = occurrences.find(row => Boolean(row.commitment_id) === (rule.reaction.occurrence === 'action'));
+    if (latest && latest.rearmed_at === null) {
+      // An acknowledged condition stays acknowledged until recovery.
+      if (!latest.commitment_id || readCommitment(latest.commitment_id)?.lifecycle_state !== 'pending') return { effect: 'hold', clock };
+      return { effect: 'apply', clock: { ...clock, cycle: latest.cycle } };
+    }
+  }
+  return { effect: 'apply', clock };
 };

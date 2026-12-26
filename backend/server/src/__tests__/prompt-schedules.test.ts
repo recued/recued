@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OWNER_CONTRACT_ID, STDIO_MCP_TOKEN_ID, opGrantEntry, isExecutionSource, CHAT_RPC_METHODS, SERVER_RPC_METHODS, isReservedLocalRpc,
-  TIER1_TOOL_DESCRIPTORS, type InternalToolRegistry, type CalendarFollowUpPromptRequest, type ExecutionSource, type PromptSchedule } from '@recued/contracts';
+  TIER1_TOOL_DESCRIPTORS, tier1CallDetails, type InternalToolRegistry, type CalendarFollowUpPromptRequest, type ExecutionSource, type PromptSchedule, type PromptScheduleRunOutcome } from '@recued/contracts';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createSqliteChatPlanStore } from '../storage/chat-plan-store.js';
 import { createHeldResultTurnStore } from '../storage/chat-held-result-store.js';
@@ -18,6 +18,7 @@ import { createChatOrchestrator, type ChatTurnInput } from '../chat-orchestrator
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
 import { pickedCalendarReads } from '../chat-picked-mail.js';
 import { createPromptSchedules } from '../prompt-schedules.js';
+import { promptRanToItsEnd, promptScheduleForChat } from '../prompt-schedule-outcome.js';
 import { handleSend, handleSessionDelete, makeChatHandlers } from '../chat-handler.js';
 import type { QueuedChatCommand } from '../storage/chat-turn-queue-store.js';
 import { createContractStore } from '../storage/contract-store.js';
@@ -890,6 +891,17 @@ describe('scheduled prompt timing previews', () => {
     expect(saved.next_run_at).toBe(preview.next_runs[0]);
   });
 
+  // Sunday is 0 or 7, as for a recipe's schedule. A 7 was refused.
+  it('takes Sunday as 7, and refuses what is no day', async () => {
+    const f = fixture(); f.clock(Date.parse('2026-12-23T20:00:00Z'));
+    const weekend = (days: string) => ({ mode: 'recurring' as const, time_zone: 'UTC', cron_expression: `0 10 * * ${days}` });
+    for (const days of ['6,7', '6-7', '0,6']) expect(f.service.preview(weekend(days)).next_runs.map(at => new Date(at).toISOString().slice(0, 10)))
+      .toEqual(['2026-12-26', '2026-12-27', '2027-01-02']);
+    expect((await f.service.create({ ...recurring, ...weekend('7') }, 'sundays'))!).toMatchObject({ cron_expression: '0 10 * * 7', next_run_at: Date.parse('2026-12-27T10:00:00Z') });
+    for (const days of ['8', '6-8', '7-1', '*/8']) expect(() => f.service.preview(weekend(days)), days).toThrow('Use a valid five-field cron expression.');
+    expect(f.service.preview(weekend('*/7')).next_runs).toHaveLength(3);
+  });
+
   it.each([
     { from: '2026-03-08T05:00:00Z', cron: '30 2 * * *', expected: ['2026-03-09T06:30:00.000Z', '2026-03-10T06:30:00.000Z', '2026-03-11T06:30:00.000Z'] },
     // ⛔ The fall-back plays 01:00–01:59 twice. This used to expect BOTH 01:30s,
@@ -910,6 +922,24 @@ describe('scheduled prompt timing previews', () => {
     expect(() => f.service.preview({ ...timing, calculated_at: NOW - 86400000 })).toThrow('Unknown schedule timing field');
     expect(() => f.service.preview({ ...timing, cron_expression: '* * * * *' })).toThrow('five minutes');
     expect(() => f.service.preview({ ...timing, time_zone: 'Bad/Zone' })).toThrow('IANA timezone');
+  });
+
+  it('only discloses account labels to the paired webclient and keeps timing available without a snapshot', async () => {
+    const f = fixture();
+    const options = { default_source: 'slot_1' as const, free_pool: [], account_pool: [],
+      slot_1: { model: 'small', provider: 'Gemini API', account: 'Private label', status: 'ready' as const } };
+    const scheduleModelOptions = vi.fn(() => options);
+    const slice = makeChatHandlers({ store: f.store, orchestrator: f.orchestrator, selfSignature: signature, scheduleModelOptions })!;
+    const preview = slice.handlers['chat.schedule.preview'] as unknown as (args: unknown, client: object) => Promise<unknown>;
+    const timing = { mode: 'recurring', time_zone: 'UTC', cron_expression: '*/5 * * * *' };
+    const paired = { instance_id: 'paired', client_token_id: 'token' };
+    const owner = { ...paired, client_kind: 'webclient' };
+    expect(await preview(timing, { ...paired, client_kind: 'extension' })).not.toHaveProperty('model_options');
+    expect(await preview(timing, { instance_id: 'paired', client_kind: 'webclient' })).not.toHaveProperty('model_options');
+    expect(scheduleModelOptions).not.toHaveBeenCalled();
+    expect(await preview(timing, owner)).toMatchObject({ model_options: options });
+    scheduleModelOptions.mockImplementationOnce(() => { throw Error('locked'); });
+    expect(await preview(timing, owner)).toMatchObject({ calculated_at: NOW, model_choice_available: true });
   });
 
   it('keeps preview paired-only and read-only even when the chat vault is locked', async () => {
@@ -986,6 +1016,45 @@ it('scheduled work reads and write review use current owner grants without admit
   expect(await tools.tier1Checks['work.update']({ kind: 'task', id: 'scheduled-task', done: true }, { ...ctx, execution_source: ordinary })).toMatchObject({ ok: false });
 });
 
+// 2026-12-23 — an approval to pause a request said "Schedule id: ps_1f0c… · Expected revision: 3".
+it('an approval names the saved request with its times, and says the new ones as they would be saved', async () => {
+  const f = fixture();
+  const tools = buildChatToolRegistryInputs({ getContactStore: () => undefined, getCollectionRegistry: () => undefined, getAuditLog: () => undefined, getEnrichmentStore: () => undefined,
+    getRecipeStore: () => { throw new Error('unused'); }, getExecutorConfig: () => { throw new Error('unused'); }, getExecuteRecipe: () => undefined,
+    getPromptSchedules: () => f.service, now: () => NOW });
+  const asks = async (tool: 'schedule.run_prompt' | 'schedule.update' | 'schedule.pause' | 'schedule.resume' | 'schedule.remove', args: Record<string, unknown>, time_zone: string | undefined = 'Europe/Madrid') =>
+    tier1CallDetails(tool, args, await tools.tier1AskLabels[tool]!(args, { channel: 'internal_function_call', session_id: 'owner', ...(time_zone ? { time_zone } : {}) })).args;
+  const daily = { title: 'Morning summary', prompt: 'Summarise my day.', mode: 'recurring' as const, time_zone: 'Europe/Madrid', cron_expression: '30 7 * * 1-5' };
+  expect(await asks('schedule.run_prompt', daily)).toEqual({ title: 'Morning summary', Runs: 'Every weekday at 07:30', Request: 'Summarise my day.' });
+  expect((await asks('schedule.run_prompt', { ...daily, time_zone: 'America/New_York' })).Runs).toBe('Every weekday at 07:30 (America/New_York)');
+  expect((await asks('schedule.run_prompt', { ...daily, mode: 'one_shot', cron_expression: undefined, run_at: '2027-01-15T07:00:00Z' })).Runs).toBe('Fri 15 Jan 2027, 08:00, once');
+  // Every 1 January: no words of ours say it, so its next runs do.
+  expect((await asks('schedule.run_prompt', { ...daily, cron_expression: '0 9 1 1 *' })).Runs).toBe('Fri 1 Jan 2027, 09:00, then Sat 1 Jan 2028, 09:00, then Mon 1 Jan 2029, 09:00, and so on');
+
+  const saved = (await f.service.create(daily, 'daily'))!, later = (await f.service.create({ ...once, run_at: '2027-01-15T07:00:00Z' }, 'later'))!;
+  const target = { schedule_id: saved.schedule_id, expected_revision: saved.revision };
+  for (const tool of ['schedule.pause', 'schedule.resume', 'schedule.remove'] as const) expect(await asks(tool, target)).toEqual({ 'Scheduled request': 'Morning summary, every weekday at 07:30' });
+  expect(await asks('schedule.pause', { schedule_id: later.schedule_id, expected_revision: 1 })).toEqual({ 'Scheduled request': 'Mail summary, Fri 15 Jan 2027, 08:00, once' });
+  expect((await asks('schedule.pause', target, 'America/New_York'))['Scheduled request']).toBe('Morning summary, every weekday at 07:30 (Europe/Madrid)');
+  // Its name stays on one line, so nothing in it reads as another row of the approval.
+  const broken = (await f.service.create({ ...daily, title: 'Mail\nNew times: Never' }, 'broken'))!;
+  expect(await asks('schedule.pause', { schedule_id: broken.schedule_id, expected_revision: 1 })).toEqual({ 'Scheduled request': 'Mail New times: Never, every weekday at 07:30' });
+  // A change of one part keeps the rest, and the approval says what would be saved.
+  const change = async (args: Record<string, unknown>, of = saved) => {
+    const { 'Scheduled request': _request, ...rows } = await asks('schedule.update', { schedule_id: of.schedule_id, expected_revision: of.revision, ...args });
+    return { rows, saved: await f.service.update({ schedule_id: of.schedule_id, expected_revision: (await f.service.get(of.schedule_id)).revision, ...args }) };
+  };
+  const moved = await change({ cron_expression: '0 8 * * *' });
+  expect([moved.rows, moved.saved]).toMatchObject([{ 'New times': 'Every day at 08:00' }, { cron_expression: '0 8 * * *', time_zone: 'Europe/Madrid' }]);
+  const zoned = await change({ time_zone: 'Europe/Dublin' });
+  expect([zoned.rows, zoned.saved]).toMatchObject([{ 'New times': 'Every day at 08:00 (Europe/Dublin)' }, { cron_expression: '0 8 * * *', time_zone: 'Europe/Dublin' }]);
+  const dated = await change({ run_at: '2027-01-16T07:00:00Z' }, later);
+  expect([dated.rows, dated.saved]).toMatchObject([{ 'New times': 'Sat 16 Jan 2027, 08:00, once' }, { run_at: Date.parse('2027-01-16T07:00:00Z') }]);
+  expect((await change({ title: 'Day ahead', prompt: 'What is on today?', notify_on_done: true })).rows).toEqual({ 'New name': 'Day ahead', 'New request': 'What is on today?', 'Notifies you when it finishes': 'Yes' });
+  // One that is gone keeps its id, as the call has it.
+  expect(await tools.tier1AskLabels['schedule.pause']!({ schedule_id: 'ps_gone', expected_revision: 1 }, { channel: 'internal_function_call', session_id: 'owner' }).catch(() => 'nothing named')).toBe('nothing named');
+});
+
 it('model schedule tools check owner authority and the grant before asking or writing', async () => {
   const f = fixture();
   const contracts = createContractStore(f.db), grants = createContractGrantEntryStore(contracts);
@@ -1020,6 +1089,59 @@ it('model schedule tools check owner authority and the grant before asking or wr
   }
   expect(await tools.tier1Handlers['schedule.list']!({ all: true }, { ...ctx, turn_id: 'listed' })).toMatchObject({ ok: true, result: [{ title: once.title }] });
   expect(await f.service.list()).toHaveLength(1);
+});
+
+it('2026-12-24 — the chat\'s AI reads a run that gave its answer as finished, with a note of the lookup that had failed on the way', async () => {
+  const f = fixture(); const contracts = createContractStore(f.db);
+  const gate = createOpAdmissionGate({ grantEntryStore: createContractGrantEntryStore(contracts), definitionStore: createContractDefinitionStore(contracts) });
+  const { tier1Handlers } = buildChatToolRegistryInputs({ getContactStore: () => undefined, getCollectionRegistry: () => undefined, getAuditLog: () => undefined,
+    getEnrichmentStore: () => undefined, getRecipeStore: () => { throw new Error('unused'); }, getExecutorConfig: () => { throw new Error('unused'); },
+    getExecuteRecipe: () => undefined, getOpAdmissionGate: () => gate, getPromptSchedules: () => f.service });
+  const ctx = { channel: 'internal_function_call' as const, session_id: 'owner', turn_id: 'asks',
+    execution_source: { channel: 'chat' as const, actor: 'user_self' as const, chat_session_id: 'owner', user_id: 'owner', turn_id: 'asks' } };
+  const { schedule_id, session_id } = (await f.service.create(recurring, 'one-lookup-failed'))!;
+  f.clock(NOW + 300000); await f.service.tick(); await f.settled(session_id);
+  const turn_id = (await f.service.get(schedule_id)).last_turn_id!;
+  const lookup = { id: 'lookup', session_id, turn_id, role: 'tool' as const, content: 'Search the web', target_server: 'self',
+    picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'test', model_id: 'test' } };
+  await f.store.toolCalls!.start({ ...lookup, tool_name: 'recued/search-web' });
+  await f.store.appendMessage({ ...lookup, id: 'refused', content: 'Its pack is not installed.', tool_call_settlements: [{ message_id: 'lookup', state: 'failed' }] });
+  // The row keeps it, for the owner's page and the failure notice.
+  const { last_outcome: kept } = await f.service.get(schedule_id);
+  expect(kept).toMatchObject({ status: 'needs_attention', reason: 'tool_failed' });
+  const finished = { status: 'finished', message_id: kept!.message_id, note: 'One of its calls failed on the way; it went on and gave its answer.' };
+  const listed = await tier1Handlers['schedule.list']!({ all: true }, ctx) as { result: PromptSchedule[] };
+  expect(listed.result.map(row => [row.schedule_id, row.last_outcome])).toEqual([[schedule_id, finished]]);
+  // So does what a change of it answers.
+  const paused = await tier1Handlers['schedule.pause']!({ schedule_id, expected_revision: 1 }, ctx) as { result: PromptSchedule };
+  expect(paused.result).toMatchObject({ schedule_id, enabled: false, conversation_href: `#chat/session/${session_id}` });
+  expect(paused.result.last_outcome).toEqual(finished);
+});
+
+it('2026-12-24 — a run is finished when all that failed in it only looked something up and it gave its answer, and its chat\'s AI reads it as before', async () => {
+  const f = fixture(); const { schedule_id, session_id } = (await f.service.create(recurring, 'lookups'))!;
+  f.clock(NOW + 300000); await f.service.tick(); await f.settled(session_id);
+  const turn_id = (await f.service.get(schedule_id)).last_turn_id!;
+  const row = { session_id, turn_id, target_server: 'self', picker_at_send: { display_name: 'Self', signature },
+    model_used: { provider: 'test', model_id: 'test' }, content: 'A call' };
+  const fails = async (id: string, more: { only_read?: true; denied?: true }) => {
+    await f.store.toolCalls!.start({ ...row, id, role: 'tool', tool_name: 'recued/search-web' });
+    await f.store.appendMessage({ ...row, id: `${id}:result`, role: 'tool', tool_call_settlements: [{ message_id: id, state: 'failed', ...more }] });
+  };
+  const outcome = async () => (await f.service.get(schedule_id)).last_outcome;
+  await fails('lookup', { only_read: true });
+  // With no answer, there is nothing to go by but the failure.
+  f.db.prepare("DELETE FROM chat_messages WHERE turn_id=? AND role='assistant'").run(turn_id);
+  expect(await outcome()).toMatchObject({ status: 'needs_attention', reason: 'tool_failed' });
+  await f.store.appendMessage({ ...row, id: 'answer', role: 'assistant', content: 'Two offices open in March.' });
+  expect(await outcome()).toEqual({ status: 'finished', reason: 'tool_failed', message_id: 'answer' });
+  expect(promptScheduleForChat({ last_outcome: await outcome() })).toEqual({ last_outcome: { status: 'finished', message_id: 'answer',
+    note: 'One of its calls failed on the way; it went on and gave its answer.' } });
+  // An action the owner declined takes none of that away; one that failed is for them to check.
+  await fails('declined', { denied: true });
+  expect(await outcome()).toEqual({ status: 'finished', reason: 'tool_failed', message_id: 'answer' });
+  await fails('action', {});
+  expect(await outcome()).toEqual({ status: 'needs_attention', reason: 'tool_failed', message_id: 'answer' });
 });
 
 
@@ -1320,5 +1442,27 @@ describe('skipping one recurring occurrence', () => {
     const oneOff = (await f.service.create(once, 'skip-once'))!; expect(oneOff.skip_state).toBeUndefined();
     await expect(f.service.changeSkip('skip_next', request(oneOff))).rejects.toMatchObject({ code: 'conflict' });
     expect(f.inputs).toEqual([]); expect(f.db.prepare('SELECT COUNT(*) AS n FROM chat_prompt_schedule_skips').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('which runs went to their end', () => {
+  // "Your day" and a goal both ask this: the one carries the answer, the other does not say that its automation failed.
+  it('takes one that gave its answer after a call had failed, and none that waits on its owner, failed or was cut short', () => {
+    const ran = (status: PromptScheduleRunOutcome['status'], reason?: PromptScheduleRunOutcome['reason']): boolean =>
+      promptRanToItsEnd({ status, ...(reason === undefined ? {} : { reason }) });
+    expect([ran('finished'), ran('finished', 'approval_declined'), ran('needs_attention', 'tool_failed')]).toEqual([true, true, true]);
+    for (const [status, reason] of [['needs_attention', 'action_held'], ['needs_attention', 'awaiting_execution'], ['needs_attention', 'approval_expired'],
+      ['needs_approval', undefined], ['running', undefined], ['failed', 'tool_failed'], ['failed', 'turn_failed'], ['interrupted', 'outcome_unknown']] as const) {
+      expect([status, reason, ran(status, reason)]).toEqual([status, reason, false]);
+    }
+    expect([promptRanToItsEnd(null), promptRanToItsEnd(undefined)]).toEqual([false, false]);
+  });
+
+  it('is told to the chat\'s AI as finished only then; a step that failed, waits or was cut short is told as it is kept', () => {
+    const told = (last_outcome: PromptSchedule['last_outcome']) => promptScheduleForChat({ last_outcome }).last_outcome;
+    expect(told({ status: 'needs_attention', reason: 'tool_failed', message_id: 'answer' })).toMatchObject({ status: 'finished', message_id: 'answer', note: expect.stringContaining('failed on the way') });
+    const others: Array<PromptSchedule['last_outcome']> = [null, undefined, { status: 'finished', reason: 'approval_declined' }, { status: 'needs_attention', reason: 'action_held' },
+      { status: 'needs_attention', reason: 'approval_expired' }, { status: 'failed', reason: 'tool_failed', plan_id: 'step' }, { status: 'interrupted', reason: 'outcome_unknown' }];
+    for (const kept of others) expect(told(kept)).toBe(kept);
   });
 });

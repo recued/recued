@@ -31,7 +31,7 @@ describe('scheduled replacement task tracking', () => {
     const f = await boot(), before = f.taskFixture.currentTask(), prepared = await f.prepareReplacement();
     const review = await f.storage.repository.review(prepared.proposal_id, { channel: 'webclient', key: f.token.token_id });
     expect(review.interaction_notes.join(' ')).toContain('Get revised estimate');
-    expect(review.interaction_notes.join(' ')).toContain('approved email still follows this schedule');
+    expect(review.interaction_notes.join(' ')).toContain('this email still goes out at its time');
     expect(f.sendStore.activeIds()).toEqual([]); await f.decide(prepared.proposal_id);
     const changed = await f.drafts.update({ draft_id: f.draft.draft_id, expected_revision: f.draft.revision,
       content: { ...f.content, body: 'Later unapproved edit', follow_up: { after_ms: 7200000 } } }, f.principal);

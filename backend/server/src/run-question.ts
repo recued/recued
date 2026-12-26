@@ -33,7 +33,10 @@ import {
   callerPreapprovalCovers,
   type PreapprovalBrowsers,
   type RunQuestionBrowser,
-  runQuestionFirstBlock,
+  gatherRunQuestions,
+  isEmptiesDetail,
+  isCatalogForm,
+  runQuestionMessage,
   runQuestionOptions,
   runQuestionText,
   runQuestionTitle,
@@ -42,18 +45,27 @@ import {
   type PreapprovalCaller,
   type RecipeDefinition,
   type RecipeError,
+  writeRecipientsInWords,
   type RunQuestion,
   type RunQuestionAnswer,
+  type RunQuestionCall,
   type RunQuestionHold,
+  type RunQuestionRow,
   type RunQuestionStill,
   type RunQuestionWrite,
+  type WriteRecipients,
 } from '@recued/contracts';
-import type { PreflightNotifier, PreflightResumer } from '@recued/gateway';
+import type { SettledSteps } from '@recued/engine';
+import { ASK_MESSAGE_ROOM, runQuestionRowLines, type PreflightNotifier, type PreflightResumer } from '@recued/gateway';
 import type { CheckpointStore } from '@recued/storage';
 
+import { runQuestionRows } from './ask-card-held-op-details.js';
+import type { FinishGatedActionInput } from './gated-action-store.js';
 import { classifyRecipeAsks, RECIPE_STILL_ASKS_SAID, type RecipeAskLookups, type RecipeStepAsk } from './recipe-asks-owner.js';
 import type { TriggerPreapprovalStore } from './storage/trigger-preapproval-store.js';
-import { recipeStepOpLabels, recipeStepOps, type TriggerPreapprovalOpDeps } from './trigger-preapproval-ops.js';
+import { runErrorForAgent } from './run-result-agent-projection.js';
+import type { ExecuteResponse } from './types.js';
+import { concreteSteps, recipeStepOpLabels, recipeStepOps, recipeStepRecipients, type TriggerPreapprovalOpDeps } from './trigger-preapproval-ops.js';
 import { triggerPreapprovalRecipeSha256 } from './trigger-preapproval-rpc.js';
 
 /** The Browser Toolkit pack, whose own recipes never get the question. */
@@ -61,6 +73,16 @@ export const BROWSER_TOOLKIT_PACK_SLUG = 'browser-toolkit';
 
 /** A step whose action no word names before the run: one not readable before it runs. */
 const UNNAMED_STEP = 'A step whose action is only known when it runs';
+
+/** Ruling 19 — a step's call as it will go out, known before the run: every value in it the recipe's own or one of the
+ *  run's settings. */
+export interface RunQuestionKnownCall {
+  readonly step_id: string;
+  readonly slug: string;
+  readonly operation_id?: string;
+  readonly connection_name?: string;
+  readonly args: Record<string, unknown>;
+}
 
 export interface RunQuestionPlanInput {
   readonly recipe: RecipeDefinition;
@@ -94,7 +116,69 @@ export interface RunQuestionPlanInput {
   readonly coveredBy?: (ask: RecipeStepAsk, where: { readonly site?: string }) => boolean;
   /** An AI app's name, as the question says who asked. */
   readonly appName?: string;
+  /** Ruling 19 — what is fixed before step 1: the run's settings, and the steps that only work on them (`settleSteps`).
+   *  `resolve` puts them into a value that refers to nothing else, as the gateway resolves a call. The run an answer
+   *  starts takes the same settings (its anchor's `config_snapshot`), so what the question shows is what goes out.
+   *  `argsOf` does it for a step's whole call, `of_pack` or one of Recued's own, and leaves out what the run leaves out: an
+   *  optional setting left blank. Put in as an empty text, it read "Empties: Phone" of a phone that nothing would change.
+   *  Absent: no value is read before the run. */
+  readonly settled?: SettledSteps & {
+    readonly resolve: (value: unknown) => unknown;
+    readonly argsOf: (slug: string, args: Record<string, unknown>, of_pack: boolean) => Record<string, unknown>;
+  };
+  /** A known unfinished message asks at its own gate. A pre-approval can never answer it. */
+  readonly asksAtSend?: (call: RunQuestionKnownCall) => boolean;
+  /** Ruling 19 — a call's rows, by the rule its own approval is shown by. Null: its action declares none. Absent: the
+   *  question shows no call, and says nothing of what it does not show. */
+  readonly callRows?: (call: RunQuestionKnownCall) => readonly RunQuestionRow[] | null;
+  /** §7.5, where a setting decides it: what a step does and whom it reaches, when that takes more than its action's name
+   *  and its recipient argument (a document reminder: its request names the client). Its arguments come with what is
+   *  settled put in; one only the run finds is still a reference. A part left out is said as for any other step. */
+  readonly sayStep?: (slug: string, args: Readonly<Record<string, unknown>>) => { readonly label?: string; readonly where?: string } | undefined;
+  /** Data the app's contract leaves off that a step may need (`recipeDataSwitches`), by grant entry. */
+  readonly switchesOff?: readonly string[];
 }
+
+/** A text's references to a setting or a step, a format hint among them (`{{config.total:currency}}`), but not
+ *  `:relative`, which reads the clock. */
+const SETTLED_REFS = /\{\{\s*(config|step)\.([\w-]+)[\w.-]*(?::(?!\s*relative\b)[^{}]*)?\s*\}\}/gu;
+
+/** A value with what is settled put in, and whether that leaves nothing in it for the run to fill in. */
+const withSettled = (value: unknown, settled: NonNullable<RunQuestionPlanInput['settled']>): { readonly value: unknown; readonly known: boolean } => {
+  if (typeof value === 'string') {
+    if (!value.includes('{{')) return { value, known: true };
+    const left = value.replace(SETTLED_REFS, (ref, from: string, name: string) => (from === 'config' || Object.hasOwn(settled.values, name) ? '' : ref));
+    return left.includes('{{') ? { value, known: false } : { value: settled.resolve(value), known: true };
+  }
+  if (value === null || typeof value !== 'object') return { value, known: true };
+  const each = Object.entries(value).map(([key, one]) => [key, withSettled(one, settled)] as const);
+  const put = Object.fromEntries(each.map(([key, one]) => [key, one.value]));
+  return { value: Array.isArray(value) ? Object.values(put) : put, known: each.every(([, one]) => one.known) };
+};
+
+/** Ruling 19 — the call a step makes, when it is known before the run; undefined for one only the run can know: a
+ *  value from a step that reads more than the settings, a loop's items, a page in a browser, a step of a recipe it runs. */
+const knownCallOf = (
+  ask: RecipeStepAsk, step: Record<string, unknown> | undefined, input: Pick<RunQuestionPlanInput, 'opDeps' | 'settled'>,
+): RunQuestionKnownCall | undefined => {
+  if (input.settled === undefined || step === undefined || ask.via.length > 0 || step.foreach !== undefined
+    || ask.slug === undefined || step.ingredient !== ask.slug || isBrowserActionSlug(ask.slug)) return undefined;
+  const whole = (step.input ?? {}) as Record<string, unknown>;
+  const ofPack = isCatalogForm(input.opDeps.manifestOf(ask.slug) ?? null);
+  const args = ofPack ? whole.args ?? {} : whole;
+  const connection = withSettled(step.connection, input.settled);
+  if (typeof args !== 'object' || args === null || !withSettled(args, input.settled).known || !connection.known) return undefined;
+  return {
+    step_id: ask.step_id, slug: ask.slug, args: input.settled.argsOf(ask.slug, args as Record<string, unknown>, ofPack),
+    ...(ask.operation_id !== undefined ? { operation_id: ask.operation_id } : {}),
+    ...(typeof connection.value === 'string' && connection.value !== '' ? { connection_name: connection.value } : {}),
+  };
+};
+
+const sayable = (said: string): string => (said.length <= 300 ? said : `${said.slice(0, 299)}…`);
+/** Whom a send reaches, as far as it is known before the run: "to dana@example.com", "to whoever its AI picks". */
+const reachOf = (recipients: WriteRecipients): string =>
+  sayable(`to ${recipients.sources.includes('unknown') ? 'an address only known as it runs' : writeRecipientsInWords(recipients, 'schedule')}`);
 
 /** A step's site, for a browser action: its `target`'s host. */
 const siteOf = (step: Record<string, unknown> | undefined): string | undefined => {
@@ -159,19 +243,29 @@ const boundOf = (ref: unknown, steps: Map<string, Record<string, unknown>>, dept
 const linesOf = (
   asks: readonly RecipeStepAsk[],
   recipe: RecipeDefinition,
-  input: Pick<RunQuestionPlanInput, 'opDeps' | 'lookups' | 'browserOfStep'>,
-): { covers: RunQuestionWrite[]; still: RunQuestionStill[] } => {
-  const byRecipe = new Map<string, { ops: Map<string, string>; labels: Map<string, string>; steps: Map<string, Record<string, unknown>> }>();
+  input: Pick<RunQuestionPlanInput, 'opDeps' | 'lookups' | 'browserOfStep' | 'settled' | 'callRows' | 'sayStep' | 'asksAtSend'>,
+): { covers: RunQuestionWrite[]; still: RunQuestionStill[]; calls: RunQuestionCall[]; unseen: boolean } => {
+  const byRecipe = new Map<string, { ops: Map<string, string>; labels: Map<string, string>; steps: Map<string, Record<string, unknown>>;
+    concrete: Map<string, Record<string, unknown>>; reach: Map<string, WriteRecipients>; settled: ReadonlyMap<string, unknown> }>();
   const lookup = (recipe_id: string) => {
     let known = byRecipe.get(recipe_id);
     if (known !== undefined) return known;
     const of = recipe_id === recipe.recipe_id ? recipe : input.lookups.recipeOf?.(recipe_id) ?? undefined;
-    known = of === undefined ? { ops: new Map(), labels: new Map(), steps: new Map() }
-      : { ops: recipeStepOps(of, input.opDeps), labels: recipeStepOpLabels(of, input.opDeps), steps: stepsById(of) };
+    if (of === undefined) known = { ops: new Map(), labels: new Map(), steps: new Map(), concrete: new Map(), reach: new Map(), settled: new Map() };
+    else {
+      const steps = stepsById(of);
+      // The settings are this run's own: a recipe it runs is given others, from its steps.
+      const settled = new Map(of !== recipe || input.settled === undefined ? []
+        : [...steps].map(([id, step]) => [id, withSettled(step.args ?? step.input, input.settled!).value] as const));
+      known = { ops: recipeStepOps(of, input.opDeps), labels: recipeStepOpLabels(of, input.opDeps), steps,
+        concrete: concreteSteps(of, input.opDeps), reach: recipeStepRecipients(of, input.opDeps, settled), settled };
+    }
     byRecipe.set(recipe_id, known);
     return known;
   };
   const tally = new Map<string, { write: RunQuestionWrite & { reason?: string }; count: number; bounded: boolean }>();
+  const calls: RunQuestionCall[] = [];
+  let unseen = false;
   for (const ask of asks) {
     if (ask.verdict === 'never') continue;
     const known = lookup(ask.recipe_id);
@@ -179,19 +273,33 @@ const linesOf = (
     const op = known.ops.get(ask.step_id) ?? ask.operation_id ?? ask.slug;
     // D-402 slice H4a — in the browser it acts in, by name, when the recipe uses several.
     const browserName = browser && ask.recipe_id === recipe.recipe_id ? input.browserOfStep?.(ask.step_id) : undefined;
+    const settled = known.settled.get(ask.step_id);
+    const said = ask.slug !== undefined && settled !== null && typeof settled === 'object'
+      ? input.sayStep?.(ask.slug, settled as Record<string, unknown>) : undefined;
     const label = browser ? (browserName !== undefined ? `Act in ${browserName}` : 'Act in your browser')
-      : op !== undefined ? known.labels.get(op) ?? UNNAMED_STEP : UNNAMED_STEP;
+      : said?.label ?? (op !== undefined ? known.labels.get(op) ?? UNNAMED_STEP : UNNAMED_STEP);
     const step = known.steps.get(ask.step_id);
     const site = browser ? siteOf(step) : undefined;
-    const write: RunQuestionWrite & { reason?: string } = { label, ...(site !== undefined ? { where: `on ${site}` } : {}),
-      ...(ask.verdict === 'still' && ask.reason !== undefined ? { reason: RECIPE_STILL_ASKS_SAID[ask.reason] } : {}) };
+    const reach = known.reach.get(ask.step_id);
+    const where = site !== undefined ? `on ${site}` : said?.where !== undefined ? sayable(said.where) : reach !== undefined ? reachOf(reach) : undefined;
+    // D-429 §3.2 — never promise that a yes here will send an unfinished message.
+    const call = ask.verdict === 'ahead' ? knownCallOf(ask, known.concrete.get(ask.step_id), input) : undefined;
+    const unfinished = call !== undefined && input.asksAtSend?.(call) === true;
+    const write: RunQuestionWrite & { reason?: string } = { label, ...(where !== undefined ? { where } : {}),
+      ...(unfinished ? { reason: 'the message still has something to fill in' }
+        : ask.verdict === 'still' && ask.reason !== undefined ? { reason: RECIPE_STILL_ASKS_SAID[ask.reason] } : {}) };
     const bound = step?.foreach !== undefined ? boundOf(step.foreach, known.steps) : undefined;
-    const key = JSON.stringify([ask.verdict, write.label, write.where ?? '']);
+    const key = JSON.stringify([unfinished ? 'still' : ask.verdict, write.label, write.where ?? '']);
     const kept = tally.get(key);
     if (kept !== undefined) {
       kept.count += bound ?? 1;
       kept.bounded ||= bound !== undefined;
     } else tally.set(key, { write, count: bound ?? 1, bounded: bound !== undefined });
+    // Ruling 19 — what a yes lets go ahead, as its own approval would show it, where that can be read now.
+    if (unfinished || ask.verdict !== 'ahead' || input.callRows === undefined) continue;
+    const rows = call === undefined ? null : input.callRows(call);
+    if (call === undefined) unseen = true;
+    else if (rows !== null && rows.length > 0) calls.push({ label, rows: rows.map((row) => isEmptiesDetail(row) ? row : ({ label: row.label, value: row.value, ...(row.detail === true ? { detail: true as const } : {}) })) });
   }
   const covers: RunQuestionWrite[] = [];
   const still: RunQuestionStill[] = [];
@@ -203,7 +311,7 @@ const linesOf = (
       covers.push(plain);
     }
   }
-  return { covers, still };
+  return { covers, still, calls, unseen };
 };
 
 /** D-402 slices F3 and H4 — whether this caller holds a standing "Always" for this recipe version and for
@@ -309,6 +417,14 @@ export const nestedRunRefusalError = (
   retryable: false,
 });
 
+/** Whether the run is certain to end before any of these steps: no file was chosen, so its first step stops it. Nobody is
+ *  asked about a run that would do nothing; it ends at once, in the recipe's own words. */
+const endsBefore = (recipe: RecipeDefinition, ends_at: string | undefined, asking: readonly RecipeStepAsk[]): boolean => {
+  if (ends_at === undefined) return false;
+  const order = [...stepsById(recipe).keys()];
+  return asking.every((ask) => order.indexOf(ask.via[0] ?? ask.step_id) > order.indexOf(ends_at));
+};
+
 /** The question a run gets, with what it keeps on its hold, or undefined: no question for this run. */
 export const planRunQuestion = (input: RunQuestionPlanInput): RunQuestionHold | undefined => {
   const { recipe, caller } = input;
@@ -329,7 +445,9 @@ export const planRunQuestion = (input: RunQuestionPlanInput): RunQuestionHold | 
   const uncovered = asks.filter((ask) => ask.verdict === 'ahead' && !covered(ask));
   if (uncovered.length === 0) return undefined;
   const asking = asks.filter((ask) => ask.verdict !== 'never' && !covered(ask));
-  const { covers, still } = linesOf(asking, recipe, input);
+  if (endsBefore(recipe, input.settled?.ends_at, asking)) return undefined;
+  const { covers, still, calls, unseen } = linesOf(asking, recipe, input);
+  if (covers.length === 0) return undefined;
   // Ruling 17 — the recipes it runs, at their versions now: what an answer's pre-approval covers too.
   const nested = nestedRecipeVersions(asks, recipe, input.lookups.recipeOf);
   const question: RunQuestion = {
@@ -343,6 +461,9 @@ export const planRunQuestion = (input: RunQuestionPlanInput): RunQuestionHold | 
     asked_by: caller.kind === 'ai_app' ? { kind: 'ai_app', name: input.appName ?? 'Your AI app' } : { kind: 'owner_chat' },
     ...(input.browserWork !== undefined && input.browserWork.length >= 2 ? { browsers: input.browserWork } : {}),
     ...(nested.size > 0 ? { runs_also: [...nested.keys()].map((id) => input.lookups.recipeOf?.(id)?.metadata?.name ?? id) } : {}),
+    ...(calls.length > 0 ? { calls } : {}),
+    ...(unseen ? { unseen: true as const } : {}),
+    ...(input.switchesOff !== undefined && input.switchesOff.length > 0 ? { switches_off: input.switchesOff } : {}),
   };
   // D-402 ruling 4 — "Always" for an AI app too, since slice F4 built the revoke that takes it back: the
   // owner's chat ends it by the app's name (`recipe.stop_allowing`), and the app can give up its own
@@ -364,6 +485,40 @@ export const runQuestionStartOf = (recipe: RecipeDefinition): { gated_step_id: s
   return undefined;
 };
 
+/** How a question's receipt closes once the run its answer let start came back. It is filed under the recipe's first
+ *  step, but the question was about the run, so it says how the run ended; a step that asks inside the run has a
+ *  receipt of its own. */
+export const runQuestionReceiptOutcome = (
+  response: Pick<ExecuteResponse, 'success' | 'awaiting_approval' | 'awaiting_peer' | 'run_terminated' | 'errors'>,
+): FinishGatedActionInput => {
+  const check = 'Some of its steps may have gone ahead, so check Logs before running it again.';
+  if (response.awaiting_approval === true || response.awaiting_peer === true) {
+    return { status: 'succeeded', status_message: response.awaiting_approval === true
+      ? 'The run started and now asks you about one of its steps. That step has not run yet.'
+      : 'The run started and now waits for someone else\'s answer.',
+      result: { run: 'waiting' }, observed: { items: 1, succeeded: 1, failed: 0 } };
+  }
+  if (response.run_terminated !== undefined) {
+    return { status: 'cancelled', status_message: `The run was stopped before it finished. ${check}`,
+      result: { run: 'stopped' }, observed: { items: 1, succeeded: 0, failed: 0 } };
+  }
+  // The contract stopped allowing data a step touches since the question was asked, or never did. An app reads this too,
+  // so it never says which data: the run's own row does.
+  const refused = response.success ? undefined
+    : (response.errors as readonly RecipeError[] | undefined)?.find((error) => runErrorForAgent(error) !== error);
+  if (refused !== undefined) {
+    const started = !Object.hasOwn(refused.details ?? {}, 'needs');
+    return { status: 'failed', status_message: started
+      ? `The run stopped: a step it took is not available for this contract. ${check}`
+      : `The run did not start: ${refused.message}`,
+      result: { run: 'failed' }, observed: { items: 1, succeeded: 0, failed: 1 } };
+  }
+  return response.success
+    ? { status: 'succeeded', status_message: 'The run finished.', result: { run: 'finished' }, observed: { items: 1, succeeded: 1, failed: 0 } }
+    : { status: 'failed', status_message: `The run stopped on an error. ${check}`,
+      result: { run: 'failed' }, observed: { items: 1, succeeded: 0, failed: 1 } };
+};
+
 /** What a round gathers questions by (D-402 ruling 13): one recipe version, one caller. */
 const RUN_QUESTION_GATHER_PREFIX = 'run_question:';
 export const runQuestionGatherKey = (checkpoint: Checkpoint): string => {
@@ -375,17 +530,24 @@ export const isRunQuestionGatherKey = (key: string): boolean => key.startsWith(R
 
 /** Raise one question for the runs of one recipe a round held (ruling 13: "Run “…” 3 times?"), or for
  *  one run: the whole question in the app, its first block on a messenger, each answer a button. Its
- *  own ask, never an approval of a held call or a batch's. */
+ *  own ask, never an approval of a held call or a batch's. Ruling 19 — both show what a yes lets go
+ *  ahead, every run's, a messenger's cut to what one message holds. */
 export const raiseGatheredRunQuestionAsk = (
   notifier: Pick<PreflightNotifier, 'ask'>,
   checkpoints: readonly Checkpoint[],
 ): Promise<{ ask_id: string }> => {
   const lead = checkpoints[0]!;
   const hold = lead.run_question!;
-  const question = { ...hold.question, runs: checkpoints.length };
+  const questions = checkpoints.map((checkpoint) => checkpoint.run_question!.question);
+  const question = gatherRunQuestions(questions);
+  const rows = runQuestionRows(questions);
+  const offer = { always: hold.always, each_step: hold.each_step !== false };
   const title = runQuestionTitle(question);
+  // A message holds what is left once everything else is said, `- ` standing for the rows that go in there.
+  const room = ASK_MESSAGE_ROOM - title.length - 2 - (runQuestionMessage(question, { ...offer, rows: '-' }).length - 1);
   return notifier.ask(
-    { title, text: runQuestionText(question), plain: { title, text: runQuestionFirstBlock(question) } },
+    { title, text: runQuestionText(question, { ...offer, rows: runQuestionRowLines(rows) }),
+      plain: { title, text: runQuestionMessage(question, { ...offer, rows: runQuestionRowLines(rows, room) }) } },
     runQuestionOptions(hold.always, question.runs, hold.each_step !== false).map((option) => ({ id: option.id, label: option.label })),
     { kind: RUN_QUESTION_ASK_KIND, payload: {
       checkpoint_id: lead.checkpoint_id, run_id: lead.run_id,

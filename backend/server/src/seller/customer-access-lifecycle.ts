@@ -412,8 +412,8 @@ export const createSellerCustomerAccessLifecycle = (
    *  Carried verbatim, all in the contract store:
    *  - the definition, every field but identity and revocation — a usage cap and
    *    what is left of it included, so a new link is never a quota refill;
-   *  - every grant row with its `source_pack` stamp, so a later update or
-   *    uninstall of that pack still finds its share here (D-294);
+   *  - every grant row with the packs that share it, so a later update or
+   *    uninstall of one still finds its share here (D-294);
    *  - the CLI allow-list rows, keyed by the contract id;
    *  - the primitive-grandfather mark, the record of whether the agreement was
    *    grandfathered (since D-298 the grandfather runs once per server, so a new
@@ -437,9 +437,7 @@ export const createSellerCustomerAccessLifecycle = (
       minted_by: deps.mintedBy,
     };
     deps.contractStore.put(CONTRACT_DEFINITION_SCOPE, [def.contract_id], def);
-    for (const row of deps.grantEntryStore.listForContract(existing.contract_id)) {
-      deps.grantEntryStore.set(contract_id, row.entry_key, row.granted, row.set_at ?? now(), row.source_pack);
-    }
+    deps.grantEntryStore.copyContract(existing.contract_id, contract_id);
     copyCliReachabilityRows(deps.contractStore, existing.contract_id, contract_id);
     carryPrimitiveGrandfatherMark(deps.contractStore, existing.contract_id, contract_id);
     return def;

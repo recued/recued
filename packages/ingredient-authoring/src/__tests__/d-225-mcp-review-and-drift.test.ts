@@ -171,7 +171,8 @@ describe('D-225 Slice 2b — the installable pack manifest', () => {
       display_name: 'Peer Project Server',
     });
     expect(manifest.name).toBe('Peer Project Server');
-    expect(String(manifest.description)).toContain('read faithfully from the server');
+    // It says where the pack is from, and vouches for nothing its tools do (D-225 § 4.2).
+    expect(manifest.description).toBe('Recued made this pack from the tools of your MCP server “Peer Project Server”. It has not checked what those tools do.');
   });
 
   it('🔑 PARSES + PLANS through the real pack pipeline — this is what Save installs', async () => {

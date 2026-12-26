@@ -57,9 +57,9 @@ const schedule = async (page: Page) => {
 test('schedules the reviewed replacement and transfers its task only after the delayed confirmed send and exact Sent sync', async ({ page }) => {
   const f = await boot(page);
   try {
-    await schedule(page); await expect(review(page)).toContainText('task stays linked to the original failure');
+    await schedule(page); await expect(review(page)).toContainText('task stays with the email that did not arrive');
     expect(f.deliveries).toEqual([]); expect(f.sendStore.activeIds()).toEqual([]);
-    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Execution: active');
+    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Approved, not run yet');
     const activation = f.requests[0]!.activation; if (activation.kind !== 'one_shot') throw Error('Expected one-off schedule');
     f.time(activation.run_at + 300000); await f.tick(); expect(f.deliveries).toHaveLength(1); expect(f.deliveries[0]!.message.to).toEqual(['new-alex@example.test']);
     expect((await f.service.getTask({ id: f.source.id })).watch.task_ref).toEqual(f.source.task_ref);
@@ -75,8 +75,8 @@ test('schedules the reviewed replacement and transfers its task only after the d
 test('taking back schedule approval preserves the original task and failure without sending', async ({ page }) => {
   const f = await boot(page);
   try {
-    await schedule(page); await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Execution: active');
-    await review(page).getByRole('button', { name: 'Take back this yes', exact: true }).click(); await expect(review(page)).toContainText('Execution: cancelled');
+    await schedule(page); await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Approved, not run yet');
+    await review(page).getByRole('button', { name: 'Take back this yes', exact: true }).click(); await expect(review(page)).toContainText('Cancelled');
     const activation = f.requests[0]!.activation; if (activation.kind !== 'one_shot') throw Error('Expected schedule');
     f.time(activation.run_at); await f.tick(); expect(f.deliveries).toEqual([]); expect(f.sendStore.activeIds()).toEqual([]);
     expect((await f.service.getTask({ id: f.source.id })).watch.task_ref).toEqual(f.source.task_ref); expect(f.taskFixture.currentTask()!.done).toBe(false);
@@ -86,8 +86,8 @@ test('taking back schedule approval preserves the original task and failure with
 test('a report changed after scheduling holds task tracking for review after the approved email is sent', async ({ page }) => {
   const f = await boot(page);
   try {
-    await schedule(page); await expect(review(page)).toContainText('approved email still follows this schedule');
-    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Execution: active');
+    await schedule(page); await expect(review(page)).toContainText('this email still goes out at its time');
+    await review(page).getByRole('button', { name: 'Say yes and schedule it', exact: true }).click(); await expect(review(page)).toContainText('Approved, not run yet');
     f.tables.get('work')!.delete(f.report.record_id);
     const activation = f.requests[0]!.activation; if (activation.kind !== 'one_shot') throw Error('Expected schedule');
     f.time(activation.run_at); await f.tick(); f.syncSent(); await f.send().sweep();

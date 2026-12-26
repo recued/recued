@@ -133,6 +133,7 @@ const openQuietNav = async (page: Page, width: number, holdRead = false, failRea
   }, failRead);
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready${holdRead ? '&hold_rpc=notification.quiet_hours.get' : ''}#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.getByRole('tab', { name: 'Quiet hours', exact: true }).click();
   if (failRead) await expect(quietNavPanel(page).getByRole('alert')).toHaveText('Could not read quiet hours.');
   else if (!holdRead) { await expect(quietNavFrom(page)).toHaveValue('22:00'); await expect(quietNavTo(page)).toHaveValue('08:00'); }
 };
@@ -213,7 +214,7 @@ for (const width of [390]) {
     const retry = quietNavPanel(page).getByRole('button', { name: 'Retry loading quiet hours', exact: true });
     const original = await retry.elementHandle();
     await page.evaluate(() => window.__app.setHash('#settings/server')); await expect(page).toHaveURL(/#settings\/server$/u);
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect(retry).toBeVisible();
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours')); await expect(retry).toBeVisible();
     expect(await page.evaluate(() => window.__quietHoursNavigation.reads)).toBe(1);
     await page.evaluate(() => window.__app.holdRpcResponses?.('notification.quiet_hours.get'));
     await retry.focus(); await retry.press('Enter'); await expect(retry).toBeFocused();
@@ -243,7 +244,7 @@ for (const width of [390]) {
       expect(await quietNavUnloadBlocked(page)).toBe(false);
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible(); expect(dialogs).toEqual([]);
-      await page.evaluate(() => window.__app.setHash('#settings/notifications'));
+      await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours'));
       await expect.poll(() => page.evaluate(() => window.__quietHoursNavigation.reads)).toBe(3);
       expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notification.quiet_hours.get', 1))).toBe(1);
       await expect(quietNavFrom(page)).toHaveValue('22:00'); await quietNavFrom(page).fill('21:45'); await quietNavFrom(page).focus();
@@ -260,7 +261,7 @@ for (const width of [390]) {
     test(`Quiet hours navigation preserves Back history through repeated ${state} cancellation at ${width}px`, async ({ page }) => {
       await openQuietNav(page, width);
       await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-      await page.evaluate(() => window.__app.setHash('#settings/notifications'));
+      await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours'));
       await expect(quietNavFrom(page)).toHaveValue('22:00'); await editQuietNav(page);
       const original = await quietNavFrom(page).elementHandle();
       if (state === 'pending save') {
@@ -272,7 +273,7 @@ for (const width of [390]) {
       page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
       for (let attempt = 1; attempt <= 2; attempt++) {
         await page.goBack(); await expect.poll(() => dialogs).toHaveLength(attempt);
-        await expect(page).toHaveURL(/#settings\/notifications$/u);
+        await expect(page).toHaveURL(/#settings\/notifications\/find\/quiet-hours$/u);
         await expect(quietNavFrom(page)).toHaveValue('23:30'); await expect(quietNavTo(page)).toHaveValue('06:15');
         expect(await original!.evaluate(node => node.isConnected)).toBe(true);
         if (state === 'draft') await expect(quietNavTo(page)).toBeFocused();
@@ -280,7 +281,7 @@ for (const width of [390]) {
       }
       accept = true; await page.goBack(); await expect(page.locator('[data-recued-yours]')).toBeVisible();
       expect(dialogs).toEqual([prompt, prompt, prompt]);
-      await page.goForward(); await expect(page).toHaveURL(/#settings\/notifications$/u);
+      await page.goForward(); await expect(page).toHaveURL(/#settings\/notifications\/find\/quiet-hours$/u);
       await expect(quietNavFrom(page)).toHaveValue(state === 'draft' ? '22:00' : '23:30');
       await expect(quietNavTo(page)).toHaveValue(state === 'draft' ? '08:00' : '06:15');
       await expect(quietNavSave(page)).toBeEnabled();
@@ -326,13 +327,13 @@ for (const width of [390]) {
     page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
     expect(await quietNavUnloadBlocked(page)).toBe(true);
     await quietNavLeave(page); await expect.poll(() => dialogs).toEqual([quietNavDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(quietNavTo(page)).toBeFocused();
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/quiet-hours$/u); await expect(quietNavTo(page)).toBeFocused();
     await expect(quietNavFrom(page)).toHaveValue('23:30'); await expect(quietNavTo(page)).toHaveValue('06:15');
     expect(await originalFrom!.evaluate(node => node.isConnected)).toBe(true);
     expect(await originalTo!.evaluate(node => node.isConnected && node === document.activeElement)).toBe(true);
     accept = true; await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
     expect(dialogs).toEqual([quietNavDraftPrompt, quietNavDraftPrompt]);
-    await page.evaluate(() => window.__app.setHash('#settings/notifications'));
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours'));
     await expect(quietNavFrom(page)).toHaveValue('22:00'); await expect(quietNavTo(page)).toHaveValue('08:00');
     expect(await quietNavWrites(page)).toEqual([]);
   });
@@ -342,7 +343,7 @@ for (const width of [390]) {
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     expect(await quietNavUnloadBlocked(page)).toBe(false);
     await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect(quietNavFrom(page)).toHaveValue('22:00');
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours')); await expect(quietNavFrom(page)).toHaveValue('22:00');
     await editQuietNav(page); await activateQuietNav(page, 'window'); await expect(quietNavSave(page)).toBeEnabled();
     expect(await quietNavWrites(page)).toEqual([quietNavWindow]); expect(await quietNavUnloadBlocked(page)).toBe(false);
     await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible(); expect(dialogs).toEqual([]);
@@ -357,7 +358,7 @@ for (const width of [390]) {
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       expect(await quietNavUnloadBlocked(page)).toBe(true);
       await quietNavLeave(page); await expect.poll(() => dialogs).toEqual([quietNavWorkPrompt]);
-      await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(quietNavFrom(page)).toBeDisabled();
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/quiet-hours$/u); await expect(quietNavFrom(page)).toBeDisabled();
       expect(await original!.evaluate(node => node.isConnected)).toBe(true);
       expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notification.quiet_hours.set'))).toBe(1);
       await expect(quietNavSave(page)).toBeEnabled();
@@ -404,7 +405,7 @@ for (const width of [390]) {
       page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
       await quietNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible(); expect(dialogs).toEqual([quietNavWorkPrompt]);
       expect(await original!.evaluate(node => node.isConnected)).toBe(false);
-      await page.evaluate(() => window.__app.setHash('#settings/notifications'));
+      await page.evaluate(() => window.__app.setHash('#settings/notifications/find/quiet-hours'));
       await expect(quietNavPanel(page)).toHaveAttribute('data-recued-quiet-hours-state', 'ready');
       await quietNavFrom(page).fill('21:45'); await quietNavFrom(page).focus(); const fresh = await quietNavFrom(page).elementHandle();
       expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notification.quiet_hours.set'))).toBe(1);
@@ -436,18 +437,29 @@ for (const width of [390]) {
     });
   }
 
-  test(`Quiet hours navigation guards the timezone link when the window has edits at ${width}px`, async ({ page }) => {
-    await openQuietNav(page, width); await editQuietNav(page);
+  test(`Quiet hours keeps both native drafts through the timezone link and guards a real departure at ${width}px`, async ({ page }) => {
+    await openQuietNav(page, width);
+    await editQuietNav(page);
+    const from = await quietNavFrom(page).elementHandle();
+    const to = await quietNavTo(page).elementHandle();
+    const dialogs: string[] = [];
+    page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     const link = quietNavPanel(page).locator('[data-recued-quiet-hours-timezone-link]');
     await expect(link).toHaveAttribute('href', '#settings/server/timezone');
-    const dialogs: string[] = []; let accept = false;
-    page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
-    await link.press('Enter'); await expect.poll(() => dialogs).toEqual([quietNavDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(link).toBeFocused();
-    await expect(quietNavFrom(page)).toHaveValue('23:30'); await expect(quietNavTo(page)).toHaveValue('06:15');
-    accept = true; await link.press('Enter'); await expect(page.getByRole('tab', { name: 'Timezone', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await link.press('Enter');
+    await expect(page.getByRole('tab', { name: 'Timezone', exact: true })).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator('[data-recued-server-timezone-panel]')).toBeVisible();
-    expect(dialogs).toEqual([quietNavDraftPrompt, quietNavDraftPrompt]); expect(await quietNavWrites(page)).toEqual([]);
+    await page.goBack();
+    await expect(quietNavPanel(page)).toBeFocused();
+    await expect(quietNavFrom(page)).toHaveValue('23:30');
+    await expect(quietNavTo(page)).toHaveValue('06:15');
+    expect(await from!.evaluate(node => node.isConnected)).toBe(true);
+    expect(await to!.evaluate(node => node.isConnected)).toBe(true);
+    expect(dialogs).toEqual([]);
+    expect(await quietNavUnloadBlocked(page)).toBe(true);
+    await quietNavLeave(page);
+    await expect.poll(() => dialogs).toEqual([quietNavDraftPrompt]);
+    expect(await quietNavWrites(page)).toEqual([]);
   });
 
   test(`Quiet hours navigation protects time edits through native reload cancellation at ${width}px`, async ({ page }) => {
@@ -556,8 +568,13 @@ for (const width of [390]) {
     test(`Server timezone navigation guards a pending ${kind} save until its reply at ${width}px`, async ({ page }) => {
       await openTimezoneNav(page, width); await page.evaluate(() => window.__app.holdRpcResponses?.('server.timezone.set'));
       if (kind === 'fixed') { await tzNavZone(page).fill('Asia/Tokyo'); await tzNavSave(page).press('Enter'); }
-      else await tzNavMode(page, 'follows_host').press('Space');
-      const original = await tzNavZone(page).elementHandle(); await expect(tzNavZone(page)).toBeDisabled();
+      else {
+        await tzNavMode(page, 'follows_host').press('Space');
+        expect(await tzNavWrites(page)).toEqual([]);
+        await tzNavSave(page).press('Enter');
+      }
+      const pending = kind === 'fixed' ? tzNavZone(page) : tzNavMode(page, kind);
+      const original = await pending.elementHandle(); await expect(pending).toBeDisabled();
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       expect(await tzNavUnloadBlocked(page)).toBe(true); await tzNavLeave(page); await expect.poll(() => dialogs).toEqual([tzNavWorkPrompt]);
       await expect(page).toHaveURL(/#settings\/server\/timezone$/u); await expect(tzNavPanel(page).getByRole('status').filter({ hasText: 'Saving timezone…' })).toBeFocused();
@@ -571,7 +588,11 @@ for (const width of [390]) {
     test(`Server timezone navigation ignores a late ${kind} acknowledgement after accepted departure at ${width}px`, async ({ page }) => {
       await openTimezoneNav(page, width); await page.evaluate(() => window.__app.holdRpcResponses?.('server.timezone.set'));
       if (kind === 'fixed') { await tzNavZone(page).fill('Asia/Tokyo'); await tzNavSave(page).press('Enter'); }
-      else await tzNavMode(page, 'follows_host').press('Space');
+      else {
+        await tzNavMode(page, 'follows_host').press('Space');
+        expect(await tzNavWrites(page)).toEqual([]);
+        await tzNavSave(page).press('Enter');
+      }
       const original = await tzNavPanel(page).elementHandle(), dialogs: string[] = []; let accept = true;
       page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
       await tzNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible(); expect(dialogs).toEqual([tzNavWorkPrompt]);
@@ -587,15 +608,18 @@ for (const width of [390]) {
     });
   }
 
-  test(`Server timezone navigation retains uncertainty after restoring a failed save until retry succeeds at ${width}px`, async ({ page }) => {
+  test(`Server timezone navigation keeps a restored draft guarded until the saved timezone is checked at ${width}px`, async ({ page }) => {
     await openTimezoneNav(page, width); await tzNavZone(page).fill('Asia/Tokyo'); await page.evaluate(() => { window.__timezoneNavigation.failNextSave = true; });
     await tzNavSave(page).press('Enter'); await expect(tzNavPanel(page).getByRole('alert')).toHaveText('Timezone save failed. Try again.');
     await tzNavZone(page).fill('Europe/London'); expect(await tzNavUnloadBlocked(page)).toBe(true);
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
-    await tzNavLeave(page); await expect.poll(() => dialogs).toEqual([tzNavDraftPrompt]); await tzNavSave(page).press('Enter');
-    await expect(tzNavSave(page)).toBeEnabled(); expect(await tzNavUnloadBlocked(page)).toBe(false);
+    await tzNavLeave(page); await expect.poll(() => dialogs).toEqual([tzNavDraftPrompt]);
+    await expect(tzNavSave(page)).toBeDisabled();
+    await tzRecoveryCheck(page).press('Enter');
+    await expect(tzRecoveryCheck(page)).toHaveCount(0);
+    await expect(tzNavSave(page)).toBeDisabled(); expect(await tzNavUnloadBlocked(page)).toBe(false);
     await tzNavLeave(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-    expect(dialogs).toEqual([tzNavDraftPrompt]); expect(await tzNavWrites(page)).toEqual([{ mode: 'fixed', zone: 'Asia/Tokyo' }, { mode: 'fixed', zone: 'Europe/London' }]);
+    expect(dialogs).toEqual([tzNavDraftPrompt]); expect(await tzNavWrites(page)).toEqual([{ mode: 'fixed', zone: 'Asia/Tokyo' }]);
   });
 
   test(`Server timezone navigation preserves Back and Forward through repeated draft cancellation at ${width}px`, async ({ page }) => {
@@ -892,6 +916,42 @@ test('Settings Learning identifies repeated case actions by their owning case', 
   expect(Math.min(...actionHeights)).toBeGreaterThanOrEqual(36);
 });
 
+test('Settings Privacy protects unsent recipe instructions on departure and explicit discard', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?privacy=learning-cases-multiple&settle_reads=1#settings/privacy`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const messages: string[] = [];
+  page.on('dialog', async dialog => {
+    messages.push(dialog.message());
+    if (messages.length === 3) await dialog.accept();
+    else await dialog.dismiss();
+  });
+  const make = page.locator(`[${LEARNING_DRAFT}="learning-case-1"]`);
+  const prompt = page.locator(`[${LEARNING_DRAFT_PROMPT}="learning-case-1"]`);
+  const cancel = page.locator('[data-recued-learning-cancel-draft="learning-case-1"]');
+  const runs = page.locator('[data-recued-settings-section="privacy"] a[href="#logs"]');
+  const text = 'Send only the approved orders.';
+  await make.click();
+  await expect(prompt).toBeFocused();
+  await prompt.fill(text);
+  await runs.click();
+  await expect.poll(() => messages.length).toBe(1);
+  expect(messages[0]).toContain('unsaved recipe instructions');
+  await expect(page).toHaveURL(/#settings\/privacy$/);
+  await expect(prompt).toHaveValue(text);
+  await cancel.click();
+  await expect.poll(() => messages.length).toBe(2);
+  await expect(prompt).toHaveValue(text);
+  await cancel.click();
+  await expect(prompt).toHaveCount(0);
+  await expect(make).toBeFocused();
+  await make.click();
+  await expect(prompt).toHaveValue('');
+  await runs.click();
+  await expect(page).toHaveURL(/#logs$/);
+  expect(messages).toHaveLength(3);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('chat.execution.draft_recipe'))).toBe(0);
+});
+
 test('Settings Learning owns a keyboard Forget through confirmation and removal', async ({ page }) => {
   await page.clock.install();
   await page.goto(
@@ -1007,7 +1067,7 @@ test('Settings Learning keeps a failed Forget beside its focused case', async ({
 
 test('Settings Learning retains a keyboard-owned recipe draft through failure', async ({ page }) => {
   await page.goto(
-    `${HARNESS_URL}?privacy=learning-cases&learning_draft_response=fail-slow`,
+    `${HARNESS_URL}?privacy=learning-cases&learning_draft_response=fail-slow&hold_rpc=chat.execution.draft_recipe`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/privacy'));
@@ -1020,9 +1080,9 @@ test('Settings Learning retains a keyboard-owned recipe draft through failure', 
   await expect(draft).toHaveAccessibleName(
     'Say yes to the Recipe from what it learned: send the quarterly report (learning-case-1)',
   );
-  await expect(draft).toBeFocused();
-
   const prompt = page.locator(`[${LEARNING_DRAFT_PROMPT}]`);
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toBeInViewport({ ratio: 1 });
   await expect(prompt).toHaveAccessibleName(
     'What the Recipe should do, for what it learned: send the quarterly report (learning-case-1)',
   );
@@ -1063,6 +1123,10 @@ test('Settings Learning retains a keyboard-owned recipe draft through failure', 
     ),
   ).toBe(1);
 
+  // Hold the refusal until the duplicate presses have run, even on a slow browser.
+  expect(await page.evaluate(
+    () => window.__app.releaseRpcResponses?.('chat.execution.draft_recipe'),
+  )).toBe(1);
   await expect(page.locator(`[${LEARNING_DRAFT_ERROR}]`)).toContainText(
     'Recipe drafting is temporarily unavailable.',
   );
@@ -1084,7 +1148,8 @@ test('Settings Learning retries a finished draft handoff without asking AI again
   const draft = page.locator(`[${LEARNING_DRAFT}="learning-case-1"]`);
   await draft.focus();
   await page.keyboard.press('Enter');
-  await page.keyboard.press('Enter');
+  await expect(page.locator(`[${LEARNING_DRAFT_PROMPT}]`)).toBeFocused();
+  await draft.press('Enter');
 
   await expect(page.locator(`[${LEARNING_DRAFT_ERROR}]`)).toContainText(
     'finished draft',
@@ -1346,7 +1411,7 @@ test('Settings Seller previews a row before Enter opens its detail', async ({ pa
 
   const preview = page.locator(`[${LIST_PREVIEW}]`);
   await expect(preview).toBeVisible();
-  await expect(preview.getByRole('heading', { name: 'customer-shared' }))
+  await expect(preview.getByRole('heading', { name: 'buyer@example.test' }))
     .toBeVisible();
   await expect(page).toHaveURL(/#settings\/seller\/customers$/);
   await page.keyboard.press('Escape');
@@ -1430,42 +1495,175 @@ test('Settings Seller keeps mobile navigation and disclosures full-size', async 
   }
 });
 
-test('Settings Seller Orders distinguishes repeated offer links', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?settle_reads=1`);
+test('Settings Seller Orders finds the right customer for two purchases of the same offer', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/seller`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.evaluate(() => window.__app.setHash('#settings/seller/orders'));
-
-  const orderLink = (orderKey: string) => page.locator(
-    `[data-recued-seller-collection-item-link="${orderKey}"]`,
-  );
-  await expect(orderLink('ord:access:claim-mail-1')).toHaveAccessibleName(
-    'Preview order ord:access:claim-mail-1 for offer-1; press Enter to open',
-  );
-  await expect(orderLink('ord:access:claim-mail-2')).toHaveAccessibleName(
-    'Preview order ord:access:claim-mail-2 for offer-1; press Enter to open',
-  );
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('orders');
+  await finder.press('Enter');
+  await expect(page).toHaveURL(/#settings\/seller\/orders$/);
+  const orderLink = (key: string) => page.locator(`[data-recued-seller-collection-item-link="${key}"]`);
+  const first = orderLink('ord:access:claim-mail-1');
+  const second = orderLink('ord:access:claim-mail-2');
+  await expect(first).toHaveAccessibleName(/Consultation.*buyer@example\.test.*Delivery unconfirmed/);
+  await expect(second).toHaveAccessibleName(/Consultation.*renewal@example\.test.*Delivery unconfirmed/);
+  await second.click();
+  const preview = page.locator('[data-recued-list-preview]');
+  await expect(preview).toContainText('customer-2');
+  await page.keyboard.press('Escape');
+  await expect(second).toBeFocused();
+  await second.press('Enter');
+  const link = page.getByRole('link', { name: 'View customer renewal@example.test' });
+  await expect(link).toHaveAttribute('href', '#settings/seller/customers/detail/customer-2');
+  await link.click();
+  await expect(page.locator('[data-recued-seller-collection-detail="customer-2"]')).toBeVisible();
+  await expect(page.locator('[data-recued-seller-customer-lifecycle-submit]')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(0);
 });
 
-test('Settings Seller Usage distinguishes rollups for one contract', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?settle_reads=1`);
-  await page.waitForFunction(() => window.__app?.ready === true);
-  await page.evaluate(() => window.__app.setHash('#settings/seller/usage'));
+test('Seller Providers requires a fresh decision when another writer invalidates a review', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.addInitScript(() => {
+    const overview = {
+      provider_import_connections: { lemonsqueezy: [{ name: 'shop', display_name: 'Shop' }] },
+      readiness: [{ key: 'lemonsqueezy_provider', state: 'ready', label: 'Lemon Squeezy', detail: 'Ready' }],
+      settings: {}, llm_gateway: { configured: false }, tiers: [], customers: [], usage_rollups: [],
+    };
+    const writes: unknown[] = [];
+    Object.assign(window, { writes, __connectionsFixture: async (method: string, args: { phase: string }) => {
+      if (method === 'server.seller.getOverview') return { result: overview };
+      if (method !== 'server.seller.importProviderTiers') return undefined;
+      if (args.phase === 'review') return { result: {
+        phase: 'review', provider: 'lemonsqueezy', connection_name: 'shop', revision: (writes.length ? 'b' : 'a').repeat(64),
+        items: [
+          { change: 'missing', tier_id: 'workshop', display_name: 'Workshop', entitlement_key: '701',
+            customer_count: 1 + writes.length, template_grant_count: 2, recreate_template: false },
+          { change: 'create', tier_id: null, display_name: 'Studio', entitlement_key: '802',
+            customer_count: 0, template_grant_count: 0, recreate_template: false },
+        ],
+      } };
+      writes.push(args);
+      return { error: { code: 'conflict', message: 'Changed during review.' } };
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/seller/setup/providers/lemonsqueezy`);
+  const store = page.getByLabel('Lemon Squeezy store ID');
+  const review = page.getByRole('button', { name: 'Review package changes' });
+  const choice = page.getByRole('checkbox', { name: 'Make Workshop inactive' });
+  await store.fill('202');
+  await review.click();
+  await expect(choice).not.toBeChecked();
+  await expect(choice).toHaveAccessibleDescription(/1 open customer could lose access/);
+  await choice.check();
+  await page.getByRole('button', { name: 'Apply and deactivate 1' }).click();
+  await expect(page.getByText(/Review the latest changes again/)).toBeVisible();
+  await expect(store).toHaveValue('202');
+  await review.click();
+  await expect(choice).not.toBeChecked();
+  await expect(choice).toHaveAccessibleDescription(/2 open customers could lose access/);
+  const writes = await page.evaluate(() => (window as Window & { writes?: unknown[] }).writes);
+  expect(writes).toEqual([{ phase: 'apply', revision: 'a'.repeat(64), provider: 'lemonsqueezy', connection_name: 'shop',
+    store_id: '202', door_type: 'mcp', door_id: 'main', deactivate_tier_ids: ['workshop'] }]);
+});
 
-  const usageLink = (itemId: string) => page.locator(
-    `[data-recued-seller-collection-item-link="${itemId}"]`,
+test('Seller Defaults keeps an edit through conflict review and saves only after a new decision', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.addInitScript(() => {
+    const settings = { default_grace_hours: 72, sender_mail_instance_id: null as string | null,
+      email_policy_json: {}, status_policy_json: {} };
+    const overview = { supports_settings_compare: true, settings, llm_gateway: { configured: false },
+      readiness: [], tiers: [], customers: [], usage_rollups: [] };
+    const writes: unknown[] = [];
+    Object.assign(window, { writes, __connectionsFixture: async (method: string, args: unknown) => {
+      if (method === 'server.seller.getOverview') return { result: structuredClone(overview) };
+      if (method === 'collection.mail.list') {
+        return { result: { instances: [{ slug: 'orders', account_email: 'orders@example.test', send_capable: true }] } };
+      }
+      if (method !== 'server.seller.updateSettings') return undefined;
+      writes.push(args);
+      if (writes.length === 1) {
+        settings.default_grace_hours = 48;
+        settings.sender_mail_instance_id = 'orders';
+        return { error: { code: 'conflict', message: 'Settings changed.' } };
+      }
+      settings.default_grace_hours = 24;
+      return { result: { settings, overview } };
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/seller/setup`);
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('grace period');
+  await finder.press('Enter');
+  await expect(page).toHaveURL(/#settings\/seller\/setup\/defaults$/);
+  const hours = page.getByRole('spinbutton', { name: 'Grace period (hours)' });
+  const save = page.getByRole('button', { name: 'Save settings', exact: true });
+  const writes = () => page.evaluate(() => (window as Window & { writes?: unknown[] }).writes);
+  await hours.fill('24');
+  await save.click();
+  await page.getByRole('button', { name: 'Refresh defaults' }).click();
+  await expect(hours).toHaveValue('24');
+  await expect(page.getByRole('combobox', { name: 'Sender for customer emails' })).toHaveValue('orders');
+  await expect(save).toBeDisabled();
+  await page.getByRole('button', { name: 'Keep my edit for grace period' }).click();
+  await expect(hours).toBeFocused();
+  expect(await writes()).toEqual([{ default_grace_hours: 24, expected: { default_grace_hours: 72 } }]);
+  await save.click();
+  await expect(page.getByText('Settings saved.', { exact: true })).toBeVisible();
+  expect(await writes()).toEqual([
+    { default_grace_hours: 24, expected: { default_grace_hours: 72 } },
+    { default_grace_hours: 24, expected: { default_grace_hours: 48 } },
+  ]);
+});
+
+test('Settings Seller Usage distinguishes both kinds and restores a filtered customer on Back', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/seller`);
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('seller usage');
+  await finder.press('Enter');
+  const search = page.getByRole('searchbox', { name: 'Search usage' });
+  await expect(search).toBeVisible();
+  await expect(page).toHaveURL(/#settings\/seller\/usage$/);
+  const item = (kind: string) => page.locator(
+    `[data-recued-seller-collection-item-link="door_paged_01:${kind}:day:1700000000000"]`,
   );
-  await expect(usageLink(
-    'door_paged_01:tool_call:day:1700000000000',
-  )).toHaveAccessibleName(
-    'Preview Tool Call usage for door_paged_01 (day 1700000000000); press Enter to open',
-  );
-  await expect(usageLink(
-    'door_paged_01:chat_turn:day:1700000000000',
-  )).toHaveAccessibleName(
-    'Preview Chat Turn usage for door_paged_01 (day 1700000000000); press Enter to open',
-  );
+  await expect(item('tool_call')).toHaveAccessibleName(/Tool calls.*buyer@example\.test.*door_paged_01.*12 used/);
+  await expect(item('chat_turn')).toHaveAccessibleName(/Chat turns.*buyer@example\.test.*door_paged_01.*7 used/);
+  await search.fill('buyer@example.test chat');
+  await expect(item('tool_call')).toHaveCount(0);
+  await item('chat_turn').press('Enter');
+  await expect(page.getByRole('link', { name: 'View customer' })).toHaveAttribute('href', '#settings/seller/customers/detail/customer-1');
+  await page.goBack();
+  await expect(search).toHaveValue('buyer@example.test chat');
+  await expect(item('chat_turn')).toBeFocused();
+});
+
+test('Seller Usage retires a monthly balance at midnight UTC while the preview is open', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-31T23:59:30Z') });
+  await page.addInitScript(() => {
+    const start = Date.UTC(2026, 11, 1);
+    const ids = { tier_id: 'basic', door_id: 'desk', lifecycle_source: 'manual' };
+    Object.assign(window, { __connectionsFixture: async (m: string) => m === 'server.seller.getOverview'
+      ? { result: {
+        customers: [{ ...ids, customer_id: 'one', contract_id: 'access', source_customer_id: 'reader' }],
+        tiers: [{ ...ids, display_name: 'Basic', usage_policy_json: { chat_turn: { period_limit: 3 } } }],
+        usage_rollups: [{ contract_id: 'access', period_start: start, period_granularity: 'month',
+          usage_kind: 'chat_turn', units: 3, updated_at: start }],
+      } } : undefined });
+  });
+  await page.goto(`${HARNESS_URL}?settle_reads=1#settings/seller/usage`);
+  const link = page.locator('[data-recued-seller-collection-item-link]');
+  await expect(link).toContainText('0 left');
+  await link.click();
+  const preview = page.locator('[data-recued-list-preview]');
+  await expect(preview).toContainText('3 of 3 used');
+  await page.clock.fastForward(31_000);
+  await expect(preview).toContainText('Past usage');
+  await expect(preview).not.toContainText('0 left');
+  await page.keyboard.press('Escape');
+  await expect(link).toBeFocused();
+  await expect(link).toContainText('History');
 });
 
 test('Settings Seller Offers distinguishes duplicate display names', async ({ page }) => {
@@ -1512,10 +1710,10 @@ test('Settings Seller Customers distinguishes shared provider ids', async ({ pag
     `[data-recued-seller-collection-item-link="${customerId}"]`,
   );
   await expect(customerLink('customer-1')).toHaveAccessibleName(
-    'Preview customer customer-1 (customer-shared); press Enter to open',
+    'Preview customer buyer@example.test · customer-1 (customer-shared); press Enter to open',
   );
   await expect(customerLink('customer-2')).toHaveAccessibleName(
-    'Preview customer customer-2 (customer-shared); press Enter to open',
+    'Preview customer renewal@example.test · customer-2 (customer-shared); press Enter to open',
   );
 });
 
@@ -1592,20 +1790,20 @@ test('Settings Server Key Health distinguishes repeated key actions', async ({ p
   const keyAction = (action: 'rotate' | 'compromise', keyClass: string) =>
     page.locator(`[data-recued-key-health-${action}="${keyClass}"]`);
   await expect(keyAction('rotate', 'server_identity_key')).toHaveAccessibleName(
-    'Rotate Server identity key now',
+    'Replace key (Server identity key)',
   );
   await expect(keyAction('compromise', 'server_identity_key'))
-    .toHaveAccessibleName('Mark Server identity key compromised');
+    .toHaveAccessibleName('Report possible leak (Server identity key)');
   await expect(keyAction('rotate', 'master_dek')).toHaveAccessibleName(
-    'Rotate Master encryption key now',
+    'Replace key (Master encryption key)',
   );
   await expect(keyAction('compromise', 'master_dek')).toHaveAccessibleName(
-    'Mark Master encryption key compromised',
+    'Report possible leak (Master encryption key)',
   );
   await expect(keyAction('rotate', 'publisher_identity_key'))
-    .toHaveAccessibleName('Rotate Publisher identity key now');
+    .toHaveAccessibleName('Replace key (Publisher identity key)');
   await expect(keyAction('compromise', 'publisher_identity_key'))
-    .toHaveAccessibleName('Mark Publisher identity key compromised');
+    .toHaveAccessibleName('Report possible leak (Publisher identity key)');
 });
 
 test('Settings Server Key Health states the unsealed backup boundary', async ({ page }) => {
@@ -1655,7 +1853,7 @@ test('Settings Server Maintenance dialog owns keyboard focus', async ({ page }) 
   await page.evaluate(() => window.__app.setHash('#settings/server/maintenance'));
 
   const trigger = page.getByRole('button', {
-    name: 'Run audit-compaction now',
+    name: 'Run Audit compaction now',
   });
   await trigger.click();
 
@@ -1797,8 +1995,10 @@ test('Settings Updates retains a pending rollback when navigation is declined', 
     };
   });
 
-  await rollback.focus();
-  await page.keyboard.press('Enter');
+  await expect(rollback).toBeEnabled();
+  await rollback.press('Enter');
+  await expect(rollback).toHaveText('Confirm rollback');
+  await rollback.press('Enter');
   await expect(rollback).toHaveText('Rolling back…');
   await expect(rollback).not.toHaveAttribute('disabled');
   await expect(rollback).toHaveAttribute('aria-disabled', 'true');
@@ -1843,8 +2043,8 @@ test('Settings Updates retains focus and ownership through a deferred apply', as
   // Every update asks once: Update to <version> → Confirm update → Updating….
   await page.keyboard.press('Enter');
   await expect(apply).toHaveText('Confirm update');
-  await expect(apply).toBeFocused();
-  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Review update to 26.8.1' })).toBeFocused();
+  await apply.press('Enter');
   await expect(apply).toHaveText('Updating…');
   await expect(apply).not.toHaveAttribute('disabled');
   await expect(apply).toHaveAttribute('aria-disabled', 'true');
@@ -1942,10 +2142,10 @@ test('Settings Account Connect owns its pending command and refreshed binding', 
   ).toBe(1);
 
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('account.bind'))).toBe(1);
-  await expect(connect).toHaveText('Check the connection again');
-  await expect(connect).not.toHaveAttribute('aria-disabled');
-  await expect(connect).not.toHaveAttribute('aria-busy');
-  await expect(connect).toBeFocused();
+  await expect(connect).toHaveCount(0);
+  const refresh = page.getByRole('button', { name: 'Refresh status' });
+  await expect(refresh).toBeEnabled();
+  await expect(refresh).toBeFocused();
   await expect(page.locator('[data-recued-account-binding-action-message]'))
     .toHaveText('Your server is hooked up to this recued.com account.');
   await page.evaluate(() => window.__app.setHash('#chat'));
@@ -1984,14 +2184,14 @@ test('Settings Account conflicts start safely and Cancel returns to Move', async
   // ⛔ The card read "Bound" beside "Signed in as morgan@…" and another
   // account's name, and said nothing until Connect was pressed.
   await expect(page.locator('[data-recued-account-binding-other-account]')).toHaveText(
-    'This server is on another recued.com account, not morgan@example.test. Moving it takes it off that account.',
+    'Moving the server to morgan@example.test removes it from the current account.',
   );
   const connect = page.locator('[data-recued-account-binding-connect]');
-  await expect(connect).toHaveText('Move it to morgan@example.test');
+  await expect(connect).toHaveText('Move server to morgan@example.test');
   await connect.focus();
   await page.keyboard.press('Enter');
 
-  const dialog = page.getByRole('alertdialog', { name: 'Two accounts want this server' });
+  const dialog = page.getByRole('alertdialog', { name: 'Move this server?' });
   const cancel = dialog.getByRole('button', { name: 'Cancel' });
   await expect(dialog).toBeVisible();
   await expect(cancel).toBeFocused();
@@ -2003,10 +2203,10 @@ test('Settings Account conflicts start safely and Cancel returns to Move', async
     .toHaveText('Nothing was moved.');
 });
 
-test('Settings Account Yes, move it owns its pending command and refreshed binding', async ({ page }) => {
+test('Settings Account Move owns its pending command and refreshed binding', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?account=conflict&account_rebind_response=slow`,
+    `${HARNESS_URL}?account=conflict`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/account'));
@@ -2015,13 +2215,16 @@ test('Settings Account Yes, move it owns its pending command and refreshed bindi
   await connect.focus();
   await page.keyboard.press('Enter');
 
-  const dialog = page.getByRole('alertdialog', { name: 'Two accounts want this server' });
+  const dialog = page.getByRole('alertdialog', { name: 'Move this server?' });
   const confirm = dialog.locator(
     '[data-recued-account-binding-confirm-rebind]',
   );
   const cancel = dialog.locator(
     '[data-recued-account-binding-cancel-rebind]',
   );
+  // The first bind returns the owner conflict. Hold only the confirmed move.
+  await expect(cancel).toBeFocused();
+  await page.evaluate(() => window.__app.holdRpcResponses?.('account.bind'));
   await confirm.focus();
   await page.keyboard.press('Enter');
   await expect(confirm).toHaveText('Moving…');
@@ -2039,14 +2242,15 @@ test('Settings Account Yes, move it owns its pending command and refreshed bindi
     () => page.evaluate(() => window.__app.rpcCallCount('account.bind')),
   ).toBe(2);
 
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('account.bind'))).toBe(1);
   await expect(dialog).toHaveCount(0);
-  await expect(connect).toHaveText('Check the connection again');
-  await expect(connect).toBeFocused();
+  await expect(connect).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh status' })).toBeFocused();
   await expect(page.locator('[data-recued-account-binding-action-message]'))
     .toHaveText('Your server now belongs to this recued.com account.');
 });
 
-test('Settings Account Yes, move it failures return to the exact command', async ({ page }) => {
+test('Settings Account Move failures return to the exact command', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
     `${HARNESS_URL}?account=conflict&account_rebind_response=fail-slow`,
@@ -2058,7 +2262,7 @@ test('Settings Account Yes, move it failures return to the exact command', async
   await connect.focus();
   await page.keyboard.press('Enter');
 
-  const dialog = page.getByRole('alertdialog', { name: 'Two accounts want this server' });
+  const dialog = page.getByRole('alertdialog', { name: 'Move this server?' });
   const confirm = dialog.locator(
     '[data-recued-account-binding-confirm-rebind]',
   );
@@ -2070,7 +2274,7 @@ test('Settings Account Yes, move it failures return to the exact command', async
   await expect(page.locator('[data-recued-account-binding-error="action"]'))
     .toHaveText('Account rebind unavailable.');
   await expect(dialog).toBeVisible();
-  await expect(confirm).toHaveText('Yes, move it to morgan@example.test');
+  await expect(confirm).toHaveText('Move to morgan@example.test');
   await expect(confirm).not.toHaveAttribute('aria-disabled');
   await expect(confirm).not.toHaveAttribute('aria-busy');
   await expect(confirm).not.toHaveAttribute('disabled');
@@ -2101,12 +2305,21 @@ test('Settings Account says that connecting this server makes it the public one'
   const connect = page.locator('[data-recued-account-binding-connect]');
   await expect(connect).toHaveText('Make this your public server');
   await expect(connect).toHaveAccessibleDescription(
-    'Moves morgan.recued.net and its certificate here from your other server.',
+    'Only one server can use morgan.recued.net at a time. Moving it here takes it off your other server.',
   );
   await connect.click();
+  const dialog = page.getByRole('alertdialog', { name: 'Move the public address here?' });
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(connect).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('account.bind'))).toBe(0);
+  await connect.click();
+  await dialog.getByRole('button', { name: 'Move public address' }).click();
   await expect(page.locator('[data-recued-account-binding-action-message]'))
     .toHaveText('This server now holds morgan.recued.net and its certificate.');
-  await expect(connect).toHaveText('Check the connection again');
+  await expect(connect).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh status' })).toBeEnabled();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('account.bind'))).toBe(1);
   await expect(page.locator('[data-recued-account-binding-public-server-note]')).toHaveCount(0);
 });
 
@@ -2128,7 +2341,7 @@ test('Settings Account Disconnect starts safely and Cancel returns to its comman
   );
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText(
-    'This browser stays signed in, and you can hook the server back up later.',
+    'This removes the server from acct-old (@legacy). This browser stays signed in.',
   );
   await expect(cancel).toBeFocused();
   expect(await page.evaluate(
@@ -2146,7 +2359,7 @@ test('Settings Account Disconnect starts safely and Cancel returns to its comman
 test('Settings Account Confirm Disconnect owns its pending command and next action', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?account=conflict&account_unbind_response=slow`,
+    `${HARNESS_URL}?account=conflict`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/account'));
@@ -2161,6 +2374,7 @@ test('Settings Account Confirm Disconnect owns its pending command and next acti
   const cancel = dialog.locator(
     '[data-recued-account-binding-cancel-unbind]',
   );
+  await page.evaluate(() => window.__app.holdRpcResponses?.('account.unbind'));
   await confirm.focus();
   await page.keyboard.press('Enter');
   await expect(confirm).toHaveText('Disconnecting…');
@@ -2178,6 +2392,7 @@ test('Settings Account Confirm Disconnect owns its pending command and next acti
     () => page.evaluate(() => window.__app.rpcCallCount('account.unbind')),
   ).toBe(1);
 
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('account.unbind'))).toBe(1);
   await expect(dialog).toHaveCount(0);
   const connect = page.locator('[data-recued-account-binding-connect]');
   await expect(connect).toHaveText('Connect your recued.com account');
@@ -2246,8 +2461,7 @@ test('Settings Account Sign out owns its pending command and next action', async
   ).toBe(1);
 
   await expect(signOut).toHaveCount(0);
-  const connect = page.locator('[data-recued-account-binding-connect]');
-  await expect(connect).toBeFocused();
+  await expect(page.locator('[data-recued-account-binding-dashboard-link]')).toBeFocused();
   await expect(page.locator('[data-recued-account-binding-session]'))
     .toHaveCount(0);
   await expect(page.locator('[data-recued-account-binding-action-message]'))
@@ -2305,7 +2519,7 @@ test('Settings Account read failures gate mutations and recover in place', async
   const retry = page.locator('[data-recued-account-binding-retry]');
   await retry.focus();
   await page.keyboard.press('Enter');
-  await expect(retry).toHaveText('Checking your account again…');
+  await expect(retry).toHaveText('Refreshing…');
   await expect(retry).toHaveAttribute('aria-disabled', 'true');
   await expect(retry).toHaveAttribute('aria-busy', 'true');
   await expect(retry).not.toHaveAttribute('disabled');
@@ -2320,9 +2534,9 @@ test('Settings Account read failures gate mutations and recover in place', async
   await expect(connect).toHaveCount(0);
 
   await expect(errors).toHaveCount(0);
-  await expect(retry).toHaveCount(0);
+  await expect(retry).toBeEnabled();
+  await expect(retry).toBeFocused();
   await expect(connect).toHaveText('Connect your recued.com account');
-  await expect(connect).toBeFocused();
   await expect(page.locator('[data-recued-account-binding-session]'))
     .toHaveCount(0);
   expect(await page.evaluate(
@@ -2350,14 +2564,14 @@ test('Settings Account retry failures return to the exact recovery command', asy
   const retry = page.locator('[data-recued-account-binding-retry]');
   await retry.focus();
   await page.keyboard.press('Enter');
-  await expect(retry).toHaveText('Checking your account again…');
+  await expect(retry).toHaveText('Refreshing…');
   await expect(retry).toBeFocused();
 
   await expect(errors).toHaveCount(1);
   await expect(errors.filter({
     hasText: 'Account binding status unavailable.',
   })).toHaveCount(1);
-  await expect(retry).toHaveText('Check your account again');
+  await expect(retry).toHaveText('Refresh status');
   await expect(retry).not.toHaveAttribute('aria-disabled');
   await expect(retry).not.toHaveAttribute('aria-busy');
   await expect(retry).not.toHaveAttribute('disabled');
@@ -2372,10 +2586,38 @@ test('Settings Account retry failures return to the exact recovery command', asy
   )).toBe(0);
 });
 
-test('Settings Devices opens Connect a device from Add a device', async ({ page }) => {
+
+test('Settings Account replaces a review and drops it on section navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(HARNESS_URL + '?account=conflict#settings/account');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const move = page.locator('[data-recued-account-binding-connect]');
+  const disconnect = page.locator('[data-recued-account-binding-unbind]');
+  const review = page.getByRole('alertdialog');
+  await move.click();
+  await expect(review).toContainText('New owner');
+  await disconnect.click();
+  await expect(review).toHaveCount(1);
+  await expect(review.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(review).toHaveCount(0);
+  await expect(disconnect).toBeFocused();
+
+  await disconnect.click();
+  await move.click();
+  await expect(review).toHaveCount(1);
+  await expect(review).toContainText('New owner');
+  await page.locator('[data-recued-settings-nav-item="servers"]').click();
+  await page.locator('[data-recued-settings-nav-item="account"]').click();
+  await expect(move).toBeVisible();
+  await expect(review).toHaveCount(0);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('account.unbind'))).toBe(0);
+});
+
+test('Settings Devices opens Connect a device from Add a device', async ({ page, browserName }) => {
   // ⛔ It was the browser's default blue link, 78×16, under a table of
   // full-size buttons.
-  await page.setViewportSize({ width: 390, height: 900 });
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(`${HARNESS_URL}?devices=ready`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/devices'));
@@ -2383,9 +2625,26 @@ test('Settings Devices opens Connect a device from Add a device', async ({ page 
   const refresh = page.locator('[data-action="refresh-devices"]');
   await expect(add).toHaveText('Add a device');
   await expect(refresh).toBeVisible();
-  await add.click();
-  await expect(page.locator('[data-recued-connect-device-panel]')).toBeVisible();
+  await add.focus();
+  await add.press('Enter');
   await expect(page).toHaveURL(/#settings\/server\/connect-device$/);
+  const panel = page.locator('[data-recued-connect-device-panel]');
+  const other = panel.getByRole('tab', { name: 'Another device' });
+  await expect(other).toBeFocused();
+  await expect(panel.getByText('recued pair', { exact: true })).toBeInViewport();
+  const local = panel.locator('[data-recued-connect-device-place="this_computer"] a');
+  await expect(local).toBeHidden();
+  await page.keyboard.press('ArrowRight');
+  await expect(panel.getByRole('tab', { name: 'This computer' })).toBeFocused();
+  await expect(local).toBeVisible();
+  await page.keyboard.press(browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab');
+  await expect(local).toBeFocused();
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('add a device');
+  await finder.press('Enter');
+  await expect(other).toHaveAttribute('aria-selected', 'true');
+  await expect(local).toBeHidden();
+  await expect(panel.getByText('recued pair', { exact: true })).toBeInViewport();
 });
 
 test('Settings Devices says where this browser revokes its own access, and it is there', async ({ page }) => {
@@ -2925,9 +3184,53 @@ const openNotificationsWorkspace = async (page: Page, width: number) => {
   await page.waitForFunction(() => window.__app?.ready === true);
   await expect(page.locator('[data-recued-kind-policy-panel]')).toHaveAttribute('data-recued-kind-policy-state', 'ready');
   await expect(page.locator('[data-recued-quiet-hours-panel]')).toHaveAttribute('data-recued-quiet-hours-state', 'ready');
-  await expect(page.locator('[data-situation-delivery] [data-overview-editor]')).toBeVisible();
-  await expect(page.locator('[data-household-delivery] select').first()).toBeVisible();
+  await expect(page.locator('[data-situation-delivery] [data-overview-editor]')).toBeAttached();
+  await expect(page.locator('[data-household-delivery] select').first()).toBeAttached();
 };
+
+test('Notification summaries track confirmed changes across editor switches and search', async ({ page }) => {
+  await openNotificationsWorkspace(page, 390);
+  const tabs = page.getByRole('tablist', { name: 'Notification settings' });
+  const timing = tabs.getByRole('tab', { name: 'Reminder timing', exact: true });
+  const quiet = tabs.getByRole('tab', { name: 'Quiet hours', exact: true });
+  await tabs.getByRole('tab', { name: 'Channels', exact: true }).press('ArrowRight');
+  await expect(timing).toBeFocused();
+  await expect(timing).toHaveAccessibleDescription('3 of 4 on');
+  await timing.press('ArrowRight');
+  await expect(quiet).toBeFocused();
+  await expect(quiet).toHaveAccessibleDescription('Reminders only');
+  await expect(page).toHaveURL(/#settings\/notifications\/find\/quiet-hours$/u);
+  const original = await quietNavFrom(page).elementHandle();
+  await quietNavFrom(page).fill('23:30');
+  await page.evaluate(() => window.__app.holdRpcResponses?.('notification.quiet_hours.set'));
+  await quietNavCheckbox(page, 'approvals').click();
+  await expect(quiet).toHaveAccessibleDescription('Saving…');
+  await expect(quietNavCheckbox(page, 'approvals')).not.toBeChecked();
+  await timing.click();
+  await expect(quietNavPanel(page)).toBeHidden();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notification.quiet_hours.set'))).toBe(1);
+  await expect(quiet).toHaveAccessibleDescription('Reminders + approvals');
+  await expect(timing).toBeFocused();
+  await expect(page.getByText('Saved quiet hours 22:00–08:00 · Europe/London')).toBeVisible();
+  await page.getByRole('checkbox', { name: 'Calendar events', exact: true }).click();
+  await expect(timing).toHaveAccessibleDescription('4 of 4 on');
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('quiet hours'); await finder.press('Enter');
+  await expect(quietNavPanel(page)).toBeFocused();
+  await expect(quietNavCheckbox(page, 'approvals')).toBeChecked();
+  await expect(quietNavFrom(page)).toHaveValue('23:30');
+  expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+  await quietNavSave(page).click();
+  await expect(quiet).toHaveAccessibleDescription('Saving…');
+  await expect(page.getByText('Saved quiet hours 22:00–08:00 · Europe/London')).toBeVisible();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notification.quiet_hours.set'))).toBe(1);
+  await expect(page.getByText('Saved quiet hours 23:30–08:00 · Europe/London')).toBeVisible();
+  expect(await page.evaluate(() => window.__notificationsWorkspace.writes)).toEqual([
+    { method: 'notification.quiet_hours.set', args: { applies_to: ['notification', 'approval'] } },
+    { method: 'notification.kind_policy.set', args: { kind: 'calendar', enabled: true } },
+    { method: 'notification.quiet_hours.set', args: { from_minute: 1410, to_minute: 480 } },
+  ]);
+});
 
 test('Settings notifications workspace checkbox labels accept outer-edge clicks on a phone', async ({ page }) => {
   await openNotificationsWorkspace(page, 280);
@@ -2943,6 +3246,9 @@ test('Settings notifications workspace checkbox labels accept outer-edge clicks 
   ];
   const expected: Array<{ method: string; args: unknown }> = [];
   for (const setting of settings) {
+    const name = setting.method === 'notification.kind_policy.set' ? 'Reminder timing' : 'Quiet hours';
+    const tab = page.getByRole('tab', { name, exact: true });
+    if (await tab.getAttribute('aria-selected') !== 'true') await tab.click();
     const checkbox = page.locator(setting.selector), label = checkbox.locator('..');
     const before = await checkbox.isChecked();
     await label.scrollIntoViewIfNeeded();
@@ -3227,7 +3533,7 @@ test('Settings Server tabs form one full-size arrow-key keyboard stop', async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.__app.setHash('#settings/server'));
 
-  const tabs = page.locator(`[${SETTINGS_SUBTAB}]`);
+  const tabs = page.getByRole('tablist', { name: 'Server sections' }).getByRole('tab');
   // D-272 — Connect a device comes FIRST (the beginner's question), and the
   // Reachability tab is gone, folded into it. The keyboard contract this test
   // is about did not change; only the tabs it walks did.
@@ -3491,44 +3797,94 @@ test('Settings Servers roster retains a failed retry and ignores its late read a
   await expect(outside).toBeFocused(); await expect(panel).toHaveCount(0); await expect(page).toHaveURL(/#chat$/);
 });
 
-test('Settings Server address checks before saving an inactive profile and keeps the current server', async ({ page }) => {
-  const keys = generateKeyPairSync('ed25519');
-  const publicDer = keys.publicKey.export({ type: 'spki', format: 'der' });
-  const publicKey = publicDer.toString('base64');
-  const fingerprint = 'sha256:' + createHash('sha256').update(publicDer).digest('hex');
-  const probeUrl = new URL('/address-verified/auth/identity-probe', HARNESS_URL);
-  const candidate = `${probeUrl.origin.replace(/^http/, 'ws')}/address-verified/ws`;
-  const nonces: string[] = [];
-  await page.route(probeUrl.href, async route => {
-    const request = route.request(), input = request.postDataJSON() as { nonce: string; expect_fingerprint: string };
-    expect(request.method()).toBe('POST');
-    expect(request.headers().authorization).toBeUndefined();
-    expect(request.headers().cookie).toBeUndefined();
-    expect(Object.keys(input).sort()).toEqual(['expect_fingerprint', 'nonce']);
-    expect(input.expect_fingerprint).toBe(fingerprint); nonces.push(input.nonce);
-    const signature = sign(null, Buffer.from(buildIdentityProbePayload({ nonce: input.nonce, server_public_key: publicKey })), keys.privateKey).toString('base64');
-    await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ signature }) });
-  });
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?server_profiles=multiple&server_address_test_pin=${encodeURIComponent(publicKey)}#settings/servers`);
+test('Settings Servers keeps a changed address when switching rows or declining to leave', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?server_profiles=multiple#settings/servers`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  const rows = page.locator('[data-server-address-row]'); await expect(rows).toHaveCount(2);
-  const current = rows.first(), office = rows.filter({ has: page.getByRole('heading', { name: 'Office server', exact: true }) });
-  const currentAddress = await current.locator('.server-address-url').textContent();
-  const oldOfficeAddress = await office.locator('.server-address-url').textContent();
-  await office.locator('[data-server-address-edit]').focus(); await page.keyboard.press('Enter');
-  await office.locator('[data-server-address-input]').fill(candidate);
-  await office.locator('[data-server-address-check]').focus(); await page.keyboard.press('Enter');
-  await expect(office).toHaveAttribute('data-server-address-row-state', 'verified');
-  expect(nonces).toHaveLength(1); await expect(office.locator('.server-address-url')).toHaveText(oldOfficeAddress!);
-  await office.locator('[data-server-address-save]').focus(); await page.keyboard.press('Enter');
-  await expect(office).toHaveAttribute('data-server-address-row-state', 'saved');
-  await expect(office.locator('.server-address-url')).toHaveText(candidate);
-  await expect(office.locator('[data-server-address-status]')).toHaveText('Saved. The new address will be used next time you connect to this server.');
-  await expect(current.locator('.server-address-url')).toHaveText(currentAddress!);
-  expect(nonces).toHaveLength(2); expect(nonces[0]).not.toBe(nonces[1]);
+  const current = page.locator('[data-server-address-connected]');
+  await expect(current.getByRole('heading')).toHaveText('alice');
+  await page.getByRole('button', { name: 'Change address for Office server' }).click();
+  const draft = 'https://office.example.test/new';
+  const input = page.getByRole('textbox', { name: 'New server address' });
+  await input.fill(draft);
+  await current.getByRole('button', { name: 'Change address for alice' }).click();
+  await expect(input).not.toHaveValue(draft);
+  const dialogs: string[] = [];
+  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
+  await page.evaluate(() => window.__app.setHash('#chat'));
+  await expect.poll(() => dialogs.length).toBe(1);
   await expect(page).toHaveURL(/#settings\/servers$/);
+  await page.getByRole('button', { name: 'Resume edit for Office server' }).click();
+  await expect(input).toHaveValue(draft);
+  await page.locator('[data-server-address-cancel]').click();
+  await page.evaluate(() => window.__app.setHash('#chat'));
+  await expect(current).toHaveCount(0);
+  expect(dialogs).toHaveLength(1);
 });
+
+for (const revisit of [false, true]) {
+  test(`Settings Server address verifies and saves an inactive profile ${revisit ? 'across a route change' : 'in place'}`, async ({ page }) => {
+    const keys = generateKeyPairSync('ed25519');
+    const publicDer = keys.publicKey.export({ type: 'spki', format: 'der' });
+    const publicKey = publicDer.toString('base64');
+    const fingerprint = 'sha256:' + createHash('sha256').update(publicDer).digest('hex');
+    const probeUrl = new URL('/address-verified/auth/identity-probe', HARNESS_URL);
+    const candidate = `${probeUrl.origin.replace(/^http/, 'ws')}/address-verified/ws`;
+    const nonces: string[] = [];
+    let releaseSave!: () => void;
+    const held = new Promise<void>(resolve => { releaseSave = resolve; });
+    await page.route(probeUrl.href, async route => {
+      const request = route.request(), input = request.postDataJSON() as { nonce: string; expect_fingerprint: string };
+      expect(request.method()).toBe('POST');
+      expect(request.headers().authorization).toBeUndefined();
+      expect(request.headers().cookie).toBeUndefined();
+      expect(Object.keys(input).sort()).toEqual(['expect_fingerprint', 'nonce']);
+      expect(input.expect_fingerprint).toBe(fingerprint); nonces.push(input.nonce);
+      const signature = sign(null, Buffer.from(buildIdentityProbePayload({ nonce: input.nonce, server_public_key: publicKey })), keys.privateKey).toString('base64');
+      if (revisit && nonces.length === 2) await held;
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ signature }) });
+    });
+    await page.setViewportSize({ width: 390, height: 620 });
+    await page.goto(`${HARNESS_URL}?server_profiles=multiple&server_address_test_pin=${encodeURIComponent(publicKey)}#settings/servers`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const rows = page.locator('[data-server-address-row]'); await expect(rows).toHaveCount(2);
+    const current = rows.first(), office = rows.filter({ has: page.getByRole('heading', { name: 'Office server', exact: true }) });
+    const currentAddress = await current.locator('.server-address-url').textContent();
+    const oldOfficeAddress = await office.locator('.server-address-url').textContent();
+    await office.locator('[data-server-address-edit]').focus(); await page.keyboard.press('Enter');
+    await office.locator('[data-server-address-input]').fill(candidate);
+    await office.locator('[data-server-address-check]').focus(); await page.keyboard.press('Enter');
+    await expect(office).toHaveAttribute('data-server-address-row-state', 'verified');
+    expect(nonces).toHaveLength(1); await expect(office.locator('.server-address-url')).toHaveText(oldOfficeAddress!);
+    const status = office.locator('[data-server-address-status]');
+    const save = office.locator('[data-server-address-save]');
+    await expect(save).toBeFocused();
+    await expect(status).toContainText(candidate);
+    await expect(status).toBeInViewport({ ratio: 1 });
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Enter');
+    if (revisit) {
+      await expect.poll(() => nonces.length).toBe(2);
+      const dialogs: string[] = [];
+      page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
+      await page.evaluate(() => window.__app.setHash('#chat'));
+      await expect(rows).toHaveCount(0);
+      expect(dialogs).toHaveLength(1);
+      await page.evaluate(() => window.__app.setHash('#settings/servers'));
+      await expect(office).toHaveAttribute('data-server-address-row-state', 'saving');
+      const outside = page.locator('[data-recued-account-menu-trigger]');
+      await outside.focus();
+      releaseSave();
+      await expect(office).toHaveAttribute('data-server-address-row-state', 'saved');
+      await expect(outside).toBeFocused();
+    }
+    await expect(office).toHaveAttribute('data-server-address-row-state', 'saved');
+    await expect(office.locator('.server-address-url')).toHaveText(candidate);
+    await expect(office.locator('[data-server-address-status]')).toHaveText('Saved. The new address will be used next time you connect to this server.');
+    await expect(current.locator('.server-address-url')).toHaveText(currentAddress!);
+    expect(nonces).toHaveLength(2); expect(nonces[0]).not.toBe(nonces[1]);
+    await expect(page).toHaveURL(/#settings\/servers$/);
+  });
+}
 
 test('Settings Server address scripted actions respect outside focus', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -3551,6 +3907,7 @@ test('Settings Server address focus follows the selected profile on a short scre
   await page.waitForFunction(() => window.__app?.ready === true);
   const rows = page.locator('[data-server-address-row]');
   await expect(rows).toHaveCount(2);
+  await expect(rows.last().locator('[data-server-address-edit]')).toBeInViewport({ ratio: 1 });
   for (const index of [0, 1]) {
     const edit = rows.nth(index).locator('[data-server-address-edit]');
     await edit.focus(); await page.keyboard.press('Enter');
@@ -3716,6 +4073,8 @@ test.describe('Settings Exposure connection example', () => {
   const examples = [
     ['claude', "Claude Desktop, on the server's computer", '--mcp'],
     ['claude-code', 'Claude Code', '/mcp'],
+    ['chatgpt', "ChatGPT desktop app, on the server's computer", '--mcp'],
+    ['chatgpt-http', 'ChatGPT desktop app', '/mcp'],
     ['cursor', 'Cursor', '/mcp'], ['cline', 'Cline', '/mcp'], ['codex', 'Codex', '/mcp'],
     ['codex-plugin', "Codex plugin, on the server's computer", 'codex plugin add recued@recued'],
     ['openclaw', 'OpenClaw', '/mcp'], ['custom', 'Another AI app', '/mcp'],

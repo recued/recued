@@ -27,7 +27,7 @@ const sse: ConnectionSchema = {
       key: 'auth.type',
       label: 'Auth Type',
       type: 'select',
-      options: ['none', 'bearer', 'header'],
+      options: ['none', 'bearer', 'header', 'query'],
     },
     {
       key: 'auth.token',
@@ -45,6 +45,15 @@ const sse: ConnectionSchema = {
       showWhen: (v) => v['auth.type'] === 'header',
       help: 'Sent every time. Add one line per header. Most need only one.',
     },
+    {
+      key: 'auth.param_name',
+      label: 'Name in the address',
+      type: 'text',
+      placeholder: 'api_key',
+      showWhen: (v) => v['auth.type'] === 'query',
+      help: 'What stands before the key in the address the server gave you, such as `api_key` in `?api_key=`.',
+    },
+    { key: 'auth.value', label: 'Key', type: 'secret', showWhen: (v) => v['auth.type'] === 'query' },
   ],
   probe: { description: 'Recued asks what tools it offers, and remembers the list.' },
 };
@@ -109,7 +118,24 @@ const stdio: ConnectionSchema = {
       type: 'json',
       placeholder: '["--config", "/etc/mcp.toml"]',
       optional: true,
-      help: 'You can leave this empty. Write it as a JSON list of words.',
+      help: 'You can leave this empty. Write it as a JSON list of words. This list is shown again later, so put no key in it: add the key below, and write ${NAME} here for the program to get it.',
+    },
+    // Settings an app's file gave the program that hold no key. Not editable here,
+    // and listed so that saving this form keeps them: an edit replaces `config`.
+    { key: 'config.env', label: 'Environment', type: 'json', hidden: true, optional: true },
+    {
+      key: 'auth.type',
+      label: 'Keys',
+      type: 'select',
+      options: ['none', 'env'],
+      optionLabels: { none: 'It needs none', env: 'Give it one or more' },
+    },
+    {
+      key: 'auth.variables',
+      label: 'Keys for the program',
+      type: 'env-list',
+      showWhen: (v) => v['auth.type'] === 'env',
+      help: 'Kept encrypted. The program gets each one as an environment variable when Recued starts it, so use the names its instructions give.',
     },
   ],
 };

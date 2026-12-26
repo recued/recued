@@ -176,7 +176,7 @@ test('desktop Other contracts previews read-only summaries and restores the seco
   await open.press('Enter');
   const heading = page.locator(`[${CONTRACTS_DETAIL_HEADING}="door_preview_42"]`);
   await expect(heading).toBeFocused();
-  await page.getByRole('tab', { name: 'Ops', exact: true }).click();
+  await page.getByRole('tab', { name: 'Actions', exact: true }).click();
   await expect(page).toHaveURL(/#contracts\/door_preview_42\/ops$/);
   const aiDoor = page.getByRole('checkbox', { name: 'The AI door', exact: true });
   await accessSettings(page).press('Enter');
@@ -195,7 +195,7 @@ test('desktop Other contracts previews read-only summaries and restores the seco
   await expect(pageStatus).toHaveText('Showing 1–25 of 50');
   await page.goForward();
   await expect(heading).toBeFocused();
-  await expect(page.getByRole('tab', { name: 'Ops', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'Actions', exact: true })).toHaveAttribute('aria-selected', 'true');
   await page.locator('[data-recued-contracts-back]').click();
   await expect(page).toHaveURL(otherContracts);
   await expect(pageStatus).toHaveText('Showing 26–50 of 50');
@@ -284,7 +284,7 @@ test('desktop Built-in contracts pins Self and restores page two from Self and a
   await open.press('Enter');
   const webhookHeading = page.locator(`[${CONTRACTS_DETAIL_HEADING}="door_builtin_42"]`);
   await expect(webhookHeading).toBeFocused();
-  await page.getByRole('tab', { name: 'Entities', exact: true }).click();
+  await page.getByRole('tab', { name: 'Records', exact: true }).click();
   await expect(page).toHaveURL(/#contracts\/door_builtin_42\/entities$/);
   await page.goBack();
   await expect(page).toHaveURL(/#contracts$/);
@@ -294,7 +294,7 @@ test('desktop Built-in contracts pins Self and restores page two from Self and a
   expect(await list.evaluate((node) => node.scrollTop)).toBe(top);
   await page.goForward();
   await expect(webhookHeading).toBeFocused();
-  await expect(page.getByRole('tab', { name: 'Entities', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'Records', exact: true })).toHaveAttribute('aria-selected', 'true');
   await back.press('Enter');
   await expect(webhook).toBeFocused();
   expect(await list.evaluate((node) => node.scrollTop)).toBe(top);
@@ -366,7 +366,7 @@ test('desktop Customer contracts previews templates and restores the exact templ
   await row.press('Space');
   await expect(preview.getByRole('heading', { name: 'Access template 42', exact: true })).toBeFocused();
   await expect(preview).toContainText('Active');
-  await expect(preview).toContainText('copies this template’s Ops and Entities permissions');
+  await expect(preview).toContainText('copies this template’s Actions and Records permissions');
   await expect(page).toHaveURL(customerList);
   expect(await grantReads()).toBe(reads);
   const open = preview.getByRole('link', { name: 'Open template', exact: true });
@@ -377,10 +377,10 @@ test('desktop Customer contracts previews templates and restores the exact templ
 
   await open.press('Enter');
   const heading = page.locator(`[${CONTRACTS_DETAIL_HEADING}="ct_template_42"]`);
-  const entities = page.getByRole('tab', { name: 'Entities', exact: true });
+  const entities = page.getByRole('tab', { name: 'Records', exact: true });
   const back = page.locator('[data-recued-contracts-back]');
   await expect(heading).toBeFocused();
-  await expect(page.getByRole('tab', { name: 'Ops', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'Actions', exact: true })).toHaveAttribute('aria-selected', 'true');
   await entities.click();
   await expect(page).toHaveURL(/#contracts\/ct_template_42\/entities$/);
   await page.goBack();
@@ -1036,6 +1036,8 @@ test('Contracts Connect renders a full-size mobile credential editor', async ({ 
     'Key',
     "Claude Desktop, on the server's computer",
     'Claude Code',
+    "ChatGPT desktop app, on the server's computer",
+    'ChatGPT desktop app',
     'Cursor',
     'Cline',
     'Codex',
@@ -1209,6 +1211,99 @@ test('Contracts opens Ops with the AI tools, each saying what else it needs', as
   await expect(task).toHaveAttribute('data-effective', after);
 });
 
+/** What the names say is unit-tested (`d-174-p3-contract-grants.test.ts`). On a phone they stand above the list and grow
+ *  by a line now and then: here, that they are in the first screen, and that a row does not move away under the finger. */
+test('Contracts names what is switched on above the list, which stays where it is while its switches are pressed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?contracts=paged&recipe_needs=1#contracts/door_paged_01/ops`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const ops = page.locator('[data-recued-contract-grants][data-grant-view="ops"]');
+  const named = ops.locator('[data-recued-contract-grants-on-line]');
+  await expect(named).toHaveText('Nothing is switched on here.');
+  await expect(named).toBeInViewport({ ratio: 1 });
+  await expect(ops.locator('[data-recued-contract-grants-cell]').first()).toBeInViewport({ ratio: 1 });
+
+  const oneLine = (await named.boundingBox())!.height;
+  for (const name of ['mail', 'calendar', 'file', 'contact', 'task']) {
+    const row = ops.locator(`[data-recued-contract-grants-cell][data-entry="data.${name}"]`);
+    await row.scrollIntoViewIfNeeded();
+    const at = (await row.boundingBox())!;
+    await page.mouse.click(at.x + 20, at.y + at.height / 2);
+    await expect(row).toHaveAttribute('data-effective', 'on');
+    expect(Math.abs((await row.boundingBox())!.y - at.y)).toBeLessThanOrEqual(1);
+  }
+  await expect(named).toHaveText('Collections: Your mail · Your calendar · Your files · Your contacts · Your tasks');
+  expect((await named.boundingBox())!.height).toBeGreaterThan(oneLine * 1.5);
+});
+
+/** D-423 — what the line says and when it is there are unit tests (`d-423-sign-in-mail-line.test.ts`): here, that the page has it,
+ *  above its tabs, and that a choice reaches the server and is there after a reload. */
+test('Contracts says that the mail an app reads brings sign-in codes, and keeps what the app is told', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?caller_preapprovals=1&sign_in_mail=1#contracts/k-claude/ops`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const line = page.getByRole('region', { name: 'Sign-in codes in your mail' });
+  await expect(line).toContainText('about 14 in the last 30 days');
+  const lineBox = await line.boundingBox(), tabsBox = await page.locator(`[${CONTRACTS_DETAIL_TAB}]`).first().boundingBox();
+  expect(lineBox!.y + lineBox!.height).toBeLessThanOrEqual(tabsBox!.y);
+  const told = line.getByLabel('This app');
+  await expect(told).toHaveValue('ask_first');
+  await told.selectOption('may use them');
+  await expect(line).toContainText('Nothing tells it to ask you first.');
+  await page.reload();
+  await expect(line.getByLabel('This app')).toHaveValue('may_use');
+  // Below it, folded, what the app did lately (`app-calls-block.test.ts` has the rest): a repeat is said under its words, not under its time.
+  const did = page.getByRole('region', { name: 'What this app did lately' });
+  await expect(did.getByText('asked you first')).toBeHidden();
+  await did.getByText('What this app did lately').click();
+  await expect(did.getByRole('listitem')).toHaveCount(2);
+  // Opened, the list is read again and its rows are put in anew: both are measured in one go, or one of them may be gone.
+  await expect.poll(() => did.getByRole('listitem').nth(1).evaluate((row) => {
+    const at = (words: string) => [...row.querySelectorAll('span, em')].find((part) => part.textContent === words)!.getBoundingClientRect();
+    return at('Search your contacts').width > 0 && at('2 times').x >= at('Search your contacts').x;
+  })).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+/** D-402 ruling 20 — a contract that allowed "Send a composed email" left "Your mail" off, and nothing said so: the
+ *  owner approved a run and it stopped on an error. */
+for (const width of [390, 1280]) {
+  test(`Contracts: a recipe's row says what else it needs, and turns it on there, at ${String(width)} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`${HARNESS_URL}?contracts=paged&recipe_needs=1#contracts/door_paged_01/recipes`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+
+    const panel = page.locator('[data-recued-contract-grants]');
+    const email = 'recipe.recued-core/send-composed-mail';
+    const row = panel.locator(`[data-recued-contract-grants-cell][data-entry="${email}"]`);
+    const needs = panel.locator(`[data-recued-contract-grants-needs][data-entry="${email}"]`);
+    const status = needs.locator('[data-recued-contract-grants-needs-status]');
+    await expect(needs.locator('[data-recued-contract-grants-need]')).toHaveText(
+      ['+ Your mail', '+ Your files (to attach files)', '+ Read a received file (to attach files)']);
+    await expect(status).toHaveCount(0);
+
+    await row.locator('input').check();
+    await expect(status).toHaveText('Every run is refused until Your mail is on.');
+    const week = 'recipe.recued-core/weekly-tasks';
+    await panel.locator(`[data-recued-contract-grants-cell][data-entry="${week}"] input`).check();
+    await expect(panel.locator(`[data-recued-contract-grants-needs][data-entry="${week}"] [data-recued-contract-grants-needs-status]`))
+      .toHaveText('Some runs are refused until Your tasks is on.');
+    // Readable and reachable: nothing is cut off, and each button is a full target.
+    expect(await panel.locator('.cg-needs, .cg-need, .cg-needs-status').evaluateAll(
+      (els) => els.every((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= window.innerWidth))).toBe(true);
+    const heights = await needs.locator('.cg-need').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(Math.min(...heights)).toBeGreaterThanOrEqual(24);
+    await test.info().attach('needs', { body: await page.screenshot(), contentType: 'image/png' });
+
+    // The same switch as its own row under Ops, not a copy of it.
+    await needs.locator('[data-entry="data.mail"]').click();
+    await expect(needs.locator('[data-entry="data.mail"]')).toHaveText('✓ Your mail');
+    await expect(status).toHaveCount(0);
+    await page.locator(`[${CONTRACTS_DETAIL_TAB}][data-tab="ops"]`).click();
+    await expect(panel.locator('[data-recued-contract-grants-cell][data-entry="data.mail"]')).toHaveAttribute('data-effective', 'on');
+  });
+}
+
 test('Contracts detail tabs form one arrow-key keyboard stop', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?journey=bounded-verification`);
@@ -1224,7 +1319,7 @@ test('Contracts detail tabs form one arrow-key keyboard stop', async ({ page }) 
     `[${CONTRACTS_DETAIL_TAB}][data-tab="recipes"]`,
   );
   const panel = page.locator(`[${CONTRACTS_DETAIL_TAB_BODY}]`);
-  await expect(tabs).toHaveText(['Ops', 'Entities', 'Recipes']);
+  await expect(tabs).toHaveText(['Actions', 'Records', 'Recipes']);
   await expect(ops).toHaveAttribute('tabindex', '0');
   await expect(entities).toHaveAttribute('tabindex', '-1');
   expect(await tabs.evaluateAll((nodes) => nodes.filter(
@@ -1266,7 +1361,7 @@ test('Contracts Ops jumps to grant sections and shows new matches from a deep sc
 
   const ops = page.locator('[data-recued-contract-grants][data-grant-view="ops"]');
   const jumps = ops.getByRole('navigation', { name: 'Jump to grant section' });
-  const search = ops.getByRole('searchbox', { name: 'Find an operation' });
+  const search = ops.getByRole('searchbox', { name: 'Find an action' });
   const collections = jumps.getByRole('button', { name: 'Collections', exact: true });
   await expect(ops.locator('[data-recued-contract-grants-cell]').first()).toBeInViewport({ ratio: 1 });
   await expect(collections).toBeInViewport({ ratio: 1 });
@@ -1291,13 +1386,22 @@ test('Contracts Ops jumps to grant sections and shows new matches from a deep sc
   await expect(toggle).toBeChecked({ checked: !wasChecked });
   await expect(toggle).toBeFocused();
 
+  // The names of all that is on here are longer than the window. The panel beside the list still ends inside it.
+  const count = ops.locator('[data-recued-contract-grants-summary]');
+  await count.press('Enter');
+  const side = (await ops.locator('.cg-grant-sidebar').boundingBox())!;
+  expect(side.y + side.height).toBeLessThanOrEqual(800);
+  await collections.press('Enter');
+  await expect(collections).toBeInViewport({ ratio: 1 });
+  await count.press('Enter');
+
   await search.fill('core.ai');
   await expect(jumps.getByRole('button', { name: 'AI tools', exact: true })).toBeHidden();
   await expect(ops.locator('[data-recued-contract-grants-cell][data-entry="core.ai.classify"]'))
     .toBeInViewport({ ratio: 1 });
   await expect(search).toBeFocused();
   await expect(collections).toBeVisible();
-  await jumps.getByRole('button', { name: 'Operations', exact: true }).press('Enter');
+  await jumps.getByRole('button', { name: 'Actions', exact: true }).press('Enter');
   await expect(ops.locator('[data-recued-contract-grants-kind][data-kind="op"]').getByRole('heading').first())
     .toBeFocused();
 
@@ -1306,7 +1410,7 @@ test('Contracts Ops jumps to grant sections and shows new matches from a deep sc
   await ops.evaluate((root) => {
     const input = root.querySelector<HTMLInputElement>('[data-recued-contract-grants-op-filter]')!;
     const operations = [...root.querySelectorAll<HTMLButtonElement>('nav button')]
-      .find((button) => button.textContent === 'Operations')!;
+      .find((button) => button.textContent === 'Actions')!;
     input.focus();
     input.value = 'core.contact.engagements.read';
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1379,8 +1483,8 @@ test('desktop recipe grants retain the filter and exact switch through a refused
   await search.fill('fixture-action-042');
   await expect(recipes.locator('[data-recued-contract-grants-recipe-filter-status]')).toHaveText('1 of 60 recipes');
 
-  await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
-  const opsSearch = page.getByRole('searchbox', { name: 'Find an operation' });
+  await page.getByRole('tab', { name: 'Actions', exact: true }).press('Enter');
+  const opsSearch = page.getByRole('searchbox', { name: 'Find an action' });
   await opsSearch.fill('core.ai');
   await page.getByRole('tab', { name: 'Recipes', exact: true }).press('Enter');
   await expect(search).toHaveValue('fixture-action-042');
@@ -1400,11 +1504,27 @@ test('desktop recipe grants retain the filter and exact switch through a refused
   await expect(target).toBeFocused();
   await expect(search).toHaveValue('fixture-action-042');
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(search).toBeHidden();
-  await expect(switches).toHaveCount(60);
-  await expect(target).toBeFocused();
-  await expect(target).toBeInViewport({ ratio: 1 });
+  // A server has thousands of recipes, so a phone or a half-width window needs the search as much as a wide one.
+  for (const width of [390, 1024]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(search).toHaveValue('fixture-action-042');
+    await expect(switches).toHaveCount(1);
+    await expect(target).toBeFocused();
+    await expect(target).toBeInViewport({ ratio: 1 });
+    await search.fill('');
+    await expect(switches).toHaveCount(60);
+    await shell.evaluate(node => { node.scrollTop = 1_600; });
+    await expect(search).toBeInViewport({ ratio: 1 });
+    // What it finds lands under the search, not behind it or above the window.
+    await search.fill('review recipe 4');
+    await expect(switches).toHaveCount(11);
+    await expect(switches.first()).toBeInViewport({ ratio: 1 });
+    const bar = (await recipes.locator('.cg-filter-bar').boundingBox())!;
+    expect((await switches.first().boundingBox())!.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+    await search.fill('fixture-action-042');
+    await expect(switches).toHaveCount(1);
+    await target.focus();
+  }
   await page.setViewportSize({ width: 1440, height: 800 });
   await expect(search).toHaveValue('fixture-action-042');
   await expect(switches).toHaveCount(1);
@@ -1423,7 +1543,7 @@ test('desktop recipe grants retain the filter and exact switch through a refused
 
   await search.fill('missing-recipe');
   await expect(recipes.getByText('No recipes match “missing-recipe”.', { exact: true })).toBeVisible();
-  await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
+  await page.getByRole('tab', { name: 'Actions', exact: true }).press('Enter');
   await expect(opsSearch).toHaveValue('core.ai');
 });
 
@@ -1444,7 +1564,7 @@ test('desktop Permission tests returns to the filtered grant list and restores i
   await page.waitForFunction(() => window.__app?.ready === true);
   const launcher = page.getByRole('button', { name: 'Permission tests', exact: true });
   const editor = page.locator('[data-permission-workbench]');
-  const search = page.getByRole('searchbox', { name: 'Find an operation' });
+  const search = page.getByRole('searchbox', { name: 'Find an action' });
   const shell = page.locator('[data-recued-webclient-content]');
   const permissionReads = () => page.evaluate(() => window.__app.rpcCallCount('contract.regression.get'));
 
@@ -1467,14 +1587,14 @@ test('desktop Permission tests returns to the filtered grant list and restores i
   await expect(title).toBeInViewport({ ratio: 1 });
   await title.fill('Working contract test');
   await shell.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  const back = page.getByRole('button', { name: 'Back to Ops', exact: true });
+  const back = page.getByRole('button', { name: 'Back to Actions', exact: true });
   await expect(back).toBeInViewport({ ratio: 1 });
   await back.press('Enter');
 
   await expect(launcher).toBeFocused();
   await expect(editor).toBeHidden();
   await expect(search).toHaveValue('core.ai');
-  await expect(page.getByRole('tab', { name: 'Ops', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'Actions', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(page).toHaveURL(/#contracts\/door_paged_01\/ops$/);
   expect(await shell.evaluate((element) => element.scrollTop)).toBe(before);
   await launcher.press('Enter');
@@ -1504,7 +1624,7 @@ test('Contracts keeps an operation grant toggle focused and single-flight', asyn
   // A classic scrollbar can take 15px from a 360px phone-sized viewport.
   for (const width of [345, 360]) {
     await page.setViewportSize({ width, height: 620 });
-    await expect(page.getByRole('searchbox', { name: 'Find an operation' })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('searchbox', { name: 'Find an action' })).toBeInViewport({ ratio: 1 });
     await expect(page.locator('[data-recued-contract-grants-cell]').first()).toBeInViewport({ ratio: 1 });
     await expect(toggle).toBeInViewport({ ratio: 1 });
   }

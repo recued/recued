@@ -20,7 +20,7 @@ import type { ExecutionSource } from './commits.js';
 import type { IngredientManifest, RiskTier } from './ingredient.js';
 import type { AdmissionDecision } from './policy-enforcement.js';
 import {
-  actionRankWithoutTerm, aiAutomationInRehearsal, aiAutomationOf, decideInsideAiAutomation, isActionRank,
+  actionRankWithoutTerm, aiAutomationInRehearsal, aiAutomationLookalikeOf, aiAutomationOf, decideInsideAiAutomation, isActionRank,
   type ActionRank, type GridDecision, type GridDecisionInput,
 } from './ai-automation-grid.js';
 // D-410 part 5d, step 3a — a run on its case's decision.
@@ -32,7 +32,7 @@ import {
   type AiAutomationDraftReading, type AiAutomationPromiseKind, type AiAutomationPromisePart,
 } from './ai-automation-promises.js';
 import {
-  OP_TERMS, opTermsVerdict, recordsOpTerms, recuedRecordsOpDeclaration, termLiftReason,
+  CHANGED_VALUE_LIFT_REASON, OP_TERMS, opTermsVerdict, recordsOpTerms, recuedRecordsOpDeclaration, termLiftReason,
   type OpTermDeclaration, type OpTermId, type OpTermsVerdict, type TermLiftReason,
 } from './op-terms.js';
 import { recuedVendorOpDeclaration } from './vendor-op-terms.js';
@@ -180,6 +180,8 @@ const REVIEW_WORDS = new Map<string, string>([
   ['review_customer_payment', 'a customer payment'],
   // D-410 slice 2 — not a review, a flag; it asks each time as a review does (§3.4, 6).
   [TRIPWIRE_LIFT_REASON, 'Recued flagged it as an op that may move money, until its pack declares what it moves'],
+  // 2026-12-25 — read off the record, not the op.
+  [CHANGED_VALUE_LIFT_REASON, 'a new value over one changed since it was last written'],
 ]);
 
 /** D-410 ruling 35 — why an action that reaches the public asks every time inside an AI automation. */
@@ -413,7 +415,8 @@ export const gridAdmission = (input: GridAdmissionInput): AdmissionDecision | un
   const incomplete = verdict?.incomplete
     .map((entry) => `${OP_TERMS[entry.term].words} leaves out ${entry.missing.join(', ').replaceAll('_', ' ')}`)
     .join('; ');
-  const grid: GridDecision = decideInsideAiAutomation({
+  const lookalike = aiAutomationLookalikeOf(automation);
+  const decision = decideInsideAiAutomation({
     automationId: automation.automation_id,
     grid: automation.grid,
     incident: automation.incident_rank,
@@ -444,6 +447,7 @@ export const gridAdmission = (input: GridAdmissionInput): AdmissionDecision | un
       ...(input.pastLimit !== undefined ? { pastLimit: input.pastLimit } : {}),
     },
   });
+  const grid: GridDecision = lookalike === undefined ? decision : { ...decision, lookalike };
   const detail = `In an AI automation: ${grid.pieces.join('; ')}.`;
   // D-410 part 5d, step 3a — a write of a run its automation decided at its case (§7.6: decided once, at the case): the
   // case's decision answers its cell, its terms, its rehearsal and its limits, which the case weighed already. What

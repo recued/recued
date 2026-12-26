@@ -156,7 +156,7 @@ test('§8.18 — one mailbox: the chat mailbox ticked as yours, on to write to y
   });
   expect(await overflow()).toEqual([]);
   await page.locator(at('turn-on')).click();
-  await expect(page.getByText('Email chat is on. Write to yourself at recued@chat.example.')).toBeVisible();
+  await expect(page.getByText('Yourself at this mailbox')).toBeVisible();
   // The prefix cannot be switched off here.
   await expect(page.locator(at('prefix-on'))).toBeChecked();
   await expect(page.locator(at('prefix-on'))).toBeDisabled();
@@ -258,7 +258,7 @@ test.describe('Email chat read recovery', () => {
         await expect(panel).toHaveAttribute('data-recued-mail-chat-door-state', 'on');
         await expect(retry).toHaveCount(0);
         if (moveAway) await expect(outside).toBeFocused();
-        else await expect(page.locator(at('prefix-on'))).toBeFocused();
+        else await expect(page.locator(at('test-start'))).toBeFocused();
         expect(await page.evaluate(() => window.__mcd.readCounts())).toEqual({ settings: 2, mailboxes: 2 });
         expect(await page.evaluate(() => window.__mcd.calls)).toEqual([]);
       });
@@ -296,6 +296,29 @@ test.describe('Email chat draft continuity', () => {
   const confirmAddress = async (page: Page) => page.evaluate(() => window.__mcd.settle('pending@personal.example', {
     state: 'confirmed', confirmed_at: Date.now(), checked_by: 'mx.zohomail.com',
   }));
+
+  for (const kind of ['verification', 'round trip'] as const) {
+    test(`native Undo still applies to the prefix after a ${kind} update`, async ({ page }) => {
+      await openEditing(page, 390, kind);
+      const prefix = page.locator(at('prefix'));
+      await prefix.focus();
+      await prefix.press('End');
+      await page.keyboard.type('later');
+      await expect(prefix).toHaveValue('ask:later');
+      if (kind === 'verification') await confirmAddress(page);
+      else await page.evaluate(() => window.__mcd.setRecent([{
+        arrived_at: Date.now(), from: 'me@owner.example', state: 'pending', proof: null, reason: null,
+        chat: null, chat_reason: null, sender_auth: 'unknown', answer: null, answered_at: null,
+      }]));
+      await page.evaluate(() => window.__mcd.tick());
+      if (kind === 'verification') await expect(page.locator(at('enrol-sender')))
+        .toHaveAttribute('data-recued-mail-chat-door-enrol-state', 'confirmed');
+      else await expect(page.locator(at('test-step')).first()).toBeVisible();
+      await expect(prefix).toBeFocused();
+      await page.keyboard.press('ControlOrMeta+z');
+      await expect(prefix).toHaveValue('ask:');
+    });
+  }
 
   for (const width of [390, 1280]) {
     for (const kind of ['verification', 'round trip'] as const) {

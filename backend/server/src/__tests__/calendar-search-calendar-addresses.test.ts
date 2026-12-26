@@ -19,7 +19,8 @@ import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import type { CalendarCollectionCaps } from '@recued/contracts';
 
-import { SERVER_CALENDAR_ONLY_NOTE, buildChatTier1Handlers } from '../chat-tool-handlers.js';
+import { buildChatTier1Handlers } from '../chat-tool-handlers.js';
+import { SERVER_CALENDAR_ONLY_NOTE } from '../situations/calendars-read.js';
 import { createCalendarCollection } from '../collections/calendar/calendar-collection.js';
 import { createGraphCalProvider } from '../collections/calendar/graph-provider.js';
 import { DEFAULT_LOCAL_CALENDAR_SLUG, createLocalCalendarProvider } from '../collections/calendar/local-provider.js';

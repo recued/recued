@@ -136,8 +136,8 @@ for (const width of [280, 1280]) {
     await launch.press('Enter');
     await expect(editor.getByRole('heading', { name: 'Permission tests and reviewed grants' })).toBeFocused();
     await editor.getByLabel('Test suite title').fill('Kept while switching tabs');
-    await page.getByRole('tab', { name: 'Entities', exact: true }).press('Enter');
-    await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
+    await page.getByRole('tab', { name: 'Records', exact: true }).press('Enter');
+    await page.getByRole('tab', { name: 'Actions', exact: true }).press('Enter');
     await expect(editor).toBeHidden();
     await launch.press('Enter');
     await expect(editor.getByLabel('Test suite title')).toHaveValue('Kept while switching tabs');

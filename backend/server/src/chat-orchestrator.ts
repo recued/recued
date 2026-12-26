@@ -1,4 +1,5 @@
 import { answerOutputAttachments } from './chat-output-files.js';
+import { meetingProposalTool, proposalTool, replyProposalTool } from './ai-automation/chat-proposal.js';
 import { markMessengerOwnerVerified } from './messenger-owner-turn.js';
 import { approvalChannelOf, approvalElsewhereMessage } from './run-result-agent-projection.js';
 import {
@@ -25,10 +26,10 @@ import {
   type RoundMember,
 } from './chat-gather.js';
 import { CHAIN_REQUEST_STATE_KEY, noteChainHeldRun, noteChainUnheld, openChainRequest, useChainRuleForTier1 } from './chain-evidence.js';
-import { calledRecipeTitle } from './recipe-tool-name.js';
+import { calledRecipeOnlyReads, calledRecipeTitle } from './recipe-tool-name.js';
 import { withResourceReview } from './resource-review.js';
 import { reviewedLocalMutationKind } from './storage/ordinary-local-mutation-receipts.js';
-import { assetDateAt, captureResourceReview, contractUnavailableSentence, mergeValueLabels, type ApprovalValueLabels,
+import { addDays, ASSET_LOAN_KIND, assetDateAt, captureResourceReview, contractUnavailableSentence, mergeValueLabels, type ApprovalValueLabels,
   type ResourceReview } from '@recued/contracts';
 import { heldPeopleValueLabels } from './held-people-labels.js';
 /** D-137 / D-164 P6.3 — Server-side chat orchestrator: single AI main
@@ -113,12 +114,17 @@ import {
   AI_AUTOMATION_TURN_TOOLS, aiAutomationOnlyToolEntriesFor, aiAutomationTurnAdmitsCall, isAiAutomationOnlyTool,
   type AiAutomationPreparedCall, type AiAutomationTurnSource,
 } from '@recued/contracts';
+import { GOAL_RECORD_TOOL, goalCallAsks, goalTurnSource, goalWakeOf, tier1CallTitle, type GoalSourceContext } from '@recued/contracts';
 import { AI_AUTOMATION_ONLY_TOOL_REFUSED, AI_AUTOMATION_TOOL_REFUSED } from './ai-automation/turn-text.js';
-import { isAiAutomationTurnCall } from './ai-automation/case-reply.js';
+import { isAiAutomationTurnCall, type AiAutomationRun } from './ai-automation/case-reply.js';
+import type { GoalRead, GoalTools } from './goals/goal-tools.js';
+import { GOAL_ASKED_DETAIL } from './goals/goal-turn-text.js';
+import { goalTurnTools } from './goals/goal-turn-tools.js';
 import { setupStepKeysOf, type PromptSetupStep } from './next-steps/prompt-steps.js';
 import { featuresSearchedWithNone, isConversationFileSearch, type SearchedFeatureStep } from './next-steps/searched-features.js';
 import { HINT_HISTORY_MESSAGES } from './next-steps/carried-hints.js';
 import { answerSourceCitations } from './chat-source-citations.js';
+import { answerOutsideApp } from './chat-answer-outside-app.js';
 import { chatFixesFromToolResults, installOffersFromToolResults } from './install-offers/turn-offers.js';
 import { bindMailWorkChatTools } from './mail-work-chat-plan.js';
 import { resolveRecallCorpusScopeForSource } from './chat-recall-scope.js';
@@ -208,7 +214,7 @@ import type { AuditLogStore } from '@recued/storage';
 import {
   CHAT_MESSAGE_RECALL_ELIGIBILITY,
   deriveChatMessageRecallEligibility,
-  recallCandidatesFor,
+  recallCandidatesFor, recallReads,
   ChatVaultLockedError,
   type ChatStore,
   type RetainedAliasCandidate,
@@ -239,10 +245,11 @@ import {
   type ChatPriorToolPointers,
 } from './chat-turn-executor.js';
 import { CHAT_TURN_TIME_ZONE_STATE_KEY, dueValueLabels, withTurnDates, withTurnZone } from './chat-clock.js';
-import { CITE_TASKS_MAX, closingRecordsSince, closingStatementsOf, closingToolNames, createOpenClosings, isEveningNotice, keptClosingItems, withRecorded,
-  withStatementsMark, type ClosingDay, type ClosingItem, type ClosingQuote, type ClosingStatements } from './chat-closing-day.js';
+import { CITE_AHEAD_DAYS, closingItemDue, closingRecordsSince, closingStatementsOf, closingToolNames, createOpenClosings, dayRecordWaits,
+  doneBeforeItsDay, isEveningNotice, keptClosingItems, withDueAhead, withRecorded,
+  recordsADay, withStatementsMark, type ClosingDay, type ClosingItem, type ClosingQuote, type ClosingStatements } from './chat-closing-day.js';
 import { createChatPiiSlotOrderingSeeder } from './chat-pii-slot-ordering.js';
-import { markChatToolCallSaved, rememberChatToolCallFailure, withChatToolCallContext } from './chat-tool-call-context.js';
+import { markChatToolCallSaved, rememberChatToolCallFailure, withChatToolCallContext, resultForRow, toolCallSettlement } from './chat-tool-call-context.js';
 import { withToolProgress } from './execution/tool-progress.js';
 import {
   RECALL_SEARCH_TOOL_NAME,
@@ -274,7 +281,7 @@ import { TOOLS_SEARCH_TOOL_NAME } from './chat-tools-search-name.js';
 import { fitCatalogModeToBudget } from './chat-context-budget.js';
 import { SITUATION_PREFETCH_MIDDLEWARE_ID } from './situations/prefetch.js';
 import { NAMED_PAGES_NOTE, namedPageAddresses } from './chat-named-pages.js';
-import { aiAutomationMailNote, pickedCalendarNote, pickedCalendarReads, pickedMailNote, pickedMailReads, type PickedCalendarRead, type PickedMailRead } from './chat-picked-mail.js';
+import { aiAutomationMailNote, pickedCalendarNote, pickedCalendarReads, pickedFileNote, pickedFileReads, pickedMailNote, pickedMailReads, type AttachedFile, type PickedCalendarRead, type PickedMailRead } from './chat-picked-mail.js';
 import { resolveChatProcedures, type ReadChatProcedure } from './chat-procedure-context.js';
 import { messengerReplyDraftLine } from './chat-reply-draft-messenger-line.js';
 import { chatMailRefsOf, CONNECTED_PDF_TURN_KEY, readConnectedPdfQuestion, type ConnectedPdfContext } from '@recued/contracts';
@@ -314,6 +321,7 @@ import {
   SPAN_ANCHOR_EXPLICIT_CONTINUATION_STATE_KEY,
   type SpanAnchorDeps,
 } from './chat-span-anchor-middleware.js';
+import type { SpanCarriedOn } from './storage/execution-span-anchor-store.js';
 import {
   readExecutionCaseContext,
   type RequestAugmentationDeps,
@@ -334,9 +342,11 @@ import { parseStoredBrief, type RollingBrief } from './chat-rolling-brief.js';
 import { boundRequestEvidence, requestEvidenceSince, requestExecutionEvidence, resolveRequestActionOutcomes,
   type ResolveActionOutcomes, pendingApprovalState, approvedActionState, type PendingApprovalRows, cancelledApprovalState,
   type CancelledApprovalRows, completedHeldActionState, type CompletedHeldActionRows, unconfirmedHeldActionState } from './chat-request-evidence.js';
+import { chatNotesOf, saidOnOverDay, type ChatNotes } from './chat-day-notes.js';
 import { noticeQuoteText } from './chat-notices.js';
 import { actedOnActions, parseStoredCarry, remadeActedOnActions, turnActedOn } from './chat-turn-carry.js';
 import { gateAnswerOf, recordAnswerInBrief } from './chat-no-model-answers.js';
+import { AFTER_OWNER_NO, OWNER_SAID_NO } from './owner-no-words.js';
 import { heldPlanEditableArgs } from './chat-plan-edits.js';
 import type { CurrentAssetAttachment } from './chat-asset-fresh-read.js';
 import type { ContactStore } from './storage/contact-store.js';
@@ -918,6 +928,8 @@ interface CapturedChatModelInput {
 export interface ChatAiCallOptions {
   /** Host-stamped origin for the provider's contribution to the owner's daily budget. */
   readonly budget_kind?: 'chat' | 'scheduled_prompt';
+  /** Host-only selection made in the scheduled prompt editor. */
+  readonly account_pool?: true;
   /** Host-selected browser-control phase; never serialized into evidence or tool arguments. */
   readonly browser_action_mode?: boolean;
   /** Per-call timeout, forwarded to `executeLLM`'s `timeout_ms` dep. */
@@ -997,6 +1009,8 @@ const setupHintWithin = async <Hint,>(hint: Promise<Hint | null>, ms: number): P
 };
 
 export interface ChatOrchestratorDeps {
+  checkMessage?: import('./chat-message-gaps.js').ChatMessageCheck;
+  automationRequests?: () => import('./ai-automation/automation-requests.js').AutomationRequests | undefined;
   readChatProcedure?: ReadChatProcedure;
   /** Saved Mail links available to the owner's own Chat. */
   resolveLinkedMailThreads?: ResolveLinkedMailThreads;
@@ -1016,9 +1030,14 @@ export interface ChatOrchestratorDeps {
    *  id): a call that runs one names it on its line (`ChatToolCall.recipe_name`). Absent ⇒ the line
    *  keeps the tool's name, as before. */
   recipeTitle?: (recipe_ref: string) => string | undefined;
+  /** 2026-12-16 (D-342 §81) — a work call's record as its title names it (`buildChatToolRegistryInputs`' `titleLabels`). */
+  titleLabels?: (tool: string, args: unknown) => ApprovalValueLabels | undefined;
   /** D-402 slice A4 — whether an installed recipe acts in a web page: a call of the owner's chat
    *  that ran one is marked (`ChatToolCall.browser`), so its answer offers "Make a recipe". */
   recipeActsInBrowser?: (recipe_ref: string) => boolean;
+  /** 2026-12-24 — whether a recipe only reads, by its name or as a call carries it: a call of one that failed changed
+   *  nothing, and is marked so (`only_read`). Absent ⇒ no recipe is. */
+  recipeOnlyReads?: (recipe: string | object) => Promise<boolean>;
   /** D-269 step 1 — the server's own resolved IANA zone for the `current_date`
    *  anchor, used only when the calling surface supplied none (Slack, Telegram,
    *  anything sweep-initiated). A thunk because `follows_host` re-reads the host
@@ -1031,6 +1050,9 @@ export interface ChatOrchestratorDeps {
    *  degradation — a marker naming files it could not resolve would be the
    *  shape-without-values case the bench measured at ~5.5x fabrication odds. */
   resolveFileNames?: ChatFileNameResolver;
+  /** D-417 (F3) — how each stored file came (`DataFileHotFields.origin`), by its id: which of a message's files a turn
+   *  looks up before its first round (`pickedFileReads`). Absent: none is. */
+  resolveFileOrigins?: (file_ids: readonly string[]) => ReadonlyMap<string, string>;
   /** The input-token ceiling to compose this turn under, or `undefined` for
    *  today's unbudgeted behaviour.
    *
@@ -1043,6 +1065,16 @@ export interface ChatOrchestratorDeps {
    *  every trim inert — the behaviour every install has today, because
    *  `slot.context_window_tokens` is owner-typed and almost never set. */
   resolveInputTokenBudget?: (route: {
+    readonly account_pool?: true;
+    readonly layer: ChatModelRoutingLayer;
+    readonly hint?: ChatModelHint;
+    readonly source_id?: ChatModelSourceId;
+  }) => number | undefined;
+  /** 2026-12-21 (the owner: "do step 1") — the budget a fold's own call is held to, for the same route
+   *  (`resolveChatBriefTokenBudget`): the window counted at the lowest ratio, with no floor. Absent, a fold's capacity
+   *  comes from the input budget, as before. */
+  resolveBriefTokenBudget?: (route: {
+    readonly account_pool?: true;
     readonly layer: ChatModelRoutingLayer;
     readonly hint?: ChatModelHint;
     readonly source_id?: ChatModelSourceId;
@@ -1207,6 +1239,8 @@ export interface ChatOrchestratorDeps {
     toolName: string,
     args: unknown,
     ctx: ChatDispatchContext,
+    /** D-419 slice 3 — for a goal's own turn: its goal keeps what it asks before its owner is asked (§5.11). */
+    options?: { readonly askFirst?: import('./raw-op-dispatch.js').RawOpAskFirst },
   ) => Promise<ChatDispatchResult>;
   /** Lever-2 (2026-07-02) — catalog delivery mode + index-desc cap. Absent
    *  → `DEFAULT_CHAT_CATALOG_PROJECTION` (`{ mode: 'full' }`, the launch
@@ -1366,6 +1400,8 @@ export interface ChatOrchestratorDeps {
     /** D-336 slice Q — the turn the call was asked in, which a messenger's source does not name:
      *  the hold keeps it, so the resumed call pairs with what its turn added. */
     readonly turn_id?: string;
+    /** 2026-12-24 — the time zone the turn was on, which the hold keeps: the approved run is on the same clock. */
+    readonly time_zone?: string;
     /** D-177 §N.15.9 (1c-b) — keep the hold's ask for its round's one approval (`deferToRound`). */
     readonly defer_ask?: (hold: import('./chat-gather.js').DeferredHold) => boolean;
     /** D-410 slice 10 — held for its time (Notify first): `defer_ask` is its automation's keeper, and its checkpoint says
@@ -1432,6 +1468,29 @@ export interface ChatOrchestratorDeps {
     /** A reply's: what it settles (`aiAutomationReplySettles`). */
     readonly settles?: string;
   }) => void;
+  /** 2026-12-25 — what a write its cell let run came to. The log says "Done on its own" from the moment it is let go, so
+   *  one that did not go through is told here, and its entry says so. Absent ⇒ every one reads as done. */
+  aiAutomationRan?: (entry: AiAutomationRun & { readonly result: ChatDispatchResult }) => void;
+  /** D-410 §15.5 (the owner, 2026-12-17) — a write a case's turn is about to hold, as the grid decided it, told before
+   *  its ask goes out: the log's entry follows the hold (`aiAutomationActionLog`), and the ask a messenger receives
+   *  first reads its kind from this, so its line can say how many more of its kind wait. Absent ⇒ no such line on a
+   *  just-held call's ask. */
+  aiAutomationNoteHold?: (entry: {
+    readonly source: ExecutionSource;
+    readonly tool_name: string;
+    readonly grid: import('@recued/contracts').GridDecision;
+    readonly hold_run_id: string;
+  }) => void;
+  /** D-410 §6 — whether a turn working these emails also opens this earlier one of their conversation: one their sender
+   *  already has. Absent ⇒ it opens only the emails it was handed. */
+  aiAutomationReadsEarlier?: (
+    attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+    ref: { readonly slug: string; readonly record_id: string },
+  ) => boolean;
+  /** …and the earlier email the turn's own answers, opened for it before its first round. Absent, or none: only its own. */
+  aiAutomationAnsweredEmail?: (
+    attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+  ) => { readonly slug: string; readonly record_id: string } | undefined;
   /** D-410 slice 4a — an automation's call as its case fills it in, before the gate (§7; ruling 11): a reply's
    *  recipient and the email it answers are the case's, never the model's, and its terms are worked out from what
    *  Recued read. Undefined for a tool the case fills nothing in for; refused before anything is asked when the email
@@ -1442,6 +1501,9 @@ export interface ChatOrchestratorDeps {
     readonly args: unknown;
     readonly attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
   }) => Promise<AiAutomationPreparedCall | undefined>;
+  /** D-419 slice 3 — what the owner's goals let their own turns do, and what each asks its owner. Late-bound: goals are
+   *  composed after the chat. Absent, or undefined from it ⇒ a goal's turn may call nothing. */
+  goalTools?: () => GoalTools | undefined;
   /** D-410 slice 7 — what the automation has learned of a call its case's turn makes, at the rank and term the gate
    *  decided (ruling 24): where its cell is Ask until learned, a call it learned goes on its own and any other asks,
    *  saying how far its learning is. Read for the Tier-1 writes whose asks the automation's log keeps. Absent, or none
@@ -1581,6 +1643,13 @@ export interface ChatTurnInput {
    *  history, its message is Recued's own (stored as a `system` row, never the owner's words, never a forwarded
    *  sender), its `mail_refs` are the case's email the host attached, and it runs only the automation's tools. */
   automation_source?: AiAutomationTurnSource;
+  /** D-419 slice 3 — host-only: a goal's own turn, with the wake it works and what its owner lets it use, as the host read
+   *  them when it started the turn (§5.8). Never accepted from `chat.send` or a model's arguments. Like an automation's
+   *  turn it starts without the Chat's history, its message is Recued's own, and it runs only the tools its goal may use. */
+  goal_turn?: GoalSourceContext;
+  /** D-419 slice 3 — host-only: what the model reads in place of `message`, which the Chat keeps and shows its owner. A
+   *  goal's turn is told how to work at length; its Chat says that it worked, and why. */
+  model_message?: string;
   /** D-410 §12f. Host-only, consumed only under the hiring source. Never copied to a continuation. */
   hiring_procedure?: import('./ai-automation/hiring.js').HiringCall;
   /** D-337 — host-only: the calls this conversation was waiting on, now answered. The turn's
@@ -1592,6 +1661,9 @@ export interface ChatTurnInput {
   /** D-410 slice 10 — how many of `held_results` went because nobody stopped them in their time (Notify first), with no
    *  one's answer: the turn's note says so. */
   held_unstopped_answers?: number;
+  /** 2026-12-25 — host-only, with `held_results`: they answer calls of more than one request (the owner approved a few at
+   *  once), so the learner counts what this turn does as part of none of them alone (`SpanCarriedOn`). */
+  held_several_requests?: true;
   /** D-337 — host-only, with `held_results`: the owner's own messenger or email conversation's
    *  source, so the continuation runs as that conversation. Absent ⇒ the app's chat. */
   held_source?: Extract<ExecutionSource, { channel: 'messenger'; actor: 'user_self' }> | AiAutomationTurnSource;
@@ -1690,8 +1762,8 @@ export interface ChatTurnAck {
   total_usage?: TokenUsageReport;
   /** D-337 — the model answered: its first call returned, and no provider failure ended the turn.
    *  Absent when the turn stored a failure in its place ("The AI provider failed before
-   *  answering."), which the queue still counts as completed. A continuation is told to the model
-   *  only when it is present. */
+   *  answering.", or since 2026-12-23 "The AI model returned an empty reply twice in a row."), which
+   *  the queue still counts as completed. A continuation is told to the model only when it is present. */
   answered?: true;
 }
 
@@ -2580,6 +2652,9 @@ export interface OrchestratorDispatch {
      *  Absent ⇒ recorded as unknown, never guessed from proximity (§4.2 refuses
      *  structure inferred from timestamps, and this is that inference). */
     round_index?: number;
+    /** D-419 — the results the model had in front of it when it wrote the message with this call: a goal's turn alone
+     *  gives them. */
+    results_seen?: readonly GoalRead[];
     picker_target: ChatPickerTarget;
     /** The turn's REAL channel-minted `ExecutionSource` — threaded by the
      *  turn driver so a messenger turn's dispatches are gated under the
@@ -2622,6 +2697,8 @@ export interface ChatOrchestrator {
   promptSchedules?: import('./prompt-schedules.js').PromptSchedules;
   messengerBridge?: import('./chat-messenger-bridge.js').ChatMessengerBridge;
   turnQueue?: import('./chat-turn-queue.js').ChatTurnQueue;
+  /** D-419 slice 3 — the goals' own turns, each in its goal's Chat. */
+  goalTurns?: import('./goals/goal-turns.js').GoalTurns;
   /** Start a turn — persists the user message, mints a turn_id, and
    *  emits a `chat.message_complete` placeholder once the turn loop
    *  completes (P1.2 ships an empty-assistant immediate ack; P1.3 fills
@@ -2828,6 +2905,16 @@ export const renderAttachmentMarker = (
   return `\n[files attached to this message: ${list}]\nAttachment references are complete stored file_ref values. Copy the entire value inside parentheses, including file:. These files are already stored.`;
 };
 
+/** D-417 (F3) — the stored files a message carries, each with how it came. */
+const attachedFilesOf = (attachments: readonly { file_id: string }[],
+  resolve: ChatOrchestratorDeps['resolveFileOrigins']): AttachedFile[] => {
+  const origins = resolve?.(attachments.map(({ file_id }) => file_id));
+  return attachments.flatMap(({ file_id }) => {
+    const origin = origins?.get(file_id);
+    return origin === undefined ? [] : [{ file_id, origin }];
+  });
+};
+
 const resolvedAttachmentRefs = (attachments: readonly { file_id: string }[], names: ReadonlyMap<string, string>) =>
   attachments.flatMap(file => /^file:[0-9a-f]{32}$/.test(file.file_id) && names.has(file.file_id)
     ? [{ file_ref: file.file_id, filename: names.get(file.file_id)! }] : []);
@@ -2969,8 +3056,8 @@ export const createChatOrchestrator = (
 ): ChatOrchestrator => {
   const now = deps.now ?? Date.now;
   const mintId = deps.mintId ?? randomUUID;
-  /** D-410 slice 3 — the email each AI automation's turn was handed, by turn: the only mail it reads
-   *  (`aiAutomationTurnAdmitsCall`). Kept for the newest turns only; a turn not here reads none. */
+  /** D-410 slice 3 — the emails each AI automation's turn was handed, by turn: the only mail it reads, with the earlier
+   *  ones of their conversation (`aiAutomationTurnAdmitsCall`). Kept for the newest turns only; a turn not here reads none. */
   const aiAutomationAttached = new Map<string, ReadonlyArray<{ readonly slug: string; readonly record_id: string }>>();
   const noteAiAutomationAttached = (
     turn_id: string,
@@ -2986,8 +3073,8 @@ export const createChatOrchestrator = (
   /** D-343 — a `work.update`'s bare id as its qualified id when the row is Recued's own. */
   /** A held `work.update` of a task's due date: the date it had, for its approval. */
   const dueBeforeOf = (tool: string, args: unknown): number | null | undefined => {
-    const call = args !== null && typeof args === 'object' ? args as { kind?: unknown; id?: unknown; due_at?: unknown } : undefined;
-    if (tool !== 'work.update' || call?.kind !== 'task' || typeof call.id !== 'string' || call.due_at === undefined) return undefined;
+    const call = args !== null && typeof args === 'object' ? args as { kind?: unknown; id?: unknown; due_at?: unknown; clear_due_at?: unknown } : undefined;
+    if (tool !== 'work.update' || call?.kind !== 'task' || typeof call.id !== 'string' || (call.due_at === undefined && call.clear_due_at !== true)) return undefined;
     try { return deps.taskDueBefore?.(call.id); } catch { return undefined; }
   };
   const withLocalWorkId = (tool: string, args: unknown, qualify: ChatOrchestratorDeps['localWorkId']): unknown => {
@@ -3000,11 +3087,16 @@ export const createChatOrchestrator = (
   };
   /** D-343 (2026-11-14) — the closings each conversation is in the middle of. */
   const openClosings = createOpenClosings(now, async (session_id, quote) =>
-    (await deps.planApprovalStore?.listPending(session_id) ?? []).some((plan) => plan.tool === 'episode.record'
-      && plan.status === 'proposed' && plan.args !== null && typeof plan.args === 'object'
-      && (plan.args as { day?: unknown }).day === quote.from),
+    dayRecordWaits(await deps.planApprovalStore?.listPending(session_id) ?? [], quote.from),
   // 2026-12-02 — and whether its day is recorded, for the turns after a target close's record (`closingRecordedNote`).
   (quote) => (deps.getClosingRecords?.()?.recorded(quote.from, resolveChatTimeZone(undefined, deps.serverTimeZone?.())) ?? []).length > 0);
+  /** 2026-12-24 (D-347 §17) — a conversation's notes as a turn reads and saves them: in "Your day", by their day. */
+  const notesOf = (session_id: string, turn: { readonly closing?: ClosingStatements | undefined; readonly time_zone?: string | null | undefined;
+    readonly carries_on: boolean }): ChatNotes => {
+    const time_zone = resolveChatTimeZone(turn.time_zone ?? undefined, deps.serverTimeZone?.());
+    return chatNotesOf(deps.chatStore, session_id, { ...(turn.closing !== undefined ? { closing: turn.closing } : {}), carries_on: turn.carries_on,
+      now: now(), time_zone, recorded: (day) => (deps.getClosingRecords?.()?.recorded(day, time_zone) ?? []).length > 0 });
+  };
   /** D-343 (the owner, 2026-11-14) — each conversation's closing brief still being written after its
    *  reply went out (`after_reply`). The reply is sent first; the conversation's next turn, which
    *  reads that brief, waits for it, though the queue already counts the turn done. */
@@ -3034,7 +3126,9 @@ export const createChatOrchestrator = (
     const names = access.namesPrivateIn(quote.title);
     for (const item of result.clusters.flatMap((cluster) => cluster.items)) {
       const key = JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null]);
-      if (item.kind === 'asset_state' || seen.has(key)) continue;
+      // 2026-12-21 (D-343 §10.52) — not what a reminder brought in ahead of its day: the notice leaves it off.
+      // 2026-12-25 — nor a lent thing due back: its return is recorded on its own page, so the notice leaves it off too.
+      if (item.kind === 'asset_state' || item.kind === ASSET_LOAN_KIND || seen.has(key) || !closingItemDue(item, quote, zone)) continue;
       seen.add(key);
       items.push({ title: !names && access.isPrivate(item) ? 'Reminder in Yours' : item.what.value ?? item.kind, ref: item.ref });
     }
@@ -3046,7 +3140,9 @@ export const createChatOrchestrator = (
     if (isEveningNotice(quote)) {
       const pursuits = access.closingPursuits?.(source, quote.from)
         ?? (access.eveningPursuits?.(source) ?? []).map(pursuit => ({ ...pursuit, evening: true, progress: undefined as string | undefined,
-          past_date: undefined as string | undefined, has_target: undefined as true | undefined }));
+          past_date: undefined as string | undefined, has_target: undefined as true | undefined, early_target: undefined as true | undefined,
+          milestone_of: undefined as { name: string; private: boolean } | undefined,
+          date_asked: undefined as string | undefined, morning_step: undefined as string | undefined }));
       const cite: ClosingItem[] = [];
       for (const pursuit of pursuits) {
         const key = JSON.stringify([pursuit.ref.collection, pursuit.ref.id, null]);
@@ -3058,7 +3154,16 @@ export const createChatOrchestrator = (
           ...(!hidden && pursuit.progress !== undefined ? { progress: pursuit.progress } : {}),
           ...(pursuit.past_date !== undefined ? { past_date: pursuit.past_date } : {}),
           // 2026-12-02 — and whether it works toward a number (`attributes.target`).
-          ...(pursuit.has_target ? { has_target: true as const } : {}) };
+          ...(pursuit.has_target ? { has_target: true as const } : {}),
+          // 2026-12-20 (D-342 §92) — or a number its date is still to come for.
+          ...(pursuit.early_target ? { early_target: true as const } : {}),
+          // 2026-12-15 (D-342 §80) — and, for a milestone, its pursuit, a private one named as the close names it.
+          ...(pursuit.milestone_of !== undefined
+            ? { milestone_of: hidden || (pursuit.milestone_of.private && !names) ? 'Pursuit in Yours' : pursuit.milestone_of.name } : {}),
+          // 2026-12-16 (D-342 §84 slice 4) — and the date the notice asked whether it still stands.
+          ...(pursuit.date_asked !== undefined ? { date_asked: pursuit.date_asked } : {}),
+          // 2026-12-22 (D-343 §10.54) — and the step this morning gave it, unless it is hidden.
+          ...(!hidden && pursuit.morning_step !== undefined ? { morning_step: pursuit.morning_step } : {}) };
         (pursuit.evening ? items : cite).push(line);
       }
       if (cite.length > 0) Object.assign(items, { cite_only: cite });
@@ -3070,13 +3175,29 @@ export const createChatOrchestrator = (
       //   another name, nothing they say would match it.
       const tasks: ClosingItem[] = [];
       for (const task of access.closingTasks?.(source, quote.from) ?? []) {
-        if (tasks.length >= CITE_TASKS_MAX) break;
         const key = JSON.stringify([task.ref.collection, task.ref.id, null]);
         if (seen.has(key) || (task.private && !names)) continue;
         seen.add(key);
         tasks.push({ title: task.title, ref: task.ref, ...(task.due !== undefined ? { due: task.due } : {}) });
       }
-      if (tasks.length > 0) Object.assign(items, { cite_tasks: tasks });
+      // 2026-12-24 (D-343 §10.61) — and the bills and other commitments due soon after the day, by their day among those
+      //   tasks: a bill is mostly paid before it is due. Read as the day is, so what a record already stands for, what the
+      //   owner may not read and what is private are left out the same way. A read that fails costs the close nothing.
+      const ahead: ClosingItem[] = [];
+      const first = addDays(quote.to, 1); const last = addDays(quote.to, CITE_AHEAD_DAYS);
+      if (first !== null && last !== null) {
+        const soon = await access.read({ time: { first_day: first, last_day: last } }, source, undefined, zone).catch(() => undefined);
+        for (const item of soon?.clusters.flatMap((cluster) => cluster.items) ?? []) {
+          const key = JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null]);
+          if (!doneBeforeItsDay(item) || seen.has(key) || (!names && access.isPrivate(item))) continue;
+          seen.add(key);
+          const from = item.when.value?.from;
+          const due = item.when_day ?? (from !== undefined ? assetDateAt(from, zone) : undefined);
+          ahead.push({ title: item.what.value ?? item.kind, ref: item.ref, ...(due !== undefined ? { due } : {}) });
+        }
+      }
+      const open = withDueAhead(tasks, ahead);
+      if (open.length > 0) Object.assign(items, { cite_tasks: open });
     }
     // 2026-12-13 (D-342 §77; the owner: "do #3") — a note after the close's first turn lists that turn's items, each as it
     //   stands now, and a pursuit of them ended since, marked so: the read above lists only those still worked toward.
@@ -3211,8 +3332,10 @@ export const createChatOrchestrator = (
     // source carries one (`aiAutomationOf`), which no door's is, and never one bound to a contract. The guard stays
     // the test of the owner's own turn where it is one (offers, steps, hints), which an automation's turn is not.
     // Refused here, every case turn failed before its model (found 2026-12-07; a composed test's turn swallowed it).
-    const automationTurn = source !== undefined && aiAutomationOf(source) !== undefined && !executionSourceHasContract(source);
-    if (!automationTurn) deps.ownerCatalogGuard?.(source);
+    // D-419 slice 3 — and except a goal's own turn, for the same reason: it is offered what its owner ticked, no more.
+    const ownTurn = source !== undefined && (aiAutomationOf(source) !== undefined || goalWakeOf(source) !== undefined)
+      && !executionSourceHasContract(source);
+    if (!ownTurn) deps.ownerCatalogGuard?.(source);
     // ⛔ D-228 slice 5 — no peer branch: `picker_target` can only be `'self'`
     // now, so the catalog is always this server's own registry.
     // D-247 D9 — Tier-2 membership reads the owner's `recipe.*` grant. Filtered
@@ -3223,7 +3346,7 @@ export const createChatOrchestrator = (
     // D-247 — for an OWNER-governed turn the Tier-2 half is REPLACED by the
     // grant-decided projection (which sees hidden recipes too, so a grant can
     // widen past `chat_exposed`). For anything else the registry's own entries
-    // stand, still filtered by the flag, because a door has no `recipe.*` axis.
+    // stand, still filtered by the flag: no other caller's switches are read here.
     const ownerTier2 = deps.tier2OwnerCatalog?.(source) ?? null;
     const tier2Reachable = deps.tier2GrantFilter?.(source);
     const registryEntries = deps.registry.list().filter(
@@ -3424,6 +3547,7 @@ export const createChatOrchestrator = (
     tool_name,
     arg_values: model_arg_values,
     round_index,
+    results_seen,
     picker_target,
     execution_source,
     contract_snapshot,
@@ -3467,15 +3591,20 @@ export const createChatOrchestrator = (
     // tier 3; no peer target can arrive now, so every dispatch resolves against
     // the local registry (plus the contract-derived raw ops).
     let rawOpEntry: ToolEntry | null = null;
-    const internalDispatchCtx = buildInternalDispatchCtx(
-      session_id,
-      turn_id,
-      execution_source,
-      contract_snapshot,
-      dispatch_depth,
-      turn_state,
-      time_zone,
-    );
+    /** The emails an AI automation's turn works; none for any other turn. */
+    const turnMail = aiAutomationOf(execution_source) !== undefined ? aiAutomationAttached.get(turn_id) ?? [] : [];
+    const internalDispatchCtx: ChatDispatchContext = {
+      ...buildInternalDispatchCtx(
+        session_id,
+        turn_id,
+        execution_source,
+        contract_snapshot,
+        dispatch_depth,
+        turn_state,
+        time_zone,
+      ),
+      ...(turnMail.length > 0 ? { ai_automation_mail: turnMail } : {}),
+    };
     const registryEntry = deps.registry.getByName(tool_name);
     if (registryEntry === null && deps.rawOpSource !== undefined) {
       rawOpEntry = (deps.rawOpSource(internalDispatchCtx.execution_source)
@@ -3543,10 +3672,12 @@ export const createChatOrchestrator = (
     }
 
     // ⛔ D-410 slice 3 — an AI automation's turn runs only its own tools, and reads only the email its host attached
-    // to the turn (`aiAutomationTurnAdmitsCall`): refused here, before any approval lookup, handler or gate, whoever
-    // asks for the call (the model, an opening read, a continuation).
+    // to the turn, with the earlier ones of its conversation that its sender already has (`aiAutomationTurnAdmitsCall`):
+    // refused here, before any approval lookup, handler or gate, whoever asks for the call (the model, an opening read,
+    // a continuation).
     if (aiAutomationOf(execution_source) !== undefined
-      && !aiAutomationTurnAdmitsCall(tool_name, model_arg_values, aiAutomationAttached.get(turn_id) ?? [])) {
+      && !aiAutomationTurnAdmitsCall(tool_name, model_arg_values, turnMail, execution_source,
+        (ref) => deps.aiAutomationReadsEarlier?.(turnMail, ref) === true)) {
       const result: ChatDispatchResult = {
         ok: false,
         reason: 'classification_blocked',
@@ -3597,6 +3728,38 @@ export const createChatOrchestrator = (
       }
     }
 
+    // ⛔ D-419 slice 3 — a goal's turn runs only what its owner lets the goal use (§5.8), read from its source and from the
+    // goal as it is now, and a goal's own tools run for its own turn alone. What the server settles in a call (an email's
+    // mailbox and the id that lets it go only once) is settled here, before its owner is asked.
+    const goalWake = goalWakeOf(execution_source);
+    const goalPrepared = await deps.goalTools?.()?.prepare({ source: execution_source, tool: tool_name, args: arg_values,
+      ...(results_seen !== undefined ? { seen: results_seen } : {}) })
+      ?? (goalWake === undefined ? undefined
+        : { ok: false as const, reason: 'classification_blocked' as const, detail: 'This server keeps no goals. Nothing was done.' });
+    /** Told to a goal's turn, which then goes on. */
+    const refuseGoalCall = async (reason: import('@recued/contracts').ChatDispatchReason, detail: string): Promise<ChatDispatchResult> => {
+      safeBroadcast(deps.broadcast, { kind: 'chat.tool_call_completed', session_id, turn_id, tool_name, tier, status: 'error', reason, detail });
+      await safeLogActivity(deps.auditLog, 'chat_tool_call', `${session_id}:${turn_id}:${tool_name}`, toolCallDetail({
+        channel: 'internal_function_call' satisfies ChatDispatchChannel, tier, status: 'error', reason,
+        ...(goalWake !== undefined ? { goal: goalWake.goal_id } : {}),
+      }));
+      return { ok: false, reason, detail };
+    };
+    if (goalPrepared?.ok === false) return refuseGoalCall(goalPrepared.reason, goalPrepared.detail);
+    if (goalPrepared?.args !== undefined) arg_values = goalPrepared.args;
+    /** A pack action's hold is raised at the catalog gate, so the goal is told from there. */
+    const goalAskFirst = goalWake === undefined ? undefined : {
+      before: async ({ run_id, name, args }: { readonly run_id: string; readonly name: string; readonly args: Record<string, unknown> }) => {
+        const kept = await deps.goalTools!()!.ask({ source: execution_source!, tool: tool_name, title: name, run_id, args });
+        return kept.ok ? { ok: true as const, rows: kept.why } : kept;
+      },
+      unasked: (run_id: string) => { deps.goalTools?.()?.unasked(execution_source!, run_id); },
+    };
+    /** What stays with its owner is done without asking them: a result on the goal, a task, the turn's end, and a recipe
+     *  proven to only read. */
+    const staysWithOwner = goalWake !== undefined && entry !== null
+      && ((goalPrepared?.ok === true && goalPrepared.reads === true) || !goalCallAsks(tool_name, entry.classification));
+
     // D-196 shared-turn hardening — a gateway meter is valid only on a
     // known, contract-bound customer-chat dispatch. Resolve this structural
     // authority before usage admission or actual tool work. With no meter,
@@ -3641,6 +3804,13 @@ export const createChatOrchestrator = (
     let ruledWrite = false;
     // D-410 slice 10 — set when, inside an AI automation, its cell let the call go: no person read it first (§5).
     let aiAutomationUnreviewed = false;
+    // 2026-12-25 — that call, as its automation's log knows it, for what it comes to.
+    let aiAutomationRun: AiAutomationRun | undefined;
+    const ranFor = (result: ChatDispatchResult): void => {
+      if (aiAutomationRun === undefined) return;
+      try { deps.aiAutomationRan?.({ ...aiAutomationRun, result }); }
+      catch (error) { console.warn(`[chat] what ${tool_name} came to was not logged for its AI automation`, error); }
+    };
     // D-348 §7.8 — the request's rule that stood in, by id, for an undo of the write to end.
     let chainedRuleId: string | undefined;
     // D-329 — the channels a hold raised in this dispatch went to (`holdProposal`).
@@ -3681,6 +3851,7 @@ export const createChatOrchestrator = (
           run_id,
           session_id,
           turn_id,
+          ...(internalDispatchCtx.time_zone !== undefined ? { time_zone: internalDispatchCtx.time_zone } : {}),
           execution_source: internalDispatchCtx.execution_source!,
           ...(internalDispatchCtx.contract_snapshot !== undefined
             ? { contract_snapshot: internalDispatchCtx.contract_snapshot }
@@ -3783,6 +3954,7 @@ export const createChatOrchestrator = (
       // worse, would ask before qualified-id SOURCE_MISMATCH validation. The
       // raw dispatcher validates the Source first, then owns the one approval.
       && rawOpEntry === null
+      && !staysWithOwner
       && (
         planApprovalModule.requiresPlanApproval(entry)
         // Classification may drift after the uncertain execution. The exact
@@ -3803,10 +3975,13 @@ export const createChatOrchestrator = (
         argsHash,
       );
       if (sameTurn && sameTurn.status === 'cancelled') {
+        // A newer version of the call, or no answer in time, ends a card too: those are not the owner's no.
+        const refused = sameTurn.hold?.replaced_at === undefined && sameTurn.hold?.lapsed_at === undefined;
         const result: ChatDispatchResult = {
           ok: false,
           reason: 'plan_cancelled',
-          detail: `plan_id=${sameTurn.plan_id}`,
+          // ⚠ Model-facing — see `chat-prompt-optimization-log.md`.
+          detail: `plan_id=${sameTurn.plan_id}${refused ? `. ${OWNER_SAID_NO} ${AFTER_OWNER_NO}` : ''}`,
         };
         safeBroadcast(deps.broadcast, {
           kind: 'chat.tool_call_completed',
@@ -3926,7 +4101,8 @@ export const createChatOrchestrator = (
           && (holdSource.channel === 'chat' || holdSource.channel === 'messenger')
           && executionSourceContractId(holdSource) === undefined)
           || (holdSource.channel === 'schedule' && holdSource.prompt_schedule !== undefined
-            && holdSource.contract_id === undefined));
+            && holdSource.contract_id === undefined)
+          || goalWake !== undefined);
       const sameTurnPending = sameTurn !== undefined && sameTurn.status === 'proposed';
       // D-329 — asked again in a later turn while its ask is still out, it is that ask: a
       // second one would reach every channel twice for one write.
@@ -3945,15 +4121,16 @@ export const createChatOrchestrator = (
       // D-329 §3.4 — a standing write rule the owner accepted stands in for the ask and
       // spends one use. Never while an ask for this very call is out: approving that one
       // later would run it a second time.
+      // D-419 slice 3 — nothing standing stands in for a goal's (§5.8): it asks every time.
       const ruledBy = approved === undefined && !sameTurnPending && pendingHeld === undefined
-        && holdsTier1 && !needsFreshApproval && tier1Grid === undefined
+        && holdsTier1 && !needsFreshApproval && tier1Grid === undefined && goalWake === undefined
         ? deps.useWriteRule?.(holdSource!, tool_name, arg_values)
         : undefined;
       // D-341 slice B3 — a scheduled prompt's own pre-approval, when no write rule stood in: under
       // the same conditions, so it is never spent beside an ask still out for this very call. It
       // audits its own use (`trigger_preapproval_used`).
       const preapprovedBy = ruledBy === undefined && approved === undefined && !sameTurnPending
-        && pendingHeld === undefined && holdsTier1 && !needsFreshApproval && tier1Grid === undefined
+        && pendingHeld === undefined && holdsTier1 && !needsFreshApproval && tier1Grid === undefined && goalWake === undefined
         ? deps.useTriggerPreapproval?.(holdSource!, tool_name, arg_values)
         : undefined;
       // D-348 slice 4 — the rule the owner accepted for this turn's request, when the write is on
@@ -3961,7 +4138,7 @@ export const createChatOrchestrator = (
       // has a request (a scheduled prompt's and an AI app's have none).
       const chainedBy = ruledBy === undefined && preapprovedBy === undefined && approved === undefined
         && !sameTurnPending && pendingHeld === undefined && holdsTier1 && !needsFreshApproval
-        && tier1Grid === undefined
+        && tier1Grid === undefined && goalWake === undefined
         ? useChainRuleForTier1(deps.chainRules?.(), turn_state, tool_name, arg_values, now())
         : undefined;
       // D-410 slice 10 — past one of its limits, what an automation's cell would let go waits for the owner (§4, §5;
@@ -4062,6 +4239,7 @@ export const createChatOrchestrator = (
         ruledWrite = true;
         aiAutomationUnreviewed = true;
         logAutomationAction(tier1Grid, undefined);
+        aiAutomationRun = { source: holdSource!, turn_id, tool_name, args_hash: planApprovalModule.computePlanArgsHash(arg_values) };
       } else if (chainedBy !== undefined) {
         // The rule the owner accepted for this request is the yes.
         ruledWrite = true;
@@ -4132,7 +4310,12 @@ export const createChatOrchestrator = (
         // spent (consumed / TTL-expired) approval: that grant is
         // used up, so this dispatch is a new ask, not a re-emit.
         const reEmit = sameTurnPending ? sameTurn : pendingHeld;
+        // D-419 slice 3 — a goal's write that nothing can hold for its owner is not done, nor left as a card that only a
+        // message of theirs in the goal's Chat could run.
+        if (goalWake !== undefined && !holdsTier1) return refuseGoalCall('capacity_gap', 'The user cannot be asked for this here. Give it to them as a task instead.');
         let heldNotices: import('@recued/contracts').HeldCallNotices | undefined;
+        /** What a goal's ask says it is for, once the goal keeps it. */
+        let goalAsk: { readonly run_id: string; readonly why: readonly import('@recued/contracts').AiAutomationAskRow[] } | undefined;
         let proposal =
           reEmit ??
           planApprovalModule.buildPlanProposal({
@@ -4187,7 +4370,7 @@ export const createChatOrchestrator = (
             let alwaysAllow: { readonly label: string; readonly note: string } | undefined;
             try {
               // D-410 slice 1a — inside an AI automation nothing stands in, so nothing standing is offered.
-              alwaysAllow = tier1Grid === undefined ? deps.holdAlwaysAllow?.(holdSource!, tool_name, arg_values) : undefined;
+              alwaysAllow = tier1Grid === undefined && goalWake === undefined ? deps.holdAlwaysAllow?.(holdSource!, tool_name, arg_values) : undefined;
             } catch {
               alwaysAllow = undefined; // the ask still offers it; the card says yes once
             }
@@ -4199,6 +4382,15 @@ export const createChatOrchestrator = (
               },
               ...(editable !== undefined ? { editable_args: editable } : {}),
             };
+          }
+          // D-419 slice 3 — kept with the goal under the run that will hold it, before its owner can answer; and not asked
+          // at all when it goes around an approval that waits, or a "no" (§5.11).
+          if (goalWake !== undefined && proposal.hold !== undefined) {
+            const { run_id } = proposal.hold;
+            const kept = await deps.goalTools!()!.ask({ source: holdSource!, tool: tool_name, args: arg_values as Record<string, unknown>,
+              title: tier1CallTitle(tool_name, arg_values, proposal.value_labels) ?? 'Something for this goal', run_id });
+            if (!kept.ok) return refuseGoalCall('classification_blocked', kept.detail);
+            goalAsk = { run_id, why: kept.why };
           }
           await deps.planApprovalStore.put(proposal);
           void safeLogActivity(
@@ -4224,6 +4416,8 @@ export const createChatOrchestrator = (
               ai_automation_rows: aiAutomationAskRows(tier1Grid.grid, { inCase: aiAutomationOf(holdSource)?.case_id !== undefined }),
               // D-410 slice 4b — and whose call it is, and the case it is in, by name.
               ...aiAutomationNamesFor(tier1Grid.grid.automation_id, session_id),
+            } : goalAsk !== undefined ? {
+              ...(goalPrepared?.ok === true && goalPrepared.rows !== undefined ? { held_details: goalPrepared.rows } : {}), ai_automation_rows: goalAsk.why,
             } : undefined;
             // D-410 slice 10 — a call waiting past its automation's limits joins the automation's batch: one ask an
             // hour for them all, the first of its hour asking on its own (§4, §5).
@@ -4248,11 +4442,26 @@ export const createChatOrchestrator = (
             const forItsTime = keeps && itsTime !== undefined && keepForItsTime !== undefined
               ? (hold: DeferredHold) => keepForItsTime(itsTime, { ...hold, tool_name, call_key: tier1CallKey })
               : undefined;
+            // D-410 §15.5 (2026-12-17) — told before its ask goes, which is before its log entry: a messenger's ask
+            // reads its kind from this. A note that fails costs the line, never the hold.
+            if (tier1Grid?.grid !== undefined && holdSource !== undefined && deps.aiAutomationNoteHold !== undefined) {
+              try {
+                deps.aiAutomationNoteHold({ source: holdSource, tool_name, grid: tier1Grid.grid, hold_run_id: run_id });
+              } catch (error) {
+                console.warn(`[chat] ${tool_name}'s hold was not noted for its AI automation`, error);
+              }
+            }
             proposal = await holdProposal(proposal, run_id, forItsTime ?? (tier1Gather
               ? (hold) => deferToRound(turn_state, { ...hold, tool_name, call_key: tier1CallKey, args: arg_values })
               : pastLimitOf !== undefined && keepPastLimit !== undefined
                 ? (hold) => keepPastLimit(pastLimitOf, { ...hold, tool_name, call_key: tier1CallKey })
                 : undefined), automationAsk, forItsTime !== undefined);
+            // D-419 slice 3 — an ask that could not go out is none: the goal forgets it, and its card goes.
+            if (goalAsk !== undefined && proposal.hold === undefined) {
+              deps.goalTools?.()?.unasked(holdSource!, goalAsk.run_id);
+              try { await deps.planApprovalStore.resolve?.(proposal.plan_id, 'cancelled', now()); } catch { /* its card expires by itself */ }
+              return refuseGoalCall('capacity_gap', 'The user could not be asked just now. Try once more in a later turn.');
+            }
             // D-410 slice 4a — an AI automation's ask, into its log once its hold is out: its answer settles it.
             if (tier1Grid !== undefined && proposal.hold?.run_id === run_id) {
               logAutomationAction(tier1Grid, { hold_run_id: run_id, args_hash: proposal.args_hash });
@@ -4300,6 +4509,8 @@ export const createChatOrchestrator = (
         const heldDetail = (channels: readonly string[]): string => {
           const elsewhere = approvalElsewhereMessage(channels, approvalChannelOf(internalDispatchCtx.execution_source));
           const where = elsewhere !== undefined ? ` ${elsewhere}` : '';
+          // D-419 slice 3 — a goal's turn does not wait for its owner's answer, and the next one is told it (§5.6).
+          if (goalWake !== undefined) return `${GOAL_ASKED_DETAIL}${told}`;
           return `plan_id=${proposal.plan_id}. ${conversationCarriesOn(internalDispatchCtx.execution_source)
             ? HELD_WRITE_CARRIES_ON_DETAIL : HELD_WRITE_AWAITING_DETAIL}${where}${told}`;
         };
@@ -4432,7 +4643,8 @@ export const createChatOrchestrator = (
       ?? buildChatExecutionSource(session_id, turn_id);
     // Persist before crossing the tool boundary. A failed start write refuses
     // dispatch; a reconnect must never lose a call that actually started.
-    const durableOwnerConversation = (source.channel === 'chat'
+    // D-419 slice 3 — a goal's own Chat keeps its turns' calls too: it is what each wake did, for its owner to read.
+    const durableOwnerConversation = goalWake !== undefined || (source.channel === 'chat'
       && source.actor === 'user_self' && source.contract_id === undefined)
       || (source.channel === 'schedule' && source.prompt_schedule !== undefined
         && source.contract_id === undefined);
@@ -4440,7 +4652,9 @@ export const createChatOrchestrator = (
       && 'chat_session_id' in source && source.chat_session_id === session_id
       && deps.chatStore.getSession(session_id) !== null
       ? deps.chatStore.toolCalls : undefined;
-    const candidates = () => durableOwnerConversation ? get_retained_candidates?.() ?? [] : [];
+    // None beside a row the owner's recall does not read: `appendMessage` refuses it, so a goal's turn that had read an
+    // email or found a contact could make no call after it (D-419 slice 3, live 2026-12-22).
+    const candidates = () => recallCandidatesFor(source, get_retained_candidates?.() ?? []);
     // The installed recipe the call names, on its line while it runs and on its record (Live control).
     const recipe_name = calledRecipeTitle(deps.recipeTitle, { tool_name, tier, args: arg_values });
     const callStartedAt = now();
@@ -4456,6 +4670,8 @@ export const createChatOrchestrator = (
         retained_alias_candidates: candidates(),
       }) : undefined;
     } catch (error) {
+      // Its caller hears only that it failed.
+      console.error(`[chat] ${tool_name} was not called: its record could not be written`, error);
       await releaseLlmGatewayToolUsage();
       await savePlanExecution({ status: 'failed', turn_id,
         reason: 'execution_error' });
@@ -4478,6 +4694,11 @@ export const createChatOrchestrator = (
       // And the request it was made for, whichever permission let it through: its undo resets that.
       if (ruledReview !== undefined) noteChainUnheld(deps.chainEvidence?.(), turn_state, { ref: callMessageId, session_id, at: now() });
     }
+    // What a failed call that only looks something up says of itself: it changed nothing, so its answer needs no notice, and
+    // a scheduled prompt that went on and answered is finished. The turn cannot tell one of a pack or a recipe by its name.
+    const onlyReadMark = async (): Promise<{ only_read?: true }> =>
+      entry?.classification === 'read' || await calledRecipeOnlyReads(deps.recipeOnlyReads, { tool_name, tier, args: arg_values })
+        ? { only_read: true } : {};
     const saveOutcome = async (outcome: ChatDispatchResult): Promise<void> => {
       if (!durableCalls || !callMessageId) return;
       // Keep the origin even if the result write fails, so turn-end can retry
@@ -4491,12 +4712,12 @@ export const createChatOrchestrator = (
         await deps.chatStore.appendMessage({
           id: `${callMessageId}:result`, session_id, turn_id, role: 'tool',
           pair_id: durableCalls.get(callMessageId)?.run_id ?? callMessageId,
-          content: renderToolRow(tool_name, undefined, outcome),
+          content: renderToolRow(tool_name, undefined, resultForRow(outcome)),
           target_server: picker_target, picker_at_send: buildPickerAtSend(picker_target),
           model_used: { provider: 'recued', model_id: 'tool-call' },
-          execution_source: source, ts: now(), source_lifecycle: 'pending',
-          tool_call_settlements: [{ message_id: callMessageId,
-            state: outcome.ok && !outcome.run_failed ? 'succeeded' : 'failed' }],
+          // A row the owner's recall reads waits for its turn's end; any other (a goal's) has nothing to wait for.
+          execution_source: source, ts: now(), source_lifecycle: recallReads(source) ? 'pending' : 'finalized',
+          tool_call_settlements: [toolCallSettlement(callMessageId, outcome)],
         });
       }
       safeBroadcast(deps.broadcast, { kind: 'chat.session_changed', session_id,
@@ -4545,7 +4766,7 @@ export const createChatOrchestrator = (
           },
         }, () => rawOpEntry !== null
           ? deps.rawOpDispatch !== undefined
-            ? deps.rawOpDispatch(tool_name, arg_values, internalDispatchCtx!)
+            ? deps.rawOpDispatch(tool_name, arg_values, internalDispatchCtx!, ...(goalAskFirst !== undefined ? [{ askFirst: goalAskFirst }] : []))
             : Promise.resolve({
                 ok: false as const,
                 reason: 'execution_error' as const,
@@ -4576,7 +4797,8 @@ export const createChatOrchestrator = (
       );
     } catch (e) {
       const failure: ChatDispatchResult = { ok: false, reason: 'execution_error',
-        detail: e instanceof Error ? e.message : String(e) };
+        detail: e instanceof Error ? e.message : String(e), ...await onlyReadMark() };
+      ranFor(failure);
       try { await saveOutcome(failure); }
       catch (error) { failedOutcomeWrite(error); }
       await releaseLlmGatewayToolUsage();
@@ -4606,7 +4828,8 @@ export const createChatOrchestrator = (
         ? rememberChatToolCallFailure(e, failure) : e;
     }
     const durationMs = now() - startedAt;
-    result = { ...result };
+    ranFor(result);
+    if ((!result.ok || result.run_failed !== undefined) && !isNonTerminalToolResult(result)) result = { ...result, ...await onlyReadMark() };
     try { await saveOutcome(result); }
     catch (error) { failedOutcomeWrite(error); }
     // D-337 — a run held where no tool-call row is kept is watched instead, so it is found
@@ -4643,6 +4866,9 @@ export const createChatOrchestrator = (
     // `dispatchToolToPeer`.
     const runAddress =
       result.run_id !== undefined ? { run_id: result.run_id } : {};
+    // 2026-12-25 — the call's own record, which says how it ended: one held here logs `ok` now, whatever the owner's
+    // answer will be. Read by the learner (`execution-case-compiler.ts`).
+    const callAddress = callMessageId !== undefined ? { call_id: callMessageId } : {};
     if (result.ok) {
       // D-182 — a recipe run that FAILED (not held for approval) reads as an ERROR
       // row in the user's activity, even though the model-facing result stays
@@ -4710,17 +4936,19 @@ export const createChatOrchestrator = (
           tier,
           status: result.run_failed ? 'error' : 'ok',
           duration_ms: durationMs,
+          ...callAddress,
         }),
       );
       if (result.run_held || result.run_failed) await releaseLlmGatewayToolUsage();
       else await recordLlmGatewayToolUsage();
       return result;
     }
+    const ownerDetail = result.app_error ?? result.detail;
     await savePlanExecution({
       status: 'failed',
       turn_id,
       reason: result.reason,
-      ...(result.detail !== undefined ? { detail: result.detail } : {}),
+      ...(ownerDetail !== undefined ? { detail: ownerDetail } : {}),
       ...runAddress,
     });
     safeBroadcast(deps.broadcast, {
@@ -4731,7 +4959,7 @@ export const createChatOrchestrator = (
       tier,
       status: 'error',
       reason: result.reason,
-      ...(result.detail ? { detail: result.detail } : {}),
+      ...(ownerDetail ? { detail: ownerDetail } : {}),
       ...runAddress,
       ...(consumedPlanId !== undefined ? { plan_id: consumedPlanId } : {}),
       ...(confirmedLocalExecution ? { plan_execution: confirmedLocalExecution } : {}),
@@ -4746,6 +4974,7 @@ export const createChatOrchestrator = (
         status: 'error',
         reason: result.reason,
         duration_ms: durationMs,
+        ...callAddress,
       }),
     );
     await releaseLlmGatewayToolUsage();
@@ -4814,6 +5043,9 @@ export const createChatOrchestrator = (
     /** D-348 — the owner's own words, for a turn they opened (not a continuation, not a scheduled
      *  prompt): the request the turn's held calls are learned under. */
     readonly owner_words?: string;
+    readonly automation_reply?: string;
+    /** Explicit reply or the immediately preceding answer. For read-only context only. */
+    readonly automation_context?: string;
     readonly connected_pdf?: ConnectedPdfContext;
     /** 2026-11-21 — the answer before this turn's message stopped at its round limit (`BuiltChatTail`). */
     readonly previous_turn_reached_round_limit?: true;
@@ -4836,6 +5068,8 @@ export const createChatOrchestrator = (
     readonly calendar_refs?: readonly ChatCalendarRef[];
     /** D-337 — the answered calls the turn opens holding. */
     readonly held_results?: ReadonlyArray<ChatPriorToolCall>;
+    /** With `held_results`: whether they answer calls of one request (`ChatTurnInput.held_several_requests`). */
+    readonly carried_on?: SpanCarriedOn;
     /** D-337 — told once, before the turn's first tool call (`ChatTurnInput.held_acted`). */
     readonly on_first_dispatch?: () => void;
     /** D-337 slice M — awaited before each tool call: a quiet try again writes its record before
@@ -4860,6 +5094,9 @@ export const createChatOrchestrator = (
     readonly dispatch_depth: number;
     readonly content_parts: readonly ContentPromptPart[];
     readonly attachment_refs?: readonly { file_ref: string; filename: string }[];
+    /** D-417 (F3) — the stored files the turn's message carries, looked up before its first round unless the owner
+     *  uploaded them (`pickedFileReads`). Absent for a recording whose words are the message. */
+    readonly attached_files?: readonly AttachedFile[];
     /** D-213 — exact source rows already represented in the live prompt. */
     readonly visible_recall_item_ids?: readonly string[];
     readonly model_layer: ChatModelRoutingLayer;
@@ -4898,14 +5135,20 @@ export const createChatOrchestrator = (
     // runs — the provider's count of its calls, an input it accepted — applies
     // within it (2026-11-20). Absent dep or an unknown window yields
     // `undefined` — today's behaviour exactly.
-    const resolveTurnInputTokenBudget = (): number | undefined =>
-      deps.resolveInputTokenBudget?.({
-        layer: params.model_layer,
-        ...(params.model_hint !== undefined ? { hint: params.model_hint } : {}),
-        ...(params.model_source_id !== undefined
-          ? { source_id: params.model_source_id }
-          : {}),
-      });
+    const goalWake = goalWakeOf(params.execution_source);
+    const accountPool = goalWake?.account_pool === true || (params.execution_source.channel === 'schedule'
+      && params.execution_source.prompt_schedule?.account_pool === true);
+    const budgetRoute = {
+      ...(accountPool ? { account_pool: true as const } : {}),
+      layer: params.model_layer,
+      ...(params.model_hint !== undefined ? { hint: params.model_hint } : {}),
+      ...(params.model_source_id !== undefined
+        ? { source_id: params.model_source_id }
+        : {}),
+    };
+    const resolveTurnInputTokenBudget = (): number | undefined => deps.resolveInputTokenBudget?.(budgetRoute);
+    // 2026-12-21 — and the budget a fold's own call is held to, for the same route.
+    const resolveTurnBriefTokenBudget = (): number | undefined => deps.resolveBriefTokenBudget?.(budgetRoute);
     const chatInputTokenBudget = resolveTurnInputTokenBudget();
     const streamState = new Map<string, unknown>();
     if (params.connected_pdf) streamState.set(CONNECTED_PDF_TURN_KEY, params.connected_pdf);
@@ -4923,6 +5166,7 @@ export const createChatOrchestrator = (
     if (params.continuation_of_turn_id !== undefined) {
       streamState.set(SPAN_ANCHOR_EXPLICIT_CONTINUATION_STATE_KEY, {
         origin_turn_id: params.continuation_of_turn_id,
+        ...(params.carried_on !== undefined ? { carried_on: params.carried_on } : {}),
       });
     }
     // D-348 — the request this turn is part of, for the calls it holds to be learned with: the
@@ -5055,7 +5299,9 @@ export const createChatOrchestrator = (
       // single boundary (it is enumerated in `uniformContentScanDataFields`), so
       // a term the ledger knows renders as the SAME alias here and in
       // `user_message` — the model can still join them, and no raw name ships.
-      const indexContext = deps.buildIndexContext
+      // D-419 slice 3 — never for a goal's turn: the probe reads every store of the owner's, and the goal only what they
+      // let it use. It starts from its record.
+      const indexContext = deps.buildIndexContext && goalWake === undefined
         ? await deps.buildIndexContext(
             content.user_message,
             buildInternalDispatchCtx(
@@ -5095,7 +5341,8 @@ export const createChatOrchestrator = (
         : null;
       // D-337 §7.10 — calls no model was told of (their continuation's model did not answer): this
       // turn carries them, first among its opening calls, and its note says why they are there.
-      const carried = await deps.carriedHeldResults?.(session_id).catch(() => undefined);
+      // D-419 slice 3 — a goal's turn is told what came of its asks by its record, and by nothing else.
+      const carried = goalWake !== undefined ? undefined : await deps.carriedHeldResults?.(session_id).catch(() => undefined);
       // D-335 slice AK — the pages the owner's request names, read before its first round as
       // browser-use opens its task's address before its first step, when the read asks nothing
       // (`chat-named-pages.ts`): the turn reads them as calls of its own, and is told they are there.
@@ -5115,9 +5362,16 @@ export const createChatOrchestrator = (
       }
       // D-406 — the emails the owner picked for this message, read with mail.read before the first round as
       // calls of the turn's own (`chat-picked-mail.ts`), on the owner's own chat turn that opened with them.
-      const pickedMail: PickedMailRead[] = pickedMailReads({ ...params, picker_target });
+      const ownMail: PickedMailRead[] = pickedMailReads({ ...params, picker_target });
+      // D-410 §6 — a case's turn opens the email its own answers too, when it may read that one: "Tuesday is fine" says
+      // nothing without what was offered, and left to open it, the AI answered without it in 1 turn of 4 (2026-12-25).
+      const answeredMail = aiAutomationOf(params.execution_source) !== undefined && ownMail.length > 0
+        ? deps.aiAutomationAnsweredEmail?.(ownMail) : undefined;
+      const pickedMail: PickedMailRead[] = answeredMail === undefined ? ownMail : [...ownMail, answeredMail];
       // D-406 (Q4) — and the calendar events, each with calendar.search by its record id.
       const pickedEvents: PickedCalendarRead[] = pickedCalendarReads({ ...params, picker_target });
+      // D-417 (F3) — and the files the message carries, each looked up with file.search by its id.
+      const pickedFiles = pickedFileReads({ ...params, picker_target });
       // A branch reads the threads its original Chat links (`linkedMailThroughBranches`).
       const readLinkedMail = ownerDirectTurn && params.held_results === undefined && deps.resolveLinkedMailThreads
         ? await linkedMailThroughBranches(deps.resolveLinkedMailThreads,
@@ -5132,17 +5386,19 @@ export const createChatOrchestrator = (
         if (lastAnswerAt !== undefined) streamState.set(LINKED_MAIL_LAST_ANSWER_STATE_KEY, lastAnswerAt);
       }
       const inFlightContext = [
-        deps.buildInFlightContext?.(params.execution_source, carried?.run_ids),
+        goalWake !== undefined ? undefined : deps.buildInFlightContext?.(params.execution_source, carried?.run_ids),
         carried !== undefined ? CARRIED_HELD_RESULTS_NOTE : undefined,
         namedPages.length > 0 ? NAMED_PAGES_NOTE : undefined,
         pickedMail.length > 0
-          ? (aiAutomationOf(params.execution_source) !== undefined ? aiAutomationMailNote : pickedMailNote)(pickedMail.length)
+          ? (aiAutomationOf(params.execution_source) !== undefined ? aiAutomationMailNote(ownMail.length, answeredMail !== undefined)
+            : pickedMailNote(pickedMail.length))
           : undefined,
         pickedEvents.length > 0 ? pickedCalendarNote(pickedEvents.length) : undefined,
+        pickedFiles.length > 0 ? pickedFileNote(pickedFiles.length, params.attached_files?.length ?? pickedFiles.length) : undefined,
         readLinkedMail ? LINKED_MAIL_THREADS_NOTE : undefined,
       ].filter((part): part is string => part !== undefined && part.length > 0).join('\n') || undefined;
       const openingHeld = [...(params.held_results ?? []), ...(carried?.calls ?? [])];
-      const priorToolPointers = await deps.buildPriorToolPointers?.(
+      const priorToolPointers = goalWake !== undefined ? undefined : await deps.buildPriorToolPointers?.(
         params.execution_source,
         params.session_id,
         params.turn_id,
@@ -5193,18 +5449,22 @@ export const createChatOrchestrator = (
       // D-410 slice 3 — an AI automation's turn is offered its own tools alone (§7); its dispatch refuses the rest.
       // Slice 4a — with the tools only an automation has (`case.reply`), which no registry list shows: they are
       // offered here, to an automation's own turn, and only once its case can fill them in.
-      const surfaceCatalogTools = aiAutomationOf(params.execution_source) !== undefined
+      const listed = (entry: ToolEntry): ChatMainTurnTool => ({
+        recipe_slug: entry.name, args_schema: entry.arg_schema, ...(entry.description ? { description: entry.description } : {}),
+      });
+      const surfaceCatalogTools = goalWake !== undefined
+        // D-419 slice 3 — a goal's turn is offered its own tools and what its owner let it use; its dispatch refuses the
+        // rest (§5.8).
+        ? goalTurnTools(goalWake, entriesOfTurn(), (tool) => deps.goalTools?.()?.reads(goalWake, tool) === true).map(listed)
+        : aiAutomationOf(params.execution_source) !== undefined
         ? [
-          ...catalogTools.filter((tool) => AI_AUTOMATION_TURN_TOOLS.has(tool.recipe_slug)),
+          ...catalogTools.filter((tool) => AI_AUTOMATION_TURN_TOOLS.has(tool.recipe_slug)
+            && aiAutomationTurnAdmitsCall(tool.recipe_slug, {}, [], params.execution_source)),
           ...(isAiAutomationTurnCall(params.execution_source) && deps.aiAutomationPrepareCall !== undefined
             // D-410 slice 6 — the case's lookup only when its reach allows one, naming those alone (§6).
             ? aiAutomationOnlyToolEntriesFor(params.execution_source)
               .filter((entry) => !catalogTools.some((tool) => tool.recipe_slug === entry.name))
-              .map((entry): ChatMainTurnTool => ({
-                recipe_slug: entry.name,
-                args_schema: entry.arg_schema,
-                ...(entry.description ? { description: entry.description } : {}),
-              }))
+              .map(listed)
             : []),
         ]
         : directOwnerRecallSurface
@@ -5245,7 +5505,7 @@ export const createChatOrchestrator = (
       let toolkitListed = 0;
       // D-410 slice 6 — never for an AI automation's turn, which reads only its reach and could run none of them (§6).
       if (perTurnProjection.mode !== 'full' && deps.browserBridgeConnected?.() === true
-        && aiAutomationOf(params.execution_source) === undefined) {
+        && aiAutomationOf(params.execution_source) === undefined && goalWake === undefined) {
         try {
           const entries = entriesOfTurn();
           const names = entries.filter((entry) => entry.tier === 2 && BROWSER_TOOLKIT_LISTED.some((slug) =>
@@ -5261,7 +5521,7 @@ export const createChatOrchestrator = (
       // D-345 slice D — a request that names a web address lists the HTTP Toolkit in full, Bridge or not.
       let httpToolkitListed = 0;
       if (perTurnProjection.mode !== 'full' && namedPageAddresses(content.user_message).length > 0
-        && aiAutomationOf(params.execution_source) === undefined) {
+        && aiAutomationOf(params.execution_source) === undefined && goalWake === undefined) {
         try {
           const entries = entriesOfTurn();
           const names = entries.filter((entry) => entry.tier === 2 && HTTP_TOOLKIT_LISTED.some((slug) =>
@@ -5280,6 +5540,15 @@ export const createChatOrchestrator = (
       //   day and look up at most two things. Dispatch stays the authority, as for a read-only turn.
       const runTools = deps.getSituationAccess?.()?.runTools?.(params.execution_source);
       if (runTools !== undefined) availableTools = availableTools.filter((tool) => runTools.has(tool.recipe_slug));
+      const oneMeeting = pickedEvents.length === 1 && params.calendar_refs?.length === 1 && !params.mail_refs?.length;
+      const oneSentMail = pickedMail.length === 1 && params.mail_refs?.length === 1;
+      const proposalOwner = ownerOrdinaryTurn && runTools === undefined
+        && (oneMeeting || ((oneSentMail || !params.mail_refs?.length) && !params.calendar_refs?.length)) && !params.attachment_refs?.length
+        && !params.held_results && params.owner_words && (deps.automationRequests?.()?.canPropose(oneMeeting ? 'meeting' : oneSentMail ? 'reply' : 'task')
+          || (oneMeeting && deps.automationRequests?.()?.canPropose('protection')))
+        && availableTools.some(tool => tool.recipe_slug === (oneMeeting ? 'calendar.search' : oneSentMail ? 'mail.read' : 'work.read')) ? params.owner_words : undefined;
+      if (proposalOwner) availableTools = [...availableTools, oneMeeting ? meetingProposalTool : oneSentMail ? replyProposalTool
+        : deps.automationRequests?.()?.taskProposalTool?.(proposalOwner) ?? proposalTool];
 
       // ENACT (N.9) the PII egress plan (read above): wrap `executeAiCall` so
       // every outbound packet is aliased (incl. the tool loop's per-reinvoke
@@ -5309,7 +5578,9 @@ export const createChatOrchestrator = (
               };
               const source = params.execution_source;
               return deps.executeAiCall!(manifest, input, { ...opts,
-                budget_kind: source.channel === 'schedule' && source.prompt_schedule ? 'scheduled_prompt' : 'chat',
+                ...(accountPool ? { account_pool: true as const } : {}),
+                // D-419 slice 3 — a goal's turns are counted with the scheduled prompts': what runs with nobody there.
+                budget_kind: (source.channel === 'schedule' && source.prompt_schedule) || goalWakeOf(source) !== undefined ? 'scheduled_prompt' : 'chat',
               });
             };
       const executeAiCallForTurn =
@@ -5428,6 +5699,9 @@ export const createChatOrchestrator = (
       // 2026-12-12 (D-342 §68; the owner: "5 min for a call") — and says when each model call starts: a call writes no row
       //   until it answers, and what waits for the run counts one in progress.
       const noteModelCall = deps.getSituationAccess?.()?.runModelCall?.(params.execution_source);
+      // 2026-12-24 (D-347 §17) — what it opens with and leaves: in "Your day", nothing of a day that is over.
+      const notes = notesOf(session_id, { closing: params.closing_statements, time_zone: params.time_zone,
+        carries_on: params.held_results !== undefined || params.continuation_of_turn_id !== undefined });
       // D-344 slice C — the turn's model reaches the model calls of the recipes it runs, preferred.
       const result = await withChatModelChoice(chatModelChoiceOf(params.model_layer, params.model_source_id), () => runChatTurn(
         {
@@ -5455,6 +5729,7 @@ export const createChatOrchestrator = (
           ...(namedPages.length > 0 ? { named_pages: namedPages } : {}),
           ...(pickedMail.length > 0 ? { picked_mail: pickedMail } : {}),
           ...(pickedEvents.length > 0 ? { picked_events: pickedEvents } : {}),
+          ...(pickedFiles.length > 0 ? { picked_files: pickedFiles } : {}),
           ...(offersMailReplyDraft ? { mail_reply_draft_offer: true as const } : {}),
           ...(picker_target === 'self' && params.mail_work === undefined
             && params.execution_source.channel === 'chat' && params.execution_source.actor === 'user_self'
@@ -5463,7 +5738,10 @@ export const createChatOrchestrator = (
           ...(toolRoundCap !== undefined ? { tool_round_cap: toolRoundCap } : {}),
           // D-410 slice 3 — an AI automation's case carries nothing of the Chat it runs in either: not the owner's
           //   earlier statements, not the rolling brief (§15.1). Skipping the tail alone left both.
-          ...(aiAutomationOf(params.execution_source) !== undefined
+          // D-419 slice 3 — nor a goal's turn: it starts from the goal's record, which is its first call.
+          // ⛔ Not the turn that looks something up for it, which is given its question and nothing of the goal's.
+          ...(goalWake !== undefined && goalWake.looks_up !== true ? { opening_calls: [{ tool: GOAL_RECORD_TOOL, args: {} }] } : {}),
+          ...(aiAutomationOf(params.execution_source) !== undefined || goalWake !== undefined
             || deps.getSituationAccess?.()?.runStartsFresh?.(params.execution_source) === true ? { fresh_context: true as const } : {}),
           ...(notePauseWait !== undefined ? { waits_out_source_pause: true as const } : {}),
           ...(params.previous_turn_reached_round_limit ? { previous_turn_reached_round_limit: true as const } : {}),
@@ -5514,7 +5792,10 @@ export const createChatOrchestrator = (
           // `perTurnProjection` object that fed the catalog build → presentation
           // + guidance agree by construction. Thinning modes append their own
           // guidance; full leaves the baseline prompt byte-identical.
-          catalog_mode: perTurnProjection.mode,
+          // D-419 slice 3 — a goal's list is whole, or says itself how to look the rest up. D-410 — nor is there more to
+          // find for an AI automation's turn: it has its own tools alone, and a search is refused (told of one until
+          // 2026-12-25, it spent a round on it in 1 turn of 5).
+          catalog_mode: goalWake !== undefined || aiAutomationOf(params.execution_source) !== undefined ? 'full' : perTurnProjection.mode,
           model_layer: params.model_layer,
           ...(params.model_hint ? { model_hint: params.model_hint } : {}),
           ...(params.model_source_id
@@ -5533,8 +5814,12 @@ export const createChatOrchestrator = (
         {
           ...(executeAiCallForTurn ? { executeAiCall: executeAiCallForTurn } : {}),
           registry: deps.registry,
+          // D-419 slice 3 — its own tool ends a goal's turn, once what else its round called is done.
+          ...(goalWake !== undefined ? { endedByTool: () => deps.goalTools?.()?.ended(params.execution_source) } : {}),
           ...(modelCallWatch !== undefined ? { watchModelCall: (started: number) => modelCallWatch.start(session_id, started) } : {}),
           ...(deps.recipeTitle ? { recipeTitle: deps.recipeTitle } : {}),
+          ...(deps.checkMessage ? { checkMessage: deps.checkMessage } : {}),
+          ...(deps.titleLabels ? { titleLabels: deps.titleLabels } : {}),
           ...(deps.recipeActsInBrowser ? { recipeActsInBrowser: deps.recipeActsInBrowser } : {}),
           ...(params.assert_active ? { assertActive: params.assert_active } : {}),
           ...(notePauseWait !== undefined ? { onSourcePauseWait: (until: number) => notePauseWait(turn_id, until) } : {}),
@@ -5663,28 +5948,30 @@ export const createChatOrchestrator = (
           //   than carrying a shape the merge cannot reason about.
           briefStore: {
             read: async (sid) => {
-              const json = await deps.chatStore.readSessionBrief(sid);
+              const json = await notes.readSessionBrief(sid);
               if (json === null) return null;
               try { return parseStoredBrief(JSON.parse(json)); } catch { return null; }
             },
             write: async (sid, brief) => {
-              await deps.chatStore.writeSessionBrief(sid, JSON.stringify(brief));
+              await notes.writeSessionBrief(sid, JSON.stringify(brief));
             },
             clear: (sid) => { deps.chatStore.deleteSessionBrief(sid); },
+            // 2026-12-24 (D-347 §18) — "Your day", whose note goes once its day is recorded (§17).
+            ...(notes.overAt !== undefined ? { ends_with_its_day: true as const } : {}),
           },
           // D-347 — a turn's results kept raw for the next turns, beside the brief. A store that
           //   predates it has none, and its turns close with a fold as before.
-          ...(deps.chatStore.readSessionCarry && deps.chatStore.writeSessionCarry && deps.chatStore.deleteSessionCarry
+          ...(notes.readSessionCarry && notes.writeSessionCarry && notes.deleteSessionCarry
             ? { carryStore: {
                 read: async (sid: string): Promise<readonly ChatPriorToolCall[]> => {
-                  const json = await deps.chatStore.readSessionCarry!(sid);
+                  const json = await notes.readSessionCarry!(sid);
                   if (json === null) return [];
                   try { return parseStoredCarry(JSON.parse(json)); } catch { return []; }
                 },
                 write: async (sid: string, calls: readonly ChatPriorToolCall[]): Promise<void> => {
-                  await deps.chatStore.writeSessionCarry!(sid, JSON.stringify(calls));
+                  await notes.writeSessionCarry!(sid, JSON.stringify(calls));
                 },
-                clear: (sid: string): void => { deps.chatStore.deleteSessionCarry!(sid); },
+                clear: (sid: string): void => { notes.deleteSessionCarry!(sid); },
               } }
             : {}),
           // D-347 follow-up 3 — the owner's waiting statements, rebuilt after a restart from when a fold
@@ -5692,7 +5979,21 @@ export const createChatOrchestrator = (
           ...(deps.chatStore.readStatementsFoldedAt && deps.chatStore.markStatementsFolded
             ? { statementStore: {
                 foldedAt: (sid: string): number | null => deps.chatStore.readStatementsFoldedAt!(sid),
-                recordFold: (sid: string): void => { deps.chatStore.markStatementsFolded!(sid); },
+                recordFold: (sid: string, at?: number): void => { deps.chatStore.markStatementsFolded!(sid, at); },
+                // 2026-12-25 (D-347 §20; the owner: "fix") — what those turns answered, with what a turn that carried the
+                //   request on (an approval answered, a run finished) added.
+                repliesTo: async (sid: string, turn_ids: readonly string[]) => {
+                  const replies = new Map<string, string>();
+                  for (const m of (await deps.chatStore.listMessagePage(sid, 200)).messages) {
+                    if (m.role !== 'assistant' || m.turn_id === undefined) continue;
+                    let root: string | undefined;
+                    try { root = deps.requestRootTurnOf?.(m.turn_id); } catch { root = undefined; }
+                    for (const turn of new Set([m.turn_id, root])) {
+                      if (turn !== undefined && turn_ids.includes(turn)) replies.set(turn, [replies.get(turn), m.content].filter(Boolean).join('\n\n'));
+                    }
+                  }
+                  return replies;
+                },
                 // 2026-11-30 — a scheduled run's request is its saved prompt again, not something the owner said.
                 // 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — and whether its own turn acted on it, from the
                 //   calls saved with that turn's answer, so a restart does not hand it back as pending.
@@ -5720,11 +6021,15 @@ export const createChatOrchestrator = (
                     const remade = actions === undefined ? undefined : remadeActedOnActions(actions, carried.calls, classify, carried.turn_id, timeZone);
                     if (remade !== undefined) actedOn.set(carried.root, remade);
                   }
+                  // 2026-12-24 (D-347 §18) — and whether the day it was said on is recorded since.
+                  const dayOver = saidOnOverDay({ now: now(), time_zone: resolveChatTimeZone(params.time_zone ?? undefined, timeZone),
+                    recorded: (day) => (deps.getClosingRecords?.()?.recorded(day, resolveChatTimeZone(params.time_zone ?? undefined, timeZone)) ?? []).length > 0 });
                   return page
-                    .filter((m) => m.role === 'user' && m.execution_source?.channel !== 'schedule')
+                    .filter((m) => m.role === 'user' && m.execution_source?.channel !== 'schedule' && notes.overAt?.(m.ts) !== true)
                     .map((m) => {
                       const actions = m.turn_id !== undefined ? actedOn.get(m.turn_id) : undefined;
                       return { text: m.content, ts: m.ts, ...(m.turn_id !== undefined ? { turn_id: m.turn_id } : {}),
+                        ...(dayOver(m.ts) ? { day_recorded: true as const } : {}),
                         ...(actions !== undefined ? { acted_on: true as const, actions } : {}) };
                     });
                 },
@@ -5741,6 +6046,25 @@ export const createChatOrchestrator = (
                 },
               },
             } : {}),
+          ...(proposalOwner ? { automationOwnerWords: proposalOwner,
+            ...(!oneSentMail && !oneMeeting && params.automation_context && {
+              automationTaskSchedule: () => deps.automationRequests?.()?.taskScheduleSource(session_id,params.automation_context!),
+              automationTaskChangeNotice: () => deps.automationRequests?.()?.taskChangeNotice(session_id,params.automation_context!),
+              automationPendingList: () => deps.automationRequests?.()?.pendingList(session_id,params.automation_context!),
+              automationTaskScope: timing => deps.automationRequests?.()?.pendingTaskScope(session_id,params.automation_context!,timing),
+            }),
+            ...(oneSentMail && params.automation_context && {
+              automationReplyTime: () => deps.automationRequests?.()?.pendingReplyTime(session_id,params.automation_context!,params.mail_refs![0]!),
+            }),
+            ...(oneMeeting && params.automation_context && {
+              automationMeetingDelay: () => deps.automationRequests?.()?.meetingDelay(session_id,params.automation_context!,params.calendar_refs![0]!),
+            }),
+            ...(params.automation_reply && {
+              automationQuotedTask: () => deps.automationRequests?.()?.quotedTask(session_id,params.automation_reply!),
+              automationQuotedReport: () => deps.automationRequests?.()?.quotedReport(session_id,params.automation_reply!),
+            }),
+            automationMayReview: scope => deps.automationRequests?.()?.mayReview(scope) ?? false,
+            automationReport: (kind, words) => deps.automationRequests?.()?.reportNow(kind, words) ?? { text: 'The report is unavailable.' } } : {}),
           dispatchTool: async (call) => {
             params.assert_active?.();
             if (!dispatched) {
@@ -5818,6 +6142,7 @@ export const createChatOrchestrator = (
           // that has ever existed for it. That is what lets the turn recover
           // in place instead of failing and recovering on the next message.
           resolveInputTokenBudget: resolveTurnInputTokenBudget,
+          resolveBriefTokenBudget: resolveTurnBriefTokenBudget,
           // ⛔ See `wasValueIssuedToModel` in the executor. The prefetch block is
           //   injected at the egress seam, AFTER the grounding corpus is
           //   captured, so its identifiers are absent from that corpus in both
@@ -5946,9 +6271,16 @@ export const createChatOrchestrator = (
         // D-410 slice 3 — an AI automation's turn, as the host set it from the dish.
         : input.automation_source !== undefined && input.held_results === undefined
           ? input.automation_source
-          : buildChatExecutionSource(input.session_id, turn_id);
+          // D-419 slice 3 — a goal's turn, as the host started it from the goal. It is never carried on after an ask: its
+          // next turn starts from the record.
+          : input.goal_turn !== undefined && input.held_results === undefined
+            ? goalTurnSource(input.goal_turn, { chat_session_id: input.session_id, turn_id })
+            : buildChatExecutionSource(input.session_id, turn_id);
     /** D-410 slice 3 — an AI automation's turn, or its continuation after an ask: never the owner's (§15.1). */
     const automationTurn = aiAutomationOf(executionSource) !== undefined;
+    /** Recued started the turn and wrote its message, for an AI automation or (D-419 slice 3) for a goal: nothing in it is
+     *  the owner's word, and it reads nothing of the Chat it runs in. */
+    const hostTurn = automationTurn || goalWakeOf(executionSource) !== undefined;
     // D-410 slice 4a — a continuation after an ask goes on working its turn's email, while this server holds it, so a
     // reply made there answers that email; after a restart it holds none, and its reply is refused, asking for a task.
     if (automationTurn) {
@@ -5957,7 +6289,7 @@ export const createChatOrchestrator = (
         : aiAutomationAttached.get(input.continuation_of_turn_id ?? '') ?? []);
     }
     const picker_target = input.picker_state.current as ChatPickerTarget;
-    const procedures = resolveChatProcedures(input.message, picker_target === 'self' && !automationTurn && !input.scheduled_prompt
+    const procedures = resolveChatProcedures(input.message, picker_target === 'self' && !hostTurn && !input.scheduled_prompt
       && executionSource.channel === 'chat' && executionSource.actor === 'user_self' && !executionSourceHasContract(executionSource),
       deps.readChatProcedure, now());
     const pickerAtSend = buildPickerAtSend(picker_target);
@@ -5982,7 +6314,7 @@ export const createChatOrchestrator = (
     //   carry (`fresh_context`).
     // D-410 slice 3 — an AI automation's case starts without the Chat's history, the owner's own messages in it
     //   included (§15.1): it reads the case.
-    const startsFresh = automationTurn || deps.getSituationAccess?.()?.runStartsFresh?.(executionSource) === true;
+    const startsFresh = hostTurn || deps.getSituationAccess?.()?.runStartsFresh?.(executionSource) === true;
     const builtChatTail: BuiltChatTail = startsFresh ? { messages: [], item_ids: [] } : await buildChatTail(
       deps.chatStore,
       input.session_id,
@@ -6010,6 +6342,7 @@ export const createChatOrchestrator = (
      *  never when none is configured, which is a setup state the person cannot
      *  act on from a chat reply. */
     let voiceTranscriptionFailed = false;
+    let voiceTranscribed = false;
     if (
       turnMessage.trim().length === 0
       && input.attachments?.length === 1
@@ -6025,6 +6358,7 @@ export const createChatOrchestrator = (
       // prompt.
       if (outcome.kind === 'transcribed' && outcome.text.trim().length > 0) {
         turnMessage = outcome.text;
+        voiceTranscribed = true;
       } else if (outcome.kind === 'failed') {
         // D-262 § B8 — the owner configured a transcription slot so this would
         // work, and it did not. Saying so is the whole difference between a
@@ -6051,7 +6385,7 @@ export const createChatOrchestrator = (
         session_id: input.session_id,
         // D-337 — a continuation's row is Recued's record of the answer, not the owner's words.
         // D-410 slice 3 — and an AI automation's message is Recued's own, never the owner's words (§15.1).
-        role: input.held_results || automationTurn ? 'system' : 'user',
+        role: input.held_results || hostTurn ? 'system' : 'user',
         content: turnMessage,
         ...(input.reply_to_message_id ? { reply_to: { message_id: input.reply_to_message_id } } : {}),
         target_server: picker_target,
@@ -6093,7 +6427,7 @@ export const createChatOrchestrator = (
     // persisted USER turn (chat channel only). Best-effort: a candidate
     // that fails to record only means a scoped grant degrades to asking.
     try {
-      if (!input.scheduled_prompt && !input.held_results && !automationTurn) deps.forwardedSenderIndex?.recordUserTurn(
+      if (!input.scheduled_prompt && !input.held_results && !hostTurn) deps.forwardedSenderIndex?.recordUserTurn(
         input.session_id,
         turnMessage,
         now(),
@@ -6202,8 +6536,8 @@ export const createChatOrchestrator = (
     // SI-transparency + tool-call events stream to the webclient; the SAME
     // driver backs `runMessengerTurn` over the SAME `streamRegistry`.
     // D-337 — a continuation's row is `system`, stored finalized: it has no pending source.
-    // Automation turns also append a system row. There is no owner source to finalise.
-    let userSourceClosed = input.held_results !== undefined || automationTurn;
+    // Automation turns also append a system row, and a goal's. There is no owner source to finalise.
+    let userSourceClosed = input.held_results !== undefined || hostTurn;
     const failPendingUserSource = (): void => {
       if (userSourceClosed) return;
       userSourceClosed = true;
@@ -6221,7 +6555,7 @@ export const createChatOrchestrator = (
     // put the const in its temporal dead zone for every one of those writes.
     // The write is wrapped in try/catch, so the failure mode was not a crash
     // but a silent "no handle on any marker": the feature off, tests green.
-    let modelMessage = procedures?.modelMessage ?? turnMessage;
+    let modelMessage = input.model_message ?? procedures?.modelMessage ?? turnMessage;
     if (input.reply_to_message_id) {
       try {
         const page = await deps.chatStore.listMessagePage(input.session_id, 1, undefined, { around_message_id: input.reply_to_message_id });
@@ -6237,7 +6571,8 @@ export const createChatOrchestrator = (
     const closingZone = resolveChatTimeZone(input.time_zone, deps.serverTimeZone?.());
     // D-343 (2026-12-02) — and the turn that carries on after the owner answered a write it held, as that close's own.
     const begun = await openClosings.begin(input.session_id, modelMessage, assetDateAt(now(), closingZone),
-      closingItemsFor(executionSource, closingZone), input.held_results !== undefined);
+      closingItemsFor(executionSource, closingZone), input.held_results !== undefined,
+      input.held_results?.some(recordsADay) === true);
     const { line: closingLine, closing: openClosing } = begun;
     // 2026-12-02 (D-342 §27 item 4) — a close reads its own days' records.
     const recordsSince = closingRecordsSince(begun, closingZone);
@@ -6245,7 +6580,7 @@ export const createChatOrchestrator = (
     //   end, for a close that ends them.
     const closingStatements = closingStatementsOf(begun, { zone: closingZone, today: assetDateAt(now(), closingZone) });
     const assistantMessageId = mintId();
-    const canReadConnectedPdf = picker_target === 'self' && !automationTurn && !input.scheduled_prompt
+    const canReadConnectedPdf = picker_target === 'self' && !hostTurn && !input.scheduled_prompt
       && executionSource.channel === 'chat' && executionSource.actor === 'user_self' && !executionSourceHasContract(executionSource);
     let connectedPdf = canReadConnectedPdf ? readConnectedPdfQuestion(input.message)?.context : undefined;
     const pdfOrigin = input.continuation_of_turn_id;
@@ -6269,8 +6604,13 @@ export const createChatOrchestrator = (
           : {}),
         ...(input.revision_of_plan_id !== undefined ? { revision_of_plan_id: input.revision_of_plan_id } : {}),
         // D-348 — the owner's words, when the owner opened this turn (never an AI automation's, D-410 §15.1).
-        ...(input.held_results === undefined && input.scheduled_prompt === undefined && !automationTurn
-          ? { owner_words: procedures?.question ?? input.message }
+        ...(input.held_results === undefined && input.scheduled_prompt === undefined && !hostTurn
+          ? { owner_words: procedures?.question ?? input.message,
+            ...(input.reply_to_message_id && !procedures && {automation_reply:input.reply_to_message_id}),
+            ...(!procedures && {
+              automation_context:input.reply_to_message_id ?? (builtChatTail.messages.at(-1)?.role==='assistant'
+                ? builtChatTail.item_ids.at(-1) : undefined),
+            }) }
           : {}),
         ...(connectedPdf ? { connected_pdf: connectedPdf } : {}),
         ...(builtChatTail.last_reached_round_limit ? { previous_turn_reached_round_limit: true as const } : {}),
@@ -6283,7 +6623,8 @@ export const createChatOrchestrator = (
         ...(input.mail_work ? { mail_work: input.mail_work } : {}),
         ...(input.mail_refs !== undefined && input.mail_refs.length > 0 ? { mail_refs: input.mail_refs } : {}),
         ...(input.calendar_refs !== undefined && input.calendar_refs.length > 0 ? { calendar_refs: input.calendar_refs } : {}),
-        ...(input.held_results ? { held_results: input.held_results } : {}),
+        ...(input.held_results ? { held_results: input.held_results,
+          carried_on: input.held_several_requests === true ? 'several' as const : 'one' as const } : {}),
         ...(input.held_results !== undefined && input.held_acted !== undefined ? { on_first_dispatch: input.held_acted } : {}),
         ...(quietUntilAnswered ? { before_dispatch: async () => { await appendUserRow(); } } : {}),
         picker_target,
@@ -6297,6 +6638,8 @@ export const createChatOrchestrator = (
         dispatch_depth: 0,
         ...(input.attachments?.length ? { attachment_refs: resolvedAttachmentRefs(input.attachments,
           deps.resolveFileNames?.(input.attachments.map(file => file.file_id)) ?? new Map<string, string>()) } : {}),
+        ...(input.attachments?.length && !voiceTranscribed
+          ? { attached_files: attachedFilesOf(input.attachments, deps.resolveFileOrigins) } : {}),
         content_parts: buildChatContentPromptParts({
           // D-172 P2 — same reason as the messenger path: the tail is built
           // BEFORE this message is appended, so a file attached to THIS turn
@@ -6339,7 +6682,7 @@ export const createChatOrchestrator = (
     } = turnDriver;
     // ⛔ Only a row the owner's recall can read carries the aliases kept from the turn: the store
     // refuses them on any other ("recall-ineligible source cannot carry candidates"). The tool rows
-    // already asked (`durableOwnerConversation`); the answer did not, so a Telegram turn that kept
+    // already asked (`candidates` in the dispatch); the answer did not, so a Telegram turn that kept
     // any lost its answer: found live 2026-11-15, a day closed late over Telegram, whose continuation
     // after the owner's approval failed twice and never replied.
     const getRetainedCandidates = (): readonly RetainedAliasCandidate[] => recallCandidatesFor(executionSource, retainedThisTurn());
@@ -6410,7 +6753,7 @@ export const createChatOrchestrator = (
     // what `runStream` would read without a preload at all.
     // D-410 slice 3 — an AI automation's turn warms nothing: it reads no Chat history (§15.1), and the history
     //   the framework reads stays the unwarmed, empty one.
-    if (!automationTurn) {
+    if (!hostTurn) {
       try {
         await streamSessionStore.preload(input.session_id);
       } catch {
@@ -6505,12 +6848,16 @@ export const createChatOrchestrator = (
     // answer goes into the brief, which no tool-free turn would otherwise update.
     const gateAnswer = capturedResult === undefined ? gateAnswerOf(streamState) : undefined;
     // D-337 — the model answered: its first call returned, and no provider failure ended the turn.
-    const answered = turnResult.final_ai_output !== undefined && turnResult.tool_loop_failure === undefined;
+    const answered = turnResult.final_ai_output !== undefined && turnResult.tool_loop_failure === undefined
+      && turnResult.unanswered !== true;
     // D-337 — a continuation its model did not answer still tells the owner what became of each
     // call, in Recued's words: in a Telegram or an email chat the failure was all they heard.
-    const assistantContent = input.held_results !== undefined && input.held_fallback !== undefined && !answered
-      ? `${answerContent}\n\n${input.held_fallback}`
-      : answerContent;
+    // The fallback gives each call's outcome, then its one-line app notice. Keep the
+    // outcome even when the turn already showed the notice above the provider failure.
+    const fallback = input.held_results !== undefined && input.held_fallback !== undefined && !answered
+      ? input.held_fallback.split('\n').filter(line => !turnResult.shown_app_errors?.has(line)).join('\n')
+      : undefined;
+    const assistantContent = fallback ? `${answerContent}\n\n${fallback}` : answerContent;
     const readLinkedMail = streamState.get(LINKED_MAIL_THREADS_STATE_KEY) as ReadLinkedMailThreads | undefined;
     const mailReplyDraft = answered && streamState.get(MAIL_REPLY_DRAFT_OFFER_STATE_KEY) === true ? await replyDraftFor(
       readLinkedMail, turnResult.final_ai_output, assistantContent, turnResult.tool_results, readForReplyDraft,
@@ -6600,12 +6947,11 @@ export const createChatOrchestrator = (
       assert_active: input.assert_active,
                   id: `${entry.message_id}:result`, session_id: input.session_id,
                   turn_id, role: 'tool', pair_id: call.run_id ?? entry.message_id,
-                  content: renderToolRow(entry.tool_name, undefined, entry.result),
+                  content: renderToolRow(entry.tool_name, undefined, resultForRow(outcome)),
                   target_server: picker_target, picker_at_send: pickerAtSend,
                   model_used: modelUsed, execution_source: executionSource, ts: entry.ts,
                   retained_alias_candidates: getRetainedCandidates(),
-                  tool_call_settlements: [{ message_id: entry.message_id,
-                    state: outcome.ok && !outcome.run_failed ? 'succeeded' : 'failed' }],
+                  tool_call_settlements: [toolCallSettlement(entry.message_id, outcome)],
                 });
                 safeBroadcast(deps.broadcast, { kind: 'chat.session_changed',
                   session_id: input.session_id, field: 'tool_call',
@@ -6621,12 +6967,14 @@ export const createChatOrchestrator = (
           continue;
         }
         try {
+          const outcome = entry.result as ChatDispatchResult | undefined;
           await deps.chatStore.appendMessage({
       assert_active: input.assert_active,
             id: `${assistantMessageId}:tool:${index}`,
             session_id: input.session_id,
             role: 'tool',
-            content: renderToolRow(entry.tool_name, entry.args, entry.result),
+            content: renderToolRow(entry.tool_name, entry.args,
+              outcome?.ok === false && outcome.app_error !== undefined ? resultForRow(outcome) : entry.result),
             // ⛔ Present only on a half that can be COMPLETED by another row.
             //   A synchronous call is one event and pairs with nothing; a
             //   `pair_id` on it would invite a sibling fetch that can never
@@ -6660,7 +7008,10 @@ export const createChatOrchestrator = (
     // could read the brief without the answer and its closing fold save over it; d-338-notices went red on it under
     // load, reading the brief the moment the turn completed.
     if (gateAnswer !== undefined) {
-      try { await recordAnswerInBrief(deps.chatStore, input.session_id, assistantContent, turnMessage); }
+      try {
+        await recordAnswerInBrief(notesOf(input.session_id, { closing: closingStatements, time_zone: input.time_zone,
+          carries_on: input.held_results !== undefined || input.continuation_of_turn_id !== undefined }), input.session_id, assistantContent, turnMessage);
+      }
       catch (error) { console.error('[chat] could not add an answer given without a model to the brief', error); }
     }
     const assistantMessage = await deps.chatStore.appendMessage({
@@ -6723,6 +7074,14 @@ export const createChatOrchestrator = (
           `[chat] approval card message linkage failed for ${input.session_id}:${turn_id}`,
           error,
         );
+      }
+    }
+    if (turnResult.automation_eligible && (turnResult.automation_proposal || turnResult.tool_results?.length)) {
+      try {
+        await deps.automationRequests?.()?.fromAnswer(input.session_id, assistantMessageId,
+          turnResult.automation_proposal, turnResult.tool_results ?? [], input.mail_refs, userMessageId, input.calendar_refs, input.reply_to_message_id);
+      } catch {
+        console.error('[chat] could not prepare an automation review');
       }
     }
     // Persist this turn's egress history (the aliased packets the PII wrapper
@@ -7039,6 +7398,8 @@ export const createChatOrchestrator = (
         && input.native_reply_context.mail_refs?.length ? { mail_refs: input.native_reply_context.mail_refs } : {}),
       ...(userAttachments?.length ? { attachment_refs: resolvedAttachmentRefs(userAttachments,
         deps.resolveFileNames?.(userAttachments.map(file => file.file_id)) ?? new Map<string, string>()) } : {}),
+      ...(userAttachments?.length && !voiceTranscribed
+        ? { attached_files: attachedFilesOf(userAttachments, deps.resolveFileOrigins) } : {}),
       content_parts: buildChatContentPromptParts({
         // ⛔⛔ THE MARKER MUST BE ON THE CURRENT TURN TOO, NOT ONLY THE TAIL.
         // `buildChatTail` runs BEFORE the user row is appended (deliberately —
@@ -7137,7 +7498,8 @@ export const createChatOrchestrator = (
         .catch(() => undefined) : undefined;
     const answer = await persistAssistant(answerText, turnResult, gateAnswer, mailReplyDraft);
     await input.channel.deliver({ kind: 'message', session_id, turn_id,
-      text: answerText + (mailReplyDraft ? messengerReplyDraftLine(mailReplyDraft, session_id, null) : '') });
+      // As the bridge sends it: a reply draft as it is, else its sources and the app's other links as words.
+      text: mailReplyDraft ? answerText + messengerReplyDraftLine(mailReplyDraft, session_id, null) : answerOutsideApp(answerText) });
     // D-412 slice 1 — what the turn sent the model, kept against its answer as the app's turn keeps it (the "what we
     //   sent" view). The privacy wrapper captures it only on an aliased turn, so nothing is kept while a messenger turn
     //   is not aliased. Best-effort: the answer is already saved and sent.
@@ -7367,6 +7729,7 @@ export const createChatOrchestrator = (
           executeAiCall: executeGatewayAiCall,
           registry: deps.registry,
           ...(deps.recipeTitle ? { recipeTitle: deps.recipeTitle } : {}),
+          ...(deps.titleLabels ? { titleLabels: deps.titleLabels } : {}),
           // ⛔⛔ THE GATEWAY DELIBERATELY DOES NOT PASS `rollingBriefEnabled`,
           //   AND THAT IS A SAFETY GATE, NOT AN OVERSIGHT. Folding requires the
           //   AUTHORITATIVE per-turn recall signal (`hasRegisteredRecall`), and

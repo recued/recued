@@ -7,6 +7,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ChatMessage, ChatPlanProposal, InternalToolRegistry, ToolEntry } from '@recued/contracts';
 import { planApproval, registerPreflightHandler } from '@recued/gateway';
+import { ACTED_ON_WORDS_INSTRUCTION } from '../chat-acted-on-words.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createSqliteChatPlanStore } from '../storage/chat-plan-store.js';
 import { createHeldResultTurnStore } from '../storage/chat-held-result-store.js';
@@ -173,6 +174,8 @@ it('gives the continuation and the next owner turn the record of a held write wh
       tick();
       const system = String(input['llm.system_prompt']), packet = JSON.parse(String(input['llm.prompt']));
       if (system.startsWith(BRIEF_INSTRUCTION)) return { body: { intent: ownerText, constraints: [], pending: [], findings: [] } };
+      // What else a message acted on says, read beside the note (D-347 §19): nothing here.
+      if (system === ACTED_ON_WORDS_INSTRUCTION) return { body: { keep: [], open: [] } };
       packets.push({ host, system, message: String(packet.user_message), records: packet.request_execution_context,
         reasons: (packet.prior_tool_calls ?? []).map((call: { reason?: unknown }) => call.reason) });
       if (!host && !issued) {

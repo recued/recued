@@ -5,6 +5,7 @@ export { runRecipeRegression, normalizeRecipeRegressionSuite, normalizeRegressio
 // the SAME way the engine does (the audit `config_snapshot` carries resolved
 // defaults; the dedup key must match) via the canonical extractor.
 export { extractDefault as extractVariableDefault } from './execute.js';
+export { leaveOutBlankSettings, resolveStepArgs } from './step-args.js';
 // D-157 server-wiring — prototype-safe namespace writers are exposed
 // so the host's `ExecuteRequest.resume_from` seeder
 // (`backend/server/src/execute-handler.ts`) reuses the same guards the
@@ -40,7 +41,9 @@ export type {
 export { evaluateCondition } from './condition.js';
 // D-201 Slice 10BN — the server's stop reads a loop's progress as the engine's
 // replay does.
-export { loopAskedBeforeAnyItemRan } from './step-runner.js';
+export { adapterErrorCode, loopAskedBeforeAnyItemRan, recordNotificationMisses } from './step-runner.js';
+// D-402 ruling 19 — the steps a run's settings alone decide, for the question before it.
+export { settleSteps, stepsLeftOut, type SettledSteps } from './settled-steps.js';
 export { createTransformContext } from './context.js';
 export type { StepEffect } from './step-seed.js';
 export { createDryRunExecutor, generateMockData } from './dry-run.js';
@@ -77,10 +80,10 @@ export {
   type DepResolver,
   type AnalyzeStepOptions,
 } from './step-seed.js';
-export { parseAnnotationLinkRef, prefetchSharedRefs } from './shared-prefetch.js';
+export { prefetchSharedRefs } from './shared-prefetch.js';
+export { parseAnnotationLinkRef, type AnnotationLinkRef } from '@recued/contracts';
 export { resumeFromApproval, type InProcessResumeFrom, type PauseToResume } from './resume-from-approval.js';
 export type {
-  AnnotationLinkRef,
   SharedKeyResolver,
   SharedResolvers,
 } from './shared-prefetch.js';

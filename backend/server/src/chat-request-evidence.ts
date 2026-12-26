@@ -1,9 +1,10 @@
 import {canonicalJSONStringifyStrict} from '@recued/crypto';
 import { planApproval } from '@recued/gateway';
 /** Project bounded, owner-authorized host records without deciding which work is satisfied. */
-import { NON_RETAINABLE_RECALL_TOOL_NAMES, isLocalMutationReceiptSummary, type ChatMessage,
+import { NON_RETAINABLE_RECALL_TOOL_NAMES, browserActReadsOnly, isLocalMutationReceiptSummary, parseBrowserActSteps, type ChatMessage,
   type ChatPlanExecutionReceipt, type ChatPlanProposal, type InternalToolRegistry } from '@recued/contracts';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
+import { withoutRenderAlias } from './run-result-agent-projection.js';
 import { identifierArgumentValues } from './tool-argument-grounding.js';
 import { toolNameFromRow } from './chat-tool-row.js';
 
@@ -82,6 +83,8 @@ export interface CompletedHeldActionRows {
   }[];
   readonly unconfirmed_incomplete?: boolean;
 }
+/** An item an approved call closed or opened again: its own name, with the kind and id that change it ({@link itemsOf}). */
+export interface HeldActionItem { readonly name: string; readonly kind?: string; readonly id?: string }
 export interface CompletedHeldActionState {
   readonly observation: 'available' | 'unavailable';
   readonly observed_at: number;
@@ -93,6 +96,9 @@ export interface CompletedHeldActionState {
     readonly owner_request: RequestRecord;
     readonly tool_name: string;
     readonly args: unknown;
+    /** What it closed, and what it opened again ({@link itemsOf}). Beside the last that closed something, how one it should
+     *  not have closed is put right ({@link putRight}). */
+    readonly closes?: readonly HeldActionItem[]; readonly if_one_was_not_done?: string; readonly opens_again?: readonly HeldActionItem[];
     readonly args_hash: string;
     readonly hold_run_id: string;
     readonly target_instance?: string;
@@ -120,6 +126,36 @@ const heldActionAnswer = (plan: Pick<ChatPlanProposal, 'hold'>, resolvedAt: numb
  *  had run (replayed, Qwen: 8 of 8; with the chain's two writes recorded, 0 of 8). */
 const requestTurnOf = (turn_id: string, requestOf?: (turn_id: string) => string): string => {
   try { return requestOf?.(turn_id) ?? turn_id; } catch { return turn_id; }
+};
+/** 2026-12-24 (D-343 §10.63; the owner: "what if the id of that item is exposed to model?") — the items an approved call closed or
+ *  opened again, by their own names: its `args` carry each one's id beside the chat's own words, so "Paid the bill" under
+ *  another bill's id read as the right bill, and told of the mix-up the chat said it was recorded as the user meant (live,
+ *  1 of 2). A private one is named as the chat may name it. ⛔ Only these two labels: the ask's others hold the owner's own
+ *  names for what is private.
+ *  Each with its kind and id, which are the call's own: with the names in one place and the ids in another, Agnes took the
+ *  other bill, or an id it made up. ⚠ Model-facing — see `chat-prompt-optimization-log.md`. */
+const itemsOf = (plan: Pick<ChatPlanProposal, 'args' | 'value_labels'>): Pick<CompletedHeldActionState['actions'][number], 'closes' | 'opens_again'> => {
+  const args = plan.args as { readonly kind?: unknown; readonly id?: unknown; readonly records?: unknown };
+  const cited = [{ collection: args.kind, id: args.id }, ...(Array.isArray(args.records) ? args.records : [])
+    .map((record) => (record as { item?: { collection?: unknown; id?: unknown } } | null)?.item)];
+  const items = (key: string): HeldActionItem[] => Object.entries(plan.value_labels?.[key] ?? {}).map(([id, name]) => {
+    const kind = cited.find((item) => item?.id === id)?.collection;
+    return { name, ...(typeof kind === 'string' ? { kind, id } : {}) };
+  });
+  const closes = items('closes'); const reopens = items('reopens');
+  return { ...(closes.length > 0 ? { closes } : {}), ...(reopens.length > 0 ? { opens_again: reopens } : {}) };
+};
+/** 2026-12-24 (D-343 §10.63) — how one of them is opened again when the owner says it was not done, and the one they meant is
+ *  closed. Two kinds go back through the day that recorded them: a task opened again keeps its day's "done", for it may be
+ *  opened for more work; and a bill from the mail is a record of its own once closed, which its id here does not name.
+ *  ⚠ Model-facing. */
+const putRight = (tool: string, closes: readonly HeldActionItem[] | undefined): { readonly if_one_was_not_done?: string } => {
+  if (closes === undefined || closes.every(({ id }) => id === undefined)) return {};
+  const byDay = tool !== 'episode.record' ? [] : ([['task', 'a task'], ['mail_fact', 'a mail fact']] as const)
+    .flatMap(([of, words]) => closes.some(({ kind }) => kind === of) ? [words] : []);
+  return { if_one_was_not_done: 'Send work.update with its `kind`, its `id` and `done: false` (a booking: `state: "confirmed"`): it opens again, and its day is put right. '
+    + (byDay.length > 0 ? `For ${byDay.join(' or ')}, send episode.record for that \`day\` with it as \`skipped\` instead. ` : '')
+    + 'If they say it was another item, send work.update for that one with `done: true`, in the same set of calls. Nothing is put right until those calls are sent.' };
 };
 export const COMPLETED_HELD_ACTION_LIMITS = { plans: 8, recordBytes: 65_536, storedBytes: 131_072 } as const;
 export const completedHeldActionState = (rows: CompletedHeldActionRows | undefined, sessionId: string,
@@ -150,10 +186,14 @@ export const completedHeldActionState = (rows: CompletedHeldActionRows | undefin
       state.incomplete = true; continue;
     }
     const { status: _status, turn_id: _turn, ...receipt } = execution;
+    const items = itemsOf(plan);
+    // The rows come newest first.
+    const right = state.actions.some((action) => action.if_one_was_not_done !== undefined) ? {} : putRight(plan.tool, items.closes);
     const action: CompletedHeldActionState['actions'][number] = {
       plan_id: plan.plan_id, completed_for_request_id: request,
       owner_request: { request_id: request, message_id: owner.id, text: owner.content, received_at: owner.ts },
-      tool_name: plan.tool, args: structuredClone(plan.args), args_hash: plan.args_hash,
+      tool_name: plan.tool, args: structuredClone(plan.args), ...(items.closes ? { closes: items.closes } : {}), ...right,
+      ...(items.opens_again ? { opens_again: items.opens_again } : {}), args_hash: plan.args_hash,
       hold_run_id: plan.hold.run_id, ...(plan.target_instance ? { target_instance: plan.target_instance } : {}),
       execution_status: 'completed', created_at: plan.created_at, ...heldActionAnswer(plan, plan.resolved_at),
       consumed_at: plan.consumed_at, receipt: { ...receipt, recorded_at },
@@ -532,12 +572,32 @@ export const requestExecutionEvidence = (messages: readonly ChatMessage[], sessi
  *  title, it read the event again and again under "a new request to check an external record's current state needs
  *  a relevant read in that owner turn" (up to 10 reads in one turn; 9 of 18 such turns looped, 0 of 6 before). */
 export type ReaderRequestRecords = Partial<Omit<RequestExecutionEvidence, 'recorded_assistant_replies'>>;
+
+/** 2026-12-20 — a failed attempt, or its resolved outcome, made for the current request leaves out its `owner_request`:
+ *  a copy of `current_request`, which stays (above), and the record's own `request_id` still names it. One of an earlier
+ *  request keeps its copy. Browser task P64 (a 64,000-token window, bench 49b0535d6 and 48aeeec2a): every batch that
+ *  stopped partway left an outcome repeating the owner's 954-character request, three to five copies a packet. With the
+ *  receipts of batches that only read (`withoutCurrentReadResults`), that was the room the newest read of the page
+ *  lacked: the trim cut it to a preview, and the model read the page again until the turn stopped
+ *  (`context_trim_livelock`, 7 of 20 runs).
+ *
+ *  ⛔ The approval and held-write states keep their copy: a continuation's turn was measured reading them with it
+ *  (D-343 §10.47, `d-343-chain-request-records.test.ts`: Qwen 0 of 8 wrong with the chain's records), and a held
+ *  write's request is the one the owner's answer was to. */
+const withoutCurrentRequestCopy = (entries: readonly unknown[], current: RequestRecord): unknown[] => entries.map((entry) => {
+  const owner = object(object(entry)?.owner_request);
+  if (owner === null || owner.request_id !== current.request_id || owner.text !== current.text) return entry;
+  const { owner_request: _copy, ...rest } = entry as Record<string, unknown>;
+  return rest;
+});
 export const readerRequestRecords = (evidence: RequestExecutionEvidence): ReaderRequestRecords | undefined => {
   const records: Record<string, unknown> = {};
   for (const field of ['earlier_requests', 'successful_calls_for_current_request', 'successful_actions_for_earlier_requests',
     'unsuccessful_action_attempts', 'resolved_action_outcomes'] as const) {
     const list = evidence[field];
-    if (list !== undefined && list.length > 0) records[field] = list;
+    if (list === undefined || list.length === 0) continue;
+    records[field] = field === 'unsuccessful_action_attempts' || field === 'resolved_action_outcomes'
+      ? withoutCurrentRequestCopy(list, evidence.current_request) : list;
   }
   const states = [['pending_approvals', evidence.pending_approvals?.plans], ['approved_actions', evidence.approved_actions?.actions],
     ['cancelled_approvals', evidence.cancelled_approvals?.plans], ['completed_held_actions', evidence.completed_held_actions?.actions],
@@ -562,11 +622,29 @@ export const withoutCurrentReadResults = (evidence: RequestExecutionEvidence,
   registry: Pick<InternalToolRegistry, 'getByName'>): RequestExecutionEvidence => ({
   ...evidence,
   successful_calls_for_current_request: evidence.successful_calls_for_current_request.map(receipt => {
-    if (registry.getByName(receipt.tool_name)?.classification !== 'read') return receipt;
+    if (registry.getByName(receipt.tool_name)?.classification !== 'read'
+      && browserCallOnlyReads(receipt.tool_name, receipt.args) !== true) return receipt;
     const { result: _result, ...call } = receipt;
     return call;
   }),
 });
+
+/** 2026-12-20 — whether a browser batch's steps all leave the page as it was (`browserActReadsOnly`: reading, a table,
+ *  a data query, waiting, scrolling, going to an address): `true`, `false` when a step types, clicks or saves a file, and
+ *  `undefined` for a call that is not a browser batch. Its tool types and clicks in other batches, so the tool's own
+ *  classification cannot say. A download counts as a change: doing it again saves the file twice.
+ *
+ *  A batch that only read is a read in the main turn's records (`withoutCurrentReadResults`): doing it again changes
+ *  nothing, so no result of its receipt is what stops it. Browser task P64: each read of the same page left a receipt
+ *  of about 1,650 characters (its guidance, statuses and steps), the read itself already in `prior_tool_calls`. One
+ *  that changed the page starts the turn's count of lost rereads over (`chat-turn-executor.ts`). */
+export const browserCallOnlyReads = (tool_name: string, rawArgs: unknown): boolean | undefined => {
+  const args = object(rawArgs);
+  if (!BROWSER_TOOL.test(tool_name) || !Array.isArray(args?.steps) || args.steps.length === 0) return undefined;
+  const parsed = parseBrowserActSteps(args.steps, args);
+  if (!parsed.ok) return undefined;
+  return browserActReadsOnly(parsed.steps) && !parsed.steps.some((step) => step.do === 'download');
+};
 
 /** 2026-11-20 (the owner: "go ahead, take slice 4 too, but with the extra tokens spending does get the job done
  *  correctly, so we are not just looking for a lower cost solution but a correct solution that happens to be lower") —
@@ -604,6 +682,20 @@ export const withoutBrowserPages = (evidence: RequestExecutionEvidence): Request
   ...evidence,
   successful_calls_for_current_request: evidence.successful_calls_for_current_request.map(browserReceipt),
   successful_actions_for_earlier_requests: evidence.successful_actions_for_earlier_requests.map(browserReceipt),
+});
+
+/** 2026-12-25 — a recipe's result in the main turn's records reads as it does in the turn's history (`withoutRenderAlias`): its
+ *  output once, its amounts as "850.00". It stood here with both copies, `render` and `sidebar`, beside the one in
+ *  `prior_tool_calls`. In a chat that read a rent book the records were 38,796 of the packet's 220,349 characters, half of
+ *  them the second copy, and it counts within the records' byte limit, ahead of the approval states added last. A browser
+ *  call's receipt is trimmed its own way ({@link withoutBrowserPages}). */
+const receiptOnce = (receipt: InvocationReceipt): InvocationReceipt =>
+  receipt.result === undefined || isBrowserResult(receipt.tool_name, receipt.result) ? receipt
+    : { ...receipt, result: withoutRenderAlias(receipt.result) };
+export const withResultsOnce = (evidence: RequestExecutionEvidence): RequestExecutionEvidence => ({
+  ...evidence,
+  successful_calls_for_current_request: evidence.successful_calls_for_current_request.map(receiptOnce),
+  successful_actions_for_earlier_requests: evidence.successful_actions_for_earlier_requests.map(receiptOnce),
 });
 
 /** Drop whole records with explicit partial coverage; never truncate a clause into another claim. */

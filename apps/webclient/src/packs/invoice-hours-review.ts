@@ -2,16 +2,23 @@ import {
   DAY_MS, RECORDS_MAX_PAGE_SIZE, localDayAsDateOnly,
   type InvoiceHoursApplyRequest, type InvoiceHoursApplyResult, type InvoiceHoursEngagementPage,
   type InvoiceHoursRange, type InvoiceHoursReview, type InvoiceHoursReviewRequest, type InvoiceHoursRow,
+  type UnbilledEngagement,
 } from '@recued/contracts';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { PACK_REVIEW_MEDIA } from './pack-detail-styles.js';
 
 const dateValue = (day: number) => new Date(day).toISOString().slice(0, 10);
-const money = (cents: number, currency: string) => new Intl.NumberFormat(undefined, {
+/** The overview and the review form end on the same local calendar day.
+ * Only date strings cross the wire. The overview has no lower bound. */
+export function invoiceHoursDefaultDates() {
+  const today = localDayAsDateOnly(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+  return { from: dateValue(today - 29 * DAY_MS), through: dateValue(today) };
+}
+export const invoiceHoursMoney = (cents: number, currency: string) => new Intl.NumberFormat(undefined, {
   style: 'currency', currency, currencyDisplay: 'code', minimumFractionDigits: 2, maximumFractionDigits: 2,
 }).format(cents / 100);
-const hours = (minutes: number) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(minutes / 60);
+export const invoiceHoursQuantity = (minutes: number) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(minutes / 60);
 const rate = (amount: number, currency: string) => new Intl.NumberFormat(undefined, {
   style: 'currency', currency, currencyDisplay: 'code', maximumFractionDigits: 12,
 }).format(amount);
@@ -20,6 +27,8 @@ export function openInvoiceHoursReview(doc: Document, opts: {
   engagements: (input: { cursor?: string }) => Promise<InvoiceHoursEngagementPage>;
   review: (input: InvoiceHoursReviewRequest) => Promise<InvoiceHoursReview>;
   apply: (input: InvoiceHoursApplyRequest) => Promise<InvoiceHoursApplyResult>;
+  initial?: UnbilledEngagement;
+  onApplied?: () => void;
   pendingHref: string;
   signal: AbortSignal;
 }): Promise<'legacy' | 'recipe' | null> {
@@ -110,15 +119,15 @@ export function openInvoiceHoursReview(doc: Document, opts: {
   moreEngagements.className = 'invoice-hours-more-engagements';
   moreEngagements.hidden = true;
   fields.append(moreEngagements);
-  const today = localDayAsDateOnly(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
-  const date = (label: string, value: number) => {
+  const defaults = invoiceHoursDefaultDates();
+  const date = (label: string, value: string) => {
     const input = doc.createElement('input');
-    input.type = 'date'; input.value = dateValue(value); input.required = true;
+    input.type = 'date'; input.value = value; input.required = true;
     labeled(label, input);
     return input;
   };
-  const from = date('From', today - 29 * DAY_MS);
-  const through = date('Through', today);
+  const from = date('From', defaults.from);
+  const through = date('Through', defaults.through);
   const reviewButton = button('Review hours');
   reviewButton.type = 'submit';
   const recipeOptions = button('Use recipe options');
@@ -170,6 +179,7 @@ export function openInvoiceHoursReview(doc: Document, opts: {
   let saving = false;
   let finished = false;
   let actionFeedback = false;
+  let pickerPending = !!opts.initial;
   let engagementCursor: string | undefined;
   let hoursCursor: string | undefined;
   let active: { range: InvoiceHoursRange; engagement: InvoiceHoursReview['engagement'] } | null = null;
@@ -203,7 +213,7 @@ export function openInvoiceHoursReview(doc: Document, opts: {
     fields.disabled = busy || finished;
     reviewButton.disabled = !engagement.value;
     ui.cancel.disabled = saving;
-    moreEngagements.hidden = !engagementCursor;
+    moreEngagements.hidden = !pickerPending && !engagementCursor;
     moreHours.hidden = !hoursCursor;
     moreHours.disabled = busy || finished;
     apply.disabled = busy || !selected.size || finished;
@@ -214,7 +224,7 @@ export function openInvoiceHoursReview(doc: Document, opts: {
     const total = [...selected.values()].reduce((sum, row) => sum + row.amount_cents, 0);
     selectedTotal.hidden = !currency || finished;
     if (currency) {
-      selectedTotal.textContent = `${selected.size} selected · ${money(total, currency)}`
+      selectedTotal.textContent = `${selected.size} selected · ${invoiceHoursMoney(total, currency)}`
         + (selected.size === RECORDS_MAX_PAGE_SIZE ? ' · Selection limit reached' : '');
     }
     syncWorkspace();
@@ -244,8 +254,8 @@ export function openInvoiceHoursReview(doc: Document, opts: {
     const details = doc.createElement('small');
     details.textContent = [row.worked_on, row.task ? row.description : ''].filter(Boolean).join(' · ');
     work.append(details);
-    tr.insertCell().textContent = hours(row.minutes);
-    tr.insertCell().textContent = money(row.amount_cents, currency);
+    tr.insertCell().textContent = invoiceHoursQuantity(row.minutes);
+    tr.insertCell().textContent = invoiceHoursMoney(row.amount_cents, currency);
     rows.append(tr);
     return checked;
   };
@@ -258,6 +268,7 @@ export function openInvoiceHoursReview(doc: Document, opts: {
     try {
       const page = await opts.engagements(cursor ? { cursor } : {});
       if (!ui.alive()) return;
+      pickerPending = false;
       engagementCursor = page.next_cursor;
       for (const item of page.engagements) {
         if (Array.from(engagement.options).some(option => option.value === item.id)) continue;
@@ -305,6 +316,8 @@ export function openInvoiceHoursReview(doc: Document, opts: {
       active = { range, engagement: page.engagement };
       hoursCursor = page.next_cursor;
       const chosen = page.engagement;
+      const option = engagement.selectedOptions[0];
+      if (option) option.textContent = chosen.label + ' · ' + chosen.client;
       const hourly = rate(chosen.rate_per_hour, chosen.currency) + ' per hour';
       engagementSummary.textContent = [chosen.client, chosen.client_contact,
         hourly].filter(Boolean).join(' · ');
@@ -340,13 +353,14 @@ export function openInvoiceHoursReview(doc: Document, opts: {
       clearReview();
       form.hidden = true; apply.hidden = true;
       const count = result.items.length;
-      status.textContent = `Created ${count} pending ${count === 1 ? 'item' : 'items'} for ${money(result.total_cents, result.currency)}.`;
+      status.textContent = `Created ${count} pending ${count === 1 ? 'item' : 'items'} for ${invoiceHoursMoney(result.total_cents, result.currency)}.`;
       const pending = doc.createElement('a');
       pending.textContent = 'View pending items'; pending.href = opts.pendingHref;
       body.append(pending);
       pending.addEventListener('click', () => ui.close());
       ui.cancel.textContent = 'Done';
       pending.focus();
+      opts.onApplied?.();
     } catch (cause) {
       if (!ui.alive()) return;
       const problem = classifyRpcError(cause);
@@ -373,6 +387,15 @@ export function openInvoiceHoursReview(doc: Document, opts: {
   desktop?.addEventListener('change', syncWorkspace);
   ui.signal.addEventListener('abort', () => desktop?.removeEventListener('change', syncWorkspace), { once: true });
   ui.show();
-  if (ui.alive()) void loadEngagements();
+  if (ui.alive() && opts.initial) {
+    // The engagement may be beyond the first picker page. Open its live
+    // review directly, keeping every row unselected until the owner checks it.
+    const initial = opts.initial;
+    const option = doc.createElement('option');
+    option.value = initial.engagement_id; option.textContent = initial.label + ' · ' + initial.client;
+    engagement.append(option); engagement.value = initial.engagement_id;
+    from.value = initial.from; through.value = initial.through;
+    void loadHours();
+  } else if (ui.alive()) void loadEngagements();
   return ui.result;
 }

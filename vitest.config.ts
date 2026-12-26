@@ -72,6 +72,9 @@ const SHARES_PROCESS_STATE = [
   /\bprocess\.env\b(?:\.[\w$]+|\[[^\]]+\])?\s*=(?!=)|\bdelete\s+process\.env\b|Object\.assign\(\s*process\.env\b/,
   /\b(?:globalThis|global)\.[\w$]+\s*=(?!=)/,
   /\bprocess\.(?:chdir|umask)\s*\(/,
+  // vitest never forgets a spy or the object it was put on, not even once it is restored, and a
+  // whole server's database leads to the rest of that server: 600 MB a file, until the process ends.
+  /\bvi\s*\.\s*spyOn\(\s*storage\.db\s*,/,
 ];
 
 const testFilesUnder = (dir: string): string[] =>
@@ -96,11 +99,15 @@ const literalGlob = (path: string): string => path.split(sep).join('/').replace(
  *  10–141 s, so the start was often close to that bound. The sweep of `282cc1f6c` passed it: both
  *  files failed at launch, with none of their 116 tests run, while every test that ran passed.
  *
- *  The suite's own load is the cause, so this removes it: a group with a higher `groupOrder` starts
+ *  The suite's own load is one cause, so this removes it: a group with a higher `groupOrder` starts
  *  only once every file of the lower groups has finished (vitest 4), and Chrome starts on a machine
  *  the rest of the suite has left. Within the group the files still run side by side, up to the run's
  *  workers. Alone on an idle machine, five of them together took 127 s.
- *  ⚠ Load from outside the suite (the sweep Mac's own desktop) is still the machine's. */
+ *  ⚠ Load from outside the suite (the sweep Mac's own desktop) is still the machine's. It counted for
+ *  far more than it was because Chrome ran the extension at background priority, on the two slow cores
+ *  only: a backup there cost nine files on 2026-12-24, with seven cores idle. The fixture prevents that
+ *  now (`NORMAL_PRIORITY`). ⇒ Out of time on a Mac that is not busy: look at the priorities first
+ *  (`ps -axo pri,command`; 4 is the background). */
 const LAUNCHES_CHROME = /\bcreateReviewedBrowserFixture\s*\(/;
 
 interface ScannedRoot {
@@ -213,6 +220,13 @@ const STANDALONE_DRIVES: Readonly<Record<string, string>> = {
 const STANDALONE_LEFT_OUT = Object.entries(STANDALONE_DRIVES)
   .filter(([, variable]) => process.env[variable] !== '1').map(([file]) => file);
 
+/** Test files this run leaves out, by path, comma-separated. The shared run sets it for its two longest Chrome
+ *  files while nothing they cover has changed since they passed, for at most a day (the owner, 2026-12-22:
+ *  `scripts/lib/suite-long-chrome.mjs`). Unset, as in any run by hand, it leaves nothing out.
+ *  ⚠ `--exclude` on the command line cannot do this: with `projects` it leaves out nothing, and says nothing
+ *  (vitest 4.1.4). */
+const LEFT_OUT = (process.env.RECUED_TESTS_LEFT_OUT ?? '').split(',').filter((file) => file !== '').map(literalGlob);
+
 export default defineConfig({
   resolve: {
     // Prefer .ts over .js when extensions are omitted.
@@ -283,6 +297,11 @@ export default defineConfig({
      *  those stay, because they document WHICH tests those are. */
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    /** ⛔ NO SERVER THAT A TEST STARTS ASKS THE LIVE RELEASE FEED. The feed's request count is the only
+     *  count of servers there is (internal design notes § 2a), and a test server is not one of them.
+     *  One that runs from source has no feed anyway (`SERVER_IS_BUILT`); this is for the built ones,
+     *  which inherit it (`helpers/server-bundle.ts`). A test about the feed passes its own `env`. */
+    env: { RECUED_RELEASE_MANIFEST_URL: '' },
     // The five test roots are named in `projects` below.
     exclude: [
       '**/node_modules/**',
@@ -313,6 +332,7 @@ export default defineConfig({
       ...(LIVE_DRIVES_ASKED_FOR ? [] : [...AGENT_CLI_LIVE_DRIVES, ...LOCAL_TOOL_LIVE_DRIVES]),
       // Unless asked for by its own variable — see `STANDALONE_DRIVES`.
       ...STANDALONE_LEFT_OUT,
+      ...LEFT_OUT,
     ],
     // ⛔⛔⛔ FORKS, AND THIS IS NOT A PREFERENCE. The threads pool DIES on the
     // backend suite: SIGSEGV (exit 139) with zero test failures, reproducible
@@ -377,6 +397,15 @@ export default defineConfig({
      *  nice 19): import 1,278 s → 241-352 s, test time level at ~1,230 s. (The 10-08 run's test time
      *  had RISEN to 2,310 s — the failures' own cost, which is why that run looked like no gain.)
      *  Worker memory peaked at 1.6 GB, 4.6 GB for all six.
+     *  ⛔ 2026-12-22 — with 4 workers on the 24 GB Mac (740 backend files each) two of three full runs
+     *  ended unfinished: a worker reached its own 4.2 GB heap limit, the same however busy the Mac is,
+     *  and `real-chrome` never started. Every composed server that a test had closed stayed in memory,
+     *  22 MB each: its chat queue and its messenger bridge kept a timer that looked at the closed
+     *  database, did nothing, and held the server. A worker held 2.8 GB after 67 files. Both timers now
+     *  end with their database. Three files that spy on a whole server's database added 600 MB each,
+     *  for good, and have a process of their own (`SHARES_PROCESS_STATE`, last line). Since then, over
+     *  all 2,952 files with 4 workers: at most 1.8 GB in use, in a worker that ran 1,090 of them.
+     *  ⚠ A timer that a new part of the server starts by itself must end with its database too.
      *  🏁 `apps/` SHARES TOO (`apps-shared`, 2026-10-09), and needed no reset: its 448 files ran in
      *  Node with no DOM environment, and all 9,453 tests passed in default AND shuffled order, in
      *  31 s and 30 s against 61 s isolated (6 workers, nice 19; import 245 s → 112 s).
@@ -397,6 +426,11 @@ export default defineConfig({
           ],
           // A file that starts Chrome runs last, in `real-chrome` (`LAUNCHES_CHROME`), in every project.
           exclude: REAL_CHROME,
+          // Each of these files loads what it tests anew, up to the whole server, and its first test waits for that: 6 and 7
+          // seconds alone in d-329-chat-check-composition and d-320-connections-argument-composition, past 30 in four busy
+          // runs (2026-12-22 and 23). Twelve more files here load it the same way. A hung test still fails.
+          testTimeout: 90_000,
+          hookTimeout: 90_000,
         },
       },
       {

@@ -19,8 +19,10 @@ import {
   buildRecipeOpCoverage,
 } from '../mcp-server.js';
 import { buildPackOpResolution } from '../pack-inventory.js';
-import { buildRawOpToolDescriptors, RAW_OP_TOOL_TITLE_MAX, rawOpToolTitle, visibleRawOps } from '../raw-op-tool-catalog.js';
+import { appToolName, buildRawOpToolDescriptors, RAW_OP_TOOL_TITLE_MAX, rawOpLookupInputSchema, rawOpToolEntriesFrom, rawOpToolTitle, toolNamesByDeclaredOp, visibleRawOps }
+  from '../raw-op-tool-catalog.js';
 import {
+  createChatPackActionLookup,
   createChatRawOpDispatch,
   createChatRawOpSource,
   createChatRawOpTurnedOffSource,
@@ -35,8 +37,14 @@ import {
   type ScanFn,
   type ToolEntry,
 } from '@recued/contracts';
+import { mcpGeneratedPackSlug } from '@recued/ingredient-authoring';
+import { withModernMcpRequestMeta } from '@recued/ingredients/mcp-protocol.js';
 
 // ── fixtures ─────────────────────────────────────────────────────────
+
+/** What a contract's switches for `deal.search` and `deal.create` are kept under. */
+const SEARCH_SWITCH = 'recued-core/crm-catalog.deal.search';
+const CREATE_SWITCH = 'recued-core/crm-catalog.deal.create';
 
 /** A normal connection-kind catalog (externally exposable) with a READ op +
  *  a WRITE op. The per-op `risk_tier` (Invariant 1) drives raw-op classification. */
@@ -52,9 +60,10 @@ const crmCatalog: IngredientManifest = {
   tags: [],
   input: {},
   output: {},
+  // A marketplace pack's own ids: a slash, and here not even the name of the pack in the tool's.
   operations: {
-    'deal.search': { operation_id: 'deal.search', risk_tier: 'read', description: 'Search deals.' },
-    'deal.create': { operation_id: 'deal.create', risk_tier: 'write', description: 'Create a deal.' },
+    'deal.search': { operation_id: SEARCH_SWITCH, risk_tier: 'read', description: 'Search deals.' },
+    'deal.create': { operation_id: CREATE_SWITCH, risk_tier: 'write', description: 'Create a deal.' },
   },
 };
 
@@ -107,6 +116,9 @@ const scanInstalledPacks = () => scan('installed_pack', []);
 const READ_OP = 'recued_op_recued-core.crm-pack.deal.search';
 const WRITE_OP = 'recued_op_recued-core.crm-pack.deal.create';
 const CLI_OP = 'recued_op_recued-core.whisper-pack.audio.transcribe';
+/** Their names in an AI app's list (D-418, R8). */
+const READ_TOOL = 'recued_op_recued-core_crm-pack_deal_search';
+const WRITE_TOOL = 'recued_op_recued-core_crm-pack_deal_create';
 
 const depsFor = (gate?: (name: string) => boolean) =>
   ({
@@ -151,6 +163,40 @@ describe('grant catalog raw-op projection', () => {
     );
     expect(names).not.toContain(WRITE_OP); // suppressed — a recipe covers it
     expect(names).toContain(READ_OP); // reads are unaffected
+  });
+
+  it('a recipe the owner made or changed takes no action away; a pack\'s own still does (D-428 §5.3)', () => {
+    // The first office job kept as a recipe took "change a document" away from every other job in Chat.
+    const covering = (source: 'inline' | 'pair-sync' | 'bundled') => buildRecipeOpCoverage({
+      ids: () => ['cover-deal-create'],
+      get: () => ({ steps: [{ id: 's', op: 'recued-core.crm-pack.deal.create' }] }) as never,
+      getStored: () => ({ source }) as never,
+    });
+    const offered = (source: 'inline' | 'pair-sync' | 'bundled') =>
+      buildRawOpToolDescriptors(scanInstalledPacks, (slug) => registry().get(slug), covering(source)).map((d) => d.wireName);
+    expect(offered('inline')).toEqual([READ_OP, WRITE_OP]);
+    expect(offered('pair-sync')).toEqual([READ_OP]);
+    expect(offered('bundled')).toEqual([READ_OP]);
+  });
+
+  it('one action is found by the name Chat calls it, with what it does to the app (D-428 §5.3)', () => {
+    const packActionOf = createChatPackActionLookup({
+      scanInstalledPacks,
+      getExecutorConfig: () => ({ manifests: registry() }) as never,
+      getCanonicalOpTools: () => [{ wireName: 'recued_canonical_deal.update', opId: 'deal.update', description: 'Change a deal.', title: 'Change a deal',
+        inputSchema: {}, classification: 'write', alias: 'deal', verb: 'update', connections: ['crm'] }],
+    });
+    const found = (name: string) => { const one = packActionOf(name); return one && [one.name, one.tier, one.classification, one.risk_tier]; };
+    expect(found(READ_OP)).toEqual([READ_OP, 2, 'read', 'read']);
+    expect(found(WRITE_OP)).toEqual([WRITE_OP, 2, 'write', 'write']);
+    // A local program's action is not offered in Chat, yet a job that ran one did run it.
+    expect(found(CLI_OP)).toEqual([CLI_OP, 2, 'read', 'read']);
+    expect(found('recued_canonical_deal.update')).toEqual(['recued_canonical_deal.update', 2, 'write', undefined]);
+    // For the owner's Learning page: the title an app is shown.
+    expect([READ_OP, 'recued_canonical_deal.update'].map((name) => packActionOf(name)!.title)).toEqual([
+      buildRawOpToolDescriptors(scanInstalledPacks, (slug) => registry().get(slug)).find((d) => d.wireName === READ_OP)!.title, 'Change a deal']);
+    for (const gone of ['recued_op_recued-core.crm-pack.deal.nope', 'recued_op_recued-core.other-pack.deal.search',
+      'recued_canonical_deal.delete', 'recued_op_', 'mail.search', 'recued-core.crm-pack.deal.search']) expect(found(gone)).toBeNull();
   });
 
   it('maps a lowered ingredient-step write to its op id + suppresses it (with the pack resolution)', () => {
@@ -360,13 +406,11 @@ describe('grant catalog raw-op projection', () => {
 describe('tools/list raw-op advertisement', () => {
   it('the owner (no gate) sees raw read + write ops, not cli ops', async () => {
     const res = (await _testing.handleToolsList(depsFor())) as { tools: Array<{ name: string }> };
-    const names = res.tools.map((t) => t.name);
-    expect(names).toContain(READ_OP);
-    expect(names).toContain(WRITE_OP); // Inc B-writes — emitted (no recipe covers it here)
-    expect(names).not.toContain(CLI_OP);
+    // Inc B-writes — the write is emitted (no recipe covers it here); no cli op is.
+    expect(res.tools.map((t) => t.name).filter((name) => name.startsWith('recued_op_')).sort()).toEqual([WRITE_TOOL, READ_TOOL]);
   });
 
-  it('suppresses a recipe-covered raw WRITE in tools/list', async () => {
+  it("suppresses a recipe-covered raw WRITE in the owner's own tools/list", async () => {
     const recipeStore = {
       ids: () => ['cover'],
       get: () => ({ steps: [{ id: 's', op: 'recued-core.crm-pack.deal.create' }] }) as never,
@@ -378,8 +422,8 @@ describe('tools/list raw-op advertisement', () => {
       tools: Array<{ name: string }>;
     };
     const names = res.tools.map((t) => t.name);
-    expect(names).not.toContain(WRITE_OP); // recipe covers it → suppressed
-    expect(names).toContain(READ_OP);
+    expect(names).not.toContain(WRITE_TOOL); // recipe covers it → suppressed
+    expect(names).toContain(READ_TOOL);
   });
 
   it('suppresses an ingredient-step-covered raw WRITE in tools/list (call-site wiring)', async () => {
@@ -402,8 +446,26 @@ describe('tools/list raw-op advertisement', () => {
       tools: Array<{ name: string }>;
     };
     const names = res.tools.map((t) => t.name);
-    expect(names).not.toContain(WRITE_OP); // ingredient-step covers it → suppressed
-    expect(names).toContain(READ_OP);
+    expect(names).not.toContain(WRITE_TOOL); // ingredient-step covers it → suppressed
+    expect(names).toContain(READ_TOOL);
+  });
+
+  // § 8 calls the preference "a default, not a lock". Left out of an app's list too, 471 shipped actions stood as on in its
+  // contract while the app was never told of them (until 2026-12-23).
+  it.each([
+    ['an app', {}, true], ['a customer', { customerContractGrants: true }, true], ['another Recued server', {}, false],
+  ])('⛔ shows %s the change its contract has on, though a recipe makes it too', async (_who, more, forApp) => {
+    const recipeStore = { ids: () => ['cover'], get: () => ({ steps: [{ id: 's', op: 'recued-core.crm-pack.deal.create' }] }) };
+    const listedWith = async (on: string): Promise<string[]> => {
+      const { tools } = await _testing.handleToolsList({
+        ...depsFor(() => false), ...more, recipeStore, boundContractId: 'ct_app', boundContractActive: true,
+        opAdmissionGate: { isFrozenByPause: () => false, isOpGranted: (_source: ExecutionSource, id: string | undefined) => id === on },
+      } as unknown as Parameters<typeof _testing.handleToolsList>[0], forApp) as { tools: Array<{ name: string }> };
+      return tools.map(({ name }) => name).filter((name) => name.startsWith('recued_op_'));
+    };
+    expect(await listedWith(CREATE_SWITCH)).toEqual([forApp ? WRITE_TOOL : WRITE_OP]);
+    expect(await listedWith(SEARCH_SWITCH)).toEqual([forApp ? READ_TOOL : READ_OP]);
+    expect(await listedWith('nothing')).toEqual([]);
   });
 
   it('a door sees ONLY its granted raw ops (per-token gate)', async () => {
@@ -411,7 +473,7 @@ describe('tools/list raw-op advertisement', () => {
       tools: Array<{ name: string }>;
     };
     const names = res.tools.map((t) => t.name);
-    expect(names).toContain(READ_OP);
+    expect(names).toContain(READ_TOOL);
     // ai-classify is not granted by this gate → filtered out alongside everything else.
     expect(names).not.toContain('recued_ingredient_crm-catalog');
   });
@@ -420,7 +482,7 @@ describe('tools/list raw-op advertisement', () => {
     const res = (await _testing.handleToolsList(depsFor(() => false))) as {
       tools: Array<{ name: string }>;
     };
-    expect(res.tools.map((t) => t.name)).not.toContain(READ_OP);
+    expect(res.tools.map((t) => t.name)).not.toContain(READ_TOOL);
   });
 
   it('an admitted seller customer sees raw ops from its contract, not its token checklist', async () => {
@@ -433,14 +495,14 @@ describe('tools/list raw-op advertisement', () => {
       opAdmissionGate: {
         isFrozenByPause: () => false,
         isOpGranted: (_source: ExecutionSource, opId: string | undefined) =>
-          opId === 'recued-core.crm-pack.deal.search',
+          opId === SEARCH_SWITCH,
       },
     } as unknown as Parameters<typeof _testing.handleToolsList>[0])) as {
       tools: Array<{ name: string }>;
     };
     const names = res.tools.map((tool) => tool.name);
-    expect(names).toContain(READ_OP);
-    expect(names).not.toContain(WRITE_OP);
+    expect(names).toContain(READ_TOOL);
+    expect(names).not.toContain(WRITE_TOOL);
     // Non-raw tools keep the ordinary per-token checklist and remain hidden.
     expect(names).not.toContain('recued_listRecipes');
   });
@@ -590,13 +652,12 @@ describe('D-225 § 9.5.1 — the CHAT catalog gets the same raw-op source', () =
   it('names the actions switched off for the owner, and nothing for any other caller', () => {
     const all = createChatRawOpSource(chatDeps(scanInstalledPacks))();
     expect(all.length).toBeGreaterThan(1);
-    const [off] = all.map((entry) => entry.name);
-    const opIdOf = (name: string) => name.replace(/^recued_op_/, '');
+    const off = READ_OP;
     const withGate = (ownerGoverned: boolean) => ({
       ...chatDeps(scanInstalledPacks),
       getOpAdmissionGate: () => ({
         isOwnerGoverned: () => ownerGoverned,
-        isOpGranted: (_source: unknown, opId: string) => opId !== opIdOf(off!),
+        isOpGranted: (_source: unknown, opId: string) => opId !== SEARCH_SWITCH,
         isFrozenByPause: () => false,
         isOwnerRecipeGranted: () => true,
       }),
@@ -649,7 +710,7 @@ describe('D-225 § 9.5.1 — the CHAT catalog gets the same raw-op source', () =
     expect(names).toContain(READ_OP);
   });
 
-  it('🔑 chat and the door suppress the SAME op — one doctrine, one answer', () => {
+  it("🔑 chat and the owner's picker suppress the SAME op — one doctrine, one answer", () => {
     const steps = [{ id: 's', op: 'recued-core.crm-pack.deal.create' }];
     const chat = createChatRawOpSource(chatDepsWithRecipe(steps))();
     const reg = registry();
@@ -785,9 +846,8 @@ describe('D-225 § 9.8 — visibleRawOps: the caller-facing catalog comes from t
   it('a caller sees only what its contract grants', () => {
     const all = universe();
     expect(all.length).toBeGreaterThan(1);
-    const only = all[0]!.opId;
-    const visible = visibleRawOps(all, (opId) => opId === only);
-    expect(visible.map((d) => d.opId)).toEqual([only]);
+    const visible = visibleRawOps(all, (grantId) => grantId === SEARCH_SWITCH);
+    expect(visible.map((d) => d.wireName)).toEqual([READ_OP]);
   });
 
   it('a PERMISSIVE caller (owner / wildcard door) sees the whole universe', () => {
@@ -816,6 +876,12 @@ describe('D-225 § 9.8 — visibleRawOps: the caller-facing catalog comes from t
     expect(chooser.length).toBeGreaterThan(0);
   });
 
+  it('two packs that share a catalog share its switches, and each keeps its own tool', () => {
+    const packs = () => [...PACK_ROWS, { segments: ['crm-lite'], value: { publisher: 'recued-core', ingredient_ids: ['crm-catalog'] } }] as unknown as ReturnType<typeof scanInstalledPacks>;
+    expect(toolNamesByDeclaredOp(packs, (slug) => registry().get(slug)).get(SEARCH_SWITCH))
+      .toEqual([READ_OP, 'recued_op_recued-core.crm-lite.deal.search']);
+  });
+
   it('is a pure filter — it re-decides nothing about admission', () => {
     // The resolution stays `isOpGranted` / `opAuthorDefault` /
     // `ownerOnlyAdjustedAuthorDefault`, already correct and already tested. This
@@ -823,8 +889,8 @@ describe('D-225 § 9.8 — visibleRawOps: the caller-facing catalog comes from t
     // exactly the drift the shared function exists to prevent.
     const all = universe();
     const seen: string[] = [];
-    visibleRawOps(all, (opId) => { seen.push(opId); return true; });
-    expect(seen).toEqual(all.map((d) => d.opId));
+    visibleRawOps(all, (grantId) => { seen.push(grantId); return true; });
+    expect(seen).toEqual(all.map((d) => d.grantId));
   });
 });
 
@@ -844,7 +910,7 @@ describe('D-225 § 9.8.1 — chat’s catalog FILTERS by the turn’s contract',
     createChatRawOpSource({
       getExecutorConfig: () => ({ manifests: registry() }),
       scanInstalledPacks,
-      ...(opts.gate ? { getOpAdmissionGate: () => opts.gate } : {}),
+      ...(opts.gate ? { getOpAdmissionGate: () => ({ isOwnerGoverned: () => true, ...opts.gate }) } : {}),
     } as never)(opts.source);
 
   it('⛔ a caller granted NOTHING sees NO raw ops', () => {
@@ -863,13 +929,11 @@ describe('D-225 § 9.8.1 — chat’s catalog FILTERS by the turn’s contract',
   it('a granted caller sees exactly what it was granted', () => {
     // The permitting half — without it, the two denials above would pass on a
     // source that returns nothing at all.
-    const all = buildRawOpToolDescriptors(scanInstalledPacks, (s) => registry().get(s));
-    const only = all[0]!.opId;
     const entries = chatSource({
-      gate: { isOpGranted: (_s, opId) => opId === only },
+      gate: { isOpGranted: (_s, opId) => opId === SEARCH_SWITCH },
       source: sourceful,
     });
-    expect(entries.map((e) => e.name)).toEqual([`recued_op_${only}`]);
+    expect(entries.map((e) => e.name)).toEqual([READ_OP]);
   });
 
   it('⚠ with NO gate wired the catalog is unfiltered — today’s behaviour, explicit', () => {
@@ -877,6 +941,269 @@ describe('D-225 § 9.8.1 — chat’s catalog FILTERS by the turn’s contract',
     // why it is pinned: it must be a decision someone reads, not a hole.
     const entries = chatSource({ source: sourceful });
     expect(entries.length).toBeGreaterThan(0);
+  });
+});
+
+describe("D-418 — what an AI app reads of a pack's actions", async () => {
+  /** An MCP server's connection, and the pack an install makes of its tools. */
+  const SERVER = { kind: 'mcp', name: 'my-notes', display_name: 'My notes' };
+  const packOf = ({ kind, name }: { kind: string; name: string }) => mcpGeneratedPackSlug({ kind, name });
+  const PACK = await packOf(SERVER);
+  const TITLE = { type: 'object', properties: { title: { type: 'string', description: 'Its title.' } }, required: ['title'] };
+  /** Two tools of one MCP server, as an install names them (`mcpToolOpSegment`). */
+  const made = {
+    ...crmCatalog, slug: PACK, name: 'Mcp Aaaa Catalog', author: 'recued-local',
+    operations: Object.fromEntries([['read_note_60dca651', 'Read one note.'], ['delete_note_fc042932', 'Delete one note.']]
+      .map(([op, description]) => [op, { operation_id: `recued-local.${PACK}.${op}`, risk_tier: 'write', description }])),
+    surfaces: { api: { transport: 'mcp', executes: Object.fromEntries(['read_note_60dca651', 'delete_note_fc042932']
+      .map((op) => [op, { kind: 'mcp', tool: op.slice(0, -9), arguments_schema: TITLE }])) } },
+  } as unknown as IngredientManifest;
+  const closed = {
+    ...crmCatalog,
+    operations: { 'deal.search': { ...crmCatalog.operations!['deal.search'], request_schema: TITLE } },
+  } as unknown as IngredientManifest;
+  type Deps = Parameters<typeof _testing.dispatch>[1];
+  const door = (catalog: IngredientManifest, slug: string, more: object = {}) => ({
+    ...depsFor(),
+    connectionStore: { list: (only?: { kind: string }) => (only?.kind === 'mcp' ? [SERVER] : []) },
+    executorConfig: { manifests: { get: (name: string) => (name === catalog.slug ? catalog : null), slugs: () => [catalog.slug] } },
+    contractScan: (scope: string) => (scope === 'installed_pack'
+      ? [{ segments: [slug], value: { publisher: catalog.author, ingredient_ids: [catalog.slug] } }] : []),
+    ...more,
+  }) as unknown as Deps;
+  interface Tool { name: string; description: string; inputSchema: { properties: Record<string, unknown>; required?: string[] }; annotations: { title: string } }
+  /** What a client gets for the pack's actions: an AI app, or the one that names itself `client`. */
+  const listed = async (catalog: IngredientManifest, slug: string, client = 'claude-code'): Promise<Tool[]> => {
+    const answer = await _testing.dispatch(
+      { jsonrpc: '2.0', id: 1, method: 'tools/list', params: withModernMcpRequestMeta({}, { name: client, version: '1' }) }, door(catalog, slug));
+    return (answer!.result as { tools: Tool[] }).tools.filter(({ name }) => name.startsWith('recued_op_'));
+  };
+
+  it("an MCP server's tool keeps its own arguments, and need not name a connection", async () => {
+    const [tool] = await listed(made, PACK);
+    expect(tool!.inputSchema.properties).toMatchObject({ title: TITLE.properties.title, connection: { type: 'string' } });
+    expect(tool!.inputSchema.required).toEqual(['title']);
+    expect(tool!.description).not.toContain('pass "connection"');
+  });
+
+  it("is told which server the tool is from, as another server can have one that reads the same (R5)", async () => {
+    const [tool] = await listed(made, PACK);
+    expect(tool!.annotations.title).toBe('My notes: Read one note');
+    expect(tool!.description).toBe('[write] Read one note. (from the MCP server "My notes")');
+    const twice = [SERVER, { ...SERVER, name: 'team-notes' }].map(({ name }) => appToolName(`recued_op_${READ_NOTE}`, name).slice(0, -9));
+    expect(twice).toEqual(['recued_op_my-notes_read_note', 'recued_op_team-notes_read_note']);
+  });
+
+  it("nor need any other pack's action, whose words stay its own", async () => {
+    const [tool] = await listed(closed, 'crm-pack');
+    expect(tool!.inputSchema.required).toEqual(['title']);
+    expect(tool!.name).toBe(READ_TOOL);
+    expect(tool!.annotations.title).toBe('CRM: Search deals');
+  });
+
+  it("one server's tools keep names of their own in an app that cuts them, as VS Code does at 64", async () => {
+    const names = (await listed(made, PACK)).map(({ name }) => name);
+    expect(names).toEqual([
+      expect.stringMatching(/^recued_op_my-notes_read_note_[a-f0-9]{8}$/), expect.stringMatching(/^recued_op_my-notes_delete_note_[a-f0-9]{8}$/)]);
+    const long = ['a', 'b'].map((server) => appToolName(`recued_op_recued-local.mcp-${server.repeat(32)}.${'x'.repeat(48)}_60dca651`, 'the-notes-of-the-whole-team'));
+    expect(long.map((name) => name.length)).toEqual([50, 50]);
+    expect(long[0]).not.toBe(long[1]);
+    // A server's long name leaves room for what its tool does.
+    expect(appToolName(`recued_op_recued-local.${PACK}.search_all_pages_60dca651`, 'the-notes-of-the-whole-team'))
+      .toMatch(/^recued_op_the-notes-of-th_search_pages_[a-f0-9]{8}$/);
+  });
+
+  it.each([
+    ['github-rest-collaboration-1.projects.get_user_item', 'github_projects_get_user_item'],
+    // A verb is at one of its ends, so the words that go are in the middle.
+    ['deel-contractors.invoice_adjustments.create_invoice_adjustment_review', 'deel_create_invoice_review'],
+    ['clickhouse-cloud-organizations-access.organization.organization_byoc_infrastructure_update', 'clickhouse_organization_update'],
+    // One word says little: where it sits comes with it, then more of the pack's name.
+    ['microsoft-intune.compliance_policy.search', 'microsoft_intune_policy_search'],
+    [`acme-crm-records.${'x'.repeat(60)}`, `acme_${'x'.repeat(26)}`],
+  ])("a shipped pack's action whose name is too long for VS Code gets the words that fit (R6): %s", (action, words) => {
+    const wire = `recued_op_recued-core.${action}`;
+    expect(appToolName(wire)).toMatch(new RegExp(`^recued_op_${words}_[a-f0-9]{8}$`));
+    expect(appToolName(wire).length).toBeLessThanOrEqual(50);
+    // Its pack's next action can have the same words, so the end is its own.
+    expect(appToolName(`${wire}s`)).not.toBe(appToolName(wire));
+  });
+
+  it('one that fits keeps every word of its name, in the signs every AI service takes (R8)', () => {
+    expect(appToolName(READ_OP)).toBe(READ_TOOL);
+    const fits = `recued_op_recued-core.crm.${'x'.repeat(24)}`;
+    expect([fits.length, appToolName(fits)]).toEqual([50, `recued_op_recued-core_crm_${'x'.repeat(24)}`]);
+    expect(appToolName(`${fits}x`)).toMatch(/^recued_op_crm_x{25}_[a-f0-9]{8}$/);
+  });
+
+  /** The actions whose permission was looked up when an app called `names`, giving the server's own argument alone. */
+  const reached = async (names: string[], more: object = {}, [catalog, slug]: [IngredientManifest, string] = [made, PACK], granted?: string) => {
+    const asked: Array<string | undefined> = [];
+    const opAdmissionGate = {
+      isOpGranted: (_source: unknown, opId?: string) => { asked.push(opId); return opId === granted; },
+      isFrozenByPause: () => false, isOwnerRecipeGranted: () => false, isOwnerGoverned: () => false,
+    };
+    for (const name of names) {
+      await _testing.dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { title: 'a' } } },
+        door(catalog, slug, { opAdmissionGate, ...more }));
+    }
+    return asked;
+  };
+  const READ_NOTE = `recued-local.${PACK}.read_note_60dca651`;
+
+  it('⛔ a call by a name two of a pack\'s actions would have reaches neither', async () => {
+    const search = crmCatalog.operations!['deal.search']!;
+    const twins = { ...crmCatalog, operations: { 'deal.list_all': search, 'deal_list.all': search, 'deal.read': search } } as unknown as IngredientManifest;
+    expect(await reached(['recued_op_recued-core_crm-pack_deal_read'], {}, [twins, 'crm-pack'])).toEqual([SEARCH_SWITCH]);
+    expect(await reached(['recued_op_recued-core_crm-pack_deal_list_all'], {}, [twins, 'crm-pack'])).toEqual([]);
+  });
+
+  it("an ingredient's tool, whose name can be too long as well, is called by the name it was given (R8)", async () => {
+    const slug = 'cockroachdb-cloud-networking-observability';
+    const catalog = { ...crmCatalog, slug } as IngredientManifest;
+    const asked: string[] = [];
+    const deps = door(catalog, 'crm-pack', { ownerAdmitAll: undefined, inboundTokenAuthorize: (name: string) => { asked.push(name); return name.startsWith('recued_ingredient_'); } });
+    const { tools } = await _testing.handleToolsList(deps) as { tools: Array<{ name: string }> };
+    expect(tools.map(({ name }) => name)).toEqual([expect.stringMatching(/^recued_ingredient_cockroachdb_cloud_[a-f0-9]{8}$/)]);
+    asked.length = 0;
+    await _testing.dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tools[0]!.name, arguments: {} } }, deps);
+    expect(asked).toContain(`recued_ingredient_${slug}`);
+  });
+
+  it('a call reaches the action by that name, and by its full name', async () => {
+    const [short] = await listed(made, PACK);
+    expect(await reached([short!.name, `recued_op_${READ_NOTE}`, 'recued_op_my-notes_read_note_00000000'])).toEqual([READ_NOTE, READ_NOTE]);
+  });
+
+  const customerUsage = {
+    reserveOnce: () => ({ admitted: true }), hasReservationKey: () => false, denialMessage: () => undefined, release: () => {}, commit: () => {},
+  };
+
+  it("so does a call to a shipped pack's action, whose switch is looked up under the id its pack declares", async () => {
+    const op = 'deal.list_stage_changes_of_one_pipeline';
+    const id = `${crmCatalog.author}.crm-pack.${op}`;
+    const switchId = `recued-core/crm-catalog.${op}`;
+    const long = { ...crmCatalog, operations: { [op]: { ...crmCatalog.operations!['deal.search']!, operation_id: switchId } } } as unknown as IngredientManifest;
+    const [tool] = await listed(long, 'crm-pack');
+    expect(tool!.name).toMatch(/^recued_op_crm_list_.*_pipeline_[a-f0-9]{8}$/);
+    expect(await reached([tool!.name, `recued_op_${id}`], {}, [long, 'crm-pack'])).toEqual([switchId, switchId]);
+    expect((await listed(long, 'crm-pack', 'recued-connection-probe'))[0]!.name).toBe(`recued_op_${id}`);
+
+    // An app's contract is asked before that, and a customer's before anything is charged.
+    const app = { ownerAdmitAll: undefined, boundContractId: 'ct_app', boundContractActive: true };
+    const customer = { ...app, customerContractGrants: true, customerUsage };
+    for (const who of [app, customer]) {
+      expect(await reached([tool!.name, `recued_op_${id}`], who, [long, 'crm-pack'])).toEqual([switchId, switchId]);
+      const asked = await reached([tool!.name], who, [long, 'crm-pack'], switchId);
+      expect(asked.length).toBeGreaterThan(1);
+      expect(new Set(asked)).toEqual(new Set([switchId]));
+    }
+    // A recipe that makes the same change takes neither the action nor its switch away.
+    const recipeStore = { ids: () => ['cover'], get: () => ({ steps: [{ id: 's', op: 'recued-core.crm-pack.deal.create' }] }) };
+    for (const who of [app, customer]) {
+      const asked = await reached([WRITE_OP], { ...who, recipeStore }, [crmCatalog, 'crm-pack'], CREATE_SWITCH);
+      expect(asked.length).toBeGreaterThan(1);
+    }
+    // One that no installed pack offers is asked about by the name it was called.
+    expect(await reached([`recued_op_${crmCatalog.author}.crm-pack.deal.gone`], app, [long, 'crm-pack'])).toEqual([`${crmCatalog.author}.crm-pack.deal.gone`]);
+  });
+
+  it('so does a call through a door that charges for it, which checks its arguments against the list first', async () => {
+    const [short] = await listed(made, PACK);
+    expect(await reached([short!.name], { customerUsage })).toEqual([READ_NOTE]);
+  });
+
+  it('another Recued server is given them as before: it refuses a tool whose name or inputs changed until its owner reviews it', async () => {
+    const [tool] = await listed(made, PACK, 'recued-connection-probe');
+    expect(tool!.name).toBe(`recued_op_recued-local.${PACK}.read_note_60dca651`);
+    expect(tool!.inputSchema).toEqual({
+      type: 'object',
+      properties: { connection: { type: 'string', description: 'Name of the enrolled connection to run this operation against (omit for ops that need none).' } },
+      additionalProperties: true,
+    });
+    expect((await listed(closed, 'crm-pack', 'recued-connection-probe'))[0]!.inputSchema.required).toEqual(['connection', 'title']);
+  });
+
+  describe("D-428 § 5.3 (7) — and what the owner's own chat reads: a connection only where they have a choice", () => {
+    const OWNER = { channel: 'chat', actor: 'user_self' } as ExecutionSource;
+    const ALIASES: Record<string, string> = { 'mcp:front': 'Front desk', 'mcp:harbour': 'Harbour House', 'api:front': 'Our sales', 'api:harbour': 'Our partner' };
+    /** The first action of a pack as Chat lists it, and as it looks it up by its name; `setUp`: the connections that serve it. */
+    const reads = (catalog: IngredientManifest, slug: string, setUp: string[], { theDefault, source = OWNER, ownerGoverned = true, noGate = false, off = false }: {
+      theDefault?: string; source?: ExecutionSource; ownerGoverned?: boolean; noGate?: boolean; off?: boolean } = {}) => {
+      const pack = { segments: [slug], value: { publisher: catalog.author, ingredient_ids: [catalog.slug] } };
+      const profile = { allowed_operations: Object.keys(catalog.operations!), catalog_slug: catalog.slug };
+      const deps = {
+        getExecutorConfig: () => ({ manifests: { get: () => catalog } }), scanInstalledPacks: () => [pack],
+        getOpAdmissionGate: () => (noGate ? undefined : { isOwnerGoverned: () => ownerGoverned, isOpGranted: () => !off }),
+        getRawOpDispatchDeps: () => ({
+          contractScan: (scope: string) => (scope === 'installed_pack' ? [pack]
+            : scope === 'connection_catalog_binding' ? setUp.map((name) => ({ segments: [name, catalog.slug], value: { catalog_slug: catalog.slug, installed_pack_id: slug } }))
+              : scope === 'pack_connection_default' && theDefault !== undefined ? [{ segments: [slug, 'its-slot'], value: { connection_name: theDefault } }] : []),
+          connectionOperationProfiles: { list: () => [...setUp.map((name) => [name, profile]), ['slack', { allowed_operations: [], catalog_slug: 'slack-catalog' }]] },
+          connectionStore: { get: (kind: string, name: string) => (ALIASES[`${kind}:${name}`] === undefined ? null : { display_name: ALIASES[`${kind}:${name}`] }) },
+        }),
+      } as unknown as Parameters<typeof createChatRawOpSource>[0];
+      const [entry] = (off ? createChatRawOpTurnedOffSource : createChatRawOpSource)(deps)(source);
+      return { entry: entry!, words: entry!.description, list: entry!.arg_schema as Schema, lookup: rawOpLookupInputSchema(entry!) as Schema };
+    };
+    interface Schema { properties: Record<string, unknown>; required?: string[] }
+    const ONE = /(?:enrolled )?connection/u;
+
+    it('one connection, or none: it is asked for none, on the list, by its name and where it is switched off', () => {
+      for (const setUp of [['front'], []]) {
+        for (const off of [false, true]) {
+          const mcp = reads(made, PACK, setUp, { off });
+          expect(mcp.words).not.toMatch(ONE);
+          expect(mcp.list).toEqual({ type: 'object', properties: {}, additionalProperties: true });
+          expect(mcp.lookup).toMatchObject({ properties: { title: TITLE.properties.title }, required: ['title'] });
+          expect(mcp.lookup.properties).not.toHaveProperty('connection');
+          const own = reads(closed, 'crm-pack', setUp, { off });
+          expect(own.words).toBe('[read] Search deals. (pack recued-core.crm-pack) — raw catalog operation.');
+          expect(Object.keys(own.list.properties)).toEqual(['title']);
+          expect(own.list.required).toEqual(['title']);
+          expect(own.lookup).toEqual(own.list);
+        }
+      }
+    });
+
+    it('several: it may name one of them, as the user calls them, or leave it out for the default', () => {
+      const start = "Which of the user's connections this call uses. ";
+      const leave = 'Leave it out to use the default; set it when the user names another connection (they may call it an account). ';
+      const mcp = reads(made, PACK, ['harbour', 'front'], { theDefault: 'front' });
+      const connection = { type: 'string', enum: ['front', 'harbour'], description: `${start}${leave}front: Front desk (default); harbour: Harbour House` };
+      expect(mcp.list.properties).toEqual({ connection });
+      expect(mcp.lookup.properties).toEqual({ connection, title: TITLE.properties.title });
+      expect(mcp.lookup.required).toEqual(['title']);
+      expect(mcp.words).not.toMatch(ONE);
+      // Another app's connection can have the same name, with an alias of its own.
+      const own = reads(closed, 'crm-pack', ['harbour', 'front'], { theDefault: 'harbour' });
+      expect(own.list.properties.connection).toEqual({ ...connection, description: `${start}${leave}front: Our sales; harbour: Our partner (default)` });
+      expect(own.list.required).toEqual(['title']);
+    });
+
+    it('several and no default: it is to ask the user which, unless they named it', () => {
+      expect(reads(made, PACK, ['front', 'harbour']).lookup.properties.connection).toMatchObject({ enum: ['front', 'harbour'],
+        description: "Which of the user's connections this call uses. None of them is the default: ask the user which one, unless they named it. "
+          + 'front: Front desk; harbour: Harbour House' });
+    });
+
+    it("⛔ a goal's own turn and an AI automation's are shown no name, and read what they always read", () => {
+      const goal = { channel: 'reactive', actor: 'system', goal: { goal_id: 'g', wake_id: 'w', uses: { kinds: [], packs: ['recued-core.crm-pack', `recued-local.${PACK}`] } } } as unknown as ExecutionSource;
+      const automation = { channel: 'reactive', actor: 'system' } as ExecutionSource;
+      for (const [catalog, slug] of [[made, PACK], [closed, 'crm-pack']] as const) {
+        const [asBefore] = rawOpToolEntriesFrom(buildRawOpToolDescriptors(() => [
+          { segments: [slug], value: { publisher: catalog.author, ingredient_ids: [catalog.slug] } }], () => catalog), { includeMcpBinding: true });
+        // A goal is the owner's own work: that alone must not show it the names. Nor does a server that asks no gate.
+        for (const turn of [{ source: goal }, { source: automation, ownerGoverned: false }, { source: automation, noGate: true },
+          { source: { ...OWNER, channel: 'mcp' } as ExecutionSource, noGate: true }]) {
+          const { entry, lookup } = reads(catalog, slug, ['front', 'harbour'], { theDefault: 'front', ...turn });
+          expect(JSON.stringify(entry)).toBe(JSON.stringify(asBefore));
+          expect(entry.description).toContain('pass "connection" to bind an enrolled connection');
+          expect(lookup.required).toEqual(['connection', 'title']);
+          expect(lookup.properties.connection).toEqual({ type: 'string', description: 'Name of the enrolled connection to run this operation against (omit for ops that need none).' });
+        }
+      }
+    });
   });
 });
 
@@ -906,7 +1233,7 @@ describe('a raw op is titled by its app and what it does', () => {
     type Listed = { tools: Array<{ name: string; annotations?: Record<string, unknown> }> };
     const res = (await _testing.handleToolsList(depsFor())) as Listed;
     const byName = new Map(res.tools.map((t) => [t.name, t.annotations]));
-    expect(byName.get(READ_OP)).toEqual({ title: 'CRM: Search deals', readOnlyHint: true, destructiveHint: false });
-    expect(byName.get(WRITE_OP)).toEqual({ title: 'CRM: Create a deal', readOnlyHint: false, destructiveHint: true });
+    expect(byName.get(READ_TOOL)).toEqual({ title: 'CRM: Search deals', readOnlyHint: true, destructiveHint: false });
+    expect(byName.get(WRITE_TOOL)).toEqual({ title: 'CRM: Create a deal', readOnlyHint: false, destructiveHint: true });
   });
 });

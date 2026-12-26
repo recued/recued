@@ -109,8 +109,8 @@ export interface CanonicalEvent {
   /** Best-effort conference-call URL. No per-provider normalization. */
   conference_url?: string;
 
-  /** Reminder offsets (minutes before start) as reported by the
-   *  adapter. Informational — recued does not enforce these. */
+  /** The alerts set on the event itself, in minutes before it starts (`calendarEventAlerts`). A connected calendar sends its own;
+   *  Recued sends those of its own calendar (`event-alerts.ts`). `[]`: the event wants none. Absent: nothing is set on it. */
   reminders?: ReadonlyArray<{
     method: 'popup' | 'email';
     minutes: number;

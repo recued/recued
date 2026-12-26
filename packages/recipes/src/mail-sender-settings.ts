@@ -24,10 +24,12 @@ import type { RecipeDefinition } from '@recued/contracts';
 const CONFIG_REF = /^\{\{config\.([A-Za-z0-9_-]+)\}\}$/;
 const STEP_REF = /^\{\{step\.([A-Za-z0-9_-]+)\}\}$/;
 
-/** A step that sends one email: the canonical op, or the kernel ingredient it
- *  lowers to. */
+/** The steps that send one email from the mailbox they are given: each by its
+ *  canonical op and by the kernel ingredient it lowers to. */
+const MAIL_SENDS: ReadonlySet<unknown> = new Set(['core.mail.send', 'mail-send',
+  'core.mail.document-reminder.send', 'mail-document-reminder-send']);
 const isMailSend = (step: Record<string, unknown>): boolean =>
-  step.op === 'core.mail.send' || step.ingredient === 'mail-send';
+  MAIL_SENDS.has(step.op) || MAIL_SENDS.has(step.ingredient);
 
 /** The declared variables this recipe sends mail from. Empty for a recipe that
  *  sends none, or takes its mailbox from anywhere else. */

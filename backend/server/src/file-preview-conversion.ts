@@ -147,7 +147,7 @@ export const createFilePreviewConversions = (
           } else if (state !== 'succeeded' || (job.terminalAt !== undefined && now() - job.terminalAt > 3000)) {
             takeResumedRunFinisher(job.result.run_id);
             fail(job, state === 'cancelled' ? 'Conversion was cancelled or was not approved. You can download the original file.'
-              : 'The conversion ended without a usable preview. Check Activity before trying again.');
+              : 'The conversion ended without a usable preview. Check Logs before trying again.');
           } else {
             // The anchor commits before the resumer delivers its finisher.
             // Let that delivery finish before reporting a lost result.
@@ -177,7 +177,7 @@ export const createFilePreviewConversions = (
         return { ...job.result };
       }
       if (['running', 'awaiting_approval'].includes(job.result.state) && job.key === request) {
-        if (job.requests.size >= 16) throw new RpcError('busy', 'This conversion is already open in several views. Follow the current conversion in Activity.', 429);
+        if (job.requests.size >= 16) throw new RpcError('busy', 'This conversion is already open in several views. Follow the current conversion in Logs.', 429);
         job.requests.add(args.request_id); return { ...job.result };
       }
     }

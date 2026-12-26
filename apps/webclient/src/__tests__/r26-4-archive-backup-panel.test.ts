@@ -22,6 +22,8 @@ import type {
 
 import {
   ARCHIVE_BACKUP_PANEL_ATTR,
+  ARCHIVE_BACKUP_PANEL_STYLES,
+  ARCHIVE_BACKUP_KEY_SHOW_ATTR,
   ARCHIVE_BACKUP_VIEW_ATTR,
   ARCHIVE_BACKUP_START_BTN_ATTR,
   ARCHIVE_RESTORE_START_BTN_ATTR,
@@ -65,6 +67,7 @@ import {
   type ArchiveRebindStashFn,
   type ArchiveStatusCaller,
 } from '../settings/archive-backup-panel.js';
+import { SECRET_STATE_ATTR, secretFieldCss } from '../shell/secret-on-screen.js';
 import type { ArchiveImportReceiptController, ArchiveImportReceiptState } from '../settings/archive-import-receipt.js';
 import { PASSPORT_RECOVERY_SUMMARY_ATTR } from '../settings/passport-recovery-summary.js';
 import { BackupFormValidationError } from '../settings/backup-form-validation.js';
@@ -493,6 +496,41 @@ describe('R26.4 Delta 2b — export', () => {
     const key = findByAttr(host, ARCHIVE_BACKUP_MNEMONIC_ATTR);
     expect(key?.parent?.tagName).toBe('LABEL');
     expect(textOf(key!.parent!)).toContain('24-word recovery key');
+  });
+
+  // Secret on screen: the typed key stays the box's value, but the box paints discs until Show.
+  it('paints the recovery-key box as discs until Show, toggled in place by a button outside its label', () => {
+    const { host, mount } = setupMount();
+    mount.clickBackup();
+    const key = findByAttr(host, ARCHIVE_BACKUP_MNEMONIC_ATTR)!;
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('hidden');
+    expect(ARCHIVE_BACKUP_PANEL_STYLES).toContain(secretFieldCss(`[${ARCHIVE_BACKUP_PANEL_ATTR}]`));
+    const show = findByAttr(host, ARCHIVE_BACKUP_KEY_SHOW_ATTR)!;
+    expect(show.getAttribute(ARCHIVE_BACKUP_KEY_SHOW_ATTR)).toBe(ARCHIVE_BACKUP_MNEMONIC_ATTR);
+    // Inside the label, the button's words would join the box's accessible name.
+    expect(show.parent?.tagName).not.toBe('LABEL');
+    expect(textOf(show)).toBe('Show the key');
+
+    show.click();
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('shown');
+    expect(textOf(show)).toBe('Hide the key');
+    // Toggled in place, so the box and the focused button are the same elements.
+    expect(findByAttr(host, ARCHIVE_BACKUP_MNEMONIC_ATTR)).toBe(key);
+    expect(findByAttr(host, ARCHIVE_BACKUP_KEY_SHOW_ATTR)).toBe(show);
+    show.click();
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('hidden');
+    expect(textOf(show)).toBe('Show the key');
+    mount.dispose();
+  });
+
+  it('the restore form paints its recovery-key box as discs too', () => {
+    const h = setupMount();
+    expect(h.mount.openStagedRestore(`recued-upload-${'b'.repeat(32)}.recued.archive`)).toBe(true);
+    expect(h.mount.getView()).toBe('restore-entry');
+    expect(findByAttr(h.host, ARCHIVE_RESTORE_MNEMONIC_ATTR)?.getAttribute(SECRET_STATE_ATTR)).toBe('hidden');
+    expect(findByAttr(h.host, ARCHIVE_BACKUP_KEY_SHOW_ATTR)?.getAttribute(ARCHIVE_BACKUP_KEY_SHOW_ATTR))
+      .toBe(ARCHIVE_RESTORE_MNEMONIC_ATTR);
+    h.mount.dispose();
   });
 
   it('keeps a keyboard-owned export on its progress and hands completion to Download', async () => {

@@ -1,7 +1,7 @@
 /** D-410 slice 4b — an AI automation's log on its dish's page (§17.1; §17.2 item 6): each action its AI decided in its
  *  cases, newest first, a page at a time (`ai_automation.log.list`). Each entry says what it was, what became of it and
- *  when, links to its case's Chat, and opens to why it ran, asked or was refused (the cell that decided it) and, in
- *  rehearsal, what each preset would have done, as the case's own items say it.
+ *  when, which case it is from by its name, links to its case's Chat, and opens to why it ran, asked or was refused (the
+ *  cell that decided it) and, in rehearsal, what each preset would have done, as the case's own items say it.
  *
  *  A panel that owns its DOM, as the page's other detail panels do: the page places its host in a slot on each
  *  repaint, so an open Why and the owner's focus survive the page's repaints, and the panel's own updates add and drop
@@ -20,7 +20,7 @@ import {
 import { formatClientDateTime } from '@recued/ui-shared';
 
 import { AI_ACTION_CORRECTION_STYLES, correctionControl, type CorrectAction } from './ai-automation-correction.js';
-import { aiCaseItemLine } from '../chat/ai-automation-case-bar.js';
+import { aiLogEntryLine, fillAiLogEntryAbout } from '../chat/ai-automation-case-bar.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeAiAutomationLogAddress, serializeChatSessionAddress } from '../shell/route.js';
 
@@ -181,6 +181,7 @@ export const mountAiAutomationLogPanel = (options: {
     readonly element: HTMLLIElement;
     readonly what: HTMLElement;
     readonly rest: HTMLElement;
+    readonly about: HTMLElement;
     readonly link: HTMLAnchorElement | undefined;
     readonly summary: HTMLElement | undefined;
     said: string;
@@ -189,10 +190,10 @@ export const mountAiAutomationLogPanel = (options: {
   }
   const items = new Map<string, Item>();
 
-  /** An entry's line, as the case's own items say it: what it was, what became of it, when. */
+  /** An entry's line, as the case's own items say it: what it was, what became of it, when; and which case it is from. */
   const fill = (item: Item, entry: AiAutomationLogEntry): void => {
-    const line = aiCaseItemLine(entry);
-    const said = `${line.what}${line.rest}`;
+    const line = aiLogEntryLine(entry);
+    const { said } = line;
     const stamp = JSON.stringify([entry.outcome, entry.corrected_at]);
     if (item.stamp !== stamp) {
       item.stamp = stamp;
@@ -207,6 +208,7 @@ export const mountAiAutomationLogPanel = (options: {
     item.said = said;
     item.what.textContent = line.what;
     item.rest.textContent = line.rest;
+    fillAiLogEntryAbout(doc, item.about, line.about);
     item.link?.setAttribute('aria-label', `Its case: ${said}`);
     item.summary?.setAttribute('aria-label', `Why: ${said}`);
   };
@@ -218,7 +220,8 @@ export const mountAiAutomationLogPanel = (options: {
     const what = node('strong');
     const rest = node('span', 'automation-ai-log-rest');
     head.append(what, rest);
-    element.appendChild(head);
+    const about = node('p', 'automation-ai-log-about');
+    element.append(head, about);
     let link: HTMLAnchorElement | undefined;
     if (entry.chat_session_id !== null) {
       link = node('a', 'automation-ai-log-case', 'Its case ');
@@ -245,7 +248,7 @@ export const mountAiAutomationLogPanel = (options: {
       why.appendChild(facts);
       element.appendChild(why);
     }
-    const item: Item = { element, what, rest, link, summary, said: '' };
+    const item: Item = { element, what, rest, about, link, summary, said: '' };
     fill(item, entry);
     return item;
   };
@@ -409,7 +412,7 @@ ${AI_ACTION_CORRECTION_STYLES}
 .automation-ai-log-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .automation-ai-log-entry { display: grid; gap: 4px; padding: 10px 0 0; border-top: 1px solid var(--border); }
 .automation-ai-log-entry:first-child { padding-top: 0; border-top: 0; }
-.automation-ai-log-head { margin: 0; overflow-wrap: anywhere; }
+.automation-ai-log-head, .automation-ai-log-about { margin: 0; overflow-wrap: anywhere; }
 .automation-ai-log-rest { color: var(--muted); }
 /* A flex row, so its arrow keeps its space (a flex item drops the text's own). */
 .automation-ai-log-case { justify-self: start; display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }

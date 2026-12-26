@@ -36,6 +36,6 @@ describe('renderButtonBlock', () => {
 
   it('renders invalid descriptors as a safe error', () => {
     expect(renderButtonBlock({ kind: 'url.open', label: 'Open' })).toContain('block-error');
-    expect(renderButtonBlock(null)).toContain('No button data');
+    expect(renderButtonBlock(null)).toContain('There is no button here.');
   });
 });

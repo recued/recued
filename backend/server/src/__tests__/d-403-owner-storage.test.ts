@@ -16,6 +16,8 @@ import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js'
 import { PAUSE_LOCAL_METHODS } from '../pause-rpc-local-methods.js';
 import { PAUSE_REFUSED_METHODS } from '../pause-rpc-gate.js';
 import { MCP_RESERVED_RPC_PREFIXES } from '@recued/contracts';
+import { createGoalStore } from '../goals/goal-store.js';
+import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { createOwnerStorage, dayIn, dayStartIn, type OwnerStorage } from '../owner-storage.js';
 import { KeepFromError } from '../storage/copies-purge.js';
 import { createChatStore } from '../storage/chat-store.js';
@@ -100,6 +102,17 @@ describe('D-403 slice 1 — what takes space, by kind', () => {
   beforeEach(() => { w = world(); });
   afterEach(() => w.db.close());
 
+  it('D-419 — lists the owner\'s goals, never deleted here: a goal goes from its own page, with all it kept', () => {
+    const goals = createGoalStore(w.db, createPreapprovalCodec(() => new Uint8Array(32).fill(3), 'Unlock Recued to see your goals.'));
+    expect(w.storage.read().kinds.some((kind) => kind.kind === 'goals')).toBe(false);
+    goals.save({ goal_id: 'goal_00001', state: 'draft', created_at: NOW, updated_at: NOW, revision: 1, words: 'Sign ten clients', automations: [],
+      number: { kind: 'owner', question: 'How many have signed?', answer: 'number', ask_on: [1] }, target: { value: 10, way: 'up' }, target_on: '2027-01-31' },
+    null, { at: NOW, lines: [{ kind: 'set', text: 'You set this goal.' }] });
+    w.setClock(NOW + 60_001);
+    const row = w.storage.read().kinds.find((kind) => kind.kind === 'goals');
+    expect(row).toEqual({ kind: 'goals', group: 'yours', label: 'Your goals', items: 1, item_words: 'goals', hold: 'yours' });
+  });
+
   it('lists each kind in the owner\'s words, with its items, size, oldest item and growth over 30 days', async () => {
     w.saveRow('a', NOW - 90 * DAY); w.saveRow('b', NOW - 10 * DAY);
     await w.run('old', NOW - 60 * DAY); await w.run('new', NOW - 2 * DAY);
@@ -117,6 +130,7 @@ describe('D-403 slice 1 — what takes space, by kind', () => {
     expect(byKind['mail:gmail']!.items).toBeUndefined();
     expect(byKind.shared).toMatchObject({ group: 'yours', bytes: 700, hold: 'yours' });
     expect(byKind.knowledge).toBeUndefined(); // no knowledge store on this database
+    expect(byKind.goals).toBeUndefined(); // nor one goal
     expect(kinds.some((kind) => kind.kind === 'vault')).toBe(false);
     // 2026-11-28 — what changed in each record, every pack's: one entry per save, shown and never purged (each
     // record's history, which payments and refunds are checked against). Only its delivery receipts go.

@@ -144,6 +144,7 @@ export const admitSourceCatalogEscalation = (
     ...(snapshot !== undefined ? { contractSnapshot: snapshot } : {}),
     ...(binding.connectionName !== undefined ? { connectionName: binding.connectionName } : {}),
     ...(admitsConnection !== undefined ? { admitsConnection } : {}),
+    reached: 'within',
   });
   if (decision.verdict === 'admit') return { admitted: true };
   if (decision.verdict === 'deny' && decision.code === 'server_paused') {

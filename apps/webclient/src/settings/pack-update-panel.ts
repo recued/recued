@@ -1,3 +1,4 @@
+import { formatClientDateTime, formatClientTime } from '@recued/ui-shared';
 import { createRecipeRegressionPanel } from '../kitchen/recipe-editor/recipe-regression-panel.js';
 import type { RecipeRegressionCaller } from '../kitchen/recipe-editor/recipe-regression-caller.js';
 import type { PackUpdateView, PackUpdateStage, PackUpdateTestResult, PackUpdateApply, PackUpdateRelease, PackRestoreStage } from '@recued/contracts';
@@ -124,7 +125,7 @@ export const createPackUpdatePanel = (options: { document: Document; packSlug: s
         const staged = options.historyOnly && !current.applied && current.candidate?.restore?.release_id === release.release_id;
         if (staged) entry.setAttribute('data-pack-release-staged','');
         const releaseState = release.current ? ' · Currently installed' : staged ? ' · Staged for restore' : '';
-        entry.append(node('p',`Release ${release.sequence} · ${new Date(release.created_at).toLocaleString()}${releaseState}`));
+        entry.append(node('p',`Release ${release.sequence} · ${formatClientDateTime(release.created_at)}${releaseState}`));
         const packs = node('ul'); for (const pack of release.packs) packs.append(node('li',`${pack.name}: version ${pack.version}`)); entry.append(packs);
         entry.append(button(`Stage release ${release.sequence}`,() => { void restore(release.release_id); },release.current || !!pendingApply || !!pendingRelease || !!pendingStage || !!pendingRestore));
         releases.append(entry);
@@ -206,7 +207,7 @@ export const createPackUpdatePanel = (options: { document: Document; packSlug: s
       review.append(results);
     }
     if (qualified()) {
-      const qualifiedStatus = node('p',`${current!.qualification!.passed} saved cases passed. Valid until ${new Date(current!.qualification!.expires_at).toLocaleTimeString()}.`); qualifiedStatus.setAttribute('data-pack-update-qualified',''); appendControl(review, qualifiedStatus);
+      const qualifiedStatus = node('p',`${current!.qualification!.passed} saved cases passed. Valid until ${formatClientTime(current!.qualification!.expires_at)}.`); qualifiedStatus.setAttribute('data-pack-update-qualified',''); appendControl(review, qualifiedStatus);
       const label = node('label'), checkbox = node('input'); checkbox.type = 'checkbox'; checkbox.checked = acknowledged; checkbox.disabled = busy || installing;
       checkbox.setAttribute('data-pack-update-ack',''); checkbox.onchange = () => { acknowledged = checkbox.checked; refreshApply(); options.changed(); };
       label.setAttribute('data-pack-update-ack-label',''); label.append(checkbox,doc.createTextNode(grouped()

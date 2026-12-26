@@ -35,8 +35,10 @@ import {
   appendUnfoldedUserMessage,
   clearIngestedUserMessages,
   clearUnfoldedUserMessages,
+  markStatementActedOn,
   oldestPendingStatementAge,
   peekUnfoldedUserMessages,
+  statementMark,
   __clearUnfoldedUserMessages,
 } from '../chat-rolling-brief.js';
 
@@ -257,10 +259,14 @@ describe('backlog promotion guarantee', () => {
   beforeEach(() => { __clearUnfoldedUserMessages(); });
   const brief = (constraints: string[]): never =>
     ({ intent: 'price the job', constraints, findings: [], pending: [], completed: [] }) as never;
+  const actedOn = (session: string, text: string): void => {
+    appendUnfoldedUserMessage(session, text);
+    expect(markStatementActedOn(session, statementMark(session), { turn_id: 't1', actions: [{ words: 'work.create', ended: 'done' }] })).toBe(true);
+  };
 
   it('clears a statement the fold DID carry', () => {
     appendUnfoldedUserMessage('p1', 'the bonded-warehouse levy is 318 units');
-    const out = clearIngestedUserMessages('p1', brief(['Bonded-warehouse levy is 318 units.']));
+    const out = clearIngestedUserMessages('p1', brief(['Bonded-warehouse levy is 318 units.']), true);
     expect(out.retained).toEqual([]);
     expect(peekUnfoldedUserMessages('p1')).toEqual([]);
   });
@@ -268,7 +274,7 @@ describe('backlog promotion guarantee', () => {
   /** The 40-turn failure, reduced: stated, not promoted, previously discarded. */
   it('RETAINS a statement whose figure the brief does not carry', () => {
     appendUnfoldedUserMessage('p2', 'the quarterly rig surcharge is 226 units');
-    const out = clearIngestedUserMessages('p2', brief(['Levy is 318 units.']));
+    const out = clearIngestedUserMessages('p2', brief(['Levy is 318 units.']), true);
     expect(out.retained).toHaveLength(1);
     // Re-offered to the next fold, which is the recovery: another chance to
     // promote rather than one attempt.
@@ -281,27 +287,41 @@ describe('backlog promotion guarantee', () => {
     appendUnfoldedUserMessage('p3', 'ring 04 came to 689 units');
     const b = { intent: 'x', constraints: [], findings: ['Ring 04 checkpoint cost: 689 units'],
       pending: [], completed: [] } as never;
-    expect(clearIngestedUserMessages('p3', b).retained).toEqual([]);
+    expect(clearIngestedUserMessages('p3', b, true).retained).toEqual([]);
   });
 
   it('does not jam the pen open on ordinals — the reason the threshold is 3 digits', () => {
     // `blocks 05 and 06` appears in almost every turn and is never durable. A
     // rule that retained it would carry conversational chatter for ever.
     appendUnfoldedUserMessage('p4', 'read blocks 05 and 06, same question');
-    expect(clearIngestedUserMessages('p4', brief([])).retained).toEqual([]);
+    expect(clearIngestedUserMessages('p4', brief([]), true).retained).toEqual([]);
   });
 
   it('keeps only the unpromoted ones out of a mixed backlog', () => {
     appendUnfoldedUserMessage('p5', 'the levy is 318 units');
     appendUnfoldedUserMessage('p5', 'now read blocks 03 and 04');
     appendUnfoldedUserMessage('p5', 'the retainer is 274 units');
-    const out = clearIngestedUserMessages('p5', brief(['Levy is 318 units.']));
+    const out = clearIngestedUserMessages('p5', brief(['Levy is 318 units.']), true);
     expect(out.retained).toEqual(['the retainer is 274 units']);
     expect(out.cleared).toBe(2);
   });
 
+  // 2026-12-25 (D-347 §19) — what was asked for is left out of the note on purpose, so its figure's absence is no loss.
+  it('a message its own turn acted on goes once what else it says was read, whatever figure the note is without', () => {
+    actedOn('p7', 'add a task to pay the plumber 274.50');
+    appendUnfoldedUserMessage('p7', 'the levy is 318 units');
+    expect(clearIngestedUserMessages('p7', brief([]), true)).toEqual({ cleared: 1, retained: ['the levy is 318 units'] });
+  });
+
+  it('and stays when that failed, for three notes at most', () => {
+    actedOn('p8', 'add a task to call Bo. Bo hates mornings');
+    const left = [1, 2, 3].map(() => clearIngestedUserMessages('p8', brief([]), false).retained.length);
+    expect(left).toEqual([1, 1, 0]);
+    expect(peekUnfoldedUserMessages('p8')).toEqual([]);
+  });
+
   it('an empty pen is a no-op', () => {
-    expect(clearIngestedUserMessages('p6', brief([]))).toEqual({ cleared: 0, retained: [] });
+    expect(clearIngestedUserMessages('p6', brief([]), true)).toEqual({ cleared: 0, retained: [] });
   });
 });
 

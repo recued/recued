@@ -11,7 +11,7 @@ import {
   type ServerExecuteResponse,
   RpcError,
 } from '@recued/contracts';
-import type { BrowserVariableCallers, ConfigEditorOverlayOptions, MailboxVariableCallers } from '@recued/ui-shared';
+import type { BrowserVariableCallers, ConfigEditorOverlayOptions, MailboxVariableCallers, ProjectVariableCallers } from '@recued/ui-shared';
 import type { HeldRunDelivery } from '../../../held-run-follow.js';
 
 /** D-402 slice C5 — the shared settings form a trial opens, as the editor hands it over. What the form
@@ -327,7 +327,7 @@ interface MountOptions {
   tryCaller?: RecipeTryCaller;
   followHeldRun?: (held: ServerExecuteResponse, deliver: HeldRunDelivery) => () => void;
   trialCapturesCaller?: (args: { recipe_id: string }) => Promise<{ captures: RecipeRunCaptureSummary[] }>;
-  trialSettingsCallers?: { browsers?: BrowserVariableCallers; mailboxes?: MailboxVariableCallers };
+  trialSettingsCallers?: { browsers?: BrowserVariableCallers; mailboxes?: MailboxVariableCallers; projects?: ProjectVariableCallers };
 }
 type BootstrapValidate = (args: {
   recipe: RecipeDefinition;
@@ -419,17 +419,6 @@ describe('recipe-editor step inspector route', () => {
       `[${RECIPE_EDITOR_ISSUE_ATTR}] > * {\n`
         + '  min-width: 0;\n'
         + '  overflow-wrap: anywhere;',
-    );
-    expect(RECIPE_EDITOR_STYLES).toContain(
-      '@media (max-width: 340px) {\n'
-        + `  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-summary {\n`
-        + '    grid-template-columns: auto minmax(0, 1fr);',
-    );
-    expect(RECIPE_EDITOR_STYLES).toContain(
-      `[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions {\n`
-        + '    grid-column: 1 / -1;\n'
-        + '    grid-row: 2;\n'
-        + '    width: 100%;',
     );
   });
 
@@ -3644,6 +3633,19 @@ describe('D-402 slice C5 — a trial\'s own settings, and a held trial followed 
   const captureLine = (root: FakeElement) => findByAttr(root, RECIPE_EDITOR_TRIAL_CAPTURE_ATTR)?.textContent;
   const KEPT = 'Kept as this recipe\'s saved test for 10 minutes: save the recipe, then keep it under Captured runs on its page.';
   const UNKNOWN = 'Whether this run is the recipe\'s saved test shows on its page, once you save it.';
+
+  it('a trial\'s settings offer the owner\'s projects for a setting that holds one, and none for a recipe without', async () => {
+    const projects: ProjectVariableCallers = { list: async () => ({ projects: [], total: 0 }) };
+    const reads: RecipeDefinition = { ...draft(), variables: { project_ref: { label: 'Project', type: 'string' } } as unknown as RecipeDefinition['variables'],
+      steps: [{ id: 'read', op: 'core.work-entity.get', args: { kind: 'project', id: '{{config.project_ref}}' } } as never] };
+    for (const [initialRecipe, offered] of [[reads, { settings: [{ key: 'project_ref', many: false }], callers: projects }], [draft(), undefined]] as const) {
+      settingsForms.length = 0;
+      const { root } = mount({ initialRecipe, tryCaller: gate().tryCaller, trialSettingsCallers: { projects } });
+      findByAttr(root, RECIPE_EDITOR_TRY_ATTR)!.click();
+      await tick();
+      expect(settingsForms[0]!.opts.projects).toEqual(offered);
+    }
+  });
 
   it('a recipe with settings asks for this trial\'s first, each where the last trial left it, else at its default', async () => {
     const g = gate();

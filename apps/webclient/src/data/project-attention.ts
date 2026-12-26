@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { isDateOnlyDue, isDuePast, dueSpan, type WorkEntity, type ProjectAttentionScope, type WorkEntityProjectItem,
   type WorkEntityProjectAttentionRpcRequest, type WorkEntityProjectAttentionRpcResponse } from '@recued/contracts';
 import { humanizeRpcError, classifyRpcError } from '../shell/rpc-error-copy.js';
@@ -21,7 +22,7 @@ export const projectStatusUpdate = (reply: WorkEntityProjectAttentionRpcResponse
   return [p.title.trim() || 'Project', 'Saved status: ' + p.state[0]!.toUpperCase() + p.state.slice(1), 'Target: ' + target,
     `Tasks: ${c.open_tasks} open, ${c.completed_tasks} completed`, `Overdue tasks: ${c.overdue_tasks}`, `Due in the next 7 days (including today): ${c.due_soon_tasks}`,
     `Outstanding blocking commitments: ${c.blocking_commitments}`, 'Scope: Explicitly linked work saved on this server.',
-    'Attention dates as of: ' + new Date(reply.as_of).toLocaleString(undefined, { timeZone: reply.time_zone }) + ' (' + reply.time_zone + ')',
+    'Attention dates as of: ' + formatClientDateTime(reply.as_of, { timeZone: reply.time_zone, includeTimeZone: false }) + ' (' + reply.time_zone + ')',
     ...reply.coverage.issues.map(issueText), ...(reply.coverage.omitted ? [`${reply.coverage.omitted} additional source warnings.`] : []),
     ...(failed ? ['The latest refresh failed; these are counts from the last successful read.'] : [])].join('\n');
 };

@@ -4,6 +4,7 @@ import { RECEPTION_TASK_HANDOFF_PATH, type TaskHandoffBatchCreateRequest } from 
 import { createTaskHandoffHandler } from '../../../backend/server/src/ports/reception/handlers/task-handoff.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskReaderFixture } from './helpers/task-reader-fixture.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 844 }, timezoneId: 'America/Los_Angeles' });
@@ -158,7 +159,7 @@ test('shares selected tasks in one link and keeps each response on its original 
     await page.keyboard.press('Enter');
     const result = dialog.getByRole('textbox', { name: 'Shared response link', exact: true });
     await expect(result).toBeFocused();
-    const link = await result.inputValue();
+    const link = await showSecretLink(result, dialog.getByRole('button', { name: 'Show the link', exact: true }));
     expect(requests).toHaveLength(2);
     expect(requests[1]).toEqual(requests[0]);
     expect(new URL(link).pathname).toMatch(/\/task-handoff\/batch\/[A-Za-z0-9_-]+$/);

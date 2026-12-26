@@ -101,6 +101,8 @@ export interface DiscoverInstallOutcome {
 export interface DiscoverFilterGroup {
   key: string;
   label: string;
+  /** Applies to locally counted facets and those returned by the marketplace. */
+  offer?: (value: string) => boolean;
 }
 
 export interface DiscoverSortOption {
@@ -199,7 +201,9 @@ export interface MountDiscoverPanelOptions<Row> {
     /** Static copy or a row-derived label (a recipe naming its workflow pack
      *  can say "Install workflow" while standalone rows stay "Install"). */
     label: string | ((row: Row) => string);
-    run: (row: Row) => Promise<DiscoverInstallOutcome>;
+    /** `checking` says that it is finding out what the row needs, with nothing
+     *  under way yet: the button then says so. */
+    run: (row: Row, checking: (active: boolean) => void) => Promise<DiscoverInstallOutcome>;
   };
   /** Upgrade an outdated row (defaults to `install.run` when omitted — a
    *  re-install by slug pulls the latest version). */
@@ -306,6 +310,8 @@ export const mountDiscoverPanel = <Row>(
   let error: string | null = null;
   let installedLookup = opts.installedVersion;
   const installing = new Set<string>();
+  /** The rows in `installing` that are only being checked. */
+  const checking = new Set<string>();
   const expandedFacets = new Set<string>();
   const facetSearches = new Map<string, string>();
   let disposed = false;
@@ -611,7 +617,7 @@ export const mountDiscoverPanel = <Row>(
     };
     clear(filters);
     for (const group of opts.filterGroups) {
-      const values = result.facets[group.key] ?? [];
+      const values = (result.facets[group.key] ?? []).filter(facet => group.offer?.(facet.value) ?? true);
       if (values.length === 0) continue;
       const wrap = doc.createElement('div');
       wrap.className = 'discover-chip-group';
@@ -820,6 +826,7 @@ export const mountDiscoverPanel = <Row>(
     btn.setAttribute('data-id', id);
     btn.setAttribute('data-state', st);
     const busy = installing.has(id);
+    const busyLabel = checking.has(id) ? 'Checking…' : st === 'update' ? 'Updating…' : 'Installing…';
     if (busy && navigate === undefined) {
       btn.setAttribute('aria-disabled', 'true');
       btn.setAttribute('aria-busy', 'true');
@@ -831,7 +838,7 @@ export const mountDiscoverPanel = <Row>(
       // hue. `↑` + "Update v{a}→v{b}" reads as an available upgrade at a glance.
       btn.textContent =
         busy && navigate === undefined
-          ? 'Updating…'
+          ? busyLabel
           : `↑ Update v${from ?? '?'}→v${opts.catalogVersion(row)}`;
     } else {
       btn.className = 'discover-action discover-action--install';
@@ -839,7 +846,7 @@ export const mountDiscoverPanel = <Row>(
         ? opts.install.label(row)
         : opts.install.label;
       btn.textContent =
-        busy && navigate === undefined ? 'Installing…' : installLabel;
+        busy && navigate === undefined ? busyLabel : installLabel;
     }
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -1275,7 +1282,12 @@ export const mountDiscoverPanel = <Row>(
     let failure: string | undefined;
     try {
       const runner = st === 'update' ? (opts.upgrade?.run ?? opts.install.run) : opts.install.run;
-      const outcome = await runner(row);
+      const outcome = await runner(row, (active) => {
+        if (disposed || active === checking.has(id)) return;
+        if (active) checking.add(id);
+        else checking.delete(id);
+        render();
+      });
       notice = outcome.ok ? outcome.notice : undefined;
       if (outcome.ok && outcome.handedOff !== true) {
         // Completed inline (e.g. a standalone recipe) — optimistically mark
@@ -1293,6 +1305,7 @@ export const mountDiscoverPanel = <Row>(
       failure = (err as Error)?.message ?? 'Install failed.';
     } finally {
       installing.delete(id);
+      checking.delete(id);
       if (!disposed) {
         const message = failure ?? notice;
         const kind = failure === undefined ? 'notice' : 'error';

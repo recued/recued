@@ -24,7 +24,10 @@ import {
   isValidIanaZone,
   resolveServerTimeZone,
   type ServerTimeZoneSetting,
+  type ServerTimeZoneSetRequest,
 } from '@recued/contracts';
+import { makeServerTimeZoneHandlers } from '../server-timezone-handler.js';
+import type { WsClient } from '../ws-server.js';
 import { createServerTimeZoneStore } from '../storage/server-timezone-store.js';
 import { formatChatCurrentDate } from '../chat-turn-executor.js';
 
@@ -184,5 +187,47 @@ describe('D-269 — the store', () => {
     store.write('fixed', DECLARED, 10);
     db.prepare(`UPDATE server_timezone SET mode = 'follows_satellite'`).run();
     expect(store.read()!.mode).toBe('fixed');
+  });
+});
+
+describe('Reviewed server timezone changes', () => {
+  const example = () => {
+    const db = new Database(':memory:');
+    const store = createServerTimeZoneStore(db);
+    let host = 'UTC';
+    const { handlers } = makeServerTimeZoneHandlers({ store, hostZone: () => host, now: () => 1 })!;
+    const client = { instance_id: 'owner' } as WsClient;
+    return {
+      store, move: (zone: string) => { host = zone; },
+      read: (args = {}) => handlers['server.timezone.get'](args, client),
+      set: (args: ServerTimeZoneSetRequest) => handlers['server.timezone.set'](args, client),
+    };
+  };
+
+  it('previews the server’s alias without configuring it and guards the first save against a competing insert', async () => {
+    const x = example();
+    expect(await x.read({ preview_zone: 'EST' })).toMatchObject({
+      supports_timezone_compare: true, canonical_zone: 'America/Panama', resolved_zone: 'UTC',
+    });
+    expect(x.store.read()).toBeNull();
+    const request = { mode: 'fixed', zone: 'EST', expected: { setting: null, resolved_zone: 'America/Panama' } } as const;
+    await expect(x.set(request)).resolves.toMatchObject({ setting: { zone: 'America/Panama' } });
+    await expect(x.set(request)).rejects.toMatchObject({ code: 'conflict' });
+    expect(x.store.read()?.zone).toBe('America/Panama');
+  });
+
+  it('refuses a changed host or a same-tick competing edit and preserves the remembered fixed zone', async () => {
+    const x = example();
+    const { setting } = await x.set({ mode: 'fixed', zone: 'Europe/London' });
+    const follow = { mode: 'follows_host', expected: { setting, resolved_zone: 'UTC' } } as const;
+    x.move('Asia/Tokyo');
+    await expect(x.set(follow)).rejects.toMatchObject({ code: 'conflict' });
+    expect(x.store.read()).toEqual(setting);
+    x.move('UTC');
+    await expect(x.set(follow)).resolves.toMatchObject({ setting: { mode: 'follows_host', zone: 'Europe/London' } });
+    await expect(x.set(follow)).rejects.toMatchObject({ code: 'conflict' });
+    await x.set({ mode: 'fixed', zone: 'Europe/Paris' });
+    await expect(x.set(follow)).rejects.toMatchObject({ code: 'conflict' });
+    expect(x.store.read()?.zone).toBe('Europe/Paris');
   });
 });

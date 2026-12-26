@@ -68,7 +68,7 @@ export const installCalendarRecoveryFixture = async (page: Page,
   const collection = createCalendarCollection({ db, slug: 'work', provider, bus, blobs: createBlobStore(join(dir, 'blobs')),
     gate: createStorageGate({ quota: 4 * 1024 * 1024, reservePct: 10, surface: 'collection:calendar:work' }),
     config: () => ({ backfill_days: 30, retention_days: 365, quota_bytes: 4 * 1024 * 1024, expansion_past_days: 30, expansion_future_days: 90 }) });
-  const deps = { instances, getCollection: (slug: string) => slug === 'work' ? collection : undefined, ...(options?.local ? { now } : {}) };
+  const deps = { instances, getCollection: (slug: string) => slug === 'work' ? collection : undefined, usualAlertMinutes: () => 15, ...(options?.local ? { now } : {}) };
   const records = (): CollectionRecord[] => {
     const ids = options?.local ? collection.table.list({}).map(row => row.source_id) : sources.filter(id => collection.table.get(id));
     return ids.map(source_id => getCalendarEvent(deps, { slug: 'work', source_id }).record);
@@ -113,6 +113,7 @@ export const installCalendarRecoveryFixture = async (page: Page,
         const snapshot = getCalendarEvent(deps, request);
         return { result: request.action === 'reschedule'
           ? { snapshot, cancelled_record_ids: [], rescheduled_record_ids: ids }
+          : request.action === 'alert' ? { snapshot, cancelled_record_ids: [], alerted_record_ids: ids }
           : { snapshot, cancelled_record_ids: ids } };
       }
       if (method === 'collection.listInstances' && (args.platform === undefined || args.platform === 'calendar')) return { result: { instances: instances.list('calendar') } };

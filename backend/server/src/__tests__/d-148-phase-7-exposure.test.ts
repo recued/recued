@@ -139,7 +139,7 @@ const makeMachine = (
 };
 
 describe('D-148 W3.5 — applyPreset', () => {
-  it('lan_only preset snaps to baseline (LAN-only on health/ws/mcp)', async () => {
+  it('lan_only preset snaps to baseline (LAN-only on health/ws/mcp/webhooks)', async () => {
     const { machine, audits, broadcasts, applied } = makeMachine({
       initial: { ...DEFAULT_EXPOSURE_STATE },
     });
@@ -153,7 +153,7 @@ describe('D-148 W3.5 — applyPreset', () => {
     expect(r.state.derived_preset_label).toBe('lan_only');
     expect(r.state.resolution.ws).toEqual({ lan: true, public: false });
     expect(r.state.resolution.mcp).toEqual({ lan: true, public: false });
-    expect(r.state.resolution.webhooks).toEqual({ lan: false, public: false });
+    expect(r.state.resolution.webhooks).toEqual({ lan: true, public: false });
     expect(r.state.resolution.reception).toEqual({ lan: false, public: false });
     expect(audits).toHaveLength(1);
     expect(audits[0]!.action).toBe('exposure_preset_apply');
@@ -550,6 +550,25 @@ describe('D-148 W3.5 — listener bind failure surfacing + reapply', () => {
     expect(applied).toHaveLength(1);
     expect(audits).toHaveLength(0);
     expect(broadcasts).toHaveLength(0);
+  });
+
+  it('rebind applies the state as it stands and leaves it alone, after a change that is under way (D-425)', async () => {
+    const initial: ExposureState = {
+      ...DEFAULT_EXPOSURE_STATE, last_changed_at: 1_700_000_000_000, changed_by_client_id: 'admin-1',
+    };
+    const { machine, audits, broadcasts, applied } = makeMachine({ initial });
+    await machine.rebind();
+    expect(applied.map((one) => one.resolution)).toEqual([initial.resolution]);
+    expect(await machine.current()).toEqual(initial);
+    expect(audits).toHaveLength(0);
+    expect(broadcasts).toHaveLength(0);
+
+    // ⛔ With the choices from before the change it would undo it.
+    const change = machine.applyPreset({ preset: 'public', changed_by_client_id: 'admin-2' });
+    await Promise.all([change, machine.rebind()]);
+    expect(applied).toHaveLength(3);
+    expect(applied[2]!.resolution).toEqual(applied[1]!.resolution);
+    expect(applied[2]!.resolution).not.toEqual(initial.resolution);
   });
 });
 

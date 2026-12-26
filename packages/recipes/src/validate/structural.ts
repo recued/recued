@@ -12,6 +12,7 @@
 
 import type { OutputType, TableColumnControl } from '@recued/contracts';
 import {
+  recordRefTarget,
   TABLE_COLUMN_CONTROLS,
   TABLE_EDIT_KEYS, TABLE_SELECT_KEYS, TABLE_COLUMN_KEYS, TABLE_EDIT_ROW_MODES,
   CACHE_FRESHNESS_MODES,
@@ -30,8 +31,11 @@ import {
   isEnrichmentTopic,
   isHttpsRepoUrl,
   isPlatformReferenceScope,
+  RECIPE_MEASURE_LABEL_MAX,
+  RECIPE_MEASURES_MAX,
   RECIPE_PERMISSIONS,
   OPS,
+  namesLoopEntry,
   parseOpId,
   PAID_DOCUMENT_DIRECT_CHECKOUT_CONFIGURATION_METADATA_KEY,
   eventPatternSettings,
@@ -42,6 +46,7 @@ import {
   validateWebhookRequirements,
   validateWebhookTriggerBindings,
   validateRecipeBundleKey,
+  isCurrencyDeclaration,
   isRecuedVersion,
   validateRecipeFormFields,
   collectFormValueRefs,
@@ -301,6 +306,12 @@ export const validateMetadata = (r: Record<string, unknown>, add: AddFn): void =
   if (meta.min_recued_version !== undefined && !isRecuedVersion(meta.min_recued_version)) {
     add('error', 'min_recued_version_invalid', 'metadata.min_recued_version',
       `min_recued_version must be a Recued version such as 26.10.12; got ${JSON.stringify(meta.min_recued_version)}`);
+  }
+
+  // The currency of the recipe's amounts: a code, or one reference to it. Anything else would leave every amount without a sign.
+  if (meta.currency !== undefined && !isCurrencyDeclaration(meta.currency)) {
+    add('error', 'currency_invalid', 'metadata.currency',
+      `currency is a currency code such as EUR, or one reference to it such as {{step.currency}}; got ${JSON.stringify(meta.currency)}`);
   }
 
   // D-335 slice AG — a recipe that may run beside the other calls of its chat round says so with true.
@@ -700,10 +711,8 @@ export const validateEnrichmentSteps = (r: Record<string, unknown>, add: AddFn):
 };
 
 /** D-128 P6 — predicate: does the requires set contain any
- *  `read_connection_<connection_name>` slug. Used by both the
- *  enrichment-upsert step gate above and the reference-walker hint
- *  in `validateReferences`. */
-export const hasAnyConnectionReadPermission = (requires: ReadonlySet<string>): boolean => {
+ *  `read_connection_<connection_name>` slug. */
+const hasAnyConnectionReadPermission = (requires: ReadonlySet<string>): boolean => {
   for (const slug of requires) {
     if (isConnectionReadPermission(slug)) return true;
   }
@@ -1096,8 +1105,7 @@ const validateStopWhen = (
     return;
   }
   validateConditionField(s.stop_when, `${path}.stop_when`, add);
-  const text = typeof s.stop_when === 'string' ? s.stop_when : JSON.stringify(s.stop_when);
-  if (/\{\{\s*item(?:\.|\s*\}\})/.test(text)) {
+  if (namesLoopEntry(s.stop_when)) {
     add('error', 'stop_when_item_ref', `${path}.stop_when`,
       'stop_when is one decision about the whole step, made after a foreach has finished, '
       + 'so no {{item.*}} is bound when it runs. For a per-item decision use skip_when or a filter step.');
@@ -1975,8 +1983,8 @@ const validateValueHint = (
     } else if (['secret', 'oauth', 'connection', 'mail_template', 'file_slug'].includes(String(hint.type))) {
       issue('page_binding', 'credentials, connections and setup settings cannot be supplied by a page object');
     } else if (hint.type === 'record_ref'
-      && (hint.page_binding.kind !== hint.entity || hint.page_binding.field !== 'id' || hint.page_binding.platform !== undefined)) {
-      issue('page_binding', 'a record_ref page_binding must select id from its own local entity kind');
+      && (hint.page_binding.kind !== recordRefTarget(String(hint.entity))?.entity || hint.page_binding.field !== 'id' || hint.page_binding.platform !== undefined)) {
+      issue('page_binding', 'a record_ref page_binding must select id from its own entity kind');
     }
   }
 
@@ -2001,6 +2009,10 @@ const validateValueHint = (
     issue('options', 'an enum ValueHint requires at least one option');
   }
 
+  if (hint.format !== undefined && (hint.format !== 'epoch_ms' && hint.format !== 'epoch_s' || (hint.type !== 'number' && hint.type !== 'string'))) {
+    issue('format', 'Use epoch_ms or epoch_s for a date and time stored as a number or a string of digits.');
+  }
+
   validateListOptions(name, hint, issue);
 
   // ⛔ A `record_ref` with no entity is a picker over nothing. It would render
@@ -2010,6 +2022,9 @@ const validateValueHint = (
   if (hint.type === 'record_ref'
       && (typeof hint.entity !== 'string' || hint.entity.trim().length === 0)) {
     issue('entity', "a record_ref ValueHint requires the entity kind its picker searches");
+  } else if (hint.type === 'record_ref' && recordRefTarget(hint.entity as string) === null) {
+    issue('entity', `'${String(hint.entity)}' names no kind of record. A record of the recipe's own pack is named by its kind, such as `
+      + '"tag"; one of another pack as its steps name it, such as "recued-core.billable-hours.engagement"');
   }
   // …and the converse: an entity on any other type reads as a binding that
   // nothing honours.
@@ -2126,7 +2141,72 @@ const validateEnumVariable = (name: string, value: unknown[], add: AddFn): void 
  *  and `RecipeOutput` is `{render?, sidebar?}`. Widen a shape in contracts and widen the
  *  admission registry in contracts in the same change. Section keys are shared directly
  *  with editor help through outputSectionKeys. */
-const KNOWN_OUTPUT_KEYS: ReadonlySet<string> = new Set(['render', 'sidebar', 'exchange']);
+const KNOWN_OUTPUT_KEYS: ReadonlySet<string> = new Set(['render', 'sidebar', 'exchange', 'measures']);
+const KNOWN_MEASURE_KEYS: ReadonlySet<string> = new Set(['label', 'value', 'unit', 'complete', 'not_counted', 'date_setting']);
+/** One ref to a step's result and nothing around it: the value arrives as it is, not as text. */
+const ONE_STEP_REF = /^\{\{\s*step\.[A-Za-z_][A-Za-z0-9_.-]*\s*\}\}$/;
+
+/** D-419 §5.2 — `output.measures`: the numbers a goal can follow. Each rule is one a goal would otherwise meet as a
+ *  number that never reads: a value made into text, a label two of them share, a setting that is not there. */
+const validateMeasures = (r: Record<string, unknown>, measures: unknown, add: AddFn): void => {
+  if (!Array.isArray(measures) || measures.length === 0 || measures.length > RECIPE_MEASURES_MAX) {
+    add('error', 'output_measures_shape', 'output.measures',
+      `output.measures must be a list of 1 to ${RECIPE_MEASURES_MAX} numbers, each with a label, a value and whether it is complete`);
+    return;
+  }
+  const variables = (r.variables ?? {}) as Record<string, unknown>;
+  const labels = new Set<string>();
+  // A ref to a step that is not there is said by the recipe-wide check (`undeclared_step_ref`).
+  const refProblem = (value: unknown): string | undefined =>
+    (typeof value === 'string' && ONE_STEP_REF.test(value) ? undefined : 'must be one reference to a step\'s result, such as "{{step.total}}"');
+  measures.forEach((raw, i) => {
+    const path = `output.measures[${i}]`;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      add('error', 'output_measure_shape', path, 'a measure must be an object with a label, a value and complete');
+      return;
+    }
+    const measure = raw as Record<string, unknown>;
+    for (const key of Object.keys(measure)) {
+      if (KNOWN_MEASURE_KEYS.has(key)) continue;
+      add('error', 'output_measure_unknown_key', `${path}.${key}`,
+        `${key} is not a field on a measure: it carries only ${[...KNOWN_MEASURE_KEYS].join(' / ')}`);
+    }
+    const label = typeof measure.label === 'string' ? measure.label.trim() : '';
+    if (label === '' || label.length > RECIPE_MEASURE_LABEL_MAX || label.includes('{{')) {
+      add('error', 'output_measure_label', `${path}.label`,
+        `a measure needs a label in plain words, at most ${RECIPE_MEASURE_LABEL_MAX} characters and with no reference in it`);
+    } else if (labels.has(label)) {
+      add('error', 'output_measure_label', `${path}.label`, `two measures are called "${label}": a goal names the one it follows by its label`);
+    }
+    labels.add(label);
+    const value = refProblem(measure.value);
+    if (value !== undefined) add('error', 'output_measure_value', `${path}.value`, `value ${value}: a goal compares the number itself, never text made from it`);
+    if (measure.complete !== true) {
+      const complete = refProblem(measure.complete);
+      if (complete !== undefined) {
+        add('error', 'output_measure_complete', `${path}.complete`, `complete ${complete}, or true when the read can only be whole: a goal never counts a part as the number`);
+      }
+    }
+    if (measure.unit !== undefined) {
+      const unit = typeof measure.unit === 'string' ? measure.unit.trim() : '';
+      const problem = unit === '' ? 'must be text such as "EUR", or one reference to it' : unit.includes('{{') ? refProblem(unit) : undefined;
+      if (problem !== undefined) add('error', 'output_measure_unit', `${path}.unit`, `unit ${problem}`);
+    }
+    if (measure.not_counted !== undefined) {
+      const said = refProblem(measure.not_counted);
+      if (said !== undefined) add('error', 'output_measure_not_counted', `${path}.not_counted`, `not_counted ${said}: what this run's number leaves out, or empty text`);
+    }
+    if (measure.date_setting !== undefined) {
+      const setting = typeof measure.date_setting === 'string' ? variables[measure.date_setting] : undefined;
+      const type = setting !== null && typeof setting === 'object' ? (setting as { type?: unknown }).type : undefined;
+      if (type !== 'date' && type !== 'string') {
+        add('error', 'output_measure_date_setting', `${path}.date_setting`,
+          'date_setting must name one of this recipe\'s settings of type date: it is given the goal\'s own date (YYYY-MM-DD)');
+      }
+    }
+  });
+};
+
 /** D-232 § 19.3 — the exchange output kind's own fence. Same rule as the block
  *  and section fences above and for the same reason: an invented key here is a
  *  field the fire point never reads, so an author would believe they had told
@@ -2161,6 +2241,11 @@ export const validateOutput = (
   const hasRender = Object.prototype.hasOwnProperty.call(output, 'render');
   const hasSidebar = Object.prototype.hasOwnProperty.call(output, 'sidebar');
   const hasExchange = Object.prototype.hasOwnProperty.call(output, 'exchange');
+  if (output.measures !== undefined) {
+    validateMeasures(r, output.measures, add);
+    // Firing at a peer is not a read, and a goal's number comes only from a recipe that reads.
+    if (hasExchange) add('error', 'output_measures_with_exchange', 'output.measures', 'a recipe that fires (output.exchange) gives no measures: a goal\'s number is only ever read');
+  }
 
   // ── D-232 § 19.3 — a recipe RETURNS or it FIRES ──────────────────────────
   // The alternatives live in ONE block so result-XOR-fire is structural rather

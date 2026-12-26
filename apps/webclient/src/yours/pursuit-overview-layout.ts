@@ -1,90 +1,64 @@
-import { yoursDisclosure } from './yours-view.js';
-
-const summaryFacts = new Set(['Where I am', 'Target', 'Target date', 'Next step', 'Goal', 'Ended']);
+import { yoursDisclosure, yoursNode } from './yours-view.js';
 
 const pursuitDisclosure = (parent: HTMLElement, assetId: string, key: string, label: string) => {
   const disclosure = yoursDisclosure(parent, label);
   disclosure.dataset.yoursDisclosure = JSON.stringify([key, assetId]);
   disclosure.querySelector('summary')!.dataset.yoursFocus = key;
-  disclosure.hidden = true;
   return disclosure;
 };
 
-/** Both layouts use the same readings, fact rows and task form. Keep their
- * controls mounted when the owner crosses the desktop breakpoint. */
+/** Keep the actual reading, actions and both forms mounted. Resizing changes
+ * the columns without rebuilding a field or closing an open reading menu. */
 export const mountPursuitOverviewLayout = (input: {
   workspace: HTMLElement; about: HTMLElement; assetId: string; media: MediaQueryList;
   tasks?: HTMLElement; progress?: HTMLElement;
 }): (() => void) => {
   const { workspace, about, assetId, media, tasks, progress } = input;
-  const doc = workspace.ownerDocument;
-  const progressSlot = progress ? doc.createComment('Pursuit progress') : undefined;
-  if (progress && progressSlot) progress.before(progressSlot);
+  const path = workspace.querySelector<HTMLElement>('[data-yours-pursuit-path]');
+  const facts = about.querySelector<HTMLElement>(':scope > .yours-facts');
+  about.setAttribute('aria-label', 'Pursuit summary');
+  if (progress) about.prepend(progress);
+  if (!tasks && !path) return () => {};
 
-  const facts = tasks ? about.querySelector<HTMLElement>(':scope > .yours-facts') : null;
-  const factRows = Array.from(facts?.children ?? []);
-  const detailRows = factRows.filter(row => !summaryFacts.has(row.querySelector('dt')?.textContent ?? ''));
-  const planning = detailRows.length ? pursuitDisclosure(about, assetId, 'pursuit-details', 'Pursuit details') : undefined;
-  const planningFacts = planning?.appendChild(doc.createElement('dl'));
-  if (planning) planning.dataset.yoursPursuitDetails = '';
-  if (planningFacts) planningFacts.className = 'yours-facts';
+  workspace.dataset.yoursPursuitWork = '';
+  const lines = Array.from(facts?.children ?? []);
+  const primary = new Set(['Target date', 'Pace', 'Goal', 'Ended']);
+  if (!progress?.querySelector('progress')) primary.add('Target');
+  if (!path) primary.add('Next step');
+  if (primary.has('Target')) primary.add('Where I am');
+  const details = lines.filter(row => !primary.has(row.querySelector('dt')?.textContent ?? ''));
+  const source = progress?.querySelector<HTMLElement>('.yours-progress-source');
+  const planning = details.length || source ? pursuitDisclosure(about, assetId, 'pursuit-details', 'Pursuit details') : undefined;
+  if (planning) {
+    planning.dataset.yoursPursuitDetails = '';
+    if (details.length) yoursNode(planning, 'dl', 'yours-facts').append(...details);
+    if (source) {
+      source.prepend(yoursNode(source, 'h4', '', 'Progress source'));
+      planning.append(source);
+    }
+  }
+  if (facts) facts.hidden = !facts.children.length;
 
-  const taskList = tasks?.querySelector<HTMLElement>(':scope > .yours-pursuit-tasks');
-  const taskRows = Array.from(taskList?.children ?? []);
-  const doneRows = taskRows.filter(row => row.getAttribute('data-done') === 'true');
-  const completed = tasks && doneRows.length ? pursuitDisclosure(tasks, assetId, 'pursuit-completed-tasks',
-    `${doneRows.length} completed ${doneRows.length === 1 ? 'task' : 'tasks'}`) : undefined;
-  const completedList = completed?.appendChild(doc.createElement('ul'));
-  if (completed) completed.dataset.yoursPursuitCompleted = '';
-  if (completedList) completedList.className = 'yours-pursuit-tasks';
+  const list = tasks?.querySelector<HTMLElement>(':scope > .yours-pursuit-tasks');
+  const done = Array.from(list?.children ?? []).filter(row => row.getAttribute('data-done') === 'true');
+  const completed = tasks && done.length ? pursuitDisclosure(tasks, assetId, 'pursuit-completed-tasks',
+    `${done.length} completed ${done.length === 1 ? 'task' : 'tasks'}`) : undefined;
+  if (completed && list) {
+    completed.dataset.yoursPursuitCompleted = '';
+    yoursNode(completed, 'ul', 'yours-pursuit-tasks').append(...done);
+    list.hidden = !list.children.length;
+    list.after(completed);
+  }
+  // Without a path, keep the compact desktop task entry beside the latest history.
   const form = tasks?.querySelector<HTMLFormElement>(':scope > .yours-pursuit-task-add');
-  const add = form?.querySelector('button');
-  const taskHeading = tasks?.querySelector<HTMLElement>(':scope > h3');
-  const aboutHeading = about.querySelector<HTMLElement>(':scope > h3');
-  if (tasks) about.setAttribute('aria-label', 'Pursuit summary');
-
-  let desktopLayout = false;
+  if (!path && form) tasks?.querySelector(':scope > h3')?.after(form);
   const layout = () => {
-    const desktop = media.matches;
-    if (desktop === desktopLayout) return;
-    desktopLayout = desktop;
-    const active = doc.activeElement as HTMLElement | null;
-    const focused = active && (workspace.contains(active) || progress?.contains(active)) ? active : undefined;
-
-    workspace.toggleAttribute('data-yours-pursuit-overview-desktop', desktop && !!tasks);
-    if (progress) {
-      if (desktop) about.insertBefore(progress, planning ?? null);
-      else progressSlot?.after(progress);
-    }
-    if (planning && facts) {
-      if (desktop) planningFacts?.append(...detailRows);
-      else facts.append(...factRows);
-      facts.hidden = facts.children.length === 0;
-      planning.hidden = !desktop;
-    }
-    if (completed && taskList) {
-      if (desktop) completedList?.append(...doneRows);
-      else taskList.append(...taskRows);
-      taskList.hidden = taskList.children.length === 0;
-      completed.hidden = !desktop;
-    }
-    if (form) {
-      if (desktop) taskHeading?.after(form);
-      else tasks?.insertBefore(form, completed ?? null);
-      add?.classList.toggle('yours-primary', desktop);
-    }
-
-    if (focused) {
-      const disclosure = [planning, completed].find(group => group?.contains(focused));
-      if (desktop && disclosure && disclosure.firstElementChild !== focused) disclosure.open = true;
-      const target = disclosure?.hidden ? (disclosure === planning ? aboutHeading : taskHeading) : focused;
-      if (target && doc.activeElement !== target) {
-        if (target !== focused) target.tabIndex = -1;
-        target.focus({ preventScroll: true });
-        target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-      }
+    if (path) return;
+    for (const disclosure of [planning, completed]) {
+      if (disclosure && !disclosure.contains(workspace.ownerDocument.activeElement)) disclosure.open = !media.matches;
     }
   };
+  if (path && completed && list?.hidden && tasks?.querySelector('.yours-task-pages')) completed.open = true;
   layout();
   return layout;
 };

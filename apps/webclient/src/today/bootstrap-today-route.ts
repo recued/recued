@@ -1,3 +1,6 @@
+import { createCaseAttention, type CaseAttentionOptions } from '../automation/case-attention.js';
+import { createExpectedFilePanel } from '../automation/expected-files.js';
+import { createPrivateChecks } from '../automation/private-checks.js';
 import { reconcileNativeField as renderAroundDueField } from '../shell/reconcile-native-field.js';
 /** The `#today` route — Today as its own surface rather than a Data tab.
  *
@@ -36,6 +39,7 @@ import type { TodayReminderNavigation } from './reminder-navigation.js';
 import type { TodayRecordNavigation } from './record-navigation.js';
 import { createTodayFollowUps } from './follow-ups.js';
 import { followUpResultHref } from '../mail/mail-follow-up-search.js';
+import { createTodayGoalActions, TODAY_GOAL_STYLES, type TodayGoalCallers } from './goal-actions.js';
 import { createTodayCustomerDecisionReviews } from './customer-decision-reviews.js';
 import {
   createTodayRetainerReminders, RETAINER_REMINDER_DISMISS, RETAINER_REMINDER_OPEN, RETAINER_REMINDER_REFRESH,
@@ -64,10 +68,12 @@ const OCCASION_NEXT_FIELDS = ['data-today-occasion-next-on', 'data-today-occasio
 export interface BootstrapTodayRouteOptions {
   reminderNavigation?: TodayReminderNavigation;
   recordNavigation?: TodayRecordNavigation;
+  goalActions?: TodayGoalCallers;
   customerDecisionWatches?: Pick<CustomerDecisionWatchCallers, 'reviews' | 'change'>;
   taskTimeReview?: TodayTimeReviewCallers;
   retainers?: TodayRetainerCallers;
   /** D-410 slice 10 — what waits to go, and Stop through each one's notice. Absent ⇒ no such section. */
+  attention?: CaseAttentionOptions;
   waiting?: TodayWaitingCallers;
   taskBlockerNavigation?: TaskBlockerNavigation;
   container: HTMLElement;
@@ -116,6 +122,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
         ${STREAM_PANEL_STYLES}
         ${CUSTOMER_WATCH_STYLES}
         ${TODAY_WAITING_STYLES}
+        ${TODAY_GOAL_STYLES}
         [${TODAY_ROUTE_HOST_ATTR}] { max-width: var(--wc-content-max, 1080px); margin: 0 auto; padding: var(--wc-page-pad, 24px); }
         [${TODAY_ROUTE_HOST_ATTR}] .today-view { max-width: none; margin-top: 0; }
       `;
@@ -128,6 +135,8 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     searchBack.className = 'rx-btn rx-btn-outline'; searchBack.setAttribute('data-search-saved-view-return', '');
     opts.container.appendChild(searchBack);
   }
+  const attention = createCaseAttention(doc, opts.attention, () => render(), true);
+  const privateChecks = opts.attention && createPrivateChecks(doc, opts.attention.call, 'today', opts.attention.beginWork);
   const root = doc.createElement('div');
   /** D-407 slice 2 — what the owner typed in "When is the next one?", by occasion id. */
   const occasionDrafts = new Map<string, { on: string; time: string }>();
@@ -192,6 +201,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
 
   const render = (): void => {
     if (disposed) return;
+    attention?.rememberFocus();
     const blockerFocus = taskBlockers.captureFocus();
     const replyWatchFocus = taskReplyWatches.captureFocus();
     // Preserve the sources disclosure across a repaint — the snapshot changing
@@ -232,6 +242,10 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     const heldReview = held?.closest('[data-today-customer-review]')?.getAttribute('data-today-customer-review');
     const expandedReviews = new Set(Array.from(root.querySelectorAll?.('[data-today-customer-review][open]') ?? [])
       .map(row => row.getAttribute('data-today-customer-review') ?? ''));
+    const heldGroup = held?.closest('[data-today-goal-group]')?.getAttribute('data-today-goal-group');
+    const heldRequest = held?.getAttribute('data-today-request');
+    const expandedGroups = new Set(Array.from(root.querySelectorAll?.('[data-today-goal-group][open]') ?? [])
+      .map(row => row.getAttribute('data-today-goal-group') ?? ''));
     const showCustomerReviews = sphereFilter === 'all' || sphereFilter === 'professional';
     const html = renderToday(
       controller.snapshot(),
@@ -239,8 +253,9 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       TODAY_ROUTE_ACTION_ATTR,
       sourcesOpen,
       opts.callers.openCreateOverlay !== undefined && reminders.canClaimEmpty() && followUps.canClaimEmpty()
-        && timeReview.canClaimEmpty() && waiting.canClaimEmpty()
-        && (!showCustomerReviews || customerReviews.canClaimEmpty() && retainers.canClaimEmpty()),
+        && (sphereFilter !== 'all' || !expectedFiles || expectedFiles.empty())
+        && timeReview.canClaimEmpty() && waiting.canClaimEmpty() && (!showCustomerReviews || !attention || attention.empty())
+        && (!showCustomerReviews || goalActions.canClaimEmpty() && customerReviews.canClaimEmpty() && retainers.canClaimEmpty()),
       {
         canComplete: opts.callers.taskMarkDoneCaller !== undefined,
         canReschedule: opts.callers.workEntityUpsertCaller !== undefined,
@@ -257,12 +272,17 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
         canOpenStream: opts.callers.stream !== undefined,
         closingDay: controller.closingDay(),
         undoDismissal: controller.undoDismissal(),
+        canUndoClose: controller.canUndoClose(),
         occasionDrafts,
         canAnswerOccasionNext: opts.callers.occasionNextCaller !== undefined,
       },
       sphereFilter,
       // D-410 slice 10 — what goes unless the owner stops it comes first, in every sphere.
-      waiting.render(TODAY_ROUTE_ACTION_ATTR) + timeReview.render(TODAY_ROUTE_ACTION_ATTR)
+      waiting.render(TODAY_ROUTE_ACTION_ATTR)
+        + (expectedFiles && sphereFilter === 'all' ? '<div data-expected-files hidden></div>' : '')
+        + (privateChecks && sphereFilter === 'all' ? '<div data-private-checks hidden></div>' : '')
+        + (attention && showCustomerReviews ? '<div data-case-attention-slot></div>' : '') + timeReview.render(TODAY_ROUTE_ACTION_ATTR)
+        + (showCustomerReviews ? goalActions.render(TODAY_ROUTE_ACTION_ATTR, expandedGroups, recordRestorePending ? recordOrigin?.href : undefined) : '')
         + (showCustomerReviews ? customerReviews.render(TODAY_ROUTE_ACTION_ATTR, expandedReviews) + retainers.render(TODAY_ROUTE_ACTION_ATTR) : '')
         + followUps.render(TODAY_ROUTE_ACTION_ATTR, desktopLayout?.matches) + reminders.render(TODAY_ROUTE_ACTION_ATTR),
       renderAttentionSummary(),
@@ -297,6 +317,9 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       }
     } else root.innerHTML = html;
     arrangeToday();
+    attention?.mount(root);
+    privateChecks?.mount(root);
+    expectedFiles?.mount(root);
     taskBlockers.mount(root);
     taskReplyWatches.mount(root);
     if (taskReplyWatches.focus(replyWatchFocus)) return;
@@ -319,7 +342,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     // The agenda is ready independently of background attention panels. Wait for
     // Reply watches only when returning to one of its draft links.
     if (recordRestorePending && recordOrigin && controller.snapshot()?.complete && !controller.refreshing()
-      && (recordOrigin.row !== undefined || !followUps.loading())) {
+      && (recordOrigin.clientWork ? goalActions.ready() : recordOrigin.row !== undefined || !followUps.loading())) {
       recordRestorePending = false;
       if (!held && interaction === 0) {
         const row = recordOrigin.row === undefined ? root
@@ -340,7 +363,12 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       Array.from(root.querySelectorAll?.<HTMLElement>(selector) ?? []).find(match) ?? null;
     const refresh = (): HTMLElement | null =>
       root.querySelector?.<HTMLElement>('.today-refresh') ?? null;
-    if (heldReview) {
+    if (heldGroup) {
+      const group = find('[data-today-goal-group]', el => el.getAttribute('data-today-goal-group') === heldGroup);
+      const target = heldRequest ? find('[data-today-request]', el => el.getAttribute('data-today-request') === heldRequest)
+        : heldHref ? find('a[data-today-client-link]', el => el.getAttribute('href') === heldHref) : null;
+      (target ?? group?.querySelector<HTMLElement>('summary') ?? refresh())?.focus({ preventScroll: true });
+    } else if (heldReview) {
       const review = find('[data-today-customer-review]', row => row.getAttribute('data-today-customer-review') === heldReview);
       const target = heldAction === 'today-customer-review-done'
         ? review?.querySelector<HTMLElement>('button:not(:disabled)') : heldHref ? review?.querySelector<HTMLElement>('a') : null;
@@ -437,6 +465,8 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     panel.outerHTML = followUps.render(TODAY_ROUTE_ACTION_ATTR, desktopLayout?.matches);
     if (followUps.restoreFocus(root, held)) doc.activeElement?.scrollIntoView?.({ block: 'nearest' });
   };
+  const expectedFiles = opts.attention && createExpectedFilePanel(doc, opts.attention.call, 'today', opts.attention.beginWork, render);
+  const goalActions = createTodayGoalActions(opts.goalActions, render);
   const customerReviews = createTodayCustomerDecisionReviews({ callers: opts.customerDecisionWatches, changed: render });
   const retainers = createTodayRetainerReminders(doc, opts.retainers, render, id => {
     const review = Array.from(root.querySelectorAll<HTMLElement>(`[${TODAY_ROUTE_ACTION_ATTR}="${RETAINER_REMINDER_OPEN}"]`))
@@ -470,7 +500,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     taskBlockers.refresh();
     await Promise.all([controller.load(() => !disposed && mine === generation).then(() => {
       if (!disposed && mine === generation) render();
-    }), reminders.load(), followUps.load(), customerReviews.load(), timeReview.load(), retainers.load(), waiting.load()]);
+    }), reminders.load(), followUps.load(), expectedFiles?.load(), goalActions.load(), customerReviews.load(), timeReview.load(), retainers.load(), waiting.load()]);
     if (disposed || mine !== generation) return;
     render();
     // Drain AFTER the paint, never during — a broadcast that arrived mid-read
@@ -495,8 +525,9 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     const link = (ev.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
     const row = link?.closest<HTMLElement>('[data-today-item]');
     const href = link?.getAttribute('href');
-    if (ordinary && href && (row || link?.hasAttribute('data-today-attention-draft'))) {
-      opts.recordNavigation?.remember({ href, row: row?.dataset.todayItem, sphere: sphereFilter,
+    const clientWork = link?.hasAttribute('data-today-client-link');
+    if (ordinary && href && (row || clientWork || link?.hasAttribute('data-today-attention-draft'))) {
+      opts.recordNavigation?.remember({ href, row: row?.dataset.todayItem, ...(clientWork ? { clientWork } : {}), sphere: sphereFilter,
         sourcesOpen: currentSourcesOpen(), scrollTop: opts.container.scrollTop, expanded: taskBlockers.expanded(),
         dueChoices: [...dueChoicesOpen], onHoldOpen: currentOnHoldOpen(), reminderActions: reminders.expandedActions() });
     }
@@ -557,6 +588,8 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       else void retainers.dismiss(id);
       return;
     }
+    if (action === 'today-client-prepare') { void goalActions.prepare(target?.getAttribute('data-today-request') ?? ''); return; }
+    if (action === 'today-client-refresh') { goalActions.retry(); return; }
     if (action === 'today-customer-reviews-refresh') { void customerReviews.load(); return; }
     if (action === 'today-customer-review-done') {
       const id = target?.getAttribute('data-review-id');
@@ -601,6 +634,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       void controller.answerOccasionNext(id, action === TODAY_OCCASION_NEXT_NONE ? null : read(OCCASION_NEXT_FIELDS[0]), read(OCCASION_NEXT_FIELDS[1]));
       return;
     }
+    if (action === 'today-commitment-reopen') { void controller.undoClose(); return; }
     if (action === 'today-situation-restore') { void controller.restoreSituation(target?.getAttribute('data-today-dismissal') ?? ''); return; }
     // The link still navigates; this only tells the learner it was opened.
     if (action === 'today-situation-open') {
@@ -703,7 +737,10 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
   const onWaiting = (): void => { if (!disposed) void waiting.load(); };
   const unsubscribers = opts.subscribe === undefined ? []
     : [opts.subscribe('warehouse', onLive), opts.subscribe('memory', onLive), opts.subscribe('notification.notify', onLive),
-      opts.subscribe('ai_automation.waiting_changed', onWaiting)];
+      opts.subscribe('ai_automation.waiting_changed', onWaiting),
+      ...(opts.goalActions ? [opts.subscribe('records', event => {
+        if (event.publisher === 'recued-core' && (event.pack_slug === 'quote-pipeline' || event.pack_slug === 'client-document-intake')) goalActions.refreshSoon();
+      })] : [])];
 
   render();
   pending = load();
@@ -720,9 +757,13 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       desktopLayout?.removeEventListener('change', onReminderLayout);
       desktopLayout?.removeEventListener('change', onFollowUpLayout);
       followUps.dispose();
+      goalActions.dispose();
       customerReviews.dispose();
       timeReview.dispose();
       retainers.dispose();
+      attention?.dispose();
+      privateChecks?.dispose();
+      expectedFiles?.dispose();
       waiting.dispose();
       for (const off of unsubscribers) off();
       root.removeEventListener('click', onClick);
@@ -734,7 +775,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       root.remove();
     },
     // A task write in flight must retain its owner across a route change.
-    hasInFlightWork: () => controller.busy() || reminders.busy() || customerReviews.busy() || timeReview.writing() || retainers.busy()
+    hasInFlightWork: () => controller.busy() || reminders.busy() || goalActions.busy() || customerReviews.busy() || timeReview.writing() || retainers.busy()
       || waiting.busy()
       || streamDialog?.panel.hasInFlightWork() === true,
     // ⛔ ALWAYS STARTS A NEW READ — it does NOT skip while one is running.

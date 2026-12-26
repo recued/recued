@@ -241,7 +241,7 @@ const aiAutomationOf = (
   if (!deps.recipeAiAutomation(recipe_id)) return undefined;
   const parsed = parseDishAiAutomation(value);
   // D-410 part 5e — and its price source kept as the dish holds it, as `updateDish` refuses another.
-  return parsed.ok ? aiAutomationKeepingPriceSource(parsed.value, stored) ?? undefined : undefined;
+  return parsed.ok ? aiAutomationKeepingPriceSource(stored?.inbox ? { ...parsed.value, inbox: stored.inbox } : parsed.value, stored) ?? undefined : undefined;
 };
 
 /** A field the handler refuses when it is given and not of its type. */
@@ -507,7 +507,12 @@ export interface RecordStartsPreviewDeps extends RecordStartsSimulationDeps {
    *  (`recipeInstallBySlugRow`, unmarked: a preview is no install started), or the failure it answers instead, with
    *  nothing written. Absent: an install's preview cannot be read here, and says so. */
   readonly recipeInstallBySlug?: (slug: string) => Promise<
-    | { readonly ok: true; readonly row: { readonly publisher_id: string; readonly recipe: RecipeDefinition } }
+    | {
+        readonly ok: true;
+        readonly row: { readonly publisher_id: string; readonly recipe: RecipeDefinition };
+        /** Set when an installed pack has the recipe already, so the install saves nothing. */
+        readonly installed?: unknown;
+      }
     | { readonly ok: false; readonly failure: { readonly code: string; readonly message: string } }
   >;
   /** Slice 2d — the recipes a reviewed dependency update's apply (`packs.update.apply`) would write for this request,
@@ -633,6 +638,7 @@ const resolvedOf = async (
         }
         return undefined;
       }
+      if (read.installed !== undefined) return undefined;
       definition = read.row.recipe;
       publisher_id = read.row.publisher_id;
     } else {

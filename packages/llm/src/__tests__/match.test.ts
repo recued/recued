@@ -26,6 +26,23 @@ const apiEntry = (id: string, over: Partial<Extract<FreePoolEntry, { type: 'api'
   ...over,
 });
 
+it('routes paid account entries only when spending is allowed and skips a limited account across its models', async () => {
+  const plan = apiEntry('plan', { provider: 'openai', api_key: '', ai_connection_id: 'personal' });
+  const quota = createQuotaTracker();
+  const pick = async (config: LLMConfig, forceLayer: 'free' | 'any') => {
+    const availability = await buildAvailability({ config, quota, tabProbe: noTabs });
+    return matchLLM({ requires: requires(), allowUpgrade: false, forceLayer },
+      { config, availability, quota, strategy: 'round_robin' }).slot;
+  };
+  await expect(pick({ free_pool: [plan] }, 'free')).rejects.toBeInstanceOf(LLMError);
+  expect((await pick({ free_pool: [plan] }, 'any')).ai_connection_id).toBe('personal');
+  const limited = { ...plan, ai_connection_status: 'limited' as const };
+  await expect(pick({ free_pool: [limited], slot_1: limited }, 'any')).rejects.toBeInstanceOf(LLMError);
+  const free = apiEntry('openrouter', { model: 'openrouter/free', base_url: 'https://openrouter.ai/api/v1',
+    api_key: '', ai_connection_id: 'other' });
+  expect((await pick({ free_pool: [plan, free] }, 'free')).ai_connection_id).toBe('other');
+});
+
 describe('matchLLM — cooldown failure guidance', () => {
   const failure = async (config: LLMConfig, quota: ReturnType<typeof createQuotaTracker>, request: Parameters<typeof matchLLM>[0]) => {
     const availability = await buildAvailability({ config, quota, tabProbe: noTabs });

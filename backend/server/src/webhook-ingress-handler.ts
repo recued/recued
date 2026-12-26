@@ -20,6 +20,7 @@ import {
   RpcError,
   WEBHOOK_ENVIRONMENTS,
   WEBHOOK_REGISTRATION_MODES,
+  isOwnNetworkWebhookUrl,
   webhookPairedConnectionKind,
   webhookProfile,
   webhookProfileAcceptsEventType,
@@ -76,6 +77,7 @@ import {
   type WebhookIngressUpdateRequest,
   type WebhookIngressView,
   type WebhookIngressListResponse,
+  type WebhookOwnNetworkAddress,
   type WebhookProfileDescriptor,
   type WebhookProfileId,
   type WebhookProfileRuntimeCapabilityView,
@@ -185,12 +187,29 @@ export interface WebhookIngressRuntimeReadiness {
   profile_runtime_available: boolean;
   paired_connection_available: boolean;
   listener_available: boolean;
+  /** D-201 Slice 10CC — `webhooks_enabled`, the switch for messages from the
+   * internet. Absent counts as on, as before the slice. */
+  switched_on?: boolean;
   public_reachability_enabled: boolean;
   tls_ready: boolean;
   clock_ready: boolean;
   test_delivery_supported: boolean;
   vault_unlocked: boolean;
   server_unpaused: boolean;
+  /** D-201 Slice 10CC — the owner's own network, for a webhook whose sender can
+   * stand there. Absent for any other: it is offered no address there. */
+  own_network?: WebhookOwnNetworkReadiness;
+}
+
+export interface WebhookOwnNetworkReadiness {
+  addresses: readonly WebhookOwnNetworkAddress[];
+  /** The server still has the address the sender was given, or it was given
+   * none in the owner's own network. */
+  confirmed_stands: boolean;
+  listener_available: boolean;
+  /** LAN is on for `/webhooks` on the Exposure grid. */
+  enabled: boolean;
+  in_container: boolean;
 }
 
 type WebhookIngressMethods =
@@ -234,6 +253,7 @@ const REGISTRATION_RECONCILE_KEYS = new Set(['ingress_id', 'paired_connection_id
 const CREDENTIAL_WRITE_KEYS = new Set(['ingress_id', 'credentials']);
 const CREDENTIAL_RETIRE_KEYS = new Set(['ingress_id', 'credential_version']);
 const RETIRE_KEYS = new Set(['ingress_id']);
+const MANUAL_CONFIRM_KEYS = new Set(['ingress_id', 'endpoint_url']);
 const DOOR_SET_KEYS = new Set(['ingress_id', 'recipe_id', 'open']);
 const DELIVERY_LIST_KEYS = new Set(['ingress_id', 'limit', 'cursor']);
 const DELIVERY_CURSOR_KEYS = new Set(['received_at', 'delivery_id']);
@@ -796,9 +816,15 @@ export const projectWebhookIngress = (
   const credentialsComplete = activeMetadata.length > 0 && missingRequiredFields.length === 0;
   const registrationStateComplete = row.registration_state === 'registered'
     || row.registration_state === 'not_applicable';
+  // D-201 Slice 10CC — the address its sender was given is in the owner's own
+  // network: the public side's rules are not asked, and its own are.
+  const inOwnNetwork = isOwnNetworkWebhookUrl(row.confirmed_endpoint_url);
+  const ownNetwork = runtimeReadiness.own_network;
   const registrationEndpointMatches = row.registration_mode === 'operation_bound'
-    || (runtimeReadiness.endpoint_url !== null
-      && row.confirmed_endpoint_url === runtimeReadiness.endpoint_url);
+    || (inOwnNetwork
+      ? ownNetwork?.confirmed_stands === true
+      : runtimeReadiness.endpoint_url !== null
+        && row.confirmed_endpoint_url === runtimeReadiness.endpoint_url);
   const eventSelectionComplete = row.selected_event_types.length > 0;
   const pairedConnectionRequired = webhookProfileRequiresPairedConnection(
     profile,
@@ -813,6 +839,27 @@ export const projectWebhookIngress = (
     localBlockers.push('paired_connection_rebind_required');
   }
   if (row.intake_state === 'retired') localBlockers.push('retired');
+  const publicBlockers: WebhookIngressReadinessBlocker[] = [];
+  if (runtimeReadiness.switched_on === false) publicBlockers.push('webhooks_switched_off');
+  else if (!runtimeReadiness.listener_available) publicBlockers.push('listener_unavailable');
+  if (runtimeReadiness.endpoint_url === null) publicBlockers.push('public_url_unavailable');
+  if (!runtimeReadiness.public_reachability_enabled) {
+    publicBlockers.push('public_reachability_disabled');
+  }
+  if (!runtimeReadiness.tls_ready) publicBlockers.push('tls_unavailable');
+  const ownNetworkBlockers: WebhookIngressReadinessBlocker[] = [];
+  if (ownNetwork?.listener_available !== true) {
+    ownNetworkBlockers.push('own_network_listener_unavailable');
+  }
+  if (ownNetwork?.enabled !== true) ownNetworkBlockers.push('own_network_disabled');
+  // Until the owner says which address the sender has, a webhook that can take
+  // messages both ways is held up by neither side: the card says each side's
+  // beside its address.
+  const sideBlockers = inOwnNetwork
+    ? ownNetworkBlockers
+    : ownNetwork !== undefined && row.confirmed_endpoint_url === null
+      ? []
+      : publicBlockers;
   const runtimeBlockers: WebhookIngressReadinessBlocker[] = [];
   if (row.intake_state !== 'retired') {
     if (registrationStateComplete && !registrationEndpointMatches) {
@@ -824,12 +871,7 @@ export const projectWebhookIngress = (
     if (pairedConnectionRequired && !runtimeReadiness.paired_connection_available) {
       runtimeBlockers.push('paired_connection_unavailable');
     }
-    if (!runtimeReadiness.listener_available) runtimeBlockers.push('listener_unavailable');
-    if (runtimeReadiness.endpoint_url === null) runtimeBlockers.push('public_url_unavailable');
-    if (!runtimeReadiness.public_reachability_enabled) {
-      runtimeBlockers.push('public_reachability_disabled');
-    }
-    if (!runtimeReadiness.tls_ready) runtimeBlockers.push('tls_unavailable');
+    runtimeBlockers.push(...sideBlockers);
     if (!runtimeReadiness.clock_ready) runtimeBlockers.push('clock_unverified');
     if (!runtimeReadiness.vault_unlocked) runtimeBlockers.push('vault_locked');
     if (!runtimeReadiness.server_unpaused) runtimeBlockers.push('server_paused');
@@ -855,6 +897,14 @@ export const projectWebhookIngress = (
     pending_paired_connection_id: row.pending_paired_connection_id ?? null,
     registration_mode: row.registration_mode,
     endpoint_url: runtimeReadiness.endpoint_url,
+    ...(ownNetwork !== undefined ? {
+      own_network: {
+        addresses: ownNetwork.addresses.map((address) => ({ ...address })),
+        confirmed_url: inOwnNetwork ? row.confirmed_endpoint_url : null,
+        blockers: ownNetworkBlockers,
+        ...(ownNetwork.in_container ? { in_container: true as const } : {}),
+      },
+    } : {}),
     remote_endpoint_id: row.remote_endpoint_id,
     selected_event_types: row.selected_event_types.slice(),
     registration_state: row.registration_state,
@@ -880,6 +930,7 @@ export const projectWebhookIngress = (
       server_unpaused: runtimeReadiness.server_unpaused,
       can_enable: blockers.length === 0,
       blockers,
+      public_blockers: publicBlockers,
     },
     health: {
       status: healthStatusFor(
@@ -1631,8 +1682,12 @@ export const handleWebhookManualRegistrationConfirm = async (
   const method = 'webhook.ingress.manual.confirm';
   requireOwnerClient(method, caller);
   const input = ensureRecord(method, args);
-  ensureOnlyKeys(method, input, RETIRE_KEYS);
+  ensureOnlyKeys(method, input, MANUAL_CONFIRM_KEYS);
   const ingressId = ensureIngressId(method, ownValue(input, 'ingress_id'));
+  const given = ownValue(input, 'endpoint_url');
+  if (given !== undefined && typeof given !== 'string') {
+    throw badRequest(`${method}: endpoint_url must be a string`);
+  }
   const current = withStoreErrors(method, () => deps.store.get(ingressId));
   if (!current) throw new RpcError('not_found', `${method}: ingress not found`, 404);
   if (current.registration_mode !== 'manual') {
@@ -1653,7 +1708,7 @@ export const handleWebhookManualRegistrationConfirm = async (
       { blockers: ['credentials_incomplete'] },
     );
   }
-  if (currentView.endpoint_url === null) {
+  if (given === undefined && currentView.endpoint_url === null) {
     throw new RpcError(
       'webhook_not_ready',
       `${method}: configure a trusted public HTTPS URL before confirming registration`,
@@ -1662,13 +1717,25 @@ export const handleWebhookManualRegistrationConfirm = async (
       { blockers: ['public_url_unavailable'] },
     );
   }
+  // D-201 Slice 10CC — the owner says WHICH address the sender has, never what
+  // it is: only one this server derives itself at this moment is taken.
+  const endpointUrl = given === undefined || given === currentView.endpoint_url
+    ? currentView.endpoint_url!
+    : currentView.own_network?.addresses.find((address) => address.url === given)?.url;
+  if (endpointUrl === undefined) {
+    throw new RpcError(
+      'conflict',
+      `${method}: endpoint_url is not an address this webhook has now; list it again`,
+      409,
+    );
+  }
   await ensureActiveCredentialShapes(deps, method, current);
   const profile = ensureProfile(method, current.profile_id);
   const row = withStoreErrors(
     method,
     () => deps.store.confirmManualRegistration(ingressId, {
       requires_handshake: profile.handshakes.length > 0,
-      endpoint_url: currentView.endpoint_url!,
+      endpoint_url: endpointUrl,
     }),
   );
   return { ingress: await project(deps, method, row) };
@@ -1941,7 +2008,10 @@ export const handleWebhookIngressTestDelivery = async (
       503,
     );
   }
-  if (currentView.endpoint_url === null || !currentView.readiness.can_enable) {
+  // D-201 Slice 10CC — to the address its sender has, so the test goes the way
+  // a real message does.
+  const endpointUrl = currentView.own_network?.confirmed_url ?? currentView.endpoint_url;
+  if (endpointUrl === null || !currentView.readiness.can_enable) {
     throw new RpcError(
       'webhook_not_ready',
       `${method}: webhook test delivery prerequisites are not ready`,
@@ -1954,7 +2024,7 @@ export const handleWebhookIngressTestDelivery = async (
   try {
     result = await deps.testDelivery.deliver({
       ingress: current,
-      endpoint_url: currentView.endpoint_url,
+      endpoint_url: endpointUrl,
     });
   } catch (error) {
     if (error instanceof WebhookTestDeliveryError) {

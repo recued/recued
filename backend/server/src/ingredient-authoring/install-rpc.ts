@@ -30,10 +30,13 @@
  *  Spec: D-170 § N.14 (uninstall + pin-guard), N.15 (rpc
  *  surface), N.16 (gateway resolution). */
 
+import { isDeepStrictEqual } from 'node:util';
+import type { DraftStore } from './draft-store.js';
 import {
   RpcError,
   isInstallGrantSelection,
   type HandlerSlice,
+  type IngredientDraft,
   type IngredientInstallArgs,
   type IngredientInstallResult,
   type IngredientUninstallArgs,
@@ -74,6 +77,8 @@ interface RecipeTrustWriter {
 }
 
 export interface IngredientAuthoringRpcDeps {
+  /** Required for the reviewed draft path only. */
+  draftStore?: Pick<DraftStore, 'get'>;
   /** Local manifest body store (shares its db with `contractStore`). */
   localManifestStore: LocalManifestStore;
   /** Gateway-read-only `contract.*` store — inventory home. */
@@ -160,11 +165,33 @@ const recipesReferencing = (
   return blocking;
 };
 
+// Saved drafts may predate pack metadata. When it is present the install
+// must use the checked target, description, tags and dependencies. Defaults
+// for omitted fields and the original direct manifest path stay available.
+const matchesDraftPack = (draft: IngredientDraft, manifest: Record<string, unknown>, copyOf?: string): boolean => {
+  if (draft.title?.trim() && draft.title.trim() !== manifest.name) return false;
+  const pack = draft.pack;
+  if (pack?.copy_of !== copyOf) return false;
+  if (!pack) return true;
+  for (const key of ['slug', 'publisher', 'description', 'service_kind', 'pack_kind']) {
+    if (draft.base_pack && (key === 'slug' || key === 'publisher')) continue;
+    const saved = pack[key];
+    if (typeof saved === 'string' && saved.trim() && saved.trim() !== manifest[key]) return false;
+  }
+  if (Array.isArray(pack.tags) && pack.tags.length && !isDeepStrictEqual(pack.tags, manifest.tags)) return false;
+  return isDeepStrictEqual(pack.dependencies ?? [], manifest.dependencies ?? []);
+};
+
 const handleInstall = (
   deps: IngredientAuthoringRpcDeps,
   now: () => number,
-  args: IngredientInstallArgs,
+  request: IngredientInstallArgs,
 ): IngredientInstallResult => {
+  const guarded = isPlainObject(request) && 'reviewed' in request;
+  const args = guarded ? request.reviewed : request;
+  if (guarded && ('manifest' in request || 'install_scope' in request || 'copy_of' in request)) {
+    throw new RpcError('bad_request', 'ingredient.install: choose one install format');
+  }
   if (!isPlainObject(args) || !('manifest' in args)) {
     throw new RpcError('bad_request', 'ingredient.install: manifest is required');
   }
@@ -182,6 +209,27 @@ const handleInstall = (
       'bad_request',
       `ingredient.install: ${INSTALL_SCOPE_ERROR}`,
     );
+  }
+  // This check and provisioning are synchronous on the pair's writer. Never
+  // substitute a later body behind the review or fall back to direct install.
+  if (guarded) {
+    const review = request.reviewed;
+    if (!review || typeof review.draft_id !== 'string' || !review.draft_id
+      || typeof review.revision !== 'string' || !review.revision) {
+      throw new RpcError('bad_request', 'ingredient.install: review the current draft first');
+    }
+    const draft = deps.draftStore?.get(review.draft_id);
+    const manifest = review.manifest;
+    const entry = isPlainObject(manifest) && Array.isArray(manifest.contents) && manifest.contents.length === 1
+      ? manifest.contents[0] : undefined;
+    const base = draft?.base_pack ? deps.kitchenPackSources?.current(draft.base_pack.pack_slug) : undefined;
+    if (draft?.revision !== review.revision || !isPlainObject(manifest)
+      || !isPlainObject(entry) || entry.type !== 'composition' || !isDeepStrictEqual(entry.composition, draft.body)
+      || !matchesDraftPack(draft, manifest, args.copy_of)
+      || (draft.base_pack && (!base || manifest.slug !== base.slug || manifest.publisher !== base.publisher))) {
+      return { ok: false, code: 'conflict', issues: [],
+        message: 'The draft or its installed pack changed. Review the latest version before installing.' };
+    }
   }
   const result = provisionAuthoredArtifact(
     {

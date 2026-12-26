@@ -108,6 +108,27 @@ describe('D-342 slice 4 — work.type says what a pursuit keeps', () => {
     const res = await f.create(sprint('9.65 s', 's', { target_kind: 'best' }), approved) as Ok;
     expect(f.store.readAsset(res.result.id as string)!.attributes).toMatchObject({ target: '9.65 s', target_kind: 'best' });
   });
+  // 2026-12-22 (D-342 §87; case 1's year 2, its ninth run: the close made the half with "21.1 km, without stopping" and
+  //   no kind, a total, and no morning asked for more than "your usual 1.2 km") — a target done in one go is a best.
+  it('refuses a target done in one go as a total, before the owner is asked, and keeps it as a best', async () => {
+    const f = harness();
+    const half = (target: string, more: Record<string, unknown> = {}) => ({ kind: 'asset', type: PURSUIT_CLASS_ID,
+      title: 'Run a half marathon in the Phoenix Park', attributes: { target, ...more } });
+    const detail = async (args: Record<string, unknown>) =>
+      ((await checkWorkCreate(f.deps, args, inChat)) as { detail: string } | null)?.detail;
+    expect(await detail(half('21.1 km, without stopping'))).toBe('work.create: Type `pursuit` keeps a target done in '
+      + 'one go, such as "21.1 km, without stopping", as a best: it does not add up over time, and its progress is the '
+      + 'best so far. Send `target_kind` "best" with it.');
+    expect(await detail(half('5 km non-stop', { target_kind: 'total' })))
+      .toContain('as a best: it does not add up over time');
+    expect(await detail(half('21.1 km, without stopping', { target_kind: 'best' }))).toBeUndefined();
+    // Any other target as before: a total, as none or so said.
+    expect(await detail(half('21.1 km'))).toBeUndefined();
+    expect(await detail(half('30 hours of practice'))).toBeUndefined();
+    const res = await f.create(half('21.1 km, without stopping', { target_kind: 'best' }), approved) as Ok;
+    expect(f.store.readAsset(res.result.id as string)!.attributes)
+      .toMatchObject({ target: '21.1 km, without stopping', target_kind: 'best' });
+  });
   it('asks for any time in them as the date it means, and gives a horizon by its year (ruling 10)', async () => {
     const f = harness();
     const res = await f.type({ kind: 'asset', type: PURSUIT_CLASS_ID }, inChat) as Ok;

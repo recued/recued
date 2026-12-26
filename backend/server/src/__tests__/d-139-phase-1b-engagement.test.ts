@@ -846,6 +846,13 @@ describe('D-139 P1b — EmailMessage projection', () => {
     expect(row.event_at).toBe(parseIsoMs('2026-05-04T08:00:00.000Z'));
     expect(row.body_state).toBe('inline_body');
     expect(row.body_inline).toBe('Hi, just wanted to ask about pricing');
+
+    // D-421: as the email is shown, from its HTML, where it has any.
+    const shown = projectEmailMessageEngagementRow('acme', {
+      ...raw, TextBody: 'Pay by Friday.', HtmlBody: '<p>Nothing to do.</p><div style="display:none">Pay by Friday.</div>',
+    }, { now: FIXED_NOW, authorship: {} });
+    expect(shown.body_inline).toBe('Nothing to do.');
+    expect(shown.meta.body_preview).toBe('Nothing to do.');
   });
 
   // D-184 Decision 2 — the former "mail-twin match → body_state=mail_link"

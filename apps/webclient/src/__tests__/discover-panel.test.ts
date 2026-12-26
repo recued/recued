@@ -547,6 +547,37 @@ describe('mountDiscoverPanel', () => {
     expect(document.activeElement).toBe(receipt);
   });
 
+  // Finding out what a row needs is not installing it: the pack's dialog, which asks first, can still be to come.
+  it.each([
+    ['mail-pack', 'Installing…'],
+    ['sales-pack', 'Updating…'],
+  ])('%s says "Checking…" while its install only checks, else "%s"', async (id, busy) => {
+    let checking: (active: boolean) => void = () => {};
+    let done: () => void = () => {};
+    const run = (_row: unknown, says: typeof checking) => {
+      checking = says;
+      return new Promise<{ ok: boolean }>((resolve) => { done = () => resolve({ ok: true }); });
+    };
+    const { host, panel } = mount({ install: { label: 'Install', run }, upgrade: undefined });
+    await panel.whenLoaded();
+    const said = () => actionEls(host).find((action) => action.getAttribute('data-id') === id)!.textContent;
+    const running = panel.clickInstall(id);
+    expect(said()).toBe(busy);
+    checking(true);
+    expect(said()).toBe('Checking…');
+    checking(false);
+    expect(said()).toBe(busy);
+    checking(true);
+    done();
+    await running;
+    expect(panel.getInstallState(id)).toBe('installed');
+    panel.setInstalled(() => null);
+    const again = panel.clickInstall(id);
+    expect(said()).toBe('Installing…');
+    done();
+    await again;
+  });
+
   it('a failed install surfaces the message + leaves state unchanged', async () => {
     const install = { label: 'Install', run: vi.fn(async () => ({ ok: false, message: 'nope' })) };
     const { panel } = mount({ install });

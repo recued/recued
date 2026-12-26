@@ -2,18 +2,16 @@ import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
-import { expectJobStatus,openJob } from './customer-work-driver.js';
+import { expectJobStatus,followupRowAction,openJob,selectFollowupQueue } from './customer-work-driver.js';
 import type {} from './harness/quote-completion-reminders-harness.js';
 const BASE = `${process.env.E2E_COMPLETION_REMINDERS_HARNESS_URL ?? HARNESS_ORIGIN}/quote-completion-reminders-harness.html`;
 const editor = (page: Page) => page.getByRole('form',{ name: 'Completion follow-up',exact: true });
 // Since c63d5b076 the follow-up editor opens from the job's Follow-ups tab, and the due queue
 // lives in Reception → Follow-ups, one group per kind.
 const open = async (page: Page) => { await openJob(page,'followups');await page.getByRole('button',{ name: 'Follow up on completion',exact: true }).click();await expect(editor(page).getByLabel('Follow-up time (your device timezone)')).toBeVisible(); };
-const queue = async (page: Page, kind = 'Completion requests') => {
-  await page.getByRole('navigation',{ name: 'Customer work',exact: true }).getByRole('link',{ name: 'Follow-ups',exact: true }).click();
-  const group = page.locator('[data-customer-followup-group]').filter({ has: page.locator('summary',{ hasText: kind }) });
-  if (!await group.evaluate(node => (node as HTMLDetailsElement).open)) await group.locator('summary').click();
-  return group;
+const queue = async (page: Page) => {
+  await page.getByRole('navigation', { name: 'Customer work', exact: true }).getByRole('link', { name: 'Follow-ups', exact: true }).click();
+  return selectFollowupQueue(page, 'completion');
 };
 const reads = (page: Page, method: string) => page.evaluate(name => window.__completionReminders.calls.filter(call => call.method === name).length, method);
 test.beforeEach(async ({ page }) => {
@@ -29,19 +27,19 @@ test('schedules an owner-only completion reminder without releasing work or send
   const calls = await page.evaluate(() => window.__completionReminders.calls);
   expect(calls.find(call => call.method.endsWith('reminders.set'))?.payload).toMatchObject({ completion_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',expected_revision: 0,sender_mail_instance: '',recipient_email: '' });
   expect(calls.some(call => call.method === 'execute' || call.method === 'mail.drafts.create')).toBe(false);
-  await expectJobStatus(page,'Work in progress','120.0000 GBP outstanding');
+  await expectJobStatus(page,'Work in progress','£120.00 outstanding');
 });
 test('snoozes and pauses the displayed completion occurrence',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
-  await group.getByRole('button',{ name: 'Snooze 1 day',exact: true }).click();
+  await (await followupRowAction(group.locator('article').first(), 'Snooze 1 day')).click();
   await expect(group.locator('[data-completion-reminder-queue]')).toContainText('Follow-up scheduled');
-  await group.getByRole('button',{ name: 'Pause follow-up',exact: true }).click();await expect(group.locator('[data-completion-reminder-queue]')).toContainText('No follow-ups');
+  await (await followupRowAction(group.locator('article').first(), 'Pause follow-up')).click();await expect(group.locator('[data-completion-reminder-queue]')).toContainText('No follow-ups');
   const edits = await page.evaluate(() => window.__completionReminders.calls.filter(call => call.method.endsWith('reminders.set')));
   expect(edits.map(call => (call.payload as { expected_revision: number }).expected_revision)).toEqual([1,2]);expect(edits.at(-1)?.payload).toMatchObject({ due_at: null });
 });
 test('keeps focus on the same follow-up action after the queue refreshes',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
-  const edit = group.getByRole('button',{ name: 'Edit follow-up',exact: true });
+  const edit = await followupRowAction(group.locator('article').first(), 'Edit follow-up');
   await edit.focus();await expect(edit).toBeFocused();
   const before = await reads(page,'reception.signoff.completion.reminders.list');
   await page.evaluate(() => window.__completionReminders.update());
@@ -50,10 +48,10 @@ test('keeps focus on the same follow-up action after the queue refreshes',async 
 });
 test('returns focus to Refresh follow-ups when the customer reply removes a focused reminder',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
-  const edit = group.getByRole('button',{ name: 'Edit follow-up',exact: true });
+  const edit = await followupRowAction(group.locator('article').first(), 'Edit follow-up');
   await edit.focus();await expect(edit).toBeFocused();
   await page.evaluate(() => window.__completionReminders.reply());
-  await expect(edit).toHaveCount(0);
+  await expect(group.locator('article')).toHaveCount(0);
   await expect(group.getByRole('button',{ name: 'Refresh follow-ups',exact: true })).toBeFocused();
 });
 test('returns focus to the refreshed Customer jobs action when the follow-up editor closes',async ({ page }) => {
@@ -66,7 +64,7 @@ test('returns focus to the refreshed Customer jobs action when the follow-up edi
 });
 test('returns focus to the refreshed queue action when its follow-up editor closes',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
-  const edit = group.getByRole('button',{ name: 'Edit follow-up',exact: true });
+  const edit = await followupRowAction(group.locator('article').first(), 'Edit follow-up');
   await edit.click();await expect(editor(page)).toBeVisible();
   const before = await reads(page,'reception.signoff.completion.reminders.list');
   await page.evaluate(() => window.__completionReminders.update());
@@ -76,7 +74,7 @@ test('returns focus to the refreshed queue action when its follow-up editor clos
 });
 test('returns focus to Refresh follow-ups after pausing removes the selected row',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
-  await group.getByRole('button',{ name: 'Pause follow-up',exact: true }).click();
+  await (await followupRowAction(group.locator('article').first(), 'Pause follow-up')).click();
   await expect(group.locator('[data-completion-reminder-queue]')).toContainText('No follow-ups');
   await expect(group.getByRole('button',{ name: 'Refresh follow-ups',exact: true })).toBeFocused();
 });

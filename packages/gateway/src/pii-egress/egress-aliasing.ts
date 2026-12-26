@@ -50,7 +50,6 @@ import {
   preScanReservePii,
   restoreArgs,
   restoreArgsWithAuthority,
-  restoreArgsAndKeys,
   restoreArgsAndKeysWithAuthority,
   restoreArgKeysWithAuthority,
   restoreInString,
@@ -220,17 +219,6 @@ export const restoreArgsForApproval = <T>(ledger: Ledger, args: T): T =>
   restoreArgs(ledger, args);
 
 /**
- * KEY-AWARE restore for the model's `tool_calls[].args` ONLY (D-167 N.10). The
- * uniform chat egress aliases a result map's KEYS, so the model can copy an aliased
- * key into a later tool-call args map; this un-aliases both keys and values so
- * dispatch receives the real key. NARROWLY scoped — the shared
- * `restoreArgsForApproval` stays value-only so it never rewrites a legitimate
- * alias-shaped key on the approval-preview / recipe surfaces.
- */
-export const restoreArgsAndKeysForApproval = <T>(ledger: Ledger, args: T): T =>
-  restoreArgsAndKeys(ledger, args);
-
-/**
  * D-167 P3 — request-local reverse authority. Forward allocation remains
  * session-scoped; these restore functions admit only aliases found in the exact
  * protected request that produced the response.
@@ -253,6 +241,14 @@ export const restoreArgsForApprovalWithAuthority = <T>(
   args: T,
 ): T => restoreArgsWithAuthority(authority, args);
 
+/**
+ * KEY-AWARE restore, for the model's `tool_calls[].args` (D-167 N.10) and an
+ * enrichment producer's answer ONLY. Both send content whose KEYS are aliased, so
+ * the model can write an aliased key; this un-aliases both keys and values, so
+ * dispatch receives the real key. NARROWLY scoped — `restoreArgsForApproval` stays
+ * value-only so it never rewrites a legitimate alias-shaped key on the
+ * approval-preview / recipe surfaces.
+ */
 export const restoreArgsAndKeysForApprovalWithAuthority = <T>(
   authority: RequestRestoreAuthority,
   args: T,

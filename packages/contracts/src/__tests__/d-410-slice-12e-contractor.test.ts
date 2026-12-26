@@ -100,7 +100,7 @@ describe('asking the contractor (ruling 34\'s "Ask me each time")', () => {
     expect(aiAutomationCaseNextTimerAt(late.life)).toBeUndefined();
     expect(aiAutomationCaseNextTimerAt(answer(asked(), { visit_date: '' }).life)).toBeUndefined();
     expect(aiAutomationCaseNextTimerAt({ ...asked(), handed_over: true })).toBeUndefined();
-    expect(aiAutomationCaseNextTimerAt(booked())).toBeUndefined();
+    expect(aiAutomationCaseNextTimerAt(booked())).toBe(Date.UTC(2026,11,18,9));
   });
 });
 
@@ -108,7 +108,7 @@ describe('the contractor\'s answer', () => {
   it('a day books the visit, the tenant to be told; its time is kept when it is one', () => {
     const step = answer(asked(), { visit_date: '2026-12-17', visit_time: '9:00-11:00' });
     expect(step).toEqual({
-      life: { ...asked(), state: 'booked', contractor_heard: true, visit: { date: '2026-12-17', time: '09:00-11:00' } },
+      life: { ...asked(), state: 'booked', contractor_heard: true, visit_check_at:Date.UTC(2026,11,18,9), visit: { date: '2026-12-17', time: '09:00-11:00' } },
       effects: ['surface'], contractor: 'booked', visit: true, because: 'the contractor gave a day',
     });
     expect(answer(asked(), { visit_date: '2026-12-17', visit_time: 'after lunch' }).life.visit).toEqual({ date: '2026-12-17' });
@@ -170,8 +170,8 @@ describe('the contractor\'s answer', () => {
   it('declined: back with the owner, to arrange; no day, or one that is none: the owner reads it, and the late notice is off', () => {
     const declined = answer(booked(), { declines: true, visit_date: '2026-12-20' });
     expect(declined).toEqual({
-      life: { ...asked(), state: 'with_owner', contractor_heard: true }, effects: ['surface'], contractor: 'declined',
-      because: 'the contractor cannot do it: yours to arrange',
+      life: { ...asked(), state: 'with_owner', contractor_heard: true, repair_review:'cancelled' }, effects: ['surface'], contractor: 'declined',
+      because: 'the contractor cancelled the visit: arrange another',
     });
     const none = answer(asked(), { visit_date: '', asks_something: true });
     expect(none).toEqual({ life: { ...asked(), contractor_heard: true }, effects: ['surface'], contractor: 'no_day',
@@ -259,7 +259,7 @@ describe('as every case', () => {
       stepAiAutomationCase(asked(), { kind: 'timer', at: T0 + 3 * DAY }).life]) {
       expect(parseAiAutomationCaseLife(JSON.parse(JSON.stringify(life)))).toEqual(life);
     }
-    const { visit: _visit, ...rest } = booked();
+    const { visit: _visit, visit_check_at: _check, ...rest } = booked();
     expect(parseAiAutomationCaseLife({ ...booked(), visit: { date: '2026-02-30' } })).toEqual(rest);
     expect(parseAiAutomationCaseLife({ ...booked(), visit: { date: '2026-12-17', time: '9am' } }))
       .toEqual({ ...booked(), visit: { date: '2026-12-17' } });
@@ -354,7 +354,7 @@ describe('the contractor\'s email (ruling 34\'s "Address, problem, name")', () =
       terms: aiAutomationReplyTerms('contractor_request'),
       settles: aiAutomationContractorRequestSettles(CONTRACT, T0),
       rows: [
-        { label: 'Email', value: email.body }, { label: 'AI line', value: 'Sent by Recued' },
+        { label: 'Email', value: email.body }, { label: 'Ends with', value: 'Sent by Recued' },
         { label: 'To', value: 'Joe\'s Plumbing, joe@plumbing.example' }, { label: 'Subject', value: email.subject },
       ],
     });
@@ -393,12 +393,12 @@ describe('the day, told to the tenant', () => {
     expect(aiAutomationTenantVisitEmail({ tenant: 'Sam Lee', contractor: 'Joe\'s Plumbing', visit: VISIT, reply_subject: 'Kitchen tap' })).toEqual({
       subject: 'Re: Kitchen tap',
       body: 'Hello Sam Lee,\n\nJoe\'s Plumbing will come on Thursday 17 December 2026, at 09:00, to see to the repair you reported.\n\n'
-        + 'If no one can be in then, please reply to let us know, and another day will be arranged.',
+        + 'If no one can be in then, please reply to say so, and another day will be arranged.',
     });
-    const own = aiAutomationTenantVisitEmail({ contractor: 'Joe', visit: { date: '2026-12-17' }, voice: 'owner', reply_subject: 'RE: tap' })!;
+    const own = aiAutomationTenantVisitEmail({ contractor: 'Joe', visit: { date: '2026-12-17' }, reply_subject: 'RE: tap' })!;
     expect(own.subject).toBe('RE: tap');
     expect(own.body).toBe('Hello,\n\nJoe will come on Thursday 17 December 2026, to see to the repair you reported.\n\n'
-      + 'If no one can be in then, please reply to let me know, and another day will be arranged.');
+      + 'If no one can be in then, please reply to say so, and another day will be arranged.');
     expect(aiAutomationTenantVisitEmail({ contractor: 'Joe', visit: VISIT })!.subject).toBe(AI_AUTOMATION_TENANT_VISIT_SUBJECT);
   });
 

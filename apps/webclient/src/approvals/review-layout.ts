@@ -69,7 +69,7 @@ export const createApprovalViewNav = (
   for (const [view, label, href] of [
     ['pending', 'Pending', serializeShellRoute('approvals')],
     ['runs', 'Runs you have looked at', serializeShellRoute('approvals', 'preapproval')],
-    ['changes', 'Atomic local changes', serializeShellRoute('approvals', 'local-changes')],
+    ['changes', 'Changes made together', serializeShellRoute('approvals', 'local-changes')],
   ] as const) {
     const link = doc.createElement('a');
     link.href = href;
@@ -115,6 +115,12 @@ const REVIEW_STYLES = `${APPROVAL_VIEW_NAV_STYLES}
   outline-offset: 2px;
 }
 [data-recued-approval-review] .approval-review-back { margin-bottom: 8px; }
+.approval-review-trail {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+  color: var(--muted); margin: -6px 0 4px -6px;
+}
+.approval-review-trail .approval-review-back { margin-bottom: 0; }
+.approval-review-trail a { min-width: 0; padding-inline: 6px; }
 [data-recued-approval-review] .approval-review-header {
   display: flex;
   flex-wrap: wrap;
@@ -295,7 +301,7 @@ const REVIEW_STYLES = `${APPROVAL_VIEW_NAV_STYLES}
 export const createApprovalReviewLayout = (
   doc: Document,
   host: HTMLElement,
-  options: { title: string; view: 'runs' | 'changes'; refresh: HTMLButtonElement },
+  options: { title: string; view: 'runs' | 'changes'; refresh: HTMLButtonElement; historyLink?: HTMLAnchorElement },
 ): { heading: HTMLHeadingElement; summary: HTMLElement; content: HTMLElement; actions: HTMLElement } => {
   if (doc.head && !doc.head.querySelector('[data-recued-approval-review-styles]')) {
     const style = doc.createElement('style');
@@ -317,6 +323,15 @@ export const createApprovalReviewLayout = (
   const summary = doc.createElement('div'); summary.className = 'approval-review-summary';
   const content = doc.createElement('div'); content.className = 'approval-review-content';
   const actions = doc.createElement('div'); actions.className = 'approval-review-actions';
-  host.append(back, header, createApprovalViewNav(doc, options.view), summary, content, actions);
+  if (options.historyLink) {
+    const trail = doc.createElement('nav');
+    trail.className = 'approval-review-trail';
+    trail.setAttribute('aria-label', options.view === 'runs' ? 'Run review navigation' : 'Local change navigation');
+    trail.append(back, doc.createTextNode('/'), options.historyLink);
+    host.append(trail, header);
+  } else {
+    host.append(back, header, createApprovalViewNav(doc, options.view));
+  }
+  host.append(summary, content, actions);
   return { heading, summary, content, actions };
 };

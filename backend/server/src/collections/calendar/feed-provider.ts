@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CalendarAdapterError, RpcError } from '@recued/contracts';
-import { icsClock, readIcsDateTime, readIcsDuration } from '@recued/transforms';
+import { icsClock, readIcsDateTime, readIcsDuration, type IcsClock } from '@recued/transforms';
 import { publicFetch, PublicFetchError } from '../../http-toolkit/public-fetch.js';
 import type { CalendarAdapterFactory } from './adapter-registry.js';
 import { componentProps, firstProp, parseIcsDoc, propParam, type IcsDoc, type IcsDocComponent } from './caldav-ics.js';
@@ -46,9 +46,17 @@ const checkEventTimes = (doc: IcsDoc, component: IcsDocComponent, event: CalDavV
   if (excluded.length !== event.exdates.length) throw invalidFeed();
 };
 
+/** What each value of a rule's lists can be. */
+const RULE_LISTS: Readonly<Record<string, RegExp>> = {
+  BYDAY: /^([+-]?0?[1-5])?(MO|TU|WE|TH|FR|SA|SU)$/,
+  BYMONTHDAY: /^[+-]?(0?[1-9]|[12]\d|3[01])$/,
+  BYMONTH: /^(0?[1-9]|1[0-2])$/,
+  BYSETPOS: /^[+-]?(0?[1-9]|[12]\d|3[01])$/,
+};
+
 /** The shared calendar expander has a deliberately bounded recurrence subset.
  * A full feed must be authoritative before it can remove missing rows. */
-const checkRecurrence = (doc: IcsDoc, component: IcsDocComponent, event: CalDavVEvent, now: number): void => {
+const checkRecurrence = (doc: IcsDoc, component: IcsDocComponent, event: CalDavVEvent): void => {
   const recurrence = firstProp(doc, component, 'RECURRENCE-ID');
   if (firstProp(doc, component, 'RDATE') || firstProp(doc, component, 'EXRULE')
     || recurrence && propParam(recurrence, 'RANGE')
@@ -62,7 +70,7 @@ const checkRecurrence = (doc: IcsDoc, component: IcsDocComponent, event: CalDavV
   }));
   const freq = rule.get('FREQ');
   if (event.recurrenceId !== undefined || !freq || !['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)
-    || parts.length !== rule.size || [...rule.keys()].some(key => !['FREQ', 'INTERVAL', 'COUNT', 'UNTIL', 'BYDAY'].includes(key))) {
+    || parts.length !== rule.size || [...rule.keys()].some(key => !(key in RULE_LISTS) && !['FREQ', 'INTERVAL', 'COUNT', 'UNTIL', 'WKST'].includes(key))) {
     throw unsupportedRecurrence();
   }
   for (const key of ['INTERVAL', 'COUNT']) {
@@ -71,22 +79,45 @@ const checkRecurrence = (doc: IcsDoc, component: IcsDocComponent, event: CalDavV
   }
   const until = rule.get('UNTIL');
   if (until && (rule.has('COUNT') || readIcsDateTime(until) === null)) throw unsupportedRecurrence();
-  const byday = rule.get('BYDAY');
-  if (byday && (freq !== 'WEEKLY' || Number(rule.get('INTERVAL') ?? '1') !== 1
-    || !/^(MO|TU|WE|TH|FR|SA|SU)(,(MO|TU|WE|TH|FR|SA|SU))*$/.test(byday))) throw unsupportedRecurrence();
-  const start = new Date(event.startWall);
-  if (freq === 'MONTHLY' && start.getUTCDate() > 28 || freq === 'YEARLY' && start.getUTCMonth() === 1 && start.getUTCDate() === 29)
+  for (const [key, valid] of Object.entries(RULE_LISTS)) {
+    if (rule.get(key)?.split(',').some(value => !valid.test(value))) throw unsupportedRecurrence();
+  }
+  // A week has no 15th, and only a month or a year has a first Monday.
+  if (freq === 'WEEKLY' && rule.has('BYMONTHDAY') || ['DAILY', 'WEEKLY'].includes(freq) && /\d/.test(rule.get('BYDAY') ?? ''))
     throw unsupportedRecurrence();
-  if (freq === 'DAILY' && now - event.startWall > 9_500 * DAY_MS && !rule.has('COUNT'))
-    throw unsupportedRecurrence();
+  const weekStart = rule.get('WKST');
+  if (weekStart && !/^(MO|TU|WE|TH|FR|SA|SU)$/.test(weekStart)) throw unsupportedRecurrence();
 };
 
-interface FeedSeries {
+/** The events of a file that share one ID: a single event, or a series with its changed and cancelled dates. */
+export interface IcsSeries {
   master: CalDavVEvent | null;
   cancelled: boolean;
   overrides: CalDavVEvent[];
   recurrenceIds: Set<number>;
 }
+
+/** Throws for a series the expander would show wrongly, or whose dates cannot be read. */
+export const readIcsSeries = (doc: IcsDoc, clock: IcsClock, components: readonly IcsDocComponent[]): IcsSeries => {
+  const group: IcsSeries = { master: null, cancelled: false, overrides: [], recurrenceIds: new Set() };
+  for (const component of components) {
+    const recurrence = firstProp(doc, component, 'RECURRENCE-ID');
+    const cancelled = firstProp(doc, component, 'STATUS')?.value.trim().toUpperCase() === 'CANCELLED';
+    if (!recurrence && (group.master || group.cancelled)) throw invalidFeed();
+    if (cancelled && !recurrence) { group.cancelled = true; continue; }
+    const event = readVEvent(doc, component, clock, () => { throw invalidFeed(); }, cancelled ? recurrence : undefined);
+    if (!event || recurrence && event.recurrenceId === undefined) throw invalidFeed();
+    if (!cancelled) checkEventTimes(doc, component, event);
+    checkRecurrence(doc, component, event);
+    if (event.recurrenceId !== undefined) {
+      if (group.recurrenceIds.has(event.recurrenceId)) throw invalidFeed();
+      group.recurrenceIds.add(event.recurrenceId);
+      group.overrides.push(event);
+    }
+    else group.master = event;
+  }
+  return group;
+};
 
 const parseFeed = (raw: string, name: string, timeZone: string, now: number): CalendarFeedSnapshot => {
   let doc: IcsDoc;
@@ -99,29 +130,16 @@ const parseFeed = (raw: string, name: string, timeZone: string, now: number): Ca
   if (method && method !== 'PUBLISH') throw invalidFeed();
   const declaredZone = firstProp(doc, calendar, 'X-WR-TIMEZONE')?.value.trim();
   const clock = icsClock(raw, { timeZone: declaredZone || timeZone });
-  const series = new Map<string, FeedSeries>();
+  const byId = new Map<string, IcsDocComponent[]>();
   const components = calendar.children.filter(component => component.name === 'VEVENT');
   if (components.length > MAX_EVENTS) throw new RpcError('calendar_feed_too_large', 'This calendar feed has too many events.', 422);
   for (const component of components) {
     const uid = firstProp(doc, component, 'UID')?.value.trim();
     if (!uid || uid.length > 1024) throw invalidFeed();
-    const recurrence = firstProp(doc, component, 'RECURRENCE-ID');
-    const cancelled = firstProp(doc, component, 'STATUS')?.value.trim().toUpperCase() === 'CANCELLED';
-    let group = series.get(uid);
-    if (!group) { group = { master: null, cancelled: false, overrides: [], recurrenceIds: new Set() }; series.set(uid, group); }
-    if (!recurrence && (group.master || group.cancelled)) throw invalidFeed();
-    if (cancelled && !recurrence) { group.cancelled = true; continue; }
-    const event = readVEvent(doc, component, clock, () => { throw invalidFeed(); }, cancelled ? recurrence : undefined);
-    if (!event || recurrence && event.recurrenceId === undefined) throw invalidFeed();
-    if (!cancelled) checkEventTimes(doc, component, event);
-    checkRecurrence(doc, component, event, now);
-    if (event.recurrenceId !== undefined) {
-      if (group.recurrenceIds.has(event.recurrenceId)) throw invalidFeed();
-      group.recurrenceIds.add(event.recurrenceId);
-      group.overrides.push(event);
-    }
-    else group.master = event;
+    const same = byId.get(uid);
+    if (same) same.push(component); else byId.set(uid, [component]);
   }
+  const series = [...byId].map(([uid, parts]) => [uid, readIcsSeries(doc, clock, parts)] as const);
 
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   const window = { windowStart: today - 30 * DAY_MS, windowEnd: today + 366 * DAY_MS - 1 };

@@ -243,11 +243,11 @@ export const chainCallSignatureOf = (
   // A delete only where its record can be checked: a pack action's declared record (the catalog
   // gate's hold names its operation), or one of Recued's own on the closed list (slice 6b). A held
   // loop's step keeps no state of its own: its calls are on its cover, each as its approval lists
-  // it, and every one must name its record (none listed: it is not named).
+  // it, and every one must name its record (none listed, or one too long to be kept whole: it is not named).
   const ownDelete = (): boolean => {
     if (!several) return ownDeleteRecord(ingredient, args) !== undefined;
     const items = readForeachCover(checkpoint.preflight_context?.foreach_cover)?.items ?? [];
-    return items.length > 0 && items.every((item) => ownDeleteRecord(ingredient, item.args_preview) !== undefined);
+    return items.length > 0 && items.every(({ args_preview }) => args_preview !== undefined && ownDeleteRecord(ingredient, args_preview) !== undefined);
   };
   if (risk_tier === 'destructive' && !(target?.operation_id !== undefined
     ? context.deleteRecordArg?.(ingredient, target.operation_id) !== undefined

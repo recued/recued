@@ -159,12 +159,12 @@ describe('D-148 W3.5 — exposure substrate concurrency + edge cases', () => {
     expect(audits).toHaveLength(0);
   });
 
-  it('lan_only preset: /ws + /mcp + /health lan; /webhooks + /reception off', () => {
+  it('lan_only preset: /ws + /mcp + /health + /webhooks lan; /reception off', () => {
     const resolution = applyPreset('lan_only', { acknowledged: false });
     expect(resolution.health).toEqual({ lan: true, public: false });
     expect(resolution.ws).toEqual({ lan: true, public: false });
     expect(resolution.mcp).toEqual({ lan: true, public: false });
-    expect(resolution.webhooks).toEqual({ lan: false, public: false });
+    expect(resolution.webhooks).toEqual({ lan: true, public: false });
     expect(resolution.reception).toEqual({ lan: false, public: false });
   });
 

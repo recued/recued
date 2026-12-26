@@ -278,7 +278,7 @@ export const bridgeRunsAction = (
  *  write with no selector "requires selector argument". */
 export const bridgeRunsCommand = (
   profile: Pick<BridgeCapabilityProfile, 'supported_actions' | 'guarded_links' | 'structural_reads' | 'row_checks'
-    | 'card_rows' | 'settled_reads' | 'settled_table_reads' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'triple_click' | 'point_click' | 'point_wheel'
+    | 'card_rows' | 'settled_reads' | 'settled_table_reads' | 'table_row_windows' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'triple_click' | 'point_click' | 'point_wheel'
     | 'modified_click' | 'middle_click' | 'right_click' | 'modified_wheel' | 'modified_drag' | 'file_drop'
     | 'text_paste' | 'scroll_positioning' | 'controlled_region_read'>,
   action: BridgeAction,
@@ -318,6 +318,9 @@ export const bridgeRunsCommand = (
   && (Math.max(Number(args.watch_ms ?? 0), Number(args.send_watch_ms ?? 0)) <= BRIDGE_SHORT_WAIT_MAX_MS || profile.long_waits === true)
   && (args.preserve_structure !== true || ['inspect', 'reread'].includes(action) && profile.structural_reads === true)
   // 2026-11-20 — a read asked to settle needs a Bridge that waits: an older one ignores the argument and reads at once.
+  // 2026-12-21 — a table read from a row offset needs a Bridge that skips the rows: an older one drops the argument
+  //   and answers the table's first rows again.
+  && (args.table_from === undefined || action === 'read_table' && profile.table_row_windows === true)
   && (args.settle_ms === undefined || (action === 'read_table' ? profile.settled_table_reads === true
     : ['inspect', 'reread'].includes(action) && profile.settled_reads === true))
   && (action === 'inspect' || action === 'describe' || (args.page === undefined && args.ref === undefined)
@@ -733,7 +736,10 @@ export const BRIDGE_PLAYBACK_WAIT_OUTPUT_KEYS = ['page', 'url', 'title', 'found'
 /** D-335 slice H — the most rows one `read_table` answers. Its cells share
  *  inspect's budget: at most {@link BRIDGE_INSPECT_MAX_CHARS} characters in all,
  *  and at most {@link BRIDGE_INSPECT_MAX_VALUE_CHARS} in one cell. A table that
- *  does not fit answers the rows that did, with `truncated`. */
+ *  does not fit answers the rows that did, with `truncated`.
+ *  2026-12-21 — and, to a command that expects it, `next_from`: the body rows
+ *  before the first one it did not answer. `table_from` skips that many body
+ *  rows (a Bridge with `table_row_windows`), and the answer says `from`. */
 export const BRIDGE_TABLE_MAX_ROWS = 500;
 /** An active sort declared on one visible table header. */
 export interface BridgeTableSort {
@@ -791,7 +797,7 @@ export const isBridgeTablePositions = (value: unknown, rows: number, columns: nu
 };
 
 /** The keys of a `read_table` answer, including optional observed metadata. */
-export const BRIDGE_TABLE_OUTPUT_KEYS = ['page', 'url', 'title', 'columns', 'rows', 'truncated', 'sort', 'display_order', 'positions', 'cell_headers', 'grid_cells', 'grid_scroll', 'busy_wait_ms', 'navigation_links', 'cell_links', 'cell_link_urls', 'cell_link_url_column'] as const;
+export const BRIDGE_TABLE_OUTPUT_KEYS = ['page', 'url', 'title', 'columns', 'rows', 'truncated', 'sort', 'display_order', 'positions', 'cell_headers', 'grid_cells', 'grid_scroll', 'busy_wait_ms', 'navigation_links', 'cell_links', 'cell_link_urls', 'cell_link_url_column', 'from', 'next_from'] as const;
 
 /** An observed link in a displayed cell. Positions are one-based within the returned rows and columns. */
 export interface BridgeTableCellLink {
@@ -1149,6 +1155,9 @@ export interface BridgeResult {
     code: BridgeErrorCode;
     message: string;
     detail?: string;
+    /** Multiple shown candidates for this ref at action validation. The existing
+     *  selector_not_found message still tells older servers to refresh the page. */
+    ambiguous_ref?: { ref: string; count: number; buttons: boolean };
     /** Present only for a confirmed, hit-tested click refusal. */
     obstruction?: BrowserClickObstruction;
   };
@@ -1387,6 +1396,10 @@ export interface BridgeCapabilityProfile {
   settled_reads?: boolean;
   /** Can wait for content to settle before capturing a table after a changed selection. */
   settled_table_reads?: boolean;
+  /** 2026-12-21 — `read_table` skips `table_from` body rows before it reads, and answers `from` and, when it stopped
+   *  before the last row, `next_from`. An older Bridge drops the argument and reads from the top, so it is never sent
+   *  one (`bridgeRunsCommand`). */
+  table_row_windows?: boolean;
   /** 2026-11-20 (the owner: "go ahead", a wait at the Bridge) — a read (`inspect`, `reread`) asked to wait for a change
    *  (`wait_change_ms`) first waits until the page has changed since the Bridge last read it (a document it has not
    *  watched counts as changed) and then holds still, at most {@link BRIDGE_WAIT_CHANGE_MAX_MS}. Holding still is the

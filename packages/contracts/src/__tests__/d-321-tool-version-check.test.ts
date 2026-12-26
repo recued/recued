@@ -17,6 +17,7 @@ import {
   effectiveToolVersionOutside,
   isCliFailureDetail,
   isToolVersionTested,
+  ownerToolPathProblem,
   readOwnerToolVersionRow,
   readToolVersion,
   renderInstallHints,
@@ -190,13 +191,14 @@ describe('install commands, written for the server and never run (slice 3)', () 
     ];
     expect(renderInstallHints(hints, 'macos').commands).toEqual(['brew install ffmpeg']);
     expect(renderInstallHints(hints, 'linux').commands).toEqual(['brew install ffmpeg', 'sudo apt install ffmpeg']);
-    // npm is not shown on Windows, even for a hint that names it: npm installs a
-    // tool there as `.cmd` scripts, which no action can start (D-321 audit).
     expect(renderInstallHints(hints, 'windows').commands).toEqual([
-      'winget install Gyan.FFmpeg', 'scoop install ffmpeg',
+      'winget install Gyan.FFmpeg', 'scoop install ffmpeg', 'npm install -g ffmpeg-cli',
     ]);
     expect(renderInstallHints(hints, 'windows').docs).toEqual(['https://ffmpeg.org/download.html']);
-    expect(renderInstallHints([{ manager: 'npm', package: 'opencode-ai' }], 'windows').commands).toEqual([]);
+    // npm runs on all three, so a hint that names no system shows on each.
+    for (const system of ['macos', 'linux', 'windows'] as const) {
+      expect(renderInstallHints([{ manager: 'npm', package: 'opencode-ai' }], system).commands).toEqual(['npm install -g opencode-ai']);
+    }
   });
 
   it('never show an entry that does not pass, whatever a stored catalog carries', () => {
@@ -234,6 +236,18 @@ describe('install commands, written for the server and never run (slice 3)', () 
     expect(cliInstallSystemOf('win32')).toBe('windows');
     expect(cliInstallSystemOf('linux')).toBe('linux');
     expect(cliInstallSystemOf('freebsd')).toBe('linux');
+  });
+});
+
+describe('the file the owner sets as a program', () => {
+  it('on Windows has the ending of a program or of a script, or none', () => {
+    for (const file of ['eslint', 'eslint.cmd', 'ESLint.CMD', 'eslint.bat', 'eslint.exe', 'eslint.com']) {
+      expect(ownerToolPathProblem('eslint', `C:\\npm\\${file}`, true), file).toBeNull();
+    }
+    for (const file of ['eslint.ps1', 'eslint.js', 'eslint.cmd.exe', 'cmd.exe']) {
+      expect(ownerToolPathProblem('eslint', `C:\\npm\\${file}`, true), file).toBe('must be a file named eslint');
+    }
+    expect(ownerToolPathProblem('eslint', '/opt/npm/eslint.cmd')).toBe('must be a file named eslint');
   });
 });
 

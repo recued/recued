@@ -1,4 +1,4 @@
-import { isLlmRetryTime, type LLMRequirements, type ModelHint } from '@recued/contracts';
+import { isFreePoolSource, isLlmRetryTime, type LLMRequirements, type ModelHint } from '@recued/contracts';
 import type {
   AvailabilitySnapshot,
   CoordinationStrategy,
@@ -160,6 +160,7 @@ const synthesizeSlotForPoolEntry = (e: FreePoolApiEntry): LLMSlot => ({
   provider: e.provider,
   model: e.model,
   api_key: e.api_key,
+  ...(e.ai_connection_id ? { ai_connection_id: e.ai_connection_id } : {}),
   base_url: e.base_url,
   speed: e.speed,
   supports_json: e.supports_json,
@@ -216,17 +217,20 @@ const collectCandidates = (
   if (allowPool) {
     for (const e of pool) {
       if (e.type !== 'api') continue;
+      // Free-only policies must never reach a subscription or a billable router model.
+      const free = isFreePoolSource(e);
+      if (!free && forceLayer === 'free') continue;
       if (rejected.has(e.id)) continue;
       if (!apiEntryMatches(e, filter)) continue;
       const status = poolStatusById.get(e.id)?.status;
       if (!status?.available) {
-        if (status?.reason === 'quota_exhausted' && e.enabled && e.api_key && e.model
+        if (status?.reason === 'quota_exhausted' && e.enabled && (e.api_key || e.ai_connection_id) && e.model
           && (e.daily_cap_tokens == null || deps.quota.tokensToday(e.id) < e.daily_cap_tokens)
           && deps.quota.isInCooldown(e.id)) cooldownSources?.add(e.id);
         continue;
       }
       out.push({
-        kind: 'pool', id: e.id, free: true, weight: e.weight ?? 1,
+        kind: 'pool', id: e.id, free, weight: e.weight ?? 1,
         toMatch: (resolved_hint, used_downgrade, used_upgrade) => ({
           source: { kind: 'pool', entry: e },
           slot: synthesizeSlotForPoolEntry(e),
@@ -362,6 +366,7 @@ export const candidateSlotsForLayer = (
   if (allowPool) {
     for (const e of config.free_pool ?? []) {
       if (e.type !== 'api') continue;
+      if (forceLayer === 'free' && !isFreePoolSource(e)) continue;
       out.push(synthesizeSlotForPoolEntry(e));
     }
   }

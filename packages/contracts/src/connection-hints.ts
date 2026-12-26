@@ -26,7 +26,7 @@
 /** The form-field keys a suggestion may target. This list IS the capability
  *  surface: widening a publisher's reach means one entry here plus its
  *  validation, never a new authoring cell. */
-import { CONNECTION_AUTH_TYPES } from './connection.js';
+import { API_FORM_AUTH_TYPES } from './connection.js';
 
 export const APPLICABLE_GUIDE_FIELD_KEYS: ReadonlySet<string> = new Set([
   'config.base_url',
@@ -127,11 +127,10 @@ export const canApplyConnectionSetupGuideSuggestion = (
   // form and silently strand every dependent `showWhen` field, which is the
   // failure this key was added to remove.
   //
-  // `'none'` is excluded deliberately: the api form's own `AUTH_TYPES` filters
-  // it out, so hinting it would name an option the select does not offer.
+  // The list is the api form's own, so a hint can never name an option the
+  // select does not offer (`none`, and D-418's `env`).
   if (fieldKey === 'auth.type') {
-    return (CONNECTION_AUTH_TYPES as readonly string[]).includes(suggestedValue.trim())
-      && suggestedValue.trim() !== 'none';
+    return (API_FORM_AUTH_TYPES as readonly string[]).includes(suggestedValue.trim());
   }
   if (!HTTPS_GUIDE_FIELD_KEYS.has(fieldKey)) return true;
   try {

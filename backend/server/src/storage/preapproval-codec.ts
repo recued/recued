@@ -1,9 +1,8 @@
-/** Use the existing encrypted-collection envelope. Crypto completes outside
- * SQLite transactions; the repository rechecks the immutable ciphertext and
- * key availability before committing any authority change. */
+/** Reuse the encrypted-collection envelope. Async writes recheck immutable
+ * ciphertext and key availability before committing any authority change. */
 import { encrypt, decrypt, type EncryptedEntry } from '@recued/storage';
 import { RpcError } from '@recued/contracts';
-import { createCipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 
 export interface PreapprovalCodec {
   seal(value: unknown): Promise<string>;
@@ -11,6 +10,8 @@ export interface PreapprovalCodec {
    * bus queues them. Uses the same AES-GCM envelope as seal/open. */
   sealSync(value: unknown): string;
   open(value: string): Promise<unknown>;
+  /** A bounded local read within one SQLite snapshot. */
+  openSync?(value: string): unknown;
   assertUnlocked(): void;
 }
 
@@ -27,6 +28,15 @@ export const createPreapprovalCodec = (
   };
   const key = () => crypto.subtle.importKey('raw', new Uint8Array(bytes()),
     { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const envelope = (value: string): EncryptedEntry => {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null || typeof parsed !== 'object') throw new Error('Invalid pre-approval ciphertext.');
+    const entry = parsed as Partial<EncryptedEntry>;
+    if (typeof entry.ciphertext !== 'string' || typeof entry.iv !== 'string'
+      || typeof entry.created_at !== 'number' || typeof entry.updated_at !== 'number')
+      throw new Error('Invalid pre-approval ciphertext.');
+    return {ciphertext:entry.ciphertext, iv:entry.iv, created_at:entry.created_at, updated_at:entry.updated_at};
+  };
   return {
     assertUnlocked: () => { bytes(); },
     sealSync(value) {
@@ -41,16 +51,18 @@ export const createPreapprovalCodec = (
       bytes();
       return JSON.stringify(entry);
     },
+    openSync(value) {
+      const entry = envelope(value);
+      const data = Buffer.from(entry.ciphertext,'base64');
+      const iv = Buffer.from(entry.iv,'base64');
+      if (iv.length !== 12 || data.length < 16) throw new Error('Invalid pre-approval ciphertext.');
+      const decipher = createDecipheriv('aes-256-gcm', bytes(), iv);
+      decipher.setAuthTag(data.subarray(-16));
+      const json = Buffer.concat([decipher.update(data.subarray(0,-16)),decipher.final()]);
+      return JSON.parse(json.toString('utf8')) as unknown;
+    },
     open: async value => {
-      const parsed: unknown = JSON.parse(value);
-      if (parsed === null || typeof parsed !== 'object') throw new Error('Invalid pre-approval ciphertext.');
-      const entry = parsed as Partial<EncryptedEntry>;
-      if (typeof entry.ciphertext !== 'string' || typeof entry.iv !== 'string'
-        || typeof entry.created_at !== 'number' || typeof entry.updated_at !== 'number') {
-        throw new Error('Invalid pre-approval ciphertext.');
-      }
-      const json = await decrypt(await key(), { ciphertext: entry.ciphertext, iv: entry.iv,
-        created_at: entry.created_at, updated_at: entry.updated_at });
+      const json = await decrypt(await key(), envelope(value));
       bytes();
       return JSON.parse(json) as unknown;
     },

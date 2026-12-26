@@ -9,6 +9,7 @@ import {
   HostnameRegistryError,
   createHostnameRegistryStore,
   ensureHostnameRegistrySchema,
+  onHostnamesChanged,
 } from '../storage/hostname-registry.js';
 
 const NOW = 1_700_000_000_000;
@@ -208,5 +209,65 @@ describe('D-152 P0 hostname registry store', () => {
       hostname_normalized: 'proxy.example',
       tls_topology: 'upstream_terminated',
     });
+  });
+});
+
+describe('D-425 — which program a name opens', () => {
+  const NAMED = { server_identity_id: 'server-1', hostname: 'shop.example', cert_source: 'byo_uploaded' } as const;
+
+  it('is Recued until a port is set, and Recued again on null', () => {
+    const store = makeStore();
+    expect(store.upsert(NAMED)).not.toHaveProperty('program_port');
+    expect(store.setProgramPort('Shop.Example.', 8791)).toMatchObject({ hostname: 'shop.example', program_port: 8791 });
+    expect(store.get('shop.example')?.program_port).toBe(8791);
+    expect(store.list()).toMatchObject([{ program_port: 8791 }]);
+    expect(store.setProgramPort('shop.example', null)).not.toHaveProperty('program_port');
+    expect(store.setProgramPort('other.example', 8791)).toBeNull();
+  });
+
+  it('is kept when the row is written again: a renewed certificate must not give the name back to Recued', () => {
+    const store = makeStore();
+    store.upsert(NAMED);
+    store.setProgramPort('shop.example', 8791);
+    store.upsert({ ...NAMED, cert_fingerprint: 'fp', enabled: true });
+    expect(store.get('shop.example')).toMatchObject({ cert_fingerprint: 'fp', program_port: 8791 });
+    // A name that was removed starts anew.
+    store.remove('shop.example');
+    expect(store.upsert(NAMED)).not.toHaveProperty('program_port');
+  });
+
+  it('is there for a database from before, and nothing in it that is no port is believed', () => {
+    ensureHostnameRegistrySchema(db);
+    db.exec(`ALTER TABLE hostname_registry DROP COLUMN program_port`);
+    const store = makeStore();
+    store.upsert(NAMED);
+    expect(store.setProgramPort('shop.example', 8791)?.program_port).toBe(8791);
+    for (const wrong of [0, 70_000, -1, 1.5]) {
+      db.prepare(`UPDATE hostname_registry SET program_port = ?`).run(wrong);
+      expect(store.get('shop.example')).not.toHaveProperty('program_port');
+    }
+  });
+
+  it('tells who listens of every change, made by any store over the same database', () => {
+    let heard = 0;
+    const stop = onHostnamesChanged(db, () => { heard += 1; });
+    const elsewhere = makeStore();
+    const changes = [
+      () => elsewhere.upsert(NAMED),
+      () => elsewhere.setEnabled('shop.example', true),
+      () => elsewhere.setOwnership({ hostname: 'shop.example', status: 'verified' }),
+      () => elsewhere.setProgramPort('shop.example', 8791),
+      () => elsewhere.remove('shop.example'),
+    ];
+    for (const [i, change] of changes.entries()) {
+      change();
+      expect(heard).toBe(i + 1);
+    }
+    const another = new Database(':memory:');
+    createHostnameRegistryStore(another).upsert(NAMED);
+    another.close();
+    stop();
+    elsewhere.upsert(NAMED);
+    expect(heard).toBe(changes.length);
   });
 });

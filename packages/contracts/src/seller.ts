@@ -524,6 +524,14 @@ export interface SellerOverviewLlmGateway {
 }
 
 export interface SellerOverview {
+  /** Only these servers enforce create/edit identity at the write boundary. */
+  readonly supports_manual_tier_intent?: true;
+  /** updateSettings checks the prior values of edited fields in the write transaction. */
+  readonly supports_settings_compare?: true;
+  /** Present when this server supports reviewed provider imports. Only
+   *  connections eligible for the provider's catalog read are listed. */
+  readonly provider_import_connections?: Partial<Record<SellerProviderSource,
+    readonly { readonly name: string; readonly display_name: string }[]>>;
   readonly settings: SellerSettings;
   readonly tiers: readonly SellerTier[];
   readonly customers: readonly SellerCustomer[];
@@ -545,11 +553,17 @@ export interface SellerOfferCheckoutUrlUpdateResponse
   readonly overview: SellerOverview;
 }
 
-export interface SellerSettingsUpdateRequest {
+interface SellerSettingsPatch {
   readonly default_grace_hours?: number;
   readonly sender_mail_instance_id?: string | null;
   readonly status_policy_json?: Readonly<Record<string, unknown>>;
   readonly email_policy_json?: Readonly<Record<string, unknown>>;
+}
+
+export interface SellerSettingsUpdateRequest extends SellerSettingsPatch {
+  /** When present, supply exactly the edited keys with their previously read
+   *  values. Each policy object is one field. Omitted settings stay unchanged. */
+  readonly expected?: SellerSettingsPatch;
 }
 
 export interface SellerSettingsUpdateResponse {
@@ -575,6 +589,8 @@ export interface SellerAcknowledgeLlmGatewayPaidResponse {
 }
 
 export interface SellerManualTierUpsertRequest {
+  /** Omission retains the idempotent upsert used by existing integrations. */
+  readonly intent?: 'create' | 'edit';
   readonly tier_id: string;
   readonly door_id: string;
   readonly entitlement_key: string;
@@ -823,6 +839,41 @@ export interface SellerProviderTierSynchronizeRequest {
   readonly door_type: DoorType;
   readonly store_id?: string;
 }
+
+/** A different RPC from legacy synchronization is essential. A server
+ *  ignoring an unfamiliar preview flag on the old method would write. */
+export type SellerProviderImportRequest = SellerProviderTierSynchronizeRequest & (
+  | { readonly phase: 'review' }
+  | {
+      readonly phase: 'apply';
+      readonly revision: string;
+      /** Only these reviewed, missing packages may become inactive. */
+      readonly deactivate_tier_ids: readonly string[];
+    }
+);
+
+export interface SellerProviderImportItem {
+  readonly tier_id: string | null;
+  readonly entitlement_key: string;
+  readonly display_name: string;
+  readonly change: 'create' | 'preserve' | 'update' | 'reactivate' | 'missing';
+  readonly recreate_template: boolean;
+  /** Explicit positive grants on the template after this import. */
+  readonly template_grant_count: number;
+  /** Customers on this package who are not closed, including grace. */
+  readonly customer_count: number;
+}
+
+export interface SellerProviderImportReview {
+  readonly phase: 'review';
+  readonly provider: SellerProviderSource;
+  readonly connection_name: string;
+  readonly revision: string;
+  readonly items: readonly SellerProviderImportItem[];
+}
+
+export type SellerProviderImportResponse = SellerProviderImportReview
+  | ({ readonly phase: 'applied' } & SellerProviderTierSynchronizeResponse);
 
 /** Incremental classification: existing template authority is never
  *  rewritten, ids classify only tier/template lifecycle effects. */

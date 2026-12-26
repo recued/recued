@@ -643,6 +643,26 @@ describe('D-170 draft + preview rpc handlers', () => {
     ]);
   });
 
+  it('guards discard through a same-clock overwrite and a reused id while preserving install cleanup', async () => {
+    const store = freshStore();
+    const remove = makeIngredientDraftHandlers({ draftStore: store })!.handlers['ingredient.draft.delete'];
+    const draft_id = 'same-id';
+    const write = (title: string) => store.save({ draft_id, title, body: composition() });
+    const review = () => ({ reviewed: { draft_id, revision: store.list()[0]!.revision! } });
+    write('Bookings');
+    const first = review();
+    write('May bookings');
+    const latest = review();
+    await expect(remove(first, {} as never)).resolves.toMatchObject({ ok: false, code: 'conflict' });
+    await expect(remove({ ...first, draft_id } as never, {} as never)).resolves.toMatchObject({ ok: false });
+    expect(store.get(draft_id)?.title).toBe('May bookings');
+    await expect(remove(latest, {} as never)).resolves.toEqual({ ok: true, deleted: true });
+    write('May bookings');
+    await expect(remove(latest, {} as never)).resolves.toMatchObject({ ok: false, code: 'conflict' });
+    expect(store.get(draft_id)?.title).toBe('May bookings');
+    await expect(remove({ draft_id }, {} as never)).resolves.toEqual({ ok: true, deleted: true });
+  });
+
   it('save → get → list → delete round-trip', async () => {
     const slice = makeIngredientDraftHandlers({ draftStore: freshStore() })!;
     const saved = await slice.handlers['ingredient.draft.save']({ title: 'T', body: composition() }, {} as never);

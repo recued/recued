@@ -231,6 +231,11 @@ test.describe('mail calendar event', () => {
       await expect(form(page).getByLabel('Add guests', { exact: true })).toHaveValue('');
       await expect(mail(page)).toContainText(before.body!); expect(f.requests).toEqual([]);
       await dates(page); await page.setViewportSize({ width: 1280, height: 960 });
+      // The desktop thread picker appears when Mail replaces the phone reader and its draft form.
+      await expect(page.getByRole('button', { name: 'Messages (2)', exact: true })).toBeVisible();
+      await expect(form(page).getByLabel('Starts', { exact: true })).toHaveValue('2026-11-20T09:00');
+      await expect(form(page).getByLabel('Ends', { exact: true })).toHaveValue('2026-11-20T10:00');
+      expect(f.requests).toEqual([]);
       await form(page).getByRole('heading', { name: 'Event from email', exact: true }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: info.outputPath('mail-event-desktop.png'), fullPage: true });
       await form(page).getByRole('button', { name: 'Create event', exact: true }).click();

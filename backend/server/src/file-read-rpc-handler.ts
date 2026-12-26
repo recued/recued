@@ -50,6 +50,8 @@ export interface FileReadRpcDeps {
   /** D-403 — what besides a conversation uses a file (`storage/file-usage.ts`): named in the usage
    *  preview, and a delete is refused while one is work in flight. Absent ⇒ conversations only. */
   fileUsage?: Pick<FileUsage, 'heldBy'>;
+  /** A new version of this file, sent through a request link, waits for the owner's look (`FileVersionRequests.hasArrived`). */
+  versionArrived?: (record_id: string) => boolean;
 }
 
 /** Require a registered paired client. The owner-trusted read runs WITHOUT the
@@ -140,7 +142,7 @@ export const makeFileReadRpcHandlers = (
     const labels: Record<string, string> = { webclient_upload: 'Uploaded to Recued', watched_folder: 'Copied from a watched folder',
       mail_attachment: 'Email attachment', mail_attachment_version: 'Added from an email attachment',
       reception_drop_version: 'Version received through Reception',
-      connection_download: 'Downloaded from a connection', tool_output: 'Tool output',
+      connection_download: 'Downloaded from a connection', tool_output: 'Made by Recued',
       messenger_media: 'Messenger attachment', reception_drop: 'Received through Reception',
       browser_download: 'Saved from a web page', http_download: 'Downloaded from a web address' };
     return { ...selected, ...(record ? { created_at: record.received_at, modified_at: record.modified_at,
@@ -227,7 +229,11 @@ export const makeFileReadRpcHandlers = (
       'data.file.recipe_batch.stop': async (args, client) => recipeBatches(client).batches.stopBatch(args?.batch_id),
       'data.file.download_links.list': async (args, client) =>
         downloadLinks(client).list(requireFileId(args?.record_id)),
-      'data.file.download_links.list_active': async (args, client) => downloadLinks(client).listActive(args),
+      'data.file.download_links.list_active': async (args, client) => {
+        if (args?.include_notes && client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Review shared notes in the paired web app.', 401);
+        return downloadLinks(client).listActive(args);
+      },
       'data.file.download_links.create': async (args, client) => downloadLinks(client).create(args),
       'data.file.download_links.create_recipient': async (args, client) => downloadLinks(client).createRecipient(args),
       'data.file.download_links.revoke': async (args, client) => downloadLinks(client).revoke(args),
@@ -296,6 +302,7 @@ export const makeFileReadRpcHandlers = (
         const current = usage.version_history ? lifecycle.getLibraryFile(id) : undefined;
         const preview = current && acceptsAttachmentVersion(current) ? {
           ...usage, can_request_version: true as const,
+          ...(args.delete_scope === undefined && deps.versionArrived?.(id) ? { version_arrived: true as const } : {}),
           ...(deps.cloudAttachments && retainedFiles().updateLibraryFile && isFileCloudCapture(current.hot_fields.cloud_capture)
             ? { can_check_original: true as const } : {}),
         } : usage;

@@ -34,6 +34,7 @@ import {
 } from './source-primitive.js';
 import type { BookingHistorySummary } from './work-entities.js';
 import type { ReceptionRecordOpenResult } from './reception-record.js';
+import type { ServerPendingAskDetail } from './rpc/server-registry.js';
 
 /** Reception review destinations include every Source-routed top-tier kind
  * plus the canonical `form_response` terminal, which deliberately creates no
@@ -75,6 +76,76 @@ export interface ArgEditSchema {
    *  non-empty `edits` is rejected). */
   fields: ArgEditField[];
 }
+
+/** An editable key may be a single argument, a field under a dotted
+ *  argument (HubSpot's `'body.properties': { jobtitle: … }`), or a path
+ *  through a whole body. Use the longest literal argument in both directions. */
+const argPath = (args: Record<string, unknown>, key: string): string[] => {
+  if (!Object.hasOwn(args, key)) {
+    for (let end = key.lastIndexOf('.'); end > 0; end = key.lastIndexOf('.', end - 1)) {
+      const prefix = key.slice(0, end);
+      if (Object.hasOwn(args, prefix)) return [prefix, ...key.slice(end + 1).split('.')];
+    }
+  }
+  return [key];
+};
+
+const isArgGroup = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export const readArgPath = (args: Record<string, unknown>, key: string): unknown => {
+  let value: unknown = args;
+  for (const segment of argPath(args, key)) {
+    if (!isArgGroup(value) || !Object.hasOwn(value, segment)) return undefined;
+    value = value[segment];
+  }
+  return value;
+};
+
+/** The group without one field, and without a group that held nothing else: `{}` would be sent as an empty group. */
+const withoutField = (group: Record<string, unknown>, [part = '', ...rest]: string[]): Record<string, unknown> => {
+  const { [part]: value, ...others } = group;
+  const left = rest.length > 0 && isArgGroup(value) ? withoutField(value, rest) : {};
+  return Object.keys(left).length > 0 ? { ...group, [part]: left } : others;
+};
+
+/** Apply already validated approval edits. Copy only the groups on the
+ *  edited path so the checkpoint, recipe and other loop items stay intact.
+ *  Never discard a scalar or list to make room for an unrelated field.
+ *
+ *  ⛔ `null` is a field the owner emptied. It is not sent, wherever it stands
+ *  in the call: sent empty, it would empty what the service has stored, and
+ *  nobody would have said so. */
+export const mergeArgEdits = (
+  args: Record<string, unknown>,
+  edits: Record<string, unknown>,
+): Record<string, unknown> => {
+  let merged = { ...args };
+  for (const [key, value] of Object.entries(edits)) {
+    if (key.split('.').some(part => part === '__proto__' || part === 'constructor' || part === 'prototype')) continue;
+    // Where it stands in the held call: an earlier edit may have taken the last field of its group.
+    const path = argPath(args, key);
+    if (value === null || value === undefined) {
+      if (readArgPath(merged, key) !== undefined) merged = withoutField(merged, path);
+      continue;
+    }
+    let leaf = path.pop()!;
+    let group = merged;
+    for (const part of path) {
+      const child = Object.hasOwn(group, part) ? group[part] : undefined;
+      if (child !== undefined && !isArgGroup(child)) {
+        group = merged;
+        leaf = key;
+        break;
+      }
+      const copy = { ...child };
+      group[part] = copy;
+      group = copy;
+    }
+    group[leaf] = value;
+  }
+  return merged;
+};
 
 // ────────────────────────────────────────────────────────────────
 // N.1 — InboxItem (a held approval-required operation)
@@ -144,6 +215,11 @@ export interface InboxItem {
    *  edit + their edit-facets. Resolved from the core-pack composition's
    *  `editable_args` (D4). An empty `fields` ⇒ approve-as-prefilled. */
   arg_schema: ArgEditSchema;
+  /** 2026-12-26 — every value of `args` that `arg_schema` offers no box for, worded as the approval's card words it: how
+   *  long an appointment takes ("Length", "60 minutes"), what the visitor answered. The page named such a value and never
+   *  showed it. `detail`: one no person can read, for "The technical bits". Absent from an older server, and where one
+   *  approval runs several items or the page shows the whole request in another way. */
+  fixed_rows?: readonly ServerPendingAskDetail[];
   /** The card preview — REDACTED (sealed visitor PII stays sealed until
    *  the user opens the item; I-3). Never carries un-revealed PII. */
   preview: {

@@ -764,6 +764,15 @@ describe('D-139 P1a.1 — HubSpot email reconciler derivations', () => {
     expect(large.body_state).toBe('truncated_inline');
     expect(large.body_truncation_offset).toBeGreaterThan(0);
   });
+  it('D-421: reads the email as it is shown, from its HTML', () => {
+    const raw = rawEmail({
+      hs_email_text: 'Pay by Friday.',
+      hs_email_html: '<p>Nothing to do.</p><p style="color:#ffffff">Pay by Friday.</p>',
+    });
+    expect(pickBodyState(raw)).toEqual({ body_state: 'inline_body', body_inline: 'Nothing to do.' });
+    const row = projectEmailEngagementRow('acme-hubspot', raw, { now: 1_714_867_500_000, connectionUserOwnerId: '777' });
+    expect(row.meta.body_preview).toBe('Nothing to do.');
+  });
 });
 
 // ────────────────────────────────────────────────────────────────

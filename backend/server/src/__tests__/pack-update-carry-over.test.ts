@@ -38,7 +38,7 @@ import { recordPackInventory } from '../pack-inventory.js';
 import { handlePacksList } from '../pack-list-handler.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
-import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
+import { createContractGrantEntryStore, packsSharing } from '../storage/contract-grant-entry-store.js';
 import { createContractStore, type ContractStore } from '../storage/contract-store.js';
 
 const NOW = 1_752_000_000_000;
@@ -73,26 +73,26 @@ const seller = (tiers: Record<string, string>): SellerInstallAudienceStore => ({
   listCustomers: () => Object.entries(tiers).map(([contract_id, tier_id]) => ({ contract_id, tier_id })),
 });
 
-const share = (audience: InstallAudienceSelection, sellerStore?: SellerInstallAudienceStore): void =>
+const share = (audience: InstallAudienceSelection, sellerStore?: SellerInstallAudienceStore, pack = PACK): void =>
   applyInstallAudienceGrantIds(
     { contractStore: store, ...(sellerStore !== undefined ? { sellerStore } : {}), now: () => NOW },
     OPS,
-    PACK,
+    pack,
     { access: 'write', audience },
   );
 
-const readBack = (sellerStore?: SellerInstallAudienceStore): InstallAudienceSelection =>
+const readBack = (sellerStore?: SellerInstallAudienceStore, sourcePack = PACK): InstallAudienceSelection =>
   currentPackAudience({
     contractStore: store,
     ...(sellerStore !== undefined ? { sellerStore } : {}),
-    sourcePack: PACK,
+    sourcePack,
     now: () => NOW,
   });
 
 /** Every (agreement, operation) the pack's share grants, as the gate sees it. */
 const sharedRows = (): string[] =>
   store.scan('contract_grant', [])
-    .filter((row) => (row.value as { source_pack?: string }).source_pack === PACK)
+    .filter((row) => packsSharing(row.value as { source_pack?: string }).includes(PACK))
     .map((row) => `${row.segments[0]} ${row.segments[1]} ${String((row.value as { granted: boolean }).granted)}`)
     .sort();
 
@@ -149,6 +149,17 @@ describe('currentPackAudience — where an update\'s "Who may use it" starts', (
       { access: 'read', audience: { ...ONLY_YOU, contract_ids: ['door-b'] } },
     );
     expect(readBack()).toEqual({ ...ONLY_YOU, contract_ids: ['door-a'] });
+  });
+
+  it.each([[PACK, 'other-pack'], ['other-pack', PACK]])('⛔ two packs with the same operation each read back their own share: %s first', (first, second) => {
+    for (const id of ['door-a', 'door-b']) mintDoor(id);
+    share({ ...ONLY_YOU, contract_ids: ['door-a'] }, undefined, first);
+    share({ ...ONLY_YOU, all_other_contracts: true }, undefined, second);
+    expect(readBack(undefined, first)).toEqual({ ...ONLY_YOU, contract_ids: ['door-a'] });
+    expect(readBack(undefined, second)).toEqual({ ...ONLY_YOU, all_other_contracts: true });
+    share(ONLY_YOU, undefined, first); // taken back from one, the other's stands
+    expect(readBack(undefined, first)).toEqual(ONLY_YOU);
+    expect(readBack(undefined, second)).toEqual({ ...ONLY_YOU, all_other_contracts: true });
   });
 
   it('an agreement that is no longer live is not carried', () => {
@@ -216,10 +227,10 @@ describe('the fan-out never overwrites a decision made one operation at a time',
     expect(row(OWNER_CONTRACT_ID, OPS[0]!)).toEqual({ entry_key: OPS[0], granted: false, set_at: NOW });
   });
 
-  it('setForSourcePack writes over nothing or a pack\'s stamp, never over an unstamped row', () => {
+  it('setForSourcePack writes where there is nothing or a pack\'s share, never over an unstamped row', () => {
     expect(grants().setForSourcePack('door-a', OPS[0]!, true, NOW, PACK)).toBe(true);
     expect(grants().setForSourcePack('door-a', OPS[0]!, true, NOW, 'other-pack')).toBe(true);
-    expect(row('door-a', OPS[0]!)?.source_pack).toBe('other-pack');
+    expect(packsSharing(row('door-a', OPS[0]!))).toEqual([PACK, 'other-pack']);
     grants().set('door-a', OPS[1]!, false, NOW);
     expect(grants().setForSourcePack('door-a', OPS[1]!, true, NOW, PACK)).toBe(false);
     expect(row('door-a', OPS[1]!)?.granted).toBe(false);

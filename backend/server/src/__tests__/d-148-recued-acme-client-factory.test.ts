@@ -442,12 +442,13 @@ describe('createRecuedAcmeClientFromRefs — renewer integration', () => {
     source: 'pro_acme',
   });
 
-  const stubStore = (): Pick<SqliteTlsDomainStore, 'lookup' | 'upload'> => {
+  const stubStore = (): Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'> => {
     const chains = new Map<string, TLSDomainCertChain>([
       ['alice.recued.net', chain('alice.recued.net', 'OLDFP')],
     ]);
     return {
       lookup: (domain) => chains.get(domain) ?? null,
+      prepare: async () => undefined,
       upload: async (args) => {
         const updated: TLSDomainCertChain = {
           domain: args.domain,
@@ -615,7 +616,7 @@ describe('createRecuedAcmeClientFromRefs — cancellation', () => {
     try {
       const renewer = createAcmeDomainRenewer({
         acme: createRecuedAcmeClientFromRefs(options),
-        store: { lookup: () => null, upload },
+        store: { lookup: () => null, prepare: async () => undefined, upload },
         generateCsr: () => 'CSR',
         generatePrivateKeyPem: () => 'KEY',
       });

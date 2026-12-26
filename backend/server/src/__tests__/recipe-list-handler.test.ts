@@ -238,6 +238,29 @@ describe('getServerRecipe', () => {
     expect(got!.recipe.steps).toBeDefined();
   });
 
+  // The run form holds no engine code, and a recipe that works with one of several programs passes
+  // over the others: the form named, and turned on, two coding tools the run would not use.
+  it('D-321 C2 — with a form\'s settings, says which steps they leave out; without them, nothing more', async () => {
+    const store = createRecipeStore('/nonexistent', db);
+    const definition = recipe('one-of-two');
+    definition.variables = { tool: { label: 'Tool', type: 'enum', options: ['a', 'b'], default: 'a' } } as unknown as RecipeDefinition['variables'];
+    definition.steps = ['a', 'b'].map((tool) => ({ id: `${tool}_work`, op: `acme.${tool}.work`, args: {},
+      skip_when: `{{config.tool}} not_equal ${tool}` })) as unknown as RecipeDefinition['steps'];
+    store.save(definition, 'acme', 'pair-sync', 1_700_001_000_000);
+    const get = async (args: { recipe_id: string; config?: Record<string, unknown> }) =>
+      makeRecipeListHandlers(deps(store))!.handlers['recipe.get'](args, undefined as never);
+    expect(await get({ recipe_id: 'one-of-two' })).not.toHaveProperty('steps_left_out');
+    // A setting the form does not give has its default, as in the run.
+    expect((await get({ recipe_id: 'one-of-two', config: {} })).steps_left_out).toEqual(['b_work']);
+    const chosen = await get({ recipe_id: 'one-of-two', config: { tool: 'b' } });
+    expect(chosen.steps_left_out).toEqual(['a_work']);
+    expect(chosen.recipe!.recipe.steps).toHaveLength(2);
+    expect(await get({ recipe_id: 'absent', config: {} })).toEqual({ recipe: null });
+    for (const config of [null, [], 'tool']) {
+      await expect(get({ recipe_id: 'one-of-two', config: config as never })).rejects.toThrow('config, when present, must be an object');
+    }
+  });
+
   it('returns null for an unknown id, and for a blank one', async () => {
     const store = createRecipeStore('/nonexistent', db);
     store.save(recipe('present'), 'acme', 'pair-sync', 1_700_001_000_000);
@@ -315,7 +338,7 @@ describe('provably_read_only projection', () => {
     const store = createRecipeStore('/nonexistent', db);
     store.save(withOp('reader', 'acme.demo-pack.look_thing'), 'acme', 'pair-sync', 1_700_001_000_000);
     const out = (await listServerRecipes({
-      store, serverStartedAt: SERVER_STARTED_AT, packRoster: roster('look_thing', 'read'),
+      store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: roster('look_thing', 'read'), installed: undefined },
     })).recipes;
     expect(out[0]!.provably_read_only).toBe(true);
   });
@@ -324,7 +347,7 @@ describe('provably_read_only projection', () => {
     const store = createRecipeStore('/nonexistent', db);
     store.save(withOp('writer', 'acme.demo-pack.change_thing'), 'acme', 'pair-sync', 1_700_001_000_000);
     const out = (await listServerRecipes({
-      store, serverStartedAt: SERVER_STARTED_AT, packRoster: roster('change_thing', 'write'),
+      store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: roster('change_thing', 'write'), installed: undefined },
     })).recipes;
     expect(out[0]!.provably_read_only).toBe(false);
   });
@@ -333,7 +356,7 @@ describe('provably_read_only projection', () => {
     const store = createRecipeStore('/nonexistent', db);
     store.save(withOp('mystery', 'acme.demo-pack.unlisted_thing'), 'acme', 'pair-sync', 1_700_001_000_000);
     const out = (await listServerRecipes({
-      store, serverStartedAt: SERVER_STARTED_AT, packRoster: roster('look_thing', 'read'),
+      store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: roster('look_thing', 'read'), installed: undefined },
     })).recipes;
     expect(out[0]!.provably_read_only).toBe(false);
   });
@@ -390,13 +413,13 @@ describe('provably_read_only projection', () => {
       } }] },
     }] as never;
     const out = (await listServerRecipes({
-      store, serverStartedAt: SERVER_STARTED_AT, packRoster: metered,
+      store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: metered, installed: undefined },
     })).recipes;
     expect(out[0]!.provably_read_only).toBe(true);
     expect(out[0]!.spends_per_run).toBe(true);
     // The same op unmarked does not spend.
     const unmarked = (await listServerRecipes({
-      store, serverStartedAt: SERVER_STARTED_AT, packRoster: roster('ask_thing', 'read'),
+      store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: roster('ask_thing', 'read'), installed: undefined },
     })).recipes;
     expect(unmarked[0]!.spends_per_run).toBe(false);
   });
@@ -404,7 +427,7 @@ describe('provably_read_only projection', () => {
   it('`recipe.get` projects it identically', async () => {
     const store = createRecipeStore('/nonexistent', db);
     store.save(withOp('writer', 'acme.demo-pack.change_thing'), 'acme', 'pair-sync', 1_700_001_000_000);
-    const d = { store, serverStartedAt: SERVER_STARTED_AT, packRoster: roster('change_thing', 'write') };
+    const d = { store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: roster('change_thing', 'write'), installed: undefined } };
     // Same projection from both doors; only the body differs.
     expect((await getServerRecipe(d, 'writer')).recipe!.provably_read_only)
       .toBe((await listServerRecipes(d)).recipes[0]!.provably_read_only);
@@ -447,14 +470,14 @@ describe('recipe.list paged', () => {
     const store = seed(11);
     let builds = 0;
     // `listStored` is read once per build of the list — a count of builds. (Not
-    // `packRoster`: that is read once per REQUEST, before paging, because naming
+    // `packOperations`: they are read once per REQUEST, before paging, because naming
     // a Records catalog is async and the pager's compute is not.)
     const listStored = store.listStored.bind(store);
     (store as { listStored: typeof listStored }).listStored = () => {
       builds += 1;
       return listStored();
     };
-    const deps = { store, serverStartedAt: SERVER_STARTED_AT, packRoster: () => [] };
+    const deps = { store, serverStartedAt: SERVER_STARTED_AT, packOperations: { shipped: () => [], installed: undefined } };
     const unpaged = (await listServerRecipes(deps)).recipes;
     builds = 0;
 
@@ -601,6 +624,37 @@ describe('recipe.list projects the mailbox settings from the body', () => {
 
     const full = (await getServerRecipe(deps, 'reply-from-mail')).recipe!;
     expect(full.mailbox_settings).toEqual(row.mailbox_settings);
+  });
+});
+
+/** The forms' project lists (`project-settings.ts`): what makes a setting a project is the step it feeds. */
+describe('recipe.list projects the project settings from the body', () => {
+  it('⛔ a trimmed row says which settings name a project, and recipe.get agrees', async () => {
+    const db = new Database(':memory:');
+    const store = createRecipeStore('/nonexistent', db);
+    store.save({
+      ...recipe('compare-notes'),
+      variables: {
+        project_ref: { label: 'Project', type: 'string' },
+        others: { label: 'Other projects', type: 'array', default: [], optional: true },
+        project_id: { label: 'PostHog project', type: 'string' },
+      },
+      steps: [
+        { id: 'project', op: 'core.work-entity.get', args: { kind: 'project', id: '{{config.project_ref}}' } },
+        { id: 'others', op: 'core.work-entity.get', foreach: '{{config.others}}', args: { kind: 'project', id: '{{item}}' } },
+        { id: 'flags', op: 'recued-core.posthog.feature_flag.list', args: { project_id: '{{config.project_id}}' } },
+      ],
+    } as unknown as RecipeDefinition, 'acme', 'pair-sync', 1_700_001_000_000);
+    store.save(recipe('no-project'), 'acme', 'pair-sync', 1_700_000_000_000);
+    const deps = { store, serverStartedAt: SERVER_STARTED_AT };
+
+    const rows = (await listServerRecipes(deps)).recipes;
+    const row = rows.find((entry) => entry.recipe_id === 'compare-notes')!;
+    expect('steps' in row.recipe).toBe(false);
+    expect(row.project_settings).toEqual([{ key: 'project_ref', many: false }, { key: 'others', many: true }]);
+    // A recipe with none carries no field: it would cost bytes on every list call.
+    expect('project_settings' in rows.find((entry) => entry.recipe_id === 'no-project')!).toBe(false);
+    expect((await getServerRecipe(deps, 'compare-notes')).recipe!.project_settings).toEqual(row.project_settings);
   });
 });
 

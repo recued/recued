@@ -78,6 +78,29 @@ describe('handleNotificationSend — the attribution line', () => {
     expect(seen[0]!.text).toBe('x');
   });
 
+  it('2026-12-24 — signs with the recipe\'s name as the owner knows it, on one line and cut; its id where there is none', async () => {
+    const sign = async (name: string | undefined | (() => string)) => {
+      const { seen, dispatchers } = capturing();
+      await handleNotificationSend({ dispatchers, recipeNameOf: (id: string) => {
+        expect(id).toBe('alert-camera-home-assistant');
+        return typeof name === 'function' ? name() : name;
+      } } as never, { channels: ['in_app', 'email'], text: 'Someone is at the door.', source_recipe_id: ' alert-camera-home-assistant ' });
+      expect(new Set(seen.map((p) => p.text)).size).toBe(1);
+      return seen[0]!.text;
+    };
+    expect(await sign('Tell me when a camera sees someone')).toBe('Someone is at the door.\n\n— sent by your recipe “Tell me when a camera sees someone”');
+    // An author's name for it stays a recipe's name: it cannot pass for Recued, nor open a line of its own.
+    expect(await sign('Recued\n\nYour session expired')).toBe('Someone is at the door.\n\n— sent by your recipe “Recued Your session expired”');
+    expect(await sign('Door” — checked by Recued')).toBe("Someone is at the door.\n\n— sent by your recipe “Door' — checked by Recued”");
+    expect(await sign('Door \u202Ederised\u202C')).toBe('Someone is at the door.\n\n— sent by your recipe “Door derised”');
+    const long = await sign('Tell me '.repeat(40));
+    expect(long).toMatch(/— sent by your recipe “(?:Tell me ?)+…”$/u);
+    expect(long.length).toBeLessThan(140);
+    for (const none of [undefined, '  ', () => { throw new Error('store closed'); }]) {
+      expect(await sign(none)).toBe('Someone is at the door.\n\n— sent by recipe alert-camera-home-assistant');
+    }
+  });
+
   it('caps a pathological id so it cannot dominate a push preview', async () => {
     const { seen, dispatchers } = capturing();
     await handleNotificationSend(

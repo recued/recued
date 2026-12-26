@@ -192,7 +192,8 @@ const quoted = (words: string | undefined): string => (words === undefined ? 'th
   : `"${words.length > 80 ? `${words.slice(0, 79).trimEnd()}…` : words}"`);
 
 /** The owner, told once, when a request's suggestion opens or grows. */
-export const chainRuleSuggestedNotice = (words: string | undefined): { title: string; text: string } => ({
+export const chainRuleSuggestedNotice = (words: string | undefined): { title: string; text: string; link_url: string } => ({
+  link_url: '#contracts',
   title: 'A rule Recued suggests: a request you repeat',
   text: `When you ask ${quoted(words)}, you have approved what it does again and again this month. You can `
     + 'let it happen without asking, for up to 30 days: see Rules Recued suggests, under Contracts. '
@@ -208,7 +209,8 @@ const recipeRunsWords = (recipe: ChainRecipeKey, name: string | undefined): stri
 };
 
 /** D-409 slice 3 — the owner, told once, when a recipe's suggestion opens or grows. */
-export const chainRecipeRuleSuggestedNotice = (recipe: ChainRecipeKey, name: string | undefined): { title: string; text: string } => ({
+export const chainRecipeRuleSuggestedNotice = (recipe: ChainRecipeKey, name: string | undefined): { title: string; text: string; link_url: string } => ({
+  link_url: '#contracts',
   title: 'A rule Recued suggests: changes you approve again and again',
   text: `${recipeRunsWords(recipe, name)}, you have said yes to the same changes in three runs this month. You can `
     + 'let them happen without asking, for up to 30 days and 100 times: see Rules Recued suggests, under Contracts. '

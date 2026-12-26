@@ -34,12 +34,14 @@ test('How often is weekly unless the owner picks another, says what to expect of
   await mount(page);
   await page.getByLabel('What you are working toward', { exact: true }).fill('Learn piano');
   await expect(howOften(page)).toHaveValue('weekly');
-  await expect(page.getByText('A step comes only once a week has passed since you last did it and since it last came up, '
-    + 'and Ask me in the evening asks the same way.')).toBeVisible();
+  await expect(page.getByText('A step comes once two weeks have passed since you last did it and since it last came up, and every '
+    + 'week as a date gets close. Once Pace says On track, Behind or Far behind, that stands in for its own date: every week while you '
+    + 'are behind. Ask me in the evening asks the same way.')).toBeVisible();
   expect(await saved(page)).toEqual({ name: 'Learn piano' });
   await howOften(page).selectOption('daily');
-  await expect(page.getByText('Your morning suggestions can include a step on it any day you have not done it yet, '
-    + 'and Ask me in the evening asks every evening.')).toBeVisible();
+  await expect(page.getByText('A step comes once five of its days have passed since you last did it and since it last came up, two '
+    + 'weeks at most. It comes sooner as a date nears, on each of its days at the end. Once Pace says On track, Behind or Far behind, '
+    + 'that stands in for its own date: sooner while you are behind. Ask me in the evening asks on the same days.')).toBeVisible();
   expect(await saved(page)).toEqual({ name: 'Learn piano', settings: { how_often: 'daily' } });
 });
 
@@ -61,8 +63,8 @@ test('Days of week starts every day, a new one sends them only when some are lef
   await mount(page);
   await page.getByLabel('What you are working toward', { exact: true }).fill('Long run');
   for (const name of DAYS) await expect(day(page, name)).toBeChecked();
-  await expect(page.getByText('It comes up only on the days ticked: once How often has passed, a step or the evening\'s question waits '
-    + 'for the next of them.')).toBeVisible();
+  await expect(page.getByText('It comes up only on the days ticked, and Daily counts only those. A step or the evening\'s question due '
+    + 'on another day waits for the next of them.')).toBeVisible();
   expect(await saved(page)).toEqual({ name: 'Long run' });
   for (const name of DAYS.slice(0, 5)) await day(page, name).uncheck();
   expect(await saved(page)).toEqual({ name: 'Long run', settings: { days: ['sat', 'sun'] } });
@@ -95,8 +97,9 @@ test('How often offers Off and says what it means, Milestone ideas starts ticked
   await page.getByLabel('What you are working toward', { exact: true }).fill('Learn piano');
   await expect(howOften(page).locator('option')).toHaveText(['Daily', 'Weekly', 'Monthly', 'Off']);
   await expect(ideas(page)).toBeChecked();
-  await expect(page.getByText('A season apart, your morning suggestions can offer a milestone to look into, such as an exam by a date. '
-    + 'Untick it for none.')).toBeVisible();
+  // 2026-12-16 (D-342 §84 slice 3) — was "A season apart, …".
+  await expect(page.getByText('After a few weeks of sessions, your morning suggestions can offer a milestone to look into, such as an exam by a date. '
+    + 'None comes while a milestone is on its path, and the next comes at least three months after the last. Untick it for none.')).toBeVisible();
   expect(await saved(page)).toEqual({ name: 'Learn piano' });
   await howOften(page).selectOption('off');
   await expect(page.getByText('Recued does not bring it up: no step in your morning suggestions, and Ask me in the evening does not ask. '

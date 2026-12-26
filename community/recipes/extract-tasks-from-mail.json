@@ -1,7 +1,7 @@
 {
   "recipe_id": "extract-tasks-from-mail",
   "chat_exposed": true,
-  "version": 3,
+  "version": 4,
   "ttl": 60,
   "metadata": {
     "name": "Extract tasks from mail",
@@ -26,7 +26,7 @@
       "type": "object",
       "optional": true,
       "default": {},
-      "help": "Optional. File the extracted task(s) in a named vendor container, keyed by its dependency ref: { 'project': 'Roadmap' } (Asana) or { 'team': 'Core' } (Linear). Leave empty to use the Source's default destination."
+      "help": "Optional. Where the new tasks go in the app they are written to: { 'project': 'Roadmap' } for Asana, { 'team': 'Core' } for Linear. Leave empty for that app's own default place."
     }
   },
   "requires": [],
@@ -46,6 +46,22 @@
     }
   ],
   "steps": [
+    {
+      "id": "is_from_owner",
+      "transform": "all",
+      "conditions": [
+        {
+          "field": "{{step.message.record.hot_fields.direction}}",
+          "operator": "in",
+          "value": [
+            "outbound",
+            "draft"
+          ]
+        },
+        "{{step.message.record.hot_fields.came_in}} not_equal true"
+      ],
+      "stop_when": "{{step.is_from_owner}} equal true"
+    },
     {
       "id": "defaults",
       "transform": "defaults",
@@ -205,11 +221,25 @@
       ]
     },
     {
+      "id": "now_iso",
+      "transform": "date_add",
+      "date": "now",
+      "amount": 0,
+      "unit": "minutes"
+    },
+    {
+      "id": "now_text",
+      "transform": "date_format",
+      "date": "{{step.now_iso}}",
+      "format": "dddd DD MMM YYYY, HH:mm",
+      "time_zone": "{{context.server.time_zone}}"
+    },
+    {
       "id": "extract",
       "skip_when": "{{step.skip_extract}} equal true",
       "op": "core.ai.extract",
       "args": {
-        "llm.data": "Subject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] delegated_assignee_email: the email address of a specific named person this message EXPLICITLY delegates the task to. Return null if the task is directed at the reader/recipient, is a general request, or names no third-party owner — and never use the sender's own signature address.",
+        "llm.data": "Current time: {{step.now_text}} ({{context.server.time_zone}})\nSubject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] due_at_iso: the deadline as this message states it, written YYYY-MM-DD, or YYYY-MM-DDTHH:mm when it names a time of day. Add an offset, such as -05:00, only when the message names a time zone. Return null if the message states no concrete deadline.\ndelegated_assignee_email: the email address of a specific named person this message EXPLICITLY delegates the task to. Return null if the task is directed at the reader/recipient, is a general request, or names no third-party owner — and never use the sender's own signature address.",
         "llm.fields": [
           "title",
           "due_at_iso",
@@ -251,7 +281,8 @@
     {
       "id": "due_at",
       "transform": "date_parse",
-      "input": "{{step.restore.restored.due_at_iso}}"
+      "input": "{{step.restore.restored.due_at_iso}}",
+      "deadline": true
     },
     {
       "id": "missing_title",

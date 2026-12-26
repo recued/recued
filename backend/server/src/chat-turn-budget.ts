@@ -9,6 +9,12 @@ import { CHAT_MAIN_TURN_TOOL_LOOP_CAP, CHAT_MAIN_TURN_DISCOVERY_ROUND_CAP, CHAT_
 export const CHAT_TURN_EARNED_ROUND_CEILING = 20;
 export const CHAT_TURN_EARNED_ROUND_TOKEN_CEILING = 1_000_000;
 
+/** 2026-12-23 (D-419 slice 3) — how many answers that could not be read a turn's rounds ask for again. Each is asked for
+ *  once, so one unreadable twice in a row still ends the turn. It was one a turn, but such slips do not come one a turn:
+ *  26 of 1,847 saved answers of deepseek-flash were blank or broken, so a turn of 12 calls meets a second about once in
+ *  80, and it lost what it had left to do. */
+export const CHAT_TURN_INVALID_RECOVERY_LIMIT = 3;
+
 /** 2026-11-21 (the owner: "take on the still open items") — the tokens the turn's calls had the provider newly process,
  *  which `CHAT_TURN_EARNED_ROUND_TOKEN_CEILING` counts: everything but the input served from its cache. A turn's packet
  *  grows by what each round adds, so most of each call's input is the call before it, cached and charged at a fraction.

@@ -489,7 +489,23 @@ describe('path-router request — lan vs public listener-bit', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('path-router request — preset integration', () => {
-  it('lan_only preset serves /health /ws /mcp on lan listener; 404 on public', async () => {
+  it('tells the role handler which listener the request came in on', async () => {
+    // D-201 Slice 10CC — a webhook given an address in the owner's own network
+    // takes messages on the LAN listener only, so its handler has to know.
+    const seen: Array<string | undefined> = [];
+    const handlers = buildRoleHandlers();
+    handlers.webhooks = (_req, res, listener) => {
+      seen.push(listener);
+      res.end();
+    };
+    for (const listener of ['lan', 'public'] as const) {
+      const router = createPathRouter({ resolution: allOn, handlers, listener });
+      await router.request(buildReq('/webhooks/x/y'), buildRes().res);
+    }
+    expect(seen).toEqual(['lan', 'public']);
+  });
+
+  it('lan_only preset serves /health /ws /mcp /webhooks on lan listener; 404 on public', async () => {
     const handlers = buildRoleHandlers();
     const lan = createPathRouter({
       resolution: EXPOSURE_PRESET_PATH_MAP.lan_only,
@@ -501,16 +517,14 @@ describe('path-router request — preset integration', () => {
       handlers,
       listener: 'public',
     });
-    for (const path of ['/health', '/ws', '/mcp']) {
+    for (const path of ['/health', '/ws', '/mcp', '/webhooks/x/y']) {
       const r1 = buildRes(); await lan.request(buildReq(path), r1.res);
       const r2 = buildRes(); await pub.request(buildReq(path), r2.res);
       expect(r1.statusCode()).toBe(200);
       expect(r2.statusCode()).toBe(404);
     }
-    for (const path of ['/webhooks/x/y', '/reception/_health']) {
-      const r1 = buildRes(); await lan.request(buildReq(path), r1.res);
-      expect(r1.statusCode()).toBe(404);
-    }
+    const r1 = buildRes(); await lan.request(buildReq('/reception/_health'), r1.res);
+    expect(r1.statusCode()).toBe(404);
   });
 
   it('maintenance preset returns 404 for every path on both listeners', async () => {

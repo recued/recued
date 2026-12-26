@@ -248,6 +248,9 @@ describe('D-182 §7.1 cli grant dialog — before/after diff', () => {
     expect(mount.isOpen()).toBe(true);
     expect(mount.getDialogTools()).toEqual([{ tool: 'whisper', new_ops: ['transcribe'] }]);
     expect(opBox(host, 'whisper', 'transcribe')).toBeDefined();
+    // In words, with the code a workflow names it by in small print under them.
+    const name = opBox(host, 'whisper', 'transcribe')!.parent!.children.find((part) => part.className === 'cg-op-name')!;
+    expect([name.textContent, name.children[0]?.textContent]).toEqual(['Transcribe', 'transcribe']);
   });
 
   it('does not open when nothing new appeared (non-cli or no-op install)', async () => {

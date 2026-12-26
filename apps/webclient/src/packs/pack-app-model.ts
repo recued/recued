@@ -107,7 +107,13 @@ export interface PackAppRecipe {
   /** D-321 W1 — an automation of a pack this one uses (its manifest's
    *  `dependencies`): that pack's slug. Absent for the pack's own. */
   from_pack?: string;
+  internal?: boolean;
 }
+
+export const shortDescription = (item: PackAppRecipe) => {
+  const prefix = `Use “${item.name}” in Recued. `;
+  return item.description.startsWith(prefix) ? item.description.slice(prefix.length) : item.description;
+};
 
 export interface PackAppSurface {
   /** Read-only renderers that need no input. The app's tabs — run on selection. */
@@ -374,8 +380,8 @@ export const packAppSurface = (
       automations.push(item);
       continue;
     }
-    // ⛔ THE SERVER'S ANSWER WINS. It computes this against the whole bundled
-    // roster with the step bodies in hand; this client has neither reliably —
+    // ⛔ THE SERVER'S ANSWER WINS. It computes this against the packs it ships
+    // and has installed, with the step bodies in hand; this client has neither reliably —
     // `packs.list` no longer forwards manifests, so the local roster resolves
     // almost nothing and the local rule fails CLOSED on genuine views. The
     // local compute stays only for a server too old to project it, and only
@@ -428,7 +434,7 @@ export const packAppSurface = (
   const addAutomation = (entry: ServerRecipeListEntry, from_pack?: string): void => {
     if (listed.has(entry.recipe_id) || classifyRecipeAction(entry.recipe) === 'manual') return;
     listed.add(entry.recipe_id);
-    automations.push({ ...appRecipeOf(entry), ...(from_pack !== undefined ? { from_pack } : {}) });
+    automations.push({ ...appRecipeOf(entry), ...(from_pack !== undefined ? { from_pack } : { internal: true }) });
   };
   for (const slug of shippedSlugs(pack.manifest, false)) {
     const entry = byId.get(slug);

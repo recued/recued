@@ -12,7 +12,7 @@
  *  missing) counts as there: that is the step's to report, as `broken`, with
  *  what to do about it. Only a program that is gone refuses a run up front. */
 
-import { createCliBinaryPathResolver } from './cli-binary-reachability.js';
+import { createCliBinaryPathResolver, pathOfEnvironment } from './cli-binary-reachability.js';
 import { ownerLocationFor } from './cli-owner-location.js';
 import { envForOthers } from './supervision/env-for-others.js';
 
@@ -29,18 +29,10 @@ export interface ProgramPresenceOptions {
   platform?: NodeJS.Platform;
 }
 
-/** PATH as an action's child sees it; Windows variable names are
- *  case-insensitive (the launch reads it the same way). */
-const pathOf = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string => {
-  if (platform !== 'win32') return env.PATH ?? '';
-  const key = Object.keys(env).find((name) => name.toUpperCase() === 'PATH');
-  return key === undefined ? '' : (env[key] ?? '');
-};
-
 export const createProgramPresence = (options: ProgramPresenceOptions = {}): ProgramPresence => {
   const platform = options.platform ?? process.platform;
   const resolve = options.resolveBinary
-    ?? ((target: string) => createCliBinaryPathResolver({ path: pathOf(envForOthers(), platform), platform })(target));
+    ?? ((target: string) => createCliBinaryPathResolver({ path: pathOfEnvironment(envForOthers(), platform), platform })(target));
   return (catalog, binary) => {
     const set = ownerLocationFor(options.readOwnerToolPath, catalog, binary, platform);
     return resolve(set ?? binary) !== undefined;

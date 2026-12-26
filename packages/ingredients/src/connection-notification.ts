@@ -108,6 +108,7 @@ import type {
   NotificationSubtype,
 } from '@recued/contracts';
 import { CHANNEL_SLUGS, type ConnectionHandlerCtx, type ConnectionKindHandler } from './connection.js';
+import { mailSendFailure } from './mail-send-failure.js';
 import { IngredientError, type ResolvedCall } from './types.js';
 import { resolveTimeoutMs, isWriteRiskTier } from './timeout.js';
 import {
@@ -527,7 +528,7 @@ const buildSlackBody = (
   const composed = title
     ? `*${title}*\n${text}${link_url ? `\n${link_url}` : ''}`
     : `${text}${link_url ? `\n${link_url}` : ''}`;
-  return JSON.stringify({ channel, text: composed });
+  return JSON.stringify({ channel, text: composed, unfurl_links: false, unfurl_media: false });
 };
 
 /** D-338 — this notify as a notice, when the host says it is one. A hook that fails costs the
@@ -678,7 +679,9 @@ const sendTelegram = async (
   const composed = heading
     ? `${heading}\n\n${message}${link_url ? `\n${link_url}` : ''}`
     : `${message}${link_url ? `\n${link_url}` : ''}`;
-  const body = JSON.stringify({ chat_id: chatIdRaw, text: composed });
+  // ⛔ None of the three messengers draws a link's preview card here, as in `@recued/transport`: to draw one it opens the
+  // address before the owner has read the message, and an AI may have written that address with what it read inside it.
+  const body = JSON.stringify({ chat_id: chatIdRaw, text: composed, link_preview_options: { is_disabled: true } });
   const bodyBytesOut = new TextEncoder().encode(body).byteLength;
   const url = new URL(`https://api.telegram.org/bot${token}/sendMessage`);
   const timeoutMs = resolveTimeoutMs(params.timeout_ms ?? CONNECTION_API_TIMEOUT_MS);
@@ -772,7 +775,7 @@ const sendDiscord = async (
   const composed = heading
     ? `**${heading}**\n${message}${link_url ? `\n${link_url}` : ''}`
     : `${message}${link_url ? `\n${link_url}` : ''}`;
-  const body = JSON.stringify({ content: composed });
+  const body = JSON.stringify({ content: composed, flags: 1 << 2 });
   const bodyBytesOut = new TextEncoder().encode(body).byteLength;
   // `v10` mirrors `DISCORD_API_VERSION` in `@recued/transport`'s discord adapter
   // (kept a literal to avoid a portable-package → transport dependency).
@@ -956,9 +959,10 @@ const sendEmail = async (
       : {}),
   };
   const bytesOut = new TextEncoder().encode(JSON.stringify(sendArgs)).byteLength;
-  const result = toOwner
-    ? await mailRpc.sendToOwner!(sendArgs)
-    : await mailRpc.send({ ...sendArgs, to: to! });
+  const result = await (toOwner
+    ? mailRpc.sendToOwner!(sendArgs)
+    : mailRpc.send({ ...sendArgs, to: to! }))
+    .catch((error: unknown) => { throw mailSendFailure(error, `connection '${record.name}'`, senderInstance); });
   ctx?.setBytes(0, bytesOut);
   return {
     status: 'ok' as const,

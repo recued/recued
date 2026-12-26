@@ -12,7 +12,7 @@ const canonical = (value: unknown): string => JSON.stringify(value ?? null, (_ke
 /** An edit sends only what the owner changed. The store stamps every value it is
  * sent with the owner's source, so re-sending an untouched extracted date claimed
  * the owner typed it, and the owner's rank then refused the next extraction. */
-export const changedAssetPatch = (patch: AssetPatch, own: Partial<Asset>): AssetPatch => {
+export const changedAssetPatch = (patch: AssetPatch, own: Partial<Asset> | AssetPatch): AssetPatch => {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;

@@ -12,9 +12,11 @@
  *  with `AUTOMATION_RULE_ID_ATTR`), so a dish's switch here is the same
  *  switch as on its Dishes row. */
 
-import type { Dish } from '@recued/contracts';
-import { e, formatClientDateTime, type DishStatus } from '@recued/ui-shared';
+import { EMAIL_AUTOMATION_RECIPE_ID, type Dish } from '@recued/contracts';
+import { emailSetupHref } from './email-automation-entry.js';
+import { e, type DishStatus } from '@recued/ui-shared';
 import { NOT_INSTALLED_TEXT } from '../recipes/running-as.js';
+import { flowHref } from './flow-model.js';
 import { serializeShellRoute } from '../shell/route.js';
 // D-410 slice 4a, part 2 — an AI automation's block under its dish's line.
 import { AI_AUTOMATION_LINE_STYLES, renderAiAutomationLine, type AiAutomationLineView } from './ai-automation-line.js';
@@ -149,7 +151,8 @@ export const renderOverviewMenu = (
 
 const renderLine = (view: ByRecipeView, recipeName: string, line: ByRecipeDishLine): string => {
   const { dish, status } = line;
-  const called = line.name ?? recipeName;
+  const called = line.name && view.groups.some(group => group.recipe_id !== dish.recipe_id
+    && group.lines.some(other => other.name === line.name)) ? `${line.name} · ${recipeName}` : line.name ?? recipeName;
   const busyAttrs = line.busy ? ' aria-disabled="true" aria-busy="true"' : '';
   const chip = chipOf(line);
   const actions = (view.can.switchDish
@@ -158,7 +161,7 @@ const renderLine = (view: ByRecipeView, recipeName: string, line: ByRecipeDishLi
       ` role="switch" aria-checked="${dish.enabled ? 'true' : 'false'}" aria-label="${e(called)}"${busyAttrs}`)
     : '') + (view.can.settings
     ? button('configure:dish', dish.dish_id, 'Settings', ` aria-label="${e(`Settings of ${called}`)}"${busyAttrs}`)
-    : '');
+    : '') + '<a href="#automation/dishes">Review dishes</a>';
   return `<li ${AUTOMATION_DISH_LINE_ATTR}="${e(dish.dish_id)}" data-status="${e(status.kind)}">
     <div class="automation-dish-line">
       <div class="automation-dish-copy">
@@ -174,6 +177,7 @@ const renderLine = (view: ByRecipeView, recipeName: string, line: ByRecipeDishLi
         </div>
       </div>
       <div class="automation-overview-row-actions">
+        <a href="${e(flowHref('dishes', dish.dish_id))}" class="automation-button automation-flow-link" aria-label="${e(`View flow for ${called}`)}">View flow</a>
         ${button('detail:dish', dish.dish_id, 'Details', ` aria-label="${e(`Details of ${called}`)}"`)}
         ${renderOverviewMenu(`rule:dish:${dish.dish_id}`, `Actions for ${called}`, actions, 'row')}
       </div>
@@ -212,8 +216,11 @@ export const renderByRecipe = (view: ByRecipeView): string => {
         ? `<div class="automation-not-on">
             <span class="automation-dish-dot automation-dish-dot--off" aria-hidden="true"></span>
             <span>Not switched on. ${e(group.lead)}</span>
+            ${view.can.switchOn && group.recipe_id === EMAIL_AUTOMATION_RECIPE_ID
+              ? `<a href="${e(emailSetupHref())}">Set up one inbox</a>` : ''}
             ${view.can.switchOn
-              ? button('switch-on:recipe', group.recipe_id, group.switchOnBusy ? 'Switching on…' : 'Switch on',
+              ? button('switch-on:recipe', group.recipe_id, group.switchOnBusy ? 'Switching on…'
+                : group.recipe_id === EMAIL_AUTOMATION_RECIPE_ID ? 'Advanced · all inboxes' : 'Switch on',
                 group.switchOnBusy ? ' aria-disabled="true" aria-busy="true"' : '')
               : ''}
           </div>`
@@ -229,29 +236,39 @@ export const renderByRecipe = (view: ByRecipeView): string => {
   }).join('');
 };
 
-/** One run coming up. */
-export interface ComingUpEntry {
+/** An agenda row has an exact rule and a recipe, or a prompt and its conversation. */
+export type ComingUpEntry = {
   readonly id: string;
   readonly at: number;
-  /** A recipe's name or a saved prompt's title. */
   readonly recipe_name: string;
-  readonly href: string;
-  /** A prompt has separate destinations for its saved schedule and its chat. */
-  readonly conversationHref?: string;
-  /** Its dish's name, when the recipe has more than one. */
   readonly dish_name: string | null;
-  /** What it is: "Weekdays at 9:00 AM", "Every 15 minutes". */
+  readonly href: string;
   readonly what: string;
-}
+  readonly uncertain: string | null;
+} & (
+  | { readonly conversationHref: string; readonly rule?: never }
+  | { readonly rule: { kind: 'schedule' | 'auto_run'; id: string; href: string }; readonly conversationHref?: never }
+);
 
-const comingUpPromptLinks = (entry: ComingUpEntry, conversationHref: string): string => `
-  <a href="${e(entry.href)}" data-coming-up-prompt="${e(entry.id)}" aria-label="Schedule details for ${e(entry.recipe_name)}">Schedule details</a>
-  <a href="${e(conversationHref)}" data-coming-up-conversation="${e(entry.id)}" aria-label="Open conversation for ${e(entry.recipe_name)}">Open conversation</a>`;
+const agendaActions = (entry: ComingUpEntry, when: string): string => {
+  const name = e(entry.recipe_name);
+  if (!entry.rule) return `
+    <a href="${e(entry.href)}" data-coming-up-prompt="${e(entry.id)}" aria-label="Schedule details for ${name}">Schedule details</a>
+    <a href="${e(entry.conversationHref)}" data-coming-up-conversation="${e(entry.id)}" aria-label="Open conversation for ${name}">Open conversation</a>`;
+  const { kind, id, href } = entry.rule;
+  const label = kind === 'schedule' ? 'Schedule details' : 'Timer details';
+  return `
+    <a href="${e(href)}" ${AUTOMATION_ACTION_ATTR}="detail:${kind}" ${AUTOMATION_RULE_ID_ATTR}="${e(id)}"
+      aria-label="${label} for ${name}${entry.dish_name ? ` · ${e(entry.dish_name)}` : ''}, ${e(when)}">${label}</a>
+    <a href="${e(entry.href)}" data-coming-up-recipe="${e(entry.id)}" aria-label="Open recipe for ${name}">Open recipe</a>`;
+};
 
 const localDayKey = (date: Date): string =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
-const renderComingUpAgenda = (sorted: readonly ComingUpEntry[], now: number): string => {
+/** Group by the viewer's calendar day, even on short screens. Keep an old
+ *  or unverified time available for inspection outside the confirmed order. */
+export const renderComingUp = (entries: readonly ComingUpEntry[], now: number, complete: boolean): string => {
   const tomorrow = new Date(now);
   const todayKey = localDayKey(tomorrow);
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -259,61 +276,48 @@ const renderComingUpAgenda = (sorted: readonly ComingUpEntry[], now: number): st
   const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric' });
   const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
   const days = new Map<string, ComingUpEntry[]>();
-  for (const entry of sorted) {
+  const uncertain: ComingUpEntry[] = [];
+  let next: ComingUpEntry | undefined;
+  for (const entry of [...entries].sort((a, b) => a.at - b.at)) {
+    if (entry.uncertain) { uncertain.push(entry); continue; }
+    if (!next && entry.at >= now) next = entry;
     const key = localDayKey(new Date(entry.at));
-    const group = days.get(key);
-    if (group) group.push(entry);
-    else days.set(key, [entry]);
+    const group = days.get(key) ?? [];
+    group.push(entry);
+    days.set(key, group);
   }
+  if (uncertain.length) days.set('uncertain', uncertain);
   return `<div class="automation-agenda" ${AUTOMATION_COMING_UP_ATTR}>
     ${Array.from(days, ([key, runs]) => {
-      const firstDate = new Date(runs[0]!.at);
-      const heading = key === todayKey ? 'Today' : key === tomorrowKey ? 'Tomorrow' : dayLabel.format(firstDate);
+      const heading = key === 'uncertain' ? 'Unconfirmed' : key === todayKey ? 'Today'
+        : key === tomorrowKey ? 'Tomorrow' : dayLabel.format(runs[0]!.at);
       const headingId = `automation-agenda-day-${key}`;
       return `<section class="automation-agenda-day" aria-labelledby="${headingId}">
         <h2 id="${headingId}">${e(heading)}</h2>
         <ol class="automation-agenda-rows" role="list">
-          ${runs.map((entry) => {
+          ${runs.map(entry => {
             const date = new Date(entry.at);
+            const when = clock.format(date);
+            const day = entry.uncertain ? dayLabel.format(date) : heading;
+            const status = entry.uncertain ?? (entry === next ? (complete ? 'Next run' : 'Next confirmed')
+              : entry.at < now ? 'Time passed' : '');
             return `<li>
-              <time datetime="${e(date.toISOString())}">${e(clock.format(date))}</time>
+              <div class="automation-agenda-time">
+                ${status ? `<span${entry === next ? ' class="automation-agenda-next"' : ''}>${e(status)}</span>` : ''}
+                <time datetime="${date.toISOString()}">${entry.uncertain ? `${e(day)} · ` : ''}${e(when)}</time>
+              </div>
               <div class="automation-agenda-entry">
-                <p><strong class="automation-coming-up-name">${e(entry.recipe_name)}</strong>${entry.dish_name !== null
+                <p><strong class="automation-coming-up-name">${e(entry.recipe_name)}</strong>${entry.dish_name
                   ? ` <span class="automation-agenda-dish">· ${e(entry.dish_name)}</span>` : ''}</p>
                 <span class="automation-coming-up-what">${e(entry.what)}</span>
               </div>
-              <div class="automation-agenda-actions">
-                ${entry.conversationHref !== undefined ? comingUpPromptLinks(entry, entry.conversationHref)
-                  : `<a href="${e(entry.href)}" data-coming-up-recipe="${e(entry.id)}" aria-label="Open recipe for ${e(entry.recipe_name)}">Open recipe</a>`}
-              </div>
+              <div class="automation-agenda-actions">${agendaActions(entry, `${day} ${when}`)}</div>
             </li>`;
           }).join('')}
         </ol>
       </section>`;
     }).join('')}
   </div>`;
-};
-
-/** "Coming up": the next runs, soonest first. */
-export const renderComingUp = (
-  entries: readonly ComingUpEntry[],
-  emptyText = 'Nothing is due to run on its own.',
-  agendaNow?: number,
-): string => {
-  const sorted = [...entries].sort((a, b) => a.at - b.at);
-  if (sorted.length === 0) {
-    return `<p class="automation-section-hint" ${AUTOMATION_COMING_UP_ATTR}>${e(emptyText)}</p>`;
-  }
-  if (agendaNow !== undefined) return renderComingUpAgenda(sorted, agendaNow);
-  return `<ol class="automation-coming-up" ${AUTOMATION_COMING_UP_ATTR}>
-    ${sorted.map((entry) => `<li>
-      <time datetime="${e(new Date(entry.at).toISOString())}">${e(formatClientDateTime(entry.at, { includeSeconds: false }))}</time>
-      ${entry.conversationHref !== undefined ? `<span class="automation-coming-up-prompt"><strong class="automation-coming-up-name">${e(entry.recipe_name)}</strong>
-        <span class="automation-coming-up-actions">${comingUpPromptLinks(entry, entry.conversationHref)}</span></span>`
-        : `<a class="automation-coming-up-name" href="${e(entry.href)}" data-coming-up-recipe="${e(entry.id)}">${e(entry.recipe_name)}</a>`}${entry.dish_name !== null ? ` · ${e(entry.dish_name)}` : ''}
-      <span class="automation-coming-up-what">${e(entry.what)}</span>
-    </li>`).join('')}
-  </ol>`;
 };
 
 /** Styles for the grouped list and "Coming up", beside the page's own. */
@@ -357,34 +361,49 @@ export const BY_RECIPE_STYLES = `
 .automation-dish-reason { margin: 2px 0 0 16px; font-size: 12px; color: var(--danger); }
 .automation-dish-rows { margin: 0 0 0 12px; }
 .automation-not-on { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; color: var(--fg-muted); }
-.automation-coming-up { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.automation-coming-up li { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; font-size: 13px; padding: 16px 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.automation-coming-up time { font-variant-numeric: tabular-nums; min-width: 11em; }
-.automation-coming-up li>a { min-width: 0; overflow-wrap: anywhere; }
-.automation-coming-up-prompt { min-width: 0; display: grid; gap: 6px; overflow-wrap: anywhere; }
-.automation-coming-up-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; }
-.automation-coming-up-actions a { display: inline-flex; align-items: center; min-height: 36px; }
-.automation-coming-up-what { color: var(--fg-muted); min-width: 0; overflow-wrap: anywhere; }
-.automation-agenda { display: grid; gap: var(--wc-space-lg, 24px); min-width: 0; }
-.automation-agenda-day { min-width: 0; }
+.automation-agenda-warning {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 16px;
+  padding: 12px 14px; border: 1px solid var(--border); border-left: 3px solid var(--danger);
+  border-radius: 10px; background: var(--surface); font-size: 13px; line-height: 1.45;
+}
+.automation-agenda-warning > span { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.automation-agenda-warning strong { display: block; margin-bottom: 2px; font-size: 14px; }
+.automation-agenda { display: grid; gap: 20px; min-width: 0; }
+.automation-agenda-day { min-width: 0; container-type: inline-size; }
 .automation-agenda-day > h2 { margin: 0 0 8px; font-size: 15px; font-weight: 650; }
 .automation-agenda-rows {
   list-style: none; margin: 0; padding: 0; border: 1px solid var(--border);
   border-radius: var(--wc-radius-lg, 12px); background: var(--surface);
 }
 .automation-agenda-rows > li {
-  display: grid; grid-template-columns: 9rem minmax(0, 1fr) minmax(0, 16rem); align-items: center;
-  gap: 12px 20px; padding: 10px 16px; min-width: 0; font-size: 13px;
+  display: grid; grid-template-columns: 9rem minmax(0, 1fr) auto; align-items: center;
+  gap: 8px 18px; padding: 12px 16px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere;
 }
 .automation-agenda-rows > li + li { border-top: 1px solid var(--border); }
-.automation-agenda-rows time { min-width: 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.automation-agenda-entry { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
-.automation-agenda-entry p { margin: 0; }
-.automation-agenda-dish { color: var(--fg-muted); }
-.automation-agenda-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 4px 16px; min-width: 0; }
-.automation-agenda-actions a { display: inline-flex; align-items: center; min-height: var(--wc-control-h, 40px); overflow-wrap: anywhere; }
+.automation-agenda-time, .automation-agenda-entry { display: grid; gap: 3px; min-width: 0; }
+.automation-agenda-time > span { color: var(--fg-muted); font-size: 12px; font-weight: 600; }
+.automation-agenda-time > .automation-agenda-next { color: var(--accent); }
+.automation-agenda-rows time { font-weight: 600; font-variant-numeric: tabular-nums; font-size: 14px; }
+.automation-agenda-entry p { margin: 0; font-size: 14px; }
+.automation-coming-up-what, .automation-agenda-dish { color: var(--fg-muted); }
+.automation-agenda-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.automation-agenda-actions a { padding-inline: 4px; min-height: var(--wc-control-h, 40px); }
+.automation-agenda-actions a:first-child {
+  font-weight: 600; border: 1px solid var(--border-strong); padding-inline: 10px; border-radius: 8px;
+}
+@container (max-width: 44rem) {
+  .automation-agenda-rows > li { grid-template-columns: 8rem minmax(0, 1fr); align-items: start; padding: 12px; }
+  .automation-agenda-actions { grid-column: 2; }
+}
+@container (max-width: 29rem) {
+  .automation-agenda-rows > li { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .automation-agenda-time { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+  .automation-agenda-actions { grid-column: 1; gap: 4px 8px; }
+}
+@media (max-width: 680px), (pointer: coarse) {
+  .automation-agenda-actions a, .automation-agenda-warning .automation-button { min-height: 44px; }
+}
 @media (max-width: 640px) {
-  .automation-coming-up-actions a { min-height: 44px; }
   .automation-recipe { padding-inline: 10px; }
   .automation-dish-rows { margin-left: 0; }
 }

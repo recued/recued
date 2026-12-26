@@ -22,6 +22,7 @@ export const eventPath = (
   entityType: string,
   kind: string,
 ): string =>
+  platform === 'case' ? `case.${slug}.${entityType}.${kind}` :
   platform === RUN_OUTCOME_PLATFORM
     ? `run.${slug}.${entityType}.${kind}`
     : `data.${platform}.${slug}.${entityType}.${kind}`;

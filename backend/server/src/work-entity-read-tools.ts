@@ -82,6 +82,8 @@ import type {
 } from '@recued/contracts';
 import { mergeSpellingChecks, type FtsSpellingCorrection } from '@recued/fts';
 import {
+  assetDateAt,
+  formatMinorAmount,
   isOwnersOwnCall,
   isWorkEntitySourceDeclarableKind,
   WORK_ENTITY_LIST_HYDRATION_MAX_ROWS_PER_CYCLE,
@@ -544,6 +546,9 @@ export interface WorkEntityToolItem extends Partial<Pick<Asset, 'name' | 'class_
    *  by the rule a holder's is (`assigneeFor`), and aliased as the same name is everywhere. */
   assigned_contact_id?: string;
   assigned_contact_name?: string;
+  // task, note and commitment
+  /** The projects it stands under (`projectsFor`). */
+  projects?: Array<{ id: string; title: string }>;
   // note and project
   /** A note's or a project's related contacts, each by the rule a holder is named by (`relatedContactsFor`). A
    *  search row names the first few; `related_contacts_more` counts the rest, which `work.read` names. */
@@ -574,6 +579,19 @@ export interface WorkEntityToolItem extends Partial<Pick<Asset, 'name' | 'class_
   /** The holder's name beside `holder_contact`, aliased as the same name is
    *  everywhere (`holderNameFor`). */
   holder_name?: string;
+  /** An asset out on loan (`onLoanOf`): the borrower by the rule a holder is named by, the day it left and the day
+   *  it is due back, `null` when none was agreed. */
+  on_loan?: {
+    borrower_contact?: string; borrower_name?: string;
+    lent_at: number; lent_on?: string; due_back_on: string | null; overdue?: true;
+    /** The kit it went out with, when it was not lent by itself. */
+    with_kit?: string;
+  };
+  /** An asset's recorded services (`servicesOf`): the newest few, and over all of them what they cost. */
+  services?: {
+    recorded: number; cost_in_all: string[]; no_cost_recorded?: number;
+    latest: Array<{ on: string; work: string; cost?: string }>;
+  };
   long_text?: WorkEntityLongText & {
     truncated?: boolean;
     /** How many characters the LIST clamp removed. Present only with
@@ -941,6 +959,56 @@ const withHolderName = (
   return name === undefined ? item : { ...item, holder_name: name };
 };
 
+/** Who has an asset that is out on loan, since when and until when. Its page says "Lent to Sam Carter"; a model that
+ *  read only its `status` answered that "the record doesn't say who has it" (2026-12-24). The borrower is a contact,
+ *  so named by the rule a holder is (`contactInReach`); a day needs the turn's zone, and `lent_at` rides without one. */
+const onLoanOf = (
+  deps: WorkEntityReadToolsDeps,
+  resolver: WorkEntityResolver,
+  scope: WorkEntityReadScope,
+  row: WorkEntity,
+  zone: string | undefined,
+): Pick<WorkEntityToolItem, 'on_loan'> => {
+  const loan = row._kind === 'asset' ? resolver.assetLoan?.(row) : undefined;
+  if (loan === undefined) return {};
+  const { borrower_id, lent_at, due_on, kit_id } = loan;
+  const name = holderNameFor(deps, scope, borrower_id);
+  const kit = kit_id !== undefined && !(scope?.limited && !scope.allows({ collection: 'asset', id: kit_id }))
+    ? resolver.readEntity('asset', kit_id) : null;
+  return { on_loan: {
+    ...(contactInReach(deps, scope, borrower_id) ? { borrower_contact: borrower_id } : {}),
+    ...(name !== undefined ? { borrower_name: name } : {}),
+    lent_at, ...(zone !== undefined ? { lent_on: assetDateAt(lent_at, zone) } : {}),
+    due_back_on: due_on,
+    ...(zone !== undefined && due_on !== null && due_on < assetDateAt((deps.now ?? Date.now)(), zone) ? { overdue: true as const } : {}),
+    ...(kit?._kind === 'asset' ? { with_kit: kit.name } : {}),
+  } };
+};
+
+/** How many of its services a read of an asset lists, and how much of each one's words. The totals count every one. */
+const SERVICES_LISTED = 10;
+const SERVICE_WORK_MAX = 300;
+
+/** What was done to an asset and what it cost. Asked what the boiler had cost so far, with 320.00 GBP on its page,
+ *  a model that was handed none of it answered that no record carries a cost (2026-12-24). */
+const servicesOf = (resolver: WorkEntityResolver, row: WorkEntity): Pick<WorkEntityToolItem, 'services'> => {
+  const services = row._kind === 'asset' ? resolver.assetServices?.(row.id, SERVICES_LISTED) : undefined;
+  if (services === undefined) return {};
+  const amount = (cost: { amount_minor: string; currency: string } | undefined): string | undefined =>
+    cost && formatMinorAmount(cost.amount_minor, cost.currency);
+  return { services: {
+    recorded: services.recorded,
+    cost_in_all: services.totals.flatMap((total) => amount(total) ?? []),
+    ...(services.missing_count > 0 ? { no_cost_recorded: services.missing_count } : {}),
+    latest: services.visits.map((visit) => {
+      const cost = amount(visit.cost);
+      const work = visit.work_performed;
+      return { on: visit.serviced_on, work: work.length > SERVICE_WORK_MAX ? `${work.slice(0, SERVICE_WORK_MAX)}…` : work,
+        ...(cost !== undefined ? { cost } : {}) };
+    }),
+  } };
+};
+
 const qualifiedIdForEntity = (entity: WorkEntity): string =>
   qualifyWorkEntityId({
     kind: entity._kind,
@@ -950,6 +1018,22 @@ const qualifiedIdForEntity = (entity: WorkEntity): string =>
       : {}),
     local_id: entity.id,
   });
+
+/** The projects a task, a note, a commitment or a project stands under, as each project's page lists it: the id `work.search` gives the
+ *  project, and its title. One this caller may not read is left out. */
+const projectsFor = (
+  deps: WorkEntityReadToolsDeps, resolver: WorkEntityResolver, scope: WorkEntityReadScope, ctx: ChatDispatchContext, row: WorkEntity,
+): Pick<WorkEntityToolItem, 'projects'> => {
+  const ids = row._kind === 'task' || row._kind === 'project' ? [row.parent_project_id] : row._kind === 'note' ? row.related_project_ids
+    : row._kind === 'commitment' ? row.blocks_project_ids : [];
+  if (ids.length === 0 || !deps.isCollectionReadGranted('project', ctx)) return {};
+  const projects = [...new Set(ids)].flatMap((id) => {
+    if (id === undefined || (scope?.limited && !scope.allows({ collection: 'project', id }))) return [];
+    const project = resolver.readEntity('project', id);
+    return project?._kind === 'project' ? [{ id: qualifiedIdForEntity(project), title: project.title }] : [];
+  });
+  return projects.length > 0 ? { projects } : {};
+};
 
 const qualifyItem = (
   entity: WorkEntity,
@@ -1471,10 +1555,11 @@ const workEntitySearchQueryMissHint = (
   + `or omit \`query\` to list the ${kind}s and pick from them. Do NOT re-send this query `
   + `unchanged, and do not report to the user that they have no ${kind}s.`;
 
-/** Assets the query finds through their holder's name: every word must be in the
- *  asset's own text or its holder's name, so "Maya Chen passport" finds the asset
- *  named "Passport" that Maya Chen holds, and "Maya" each asset she holds. The
- *  index cannot, since it never holds a name (`assetSearchableText`).
+/** Assets the query finds through the name of their holder, or of the person who has
+ *  them on loan: every word must be in the asset's own text or that name, so "Maya Chen
+ *  passport" finds the asset named "Passport" that Maya Chen holds, "Maya" each asset
+ *  she holds, and "Sam" the drill lent to Sam. The index cannot, since it never holds a
+ *  name (`assetSearchableText`).
  *
  *  ⛔ A HOLDER COUNTS ONLY WHERE `holderNameFor` WOULD NAME THEM to this caller.
  *  Otherwise the search would answer who holds what for a door that may not read
@@ -1493,12 +1578,16 @@ const assetsFoundByHolder = (
   const held = resolver.listAssetsWithHolder(DISCOVERY_SCAN_CAP);
   const names = new Map<string, string | undefined>();
   const typeTerms = new Map<string, readonly string[]>();
-  const named = held.flatMap((row) => {
-    const holder = row._kind === 'asset' ? row.holder_contact : undefined;
-    if (holder === undefined) return [];
-    if (!names.has(holder)) names.set(holder, holderNameFor(deps, scope, holder));
-    const name = names.get(holder);
-    return name === undefined ? [] : [{ row, name }];
+  const nameOf = (id: string | undefined): string[] => {
+    if (id === undefined) return [];
+    if (!names.has(id)) names.set(id, holderNameFor(deps, scope, id));
+    const name = names.get(id);
+    return name === undefined ? [] : [name];
+  };
+  const named = held.flatMap((row): Array<{ row: WorkEntity; name: string }> => {
+    if (row._kind !== 'asset') return [];
+    const people = [...nameOf(row.holder_contact), ...nameOf(resolver.assetLoan?.(row)?.borrower_id)];
+    return people.length === 0 ? [] : [{ row, name: people.join('\n') }];
   });
   const rows = resolver
     .matchTextsByQuery(named.map(({ row, name }) => {
@@ -1909,7 +1998,9 @@ export const runWorkEntitySearchTool = async (
   let items = pageCandidates.map((candidate) => withSlotWhen(
     candidate.kind === 'local'
       ? { ...withHolderName(deps, scope, candidate.row, projectItem(candidate.row, { clampLongText: longTextClamp })),
-        ...peopleFor(deps, scope, candidate.row, SEARCH_ROW_RELATED_CONTACTS) }
+        ...onLoanOf(deps, resolver, scope, candidate.row, ctx.time_zone),
+        ...peopleFor(deps, scope, candidate.row, SEARCH_ROW_RELATED_CONTACTS),
+        ...projectsFor(deps, resolver, scope, ctx, candidate.row) }
       : clampItemLongText(candidate.item, longTextClamp),
     ctx.time_zone,
   ));
@@ -2321,7 +2412,8 @@ export const runWorkEntityReadTool = async (
   if (item.holder_contact !== undefined) {
     const name = holderNameFor(deps, scope, item.holder_contact); if (name !== undefined) item.holder_name = name;
   }
-  Object.assign(item, peopleFor(deps, scope, row));
+  Object.assign(item, onLoanOf(deps, resolver, scope, row, ctx.time_zone), servicesOf(resolver, row), peopleFor(deps, scope, row),
+    projectsFor(deps, resolver, scope, ctx, row));
   const base = {
     entity: item,
     found: true as const,
@@ -2339,7 +2431,7 @@ export const runWorkEntityReadTool = async (
     // must not be attributed to a different local mirror snapshot.
     const citation = kind === 'asset' ? sourceCitation({ kind: 'asset', asset_id: row.id },
       'name' in row && typeof row.name === 'string' ? row.name : 'Saved asset', sourceReadVersion(item), now) : undefined;
-    return { ok: true, result: { ...base, ...(citation ? sourceCitationHint(citation) : {}) },
+    return { ok: true, result: { ...base, ...(citation ? sourceCitationHint(citation, ctx.channel) : {}) },
       ...(citation ? { source_citations: [citation] } : {}) };
   }
 

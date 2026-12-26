@@ -3,9 +3,11 @@ import {
   type MailWorkEmailRef, type MailWorkListRequest, type MailWorkListResult, type MailWorkSearchResult, type MailWorkUpdateRequest,
   type MailWorkThreadChatChoice, type MailWorkThreadChatRequest, type MailWorkThreadChatResult,
 } from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { MAIL_WORK_INTENTS, mailWorkChatPrompt, type MailWorkChatHandoff, type MailWorkIntent } from './mail-work-investigation.js';
+import { backToMailWork, forgetInaccessibleWork, mountMailWorkList, plainWorkClick, rememberMailWork } from './mail-work-list.js';
 import { MAIL_WORK_STYLES } from './mail-work-styles.js';
 import type { PreparedRecordLink } from '../data/record-link-insert.js';
 
@@ -25,6 +27,7 @@ export interface MailWorkRouteOptions {
   root: HTMLElement;
   segments: readonly string[];
   callers: MailWorkCallers;
+  historyOwner?: object;
   explore(handoff: MailWorkChatHandoff): void;
   /** Leaves this page, for example after deleting its work. Defaults to the address bar. */
   navigate?(hash: string): void;
@@ -37,7 +40,7 @@ export const mailThreadChatHref = (email: MailWorkEmailRef): string => serialize
 const workHref = (id: string): string => serializeShellRoute('mail', 'work', id);
 // Separate investigations of one conversation share its subject as their name,
 // so work rows also say when each was updated.
-const updated = (at: number): string => `Updated ${new Date(at).toLocaleString()}`;
+const updated = (at: number): string => `Updated ${formatClientDateTime(at, { includeSeconds: false })}`;
 /** A server from before following work has no such calls, and the webclient
  * updates separately. Say what to do instead of naming the missing call. */
 const errorCopy = (caught: unknown): string => classifyRpcError(caught).code === 'unknown_method'
@@ -66,11 +69,11 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     ? { slug: opts.segments[1]!, record_id: opts.segments[2]! } : null;
   const id = opts.segments[0] === 'work' && opts.segments.length === 2 ? opts.segments[1]! : null;
   const valid = seed !== null || (opts.segments[0] === 'work' && opts.segments.length <= 2);
+  if (opts.segments[0] === 'work' && opts.segments.length === 1) return mountMailWorkList(opts);
   const requestId = crypto.randomUUID();
   let current: MailWorkDetail | null = null;
   let matches: MailWorkThreadChatChoice[] = [];
   let choosingLinkedChat = false;
-  let page: MailWorkListResult = { works: [], next_cursor: null };
   let found: MailWorkSearchResult | null = null;
   let query = '';
   let intent: MailWorkIntent = 'orient';
@@ -88,8 +91,14 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
   let deleted = false;
   let focusAction: string | null = null;
   const expanded = new Map<string, boolean>();
+  const failedRead = (caught: unknown): void => {
+    if (id && !forgetInaccessibleWork(opts, caught) && classifyRpcError(caught).code === 'not_found') {
+      rememberMailWork(opts, id, null);
+    }
+  };
   const setCurrent = (detail: MailWorkDetail): void => {
     current = detail;
+    if (id) rememberMailWork(opts, id, detail);
     const work = detail.work;
     draft = { title: work.title, goal: work.goal, owner_notes: work.owner_notes, resolution_note: work.resolution_note };
     dirty = false; remoteChanged = false;
@@ -132,7 +141,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
       <div class="work-review-header"><h2 id="followed-work-review">Linked mail review</h2>
         ${button('review', 'Review with AI', work.status !== 'active' ? 'disabled' : '')}</div>
       <p><small>This review covers the linked conversations. The wider investigation is saved in Chat.</small></p>
-      ${brief ? `<p><small>AI interpretation · Reviewed ${e(new Date(brief.reviewed_at).toLocaleString())}.
+      ${brief ? `<p><small>AI interpretation · Reviewed ${e(formatClientDateTime(brief.reviewed_at, { includeSeconds: false }))}.
         Check the evidence and add corrections under Your outcome and context.</small></p>` : ''}
       ${findings}
       ${reviewWarnings.length ? disclosure('limits', `Limits of this review (${reviewWarnings.length})`,
@@ -149,12 +158,12 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
           `data-index="${index}"`, `unlink:${key}`), { accessibleLabel: `Manage ${thread.subject}` }) : ''}</li>`;
     }).join('');
     const messages = disclosure('messages', `Messages in scope (${sources.length})`,
-      `<ul>${sources.map(source => `<li>${link(source, source.subject || 'Untitled email')} <small>${e(source.from)} · ${e(source.date)}${source.changed ? ' · New or changed since review' : ''}</small></li>`).join('')}</ul>`);
+      `<ul>${sources.map(source => `<li>${link(source, source.subject || 'Untitled email')} <small>${e(source.sender_name || source.from)} · ${e(source.date)}${source.changed ? ' · New or changed since review' : ''}</small></li>`).join('')}</ul>`);
     const suggestions = work.brief?.search_queries.map((term, index) =>
       button('suggested-search', term, `data-index="${index}"`, `suggested-search:${index}`)).join('') ?? '';
     const matches = found?.emails.map((email, index) => {
       const linked = work.threads.some(thread => thread.slug === email.slug && (thread.thread_id === null ? thread.seed_record_id === email.record_id : thread.thread_id === email.thread_id));
-      return `<div class="work-card">${link(email, email.subject || 'Untitled email')}<small class="work-meta">${e(email.from)} · ${e(email.slug)}</small>
+      return `<div class="work-card">${link(email, email.subject || 'Untitled email')}<small class="work-meta">${e(email.sender_name || email.from)} · ${e(email.slug)}</small>
         ${linked ? '<small>Already linked</small>' : button('link', 'Link conversation', `data-index="${index}"`, `link:${index}`)}</div>`;
     }).join('');
     const search = disclosure('search', 'Find related conversations', `<div>
@@ -254,13 +263,8 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
       content = renderDetail(current);
     } else if (id && deleted) {
       content = '<p role="status">This followed work was deleted.</p>';
-    } else if (!id) {
-      content = `<h1>Work you’re following</h1><p>Follow work from any email, whether you need a plan, a progress update, or help wrapping up and revisiting it.</p>
-        <a href="${serializeShellRoute('data', 'mail')}">Open mail to start following work →</a><div class="work-actions">${button('reload', 'Check for updates')}</div>
-        ${page.works.map(work => `<article class="work-card"><a href="${e(workHref(work.id))}">${e(work.title)}</a><small class="work-meta">${e(work.status)} · ${e(updated(work.updated_at))}${work.needs_review ? ' · Needs review' : ''}</small></article>`).join('')}
-        ${!loading && !page.works.length && !error ? '<p>No work is being followed yet.</p>' : ''}${page.next_cursor ? button('more', 'More work') : ''}`;
     }
-    root.innerHTML = `<style>${MAIL_WORK_STYLES}</style><section class="mail-work${id && current ? ' mail-work--detail' : ''}"><header><a href="${serializeShellRoute('mail')}">Mail</a> / <a href="${serializeShellRoute('mail', 'work')}">Following work</a></header>
+    root.innerHTML = `<style>${MAIL_WORK_STYLES}</style><section class="mail-work${id && current ? ' mail-work--detail' : ''}"><header><a href="${serializeShellRoute('mail')}">Mail</a> / <a data-work-back href="${serializeShellRoute('mail', 'work')}">Following work</a></header>
       ${error ? `<p role="alert">${e(error)}</p>${!current && id ? button('reload', 'Try again') : ''}` : ''}
       ${loading ? '<p role="status">Loading work…</p>' : ''}${busy ? '<p role="status">Working…</p>' : ''}${content}</section>`;
     if (focusAction) restoreFocus({ key: focusAction }, true);
@@ -268,7 +272,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     else if (fallback && active === doc.body) restoreFocus({ key: fallback });
     focusAction = null;
   };
-  const load = async (more = false, workId?: string): Promise<void> => {
+  const load = async (workId?: string): Promise<void> => {
     if (disposed || !valid) return;
     const turn = ++generation;
     loading = true; error = ''; paint();
@@ -325,13 +329,12 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         const value = await callers.get({ id });
         if (disposed || turn !== generation) return;
         setCurrent(value);
-      } else {
-        const value = await callers.list(more && page.next_cursor ? { before: page.next_cursor } : {});
-        if (disposed || turn !== generation) return;
-        page = more ? { works: [...new Map([...page.works, ...value.works].map(work => [work.id, work])).values()], next_cursor: value.next_cursor } : value;
       }
-    } catch (caught) { if (!disposed && turn === generation) error = errorCopy(caught); }
-    finally { if (!disposed && turn === generation) { loading = false; paint(); } }
+    } catch (caught) {
+      if (disposed || turn !== generation) return;
+      failedRead(caught);
+      error = errorCopy(caught);
+    } finally { if (!disposed && turn === generation) { loading = false; paint(); } }
   };
   const save = async (extra: Partial<MailWorkUpdateRequest> = {}): Promise<void> => {
     if (!current) return;
@@ -368,7 +371,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     try {
       if (action === 'resume' && matches[index]) {
         const id = matches[index]!.id;
-        if (choosingLinkedChat) await load(false, id);
+        if (choosingLinkedChat) await load(id);
         else {
           const detail = await callers.get({ id });
           if (disposed) return;
@@ -383,7 +386,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         if (disposed) return;
         if (seed) setCurrent(detail);
         await enterChat(true, true, detail);
-      } else if (action === 'reload' || action === 'more' || action === 'retry-entry') { await load(action === 'more'); }
+      } else if (action === 'reload' || action === 'retry-entry') { await load(); }
       else if (action === 'save') await save();
       else if (action === 'review' && current) {
         if (dirty) await save();
@@ -417,7 +420,10 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         }
         if (disposed) return;
         // Nothing is left to save or finish, so leaving needs no confirmation.
+        const deletedId = current.work.id;
+        rememberMailWork(opts, deletedId, null);
         current = null; deleted = true; dirty = false; busy = false;
+        if (backToMailWork(opts, deletedId)) return;
         const list = serializeShellRoute('mail', 'work');
         if (opts.navigate) opts.navigate(list);
         else { const location = doc.defaultView?.location; if (location) location.hash = list; }
@@ -425,9 +431,13 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     } catch (caught) { if (!disposed) error = errorCopy(caught); }
     finally { if (!disposed) { busy = false; paint(actionFocus); } }
   };
-  const click = (event: Event): void => {
+  const click = (event: MouseEvent): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    if (id && plainWorkClick(event) && target.closest('[data-work-back]') && backToMailWork(opts, id)) {
+      event.preventDefault();
+      return;
+    }
     const control = target.closest<HTMLElement>('[data-work-action]');
     if (control) void run(control.dataset.workAction!, Number(control.dataset.index ?? -1), control.dataset.workFocus);
   };
@@ -466,6 +476,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     const turn = generation;
     void callers.get({ id }).then(value => {
       if (disposed || busy || loading || turn !== generation || current?.work.revision !== revision) return;
+      rememberMailWork(opts, id, value);
       if (value.work.revision !== revision) remoteChanged = true;
       else { current = value; }
       // Polling never replaces form controls or discards unsaved context.
@@ -474,9 +485,11 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         notice.textContent = updatesText(value);
         notice.toggleAttribute('data-work-stale', remoteChanged || (value.needs_review && value.work.brief !== null));
       }
-    }, () => {
+    }, caught => {
+      if (disposed || busy || loading || turn !== generation || current?.work.revision !== revision) return;
+      failedRead(caught);
       const notice = root.querySelector('[data-work-updates]');
-      if (!disposed && !busy && !loading && turn === generation && current?.work.revision === revision && notice) {
+      if (notice) {
         notice.textContent = 'Could not check for new mail. Use More actions to reload and try again.';
         notice.setAttribute('data-work-stale', '');
       }

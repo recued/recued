@@ -12,11 +12,11 @@ export const RUNTIME_SCHEMA = [
   {
     key: 'privacy.auto_pii_protection',
     section: 'Privacy',
-    label: 'Alias personal data before sending it to models',
+    label: 'Hide people from the AI in workflows',
     type: 'boolean',
     default: true,
     description:
-      'On by default. Recued rewrites recipes at dispatch so personal data — names, emails, phone numbers — is replaced with aliases before any model sees it, then restored in the result. Turn this off only to compare model behaviour with and without aliasing: while it is off, recipes send personal data to models UNALIASED, and recipe disclosures stop claiming auto-protection. The server prints a warning on every boot while it is off.',
+      'On by default. The AI in a workflow gets a stand-in for everybody in your contacts, and for every email address and link. You see the real ones in the result. Somebody Recued does not know can still be named to it. Turn this off only to compare answers: names, addresses and phone numbers then go to the AI as they are, and the server says so each time it starts.',
   },
   {
     // D-173 D10, built 2026-11-28 (the owner: "Build all four, with cleanup off by default"). A turned-away
@@ -379,6 +379,34 @@ export const RUNTIME_SCHEMA = [
     internal: true,
     description:
       'What the public listener serves at the bare root URL. "redirect" sends <handle>.recued.net visitors to app.recued.com (default); "serve_reception" serves the visitor-intake page; "serve_webclient" serves the embedded webclient; "not_found" closes the root with a 404.',
+  },
+  {
+    // The owner, 2026-12-25: loose by default, wherever a program runs, and tightened here. At the 60 of before, an app that a
+    // whole shop works in took ten seconds to show a change on the other screens (D-426 § 10). It is a number at all so that a
+    // program gone wild leaves Recued free for its owner: a call that reads one board takes it about 10 ms. ⛔ No "0 = no limit":
+    // the door says its limit with every answer, and a program that hears none keeps to the old pace.
+    key: 'mcp.calls_per_minute',
+    section: 'Network',
+    label: 'Calls a minute for each key over MCP',
+    type: 'number',
+    default: 600,
+    min: 1,
+    max: 1_000_000,
+    integer: true,
+    description:
+      'How many calls a minute a program may make over MCP with one key. One that asks more often is told to wait. A program that starts "recued --mcp" has no such limit. Changes apply without a restart.',
+  },
+  {
+    key: 'mcp.remote_calls_per_minute',
+    section: 'Network',
+    label: 'Calls a minute for each key over MCP, from other computers',
+    type: 'number',
+    default: 0,
+    min: 0,
+    max: 1_000_000,
+    integer: true,
+    description:
+      'A limit of their own for programs on other computers, and for those that reach Recued through a proxy or from outside its container. 0 (the default): "mcp.calls_per_minute" counts for them too. Changes apply without a restart.',
   },
 
   // ─── Scheduler ───────────────────────────────────────────────

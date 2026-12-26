@@ -448,6 +448,9 @@ describe('D-171 external-door HTTP MCP dispatch deps', () => {
     );
 
     expect(lastCapturedDeps().agentId).toBe('inbound_door-token-fallback');
+    // The owner's name for the app, for the audit note its calls leave (2026-12-24).
+    expect(record.label).not.toBe('');
+    expect(lastCapturedDeps().appName).toBe(record.label);
   });
 });
 
@@ -519,6 +522,23 @@ describe('D-171 external-door HTTP MCP bound-contract deps', () => {
 
     expect(lastCapturedDeps().boundContractId).toBe('ct_customer_1');
     expect(lastCapturedDeps().boundContractActive).toBe(true);
+  });
+
+  it('hands each call the recipes its key was granted, looked up by name: for a customer only those offered to AIs', async () => {
+    const recipeStore = {
+      get: (id: string) => ({ recipe_id: id, chat_exposed: id !== 'kept', metadata: { author: 'shop' } }),
+      getStored: () => ({ publisher_id: 'shop', source: 'pair-sync' }),
+    };
+    const record = makeInboundTokenRecord({ contract_id: 'ct_customer_1', grants: { 'shop/shown': true, 'shop/kept': true, 'shop/off': false } });
+    for (const [customers, granted] of [[[], ['shop/shown', 'shop/kept']], [[makeSellerCustomer({ contract_id: 'ct_customer_1' })], ['shop/shown']]] as const) {
+      const bundle = composeDefined({
+        executeDeps: makeExecuteDeps({ recipeStore, contractOverlay: { isContractLive: () => true } } as any),
+        inboundTokenStore: makeInboundTokenStore(vi.fn(() => record)),
+        sellerStore: makeSellerStore({ customers: [...customers] }),
+      });
+      await bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/call' }, INBOUND_BEARER);
+      expect(lastCapturedDeps().grantedRecipes()).toEqual(granted);
+    }
   });
 
   it('threads a customer usage hook for admitted seller customer tool calls', async () => {

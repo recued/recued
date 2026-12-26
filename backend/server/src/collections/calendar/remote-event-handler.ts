@@ -7,27 +7,28 @@ import {
 } from '@recued/contracts';
 import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import type { CalendarCollection } from './calendar-collection.js';
-import type { ProviderEventEditContext, ProviderEventPayload, ProviderOccurrenceTarget } from './provider.js';
+import { eventAlertsIn, type ProviderEventEditContext, type ProviderEventPayload, type ProviderOccurrenceTarget } from './provider.js';
 import {
   checkCalendarEventDeletion, deleteCalendarEvent, getCalendarEvent, refOf, updateCalendarEvent,
   validateCalendarEventPatch,
 } from './local-event-handler.js';
-import { normalizeCalendarMutationPatch } from './mutation-patch.js';
+import { changesOnlyAlert, normalizeCalendarMutationPatch } from './mutation-patch.js';
 import { callCalendarAdapter } from './errors.js';
 
 const fields: Array<keyof CalendarEventPatch> = ['summary', 'description', 'location', 'start_at', 'end_at', 'marked_private', 'alert_minutes'];
 /** Whether the event already says what the patch would write: a lost acknowledgement recovered as a read. The private
  *  marking and the one alert are read from the event as stored (`marked_private`, `reminders`).
- *  ⛔ Never from the snapshot the owner reviews (`CalendarEventDetails`): it carries neither, so read there "not private"
- *  and "no alert" always looked written, and taking a marking or an alert away was never sent to Google, Outlook or
- *  CalDAV (found live on Outlook, 2026-11-21, by D-407 slice 4a.2). */
-const calendarPatchApplied = (details: object, stored: Pick<CanonicalEvent, 'marked_private' | 'reminders'>, patch: CalendarEventPatch): boolean => {
+ *  ⛔ Never from the snapshot the owner reviews (`CalendarEventDetails`): it carries no marking (and carried no alert), so read
+ *  there "not private" and "no alert" always looked written, and taking a marking or an alert away was never sent to Google,
+ *  Outlook or CalDAV (found live on Outlook, 2026-11-21, by D-407 slice 4a.2). ⛔ And a Google event with its calendar's default
+ *  alert has none of its own: "no alert" there is a change (2026-12-24, it was never sent). */
+const calendarPatchApplied = (kind: string, details: object, stored: Pick<CanonicalEvent, 'marked_private' | 'reminders'>, patch: CalendarEventPatch): boolean => {
   const event = details as Record<string, unknown>;
   return Object.entries(patch).every(([key, value]) => {
     if (key === 'marked_private') return (stored.marked_private === true) === value;
     if (key === 'alert_minutes') {
-      const reminders = stored.reminders ?? [];
-      return value === null ? reminders.length === 0 : reminders.length === 1 && reminders[0]!.minutes === value;
+      const alerts = eventAlertsIn(kind, stored);
+      return value === null ? alerts?.length === 0 : alerts?.length === 1 && alerts[0] === value;
     }
     return event[key] === value;
   });
@@ -151,7 +152,7 @@ export const calendarEventEditView = (deps: CalendarDispatcherDeps, ref: Calenda
     ?? (!allowed.length ? 'This event does not allow these changes.' : undefined);
   const row = collection.table.get(ref.source_id)!.event;
   const occurrenceNotice = notifyEditGuests(context, row)
-    ? 'Google will be asked to notify existing guests.'
+    ? 'Google will be asked to notify existing guests, unless only the alert changes.'
     : 'Guest notification request is off for this save.';
   const editNotice = occurrence ? occurrenceNotice : context.edit_notice;
   const notices = [editNotice, !validZone && !base.event.is_all_day ? 'Date editing is unavailable for this event’s time zone.' : undefined].filter(Boolean);
@@ -220,6 +221,7 @@ export const updateOwnerCalendarEvent = async (
   }
   binding(deps, input, collection, input.expected_incarnation);
   const patch = validateCalendarEventPatch(before, input.patch);
+  if (patch.alert_minutes === 'usual') throw new RpcError('invalid_args', 'Choose this event’s own alert, or None. Its calendar sends it.', 400);
   const denied = writeReason(deps, input, collection);
   if (denied) throw new RpcError('forbidden', denied, 403);
   let pending = ownerCalendarWrites.get(collection);
@@ -238,7 +240,7 @@ export const updateOwnerCalendarEvent = async (
     }
     review?.check(fresh.view);
     // Recover a lost acknowledgement as a read, without notifying guests again.
-    if (calendarPatchApplied(fresh.view.event, row.event, patch)) return fresh.view;
+    if (calendarPatchApplied(collection.provider.kind, fresh.view.event, row.event, patch)) return fresh.view;
     if (before.resource_version !== input.expected_version || fresh.view.resource_version !== input.expected_version) changed();
     if (!fresh.view.editable && fresh.view.occurrence_edit !== 'allowed') throw new RpcError('forbidden', fresh.view.read_only_reason!, 403);
     if (Object.keys(patch).some(key => !fresh.view.editable_fields?.includes(key as keyof CalendarEventPatch))) {
@@ -255,7 +257,7 @@ export const updateOwnerCalendarEvent = async (
     const received = await callCalendarAdapter(input.slug, 'calendar-update', () => collection.provider.updateEvent({
       calendar_id: before.event.calendar_id, source_id: input.source_id,
       expected_etag: fresh.context!.payload.etag, before_send: beforeProviderSend,
-      notify_attendees: notifyEditGuests(fresh.context!, row.event),
+      notify_attendees: !changesOnlyAlert(patch) && notifyEditGuests(fresh.context!, row.event),
       patch: normalizeCalendarMutationPatch(patch, row.event), scope: 'this_instance',
     })).catch(updateError);
     // An event PATCH response has no hosting-calendar display name. Keep the

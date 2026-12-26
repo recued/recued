@@ -14,8 +14,9 @@
  *    its learning, its limits and Auto say (`gridAdmission`). It goes from the mailbox the setting names, to the client's
  *    email on the invoice, under one reconciliation id per reminder, so it never goes twice. The first opens the
  *    invoice's thread; the rest answer the one before.
- *  - **Its thread.** A reminder's own email landing back in the mailbox moves its case to that email's thread
- *    (`landed`), so the client's reply lands in the case, where the AI reads and answers it.
+ *  - **Its thread.** A reminder that went moves its case to its email's thread, as the send names it
+ *    (`reminder-thread.ts`), so the client's reply lands in the case, where the AI reads and answers it. Its own copy
+ *    landing back in the mailbox (`landed`) does the same where a send named none.
  *  - **Held.** While the automation is paused or off, has no model (a reply could not be read, so no reminder may go
  *    past one), or its mailbox cannot send or is not one it reads, a timer waits and is looked at again; nothing is
  *    decided.
@@ -23,7 +24,7 @@
  *  Spec: D-410 §7.5, §12 (slice 12b). */
 import {
   AI_AUTOMATION_INVOICE_ASK_KIND, AI_AUTOMATION_INVOICE_ASK_OPTIONS, AI_AUTOMATION_PAYMENT_REMIND,
-  AI_AUTOMATION_PAYMENT_REMINDER_ATOM, aiAutomationAiLine, aiAutomationAskRows, aiAutomationInvoiceAskMessage, aiAutomationInvoiceKey,
+  AI_AUTOMATION_PAYMENT_REMINDER_ATOM, aiAutomationSentLine, aiAutomationAskRows, aiAutomationInvoiceAskMessage, aiAutomationInvoiceKey,
   aiAutomationInvoiceOf,
   aiAutomationInvoiceClientOf, aiAutomationInvoiceNotice, aiAutomationInvoiceOwes, aiAutomationLearnKeyHash, aiAutomationLimits,
   aiAutomationListHas, aiAutomationOf, aiAutomationOrderWithdrawnNote, aiAutomationPastLimit, aiAutomationPaymentReminderCall,
@@ -39,12 +40,12 @@ import {
 import { planApproval } from '@recued/gateway';
 
 import type { MailSendInput, MailSendResult } from '../collections/mail/mail-collection.js';
-import { mailChatAnswerReferences } from '../mail-chat-door/answers.js';
 import { INVOICE_BOOK_OWNER, type RecordsStore } from '../records/store.js';
 import { mailThreadLinkKey } from '../storage/mail-work-store.js';
 import type { AiAutomationCase, AiAutomationCaseDetails, AiAutomationStore } from './ai-automation-store.js';
 import { approvalCellAllows } from './approval-cell.js';
 import { aiAutomationReplyReconciliationId, isAiAutomationReplyReconciliationId } from './case-reply.js';
+import { reminderAnswers, reminderParentOf, reminderSentOf } from './reminder-thread.js';
 
 /** A mail automation's dish, as its reminders read it: its settings as stored, read through
  *  `switchedOverAiAutomation`. */
@@ -71,6 +72,7 @@ export interface InvoiceReminderMail {
 }
 
 export interface InvoiceRemindersDeps {
+  readonly claims?: import('./invoice-claims.js').InvoiceClaims;
   readonly store: Pick<AiAutomationStore,
     'requireReapproval' | 'clearReapproval' | 'reapproval' |
     'caseById' | 'caseByThread' | 'details' | 'step' | 'logAction' | 'settleAction' | 'waitingAsks' | 'noteAsk' | 'actionsOfCase'
@@ -164,6 +166,8 @@ export const AI_AUTOMATION_INVOICE_FOLLOWED_UP = 'its invoice has a payment foll
 export const AI_AUTOMATION_INVOICE_NOTHING_OWED_RECHECK_MS = 60 * 60_000;
 
 export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): AiAutomationInvoiceReminders => {
+  const { claims } = deps;
+  claims?.connect(deps);
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (() => undefined);
 
@@ -195,6 +199,9 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
   };
   const settingsOf = (dish: InvoiceReminderDish | undefined): DishAiAutomation | undefined =>
     dish === undefined ? undefined : switchedOverAiAutomation(dish);
+
+  const settingsFor = (dish: InvoiceReminderDish | undefined,id:string):DishAiAutomation|undefined =>
+    claims ? claims.settings(id,settingsOf(dish)) : settingsOf(dish);
 
   /** The automation that reminds, with its settings and the mailbox its reminders go from. */
   const reminding = (): { readonly dish: InvoiceReminderDish; readonly settings: DishAiAutomation; readonly from: string } | undefined => {
@@ -364,10 +371,9 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     held: AiAutomationCase, settings: DishAiAutomation, facts: AiAutomationInvoiceFacts, reminder: number,
     details: AiAutomationCaseDetails,
   ): AiAutomationPreparedCall => {
-    const aiLine = aiAutomationAiLine(settings);
+    const aiLine = aiAutomationSentLine(settings);
     return aiAutomationPaymentReminderCall({
       facts, reminder, from: settings.reminds_invoices!.from,
-      ...(settings.voice?.speaks_for !== undefined ? { voice: settings.voice.speaks_for } : {}),
       ...(aiLine !== undefined ? { ai_line: aiLine } : {}),
       // Its earlier reminders went to the client the case opened with: a client changed since asks every time.
       ...(held.life.playbook === 'getting_paid' && held.life.reminders > 0 ? { sent_to: details.sender } : {}),
@@ -390,7 +396,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     if (held === null || held.life.playbook !== 'getting_paid' || held.life.closed || held.life.handed_over
       || !held.life.reminded || held.life.slot !== reminder) return;
     const dish = deps.dishById(held.dish_id);
-    const settings = settingsOf(dish);
+    const settings = settingsFor(dish,case_id);
     if (details === null || dish === undefined || settings?.reminds_invoices === undefined || heldBack(dish, settings) !== undefined) {
       deps.store.deferTimer(case_id, now() + AI_AUTOMATION_INVOICE_HELD_RECHECK_MS, { send: 'invoice', reminder });
       deps.timersChanged?.();
@@ -411,8 +417,9 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
       source, op: AI_AUTOMATION_PAYMENT_REMIND, risk: 'write', args: call.args, terms: call.terms, base: ASK,
       ...(call.send_rule !== undefined ? { sendRule: call.send_rule } : {}),
       ...(pastLimit !== undefined ? { pastLimit } : {}),
-      ...(reapproval ? { ownerAlwaysAsks: 'The previous approval could not be used. Review the reminder again.' } : {}),
-      learning: learnReminder(dish.dish_id, source),
+      ...(claims?.forCase(case_id) ? { ownerAlwaysAsks:'Review each selected invoice reminder.' }
+        : reapproval ? { ownerAlwaysAsks: 'The previous approval could not be used. Review the reminder again.' } : {}),
+      ...(!claims?.forCase(case_id) && {learning: learnReminder(dish.dish_id, source)}),
     });
     if (decision?.grid === undefined) return;
     const logged = deps.store.logAction({
@@ -460,21 +467,25 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     details: AiAutomationCaseDetails, options: { readonly unreviewed: boolean; readonly action_id?: string },
   ): Promise<void> => {
     const args = call.args as { readonly to: string; readonly from: string; readonly subject: string; readonly body: string; readonly reminder: number };
-    const parent = details.reminder_mail === undefined ? null : deps.readMail(details.reminder_mail);
+    const parent = reminderParentOf(details, deps.readMail);
     const reconciliation_id = aiAutomationReplyReconciliationId(case_id, call.settles);
     let sent: MailSendResult;
     try {
       sent = await deps.sendMail(args.from, {
         to: [args.to],
         subject: args.subject,
-        body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationAiLine(settings)),
+        body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationSentLine(settings)),
         ...(options.unreviewed ? { automatic: true } : {}),
-        ...(parent?.rfc_message_id !== undefined
-          ? { in_reply_to: `<${parent.rfc_message_id}>`,
-            references: mailChatAnswerReferences(parent.in_reply_to !== undefined ? [parent.in_reply_to] : [], parent.rfc_message_id) }
-          : {}),
-        ...(details.thread_id !== null ? { thread_id: details.thread_id } : {}),
+        ...reminderAnswers(details, parent, args.from),
         reconciliation_id,
+        ...(claims?.forCase(case_id) && { before_dispatch: () => {
+          const current = deps.store.caseById(case_id);
+          const dish = current && deps.dishById(current.dish_id);
+          if (options.unreviewed || !current || current.life.playbook !== 'getting_paid' || current.life.closed
+            || current.life.handed_over || !current.life.reminded || current.life.slot !== args.reminder
+            || !dish || !settingsFor(dish,case_id) || heldBack(dish,settingsFor(dish,case_id)) !== undefined)
+            throw new Error('This invoice approval changed before dispatch.');
+        }}),
       });
     } catch (error) {
       // ⛔ "Not sent" only on proof (D-207): no claim, the provider's refusal, or the owner's word. Either way the owner is
@@ -488,6 +499,13 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
         : `its reminder ${String(args.reminder)} may have gone, and Recued could not tell: look in the mailbox's sent mail`
           + ' before you send it again');
       return;
+    }
+    // Its thread, from the send itself: its copy may never land here, and the client's answer must be heard either way.
+    const went = reminderSentOf(args.from, sent, parent);
+    if (went !== undefined) {
+      try { await deps.store.reminderLanded(case_id, went); } catch (error) {
+        log('ai automation: a payment reminder\'s thread was not kept', { case_id, error: error instanceof Error ? error.name : 'error' });
+      }
     }
     const after = deps.store.caseById(case_id);
     if (after !== null && after.life.playbook === 'getting_paid' && after.life.reminded === true && after.life.slot === args.reminder) {
@@ -522,7 +540,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     const held = deps.store.caseById(case_id);
     if (held === null || held.life.playbook !== 'getting_paid' || held.life.closed) return 'settled';
     const dish = deps.dishById(held.dish_id);
-    const settings = settingsOf(dish);
+    const settings = settingsFor(dish,case_id);
     const holding = heldBack(dish, settings);
     const wait = (why: string, ms = AI_AUTOMATION_INVOICE_HELD_RECHECK_MS): 'held' => {
       deps.store.deferTimer(case_id, now() + ms);
@@ -541,7 +559,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     if (facts === 'unreadable') return wait('its book cannot be read');
     if (facts === null) return 'settled';
     const latest = deps.dishById(held.dish_id);
-    const hold = heldBack(latest, settingsOf(latest));
+    const hold = heldBack(latest, settingsFor(latest,case_id));
     if (hold !== undefined) return wait(hold);
     const current = deps.store.caseById(case_id);
     if (current === null || current.life.playbook !== 'getting_paid' || current.life.closed || current.life.handed_over) return 'settled';
@@ -560,7 +578,8 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     if (!aiAutomationInvoiceOwes(facts)) return wait('its invoice owes nothing now', AI_AUTOMATION_INVOICE_NOTHING_OWED_RECHECK_MS);
     // Its due date taken off the invoice: a reminder has no date to say until it has one again.
     if (facts.due_on === undefined) return wait('its invoice has no due date', AI_AUTOMATION_INVOICE_NOTHING_OWED_RECHECK_MS);
-    const stepped = await stepCase(case_id, { kind: 'timer', at: now() }, facts);
+    const stepped = await stepCase(case_id, { kind: 'timer', at: now(),
+      ...(claims?.forCase(case_id) && {remaining_invoice_slots_only:true}) }, facts);
     const after = deps.store.caseById(case_id);
     if (stepped === null || after === null || after.life.playbook !== 'getting_paid') return 'settled';
     if (stepped.effects.includes('remind')) {
@@ -591,7 +610,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     const logged = deps.store.waitingAsks(payload.case_id).find((action) => action.action_id === payload.action_id);
     if (held === null || logged?.tool_name !== AI_AUTOMATION_PAYMENT_REMIND || held.life.playbook !== 'getting_paid') return;
     const initial = deps.dishById(held.dish_id);
-    const before = settingsOf(initial);
+    const before = settingsFor(initial,payload.case_id);
     if (before?.reminds_invoices === undefined) {
       deps.store.settleAction(payload.action_id, 'withdrawn');
       return;
@@ -618,7 +637,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     const current = deps.store.caseById(payload.case_id);
     if (current === null || current.life.playbook !== 'getting_paid' || current.life.closed) return;
     const dish = deps.dishById(current.dish_id);
-    const settings = settingsOf(dish);
+    const settings = settingsFor(dish,payload.case_id);
     if (current.life.handed_over || !current.life.reminded || current.life.slot !== payload.reminder
       || settings?.reminds_invoices === undefined || clientOf(facts, settings) === undefined) {
       deps.store.settleAction(payload.action_id, 'withdrawn');
@@ -657,7 +676,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     if (!deps.store.settleAction(payload.action_id, 'approved')) return;
     // Approved as it was asked: it teaches its key, where its cell is Ask until learned (ruling 24).
     try {
-      const learned = deps.store.teach(payload.action_id);
+      const learned = claims?.forCase(payload.case_id) ? [] : deps.store.teach(payload.action_id);
       if (learned.length > 0) log('ai automation learned', { case_id: payload.case_id, action_id: payload.action_id, keys: learned.length });
     } catch (error) {
       log('ai automation learning was not kept', { action_id: payload.action_id, error: error instanceof Error ? error.message : String(error) });
@@ -671,7 +690,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     const held = deps.store.caseById(case_id);
     if (held === null || held.life.playbook !== 'getting_paid' || held.life.closed) return;
     const dish = deps.dishById(held.dish_id);
-    const settings = settingsOf(dish);
+    const settings = settingsFor(dish,case_id);
     if (dish === undefined || (settings !== undefined && settings.reminds_invoices === undefined)) {
       if (deps.store.closeUnworked(case_id) !== null) await withdrawWaiting(case_id, 'its reminders are off');
       return;
@@ -688,6 +707,7 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
 
   const sweep = async (): Promise<void> => {
     for (const open of deps.store.openGettingPaidCases()) await inLane(open.case_id, () => followOne(open.case_id), undefined);
+    await claims?.drain();
     const chosen = reminding();
     if (chosen === undefined) return;
     let invoices: readonly AiAutomationInvoiceFacts[];
@@ -701,11 +721,12 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     for (const facts of invoices) {
       if (facts.status !== 'open' || facts.due_on === undefined || !aiAutomationInvoiceOwes(facts)) continue;
       const client = clientOf(facts, chosen.settings);
-      if (client === undefined || deps.store.gettingPaidCaseOf(facts.invoice_key) !== null) continue;
+      if (client === undefined || claims?.claimed(facts.invoice_key) || deps.store.gettingPaidCaseOf(facts.invoice_key) !== null) continue;
       if (followedUpInCustomerJobs(facts.invoice_key) !== false) continue;
       const zone = timeZone();
       const result = await deps.store.openGettingPaidCase({
         dish_id: chosen.dish.dish_id, invoice_key: facts.invoice_key, sender: client, slug: chosen.from, due_on: facts.due_on,
+        reserve: () => !claims?.claimed(facts.invoice_key) && followedUpInCustomerJobs(facts.invoice_key) === false,
         ...(zone !== undefined ? { time_zone: zone } : {}),
       });
       if (result?.opened === true) {

@@ -14,6 +14,7 @@
  *  call time so the next stopAll picks up the rebuilt handle without
  *  the registry needing a re-register. */
 
+import { settlePastSundays } from '../../../../schedule-past-sundays.js';
 import { createScheduler, type SchedulerHandle } from '../../../../scheduler.js';
 import type { SchedulerBootContext, SchedulerSlot } from '../registry.js';
 
@@ -32,6 +33,9 @@ export const bootCronScheduler = (
 
   let handle: SchedulerHandle | undefined;
   const start = (): void => {
+    // Before the first tick, which would run the last Sunday late. Its failure stops no schedule.
+    try { settlePastSundays(scheduleStore, Date.now(), ctx.serverTimeZone?.()); }
+    catch (error) { console.error('[scheduler] past Sundays were not settled; a schedule that writes Sunday as 7 may run once for the last one', error); }
     handle = createScheduler({
       store: scheduleStore,
       ...(ctx.promptScheduleTick ? { promptScheduleTick: ctx.promptScheduleTick } : {}),

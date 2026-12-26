@@ -4,10 +4,9 @@
  *  Plugs into `RotationEngineOptions.tls` so `engine.renewTls(...)`
  *  (operator `tls.renew` rpc + housekeeping `tls-cert-renewal` task)
  *  reaches a real production path rather than the boot-time
- *  `key_not_loaded` default. The adapter resolves the canonical
- *  `tls_domains` row matching the address `selectServerUrl` will pick
- *  for paired clients (shared with `./pairing/address-hint-resolver.ts`
- *  so the cert source + the renewal hook never disagree on which row
+ *  `key_not_loaded` default. The adapter resolves the `tls_domains` row
+ *  of the address its hints name (in production the Pro name; same hints
+ *  and resolver as the cert source, so the two never disagree on which row
  *  to operate on), then delegates the actual issuance to the injected
  *  `renewer`.
  *
@@ -97,12 +96,14 @@ export interface DomainBackedTlsRenewalHookOptions {
    *  Defaults to every source. Housekeeping production wiring pins
    *  `['pro_acme']` so BYO certs don't get sent to the ACME renewer. */
   sources?: ReadonlyArray<TLSDomainCertSource>;
+  /** Told of every renewal, for what else keeps the certificate's date. */
+  onRenewed?: (renewed: { hostname: string; fingerprint: string; expires_at: number }) => void;
 }
 
 export const createDomainBackedTlsRenewalHook = (
   options: DomainBackedTlsRenewalHookOptions,
 ): TlsRenewalHook => {
-  const { readHints, store, renewer, sources } = options;
+  const { readHints, store, renewer, sources, onRenewed } = options;
   return {
     async renew() {
       // No renewer wired → return `helper_unavailable` ahead of the
@@ -130,6 +131,14 @@ export const createDomainBackedTlsRenewalHook = (
       const result = await renewer.renewDomain({ domain: row.domain });
       if (!result.ok) {
         return { ok: false, reason: result.reason };
+      }
+      try {
+        onRenewed?.({
+          hostname: row.domain, fingerprint: result.new_fingerprint, expires_at: result.cert_expires_at,
+        });
+      } catch (err) {
+        // The certificate is stored and served; only a copy of its date is old.
+        console.warn(`[tls-renewal] ${row.domain}: the name still shows the old date`, err);
       }
       return {
         ok: true,

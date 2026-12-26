@@ -5,19 +5,43 @@ const PRIVACY = '[data-recued-settings-section="privacy"]';
 export const PRIVACY_WORKSPACE_STYLES = `
 ${PRIVACY} {
   --wc-control-h: 40px;
+  padding-block-start: 8px;
   min-width: 0;
-  gap: 16px;
+  gap: 12px;
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 ${PRIVACY} :where(*) { box-sizing: border-box; min-width: 0; }
+${PRIVACY}:focus-visible { outline: none; }
+${PRIVACY}:focus-visible > h2 {
+  padding-inline-start: 10px;
+  box-shadow: inset 3px 0 var(--accent);
+}
 ${PRIVACY} > h2 {
   margin: 0;
   font-size: 20px;
   line-height: 1.25;
   font-weight: 600;
 }
+${PRIVACY} > h3, ${PRIVACY} [data-last-time] > h3 {
+  margin: 8px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+${PRIVACY} .privacy-jumps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  margin-block: -6px;
+  align-items: center;
+}
+${PRIVACY} .privacy-jumps a {
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+${PRIVACY} .privacy-jumps a:hover { text-decoration: underline; }
 ${PRIVACY} .privacy-intro {
   gap: 10px;
   max-width: 76ch;
@@ -60,7 +84,7 @@ ${PRIVACY} > div:not(.privacy-intro) {
   background: var(--surface);
 }
 ${PRIVACY} > div > h3 {
-  margin: 0 0 16px;
+  margin: 0 0 8px;
   font-size: 16px;
   line-height: 1.4;
   font-weight: 600;
@@ -153,11 +177,22 @@ ${PRIVACY} [data-recued-settings-privacy-transparency] > a {
   margin-top: 12px;
   padding-block: 8px;
 }
-${PRIVACY} :is([data-recued-learning-cases], [data-recued-learning-flows]) {
+${PRIVACY} [data-recued-settings-privacy-learning] { container: learning / inline-size; }
+${PRIVACY} .learning-links a {
+  justify-content: center;
+  padding: 6px 10px;
+  font-weight: 600;
+  background: var(--accent-weak);
+  border: 1px solid transparent;
+  border-radius: var(--wc-radius, 9px);
+  text-decoration: none;
+}
+${PRIVACY} .learning-links a:hover { border-color: var(--accent); }
+${PRIVACY} :is([data-recued-learning-cases], [data-recued-learning-steps], [data-recued-learning-requests]) {
   display: grid;
   gap: 12px;
 }
-${PRIVACY} :is([data-recued-learning-cases] > h4, [data-last-time] > h4) {
+${PRIVACY} [data-recued-learning-cases] h4 {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
@@ -169,14 +204,31 @@ ${PRIVACY} [data-recued-learning-panel] .learning-case {
   background: var(--bg);
   border-radius: var(--wc-radius, 9px);
 }
+${PRIVACY} .learning-actions:empty, ${PRIVACY} .privacy-last-time:empty { display: none; }
+${PRIVACY} .learning-case .learning-actions button { width: auto; padding-inline: 10px; }
+${PRIVACY} .learning-review {
+  border-inline-start: 3px solid var(--danger);
+  font-weight: 500;
+}
+${PRIVACY} .learning-editor { border-color: var(--accent); }
+${PRIVACY} .learning-editor textarea { background: var(--bg); }
+${PRIVACY} .learning-editor button { justify-self: stretch; }
+${PRIVACY} .learning-case .rx-btn-danger { color: color-mix(in srgb, var(--danger) 80%, var(--fg)); }
+${PRIVACY} :is([data-recued-learning-requests],[data-recued-learning-steps]) { scroll-margin-top: 12px; }
+@container learning (min-width: 580px) {
+  ${PRIVACY} .learning-case:has(> .learning-editor) {
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    align-items: start;
+    column-gap: 16px;
+  }
+}
+${PRIVACY} .privacy-local p { margin: 0 0 12px; color: var(--fg-muted); }
 ${PRIVACY} [data-last-time] {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 12px;
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--border);
+  margin: 0;
 }
 ${PRIVACY} [data-last-time] > :not(button) {
   box-sizing: border-box;
@@ -229,6 +281,10 @@ ${PRIVACY} :is([data-last-time-message]:empty, [hidden]) { display: none; }
 @media (max-width: 640px) {
   ${PRIVACY} { --wc-control-h: 44px; }
   ${PRIVACY} button { width: 100%; justify-self: stretch; }
+  ${PRIVACY} .privacy-jumps { gap: 0 12px; }
+  ${PRIVACY} .learning-links { grid-template-columns: 1fr 1fr; }
+  ${PRIVACY} .learning-links a { padding-inline: 6px; font-size: 12px; text-align: center; }
+  ${PRIVACY} .learning-review, ${PRIVACY} .learning-editor { padding: 9px; }
   ${PRIVACY} [data-last-time] button { flex: 0 1 100%; }
   ${PRIVACY} .clear-this-browser-actions { width: 100%; }
   ${PRIVACY} [data-recued-clear-this-browser-panel] { padding: 12px; }

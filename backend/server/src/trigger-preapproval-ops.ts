@@ -33,6 +33,7 @@ import {
   isRiskTier,
   aiDecidedWriteSteps,
   aiWrittenArgsOfStep,
+  eventPickedArgsOfStep,
   ownerOnlyWriteSteps,
   kernelOpForBackingSlug,
   kernelOpReach,
@@ -48,6 +49,7 @@ import {
   stripCorePrefix,
   termsAStepMayCall,
   triggerPreapprovalHasDoor,
+  type CarryOptions,
   type IngredientManifest,
   type OwnerOverridePolicy,
   type RecipeDefinition,
@@ -130,7 +132,7 @@ const lowered = (
 };
 
 /** Each step as a run lowers it, by step id; a step that does not lower is absent. */
-const concreteSteps = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Map<string, Record<string, unknown>> => {
+export const concreteSteps = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Map<string, Record<string, unknown>> => {
   const steps = new Map<string, Record<string, unknown>>();
   const packs = deps.packs ?? new Map();
   for (const where of ['trigger_steps', 'prefetch_steps', 'steps'] as const) {
@@ -177,6 +179,25 @@ const firstSentence = (text: unknown): string | undefined => {
   return sentence !== undefined && sentence !== '' ? sentence : undefined;
 };
 
+const aOrAn = (noun: string): string => `${/^(?:[aeio]|u(?!ni|s))/iu.test(noun) ? 'an' : 'a'} ${noun}`;
+/** What a Records pack's operation does is said for the AI that calls it, most often by a generator
+ *  (`scripts/lib/records-operation-description.mjs`): "Change a invoice's owner-set fields under a CAS check". Its owner
+ *  reads "Change an invoice". */
+const RECORDS_SAID: readonly (readonly [RegExp, (one: string) => string])[] = [
+  [/^Create one (.+) row$/u, (one) => `Add ${aOrAn(one)}`],
+  [/^Create one (.+) row or update it in place when it already exists$/u, (one) => `Add ${aOrAn(one)}, or change the one there is`],
+  [/^Change a (.+)'s owner-set fields under a CAS check$/u, (one) => `Change ${aOrAn(one)}`],
+  [/^Remove one (.+) row$/u, (one) => `Delete ${aOrAn(one)}`],
+  [/^Apply up to 100 declared (.+) writes in ONE transaction, all or none$/u, (one) => `Save up to 100 ${one} changes at once`],
+];
+const forOwner = (sentence: string): string => {
+  for (const [said, words] of RECORDS_SAID) {
+    const one = said.exec(sentence)?.[1];
+    if (one !== undefined) return words(one.replaceAll('_', ' '));
+  }
+  return sentence.replace("'s owner-set fields", '').replace(/,? under a CAS check/u, '').replace(' in ONE transaction, all or none', ' at once');
+};
+
 /** What an op does, in the owner's words. Recued's own op is named as its switch is on the
  *  Contracts page (`grantSwitchText`, "Save a value"): its manifest's description is written for
  *  the AI that calls it ("Persist a value under a shared.* (cache tier, LRU+TTL) or data.shared.* …
@@ -185,7 +206,8 @@ const firstSentence = (text: unknown): string | undefined => {
  *  name. */
 const opLabel = (op: string, said: unknown): string => {
   const kernel = kernelOpForBackingSlug(op);
-  return (kernel !== undefined ? grantSwitchText(kernel)?.title : undefined) ?? firstSentence(said) ?? op;
+  const sentence = firstSentence(said);
+  return (kernel !== undefined ? grantSwitchText(kernel)?.title : undefined) ?? (sentence === undefined ? op : forOwner(sentence));
 };
 
 /** D-177 N.15 (§N.15.6 ruling 3) — what a gate's held call does, in the owner's words (`opLabel`),
@@ -239,12 +261,15 @@ export const recipeStepWrites = (
   recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps,
   /** D-409 ruling 8 — the trigger is the owner's automation (`ownerAutomationTrigger`): a write only the owner
    *  sees, whose record no AI step picks, runs without asking there, so there is nothing to allow and it is left
-   *  out. A door's trigger (a webhook, a form) runs as an outsider, where it still asks. */
-  options: { readonly automation?: boolean } = {},
+   *  out. A door's trigger (a webhook, a form) runs as an outsider, where it still asks. D-348 A10, D-416 — `event`:
+   *  the trigger's pattern, so a write whose record the words of what started it pick asks, and is offered. */
+  options: { readonly automation?: boolean; readonly event?: string } = {},
 ): TriggerPreapprovalChoiceWrite[] => {
   const writes: TriggerPreapprovalChoiceWrite[] = [];
   const seen = new Set<string>();
-  const free = options.automation === true ? recipeOwnerOnlyWrites(recipe, deps) : new Set<string>();
+  const free = options.automation === true
+    ? recipeOwnerOnlyWrites(recipe, deps, options.event !== undefined ? { event: options.event } : undefined)
+    : new Set<string>();
   // D-409 slice 4 — whom each reaches, said beside it.
   const recipientsOf = recipeWriteRecipients(recipe, deps);
   const withRecipients = (write: TriggerPreapprovalChoiceWrite): TriggerPreapprovalChoiceWrite => {
@@ -314,8 +339,24 @@ export const recipeStepWrites = (
  *  reaches. A recipe that sends one op in two steps reaches both steps' people. A send that names no one (a post to
  *  the owner's own notification address) is absent. */
 export const recipeWriteRecipients = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Map<string, WriteRecipients> => {
-  const writeOf = stepWriteOf(recipe, deps);
   const ops = recipeStepOps(recipe, deps);
+  const byOp = new Map<string, WriteRecipients>();
+  for (const [id, recipients] of recipeStepRecipients(recipe, deps)) {
+    const op = ops.get(id);
+    if (op === undefined) continue;
+    const before = byOp.get(op);
+    byOp.set(op, before === undefined ? recipients : mergeWriteRecipients(before, recipients));
+  }
+  return byOp;
+};
+
+/** D-402 ruling 19 — the same, by the step that sends. `settled` holds a step's arguments with the run's settings put
+ *  in, for a question asked once they are known: its `{{config.to}}` then reads as the address, not "the people in its
+ *  settings". */
+export const recipeStepRecipients = (
+  recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps, settled: ReadonlyMap<string, unknown> = new Map(),
+): Map<string, WriteRecipients> => {
+  const writeOf = stepWriteOf(recipe, deps);
   const concrete = concreteSteps(recipe, deps);
   const reads = new Set<string>();
   const untraced = new Set<string>();
@@ -337,18 +378,20 @@ export const recipeWriteRecipients = (recipe: RecipeDefinition, deps: TriggerPre
       else if (isOutboundSendSlug(slug)) reaching.push(id);
     }
   }
-  const byOp = new Map<string, WriteRecipients>();
-  if (reaching.length === 0) return byOp;
+  const byStep = new Map<string, WriteRecipients>();
+  if (reaching.length === 0) return byStep;
   const aiSteps = new Set(recipeAiSteps(recipe, deps).filter((id) => !untraced.has(id)));
   const sources = stepRecipientSources(recipe, aiSteps, reads, untraced);
+  const withSettings = (steps: readonly unknown[] | undefined, id: string): unknown[] => (steps ?? []).map((step) => {
+    const own = step as { id?: unknown; args?: unknown };
+    return own?.id !== id || !settled.has(id) ? step : { ...own, [own.args !== undefined ? 'args' : 'input']: settled.get(id) };
+  });
   for (const id of reaching) {
-    const op = ops.get(id);
-    const recipients = op === undefined ? undefined : writeRecipients(recipe, id, sources);
-    if (op === undefined || recipients === undefined) continue;
-    const before = byOp.get(op);
-    byOp.set(op, before === undefined ? recipients : mergeWriteRecipients(before, recipients));
+    const recipients = writeRecipients({ trigger_steps: withSettings(recipe.trigger_steps, id),
+      prefetch_steps: withSettings(recipe.prefetch_steps, id), steps: withSettings(recipe.steps, id) }, id, sources);
+    if (recipients !== undefined) byStep.set(id, recipients);
   }
-  return byOp;
+  return byStep;
 };
 
 /** D-409 slice 4 — what a pre-approval says about whom it reaches: each write it covers that names anyone, in the
@@ -467,7 +510,9 @@ export const triggerPreapprovalOfferFor = (input: {
   if (op === undefined) return undefined;
   // D-409 slice 4 — whom it reaches: every write a trigger's "Always allow" covers (D-402 ruling 10), or, for a
   // recipe a scheduled prompt started, this one.
-  const writes = recipeStepWrites(input.recipe, input.deps, { automation: ownerAutomationTrigger(run.trigger.kind) })
+  const writes = recipeStepWrites(input.recipe, input.deps, {
+    automation: ownerAutomationTrigger(run.trigger.kind), ...(run.event !== undefined ? { event: run.event } : {}),
+  })
     .filter((write) => write.offerable && (run.prompt_sha256 === undefined || write.op === op));
   const reach = recipeReachOf(writes);
   return {
@@ -495,9 +540,40 @@ export const recipeAiDecidedWrites = (recipe: RecipeDefinition, deps: TriggerPre
 };
 
 /** D-409 ruling 8 — the steps whose write only the owner sees and whose record no AI step picks: in the owner's
-  *  automation they run without asking (`ownerOnlyWriteSteps`). */
-export const recipeOwnerOnlyWrites = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Set<string> =>
-  ownerOnlyWriteSteps(recipe, new Set(recipeAiSteps(recipe, deps)), stepWriteOf(recipe, deps));
+  *  automation they run without asking (`ownerOnlyWriteSteps`). D-348 A10, D-416 — `options.event`, a run an
+  *  event starts: nor the words of what started it, nor what a step read from it. */
+export const recipeOwnerOnlyWrites = (
+  recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps, options?: CarryOptions,
+): Set<string> =>
+  ownerOnlyWriteSteps(recipe, new Set(recipeAiSteps(recipe, deps)), stepWriteOf(recipe, deps), options);
+
+/** D-348 A10, D-416 — the arguments the words of what started a run picked, for one held step of a run `event`
+ *  started, when only they made it ask: a write only the owner sees, free in the owner's automation but for them. Its
+ *  ask says so and its card shows each one. None otherwise. */
+export const recipeEventPickedArgs = (
+  recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps, stepId: string, event: string,
+): { readonly keys: readonly string[]; readonly all: boolean } => {
+  const none = { keys: [], all: false };
+  if (!recipeOwnerOnlyWrites(recipe, deps).has(stepId)) return none;
+  if (recipeOwnerOnlyWrites(recipe, deps, { event }).has(stepId)) return none;
+  return eventPickedArgsOfStep(recipe, stepId, event, stepWriteOf(recipe, deps));
+};
+
+/** D-348 §8 slice 2 — the ops that ask in a run `event` starts only because the words of what started it pick their
+ *  record (A10, D-416): free in the owner's automation otherwise. Path 1's offer gives them that reason. */
+export const recipeEventPickedOps = (
+  recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps, event: string,
+): Set<string> => {
+  const plain = recipeOwnerOnlyWrites(recipe, deps);
+  const started = recipeOwnerOnlyWrites(recipe, deps, { event });
+  const ops = new Set<string>();
+  for (const [id, step] of concreteSteps(recipe, deps)) {
+    if (!plain.has(id) || started.has(id)) continue;
+    const op = opOfConcreteStep(step, deps);
+    if (op !== undefined) ops.add(op);
+  }
+  return ops;
+};
 
 /** D-409 slice 2 — the arguments of one step's action an AI step's output reaches, for its ask and its card
  *  (`aiWrittenArgsOfStep`); `all` when its whole argument object is one. None for a recipe that asks no AI. */

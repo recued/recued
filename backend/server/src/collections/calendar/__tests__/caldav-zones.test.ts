@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { ProviderPollScheduler } from '../../draining-interval.js';
 import type { HttpFetcher } from '../../mail/oauth.js';
 import {
   createCalDavProvider,
@@ -25,7 +26,7 @@ import {
   type CalDavEtagStore,
   type CalDavProviderConfig,
 } from '../caldav-provider.js';
-import type { CalendarSyncEvent, ProviderEventPayload } from '../provider.js';
+import { windowMoveMs, type CalendarSyncEvent, type CalendarSyncOutcome, type ProviderEventPayload } from '../provider.js';
 
 // ────────────────────────────────────────────────────────────────
 // Fixtures
@@ -236,15 +237,18 @@ afterEach(async () => {
 
 const mkProvider = (
   server: ReturnType<typeof makeServer>,
-  opts: { etagStore?: CalDavEtagStore; timeZone?: string; config?: Partial<CalDavProviderConfig> } = {},
+  opts: {
+    etagStore?: CalDavEtagStore; timeZone?: string; config?: Partial<CalDavProviderConfig>;
+    now?: () => number; scheduler?: ProviderPollScheduler;
+  } = {},
 ) => {
   const provider = createCalDavProvider({
     slug: 'personal',
     config: mkConfig(opts.config),
     fetcher: server.fetcher,
     etagStore: opts.etagStore ?? makeEtagStore(),
-    scheduler: () => () => undefined,
-    now: () => NOW,
+    scheduler: opts.scheduler ?? (() => () => undefined),
+    now: opts.now ?? (() => NOW),
     timeZone: () => opts.timeZone ?? 'America/Los_Angeles',
   });
   cleanup.push(() => provider.close());
@@ -452,7 +456,7 @@ describe('CalDAV — sync', () => {
     expect(first[0]!.payload!.correction).toBe(true);
     expect(new Date(first[0]!.payload!.event.start_at).toISOString()).toBe('2026-10-17T17:00:00.000Z');
     expect(JSON.parse(etagStore.data.get(etagKeyFor('personal', 'dentist-1.ics'))!)).toEqual({
-      v: 2, etag: server.etagOf('dentist-1.ics'), uid: 'dentist-1',
+      v: 3, etag: server.etagOf('dentist-1.ics'), uid: 'dentist-1',
     });
 
     const second: CalendarSyncEvent[] = [];
@@ -461,6 +465,26 @@ describe('CalDAV — sync', () => {
     });
     await stop2();
     expect(second).toEqual([]);
+  });
+
+  // Until 2026-12-23 a monthly weekday was kept on its first date's day of the month: 2 November, 2 December, 2 January.
+  it('puts a saved first Monday on its own days once, as a correction', async () => {
+    const server = makeServer({ 'review-1.ics': calendar('BEGIN:VEVENT', 'UID:review-1', 'SUMMARY:Review',
+      'DTSTART;TZID=America/Los_Angeles:20261102T100000', 'DTEND;TZID=America/Los_Angeles:20261102T110000',
+      'RRULE:FREQ=MONTHLY;BYDAY=1MO', 'END:VEVENT') });
+    const etagStore = makeEtagStore();
+    etagStore.data.set(etagKeyFor('personal', 'review-1.ics'), JSON.stringify({ v: 2, etag: server.etagOf('review-1.ics'), uid: 'review-1' }));
+    const sync = async (): Promise<CalendarSyncEvent[]> => {
+      const events: CalendarSyncEvent[] = [];
+      await (await mkProvider(server, { etagStore }).startSync(async (e) => { events.push(e); }))();
+      return events;
+    };
+    const first = await sync();
+    const rows = first.flatMap((e) => (e.payload ? [e.payload] : []));
+    expect(rows.map((p) => laTime(p.event.start_at))).toEqual(['Mon, Nov 2, 10:00', 'Mon, Dec 7, 10:00', 'Mon, Jan 4, 10:00']);
+    expect(rows.every((p) => p.correction)).toBe(true);
+    expect(first.at(-1)!.series).toMatchObject({ ical_uid: 'review-1', correction: true, keep: rows.map((p) => p.event.source_id) });
+    expect(await sync()).toEqual([]);
   });
 
   it('a resource changed on the server since is read as a change, not a correction', async () => {
@@ -577,6 +601,123 @@ describe('CalDAV — sync', () => {
       window: { start: NOW - 30 * 86_400_000, end: NOW + 90 * 86_400_000 },
       keep: [`${CAL_ID}:dentist-1`],
     }]);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// The window moves
+// ────────────────────────────────────────────────────────────────
+
+// ⛔ A poll skips an event whose ETag has not changed, and that was all it did:
+// an event's dates ended where the last start had read them, so after 90 days
+// without a restart a weekly meeting had none left (2026-12-23).
+describe('CalDAV — as the days pass, a repeating event\'s next dates come in', () => {
+  const DAY = 86_400_000;
+  const TEAM = calendar('BEGIN:VEVENT', 'UID:team-1', 'SUMMARY:Team',
+    'DTSTART;TZID=America/Los_Angeles:20261019T100000', 'DTEND;TZID=America/Los_Angeles:20261019T110000',
+    'RRULE:FREQ=WEEKLY', 'END:VEVENT');
+
+  /** One provider that starts once and is polled as the days pass. */
+  const follow = async (server: ReturnType<typeof makeServer>, config: Partial<CalDavProviderConfig> = {}) => {
+    const etagStore = makeEtagStore();
+    const held = new Map<string, number>();
+    const outcomes: CalendarSyncOutcome[] = [];
+    let now = NOW;
+    let tick: (() => unknown) | undefined;
+    const provider = mkProvider(server, {
+      etagStore, config, now: () => now, scheduler: (poll) => { tick = poll; return () => undefined; },
+    });
+    provider.onSyncOutcome!((outcome) => { outcomes.push(outcome); });
+    await provider.initialScan({
+      backfill_days: 30, expansion_future_days: config.expansion_future_days ?? 90, expansion_past_days: 30,
+      onEvent: async (p) => { held.set(p.event.source_id, p.event.start_at); return true; },
+    });
+    await provider.startSync(async (e) => { if (e.payload) held.set(e.source_id, e.payload.event.start_at); });
+    return {
+      provider, etagStore, outcomes,
+      starts: () => [...held.values()].sort((a, b) => a - b),
+      filesRead: () => server.calls.filter((c) => c.method === 'GET').map((c) => c.path.slice(CAL_HREF.length)),
+      pollOnDay: async (day: number) => { now = NOW + day * DAY; await tick!(); },
+    };
+  };
+
+  it('it never runs out of dates, and its file is read again once a week', async () => {
+    const h = await follow(makeServer({ 'team-1.ics': TEAM, 'dentist-1.ics': DENTIST }));
+    for (let day = 1; day <= 200; day++) {
+      await h.pollOnDay(day);
+      // The window ends 90 days ahead: at most a week since it was read, and a week between two meetings.
+      expect(h.starts().at(-1)!).toBeGreaterThan(NOW + (day + 90 - 14) * DAY);
+    }
+    const mondays = h.starts().filter((at) => laTime(at).startsWith('Mon'));
+    expect(mondays.map((at, i) => (i === 0 ? 7 : Math.round((at - mondays[i - 1]!) / DAY)))).toEqual(mondays.map(() => 7));
+    expect(h.filesRead()).toEqual(Array<string>(28).fill('team-1.ics'));
+  });
+
+  it('it remembers how far a repeating event was read, and nothing of the kind for a single one', async () => {
+    const h = await follow(makeServer({ 'team-1.ics': TEAM, 'dentist-1.ics': DENTIST }));
+    const stored = (name: string): unknown => JSON.parse(h.etagStore.data.get(etagKeyFor('personal', name))!);
+    expect(stored('team-1.ics')).toEqual({ v: 3, etag: '"v1"', uid: 'team-1', read_until: NOW + 90 * DAY });
+    expect(stored('dentist-1.ics')).toEqual({ v: 3, etag: '"v2"', uid: 'dentist-1' });
+    await h.pollOnDay(6);
+    expect(stored('team-1.ics')).toMatchObject({ read_until: NOW + 90 * DAY });
+    await h.pollOnDay(7);
+    expect(stored('team-1.ics')).toMatchObject({ read_until: NOW + 97 * DAY });
+  });
+
+  it('two dates in one file with no series: the later one comes in when its time does', async () => {
+    const visit = (day: string): string[] => ['BEGIN:VEVENT', 'UID:visit-1', 'SUMMARY:Visit',
+      `RECURRENCE-ID;TZID=America/Los_Angeles:${day}T100000`,
+      `DTSTART;TZID=America/Los_Angeles:${day}T100000`, `DTEND;TZID=America/Los_Angeles:${day}T110000`, 'END:VEVENT'];
+    const h = await follow(makeServer({
+      'visit-1.ics': calendar(...visit('20261020'), ...visit('20270210')),
+      'visit-2.ics': calendar(...visit('20261021').map((line) => line.replace('visit-1', 'visit-2'))),
+    }));
+    expect(h.starts().map(laTime)).toEqual(['Tue, Oct 20, 10:00', 'Wed, Oct 21, 10:00']);
+    await h.pollOnDay(30);
+    expect(h.starts().map(laTime)).toEqual(['Tue, Oct 20, 10:00', 'Wed, Oct 21, 10:00', 'Wed, Feb 10, 10:00']);
+    expect(h.filesRead()).toEqual(['visit-1.ics']);
+  });
+
+  it('a file that cannot be read again keeps its dates, and the next poll tries once more', async () => {
+    const server = makeServer({ 'team-1.ics': TEAM });
+    const answer = server.fetcher;
+    let down = false;
+    server.fetcher = async (url, init) => (down && (init?.method ?? 'GET') === 'GET' ? mkText(503, 'busy') : answer(url, init));
+    const h = await follow(server);
+    const before = h.starts();
+    down = true;
+    await h.pollOnDay(7);
+    expect(h.starts()).toEqual(before);
+    expect(h.outcomes.at(-1)).toMatchObject({ ok: false, failure: 'transient' });
+    down = false;
+    await h.pollOnDay(7.01);
+    expect(h.starts()).toHaveLength(before.length + 1);
+    expect(h.outcomes.at(-1)).toMatchObject({ ok: true });
+  });
+
+  it('a rule Recued cannot expand is counted once, however often it is read, and while it is there', async () => {
+    const odd = (uid: string): string => TEAM.replace('UID:team-1', `UID:${uid}`).replace('FREQ=WEEKLY', 'FREQ=YEARLY;BYWEEKNO=43;BYDAY=MO');
+    const server = makeServer({ 'odd-1.ics': odd('odd-1'), 'odd-2.ics': odd('odd-2') });
+    const h = await follow(server);
+    await h.pollOnDay(7);
+    await h.pollOnDay(14);
+    expect(h.filesRead()).toHaveLength(4);
+    expect(h.provider.health().pending_series_expansions).toBe(2);
+    server.store.set(`${CAL_HREF}odd-1.ics`, { body: TEAM.replace('UID:team-1', 'UID:odd-1'), etag: '"changed"' });
+    await h.pollOnDay(15);
+    expect(h.provider.health().pending_series_expansions).toBe(1);
+    server.store.delete(`${CAL_HREF}odd-2.ics`);
+    await h.pollOnDay(16);
+    expect(h.provider.health().pending_series_expansions).toBe(0);
+  });
+
+  it('a window of a few days is read again when half of it has passed, and never more than daily', async () => {
+    expect([90, 14, 10, 2, 1, 0].map((days) => windowMoveMs(days) / DAY)).toEqual([7, 7, 5, 1, 1, 1]);
+    const h = await follow(makeServer({ 'team-1.ics': TEAM }), { expansion_future_days: 10 });
+    await h.pollOnDay(4);
+    expect(h.filesRead()).toHaveLength(0);
+    await h.pollOnDay(5);
+    expect(h.filesRead()).toHaveLength(1);
   });
 });
 

@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  RECORDS_MAX_ID_BYTES, RECORDS_MAX_PAGE_SIZE, RpcError, isAssetDate, isRecordsExecutionBinding,
+  RECORDS_MAX_ID_BYTES, RECORDS_MAX_PAGE_SIZE, RECORDS_MAX_SEARCH_ROWS, RpcError, isAssetDate, isRecordsExecutionBinding,
   RECUED_BUILTIN_SOURCE_ID,
   type IngredientManifest, type InvoiceHoursApplyRequest, type InvoiceHoursApplyResult, type InvoiceHoursEngagement,
   type InvoiceHoursEngagementPage, type InvoiceHoursRange, type InvoiceHoursReview, type InvoiceHoursReviewRequest,
   type InvoiceHoursRow, type RecordsAction, type RecordsExecutionBinding, type RecordsFriendlyRecord, type RecordsPackRef,
+  type UnbilledEngagement, type UnbilledHoursOverview,
 } from '@recued/contracts';
 import { commitLocalTransaction } from '../local-transaction.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
@@ -18,6 +19,9 @@ const requestId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0
 const isId = (value: unknown): value is string => typeof value === 'string' && !!value
   && Buffer.byteLength(value) <= RECORDS_MAX_ID_BYTES && !value.includes('\0');
 const text = (value: unknown) => typeof value === 'string' ? value : '';
+const engagementRef = (id: string) => 'engagement/' + encodeURIComponent(id);
+// Invoice Book rounds each line independently, including in the overview.
+const lineCents = (minutes: number, rate: number) => Math.round(minutes * rate / 60 * 100);
 const stale = (): never => { throw new RpcError('resource_changed', 'The engagement or its selected time changed. Review the hours again.', 409); };
 const invalid = (message: string): never => { throw new RpcError('bad_request', message, 400); };
 const unavailable = (): never => { throw new RpcError('not_configured', 'Install or update Invoice Book and Billable Hours to review hours here.', 503); };
@@ -35,7 +39,7 @@ type Snapshot = NonNullable<ReturnType<RecordsStore['reviewSnapshot']>>;
 /** Owner-confirmed selection over the same records used by Pull billable hours. */
 export const createInvoiceHoursReview = (deps: {
   db: Database.Database;
-  records: Pick<RecordsStore, 'getNamespaceState' | 'getNamespace' | 'reviewSnapshot' | 'ownerSearch' | 'execute' | 'retainerLedger'>;
+  records: Pick<RecordsStore, 'getNamespaceState' | 'getNamespace' | 'reviewSnapshot' | 'ownerSearch' | 'ownerUnbilledTime' | 'execute' | 'retainerLedger'>;
   manifest: (owner: RecordsPackRef) => IngredientManifest | null | undefined;
   work?: Pick<WorkEntityStore, 'readTask'>;
   now?: () => number;
@@ -106,11 +110,10 @@ export const createInvoiceHoursReview = (deps: {
   const rowFrom = (saved: Snapshot, engagement: InvoiceHoursEngagement, { from, through }: InvoiceHoursRange): InvoiceHoursRow | null => {
     const { record, incarnation } = saved;
     const { worked_on, minutes } = record;
-    if (record.engagement_ref !== 'engagement/' + engagement.id || record.billable !== true
+    if (record.engagement_ref !== engagementRef(engagement.id) || record.billable !== true
       || record.invoiced === true || text(record.invoice_ref) || !isAssetDate(worked_on) || worked_on < from || worked_on > through
       || typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return null;
-    // Invoice Book's pull rounds each line independently before totaling.
-    const amount_cents = Math.round(minutes * engagement.rate_per_hour / 60 * 100);
+    const amount_cents = lineCents(minutes, engagement.rate_per_hour);
     if (!Number.isSafeInteger(amount_cents)) return null;
     const task = taskLabel(record.task_ref);
     return { id: record.id, worked_on, task, description: text(record.description), minutes, amount_cents,
@@ -118,6 +121,61 @@ export const createInvoiceHoursReview = (deps: {
   };
 
   return {
+    unbilled({ through }: { through: string }): UnbilledHoursOverview {
+      if (!isAssetDate(through)) return invalid('Choose a valid day for the unbilled hours overview.');
+      return db.transaction(() => {
+        const { stamp } = packs();
+        const engagements: UnbilledEngagement[] = [];
+        const totals = new Map<string, UnbilledHoursOverview['totals'][number]>();
+        const month = through.slice(0, 7);
+        let has_retainer_time = false, unpriced_entries = 0;
+        const groups = new Map<string, {
+          engagement: InvoiceHoursEngagement | null; firstRetainer: string | undefined; row?: UnbilledEngagement;
+        }>();
+        for (const { engagement_id: id, worked_on, minutes } of records.ownerUnbilledTime(through)) {
+          let group = groups.get(id);
+          if (!group) {
+            if (groups.size >= RECORDS_MAX_SEARCH_ROWS) {
+              throw new RpcError('records_query_budget', 'Too many engagements to total. Review one engagement at a time.', 400);
+            }
+            const saved = records.reviewSnapshot(BILLABLE_HOURS_OWNER, 'engagement', id);
+            group = { engagement: saved && engagementFrom(saved, stamp),
+              firstRetainer: saved ? records.retainerLedger.firstMonth(saved.incarnation) : undefined };
+            groups.set(id, group);
+          }
+          if (group.firstRetainer && worked_on.slice(0, 7) >= group.firstRetainer) {
+            has_retainer_time = true;
+            continue;
+          }
+          if (!group.engagement) { unpriced_entries++; continue; }
+          const { client, label, currency, rate_per_hour } = group.engagement;
+          const amount = lineCents(minutes, rate_per_hour);
+          if (!Number.isSafeInteger(amount) || !isAssetDate(worked_on)) { unpriced_entries++; continue; }
+          const row = group.row ??= { engagement_id: id, client, label, currency, from: worked_on, through: worked_on,
+            minutes: 0, amount_cents: 0, prior_months_cents: 0 };
+          if (worked_on < row.from) row.from = worked_on;
+          if (worked_on > row.through) row.through = worked_on;
+          row.minutes += minutes;
+          row.amount_cents += amount;
+          if (worked_on.slice(0, 7) < month) row.prior_months_cents += amount;
+        }
+        for (const { row } of groups.values()) {
+          if (!row) continue;
+          const total = totals.get(row.currency) ?? { currency: row.currency, amount_cents: 0, prior_months_cents: 0 };
+          total.amount_cents += row.amount_cents;
+          total.prior_months_cents += row.prior_months_cents;
+          if (!Number.isSafeInteger(total.amount_cents)) return invalid('The amount is too large to total. Review individual engagements.');
+          totals.set(row.currency, total);
+          engagements.push(row);
+        }
+        // Oldest first so a forgotten engagement surfaces before recent work.
+        engagements.sort((a, b) => a.from.localeCompare(b.from) || a.client.localeCompare(b.client)
+          || a.label.localeCompare(b.label) || a.engagement_id.localeCompare(b.engagement_id));
+        return { through, engagements, has_retainer_time, unpriced_entries,
+          totals: [...totals.values()].sort((a, b) => a.currency.localeCompare(b.currency)) };
+      })();
+    },
+
     engagements({ cursor }: { cursor?: string }): InvoiceHoursEngagementPage {
       checkCursor(cursor);
       return db.transaction(() => {
@@ -140,7 +198,7 @@ export const createInvoiceHoursReview = (deps: {
         const engagement = readEngagement(input, packs().stamp);
         const page = records.ownerSearch({
           owner: BILLABLE_HOURS_OWNER, entity: 'entry', sort: 'worked_on', limit: PAGE_SIZE,
-          filters: { engagement_ref: 'engagement/' + engagement.id, billable: true,
+          filters: { engagement_ref: engagementRef(engagement.id), billable: true,
             invoiced: { op: 'ne', value: true }, worked_on: { op: 'gte', value: input.from } },
           ...(input.cursor ? { cursor: input.cursor } : {}),
         });

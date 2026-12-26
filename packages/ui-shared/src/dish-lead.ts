@@ -8,7 +8,7 @@
  *  owner runs it. Pure, so a test needs no DOM. */
 
 import type { RecipeDefinition, RecipeEventTrigger } from '@recued/contracts';
-import { eventPatternSegments, settingOfEventSegment } from '@recued/contracts';
+import { FILE_EVENT_FOLDER_SHAPE, FILE_EVENT_NAME_SHAPE, FILE_EVENT_SENT, eventPatternSegments, settingOfEventSegment } from '@recued/contracts';
 
 import { humanizeFactName, withIndefiniteArticle } from './run-modal/mail-fact-trigger.js';
 import { gateArgValue } from './timer-gate-args.js';
@@ -61,10 +61,18 @@ const FILE_KIND: ReadonlyArray<readonly [RegExp, string]> = [
 const fileKindOf = (mime: string): string =>
   FILE_KIND.find(([test]) => test.test(mime))?.[1] ?? `a file of type “${mime}”`;
 
+/** How a received file came (`record.origin`), as it follows "arrives". */
+const FILE_CAME: Readonly<Record<string, string>> = {
+  mail_attachment: 'by email',
+  messenger_media: 'in a messenger',
+  reception_drop: 'through a form',
+};
+
 /** A trigger's `filter` in words. A narrowing that names WHAT it watches
  *  replaces the noun — `record.mime_type` on a file ("a calendar invite"),
  *  `kind` on a record ("a job event record") — and any other reads as "only
- *  when …".
+ *  when …". D-417 — a file's kind is said where it belongs in the sentence:
+ *  what its name is like, the folder it is in, and how it came.
  *
  *  ⛔ WITHOUT THIS THE SENTENCE OVERSTATED WHAT STARTS THE RECIPE. The invite
  *  recipes start only on a `text/calendar` file, and every one of them said
@@ -73,12 +81,26 @@ const fileKindOf = (mime: string): string =>
 const filterInWords = (
   pattern: string,
   filter: Readonly<Record<string, unknown>> | undefined,
-): { readonly noun?: string; readonly only: readonly string[] } => {
+): { readonly noun?: string; readonly named?: string; readonly inside?: string; readonly came?: string; readonly sent?: true;
+  readonly only: readonly string[] } => {
+  const file = /^data\.file(\.|$)/.test(pattern);
   let noun: string | undefined;
+  let named: string | undefined;
+  let inside: string | undefined;
+  let came: string | undefined;
+  let sent = false;
   const only: string[] = [];
   for (const [key, value] of Object.entries(filter ?? {})) {
-    if (/^data\.file(\.|$)/.test(pattern) && key === 'record.mime_type' && typeof value === 'string') {
+    if (file && key === 'record.mime_type' && typeof value === 'string') {
       noun = fileKindOf(value);
+    } else if (file && key === FILE_EVENT_NAME_SHAPE && typeof value === 'string') {
+      named = value;
+    } else if (file && key === FILE_EVENT_FOLDER_SHAPE && typeof value === 'string') {
+      inside = value;
+    } else if (file && key === 'record.origin' && Object.hasOwn(FILE_CAME, String(value))) {
+      came = FILE_CAME[String(value)];
+    } else if (file && key === FILE_EVENT_SENT && typeof value === 'boolean') {
+      sent = value;   // One that arrives was not sent, which "arrives" says.
     } else if (/^record(\.|$)/.test(pattern) && key === 'kind' && typeof value === 'string') {
       noun = `a ${value.replace(/[_-]+/g, ' ')} record`;
     } else {
@@ -87,7 +109,13 @@ const filterInWords = (
       only.push(`only when ${field} is ${said}`);
     }
   }
-  return { ...(noun !== undefined ? { noun } : {}), only };
+  return {
+    ...(noun !== undefined ? { noun } : {}),
+    ...(named !== undefined ? { named } : {}),
+    ...(inside !== undefined ? { inside } : {}),
+    ...(sent ? { sent } : came !== undefined ? { came } : {}),
+    only,
+  };
 };
 
 /** One raw bus pattern in words ("an email arrives"). A part a setting fills
@@ -100,6 +128,17 @@ const rawEventInWords = (
   settingOf: (setting: string) => unknown,
   filter?: Readonly<Record<string, unknown>>,
 ): string => {
+  // The four public-link workflows use a marker for a response still waiting
+  // to be handled. A different outcome or any extra condition must stay visible.
+  if (filter?.processing_outcome === 'pending') {
+    const waiting = pattern === 'composition.reception_form_submission' ? 'a new form response is waiting'
+      : pattern === 'composition.reception_approval_intent' ? 'an answer to your approval link is waiting'
+        : pattern === 'composition.reception_drop_blob_metadata' ? 'new files are waiting at your drop link' : undefined;
+    if (waiting) {
+      const { processing_outcome: _, ...other } = filter;
+      return [waiting, ...filterInWords(pattern, other).only].join(', ');
+    }
+  }
   const segments = eventPatternSegments(pattern);
   const last = segments.at(-1) ?? '';
   if (/^run(\.|$)/.test(pattern)) return last === 'failed' ? 'a run fails' : 'a run finishes';
@@ -108,7 +147,7 @@ const rawEventInWords = (
   const noun = narrowed.noun ?? (vendor !== null
     ? `a ${vendor[1]} ${vendor[2]}`
     : NOUN.find(([test]) => test.test(pattern))?.[1] ?? 'something it watches');
-  const verb = last === '*' || last === '**' ? ANY_CHANGE : VERB[last] ?? 'changes';
+  const verb = narrowed.sent ? 'goes out in an email you send' : last === '*' || last === '**' ? ANY_CHANGE : VERB[last] ?? 'changes';
   const place = PLACE.find(([test]) => test.test(pattern))?.[1];
   const setting = segments.map(settingOfEventSegment).find((name): name is string => name !== null);
   // `data.<mail|calendar|file>.<instance>.…`; `received` is the store of files
@@ -124,7 +163,14 @@ const rawEventInWords = (
     && !(place === 'folder' && instance === 'received')) {
     where = ` in the “${instance}” ${place}`;
   }
-  return [`${noun} ${verb}${where}`, ...narrowed.only].join(', ');
+  const { named, inside, came } = narrowed;
+  if (inside === '') where = where === '' ? ' at the top of its folder' : `${where} itself`;
+  else if (inside !== undefined) where = ` in “${inside}”${where}`;
+  return [
+    `${noun}${named === undefined ? '' : ` named like “${named}”`} ${verb}${where}${came === undefined ? '' : ` ${came}`}`,
+    ...(`${named ?? ''}${inside ?? ''}`.includes('#') ? ['where # is any number or month'] : []),
+    ...narrowed.only,
+  ].join(', ');
 };
 
 /** One trigger ROW in words — "a calendar invite arrives". A row's pattern is

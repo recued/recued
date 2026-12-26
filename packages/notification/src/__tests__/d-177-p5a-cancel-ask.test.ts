@@ -267,7 +267,7 @@ describe('D-177 P5a NotificationBlock.cancelAsk', () => {
 });
 
 describe('D-410 ruling 23, step 23f — a cancel the owner is told of', () => {
-  it('reaches every channel with its note, the ask\'s message and tell; a plain cancel tells nothing more', async () => {
+  it('reaches every channel with its note, that nobody answered it, the ask\'s message and tell; a plain cancel tells nothing more', async () => {
     const store = createAskStore(createInMemoryCollection<PendingAsk>());
     const ui = createRecordedChannel('ui');
     const email = createRecordedChannel('email');
@@ -280,8 +280,8 @@ describe('D-410 ruling 23, step 23f — a cancel the owner is told of', () => {
     await expect(block.cancelAsk('ask-told-2', { note: 'Withdrawn.' })).resolves.toBe('cancelled');
     for (const channel of [ui, email]) {
       expect(channel.closesSaid).toEqual([
-        ['ask-told-1', 'Replaced by a newer version.', { tell: true, message }],
-        ['ask-told-2', 'Withdrawn.', undefined],
+        ['ask-told-1', 'Replaced by a newer version.', { unanswered: true, tell: true, message }],
+        ['ask-told-2', 'Withdrawn.', { unanswered: true }],
       ]);
     }
   });

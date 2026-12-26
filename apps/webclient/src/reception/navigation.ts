@@ -1,7 +1,9 @@
 /** Typed hierarchy for Reception sections and the nested Endpoints workspace. */
 
 import {
+  CUSTOMER_FOLLOWUP_QUEUES,
   isReceptionEndpointKind,
+  type CustomerFollowupQueue,
   type ReceptionEndpointKind,
 } from '@recued/contracts';
 import {
@@ -20,6 +22,7 @@ export type CustomerJobTab = (typeof CUSTOMER_JOB_TABS)[number];
 
 export type ReceptionAddress =
   | { readonly kind: 'section'; readonly section: ReceptionSection }
+  | { readonly kind: 'customer-followups'; readonly queue: CustomerFollowupQueue }
   | { readonly kind: 'customer-job';readonly jobId: string;readonly tab: CustomerJobTab }
   | { readonly kind: 'customer-account-work'; readonly accountId: string }
   | { readonly kind: 'intake-reply'; readonly submissionId: string }
@@ -112,6 +115,8 @@ export const receptionHierarchicalAddress = (
       hierarchicalLevel('intake-reply-settings', 'settings'),
       hierarchicalLevel(`reception-endpoint:${address.endpointId}`, address.endpointId));
   }
+  if (address.kind === 'customer-followups') return hierarchicalAddress('reception', receptionSectionLevel('followups'),
+    hierarchicalLevel(`customer-followups:${address.queue}`, address.queue));
   if (address.kind === 'poll') return receptionPollLocation(address.pollId);
   if (address.kind === 'session-signup') return sessionSignupLocation(address.signupId);
   if (address.kind === 'customer-job') return receptionCustomerJobAddress(address.jobId,address.tab);
@@ -150,6 +155,9 @@ export const parseReceptionAddress = (
       ? { kind: 'intake-reply-settings', endpointId } : { kind: 'section', section };
     return { kind: 'intake-reply', submissionId: selected };
   }
+  // `customerFollowupsPlace`: a due follow-up's notice opens its own queue.
+  const queue = section === 'followups' ? CUSTOMER_FOLLOWUP_QUEUES.find(id => id === selected) : undefined;
+  if (queue !== undefined) return { kind: 'customer-followups', queue };
   if (section === 'polls' && selected) return { kind: 'poll', pollId: selected };
   if (section === 'sessions' && selected) return { kind: 'session-signup', signupId: selected };
   if (section === 'signoffs' && selected) return { kind: 'signoff',signoffId: selected };
@@ -191,6 +199,7 @@ export const receptionAddressSelection = (
   if (address.kind === 'customer-account-work') return { section: 'accounts',subview: address.accountId,value: 'work' };
   if (address.kind === 'intake-reply') return { section: 'replies', subview: address.submissionId, value: null };
   if (address.kind === 'intake-reply-settings') return { section: 'replies', subview: 'settings', value: address.endpointId };
+  if (address.kind === 'customer-followups') return { section: 'followups', subview: address.queue, value: null };
   if (address.kind === 'poll') return { section: 'polls', subview: address.pollId, value: null };
   if (address.kind === 'session-signup') return { section: 'sessions', subview: address.signupId, value: null };
   if (address.kind === 'signoff') return { section: 'signoffs',subview: address.signoffId,value: null };

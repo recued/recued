@@ -291,6 +291,120 @@ describe('D-325 evidence-led episodes and measured recall', () => {
       occurrences: createAssetOccurrenceService({ db: f.db, work: f.work, dispatchers, timeZone: () => 'UTC', now: f.now }), isVaultUnlocked: () => true });
     cleanups.unshift(() => yours.stop()); return yours;
   };
+  it('keeps exact episode facts and participant exclusions on an annotation, and clears only an explicitly removed place', async () => {
+    const f = fixture(); const yours = yoursFor(f);
+    const people = ['ana', 'luis'].map(name => f.contacts.upsertManual({ email: `${name}@example.test` }).contact_id!);
+    const episode = f.history.saveEpisode({ title: 'Lunch', notes: 'Flowers\nDinner', people, where: f.history.place('Harbor Hall'),
+      when: { from: f.now() - 2345678, to: f.now() - 54321 }, subjects: [{ collection: 'asset', id: 'trip' }],
+      evidence: [{ collection: 'calendar', id: 'personal:event' }], assembly_rule: 'plan_trace.v1', basis: 'derived',
+      sensitive: [], sphere: 'personal', storage_reason: 'proposal_citation' }, f.now());
+    const id = episode.id;
+    await yours.command({ action: 'suppression.save', suppression: { kind: 'person', value: people[1]! } }, owner);
+    const context = async () => (await yours.snapshot({ episode_id: id })).episode_context![id]!;
+    expect((await context()).excluded).toBe(true);
+    const edit = { action: 'episode.edit' as const, request_id: 'note-only', id, expected_revision: (await context()).revision, changes: { notes: 'New\nlines' } };
+    await yours.command(edit, owner);
+    expect(f.history.episode(id)).toMatchObject({ ...episode, notes: 'New\nlines', storage_reason: 'owner_annotation', basis: 'declared' });
+    expect(f.runtime.episodeAllowed(id)).toBe(false);
+    await expect(yours.command({ action: 'episode.save', episode: { ...episode, people: people.slice(0, 1) } }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(yours.command({ ...edit, request_id: 'stale-edit', changes: { place: null } }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await yours.command({ ...edit, expected_revision: (await context()).revision, request_id: 'clear-place', changes: { place: null } }, owner);
+    expect(f.history.episode(id)?.where).toBeUndefined();
+    expect(f.history.episode(id)?.notes).toBe('New\nlines');
+    expect(f.runtime.episodeAllowed(id)).toBe(false);
+  });
+  it('reconciles a lost recording reply, refuses key reuse and never recreates a deleted episode on retry', async () => {
+    const f = fixture(); const yours = yoursFor(f);
+    const create = { action: 'episode.save' as const, request_id: 'record-20261016', episode: { title: 'Walk', people: [],
+      when: { from: f.now() - 1800000, to: f.now() }, subjects: [], evidence: [], sensitive: [], basis: 'declared' as const, storage_reason: 'owner_record' as const } };
+    const id = (await yours.command(create, owner)).id!;
+    const { episode_receipt, episode_context } = await yours.snapshot({ episode_request_id: create.request_id });
+    expect(episode_receipt).toEqual({ id });
+    expect((await yours.command(create, owner)).id).toBe(id);
+    await expect(yours.command({ ...create, episode: { ...create.episode, title: 'Run' } }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.history.episodes()).toHaveLength(1);
+    await yours.command({ action: 'episode.delete', id }, owner);
+    await expect(yours.command(create, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(yours.command({ action: 'episode.edit', request_id: 'after-delete', id, expected_revision: episode_context![id]!.revision,
+      changes: { title: 'Stale draft' } }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.history.episode(id)).toBeNull();
+  });
+  it('rechecks assembled evidence before retaining it and rejects an excluded draft', async () => {
+    const f = fixture(); const yours = yoursFor(f); f.plan('trip'); f.purchase('flowers', '2025-10-17', { location: 'Las Vegas' });
+    const id = (await f.runtime.ownerEpisodes())[0]!.id!;
+    const review = await yours.snapshot({ episode_id: id, include_derived: true });
+    const edit = { action: 'episode.edit' as const, request_id: 'from-assembly', id, expected_revision: review.episode_context![id]!.revision, changes: { notes: 'A walk' } };
+    await yours.command({ action: 'place.exclude', name: 'Las Vegas' }, owner);
+    await expect(yours.command(edit, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.history.episode(id)).toBeNull();
+  });
+  it('decides a correction and open recalls together, leaving accepted tasks alone even across retries', async () => {
+    const f = fixture(); const yours = yoursFor(f);
+    f.situations.writeSetting('last_time.choice', 'on');
+    const { id } = f.history.saveEpisode({ title: 'Lunch', when: { from: f.now() - DAY, to: f.now() - DAY }, people: [],
+      subjects: [], evidence: [], basis: 'inferred', sensitive: [], storage_reason: 'proposal_citation' }, f.now());
+    const offer = (key: string) => f.proposals.ensure({ key, kind: 'recall', title: 'Repeat lunch?', explanation: 'Repeat a lunch',
+      confidence: 'low', origin: 'learner', sources: [{ collection: 'episode', id }],
+      payload: { episode_id: id, on: '2026-10-19', statement: 'Repeat lunch' } }, f.now()).id;
+    const accepted = offer('accepted'); const correcting = offer('correcting'); const pending = offer('pending');
+    await yours.command({ action: 'proposal.accept', ids: [accepted] }, owner);
+    const context = (await yours.snapshot({ episode_id: id })).episode_context![id]!;
+    expect(context.open_offers).toBe(2);
+    const edit = { action: 'episode.edit' as const, id, request_id: 'from-proposal', proposal_id: correcting,
+      expected_revision: context.revision, changes: { title: 'Dinner' } };
+    await expect(yours.command({ ...edit, proposal_id: accepted }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    f.db.exec("CREATE TRIGGER fail_outcome BEFORE INSERT ON proactive_proposal_outcomes BEGIN SELECT RAISE(ABORT,'blocked'); END");
+    await expect(yours.command(edit, owner)).rejects.toThrow('blocked');
+    expect(f.history.episode(id)?.title).toBe('Lunch');
+    expect(f.proposals.read(correcting)?.state).toBe('proposed');
+    f.db.exec('DROP TRIGGER fail_outcome');
+    await yours.command(edit, owner); await yours.command(edit, owner);
+    expect(f.history.episode(id)?.title).toBe('Dinner');
+    expect(f.proposals.read(correcting)).toMatchObject({ state: 'dismissed', dismissal: 'wrong' });
+    expect(f.proposals.read(pending)?.state).toBe('retracted');
+    expect(await yours.command({ action: 'proposal.accept', ids: [pending] }, owner)).toMatchObject({ changed: 0, failed: [{ unavailable: true }] });
+    expect(f.work.listCommitments().map(task => task.id)).toEqual([`commitment-${accepted}`]);
+  });
+  it('applies a newly linked place to already cited episodes and accounts for mixed acceptance retries', async () => {
+    const f = fixture(); const yours = yoursFor(f);
+    f.situations.writeSetting('last_time.choice', 'on');
+    const cite = (name: string) => {
+      const episode = f.history.saveEpisode({ title: name, class_id: 'flowers', where: f.history.place(name),
+        when: { from: Date.parse('2025-10-19'), to: Date.parse('2025-10-19') }, people: [], subjects: [], evidence: [],
+        basis: 'declared', sensitive: [], storage_reason: 'proposal_citation' }, f.now());
+      const offer = f.proposals.ensure({ key: recallOfferKey(episode.id, '2026-10-19'), kind: 'recall', title: name,
+        explanation: 'Repeat a previous order', confidence: 'low', origin: 'learner', sources: [{ collection: 'episode', id: episode.id }],
+        payload: { episode_id: episode.id, on: '2026-10-19', statement: `Repeat ${name}`, proposal_class: 'recall:flowers' } }, f.now());
+      return { episode, id: offer.id };
+    };
+    const main = cite('Harbor Hall'); const old = cite('Old Hall'); const other = cite('Meadow Park');
+    const first = await yours.command({ action: 'place.exclude', name: 'Harbor Hall' }, owner);
+    expect(f.proposals.read(main.id)?.state).toBe('retracted');
+    expect(f.proposals.read(old.id)?.state).toBe('proposed');
+    const named = await yours.command({ action: 'place.save', name: 'Harbor Hall', aliases: ['Old Hall'] }, owner);
+    expect(f.proposals.read(old.id)?.state).toBe('retracted');
+    expect(f.runtime.episodeAllowed(old.episode.id)).toBe(false);
+    expect(f.history.episode(old.episode.id)?.where).toEqual(old.episode.where);
+    expect((await yours.command({ action: 'place.exclude', name: ' OLD   HALL ' }, owner)).id).toBe(first.id);
+    expect((await yours.snapshot({})).memory_places).toBeUndefined();
+    expect((await yours.snapshot({ include_memory_places: true })).memory_places)
+      .toEqual([{ key: named.id, name: 'Harbor Hall', aliases: ['old hall'] }]);
+    const accept = () => yours.command({ action: 'proposal.accept', ids: [old.id, other.id] }, owner);
+    for (const result of [await accept(), await accept()]) {
+      expect(result).toMatchObject({ changed: 1, failed: [{ id: old.id, unavailable: true }] });
+    }
+    expect(f.work.listCommitments().map(task => task.id)).toEqual([`commitment-${other.id}`]);
+    await yours.command({ action: 'suppression.delete', id: first.id! }, owner);
+    expect(f.runtime.episodeAllowed(old.episode.id)).toBe(true);
+    expect(f.proposals.read(old.id)?.state).toBe('retracted');
+  });
+  it('rolls back a new place name if its exclusion cannot be saved', async () => {
+    const f = fixture(); const yours = yoursFor(f);
+    f.db.exec("CREATE TRIGGER reject_exclusion BEFORE INSERT ON proactive_suppressions BEGIN SELECT RAISE(ABORT,'rejected'); END");
+    await expect(yours.command({ action: 'place.exclude', name: 'Harbor Hall' }, owner)).rejects.toThrow('rejected');
+    expect(f.history.place('Harbor Hall').key).toBe('label:harbor hall');
+    expect(f.proposals.suppressions()).toEqual([]);
+  });
   it('withdraws the once-only question when the owner chooses in Settings, so its late answer cannot undo the choice', async () => {
     const { f, block, ask } = await askedOnce(); const yours = yoursFor(f);
     expect(await yours.learningStatus()).toMatchObject({ last_time: 'unasked', asked: true, classes: [{ class_id: 'flowers', qualified: true }] });

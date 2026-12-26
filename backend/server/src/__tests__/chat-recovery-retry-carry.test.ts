@@ -545,6 +545,7 @@ describe('a rejected reply cannot become a blank or unverified saved answer', ()
     });
     expect(calls).toBe(2);
     expect(result.assistant_content).toContain(expected);
+    expect(result.unanswered).toBe(true);
     expect(result.assistant_content).not.toContain(first);
     expect(result.assistant_content).not.toContain('PRIVATE-REPAIR-731');
     if (next === 'failed') expect(events).toContainEqual(expect.objectContaining({ kind: 'engine.budget_exceeded', total_calls: 2 }));

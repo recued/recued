@@ -176,7 +176,7 @@ describe('D-266 — the schedule ROW, not just the card', () => {
       schedulesMissedCaller: async () => emptyReport(),
     });
     await rig.route.whenLoaded();
-    const slot = formatClientDateTime(missed, { includeSeconds: false });
+    const slot = formatClientDateTime(missed, { includeSeconds: false, includeWeekday: true });
     expect(rig.host.innerHTML).toContain(`Due ${slot} · 29 min late`);
     expect(rig.host.innerHTML).not.toContain(`Next run ${slot}`);
   });

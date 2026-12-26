@@ -93,6 +93,46 @@ export const RUN_MODAL_STYLES = `
 .run-modal-recipe-id code {
   font: 11px/1.4 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
+.run-modal-recipe-id > details {
+  display: inline-block;
+  margin-left: 6px;
+}
+.run-modal-recipe-id > details[open] {
+  display: block;
+  margin-left: 0;
+}
+.run-modal-recipe-id summary {
+  width: fit-content;
+  min-height: 24px;
+  line-height: 24px;
+  cursor: pointer;
+}
+@media (max-width: 520px), (pointer: coarse) {
+  .run-modal-recipe-id summary {
+    line-height: 44px;
+  }
+}
+.run-modal-set {
+  min-width: 0;
+  font-size: 13px;
+}
+.run-modal-advanced > summary::before,
+.run-modal-context-review > summary::before {
+  content: '';
+  margin-right: 8px;
+  border: 4px solid transparent;
+  border-left: 6px solid currentColor;
+  border-right: 0;
+}
+.run-modal-advanced[open] > summary::before,
+.run-modal-context-review[open] > summary::before {
+  transform: rotate(90deg);
+}
+.run-modal-set ul {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
 .run-modal-close {
   flex: 0 0 auto;
   margin-left: auto;
@@ -138,6 +178,10 @@ export const RUN_MODAL_STYLES = `
   scroll-padding: var(--run-modal-scroll-padding);
   padding: var(--run-modal-scroll-inset);
   overflow-wrap: anywhere;
+}
+/* A list of choices hangs below its box: in a window as low as two boxes, only the first choice could be seen. */
+@media (height >= 560px) {
+  .run-modal-scroll:has(.ref-picker) { min-height: min(340px, 100dvh - 290px); align-content: start; }
 }
 .run-modal-rule-editor {
   display: grid;
@@ -393,6 +437,11 @@ ${SCHEDULE_SECONDARY} { display: contents; }
 .run-modal-rule-row > .run-modal-actions {
   flex: 0 0 auto;
 }
+.run-modal-ask {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger, #b42318);
+}
 [${RUN_MODAL_OVERLAY_ATTR}] [${RUN_MODAL_RESULT_ATTR}] {
   margin-top: 4px;
   border: 1px solid var(--border);
@@ -447,6 +496,8 @@ ${SCHEDULE_SECONDARY} { display: contents; }
 .run-modal-panel .var-row input[type="text"],
 .run-modal-panel .var-row input[type="number"],
 .run-modal-panel .var-row input[type="password"],
+.run-modal-panel .var-row input[type="date"],
+.run-modal-panel .var-row input[type="datetime-local"],
 .run-modal-panel .var-row select {
   box-sizing: border-box;
   width: 100%;
@@ -710,11 +761,6 @@ ${SCHEDULE_SECONDARY} { display: contents; }
   ${RULE_TABBED_RUN_MODAL} .run-modal-scroll[data-run-modal-scroll-tab="run"] {
     padding-inline-end: calc(var(--run-modal-scroll-inset) + var(--run-modal-frame-width) - var(--run-modal-width));
   }
-  ${VISIBLE_RESULT_SHORTCUT} {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
   ${VISIBLE_RUN_SHORTCUT} {
     margin-inline-start: auto;
   }
@@ -792,6 +838,18 @@ ${SCHEDULE_SECONDARY} { display: contents; }
     --run-modal-width: 920px;
   }
 }
+${VISIBLE_RESULT_SHORTCUT} {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+/* The button to what stands below the form comes after its load, so it never moves Run: behind it, or above on a phone. */
+@media not all and ${DESKTOP_RULE_EDITOR_MEDIA} {
+  .run-modal-footer > ${VISIBLE_RUN_SHORTCUT} {
+    order: 1;
+  }
+}
 @media (max-width: 520px) {
   .run-modal-header {
     align-items: flex-start;
@@ -818,6 +876,10 @@ ${SCHEDULE_SECONDARY} { display: contents; }
   .run-modal-rule-row {
     align-items: stretch;
     flex-direction: column;
+  }
+  .run-modal-footer > ${VISIBLE_RUN_SHORTCUT} {
+    order: -1;
+    flex: 1 1 100%;
   }
 }
 `;

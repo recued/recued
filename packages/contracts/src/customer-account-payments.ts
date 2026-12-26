@@ -1,3 +1,5 @@
+import { exactAmountText } from './amount-text.js';
+import { customerDayText,customerMomentText } from './customer-words.js';
 import { customerRefundBalanceLines,type CustomerRefundBalance } from './customer-refunds.js';
 import type { CustomerPaymentEntry } from './customer-payment-receipts.js';
 import type { MailDraftContent } from './mail-drafts.js';
@@ -40,29 +42,30 @@ export interface CustomerAccountPaymentReceiptDraftInput extends CustomerAccount
   expected_receipt_hash: string;sender_mail_instance: string;recipient_email: string;
 }
 export interface CustomerAccountPaymentReceiptDraftResult { idempotency_key: string;content: MailDraftContent }
-export const customerAccountPaymentReceiptLines = (copy: CustomerAccountPaymentReceipt): string[] => {
+export const customerAccountPaymentReceiptLines = (copy: CustomerAccountPaymentReceipt,timeZone?: string): string[] => {
   const p = copy.payment;
   return [
     `${p.business_name} · ${p.customer}`,
-    `Account ${p.account_id} · Payment ${p.account_payment_id}`,
-    `Originally recorded payment: ${p.amount} ${p.currency}`,
-    `Received on: ${p.received_on}`,
+    `Originally recorded payment: ${exactAmountText(p.amount,p.currency)}`,
+    `Received on: ${customerDayText(p.received_on)}`,
     ...(p.method ? [`Method: ${p.method}`] : []),...(p.reference ? [`Payment reference: ${p.reference}`] : []),
-    `Current recorded allocations: ${copy.current_allocated} ${p.currency}`,
+    `Current recorded allocations: ${exactAmountText(copy.current_allocated,p.currency)}`,
     ...copy.allocations.flatMap(a => [
-      `Invoice ${a.invoice_ref} · Job ${a.job_id} · Payment entry ${a.payment_id}`,
-      `Originally allocated: ${a.amount} ${p.currency}`,
-      a.state === 'removed' ? 'This payment entry has since been removed from the active ledger.'
+      `Invoice ${a.invoice_ref}`,
+      `Originally allocated: ${exactAmountText(a.amount,p.currency)}`,
+      a.state === 'removed' ? 'This payment has since been taken out and no longer counts.'
         : a.state === 'changed' ? 'This payment entry has changed since the account payment was recorded.' : 'Payment entry unchanged.',
-      ...(a.current_payment ? [`Current entry: ${a.current_payment.amount} ${p.currency} · ${a.current_payment.received_on}`,
+      ...(a.current_payment ? [`Current entry: ${exactAmountText(a.current_payment.amount,p.currency)} · ${customerDayText(a.current_payment.received_on)}`,
         ...(a.current_payment.method ? [`Current method: ${a.current_payment.method}`] : []),
         ...(a.current_payment.reference ? [`Current payment reference: ${a.current_payment.reference}`] : [])] : []),
-      `Invoice recorded paid: ${a.current_paid} ${p.currency}`,
-      ...(a.amount_credited ? [`Invoice credited: ${a.amount_credited} ${p.currency}`] : []),
-      `Invoice outstanding: ${a.current_outstanding} ${p.currency}`,
+      `Invoice recorded paid: ${exactAmountText(a.current_paid,p.currency)}`,
+      ...(a.amount_credited ? [`Invoice credited: ${exactAmountText(a.amount_credited,p.currency)}`] : []),
+      `Invoice outstanding: ${exactAmountText(a.current_outstanding,p.currency)}`,
       ...customerRefundBalanceLines(a,p.currency),
     ]),
-    `Recorded ${new Date(p.applied_at!).toISOString()}. Snapshot captured ${new Date(copy.captured_at).toISOString()}.`,
+    `Recorded on ${customerMomentText(p.applied_at!,timeZone)}. As of ${customerMomentText(copy.captured_at,timeZone)}.`,
     'This receipt reflects the business’s recorded payments and current invoice balances.',
+    `References: payment ${p.account_payment_id}, account ${p.account_id}`,
+    ...copy.allocations.map(a => `Invoice ${a.invoice_ref}: job ${a.job_id}, payment entry ${a.payment_id}`),
   ];
 };

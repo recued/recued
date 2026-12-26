@@ -74,6 +74,41 @@ export const PROSE_FUNCTION_WORDS: ReadonlySet<string> = new Set([
   'could', 'should', 'where', 'while', 'because', 'before', 'between',
 ]);
 
+/** What an address is called when it is a desk's and no person's: `support@`, `email@`, `updates@`. A contact is named after
+ *  its address until something says better, so every connected mailbox brings contacts with these names, and each is also a
+ *  word of Recued's own instructions, of its tools' descriptions and of most emails.
+ *
+ *  ⛔ LIVE, 2026-12-23: with contacts called "email" (`email@mail.salesforce.com`), "support", "updates" and "recued", a goal
+ *  read "An pii.Person1 (goal.send_email), a change in one of their apps … cap_pii.Person3 shows it to the user", and one
+ *  packet of the owner's chat had "Recued" replaced 320 times. The mask hid nobody: the address itself is hidden wherever it
+ *  stands. ⚠ Only desks: a first name that is also the address's (`nora@`) stays a name, here and in the list below. */
+export const ROLE_ADDRESS_WORDS: ReadonlySet<string> = new Set([
+  // ── Recued's own name: the word its instructions use most ──
+  'recued',
+
+  // ── RFC 2142's mailboxes, and those a mail server writes from ──
+  'info', 'information', 'marketing', 'sales', 'support', 'abuse', 'security', 'postmaster', 'hostmaster', 'webmaster', 'root',
+  'admin', 'administrator', 'system', 'server', 'mailer', 'mailer-daemon', 'noreply', 'no-reply', 'donotreply', 'do-not-reply', 'reply', 'replies',
+
+  // ── A company's desks ──
+  'account', 'accounts', 'accounting', 'billing', 'care', 'career', 'careers', 'compliance', 'contact', 'contacts', 'customer', 'customers',
+  'customercare', 'customerservice', 'client', 'clients', 'design', 'dev', 'developer', 'developers', 'engineering', 'enquiries', 'enquiry', 'finance',
+  'hr', 'inquiries', 'inquiry', 'job', 'jobs', 'legal', 'media', 'office', 'partner', 'partners', 'partnerships', 'pr', 'press', 'privacy',
+  'product', 'products', 'purchasing', 'qa', 'recruiting', 'recruitment', 'reception', 'research', 'service', 'services', 'talent', 'training',
+
+  // ── What a sender's address says it sends ──
+  'alert', 'alerts', 'booking', 'bookings', 'community', 'daily', 'delivery', 'digest', 'document', 'documents', 'email', 'emails', 'event', 'events',
+  'feedback', 'hello', 'invoice', 'invoices', 'member', 'members', 'membership', 'newsletter', 'newsletters', 'notification', 'notifications', 'notify',
+  'offer', 'offers', 'orders', 'payment', 'payments', 'project', 'projects', 'promo', 'promotions', 'question', 'questions', 'receipt', 'receipts',
+  'refund', 'refunds', 'reminder', 'reminders', 'report', 'reports', 'reservation', 'reservations', 'returns', 'rewards', 'shipment', 'shipping',
+  'statement', 'statements', 'subscribe', 'subscription', 'subscriptions', 'survey', 'surveys', 'ticket', 'tickets', 'travel', 'unsubscribe', 'update',
+  'updates', 'weekly', 'welcome',
+
+  // ── What an app calls its people, its parts and itself ──
+  'agent', 'agents', 'api', 'app', 'apps', 'assistant', 'bot', 'calendar', 'chat', 'digital', 'general', 'global', 'learn', 'meeting', 'meetings',
+  'online', 'success', 'test', 'user', 'users', 'web', 'website',
+]);
+
 /** High-frequency everyday English words — the single-token values withheld
  *  from the alias seed. Lower-cased; the Set dedupes the category overlaps. Kept
  *  intentionally curated (common, not exhaustive-dictionary) so a DISTINCTIVE
@@ -81,6 +116,9 @@ export const PROSE_FUNCTION_WORDS: ReadonlySet<string> = new Set([
 export const COMMON_SINGLE_TOKEN_WORDS: ReadonlySet<string> = new Set([
   // ── The closed function-word classes (also the matcher's exclusion set) ──
   ...PROSE_FUNCTION_WORDS,
+
+  // ── The names of desks, which stay matchable: "ask support" may mean one ──
+  ...ROLE_ADDRESS_WORDS,
 
   // ── Open-class members of the historical mixed block — seed-gated like
   //    every common word, but NOT in `PROSE_FUNCTION_WORDS` (each can be a
@@ -150,6 +188,14 @@ const commonnessKey = (value: string): string =>
     .replace(/[^\p{L}\p{N}]+$/u, '')
     .toLowerCase();
 
+/** Everyday words joined by a sign, one of them a desk's: `order-update`, `customer-success`, what a contact made from such
+ *  an address is called, and a workflow's own word for a kind of mail. ⚠ Not `mark.king`: that may be somebody. */
+const isDeskName = (key: string): boolean => {
+  const parts = key.split(/[-_.]+/);
+  return parts.length > 1 && parts.every((part) => COMMON_SINGLE_TOKEN_WORDS.has(part)) && parts.some((part) => ROLE_ADDRESS_WORDS.has(part));
+};
+const isEverydayKey = (key: string): boolean => COMMON_SINGLE_TOKEN_WORDS.has(key) || isDeskName(key);
+
 /** Is `value` a SINGLE-token common English word (any case)? When true the
  *  prefetch seed is withheld (the B4 commonness filter, design §5). A value with
  *  internal whitespace is multi-token → always seedable (returns false), so this
@@ -162,8 +208,13 @@ export const isCommonSingleTokenWord = (value: string): boolean => {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (trimmed.length === 0 || /\s/.test(trimmed)) return false;
-  return COMMON_SINGLE_TOKEN_WORDS.has(commonnessKey(trimmed));
+  return isEverydayKey(commonnessKey(trimmed));
 };
+
+/** Whether a text begins with a letter of a script that puts no space between words, or none before an ending (Korean
+ *  "Ada가"): whatever stood before it, a name or a number, has ended there. */
+export const startsUnspacedWord = (text: string): boolean =>
+  /^[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Thai}\p{scx=Laoo}\p{scx=Khmr}\p{scx=Mymr}]/u.test(text);
 
 /** Is `value` a grammatically-closed prose FUNCTION word ("me", "the", "it")?
  *  The prefetch matcher's exclusion predicate: such a token in a query is
@@ -197,5 +248,5 @@ export const shouldSeedEntityValue = (value: string): boolean => {
   if (/\s/.test(trimmed)) return true;
   const key = commonnessKey(trimmed);
   if ([...key].length <= 1) return false; // bare single char (or all-punctuation)
-  return !COMMON_SINGLE_TOKEN_WORDS.has(key);
+  return !isEverydayKey(key);
 };

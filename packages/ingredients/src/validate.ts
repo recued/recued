@@ -114,7 +114,7 @@ import {
   declaredOperationIdReservedPrefix,
 } from '@recued/contracts';
 import type { ConnectorRuntimeSpec, OpenApiAbsentReason } from '@recued/contracts';
-import { RISK_TIER_SET, isRiskTier } from '@recued/contracts';
+import { RISK_TIER_SET, isRiskTier, refsInJson, type WrittenRef } from '@recued/contracts';
 import { MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, SOFT_TIMEOUT_CEILING_MS } from './timeout.js';
 // cli `argv_template` SAFETY — the shared single source the authoring layer also
 // uses (no drift): the command token (`argv[0]`) must be a literal pinned to the
@@ -422,7 +422,7 @@ const validateInput = (m: Record<string, unknown>, add: AddFn): void => {
   // install time). Skip the leak check on the connection field
   // specifically; everything else still gates.
   const isConnection = m.kind === 'connection';
-  walkRefs(input, 'input', (ns, refPath) => {
+  walkRefs(input, 'input', ({ ns }, refPath) => {
     if (!RECIPE_NAMESPACES.has(ns)) return;
     if (isConnection && refPath === 'input.connection' && ns === 'config') return;
     add('error', 'recipe_namespace_ref', refPath,
@@ -432,8 +432,9 @@ const validateInput = (m: Record<string, unknown>, add: AddFn): void => {
   // Vault scope: {{vault.X.Y}} — X must match the ingredient's own publisher
   if (author && slug) {
     const expectedPublisher = publisherForIngredient(slug, author);
-    walkVaultRefs(input, 'input', (refPublisher, refPath) => {
-      if (refPublisher !== expectedPublisher) {
+    walkRefs(input, 'input', ({ ns, path }, refPath) => {
+      const refPublisher = path.split('.')[0]!;
+      if (ns === 'vault' && refPublisher !== expectedPublisher) {
         add('error', 'vault_scope_cross_publisher', refPath,
           `vault reference uses publisher '${refPublisher}' but this ingredient belongs to '${expectedPublisher}' — cross-publisher vault access is forbidden`);
       }
@@ -4198,19 +4199,15 @@ const validateAiBatch = (m: Record<string, unknown>, add: AddFn): void => {
 // Reference walkers
 // ────────────────────────────────────────────────────────────────
 
-/** Walk every string value in `node`, extract {{namespace.rest}} references,
- *  and invoke `onRef(namespace, path)` for each. */
+/** Walk every string value in `node`, extract its {{…}} references as a run reads them,
+ *  and invoke `onRef(ref, path)` for each. */
 const walkRefs = (
   node: unknown,
   path: string,
-  onRef: (namespace: string, refPath: string) => void,
+  onRef: (ref: WrittenRef, refPath: string) => void,
 ): void => {
   if (typeof node === 'string') {
-    const re = /\{\{([a-z_]+)\.[^}]+\}\}/g;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(node)) !== null) {
-      onRef(match[1], path);
-    }
+    for (const ref of refsInJson(JSON.stringify(node))) onRef(ref, path);
     return;
   }
   if (Array.isArray(node)) {
@@ -4220,31 +4217,6 @@ const walkRefs = (
   if (node && typeof node === 'object') {
     for (const [k, v] of Object.entries(node)) {
       walkRefs(v, `${path}.${k}`, onRef);
-    }
-  }
-};
-
-/** Walk {{vault.PUBLISHER.REST}} references specifically and report the publisher. */
-const walkVaultRefs = (
-  node: unknown,
-  path: string,
-  onVault: (publisher: string, refPath: string) => void,
-): void => {
-  if (typeof node === 'string') {
-    const re = /\{\{vault\.([a-z0-9_-]+)/g;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(node)) !== null) {
-      onVault(match[1], path);
-    }
-    return;
-  }
-  if (Array.isArray(node)) {
-    node.forEach((v, i) => walkVaultRefs(v, `${path}[${i}]`, onVault));
-    return;
-  }
-  if (node && typeof node === 'object') {
-    for (const [k, v] of Object.entries(node)) {
-      walkVaultRefs(v, `${path}.${k}`, onVault);
     }
   }
 };

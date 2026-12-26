@@ -221,7 +221,7 @@ const formConfig = (honeypot: boolean): IntakeFormConfig => ({
 /** `renders` decides the ONLY thing under test: does this recipe's response carry
  *  anything? A lead-capture recipe that hands the visitor a "Book a call" button
  *  renders; one that just files the lead does not. */
-const recipe = (renders: boolean): RecipeDefinition => ({
+const recipe = (renders: boolean, sells = false): RecipeDefinition => ({
   recipe_id: 'lead-capture',
   version: 1,
   ttl: 300,
@@ -231,7 +231,7 @@ const recipe = (renders: boolean): RecipeDefinition => ({
     author: 'local-author',
     supported_platforms: [],
   },
-  variables: {},
+  variables: sells ? { seller_offer_id: { label: 'Seller offer', type: 'string', default: '' } } : {},
   prefetch_steps: [],
   // The render section's `source` must name a real step, or the pair binding
   // refuses the recipe outright — which is the pair substrate doing its job, and
@@ -276,6 +276,8 @@ const fakeRes = () => {
 /** POST once and report what the visitor was actually sent. */
 const submit = async (input: {
   readonly renders: boolean;
+  /** Has the recipe the setting that names an offer? */
+  readonly sells?: boolean;
   readonly honeypot: boolean;
   readonly email: string;
   /** What the paired run answers. Defaults to a completed run. */
@@ -285,7 +287,7 @@ const submit = async (input: {
   const db = new Database(':memory:');
   ensureReceptionSchema(db);
   const config = formConfig(input.honeypot);
-  const savedRecipe = recipe(input.renders);
+  const savedRecipe = recipe(input.renders, input.sells);
   const pairStore = createReceptionIntakeRecipePairStore(db);
   const bound = receptionPairBinding({
     form_config: config,
@@ -427,6 +429,7 @@ describe('…and the OWNER is told exactly when the visitor is turned away', () 
     const told: IntakeFormTurnedAwayEvent[] = [];
     const seen = await submit({
       renders: true,
+      sells: true,
       honeypot: false,
       email: 'buyer@example.com',
       coordinate: async () => ({ kind: 'refused' as const, refusal: REFUSAL }),
@@ -450,6 +453,7 @@ describe('…and the OWNER is told exactly when the visitor is turned away', () 
     const told: IntakeFormTurnedAwayEvent[] = [];
     await submit({
       renders: true,
+      sells: true,
       honeypot: false,
       email: 'buyer@example.com',
       coordinate: async () => ({ kind: 'refused' as const }),
@@ -463,6 +467,7 @@ describe('…and the OWNER is told exactly when the visitor is turned away', () 
     const told: IntakeFormTurnedAwayEvent[] = [];
     const seen = await submit({
       renders: true,
+      sells: true,
       honeypot: false,
       email: 'buyer@example.com',
       coordinate: async () => { throw new Error('runner down'); },
@@ -488,9 +493,20 @@ describe('…and the OWNER is told exactly when the visitor is turned away', () 
     expect(told).toEqual([]);
   });
 
+  it('speaks of a payment only to someone who came to buy', async () => {
+    const seen = await submit({
+      renders: true, honeypot: false, email: 'visitor@example.com',
+      coordinate: async () => ({ kind: 'refused' as const }),
+    });
+    expect(seen.status).toBe(503);
+    expect(seen.body).toContain('could not finish your request');
+    expect(seen.body).not.toMatch(/payment|charged/);
+  });
+
   it('never costs the visitor their page when telling the owner throws', async () => {
     const seen = await submit({
       renders: true,
+      sells: true,
       honeypot: false,
       email: 'buyer@example.com',
       coordinate: async () => ({ kind: 'refused' as const, refusal: REFUSAL }),

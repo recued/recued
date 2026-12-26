@@ -2,6 +2,8 @@ import {
   CUSTOMER_ACCOUNT_PAYMENT_CORRECTION_RECIPE,
   CUSTOMER_ACCOUNT_PAYMENT_MAX_ALLOCATIONS,
   RpcError,
+  customerMomentText,
+  exactAmountText,
   type Conn,
   type CustomerAccountPaymentCorrectionPreview,
   type CustomerAccountPaymentCorrectionRecord,
@@ -11,6 +13,7 @@ import {
 import { correctionElements, renderAccountPaymentCorrectionReview } from './customer-account-payment-correction-review.js';
 import { ACCOUNT_PAYMENT_CORRECTION_STYLES } from './customer-account-payment-correction-styles.js';
 import { setCustomerReviewLink } from './customer-review-link.js';
+import { addRecordCodes } from './customer-record-codes.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 
@@ -148,7 +151,7 @@ export const mountCustomerAccountPaymentCorrections = (opts: {
     controls();
     focusHeading(heading);
   });
-  const runs = add(reviewActions, 'a', 'Review correction in Runs');
+  const runs = add(reviewActions, 'a', 'Review correction in Logs');
   runs.hidden = true;
   const evidence = add(reviewLayout, 'div');
   evidence.className = 'account-correction-evidence';
@@ -242,14 +245,15 @@ export const mountCustomerAccountPaymentCorrections = (opts: {
   const renderHistory = (entry: CustomerAccountPaymentCorrectionRecord) => {
     const card = add(history, 'article');
     card.setAttribute('data-account-correction-id', entry.correction_id);
-    const state = entry.applied_at === null ? 'Prepared correction' : entry.action === 'void' ? 'Voided account payment' : 'Corrected account payment';
-    add(card, 'h6', `${state} ${entry.correction_id}`);
-    add(card, 'p', `${entry.before_amount} → ${entry.after_amount} ${entry.currency}. ${entry.applied_at === null ? 'Prepared only.' : 'Applied ' + new Date(entry.applied_at).toISOString() + '.'}`);
+    const money = (amount: string) => exactAmountText(amount, entry.currency);
+    const state = entry.applied_at === null ? 'Correction prepared for the payment of' : entry.action === 'void' ? 'Voided account payment of' : 'Corrected account payment of';
+    add(card, 'h6', `${state} ${money(entry.before_amount)}`);
+    add(card, 'p', `${money(entry.before_amount)} → ${money(entry.after_amount)}. ${entry.applied_at === null ? 'Prepared only.' : 'Applied ' + customerMomentText(entry.applied_at, opts.payment?.serverTimeZone?.()) + '.'}`);
     add(card, 'p', `Reason: ${entry.reason}`);
     for (const allocation of entry.allocations) {
-      add(card, 'p', `${allocation.invoice_ref}: ${allocation.before.amount} → ${allocation.after?.amount ?? 'removed'}. Outstanding ${allocation.before_balance.outstanding} → ${allocation.after_balance.outstanding} ${entry.currency}.`);
+      add(card, 'p', `${allocation.invoice_ref}: ${money(allocation.before.amount)} → ${allocation.after ? money(allocation.after.amount) : 'removed'}. Outstanding ${money(allocation.before_balance.outstanding)} → ${money(allocation.after_balance.outstanding)}.`);
     }
-    if (entry.run_id) add(card, 'p', `Reviewed run: ${entry.run_id}`);
+    addRecordCodes(doc, card, [['Correction', entry.correction_id], ['Prepared in app', entry.prepared_by], ['Reviewed run', entry.run_id], ['Approved by', entry.actor]]);
   };
 
   const loadHistory = async (desired?: string, prior: Array<string | undefined> = []) => {
@@ -333,7 +337,7 @@ export const mountCustomerAccountPaymentCorrections = (opts: {
         const facts = add(label, 'span');
         facts.className = 'account-correction-allocation-facts';
         add(facts, 'strong', invoiceRef);
-        const balance = add(facts, 'span', `Allocated ${existing.amount} ${receipt.payment.currency} · Outstanding ${allocation.current_outstanding}`);
+        const balance = add(facts, 'span', `Allocated ${exactAmountText(existing.amount, receipt.payment.currency)} · Outstanding ${exactAmountText(allocation.current_outstanding, receipt.payment.currency)}`);
         balance.className = 'account-correction-current';
         balance.id = `recued-correction-balance-${allocation.payment_id}`;
         const field = add(label, 'input');
@@ -396,20 +400,20 @@ export const mountCustomerAccountPaymentCorrections = (opts: {
         queued = true;
         dirty = false;
         setCustomerReviewLink(doc, runs, result.run_id, '#reception/accounts');
-        showFeedback(reviewStatus, 'Account payment correction is waiting for your approval in Runs.');
+        showFeedback(reviewStatus, 'Account payment correction is waiting for your approval in Logs.');
         if (!runs.hidden) focusTarget = runs;
       } else if (result.success === true && result.run_terminated === undefined) {
         const saved = await conn('reception.accounts.payment.correction.history', { account_payment_id: paymentId, limit: 100 });
         if (disposed || current !== generation) return;
         if (!saved.corrections.some(entry => entry.correction_id === target.correction.correction_id && entry.applied_at !== null)) {
-          throw new Error('The correction is unconfirmed. Check Runs before trying again.');
+          throw new Error('The correction is unconfirmed. Check Logs before trying again.');
         }
         queued = true;
         dirty = false;
         showFeedback(reviewStatus, 'Account payment correction applied. View the updated receipt in payment history.');
         opts.onChanged();
       } else {
-        throw new Error('The correction was not confirmed. Check Runs before trying again.');
+        throw new Error('The correction was not confirmed. Check Logs before trying again.');
       }
       await loadHistory();
     } catch (error) {

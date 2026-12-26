@@ -52,8 +52,9 @@ test('missing setup gives review actions and refresh preserves unsaved recovery 
   await expect(page.locator(item('schedule'))).toContainText('Set up unattended backups');
   await expect(page.locator(item('monitor'))).toContainText('another host');
   await expect(page.locator(item('integrity'))).toContainText('checks are off');
-  await openBackupDisclosure(page, 'schedule'); await openBackupDisclosure(page, 'tools');
+  await openBackupDisclosure(page, 'schedule');
   await page.locator('[data-unattended-words]').fill('synthetic draft words');
+  await openBackupDisclosure(page, 'tools');
   await page.locator('[data-backup-watchdog-url]').fill('https://draft.example.test/private-token');
   await page.locator('[data-restore-readiness-refresh]').focus(); await page.keyboard.press('Enter');
   await expect(page.locator('[data-restore-readiness-refresh]')).toHaveAttribute('aria-disabled', 'false');
@@ -72,12 +73,14 @@ test('saved copy selection keeps its receipt and unsubmitted recovery key throug
   const uncertain = page.locator('[data-remote-backup-state="unconfirmed"]');
   await expect(uncertain.locator('[data-remote-backup-cleanup-note]')).toContainText('Storage denied access');
   await expect(uncertain.locator('[data-remote-backup-cleanup-connection]')).toHaveAttribute('href', '#connections/others/review-access/api/fixture-storage');
+  await page.getByRole('tab', { name: 'Saved copies' }).click();
   await openBackupCopyDetails(verified);
   const choose = verified.locator('[data-remote-backup-drill]'); await choose.focus(); await page.keyboard.press('Enter');
   const words = page.locator('[data-drill-words]'), selected = page.locator('[data-drill-selected]');
   await expect(words).toBeFocused(); await words.fill('synthetic unsubmitted recovery words');
   const id = (await verified.getAttribute('data-remote-backup-id'))!;
   await expect(selected).toContainText(id);
+  await page.getByRole('tab', { name: 'Saved copies' }).click();
   const blocked = uncertain.locator('[data-remote-backup-drill]');
   await expect(blocked).toHaveAttribute('aria-disabled', 'true'); await blocked.focus(); await page.keyboard.press('Enter');
   await expect(selected).toContainText(id); await expect(words).toHaveValue('synthetic unsubmitted recovery words');
@@ -110,10 +113,12 @@ test('disconnect clears passing claims and a late status cannot revive them afte
 
 test('extra backup checks surface problems while their forms stay closed until reviewed', async ({ page }) => {
   await open(page, 'failed_checks');
-  const tools = page.locator('[data-backup-disclosure="tools"]'), notice = page.locator('[data-backup-tools-attention]');
-  await expect(tools).toHaveJSProperty('open', false); await expect(notice).toBeVisible();
+  const tools = page.getByRole('tab', { name: 'Health & checks' }), notice = page.locator('[data-backup-tools-attention]');
+  await expect(tools).toHaveAttribute('aria-selected', 'false'); await expect(notice).toBeInViewport();
   await expect(page.locator('[data-backup-watchdog-url]')).toBeHidden();
   await notice.getByRole('button', { name: 'Review backup checks', exact: true }).click();
-  await expect(tools).toHaveJSProperty('open', true); await expect(tools.locator(':scope > summary')).toBeFocused();
+  await expect(tools).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-backup-health-status]')).toBeFocused();
+  await expect(page.locator('[data-backup-health-status]')).toBeInViewport();
   await expect(page.locator('[data-backup-watchdog-url]')).toBeVisible(); await noWrites(page);
 });

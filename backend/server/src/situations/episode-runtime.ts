@@ -343,7 +343,8 @@ export const createEpisodeRuntime = (deps: EpisodeRuntimeDeps) => {
    * is suppressed, when recall is switched off, and once its date (`on`, the day of
    * the situation it was offered with) is over in the owner's zone, since accepting
    * refuses a past date. A withdrawn offer is not made again that year. */
-  const refreshSuppressed = (): void => {
+  const refreshSuppressed = (): number => {
+    let withdrawn = 0;
     const today = assetDateAt(now(), deps.timeZone());
     for (let offset = 0; ;) {
       const page = proposals.list({ state: 'proposed', kind: 'recall', limit: 500, offset }); if (!page.length) break;
@@ -351,8 +352,10 @@ export const createEpisodeRuntime = (deps: EpisodeRuntimeDeps) => {
       for (const proposal of page) { const episode = typeof proposal.payload.episode_id === 'string' ? history.episode(proposal.payload.episode_id) : null;
         const lapsed = isAssetDate(proposal.payload.on) && proposal.payload.on < today;
         if (!episode || !safe(episode) || lapsed || proposal.origin === 'learner' && recallChoice() !== 'on' || !proposals.allows(proposal)) { proposals.outcome(proposal.id, 'retracted', now()); removed++; } }
+      withdrawn += removed;
       offset += page.length - removed;
     }
+    return withdrawn;
   };
   const tickOnce = async (): Promise<void> => {
     if (stopped || !deps.isVaultUnlocked()) return;

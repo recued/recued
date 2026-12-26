@@ -515,3 +515,32 @@ describe('handleConnectionCompleteVendorOAuth — a loopback dance proves its PK
     }
   });
 });
+
+/** QuickBooks has the company in its address and names it beside the code, never in the token response. A Recued opened on its own computer finishes
+ *  the sign-in here, and did not say which company: the connection was saved with the form's placeholder, and every call went to no company at all. */
+describe('handleConnectionCompleteVendorOAuth — a vendor whose address has the company in it (QuickBooks)', () => {
+  const SIGN_IN = { vendor: 'quickbooks', code: 'CODE', redirect_uri: 'http://localhost:7841/webclient/oauth-callback.html', client_id: 'CID', client_secret: 'SEC' };
+  const TOKENS = { status: 200, body: { access_token: 'A', refresh_token: 'R', token_type: 'bearer', expires_in: 3600 } };
+
+  it.each([[true, 'https://sandbox-quickbooks.api.intuit.com'], [false, 'https://quickbooks.api.intuit.com']])('makes the address of the company (test company: %s)', async (sandbox, host) => {
+    const { store, cleanup } = makeStore();
+    try {
+      const { fetcher } = makeFetcher([TOKENS]);
+      expect(await handleConnectionCompleteVendorOAuth({ store, fetcher }, { ...SIGN_IN, sandbox, realm_id: '9341457273016687' }))
+        .toMatchObject({ refresh_token: 'R', instance_url: `${host}/v3/company/9341457273016687` });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('⛔ without a company it says so before the code is used up, and nothing is saved that cannot work', async () => {
+    const { store, cleanup } = makeStore();
+    try {
+      const { fetcher, calls } = makeFetcher([]);
+      for (const more of [{}, { realm_id: ' ' }]) await expect(handleConnectionCompleteVendorOAuth({ store, fetcher }, { ...SIGN_IN, ...more })).rejects.toThrow(/did not say which company/);
+      expect(calls).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+});

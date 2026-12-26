@@ -37,18 +37,11 @@ ${panel} :is(.financial-fields, form[aria-label="Record customer account payment
 ${panel} :is(form[aria-label="Record customer account payment"], form[aria-label="Edit account contact defaults"], form[data-invoice-credit-editor], form[data-refund-editor]) > :is(p, .financial-actions, .financial-fields, [data-contact-default-actions], [data-account-payment-invoices], [data-invoice-credit-preview], [data-refund-preview], a),
 ${panel} :is(form, .financial-fields) > label:has(textarea) { grid-column: 1 / -1; }
 ${panel} :is([data-invoice-credit-editor], [data-refund-editor], [data-payment-correction-editor], [data-credit-correction-editor], [data-refund-correction-editor], [aria-label="Correct customer account payment"]) textarea { min-height: 100px; }
-${panel} form[aria-label="Find receivables"] { grid-template-columns: minmax(0, 1fr) minmax(180px, .6fr) minmax(140px, .4fr) auto; align-items: end; gap: 12px; }
-${panel} [data-aging-totals] { gap: 12px; }
-${panel} [data-aging-totals] dl { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; font-size: 12px; }
-${panel} [data-aging-totals] dd { font-variant-numeric: tabular-nums; }
 ${panel} [data-customer-financial-document] { gap: 16px; }
 ${panel} [data-customer-financial-document] .financial-balance { padding: 12px; border-radius: var(--wc-radius, 9px); }
 ${panel} [data-customer-financial-document] table { font-size: 12px; }
-@media (max-width: 900px) {
-  ${panel} form[aria-label="Find receivables"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 @media (max-width: 640px) {
-  ${panel} :is(.financial-fields, form[aria-label="Record customer account payment"], form[aria-label="Edit account contact defaults"], form[data-invoice-credit-editor], form[data-refund-editor], form[aria-label="Find receivables"]) { grid-template-columns: minmax(0, 1fr); }
+  ${panel} :is(.financial-fields, form[aria-label="Record customer account payment"], form[aria-label="Edit account contact defaults"], form[data-invoice-credit-editor], form[data-refund-editor]) { grid-template-columns: minmax(0, 1fr); }
   ${panel} article, ${panel}[data-receivables-aging] { padding: 12px; }
   ${panel} [data-account-contact-defaults] { padding: 12px; }
   ${panel} fieldset { padding: 10px; }

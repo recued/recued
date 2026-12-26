@@ -15,7 +15,7 @@ describe('calendar follow-up task draft', () => {
     expect(values).toMatchObject({ title: 'Launch planning', done: false, due_at: null });
     const body = String(values.body);
     expect(body).toContain('Calendar: Planning\nEvent: https://recued.example/client/#data/calendar/record/work%2Fone/cal%3Awork%3Aevent%3F%E4%BA%8C');
-    expect(body).toContain('1:30:00 AM PDT'); expect(body).toContain('1:30:00 AM PST'); expect(body).toContain('Time zone: America/Los_Angeles');
+    expect(body).toContain('1:30 AM PDT'); expect(body).toContain('1:30 AM PST'); expect(body).toContain('Time zone: America/Los_Angeles');
     expect(body).toContain('Event notes:\nBring the proposal.\nKeep the revised scope.');
     expect(body).not.toContain('secret'); expect(body).not.toContain('token=');
     const url = new URL(body.split('\n')[1]!.slice('Event: '.length));

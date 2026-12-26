@@ -35,7 +35,8 @@ for (const provider of ['gmail', 'graph'] as const) test(`snoozes ${provider} co
         { platform: 'mail', slug, adapter_type: provider, mail_snooze_available: true, mail_all_inboxes_available: true,
           auth_state: 'healthy', caps: {}, last_synced_at: now },
       ] } };
-      if (method === 'collection.list' && params.platform === 'mail') return { result: { records: table.list(params as unknown as CollectionListQuery) } };
+      if (method === 'collection.list' && params.platform === 'mail') return { result: { records: table.list(params as unknown as CollectionListQuery)
+        .map(row => ({ ...row, snoozed_until: snooze.until(row.hot_fields.thread_id) })) } };
       if (method === 'collection.get' && params.platform === 'mail') return { result: { record: table.get(String(params.record_id)) } };
       if (method === 'collection.mail.inbox.list') return { result: snooze.list(params as unknown as MailInboxListRequest, folder) };
       if (method === 'collection.mail.conversation.snooze') return { result: snooze.change(params as unknown as MailSnoozeChangeRequest, folder) };
@@ -92,6 +93,9 @@ for (const provider of ['gmail', 'graph'] as const) test(`snoozes ${provider} co
       setInterval(heartbeat, 10_000);
     });
     await putAside();
+    // "All saved mail", the view a mailbox opens on, keeps the conversation and says when it comes back.
+    await view.selectOption('all');
+    await expect(quote).toContainText('Snoozed until');
     await view.selectOption('snoozed');
     await expect(quote).toContainText('Snoozed until');
     await page.getByRole('button', { name: 'Return now', exact: true }).click();

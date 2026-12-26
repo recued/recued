@@ -73,12 +73,17 @@
 # over it.
 # bind_port = 7717
 
-# Inbound webhooks (Slack, Telegram, vendor callbacks) — off by
-# default; `true` turns the webhook paths on. Public delivery also
+# Webhooks from the internet (Slack, Telegram, vendor callbacks) —
+# off by default; `true` turns them on. That also
 # needs "collection.webhook.public_reachable" = true under [runtime]
 # below, an address the server is reached at (a name under
 # Settings → Server → Hostnames, or RECUED_PUBLIC_BASE_URL), and
 # /webhooks ticked Public under Settings → Server → Exposure.
+#
+# A webhook from your own network (Home Assistant, a script, your
+# phone at home) needs none of that: only /webhooks ticked LAN on
+# the same page, which a new server starts with.
+#
 # Webhooks are paths on the server's ports, not a port of their own.
 # D-096: Recued Cloud does NOT relay webhooks.
 # webhooks_enabled = false
@@ -107,6 +112,16 @@
 # 127.0.0.1 alone when it cannot tell which interface is the real
 # one. "127.0.0.1" serves only this machine.
 # "network.lan_bind_address" = "127.0.0.1"
+
+# How many calls a minute a program may make over MCP with one key.
+# One that asks more often is told to wait. 600 is the default.
+# "mcp.calls_per_minute" = 600
+#
+# A limit of their own for programs on other computers, and for those
+# that reach this server through a proxy or from outside its container.
+# 0, the default: the number above counts for them too. A reload
+# applies both; no restart needed.
+# "mcp.remote_calls_per_minute" = 60
 
 # Accept inbound webhooks from the internet. Set it once this server
 # is reachable from outside (a public hostname, or a tunnel you run),

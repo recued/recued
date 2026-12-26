@@ -144,13 +144,26 @@ describe('audience: public — drop the OWNER chrome, keep the RECIPE content', 
     expect(publicHtml).not.toContain('Recipes result panel');
   });
 
-  it("still shows the visitor everything about the visitor's OWN file", () => {
-    const publicHtml = renderFileArtifactBlock(artifact, { audience: 'public' });
-    expect(publicHtml).toContain('invoice.pdf');
-    expect(publicHtml).toContain('application/pdf');
-    expect(publicHtml).toContain('abc123');     // sha256 — a buyer's integrity check
-    expect(publicHtml).toContain('sub_777');    // their own submission reference
-    expect(publicHtml).toContain('paid');       // their own payment status
+  it('keeps the visitor’s file readable and its exact details available without scripts', () => {
+    const file = { ...artifact, size_bytes: 1_048_576, generated_at: Date.UTC(2026, 6, 11, 12), sha256: 'a'.repeat(64) };
+    const html = renderFileArtifactBlock(file, { audience: 'public', interactive: false, timeZone: 'America/Los_Angeles' });
+    const details = /<details><summary>File details<\/summary>[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+    const visible = html.replace(details, '');
+    for (const fact of ['invoice.pdf', 'PDF', '1.0 MB', 'Jul 11, 2026', '05:00 AM PDT', 'sub_777', 'paid']) {
+      expect(visible).toContain(fact);
+    }
+    for (const fact of ['application/pdf', '1,048,576 bytes', '2026-07-11T12:00:00.000Z', 'SHA-256', file.sha256]) {
+      expect(visible).not.toContain(fact);
+      expect(details).toContain(fact);
+    }
+  });
+
+  it('keeps an unfamiliar type escaped in the details and never guesses a size or time', () => {
+    const html = renderFileArtifactBlock({ ...artifact, mime_type: 'other/<img>', size_bytes: -1, generated_at: null }, { audience: 'public' });
+    expect(html).not.toContain('<img>');
+    expect(html).toContain('other/&lt;img&gt;');
+    expect(html.split('<details>')[0]).not.toMatch(/other\/|PDF/);
+    expect(html.split('<details>')[0]).toMatch(/Unknown size[\s\S]*Unknown time/);
   });
 
   it('leaves the owner surface byte-for-byte as it was (default audience)', () => {

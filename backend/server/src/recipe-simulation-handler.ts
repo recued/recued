@@ -17,7 +17,7 @@ const requireId = (id: unknown): string => {
   return id;
 };
 
-export const makeRecipeSimulationHandlers = (): HandlerSlice<ServerRpcRegistry, Methods, WsClient> => {
+export const makeRecipeSimulationHandlers = (ownerTimeZone?: () => string | undefined): HandlerSlice<ServerRpcRegistry, Methods, WsClient> => {
   // RPC dispatch makes a fresh identity projection for each request. The socket
   // is the stable connection key, so another tab cannot cancel this test.
   const active = new WeakMap<object, { id: string; abort: AbortController }>();
@@ -45,7 +45,7 @@ export const makeRecipeSimulationHandlers = (): HandlerSlice<ServerRpcRegistry, 
         const timeout = setTimeout(() => abort.abort(new RpcError('timeout', 'Recipe test exceeded 30 seconds.', 408)), 30_000);
         timeout.unref();
         try {
-          return await simulateRecipe(parsed.recipe, req.sample, abort.signal);
+          return await simulateRecipe(parsed.recipe, req.sample, abort.signal, ownerTimeZone?.());
         } catch (error) {
           if (abort.signal.aborted) throw abort.signal.reason;
           throw new RpcError('bad_request', error instanceof Error ? error.message : 'Recipe test failed.', 400);

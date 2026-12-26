@@ -53,7 +53,11 @@ const fixture = () => {
     target_server: 'self', picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'fixture', model_id: 'fixture' },
   });
   const state = async (id: string) => (await bridge.snapshot(bound.session_id)).deliveries.find(d => d.message_id === id)!;
-  const wait = (id: string, expected: object) => vi.waitFor(async () => expect(await state(id)).toMatchObject(expected));
+  // As in the delivery and round-trip tests, allow time for real file I/O
+  // and the delivery pump under load. Finish as soon as the receipt matches.
+  const wait = (id: string, expected: object) => vi.waitFor(
+    async () => expect(await state(id)).toMatchObject(expected), { timeout: 8_000, interval: 10 },
+  );
   return { db, key, store, blobs, files, source, scratch, bridge, bound, sent, uploaded, ingest, add, state, wait, register,
     lock: () => { locked = true; }, account: () => { account = 'slack:T2:B2'; },
   };

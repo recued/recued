@@ -39,9 +39,10 @@ export interface ContextServer {
    *      { "transform": "date_parse", "input": "2026-10-20T00:00:00",
    *        "time_zone": "{{context.server.time_zone}}" }
    *
-   *  A recipe's date transforms otherwise read the server PROCESS's clock,
-   *  which on a server in UTC is hours from the owner's (D-315 slice 7: a
-   *  date-only stay booked on the evening before, west of UTC). */
+   *  A date step that names no `time_zone`, and a `{{…:date}}` in text, read and
+   *  print in it too (2026-12-22): on a server in UTC they used the machine's
+   *  clock, hours from the owner's. `date_period` alone keeps UTC days when it
+   *  names no zone. */
   time_zone?: string;
 }
 

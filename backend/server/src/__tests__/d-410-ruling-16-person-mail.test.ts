@@ -54,7 +54,16 @@ describe('D-410 ruling 16, part 5c-2 — the colleague\'s email', () => {
     expect(email.body_text).toContain('What: Pay out: acme-payouts.payout.create, in Acme payouts\nTo: acct_ana\n'
       + 'Amount: 125.00 USD\nFor: bill b1\nAccount: acme-payouts');
     expect(email.body_text).toContain('reply to this email with just one of these options:\n- Approve\n- Do not approve');
-    expect(email.body_text).toContain('If no one answers by 2026-12-05 09:30 UTC, the action does not run.');
+    expect(email.body_text).toContain('If no one replies by 2026-12-05 09:30 UTC, the action does not run.');
+  });
+
+  it('says a question is passed on and the action waits; once one of them wrote back it names no time limit (2026-12-25)', () => {
+    const { ask } = world();
+    const asks = 'If you want to ask something first, reply with your question: it is passed on, and the action waits until you answer. ';
+    expect(ownerCheckPersonEmail(ask).body_text).toContain(`${asks}If no one replies by 2026-12-05 09:30 UTC`);
+    const reminder = ownerCheckPersonEmail({ ...ask, wrote_back_at: ask.asked_at + 1 }, { reminder: true });
+    expect(reminder.body_text).toContain(`${asks}It has no time limit now.`);
+    expect(reminder.body_text).not.toContain('UTC');
   });
 
   it('a reply is matched to an answer exactly: "Do not approve" is never a yes, and anything more is no answer', () => {

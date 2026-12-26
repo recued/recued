@@ -64,3 +64,22 @@ it('keeps the prior timestamp and bytes when an update is cancelled during downl
   expect(read).toHaveBeenCalledOnce();
   expect(await opts.store.read(recordId)).toMatchObject(stored);
 });
+
+it('does not report a copy as current after another tab removes it during the version check', async () => {
+  const opts = setup();
+  const signal = new AbortController().signal;
+  const selection = { record_id: recordId };
+  await saveOfflineFileCopy(opts, selection, signal);
+  const copy = (await opts.store.read(recordId))!;
+  await expect(saveOfflineFileCopy(opts, selection, signal, copy.revision)).resolves.toBe('current');
+
+  const preview = opts.callers.preview;
+  opts.callers.preview = async (args, signal) => {
+    const result = await preview(args, signal);
+    await opts.store.remove(copy);
+    return result;
+  };
+  await expect(saveOfflineFileCopy(opts, selection, signal, copy.revision)).rejects.toThrow(/changed in another tab/);
+  expect(await opts.store.read(recordId)).toBeUndefined();
+  expect(opts.callers.read).toHaveBeenCalledOnce();
+});

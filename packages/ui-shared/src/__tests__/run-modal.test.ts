@@ -53,6 +53,8 @@ import {
   type RunModalCaps,
   type RunModalState,
 } from '../run-modal/index.js';
+import { recipeMaker, targetRequiredText } from '../run-modal/model.js';
+import { TABLE_VARIABLE_ATTR } from '../variable-widgets.js';
 
 // ── fixtures ──────────────────────────────────────────────────────
 
@@ -342,6 +344,14 @@ describe('run-modal model', () => {
     expect(recipeDisplayName(noName)).toBe('bare');
   });
 
+  it('names who made a recipe, and asks for a missing record by the fields of the form', () => {
+    expect(['recued-core', 'kitchen', 'acme'].map(recipeMaker)).toEqual(['Made by Recued', 'Your own recipe', 'Made by acme']);
+    const variables = { deal_id: { label: 'Deal', type: 'text' } };
+    expect(targetRequiredText([{ kind: 'config', key: 'deal_id' }, { kind: 'context', key: 'entity_id' }], variables))
+      .toBe('This works on one record. Fill in “Deal” and “Entity ID” first.');
+    expect(targetRequiredText([{ kind: 'page', key: 'page' }])).toMatch(/^This works on a page that is open in a connected browser\./u);
+  });
+
   it('plural', () => {
     expect(plural(1, 'step')).toBe('1 step');
     expect(plural(2, 'step')).toBe('2 steps');
@@ -351,15 +361,17 @@ describe('run-modal model', () => {
 // ── render ────────────────────────────────────────────────────────
 
 describe('run-modal render', () => {
-  it('keeps structured config values in the open JSON editor instead of a lossy text input', () => {
+  it('leaves a place for a table, and other structured values to the open JSON editor instead of a lossy text input', () => {
     // Authored object hints are admitted at the recipe boundary ahead of the typed union.
     const entry = recipeEntry('structured', { variables: {
       customer: { label: 'Customer', type: 'object' },
+      inputs: { label: 'Inputs', type: 'json' },
     } as unknown as RecipeDefinition['variables'] });
-    const html = renderRunModal(stateWith({ config_text: JSON.stringify({ customer: { name: 'Ana' } }) }), entry, CAPS_FULL);
+    const html = renderRunModal(stateWith({ config_text: JSON.stringify({ customer: { name: 'Ana' }, inputs: ['a', 'b'] }) }), entry, CAPS_FULL);
     expect(html).not.toContain('[object Object]');
     expect(html).not.toContain('data-var-key="customer"');
-    expect(html).toContain('Customer: Edit <code>customer</code> in Config JSON below.');
+    expect(html).toContain(`${TABLE_VARIABLE_ATTR}="customer"`);
+    expect(html).toContain('Inputs: change it under “Edit as JSON” below, as <code>inputs</code>.');
     expect(html).toMatch(/<details class="run-modal-advanced"[^>]*\sopen(?:\s|=|>)/);
     expect(html).toContain('&quot;name&quot;:&quot;Ana&quot;');
   });
@@ -511,6 +523,12 @@ describe('run-modal render', () => {
     const errored = renderRunModal(stateWith({ run_error: 'boom' }), recipe, CAPS_FULL);
     expect(errored).toContain('boom');
     expect(errored).toContain('role="alert"');
+    // What the form asks for stands beside Run, not as a result below the form; a later error is a result again.
+    const asked = renderRunModal(stateWith({ run_error: 'Days: type a number.', run_ask: 'Days: type a number.' }), recipe, CAPS_FULL);
+    expect(asked.split('<footer')[1]).toContain('role="alert">Days: type a number.<');
+    expect(asked).not.toContain('Run error');
+    expect(renderRunModal(stateWith({ run_error: 'boom', run_ask: 'Days: type a number.' }), recipe, CAPS_FULL))
+      .toContain('Run error');
   });
 
   it('⛔ Run tab: a run that returned errors says why (D-312)', () => {
@@ -529,7 +547,7 @@ describe('run-modal render', () => {
     }), recipe, CAPS_FULL);
     expect(failed).toContain('Run returned errors');
     expect(failed).toContain(RUN_MODAL_REASON_ATTR);
-    expect(failed).toContain('notification-send: &quot;slak&quot; is not a channel (step send)');
+    expect(failed).toContain('notification-send: &quot;slak&quot; is not a channel');
     // An error's details can carry addresses; only its message is shown.
     expect(failed).not.toContain('someone@example.com');
     // A hold says what it is already.
@@ -766,7 +784,10 @@ describe('run-modal render', () => {
       variables: { limit: 25, include_closed: false },
     });
     const html = renderRunModal(stateWith(), recipe, CAPS_FULL);
-    expect(html).toContain('<summary>Run with overrides</summary>');
+    expect(html).toContain('<summary>Edit as JSON</summary>');
+    expect(html).toContain('There is nothing to fill in.');
+    // The fold names what can be written there, with the values of now.
+    expect(html).toContain('Settings that have no field here: <code>limit</code> (now 25), <code>include_closed</code> (now false).');
     expect(html).toContain(RUN_MODAL_CONFIG_ATTR);
     expect(html).not.toContain('var-limit');
     expect(html).not.toContain('var-include_closed');
@@ -775,7 +796,7 @@ describe('run-modal render', () => {
     // The qualifier describes "the fields above", and there are none here: the
     // copy keyed on `varKeys` (declared) rather than on rendered rows, so a
     // primitive-only recipe pointed a reader at an empty panel.
-    expect(html).not.toContain('overrides the fields above');
+    expect(html).not.toContain('the fields above');
   });
 
   // The positive case that keeps the assertion above a fix and not a deletion:
@@ -786,7 +807,8 @@ describe('run-modal render', () => {
     });
     const html = renderRunModal(stateWith(), recipe, CAPS_FULL);
     expect(html).toContain('var-status');
-    expect(html).toContain('overrides the fields above');
+    expect(html).toContain('They win over the fields above.');
+    expect(html).not.toContain('There is nothing to fill in.');
   });
 
   it('D-319 — a row has no Config of its own, and names its dish once there are several', () => {
@@ -956,7 +978,7 @@ describe('run-modal wire', () => {
     handle.setConfigText('{unfinished');
     handle.setConnection('crm', 'personal');
     expect(handle.getState()).toMatchObject({ config_text: '{unfinished', connection_choice: { crm: 'sales' },
-      run_error: 'Fix Config JSON before changing accounts.' });
+      run_error: 'Repair the JSON before you change the account.' });
     handle.setConfigText('{"person":"42"}');
     handle.setConnection('crm', 'personal');
     expect(JSON.parse(handle.getState().config_text)).toEqual({});
@@ -1255,6 +1277,52 @@ describe('run-modal wire', () => {
     // Not a dish of this recipe: nothing changes.
     handle.setDish('dsh_elsewhere');
     expect(handle.getState().dish_id).toBe('dsh_work');
+  });
+
+  it('⛔ a number box left empty: Run asks for a needed one; an optional one leaves out the dish’s own value', async () => {
+    const recipe = recipeEntry('correct-money', { variables: {
+      price: { label: 'Customer price', type: 'number', default: 85 },
+      tip: { label: 'Tip', type: 'number', optional: true },
+      days: 30,
+    } });
+    const execute = vi.fn(async () => executeResponse());
+    const handle = wire({ recipe, dishes: [dishOf('dsh_main', true, '', { price: 90, tip: 5 })], execute });
+    const type = (varKey: string, value: string): void => (handle.element as unknown as FakeEl).dispatch('input', { target: {
+      value, dataset: { varKey, varType: 'number' }, hasAttribute: () => false, getAttribute: () => null, closest: () => null,
+    } });
+
+    type('price', '');
+    type('tip', '');
+    await handle.confirmRun();
+    expect(execute).not.toHaveBeenCalled();
+    expect(handle.getState().run_error).toBe('Customer price: type a number.');
+    expect(handle.element.innerHTML.split('<footer')[1]).toContain('Customer price: type a number.');
+
+    type('price', '0');
+    await handle.confirmRun();
+    // `null` says "no tip": without the key, the run would take the dish's 5.
+    expect(execute).toHaveBeenCalledWith({ recipe_id: 'correct-money', config: { price: 0, tip: null }, dish_id: 'dsh_main' });
+  });
+
+  it('⛔ a choice nobody made: Run asks for a needed one; an optional one set back to "Not set" leaves out the dish’s own', async () => {
+    const recipe = recipeEntry('record-outcome', { variables: {
+      outcome: { label: 'Outcome', type: 'enum', options: ['won', 'lost'] },
+      visible: { label: 'Visible', type: 'boolean', optional: true },
+    } });
+    const execute = vi.fn(async () => executeResponse());
+    const handle = wire({ recipe, dishes: [dishOf('dsh_main', true, '', { visible: true })], execute });
+    const choose = (varKey: string, varType: string, value: string): void => (handle.element as unknown as FakeEl).dispatch('change', { target: {
+      value, tagName: 'SELECT', dataset: { varKey, varType }, hasAttribute: () => false, getAttribute: () => null, closest: () => null,
+    } });
+
+    choose('visible', 'boolean', '');
+    await handle.confirmRun();
+    expect(execute).not.toHaveBeenCalled();
+    expect(handle.getState().run_error).toBe('Outcome: choose one.');
+
+    choose('outcome', 'select', 'lost');
+    await handle.confirmRun();
+    expect(execute).toHaveBeenCalledWith({ recipe_id: 'record-outcome', config: { visible: null, outcome: 'lost' }, dish_id: 'dsh_main' });
   });
 
   it('D-319 — opened from no dish, it runs as the main one, wherever the list has it', async () => {
@@ -1807,7 +1875,7 @@ describe('D-321 P2 / C2 — a failed run offers what its step needed', () => {
     const handle = wire({ recipe: recipeEntry(), execute: vi.fn(async () => failed(true)), nextStepForResult });
     await handle.confirmRun();
     const html = handle.element.innerHTML;
-    expect(html).toContain('exa-catalog returned 401 Unauthorized (step search)');
+    expect(html).toContain('exa-catalog returned 401 Unauthorized');
     expect(html).toContain('Exa did not accept this run’s sign-in.');
     expect(html).toContain(`href="#connections/others/review-access/api/exa" ${RUN_MODAL_NEXT_STEP_ATTR}>Reconnect Exa</a>`);
     expect(html.indexOf(RUN_MODAL_REASON_ATTR)).toBeLessThan(html.indexOf(RUN_MODAL_NEXT_STEP_ATTR));
@@ -1888,6 +1956,189 @@ describe('D-346 follow-up — a next step the dialog fixes in one click', () => 
   });
 });
 
+/** 2026-12-24 — a loop goes on past the items that failed and the run ends as a success: with a coding tool switched
+ *  off that every issue needed, the dialog said "Run completed" and offered nothing. */
+describe('2026-12-24 — a run that went on past the items that failed', () => {
+  const flushAll = async (): Promise<void> => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+  const press = (handle: ReturnType<typeof wire>): void => {
+    const actor = { getAttribute: (k: string) => (k === RUN_MODAL_ACTION_ATTR ? 'next-action' : null), focus: () => {} };
+    (handle.element as unknown as FakeEl).dispatch('click',
+      { target: { closest: (sel: string) => (sel === `[${RUN_MODAL_ACTION_ATTR}]` ? actor : null) } } as never);
+  };
+  const coding = () => recipeEntry('work-on-issues', {
+    variables: { tool: { label: 'Coding tool', type: 'enum', options: ['Pi', 'OpenCode'], default: 'OpenCode' } },
+  } as unknown as Partial<RecipeDefinition>);
+  const choose = (handle: ReturnType<typeof wire>, value: string): void =>
+    (handle.element as unknown as FakeEl).dispatch('change', { target: {
+      value, dataset: { varKey: 'tool', varType: 'enum' }, hasAttribute: () => false, getAttribute: () => null, closest: () => null,
+    } });
+  const tasks = (failed: number, over: Partial<ServerExecuteResponse> = {}): ServerExecuteResponse => executeResponse(true, {
+    steps: [
+      { id: 'probe', type: 'connector', skipped: false, duration_ms: 1, error: null, foreach: { items: 2, failed: 0 } },
+      { id: 'task', type: 'connector', skipped: false, duration_ms: 1, error: null, foreach: { items: 2, failed } },
+    ],
+    ...(failed > 0 ? { run_needs: [{
+      kind: 'switch', step_id: 'task', ingredient_id: 'opencode', operation_id: 'opencode.task', went_on: true,
+    }] } : {}),
+    ...over,
+  });
+  const LEAD = 'OpenCode is switched off for you, so what needed it did not run.';
+  const NOTICE = 'OpenCode is switched off for you, so a run would stop there.';
+  const offer = (run: () => Promise<void> = async () => {}) => (result: ServerExecuteResponse) =>
+    (result.run_needs === undefined ? null
+      : { lead: LEAD, links: [], action: { text: 'Turn it on', run, done: 'OpenCode is on now. Run it again.' } });
+  const notice = (tool = 'OpenCode', run: () => Promise<void> = async () => {}) => ({
+    lead: `${tool} is switched off for you, so a run would stop there.`, links: [],
+    action: { text: 'Turn it on', run, done: `${tool} is on now.` },
+  });
+  const buttons = (handle: ReturnType<typeof wire>): number =>
+    handle.element.innerHTML.split(`${RUN_MODAL_ACTION_ATTR}="next-action"`).length - 1;
+
+  it('says so, with what they needed and its button; a run whose items all went through completed', async () => {
+    const execute = vi.fn<() => Promise<ServerExecuteResponse>>().mockResolvedValueOnce(tasks(2)).mockResolvedValueOnce(tasks(0));
+    const handle = wire({ recipe: coding(), execute, nextStepForResult: offer() });
+    await handle.confirmRun();
+    expect(handle.element.innerHTML).toContain('<span>Partial result</span>');
+    expect(handle.element.innerHTML).not.toContain('Run completed');
+    expect(handle.element.innerHTML).toContain(LEAD);
+    expect(buttons(handle)).toBe(1);
+    press(handle);
+    await flushAll();
+    expect(handle.element.innerHTML).toContain('OpenCode is on now. Run it again.');
+    await handle.confirmRun();
+    expect(handle.element.innerHTML).toContain('<span>Run completed</span>');
+    expect(handle.element.innerHTML).not.toContain('OpenCode is');
+  });
+
+  it('every item failing is said with nothing to offer too; a held or ended run says that instead', async () => {
+    const alone = { steps: [{ id: 'task', type: 'connector', skipped: false, duration_ms: 1, error: null, foreach: { items: 2, failed: 2 } }] };
+    const shown = async (result: ServerExecuteResponse): Promise<string> => {
+      const handle = wire({ recipe: coding(), execute: vi.fn(async () => result), nextStepForResult: offer() });
+      await handle.confirmRun();
+      return handle.element.innerHTML;
+    };
+    const { run_needs: _none, ...nothingNamed } = tasks(2, alone);
+    expect(await shown(nothingNamed)).toContain('<span>All items failed</span>');
+    const held = await shown(tasks(2, { ...alone, awaiting_approval: true }));
+    expect(held).toContain('<span>Awaiting approval</span>');
+    expect(held).not.toContain(LEAD);
+  });
+
+  // 2026-12-24 — three briefings were sent from the form, which said only "Run completed, 103 steps · 3 items · 0.2
+  // seconds". Whom they went to stood on the page behind it.
+  it('"View result" closes the window, then the host leads to the whole result behind it', async () => {
+    const went: string[] = [];
+    const behind = { onClose: () => { went.push('closed'); }, onViewResult: () => { went.push('result'); } };
+    const pressResult = (handle: ReturnType<typeof wire>): void => {
+      const actor = { getAttribute: (k: string) => (k === RUN_MODAL_ACTION_ATTR ? 'whole-result' : null), focus: () => {} };
+      (handle.element as unknown as FakeEl).dispatch('click',
+        { target: { closest: (sel: string) => (sel === `[${RUN_MODAL_ACTION_ATTR}]` ? actor : null) } } as never);
+    };
+    const button = `${RUN_MODAL_ACTION_ATTR}="whole-result">View result</button>`;
+    let finish!: (result: ServerExecuteResponse) => void;
+    const handle = wire({ recipe: coding(), ...behind, execute: vi.fn<() => Promise<ServerExecuteResponse>>()
+      .mockResolvedValueOnce(tasks(0)).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; })) });
+    expect(handle.element.innerHTML).not.toContain(button);
+    await handle.confirmRun();
+    expect(handle.element.innerHTML).toContain(button);
+    // Another run is on its way: the window stays, as it does for Cancel, and leads nowhere.
+    const again = handle.confirmRun();
+    pressResult(handle);
+    expect(went).toEqual([]);
+    finish(tasks(0)); await again;
+    pressResult(handle);
+    expect(went).toEqual(['closed', 'result']);
+
+    // No page behind it shows a result, or none yet: no button.
+    const html = async (opts: Partial<Parameters<typeof wire>[0]>, result: ServerExecuteResponse): Promise<string> => {
+      const one = wire({ recipe: coding(), ...opts, execute: vi.fn(async () => result) });
+      await one.confirmRun(); return one.element.innerHTML;
+    };
+    expect(await html({}, tasks(0))).not.toContain(button);
+    expect(await html(behind, tasks(0, { awaiting_approval: true }))).not.toContain(button);
+  });
+
+  it('tells the host the settings it ran with', async () => {
+    const seen: unknown[] = [];
+    const handle = wire({ recipe: coding(), execute: vi.fn(async () => tasks(2)),
+      nextStepForResult: (_result, config) => { seen.push(config); return null; } });
+    choose(handle, 'Pi');
+    await handle.confirmRun();
+    expect(seen).toEqual([{ tool: 'Pi' }]);
+  });
+
+  it('⛔ one offer at a time: what the run needed takes the place of the notice above Run, and its button does its own work', async () => {
+    const turned: string[] = [];
+    const handle = wire({ recipe: coding(), execute: vi.fn(async () => tasks(2)),
+      beforeRun: async () => notice('OpenCode', async () => { turned.push('notice'); }),
+      nextStepForResult: offer(async () => { turned.push('run'); }) });
+    await flushAll();
+    expect(handle.element.innerHTML).toContain(NOTICE);
+    await handle.confirmRun();
+    expect(handle.element.innerHTML).toContain(LEAD);
+    expect(handle.element.innerHTML).not.toContain(NOTICE);
+    expect(buttons(handle)).toBe(1);
+    press(handle);
+    await flushAll();
+    expect(turned).toEqual(['run']);
+  });
+
+  it('⛔ a notice whose button worked does not come back after the run', async () => {
+    const handle = wire({ recipe: coding(), execute: vi.fn(async () => tasks(0)), beforeRun: async () => notice() });
+    await flushAll();
+    press(handle);
+    await flushAll();
+    expect(handle.element.innerHTML).toContain('OpenCode is on now.');
+    await handle.confirmRun();
+    expect(handle.element.innerHTML).toContain('<span>Run completed</span>');
+    expect(handle.element.innerHTML).not.toContain(NOTICE);
+  });
+
+  it('a notice nobody acted on stays above Run while no offer takes its place', async () => {
+    const need = tasks(2).run_needs!;
+    for (const result of [
+      tasks(0),
+      // A held run says it waits; one whose items all went through has nothing to put a need under.
+      tasks(2, { success: false, awaiting_approval: true }),
+      tasks(0, { run_needs: need }),
+    ]) {
+      const handle = wire({ recipe: coding(), execute: vi.fn(async () => result), beforeRun: async () => notice(), nextStepForResult: offer() });
+      await flushAll();
+      await handle.confirmRun();
+      expect(handle.element.innerHTML).toContain(NOTICE);
+      expect(handle.element.innerHTML).not.toContain(LEAD);
+    }
+  });
+
+  it('a changed setting speaks for the next run: its notice takes the place of the last run’s offer', async () => {
+    const turned: string[] = [];
+    const handle = wire({ recipe: coding(), execute: vi.fn(async () => tasks(2)),
+      beforeRun: async (config) => notice(String(config.tool ?? 'OpenCode'), async () => { turned.push(String(config.tool)); }),
+      nextStepForResult: offer(async () => { turned.push('run'); }) });
+    await flushAll();
+    await handle.confirmRun();
+    choose(handle, 'Pi');
+    await flushAll();
+    expect(handle.element.innerHTML).toContain('Pi is switched off for you, so a run would stop there.');
+    expect(handle.element.innerHTML).not.toContain(LEAD);
+    expect(buttons(handle)).toBe(1);
+    press(handle);
+    await flushAll();
+    expect(turned).toEqual(['Pi']);
+  });
+
+  it('⛔ an answer asked for before the run and late after it does not push the run’s own offer aside', async () => {
+    let answer!: (step: ReturnType<typeof notice>) => void;
+    const handle = wire({ recipe: coding(), execute: vi.fn(async () => tasks(2)),
+      beforeRun: () => new Promise((resolve) => { answer = resolve; }), nextStepForResult: offer() });
+    await handle.confirmRun();
+    answer(notice());
+    await flushAll();
+    expect(handle.element.innerHTML).toContain(LEAD);
+    expect(handle.element.innerHTML).not.toContain(NOTICE);
+  });
+});
+
 /** D-321 C2 — what would stop a run, said above Run as the dialog opens. */
 describe('D-321 C2 — the dialog says before a run what would stop it', () => {
   const flushAll = async (): Promise<void> => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
@@ -1902,6 +2153,97 @@ describe('D-321 C2 — the dialog says before a run what would stop it', () => {
     expect(html).toContain(`href="#packs/ripgrep" ${RUN_MODAL_NEXT_STEP_ATTR}>Open Ripgrep Pack</a>`);
     expect(html.indexOf(RUN_MODAL_BEFORE_RUN_ATTR)).toBeLessThan(html.indexOf('confirm-run'));
     expect(html).not.toMatch(/confirm-run"\s+disabled/);
+  });
+
+  // 2026-12-24 — with "OpenCode" chosen, the notice still spoke of the tool chosen as the dialog opened.
+  describe('asks again once its settings have changed', () => {
+    const coding = () => recipeEntry('work-on-issues', {
+      variables: { tool: { label: 'Coding tool', type: 'enum', options: ['Codex', 'OpenCode'], default: 'Codex' } },
+    } as unknown as Partial<RecipeDefinition>);
+    const choose = (handle: ReturnType<typeof wire>, value: string): void =>
+      (handle.element as unknown as FakeEl).dispatch('change', { target: {
+        value, dataset: { varKey: 'tool', varType: 'enum' }, hasAttribute: () => false, getAttribute: () => null, closest: () => null,
+      } });
+    const off = (tool: string, run: () => Promise<void> = async () => {}) => ({
+      lead: `${tool} is switched off for you.`, links: [], action: { text: 'Turn it on', run, done: `${tool} is on now.` },
+    });
+    const press = (handle: ReturnType<typeof wire>): void => {
+      const actor = { getAttribute: (k: string) => (k === RUN_MODAL_ACTION_ATTR ? 'next-action' : null), focus: () => {} };
+      (handle.element as unknown as FakeEl).dispatch('click',
+        { target: { closest: (sel: string) => (sel === `[${RUN_MODAL_ACTION_ATTR}]` ? actor : null) } } as never);
+    };
+
+    it('about the choice as it stands now, and once per change', async () => {
+      const asked: unknown[] = [];
+      const handle = wire({ recipe: coding(), beforeRun: async (config) => {
+        asked.push(config);
+        return config.tool === 'none' ? null : off(String(config.tool ?? 'Codex'));
+      } });
+      await flushAll();
+      expect(handle.element.innerHTML).toContain('Codex is switched off for you.');
+      choose(handle, 'OpenCode');
+      choose(handle, 'OpenCode');
+      await flushAll();
+      expect(asked).toEqual([{}, { tool: 'OpenCode' }]);
+      expect(handle.element.innerHTML).toContain('OpenCode is switched off for you.');
+      expect(handle.element.innerHTML).not.toContain('Codex is switched off for you.');
+      // A choice nothing stands in the way of takes the notice away.
+      choose(handle, 'none');
+      await flushAll();
+      expect(handle.element.innerHTML).not.toContain(RUN_MODAL_BEFORE_RUN_ATTR);
+    });
+
+    it('⛔ an answer about an earlier choice that comes late is not shown, nor one that fails', async () => {
+      const answers = new Map<string, (step: ReturnType<typeof off>) => void>();
+      const handle = wire({ recipe: coding(), beforeRun: (config) => (config.tool === 'gone'
+        ? Promise.reject(new Error('offline'))
+        : new Promise((resolve) => { answers.set(String(config.tool ?? 'Codex'), resolve); })) });
+      choose(handle, 'OpenCode');
+      answers.get('OpenCode')!(off('OpenCode'));
+      await flushAll();
+      answers.get('Codex')!(off('Codex'));
+      await flushAll();
+      expect(handle.element.innerHTML).toContain('OpenCode is switched off for you.');
+      choose(handle, 'gone');
+      await flushAll();
+      expect(handle.element.innerHTML).not.toContain('is switched off for you.');
+    });
+
+    it('⛔ never swaps the notice while its button works, and asks again after', async () => {
+      let release!: () => void;
+      const turned: string[] = [];
+      const handle = wire({ recipe: coding(), beforeRun: async (config) => {
+        const tool = String(config.tool ?? 'Codex');
+        return turned.includes(tool) ? null : off(tool, () => new Promise<void>((resolve) => {
+          release = () => { turned.push(tool); resolve(); };
+        }));
+      } });
+      await flushAll();
+      press(handle);
+      choose(handle, 'OpenCode');
+      await flushAll();
+      expect(handle.element.innerHTML).toContain('Codex is switched off for you.');
+      release();
+      await flushAll();
+      expect(turned).toEqual(['Codex']);
+      // Not "OpenCode is on now.": that one was never turned on.
+      expect(handle.element.innerHTML).toContain('OpenCode is switched off for you.');
+      expect(handle.element.innerHTML).toContain(`${RUN_MODAL_ACTION_ATTR}="next-action">Turn it on</button>`);
+    });
+
+    it('the button does what the newest answer says, though its words are the same', async () => {
+      const turned: string[] = [];
+      const handle = wire({ recipe: coding(), beforeRun: async (config) => ({
+        ...off('OpenCode'), action: { text: 'Turn it on', run: async () => { turned.push(String(config.tool)); }, done: 'OpenCode is on now.' },
+      }) });
+      await flushAll();
+      choose(handle, 'OpenCode');
+      await flushAll();
+      press(handle);
+      await flushAll();
+      expect(turned).toEqual(['OpenCode']);
+      expect(handle.element.innerHTML).toContain('OpenCode is on now.');
+    });
   });
 
   it('says nothing when nothing would stop it, or the read fails', async () => {

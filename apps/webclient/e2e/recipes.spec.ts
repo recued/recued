@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { HARNESS_URL, LIST_PREVIEW, SHELL_CONTENT, installFullAppHooks } from './helpers/full-app.js';
 import { clickActionGlyph } from './helpers/action-glyph.js';
-import { installedRecipeOpener, openDiscoveredRecipe } from './helpers/recipes.js';
+import { installedRecipeOpener, openDiscoveredRecipe, packToBringIn, servePackToBringIn } from './helpers/recipes.js';
 
 /** Recipes browser journeys against the deterministic full-app harness. */
 installFullAppHooks();
@@ -938,6 +938,66 @@ test('Recipes keeps setup navigation, a table draft, and paging focused as a wid
   await expect(shortcut).toBeVisible();
 });
 
+// D-282 B7. The stylesheet alone leaves the codes out and brings them back, and
+// gives a comment room on a phone, so only a browser can say whether it does.
+test('Recipes leaves a list’s codes out until they are asked for, and keeps them through a repaint', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    window.__connectionsFixture = async (method, args) => {
+      if (method !== 'execute') return undefined;
+      const { recipe_id } = args as { recipe_id: string };
+      return { result: {
+        recipe_id, recipe_hash: `hash-${recipe_id}`, success: true, errors: [], steps: [], duration_ms: 10,
+        output: { sidebar: [], render: [{
+          type: 'table',
+          label: 'Photo sets',
+          data: {
+            columns: [
+              { field: 'label', label: 'Set' }, { field: 'status', label: 'Status' },
+              { field: 'customer', label: 'Customer' }, { field: 'photos', label: 'Photos' },
+              { field: 'note', label: 'Note' }, { field: 'id', label: 'Set id' },
+            ],
+            rows: [{
+              id: 'rec_d6460f8a-0062-4c1e-9b0a-5f0f3b8f7a11', label: 'Garden wall', status: 'open',
+              customer: 'leo@home.example', photos: 4,
+              note: 'Leo asked twice when the wall is done; please call back before Friday',
+            }],
+          },
+        }] },
+      }};
+    };
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed&recipe_default_run=1#recipes/autorun-live-1`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
+  await detail.getByRole('button', { name: 'Run', exact: true }).press('Enter');
+  await expect(detail.getByRole('cell', { name: 'Garden wall', exact: true })).toBeVisible();
+  const heading = detail.getByRole('columnheader', { name: 'Set id', exact: true });
+  const code = detail.getByRole('cell', { name: /^rec_d6460f8a/ });
+  const tick = detail.getByRole('checkbox', { name: 'Show codes: Set id', exact: true });
+  await expect(heading).toHaveCount(0);
+  await expect(code).toHaveCount(0);
+  // Four lines at most. It took twelve, a word each, when every column was as narrow as its longest word.
+  expect((await detail.getByRole('cell', { name: /^Leo asked twice/ }).boundingBox())!.height).toBeLessThan(90);
+
+  await tick.press('Space');
+  await expect(tick).toBeFocused();
+  // Its column is the last of a list wider than a phone.
+  await expect(code).toBeInViewport({ ratio: 0.9 });
+  await page.evaluate(() => window.__app.fireMessage({
+    type: 'server_event',
+    event: {
+      kind: 'recipe_runnability_changed', cursor: 81,
+      recipes: [{ recipe_id: 'autorun-live-1', status: 'runnable', dependencies: [] }],
+    },
+  }));
+  await expect(tick).toBeChecked();
+  await expect(tick).toBeFocused();
+  await expect(code).toBeVisible();
+  await tick.press('Space');
+  await expect(code).toHaveCount(0);
+});
+
 test('Recipes restores the replaced detail Run opener after execution', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?recipes=installed`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -1864,6 +1924,37 @@ test('Recipes Discover keeps dependency install ownership through a slow failure
   await expect(action).toBeFocused();
 });
 
+test('Escape at a question over the Packs dialog cancels the question and keeps the dialog', async ({ page }) => {
+  await page.route('https://recued.com/catalog/**', route => route.fulfill({ json: {
+    versions: {}, total: 1, totalPages: 1, page: 1, facets: {},
+    rows: [{ recipe_id: 'mail-digest', publisher_id: 'recued-core', name: 'Mail digest', version: 2,
+      depends_on: ['recued-core.missing-mail'] }],
+  } }));
+  await page.addInitScript(() => {
+    window.__connectionsFixture = async method => (method !== 'recipe.installBySlug' ? undefined : { result: { result: {
+      ok: false, failure: { code: 'own_recipe', message: '',
+        own_recipe: { name: 'Mail digest', copy_name: 'My version of Mail digest' } },
+    } } });
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed#recipes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.locator('[data-recued-discovery-tab="discover"]').click();
+  const preview = await openDiscoveredRecipe(page, 'Mail digest');
+  await preview.getByRole('button', { name: 'Install', exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Install Mail digest' });
+  const install = dialog.locator('[data-recued-recipe-dialog-install]');
+  await install.press('Enter');
+  const question = page.getByRole('dialog', { name: 'Replace your version of “Mail digest”?' });
+  await expect(question).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(question).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(install).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
 test('Desktop Recipes keeps install actions in reach while reviewing and retrying Pack grants', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 620 });
   const packRows = [
@@ -1897,22 +1988,18 @@ test('Desktop Recipes keeps install actions in reach while reviewing and retryin
     }
     await route.abort();
   });
-  await page.addInitScript((packs) => {
-    const grantable = {
-      manifest_version: 2, slug: 'project-files', publisher: 'recued-core', name: 'Project files',
-      description: 'Manage project files.', version: 1, recipes: [], requires: ['install_bulk_pack'],
-      tags: [], service_kind: 'entity_platform',
-      contents: [{
-        type: 'composition',
-        composition: {
-          schema_version: 1, slug: 'project-file-operations',
-          ingredients: [{ slug: 'vendor', kind: 'connection' }],
-          operations: [{
-            op: 'project-files.update', ingredient: 'vendor', risk: 'write', approval: 'ask', bind: {},
-          }],
-        },
+  const updatesFiles = [{
+    type: 'composition',
+    composition: {
+      schema_version: 1, slug: 'project-file-operations',
+      ingredients: [{ slug: 'vendor', kind: 'connection' }],
+      operations: [{
+        op: 'project-files.update', ingredient: 'vendor', risk: 'write', approval: 'ask', bind: {},
       }],
-    };
+    },
+  }];
+  const toBringIn = packRows.map(({ slug, name }) => packToBringIn(slug, name, slug === 'project-files' ? updatesFiles : []));
+  await page.addInitScript(({ packs, known }) => {
     const requests: unknown[] = [];
     window.__connectionsFixture = async (method, args) => {
       if (method === 'packs.list') return { result: {
@@ -1920,10 +2007,12 @@ test('Desktop Recipes keeps install actions in reach while reviewing and retryin
           ...pack, publisher: 'recued-core', version: 1, description: pack.name,
           pre_install: false, installed_any_version: pack.installed, requires: ['install_bulk_pack'],
           recipe_count: 0, recipe_refs: [], body_visibility_grant_keys: [], body_visibility_grant_count: 0,
-          ...(pack.slug === 'project-files' ? { manifest: grantable } : {}),
         })),
         installed_versions: packs.filter(pack => pack.installed).map(({ slug }) => ({ slug, version: 1 })),
       } };
+      if (method === 'packs.install_preview') {
+        return { result: known.find(({ manifest }) => manifest.slug === (args as { slug?: string }).slug) };
+      }
       if (method === 'packs.installBySlug') {
         requests.push(args);
         sessionStorage.setItem('recipe-desktop-review-installs', JSON.stringify(requests));
@@ -1932,7 +2021,7 @@ test('Desktop Recipes keeps install actions in reach while reviewing and retryin
         } } } };
       }
     };
-  }, packRows);
+  }, { packs: packRows, known: toBringIn });
   await page.goto(`${HARNESS_URL}?recipes=installed&settle_reads=1&hold_rpc=packs.installBySlug#recipes`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.locator('[data-recued-discovery-tab="discover"]').click();
@@ -2068,6 +2157,7 @@ test('Recipes gives a missing dependency a named mobile install target', async (
       json: { error: 'Marketplace catalogue unavailable.' },
     });
   });
+  await servePackToBringIn(page, packToBringIn('installed-mail', 'Installed Mail'));
   await page.goto(
     `${HARNESS_URL}?recipes=installed&packs=installed&packs_installed=0`,
   );
@@ -2121,6 +2211,7 @@ test('Recipes contains long dependency consent content at a narrow viewport', as
       },
     });
   });
+  await servePackToBringIn(page, packToBringIn(longPackSlug, 'Installed Mail'));
   await page.goto(
     `${HARNESS_URL}?recipes=installed&packs=installed`
     + '&packs_installed=0&connection_text=long#recipes',

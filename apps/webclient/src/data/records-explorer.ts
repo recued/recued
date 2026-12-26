@@ -18,8 +18,8 @@ import type {
 // One byte formatter for the whole product — B / KB / MB / GB / TB. These
 // numbers are quota ceilings (`1_000_000`) and payload totals, and both read as
 // digit soup at `.toLocaleString()` width.
-import { formatPressureBytes, isRecordsQuotaUnlimited, isRecordsViewGroupField, recordFieldLabel } from '@recued/contracts';
-import { e, renderReferenceLink } from '@recued/ui-shared';
+import { formatPressureBytes, isDateOnlyDue, isRecordsQuotaUnlimited, isRecordsViewGroupField, recordFieldLabel } from '@recued/contracts';
+import { e, renderReferenceLink, clientTimeHtml, counted } from '@recued/ui-shared';
 import {
   recordsFieldLabel,
   recordsViewHasDraft,
@@ -180,14 +180,24 @@ const getPath = (record: RecordsFriendlyRecord, path: string): unknown => {
 };
 
 const displayValue = (value: unknown, longText = false): string => {
-  if (value === null) return 'null';
-  if (value === undefined) return '—';
+  if (value === null || value === undefined) return '—';
   const rendered = typeof value === 'string'
     ? value
     : typeof value === 'object'
       ? JSON.stringify(value)
       : String(value);
   return longText && rendered.length > 100 ? `${rendered.slice(0, 100)}…` : rendered;
+};
+
+type RecordsField = RecordsEntitySnapshot['fields'][number];
+
+/** A field's value as a person reads it. A moment arrives as a machine stamp (`2026-12-20T23:03:00.000Z`) and stood on the
+ *  page like that; one kept as a whole day (midnight UTC) is that day everywhere. */
+const valueHtml = (value: unknown, field: RecordsField, longText = false): string => {
+  const at = field.kind === 'datetime' && typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(at) ? e(displayValue(value, longText))
+    : isDateOnlyDue(at) ? `<time datetime="${e(value as string)}">${e(new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(at))}</time>`
+      : clientTimeHtml(at);
 };
 
 const stateLabel = (namespace: RecordsNamespaceView): string => {
@@ -292,13 +302,12 @@ const renderReference = (value: unknown, locked = false): string => {
 
 const renderCell = (
   record: RecordsFriendlyRecord,
-  field: NonNullable<RecordsExplorerState['selectedNamespace']>['schema']['entities'][string]['fields'][number],
+  field: RecordsField,
 ): string => {
   const value = field.kind === 'id' ? record.id : getPath(record, field.key);
   const classified = field.privacy !== undefined;
-  const shown = classified ? '••••' : displayValue(value, field.kind === 'text');
   return `<td data-field="${e(field.key)}"${classified ? ' data-masked="true"' : ''}>
-    <span>${classified || field.kind !== 'ref' ? e(shown) : renderReference(value)}</span>
+    <span>${classified ? '••••' : field.kind === 'ref' ? renderReference(value) : valueHtml(value, field, field.kind === 'text')}</span>
     ${classified ? `<small class="records-pii-tag">${e(field.privacy!)}</small>` : ''}
   </td>`;
 };
@@ -309,7 +318,10 @@ const renderList = (state: RecordsExplorerState, batch: RecordsRecipeBatchView |
   if (namespace === null || kind === null) return '<p class="records-empty">Choose a pack and record kind.</p>';
   const entity = namespace.schema.entities[kind];
   if (entity === undefined) return '<p role="alert">The installed schema no longer contains this kind.</p>';
-  const fields = entity.fields.slice(0, 6);
+  // Six columns: the first six, unless more fields are hidden here than that leaves room to tell two records apart by.
+  const open = entity.fields.filter(field => field.privacy === undefined).slice(0, 6);
+  const hidden = entity.fields.filter(field => field.privacy !== undefined).slice(0, 6 - open.length);
+  const fields = entity.fields.filter(field => open.includes(field) || hidden.includes(field));
   if (state.records.length === 0) {
     const filtered = Object.keys(state.view.filters ?? {}).length > 0;
     const locked = recordsControlsLocked(state) || state.exporting || state.outboxRefreshing
@@ -322,7 +334,7 @@ const renderList = (state: RecordsExplorerState, batch: RecordsRecipeBatchView |
     </div>`;
   }
   if (compact) return renderCompactList(state, entity, batch);
-  return `<div class="records-table-scroll" data-recued-scroll-rail><table class="records-table">
+  return `${hiddenNamesNote(entity)}<div class="records-table-scroll" data-recued-scroll-rail><table class="records-table">
     <thead><tr>${batch?.selecting ? '<th scope="col">Select</th>' : ''}${fields.map((field) => `<th scope="col">${e(recordsFieldLabel(field))}${field.privacy ? `<small>${e(field.privacy)}</small>` : ''}</th>`).join('')}<th scope="col">Revision</th></tr></thead>
     <tbody>${state.records.map((record) => `<tr data-action="${RECORDS_OPEN_RECORD_ACTION}"
       ${RECORDS_ID_ATTR}="${e(record.id)}">${batch?.selecting ? `<td>${renderRecordsRecipeBatchCheckbox(record.id, batch)}</td>` : ''}
@@ -338,12 +350,44 @@ interface RecordsInspectorLayout {
   pendingId?: string;
 }
 
+const isWords = (field: RecordsField) => field.kind === 'string' || field.kind === 'text';
 const recordTitleField = (entity: RecordsEntitySnapshot | undefined) => entity?.fields.slice(0, 6)
-  .find(field => (field.kind === 'string' || field.kind === 'text') && field.privacy === undefined);
+  .find(field => isWords(field) && field.privacy === undefined);
 
 const recordTitle = (record: RecordsFriendlyRecord, field: ReturnType<typeof recordTitleField>): string => {
   const value = field ? getPath(record, field.key) : undefined;
   return typeof value === 'string' && value.trim() ? displayValue(value.trim(), true) : record.id;
+};
+
+/** An open record shows every field, so its heading is its own name, hidden in the list or not. */
+const ownNameField = (entity: RecordsEntitySnapshot) => entity.fields.slice(0, 6)
+  .find(field => isWords(field) && field.privacy !== 'external_id' && field.privacy !== 'account_id');
+
+/** Said above a list that hides what its records are called: what is missing, and where it stands. */
+const hiddenNamesNote = (entity: RecordsEntitySnapshot): string => ownNameField(entity)?.privacy !== undefined
+  ? '<p class="records-help">Names and other personal details are hidden in this list. Open a record to see them.</p>' : '';
+
+/** What a list says of one record: its title, and the open fields that tell it from the next one. ⛔ A kind whose names are
+ *  hidden was a column of equal words ("open", "open", "open") over ids the table beside it hides: there the word carries
+ *  its label ("Status open"), and an id the schema hides is not printed. */
+const recordRow = (record: RecordsFriendlyRecord, entity: RecordsEntitySnapshot) => {
+  const shown = (field: RecordsField) => {
+    const value = getPath(record, field.key);
+    return typeof value === 'number' || typeof value === 'boolean' || (typeof value === 'string' && value.trim() !== '');
+  };
+  const said = (field: RecordsField) => `<b>${e(recordsFieldLabel(field))}</b> ${valueHtml(getPath(record, field.key), field, true)}`;
+  const open = entity.fields.filter(field => field.privacy === undefined && field.kind !== 'id' && field.kind !== 'ref' && shown(field));
+  const idHidden = entity.fields.some(field => field.kind === 'id' && field.privacy !== undefined);
+  const titleField = recordTitleField(entity);
+  const named = titleField !== undefined && shown(titleField)
+    && !entity.fields.slice(0, entity.fields.indexOf(titleField)).some(field => isWords(field) && field.privacy !== undefined);
+  // Without a word of its own the title is the record's id, unless the schema hides that and another field is open.
+  const lead = titleField !== undefined && shown(titleField) ? titleField : idHidden ? open[0] : undefined;
+  const title = lead === undefined ? e(record.id) : named ? e(recordTitle(record, lead)) : said(lead);
+  const preview = open.filter(field => field !== lead).slice(0, named ? 2 : 3).map(said);
+  const id = lead === undefined || idHidden ? '' : `<small>${e(record.id)}</small>`;
+  const spoken = lead === undefined ? '' : (id ? [title] : [title, ...preview]).join(' · ').replace(/<[^>]*>/gu, '');
+  return { title, id, preview, described: spoken ? ` aria-description="${spoken}"` : '' };
 };
 
 const renderCompactList = (
@@ -351,26 +395,16 @@ const renderCompactList = (
   entity: RecordsEntitySnapshot,
   batch?: RecordsRecipeBatchView,
 ): string => {
-  const titleField = recordTitleField(entity);
-  const fields = entity.fields.filter(field => field !== titleField && field.privacy === undefined
-    && field.kind !== 'id' && field.kind !== 'ref');
   const locked = recordsControlsLocked(state);
-  return `<ul class="records-compact-list" aria-label="Records results">
+  return `${hiddenNamesNote(entity)}<ul class="records-compact-list" aria-label="Records results">
     ${state.records.map(record => {
-      const title = recordTitle(record, titleField);
-      const preview: string[] = [];
-      for (const field of fields) {
-        const value = getPath(record, field.key);
-        if (!(typeof value === 'number' || typeof value === 'boolean' || (typeof value === 'string' && value.trim()))) continue;
-        preview.push(`<span><b>${e(recordsFieldLabel(field))}</b> ${e(displayValue(value, true))}</span>`);
-        if (preview.length === 2) break;
-      }
+      const { title, id, preview, described } = recordRow(record, entity);
       return `<li class="records-compact-row">${batch?.selecting ? renderRecordsRecipeBatchCheckbox(record.id, batch) : ''}
         <button type="button" class="records-row-open" data-action="${RECORDS_OPEN_RECORD_ACTION}" ${RECORDS_ID_ATTR}="${e(record.id)}"
-          aria-label="Open record ${e(record.id)}"${title !== record.id ? ` aria-description="${e(title)}"` : ''}${locked ? ' aria-disabled="true"' : ''}>
-          <strong>${e(title)}</strong>
-          ${title !== record.id ? `<small>${e(record.id)}</small>` : ''}
-          ${preview.length ? `<span class="records-row-preview">${preview.join('')}</span>` : ''}
+          aria-label="Open record ${e(record.id)}"${described}${locked ? ' aria-disabled="true"' : ''}>
+          <strong>${title}</strong>
+          ${id}
+          ${preview.length ? `<span class="records-row-preview">${preview.map(said => `<span>${said}</span>`).join('')}</span>` : ''}
           <span class="records-row-affordance" aria-hidden="true">Open ›</span>
         </button>
       </li>`;
@@ -379,16 +413,16 @@ const renderCompactList = (
 };
 
 const renderInspectorList = (state: RecordsExplorerState, inspector: RecordsInspectorLayout, batch?: RecordsRecipeBatchView): string => {
-  const titleField = recordTitleField(state.selectedNamespace?.schema.entities[state.selectedKind ?? '']);
+  const entity = state.selectedNamespace?.schema.entities[state.selectedKind ?? ''];
+  if (entity === undefined) return '';
   const locked = recordsControlsLocked(state) || state.exporting || state.outboxRefreshing || state.changesRefreshing || state.markingReviewed;
-  return `<ul class="records-inspector-list" aria-label="Records results">
+  return `${hiddenNamesNote(entity)}<ul class="records-inspector-list" aria-label="Records results">
     ${state.records.map(record => {
-      const title = recordTitle(record, titleField);
-      const description = title === record.id ? '' : ` aria-description="${e(title)}"`;
+      const { title, id, preview, described } = recordRow(record, entity);
       return `<li>${batch?.selecting ? renderRecordsRecipeBatchCheckbox(record.id, batch) : ''}
         <button type="button" data-action="${RECORDS_OPEN_RECORD_ACTION}" ${RECORDS_ID_ATTR}="${e(record.id)}"
-        aria-label="Open record ${e(record.id)}"${description}${record.id === state.detail?.id ? ' aria-current="true"' : ''}${record.id === inspector.pendingId ? ' aria-busy="true"' : ''}${locked ? ' aria-disabled="true"' : ''}>
-        <strong>${e(title)}</strong>${title !== record.id ? `<small>${e(record.id)}</small>` : ''}
+        aria-label="Open record ${e(record.id)}"${described}${record.id === state.detail?.id ? ' aria-current="true"' : ''}${record.id === inspector.pendingId ? ' aria-busy="true"' : ''}${locked ? ' aria-disabled="true"' : ''}>
+        <strong>${title}</strong>${id || preview.slice(0, 2).map(said => `<small>${said}</small>`).join('')}
       </button></li>`;
     }).join('')}
   </ul>`;
@@ -406,7 +440,7 @@ const renderDetail = (state: RecordsExplorerState, inspector?: RecordsInspectorL
   const locked = closeLocked || inspector?.pendingId !== undefined;
   const canTrash = state.canTrash && !!state.detailIncarnation && namespace.state.state === 'ready';
   const error = state.error ? `<p role="alert">${e(state.error)}</p>` : '';
-  const title = record && inspector ? recordTitle(record, recordTitleField(entity)) : record?.id ?? 'Record details';
+  const title = record && inspector ? recordTitle(record, ownNameField(entity)) : record?.id ?? 'Record details';
   const heading = `<h3 id="records-detail-title" tabindex="-1">${e(title)}</h3>`;
   const identity = `${namespaceKey(namespace)} / ${kind}${inspector && record && title !== record.id ? ` / ${record.id}` : ''}`;
   const scope = `<small>${e(identity)}</small>`;
@@ -428,13 +462,13 @@ const renderDetail = (state: RecordsExplorerState, inspector?: RecordsInspectorL
   const recordActions = inspector
     ? actions.length ? `<div class="records-inspector-actions">${actions.join('')}</div>` : ''
     : actions.map(action => `<div>${action}</div>`).join('');
-  const storage = `<div class="records-detail-meta">Pack version ${record._record.version} · revision ${record._record.revision} · created ${new Date(record._record.created_at).toISOString()} · updated ${new Date(record._record.updated_at).toISOString()}</div>`;
+  const storage = `<div class="records-detail-meta">Pack version ${record._record.version} · revision ${record._record.revision} · created ${clientTimeHtml(record._record.created_at)} · updated ${clientTimeHtml(record._record.updated_at)}</div>`;
   return `${header}
     ${recordActions}
     <dl>${entity.fields.map((field) => {
       const value = field.kind === 'id' ? record.id : getPath(record, field.key);
       return `<div><dt>${e(recordsFieldLabel(field))} ${field.privacy ? `<small class="records-pii-tag">${e(field.privacy)}</small>` : ''}</dt>
-        <dd>${field.kind === 'ref' ? renderReference(value, locked) : e(displayValue(value))}</dd>${inspector ? '' : `<small>${e(field.kind)} · ${e(field.slot)}${field.required ? ' · required' : ''}</small>`}</div>`;
+        <dd>${field.kind === 'ref' ? renderReference(value, locked) : valueHtml(value, field)}</dd>${inspector ? '' : `<small>${e(field.kind)} · ${e(field.slot)}${field.required ? ' · required' : ''}</small>`}</div>`;
     }).join('')}</dl>
     ${!inspector && customerWatch ? `<div>${customerWatch}</div>` : ''}
     ${inspector ? '' : storage}
@@ -496,7 +530,7 @@ export const renderTriggeredRun = ({ recipe_id, status, last_attempt }: RecordsT
   const delivery = status === 'pending' ? (last_attempt ? 'Retry pending' : 'Pending')
     : status === 'dead_letter' ? 'Delivery stopped' : (last_attempt ? '' : 'Delivered');
   const outcome = last_attempt ? watcherOutcomes[last_attempt.outcome] : '';
-  const runId = last_attempt?.outcome === 'skipped' ? undefined : last_attempt?.run_id;
+  const runId = last_attempt?.run_id;
   const link = runId ? ` <a href="${e(serializeLogsRunAddress({ runId }))}">Open run</a>` : '';
   return `<code>${e(recipe_id)}</code> · ${e([outcome, delivery].filter(Boolean).join(' · '))}${link}`;
 };
@@ -591,10 +625,10 @@ const renderOutbox = (state: RecordsExplorerState): string => {
       const confirming = state.retiringEventId === item.event.event_id;
       const retiring = confirming && state.retiringEventBusy;
       return `<li data-status="${e(item.status)}"><div><div class="records-outbox-event-heading"><strong>${e(item.event.type)}</strong><span><span aria-hidden="true">·</span> ${renderReference(`${item.event.entity}/${encodeURIComponent(item.event.id)}`, recordsControlsLocked(state))}</span></div>
-        <small>${e(item.status)} · ${item.retry_count} retries · ${new Date(item.event.created_at).toISOString()}</small>
+        <small>${e(item.status)} · ${counted(item.retry_count, 'retry', 'retries')} · ${clientTimeHtml(item.event.created_at)}</small>
         ${item.error ? `<p role="alert">${e(item.error)}</p>` : ''}</div>
         ${item.deliveries.length ? `<details><summary>${item.deliveries.length} delivery target${item.deliveries.length === 1 ? '' : 's'}</summary><ul>${item.deliveries.map((delivery) =>
-          `<li>${renderTriggeredRun(delivery)} · ${delivery.retry_count} retries${delivery.error ? ` · ${e(delivery.error)}` : ''}</li>`).join('')}</ul></details>` : ''}
+          `<li>${renderTriggeredRun(delivery)} · ${counted(delivery.retry_count, 'retry', 'retries')}${delivery.error ? ` · ${e(delivery.error)}` : ''}</li>`).join('')}</ul></details>` : ''}
         ${pending && state.canRetireEvents ? confirming
           ? `<div class="records-delete-confirm" role="alert"><p>Retire this exact pending event? It will not run and will remain dead-letter audit evidence.</p>
               <div class="records-event-actions">

@@ -31,14 +31,26 @@
  *     to the connection record actually bound at install is the consumer's
  *     (readiness UI's) job. */
 
-import type { BulkPackManifest } from './bulk-pack.js';
-import type { IngredientRow } from './op-model.js';
+import type { BulkPackManifest, PackCompositionContentRef, PackContentRef } from './bulk-pack.js';
+import type { IngredientRow, PackOperationRow } from './op-model.js';
 
 /** The connection-slot name an ingredient's ops dispatch through — the
  *  `http` / `connection` / `mcp` shared-config `connection` field. cli / ai /
  *  storage ingredients bind none (no OAuth scope to attribute). */
-const ingredientConnectionSlot = (row: IngredientRow): string | undefined =>
+const ingredientConnectionSlot = (row: Pick<IngredientRow, 'http' | 'connection' | 'mcp'>): string | undefined =>
   row.http?.connection ?? row.connection?.connection ?? row.mcp?.connection;
+
+/** What a pack's manifest says of its sign-in: its name, the service, and the scopes each operation needs. A server has the whole
+ *  manifest of few of the packs installed on it; of the others it has this much, from what their install saved. */
+export interface PackSignInNeeds extends Pick<BulkPackManifest, 'slug' | 'name' | 'connection_requirements'> {
+  contents?: readonly (Exclude<PackContentRef, PackCompositionContentRef> | {
+    type: 'composition';
+    composition: {
+      ingredients: readonly Pick<IngredientRow, 'slug' | 'http' | 'connection' | 'mcp'>[];
+      operations: readonly Pick<PackOperationRow, 'ingredient' | 'required_scopes'>[];
+    };
+  })[];
+}
 
 /** Union a pack's per-op `required_scopes` per connection slot. Returns a map
  *  from connection-slot name (as the manifest's ingredients declare it, e.g.
@@ -47,7 +59,7 @@ const ingredientConnectionSlot = (row: IngredientRow): string | undefined =>
  *  scope-bearing op is absent. Empty for a v1 recipe-only pack (no
  *  compositions) or a pack whose ops declare no `required_scopes`. */
 export const requiredScopesByConnection = (
-  manifest: BulkPackManifest,
+  manifest: Pick<PackSignInNeeds, 'contents'>,
 ): Record<string, string[]> => {
   const acc = new Map<string, Set<string>>();
   for (const content of manifest.contents ?? []) {
@@ -86,7 +98,7 @@ export const requiredScopesByConnection = (
  *  `{}`. The readiness UI enumerates THIS so a no-scope connection still shows a
  *  "set up" row (scope-bearing ones additionally show coverage). */
 export const declaredConnectionSlots = (
-  manifest: BulkPackManifest,
+  manifest: Pick<PackSignInNeeds, 'contents'>,
 ): Record<string, string[]> => {
   const acc = new Map<string, Set<string>>();
   for (const content of manifest.contents ?? []) {
@@ -128,7 +140,7 @@ export const declaredConnectionSlots = (
  *  const is a floor, never a ceiling, so a pack's write op is requested once its
  *  pack is installed. */
 export const unionRequiredScopesForConnection = (
-  manifests: readonly BulkPackManifest[],
+  manifests: readonly PackSignInNeeds[],
   slot: string,
 ): string[] => {
   const acc = new Set<string>();

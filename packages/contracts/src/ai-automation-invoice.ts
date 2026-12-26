@@ -10,10 +10,11 @@
  *  email's thread's, so the client's reply lands in the case. */
 import {
   AI_AUTOMATION_PAYMENT_REMIND, aiAutomationAddressOf, aiAutomationPaymentReminderSettles, aiAutomationReplyTerms,
-  type AiAutomationPreparedCall, type AiAutomationVoice,
+  type AiAutomationPreparedCall,
 } from './ai-automation.js';
-import type { AiAutomationAskRow } from './ai-automation-grid.js';
+import { aiAutomationAskText, type AiAutomationAskRow } from './ai-automation-grid.js';
 import type { AiAutomationLearnAtom } from './ai-automation-learning.js';
+import { calendarDayWords } from './customer-words.js';
 import { GETTING_PAID_TIMING, aiAutomationInvoiceOf } from './ai-automation-playbook.js';
 
 /** A getting-paid case's key until its first reminder's email lands, and the case takes that email's thread's: the
@@ -44,11 +45,12 @@ export interface AiAutomationInvoiceFacts {
 }
 
 /** What is owed, as a reminder says it: in its currency's own form (`£400.00`; a code with no sign of its own, before the
- *  amount: `XYZ 400.00`); one that is no currency code at all, after it (`400.00 EURO`). Undefined for an amount that is
- *  no number. */
-export const aiAutomationInvoiceAmountWords = (outstanding: string, currency: string): string | undefined => {
+ *  amount: `XYZ 400.00`); one that is no currency code at all, after it (`400.00 EURO`); with none known, the amount alone
+ *  (`400.00`), as a rent's can be. Undefined for an amount that is no number. */
+export const aiAutomationInvoiceAmountWords = (outstanding: string, currency: string | undefined): string | undefined => {
   const amount = Number(outstanding);
   if (outstanding.trim() === '' || !Number.isFinite(amount)) return undefined;
+  if (currency === undefined) return new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
   const code = currency.trim().toUpperCase();
   try {
     return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).format(amount);
@@ -59,13 +61,7 @@ export const aiAutomationInvoiceAmountWords = (outstanding: string, currency: st
 
 /** A calendar day as a reminder says it (`15 December 2026`), the same wherever it is read; undefined for anything
  *  that is not a day on the calendar. */
-export const aiAutomationInvoiceDayWords = (day: string): string | undefined => {
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(day)) return undefined;
-  const [year, month, date] = day.split('-').map(Number) as [number, number, number];
-  const at = new Date(Date.UTC(year, month - 1, date));
-  if (at.getUTCFullYear() !== year || at.getUTCMonth() !== month - 1 || at.getUTCDate() !== date) return undefined;
-  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(at);
-};
+export const aiAutomationInvoiceDayWords = calendarDayWords;
 
 /** Whether an invoice owes anything: an amount above zero. */
 export const aiAutomationInvoiceOwes = (facts: Pick<AiAutomationInvoiceFacts, 'outstanding'>): boolean => {
@@ -85,40 +81,39 @@ export const aiAutomationInvoiceClientOf = (facts: Pick<AiAutomationInvoiceFacts
 export const aiAutomationPaymentReminderSubject = (ref: string): string => `Payment reminder: invoice ${ref.trim()}`;
 
 /** ⚠ What every client reads (§7.5, *recommended* words, shown to the owner in the setting): one reminder's text, by
- *  its place among the invoice's reminders (1, on its due date; 2 and 3, a week apart after it) and whom the automation
- *  speaks for (§1). Nothing in it reads the clock: an ask the owner answers the next day sends the text they read. Its
- *  AI line is added as it goes, as a reply's is. Undefined when the invoice has no amount or due date to say. */
+ *  its place among the invoice's reminders (1, on its due date; 2 and 3, a week apart after it). It says neither "us" nor
+ *  "me" (2026-12-24): "let us know" spoke for a company where one person works alone, until its voice was changed.
+ *  Nothing in it reads the clock: an ask the owner answers the next day sends the text they read. Its AI line is added as
+ *  it goes, as a reply's is. Undefined when the invoice has no amount or due date to say. */
 export const aiAutomationPaymentReminderEmail = (input: {
   readonly facts: Pick<AiAutomationInvoiceFacts, 'ref' | 'client_name' | 'outstanding' | 'currency' | 'due_on'>;
   readonly reminder: number;
-  readonly voice?: AiAutomationVoice;
 }): { readonly subject: string; readonly body: string } | undefined => {
   const { facts } = input;
   const amount = aiAutomationInvoiceAmountWords(facts.outstanding, facts.currency);
   const due = facts.due_on === undefined ? undefined : aiAutomationInvoiceDayWords(facts.due_on);
   if (amount === undefined || due === undefined) return undefined;
-  return paymentReminderWords({ name: facts.client_name.trim(), ref: facts.ref.trim(), amount, due }, input.reminder, input.voice);
+  return paymentReminderWords({ name: facts.client_name.trim(), ref: facts.ref.trim(), amount, due }, input.reminder);
 };
 
 /** A reminder's words from what its invoice gives them, each as a client reads it. */
 const paymentReminderWords = (
   parts: { readonly name: string; readonly ref: string; readonly amount: string; readonly due: string },
-  reminder: number, voice: AiAutomationVoice | undefined,
+  reminder: number,
 ): { readonly subject: string; readonly body: string } => {
-  const us = voice === 'owner' ? 'me' : 'us';
   const invoice = `invoice ${parts.ref} for ${parts.amount}`;
   const said = reminder <= 1
     ? `This is a reminder that ${invoice} is due on ${parts.due}.`
     : reminder === 2
-      ? `This is a reminder that ${invoice} was due on ${parts.due} and is still unpaid. Could you let ${us} know when it will be paid?`
+      ? `This is a reminder that ${invoice} was due on ${parts.due} and is still unpaid. Could you reply with the day it will be paid?`
       : `This is a reminder that ${invoice} was due on ${parts.due} and is still unpaid. Please pay it as soon as you can, or`
-        + ` reply to let ${us} know when it will be paid.`;
+        + ' reply with the day it will be paid.';
   return {
     subject: aiAutomationPaymentReminderSubject(parts.ref),
     body: [
       `Hello${parts.name !== '' ? ` ${parts.name}` : ''},`,
       said,
-      `If you have already paid it, thank you, and please reply to let ${us} know.`,
+      'If you have already paid it, thank you, and please reply to say so.',
     ].join('\n\n'),
   };
 };
@@ -162,10 +157,9 @@ export const AI_AUTOMATION_PAYMENT_REMINDER_PARTS = {
 } as const;
 
 /** …and a reminder as the setting shows it (§7.5's *recommended* words): what every client reads, by its place among
- *  the invoice's reminders and whom the automation speaks for, each part its invoice gives it named in brackets. */
-export const aiAutomationPaymentReminderSample = (
-  reminder: number, voice?: AiAutomationVoice,
-): { readonly subject: string; readonly body: string } => paymentReminderWords(AI_AUTOMATION_PAYMENT_REMINDER_PARTS, reminder, voice);
+ *  the invoice's reminders, each part its invoice gives it named in brackets. */
+export const aiAutomationPaymentReminderSample = (reminder: number): { readonly subject: string; readonly body: string } =>
+  paymentReminderWords(AI_AUTOMATION_PAYMENT_REMINDER_PARTS, reminder);
 
 /** The owner's words for an invoice reminder and why it asks or is not sent. */
 export const AI_AUTOMATION_PAYMENT_REMINDER_WORDS = {
@@ -178,13 +172,12 @@ export const AI_AUTOMATION_PAYMENT_REMINDER_WORDS = {
 } as const;
 
 /** What one reminder is (`aiAutomationPaymentReminderCall`): the invoice as its book holds it now, which reminder, the
- *  mailbox it goes from, the automation's voice and the AI line it goes with. `sent_to`: the address its earlier
+ *  mailbox it goes from and the AI line it goes with. `sent_to`: the address its earlier
  *  reminders went to, when one went. */
 export interface AiAutomationPaymentReminderInput {
   readonly facts: AiAutomationInvoiceFacts;
   readonly reminder: number;
   readonly from: string;
-  readonly voice?: AiAutomationVoice;
   readonly ai_line?: string;
   readonly sent_to?: string;
 }
@@ -200,9 +193,7 @@ export const aiAutomationPaymentReminderCall = (input: AiAutomationPaymentRemind
   if (!aiAutomationInvoiceOwes(facts)) {
     return { ok: false, reason: 'invalid_args', detail: AI_AUTOMATION_PAYMENT_REMINDER_WORDS.nothing_owed };
   }
-  const email = aiAutomationPaymentReminderEmail({
-    facts, reminder: input.reminder, ...(input.voice !== undefined ? { voice: input.voice } : {}),
-  });
+  const email = aiAutomationPaymentReminderEmail({ facts, reminder: input.reminder });
   if (email === undefined || !Number.isSafeInteger(input.reminder) || input.reminder < 1
     || input.reminder > GETTING_PAID_TIMING.reminders) {
     return { ok: false, reason: 'invalid_args', detail: AI_AUTOMATION_PAYMENT_REMINDER_WORDS.no_text };
@@ -217,7 +208,7 @@ export const aiAutomationPaymentReminderCall = (input: AiAutomationPaymentRemind
     rows: [
       { label: 'Reminder', value: email.body },
       // What Recued adds below it as it goes (§5): the owner reads the reminder as it will arrive.
-      ...(input.ai_line !== undefined ? [{ label: 'AI line', value: input.ai_line }] : []),
+      ...(input.ai_line !== undefined ? [{ label: 'Ends with', value: input.ai_line }] : []),
       { label: 'To', value: to },
       ...(changed ? [{ label: 'Earlier reminders went to', value: aiAutomationAddressOf(input.sent_to!) }] : []),
       { label: 'Subject', value: email.subject },
@@ -268,7 +259,7 @@ export const aiAutomationInvoiceAskMessage = (
   why: readonly AiAutomationAskRow[],
 ): { readonly title: string; readonly text: string } => ({
   title: `Send a payment reminder for invoice ${facts.ref.trim()}?`,
-  text: [...rows, ...why].map((row) => `${row.label}: ${row.value}`).join('\n'),
+  text: aiAutomationAskText(rows, why),
 });
 
 /** The owner's notice about a getting-paid case that surfaced (§7.1): which invoice, whose, what is owed, and why it

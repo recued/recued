@@ -67,6 +67,19 @@ export const deriveContractSnapshotVersion = (
   return `${CONTRACT_SNAPSHOT_VERSION_SCHEME}:${digest}`;
 };
 
+/** Whether a contract, read again, still gives a run what it started with: the check before a run changes something of the
+ *  owner's (`execute-handler.ts`). Every field above but one, and each list as a set, since two doors list the same tools
+ *  in another order.
+ *
+ *  ⛔ NOT THE STANDING APPROVAL. A contract read again never carries it, on purpose: after "Ask me at each step", the run
+ *  goes on under the contract read again, and with it there every step would pass unasked. It lets a write go unasked and
+ *  permits nothing by itself, and a write it let through never comes to this check. */
+export const contractGivesTheSame = (started: ContractSnapshotAuthority, now: ContractSnapshotAuthority): boolean => {
+  const permits = ({ standing_closure_operation_ids: _standing, ...rest }: ContractSnapshotAuthority): string =>
+    deriveContractSnapshotVersion(rest);
+  return permits(started) === permits(now);
+};
+
 /** Freeze a resolved snapshot and bind its `contract_version` to the exact
  * authority fields stored beside it. Every production snapshot producer uses
  * this boundary; callers cannot supply a version independently. */

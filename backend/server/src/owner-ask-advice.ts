@@ -9,7 +9,7 @@
  *  keys unless background AI may use them; then the card says why there is none. ⚠ Model-facing strings:
  *  internal design notes. */
 import {
-  KERNEL_AUTHOR, PII_ENTITY_MARKER_KEY, ownerOperationAsksAdvice, parseOwnerAskAdvice,
+  KERNEL_AUTHOR, MAIL_FACT_EVENT_PLATFORM, PII_ENTITY_MARKER_KEY, ownerOperationAsksAdvice, parseOwnerAskAdvice,
   type Checkpoint, type IngredientManifest, type OwnerAskAdviceView, type ScanFn,
 } from '@recued/contracts';
 import { bodyForModel, type MailFactAiEmail } from './mail-facts/ai-pass.js';
@@ -75,12 +75,22 @@ export const heldPackActionOf = (
   return { ingredient_id: slug, operation_id, ...(typeof spec?.description === 'string' ? { description: spec.description } : {}) };
 };
 
+const emailRefOf = (value: unknown): { readonly slug: string; readonly record_id: string } | null => {
+  const ref = value as { slug?: unknown; record_id?: unknown } | null | undefined;
+  return typeof ref?.slug === 'string' && ref.slug !== '' && typeof ref.record_id === 'string' && ref.record_id !== ''
+    ? { slug: ref.slug, record_id: ref.record_id } : null;
+};
+
 /** The email the held call's run started from, by its trigger's event (`context.event.payload`), as the run's record
- *  keeps it while the run waits. Any record that is not a stored email reads as none. */
-const triggerEmailRefOf = (context: unknown): { readonly slug: string; readonly record_id: string } | null => {
-  const payload = (context as { event?: { payload?: { slug?: unknown; record_id?: unknown } } } | null | undefined)?.event?.payload;
-  return typeof payload?.slug === 'string' && payload.slug !== '' && typeof payload.record_id === 'string' && payload.record_id !== ''
-    ? { slug: payload.slug, record_id: payload.record_id } : null;
+ *  keeps it while the run waits. Any record that is not a stored email reads as none. A mail fact's event is its
+ *  thing's (its slug the fact's type, its id the thing's): its email is the one the fact was read from
+ *  (`record.fact.email`), as `mailFactRunLinkOf` reads it. */
+export const triggerEmailRefOf = (context: unknown): { readonly slug: string; readonly record_id: string } | null => {
+  const payload = (context as { event?: { payload?: {
+    platform?: unknown; slug?: unknown; record_id?: unknown; record?: { fact?: { email?: unknown } };
+  } } } | null | undefined)?.event?.payload;
+  if (payload?.platform === MAIL_FACT_EVENT_PLATFORM) return emailRefOf(payload.record?.fact?.email);
+  return emailRefOf(payload);
 };
 
 /** The model input: the chat's packet shape, so the privacy layer aliases the people in the action and in the email

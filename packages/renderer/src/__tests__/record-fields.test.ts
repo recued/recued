@@ -34,6 +34,11 @@ describe('renderRecordFieldsBlock', () => {
     expect(html).toContain('Replace the pump');
   });
 
+  it('makes a web address a link', () => {
+    expect(renderRecordFieldsBlock(descriptor([field('audio_url', 'string', 'https://files.example/call.mp3')])))
+      .toContain('href="https://files.example/call.mp3"');
+  });
+
   it('emits the SHARED label/value classes, not block-private ones', () => {
     // The only thing a structure test can say about styling. Block-private
     // class names rendered as an unstyled vertical stack on every surface —
@@ -53,6 +58,7 @@ describe('renderRecordFieldsBlock', () => {
     // Not the em-dash `formatValue` gives an undefined — that would read as a
     // present-but-empty value.
     expect(html).not.toContain('<dd>—</dd>');
+    expect(renderRecordFieldsBlock(descriptor([field('contact_name', 'string', '')]))).toContain('<dd>—</dd>');
   });
 
   it('renders a boolean as Yes/No, including false', () => {

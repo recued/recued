@@ -53,6 +53,7 @@ export const serveDocumentChecklist = async (input: {
       writeDropHtmlResponse(res, renderDocumentChecklistHtml({
         items, size_cap_bytes: DROP_LINK_SIZE_CAP_DEFAULT_BYTES, allowed_mime_types: DROP_LINK_ALLOWED_MIME_TYPES,
         display_name: typeof parent.metadata?.display_name === 'string' ? parent.metadata.display_name : undefined,
+        sender_name: typeof parent.metadata?.sender_name === 'string' ? parent.metadata.sender_name : undefined,
       }));
     } catch (cause) {
       if (!(cause instanceof RpcError || cause instanceof RecordsContractError)) throw cause;

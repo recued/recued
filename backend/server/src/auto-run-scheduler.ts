@@ -43,6 +43,7 @@ import {
 } from '@recued/scheduler';
 import {
   AUTO_RUN_SERVER_FLOOR_MS,
+  AUTO_RUN_TICK_EVENT_KIND,
   type CircuitBreakerState,
   type RecipeDefinition,
   type RunNeed,
@@ -63,6 +64,9 @@ import { presentAutomationFailure } from './automation-failure.js';
 import {
   automatedMailSkipReason,
   decideAutomationFailure,
+  automationNameOf,
+  describeFilesUnsavedNotice,
+  filesUnsavedOf,
   type AutomationUnitRef,
 } from './automation-failure-reporter.js';
 import {
@@ -594,6 +598,14 @@ export const createServerAutoRunScheduler = (
     if (!fired) return;
     const { recipe_id } = fired;
     const dish_id = fired.dish_id;
+    /** D-268 — this timer as its notices name it: as the app names its automation (`automationNameOf`). */
+    const unitOfTimer = (): AutomationUnitRef => {
+      const name = automationNameOf(() => ({
+        recipe: config.recipeStore.get(recipe_id),
+        dish: dish_id !== undefined ? dishes?.get(dish_id) : undefined,
+      }));
+      return { kind: 'auto_run', id: key, recipe_id, ...(name !== undefined ? { name } : {}) };
+    };
     scheduler.markStarting(key, process_id, firedAt);
     inflightCount++;
     let outcome: AutoRunOutcome = 'failed';
@@ -649,7 +661,7 @@ export const createServerAutoRunScheduler = (
           execution_source: {
             channel: 'reactive',
             actor: 'system',
-            event_kind: 'auto_run_tick',
+            event_kind: AUTO_RUN_TICK_EVENT_KIND,
             source_recipe: recipe_id,
             // D-341 slice B1b — the timer's dish: what its own standing pre-approval names.
             ...(dish_id !== undefined ? { dish_id } : {}),
@@ -712,6 +724,18 @@ export const createServerAutoRunScheduler = (
             failureReason = 'This run attempted items and every one was refused.';
           } else {
             outcome = 'success';
+            // D-348 §8.7 (ruled 2026-12-20) — it completed, but some files it was to save were not: the owner hears
+            // of it once for this run, and nothing moves toward stopping it.
+            const unsaved = filesUnsavedOf(result);
+            if (unsaved > 0) {
+              const unit = unitOfTimer();
+              try {
+                config.onAutomationFailure?.(
+                  describeFilesUnsavedNotice({ unit, unsaved, run_id: executeResponseAuditRunId(result) }), unit);
+              } catch {
+                // Telling the owner is best-effort; a broken consumer must not turn a run into a failed fire.
+              }
+            }
           }
         } else {
           outcome = 'failed';
@@ -756,11 +780,7 @@ export const createServerAutoRunScheduler = (
       let disarmNow = false;
       if (outcome === 'failed') {
         // D-319 — the failing unit is the dish's timer.
-        const unit: AutomationUnitRef = {
-          kind: 'auto_run',
-          id: key,
-          recipe_id,
-        };
+        const unit = unitOfTimer();
         const report = decideAutomationFailure({
           unit,
           code: failureCode,

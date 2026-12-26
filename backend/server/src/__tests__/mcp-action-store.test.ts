@@ -112,6 +112,43 @@ describe('MCP async action store', () => {
     expect(await store.getByRun('run-terminal')).toEqual(completed);
   });
 
+  it('tells an app how far the owner\'s no goes, and only after a no', async () => {
+    const store = createMcpActionStore(createInMemoryCollection<McpActionRecord>(), { now: () => 100 });
+    const settled = async (run_id: string, status: 'denied' | 'completed' | 'failed') => {
+      await store.createHeld({ run_id, principal_id: 'token-a', tool_name: 'mail.send', kind: 'recipe' });
+      return (await store.finish(run_id, { status, status_message: 'as it ended', result: { message: 'what ran' } }))!;
+    };
+    const denied = await settled('run-no', 'denied');
+    // Not that nothing ran: a run refused at a later step had done the ones before it, and the result says which.
+    const words = 'The owner said no to this. Until the owner says otherwise, don\'t do the same thing another way. '
+      + 'Go on with the rest, and say what is not done.';
+    expect(projectMcpActionPublicState(denied)).toMatchObject({ status: 'denied', message: words, result: { message: 'what ran' } });
+    // The notice an app gets by itself carries it too.
+    expect(projectMcpActionPublicState(denied, { includeResult: false })).toMatchObject({ message: words });
+    for (const status of ['completed', 'failed'] as const) {
+      expect(projectMcpActionPublicState(await settled(`run-${status}`, status))).not.toHaveProperty('message');
+    }
+  });
+
+  it('and how far it goes that nobody answered in time, however the run\'s own end was kept', async () => {
+    const store = createMcpActionStore(createInMemoryCollection<McpActionRecord>(), { now: () => 100 });
+    const words = 'No one answered this in time. Until the owner says yes, don\'t do the same thing another way. '
+      + 'Go on with the rest, and say what is not done.';
+    // An operation's approval and a recipe run's, as each is retired.
+    for (const [run_id, status, result] of [
+      ['run-op', 'cancelled', { status: 'cancelled', code: 'RECIPE_APPROVAL_TIMEOUT', expired: true }],
+      ['run-recipe', 'failed', { status: 'failed', error: { code: 'RECIPE_APPROVAL_TIMEOUT', message: 'not answered' } }],
+    ] as const) {
+      await store.createHeld({ run_id, principal_id: 'token-a', tool_name: 'mail.send', kind: 'recipe' });
+      const expired = (await store.finish(run_id, { status, status_message: 'as it ended', result }))!;
+      expect(projectMcpActionPublicState(expired), run_id).toMatchObject({ status, message: words });
+    }
+    // Stopped by the owner's own hand elsewhere is neither.
+    await store.createHeld({ run_id: 'run-stopped', principal_id: 'token-a', tool_name: 'mail.send', kind: 'recipe' });
+    const stopped = (await store.finish('run-stopped', { status: 'cancelled', status_message: 'The action was cancelled.', result: { status: 'cancelled' } }))!;
+    expect(projectMcpActionPublicState(stopped)).not.toHaveProperty('message');
+  });
+
   it('prevents a second SQLite process from overwriting terminal state', async () => {
     const db = new Database(':memory:');
     try {

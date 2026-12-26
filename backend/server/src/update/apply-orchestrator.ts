@@ -677,6 +677,7 @@ export const deriveCommittedRelease = (ledger: UpdateLedger): RollbackContext | 
   }
   if (!committed) return null;
   return {
+    commitId: committed.id,
     releaseIdentity: committed.release_identity,
     fromVersion: committed.from_version,
     toVersion: committed.to_version,
@@ -1191,6 +1192,8 @@ const runApplyLeased = async (
 };
 
 export interface RollbackContext {
+  /** Set whenever the target comes from the committed update ledger. */
+  commitId?: string;
   releaseIdentity: string;
   fromVersion: string;
   toVersion: string;
@@ -1227,6 +1230,9 @@ export const runRollback = (ports: ApplyOrchestratorPorts, ctx: RollbackContext)
 const runRollbackLeased = (ports: ApplyOrchestratorPorts, ctx: RollbackContext): RollbackResult => {
   // Read under the lease, so nothing can appear between here and the decision.
   if (deriveInFlightRelease(ports.ledger) !== null) return { status: 'busy' };
+  if (ctx.commitId !== undefined && deriveCommittedRelease(ports.ledger)?.commitId !== ctx.commitId) {
+    return { status: 'refused', reason: 'The previous version changed. Check for updates and review rollback again.' };
+  }
   if (ports.installedVersion) {
     let installed: string | null = null;
     try { installed = ports.installedVersion(); } catch { /* handled below */ }

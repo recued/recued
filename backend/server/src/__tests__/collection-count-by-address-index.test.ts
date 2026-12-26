@@ -191,3 +191,25 @@ describe('countByAddress', () => {
     db.close();
   });
 });
+
+describe('newestByAddress', () => {
+  it('is the newest row this address has, folded as the count folds it, and nothing for one that has none', () => {
+    const { db, table } = mk();
+    table.ensureAddressIndex('from');
+    expect(table.newestByAddress('from', '  SENDER3@example.com ')?.record_id).toBe('m-183');
+    expect(table.newestByAddress('from', 'nobody@example.com')).toBeNull();
+    expect(table.newestByAddress('from', ' ')).toBeNull();
+    expect(() => table.newestByAddress("from') --", 'x@y.z')).toThrow('invalid address field');
+    db.close();
+  });
+
+  it('⛔ seeks by the address, never walks the mailbox by date', () => {
+    const { db, table, prepared } = mk();
+    table.ensureAddressIndex('from');
+    table.newestByAddress('from', 'sender1@example.com');
+    const sql = prepared.find((one) => /^SELECT record_id .*LOWER\(TRIM/u.test(one))!;
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('x') as Array<{ detail: string }>).map((row) => row.detail).join(' ; ');
+    expect(plan, sql).toMatch(new RegExp(`SEARCH ${tableName(db)} USING INDEX idx_.*_addr_from`));
+    db.close();
+  });
+});

@@ -14,6 +14,7 @@ import { type AIOutput, type IngredientManifest } from '@recued/contracts';
 import { piiEgress } from '@recued/gateway';
 import { describe, expect, it } from 'vitest';
 
+import { outlinePage } from '../bridges/page-outline.js';
 import { CANONICAL_PII_ENTITY_PRIVACY_TAGS } from '../canonical-pii-schemas.js';
 import { createMetaFieldPrivacyResolver } from '../meta-field-privacy-resolver.js';
 import { wrapExecuteAiCallForPii, type PiiEgressPlan } from '../chat-pii-egress.js';
@@ -184,6 +185,107 @@ it('uses the read aliases for the current media source', async () => {
     prior_tool_calls: [{ tool_name: 'recued-core/inspect-web-page', status: 'ok', result: { playback } }],
     browser_context: { pages: [{ page: '7:CURRENT', media_playback: playback }] },
   }) });
+});
+
+it('copies a bounded quantity through a masked prompt even when an earlier URL contains the same digit', async () => {
+  const tool = 'recued-core/act-on-web-page', url = 'https://store.example.org/items/1';
+  const { text: outline } = outlinePage('<input ref="e2" type="number" name="qty" min="1" max="12" value="1">');
+  const executor: ExecuteChatAiCall = async (_manifest, input) => {
+    const wire = String(input['llm.prompt']);
+    expect(wire).not.toContain(url);
+    const [first, second] = JSON.parse(wire).prior_tool_calls;
+    expect(first.result.url).toMatch(/^pii\.Url\d+$/);
+    expect(second.result.note).toBe(`No email holds "${first.result.url}".`);
+    const copied = /qty = (\S+)/.exec(second.result.outline)?.[1]?.replaceAll('"', '');
+    const args = { page: 'p-cart', steps: [{ do: 'type', ref: 'e2', value: copied }] };
+    return { body: { response: '', events: [], tool_calls: [{ tool, args }] } satisfies AIOutput };
+  };
+  const result = await wrapExecuteAiCallForPii(executor, makePlan())(MANIFEST, { 'llm.prompt': JSON.stringify({
+    user_message: 'Keep the displayed quantity.',
+    prior_tool_calls: [
+      { tool_name: tool, status: 'ok', result: { url } },
+      { tool_name: tool, status: 'ok', result: { outline, note: 'No email holds "1".' } },
+    ],
+  }) });
+  expect((result.body as AIOutput).tool_calls).toMatchObject([{ args: { steps: [{ ref: 'e2', value: '1' }] } }]);
+});
+
+it('reuses the original browser read aliases for the page and linked rows and restores the selected URL', async () => {
+  const tool = 'recued-core/act-on-web-page';
+  const page = 'p-observedPage', detail = 'https://reports.example.org/detail?case=a%2Fb&rev=7#total';
+  const row = { ref: 'e4', text: 'Invoice "7"', url: detail };
+  const listing = { page, document_handle: '7:CURRENT', observation_id: 'c1:r1', url: DOC,
+    linked_row_choices: { rows: [row] } };
+  let sent = '', receipt = '';
+  const real: ExecuteChatAiCall = async (_manifest, input) => {
+    sent = JSON.stringify(input);
+    const packet = JSON.parse(String(input['llm.prompt']));
+    const view = packet.prior_tool_calls[0].result;
+    const shown = packet.browser_context.pages[0];
+    expect(view.url).toMatch(/^pii\.Url\d+$/);
+    expect(view.href).toMatch(/^pii\.Url\d+$/);
+    expect(shown).toEqual({ ...listing, url: view.url,
+      linked_row_choices: { rows: [{ ...row, url: view.href }] } });
+    return { body: { response: '', events: [], tool_calls: [{ tool, args: { page: shown.page, steps: [
+      { do: 'read', url: shown.linked_row_choices.rows[0].url }, { do: 'read', url: shown.url },
+    ] } }] } satisfies AIOutput };
+  };
+  const result = await wrapExecuteAiCallForPii(real, makePlan(), value => { receipt = value; })(MANIFEST, {
+    'llm.prompt': JSON.stringify({
+      user_message: 'Read the invoice and return to the listing.',
+      prior_tool_calls: [{ tool_name: tool, status: 'ok', result: { url: DOC, href: detail } }],
+      browser_context: { pages: [listing] },
+    }),
+  });
+  expect(receipt).toBe(sent);
+  expect(sent).not.toContain('1AbC9xYz');
+  expect(sent).not.toContain('case=a%2Fb');
+  expect((result.body as AIOutput).tool_calls[0]!.args).toEqual({
+    page, steps: [{ do: 'read', url: detail }, { do: 'read', url: DOC }],
+  });
+});
+
+it('masks new page and row URLs without renumbering a link already protected on a later tab', async () => {
+  const detail = 'https://invoices.example.org/item?ref=ac%2F19';
+  const first = { page: 'p-first', url: DOC, linked_row_choices: { rows: [{ ref: 'e3', url: detail }] } };
+  const later = { page: 'p-next', interaction_targets: { items: [{ href: 'https://catalog.example.org/promotions' }] } };
+  const send = async (pages: unknown[]) => {
+    let wire = '';
+    const real: ExecuteChatAiCall = async (_manifest, input) => {
+      wire = String(input['llm.prompt']);
+      return { body: { response: '', events: [], tool_calls: [] } satisfies AIOutput };
+    };
+    await wrapExecuteAiCallForPii(real, makePlan())(MANIFEST, {
+      'llm.prompt': JSON.stringify({ user_message: 'Keep the literal pii.Url1.', browser_context: { pages } }),
+    });
+    return JSON.parse(wire).browser_context.pages;
+  };
+  const [original] = await send([later]);
+  const [listing, next] = await send([first, { ...later, url: detail }]);
+  const link = next.interaction_targets.items[0].href;
+  expect(link).toBe(original.interaction_targets.items[0].href);
+  expect(listing.linked_row_choices.rows[0].url).toBe(next.url);
+  for (const value of [link, listing.url, next.url]) expect(value).toMatch(/^pii\.Url\d+$/);
+  expect(new Set(['pii.Url1', link, listing.url, next.url]).size).toBe(4);
+});
+
+it('keeps new page aliases out of the session when validation stops the request', async () => {
+  const plan = makePlan();
+  let sent = false;
+  const real: ExecuteChatAiCall = async () => {
+    sent = true;
+    return { body: { response: '', events: [], tool_calls: [] } satisfies AIOutput };
+  };
+  const call = wrapExecuteAiCallForPii(real, plan, undefined, undefined, input => {
+    const page = JSON.parse(String(input['llm.prompt'])).browser_context.pages[0];
+    expect(page.url).toMatch(/^pii\.Url\d+$/);
+    throw new Error('Declined by validator');
+  });
+  await expect(call(MANIFEST, { 'llm.prompt': JSON.stringify({
+    user_message: 'Inspect this tab.', browser_context: { pages: [{ page: 'p-first', url: DOC }] },
+  }) })).rejects.toThrow('Declined by validator');
+  expect(sent).toBe(false);
+  expect(plan.ledger.byKindRealValue.size).toBe(0);
 });
 
 it('keeps an observed destination aliased in the current read batch and restores the chosen URL', async () => {

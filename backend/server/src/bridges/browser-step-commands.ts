@@ -128,7 +128,8 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
     }
     case 'table':
       if (Array.isArray(step.choices)) commands.push(onPage('reread'), onPage('fill'));
-      commands.push(onPage('read_table'));
+      // 2026-12-21 — a read from a row offset needs a Bridge that skips rows (`table_row_windows`).
+      commands.push(onPage('read_table', step.from ? { table_from: step.from } : {}));
       break;
     case 'scroll':
       if (byText) commands.push(onPage('inspect'));

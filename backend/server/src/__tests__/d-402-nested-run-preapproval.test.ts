@@ -41,6 +41,7 @@ import { createContractGrantEntryStore } from '../storage/contract-grant-entry-s
 import { createContractScanFn, createContractStore } from '../storage/contract-store.js';
 import { createTriggerPreapprovalStore } from '../storage/trigger-preapproval-store.js';
 import { triggerPreapprovalRecipeSha256 } from '../trigger-preapproval-rpc.js';
+import { onlyActions } from './run-question-mail-fixture.js';
 
 const NOTES = { publisher: 'core', pack_slug: 'f3-notes' };
 const binding = (action: 'create' | 'delete'): RecordsExecutionBinding => ({ kind: 'core.records', action, entity: 'note',
@@ -76,7 +77,7 @@ const CHAT: ExecutionSource = { channel: 'chat', actor: 'user_self', chat_sessio
 const APP_SOURCE: ExecutionSource = { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent-1', tool_call_id: 'tc-1',
   mcp_token_id: 'mcp-token-1', contract_id: 'k-claude' } as ExecutionSource;
 const APP_SNAPSHOT = () => ({ contract_id: 'k-claude', contract_version: 'v1',
-  allowed_tools: ['f3-notes', 'routines', 'add-note', 'remove-note', 'morning-routine', 'tidy-routine'],
+  allowed_tools: ['f3-notes', 'routines', 'add-note', 'remove-note', 'morning-routine', 'tidy-routine', 'core/add-note', 'core/morning-routine'],
   approval_required: ['write', 'admin'], scope_restrictions: [], resolved_at: Date.now() });
 const OWNER = { kind: 'owner_chat' as const };
 
@@ -99,7 +100,7 @@ const outer = (recipe_id: string, name: string, operation: string): RecipeDefini
 const MORNING = outer('morning-routine', 'Morning routine', 'run_add');
 const TIDY = outer('tidy-routine', 'Tidy routine', 'run_remove');
 
-const fixture = () => {
+const fixture = (over: Partial<ExecuteHandlerDeps> = {}) => {
   const db = new Database(':memory:');
   const records = createRecordsStore(db, { now: () => Date.now() });
   records.installNamespace({ owner: NOTES, version: 1, storage_schema_hash: 'a'.repeat(64), declaration_hash: 'b'.repeat(64),
@@ -145,6 +146,7 @@ const fixture = () => {
     aiAppNameOf: (contract_id: string) => (contract_id === 'k-claude' ? 'Claude Desktop' : undefined),
     approvalResumeAuthority: { resolve: ({ execution_source }: { execution_source: ExecutionSource }) => ({
       admitted: true, execution_source, contract_snapshot: APP_SNAPSHOT() }) },
+    ...over,
   } as unknown as ExecuteHandlerDeps;
   const resumer = createPreflightResumer({ getExecuteDeps: () => deps, auditLog });
   registerPreflightHandler(block, { checkpointStore, resumer });
@@ -180,6 +182,18 @@ describe('D-402 ruling 17 — a recipe that runs another is approved as one job 
     expect((await f.lastRun())?.errors ?? []).toEqual([]);
     expect(f.triggerPreapprovals.listCallers()).toMatchObject([{ caller: OWNER, recipe_id: 'morning-routine', uses: 1,
       nested: { 'add-note': triggerPreapprovalRecipeSha256(addNote()) } }]);
+  });
+
+  it('⛔ what the recipe it runs will write is only known as it runs: its settings are its own, never this run\'s (ruling 19)', async () => {
+    const heldCallDetails = vi.fn(() => [{ label: 'id', value: 'outer-note' }]);
+    const f = fixture({ heldCallDetails } as Partial<ExecuteHandlerDeps>);
+    // Both have a setting of one name, and the outer's holds another value than the note the inner is given.
+    f.recipeStore.register({ ...MORNING, variables: { note_id: 'outer-note' } } as unknown as RecipeDefinition);
+    expect((await f.run('n1')).awaiting_approval).toBe(true);
+    const [ask] = await f.open();
+    expect(ask!.message.text).toBe('Your chat asks to run it. It also runs “Add a morning note”. Without asking, it will: add a note.'
+      + '\n\nThe details are only known as it runs.');
+    expect(heldCallDetails).not.toHaveBeenCalled();
   });
 
   it('"Always" covers the recipe it runs: the next run asks nothing; once that recipe changes, it asks again', async () => {
@@ -218,6 +232,14 @@ describe('D-402 ruling 17 — a recipe that runs another is approved as one job 
     await f.answer('run_once');
     await vi.waitFor(() => expect(f.notes()).toEqual(['n1']));
     expect(await f.open()).toEqual([]);
+  });
+
+  it('under a contract that allows the two recipes and no action by itself, the yes still runs their own steps', async () => {
+    const f = fixture(onlyActions());
+    expect((await f.run('n1', APP_SOURCE)).awaiting_approval).toBe(true);
+    await f.answer('run_once');
+    await vi.waitFor(() => expect(f.notes()).toEqual(['n1']));
+    expect((await f.lastRun())?.errors ?? []).toEqual([]);
   });
 
   it('⛔ a recipe it runs that deletes: refused before step 1, naming it, and never asked about; nothing done', async () => {

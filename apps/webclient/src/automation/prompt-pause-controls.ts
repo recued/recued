@@ -17,7 +17,7 @@ type Choice={row:PromptSchedule;value:string;request?:PromptSchedulePauseRequest
 /** Preview the chosen instant, and retain an uncertain mutation's exact request
  * in this tab. A later refresh cannot silently choose a different deadline. */
 export const createPromptPauseControls=(options:{document:Document;call:PromptPauseClient;busy():boolean;redraw(focus?:string):void;
-  refresh():Promise<void>;mutate(work:()=>Promise<void>):Promise<void>;opening():void})=>{
+  acceptSchedule(saved:PromptSchedule):void;refresh():Promise<void>;mutate(work:()=>Promise<void>):Promise<void>;opening():void})=>{
   const doc=options.document,memory=new Map<string,PromptSchedulePauseRequest>();let current:Choice|undefined,epoch=0,disposed=false,timer:ReturnType<typeof setTimeout>|undefined;
   const key=(row:PromptSchedule)=>'recued:prompt-pause:'+encodeURIComponent(row.run_request_scope??row.session_id)+':'+encodeURIComponent(row.schedule_id);
   const read=(row:PromptSchedule)=>{
@@ -61,7 +61,7 @@ export const createPromptPauseControls=(options:{document:Document;call:PromptPa
         if(!saved||saved.schedule_id!==row.schedule_id||saved.session_id!==row.session_id||result.expected_revision!==request.expected_revision
           ||result.applied_revision!==request.expected_revision+1||saved.revision<result.applied_revision||!['applied','replayed'].includes(result.disposition))
           throw Error('This timed pause could not be confirmed.');
-        forget(row,request);
+        options.acceptSchedule(saved); forget(row,request);
       }catch(failure){
         const definitive=['bad_request','invalid_args','conflict','not_found','unauthorized','forbidden','unknown_method','not_configured'].includes(classifyRpcError(failure).code??'');
         if(definitive){forget(row,request);await options.refresh();}

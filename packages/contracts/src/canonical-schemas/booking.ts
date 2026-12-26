@@ -28,6 +28,8 @@ import {
   BOOKING_DEFAULT_LIFECYCLE_STATE,
   BOOKING_LIFECYCLE_STATES,
   BOOKING_TITLE_MAX,
+  COMMITMENT_AMOUNT_REGEX,
+  COMMITMENT_CURRENCY_REGEX,
 } from '../work-entities.js';
 import type { CanonicalSchema } from './shape.js';
 
@@ -46,6 +48,8 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       // confirmation. Carried for owner- or pack-authored flows that
       // genuinely have a pre-confirmation step.
       default: BOOKING_DEFAULT_LIFECYCLE_STATE,
+      label: 'Status',
+      choice_labels: { pending: 'Pending', confirmed: 'Confirmed', completed: 'Completed', cancelled: 'Cancelled', no_show: 'No show' },
     },
     { name: 'created_at', type: 'timestamp', auto: true },
     { name: 'updated_at', type: 'timestamp', auto: true },
@@ -54,6 +58,7 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       name: 'slot_start_at',
       type: 'timestamp',
       nullable: true,
+      label: 'Starts',
       description:
         "When the booking starts — the booking's own fact, not a calendar event's (D-210 A.2). Populated together with slot_end_at or not at all; a start with no end is a corrupt time. Absent is a real state: an enquiry can exist before a time is agreed.",
     },
@@ -61,6 +66,7 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       name: 'slot_end_at',
       type: 'timestamp',
       nullable: true,
+      label: 'Ends',
       description:
         'When the booking ends. Populated together with slot_start_at. Duration is derived (slot_end_at - slot_start_at) and deliberately never stored, so it cannot drift from the pair that defines it.',
     },
@@ -68,6 +74,9 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       name: 'monetary_amount',
       type: 'text',
       nullable: true,
+      pattern: COMMITMENT_AMOUNT_REGEX.source,
+      label: 'Value',
+      help: 'A number, for example 120.50.',
       description:
         'Decimal-as-string at scale 2 (-?\\d+(\\.\\d{1,2})?). Storage flattens monetary_value to monetary_amount + monetary_currency for indexing ergonomics; the conceptual contract is one nullable value object — both NULL or both populated.',
     },
@@ -76,6 +85,9 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       type: 'text',
       nullable: true,
       max_length: 3,
+      pattern: COMMITMENT_CURRENCY_REGEX.source,
+      label: 'Currency',
+      help: 'Three capital letters, for example EUR.',
       description:
         'ISO 4217 three-letter currency code (^[A-Z]{3}$). Populated together with monetary_amount.',
     },
@@ -83,12 +95,14 @@ export const BOOKING_SCHEMA: CanonicalSchema = {
       name: 'reception_record_id',
       type: 'text',
       nullable: true,
+      // Written once, by the page that took the booking.
+      unasked: true,
       description:
         'The reception_booking_request.request_id this was promoted from. Absent for an owner-authored booking.',
     },
   ],
   relationships: [
-    { name: 'counterparty_contact', ref: 'data.contact', cardinality: 'one', nullable: true },
+    { name: 'counterparty_contact', ref: 'data.contact', cardinality: 'one', nullable: true, label: 'Customer' },
   ],
   indices: [
     ['lifecycle_state', 'created_at'],

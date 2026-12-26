@@ -8,7 +8,7 @@
  *  Data shapes mirror the transforms:
  *    summary:      { fields: [{ label, value }] }
  *    checklist:    { title?, items: [{ label, status, detail }] }
- *    table:        { columns: [{ field, label?, type? }], rows: object[] }
+ *    table:        TableData (money columns use the same currency as on a card)
  *    ai_analysis:  string | { summary?, reasoning?, key_points?, score?, ... }
  *    text:         string
  *    copyable:     string | { content }
@@ -16,8 +16,8 @@
  *    file_artifact: immutable file metadata + inert owner-decision actions
  */
 
-import { selectValidReceptionLinkButtons } from '@recued/contracts';
-import { tableFieldValue } from '@recued/renderer';
+import { selectValidReceptionLinkButtons, type AmountCurrency } from '@recued/contracts';
+import { cellCurrency, displayText, formatCardValue, formatValue as formatCell, isNumericColumn, orDash, tableFieldValue, wholeAnswerText, type TableData } from '@recued/renderer';
 
 import type { ExecuteResponse } from './types.js';
 
@@ -96,12 +96,13 @@ const renderRecipeActionGroup = (value: unknown): string => {
 
 const renderSummary = (data: unknown): string => {
   if (!data || typeof data !== 'object') return String(data ?? '');
-  const { fields } = data as { fields?: Array<{ label: string; value: unknown }> };
-  if (!Array.isArray(fields)) return JSON.stringify(data, null, 2);
+  const { fields } = data as { fields?: Array<{ label: string; value: unknown; format?: string; currency?: AmountCurrency }> };
+  if (!Array.isArray(fields)) return renderText(data);
 
   const labelW = Math.max(...fields.map(f => (f.label ?? '').length), 0);
   return fields
-    .map(f => `  ${DIM}${(f.label ?? '').padEnd(labelW)}${RESET}  ${BOLD}${formatValue(f.value)}${RESET}`)
+    .map(f => `  ${DIM}${(f.label ?? '').padEnd(labelW)}${RESET}  ${BOLD}${indented(f.format === undefined && !isListOrRecord(f.value)
+      ? formatValue(f.value === '' ? null : f.value) : orDash(formatCardValue(f.value, f.format, f.currency)), labelW + 4)}${RESET}`)
     .join('\n');
 };
 
@@ -117,7 +118,7 @@ const renderChecklist = (data: unknown): string => {
       actions?: unknown[];
     }>;
   };
-  if (!Array.isArray(items)) return JSON.stringify(data, null, 2);
+  if (!Array.isArray(items)) return renderText(data);
 
   const lines: string[] = [];
   if (title) lines.push(`  ${BOLD}${title}${RESET}`);
@@ -125,7 +126,7 @@ const renderChecklist = (data: unknown): string => {
     const icon = item.status === 'ok' ? `${GREEN}${CHECK}${RESET}`
       : item.status === 'issue' ? `${RED}${CROSS}${RESET}`
       : `${DIM}${DASH}${RESET}`;
-    lines.push(`  ${icon} ${item.label}${DIM}  ${item.detail ?? ''}${RESET}`);
+    lines.push(`  ${icon} ${displayText(item.label)}${DIM}  ${indented(displayText(item.detail), 4)}${RESET}`);
     if (Array.isArray(item.actions)) {
       lines.push(`    ${renderRecipeActionGroup(item.actions)}`);
     } else if (item.action !== undefined) {
@@ -135,32 +136,36 @@ const renderChecklist = (data: unknown): string => {
   return lines.join('\n');
 };
 
-const renderTable = (data: unknown): string => {
+const renderTable = (data: unknown, followed: unknown): string => {
   if (!data || typeof data !== 'object') return String(data ?? '');
-  const { columns, rows } = data as { columns?: Array<{ field: string; label?: string; type?: string }>; rows?: unknown[] };
-  if (!Array.isArray(columns) || !Array.isArray(rows)) return JSON.stringify(data, null, 2);
+  // A section that follows a record type has the bare rows, and its columns beside them.
+  const named = asRecord(followed)?.columns;
+  const { columns, rows } = (Array.isArray(data) ? { columns: named, rows: data } : data) as Partial<TableData>;
+  if (!Array.isArray(columns) || !Array.isArray(rows) || columns.length === 0) return renderText(data);
 
   // Compute column widths
   const headers = columns.map(c => c.label ?? c.field);
   const cells = rows.map(row =>
     columns.map((c) => {
       const cell = tableFieldValue(row, c.field);
-      return c.type === 'action'
-        ? renderRecipeActionGroup(cell)
-        : formatValue(cell);
+      if (c.type === 'action') return renderRecipeActionGroup(cell);
+      if (c.format === 'currency') return formatCell(cell, c.format, cellCurrency(row, c));
+      return formatValue(cell);
     }),
   );
   const widths = headers.map((h, i) =>
     Math.max(h.length, ...cells.map(r => r[i].length)),
   );
+  const align = (text: string, i: number): string =>
+    isNumericColumn(columns[i]) ? text.padStart(widths[i]) : text.padEnd(widths[i]);
 
   const lines: string[] = [];
   // Header
-  lines.push('  ' + headers.map((h, i) => `${BOLD}${h.padEnd(widths[i])}${RESET}`).join('  '));
+  lines.push('  ' + headers.map((h, i) => `${BOLD}${align(h, i)}${RESET}`).join('  '));
   lines.push('  ' + widths.map(w => DIM + '─'.repeat(w) + RESET).join('  '));
   // Rows
   for (const row of cells) {
-    lines.push('  ' + row.map((c, i) => c.padEnd(widths[i])).join('  '));
+    lines.push('  ' + row.map(align).join('  '));
   }
   return lines.join('\n');
 };
@@ -191,7 +196,7 @@ const renderAiAnalysis = (data: unknown): string => {
   if (Array.isArray(obj.key_points)) {
     lines.push(`  ${DIM}Key Points:${RESET}`);
     for (const point of obj.key_points) {
-      lines.push(`    ${BULLET} ${String(point)}`);
+      lines.push(`    ${BULLET} ${indented(displayText(point), 6)}`);
     }
   }
 
@@ -205,9 +210,9 @@ const renderAiAnalysis = (data: unknown): string => {
   return lines.length > 0 ? lines.join('\n') : JSON.stringify(data, null, 2);
 };
 
-const renderText = (data: unknown): string => {
+const renderText = (data: unknown, hasListNote = false): string => {
   if (typeof data === 'string') return wrapText(data, '  ');
-  return `  ${formatValue(data)}`;
+  return `  ${data !== null && typeof data === 'object' ? indented(wholeAnswerText(data, undefined, hasListNote), 2) : formatValue(data)}`;
 };
 
 const renderCopyable = (data: unknown, label?: string): string => {
@@ -217,23 +222,35 @@ const renderCopyable = (data: unknown, label?: string): string => {
   return header + wrapText(String(content ?? ''), '  ');
 };
 
+/** The fields of a record as its pack describes them. */
+const renderRecordFields = (described: unknown): string => {
+  const fields = asRecord(described)?.fields;
+  return !Array.isArray(fields) || fields.length === 0 ? `  ${DIM}Nothing to show${RESET}`
+    : renderSummary({ fields: fields.map(({ label, value, present }) => ({ label, value: present === false ? 'Not set' : value })) });
+};
+
+/** Which file it is. Its bytes are for a surface that can draw it. */
+const renderFilePreview = (data: unknown): string => {
+  const file = asRecord(data);
+  return `  ${displayText(file?.filename) || 'Unnamed file'} ${DIM}(${displayText(file?.mime_type) || 'unknown type'})${RESET}`;
+};
+
 /** Raw step detail. The terminal is the one surface with no disclosure control,
  *  so unlike the HTML block (which collapses behind `<details>`) this prints in
  *  full — a console reader scrolls, and truncating detail on the surface whose
  *  whole job is showing it would be the wrong trade. Indented, never one-line:
  *  the dispatcher's `default` would have JSON.stringify'd this flat, which is
  *  technically the data and practically unreadable. */
-const renderJson = (data: unknown, label?: string): string => {
-  const header = label ? `  ${DIM}${label}:${RESET}\n` : '';
+const renderJson = (data: unknown): string => {
   let json: string | undefined;
   try {
     json = JSON.stringify(data, null, 2);
   } catch {
     // Circular structure or BigInt — the block still prints a row.
-    return `${header}  ${DIM}(not serialisable)${RESET}`;
+    return `  ${DIM}(not serialisable)${RESET}`;
   }
-  if (json === undefined) return `${header}  ${DIM}(no data)${RESET}`;
-  return header + json.split('\n').map((line) => `  ${line}`).join('\n');
+  if (json === undefined) return `  ${DIM}(no data)${RESET}`;
+  return json.split('\n').map((line) => `  ${line}`).join('\n');
 };
 
 const renderTimestamp = (data: unknown, label?: string): string => {
@@ -249,7 +266,7 @@ const renderTimestamp = (data: unknown, label?: string): string => {
 const renderDiff = (data: unknown): string => {
   if (!data || typeof data !== 'object') return String(data ?? '');
   const { fields } = data as { fields?: Array<{ label?: string; from?: unknown; to?: unknown }> };
-  if (!Array.isArray(fields)) return JSON.stringify(data, null, 2);
+  if (!Array.isArray(fields)) return renderText(data);
 
   const labelW = Math.max(...fields.map(f => (f.label ?? '').length), 0);
   return fields.map(f => {
@@ -352,18 +369,21 @@ const formatRelativeTime = (epochMs: number): string => {
 const labelHeader = (label?: string): string =>
   typeof label === 'string' && label.trim().length > 0 ? `  ${DIM}${label}:${RESET}\n` : '';
 
-const renderBlock = (block: { type: string; data: unknown; label?: string }): string => {
+const renderBlock = (block: ConsoleOutputBlock): string => {
+  const notice = typeof block.list_note === 'string' ? `  ${block.list_note}\n` : '';
   switch (block.type) {
     case 'summary': return labelHeader(block.label) + renderSummary(block.data);
     case 'checklist': return labelHeader(block.label) + renderChecklist(block.data);
-    case 'table': return labelHeader(block.label) + renderTable(block.data);
+    case 'table': return labelHeader(block.label) + notice + renderTable(block.data, block.record_columns);
     case 'ai_analysis': return labelHeader(block.label) + renderAiAnalysis(block.data);
-    case 'text': return labelHeader(block.label) + renderText(block.data);
+    case 'text': return labelHeader(block.label) + notice + renderText(block.data, Boolean(block.list_note));
+    case 'record_fields': return labelHeader(block.label) + renderRecordFields(block.record_fields);
+    case 'file_preview': return labelHeader(block.label) + renderFilePreview(block.data);
     case 'copyable': return renderCopyable(block.data, block.label);
     case 'button': return renderButton(block.data);
     case 'file_artifact': return labelHeader(block.label) + renderFileArtifact(block.data);
     case 'link_button': return renderLinkButton(block.data);
-    case 'json': return renderJson(block.data, block.label);
+    case 'json': return labelHeader(block.label) + notice + renderJson(block.data);
     case 'timestamp': return renderTimestamp(block.data, block.label);
     case 'diff': return renderDiff(block.data);
     case 'actions': return renderActions(block.data);
@@ -371,11 +391,15 @@ const renderBlock = (block: { type: string; data: unknown; label?: string }): st
   }
 };
 
+/** Blocks a recipe fills with a step of its own: without data, that step was skipped on purpose, and the block is left out
+ *  (as the owner's result page does). */
+const LEFT_OUT_WITHOUT_DATA = new Set(['table', 'text', 'checklist', 'summary']);
+
 const resultOutputSections = (result: ExecuteResponse): ConsoleOutputBlock[] => {
   const output = result.output;
-  if (Array.isArray(output?.render)) return output.render as ConsoleOutputBlock[];
-  if (Array.isArray(output?.sidebar)) return output.sidebar as ConsoleOutputBlock[];
-  return [];
+  const sections = (Array.isArray(output?.render) ? output.render : Array.isArray(output?.sidebar) ? output.sidebar : []) as ConsoleOutputBlock[];
+  // A filter is a form to run the recipe again with other values: nothing to read.
+  return sections.filter((section) => section.type !== 'filter' && (!LEFT_OUT_WITHOUT_DATA.has(section.type) || (section.data !== null && section.data !== undefined)));
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -465,14 +489,17 @@ export const printResult = (result: ExecuteResponse): void => {
 // Helpers
 // ────────────────────────────────────────────────────────────────
 
-/** Format a value for display. Objects become compact JSON, arrays show count. */
+const isListOrRecord = (value: unknown): boolean => value !== null && typeof value === 'object';
+/** The further lines of a text, under its first. */
+const indented = (text: string, by: number): string => text.replaceAll('\n', `\n${' '.repeat(by)}`);
+
+/** Format a value for display. A list or a record becomes a few words. */
 const formatValue = (value: unknown): string => {
   if (value == null) return `${DIM}–${RESET}`;
   if (typeof value === 'number') return String(value);
   if (typeof value === 'boolean') return value ? 'yes' : 'no';
   if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return `[${value.length} items]`;
-  return JSON.stringify(value);
+  return formatCell(value);
 };
 
 /** Wrap text at ~78 chars with a prefix indent. */

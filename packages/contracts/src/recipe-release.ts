@@ -52,6 +52,8 @@ export interface RecipeReleaseView {
   qualification: RecipeReleaseQualification | null;
 }
 export interface RecipeReleaseMutation extends RecipeReleaseView {
+  /** What the save says of the draft it kept, as `recipe.save` does. */
+  op_warnings?: string[];
   mutation_revision: number; saved_draft?: RecipeReleaseDraft; activated?: RecipeReleaseVersion;
 }
 export interface RecipeReleaseSave {

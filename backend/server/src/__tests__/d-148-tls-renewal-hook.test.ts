@@ -95,6 +95,36 @@ describe('createDomainBackedTlsRenewalHook — shape', () => {
   });
 });
 
+describe('createDomainBackedTlsRenewalHook — who else keeps the date', () => {
+  const alice = entry('alice.recued.net', 'OLDFP', 1_700_000_000_000);
+  const hookWith = (renewer: DomainRenewer, onRenewed: (renewed: unknown) => void) =>
+    createDomainBackedTlsRenewalHook({
+      readHints: () => ({ lan: [], ddns: 'wss://alice.recued.net/ws' }),
+      store: stubStore([alice]), renewer, onRenewed,
+    });
+
+  it('is told of a renewal, and not of a failed one', async () => {
+    const onRenewed = vi.fn();
+    await hookWith(failingRenewer('subscription_required'), onRenewed).renew();
+    expect(onRenewed).not.toHaveBeenCalled();
+    await hookWith(okRenewer('NEWFP'), onRenewed).renew();
+    expect(onRenewed).toHaveBeenCalledExactlyOnceWith({
+      hostname: 'alice.recued.net', fingerprint: 'NEWFP', expires_at: 4_000_000_000_000,
+    });
+  });
+
+  it('cannot turn a renewal into a failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const hook = hookWith(okRenewer('NEWFP'), () => { throw new Error('disk full'); });
+      expect(await hook.renew()).toMatchObject({ ok: true, new_fingerprint: 'sha256:NEWFP' });
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 // ────────────────────────────────────────────────────────────────
 // Null renewer
 // ────────────────────────────────────────────────────────────────

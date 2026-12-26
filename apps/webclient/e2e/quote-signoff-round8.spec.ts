@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { MASKED_LINK } from './helpers/secret-link.js';
+import { openSignoffRequestDetails, selectSignoffView } from './helpers/signoff-request.js';
 import type {} from './harness/quote-signoff-harness.js';
 
 declare global {
@@ -60,7 +61,7 @@ const recovery = (page: Page) => page.getByRole('button', { name: 'Resume saved 
 async function failPublication(page: Page, mode: 'offline' | 'expired' = 'offline', days = 7) {
   const controls = await prepare(page, 'completion', '', days);
   const deadline = await controls.preview.locator('[data-customer-request-expiry] time').getAttribute('datetime');
-  await page.getByLabel('Completion requests', { exact: true }).selectOption('review');
+  await page.getByLabel('Completion status', { exact: true }).selectOption('review');
   await expect(page.locator('[data-completion-history] article')).toHaveCount(0);
   await page.evaluate(mode => window.__quoteSignoff.failPublish(mode), mode); await controls.publish.click();
   await expect(recovery(page)).toBeVisible(); await expect(recovery(page)).toBeEnabled();
@@ -123,12 +124,13 @@ test.describe('1. Later clipboard intent wins', () => {
         };
         document.addEventListener('copy', copied, true); document.addEventListener('cut', copied, true);
       });
-      const { share } = await publish(page, kind); const url = await share.locator('input').inputValue();
+      const { share } = await publish(page, kind); await expect(share.locator('input')).toHaveValue(MASKED_LINK); const url = `https://studio.example.test/r/${kind === 'quote' ? 'signoff' : 'completion'}/fixture-token`;
       await page.evaluate(() => window.__quoteSignoff.deferNext('reception.signoff.link.check'));
       await share.getByRole('button', { name: 'Copy link', exact: true }).click();
       await expect(share.getByRole('heading', { name: 'Checking saved link', exact: true })).toBeVisible();
       const field = page.getByLabel('Find customer, quote or invoice', { exact: true });
       if (newer !== 'none') {
+        await selectSignoffView(page, 'Quote requests');
         await field.fill('NEWER OWNER TEXT'); await field.evaluate(node => (node as HTMLInputElement).select());
         await page.keyboard.press(newer === 'copy' ? 'ControlOrMeta+C' : 'ControlOrMeta+X');
         expect(await page.evaluate(() => window.__round8Clipboard.intents)).toEqual([newer]);
@@ -138,9 +140,11 @@ test.describe('1. Later clipboard intent wins', () => {
         await expect(share.getByRole('status')).toHaveText('Link copied.');
         expect(await page.evaluate(() => window.__round8Clipboard.writes)).toEqual([url]);
       } else {
-        await expect(share.getByRole('status')).toContainText('You copied something else.');
+        await expect(share.getByRole('status', { includeHidden: true })).toContainText('You copied something else.');
         expect(await page.evaluate(() => window.__round8Clipboard)).toEqual({ value: 'NEWER OWNER TEXT', writes: [], intents: [newer] });
-        await expect(field).toBeFocused(); await expect(share.getByRole('button', { name: 'Copy link', exact: true })).toBeEnabled();
+        await expect(field).toBeFocused();
+        if (kind === 'completion') await selectSignoffView(page, 'Completion requests');
+        await expect(share.getByRole('button', { name: 'Copy link', exact: true })).toBeEnabled();
       }
     });
   }
@@ -200,7 +204,7 @@ test.describe('3. Recovery outside filtered history', () => {
     await page.screenshot({ path: info.outputPath('visible-saved-recovery.png') });
     await page.evaluate(() => window.__quoteSignoff.failPublish(null)); await page.keyboard.press('Enter');
     await expect(controls.publish).toBeEnabled(); await expect(recovery(page)).toBeHidden();
-    await expect(page.getByLabel('Completion requests', { exact: true })).toHaveValue('review');
+    await expect(page.getByLabel('Completion status', { exact: true })).toHaveValue('review');
     await expect(controls.preview.locator('[data-customer-request-expiry] time')).toHaveAttribute('datetime', controls.deadline!);
     expect(await callCount(page, 'reception.signoff.completion.prepare')).toBe(1);
     expect(await page.evaluate(() => window.__quoteSignoff.calls.find(call => call.method === 'reception.signoff.completion.resume')!.payload)).toMatchObject({ completion_id: before });
@@ -238,7 +242,7 @@ test.describe('4. Owner-actionable completion reviews', () => {
       window.__quoteSignoff.completionResponse('accepted'); window.__quoteSignoff.setCompletionReview(state);
     }, state);
     const history = page.locator('[data-completion-history]'); await expect(history.locator('article')).toHaveCount(1);
-    const filter = page.getByLabel('Completion requests', { exact: true }); await filter.selectOption('review');
+    const filter = page.getByLabel('Completion status', { exact: true }); await filter.selectOption('review');
     await expect(history.locator('article')).toHaveCount(state === 'waiting' ? 1 : 0);
     await filter.selectOption('all'); await expect(history.locator('article')).toHaveCount(1);
     await expect(history).toContainText(state === 'running' ? 'The approved completion review is running.'
@@ -247,7 +251,7 @@ test.describe('4. Owner-actionable completion reviews', () => {
   });
   test('polling moves a response into review only while approval is waiting', async ({ page }) => {
     await publish(page, 'completion'); await page.evaluate(() => { window.__quoteSignoff.completionResponse('accepted'); window.__quoteSignoff.setCompletionReview('not_queued'); });
-    const history = page.locator('[data-completion-history]'); await page.getByLabel('Completion requests', { exact: true }).selectOption('review');
+    const history = page.locator('[data-completion-history]'); await page.getByLabel('Completion status', { exact: true }).selectOption('review');
     await expect(history.locator('article')).toHaveCount(0); await page.evaluate(() => window.__quoteSignoff.setCompletionReview('waiting'));
     await expect(history.getByRole('link', { name: 'Review completion in Reception Inbox', exact: true })).toBeVisible();
     await page.evaluate(() => window.__quoteSignoff.setCompletionReview('running')); await expect(history.locator('article')).toHaveCount(0);
@@ -327,6 +331,7 @@ test.describe('6. Pending completion reads', () => {
   });
   test('marks the first list read busy and announces loading', async ({ page }) => {
     await page.goto(BASE + '?completion&defer=reception.signoff.completion.list');
+    await selectSignoffView(page, 'Completion requests');
     const history = page.getByRole('region', { name: 'Completion request results', exact: true });
     await expect(history).toHaveAttribute('aria-busy', 'true');
     await expect(page.locator('[data-completion-load-status]')).toHaveText('Loading completion requests…');
@@ -335,7 +340,7 @@ test.describe('6. Pending completion reads', () => {
   });
   test('labels retained rows while the newly selected filter is loading', async ({ page }, info) => {
     await publish(page, 'completion'); await page.evaluate(() => window.__quoteSignoff.deferNext('reception.signoff.completion.list'));
-    const filter = page.getByLabel('Completion requests', { exact: true }); await filter.focus(); await filter.selectOption('review');
+    const filter = page.getByLabel('Completion status', { exact: true }); await filter.focus(); await filter.selectOption('review');
     const history = page.getByRole('region', { name: 'Completion request results', exact: true });
     await expect(history).toHaveAttribute('aria-busy', 'true'); await expect(history).toContainText('Waiting for customer');
     await expect(page.locator('[data-completion-load-status]')).toContainText('Previous results are shown below.');

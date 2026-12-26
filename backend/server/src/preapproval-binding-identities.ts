@@ -7,6 +7,7 @@ import {
 } from '@recued/contracts';
 import { catalogInvocationTimeoutMs, describeCatalogAuthority, describeCatalogDispatch, normalizeCatalogDispatchInput } from '@recued/engine';
 import { buildConnectionApiBody, describeConnectionApiRequest, describeConnectionApiUpload, describeConnectionMcpRequest, describeHttpRequest, resolveDispatchSlot } from '@recued/ingredients';
+import type { CliInvocationCall } from '@recued/engine';
 import type { ConnectionStoreSqlite } from './storage/connection-store.js';
 import { synchronizePreapprovalConnection } from './storage/preapproval-connections.js';
 import {
@@ -15,6 +16,7 @@ import {
 } from './preapproval-dispatch-description.js';
 import type { PreapprovalCallDescription } from './preapproval-prepare.js';
 import { describeCliInvocation } from './cli-invocation-executor.js';
+import { withFoldersAfterPath } from './cli-owner-location.js';
 import { describeProcessBinding } from './process-binding-identity.js';
 import { buildStdioMcpEnvironment } from './mcp-stdio-spawner.js';
 import type { createPreapprovalMail } from './preapproval-mail.js';
@@ -26,6 +28,8 @@ export interface PreapprovalBindingIdentityDeps {
   connections: Pick<ConnectionStoreSqlite, 'get'>;
   localRecipe?: (id: string) => { recipe_id: string; publisher_id: string } | null;
   bridgeDispatcher?: () => BridgeDispatcher | undefined;
+  /** D-321 — a program's call as a run makes it (`withOwnerLocation`). */
+  locateProgram: (call: CliInvocationCall) => CliInvocationCall;
   /** Actual dispatchers supply domain resources, required children and nested
    * calls through this same identity contract. An absent resolver is visible
    * as uncovered; it can never silently assert that there are no children. */
@@ -84,13 +88,15 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
       if (binding.detached || binding.input_materialize || binding.output_capture) {
         return unsupported('This CLI operation requires a frozen lifecycle or file dependency description.');
       }
-      const request = describeCliInvocation({ slug: call.slug, operation_key: key,
+      const located = deps.locateProgram({ slug: call.slug, operation_key: key,
         operation_id: call.manifest.operations![key]!.operation_id, binding, args: wire,
         timeout_ms: catalogInvocationTimeoutMs(call.manifest, key) });
+      const request = describeCliInvocation(located);
       if (!request.argv[0]) return unsupported('The CLI executable is unresolved.');
-      const process = describeProcessBinding({ command: request.argv[0], args: request.argv.slice(1), cwd: request.cwd });
+      const program = describeProcessBinding({ command: request.argv[0], args: request.argv.slice(1), cwd: request.cwd,
+        env: withFoldersAfterPath(process.env, located.path_after ?? []) });
       return describePreapprovalInvocation(call, { family: 'cli', label: call.manifest.name, detail: call.manifest.description,
-        binding: json({ dispatcher_version: 1, request, process }), connection_id: null, account_id: null,
+        binding: json({ dispatcher_version: 1, request, process: program }), connection_id: null, account_id: null,
         resources: [], dependencies: [], children: [], child_inventory: { complete: true }, nested_recipe: null,
       }, admission);
     } catch (error) { return unsupported(error instanceof Error ? error.message : 'The CLI process cannot be frozen.'); }

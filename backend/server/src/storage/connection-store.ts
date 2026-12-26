@@ -24,6 +24,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { initializePreapprovalConnections, mutatePreapprovalConnection } from './preapproval-connections.js';
 import { createAuthenticationRepairActionStore, type AuthenticationRepairStart, type AuthenticationRepairActionStore } from '../authentication-repair-action-store.js';
 import {
+  CONNECTION_AUTH_TYPES,
   RpcError,
   type ConnectionAuthType,
   type ConnectionCredentialRejectionResolution,
@@ -53,14 +54,22 @@ const credentialLeases = new WeakMap<Database.Database, Map<string, Promise<void
 const CREDENTIAL_ROTATION_ATTEMPT_TABLE =
   'connection_credential_rotation_attempts';
 
+/** Every sign-in type an attempt may record, as SQL.
+ *
+ *  ⛔ Derived, never written out. This list was, and two types were added to the
+ *  contract without it: replacing a `request_signature` key passed every check and
+ *  then failed here, on the write that makes it take effect (run 2026-12-22, after
+ *  D-418's first replacement of a local program's key failed the same way). */
+const ATTEMPT_AUTH_TYPES = CONNECTION_AUTH_TYPES.map((type) => `'${type}'`).join(', ');
+
 /** D-322 §23 — SQLite cannot widen a CHECK with ADD COLUMN. Preserve old outcomes and schema objects. */
-const allowManagedOAuthAttempts = (db: Database.Database): void => {
+const allowCurrentAuthTypes = (db: Database.Database): void => {
   const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
     .get(CREDENTIAL_ROTATION_ATTEMPT_TABLE) as { sql: string } | undefined;
-  if (!row || row.sql.includes("'managed_oauth'")) return;
+  if (!row || CONNECTION_AUTH_TYPES.every((type) => row.sql.includes(`'${type}'`))) return;
   const widened = row.sql.replace(/(auth_type\s+TEXT\s+CHECK\s*\(\s*auth_type\s+IS\s+NULL\s+OR\s+auth_type\s+IN\s*\()([^)]*)(\)\s*\))/i,
-    "$1$2, 'managed_oauth'$3");
-  if (widened === row.sql) return; // Older unconstrained columns already accept this type.
+    `$1${ATTEMPT_AUTH_TYPES}$3`);
+  if (widened === row.sql) return; // Older unconstrained columns already accept every type.
   const temp = CREDENTIAL_ROTATION_ATTEMPT_TABLE + '_d322_upgrade';
   const objects = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL")
     .all(CREDENTIAL_ROTATION_ATTEMPT_TABLE) as { sql: string }[];
@@ -130,10 +139,7 @@ export const ensureConnectionSchema = (db: Database.Database): void => {
       finished_at      INTEGER,
       verified_at      INTEGER,
       auth_type        TEXT CHECK (
-        auth_type IS NULL OR auth_type IN (
-          'none', 'bearer', 'basic', 'header', 'query',
-          'oauth2_refresh', 'oauth2_client_credentials', 'atproto_session', 'managed_oauth'
-        )
+        auth_type IS NULL OR auth_type IN (${ATTEMPT_AUTH_TYPES})
       ),
       access_expires_at INTEGER,
       failure_reason   TEXT CHECK (
@@ -198,7 +204,7 @@ export const ensureConnectionSchema = (db: Database.Database): void => {
       ADD COLUMN safe_stop_acknowledged_at INTEGER`);
   }
   if (!attemptCols.some(c => c.name === 'repair_history_key')) db.exec(`ALTER TABLE ${CREDENTIAL_ROTATION_ATTEMPT_TABLE} ADD COLUMN repair_history_key TEXT`);
-  allowManagedOAuthAttempts(db);
+  allowCurrentAuthTypes(db);
 };
 
 interface ConnectionDbRow {

@@ -86,7 +86,8 @@ export interface WarehouseEvent {
    *  a mailbox's first scan storing an old email's attachment as a received
    *  file. The received files never drain, so their own backfill state cannot
    *  say so; this does. The dispatcher suppresses its fan-out as it does the
-   *  drain's own events — the bus still carries it. */
+   *  drain's own events — the bus still carries it. Also a calendar date that
+   *  Recued only reads differently now, added or removed (2026-12-23). */
   in_drain?: true;
   /** D-413 ruling 5 (2026-12-02) — a record of mail its provider received after its mailbox's first read began,
    *  published while that read still runs: news, as it would be once the read is done. The dispatcher lets it fan

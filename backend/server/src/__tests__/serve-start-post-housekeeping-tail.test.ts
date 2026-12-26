@@ -131,6 +131,13 @@ describe('startPostHousekeepingTail', () => {
       runDecisions: runDecisionStore, warehouseBus, workflows: workflowStore, workflowStates }));
   });
 
+  it('passes the colleagues\' asks: a call held for one who wrote back is kept while their ask is open (2026-12-25)', () => {
+    const ownerCheckPersonAskStore = { tag: 'colleague-asks' };
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, storage: { ...options.storage, ownerCheckPersonAskStore } } as unknown as StartPostHousekeepingTailOptions);
+    expect(tailMocks.startRetentionPruners).toHaveBeenCalledWith(expect.objectContaining({ colleagueAsks: ownerCheckPersonAskStore }));
+  });
+
   it('passes the engagement store and the plan store, whose cleanups had no caller', () => {
     const engagementStoreRef = { tag: 'engagement-store' };
     const recuedPlanStore = { tag: 'plan-store' };

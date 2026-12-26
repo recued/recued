@@ -197,6 +197,20 @@ describe('D-413 slice 1 — a mail collection and a recovery that compares', () 
     expect(h.opts().listingStart!()).toBe(T0 - 30 * DAY - 3_600_000);
   });
 
+  it('names the copies held under a label, newest first, whatever their date (2026-12-20: Gmail\'s kept Trash)', async () => {
+    h = await newHarness([
+      message('k1', { labels: ['UNREAD', 'TRASH'], at: T0 - DAY }),
+      message('k2', { at: T0 - 2 * DAY }),
+      message('k3', { labels: ['TRASH'], at: T0 - 900 * DAY }),
+    ]);
+    expect(await h.opts().storedLabelled!('TRASH')).toEqual(['k1', 'k3']);
+    expect(await h.opts().storedLabelled!('SPAM')).toEqual([]);
+    // What Gmail then sends for each is a delete, as for any email deleted there.
+    await h.cb()({ kind: 'deleted', source_id: 'k1' });
+    expect(h.get('k1')).toBeNull();
+    expect(await h.opts().storedLabelled!('TRASH')).toEqual(['k3']);
+  });
+
   it('says each held copy\'s read, flag, folder and Message-ID, and lists one folder\'s copies of a date range', async () => {
     h = await newHarness([
       message('r1', { labels: ['INBOX', 'STARRED'], at: T0 - DAY }),

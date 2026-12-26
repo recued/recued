@@ -40,6 +40,8 @@ import {
   PAIR_CODE_INPUT_SERVER_URL_ID,
   PAIR_CODE_INPUT_CODE_ID,
   PAIR_CODE_INPUT_STATUS_ID,
+  PAIR_CODE_INPUT_SCOPE_NOTE,
+  PAIR_CODE_INPUT_SCOPE_NOTE_ATTR,
   PAIR_CODE_INPUT_SERVER_CODE_ATTR,
   PAIR_CODE_INPUT_SUBMIT_ID,
   PAIR_CODE_INPUT_RECOVERY_PREFIX,
@@ -82,6 +84,7 @@ import {
   type PairCodeInputCommitResult,
 } from '../auth/pair-code-input-host.js';
 import type { PairFinalizeLockProvider } from '../auth/pair-code-success.js';
+import { SECRET_STATE_ATTR, SECRET_WORD_MASK } from '../shell/secret-on-screen.js';
 import {
   PAIR_SERVER_ERROR_COPY,
   PAIR_SERVER_REFUSED_COPY,
@@ -2967,6 +2970,53 @@ describe('mountPairCodeInputHost — field events', () => {
     }
   });
 
+  // Secret on screen: what was typed stays each box's value, but the boxes paint discs. The cover
+  // is inline on every box, and the form's stylesheet lifts it only from the box being typed in.
+  const coveredBoxes = (html: string): number => html.match(/-webkit-text-security:disc/g)?.length ?? 0;
+
+  it('covers the typed recovery words until Show, and Hide covers them again', () => {
+    const fake = makeFakeSplash();
+    mountPairCodeInputHost({
+      splashElement: fake.splash,
+      onPaired: () => undefined,
+    });
+    fake.fireRecoveryWord(0, realRecoveryKey);
+    let html = fake.getHtml();
+    expect(html).toContain(`class="rx-recovery-words" ${SECRET_STATE_ATTR}="hidden"`);
+    expect(coveredBoxes(html)).toBe(24);
+    expect(html).toContain('data-action="pair-code-input-recovery-show">Show the words</button>');
+    expect(PAIR_CODE_INPUT_STYLES).toMatch(
+      /\.rx-recovery-words\[data-recued-secret="hidden"\] input:focus \{\s*-webkit-text-security: none !important;/u,
+    );
+
+    fake.fireAction('pair-code-input-recovery-show');
+    html = fake.getHtml();
+    expect(html).toContain(`${SECRET_STATE_ATTR}="shown"`);
+    expect(coveredBoxes(html)).toBe(0);
+    expect(html).toContain('>Hide the words</button>');
+    expect(html).toContain(`value="${realRecoveryKey.split(/\s+/)[0]}"`);
+
+    fake.fireAction('pair-code-input-recovery-show');
+    expect(coveredBoxes(fake.getHtml())).toBe(24);
+  });
+
+  it('a word list cleared by switching modes starts covered even after Show', () => {
+    const fake = makeFakeSplash();
+    mountPairCodeInputHost({
+      splashElement: fake.splash,
+      onPaired: () => undefined,
+    });
+    fake.fireRecoveryWord(0, realRecoveryKey);
+    fake.fireAction('pair-code-input-recovery-show');
+    expect(coveredBoxes(fake.getHtml())).toBe(0);
+    fake.fireAction('pair-code-input-mode-generate');
+    fake.fireAction('pair-code-input-mode-enter');
+    const html = fake.getHtml();
+    expect(html).toContain(`${SECRET_STATE_ATTR}="hidden"`);
+    expect(coveredBoxes(html)).toBe(24);
+    expect(html).toContain('>Show the words</button>');
+  });
+
   it('does not let late-slot typing inflate earlier empty recovery slots', () => {
     const fake = makeFakeSplash();
     const handle = mountPairCodeInputHost({
@@ -3568,17 +3618,49 @@ describe('mountPairCodeInputHost — generate mode (R26.4 first-run recovery key
     expect(fake.getHtml()).toContain('Setting this server up for the first time?');
   });
 
-  it('generate → writing reveals the 24 generated words read-only', () => {
+  const paintsEveryWord = (html: string): boolean =>
+    KNOWN.split(/\s+/).every((w) => html.includes(`<span>${w}</span>`));
+  const paintsNoWord = (html: string): boolean =>
+    KNOWN.split(/\s+/).every((w) => !html.includes(`<span>${w}</span>`));
+
+  it('generate → writing keeps the 24 generated words out of the page until Show', () => {
     const { fake } = mountGenerate();
     fake.fireAction('pair-code-input-mode-generate');
     fake.fireAction('pair-code-input-generate');
-    const html = fake.getHtml();
+    let html = fake.getHtml();
     expect(html).toContain('rx-recovery-words-readonly');
     expect(html).toContain("I've written it down — continue");
-    // Every generated word is shown once.
-    for (const w of KNOWN.split(/\s+/)) {
-      expect(html).toContain(`<span>${w}</span>`);
-    }
+    expect(html).toContain('The words stay hidden until you show them.');
+    // Hidden means not in the page at all: each cell paints the same mask, so a screen-reading
+    // agent, a screen share or a recording learns neither the words nor their lengths.
+    expect(html).toContain('data-recued-secret="hidden"');
+    expect(html).toContain('>Show the words</button>');
+    expect(paintsNoWord(html)).toBe(true);
+    expect(html.split(`<span>${SECRET_WORD_MASK}</span>`).length - 1).toBe(24);
+
+    fake.fireAction('pair-code-input-generate-show');
+    html = fake.getHtml();
+    expect(html).toContain('data-recued-secret="shown"');
+    expect(html).toContain('>Hide the words</button>');
+    expect(paintsEveryWord(html)).toBe(true);
+
+    fake.fireAction('pair-code-input-generate-show');
+    html = fake.getHtml();
+    expect(html).toContain('data-recued-secret="hidden"');
+    expect(paintsNoWord(html)).toBe(true);
+  });
+
+  it('a newly generated key starts hidden even after the last one was shown', () => {
+    const { fake } = mountGenerate();
+    fake.fireAction('pair-code-input-mode-generate');
+    fake.fireAction('pair-code-input-generate');
+    fake.fireAction('pair-code-input-generate-show');
+    expect(paintsEveryWord(fake.getHtml())).toBe(true);
+    fake.fireAction('pair-code-input-generate-restart');
+    fake.fireAction('pair-code-input-generate');
+    const html = fake.getHtml();
+    expect(html).toContain('data-recued-secret="hidden"');
+    expect(paintsNoWord(html)).toBe(true);
   });
 
   it('writing → ack reveals the re-type challenge grid', () => {
@@ -3918,6 +4000,42 @@ describe('D-212 tail #6 — an unmapped server code reaches the user', () => {
     expect(html).not.toContain('<img src=x');
     expect(html).toContain('&lt;img src=x');
     expect(html).not.toContain('onerror=alert(1)>"');
+  });
+});
+
+describe('mountPairCodeInputHost — D-414 a paired browser acts as the owner', () => {
+  // The owner decides when they pair, so the note sits just above the button, outside the bar
+  // that pins the button on a phone. It names the screen agent, which Recued cannot tell apart.
+  const expectNoteBeforeButton = (html: string): void => {
+    const note = html.indexOf(PAIR_CODE_INPUT_SCOPE_NOTE_ATTR);
+    expect(note).toBeGreaterThan(-1);
+    expect(html).toContain(PAIR_CODE_INPUT_SCOPE_NOTE);
+    expect(note).toBeLessThan(html.indexOf('class="pair-code-input-actions'));
+    expect(note).toBeLessThan(html.indexOf(`id="${PAIR_CODE_INPUT_SUBMIT_ID}"`));
+  };
+
+  it('says so above "Pair this browser"', () => {
+    const fake = makeFakeSplash();
+    mountPairCodeInputHost({ splashElement: fake.splash, onPaired: () => undefined });
+    expect(PAIR_CODE_INPUT_SCOPE_NOTE).toBe(
+      'A paired browser can do anything you can in Recued, including approving what an AI asks to do. '
+        + 'An AI that controls this computer’s screen can do the same.',
+    );
+    expect(fake.getHtml()).toContain('Pair this browser</button>');
+    expectNoteBeforeButton(fake.getHtml());
+  });
+
+  it('says so again when a browser reconnects', () => {
+    const fake = makeFakeSplash();
+    mountPairCodeInputHost({
+      splashElement: fake.splash,
+      document: fake.document,
+      seed: { serverUrl: 'https://alice.recued.cloud:8443' },
+      reauthRecovery: { chatDraftPreserved: true },
+      onPaired: () => undefined,
+    });
+    expect(fake.getHtml()).toContain('Reconnect this browser</button>');
+    expectNoteBeforeButton(fake.getHtml());
   });
 });
 

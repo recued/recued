@@ -19,6 +19,7 @@ import { commitLocalTransaction } from '../../local-transaction.js';
 import { prepareLocalCalendarUpdate, prepareLocalCalendarDelete, type CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import { captureCalendarResource } from './resource-review.js';
 import { snapshotToCollectionRecord } from './calendar-collection.js';
+import { eventAlertsIn } from './provider.js';
 import { calendarFollowUpPromptReference, reminderEventReference } from '../../reminders/calendar-event-reminders.js';
 import { localWeeklySeriesReview } from './local-weekly-series.js';
 import { storedCalendarFollowUp } from './meeting-follow-ups.js';
@@ -66,6 +67,7 @@ export const getCalendarEvent = (deps: CalendarDispatcherDeps, input: CalendarEv
   const promptEvent = calendarFollowUpPromptReference(slug, collection, event, row.record_id, incarnation);
   const weekly = incarnation && row.resource_version ? localWeeklySeriesReview(deps, slug, collection, row) : undefined;
   const followUp = !collection.stopped ? storedCalendarFollowUp(slug, row, incarnation) : undefined;
+  const alerts = eventAlertsIn(collection.provider.kind, event);
   return {
     ...(reminderEvent ? { reminder_event: reminderEvent, task_event_deadline_available: true as const } : {}),
     ...(promptEvent ? { follow_up_prompt_event: promptEvent } : {}),
@@ -84,7 +86,9 @@ export const getCalendarEvent = (deps: CalendarDispatcherDeps, input: CalendarEv
         email: attendee.email, ...(attendee.display_name ? { display_name: attendee.display_name } : {}),
         response_status: attendee.response_status,
       })), attendee_count: event.attendees.length } : {}),
+      ...(alerts ? { alerts } : {}),
     },
+    ...(deps.usualAlertMinutes ? { alert: { usual: deps.usualAlertMinutes({ slug, source_id }), sent_by: collection.provider.kind === 'local' ? 'recued' as const : 'calendar' as const } } : {}),
     record: snapshotToCollectionRecord(row),
     resource_version: row.resource_version, incarnation, editable: reason === undefined,
     ...(collection.provider.kind === 'local' && instance.adapter_type === 'local' && !collection.stopped
@@ -108,7 +112,7 @@ export const validateCalendarEventPatch = (
     if (key === 'marked_private') {
       if (typeof value !== 'boolean') return invalid('Choose whether the event is private.');
     } else if (key === 'alert_minutes') {
-      if (value !== null && !isCalendarEventAlertMinutes(value)) return invalid('Choose an alert from the start up to four weeks before.');
+      if (value !== null && value !== 'usual' && !isCalendarEventAlertMinutes(value)) return invalid('Choose an alert from the start up to four weeks before.');
     } else if (key === 'start_at' || key === 'end_at') {
       if (typeof value !== 'number' || !Number.isSafeInteger(value) || !Number.isFinite(new Date(value).getTime())) {
         return invalid('Choose a valid event date and time.');

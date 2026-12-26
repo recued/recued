@@ -5,15 +5,16 @@
  *  renderer uses DOM nodes (`createElement` + `clearChildren`) throughout.
  */
 
-import type {
-  Conn,
-  FileLifecyclePreview,
-  InboxItem,
-  ReceptionInboxRemoveResult,
-  ReceptionInboxView,
-  ServerRpcRegistry,
+import {
+  calendarWallClockCandidates,
+  type Conn,
+  type FileLifecyclePreview,
+  type InboxItem,
+  type ReceptionInboxRemoveResult,
+  type ReceptionInboxView,
+  type ServerRpcRegistry,
 } from '@recued/contracts';
-import { RefPicker, renderActionLabel, type IconName } from '@recued/ui-shared';
+import { RefPicker, renderActionLabel, type IconName, formatClientDateTime } from '@recued/ui-shared';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { openFilePreview } from '../files/file-preview.js';
@@ -32,6 +33,7 @@ import {
   resolveReceptionInboxErrorCopy,
   type ReceptionInboxDetailModel,
   type ReceptionInboxFieldModel,
+  type ReceptionInboxFixedRow,
   type ReceptionInboxModel,
 } from './inbox-model.js';
 
@@ -523,6 +525,23 @@ export const RECEPTION_INBOX_STYLES = `
   color: var(--fg-muted);
   font-size: 11px;
 }
+/* What a request says that has no box: read beside the boxes, so in their
+   size and weight; folded, the same rows, smaller. */
+.reception-inbox-facts { margin: 14px 0 0; }
+.reception-inbox-facts > div {
+  display: grid;
+  grid-template-columns: minmax(96px, 34%) minmax(0, 1fr);
+  gap: 4px 12px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.reception-inbox-facts dt { color: var(--fg-muted); overflow-wrap: anywhere; }
+.reception-inbox-facts dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.reception-inbox-technical { margin-top: 16px; color: var(--fg-muted); font-size: 12px; }
+.reception-inbox-technical > summary { cursor: pointer; padding: 8px 0; }
+.reception-inbox-technical .reception-inbox-facts { margin-top: 0; }
+.reception-inbox-technical .reception-inbox-facts > div { font-size: 12px; }
 .reception-inbox-destination-error {
   display: flex;
   align-items: center;
@@ -697,6 +716,23 @@ const appendChip = (
   parent.appendChild(chip);
 };
 
+/** Values to read, not to change: each by its name. */
+const renderFixedRows = (doc: Document, rows: ReadonlyArray<ReceptionInboxFixedRow>): HTMLElement => {
+  const list = doc.createElement('dl');
+  list.className = 'reception-inbox-facts';
+  for (const row of rows) {
+    const line = doc.createElement('div');
+    const label = doc.createElement('dt');
+    label.textContent = row.label;
+    const value = doc.createElement('dd');
+    value.textContent = row.value;
+    line.appendChild(label);
+    line.appendChild(value);
+    list.appendChild(line);
+  }
+  return list;
+};
+
 const sameValue = (a: unknown, b: unknown): boolean => {
   if (Object.is(a, b)) return true;
   try {
@@ -719,7 +755,8 @@ const parseFieldValue = (
     case 'string':
       return raw;
     case 'number': {
-      const n = Number(raw);
+      // A needed number left empty is none: `Number('')` is 0, and Approve does not wait for the browser's own check.
+      const n = raw.trim() === '' ? NaN : Number(raw);
       if (!Number.isFinite(n)) throw new Error(`${field.label} must be a number.`);
       return n;
     }
@@ -742,9 +779,13 @@ const parseFieldValue = (
       // surfaces behaved differently on the same field.
       //
       // The type, not the prefill, decides the coercion.
-      const ms = new Date(raw).getTime();
-      if (!Number.isFinite(ms)) throw new Error(`${field.label} has to be a date and a time.`);
-      return ms;
+      //
+      // 2026-12-26 — in the zone the box shows, never this device's: read as `new Date(raw)`, a box that shows Greenwich's
+      // time moved an appointment by the hours between the two on every change. Of an hour the clocks repeat, the first.
+      if (!Number.isFinite(new Date(raw).getTime())) throw new Error(`${field.label} has to be a date and a time.`);
+      const [at] = calendarWallClockCandidates(raw, field.time_zone ?? 'UTC');
+      if (at === undefined) throw new Error(`${field.label}: the clocks go forward then, and that time does not exist. Pick another one.`);
+      return at;
     }
     case 'json':
       try {
@@ -1825,7 +1866,13 @@ export const mountReceptionInboxPanel = (
         `[${RECEPTION_INBOX_FIELD_ATTR}="${CSS.escape(field.key)}"]`,
       ) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null;
       if (control === null) continue;
+      // 2026-12-26 — a time left alone is no change, whatever its text reads back as: the box has no seconds, and one
+      // that showed Greenwich's time moved an appointment by the hours between the two for the press of Approve alone.
+      if (field.type === 'datetime' && control.value === field.value_text) continue;
       const next = parseFieldValue(field, control);
+      // A box that was empty before is no change. The workflow may send that value empty on purpose.
+      const wasEmpty = field.value === undefined || field.value === null || (typeof field.value === 'string' && field.value.trim() === '');
+      if (next === undefined && wasEmpty) continue;
       if (!sameValue(next, field.value)) {
         // ⛔ `undefined` NEVER SURVIVES THE WIRE. `parseFieldValue` returns it
         // for an emptied optional field, and `JSON.stringify` drops own
@@ -2358,7 +2405,7 @@ export const mountReceptionInboxPanel = (
         for (const entry of bookingHistory.entries) {
           const row = doc.createElement('li');
           const when = entry.slot_start_at !== undefined
-            ? new Date(entry.slot_start_at).toLocaleString()
+            ? formatClientDateTime(entry.slot_start_at)
             : new Date(entry.state_changed_at).toLocaleDateString();
           row.textContent = `${entry.title} — ${entry.lifecycle_state.replace('_', ' ')} — ${when}`;
           list.appendChild(row);
@@ -2373,8 +2420,9 @@ export const mountReceptionInboxPanel = (
     appendChip(doc, chips, detail.destination_label === null
       ? detail.item.top_tier_label : `After approval · ${detail.destination_label}`);
     appendChip(doc, chips, detail.item.status);
-    // A turned-away request has no operation left to name: no empty chip.
-    if (detail.item.operation_id !== '') appendChip(doc, chips, detail.item.operation_id);
+    // Named under the technical bits, where the server gives them. A turned-away
+    // request has no operation left to name: no empty chip.
+    if (detail.fixed_rows === null && detail.item.operation_id !== '') appendChip(doc, chips, detail.item.operation_id);
 
     if (detail.attachment !== null) {
       const file = detail.attachment;
@@ -2532,6 +2580,10 @@ export const mountReceptionInboxPanel = (
       }
       if (field.affects_target) appendChip(doc, wrap, 'changes where it goes', true);
     }
+    // 2026-12-26 — what a yes also decides and has no box: how long an appointment takes, what the visitor answered.
+    if (detail.fixed_rows !== null && detail.fixed_rows.length > 0) {
+      parent.appendChild(renderFixedRows(doc, detail.fixed_rows));
+    }
 
     const footer = pageScrollRoot ? doc.createElement('footer') : parent;
     const options = pageScrollRoot ? doc.createElement('div') : null;
@@ -2652,7 +2704,17 @@ export const mountReceptionInboxPanel = (
       disabled.textContent = detail.approve_disabled_reason;
       footer.appendChild(disabled);
     }
-    if (detail.immutable_arg_keys.length > 0) {
+    if (detail.technical_rows.length > 0) {
+      const technical = doc.createElement('details');
+      technical.className = 'reception-inbox-technical';
+      const summary = doc.createElement('summary');
+      summary.textContent = `The technical bits (${String(detail.technical_rows.length)})`;
+      technical.appendChild(summary);
+      technical.appendChild(renderFixedRows(doc, detail.technical_rows));
+      parent.appendChild(technical);
+    }
+    // An older server names them only.
+    if (detail.fixed_rows === null && detail.immutable_arg_keys.length > 0) {
       const immutable = doc.createElement('div');
       immutable.className = 'reception-inbox-help';
       immutable.textContent = `You cannot change these: ${detail.immutable_arg_keys.join(', ')}`;

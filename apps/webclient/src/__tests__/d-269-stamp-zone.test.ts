@@ -123,15 +123,36 @@ describe('D-269 — the browser-zone idiom is accounted for, file by file', () =
     //    valid-through date is before the viewer's today (or the day its choice was recorded) "Expired": a warning
     //    only, since Use quote stays open, and it sends no zone, since the comparison's contract has none. It stamps
     //    no saved alert, mail send or schedule (reviewed 2026-12-06; the next test checks it).
+    //  · Automation's Coming up list (`automation/bootstrap-automation-route.ts`) compares the
+    //    schedule's zone with the viewer's to decide whether to show the zone beside the cadence.
+    //    The saved schedule and next run stay unchanged (reviewed 2026-12-17).
+    //  · offline calendar copies (`data/offline-calendar-view.ts`) use the viewer's local day
+    //    to group copies into Past, Today and Upcoming. No event is saved here (reviewed 2026-12-17).
+    //  · the asset observation editor labels the device clock beside the local time picker.
+    //    Readings and conditions send the selected instant as as_of. The device zone stays
+    //    on the page and never sets a task schedule (reviewed 2026-12-19).
+    //  · the app's start (`webclient-bootstrap.ts`) reads it for the timezone question (`shell/timezone-offer.ts`), asked
+    //    while no timezone is saved and this browser's clock differs from the server's. The card names the zone, and only
+    //    a press on "Use <zone>" saves it, as picking it in Settings would: the owner declares it, and no browser changes
+    //    it afterwards (reviewed 2026-12-22; `shell/__tests__/timezone-offer.test.ts`).
+    //  · the question after a pursuit is added (`yours/pursuit-messages.ts`, D-343 §10.65) — compares the server's zone
+    //    with the viewer's to decide whether to say "Times are on your server's clock". Its yes sends the two times as
+    //    picked, on that clock, and no zone (reviewed 2026-12-24; `pursuit-messages.test.ts`).
+    //  · a request in Reception's Inbox (`reception/inbox-model.ts`, 49616d614a) — its time box shows a time, and reads a
+    //    change to it, in the zone the request names: for an appointment, the one the visitor picked it in. The viewer's
+    //    zone only stands in for a request that names none. A change sends the moment and never a zone, and a box left
+    //    alone sends nothing (reviewed 2026-12-26; `reception/inbox-model.test.ts`).
     //  · two-clock.ts — the fallback implementations themselves (`stampZone`
     //    and the preview's own client-zone default). This is where the reading
     //    is supposed to live, exactly once.
     expect(hits.sort()).toEqual([
+      'apps/webclient/src/automation/bootstrap-automation-route.ts',
       'apps/webclient/src/automation/one-off-reschedule.ts',
       'apps/webclient/src/chat/bootstrap-chat-route.ts',
       'apps/webclient/src/data/booking-calendar-conflicts.ts',
       'apps/webclient/src/data/bootstrap-data-route.ts',
       'apps/webclient/src/data/collection-explorer.ts',
+      'apps/webclient/src/data/offline-calendar-view.ts',
       'apps/webclient/src/data/project-replan-dialog.ts',
       'apps/webclient/src/data/project-time-dialog.ts',
       'apps/webclient/src/data/task-deadline-review.ts',
@@ -139,9 +160,13 @@ describe('D-269 — the browser-zone idiom is accounted for, file by file', () =
       'apps/webclient/src/mail/mail-snooze-dialog.ts',
       'apps/webclient/src/packs/invoice-hours-review.ts',
       'apps/webclient/src/reception/availability-poll-panel.ts',
+      'apps/webclient/src/reception/inbox-model.ts',
       'apps/webclient/src/reception/purchase-comparisons.ts',
+      'apps/webclient/src/webclient-bootstrap.ts',
+      'apps/webclient/src/yours/asset-observation-editor.ts',
       'apps/webclient/src/yours/body-chat.ts',
       'apps/webclient/src/yours/bootstrap-yours-route.ts',
+      'apps/webclient/src/yours/pursuit-messages.ts',
       'packages/ui-shared/src/two-clock.ts',
       'packages/ui-shared/src/work-entity-page/project-overview.ts',
     ]);

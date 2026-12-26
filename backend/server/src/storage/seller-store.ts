@@ -7,6 +7,7 @@
  *  them.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import {
   LLM_GATEWAY_PAID_ACK_VERSION,
@@ -52,6 +53,7 @@ import {
   type SellerOfferCheckoutUrlUpdateRequest,
   type SellerOfferCheckoutUrlUpdateResult,
   type SellerSettings,
+  type SellerSettingsUpdateRequest,
   type SellerTier,
   type SellerUsageKind,
   type SellerUsagePeriodGranularity,
@@ -638,11 +640,7 @@ export class SellerStoreConflictError extends Error {
   }
 }
 
-export interface SellerSettingsUpsertInput {
-  readonly default_grace_hours?: number;
-  readonly sender_mail_instance_id?: string | null;
-  readonly status_policy_json?: Readonly<Record<string, unknown>>;
-  readonly email_policy_json?: Readonly<Record<string, unknown>>;
+export interface SellerSettingsUpsertInput extends SellerSettingsUpdateRequest {
   readonly now: number;
 }
 
@@ -726,6 +724,7 @@ export const sellerOfferCheckoutUrlProblem = (
 };
 
 export interface SellerTierUpsertInput {
+  readonly intent?: 'create' | 'edit';
   readonly tier_id: string;
   readonly door_id: string;
   readonly lifecycle_source: SellerLifecycleSource;
@@ -1600,8 +1599,17 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
     getSettings() {
       return settingsFromRow(readSettingsRow());
     },
-    upsertSettings(input) {
+    // Compare inside the write transaction, including the implicit defaults
+    // before the first row exists. Independent edits merge even in one tick.
+    upsertSettings: db.transaction((input: SellerSettingsUpsertInput): SellerSettings => {
       const existing = settingsFromRow(readSettingsRow());
+      if (input.expected) {
+        for (const key of ['default_grace_hours', 'sender_mail_instance_id', 'status_policy_json', 'email_policy_json'] as const) {
+          if (input[key] !== undefined && !isDeepStrictEqual(input.expected[key], existing[key])) {
+            throw new SellerStoreConflictError('Seller defaults changed.');
+          }
+        }
+      }
       const default_grace_hours =
         input.default_grace_hours ?? existing.default_grace_hours;
       if (!Number.isInteger(default_grace_hours) || default_grace_hours < 0) {
@@ -1628,8 +1636,8 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
         created_at,
         updated_at: input.now,
       });
-      return this.getSettings();
-    },
+      return settingsFromRow(readSettingsRow());
+    }).immediate,
     acknowledgeLlmGatewayPaid(input) {
       const existing = settingsFromRow(readSettingsRow());
       acknowledgeLlmGatewayPaidStmt.run({
@@ -1990,7 +1998,9 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
       }
       return offers;
     },
-    upsertTier(input) {
+    // Serialize the two identity checks with the write, including writers
+    // on other SQLite connections. Nested callers use a savepoint.
+    upsertTier: db.transaction((input: SellerTierUpsertInput): SellerTier => {
       assertLifecycleSource(input.lifecycle_source);
       const requestedTierId = cleanString(input.tier_id, 'tier_id');
       const requestedDoorId = cleanString(input.door_id, 'door_id');
@@ -2004,6 +2014,14 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
         requestedEntitlementKey,
       );
       const byId = readTier(requestedTierId);
+      if (input.intent === 'create' && (byId || bySource)) {
+        throw new SellerStoreConflictError(
+          'A package already uses this ID or key. Refresh and open the existing package or choose another ID and key.',
+        );
+      }
+      if (input.intent === 'edit' && !byId) {
+        throw new SellerStoreConflictError('This package no longer exists. Refresh the package list.');
+      }
       if (byId && bySource && byId.tier_id !== bySource.tier_id) {
         throw new SellerStoreConflictError(
           `tier_id ${input.tier_id} conflicts with source-qualified tier ${bySource.tier_id}`,
@@ -2073,7 +2091,7 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
         updated_at: input.now,
       });
       return tierFromRow(readTier(tier_id)!);
-    },
+    }).immediate,
     getTier(tier_id) {
       const row = readTier(cleanString(tier_id, 'tier_id'));
       return row ? tierFromRow(row) : null;

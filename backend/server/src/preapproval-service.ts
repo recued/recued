@@ -7,6 +7,7 @@ import {
   parsePreapprovalContinuation, type PreapprovalContinuationRequest,
   type PreparePreapproval, type PreapprovalCapabilities,
 } from '@recued/contracts';
+import type { CliInvocationCall } from '@recued/engine';
 import { deriveCommitKind } from '@recued/gateway';
 import { parseRecipe } from '@recued/recipes';
 import { preapprovalHash, preapprovalPathKey } from './preapproval-invocations.js';
@@ -16,6 +17,7 @@ import { createPreapprovalAdmission, type PreapprovalAdmissionDeps } from './pre
 import { createPreapprovalBindingIdentities, type PreapprovalBindingIdentityDeps } from './preapproval-binding-identities.js';
 import { collectPreapprovalContractReads, readPreapprovalContractQuery, withPreapprovalContractReadPhase,
   withPreapprovalContractProjection, PREAPPROVAL_PACK_RESOLUTION_QUERY } from './storage/preapproval-contract-reads.js';
+import { withOwnerLocation } from './cli-invocation-executor.js';
 import { readCurrentConnectionOperationProfile } from './connection-operation-profile-boot.js';
 import { buildPackOpResolution } from './pack-inventory.js';
 import type { OrdinaryRecipeContinuation, PreparedFutureExecution, PreparedRecipeSnapshot, PreparedInvocation, PreapprovalOrigin, PreapprovalResponder, PreapprovalValidationStage } from './preapproval-model.js';
@@ -63,6 +65,8 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
   const now = deps.now ?? Date.now;
   const ai = createPreapprovalAi({ db, executor: deps.execution.executorConfig, files: deps.mail });
   const resources = createPreapprovalResources(deps.execution.executorConfig);
+  /** D-321 — a program's call as a run makes it: from where the owner set the program, when they did. */
+  const locateProgram = (call: CliInvocationCall): CliInvocationCall => withOwnerLocation(call, deps.execution.readOwnerToolPath);
   const resolveRecipeOrigin = (origin: PreapprovalOrigin, snapshot: PreparedRecipeSnapshot) => deps.authority.resolve(
     snapshot.invocation_path.length > 1 ? deps.authority.bindTargetRecipe(origin, snapshot.publisher_id, snapshot.recipe_id) : origin);
   const memberOrigin = (plan: PreparedFutureExecution, member: PreparedInvocation) => {
@@ -96,7 +100,7 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
     const admission = createPreapprovalAdmission({ authority: deps.authority, execution: deps.execution,
       profiles: deps.profiles, root_recipe_id: root.recipe_id,
       ...(deps.recordsReachable ? { recordsReachable: deps.recordsReachable } : {}) });
-    const describe = createPreapprovalBindingIdentities({ db, connections: deps.profiles.connectionStore,
+    const describe = createPreapprovalBindingIdentities({ db, connections: deps.profiles.connectionStore, locateProgram,
       bridgeDispatcher: deps.execution.executorConfig.bridgeDispatcherRef,
       localRecipe: id => {
         const row = deps.sources.recipes.getStored(id);
@@ -116,6 +120,7 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
         ? projectContinuationSource(source, continuation) : source;
     };
     return { loadRecipe, manifest,
+      ...(deps.execution.ownerTimeZone ? { ownerTimeZone: deps.execution.ownerTimeZone } : {}),
       loadDraft: (id, revision) => {
         if (!draft || !deps.drafts || draft.draft_id !== id || draft.revision !== revision) return null;
         const source = loadRecipe(root.recipe_id, root.publisher_id); if (!source) return null;
@@ -241,6 +246,7 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
 
   return {
     preparation,
+    locateProgram,
     validateLive,
     resolveOrigin: deps.authority.resolve,
     resolveRecipeOrigin,
@@ -392,10 +398,10 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
           if (scheduledCondition) {
             scheduledCondition.current();
             result.mail_condition = scheduledCondition.condition;
-            const recipients = scheduledCondition.waitedFor ?? 'the original To or Cc recipients';
+            const recipients = scheduledCondition.waitedFor ?? 'the people in its To or Cc';
             result.interaction_notes.push(
-              `Skip if they’ve replied. Recued checks the original conversation for a verified human reply from ${recipients} before sending. ` +
-              'Stale mailbox sync or an unclear conversation holds the follow-up for review.',
+              `Skip if they’ve replied. Before it is sent, Recued looks for a reply from ${recipients} in that conversation. ` +
+              'If it cannot tell, because the mailbox is not up to date or the conversation is unclear, nothing is sent and it waits for you to look at it.',
             );
           } else if (draft.reply_watch_id && !draft.delivery_replacement && !undoSend) {
             result.interaction_notes.push('Send at the scheduled time, even if someone replies first.');
@@ -410,28 +416,28 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
             result.mail_follow_up = preference;
             const hours = preference.after_ms / 3600000;
             const interval = `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
-            const watchedRecipient = preference.waiting_for?.address ?? 'To and Cc recipients';
+            const watchedRecipient = preference.waiting_for?.address ?? 'the people in To and Cc';
             result.interaction_notes.push(
-              `Watch for a reply from ${watchedRecipient}. Check ${interval} after this email is actually sent and prepare a follow-up draft for review if nobody has replied. ` +
-              'The watch starts after the exact sent email is verified.' +
-              (preference.notify_on_reply ? ' Notify you when a recipient replies.' : ''),
+              `Watch for a reply from ${watchedRecipient}. If nobody has replied ${interval} after this email was sent, Recued prepares a follow-up draft for you to look at. ` +
+              'The watch starts once Recued has found the sent email in your mailbox.' +
+              (preference.notify_on_reply ? ' You are told when somebody replies.' : ''),
             );
             if (scheduledTask) {
               const replacement = preference.continue_task?.replacement_hash !== undefined;
               const message = replacement ? 'replacement' : 'follow-up';
-              const currentLink = replacement ? 'the original failure' : 'its current reply watch';
+              const currentLink = replacement ? 'the email that did not arrive' : 'the email before it';
               const changes = replacement ? 'the task or failure report' : 'the task or its link';
               result.interaction_notes.push(
-                `Keep tracking “${scheduledTask.title}” only after this ${message} is sent and its exact Sent copy is verified. ` +
-                `Until then the task stays linked to ${currentLink}. If ${changes} changes, ` +
-                (scheduledCondition ? 'the send still depends on the reply check. ' : 'the approved email still follows this schedule. ') +
-                'Task tracking stays in place and its request needs review.',
+                `Keep tracking “${scheduledTask.title}” with this ${message} once it is sent and Recued has found it in your mailbox. ` +
+                `Until then the task stays with ${currentLink}. If ${changes} changes before that, ` +
+                (scheduledCondition ? 'this email still goes out only if they have not replied, ' : 'this email still goes out at its time, ') +
+                'and the task stays as it is and waits for you to look at it.',
               );
             }
           }
           result.interaction_notes.push(undoSend
-            ? 'Approval holds this exact draft for 20 seconds. Undo Send stops delivery and opens the draft for editing.'
-            : 'Approval keeps an independent copy of this draft. Later edits or deletion of the original will not change the scheduled message.');
+            ? 'After your yes it waits 20 seconds before it is sent. Undo Send stops it and opens the draft again.'
+            : 'Your yes is for this email as it stands here. If you change or delete the draft later, this email stays the same.');
         }
         return result;
       }).immediate();

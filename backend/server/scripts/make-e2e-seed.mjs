@@ -96,7 +96,8 @@ const bootOnce = async (exe, dbPath, cwd, port, timeoutMs = 120_000) => {
   const opts = {
     cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, RECUED_IDENTITY_PASSPHRASE: PASSPHRASE },
+    // A built server asks the live release feed (internal design notes § 2a, point 7).
+    env: { RECUED_RELEASE_MANIFEST_URL: '', ...process.env, RECUED_IDENTITY_PASSPHRASE: PASSPHRASE },
   };
   const child = exe.kind === 'binary'
     ? spawn(exe.path, ['--db', dbPath, '--port', String(port)], opts)

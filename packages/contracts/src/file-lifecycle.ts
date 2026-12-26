@@ -175,6 +175,8 @@ export interface FileLifecyclePreview {
   /** Only the saved-library record can be renamed; retained attachment versions stay immutable. */
   can_rename?: boolean;
   can_request_version?: true;
+  /** A new version someone sent through a request link waits for the owner's look. */
+  version_arrived?: true;
   can_check_original?: true;
   /** Authoritative library metadata time, when the saved record still exists. */
   modified_at?: number;
@@ -223,6 +225,9 @@ interface FileVersionRequestVersion {
 
 export interface FileVersionRequestView {
   current?: FileVersionRequestVersion & { revision: string; selection_revision: string };
+  /** Who asks, as the upload page names them: what the owner typed for the last link that asks for files, else the name
+   *  of their Reception page. Absent while they gave neither. */
+  sender_name?: string;
   request?: {
     endpoint_id: string;
     expires_at: number;
@@ -236,7 +241,8 @@ export interface FileVersionRequestView {
 }
 
 export type FileVersionRequestChange = { record_id: string } & (
-  | { action: 'create'; revision: string }
+  /** An app that does not send `sender_name` gets the one the view names. */
+  | { action: 'create'; revision: string; sender_name?: string }
   | { action: 'revoke' | 'decline'; endpoint_id: string }
   | { action: 'accept'; endpoint_id: string; revision: string; file_id: string; selection_revision: string }
 );
@@ -340,6 +346,9 @@ export interface FileAttachmentSelection {
   library_version_key?: string;
   /** Saved time of the selected library version. */
   version_saved_at?: number;
+  /** Recued made it: a workflow's or a program's output (`tool_output`). It often has the name of the file it was made
+   *  from, like a photo cleaned for a customer, so a list says it. */
+  made_here?: true;
 }
 
 export interface FileAttachmentListRequest {

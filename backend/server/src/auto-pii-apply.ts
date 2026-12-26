@@ -33,7 +33,8 @@
  */
 
 import type { RecipeDefinition, RecipePiiPostureSummary } from '@recued/contracts';
-import { recipePiiPostureHasContent } from '@recued/contracts';
+import { recipePiiPostureHasContent, resolveDeep } from '@recued/contracts';
+import type { PiiCallShield } from '@recued/llm';
 import { applyAutoPiiProtection, summarizeRecipePiiPosture } from '@recued/recipes';
 import { createCanonicalPiiSourceClassifier } from './pii-trace-classifier.js';
 
@@ -76,6 +77,14 @@ export const configureAutoPiiProtection = (resolver: () => boolean): void => {
  *  `privacy.auto_pii_protection` in `RUNTIME_SCHEMA`, which the generic
  *  settings renderer surfaces as a labelled toggle. */
 export const isAutoPiiDisabled = (): boolean => !isProtectionEnabled();
+
+/** What a workflow's AI call hides with while the owner's setting is on, and nothing while it is off (`PiiCallShield`). The
+ *  same setting as the pairs below, read at the call, so the two always agree. */
+export const piiShieldFor = (shield: PiiCallShield): PiiCallShield | undefined => (isAutoPiiDisabled() ? undefined : shield);
+
+/** What a step says itself: its input with the settings filled in, and nothing for whatever a step or an event brings. */
+export const ownWordsOf = (input: unknown, settings: Record<string, unknown>): unknown =>
+  resolveDeep(input, { vault: {}, config: settings, context: {}, meta: {}, step: {} });
 
 export const applyAutoPiiForExecution = (recipe: RecipeDefinition): RecipeDefinition => {
   if (isAutoPiiDisabled()) return recipe;

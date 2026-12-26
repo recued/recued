@@ -362,3 +362,70 @@ describe('a switched-off recipe, offered to turn on', () => {
     }
   });
 });
+
+// D-247 D8 — an author can keep a recipe from AIs, and whoever has a switch of their own for it decides all the same. Until
+// 2026-12-23 one switched on was looked up here as the authors' list has it: listed to the owner's AI, it answered "no entry".
+describe('a recipe its author keeps from AIs, for a caller whose own switch has it on', () => {
+  const recipes: Tier2RecipeEntry[] = [
+    { recipe_id: 'offered', publisher_id: 'shop', recipe: baseRecipe({ recipe_id: 'offered' }) },
+    { recipe_id: 'kept', publisher_id: 'shop', recipe: baseRecipe({ recipe_id: 'kept', chat_exposed: false }) },
+    { recipe_id: 'unsaid', publisher_id: 'shop', recipe: baseRecipe({ recipe_id: 'unsaid', chat_exposed: undefined }) },
+    { recipe_id: 'mine', publisher_id: 'kitchen', user_authored: true, recipe: baseRecipe({ recipe_id: 'mine', chat_exposed: undefined }) },
+  ];
+  const named = (name: string) => recipes.find((r) => `${r.publisher_id}/${r.recipe_id}` === name) ?? null;
+  const sources = [{ listRecipes: () => recipes }, { listRecipes: () => recipes, recipeNamed: named }];
+  const names = (entries: readonly ToolEntry[]) => entries.filter((e) => e.tier === 2).map((e) => e.name);
+  const on = { hidden: (name: string) => name === 'shop/kept' };
+
+  it('is in its list and under its name, and the others stay out of both', () => {
+    for (const tier2Source of sources) {
+      const registry = createInternalToolRegistry({ tier2Source });
+      expect(names(registry.list())).toEqual(['kitchen/mine', 'shop/offered']);
+      expect(names(registry.list({}))).toEqual(['kitchen/mine', 'shop/offered']);
+      expect(names(registry.list(on))).toEqual(['kitchen/mine', 'shop/kept', 'shop/offered']);
+      expect(names(registry.listByTier(2, on))).toEqual(['kitchen/mine', 'shop/kept', 'shop/offered']);
+      expect(registry.getByName('shop/kept')).toBeNull();
+      expect(registry.getByName('shop/kept', on)).toEqual(registry.list(on).find((e) => e.name === 'shop/kept'));
+      expect(registry.getByName('shop/unsaid', on)).toBeNull();
+      expect(registry.getByName('shop/offered', { hidden: () => false })?.name).toBe('shop/offered');
+    }
+  });
+
+  it('asks a list about the hidden ones alone', () => {
+    const asked: string[] = [];
+    createInternalToolRegistry({ tier2Source: sources[0] }).list({ hidden: (name) => { asked.push(name); return false; } });
+    expect(asked).toEqual(['shop/kept', 'shop/unsaid']);
+  });
+
+  it('runs where the gate says its switch is on, and the gate is told it is hidden', async () => {
+    for (const tier2Source of sources) {
+      const asked: Array<[string, boolean]> = [], ran: string[] = [];
+      const registry = createInternalToolRegistry({ tier2Source, admitTier2: (name, _ctx, hidden) => { asked.push([name, hidden]); return true; },
+        tier2Dispatch: async (name) => { ran.push(name); return { ok: true, result: {} }; } });
+      for (const name of ['shop/kept', 'shop/offered', 'kitchen/mine']) expect((await registry.dispatch(name, {}, ctxInternal())).ok).toBe(true);
+      expect(asked).toEqual([['shop/kept', true], ['shop/offered', false], ['kitchen/mine', false]]);
+      expect(ran).toEqual(['shop/kept', 'shop/offered', 'kitchen/mine']);
+    }
+  });
+
+  it('⛔ never runs where nothing can say its switch is on', async () => {
+    const ran: string[] = [];
+    const registry = createInternalToolRegistry({ tier2Source: sources[1], tier2Dispatch: async (name) => { ran.push(name); return { ok: true, result: {} }; } });
+    expect(await registry.dispatch('shop/kept', {}, ctxInternal())).toMatchObject({ ok: false, reason: 'unknown_tool' });
+    expect((await registry.dispatch('shop/offered', {}, ctxInternal())).ok).toBe(true);
+    expect(ran).toEqual(['shop/offered']);
+  });
+
+  it('switched off, is offered to its owner to turn on, and is not there for anyone else', async () => {
+    const registry = createInternalToolRegistry({ tier2Source: sources[1], admitTier2: () => false });
+    const owner = { ...ctxInternal(), execution_source: { channel: 'chat', actor: 'user_self' } as never };
+    expect(await registry.dispatch('shop/kept', {}, owner)).toMatchObject({ reason: 'classification_blocked',
+      fixes: [{ kind: 'switch', entry_key: 'recipe.shop/kept' }] });
+    const app: ChatDispatchContext = { channel: 'mcp_wire', mcp_token_id: 'key-1', execution_source: { channel: 'mcp', actor: 'contracted_user',
+      agent_id: 'app', tool_call_id: 'call-1', mcp_token_id: 'key-1', contract_id: 'contract-1' } };
+    const kept = await registry.dispatch('shop/kept', {}, app), gone = await registry.dispatch('shop/never', {}, app);
+    expect(kept).toEqual({ ...gone, detail: (gone as { detail: string }).detail.replace('never', 'kept') });
+    // One its author offers is told of as before: not available for this contract.
+    expect(await registry.dispatch('shop/offered', {}, app)).toMatchObject({ reason: 'classification_blocked' });
+  });
+});

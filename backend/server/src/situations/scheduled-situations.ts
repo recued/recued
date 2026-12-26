@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { recordFirstDigest } from './measures.js';
-import { assetDateAt, calendarDayMs, dueDayIso, PURSUIT_CLASS_ID, PURSUIT_ENDINGS, shiftAssetDate, dueSpan, zonedWallClockToEpochMs, type Task,
+import { ASSET_LOAN_KIND, assetDateAt, calendarDayMs, dueDayIso, PURSUIT_CLASS_ID, PURSUIT_ENDINGS, pursuitIsMilestone, shiftAssetDate, dueSpan, zonedWallClockToEpochMs, type Task,
   type PursuitEnding,
   type ProactiveToday, type SituationAgendaSettings, type SituationAgendaStatus, type SituationCloseDaySettings, type SituationCloseDayStatus,
   type SituationCluster, type SituationDeliverySettings, type SituationDeliveryStatus, type SituationDigestLookAhead, type SituationItem,
   type SituationResult, type SituationStreamKind, type SituationStreamPreview, type SituationStreamSettings, type SituationStreamStatus,
   NOTIFICATION_DELIVERY_CHANNELS, type NotificationDeliveryChannel, occasionIsPrivate } from '@recued/contracts';
 import type { NotificationSendArgs } from '../notification-handler.js';
+import { dayTitle, dayWords } from './day-words.js';
 import type { CalendarCollectionTable } from '../collections/calendar/calendar-table.js';
 import type { SituationStore } from '../storage/situation-store.js';
 import type { PromptSchedules } from '../prompt-schedules.js';
+import { promptRanToItsEnd } from '../prompt-schedule-outcome.js';
 import type { AssetReminderService } from './asset-reminder-service.js';
 import type { AskDeliveryInput } from '@recued/notification';
 import type { PromptSchedule, SituationRunTiming, SituationSuggestionsOutcome } from '@recued/contracts';
@@ -24,16 +26,20 @@ import {
 // D-410 slice 10, the digest's third step, its third part — its sentences' links to what each counted.
 import { aiAutomationDigestMentions } from '@recued/contracts';
 import { occasionWaitingForNext, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDayOf, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt, pursuitTargetKind, SITUATION_SUGGESTIONS_NOTES_MAX, type Asset, type YoursPursuitSchedule } from '@recued/contracts';
-import { createPursuitDateAsks, createPursuitEveningAsks, dateAskDue, eveningDueOn } from './pursuit-evening-asks.js';
+import { createPursuitDateAsks, createPursuitDateChecks, createPursuitEveningAsks, dateAskDue } from './pursuit-evening-asks.js';
+import { createPursuitMessages } from './pursuit-messages.js';
 import { pursuitPausedUntil } from './pursuit-pause.js';
 import { createPursuitMilestoneReviews, MILESTONE_REVIEW_HOLD_MS, milestoneCandidate, milestoneDue, pursuitFirstProgress } from './pursuit-milestones.js';
-import { pursuitLastDone, pursuitSchedule } from './pursuit-schedule.js';
-import { createPursuitStepOffers, STEP_OFFER_HOLD_MS } from './pursuit-steps.js';
-import { pursuitPace, pursuitTargetStanding } from './pursuit-pace.js';
+import { pursuitLastDone, pursuitMilestoneFacts, pursuitMilestonesAhead, pursuitNoDays, pursuitSchedule, pursuitSessions,
+  pursuitStepScale } from './pursuit-schedule.js';
+import { createPursuitStepOffers, pursuitDayMs, STEP_OFFER_HOLD_MS, stepAfterBreak, stepClauseOf, stepDueOn,
+  type StepCandidate } from './pursuit-steps.js';
+import { pursuitPace, pursuitTargetDone, pursuitTargetStanding, pursuitWholeOn } from './pursuit-pace.js';
 import { OCCASION_NEXT_KIND } from './sources.js';
 import { AGENDA_SUGGESTIONS_KEY, SUGGESTIONS_BACKSTOP_MS, SUGGESTIONS_CALL_STALL_MS, SUGGESTIONS_HEAD_START_MS, SUGGESTIONS_RUN_TOOLS, SUGGESTIONS_STALL_MS, SUGGESTIONS_TOOL_ROUNDS, WEEKLY_SUGGESTIONS_KEY, agendaSuggestionsPrompt, createAgendaSuggestions } from './agenda-suggestions.js';
 import { claimPromptScheduleDone, DONE_TEXT_MAX_CHARS, promptScheduleDoneClaimed } from '../prompt-schedule-done.js';
 import { isToolBudgetExhaustedAnswer } from '../chat-turn-budget.js';
+import { answerOutsideApp } from '../chat-answer-outside-app.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import { createAssetOccurrenceStore } from '../storage/asset-occurrence-store.js';
 import { createOccurrenceReminderStore } from '../storage/occurrence-reminder-store.js';
@@ -44,9 +50,9 @@ import { bookingInviteUid, occasionOwningEvent, occasionOwningInvite } from './o
 import { createSituationDismissalStore } from '../storage/situation-dismissal-store.js';
 import { releasedAtStop, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import type { SituationAccess } from './access.js';
-import type { createSituationQuery, SituationReadContext } from './query.js';
+import { ownerReadContext, type createSituationQuery, type SituationReadContext } from './query.js';
 import { wholeSituationSnapshotAllowed } from './event-visibility.js';
-import { selectDayOfClusterItems, shouldSendDayOfCluster } from './notification-overlap-policy.js';
+import { occasionReminderOf, selectDayOfClusterItems, shouldSendDayOfCluster } from './notification-overlap-policy.js';
 import { assetRenewal } from './asset-rule-timing.js';
 import type { Collection } from '../collections/types.js';
 import { isMirroredCollection } from '../collections/mirrored-collection.js';
@@ -90,6 +96,19 @@ const AUTOMATION_DIGEST_LINK = '#automation/dishes';
  *  Agenda and Coming up checked, a week ahead, to every channel set up. */
 export const DEFAULT_SITUATION_STREAM: SituationStreamSettings = { enabled: false, time: '07:30', day: 'today', weekday: 1,
   agenda: true, coming_up: true, look_ahead_days: 7, suggestions: false, suggestions_notes: '', due_today: false, include_private: false, reminders: false, channels: null };
+/** D-340 §3.6 — a stream as the Agenda and Coming up carry over to it. With their defaults, a new server's: Due today each
+ *  day, and Coming up on Mondays. */
+const carriedStream = (kind: SituationStreamKind, agenda: Required<SituationAgendaSettings>, digest: Required<SituationDeliverySettings>): SituationStreamSettings => {
+  const own = agenda.enabled && agenda.frequency === kind; const comingUp = digest.frequency === kind;
+  const stream: SituationStreamSettings = { ...DEFAULT_SITUATION_STREAM, agenda: own, coming_up: comingUp, suggestions: own && agenda.suggestions,
+    look_ahead_days: kind === 'weekly' && digest.look_ahead_days < WEEKLY_MIN_LOOK_AHEAD ? WEEKLY_MIN_LOOK_AHEAD : digest.look_ahead_days,
+    due_today: kind === 'daily' && digest.day_of };
+  if (own) return { ...stream, enabled: true, time: agenda.time, day: agenda.day, weekday: agenda.weekday };
+  if (comingUp || stream.due_today) return { ...stream, enabled: true, time: digest.time, day: 'today', weekday: digest.weekday };
+  return stream;
+};
+/** One listed thing: its record, and which of its dates. */
+const refKey = ({ ref }: Pick<SituationItem, 'ref'>): string => JSON.stringify([ref.collection, ref.id, ref.field ?? null]);
 /** Ruling 12 — the stream's message, by its day or its week. A reply that quotes it closes them. */
 export const STREAM_DAY_TITLE = 'Your day'; export const STREAM_WEEK_TITLE = 'Your week';
 const STREAM_FEATURE: Readonly<Record<SituationStreamKind, 'stream' | 'stream_week'>> = { daily: 'stream', weekly: 'stream_week' };
@@ -108,6 +127,10 @@ const namesLine = (names: readonly string[]): string => {
   return all.length === 1 ? all[0]! : `${all.slice(0, -1).join(', ')} and ${all.at(-1)!}`;
 };
 const AGENDA_WEEK_DAYS = 7;
+/** How many days before a trip a message tells of it again, when its passport check brought it up earlier. */
+const TRIP_TOLD_AGAIN_DAYS = 7;
+/** The most lines of one group the messages remember having told: the newest. */
+const TOLD_LINES_KEPT = 60;
 const HHMM = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
 /** 2026-12-07 (D-343 §10.43) — the open tasks a close reads for its record to cite, and the days after it whose tasks come
  *  first (`closingTasks`). */
@@ -118,7 +141,6 @@ const isIsoWeekday = (value: unknown): value is number => Number.isInteger(value
 const isoWeekdayOf = (day: string): number => ((new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7) + 1;
 const shiftDays = (day: string, amount: number): string => shiftAssetDate(day, { amount: Math.abs(amount), unit: 'days' }, amount < 0 ? -1 : 1);
 const ownerSource = { channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 'scheduled-situations' } as const;
-const uiContext: SituationReadContext = { owner: true, grants: { isVerbOpGranted: () => true, isCollectionReadGranted: () => true, isTopicReadGranted: () => true } };
 /** An asset's details, a trip's destination and days, and a pursuit's recorded days are read-time
  * context, not the situation: editing an attribute or a trip must not show a group again
  * as changed, and adding them to items must not make every saved group a new
@@ -134,18 +156,27 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const contentKey = (cluster: SituationCluster): string => hash(JSON.stringify(cluster.items
   .map(item => JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null, item.what.value, item.when.value, item.when_day ?? null,
     item.where.value?.key ?? null, item.who.value ?? null])).sort()));
-/** How a line's date misses its group's own (§6.2), named by the item the group is anchored on,
- * as the query picks it: the lines of every group run on together, so "this" would name
- * nothing. A fit needs no words, nor does a group whose anchor is not among its lines. */
+/** What a trip, an event or an occasion is: the rest of its group belongs to it. */
+const isEvent = (item: Pick<SituationItem, 'kind'>): boolean => ['booking', 'calendar', 'occasion'].includes(item.kind);
+/** Something to do by its day, as the Agenda's "Due ·" is, or a date in Yours. */
+const isToDo = (item: Pick<SituationItem, 'kind' | 'ref'>): boolean =>
+  item.ref.collection === 'task' || item.ref.collection === 'commitment' || item.kind === 'asset_rule' || item.kind === ASSET_LOAN_KIND;
+/** 2026-12-24 — a date in Yours that has none is a question ("When was it last done?"), which Yours asks. These messages
+ * read "Check vehicle recall · Our blue car · date unknown", first and week after week. */
+const isQuestion = (item: Pick<SituationItem, 'kind' | 'when' | 'reasons'>): boolean =>
+  item.when.value === null && (item.kind === 'asset_rule' || item.reasons.includes('missing'));
 /** D-340 §4 — a state shows on Today; these messages leave it out until the daily stream
  * gives it its own first section (D-340 slice 2). */
 const isState = (item: Pick<SituationItem, 'kind'>): boolean => item.kind === 'asset_state';
+/** How a line's date misses its group's own (§6.2), named by the event the group is about, as the query picks it: the
+ * lines of every group run on together, so "this" would name nothing. A fit needs no words, nor does a group whose
+ * event is not among its lines. 2026-12-24 — only an event: two things to do about one car or one meeting are not timed
+ * for each other, and a line read "2027-01-15 · well before “Write to the council about the bins”". */
 const missedBy = (item: SituationItem, cluster: SituationCluster, named: (anchor: SituationItem) => string): string => {
   if (item.reasons.includes('last_time')) return ' · from last time';
   const value = item.when.value; const span = cluster.span; const verdict = item.when.verdict;
   if (!value || !span || (verdict !== 'near' && verdict !== 'outside')) return '';
-  const opens = (other: SituationItem) => other !== item && Boolean(other.what.value) && other.when.value?.from === span.from;
-  const anchor = cluster.items.find(other => opens(other) && ['booking', 'calendar', 'occasion'].includes(other.kind)) ?? cluster.items.find(opens);
+  const anchor = cluster.items.find(other => other !== item && Boolean(other.what.value) && other.when.value?.from === span.from && isEvent(other));
   const side = value.from > span.to ? 'after' : value.to < span.from ? 'before' : null;
   return anchor && side ? ` · ${verdict === 'near' ? 'shortly' : 'well'} ${side} ${named(anchor)}` : '';
 };
@@ -186,7 +217,6 @@ export const SUGGESTIONS_MISSING = {
   not_started: 'Not made this time: they did not start.',
 } as const;
 type MissingSuggestions = keyof typeof SUGGESTIONS_MISSING;
-
 /** D-410 slice 10 (§4.1) — one of Notify first's calls "Your day" carries: what it does, its case's name, the time it
  *  goes as the message says it, and its notice, an ask the message's one delivery carries. */
 export interface StreamWaitingItem {
@@ -309,11 +339,15 @@ export const createScheduledSituations = (deps: {
     return row ? privateRecord({ collection: row.subject_kind === 'occasion' ? 'occasion' : 'asset', id: row.asset_id }, gone) : false;
   };
   /** An item is private when it, or a record it cites, is: a trip check cites the visas it lists. */
-  const privateItem = (item: SituationItem, gone = false): boolean => privateRecord(item.ref, gone) || item.evidence.some(ref => privateRecord(ref, gone));
+  const privateItem = (item: Pick<SituationItem, 'ref' | 'evidence'>, gone = false): boolean =>
+    privateRecord(item.ref, gone) || item.evidence.some(ref => privateRecord(ref, gone));
   // D-338 — what the owner's notifications call a private item: the menu that holds it (the owner,
   // asked whether "Private reminder" told them anything: "Reminder in Yours", to match the menu).
+  // A trip's passport check is in no list of Yours, only in Today (2026-12-24).
+  const privateName = (item: Pick<SituationItem, 'kind'>): string => item.kind === 'travel_validity' ? 'trip check in Today' : 'reminder in Yours';
+  const privateLine = (item: Pick<SituationItem, 'kind'>): string => privateName(item).replace(/^./u, first => first.toUpperCase());
   const named = (item: SituationItem, hides: (item: SituationItem) => boolean = privateItem): string =>
-    hides(item) ? 'a reminder in Yours' : `“${item.what.value}”`;
+    hides(item) ? `a ${privateName(item)}` : `“${item.what.value}”`;
   /** D-340 slice 5 (§3.4) — what a message keeps private: every private item, unless the stream it
    *  goes in includes private items, which then names them in every part. */
   const hiderFor = (names = false) => (item: SituationItem, gone = false): boolean => !names && privateItem(item, gone);
@@ -329,6 +363,11 @@ export const createScheduledSituations = (deps: {
   // D-338 §11 — the names an Agenda's text links in the app, kept with its run for Settings.
   if (!(deps.db.prepare('PRAGMA table_info(scheduled_situation_runs)').all() as { name: string }[]).some(column => column.name === 'mentions')) {
     deps.db.exec("ALTER TABLE scheduled_situation_runs ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'");
+  }
+  // 2026-12-24 — what of a group the overview told, line by line (`lines`), and what a day's note told (`note`).
+  {
+    const columns = new Set((deps.db.prepare('PRAGMA table_info(scheduled_situation_seen)').all() as { name: string }[]).map(column => column.name));
+    for (const name of ['lines', 'note']) if (!columns.has(name)) deps.db.exec(`ALTER TABLE scheduled_situation_seen ADD COLUMN ${name} TEXT`);
   }
   // D-340 ruling 13 — when a stream run started preparing, and how its suggestions went.
   {
@@ -509,9 +548,19 @@ export const createScheduledSituations = (deps: {
    *  come only with its Agenda. */
   // D-340 slice 4 — a stream's suggestions start ahead of it (`head_start`, §3.3).
   // 2026-12-05 (the owner's list, item 7) — and the owner's notes, which its request ends with.
-  const asAgenda = (kind: SituationStreamKind, stream: SituationStreamSettings): Required<SituationAgendaSettings> & { names_private: boolean; head_start: true; notes: string } => ({
-    enabled: stream.enabled, time: stream.time, day: stream.day, frequency: kind, weekday: stream.weekday, suggestions: stream.agenda && stream.suggestions,
-    names_private: stream.include_private, head_start: true, notes: stream.suggestions_notes ?? '' });
+  // 2026-12-25 (D-342 §106) — and when Close the day asks how the day went, for a step to be done by then.
+  const asAgenda = (kind: SituationStreamKind, stream: SituationStreamSettings): Required<SituationAgendaSettings>
+    & { names_private: boolean; head_start: true; notes: string; evening_at?: string } => {
+    const evening_at = eveningAt();
+    return { enabled: stream.enabled, time: stream.time, day: stream.day, frequency: kind, weekday: stream.weekday,
+      suggestions: stream.agenda && stream.suggestions, names_private: stream.include_private, head_start: true,
+      notes: stream.suggestions_notes ?? '', ...(evening_at !== undefined ? { evening_at } : {}) };
+  };
+  /** When Close the day goes, while it is on: none where quiet hours carry it to the next morning. */
+  const eveningAt = (): string | undefined => {
+    const { enabled, time } = closeDaySettings(); const { due, late } = dueTime({ time });
+    return enabled && !late ? due : undefined;
+  };
   // One feature's runs: the Digest's (its due-day notes and Send now included), the Agenda's,
   // Close the day's (D-343 slice 4), or a stream's (D-340 slice 2).
   const runsOf = (feature: RunFeature) => `${featureOf('mode')}='${feature}'`;
@@ -690,7 +739,7 @@ export const createScheduledSituations = (deps: {
     try {
       const schedule = await schedules.get(schedule_id);
       const outcome = schedule.last_outcome; const turn_id = schedule.last_turn_id;
-      if (outcome?.status !== 'finished' || !turn_id || !outcome.message_id) return null;
+      if (!promptRanToItsEnd(outcome) || !turn_id || !outcome?.message_id) return null;
       const run = deps.db.prepare('SELECT occurrence_id, due_at FROM chat_prompt_occurrences WHERE schedule_id=? AND turn_id=?')
         .get(schedule_id, turn_id) as { occurrence_id: string; due_at: number } | undefined;
       if (!run || run.occurrence_id.startsWith(`${schedule_id}:manual:`)) return null;
@@ -705,7 +754,12 @@ export const createScheduledSituations = (deps: {
       // 2026-12-01 — a step this run offered stands only if its suggestions carry it (`PursuitStepOffers.settle`): one a full
       // morning left out comes again the next morning it is due, rather than a week or a month on.
       if (settles) try {
-        for (const settled of stepOffers.settle(text, (id) => deps.work.readAsset(id)?.name, run.due_at - 60_000, run.due_at + STEP_OFFER_HOLD_MS)) {
+        // 2026-12-16 (D-342 §84) — and by a milestone ahead on its path, for a line naming no word of its own.
+        const ahead = (id: string): string[] => {
+          const asset = deps.work.readAsset(id);
+          return asset ? pursuitMilestonesAhead(asset, (part) => deps.work.listAssetChildren(part)).map((milestone) => milestone.name) : [];
+        };
+        for (const settled of stepOffers.settle(text, (id) => deps.work.readAsset(id)?.name, run.due_at - 60_000, run.due_at + STEP_OFFER_HOLD_MS, ahead)) {
           // By id: a pursuit's name may be private.
           if (settled.outcome !== 'carried') console.info(`[situations] the suggestions left out the step offered on pursuit ${settled.id}: `
             + 'offered again the next morning it is due');
@@ -716,7 +770,8 @@ export const createScheduledSituations = (deps: {
       try {
         milestoneReviews.said(text, (id) => deps.work.readAsset(id)?.name, run.due_at - 60_000, run.due_at + MILESTONE_REVIEW_HOLD_MS);
       } catch (error) { console.warn('[situations] the suggestions\' milestone idea was not kept', error); }
-      return { text, session_id: schedule.session_id, schedule_id, turn_id, due_at: run.due_at };
+      // The message and the Today card both show them as plain text, cut: the app's links as words, before that.
+      return { text: answerOutsideApp(text), session_id: schedule.session_id, schedule_id, turn_id, due_at: run.due_at };
     } catch { return null; }
   };
   /** D-340 slice 4 (§3.3) — what a stream's run (`ahead`) carries of them: the run they started ahead
@@ -822,16 +877,7 @@ export const createScheduledSituations = (deps: {
   const takeOverStreams = (): void => {
     if (streamsActive()) return;
     const agenda = agendaSettings(); const digest = settings();
-    const carried = (kind: SituationStreamKind): SituationStreamSettings => {
-      const own = agenda.enabled && agenda.frequency === kind; const comingUp = digest.frequency === kind;
-      const stream: SituationStreamSettings = { ...DEFAULT_SITUATION_STREAM, agenda: own, coming_up: comingUp, suggestions: own && agenda.suggestions,
-        look_ahead_days: kind === 'weekly' && digest.look_ahead_days < WEEKLY_MIN_LOOK_AHEAD ? WEEKLY_MIN_LOOK_AHEAD : digest.look_ahead_days,
-        due_today: kind === 'daily' && digest.day_of };
-      if (own) return { ...stream, enabled: true, time: agenda.time, day: agenda.day, weekday: agenda.weekday };
-      if (comingUp || stream.due_today) return { ...stream, enabled: true, time: digest.time, day: 'today', weekday: digest.weekday };
-      return stream;
-    };
-    const daily = carried('daily'); const weekly = carried('weekly'); const at = now();
+    const daily = carriedStream('daily', agenda, digest); const weekly = carriedStream('weekly', agenda, digest); const at = now();
     if (daily.agenda && daily.coming_up && digest.time !== daily.time) {
       deps.store.writeSetting('situations.stream_fold_note.daily', `Coming up now arrives with your Agenda at ${daily.time}.`);
     }
@@ -847,12 +893,40 @@ export const createScheduledSituations = (deps: {
     deps.store.writeSetting(STREAMS_KEY, { daily, weekly });
     deps.store.writeSetting('situations.stream_changed_at.daily', at); deps.store.writeSetting('situations.stream_changed_at.weekly', at);
   };
+  /** 2026-12-24 (D-343 §10.65) — whether "Your day" and Close the day are as Recued starts them, for the app's one question
+   *  after a pursuit is added: the daily stream as a new server has it, Close the day never saved, no ideas set up in "Your
+   *  week" (which leaves the pursuits to the mornings once they offer them), and no AI automation, whose digest and waiting
+   *  calls go by these messages' time and place. */
+  const messagesAsStarted = (): boolean => {
+    if (automationDigestOffered()) return false;
+    const daily = streamSettings('daily'); const weekly = streamSettings('weekly');
+    const started = carriedStream('daily', DEFAULT_SITUATION_AGENDA, DEFAULT_SITUATION_DELIVERY);
+    return (Object.keys(started) as Array<keyof SituationStreamSettings>).every(key => JSON.stringify(daily[key]) === JSON.stringify(started[key]))
+      && !(weekly.enabled && weekly.agenda && weekly.suggestions)
+      && deps.store.readSetting<number>('situations.close_day_changed_at', 0) === 0;
+  };
+  const pursuitMessages = createPursuitMessages({ db: deps.db, store: deps.store, timeZone: deps.timeZone, asStarted: messagesAsStarted,
+    daily: () => streamSettings('daily'), setDaily: patch => { setStream('daily', patch); },
+    closing: closeDaySettings, setClosing: setCloseDay, goesAt: time => dueTime({ time }).due,
+    next: () => ({ morning: nextStream('daily'), evening: nextCloseDay() }) });
   const collect = async (from: number, to: number, surface: 'today' | 'digest' | 'push', context: SituationReadContext): Promise<SituationResult> => {
     const opted = surface === 'digest' && deps.store.readSetting<string>('last_time.choice', 'unasked') === 'on';
+    let leftOut = 0;
     const readContext: SituationReadContext = { ...context, last_time_opted_in: opted,
-      ...(surface === 'push' ? { projectClusterItems: items => selectDayOfClusterItems(items.filter(item => !dismissals.hides(item, now())
-        && !isState(item) && !(item.reasons.includes('missing') && item.when.value === null)), id => deps.work.readCommitment(id)?.derivation === 'rule_emitted') } : {}) };
+      // Nor is what its own reminder tells counted as still open: "1 more item", and it was the birthday just told.
+      ...(surface === 'push' ? { projectClusterItems: items => {
+        const kept = selectDayOfClusterItems(items.filter(item => !dismissals.hides(item, now()) && !isState(item) && !isQuestion(item)),
+          id => deps.work.readCommitment(id)?.derivation === 'rule_emitted');
+        leftOut += items.length - (kept?.length ?? 0); return kept;
+      } } : {}),
+      // Out before the group is cut to its few, or a question would take the place of something with a day; and out of
+      // the count of what is still open, which Today would not show either.
+      ...(surface === 'digest' ? { projectClusterItems: items => {
+        const kept = items.filter(item => !dismissals.hides(item, now()) && !isState(item) && !isQuestion(item));
+        leftOut += items.length - kept.length; return kept;
+      } } : {}) };
     const result = await deps.query({ time: { from, to }, surface, include_last_time: opted }, readContext);
+    result.omitted -= leftOut;
     // Each cluster asks again with its own date, place and people. The general
     // week cannot answer whether a near miss fits this particular trip.
     for (const cluster of result.clusters) {
@@ -875,7 +949,7 @@ export const createScheduledSituations = (deps: {
     if (!deps.isVaultUnlocked()) throw new Error('Unlock Recued to open Today');
     if (!Number.isSafeInteger(input.now) || !Number.isSafeInteger(input.before) || input.before <= input.now
       || input.before - input.now > 14 * 86_400_000) throw new Error('Invalid Today window');
-    const situations = await collect(input.now, input.before - 1, 'today', uiContext);
+    const situations = await collect(input.now, input.before - 1, 'today', ownerReadContext);
     const questionIds = new Set(occurrences.all().filter(row => row.question).flatMap(row => row.commitment_id ? [row.commitment_id] : []));
     situations.clusters = situations.clusters.flatMap(cluster => {
       // D-407 slice 2 — "When is the next one?" has a section of its own, with its answer (`occasions_waiting`).
@@ -933,11 +1007,17 @@ export const createScheduledSituations = (deps: {
    *  there is nothing to say; the resolutions it walked past are then handled. Unless `dryRun` (a
    *  preview, which asks no model and marks nothing), it keeps the groups it read and asks a model for
    *  each one's summary, as the Digest always has. `unchanged` reads the window again before the
-   *  send, since grants can change during a model call, and `commit` marks what was sent once it went. */
+   *  send, since grants can change during a model call, and `commit` marks what was sent once it went.
+   *  2026-12-25 — `ahead` holds a due-day note's groups with nothing on that day, such as a passport too
+   *  old for a trip weeks later: they go under Coming up, never under "Due today" (`leaveAhead`: the same
+   *  message has a Coming up, which tells them, and `saidAbove` keeps it from saying again what Due today
+   *  said). `tail`: what is still open, and the mailboxes, said once in a message. */
   const digestPart = async (mode: DigestMode, day: string, lookAheadDays: number, context: SituationReadContext,
-    options: { dryRun?: boolean; leaveOut?: (item: SituationItem) => boolean; resolutions?: false; namesPrivate?: boolean } = {})
-    : Promise<{ lines: string[]; items: number; unchanged: () => Promise<boolean>; commit: (sendAt: number, runId: string) => void } | null> => {
-    const { dryRun = false, leaveOut } = options; const hides = hiderFor(options.namesPrivate);
+    options: { dryRun?: boolean; leaveOut?: (item: SituationItem) => boolean; leaveAhead?: boolean; saidAbove?: (item: SituationItem) => boolean;
+      resolutions?: false; namesPrivate?: boolean } = {})
+    : Promise<{ lines: string[]; items: number; ahead: { lines: string[]; items: number }; tail: string[]; says: (item: SituationItem) => boolean;
+      unchanged: () => Promise<boolean>; commit: (sendAt: number, runId: string) => void } | null> => {
+    const { dryRun = false, leaveOut, saidAbove = () => false } = options; const hides = hiderFor(options.namesPrivate);
     const zone = deps.timeZone(); const at = now();
     const clock = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const from = dueSpan(calendarDayMs(day)!, zone).start;
@@ -949,7 +1029,7 @@ export const createScheduledSituations = (deps: {
     const read = async (readContext: SituationReadContext): Promise<SituationResult> => {
       const result = await collect(from, to, mode === 'day_of' ? 'push' : 'digest', readContext);
       result.clusters = result.clusters.flatMap(cluster => {
-        const items = cluster.items.filter(item => !isState(item) && !(item.reasons.includes('missing') && item.when.value === null) && !leaveOut?.(item));
+        const items = cluster.items.filter(item => !isState(item) && !isQuestion(item) && !leaveOut?.(item));
         return items.length ? [{ ...cluster, items }] : [];
       });
       return result;
@@ -962,10 +1042,45 @@ export const createScheduledSituations = (deps: {
       { source: 'scheduled-situations' }, at);
       listed.run(cluster.id, at);
     }
-    const changed = result.clusters.filter(cluster => {
-      const row = deps.db.prepare('SELECT fingerprint FROM scheduled_situation_seen WHERE id=?').get(cluster.id) as { fingerprint: string } | undefined;
-      return row?.fingerprint !== hash(identity(cluster));
-    });
+    // What is kept of a group once told, so the same is not told twice. A trip whose passport check brought it up weeks
+    // ahead is told once more in the week before it: told early alone, that week's message left the flight itself out.
+    const lastWeek = dueSpan(calendarDayMs(shiftDays(day, TRIP_TOLD_AGAIN_DAYS))!, zone).start;
+    const told = (cluster: SituationCluster): string => hash(identity(cluster)
+      + (cluster.span && cluster.span.from >= lastWeek && cluster.items.some(item => item.kind === 'travel_validity') ? ' ahead' : ''));
+    const dayOf = (item: SituationItem): string | undefined => item.when_day ?? (item.when.value ? assetDateAt(item.when.value.from, zone) : undefined);
+    const isOver = (item: SituationItem): boolean => item.when.value !== null && item.when.value.to < Math.min(from, at);
+    // 2026-12-24 — each line is remembered by what it says and where its day stands: ahead of these days, in them, or
+    // over. A group is told again whenever anything in it moves, so a car's legal check stood in every week's message.
+    const lineOf = (item: SituationItem): string => hash(JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null, item.what.value,
+      item.when_day ?? item.when.value?.from ?? null])).slice(0, 16);
+    const toldLine = (item: SituationItem): string => `${lineOf(item)}|${isOver(item) ? 'over' : (item.when.value?.from ?? 0) > to ? 'ahead' : 'now'}`;
+    const kept = (id: string): { fingerprint: string; sent_at: number; lines: string[] | null; note: string[] } | undefined => {
+      const row = deps.db.prepare('SELECT fingerprint,sent_at,lines,note FROM scheduled_situation_seen WHERE id=?').get(id) as
+        { fingerprint: string; sent_at: number; lines: string | null; note: string | null } | undefined;
+      return row && { ...row, lines: row.lines === null ? null : JSON.parse(row.lines) as string[], note: JSON.parse(row.note ?? '[]') as string[] };
+    };
+    /** The lines the overview has not told yet: all of a trip's or an event's once anything in it changed, since the rest
+     * of the group is about it; any other group's one by one. */
+    const newsOf = (cluster: SituationCluster): SituationItem[] => {
+      const row = kept(cluster.id); const print = told(cluster);
+      if (!row) return cluster.items;
+      if (row.lines === null || cluster.items.some(isEvent)) return row.fingerprint === print ? [] : cluster.items;
+      return cluster.items.filter(item => !row.lines!.includes(toldLine(item)));
+    };
+    /** Whether a day's note says a group. What is due that day it names on that day, though "Your week" named it days
+     * before; not when the overview said it that morning or the evening before, as beside an Agenda (D-338 §9). A group
+     * with nothing on the day itself, such as a trip's passport check, is told once by either. */
+    const onItsDay = (cluster: SituationCluster): boolean => {
+      const row = kept(cluster.id); const print = told(cluster);
+      if (!row) return true;
+      if (row.note.includes(print)) return false;
+      const today = cluster.items.filter(item => item.when.value !== null && item.when.value.from >= from && item.when.value.from <= to);
+      if (!today.length) return row.fingerprint !== print;
+      return !(row.sent_at >= from - 12 * 3_600_000
+        && today.every(item => row.lines?.some(line => line.startsWith(`${lineOf(item)}|`)) ?? row.fingerprint === print));
+    };
+    const news = new Map(result.clusters.map(cluster => [cluster, (mode === 'day_of' ? onItsDay(cluster) ? cluster.items : [] : newsOf(cluster)).filter(item => !saidAbove(item))]));
+    const changed = result.clusters.filter(cluster => news.get(cluster)!.length > 0);
     // Meaningful resolutions are changes too. A trip ends with its source
     // span; its independent unresolved commitments keep their own identities.
     // Its own clusters only: their ids share a prefix, so they sort together.
@@ -995,15 +1110,22 @@ export const createScheduledSituations = (deps: {
       }
       if (page.length < 1000) break;
     }
-    const shown = changed.filter(cluster => mode !== 'day_of' || dayOfAllowed(cluster)).slice(0, mode === 'day_of' ? 2 : 5);
+    const isAhead = (cluster: SituationCluster): boolean => {
+      const days = cluster.items.flatMap(item => dayOf(item) ?? []);
+      return mode === 'day_of' && days.length > 0 && days.every(on => on > day);
+    };
+    const allowed = changed.filter(cluster => mode !== 'day_of' || dayOfAllowed(cluster));
+    const later = new Set(options.leaveAhead ? [] : allowed.filter(isAhead).slice(0, 2));
+    const shown = [...allowed.filter(cluster => !isAhead(cluster)).slice(0, mode === 'day_of' ? 2 : 5), ...later];
     if (!dryRun && mode !== 'day_of') deps.retainCited?.(shown);
     if (!shown.length && !resolved.length) {
       if (!dryRun) deps.store.writeSetting('situations.last_sent_revision', handledRevision);
       return null;
     }
-    const lines: string[] = []; let items = 0;
+    const due = { lines: [] as string[], items: 0 }; const ahead = { lines: [] as string[], items: 0 }; const saidHere = new Set<string>();
     for (const cluster of shown) {
       if (deps.memoryAllowed?.(cluster) === false) continue;
+      const said = news.get(cluster)!; const { lines } = later.has(cluster) ? ahead : due;
       let summary: string | undefined;
       const fingerprint = contentKey(cluster);
       const cached = deps.db.prepare('SELECT fingerprint,summary FROM scheduled_situation_summaries WHERE id=?').get(cluster.id) as { fingerprint: string; summary: string } | undefined;
@@ -1020,25 +1142,32 @@ export const createScheduledSituations = (deps: {
         }); } catch { /* Values remain usable without a model. */ }
         if (summary) deps.db.prepare('INSERT INTO scheduled_situation_summaries(id,fingerprint,summary) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary').run(cluster.id, fingerprint, summary);
       }
-      // A model's summary of a group may name what its lines keep private.
-      if (summary && !cluster.items.some(item => hides(item))) lines.push(summary);
-      for (const item of cluster.items) lines.push(hides(item) ? 'Reminder in Yours'
-        : `${item.what.value} · ${item.when_day ?? (item.when.value ? assetDateAt(item.when.value.from, zone) : 'date unknown')}${missedBy(item, cluster, anchor => named(anchor, hides))}${item.basis === 'inferred' ? ' · Recued’s guess' : ''}`);
-      items += cluster.items.length;
+      // A model's summary of a group may name what its lines keep private, or what an earlier message told.
+      if (summary && said.length === cluster.items.length && !cluster.items.some(item => hides(item))) lines.push(summary);
+      for (const item of said) {
+        const on = dayOf(item);
+        const when = on === undefined ? 'no date' : `${isOver(item) && isToDo(item) ? 'was due ' : ''}${dayWords(on, day)}`;
+        lines.push(hides(item) ? privateLine(item)
+          : `${item.what.value} · ${when}${missedBy(item, cluster, anchor => named(anchor, hides))}${item.basis === 'inferred' ? ' · Recued’s guess' : ''}`);
+        saidHere.add(refKey(item));
+      }
+      (later.has(cluster) ? ahead : due).items += said.length;
     }
     for (const revision of resolved) {
       const first = revision.after.cluster.items[0];
-      lines.push(`Resolved · ${first && hides(first, true) ? 'a reminder in Yours' : first?.what.value ?? 'Situation'}`);
-      items += 1;
+      const into = mode === 'day_of' ? ahead : due;
+      into.lines.push(`Resolved · ${first && hides(first, true) ? `a ${privateName(first)}` : first?.what.value ?? 'Situation'}`);
+      into.items += 1;
     }
-    const open = result.omitted + result.clusters.filter(cluster => !shown.includes(cluster)).reduce((sum, cluster) => sum + cluster.items.length, 0);
-    if (open) lines.push(`Still open: ${open} more items. Open Today for the rest.`);
-    if (result.partial?.length) lines.push(`Not fully checked: ${result.partial.map(collection => `${collection.replaceAll('_', ' ')}s`).join(', ')}. There were more than one read can hold, so some may be missing.`);
+    const tail: string[] = [];
+    const open = result.omitted + result.clusters.reduce((sum, cluster) => sum + cluster.items.filter(item => !saidAbove(item)).length - (shown.includes(cluster) ? news.get(cluster)!.length : 0), 0);
+    if (open) tail.push(`Still open: ${open} more item${open === 1 ? '' : 's'}. Open Today for the rest.`);
+    if (result.partial?.length) tail.push(`Not fully checked: ${result.partial.map(collection => `${collection.replaceAll('_', ' ')}s`).join(', ')}. There were more than one read can hold, so some may be missing.`);
     const mailShown = context.grants.isVerbOpGranted('core.mail.get') && context.grants.isCollectionReadGranted('mail');
     if (mailShown) {
-      for (const mailbox of deps.mailHealth?.() ?? []) lines.push(`${mailbox.name}: ${mailbox.last_success_at > 0 ? `last successful mail sync ${assetDateAt(mailbox.last_success_at, zone)} ${clock.format(mailbox.last_success_at)}` : 'mail has not synced yet'}${mailbox.needs_attention ? ' · needs attention' : ''}`);
+      for (const mailbox of deps.mailHealth?.() ?? []) tail.push(`${mailbox.name}: ${mailbox.last_success_at > 0 ? `last successful mail sync ${dayWords(assetDateAt(mailbox.last_success_at, zone), day)}, ${clock.format(mailbox.last_success_at)}` : 'mail has not synced yet'}${mailbox.needs_attention ? ' · needs attention' : ''}`);
     }
-    return { lines, items,
+    return { ...due, ahead, tail, says: item => saidHere.has(refKey(item)),
       // The source and sphere grants may change during an optional model call.
       // Re-read before I/O; never release a stale wider payload.
       unchanged: async () => {
@@ -1050,8 +1179,13 @@ export const createScheduledSituations = (deps: {
           || resolved.some(revision => !wholeSituationSnapshotAllowed(revision.after, finalContext.grants, finalContext) || deps.memoryAllowed?.(revision.after.cluster) === false));
       },
       commit: (sendAt, runId) => {
-        for (const cluster of shown) deps.db.prepare('INSERT INTO scheduled_situation_seen(id,fingerprint,sent_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,sent_at=excluded.sent_at')
-          .run(cluster.id, hash(identity(cluster)), sendAt);
+        for (const cluster of shown) {
+          const row = kept(cluster.id); const print = told(cluster);
+          const all = (before: readonly string[], now: readonly string[]): string => JSON.stringify([...new Set([...before, ...now])].slice(-TOLD_LINES_KEPT));
+          deps.db.prepare(`INSERT INTO scheduled_situation_seen(id,fingerprint,sent_at,lines,note) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            fingerprint=excluded.fingerprint,sent_at=excluded.sent_at,lines=excluded.lines,note=excluded.note`)
+            .run(cluster.id, print, sendAt, all(row?.lines ?? [], cluster.items.map(toldLine)), all(row?.note ?? [], mode === 'day_of' ? [print] : []));
+        }
         deps.store.writeSetting('situations.last_sent_at', sendAt);
         deps.store.writeSetting('situations.last_sent_revision', handledRevision);
         deps.store.measure('scheduled.push', 1, { mode, clusters: shown.length }, sendAt, runId);
@@ -1106,7 +1240,8 @@ export const createScheduledSituations = (deps: {
         deps.db.prepare("INSERT INTO scheduled_situation_runs(id,mode,day,at,state) VALUES(?,?,?,?,'skipped') ON CONFLICT(id) DO UPDATE SET state='skipped',at=excluded.at,day=excluded.day")
           .run(id, mode, day, at); continue;
       }
-      const lines = [...previous?.state === 'sending' ? ['Repeating once because the previous delivery could not be confirmed.'] : [], ...part.lines];
+      const lines = [...previous?.state === 'sending' ? ['Repeating once because the previous delivery could not be confirmed.'] : [], ...part.lines,
+        ...part.lines.length && part.ahead.lines.length ? ['', 'Coming up'] : [], ...part.ahead.lines, ...part.tail];
       const text = lines.join('\n').slice(0, 12_000);
       if (!(await part.unchanged())) continue;
       if (stopped || !deps.isVaultUnlocked() || (!manual && deps.isQuiet(now()))) return;
@@ -1121,7 +1256,7 @@ export const createScheduledSituations = (deps: {
       if (attempt === null) continue;
       let delivered: readonly string[] = [];
       // D-338 — "Due today", not "Today": that is the screen's name.
-      try { delivered = (await deps.send({ title: mode === 'day_of' ? 'Due today' : 'Coming up', text, ui_link_url: '#today' })).delivered_to; }
+      try { delivered = (await deps.send({ title: mode === 'day_of' && part.lines.length ? 'Due today' : 'Coming up', text, ui_link_url: '#today' })).delivered_to; }
       catch { deps.db.prepare("UPDATE scheduled_situation_attempts SET outcome='uncertain' WHERE id=?").run(attempt); continue; }
       if (!delivered.length) {
         deps.db.prepare("UPDATE scheduled_situation_attempts SET outcome='not_delivered' WHERE id=?").run(attempt);
@@ -1134,8 +1269,6 @@ export const createScheduledSituations = (deps: {
       })();
     }
   };
-  const dayTitle = (day: string): string =>
-    new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }).format(Date.parse(`${day}T00:00:00Z`));
   /** §15.7 amendment (2026-11-02, later) — the Agenda's lines for its days, from `from` up to `end`,
    *  in time order, all-day first: everything Today would show on each, recurring events
    *  included, and repeated whether or not it changed. Read through the same gated query as the
@@ -1148,7 +1281,7 @@ export const createScheduledSituations = (deps: {
    *  several days is on each of them. D-343 slice 4: a day being closed (`throughTheDay`) keeps
    *  what is already over, so the evening notice lists the whole day. */
   const agendaLines = async (from: string, end: string, context: SituationReadContext,
-    options: { throughTheDay?: true; namesPrivate?: boolean } = {}): Promise<{ lines: string[]; mentions: AgendaMention[]; items: number }> => {
+    options: { throughTheDay?: true; namesPrivate?: boolean; leaveOut?: (item: SituationItem) => boolean } = {}): Promise<{ lines: string[]; mentions: AgendaMention[]; items: number }> => {
     const zone = deps.timeZone(); const at = now(); const hides = hiderFor(options.namesPrivate);
     const startOf = (day: string) => dueSpan(calendarDayMs(day)!, zone).start;
     const result = await deps.query({ time: { from: startOf(from), to: startOf(end) - 1 }, surface: 'today' },
@@ -1156,7 +1289,9 @@ export const createScheduledSituations = (deps: {
     const questions = new Set(occurrences.all().filter(row => row.question).flatMap(row => row.commitment_id ? [row.commitment_id] : []));
     const clock = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const items = result.clusters.flatMap(cluster => deps.memoryAllowed?.(cluster) === false ? [] : cluster.items)
-      .filter(item => item.when.value && !isState(item) && !questions.has(item.ref.id) && !dismissals.hides(item, at));
+      .filter(item => item.when.value && !isState(item) && !questions.has(item.ref.id) && !dismissals.hides(item, at) && !options.leaveOut?.(item)
+        // The evening's answer records what was done, and a return is recorded on the thing's own page.
+        && !(options.throughTheDay && item.kind === ASSET_LOAN_KIND));
     const several = shiftDays(from, 1) < end; const lines: string[] = []; const mentions: AgendaMention[] = []; let itemCount = 0;
     for (let day = from; day < end; day = shiftDays(day, 1)) {
       const start = startOf(day); const stop = startOf(shiftDays(day, 1));
@@ -1182,13 +1317,14 @@ export const createScheduledSituations = (deps: {
         }
         // A task or a commitment with a day and no time is due that day; an event, an occasion or a
         // date in Yours stays "All day" (the owner, 2026-11-14, on "All day · Call the plumber").
-        const label = allDay ? (item.ref.collection === 'task' || item.ref.collection === 'commitment' ? 'Due ·' : 'All day ·')
+        // 2026-12-24 — "When is the next one?" is on no day: asked with no label, where its words are shown.
+        const label = [OCCASION_NEXT_KIND, ASSET_LOAN_KIND].includes(item.kind) && !hides(item) ? '' : allDay ? (item.ref.collection === 'task' || item.ref.collection === 'commitment' ? 'Due ·' : 'All day ·')
           : when.from < start ? `Until ${clock.format(when.to)} ·` : clock.format(when.from);
         // A calendar item's id is `<calendar>:<record id>`; its prep notes are keyed by the record id.
         const prepared = item.ref.collection === 'calendar' && deps.prepNotesReady?.(item.ref.id.slice(item.ref.id.indexOf(':') + 1)) === true;
-        const title = hides(item) ? 'Reminder in Yours'
+        const title = hides(item) ? privateLine(item)
           : `${item.what.value}${prepared ? ' · prep notes ready' : ''}${item.basis === 'inferred' ? ' · Recued’s guess' : ''}`;
-        rows.push({ allDay, at: allDay ? start : when.from, line: `${label} ${title}`, title });
+        rows.push({ allDay, at: allDay ? start : when.from, line: label ? `${label} ${title}` : title, title });
       }
       for (const [rank, kind, one, many] of [[0, 'birthday', 'Birthday', 'Birthdays'], [1, 'anniversary', 'Anniversary', 'Anniversaries']] as const) {
         // One a person: two people of one name are both there.
@@ -1216,11 +1352,14 @@ export const createScheduledSituations = (deps: {
       (ids) => deps.work.listPursuitTasks(ids));
     return at !== undefined ? assetDateAt(at, deps.timeZone()) : undefined;
   };
-  /** 2026-11-30 — whether the evening of `day` asks about a pursuit marked Ask me in the evening. Daily: every evening, as
-   *  before. Weekly or monthly: once that has passed since the later of the day the owner last did it and the day an
-   *  evening last asked (`eveningDueOn`); and all of a day it was asked, so a reply to that evening's notice asks what it
-   *  asked. 2026-12-05 — and only on one of its Days of week (`settings.days`, every day when unset): Daily on each of them,
-   *  a weekly or monthly one on the first of them once it is due. */
+  /** 2026-11-30 — whether the evening of `day` asks about a pursuit marked Ask me in the evening; all of a day it was
+   *  asked, so a reply to that evening's notice asks what it asked while no later evening has asked about it again
+   *  (`eveningAsked` keeps the last). 2026-12-05 — only on one of its Days of week (`settings.days`, every day when
+   *  unset). 2026-12-16 (D-342 §84; the owner: "go with your proposal") — on its step's days: one the morning offered a
+   *  step that day, or one whose step has fallen due by the morning's own scale (`stepDueOn`), whether or not the morning
+   *  gave it, an evening's ask counted as one (`asked_on`). Until then a daily one was asked every evening of its days,
+   *  and a weekly or monthly one its How often after the later of the day it was last done and the day an evening last
+   *  asked, whatever the morning did, so a morning that left it alone still ended in its question. */
   /** 2026-12-08 (D-342 §51) — the day a pursuit comes up again, as of `day`, when the owner said no to it until then. */
   const pausedUntil = (asset: Asset, day: string): string | undefined => pursuitPausedUntil(
     occasions.listedEpisodes({ subject: { collection: 'asset', id: asset.id } }, 500), day, (at) => assetDateAt(at, deps.timeZone()), lastDoneDay(asset),
@@ -1235,14 +1374,21 @@ export const createScheduledSituations = (deps: {
     if (how === undefined) return false;
     // 2026-12-08 (D-342 §51) — nor while it is paused.
     if (pausedUntil(asset, day) !== undefined) return false;
-    if (how === 'daily') return true;
-    const due = eveningDueOn(asked, lastDoneDay(asset), PURSUIT_HOW_OFTEN_DAYS[how]);
-    return due === undefined || day >= due;
+    const offered = stepOffers.offered(asset.id);
+    if (offered !== undefined && assetDateAt(offered, deps.timeZone()) === day) return true;
+    const asked_on = asked !== undefined ? calendarDayMs(asked) ?? undefined : undefined;
+    return stepDueOn({ ...stepCandidateOf(asset), ...(asked_on !== undefined ? { asked_on } : {}) }, offered, deps.timeZone())
+      <= (calendarDayMs(day) ?? -Infinity);
   };
   const activePursuits = (): Asset[] => deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
     .filter(asset => asset.deleted_at == null && (asset.status === 'active' || asset.status === 'lent'));
   // 2026-12-02 (the year time-lapse) — the evening that asked how a pursuit went once its target date came.
   const dateAsked = createPursuitDateAsks(deps.db);
+  // 2026-12-16 (D-342 §84 slice 4) — and the evening that asked whether a date still stands, two noes running having ended
+  //   its last weeks.
+  const dateChecks = createPursuitDateChecks(deps.db);
+  /** The day (a `pursuitDayMs`) an evening last asked whether the date of this pursuit or milestone stands. */
+  const checkedOn = (id: string): number | undefined => { const check = dateChecks.asked(id); return check ? calendarDayMs(check.day) ?? undefined : undefined; };
   /** The target date the evening of `day` asks how a pursuit went by, if that evening asks: once the date has come, any
    *  pursuit still worked toward, whether or not it is asked about in the evening. */
   const pastDateOf = (asset: Asset, day: string): string | undefined => {
@@ -1250,7 +1396,40 @@ export const createScheduledSituations = (deps: {
     // 2026-12-08 (D-342 §47) — none while its How often is Off: its page says no evening question. An evening that asked
     //   keeps, for a reply, what it asked.
     if ((pursuitCadence(asset.settings) === undefined || pausedUntil(asset, day) !== undefined) && asked?.day !== day) return undefined;
-    return typeof target === 'string' && dateAskDue(target, asked, day) ? target : undefined;
+    if (typeof target !== 'string') return undefined;
+    if (dateAskDue(target, asked, day)) return target;
+    // 2026-12-21 (D-342 §93; the owner: "fix the milestone date question too") — a milestone whose date has gone by is
+    //   asked again, on each evening its pursuit is asked about, until it is reached, moved or let go: a checkpoint past
+    //   its date is not one to keep on with. Was asked once, on its day: the pursuits demo's case 1 had "Climbing the stairs
+    //   at work without getting out of breath" (6 March) and "A place on the certificate course at Coolock" (3 April) still
+    //   "ahead" at the end of May. Each evening's notice had asked; the owner's reply had not said, and the close, though its
+    //   facts marked the date come, asked only about the day's calendar items.
+    if (pursuitIsMilestone(asset) && asset.belongs_to !== undefined && target < day) {
+      const of = deps.work.readAsset(asset.belongs_to);
+      if (of && of.deleted_at == null && (of.status === 'active' || of.status === 'lent') && eveningAsks(of, day)) return target;
+    }
+    return undefined;
+  };
+  /** 2026-12-16 (D-342 §84 slice 4; the spec: "Two noes running in the every-due-day stretch end it: the close asks once
+   *  whether the date still stands (kept, moved, or let go)") — the dates the evening of `day` asks whether they still
+   *  stand: each one two noes running ended the last weeks of for a pursuit still worked toward (`pursuitStepScale`'s
+   *  `ended`), by the pursuit or milestone it is the date of, while it is still to come (on its day the evening asks how
+   *  it went), once a date (an evening that asked keeps it, for a reply), none while that pursuit is paused or Off. */
+  const dateChecksDue = (day: string): Array<{ id: string; name: string; private: boolean; target_on: string }> => {
+    const due = new Map<string, { id: string; name: string; private: boolean; target_on: string }>();
+    for (const asset of activePursuits()) {
+      if (pursuitIsMilestone(asset)) continue;
+      for (const ended of stepFactsOf(asset).candidate.scale?.ended ?? []) {
+        const check = dateChecks.asked(ended.of);
+        const again = check !== undefined && check.day === day && check.target_on === ended.target_on;
+        if (!again && (ended.target_on <= day || check?.target_on === ended.target_on || pursuitCadence(asset.settings) === undefined
+          || pausedUntil(asset, day) !== undefined)) continue;
+        const of = ended.of === asset.id ? asset : deps.work.readAsset(ended.of);
+        if (of == null || due.has(of.id)) continue;
+        due.set(of.id, { id: of.id, name: of.name, private: of.settings.sensitive === true, target_on: ended.target_on });
+      }
+    }
+    return [...due.values()].sort((a, b) => a.target_on.localeCompare(b.target_on) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   };
   /** D-342 §3, D-343 §3.2 — the owner's active pursuits the evening of `day` asks about ("Ask me in the evening",
    *  `settings.evening`, as often as its How often), by name. A private one is named only as "a pursuit in Yours". */
@@ -1261,9 +1440,20 @@ export const createScheduledSituations = (deps: {
   /** 2026-11-30 — every pursuit still worked toward, for a close of `day`: whether that evening asks about it (as often as
    *  its How often), and its progress and Where I am as they stand ("progress 13 km; where I am: Longest run so far: 13 km").
    *  2026-12-02 — and the target date it asks how the pursuit went by (`past_date`): asked about that evening. */
+  /** 2026-12-15 (D-342 §80) — and a milestone's pursuit, the one whose path it is on (`milestone_of`), by name, private or not:
+   *  a milestone the owner says they reached or did ends as reached, and that pursuit goes on. */
+  /** 2026-12-16 (D-342 §84 slice 4) — and the date the notice of `day` asked whether it still stands (`date_asked`), of a
+   *  pursuit or milestone, for the close to act on what the owner says of it. */
   const closingPursuits = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean; evening: boolean;
-    progress?: string; past_date?: string; has_target?: true }> =>
-    activePursuits()
+    progress?: string; past_date?: string; has_target?: true; early_target?: true; milestone_of?: { name: string; private: boolean };
+    date_asked?: string; morning_step?: string }> => {
+    const pursuits = activePursuits();
+    // 2026-12-22 (D-343 §10.54; the owner chose "Both") — the step this morning gave each, so a record of what
+    //   the owner did "as this morning said" goes on the pursuit it was for. A daily Agenda for the day it goes only:
+    //   one for tomorrow, or a week's, keeps its lines on the day it went, not the day of the step.
+    const agenda = agendaSettings(); const mornings = agenda.frequency === 'daily' && agenda.day === 'today';
+    const byId = new Map(pursuits.map(asset => [asset.id, asset]));
+    return pursuits
       .map(asset => {
         const reading = asset.readings.progress;
         const where = typeof asset.attributes.where_i_am === 'string' ? asset.attributes.where_i_am.trim() : '';
@@ -1279,21 +1469,42 @@ export const createScheduledSituations = (deps: {
         // 2026-12-11 (D-342 §56 slice 2; the owner: "reaching the goal does not mean that the pursuit is stopped") — a target
         //   reached says so, and no number is asked about as reaching it again: the pursuit goes on until they end it.
         const best = pursuitTargetKind(asset.attributes) === 'best';
-        const standing = target !== '' ? pursuitTargetStanding(asset, best ? deps.work.assetReadingHistory(asset.id, 'progress', 10_000) : []) : undefined;
-        const reached = ahead === undefined && standing?.reached === true;
+        const history = target !== '' && best ? deps.work.assetReadingHistory(asset.id, 'progress', 10_000) : [];
+        const standing = target !== '' ? pursuitTargetStanding(asset, history) : undefined;
+        // 2026-12-24 (D-342 §104) — a long distance run before is not reached on its own evening until they say so.
+        const reached = ahead === undefined && pursuitTargetDone(asset, history, calendarDayMs(day) ?? now());
+        // 2026-12-20 (D-342 §92; the owner: "for something simple like 5km … the goal is reachable in a month rather than the
+        //   set 5 months … current may not really allow natural early completion?", then "go ahead with the early finish fix
+        //   too") — and a number its date is still to come for, not yet reached: its line names it beside the date, and one
+        //   the owner says that reaches it before then is asked about as reached early unless the day itself is the goal
+        //   (`early_target`, the close's step). Was the date alone, above: "Run 5 km without stopping" by a birthday six weeks
+        //   off, reached, was asked nothing (0 of 133 requests). Reached already, the date alone as before: a race's long run
+        //   at its distance is not to read "reached" weeks before it.
+        const early = ahead !== undefined && standing !== undefined && standing.reached !== true;
         // 2026-12-11 (D-342 §56 slice 4) — a best named as one, with the way it gets better, as the host reads it: "best 10.2 s,
         //   lower is better". A total as before: "progress 12 km".
         const number = reading && Number.isFinite(reading.value) ? `${String(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}` : undefined;
         const parts = [...(number === undefined ? [] : best ? [`best ${number}${standing ? `, ${standing.way === 'down' ? 'lower' : 'higher'} is better` : ''}`]
           : [`progress ${number}`]),
-          ...(ahead !== undefined ? [`target date ${ahead}, asked about then`] : target ? [`target ${target}${reached ? ', reached' : ''}`] : []),
+          ...(ahead !== undefined ? [...(early ? [`target ${target}`] : []), `target date ${ahead}, asked about then`]
+            : target ? [`target ${target}${reached ? ', reached' : ''}`] : []),
           ...(where ? [`where I am: ${where}`] : [])];
         const past_date = pastDateOf(asset, day);
+        const of = pursuitIsMilestone(asset) && asset.belongs_to !== undefined ? byId.get(asset.belongs_to) : undefined;
+        const check = dateChecks.asked(asset.id);
+        const given = mornings ? stepOffers.lastGiven(asset.id) : undefined;
+        const morning = given !== undefined && assetDateAt(given.at, deps.timeZone()) === day ? stepClauseOf(given.line)
+          : undefined;
         return { id: asset.id, name: asset.name, private: asset.settings.sensitive === true, evening: eveningAsks(asset, day) || past_date !== undefined,
           ...(parts.length > 0 ? { progress: parts.join('; ') } : {}), ...(past_date !== undefined ? { past_date } : {}),
-          ...(target && ahead === undefined && !reached ? { has_target: true as const } : {}) };
+          ...(target && ahead === undefined && !reached ? { has_target: true as const } : {}),
+          ...(early ? { early_target: true as const } : {}),
+          ...(of !== undefined ? { milestone_of: { name: of.name, private: of.settings.sensitive === true } } : {}),
+          ...(check !== undefined && check.day === day ? { date_asked: check.target_on } : {}),
+          ...(morning !== undefined ? { morning_step: morning } : {}) };
       })
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  };
   /** 2026-12-07 (D-343 §10.43; the owner: "go ahead", to "Close the day ticks off only tasks on that day's list") — the
    *  owner's open tasks a close of `day` lists beside its own items, for a record of one they did on a day it was not due
    *  to cite: those due by a fortnight after it, soonest first (the overdue and the day's own among them, which the close
@@ -1339,31 +1550,65 @@ export const createScheduledSituations = (deps: {
     return asset.settings.sensitive === true && !runs.includes(true) ? 'private_off' : 'on';
   };
   /** When a pursuit still worked toward next comes up; none for anything else. */
-  const pursuitScheduleOf = (asset: Asset): YoursPursuitSchedule | undefined => {
-    if (asset.class_id !== PURSUIT_CLASS_ID || asset.deleted_at != null || !(asset.status === 'active' || asset.status === 'lent')) return undefined;
+  /** 2026-12-16 (D-342 §84) — a pursuit as the morning's scale reads it, for the evening and its page: when it was last
+   *  done, its How often and Days of week, and what moves it off its floor (`pursuitStepScale`): its milestones ahead,
+   *  its own date (from the day the steps first saw it: `dateSince`), and where it stands against its number. */
+  const stepFactsOf = (asset: Asset): { candidate: StepCandidate; pace?: ReturnType<typeof pursuitPace>; target_reached: boolean } => {
     const zone = deps.timeZone(); const at = now();
     const last_done = pursuitLastDone((scope, limit) => occasions.listedEpisodes(scope, limit), asset, (id) => deps.work.listAssetChildren(id),
       (ids) => deps.work.listPursuitTasks(ids));
+    const history = deps.work.assetReadingHistory(asset.id, 'progress', 10_000);
+    const pace = pursuitPace(asset, { history, ...(last_done !== undefined ? { lastDone: last_done } : {}), now: at, timeZone: zone, unjudged: true });
+    const target_reached = pursuitTargetDone(asset, history, pursuitDayMs(at, zone));
+    const target_on = typeof asset.dates.target_on === 'string' ? asset.dates.target_on : undefined;
+    // 2026-12-16 (D-342 §84 slice 4) — less a date two noes running ended the last weeks of, as the morning reads it.
+    const scale = pursuitStepScale(asset, { parts: (id) => deps.work.listAssetChildren(id), ...(pace ? { pace } : {}), target_reached,
+      date_since: stepOffers.dateSince(asset.id, target_on, pursuitDayMs(asset.created_at, zone), pursuitDayMs(at, zone)),
+      noes: pursuitNoDays((scope, limit) => occasions.listedEpisodes(scope, limit), asset, zone), ...(last_done !== undefined ? { last_done } : {}),
+      checked: checkedOn, now: at, time_zone: zone });
+    const candidate: StepCandidate = { id: asset.id, every_days: PURSUIT_HOW_OFTEN_DAYS[pursuitCadence(asset.settings) ?? 'weekly'],
+      days: pursuitDays(asset.settings), ...(last_done !== undefined ? { last_done } : {}), ...(scale !== undefined ? { scale } : {}) };
+    // 2026-12-24 (D-342 §103) — and the day of its own date, for a best near enough to do the whole of it then.
+    const whole_on = pursuitWholeOn(asset, { history, now: at, timeZone: zone, isBreak: (last, next) => stepAfterBreak(candidate, last, next),
+      sessions: pursuitSessions((scope, limit) => occasions.listedEpisodes(scope, limit), asset, zone,
+        (id) => deps.work.listAssetChildren(id), (ids) => deps.work.listPursuitTasks(ids)) });
+    return { candidate: { ...candidate, ...(whole_on !== undefined ? { whole_on } : {}) }, ...(pace ? { pace } : {}), target_reached };
+  };
+  const stepCandidateOf = (asset: Asset): StepCandidate => stepFactsOf(asset).candidate;
+  const pursuitScheduleOf = (asset: Asset): YoursPursuitSchedule | undefined => {
+    if (asset.class_id !== PURSUIT_CLASS_ID || asset.deleted_at != null || !(asset.status === 'active' || asset.status === 'lent')) return undefined;
+    const zone = deps.timeZone(); const at = now();
+    // 2026-12-16 (D-342 §84) — when it was last done, where it stands against its number, and its scale, as the morning
+    //   and the evening read them (`stepFactsOf`).
+    const facts = stepFactsOf(asset);
+    const last_done = facts.candidate.last_done;
     const offered = stepOffers.offered(asset.id); const asked = eveningAsked.asked(asset.id);
     // 2026-12-06 (D-342 §40) — as the morning reads it: from the first sign of the pursuit.
     // 2026-12-08 (D-342 §47) — none with its Milestone ideas off.
+    // 2026-12-16 (D-342 §84 slice 3) — and what its next idea waits for, as the morning reads it (`pursuitMilestoneFacts`).
+    const lastIdea = milestoneReviews.lastIdea(asset.id);
     const candidate = !pursuitMilestoneIdeas(asset.settings) ? undefined
       : milestoneCandidate(asset, Math.min(asset.created_at, pursuitFirstProgress(deps.work, asset)?.as_of ?? asset.created_at), day => calendarDayMs(day) ?? undefined,
-        last_done);
+        last_done, pursuitMilestoneFacts(asset, { episodes: (scope, limit) => occasions.listedEpisodes(scope, limit),
+          parts: (id) => deps.work.listAssetChildren(id), tasks: (ids) => deps.work.listPursuitTasks(ids),
+          progress: (id) => deps.work.assetReadingHistory(id, 'progress', 100), ...(last_done !== undefined ? { last_done } : {}),
+          ...(lastIdea !== undefined ? { last_idea_at: lastIdea.said_at } : {}),
+          ...(facts.candidate.scale !== undefined ? { scale: facts.candidate.scale } : {}),
+          now: at, time_zone: zone }));
     const reviews = milestoneReviews.reviews();
     // 2026-12-07 (D-342 §42 slice 3; the owner: "do slice 3") — and where it stands against its number by its date, as the
     //   morning works it out (`pursuitPace`), on any day: the page says it whether or not a step comes up today.
     //   2026-12-11 (D-342 §56 decision 4) — and a best's: what is left and the days left.
-    const history = deps.work.assetReadingHistory(asset.id, 'progress', 10_000);
-    const pace = pursuitPace(asset, { history, ...(last_done !== undefined ? { lastDone: last_done } : {}), now: at, timeZone: zone, unjudged: true });
+    const pace = facts.pace;
     // 2026-12-11 (D-342 §56; the owner: "reaching the goal does not mean that the pursuit is stopped") — and whether its
     //   target is reached, which leaves it active.
-    const target_reached = pursuitTargetStanding(asset, history)?.reached === true;
+    const target_reached = facts.target_reached;
     // 2026-12-08 (D-342 §51) — and the day it comes up again, when the owner said no to it until then.
     const paused_until = pausedUntil(asset, assetDateAt(at, zone));
     return pursuitSchedule({ asset, now: at, time_zone: zone, ...(last_done !== undefined ? { last_done } : {}), ...(pace ? { pace } : {}),
       ...(target_reached ? { target_reached } : {}),
-      ...(paused_until !== undefined ? { paused_until } : {}),
+      ...(paused_until !== undefined ? { paused_until } : {}), ...(facts.candidate.scale !== undefined ? { scale: facts.candidate.scale } : {}),
+      ...(facts.candidate.whole_on !== undefined ? { whole_on: facts.candidate.whole_on } : {}),
       ...(offered !== undefined ? { offered } : {}), ...(asked !== undefined ? { asked } : {}),
       ...(candidate ? { milestone: milestoneDue(candidate, reviews.last(asset.id), reviews.newest) } : {}),
       suggestions: stepSuggestionsFor(asset), close_day: closeDaySettings().enabled });
@@ -1388,10 +1633,15 @@ export const createScheduledSituations = (deps: {
     dateAsked.note(dated.map(pursuit => ({ id: pursuit.id, target_on: pursuit.target_on })), day);
     const dateLines = dated.map(pursuit => `${pursuit.private && !names ? 'A pursuit in Yours' : pursuit.name}: its target date `
       + `${pursuit.target_on === day ? 'is today' : `was ${dayTitle(pursuit.target_on)}`}. How did it go?`);
+    // 2026-12-16 (D-342 §84 slice 4) — each date two noes running ended the last weeks of, asked once whether it still stands.
+    const checked = dateChecksDue(day);
+    dateChecks.note(checked.map(check => ({ id: check.id, target_on: check.target_on })), day);
+    const checkLines = checked.map(check => `${check.private && !names ? 'A pursuit in Yours' : check.name}: is ${dayTitle(check.target_on)} still the date?`);
     const text = [...lines.length ? lines : [CLOSE_DAY_NOTHING_ON],
       ...pursuits.length ? ['', `${pursuits.length === 1 ? 'Pursuit' : 'Pursuits'}: ${namesLine(named)}`] : [],
-      ...dateLines.length ? ['', ...dateLines] : [], '', CLOSE_DAY_ASK].join('\n');
-    const linked = [...pursuits.slice(0, AGENDA_DATE_NAMES), ...dated.filter(pursuit => !pursuits.some(asked => asked.id === pursuit.id))]
+      ...dateLines.length + checkLines.length > 0 ? ['', ...dateLines, ...checkLines] : [], '', CLOSE_DAY_ASK].join('\n');
+    const linked = [...pursuits.slice(0, AGENDA_DATE_NAMES), ...[...dated, ...checked].filter((pursuit, n, all) => !pursuits.some(asked => asked.id === pursuit.id)
+      && all.findIndex(other => other.id === pursuit.id) === n)]
       .flatMap(pursuit => pursuit.private && !names ? [] : [{ text: pursuit.name, ref: { collection: 'asset', id: pursuit.id } }]);
     return { title: `Close the day · ${dayTitle(day)}`, text, mentions: [...mentions, ...linked] };
   };
@@ -1620,20 +1870,25 @@ export const createScheduledSituations = (deps: {
     }
     // D-340 ruling 13 — suggestions that did not come say so, where they would have been.
     const suggestionsAt = sections.length;
-    if (stream.agenda) {
-      const agenda = await agendaLines(span.from, span.end, context, { namesPrivate: stream.include_private });
-      if (agenda.lines.length) { sections.push(['Agenda', ...agenda.lines]); mentions.push(...agenda.mentions); counts.agenda = agenda.items; }
-    }
     // D-340 slice 3 (§3.1) — the day's reminders, by number, as their buttons are numbered: in the
     // daily stream that lists their day, the owner's, never one that went at once.
     const reminders = kind === 'daily' && stream.reminders && deps.reminders
       ? deps.reminders.streamReminders({ namesPrivate: stream.include_private, day: span.from }) : [];
-    // §3.2 — Due today is redundant beside Reminders, as it is beside the Agenda.
-    if (kind === 'daily' && stream.due_today && !stream.agenda && !reminders.length) {
-      const due = await digestPart('day_of', span.from, 1, context, { dryRun, resolutions: false, namesPrivate: stream.include_private });
-      const today = span.from === assetDateAt(now(), deps.timeZone());
-      if (due) { sections.push([today ? 'Due today' : 'Due tomorrow', ...due.lines]); parts.push(due); counts.due_today = due.items; }
+    if (stream.agenda) {
+      // D-407 Q9 — a birthday, or another occasion on the day, whose reminder this message carries is said there, not here too.
+      const reminded = new Set(reminders.flatMap(reminder => { const row = occurrences.get(reminder.occurrence_id);
+        return row?.subject_kind === 'occasion' ? [`${row.asset_id} ${row.rule_id}`] : []; }));
+      const agenda = await agendaLines(span.from, span.end, context, { namesPrivate: stream.include_private, leaveOut: item => {
+        const own = item.when_day !== undefined && item.ref.collection !== 'calendar' ? occasionReminderOf(item) : undefined;
+        return own !== undefined && reminded.has(`${own.occasion_id} ${own.rule_id}`); } });
+      if (agenda.lines.length) { sections.push(['Agenda', ...agenda.lines]); mentions.push(...agenda.mentions); counts.agenda = agenda.items; }
     }
+    // §3.2 — Due today is redundant beside Reminders, as it is beside the Agenda.
+    const due = kind === 'daily' && stream.due_today && !stream.agenda && !reminders.length
+      ? await digestPart('day_of', span.from, 1, context, { dryRun, resolutions: false, namesPrivate: stream.include_private, leaveAhead: stream.coming_up }) : null;
+    const dueLines = due?.lines.length ? [span.from === assetDateAt(now(), deps.timeZone()) ? 'Due today' : 'Due tomorrow', ...due.lines] : null;
+    if (due) { parts.push(due); counts.due_today = due.items; }
+    if (dueLines) sections.push(dueLines);
     if (reminders.length) {
       sections.push(['Reminders', ...reminders.flatMap((reminder, index) => [`${index + 1}. ${reminder.ask.message.title ?? 'Reminder'}`, reminder.ask.message.text])]);
       counts.reminders = reminders.length;
@@ -1660,9 +1915,12 @@ export const createScheduledSituations = (deps: {
         && (item.when.value.from === item.when.value.to ? item.when.value.from >= listed.from && item.when.value.from < listed.to
           : item.when.value.from < listed.to && item.when.value.to > listed.from);
       const coming = await digestPart('overview', stream.agenda ? span.end : span.from, stream.look_ahead_days, context,
-        { dryRun, namesPrivate: stream.include_private, ...(stream.agenda ? { leaveOut: onAgenda } : {}) });
-      if (coming) { sections.push(['Coming up', ...coming.lines]); parts.push(coming); counts.coming_up = coming.items; }
-    }
+        { dryRun, namesPrivate: stream.include_private, ...(stream.agenda ? { leaveOut: onAgenda } : {}), ...(due ? { saidAbove: due.says } : {}) });
+      if (coming) { sections.push(['Coming up', ...coming.lines, ...coming.tail]); parts.push(coming); counts.coming_up = coming.items; }
+      else dueLines?.push(...due!.tail);
+    } else if (due?.ahead.lines.length) {
+      sections.push(['Coming up', ...due.ahead.lines, ...due.tail]); counts.coming_up = due.ahead.items;
+    } else dueLines?.push(...due!.tail);
     const last = shiftDays(span.end, -1);
     const title = kind === 'daily' ? `${STREAM_DAY_TITLE} · ${dayTitle(span.from)}` : `${STREAM_WEEK_TITLE} · ${dayTitle(span.from)} to ${dayTitle(last)}`;
     const note = deps.store.readSetting<string>(`situations.stream_fold_note.${kind}`, '');
@@ -1761,7 +2019,7 @@ export const createScheduledSituations = (deps: {
       const schedule = await schedules.get(schedule_id);
       const status = schedule.last_turn_id === occurrence.turn_id ? schedule.last_outcome?.status : undefined;
       // Finished, yet nothing to carry: out of its rounds, or no answer.
-      if (status === 'finished') return { missing: 'unfinished' };
+      if (status !== undefined && promptRanToItsEnd(schedule.last_outcome)) return { missing: 'unfinished' };
       if (status === 'needs_approval' || status === 'needs_attention') return { missing: 'approval' };
       if (status === 'failed' || status === 'interrupted' || status === 'cancelled' || status === 'withdrawn') return { missing: 'failed' };
       // Queued or running: it is moving while its conversation gains rows, and while it waits out a pause
@@ -1995,7 +2253,7 @@ export const createScheduledSituations = (deps: {
   };
   return { bindAccess(value: SituationAccess) { access = value; }, today, status, settings, setSettings, agendaStatus, agendaSettings, setAgenda, prune, tick,
     // D-338 — the rule the Agenda and the digest hide a title by, lent to what a model reads.
-    isPrivateItem: (item: SituationItem): boolean => privateItem(item),
+    isPrivateItem: (item: Pick<SituationItem, 'ref' | 'evidence'>): boolean => privateItem(item),
     // D-340 slice 5 — whether the notice a reply quotes names private items: "Your day" and Close the
     // day by the daily stream's choice, "Your week" by the weekly one's.
     namesPrivateIn: (title: string): boolean => streamsActive() && (/^Your week · /u.test(title) ? streamSettings('weekly').include_private
@@ -2019,6 +2277,8 @@ export const createScheduledSituations = (deps: {
     // D-340 slice 2 — the streams: taking over from the Agenda and Coming up (once, at start), their
     // settings, status, preview and Send now, and their suggestions kept in step after a save.
     streamsActive, takeOverStreams, streamSettings, setStream, streamStatus, streamPreview, holdsReminders,
+    // 2026-12-24 (D-343 §10.65) — the app's one question after a pursuit is added, and its yes.
+    pursuitMessages,
     // D-410 slice 10 (§4.1) — Notify first's calls that wait for "Your day", or (step 2d) Close the day, which its
     // message carries; and whether each message goes, reaching the owner beyond the app.
     bindWaitingToGo: (toGo: StreamWaitingToGo, timing: 'your_day' | 'close_the_day' = 'your_day') => {

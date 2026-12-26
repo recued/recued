@@ -16,7 +16,7 @@
  *  sibling `required-connections.ts` / `required-file-slugs.ts` derivations.
  */
 
-import { parseDependsOn, type BulkPackManifest, type DependsOnEntry } from '@recued/contracts';
+import { parseDependsOn, type DependsOnEntry } from '@recued/contracts';
 
 /** A pack a recipe depends on: `{ pack_ref, publisher, pack, min_version? }`
  *  (the `parseDependsOn` shape). `pack` is the installable marketplace slug. */
@@ -46,20 +46,13 @@ export const recipeRequiredPacks = (recipe: { depends_on?: unknown }): RequiredP
 // Resolution — join the required packs against the local roster
 // ────────────────────────────────────────────────────────────────
 
-/** The subset of a `packs.list` row the resolver needs — the caller maps a
- *  `PackListEntry` into this (lifting `service_kind` out of the manifest). */
+/** The subset of a `packs.list` row the resolver needs. */
 export interface DepPackInfo {
   slug: string;
   publisher: string;
   name: string;
   installed: boolean;
-  requires: readonly string[];
   service_kind?: string;
-  /** The pack's full manifest (`packs.list` returns it). Carried so the
-   *  co-install consent dialog can derive the {Access × Scope} grant picker
-   *  for a connection-backed dep (D-182 §7.1/§7.2 — same picker the direct
-   *  pack install shows). Absent for a marketplace-only (unknown) dep. */
-  manifest?: BulkPackManifest;
 }
 
 /** One resolved dependency: the required pack joined against the roster. */
@@ -68,26 +61,17 @@ export interface ResolvedDep {
   publisher: string;
   /** Installable pack slug. */
   pack: string;
-  /** Display name (from the roster; falls back to the slug when unknown). */
+  /** Display name (from the roster; falls back to the slug when it isn't there). */
   name: string;
   service_kind?: string;
-  /** Permissions to grant when co-installing (the pack's `requires[]`). Empty
-   *  for an unknown pack. */
-  requires: readonly string[];
   installed: boolean;
-  /** True when the pack is in the local roster (bundled). False = not found —
-   *  the marketplace-only edge; shown as "needs pack X" without co-install. */
-  known: boolean;
   min_version?: number;
-  /** The pack's manifest (roster-resolved / known deps only) — drives the
-   *  co-install grant picker. Absent for an unknown dep (no picker). */
-  manifest?: BulkPackManifest;
 }
 
 /** Resolve a recipe's required packs against the `packs.list` roster. Pure —
  *  matches by slug (publisher is advisory; the slug is the install key). An
- *  unmatched required pack resolves to `{ known: false, installed: false }` so
- *  the dialog can still name it. */
+ *  unmatched required pack resolves to its slug, not installed, so the dialog can
+ *  still name it. */
 export const resolveRecipeDeps = (
   required: readonly RequiredPack[],
   roster: readonly DepPackInfo[],
@@ -101,9 +85,7 @@ export const resolveRecipeDeps = (
         publisher: dep.publisher,
         pack: dep.pack,
         name: dep.pack,
-        requires: [],
         installed: false,
-        known: false,
         ...(dep.min_version !== undefined ? { min_version: dep.min_version } : {}),
       };
     }
@@ -113,11 +95,8 @@ export const resolveRecipeDeps = (
       pack: dep.pack,
       name: hit.name,
       ...(hit.service_kind !== undefined ? { service_kind: hit.service_kind } : {}),
-      requires: hit.requires,
       installed: hit.installed,
-      known: true,
       ...(dep.min_version !== undefined ? { min_version: dep.min_version } : {}),
-      ...(hit.manifest !== undefined ? { manifest: hit.manifest } : {}),
     };
   });
 };

@@ -114,6 +114,11 @@ const controls = (found = true) => {
     caseView: vi.fn(async () => (found ? VIEW : null)),
     takeOver: vi.fn(async () => (found ? { case: VIEW, withdrawn: 1, drafts: 1, dropped: 0 } : null)),
     handBack: vi.fn(async () => (found ? { case: VIEW, working_newest: true } : null)),
+    casesPage: vi.fn(() => ({ cases: [] })),
+    caseHistory: vi.fn(() => null),
+    liveCases: vi.fn(),
+    explainMail: vi.fn(),
+    alternatives: vi.fn(),
     logPage: vi.fn((): AiAutomationLogPage => ({ entries: [] })),
     whatItDoes: vi.fn(async () => (found ? WHAT : null)),
     setup: vi.fn(async (): Promise<AiAutomationSetup> => SETUP),
@@ -159,18 +164,24 @@ const refusal = async (promise: Promise<unknown>): Promise<{ code: string; messa
 };
 
 describe('D-410 slice 4a — a case\'s controls over rpc (ruling 15)', () => {
-  it('serves the twenty-three methods the registry names, and none without an AI automation to serve them', () => {
+  it('serves the methods the registry names, and none without an AI automation to serve them', () => {
     expect(makeAiAutomationCaseRpcHandlers(undefined)).toBeUndefined();
     const slice = makeAiAutomationCaseRpcHandlers(controls().cases)!;
     expect(slice.methods).toEqual([
       'ai_automation.case.get', 'ai_automation.case.take_over', 'ai_automation.case.hand_back', 'ai_automation.log.list',
+      'ai_automation.cases.list', 'ai_automation.case.history',
+      'ai_automation.cases.live', 'ai_automation.case.explain_mail', 'ai_automation.case.alternatives',
+      'ai_automation.playbook.results',
+      'ai_automation.playbooks.list', 'ai_automation.playbooks.save', 'ai_automation.playbook.versions', 'ai_automation.playbook.draft',
+      'ai_automation.case.change_reminder',
+      'ai_automation.cases.attention', 'ai_automation.case.offer',
       'ai_automation.what_it_does', 'ai_automation.setup', 'ai_automation.record_starts.preview',
       'ai_automation.price_source.try', 'ai_automation.price_source.set',
       'ai_automation.learned.list', 'ai_automation.learned.end', 'ai_automation.action.wrong_call', 'ai_automation.rehearsal.presets',
-      'ai_automation.knowledge.read', 'ai_automation.waiting.list', 'ai_automation.booking.types',
+      'ai_automation.knowledge.read', 'ai_automation.waiting.list', 'ai_automation.booking.types', 'ai_automation.template.suggest',
       'ai_automation.auto.review', 'ai_automation.auto.switch_on', 'ai_automation.auto.turn_off',
       'ai_automation.limits.history', 'ai_automation.notify_first.messages', 'ai_automation.invoice_reminders.mailboxes',
-      'ai_automation.case.done', 'ai_automation.tenant_requests.offers',
+      'ai_automation.case.visit_cancelled', 'ai_automation.case.done', 'ai_automation.tenant_requests.offers',
     ]);
     for (const method of slice.methods) expect(SERVER_RPC_METHODS).toContain(method);
   });
@@ -184,14 +195,40 @@ describe('D-410 slice 4a — a case\'s controls over rpc (ruling 15)', () => {
       {},
     ] as unknown as WsClient[];
     for (const client of strangers) {
+      expect((await refusal(handlers['ai_automation.cases.list']({ automation_id: 'desk' }, client))).code).toBe('unauthorized');
+      expect((await refusal(handlers['ai_automation.case.history']({ automation_id: 'desk', case_id: 'case_1' }, client))).code).toBe('unauthorized');
       expect(await refusal(handlers['ai_automation.case.get']({ case_id: 'case_1' }, client)))
         .toEqual({ code: 'unauthorized', message: 'A case is worked from a paired webclient.', status: 401 });
+      for (const name of ['ai_automation.cases.live', 'ai_automation.case.explain_mail', 'ai_automation.case.alternatives', 'ai_automation.cases.attention', 'ai_automation.playbook.results', 'ai_automation.playbooks.list', 'ai_automation.playbooks.save', 'ai_automation.playbook.versions', 'ai_automation.playbook.draft', 'ai_automation.case.offer','ai_automation.case.change_reminder'] as const) {
+        expect((await refusal(handlers[name]({
+          automation_id: 'desk', case_id: 'case_1', conflict_id: 'last', slug: 'work', record_id: 'message',
+        } as never, client))).code).toBe('unauthorized');
+      }
       expect((await refusal(handlers['ai_automation.case.take_over']({ case_id: 'case_1' }, client))).code).toBe('unauthorized');
       expect((await refusal(handlers['ai_automation.case.hand_back']({ case_id: 'case_1' }, client))).code).toBe('unauthorized');
     }
     expect(cases.caseView).not.toHaveBeenCalled();
     expect(cases.takeOver).not.toHaveBeenCalled();
     expect(cases.handBack).not.toHaveBeenCalled();
+  });
+
+  it('requires a complete typed cursor before reading more cases or history', async () => {
+    const { cases, handlers } = controls();
+    const automation_id = 'dsh_desk';
+    const case_id = 'case_1';
+    expect((await refusal(handlers['ai_automation.cases.list']({ automation_id, cursor: { case_id, updated_at: -1 } }, OWNER))).code)
+      .toBe('bad_request');
+    expect((await refusal(handlers['ai_automation.case.history']({ automation_id, case_id, cursor: { at: 4, position: 0.5 } }, OWNER))).code)
+      .toBe('bad_request');
+    expect((await refusal(handlers['ai_automation.cases.live']({ automation_id, cursor: { case_id, updated_at: 5 } }, OWNER))).code)
+      .toBe('bad_request');
+    expect((await refusal(handlers['ai_automation.case.alternatives']({
+      automation_id, case_id, conflict_id: 'last', reviewed: 'x'.repeat(1001),
+    }, OWNER))).code).toBe('bad_request');
+    expect(cases.liveCases).not.toHaveBeenCalled();
+    expect(cases.alternatives).not.toHaveBeenCalled();
+    expect(cases.casesPage).not.toHaveBeenCalled();
+    expect(cases.caseHistory).not.toHaveBeenCalled();
   });
 
   it('reads a case by its id or by its Chat, one of the two; a case that is not there reads as null', async () => {
@@ -602,6 +639,8 @@ describe('D-410 slice 9, part 3 — what an automation knows and reads, over rpc
     expect(cases.knowledgeRead).not.toHaveBeenCalled();
     expect(await handlers['ai_automation.knowledge.read']({ automation_id: 'dsh_desk' }, OWNER)).toBe(KNOWS);
     expect(cases.knowledgeRead).toHaveBeenCalledWith('dsh_desk');
+    expect(await handlers['ai_automation.knowledge.read']({ for_setup: true }, OWNER)).toBe(KNOWS);
+    expect(cases.knowledgeRead).toHaveBeenCalledWith(null);
   });
 
   it('refuses what names no automation; one that is gone is not found, in Recued\'s words', async () => {
@@ -609,6 +648,7 @@ describe('D-410 slice 9, part 3 — what an automation knows and reads, over rpc
     const asked = (args: unknown) => refusal(handlers['ai_automation.knowledge.read'](args as never, OWNER));
     expect((await asked(undefined)).message).toBe('Provide the automation.');
     expect((await asked({ automation_id: '' })).message).toBe('Provide the automation.');
+    expect((await asked({ automation_id: 'dsh_desk', for_setup: true })).code).toBe('bad_request');
     expect((await asked({ automation_id: 'dsh_desk', notes: [] })).message).toBe('Unknown field: notes.');
     expect(cases.knowledgeRead).not.toHaveBeenCalled();
     expect(await refusal(controls(false).handlers['ai_automation.knowledge.read']({ automation_id: 'dsh_gone' }, OWNER)))
@@ -653,6 +693,8 @@ describe('D-410 part 5c, step 4a — what a booking app can book, over rpc (§7.
     expect(cases.bookingTypes).not.toHaveBeenCalled();
     expect(await handlers['ai_automation.booking.types']({ automation_id: 'dsh_desk', app: 'calcom' }, OWNER)).toBe(BOOKS);
     expect(cases.bookingTypes).toHaveBeenCalledWith({ automation_id: 'dsh_desk', app: 'calcom' });
+    expect(await handlers['ai_automation.booking.types']({ for_setup: true, app: 'calcom' }, OWNER)).toBe(BOOKS);
+    expect(cases.bookingTypes).toHaveBeenCalledWith({ for_setup: true, app: 'calcom' });
   });
 
   it('refuses no app, one it does not know, or another field; one that is gone is not found', async () => {

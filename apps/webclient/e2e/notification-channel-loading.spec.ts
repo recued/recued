@@ -137,6 +137,12 @@ test('ready channels remain usable while devices load, and late devices preserve
   await page.evaluate(() => window.__notificationLoading.release(0));
   await expect(loading(page)).toHaveCount(0);
   await expect(panel(page).getByText('Main browser', { exact: true })).toBeVisible();
+  // D-414: once a Bridge is listed, the line about Approvals sits above its switches.
+  const approvalNote = panel(page).locator('[data-recued-notifications-bridge-approval-note]');
+  const approvalSwitch = panel(page).getByRole('switch', { name: 'Main browser approvals (bridge-main)', exact: true });
+  await expect(approvalNote).toHaveText('A Bridge with Approvals on can approve what an AI asks to do, as you. So can an AI that controls the screen of that Bridge’s computer.');
+  expect((await approvalNote.boundingBox())!.y).toBeLessThan((await approvalSwitch.boundingBox())!.y);
+  await panel(page).locator('[data-recued-notifications-row-channel="bridge"]').screenshot({ path: test.info().outputPath('bridge-approval-note.png') });
   await expectInputKept(page, 'Unsaved phrase');
   await expect(slack).toHaveAttribute('aria-checked', 'true');
   expect(await page.evaluate(() => window.__notificationLoading.channelReads)).toBe(reads);

@@ -9,18 +9,32 @@
  *  prototype-safe non-empty name+value) lives in the contracts
  *  `validateHeaderAuthEntries`, which the server re-runs at enroll. */
 
-/** Which sub-key holds a row's NAME. `header_name` for header auth,
- *  `field_name` for `body_field` auth — the only difference between the two
- *  list fields, so they share one renderer, one validator and one projector.
+/** Which sub-key holds a row's NAME: the only difference between the list
+ *  fields, so they share one renderer, one validator and one projector.
  *
  *  ⚠ Derived from the FIELD TYPE, never passed separately: a name key that
  *  travelled independently of the field it describes is a second thing to keep
  *  in step, and the three consumers would each have their own chance to get it
  *  wrong. */
-export const nameKeyForListField = (
-  type: 'header-list' | 'body-field-list',
-): 'header_name' | 'field_name' =>
-  (type === 'body-field-list' ? 'field_name' : 'header_name');
+const NAME_KEYS = {
+  'header-list': 'header_name',
+  'body-field-list': 'field_name',
+  'env-list': 'env_name',
+} as const;
+
+export type NamedListFieldType = keyof typeof NAME_KEYS;
+export type ListNameKey = (typeof NAME_KEYS)[NamedListFieldType];
+
+export const nameKeyForListField = (type: NamedListFieldType): ListNameKey => NAME_KEYS[type];
+
+/** Is this form field one of the lists of names and values? */
+export const isNamedListField = (type: string): type is NamedListFieldType =>
+  Object.prototype.hasOwnProperty.call(NAME_KEYS, type);
+
+/** The name key a button in the list carries (`data-name-key`). A button without
+ *  one is a header list's, the shape its handlers were written for. */
+export const listNameKeyFrom = (carried: string | undefined): ListNameKey =>
+  Object.values(NAME_KEYS).find((key) => key === carried) ?? 'header_name';
 
 /** One list row as held in the flat form values. `index` is the form-value
  *  index (may be sparse after removals — the payload projector compacts it).
@@ -41,7 +55,7 @@ export interface HeaderRow {
 export const collectHeaderRows = (
   values: Record<string, string>,
   baseKey: string,
-  nameKey: 'header_name' | 'field_name' = 'header_name',
+  nameKey: ListNameKey = 'header_name',
 ): HeaderRow[] => {
   const prefix = `${baseKey}.`;
   const byIndex = new Map<number, HeaderRow>();

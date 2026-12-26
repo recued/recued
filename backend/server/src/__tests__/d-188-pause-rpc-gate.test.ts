@@ -39,6 +39,8 @@ describe('the list of actions a pause refuses', () => {
   it('refuses a live read, a change and a sign-in at an account', () => {
     for (const method of ['collection.calendar.event.destinations', 'collection.calendar.event.create',
       'collection.mail.message.updateState', 'collection.connection.probe', 'collection.calendar.enrollOAuth',
+      // D-418 — signs in to a service, or starts a program, to check it.
+      'collection.connection.mcpImportConnect',
       'housekeeping.task.run_now']) {
       expect(pauseRefusesRpc(method, {})).toBe(true);
     }
@@ -73,6 +75,9 @@ describe('the list of actions a pause refuses', () => {
   it('leaves open what a stop needs and what only reads or changes what is stored here', () => {
     for (const method of ['notification.submitAnswer', 'webhook.ingress.disable', 'webhook.ingress.retire',
       'server.setPaused', 'server.getPauseState', 'chat.delivery.skip', 'collection.connection.list',
+      'collection.connection.mcpImportList',
+      // D-418 — changes a file on this computer, and what Recued keeps of it.
+      'collection.connection.mcpImportTakeOut', 'collection.connection.mcpImportPutBack',
       'contact.upsert', 'recipe.list',
       'work_entity.project.attention',
       // Opening an email or an event shows the stored copy; the handler holds the live read.
@@ -87,6 +92,9 @@ describe('the rpc dispatcher while the server is paused', () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const handlers = {
       'collection.calendar.event.create': handler,
+      'automation.arrival_suggestions.list': handler,
+      'automation.arrival_suggestions.automate': handler,
+      'automation.arrival_suggestions.answer': handler,
       'collection.connection.list': handler,
       'work_entity.project.attention': handler,
     };
@@ -99,6 +107,29 @@ describe('the rpc dispatcher while the server is paused', () => {
     const result = await dispatch('collection.calendar.event.create', {}, {} as never);
     expect(result).toEqual({ ok: false, status: 409, error: { code: 'server_paused', message: PAUSED_RPC_REFUSAL } });
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('lets the owner view, save or decline an Automation suggestion while paused, but holds approval including edits', async () => {
+    const method = 'automation.arrival_suggestions.answer';
+    const proposal = { suggestion_id: 'suggestion-1', answer: 'do_it' };
+    const edited = { ...proposal, written: { body: 'Revised draft' } };
+    const paused = setup(true);
+    for (const args of [proposal, edited]) {
+      expect(await paused.dispatch(method, args, {} as never)).toMatchObject({
+        ok: false, status: 409, error: { code: 'server_paused' },
+      });
+    }
+    expect(paused.handler).not.toHaveBeenCalled();
+    expect((await paused.dispatch('automation.arrival_suggestions.list', {}, {} as never)).ok).toBe(true);
+    expect((await paused.dispatch('automation.arrival_suggestions.automate', {
+      suggestion_id: proposal.suggestion_id, request_id: 'save-for-rehearsal',
+    }, {} as never)).ok).toBe(true);
+    for (const answer of ['not_this_one', 'never']) {
+      expect((await paused.dispatch(method, { ...proposal, answer }, {} as never)).ok).toBe(true);
+    }
+    const resumed = setup(false);
+    expect((await resumed.dispatch(method, edited, {} as never)).ok).toBe(true);
+    expect(resumed.handler).toHaveBeenCalledOnce();
   });
 
   it('runs everything else, and every action once resumed', async () => {

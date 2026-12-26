@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { KeyRotateRequest, RotationResult, ServerSystemStatus } from '@recued/contracts';
+import type { KeyHealthView, KeyRotateRequest, RotationResult, ServerSystemStatus } from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL } from './helpers/full-app.js';
 
 type ReadRpc = 'key.health' | 'system.status';
@@ -22,8 +22,8 @@ const retry = (page: Page) => panel(page).getByRole('button', { name: 'Retry loa
 const loading = (page: Page) => panel(page).getByRole('status');
 const heading = (page: Page) => panel(page).getByRole('heading', { name: 'Key Health', exact: true });
 const outside = (page: Page) => page.getByRole('button', { name: 'Outside Key Health', exact: true });
-const rotate = (page: Page) => panel(page).getByRole('button', { name: 'Rotate Master encryption key now', exact: true });
-const confirm = (page: Page) => panel(page).getByRole('button', { name: 'Yes, continue', exact: true });
+const rotate = (page: Page) => panel(page).getByRole('button', { name: 'Replace key (Master encryption key)', exact: true });
+const confirm = (page: Page) => panel(page).getByRole('button', { name: /^(Replace (master encryption|server identity) key|Report and replace)$/ });
 const cancel = (page: Page) => panel(page).getByRole('button', { name: 'Cancel', exact: true });
 const posture = (page: Page) => panel(page).locator('[data-recued-keyfile-posture]');
 const drain = (page: Page) => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -57,9 +57,9 @@ test.afterEach(async ({ page }) => {
   expect(receipt.calls).toBe(receipt.expected.length);
 });
 
-const open = async (page: Page, width: number, outcome: Outcome = 'error', holdPosture = false) => {
+const open = async (page: Page, width: number, outcome: Outcome = 'error', holdPosture = false, query = '') => {
   await page.setViewportSize({ width, height: 900 });
-  await page.goto(`${HARNESS_URL}?settle_reads=1`);
+  await page.goto(`${HARNESS_URL}?settle_reads=1${query}`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(({ holdPosture, now }) => {
     type Pending = { resolve(reply: Reply | undefined): void; released: boolean };
@@ -209,7 +209,7 @@ for (const width of [390, 1280]) {
     await page.keyboard.press('Enter');
     await expect(panel(page)).toBeHidden();
     await release(page, 'key.health', 0, 'success');
-    await expect(panel(page).locator('.key-health-list')).toHaveCount(1);
+    await expect(panel(page)).toHaveAttribute('data-recued-key-health-panel-state', 'idle');
     await expect(connect).toBeFocused();
     await expect(connect).toHaveAttribute('aria-selected', 'true');
   });
@@ -430,6 +430,79 @@ for (const journey of [
     if (refused) { await target.focus(); await page.keyboard.press('Enter'); await expect(action).toBeFocused(); }
   });
 }
+
+test('Key Health reloads a recorded leak after replacement fails and focuses the remaining action', async ({ page }) => {
+  const report = await openRotation(page, 390, { op: 'mark_compromised', key_class: 'server_identity_key' });
+  await expect(panel(page).getByRole('heading')).toContainText('server identity key');
+  await expect(confirm(page)).toHaveAccessibleName('Report and replace');
+  await expect(panel(page)).toContainText('signed out');
+  await expect(panel(page)).toContainText('24 words');
+  await confirm(page).press('Enter');
+  await expect(rotationProgress(page)).toBeFocused();
+  await releaseRotation(page, 'refused');
+  const back = panel(page).getByRole('button', { name: 'Back', exact: true });
+  await expect(back).toBeFocused();
+  // The server records the report before trying the replacement. Its next
+  // response can carry both the coarse default and the persistent flag.
+  await page.evaluate(() => {
+    const previous = window.__connectionsFixture;
+    const view: KeyHealthView = {
+      key_health: {
+        server_identity_key: { status: 'healthy', compromise_alert: true },
+        master_dek: { status: 'healthy' }, sub_dek: { status: 'healthy' },
+        publisher_identity_key: { status: 'healthy' }, tls_private_key: { status: 'healthy' },
+        webclient_token: { status: 'healthy' }, webhook_secret: { status: 'healthy' },
+      },
+      availability: {
+        server_identity_key: 'available', master_dek: 'unavailable', sub_dek: 'unavailable',
+        publisher_identity_key: 'unavailable', tls_private_key: 'managed_elsewhere',
+        webclient_token: 'managed_elsewhere', webhook_secret: 'unavailable',
+      },
+    };
+    window.__connectionsFixture = async (method, args) => method === 'key.health'
+      ? { result: view } : previous?.(method, args);
+  });
+  await back.press('Enter');
+  const replace = panel(page).getByRole('button', { name: 'Replace key (Server identity key)' });
+  await expect(replace).toBeFocused();
+  await expect(report).toHaveCount(0);
+  await expect(panel(page).getByRole('link', { name: 'Review devices' })).toHaveCount(0);
+  const key = panel(page).locator('[data-recued-key-health-card-class="server_identity_key"]');
+  await expect(key.getByRole('alert')).toHaveText('Possible leak reported');
+  await expect(key).not.toContainText(/healthy|no alerts/i);
+  await replace.press('Enter');
+  await expect(confirm(page)).toHaveAccessibleName('Replace server identity key');
+  await cancel(page).press('Enter');
+  await expect(replace).toBeFocused();
+});
+
+test('Key Health finds leak reports and opens the owning settings without remounting', async ({ page }) => {
+  const counts = await open(page, 390, 'success', false, '&account=bound&devices=ready');
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  await search.fill('leaked key');
+  await search.press('Enter');
+  await expect(panel(page)).toBeFocused();
+  await expect(page).toHaveURL(/#settings\/server\/find\/key-health$/);
+  const recovery = posture(page).getByText('How to seal the keyfile');
+  await recovery.press('Enter');
+  const instructions = posture(page).getByText(/recover-keyfile/);
+  await expect(instructions).toBeVisible();
+  for (const [name, section, id] of [
+    ['Review server certificate', 'server', 'certificate-renewal'],
+    ['Review devices', 'devices', 'devices'],
+  ] as const) {
+    const link = panel(page).getByRole('link', { name });
+    const hash = `#settings/${section}/find/${id}`;
+    await expect(link).toHaveAttribute('href', hash);
+    await link.press('Enter');
+    await expect(page.locator(`[data-recued-settings-found="${id}"]`)).toBeFocused();
+    expect(new URL(page.url()).hash).toBe(hash);
+    await page.goBack();
+    await expect(panel(page)).toBeFocused();
+    await expect(instructions).toBeVisible();
+  }
+  expect(await readCounts(page)).toEqual(counts);
+});
 
 test('Key Health untouched confirmation remains clean and does not block departure', async ({ page }) => {
   await openRotation(page, 1280, { op: 'master_dek_rotate' });

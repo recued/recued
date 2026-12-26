@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { isMentionOnlyEmail, type ContactMergeCandidate, type ContactMergeSplitPreview, type ContactMergeSplitInspection, type ContactMergeSplitRequest, type ContactRecord } from '@recued/contracts';
 import { serializeShellRoute } from '../shell/route.js';
 
@@ -200,7 +201,7 @@ export const createContactMergeRecovery = (callers: ContactMergeRecoveryCallers 
         </div>`;
       } else body = `<p>Review previous merges and separate contacts that belong to different people. The preview uses their current state.</p>
         ${button('refresh', 'Refresh history')}${loading ? '<p role="status">Loading merged contacts…</p>' : ''}
-        <ul class="contact-merge-history">${rows.map(row => `<li><div><p>${escape(address(row.email_a))}<br>${escape(address(row.email_b))}</p><p class="data-row-subtle">Merged ${row.resolved_at === undefined ? 'time not recorded' : escape(new Date(row.resolved_at).toLocaleString())}</p></div>${button('review', 'Review separation', `data-merge-recovery-id="${escape(row.id)}"`, `review-${row.id}`)}</li>`).join('')}</ul>
+        <ul class="contact-merge-history">${rows.map(row => `<li><div><p>${escape(address(row.email_a))}<br>${escape(address(row.email_b))}</p><p class="data-row-subtle">Merged ${row.resolved_at === undefined ? 'time not recorded' : escape(formatClientDateTime(row.resolved_at))}</p></div>${button('review', 'Review separation', `data-merge-recovery-id="${escape(row.id)}"`, `review-${row.id}`)}</li>`).join('')}</ul>
         ${!loading && !rows.length && !error ? '<p>No merged contacts are recorded here.</p>' : ''}${cursor ? button('more', 'Load more merges') : ''}`;
       return `<section class="contact-merge-recovery" aria-label="Contact merge recovery" aria-busy="${loading || busy}">${heading}${error ? `<p role="alert">${escape(error)}</p>` : ''}${body}</section>`;
     },

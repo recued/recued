@@ -26,8 +26,9 @@ import {
   conversationHoldsNotices, createChatNotices, createNoticeConversationOpener, noticeQuoteText, WAITING_TO_GO_LEFT_OUT,
 } from '../chat-notices.js';
 import { createEmailCloseDay } from '../email-close-day.js';
-import { CLOSING_ITEMS_MAX, closingContinuedNote, closingRecordedNote, closingToolNames, closingDayLine, closingDayNote, closingFollowUpNote, createOpenClosings, quotedClosingDay, withoutClosingNotes, withRecorded, withStatementsMark } from '../chat-closing-day.js';
-import { closingSaidUntil, closingStatementsOf, closingToolSteps, keptClosingItems, type ClosingItem, type ClosingQuote } from '../chat-closing-day.js';
+import { CLOSING_ITEMS_MAX, DATE_STANDS_STEP, MILESTONE_AHEAD_STEP, closingContinuedNote, closingRecordedNote, dayRecordWaits, closingToolNames, closingDayLine, closingDayNote, closingFollowUpNote, createOpenClosings, quotedClosingDay, withoutClosingNotes, withRecorded, withStatementsMark } from '../chat-closing-day.js';
+import { RECORDED_DAY_INSTRUCTION } from '../chat-recorded-day.js';
+import { closingSaidUntil, closingStatementsOf, closingToolSteps, keptClosingItems, withDueAhead, type ClosingItem, type ClosingQuote } from '../chat-closing-day.js';
 import { NETWORK_RETRY_DELAY_MS, SOURCE_PAUSE_WAIT_MS, sourcePauseWait } from '../chat-turn-executor.js';
 import { notAskedYetMessage } from '../chat-carries-on.js';
 import { __clearUnfoldedUserMessages, appendUnfoldedUserMessage, markStatementActedOn, peekActedOnUserStatements, peekUnfoldedUserMessages,
@@ -40,6 +41,31 @@ import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-e
 import { createContractStore } from '../storage/contract-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
 
+// 2026-12-16 (D-342 §82) — the ask-once step's sentence that an item named in words said of another is mentioned.
+const OTHER_ITEM = 'An item they name is mentioned, even in words they said of another ("we ran the parkrun" mentions the parkrun); '
+  + 'one they do not name is left out, however likely it is that they did it. ';
+// 2026-12-24 (D-343 §10.61) — what the record's call does to what it records as done: until then "ticks off each task", alone.
+const CLOSES = 'That call also closes what it records as done (a task is ticked off, a bill or other commitment marked done, a booking completed): '
+  + 'do not call work.update for it.';
+// 2026-12-20 (D-342 §91) — a next target the owner names is the pursuit's own: beside "Anything else they ask for (a new
+//   pursuit …)", and after the record's yes.
+const NEXT_TARGET = 'A next target they give for one of their pursuits, even one they say they reached or are done with, is that '
+  + 'pursuit\'s new target, not a new pursuit and not its end: set it on that pursuit with work.update, the number as `attributes.target` '
+  + 'and its day, if they give one, as `dates` ({"target_on": "YYYY-MM-DD"}), both in the one call, with `title`, its new name, if its '
+  + 'name says the old target.';
+// 2026-12-23 (D-343 §10.57) — where they now stand, with no number: the progress step's last sentence.
+const WHERE_THEY_STAND = ' If they say where they now stand with a pursuit or one of its milestones (a place won '
+  + 'on a course, an application in, a training or a role they are on or start) and the pursuit\'s where I am '
+  + 'does not say it, also update the pursuit with work.update in this turn, without waiting for the record: '
+  + 'its `attributes.where_i_am` alone, set to where they stand now, from their words and with the dates it '
+  + 'means (Accepted onto the night course, from 6 March 2028), not the story of their day; a milestone\'s '
+  + 'news goes in the where I am of the pursuit it is a milestone of. A step they did, a day\'s practice or a '
+  + 'lesson is not where they stand.';
+// 2026-12-23 (D-343 §10.58) — a milestone their news leaves out of reach by its date: the step's sentence after it.
+const MILESTONE_DATE = ' If where they now stand means a milestone of that pursuit can no longer be reached by '
+  + 'its date (a role that only comes after a training starting later), also ask, beside the day\'s record and '
+  + 'even before that date comes, whether to move it to a date you propose that fits, naming the milestone and '
+  + 'the date; on their yes, move it with work.update (`dates`: {"target_on": "YYYY-MM-DD"}), sent alone.';
 const quoting = (text: string, role = 'notice', after = ''): string =>
   `${JSON.stringify({ reply_to: { message_id: 'notice:1', role, text }, message: 'Did the run, skipped Spanish.' })}${after}`;
 
@@ -52,17 +78,18 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     const first = await open.begin('s1', evening, '2026-11-07', itemsOf);
     expect(first.line).toContain('ask once about the ones they left out');
     // D-343 ruling 24 — the ask holds the record only: what else they asked for goes ahead.
-    expect(first.line).toContain('record nothing until they answer. When they answer, record without asking again');
+    expect(first.line).toContain(`record nothing until they answer. ${OTHER_ITEM}When they answer, record without asking again`);
     expect(first.line).not.toContain('change nothing');
-    expect(first.line).toContain('That call also ticks off each task recorded as done: do not call work.update for it.');
+    expect(first.line).toContain(CLOSES);
     open.end('s1', first.closing, []);
     // Their answer quotes nothing: it gets the notice and its refs again.
     at = 60_000; const answer = await open.begin('s1', 'Leave the guitar out.', '2026-11-07', itemsOf);
     expect(answer.line).toBe(closingFollowUpNote(first.closing!.quote, items, false, true));
     expect(answer.line).toContain('- Learn guitar {"collection":"asset","id":"a1"}');
     // D-343 ruling 24 — asked once: the answer closes the day, leaving out what is still not mentioned.
-    expect(answer.line).toContain('Close it now:\n1. Do not ask about the items again: record now, from everything they said about the day, '
-      + 'leaving out any item they did not mention.');
+    expect(answer.line).toContain('Close it now:\n1. Do not ask about the items again: record now, from everything '
+      + 'they said about the day and the days ahead, in their first reply as in this answer, leaving out any item '
+      + 'they did not mention.');
     expect(answer.line).not.toMatch(/change nothing|Once you know how each item went|ask about it/u);
     // The record proposed: the closing is over, and the next message carries nothing.
     open.end('s1', answer.closing, ['episode.record']);
@@ -76,7 +103,9 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     expect(change.line).toContain('waits for their approval. If this changes what to record, propose the whole day again');
     expect(change.line).toContain('it replaces the one waiting');
     // 2026-12-04 — proposed again, something they did on another day keeps its day.
-    expect(change.line).toContain('; something they did on another day, with that day as its record\'s `day`. That call also ticks off');
+    //   2026-12-23 (D-343 §10.55) — or something that happened then.
+    expect(change.line).toContain('; something they did, or that happened, on another day, with that day as its '
+      + 'record\'s `day`. That call also closes what it records as done');
     expect(change.line).toContain('- Learn guitar {"collection":"asset","id":"a1"}');
     open.end('s1', change.closing, ['episode.record']);
     // Approved (or refused): nothing waits, so a thank-you carries nothing.
@@ -105,7 +134,7 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     expect(answer.line).toBe('\n[If this tells you how the day of their notice “Your day · Sat 7 Nov” went (2026-11-07), and you record it: one '
       + 'episode.record call with day 2026-11-07, each item done or skipped in their words with its ref, anything else they did as a record of its own with no item, '
       + 'nothing for one they said to leave out; '
-      + 'that call also ticks off each task recorded as done. Its items, each with its ref:\n- Spanish lesson {"collection":"task","id":"t1"}\n'
+      + 'that call also closes what it records as done (a task, a bill or other commitment, a booking). Its items, each with its ref:\n- Spanish lesson {"collection":"task","id":"t1"}\n'
       + '- Learn guitar {"collection":"asset","id":"a1"}]');
     expect(answer.line).not.toContain('ask once');
     expect(withoutClosingNotes(`I didn't call the plumber, leave it out.${answer.line}`)).toBe('I didn\'t call the plumber, leave it out.');
@@ -161,8 +190,10 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     open.end('s', first.closing, ['episode.record']);
     const note = closingRecordedNote(first.closing!.quote, true);
     expect(note).toBe('\n[The close of their notice “Close the day · Sat 7 Nov”, about 2026-11-07, is recorded: do not record that day '
-      + 'again, only something new they tell you of it. When they say they are done with a pursuit they reached, end it with '
-      + 'work.update and `ended_as` (`reached`), sent alone; reaching its target alone does not end it.]');
+      // 2026-12-25 (D-343 §10.66) — nor is something they now want left out of it a second record.
+      + 'again, only something new they tell you of it, or one they now want left out (`left_out`). When they say they are done with a pursuit '
+      + 'they reached, end it with '
+      + `work.update and \`ended_as\` (\`reached\`), sent alone; reaching its target alone does not end it. ${NEXT_TARGET}]`);
     // A turn that carries on after an approval: no ending until they said they are done with it (live: ended unasked, 4 of
     //   17). 2026-12-11 (D-342 §56 slice 2) — done with it, not reached it: reaching a target ends nothing.
     const carried = closingRecordedNote(first.closing!.quote, false);
@@ -215,6 +246,8 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     expect((await open.begin('s', 'Yes, that was the whole course.', '2026-11-07', itemsWith)).statements).toEqual({ ...close, recorded: true });
     expect((await open.begin('s', 'Approved: Change a thing you own.', '2026-11-07', itemsWith, true)).statements).toEqual(close);
     expect((await open.begin('s', 'Thanks!', '2026-11-07', itemsWith)).statements).toEqual({ ...close, recorded: true });
+    // 2026-12-24 (D-347 §18) — the turn after another of the evening's yeses, which holds no record: the day's is made.
+    expect((await open.begin('s', 'Approved: Move the plumber.', '2026-11-07', itemsWith, true, false)).statements).toEqual({ ...close, recorded: true });
     // Past its follow-ups, the message that ends it is the close's last; the next is no close's.
     expect(await open.begin('s', 'Anything else on today?', '2026-11-07', itemsWith)).toEqual({ line: '', statements: { ...close, recorded: true } });
     expect(await open.begin('s', 'And tomorrow?', '2026-11-07', itemsWith)).toEqual({ line: '' });
@@ -225,6 +258,9 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
       .toEqual({ line: '', statements: { from: mark, quote: plain.closing!.quote, recorded: true } });
     // Its record refused, the day not recorded: it holds nothing, and nothing is taken.
     recorded = false;
+    const other = await open.begin('s5', evening, '2026-11-07', itemsWith);
+    open.end('s5', withStatementsMark(other.closing, mark), ['episode.record']);
+    expect((await open.begin('s5', 'Approved: Move the plumber.', '2026-11-07', itemsWith, true, false)).statements).toEqual({ from: mark, quote: other.closing!.quote });
     const refused = await open.begin('s3', evening, '2026-11-07', itemsWith);
     open.end('s3', withStatementsMark(refused.closing, mark), ['episode.record']);
     expect(await open.begin('s3', 'Why not?', '2026-11-07', itemsWith)).toEqual({ line: '' });
@@ -369,7 +405,7 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     const carried = await open.begin('s1', approved, '2026-11-07', itemsOf, true);
     // The words as replayed, in their place: after "record nothing until they answer", before what an answer brings.
     expect(carried.line).toContain('ask once about the ones they left out (did they do it, skip it, or should it be left out?) '
-      + 'and record nothing until they answer. Answering an approval does not answer your question: if you asked it and they '
+      + `and record nothing until they answer. ${OTHER_ITEM}Answering an approval does not answer your question: if you asked it and they `
       + 'have only answered approvals since, record nothing yet. When they answer, record without asking again, leaving out '
       + 'any item they still did not mention.');
     open.end('s1', carried.closing, []);
@@ -385,7 +421,25 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     expect(closingDayNote(days, items)).not.toContain(notAnAnswer);
     const raced = { title: 'Run a half marathon', ref: { collection: 'asset', id: 'p1' }, past_date: '2026-11-01' };
     expect(closingContinuedNote(days, [raced], true)).toContain('and how that pursuit went and record nothing until they answer. '
-      + `${notAnAnswer}:`);
+      + `${OTHER_ITEM}${notAnAnswer}:`);
+  });
+  // 2026-12-16 (D-342 §82; the owner: "do redundant-question fix and commit") — told "I played at the New Year concert at
+  //   Mum's today … That's the concert milestone done.", the turn after the milestone's yes asked whether they went to the
+  //   concert ("They are distinct items."). The ask-once step says an item named in words said of another is mentioned;
+  //   once asked, the steps ask nothing, and say nothing of it.
+  it('tells the ask-once step that an item named in words said of another is mentioned, and no step after the ask (D-342 §82)', () => {
+    const day = { title: 'Close the day · Sat 2 Jan', from: '2027-01-02', to: '2027-01-02' };
+    const items = [
+      { title: 'Big shop', ref: { collection: 'calendar', id: 'c1' } },
+      { title: 'New Year concert at Mum\'s', ref: { collection: 'calendar', id: 'c2' } },
+    ];
+    expect(closingDayNote(day, items)).toContain(`and record nothing until they answer. ${OTHER_ITEM}When they answer`);
+    expect(closingContinuedNote(day, items, true)).toContain(`and record nothing until they answer. ${OTHER_ITEM}Answering an approval`);
+    // The sentence's opening, from the same constant: a fragment typed apart from it passes whatever the step says.
+    const opening = OTHER_ITEM.slice(0, 30);
+    expect(opening).toBe('An item they name is mentioned');
+    expect(closingContinuedNote(day, items, false)).not.toContain(opening);
+    expect(closingFollowUpNote(day, items)).not.toContain(opening);
   });
   // 2026-12-13 (D-342 §77; the owner: "do #3") — the §75 season W: after the yes to the half marathon's 15 km and the yes
   //   to letting Spanish go, the turns after listed the half marathon at 12 km and Spanish as worked toward, the items read
@@ -441,6 +495,11 @@ describe('D-343 (the owner, 2026-11-14; ruling 24, 2026-11-30) — ask once abou
     expect(closingToolNames([held, notYet, { tool_name: 'episode.record', status: 'error', reason: 'invalid_args' }])).toEqual(['work.update']);
     expect(closingToolNames([{ tool_name: 'episode.record', status: 'error', reason: 'awaiting_approval' }])).toEqual(['episode.record']);
     expect(closingToolNames([{ tool_name: 'episode.record', status: 'ok' }])).toEqual(['episode.record']);
+    // 2026-12-25 (D-343 §10.66) — nor one that only takes something off the day: the evening is still to record.
+    const leave = { left_out: [{ title: 'Swim' }] };
+    for (const [args, names] of [[leave, []], [{ ...leave, records: [] }, []], [{ ...leave, records: [{ title: 'Ran 5 km', outcome: 'done' }] }, ['episode.record']]] as const) {
+      expect(closingToolNames([{ tool_name: 'episode.record', status: 'error', reason: 'awaiting_approval', args }])).toEqual(names);
+    }
     const open = createOpenClosings(() => 0, async () => false);
     const first = await open.begin('s1', evening, '2026-11-07', itemsOf);
     open.end('s1', first.closing, closingToolNames([held, notYet]));
@@ -482,18 +541,22 @@ describe('D-343 slice 3 — the day a quoted notice closes', () => {
       '\n[This replies to their notice “Agenda · Sat 7 Nov”, about 2026-11-07. If the message tells you how that day went, close it:\n'
       + '1. Read the day with situation.query (time 2026-11-07) for each item\'s ref.\n'
       + '2. If they did not mention every item on the notice, ask once about the ones they left out (did they do it, skip it, or should it be left out?) '
-      + 'and record nothing until they answer. When they answer, record without asking again, leaving out any item they still did not mention.\n'
+      + `and record nothing until they answer. ${OTHER_ITEM}When they answer, record without asking again, leaving out any item they still did not mention.\n`
       + '3. Then record the day in one episode.record call with day 2026-11-07: each item done or skipped, in their words without "did" or "didn\'t" (the outcome says it), with its ref; '
-      + 'anything else they did, with no item; nothing for an item they said to leave out or did not mention, '
-      + 'but a pursuit among the items they said nothing of goes in `left_out`, by its ref; their other pursuits were not asked about and never go in `left_out`, though what they said of one is still recorded, citing it. '
-      + 'Something they say they did on another day ("I ran the race on Sunday") goes in that call too, with that day as its record\'s `day`. That record is not one of 2026-11-07: what they said of the item today still goes in, done or skipped ("no run today" is skipped), or the item goes in `left_out`. Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`; a pursuit they are letting go is ended, not said no to: what they did not do for it that day is `skipped`, with why they let it go as that record\'s `reason`; when they say why they skipped something or said no, keep it as its record\'s `reason`, in their words ("no time today"). When they skip or say no to a pursuit\'s step and give no reason, you may ask once, in a few words, whether there is anything to know for next time; never ask twice, and record it as they said it.\n'
-      + '4. That call also ticks off each task recorded as done: do not call work.update for it.\n'
+      + 'anything else they did, with no item, and as the `reason` of what it kept them from; how they felt or how the day went is never a record of its own; nothing for an item they said to leave out or did not mention, '
+      + 'but a pursuit among the items they said nothing of, or said to leave out, goes in `left_out`, by its ref; '
+      + 'their other pursuits were not asked about and never go in `left_out`, though what they said of one is still recorded, citing it. '
+      + 'Something they say they did, or that happened, on another day ("I ran the race on Sunday", "I heard back from '
+      + 'the club on Thursday") goes in that call too, with that day as its record\'s `day`. '
+      + 'That record is not one of 2026-11-07: what they said of the item today still goes in, done or skipped ("no run today" is skipped), or the item goes in `left_out`. Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`, and so is one of their pursuits they put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), with `until`; a pursuit they are letting go is ended, not said no to: what they did not do for it that day is `skipped`, with why they let it go as that record\'s `reason`;'
+      + ' when they say why they skipped something or said no, keep the cause they give as its record\'s `reason`, in their words ("no time today"), not their no itself, also when the cause is something else they did that day, and for a no until a date, why it lasts until then. When they skip or say no to a pursuit\'s step and give no reason, you may ask once, in a few words, whether there is anything to know for next time; never ask twice, and record it as they said it.\n'
+      + `4. ${CLOSES}\n`
       + '5. A record of an item that served one of their pursuits (a class for a language they are learning, a parkrun for a running pursuit) also gives that pursuit\'s ref as `pursuit`.\n'
       + '6. If they say a number that takes a pursuit past its progress (a new best, "13 km, my longest"; "finished unit 7"; a level reached), '
       + 'also update it with work.update in this turn, without waiting for the record: its `readings` ({"progress": {"value": …, "unit": …}}) '
       + 'set to the number they said, and its `attributes.where_i_am`. Only a number they said, never one you work out: a run is not '
-      + 'added to a pursuit\'s distance, and a lesson is not a unit finished.\n'
-      + '7. Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply.\n'
+      + 'added to a pursuit\'s distance, and a lesson is not a unit finished.' + WHERE_THEY_STAND + MILESTONE_DATE + '\n'
+      + `7. Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply. ${NEXT_TARGET}\n`
       + '8. When they say they are letting a pursuit go, or are done with one they reached, end it with work.update and `ended_as` (`let_go` or `reached`), '
       + 'sent alone: they approve it before it ends.\n'
       + '9. Say what you recorded.]');
@@ -501,7 +564,7 @@ describe('D-343 slice 3 — the day a quoted notice closes', () => {
     expect(several).toContain('about 2026-11-06 to 2026-11-08. If the message tells you how those days went, close each:');
     expect(several).toContain('3. Then record each day in one episode.record call per day (ask which day if they do not say)');
     // D-342 §73: a pursuit let go is skipped that day, not said no to, in a close of several days too.
-    expect(several).toContain('is `said_no`, not `skipped`; a pursuit they are letting go is ended, not said no to: what they did not do '
+    expect(several).toContain('is `said_no`, not `skipped`, and so is one of their pursuits they put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), with `until`; a pursuit they are letting go is ended, not said no to: what they did not do '
       + 'for it that day is `skipped`, with why they let it go as that record\'s `reason`; when they say why');
   });
   it('lists the day’s items with their refs when the host can read them, and the model reads none itself', async () => {
@@ -513,18 +576,22 @@ describe('D-343 slice 3 — the day a quoted notice closes', () => {
       + '- Run 5 km {"collection":"task","id":"t1"}\n- Reminder in Yours {"collection":"asset","id":"a1","field":"rules.renew"}\n'
       + 'If the message tells you how that day went, close it:\n'
       + '1. If they did not mention every item above, ask once about the ones they left out (did they do it, skip it, or should it be left out?) '
-      + 'and record nothing until they answer. When they answer, record without asking again, leaving out any item they still did not mention.\n'
+      + `and record nothing until they answer. ${OTHER_ITEM}When they answer, record without asking again, leaving out any item they still did not mention.\n`
       + '2. Then record the day in one episode.record call with day 2026-11-07: each item done or skipped, in their words without "did" or "didn\'t" (the outcome says it), with its ref above; '
-      + 'anything else they did, with no item; nothing for an item they said to leave out or did not mention, '
-      + 'but a pursuit among the items they said nothing of goes in `left_out`, by its ref; their other pursuits were not asked about and never go in `left_out`, though what they said of one is still recorded, citing it. '
-      + 'Something they say they did on another day ("I ran the race on Sunday") goes in that call too, with that day as its record\'s `day`. That record is not one of 2026-11-07: what they said of the item today still goes in, done or skipped ("no run today" is skipped), or the item goes in `left_out`. Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`; a pursuit they are letting go is ended, not said no to: what they did not do for it that day is `skipped`, with why they let it go as that record\'s `reason`; when they say why they skipped something or said no, keep it as its record\'s `reason`, in their words ("no time today"). When they skip or say no to a pursuit\'s step and give no reason, you may ask once, in a few words, whether there is anything to know for next time; never ask twice, and record it as they said it.\n'
-      + '3. That call also ticks off each task recorded as done: do not call work.update for it.\n'
+      + 'anything else they did, with no item, and as the `reason` of what it kept them from; how they felt or how the day went is never a record of its own; nothing for an item they said to leave out or did not mention, '
+      + 'but a pursuit among the items they said nothing of, or said to leave out, goes in `left_out`, by its ref; '
+      + 'their other pursuits were not asked about and never go in `left_out`, though what they said of one is still recorded, citing it. '
+      + 'Something they say they did, or that happened, on another day ("I ran the race on Sunday", "I heard back from '
+      + 'the club on Thursday") goes in that call too, with that day as its record\'s `day`. '
+      + 'That record is not one of 2026-11-07: what they said of the item today still goes in, done or skipped ("no run today" is skipped), or the item goes in `left_out`. Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`, and so is one of their pursuits they put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), with `until`; a pursuit they are letting go is ended, not said no to: what they did not do for it that day is `skipped`, with why they let it go as that record\'s `reason`;'
+      + ' when they say why they skipped something or said no, keep the cause they give as its record\'s `reason`, in their words ("no time today"), not their no itself, also when the cause is something else they did that day, and for a no until a date, why it lasts until then. When they skip or say no to a pursuit\'s step and give no reason, you may ask once, in a few words, whether there is anything to know for next time; never ask twice, and record it as they said it.\n'
+      + `3. ${CLOSES}\n`
       + '4. A record of an item that served one of their pursuits (a class for a language they are learning, a parkrun for a running pursuit) also gives that pursuit\'s ref as `pursuit`.\n'
       + '5. If they say a number that takes a pursuit past its progress (a new best, "13 km, my longest"; "finished unit 7"; a level reached), '
       + 'also update it with work.update in this turn, without waiting for the record: its `readings` ({"progress": {"value": …, "unit": …}}) '
       + 'set to the number they said, and its `attributes.where_i_am`. Only a number they said, never one you work out: a run is not '
-      + 'added to a pursuit\'s distance, and a lesson is not a unit finished.\n'
-      + '6. Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply.\n'
+      + 'added to a pursuit\'s distance, and a lesson is not a unit finished.' + WHERE_THEY_STAND + MILESTONE_DATE + '\n'
+      + `6. Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply. ${NEXT_TARGET}\n`
       + '7. When they say they are letting a pursuit go, or are done with one they reached, end it with work.update and `ended_as` (`let_go` or `reached`), '
       + 'sent alone: they approve it before it ends.\n'
       + '8. Say what you recorded.]');
@@ -580,7 +647,7 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 const fixture = (situation?: { read: (raw: unknown, source: unknown) => Promise<unknown>; isPrivate: (item: { ref: { id: string } }) => boolean;
   eveningPursuits?: (source: unknown) => Array<{ title: string; ref: { collection: string; id: string }; private: boolean }>;
   closingPursuits?: (source: unknown, day?: string) => Array<{ title: string; ref: { collection: string; id: string }; private: boolean; evening: boolean; progress?: string;
-    past_date?: string; has_target?: true }>;
+    past_date?: string; has_target?: true; milestone_of?: { name: string; private: boolean }; date_asked?: string }>;
   closingTasks?: (source: unknown, day?: string) => Array<{ title: string; ref: { collection: string; id: string }; private: boolean; due?: string }>;
   /** 2026-12-13 (D-342 §77) — how a pursuit the close listed was ended, once the read no longer lists it. */
   endedPursuits?: (source: unknown, ids: readonly string[]) => Array<{ ref: { collection: string; id: string }; ended_as: 'reached' | 'let_go' }>;
@@ -635,6 +702,8 @@ const fixture = (situation?: { read: (raw: unknown, source: unknown) => Promise<
           ...(name === 'work.create' ? { awaiting_plan_id: 'p-task' } : {}) }
         : { ok: true, result: {} }, subscribeRefresh: () => () => {} },
     executeAiCall: async (_tool, args) => {
+      // 2026-12-24 (D-347 §18) — what was said on a day now recorded, read once for what still matters: nothing does here.
+      if (String(args['llm.system_prompt']) === RECORDED_DAY_INSTRUCTION) return { body: { keep: [] } as unknown as AIOutput };
       attempts += 1;
       const failure = failing?.(attempts);
       if (failure !== undefined) throw failure;
@@ -786,7 +855,8 @@ describe('D-343 slice 3 — a reply to the Agenda carries how to close its day',
       read: async (raw, source) => {
         reads.push({ raw, source });
         return { clusters: [{ items: [item('task', 't1', 'Run 5 km'), item('asset', 'a1', 'Renew passport · Passport', 'asset_rule'),
-          item('asset', 's1', 'Battery low · Hall alarm', 'asset_state')] }, { items: [item('task', 't1', 'Run 5 km')] }], omitted: 0, ambiguous: [] };
+          item('asset', 's1', 'Battery low · Hall alarm', 'asset_state'), item('asset', 'd1', 'Due back from Sam · Cordless drill', 'asset_loan')] },
+        { items: [item('task', 't1', 'Run 5 km')] }], omitted: 0, ambiguous: [] };
       },
       isPrivate: (value) => value.ref.id === 'a1',
     });
@@ -798,6 +868,50 @@ describe('D-343 slice 3 — a reply to the Agenda carries how to close its day',
     expect(f.notes(0)).toContain('Its items, each with its ref:\n- Run 5 km {"collection":"task","id":"t1"}\n'
       + '- Reminder in Yours {"collection":"asset","id":"a1"}\nIf the message tells you how that day went');
     expect(f.notes(0)).not.toContain('Battery low');
+    // 2026-12-25 — nor a lent thing's return: no tool of the model's records one, so "he brought it back" would seem written down.
+    expect(f.notes(0)).not.toContain('Cordless drill');
+  });
+  // 2026-12-21 (D-343 §10.52; case 1's part 2, check-in 33: "what became of the Big shop and the Interview with the
+  //   centre — done, skipped, or should they be left out?", five days before the interview, recorded done) — what a
+  //   reminder brought into the day's read ahead of its day is not the day's, as the notice leaves it off.
+  it('leaves off what the read holds for a later day, keeping the day\'s, the overdue and the untimed', async () => {
+    const at = (iso: string) => ({ value: { from: Date.parse(iso), to: Date.parse(iso) } });
+    const task = (id: string, title: string, more: object = {}) => ({ ref: { collection: 'task', id }, kind: 'task',
+      what: { value: title }, ...more });
+    const read = async () => ({ clusters: [{ items: [
+      { ref: { collection: 'calendar', id: 'c1' }, kind: 'calendar', what: { value: 'Run 5 km' },
+        when: at('2026-11-06T12:00:00Z') },
+      // A one-off occasion five days on: it reminds a week ahead, so the day's read has held it since the 4th.
+      { ref: { collection: 'occasion', id: 'o1', field: 'rules.date' }, kind: 'occasion',
+        what: { value: 'Interview with the centre' }, when: at('2026-11-11T19:00:00Z') },
+      task('t1', 'Renew the car tax', { when: at('2026-11-04T14:00:00Z') }),
+      // Due on the 7th: its day starts at UTC's midnight, which in New York is still the 6th.
+      task('t3', 'Book the boiler service', { when_day: '2026-11-07', when: at('2026-11-07T00:00:00Z') }),
+      task('t2', 'Ring Mam'),
+    ] }], omitted: 0, ambiguous: [] });
+    const closingTasks = () => [
+      { title: 'Book the boiler service', ref: { collection: 'task', id: 't3' }, private: false, due: '2026-11-07' }];
+    const zone = { recorded: () => false, timeZone: 'America/New_York' };
+    const f = fixture({ read, isPrivate: () => false, closingTasks }, undefined, zone);
+    const evening = await f.notify({ title: 'Close the day · Fri 6 Nov',
+      text: '07:00 Run 5 km\n\nReply to this with what you did.' });
+    await f.send('Ran it.', 'closing', evening.id);
+    await f.settled(1);
+    expect(f.notes(0)).toContain('Its items, each with its ref:\n- Run 5 km {"collection":"calendar","id":"c1"}\n'
+      + '- Renew the car tax {"collection":"task","id":"t1"}\n- Ring Mam {"collection":"task","id":"t2"}\n'
+      // A task it leaves off is one the close may still cite, done early (§10.43).
+      + 'Not asked about, but cite one as done when they say they did it — their open tasks due another day or with no '
+      + 'date, each with its ref:\n- Book the boiler service {"collection":"task","id":"t3"} (due 2026-11-07)\n'
+      + 'If the message tells you how that day went');
+    expect(f.notes(0)).not.toContain('Interview with the centre');
+    // A notice that lists its reminders keeps them: they are answered apart.
+    const g = fixture({ read, isPrivate: () => false }, undefined, zone);
+    const day = await g.notify({ title: 'Agenda · Fri 6 Nov',
+      text: '07:00 Run 5 km\n\nReminders\n1. Interview with the centre' });
+    await g.send('Ran it.', 'closing', day.id);
+    await g.settled(1);
+    expect(g.notes(0)).toContain(
+      '- Interview with the centre {"collection":"occasion","id":"o1","field":"rules.date"}\n');
   });
   it('reads every day of a weekly Agenda, and leaves a week it finds empty to the model', async () => {
     const reads: unknown[] = [];
@@ -850,6 +964,107 @@ describe('D-343 slice 3 — a reply to the Agenda carries how to close its day',
       + '- Run a marathon {"collection":"asset","id":"p2"}\nIf the message tells you how that day went');
     expect(titles).toEqual(['Close the day · Fri 6 Nov']);
   });
+  // 2026-12-15 (D-342 §80; the owner: "go with #1") — a milestone whose date has come is listed as one, by the pursuit it is
+  //   a milestone of, and ended as reached on the owner's word: the pursuits demo's third year recorded "That's the
+  //   Christmas milestone done." as the day's outcome for the milestone, and never ended it.
+  it('lists a milestone by its pursuit and has it ended as reached on their word, that pursuit going on (D-342 §80)', async () => {
+    const closingPursuits = vi.fn((_source: unknown, _day?: string) => [
+      { title: 'Play the piano again', ref: { collection: 'asset', id: 'p1' }, private: false, evening: true },
+      { title: 'Carols for the family', ref: { collection: 'asset', id: 'm1' }, private: false, evening: true, past_date: '2026-11-07',
+        milestone_of: { name: 'Play the piano again', private: false } },
+      { title: 'Play at the recital', ref: { collection: 'asset', id: 'm2' }, private: false, evening: true, past_date: '2026-11-07',
+        milestone_of: { name: 'Learn the violin', private: true } },
+      { title: 'Sing at the wedding', ref: { collection: 'asset', id: 'm3' }, private: true, evening: true, past_date: '2026-11-07',
+        milestone_of: { name: 'Learn to sing', private: false } }]);
+    const f = fixture({ read: async () => ({ clusters: [], omitted: 0, ambiguous: [] }), isPrivate: () => false, closingPursuits });
+    const evening = await f.notify({ title: 'Close the day · Sat 7 Nov', text: 'Pursuits: Play the piano again\n\nReply to this with what you did.' });
+    await f.send('Played the carols after dinner. That\'s the carols milestone done.', 'closing', evening.id);
+    await f.settled(1);
+    const note = f.notes(0);
+    expect(note).toContain('- Carols for the family {"collection":"asset","id":"m1"} (a milestone of Play the piano again) (its target date, 2026-11-07, has come)');
+    expect(note).toContain('A milestone (marked "a milestone of" its pursuit) is a checkpoint on that pursuit\'s path, not a pursuit to keep on with: '
+      + 'for it, saying they reached it or did it ("done" says so too) is saying they are done with it, so end the milestone first, as reached');
+    expect(note).toContain('The pursuit it is a milestone of goes on: never end it, or ask whether to, because a milestone of it was reached.');
+    // A private pursuit the close does not name stays unnamed, as its own line does, and so does a private milestone's.
+    expect(note).toContain('- Play at the recital {"collection":"asset","id":"m2"} (a milestone of Pursuit in Yours)');
+    expect(note).toContain('- Pursuit in Yours {"collection":"asset","id":"m3"} (a milestone of Pursuit in Yours)');
+    expect(note).not.toContain('Learn the violin');
+    expect(note).not.toContain('Learn to sing');
+    // Every note of the close says it while the milestone is listed; a dated pursuit that is no milestone, or a milestone whose
+    //   date is still to come, gets no such step.
+    const day = { title: 'Close the day · Sat 7 Nov', from: '2026-11-07', to: '2026-11-07' };
+    const carols = { title: 'Carols for the family', ref: { collection: 'asset', id: 'm1' }, past_date: '2026-11-07', milestone_of: 'Play the piano again' };
+    for (const text of [closingDayNote(day, [carols]), closingFollowUpNote(day, [carols]), closingContinuedNote(day, [carols], true),
+      closingContinuedNote(day, [carols], false)]) expect(text).toContain('A milestone (marked "a milestone of" its pursuit)');
+    const raced = { title: 'Run a half marathon', ref: { collection: 'asset', id: 'p9' }, past_date: '2026-11-07' };
+    const ahead = { title: 'Carols for the family', ref: { collection: 'asset', id: 'm1' }, milestone_of: 'Play the piano again' };
+    expect(closingDayNote(day, [raced])).not.toContain('A milestone (marked');
+    expect(closingDayNote(day, [ahead])).not.toContain('is a checkpoint on that pursuit\'s path');
+    expect(closingDayNote(day, [ahead])).toContain('- Carols for the family {"collection":"asset","id":"m1"} (a milestone of Play the piano again)\n');
+  });
+  // 2026-12-25 (D-342 §107) — and one reached before its date: the pursuits demo's hundred hours, nine weeks early, were
+  //   noted in the pursuit's where I am and the milestone stayed ahead.
+  it('has a milestone reached before its date ended as reached too, also one it only cites, in every note of the close (D-342 §107)', () => {
+    const day = { title: 'Close the day · Sat 7 Nov', from: '2026-11-07', to: '2026-11-07' };
+    const piano = { title: 'Play the piano again', ref: { collection: 'asset', id: 'p1' } };
+    const carols = { title: 'Carols for the family', ref: { collection: 'asset', id: 'm1' }, milestone_of: 'Play the piano again' };
+    const notes = (items: ClosingItem[]): string[] => [closingDayNote(day, items), closingFollowUpNote(day, items),
+      closingContinuedNote(day, items, true), closingContinuedNote(day, items, false)];
+    const cited = (item: ClosingItem): ClosingItem[] => Object.assign([piano], { cite_only: [item] });
+    for (const text of [...notes([piano, carols]), ...notes(cited(carols))]) {
+      const step = text.split('\n').find((line) => line.includes('letting a pursuit go, or are done with one they reached'));
+      expect(step?.endsWith(`they approve it before it ends.${MILESTONE_AHEAD_STEP}`)).toBe(true);
+    }
+    // Not with no milestone listed, nor for one whose date has come (§80 says it) or one ended while the close was open.
+    for (const text of [...notes([piano]), ...notes([piano, { ...carols, past_date: '2026-11-07' }]),
+      ...notes(cited({ ...carols, ended: 'reached' }))]) {
+      expect(text).not.toContain(MILESTONE_AHEAD_STEP);
+    }
+  });
+  // 2026-12-21 (D-342 §93; the owner: "fix the milestone date question too") — one not reached by its date takes a new date
+  //   or is let go: the pursuits demo's case 1 answered "Not yet: climbing the stairs … is still ahead of me." on its day, and
+  //   the close recorded it "as not done yet — still ahead of you" and asked nothing (replayed: 5 of 8 so, 0 of 8 with this).
+  it('asks of a milestone not reached by its date for a new date or to let it go, and proposes one left to it (D-342 §93)', () => {
+    const day = { title: 'Close the day · Sat 7 Nov', from: '2026-11-07', to: '2026-11-07' };
+    const carols = { title: 'Carols for the family', ref: { collection: 'asset', id: 'm1' }, past_date: '2026-11-07', milestone_of: 'Play the piano again' };
+    const said = 'One they have not reached by its date ("not yet", "still ahead") is not one to keep as it is, its date gone: beside the '
+      + 'day\'s record, ask whether to give it a new date or let it go; when they leave the date to you, propose one that fits how they are '
+      + 'getting on, with work.update (`dates`: {"target_on": "YYYY-MM-DD"}), sent alone, for their yes.';
+    for (const text of [closingDayNote(day, [carols]), closingFollowUpNote(day, [carols]), closingContinuedNote(day, [carols], true),
+      closingContinuedNote(day, [carols], false)]) {
+      const step = text.split('\n').find((line) => line.includes('A milestone (marked'));
+      expect(step?.endsWith(said)).toBe(true);
+    }
+    // A dated pursuit that is no milestone keeps its own choices, keeping on with it as it is among them.
+    const raced = { title: 'Run a half marathon', ref: { collection: 'asset', id: 'p9' }, past_date: '2026-11-07' };
+    expect(closingDayNote(day, [raced])).not.toContain('is not one to keep as it is');
+    expect(closingContinuedNote(day, [raced], false)).toContain('keeping on with it as it is');
+  });
+  // 2026-12-16 (D-342 §84 slice 4; the spec: "Two noes running in the every-due-day stretch end it: the close asks once whether
+  //   the date still stands (kept, moved, or let go), and the scale follows the answer.") — the evening notice asks it, once:
+  //   the close marks the date it asked about, among the pursuits it cites, and acts on what the owner says of it.
+  it('marks a date the notice asked whether it still stands, among those it cites, and acts only on what they say of it (D-342 §84 slice 4)', async () => {
+    const closingPursuits = vi.fn((_source: unknown, _day?: string) => [
+      { title: 'Play the piano again', ref: { collection: 'asset', id: 'p1' }, private: false, evening: true },
+      { title: 'Play at Ciara\'s wedding', ref: { collection: 'asset', id: 'm1' }, private: false, evening: false, date_asked: '2026-11-14',
+        milestone_of: { name: 'Play the piano again', private: false } }]);
+    const f = fixture({ read: async () => ({ clusters: [], omitted: 0, ambiguous: [] }), isPrivate: () => false, closingPursuits });
+    const evening = await f.notify({ title: 'Close the day · Sat 7 Nov',
+      text: 'Pursuit: Play the piano again\n\nPlay at Ciara\'s wedding: is Sat 14 Nov still the date?\n\nReply to this with what you did.' });
+    await f.send('Played the Canon twice. The wedding is still on.', 'closing', evening.id);
+    await f.settled(1);
+    const note = f.notes(0);
+    expect(note).toContain('their other pursuits, each with its ref:\n- Play at Ciara\'s wedding {"collection":"asset","id":"m1"} (a milestone of Play the piano again)'
+      + ' (the notice asked whether its date, 2026-11-14, still stands)\n');
+    expect(note).toContain(DATE_STANDS_STEP);
+    // Every note of the close says it while one is marked; none says it without.
+    const day = { title: 'Close the day · Sat 7 Nov', from: '2026-11-07', to: '2026-11-07' };
+    const piano = { title: 'Play the piano again', ref: { collection: 'asset', id: 'p1' } };
+    const asked = Object.assign([piano], { cite_only: [{ title: 'Play at Ciara\'s wedding', ref: { collection: 'asset', id: 'm1' }, date_asked: '2026-11-14' }] });
+    for (const text of [closingDayNote(day, asked), closingFollowUpNote(day, asked), closingContinuedNote(day, asked, true),
+      closingContinuedNote(day, asked, false)]) expect(text).toContain(DATE_STANDS_STEP);
+    expect(closingDayNote(day, [piano])).not.toContain('still stands');
+  });
   it('lists every pursuit at an evening close: the evening ones asked about with their progress, the others to cite (2026-11-30)', async () => {
     // The season drive: a pursuit the chat had just made was recorded with no item every evening, and
     // "Long run, 15 km!" was not seen as past the 13 km the pursuit stood at.
@@ -884,6 +1099,39 @@ describe('D-343 slice 3 — a reply to the Agenda carries how to close its day',
     expect(f.notes(1)).toContain('their other pursuits, each with its ref:\n- Meditate ten minutes a day {"collection":"asset","id":"p2"}');
     expect(f.notes(1)).toContain('- Run a half marathon {"collection":"asset","id":"p1"} (progress 13 km; where I am: Longest run so far: 13 km)');
   });
+  // 2026-12-22 (D-343 §10.54; the owner chose "Both") — case 1's year 2, 22 April: "At 09:00, as this
+  //   morning said, I asked my tutor … for a reference", the degree application's step, was recorded under
+  //   Work that helps people, the day's other pursuit: the close listed the application to cite with nothing
+  //   of the step that morning gave it.
+  it('gives beside a pursuit the step this morning gave it, asked about or cited, and cites it past the cap',
+    async () => {
+      const pursuit = (id: string, title: string, evening: boolean, more: Record<string, unknown> = {}) => ({ title,
+        ref: { collection: 'asset', id }, private: false, evening, ...more });
+      const closingPursuits = vi.fn((_source: unknown, _day?: string) => [
+        pursuit('p-climb', 'Get back into climbing', true, { morning_step: '12:30 — Climbing, gently: an easy hour' }),
+        pursuit('p-work', 'Work that helps people', true, { morning_step: 'at 21:00: read the week\'s chapter' }),
+        ...Array.from({ length: 12 }, (_, n) => pursuit(`p-${String(n)}`, `Other pursuit ${String(n + 1)}`, false)),
+        pursuit('p-deg', 'Zz the degree application', false, { progress: 'target date 2028-04-30, asked about then',
+          morning_step: 'at 09:00: email your tutor for the reference' }),
+        pursuit('p-sv', 'Learn Swedish', false, { private: true, morning_step: 'at 18:00: one Swedish lesson' })]);
+      const f = fixture({ read: async () => ({ clusters: [], omitted: 0, ambiguous: [] }), isPrivate: () => false,
+        closingPursuits });
+      const evening = await f.notify({ title: 'Close the day · Sat 7 Nov', text: 'Pursuits: Get back into climbing '
+        + 'and Work that helps people\n\nReply to this with what you did.' });
+      await f.send('At 09:00, as this morning said, I asked my tutor for a reference.', 'closing', evening.id);
+      await f.settled(1);
+      const note = f.notes(0);
+      expect(note).toContain('- Get back into climbing {"collection":"asset","id":"p-climb"} (this morning\'s '
+        + 'step: 12:30 — Climbing, gently: an easy hour)\n- Work that helps people {"collection":"asset",'
+        + '"id":"p-work"} (this morning\'s step at 21:00: read the week\'s chapter)');
+      // Cited, after its progress; kept past the twelve to cite, the last of the others giving it room.
+      expect(note).toContain('- Zz the degree application {"collection":"asset","id":"p-deg"} (target date '
+        + '2028-04-30, asked about then) (this morning\'s step at 09:00: email your tutor for the reference)');
+      expect(note).toContain('- Other pursuit 11 {"collection":"asset","id":"p-10"}');
+      expect(note).not.toContain('Other pursuit 12');
+      // A private one the close does not name keeps its step out, as its name.
+      expect(note).not.toContain('one Swedish lesson');
+    });
   // 2026-12-13 (D-342 §77; the owner: "do #3") — the §75 season W's evening: after the yes to the half marathon's 15 km and
   //   the yes to letting Spanish go, the answer still listed the half marathon at 12 km and Spanish as worked toward.
   it('lists an evening close\'s items again on the answer as they stand: a pursuit\'s progress now, one ended since marked so', async () => {
@@ -944,6 +1192,65 @@ describe('D-343 slice 3 — a reply to the Agenda carries how to close its day',
     expect(f.notes(1)).toContain('This may answer what you asked about their notice “Close the day · Sat 7 Nov”');
     expect(f.notes(1)).toContain('their open tasks due another day or with no date, each with its ref:\n'
       + '- Listen to a Spanish podcast {"collection":"task","id":"t1"} (due 2026-11-08)\n');
+  });
+  // 2026-12-24 (D-343 §10.61; the owner: "yes go ahead, close bills and bookings too") — "Paid the City Water bill", three
+  //   days before it was due, was recorded with no item, and the bill stayed open.
+  it('lists the bills and other commitments due in the fortnight after, by their day among the tasks, for a record of one kept early to cite', async () => {
+    const at = (iso: string) => ({ value: { from: Date.parse(iso), to: Date.parse(iso) } });
+    const item = (collection: string, id: string, value: string, more: Record<string, unknown> = {}) =>
+      ({ ref: { collection, id }, kind: collection, what: { value }, when: {}, ...more });
+    const rent = item('commitment', 'c0', 'Pay the rent', { when_day: '2026-11-07' });
+    const read = vi.fn(async (raw: unknown) => ({ clusters: [{ items: (raw as { time: unknown }).time === '2026-11-07' ? [rent] : [
+      // The day's own, which its read lists: not again.
+      rent,
+      item('commitment', 'c1', 'Send Anna the signed quote', { when_day: '2026-11-10' }),
+      // With a time and no day of its own, its day on the owner's clock.
+      item('mail_fact', 'm1', 'Bill: City Water', { kind: 'bill', when: at('2026-11-12T23:30:00Z') }),
+      item('commitment', 'c2', 'Pay the clinic', { when_day: '2026-11-11' }),
+      // One that takes place on its day cannot have been done before it, and the tasks are listed already.
+      item('booking', 'b1', 'Haircut', { when: at('2026-11-09T10:00:00Z') }),
+      item('mail_fact', 'm2', 'Reservation: Hotel Lumen', { kind: 'reservation', when: at('2026-11-14T15:00:00Z') }),
+      item('calendar', 'e1', 'Interview with the centre', { when: at('2026-11-10T09:00:00Z') }),
+      item('task', 't1', 'Listen to a Spanish podcast', { when_day: '2026-11-08' })] }], omitted: 0, ambiguous: [] }));
+    const closingTasks = () => [
+      { title: 'Listen to a Spanish podcast', ref: { collection: 'task', id: 't1' }, private: false, due: '2026-11-08' },
+      { title: 'Practise the speech', ref: { collection: 'task', id: 't2' }, private: false, due: '2026-11-12' },
+      { title: 'Renew the gym membership', ref: { collection: 'task', id: 't3' }, private: false }];
+    const f = fixture({ read, isPrivate: (listed: { ref: { id: string } }) => listed.ref.id === 'c2', closingTasks }, undefined, { recorded: () => false, timeZone: 'Europe/Paris' });
+    const evening = await f.notify({ title: 'Close the day · Sat 7 Nov', text: 'Due · Pay the rent\n\nReply to this with what you did.' });
+    await f.send('Paid the rent, and the City Water bill.', 'closing', evening.id);
+    await f.settled(1);
+    expect(read.mock.calls.map(([raw]) => (raw as { time: unknown }).time)).toEqual(['2026-11-07', { first_day: '2026-11-08', last_day: '2026-11-21' }]);
+    expect(f.notes(0)).toContain('Its items, each with its ref:\n- Pay the rent {"collection":"commitment","id":"c0"}\n'
+      + 'Not asked about, but cite one as done when they say they did it — their open tasks, bills and other commitments due another day or with no date, '
+      + 'each with its ref:\n- Listen to a Spanish podcast {"collection":"task","id":"t1"} (due 2026-11-08)\n'
+      + '- Send Anna the signed quote {"collection":"commitment","id":"c1"} (due 2026-11-10)\n'
+      + '- Practise the speech {"collection":"task","id":"t2"} (due 2026-11-12)\n'
+      + '- Bill: City Water {"collection":"mail_fact","id":"m1"} (due 2026-11-13)\n'
+      + '- Renew the gym membership {"collection":"task","id":"t3"}\n'
+      + 'If the message tells you how that day went');
+    // A private one, under another name, could not be matched to anything they say.
+    expect(f.notes(0)).not.toContain('clinic');
+  });
+  it('closes the day all the same when what is due after it cannot be read, and reads nothing ahead for a reply to the Agenda', async () => {
+    const day = { clusters: [{ items: [{ ref: { collection: 'task', id: 't0' }, kind: 'task', what: { value: 'Pay the gas bill' } }] }], omitted: 0, ambiguous: [] };
+    const read = vi.fn(async (raw: unknown) => {
+      if (typeof (raw as { time: unknown }).time !== 'string') throw new Error('the agenda is busy');
+      return day;
+    });
+    const closingTasks = () => [{ title: 'Ring Mam', ref: { collection: 'task', id: 't1' }, private: false }];
+    const f = fixture({ read, isPrivate: () => false, closingTasks });
+    const evening = await f.notify({ title: 'Close the day · Sat 7 Nov', text: 'Due · Pay the gas bill\n\nReply to this with what you did.' });
+    await f.send('Paid the gas bill.', 'closing', evening.id);
+    await f.settled(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(f.notes(0)).toContain('Its items, each with its ref:\n- Pay the gas bill {"collection":"task","id":"t0"}\n'
+      + 'Not asked about, but cite one as done when they say they did it — their open tasks due another day or with no date, each with its ref:\n'
+      + '- Ring Mam {"collection":"task","id":"t1"}\n');
+    const agenda = await f.notify({ title: 'Agenda · Fri 6 Nov', text: 'Due · Pay the gas bill' });
+    await f.send('Paid it.', 'closing-2', agenda.id);
+    await f.settled(2);
+    expect(read.mock.calls.slice(2).map(([raw]) => (raw as { time: unknown }).time)).toEqual(['2026-11-06']);
   });
   it('names a task for a private pursuit when the notice names private items, and lists at most a dozen', async () => {
     const many = Array.from({ length: 20 }, (_, n) => ({ title: `Task ${String(n)}`, ref: { collection: 'task', id: `t${String(n)}` }, private: false,
@@ -1037,6 +1344,18 @@ describe('2026-11-30 (the season drive) — a pursuit\'s progress and the other 
     expect(closingDayNote(quote, Object.assign([], { cite_tasks: [gym] }))).toContain('each with its ref:\n- Renew the gym membership {"collection":"task","id":"t2"}\n');
     expect(closingDayNote(quote, [run])).not.toContain('their open tasks');
   });
+  // 2026-12-24 (D-343 §10.61) — a bill due soon keeps its place by day under the cap; one due after a dozen others has none.
+  it('puts what is due after the day among the tasks by its day, at most a dozen in all', () => {
+    const task = (id: string, due?: string) => ({ title: id, ref: { collection: 'task', id }, ...(due !== undefined ? { due } : {}) });
+    const bill = (id: string, due?: string) => ({ title: id, ref: { collection: 'commitment', id }, ...(due !== undefined ? { due } : {}) });
+    const ids = (items: ReadonlyArray<{ ref: { id: string } }>) => items.map((item) => item.ref.id);
+    expect(ids(withDueAhead([task('a', '2026-11-08'), task('b', '2026-11-10'), task('c')], [bill('x', '2026-11-10'), bill('y', '2026-11-09'), bill('z')])))
+      .toEqual(['a', 'y', 'b', 'x', 'z', 'c']);
+    expect(ids(withDueAhead([], [bill('x', '2026-11-10')]))).toEqual(['x']);
+    const many = Array.from({ length: 12 }, (_, n) => task(`t${String(n)}`, `2026-11-${String(8 + n).padStart(2, '0')}`));
+    expect(ids(withDueAhead(many, [bill('soon', '2026-11-08'), bill('late', '2026-11-20')])))
+      .toEqual(['t0', 'soon', ...Array.from({ length: 10 }, (_, n) => `t${String(n + 1)}`)]);
+  });
   // 2026-12-02 (the year time-lapse) — the half marathon's race came and went, the pursuit active 33 weeks after, and no
   //   evening asked how it went.
   // 2026-12-02 (the owner: "go ahead with all those still open items") — a pursuit's target number (`attributes.target`).
@@ -1122,23 +1441,95 @@ describe('2026-11-30 (the season drive) — a pursuit\'s progress and the other 
     expect(closingDayNote(quote, [done])).not.toContain('reaches the target in the line of');
   });
 
+  // 2026-12-20 (D-342 §92; the owner: "for something simple like 5km … the goal is reachable in a month rather than the set
+  //   5 months … current may not really allow natural early completion?", then "go ahead with the early finish fix too") —
+  //   "Run 5 km without stopping" by a birthday six weeks off, reached, was asked nothing (its line named the date alone).
+  it('asks what next of a number reached before its target date, unless the day is the goal, and tells the turns after its record (D-342 §92)', async () => {
+    const early = { title: 'Run 5 km without stopping', ref: { collection: 'asset', id: 'p5' },
+      progress: 'best 4.1 km, higher is better; target 5 km; target date 2026-12-27, asked about then', early_target: true as const };
+    const step = ' When the number they say reaches the target in the line of Run 5 km without stopping before its target date: '
+      + 'if the pursuit is for an event on that date, such as a race (a marathon, a half marathon, a 10 km), an exam or a show, it is '
+      + 'reached on that day, and a number before then is practice for it: ask nothing of it, as the evening of its date asks how it '
+      + 'went. Otherwise, when that number is what it works toward (5 km without stopping, the last unit of a course, a sum saved), it '
+      + 'is reached early, which does not end the pursuit: also ask, in a few words, what they want next with it: a new target, keeping '
+      + 'on with it as it is, or ending it. End it only when they say they are done with it. Do not ask them whether a pursuit is for '
+      + 'an event: tell it from its name and its line.';
+    for (const note of [closingDayNote(quote, [early, run]), closingFollowUpNote(quote, [early]), closingContinuedNote(quote, [early], true),
+      closingDayNote(quote, Object.assign([run], { cite_only: [early] }))]) expect(note).toContain(step);
+    // After a target's own (§56 slice 2), each naming its own pursuits; the line as the host gives it.
+    const spanish = { title: 'Learn Spanish', ref: { collection: 'asset', id: 'p3' }, progress: 'progress 19 units; target 20 units', has_target: true as const };
+    const both = closingDayNote(quote, [early, spanish]);
+    expect(both.indexOf(step)).toBeGreaterThan(both.indexOf('reaches the target in the line of Learn Spanish, reaching it'));
+    expect(both).toContain(`- Run 5 km without stopping {"collection":"asset","id":"p5"} (${early.progress})`);
+    // None for a close with no such pursuit, nor the tool's steps.
+    for (const note of [closingDayNote(quote, [run, spanish]), closingDayNote(quote), closingToolSteps('2026-11-07')])
+      expect(note).not.toContain('before its target date');
+    // The turns after its record's yes are told what reaching it brings, as a target close's are.
+    const itemsWith = async () => [early];
+    const open = createOpenClosings(() => 0, async () => false, () => true);
+    const first = await open.begin('s', quoting('Close the day · Sat 7 Nov\nPursuit: Run 5 km without stopping\n\nReply to this with what you did.'),
+      '2026-11-07', itemsWith);
+    open.end('s', first.closing, ['episode.record']);
+    expect((await open.begin('s', 'Approved: Record your day.', '2026-11-07', itemsWith, true)).line).toBe(closingRecordedNote(first.closing!.quote, false));
+    expect((await open.begin('s', 'Keep it as it is for now.', '2026-11-07', itemsWith)).line).toBe(closingRecordedNote(first.closing!.quote, true));
+  });
+  // 2026-12-23 (D-343 §10.57; the owner: "Build it, then rerun") — case 1's year 2: "I'm on the autumn training,
+  //   from Tuesday the 3rd of October" went in as the day's chat, and the pursuit's Where I am kept "No idea where
+  //   to start".
+  it('updates Where I am when they say where they now stand, a milestone\'s news on its pursuit (D-343 §10.57)', () => {
+    const career = { title: 'Work that helps people', ref: { collection: 'asset', id: 'p2' },
+      progress: 'where I am: No idea where to start' };
+    for (const note of [closingDayNote(quote, [career, run]), closingFollowUpNote(quote, [career]),
+      closingContinuedNote(quote, [career], true), closingDayNote(quote), closingToolSteps('2026-11-07')]) {
+      expect(note).toContain(WHERE_THEY_STAND);
+      // The progress step's last sentence: after its number and before what is not part of the record.
+      expect(note.indexOf(WHERE_THEY_STAND)).toBeGreaterThan(note.indexOf('and a lesson is not a unit finished.'));
+      expect(note.indexOf(WHERE_THEY_STAND)).toBeLessThan(note.indexOf('Anything else they ask for'));
+      // 2026-12-23 (D-343 §10.58) — and a milestone it leaves out of reach by its date: a date proposed, named.
+      expect(note).toContain(WHERE_THEY_STAND + MILESTONE_DATE);
+    }
+  });
+
+  // 2026-12-20 (D-342 §91; the owner: "fix and build yes") — the pursuits demo's birthday: "Run 5 km without stopping"
+  //   reached on its date, "Next: 10 km, by … 10 June 2028." moved the date alone (told "if they give it a new date, set that
+  //   first"); told the same with its date ahead, flash proposed a new "Run 10 km" pursuit 6 of 6.
+  it('keeps a next target on the pursuit it is for, with its date, in every close and the owner\'s turns after its record (D-342 §91)', () => {
+    const raced = { ...run, past_date: '2026-11-01' };
+    // Every close's steps, whatever its items: the next target may be said of any pursuit, its date come or not.
+    for (const note of [closingDayNote(quote, [raced]), closingDayNote(quote, [run]), closingDayNote(quote),
+      closingFollowUpNote(quote, [raced]), closingContinuedNote(quote, [run], true), closingToolSteps('2026-11-07')]) {
+      expect(note).toContain(`Anything else they ask for (a new pursuit, moving an item) is not part of the record: do it in this turn, as in any reply. ${NEXT_TARGET}`);
+    }
+    // After the record's yes, in a turn the owner opened (what next is often answered there), and only there.
+    expect(closingRecordedNote(quote, true)).toContain(`reaching its target alone does not end it. ${NEXT_TARGET}]`);
+    expect(closingRecordedNote(quote, false)).not.toContain('A next target they give');
+    expect(closingRecordedNote(quote, true, { target: false })).not.toContain('A next target they give');
+    // The date's step offers a new target too, and sets it with its date in one call; a close with no date come says nothing of it.
+    expect(closingDayNote(quote, [raced])).toContain('then whether they want a new target or date, to keep on with it as it is, or to end it');
+    expect(closingDayNote(quote, [raced])).toContain('if they give it a new target or date, set that first, with work.update (`attributes.target` '
+      + 'for a target, `dates`: {"target_on": "YYYY-MM-DD"} for a date, both in the one call when they give both).');
+    expect(closingFollowUpNote(quote, [raced])).toContain('ask in a few words what they want next with it: a new target or date, keeping on');
+    expect(closingDayNote(quote, [run])).not.toContain('a new target or date');
+  });
+
   it('marks a pursuit whose target date has come, asks how it went before the record, once; a note with none says nothing of dates', () => {
     const raced = { ...run, past_date: '2026-11-01' };
     const ask = '1. If they did not mention every item above, or did not say how a pursuit went whose target date has come (marked so), ask once '
       + 'about the ones they left out (did they do it, skip it, or should it be left out?) and how that pursuit went and record nothing until they answer.';
     // 2026-12-11 (D-342 §56 slice 2) — ended first only when they are done with it, not when they reached it.
     const then = 'only once they say they are done with it, or are letting it go (running it or finishing it is not saying so), end it first, with '
-      + 'work.update and `ended_as` (`reached` or `let_go`), sent alone; if they give it a new date, set that first, with work.update (`dates`: '
-      + '{"target_on": "YYYY-MM-DD"}). The day\'s record comes after their yes.';
+      + 'work.update and `ended_as` (`reached` or `let_go`), sent alone; if they give it a new target or date, set that first, with work.update '
+      + '(`attributes.target` for a target, `dates`: {"target_on": "YYYY-MM-DD"} for a date, both in the one call when they give both). '
+      + 'The day\'s record comes after their yes.';
     // Asked with what was left out until they say (live: told only what to do once they had, "No run today" was recorded as
     //   all there was); then the end, or the new date.
     //   2026-12-11 (D-342 §56 slice 2) — how it went and what next, asked together; and what next when they say only how it went.
     const step = 'A pursuit whose target date has come (so marked) is asked about with the ones they left out until they say how it went and what '
-      + 'they want next with it: ask both together, how it went first, in a question of its own ("How did it go?"), then whether they want a new date, '
+      + 'they want next with it: ask both together, how it went first, in a question of its own ("How did it go?"), then whether they want a new target or date, '
       + 'to keep on with it as it is, or to end it '
       + `(its day coming does not end it). Once they say: ${then}`;
     const answered = `A pursuit whose target date has come (so marked): ${then} If they say only how it went, record the day now and, beside it, `
-      + 'ask in a few words what they want next with it: a new date, keeping on with it as it is, or ending it; running it does not end it.';
+      + 'ask in a few words what they want next with it: a new target or date, keeping on with it as it is, or ending it; running it does not end it.';
     expect(closingDayNote(quote, [raced])).toContain('- Run a half marathon {"collection":"asset","id":"p1"} (progress 13 km) (its target date, 2026-11-01, has come)');
     // Asked first, with what was left out: told it as a step after the record (live), the model recorded and never asked.
     expect(closingDayNote(quote, [raced])).toContain(ask);
@@ -1293,12 +1684,14 @@ describe('2026-11-30 (the season drive) — a turn that closes a day waits out a
 //   replies waiting all year (no fold of it was ever stored), and its 48th evening recorded five of those days again. A
 //   close's record, made, holds what its turns said: they leave the waiting list, as a fold's capture would take them.
 describe('2026-12-05 — a close\'s record, made, takes its statements off the waiting list', () => {
-  const recordOf = (day: string) => [{ tool_name: 'episode.record', tier: 1, args: { day, records: [{ title: 'Ran 5 km', outcome: 'done' }] },
-    status: 'ok', result: { recorded: 1 }, started_at: 1, completed_at: 2 }] as never;
+  const recordOf = (day: string, call: Record<string, unknown> = { records: [{ title: 'Ran 5 km', outcome: 'done' }] }) =>
+    [{ tool_name: 'episode.record', tier: 1, args: { day, ...call },
+      status: 'ok', result: { recorded: 1 }, started_at: 1, completed_at: 2 }] as never;
+  const LEAVES = { records: [], left_out: [{ title: 'Swim' }] };
   const evening = { title: 'Close the day · Sat 7 Nov', text: '07:00 Run 5 km\n\nReply to this with what you did.' };
   const waiting = () => peekUnfoldedUserMessages('s');
   /** An owner's note, then the evening's close: its reply and the answer to its question, then the turn after the record's yes. */
-  const close = async (f: ReturnType<typeof fixture>, day: string, before = true, quoted = evening) => {
+  const close = async (f: ReturnType<typeof fixture>, day: string, before = true, quoted = evening, call?: Record<string, unknown>) => {
     __clearUnfoldedUserMessages();
     f.store.setRollingBriefEnabled(true);
     let n = 0;
@@ -1311,7 +1704,7 @@ describe('2026-12-05 — a close\'s record, made, takes its statements off the w
     await f.settled(n += 1);
     expect(waiting()).toHaveLength(n);
     await f.raw.runTurn({ session_id: 's', message: 'Approved: Record your day, Sat 7 Nov.', picker_state: { current: 'self' },
-      held_results: recordOf(day) });
+      held_results: recordOf(day, call) });
   };
 
   // 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — an evening close's record ends its day's
@@ -1359,6 +1752,31 @@ describe('2026-12-05 — a close\'s record, made, takes its statements off the w
     const f = fixture();
     await close(f, '2026-11-01');
     expect(waiting()).toHaveLength(3);
+  });
+
+  // 2026-12-25 (D-343 §10.66) — a call that only takes something off the day is not the evening's record.
+  it('nor does a call that only takes something off the day, and the turn after it still closes the evening', async () => {
+    const f = fixture();
+    await close(f, '2026-11-07', true, evening, LEAVES);
+    expect(waiting()).toHaveLength(3);
+    expect(f.notes(f.callCount() - 1)).toContain('Carry on closing it:');
+    // The day recorded already, what the close was told is held by its records: the turn after the take-off's yes lets it go.
+    const made = fixture(undefined, undefined, { recorded: () => true });
+    __clearUnfoldedUserMessages(); made.store.setRollingBriefEnabled(true);
+    const notice = await made.notify(evening);
+    await made.send('Ran 5 km.', 'closing', notice.id); await made.settled(1);
+    expect(waiting()).toHaveLength(1);
+    await made.raw.runTurn({ session_id: 's', message: 'Approved: Change your day’s record, Sat 7 Nov.', picker_state: { current: 'self' },
+      held_results: recordOf('2026-11-07', LEAVES) });
+    expect(waiting()).toEqual([]);
+  });
+
+  it('a record of the day waits for the owner, not one that only takes something off it, one answered, or another day\'s', () => {
+    const plan = (args: unknown, status = 'proposed', tool = 'episode.record') => ({ tool, args, status });
+    const record = { day: '2026-11-07', records: [{ title: 'Ran 5 km', outcome: 'done' }] };
+    expect(dayRecordWaits([plan({ day: '2026-11-07', ...LEAVES }), plan(record)], '2026-11-07')).toBe(true);
+    for (const other of [plan({ day: '2026-11-07', ...LEAVES }), plan(record, 'cancelled'), plan({ ...record, day: '2026-11-06' }), plan(null),
+      plan(record, 'proposed', 'work.update')]) expect(dayRecordWaits([other], '2026-11-07')).toBe(false);
   });
 
   it('a list it leaves empty records the fold, so a restart does not rebuild what the record holds', async () => {
@@ -1688,6 +2106,13 @@ describe('2026-12-05 — a close\'s record, made, takes its statements off the w
     expect(actedOnActionEntry(held, { plan: plan({ args: { kind: 'task', title: 'Podcast', due_on: '2026-11-13' } }) }).action)
       .toBe('work.create (Add a task) with kind: task, title: Podcast, due_on: 2026-11-13');
     expect(actedOnActionEntry(held, { plan: plan({ args: null }) }).action).toBe(held.words);
+    // 2026-12-16 (D-342 §81) — a milestone's ending as its card names it, by the names the card was given; without them, as
+    //   its arguments say: the turns after the wedding's yes read "work.update (Change a thing you own)".
+    const ending = { kind: 'asset', id: 'm-1', ended_as: 'reached' };
+    expect(actedOnActionEntry(held, { plan: plan({ tool: 'work.update', args: ending, value_labels: { kind: { asset: 'Milestone' } } }) }).action)
+      .toBe('work.update (Mark a milestone reached) with kind: asset, id: m-1, ended_as: reached');
+    expect(actedOnActionEntry(held, { plan: plan({ tool: 'work.update', args: ending }) }).action)
+      .toBe('work.update (Mark a pursuit reached) with kind: asset, id: m-1, ended_as: reached');
     // A write that ran in its own turn needs no card.
     expect(actedOnActionEntry({ words: 'work.update', ended: 'done' })).toEqual({ action: 'work.update', outcome: ACTED_ON_OUTCOME_WORDS.done });
     expect(actedOnActionEntry({ words: 'work.update', ended: 'failed' })).toEqual({ action: 'work.update', outcome: ACTED_ON_OUTCOME_WORDS.failed });
@@ -1789,7 +2214,9 @@ describe('D-343 §10.50 (2026-12-11) — an answer that says nothing of the item
   const items = [{ title: 'Team stand-up', ref: { collection: 'calendar', id: 'c1' } },
     { title: 'Learn Spanish', ref: { collection: 'asset', id: 'a1' } }];
   const CLAUSE = ' (an answer that says nothing of the items you asked about, like "That\'s everything for today", mentions none of them)';
-  const RECORD_STEP = `nothing for an item they said to leave out or did not mention${CLAUSE}, but a pursuit among the items they said nothing of goes in \`left_out\`, by its ref; their other pursuits were not asked about and never go in \`left_out\`, though what they said of one is still recorded, citing it.`;
+  const RECORD_STEP = `nothing for an item they said to leave out or did not mention${CLAUSE}, but a pursuit among the items `
+    + 'they said nothing of, or said to leave out, goes in `left_out`, by its ref; their other pursuits were not '
+    + 'asked about and never go in `left_out`, though what they said of one is still recorded, citing it.';
   it('the answer to the ask, and a turn carrying the close on after it, are told it in the record step', () => {
     expect(closingFollowUpNote(quote, items, false, true)).toContain(RECORD_STEP);
     // A close that ends no day (a reply to the morning's Agenda) and one whose items are not listed are told it too.
@@ -1797,9 +2224,21 @@ describe('D-343 §10.50 (2026-12-11) — an answer that says nothing of the item
     expect(closingFollowUpNote(quote, undefined, false, true)).toContain(RECORD_STEP);
     expect(closingContinuedNote(quote, items, false, [], true)).toContain(RECORD_STEP);
   });
+  // 2026-12-23 (D-343 §10.59) — the record after the ask takes their first reply too: a no until a day it held for the
+  //   record (case 1's Connemara week) was lost when the answer named only a skip.
+  it('records from their first reply as much as the answer, and the days ahead (D-343 §10.59)', () => {
+    const ahead = 'record now, from everything they said about the day and the days ahead, in their first reply as in ';
+    expect(closingFollowUpNote(quote, items, false, true)).toContain(`${ahead}this answer, leaving out any item`);
+    // Carrying on after a held write, the turn has no answer of its own.
+    expect(closingContinuedNote(quote, items, false)).toContain(`${ahead}their answer, leaving out any item`);
+    // The reply to the notice asks first, and its own turn has no first reply before it.
+    expect(closingDayNote(quote, items)).not.toContain('the days ahead');
+    expect(closingContinuedNote(quote, items, true)).not.toContain('the days ahead');
+  });
   it('not as a step of its own: the first step says only not to ask again (said there, it held back a move they asked for)', () => {
-    expect(closingFollowUpNote(quote, items, false, true)).toContain('Close it now:\n1. Do not ask about the items again: record now, '
-      + 'from everything they said about the day, leaving out any item they did not mention.\n2. ');
+    expect(closingFollowUpNote(quote, items, false, true)).toContain('Close it now:\n1. Do not ask about the items '
+      + 'again: record now, from everything they said about the day and the days ahead, in their first reply as in '
+      + 'this answer, leaving out any item they did not mention.\n2. ');
     expect(closingFollowUpNote(quote, items, false, true).split(CLAUSE)).toHaveLength(2);
   });
   it('the reply that asks, a turn carrying on before the ask, a record waiting for its yes, and the tool close are not', () => {
@@ -1836,13 +2275,14 @@ describe('D-342 §78 (2026-12-13) — `left_out` takes only a pursuit the evenin
   });
   it('a record waiting for its yes, proposed again, the same', () => {
     const note = closingFollowUpNote(quote, items, true);
-    expect(note).toContain('a pursuit among the items they said nothing of in `left_out`, by its ref (their other pursuits were not asked '
+    expect(note).toContain('a pursuit among the items they said nothing of, or said to leave out, in `left_out`, '
+      + 'by its ref (their other pursuits were not asked '
       + 'about and never go in it, though what they said of one is still recorded, citing it); ');
     expect(note).toContain(OTHERS);
   });
   it('and the tool, for a record made outside a close', () => {
     const schema = TIER1_TOOL_DESCRIPTORS['episode.record'].arg_schema as { properties: { left_out: { description: string } } };
     expect(schema.properties.left_out.description)
-      .toBe('The pursuits the evening asked about that they said nothing of, each by its `ref`; never one it did not ask about.');
+      .toMatch(/^The pursuits the evening asked about that they said nothing of or said to leave out, each by its `ref`; never one it did not ask about\. And what/u);
   });
 });

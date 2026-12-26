@@ -327,9 +327,19 @@ export const termLiftReason = (term: OpTermId): TermLiftReason | undefined => {
 /** D-410 slice 2 — every reason a declaration makes an op ask each time with nothing standing in: a term's that asks
  *  every time, and a standing tripwire's in a run nobody watches (§3.5; §3.4, 6). Every stand-in and both re-readers of
  *  a stored provenance read this one predicate, so neither reason can be stood in for where the other cannot. */
-export type EveryTimeLiftReason = TermLiftReason | TripwireLiftReason;
+export type EveryTimeLiftReason = TermLiftReason | TripwireLiftReason | ChangedValueLiftReason | MessageGapLiftReason;
 export const isEveryTimeLiftReason = (value: unknown): value is EveryTimeLiftReason =>
-  isTermLiftReason(value) || value === TRIPWIRE_LIFT_REASON;
+  isTermLiftReason(value) || value === TRIPWIRE_LIFT_REASON || value === CHANGED_VALUE_LIFT_REASON || value === MESSAGE_GAP_LIFT_REASON;
+
+/** D-429 §3.2 — an AI left a placeholder in words someone else will receive. Only the owner can send them as they stand. */
+export const MESSAGE_GAP_LIFT_REASON = 'message_gap' as const;
+export type MessageGapLiftReason = typeof MESSAGE_GAP_LIFT_REASON;
+
+/** 2026-12-25 — an automation's write over a value changed since it last wrote it: the owner's correction, most often
+ *  (the server's `changed-since-written.ts`). No declaration makes it ask, the record does; nothing stands in for it
+ *  either, or "Always allow" would put a bill's old amount back over the one the owner set. */
+export const CHANGED_VALUE_LIFT_REASON = 'changed_value' as const;
+export type ChangedValueLiftReason = typeof CHANGED_VALUE_LIFT_REASON;
 
 /** The term this op's declaration makes ask every time, if any: the strictest one. */
 export const termThatAsksEveryTime = (terms: readonly OpTermDeclaration[] | undefined): OpTermId | undefined =>

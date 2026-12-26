@@ -1,4 +1,5 @@
 /** D-322 §25 — account identity and local impact before authorization and save. */
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import type { ManagedOAuthAccountPreview, ManagedOAuthImpactPreview } from '@recued/contracts';
 const escape = (value: string): string => value.replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
@@ -31,7 +32,7 @@ export const renderManagedOAuthImpact = (value?: ManagedOAuthImpactPreview, load
       <p><code>${escape(value.file_source.source_id)}</code></p>
       <ul>${value.file_source.selections.map(selection => `<li>${escape(selection)}</li>`).join('')}</ul>
       <p>${value.file_source.status === 'verified' ? 'Same vendor account and complete metadata listing verified.' : 'The existing source was checked. The selected authentication still needs verification.'}
-        ${value.file_source.file_count} files in the existing source.</p>
+        ${counted(value.file_source.file_count, 'file')} in the existing source.</p>
       <p>Its name, mirrored records, import choices, and sync cursor are kept. Write permissions remain separate.</p>
       ${value.file_source.download ? `<section data-file-download-verification aria-label="Chosen file verification"><h5>Chosen file ${value.file_source.download.mode === 'export' ? 'export' : 'download'}</h5>
         <p>${escape(value.file_source.download.filename)}${value.file_source.download.mode === 'export' ? ' → ' + escape(value.file_source.download.output_filename) : ''}</p>
@@ -41,7 +42,7 @@ export const renderManagedOAuthImpact = (value?: ManagedOAuthImpactPreview, load
           : 'The current authentication passed. The selected authentication still needs this file check.'}</p>
         <p>${value.file_source.download.mode === 'export' ? 'Exports are checked by file and format. Exported bytes can vary between reads. ' : ''}This check covers the chosen file, with a 10 MiB limit.</p></section>`
         : '<p data-file-download-unchecked>Metadata only. File download/export access was not checked.</p>'}
-      <p>Review expires ${escape(new Date(value.file_source.expires_at).toLocaleString())}. If files change, recheck the original source before retrying.</p></section>` : ''}
+      <p>Review expires ${escape(formatClientDateTime(value.file_source.expires_at))}. If files change, recheck the original source before retrying.</p></section>` : ''}
     ${value.connections.length ? `<h5>Local connections and their uses</h5><ul>${rows}</ul>` : '<p>No existing Recued connections share this account.</p>'}
     ${value.warnings.map(warning => `<p class="managed-oauth-note">${escape(warning)}</p>`).join('')}
   </section>`;

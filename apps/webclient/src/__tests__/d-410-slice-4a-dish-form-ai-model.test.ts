@@ -168,7 +168,8 @@ describe('D-410 part 5a — switching on an AI automation asks what it answers (
       ['support', 'Support'], ['sales', 'Sales'], ['booking', 'Booking'], ['per_case', 'Both: its AI picks for each email'],
     ]);
     expect(options.aiPlaybook?.picks[0]?.does).toBe('Each case is support: a problem with something, a bill, a refund,'
-      + ' or how to use something.');
+      + ' or how to use something. A newsletter or a receipt with nothing to answer is closed without a reply, unless it'
+      + ' matters more.');
     expect(options.aiPlaybook?.leadPicks).toEqual(['sales', 'per_case']);
     expect(options.aiPlaybook?.leadNeeds).toEqual([
       { value: 'need', label: 'What they want', ticked: true },

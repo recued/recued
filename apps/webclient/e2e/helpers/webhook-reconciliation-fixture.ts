@@ -52,6 +52,7 @@ export const recipeRecoveryRow = (open: boolean): WebhookIngressView => recovery
   recipes: ['billing-receipts', 'billing-alerts'].map(recipe_id => ({ recipe_id, name: recipe_id,
     consumer_kind: 'local_recipe', armed: true, door: open ? 'open' : 'closed' })),
 });
+export const recoveryRosterRow = (page: Page) => page.locator(`[data-webhook-roster-row="${RECOVERY_INGRESS}"]`);
 export const webhookCard = (page: Page) => page.locator(`[data-recued-webhooks-card="${RECOVERY_INGRESS}"]`);
 export const webhookAction = (page: Page, action: string) => webhookCard(page).locator(`[data-recued-webhooks-action="${action}"]`);
 export const webhookWrites = (page: Page) => page.evaluate(() => window.__webhookRecovery.calls.filter(call => call.method !== 'webhook.ingress.list'));
@@ -116,5 +117,8 @@ export const openWebhookRecovery = async (page: Page, options: {
     registration_modes: [...profile.registration_modes], deduplication: profile.deduplication }], held: options.held ?? [], delivery: options.delivery });
   await page.goto(`${HARNESS_URL}?connection=webhooks&settle_reads=1${options.multipleServers ? '&server_profiles=multiple' : ''}#connections/webhooks`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  if (!options.held?.includes(LIST_WEBHOOKS)) await expect(webhookCard(page)).toBeVisible();
+  if (!options.held?.includes(LIST_WEBHOOKS)) {
+    await recoveryRosterRow(page).click();
+    await expect(webhookCard(page)).toBeVisible();
+  }
 };

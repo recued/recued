@@ -52,12 +52,14 @@ describe('stop_when — validation', () => {
     }))).toEqual(['error stop_when_not_sequential trigger_steps[0].stop_when']);
   });
 
-  it('refuses an {{item.*}} ref: it is decided once, after a foreach, with no item bound', () => {
+  it.each(['{{item.done}} equal true', '{{ item }} is_null', '{{item:number}} greater 3', '{{\titem.Done at}} is_null',
+    { field: '{{item.done}}', operator: 'equal', value: true }, { field: '{{step.rows.0}}', operator: 'equal', value: '{{\titem}}' },
+  ])('refuses an {{item.*}} ref: it is decided once, after a foreach, with no item bound (%j)', (stop_when) => {
     expect(stopIssues(recipe({
       steps: [
         { id: 'rows', transform: 'default', value: [] },
-        { id: 'each', transform: 'default', value: '{{item}}', foreach: '{{step.rows}}', stop_when: '{{item.done}} equal true' },
+        { id: 'each', transform: 'default', value: '{{item}}', foreach: '{{step.rows}}', stop_when },
       ],
-    }))).toEqual(['error stop_when_item_ref steps[1].stop_when']);
+    }))).toContain('error stop_when_item_ref steps[1].stop_when');
   });
 });

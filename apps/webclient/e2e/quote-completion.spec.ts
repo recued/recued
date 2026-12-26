@@ -6,7 +6,8 @@ import { expect,test,type Page } from '@playwright/test';
 import type {} from './harness/quote-signoff-harness.js';
 import { renderApprovalLinkHtml } from '../../../backend/server/src/ports/reception/handlers/approval-link-render.js';
 import { lookupReceptionStaticAsset } from '../../../backend/server/src/ports/reception/static-assets.js';
-import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { openSignoffRequestDetails, selectSignoffView } from './helpers/signoff-request.js';
+import { showSecretLink } from './helpers/secret-link.js';
 const BASE = `${process.env.E2E_SIGNOFF_HARNESS_URL ?? HARNESS_ORIGIN}/quote-signoff-harness.html?completion`;
 const go = async (page: Page, url = BASE) => {
   await page.goto(url);
@@ -110,6 +111,8 @@ test('previews and shares exactly the delivery and released scope without execut
   await expect(editor).toContainText('Agreed scope:\nThree drawings.');await expect(editor).toContainText('Delivered the drawings. <img src=x onerror=alert(1)>');
   await expect(editor.locator('img')).toHaveCount(0);await editor.screenshot({ path: info.outputPath('completion-preview.png') });
   await page.getByRole('button',{ name: 'Publish completion link' }).click();
+  await showSecretLink(page.getByLabel('Customer completion link',{ exact: true }),
+    page.locator('[data-customer-link-share]').getByRole('button',{ name: 'Show the link',exact: true }));
   await expect(page.getByLabel('Customer completion link',{ exact: true })).toHaveValue('https://studio.example.test/r/completion/fixture-token');
   await expect(page.getByRole('button',{ name: 'Publish completion link' })).toHaveCount(0);
   const calls = await page.evaluate(() => window.__quoteSignoff.calls);
@@ -127,6 +130,7 @@ test('preserves an unfinished editor while refreshing request history',async ({ 
   await page.getByLabel('Delivered work shown to the customer').fill('Unsaved delivery.');
   await page.getByRole('button',{ name: 'Refresh completions' }).click();
   await expect(page.getByLabel('Delivered work shown to the customer')).toHaveValue('Unsaved delivery.');
+  await selectSignoffView(page, 'Quote requests');
   await page.getByRole('button',{ name: 'Request completion',exact: true }).click();
   await expect(page.getByLabel('Delivered work shown to the customer')).toHaveValue('Unsaved delivery.');
 });
@@ -137,7 +141,7 @@ test('shows specific corrections as text and links the separate owner review',as
   await expect(queue(page).locator('script')).toHaveCount(0);
   // The link opens this completion's own review item (c63d5b076), not the Inbox's front page.
   await expect(queue(page).getByRole('link',{ name: 'Review completion in Reception Inbox' })).toHaveAttribute('href','#reception/inbox/b1fecd4e-42ce-42a2-b7e7-731ce51a01b2');
-  await page.getByLabel('Completion requests',{ exact: true }).selectOption('review');
+  await page.getByLabel('Completion status',{ exact: true }).selectOption('review');
   await expect.poll(async () => page.evaluate(() => window.__quoteSignoff.calls.filter(call => call.method === 'reception.signoff.completion.list').at(-1)?.payload)).toEqual({ limit: 50,review_only: true });
 });
 test('does not infer acceptance from a processed status when the reply is unavailable',async ({ page }) => {
@@ -146,7 +150,9 @@ test('does not infer acceptance from a processed status when the reply is unavai
   await expect(queue(page)).not.toContainText('Customer accepted completion.');
 });
 test('cancels a pending completion without approving its work',async ({ page }) => {
-  await go(page);await publish(page);await queue(page).getByRole('button',{ name: 'Cancel completion request' }).click();
+  await go(page);await publish(page);
+  await openSignoffRequestDetails(queue(page).getByRole('article').first());
+  await queue(page).getByRole('button',{ name: 'Cancel completion request' }).click();
   await expect(queue(page)).toContainText('Cancelled');await expect(queue(page).getByRole('button',{ name: 'Cancel completion request' })).toHaveCount(0);
 });
 test('retries a failed preparation without publishing the failed preview',async ({ page }) => {
@@ -159,7 +165,9 @@ test('retries a failed preparation without publishing the failed preview',async 
 });
 test('exports completion decision and owner action while omitting corrections and escaping the delivery',async ({ page }) => {
   await go(page);await publish(page);await page.evaluate(() => window.__quoteSignoff.completionResponse('corrections_requested','PRIVATE correction','reopen'));
-  await expect(queue(page)).toContainText('Owner reopened work');await page.getByRole('button',{ name: 'View sign-off receipt',exact: true }).click();
+  await expect(queue(page)).toContainText('Owner reopened work');
+  await selectSignoffView(page, 'Quote requests');
+  await page.getByRole('button',{ name: 'View sign-off receipt',exact: true }).click();
   const view = page.getByRole('region',{ name: 'Sign-off receipt' });await expect(view).toContainText('Delivery completion');await expect(view).toContainText('Customer requested corrections');
   await expect(view).toContainText('Owner reopened work');await expect(view).not.toContainText('PRIVATE correction');
   const pending = page.waitForEvent('download');await view.getByRole('button',{ name: 'Download receipt' }).click();

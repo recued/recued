@@ -22,7 +22,9 @@ import {
 import type { MailRpcDep } from '@recued/ingredients';
 
 import { mailReplyParentId } from './collections/mail/provider.js';
-import type { OwnerCheckPersonAsk, OwnerCheckPersonAskStore } from './storage/owner-check-person-store.js';
+import {
+  personAskWaitsUntil, type OwnerCheckPersonAsk, type OwnerCheckPersonAskStore,
+} from './storage/owner-check-person-store.js';
 
 export interface OwnerCheckPersonMailerDeps {
   readonly mailRpc: Pick<MailRpcDep, 'send'>;
@@ -39,8 +41,8 @@ export interface OwnerCheckPersonMailer {
    *  the sweep tries again. */
   deliver(ask_id: string): Promise<{ readonly sent: number; readonly failed?: string }>;
   /** D-410 ruling 22, slice 1c — the owner's reminder: the ask again, to each colleague it reached, at most once an
-   *  hour, each its own send (its reconciliation id names the reminder). Never throws; one that sent nothing is taken
-   *  back, so it can be tried again at once. */
+   *  hour unless they wrote back since, each its own send (its reconciliation id names the reminder). Never throws; one
+   *  that sent nothing is taken back, so it can be tried again at once. */
   remind(ask_id: string): Promise<OwnerCheckPersonRemindOutcome>;
   /** D-410 ruling 23, step 23f — a hold a newer version replaced (§20.4): each colleague it was emailed to is told, in
    *  its thread, that an answer to it won't count; or, with `reply`, the colleague whose reply came after it is. Each
@@ -57,12 +59,14 @@ const lapsesAt = (at: number): string => `${new Date(at).toISOString().slice(0, 
 
 /** The email a colleague receives for an ask. */
 export const ownerCheckPersonEmail = (
-  ask: Pick<OwnerCheckPersonAsk, 'ask_id' | 'details' | 'expires_at'> & {
+  ask: Pick<OwnerCheckPersonAsk, 'ask_id' | 'details' | 'expires_at' | 'wrote_back_at'> & {
     readonly kind?: OwnerCheckPersonAsk['kind']; readonly replaces_at?: number;
   },
   /** D-410 ruling 22, slice 1c — the owner's reminder of it. */
   opts: { readonly reminder?: true } = {},
 ): { readonly subject: string; readonly body_text: string } => {
+  // 2026-12-25 — one of them wrote back: it has no time limit since.
+  const until = personAskWaitsUntil(ask);
   const what = ask.details.find((row) => row.label === 'What')?.value.split(':')[0]?.trim() || 'an action';
   const lines = ask.details.map((row) => `${row.label}: ${row.value}`).join('\n');
   // Part 5c-3 — a test ask: nothing runs; their reply proves that an answer of theirs reaches Recued. Ruling 22, step 2:
@@ -87,8 +91,10 @@ export const ownerCheckPersonEmail = (
       + `${lines}\n\n`
       + 'To answer, reply to this email with just one of these options:\n'
       + `${OPTION_LINES}\n\n`
-      + 'Reply with only the option text and nothing else. Only a reply from this address counts, and only the first. '
-      + `If no one answers by ${lapsesAt(ask.expires_at)}, the action does not run.`,
+      + 'Reply with only the option text and nothing else. Only a reply from this address counts, and only the first of '
+      + 'these answers. If you want to ask something first, reply with your question: it is passed on, and the action waits '
+      + `until you answer. ${until !== undefined ? `If no one replies by ${lapsesAt(until)}, the action does not run.`
+        : 'It has no time limit now.'}`,
   };
 };
 

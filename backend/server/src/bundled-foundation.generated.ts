@@ -36,7 +36,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     ],
     "name": "Home Assistant",
     "description": "Use Home Assistant in Recued to check on your home and control it: device health, a house check before you leave, weekly energy use, lights, climate, locks and more. It includes 29 built-in actions and 6 ready-to-run workflows. Connect with your Home Assistant address and a long-lived access token. Changes use Recued's approval controls; unlocking a door, disarming an alarm, opening any cover (a garage door, gate or blind) and running any other Home Assistant service always ask first.",
-    "version": 5,
+    "version": 6,
     "bundled": true,
     "recipes": [],
     "requires": [
@@ -63,13 +63,13 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "record-device-condition-home-assistant",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "check-device-health-home-assistant",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
@@ -87,13 +87,13 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "control-device-home-assistant",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "check-camera-home-assistant",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
@@ -1731,8 +1731,9 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "slug": "mail-compose-foundation",
     "publisher": "recued-core",
     "name": "Mail — Compose",
-    "description": "Use Mail — Compose in Recued. Draft, rewrite, and polish a message in the compose window, then carry the reviewed message to your enrolled mail account. Sending stops at the approval gate first, and the approval names the recipients, the subject, and every attached file.",
-    "version": 5,
+    "description": "Use Mail — Compose in Recued. Draft, rewrite, and polish a message in the compose window, then carry the reviewed message to your enrolled mail account. Forward an email whole, with every file it came with, or send one of your files. Sending stops at the approval gate first, and the approval names the recipients, the subject, and every attached file.",
+    "version": 8,
+    "min_recued_version": "26.12.26",
     "pre_install": true,
     "recipes": [],
     "requires": [
@@ -1750,13 +1751,13 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "send-composed-mail",
-        "version": 2,
+        "version": 3,
         "visible": false
       },
       {
         "type": "recipe",
         "slug": "rewrite-composed-mail",
-        "version": 1,
+        "version": 2,
         "visible": false
       },
       {
@@ -1768,8 +1769,20 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "draft-composed-mail",
-        "version": 2,
+        "version": 3,
         "visible": false
+      },
+      {
+        "type": "recipe",
+        "slug": "forward-mail",
+        "version": 2,
+        "visible": true
+      },
+      {
+        "type": "recipe",
+        "slug": "send-file-by-mail",
+        "version": 2,
+        "visible": true
       }
     ]
   },
@@ -1779,7 +1792,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Paperless documents",
     "description": "Use Paperless documents to connect selected document expiry dates to Yours. Review one document or a batch, import once or keep dates current with a scheduled sync, and pause or ignore source links while keeping your assets and reminders.",
-    "version": 7,
+    "version": 8,
     "bundled": true,
     "recipes": [],
     "requires": [
@@ -2082,25 +2095,25 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "find-paperless-documents",
-        "version": 5,
+        "version": 6,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "preview-paperless-sync",
-        "version": 5,
+        "version": 6,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "configure-paperless-sync",
-        "version": 5,
+        "version": 6,
         "visible": false
       },
       {
         "type": "recipe",
         "slug": "sync-paperless-documents",
-        "version": 5,
+        "version": 6,
         "visible": true
       },
       {
@@ -2112,25 +2125,25 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "set-paperless-sync-state",
-        "version": 5,
+        "version": 6,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "ignore-paperless-document",
-        "version": 5,
+        "version": 6,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "record-asset-evidence-paperless",
-        "version": 5,
+        "version": 6,
         "visible": false
       },
       {
         "type": "recipe",
         "slug": "paperless-sync-require-records-runtime",
-        "version": 1,
+        "version": 2,
         "visible": false
       }
     ],
@@ -2463,8 +2476,9 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "slug": "personal-organizer-foundation",
     "publisher": "recued-core",
     "name": "Personal Organizer Foundation",
-    "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 13 ready-to-run workflows.",
-    "version": 11,
+    "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 16 ready-to-run workflows.",
+    "version": 13,
+    "min_recued_version": "26.12.26",
     "bundled": true,
     "recipes": [],
     "contents": [
@@ -2483,7 +2497,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "stalled-projects",
-        "version": 1,
+        "version": 2,
         "visible": true
       },
       {
@@ -2495,19 +2509,19 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "extract-commitments-from-mail",
-        "version": 3,
+        "version": 4,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "extract-tasks-from-mail",
-        "version": 3,
+        "version": 4,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "triage-inbox",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
@@ -2537,12 +2551,30 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "list-folders",
-        "version": 1,
+        "version": 2,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "save-file-to-folder",
+        "version": 2,
+        "visible": true
+      },
+      {
+        "type": "recipe",
+        "slug": "save-mail-attachments",
+        "version": 1,
+        "visible": true
+      },
+      {
+        "type": "recipe",
+        "slug": "make-task-from-mail",
+        "version": 1,
+        "visible": true
+      },
+      {
+        "type": "recipe",
+        "slug": "make-task-from-file",
         "version": 1,
         "visible": true
       }
@@ -2572,7 +2604,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Reception — Approval",
     "description": "Use Reception — Approval in Recued. Review customer replies before creating promises, releasing quotes, completing local work or running saved recipes. Correct recorded payments, invoice credits and bill balances after owner review. Record customer payments across invoices after reviewing their allocations.",
-    "version": 12,
+    "version": 13,
     "pre_install": true,
     "recipes": [
       {
@@ -2675,7 +2707,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
                   "affects_target": true
                 }
               ],
-              "description": "Materialize a consumed approval into an inbound commitment in the local warehouse (the review-then-approve projection). Approval-required: the Gateway gate holds it pending so the user reviews + edits before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+              "description": "Materialize a consumed approval into an inbound commitment in the local warehouse (the review-then-approve projection). Approval-required: the Gateway gate holds it pending so the user reviews + edits before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
               "bind": {
                 "kind": "rest",
                 "method": "POST",
@@ -2765,7 +2797,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Reception — Drop",
     "description": "Use Reception — Drop in Recued. It includes 1 built-in action. Actions that change data use Recued's approval controls.",
-    "version": 1,
+    "version": 2,
     "pre_install": true,
     "recipes": [],
     "requires": [
@@ -2835,7 +2867,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
                   "affects_target": true
                 }
               ],
-              "description": "Materialize a reviewed file-drop into a task in the local warehouse with the uploaded file attached (the review-then-approve projection — the file was ingested into data.file.received at submit; on approve the task is written and the file is linked via data.link role:'attachment', D-172). Approval-required: the Gateway gate holds it pending so the user reviews + edits the title / details before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+              "description": "Materialize a reviewed file-drop into a task in the local warehouse with the uploaded file attached (the review-then-approve projection — the file was ingested into data.file.received at submit; on approve the task is written and the file is linked via data.link role:'attachment'). Approval-required: the Gateway gate holds it pending so the user reviews + edits the title / details before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
               "bind": {
                 "kind": "rest",
                 "method": "POST",
@@ -3043,24 +3075,25 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Reception — Scheduling",
     "description": "Use Reception — Scheduling in Recued. It includes 1 built-in action and 4 ready-to-run workflows. Actions that change data use Recued's approval controls.",
-    "version": 6,
+    "version": 7,
+    "min_recued_version": "26.12.26",
     "pre_install": true,
     "recipes": [
       {
         "slug": "reschedule-calendar-event",
-        "version": 2
+        "version": 3
       },
       {
         "slug": "reschedule-booking",
-        "version": 1
+        "version": 2
       },
       {
         "slug": "reschedule-booking-managed",
-        "version": 1
+        "version": 2
       },
       {
         "slug": "tell-booking-visitor",
-        "version": 1
+        "version": 2
       }
     ],
     "requires": [
@@ -3121,7 +3154,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
                 "start_at",
                 "notify_visitor"
               ],
-              "description": "Materialize a reviewed reservation into a BOOKING row (the review-then-approve projection). ⛔ It does NOT create a calendar event and never has since D-210 A.2: booking ⟂ calendar, so the booking carries its own slot_start_at / slot_end_at and is the only artifact. Approval-required: the Gateway gate holds it pending so the owner reviews + edits the slot start / details before it runs, and the EDITED value is what is minted — the reservation row keeps what the visitor originally ASKED, this records what was AGREED. A past-slot booking is never materialized (I-7) — the projection refuses once the slot is in the past. Set notify_visitor to tell the visitor their booking is confirmed; it is off unless the owner turns it on for this approval, and it needs a send-capable sender configured on the scheduling link. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+              "description": "Materialize a reviewed reservation into a BOOKING row (the review-then-approve projection). It does NOT create a calendar event and never has: booking ⟂ calendar, so the booking carries its own slot_start_at / slot_end_at and is the only artifact. Approval-required: the Gateway gate holds it pending so the owner reviews + edits the slot start / details before it runs, and the EDITED value is what is minted — the reservation row keeps what the visitor originally ASKED, this records what was AGREED. A past-slot booking is never materialized (I-7) — the projection refuses once the slot is in the past. Set notify_visitor to tell the visitor their booking is confirmed; it is off unless the owner turns it on for this approval, and it needs a send-capable sender configured on the scheduling link. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
               "bind": {
                 "kind": "rest",
                 "method": "POST",
@@ -3162,7 +3195,8 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
                 {
                   "key": "start_at",
                   "type": "datetime",
-                  "label": "Slot start"
+                  "label": "Slot start",
+                  "required": true
                 },
                 {
                   "key": "notify_visitor",
@@ -3336,12 +3370,12 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "check-camera-home-assistant": {
     "recipe_id": "check-camera-home-assistant",
-    "version": 2,
+    "version": 3,
     "chat_exposed": true,
     "ttl": 0,
     "metadata": {
       "name": "Home Assistant camera check",
-      "description": "Use “Home Assistant camera check” in Recued. Takes a picture from one camera, asks your AI a yes-or-no question about it, such as whether someone is at the door, and alerts you on yes. Run it yourself, from chat, or on a schedule that waits for a motion sensor. The picture goes to your AI, which can miss things: an extra pair of eyes, not a safety device.",
+      "description": "Use “Home Assistant camera check” in Recued. Takes a picture from one camera, asks your AI a yes-or-no question, such as whether someone is at the door, and alerts you on yes. On a schedule, every five minutes at most, it can look only when a motion sensor saw something since the last look. Your AI gets the picture and can miss things: not a safety device.",
       "author": "recued-core",
       "supported_platforms": [
         "home-assistant"
@@ -3375,7 +3409,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "label": "Motion sensor, for schedules",
         "type": "string",
         "optional": true,
-        "help": "On a schedule, it looks only while this sensor is on, such as binary_sensor.front_door_person. Run any other way, it always looks."
+        "help": "On a schedule, it looks only when this sensor, such as binary_sensor.front_door_person, is on or was on since the last look. Run any other way, it always looks."
       },
       "alert_when": {
         "label": "Alert me",
@@ -3701,12 +3735,41 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "right": "on"
       },
       {
+        "id": "sensor_changed",
+        "transform": "default",
+        "value": "{{step.sensor_rows.0.last_changed}}",
+        "fallback": ""
+      },
+      {
+        "id": "sensor_changed_before",
+        "transform": "coalesce",
+        "values": [
+          "{{context.recipe.sensor_changed}}",
+          "{{step.sensor_changed}}"
+        ]
+      },
+      {
+        "id": "sensor_moved",
+        "transform": "compare",
+        "left": "{{step.sensor_changed}}",
+        "operator": "not_equal",
+        "right": "{{step.sensor_changed_before}}"
+      },
+      {
+        "id": "sensor_active",
+        "transform": "any",
+        "conditions": [
+          "{{step.sensor_on}} equal true",
+          "{{step.sensor_moved}} equal true"
+        ]
+      },
+      {
         "id": "idle",
         "transform": "all",
         "conditions": [
           "{{step.gated}} equal true",
           "{{step.sensor_found}} equal true",
-          "{{step.sensor_on}} equal false"
+          "{{step.sensor_active}} equal false"
         ]
       },
       {
@@ -3925,12 +3988,6 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "operator": "is_not_empty"
       },
       {
-        "id": "alert_list",
-        "transform": "join",
-        "array": "{{step.alert_channels}}",
-        "separator": ", "
-      },
-      {
         "id": "alert_unreached",
         "transform": "ternary",
         "if": "{{step.alert_tried}}",
@@ -3941,7 +3998,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "id": "alert_text",
         "transform": "ternary",
         "if": "{{step.alert_reached}}",
-        "then": "Sent to {{step.alert_list}}",
+        "then": "{{step.alert_channels}}",
         "else": "{{step.alert_unreached}}"
       },
       {
@@ -3988,7 +4045,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "check-device-health-home-assistant": {
     "recipe_id": "check-device-health-home-assistant",
-    "version": 2,
+    "version": 3,
     "chat_exposed": true,
     "ttl": 60,
     "metadata": {
@@ -4456,7 +4513,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "args": {
           "channels": "{{config.channels}}",
           "title": "Home Assistant: {{step.low_count:number}} low battery, {{step.unavailable_count:number}} unavailable",
-          "text": "{{step.low_count:number}} device(s) below {{config.battery_threshold}}% battery and {{step.unavailable_count:number}} unavailable for {{config.unavailable_hours}} hours or more. Open the device health check in Recued for the list."
+          "text": "{{step.low_count:number}} device(s) below {{config.battery_threshold}}% battery and {{step.unavailable_count:number}} unavailable for {{config.unavailable_hours}} hour(s) or more. Open the device health check in Recued for the list."
         }
       },
       {
@@ -4473,7 +4530,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Unavailable",
-            "value": "{{step.unavailable_count:number}} for {{config.unavailable_hours}} hours or more"
+            "value": "{{step.unavailable_count:number}} for {{config.unavailable_hours}} hour(s) or more"
           },
           {
             "label": "Entities checked",
@@ -4920,7 +4977,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "configure-paperless-sync": {
     "recipe_id": "configure-paperless-sync",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -4961,6 +5018,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "asset_id": {
         "label": "Existing asset (optional)",
         "type": "string",
+        "optional": true,
         "default": "",
         "page_binding": {
           "kind": "asset",
@@ -5599,7 +5657,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{item.link_id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{item.revision}}",
           "set": {
             "custom_field_id": "{{config.custom_field_id}}",
@@ -5651,7 +5709,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Automation",
-            "value": "Complete the first import, then schedule this recipe with the same connection saved on its dish. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
+            "value": "Complete the first import, then schedule this recipe with the same connection. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
           },
           {
             "label": "Selected documents",
@@ -5694,7 +5752,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "control-device-home-assistant": {
     "recipe_id": "control-device-home-assistant",
-    "version": 2,
+    "version": 3,
     "chat_exposed": true,
     "ttl": 0,
     "metadata": {
@@ -5749,6 +5807,11 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "recued-core.home-assistant"
     ],
     "steps": [
+      {
+        "id": "action_guard",
+        "guard": "{{config.action}} is_empty",
+        "fail_reason": "Choose what to do with the device in What to do."
+      },
       {
         "id": "target_text",
         "transform": "trim",
@@ -6247,7 +6310,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "draft-composed-mail": {
     "recipe_id": "draft-composed-mail",
     "chat_exposed": false,
-    "version": 2,
+    "version": 3,
     "ttl": 0,
     "metadata": {
       "name": "Draft a composed email",
@@ -6277,56 +6340,67 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "sender_email": {
         "label": "Sender email",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "to": {
         "label": "To",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "cc": {
         "label": "Cc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "bcc": {
         "label": "Bcc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "original_from": {
         "label": "Original from",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "original_subject": {
         "label": "Original subject",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "original_body": {
         "label": "Original body",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "body": {
         "label": "Body",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "brief": {
         "label": "Brief",
         "type": "text",
+        "optional": true,
         "default": ""
       },
       "original_to": {
         "label": "Original to",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "original_cc": {
         "label": "Original cc",
         "type": "array",
+        "optional": true,
         "default": []
       }
     },
@@ -6441,7 +6515,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "extract-commitments-from-mail": {
     "recipe_id": "extract-commitments-from-mail",
     "chat_exposed": true,
-    "version": 3,
+    "version": 4,
     "ttl": 60,
     "metadata": {
       "name": "Extract commitments from mail",
@@ -6636,11 +6710,25 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         ]
       },
       {
+        "id": "now_iso",
+        "transform": "date_add",
+        "date": "now",
+        "amount": 0,
+        "unit": "minutes"
+      },
+      {
+        "id": "now_text",
+        "transform": "date_format",
+        "date": "{{step.now_iso}}",
+        "format": "dddd DD MMM YYYY, HH:mm",
+        "time_zone": "{{context.server.time_zone}}"
+      },
+      {
         "id": "extract",
         "skip_when": "{{step.skip_extract}} equal true",
         "op": "core.ai.extract",
         "args": {
-          "llm.data": "Subject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}",
+          "llm.data": "Current time: {{step.now_text}} ({{context.server.time_zone}})\nSubject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] promised_for_at_iso: the deadline as this message states it, written YYYY-MM-DD, or YYYY-MM-DDTHH:mm when it names a time of day. Add an offset, such as -05:00, only when the message names a time zone. Return null if the message states no concrete deadline.",
           "llm.fields": [
             "statement",
             "direction",
@@ -6698,7 +6786,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       {
         "id": "promised_for_at",
         "transform": "date_parse",
-        "input": "{{step.restore.restored.promised_for_at_iso}}"
+        "input": "{{step.restore.restored.promised_for_at_iso}}",
+        "deadline": true
       },
       {
         "id": "has_monetary",
@@ -6797,7 +6886,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Monetary amount",
-            "value": "{{step.extracted_monetary_amount}}"
+            "value": "{{step.extracted_monetary_amount:currency}}",
+            "currency": "{{step.extracted_monetary_currency}}"
           },
           {
             "label": "Monetary currency",
@@ -6826,7 +6916,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "extract-tasks-from-mail": {
     "recipe_id": "extract-tasks-from-mail",
     "chat_exposed": true,
-    "version": 3,
+    "version": 4,
     "ttl": 60,
     "metadata": {
       "name": "Extract tasks from mail",
@@ -6851,7 +6941,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "type": "object",
         "optional": true,
         "default": {},
-        "help": "Optional. File the extracted task(s) in a named vendor container, keyed by its dependency ref: { 'project': 'Roadmap' } (Asana) or { 'team': 'Core' } (Linear). Leave empty to use the Source's default destination."
+        "help": "Optional. Where the new tasks go in the app they are written to: { 'project': 'Roadmap' } for Asana, { 'team': 'Core' } for Linear. Leave empty for that app's own default place."
       }
     },
     "requires": [],
@@ -6871,6 +6961,22 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       }
     ],
     "steps": [
+      {
+        "id": "is_from_owner",
+        "transform": "all",
+        "conditions": [
+          {
+            "field": "{{step.message.record.hot_fields.direction}}",
+            "operator": "in",
+            "value": [
+              "outbound",
+              "draft"
+            ]
+          },
+          "{{step.message.record.hot_fields.came_in}} not_equal true"
+        ],
+        "stop_when": "{{step.is_from_owner}} equal true"
+      },
       {
         "id": "defaults",
         "transform": "defaults",
@@ -7030,11 +7136,25 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         ]
       },
       {
+        "id": "now_iso",
+        "transform": "date_add",
+        "date": "now",
+        "amount": 0,
+        "unit": "minutes"
+      },
+      {
+        "id": "now_text",
+        "transform": "date_format",
+        "date": "{{step.now_iso}}",
+        "format": "dddd DD MMM YYYY, HH:mm",
+        "time_zone": "{{context.server.time_zone}}"
+      },
+      {
         "id": "extract",
         "skip_when": "{{step.skip_extract}} equal true",
         "op": "core.ai.extract",
         "args": {
-          "llm.data": "Subject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] delegated_assignee_email: the email address of a specific named person this message EXPLICITLY delegates the task to. Return null if the task is directed at the reader/recipient, is a general request, or names no third-party owner — and never use the sender's own signature address.",
+          "llm.data": "Current time: {{step.now_text}} ({{context.server.time_zone}})\nSubject: {{step.protect.aliased.subject}}\n\n{{step.protect.aliased.body}}\n\n[Field guidance] due_at_iso: the deadline as this message states it, written YYYY-MM-DD, or YYYY-MM-DDTHH:mm when it names a time of day. Add an offset, such as -05:00, only when the message names a time zone. Return null if the message states no concrete deadline.\ndelegated_assignee_email: the email address of a specific named person this message EXPLICITLY delegates the task to. Return null if the task is directed at the reader/recipient, is a general request, or names no third-party owner — and never use the sender's own signature address.",
           "llm.fields": [
             "title",
             "due_at_iso",
@@ -7076,7 +7196,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       {
         "id": "due_at",
         "transform": "date_parse",
-        "input": "{{step.restore.restored.due_at_iso}}"
+        "input": "{{step.restore.restored.due_at_iso}}",
+        "deadline": true
       },
       {
         "id": "missing_title",
@@ -7174,7 +7295,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "find-paperless-documents": {
     "recipe_id": "find-paperless-documents",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -7210,6 +7331,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "query": {
         "label": "Search",
         "type": "string",
+        "optional": true,
         "default": ""
       },
       "page": {
@@ -7356,9 +7478,241 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       ]
     }
   },
+  "forward-mail": {
+    "recipe_id": "forward-mail",
+    "chat_exposed": true,
+    "version": 2,
+    "ttl": 0,
+    "requires": [
+      "mail_send"
+    ],
+    "metadata": {
+      "name": "Forward an email",
+      "description": "Use “Forward an email” in Recued. Forwards one email whole to the addresses you give, from the mailbox it came to: its text under your note, with every file it came with. Pass its mailbox and id as reading it shows them. An email whose files are not all saved here is not forwarded. It can check the files for viruses first. A mail fact can start it.",
+      "author": "recued-core",
+      "supported_platforms": [],
+      "tags": [
+        "mail",
+        "forward",
+        "send",
+        "outbound",
+        "attachment",
+        "mail-fact",
+        "deterministic"
+      ],
+      "budget_ms": 240000,
+      "min_recued_version": "26.12.26"
+    },
+    "variables": {
+      "slug": {
+        "label": "Mailbox",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "record_id": {
+        "label": "Email",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "to": {
+        "label": "Forward to",
+        "type": "array",
+        "default": [],
+        "help": "The addresses to forward it to, one per entry."
+      },
+      "cc": {
+        "label": "Cc",
+        "type": "array",
+        "default": [],
+        "optional": true
+      },
+      "note": {
+        "label": "Note",
+        "type": "text",
+        "default": "",
+        "optional": true,
+        "help": "A few words above the forwarded email. Leave it empty to forward it as it is."
+      },
+      "check_viruses": {
+        "label": "Check for viruses first",
+        "type": "boolean",
+        "default": false,
+        "help": "On: its files are scanned first, and it is forwarded only if every one is clean. This needs a virus scan pack, ClamAV or Windows Defender. Off, as it starts: it is forwarded without a scan."
+      }
+    },
+    "steps": [
+      {
+        "id": "email",
+        "transform": "defaults",
+        "fields": {
+          "mail_slug": {
+            "value": "{{context.event.payload.record.fact.email.slug}}",
+            "fallback": "{{config.slug}}"
+          },
+          "mail_record_id": {
+            "value": "{{context.event.payload.record.fact.email.record_id}}",
+            "fallback": "{{config.record_id}}"
+          }
+        }
+      },
+      {
+        "id": "has_email",
+        "transform": "all",
+        "conditions": [
+          "{{step.email.mail_slug}} is_not_empty",
+          "{{step.email.mail_record_id}} is_not_empty"
+        ],
+        "fail_on": "{{step.has_email}} equal false",
+        "fail_reason": "Choose the email to forward: its mailbox and its id, as reading the email shows them."
+      },
+      {
+        "id": "to_count",
+        "transform": "count",
+        "input": "{{config.to}}",
+        "fail_on": "{{config.to}} is_empty",
+        "fail_reason": "Give at least one address to forward it to."
+      },
+      {
+        "id": "cc_count",
+        "transform": "count",
+        "input": "{{config.cc}}"
+      },
+      {
+        "id": "fenced",
+        "transform": "all",
+        "conditions": [
+          "{{context.event.payload.record.fact.email.record_id}} is_not_empty",
+          "{{step.to_count}} equal 1",
+          "{{step.cc_count}} equal 0"
+        ]
+      },
+      {
+        "id": "recipient",
+        "transform": "ternary",
+        "if": "{{step.fenced}}",
+        "then": "{{config.to.0}}"
+      },
+      {
+        "id": "forward",
+        "op": "core.mail.forward-compose",
+        "cache": "fresh",
+        "args": {
+          "slug": "{{step.email.mail_slug}}",
+          "record_id": "{{step.email.mail_record_id}}",
+          "note": "{{config.note}}",
+          "recipient": "{{step.recipient}}"
+        }
+      },
+      {
+        "id": "scan_wanted",
+        "transform": "all",
+        "conditions": [
+          "{{config.check_viruses}} equal true",
+          "{{step.forward.already_sent}} equal false"
+        ]
+      },
+      {
+        "id": "virus_check",
+        "op": "core.storage.file.scan",
+        "cache": "fresh",
+        "skip_when": "{{step.scan_wanted}} equal false",
+        "args": {
+          "file_ids": "{{step.forward.attachments}}"
+        }
+      },
+      {
+        "id": "send",
+        "op": "core.mail.send",
+        "skip_when": "{{step.forward.already_sent}} equal true",
+        "args": {
+          "sender_mail_instance": "{{step.email.mail_slug}}",
+          "to": "{{config.to}}",
+          "cc": "{{config.cc}}",
+          "subject": "{{step.forward.subject}}",
+          "body": "{{step.forward.body}}",
+          "body_format": "text",
+          "attachments": "{{step.forward.attachments}}",
+          "reconciliation_id": "{{step.forward.reconciliation_id}}"
+        }
+      },
+      {
+        "id": "sent_before",
+        "transform": "any",
+        "conditions": [
+          "{{step.forward.already_sent}} equal true",
+          "{{step.send.already_sent}} equal true"
+        ]
+      },
+      {
+        "id": "to_text",
+        "transform": "join",
+        "array": "{{config.to}}",
+        "separator": ", "
+      },
+      {
+        "id": "file_names",
+        "transform": "map",
+        "array": "{{step.forward.files}}",
+        "expression": "{{item.filename}}"
+      },
+      {
+        "id": "file_list",
+        "transform": "join",
+        "array": "{{step.file_names}}",
+        "separator": ", "
+      },
+      {
+        "id": "files_text",
+        "transform": "default",
+        "value": "{{step.file_list}}",
+        "fallback": "None"
+      },
+      {
+        "id": "outcome",
+        "transform": "ternary",
+        "if": "{{step.sent_before}}",
+        "then": "Already forwarded: it was not sent again.",
+        "else": "Forwarded."
+      },
+      {
+        "id": "card",
+        "transform": "to_summary",
+        "fields": [
+          {
+            "label": "Forwarded to",
+            "value": "{{step.to_text}}"
+          },
+          {
+            "label": "Subject",
+            "value": "{{step.forward.subject}}"
+          },
+          {
+            "label": "Files",
+            "value": "{{step.files_text}}"
+          },
+          {
+            "label": "Outcome",
+            "value": "{{step.outcome}}"
+          }
+        ]
+      }
+    ],
+    "output": {
+      "render": [
+        {
+          "type": "summary",
+          "source": "step.card"
+        }
+      ]
+    }
+  },
   "ignore-paperless-document": {
     "recipe_id": "ignore-paperless-document",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -7487,7 +7841,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{step.existing.records.0.id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{step.existing.records.0._record.revision}}",
           "set": {
             "state": "ignored",
@@ -7524,11 +7878,11 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "list-folders": {
     "recipe_id": "list-folders",
     "chat_exposed": true,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "metadata": {
       "name": "My folders",
-      "description": "Use “My folders” in Recued. See the folders a file can be saved into: each connected folder, whether Recued can save into it now, and the folders inside it that hold files. Save a file to a folder takes these names.",
+      "description": "Use “My folders” in Recued. See the folders a file can be saved into: each connected folder, whether Recued can save into it now, and the folders inside it. Save a file to a folder takes these names.",
       "author": "recued-core",
       "supported_platforms": [],
       "tags": [
@@ -7641,6 +7995,481 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         {
           "type": "table",
           "source": "step.table"
+        }
+      ]
+    }
+  },
+  "make-task-from-file": {
+    "recipe_id": "make-task-from-file",
+    "chat_exposed": false,
+    "version": 1,
+    "ttl": 0,
+    "requires": [],
+    "metadata": {
+      "name": "Make a task from a file",
+      "description": "Use “Make a task from a file” in Recued. Adds one task for one file, titled with its name unless you give a title, and saying which folder it is in. Choose the file, or let a file that arrives start it. It adds one task per file, however often it runs; another file saved later under the same name is a new one.",
+      "author": "recued-core",
+      "supported_platforms": [],
+      "tags": [
+        "tasks",
+        "file",
+        "personal-organizer",
+        "pack:personal-organizer",
+        "deterministic"
+      ],
+      "budget_ms": 20000,
+      "min_recued_version": "26.12.26"
+    },
+    "variables": {
+      "file_id": {
+        "label": "File",
+        "type": "file_ref",
+        "default": "",
+        "optional": true,
+        "help": "The file to make a task from. Leave it empty when a file starts it."
+      },
+      "title": {
+        "label": "Title",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The task's title. Leave it empty to use the file's name."
+      }
+    },
+    "steps": [
+      {
+        "id": "started_by_file",
+        "transform": "compare",
+        "left": "{{context.event.payload.platform}}",
+        "operator": "equal",
+        "right": "file"
+      },
+      {
+        "id": "file",
+        "transform": "ternary",
+        "if": "{{step.started_by_file}}",
+        "then": "{{context.event.payload.record_id}}",
+        "else": "{{config.file_id}}",
+        "fail_on": "{{step.file}} is_empty",
+        "fail_reason": "Choose the file to make a task from."
+      },
+      {
+        "id": "details",
+        "op": "core.storage.file.describe",
+        "cache": "fresh",
+        "args": {
+          "file_id": "{{step.file}}",
+          "missing": "refuse"
+        }
+      },
+      {
+        "id": "given_title",
+        "transform": "trim",
+        "input": "{{config.title}}"
+      },
+      {
+        "id": "file_name",
+        "transform": "trim",
+        "input": "{{step.details.filename}}"
+      },
+      {
+        "id": "title_text",
+        "transform": "default",
+        "value": "{{step.given_title}}",
+        "fallback": "{{step.file_name}}"
+      },
+      {
+        "id": "title_or_default",
+        "transform": "default",
+        "value": "{{step.title_text}}",
+        "fallback": "Task from a file"
+      },
+      {
+        "id": "task_title",
+        "transform": "truncate",
+        "input": "{{step.title_or_default}}",
+        "max_length": 200
+      },
+      {
+        "id": "folder_line",
+        "transform": "ternary",
+        "if": "{{step.details.folder}}",
+        "then": "\nFolder: {{step.details.folder}}",
+        "else": ""
+      },
+      {
+        "id": "notes",
+        "transform": "template",
+        "template": "File: {{step.file_name}}{{step.folder_line}}"
+      },
+      {
+        "id": "file_version",
+        "transform": "default",
+        "value": "{{step.details.version}}",
+        "fallback": ""
+      },
+      {
+        "id": "file_hash",
+        "transform": "sha256",
+        "input": "{{step.details.file_id}}\n{{step.file_version}}"
+      },
+      {
+        "id": "listed",
+        "op": "core.work-entity.list",
+        "cache": "fresh",
+        "args": {
+          "kind": "task",
+          "sync_states": [
+            "live",
+            "stale_unreachable",
+            "tombstoned"
+          ],
+          "include_deleted": true,
+          "limit": 500
+        }
+      },
+      {
+        "id": "made_here",
+        "transform": "filter",
+        "array": "{{step.listed.entities}}",
+        "field": "source_extension_blob.authored_by_recipe_id",
+        "operator": "equal",
+        "value": "make-task-from-file"
+      },
+      {
+        "id": "mine",
+        "transform": "filter",
+        "array": "{{step.made_here}}",
+        "field": "source_extension_blob.file_hash",
+        "operator": "equal",
+        "value": "{{step.file_hash}}"
+      },
+      {
+        "id": "found",
+        "transform": "count",
+        "input": "{{step.mine}}"
+      },
+      {
+        "id": "is_new",
+        "transform": "compare",
+        "left": "{{step.found}}",
+        "operator": "equal",
+        "right": 0
+      },
+      {
+        "id": "task",
+        "skip_when": "{{step.is_new}} equal false",
+        "op": "core.work-entity.task.create",
+        "args": {
+          "title": "{{step.task_title}}",
+          "body": "{{step.notes}}",
+          "idempotency_key": "make-task-from-file:{{step.file_hash}}",
+          "source_extension_blob": {
+            "kind": "file",
+            "file": "{{step.details.file_id}}",
+            "file_hash": "{{step.file_hash}}",
+            "authored_by_recipe_id": "make-task-from-file"
+          }
+        }
+      },
+      {
+        "id": "file_link",
+        "skip_when": "{{step.is_new}} equal false",
+        "op": "core.memory.link.create",
+        "args": {
+          "source": "task:{{step.task.task.id}}",
+          "target": "file:{{step.details.file_id}}",
+          "kind": "attachment",
+          "authored_by_recipe_id": "make-task-from-file"
+        }
+      },
+      {
+        "id": "outcome",
+        "transform": "ternary",
+        "if": "{{step.is_new}}",
+        "then": "Added to your tasks.",
+        "else": "A task was already made from this file: nothing added."
+      },
+      {
+        "id": "card",
+        "transform": "to_summary",
+        "fields": [
+          {
+            "label": "Task",
+            "value": "{{step.task_title}}"
+          },
+          {
+            "label": "File",
+            "value": "{{step.file_name}}"
+          },
+          {
+            "label": "Folder",
+            "value": "{{step.details.folder}}"
+          },
+          {
+            "label": "Outcome",
+            "value": "{{step.outcome}}"
+          },
+          {
+            "label": "Scope",
+            "value": "One task per file. Never changes, moves or sends the file."
+          }
+        ]
+      }
+    ],
+    "output": {
+      "render": [
+        {
+          "type": "summary",
+          "source": "step.card"
+        }
+      ]
+    }
+  },
+  "make-task-from-mail": {
+    "recipe_id": "make-task-from-mail",
+    "chat_exposed": false,
+    "version": 1,
+    "ttl": 0,
+    "requires": [],
+    "metadata": {
+      "name": "Make a task from an email",
+      "description": "Use “Make a task from an email” in Recued. Adds one task for one email, titled with its subject unless you give a title, and linked to its conversation. Pass the email's mailbox and id, or let a mail fact start it to make one from that fact's email. It adds one task per email, however often it runs.",
+      "author": "recued-core",
+      "supported_platforms": [],
+      "tags": [
+        "tasks",
+        "mail",
+        "mail-fact",
+        "personal-organizer",
+        "pack:personal-organizer",
+        "deterministic"
+      ],
+      "budget_ms": 20000
+    },
+    "variables": {
+      "slug": {
+        "label": "Mailbox",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "record_id": {
+        "label": "Email",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "title": {
+        "label": "Title",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The task's title. Leave it empty to use the email's subject."
+      }
+    },
+    "steps": [
+      {
+        "id": "email",
+        "transform": "defaults",
+        "fields": {
+          "mail_slug": {
+            "value": "{{context.event.payload.record.fact.email.slug}}",
+            "fallback": "{{config.slug}}"
+          },
+          "mail_record_id": {
+            "value": "{{context.event.payload.record.fact.email.record_id}}",
+            "fallback": "{{config.record_id}}"
+          }
+        }
+      },
+      {
+        "id": "has_email",
+        "transform": "all",
+        "conditions": [
+          "{{step.email.mail_slug}} is_not_empty",
+          "{{step.email.mail_record_id}} is_not_empty"
+        ],
+        "fail_on": "{{step.has_email}} equal false",
+        "fail_reason": "Choose the email to make a task from: its mailbox and its id, as reading the email shows them."
+      },
+      {
+        "id": "message",
+        "op": "core.mail.get",
+        "cache": "fresh",
+        "args": {
+          "slug": "{{step.email.mail_slug}}",
+          "record_id": "{{step.email.mail_record_id}}",
+          "missing": "refuse"
+        },
+        "fail_on": "{{step.message.record}} is_null",
+        "fail_reason": "That mailbox holds no such email now: it may have been deleted or moved."
+      },
+      {
+        "id": "mail",
+        "transform": "defaults",
+        "fields": {
+          "subject": {
+            "value": "{{step.message.record.hot_fields.subject}}",
+            "fallback": ""
+          },
+          "from": {
+            "value": "{{step.message.record.hot_fields.from}}",
+            "fallback": ""
+          },
+          "thread_id": {
+            "value": "{{step.message.record.hot_fields.thread_id}}",
+            "fallback": ""
+          }
+        }
+      },
+      {
+        "id": "given_title",
+        "transform": "trim",
+        "input": "{{config.title}}"
+      },
+      {
+        "id": "subject_line",
+        "transform": "trim",
+        "input": "{{step.mail.subject}}"
+      },
+      {
+        "id": "title_text",
+        "transform": "default",
+        "value": "{{step.given_title}}",
+        "fallback": "{{step.subject_line}}"
+      },
+      {
+        "id": "title_or_default",
+        "transform": "default",
+        "value": "{{step.title_text}}",
+        "fallback": "Task from an email"
+      },
+      {
+        "id": "task_title",
+        "transform": "truncate",
+        "input": "{{step.title_or_default}}",
+        "max_length": 200
+      },
+      {
+        "id": "body",
+        "transform": "ternary",
+        "if": "{{step.mail.from}}",
+        "then": "From {{step.mail.from}}",
+        "else": ""
+      },
+      {
+        "id": "key",
+        "transform": "template",
+        "template": "make-task-from-mail:{{step.email.mail_slug}}:{{step.email.mail_record_id}}"
+      },
+      {
+        "id": "listed",
+        "op": "core.work-entity.list",
+        "cache": "fresh",
+        "args": {
+          "kind": "task",
+          "sync_states": [
+            "live",
+            "stale_unreachable",
+            "tombstoned"
+          ],
+          "include_deleted": true,
+          "limit": 500
+        }
+      },
+      {
+        "id": "made_here",
+        "transform": "filter",
+        "array": "{{step.listed.entities}}",
+        "field": "source_extension_blob.authored_by_recipe_id",
+        "operator": "equal",
+        "value": "make-task-from-mail"
+      },
+      {
+        "id": "mine",
+        "transform": "filter",
+        "array": "{{step.made_here}}",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "source_extension_blob.mail_slug",
+            "operator": "equal",
+            "value": "{{step.email.mail_slug}}"
+          },
+          {
+            "field": "source_extension_blob.mail_record_id",
+            "operator": "equal",
+            "value": "{{step.email.mail_record_id}}"
+          }
+        ]
+      },
+      {
+        "id": "found",
+        "transform": "count",
+        "input": "{{step.mine}}"
+      },
+      {
+        "id": "is_new",
+        "transform": "compare",
+        "left": "{{step.found}}",
+        "operator": "equal",
+        "right": 0
+      },
+      {
+        "id": "task",
+        "skip_when": "{{step.is_new}} equal false",
+        "op": "core.work-entity.task.create",
+        "args": {
+          "title": "{{step.task_title}}",
+          "body": "{{step.body}}",
+          "idempotency_key": "{{step.key}}",
+          "linked_mail_thread_id": "{{step.mail.thread_id}}",
+          "source_extension_blob": {
+            "kind": "mail",
+            "mail_slug": "{{step.email.mail_slug}}",
+            "mail_record_id": "{{step.email.mail_record_id}}",
+            "authored_by_recipe_id": "make-task-from-mail"
+          }
+        }
+      },
+      {
+        "id": "outcome",
+        "transform": "ternary",
+        "if": "{{step.is_new}}",
+        "then": "Added to your tasks.",
+        "else": "Already in your tasks: nothing added."
+      },
+      {
+        "id": "card",
+        "transform": "to_summary",
+        "fields": [
+          {
+            "label": "Task",
+            "value": "{{step.task_title}}"
+          },
+          {
+            "label": "From",
+            "value": "{{step.mail.from}}"
+          },
+          {
+            "label": "Outcome",
+            "value": "{{step.outcome}}"
+          },
+          {
+            "label": "Scope",
+            "value": "One task per email. Never replies or sends anything."
+          }
+        ]
+      }
+    ],
+    "output": {
+      "render": [
+        {
+          "type": "summary",
+          "source": "step.card"
         }
       ]
     }
@@ -7999,12 +8828,12 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "paperless-sync-require-records-runtime": {
     "recipe_id": "paperless-sync-require-records-runtime",
-    "version": 1,
+    "version": 2,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
-      "name": "Records runtime compatibility canary",
-      "description": "Use “Records runtime” in Recued. Check that this server can save document sync settings before connecting Paperless.",
+      "name": "Records compatibility check",
+      "description": "Use “Records compatibility check” in Recued. Check that this server can save document sync settings before connecting Paperless.",
       "author": "recued-core",
       "supported_platforms": [],
       "recipe_bundle": "recued-core/paperless-ngx"
@@ -8162,7 +8991,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "preview-paperless-sync": {
     "recipe_id": "preview-paperless-sync",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -8203,6 +9032,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "asset_id": {
         "label": "Existing asset (optional)",
         "type": "string",
+        "optional": true,
         "default": "",
         "page_binding": {
           "kind": "asset",
@@ -8663,7 +9493,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Automation",
-            "value": "Complete the first import, then schedule this recipe with the same connection saved on its dish. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
+            "value": "Complete the first import, then schedule this recipe with the same connection. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
           }
         ]
       },
@@ -9285,7 +10115,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "record-asset-evidence-paperless": {
     "recipe_id": "record-asset-evidence-paperless",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -9316,8 +10146,9 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         }
       },
       "binding_id": {
-        "label": "Observation binding id from Yours",
-        "type": "string"
+        "label": "Source set up in Yours",
+        "type": "string",
+        "help": "Recued fills this in when you set it up under Yours."
       },
       "document_id": {
         "label": "Paperless document id",
@@ -9335,6 +10166,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "writer_source_ref": {
         "label": "Reviewed writer source supplied by Yours",
         "type": "string",
+        "optional": true,
         "default": ""
       }
     },
@@ -9530,7 +10362,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "record-device-condition-home-assistant": {
     "recipe_id": "record-device-condition-home-assistant",
-    "version": 2,
+    "version": 3,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -9553,8 +10385,9 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "type": "string"
       },
       "binding_id": {
-        "label": "Observation binding id from Yours",
-        "type": "string"
+        "label": "Source set up in Yours",
+        "type": "string",
+        "help": "Recued fills this in when you set it up under Yours."
       },
       "entity_id": {
         "label": "Home Assistant entity id",
@@ -10128,7 +10961,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "reschedule-booking": {
     "recipe_id": "reschedule-booking",
     "chat_exposed": false,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "requires": [],
     "metadata": {
@@ -10143,7 +10976,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "reception",
         "notify"
       ],
-      "budget_ms": 30000
+      "budget_ms": 30000,
+      "min_recued_version": "26.12.26"
     },
     "variables": {
       "booking_id": {
@@ -10152,12 +10986,14 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "default": ""
       },
       "new_start_at": {
-        "label": "New start (unix ms)",
+        "label": "New start",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       },
       "new_end_at": {
-        "label": "New end (unix ms)",
+        "label": "New end",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       },
@@ -10202,7 +11038,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "id": "new_time",
         "transform": "date_format",
         "date": "{{config.new_start_at}}",
-        "format": "YYYY-MM-DD HH:mm"
+        "format": "dddd DD MMM YYYY, HH:mm"
       },
       {
         "id": "notify_ready",
@@ -10223,7 +11059,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "id": "body",
         "skip_when": "{{step.notify_ready}} not_equal true",
         "transform": "template",
-        "template": "Hi — the time for your booking has changed. It is now {{step.new_time}}. If the new time does not work for you, just reply to this message and we will sort it out."
+        "template": "Hi — the time for your booking has changed. It is now {{step.new_time}}. If the new time does not work for you, just reply to this message."
       },
       {
         "id": "notify",
@@ -10256,11 +11092,13 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "New start",
-            "value": "{{config.new_start_at:date}}"
+            "value": "{{config.new_start_at}}",
+            "format": "datetime"
           },
           {
             "label": "New end",
-            "value": "{{config.new_end_at:date}}"
+            "value": "{{config.new_end_at}}",
+            "format": "datetime"
           },
           {
             "label": "Visitor told",
@@ -10281,7 +11119,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "reschedule-booking-managed": {
     "recipe_id": "reschedule-booking-managed",
     "chat_exposed": false,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "requires": [],
     "metadata": {
@@ -10296,7 +11134,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "reception",
         "managed-door"
       ],
-      "budget_ms": 30000
+      "budget_ms": 30000,
+      "min_recued_version": "26.12.26"
     },
     "variables": {
       "booking_id": {
@@ -10305,12 +11144,14 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "default": ""
       },
       "new_start_at": {
-        "label": "New start (unix ms)",
+        "label": "New start",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       },
       "new_end_at": {
-        "label": "New end (unix ms)",
+        "label": "New end",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       }
@@ -10351,7 +11192,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "reschedule-calendar-event": {
     "recipe_id": "reschedule-calendar-event",
     "chat_exposed": false,
-    "version": 2,
+    "version": 3,
     "ttl": 60,
     "requires": [],
     "metadata": {
@@ -10366,11 +11207,13 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "reception",
         "owner-action"
       ],
-      "budget_ms": 20000
+      "budget_ms": 20000,
+      "min_recued_version": "26.12.26"
     },
     "variables": {
       "calendar_slug": {
-        "label": "Calendar instance slug",
+        "label": "Calendar",
+        "help": "Its name under Connections → Calendar.",
         "type": "string",
         "default": ""
       },
@@ -10380,12 +11223,14 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "default": ""
       },
       "new_start_at": {
-        "label": "New start (unix ms)",
+        "label": "New start",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       },
       "new_end_at": {
-        "label": "New end (unix ms)",
+        "label": "New end",
+        "format": "epoch_ms",
         "type": "number",
         "default": null
       }
@@ -10471,7 +11316,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "rewrite-composed-mail": {
     "recipe_id": "rewrite-composed-mail",
     "chat_exposed": false,
-    "version": 1,
+    "version": 2,
     "ttl": 0,
     "metadata": {
       "name": "Rewrite a composed email",
@@ -10496,21 +11341,25 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "sender_email": {
         "label": "Sender address",
         "type": "string",
+        "optional": true,
         "default": ""
       },
       "to": {
         "label": "To",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "cc": {
         "label": "Cc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "bcc": {
         "label": "Bcc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "style": {
@@ -10632,11 +11481,11 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "save-file-to-folder": {
     "recipe_id": "save-file-to-folder",
     "chat_exposed": true,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "metadata": {
       "name": "Save a file to a folder",
-      "description": "Use “Save a file to a folder” in Recued. Save a file the user sent, such as an attachment on their email, into one of their folders. Pass its id (file:…) and the folder as the user named it: Receipts, or a path like documents/Receipts. It never replaces a file: a taken name gets a number. Tell the user where it went.",
+      "description": "Use “Save a file to a folder” in Recued. Save a file the user sent, such as an attachment on their email, into one of their folders. Pass its id (file:…) and the folder as the user named it: Receipts, or a path like documents/Receipts. It never replaces a file: a taken name gets a number. Tell the user where it went. A file that arrives can start it.",
       "author": "recued-core",
       "supported_platforms": [],
       "tags": [
@@ -10647,13 +11496,15 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "personal-organizer",
         "pack:personal-organizer"
       ],
-      "budget_ms": 20000
+      "budget_ms": 120000
     },
     "variables": {
       "file_id": {
         "label": "File",
-        "type": "string",
-        "help": "The file's id, as the files attached to the message list it (file:…)."
+        "type": "file_ref",
+        "default": "",
+        "optional": true,
+        "help": "The file's id, as the files attached to the message list it (file:…). Leave it empty when a file starts it."
       },
       "folder": {
         "label": "Folder",
@@ -10670,10 +11521,26 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
     "requires": [],
     "steps": [
       {
+        "id": "started_by_file",
+        "transform": "compare",
+        "left": "{{context.event.payload.platform}}",
+        "operator": "equal",
+        "right": "file"
+      },
+      {
+        "id": "file",
+        "transform": "ternary",
+        "if": "{{step.started_by_file}}",
+        "then": "{{context.event.payload.record_id}}",
+        "else": "{{config.file_id}}",
+        "fail_on": "{{step.file}} is_empty",
+        "fail_reason": "Choose the file to save."
+      },
+      {
         "id": "save",
         "op": "core.storage.file.save-to-folder",
         "args": {
-          "file_id": "{{config.file_id}}",
+          "file_id": "{{step.file}}",
           "folder": "{{config.folder}}",
           "name": "{{config.file_name}}"
         }
@@ -10706,14 +11573,191 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       ]
     }
   },
+  "save-mail-attachments": {
+    "recipe_id": "save-mail-attachments",
+    "chat_exposed": false,
+    "version": 1,
+    "ttl": 0,
+    "requires": [],
+    "metadata": {
+      "name": "Save an email's files",
+      "description": "Use “Save an email's files” in Recued. Saves every file that came with one email into one of your folders, such as Receipts. It never replaces a file: a taken name gets a number. Pass the email's mailbox and id, or let a mail fact start it to save that fact's email. A file this server holds no copy of is listed, not saved.",
+      "author": "recued-core",
+      "supported_platforms": [],
+      "tags": [
+        "mail",
+        "file",
+        "folder",
+        "save",
+        "attachment",
+        "mail-fact",
+        "personal-organizer",
+        "pack:personal-organizer",
+        "deterministic"
+      ],
+      "budget_ms": 60000,
+      "min_recued_version": "26.12.26"
+    },
+    "variables": {
+      "slug": {
+        "label": "Mailbox",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "record_id": {
+        "label": "Email",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+      },
+      "folder": {
+        "label": "Folder",
+        "type": "string",
+        "help": "The folder, the way you named it: a connected folder (documents), a folder inside one (Receipts), or a path from a connected folder (documents/Receipts/2026). My folders lists them."
+      }
+    },
+    "steps": [
+      {
+        "id": "email",
+        "transform": "defaults",
+        "fields": {
+          "mail_slug": {
+            "value": "{{context.event.payload.record.fact.email.slug}}",
+            "fallback": "{{config.slug}}"
+          },
+          "mail_record_id": {
+            "value": "{{context.event.payload.record.fact.email.record_id}}",
+            "fallback": "{{config.record_id}}"
+          }
+        }
+      },
+      {
+        "id": "has_email",
+        "transform": "all",
+        "conditions": [
+          "{{step.email.mail_slug}} is_not_empty",
+          "{{step.email.mail_record_id}} is_not_empty"
+        ],
+        "fail_on": "{{step.has_email}} equal false",
+        "fail_reason": "Choose the email to save the files of: its mailbox and its id, as reading the email shows them."
+      },
+      {
+        "id": "files",
+        "op": "core.mail.attachments-read",
+        "cache": "fresh",
+        "args": {
+          "slug": "{{step.email.mail_slug}}",
+          "record_id": "{{step.email.mail_record_id}}",
+          "missing": "refuse"
+        },
+        "fail_on": "{{step.files.found}} equal false",
+        "fail_reason": "That mailbox holds no such email now: it may have been deleted or moved."
+      },
+      {
+        "id": "save",
+        "op": "core.storage.file.save-to-folder",
+        "foreach": "{{step.files.attachments}}",
+        "args": {
+          "file_id": "{{item.file_id}}",
+          "folder": "{{config.folder}}"
+        }
+      },
+      {
+        "id": "saved",
+        "transform": "filter",
+        "array": "{{step.save}}",
+        "field": "ok",
+        "operator": "equal",
+        "value": true
+      },
+      {
+        "id": "saved_count",
+        "transform": "count",
+        "input": "{{step.saved}}"
+      },
+      {
+        "id": "file_count",
+        "transform": "count",
+        "input": "{{step.files.attachments}}"
+      },
+      {
+        "id": "missing_count",
+        "transform": "count",
+        "input": "{{step.files.unavailable}}"
+      },
+      {
+        "id": "failed",
+        "transform": "filter",
+        "array": "{{step.save}}",
+        "field": "ok",
+        "operator": "equal",
+        "value": false
+      },
+      {
+        "id": "failed_lines",
+        "transform": "map",
+        "array": "{{step.failed}}",
+        "expression": "{{item.item.filename}}: {{item.error.message}}"
+      },
+      {
+        "id": "failed_text",
+        "transform": "join",
+        "array": "{{step.failed_lines}}",
+        "separator": " "
+      },
+      {
+        "id": "not_saved",
+        "transform": "default",
+        "value": "{{step.failed_text}}",
+        "fallback": "None"
+      },
+      {
+        "id": "card",
+        "transform": "to_summary",
+        "fields": [
+          {
+            "label": "Folder",
+            "value": "{{config.folder}}"
+          },
+          {
+            "label": "Saved",
+            "value": "{{step.saved_count}} of {{step.file_count}}"
+          },
+          {
+            "label": "Not saved",
+            "value": "{{step.not_saved}}"
+          },
+          {
+            "label": "Not on this server",
+            "value": "{{step.missing_count}}"
+          },
+          {
+            "label": "Scope",
+            "value": "The files of one email. Never sends or replies."
+          }
+        ]
+      }
+    ],
+    "output": {
+      "render": [
+        {
+          "type": "summary",
+          "source": "step.card"
+        }
+      ]
+    }
+  },
   "send-composed-mail": {
     "recipe_id": "send-composed-mail",
     "chat_exposed": true,
-    "version": 2,
+    "version": 3,
     "ttl": 0,
     "metadata": {
       "name": "Send a composed email",
-      "description": "Use “Send a composed email” in Recued. Sends one email, written in full, from one of the owner's enrolled mailboxes. Sending is irreversible, so it stops at the approval gate first, and the approval names the recipients, the subject, and every attached file. Attachments travel as references to files the owner already holds, never as bytes.",
+      "description": "Use “Send a composed email” in Recued. Sends one email, written in full, from one of the owner's enrolled mailboxes. Sending is irreversible: run by an AI or a schedule, it stops at the approval gate first, and the approval names the recipients, the subject, and every file. Attachments travel as references to files the owner already holds, never as bytes.",
       "author": "recued-core",
       "supported_platforms": [],
       "budget_ms": 30000,
@@ -10743,11 +11787,13 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "cc": {
         "label": "Cc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "bcc": {
         "label": "Bcc",
         "type": "array",
+        "optional": true,
         "default": []
       },
       "subject": {
@@ -10768,28 +11814,33 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       "attachments": {
         "label": "Attachments",
         "type": "file_ref[]",
+        "optional": true,
         "default": [],
         "help": "Files to attach, by their file ids. The approval names each one."
       },
       "in_reply_to": {
         "label": "In reply to",
         "type": "string",
+        "optional": true,
         "default": ""
       },
       "reply_to": {
         "label": "Reply to",
         "type": "string",
+        "optional": true,
         "default": ""
       },
       "reconciliation_id": {
         "label": "Delivery reference",
         "type": "string",
+        "optional": true,
         "default": null,
         "help": "Optional. Lets a retry of a send to one recipient be checked instead of repeated; leave it empty for a send to several."
       },
       "references": {
         "label": "Thread references",
         "type": "array",
+        "optional": true,
         "default": []
       }
     },
@@ -10823,9 +11874,220 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       ]
     }
   },
+  "send-file-by-mail": {
+    "recipe_id": "send-file-by-mail",
+    "chat_exposed": false,
+    "version": 2,
+    "ttl": 0,
+    "requires": [
+      "mail_send"
+    ],
+    "metadata": {
+      "name": "Send a file by email",
+      "description": "Use “Send a file by email” in Recued. Emails one file to the addresses you give, with your words above it. A file that is too big for an email is not sent, and no email goes without it. Started by a file that arrives, it sends that file, and to one address it sends it once. It can check the file for viruses first.",
+      "author": "recued-core",
+      "supported_platforms": [],
+      "tags": [
+        "mail",
+        "file",
+        "send",
+        "outbound",
+        "attachment",
+        "deterministic"
+      ],
+      "budget_ms": 240000,
+      "min_recued_version": "26.12.26"
+    },
+    "variables": {
+      "file_id": {
+        "label": "File",
+        "type": "file_ref",
+        "default": "",
+        "optional": true,
+        "help": "The file to send. Leave it empty when a file starts it."
+      },
+      "sender_mail_instance": {
+        "label": "Send from",
+        "type": "string",
+        "default": "",
+        "help": "The mailbox to send from, by its name on this server."
+      },
+      "to": {
+        "label": "Send to",
+        "type": "array",
+        "default": [],
+        "help": "The addresses to send it to, one per entry."
+      },
+      "cc": {
+        "label": "Cc",
+        "type": "array",
+        "default": [],
+        "optional": true
+      },
+      "subject": {
+        "label": "Subject",
+        "type": "string",
+        "default": "",
+        "optional": true,
+        "help": "Leave it empty to use the file's name."
+      },
+      "message": {
+        "label": "Message",
+        "type": "text",
+        "default": "",
+        "optional": true,
+        "help": "The words of the email. Leave it empty to use the file's name."
+      },
+      "check_viruses": {
+        "label": "Check for viruses first",
+        "type": "boolean",
+        "default": false,
+        "help": "On: the file is scanned first, and sent only if it is clean. This needs a virus scan pack, ClamAV or Windows Defender. Off, as it starts: it is sent without a scan."
+      }
+    },
+    "steps": [
+      {
+        "id": "started_by_file",
+        "transform": "compare",
+        "left": "{{context.event.payload.platform}}",
+        "operator": "equal",
+        "right": "file"
+      },
+      {
+        "id": "file",
+        "transform": "ternary",
+        "if": "{{step.started_by_file}}",
+        "then": "{{context.event.payload.record_id}}",
+        "else": "{{config.file_id}}",
+        "fail_on": "{{step.file}} is_empty",
+        "fail_reason": "Choose the file to send."
+      },
+      {
+        "id": "to_count",
+        "transform": "count",
+        "input": "{{config.to}}",
+        "fail_on": "{{config.to}} is_empty",
+        "fail_reason": "Give at least one address to send it to."
+      },
+      {
+        "id": "cc_count",
+        "transform": "count",
+        "input": "{{config.cc}}"
+      },
+      {
+        "id": "fenced",
+        "transform": "all",
+        "conditions": [
+          "{{step.started_by_file}} equal true",
+          "{{step.to_count}} equal 1",
+          "{{step.cc_count}} equal 0"
+        ]
+      },
+      {
+        "id": "recipient",
+        "transform": "ternary",
+        "if": "{{step.fenced}}",
+        "then": "{{config.to.0}}"
+      },
+      {
+        "id": "email",
+        "op": "core.mail.file-compose",
+        "cache": "fresh",
+        "args": {
+          "file_id": "{{step.file}}",
+          "subject": "{{config.subject}}",
+          "message": "{{config.message}}",
+          "recipient": "{{step.recipient}}"
+        }
+      },
+      {
+        "id": "scan_wanted",
+        "transform": "all",
+        "conditions": [
+          "{{config.check_viruses}} equal true",
+          "{{step.email.already_sent}} equal false"
+        ]
+      },
+      {
+        "id": "virus_check",
+        "op": "core.storage.file.scan",
+        "cache": "fresh",
+        "skip_when": "{{step.scan_wanted}} equal false",
+        "args": {
+          "file_ids": "{{step.email.attachments}}"
+        }
+      },
+      {
+        "id": "send",
+        "op": "core.mail.send",
+        "skip_when": "{{step.email.already_sent}} equal true",
+        "args": {
+          "sender_mail_instance": "{{config.sender_mail_instance}}",
+          "to": "{{config.to}}",
+          "cc": "{{config.cc}}",
+          "subject": "{{step.email.subject}}",
+          "body": "{{step.email.body}}",
+          "body_format": "text",
+          "attachments": "{{step.email.attachments}}",
+          "reconciliation_id": "{{step.email.reconciliation_id}}"
+        }
+      },
+      {
+        "id": "sent_before",
+        "transform": "any",
+        "conditions": [
+          "{{step.email.already_sent}} equal true",
+          "{{step.send.already_sent}} equal true"
+        ]
+      },
+      {
+        "id": "to_text",
+        "transform": "join",
+        "array": "{{config.to}}",
+        "separator": ", "
+      },
+      {
+        "id": "outcome",
+        "transform": "ternary",
+        "if": "{{step.sent_before}}",
+        "then": "Already sent: it was not sent again.",
+        "else": "Sent."
+      },
+      {
+        "id": "card",
+        "transform": "to_summary",
+        "fields": [
+          {
+            "label": "Sent to",
+            "value": "{{step.to_text}}"
+          },
+          {
+            "label": "File",
+            "value": "{{step.email.file.filename}}"
+          },
+          {
+            "label": "Subject",
+            "value": "{{step.email.subject}}"
+          },
+          {
+            "label": "Outcome",
+            "value": "{{step.outcome}}"
+          }
+        ]
+      }
+    ],
+    "output": {
+      "render": [
+        {
+          "type": "summary",
+          "source": "step.card"
+        }
+      ]
+    }
+  },
   "set-paperless-sync-state": {
     "recipe_id": "set-paperless-sync-state",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -10850,7 +12112,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
     "variables": {
       "id": {
         "label": "Source link",
-        "type": "string"
+        "type": "record_ref",
+        "entity": "sync_link"
       },
       "state": {
         "label": "Sync state",
@@ -10933,7 +12196,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{config.id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{step.link.record._record.revision}}",
           "set": {
             "state": "{{config.state}}",
@@ -10977,7 +12240,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "stalled-projects": {
     "recipe_id": "stalled-projects",
     "chat_exposed": true,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "metadata": {
       "name": "Stalled projects",
@@ -11099,15 +12362,34 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "right": 0
       },
       {
+        "id": "next_action_prompt_pii_protect",
+        "transform": "pii-protect",
+        "data": {
+          "intervention_text": "{{step.intervention_text}}"
+        },
+        "fields": [
+          {
+            "path": "intervention_text",
+            "kind": "content"
+          }
+        ]
+      },
+      {
         "id": "next_action_prompt",
         "skip_when": "{{step.any_intervention}} not_equal true",
         "op": "core.ai.generate",
         "args": {
-          "llm.data": "Projects with no recent activity or no next action: {{step.intervention_text}}",
+          "llm.data": "Projects with no recent activity or no next action: {{step.next_action_prompt_pii_protect.aliased.intervention_text}}",
           "llm.template_type": "next_action_prompt",
           "llm.tone": "concise",
           "llm.model_hint": "fast"
         }
+      },
+      {
+        "id": "next_action_prompt_pii_restore",
+        "transform": "pii-restore",
+        "data": "{{step.next_action_prompt}}",
+        "ledger_handle": "{{step.next_action_prompt_pii_protect.ledger_handle}}"
       },
       {
         "id": "card",
@@ -11127,7 +12409,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Suggested next-action prompt",
-            "value": "{{step.next_action_prompt.content}}"
+            "value": "{{step.next_action_prompt_pii_restore.restored.content}}"
           }
         ]
       }
@@ -11613,7 +12895,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "sync-paperless-documents": {
     "recipe_id": "sync-paperless-documents",
-    "version": 5,
+    "version": 6,
     "chat_exposed": false,
     "ttl": 0,
     "metadata": {
@@ -11753,7 +13035,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{item.id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{item._record.revision}}",
           "set": {
             "last_result": "Connection points to another Paperless server; reconnect before syncing"
@@ -11767,7 +13049,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{item.id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{item._record.revision}}",
           "set": {
             "busy": true,
@@ -12605,7 +13887,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "op": "recued-core.paperless-ngx.sync_link.update",
         "args": {
           "id": "{{item.link.id}}",
-          "expected_version": 7,
+          "expected_version": 8,
           "expected_revision": "{{item.link._record.revision}}",
           "set": {
             "asset_id": "{{item.asset_id}}",
@@ -12687,7 +13969,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
           },
           {
             "label": "Automation",
-            "value": "Complete the first import, then schedule this recipe with the same connection saved on its dish. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
+            "value": "Complete the first import, then schedule this recipe with the same connection. In Automation, open the schedule and review Scheduled local writes to allow recurring updates. Manage source links in Sync settings."
           }
         ]
       }
@@ -12700,11 +13982,13 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         },
         {
           "type": "table",
-          "source": "step.table"
+          "source": "step.table",
+          "label": "Documents checked"
         },
         {
           "type": "table",
-          "source": "step.changed_source_table"
+          "source": "step.changed_source_table",
+          "label": "Documents from another server"
         }
       ]
     }
@@ -12712,12 +13996,12 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "tell-booking-visitor": {
     "recipe_id": "tell-booking-visitor",
     "chat_exposed": true,
-    "version": 1,
+    "version": 2,
     "ttl": 0,
     "requires": [],
     "metadata": {
       "name": "Tell a booking's visitor about a change",
-      "description": "Use “Tell a booking's visitor about a change” in Recued. Emails the visitor who booked through your reception page about a change to their booking, such as a new time or a cancellation. Their address stays sealed in Recued, and it asks you before it sends.",
+      "description": "Use “Tell a booking's visitor about a change” in Recued. Emails the visitor who booked through your reception page about a change to their booking, such as a new time or a cancellation. Their address stays sealed in Recued. Run it yourself and it is sent at once. When an AI or a schedule runs it, Recued asks you first.",
       "author": "recued-core",
       "supported_platforms": [],
       "tags": [
@@ -12743,7 +14027,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "default": "About your booking"
       },
       "sender_mail_instance": {
-        "label": "Send from (mail account slug)",
+        "label": "Send from",
+        "help": "The mailbox’s name under Connections → Mail.",
         "type": "string",
         "default": ""
       }
@@ -13022,7 +14307,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "triage-inbox": {
     "recipe_id": "triage-inbox",
     "chat_exposed": true,
-    "version": 2,
+    "version": 3,
     "ttl": 60,
     "metadata": {
       "name": "Triage inbox",
@@ -13052,7 +14337,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "help": "Sends to every channel you have set up, unless you choose some, such as Slack, email or in-app."
       },
       "min_confidence": {
-        "label": "Min confidence to notify (0..1)",
+        "label": "How sure the AI must be to tell you (0 to 1)",
         "type": "number",
         "default": 0.6
       }
@@ -13076,6 +14361,22 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       }
     ],
     "steps": [
+      {
+        "id": "is_from_owner",
+        "transform": "all",
+        "conditions": [
+          {
+            "field": "{{step.message.record.hot_fields.direction}}",
+            "operator": "in",
+            "value": [
+              "outbound",
+              "draft"
+            ]
+          },
+          "{{step.message.record.hot_fields.came_in}} not_equal true"
+        ],
+        "stop_when": "{{step.is_from_owner}} equal true"
+      },
       {
         "id": "defaults",
         "transform": "defaults",

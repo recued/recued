@@ -72,7 +72,18 @@ describe('Chat answer citations', () => {
     ]);
   });
 
+  it('links the two pages of the app an answer points at: a goal\'s and a conversation', () => {
+    const goal = '#automation/goals/3f9a'; const chat = '#chat/session/scheduled-conversation';
+    expect(answerTextSegments(`[Open the goal](${goal}), [Open scheduled conversation](${chat})`)).toEqual([
+      { kind: 'link', label: 'Open the goal', href: goal }, { kind: 'text', text: ', ' },
+      { kind: 'link', label: 'Open scheduled conversation', href: chat },
+    ]);
+  });
+
   it.each([
+    ['a goal\'s list or another part of Automation', '[goals](#automation/goals) and [schedules](#automation/schedules/prompt/s1)'],
+    ['a goal\'s address with more after it', '[goal](#automation/goals/3f9a/end)'],
+    ['a chat address that sends something', '[chat](#chat/new)'],
     ['a script URL', '[open](javascript:alert(1))'],
     ['an external URL', '[offer](https://example.com/offer)'],
     ['a protocol-relative URL', '[offer](//example.com/offer)'],
@@ -96,8 +107,36 @@ describe('Chat answer citations', () => {
     expect(shape(host)).toEqual([{ link: label, href: record, children: 0 }]);
   });
 
+  // 2026-12-24 — as real answers write it: "Quelle: #data/mail/record/…" showed as raw text.
+  it('links an address written with no link around it, by what it opens', () => {
+    const file = '#data/files/record/received/file-9', event = '#data/calendar/record/work/event-1';
+    const goal = '#automation/goals/3f9a', chat = '#chat/session/s-1';
+    for (const [text, shown, hrefs] of [
+      [`Neue Daten stehen nicht darin.\n\nQuelle: ${record}`, 'Neue Daten stehen nicht darin.Quelle: email', [record]],
+      [`They arrive on Wednesday [${record}].`, 'They arrive on Wednesday [email].', [record]],
+      [`(Bron: ${record}) — ${event}, ${file}.`, '(Bron: email) — event, file.', [record, event, file]],
+      [`Your goal: <${goal}>; **Source: ${chat}**`, 'Your goal: goal; Source: conversation', [goal, chat]],
+      [`[${record}](${record})`, 'email', [record]],
+    ] as const) {
+      const host = paint(text);
+      expect(host.textContent.replaceAll('\n', '')).toBe(shown);
+      expect(descendants(host, 'A').map(link => link.getAttribute('href'))).toEqual(hrefs);
+    }
+  });
+
+  it('names a read of this answer\'s by its own name, and leaves every other address as it is written', () => {
+    const boiler = { id: 'src_' + 'a'.repeat(24), kind: 'asset', asset_id: 'asset:boiler', label: 'Boiler', read_version: 'b'.repeat(64), read_at: 1 } as ChatSourceCitation;
+    expect(shape(paint(`Checked in January #source/${boiler.id}.`, [boiler]))).toEqual([
+      { text: 'Checked in January ' }, { link: 'Boiler', href: '#yours/asset/asset%3Aboiler', children: 0 }, { text: '.' }]);
+    for (const text of [`Checked in January #source/${boiler.id}.`, 'Settings are under #settings/ai-models.', 'It is #data/mail/record/work',
+      `\\${record}`, `https://example.com/${record}`, `{"citations":["${record}"]}`, 'A tag like #data or #chat stays.']) {
+      expect(paint(text).textContent).toBe(text); expect(descendants(paint(text), 'A')).toEqual([]);
+    }
+    expect(descendants(paint(`\`${record}\``), 'A')).toEqual([]);
+  });
+
   it('keeps unsupported syntax literal inside separate prose paragraphs', () => {
-    const text = 'No citation here.\n\n[Draft] (not a link) and #data/mail/record/work/x';
+    const text = 'No citation here.\n\n[Draft] (not a link) and #data/mail/record/work';
     const host = paint(text);
     expect(descendants(host, 'P').map(node => node.textContent)).toEqual(text.split('\n\n'));
     expect(descendants(host, 'A')).toEqual([]);
@@ -219,6 +258,44 @@ it('builds asset and file links only from this answer’s typed source catalog',
     expect(answerTextSegments(prose, [source]).every(s => s.kind === 'text')).toBe(true);
   }
   expect(answerTextSegments(`[uncited](#source/${source.id})`)).toEqual([{ kind: 'text', text: `[uncited](#source/${source.id})` }]);
+});
+
+// 2026-12-25 — "[source](#source/src_…)" stood in the answer as raw text until its last word was written.
+describe('an answer that is still being written', () => {
+  const writing = (text: string): FakeNode => {
+    const host = makeNode('DIV');
+    renderAnswerText(doc, host as unknown as HTMLElement, text, undefined, 'answer', true);
+    return host;
+  };
+
+  it('never shows an address or the start of a link, wherever the text has got to', () => {
+    const answer = `## The roof\n\nThe offer is **€4,000** [source](#source/${source.id}), and **Ada's note [says so](#source/${documentSource.id})**.\n\n`
+      + `- Ask [Ada](${record}) by Friday\n- Quelle: #source/${source.id}\n- See <${record}>\n\nMore in [src_${'a'.repeat(24)}](#source/${source.id}).`;
+    for (let end = 1; end <= answer.length; end += 1) {
+      const shown = writing(answer.slice(0, end)).textContent;
+      expect([end, shown.slice(-60), /\]\(|\[|#source|src_|#data/u.test(shown)]).toEqual([end, shown.slice(-60), false]);
+    }
+  });
+
+  it('says a mark’s words where its link will stand, so that nothing moves when it is one', () => {
+    const answer = `The offer is €4,000 [source](#source/${source.id}). Paid in May ([invoice 12](#source/${documentSource.id})), see #source/${source.id}.`;
+    expect(shape(writing(answer))).toEqual([{ text: 'The offer is €4,000 source. Paid in May (invoice 12), see source.' }]);
+    expect(paint(answer, [source, documentSource]).textContent).toBe('The offer is €4,000 source. Paid in May (invoice 12), see Saved hose.');
+  });
+
+  it('leaves code, brackets inside the text and other addresses as they are written', () => {
+    for (const text of [`Write \`[source](#source/${source.id})\` there.`, `Write \`[source](#source/${source.id}`, 'Row [2] and [draft] stay, and [a site](https://example.com) too.',
+      'Order #4417 is the #1 choice.', 'Settings are under #settings/ai-models now.']) {
+      expect(writing(text).textContent).toBe(paint(text).textContent);
+    }
+    const fenced = `Here:\n\n\`\`\`md\n[source](#source/${source.id})\n[sou`;
+    expect(descendants(writing(fenced), 'CODE')[0]?.textContent).toBe(`[source](#source/${source.id})\n[sou`);
+  });
+
+  it('changes nothing about a finished answer', () => {
+    const text = `Unknown [source](#source/src_${'e'.repeat(24)}) and [half](#sou`;
+    expect(paint(text).textContent).toBe(text);
+  });
 });
 
 it('never treats a catalog label or extra href as HTML or a destination', () => {

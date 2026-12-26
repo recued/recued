@@ -23,6 +23,7 @@
  */
 
 import type { ApprovalValueLabels } from './ask-detail-label.js';
+import type { ArgsBrief } from './batched-approval.js';
 import type { BrowserPassOffer } from './browser-pass.js';
 import type { ContractSnapshot, ExecutionSource } from './commits.js';
 import {
@@ -81,7 +82,9 @@ export interface PreflightForeachCover {
   readonly total: number;
   readonly items?: ReadonlyArray<{
     readonly summary: string;
-    readonly args_preview: Record<string, unknown>;
+    readonly args_preview?: Record<string, unknown>;
+    /** Of a call whose arguments were too long to be kept here, in place of them. */
+    readonly args_brief?: ArgsBrief;
   }>;
 }
 
@@ -135,6 +138,10 @@ export interface PreflightCheckpointContext {
    *  older binary ignores it, and an ask without it is titled by its
    *  operation. */
   recipe_title?: string;
+  /** The held call writes only a pack's own records, which this server keeps (`packWriteStaysInRecued`), read from its
+   *  installed manifest when it was held, so its ask says the change stays in Recued. Display only, like
+   *  `recipe_title`: an older binary ignores it and keeps the outside wording. */
+  stays_in_recued?: true;
   /** A value the held call passes by a name the owner does not know it by,
    *  and what they do know it by: each sending mailbox's name, as its address
    *  (`{ sender_mail_instance: { recueddev: 'recued.dev@gmail.com (Gmail)' } }`).
@@ -152,13 +159,17 @@ export interface PreflightCheckpointContext {
    *  only, like `value_labels`: not checked by the guard below, and read defensively.
    *  D-410 slice 4a, part 2 — a held AI tool call has them only from its host: an AI automation's
    *  reply, its text whole, whom it goes to and its thread, listed in place of its arguments. */
-  held_details?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly ai_written?: true }>;
+  held_details?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly ai_written?: true;
+    /** 2026-12-24 — no person can read it (`isInternalReference`): the card keeps it under "The technical bits", and a
+     *  message names it without its value. */
+    readonly detail?: true }>;
   /** D-410 slice 4a, part 2 — an AI automation's held call: why it asks, as rows its host wrote when
    *  it held the call (`aiAutomationAskRows`): the case's incident rank, the action's term and rank,
    *  the cell, what made it ask beyond the cell, and what a Deny does (§15.5). Every channel's ask
    *  lists them after what the call does. Display only, like `value_labels`: not checked by the
-   *  guard below, and read defensively. */
-  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string }>;
+   *  guard below, and read defensively. 2026-12-24 — `detail`: how it was decided, which a message
+   *  leaves out and the app's card keeps under "The technical bits". */
+  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly detail?: true }>;
   /** D-336 slice G — the notes already in memory a held `memory.write` meets, found when it
    *  was held, so every channel's ask says what it contradicts. Display only, like
    *  `value_labels`: not checked by the guard below, and read defensively
@@ -182,6 +193,9 @@ export interface PreflightCheckpointContext {
    *  only, like `recipe_title`: an older binary ignores it, and the ask reads
    *  it defensively. */
   browser_target?: HeldBrowserTarget;
+  /** D-423 P3b — where a number the held write types came from: an email of the last hour, or a page the same app has
+   *  read. Every channel's ask says it. Display only, read defensively (`readTypedFrom`). */
+  typed_from?: import('./typed-from.js').TypedFrom;
   /** D-335 slice F — the pass this hold's two site answers would mint ("Allow on <site> for
    *  this session", "Always allow on <site>"): who × recipe × site as the hold read them.
    *  Present only when all three are known, and then the ask offers those answers; the
@@ -207,6 +221,19 @@ export interface PreflightCheckpointContext {
    *  reviewable, the text whole. Display only, like `value_labels`: not checked by the guard below,
    *  and read defensively (`readAiWrittenArgs`). */
   ai_written_args?: readonly string[];
+  /** What the held item of a loop hands its action, when the approval is for that item alone: the only one, the last one
+   *  left, one that asks for itself. `step_state` has the result of the item before it. Display only. */
+  foreach_call?: Record<string, unknown>;
+  /** D-429 §3.2 — what was still to fill in at the gate, by call in foreach_cover order. Check against the edited words before showing. */
+  message_gaps?: readonly (readonly { readonly arg: string; readonly gap: string }[])[];
+  /** D-348 A10, D-416 — in a run an event started, the held write's arguments that pick its record, file or person
+   *  and that the words of what started it reach (`eventPickedArgsOfStep`), when only they made a write the owner
+   *  alone sees ask. Present ⇒ the ask names what started it (`EVENT_PICKED_NOTES`, by `event_picked_by`) and its
+   *  card shows each of them. Display only, read defensively (`readEmailPickedArgs`); the key keeps A10's name. */
+  email_picked_args?: readonly string[];
+  /** D-416 §6 — what started that run, for the note: absent on a hold from before D-416, which was an email's.
+   *  Display only, read defensively (`readEventPickedBy`). */
+  event_picked_by?: import('./ai-decided-writes.js').EventPickedBy;
   /** D-409 ruling 16 — the learned rule this hold's ask offers as "Always allow (30 days / 100 uses)": exactly this
    *  call, for its recipe and how it was started, once the learner has its three. Present only then; the answer makes
    *  it if the learner still offers it. Read defensively (`readChainRuleAskOffer`). */
@@ -287,6 +314,10 @@ export interface RawOpCheckpoint {
    *  claim linker pairs a save with the contact its turn added. A chat's source carries its own
    *  turn. Tier-1 holds only. */
   tier1_turn_id?: string;
+  /** 2026-12-24 — the time zone a held chat write was asked on, so the resumed call runs on that clock: 08:00 is 08:00
+   *  there, and "today" is the owner's day. Given none, it kept an appointment's time on UTC (`dispatchResumedTier1Call`).
+   *  An AI app's call has no turn, so its hold has none. Tier-1 holds only. */
+  tier1_time_zone?: string;
   /** The full Tier-P wire op id (`<publisher>.<pack>.<operation>`) — display
    *  + agent-facing message + audit continuity. */
   op_id: string;
@@ -505,6 +536,13 @@ export interface Checkpoint {
    *  state a fresh execution re-seeds from. `{}` when the gate fires
    *  before any step has produced output. */
   step_state: Record<string, unknown>;
+  /** A gateway stopped before exhausting these lists. Only paths and certainty survive beside
+   *  the snapshot. Row counts and any later cuts are read from step_state on resume. */
+  list_reads?: ReadonlyArray<{ id: string; path: readonly string[]; sure: boolean }>;
+  /** D-428 §5.3 — the email this run goes back to, as its sender was confirmed or not when the run started: read once,
+   *  since a step may move the email, which then has another id. Its asks say so (`UNCONFIRMED_SENDER_NOTES`), and the
+   *  resumed run keeps it. Read defensively (`readStartingEmail`). */
+  starting_email?: import('./ai-decided-writes.js').StartingEmail;
   /** Engine phase and completed watcher outputs; absent on legacy sequential
    * checkpoints. A resumed watcher must still qualify before prefetch. */
   execution_phase?: 'trigger' | 'prefetch' | 'sequential';
@@ -653,6 +691,7 @@ const isRawOpCheckpoint = (value: unknown): boolean => {
   } else if (v.catalog_slug === TIER1_HOLD_CATALOG_SLUG) return false;
   if (v.tier1_session_id !== undefined && (v.tier1_tool === undefined || !nonEmpty(v.tier1_session_id))) return false;
   if (v.tier1_turn_id !== undefined && (v.tier1_tool === undefined || !nonEmpty(v.tier1_turn_id))) return false;
+  if (v.tier1_time_zone !== undefined && (v.tier1_tool === undefined || !nonEmpty(v.tier1_time_zone))) return false;
   return true;
 };
 
@@ -826,6 +865,7 @@ export const isCheckpoint = (value: unknown): value is Checkpoint => {
         && p.lift_reason !== 'review_customer_payment'
         && p.lift_reason !== 'quality'
         && p.lift_reason !== 'ai_automation_cell'
+        && p.lift_reason !== 'review_goal'
         && !isEveryTimeLiftReason(p.lift_reason)
       ) return false;
     }
@@ -852,6 +892,9 @@ export const isCheckpoint = (value: unknown): value is Checkpoint => {
   ) {
     return false;
   }
+  if (v.list_reads !== undefined && (!Array.isArray(v.list_reads)
+    || v.list_reads.some((read) => !read || !nonEmpty(read.id) || typeof read.sure !== 'boolean'
+      || !Array.isArray(read.path) || !read.path.every(nonEmpty)))) return false;
   if (v.foreach_progress !== undefined) {
     if (v.raw_op !== undefined
       || typeof v.foreach_progress !== 'object'

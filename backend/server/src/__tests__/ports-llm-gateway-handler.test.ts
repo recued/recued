@@ -48,7 +48,7 @@ import {
   llmGatewayWaitingTrailer,
 } from '../ports/llm-gateway/held-calls.js';
 import { ChatContextLengthError } from '../chat-turn-executor.js';
-import { resolveLlmSystemPrompt } from '../llm-system-prompt.js';
+import { DEFAULT_LLM_GATEWAY_ROLE_INSTRUCTIONS, buildLlmGatewaySharedSystemPrompt, resolveLlmSystemPrompt } from '../llm-system-prompt.js';
 
 const NOW = 1_720_000_000_000;
 const TOKEN_ID = 'inbound-token-1';
@@ -2275,6 +2275,38 @@ describe('createLlmGatewaySharedChatCompletionProvider', () => {
     expect(assertLiveAuthority.mock.invocationCallOrder[1])
       .toBeLessThan(adapterComplete.mock.invocationCallOrder[1]!);
   });
+
+  // 2026-12-25 — the message is Chat's, and a Claude declines the one line of it that asks for its whole working. Chat left
+  // that line out for a Claude; an app that asked the owner's Claude through this door was still told that it declined.
+  it.each([['anthropic', 'claude-opus-5-6', false], ['openai', 'gpt-5.6', true]] as const)(
+    'asks for the working only where the model gives it: %s %s', async (vendor, model, asked) => {
+      const config = baseConfig({ slot_1: { provider: vendor, model, api_key: 'sk-test', speed: 'fast', supports_json: true, context_window_tokens: 128_000 } });
+      const resolved = resolveLlmGatewayRoute(config);
+      if (!resolved.ok) throw new Error(resolved.message);
+      const manifest: IngredientManifest = { slug: 'gateway-claude-test', name: 'Gateway', description: 'Gateway', author: 'recued', kind: 'ai', category: 'ai',
+        risk_tier: 'read', input: { 'llm.system_prompt': null, 'llm.prompt': null, 'llm.output_format': 'json' }, output: { result: 'body' } };
+      const sent: string[] = [];
+      const provider = createLlmGatewaySharedChatCompletionProvider({
+        orchestrator: { runLlmGatewayTurn: async (turn: LlmGatewayTurnInput) => {
+          await turn.execute_ai_call(manifest, { 'llm.system_prompt': turn.system_prompt, 'llm.prompt': 'hi', 'llm.output_format': 'json',
+            'llm.force_layer': 'byok', 'llm.pin_slot': 'slot_1', 'llm.model_hint': 'fast' });
+          return { turn_id: 'turn-claude', assistant_content: 'done' };
+        } },
+        adapters: () => ({ provider: vendor, complete: async (_slot: unknown, messages: ReadonlyArray<{ role: string; content: string }>) => {
+          sent.push(messages[0]!.content);
+          return { text: JSON.stringify({ response: 'round', events: [], tool_calls: [] }), finish_reason: 'stop' as const, usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } };
+        } }),
+        quota: createQuotaTracker(), tabProbe: async () => new Set(),
+      });
+      const system_prompt = buildLlmGatewaySharedSystemPrompt({ role_instructions: DEFAULT_LLM_GATEWAY_ROLE_INSTRUCTIONS, systemToolsAllowed: false, callerPolicy: 'context' });
+      await provider.complete({ route: resolved.route, system_prompt, system_prompt_direct: 'raw', system_role: 'system', emit_caller_application_instructions: true,
+        messages: [{ role: 'user', content: 'hi' }], requested_model: 'ignored', model_alias: 'seller-primary', config, now: NOW, system_tools_allowed: false,
+        token: makeToken(), contract_id: CONTRACT_ID, allowed_tool_names: [], input_token_budget: 100_000, resolve_contract_snapshot: () => null });
+      expect(system_prompt).toContain('work the answer out here FIRST');
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.includes('work the answer out here FIRST')).toBe(asked);
+      expect(sent[0]).toContain('"response": "<short, calm reply>"');
+    });
 });
 
 describe('server llm_gateway legacy aliases', () => {

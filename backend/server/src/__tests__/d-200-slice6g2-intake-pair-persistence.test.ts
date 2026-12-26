@@ -298,6 +298,8 @@ describe('D-200 Slice 6g.2 intake pair registry and source resolution', () => {
       // This fixture's recipe declares no output, so its response carries nothing
       // and D-149's silence on a rejected submission still holds for it.
       renders_response: false, uses_ai: false,
+      // D-207 § 6.1a — this form names no offer, so a visitor whose run fails is not told about a payment.
+      sells: false,
     });
     expect(resolve({ ...config, display_name: 'Changed form' }, savedRecipe)).toEqual({
       kind: 'stale',

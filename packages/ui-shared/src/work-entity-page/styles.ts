@@ -887,12 +887,15 @@ ${TASK_DUE_STYLES}
   .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="direction"],[data-form-row="statement"],[data-form-row="counterparty_contact"]) {
     grid-column:1;
   }
-  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="promised_for_at"],[data-form-row="due_status"],[data-form-row="expiry_policy"]) {
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="promised_for_at"],[data-form-row="expiry_policy"],[data-form-row="derivation"]) {
     grid-column:2;
   }
   .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="direction"],[data-form-row="promised_for_at"]) { grid-row:1; }
-  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="statement"],[data-form-row="due_status"]) { grid-row:2; }
-  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="counterparty_contact"],[data-form-row="expiry_policy"]) { grid-row:3; }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="statement"],[data-form-row="expiry_policy"]) { grid-row:2; }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="counterparty_contact"],[data-form-row="derivation"]) { grid-row:3; }
+  /* An edit asks neither who owes nor where it came from. */
+  .work-entity-commitment-editor[data-mode="edit"] .form-renderer-form > [data-form-row="statement"] { grid-row:1; }
+  .work-entity-commitment-editor[data-mode="edit"] .form-renderer-form > [data-form-row="counterparty_contact"] { grid-row:2; }
   .work-entity-commitment-editor .form-renderer-form::before {
     content:"";
     grid-column:1 / -1;
@@ -900,7 +903,6 @@ ${TASK_DUE_STYLES}
     border-top:1px solid var(--rx-divider,var(--border));
   }
   .work-entity-commitment-editor .form-renderer-form > :is(
-    [data-form-row="derivation"], [data-form-row="derivation_confidence"],
     [data-form-row="monetary_amount"], [data-form-row="monetary_currency"],
     [data-form-row="derived_from_mail_thread"], [data-form-row="derived_from_meeting"],
     [data-form-row="blocks_task"], [data-form-row="blocks_project"]

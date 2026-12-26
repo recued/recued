@@ -288,6 +288,20 @@ describe('§ 234.4 — a durable PEER hold is a hold, to every consumer', () => 
     expect(res.success).toBe(false);
   });
 
+  it('D-428 §5.3 — keeps, for when it goes on, whether the sender of the email that started it was confirmed', async () => {
+    engineResult = baseEngineResult({ awaiting_peer: PEER_PAUSE });
+    const kept = async (execution_source: ExecutionSource) => {
+      const h = harness();
+      Object.assign(h.deps, { startingEmail: { ofEvent: () => 'failed', ofRecord: () => undefined } });
+      await handleExecute(h.deps, { recipe_id: RECIPE_ID, trigger_source: 'event_trigger', execution_source });
+      return (await h.deps.checkpointStore!.list()).map((saved) => saved.starting_email);
+    };
+    expect(await kept({ channel: 'reactive', actor: 'system', event_kind: 'data.mail.work.message.created', source_recipe: RECIPE_ID,
+      trigger_id: 'trg_1' } as ExecutionSource)).toEqual(['failed']);
+    // A chat's run goes back to no email, whatever its context holds.
+    expect(await kept(chatSource)).toEqual([undefined]);
+  });
+
   it('⛔⛔ does NOT tell paired clients the run FAILED', async () => {
     engineResult = baseEngineResult({ awaiting_peer: PEER_PAUSE });
     const h = harness();

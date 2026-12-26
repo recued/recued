@@ -13,6 +13,7 @@ import type { WarehouseEvent } from '@recued/warehouse-events';
 import {
   createMailFactWriter,
   factSourceHash,
+  mailFactGoneKey,
   MAIL_FACT_SWEEP_PAGE,
   sweepGoneEmails,
   type MailFactWriteInput,
@@ -1345,6 +1346,99 @@ describe('the same email found again under another id is not news (§5, ruling 1
     events.length = 0;
     writer.write(input('5@INBOX', { ref: { slug: 'home', record_id: '5@INBOX' }, envelope: { ...envelope('abc@ups.example'), slug: 'home' }, email_at: 2_000 }));
     expect(events).toHaveLength(1);
+  });
+});
+
+describe('D-348 — an email read here that left the mailbox and comes back is not news', () => {
+  const MID = 'abc@ups.example';
+  const envelope = (rfc_message_id: string | null, slug = 'work') => ({
+    slug, account_email: 'me@example.com', to: ['me@example.com'], cc: [],
+    sent_by_account: false, rfc_message_id, thread_id: 't-1',
+  });
+  /** It left the mailbox as its provider reported it: deleted to the trash, or moved out of the folders read. */
+  const leaves = (record_id: string, message_id: string = MID) =>
+    writer.removeEmails('work', [record_id], { message_ids: { [record_id]: message_id } });
+  const stamped = (message_id: string = MID, slug = 'work') => store.emailWasGone(slug, mailFactGoneKey(message_id)!);
+  const stamps = () => (db.prepare('SELECT COUNT(*) AS n FROM mail_fact_email_gone').get() as { n: number }).n;
+
+  beforeEach(() => {
+    store.createTemplate({ definition: upsTemplate(), origin: { kind: 'owner' } });
+  });
+
+  it('restored under its own id (Gmail’s Trash): its facts come back silently, and its stamp goes', () => {
+    writer.write(input('mail:1', { envelope: envelope(MID) }));
+    expect(events).toHaveLength(1);
+    leaves('mail:1');
+    expect(store.factsForEmail(ref('mail:1'))).toEqual([]);
+    expect(stamped()).toBe(true);
+    // Back: a first sighting, recent — news, as far as its mailbox can tell.
+    writer.markNews(ref('mail:1'));
+    expect(writer.write(input('mail:1', { envelope: envelope(MID) }))).toEqual({ facts: 1, events: 0 });
+    expect(events).toHaveLength(1);
+    expect(store.factsForEmail(ref('mail:1'))).toHaveLength(1);
+    expect(store.getEmailLedger(ref('mail:1'))).toMatchObject({ news: false });
+    expect(stamped()).toBe(false);
+  });
+
+  it('moved back under a new id (IMAP gives it one): nothing fires', () => {
+    writer.write(input('1@INBOX', { envelope: envelope(MID) }));
+    leaves('1@INBOX');
+    expect(writer.write(input('9@INBOX', { envelope: envelope(MID), content_fingerprint: 'other' })).events).toBe(0);
+    expect(events).toHaveLength(1);
+    expect(store.factsForEmail(ref('9@INBOX'))).toHaveLength(1);
+  });
+
+  it('leaving again stamps it again: back a second time, nothing fires', () => {
+    writer.write(input('mail:1', { envelope: envelope(MID) }));
+    leaves('mail:1');
+    writer.write(input('mail:1', { envelope: envelope(MID) }));
+    leaves('mail:1');
+    expect(stamped()).toBe(true);
+    expect(writer.write(input('mail:1', { envelope: envelope(MID) })).events).toBe(0);
+    expect(events).toHaveLength(1);
+  });
+
+  it('news not yet told when it left is told when it comes back: not read yet, or held by a call to the AI', () => {
+    // Seen, news, and gone before its facts were read.
+    writer.markNews(ref('mail:1'));
+    leaves('mail:1');
+    // Read, its fact waiting on the AI with the news (§4.3).
+    writer.write(input('mail:2', { envelope: envelope('def@ups.example'), may_trigger: false }));
+    store.enqueueAiJob({ job_id: 'maijob_held', email: ref('mail:2'), template_id: 'mtpl_1', may_trigger: true, attempts: 0, queued_at: clock });
+    leaves('mail:2', 'def@ups.example');
+    expect(stamps()).toBe(0);
+    expect(writer.write(input('mail:1', { envelope: envelope(MID) })).events).toBe(1);
+  });
+
+  it('the owner’s purge keeps nothing (D-403: fetched again, it is relisted, never news)', () => {
+    writer.write(input('mail:1', { envelope: envelope(MID) }));
+    writer.removeEmails('work', ['mail:1'], { purged: true, message_ids: { 'mail:1': MID } });
+    expect(stamps()).toBe(0);
+  });
+
+  it('keeps nothing without a Message-ID, for an email with no facts, or for a removal that does not say how', () => {
+    writer.write(input('mail:1', { envelope: envelope(null) }));
+    writer.removeEmails('work', ['mail:1'], { message_ids: {} });
+    // No template reads it: no facts, and nothing it could start.
+    writer.write(input('mail:2', {
+      envelope: envelope('hi@example.com'),
+      email: email({ from_address: 'friend@example.com', from_name: 'Friend', subject: 'Lunch?', body_text: 'See you at noon.' }),
+    }));
+    expect(store.factsForEmail(ref('mail:2'))).toEqual([]);
+    leaves('mail:2', 'hi@example.com');
+    // The boot sweep's removal: the row is gone, and its Message-ID with it (§5.3).
+    writer.write(input('mail:3', { envelope: envelope('ghi@ups.example') }));
+    writer.removeEmails('work', ['mail:3']);
+    expect(stamps()).toBe(0);
+  });
+
+  it('another mailbox’s copy is its own news', () => {
+    writer.write(input('mail:1', { envelope: envelope(MID) }));
+    leaves('mail:1');
+    events.length = 0;
+    writer.write(input('mail:7', { ref: { slug: 'home', record_id: 'mail:7' }, envelope: envelope(MID, 'home') }));
+    expect(events).toHaveLength(1);
+    expect(stamped(MID, 'work')).toBe(true);
   });
 });
 

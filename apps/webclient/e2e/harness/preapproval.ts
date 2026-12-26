@@ -6,6 +6,7 @@ import { RECORDS_REVIEW_FIXTURE } from './fixtures/records-review.js';
 import { preapprovalContinuationDemoReply } from './preapproval-continuation.js';
 
 const KEY = 'recued-test-preapproval';
+const timerParent = { recipe_id: 'autorun-live-1', publisher_id: 'recued-core', dish_id: 'dsh_autorun-live-1' };
 export const preapprovalDemoReply = (method: string, args: unknown): {
   result?: unknown; error?: { code: string; message: string };
 } | null => {
@@ -25,9 +26,16 @@ export const preapprovalDemoReply = (method: string, args: unknown): {
       child_calls: enabled ? ['mail_attachments'] : [],
       decision_channels: enabled ? ['webclient'] : [],
       limits: { ...PREAPPROVAL_LIMITS },
+      ...(query.has('legacy_changes') ? {} : { local_change_history: true }),
     } satisfies PreapprovalCapabilities };
   }
   if (!query.has('preapproval')) return null;
+  // A paused timer can open a manual review only after Automation verifies
+  // its parent dish. The timer itself still waits for the owner's approval.
+  if (method === 'dishes.list' && query.has('preapproval_automation') && query.has('run_palette')) {
+    return { result: { dishes: [{ ...timerParent, name: '', is_default: true, enabled: true,
+      config_overlay: {}, created_at: 1 }], last_runs: {} } };
+  }
   const continuation = preapprovalContinuationDemoReply(method, args);
   if (continuation) return continuation;
   if (query.has('mail_drafts') && method === 'collection.mail.list') return { result: { instances: [{ slug: 'work', adapter_type: 'imap',
@@ -117,7 +125,7 @@ export const preapprovalDemoReply = (method: string, args: unknown): {
   }
   if (method === 'auto_run.list') return { result: { entries: [{
     // D-319 — a timer is one dish's.
-    recipe_id: 'autorun-live-1', publisher_id: 'recued-core', dish_id: 'dsh_autorun-live-1', dish_name: '',
+    ...timerParent, dish_name: '',
     recipe_name: 'Watch pipeline', interval_ms: 60_000,
     dynamic: false, enabled: state.decision?.decision === 'approve' && !state.revoked, auto_disabled: false,
     consecutive_failures: 0, last_failure_at: null, last_failure_reason: null, next_run_at: null,
@@ -131,8 +139,8 @@ export const preapprovalDemoReply = (method: string, args: unknown): {
     const { challenge: _challenge, challenge_expires_at: _expires, ...reviewed } = review;
     const result: PreapprovalInspection = { proposal_id: review.proposal_id, future_execution_ref: review.future_execution_ref, revision: review.revision,
       status: review.status, coverage: review.coverage, eligible_members: review.eligible_members, uncovered_calls: review.uncovered_calls,
-      execution_status: state.revoked ? 'cancelled' : state.decision?.decision === 'approve' ? 'active' : 'prepared',
-      status_reason: null, reviewed, grant: state.decision?.decision === 'approve'
+      execution_status: state.revoked ? 'cancelled' : state.decision ? state.decision.execution_status : 'prepared',
+      status_reason: state.decision?.decision === 'deny' ? 'denied' : null, reviewed, grant: state.decision?.decision === 'approve'
         ? { grant_id: 'pag_browser', revision: state.revoked ? 2 : 1, status: state.revoked ? 'revoked' : 'active' } : null,
       decision: state.decision, members: review.members.filter(member => review.selected_member_ids.includes(member.member_id)).map(member => ({
         member_id: member.member_id, parent_member_id: member.parent_member_id, op_id: member.op_id, label: member.label,
@@ -186,6 +194,12 @@ export const preapprovalDemoReply = (method: string, args: unknown): {
     review.challenge = `owner-browser-${review.revision}`; save(); return { result: review };
   }
   if (method === 'preapproval.decide') {
+    // The generic delayed-reply hook runs after the demo has handled the call.
+    // A request interrupted before commit must leave this proposal pending.
+    if (query.get('preapproval_reply') === 'interrupted' && !sessionStorage.getItem(`${KEY}-interrupted`)) {
+      sessionStorage.setItem(`${KEY}-interrupted`, '1');
+      return { error: { code: 'UNAVAILABLE', message: 'Review request unavailable. Try again.' } };
+    }
     if (input.expected_revision !== review.revision || input.challenge !== review.challenge) return {
       error: { code: 'preapproval_stale', message: 'The review changed. Refresh it before deciding.' },
     };

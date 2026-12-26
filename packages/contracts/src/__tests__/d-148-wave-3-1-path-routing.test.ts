@@ -134,7 +134,8 @@ describe('D-148 W3.1 — EXPOSURE_PRESET_PATH_MAP', () => {
     expect(EXPOSURE_PRESET_PATH_MAP.lan_only.ws.lan).toBe(true);
     expect(EXPOSURE_PRESET_PATH_MAP.lan_only.mcp.lan).toBe(true);
     expect(EXPOSURE_PRESET_PATH_MAP.lan_only.llm_gateway.lan).toBe(true);
-    expect(EXPOSURE_PRESET_PATH_MAP.lan_only.webhooks.lan).toBe(false);
+    // D-201 Slice 10CC — a webhook may be used from the owner's own network.
+    expect(EXPOSURE_PRESET_PATH_MAP.lan_only.webhooks.lan).toBe(true);
     expect(EXPOSURE_PRESET_PATH_MAP.lan_only.reception.lan).toBe(false);
     expect(EXPOSURE_PRESET_PATH_MAP.lan_only.oauth.lan).toBe(false);
   });
@@ -265,7 +266,7 @@ describe('D-148 W3.1 — deriveLabel (ack-aware; Codex P2 #1 fold)', () => {
     const drifted = applyPathResolution(
       applyPreset('lan_only', ACK_OFF),
       'webhooks',
-      { lan: true, public: false },
+      { lan: false, public: false },
     );
     expect(deriveLabel(drifted, ACK_OFF)).toBe('custom');
   });

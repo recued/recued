@@ -24,13 +24,15 @@ const OWNER = { name: 'Ana\'s Bakery', channel: CHANNEL };
 const SETTINGS = { switched_over: true, grid: { preset: 'balanced' } };
 const iso = (at: number): string => new Date(at).toISOString();
 
-interface StandInComment { readonly id: string; readonly who: { name: string; channel?: string }; readonly text: string; readonly at: number }
+interface StandInComment {
+  readonly id: string; readonly who: { name: string; channel?: string }; readonly text: string; readonly at: number; readonly video?: string;
+}
 
 /** A comment as YouTube's `comment` resource gives it. */
 const commentItem = (c: StandInComment, parent?: string): Record<string, unknown> => ({
   kind: 'youtube#comment', id: c.id,
   snippet: {
-    channelId: CHANNEL, videoId: 'vid_1', authorDisplayName: c.who.name,
+    channelId: CHANNEL, videoId: c.video ?? 'vid_1', authorDisplayName: c.who.name,
     ...(c.who.channel !== undefined ? { authorChannelId: { value: c.who.channel } } : {}),
     textDisplay: c.text, textOriginal: c.text, publishedAt: iso(c.at), updatedAt: iso(c.at),
     ...(parent !== undefined ? { parentId: parent } : {}),
@@ -44,6 +46,8 @@ const youtube = (opts: { readonly page?: number } = {}) => {
   let channels: Array<{ id: string }> = [{ id: CHANNEL }];
   let fails: string | undefined;
   let repliesFail: string | undefined;
+  let videosFail: string | undefined;
+  const titles = new Map<string, string>();
   const page = opts.page ?? 100;
   const answer = (body: Record<string, unknown>) => ({ status: 200, headers: {}, result: body });
   const threadItem = (id: string): Record<string, unknown> => {
@@ -51,7 +55,7 @@ const youtube = (opts: { readonly page?: number } = {}) => {
     return {
       kind: 'youtube#commentThread', id,
       snippet: {
-        channelId: CHANNEL, videoId: 'vid_1', topLevelComment: commentItem(thread.top), canReply: true,
+        channelId: CHANNEL, videoId: thread.top.video ?? 'vid_1', topLevelComment: commentItem(thread.top), canReply: true,
         totalReplyCount: thread.replies.length, isPublic: true,
       },
       // A list holds at most 5 of a thread's replies.
@@ -91,11 +95,16 @@ const youtube = (opts: { readonly page?: number } = {}) => {
       const { items, next } = pageOf(threads.get(parent_id)?.replies ?? [], page_token);
       return answer({ items: items.map((one) => commentItem(one, parent_id)), ...(next !== undefined ? { nextPageToken: next } : {}) });
     },
+    videos: async (connection, ids) => {
+      calls.push({ op: 'videos', args: { connection, ids: [...ids] } });
+      if (videosFail !== undefined) throw new Error(videosFail);
+      return answer({ items: ids.filter((id) => titles.has(id)).map((id) => ({ kind: 'youtube#video', id, snippet: { title: titles.get(id) } })) });
+    },
   };
   return {
-    api, calls,
-    comment: (id: string, who: StandInComment['who'], at: number, text = `comment ${id}`) => {
-      threads.set(id, { top: { id, who, text, at }, replies: [] });
+    api, calls, titles,
+    comment: (id: string, who: StandInComment['who'], at: number, text = `comment ${id}`, video?: string) => {
+      threads.set(id, { top: { id, who, text, at, ...(video !== undefined ? { video } : {}) }, replies: [] });
     },
     reply: (thread: string, id: string, who: StandInComment['who'], at: number, text = `reply ${id}`) => {
       threads.get(thread)!.replies.push({ id: `${thread}.${id}`, who, text, at });
@@ -103,6 +112,7 @@ const youtube = (opts: { readonly page?: number } = {}) => {
     set channels(list: Array<{ id: string }>) { channels = list; },
     set fails(why: string | undefined) { fails = why; },
     set repliesFail(why: string | undefined) { repliesFail = why; },
+    set videosFail(why: string | undefined) { videosFail = why; },
   };
 };
 
@@ -112,7 +122,7 @@ afterEach(() => { while (dbs.length > 0) dbs.pop()!.close(); });
 const setup = (opts: {
   readonly dishes?: CommentDish[]; readonly connection?: string | undefined; readonly installed?: boolean;
   readonly page?: number; readonly limits?: { readonly pages_per_sweep?: number; readonly reply_pages?: number };
-  readonly slot?: string; readonly setUp?: readonly string[];
+  readonly slot?: string; readonly setUp?: readonly string[]; readonly older_pack?: boolean;
 } = {}) => {
   const db = new Database(':memory:');
   dbs.push(db);
@@ -133,7 +143,7 @@ const setup = (opts: {
     defaultConnection: () => ('connection' in opts ? opts.connection : 'youtube'),
     ...(opts.slot !== undefined ? { connectionSlot: () => opts.slot! } : {}),
     ...(opts.setUp !== undefined ? { isSetUp: (connection: string) => opts.setUp!.includes(connection) } : {}),
-    reads: () => (opts.installed === false ? undefined : tube.api),
+    reads: () => (opts.installed === false ? undefined : opts.older_pack === true ? { ...tube.api, videos: undefined } : tube.api),
     isPaused: () => paused,
     now: () => clock,
     log: (message, detail) => { logs.push({ message, ...(detail !== undefined ? { detail } : {}) }); },
@@ -446,6 +456,52 @@ describe('D-410 slice 12g, its second part — the comments\' sweep', () => {
     await Promise.all([w.comments.sweep(), w.comments.sweep()]);
     expect(await w.waiting('Ugx1')).toEqual(['Ana: comment Ugx1']);
     expect(w.tube.calls.filter((call) => call.op === 'channels')).toHaveLength(3);
+  });
+
+  // Under a cheesecake video, "Can I freeze it?" got a yes, though the owner's notes say never to freeze that one.
+  it('reads the title of each open case\'s video once, for every case under it', async () => {
+    const w = setup();
+    await w.comments.sweep();
+    w.tube.titles.set('vid_cake', 'Basque cheesecake,\n step by step ').set('vid_loaf', 'A loaf in an hour');
+    w.tube.comment('Ugx1', ANA, NOW + MINUTE, 'Can I freeze it?', 'vid_cake');
+    w.tube.comment('Ugx2', BEN, NOW + 2 * MINUTE, 'Which tin?', 'vid_cake');
+    w.tube.comment('Ugx3', BEN, NOW + 3 * MINUTE, 'And this one?', 'vid_loaf');
+    for (const later of [5, 10]) {
+      w.at(NOW + later * MINUTE);
+      await w.comments.sweep();
+    }
+    expect(['Ugx1', 'Ugx2', 'Ugx3'].map((id) => w.caseOf(id)!.life)).toMatchObject([
+      { video_title: 'Basque cheesecake, step by step' }, { video_title: 'Basque cheesecake, step by step' }, { video_title: 'A loaf in an hour' },
+    ]);
+    const asked = w.tube.calls.filter((call) => call.op === 'videos').map((call) => [...call.args.ids as string[]].sort());
+    expect(asked).toEqual([['vid_cake', 'vid_loaf']]);
+  });
+
+  it('a title it cannot read holds nothing up: a failed read is tried again, a video without one asked for once', async () => {
+    const w = setup();
+    await w.comments.sweep();
+    w.tube.comment('Ugx1', ANA, NOW + MINUTE, 'Can I freeze it?');
+    w.tube.videosFail = 'quota';
+    w.at(NOW + 5 * MINUTE);
+    await w.comments.sweep();
+    expect(await w.waiting('Ugx1')).toEqual(['Ana: Can I freeze it?']);
+    expect(w.logs.at(-1)).toMatchObject({ message: 'ai automation: the title of a video was not read', detail: { error: 'quota' } });
+    // How far it read moved on all the same.
+    expect(w.store.commentReadsOf('dsh_channel', 'youtube')).toMatchObject({ read_to: NOW + 5 * MINUTE });
+    w.tube.videosFail = undefined;
+    for (const later of [10, 15]) {
+      w.at(NOW + later * MINUTE);
+      await w.comments.sweep();
+    }
+    expect(w.tube.calls.filter((call) => call.op === 'videos')).toHaveLength(2);
+    expect(w.caseOf('Ugx1')!.life).not.toHaveProperty('video_title');
+
+    const older = setup({ older_pack: true });
+    await older.comments.sweep();
+    older.tube.comment('Ugx1', ANA, NOW + MINUTE, 'Can I freeze it?');
+    older.at(NOW + 5 * MINUTE);
+    await older.comments.sweep();
+    expect(await older.waiting('Ugx1')).toEqual(['Ana: Can I freeze it?']);
   });
 
   it('keeps its window when a thread could not be taken, and takes it at the next sweep', async () => {

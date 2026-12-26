@@ -77,7 +77,7 @@ export const createSingleOperationAdmission = (deps: SingleOperationAdmissionDep
       detail: SERVER_PAUSED_DETAIL });
   }
   const covered = deps.granted_recipe_steps && deps.recipeCoversOp(opId);
-  const granted = deps.opAdmissionGate?.isOpGranted(deps.source, opId) ?? true;
+  const granted = deps.opAdmissionGate?.isOpGranted(deps.source, opId, 'within') ?? true;
   if (covered && !granted) deps.onRecipeCoverage?.(opId);
   if (decision.verdict !== 'deny' && !granted && !covered) {
     // Plain words naming where it is turned on (`grant-refusal-copy.ts`); it said "is not

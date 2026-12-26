@@ -196,10 +196,7 @@ describe('D-269 — the panel', () => {
     expect(rows[1]!.getAttribute(SERVER_TZ_CLOCK_ROLE_ATTR)).toBe('translation');
   });
 
-  it('🔑 the DEPLOYMENT question leads, and picking follows_host saves immediately', async () => {
-    // Asking for a zone first would invite a laptop owner to set one, where the
-    // right answer is to follow the host. And `follows_host` needs no second
-    // input, so making them press Save would be a step with nothing in it.
+  it('keeps follows_host as a draft until Save', async () => {
     const runSet = vi.fn(async () => snapshot({ mode: 'follows_host' }, 'Europe/London'));
     const { host, panel } = mount(snapshot({ mode: 'fixed' }), 'Asia/Hong_Kong', runSet);
     await panel.refresh();
@@ -207,6 +204,9 @@ describe('D-269 — the panel', () => {
     expect(follows).toBeDefined();
     follows!.checked = true;
     follows!.dispatchEvent({ type: 'change' });
+    expect(runSet).not.toHaveBeenCalled();
+    expect(panel.hasUnsavedChanges()).toBe(true);
+    byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
     await Promise.resolve(); await Promise.resolve();
     expect(runSet).toHaveBeenCalledWith({ mode: 'follows_host' });
   });
@@ -238,6 +238,7 @@ describe('D-269 — the panel', () => {
     const { host, panel } = mount(snapshot(), 'Asia/Hong_Kong', runSet);
     await panel.refresh();
     byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.value = '-08:00';
+    byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.dispatchEvent({ type: 'input' });
     byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
 
@@ -287,6 +288,8 @@ describe('D-269 — the panel', () => {
     expect(byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.value).toBe('  PST  ');
     expect(byAttr(host, SERVER_TZ_ERROR_ATTR)[0]!.getAttribute('role')).toBe('alert');
 
+    expect(byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.disabled).toBe(true);
+    await panel.refresh();
     byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
     await vi.waitFor(() => expect(panel.isSaving()).toBe(false));
     expect(runSet.mock.calls).toEqual([
@@ -323,6 +326,7 @@ describe('D-269 — the panel', () => {
     runGet.mockReturnValueOnce(reading.promise);
     const refreshing = panel.refresh();
     byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.value = 'Asia/Tokyo';
+    byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.dispatchEvent({ type: 'input' });
     byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
     if (outcome === 'success') writing.resolve(snapshot({ zone: 'Asia/Tokyo' }, 'Asia/Tokyo'));
     else writing.reject(new Error('Write failed.'));
@@ -453,4 +457,28 @@ describe('Timezone initial read recovery', () => {
     expect(byAttr(host, SERVER_TZ_RETRY_ATTR)).toHaveLength(0);
     expect(byAttr(host, SERVER_TZ_ERROR_ATTR)).toHaveLength(0);
   });
+});
+
+it('keeps a competing draft and requires a second decision using the newer saved revision', async () => {
+  const initial = { ...snapshot(), supports_timezone_compare: true as const };
+  const other = { ...snapshot({ zone: 'Europe/London' }, 'Europe/London'), supports_timezone_compare: true as const };
+  const runGet = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(other);
+  const runSet = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error('Clock changed.'), { code: 'conflict' }))
+    .mockResolvedValueOnce({ ...snapshot({ zone: 'Asia/Tokyo' }, 'Asia/Tokyo'), supports_timezone_compare: true });
+  const { host, panel } = mount(initial, 'Asia/Hong_Kong', runSet, runGet);
+  await panel.refresh();
+  const input = byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!;
+  input.value = '  Asia/Tokyo  ';
+  input.dispatchEvent({ type: 'input' });
+  byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
+  await vi.waitFor(() => expect(allText(host)).toContain('Saved as Europe/London.'));
+  expect(runSet).toHaveBeenCalledTimes(1);
+  expect(byAttr(host, SERVER_TZ_ZONE_INPUT_ATTR)[0]!.value).toBe('  Asia/Tokyo  ');
+  expect(panel.hasUnsavedChanges()).toBe(true);
+  byAttr(host, SERVER_TZ_SAVE_ATTR)[0]!.click();
+  await vi.waitFor(() => expect(panel.hasUnsavedChanges()).toBe(false));
+  expect(runSet.mock.calls).toEqual([initial, other].map(({ setting }) => [{
+    mode: 'fixed', zone: 'Asia/Tokyo', expected: { setting, resolved_zone: 'Asia/Tokyo' },
+  }]));
 });

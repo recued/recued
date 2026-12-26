@@ -31,11 +31,12 @@ import type { WebclientServerProfile } from '@recued/contracts';
 import { renderActionLabel } from '@recued/ui-shared';
 
 import {
-  retargetServerUrl,
   verifyRetargetCandidate,
   type RetargetDeps,
   type RetargetOutcome,
 } from '../auth/retarget-server-url.js';
+import { normaliseServerUrlToWs } from '../auth/pair-code-success.js';
+import { createServerAddressSaves, type AddressSave, type ServerAddressSaves } from './server-address-saves.js';
 import { serverMountIdentity } from '../auth/server-url-change-guard.js';
 
 export const SERVER_ADDRESS_PANEL_ATTR = 'data-server-address-panel';
@@ -48,7 +49,7 @@ export const SERVER_ADDRESS_SAVE_BTN_ATTR = 'data-server-address-save';
 export const SERVER_ADDRESS_CANCEL_BTN_ATTR = 'data-server-address-cancel';
 export const SERVER_ADDRESS_STATUS_ATTR = 'data-server-address-status';
 
-/** Per-row state. `verified` is the only one that renders a Save. */
+/** Only a verified draft can enable Save. */
 export type ServerAddressRowState =
   | 'idle'
   | 'editing'
@@ -99,6 +100,9 @@ export const retargetMessage = (outcome: RetargetOutcome): string => {
 export interface MountServerAddressPanelOptions {
   readonly host: { appendChild(el: never): unknown };
   readonly document?: Document;
+  /** Boot identity stays with this tab even when another tab switches profiles. */
+  readonly connectedProfile?: { id: string; serverUrl: string } | null;
+  readonly saves?: ServerAddressSaves;
   /** The roster to render. */
   readonly listProfiles: () => Promise<ReadonlyArray<WebclientServerProfile>>;
   /** Everything `retargetServerUrl` needs. */
@@ -122,7 +126,11 @@ export interface MountServerAddressPanelOptions {
 }
 
 export interface ServerAddressPanelMount {
+  readonly ready: Promise<void>;
   dispose(): void;
+  hasUnsavedChanges(): boolean;
+  hasInFlightWork(): boolean;
+  dismissReview(): void;
   /** Re-read saved profiles without dropping current editor state. */
   refresh(): Promise<void>;
   rowState(profile_id: string): ServerAddressRowState;
@@ -139,7 +147,8 @@ export interface ServerAddressPanelMount {
 interface RowModel {
   profile: WebclientServerProfile;
   state: ServerAddressRowState;
-  draft: string;
+  draft: string | null;
+  check: symbol | null;
   status: string;
 }
 
@@ -157,6 +166,7 @@ export const mountServerAddressPanel = (
   wrapper.setAttribute(SERVER_ADDRESS_PANEL_ATTR, '');
   (opts.host as { appendChild(el: unknown): unknown }).appendChild(wrapper);
 
+  const saves = opts.saves ?? createServerAddressSaves();
   let rows: RowModel[] = [];
   let disposed = false;
   let reading = false, readError = false, readSettled = false;
@@ -173,121 +183,167 @@ export const mountServerAddressPanel = (
 
   const rowFor = (id: string): RowModel | undefined => rows.find((r) => r.profile.id === id);
 
-  const render = (): void => {
+  const hasDraft = (row: RowModel): boolean =>
+    row.state !== 'saving' && row.draft !== null && row.draft !== row.profile.server_url;
+
+  const render = (revealId?: string): void => {
     if (disposed) return;
     const owner = controls.find(control => control.node === doc.activeElement);
     const input = owner?.kind === 'input' ? owner.node as HTMLInputElement : null;
     const selection = input ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection } : null;
     controls = [];
     while (rowHost.firstChild) rowHost.removeChild(rowHost.firstChild);
-    for (const row of rows) {
+    let ownedRow: HTMLElement | undefined;
+    let ownedReview: HTMLElement | undefined;
+    for (const [index, row] of rows.entries()) {
       const remember = (kind: FocusKind, node: HTMLElement): void => { controls.push({ id: row.profile.id, kind, node }); };
       const el = doc.createElement('div');
       el.setAttribute(SERVER_ADDRESS_ROW_ATTR, row.profile.id);
       el.setAttribute(SERVER_ADDRESS_ROW_STATE_ATTR, row.state);
 
+      const id = row.profile.id;
+      const connected = id === opts.connectedProfile?.id;
+      const editing = row.state !== 'idle' && row.state !== 'saved';
+      const busy = row.state === 'checking' || row.state === 'saving';
+      const nameId = `server-address-name-${index}`;
+      const statusId = `server-address-status-${index}`;
+      el.setAttribute('role', 'group');
+      el.setAttribute('aria-labelledby', nameId);
+      if (connected) el.setAttribute('data-server-address-connected', '');
+
+      const heading = doc.createElement('div');
+      heading.className = 'server-address-heading';
       const name = doc.createElement('h3');
-      name.className = 'server-address-name';
+      name.id = nameId;
       name.textContent = row.profile.label;
-      el.appendChild(name);
+      heading.appendChild(name);
+      if (connected) {
+        const badge = doc.createElement('span');
+        badge.className = 'server-address-badge';
+        badge.textContent = 'This tab';
+        heading.appendChild(badge);
+      }
+      el.appendChild(heading);
 
       const current = doc.createElement('p');
       current.className = 'server-address-current';
-      const caption = doc.createElement('span');
-      caption.className = 'server-address-caption';
-      caption.textContent = 'Saved address';
-      current.appendChild(caption);
+      const inUse = connected ? opts.connectedProfile?.serverUrl : undefined;
+      const needsReload = inUse !== undefined
+        && normaliseServerUrlToWs(inUse) !== normaliseServerUrlToWs(row.profile.server_url);
+      if (needsReload) {
+        const liveCaption = doc.createElement('span');
+        liveCaption.textContent = 'In use by this tab';
+        const liveAddress = doc.createElement('code');
+        liveAddress.textContent = inUse;
+        current.appendChild(liveCaption);
+        current.appendChild(liveAddress);
+      }
+      if (editing || needsReload) {
+        const caption = doc.createElement('span');
+        caption.textContent = 'Saved address';
+        current.appendChild(caption);
+      }
       const address = doc.createElement('code');
       address.className = 'server-address-url';
       address.textContent = row.profile.server_url;
       current.appendChild(address);
       el.appendChild(current);
 
-      const actions = doc.createElement('div');
-      actions.className = 'server-address-actions';
-
-      if (row.state === 'idle' || row.state === 'saved') {
-        const edit = doc.createElement('button');
-        edit.className = 'rx-btn rx-btn-secondary';
-        edit.setAttribute(SERVER_ADDRESS_EDIT_BTN_ATTR, '');
-        edit.innerHTML = renderActionLabel('rename', 'Change address');
-        edit.addEventListener('click', (event) => {
-          // Safari does not focus a button on pointer activation. A real
-          // opening owns the editor; a scripted click keeps outside focus.
-          if (event.isTrusted) edit.focus({ preventScroll: true });
-          beginEdit(row.profile.id);
-        });
-        remember('edit', edit);
-        actions.appendChild(edit);
-      } else {
+      // Keep the outcome before the action it enables in both reading and
+      // keyboard order. A long URL can be wider than the editable field.
+      const review = doc.createElement('div');
+      review.className = 'server-address-review';
+      if (editing) {
         const field = doc.createElement('label');
         field.className = 'server-address-field';
         const fieldLabel = doc.createElement('span');
         fieldLabel.textContent = 'New server address';
         field.appendChild(fieldLabel);
-        const input = doc.createElement('input') as HTMLInputElement;
+        const input = doc.createElement('input');
         input.setAttribute(SERVER_ADDRESS_INPUT_ATTR, '');
         input.setAttribute('type', 'text');
+        input.setAttribute('inputmode', 'url');
         input.setAttribute('spellcheck', 'false');
         input.setAttribute('autocapitalize', 'none');
         input.setAttribute('autocomplete', 'off');
-        input.value = row.draft;
-        // Re-checking is required after every edit: the proof is bound to the
-        // address that was probed, so a changed draft invalidates it.
-        input.addEventListener('input', () => {
-          const current = rowFor(row.profile.id);
-          if (!current) return;
-          current.draft = input.value;
-          if (current.state === 'verified' || current.state === 'refused') {
-            current.state = 'editing';
-            current.status = '';
-            render();
-          }
-        });
-        input.disabled = row.state === 'checking' || row.state === 'saving';
+        input.setAttribute('aria-describedby', statusId);
+        input.value = row.draft ?? '';
+        input.disabled = busy;
+        input.addEventListener('input', () => changeDraft(id, input.value));
         remember('input', input);
         field.appendChild(input);
-        el.appendChild(field);
+        review.appendChild(field);
+      }
 
-        if (row.state === 'verified') {
-          const save = doc.createElement('button');
-          save.className = 'rx-btn rx-btn-primary';
-          save.setAttribute(SERVER_ADDRESS_SAVE_BTN_ATTR, '');
-          save.innerHTML = renderActionLabel('save', 'Save');
-          save.addEventListener('click', () => { void save_(row.profile.id); });
-          remember('save', save);
-          actions.appendChild(save);
-        } else {
-          const check = doc.createElement('button');
-          check.className = 'rx-btn rx-btn-primary';
-          check.setAttribute(SERVER_ADDRESS_CHECK_BTN_ATTR, '');
-          check.innerHTML = renderActionLabel('check', 'Check address');
-          check.disabled = row.state === 'checking' || row.state === 'saving';
-          check.addEventListener('click', () => { void check_(row.profile.id); });
-          remember('check', check);
-          actions.appendChild(check);
-        }
+      const status = doc.createElement('p');
+      status.id = statusId;
+      status.setAttribute(SERVER_ADDRESS_STATUS_ATTR, '');
+      status.setAttribute('role', 'status');
+      status.setAttribute('tabindex', '-1');
+      status.textContent = row.status || (needsReload && !editing ? 'Reload this tab to use the saved address.' : '');
+      if (row.state === 'verified' && row.draft !== null) {
+        const destination = doc.createElement('code');
+        destination.textContent = normaliseServerUrlToWs(row.draft);
+        status.appendChild(destination);
+      }
+      remember('status', status);
+      review.appendChild(status);
+
+      const actions = doc.createElement('div');
+      actions.className = 'server-address-actions';
+      if (!editing) {
+        const edit = doc.createElement('button');
+        const label = hasDraft(row) ? 'Resume edit' : 'Change address';
+        edit.type = 'button';
+        edit.className = 'rx-btn rx-btn-secondary';
+        edit.setAttribute(SERVER_ADDRESS_EDIT_BTN_ATTR, '');
+        edit.setAttribute('aria-label', `${label} for ${row.profile.label}`);
+        edit.innerHTML = renderActionLabel('rename', label);
+        edit.addEventListener('click', (event) => {
+          // Safari leaves pointer-activated buttons unfocused. Only a real
+          // interaction should move focus from elsewhere into this editor.
+          if (event.isTrusted) edit.focus({ preventScroll: true });
+          beginEdit(id);
+        });
+        remember('edit', edit);
+        actions.appendChild(edit);
+      } else {
+        const showSave = row.state === 'verified' || row.state === 'saving';
+        const primary = doc.createElement('button');
+        primary.type = 'button';
+        primary.className = 'rx-btn rx-btn-primary';
+        primary.setAttribute(showSave ? SERVER_ADDRESS_SAVE_BTN_ATTR : SERVER_ADDRESS_CHECK_BTN_ATTR, '');
+        primary.setAttribute('aria-describedby', statusId);
+        primary.innerHTML = showSave ? renderActionLabel('save', 'Save') : renderActionLabel('check', 'Check address');
+        primary.disabled = busy;
+        primary.addEventListener('click', event => {
+          if (event.isTrusted) primary.focus({ preventScroll: true });
+          if (showSave) void save_(id);
+          else void check_(id);
+        });
+        remember(showSave ? 'save' : 'check', primary);
+        actions.appendChild(primary);
 
         const cancel = doc.createElement('button');
+        cancel.type = 'button';
         cancel.className = 'rx-btn rx-btn-secondary';
         cancel.setAttribute(SERVER_ADDRESS_CANCEL_BTN_ATTR, '');
         cancel.innerHTML = renderActionLabel('close', 'Cancel');
         cancel.disabled = row.state === 'saving';
-        cancel.addEventListener('click', () => cancel_(row.profile.id));
+        cancel.addEventListener('click', event => {
+          if (event.isTrusted) cancel.focus({ preventScroll: true });
+          cancel_(id);
+        });
         remember('cancel', cancel);
         actions.appendChild(cancel);
       }
-      el.appendChild(actions);
-
-      const status = doc.createElement('p');
-      status.setAttribute(SERVER_ADDRESS_STATUS_ATTR, '');
-      status.setAttribute('role', 'status');
-      status.setAttribute('tabindex', '-1');
-      status.textContent = row.status;
-      remember('status', status);
-      el.appendChild(status);
-
+      review.appendChild(actions);
+      el.appendChild(review);
       rowHost.appendChild(el);
+      if (owner?.id === id) {
+        ownedRow = el;
+        ownedReview = review;
+      }
     }
     if (!owner) return;
     const row = rowFor(owner.id);
@@ -304,46 +360,61 @@ export const mountServerAddressPanel = (
     if (target?.kind === 'input' && selection?.start != null && selection.end != null) {
       (target.node as HTMLInputElement).setSelectionRange?.(selection.start, selection.end, selection.direction ?? undefined);
     }
+    if (target && owner.id === revealId) {
+      // Prefer the whole comparison. On very short screens prioritize the
+      // decision, then the focused control if even the decision cannot fit.
+      const nearest = { block: 'nearest', inline: 'nearest' } as const;
+      ownedRow?.scrollIntoView?.(nearest);
+      ownedReview?.scrollIntoView?.(nearest);
+      target.node.scrollIntoView?.(nearest);
+    }
+  };
+
+  const clearReview = (row: RowModel): void => {
+    row.check = null;
+    row.state = 'editing';
+    row.status = '';
   };
 
   const beginEdit = (id: string): void => {
-    // One editor at a time — see the module header.
-    for (const r of rows) {
-      if (r.profile.id === id) continue;
-      // ⚠ NEVER RESET A ROW MID-SAVE. `cancel_` already refuses to; opening
-      // another editor must not be the one way around that, or a write lands
-      // against a row that has been wound back to idle underneath it.
-      if (r.state === 'saving') continue;
-      if (r.state !== 'idle' && r.state !== 'saved') {
-        r.state = 'idle';
-        r.draft = '';
-        r.status = '';
-      }
-    }
     const row = rowFor(id);
-    if (!row) return;
-    row.state = 'editing';
-    row.draft = row.profile.server_url;
-    row.status = '';
+    if (disposed || !row || (row.state !== 'idle' && row.state !== 'saved')) return;
+    for (const other of rows) {
+      if (other.state === 'saving' || other.state === 'idle' || other.state === 'saved') continue;
+      // Keep only the text. A resumed draft always needs its own fresh check.
+      if (!hasDraft(other)) other.draft = null;
+      clearReview(other);
+      other.state = 'idle';
+    }
+    row.draft ??= row.profile.server_url;
+    clearReview(row);
+    render(id);
+  };
+
+  const changeDraft = (id: string, value: string): void => {
+    const row = rowFor(id);
+    if (disposed || !row || row.state === 'saving' || row.state === 'idle' || row.state === 'saved') return;
+    row.draft = value;
+    if (row.state === 'editing') return;
+    clearReview(row);
     render();
-    const input = controls.find(control => control.id === id && control.kind === 'input' && control.node === doc.activeElement);
-    input?.node.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
   const cancel_ = (id: string): void => {
     const row = rowFor(id);
-    if (!row || row.state === 'saving') return;
+    if (disposed || !row || row.state === 'saving') return;
+    clearReview(row);
     row.state = 'idle';
-    row.draft = '';
-    row.status = '';
-    render();
+    row.draft = null;
+    render(id);
   };
 
   /** ⚠ CHECK DOES NOT WRITE. It probes and reports; Save is a separate act,
    *  which is what makes "probe and confirm" two decisions rather than one. */
   const check_ = async (id: string): Promise<void> => {
     const row = rowFor(id);
-    if (!row || row.state === 'checking' || row.state === 'saving') return;
+    if (disposed || !row || row.draft === null || (row.state !== 'editing' && row.state !== 'refused')) return;
+    const draft = row.draft;
     // ⚠ NO PARSE GUARD HERE. An earlier version rejected an unparseable
     // address before probing; mutation testing showed removing it reds
     // nothing, because `probeServerIdentity` already refuses to contact an
@@ -358,97 +429,102 @@ export const mountServerAddressPanel = (
     // ⚠ MOUNT identity, not listener identity: behind a reverse proxy two
     // servers share host and port and differ only by prefix, so comparing
     // listeners would refuse a legitimate second server.
-    const candidate = serverMountIdentity(row.draft);
+    const candidate = serverMountIdentity(draft);
     const clash = rows.some(
       (other) => other.profile.id !== id && serverMountIdentity(other.profile.server_url) === candidate,
     );
     if (candidate !== null && clash) {
       row.state = 'refused';
       row.status = retargetMessage({ kind: 'rejected_by_store' });
-      render();
+      render(id);
       return;
     }
 
+    // An address can be checked again even before its cancelled request
+    // returns. Comparing the draft alone cannot distinguish those attempts.
+    const attempt = Symbol();
+    row.check = attempt;
     row.state = 'checking';
     row.status = 'Checking…';
-    render();
+    render(id);
 
     // ⚠ VERIFY, NOT RETARGET. Checking must not touch the bearer — see
     // `verifyRetargetCandidate`.
-    const outcome = await verifyRetargetCandidate(row.profile, row.draft, {
+    const outcome = await verifyRetargetCandidate(row.profile, draft, {
       ...(opts.deps.fetch ? { fetch: opts.deps.fetch } : {}),
     });
     const live = rowFor(id);
-    if (disposed || !live || live.state !== 'checking') return;
+    if (disposed || live?.check !== attempt || live.draft !== draft) return;
+    live.check = null;
     if (outcome.kind === 'verified') {
       live.state = 'verified';
-      live.status = 'That address answered and proved it is this server. Save to use it.';
+      live.status = opts.connectedProfile == null
+        ? 'Server verified. You may need to reload after saving.'
+        : id === opts.connectedProfile.id
+          ? 'Server verified. Saving may reload this tab.'
+          : 'Server verified. This address applies next time you connect.';
     } else {
       live.state = 'refused';
       live.status = retargetMessage(outcome);
     }
-    render();
+    render(id);
   };
 
-  /** ⚠ THE WRITE HAS ALREADY LANDED BEFORE THIS RUNS, AND THAT ORDER MATTERS.
-   *  Converging is about the LIVE tab, not about the save — so a host that
-   *  cannot reload, or a reload that is declined because work would be lost,
-   *  must never make a saved address look unsaved. */
+  // Do not reload after leaving and returning. An observer can show the
+  // result, but only the original Save can initiate a reload in this tab.
   const convergeIfActive = async (id: string, server_url: string): Promise<void> => {
-    const converge = opts.onActiveAddressChanged;
-    const readActive = opts.activeProfileId;
-    if (!readActive) return;
+    if (!opts.activeProfileId) return;
     let active: string | null;
     try {
-      active = await readActive();
+      active = await opts.activeProfileId();
     } catch {
-      // Cannot prove this is the connected profile ⇒ do not yank the tab.
-      // The saved message already tells the user to reload.
       return;
     }
-    if (disposed) return;
-    if (active !== id) {
-      const saved = rowFor(id);
-      if (saved?.state === 'saved' && saved.profile.server_url === server_url) {
-        saved.status = 'Saved. The new address will be used next time you connect to this server.';
-        render();
-      }
-      return;
-    }
-    if (!converge) return;
     const live = rowFor(id);
-    if (disposed || !live) return;
-    if (converge() === 'deferred') {
-      // Work would have been lost. Say why, and leave the choice with them.
-      live.status =
-        `Saved. This tab is still using the old address — reload when you are ready to switch to ${server_url}.`;
-      render();
+    if (disposed || live?.state !== 'saved' || live.profile.server_url !== server_url) return;
+    if (active === null || (opts.connectedProfile && active !== opts.connectedProfile.id)) return;
+    if (active !== id) {
+      if (live.status === nextConnection) return;
+      live.status = nextConnection;
+      render(id);
+    } else if (opts.onActiveAddressChanged?.() === 'deferred') {
+      live.status = `Saved. This tab is still using the old address — reload when you are ready to switch to ${server_url}.`;
+      render(id);
     }
-    // `'reloading'`: the tab is about to be replaced. Saying anything more
-    // would flash copy nobody can read.
+  };
+
+  const nextConnection = 'Saved. The new address will be used next time you connect to this server.';
+  const followSave = async (id: string, save: AddressSave, initiatedHere: boolean): Promise<void> => {
+    const outcome = await save.result;
+    const live = rowFor(id);
+    if (disposed || live?.state !== 'saving') return;
+    if (outcome.kind === 'saved') {
+      live.state = 'saved';
+      live.profile = { ...live.profile, server_url: outcome.server_url };
+      live.draft = null;
+      live.status = opts.connectedProfile && opts.connectedProfile.id !== id
+        ? nextConnection : retargetMessage(outcome);
+      render(id);
+      if (initiatedHere) await convergeIfActive(id, outcome.server_url);
+      return;
+    }
+    live.status = outcome.kind === 'unconfirmed'
+      ? 'Could not confirm the save. Reopen Servers to check the saved address.'
+      : retargetMessage(outcome);
+    // A different editor may have opened while this write was pending.
+    const elsewhere = rows.some(r => r !== live && r.state !== 'idle' && r.state !== 'saving' && r.state !== 'saved');
+    live.state = elsewhere ? 'idle' : 'refused';
+    render(id);
   };
 
   const save_ = async (id: string): Promise<void> => {
     const row = rowFor(id);
-    if (!row || row.state !== 'verified') return;
+    if (disposed || row?.state !== 'verified' || row.draft === null) return;
     row.state = 'saving';
     row.status = 'Saving…';
-    render();
-
-    const outcome = await retargetServerUrl(row.profile, row.draft, opts.deps);
-    const live = rowFor(id);
-    if (disposed || !live) return;
-    live.status = retargetMessage(outcome);
-    if (outcome.kind === 'saved') {
-      live.state = 'saved';
-      live.profile = { ...live.profile, server_url: outcome.server_url };
-      live.draft = '';
-      render();
-      await convergeIfActive(id, outcome.server_url);
-      return;
-    }
-    live.state = 'refused';
-    render();
+    const save = saves.start(row.profile, row.draft, opts.deps);
+    render(id);
+    await followSave(id, save, true);
   };
 
   const renderRoster = (): void => {
@@ -470,6 +546,9 @@ export const mountServerAddressPanel = (
   const refresh = (): Promise<void> => {
     if (disposed) return Promise.resolve();
     if (pendingRead) return pendingRead;
+    // Snapshot before reading. A pending write may finish after the store
+    // took its snapshot but before the roster is rendered on a new mount.
+    const joining = new Map(saves.pending);
     reading = true; renderRoster();
     // Schedule the read after assigning its shared promise, including callers
     // that throw synchronously. Mount and a concurrent retry join one read.
@@ -477,12 +556,31 @@ export const mountServerAddressPanel = (
       try {
         const profiles = await opts.listProfiles();
         if (disposed) return;
-        // Carry live edit state across a refresh. A failed read keeps the
-        // previous rows; a successful one must not erase an address proof.
-        rows = profiles.map(profile => {
+        rows = profiles.map((profile): RowModel => {
           const existing = rowFor(profile.id);
-          return existing ? { ...existing, profile } : { profile, state: 'idle' as const, draft: '', status: '' };
+          if (existing) {
+            const previous = existing.profile;
+            if (existing.state === 'saving') return existing;
+            if (previous.server_url === profile.server_url
+                && previous.server_public_key === profile.server_public_key
+                && previous.webclient_token?.token_id === profile.webclient_token?.token_id) {
+              return { ...existing, profile };
+            }
+            // A changed profile requires a fresh review. Preserve user text.
+            if (hasDraft(existing)) {
+              return { profile, draft: existing.draft, state: existing.state === 'idle' ? 'idle' : 'editing',
+                check: null, status: 'Server details changed. Check the address again.' };
+            }
+          }
+          const save = joining.get(profile.id);
+          if (save) {
+            void followSave(profile.id, save, false);
+            return { profile, state: 'saving', draft: save.address, check: null, status: 'Saving…' };
+          }
+          return { profile, state: 'idle', draft: null, check: null, status: '' };
         });
+        const connected = rows.findIndex(row => row.profile.id === opts.connectedProfile?.id);
+        if (connected > 0) rows.unshift(...rows.splice(connected, 1));
         readError = false;
       } catch {
         if (!disposed) readError = true;
@@ -494,28 +592,26 @@ export const mountServerAddressPanel = (
     return pendingRead;
   };
 
-  void refresh();
-
   return {
+    ready: refresh(),
     dispose() {
       disposed = true;
       controls = [];
       wrapper.remove();
     },
     refresh,
+    hasUnsavedChanges: () => !disposed && rows.some(hasDraft),
+    hasInFlightWork: () => !disposed && saves.pending.size > 0,
+    dismissReview() {
+      const reviewed = rows.find(row => row.state === 'verified' || row.state === 'checking');
+      if (!reviewed) return;
+      clearReview(reviewed);
+      render();
+    },
     rowState: (id) => rowFor(id)?.state ?? 'idle',
     statusText: (id) => rowFor(id)?.status ?? '',
     clickEdit: beginEdit,
-    typeAddress: (id, value) => {
-      const row = rowFor(id);
-      if (!row) return;
-      row.draft = value;
-      if (row.state === 'verified' || row.state === 'refused') {
-        row.state = 'editing';
-        row.status = '';
-      }
-      render();
-    },
+    typeAddress: changeDraft,
     clickCheck: check_,
     clickSave: save_,
     clickCancel: cancel_,

@@ -134,7 +134,9 @@ describe('ordinary version-reviewed local mutation receipts', () => {
       vi.spyOn(f.calendar, 'applyVerifiedUpsert').mockImplementation(async (...args) => { await apply(...args); throw new Error('Caller lost the committed result'); });
     }
     await held.resume();
-    expect((await f.execution.gatedActionStore!.get(held.action.action_ref))!).toMatchObject({ status: 'succeeded', local_receipt: {} });
+    // The app shows this sentence once the approval is settled.
+    expect((await f.execution.gatedActionStore!.get(held.action.action_ref))!).toMatchObject({ status: 'succeeded', local_receipt: {},
+      status_message: 'The change is saved in Recued.' });
     expect((await f.execution.commitStore!.listByRun(held.action.run_id))[0]).toMatchObject({ status: 'succeeded', local_receipt: {} });
     expect(f.row('b')!.title).toBe('b');
     await held.resume(); expect(kind === 'records' ? f.row('a')!._record.revision : f.calendarUpdates.mock.calls.length).toBe(1);
@@ -401,10 +403,14 @@ describe('ordinary version-reviewed local mutation receipts', () => {
     await held.resume();
     const raw = f.db.prepare(`SELECT data FROM ${GATED_ACTION_TABLE} WHERE key=?`).pluck().get(held.action.action_ref);
     const action = (await f.execution.gatedActionStore!.get(held.action.action_ref))!;
-    expect(projectGatedActionReceipt(action)).toMatchObject({ status: 'in_doubt', local_receipt: { kind: 'records' },
-      status_message: expect.stringContaining('saved confirmation') });
-    expect(projectGatedActionApprovalGroup([projectGatedActionReceipt(action)])).toMatchObject({ status: 'in_doubt',
-      status_message: expect.stringContaining('saved confirmation') });
+    const receipt = projectGatedActionReceipt(action);
+    expect(receipt).toMatchObject({ status: 'in_doubt', local_receipt: { kind: 'records' },
+      status_message: `${action.status_message} Recued has since found the change saved.` });
+    // Alone, its approval says it once; beside another change, for the two together.
+    expect(projectGatedActionApprovalGroup([receipt])).toMatchObject({ status: 'in_doubt', status_message: receipt.status_message });
+    expect(projectGatedActionApprovalGroup([receipt, { ...receipt, action_ref: 'other', local_receipt: undefined }])).toMatchObject({ status: 'in_doubt',
+      status_message: 'Recued cannot tell whether everything you allowed went through. Check Logs before you try again.'
+        + ' At least one of the changes is saved in Recued.' });
     await f.recover();
     expect(f.db.prepare(`SELECT data FROM ${GATED_ACTION_TABLE} WHERE key=?`).pluck().get(held.action.action_ref)).toBe(raw);
   });

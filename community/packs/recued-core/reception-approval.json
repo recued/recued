@@ -4,7 +4,7 @@
   "publisher": "recued-core",
   "name": "Reception — Approval",
   "description": "Use Reception — Approval in Recued. Review customer replies before creating promises, releasing quotes, completing local work or running saved recipes. Correct recorded payments, invoice credits and bill balances after owner review. Record customer payments across invoices after reviewing their allocations.",
-  "version": 12,
+  "version": 13,
   "pre_install": true,
   "recipes": [
     {
@@ -107,7 +107,7 @@
                 "affects_target": true
               }
             ],
-            "description": "Materialize a consumed approval into an inbound commitment in the local warehouse (the review-then-approve projection). Approval-required: the Gateway gate holds it pending so the user reviews + edits before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+            "description": "Materialize a consumed approval into an inbound commitment in the local warehouse (the review-then-approve projection). Approval-required: the Gateway gate holds it pending so the user reviews + edits before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
             "bind": {
               "kind": "rest",
               "method": "POST",

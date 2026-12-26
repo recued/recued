@@ -2,7 +2,7 @@ import {
   FORM_RESPONSE_BATCH_MAX, type Conn, type FormResponseBatch, type FormResponseBatchItemState,
   type FormResponseBatchPreview, type FormResponseBatchStart, type FormResponseListItem, type ServerRpcRegistry,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 
@@ -169,6 +169,7 @@ export const createFormResponseBatchPanel = (opts: {
       }, 2_000);
     },
     dispose() { disposed = true; if (timer !== undefined) opts.window?.clearInterval(timer); },
+    selecting: () => editing,
     toolbar(hasResponses: boolean): string {
       if (!supported) return '';
       const notice = error ? `<p role="alert">${e(error)}</p>` : '';
@@ -213,7 +214,7 @@ export const createFormResponseBatchPanel = (opts: {
       if (!historyOpen || !batch) return '';
       const responseNames = new Map(opts.currentRows().map(row => [row.submission_id, opts.responseLabel(row)]));
       const options = history.map(row => `<option value="${e(row.batch_id)}"${row.batch_id === batch.batch_id ? ' selected' : ''}>
-        ${e(row.recipe_name)} · ${e(new Date(row.created_at).toLocaleString())}</option>`).join('');
+        ${e(row.recipe_name)} · ${e(formatClientDateTime(row.created_at))}</option>`).join('');
       return `<section class="reception-batch-panel" aria-label="Response batch progress">
         <h3 tabindex="-1" ${FOCUS}="batch-progress">Batch progress</h3>
         <label>Batch <select ${ACTION}="batch" ${FOCUS}="batch"${busy ? ' disabled' : ''}>${options}</select></label>

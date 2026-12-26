@@ -1,6 +1,6 @@
 import { attachSourceFacts } from './chat-source-facts.js';
-import { assetFactRefKey, chatSourceCitationsOf, CHAT_SOURCE_CITATION_LIMIT, type ChatSourceCitation, type SituationResult } from '@recued/contracts';
-import { ASSET_PROJECTION_CITATION_GUIDANCE, ASSET_CONTEXT_CITATION_GUIDANCE, ASSET_COMPARISON_READ_GUIDANCE, sourceCitation } from './chat-source-citations.js';
+import { assetFactRefKey, chatSourceCitationsOf, CHAT_SOURCE_CITATION_LIMIT, type ChatDispatchChannel, type ChatSourceCitation, type SituationResult } from '@recued/contracts';
+import { opensRecuedAddresses, situationSourceGuidance, sourceCitation } from './chat-source-citations.js';
 import { assetFieldProjectionValue, assetProjectionReadOf, assetGraphReadOf, type AssetProjectionRead } from './situations/asset-projection-provenance.js';
 
 /** The Markdown is ready to copy; a raw locator or source_ref is not a link. */
@@ -15,7 +15,7 @@ export const projectionCitationHint = (source: Extract<ChatSourceCitation, { kin
 /** Native query output only. Result paths distinguish saved fields from the
  * bounded native graph; neither covers computed situation clocks. No
  * lookup, extra asset read, write or serialized attestation is introduced. */
-export const situationSourceCitations = (native: SituationResult, rendered: SituationResult) => {
+export const situationSourceCitations = (native: SituationResult, rendered: SituationResult, channel?: ChatDispatchChannel) => {
   const citations = new Map<string, ChatSourceCitation>();
   const paths = new Map<string, string[]>();
   const omitted = new Set<string>();
@@ -49,9 +49,9 @@ export const situationSourceCitations = (native: SituationResult, rendered: Situ
   if (!citations.size) return { result: rendered };
   const sources = [...citations.values()];
   return { source_citations: sources, result: attachSourceFacts({ ...rendered,
-    citation_hint: ASSET_PROJECTION_CITATION_GUIDANCE + ' ' + ASSET_COMPARISON_READ_GUIDANCE + (sources.some(source => source.kind === 'asset_projection' && source.projection.kind === 'context') ? ' ' + ASSET_CONTEXT_CITATION_GUIDANCE : ''),
-    citation_sources: sources.filter((source): source is Extract<ChatSourceCitation, { kind: 'asset_projection' }> => source.kind === 'asset_projection')
+    citation_hint: situationSourceGuidance(sources.some(source => source.kind === 'asset_projection' && source.projection.kind === 'context'), channel),
+    ...(opensRecuedAddresses(channel) ? { citation_sources: sources.filter((source): source is Extract<ChatSourceCitation, { kind: 'asset_projection' }> => source.kind === 'asset_projection')
       .map(source => projectionCitationHint(source, paths.get(source.id)!)),
-    ...(omitted.size ? { citations_omitted: omitted.size } : {}),
+    ...(omitted.size ? { citations_omitted: omitted.size } : {}) } : {}),
   }, rendered.fact_context, sources) };
 };

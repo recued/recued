@@ -146,6 +146,19 @@ export const installCustomerWorkFixture = () => {
                 result = { accounts };
             else if (method === 'reception.accounts.get')
                 result = accounts.find(a => a.account_id === args.account_id);
+            else if (method === 'reception.accounts.work') {
+                const account = accounts.find(a => a.account_id === args.account_id);
+                if (!account) return { error: { code: 'UNAVAILABLE', message: 'Account unavailable.' } };
+                result = {
+                    account_id: account.account_id, customer: account.customer, linked_job_count: account.job_ids.length,
+                    unavailable_job_count: 0,
+                    jobs: jobs.filter(job => account.job_ids.includes(job.job_id)).map(job => ({
+                        job_id: job.job_id, quote_label: job.quote_label, quote_reference: job.quote_reference,
+                        group: 'in_progress', next: { kind: 'view_activity' },
+                        milestone: { title: 'Work in progress', recorded_at: job.created_at },
+                    })),
+                };
+            }
             else if (method === 'reception.accounts.statement') {
                 const account = accounts.find(a => a.account_id === args.account_id)!;
                 result = { format: 'recued.customer-account-statement', version: 1, captured_at: NOW, statement_hash: hash, account_id: account.account_id, account_revision: 1, business_name: 'Studio', customer: account.customer, jobs: jobs.slice(0, 2).map(statement), balances: [{ currency: 'GBP', invoiced_total: '240.0000', amount_paid: '40.2468', amount_credited: '0.0000', amount_refund_credited: '0.0000', amount_refunded: '0.0000', net_received: '40.2468', outstanding: '199.7532', refund_due: '0.0000' }] } satisfies CustomerAccountStatement;

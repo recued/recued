@@ -184,6 +184,9 @@ const DELETE_GRANT_OVERLAP_HEADING =
   'Other Packs you have installed can still read this afterwards:';
 const GRANT_OVERLAP_PREFIX = ' — also via ';
 const CONTACT_BODY_GRANT = 'data.contact.engagements.body_content';
+/** What the page says for that key; one it has no words for is shown as it is. */
+const CONTACT_BODY_WORDS = 'What your emails, meeting notes and call notes with your contacts say';
+const inWords = (key: string): string => (key === CONTACT_BODY_GRANT ? CONTACT_BODY_WORDS : key);
 const TIMELINE_BODY_GRANT = 'data.contact.timeline.body_content';
 
 const asBodyGrants = (
@@ -436,7 +439,7 @@ const expectNoDeleteOverlapDisclosure = (row: FakeElement): void => {
 const expectedOverlapText = (
   grantKey: string,
   otherPackSlugs: ReadonlyArray<string>,
-): string => `${grantKey}${GRANT_OVERLAP_PREFIX}${otherPackSlugs.join(', ')}`;
+): string => `${inWords(grantKey)}${GRANT_OVERLAP_PREFIX}${otherPackSlugs.join(', ')}`;
 
 const expectInstallOverlapDisclosure = (
   root: FakeElement,
@@ -568,6 +571,7 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     const { host, mount } = setupMount([
       installableBodyGrantEntry('subject-pack', [CONTACT_BODY_GRANT], {
         manifest: subjectManifest,
+        requires: ['install_bulk_pack', 'mail_send'],
       }),
       installedBodyGrantEntry('pack-a', [CONTACT_BODY_GRANT], {
         manifest: ownerManifest,
@@ -602,7 +606,7 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     expect(collisionIndex).toBeGreaterThan(overlapIndex);
   });
 
-  it('P4 install dialog li textContent uses grant key and sorted other slugs', async () => {
+  it('P4 install dialog li textContent uses the grant in words and the other packs in order', async () => {
     const { host, mount } = setupMount([
       installableBodyGrantEntry('subject-pack', [CONTACT_BODY_GRANT]),
       installedBodyGrantEntry('pack-b', [CONTACT_BODY_GRANT]),
@@ -615,7 +619,7 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     const items = dialogOverlapItemsFor(dialogFor(host));
     expect(items).toHaveLength(1);
     expect(items[0]!.textContent).toBe(
-      `${CONTACT_BODY_GRANT}${GRANT_OVERLAP_PREFIX}pack-a, pack-b`,
+      `${CONTACT_BODY_WORDS}${GRANT_OVERLAP_PREFIX}pack-a, pack-b`,
     );
     expect(items[0]!.getAttribute(PACKS_DIALOG_GRANT_OVERLAP_ITEM_ATTR)).toBe(
       CONTACT_BODY_GRANT,
@@ -720,7 +724,7 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     const items = deleteOverlapItemsFor(rowFor(host, 'subject-pack'));
     expect(items).toHaveLength(1);
     expect(items[0]!.textContent).toBe(
-      `${CONTACT_BODY_GRANT}${GRANT_OVERLAP_PREFIX}pack-a, pack-b`,
+      `${CONTACT_BODY_WORDS}${GRANT_OVERLAP_PREFIX}pack-a, pack-b`,
     );
     expect(items[0]!.getAttribute(PACKS_ROW_DELETE_GRANT_OVERLAP_ITEM_ATTR))
       .toBe(CONTACT_BODY_GRANT);
@@ -778,7 +782,7 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     expect(heading).not.toBeNull();
     expect(heading!.textContent).toBe(INSTALL_BODY_GRANTS_LABEL);
     expect(installBodyGrantItemsFor(dialog).map((item) => item.textContent))
-      .toEqual([CONTACT_BODY_GRANT]);
+      .toEqual([CONTACT_BODY_WORDS]);
     expectNoInstallOverlapDisclosure(dialog);
   });
 

@@ -9,6 +9,7 @@ import {
   RECORDS_RECIPE_BATCH_MAX,
   RecordsContractError,
   RpcError,
+  isHeldRunAnchorStatus,
   isRecordsRowIncarnation,
   type HandlerSlice,
   type RecordsExportRequest,
@@ -32,8 +33,11 @@ import {
   type RecordsRetentionRunRequest,
   type RecordsRetentionSetRequest,
   type RecordsTrashScope,
+  type RecordsTriggeredRun,
   type ServerRpcRegistry,
 } from '@recued/contracts';
+import type { AuditLogStore } from '@recued/storage';
+import { stoppedRunOutcome } from './records/outbox-runner.js';
 import type { RecordsStore } from './records/store.js';
 import type { InvoiceHoursReviewService } from './records/invoice-hours-review.js';
 import type { BillableRetainers } from './records/billable-retainers.js';
@@ -47,10 +51,14 @@ export interface RecordsRpcDeps {
   /** D-410 slice 2 — which runs nobody watched made or changed each record, for its page (the Records store forgets a
    *  record's entries when it is deleted). Absent: no record shows any. */
   runLedger?: Pick<import('./storage/run-record-ledger-store.js').RunRecordLedgerStore, 'forRecord'>;
+  /** The runs' own entries, for what became of a started run that waited for an answer. Absent: it stays as the queue
+   *  wrote it down. */
+  runs?: Pick<AuditLogStore, 'get'>;
   /** A recipe's name, for "Made by Invoice intake". */
   recipeName?: (recipe_id: string) => string | undefined;
   customerWatches?: CustomerDecisionWatchService;
   recipeBatches?: RecordsRecipeBatches;
+  expenseClaims?: import('./records/expense-claims.js').ExpenseClaims;
   invoiceHours?: InvoiceHoursReviewService;
   retainers?: BillableRetainers;
   changeReview?: {
@@ -232,7 +240,8 @@ type RecordsRpcMethods =
   | 'records.recipe_batch.start'
   | 'records.recipe_batch.retry'
   | 'records.recipe_batch.stop'
-  | 'records.invoice_hours.engagements' | 'records.invoice_hours.review' | 'records.invoice_hours.apply'
+  | 'records.expense_claims.overview' | 'records.expense_claims.read' | 'records.expense_claims.create' | 'records.expense_claims.change'
+  | 'records.invoice_hours.unbilled' | 'records.invoice_hours.engagements' | 'records.invoice_hours.review' | 'records.invoice_hours.apply'
   | 'records.retainers.engagements' | 'records.retainers.review' | 'records.retainers.save' | 'records.retainers.close' | 'records.retainers.reminders' | 'records.retainers.dismiss'
   | 'records.import_undo.latest'
   | 'records.import_undo.review'
@@ -280,6 +289,8 @@ const METHODS: readonly RecordsRpcMethods[] = [
   'records.recipe_batch.start',
   'records.recipe_batch.retry',
   'records.recipe_batch.stop',
+  'records.expense_claims.overview', 'records.expense_claims.read', 'records.expense_claims.create', 'records.expense_claims.change',
+  'records.invoice_hours.unbilled',
   'records.invoice_hours.engagements',
   'records.invoice_hours.review',
   'records.invoice_hours.apply',
@@ -332,6 +343,19 @@ export const makeRecordsRpcHandlers = (
     return available.size ? { ...feed, changes: feed.changes.map(change => available.has(change.event_id)
       ? { ...change, review_available: true as const } : change) } : feed;
   };
+  /** A started run that had to wait for an answer went on when it came. The queue writes an outcome down once, when it
+   *  hands the change over, so how that run ended is read from its own entry. */
+  const asItEnded = async <R extends RecordsTriggeredRun>(run: R): Promise<R> => {
+    const { outcome: waited, run_id } = run.last_attempt ?? {};
+    if (run_id === undefined || !isHeldRunAnchorStatus(waited)) return run;
+    const entry = await deps.runs?.get(run_id);
+    const status = entry?.commit_status;
+    if (!entry || status === 'pending' || status === 'running' || isHeldRunAnchorStatus(status)) return run;
+    return { ...run, last_attempt: { run_id, outcome: status === 'succeeded' ? status : stoppedRunOutcome(entry.errors?.[0]?.code) } };
+  };
+  const withRunsAsEnded = async <T extends { changes: RecordsChange[] }>(feed: T): Promise<T> => ({ ...feed,
+    changes: await Promise.all(feed.changes.map(async (change) => (change.triggered_runs === undefined ? change
+      : { ...change, triggered_runs: await Promise.all(change.triggered_runs.map(asItEnded)) }))) });
   const batchesFor = (client: WsClient) => {
     const instance = client.token_instance_id ?? client.instance_id;
     if (client.client_kind !== 'webclient' || !client.client_token_id || !instance)
@@ -368,6 +392,11 @@ export const makeRecordsRpcHandlers = (
   };
   const isPairedWebclient = (client: WsClient) => client.client_kind === 'webclient'
     && !!client.client_token_id && !!client.instance_id;
+  const claimsFor = (client: WsClient) => {
+    if (!isPairedWebclient(client)) throw new RpcError('unauthorized', 'Open reimbursements in the paired webclient.', 403);
+    if (!deps.expenseClaims) throw new RpcError('not_configured', 'Reimbursements are unavailable on this server.', 503);
+    return deps.expenseClaims;
+  };
   const relatedFor = (client: WsClient) => {
     if (!isPairedWebclient(client)) throw new RpcError('unauthorized', 'Open Related records in your paired webclient.', 403);
     return deps.store.related;
@@ -419,6 +448,15 @@ export const makeRecordsRpcHandlers = (
         const duplicates = duplicatesFor(client);
         const scope = recordsKindScope(args, 'records.duplicates.undo');
         return duplicates.undo({ ...scope, receipt_id: receiptId(args.receipt_id, 'Choose a saved merge receipt.') }).catch(mapStoreError);
+      },
+      'records.expense_claims.overview': async (args, client) => claimsFor(client).overview(args?.period),
+      'records.expense_claims.read': async (args, client) => claimsFor(client).read(args?.id),
+      'records.expense_claims.create': async (args, client) => claimsFor(client).create(args),
+      'records.expense_claims.change': async (args, client) => claimsFor(client).change(args),
+      'records.invoice_hours.unbilled': async (args, client) => {
+        const review = invoiceHoursFor(client);
+        requireObject(args, 'records.invoice_hours.unbilled');
+        return fromStore(() => review.unbilled(args));
       },
       'records.invoice_hours.engagements': async (args, client) => {
         const review = invoiceHoursFor(client);
@@ -705,11 +743,13 @@ export const makeRecordsRpcHandlers = (
       'records.outbox.list': async (args, client) => {
         requireRegisteredClient(client);
         const raw = requireObject(args, 'records.outbox.list') as unknown as RecordsOutboxListRequest;
-        return fromStore(() => deps.store.getOutboxOverview(
+        const overview = fromStore(() => deps.store.getOutboxOverview(
           requireOwner(raw.owner, 'records.outbox.list'),
           raw.status,
           raw.limit,
         ));
+        return { ...overview, events: await Promise.all(overview.events.map(async (event) =>
+          ({ ...event, deliveries: await Promise.all(event.deliveries.map(asItEnded)) }))) };
       },
       /** P2/F2 — the owner's change-review feed. Read-only; the store owns
        *  every bound check (see its note on why the cast above makes it the
@@ -732,7 +772,7 @@ export const makeRecordsRpcHandlers = (
           const feed = fromStore(() => deps.store.listChanges({
             owner, entity, after: view.review?.reviewed_through, limit: raw.limit,
           }, view.id));
-          return { ...withChangeReviews(feed, client), review_view: { id: view.id, revision: view.revision, review: view.review } };
+          return { ...withChangeReviews(await withRunsAsEnded(feed), client), review_view: { id: view.id, revision: view.revision, review: view.review } };
         }
         const feed = fromStore(() => deps.store.listChanges({
           owner,
@@ -740,7 +780,7 @@ export const makeRecordsRpcHandlers = (
           ...(raw.entity === undefined ? {} : { entity: raw.entity }),
           ...(raw.limit === undefined ? {} : { limit: raw.limit }),
         }));
-        return withChangeReviews(feed, client);
+        return withChangeReviews(await withRunsAsEnded(feed), client);
       },
       'records.changes.history': async (args, client) => {
         requireRegisteredClient(client);
@@ -748,11 +788,11 @@ export const makeRecordsRpcHandlers = (
           throw new RpcError('unauthorized', 'Open Records history in your paired webclient.', 403);
         const scope = recordsKindScope(args, 'records.changes.history');
         const { expected_incarnation, before_revision, limit } = args;
-        return withChangeReviews(fromStore(() => deps.store.listRecordHistory({
+        return withChangeReviews(await withRunsAsEnded(fromStore(() => deps.store.listRecordHistory({
           ...scope, id: batchRecordId(args.id), expected_incarnation,
           ...(before_revision === undefined ? {} : { before_revision }),
           ...(limit === undefined ? {} : { limit }),
-        })), client);
+        }))), client);
       },
       'records.changes.review': async (args, client) => {
         requireRegisteredClient(client);

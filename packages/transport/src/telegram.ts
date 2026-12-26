@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { decodeChoice, encodeChoice } from './callback.js';
 import { attachmentFilename, sendTelegramAttachment } from './attachments.js';
 import { fitText } from './fit-text.js';
+import { quotedMessage } from './quoted-message.js';
 import {
   DEFAULT_TIMEOUT_MS,
   classifyHttpError,
@@ -30,7 +31,7 @@ import {
 } from './http.js';
 import type {
   ClosePrompt,
-  DeleteMessage,
+  ConversationMessage,
   FetchedMedia,
   InteractiveTransport,
   MediaRef,
@@ -90,16 +91,29 @@ const rawTelegramText = (msg: {
   text: string;
   title?: string;
   link_url?: string;
+  folded?: string;
 }): string => {
   const head = msg.title ? `${msg.title}\n\n` : '';
+  const folded = msg.folded ? `\n\n${msg.folded}` : '';
   const tail = msg.link_url ? `\n${msg.link_url}` : '';
-  return `${head}${msg.text}${tail}`;
+  return `${head}${msg.text}${folded}${tail}`;
 };
 const composeTelegramText = (msg: Parameters<typeof rawTelegramText>[0]): string => fitTelegram(rawTelegramText(msg));
+/** A message `rawTelegramText` gave a title. */
+const TITLED = /^([^\n]+)\n\n([\s\S]+)$/u;
 /** A material approval review may never rely on the ordinary middle trim.
  * Reuse the exact composer/budget the live send path uses. */
 export const telegramMessageFits = (msg: Parameters<typeof rawTelegramText>[0]): boolean =>
   composeTelegramText(msg) === rawTelegramText(msg);
+
+/** The part of a prompt few people read, as a quote Telegram shows closed until it is tapped. Marked by its place in the
+ *  text, never by a parse mode: what an email or an AI wrote in the message can mark nothing. Telegram counts UTF-16 units,
+ *  as a string does. A trimmed text has it no more where it stood, so nothing is marked. */
+const foldedEntity = (msg: Parameters<typeof rawTelegramText>[0]): Record<string, unknown> => {
+  if (!msg.folded || !telegramMessageFits(msg)) return {};
+  const offset = rawTelegramText({ ...msg, folded: undefined, link_url: undefined }).length + 2;
+  return { entities: [{ type: 'expandable_blockquote', offset, length: msg.folded.length }] };
+};
 
 interface TelegramEnvelope {
   ok?: boolean;
@@ -272,6 +286,10 @@ const extractTelegramMedia = (m: Record<string, unknown>): MediaRef[] => {
   return media;
 };
 
+/** No preview card for a link. ⛔ To draw one, the messenger opens the address as the message arrives: before its owner has
+ *  read it, or answered what it asks. An AI may have written that address, with what it read inside it (D-419 review). */
+const NO_PREVIEW = { link_preview_options: { is_disabled: true } } as const;
+
 export const createTelegramTransport = (
   options: TelegramTransportOptions = {},
 ): InteractiveTransport => {
@@ -303,6 +321,7 @@ export const createTelegramTransport = (
       { chat_id: message.recipient, text: composeTelegramText(message),
         ...(message.reply_to_message_id ? { reply_parameters: { message_id: Number(message.reply_to_message_id) } } : {}),
         ...(message.thread_id ? { message_thread_id: Number(message.thread_id) } : {}),
+        ...NO_PREVIEW,
       },
       message.token,
     );
@@ -339,7 +358,9 @@ export const createTelegramTransport = (
         chat_id: prompt.recipient,
         ...(vendor_message_id === undefined ? {} : { message_id: Number(vendor_message_id) }),
         text: composeTelegramText(prompt),
+        ...foldedEntity(prompt),
         reply_markup: { inline_keyboard },
+        ...NO_PREVIEW,
       },
       prompt.token,
     );
@@ -362,6 +383,7 @@ export const createTelegramTransport = (
         // answered prompt keeps its live buttons.
         text: fitTelegram(ref.text),
         reply_markup: { inline_keyboard: [] },
+        ...NO_PREVIEW,
       },
       ref.token,
     );
@@ -371,7 +393,7 @@ export const createTelegramTransport = (
   /** D-335 slice Z follow-up (2026-11-17) — `deleteMessage`, the owner's own
    *  message in their private chat with the bot: a sign-in code, once taken.
    *  Its answer is `{ ok: true, result: true }`, no message. */
-  const deleteMessage = async (ref: DeleteMessage): Promise<TransportSendResult> =>
+  const deleteMessage = async (ref: ConversationMessage): Promise<TransportSendResult> =>
     handleTelegramOutcome(await post(
       'deleteMessage',
       { chat_id: ref.recipient, message_id: Number(ref.vendor_message_id) },
@@ -445,8 +467,12 @@ export const createTelegramTransport = (
     const media = extractTelegramMedia(m);
     if (text.length === 0 && media.length === 0) return null;
     const result: ParsedInbound = { from: String(f.id), text };
-    const reply = m.reply_to_message as { message_id?: unknown } | undefined;
-    if (typeof reply?.message_id === 'number') result.reply_to_message_id = String(reply.message_id);
+    const reply = m.reply_to_message as { message_id?: unknown; from?: { id?: unknown }; text?: unknown; date?: unknown } | undefined;
+    if (typeof reply?.message_id === 'number') {
+      result.reply_to_message_id = String(reply.message_id);
+      const quoted = quotedMessage(reply.from?.id, reply.text, TITLED, Number(reply.date) * 1000);
+      if (quoted) result.replied_to = quoted;
+    }
     if (typeof m.message_thread_id === 'number') result.thread_id = String(m.message_thread_id);
     if (typeof m.message_id === 'number') {
       result.vendor_message_id = String(m.message_id);

@@ -15,7 +15,7 @@
  *      slice supplies `cloud_base_url + pro_subscription_token +
  *      publisher_id + sign` and constructs the client; this module is
  *      agnostic.
- *    - `store` — `Pick<SqliteTlsDomainStore, 'lookup' | 'upload'>`.
+ *    - `store` — `Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'>`.
  *      `lookup` reads the existing private key (renewal reuses the
  *      keypair — standard ACME practice; key rotation is a separate
  *      concern); `upload` re-validates + persists the issued cert
@@ -89,7 +89,7 @@ export interface AcmeDomainRenewerOptions {
   /** Per-domain cert store. `lookup` resolves the existing private key
    *  the CSR generator signs against (renewal reuses the keypair);
    *  `upload` persists the new cert under the same `pro_acme` source. */
-  store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload'>;
+  store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'>;
   /** PKCS#10 CSR generator. Caller-supplied to keep the Node-side
    *  ASN.1 / forge / native-binding choice out of the renewer module. */
   generateCsr(args: { domain: string; private_key_pem: string }): string;
@@ -296,12 +296,17 @@ export const createAcmeDomainRenewer = (
       const { domain } = args;
       // Read the row's existing private key — renewal reuses the
       // keypair (standard ACME practice; key rotation is a separate
-      // concern). `lookup` is synchronous + reads from the in-RAM
-      // decrypted cache; a `null` here means the row exists but the
-      // cache hasn't warmed yet (vault locked at boot, or a fresh
-      // upload mid-cycle that pre-empted the warm). Either way the
-      // renewer cannot proceed; `helper_unavailable` lets the
-      // operator's `tls.renew` rpc surface a closed-list error code.
+      // concern).
+      //
+      // ⛔ `prepare` FIRST. The certificate is as good as always from before
+      // this start, and `lookup` alone finds only what this process stored
+      // itself: without it every renewal after a restart ended here, and the
+      // certificate ran out (D-425 § 3).
+      //
+      // A `null` after that means there is no such row, or the vault is
+      // locked; `helper_unavailable` lets the operator's `tls.renew` rpc
+      // surface a closed-list error code.
+      await store.prepare(domain);
       const current = store.lookup(domain);
       if (current === null) {
         return { ok: false, reason: 'helper_unavailable' };
@@ -322,6 +327,9 @@ export const createAcmeDomainRenewer = (
 
     async issueInitialDomain(args) {
       const domain = args.domain.trim().toLowerCase();
+      // As above: a certificate from before this start must be found, or a
+      // second one is ordered for the same name.
+      await store.prepare(domain);
       const existing = store.lookup(domain);
       // D-235 — idempotence for BOTH fleet-issued sources. Keyed on
       // `=== 'pro_acme'` a custom domain that already HAS a certificate would

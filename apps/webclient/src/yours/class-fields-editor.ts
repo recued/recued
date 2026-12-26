@@ -3,9 +3,9 @@ import { factKey, factName } from './fact-words.js';
 import { yoursFieldError } from './yours-field-errors.js';
 import { yoursDisclosure, yoursInput, yoursNode } from './yours-view.js';
 
-export const mountClassFieldsEditor = (host: HTMLFormElement, preset: AssetClassPreset, changed: () => void) => {
+export const mountClassFieldsEditor = (host: HTMLElement, preset: AssetClassPreset, changed: () => void) => {
   const readers: Array<() => void> = [];
-  const result = structuredClone(preset.fields);
+  let result: AssetClassPreset['fields'];
   const initialKeywords = assetSearchTerms(preset.fields.settings[ASSET_SEARCH_TERMS]).join(', ');
   const keywords = yoursInput(host, 'Search keywords', 'search-terms', initialKeywords, changed);
   keywords.placeholder = 'trip, travel, holiday';
@@ -62,5 +62,13 @@ export const mountClassFieldsEditor = (host: HTMLFormElement, preset: AssetClass
       Object.assign(result, { [group]: Object.fromEntries(entries) });
     });
   }
-  return { read() { readers.forEach(read => read()); return structuredClone(result); } };
+  return {
+    read() {
+      // Validation can fail after an earlier section has been read. Each pass
+      // starts with the saved settings so reverting keywords also reverts a failed edit.
+      result = structuredClone(preset.fields);
+      readers.forEach(read => read());
+      return result;
+    },
+  };
 };

@@ -42,6 +42,8 @@ export type PostHousekeepingTailStorageContext = Pick<
   | 'recuedPlanStore'
   // D-157 N.8 — the stale-checkpoint retention sweep's stores.
   | 'checkpointStore'
+  // 2026-12-25 — a colleague's open ask, which keeps the call it holds.
+  | 'ownerCheckPersonAskStore'
   // D-410 ruling 23, step 23a — an expired approval's knot exit.
   | 'runDecisionStore'
   // D-410 ruling 23, step 23b — and the workflow its outcome names.
@@ -165,6 +167,8 @@ export const startPostHousekeepingTail = (
     ...(options.app.chatRunSettledSink !== undefined
       ? { chatRunSettledSink: options.app.chatRunSettledSink }
       : {}),
+    // 2026-12-25 — a call held for a colleague who wrote back is kept while their ask is open.
+    colleagueAsks: storage.ownerCheckPersonAskStore,
     // D-410 ruling 23, step 23a — an expired approval ends its knot: its exit, and a held run's run-outcome event.
     runDecisions: storage.runDecisionStore,
     warehouseBus: options.app.warehouseBus,

@@ -172,6 +172,7 @@ const AUTH_FIELDS: Record<AuthType, readonly ConnectionSetupGuideFieldKey[]> = {
   // The whole array — a `body_field` record's entry names are vendor-chosen,
   // so there is no per-field key to name the way `auth.token` names one blank.
   body_field: ['auth.fields'],
+  env: [], // D-418: a local program's, and this guide is for services on the web.
   oauth2_refresh: [
     'auth.refresh_token',
     'auth.client_id',

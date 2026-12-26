@@ -5,12 +5,19 @@ const tab = '[data-recued-settings-subtab-panel="exposure"]';
 const server = `[data-recued-settings-section="server"]:has(${tab}[data-active="true"])`;
 
 export const EXPOSURE_WORKSPACE_STYLES = `
+[data-recued-settings-route]:has([data-recued-settings-section="server"][data-active="true"] ${tab}[data-active="true"]) {
+  max-width: var(--wc-content-max, 1160px);
+  grid-template-columns: minmax(0, 1fr);
+}
 ${server} { gap: 16px; font-size: 13px; line-height: 1.5; }
 ${server} > h2 { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 600; }
 ${tab},
 ${panel} { min-width: 0; max-width: 100%; }
 ${panel} {
   --wc-control-h: 40px;
+  /* Reserve the landing position while the initial exposure read is pending. */
+  min-height: calc(100dvh - 96px);
+  container: exposure / inline-size;
   gap: 16px;
   font-size: 13px;
   line-height: 1.5;
@@ -18,7 +25,88 @@ ${panel} {
 }
 ${panel} :where(*, *::before, *::after) { box-sizing: border-box; min-width: 0; }
 ${panel} .exposure-title { font-size: 16px; line-height: 1.4; font-weight: 600; }
-${panel} :is(.exposure-help, .exposure-public-note) { line-height: 1.5; }
+${panel} .exposure-help { line-height: 1.5; }
+${panel} .exposure-overview { display: grid; gap: 12px; }
+${panel} .exposure-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+${panel} .exposure-links {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: var(--wc-radius-lg, 14px);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+${panel} .exposure-links button {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  text-align: start;
+  font: inherit;
+  padding: 12px 30px 12px 14px;
+  color: var(--fg-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+}
+${panel} .exposure-links button:first-child { border-radius: 13px 0 0 13px; }
+${panel} .exposure-links button:last-child { border-radius: 0 13px 13px 0; }
+${panel} .exposure-links button + button { border-left: 1px solid var(--border); }
+${panel} .exposure-links button::after {
+  content: "";
+  position: absolute;
+  right: 16px;
+  top: calc(50% - 4px);
+  height: 7px;
+  width: 7px;
+  transform: rotate(45deg);
+  border: solid var(--accent);
+  border-width: 2px 2px 0 0;
+}
+${panel} .exposure-links button strong { font-size: 14px; font-weight: 600; color: var(--fg); }
+${panel} .exposure-links button:hover { background: var(--accent-weak); }
+${panel} .exposure-apex-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 6px 12px;
+  border-radius: var(--wc-radius, 9px);
+}
+${panel} .exposure-apex-warning span[role=alert] { flex: 1 1 360px; padding: 4px 0; }
+${panel} .exposure-apex-warning button {
+  border: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+${panel} .exposure-workspace, ${panel} .exposure-workspace > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@container exposure (min-width: 780px) {
+  ${panel} .exposure-workspace { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+}
+@container exposure (max-width: 460px) {
+  ${panel} .exposure-links button { padding: 10px; font-size: 12px; }
+  ${panel} .exposure-links button::after { top: 16px; right: 12px; height: 5px; width: 5px; }
+  ${panel} .exposure-links button strong { font-size: 13px; }
+}
+@container exposure (max-width: 319px) {
+  ${panel} .exposure-links { grid-template-columns: minmax(0, 1fr); }
+  ${panel} .exposure-links button { display: flex; justify-content: space-between; align-items: center; padding: 6px 28px 6px 10px; }
+  ${panel} .exposure-links button + button { border-left: 0; border-top: 1px solid var(--border); }
+  ${panel} .exposure-links button:first-child { border-radius: 13px 13px 0 0; }
+  ${panel} .exposure-links button:last-child { border-radius: 0 0 13px 13px; }
+  ${panel} .exposure-links button::after { top: calc(50% - 3px); }
+}
 ${panel} :is(.exposure-presets, .exposure-grid, .exposure-public-mcp-card,
   .exposure-apex, .exposure-lan-posture) {
   display: flex;
@@ -62,6 +150,21 @@ ${panel} :is(.exposure-preset-subtitle, .exposure-preset-desc, .exposure-apex-su
 }
 ${panel} :is(.exposure-preset-radio, .exposure-apex-radio) { width: 18px; height: 18px; margin: 2px 0 0; }
 ${panel} .exposure-grid-table { table-layout: fixed; }
+${panel} .exposure-grid-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: 0 1px var(--border);
+}
+${panel} :is(.exposure-grid-path, .exposure-grid-table tr) { scroll-margin-block: 40px 16px; }
+${panel} .exposure-cell-checkbox { scroll-margin-block: 64px 28px; }
+${panel} .exposure-grid-table tr:focus-within { background: var(--accent-weak); }
+${panel} :is(.exposure-apex, .exposure-presets) { scroll-margin-block-start: 16px; }
+${panel} :is(.exposure-apex, .exposure-presets, .exposure-grid-path):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 ${panel} .exposure-grid-table th { padding: 8px 4px; font-size: 12px; line-height: 1.4; }
 ${panel} .exposure-grid-table th:not(:first-child) { width: 52px; }
 ${panel} .exposure-grid-cell { padding: 8px 4px; }
@@ -89,6 +192,9 @@ ${panel} :is(button, input[type="text"], .exposure-connect-snippet):focus-visibl
 }
 ${panel} .exposure-lan-posture { align-items: flex-start; }
 ${panel} .exposure-lan-note { margin: 0; }
+${panel} .exposure-lan-note:not([data-tone="calm"]) { padding: 8px 10px; border-radius: var(--wc-radius, 6px); }
+${panel} .exposure-lan-note[data-tone="warning"] { background: var(--warn-bg); color: var(--warn); }
+${panel} .exposure-lan-note[data-tone="danger"] { background: var(--danger-weak); color: var(--danger); }
 ${panel} .exposure-lan-posture button {
   display: inline-flex;
   align-items: center;
@@ -104,7 +210,8 @@ ${panel} .exposure-lan-posture button {
 ${panel} .exposure-lan-posture button > svg { flex-shrink: 0; }
 ${panel} .exposure-lan-posture button[hidden] { display: none; }
 ${panel} .exposure-lan-posture button:disabled { opacity: 0.6; cursor: not-allowed; }
-${panel} :is(.exposure-public-note, .exposure-action-error, .exposure-apex-warning) { padding: 12px; border-radius: var(--wc-radius, 9px); }
+${panel} .exposure-action-error { padding: 12px; border-radius: var(--wc-radius, 9px); }
+${panel} .exposure-grid-path .exposure-action-error { display: block; padding: 8px; margin-top: 6px; }
 ${panel} .exposure-load-error { gap: 12px; padding: 16px; border-radius: var(--wc-radius-lg, 14px); }
 ${panel} .exposure-modal-overlay { padding: 20px; }
 ${panel} .exposure-modal-card {

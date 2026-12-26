@@ -90,6 +90,27 @@ describe('the provider adapters receive exactly what they did', () => {
   }
 });
 
+// 2026-12-25, the owner, of an event that lost its place: "keep the place".
+describe('a change to a calendar event', () => {
+  const update = manifest({ slug: 'calendar-update', input: { slug: null, source_id: null, patch: null } });
+  const patch = { summary: 'Choir', location: undefined, description: '', attendees: null };
+
+  it('arrives without the fields that were given no value, and with the emptied ones', async () => {
+    const { input } = await run(update, { source_id: '7', patch });
+    expect(Object.entries(input)).toEqual([['source_id', '7'], ['patch', { summary: 'Choir', description: '', attendees: null }]]);
+    expect(input.patch).not.toHaveProperty('location');
+  });
+
+  it('⛔ of no other action: what no value means there is its own', async () => {
+    const { input } = await run(manifest({ slug: 'another-update', input: { patch: null } }), { patch });
+    expect(input.patch).toBe(patch);
+  });
+
+  it('arrives as it is when it is no list of fields, for the calendar to refuse', async () => {
+    for (const odd of [null, 'x', undefined]) expect((await run(update, { source_id: '7', patch: odd })).input).toEqual({ source_id: '7', patch: odd });
+  });
+});
+
 describe('withoutManifestPlaceholders', () => {
   it('returns the same object when there is nothing to drop', () => {
     const input = { tier: 'monthly', channel: 'in_app' };

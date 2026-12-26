@@ -167,6 +167,9 @@ export interface HostnameStorageRow {
   ddns_managed: boolean;
   enabled: boolean;
   tls_topology: HostnameTlsTopology;
+  /** D-425 — the program on this computer that opens under this name, by its
+   *  port. Absent: the name opens Recued. */
+  program_port?: number;
   created_at: number;
   updated_at: number;
 }
@@ -195,6 +198,8 @@ export interface HostnameProjection {
   ddns_managed: boolean;
   enabled: boolean;
   tls_topology: HostnameTlsTopology;
+  /** D-425 — see `HostnameStorageRow`. */
+  program_port?: number;
 }
 
 export interface HostnameListResponse {
@@ -281,7 +286,7 @@ export interface HostnameAddressUseState {
    *  longer works. */
   hostname?: string;
   /** The kept name can no longer be used: removed, switched off, not
-   *  verified, or without a certificate. */
+   *  verified, without a certificate, or opening another program. */
   hostname_unusable?: boolean;
 }
 
@@ -293,7 +298,8 @@ export interface HostnameAddressChoice {
 export interface HostnameAddressUsesResponse {
   uses: HostnameAddressUseState[];
   /** The names that can be picked — verified, switched on, with a
-   *  certificate — own domain first, then the Pro address. */
+   *  certificate, and opening Recued — own domain first, then the Pro
+   *  address. */
   choices: HostnameAddressChoice[];
   /** Links opened soon after they are sent — the best address right now, for
    *  a link into the app and for an answer link. Shown, not chosen. */
@@ -308,6 +314,39 @@ export interface HostnameSetAddressUseRequest {
   /** A name from `choices`, or null to go back to automatic. */
   hostname: string | null;
 }
+
+/** D-425 — what opens under a name. A call of its own and no field of `update`:
+ *  an older server would take the field, answer yes, and change nothing. */
+export interface HostnameSetProgramRequest {
+  hostname: string;
+  /** The port of a program on this computer, or null: the name opens Recued. */
+  port: number | null;
+}
+
+/** Why a port of Recued's did not open: the listener's own reasons. */
+export const HOSTNAME_PUBLIC_PORT_FAILURES = [
+  'port_in_use',
+  'permission_denied',
+  'address_unreachable',
+  'tls_load_failed',
+  'unknown',
+] as const;
+export type HostnamePublicPortFailure = (typeof HOSTNAME_PUBLIC_PORT_FAILURES)[number];
+
+export interface HostnameSetProgramResponse {
+  hostname: HostnameProjection;
+  /** The port visitors from the internet come in by, as it is after this
+   *  change: it opens with the first name that opens a program. */
+  public_port: {
+    port: number;
+    listening: boolean;
+    failure?: HostnamePublicPortFailure;
+  };
+}
+
+/** Whether a program can listen on this port. */
+export const isProgramPort = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535;
 
 export type HostnameOwnershipProofInput =
   | {
@@ -478,6 +517,7 @@ export const projectHostname = (
   if (row.cert_expires_at !== undefined) projection.cert_expires_at = row.cert_expires_at;
   if (row.cert_chain_metadata !== undefined) projection.cert_chain_metadata = row.cert_chain_metadata;
   if (row.verification_method !== undefined) projection.verification_method = row.verification_method;
+  if (row.program_port !== undefined) projection.program_port = row.program_port;
   return projection;
 };
 

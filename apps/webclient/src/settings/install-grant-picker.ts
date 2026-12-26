@@ -103,12 +103,15 @@ export interface InstallGrantPickerModel {
   grantsByAccess: Record<InstallAccessTier, string[]>;
   /** Whether the choice limits the owner's own use too: true when the pack ships
    *  recipes, which the install switches on for the owner only up to the chosen
-   *  level (`seedPackRecipeGrants`, D-247 D15.1). A pack of connection actions alone
+   *  level (`followPackLevel`, D-247 D15.1). A pack of connection actions alone
    *  limits only the apps it is shared with: the owner reaches every one of its actions
    *  whatever is chosen (each change asks them first), since the install writes them
    *  no grant and the operation groups gate nothing (2026-08-07). 578 of the 1,079
    *  shipped packs are of that kind (2026-11-08). */
   bindsOwner: boolean;
+  /** D-247 D15.1 — whether "Read only" leaves some of the Recipes its author offers to AIs
+   *  off for the owner's own. The picker does not suggest it then. */
+  readLeavesRecipesOff: boolean;
 }
 
 /** Build the model from grantable entries. Returns `null` only when there are
@@ -116,6 +119,7 @@ export interface InstallGrantPickerModel {
 const buildInstallGrantModel = (
   connOps: ReadonlyArray<TieredOp>,
   bindsOwner: boolean,
+  readLeavesRecipesOff = false,
 ): InstallGrantPickerModel | null => {
   if (connOps.length === 0) return null;
 
@@ -141,6 +145,7 @@ const buildInstallGrantModel = (
       all: opsAtRisk('admin', 'destructive'),
     },
     bindsOwner,
+    readLeavesRecipesOff,
   };
 };
 
@@ -174,9 +179,11 @@ export const installGrantModelFromManifest = (
   // after install; an op naming no ingredient counts, so a malformed composition
   // shows the choice rather than skip it) lives in contracts, so the server
   // derives the tiers of the packs an install brings in exactly as this does.
+  const { recipes } = normalizeBulkPackInstallPlan(manifest);
   return buildInstallGrantModel(
     installGrantableOps(manifest, recipeRisk),
-    normalizeBulkPackInstallPlan(manifest).recipes.length > 0,
+    recipes.length > 0,
+    recipes.some(({ slug }) => (recipeRisk?.get(slug) ?? 'read') !== 'read'),
   );
 };
 
@@ -206,6 +213,13 @@ export const installGrantModelFromMcpReviewRows = (
   false,
 );
 
+/** An MCP server's tool by the name it stands under in the review beside the choice. Its operation carries a hash
+ *  ("create_issue_a1b2c3d4"). */
+export const mcpToolNamer = (rows: ReadonlyArray<Pick<McpPackReviewRow, 'op' | 'tool'>>): ((op: string) => string) => {
+  const tools = new Map(rows.map((row) => [row.op, row.tool]));
+  return (op) => tools.get(op) ?? op;
+};
+
 // ════════════════════════════════════════════════════════════════
 // Attribute constants — stable hooks for tests + host introspection
 // ════════════════════════════════════════════════════════════════
@@ -217,6 +231,8 @@ export const INSTALL_GRANT_PICKER_CARRIED_OVER_ATTR = 'data-recued-igp-carried-o
 export const INSTALL_GRANT_PICKER_AUDIENCE_CARRIED_OVER_ATTR = 'data-recued-igp-audience-carried-over';
 /** One access-tier radio. Carries `data-access` = the `InstallAccessTier`. */
 export const INSTALL_GRANT_ACCESS_OPTION_ATTR = 'data-recued-install-grant-access';
+/** Present when the choice says why it starts above "Read only". */
+export const INSTALL_GRANT_START_NOTE_ATTR = 'data-recued-igp-start-note';
 /** D-310 REV 2 — the note that this Pack's own workflows need more than Read. */
 export const INSTALL_GRANT_OWN_NEEDS_ATTR = 'data-recued-install-grant-own-needs';
 /** The note shown in place of the Access choice while a Pack of connection actions
@@ -248,7 +264,8 @@ const ACCESS_HINT: Record<InstallAccessTier, string> = {
   all: 'Also delete things and change settings. Every one of these still asks you first.',
 };
 /** D-310 REV 2 — Read without "This is what we suggest", for a Pack whose own
- *  workflows need more: the dialog must not suggest the tier that refuses them. */
+ *  workflows need more: the dialog must not suggest the tier that refuses them, nor
+ *  (D-247 D15.1) one that leaves some of its Recipes off for the owner's own AI. */
 const READ_HINT_WITHOUT_SUGGESTION = 'Look at things only. Safe, and running it twice changes nothing.';
 
 /** D-310 REV 2 — what a Pack's own workflows do at each tier above Read. Shared
@@ -352,12 +369,14 @@ const SCOPE_HINT: Record<InstallScopeWho, string> = {
  *  reader who thinks Scope is only about sharing has no way to predict that. */
 const COPY = {
   access_heading: 'Access — step 1 of 2',
+  // ⛔ It said "Nothing is allowed until you install": the Recipes that come with Recued
+  // are on for the owner's own AI from the start, each as its author offers it.
   access_intro:
     'Choose what to allow. Whatever you pick here goes to the '
     + 'people you choose in step 2, including yourself: for you, it decides which of '
-    + 'this Pack’s workflows you can use. Each level includes '
-    + 'the ones above it. Nothing is allowed until you install, and you can change '
-    + 'both later under the Pack’s Access tab.',
+    + 'this Pack’s Recipes your own AI can use. Each level includes '
+    + 'the ones above it. You can change this later: each Recipe under Contracts, '
+    + 'Self (you), and this Pack’s actions under its Access tab.',
   // A Pack of connection actions alone (`bindsOwner: false`): the choice limits only
   // the apps it is shared with, so it is offered for them, and not while only you are.
   access_intro_shared:
@@ -371,10 +390,11 @@ const COPY = {
   // — the server grants the cumulative band (write ⇒ read + write) — so a tier
   // listing one write op while also granting every read op looked exhaustive.
   grants_prefix: 'Adds: ',
+  read_adds_nothing: 'Every action of this Pack counts as a change, so this allows none of them.',
   scope_heading: 'Scope — step 2 of 2',
   scope_intro:
     'Who gets what you chose in step 1. “You” counts as one of them, like any '
-    + 'other: unchecking it revokes your own use of these operations. You can '
+    + 'other: unchecking it revokes your own use of these actions. You can '
     + 'change this later in the pack’s Access tab.',
   scope_intro_actions_only:
     'Who may use this Pack. Anyone you tick other than you gets what you choose in '
@@ -396,6 +416,8 @@ export interface RenderInstallGrantPickerOptions {
   /** An UPDATE: the tier the pack holds now, which the choice starts at. Shown
    *  so the owner knows the pick is theirs, not a suggestion. */
   carriedOver?: InstallAccessTier;
+  /** A FIRST install whose choice starts above "Read only": why, shown above the choices. */
+  startNote?: string;
   /** Independent D-196 audience checklist (host-owned; owner-only default). */
   audience?: InstallAudienceSelection;
   /** Legacy renderer input retained for narrowed/test hosts. */
@@ -416,6 +438,12 @@ export interface RenderInstallGrantPickerOptions {
   /** D-310 REV 2 — the tier this Pack's own workflows need, when above Read
    *  (`packs.install_preview` `own_needs`). Shown under the choices. */
   ownNeeds?: 'write' | 'all';
+  /** What each level adds, in words (`grantNamer`). Absent: by id, as whoever wrote the
+   *  actions knows them (Kitchen, an MCP server's tools). */
+  nameOf?: (id: string) => string;
+  /** D-247 D15.1 — which of its Recipes the owner's own AI gets at the level picked
+   *  (`renderInstallRecipeList`). Shown last in step 1, so a pick moves nothing above it. */
+  recipeList?: HTMLElement;
   /** Fired when the owner picks a different access tier. The host updates its
    *  state + re-renders. */
   onAccess: (tier: InstallAccessTier) => void;
@@ -476,6 +504,13 @@ export const renderInstallGrantPicker = (
     carried.textContent = `This Pack has “${ACCESS_LABEL[opts.carriedOver]}” now, so the update starts there. Pick another level to change it.`;
     section.appendChild(carried);
   }
+  if (opts.startNote !== undefined) {
+    const note = doc.createElement('p');
+    note.className = 'igp-carried-over';
+    note.setAttribute(INSTALL_GRANT_START_NOTE_ATTR, '');
+    note.textContent = opts.startNote;
+    section.appendChild(note);
+  }
 
   const list = doc.createElement('ul');
   list.className = 'igp-access-list';
@@ -507,7 +542,9 @@ export const renderInstallGrantPicker = (
 
     const hint = doc.createElement('span');
     hint.className = 'igp-access-hint';
-    hint.textContent = tier === 'read' && opts.ownNeeds !== undefined ? READ_HINT_WITHOUT_SUGGESTION : ACCESS_HINT[tier];
+    hint.textContent = tier === 'read' && (opts.ownNeeds !== undefined || model.readLeavesRecipesOff)
+      ? READ_HINT_WITHOUT_SUGGESTION
+      : ACCESS_HINT[tier];
     label.appendChild(hint);
 
     item.appendChild(label);
@@ -517,9 +554,15 @@ export const renderInstallGrantPicker = (
     const grantedOps = model.grantsByAccess[tier];
     if (grantedOps.length > 0) {
       const ops = doc.createElement('span');
-      ops.className = 'igp-access-ops';
-      ops.textContent = `${COPY.grants_prefix}${grantedOps.join(', ')}`;
+      ops.className = opts.nameOf === undefined ? 'igp-access-ops' : 'igp-access-ops igp-access-named';
+      ops.textContent = `${COPY.grants_prefix}${(opts.nameOf === undefined ? grantedOps : grantedOps.map(opts.nameOf)).join(', ')}`;
       item.appendChild(ops);
+    } else if (tier === 'read') {
+      // It starts chosen, so whoever shares such a Pack would share nothing and not know it.
+      const none = doc.createElement('span');
+      none.className = 'igp-access-none';
+      none.textContent = COPY.read_adds_nothing;
+      item.appendChild(none);
     }
 
     list.appendChild(item);
@@ -535,6 +578,8 @@ export const renderInstallGrantPicker = (
     note.textContent = ownNeedsText('this Pack’s', opts.ownNeeds, access);
     section.appendChild(note);
   }
+
+  if (opts.recipeList !== undefined) section.appendChild(opts.recipeList);
 
   // ── Scope axis (§7.2 / D-196 — audience) ─────────────────────────
   const scopeSection = doc.createElement('div');
@@ -556,7 +601,7 @@ export const renderInstallGrantPicker = (
     carried.className = 'igp-carried-over';
     carried.setAttribute(INSTALL_GRANT_PICKER_AUDIENCE_CARRIED_OVER_ATTR, '');
     carried.textContent = 'Everyone ticked here may use this Pack now, so the update keeps sharing it '
-      + 'with them. Untick anyone to stop. What you set one operation at a time, in the '
+      + 'with them. Untick anyone to stop. What you set one action at a time, in the '
       + "Pack's Access tab, stays as it is.";
     scopeSection.appendChild(carried);
   }
@@ -689,6 +734,11 @@ export const INSTALL_GRANT_PICKER_STYLES = `
   color: var(--fg-muted);
   margin: 0 0 12px;
 }
+[data-recued-install-grant-picker] .igp-carried-over {
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 12px;
+}
 [data-recued-install-grant-picker] .igp-access-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
@@ -756,6 +806,13 @@ export const INSTALL_GRANT_PICKER_STYLES = `
   background: var(--warn-bg);
   color: var(--fg);
 }
+[data-recued-install-grant-picker] .igp-access-none {
+  display: block;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--fg);
+  margin: 0 0 0 27px;
+}
 [data-recued-install-grant-picker] .igp-access-ops {
   display: block;
   font-size: 11px;
@@ -764,6 +821,46 @@ export const INSTALL_GRANT_PICKER_STYLES = `
   font-family: var(--mono, ui-monospace, monospace);
   margin: 0 0 0 27px;
   word-break: break-word;
+}
+[data-recued-install-grant-picker] .igp-access-named {
+  font-family: inherit;
+  font-size: 12px;
+}
+[data-recued-install-grant-picker] .pid-recipe-disclosure {
+  margin-top: 14px;
+}
+[data-recued-install-grant-picker] .pid-recipe-disclosure-head {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+[data-recued-install-grant-picker] .pid-recipe-disclosure-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+[data-recued-install-grant-picker] .pid-recipe-disclosure-list li {
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+[data-recued-install-grant-picker] .pid-recipe-disclosure-list li[data-on] {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  gap: 1px 8px;
+}
+[data-recued-install-grant-picker] .pid-recipe-state {
+  font-weight: 650;
+  color: var(--fg-muted);
+}
+[data-recued-install-grant-picker] :is(li[data-on="true"], li[data-changes]) .pid-recipe-state {
+  color: var(--fg);
+}
+[data-recued-install-grant-picker] .pid-recipe-why {
+  color: var(--fg-muted);
 }
 [data-recued-install-grant-picker] .igp-scope {
   margin-top: 16px;
@@ -841,5 +938,9 @@ export const INSTALL_GRANT_PICKER_STYLES = `
   [data-recued-install-grant-picker] .igp-scope-list {
     grid-template-columns: 1fr;
   }
+  [data-recued-install-grant-picker] .pid-recipe-disclosure-list li[data-on] {
+    grid-template-columns: 58px minmax(0, 1fr);
+  }
+  [data-recued-install-grant-picker] .pid-recipe-why { grid-column: 2; }
 }
 `;

@@ -30,6 +30,10 @@ export const openRecordsFieldEdit = (
   value.type = 'text'; value.required = true; value.maxLength = RECORDS_MAX_INDEXED_STRING_BYTES;
   valueLabel.append('New value', value);
   form.append(fieldLabel, valueLabel);
+  // Each name above its box: beside it, a phone breaks "Field" in two.
+  form.style.cssText = 'display:grid;gap:12px;';
+  for (const label of [fieldLabel, valueLabel]) label.style.cssText = 'display:grid;gap:4px;';
+  for (const box of [field, value]) box.style.cssText = 'width:100%;box-sizing:border-box;';
   const list = doc.createElement('ul');
   const status = doc.createElement('p');
   status.setAttribute('role', 'status'); status.tabIndex = -1;

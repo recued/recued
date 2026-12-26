@@ -112,7 +112,7 @@ export const buildDefaultEmptyProjection = <S extends WebclientSnapshotSurface>(
           ws: { lan: true, public: false },
           mcp: { lan: true, public: false },
           llm_gateway: { lan: true, public: false },
-          webhooks: { lan: false, public: false },
+          webhooks: { lan: true, public: false },
           reception: { lan: false, public: false },
           oauth: { lan: false, public: false },
           ask: { lan: false, public: false },

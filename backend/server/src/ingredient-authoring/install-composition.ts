@@ -122,6 +122,8 @@ import { checkInlineOpSteps } from '../op-step-save-check.js';
 import {
   ingredientOwnership,
   buildPackOpResolution,
+  declaredPaidOperations,
+  declaredSignIn,
   getInstalledPack,
   isIngredientPackOwned,
   isPrivateByoIngredient,
@@ -139,7 +141,7 @@ import type { RecipeStore } from '../recipe-store.js';
 import type { ContractStore } from '../storage/contract-store.js';
 import { createContractGrantStore } from '../storage/contract-grant-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
-import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
+import { createContractGrantEntryStore, packsSharing } from '../storage/contract-grant-entry-store.js';
 import type { ChatInboundTokenStore } from '../storage/chat-inbound-token-store.js';
 import { gateGrantGoverningContractId } from '../grant-governing-contract.js';
 import {
@@ -1554,6 +1556,20 @@ const installAudienceTargetsContract = (
   return audience.all_other_contracts;
 };
 
+/** The live contracts an install shares its pack with, by the owner's choice of who. Their own is never one of them. */
+export const installAudienceContracts = (
+  installScope: InstallGrantSelection,
+  definitionStore: ReturnType<typeof createContractDefinitionStore>,
+  customers: ReturnType<SellerInstallAudienceStore['listCustomers']>,
+  now: number,
+): ReturnType<ReturnType<typeof createContractDefinitionStore>['list']> => {
+  const audience = resolveInstallAudience(installScope);
+  const customerTierByContract = customerTierByContractForInstallAudience(customers);
+  return definitionStore.list().filter((def) =>
+    gateGrantGoverningContractId(def.contract_id, definitionStore, () => now) !== undefined
+    && installAudienceTargetsContract(audience, def, customerTierByContract));
+};
+
 export interface ApplyInstallAudienceGrantIdsDeps {
   readonly contractStore: ContractStore;
   readonly sellerStore?: SellerInstallAudienceStore;
@@ -1613,7 +1629,7 @@ export const applyInstallAudienceGrantIds = (
   if (replace) {
     for (const customer of customers) {
       if (grantEntryStore.listForContract(customer.contract_id).some(
-        (row) => row.source_pack === sourcePack,
+        (row) => packsSharing(row).includes(sourcePack),
       )) {
         affectedCustomerContracts.add(customer.contract_id);
       }
@@ -1668,14 +1684,7 @@ export const applyInstallAudienceGrantIds = (
     }
   }
 
-  const customerTierByContract = customerTierByContractForInstallAudience(customers);
-  const nowThunk = (): number => nowMs;
-  for (const def of definitionStore.list()) {
-    if (
-      gateGrantGoverningContractId(def.contract_id, definitionStore, nowThunk)
-      === undefined
-    ) continue;
-    if (!installAudienceTargetsContract(audience, def, customerTierByContract)) continue;
+  for (const def of installAudienceContracts(installScope, definitionStore, customers, nowMs)) {
     if (def.grant_kind === 'customer_instance') {
       affectedCustomerContracts.add(def.contract_id);
     }
@@ -2338,6 +2347,8 @@ interface PreparedComposedPack {
    *  op's `<entity>.<verb>` against these (+ reads a per-op `result_path`) when
    *  rewriting op-step recipes at install (slice 2). */
   operationFamilies: OperationRow[];
+  /** The composition's operations whose vendor bills each call: `body`, its lowered form, does not say. */
+  paidOperations: string[];
   /** N.18 compiled workflow recipes emitted from workflow_families. */
   recipes: RecipeDefinition[];
   /** Publisher stamped onto compiled recipe rows. */
@@ -2545,6 +2556,7 @@ const prepareComposedPack = (
       connectionSlot: compositionConnectionName(composition),
       connectionHolder: connectionHolderOf(manifest),
       operationFamilies: operationFamiliesFromCatalog(body),
+      paidOperations: declaredPaidOperations(composition.operations),
       recipes: decomposed.recipes ?? [],
       publisher,
     },
@@ -2570,7 +2582,7 @@ const provisionPack = (
   const {
     body, entitySchemas, bodyVersion, packSlug, packVersion, priorIds, issues,
     nonCompositionContents, authoredGroupIds, grantConnection, connectionSlot, connectionHolder,
-    operationFamilies, recipes, publisher,
+    operationFamilies, paidOperations, recipes, publisher,
   } = prep.prepared;
   // D-182 §7.1 — the grants to WRITE (replaces the silent derived read-tier
   // auto-grant): the pack's authored read/`ask` defaults (always) + the install
@@ -2637,6 +2649,8 @@ const provisionPack = (
         publisher,
         pack_version: packVersion,
         dependencies: declaredPackDependencies(manifest),
+        sign_in: declaredSignIn(manifest),
+        paid_operations: paidOperations,
         // The catalog / ingredient is the one ingredient the pack owns; entity
         // schemas share its id, so a single synthetic ingredient content ref
         // drives the refcount-aware inventory writer.
@@ -2754,7 +2768,7 @@ export const provisionPackCompositionForBulkInstall = (
   if (!prep.ok) return prep.result;
   const {
     body, entitySchemas, bodyVersion, packSlug, packVersion, priorIds, issues,
-    authoredGroupIds, grantConnection, connectionSlot, connectionHolder, operationFamilies, recipes,
+    authoredGroupIds, grantConnection, connectionSlot, connectionHolder, operationFamilies, paidOperations, recipes,
     publisher,
   } = prep.prepared;
   // D-182 §7.1 — the grants to WRITE (see `provisionPack`). The boot / bulk path
@@ -2857,11 +2871,12 @@ export const provisionPackCompositionForBulkInstall = (
     commit(deps, body, entitySchemas, () => {
       if (preservingState !== undefined) {
         // The precondition above proved this exact row still exists. Change
-        // only its pack version and declared dependency evidence: preserve installed_at, authored identity,
+        // only its pack version, declared dependency evidence and paid operations: preserve installed_at, authored identity,
         // ingredient provenance, or any shared installed_ingredient row.
         deps.contractStore.put('installed_pack', [packSlug], {
           ...preservingState.installed_pack,
           version: String(packVersion),
+          paid_operations: paidOperations,
           ...(declaredPackDependencies(manifest) !== undefined ? { dependency_snapshot: capturePackDependencies(deps.contractStore,declaredPackDependencies(manifest)!) } : {}),
         });
       } else {
@@ -2870,6 +2885,8 @@ export const provisionPackCompositionForBulkInstall = (
           publisher,
           pack_version: packVersion,
           dependencies: declaredPackDependencies(manifest),
+          sign_in: declaredSignIn(manifest),
+          paid_operations: paidOperations,
           // By-ref marketplace ingredients keep their (absent) marketplace kind;
           // recordPackInventory ignores every non-`ingredient` content (recipes,
           // the composition itself). The composition catalog joins the SAME pack

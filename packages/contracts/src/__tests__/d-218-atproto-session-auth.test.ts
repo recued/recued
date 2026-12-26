@@ -58,13 +58,15 @@ describe('D-218 — the closed vocabulary is ONE list, checked both ways', () =>
     expect(new Set(CONNECTION_AUTH_TYPES).size).toBe(CONNECTION_AUTH_TYPES.length);
   });
 
-  it('derives the pack vocabulary, excluding the owner-selected managed transport (D-322)', () => {
+  it("derives the pack vocabulary, excluding the owner's broker (D-322) and a local program's keys (D-418)", () => {
     // Packs declare vendor OAuth. Choosing a broker is the owner's setup choice,
     // so every direct descriptor survives without a broker-specific manifest.
+    // `env` is handed to a program, and what a pack requires is an address.
     expect([...CONNECTION_AUTH_DESCRIPTOR_TYPES]).toEqual(
-      CONNECTION_AUTH_TYPES.filter((type) => type !== 'managed_oauth'),
+      CONNECTION_AUTH_TYPES.filter((type) => type !== 'managed_oauth' && type !== 'env'),
     );
     expect(requirementIssues({ type: 'managed_oauth' })).not.toEqual([]);
+    expect(requirementIssues({ type: 'env' })).not.toEqual([]);
   });
 });
 

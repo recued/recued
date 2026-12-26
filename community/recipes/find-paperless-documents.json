@@ -1,6 +1,6 @@
 {
   "recipe_id": "find-paperless-documents",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -36,6 +36,7 @@
     "query": {
       "label": "Search",
       "type": "string",
+      "optional": true,
       "default": ""
     },
     "page": {

@@ -7,7 +7,7 @@
  *  here: the two mappings where a wrong field is silent rather than loud.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   EMPTY_MAIL_COMPOSE_VALUES,
   MAIL_COMPOSE_REWRITE_ACTIONS,
@@ -18,6 +18,8 @@ import {
   deriveReplyValues,
   composePayloadToSendRecipeConfig,
   type ComposeMailSendPayload,
+  type MailDraft,
+  type MailDraftContent,
   type MailSenderSourceOption,
 } from '@recued/contracts';
 
@@ -27,6 +29,7 @@ import {
   mailComposeSubmitOutcomeFromExecuteResponse,
   mailDraftContentFromCompose,
   mailSendReadinessFromInstances,
+  mountMailCompose,
   rewrittenMailBodyFromExecuteResponse,
   senderOptionFromInstance,
 } from '../mail/mail-compose-host.js';
@@ -440,5 +443,115 @@ describe('D-264 — compose OPENS for a draft-only mailbox', () => {
     // was broken in the first place, from the other direction.
     const inert = option({});
     expect(mailComposeOpenSender({ status: 'draft_only', mailboxes: [inert] }, [inert])).toBeNull();
+  });
+});
+
+describe('the email that comes back after Undo Send', () => {
+  /** Only the window's own HTML is read here, so a host that keeps what it is given is enough. */
+  const open = async (undone?: boolean): Promise<string> => {
+    const host = { innerHTML: '', ownerDocument: { activeElement: null, defaultView: null },
+      addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    const draft: MailDraft = { draft_id: 'mad_1', incarnation: 'i1', revision: 1, origin_contract_id: null, created_at: 1, updated_at: 1,
+      content: { sender_mail_instance: 'work', to: ['ella@parker.example'], subject: 'Party', body: 'It starts at 3 am.', body_format: 'text' } };
+    const compose = mountMailCompose(host as unknown as HTMLElement, {
+      listMailInstances: async () => ({ instances: [{ slug: 'work', adapter_type: 'imap', send_capable: true, draft_capable: true,
+        account_email: 'owner@example.test' }] }),
+      runExecute: async () => ({}),
+      drafts: { get: async () => draft, undoSend: async () => ({ available: true, kept: true }) } as never,
+    });
+    await compose.refresh();
+    expect(await compose.openSaved('mad_1', undefined, undefined, undefined, undone)).toBe(true);
+    return host.innerHTML;
+  };
+
+  it('has "Give me 20 seconds to undo sending" ticked, as it was when they sent it', async () => {
+    const html = await open(true);
+    expect(html).toContain('It starts at 3 am.');
+    expect(html).toMatch(/<input type="checkbox" data-mail-undo-send checked>\s*<span>Give me 20 seconds to undo sending<\/span>/u);
+    expect(html).toContain('Review send');
+  });
+
+  it('leaves the box empty in a draft that was not undone', async () => {
+    const html = await open();
+    expect(html).toMatch(/<input type="checkbox" data-mail-undo-send>\s*<span>Give me 20 seconds to undo sending<\/span>/u);
+    expect(html).not.toContain('Review send');
+  });
+});
+
+// 2026-12-25 — the tick was gone in a draft opened again, so its email went out without the 20 seconds.
+describe('"Give me 20 seconds to undo sending" in a saved draft', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  /** The window over a host that keeps its HTML, the box as the page has it, and the drafts as the server keeps them. */
+  const open = async (kept: boolean, content: Partial<MailDraftContent> = {}) => {
+    class Control { constructor(readonly action: string) {} closest(selector: string) { return selector === '[data-action]' ? this : null; }
+      getAttribute(name: string) { return name === 'data-action' ? this.action : null; } }
+    vi.stubGlobal('Element', Control);
+    const box = { checked: false }, pressed = new Map<string, (event: unknown) => void>(), updates: MailDraftContent[] = [];
+    const host = { innerHTML: '', ownerDocument: { activeElement: null, defaultView: null },
+      addEventListener(type: string, listener: (event: unknown) => void) { pressed.set(type, listener); }, removeEventListener() {},
+      querySelector: (selector: string) => selector === '[data-mail-undo-send]' && host.innerHTML ? box : null, querySelectorAll: () => [] };
+    let draft: MailDraft = { draft_id: 'mad_1', incarnation: 'i1', revision: 1, origin_contract_id: null, created_at: 1, updated_at: 1,
+      content: { sender_mail_instance: 'work', to: ['ella@parker.example'], subject: 'Party', body: 'It starts at 3 pm.', body_format: 'text', ...content } };
+    const mount = async () => {
+      const compose = mountMailCompose(host as unknown as HTMLElement, {
+        listMailInstances: async () => ({ instances: [{ slug: 'work', adapter_type: 'imap', send_capable: true, draft_capable: true,
+          account_email: 'owner@example.test' }] }),
+        runExecute: async () => ({}),
+        drafts: { get: async () => draft, undoSend: async () => ({ available: true, kept }),
+          update: async ({ content: next }: { content: MailDraftContent }) => {
+            updates.push(next); draft = { ...draft, revision: draft.revision + 1, content: next }; return draft;
+          } } as never,
+      });
+      await compose.refresh();
+      expect(await compose.openSaved('mad_1')).toBe(true);
+      box.checked = /data-mail-undo-send checked/u.test(host.innerHTML);
+      return compose;
+    };
+    const press = async (action: string) => {
+      pressed.get('click')!({ target: new Control(action), preventDefault() {} });
+      await new Promise(resolve => setTimeout(resolve));
+    };
+    return { box, updates, mount, press, html: () => host.innerHTML };
+  };
+
+  it('is saved with it, is there when the draft is opened again, and can be taken off again', async () => {
+    const f = await open(true);
+    const compose = await f.mount();
+    expect(f.box.checked).toBe(false);
+    expect(compose.hasUnsavedChanges()).toBe(false);
+    f.box.checked = true;
+    expect(compose.hasUnsavedChanges(), 'leaving now would lose the tick').toBe(true);
+    await f.press('save-mail-draft');
+    expect(f.updates.map(content => content.undo_send)).toEqual([true]);
+    expect(compose.hasUnsavedChanges()).toBe(false);
+    compose.destroy();
+
+    const again = await f.mount();
+    expect(f.box.checked).toBe(true);
+    expect(f.html()).toContain('Review send');
+    expect(f.html(), 'the options are open, so the tick is seen').toMatch(/<details[^>]*data-mail-compose-more[^>]* open/u);
+    expect(again.hasUnsavedChanges()).toBe(false);
+    f.box.checked = false;
+    await f.press('save-mail-draft');
+    expect(f.updates).toHaveLength(2);
+    expect(f.updates[1]).not.toHaveProperty('undo_send');
+  });
+
+  it('is not sent to an older server, which refuses a draft with it, and is no unsaved change there', async () => {
+    const f = await open(false);
+    const compose = await f.mount();
+    f.box.checked = true;
+    expect(compose.hasUnsavedChanges()).toBe(false);
+    await f.press('save-mail-draft');
+    expect(f.updates).toEqual([]);
+  });
+
+  it('stays in a draft that has it when the server could not be asked', async () => {
+    const f = await open(false, { undo_send: true, body: 'It starts at 3 pm. See you!' });
+    await f.mount();
+    expect(f.box.checked).toBe(true);
+    await f.press('save-mail-draft');
+    expect(f.updates).toEqual([]);
   });
 });

@@ -3,8 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatDispatchResult } from '@recued/contracts';
 
-import { HELD_RESULT_REFUSED_DETAIL } from '../chat-held-results.js';
-import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
+import { HELD_RESULT_EXPIRED_DETAIL, HELD_RESULT_REFUSED_DETAIL } from '../chat-held-results.js';
 import {
   HELD_RUN_SETTLED_KEEP_MAX,
   HELD_RUN_SETTLED_KEEP_MS,
@@ -122,7 +121,7 @@ describe('settledHeldCallResult — what the held call returns once its run sett
 
   it('expired: the same', () => {
     expect(settledHeldCallResult(settled('run-1', { expired: true }), HELD)).toEqual({
-      ok: false, reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE, run_id: 'run-1',
+      ok: false, reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL, run_id: 'run-1',
     });
   });
 

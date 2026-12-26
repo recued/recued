@@ -108,6 +108,18 @@ describe('handleMailEnrollImap', () => {
     expect(h.enrolled[0].adapter_type).toBe('imap');
   });
 
+  it('keeps whether the mailbox also brings in its sent mail: only when its setup says so (2026-12-24)', async () => {
+    const h = newHarness();
+    const args = { host: 'imap.example.com', port: 993, secure: true, username: 'me@example.com', password: 'pw', folders: ['INBOX'] };
+    await handleMailEnrollImap(h.deps, { ...args, name: 'with-sent', sent_mail: true });
+    await handleMailEnrollImap(h.deps, { ...args, name: 'without', sent_mail: false });
+    await handleMailEnrollImap(h.deps, { ...args, name: 'older-app' });
+    expect(h.instances.get('mail', 'with-sent')?.config.sent_mail).toBe(true);
+    expect(h.instances.get('mail', 'without')?.config).not.toHaveProperty('sent_mail');
+    expect(h.instances.get('mail', 'older-app')?.config).not.toHaveProperty('sent_mail');
+    await expect(handleMailEnrollImap(h.deps, { ...args, name: 'odd', sent_mail: 'yes' })).rejects.toThrow(/sent_mail/);
+  });
+
   it('persists SMTP block + smtp_password when send is enabled', async () => {
     const h = newHarness();
     const result = await handleMailEnrollImap(h.deps, {

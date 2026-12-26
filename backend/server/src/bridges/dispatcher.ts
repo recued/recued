@@ -76,6 +76,7 @@ import type { BridgeConnectionRecord, BridgeRegistry } from './registry.js';
 import { withBridgeReadiness, type BridgeDispatchTiming } from './bridge-performance.js';
 import type { BridgeReadinessCheck } from '@recued/contracts';
 import { withBrowserRouting, type BrowserBridge, type BrowserStepNeed, type BrowserStepProblem } from './browser-routing.js';
+import { createTypedSecrets } from './typed-secrets.js';
 
 export interface BridgeSendResult {
   ok: boolean;
@@ -894,7 +895,12 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
       return inflight.get(command_id) === client_token_id;
     },
   };
-  return withBrowserRouting(dispatcher, options.registry, options.pairedBridges, options.browserName);
+  const secrets = createTypedSecrets(options.now);
+  const covering: BridgeDispatcher = { ...dispatcher, async dispatch(request, reviewed) {
+    secrets.note(request);
+    return secrets.covered(request, await dispatcher.dispatch(request, reviewed));
+  } };
+  return withBrowserRouting(covering, options.registry, options.pairedBridges, options.browserName);
 };
 
 /** Helper for the rpc layer — build a result-listener with the

@@ -222,6 +222,8 @@ export interface TornSagaSweepWiring {
     handler_payload: Record<string, unknown>;
   }>>;
   getManifest(slug: string): IngredientManifest | undefined;
+  /** A workflow's title (`recipeToolTitle`). */
+  recipeTitle?(recipe_id: string): string | undefined;
   log?(message: string): void;
 }
 
@@ -276,6 +278,7 @@ export const runTornSagaSweep = async (
       return rows.some((row) => row.key === SAGA_ANNOTATION_KEY);
     },
     getManifest: wiring.getManifest,
+    ...(wiring.recipeTitle === undefined ? {} : { recipeTitle: wiring.recipeTitle }),
     derivePlans: (saga) => deriveSagaPlans(saga, wiring.getManifest),
     notifier: wiring.notifier,
     ...(wiring.log === undefined ? {} : { log: wiring.log }),

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import type { IngredientManifest, RecipeDefinition } from '@recued/contracts';
+import { resolveDeep, type IngredientManifest, type NamespaceStores, type RecipeDefinition } from '@recued/contracts';
 import { executeRecipe, type ExecutionContext } from '@recued/engine';
 import { describePreapprovalInvocation } from '../preapproval-dispatch-description.js';
 import { prepareFutureExecution, type PreapprovalPreparationDeps, type PreapprovalResolvedCall } from '../preapproval-prepare.js';
@@ -54,6 +54,9 @@ const harness = (definition: RecipeDefinition, extra: Partial<PreapprovalPrepara
 };
 const definition = (overrides: Partial<RecipeDefinition>): RecipeDefinition => ({ ...fixtureRecipe, ...overrides });
 
+const machineZone = process.env.TZ;
+afterEach(() => { if (machineZone === undefined) delete process.env.TZ; else process.env.TZ = machineZone; });
+
 describe('D-261 preparation using dispatch resolution and durable selection', () => {
   it('lowers kernel ops and places HTTP, mail and required file reads in one owner decision', async () => {
     const h = harness(definition({ steps: [
@@ -90,6 +93,41 @@ describe('D-261 preparation using dispatch resolution and durable selection', ()
     const plan = h.build();
     expect(plan.recipe_snapshots[0]!.effective_config).toEqual({ subject: 'Given' });
     expect(plan.members.map(m => m.input)).toEqual([{ to: 'alex@example.com', subject: 'Given' }]);
+  });
+
+  // The run's input is compared with the reviewed one by hash, so a date printed on another clock is a changed call.
+  it('⛔ reviews a printed date as the day the run will send, whatever this server\'s clock', () => {
+    process.env.TZ = 'UTC';
+    const input = { to: 'alex@example.com', body: 'Your visit is on {{config.at:date}}.' };
+    const reviewed = (ownerTimeZone?: string) => {
+      const h = harness(definition({ variables: { at: '2026-12-22T03:30:00Z' }, steps: [{ id: 'send', ingredient: 'mail-send', input }] }),
+        ownerTimeZone === undefined ? {} : { ownerTimeZone: () => ownerTimeZone });
+      return h.build().members.map(m => m.input);
+    };
+    const sent = (time_zone?: string) => resolveDeep(input, { config: { at: '2026-12-22T03:30:00Z' }, vault: {}, meta: {}, step: {},
+      context: { server: { available: true, ...(time_zone === undefined ? {} : { time_zone }) } } } satisfies NamespaceStores);
+    const evening = reviewed('America/Los_Angeles');
+    expect(evening).toEqual([sent('America/Los_Angeles')]);
+    expect(evening).not.toEqual(reviewed('UTC'));
+    expect(reviewed()).toEqual([sent()]);
+  });
+
+  // The currency of a recipe's amounts is often a step's answer, and the reviewed text is compared with the sent one by hash.
+  it('⛔ reviews an amount in the currency the run will send it in, and leaves it to the run when only the run finds that out', () => {
+    const input = { to: 'alex@example.com', body: 'Your quote is {{config.total:currency}}.' };
+    const reviewed = (currency?: string) => harness(definition({ metadata: { ...fixtureRecipe.metadata, ...(currency === undefined ? {} : { currency }) },
+      variables: { total: 1200, code: 'GBP' }, steps: [{ id: 'send', ingredient: 'mail-send', input }] })).build().members.map((m) => m.input);
+    const body = (text: string) => [{ to: 'alex@example.com', body: text }];
+    expect(reviewed()).toEqual(body('Your quote is $1,200.00.'));
+    expect(reviewed('EUR')).toEqual(body('Your quote is €1,200.00.'));
+    expect(reviewed('{{config.code}}')).toEqual(body('Your quote is £1,200.00.'));
+    expect(reviewed('{{step.account.companyCurrency}}')).toEqual([]);
+  });
+
+  it('an argument that reads the owner\'s zone itself stays uncovered', () => {
+    const h = harness(definition({ steps: [{ id: 'send', ingredient: 'mail-send', input: { body: '{{context.server.time_zone}}' } }] }),
+      { ownerTimeZone: () => 'America/Los_Angeles' });
+    expect(h.build().members).toEqual([]);
   });
 
   it('uses the actual config layers, item shape and conditions without evaluating a transform', () => {
@@ -148,6 +186,61 @@ describe('D-261 preparation using dispatch resolution and durable selection', ()
     expect(sent[0]).toMatchObject({ method: 'POST', path: '/items/{{id}}', 'body.reviewed': 'approved', connection: 'account-1' });
     expect(plan.members[0]!.family).toBe('http');
     expect(plan.members[0]!.input.id).toBe('42');
+  });
+
+  // The run leaves it out of the call, and compares its input with the reviewed one by hash.
+  it('reviews an optional setting left blank as left out', () => {
+    const h = harness(definition({
+      variables: { note: { label: 'Note', type: 'text', optional: true, default: '' } },
+      steps: [{ id: 'catalog', ingredient: catalog.slug, connection: 'account-1', input: { operation: 'item.write', args: { id: '42', 'body.note': '{{config.note}}' } } }],
+    }));
+    h.build();
+    expect(h.descriptions.map(({ input }) => input.args)).toEqual([{ id: '42' }]);
+  });
+
+  const draft = { draft_id: 'mad_00000000-0000-0000-0000-000000000001', expected_revision: 2 };
+  const content = { sender_mail_instance: 'work', to: ['alex@example.org'], body: 'Ready', subject: 'Update' };
+  it.each<[string, (extra: string) => Record<string, unknown>, Record<string, unknown>]>([
+    ['mail-draft-update', extra => ({ ...draft, content: { ...content, cc: [extra] } }), { ...draft, content, keep: ['cc'] }],
+    ['mail-draft-create', extra => ({ idempotency_key: 'one', content: { ...content, cc: extra } }), { idempotency_key: 'one', content }],
+    ['task-create', extra => ({ title: 'Call Mia', priority: extra, blocks_task_ids: [extra] }), { title: 'Call Mia' }],
+    ['calendar-update', extra => ({ slug: 'local', source_id: 'e', patch: { summary: 'Choir', location: extra } }), { slug: 'local', source_id: 'e', patch: { summary: 'Choir' } }],
+    ['contact-upsert', extra => ({ email: 'mia@example.org', company: extra }), { email: 'mia@example.org' }],
+    ['reminder-update', extra => ({ id: 'rem_1', text: 'Call Mia', at: extra }), { id: 'rem_1', text: 'Call Mia' }],
+  ])('reviews %s without a setting nobody gave, as the run sends it, and leaves what a step finds to the run', async (slug, input, sends) => {
+    const variables = { extra: { label: 'Extra', type: 'text', optional: true } };
+    const own = (steps: unknown[]) => {
+      const h = harness(definition({ variables, steps } as Partial<RecipeDefinition>));
+      h.manifests.set(slug, { ...mail, slug });
+      return h;
+    };
+    const h = own([{ id: 'write', ingredient: slug, input: input('{{config.extra}}') }]);
+    const plan = h.build();
+    expect(plan.uncovered).toEqual([]);
+    expect(plan.members.map(m => m.input)).toEqual([sends]);
+    const snapshot = plan.recipe_snapshots[0]!;
+    const sent: unknown[] = [];
+    await executeRecipe({
+      recipe: snapshot.definition, stores: { config: snapshot.effective_config, vault: {}, context: {}, meta: {}, step: {} },
+      ingredientExecutor: async (_slug, args) => { sent.push(args); return {}; },
+      manifestGetter: name => h.manifests.get(name) ?? null,
+    });
+    expect(sent).toEqual([sends]);
+    // Not run yet, so its answer is no blank.
+    expect(own([
+      { id: 'tidy', transform: 'trim', input: '{{config.extra}}' },
+      { id: 'write', ingredient: slug, input: input('{{step.tidy}}') },
+    ]).build().uncovered).toHaveLength(1);
+  });
+
+  it('reviews a change to a calendar event without the optional setting left blank, as the run sends it', () => {
+    const h = harness(definition({
+      variables: { place: { label: 'Place', type: 'text', optional: true, default: '' } },
+      steps: [{ id: 'move', ingredient: 'calendar-update', input: { slug: 'local', source_id: 'e', patch: { summary: 'Choir', location: '{{config.place}}' } } }],
+    }));
+    h.manifests.set('calendar-update', { ...mail, slug: 'calendar-update' });
+    h.build();
+    expect(h.descriptions.map(({ input }) => input.patch)).toEqual([{ summary: 'Choir' }]);
   });
 
   it('keeps an unknown loop subtree uncovered and never fabricates its future inventory', () => {

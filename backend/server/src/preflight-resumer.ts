@@ -42,6 +42,7 @@
 
 import { endHeldCall, endHeldRun } from './knot-exits.js';
 import { randomUUID } from 'node:crypto';
+import { approvedCallWords } from './approved-call-words.js';
 import { browserTrials } from './bridges/browser-trials.js';
 import {
   canonicalRecipeDefinition,
@@ -60,12 +61,14 @@ import {
   RpcError,
   isGatedActionTerminal,
   isEphemeralDishId,
+  readArgPath,
   readTriggerPreapprovalOffer,
   readChainRuleAskOffer,
   CHAIN_RULE_MAX_USES,
   CHAIN_RULE_TTL_MS,
   readKindGrantOffer,
   RUN_QUESTION_EACH_STEP,
+  startingEmailOf,
   type RunQuestionAnswer,
   isHeldRunAnchorStatus,
 } from '@recued/contracts';
@@ -104,6 +107,7 @@ import {
   type GatedActionRecord,
   type GatedActionStore,
 } from './gated-action-store.js';
+import { isRecipeOfHold } from './hold-recipe.js';
 import { requiredResumeBearerToolNames } from './recipe-resume-authority.js';
 import { approvalRecoveryTarget } from './approval-recovery-target.js';
 import type { QualityDelegationSignalStore } from './storage/quality-delegation-signal-store.js';
@@ -116,7 +120,7 @@ import type {
 import { carriedFromPausedRun } from './execution/paused-run-carry.js';
 import { cleanupRunScratch } from './execution/run-scratch.js';
 import { isRunRefusedForNow } from './pause-approval.js';
-import { endRunPreapprovals } from './run-question.js';
+import { endRunPreapprovals, runQuestionReceiptOutcome } from './run-question.js';
 import type {
   ApprovalRestartContinuation,
   ApprovalRestartContinuationStore,
@@ -136,14 +140,14 @@ export class ApprovedRunStoppedByRestartError extends Error {
   }
 }
 
-const RESTART_IN_DOUBT = 'The server restarted while the approved operation was running, so Recued cannot tell '
+const RESTART_IN_DOUBT = 'The server restarted while the approved action was running, so Recued cannot tell '
   + 'whether it went through. Check before trying it again.';
-const RESTART_CONTINUATION_IN_DOUBT = 'The approved operation ran before the server restarted, but the rest '
+const RESTART_CONTINUATION_IN_DOUBT = 'The approved action ran before the server restarted, but the rest '
   + 'of the run could not be finished. Check before trying it again.';
 const RESTART_NOT_KEPT = 'The server restarted during the approved run, and Recued could not keep it for the '
   + 'next start. Check before trying it again.';
 /** D-201 Slice 10R — the approved step returned; a later one was under way. */
-const RESTART_LATER_STEP_IN_DOUBT = 'The approved operation went through, but the server restarted while a later '
+const RESTART_LATER_STEP_IN_DOUBT = 'The approved action went through, but the server restarted while a later '
   + 'step was running, so Recued cannot tell whether that step went through. Check before trying it again.';
 /** D-201 Slice 10W (10V findings 5 and 15) — what a kept run had sent, named:
  *  the approved step, and each later step that finished before the stop. 10R's
@@ -982,7 +986,7 @@ const reawaitUnsentReceipt = async (
     await store!.markAwaiting(
       receipt.action_ref,
       checkpoint.checkpoint_id,
-      'The server restarted before the approved operation was sent. The next start sends it, without asking again.',
+      'The server restarted before this was done. The next start does it, without asking again.',
     );
   }
   // D-201 Slice 10AG — the answer to a held try again's ask: held again as it
@@ -1061,7 +1065,7 @@ const settleInterruptedGatedAction = async (
   const input = {
     status: 'in_doubt' as const,
     status_message: statusMessage
-      ?? 'Recued could not prove the final outcome of this approved operation. Inspect Logs before retrying.',
+      ?? 'Recued cannot tell whether it went through. Check Logs before you try again.',
     result: {
       reason: 'approved_recipe_dispatch_interrupted',
       checkpoint_id: checkpoint.checkpoint_id,
@@ -1098,7 +1102,7 @@ const settleRawMcpAction = async (
       case 'completed':
         await actions.finish(checkpoint.run_id, {
           status: 'completed',
-          status_message: 'The approved operation completed.',
+          status_message: 'It went through.',
           result: outcome.result,
         });
         return;
@@ -1133,7 +1137,7 @@ const settleRawMcpAction = async (
         await actions.finish(checkpoint.run_id, {
           status: 'in_doubt',
           status_message:
-            'The approval checkpoint was already consumed, but no final result was retained. Inspect Recued Logs before retrying.',
+            'Recued cannot tell whether it went through. Check Logs before you try again.',
           result: {
             status: 'in_doubt',
             code: outcome.reason,
@@ -1155,7 +1159,7 @@ const markRawGatedActionDispatching = async (
   store: GatedActionStore | undefined,
   checkpoint: Checkpoint,
   /** D-410 slice 10 — what the receipt says as it is claimed: an approval's, unless nobody's yes let it go. */
-  status_message = 'Approved; claiming the held raw operation for dispatch.',
+  status_message = 'Approved, and being done now.',
 ): Promise<RawGatedActionStart> => {
   if (store === undefined) return { kind: 'legacy_without_receipt' };
   const action = await store.getByCheckpoint(checkpoint.checkpoint_id);
@@ -1220,7 +1224,7 @@ const settleRawGatedAction = async (
         return settlementMode === 'durable_handoff' && handoff === undefined
           ? {
               status: 'in_doubt' as const,
-              status_message: 'The approved asynchronous operation returned without a verifiable durable handoff.',
+              status_message: 'Recued cannot tell whether it was passed on. Check Logs before you try again.',
               result: outcome.result,
               observed: { items: 1, succeeded: 0, failed: 0 },
             }
@@ -1228,14 +1232,14 @@ const settleRawGatedAction = async (
             ? {
                 status: 'succeeded' as const,
                 status_message: unstopped
-                  ? 'Nobody stopped it in its time, so it went; it completed.'
-                  : 'The approved operation completed.',
+                  ? 'Nobody stopped it in its time, so it went through.'
+                  : 'It went through.',
                 result: outcome.result,
                 observed: { items: 1, succeeded: 1, failed: 0 },
               }
             : {
                 status: 'dispatched' as const,
-                status_message: 'The approved operation was handed off for asynchronous execution.',
+                status_message: 'It was passed on and finishes on its own.',
                 result: outcome.result,
                 observed: { items: 1, succeeded: 0, failed: 0, dispatched: 1 },
                 handoff,
@@ -1244,21 +1248,21 @@ const settleRawGatedAction = async (
       case 'failed':
         return {
           status: 'failed' as const,
-          status_message: outcome.message,
+          status_message: approvedCallWords(outcome),
           result: { code: outcome.code, message: outcome.message },
           observed: { items: 1, succeeded: 0, failed: 1 },
         };
       case 'in_doubt':
         return {
           status: 'in_doubt' as const,
-          status_message: outcome.message,
+          status_message: approvedCallWords(outcome),
           result: { code: outcome.code, message: outcome.message },
           observed: { items: 1, succeeded: 0, failed: 0 },
         };
       case 'skipped':
         return {
           status: 'in_doubt' as const,
-          status_message: 'The checkpoint was consumed but the provider outcome is unavailable.',
+          status_message: 'Recued cannot tell whether it went through. Check Logs before you try again.',
           result: { code: outcome.reason },
           observed: { items: 1, succeeded: 0, failed: 0 },
         };
@@ -1307,7 +1311,7 @@ const settleRecipeMcpAction = async (
     if (response.run_terminated !== undefined) {
       await actions.finish(checkpoint.run_id, {
         status: 'cancelled',
-        status_message: 'The owner cancelled the resumed action.',
+        status_message: 'It was cancelled.',
         result: projected,
       });
       return;
@@ -1317,8 +1321,8 @@ const settleRecipeMcpAction = async (
       await actions.finish(checkpoint.run_id, {
         status: completed ? 'completed' : 'failed',
         status_message: completed
-          ? 'The approved action completed.'
-          : 'The approved action resumed but did not complete successfully.',
+          ? 'It went through.'
+          : 'It ran, and it failed.',
         result: finished.ok
           ? finished.result
           : { status: 'failed', code: finished.reason, ...(finished.detail !== undefined ? { message: finished.detail } : {}) },
@@ -1328,8 +1332,8 @@ const settleRecipeMcpAction = async (
     await actions.finish(checkpoint.run_id, {
       status: response.success ? 'completed' : 'failed',
       status_message: response.success
-        ? 'The approved action completed.'
-        : 'The approved action resumed but did not complete successfully.',
+        ? 'It went through.'
+        : 'It ran, and it failed.',
       result: projected,
     });
   });
@@ -1427,9 +1431,7 @@ export const computeArgEditsDiff = (
     if (proto.has(key)) continue;
     diff.push({
       key,
-      old: Object.prototype.hasOwnProperty.call(authored, key)
-        ? authored[key]
-        : undefined,
+      old: readArgPath(authored, key),
       new: value,
     });
   }
@@ -1540,7 +1542,7 @@ export const heldRunRecipeIsCurrent = (
   }
   if (checkpoint.recipe_source_hash === undefined) return true;
   const recipe = executeDeps.recipeStore.get(checkpoint.recipe_id!);
-  return recipe !== null && hashRecipe(canonicalRecipeDefinition(recipe)) === checkpoint.recipe_source_hash;
+  return recipe !== null && isRecipeOfHold(recipe, checkpoint.recipe_source_hash);
 };
 
 /** D-201 Slices 10W and 10AB — what a held run's dead letter says its try
@@ -1941,6 +1943,8 @@ export const createPreflightResumer = (
         ...(typeof anchor.exchange_ref === 'string' && anchor.exchange_ref.length > 0
           ? { exchange_ref: anchor.exchange_ref }
           : {}),
+        // D-428 §5.3 — the email it goes back to, as read when it started: a step before the pause may have moved it.
+        ...startingEmailOf(checkpoint),
         // D-402 slice F3 — a run held before step 1 to ask the question starts afresh under its
         // run_id, the owner's answer with it: the engine never ran, and a resume of its first step
         // would let that step's call past its own ask.
@@ -2001,6 +2005,7 @@ export const createPreflightResumer = (
           // passing aliases through (the s7 codex HIGH). Absent on legacy
           // checkpoints / runs that never aliased ⇒ a plain fresh store,
           // byte-identical to the prior resume path.
+          ...(checkpoint.list_reads ? { list_reads: checkpoint.list_reads } : {}),
           ...(checkpoint.pii_ledgers !== undefined
             ? { pii_ledgers: checkpoint.pii_ledgers }
             : {}),
@@ -2089,7 +2094,7 @@ export const createPreflightResumer = (
         error_id: `approval-resume-interrupted-${finishedAt.toString(36)}-${checkpoint.run_id}`,
         code: 'ACTION_DELIVERY_UNCERTAIN',
         message: message
-          ?? 'The approved operation may have run, but Recued could not prove the complete resumed run outcome.',
+          ?? 'The approved action may have run, but Recued could not prove the complete resumed run outcome.',
         severity: 'fatal',
         source: {
           recipe_id: current.recipe_id,
@@ -2172,7 +2177,7 @@ export const createPreflightResumer = (
         await appendInDoubtAnchorUnlessSuperseded(
           checkpoint,
           cause,
-          `The server restarted before the approved operation '${approved}' started, and Recued could not keep your `
+          `The server restarted before the approved action '${approved}' started, and Recued could not keep your `
             + 'answer for the next start, so nothing was sent. The run stays held as it was: trying it again asks you '
             + 'for it again.',
         );
@@ -2182,7 +2187,7 @@ export const createPreflightResumer = (
         await appendInDoubtAnchorUnlessSuperseded(
           checkpoint,
           cause,
-          `The approved operation '${approved}' went through before the server restarted, but Recued could not keep `
+          `The approved action '${approved}' went through before the server restarted, but Recued could not keep `
             + 'where that stopped the run, so it stays held as it was: trying it again asks you for it again, and runs '
             + 'again each step after it that ran. Check before trying it again.',
         );
@@ -2200,7 +2205,7 @@ export const createPreflightResumer = (
         await appendInDoubtAnchorUnlessSuperseded(
           checkpoint,
           cause,
-          `The approved operation '${approved}' returned before ${stopped}, but Recued cannot prove it went through: `
+          `The approved action '${approved}' returned before ${stopped}, but Recued cannot prove it went through: `
             + 'it handed its work on, and returned no hand-off Recued can check. Trying it again asks you for it '
             + 'again, and the steps after it that ran run again too. Check before trying it again.',
         );
@@ -2209,8 +2214,8 @@ export const createPreflightResumer = (
       await appendInDoubtAnchorUnlessSuperseded(
         checkpoint,
         cause,
-        `The run went past the approved operation '${approved}' before ${stopped}, but Recued cannot keep what `
-          + 'that operation did, so it cannot tell whether it went through. Trying it again asks you for it again, '
+        `The run went past the approved action '${approved}' before ${stopped}, but Recued cannot keep what `
+          + 'that action did, so it cannot tell whether it went through. Trying it again asks you for it again, '
           + 'and the steps after it that ran run again too. Check before trying it again.',
       );
       return;
@@ -2227,14 +2232,14 @@ export const createPreflightResumer = (
     // D-201 Slice 10BH — a kept loop's items may have failed: it ran, as its
     // receipt says, rather than went through.
     const cameBack = how.receipt_handoff_unproven === true || how.receipt_handoff_frozen === true
-      ? `The approved operation '${approved}' returned,`
+      ? `The approved action '${approved}' returned,`
       // D-201 Slice 10BZ (10BX finding 5) — skipped, as its receipt reads: it
       // said the step went through.
       : held.approved_skipped === true
-        ? `The approved operation '${approved}' was skipped,`
+        ? `The approved action '${approved}' was skipped,`
         : held.approved_foreach === true
-          ? `The approved operation '${approved}' ran for each of its items, as its receipt says,`
-          : `The approved operation '${approved}' went through,`;
+          ? `The approved action '${approved}' ran for each of its items, as its receipt says,`
+          : `The approved action '${approved}' went through,`;
     await appendInDoubtAnchorUnlessSuperseded(
       checkpoint,
       cause,
@@ -2282,10 +2287,14 @@ export const createPreflightResumer = (
     }
     if (current.status === 'dispatching'
       && await deps.preserveClaimedDispatch?.(current)) return;
+    // The same step asked again, and its new hold renewed this receipt (`createHeld`): it is that ask's to claim and
+    // close. Closed here, the owner's next Approve found it closed and ran nothing.
+    if (fromHeldRow === undefined && current.status === 'awaiting_approval'
+      && current.current_checkpoint_id !== checkpoint.checkpoint_id) return;
     await settleInterruptedGatedAction(store, current, checkpoint, cause, fromHeldRow?.unsent === true
       // D-201 Slice 10CA (10BX finding 9) — nothing was sent: it said the
       // outcome could not be proven.
-      ? 'The server restarted before the approved operation was sent, and Recued could not hand its approval back '
+      ? 'The server restarted before the approved action was sent, and Recued could not hand its approval back '
         + 'for the next start. Nothing was sent.'
       : undefined);
     if (fromHeldRow === undefined) {
@@ -2355,7 +2364,7 @@ export const createPreflightResumer = (
       (actions) => actions.markAwaiting(
         checkpoint.run_id,
         checkpoint.checkpoint_id,
-        'The server restarted. The approved action finishes at the next start.',
+        'The server restarted. This finishes at the next start.',
       ),
     );
   };
@@ -2578,7 +2587,7 @@ export const createPreflightResumer = (
         const currentHash = currentRecipe === null
           ? null
           : hashRecipe(canonicalRecipeDefinition(currentRecipe));
-        if (currentHash !== checkpoint.recipe_source_hash) {
+        if (currentRecipe === null || !isRecipeOfHold(currentRecipe, checkpoint.recipe_source_hash)) {
           // ⛔ THIS GUARD REFUSES ONLY WITHIN ITS OWN STATED SCOPE — an edit
           // that inherits a decision "merely by RETAINING the same step,
           // ingredient, operation, and connection identifiers" (the comment
@@ -2696,7 +2705,7 @@ export const createPreflightResumer = (
           checkpoint.run_id,
           (actions) => actions.finish(checkpoint.run_id, {
             status: 'failed',
-            status_message: 'The saved resume checkpoint failed its integrity check.',
+            status_message: 'What Recued had kept of it was changed or damaged, so it was not done.',
             result: {
               status: 'failed',
               code: 'checkpoint_integrity_failed',
@@ -2773,7 +2782,7 @@ export const createPreflightResumer = (
             checkpoint.run_id,
             (actions) => actions.finish(checkpoint.run_id, {
               status: 'failed',
-              status_message: 'The saved compensation checkpoint failed its integrity check.',
+              status_message: 'What Recued had kept for taking it back was changed or damaged, so it was not taken back.',
               result: {
                 status: 'failed',
                 code: 'checkpoint_provenance_failed',
@@ -3369,7 +3378,7 @@ export const createPreflightResumer = (
           const handedBack = await gatedStore!.markAwaiting(
             dispatchClaim.action.action_ref,
             checkpoint.checkpoint_id,
-            'The server restarted before the approved operation was sent. The next start sends it, without asking again.',
+            'The server restarted before this was done. The next start does it, without asking again.',
           );
           if (handedBack?.status !== 'awaiting_approval'
             || handedBack.current_checkpoint_id !== checkpoint.checkpoint_id) {
@@ -3434,7 +3443,7 @@ export const createPreflightResumer = (
             (actions) => actions.markAwaiting(
               checkpoint.run_id,
               checkpoint.checkpoint_id,
-              'Resume was interrupted before a terminal result; Recued will retry from the durable checkpoint.',
+              'It was interrupted. Recued tries again on its own.',
             ),
           );
           throw error;
@@ -3469,7 +3478,7 @@ export const createPreflightResumer = (
           (actions) => actions.finish(checkpoint.run_id, {
             status: 'in_doubt',
             status_message:
-              'The approved operation was interrupted after dispatch began. Inspect Logs before retrying.',
+              'It was interrupted while it ran. Check Logs before you try again.',
             result: { status: 'in_doubt', message: String(error) },
           }),
         );
@@ -3665,6 +3674,19 @@ export const createPreflightResumer = (
         }
       }
       if (dispatchClaim.kind === 'claimed') {
+        // D-402 — a question's receipt closes as its run came back, unless a step's own ask renewed it. A run the
+        // server's own stop cut off is left to the postcondition: how far it got is not known.
+        if (checkpoint.run_question !== undefined
+          && !(response.run_terminated !== undefined && executeDeps.isDraining?.() === true)) {
+          try {
+            const answered = await gatedStore!.get(dispatchClaim.action.action_ref);
+            if (answered?.status === 'dispatching') {
+              await gatedStore!.finish(answered.action_ref, runQuestionReceiptOutcome(response));
+            }
+          } catch (error) {
+            console.warn(`[preflight-resumer] run question receipt not closed for run_id=${checkpoint.run_id}: ${String(error)}`);
+          }
+        }
         // `handleExecute` owns the exact per-operation result. This postcondition
         // only closes a torn receipt/audit split; it never substitutes the whole
         // recipe response for the operation result.
@@ -3771,7 +3793,7 @@ export const createPreflightResumer = (
         await updateMcpAction(actionStore, checkpoint.run_id, (actions) =>
           actions.finish(checkpoint.run_id, {
             status: 'denied',
-            status_message: 'The owner denied the pending operation.',
+            status_message: 'It was declined and was not done.',
             result: {
               status: 'denied',
               denied: true,
@@ -3782,7 +3804,7 @@ export const createPreflightResumer = (
           gatedActionStoreFor(deps.getExecuteDeps()),
           checkpoint,
           {
-            status_message: 'The owner denied the pending operation.',
+            status_message: 'It was declined and was not done.',
             result: { denied: true },
           },
         );
@@ -3817,14 +3839,14 @@ export const createPreflightResumer = (
             gatedActionStoreFor(deps.getExecuteDeps()),
             checkpoint,
             {
-              status_message: 'The owner denied the pending action.',
+              status_message: 'It was declined and was not done.',
               result: { denied: true, message: priorDenial.message },
             },
           );
           await updateMcpAction(actionStoreFor(deps.getExecuteDeps()), checkpoint.run_id, (actions) =>
             actions.finish(checkpoint.run_id, {
               status: 'denied',
-              status_message: 'The owner denied the pending action.',
+              status_message: 'It was declined and was not done.',
               result: {
                 status: 'denied',
                 denied: true,
@@ -3961,6 +3983,7 @@ export const createPreflightResumer = (
         run_id: checkpoint.run_id, recipe_id: anchor.recipe_id, dish_id: anchor.dish_id,
         reason: 'refused_by_owner', error: denyError.message,
         ...(anchor.run_mode !== undefined ? { run_mode: anchor.run_mode } : {}),
+        ...startingEmailOf(checkpoint),
       });
       // D-201 Slice 10W (10V finding 15) — the kept row goes only once the
       // refusal is written: dropped first, a throw between left the next
@@ -3975,7 +3998,7 @@ export const createPreflightResumer = (
       await updateMcpAction(actionStore, checkpoint.run_id, (actions) =>
         actions.finish(checkpoint.run_id, {
           status: 'denied',
-          status_message: 'The owner denied the pending action.',
+          status_message: 'It was declined and was not done.',
           result: {
             status: 'denied',
             denied: true,
@@ -3987,8 +4010,8 @@ export const createPreflightResumer = (
         checkpoint,
         {
           status_message: checkpoint.asked_again_in_doubt === true
-            ? 'The owner denied the pending action. Its earlier run was in doubt, and the denial does not undo it.'
-            : 'The owner denied the pending action.',
+            ? 'It was declined. An earlier try may have gone through, and declining it does not undo that.'
+            : 'It was declined and was not done.',
           result: { denied: true, message: denyError.message },
         },
       );
@@ -4458,6 +4481,7 @@ export const createPreflightResumer = (
     }, {
       run_id: checkpoint.run_id, recipe_id: anchor.recipe_id, dish_id: anchor.dish_id, reason: 'replaced', error: message,
       ...(anchor.run_mode !== undefined ? { run_mode: anchor.run_mode } : {}),
+      ...startingEmailOf(checkpoint),
     });
     if (kept !== null && kept.held === undefined) continuations!.delete(checkpoint.checkpoint_id);
     if (executeDeps !== undefined) releaseUnkeptRun(executeDeps, checkpoint.run_id);

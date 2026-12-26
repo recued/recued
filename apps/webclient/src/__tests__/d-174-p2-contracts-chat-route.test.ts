@@ -1,3 +1,4 @@
+import toml from '@iarna/toml';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('../automation/prompt-schedules-panel.js', () => import('./fixtures/prompt-schedules-panel-stub.js'));
@@ -187,6 +188,7 @@ interface FakeEl {
   removeAttribute(k: string): void;
   getAttribute(k: string): string | null;
   appendChild(c: FakeEl): FakeEl;
+  replaceChildren(...children: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
   remove(): void;
   addEventListener(
@@ -310,6 +312,14 @@ const makeFakeEl = (
       c.parent = el;
       el.children.push(c);
       return c;
+    },
+    replaceChildren(...children) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      el.textContent = '';
+      for (const child of children) {
+        child.remove();
+        el.appendChild(child);
+      }
     },
     removeChild(c) {
       const idx = el.children.indexOf(c);
@@ -664,7 +674,7 @@ describe('D-174 contracts route — list → detail shell', () => {
     expect(rows[1]!.getAttribute(CONTRACTS_ROUTE_ANONYMOUS_ATTR)).toBe('');
     expect(allText(rows[1]!)).toContain('only what you allow');
     expect(collectByAttr(root, CONTRACTS_ROUTE_PAGE_STATUS_ATTR)[0]?.textContent)
-      .toBe('Showing 1–1 of 1 contracts you look after');
+      .toBe('Showing 1–1 of 1 contract you look after');
   });
 
   it('never renders an inverted range when an older caller ignores category filters', async () => {
@@ -1168,7 +1178,7 @@ describe('D-174 contracts route — list → detail shell', () => {
     ).toBe('#contracts/view/others');
     expect(
       collectByAttr(root, CONTRACTS_ROUTE_ACTIVITY_LINK_ATTR)[0]!.getAttribute('href'),
-    ).toBe('#logs');
+    ).toBe('#logs/contract/door_alpha');
 
     const tabs = collectByAttr(root, CONTRACTS_ROUTE_TAB_ATTR);
     expect(tabs.map((t) => t.getAttribute('data-tab'))).toEqual([
@@ -1366,7 +1376,7 @@ describe('D-174 contracts route — list → detail shell', () => {
       buildMcpClientSnippets('wss://alice.example/ws').map((snippet) => [snippet.id, snippet.body]),
     );
     expect([...snippets.keys()]).toEqual([
-      'claude', 'claude-code', 'cursor', 'cline', 'codex', 'codex-plugin', 'openclaw', 'custom',
+      'claude', 'claude-code', 'chatgpt', 'chatgpt-http', 'cursor', 'cline', 'codex', 'codex-plugin', 'openclaw', 'custom',
     ]);
     // Claude Desktop's config file starts local servers only: Recued's stdio
     // mode, by full path, named so the owner can save its key with Recued
@@ -1401,7 +1411,9 @@ describe('D-174 contracts route — list → detail shell', () => {
     expect(plugin[1]!.code).toBeUndefined();
     expect(snippets.get('codex-plugin')).not.toContain("<this contract's key>");
     // Every other client is one paste.
-    expect(all.filter((snippet) => snippet.notes !== undefined).map((snippet) => snippet.id)).toEqual(['claude', 'codex-plugin']);
+    expect(all.filter((snippet) => snippet.notes !== undefined).map((snippet) => snippet.id)).toEqual([
+      'claude', 'chatgpt', 'chatgpt-http', 'codex', 'codex-plugin',
+    ]);
     // Cline defaults to SSE without a `type`.
     expect(JSON.parse(snippets.get('cline')!).mcpServers.recued).toMatchObject({
       type: 'streamableHttp',
@@ -1425,6 +1437,46 @@ describe('D-174 contracts route — list → detail shell', () => {
       transport: 'streamable-http',
       headers: { Authorization: 'Bearer ${RECUED_MCP_TOKEN}' },
     });
+  });
+
+  it('gives the ChatGPT desktop app entries its config file parses, a Windows path included', () => {
+    // Through JSON, so the parser's own prototypes and markers do not enter the comparison.
+    const parseToml = (text: string): unknown => JSON.parse(JSON.stringify(toml.parse(text)));
+    const all = buildMcpClientSnippets('wss://alice.example/ws');
+    const stdio = all.find((snippet) => snippet.id === 'chatgpt')!;
+    const http = all.find((snippet) => snippet.id === 'chatgpt-http')!;
+    // The app keeps its servers in Codex's file, which Codex also reads: one recued
+    // table there, or the whole file stops parsing for both apps.
+    for (const snippet of [stdio, http]) {
+      expect(snippet.body.split('\n')[0]).toBe('# ~/.codex/config.toml, which Codex shares: keep one recued entry');
+    }
+    // On the server's computer: Recued's stdio mode, each argument its own entry, no
+    // address and no key. A TOML literal string keeps a Windows path's backslashes.
+    const windowsPath = 'C:\\Users\\me\\AppData\\Local\\Programs\\recued\\recued.exe';
+    expect(parseToml(stdio.body.replace(/<full path to recued[^>]*>/, windowsPath))).toEqual({
+      mcp_servers: { recued: { command: windowsPath, args: ['--mcp', '--app', 'chatgpt-desktop'] } },
+    });
+    expect(stdio.body).not.toContain('://');
+    expect(stdio.body).not.toContain("<this contract's key>");
+    expect(stdio.notes!.map((note) => note.code)).toEqual([
+      undefined, 'recued mcp-key set --app chatgpt-desktop', undefined,
+    ]);
+    expect(stdio.notes![0]!.text).toContain('Give each argument its own entry');
+    expect(stdio.notes![2]!.text).toContain(`Recued before ${MCP_APP_KEY_SINCE}`);
+    // From another computer: the key in a header. The form's bearer token field takes
+    // a variable's name, which a desktop app cannot see.
+    expect(parseToml(http.body)).toEqual({
+      mcp_servers: {
+        recued: { url: 'https://alice.example/mcp', http_headers: { Authorization: "Bearer <this contract's key>" } },
+      },
+    });
+    expect(http.notes!.map((note) => note.code)).toEqual([undefined]);
+    expect(http.notes![0]!.text).toContain('Leave the bearer token field empty');
+    // Codex's entry keeps its variable, and points the app at the entries above.
+    const codex = all.find((snippet) => snippet.id === 'codex')!;
+    expect(codex.notes!.map((note) => note.text)).toEqual([
+      expect.stringContaining('use a ChatGPT desktop app entry above'),
+    ]);
   });
 
   it('disposes cleanly (removes the route root)', async () => {
@@ -1766,8 +1818,13 @@ describe('D-174 contracts route — list → detail shell', () => {
     const snippets = collectByAttr(root, CONTRACTS_ROUTE_SNIPPET_ATTR);
     // One per client `buildMcpClientSnippets` knows, each under its own heading.
     expect(snippets).toHaveLength(buildMcpClientSnippets('ws://127.0.0.1:3001/ws').length);
-    expect(snippets).toHaveLength(8);
+    expect(snippets).toHaveLength(10);
     expect(snippets.every((snippet) => snippet.children[0]?.tagName === 'H3')).toBe(true);
+    // The ChatGPT desktop app's stdio card: the form instead, the saved-key step as
+    // code, and the older-server line.
+    const chatgptCard = snippets.find((snippet) => snippet.getAttribute(CONTRACTS_ROUTE_SNIPPET_ATTR) === 'chatgpt')!;
+    expect(chatgptCard.children.map((child) => child.tagName)).toEqual(['H3', 'PRE', 'P', 'P', 'P']);
+    expect(chatgptCard.children[3]!.children[0]!.textContent).toBe('recued mcp-key set --app chatgpt-desktop');
     // Claude Desktop's card carries its second step and the older-server form,
     // each a line under the config with the command as code.
     const claudeCard = snippets.find((snippet) => snippet.getAttribute(CONTRACTS_ROUTE_SNIPPET_ATTR) === 'claude')!;
@@ -4963,6 +5020,12 @@ describe('D-174 P2 chat route — shell-frame Step 3 (composer L1 upgrades)', ()
       'needs_new_action',
     );
     expect(allText(needsAction)).toContain('Closed. This needs a fresh look');
+
+    // A click from the original receipt must not undo a newer choice on another device.
+    closeResolved.click();
+    expect(calls.filter(
+      (call) => call.method === 'chat.data_diagnosis.resolve',
+    )).toHaveLength(1);
     const stale: Extract<
       ServerEvent,
       { kind: 'chat.data_diagnosis_resolved' }

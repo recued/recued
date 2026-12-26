@@ -564,14 +564,14 @@ describe('D-145 PA10 Slice C - mountPacksPanel collision rendering', () => {
   it('renders the collision notice in the open pack DETAIL About section (R22.1)', async () => {
     const { host, mount } = setupMount([
       packEntry('pack-a', [{ slug: 'shared-recipe' }]),
-      packEntry('pack-b', [{ slug: 'shared-recipe' }]),
+      packEntry('pack-b', [{ slug: 'shared-recipe' }], { name: 'Pack B' }),
     ]);
     await mount.whenLoaded();
     // The collision notice moved off the retired list rows into the open pack's
     // DETAIL About section — pack-a is auto-opened + collides with pack-b.
     const badge = findByAttr(host, PACKS_ROW_COLLISION_ATTR);
     expect(badge).not.toBeNull();
-    expect(badge!.textContent).toContain('Shares 1 recipe with pack-b');
+    expect(badge!.textContent).toContain('Shares 1 recipe with Pack B');
     // The notice is keyed to the OPEN pack: selecting the sibling shows ITS
     // collision (pack-b → pack-a), not a stale pack-a → pack-b one.
     mount.clickSelectPack('pack-b');
@@ -613,8 +613,8 @@ describe('D-145 PA10 Slice C - mountPacksPanel collision rendering', () => {
         { slug: 'unique-one', version: 2 },
         { slug: 'shared-two', version: 3 },
       ]),
-      packEntry('pack-b', [{ slug: 'shared-one' }]),
-      packEntry('pack-c', [{ slug: 'shared-two' }]),
+      packEntry('pack-b', [{ slug: 'shared-one' }], { name: 'Pack B' }),
+      packEntry('pack-c', [{ slug: 'shared-two' }], { name: 'Pack C' }),
     ]);
     await mount.whenLoaded();
     mount.clickInstall('pack-a');
@@ -624,17 +624,18 @@ describe('D-145 PA10 Slice C - mountPacksPanel collision rendering', () => {
     expect(
       findByAttrValue(callout!, PACKS_DIALOG_COLLISION_GROUP_ATTR, 'pack-b')!
         .textContent,
-    ).toBe('pack-b: shared-one');
+    ).toBe('Pack B: Shared one');
     expect(
       findByAttrValue(callout!, PACKS_DIALOG_COLLISION_GROUP_ATTR, 'pack-c')!
         .textContent,
-    ).toBe('pack-c: shared-two');
+    ).toBe('Pack C: Shared two');
 
     const markers = findAllByAttr(host, PACKS_DIALOG_RECIPE_COLLISION_ATTR);
     expect(markers.map((m) => m.getAttribute(PACKS_DIALOG_RECIPE_COLLISION_ATTR)))
       .toEqual(['shared-one', 'shared-two']);
+    expect(markers[0]!.textContent).toBe(' — also in Pack B');
     expect(collectTextContent(findByAttr(host, PACKS_DIALOG_ATTR)!)).toContain(
-      'unique-one (v2)',
+      'Unique one',
     );
     expect(
       markers.some(

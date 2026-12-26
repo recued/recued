@@ -10,7 +10,7 @@ import {
   scopeRestrictionsFromReadableCollections,
   type ReadableCollection,
 } from '../read-collection-grant.js';
-import { evaluateScopeRestrictions, matchScopePattern } from '../policy-enforcement.js';
+import { deriveDispatchScope, evaluateScopeRestrictions, matchScopePattern } from '../policy-enforcement.js';
 
 describe('D-177 read fence — vocabulary', () => {
   it('is the closed user-data collection set (no infra/sidecar)', () => {
@@ -92,6 +92,12 @@ describe('Lane A step 2 — scopeRestrictionsFromReadableCollections (the author
     expect(evaluateScopeRestrictions(restrictions, 'data.contact').verdict).toBe('deny');
     // …and the timeline fallback scope fails CLOSED (deliberately no keep-pattern).
     expect(evaluateScopeRestrictions(restrictions, 'data.timeline').verdict).toBe('deny');
+  });
+
+  it('a pack\'s own tables, which no switch names, stay reachable with every kind of data off', () => {
+    const table = deriveDispatchScope({ kind: 'storage', slug: 'records-6987a3506698e390' }, { operation: 'queue.update' });
+    expect(table).toBe('data.records');
+    expect(evaluateScopeRestrictions(scopeRestrictionsFromReadableCollections(new Set()), table!).verdict).toBe('admit');
   });
 
   it('no keep-pattern matches any governed data.<collection> path', () => {

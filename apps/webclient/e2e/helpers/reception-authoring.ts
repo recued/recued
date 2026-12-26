@@ -31,11 +31,11 @@ export async function fillAuthoring(page: Page, kind: ReceptionEndpointKind = 's
   await authoringField(page, 'display_name').fill('Customer project');
   if (kind === 'scheduling_link') {
     await authoringField(page, 'available_window_definition.tz').fill('America/Los_Angeles');
-    await authoringRoot(page).getByRole('button', { name: 'Add Availability windows row', exact: true }).click();
+    await authoringRoot(page).getByRole('button', { name: 'Add time window', exact: true }).click();
   }
   if (kind === 'intake_form') {
     await authoringField(page, 'form_definition.form_definition_id').fill('customer-project');
-    await authoringRoot(page).getByRole('button', { name: 'Add Form fields row', exact: true }).click();
+    await authoringRoot(page).getByRole('button', { name: 'Add question', exact: true }).click();
     await authoringRoot(page).locator('[data-repeater-key="form_definition.fields"][data-row-field="name"]').fill('project_name');
     await authoringRoot(page).locator('[data-repeater-key="form_definition.fields"][data-row-field="label"]').fill('Project name');
   }

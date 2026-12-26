@@ -144,6 +144,20 @@ export interface WorkflowStall {
 export const stallDueAt = (stall: Pick<WorkflowStall, 'at' | 'reason'>, quiet_after_ms: number): number =>
   stall.reason === 'done' ? stall.at + quiet_after_ms : stall.at;
 
+/** What left a workflow with nothing moving, in the owner's words: how its last step, named by its recipe, ended. */
+export const stallReasonWords = (reason: RunExitReason, recipe: string): string => {
+  switch (reason) {
+    case 'refused_by_owner': return `You declined ${recipe}`;
+    case 'refused_by_colleague': return `A colleague said no to ${recipe}`;
+    case 'refused_by_check': return `One of your checks refused ${recipe}`;
+    case 'nobody_answered': return `Nobody answered in time for ${recipe}`;
+    case 'failed': return `${recipe} failed`;
+    case 'replaced': return `A newer version replaced ${recipe}`;
+    case 'done': return `Nothing since ${recipe}`;
+    default: return `Stopped after ${recipe}`;
+  }
+};
+
 /** A workflow, as the server keeps it once it is a record's or has more than one knot. */
 export interface Workflow {
   readonly workflow_id: string;

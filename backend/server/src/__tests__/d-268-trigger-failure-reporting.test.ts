@@ -31,7 +31,11 @@ const EVENT = {
 
 const flush = (): Promise<void> => new Promise((r) => { setImmediate(r); });
 
-const mk = (runRecipe: ReturnType<typeof vi.fn>, errorCap = 10) => {
+const mk = (
+  runRecipe: ReturnType<typeof vi.fn>,
+  errorCap = 10,
+  automationName?: (trigger: { recipe_id: string }) => string | undefined,
+) => {
   const store = createEventTriggersStore(db);
   const bus = createWarehouseEventBus();
   const notices: NotificationMessage[] = [];
@@ -43,6 +47,7 @@ const mk = (runRecipe: ReturnType<typeof vi.fn>, errorCap = 10) => {
     bus, store, runtime: { runRecipe }, now: () => 10_000,
     autoDisableAfterErrors24h: errorCap,
     onAutomationFailure: (notice: NotificationMessage) => { notices.push(notice); },
+    ...(automationName ? { automationName } : {}),
   } as never);
   dispatcher.rebuild();
   const fire = async (times = 1): Promise<void> => {
@@ -59,6 +64,22 @@ const coded = (code: string): Error & { code: string } =>
   Object.assign(new Error('Provider said no.'), { code });
 
 describe('D-268 trigger failure reporting', () => {
+  // The owner, of notices titled with a recipe id, 2026-12-21: "fix it". The composition names it as the app does.
+  it('names the automation as the app does', async () => {
+    const { notices, fire } = mk(vi.fn().mockRejectedValue(coded('NETWORK_ERROR')), 10,
+      (trigger) => (trigger.recipe_id === 'r-1' ? 'Save an email’s files' : undefined));
+    await fire(1);
+    expect(notices.map((n) => n.title)).toEqual(['Save an email’s files failed']);
+  });
+
+  it('a name that cannot be read leaves the recipe id, and the notice still goes', async () => {
+    const { notices, fire } = mk(vi.fn().mockRejectedValue(coded('NETWORK_ERROR')), 10, () => {
+      throw new Error('the store is closed');
+    });
+    await fire(1);
+    expect(notices.map((n) => n.title)).toEqual(['r-1 failed']);
+  });
+
   it('a transient fault notifies once and stays armed below the cap', async () => {
     const { store, notices, fire } = mk(vi.fn().mockRejectedValue(coded('NETWORK_ERROR')));
     await fire(3);

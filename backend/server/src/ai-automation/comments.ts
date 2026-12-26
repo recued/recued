@@ -14,6 +14,9 @@
  *  replies. A list holds at most 5 of a thread's replies: a thread with more is read whole (`comment.list`, by its top
  *  comment) before its case takes it.
  *
+ *  The title of each open case's video is read once (`video.read`), for its AI and for the owner's question: "Can I
+ *  freeze it?" does not say what. A title that cannot be read holds nothing up.
+ *
  *  A thread opens a case on a comment someone other than the channel posted after the automation started on it, its
  *  sender that commenter (`openCommentCase`). Its case takes each read (`takeCommentThread`): what it has not been told
  *  waits in it, in the order it was posted, each commenter's comment sealed, to be rated and answered, and each reply of
@@ -24,7 +27,7 @@
  *  replies it holds; comments on community posts, which YouTube's list leaves out; and, of more new threads than one
  *  sweep reads, the oldest, which YouTube's list cannot be asked for by time (said in the log). */
 import {
-  COMMENT_TEXT_MAX, commentAuthorOf, commentThreadReadOf, isYouTubeChannelId, isYouTubeCommentId, switchedOverAiAutomation,
+  COMMENT_TEXT_MAX, commentAuthorOf, commentThreadReadOf, commentVideoTitleOf, isYouTubeChannelId, isYouTubeCommentId, switchedOverAiAutomation,
   type AiAutomationCommentChannel, type AiAutomationWorks, type CommentCaseLife, type CommentRead, type CommentThreadRead, type DishAiAutomation, type ExecutionSource,
   type IngredientManifest,
 } from '@recued/contracts';
@@ -38,7 +41,7 @@ export const YOUTUBE_THREAD_PAGE = 100;
  *  before. Past them, the oldest are not read (YouTube's list cannot be asked for older ones by time), which the log
  *  says. */
 export const COMMENT_PAGES_PER_SWEEP = 20;
-/** The most threads YouTube reads by id at once. */
+/** The most threads, or videos, YouTube reads by id at once. */
 export const YOUTUBE_THREADS_BY_ID = 50;
 /** The most pages of one thread's replies (100 each) one sweep reads. */
 export const COMMENT_REPLY_PAGES = 10;
@@ -51,6 +54,7 @@ const YOUTUBE_CATALOG = 'youtube';
 const YOUTUBE_CHANNELS = 'channel.read';
 const YOUTUBE_THREADS = 'comment_thread.list';
 const YOUTUBE_REPLIES = 'comment.list';
+const YOUTUBE_VIDEOS = 'video.read';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -160,10 +164,13 @@ export interface YouTubeCommentReads {
   readonly commentById: (connection: string, comment_id: string) => Promise<unknown>;
   /** One page of the replies to a top comment. */
   readonly replies: (connection: string, parent_id: string, page_token?: string) => Promise<unknown>;
+  /** Videos by their ids, at most `YOUTUBE_THREADS_BY_ID`, for their titles. Absent: the installed pack reads none. */
+  readonly videos?: (connection: string, video_ids: readonly string[]) => Promise<unknown>;
 }
 
-/** YouTube's reads, through its pack (`channel.read`, `comment_thread.list`, `comment.list`); undefined while a pack
- *  with all three is not installed. Each asks for plain text, so a comment's words come as written. */
+/** YouTube's reads, through its pack (`channel.read`, `comment_thread.list`, `comment.list`, and `video.read` where it has
+ *  one); undefined while a pack with the first three is not installed. Each asks for plain text, so a comment's words
+ *  come as written. */
 export const createYouTubeCommentReads = (deps: {
   readonly manifestOf: (slug: string) => IngredientManifest | undefined;
   readonly readRecord: NonNullable<OpProofRpcDeps['readRecord']>;
@@ -191,6 +198,8 @@ export const createYouTubeCommentReads = (deps: {
       'query.parentId': parent_id, 'query.textFormat': 'plainText', 'query.maxResults': 100,
       ...(page_token !== undefined ? { 'query.pageToken': page_token } : {}),
     }),
+    ...(operations[YOUTUBE_VIDEOS] !== undefined
+      ? { videos: (connection: string, video_ids: readonly string[]) => read(connection, YOUTUBE_VIDEOS, { 'query.id': video_ids.join(',') }) } : {}),
   };
 };
 
@@ -211,7 +220,7 @@ export interface CommentDish {
 export interface CommentsDeps {
   readonly store: Pick<AiAutomationStore,
     'commentCaseOf' | 'openCommentCase' | 'openCommentCases' | 'takeCommentThread' | 'commentReadsOf' | 'startCommentReads'
-    | 'noteCommentReads'>;
+    | 'noteCommentReads' | 'nameCommentVideo'>;
   readonly dishes: () => readonly CommentDish[];
   /** What a recipe's automation works, as this server runs it. */
   readonly worksOf: (recipe_id: string) => AiAutomationWorks | undefined;
@@ -423,6 +432,26 @@ export const createAiAutomationComments = (deps: CommentsDeps): AiAutomationComm
     }
   };
 
+  /** Videos YouTube gave no title for (deleted, or private): not asked for again until a restart. */
+  const untitled = new Set<string>();
+  /** The title of each open case's video, for those that have none yet. */
+  const nameVideos = async (w: Working, reads: YouTubeCommentReads): Promise<void> => {
+    if (reads.videos === undefined) return;
+    const unnamed = deps.store.openCommentCases(w.dish.dish_id).flatMap(({ case_id, life }) =>
+      (life.playbook === 'comment' && life.connection === w.connection && life.video_id !== undefined
+        && life.video_title === undefined && !untitled.has(life.video_id) ? [{ case_id, video_id: life.video_id }] : []));
+    const ids = [...new Set(unnamed.map((one) => one.video_id))];
+    for (let i = 0; i < ids.length; i += YOUTUBE_THREADS_BY_ID) {
+      const asked = ids.slice(i, i + YOUTUBE_THREADS_BY_ID);
+      const listed = youtubeListPage(await reads.videos(w.connection, asked));
+      if (listed === null) throw new Error('YouTube\'s answer is not a list of videos');
+      const titles = new Map(listed.items.flatMap((item): [unknown, unknown][] =>
+        (isRecord(item) && isRecord(item.snippet) ? [[item.id, item.snippet.title]] : [])));
+      for (const video_id of asked) if (commentVideoTitleOf(titles.get(video_id)) === undefined) untitled.add(video_id);
+      for (const one of unnamed) deps.store.nameCommentVideo(one.case_id, one.video_id, titles.get(one.video_id));
+    }
+  };
+
   /** The threads posted in or answered since the last read, and every open case's, each taken; how far it read kept.
    *  Throws what a read threw, having kept nothing: the next sweep reads the same window again. */
   const readChannel = async (w: Working, reads: YouTubeCommentReads, at: number): Promise<void> => {
@@ -482,6 +511,9 @@ export const createAiAutomationComments = (deps: CommentsDeps): AiAutomationComm
         log('ai automation: a comment thread was not taken', { dish_id: w.dish.dish_id, error: message(error) });
       }
     }
+    await nameVideos(w, reads).catch((error: unknown) => {
+      log('ai automation: the title of a video was not read', { dish_id: w.dish.dish_id, error: message(error) });
+    });
     // One not taken is read again: the window is kept as it was, and what was taken is not told twice.
     if (failed) throw new Error('one or more comment threads could not be read');
     deps.store.noteCommentReads(w.dish.dish_id, w.connection, at);

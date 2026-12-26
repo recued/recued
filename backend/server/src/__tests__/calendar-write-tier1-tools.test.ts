@@ -18,6 +18,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import type { ExecutionSource } from '@recued/contracts';
 import {
+  approvalEventTime,
   TIER1_CLASSIFICATIONS,
   TIER1_CONCURRENCY_SAFE,
   TIER1_TOOL_DESCRIPTORS,
@@ -233,16 +234,18 @@ describe('calendar.update — the event its ask names (D-329, 2026-10-25)', () =
     const db = new Database(':memory:');
     const table = createCalendarTable({ db, slug: 'local' });
     const start = Date.UTC(2026, 9, 27, 14);
-    table.upsert({ size_bytes: 0, event: { source_id: 'evt-1', ical_uid: 'uid-1', calendar_id: 'local', summary: 'Dentist',
+    table.upsert({ size_bytes: 0, event: { source_id: 'evt-1', ical_uid: 'uid-1', calendar_id: 'local', summary: 'Dentist', location: 'Room 4',
       start_at: start, end_at: start + 3_600_000, timezone: 'UTC', is_all_day: false, status: 'confirmed',
       created_at: start, updated_at: start } } as never);
     const withCalendar = { ...deps(), getCollectionRegistry: () => ({ list: () => [{ slug: 'local', platform: 'calendar', table }] }) } as never;
     const named = await calendarAskLabels(withCalendar, { source_id: 'evt-1', start_at: start + 86_400_000 },
       { execution_source: ownerSource, time_zone: 'Europe/Dublin' } as never);
     expect(named).toEqual({ source_id: { 'evt-1': expect.stringMatching(/^Dentist, .+\(UTC\+00:00\)$/u) } });
-    // The MCP wire keeps no clock: the title alone.
+    const clear = await calendarAskLabels(withCalendar, { source_id: 'evt-1', location: ' ', description: '' }, ctx());
+    expect(clear?.empties?.fields).toBe('Location (now: Room 4)');
+    // The MCP wire keeps no clock of the owner's: the event's own (2026-12-23; it was the title alone).
     expect(await calendarAskLabels(withCalendar, { source_id: 'evt-1' }, { channel: 'mcp_wire', mcp_token_id: 't' } as never))
-      .toEqual({ source_id: { 'evt-1': 'Dentist' } });
+      .toEqual({ source_id: { 'evt-1': 'Dentist, Tue 27 Oct 2026, 14:00–15:00 (UTC+00:00)' } });
     // Another calendar's event, or none: the id is shown.
     expect(await calendarAskLabels(withCalendar, { source_id: 'evt-1', calendar_id: 'google-work' }, ctx())).toBeUndefined();
     expect(await calendarAskLabels(withCalendar, { source_id: 'evt-9' }, ctx())).toBeUndefined();
@@ -400,6 +403,14 @@ describe("D-336 (spec §48) — an AI's or a recipe's change to an event with gu
     expect(withGuests.updateEvent.mock.calls[0]![0]).toMatchObject({ notify_attendees: true });
     await handleCalendarDelete(withGuests.deps, { slug: 'google', source_id: 'evt-1' });
     expect(withGuests.deleteEvent.mock.calls[0]![0]).toMatchObject({ notify_attendees: true });
+    // 2026-12-24 — the owner's own alert is news to no guest; with another change, that change is.
+    const alerted = google([{ email: 'ana@example.com', response_status: 'accepted' }]);
+    await handleCalendarUpdate(alerted.deps, { slug: 'google', source_id: 'evt-1', patch: { alert_minutes: 30 } as never });
+    expect(alerted.updateEvent.mock.calls[0]![0]).toMatchObject({ patch: { reminders: [{ method: 'popup', minutes: 30 }] } });
+    expect(alerted.updateEvent.mock.calls[0]![0]).not.toHaveProperty('notify_attendees');
+    await handleCalendarUpdate(alerted.deps, { slug: 'google', source_id: 'evt-1', patch: { alert_minutes: 30, location: 'Room 2' } as never });
+    expect(alerted.updateEvent.mock.calls[1]![0]).toMatchObject({ notify_attendees: true });
+    alerted.db.close();
     const alone = google();
     await handleCalendarUpdate(alone.deps, { slug: 'google', source_id: 'evt-1', patch: moved });
     expect(alone.updateEvent.mock.calls[0]![0]).not.toHaveProperty('notify_attendees');
@@ -434,13 +445,31 @@ describe("D-336 (spec §48) — an AI's or a recipe's change to an event with gu
     const me = { email: 'me@example.com', response_status: 'accepted', is_self: true as const };
     const ana = { email: 'ana@example.com', response_status: 'accepted' };
     const bo = { email: 'bo@example.com', response_status: 'needs_action' };
-    expect(await labelOf('gcal', [me, ana, bo])).toBe('Review (Google emails its 2 guests)');
-    expect(await labelOf('gcal', [me, ana])).toBe('Review (Google emails its guest)');
-    expect(await labelOf('gcal', [me])).toBe('Review');
-    expect(await labelOf('gcal')).toBe('Review');
+    // An AI app's call has no clock of the owner's: the event's own, and which one it is (`calendarEventApprovalLabel`).
+    const review = `Review, ${approvalEventTime({ start_at: START, end_at: START + 3_600_000 }, 'UTC')!} (UTC+00:00)`;
+    expect(await labelOf('gcal', [me, ana, bo])).toBe(`${review} (Google emails its 2 guests)`);
+    expect(await labelOf('gcal', [me, ana])).toBe(`${review} (Google emails its guest)`);
+    expect(await labelOf('gcal', [me])).toBe(review);
+    expect(await labelOf('gcal')).toBe(review);
     // Outlook tells its guests itself; a local event has no one to tell.
-    expect(await labelOf('graph', [me, ana])).toBe('Review');
-    expect(await labelOf('local', [me, ana])).toBe('Review');
+    expect(await labelOf('graph', [me, ana])).toBe(review);
+    expect(await labelOf('local', [me, ana])).toBe(review);
+  });
+
+  it('names the event with its day and time, as a new one is, and its clock only where that is not the reader\'s', () => {
+    const label = (event: Record<string, unknown>, zone?: string) => {
+      const table = { get: (id: string) => id === 'evt-1' ? { event: { summary: 'Chemistry lab', start_at: Date.parse('2027-01-14T13:00:00Z'), end_at: Date.parse('2027-01-14T15:00:00Z'),
+        timezone: 'Europe/Madrid', is_all_day: false, ...event } } : null };
+      return calendarEventApprovalLabel({ list: () => [{ slug: 'local', platform: 'calendar', table, provider: { kind: 'local' } }] } as never, 'local', 'evt-1', zone);
+    };
+    expect(label({}, 'Europe/Madrid')).toBe('Chemistry lab, Thu 14 Jan 2027, 14:00–16:00');
+    expect(label({}, 'America/New_York')).toBe('Chemistry lab, Thu 14 Jan 2027, 08:00–10:00 (UTC-05:00)');
+    expect(label({})).toBe('Chemistry lab, Thu 14 Jan 2027, 14:00–16:00 (UTC+01:00)');
+    const day = { is_all_day: true, start_at: Date.UTC(2027, 0, 14), end_at: Date.UTC(2027, 0, 15) };
+    expect([label(day, 'America/New_York'), label(day)]).toEqual(['Chemistry lab, Thu 14 Jan 2027, all day', 'Chemistry lab, Thu 14 Jan 2027, all day']);
+    // A clock nobody can read, or no title: the title alone, or the id as passed.
+    expect(label({ timezone: 'Nowhere/Land' })).toBe('Chemistry lab');
+    expect(label({ summary: ' ' }, 'Europe/Madrid')).toBeUndefined();
   });
 
   it("D-336 (spec §52) — a recipe's held move or cancel says so on its approval too", () => {

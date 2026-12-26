@@ -9,6 +9,7 @@
  *    `http_download`) and answers its ref, never its bytes. */
 import type { BrowserFiles } from '../bridges/browser-files.js';
 import { publicFetch, PublicFetchError, type PublicFetchOptions, type PublicFetchResult } from './public-fetch.js';
+import { FeedError, readFeedResponse } from './public-feed.js';
 import { readableText } from './readable-text.js';
 
 /** The most a Get or a Read fetches, decompressed: a page's HTML rarely passes it. */
@@ -97,7 +98,19 @@ const sizeOf = (result: PublicFetchResult): number => {
 };
 
 /** Get a web address: what the site answers, as it answers it. */
-export const httpGet = async (deps: HttpActionDeps, input: { address?: unknown; headers_only?: unknown }) => {
+export const httpGet = async (deps: HttpActionDeps, input: { address?: unknown; headers_only?: unknown; feed_address?: unknown }) => {
+  // A distinct address field fails closed on servers predating feed support.
+  if(input.feed_address!=null) {
+    if(input.address!=null || input.headers_only===true) throw new HttpActionError('BAD_INPUT','Choose one kind of address.');
+    try {
+      const {items,response}=await readFeedResponse(input.feed_address,(address,opts)=>publicFetch(address,{...deps.fetchOptions,...opts}));
+      return {url:response.url,status:response.status,status_text:response.status_text,headers:answeredHeaders(response),
+        size:sizeOf(response),type:essenceOf(response)||'application/xml',json:items};
+    } catch(error) {
+      if(!(error instanceof FeedError)) throw error;
+      throw new HttpActionError(error.reason==='oversized'?'TOO_LARGE':error.reason==='unavailable'?'FETCH_FAILED':'BAD_INPUT',error.message);
+    }
+  }
   const address = addressOf(input);
   const headersOnly = input.headers_only === true;
   const result = await fetching(address, { ...deps.fetchOptions, method: headersOnly ? 'HEAD' : 'GET', maxBytes: PAGE_MAX_BYTES,

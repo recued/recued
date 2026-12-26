@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   BULK_INSTALL_PACK_VERSION,
   BULK_PACK_INSTALL_PERMISSION,
+  D165_CONTRACT_SCHEMA,
   SERVER_RPC_METHOD_SET,
   type Dish,
   type RecipeDefinition,
@@ -32,11 +33,13 @@ import { createAutoRunSettingsStore, createCircuitBreakerStore } from '../auto-r
 import { createDishContextStore } from '../dish-context-store.js';
 import { createDishGroupStore } from '../dish-group-store.js';
 import { createDishStore } from '../dish-store.js';
+import { recordPackInventory } from '../pack-inventory.js';
 import { handlePacksUninstall, makePackUninstallHandlers, previewPackUninstall } from '../pack-uninstall-handler.js';
 import { deleteRecipe } from '../recipe-delete-handler.js';
 import { recipeOwnedStateOf, removeRecipeOwnedState, type RecipeOwnedStateDeps } from '../recipe-owned-state.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createScheduleStore } from '../schedule-store.js';
+import { createContractStore } from '../storage/contract-store.js';
 import { createEventTriggersStore } from '../triggers/store.js';
 import { ensureTimeRelativeWatcherSchema, forgetTimeRelativeWatcherRecipe } from '../watchers/time-relative-watcher.js';
 import { ensureHttpWatcherMemorySchema, forgetHttpWatcherRecipe } from '../watchers/http-watcher-memory.js';
@@ -271,6 +274,28 @@ describe('deleting a pack removes what belongs to its recipes', () => {
     // The one that is really gone takes its own state with it.
     expect(s.recipes.get('mail-digest')).toBeNull();
     expect(stateOf(s, 'mail-digest')).toMatchObject({ dishes: [], schedules: [], tripped: false });
+  });
+
+  it('⛔ a recipe another installed pack has too keeps everything the owner set up on it', async () => {
+    // Removing one of two such packs switched off the automations of the one that stayed (2026-12-23).
+    const s = server();
+    const contractStore = createContractStore(s.db);
+    contractStore.seedSchema(D165_CONTRACT_SCHEMA);
+    for (const [pack_slug, ids] of [['desk-pack', ['mail-digest']], ['mail-pack', ['mail-digest', 'mail-quiet']]] as const) {
+      for (const id of ids) s.recipes.save(recipe(id), 'recued-core', 'pair-sync', 1, pack_slug);
+      recordPackInventory(contractStore, { pack_slug, publisher: 'recued-core', pack_version: 1, contents: [], installed_at: 1 });
+    }
+    setUp(s, 'mail-digest');
+    setUp(s, 'mail-quiet');
+    const before = stateOf(s, 'mail-digest');
+    const deps = { recipeStore: s.recipes, contractStore, packDir: s.packDir, getRecipeOwnedState: () => s.owned };
+    // The confirmation counts only what goes: mail-quiet's.
+    expect(await previewPackUninstall(deps, { pack_slug: 'mail-pack' }))
+      .toEqual({ schedules: 1, automations: 2, recipes_with_settings: 1 });
+    expect((await handlePacksUninstall(deps, { pack_slug: 'mail-pack' })).result.removed.recipes).toEqual(['mail-quiet']);
+    expect(s.recipes.getStored('mail-digest')?.pack_slug).toBe('desk-pack');
+    expect(stateOf(s, 'mail-digest')).toEqual(before);
+    expect(stateOf(s, 'mail-quiet')).toMatchObject({ dishes: [], schedules: [], timers: [] });
   });
 
   it('`recipe.delete` removes a recipe\'s own state through the same hook', async () => {

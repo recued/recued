@@ -345,6 +345,7 @@ describe('every field goes where its kind keeps it, or is refused', () => {
     ['a commitment\'s title is what was promised', { kind: 'commitment', title: 'Send the quote' }, { statement: 'Send the quote' }, ['title']],
     ['a promise for a day', { kind: 'commitment', promised_for_at: '2026-10-02' }, { promised_for_at: Date.UTC(2026, 9, 2) }, ['promised_for_at']],
     ['a promise for a time, with its offset', { kind: 'commitment', promised_for_at: '2026-10-02T15:00:00+02:00' }, { promised_for_at: Date.parse('2026-10-02T13:00:00Z') }, ['promised_for_at']],
+    ['⛔ a promise for a time that is midnight UTC, still a time', { kind: 'commitment', promised_for_at: '2026-10-01T19:00:00-05:00' }, { promised_for_at: Date.UTC(2026, 9, 2) + 1 }, ['promised_for_at']],
     ['a promise date removed', { kind: 'commitment', clear_promised_for_at: true }, { promised_for_at: null }, ['clear_promised_for_at']],
   ])('%s', async (_label, args, sent, fields) => {
     const d = deps();

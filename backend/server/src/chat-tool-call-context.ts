@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type Database from 'better-sqlite3';
 import type { ChatDispatchResult, ExecutionSource } from '@recued/contracts';
-import { createChatToolCallTracker } from './storage/chat-tool-call-store.js';
+import { createChatToolCallTracker, type ChatToolCallSettlement } from './storage/chat-tool-call-store.js';
 
 interface ToolCallContext {
   active: boolean;
@@ -81,6 +81,20 @@ export const observeResumedChatToolCall = (
     },
   };
 };
+
+/** What a call's result row says: the result, without the host's own mark, which the call's record keeps
+ *  (`toolCallSettlement`). The row is recalled, and a model reads no such mark. */
+export const resultForRow = ({ only_read: _mark, ...said }: ChatDispatchResult): object => {
+  if (!said.ok) delete said.app_error;
+  return said;
+};
+
+/** How a call whose result came back is settled on its row. */
+export const toolCallSettlement = (message_id: string, outcome: ChatDispatchResult): ChatToolCallSettlement => ({
+  message_id, state: outcome.ok ? (outcome.run_failed ? 'failed' : 'succeeded')
+    : outcome.app_error !== undefined ? 'interrupted' : 'failed',
+  ...(outcome.only_read === true ? { only_read: true } : {}),
+});
 
 /** Engine hold markers, including their agent-facing projection. A pause is
  * an acknowledgement; it must never close the dispatch/result pair. */

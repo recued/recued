@@ -29,6 +29,7 @@ import type { ContactIdentityStatus, NetworkDomain } from './contact-identity.js
 import type { OriginSurface } from './origin-provenance.js';
 import type { PersonalRecipeEntry } from './personal-recipes.js';
 import { isAssetDate } from './assets.js';
+import { isCommonSingleTokenWord } from './common-words.js';
 
 export type ContactRelationship = 'family' | 'friend' | 'colleague' | 'client';
 export type ContactPrivacyMark = 'hidden' | 'deceased' | 'former_partner';
@@ -785,10 +786,26 @@ export const canonicalizeEmail = (raw: string): string => {
   return `${local}@${domain}`;
 };
 
-/** Default display name when an address arrives without one. Returns
- *  the local-part of the email — `bob@x.com` → `bob`. Used by the
- *  derivation passes when the mail header didn't ship a friendly name. */
-export const fallbackDisplayName = (email: string): string => {
+/** What stands before the `@`, or the whole text when it is no address. */
+export const emailLocalPart = (email: string): string => {
   const at = email.indexOf('@');
   return at > 0 ? email.slice(0, at) : email;
+};
+
+/** The name an address's first part spells: "Jonas Weber" of `jonas.weber`, and "Weber Jonas" too, as some offices write
+ *  the surname first. Nothing for "good.morning", whose words are all everyday ones, nor for a part of one letter
+ *  ("j.weber"). */
+export const namesSpelledBy = (local_part: string): string[] => {
+  const words = local_part.split(/[._-]/);
+  if (words.length < 2 || words.length > 4 || !words.every((word) => /^\p{Ll}{2,}$/u.test(word)) || words.every(isCommonSingleTokenWord)) return [];
+  const named = words.map((word) => word.charAt(0).toUpperCase() + word.slice(1));
+  return [named.join(' '), ...(named.length === 2 ? [`${named[1]} ${named[0]}`] : [])];
+};
+
+/** What a contact is called until somebody names them: the name the address spells (`ada.lindqvist@x.com` → "Ada
+ *  Lindqvist"), else its first part (`bob@x.com` → "bob").
+ *  ⛔ Never the name an email gives: its sender can write any there, the owner's best customer's too. */
+export const fallbackDisplayName = (email: string): string => {
+  const local = emailLocalPart(email);
+  return (local === email ? undefined : namesSpelledBy(local)[0]) ?? local;
 };

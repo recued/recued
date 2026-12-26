@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthenticationAccessSummary, AuthenticationAccessSummaryEvidence, AuthenticationAccessVerification, AuthenticationRepairWorklist, AuthenticationRepairAction } from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
 import { PickerElement } from './helpers/file-download-picker-dom.js';
 import type { ManagedOAuthCaller } from '../settings/managed-oauth-panel.js';
 import { createAuthenticationAccessPanel } from '../connections/authentication-access-panel.js';
@@ -84,8 +85,8 @@ describe('latest access summary and saved-source review', () => {
   });
   it('shows the source clock and keeps successful reads separate from unperformed writes', () => {
     const f = fixture(); appendLatestAuthenticationAccess(f.doc, f.root as unknown as HTMLElement, f.value);
-    expect(f.root.textContent).toContain('Checked reads passed'); expect(f.root.textContent).toContain('Check finished: ' + new Date(2000).toLocaleString());
-    expect(f.root.textContent).toContain('Summary read: ' + new Date(3000).toLocaleString()); expect(f.root.textContent).toContain('Sending, editing and other writes: Unconfirmed');
+    expect(f.root.textContent).toContain('Checked reads passed'); expect(f.root.textContent).toContain('Check finished: ' + formatClientDateTime(2000));
+    expect(f.root.textContent).toContain('Summary read: ' + formatClientDateTime(3000)); expect(f.root.textContent).toContain('Sending, editing and other writes: Unconfirmed');
     expect(f.call).not.toHaveBeenCalled();
   });
   it.each(['no', 'unknown'] as const)('does not headline a historical pass as current when comparison is %s', current => {

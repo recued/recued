@@ -13,7 +13,9 @@ import {
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createInboundFileCollection } from '../../../backend/server/src/collections/file/inbound-file-collection.js';
+import { createCollectionRegistry } from '../../../backend/server/src/collections/registry.js';
 import { createFileDownloadLinks } from '../../../backend/server/src/file-download-links.js';
+import { readFileVersionText } from '../../../backend/server/src/file-version-text.js';
 import { createFileDownloadHandler } from '../../../backend/server/src/ports/reception/handlers/file-download.js';
 import { createProcedureAcknowledgments } from '../../../backend/server/src/procedure-acknowledgments.js';
 import { createProcedureAcknowledgmentHandler } from '../../../backend/server/src/ports/reception/handlers/procedure-acknowledgment.js';
@@ -30,6 +32,7 @@ import { handleWorkEntitySourceList } from '../../../backend/server/src/work-ent
 import type { WsClient } from '../../../backend/server/src/ws-server.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { createLoopbackTlsOptions } from './helpers/loopback-tls.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 560 } });
@@ -338,7 +341,7 @@ test('compares procedure passages and requires a fresh review after the draft ch
   }
 });
 
-test('shares a reviewed note and chosen file after a lost reply, and revokes the guest copy from Notes', async ({ page, context }) => {
+test('shares a reviewed note after a lost reply, compares its frozen copy and replaces it with explicit revocation', async ({ page, context }) => {
   const temp = mkdtempSync(join(tmpdir(), 'recued-note-share-e2e-'));
   const db = new Database(':memory:');
   const bus = createWarehouseEventBus();
@@ -358,6 +361,8 @@ test('shares a reviewed note and chosen file after a lost reply, and revokes the
     const files = createInboundFileCollection({ db, bus, blobs, slug: 'received',
       gate: createStorageGate({ quota: 1_000_000, reservePct: 10, surface: 'collection:file:received' }) });
     const lifecycle = files.attachmentLifecycle!;
+    const registry = createCollectionRegistry();
+    registry.register(files);
     const noteFiles = createNoteFiles({ db, store, links: createAnnotationStore({ db, blobs }), files: lifecycle })!;
     for (const filename of ['Signed handover.txt', 'Working notes.txt']) {
       const { record_id: file_id } = await files.ingest({ bytes: Buffer.from(filename), filename, mime_type: 'text/plain',
@@ -385,6 +390,14 @@ test('shares a reviewed note and chosen file after a lost reply, and revokes the
       client_kind: 'webclient', display_name: 'Owner', connected_at: 0 };
     const writes: NoteShareCreateRequest[] = [];
     await page.exposeFunction('__noteShareRpc', async (method: string, input: never) => {
+      if (method === 'collection.listInstances') return { result: { instances: [{ platform: 'file', slug: 'received',
+        adapter_type: 'received', auth_state: 'healthy', last_synced_at: Date.now(),
+        caps: { read: 'yes', write: 'no', delete: 'no', watch: 'none', mirror: 'full', auth: 'none', path_style: 'posix' } }] } };
+      if (method === 'collection.list') return { result: { records: files.list({ platform: 'file', slug: 'received', limit: 100 }) } };
+      if (method === 'data.file.download_links.list_active') return { result: shares.listActive(input) };
+      if (method === 'data.file.usage') return { result: lifecycle.preview((input as { record_id: string }).record_id) };
+      if (method === 'data.file.versions.text') return { result: await readFileVersionText(input,
+        { files: lifecycle, read: { registry, blobs }, conversions: undefined }, owner) };
       if (method === 'work_entity.source.list') return { result: await handleWorkEntitySourceList({ resolver, noteSharingAvailable: true }) };
       const handler = handlers[method as keyof typeof handlers];
       if (!handler) return undefined;
@@ -421,7 +434,7 @@ test('shares a reviewed note and chosen file after a lost reply, and revokes the
     await dialog.getByRole('button', { name: 'Retry create link', exact: true }).click();
     const link = dialog.getByRole('textbox', { name: 'Share link' });
     await expect(link).toBeFocused();
-    const url = await link.inputValue();
+    const url = await showSecretLink(link, dialog.getByRole('button', { name: 'Show the link', exact: true }));
     expect(writes).toHaveLength(2);
     expect(writes[1]).toEqual(writes[0]);
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
@@ -439,11 +452,74 @@ test('shares a reviewed note and chosen file after a lost reply, and revokes the
     const downloadUrl = new URL(download!, url).href;
     expect(await (await guest.request.get(downloadUrl)).text()).toBe('Signed handover.txt');
 
-    await share.click();
-    await dialog.getByRole('button', { name: 'Revoke link', exact: true }).click();
-    await expect(dialog.getByRole('status')).toContainText('Link revoked.');
+    const record_id = files.list({ platform: 'file', slug: 'received', limit: 10 })
+      .find(file => file.hot_fields.filename === 'Signed handover.txt')!.record_id;
+    const update = Buffer.from('Updated instructions');
+    await files.updateLibraryFile!({ record_id, revision: lifecycle.preview(record_id).version_history!.revision,
+      mode: 'add_version' }, { upload_id: crypto.randomUUID(), filename: 'Updated handover.txt', mime_type: 'text/plain',
+      content_hash: await blobs.put(update), size_bytes: update.length }, () => {});
+    noteFiles.detach({ ...address, link_id: writes[0]!.attachment_ids[0]! });
+    await page.goto(HARNESS_URL + '?journey=verification#data/files');
+    await page.getByLabel('More file actions', { exact: true }).click();
+    await page.getByRole('button', { name: 'Active download links', exact: true }).click();
+    const inventory = page.getByRole('dialog', { name: 'Active download links', exact: true });
+    const row = inventory.getByRole('button', { name: /Note · Friday handover Text changed/ });
+    await expect(row).toContainText('1 file to review');
+    await row.click();
+    await inventory.getByRole('button', { name: 'Compare copy' }).click();
+    const comparison = page.getByRole('dialog', { name: 'Compare shared copy' });
+    await expect(comparison.getByRole('region', { name: 'Guest copy' }).locator('mark')).toContainText('Signed handover.');
+    const saved = comparison.getByRole('region', { name: 'Saved note' });
+    await expect(saved.locator('mark')).toContainText('New private revision.');
+    const guestFiles = comparison.getByRole('region', { name: 'Guest attachments' });
+    await comparison.getByRole('button', { name: /Review guest attachments/ }).click();
+    await expect(guestFiles).toBeFocused();
+    await expect(guestFiles).toContainText('Signed handover.txt');
+    await expect(guestFiles).toContainText('No longer attached');
+    await expect(guestFiles).not.toContainText('Working notes.txt');
+    const compareFile = guestFiles.getByRole('button', { name: 'Compare versions of Signed handover.txt' });
+    await compareFile.click();
+    const versions = page.getByRole('dialog', { name: 'Compare versions', exact: true });
+    await versions.getByRole('button', { name: 'Compare text' }).click();
+    const changes = versions.getByRole('region', { name: 'Text changes' });
+    await expect(changes).toContainText('− Signed handover.txt');
+    await expect(changes).toContainText('+ Updated instructions');
+    await versions.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(compareFile).toBeFocused();
+    const prepare = comparison.getByRole('button', { name: 'Prepare replacement' });
+    await expect(prepare).toBeInViewport({ ratio: 1 });
+    await prepare.click();
+    const replacement = page.getByRole('dialog', { name: 'Share a replacement' });
+    const publish = replacement.getByRole('button', { name: 'Create replacement link' });
+    await replacement.getByRole('checkbox', { name: /^Working notes/ }).check();
+    store.writeNote({ ...store.readNote(note.id)!, body: 'Public handover update.' }, 3000);
+    await publish.click();
+    await expect(saved.locator('mark')).toContainText('Public handover update.');
+    await prepare.click();
+    await expect(replacement.getByRole('checkbox', { name: /^Working notes/ })).not.toBeChecked();
+    await publish.click();
+    const newUrl = await showSecretLink(replacement.getByRole('textbox', { name: 'Share link' }),
+      replacement.getByRole('button', { name: 'Show the link' }));
+    expect(newUrl).not.toBe(url);
+    expect(await (await guest.request.get(downloadUrl)).text()).toBe('Signed handover.txt');
+    await guest.goto(newUrl);
+    await expect(guest.locator('article')).toHaveText('Public handover update.');
+    await expect(guest.getByRole('link')).toHaveCount(0);
+    await replacement.getByRole('button', { name: 'Revoke previous link' }).click();
+    await expect(replacement.getByRole('status')).toContainText('Link revoked.');
     expect((await guest.request.get(url)).status()).toBe(404);
     expect((await guest.request.get(downloadUrl)).status()).toBe(404);
+    expect((await guest.request.get(newUrl)).status()).toBe(200);
+    await replacement.getByRole('button', { name: 'Close' }).click();
+    await expect(inventory.getByRole('button', { name: /Note · Friday handover Text matches/ })).toBeVisible();
+    await expect(row).toHaveCount(0);
+    await page.goto(HARNESS_URL + '?journey=verification#data/note/' + note.id);
+    await share.click();
+    await dialog.getByRole('button', { name: 'Compare copy' }).click();
+    await expect(comparison).toContainText('The note title and text match.');
+    await comparison.getByRole('button', { name: 'Revoke link', exact: true }).click();
+    await expect(dialog.getByRole('status')).toContainText('Link revoked.');
+    expect((await guest.request.get(newUrl)).status()).toBe(404);
     await guest.close();
   } finally {
     server.closeAllConnections(); server.close();

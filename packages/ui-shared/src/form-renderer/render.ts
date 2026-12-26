@@ -304,15 +304,15 @@ const renderSelect = (
   value: unknown,
   error: string | undefined,
 ): string => {
-  const allowed = field.enum_values ?? [];
   const selected = stringValue(value);
+  const allowed = (field.enum_values ?? []).filter((opt) => opt === selected || field.own_choices?.includes(opt) !== true);
   const placeholderOption = field.required
     ? ''
     : `<option value="" ${selected === '' ? 'selected' : ''}>—</option>`;
   const options = allowed
     .map(
       (opt) =>
-        `<option value="${e(opt)}" ${opt === selected ? 'selected' : ''}>${e(opt)}</option>`,
+        `<option value="${e(opt)}" ${opt === selected ? 'selected' : ''}>${e(field.enum_labels?.[opt] ?? opt)}</option>`,
     )
     .join('');
   return `<select

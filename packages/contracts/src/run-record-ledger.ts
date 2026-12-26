@@ -9,6 +9,7 @@
  *  (slice 8), and the record's page lists it now (§17), each entry with its run.
  *
  *  Kept while a record it names exists (§15.6): a record's entries go when the record is deleted. */
+import type { UnconfirmedSender } from './ai-decided-writes.js';
 import type { ExecutionSource } from './commits.js';
 import type { IngredientManifest } from './ingredient.js';
 import type { OperationSpec } from './ingredient-catalog.js';
@@ -41,14 +42,14 @@ export interface LedgerStamp {
 }
 
 /** What started a run nobody watched (§3.4, 6). */
-export const LEDGER_RUN_KINDS = ['schedule', 'scheduled_prompt', 'rule', 'ai_automation', 'webhook', 'form'] as const;
+export const LEDGER_RUN_KINDS = ['schedule', 'scheduled_prompt', 'rule', 'ai_automation', 'goal', 'webhook', 'form'] as const;
 export type LedgerRunKind = typeof LEDGER_RUN_KINDS[number];
 
 export const ledgerRunKindOf = (source: ExecutionSource | undefined): LedgerRunKind | undefined => {
   if (source === undefined) return undefined;
   switch (source.channel) {
     case 'schedule': return (source as { prompt_schedule?: unknown }).prompt_schedule !== undefined ? 'scheduled_prompt' : 'schedule';
-    case 'reactive': return (source as { ai_automation?: unknown }).ai_automation !== undefined ? 'ai_automation' : 'rule';
+    case 'reactive': return source.goal !== undefined ? 'goal' : source.ai_automation !== undefined ? 'ai_automation' : 'rule';
     case 'webhook': return 'webhook';
     case 'reception': return 'form';
     default: return undefined;
@@ -73,6 +74,9 @@ export interface RunLedgerEntry {
   readonly dish_id?: string;
   readonly trigger_id?: string;
   readonly schedule_id?: string;
+  /** D-428 §5.3 — why nothing confirms the sender of the email the run went back to, when nothing did: no standing yes
+   *  counts in a run that this record starts. */
+  readonly starting_email?: UnconfirmedSender;
 }
 
 /** The ledger's key for a record: one string per record, whatever stamped it. */

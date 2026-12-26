@@ -27,7 +27,7 @@ import { buildChatToolRegistryInputs, type ChatToolHandlerDeps } from '../chat-t
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
 import type { ExecuteHandlerDeps } from '../execute-handler.js';
 import { createManifestRegistry } from '../manifest-loader.js';
-import { PROMPT_SCHEDULE_TOOLS, isMcpWireRegistryTool } from '../mcp-server.js';
+import { GOAL_TOOLS, PROMPT_SCHEDULE_TOOLS, isMcpWireRegistryTool } from '../mcp-server.js';
 import { createPromptSchedules } from '../prompt-schedules.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createOpAdmissionGate } from '../op-admission-gate.js';
@@ -100,7 +100,7 @@ const door = () => {
   const prompts = promptSchedules();
   // An app whose contract grants everything scheduling takes, recipes and prompts, and a sibling tool the wire still
   // lists.
-  const tools = ['recipe.schedule', ...PROMPT_SCHEDULE_TOOLS, SIBLING];
+  const tools = ['recipe.schedule', ...PROMPT_SCHEDULE_TOOLS, ...GOAL_TOOLS, SIBLING];
   const entries = [opGrantEntry(OP), opGrantEntry('core.schedule.prompt'), ...tools.map(primitiveGrantEntry)];
   const app = defs.mint({
     minted_by: 'owner', display_name: 'App',
@@ -185,8 +185,8 @@ describe('recipe.schedule is not on the MCP wire (the owner, 2026-12-05: "cli: a
     const names = (list.result?.tools ?? []).map((tool) => tool.name);
     // The sibling it still lists shows the list is the caller's own, not one that came back empty.
     expect({
-      error: list.error, sibling: names.includes(SIBLING),
-      recipe_schedule: names.includes('recipe.schedule'),
+      error: list.error, sibling: names.includes('contact_search'),
+      recipe_schedule: names.includes('recipe_schedule'),
     }).toEqual({ error: undefined, sibling: true, recipe_schedule: false });
     const call = await dispatch({ jsonrpc: '2.0', id: 'c', method: 'tools/call',
       params: { name: 'recipe.schedule', arguments: ARGS() } }, bearer) as {
@@ -239,7 +239,7 @@ describe('the scheduled prompts are not on the MCP wire either (the same day, th
       result?: { tools: Array<{ name: string }> }; error?: unknown;
     };
     const names = (list.result?.tools ?? []).map((tool) => tool.name);
-    expect({ error: list.error, sibling: names.includes(SIBLING), listed: PROMPT_SCHEDULE_TOOLS.filter((name) => names.includes(name)) })
+    expect({ error: list.error, sibling: names.includes('contact_search'), listed: names.filter((name) => name.startsWith('schedule')) })
       .toEqual({ error: undefined, sibling: true, listed: [] });
     // Each with what it would take, and each bare: told the tool is not offered, never to fix what it sent.
     const sent: Record<string, Record<string, unknown>> = {
@@ -269,5 +269,23 @@ describe('the scheduled prompts are not on the MCP wire either (the same day, th
   it('none is offered to a door\'s contract as a grant, and the list is every scheduled-prompt tool chat has', () => {
     for (const name of PROMPT_SCHEDULE_TOOLS) expect(isMcpWireRegistryTool({ name, tier: 1 })).toBe(false);
     expect([...PROMPT_SCHEDULE_TOOLS].sort()).toEqual(TIER1_TOOL_NAMES.filter((name) => name.startsWith('schedule.')).sort());
+  });
+});
+
+describe('goals are not on the MCP wire either (D-419 §5.10: the owner\'s own chat and page)', () => {
+  it('an AI app whose contract grants them sees neither, and each call is refused by name', async () => {
+    const d = door();
+    const list = await d.bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: 'l', method: 'tools/list', params: {} }, KEY_BEARER) as {
+      result?: { tools: Array<{ name: string }> } };
+    const names = (list.result?.tools ?? []).map((tool) => tool.name);
+    expect({ sibling: names.includes('contact_search'), listed: names.filter((name) => name.startsWith('goal')) }).toEqual({ sibling: true, listed: [] });
+    for (const name of GOAL_TOOLS) {
+      const call = await d.bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: {} } }, KEY_BEARER) as {
+        result?: { content: Array<{ text: string }>; isError?: boolean } };
+      expect(call.result).toMatchObject({ isError: true, content: [{ text: `Tool '${name}' is not offered on the MCP wire: an AI app cannot use goals. `
+        + 'The owner sets them in Recued, from their own chat or Automation.' }] });
+      expect(isMcpWireRegistryTool({ name, tier: 1 })).toBe(false);
+    }
+    expect([...GOAL_TOOLS].sort()).toEqual(TIER1_TOOL_NAMES.filter((name) => name.startsWith('goal.')).sort());
   });
 });

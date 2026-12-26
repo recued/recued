@@ -17,7 +17,7 @@ const HASH = /^[a-f0-9]{64}$/u;
 const FILE_ID = /^file:[a-f0-9]{32}$/u;
 const LANGUAGES = /^(?:[A-Za-z0-9_]+|script\/[A-Za-z0-9_]+)(?:\+(?:[A-Za-z0-9_]+|script\/[A-Za-z0-9_]+))*$/u;
 const CHANGED = 'The PDF or its OCR pack changed. Reopen the file before trying again.';
-const FAILED = 'Could not make this PDF searchable. Check the OCR language and the run in Activity.';
+const FAILED = 'Could not make this PDF searchable. Check the OCR language and the run in Logs.';
 const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
 export interface PdfOcrSource {

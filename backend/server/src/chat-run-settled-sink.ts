@@ -5,8 +5,9 @@
  *  up the whole composition — and it carries two authority decisions (which
  *  corpus, whose session) that must not rest on review alone. */
 
-import { heldCallColleagueOf } from './held-call-colleague.js';
-import { isExecutionSource, type ExecutionSource, type RecuedServerSignature } from '@recued/contracts';
+import { heldCallColleagueOf, heldCallUnstopped } from './held-call-colleague.js';
+import { appChangeFailure } from './app-change-error.js';
+import { goalWakeOf, isExecutionSource, type ExecutionSource, type RecuedServerSignature } from '@recued/contracts';
 import type { PreflightRunSettled } from './preflight-resumer.js';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
 import { clearPendingAfterWait } from './chat-rolling-brief.js';
@@ -58,8 +59,11 @@ export const planRunSettledRow = (
   if (isNonTerminalToolResult(settled.result)) return null;
   const source = settled.execution_source;
   if (!isExecutionSource(source)) return null;
+  // D-419 slice 3 — and what a goal asked for in its own Chat, so its line there stops waiting. The row keeps the goal's
+  // source, so it is never recalled as the owner's.
+  const goal = goalWakeOf(source) !== undefined;
   if (
-    deriveChatMessageRecallEligibility(source)
+    !goal && deriveChatMessageRecallEligibility(source)
     !== CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT
   ) return null;
   // The chat channel, or a scheduled conversation (D-337: "just a normal chat where the user
@@ -67,7 +71,7 @@ export const planRunSettledRow = (
   //   scheduled prompt's source too, and this kept its held runs from ever settling in their
   //   conversation (the call stayed "Waiting to hear back"). Both carry the `chat_session_id`
   //   read below; another owner-authenticated channel without one still stops here.
-  if (source.channel !== 'chat' && !(source.channel === 'schedule' && source.prompt_schedule !== undefined)) {
+  if (!goal && source.channel !== 'chat' && !(source.channel === 'schedule' && source.prompt_schedule !== undefined)) {
     return null;
   }
   const session_id = (source as { chat_session_id?: unknown }).chat_session_id;
@@ -114,9 +118,12 @@ export const createChatRunSettledSink = (
       && (plan.result as { expired?: unknown }).expired === true;
     const state = settled.state ?? (succeeded ? 'succeeded' as const : 'failed' as const);
     const colleague = heldCallColleagueOf(plan.result);
+    const answer = appChangeFailure(plan.result);
+    // The recall row keeps the tool name and the outcome, without a second, owner-only copy of the words.
+    const rowResult = answer === undefined ? plan.result : { ...plan.result as object, app_error: undefined };
     await store.appendMessage({
       id: `settle:${plan.pair_id}`, session_id: plan.session_id, role: 'tool',
-      content: renderToolRow(plan.tool_name, undefined, plan.result),
+      content: renderToolRow(plan.tool_name, undefined, rowResult),
       target_server: 'self', picker_at_send: { display_name: 'self', signature },
       model_used: { provider: 'recued', model_id: 'run-settled' },
       execution_source: plan.execution_source, ts: plan.ts, pair_id: plan.pair_id,
@@ -168,6 +175,7 @@ export const createChatRunSettledSink = (
         ...(title !== undefined ? { title } : {}),
         // D-410 ruling 22 — a colleague's answer ended its wait: the conversation says whose.
         ...(colleague !== undefined ? { colleague } : {}),
+        ...(answer && heldCallUnstopped(plan.result) ? { unstopped: true } : {}),
         called_at: recorded?.started_at ?? plan.ts,
         settled_at: plan.ts,
       }).catch(() => false);

@@ -290,7 +290,7 @@ describe('D-410 slice 4b — a record and an automation, named as the rest of th
     const compose = (withWork: boolean) => composeObservabilityRpcDeps({
       recipeStore: { get: (id: string) => (id === 'recipe-desk' ? { metadata: { name: 'Returns desk' } } : null) } as never,
       retryDishStore: { get: (id: string) => (id === 'dsh_desk' ? { name: '', recipe_id: 'recipe-desk' } : null) } as never,
-      approvalStore: {} as never, eventBus: { emit: () => undefined } as never, serverStartedAt: 1, db,
+      approvalStore: {} as never, packOperations: { shipped: () => [], installed: undefined }, eventBus: { emit: () => undefined } as never, serverStartedAt: 1, db,
       auditLog: createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection()),
       checkpointStore: createCheckpointStore(createInMemoryCollection<Checkpoint>()),
       commitStore: createCommitStore(createInMemoryCollection<Commit>()), runLedger: ledger,

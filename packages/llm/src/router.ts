@@ -1,6 +1,7 @@
 import type { ModelHint } from '@recued/contracts';
 import type { LLMConfig, LLMSlot } from './types.js';
 import { LLMError } from './types.js';
+import { estimateTokenRatio, knownContextWindow, roomFor } from './endpoint-capabilities.js';
 
 /** Result of resolving a slot for a given model hint. */
 export interface ResolvedSlot {
@@ -63,6 +64,45 @@ export const computeMaxTokens = (hint: ModelHint, slot: LLMSlot): number => {
   const requested = hint === 'fast' ? 4000 : 8000;
   if (slot.max_output_tokens == null) return requested;
   return Math.min(requested, slot.max_output_tokens);
+};
+
+/** 2026-12-19 — the cap for an endpoint seen thinking inside it (`endpoint-capabilities` § Room to think): its model's
+ *  thinking and its answer together. deepseek-flash's morning call took up to 6,085 with its thinking. */
+export const THINKING_OUTPUT_ALLOWANCE = 16_000;
+
+/** The cap a call is sent with: `computeMaxTokens`, or room to think for an endpoint seen thinking, or seen stopped at
+ *  the plain cap, and not refusing it, never above the slot's own ceiling. The input budget reserves the same
+ *  (`chat-context-budget`); an endpoint sized by its window gets more on the call itself (`windowRoom`). */
+export const outputAllowance = (hint: ModelHint, slot: LLMSlot): number => {
+  const plain = computeMaxTokens(hint, slot);
+  if (!roomFor(slot)) return plain;
+  const roomy = Math.max(plain, THINKING_OUTPUT_ALLOWANCE);
+  return slot.max_output_tokens == null ? roomy : Math.min(roomy, slot.max_output_tokens);
+};
+
+/** 2026-12-20 — the most a call is sent for an endpoint whose room was not enough either (`windowRoom`): twice room to
+ *  think. A cap costs nothing unless it is used, but a provider that counts the cap a call asks for against a
+ *  per-minute limit counts all of it, so the window's room is not the window's every token. */
+export const WINDOW_ROOM_CEILING = 32_000;
+
+/** 2026-12-20 — kept free in the window beyond the prompt's estimate: a JSON schema sent beside the messages, and the
+ *  provider's own framing of them, which no estimate of the messages counts. */
+export const WINDOW_ROOM_MARGIN = 2_000;
+
+/** 2026-12-20 (D-344, the owner: "since there's a window now, we can give it its best or appropriate when known?") —
+ *  what a prompt leaves for the reply in this endpoint's KNOWN window (`knownContextWindow`: typed, or stated by a
+ *  refusal), up to {@link WINDOW_ROOM_CEILING} and never above the model's own maximum; none when the window is not
+ *  known. `estimatedPromptTokens` is `estimateConservativeMessagesTokens` of the call's messages: taken into the
+ *  provider's tokens by the endpoint's ratio once it is known, and before that left as it is, which counts more than the
+ *  provider does and so leaves less room, never more. May be at or below the room the call has already; the caller
+ *  sends it only when it is more. */
+export const windowRoom = (slot: LLMSlot, estimatedPromptTokens: number): number | undefined => {
+  const window = knownContextWindow(slot);
+  if (window === undefined) return undefined;
+  const ratio = estimateTokenRatio(slot);
+  const prompt = ratio === undefined ? estimatedPromptTokens : Math.ceil(estimatedPromptTokens / ratio);
+  const ceiling = slot.max_output_tokens == null ? WINDOW_ROOM_CEILING : Math.min(WINDOW_ROOM_CEILING, slot.max_output_tokens);
+  return Math.min(ceiling, Math.floor(window - prompt - WINDOW_ROOM_MARGIN));
 };
 
 /** Whether extended reasoning should be enabled for this hint + slot combo. */

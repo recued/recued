@@ -1,4 +1,4 @@
-import { e } from '@recued/ui-shared';
+import { e, clientTimeHtml } from '@recued/ui-shared';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
 import { CLI_FAILURE_LABELS, ERROR_CATEGORY_LABELS, historyOutcome } from './run-management.js';
 import { SEARCH_OPEN_RUN, runSearchHref, type RunSearchState } from './run-search.js';
@@ -29,7 +29,7 @@ export const renderRunSearch = (state: RunSearchState | undefined, actionAttr: s
         aria-label="Review run: ${e(row.name)} · ${e(row.run_id)}"${busy || opening || writing ? ' aria-disabled="true"' : ''}>
         <span class="rq-row-title">${renderSearchHighlights(row.name, state.query)}</span>
         <span class="rq-row-excerpt">${renderSearchHighlights(row.recipe_id + ' · ' + row.run_id, state.query)}</span>
-        <span class="rq-row-when">${e(outcome.label)}${failure ? ' · ' + e(failure) : ''} · <time datetime="${new Date(row.started_at).toISOString()}">${e(new Date(row.started_at).toLocaleString())}</time></span>
+        <span class="rq-row-when">${e(outcome.label)}${failure ? ' · ' + e(failure) : ''} · ${clientTimeHtml(row.started_at)}</span>
         ${outcome.note ? `<span class="rq-row-excerpt">${e(outcome.note)}</span>` : ''}</a></li>`;
     }).join('')}</ul>
     ${!busy && state.loaded && !state.error && !state.unsupported && !state.stale && !state.matches.length && !state.next_cursor ? '<p class="rq-subtle">No recorded runs match this search.</p>' : ''}

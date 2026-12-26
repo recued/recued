@@ -128,6 +128,25 @@ export interface Dish {
  *  overlay still contains only its own settings. */
 export interface DishListRow extends Dish {
   inherited_config?: Record<string, unknown>;
+  /** Requested by Packs. Counts of configured rule switches, not dispatch results. */
+  starts?: { enabled: number; total: number };
+}
+
+/** Opt in on dishes.list only while reviewing a whole-dish action. The
+ * revision binds the action to these starts, the dish and its successor. */
+export interface DishReviewRequest {
+  dish_id: string;
+  action: 'pause' | 'resume' | 'remove';
+}
+
+export interface DishReview extends DishReviewRequest {
+  revision: string;
+  schedules: import('./rpc/server-registry.js').ServerSchedule[];
+  triggers: import('./triggers.js').EventTrigger[];
+  timer?: import('./reactive.js').AutoRunStatusEntry;
+  /** New scheduled times when the switch ends a pause or restarts a rule. */
+  resume_at: Record<string, number | null>;
+  next_main?: string;
 }
 
 /** D-209 — every rpc whose result can carry `webhook_doors`: each one can make
@@ -234,6 +253,8 @@ export interface DishLastRun {
  *  the RETIRED case, and a surface must render it as retired, never as an
  *  error or an empty state. */
 export interface DishRunRow {
+  /** Same bounded tally as execution.list. Absent for runs without valid item counters. */
+  run_yield?: import('./execution-rpc.js').RunYield;
   run_id: string;
   /** Ingestion time — when the engine recorded the run. */
   started_at: number;

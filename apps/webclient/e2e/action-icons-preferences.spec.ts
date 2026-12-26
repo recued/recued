@@ -41,14 +41,19 @@ test('Account Connect glyph keeps one pending binding and restores the check act
   await clickActionGlyph(page, connect);
   await expect.poll(() => calls(page, 'account.bind')).toBe(1);
   await expect.poll(() => release(page, 'account.bind')).toBe(1);
-  await expect(connect).toHaveText('Check the connection again');
+  const refresh = page.getByRole('button', { name: 'Refresh status' });
+  await expect(refresh).toBeEnabled();
+  const reads = await calls(page, 'account.bindingStatus');
+  await clickActionGlyph(page, refresh);
+  await expect.poll(() => calls(page, 'account.bindingStatus')).toBe(reads + 1);
+  expect(await calls(page, 'account.bind')).toBe(1);
   expect(await calls(page, 'account.unbind')).toBe(0);
 });
 
 test('Account Move and Cancel glyphs preserve review before confirming the destination', async ({ page }) => {
   await boot(page, 'account=conflict', '#settings/account');
   const move = page.locator('[data-recued-account-binding-connect]');
-  const dialog = page.getByRole('alertdialog', { name: 'Two accounts want this server' });
+  const dialog = page.getByRole('alertdialog', { name: 'Move this server?' });
   await clickActionGlyph(page, move);
   await expect(dialog).toBeVisible();
   await clickActionGlyph(page, dialog.locator('[data-recued-account-binding-cancel-rebind]'));
@@ -70,7 +75,7 @@ test('Account Move and Cancel glyphs preserve review before confirming the desti
   });
   await expect.poll(() => release(page, 'account.bind')).toBe(1);
   await expect(dialog).toHaveCount(0);
-  await expect(move).toHaveText('Check the connection again');
+  await expect(page.getByRole('button', { name: 'Refresh status' })).toBeEnabled();
 });
 
 test('Account Disconnect glyph reviews the server change and Cancel sends no unbind', async ({ page }) => {

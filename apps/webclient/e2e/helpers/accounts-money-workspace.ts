@@ -2,6 +2,7 @@ import { expect, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { HARNESS_ORIGIN } from './harness-origin.js';
+import { accountMenuAction, accountTab, openCustomerAccount } from '../customer-work-driver.js';
 import { installCustomerWorkFixture } from '../fixtures/customer-work.js';
 import { installAccountsMoneyWorkspaceFixture } from '../fixtures/accounts-money-workspace.js';
 export const financeRoot = (page: Page) => page.locator('[data-customer-work]');
@@ -18,9 +19,14 @@ export async function goFinance(page: Page, hash='#reception/accounts', extra=''
   await page.goto(`${HARNESS_ORIGIN}/full-app-harness.html?jobs=6&server_profiles=multiple${extra?'&'+extra:''}${hash}`);
   await page.locator('[data-recued-reception-route-tabs]').waitFor();
 }
-export async function accountAction(page: Page, kind:'edit'|'contact'|'payments'|'statement'|'followup') {
-  const cards=accountRoot(page).locator('[data-customer-account-list]>article');await expect(cards).toHaveCount(8);const card=cards.first();const details=card.locator('details');if(!await details.evaluate(n=>(n as HTMLDetailsElement).open))await details.locator('summary').click();
-  return card.getByRole('button',{name:{edit:'Edit account Morgan Studio',contact:'Edit contact defaults for Morgan Studio',payments:'Open account payments for Morgan Studio',statement:'View account statement for Morgan Studio',followup:'Follow up on account payment for Morgan Studio'}[kind],exact:true});
+export async function accountAction(page: Page, kind: 'edit' | 'contact' | 'payments' | 'statement' | 'followup') {
+  await openCustomerAccount(page);
+  if (kind === 'edit') return accountMenuAction(page, 'Edit account and linked jobs');
+  if (kind === 'contact') return accountMenuAction(page, 'Edit contact defaults');
+  if (kind === 'payments') return accountTab(page, 'Payments');
+  if (kind === 'statement') return accountTab(page, 'Statement');
+  await accountTab(page, 'Payments').click();
+  return page.getByRole('button', { name: 'Payment follow-up', exact: true });
 }
 export async function openAccountPayments(page: Page) {
   await (await accountAction(page,'payments')).click();const root=page.locator('[data-customer-account-payments]:visible');await expect(root.getByLabel('Amount received',{exact:true})).toBeEnabled();return root;
@@ -40,7 +46,7 @@ export async function prepareFinanceAction(page: Page, kind:string) {
   if(kind.startsWith('account-payment')){
     await goFinance(page);const payments=await openAccountPayments(page);
     if(kind==='account-payment') {await payments.getByLabel('Amount received',{exact:true}).fill('10.0000');await payments.getByLabel('Received on',{exact:true}).fill('2026-11-22');await payments.locator('[data-account-payment-invoice]').first().fill('10.0000');return payments.getByRole('button',{name:'Preview account payment',exact:true});}
-    await payments.getByRole('button',{name:'Correct account payment account-payment-1',exact:true}).click();const form=page.getByRole('form',{name:'Correct customer account payment',exact:true});await expect(form.getByRole('combobox',{name:'Account correction action',exact:true})).toBeEnabled();await form.getByRole('combobox',{name:'Account correction action',exact:true}).selectOption('void');await form.getByLabel('Reason for account payment correction',{exact:true}).fill('Duplicate recorded payment.');return form.getByRole('button',{name:'Preview account payment correction',exact:true});
+    await payments.getByRole('button',{name:/^Correct account payment £/}).click();const form=page.getByRole('form',{name:'Correct customer account payment',exact:true});await expect(form.getByRole('combobox',{name:'Account correction action',exact:true})).toBeEnabled();await form.getByRole('combobox',{name:'Account correction action',exact:true}).selectOption('void');await form.getByLabel('Reason for account payment correction',{exact:true}).fill('Duplicate recorded payment.');return form.getByRole('button',{name:'Preview account payment correction',exact:true});
   }
   const section=kind.startsWith('credit')?'Credits':kind.startsWith('refund')?'Refunds':'Payments';const invoice=await openFinanceInvoice(page,section,false,kind==='payment-correction'?'finance_unlinked_payment=1':'');
   if(kind==='payment-correction'){await invoice.getByRole('button',{name:'Correct recorded payment',exact:true}).click();const form=page.getByRole('form',{name:'Correct recorded payment',exact:true});await form.getByRole('combobox',{name:'Correction action',exact:true}).selectOption('void');await form.getByLabel('Reason for correction',{exact:true}).fill('Duplicate recorded payment.');return form.getByRole('button',{name:'Preview payment correction',exact:true});}

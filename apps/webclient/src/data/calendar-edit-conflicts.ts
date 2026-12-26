@@ -1,12 +1,13 @@
 import { e } from '@recued/ui-shared';
 import type { CalendarEventDetails, CalendarEventSnapshot } from '@recued/contracts';
+import { calendarAlertSays } from './calendar-alert-choice.js';
 import { calendarEventDraft, calendarEventPatch, type CalendarEventDraft } from './calendar-event-draft.js';
 import { calendarWallClockValue } from './calendar-wall-clock.js';
 import type { CalendarEditEntry } from './calendar-edit-recovery.js';
 
 export const CALENDAR_CONFLICT_FIELD = 'data-calendar-conflict-field';
 export const CALENDAR_CONFLICT_TOKEN = 'data-calendar-conflict-token';
-export type CalendarConflictField = 'summary' | 'location' | 'description' | 'when';
+export type CalendarConflictField = 'summary' | 'location' | 'description' | 'alert' | 'when';
 export type CalendarConflictChoice = 'saved' | 'mine';
 export interface CalendarConflictRow {
   key: CalendarConflictField; label: string; mineChanged: boolean; savedChanged: boolean; conflict: boolean;
@@ -18,8 +19,8 @@ export interface CalendarEditComparison {
 }
 const stamp = (at: number, zone: string): string => {
   if (!Number.isFinite(new Date(at).getTime())) return 'Invalid time';
-  try { return new Intl.DateTimeFormat(undefined, { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
-    ...(at % 1000 ? { fractionalSecondDigits: 3 as const } : {}), timeZoneName: 'short' }).format(at); }
+  try { return new Intl.DateTimeFormat(undefined, { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    ...(at % 60_000 ? { second: '2-digit' as const } : {}), ...(at % 1000 ? { fractionalSecondDigits: 3 as const } : {}), timeZoneName: 'short' }).format(at); }
   catch { return new Date(at).toISOString(); }
 };
 const span = (event: CalendarEventDetails, draft: CalendarEventDraft): [number, number] | null => {
@@ -38,10 +39,12 @@ const intervalLabel = (event: CalendarEventDetails, draft: CalendarEventDraft): 
 export const compareCalendarEdits = (entry: CalendarEditEntry, saved: CalendarEventSnapshot): CalendarEditComparison => {
   const original = entry.original.event, before = calendarEventDraft(original), mine = entry.values.draft, current = calendarEventDraft(saved.event);
   const rows: CalendarConflictRow[] = [];
-  for (const key of ['summary', 'location', 'description'] as const) {
+  const says = (key: 'summary' | 'location' | 'description' | 'alert', value: string): string =>
+    key === 'alert' && saved.alert ? calendarAlertSays(value, { ...saved.alert, is_all_day: original.is_all_day }) : value;
+  for (const key of ['summary', 'location', 'description', 'alert'] as const) {
     const mineChanged = mine[key] !== before[key], savedChanged = current[key] !== before[key];
-    if (mineChanged || savedChanged) rows.push({ key, label: { summary: 'Title', location: 'Location', description: 'Notes' }[key], mineChanged, savedChanged,
-      conflict: mineChanged && savedChanged && mine[key] !== current[key], saved: current[key], mine: mine[key] });
+    if (mineChanged || savedChanged) rows.push({ key, label: { summary: 'Title', location: 'Location', description: 'Notes', alert: 'Alert' }[key], mineChanged, savedChanged,
+      conflict: mineChanged && savedChanged && mine[key] !== current[key], saved: says(key, current[key]), mine: says(key, mine[key]) });
   }
   const baseTime = [original.start_at, original.end_at], mineTime = span(original, mine), savedTime = [saved.event.start_at, saved.event.end_at];
   const same = (a: number[] | null, b: number[]) => a !== null && a[0] === b[0] && a[1] === b[1];

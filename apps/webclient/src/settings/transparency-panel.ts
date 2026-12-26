@@ -127,8 +127,7 @@ const MASTER_ROW: ToggleRowSpec = {
   key: 'ui.transparency.enabled',
   label: 'Show what Recued is thinking',
   detail:
-    'Per-turn narrative of what Recued is doing during AI turns — ' +
-    'tool provenance rows and failure notices always render.',
+    'Show progress during a turn. You always see which tools ran and any errors.',
 };
 
 const CLASS_ROWS: ReadonlyArray<ToggleRowSpec> = [
@@ -388,8 +387,7 @@ export const mountTransparencyPanel = (
     const failureDetail = doc.createElement('span');
     failureDetail.className = 'transparency-row-detail';
     failureDetail.textContent =
-      'Recued never hides failure messages — truthful failure reporting ' +
-      'is a substrate guarantee, not a preference.';
+      'Errors stay visible at every detail level.';
     failureText.appendChild(failureDetail);
     failureRow.appendChild(failureText);
     classGroup.appendChild(failureRow);

@@ -43,6 +43,9 @@ export type ConnectionFieldType =
    *  the credential; the row stays `unknown` until an operation uses it. The
    *  setup-guide copy for `auth.fields` says so on the form. */
   | 'body-field-list'
+  /** D-418: what a local program is started with (`env` auth). The same list
+   *  again, with `env_name` for the name. */
+  | 'env-list'
   /** D-192 M4c-UI — a repeatable list of messenger message→commitment TRIGGERS
    *  (`MessageMatchPattern[]`), anchored at `config.match_patterns`. Each row is
    *  a `kind` select (tag / mention / content) + a `value` + a `mode` select

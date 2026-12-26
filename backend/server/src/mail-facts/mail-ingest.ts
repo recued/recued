@@ -41,7 +41,7 @@
 import { createHash } from 'node:crypto';
 
 
-import type { MailStoredContext, MailUpsertContext } from '../collections/mail/mail-collection.js';
+import type { MailRecordsRemoval, MailStoredContext, MailUpsertContext } from '../collections/mail/mail-collection.js';
 import { normalizeRfcMessageId, type CanonicalMessage } from '../collections/mail/provider.js';
 
 import type { MailFactWriteResult, MailFactWriter } from './fact-writer.js';
@@ -68,7 +68,7 @@ export interface MailFactIngest {
   /** The row landed, before its attachments: news is recorded now (§5). */
   onMessageStored(msg: CanonicalMessage, ctx: MailStoredContext): void;
   onMessageUpserted(msg: CanonicalMessage, ctx: MailUpsertContext): MailFactWriteResult | null;
-  onRecordsRemoved(slug: string, record_ids: readonly string[]): void;
+  onRecordsRemoved(slug: string, record_ids: readonly string[], removal?: MailRecordsRemoval): void;
   onRecordRekeyed(slug: string, from_record_id: string, to_record_id: string): void;
 }
 
@@ -185,8 +185,8 @@ export const createMailFactIngest = (deps: MailFactIngestDeps): MailFactIngest =
         envelope,
       });
     },
-    onRecordsRemoved(slug, record_ids) {
-      deps.writer.removeEmails(slug, record_ids);
+    onRecordsRemoved(slug, record_ids, removal) {
+      deps.writer.removeEmails(slug, record_ids, removal);
     },
     onRecordRekeyed(slug, from_record_id, to_record_id) {
       deps.writer.rekeyEmail(slug, from_record_id, to_record_id);

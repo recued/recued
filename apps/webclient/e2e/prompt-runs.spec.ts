@@ -48,9 +48,18 @@ test('lazily reads real runs, keeps historical timezones and keyboard paging, an
     await expect(rows(page,saved).nth(10).getByRole('link')).toBeFocused();
     await more.focus(); await page.keyboard.press('Enter'); await expect(rows(page,saved)).toHaveCount(23); await expect(more).toBeHidden();
     expect(f.historyRequests).toHaveLength(3);
-    await run(page,saved,'history-answer-22').getByRole('link',{name:'Open run',exact:true}).click();
-    await expect(page).toHaveURL(new RegExp('/answer/history-answer-22$'));
-    await expect(page.locator('[data-recued-chat-route-message="history-answer-22"]')).toContainText('Recorded answer 22');
+    const remove = card(page,saved).getByRole('button',{name:'Remove',exact:true});
+    await remove.click();
+    const keep = card(page,saved).getByRole('button',{name:'Keep schedule',exact:true});
+    await expect(keep).toBeFocused(); await expect(keep).toBeInViewport();
+    await page.keyboard.press('Enter'); await expect(remove).toBeFocused(); await expect(remove).toBeInViewport();
+    const older = run(page,saved,'history-answer-2').getByRole('link',{name:'Open run',exact:true});
+    await older.click();
+    await expect(page).toHaveURL(new RegExp('/answer/history-answer-2$'));
+    await expect(page.locator('[data-recued-chat-route-message="history-answer-2"]')).toContainText('Recorded answer 2');
+    await page.goBack();
+    await expect(rows(page,saved)).toHaveCount(23);
+    await expect(older).toBeFocused(); await expect(older).toBeInViewport();
     readOnly(f);
   }finally{f.dispose();}
 });
@@ -61,6 +70,7 @@ test('keeps confirmed pages and the same cursor after failed or wrong-target old
     await go(page,address(saved)); await open(page,saved); await expect(rows(page,saved)).toHaveCount(10);
     const more=history(page,saved).getByRole('button',{name:'Load more runs',exact:true});
     f.nextHistory('fail'); await more.click(); await expect(history(page,saved).getByRole('alert')).toContainText('interrupted');
+    await expect(history(page,saved).getByRole('alert')).toBeInViewport();
     await expect(rows(page,saved)).toHaveCount(10); expect(f.historyRequests[1]?.cursor).toBeTruthy();
     f.nextHistory('wrong-target'); await more.click(); await expect(history(page,saved).getByRole('alert')).toContainText('could not be confirmed');
     await expect(rows(page,saved)).toHaveCount(10); expect(f.historyRequests[2]).toEqual(f.historyRequests[1]);

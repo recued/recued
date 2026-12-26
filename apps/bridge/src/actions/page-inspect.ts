@@ -64,6 +64,8 @@ export interface PageInspectScope {
   document_response_status?: true;
   data_format?: 'form_data' | 'transcript';
   transcript_from?: number;
+  /** 2026-12-21 — `read_table` skips this many body rows before it reads (`page-table.ts`). */
+  table_from?: number;
   /** Internal native-playback probe. It skips the HTML capture. */
   playback_players?: readonly BrowserPlaybackTarget[];
 }
@@ -183,6 +185,8 @@ export interface PageInteractionWorld {
   recuedDeferredTextChanges?: WeakMap<HTMLInputElement | HTMLTextAreaElement, string>;
   recuedPendingActivation?: { control: HTMLElement; url: string; started: number };
   recuedHistoryBeforeInputs?: WeakSet<InputEvent>;
+  /** D-335 slice Z — the fields Recued typed the owner's secret into: a read shows that they are filled, never with what. */
+  recuedTypedSecrets?: WeakSet<Element>;
   recuedMousePositions?: WeakMap<Document, { target: Element; x: number; y: number }>;
   recuedHoverInterest?: WeakMap<Element, AbortController>;
   recuedInterestTargets?: WeakMap<Element, { release(cancelable: boolean): boolean }>;
@@ -8341,8 +8345,10 @@ export const inspectPage = (
         // reads "on" for a box the page gave no value.
         const sent = element.getAttribute('value');
         if (sent !== null && sent.length <= 200) text += attribute('value', sent);
-      } else if (!isProtected(element) && field.value !== '') {
+      } else if (field.value !== '' && !isProtected(element)) {
         text += attribute('value', field.value);
+      } else if (field.value !== '' && (globalThis as PageInteractionWorld).recuedTypedSecrets?.has(element)) {
+        text += attribute('value', '•••');
       }
       if (field.type === 'range') {
         text += rangeDescription(field as HTMLInputElement, style ?? styleOf(field));
@@ -11032,7 +11038,7 @@ export const PAGE_REREAD_KEPT_GONE = 200;
 export const readInspectRequest = (args: Record<string, unknown>):
   | { scope: PageInspectScope; page?: { tab_id: number; document_id: string }; limits: PageInspectLimits }
   | { error: string } => {
-  const { page, ref, selector, max_chars, max_value_chars, data_format, transcript_from, bind_frames } = args;
+  const { page, ref, selector, max_chars, max_value_chars, data_format, transcript_from, table_from, bind_frames } = args;
   if (bind_frames !== undefined && (bind_frames !== true || page === undefined || ref !== undefined
     || selector !== undefined || data_format !== undefined || args.preserve_structure === true)) {
     return { error: 'bind_frames needs a whole-page read of a document by its handle.' };
@@ -11068,6 +11074,10 @@ export const readInspectRequest = (args: Record<string, unknown>):
     || !Number.isSafeInteger(transcript_from) || transcript_from < 0)) {
     return { error: 'The transcript offset is a nonnegative cue index.' };
   }
+  if (table_from !== undefined && (data_format !== undefined || bind_frames !== undefined || typeof table_from !== 'number'
+    || !Number.isSafeInteger(table_from) || table_from < 0)) {
+    return { error: 'The table offset is a nonnegative count of body rows.' };
+  }
   const size = (value: unknown, otherwise: number): number | undefined => value === undefined ? otherwise
     : Number.isSafeInteger(value) && (value as number) >= 1 ? Math.min(value as number, BRIDGE_INSPECT_CEILING_CHARS) : undefined;
   const limits = { max_chars: size(max_chars, PAGE_INSPECT_LIMITS.max_chars),
@@ -11082,7 +11092,8 @@ export const readInspectRequest = (args: Record<string, unknown>):
   return {
     scope: { ...(ref !== undefined ? { ref: ref as string } : {}), ...(selector !== undefined ? { selector: selector as string } : {}),
       ...(data_format === 'form_data' || data_format === 'transcript' ? { data_format } : {}),
-      ...(typeof transcript_from === 'number' ? { transcript_from } : {}), ...(bind_frames === true ? { bind_frames } : {}) },
+      ...(typeof transcript_from === 'number' ? { transcript_from } : {}), ...(typeof table_from === 'number' ? { table_from } : {}),
+      ...(bind_frames === true ? { bind_frames } : {}) },
     ...(handle !== undefined ? { page: handle } : {}),
     limits: { ...PAGE_INSPECT_LIMITS, max_chars: limits.max_chars, max_value_chars: limits.max_value_chars,
       ...(captions === undefined ? {} : { native_button_captions: captions }),

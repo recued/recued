@@ -4,7 +4,7 @@ import type { KitchenImportDraft, RecipeDefinition } from '@recued/contracts';
 import { KITCHEN_WORK_ITEM_NOTES_ATTR, mountKitchenWorkItemRoute, type WorkItemEditorHooks } from '../work-item-route.js';
 import { allOf, byText, FakeEl, fakeDocument, rpcError, settle } from './kitchen-fake-dom.js';
 
-const recipeSource = '{"recipe_id":"morning","metadata":{"name":"Morning briefing"}}';
+const recipeSource = '{"recipe_id":"morning","steps":[],"metadata":{"name":"Morning briefing"}}';
 const item = (over: Partial<KitchenImportDraft> = {}): KitchenImportDraft => ({
   draft_id: 'w1', kind: 'recipe', title: 'Morning briefing', source: recipeSource, source_hash: 'h', revision: 4,
   created_at: 1, updated_at: 2, validation: { valid: true, issues: [], total_issues: 0 }, ...over,
@@ -96,6 +96,20 @@ describe('Kitchen work in progress — the item page (D-333)', () => {
     r.packHooks().onMoved();
     await settle();
     expect(r.discard).toHaveBeenCalledWith('w1', 4);
+  });
+
+  it('keeps incomplete recipe JSON editable and identifies the missing steps', async () => {
+    const original = '{"metadata":{"name":"Handover"}}';
+    const r = mount({ draftId: 'w1', get: async () => item({ source: original }) });
+    await settle();
+    const source = allOf(r.root).find(el => el.tag === 'textarea')!;
+    expect(source.value).toBe(original);
+    expect(r.root.textContent).toContain('steps array');
+    expect(r.root.textContent).not.toContain('not JSON');
+    expect(byText(r.root, 'button', 'Open in editor').disabled).toBe(true);
+    source.value = recipeSource;
+    source.dispatch('input');
+    expect(byText(r.root, 'button', 'Open in editor').disabled).toBe(false);
   });
 
   it('shows source that is not JSON yet, keeps it as typed, and opens the editor once it parses', async () => {

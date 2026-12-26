@@ -16,9 +16,7 @@
  *      this renderer only ever sees active devices.
  *    • Columns: Device (name · kind · "This device") · Status (Online
  *      now / Offline) · Paired (pairing date, from `added_at`) · Actions.
- *      Accurate last-seen-while-offline is not yet in the contract
- *      (D-156 P10), so Status is an honest online/offline flag rather
- *      than a mislabeled pairing timestamp.
+ *      Offline rows use last_seen_at when it is known.
  *    • Roster sort: current device pinned to the top, then connected
  *      actives, then offline actives (most-recently paired first).
  *    • Self-revoke blocked. The row representing the currently-
@@ -46,6 +44,7 @@
 
 import { e } from '../template.js';
 import { section } from '../primitives/section.js';
+import { counted } from '../counted.js';
 import { formatClientDateTime } from '../date-time.js';
 import { renderActionLabel } from '../icon-render.js';
 
@@ -81,6 +80,12 @@ export interface DevicesPageRow {
 
 export interface DevicesPageState {
   rows: DevicesPageRow[];
+  /** Settings owns the heading, Add link and filter outside the replaceable
+   *  roster. Standalone hosts keep the section heading. */
+  workspace?: {
+    filter: string;
+    drafts: ReadonlyMap<string, string>;
+  };
   /** Opt in only when the host wires `refresh-devices`. A check time is
    *  published after a successful roster read, and retained on failure. */
   refresh?: {
@@ -163,25 +168,35 @@ const formatRelative = (epochMs: number, nowMs: number): string => {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 };
 
-const renderStatusCell = (row: DevicesPageRow, nowMs: number): string => {
+const exactTime = (ms: number): string => {
+  const date = new Date(ms);
+  return ms > 0 && Number.isFinite(date.getTime())
+    ? `<time datetime="${date.toISOString()}">${e(formatClientDateTime(date))}</time>`
+    : 'Unknown';
+};
+
+const deviceId = (row: DevicesPageRow): string =>
+  `<span class="account-devices-id">ID <bdi>${e(row.instance_id)}</bdi></span>`;
+
+const renderStatusCell = (row: DevicesPageRow, nowMs: number, exact: boolean): string => {
   if (row.connected) return 'Online now';
   if (row.last_seen_at === undefined) return 'Offline';
+  if (exact) return `Last used ${exactTime(row.last_seen_at)}`;
   const ago = formatRelative(row.last_seen_at, nowMs);
   return e(`Last used ${ago.charAt(0).toLowerCase()}${ago.slice(1)}`);
 };
 
-const renderPairedCell = (row: DevicesPageRow, nowMs: number): string =>
-  e(formatRelative(row.paired_at, nowMs));
-
 const renderActionsCell = (row: DevicesPageRow, state: DevicesPageState): string => {
   const deviceLabel = `${row.display_name} (${row.instance_id})`;
+  const renameBlocked = state.renameSaving || state.revokingInstanceId === row.instance_id;
+  const revokeBlocked = state.revokingInstanceId || (state.renameSaving && state.renamingInstanceId === row.instance_id);
   const rename = state.renameAvailable === true && state.renamingInstanceId !== row.instance_id
     ? `
     <button type="button"
       class="account-devices-action"
       data-action="rename-device"
       data-instance-id="${e(row.instance_id)}"
-      aria-label="Rename ${e(deviceLabel)}">
+      aria-label="Rename ${e(deviceLabel)}"${renameBlocked ? ' disabled' : ''}>
       ${renderActionLabel('rename', 'Rename')}
     </button>`
     : '';
@@ -199,7 +214,7 @@ const renderActionsCell = (row: DevicesPageRow, state: DevicesPageState): string
       class="account-devices-action account-devices-action--revoke"
       data-action="revoke-device"
       data-instance-id="${e(row.instance_id)}"
-      aria-label="Revoke ${e(deviceLabel)}">
+      aria-label="Revoke ${e(deviceLabel)}"${revokeBlocked ? ' disabled' : ''}>
       ${renderActionLabel('delete', 'Revoke')}
     </button>
     </div>
@@ -218,6 +233,7 @@ const renderRenameForm = (row: DevicesPageRow, state: DevicesPageState): string 
   const busy = saving ? ' aria-disabled="true" aria-busy="true"' : '';
   return `
     <form class="account-devices-rename" data-rename-form data-instance-id="${e(row.instance_id)}">
+      ${state.workspace ? `<div class="account-devices-target">Rename “${e(row.display_name)}” ${deviceId(row)}</div>` : ''}
       <label class="account-devices-rename-label" for="${e(inputId)}">New name for this device</label>
       <input id="${e(inputId)}" class="account-devices-rename-input" type="text"
         data-rename-input data-instance-id="${e(row.instance_id)}"
@@ -265,15 +281,12 @@ const renderConfirmPanel = (
   return `
     <tr class="account-devices-confirm-row" data-instance-id="${e(row.instance_id)}">
       <td colspan="${COLUMN_COUNT}" class="account-devices-confirm-cell">
-        <div class="account-devices-confirm-panel" role="alertdialog" aria-label="Confirm revoke ${e(deviceLabel)}">
-          <p class="account-devices-confirm-heading">⚠ Revoking this device will:</p>
-          <ul class="account-devices-confirm-list">
-            <li>Immediately disconnect it from your server</li>
-            <li>Erase its stored access token</li>
-          </ul>
-          <p class="account-devices-confirm-recover">
-            To pair this device again, you'll need to enter your 24-word recovery key on it.
-          </p>
+        <div class="account-devices-confirm-panel" role="alertdialog" aria-label="Confirm revoke ${e(deviceLabel)}" aria-describedby="account-devices-effects account-devices-pair-again">
+          <p class="account-devices-confirm-heading">Revoke “${e(row.display_name)}”? ${deviceId(row)}</p>
+          <p class="account-devices-confirm-recover" id="account-devices-effects">This disconnects the device and revokes its access token.${
+            row.kind === 'cli' ? '' : ' Recued also forgets any logins it saved for browser steps on this device.'
+          }${state.workspace?.drafts.has(row.instance_id) ? ' Its unsaved name will be discarded.' : ''}</p>
+          <p class="account-devices-confirm-recover" id="account-devices-pair-again">To pair again, you’ll need your 24-word recovery key.</p>
           ${status}
           ${error}
           <div class="account-devices-confirm-actions">
@@ -298,10 +311,14 @@ const renderConfirmPanel = (
   `;
 };
 
+const removalHint = (state: DevicesPageState): string =>
+  `<p class="rx-section-hint">Use a different device to revoke one. ${e(state.selfRemovalHint ?? '')}</p>`;
+
 const renderRow = (
   row: DevicesPageRow,
   state: DevicesPageState,
   nowMs: number,
+  showDetails: boolean,
 ): string => {
   const klasses = [
     'account-devices-row',
@@ -330,12 +347,14 @@ const renderRow = (
         ${name}
         <span class="account-devices-kind">(${e(KIND_LABEL[row.kind])})</span>
         ${currentBadge}
+        ${showDetails ? deviceId(row) : ''}
+        ${state.workspace?.drafts.has(row.instance_id) && !rename ? '<span class="account-devices-draft">Unsaved name</span>' : ''}
       </td>
       <td class="account-devices-cell account-devices-cell--status">
-        ${renderStatusCell(row, nowMs)}
+        ${renderStatusCell(row, nowMs, showDetails)}
       </td>
       <td class="account-devices-cell account-devices-cell--paired">
-        ${renderPairedCell(row, nowMs)}
+        ${state.workspace ? '<span class="account-devices-paired-label">Paired </span>' : ''}${showDetails ? exactTime(row.paired_at) : e(formatRelative(row.paired_at, nowMs))}
       </td>
       <td class="account-devices-cell account-devices-cell--actions">
         ${renderActionsCell(row, state)}
@@ -343,6 +362,8 @@ const renderRow = (
     </tr>
     ${rename}
     ${renderConfirmPanel(row, state)}
+    ${state.workspace && row.isCurrent
+      ? `<tr><td colspan="${COLUMN_COUNT}" class="account-devices-guidance">${removalHint(state)}</td></tr>` : ''}
   `;
 };
 
@@ -356,9 +377,25 @@ export const renderDevicesPage = (state: DevicesPageState): string => {
     if (a.connected !== b.connected) return a.connected ? -1 : 1;
     return (b.last_seen_at ?? b.paired_at) - (a.last_seen_at ?? a.paired_at);
   });
-  const rows = sorted.map((r) => renderRow(r, state, nowMs)).join('');
+  // Show IDs and exact times for lookalikes and for all filter matches.
+  const key = (row: DevicesPageRow) => row.display_name.trim().replace(/\s+/g, ' ').toLowerCase();
+  const counts = new Map<string, number>();
+  for (const row of sorted) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
+  const filter = state.workspace?.filter.trim().toLowerCase() ?? '';
+  const visible = filter ? sorted.filter(row =>
+    [row.display_name, KIND_LABEL[row.kind], row.instance_id].some(value => value.toLowerCase().includes(filter))
+    // A filter change parks idle edits. Pending commands and their replies
+    // must remain reachable even if the server changes the matching name.
+    || row.instance_id === state.confirmingInstanceId
+    || row.instance_id === state.renamingInstanceId) : sorted;
+  const rows = visible.map(row =>
+    renderRow(row, state, nowMs, !!filter || (counts.get(key(row)) ?? 0) > 1)).join('');
+  const empty = filter ? 'No matching devices. Clear the filter to see all devices.' : 'No paired devices yet.';
+  // Settings stacks the cells on small screens. The shell’s scroll-rail
+  // marker would force names and IDs to stay unbroken inside those cells.
+  const rail = state.workspace ? '' : ' data-recued-scroll-rail';
   const table = state.listUnavailable === true ? '' : `
-    <div class="account-devices-table-scroll" data-recued-scroll-rail>
+    <div class="account-devices-table-scroll"${rail}>
       <table class="account-devices-table" role="table" aria-label="Paired devices">
         <thead>
           <tr>
@@ -369,17 +406,26 @@ export const renderDevicesPage = (state: DevicesPageState): string => {
           </tr>
         </thead>
         <tbody>
-          ${rows || `<tr><td colspan="${COLUMN_COUNT}" class="account-devices-empty">No paired devices yet.</td></tr>`}
+          ${rows || `<tr><td colspan="${COLUMN_COUNT}" class="account-devices-empty">${empty}</td></tr>`}
         </tbody>
       </table>
     </div>
   `;
   const body = `
-    ${renderRefresh(state.refresh)}${table}
+    ${renderRefresh(state.refresh)}
+    ${state.revokeError && !state.confirmingInstanceId
+      ? `<p class="account-devices-confirm-error" role="alert">${e(state.revokeError)}</p>` : ''}
+    ${filter ? `<p class="account-devices-count" role="status">Showing ${visible.length} of ${counted(sorted.length, 'device')}</p>` : ''}
+    ${table}
   `;
 
   // ⛔ This said "A device cannot remove itself" while Account & servers
   // revoked this browser's own access. Only the host knows where its device can.
+  if (state.workspace) {
+    return `<section id="account-devices" aria-label="Paired devices">${body}
+      ${sorted.some(row => row.isCurrent) ? '' : removalHint(state)}
+    </section>`;
+  }
   return section({
     title: 'Devices',
     hint: `Devices paired to this server. Use a different device to revoke one.${

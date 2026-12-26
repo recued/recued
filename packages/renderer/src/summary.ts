@@ -7,12 +7,18 @@
  *  values fall back to no class. */
 
 import { e } from './escape.js';
-import { formatValue } from './format.js';
+import { displayClock, displayWrite, formatCardValue } from './format.js';
 import { renderBlockEmpty, renderBlockError } from './block-error.js';
 import { renderBlockLabel } from './label.js';
-import type { SummaryData } from './types.js';
+import type { RenderContext, SummaryData } from './types.js';
+import { textOrLink } from './web-link.js';
 
-export const renderSummaryBlock = (data: unknown, label?: string): string => {
+/** ⛔ A label never stands alone: "Filtered by status" with nothing behind it reads as a fault (the photo sets, 2026-12-25). What has
+ *  no value says so, as a table's cell does. */
+export const orDash = (text: string): string => (text.trim() === '' ? '—' : text);
+
+export const renderSummaryBlock = (data: unknown, label?: string, context: RenderContext = {}): string => {
+  const clock = displayClock(context), write = displayWrite(context);
   if (!data || typeof data !== 'object') return renderBlockError('summary', 'invalid data');
   const d = data as Partial<SummaryData>;
   const fields = Array.isArray(d.fields) ? d.fields : [];
@@ -25,7 +31,7 @@ export const renderSummaryBlock = (data: unknown, label?: string): string => {
         ${fields
           .map(
             (f) => {
-              const val = formatValue(f.value);
+              const val = orDash(formatCardValue(f.value, f.format, f.currency, write, false, clock));
               const threshold = (f as { threshold?: { warn?: number; critical?: number } }).threshold;
               const numVal = Number(f.value);
               const thresholdClass = threshold && !isNaN(numVal)
@@ -36,7 +42,7 @@ export const renderSummaryBlock = (data: unknown, label?: string): string => {
               return `
           <div class="summary-row">
             <dt>${e(String(f.label ?? ''))}</dt>
-            <dd class="${thresholdClass}">${e(val)}</dd>
+            <dd class="${thresholdClass}">${textOrLink(val, context)}</dd>
           </div>
         `;
             },

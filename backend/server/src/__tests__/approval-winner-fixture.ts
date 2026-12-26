@@ -138,9 +138,9 @@ export const createApprovalWinnerFixture = async (requiredNote = false, batched 
     get checkpoints() { return checkpoints; },
     ask: () => asks.get(WINNER_ASK),
     activities: () => db.prepare('SELECT data FROM activity_log ORDER BY key').all().map(row => JSON.parse((row as { data: string }).data) as ActivityEntry),
-    approveEdited: async (title: string, via: 'telegram' | 'slack' = 'telegram') => {
+    approveEdited: async (title: string, via: 'telegram' | 'slack' = 'telegram', option = 'approve') => {
       const ask = await asks.get(WINNER_ASK); if (!ask) throw new Error('Missing fixture ask');
-      return landing()({ ask, option: 'approve', rawEdits: { title }, via });
+      return landing()({ ask, option, rawEdits: { title }, via });
     },
     approveInApp: (edits: Record<string, unknown>) => handleReceptionInboxApprove(inbox, { hold_id: 'cp-1', edits }, { instance_id: 'paired-fixture' }),
     rejectInApp: (reason?: string) => handleReceptionInboxReject(inbox, { hold_id: 'cp-1', ...(reason !== undefined ? { reason } : {}) }, { instance_id: 'paired-fixture' }),

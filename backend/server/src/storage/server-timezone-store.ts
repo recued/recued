@@ -33,6 +33,9 @@ export interface ServerTimeZoneStore {
   read(): ServerTimeZoneSetting | null;
   /** Upsert. Returns what was written, so a handler answers without re-reading. */
   write(mode: ServerTimeZoneMode, zone: string | null, now: number): ServerTimeZoneSetting;
+  /** Compare and replace in a single statement. Null result means a conflicting edit. */
+  writeIfCurrent(expected: ServerTimeZoneSetting | null, mode: ServerTimeZoneMode,
+    zone: string | null, now: number): ServerTimeZoneSetting | null;
 }
 
 export const ensureServerTimeZoneSchema = (db: Database.Database): void => {
@@ -59,7 +62,24 @@ export const createServerTimeZoneStore = (db: Database.Database): ServerTimeZone
       updated_at = excluded.updated_at
   `);
 
+  // An absent row and a stored preference have different preconditions.
+  // Comparing all three columns also protects edits made in the same millisecond.
+  const insertFirst = db.prepare(`
+    INSERT INTO server_timezone (id, mode, zone, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  const replaceCurrent = db.prepare(`
+    UPDATE server_timezone SET mode = ?, zone = ?, updated_at = ?
+    WHERE id = ? AND mode = ? AND zone IS ? AND updated_at = ?
+  `);
+
   return {
+    writeIfCurrent(expected, mode, zone, now) {
+      const result = expected === null
+        ? insertFirst.run(PRIMARY_KEY, mode, zone, now)
+        : replaceCurrent.run(mode, zone, now, PRIMARY_KEY, expected.mode, expected.zone, expected.updated_at);
+      return result.changes === 1 ? { mode, zone, updated_at: now } : null;
+    },
     read(): ServerTimeZoneSetting | null {
       const row = readStmt.get(PRIMARY_KEY) as Row | undefined;
       if (!row) return null;

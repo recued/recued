@@ -395,9 +395,9 @@ describe('D-123 P5 — renderHousekeepingTaskStatusTable', () => {
       now: NOW,
       showRunNow: true,
     });
-    expect(html).toContain('aria-label="Run audit-compaction now"');
+    expect(html).toContain('aria-label="Run Audit compaction now"');
     expect(html).toContain(
-      'aria-label="Run cache-eviction-beyond-ttl now"',
+      'aria-label="Run Cache eviction beyond TTL now"',
     );
   });
 });

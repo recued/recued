@@ -1,4 +1,4 @@
-import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetDateAt, evaluateAssetRuleClock, shiftAssetDate, type Asset, type AssetClassPreset, type AssetRule, type Commitment, type ContactRecord, type Episode, type EpisodeInput, type FileAttachmentSelection, type Link, type Occasion, type ProactiveProposal, type ProactiveSuppression, type ProactiveToday, type SituationAgendaStatus, type SituationCluster, type SituationDeliveryStatus, type YoursAssetSummary, type YoursCommand, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
+import { assetFactBasis, assetLinkIdentity, yoursParentSettings, workEntityIdFromIdempotencyKey, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetDateAt, evaluateAssetRuleClock, shiftAssetDate, type Asset, type AssetClassPreset, type AssetRule, type Commitment, type ContactRecord, type Episode, type EpisodeInput, type FileAttachmentSelection, type Link, type Occasion, type ProactiveProposal, type ProactiveSuppression, type ProactiveToday, type SituationAgendaStatus, type SituationCluster, type SituationDeliveryStatus, type YoursAssetSummary, type YoursCommand, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
 import type { CalendarEventDestinations, ChatQueuedTurn, OccasionCalendarChoice, Task, YoursPursuitHistoryEntry, YoursPursuitMilestone, YoursAssetServiceCorrectionInput, YoursServiceAppointmentEvent } from '@recued/contracts';
 import { compareSavedAssetReading } from '../../../../backend/server/src/asset-reading-comparison.js';
 
@@ -16,9 +16,21 @@ export const createYoursFixture = () => {
   let failEpisodeSave = new URLSearchParams(location.search).has('yours_episode_fail_save');
   // §15.7 (2026-10-24) — Today's Done on the passport acknowledges its latest reminder.
   let acknowledged = false;
+  let competingParent = new URLSearchParams(location.search).has('yours_concurrent_parent');
+  let competingFact = new URLSearchParams(location.search).has('yours_concurrent_fact');
+  let competingDate = new URLSearchParams(location.search).has('yours_concurrent_date');
+  const savedFacts = new Set<string>();
   const factWrites: YoursCommand[] = [];
   const relationshipWrites: YoursCommand[] = [];
   const enrolledWriters: NonNullable<YoursSnapshot['observation_bindings']> = [];
+  const writerFixture = new URLSearchParams(location.search);
+  if (writerFixture.has('yours_handoff_writer')) {
+    enrolledWriters.push({ id: 'monitor', asset_id: 'passport', actor_ref: 'recipe:health', source_ref: 'recipe:Fixture/health#fixture',
+      recipe_hash: 'fixture', fields: ['readings.odometer', 'observations.damage'], enabled: true, available: true });
+    if (writerFixture.has('yours_writer_history')) enrolledWriters.push({ id: 'former', asset_id: 'passport',
+      actor_ref: 'recipe:health', source_ref: 'recipe:Fixture/health#previous', recipe_hash: 'previous',
+      fields: ['readings.pressure'], enabled: false, available: false });
+  }
   (globalThis as { __assetRelationshipWrites?: YoursCommand[] }).__assetRelationshipWrites = relationshipWrites;
   (globalThis as { __assetFactWrites?: YoursCommand[] }).__assetFactWrites = factWrites;
   const navigationOpens: YoursCommand[] = [];
@@ -45,7 +57,7 @@ export const createYoursFixture = () => {
     first_seen: time, last_interaction: time, interaction_count: 0, source: 'manual', created_at: time, updated_at: time };
   const mira: ContactRecord = { ...ana, _id: 'mira@example.test', email: 'mira@example.test', contact_id: 'mira', name: 'Mira' };
   const lendingDemo = new URLSearchParams(location.search).has('yours_lending');
-  const lending: NonNullable<YoursSnapshot['asset_loans']> = { asset_id: 'projector', can_lend: true, current: null, history: [] };
+  const lending: NonNullable<YoursSnapshot['asset_loans']> = { asset_id: 'projector', can_lend: true, lend_revision: 'projector', current: null, history: [] };
   const appointmentDemo = new URLSearchParams(location.search).has('yours_service_appointments');
   const mileageDemo = new URLSearchParams(location.search).has('yours_service_mileage');
   const serviceDemo = appointmentDemo || mileageDemo || new URLSearchParams(location.search).has('yours_service_visits');
@@ -56,6 +68,8 @@ export const createYoursFixture = () => {
     source_id: 'recued.task', last_seen_at: 0, sync_state: 'live', conflict_policy: 'recued_wins' });
   const pursuitTasks: Task[] = [pursuitTask('task-done', 'Finish The Trial', Date.parse('2026-10-14T20:00:00'))];
   const pursuitTaskWrites: Array<Record<string, unknown>> = [];
+  let missTask = new URLSearchParams(location.search).has('pursuit_miss_task');
+  let loseMilestone = new URLSearchParams(location.search).has('pursuit_lose_milestone');
   (globalThis as { __pursuitTaskWrites?: typeof pursuitTaskWrites }).__pursuitTaskWrites = pursuitTaskWrites;
   const calendarAppointment = (): YoursServiceAppointmentEvent | undefined => {
     const saved = window.__calendarEvent?.saved();
@@ -68,7 +82,10 @@ export const createYoursFixture = () => {
     asset_id: mileageDemo ? 'service-van' : 'kitchen-boiler', can_log: true, can_attach_receipt: true, can_correct: true, today: '2026-10-17', visits: [],
     next_due: appointmentDemo ? [{ rule_id: 'service', title: 'Service boiler', due_on: '2026-10-21', appointment_revision: 'first' }] : [],
   };
-  const serviceSnapshot = () => {
+  const serviceScenario = new URLSearchParams(location.search).get('yours_service_visits');
+  let loseServiceReply = serviceScenario === 'lost';
+  let interruptedLog: string | undefined;
+  const serviceSnapshot = (input: YoursReadRequest) => {
     const history = structuredClone(serviceHistory);
     if (mileageDemo) {
       const van = assets.get(serviceHistory.asset_id)!;
@@ -77,6 +94,12 @@ export const createYoursFixture = () => {
       history.next_due = clock.due_on ? [{ rule_id: rule.id, title: rule.title, due_on: clock.due_on,
         ...(clock.mileage ? { mileage: clock.mileage } : {}) }] : [];
     }
+    if (input.service_visit_id) history.requested_visit = history.visits.find(row => row.id === input.service_visit_id) ?? null;
+    if (serviceScenario === 'lost') {
+      // The owner backfills an older job. Newer entries keep it outside the initial page.
+      history.visits.unshift(...Array.from({ length: 20 }, (_, i) => ({ id: 'service:inspection-' + i, revision: 1,
+        work_performed: 'Safety inspection ' + (i + 1), serviced_on: '2026-10-17' })));
+    }
     const costTotals = new Map<string, bigint>();
     let missing_count = 0;
     for (const { cost } of history.visits) {
@@ -84,6 +107,9 @@ export const createYoursFixture = () => {
       else missing_count++;
     }
     history.cost_summary = { totals: Array.from(costTotals, ([currency, amount]) => ({ currency, amount_minor: String(amount) })), missing_count };
+    const offset = input.service_visit_offset ?? 0;
+    if (history.visits.length > offset + 20) history.next_offset = offset + 20;
+    history.visits = history.visits.slice(offset, offset + 20);
     const due = history.next_due[0];
     if (due && appointmentLinked) {
       const event = calendarAppointment();
@@ -196,14 +222,15 @@ export const createYoursFixture = () => {
   (globalThis as { __assetReportReading?: (id: string, field: string, value: number, unit: string, asOf: number) => void }).__assetReportReading = (id, field, value, unit, asOf) => {
     const asset = assets.get(id)!;
     asset.readings[field] = { value, unit, as_of: asOf, evidence: [] };
-    asset.field_sources[`readings.${field}`] = { kind: 'observation', ref: 'device:monitor', at: asOf };
+    asset.field_sources[`readings.${field}`] = { kind: 'observation', ref: 'recipe:Fixture/health#fixture', at: asOf };
     if (asset.automatic_updates) delete asset.automatic_updates[`readings.${field}`];
   };
   const occasions = new Map<string, Occasion>();
   const episodes = new Map<string, Episode>(); const suppressions: ProactiveSuppression[] = []; let lastTime: 'on' | 'off' | 'unasked' = 'unasked';
   // `&yours_last_time_ready=1` — a kind of "last time" offer has cleared the owner's rate;
   // `&yours_last_time_asked=1` — and the once-only question waits in the bell (D-325 P21).
-  const recallRates = new URLSearchParams(location.search).has('yours_last_time_ready')
+  const memoryPlaces: NonNullable<YoursSnapshot['memory_places']> = [];
+  const recallRates: NonNullable<YoursSnapshot['recall_rates']> = new URLSearchParams(location.search).has('yours_last_time_ready')
     ? [{ class_id: 'flowers', scored: 6, relevant: 5, rate: 5 / 6, minimum_rate: 0.8, qualified: true }]
     : [{ class_id: 'flowers', scored: 4, relevant: 3, rate: 0.75, minimum_rate: null, qualified: false }];
   const derived: EpisodeInput = { id: 'vegas-episode', title: 'Las Vegas trip', when: { from: Date.parse('2025-10-17'), to: Date.parse('2025-10-20') },
@@ -272,6 +299,8 @@ export const createYoursFixture = () => {
   }
   if (demo) assets.set('passport', make('passport', { name: 'Ana’s passport', class_id: 'passport', holder_contact: 'ana', dates: { expires_on: '2027-04-17' }, rules: [structuredClone(rule)] }));
   const bodyReview = new URLSearchParams(location.search).has('yours_body_review');
+  let bodyGoals: YoursSnapshot['goal_progress'];
+  const bodyRange = new URLSearchParams(location.search).has('yours_body_range');
   const bodyMissingReading = new URLSearchParams(location.search).has('yours_body_missing_reading');
   const staleWeight = new URLSearchParams(location.search).has('yours_body_stale_weight');
   const bodyReviewAt = Date.now() - (staleWeight ? 35 : bodyMissingReading ? 3 : 0) * 86_400_000;
@@ -280,7 +309,13 @@ export const createYoursFixture = () => {
     readings: { height: { value: 169, unit: 'cm', as_of: bodyReviewAt, evidence: [] },
       weight: { value: 65, unit: 'kg', as_of: bodyReviewAt, evidence: [] },
       ...(bodyMissingReading ? { body_fat: null } : {}) },
-    settings: { values_on_request: true, chat_conversation: { session_id: 'old-body-chat', sent: [] } },
+    // Every setting a Body has from its pack, and the two its class writes.
+    settings: { sensitive: true, values_on_request: true, sources: {}, baseline_days: 14, min_days: 7, trend_days: 30,
+      hrv_drop_percent: 20, resting_hr_rise_bpm: 5, short_sleep_minutes: 360, stale_weight_change_kg: 2, stale_after_days: 90,
+      stale_weight_days: 30, stale_height_days: 180, class_version: 2,
+      class_rule_ids: ['recovery_low', 'short_sleep', 'hrv_below_usual', 'resting_hr_above_usual'],
+      chat_conversation: { session_id: 'old-body-chat', sent: [] },
+      ...(bodyRange ? { ranges: { weight: { low: 62, high: 66, unit: 'kg', set_on: '2025-01-01' } } } : {}) },
   }));
   // `&yours_provenance=1` — facts from several sources, and a condition a recipe
   // reported with its evidence (D-325 §15.3).
@@ -320,6 +355,9 @@ export const createYoursFixture = () => {
     assets.set('boiler-duplicate', make('boiler-duplicate', { name: 'Kitchen boiler', class_id: 'boiler', serial_number: 'ALT002', belongs_to: 'house-a' }));
     assets.set('sensor', make('sensor', { name: 'Boiler sensor', belongs_to: 'boiler-current' }));
     assets.set('probe', make('probe', { name: 'Boiler probe', belongs_to: 'sensor' }));
+    assets.set('kit-private', make('kit-private', { name: 'Camera kit', serial_number: 'KIT-47', audience: 'owner' }));
+    assets.set('kit-shared', make('kit-shared', { name: 'Camera kit', serial_number: 'KIT-12', audience: 'household' }));
+    assets.set('lens', make('lens', { name: 'Zoom lens', serial_number: 'ZL-82', belongs_to: 'kit-private' }));
     assets.set('zz-cabin', make('zz-cabin', { name: 'Mountain cabin', audience: 'owner', anchors: [{ kind: 'place', name: 'Mountains' }] }));
   }
   // The server's effective read: a part inherits what it does not set itself.
@@ -380,6 +418,11 @@ export const createYoursFixture = () => {
   if (ruleFields) proposals.set('schedule-review', { id: 'schedule-review', key: 'schedule-review', kind: 'schedule', title: 'Review renewal reminders',
     explanation: 'Review a proposed change to renewal reminder times.', state: 'proposed', confidence: 'medium', origin: 'owner', sources: [],
     payload: { asset_id: 'passport', rule_id: 'renew', schedule: { before: [{ amount: 2, unit: 'weeks' }], on_day: true } }, created_at: time, updated_at: time });
+  // A stay read from an email: its country and days are known, who travels is not.
+  if (new URLSearchParams(location.search).has('yours_trip')) proposals.set('trip', { id: 'trip', key: 'trip-details:booking:stay', kind: 'trip',
+    title: 'Who is travelling? · Casa Limón stay (CL-77120)', explanation: 'Choose each traveller and the trip dates.', state: 'proposed', confidence: 'high', origin: 'pack',
+    sources: [{ collection: 'booking', id: 'stay' }], subject: { collection: 'booking', id: 'stay' }, created_at: time, updated_at: time,
+    payload: { proposal_class: 'trip-details', trip: { subject: { collection: 'booking', id: 'stay' }, travellers: [], destination_country: 'ES', entry_on: '2027-02-14', exit_on: '2027-02-21' } } });
   if (relationships) proposals.set('link-review', { id: 'link-review', key: 'link-review', kind: 'link', title: 'Boiler belongs to a home',
     explanation: 'Choose the home this boiler belongs to.', state: 'proposed', confidence: 'high', origin: 'owner', sources: [],
     payload: { asset_id: 'boiler-current', parent_id: 'zz-cabin' }, created_at: time, updated_at: time });
@@ -415,6 +458,7 @@ export const createYoursFixture = () => {
       rule: { ...rule, id: 'habit_flowers', title: 'Buy flowers', enabled: false, consequence: 'routine', expiry_policy: 'strict_expire', when: { kind: 'expiry', field: 'next_on', offset: { amount: 2, unit: 'days' } }, schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } } } });
   }
   let failures = new URLSearchParams(location.search).has('yours_fail_once') ? 1 : 0;
+  let loseMute = new URLSearchParams(location.search).has('yours_lose_rule_mute');
   let failRule = new URLSearchParams(location.search).has('yours_fail_rule_once');
   let proposalToFail = new URLSearchParams(location.search).get('yours_fail_proposal_once');
   let withdrawProposalRead = new URLSearchParams(location.search).has('yours_fail_confirmation_once');
@@ -435,13 +479,25 @@ export const createYoursFixture = () => {
     source_file_id: 'file:received:certificate', filename: 'Boiler certificate.txt' }] : [])];
   const selectedFile = (id: string) => citedFiles.get(id) ?? retainedFiles().find(file => file.file_id === id);
   const fileDetailsMode = new URLSearchParams(location.search).get('yours_file_details');
+  let linkFailure = fileDetailsMode === 'links-fail-once';
+  let attachmentChange = new URLSearchParams(location.search).get('yours_attachment_change');
   let metadataFailures = fileDetailsMode === 'retry' ? 1 : 0;
   if (fileDetailsMode) fileLinks.push({ _id: 'existing-file', _collection: 'link', from_collection: 'asset', from_id: 'passport', to_collection: 'file', to_id: receipt.file_id, role: 'attachment', authored_by_recipe_id: 'owner', created_at: time });
+  if (fileDetailsMode === 'duplicates') {
+    const other = 'file:received:older';
+    citedFiles.set(other, { ...receipt, file_id: other, source_file_id: other, selection_revision: 'other-v1', library_version_key: 'other' });
+    fileLinks.unshift({ ...fileLinks[0]!, _id: 'old-file', to_id: other });
+    assets.get('passport')!.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE] = {
+      [other]: { purpose: 'Old inspection', revision: 'A1' }, [receipt.file_id]: { purpose: 'Renewal', revision: 'B2' },
+    };
+  }
+  let savedEvidence: import('@recued/contracts').YoursCommandResult | undefined;
   if (fileDetailsMode === 'unconfirmed') assets.get('passport')!.readings.odometer!.evidence.push({ collection: 'file', id: receipt.file_id });
   const spherePlacements = new Map<string, { sphere?: 'personal' | 'professional'; reason: string; pinned: boolean; source?: string }>();
   const occasionWorkspace = new URLSearchParams(location.search).has('yours_occasion_workspace');
   const appointments = { slug: 'work', calendar_id: 'appointments', name: 'Appointments' };
   let occasionCalendar: OccasionCalendarChoice | null = appointments;
+  let loseMuteReply = new URLSearchParams(location.search).has('yours_occasion_lost_mute');
   let failNextDate = new URLSearchParams(location.search).has('yours_occasion_fail_next');
   if (occasionWorkspace) {
     const add = (id: string, title: string, on: string, options: Partial<Occasion> = {}) => {
@@ -477,6 +533,9 @@ export const createYoursFixture = () => {
         index === 61 ? { evidence: [{ collection: 'asset', id: 'passport' }] } : {});
     }
     add('personal-check-in', 'Personal check-in', Date.UTC(2026, 10, 23, 18), { sphere: 'personal' });
+    if (new URLSearchParams(location.search).has('episode_people')) add('team-lunch', 'Team lunch', Date.UTC(2026, 9, 17, 19), {
+      people: ['ana', 'mira', 'missing-83612340'], notes: 'Window seat', where: { key: 'hall', name: 'Harbor Hall' },
+    });
     add('design-review', 'Design review', Date.UTC(2026, 9, 17, 20), {
       people: ['ana'], where: { key: 'studio', name: 'Studio' }, notes: 'Confirm the prototype photos before sharing.',
       evidence: [{ collection: 'mail', id: 'personal:flowers' }],
@@ -553,7 +612,9 @@ export const createYoursFixture = () => {
       next_due: demo && asset.id === 'passport' && commitment.lifecycle_state === 'pending' ? {
         on: '2027-04-17', title: commitment.statement, rule_id: 'renew', commitment_id: commitment.id, state: 'upcoming', estimated: false } : null,
     };
-    const matching = [...assets.values()].filter(asset => !asset.deleted_at && (!term || asset.name.toLowerCase().includes(term) || asset.class_id?.toLowerCase().includes(term)))
+    const matching = [...assets.values()].filter(asset => !asset.deleted_at && (!term || asset.name.toLowerCase().includes(term) || asset.class_id?.toLowerCase().includes(term)
+      || input.parent_picker && (asset.serial_number?.toLowerCase().includes(term)
+        || asset.anchors.some(a => a.kind === 'place' && a.name?.toLowerCase().includes(term)))))
       .filter(asset => !input.asset_sphere || legacySpheres || (placementFor({ collection: 'asset', id: asset.id }).sphere ?? 'unsorted') === input.asset_sphere)
       .filter(asset => !input.asset_filter || legacyFilters || (onLoan ? asset.id === lending.asset_id && !!lending.current
         : input.asset_filter === 'missing_facts' ? summaryFor(asset).missing.length > 0 : summaryFor(asset).next_due?.state === 'overdue'));
@@ -573,7 +634,16 @@ export const createYoursFixture = () => {
     const queue = input.asset_id ? [...assets.values()].filter(asset => asset.belongs_to === input.asset_id) : [];
     while (queue.length) { const asset = queue.shift()!; if (related.has(asset.id)) continue; related.set(asset.id, effective(asset));
       if (asset.retirement === 'part') queue.push(...[...assets.values()].filter(row => row.belongs_to === asset.id)); }
-    for (const id of identityLinks.get(input.asset_id ?? '') ?? []) { const asset = assets.get(id); if (asset) related.set(id, effective(asset)); }
+    const linked = identityLinks.get(input.asset_id ?? '') ?? new Set<string>();
+    const asset_links = [...linked].flatMap(id => {
+      const asset = assets.get(id);
+      return asset ? [{ kind: 'linked' as const, record: assetLinkIdentity(effective(asset)) }] : [];
+    });
+    const other = input.review_asset_link && assets.get(input.review_asset_link);
+    const asset_link_review: YoursSnapshot['asset_link_review'] = selected[0] && other ? {
+      asset: assetLinkIdentity(selected[0]), other: assetLinkIdentity(effective(other)),
+      kind: linked.has(other.id) ? 'linked' : 'unlinked', revision: 'fixture-review',
+    } : undefined;
     // As the server reads them: an occasion's page gets the suggestions that would change
     // it (§15.2), and no list but an episode's own address shows one the owner hid (P44).
     const hidden = (id: string) => suppressions.some(row => row.kind === 'episode' && !row.of && row.value === id);
@@ -678,7 +748,11 @@ export const createYoursFixture = () => {
     } : undefined;
     const matchingProposals = [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind);
     const proposalOffset = input.proposal_offset ?? 0;
-    return { assets: selected, related_assets: [...related.values()], total_assets: ordered.length, classes,
+    return { evidence_review_available: true, assets: selected, asset_links, ...(asset_link_review ? { asset_link_review } : {}), related_assets: [...related.values()], total_assets: ordered.length, classes,
+      ...(input.review_pursuit_end && selected[0]?.class_id === 'pursuit' ? { pursuit_end_review: {
+        revision: 'fixture-review', contracts: [], parts: [...related.values()].filter(row => row.belongs_to === input.asset_id
+          && row.retirement === 'part' && row.status === 'active').map(row => row.name),
+      } } : {}),
       proposals: input.asset_id ? [] : input.occasion_id ? [...proposals.values()].filter(row => row.subject?.collection === 'occasion' && row.subject.id === input.occasion_id)
         : matchingProposals.slice(proposalOffset, proposalOffset + (input.limit ?? 50)),
       total_proposals: proposals.size, matching_proposals: matchingProposals.length,
@@ -686,7 +760,14 @@ export const createYoursFixture = () => {
       ...(onLoan ? { asset_open_loans } : {}),
       ...(input.asset_sphere && !legacySpheres ? { asset_sphere: input.asset_sphere } : {}),
       ...(input.include_asset_summaries === true && !new URLSearchParams(location.search).has('yours_without_asset_summaries') ? { asset_summaries: selected.map(summaryFor) } : {}),
+      ...(input.asset_id && input.include_asset_rule_reviews ? { asset_rule_reviews: (assets.get(input.asset_id)?.rules ?? []).map(rule => ({
+        rule_id: rule.id, revision: JSON.stringify(rule),
+        ...(occurrences.some(row => row.rule_id === rule.id && row.commitment?.id === commitment.id)
+          ? { task: { id: commitment.id, state: commitment.lifecycle_state } } : {}),
+        due_on: rule.when.kind === 'expiry' ? assets.get(input.asset_id!)?.dates[rule.when.field] ?? null : null,
+      })) } : {}),
       ...(comparison ? { reading_comparisons: comparison } : {}),
+      ...(bodyReview && input.asset_id === 'sample-body' ? { goal_progress: bodyGoals, body_edits: true as const, body_numbers: { chats: 'ask' as const } } : {}),
       ...(bodyReview && input.asset_id === 'sample-body' && input.include_reading_trends ? {
         ...(staleWeight ? { reading_staleness: { asset_id: input.asset_id, readings: [
           { field: 'weight', reason: 'too_old' as const, day: new Date(bodyReviewAt).toISOString().slice(0, 10), days_old: 35 },
@@ -699,10 +780,15 @@ export const createYoursFixture = () => {
       // `&yours_proof=1` — a mailbox takes forwarded proof (D-325 §5.3).
       ...(new URLSearchParams(location.search).has('yours_proof') ? { proof_addresses: ['ana+done@example.test'] } : {}),
       occasions: occasionPage,
+      occasion_context: Object.fromEntries(occasionPage.map(row => [row.id, { revision: JSON.stringify(row),
+        rules: Object.fromEntries(row.rules.map(rule => [rule.id, JSON.stringify(rule)])) }])),
       ...(occasionWorkspace ? { occasion_next: true as const, occasion_alert: true as const, occasion_privacy: true as const, occasion_calendar_events: true as const,
         occasion_events: occasionCalendar && (occasions.get('clinic-follow-up')?.source_next_on ?? '') >= '2026-11-24'
           ? { 'clinic-follow-up': { name: occasionCalendar.name } } : {} } : {}),
       episodes: episodePage,
+      episode_context: Object.fromEntries([derived, ...episodes.values()].map(row => [row.id!, {
+        revision: JSON.stringify(row), excluded: suppressions.some(item => item.kind === 'person' && row.people.includes(item.value!)), open_offers: 0,
+      }])),
       ...(episodeOffset !== requestedOffset ? { episode_page_offset: episodeOffset } : {}),
       ...(input.pursuits ? { pursuits: input.pursuits } : {}), ...(pursuit_activity ? { pursuit_activity } : {}),
       ...(pursuit_schedule ? { pursuit_schedule } : {}),
@@ -718,21 +804,28 @@ export const createYoursFixture = () => {
       ...(pursuit_history ? { pursuit_history, ...(pursuit_history_more ? { pursuit_history_more: true as const } : {}) } : {}),
       ...(input.include_derived && demo && (!input.episode_id || input.episode_id === derived.id)
         && !suppressions.some(row => row.kind === 'episode' && row.value === derived.id) ? { derived_episodes: [derived] } : {}),
-      recall_rates: recallRates,
+      recall_rates: recallRates, ...(input.include_memory_places ? { memory_places: memoryPlaces } : {}),
       sources: [{ id: 'mail:personal', name: 'Personal mail', enabled: true, proposals: proposals.size }], suppressions,
       observation_handoffs: input.asset_id ? handoffs.filter(row => row.id.startsWith(`${input.asset_id}:`)) : [],
       ...(new URLSearchParams(location.search).has('yours_handoff_writer') ? {
         observation_recipes: [{ id: 'health', name: 'Asset monitor', publisher: 'Fixture', hash: 'fixture' },
           ...(new URLSearchParams(location.search).has('yours_multiple_writers') ? [{ id: 'second', name: 'Second monitor', publisher: 'Fixture', hash: 'second-fixture' }] : [])],
-        observation_bindings: [{ id: 'monitor', asset_id: 'passport', actor_ref: 'recipe:health', source_ref: 'device:monitor', fields: ['readings.odometer', 'observations.damage'], enabled: true, available: true }],
+        writer_reviews: ['health', 'second'].map(recipe_id => ({ recipe_id, revision: recipe_id + '-' + relationshipWrites.length })),
       } : provenance ? {
         observation_recipes: [{ id: 'porch', name: 'Porch light check', publisher: 'Fixture', hash: 'hash' }],
         observation_bindings: [{ id: 'porch', asset_id: 'passport', actor_ref: 'recipe:porch', source_ref: 'recipe:fixture/porch#hash', fields: ['observations.flickering'], enabled: true, available: true }],
       } : {}),
-      ...(enrolledWriters.length ? { observation_bindings: enrolledWriters } : {}),
+      ...(enrolledWriters.length ? { observation_bindings: structuredClone(enrolledWriters) } : {}),
+      ...(lendingDemo && input.asset_id === lending.asset_id && input.review_return && current ? { return_plan: {
+        asset: { id: lending.asset_id, created_at: assets.get(lending.asset_id)!.created_at, name: 'Projector' },
+        outgoing: structuredClone(current), revision: 'projector-return', today: '2026-10-17', issues: [], can_transfer: false, can_report: false,
+      } } : {}),
       ...(lendingDemo && input.asset_id === lending.asset_id ? { asset_loans: { ...structuredClone(lending),
-        ...(current ? { can_change_return_date: true as const } : {}) } } : {}),
-      ...(serviceDemo && input.asset_id === serviceHistory.asset_id ? { asset_service_visits: serviceSnapshot() } : {}),
+        ...(current ? { can_change_return_date: true as const, ...(input.review_return_date ? { return_date_review: {
+          asset: { id: lending.asset_id, created_at: assets.get(lending.asset_id)!.created_at, name: 'Projector' },
+          loan: structuredClone(current), revision: 'projector-date', today: '2026-10-17', windows: [], unavailable_parts: [],
+        } } : {}) } : {}) } } : {}),
+      ...(serviceDemo && input.asset_id === serviceHistory.asset_id ? { asset_service_visits: serviceSnapshot(input) } : {}),
       // D-404 slice E — `&yours_thing_recipes=1`: on the passport's page, the installed recipes that work on a passport.
       ...(input.asset_id === 'passport' && new URLSearchParams(location.search).has('yours_thing_recipes')
         ? { thing_recipes: [{ id: 'check-passport-for-trip', name: 'Check a passport for a trip' }, { id: 'renew-passport', name: 'Renew a passport' }] } : {}),
@@ -752,7 +845,27 @@ export const createYoursFixture = () => {
           .filter(row => row.audience === 'household' && ['active', 'lent'].includes(row.status) && row.deleted_at == null).sort((a, b) => a.name.localeCompare(b.name))) },
       ...(input.asset_id ? { retirement_impact: { parts: 0, contracts: 0, open_occurrences: commitment.lifecycle_state === 'pending' ? 1 : 0 } } : {}) };
   };
+  const observationRace = new URLSearchParams(location.search).get('yours_observation_race');
+  let interruptedObservation: string | undefined;
   const change = (input: YoursCommand): { result?: unknown; error?: { code: string; message: string } } => {
+    if (bodyRange && input.action === 'goal.set' && input.target !== undefined) {
+      factWrites.push(structuredClone(input));
+      const id = input.pursuit_id ?? workEntityIdFromIdempotencyKey('asset', input.idempotency_key ?? '');
+      if (!id) return { error: { code: 'bad_request', message: 'Missing goal identity.' } };
+      bodyGoals = [{ pursuit_id: id, name: 'Weight goal', way: 'down', reached: false,
+        goal: { asset_id: input.asset_id, reading: input.reading, target: input.target, unit: 'kg', start: 65, start_day: '2026-11-27' } }];
+      return { result: { id, message: 'Goal saved.' } };
+    }
+    if (bodyRange && input.action === 'range.set') {
+      factWrites.push(structuredClone(input));
+      if (input.expected?.unit !== assets.get(input.asset_id)?.readings[input.reading]?.unit) {
+        return { error: { code: 'resource_changed', message: 'The reading changed unit.' } };
+      }
+      if (input.intent === 'confirm' && input.expected?.range) {
+        assets.get(input.asset_id)!.settings.ranges = { weight: { ...input.expected.range, set_on: new Date().toISOString().slice(0, 10) } };
+      }
+      return { result: { id: input.asset_id, message: 'Range changed.' } };
+    }
     if (appointmentDemo && input.action === 'asset.service.appointment.set') {
       const due = serviceHistory.next_due[0];
       if (input.asset_id !== serviceHistory.asset_id || due?.rule_id !== input.rule_id || due.appointment_revision !== input.expected_revision
@@ -764,6 +877,13 @@ export const createYoursFixture = () => {
       return { result: { id: input.asset_id, message: appointmentLinked ? 'Appointment linked.' : 'Appointment link removed.' } };
     }
     if (serviceDemo && input.action === 'asset.service.log' && input.asset_id === serviceHistory.asset_id) {
+      if (serviceScenario === 'interrupted') {
+        if (!interruptedLog) {
+          interruptedLog = input.request_id;
+          return { error: { code: 'timeout', message: 'Connection interrupted.' } };
+        }
+        if (interruptedLog !== input.request_id) return { error: { code: 'bad_request', message: 'A second job was started.' } };
+      }
       const receipt = input.receipt && selectedFile(input.receipt.file_id);
       if (input.receipt && receipt?.selection_revision !== input.receipt.selection_revision) {
         return { error: { code: 'resource_changed', message: 'Review the receipt and try again.' } };
@@ -785,6 +905,10 @@ export const createYoursFixture = () => {
         due_on: shiftAssetDate(input.serviced_on, { amount: 12, unit: 'months' }),
         ...(appointmentDemo ? { appointment_revision: 'next-service' } : {}) }];
       appointmentLinked = false;
+      if (loseServiceReply) {
+        loseServiceReply = false;
+        return { error: { code: 'timeout', message: 'The reply was lost.' } };
+      }
       return { result: { id: input.asset_id, message: 'Service recorded.' } };
     }
     if (serviceDemo && input.action === 'asset.service.correct') {
@@ -811,19 +935,25 @@ export const createYoursFixture = () => {
       assets.get(input.id)!.status = 'lent';
       return { result: { message: 'Loan recorded.' } };
     }
-    if (lendingDemo && input.action === 'asset.return' && input.id === lending.asset_id) {
+    if (lendingDemo && input.action === 'asset.return.save' && input.id === lending.asset_id) {
       if (!lending.current || lending.current.id !== input.loan_id) return { error: { code: 'bad_request', message: 'This loan is no longer open.' } };
       lending.history.unshift({ ...lending.current, outcome: 'returned', closed_at: time + 60_000 });
       lending.can_lend = true;
       lending.current = null;
       assets.get(input.id)!.status = 'active';
-      return { result: { message: 'Return recorded.' } };
+      return { result: { id: input.id, message: 'Return recorded.', return_resolution: {
+        request_id: input.request_id, asset_created_at: input.asset_created_at, loan_id: input.loan_id,
+        state: 'saved', returned_at: time + 60_000,
+      } } };
     }
     if (lendingDemo && input.action === 'asset.change_return_date' && input.id === lending.asset_id) {
       if (lending.current?.id !== input.loan_id || lending.current.due_on !== input.expected_due_on)
         return { error: { code: 'bad_request', message: 'The loan changed.' } };
       lending.current = { ...lending.current, due_on: input.due_on };
-      return { result: { message: 'Return date updated.' } };
+      return { result: { id: input.id, message: 'Return date updated.', return_date_resolution: {
+        request_id: input.request_id, asset_created_at: input.asset_created_at, loan_id: input.loan_id,
+        state: 'saved', requested_due_on: input.due_on, current_due_on: input.due_on,
+      } } };
     }
     // §15.7 (2026-10-24) — as the server: the passport's renewal is done by its new date.
     if (input.action === 'occurrence.acknowledge') {
@@ -857,16 +987,33 @@ export const createYoursFixture = () => {
       }
       return { result: { message: 'Automatic updates allowed. Your entry stays until a fresh authorized observation arrives.' } };
     }
+    if (input.action === 'binding.resolve') {
+      const saved = relationshipWrites.find(row => row.action === 'binding.save' && row.request_id === input.request_id);
+      relationshipWrites.push(structuredClone(input));
+      if (!saved) return { error: { code: 'bad_request', message: 'Unknown writer request' } };
+      return { result: { id: 'monitor', writer_resolution: 'saved', message: 'The earlier change was saved.' } };
+    }
     if (input.action === 'binding.disable') {
       relationshipWrites.push(structuredClone(input));
       const binding = enrolledWriters.find(row => row.id === input.id); if (binding) binding.enabled = false;
-      return { result: { message: 'Writer disabled.' } };
+      return { result: { id: input.id, writer_resolution: 'disabled', message: 'Writer disabled.' } };
     }
     if (input.action === 'binding.save') {
       relationshipWrites.push(structuredClone(input));
-      enrolledWriters.push({ id: `writer-${input.recipe_id}`, asset_id: input.asset_id, actor_ref: `recipe:${input.recipe_id}`, source_ref: `recipe:${input.recipe_id}`, fields: input.fields, enabled: true, available: true });
-      return { result: { message: 'Writer enrolled for the reviewed fields.' } };
+      const existing = enrolledWriters.find(item => item.actor_ref === 'recipe:' + input.recipe_id && item.recipe_hash === input.expected_recipe_hash);
+      const id = existing?.id ?? `writer-${input.recipe_id}`;
+      if (existing) { existing.enabled = true; existing.fields = input.fields; }
+      else enrolledWriters.push({ id, asset_id: input.asset_id, actor_ref: `recipe:${input.recipe_id}`,
+        source_ref: `recipe:Fixture/${input.recipe_id}#${input.expected_recipe_hash}`, recipe_hash: input.expected_recipe_hash,
+        fields: input.fields, enabled: true, available: true });
+      if (existing && writerFixture.has('yours_writer_lost_reply')) {
+        // The save succeeded. Another tab disabled the writer before recovery.
+        existing.enabled = false;
+        return { error: { code: 'timeout', message: 'Response timed out' } };
+      }
+      return { result: { id, writer_resolution: 'saved', message: 'Writer enrolled for the reviewed fields.' } };
     }
+    if (input.action === 'asset.evidence.resolve') return { result: savedEvidence };
     if (input.action === 'asset.add_evidence') {
       const selected = selectedFile(input.evidence.id);
       if (!selected?.library_version_key || selected.selection_revision !== input.selection_revision) {
@@ -881,7 +1028,10 @@ export const createYoursFixture = () => {
         file_version: { source_id: selected.file_id, key: selected.library_version_key } };
       if (input.replace_evidence) observation.evidence = observation.evidence.map(item => item.id === input.replace_evidence!.id ? citation : item);
       else observation.evidence.push(citation);
-      return { result: { message: input.replace_evidence ? 'Document evidence confirmed.' : 'Document evidence added.' } };
+      savedEvidence = { id: input.id, message: input.replace_evidence ? 'Document evidence confirmed.' : 'Document evidence added.',
+        evidence_resolution: { status: 'saved', version_id: versionId, path: input.path, as_of: observation.as_of, replaced: !!input.replace_evidence } };
+      if (new URLSearchParams(location.search).has('yours_evidence_lost_reply')) return { error: { code: 'timeout', message: 'Response timed out' } };
+      return { result: savedEvidence };
     }
     if (input.action === 'asset.record_attribute_reading') {
       factWrites.push(structuredClone(input));
@@ -889,11 +1039,27 @@ export const createYoursFixture = () => {
       const asset = assets.get(input.id)!;
       asset.readings[input.field] = { ...input.reading, evidence: [{ collection: 'asset', id: asset.id, field: `attributes.${input.attribute}`, value: input.expected_source.value }] };
       asset.field_sources[`readings.${input.field}`] = { kind: 'owner', ref: 'paired-owner', at: Date.now(), revision: `copy:${input.request_id}` };
-      return { result: { id: asset.id, message: 'Reading recorded. The original text is unchanged.' } };
+      if (new URLSearchParams(location.search).has('yours_copy_lost_reply')) {
+        asset.readings[input.field] = { ...input.reading, value: 27, as_of: input.reading.as_of + 1000, evidence: [] };
+        return { error: { code: 'timeout', message: 'Reading reply lost.' } };
+      }
+      return { result: { id: asset.id, attribute_reading_resolution: { status: 'saved', field: input.field, reading: input.reading },
+        message: 'Reading recorded. The original text is unchanged.' } };
     }
-    if (input.action === 'asset.update') factWrites.push(structuredClone(input));
+    if (input.action === 'asset.attribute_reading.resolve') {
+      factWrites.push(structuredClone(input));
+      const saved = factWrites.find(change => change.action === 'asset.record_attribute_reading' && change.request_id === input.request_id);
+      if (saved?.action !== 'asset.record_attribute_reading') throw new Error('Check the original request.');
+      return { result: { id: input.id, message: 'Reading recorded. The original text is unchanged.',
+        attribute_reading_resolution: { status: 'saved', field: saved.field, reading: saved.reading } } };
+    }
+    if (input.action === 'asset.fact.resolve') {
+      const saved = savedFacts.has(input.request_id);
+      return { result: { id: input.id, fact_resolution: saved ? 'saved' : 'stopped', message: saved ? 'Fact saved.' : 'The request was stopped.' } };
+    }
+    if (input.action === 'asset.update' || input.action === 'asset.edit' || input.action === 'asset.observation.record') factWrites.push(structuredClone(input));
     if (input.action === 'navigation.open') navigationOpens.push(structuredClone(input));
-    if (input.action === 'rule.save' || input.action === 'proposal.edit' || input.action === 'class.save') ruleWrites.push(structuredClone(input));
+    if (input.action.startsWith('rule.') || input.action === 'proposal.edit' || input.action === 'class.save') ruleWrites.push(structuredClone(input));
     if (input.action === 'rule.save' && failRule) {
       failRule = false;
       return { error: { code: 'unavailable', message: 'The rule was not saved. Try again.' } };
@@ -906,9 +1072,28 @@ export const createYoursFixture = () => {
     if (input.action === 'agenda.update') agenda = { ...agenda, settings: { ...agenda.settings, ...input.settings } };
     if (input.action === 'agenda.send_now') { const row = { at: time, mode: 'agenda_manual', state: 'sent', text: '06:30 Jogging\n09:00 Morning briefing · prep notes ready', delivered_to: ['in_app'] };
       agenda = { ...agenda, last_run: row, last_sent: row }; }
-    if (input.action === 'occasion.save') { const id = input.occasion.id ?? `occasion-${++number}`; const old = occasions.get(id);
+    if (input.action === 'occasion.save') {
+      const id = input.occasion.id ?? `occasion-${++number}`; const old = occasions.get(id);
+      if (input.occasion.id && (!old || input.expected_revision !== JSON.stringify(old))) {
+        return { error: { code: 'resource_changed', message: 'Review the latest occasion.' } };
+      }
       occasions.set(id, { ...input.occasion, id, created_at: old?.created_at ?? time, updated_at: time, rules: input.occasion.rules.length || old ? input.occasion.rules : [{ ...rule, id: 'date', title: input.occasion.title,
         when: { kind: 'expiry', field: 'next_on' }, consequence: 'routine', expiry_policy: 'strict_expire', reaction: { notify: true, occurrence: 'notice', emit: false }, schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } }] }); }
+    if (input.action === 'occasion.mute' || input.action === 'occasion.rule') {
+      const old = occasions.get(input.id);
+      const id = input.action === 'occasion.mute' ? input.rule_id : input.rule.id;
+      const prior = old?.rules.find(rule => rule.id === id);
+      if (!old || (prior ? JSON.stringify(prior) : null) !== input.expected_rule) {
+        return { error: { code: 'resource_changed', message: 'The reminder changed.' } };
+      }
+      const rule = input.action === 'occasion.rule' ? input.rule : { ...prior!, muted: input.muted, pinned: true };
+      occasions.set(old.id, { ...old, rules: prior ? old.rules.map(value => value.id === id ? rule : value) : [...old.rules, rule] });
+      if (input.action === 'occasion.mute' && loseMuteReply) {
+        loseMuteReply = false;
+        return { error: { code: 'timeout', message: 'The reply was lost.' } };
+      }
+      return { result: { id: old.id, message: 'Reminder saved.' } };
+    }
     if (input.action === 'occasion.next' && occasionWorkspace) {
       if (failNextDate) {
         failNextDate = false;
@@ -928,13 +1113,25 @@ export const createYoursFixture = () => {
       return { result: { id: input.id, message: input.on ? `Next one saved: ${input.on}.` : 'No next one: it keeps its last date.' } };
     }
     if (input.action === 'occasion.delete') occasions.delete(input.id);
-    if (input.action === 'episode.save') {
+    if (input.action === 'episode.save' || input.action === 'episode.edit') {
       if (failEpisodeSave) {
         failEpisodeSave = false;
         return { error: { code: 'unavailable', message: 'The episode could not be saved. Try again.' } };
       }
-      const id = input.episode.id ?? `episode-${++number}`;
-      episodes.set(id, { ...input.episode, id, basis: 'declared', storage_reason: input.episode.id ? 'owner_correction' : 'owner_record',
+      const id = input.action === 'episode.edit' ? input.id : input.episode.id ?? `episode-${++number}`;
+      let next: EpisodeInput;
+      if (input.action === 'episode.edit') {
+        const row = episodes.get(id) ?? (derived.id === id ? derived : undefined);
+        if (!row || JSON.stringify(row) !== input.expected_revision) return { error: { code: 'resource_changed', message: 'Episode changed.' } };
+        const { place, sphere, from, to, ...changes } = input.changes;
+        next = { ...row, ...changes, when: { ...row.when, from: from ?? row.when.from, to: to ?? row.when.to } };
+        if (place === null) delete next.where;
+        else if (place) next.where = { key: `label:${place}`, name: place };
+        if (sphere === null) delete next.sphere;
+        else if (sphere) next.sphere = sphere;
+        if (input.proposal_id) proposals.delete(input.proposal_id);
+      } else next = input.episode;
+      episodes.set(id, { ...next, id, basis: 'declared', storage_reason: next.id ? 'owner_correction' : 'owner_record',
         created_at: episodes.get(id)?.created_at ?? time, updated_at: Date.now() });
       return { result: { id, message: 'Episode saved from your record.' } };
     }
@@ -952,7 +1149,11 @@ export const createYoursFixture = () => {
       return { result: { id: input.id, message: `${pursuit.name} is paused until ${input.until}.` } };
     }
     if (input.action === 'episode.delete') { episodes.delete(input.id); suppressions.push({ id: `suppression-${++number}`, kind: 'episode', value: input.id, created_at: time }); }
-    if (input.action === 'suppression.save') suppressions.push({ ...input.suppression, id: `suppression-${++number}`, created_at: time });
+    if (input.action === 'suppression.save') {
+      const id = `suppression-${++number}`;
+      suppressions.push({ ...input.suppression, id, created_at: time });
+      return { result: { id, message: 'Exclusion saved.' } };
+    }
     if (input.action === 'suppression.delete') { const index = suppressions.findIndex(row => row.id === input.id); if (index >= 0) suppressions.splice(index, 1); }
     if (input.action === 'episode.hide') {
       const episode = episodes.get(input.id) ?? (input.id === derived.id ? derived : undefined);
@@ -966,20 +1167,56 @@ export const createYoursFixture = () => {
       if (input.last_time) lastTime = input.last_time;
       if (input.occasion_calendar !== undefined) occasionCalendar = input.occasion_calendar;
     }
-    if (input.action === 'place.save') return { result: { id: 'place-las-vegas', message: 'Place names saved.' } };
+    if (input.action === 'place.save' || input.action === 'place.exclude') {
+      let place = memoryPlaces.find(item => [item.name, ...item.aliases].includes(input.name));
+      if (!place) {
+        place = { key: `place-${++number}`, name: input.name, aliases: [] };
+        memoryPlaces.push(place);
+      }
+      if (input.action === 'place.save') {
+        place.aliases.push(...input.aliases);
+        return { result: { id: place.key, message: 'Place names saved.' } };
+      }
+      const id = `suppression-${++number}`;
+      suppressions.push({ id, kind: 'place', value: place.key, created_at: time });
+      return { result: { id, message: 'Exclusion saved.' } };
+    }
+    if (input.action === 'recall.class') {
+      const rate = recallRates.find(row => row.class_id === input.class_id)!;
+      rate.minimum_rate = input.minimum_rate;
+      rate.qualified = rate.scored >= 5 && rate.rate >= rate.minimum_rate;
+      return { result: { message: 'Minimum saved.' } };
+    }
     if (input.action === 'delivery.send_now') { const row = { at: time, mode: 'manual', state: 'sent', text: 'Lisbon trip · Passport expiry', delivered_to: ['in_app'] }; delivery = { ...delivery, last_run: row, last_sent: row }; }
-    if (input.action === 'asset.update' && failures-- > 0) return { error: { code: 'UNAVAILABLE', message: 'The fixture write is unavailable. Try again.' } };
+    if (input.action === 'asset.observation.record' && observationRace && !interruptedObservation) {
+      interruptedObservation = input.request_id;
+      const current = assets.get(input.id)!;
+      assets.set(input.id, { ...current, observations: { ...current.observations,
+        damage: { active: true, certainty: 'confirmed', source: 'owner', as_of: time + 3600000, evidence: [] } } });
+      return { error: observationRace === 'conflict' ? { code: 'resource_changed', message: 'Review the observation.' }
+        : { code: 'timeout', message: 'Missing reply' } };
+    }
+    if ((input.action === 'asset.update' || input.action === 'asset.edit' || input.action === 'asset.observation.record') && failures-- > 0) return { error: { code: 'UNAVAILABLE', message: 'The fixture write is unavailable. Try again.' } };
     if (input.action === 'asset.create') {
-      const id = `new-${++number}`; const preset = classes.find(preset => preset.id === input.class_id);
+      const id = input.input.idempotency_key && (input.class_id !== 'pursuit' || input.input.settings?.milestone === true)
+        ? workEntityIdFromIdempotencyKey('asset', input.input.idempotency_key)! : `new-${++number}`;
+      const message = input.class_id === 'pursuit' ? 'Pursuit added.' : 'Asset created.';
+      if (assets.has(id)) return { result: { id, message } };
+      const preset = classes.find(preset => preset.id === input.class_id);
       // The wire patch uses null to clear optional top-level facts. A stored
       // Asset omits those fields; null values inside its date map stay unknown.
       const facts = { ...Object.fromEntries(Object.entries(input.input).filter(([, value]) => value !== null)), name: input.input.name } as Partial<Asset> & { name: string };
-      assets.set(id, make(id, { ...(preset ? { dates: preset.fields.dates, rules: structuredClone(preset.rules), class_id: preset.id, audience: preset.audience }
+      assets.set(id, make(id, { source_extension_blob: { recued_asset_idempotency_key: input.input.idempotency_key },
+        ...(preset ? { dates: preset.fields.dates, rules: structuredClone(preset.rules), class_id: preset.id, audience: preset.audience }
         : input.class_id === 'pursuit' ? { class_id: 'pursuit' } : {}), ...facts }));
-      return { result: { id, message: 'Asset created.' } };
+      if (loseMilestone && input.input.settings?.milestone === true) {
+        loseMilestone = false; return { error: { code: 'timeout', message: 'Response timed out' } };
+      }
+      return { result: { id, message } };
     }
-    if (input.action === 'asset.update') {
+    if (input.action === 'asset.update' || input.action === 'asset.edit' || input.action === 'asset.observation.record') {
       // As on the server, null clears a fact the asset set itself.
+      const patch: import('@recued/contracts').AssetPatch = input.patch;
       const current = assets.get(input.id)!;
       // Another owner updates the document after this browser opened its asset
       // editor. The server merges attribute keys rather than replacing the map.
@@ -989,27 +1226,32 @@ export const createYoursFixture = () => {
       }
       const latest = assets.get(input.id)!;
       const automatic = { ...latest.automatic_updates };
-      for (const kind of ['readings', 'observations'] as const) for (const key of Object.keys(input.patch[kind] ?? {})) delete automatic[`${kind}.${key}`];
+      for (const kind of ['readings', 'observations'] as const) for (const key of Object.keys(patch[kind] ?? {})) delete automatic[`${kind}.${key}`];
       // Typed as an Asset throughout: a whole-object `as Asset` here hid that the
       // spread of an untyped copy supplied none of its fields (check:object-casts).
       const next: Asset = { ...latest }; const fields = next as unknown as Record<string, unknown>;
-      for (const [key, value] of Object.entries(input.patch)) if (value === null) delete fields[key]; else fields[key] = value;
-      assets.set(input.id, { ...next, dates: { ...latest.dates, ...input.patch.dates },
-        readings: { ...latest.readings, ...input.patch.readings }, observations: { ...latest.observations, ...input.patch.observations },
+      for (const [key, value] of Object.entries(patch)) if (value === null) delete fields[key]; else fields[key] = value;
+      assets.set(input.id, { ...next, dates: { ...latest.dates, ...patch.dates },
+        readings: { ...latest.readings, ...patch.readings }, observations: { ...latest.observations, ...patch.observations },
         field_sources: { ...latest.field_sources, ...Object.fromEntries(['readings', 'observations'].flatMap(kind =>
-          Object.keys(input.patch[kind as 'readings' | 'observations'] ?? {}).map(key => [`${kind}.${key}`, { kind: 'owner' as const, ref: 'owner', at: time, revision: `manual-${++factRevision}` }]))) },
+          Object.keys(patch[kind as 'readings' | 'observations'] ?? {}).map(key => [`${kind}.${key}`, { kind: 'owner' as const, ref: 'owner', at: time, revision: `manual-${++factRevision}` }]))) },
         automatic_updates: automatic,
-        attributes: { ...latest.attributes, ...input.patch.attributes }, settings: { ...latest.settings, ...input.patch.settings } });
+        attributes: { ...latest.attributes, ...patch.attributes }, settings: { ...latest.settings, ...patch.settings } });
       // Acknowledge only the submitted facts. Native tests prove the independent
       // clock/task projection; this UI fixture does not calculate those clocks.
       const summary = summaryRows.find(row => row.asset_id === input.id);
       if (summary) summary.missing = summary.missing.filter(fact => {
         const [kind, key] = fact.path.split('.');
-        if (kind === 'dates') return !input.patch.dates?.[key!];
-        if (kind === 'readings') return !input.patch.readings?.[key!];
-        const condition = input.patch.observations?.[key!];
+        if (kind === 'dates') return !patch.dates?.[key!];
+        if (kind === 'readings') return !patch.readings?.[key!];
+        const condition = patch.observations?.[key!];
         return !condition || condition.active && condition.certainty !== 'confirmed';
       });
+      if (input.action === 'asset.edit' && input.fact_field) {
+        savedFacts.add(input.request_id);
+        return { result: { id: input.id, fact_resolution: 'saved', message: 'Fact saved.' } };
+      }
+      return { result: { id: input.id, message: 'Asset updated.' } };
     } else if (input.action === 'asset.link') {
       const asset = assets.get(input.id); if (!asset) return { error: { code: 'bad_request', message: 'Asset not found' } };
       let parent = input.parent_id; const seen = new Set([asset.id]);
@@ -1019,25 +1261,78 @@ export const createYoursFixture = () => {
       }
       const next = { ...asset }; if (input.parent_id) next.belongs_to = input.parent_id; else delete next.belongs_to;
       assets.set(asset.id, next);
-    } else if (input.action === 'asset.same_thing') {
-      if (input.id === input.other_id || !assets.has(input.id) || !assets.has(input.other_id)) return { error: { code: 'bad_request', message: 'Choose two different assets' } };
-      for (const [left, right] of [[input.id, input.other_id], [input.other_id, input.id]]) {
-        const links = identityLinks.get(left!) ?? new Set<string>(); links.add(right!); identityLinks.set(left!, links);
+    } else if (input.action === 'asset.record_link') {
+      const { asset_id, other_id, operation } = input;
+      if (asset_id === other_id || !assets.has(asset_id) || !assets.has(other_id)) return { error: { code: 'bad_request', message: 'Choose two different assets' } };
+      for (const [left, right] of [[asset_id, other_id], [other_id, asset_id]] as const) {
+        const links = identityLinks.get(left) ?? new Set<string>();
+        if (operation === 'link') links.add(right);
+        else links.delete(right);
+        identityLinks.set(left, links);
       }
+      return { result: { id: asset_id, link_resolution: operation === 'link' ? 'linked' : 'removed', message: 'Change saved.' } };
     } else if (input.action === 'asset.delete') assets.delete(input.id);
-    else if (input.action === 'class.save') { const index = classes.findIndex(row => row.id === input.preset.id); if (input.create && index >= 0) throw new Error('This class id already exists. Choose a different id or edit the existing class.'); if (index < 0) classes.push(input.preset); else classes[index] = { ...input.preset, version: classes[index]!.version + 1 }; }
-    else if (input.action === 'class.delete') { const index = classes.findIndex(row => row.id === input.id); if (index >= 0) classes.splice(index, 1); }
+    else if (input.action === 'class.save') {
+      const index = classes.findIndex(row => row.id === input.preset.id);
+      const old = classes[index];
+      if (input.create && old) return { error: { code: 'bad_request', message: 'This class id already exists.' } };
+      if (input.create === false && (!old || old.version !== input.preset.version || old.owner_revision !== input.preset.owner_revision)) {
+        return { error: { code: 'bad_request', message: 'This class changed.' } };
+      }
+      const saved = { ...input.preset, version: (old?.version ?? 0) + 1, owner_revision: input.request_id,
+        owner_generation: old ? old.owner_generation : input.request_id };
+      if (old) classes[index] = saved; else classes.push(saved);
+      return { result: { id: saved.id, message: 'Class saved.' } };
+    } else if (input.action === 'class.delete') {
+      const index = classes.findIndex(row => row.id === input.id);
+      if (classes[index]?.version !== input.expected_version || classes[index]?.owner_revision !== input.expected_revision) {
+        return { error: { code: 'bad_request', message: 'This class changed.' } };
+      }
+      classes.splice(index, 1);
+    }
     else if (input.action === 'sphere.item') spherePlacements.set(JSON.stringify([input.ref.collection, input.ref.id]), { ...(input.sphere ? { sphere: input.sphere } : {}), reason: input.sphere ? 'placed by you' : 'unsorted', pinned: !!input.sphere, source: 'mail:personal' });
     else if (input.action === 'sphere.source') { if (input.sphere) sourceSpheres.set(input.source, input.sphere); else sourceSpheres.delete(input.source); }
-    else if (input.action === 'file.attach') { if (!fileLinks.some(row => row.from_id === input.asset_id && row.to_id === input.record_id)) fileLinks.push({ _id: `file-link-${++number}`, _collection: 'link', from_collection: 'asset', from_id: input.asset_id, to_collection: 'file', to_id: input.record_id, role: 'attachment', authored_by_recipe_id: 'owner', created_at: time }); }
+    else if (input.action === 'file.attach') {
+      if (selectedFile(input.record_id)?.selection_revision !== input.selection_revision) {
+        return { error: { code: 'file_selection_changed', message: 'Review the latest file.' } };
+      }
+      const existing = fileLinks.find(row => row.from_id === input.asset_id && row.to_id === input.record_id);
+      const id = existing?._id ?? `file-link-${++number}`;
+      if (!existing) fileLinks.push({ _id: id, _collection: 'link', from_collection: 'asset', from_id: input.asset_id,
+        to_collection: 'file', to_id: input.record_id, role: 'attachment', authored_by_recipe_id: 'owner', created_at: time });
+      return { result: { id, message: 'File attached by reference.' } };
+    }
     else if (input.action === 'file.details' || input.action === 'file.detach') {
       const current = assets.get(input.asset_id)!;
       const documents = { ...current.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE] as Record<string, unknown> | undefined };
+      if (attachmentChange === 'conflict') {
+        attachmentChange = null;
+        documents[input.record_id] = { purpose: 'Updated elsewhere', revision: 'Edition 2026' };
+        assets.set(current.id, { ...current, attributes: { ...current.attributes, [ASSET_DOCUMENT_DETAILS_ATTRIBUTE]: documents } });
+      }
+      if (JSON.stringify(input.expected_details) !== JSON.stringify(documents[input.record_id] ?? {})) {
+        return { error: { code: 'resource_changed', message: 'Review the attachment.' } };
+      }
       if (input.action === 'file.details') documents[input.record_id] = Object.fromEntries(Object.entries(input.details).filter(([, value]) => value?.trim()).map(([key, value]) => [key, value.trim()]));
       else { delete documents[input.record_id]; const index = fileLinks.findIndex(row => row._id === input.link_id); if (index >= 0) fileLinks.splice(index, 1); }
       assets.set(current.id, { ...current, attributes: { ...current.attributes, [ASSET_DOCUMENT_DETAILS_ATTRIBUTE]: documents } });
+      if (attachmentChange === 'offline') {
+        linkFailure = true;
+        attachmentChange = null;
+        return { error: { code: 'timeout', message: 'Save reply lost' } };
+      }
     }
     else if (input.action === 'class.apply') { const old = assets.get(input.asset_id)!; const preset = classes.find(preset => preset.id === input.class_id)!; assets.set(old.id, { ...old, class_id: preset.id, rules: structuredClone(preset.rules), dates: { ...preset.fields.dates, ...old.dates } }); }
+    else if (input.action === 'rule.edit' || input.action === 'rule.mute' || input.action === 'rule.delete') {
+      const old = assets.get(input.asset_id)!;
+      const rules = input.action === 'rule.delete' ? old.rules.filter(rule => rule.id !== input.rule_id)
+        : old.rules.map(rule => rule.id === input.rule_id ? { ...rule, pinned: true, ...(input.action === 'rule.edit' ? input.changes : { muted: input.muted }) } : rule);
+      assets.set(old.id, { ...old, rules });
+      if (input.action === 'rule.mute' && loseMute) {
+        loseMute = false;
+        return { error: { code: 'timeout', message: 'Response timed out' } };
+      }
+    }
     else if (input.action === 'rule.save') { const old = assets.get(input.asset_id)!; assets.set(old.id, { ...old, rules: [...old.rules.filter(rule => rule.id !== input.rule.id), input.rule] }); }
     else if (input.action === 'proposal.edit') { const proposal = proposals.get(input.id)!; proposals.set(input.id, { ...proposal,
       ...(input.title !== undefined ? { title: input.title } : {}), ...(input.payload ? { payload: input.payload } : {}) }); }
@@ -1128,7 +1423,54 @@ export const createYoursFixture = () => {
       if ((raw as YoursReadRequest).include_derived && !(raw as YoursReadRequest).episode_id) {
         (globalThis as { __yoursDerivedListReads?: number }).__yoursDerivedListReads = ((globalThis as { __yoursDerivedListReads?: number }).__yoursDerivedListReads ?? 0) + 1;
       }
+      if (competingParent && (raw as YoursReadRequest).asset_id === 'boiler-current' && (raw as YoursReadRequest).mark_shown === false) {
+        competingParent = false;
+        assets.set('boiler-current', { ...assets.get('boiler-current')!, belongs_to: 'zz-cabin' });
+      }
+      const copy = (raw as YoursReadRequest).attribute_reading_review;
+      if (copy) return { result: { ...snapshot(raw as YoursReadRequest), attribute_reading_review: {
+        request_id: copy.request_id, revision: 'reviewed', occupied: false, tasks: [],
+      } } };
+      const check = (raw as YoursReadRequest).observation_check;
+      if (check && observationRace) return { result: { ...snapshot(raw as YoursReadRequest), observation_check: {
+        request_id: check.request_id, saved: observationRace === 'saved' && check.request_id === interruptedObservation,
+      } } };
       return { result: snapshot(raw as YoursReadRequest) };
+    }
+    if (method === 'yours.asset.edit.review') {
+      const { id, patch, date_field, fact_field } = raw as import('@recued/contracts').YoursAssetEditRequest;
+      let item = assets.get(id)!;
+      const selected = date_field?.name ?? 'expires_on';
+      if (competingFact && fact_field?.name === 'cover') {
+        item = { ...item, attributes: { ...item.attributes, cover: 'Red' } };
+        assets.set(id, item);
+        competingFact = false;
+      }
+      if (competingDate && patch.dates?.[selected]) {
+        // A second tab writes a new record. The open editor keeps its original snapshot.
+        item = { ...item, dates: { ...item.dates, [selected]: '2028-01-07' } };
+        assets.set(id, item);
+        competingDate = false;
+      }
+      const parent = item.belongs_to && assets.get(item.belongs_to);
+      const inherited = parent && parent.audience || 'owner';
+      const current = item.audience ?? inherited;
+      const audience = patch.audience === undefined ? current : patch.audience ?? inherited;
+      // Rule clocks and linked records are covered by the native service tests.
+      const review: import('@recued/contracts').YoursAssetEditReview = { revision: 'fixture-edit', today: '2026-10-17', tasks: [],
+        ...(fact_field ? { fact_basis: assetFactBasis(effective(item), fact_field.group, fact_field.name) } : {}),
+        current: (date_field ? [date_field.name] : Object.keys(patch.dates ?? {})).map(field => ({ path: ['dates', field], value: item.dates[field] ?? null })),
+        destinations: householdTelegram ? ['Family on Telegram'] : [], audience,
+        expands_audience: audience === 'household' && current !== audience };
+      if ('belongs_to' in patch) {
+        const before = effective(item);
+        const after = effective({ ...item, belongs_to: patch.belongs_to ?? undefined });
+        review.audience = after.audience ?? 'owner';
+        review.expands_audience = review.audience === 'household' && current !== 'household';
+        review.parent_change = { asset: item, from: parent || null, to: patch.belongs_to ? assets.get(patch.belongs_to)! : null,
+          before: yoursParentSettings(before), after: yoursParentSettings(after), affected: [], kit_holds: [] };
+      }
+      return { result: { saved: false, review } };
     }
     if (method === 'yours.asset.service.review') return reviewService(raw as YoursAssetServiceCorrectionInput);
     if (appointmentDemo && method === 'yours.asset.service.appointments') {
@@ -1148,7 +1490,9 @@ export const createYoursFixture = () => {
     if (method === 'work_entity.upsert' && (raw as { kind?: string }).kind === 'task' && (raw as { pursuit_ids?: string[] }).pursuit_ids?.length) {
       const input = raw as { title: string; pursuit_ids: string[] };
       const task = { ...pursuitTask(`task-${String(pursuitTasks.length + 1)}`, input.title), pursuit_ids: input.pursuit_ids };
-      pursuitTasks.push(task); pursuitTaskWrites.push({ method, ...input });
+      pursuitTaskWrites.push({ method, ...input });
+      if (missTask) { missTask = false; return { error: { code: 'timeout', message: 'Response timed out' } }; }
+      pursuitTasks.push(task);
       return { result: { entity: { _kind: 'task', ...task } } };
     }
     if (method === 'work_entity.task.mark_done') {
@@ -1166,13 +1510,24 @@ export const createYoursFixture = () => {
       return { result: { entities, total: entities.length } };
     }
     if (demo && method === 'work_entity.source.list') return { result: { sources: [{ id: 'recued.commitment', top_tier_kind: 'commitment', source_kind: 'builtin', source_label: 'My commitments', write_capable: true, registered_at: time }] } };
-    if (method === 'contact.list') return { result: { contacts: [ana], total: 1 } };
-    if (lendingDemo && method === 'contact.search.local') {
+    // More contacts than the lists of Yours are made from: Mira is found by a search alone.
+    const manyContacts = new URLSearchParams(location.search).has('yours_many_contacts');
+    if (method === 'contact.list') return { result: manyContacts
+      ? { contacts: [ana, ...Array.from({ length: 199 }, (_, at) => ({ ...ana, contact_id: `guest-${at}`, email: `guest${at}@example.test`, name: `Guest ${at}` }))], total: 201 }
+      : { contacts: [ana], total: 1 } };
+    if ((lendingDemo || manyContacts || new URLSearchParams(location.search).has('episode_people')) && method === 'contact.search.local') {
       const query = (raw as { query?: string } | undefined)?.query?.toLowerCase();
       const contacts = query ? [ana, mira].filter(person => person.name!.toLowerCase().includes(query) || person.email.includes(query)) : [];
       return { result: { contacts, total: contacts.length } };
     }
-    if (demo && method === 'contact.get') return { result: { contact: ana } };
+    if (demo && method === 'contact.get') {
+      const id = (raw as { email: string }).email;
+      return { result: { contact: [ana, mira].find(row => row.email === id || row.contact_id === id) ?? null } };
+    }
+    if (method === 'link.forRecord' && linkFailure) {
+      linkFailure = false;
+      return { error: { code: 'unavailable', message: 'Could not read links' } };
+    }
     if (method === 'link.forRecord') return { result: { links: fileLinks.filter(row => row.from_id === (raw as { id: string }).id) } };
     // D-336 slice D — a thing's Relationships section: under `yours_claims`, two notes
     // whose claims name it, one by its record and one by its name; otherwise none, the
@@ -1233,7 +1588,8 @@ export const createYoursFixture = () => {
       if (args.selection_revision && args.selection_revision !== selected.selection_revision) {
         return { error: { code: 'resource_changed', message: 'The file changed. Review it again.' } };
       }
-      const content = selected.library_version_key === 'receipt-v2' ? 'Updated passport receipt' : 'Passport receipt';
+      const content = selected.library_version_key === 'receipt-v2' ? 'Updated passport receipt'
+        : selected.library_version_key === 'other' ? 'Old receipt' : 'Passport receipt';
       return { result: { record_id: selected.file_id, filename: selected.filename, mime_type: selected.mime_type, size_bytes: content.length,
         transient: false, can_download: false, selection_revision: selected.selection_revision,
         ...(args.metadata_only ? {} : { content: { kind: 'text', bytes_b64: btoa(content) } }) } };
@@ -1243,6 +1599,9 @@ export const createYoursFixture = () => {
       // §15.7 (2026-10-24) — as the server: Done alone does not renew the passport.
       if (method.endsWith('fulfill')) return { error: { code: 'bad_request', message: `“${commitment.statement}” is done once its new date is entered. Enter it under Yours → Due.` } };
       commitment.lifecycle_state = 'cancelled'; return { result: { entity: { ...commitment, _kind: 'commitment' } } };
+    }
+    if (method === 'work_entity.commitment.reopen') {
+      commitment.lifecycle_state = 'pending'; return { result: { entity: { ...commitment, _kind: 'commitment' }, days_corrected: ['2026-11-24'] } };
     }
     return null;
   };

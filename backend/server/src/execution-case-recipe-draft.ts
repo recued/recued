@@ -28,10 +28,17 @@
 import {
   KERNEL_OP_REGISTRY,
   RECIPE_DRAFT_CONFIRMATION,
+  isPackActionTool,
+  uncoveredOpDependencies,
   type ExecutionCaseLearnedEntry,
   type IngredientManifest,
   type RecipeDefinition,
 } from '@recued/contracts';
+
+import { RESERVED_STEP_IDS } from '@recued/recipes';
+
+import { packActionOp } from './recipe-draft-pack-actions.js';
+import { recipeOpReader } from './raw-op-tool-catalog.js';
 
 /** The `ai-generate` shape, so a draft routes through the SAME adapters, quota
  *  and slot resolution as every other AI call the owner pays for. Nothing here
@@ -114,8 +121,12 @@ export const RECIPE_AUTHORING_SHAPE_BRIEF = [
   // either — they are one decision in two files.
   'You are writing ONE Recued recipe as JSON.',
   'Return the recipe object itself as your entire answer.',
+  // ⚠ `ai-extract`'s own instruction is to set a field it does not find to null
+  // and to invent nothing. Taken at its word, that is a recipe of seven nulls:
+  // 2026-12-25, see internal design notes.
+  'There is no recipe in this text to find: you WRITE every field of it, and none of them is null.',
   '',
-  '⛔ THE POINT OF A RECIPE IS TO BE RUN AGAIN. It is not a transcript of what',
+  'THE POINT OF A RECIPE IS TO BE RUN AGAIN. It is not a transcript of what',
   'happened once; it is the reusable version of it. So parameterise anything',
   'the owner would reasonably need to change between runs — a recipient, a',
   'folder, a search term, a date range, a threshold — and leave literal only',
@@ -151,10 +162,19 @@ export const RECIPE_AUTHORING_SHAPE_BRIEF = [
   '}',
   '',
   'Rules:',
+  // ⚠ The names after "→" since 2026-12-25 (D-428 §5.3). Until then no op said
+  // what it answers with, so the model guessed ("{{step.mails.result}}" of an op
+  // that answers "matches"), and such a read is empty on every run.
   '- Steps run IN ORDER. A later step reads an earlier one as',
-  '  "{{step.<earlier_id>.<field>}}".',
+  '  "{{step.<earlier_id>.<field>}}". An op answers with the fields named after',
+  '  "→" in the list below, and with no others. A place in a list takes a dot',
+  '  too: "{{step.<id>.<list>.0.<field>}}", never "[0]".',
+  `- A step's id is a word of your own, but none of these: ${[...RESERVED_STEP_IDS].filter((id) => /^[a-z]+$/u.test(id) && !(id in Object.prototype) && id !== 'prototype').join(', ')}.`,
+  '- To do a step once for each item of a list, give the step',
+  '  "foreach": "{{step.<id>.<list>}}" and read the item as "{{item}}" or',
+  '  "{{item.<field>}}" in its args.',
   '- Every parameter is a VARIABLE, referenced as "{{config.<name>}}".',
-  '  ⛔ Never carry a specific value across from the one run you were shown.',
+  '  Never carry a specific value across from the one run you were shown.',
   '  It happened once; that does not make it the owner\'s standing choice.',
   '- Use ONLY op ids from the list below. Do not invent one, and do not use a',
   '  chat tool name as an op.',
@@ -174,15 +194,26 @@ export const RECIPE_AUTHORING_SHAPE_BRIEF = [
   // a presentation choice the owner makes in the Kitchen, not something to
   // infer from one past turn.
   '- Leave "output": { "render": [] } EMPTY. Do not put strings in it.',
+  // ⚠ Every draft that ended in an email of a finished file attached its path (8 of
+  // 8, 2026-12-25), and a send takes file records alone. Its op's line says neither.
+  '- An email attaches STORED files, never a path: take "attachments" from a',
+  '  core.mail.file-compose step, which wants the stored file\'s id. A file that',
+  '  an app saved in a connected folder is a stored file: find its id with',
+  '  core.storage.file.list.',
+  // ⚠ An op's line names its args and no type. 5 of 101 drafts gave "llm.fields" an object,
+  // or made up a "llm.model_hint" ("balanced"), and a run refuses both (2026-12-25).
+  '- In an AI step, "llm.fields", "llm.categories" and "llm.criteria" are lists of',
+  '  names, such as ["total", "due_date"]; what each one is goes in "llm.context".',
+  '  Leave "llm.model_hint" out.',
   '- A variable is required by default. Add "optional": true to make one',
   '  skippable. There is no "required" field — do not write one.',
   // ⚠ D-221 Records. The op list below carries arg KEYS with values nulled, so a
   // model sees `expected_version: null` and nothing that says what belongs
   // there. Reading only the schema, the obvious move is to echo the row's own
-  // `_record.version` — which is WRONG in a way nothing catches: the store's
-  // check is three-way (row version AND the namespace's ready version), so an
-  // echo agrees with itself and cannot catch the case the assertion exists for,
-  // a queued v1 run waking after a v2 upgrade. This is judgment a schema cannot
+  // `_record.version` — which is WRONG in a way nothing catches: the number says
+  // which version the recipe was written for, and the store stops the recipe
+  // once an update has changed those records (`records/kinds-since.ts`). An echo
+  // agrees with itself, so nothing ever would. This is judgment a schema cannot
   // carry, which is exactly the category this brief owns. (The author of THIS
   // comment made the same mistake from the same information.)
   '- If an op takes "expected_version" and "expected_revision" (a Records',
@@ -196,7 +227,11 @@ export const RECIPE_AUTHORING_SHAPE_BRIEF = [
   '  is not replay-safe.',
 ].join('\n');
 
-const firstSentence = (text: string): string => {
+/** What `ai-extract` declares as its answer: the fields its caller names, whatever they are. */
+const FIELDS_ASKED_FOR = 'dynamic_fields_per_llm_fields_input';
+
+/** An op's line says the first sentence of what it does. */
+export const firstSentence = (text: string): string => {
   const flat = text.replace(/\s+/gu, ' ').trim();
   const stop = flat.search(/\.\s/u);
   const cut = stop > 0 ? flat.slice(0, stop + 1) : flat;
@@ -205,11 +240,11 @@ const firstSentence = (text: string): string => {
     : cut;
 };
 
-/** ⛔ DERIVED, never a list. The ops a server has are a fact about that server —
- *  its kernel registry plus whatever packs the owner installed — and a model
- *  told about an op that is not there authors a recipe that cannot run. The
- *  input keys come from the same manifest the dispatcher reads, so the argument
- *  names cannot drift from what the op accepts. */
+/** ⛔ DERIVED, never a list. The ops a server has are a fact about that server,
+ *  and a model told about an op that is not there authors a recipe that cannot
+ *  run. The input keys come from the same manifest the dispatcher reads, so the
+ *  argument names cannot drift from what the op accepts. These are Recued's own;
+ *  the packs' are `packActionsForDraft`. */
 export const buildRecipeAuthoringVocabulary = (
   manifests: readonly IngredientManifest[],
   ops: readonly { op: string; backing_slug?: string; risk: string }[] =
@@ -225,9 +260,12 @@ export const buildRecipeAuthoringVocabulary = (
     const manifest = bySlug.get(entry.backing_slug);
     if (!manifest) continue;
     const args = Object.keys(manifest.input ?? {}).join(', ');
+    const answer = Object.entries(manifest.output ?? {})
+      .map(([field, from]) => (from === FIELDS_ASKED_FOR ? 'each field you asked for, by its name' : field)).join(', ');
     lines.push(
       `- ${entry.op} (${entry.risk})`
       + `${args ? ` args: ${args}` : ''}`
+      + `${answer ? ` → ${answer}` : ''}`
       + ` — ${firstSentence(manifest.description ?? '')}`,
     );
   }
@@ -258,6 +296,8 @@ export interface RecipeDraftPromptInput {
   recipes: ReadonlyArray<{ recipe_id: string; json: string }>;
   ownerPrompt: string;
   vocabulary: string;
+  /** D-428 §5.3 — the actions of the packs this work used or the owner names (`packActionsForDraft`). */
+  packActions?: string;
   /** D-219 — the draft being REFINED, as the owner currently has it in the
    *  Kitchen (their hand edits included), for a second pass.
    *
@@ -272,11 +312,13 @@ export const buildRecipeDraftPrompt = (
   input: RecipeDraftPromptInput,
 ): string => {
   const flow = input.entry.flows[0];
+  const packActions = (flow?.tools_that_may_be_needed ?? []).flatMap((tool) => packActionOp(tool) ?? []);
   return [
     RECIPE_AUTHORING_SHAPE_BRIEF,
     '',
     'Available ops:',
     input.vocabulary,
+    ...(input.packActions ? ['', input.packActions] : []),
     ...(input.recipes.length > 0
       ? [
           '',
@@ -310,8 +352,8 @@ export const buildRecipeDraftPrompt = (
           // order encodes a step dependency the run never had, in an artifact
           // the owner keeps. The ops are the durable fact; the order is for the
           // authoring model to derive from the request.
-          `- Recued's answer involved these ops: ${
-            flow.tools_that_may_be_needed.join(', ')}`,
+          `- Recued's answer involved these ops: ${[
+            ...flow.tools_that_may_be_needed.filter((tool) => !isPackActionTool(tool)), ...packActions].join(', ')}`,
           '  (listed, not sequenced — the order they ran in was not recorded)',
           `- afterwards: ${flow.outcome.join(' ')}`,
         ]
@@ -321,17 +363,20 @@ export const buildRecipeDraftPrompt = (
     // server to classify polarity — it needs to be told the request is the
     // goal and the route is only evidence. Covers correction / undo / failed
     // check as well as outright rejection.
-    '⛔ THE REQUEST IS THE GOAL — NOT THE ROUTE. If "afterwards" says the owner'
+    'THE REQUEST IS THE GOAL — NOT THE ROUTE. If "afterwards" says the owner'
     + ' rejected, corrected or undid that result, or that a check found it had'
     + ' not worked, then that route is what NOT to repeat: write the recipe that'
     + ' achieves what they ASKED for, and do not reproduce the steps that'
     + ' failed. The route is only EVIDENCE; it is worth following only when the'
     + ' outcome was positive.',
     '',
-    '⛔ Those are CHAT TOOL names, not op ids, and they are NOT the steps to'
+    'Those are CHAT TOOL names, not op ids, and they are NOT the steps to'
     + ' write. They tell you what the owner was trying to achieve. Choose ops'
     + ' from the list above that achieve what the REQUEST asked for — the op'
-    + ' that merely looks similarly named is often a narrower operation.',
+    + ' that merely looks similarly named is often a narrower operation.'
+    // A pack's action is called by the same id in a chat and in a recipe.
+    + (packActions.length > 0 ? ` The exception: ${packActions.join(', ')}. ${packActions.length === 1 ? 'That is an op id'
+      : 'Those are op ids'}, from the packs' actions above, and a step can use ${packActions.length === 1 ? 'it' : 'them'} as written.` : ''),
     '',
     // ⛔ A REFINEMENT PASS IS A REVISION, NOT A FRESH ATTEMPT. Without this the
     // second call re-derives from the same evidence and the owner's correction
@@ -486,6 +531,8 @@ export const DRAFT_ALLOWED_FIELDS = [
   'prefetch_steps',
   'steps',
   'output',
+  // Written here from the steps, whatever the model gave (`withItsPacks`).
+  'depends_on',
 ] as const;
 
 export const stripDraftAutomation = (
@@ -500,6 +547,12 @@ export const stripDraftAutomation = (
   // the model returned.
   removed.sort();
   return { recipe: row as unknown as RecipeDefinition, removed };
+};
+
+/** The packs its steps use, which the recipe has to say (`depends_on`): Kitchen warns of one that does not. */
+const withItsPacks = ({ depends_on: _given, ...recipe }: RecipeDefinition): RecipeDefinition => {
+  const packs = uncoveredOpDependencies(recipeOpReader()({ steps: [...(recipe.prefetch_steps ?? []), ...recipe.steps] }), []);
+  return { ...recipe, ...(packs.length > 0 ? { depends_on: packs } : {}) };
 };
 
 /** Models wrap JSON in prose, fences, or both. Extract the outermost object
@@ -601,6 +654,13 @@ export interface CaseRecipeDraftDeps extends RecipeDraftDeps {
     ref: { recipe_id: string; recipe_hash: string },
   ): string | undefined;
   vocabulary(): string;
+  /** D-428 §5.3 — the actions of the packs this work used or the owner names, as the model is told them. */
+  packActions?(work: {
+    tools: readonly string[];
+    ran: ReadonlyArray<{ recipe_id: string; recipe_hash: string }>;
+    previousRecipe?: unknown;
+    instruction: string;
+  }): string;
 }
 
 export type CaseRecipeDraftOutcome =
@@ -639,7 +699,7 @@ export const draftRecipeForCase = async (
         prompt: origin.root_request,
       })
     // No origin means no session to establish the aliasing against. Same
-    // direction as a failed harvest: draft from shape, never from raw text.
+    // direction as a failed read: draft from shape, never from raw text.
     : { prompt: '', aliased: false };
   const recipes = (origin?.recipes ?? []).flatMap((ref) => {
     // ⛔ SHAPE ONLY, and only when it is still the recipe that RAN. `loadRecipe`
@@ -669,13 +729,19 @@ export const draftRecipeForCase = async (
         })()
       : {}),
     vocabulary: deps.vocabulary(),
+    ...(deps.packActions ? { packActions: deps.packActions({
+      tools: entry.flows[0]?.tools_that_may_be_needed ?? [],
+      ran: origin?.recipes ?? [],
+      ...(input.previousRecipe !== undefined ? { previousRecipe: input.previousRecipe } : {}),
+      instruction: input.ownerPrompt.slice(0, RECIPE_DRAFT_MAX_INSTRUCTION),
+    }) } : {}),
   });
   if (!result.ok) return result;
   // ⛔ Arming is never inherited from a machine-written draft.
   const stripped = stripDraftAutomation(result.recipe);
   return {
     ...result,
-    recipe: stripped.recipe,
+    recipe: withItsPacks(stripped.recipe),
     issues: stripped.removed.length > 0
       ? [
           ...result.issues,

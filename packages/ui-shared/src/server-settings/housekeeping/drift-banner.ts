@@ -23,6 +23,7 @@
  *
  *  Spec: D-133 §A.7. */
 
+import { jobName } from './job-name.js';
 import { e } from '../../template.js';
 import { button } from '../../primitives/button.js';
 import { inlineError } from '../../primitives/message.js';
@@ -68,7 +69,7 @@ const SEVERITY_COPY: Record<Exclude<DriftSeverity, 'none'>, string> = {
   significant: 'has drifted significantly',
 };
 
-const isBannerEligible = (signal: ConfidenceDriftSignal, writing: boolean): boolean => {
+export const isDriftAlertVisible = (signal: ConfidenceDriftSignal, writing: boolean): boolean => {
   if (signal.severity === 'none') return false;
   if (signal.dismissed_at !== undefined && !writing) return false;
   return true;
@@ -89,16 +90,17 @@ const renderOne = (
          data-severity="${e(sev)}">
       <div class="housekeeping-drift-banner-body">
         <p class="housekeeping-drift-banner-headline">
-          Confidence on <code>${e(signal.source_topic)}</code> ${e(SEVERITY_COPY[sev])}${e(driftMagnitude(signal))}.
+          Confidence on <span>${e(jobName(signal.source_topic))}</span> ${e(SEVERITY_COPY[sev])}${e(driftMagnitude(signal))}.
         </p>
         <p class="housekeeping-drift-banner-meta">
-          This often signals a model swap or input-distribution shift.
+          The model or the data it reads may have changed.
         </p>
       </div>
       ${errorBlock}
       <div class="housekeeping-drift-banner-actions">
         ${button({
           label: writing ? 'Dismissing…' : 'Dismiss',
+          ariaLabel: `${writing ? 'Dismissing' : 'Dismiss'} confidence drift for ${jobName(signal.source_topic)}`,
           variant: 'secondary',
           size: 'sm',
           action: 'housekeeping-drift-dismiss',
@@ -108,6 +110,7 @@ const renderOne = (
         })}
         ${button({
           label: 'Review',
+          ariaLabel: `Review confidence drift for ${jobName(signal.source_topic)}`,
           variant: 'primary',
           size: 'sm',
           action: 'housekeeping-drift-review',
@@ -124,7 +127,7 @@ export const renderHousekeepingDriftBanner = (
   props: HousekeepingDriftBannerProps,
 ): string => {
   const eligible = Object.values(props.signals).filter((signal) =>
-    isBannerEligible(signal, props.writing[signal.source_topic] ?? false));
+    isDriftAlertVisible(signal, props.writing[signal.source_topic] ?? false));
   if (eligible.length === 0) return '';
   return `
     <section class="housekeeping-drift-banners" aria-label="Drift alerts">

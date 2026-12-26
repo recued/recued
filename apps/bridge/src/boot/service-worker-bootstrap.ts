@@ -70,6 +70,7 @@ import {
   type BridgeFromBridgeWireEnvelope,
   type BridgeResult,
   type BridgeWireEnvelope,
+  type ServerPendingAsk,
   type ServerToBridgeNotification,
 } from '@recued/contracts';
 import {
@@ -152,6 +153,7 @@ import {
 } from '../realtime/subscriber.js';
 import {
   createBridgeBusBuffer,
+  type BridgeBusApproval,
   type BridgeBusBuffer,
   BRIDGE_BUS_BUFFER_CAP,
 } from '../realtime/bus-buffer.js';
@@ -189,6 +191,23 @@ export interface BridgeSwLifecycle {
   skipWaiting(): Promise<void> | void;
   claim(): Promise<unknown>;
 }
+
+const panelApproval = (a: ServerPendingAsk): BridgeBusApproval => ({
+  ask_id: a.ask_id,
+  ...(a.title !== undefined ? { title: a.title } : {}),
+  text: a.text,
+  options: a.options.map((o) => ({ id: o.id, label: o.label })),
+  created_at: a.created_at,
+  // ⛔ AN ENUMERATING COPIER — a field not named here never reaches the
+  // Bridge card. `link_url` had been missing since § 234.3 shipped.
+  ...(a.link_url !== undefined ? { link_url: a.link_url } : {}),
+  ...(a.note_prompt !== undefined ? { note_prompt: a.note_prompt } : {}),
+  ...(a.body !== undefined ? { body: a.body } : {}),
+  ...(a.resource_review ? { resource_review: a.resource_review } : {}),
+  ...(a.typed_from !== undefined ? { typed_from: a.typed_from } : {}),
+  ...(a.email_code !== undefined ? { email_code: a.email_code } : {}),
+  ...(a.owner_review ? { owner_review: a.owner_review } : {}),
+});
 
 /** All collaborators the SW composition needs. Production builds these
  *  from `globalThis.chrome` + `globalThis.crypto.subtle`; tests inject
@@ -795,6 +814,15 @@ export const bootBridgeServiceWorker = async (
   // single-flight seed guard above; only the newest seed's result is
   // applied so a slow stale fetch can't overwrite a newer one.
   let seedGeneration = 0;
+  // A full history read and the panel's smaller ask read can finish in either
+  // order. Keep the newest completed list, including intervening live changes.
+  let askReadSeq = 0;
+  let appliedAskSeq = 0;
+  const panelApprovals = (seq: number, asks: readonly ServerPendingAsk[]) => {
+    if (seq < appliedAskSeq) return busBuffer.snapshot().approvals;
+    appliedAskSeq = seq;
+    return asks.map(panelApproval);
+  };
 
   // D-169 P2 Slice 4 (live-mode propagation) — push a one-shot
   // `bridge-mode-invalidated` signal to the (possibly open) side panel.
@@ -877,7 +905,7 @@ export const bootBridgeServiceWorker = async (
   //    session's messages are routed here too, which is why this runs
   //    before the pair state is read.
   deps.chromeRuntimeOnMessage.addListener((message, sender, sendResponse) => {
-    const typed = message as { type?: unknown } | null | undefined;
+    const typed = message as { type?: unknown; refreshAsks?: boolean } | null | undefined;
     if (typed && typed.type === 'recued.bridge.inspect') {
       void inspectState().catch(() => null).then((snapshot) => {
         try { sendResponse(snapshot); } catch { /* The panel may have closed. */ }
@@ -974,7 +1002,18 @@ export const bootBridgeServiceWorker = async (
     // (empty) snapshot regardless of pair state — the side panel only
     // polls when paired, and an empty snapshot pre-pair is harmless.
     if (typed && typed.type === 'recued.bridge.side-panel.fetch-frames') {
-      sendResponse({ ok: true, ...busBuffer.snapshot() });
+      const conn = rpcConnForSidePanel;
+      const snapshot = () => sendResponse({ ok: true, ...busBuffer.snapshot() });
+      if (typed.refreshAsks && conn) {
+        // Owner-prepared reviews do not raise bus events. Read just the asks,
+        // keeping any newer seed, live ask, close or pairing change.
+        const seq = ++askReadSeq;
+        void conn.call('notification.pending_asks').then(({ asks }) => {
+          if (conn === rpcConnForSidePanel) {
+            busBuffer.seed({ ...busBuffer.snapshot(), approvals: panelApprovals(seq, asks) });
+          }
+        }).then(snapshot, snapshot);
+      } else snapshot();
       return true;
     }
     // D-169 P2 Slice 2 — side-panel mount-time historical fetch (spec
@@ -1632,6 +1671,11 @@ export const bootBridgeServiceWorker = async (
     const broadcastSubscriber = createBridgeBroadcastSubscriber();
     broadcastSubscriber.onAny((event) => {
       busBuffer.apply(event);
+      if (event.kind === 'notification.ask_closed' || (event.kind === 'notification.ask' && !event.reminder)) {
+        appliedAskSeq = ++askReadSeq;
+      }
+      // D-423 P3c — a live frame never carries the sign-in code an ask offers to type: the list read again does.
+      if (event.kind === 'notification.ask' && event.reminder !== true) void fetchAndSeedHistory?.();
       // D-169 P2 Slice 4 — a per-bridge mode change isn't a renderable frame
       // (the buffer ignores it), so instead push the side panel to re-read
       // its own mode. Folded into the single accumulator listener (rather
@@ -1700,6 +1744,7 @@ export const bootBridgeServiceWorker = async (
       // fetch that resolves later sees `gen !== seedGeneration` and drops
       // its result rather than clobbering the newer authoritative slice.
       const gen = ++seedGeneration;
+      const seq = ++askReadSeq;
       try {
         const [exec, notif, asks] = await Promise.all([
           rpcConn.call('execution.recent', { limit: BRIDGE_BUS_BUFFER_CAP }),
@@ -1729,19 +1774,7 @@ export const bootBridgeServiceWorker = async (
             text: n.text,
             fired_at: n.fired_at,
           })),
-          approvals: asks.asks.map((a) => ({
-            ask_id: a.ask_id,
-            ...(a.title !== undefined ? { title: a.title } : {}),
-            text: a.text,
-            options: a.options.map((o) => ({ id: o.id, label: o.label })),
-            created_at: a.created_at,
-            // ⛔ AN ENUMERATING COPIER — a field not named here never reaches the
-            // Bridge card. `link_url` had been missing since § 234.3 shipped.
-            ...(a.link_url !== undefined ? { link_url: a.link_url } : {}),
-            ...(a.note_prompt !== undefined ? { note_prompt: a.note_prompt } : {}),
-            ...(a.body !== undefined ? { body: a.body } : {}),
-            ...(a.resource_review ? { resource_review: a.resource_review } : {}),
-          })),
+          approvals: panelApprovals(seq, asks.asks),
         });
       } catch (err) {
         console.warn(

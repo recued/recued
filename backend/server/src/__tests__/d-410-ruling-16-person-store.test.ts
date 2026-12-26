@@ -6,8 +6,10 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { OwnerCheckPersonHold } from '@recued/contracts';
 
-import { createOwnerCheckPersonAnswers } from '../owner-check-person-answers.js';
-import { createOwnerCheckPersonAskStore, personWaitOf, type OwnerCheckPersonAsk } from '../storage/owner-check-person-store.js';
+import { colleagueWroteBackNotice, createOwnerCheckPersonAnswers, type OwnerCheckPersonNotice } from '../owner-check-person-answers.js';
+import {
+  createOwnerCheckPersonAskStore, personAskWaitsUntil, personWaitOf, type OwnerCheckPersonAsk,
+} from '../storage/owner-check-person-store.js';
 
 const HOUR = 3_600_000;
 const dbs: Database.Database[] = [];
@@ -179,6 +181,160 @@ describe('D-410 ruling 16, part 5c-2 — the ask as it is emailed', () => {
     const store = createOwnerCheckPersonAskStore(db, { now: () => 1_000 * HOUR });
     expect(store.get('person-ask-old')).toMatchObject({ state: 'pending', details: [], delivered: [] });
     expect(store.hold(at()).details).toEqual(HOLD.details);
+  });
+});
+
+describe('2026-12-25 — a colleague who wrote back is no silence', () => {
+  const question = (at_ms: number) => ({ by: 'boss@acme.test', at: at_ms, text: 'Why 400? The contract says 350.' });
+
+  it('their own words leave the ask with no time limit: it still waits days later, and takes their answer', () => {
+    const { store, clock } = fresh();
+    const ask = store.hold(at());
+    expect(personAskWaitsUntil(ask)).toBe(ask.expires_at);
+    clock.now += HOUR;
+    const wrote = clock.now;
+    expect(store.noteUnreadReply(ask.ask_id, question(wrote))).toBe(true);
+    expect(store.get(ask.ask_id)?.wrote_back_at).toBe(wrote);
+    expect(personWaitOf(store.get(ask.ask_id)!)).toMatchObject({ wrote_back_at: wrote, expires_at: ask.expires_at });
+    expect(personAskWaitsUntil(store.get(ask.ask_id)!)).toBeUndefined();
+    // Another message of theirs is kept; since when it has no limit stays.
+    clock.now += HOUR;
+    expect(store.noteUnreadReply(ask.ask_id, { ...question(clock.now), text: 'And who is Ana?' })).toBe(true);
+    expect(store.get(ask.ask_id)).toMatchObject({ wrote_back_at: wrote, unread_reply: { text: 'And who is Ana?' } });
+    // Far past the check's hours: not expired, still listed, found for its run, and held again as the same ask.
+    clock.now += 100 * HOUR;
+    expect(store.expireDue()).toEqual([]);
+    expect(store.answerFor(KEY)).toEqual({ state: 'pending', ask_id: ask.ask_id });
+    expect(store.waiting().map((row) => row.ask_id)).toEqual([ask.ask_id]);
+    expect(store.waitingFor('run_1')?.ask_id).toBe(ask.ask_id);
+    expect(store.hold(at('cp_2'))).toMatchObject({ ask_id: ask.ask_id, checkpoint_id: 'cp_2', wrote_back_at: wrote });
+    expect(store.answer({ ask_id: ask.ask_id, by: 'boss@acme.test', answer: 'yes' })).toMatchObject({ kind: 'answered' });
+    expect(store.answerFor(KEY)).toMatchObject({ state: 'yes', by: 'boss@acme.test' });
+  });
+
+  it('an automatic reply is only kept: the time limit stands, and it never takes the place of their words', () => {
+    const { store, clock } = fresh();
+    const away = { by: 'boss@acme.test', at: clock.now, text: 'I am away until Monday.' };
+    const ask = store.hold(at());
+    expect(store.noteUnreadReply(ask.ask_id, away, { automatic: true })).toBe(true);
+    expect(store.get(ask.ask_id)?.unread_reply).toEqual(away);
+    expect(store.get(ask.ask_id)?.wrote_back_at).toBeUndefined();
+    // Their own words, then the machine's: theirs stay.
+    const asked = store.hold({ ...at('cp_2'), action: 'run_2|x' });
+    expect(store.noteUnreadReply(asked.ask_id, question(clock.now))).toBe(true);
+    expect(store.noteUnreadReply(asked.ask_id, { ...away, at: clock.now + 1 }, { automatic: true })).toBe(false);
+    expect(store.get(asked.ask_id)?.unread_reply).toEqual(question(clock.now));
+    clock.now += 24 * HOUR;
+    expect(store.expireDue().map((row) => row.ask_id)).toEqual([ask.ask_id]);
+  });
+
+  it('a reply after the time ran out changes nothing, the sweep\'s own minute included', () => {
+    const { store, clock } = fresh();
+    const ask = store.hold(at());
+    clock.now += 24 * HOUR;
+    expect(store.noteUnreadReply(ask.ask_id, question(clock.now))).toBe(false);
+    expect(store.get(ask.ask_id)?.wrote_back_at).toBeUndefined();
+    expect(store.expireDue().map((row) => row.ask_id)).toEqual([ask.ask_id]);
+    expect(store.noteUnreadReply(ask.ask_id, question(clock.now))).toBe(false);
+  });
+
+  it('a practice keeps its time limit, as it holds nothing', () => {
+    const { store, clock } = fresh();
+    const [practice] = store.startTest({ ...HOLD, from: ['boss@acme.test'], definition_hash: 'd1' });
+    expect(store.noteUnreadReply(practice!.ask_id, question(clock.now))).toBe(true);
+    expect(store.get(practice!.ask_id)).toMatchObject({ kind: 'test', unread_reply: question(clock.now) });
+    expect(store.get(practice!.ask_id)?.wrote_back_at).toBeUndefined();
+    clock.now += 24 * HOUR;
+    expect(store.expireDue().map((row) => row.ask_id)).toEqual([practice!.ask_id]);
+  });
+
+  it('an address no email reaches is not tried for ever: that stays bound to the first time limit', () => {
+    const { store, clock } = fresh();
+    const ask = store.hold(at());
+    store.markDelivered(ask.ask_id, 'boss@acme.test');
+    store.noteUnreadReply(ask.ask_id, question(clock.now));
+    clock.now += HOUR;
+    expect(store.toDeliver(clock.now).map((row) => row.ask_id)).toEqual([ask.ask_id]);
+    clock.now += 23 * HOUR;
+    expect(store.toDeliver(clock.now)).toEqual([]);
+    expect(store.waiting()).toHaveLength(1);
+  });
+
+  it('the owner can remind them at once when they wrote since the last email, then again once an hour', () => {
+    const { store, clock } = fresh();
+    const ask = store.hold(at());
+    store.markDelivered(ask.ask_id, 'boss@acme.test');
+    clock.now += 60_000;
+    expect(store.noteReminder(ask.ask_id, HOUR)).toMatchObject({ kind: 'too_soon' });
+    // A machine's reply is no word of theirs.
+    store.noteUnreadReply(ask.ask_id, { by: 'boss@acme.test', at: clock.now, text: 'Away' }, { automatic: true });
+    expect(store.noteReminder(ask.ask_id, HOUR)).toMatchObject({ kind: 'too_soon' });
+    store.noteUnreadReply(ask.ask_id, question(clock.now));
+    clock.now += 60_000;
+    expect(store.noteReminder(ask.ask_id, HOUR)).toMatchObject({ kind: 'noted', at: clock.now });
+    clock.now += 60_000;
+    expect(store.noteReminder(ask.ask_id, HOUR)).toEqual({ kind: 'too_soon', next_at: clock.now - 60_000 + HOUR });
+    // And days later, as it still waits.
+    clock.now += 72 * HOUR;
+    expect(store.noteReminder(ask.ask_id, HOUR)).toMatchObject({ kind: 'noted' });
+  });
+
+  it('a table made before gains its column, and an ask open at the update keeps the time limit it was asked with', () => {
+    const { db, store: before, clock } = fresh();
+    const ask = before.hold(at());
+    before.noteUnreadReply(ask.ask_id, question(clock.now), { automatic: true });
+    db.exec('ALTER TABLE owner_check_person_asks DROP COLUMN wrote_back_at');
+    const store = createOwnerCheckPersonAskStore(db, { now: () => clock.now });
+    expect(store.get(ask.ask_id)).toMatchObject({ state: 'pending', unread_reply: question(clock.now) });
+    const other = store.hold({ ...at('cp_2'), action: 'run_2|x' });
+    expect(store.noteUnreadReply(other.ask_id, question(clock.now))).toBe(true);
+    clock.now += 24 * HOUR;
+    expect(store.expireDue().map((row) => row.ask_id)).toEqual([ask.ask_id]);
+  });
+
+  it('the owner is told their words at once, each time; a practice\'s and a machine\'s are not told, and a notice that fails loses nothing', async () => {
+    const { store, clock } = fresh();
+    const told: OwnerCheckPersonNotice[] = [];
+    const answers = createOwnerCheckPersonAnswers({ store, now: () => clock.now, continueHold: async () => ({ kind: 'resumed' }),
+      tellOwner: (notice) => { told.push(notice); if (told.length === 2) throw new Error('no channel'); } });
+    const ask = store.hold(at());
+    const [practice] = store.startTest({ ...HOLD, from: ['boss@acme.test'], definition_hash: 'd1' });
+    const reply = { by: 'boss@acme.test', text: 'Why 400?' };
+    expect(answers.unread({ ask_id: practice!.ask_id, ...reply })).toBe(true);
+    expect(answers.unread({ ask_id: ask.ask_id, by: 'boss@acme.test', text: 'Away', automatic: true })).toBe(true);
+    expect(told).toEqual([]);
+    expect(answers.unread({ ask_id: ask.ask_id, ...reply })).toBe(true);
+    expect(told).toEqual([{ ask_id: ask.ask_id, message: colleagueWroteBackNotice(store.get(ask.ask_id)!) }]);
+    expect(told[0]!.message.text).toContain('“Why 400?”');
+    expect(answers.unread({ ask_id: ask.ask_id, ...reply, text: 'Still there?' })).toBe(true);
+    await Promise.resolve();
+    expect(told).toHaveLength(2);
+    expect(store.get(ask.ask_id)?.unread_reply?.text).toBe('Still there?');
+    // An ask that is closed: nothing kept, nobody told.
+    store.answer({ ask_id: ask.ask_id, by: 'boss@acme.test', answer: 'no' });
+    expect(answers.unread({ ask_id: ask.ask_id, ...reply })).toBe(false);
+    expect(told).toHaveLength(2);
+  });
+
+  it('the notice quotes them, names the action in words without the operation or the account, and says what can happen now', () => {
+    const notice = colleagueWroteBackNotice({ from: ['boss@acme.test'], details: [
+      { label: 'What', value: 'Pay out: acme/payouts.pay, in Payouts' }, { label: 'To', value: 'acct_ana' },
+      { label: 'Amount', value: '125.00 USD' }, { label: 'For', value: 'bill b1' }, { label: 'Account', value: 'acme-payouts' }],
+      unread_reply: { by: 'boss@acme.test', at: 1, text: 'Why 400?\n\n  The contract says 350.\n' } });
+    expect(notice).toEqual({ title: 'boss@acme.test wrote back about an approval',
+      text: '“Why 400? The contract says 350.”\n\n'
+        + 'They were asked to approve: Pay out, To: acct_ana, Amount: 125.00 USD, For: bill b1. It now waits with no time limit, '
+        + 'until they reply with just Approve or Do not approve. If they asked you something, answer them yourself. On '
+        + 'Approvals you can remind them, or stop waiting.' });
+    // Several were asked: any of them answers. A long message is cut; one with no words of theirs is not quoted.
+    const several = colleagueWroteBackNotice({ from: HOLD.from, details: [],
+      unread_reply: { by: 'cfo@acme.test', at: 1, text: 'x'.repeat(400) } });
+    expect(several.text).toContain('until one of the people you asked replies with just Approve');
+    expect(several.text.split('\n')[0]).toBe(`“${'x'.repeat(299)}…”`);
+    expect(colleagueWroteBackNotice({ from: ['boss@acme.test'], details: [], unread_reply: { by: 'boss@acme.test', at: 1, text: ' \n ' } }).text)
+      .toBe('Recued found no words of their own in the reply: read it in your mailbox.\n\nIt now waits with no time limit, until '
+        + 'they reply with just Approve or Do not approve. If they asked you something, answer them yourself. On Approvals you '
+        + 'can remind them, or stop waiting.');
   });
 });
 

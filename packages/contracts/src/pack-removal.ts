@@ -17,7 +17,15 @@ export interface PackRemovalPlan {
   dependencies_kept: PackRemovalPack[];
   ingredients: { removed: string[]; shared: string[] };
   recipes: string[];
+  /** D-182, amended 2026-12-23 — the recipes this pack holds that stay, because another installed pack has them too or the
+   *  owner has them on their own, with their settings, schedules and automations as they are. Not in `recipes`, whose
+   *  installation goes. Absent from a server before that, where a removal took these away too. */
+  recipes_that_stay?: PackRemovalKeptRecipe[];
   bundled_recipes_kept: string[];
+  /** D-247 D14 — which of those the owner's own AI still has after the removal: the ones
+   *  whose switch on their own contract is on. Absent from a server before 2026-12-23,
+   *  where a removal turned them all on. */
+  bundled_recipes_on?: string[];
   owned: { schedules: number; automations: number; recipes_with_settings: number };
   runtime: { would_disable: string[]; would_degrade: string[] };
   protection: { roots: string[]; release_history: boolean };
@@ -29,6 +37,14 @@ export interface PackRemovalPlan {
    *  working. A pack that lists it as a dependency without such an action is listed
    *  with none. Absent from a server before D-346, whose `dependants` block. */
   stops?: PackRemovalStop[];
+}
+/** D-182, amended 2026-12-23 — a recipe that stays, and the installed pack it stays with: none when the owner has it on its
+ *  own. The names are those this server knows. */
+export interface PackRemovalKeptRecipe {
+  recipe_id: string;
+  name?: string;
+  pack_slug?: string;
+  pack_name?: string;
 }
 /** D-346 B — one pack whose actions stop when the reviewed pack is removed.
  *  `pack_slug` null: the owner's own recipes, from no pack. */

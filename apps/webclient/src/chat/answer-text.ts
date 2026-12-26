@@ -1,10 +1,11 @@
-/** Bounded answer formatting, existing Data record links, and asset/file
- * citations bound to this answer by the server. Code is always literal.
+/** Bounded answer formatting, existing Data record links, the two pages of the
+ * app an answer points at, and asset/file citations bound to this answer by the
+ * server. Code is always literal.
  * Unknown source handles and unsupported model URLs remain literal text.
  * No HTML is interpreted. */
 import { chatSourceCitationsOf, type ChatSourceCitation } from '@recued/contracts';
 import { sourceCitationHref } from './source-citations.js';
-import { parseShellRoute, parseSourceRecordAddress } from '../shell/route.js';
+import { isShownAddress } from '../shell/route.js';
 
 export type AnswerTextSegment =
   | { readonly kind: 'text'; readonly text: string }
@@ -22,6 +23,27 @@ export const ANSWER_CONTROL_ATTR = 'data-chat-answer-control';
  *  parentheses in `source_url` so the address cannot end a link early. */
 const RECORD_LINK = /\[([^[\]\n]+)\]\((#[^\s()[\]<>"'`]+)\)/uy;
 const OTHER_LINK_START = /\[[^[\]\n]+\]\(/uy;
+/** 2026-12-24 — the same address with no link around it, in the forms the tools hand out: "Quelle: #data/mail/record/…",
+ *  "[#data/…]". 14 of 60 answers of deepseek-flash wrote it so, and it showed as raw text. A messenger takes it out
+ *  (`chat-answer-outside-app.ts`). */
+const BARE_ADDRESS = /#(?:source\/src_|data\/|chat\/session\/|automation\/goals\/)[^\s()[\]<>"'`]*[^\s()[\]<>"'`*.,;:!?…]/uy;
+/** 2026-12-25 — while an answer is being written, its marks are not links yet: which read `#source/src_…` stands for comes
+ *  with the finished answer (`source_citations`), and the last one can be half written. Both showed as raw text, "[source](#source/src_7f…",
+ *  until the end. A mark's own words stand for it until then, so nothing moves when it turns into a link; one that only
+ *  repeats its address is called this. */
+const NOT_NAMED_YET = 'source';
+/** `part`: a piece of an answer that is still being written. `end`: the piece it is being written at. */
+export type AnswerBeingWritten = 'part' | 'end';
+/** The start of a link or of an address with no link around it, where the text ends. */
+const HALF_LINK = /\[([^[\]\n]{0,200})(?:\](?:\((?:#[^\s()[\]<>"'`]*)?)?)?$/uy;
+const HALF_ADDRESS = /#[^\s()[\]<>"'`]*$/uy;
+const ADDRESS_STARTS = ['#source/src_', '#data/', '#chat/session/', '#automation/goals/'];
+const isHalfAddress = (rest: string): boolean => ADDRESS_STARTS.some((start) => start.startsWith(rest) || rest.startsWith(start));
+/** A label that is an address itself, or the start of one. */
+const SAYS_AN_ADDRESS = /^\s*(?:#(?:source|data|chat|automation)\/|src_)/u;
+/** What a link that names nothing itself is called. */
+const opened = (href: string): string => href.startsWith('#data/mail/') ? 'email' : href.startsWith('#data/calendar/') ? 'event'
+  : href.startsWith('#data/files/') ? 'file' : href.startsWith('#chat/') ? 'conversation' : 'goal';
 
 const escaped = (text: string, at: number): boolean => {
   let slashes = 0;
@@ -43,8 +65,15 @@ const codeEnd = (text: string, start: number, length: number): number => {
   return -1;
 };
 
-export const answerTextSegments = (text: string, sources: readonly ChatSourceCitation[] = []): AnswerTextSegment[] => {
-  const verified = new Map(chatSourceCitationsOf(sources).map(source => [`#source/${source.id}`, sourceCitationHref(source)]));
+export const answerTextSegments = (
+  text: string, sources: readonly ChatSourceCitation[] = [], writing?: AnswerBeingWritten,
+): AnswerTextSegment[] => {
+  const verified = new Map(chatSourceCitationsOf(sources).map(source => [`#source/${source.id}`, { href: sourceCitationHref(source), name: source.label }]));
+  /** Where an address leads and what to call it: a read of this answer's, or a page that only shows something. */
+  const leads = (href: string): { href: string; name: string } | undefined =>
+    verified.get(href) ?? (isShownAddress(href) ? { href, name: opened(href) } : undefined);
+  /** A mark's words before it is a link. */
+  const words = (label: string): string => SAYS_AN_ADDRESS.test(label) ? NOT_NAMED_YET : label;
   const read = (start: number, strong: boolean): { segments: AnswerTextSegment[]; end: number; closed: boolean } => {
     const segments: AnswerTextSegment[] = [];
     let plain = '';
@@ -62,7 +91,7 @@ export const answerTextSegments = (text: string, sources: readonly ChatSourceCit
       if (text.startsWith('**', i) && !escaped(text, i)) {
         if (strong) { flush(); return { segments, end: i + 2, closed: true }; }
         const child = read(i + 2, true);
-        if (child.closed && child.segments.length) {
+        if ((child.closed || (writing === 'end' && /\S/u.test(text[i + 2] ?? ''))) && child.segments.length) {
           flush(); segments.push({ kind: 'strong', children: child.segments }); i = child.end; continue;
         }
         plain += text.slice(i); i = text.length; break;
@@ -71,12 +100,16 @@ export const answerTextSegments = (text: string, sources: readonly ChatSourceCit
         RECORD_LINK.lastIndex = i;
         const match = RECORD_LINK.exec(text);
         if (match) {
-          const label = match[1] ?? '', href = match[2] ?? '';
-          const target = verified.get(href);
-          if (label.trim() && (target || parseSourceRecordAddress(parseShellRoute(href)) !== null)) {
-            flush(); segments.push({ kind: 'link', label, href: target ?? href });
-          } else plain += match[0];
+          const label = match[1] ?? '', target = leads(match[2] ?? '');
+          if (label.trim() && target) {
+            flush(); segments.push({ kind: 'link', label: SAYS_AN_ADDRESS.test(label) ? target.name : label, href: target.href });
+          } else plain += writing !== undefined && match[2]?.startsWith('#source/') ? words(label) : match[0];
           i += match[0].length; continue;
+        }
+        if (writing === 'end') {
+          HALF_LINK.lastIndex = i;
+          const half = HALF_LINK.exec(text);
+          if (half) { plain += SAYS_AN_ADDRESS.test(half[1] ?? '') ? '' : half[1]; i = text.length; break; }
         }
         // Unsupported link syntax is one literal unit, including formatting
         // characters in a label or URL. Never reinterpret part of its target.
@@ -90,6 +123,32 @@ export const answerTextSegments = (text: string, sources: readonly ChatSourceCit
             end++;
           }
           plain += text.slice(i, end); i = end; continue;
+        }
+      }
+      // Never the target of a link that was left as it is written.
+      if (text[i] === '#' && !escaped(text, i) && !/(?:[\w/&#"']|\]\()$/u.test(text.slice(Math.max(0, i - 2), i))) {
+        BARE_ADDRESS.lastIndex = i;
+        const address = BARE_ADDRESS.exec(text)?.[0] ?? '', target = leads(address);
+        if (target) {
+          // "<#data/…>" marks an address off, as Markdown does.
+          const marked = plain.endsWith('<') && text[i + address.length] === '>';
+          if (marked) plain = plain.slice(0, -1);
+          flush(); segments.push({ kind: 'link', label: target.name, href: target.href });
+          i += address.length + (marked ? 1 : 0); continue;
+        }
+        if (writing !== undefined) {
+          HALF_ADDRESS.lastIndex = i;
+          const half = writing === 'end' ? HALF_ADDRESS.exec(text)?.[0] : undefined;
+          // A source's address with a full stop after it is whole.
+          if (half !== undefined && isHalfAddress(half) && !(address.startsWith('#source/') && half !== address)) {
+            if (plain.endsWith('<')) plain = plain.slice(0, -1);
+            i = text.length; break;
+          }
+          if (address.startsWith('#source/')) {
+            const marked = plain.endsWith('<') && text[i + address.length] === '>';
+            plain = (marked ? plain.slice(0, -1) : plain) + NOT_NAMED_YET;
+            i += address.length + (marked ? 1 : 0); continue;
+          }
         }
       }
       plain += text[i++];
@@ -219,9 +278,12 @@ export const renderAnswerText = (
   text: string,
   sources: readonly ChatSourceCitation[] = [],
   scope = 'answer',
+  /** The answer is still being written: its marks read as words ({@link NOT_NAMED_YET}). */
+  writing = false,
 ): void => {
   // Retain the cheap plain-text streaming path.
-  if (!/[\[`~]|\*\*|\n[ \t]*\r?\n|^ *#{1,6}\s|^ *(?:[-+*]|\d{1,9}[.)])\s/mu.test(text)) {
+  if (!/[\[`~]|\*\*|#(?:source|data|chat|automation)\/|\n[ \t]*\r?\n|^ *#{1,6}\s|^ *(?:[-+*]|\d{1,9}[.)])\s/mu.test(text)
+    && !(writing && /#[^\s]*$/u.test(text))) {
     host.setAttribute('data-chat-answer-formatted', 'plain');
     host.textContent = text;
     return;
@@ -241,32 +303,35 @@ export const renderAnswerText = (
       }
     }
   };
-  const list = (block: AnswerList): HTMLElement => {
+  const state = (last: boolean): AnswerBeingWritten | undefined => writing ? (last ? 'end' : 'part') : undefined;
+  const list = (block: AnswerList, last: boolean): HTMLElement => {
     const element = doc.createElement(block.ordered ? 'ol' : 'ul'); element.className = 'chat-answer-list';
     if (block.ordered) element.setAttribute('start', String(block.start));
-    for (const item of block.items) {
+    block.items.forEach((item, at) => {
       const li = doc.createElement('li');
       if (item.ordinal !== undefined) li.setAttribute('value', String(item.ordinal));
-      for (const part of item.parts) {
-        if (typeof part === 'string') inline(li, answerTextSegments(part, sources));
-        else li.appendChild(list(part));
-      }
+      item.parts.forEach((part, n) => {
+        const lastPart = last && at === block.items.length - 1 && n === item.parts.length - 1;
+        if (typeof part === 'string') inline(li, answerTextSegments(part, sources, state(lastPart)));
+        else li.appendChild(list(part, lastPart));
+      });
       element.appendChild(li);
-    }
+    });
     return element;
   };
   if (blocks.length === 1 && blocks[0]?.kind === 'paragraph') {
     host.textContent = '';
     host.setAttribute('data-chat-answer-formatted', 'inline');
-    inline(host, answerTextSegments(text, sources)); return;
+    inline(host, answerTextSegments(text, sources, state(true))); return;
   }
   const existingCode = new Map(Array.from(host.querySelectorAll?.<HTMLElement>(`[${ANSWER_CODE_BLOCK_ATTR}]`) ?? [])
     .map(element => [element.getAttribute(ANSWER_CODE_BLOCK_ATTR)!, element]));
   const nodes: Node[] = [];
   host.setAttribute('data-chat-answer-formatted', 'blocks');
   for (const block of blocks) {
+    const last = block === blocks.at(-1);
     if (nodes.length) nodes.push(doc.createTextNode('\n'));
-    if (block.kind === 'list') { nodes.push(list(block)); continue; }
+    if (block.kind === 'list') { nodes.push(list(block, last)); continue; }
     if (block.kind === 'code') {
       const key = JSON.stringify([scope, block.offset]);
       const previous = existingCode.get(key);
@@ -298,7 +363,7 @@ export const renderAnswerText = (
     } else {
       const element = doc.createElement(block.kind === 'heading' ? `h${block.level}` : 'p');
       if (block.kind === 'heading') element.className = 'chat-answer-heading';
-      inline(element, answerTextSegments(block.text, sources)); nodes.push(element);
+      inline(element, answerTextSegments(block.text, sources, state(last))); nodes.push(element);
     }
   }
   if (typeof host.insertBefore === 'function' && host.childNodes !== undefined) {

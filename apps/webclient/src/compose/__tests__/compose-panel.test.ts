@@ -450,7 +450,7 @@ describe('D-174 P5 Compose local draft route', () => {
       entity_id: 'lee@example.com',
     });
     const confirmationText = textTree(firstByAttr(root, COMPOSE_ROUTE_CONFIRMATION_ATTR)!);
-    expect(confirmationText).toContain('Lee Morgan');
+    expect(confirmationText).toContain('Contact saved'); expect(confirmationText).toContain('Lee Morgan'); expect(confirmationText).toContain('lee@example.com');
     // The internal RPC name must not leak into the post-commit confirmation.
     expect(confirmationText).not.toContain('contact.upsert');
 
@@ -474,7 +474,7 @@ describe('D-174 P5 Compose local draft route', () => {
     const firstCommit = route.commitDraft();
     const busyCommit = firstByAttr(root, COMPOSE_ROUTE_COMMIT_ATTR)!;
     expect(route.getState().stage).toBe('committing');
-    expect(busyCommit.textContent).toBe('Committing…');
+    expect(busyCommit.textContent).toBe('Saving…');
     expect(busyCommit.disabled).toBe(false);
     expect(busyCommit.getAttribute('aria-disabled')).toBe('true');
     expect(busyCommit.getAttribute('aria-busy')).toBe('true');
@@ -540,7 +540,7 @@ describe('D-174 P5 Compose local draft route', () => {
         ...args,
       }),
     }));
-    const { route } = mountFor({ workEntityUpsertCaller });
+    const { root, route } = mountFor({ workEntityUpsertCaller });
 
     route.selectTarget('note');
     route.setFieldValues({
@@ -578,6 +578,8 @@ describe('D-174 P5 Compose local draft route', () => {
       label: 'Send renewal terms',
       entity_id: 'commitment-1',
     });
+    const said = textTree(firstByAttr(root, COMPOSE_ROUTE_CONFIRMATION_ATTR)!);
+    expect(said).toContain('Commitment saved'); expect(said).not.toContain('commitment-1');
 
     route.dispose();
   });
@@ -623,7 +625,7 @@ describe('D-174 P5 Compose local draft route', () => {
     const shell = root.children[0]!;
 
     expect(firstByAttr(shell, COMPOSE_ROUTE_COMMIT_ATTR)?.textContent).toBe(
-      'Commit Contact',
+      'Save contact',
     );
     expect(firstByAttr(shell, COMPOSE_ROUTE_PREVIEW_ATTR)).toBeDefined();
     expect(textTree(shell)).not.toContain('Generate preview');

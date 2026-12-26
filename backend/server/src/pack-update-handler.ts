@@ -102,12 +102,18 @@ export const makePackUpdateHandlers = (deps: PackUpdateDeps | undefined, install
     },
     'packs.update.apply': async (raw,client) => {
       const { current,install,actor,check } = owner(client), request = applyRequest(raw);
-      return current.store.applyGroup(request,actor,check,
-        async (target,restore) => restore ? preparePackRestore(install,target) : preparePackUpdate(install,target.manifest.slug,target.source,
-          // The root manifest hash was already verified when the owner staged it.
-          // Re-resolve the entire graph and compare all its exact bodies at apply.
-          recordsManifestReviewHash(target.manifest),{ includeDependencies: true }),
+      let updated: string = request.pack_slug;
+      const apply = () => current.store.applyGroup(request,actor,check,
+        async (target,restore) => {
+          updated = target.manifest.name;
+          return restore ? preparePackRestore(install,target) : preparePackUpdate(install,target.manifest.slug,target.source,
+            // The root manifest hash was already verified when the owner staged it.
+            // Re-resolve the entire graph and compare all its exact bodies at apply.
+            recordsManifestReviewHash(target.manifest),{ includeDependencies: true });
+        },
         (target,permit,at) => writePackUpdateGroup(target,install,permit,at));
+      // D-420 §10 — one question, after it, for everyone who ran a recipe of it without asking.
+      return install.aroundUpdate !== undefined ? install.aroundUpdate(apply,() => updated) : apply();
     },
   } };
 };

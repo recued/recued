@@ -108,13 +108,13 @@ describe('D-336 §52 — a single held call lists what it changes', () => {
     expect(lines.some((line) => /^\s*Reason:/.test(line))).toBe(false);
   });
 
-  it('clips a long value and names the rows past twelve by count', () => {
-    const long = 'x'.repeat(500);
+  it('gives a long value the room a message has, and names the rows past twelve by count', () => {
+    const long = 'x'.repeat(6_000);
     const rows = Array.from({ length: 14 }, (_, i) => ({ label: `Field ${i + 1}`, value: i === 0 ? long : `v${i + 1}` }));
     const lines = textOf({ held_details: rows }).split('\n');
     const first = lines.find((line) => line.startsWith('- Field 1:'))!;
-    expect(first.length).toBe('- Field 1: '.length + 200);
-    expect(first.endsWith('…')).toBe(true);
+    expect(first.length).toBeGreaterThan(3_000);
+    expect(first.endsWith('… (the rest in Recued)')).toBe(true);
     expect(lines).toContain('- Field 12: v12');
     expect(lines).not.toContain('- Field 13: v13');
     expect(lines).toContain('- and 2 more in Recued');
@@ -133,7 +133,7 @@ describe('D-336 §52 — a single held call lists what it changes', () => {
     expect(paragraphs.at(-3)).toBe('- Contact ID: Mia Whitfield (HubSpot Contact)\n- Phone: +1 555 0100');
   });
 
-  it('lists a batch, a foreach cover and an AI tool call as before, never the rows as well', () => {
+  it('lists a batch and a foreach cover as they were, never one call\'s rows as well', () => {
     const batch = textOf({ held_details: ROWS }, {
       batch: {
         batch_id: 'b1',
@@ -181,7 +181,9 @@ describe('D-336 §52 — a single held call lists what it changes', () => {
       { raw_op: { op_id: 'memory.write' }, tool_slug: 'memory.write' },
       rawOp({ tier1_tool: 'memory.write', op_id: 'memory.write', catalog_slug: '', operation: 'memory.write', op_args: { summary: 'Mia prefers mornings' } }),
     );
-    expect(tier1).not.toContain('- Contact ID:');
+    // 2026-12-23 — an AI tool's call is a held call like any other: its rows, and its arguments no second time.
+    expect(tier1).toContain('- Contact ID: Mia Whitfield (HubSpot Contact)');
+    expect(tier1).not.toContain('Mia prefers mornings');
   });
 
   it('lists nothing for rows it cannot read, and the ask is as before', () => {
@@ -195,5 +197,72 @@ describe('D-336 §52 — a single held call lists what it changes', () => {
     ]) {
       expect(textOf({ held_details } as unknown as PreflightCheckpointContext)).toBe(before);
     }
+  });
+});
+
+describe('2026-12-24 — a value no person can read, in a message', () => {
+  const messageOf = (preflight_context: PreflightCheckpointContext, overrides: Partial<PreflightAskContext> = {}, raw_op?: RawOpCheckpoint) =>
+    buildPreflightAsk({ checkpoint: checkpoint(preflight_context, raw_op), context: { ...context, ...overrides } }).message;
+  const SIGNOFF = '82e274b9-09b4-497b-b528-5d960084ba24';
+  const HASH = 'fd49764ac5e32d80b257480e9de25fccda8f65ff6ec9ebf1d87c7f3dbd842522';
+  const RELEASE = [
+    { label: 'summary', value: 'Added work 1 for quote Q-41' },
+    { label: 'signoff_id', value: SIGNOFF, detail: true as const },
+    { label: 'expected_plan_hash', value: HASH, detail: true as const },
+  ];
+
+  it('is named after what a person can read, and its value is on the card alone', () => {
+    for (const text of [messageOf({ held_details: RELEASE }).text, messageOf({ held_details: RELEASE }).plain!.text]) {
+      const lines = text.split('\n');
+      const at = lines.indexOf('- Summary: Added work 1 for quote Q-41');
+      expect(at).toBeGreaterThan(0);
+      expect(lines[at + 1]).toBe('- and 2 internal references in Recued: Signoff ID, Expected plan hash');
+      expect(text).not.toContain(SIGNOFF);
+      expect(text).not.toContain(HASH.slice(0, 12));
+    }
+    // A long text beside them takes the room it has, and they are still named.
+    const long = messageOf({ held_details: [{ label: 'body', value: 'Long words. '.repeat(900) }, ...RELEASE.slice(1)] }).plain!.text;
+    expect(long).toContain('- and 2 internal references in Recued: Signoff ID, Expected plan hash');
+  });
+
+  it("how an AI automation's grid decided is not such a value, and goes unsaid", () => {
+    const text = messageOf({ held_details: RELEASE.slice(0, 1), ai_automation_rows: [
+      { label: 'Its grid', value: 'Ask until learned, from Balanced', detail: true }, { label: 'Why', value: 'its settings ask you' },
+    ] }).plain!.text;
+    expect(text).toContain('- Why: its settings ask you');
+    expect(text).not.toMatch(/internal reference|Its grid/u);
+  });
+
+  const item = (title: string, over: Record<string, unknown> = {}) => ({ summary: title, args_preview: {
+    title, idempotency_key: `meeting-outcomes-task:${HASH}`, due_at: Date.UTC(2027, 0, 15), parent_project_id: SIGNOFF, container_names: [], ...over,
+  } });
+  const tasks = (over: Partial<PreflightAskContext> = {}, held: PreflightCheckpointContext = {}, raw_op?: RawOpCheckpoint) =>
+    messageOf({ recipe_title: 'Turn a minutes file into project work', ...held }, {
+      tool_slug: 'task-create', connection_name: undefined, foreach_cover: { total: 2, items: [item('Ask the baker'), item('Book the castle')] }, ...over,
+    }, raw_op);
+
+  it("lists a recipe's calls in words, without its retry keys, and names the ids Recued made", () => {
+    const { text, plain } = tasks();
+    expect(plain!.text.split('\n').slice(0, 6)).toEqual([
+      '"Turn a minutes file into project work" wants to go ahead for 2 items. One yes covers them all.',
+      '  For all 2: Due: 15 Jan 2027',
+      '  1. Title: Ask the baker',
+      '  2. Title: Book the castle',
+      '  Empty: Where it goes',
+      '  and 1 internal reference in Recued: Project',
+    ]);
+    expect(plain!.text).toContain('These change your data in Recued');
+    // The app's card keeps every value under its own key.
+    for (const raw of ['idempotency_key: ', 'parent_project_id: 82e274b9…', 'container_names: (empty)']) expect(text).toContain(raw);
+  });
+
+  it('shows them where an AI wrote them, and where the write leaves Recued', () => {
+    const written = tasks({}, { ai_written_args: ['idempotency_key', 'parent_project_id'] }).plain!.text;
+    expect(written).toContain('Idempotency key: meeting-outcomes-task:');
+    expect(written).toContain('Project: 82e274b9…');
+    expect(written).not.toContain('internal reference');
+    const outside = tasks({ tool_slug: 'hubspot.task.create', connection_name: 'hubspot' }).plain!.text;
+    expect(outside).toContain('Project: 82e274b9…');
+    expect(outside).not.toMatch(/internal reference|Idempotency/u);
   });
 });

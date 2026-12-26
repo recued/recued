@@ -27,7 +27,8 @@ describe('D-410 part 5c — Booking, as the owner picks it', () => {
     ]);
     expect(AI_AUTOMATION_PLAYBOOK_PICKS).toEqual(['support', 'sales', 'booking', 'per_case']);
     expect(AI_AUTOMATION_PLAYBOOK_PICK_WORDS.booking).toEqual({
-      label: 'Booking', does: 'Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books on its own.',
+      label: 'Booking', does: 'Each case is a booking: a time to book, move or cancel, at one of your free times. Its grid decides when it books on its own.'
+        + ' A newsletter or a receipt with nothing to answer is closed without a reply, unless it matters more.',
     });
     expect(AI_AUTOMATION_PLAYBOOK_PICKS.filter(aiAutomationCanBeSales)).toEqual(['sales', 'per_case']);
     expect(parseDishAiAutomation({ switched_over: true, grid: { preset: 'balanced' }, playbook: 'booking' }))

@@ -97,6 +97,25 @@ export const runBrowserWork = (
 export const runBrowsersOf = (recipe: RecipeDefinition, config: Readonly<Record<string, unknown>>): PreapprovalBrowsers =>
   Object.fromEntries(browserStepNeeds(recipe, config).map((need) => [need.setting, need.browser_id]));
 
+/** What the question before a run says of its browsers: the ones its settings name, and, for a recipe that uses several,
+ *  what it does in each and which one a step acts in, by the owner's names for them. One reading for a run about to start
+ *  and for a recipe allowed ahead of one. */
+export const questionBrowsers = (
+  recipe: RecipeDefinition,
+  config: Readonly<Record<string, unknown>>,
+  listBrowsers: () => ReadonlyArray<{ readonly browser_id: string; readonly name: string }>,
+): { browsers: PreapprovalBrowsers; browserWork?: RunQuestionBrowser[]; browserOfStep?: (step_id: string) => string | undefined } => {
+  const browsers = runBrowsersOf(recipe, config);
+  if (new Set(Object.values(browsers)).size < 2) return { browsers };
+  const names = new Map(listBrowsers().map((browser) => [browser.browser_id, browser.name] as const));
+  const steps = new Map(browserStepNeeds(recipe, config).map((need) => [need.step_id, need.browser_id] as const));
+  return {
+    browsers,
+    browserWork: runBrowserWork(recipe, config, (browser_id) => names.get(browser_id)),
+    browserOfStep: (step_id) => { const browser_id = steps.get(step_id); return browser_id === undefined ? undefined : names.get(browser_id); },
+  };
+};
+
 const sentenceOf = (problem: BrowserStepProblem): string => {
   switch (problem.problem) {
     case 'offline':

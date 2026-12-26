@@ -1,59 +1,9 @@
-/** D-149 § A.20.1 — Reception "Set up Reception"
- *  Launch Wizard mount + working-config container.
- *
- *  `launch-wizard.ts` is the projection layer
- *  (`buildLaunchWizardStepperModel` / `summarizeLaunchWizardValidation`
- *  / `buildLaunchWizardPlanModel` / `buildLaunchWizardDispatchPlan`) and
- *  `launch-wizard-render.ts` is the pure frame renderer
- *  (`renderLaunchWizard`). Both are substrate. **This is the stateful
- *  piece they were built for: the wizard's step-cursor + per-step
- *  working-config container.** It holds the four config-editing steps'
- *  working configs + the step cursor + the `include_drop_link` decision
- *  + the exposure-profile id, wires the renderer's `data-action` +
- *  `data-field-*` markup, runs `summarizeLaunchWizardValidation` on
- *  finish, and fires `buildLaunchWizardDispatchPlan` →
- *  `shell.runLaunchWizard` for the § A.20.1 first-run flow.
- *
- *  ── The wizard is chrome; the per-step content is the slot ─────────
- *  `renderLaunchWizard` owns the *frame* (stepper, validation gate,
- *  navigation, plan preview) and emits the current step's content as an
- *  empty `data-wizard-step` slot the host fills. The wizard mount is
- *  that host:
- *    - the four config-editing steps (`reception_page` / `scheduling_link`
- *      / `intake_form` / `drop_link`) embed `renderAuthoringForm` over
- *      the matching working config — the SAME per-kind authoring forms
- *      `mountAuthoringForm` drives, sharing every bit of the
- *      `authoring-mount.ts` working-config machinery
- *      (`seedWorkingConfig` / `buildAuthoringView` / `applyFieldDelegateEvent`
- *      / `addRepeaterRow` / `removeRepeaterRow` / `attachFieldDelegator`);
- *    - the non-config steps show current public-access status, private
- *      visitor previews and an explicit disabled-link creation review.
- *      `renderStepContent` remains an optional custom-content seam.
- *  The embedded authoring forms keep their own `reception-form-*` action
- *  bar in the markup, but it is inert inside the wizard (the wizard's
- *  action dispatcher has no handler for submit / preview / cancel — the
- *  wizard's Next / Finish / Cancel are the real controls) AND hidden by
- *  `LAUNCH_WIZARD_MOUNT_STYLES`.
- *
- *  ── Slot fill = string injection, not DOM query ───────────────────
- *  `renderCurrentStep` emits exactly one current-step slot per render.
- *  The mount string-injects content into that slot rather than
- *  `host.querySelector`-ing it, so the mount stays testable under the
- *  DOM-free fake-host pattern every Reception mount test uses.
- *
- *  ── What the wizard owns vs forwards ──────────────────────────────
- *  Owns: step cursor (`next` / `prev` / `goto-step`), the
- *  `include_drop_link` toggle, the four working configs + their field
- *  edits + repeater editing, the finish flow (validate →
- *  `buildLaunchWizardPlan` → `buildLaunchWizardDispatchPlan` →
- *  `shell.runLaunchWizard`), cancel. Forwards: `switch-profile` — the
- *  wizard owns no exposure-profile dispatch (per the renderer's
- *  contract); the host bridges it to D-148's exposure rpc via
- *  `onSwitchProfile`.
- *
- *  Spec: D-149 § A.20.1 (Reception Launch Wizard) + § DoD
- *  (the under-10-minute, 3-endpoint onboarding goal). */
+/** Reception setup owns the draft and uses the same authoring fields as
+ * the standalone editors. The routed page checks saved settings before
+ * accepting edits. The legacy modal supplies its own initial configs.
+ * Both send a single immutable dispatch plan across partial retries. */
 
+import { counted } from '@recued/ui-shared';
 import { e } from '@recued/ui-shared/template';
 import { button } from '@recued/ui-shared/primitives';
 import { createActionDispatcher } from '@recued/ui-shared/action-dispatcher';
@@ -65,6 +15,7 @@ import {
   type LaunchWizardInput,
   type LaunchWizardStepId,
   type ReceptionPageConfig,
+  type ReceptionPageGetResult,
   type SchedulingLinkConfig,
 } from '@recued/contracts';
 
@@ -92,13 +43,19 @@ import {
   intakeFormEditChangesControls,
   removeRepeaterRow,
   seedWorkingConfig,
+  validateConfigForKind,
   type FieldDelegateEvent,
 } from './authoring-mount.js';
 import type {
   LaunchWizardRunResult,
   ReceptionPageShell,
 } from './page-shell.js';
-import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { createPageReview } from './page-edit-review.js';
+import { decorateAuthoringRows, focusAuthoringIssue, linkIssues, updateRowLabels } from './authoring-workspace.js';
+import { SETUP_STYLES } from './launch-wizard-styles.js';
+import { renderSetup } from './launch-wizard-workspace.js';
+import type { AuthoringValidationSummary } from './authoring.js';
+import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 import { buildViewAsVisitorModel, type ViewAsVisitorModel } from './view-as-visitor.js';
 import { renderViewAsVisitorView } from './page-render.js';
@@ -136,7 +93,12 @@ type WizardMountAction =
   | 'reception-form-add-row'
   | 'reception-form-remove-row'
   | 'reception-wizard-preview'
-  | 'reception-wizard-close-preview';
+  | 'reception-wizard-close-preview'
+  | 'reception-wizard-open-result'
+  | 'reception-wizard-done'
+  | 'reception-form-check-page'
+  | 'reception-form-use-saved'
+  | 'reception-form-keep-mine';
 
 // ════════════════════════════════════════════════════════════════
 // mountLaunchWizard
@@ -147,6 +109,9 @@ export interface LaunchWizardMountOptions {
   /** Host element the wizard is rendered into — replaced on every
    *  re-render, cleared on `dispose()`. */
   host: HTMLElement;
+  /** Routed setup reads a guarded page snapshot before accepting edits. */
+  readPage?: () => Promise<ReceptionPageGetResult>;
+  onOpenEndpoint?: (endpointId: string) => void;
   /** The page shell — the finish flow fires `shell.runLaunchWizard`. */
   shell: ReceptionPageShell;
   /** Profile id for the existing planner. The access UI reads the shell's
@@ -205,30 +170,7 @@ export interface LaunchWizardMount {
   dispose(): void;
 }
 
-/** Mount the Reception Launch Wizard into a host element. Holds the four
- *  config-editing steps' working configs + the step cursor + the
- *  `include_drop_link` decision, renders the frame via `renderLaunchWizard`
- *  with the current config-step's `renderAuthoringForm` injected into the
- *  content slot, and drives:
- *    - **navigation** (`next` / `prev` / `goto-step`) — moves the cursor
- *      + re-renders;
- *    - **the drop-link toggle** — flips `include_drop_link` + re-renders;
- *    - **the embedded authoring forms' field edits + repeater editing** —
- *      mutates the active step's working config (field edits silent,
- *      repeater add / remove re-render), via the shared
- *      `authoring-mount.ts` machinery;
- *    - **switch-profile** — forwards to `onSwitchProfile`;
- *    - **finish** — `summarizeLaunchWizardValidation`; if valid,
- *      `buildLaunchWizardPlan` → `buildLaunchWizardDispatchPlan` →
- *      `shell.runLaunchWizard`; if invalid, re-renders the validation
- *      gate;
- *    - **cancel** — calls `onClose`.
- *
- *  The live plan preview + step-1 profile gate appear automatically once
- *  the four working configs validate clean (`render` rebuilds the plan
- *  model every pass). The post-finish validation summary is the single
- *  error surface — the embedded authoring forms render with no per-form
- *  validation summary inside the wizard. */
+/** Mount the routed setup workspace or the legacy modal. */
 export const mountLaunchWizard = (
   opts: LaunchWizardMountOptions,
 ): LaunchWizardMount => {
@@ -271,6 +213,28 @@ export const mountLaunchWizard = (
   const focusOwner = host.ownerDocument ? trackCustomerWorkspaceFocus(host.ownerDocument) : null;
   const fingerprint = () => JSON.stringify({ configs, includeDropLink });
   let savedConfig = fingerprint();
+  const visited = new Set<LaunchWizardStepId>([currentStep]);
+  const checked = new Set<string>();
+  const pane = () => host.closest?.<HTMLElement>('[data-recued-webclient-content]');
+  let previewScroll = 0;
+  let review: ReturnType<typeof createPageReview> | undefined;
+  let loadError = '';
+  let loadId = 0;
+  let uncertain = false;
+  let complete = false;
+  const read = async (): Promise<ReceptionPageGetResult> => {
+    const value = await opts.readPage!();
+    return value.setup_retry_supported ? value : { ...value, revision: undefined };
+  };
+  const getIssues = (stepper: LaunchWizardStepperModel) => {
+    const issues = new Map<LaunchWizardStepId, AuthoringValidationSummary<string>>();
+    for (const { step_id: step, status } of stepper.steps) {
+      if (!isConfigStep(step) || status === 'skipped') continue;
+      const summary = validateConfigForKind(step, configs[step]);
+      if (!summary.valid) issues.set(step, summary);
+    }
+    return issues;
+  };
   const currentStepper = (): LaunchWizardStepperModel => buildLaunchWizardStepperModel({ current_step: currentStep, include_drop_link: includeDropLink });
   const buildWizardInput = (): LaunchWizardInput => ({
     current_exposure_profile: opts.exposureProfile,
@@ -279,16 +243,30 @@ export const mountLaunchWizard = (
     intake_form: configs.intake_form as unknown as IntakeFormConfig,
     ...(includeDropLink ? { drop_link: configs.drop_link as unknown as DropLinkConfig } : {}),
   });
-  const makePlan = (): LaunchWizardDispatchPlan => buildLaunchWizardDispatchPlan(buildLaunchWizardPlan(structuredClone(buildWizardInput()), now()));
+  const makePlan = (): LaunchWizardDispatchPlan => {
+    const plan = buildLaunchWizardPlan(structuredClone(buildWizardInput()), now());
+    return buildLaunchWizardDispatchPlan({
+      ...plan, page_upsert: { ...plan.page_upsert, expected_revision: review?.revision },
+    });
+  };
   const focus = (selector: string): void => {
     const target = host.querySelector?.<HTMLElement>(selector);
     if (!target) return;
     target.tabIndex = -1;
     target.focus?.({ preventScroll: true });
-    target.scrollIntoView?.({ block: 'nearest' });
+    if (opts.readPage && selector === '.reception-wizard-current-title') {
+      const container = pane();
+      const bar = host.querySelector('.setup-bar');
+      if (container && bar) {
+        // On short screens, keep the first field and step actions together.
+        container.scrollTop = 0;
+        if (container.clientHeight < 500) bar.scrollIntoView({ block: 'start' });
+      }
+    } else target.scrollIntoView?.({ block: opts.readPage ? 'start' : 'nearest' });
   };
-  const stepContentFor = (step: LaunchWizardStepId): string => {
-    if (isConfigStep(step)) return renderAuthoringForm(buildAuthoringView(step, configs[step], null, true), {
+  const stepContentFor = (step: LaunchWizardStepId, issues?: AuthoringValidationSummary<string>): string => {
+    if (isConfigStep(step)) return renderAuthoringForm(buildAuthoringView(step, configs[step], issues ?? null, true), {
+      embedded: !!opts.readPage,
       localCalendarBookingSupported: shell.getState?.()?.local_calendar_booking_supported === true,
       oneBookingAtATimeSupported: shell.getState?.()?.one_booking_at_a_time_supported === true,
       outlookBookingCalendars: shell.getState?.()?.outlook_booking_calendars,
@@ -297,6 +275,17 @@ export const mountLaunchWizard = (
     if (supplied != null) return supplied;
     if (step === 'profile_check') {
       const status = shell.getState?.()?.status;
+      if (opts.readPage) return `<div class="reception-wizard-access">
+        <strong>${status?.reception_public ? 'Public Reception access is enabled.' : 'Public Reception access is off.'}</strong>
+        <p>${status?.reception_public
+          ? 'Visitors can see your Reception page as soon as you finish. Review what you want to share.'
+          : 'You can set up your page now. Visitors will need public access to reach it.'}</p>
+        <p>Setup leaves access settings unchanged.</p>
+        <a href="#settings/server/exposure">Review public access</a>
+        ${opts.onSwitchProfile ? button({ label: 'Change who can reach it', size: 'sm', action: 'reception-wizard-switch-profile' }) : ''}</div>
+        <div class="setup-scope"><h3>What you’ll set up</h3>
+          <p>${review?.exists ? 'Review your saved page' : 'Create a page with your contact details'}, then set your booking hours and choose intake questions. File uploads are optional.</p>
+          <p>Preview the links as a visitor before you finish. New links start disabled. Enable each one from Endpoints when you’re ready to share.</p></div>`;
       return `<div class="reception-wizard-access"><p>${status?.reception_public
         ? 'Public Reception access is enabled. Check your public address and visibility settings before sharing.'
         : 'Public Reception access is not enabled. You can prepare your links now and review public access before enabling them.'}</p>
@@ -304,6 +293,7 @@ export const mountLaunchWizard = (
         <a href="#settings/server/exposure">Review public access</a>
         ${opts.onSwitchProfile ? button({ label: 'Change who can reach it', size: 'sm', action: 'reception-wizard-switch-profile' }) : ''}</div>`;
     }
+    if (opts.readPage) return '';
     if (step === 'share') return '<p>Finish saves your Reception page settings and creates the new links disabled. This replaces any existing Reception page settings. Open each endpoint to review and enable it before sharing.</p>';
     const input = buildWizardInput();
     if (!summarizeLaunchWizardValidation(input).valid) return '<p>Complete your page, booking, intake and file settings before previewing the new links. Use the steps above to review them.</p>';
@@ -313,15 +303,34 @@ export const mountLaunchWizard = (
       ${previewError ? `<p class="reception-wizard-feedback" role="alert" tabindex="-1">${e(previewError)}</p>` : ''}
       ${preview ? `<section role="region" aria-label="Visitor preview" tabindex="-1">${renderViewAsVisitorView(preview, 'reception-wizard-close-preview', 'Close preview')}</section>` : ''}`;
   };
-  const render = (): void => {
-    if (disposed) return;
-    const stepper = currentStepper(), input = buildWizardInput();
+  const modal = (stepper: LaunchWizardStepperModel, input: LaunchWizardInput): string => {
     const valid = summarizeLaunchWizardValidation(input).valid;
     const planModel = valid ? buildLaunchWizardPlanModel({ plan: buildLaunchWizardPlan(input, now()), now: now() }) : null;
     const view: LaunchWizardRenderView = { stepper, validation, plan: planModel, hasProfileContent: true, busy, error,
-      progress: progress.page_upserted ? `Page saved. ${progress.created.length} of ${dispatchPlan?.drafts.length ?? 0} links created.${busy ? ' Saving the remaining links…' : error ? ' Retry to finish the remaining links.' : ''}` : busy ? 'Saving your Reception page…' : '' };
+      progress: progress.page_upserted ? `Page saved. ${progress.created.length} of ${counted(dispatchPlan?.drafts.length ?? 0, 'link')} created.${busy ? ' Saving the remaining links…' : error ? ' Retry to finish the remaining links.' : ''}` : busy ? 'Saving your Reception page…' : '' };
     const marker = `class="reception-wizard-step-slot" data-wizard-step="${e(stepper.current_step)}"></div>`;
-    const html = renderLaunchWizard(view).replace(marker, `class="reception-wizard-step-slot" data-wizard-step="${e(stepper.current_step)}">${stepContentFor(stepper.current_step)}</div>`);
+    return renderLaunchWizard(view).replace(marker, `class="reception-wizard-step-slot" data-wizard-step="${e(stepper.current_step)}">${stepContentFor(stepper.current_step)}</div>`);
+  };
+
+  const render = (): void => {
+    if (disposed) return;
+    if (opts.readPage && !review) {
+      host.innerHTML = loadError ? `<div role="alert" class="setup-feedback">${e(loadError)}
+        ${button({ label: 'Check again', action: 'reception-form-check-page' })}</div>`
+        : '<p role="status">Checking your Reception page…</p>';
+      return;
+    }
+    const stepper = currentStepper(), input = buildWizardInput();
+    const issues = opts.readPage ? getIssues(stepper) : new Map<LaunchWizardStepId, AuthoringValidationSummary<string>>();
+    const fieldIssues = validation && issues.get(stepper.current_step);
+    const html = opts.readPage ? renderSetup({
+      stepper, input, issues, visited, checked, busy, error, progress, complete, uncertain,
+      showIssues: !!validation, dirty: savedConfig !== fingerprint(), existing: !!review?.exists,
+      pageReview: review?.html(configs.reception_page, 'Finish') ?? '',
+      content: stepContentFor(stepper.current_step, fieldIssues ?? undefined),
+      preview: preview ? `<section class="reception-form-preview-region" role="region" aria-label="Visitor preview" tabindex="-1">${renderViewAsVisitorView(preview, 'reception-wizard-close-preview', 'Close preview')}</section>` : '',
+      previewKind, previewLoading, previewError,
+    }) : modal(stepper, input);
     if (html !== lastHtml) {
       const active = host.ownerDocument?.activeElement as HTMLInputElement | null;
       const identity = active && host.contains(active) ? { ...active.dataset } : null;
@@ -329,57 +338,157 @@ export const mountLaunchWizard = (
       const headingFocused = identity && active?.matches('.reception-wizard-current-title');
       const selection = identity && typeof active?.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd!, active.selectionDirection] as const : null;
       host.innerHTML = html; lastHtml = html;
+      if (opts.readPage) {
+        decorateAuthoringRows(host);
+        updateRowLabels(host);
+        if (fieldIssues) linkIssues(host, fieldIssues);
+        const picker = host.querySelector<HTMLSelectElement>('[data-setup-picker]');
+        if (picker) picker.onchange = () => { if (isLaunchWizardStepId(picker.value)) move(picker.value); };
+        const notice = host.querySelector<HTMLButtonElement>('[data-setup-notice]');
+        if (notice) {
+          if (host.querySelector('.rx-edit-check[role="status"]')) {
+            notice.textContent = 'Checking…';
+            notice.disabled = true;
+          } else notice.onclick = () => focus('.rx-edit-check');
+        }
+      }
       for (const control of host.querySelectorAll?.<HTMLInputElement>('input,select,textarea,button') ?? []) {
         const action = control.dataset.action;
-        if (busy && action !== 'reception-wizard-cancel' || progress.page_upserted && (control.matches('input,select,textarea') || action === 'reception-form-add-row' || action === 'reception-form-remove-row' || action === 'reception-wizard-toggle-drop-link')) control.disabled = true;
+        if ((busy && action !== 'reception-wizard-cancel') ||
+            (complete && action !== 'reception-wizard-open-result' && action !== 'reception-wizard-done') ||
+            (progress.page_upserted && (control.matches('input,select:not([data-setup-picker]),textarea')
+              || action === 'reception-form-add-row' || action === 'reception-form-remove-row'
+              || action === 'reception-wizard-toggle-drop-link'))) control.disabled = true;
       }
       if (identity && !pendingFocus) {
         const next = headingFocused ? host.querySelector?.<HTMLInputElement>('.reception-wizard-current-title')
           : href ? [...host.querySelectorAll?.<HTMLInputElement>('a[href]') ?? []].find(node => node.getAttribute('href') === href)
-          : [...host.querySelectorAll?.<HTMLInputElement>('[data-field-key],[data-row-field],[data-action]') ?? []].find(node =>
-            ['fieldKey','repeaterKey','rowIndex','rowField','action','optionValue','stepId','kind'].every(key => node.dataset[key] === identity[key]) && !node.disabled);
+          : [...host.querySelectorAll?.<HTMLInputElement>('[data-field-key],[data-row-field],[data-action],[data-setup-picker]') ?? []].find(node =>
+            ['fieldKey','repeaterKey','rowIndex','rowField','action','optionValue','stepId','kind','setupPicker','issue'].every(key => node.dataset[key] === identity[key]) && !node.disabled);
         next?.focus?.({ preventScroll: true });
         if (next && selection && typeof next.selectionStart === 'number') next.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
       }
     }
     pendingFocus?.(); pendingFocus = null;
   };
-  const move = (step: LaunchWizardStepId | null): void => {
-    if (busy || disposed || step === null) return;
+  const clearPreview = () => {
+    previewRevision++; previewLoading = false; preview = null; previewError = null;
+  };
+  const move = (step: LaunchWizardStepId | null, correct = false): void => {
+    if (busy || disposed || complete || step === null || (!includeDropLink && step === 'drop_link')) return;
+    clearPreview();
     currentStep = step;
-    pendingFocus = () => focus('.reception-wizard-current-title');
+    visited.add(step);
+    if (correct) validation = summarizeLaunchWizardValidation(buildWizardInput());
+    pendingFocus = () => {
+      const first = correct && getIssues(currentStepper()).get(step)?.failures[0];
+      if (first && focusAuthoringIssue(host, first)) return;
+      focus('.reception-wizard-current-title');
+    };
     render();
-    host.querySelector?.<HTMLElement>('[aria-current="step"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    if (!opts.readPage) host.querySelector?.<HTMLElement>('[aria-current="step"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  };
+  const edited = (step: WizardConfigStep) => {
+    dispatchPlan = null; error = null; uncertain = false;
+    clearPreview();
+    checked.delete(step);
+    if (validation) {
+      const next = summarizeLaunchWizardValidation(buildWizardInput());
+      validation = opts.readPage && !next.valid ? next : null;
+    }
+  };
+  const checkPage = async () => {
+    if (disposed || busy || progress.page_upserted || !opts.readPage) return;
+    if (review) {
+      const check = review.check();
+      render();
+      await check;
+    } else {
+      const id = ++loadId;
+      loadError = '';
+      render();
+      try {
+        const snapshot = await read();
+        if (id !== loadId || disposed) return;
+        if (!snapshot.revision || snapshot.unavailable) {
+          loadError = snapshot.unavailable ? 'This Reception page is unavailable. Check its status in Endpoints.'
+            : 'Update the server to protect page changes and recognize saved links before starting setup.';
+        } else {
+          review = createPageReview({ snapshot, read }, value => seedWorkingConfig('reception_page', value));
+          configs.reception_page = seedWorkingConfig('reception_page', snapshot.config);
+          savedConfig = fingerprint();
+        }
+      } catch {
+        if (id !== loadId || disposed) return;
+        loadError = 'Could not load your Reception page. Check again before starting setup.';
+      }
+    }
+    render();
+  };
+  const applyReview = (keepMine: boolean) => {
+    if (disposed || busy || progress.page_upserted || !review) return;
+    const applied = review.apply(configs.reception_page, keepMine);
+    if (!applied) return;
+    configs.reception_page = applied.draft;
+    const baseline = JSON.parse(savedConfig);
+    baseline.configs.reception_page = applied.saved;
+    savedConfig = JSON.stringify(baseline);
+    edited('reception_page');
+    move(currentStep);
   };
   const onFieldEdit = (event: FieldDelegateEvent): void => {
     if (busy || progress.page_upserted || disposed) return;
     const step = currentStepper().current_step;
     if (!isConfigStep(step)) return;
+    // Preserve native field editing (including partial times) when the
+    // validation controls and affected fields have not changed.
+    const failures = () => validation ? JSON.stringify(validateConfigForKind(step, configs[step]).failures) : null;
+    const prior = failures();
+    const feedback = error || preview || previewError || (review && !review.revision);
     applyFieldDelegateEvent(step, configs[step], event);
-    dispatchPlan = null; previewRevision++; previewLoading = false;
-    const hadFeedback = validation !== null || error !== null || preview !== null || previewError !== null;
-    validation = null; error = null; preview = null; previewError = null;
-    if (hadFeedback || step === 'intake_form' && intakeFormEditChangesControls(event)) render();
+    edited(step);
+    if (feedback || prior !== failures()
+        || step === 'intake_form' && intakeFormEditChangesControls(event)) render();
+    else if (opts.readPage) {
+      updateRowLabels(host);
+      const state = host.querySelector<HTMLElement>('[data-editor-state]');
+      if (state) {
+        const dirty = savedConfig !== fingerprint();
+        state.textContent = dirty ? 'Unsaved changes' : 'Draft';
+        state.toggleAttribute('data-edited', dirty);
+      }
+    }
   };
   const handlers = {
+    'reception-form-check-page': () => { void checkPage(); },
+    'reception-form-use-saved': () => applyReview(false),
+    'reception-form-keep-mine': () => applyReview(true),
+    'reception-wizard-open-result': (data: DOMStringMap) => {
+      const saved = progress.recovered?.find(item => item.endpoint_id === data.endpointId);
+      if (complete && saved) opts.onOpenEndpoint?.(saved.endpoint_id);
+    },
+    'reception-wizard-done': () => { if (complete) opts.onClose?.(progress); },
     'reception-wizard-next': () => move(currentStepper().next_step),
     'reception-wizard-prev': () => move(currentStepper().prev_step),
-    'reception-wizard-goto-step': (data: DOMStringMap) => { if (data.stepId && isLaunchWizardStepId(data.stepId)) move(data.stepId); },
+    'reception-wizard-goto-step': (data: DOMStringMap) => {
+      if (data.stepId && isLaunchWizardStepId(data.stepId)) move(data.stepId, data.issue === 'first');
+    },
     'reception-wizard-toggle-drop-link': () => {
       if (busy || progress.page_upserted || disposed) return;
-      includeDropLink = !includeDropLink; dispatchPlan = null; preview = null; previewError = null; previewRevision++;
-      if (!includeDropLink && currentStep === 'drop_link') currentStep = 'view_as_visitor';
-      pendingFocus = () => focus('.reception-wizard-current-title'); render();
+      includeDropLink = !includeDropLink;
+      edited('drop_link');
+      move(!includeDropLink && currentStep === 'drop_link' ? 'view_as_visitor'
+        : opts.readPage && includeDropLink ? 'drop_link' : currentStep);
     },
     'reception-wizard-switch-profile': () => { if (!busy) opts.onSwitchProfile?.(); },
     'reception-wizard-finish': () => {
-      if (busy || disposed) return;
+      if (busy || disposed || complete || (opts.readPage && !review?.revision)) return;
       if (!dispatchPlan) {
         validation = summarizeLaunchWizardValidation(buildWizardInput());
         if (!validation.valid) { pendingFocus = () => focus('[role="alert"]'); render(); return; }
         dispatchPlan = makePlan();
       }
-      busy = true; error = null; render();
+      busy = true; error = null; uncertain = false; render();
       const ownsFocus = focusOwner?.capture() ?? (() => true);
       void shell.runLaunchWizard(dispatchPlan, {
         shouldContinue: () => !disposed,
@@ -393,10 +502,26 @@ export const mountLaunchWizard = (
         busy = false;
         if (result.cancelled) { render(); return; }
         savedConfig = fingerprint();
+        if (opts.readPage && result.recovered?.length) {
+          progress = result;
+          complete = true;
+          if (ownsFocus()) pendingFocus = () => focus('.reception-wizard-current-title');
+          render();
+          return;
+        }
         opts.onClose?.(result);
-      }, err => {
+      }, async err => {
         if (disposed) return;
-        busy = false; error = humanizeRpcError(err);
+        busy = false;
+        if (review && err?.code === 'reception_page_changed' && !progress.page_upserted) {
+          dispatchPlan = null;
+          await checkPage();
+          if (disposed) return;
+          if (review.revision) error = 'The page changed. Review the settings and finish again.';
+        } else {
+          uncertain = classifyRpcError(err).connectionCaused;
+          error = humanizeRpcError(err);
+        }
         if (ownsFocus()) pendingFocus = () => focus('[role="alert"]');
         render();
       });
@@ -406,11 +531,13 @@ export const mountLaunchWizard = (
       if (busy || previewLoading || disposed || !summarizeLaunchWizardValidation(buildWizardInput()).valid) return;
       const item = (dispatchPlan ?? makePlan()).drafts.find(d => d.draft.kind === data.kind);
       if (!item) return;
+      if (!preview) previewScroll = pane()?.scrollTop ?? 0;
       const revision = ++previewRevision;
       previewKind = data.kind!; previewLoading = true; previewError = null; preview = null; render();
       const ownsFocus = focusOwner?.capture() ?? (() => true);
       void shell.runPreview(structuredClone(item.preview)).then(result => {
         if (disposed || revision !== previewRevision) return;
+        checked.add(previewKind);
         preview = buildViewAsVisitorModel({ result, now: now() }); previewLoading = false;
         if (ownsFocus()) pendingFocus = () => focus('[aria-label="Visitor preview"]');
         render();
@@ -422,13 +549,19 @@ export const mountLaunchWizard = (
       });
     },
     'reception-wizard-close-preview': () => {
-      preview = null; render();
-      host.querySelector?.<HTMLElement>(`[data-action="reception-wizard-preview"][data-kind="${previewKind}"]`)?.focus?.({ preventScroll: true });
+      clearPreview();
+      render();
+      const container = pane();
+      if (container) container.scrollTop = previewScroll;
+      const trigger = host.querySelector?.<HTMLElement>(`[data-action="reception-wizard-preview"][data-kind="${previewKind}"]`);
+      trigger?.focus?.({ preventScroll: true });
+      trigger?.scrollIntoView?.({ block: 'nearest' });
     },
     'reception-form-add-row': (data: DOMStringMap) => {
       const step = currentStepper().current_step;
       if (busy || progress.page_upserted || !isConfigStep(step) || !data.repeaterKey) return;
-      addRepeaterRow(configs[step], data.repeaterKey); preview = null; previewRevision++; dispatchPlan = null;
+      addRepeaterRow(configs[step], data.repeaterKey);
+      edited(step);
       pendingFocus = () => {
         const rows = host.querySelectorAll?.<HTMLElement>(`.reception-form-repeater-row[data-repeater-key="${data.repeaterKey}"]`);
         const control = rows?.[rows.length - 1]?.querySelector?.<HTMLElement>('input,select,textarea');
@@ -439,7 +572,8 @@ export const mountLaunchWizard = (
     'reception-form-remove-row': (data: DOMStringMap) => {
       const step = currentStepper().current_step;
       if (busy || progress.page_upserted || !isConfigStep(step) || !data.repeaterKey || data.rowIndex === undefined) return;
-      removeRepeaterRow(configs[step], data.repeaterKey, Number(data.rowIndex)); preview = null; previewRevision++; dispatchPlan = null;
+      removeRepeaterRow(configs[step], data.repeaterKey, Number(data.rowIndex));
+      edited(step);
       pendingFocus = () => {
         const control = host.querySelector?.<HTMLElement>(`[data-action="reception-form-add-row"][data-repeater-key="${data.repeaterKey}"]`);
         control?.focus?.({ preventScroll: true }); control?.scrollIntoView?.({ block: 'nearest' });
@@ -449,8 +583,15 @@ export const mountLaunchWizard = (
   } satisfies Record<WizardMountAction, (dataset: DOMStringMap) => void>;
   const detachActions = createActionDispatcher<WizardMountAction>({ root: host, handlers });
   const detachFields = attachFieldDelegator(host, onFieldEdit);
-  render();
-  const unsubscribe = shell.subscribe?.(() => render());
+  let pageChange = shell.getState?.()?.pageChange;
+  if (opts.readPage) void checkPage();
+  else render();
+  const unsubscribe = shell.subscribe?.(state => {
+    if (opts.readPage && state.pageChange !== pageChange) {
+      pageChange = state.pageChange;
+      void checkPage();
+    } else render();
+  });
   if (shell.getState?.()?.local_calendar_booking_supported === undefined) {
     void shell.loadPage?.().catch(() => {});
   }
@@ -460,23 +601,16 @@ export const mountLaunchWizard = (
     hasUnsavedChanges: () => fingerprint() !== savedConfig,
     dispose: () => {
       if (disposed) return;
-      disposed = true; previewRevision++;
+      disposed = true; previewRevision++; loadId++;
       detachActions(); detachFields(); unsubscribe?.(); focusOwner?.dispose(); host.innerHTML = '';
     },
   };
 };
 
-// ════════════════════════════════════════════════════════════════
-// Styles — the wizard mount draws no chrome of its own beyond what
-// `LAUNCH_WIZARD_STYLES` + `RECEPTION_AUTHORING_STYLES` already cover.
-// The one addition: hide the embedded authoring forms' standalone
-// `reception-form-*` action bar inside the wizard step slot — the
-// wizard's Next / Finish / Cancel are the real controls, and the
-// embedded action bar is inert here (no handler in the dispatcher).
-// ════════════════════════════════════════════════════════════════
-
+// Only the legacy modal still receives a standalone form action bar.
 export const LAUNCH_WIZARD_MOUNT_STYLES = `
 .reception-wizard-step-slot .reception-form > .rx-action-bar {
   display: none;
 }
+${SETUP_STYLES}
 `;

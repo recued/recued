@@ -1,7 +1,8 @@
 import type { ConditionOp, Condition } from '@recued/contracts';
-import { CANONICAL_SYSTEM_FIELDS, formatHint, interpolationText } from '@recued/contracts';
+import { CANONICAL_SYSTEM_FIELDS, dateTextMs, formatHint, interpolationText, readElementText, replaceElementRefs } from '@recued/contracts';
 import { canonicalJSONStringifyStrict } from '@recued/crypto/canonical-json';
-import type { TransformFn, SortField, ReduceOp } from './types.js';
+import type { TransformContext, TransformFn, SortField, ReduceOp } from './types.js';
+import { netDateMs } from './date.js';
 import { getField, evaluateOp } from './evaluate.js';
 import { evaluateMathExpression } from './numeric.js';
 import { applyValueParam, getTransformSchema } from './schemas.js';
@@ -41,6 +42,10 @@ const preserveCanonicalFields = (
   return target;
 };
 
+/** What a single condition tests: the named field, or the item itself when no field is named, for a list of plain values.
+ *  It read `undefined` there, so `not_in` kept every item of such a list and `in` none (2026-12-25). */
+const testedValue = (item: unknown, field: string | undefined): unknown => field === undefined ? item : getField(item, field);
+
 export const filter: TransformFn = (p) => {
   const arr = p.array as unknown[];
   if (!Array.isArray(arr)) return [];
@@ -59,9 +64,9 @@ export const filter: TransformFn = (p) => {
   }
 
   // Single-condition mode: { array, field, operator, value }
-  const field = p.field as string;
+  const field = p.field as string | undefined;
   const op = p.operator as ConditionOp;
-  return arr.filter(item => evaluateOp(getField(item, field), op, p.value));
+  return arr.filter(item => evaluateOp(testedValue(item, field), op, p.value));
 };
 
 export const sort: TransformFn = (p) => {
@@ -103,7 +108,7 @@ export const map: TransformFn = (p, ctx) => {
   if (p.expression !== undefined) {
     const outputField = p.output_field as string | undefined;
     return arr.map(item => {
-      const value = resolveExpression(p.expression, item, ctx.numericExpressionValue);
+      const value = resolveExpression(p.expression, item, ctx);
       if (outputField) {
         // Spread on item already preserves `_*`; nothing extra needed.
         const out = { ...(item as Record<string, unknown>) };
@@ -195,61 +200,8 @@ export const map: TransformFn = (p, ctx) => {
 export const project: TransformFn = (p, ctx) => {
   const obj = p.object;
   if (obj === null || obj === undefined || typeof obj !== 'object' || Array.isArray(obj)) return null;
-  return resolveExpression(p.expression, obj, ctx.numericExpressionValue);
+  return resolveExpression(p.expression, obj, ctx);
 };
-
-/** Regex used to both detect and substitute {{item.path}} references. */
-/** ⛔ The character class includes `-` because JSON APIs use kebab-case constantly and
- *  the omission failed SILENTLY. `{{item.first-release-date}}` did not match, fell through
- *  to the "return as-is" branch, and the LITERAL TEMPLATE STRING was written into the
- *  projected row — a column reading `{{item.first-release-date}}` instead of `1979-11-30`,
- *  with nothing raised. Found while binding MusicBrainz, whose payload is kebab-case
- *  throughout (`first-release-date`, `primary-type`, `artist-credit`, `release-groups`).
- *
- *  ⚠ Widening is safe and was measured: a hyphen INSIDE `{{item.…}}` is unambiguously part
- *  of the key, because the ref cannot extend past its closing `}}` — so a math expression
- *  like `"{{item.a}} - {{item.b}}"` is untouched. And it can only turn a passthrough into a
- *  resolution: at the time of the change ZERO shipped recipes used a hyphenated `item` ref,
- *  so no existing behaviour changes. Plain `{{step.x.a-b}}` refs already resolved — only
- *  these six item-scoped patterns were narrow.
- *
- *  ⛔⛔ AND THEY WERE NARROW IN A SECOND WAY, FOUND THE SAME WAY: the first path
- *  character required a LETTER, so `{{item.0}}` matched nothing and shipped as
- *  literal text. `getField` has always indexed an array by a numeric segment
- *  (`if (!Number.isNaN(n) && Array.isArray(acc)) return acc[n]`) — only the
- *  regex disagreed. `track-flight-opensky` reads OpenSky state vectors, which
- *  ARE positional arrays, and rendered `{{item.0}}` for every one of twelve
- *  fields while reporting success. Twice now this comment's own list has been
- *  the thing that was wrong; the corpus check beside these tests is what will
- *  notice the third time. */
-const ITEM_REF_RE = /\{\{\s*item(?:\.([\w][\w.-]*))?\s*\}\}/g;
-
-/** Hint-aware variant for the interpolation case: `{{item.path:currency}}`.
- *  The optional `:hint` group mirrors the engine value system — a hint
- *  formats during STRING interpolation only (Case 2.5); a pure single ref
- *  ignores it and preserves type (Case 1). The math case stays hint-blind
- *  on the plain regex: a formatted string inside arithmetic is authoring
- *  nonsense, and degrading it to interpolation keeps the output readable. */
-const ITEM_REF_HINT_RE = /\{\{\s*item(?:\.([\w][\w.-]*))?(?::([a-zA-Z_]+))?\s*\}\}/g;
-
-/** Single `{{item.path | number}}` numeric-coercion form. The `| number` filter
- *  sits INSIDE the braces, so this is deliberately invisible to `ITEM_REF_RE`
- *  (which requires `}}` straight after the path) — a coercion expression is never
- *  mistaken for a plain ref by the math / interpolation cases. See
- *  `resolveExpression` Case 1.5. */
-const ITEM_NUMERIC_COERCE_RE = /^\{\{\s*item(?:\.([\w][\w.-]*))?\s*\|\s*number\s*\}\}$/;
-
-/** Single `{{item.path | date_ms}}` date-coercion form (G2 datetime unify) — the
- *  sibling of `| number` for canonical `datetime` (`date_ms`) fields. Same
- *  inside-the-braces shape, so it is equally invisible to the plain-ref / math /
- *  interpolation regexes. See `resolveExpression` Case 1.6. */
-const ITEM_DATE_COERCE_RE = /^\{\{\s*item(?:\.([\w][\w.-]*))?\s*\|\s*date_ms\s*\}\}$/;
-
-/** D-190 — email local-part projection hint (`{{item.path | local_part}}`): the
- *  substring before the FIRST '@' of the resolved value. Same inside-the-braces
- *  shape as the number / date_ms coercions, invisible to the plain-ref / math /
- *  interpolation regexes. See `resolveExpression` Case 1.7. */
-const ITEM_LOCAL_PART_RE = /^\{\{\s*item(?:\.([\w][\w.-]*))?\s*\|\s*local_part\s*\}\}$/;
 
 /** Boolean coercion for the `$ternary` condition. A vendor flag arrives as a real
  *  boolean (Salesforce `IsClosed`) OR a "true"/"false" STRING (HubSpot returns all
@@ -278,8 +230,7 @@ const coerceBool = (v: unknown): boolean =>
  *
  *  ⚠ In a `map` nested under a `foreach`, the MAP's element wins — the innermost
  *  binding, which is what `{{item.<path>}}` already does. */
-const itemField = (item: unknown, path: string | undefined): unknown =>
-  (path === undefined || path === '' ? item : getField(item, path));
+const itemField = (item: unknown, path: string): unknown => (path === '' ? item : getField(item, path));
 
 /** Evaluate a map expression in the context of a single array item.
  *
@@ -293,13 +244,14 @@ const itemField = (item: unknown, path: string | undefined): unknown =>
  *      preserving structure. Used when projecting items into a new shape.
  *   4. Anything else: returned as-is.
  */
-function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: unknown) => number): unknown {
+function resolveExpression(expr: unknown, item: unknown, ctx: Pick<TransformContext, 'numericExpressionValue' | 'timeZone' | 'currency'>): unknown {
+  const numericValue = ctx.numericExpressionValue;
   if (typeof expr === 'string') {
+    const text = readElementText(expr);
     // Case 1: single ref, entire string is {{item.path}} (an optional
     // `:hint` is accepted and IGNORED — the value-system rule: pure refs
     // preserve type, hints only format string interpolation).
-    const singleMatch = /^\{\{\s*item(?:\.([\w][\w.-]*))?(?::[a-zA-Z_]+)?\s*\}\}$/.exec(expr);
-    if (singleMatch) return itemField(item, singleMatch[1]);
+    if (text.makes === 'the value') return itemField(item, text.path);
 
     // Case 1.5: numeric coercion — `{{item.path | number}}`. Coerce the field to a
     // real number via Number() (so a numeric STRING like "30000" or an exponent
@@ -308,9 +260,8 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     // less <n>). Used by the connection-agnostic projection for `number` canonical
     // fields whose vendor value arrives as a string (G2). Returning the value
     // DIRECTLY (no math-text re-parse) is what keeps exponents + nulls correct.
-    const coerceMatch = ITEM_NUMERIC_COERCE_RE.exec(expr);
-    if (coerceMatch) {
-      const raw = itemField(item, coerceMatch[1]);
+    if (text.makes === 'number') {
+      const raw = itemField(item, text.path);
       if (raw === null || raw === undefined || raw === '') return null;
       const n = Number(raw);
       return Number.isFinite(n) ? n : null;
@@ -324,7 +275,8 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     // them as two different shapes, breaking portability + numeric date compares /
     // `:date` formatting. Number()-first honors the epoch-ms (string or number) form
     // AND keeps a real ms number exact (Date.parse would re-stringify-then-parse);
-    // a non-numeric value falls back to Date.parse (ISO → ms). A missing / empty /
+    // a non-numeric value falls back to its date text (ISO → ms; a time with no offset
+    // is on the owner's clock). A missing / empty /
     // WHITESPACE-only / unparseable value PRESERVES as null (NOT 0 / epoch — `Number("  ")`
     // is 0, which would wrongly satisfy is_not_null and read as 1970): we trim a string
     // first, so a blank cell is null and a PADDED epoch-ms (" 1735… ") still parses.
@@ -334,16 +286,14 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     // field has mis-declared its schema, and an epoch-ms range gate would instead
     // silently drop legitimately old/small epoch-ms values. Mirrors Case 1.5's null
     // discipline.
-    const dateMatch = ITEM_DATE_COERCE_RE.exec(expr);
-    if (dateMatch) {
-      const raw = itemField(item, dateMatch[1]);
+    if (text.makes === 'date_ms') {
+      const raw = itemField(item, text.path);
       if (raw === null || raw === undefined) return null;
       const trimmed = typeof raw === 'string' ? raw.trim() : raw;
       if (trimmed === '') return null;
-      const n = Number(trimmed);
+      const n = netDateMs(trimmed) ?? Number(trimmed);
       if (Number.isFinite(n)) return n;
-      const parsed = Date.parse(String(trimmed));
-      return Number.isNaN(parsed) ? null : parsed;
+      return dateTextMs(String(trimmed), ctx.timeZone);
     }
 
     // Case 1.7: email local-part — `{{item.path | local_part}}`. The substring
@@ -352,9 +302,8 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     // the whole trimmed value (a malformed/non-email value passes through);
     // missing/empty → null; a leading '@' (empty local part) → "" so the
     // `$concat` fallback drops it to null. Mirrors Cases 1.5 / 1.6's null discipline.
-    const localMatch = ITEM_LOCAL_PART_RE.exec(expr);
-    if (localMatch) {
-      const raw = itemField(item, localMatch[1]);
+    if (text.makes === 'local_part') {
+      const raw = itemField(item, text.path);
       if (raw === null || raw === undefined) return null;
       const trimmed = String(raw).trim();
       if (trimmed === '') return null;
@@ -362,46 +311,10 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
       return at === -1 ? trimmed : trimmed.slice(0, at);
     }
 
-    // Case 2: math expression — has operators AND at least one {{item.*}} ref
-    ITEM_REF_RE.lastIndex = 0; // global regex carries state across CALLS
-    // ⛔ An operator is not enough. Every Records reference is `<entity>/<id>`,
-    // so `"rental_contract/{{item.id}}"` contains `/` and was read as DIVISION:
-    // the ref substituted to a number, `rental_contract/0` evaluated, and the
-    // whole thing resolved to null. Silently — a seeded grid row arrived with a
-    // null tenancy and the write failed downstream for an unrelated-looking
-    // reason. No ref could ever be built inline in a map expression, which is
-    // why the corpus builds them in a `template` step instead.
-    //
-    // Real arithmetic has nothing but refs, numbers, operators and whitespace
-    // between its parts. Anything else — a word, a slash in a path — means the
-    // author wrote text, so it falls through to interpolation below.
-    ITEM_REF_RE.lastIndex = 0;
-    // Strip the refs and the function names `evaluateMathExpression` supports
-    // (min, max, abs, ceil, floor, round) — what remains of REAL arithmetic is
-    // only digits, operators, parens and whitespace. `round({{item.minutes}} *
-    // 125 / 60 * 100) / 100` is arithmetic; `rental_contract/{{item.id}}` is
-    // not, and the difference is a word that is not a function.
-    //
-    // ⚠ A first cut checked the leftovers without stripping the functions, and
-    // broke every priced line in `billable-hours` and `invoice-book` — the
-    // guard has to know what the evaluator accepts, or it rejects the
-    // expressions it exists to protect.
-    const withoutRefs = expr
-      .replace(ITEM_REF_RE, ' ')
-      .replace(/\b(?:min|max|abs|ceil|floor|round)\b/g, ' ');
-    // ⛔ AND PARENTHESES ALONE ARE NOT ARITHMETIC. `{{item.name}} ({{item.id}})`
-    // — a label — leaves only `( )` once its refs are stripped, which passed the
-    // character test: both refs became numbers, `0 (0)` evaluated, and every
-    // label in the list read "0". Silently, like the slash case above (found
-    // 2026-10-04 listing Home Assistant cameras). Arithmetic needs an operator,
-    // or a call to one of the functions the evaluator knows — `abs({{item.x}})`
-    // has no operator and is the one such expression in the corpus.
-    const looksArithmetic = /^[\d\s+\-*/%().,]*$/.test(withoutRefs)
-      && (/[+\-*/%]/.test(withoutRefs) || /\b(?:min|max|abs|ceil|floor|round)\s*\(/.test(expr));
-    ITEM_REF_RE.lastIndex = 0;
-    if (ITEM_REF_RE.test(expr) && /[+\-*/%()]/.test(expr) && looksArithmetic) {
-      ITEM_REF_RE.lastIndex = 0; // reset after .test()
-      const substituted = expr.replace(ITEM_REF_RE, (_, path) => {
+    // Case 2: a sum, each name in it the number it holds. What counts as one, and what only looks like it (a slash in a
+    // path, brackets around a label), is `readElementText`'s to say.
+    if (text.makes === 'a sum') {
+      const substituted = replaceElementRefs(expr, ({ path }) => {
         const v = itemField(item, path);
         const n = numericValue ? numericValue(v) : Number(v);
         if (numericValue && !Number.isFinite(n)) throw new Error('arithmetic item reference is not a finite number');
@@ -422,23 +335,14 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     // half-garbled). Reached when the engine deferred item refs for a map
     // expression (deferItem); non-deferred contexts never hand a raw item
     // ref to a map.
-    ITEM_REF_HINT_RE.lastIndex = 0;
-    if (ITEM_REF_HINT_RE.test(expr)) {
-      ITEM_REF_HINT_RE.lastIndex = 0;
-      return expr.replace(ITEM_REF_HINT_RE, (_, path: string, hint?: string) => {
-        const value = itemField(item, path);
-        return hint
-          ? formatHint(value, hint as Parameters<typeof formatHint>[1])
-          : interpolationText(value);
-      });
-    }
-
-    // Plain string without refs — return literally
-    return expr;
+    return replaceElementRefs(expr, ({ path, hint }) => {
+      const value = itemField(item, path);
+      return hint ? formatHint(value, hint, ctx.timeZone, ctx.currency) : interpolationText(value);
+    });
   }
 
   if (typeof expr === 'object' && expr != null) {
-    if (Array.isArray(expr)) return expr.map(e => resolveExpression(e, item, numericValue));
+    if (Array.isArray(expr)) return expr.map(e => resolveExpression(e, item, ctx));
     // Case 3.5: conditional construct `{ $ternary: { if, then, else } }`. Resolve
     // `if`, BOOL-coerce it, and return the resolved `then` (truthy) or `else`. The
     // branches resolve recursively, so a `$ternary` can nest (the CRM closed-state
@@ -448,9 +352,9 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
     const ternary = (expr as Record<string, unknown>).$ternary;
     if (ternary !== undefined && typeof ternary === 'object' && ternary !== null && !Array.isArray(ternary)) {
       const t = ternary as Record<string, unknown>;
-      return coerceBool(resolveExpression(t.if, item, numericValue))
-        ? resolveExpression(t.then, item, numericValue)
-        : resolveExpression(t.else, item, numericValue);
+      return coerceBool(resolveExpression(t.if, item, ctx))
+        ? resolveExpression(t.then, item, ctx)
+        : resolveExpression(t.else, item, ctx);
     }
     // Case 3.6: string concat `{ $concat: { parts: [...], separator?, fallback? } }`.
     // Resolve each part, DROP empty/whitespace ones, join the rest with `separator`
@@ -464,17 +368,17 @@ function resolveExpression(expr: unknown, item: unknown, numericValue?: (value: 
       const parts = Array.isArray(c.parts) ? c.parts : [];
       const separator = typeof c.separator === 'string' ? c.separator : '';
       const asStr = (v: unknown): string => (v === null || v === undefined ? '' : safeString(v).trim());
-      const pieces = parts.map((p) => asStr(resolveExpression(p, item, numericValue))).filter((s) => s.length > 0);
+      const pieces = parts.map((p) => asStr(resolveExpression(p, item, ctx))).filter((s) => s.length > 0);
       if (pieces.length > 0) return pieces.join(separator);
       if (c.fallback !== undefined) {
-        const fb = asStr(resolveExpression(c.fallback, item, numericValue));
+        const fb = asStr(resolveExpression(c.fallback, item, ctx));
         return fb.length > 0 ? fb : null;
       }
       return null;
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(expr)) {
-      setSafe(out, k, resolveExpression(v, item, numericValue));
+      setSafe(out, k, resolveExpression(v, item, ctx));
     }
     return out;
   }
@@ -686,9 +590,9 @@ export const partition: TransformFn = (p) => {
       return useAny ? conds.some(test) : conds.every(test);
     };
   } else {
-    const field = p.field as string;
+    const field = p.field as string | undefined;
     const op = p.operator as ConditionOp;
-    predicate = (item) => evaluateOp(getField(item, field), op, p.value);
+    predicate = (item) => evaluateOp(testedValue(item, field), op, p.value);
   }
 
   const matched: unknown[] = [];

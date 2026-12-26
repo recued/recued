@@ -9,7 +9,8 @@ import {
 } from '@recued/contracts';
 import { isInboundFileRecordId, isOriginalInboundFile, type InboundFileCollection } from './collections/file/inbound-file-collection.js';
 import { buildShareUrl } from './ports/reception/token-primitives.js';
-import { makeRequestedUploadEndpoint, stageRequestedUpload } from './reception-requested-upload.js';
+import type { DocumentArrivals } from './reception-document-arrivals.js';
+import { createKnownSender, makeRequestedUploadEndpoint, oneLine, stageRequestedUpload, typedSender } from './reception-requested-upload.js';
 import type { RecordsStore } from './records/store.js';
 import { createMonthlyDocumentRequests, type MonthlyDocumentDraft } from './reception-document-monthly.js';
 import type { PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
@@ -40,7 +41,14 @@ interface ChecklistRow {
   request_id: string;
   request_incarnation: string;
   items_json: string;
+  /** The send claim of the reminder that took this link to the client; null for a link the owner shared. */
+  reminder_id: string | null;
+  /** From when the same list may be reminded of again; null for a link the owner shared. */
+  reminder_due_at: number | null;
+  /** The address that reminder went to; null for a link the owner shared. */
+  reminder_to: string | null;
 }
+type ChecklistScope = Pick<ChecklistRow, 'request_id' | 'request_incarnation'>;
 type ChecklistStatus = NonNullable<SharedDocumentChecklist['active']>['items'][number]['state'];
 
 interface MintOptions {
@@ -48,6 +56,21 @@ interface MintOptions {
   pepper: Buffer;
   baseUrl: string;
   checkEnable: (endpoint: EndpointSummary, now: number) => void;
+}
+
+/** What a reminder about missing documents rests on, as it stands now (`document-reminders.ts`). */
+export interface DocumentReminderRequest {
+  target: DocumentUploadTarget;
+  open: boolean;
+  client_name: string;
+  client_email: string;
+  matter: string;
+  /** The documents the reminder names, in its order; null when one of them is no longer a missing document of this request. */
+  items: DocumentChecklistSelection[] | null;
+  /** The ids of those of `items` that have been handed in and wait for the owner's look. */
+  handed_in: string[];
+  /** The links earlier reminders of this request went out with, newest first, also those that have ended. */
+  links: { endpoint_id: string; reminder_id: string; expires_at: number; due_at: number; works: boolean }[];
 }
 
 type UploadReview = Extract<DocumentUploadChange, { action: 'confirm' | 'decline' }>;
@@ -70,8 +93,19 @@ const checkedDate = (value: unknown): string => {
   if (!isDay(value)) throw new RpcError('bad_request', 'Enter a valid date for Valid through.', 400);
   return value;
 };
+export const sameAddress = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** A reminder's link is for whoever the reminder went to. Once the owner has corrected the client's address, the one who
+ *  got it at the old address has no business on that client's list (2026-12-25). A link the owner shared names no address. */
+const forThisAddress = ({ reminder_to }: Pick<ChecklistRow, 'reminder_to'>, client_email: unknown): boolean =>
+  reminder_to === null || typeof client_email === 'string' && sameAddress(reminder_to, client_email);
+/** Lets the clock move on. The papers of a request stand in the order they were saved in, and two saved within the same
+ *  millisecond stand in none. */
+const nextMillisecond = (): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1); };
+/** What the client's page is headed: whose papers, and of which month. The name gives way, never the month. */
+const checklistTitle = (client: string, period?: string) => `Document checklist for ${oneLine(client, 60)}${
+  period ? `, ${new Date(`${period}-01T00:00:00Z`).toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' })}` : ''}`;
 const dropConfig = (label: string, kind: DropLinkConfig['link_kind']): DropLinkConfig => ({
-  display_name: label.trim().replace(/\s+/g, ' ').slice(0, DROP_LINK_DISPLAY_NAME_MAX),
+  display_name: oneLine(label, DROP_LINK_DISPLAY_NAME_MAX),
   link_kind: kind, expiry_days: DROP_LINK_EXPIRY_DAYS_DEFAULT,
   size_cap_bytes: DROP_LINK_SIZE_CAP_DEFAULT_BYTES, allowed_mime_types: DROP_LINK_ALLOWED_MIME_TYPES,
   max_uploads_per_endpoint_per_day: kind === 'one_time' ? 1 : DOCUMENT_CHECKLIST_ITEM_MAX,
@@ -152,9 +186,24 @@ export const createReceptionDocumentUploads = (deps: {
   const activeByRequest = db.prepare(`
     SELECT c.* FROM reception_document_checklists c JOIN public_endpoint_registry e USING(endpoint_id)
     WHERE c.request_id=? AND c.request_incarnation=? AND e.revoked_at IS NULL AND e.expires_at>?
-    ORDER BY e.created_at DESC, e.endpoint_id LIMIT 1
+    ORDER BY e.created_at DESC, c.rowid DESC
   `);
-  const activeChecklist = (id: string, incarnation: string) => activeByRequest.get(id, incarnation, deps.now()) as ChecklistRow | undefined;
+  const reminderLinks = db.prepare(`
+    SELECT c.endpoint_id, c.reminder_id, c.reminder_to, c.reminder_due_at AS due_at, e.expires_at, e.enabled=1 AND e.revoked_at IS NULL AND e.expires_at>? AS works
+    FROM reception_document_checklists c JOIN public_endpoint_registry e USING(endpoint_id)
+    WHERE c.request_id=? AND c.request_incarnation=? AND c.reminder_id IS NOT NULL
+    ORDER BY e.created_at DESC, c.rowid DESC
+  `);
+  const knownSender = createKnownSender(db, endpoints);
+  /** Newest first. The owner shares one at a time; a reminder makes one of its own beside those the client has (2026-12-24),
+   *  so an older email's link runs to its own end instead of meeting the client dead. */
+  const addressOf = (request_id: string): unknown => records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, 'request', request_id)?.record.client_email;
+  const activeChecklists = (id: string, incarnation: string): ChecklistRow[] => {
+    const rows = activeByRequest.all(id, incarnation, deps.now()) as ChecklistRow[];
+    if (rows.every(({ reminder_to }) => reminder_to === null)) return rows;
+    return rows.filter(row => forThisAddress(row, addressOf(id)));
+  };
+  const activeChecklist = (id: string, incarnation: string): ChecklistRow | undefined => activeChecklists(id, incarnation)[0];
   const activeEndpoint = (id: string) => {
     const endpoint = endpoints.findById(id);
     return endpoint && endpoint.revoked_at === null && endpoint.expires_at !== null && endpoint.expires_at > deps.now() ? endpoint : null;
@@ -248,7 +297,9 @@ export const createReceptionDocumentUploads = (deps: {
       };
     }
     const link = activeEndpoint(endpoint_id);
-    if (link && (!binding.checklist_endpoint_id || activeEndpoint(binding.checklist_endpoint_id))) {
+    const list = binding.checklist_endpoint_id ? checklistByEndpoint.get(binding.checklist_endpoint_id) as ChecklistRow | undefined : undefined;
+    if (link && (!binding.checklist_endpoint_id
+      || activeEndpoint(binding.checklist_endpoint_id) && (!list || forThisAddress(list, row.request.record.client_email)))) {
       return { state: 'waiting', endpoint_id, expires_at: link.expires_at!, enabled: link.enabled };
     }
   };
@@ -288,8 +339,10 @@ export const createReceptionDocumentUploads = (deps: {
       const saved_file_review = retainedFiles?.configured() && row.document.status === 'missing'
         ? { request_incarnation: row.request.incarnation, expected_version: row.document._record.version,
             expected_revision: row.document._record.revision } : undefined;
-      const shared = activeChecklist(row.request.record.id, row.request.incarnation);
-      if (shared && itemsOf(shared).some(item => item.id === target.id && item.incarnation === target.incarnation)) {
+      // A link for this one document keeps its own view here, where the owner can revoke it, though a reminder lists it too.
+      const ownLink = view.state === 'waiting' && latest(target)?.checklist_endpoint_id === null;
+      const shared = ownLink ? [] : activeChecklists(row.request.record.id, row.request.incarnation);
+      if (shared.some(list => itemsOf(list).some(item => item.id === target.id && item.incarnation === target.incarnation))) {
         return { label: view.label, client_name: view.client_name, state: 'shared', supports_validity: true, ...(saved_file_review ? { saved_file_review } : {}) };
       }
       if (saved_file_review) return { ...view, saved_file_review };
@@ -344,7 +397,9 @@ export const createReceptionDocumentUploads = (deps: {
     }
     updateBinding();
     const { request, label } = readTarget(target);
-    const config = { ...dropConfig(label, 'one_time'), instructions: 'Upload the requested file. This link accepts one file.' };
+    const sender = knownSender();
+    const config = { ...dropConfig(label, 'one_time'),
+      instructions: `Upload the requested file${sender ? ` for ${sender}` : ''}. This link accepts one file.` };
     const { endpoint_id, bearer_secret } = makeEndpoint(config, DOCUMENT_INTAKE_DROP_CONFIG, deps.now() + config.expiry_days * DAY_MS, options);
     insert.run(endpoint_id, target.id, target.incarnation, request.record.id, request.incarnation, null, replacement?.expected_revision ?? null);
     return { endpoint_id, share_url_once: buildShareUrl({
@@ -360,23 +415,25 @@ export const createReceptionDocumentUploads = (deps: {
     const request = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, 'request', target.id);
     const client_name = request?.record.client_name;
     if (!request || request.incarnation !== target.incarnation || typeof client_name !== 'string') throw checklistGone();
-    return { client_name, open: request.record.status === 'open' };
+    return { client_name, open: request.record.status === 'open', client_email: request.record.client_email };
   };
 
-  const forChecklist = (checklist: ChecklistRow, item: DocumentChecklistSelection) => {
+  const forChecklist = (checklist: ChecklistScope, item: DocumentChecklistSelection) => {
     const row = readTarget(item);
     if (row.request.record.id !== checklist.request_id || row.request.incarnation !== checklist.request_incarnation
       || row.label !== item.label) throw checklistGone();
     return row;
   };
 
-  const itemStatus = (checklist: ChecklistRow, item: DocumentChecklistSelection): { state: ChecklistStatus; generation?: string } => {
+  const itemStatus = (checklist: ChecklistScope, item: DocumentChecklistSelection): { state: ChecklistStatus; generation?: string } => {
     try {
       const row = forChecklist(checklist, item);
       const view = readUpload(item, row);
       if (view.state === 'received') return { state: 'received' };
       if (row.document.status === 'proposed') return { state: 'under_review' };
-      if (view.state === 'missing' || view.state === 'waiting' && latest(item)?.checklist_endpoint_id === checklist.endpoint_id) {
+      // Waiting through whichever link: a client with two can start in the one and finish in the other. Only the upload
+      // started last can still arrive (`canReceive`), so the document is never taken twice.
+      if (view.state === 'missing' || view.state === 'waiting') {
         return { state: 'needed', generation: latest(item)?.endpoint_id ?? 'first' };
       }
       if (view.state === 'processing' || view.state === 'ready' || view.state === 'unavailable') {
@@ -394,16 +451,19 @@ export const createReceptionDocumentUploads = (deps: {
       throw new RpcError('bad_request', 'Open a document request and choose a checklist page.', 400);
     }
     const { target, cursor } = input;
-    const request = readRequest(target);
-    const active = activeChecklist(target.id, target.incarnation);
+    const sender_name = knownSender();
+    const { client_name, open } = readRequest(target);
+    const request = { client_name, open, ...(sender_name ? { sender_name } : {}) };
+    const [active, ...older] = activeChecklists(target.id, target.incarnation);
     const endpoint = active && activeEndpoint(active.endpoint_id);
     if (active && endpoint) {
       return { ...request, candidates: [], active: { endpoint_id: endpoint.endpoint_id, expires_at: endpoint.expires_at!, enabled: endpoint.enabled,
+        ...(active.reminder_id !== null ? { from_reminder: true as const } : {}), ...(older.length ? { older_links: older.length } : {}),
         items: itemsOf(active).map(item => ({ label: item.label, state: itemStatus(active, item).state })) } };
     }
     if (!request.open) return { ...request, candidates: [] };
     const page = records.ownerSearch({ owner: DOCUMENT_INTAKE_OWNER, entity: DOCUMENT_INTAKE_ITEM,
-      filters: { request_ref: `request/${target.id}`, status: 'missing' }, limit: 50, ...(cursor ? { cursor } : {}) });
+      filters: { request_ref: `request/${target.id}`, status: 'missing' }, sort: '_record.created_at', limit: 50, ...(cursor ? { cursor } : {}) });
     const candidates: DocumentChecklistSelection[] = [];
     for (const row of page.records) {
       const snapshot = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, DOCUMENT_INTAKE_ITEM, row.id);
@@ -415,16 +475,24 @@ export const createReceptionDocumentUploads = (deps: {
     return { ...request, candidates, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
   };
 
-  const mintChecklist = (options: MintOptions, period?: string) => {
-    const config = dropConfig(period ? `Document checklist · ${period}` : 'Document checklist', 'repeated');
+  /** `request_id`, for a link made from a request that is open already: the link then carries the start of that request's id,
+   *  so "Chase the missing documents" can refuse another client's link pasted by mistake (2026-12-24). A monthly request needs
+   *  none, since it is found by its link. */
+  const mintChecklist = (options: MintOptions, client: string, sender_name = knownSender(), period?: string, request_id?: string) => {
+    const config = { ...dropConfig(checklistTitle(client, period), 'repeated'), ...(sender_name ? { sender_name } : {}) };
     const expires_at = deps.now() + config.expiry_days * DAY_MS;
     const { endpoint_id, bearer_secret } = makeEndpoint(config, DOCUMENT_CHECKLIST_DROP_CONFIG, expires_at, options);
     const url = new URL(buildShareUrl({ base_url: options.baseUrl, kind: 'drop_link', endpoint_id, bearer_secret }));
     url.pathname += '/checklist';
+    if (request_id !== undefined) url.searchParams.set('for', request_id.slice(0, 15));
     return { endpoint_id, expires_at, share_url_once: url.href };
   };
-  const recordChecklist = db.prepare('INSERT INTO reception_document_checklists(endpoint_id,request_id,request_incarnation,items_json) VALUES(?,?,?,?)');
-  const shareChecklist = db.transaction((target: DocumentUploadTarget, items: DocumentChecklistSelection[], options: MintOptions) => {
+  const insertChecklist = db.prepare('INSERT INTO reception_document_checklists(endpoint_id,request_id,request_incarnation,items_json,reminder_id,reminder_due_at,reminder_to) VALUES(?,?,?,?,?,?,?)');
+  const recordChecklist = (endpoint_id: string, request: DocumentUploadTarget, items: readonly DocumentChecklistSelection[],
+    reminder?: { reminder_id: string; due_at: number; to: string }) =>
+    insertChecklist.run(endpoint_id, request.id, request.incarnation, JSON.stringify(items), reminder?.reminder_id ?? null, reminder?.due_at ?? null,
+      reminder?.to ?? null);
+  const shareChecklist = db.transaction((target: DocumentUploadTarget, items: DocumentChecklistSelection[], options: MintOptions, sender?: string) => {
     const request = readRequest(target);
     if (!request.open || activeChecklist(target.id, target.incarnation)) throw conflict('Reload the request before sharing its checklist.');
     if (!Array.isArray(items) || !items.length || items.length > DOCUMENT_CHECKLIST_ITEM_MAX
@@ -433,22 +501,77 @@ export const createReceptionDocumentUploads = (deps: {
       throw new RpcError('bad_request', `Choose between 1 and ${DOCUMENT_CHECKLIST_ITEM_MAX} checklist items.`, 400);
     }
     updateBinding();
-    const scope = { endpoint_id: '', request_id: target.id, request_incarnation: target.incarnation, items_json: '' };
+    const scope: ChecklistScope = { request_id: target.id, request_incarnation: target.incarnation };
     const selections = items.map(item => {
       const row = forChecklist(scope, item);
       if (readUpload(item, row).state !== 'missing') throw conflict('An item changed. Refresh the checklist and review what to share.');
       return { id: item.id, incarnation: item.incarnation, label: row.label };
     });
-    const link = mintChecklist(options, monthly.periodForRequest(target));
-    recordChecklist.run(link.endpoint_id, target.id, target.incarnation, JSON.stringify(selections));
+    const link = mintChecklist(options, request.client_name,
+      sender === undefined ? undefined : typedSender(sender), monthly.periodForRequest(target), target.id);
+    recordChecklist(link.endpoint_id, target, selections);
     return link;
   });
+
+  const readReminder = (request_id: string, documents: readonly string[]): DocumentReminderRequest | null => {
+    if (records.getNamespaceState(DOCUMENT_INTAKE_OWNER)?.state !== 'ready') {
+      throw new RpcError('not_configured', 'The Client Document Intake checklist is unavailable.', 503);
+    }
+    const request = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, 'request', request_id);
+    if (!request || typeof request.record.client_name !== 'string') return null;
+    const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+    const scope: ChecklistScope = { request_id, request_incarnation: request.incarnation };
+    const items = documents.flatMap((id): DocumentChecklistSelection[] => {
+      const document = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, DOCUMENT_INTAKE_ITEM, id);
+      return document?.record.status === 'missing' && document.record.request_ref === `request/${request_id}` && text(document.record.label)
+        ? [{ id, incarnation: document.incarnation, label: document.record.label as string }] : [];
+    });
+    return {
+      target: { id: request_id, incarnation: request.incarnation }, open: request.record.status === 'open',
+      client_name: request.record.client_name, client_email: text(request.record.client_email), matter: text(request.record.matter),
+      items: items.length === documents.length ? items : null,
+      handed_in: items.filter(item => itemStatus(scope, item).state === 'under_review').map(item => item.id),
+      links: (reminderLinks.all(deps.now(), request_id, request.incarnation) as (Omit<DocumentReminderRequest['links'][number], 'works'>
+        & Pick<ChecklistRow, 'reminder_to'> & { works: number })[])
+        .map(({ reminder_to, works, ...link }) => ({ ...link, works: works === 1 && forThisAddress({ reminder_to }, request.record.client_email) })),
+    };
+  };
+  /** What the client of a request still has to send, as the owner calls it, in the order it was entered. What they have
+   *  handed in is not among it. */
+  const readOwed = (request_id: string): string[] => {
+    const request = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, 'request', request_id);
+    if (!request) return [];
+    const scope: ChecklistScope = { request_id, request_incarnation: request.incarnation };
+    return records.ownerSearch({ owner: DOCUMENT_INTAKE_OWNER, entity: DOCUMENT_INTAKE_ITEM,
+      filters: { request_ref: `request/${request_id}`, status: 'missing' }, sort: '_record.created_at', limit: 100 }).records.flatMap((row) => {
+      const incarnation = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, DOCUMENT_INTAKE_ITEM, row.id)?.incarnation;
+      return incarnation !== undefined && typeof row.label === 'string'
+        && itemStatus(scope, { id: row.id, incarnation, label: row.label }).state === 'needed' ? [row.label] : [];
+    });
+  };
+  /** One link for one reminder, beside those the client has. `reminder_id` is the claim its email goes out under, `due_at`
+   *  the moment from which the same list may go out again. */
+  const makeReminderLink = db.transaction((request: DocumentReminderRequest, options: MintOptions, sender_name: string, due_at: number,
+    reminderId: (endpoint_id: string) => string) => {
+    if (!request.open || !request.items?.length) throw conflict('Reload the request before sharing its checklist.');
+    updateBinding();
+    const link = mintChecklist(options, request.client_name, knownSender() ?? oneLine(sender_name, DROP_LINK_DISPLAY_NAME_MAX),
+      monthly.periodForRequest(request.target), request.target.id);
+    const reminder_id = reminderId(link.endpoint_id);
+    recordChecklist(link.endpoint_id, request.target, request.items, { reminder_id, due_at, to: request.client_email });
+    return { ...link, reminder_id };
+  });
+  const linkOfReminder = db.prepare<[string, number], string>(`
+    SELECT c.endpoint_id FROM reception_document_checklists c JOIN public_endpoint_registry e USING(endpoint_id)
+    WHERE c.reminder_id=? AND e.revoked_at IS NULL AND e.expires_at>?
+  `).pluck();
 
   const liveChecklist = (id: string) => {
     const endpoint = activeEndpoint(id);
     const row = checklistByEndpoint.get(id) as ChecklistRow | undefined;
-    if (!endpoint?.enabled || !isDocumentChecklistEndpoint(endpoint) || !row
-      || !readRequest({ id: row.request_id, incarnation: row.request_incarnation }).open) throw checklistGone();
+    if (!endpoint?.enabled || !isDocumentChecklistEndpoint(endpoint) || !row) throw checklistGone();
+    const request = readRequest({ id: row.request_id, incarnation: row.request_incarnation });
+    if (!request.open || !forThisAddress(row, request.client_email)) throw checklistGone();
     return { endpoint, row };
   };
 
@@ -552,7 +675,7 @@ export const createReceptionDocumentUploads = (deps: {
 
   const inspectMonthly = (target: DocumentUploadTarget, selections: DocumentChecklistSelection[]):
     Pick<MonthlyDocumentCycle, 'state' | 'items' | 'link_expires_at'> => {
-    const scope = { endpoint_id: '', request_id: target.id, request_incarnation: target.incarnation, items_json: '' };
+    const scope: ChecklistScope = { request_id: target.id, request_incarnation: target.incarnation };
     let open: boolean;
     try { open = readRequest(target).open; }
     catch (error) {
@@ -580,12 +703,43 @@ export const createReceptionDocumentUploads = (deps: {
         : items.some(item => item.state === 'under_review') ? 'review_uploads' : 'waiting';
     return { state, items, ...(endpoint?.enabled && endpoint.expires_at ? { link_expires_at: endpoint.expires_at } : {}) };
   };
+  type Arrived = Binding & { uploaded_at: number };
+  const untold = db.prepare<[], Arrived>(`
+    SELECT d.*, b.uploaded_at FROM reception_document_requests d
+      JOIN reception_drop_blob_metadata b ON b.endpoint_id=d.endpoint_id AND b.processing_outcome='processed'
+      WHERE d.arrival_told_at IS NULL ORDER BY b.uploaded_at, d.rowid
+  `);
+  const markTold = db.prepare('UPDATE reception_document_requests SET arrival_told_at=? WHERE endpoint_id=?');
+  const takeArrivals = db.transaction((settledBefore: number): DocumentArrivals[] => {
+    if (records.getNamespaceState(DOCUMENT_INTAKE_OWNER)?.state !== 'ready') return [];
+    const byRequest = new Map<string, Arrived[]>();
+    for (const row of untold.all()) byRequest.set(row.request_incarnation, [...byRequest.get(row.request_incarnation) ?? [], row]);
+    const arrivals: DocumentArrivals[] = [];
+    for (const rows of byRequest.values()) {
+      if (rows.at(-1)!.uploaded_at > settledBefore) continue;
+      const documents: DocumentArrivals['documents'] = [];
+      let client_name = '';
+      for (const row of rows) {
+        markTold.run(deps.now(), row.endpoint_id);
+        let view: DocumentUploadView | undefined;
+        try { view = get({ id: row.document_id, incarnation: row.document_incarnation }); }
+        catch (error) { if (!(error instanceof RpcError) && !(error instanceof RecordsContractError)) throw error; }
+        // Accepted, declined, replaced or deleted meanwhile: the owner has seen it, or it is gone.
+        const waiting = view?.state === 'received' ? view.replacement : view;
+        if (!view || waiting?.state !== 'ready' || waiting.endpoint_id !== row.endpoint_id) continue;
+        client_name = view.client_name;
+        documents.push({ id: row.document_id, label: view.label, endpoint_id: row.endpoint_id });
+      }
+      if (documents.length) arrivals.push({ client_name, documents });
+    }
+    return arrivals;
+  });
   const monthly = createMonthlyDocumentRequests({ db, records, now: deps.now, timeZone: deps.timeZone, inspect: inspectMonthly });
   const publishMonthly = (draft: MonthlyDocumentDraft, options: MintOptions) => {
     const requestBinding = checkedBinding(deps.createBinding?.('request'), 'request', 'create');
     const itemBinding = checkedBinding(deps.createBinding?.(DOCUMENT_INTAKE_ITEM), DOCUMENT_INTAKE_ITEM, 'create');
     updateBinding();
-    const link = mintChecklist(options, draft.period);
+    const link = mintChecklist(options, draft.client_name, undefined, draft.period);
     const create = (binding: RecordsExecutionBinding, values: Record<string, unknown>): DocumentUploadTarget => {
       const result = records.execute({ binding, principal: 'user_self', args: { values } }) as { record: { id: string } };
       const snapshot = records.reviewSnapshot(DOCUMENT_INTAKE_OWNER, binding.entity, result.record.id);
@@ -595,10 +749,12 @@ export const createReceptionDocumentUploads = (deps: {
     const request = create(requestBinding, { endpoint_ref: link.endpoint_id,
       client_name: draft.client_name, client_email: draft.client_email, matter: `Monthly documents · ${draft.period}`,
       status: 'open', opened_at: new Date(deps.now()).toISOString(), due_at: new Date(link.expires_at).toISOString() });
-    const items = draft.labels.map(label => ({ ...create(itemBinding, {
-      request_ref: 'request/' + request.id, label, status: 'missing',
-    }), label }));
-    recordChecklist.run(link.endpoint_id, request.id, request.incarnation, JSON.stringify(items));
+    const items = draft.labels.map(label => {
+      const item = { ...create(itemBinding, { request_ref: 'request/' + request.id, label, status: 'missing' }), label };
+      nextMillisecond();
+      return item;
+    });
+    recordChecklist(link.endpoint_id, request, items);
     return { ...link, request, items };
   };
 
@@ -614,8 +770,32 @@ export const createReceptionDocumentUploads = (deps: {
     mint: (target: DocumentUploadTarget, options: MintOptions, replacement?: ApprovedDocumentReview) => mint.immediate(target, options, replacement),
     review: (change: UploadReview): void => review.immediate(change),
     readChecklist,
-    shareChecklist: (target: DocumentUploadTarget, items: DocumentChecklistSelection[], options: MintOptions) =>
-      shareChecklist.immediate(target, items, options),
+    shareChecklist: (target: DocumentUploadTarget, items: DocumentChecklistSelection[], options: MintOptions, sender?: string) =>
+      shareChecklist.immediate(target, items, options, sender),
+    /** Every link of this request that has not ended, newest first: what the owner's "Revoke link" closes. */
+    activeChecklistLinks: (target: DocumentUploadTarget): string[] =>
+      activeChecklists(target.id, target.incarnation).map(list => list.endpoint_id),
+    readReminder,
+    readOwed,
+    makeReminderLink: (request: DocumentReminderRequest, options: MintOptions, sender_name: string, due_at: number, reminderId: (endpoint_id: string) => string) =>
+      makeReminderLink.immediate(request, options, sender_name, due_at, reminderId),
+    /** The link the reminder with this send claim went out with, while it has not ended. */
+    openReminderLink: (reminder_id: string): string | undefined => linkOfReminder.get(reminder_id, deps.now()),
+    /** Whether a reminder's link can still be handed over: it was not closed and its request is open. */
+    canHandOver: (id: string): boolean => {
+      try { return liveChecklist(id).row.reminder_id !== null; }
+      catch (error) { if (error instanceof RpcError || error instanceof RecordsContractError) return false; throw error; }
+    },
+    /** Whether a reminder brought this client a link that works, for the page of an older one that has ended. A link
+     *  shared by hand does not count: which message carries it, only the owner knows. Whoever had an address that the
+     *  owner has corrected since is not this client. */
+    clientHasNewerLink(id: string): boolean {
+      const list = checklistByEndpoint.get(id) as ChecklistRow | undefined;
+      const old: ChecklistScope | undefined = list ?? bindingFor(id);
+      if (!old || list && !forThisAddress(list, addressOf(list.request_id))) return false;
+      return activeChecklists(old.request_id, old.request_incarnation)
+        .some(list => list.reminder_id !== null && activeEndpoint(list.endpoint_id)?.enabled === true);
+    },
     readGuestChecklist: (id: string) => {
       const { row } = liveChecklist(id);
       return itemsOf(row).map((item, ordinal) => ({ label: item.label, ordinal, ...itemStatus(row, item) }));
@@ -645,6 +825,9 @@ export const createReceptionDocumentUploads = (deps: {
         throw error;
       }
     },
+    /** The documents that wait for the owner's look and that they have not been told of, by request.
+     *  Each is given out once; a request that got a file after `settledBefore` waits for the next call. */
+    takeArrivals: (settledBefore: number): DocumentArrivals[] => takeArrivals.immediate(settledBefore),
     /** Publish the review artifact and its receipt pointer together. The
      * ordinary drop task is only used for uploads with no checklist target. */
     stage(upload: DropBlobSummary, now: number): boolean {

@@ -102,6 +102,15 @@ describe('D-341 slice B1 — the gate asks the host for a trigger pre-approval',
     }
   });
 
+  it('D-423 — a browser write whose pass host says it must ask is held, and no pre-approval is asked for it', async () => {
+    for (const [answer, consulted, runs] of [['ask', 0, 0], [false, 1, 1], [true, 0, 1]] as const) {
+      const { executor, inner, admit } = gate({ browserPasses: { admit: async () => answer } });
+      const call = executor('dom-write', { page: '1:A', ref: 'e1', value: '482915' }, undefined, undefined, STEP);
+      if (answer === 'ask') await held(call); else await call;
+      expect([admit.mock.calls.length, inner.mock.calls.length], String(answer)).toEqual([consulted, runs]);
+    }
+  });
+
   it('`ask` before the lift is waivable too', async () => {
     const { executor, inner } = gate({ evaluateAdmission: () => ask({ authorization_provenance: { pre_lift_approval: 'ask' } }) });
     await expect(executor('recued-core.body-signals.daily_metric.batch', {}, undefined, undefined, STEP)).resolves.toEqual({ saved: 3 });

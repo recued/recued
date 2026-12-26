@@ -26,6 +26,8 @@ export const mountCustomerStatementView = <T extends { statement_hash: string }>
   read(id: string): Promise<T>;prepare(statement: T,sender: string,recipient: string): Promise<CustomerJobPaymentStatementDraftResult>;
   documentModel?: (statement: T) => CustomerFinancialDocument;
   validate(statement: T,id: string): boolean;lines(statement: T): string[];heading(statement: T): string;
+  /** The downloaded copy's name: whose it is, and of which day. */
+  fileName(statement: T): string;
 }) => {
   const { document: doc } = opts;
   const focusOwner = trackCustomerWorkspaceFocus(doc);
@@ -86,9 +88,15 @@ export const mountCustomerStatementView = <T extends { statement_hash: string }>
   });
   const download = button(`Download ${label}`,exportActions,() => {
     if (!statement || disposed) return;
-    try { downloadReceiptHtml(doc,root,`${opts.kind === 'job-payment' ? 'job-statement' : opts.kind === 'account-payment' ? 'account-payment-receipt' : 'account-statement'}-${statement.statement_hash.slice(0,16)}.html`,html(statement)); }
+    try { downloadReceiptHtml(doc,root,opts.fileName(statement),html(statement)); }
     catch (error) { status.textContent = message(error); }
   });
+  if (accountLayout) {
+    for (const [action, shortLabel] of [[print, 'Print / PDF'], [download, 'Download'], [refresh, 'Refresh'], [close, 'Close']] as const) {
+      action.setAttribute('aria-label', action.textContent ?? shortLabel);
+      action.textContent = shortLabel;
+    }
+  }
   const delivery = accountLayout ? doc.createElement('div') : undefined;
   if (delivery) {
     delivery.className = 'statement-delivery';
@@ -212,9 +220,9 @@ export const mountCustomerStatementView = <T extends { statement_hash: string }>
       finally { if (!disposed && current === generation) { busy = false;controls(); } }
     })();
   });
-  const open = async (id: string,onClosed?: () => void) => {
+  const open = async (id: string,onClosed?: () => void,reveal = true) => {
     if (disposed || busy || !canReplace()) return;
-    const ownsFocus = focusOwner.capture();selected = id;returnFocus = onClosed;heading.textContent = title;root.hidden = false;await load();if (!disposed && ownsFocus()) focusCustomerWorkspace(root);
+    const ownsFocus = focusOwner.capture();selected = id;returnFocus = onClosed;heading.textContent = title;root.hidden = false;await load();if (reveal && !disposed && ownsFocus()) focusCustomerWorkspace(root);
   };
   if (opts.mail) {
     add('style',`${FORM_RENDERER_STYLES}\n${MAIL_COMPOSE_STYLES}`,composeHost);
@@ -222,7 +230,7 @@ export const mountCustomerStatementView = <T extends { statement_hash: string }>
     compose = mountMailCompose(composeHost,{ ...mail,onStateChanged: () => { mail.onStateChanged?.();if (!disposed) controls(); } });
   }
   controls();
-  return { open,hasOpenEmail,
+  return { open,hasOpenEmail,isOpen: () => !root.hidden,
     reset: () => {
       if (disposed || busy || !canReplace()) return false;
       generation++;statement = null;dirty = false;clearPrint();root.hidden = true;clearCopy();emailForm.hidden = true;controls();return true;

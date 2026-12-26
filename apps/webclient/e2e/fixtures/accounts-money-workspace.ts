@@ -75,7 +75,19 @@ export const installAccountsMoneyWorkspaceFixture = () => {
     if(fixture.hold===method){fixture.hold=undefined;held=true;await new Promise<void>(resolve=>{fixture.release=resolve;});}
     if(fixture.fail===method||params.get('finance_fail')===method||held&&method.endsWith('.prepare'))return{error:{code:'UNAVAILABLE',message:'Financial view unavailable. Try again.'}};
     let result: unknown;
-    if(method==='reception.accounts.list'){accounts??=clone((await original(method,args))!.result as {accounts:CustomerAccount[]}).accounts;result={accounts:params.has('accounts_empty')?[]:accounts};}
+    if (method === 'reception.accounts.list') {
+      accounts ??= clone((await original(method, args))!.result as { accounts: CustomerAccount[] }).accounts;
+      if (params.has('paged_accounts') && !args.cursor) {
+        result = {
+          accounts: Array.from({ length: args.limit }, (_, i) => ({
+            ...accounts![0], account_id: 'additional-account-' + (i + 1), customer: 'Business ' + (i + 1), job_ids: [],
+          })),
+          next_cursor: 'accounts-page-two',
+        };
+      } else {
+        result = { accounts: params.has('accounts_empty') ? [] : accounts };
+      }
+    }
     else if(method==='reception.accounts.save'){const saved={account_id:args.account_id,customer:args.customer,job_ids:clone(args.job_ids),revision:args.expected_revision+1,created_at:now,updated_at:now};accounts??=clone((await original('reception.accounts.list',{}))!.result as {accounts:CustomerAccount[]}).accounts;accounts=accounts.filter(a=>a.account_id!==saved.account_id);accounts.push(saved);result=clone(saved);}
     else if(method==='reception.accounts.contact.get'||method==='reception.accounts.contact.set'){
       const old=contacts.get(args.account_id)??{format:'recued.customer-account-contact-defaults',version:1,account_id:args.account_id,revision:0,updated_at:null,contact:{}} as CustomerAccountContactDefaultsRecord;
@@ -108,7 +120,7 @@ export const installAccountsMoneyWorkspaceFixture = () => {
       const rows:CustomerReceivablesAging['rows']=[{job_id:'job-1',signoff_id:'offer-1',invoice_id:'invoice-1',invoice_ref:'INV-1',customer:'Morgan Studio',quote_label:'Drawings 1',currency:'GBP',availability:'current',due_on:'2026-10-10',days_overdue:43,bucket:'31_60',outstanding:'99.8766',refund_due:'3.0000'},
         {job_id:'job-2',signoff_id:'offer-2',invoice_id:'invoice-2',invoice_ref:'INV-2',customer:'Morgan Studio',quote_label:'Drawings 2',currency:'GBP',availability:'needs_review',bucket:'needs_review',issue:'The recorded invoice balance needs review.',due_on:null,days_overdue:null,outstanding:null,refund_due:null}];
       const found=params.has('aging_empty')?[]:rows.filter(r=>(!args.bucket||args.bucket==='all'||r.bucket===args.bucket)&&(!args.currency||r.currency===args.currency)&&(!args.search||`${r.customer} ${r.invoice_ref}`.toLowerCase().includes(args.search.toLowerCase())));
-      result={format:'recued.customer-receivables-aging',version:1,captured_at:now,as_of:'2026-11-22',time_zone:'Europe/London',snapshot_hash:hash,balances:params.has('aging_empty')?[]:[{currency:'GBP',outstanding:'99.8766',overdue:'99.8766',invoice_count:1,buckets:['current','1_30','31_60','61_90','91_plus'].map(bucket=>({bucket,amount:bucket==='31_60'?'99.8766':'0.0000',invoice_count:bucket==='31_60'?1:0})),refund_due:'3.0000',refund_invoice_count:1}],currencies:['GBP'],rows:found,matching_rows:found.length,review_count:params.has('aging_empty')?0:1,complete:params.has('aging_empty'),evaluated_invoices:2,notes:['Currencies are kept separate. Refund liabilities do not offset receivables.']};
+      result={format:'recued.customer-receivables-aging',version:1,captured_at:now,as_of:'2026-11-22',time_zone:'Europe/London',snapshot_hash:hash,balances:params.has('aging_empty')?[]:[{currency:'GBP',outstanding:'99.8766',overdue:'99.8766',invoice_count:1,buckets:['current','1_30','31_60','61_90','91_plus'].map(bucket=>({bucket,amount:bucket==='31_60'?'99.8766':'0.0000',invoice_count:bucket==='31_60'?1:0})),refund_due:'3.0000',refund_invoice_count:1}],currencies:['GBP'],rows:found,matching_rows:found.length,review_count:params.has('aging_empty')?0:1,complete:params.has('aging_empty'),evaluated_invoices:2,invoice_book_ready:true,notes:['Currencies are kept separate. Refund liabilities do not offset receivables.']};
     }
     else return original(method,raw);
     return{result};

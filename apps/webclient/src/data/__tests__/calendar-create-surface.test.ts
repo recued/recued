@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { CalendarEventCreateRequest, CalendarEventCreateResult, CalendarEventDestinations } from '@recued/contracts';
+import type { CalendarEventCreateRequest, CalendarEventCreateResult, CalendarEventDestination, CalendarEventDestinations } from '@recued/contracts';
 import { calendarCreateTimes, createCalendarCreateSurface, CALENDAR_CREATE_FIELD, type CalendarCreateDraft } from '../calendar-create-surface.js';
 import { createCalendarRecoveryStore } from '../calendar-draft-recovery.js';
 import { CALENDAR_TIME_FIELD } from '../calendar-time-finder.js';
@@ -19,7 +19,7 @@ const result = (request: CalendarEventCreateRequest): CalendarEventCreateResult 
 const input = (name: string, value: string) => ({ getAttribute: (key: string) => key === CALENDAR_CREATE_FIELD ? name : null, value }) as unknown as HTMLElement;
 const setup = (callers: Parameters<typeof createCalendarCreateSurface>[0]['callers'] = {},
   searchContacts?: Parameters<typeof createCalendarCreateSurface>[0]['searchContacts'],
-  options: Partial<Pick<Parameters<typeof createCalendarCreateSurface>[0], 'recovery' | 'context'>> = {}) => {
+  options: Partial<Pick<Parameters<typeof createCalendarCreateSurface>[0], 'recovery' | 'context' | 'onSeriesCreated'>> = {}) => {
   const onCreated = vi.fn(), render = vi.fn();
   const surface = createCalendarCreateSurface({ callers: { destinations: async () => calendars, create: async request => result(request), ...callers },
     actionAttr: 'data-action', context: () => ({ day: '2026-10-31', zone: 'America/Los_Angeles', preferredSlug: 'work' }),
@@ -366,4 +366,165 @@ it('offers no keep-for-later action without recovery and leaves an untouched for
   expect(surface.render()).not.toContain('Keep draft for later'); surface.handleAction('calendar-create-later');
   expect(surface.isOpen()).toBe(true); expect(resume).not.toHaveBeenCalled();
   surface.handleAction('calendar-create-discard'); expect(resume).toHaveBeenCalledOnce(); expect(surface.isOpen()).toBe(false); surface.dispose();
+});
+
+const repeating = async (calendar: Partial<CalendarEventDestination>, create = vi.fn(async (request: CalendarEventCreateRequest): Promise<CalendarEventCreateResult> => ({ slug: request.slug,
+  series: { source_id: 'series-1', calendar_id: request.calendar_id, incarnation: request.expected_incarnation, creation_id: request.creation_id, start_at: request.start_at, is_all_day: request.is_all_day } })),
+recovery = recoveryStore()) => {
+  const list = vi.fn(async (): Promise<CalendarEventDestinations> => ({ destinations: [{ ...calendars.destinations[0]!, ...calendar }], unavailable: [] }));
+  const onSeriesCreated = vi.fn(), { surface } = setup({ create, destinations: list }, undefined, { recovery, onSeriesCreated });
+  const loaded = () => vi.waitFor(() => expect(surface.render()).not.toContain('Loading writable calendars'));
+  const offered = () => [...(/<select[^>]*="repeat"[^>]*>(.*?)<\/select>/u.exec(surface.render())?.[1] ?? '').matchAll(/<option value="[^"]*"( selected)?>([^<]*)/gu)]
+    .map(([, selected, label]) => selected ? `[${label}]` : label);
+  const preview = () => surface.render().split('data-calendar-series-preview')[1]?.split('</div>')[0]?.replace(/<[^>]+>/gu, ' ') ?? '';
+  const set = (fields: Record<string, string>) => { for (const [key, value] of Object.entries(fields)) surface.handleInput(input(key, value)); };
+  surface.open(); await loaded();
+  return { surface, create, recovery, list, loaded, onSeriesCreated, offered, preview, set };
+};
+const monthly = { can_repeat_weekly: true, can_repeat_monthly: true } as const;
+
+it('repeats every month on the day chosen, which follows the start', async () => {
+  const f = await repeating({ ...monthly, provider: 'local' });
+  f.set({ summary: 'Budget meeting', start: '2026-11-16T09:00', end: '2026-11-16T10:00' });
+  expect(f.offered()).toEqual(['[Does not repeat]', 'Every week on Monday', 'Every month on the 16th', 'Every month on the third Monday']);
+  expect(f.surface.render()).toContain('One-off event');
+  f.set({ repeat: 'weekday', repeatUntil: '2027-04-30' });
+  expect(f.surface.render()).toContain('Repeating event');
+  // The clocks change on 14 March, and the meeting stays at 9.
+  expect(f.preview()).toMatch(/6 occurrences · America\/Los_Angeles.*Mon, Nov 16 · 9:00.*Mon, Dec 21 · 9:00.*Mon, Jan 18 · 9:00/u);
+  f.set({ start: '2026-11-18T09:00', end: '2026-11-18T10:00' });
+  expect(f.offered()).toEqual(['Does not repeat', 'Every week on Wednesday', 'Every month on the 18th', '[Every month on the third Wednesday]']);
+  expect(f.preview()).toMatch(/6 occurrences.*Wed, Nov 18 · 9:00.*Wed, Dec 16 · 9:00.*Wed, Jan 20 · 9:00/u);
+  // Another choice ends when the last one did.
+  f.set({ repeat: 'date' });
+  expect(f.preview()).toMatch(/6 occurrences.*Wed, Nov 18 .*Fri, Dec 18 .*Mon, Jan 18 /u);
+  f.set({ repeat: 'weekday' });
+  f.surface.handleAction('calendar-create-save'); await vi.waitFor(() => expect(f.onSeriesCreated).toHaveBeenCalledOnce());
+  expect(f.create.mock.calls[0]![0]).toMatchObject({ start_at: Date.parse('2026-11-18T17:00Z'), repeat: { frequency: 'monthly', on: [{ nth: 3, weekday: 'wed' }], until_date: '2027-04-30' } });
+  f.surface.dispose();
+});
+
+it('previews a monthly event on a Google calendar, which needs no end, and says what is wrong with one', async () => {
+  const f = await repeating(monthly);
+  f.set({ summary: 'Close the month', start: '2027-01-31T17:00', end: '2027-01-31T18:00', repeat: 'last_day' });
+  expect(f.preview()).toMatch(/First dates in America\/Los_Angeles.*Sun, Jan 31 · 5:00.*Sun, Feb 28 · 5:00.*Wed, Mar 31 · 5:00/u);
+  f.set({ repeatUntil: '2027-01-01' });
+  expect(f.preview()).toContain('The repeat end date must be on or after the first event.');
+  f.surface.handleAction('calendar-create-save');
+  expect(f.surface.render()).toContain('role="alert">The repeat end date must be on or after the first event.');
+  expect(f.create).not.toHaveBeenCalled();
+  f.set({ repeatUntil: '' }); f.surface.handleAction('calendar-create-save');
+  await vi.waitFor(() => expect(f.create).toHaveBeenCalledOnce());
+  expect(f.create.mock.calls[0]![0].repeat).toEqual({ frequency: 'monthly', on: [{ day: -1 }] });
+  f.surface.dispose();
+});
+
+it('offers what the calendar can do: weeks alone on an older server, and only to stop where it cannot repeat', async () => {
+  const f = await repeating({ can_repeat_weekly: true });
+  f.set({ summary: 'Stand-up', start: '2026-11-16T09:00', end: '2026-11-16T09:15' });
+  expect(f.offered()).toEqual(['[Does not repeat]', 'Every week on Monday']);
+  f.set({ repeat: 'weekly' });
+  f.list.mockResolvedValue(calendars);
+  f.surface.handleAction('calendar-create-reload'); await f.loaded();
+  expect(f.offered()).toEqual(['Does not repeat', '[Every week on Monday]']);
+  f.surface.handleAction('calendar-create-save');
+  expect(f.surface.render()).toContain('role="alert">Choose a calendar that supports this repeat');
+  f.set({ repeat: 'none' });
+  expect(f.offered()).toEqual([]);
+  expect(f.create).not.toHaveBeenCalled();
+  f.surface.dispose();
+});
+
+it('checks the same monthly save after the page was reloaded, on the day its start gave it', async () => {
+  const create = vi.fn<(request: CalendarEventCreateRequest) => Promise<CalendarEventCreateResult>>().mockRejectedValue({ code: 'timeout' });
+  const f = await repeating(monthly, create);
+  // Chosen on the last day of October, and moved to a day that is none.
+  f.set({ summary: 'Close the month', repeat: 'last_day', start: '2026-11-16T09:00', end: '2026-11-16T10:00' });
+  f.surface.handleAction('calendar-create-save'); await vi.waitFor(() => expect(f.surface.hasInFlightWork()).toBe(false));
+  expect(create.mock.calls[0]![0].repeat).toEqual({ frequency: 'monthly', on: [{ day: 16 }] });
+  const kept = f.recovery.list()[0]!;
+  expect([kept.status, kept.values.request]).toEqual(['unknown', create.mock.calls[0]![0]]);
+  f.surface.dispose();
+  const again = await repeating(monthly, create, f.recovery);
+  again.surface.handleAction('calendar-create-cancel');
+  again.surface.resumeDraft(kept.id);
+  expect(again.offered()).toEqual(['Does not repeat', '[Every month on the 16th]']);
+  again.surface.handleAction('calendar-create-save'); await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  expect(create.mock.calls[1]![0]).toEqual(create.mock.calls[0]![0]);
+  again.surface.dispose();
+});
+
+it('2026-12-24: saves an alert with the event, one of the owner’s own or none, and nothing while the usual one stands', async () => {
+  const local: CalendarEventDestinations = { usual_alert_minutes: 15, unavailable: [], destinations: [
+    { slug: 'local', calendar_id: 'local', name: 'On this server', provider: 'local', incarnation: 'local-1' },
+    { slug: 'work', calendar_id: 'primary', name: 'Work', provider: 'gcal', incarnation: 'calendar-1', can_invite: true },
+    { slug: 'home', calendar_id: 'home', name: 'Home', provider: 'caldav', incarnation: 'home-1' }] };
+  const create = vi.fn(async (request: CalendarEventCreateRequest) => result(request)), recovery = recoveryStore();
+  const options = (html: string) => [.../<select[^>]*"alert"[^>]*>(.*?)<\/select>/s.exec(html)![1]!.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)/g)]
+    .map(([, value, selected, label]) => `${selected ? '> ' : ''}${value}: ${label}`);
+  const form = async (listed = local) => {
+    const { surface } = setup({ destinations: async () => listed, create }, undefined, { recovery, context: () => ({ day: '2026-10-31', zone: 'America/Los_Angeles', preferredSlug: 'local' }) });
+    surface.open(); await vi.waitFor(() => expect(surface.render()).not.toContain('Loading writable calendars'));
+    surface.handleInput(input('summary', 'Dentist')); return surface;
+  };
+  const sent = async (surface: Awaited<ReturnType<typeof form>>) => {
+    create.mockClear(); surface.handleAction('calendar-create-save'); await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(surface.isOpen()).toBe(false)); return create.mock.calls[0]![0];
+  };
+  let surface = await form();
+  expect(options(surface.render())).toHaveLength(11); expect(options(surface.render())[4]).toBe('> : 15 minutes before (your usual)');
+  expect(await sent(surface)).not.toHaveProperty('alert_minutes');
+  for (const [choice, minutes] of [['60', 60], ['0', 0], ['none', null]] as const) {
+    surface = await form(); surface.handleInput(input('alert', choice));
+    expect((await sent(surface)).alert_minutes).toBe(minutes);
+  }
+  // Back to the usual one, and no copy of the form says otherwise.
+  surface = await form(); surface.handleInput(input('alert', '60')); surface.handleInput(input('alert', ''));
+  expect(await sent(surface)).not.toHaveProperty('alert_minutes');
+
+  // A connected calendar sends its own; one without a default has none.
+  surface = await form(); surface.handleInput(input('alert', '30'));
+  surface.handleInput(input('destination', JSON.stringify(['work', 'primary'])), true);
+  expect(options(surface.render()).slice(0, 2)).toEqual([': Your calendar’s default', 'none: None']);
+  expect(options(surface.render())).toContain('> 30: 30 minutes before');
+  expect(surface.render()).toContain('Your calendar sends this alert. Recued also alerts you 15 minutes before.');
+  surface.handleInput(input('destination', JSON.stringify(['home', 'home'])), true);
+  expect(options(surface.render()).slice(0, 2)).toEqual([': None', '0: At the start']);
+
+  // An hour before a time says nothing of a day; none says the same of both.
+  const allDay = (checked: boolean) => surface.handleInput({ getAttribute: (key: string) => key === CALENDAR_CREATE_FIELD ? 'allDay' : null, checked } as unknown as HTMLElement, true);
+  allDay(true); expect(options(surface.render()).slice(0, 2)).toEqual(['> : None', '360: The day before at 18:00']);
+  surface.handleInput(input('alert', '360')); allDay(false); expect(options(surface.render())[0]).toBe('> : None');
+  surface.handleInput(input('alert', 'none')); allDay(true); expect(options(surface.render())[0]).toBe('> none: None');
+  surface.flush(); expect(recovery.list()[0]!.values.draft.alert).toBe('none'); surface.dispose();
+
+  // A server that says nothing of alerts is offered none.
+  surface = await form({ ...local, usual_alert_minutes: undefined }); expect(surface.render()).not.toContain('>Alert<');
+});
+
+it('2026-12-24: after a save was refused, the alert is kept, and one changed then is sent', async () => {
+  const create = vi.fn(async (_request: CalendarEventCreateRequest): Promise<CalendarEventCreateResult> => { throw { code: 'forbidden', message: 'Not now' }; });
+  const { surface } = setup({ destinations: async () => ({ ...calendars, usual_alert_minutes: 15 }), create });
+  surface.open(); await vi.waitFor(() => expect(surface.render()).not.toContain('Loading writable calendars'));
+  surface.handleInput(input('summary', 'Dentist')); surface.handleInput(input('alert', '60'));
+  const save = async (times: number) => { surface.handleAction('calendar-create-save'); await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(times));
+    await vi.waitFor(() => expect(surface.render()).not.toContain('Saving')); return create.mock.calls[times - 1]![0]; };
+  const first = await save(1);
+  expect(await save(2)).toEqual(first);
+  surface.handleInput(input('alert', '5'));
+  expect(await save(3)).toEqual({ ...first, alert_minutes: 5 });
+});
+
+it('2026-12-24: keeps the alert through a reload and checks the same save', async () => {
+  const listed = { ...calendars, usual_alert_minutes: 15 }, recovery = recoveryStore(); let lost = true;
+  const create = vi.fn(async (request: CalendarEventCreateRequest) => { if (lost) throw { code: 'timeout', message: 'Reply lost' }; return result(request); });
+  const first = setup({ destinations: async () => listed, create }, undefined, { recovery }).surface;
+  first.open(); await vi.waitFor(() => expect(first.render()).not.toContain('Loading writable calendars'));
+  first.handleInput(input('summary', 'Dentist')); first.handleInput(input('alert', '60')); first.handleAction('calendar-create-save');
+  await vi.waitFor(() => expect(first.render()).toContain('Check save'));
+  first.handleInput(input('alert', '5')); first.dispose(); lost = false;
+  const next = setup({ destinations: async () => listed, create }, undefined, { recovery }).surface;
+  next.handleAction('calendar-create-recovery-resume', recoveryTarget(recovery.list()[0]!.id)); next.handleAction('calendar-create-save');
+  await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  expect(create.mock.calls[1]![0]).toEqual(create.mock.calls[0]![0]); expect(create.mock.calls[0]![0].alert_minutes).toBe(60);
 });

@@ -7,7 +7,8 @@
  *    - initialScan: timeMin/timeMax window, streaming onEvent, abort,
  *      pagination, sync-token persistence, cancelled skipping.
  *    - startSync: sync-token use, 410 expiration → full rescan,
- *      'deleted' event emission, new cursor persisted.
+ *      'deleted' event emission, new cursor persisted, the window listed
+ *      again as it moves.
  *    - Write-back (create / update / delete / rsvp): verified-success,
  *      scope handling, self-attendee detection, error-code mapping.
  *    - Factory probe: full caps sheet on 2xx, auth error on 401.
@@ -16,9 +17,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CalendarAdapterError, calendarEventWeeklyRule } from '@recued/contracts';
+import { CalendarAdapterError, calendarEventRepeatRule } from '@recued/contracts';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../../mail/oauth.js';
 import {
   canonicalizeGcalEvent,
@@ -183,6 +184,12 @@ describe('canonicalizeGcalEvent', () => {
       { method: 'popup', minutes: 10 },
       { method: 'email', minutes: 60 },
     ]);
+    // 2026-12-24 — "no alert" is not "its calendar's default", which has none of its own either.
+    const remindersOf = (reminders?: GcalEvent['reminders']) => canonicalizeGcalEvent({ ...ev, reminders }, 'alice@x.com').reminders;
+    expect(remindersOf({ useDefault: false })).toEqual([]);
+    expect(remindersOf({ useDefault: false, overrides: [] })).toEqual([]);
+    expect(remindersOf({ useDefault: true })).toBeUndefined();
+    expect(remindersOf()).toBeUndefined();
     expect(c.status).toBe('confirmed');
     expect(c.created_at).toBe(Date.parse('2026-04-20T00:00:00Z'));
     expect(c.updated_at).toBe(Date.parse('2026-04-21T12:00:00Z'));
@@ -416,11 +423,9 @@ describe('GcalProvider — initialScan', () => {
     });
     expect(got).toEqual(['A', 'B']);
     // Sync token persisted under the calendar-id-scoped key
-    const tokens = Array.from(store.data.entries()).filter(([k]) =>
-      k.startsWith('gcal.work.sync_token.'),
-    );
-    expect(tokens.length).toBe(1);
-    expect(tokens[0][1]).toBe('tok-1');
+    const tokenKey = `gcal.work.sync_token.${hashId('primary')}`;
+    const kept = [...store.data].filter(([k]) => k.startsWith('gcal.work.sync_token.'));
+    expect(kept).toEqual([[tokenKey, 'tok-1'], [`${tokenKey}.listed_at`, expect.stringMatching(/^\d+$/)]]);
   });
 
   // A restart's scan replaced the token the last poll left, and that token is
@@ -430,6 +435,7 @@ describe('GcalProvider — initialScan', () => {
     const store = seedStore();
     const tokenKey = `gcal.work.sync_token.${hashId('primary')}`;
     store.data.set(tokenKey, 'tok-before-shutdown');
+    store.data.set(`${tokenKey}.listed_at`, String(Date.now()));
     const { fetcher, calls } = makeRouter([
       calendarListRoute([{ id: 'primary' }]),
       {
@@ -789,6 +795,7 @@ describe('GcalProvider — startSync', () => {
   it('a clean poll reports a sync, though it delivered nothing', async () => {
     const store = seedStore();
     store.data.set(`gcal.work.sync_token.${hashId('primary')}`, 'tok-quiet');
+    store.data.set(`gcal.work.sync_token.${hashId('primary')}.listed_at`, String(Date.now()));
     const { fetcher } = makeRouter([
       calendarListRoute([{ id: 'primary' }]),
       {
@@ -867,6 +874,7 @@ describe('GcalProvider — startSync', () => {
       `gcal.work.sync_token.${hashId('primary')}`,
       'tok-prev',
     );
+    store.data.set(`gcal.work.sync_token.${hashId('primary')}.listed_at`, String(Date.now()));
     const { fetcher, calls } = makeRouter([
       calendarListRoute([{ id: 'primary' }]),
       {
@@ -1108,6 +1116,162 @@ describe('GcalProvider — startSync', () => {
     await stop();
   });
 
+  // ⛔ A sync token tells of changed events only, so an unchanged meeting's dates ended where the last start's
+  // listing did: after 90 days without a restart a weekly meeting had none left (2026-12-23).
+  describe('the window moves', () => {
+    const DAY = 86_400_000;
+    const NOW = Date.parse('2026-12-21T12:00:00Z');
+    const tokenKey = `gcal.work.sync_token.${hashId('primary')}`;
+    const listedKey = `${tokenKey}.listed_at`;
+    const timed = (id: string, at: number, series?: string): GcalEvent => ({
+      id, iCalUID: `${series ?? id}@google.com`, status: 'confirmed', summary: id,
+      ...(series ? { recurringEventId: series } : {}),
+      start: { dateTime: new Date(at).toISOString() }, end: { dateTime: new Date(at + 3_600_000).toISOString() },
+    } as GcalEvent);
+
+    /** Google as documented: a request with no token lists its window; one with a token, what changed since. A weekly
+     *  meeting runs from two weeks ago, and a dentist's appointment is 150 days ahead. Neither ever changes. */
+    const follow = async (seed: Record<string, string> = {}, calendars = ['primary']) => {
+      const store = seedStore();
+      for (const [key, value] of Object.entries(seed)) store.data.set(key, value);
+      let now = NOW;
+      store.data.set('gcal.work.expires_at', String(NOW + 1_000 * DAY));
+      const requests: string[] = [];
+      const answer: { listing: 'ok' | 'down' | 'held' } = { listing: 'ok' };
+      let issued = 0;
+      const events = [
+        ...Array.from({ length: 80 }, (_, week) => timed(`team-${week}`, NOW + (week - 2) * 7 * DAY, 'team')),
+        timed('dentist', NOW + 150 * DAY),
+      ];
+      const fetcher: HttpFetcher = async (url, init) => {
+        const parsed = new URL(url);
+        const reply = (status: number, body: unknown) => ({ status, ok: status < 300, async json() { return body; }, async text() { return JSON.stringify(body); } });
+        if (parsed.pathname.endsWith('/calendarList')) return reply(200, { items: calendars.map((id) => ({ id, summary: id })) });
+        if (!parsed.pathname.endsWith('/events')) return reply(200, { recurrence: ['RRULE:FREQ=WEEKLY'] });
+        const calendar = parsed.pathname.split('/').at(-2)!;
+        const token = parsed.searchParams.get('syncToken');
+        requests.push(`${calendar} ${token === null ? 'window' : token}`);
+        if (token !== null) return reply(200, { items: [], nextSyncToken: token });
+        if (answer.listing === 'down') return reply(503, { error: { code: 503, message: 'busy' } });
+        if (answer.listing === 'held') await new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => { reject(new Error('aborted')); }); });
+        const from = Date.parse(parsed.searchParams.get('timeMin')!), until = Date.parse(parsed.searchParams.get('timeMax')!);
+        issued += 1;
+        return reply(200, {
+          items: events.filter((e) => Date.parse(e.start!.dateTime!) >= from && Date.parse(e.start!.dateTime!) < until),
+          nextSyncToken: `listed-${issued}`,
+        });
+      };
+      let tick: (() => unknown) | undefined;
+      const provider = createGcalProvider({
+        slug: 'work', config: mkConfig({ expansion_future_days: 90, expansion_past_days: 30 }), accountStore: store,
+        providerConfig, fetcher, now: () => now, scheduler: (poll) => { tick = poll; return () => undefined; },
+      });
+      cleanup.push(() => provider.close());
+      const held = new Map<string, number>();
+      const emitted: CalendarSyncEvent[] = [];
+      const outcomes: CalendarSyncOutcome[] = [];
+      provider.onSyncOutcome!((outcome) => { outcomes.push(outcome); });
+      return {
+        store, requests, held, emitted, outcomes, answer, provider,
+        scan: () => provider.initialScan({
+          backfill_days: 30, expansion_future_days: 90, expansion_past_days: 30,
+          onEvent: async (p) => { held.set(p.event.source_id, p.event.start_at); return true; },
+        }),
+        start: (on: (event: CalendarSyncEvent) => void = () => {}) => provider.startSync(async (e) => {
+          on(e);
+          emitted.push(e);
+          if (e.payload) held.set(e.source_id, e.payload.event.start_at);
+        }),
+        pollOnDay: async (day: number) => { now = NOW + day * DAY; await tick!(); },
+        listings: () => requests.filter((r) => r.endsWith(' window')).length,
+      };
+    };
+
+    it('a repeating event never runs out of dates, and one far ahead comes in when its time does', async () => {
+      const h = await follow();
+      await h.scan();
+      await h.start();
+      // The first listing's token stands on today's window: the poll that follows it lists nothing.
+      expect(h.requests).toEqual(['primary window', 'primary listed-1']);
+      expect(h.held.has('dentist')).toBe(false);
+      for (let day = 1; day <= 200; day++) {
+        await h.pollOnDay(day);
+        // The window ends 90 days ahead: at most a week since it was listed, and a week between two meetings.
+        expect(Math.max(...h.held.values())).toBeGreaterThan(NOW + (day + 90 - 14) * DAY);
+      }
+      expect(h.held.has('dentist')).toBe(true);
+      expect(h.listings()).toBe(1 + 28);
+    });
+
+    it('reads the token to its end, then lists today\'s window and checks the rows against it', async () => {
+      const h = await follow({ [tokenKey]: 'old', [listedKey]: String(NOW - 7 * DAY) });
+      await h.start();
+      expect(h.requests).toEqual(['primary old', 'primary window']);
+      const updated = h.emitted.filter((e) => e.kind === 'updated').map((e) => e.source_id);
+      expect(updated).toEqual(Array.from({ length: 15 }, (_, week) => `team-${week}`));
+      expect(h.emitted.at(-1)).toEqual({
+        kind: 'calendar', source_id: 'primary',
+        calendar: { calendar_id: 'primary', keep: updated, window: { start: NOW - 29 * DAY, end: NOW + 89 * DAY } },
+      });
+      expect(h.store.data.get(tokenKey)).toBe('listed-1');
+      expect(h.store.data.get(listedKey)).toBe(String(NOW));
+      await h.pollOnDay(1);
+      expect(h.requests.at(-1)).toBe('primary listed-1');
+    });
+
+    it('leaves a window listed less than a week ago alone', async () => {
+      const h = await follow({ [tokenKey]: 'old', [listedKey]: String(NOW - 7 * DAY + 1) });
+      await h.start();
+      expect(h.requests).toEqual(['primary old']);
+    });
+
+    it('lists once for a token from before this rule, which says not when it was listed', async () => {
+      const h = await follow({ [tokenKey]: 'old' });
+      await h.scan();
+      // The scan keeps the token the last poll left, so it says nothing of that token's window.
+      expect(h.store.data.has(listedKey)).toBe(false);
+      await h.start();
+      await h.pollOnDay(1);
+      expect(h.requests).toEqual(['primary window', 'primary old', 'primary window', 'primary listed-2']);
+    });
+
+    it('a listing that fails keeps the token, holds up no other calendar, and is tried again', async () => {
+      const h = await follow({ [tokenKey]: 'old', [`gcal.work.sync_token.${hashId('team')}`]: 'team-old' }, ['primary', 'team']);
+      h.answer.listing = 'down';
+      await h.start();
+      expect(h.requests).toEqual(['primary old', 'primary window', 'team team-old', 'team window']);
+      expect(h.emitted).toEqual([]);
+      expect(h.store.data.get(tokenKey)).toBe('old');
+      expect(h.store.data.has(listedKey)).toBe(false);
+      expect(h.outcomes).toEqual([{ ok: false, failure: 'transient', at: NOW }]);
+      h.answer.listing = 'ok';
+      await h.pollOnDay(0.01);
+      expect(h.store.data.get(tokenKey)).toBe('listed-1');
+      expect(h.outcomes.at(-1)).toMatchObject({ ok: true });
+    });
+
+    it('stopped in the middle of the listing, it checks no row and keeps the token', async () => {
+      const h = await follow({ [tokenKey]: 'old' });
+      await expect(h.start(() => { void h.provider.close(); })).rejects.toThrow();
+      expect(h.emitted.map((e) => e.kind)).toEqual(['updated']);
+      expect(h.store.data.get(tokenKey)).toBe('old');
+      expect(h.store.data.has(listedKey)).toBe(false);
+    });
+
+    it('stopped while it waits for the listing, it counts no error', async () => {
+      const h = await follow({ [tokenKey]: 'old' });
+      h.answer.listing = 'held';
+      const starting = h.start();
+      starting.catch(() => {});
+      await vi.waitFor(() => expect(h.requests).toEqual(['primary old', 'primary window']));
+      await h.provider.close();
+      await expect(starting).rejects.toThrow();
+      expect(h.provider.health().error_count_24h).toBe(0);
+      expect(h.outcomes).toEqual([]);
+      expect(h.store.data.get(tokenKey)).toBe('old');
+    });
+  });
+
   it('stop function halts the poll scheduler', async () => {
     const store = seedStore();
     let scheduled = 0;
@@ -1276,7 +1440,7 @@ describe('GcalProvider — createEvent', () => {
     cleanup.push(() => provider.close());
     const event = { calendar_id: 'primary', summary: 'Weekly review', start_at: Date.parse(row.start), end_at: Date.parse(row.end),
       timezone: zone, is_all_day: row.allDay, status: 'confirmed' as const };
-    const recurrence_rule = calendarEventWeeklyRule({ frequency: 'weekly', until_date: '2026-11-01' }, event);
+    const recurrence_rule = calendarEventRepeatRule({ frequency: 'weekly', until_date: '2026-11-01' }, event);
     const saved = await provider.createEvent('primary', { ...event, recurrence_rule });
     expect(posts).toEqual([expect.objectContaining({
       start: { ...row.googleStart, timeZone: zone }, end: { ...row.googleEnd, timeZone: zone },

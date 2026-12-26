@@ -70,6 +70,16 @@ describe('exposedToolNamesForPeerContract', () => {
     expect(resolve()).toEqual(['recued_actionStatus', 'recued_op_recued-core.crm.create_deal']);
   });
 
+  it('names a marketplace pack’s tool as the peer sees it, when its switch names another pack', async () => {
+    const entry = 'recued-core/quickbooks-accounting.bill.search';
+    const tool = 'recued_op_recued-core.accounting-quickbooks.bill.search';
+    const seen = () => exposedToolNamesForPeerContract({ grantEntryStore, packToolNames: () => new Map([[entry, [tool]]]) }, CONTRACT);
+    grantEntryStore.set(CONTRACT, entry, true, NOW);
+    expect(seen()).toContain(tool);
+    grantEntryStore.set(CONTRACT, entry, false, NOW);
+    expect(seen()).not.toContain(tool);
+  });
+
   it('⛔ reads the TOKEN CHECKLIST too — the axis a grant-rows-only filter misses', async () => {
     // Static `recued_*` verbs are governed by the token, not the contract. A
     // filter blind to this subtracts no native tool, so every one of them

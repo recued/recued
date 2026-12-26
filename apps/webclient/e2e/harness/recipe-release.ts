@@ -56,7 +56,10 @@ export const createReleaseHarnessCaller = (): RecipeReleaseCaller => {
     if (scenario === 'no-variables') delete kept.variables;
     const draft = { revision: state.view.revision,digest: await digest(kept),base_digest: active.digest,created_at: Date.now(),recipe: kept as RecipeDefinition };
     state.view.draft = draft; const { recipe: _recipe,...metadata } = draft; state.view.drafts.push(metadata); state.view.qualification = null; state.review = null;
-    const result: RecipeReleaseMutation = { ...structuredClone(state.view),mutation_revision: state.view.revision,saved_draft: structuredClone(draft) };
+    // As the server says of a draft that names a record no recipe reads by name.
+    const warnings = JSON.stringify(candidate).includes('{{data.contact.') ? ['{{data.contact.ada@example.com.rows}} is always empty: read the contact in a step.'] : [];
+    const result: RecipeReleaseMutation = { ...structuredClone(state.view),mutation_revision: state.view.revision,saved_draft: structuredClone(draft),
+      ...(warnings.length > 0 ? { op_warnings: warnings } : {}) };
     state.requests[request.request_id] = { fingerprint: JSON.stringify(request),result }; write(state); return result;
   };
   return {

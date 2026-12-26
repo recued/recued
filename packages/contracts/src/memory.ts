@@ -166,7 +166,9 @@ export const MEMORY_DATA_SUBNAMESPACE = 'memory';
  *  `user_memory` is "NOT an `AuditEntry` extension — injecting hand-authored
  *  rows would corrupt the audit authority" — which left the alias pointing the
  *  wrong way. Audit is audit and memory is memory, internally and externally;
- *  the alias rewrite is gone and the soft warning with it. */
+ *  the alias rewrite is gone and the soft warning with it.
+ *
+ *  ⚠ No run loads a row for it, so a recipe that names one reads nothing and the validator says so (`record-refs.ts`). */
 export const AUDIT_DATA_SUBNAMESPACE = 'audit';
 
 /** @deprecated D-231 — kept as a spelling of {@link AUDIT_DATA_SUBNAMESPACE}

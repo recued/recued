@@ -16,17 +16,10 @@
  *      `doc.createElement` (the inbox-panel / bootstrap DOM-boundary
  *      idiom; the form host is a real element so the string-rendered
  *      `mountAuthoringForm` inside it behaves exactly as in the modal).
- *    - **Seed resolution.** Three sources, in precedence order:
- *        1. a TRANSIENT seed stashed by the templates browser / AI-propose
- *           pick (`stashReceptionAuthoringSeed` → `consumeAuthoringSeed`)
- *           — a `#…/new/<kind>` hash can't carry a full working config, so
- *           the page-host hands the already-resolved seed off out of band;
- *        2. `edit` + `reception_page` → fetch `reception.page.get` FIRST,
- *           seed the form once it resolves (fetch-before-seed closes the
- *           stale-`null` overwrite race the modal path guarded with
- *           `resolvePageConfig` + `gateEditPage` — the section always
- *           re-reads the live singleton, so no gate is needed here);
- *        3. otherwise a fresh `new` create (no seed).
+ *    - **Seed resolution.** Consume a transient template or AI draft
+ *      once. For a Reception page, also read the live singleton before
+ *      mounting, even on a new route. Its revision guards the save and
+ *      its config is the default when there is no transient draft.
  *    - **Share capture on close.** A successful link-kind create returns a
  *      one-shot `share_url_once` the shell never re-surfaces; the section
  *      registers it via `shell.setEndpointShare` (reusing the page-host's
@@ -50,6 +43,7 @@ import type {
   PacketDeclaration,
   ReceptionEndpointCreateResult,
   ReceptionEndpointKind,
+  ReceptionPageGetResult,
   ServerRpcRegistry,
 } from '@recued/contracts';
 
@@ -242,10 +236,12 @@ export const mountReceptionAuthoringSection = (
     opts.onBack();
   };
 
-  const mountForm = (initialConfig: object | null): void => {
+  const mountForm = (initialConfig: object | null, snapshot?: ReceptionPageGetResult): void => {
     if (disposed) return;
     form = mountAuthoringForm({
       host: formHost,
+      workspace: true,
+      ...(snapshot ? { page: { snapshot, read: () => opts.conn('reception.page.get') } } : {}),
       shell,
       kind,
       now,
@@ -269,7 +265,7 @@ export const mountReceptionAuthoringSection = (
     formHost.innerHTML = `<div role="status">${emptyHint({ message: 'Loading page…' })}</div>`;
     void opts.conn('reception.page.get').then(res => {
       if (disposed) return;
-      mountForm(res.config ?? null);
+      mountForm(seed ?? res.config ?? null, res);
       if (currentFocus()) {
         const heading = formHost.querySelector?.<HTMLElement>('.reception-form-title');
         if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
@@ -289,21 +285,11 @@ export const mountReceptionAuthoringSection = (
   };
   formHost.addEventListener('click', retryPage);
 
-  // ── Seed resolution (precedence: stashed seed → edit-fetch → blank) ──
+  // Even new and prefilled page routes update the same singleton. Read the
+  // reviewed revision first, including the case where the page is absent.
   const seed = consumeAuthoringSeed(kind);
-  if (seed !== null) {
-    mountForm(seed);
-  } else if (mode === 'edit' && kind === 'reception_page') {
-    // Re-read the live singleton FIRST — a fresh fetch every time closes
-    // the stale-`null` overwrite race without a gate. `config: null` (no
-    // singleton yet) seeds a blank "Set up page" form; a present config
-    // seeds the "Edit page" form. Loading hint until it resolves.
-    loadPage();
-  } else {
-    // Fresh `new` create (or a fresh `new` reception_page from the create
-    // button) — blank seed, "Set up" / "New" heading.
-    mountForm(null);
-  }
+  if (kind === 'reception_page') loadPage();
+  else mountForm(seed);
 
   return {
     update: () => {

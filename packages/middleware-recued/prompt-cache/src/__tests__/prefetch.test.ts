@@ -155,12 +155,17 @@ describe('prefetch — shouldSeedEntityValue (B4 commonness filter)', () => {
     'Dawn', 'Faith', 'Summer', 'Sunday', 'Daisy', 'Bob', 'Pat',
     'Gap', 'Apple', 'Square', 'Box', 'Block', 'Mint', 'Sage', 'Oracle', 'Slack',
     'Discord', 'Amazon', 'Meta', 'Bond', 'Anchor', 'Bench', 'Notion', 'Stripe',
+    // What contacts made from desks' addresses are called, and Recued itself.
+    'Email', 'Support', 'Updates', 'Info', 'Billing', 'Welcome', 'No-Reply', 'Recued', 'Success',
+    'Order-Update', 'customer.success', 'account_updates',
   ];
   // The measurement's `RARE_*` pools — distinctive single tokens that MUST still
   // seed (the design's "Datadog/Twilio/Okta stay aliased").
   const DISTINCTIVE = [
     'Xiomara', 'Thandiwe', 'Bjorn', 'Anouk', 'Olamide', 'Zhang', 'Keanu', 'Indira',
     'Datadog', 'Twilio', 'Cloudflare', 'Snowflake', 'Zendesk', 'Okta', 'Splunk',
+    // A person's address may be two everyday words.
+    'mark.king', 'rose-hill',
   ];
 
   it('withholds every single-token common-word offender — in any case', () => {

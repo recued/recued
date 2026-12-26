@@ -22,7 +22,11 @@
  *  Spec: D-409 §2. */
 
 import type { ExecutionSource } from './commits.js';
-import { executionSourceHasContract } from './commits.js';
+import { AUTO_RUN_TICK_EVENT_KIND, executionSourceHasContract } from './commits.js';
+import { goalWakeOf } from './goal-source.js';
+import { MAIL_FACT_EVENT_PLATFORM } from './mail-facts.js';
+import type { RecordsEventPointer } from './records.js';
+import { namesAllOf, namesLoopEntry } from './resolve.js';
 import type { RiskTier } from './ingredient.js';
 import type { TrustCeiling } from './ingredient-catalog.js';
 import {
@@ -62,8 +66,6 @@ export const IDENTIFYING_ARGUMENT =
 /** A step's fields that decide whether it runs, not what it does. */
 const CONDITION_FIELDS: ReadonlySet<string> = new Set(['skip_when', 'fail_on', 'stop_when']);
 const STEP_REF = /\bstep\.([A-Za-z0-9_-]+)/g;
-/** `{{item…}}`: the current element of the step's own `foreach`. */
-const ITEM_REF = /\{\{\s*item[.}\s]/;
 
 type Step = Readonly<Record<string, unknown>>;
 interface StepsOf {
@@ -95,15 +97,32 @@ const stringsIn = (value: unknown, out: string[] = []): string[] => {
   return out;
 };
 
-const stepRefsIn = (value: unknown): Set<string> => {
-  const ids = new Set<string>();
-  for (const text of stringsIn(value)) for (const match of text.matchAll(STEP_REF)) ids.add(match[1]!);
-  return ids;
-};
+/** Whether a text's reference has no step's name, so that it may be any of them: `{{step}}`, which is all of them at once,
+ *  or `step.{{…}}`. */
+const namesAnyStep = (text: string): boolean => /\bstep\.\s*\{\{/.test(text) || namesAllOf(text, 'step');
+
+/** Whether a text refers to one of these steps, by its name or among any. */
+const refersToOneOf = (text: string, steps: ReadonlySet<string>): boolean =>
+  steps.size > 0 && ([...text.matchAll(STEP_REF)].some((match) => steps.has(match[1]!)) || namesAnyStep(text));
+
+/** D-348 A10, widened by D-416 — what else the walk reads as an AI step's output. `event`: the run is one an event
+ *  started (`eventStartedRun`), and this is its topic (`eventOfRun`) or, read before any run, its trigger's pattern.
+ *  What the event carries that Recued did not set (`eventWordsRefIn`) carries too: a step that refers to it carries
+ *  it, and a write whose record it picks asks. */
+export interface CarryOptions {
+  readonly event?: string;
+}
+
+/** Whether one string of a step refers to a step in `carrying`, or, in a run an event started, to a value its event
+ *  carries that someone else wrote. */
+const textCarries = (text: string, carrying: ReadonlySet<string>, options: CarryOptions | undefined): boolean =>
+  refersToOneOf(text, carrying) || (options?.event !== undefined && eventWordsRefIn(text, options.event));
 
 /** The steps whose output carries an AI's: the AI steps, and every step whose definition, conditions aside,
- *  refers to one that does, however far down (through transforms, loops and other steps). */
-export const aiCarryingSteps = (recipe: StepsOf, aiSteps: ReadonlySet<string>): Set<string> => {
+ *  refers to one that does, however far down (through transforms, loops and other steps). D-348 A10, D-416: in a run
+ *  an event started (`options.event`), also every step that refers to a value its event carries that someone else
+ *  wrote. */
+export const aiCarryingSteps = (recipe: StepsOf, aiSteps: ReadonlySet<string>, options?: CarryOptions): Set<string> => {
   const steps = stepsOf(recipe);
   const carrying = new Set(aiSteps);
   for (let changed = true; changed;) {
@@ -112,7 +131,7 @@ export const aiCarryingSteps = (recipe: StepsOf, aiSteps: ReadonlySet<string>): 
       const id = step.id as string;
       if (carrying.has(id)) continue;
       const refers = Object.entries(step).some(([key, value]) => key !== 'id' && !CONDITION_FIELDS.has(key)
-        && [...stepRefsIn(value)].some((ref) => carrying.has(ref)));
+        && stringsIn(value).some((text) => textCarries(text, carrying, options)));
       if (refers) {
         carrying.add(id);
         changed = true;
@@ -132,15 +151,15 @@ export interface AiReach {
 /** Where an AI's output reaches into `step`'s action, given the steps that carry one. Its arguments (`input` for
  *  an ingredient step, `args` for an op step) are read leaf by leaf; an argument object that is itself an AI's
  *  output, or a carrying reference anywhere else in the step (its connection, its target), counts as picking
- *  where it goes (fail closed). */
-export const aiReachOfStep = (step: Step, carrying: ReadonlySet<string>): AiReach => {
-  const carries = (value: unknown): boolean => [...stepRefsIn(value)].some((ref) => carrying.has(ref));
+ *  where it goes (fail closed). D-348 A10, D-416: `options.event` reads the event's words as carrying too. */
+export const aiReachOfStep = (step: Step, carrying: ReadonlySet<string>, options?: CarryOptions): AiReach => {
+  const carries = (value: unknown): boolean => stringsIn(value).some((text) => textCarries(text, carrying, options));
   const loopCarries = typeof step.foreach === 'string' && carries(step.foreach);
   let any = false;
   let identifying = false;
   const visit = (value: unknown, leaf: string): void => {
     if (typeof value === 'string') {
-      if (carries(value) || (loopCarries && ITEM_REF.test(value))) {
+      if (carries(value) || (loopCarries && namesLoopEntry(value))) {
         any = true;
         if (IDENTIFYING_ARGUMENT.test(leaf)) identifying = true;
       }
@@ -158,7 +177,7 @@ export const aiReachOfStep = (step: Step, carrying: ReadonlySet<string>): AiReac
     if (key === 'id' || key === 'foreach' || CONDITION_FIELDS.has(key)) continue;
     if (key === 'args' || key === 'input') {
       if (typeof value === 'string') {
-        if (carries(value) || (loopCarries && ITEM_REF.test(value))) {
+        if (carries(value) || (loopCarries && namesLoopEntry(value))) {
           any = true;
           identifying = true;
         }
@@ -214,9 +233,10 @@ export const aiDecidedWriteSteps = (
 
 /** The owner's own automation: a schedule, an auto-run, an event trigger, run by the server for the owner,
  *  contract-free, at the `read` ceiling. Not housekeeping (the server's own, at `admin`), not a door (an outsider's,
- *  `anonymous`), and not a scheduled prompt: that is an AI turn, whose writes are the AI's. */
+ *  `anonymous`), and not a scheduled prompt or a goal's own turn (D-419): each is an AI turn, whose writes are the
+ *  AI's. */
 export const ownerAutomation = (source: ExecutionSource): boolean =>
-  source.actor === 'system' && !executionSourceHasContract(source)
+  source.actor === 'system' && !executionSourceHasContract(source) && goalWakeOf(source) === undefined
   && (source as { readonly prompt_schedule?: unknown }).prompt_schedule === undefined
   && resolveTrustCeiling(source) === CONTRACTED_DEFAULT_TRUST_CEILING;
 
@@ -235,23 +255,368 @@ export const stepTrustCeiling = (
   : step.owner_only === true && ownerAutomation(source) ? raiseTrustCeiling(base, OWNER_ONLY_WRITE_CEILING) : base;
 
 /** The steps whose write only the owner sees and whose record no AI step picks (D-348 ruling 3, *"creating inside
- *  Recued stays free"*): in the owner's automation they run without asking. */
+ *  Recued stays free"*): in the owner's automation they run without asking. D-348 A10, D-416: in a run an event
+ *  started (`options.event`), nor a value its event carries that someone else wrote, nor what a step read from what
+ *  arrived (`eventReadSteps`). */
 export const ownerOnlyWriteSteps = (
   recipe: StepsOf,
   aiSteps: ReadonlySet<string>,
   writeOf: (step: Step) => StepWrite | undefined,
+  options?: CarryOptions,
 ): Set<string> => {
-  const carrying = aiCarryingSteps(recipe, aiSteps);
+  // D-416 §4 — what a step read from what arrived carries as an AI step's output does.
+  const seeds = options?.event !== undefined ? new Set([...aiSteps, ...eventReadSteps(recipe, writeOf)]) : aiSteps;
+  const carrying = aiCarryingSteps(recipe, seeds, options);
   const free = new Set<string>();
   for (const step of stepsOf(recipe)) {
     const write = writeOf(step);
     if (write === undefined || write.risk !== 'write' || write.reach !== 'owner') continue;
     const id = step.id as string;
     if (aiSteps.has(id)) continue;
-    if (!aiReachOfStep(step, carrying).identifying) free.add(id);
+    if (!aiReachOfStep(step, carrying, options).identifying) free.add(id);
   }
   return free;
 };
+
+// ── D-348 A10 — the email does not pick the record ─────────────────────────────────────────────────
+// The owner (2026-12-20): "I thought once the fact triggers the recipe, it becomes the recipe's territory?", and to
+// the recommendation, "go ahead". The recipe decides what a run does, the email not which record. In a run a mail
+// fact starts, its event carries the email's words (the thing's values, `identity_keys`, `fact.data`), written by
+// its sender or read from it by D-315's AI pass, so they carry as an AI step's output does (`CarryOptions`).
+
+/** What a mail fact's event holds that Recued set and the sender cannot, as paths under `context.event`: its ids,
+ *  the email the fact was read from (`fact.email`), its type, template and passes. Any other path carries the
+ *  email's words, a path the walk cannot place included (`identity_keys[0]`). */
+export const MAIL_FACT_RECUED_EVENT_PATHS: readonly string[] = [
+  'payload.record._id', 'payload.record._collection', 'payload.record.thing_id', 'payload.record.type',
+  'payload.record.template', 'payload.record.passes', 'payload.record.fact.fact_id', 'payload.record.fact.email',
+  'payload.record.fact.template_id', 'payload.record.fact.passes',
+];
+
+const EVENT_REF = /\bcontext\.event((?:\.[A-Za-z0-9_$-]+)*)/g;
+
+/** Whether a mail fact's event can start a run of this event pattern or topic: a mail fact's topic is
+ *  `data.mail_fact.<type>.thing.<change>`, and a pattern as wide (`data.**`, `**`) matches one too. */
+export const eventPatternMayBeMailFact = (pattern: string): boolean => {
+  const [first, second] = pattern.split('.');
+  if (first === '**') return true;
+  if (first !== 'data' && first !== '*') return false;
+  return second === MAIL_FACT_EVENT_PLATFORM || second === '*' || second === '**';
+};
+
+/** A run a mail fact started: the server's reactive run, fired by a mail fact's event, by the topic the host stamps
+ *  on its source (`event_kind`), never by anything the event carried. */
+export const mailFactStartedRun = (source: ExecutionSource | undefined): boolean =>
+  source !== undefined && source.channel === 'reactive' && source.actor === 'system'
+  && eventPatternMayBeMailFact(source.event_kind);
+
+// ── D-416 — a value someone else wrote does not pick the record, whatever event starts the run ─────────────
+// The owner (2026-12-20), of A10's rule for every event: "go all as recommended"; (2026-12-21), of building it as one
+// rule that names what Recued sets, not the events that carry: "go ahead"; and of a step's read of what arrived
+// counting too (§4): "with your recommendation". Spec: D-416.
+
+/** A workflow replay (`workflow-replay.ts`, D-410 ruling 23): it hands the branch its original event, whose topic the
+ *  run's context keeps. */
+export const WORKFLOW_REPLAY_EVENT_KIND = 'workflow_replay' as const;
+
+/** A records watcher's run (`composition/bin/wire-records-outbox.ts`): the Records outbox hands a change of a row in
+ *  one of the owner's packs to each recipe watching it (`record.*`, `record.created`, `.updated`, `.deleted`). */
+export const RECORDS_OUTBOX_EVENT_KIND = 'records.outbox' as const;
+
+/** What a Records change is (`RecordsEventPointer.type`), and the patterns a watcher names it by: the reconciler
+ *  makes no trigger of these, the Records outbox delivers them (`isRecordsDurablePointer`, `records/subscribers.ts`). */
+const RECORDS_POINTER_TYPES: ReadonlySet<string> = new Set<RecordsEventPointer['type']>([
+  'record.created', 'record.updated', 'record.deleted',
+]);
+const RECORDS_POINTER_PATTERNS: ReadonlySet<string> = new Set(['record.*', ...RECORDS_POINTER_TYPES]);
+
+/** Whether a replay was handed a records watcher's event (`RECORDS_WATCHER_RECUED_EVENT_PATHS`): it keeps no topic. */
+const isRecordsWatcherEvent = (event: unknown): boolean => {
+  if (event === null || typeof event !== 'object') return false;
+  const { type, event_id, pack_ref } = event as { readonly type?: unknown; readonly event_id?: unknown; readonly pack_ref?: unknown };
+  return typeof type === 'string' && RECORDS_POINTER_TYPES.has(type) && typeof event_id === 'string'
+    && typeof pack_ref === 'string';
+};
+
+/** A run an event started (§2): the server's reactive run, whatever the event, but an auto-run's tick. Fail closed: a
+ *  kind of event added later counts the day it lands. Read off the host's source, never off what the event carried.
+ *  It replaces `mailFactStartedRun` wherever A10 read it. */
+export const eventStartedRun = (source: ExecutionSource | undefined): boolean =>
+  source !== undefined && source.channel === 'reactive' && source.actor === 'system'
+  && source.event_kind !== AUTO_RUN_TICK_EVENT_KIND;
+
+/** What started a run an event started, for the walk (`CarryOptions.event`): its topic, which a trigger's run stamps
+ *  as its `event_kind`, and a workflow replay keeps in its context as its branch was handed it: a records watcher's
+ *  event, which has none, as the watcher's run. Undefined for any other run. ⚠ A replay whose context holds neither
+ *  is read by its own kind, whose family is none: only the envelope is Recued's there (fail closed). */
+export const eventOfRun = (source: ExecutionSource | undefined, context?: unknown): string | undefined => {
+  if (source === undefined || source.channel !== 'reactive' || !eventStartedRun(source)) return undefined;
+  if (source.event_kind === WORKFLOW_REPLAY_EVENT_KIND) {
+    const event = (context as { readonly event?: { readonly topic?: unknown } } | null | undefined)?.event;
+    const topic = event?.topic;
+    if (Array.isArray(topic) && topic.length > 0 && topic.every((part) => typeof part === 'string' && part !== '')) {
+      return topic.join('.');
+    }
+    if (isRecordsWatcherEvent(event)) return RECORDS_OUTBOX_EVENT_KIND;
+  }
+  return source.event_kind;
+};
+
+/** §3 — the envelope Recued sets on every event it hands a run (`triggerEventContext`, `triggers/event-context.ts`):
+ *  which event, which trigger, and which record it is about. A write to that record itself (the email that arrived,
+ *  the file received, the deal that changed) is what the trigger is for, and stays free. */
+export const EVENT_ENVELOPE_PATHS: readonly string[] = [
+  'topic', 'kind', 'trigger_id', 'payload.record_id', 'payload.at', 'payload.platform', 'payload.slug',
+  'payload.entity_type', 'payload.changed_fields',
+];
+
+/** §3 — what Recued writes into a run outcome's record (`run-outcome-events.ts`). Its `error` and `reason` are
+ *  message text, and carry. */
+export const RUN_OUTCOME_RECUED_EVENT_PATHS: readonly string[] = [
+  'payload.record.recipe_id', 'payload.record.dish_id', 'payload.record.run_id', 'payload.record.outcome',
+  'payload.record.duration_ms', 'payload.record.origin_trigger_id', 'payload.record.workflow_id',
+  'payload.record.branch_id', 'payload.record.starting_email',
+];
+
+/** §3 — what Recued writes into an AI automation case milestone's record (`compose-ai-automation.ts`). */
+export const CASE_MILESTONE_RECUED_EVENT_PATHS: readonly string[] = [
+  'payload.record.trigger_id', 'payload.record.case_id', 'payload.record.milestone',
+];
+
+/** §3 — the event the Records outbox hands a records watcher (`wire-records-outbox.ts`), all of it Recued's: which
+ *  change (`type`, `event_id`, `revision`, `changed_fields`), of which row (`id`) of which kind (`kind`) in which pack
+ *  (`pack_ref`, `pack_version`), and why (`cause`, a closed list). The row's own fields are not in it: a step reads
+ *  them, and what it reads carries (§4). */
+export const RECORDS_WATCHER_RECUED_EVENT_PATHS: readonly string[] = [
+  'type', 'event_id', 'pack_ref', 'pack_version', 'kind', 'id', 'revision', 'changed_fields', 'cause',
+];
+
+/** The family of an event's topic, or of a trigger's pattern (`eventPath`, `@recued/warehouse-events`): a run's
+ *  outcome (`run.<recipe>.<dish>.<outcome>`), a case milestone (`case.<dish>.<milestone>.<kind>`), a records
+ *  watcher's change (its run's kind, or the patterns it watches by), else a collection's (`data.<platform>.…`) by its
+ *  platform. A pattern that leaves the family open (`data.*`, `**`) has none (`other`). */
+type EventFamily = 'mail_fact' | 'mail' | 'calendar' | 'file' | 'run' | 'case' | 'records' | 'record' | 'other';
+const OPEN_SEGMENT: ReadonlySet<string> = new Set(['', '*', '**']);
+const eventFamilyOf = (event: string): EventFamily => {
+  if (event === RECORDS_OUTBOX_EVENT_KIND || RECORDS_POINTER_PATTERNS.has(event)) return 'records';
+  const [first = '', second = ''] = event.split('.');
+  if (first === 'run') return 'run';
+  if (first === 'case') return 'case';
+  if (first === 'data') {
+    if (OPEN_SEGMENT.has(second)) return 'other';
+    if (second === MAIL_FACT_EVENT_PLATFORM) return 'mail_fact';
+    if (second === 'mail') return 'mail';
+    if (second === 'calendar') return 'calendar';
+    if (second === 'file') return 'file';
+    return 'record';
+  }
+  return first === 'record' || first === 'deal' || first === 'contact' ? 'record' : 'other';
+};
+
+/** §3 — what Recued set on an event, as paths under `context.event`: the envelope, and what it writes into a mail
+ *  fact's, a run outcome's or a case milestone's record, or a records watcher's whole event. Every other path carries
+ *  what someone else wrote. */
+export const eventRecuedPathsOf = (event: string): readonly string[] => {
+  const family = eventFamilyOf(event);
+  return [
+    ...EVENT_ENVELOPE_PATHS,
+    ...(family === 'mail_fact' ? MAIL_FACT_RECUED_EVENT_PATHS
+      : family === 'run' ? RUN_OUTCOME_RECUED_EVENT_PATHS
+        : family === 'case' ? CASE_MILESTONE_RECUED_EVENT_PATHS
+          : family === 'records' ? RECORDS_WATCHER_RECUED_EVENT_PATHS : []),
+  ];
+};
+
+/** Whether `text` refers to a value the event carries that someone else wrote: any `context.event` path but what
+ *  Recued set on `event` (`eventRecuedPathsOf`), a path the walk cannot place included (`payload.record`,
+ *  `identity_keys[0]`). ⛔ Not a CRM record's `target_id` or `connection_name`, although routing sets them: the
+ *  record's own fields are spread over them, so a property of that name someone filled in wins. */
+export const eventWordsRefIn = (text: string, event: string): boolean => {
+  const own = eventRecuedPathsOf(event);
+  for (const match of text.matchAll(EVENT_REF)) {
+    const path = (match[1] ?? '').slice(1);
+    if (!own.some((recued) => path === recued || path.startsWith(`${recued}.`))) return true;
+  }
+  return namesAllOf(text, 'context');
+};
+
+/** Whether a text refers to the event at all, any path of it. */
+const namesEvent = (text: string): boolean => /\bcontext\.event\b/.test(text) || namesAllOf(text, 'context');
+
+/** §4 — the steps that take in what arrived, in a run an event started: an action (`writeOf` names one) that refers
+ *  to the event, any path of it, Recued's own included, directly or through steps that do. The email, invite or file
+ *  it returns is someone else's words, so its output carries as an AI step's does. A read, and a write too: a
+ *  conversion returns the file's text (`docling`'s is a `write`). A transform is no action: of the envelope it
+ *  returns Recued's own values, and it carries what it refers to (`aiCarryingSteps`). ⚠ Fail closed: the walk cannot
+ *  tell a field of what it read that is the record's own id from one its sender wrote, nor a read of the recipe's own
+ *  state keyed by the mailbox from a read of the email, nor a write's receipt from a conversion's text; all carry,
+ *  and a recipe that needs the record's id takes the envelope's. Conditions stay out (`CONDITION_FIELDS`): a check
+ *  that the sender is who they claim is theirs to fake. */
+export const eventReadSteps = (
+  recipe: StepsOf,
+  writeOf: (step: Step) => StepWrite | undefined,
+): Set<string> => {
+  const steps = stepsOf(recipe);
+  const touching = new Set<string>();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const step of steps) {
+      const id = step.id as string;
+      if (touching.has(id)) continue;
+      const refers = Object.entries(step).some(([key, value]) => key !== 'id' && !CONDITION_FIELDS.has(key)
+        && stringsIn(value).some((text) => namesEvent(text) || refersToOneOf(text, touching)));
+      if (refers) {
+        touching.add(id);
+        changed = true;
+      }
+    }
+  }
+  return new Set(steps
+    .filter((step) => touching.has(step.id as string) && writeOf(step) !== undefined)
+    .map((step) => step.id as string));
+};
+
+/** The arguments of one step's action that pick its record, file or person, and that the words of what started the
+ *  run reach, in a run `event` started (A10; D-416, what a step read from what arrived included): the top-level keys
+ *  of its `args` or `input` with such a leaf, `all` when its whole argument object is the event's. For the ask's card,
+ *  which shows their values. */
+export const eventPickedArgsOfStep = (
+  recipe: StepsOf,
+  stepId: string,
+  event: string,
+  writeOf: (step: Step) => StepWrite | undefined,
+): { readonly keys: readonly string[]; readonly all: boolean } => {
+  const step = stepsOf(recipe).find((candidate) => candidate.id === stepId);
+  if (step === undefined) return { keys: [], all: false };
+  const options: CarryOptions = { event };
+  const carrying = aiCarryingSteps(recipe, eventReadSteps(recipe, writeOf), options);
+  const carries = (text: string): boolean => textCarries(text, carrying, options);
+  const loopCarries = typeof step.foreach === 'string' && carries(step.foreach);
+  const reaches = (text: string): boolean => carries(text) || (loopCarries && namesLoopEntry(text));
+  const picks = (value: unknown, leaf: string): boolean => {
+    if (typeof value === 'string') return IDENTIFYING_ARGUMENT.test(leaf) && reaches(value);
+    if (Array.isArray(value)) return value.some((item) => picks(item, leaf));
+    if (value !== null && typeof value === 'object') return Object.entries(value).some(([key, item]) => picks(item, key));
+    return false;
+  };
+  const keys: string[] = [];
+  let all = false;
+  for (const where of ['args', 'input'] as const) {
+    const value = step[where];
+    if (typeof value === 'string') {
+      if (reaches(value)) all = true;
+      continue;
+    }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (picks(item, key) && !keys.includes(key)) keys.push(key);
+    }
+  }
+  return { keys, all };
+};
+
+/** A held checkpoint's `preflight_context.email_picked_args`, read defensively: stored JSON, display only. */
+export const readEmailPickedArgs = (context: unknown): readonly string[] => {
+  const value = context !== null && typeof context === 'object'
+    ? (context as { readonly email_picked_args?: unknown }).email_picked_args
+    : undefined;
+  return Array.isArray(value)
+    ? value.filter((key): key is string => typeof key === 'string' && key.length > 0)
+    : [];
+};
+
+/** D-416 §6 — what started a run, as its ask names it when its words picked the record. */
+export type EventPickedBy = 'email' | 'calendar_event' | 'file' | 'record' | 'run' | 'event';
+
+/** The ask's words for a write only the owner sees whose record what started its run picks (A10, D-416), beside
+ *  D-341 ruling 8's for an AI's ("Its AI decides what it writes."). */
+export const EVENT_PICKED_NOTES: Readonly<Record<EventPickedBy, string>> = {
+  email: 'The email that started it picks which one it changes.',
+  calendar_event: 'The calendar event that started it picks which one it changes.',
+  file: 'The file that started it picks which one it changes.',
+  record: 'The record that started it picks which one it changes.',
+  run: 'The run that started it picks which one it changes.',
+  event: 'What started it picks which one it changes.',
+};
+
+/** A10's note, the email's. */
+export const MAIL_FACT_PICKED_NOTE = EVENT_PICKED_NOTES.email;
+
+/** What started a run, as its ask names it, by the family of its event. */
+export const eventPickedByOf = (event: string): EventPickedBy => {
+  switch (eventFamilyOf(event)) {
+    case 'mail_fact':
+    case 'mail':
+      return 'email';
+    case 'calendar':
+      return 'calendar_event';
+    case 'file':
+      return 'file';
+    case 'records':
+    case 'record':
+      return 'record';
+    case 'run':
+      return 'run';
+    default:
+      return 'event';
+  }
+};
+
+/** A held checkpoint's `preflight_context.event_picked_by`, read defensively: one held before D-416 has none, and was
+ *  a mail fact's (A10). */
+export const readEventPickedBy = (context: unknown): EventPickedBy => {
+  const value = context !== null && typeof context === 'object'
+    ? (context as { readonly event_picked_by?: unknown }).event_picked_by
+    : undefined;
+  return typeof value === 'string' && Object.hasOwn(EVENT_PICKED_NOTES, value) ? value as EventPickedBy : 'email';
+};
+
+/** Which note a line of an ask is, if any: the card claims it as the composer wrote it. */
+export const eventPickedNoteIn = (line: string): string | undefined =>
+  Object.values(EVENT_PICKED_NOTES).find((note) => note === line);
+
+// ── D-428 §5.3 — a run started by an email whose sender nothing confirms ───────────────────────────────
+// Anyone can write any address as an email's sender. The mailbox's server checks it, and Recued keeps its answer with
+// the email. Without a pass no standing yes of the owner's lets a write of the run through: they gave it for what the
+// people they know send. The write asks, and its ask says why.
+
+/** Why the sender of the email that started a run is not confirmed: its check failed, or decided nothing; or the owner
+ *  has not said yet which server checks this IMAP mailbox (D-410 ruling 28), so no email in it can pass. */
+export type UnconfirmedSender = 'failed' | 'unknown' | 'not_pinned';
+
+/** What a run keeps of the email it goes back to, across a pause and into the runs it starts. None: no email. */
+export type StartingEmail = 'confirmed' | UnconfirmedSender;
+
+/** The ask's words, one paragraph, beside {@link EVENT_PICKED_NOTES}. */
+export const UNCONFIRMED_SENDER_NOTES: Readonly<Record<UnconfirmedSender, string>> = {
+  failed: 'The email that started it failed its sender check, so its address may be forged. “Always allow” does not count for it.',
+  unknown: 'Recued could not confirm who sent the email that started it. “Always allow” counts only when it can.',
+  not_pinned: 'Recued cannot confirm yet who sent the email that started it, so “Always allow” does not count. '
+    + 'To change that, open this mailbox under Connections, then Mail. Sender check there says what to do.',
+};
+
+/** Stored JSON, or an event's: anything else reads as not told. */
+export const readStartingEmail = (value: unknown): StartingEmail | undefined =>
+  (typeof value === 'string' && (value === 'confirmed' || Object.hasOwn(UNCONFIRMED_SENDER_NOTES, value))
+    ? value as StartingEmail : undefined);
+
+/** The field as one record hands it to the next: left out where nothing is told. */
+export const startingEmailOf = (from: { readonly starting_email?: unknown }): { starting_email?: StartingEmail } => {
+  const email = readStartingEmail(from.starting_email);
+  return email === undefined ? {} : { starting_email: email };
+};
+
+/** Why no standing yes counts in a run, by the email it goes back to. */
+export const unconfirmedSenderOf = (email: StartingEmail | undefined): UnconfirmedSender | undefined =>
+  (email === 'confirmed' ? undefined : email);
+
+/** Whether a trigger's event is an email's, or what Recued read in one: its page says so before the owner allows
+ *  anything. */
+export const emailStartsTrigger = (event: string): boolean => ['mail', 'mail_fact'].includes(eventFamilyOf(event));
+
+/** Which of those notes a line of an ask is, if any, as {@link eventPickedNoteIn} reads the others. */
+export const unconfirmedSenderNoteIn = (line: string): string | undefined =>
+  Object.values(UNCONFIRMED_SENDER_NOTES).find((note) => note === line);
 
 // ── D-409 slice 2 — the ask's card shows the AI's values ───────────────────────────────────────────────
 // Spec §3: the ask names the write with D-341 ruling 8's words ("Its AI decides what it writes") and shows its
@@ -264,10 +629,10 @@ export const aiArgumentsOfStep = (
   step: Step,
   carrying: ReadonlySet<string>,
 ): { readonly keys: readonly string[]; readonly all: boolean } => {
-  const carries = (text: string): boolean => [...stepRefsIn(text)].some((ref) => carrying.has(ref));
+  const carries = (text: string): boolean => refersToOneOf(text, carrying);
   const loopCarries = typeof step.foreach === 'string' && carries(step.foreach);
   const reaches = (value: unknown): boolean =>
-    stringsIn(value).some((text) => carries(text) || (loopCarries && ITEM_REF.test(text)));
+    stringsIn(value).some((text) => carries(text) || (loopCarries && namesLoopEntry(text)));
   const keys: string[] = [];
   let all = false;
   for (const where of ['args', 'input'] as const) {
@@ -524,9 +889,6 @@ export const mergeWriteRecipients = (a: WriteRecipients, b: WriteRecipients): Wr
  *  record a read fetched, or whether the step ran (`selected`). */
 export type AiOutputReach = 'decided' | 'selected';
 
-/** A reference Recued cannot name a step by (`{{step}}`, `step.{{…}}`): it may be any step. */
-const UNNAMED_STEP_REF = /\{\{\s*step\s*\}\}|\bstep\.\s*\{\{/;
-
 /** The fields of a read that say what it reads: whatever an AI's reading reaches there, the read's output is still its
  *  system's. An AI's reading anywhere else in it (its connection, say) picks the system itself (fail closed). */
 const READ_SELECTING_FIELDS: ReadonlySet<string> = new Set(['args', 'input', 'foreach']);
@@ -552,7 +914,7 @@ export const aiOutputReachOf = (
     for (const match of s.matchAll(STEP_REF)) {
       got = strongerReach(got, stepIds.has(match[1]!) ? reach.get(match[1]!) : strongest());
     }
-    if (UNNAMED_STEP_REF.test(s)) got = strongerReach(got, strongest());
+    if (namesAnyStep(s)) got = strongerReach(got, strongest());
   };
   const walk = (v: unknown): void => {
     if (typeof v === 'string') text(v);

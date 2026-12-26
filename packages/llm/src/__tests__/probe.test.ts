@@ -276,6 +276,18 @@ describe('probeLlmSource', () => {
     expect(result.accepts_system_role).toBe(true);
   });
 
+  it('asks for JSON when testing a provider that validates the prompt in JSON mode', async () => {
+    const { adapter, calls } = adapterThat((messages, options) => {
+      if (options.json && !messages.some(message => /\bJSON\b/iu.test(message.content))) {
+        throw classifyProviderError(400, '{"error":"JSON mode requires a JSON instruction"}', null);
+      }
+      return OK;
+    });
+    expect(await probeLlmSource({ adapter, slot: slot(), now: clock() }))
+      .toMatchObject({ ok: true, supports_json: true });
+    expect(calls.map(call => call.json)).toEqual([true]);
+  });
+
   it('does not test JSON mode on a slot that never claimed it', async () => {
     const { adapter, calls } = adapterThat(() => OK);
     const result = await probeLlmSource({

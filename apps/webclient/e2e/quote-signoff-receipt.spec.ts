@@ -31,7 +31,7 @@ test('downloads the captured customer copy with escaped terms and no private tra
   await page.goto(BASE); await prepare(page);
   await page.getByRole('button', { name: 'View sign-off receipt' }).click();
   const view = page.getByRole('region', { name: 'Sign-off receipt' });
-  await expect(view).toContainText('120.0000 GBP total');
+  await expect(view).toContainText('£120.00 total');
   await expect(view).toContainText('<img src=x onerror=alert(1)>');
   await expect(view.locator('img')).toHaveCount(0);
   await view.screenshot({ path: testInfo.outputPath('receipt-preview.png') });
@@ -40,7 +40,7 @@ test('downloads the captured customer copy with escaped terms and no private tra
   const pending = page.waitForEvent('download');
   await view.getByRole('button', { name: 'Download receipt' }).click();
   const download = await pending;
-  expect(download.suggestedFilename()).toBe('signoff-a1fecd4e-42ce-42a2-b7e7-731ce51a01b2.html');
+  expect(download.suggestedFilename()).toMatch(/^signoff-Drawings-Morgan-2026-10-1[34]\.html$/);
   const path = await download.path(); expect(path).not.toBeNull();
   const html = await readFile(path!, 'utf8');
   expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
@@ -59,7 +59,7 @@ test('prints the same static copy in an isolated frame and cleans it on close', 
   await view.getByRole('button', { name: 'Print / save PDF' }).click();
   const frame = page.frameLocator('[data-signoff-receipt-print]');
   await expect(frame.locator('html')).toHaveAttribute('data-print-called', 'true');
-  await expect(frame.locator('body')).toContainText('120.0000 GBP total');
+  await expect(frame.locator('body')).toContainText('£120.00 total');
   await expect(frame.locator('img, script')).toHaveCount(0);
   await expect(page.locator('[data-signoff-receipt-print]')).toHaveAttribute('sandbox', 'allow-same-origin allow-modals');
   await view.getByRole('button', { name: 'Close receipt' }).click();

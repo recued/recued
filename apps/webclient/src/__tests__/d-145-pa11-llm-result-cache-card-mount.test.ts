@@ -154,8 +154,8 @@ describe('mountLlmResultCacheCard — initial paint + load', () => {
     expect(html).toContain('LLM result cache');
     expect(html).toContain('<dt>Entries</dt>');
     expect(html).toContain('<dd>12</dd>');
-    expect(html).toContain('<code>summary</code>');
-    expect(html).toContain('<code>embedding</code>');
+    expect(html).toContain('<span>Mail summary</span>');
+    expect(html).toContain('<span>Mail embedding</span>');
     expect(html).toContain('Clear cache');
     expect(html).toContain('3h ago');
     mount.dispose();

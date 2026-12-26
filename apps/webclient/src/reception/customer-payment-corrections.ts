@@ -1,5 +1,6 @@
 import { setCustomerReviewLink } from './customer-review-link.js';
-import { CUSTOMER_PAYMENT_CORRECTION_RECIPE,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
+import { addRecordCodes } from './customer-record-codes.js';
+import { CUSTOMER_PAYMENT_CORRECTION_RECIPE,customerDayText,customerMomentText,exactAmountText,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
   type CustomerPaymentEntry,type CustomerPaymentCorrectionPreview,type CustomerPaymentCorrectionRecord } from '@recued/contracts';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 
@@ -44,7 +45,7 @@ export const mountCustomerPaymentCorrections = (opts: {
   const status = add('p','',editor);status.setAttribute('role','status');status.setAttribute('aria-live','polite');
   const previewHost = add('div','',editor);previewHost.setAttribute('data-payment-correction-preview','');
   const review = button('Review payment correction',editor,() => { void submitReview(); });review.hidden = true;
-  const runs = add('a','Review in Runs',editor);runs.hidden = true;
+  const runs = add('a','Review in Logs',editor);runs.hidden = true;
   add('h3','Payment correction history');const historyStatus = add('p','');historyStatus.setAttribute('role','status');
   const historyHost = add('div','');historyHost.setAttribute('data-payment-correction-history','');
   const historyActions = add('div','');historyActions.className = 'financial-actions';
@@ -70,17 +71,17 @@ export const mountCustomerPaymentCorrections = (opts: {
     previewHost.replaceChildren();review.hidden = true;runs.hidden = true;controls();opts.onStateChanged();if (id) opts.returnFocus(id);
   };
   const showHistory = (entry: CustomerPaymentCorrectionRecord) => {
-    const card = add('article','',historyHost);card.setAttribute('data-correction-id',entry.correction_id);
-    add('h4',`${entry.applied_at === null ? 'Prepared correction for payment' : entry.action === 'void' ? 'Voided payment' : 'Corrected payment'} ${entry.payment_id}`,card);
-    add('p',entry.applied_at === null ? 'Prepared only — no money changed.' : `Applied ${new Date(entry.applied_at).toISOString()}.`,card);
-    add('p',`Before: ${entry.before.amount} ${entry.currency} · ${entry.before.received_on} · ${entry.before.method || '(no method)'} · ${entry.before.reference || '(no reference)'}`,card);
-    add('p',entry.after ? `After: ${entry.after.amount} ${entry.currency} · ${entry.after.received_on} · ${entry.after.method || '(no method)'} · ${entry.after.reference || '(no reference)'}`
-      : 'After: entry removed from the active payment ledger.',card);
-    add('p',`Recorded paid: ${entry.before_balance.amount_paid} → ${entry.after_balance.amount_paid} ${entry.currency}. Outstanding: ${entry.before_balance.outstanding} → ${entry.after_balance.outstanding} ${entry.currency}.`,card);
-    add('p',`Reason: ${entry.reason}`,card);add('p',`Prepared by paired client ${entry.prepared_by}.`,card);
-    if (entry.after_balance.amount_credited) add('p',`Recorded credits stay ${entry.after_balance.amount_credited} ${entry.currency}.`,card);
-    if (entry.run_id) add('p',`Reviewed run: ${entry.run_id}${entry.actor ? ` · ${entry.actor}` : ''}`,card);
-    if (entry.applied_at === null && entry.run_id) { const link = add('a','Check review in Runs',card);setCustomerReviewLink(doc,link,entry.run_id,'#reception/signoffs/'+encodeURIComponent(entry.signoff_id)); }
+    const card = add('article','',historyHost);card.setAttribute('data-correction-id',entry.correction_id);const money = (amount: string) => exactAmountText(amount,entry.currency);
+    add('h4',`${entry.applied_at === null ? 'Correction prepared for the payment of' : entry.action === 'void' ? 'Voided payment of' : 'Corrected payment of'} ${money(entry.before.amount)}`,card);
+    add('p',entry.applied_at === null ? 'Prepared only — no money changed.' : `Applied ${customerMomentText(entry.applied_at,opts.payment.serverTimeZone?.())}.`,card);
+    add('p',`Before: ${money(entry.before.amount)} · ${customerDayText(entry.before.received_on)} · ${entry.before.method || '(no method)'} · ${entry.before.reference || '(no reference)'}`,card);
+    add('p',entry.after ? `After: ${money(entry.after.amount)} · ${customerDayText(entry.after.received_on)} · ${entry.after.method || '(no method)'} · ${entry.after.reference || '(no reference)'}`
+      : 'After: this payment no longer counts.',card);
+    add('p',`Recorded paid: ${money(entry.before_balance.amount_paid)} → ${money(entry.after_balance.amount_paid)}. Outstanding: ${money(entry.before_balance.outstanding)} → ${money(entry.after_balance.outstanding)}.`,card);
+    add('p',`Reason: ${entry.reason}`,card);
+    if (entry.after_balance.amount_credited) add('p',`Recorded credits stay ${money(entry.after_balance.amount_credited)}.`,card);
+    if (entry.applied_at === null && entry.run_id) { const link = add('a','Check review in Logs',card);setCustomerReviewLink(doc,link,entry.run_id,'#reception/signoffs/'+encodeURIComponent(entry.signoff_id)); }
+    addRecordCodes(doc,card,[['Payment',entry.payment_id],['Prepared in app',entry.prepared_by],['Reviewed run',entry.run_id],['Approved by',entry.actor]]);
   };
   const loadHistory = async (requestedCursor?: string,requestedPrevious = [...previous]) => {
     if (disposed || !signoff_id) return;
@@ -107,15 +108,15 @@ export const mountCustomerPaymentCorrections = (opts: {
       const result = await opts.payment.execute({ recipe_id: CUSTOMER_PAYMENT_CORRECTION_RECIPE,config: { ...target.review } });
       if (disposed || current !== generation) return;
       if (result.awaiting_approval === true) {
-        queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.correction.signoff_id));status.textContent = 'Correction is waiting for your approval. Review the payment and balance change in Runs.';
+        queued = true;dirty = false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.correction.signoff_id));status.textContent = 'Correction is waiting for your approval. Review the payment and balance change in Logs.';
       } else if (result.success === true && result.run_terminated === undefined) {
         const saved = await opts.conn('reception.signoff.payment.correction.history',{ signoff_id: target.correction.signoff_id,limit: 100 });
         if (disposed || current !== generation) return;
         if (!saved.corrections.some(entry => entry.correction_id === target.correction.correction_id && entry.applied_at !== null)) {
-          throw new Error('The run finished, but this correction is still unconfirmed. Check Runs and refresh payment history.');
+          throw new Error('The run finished, but this correction is still unconfirmed. Check Logs and refresh payment history.');
         }
         dirty = false;queued = true;status.textContent = 'Payment correction applied. Refreshing payment history.';applied = true;await loadHistory(undefined,[]);
-      } else throw new Error('The correction was not applied. Check Runs before trying again.');
+      } else throw new Error('The correction was not applied. Check Logs before trying again.');
     } catch (error) { if (!disposed && current === generation) status.textContent = message(error); }
     finally { if (!disposed && current === generation) { busy = false;controls();opts.onStateChanged();if (applied) { reset();opts.onChanged(); } } }
   };
@@ -147,7 +148,7 @@ export const mountCustomerPaymentCorrections = (opts: {
     open(history: CustomerPaymentHistory,payment: CustomerPaymentEntry) {
       if (disposed || busy || !editor.hidden || !history.snapshot_hash || !opts.canReview()) return;
       selected = { history,payment };prepared = null;queued = false;dirty = false;generation++;requestKey = crypto.randomUUID();
-      heading.textContent = `Correct payment ${payment.payment_id} — ${history.invoice_ref}`;mode.value = 'correct';
+      heading.textContent = `Correct the payment of ${exactAmountText(payment.amount,history.currency)}, ${customerDayText(payment.received_on)} — ${history.invoice_ref}`;mode.value = 'correct';
       amount.value = payment.amount;received.value = payment.received_on;method.value = payment.method ?? '';reference.value = payment.reference ?? '';reason.value = '';
       previewHost.replaceChildren();review.hidden = true;runs.hidden = true;status.textContent = 'Correct a recorded entry or void it. Enter a reason, then preview the invoice balance change.';
       editor.hidden = false;controls();editor.focus();opts.onStateChanged();

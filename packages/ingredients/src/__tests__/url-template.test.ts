@@ -53,6 +53,16 @@ describe('interpolateUrl (D-112 C4) — path segments', () => {
     expect(url).toBe('https://api.example.com/%3F%26%23%25');
   });
 
+  it('⛔ keeps the colons of a date and time, which some services refuse as %3A, and of nothing else', () => {
+    const at = (value: string): string => interpolateUrl('/intensity/{{from}}/fw24h', resolver({ from: value })).split('/')[2]!;
+    for (const time of ['2026-12-24T10:30Z', '2026-12-24T10:30:12Z', '2026-12-24T10:30:12.123Z']) expect(at(time)).toBe(time);
+    expect(at('2026-12-24T10:30+01:00')).toBe('2026-12-24T10:30%2B01:00');
+    // Where a colon starts an action's name, a value must not be able to add one.
+    for (const other of ['42:cancel', '2026-12-24T10:30Z:cancel', 'x2026-12-24T10:30Z', '10:30']) {
+      expect(at(other)).toBe(encodeURIComponent(other));
+    }
+  });
+
   it('leaves dots alone in path segments (valid path char)', () => {
     const url = interpolateUrl(
       'https://api.example.com/{{id}}',

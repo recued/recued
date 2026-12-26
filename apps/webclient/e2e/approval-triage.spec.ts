@@ -95,6 +95,67 @@ test('required reasons and held answer recovery preserve the shell navigation ow
   expect(await page.evaluate(() => { const event = new Event('beforeunload', { cancelable: true }); dispatchEvent(event); return event.defaultPrevented; })).toBe(false);
 });
 
+test('a failed decision keeps its explanation and exact retry in reach on a short screen', async ({ page }) => {
+  await openTriage(page, { width: 1280, held: ['notification.submitAnswer'] });
+  await page.setViewportSize({ width: 1280, height: 420 });
+  await triageFilter(page, 'ask').click();
+  const note = 'Reviewed before answering.';
+  const args = { ask_id: 'ask-a', option_id: 'yes', note };
+  await triageNote(page).fill(note);
+  const answer = triageApprove(page);
+  await answer.focus();
+  await answer.evaluate(button => button.scrollIntoView({ block: 'end' }));
+  await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+  await page.keyboard.press('Enter');
+  await expect(answer).toBeDisabled();
+  await page.evaluate(() => {
+    const f = window.__approvalTriage;
+    f.held = [];
+    f.release('notification.submitAnswer', 'error');
+  });
+  await expect(answer).toBeEnabled();
+  await expect(answer).toBeFocused();
+  await expect(triageNote(page)).toHaveValue(note);
+  await expect(triageCard(page, 'ask-a').getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(answer).toBeInViewport({ ratio: 1 });
+  await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+  await page.keyboard.press('Enter');
+  await expect(triageCard(page, 'ask-b')).toBeFocused();
+  await expect(triageCard(page, 'ask-b').getByRole('heading')).toBeInViewport();
+});
+
+test.describe('Touch input', () => {
+  test.use({ hasTouch: true, isMobile: true });
+  test('a failed answer stays in view and a late retry leaves the cursor in a newer edit', async ({ page }) => {
+    await openTriage(page, { width: 390, held: ['notification.submitAnswer'] });
+    await page.setViewportSize({ width: 390, height: 620 });
+    await triageFilter(page, 'ask').click();
+    const reason = triageNote(page);
+    const answer = triageApprove(page);
+    const args = { ask_id: 'ask-a', option_id: 'yes', note: 'First review.' };
+    await reason.fill(args.note);
+    const send = async () => {
+      await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+      await answer.tap();
+      await expect(answer).toBeDisabled();
+    };
+    const fail = async () => {
+      await page.evaluate(() => window.__approvalTriage.release('notification.submitAnswer', 'error'));
+      await expect(answer).toBeEnabled();
+    };
+    await send();
+    await fail();
+    await expect(answer).toBeFocused();
+    await expect(answer).toBeInViewport({ ratio: 1 });
+    await expect(triageCard(page, 'ask-a').getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await send();
+    await reason.fill('Still checking the request.');
+    await fail();
+    await expect(reason).toBeFocused();
+    await expect(reason).toHaveValue('Still checking the request.');
+  });
+});
+
 test('the desktop queue keeps the selected question and its native reason through filtering and refresh', async ({ page }) => {
   await openTriage(page, { width: 1440 });
   const queue = triage(page).getByRole('tablist', { name: 'Pending decision queue' });
@@ -240,8 +301,12 @@ test('a future-run review stays a read-only handoff to its exact proposal', asyn
   const card = triageCard(page, 'ask-a');
   await expect(card.locator('[data-recued-ask-option]')).toHaveCount(0);
   await expect(card.locator('textarea')).toHaveCount(0);
-  const review = card.getByRole('link', { name: 'Look at this run', exact: true });
+  const review = card.getByRole('link', { name: 'Read and decide', exact: true });
   await expect(review).toHaveAttribute('href', '#approvals/preapproval/proposal-a');
+  // The list on a wide screen says what the card says: two emails to one person differ in their subject alone.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await expect(queueTab(page, 'ask:ask-a')).toContainText(await card.locator('.rx-ask-card-about').innerText());
+  await queueTab(page, 'ask:ask-a').click();
   await review.click(); await expect(page).toHaveURL(/#approvals\/preapproval\/proposal-a$/u);
   await expect(triage(page)).toHaveCount(0);
 });

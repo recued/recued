@@ -159,6 +159,8 @@ export interface ChatAiCases {
 }
 
 export interface ChatRpcDeps {
+  /** Local routing preview. Account labels are restricted to the paired owner UI. */
+  scheduleModelOptions?: () => import('@recued/contracts').PromptModelOptions;
   store: ChatStore;
   /** D-404 slice B1 — of these steps under chat answers, the ones that have landed (installed, or a
    *  thing of the type in Yours). Absent: `chat.next_steps.state` answers `not_configured`. */
@@ -3056,7 +3058,7 @@ export const handleInboundTokenIssue = async (
     if (Object.values(validation.value.grants).some((allowed) => allowed)) {
       refuse(
         `contract '${keyAgreementId}' gives its key its permissions — grant tools on the `
-          + 'contract (Ops, Entities, Recipes), not on the key',
+          + 'contract (Actions, Records, Recipes), not on the key',
       );
     }
     if (validation.value.chat_mode !== null) {
@@ -3379,7 +3381,7 @@ export const handleInboundTokenUpdateGrants = async (
     throw new RpcError(
       'bad_request',
       `chat.inbound_token.update_grants: token '${token_id}' takes its permissions from contract `
-        + `'${prior.contract_id}' — change them on the contract (Ops, Entities, Recipes)`,
+        + `'${prior.contract_id}' — change them on the contract (Actions, Records, Recipes)`,
       400,
     );
   }
@@ -4050,7 +4052,10 @@ export const makeChatHandlers = (
       },
       'chat.schedule.preview': async (args, client) => {
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Schedule previews require a paired client.', 401);
-        return handlePromptSchedule(deps, 'preview', args);
+        const result = await handlePromptSchedule(deps, 'preview', args);
+        if (!canReadModelInputs(client) || !deps.scheduleModelOptions) return result;
+        try { return { ...result, model_options: deps.scheduleModelOptions() }; }
+        catch { return result; } // A missing model snapshot must not block a timing preview.
       },
       'chat.sessions.list': async args => handleSessionsList(deps, args as ChatSessionListRequest | undefined),
       'chat.messages.search': async (args, client) => {

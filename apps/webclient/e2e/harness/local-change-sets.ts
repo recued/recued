@@ -1,4 +1,5 @@
 /** Transport-only owner fixture. SQLite tests establish atomicity and authority. */
+import { matchesLocalChangeHistory, type LocalChangeSetList } from '@recued/contracts';
 import type { ExecutionGetResponse, LocalChangeSetInspection, LocalChangeSetReview, LocalChangeSetDecision,
   PreapprovalReview, PreapprovalInspection } from '@recued/contracts';
 
@@ -88,13 +89,20 @@ export const localChangesDemoReply = (method: string, args: unknown): { result?:
     records[ATOMIC_SET] = { change_set_id: ATOMIC_SET,source_proposal_id: ATOMIC_SOURCE,undo_of: null,status: query.get('atomic') === 'expired' ? 'expired' : 'pending',
       created_at: now,decided_at: null,receipts: [],undo_available: false,undo_change_set_id: null,review }; save();
   }
-  if (method === 'local_changes.list') return { result: { items: Object.values(records),next_cursor: null } };
+  if (method === 'local_changes.list') {
+    const { history } = args as LocalChangeSetList;
+    const items = Object.values(records).filter(item => !history || matchesLocalChangeHistory(item, history))
+      .sort((a, b) => history ? b.created_at - a.created_at || b.change_set_id.localeCompare(a.change_set_id)
+        : a.change_set_id.localeCompare(b.change_set_id))
+      .map(({ review: _review, ...row }) => row);
+    return { result: { items, next_cursor: null } };
+  }
   const row = records[input.change_set_id ?? ''];
   if (!row) return { error: { code: 'local_changes_conflict',message: 'Unknown local change set.' } };
   if (method === 'local_changes.get') return { result: row };
   if (method === 'local_changes.prepare_undo') {
     const reverse: LocalChangeSetReview = { ...structuredClone(review),change_set_id: ATOMIC_UNDO,source_proposal_id: null,undo_of: ATOMIC_SET,
-      title: 'Undo local change set',requested_through: 'You',review_hash: 'sha256:' + 'e'.repeat(64),
+      title: 'Undo changes made together',requested_through: 'You',review_hash: 'sha256:' + 'e'.repeat(64),
       changes: [...review.changes].reverse().map(change => ({ ...change,resource_review: { ...change.resource_review,
         resources: change.resource_review.resources.map(resource => ({ ...resource,before: resource.after!,after: resource.before })) } })) };
     records[ATOMIC_UNDO] ??= { change_set_id: ATOMIC_UNDO,source_proposal_id: null,undo_of: ATOMIC_SET,status: 'pending',created_at: now,
@@ -115,7 +123,7 @@ export const localChangesDemoReply = (method: string, args: unknown): { result?:
       if (row.undo_of) { records[row.undo_of]!.undo_available = false; records[row.undo_of]!.undo_change_set_id = row.change_set_id; }
     }
     delete row.review; save();
-    if (query.get('atomic') === 'conflict') return { error: { code: 'resource_conflict',message: 'A member changed after review. The entire transaction rolled back.' } };
+    if (query.get('atomic') === 'conflict') return { error: { code: 'resource_conflict',message: 'One of these things was changed meanwhile. Nothing was changed here.' } };
     if (query.get('atomic') === 'lost' && attempts.length === 1) return { error: { code: 'UNAVAILABLE',message: 'The decision response was lost. Check the result.' } };
     return { result: row };
   }

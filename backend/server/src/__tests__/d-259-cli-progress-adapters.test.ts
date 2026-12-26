@@ -63,6 +63,21 @@ describe('D-259 semantic CLI progress adapters', () => {
     }
   });
 
+  it('reports Codex\'s own failure, which it prints only in its event stream', () => {
+    const adapter = createCliProgressAdapter('codex-jsonl');
+    const push = (row: Record<string, unknown>) => adapter.push(Buffer.from(`${JSON.stringify(row)}\n`), 'stdout');
+    push({ type: 'thread.started', thread_id: '01a11547-8fbc-7fe0-a797-15386c92c9db' });
+    expect(adapter.failure?.()).toBeUndefined();
+    // A retry is an `error` record too, and no progress.
+    expect(push({ type: 'error', message: 'Reconnecting... 1/5' })).toBe(0);
+    expect(push({ type: 'turn.failed', error: { message: 'Your access token could not be refreshed. Please log out and sign in again.' } })).toBe(1);
+    expect(adapter.failure?.()).toBe('Your access token could not be refreshed. Please log out and sign in again.');
+    // Bounded, and a record without words takes none away.
+    push({ type: 'error', message: 'x'.repeat(5000) });
+    push({ type: 'turn.failed' });
+    expect(adapter.failure?.()).toHaveLength(1000);
+  });
+
   it('only the agent adapters report facts', () => {
     expect(createCliProgressAdapter('yt-dlp-progress').facts).toBeUndefined();
     expect(createCliProgressAdapter('ffmpeg-progress').facts).toBeUndefined();

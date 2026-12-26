@@ -54,6 +54,7 @@ export type QuietHoursSetCaller = (
 ) => Promise<QuietHoursGetResponse>;
 
 export interface MountQuietHoursPanelOptions {
+  onSummaryChange?: (scope: string, window?: string) => void;
   host: HTMLElement;
   document?: Document;
   runGet: QuietHoursGetCaller;
@@ -72,6 +73,9 @@ export interface QuietHoursPanelMount {
   getError(): string | null;
   /** Refreshes confirmed settings unless a pending save owns the result. */
   refresh(): Promise<void>;
+  /** Drop all claims about the previous clock while rechecking eligibility. */
+  refreshClock(): Promise<void>;
+  confirmedPolicy(): QuietHoursGetResponse['policy'] | null;
   /** User-started saves, including the two checkbox settings. */
   hasInFlightWork(): boolean;
   /** Protects edited windows and window saves whose outcome is still unknown. */
@@ -136,6 +140,8 @@ export const mountQuietHoursPanel = (
   let loadGeneration = 0;
   let initialRead: Promise<void> | null = null;
   let readFailed = false;
+  let clockStale = false;
+  let recheckAfterSave = false;
   let hasDraft = false;
   let unconfirmedWindow = false;
   let savingStatus: HTMLElement | null = null;
@@ -181,12 +187,12 @@ export const mountQuietHoursPanel = (
   retry.innerHTML = renderActionLabel('refresh', 'Retry loading quiet hours');
   retry.setAttribute(QUIET_HOURS_RETRY_ATTR, '');
   retry.addEventListener('click', () => {
-    if (!disposed && snapshot === null && state === 'error') void refresh();
+    if (!disposed && (snapshot === null || clockStale) && state === 'error') void refresh();
   });
   readFeedback.appendChild(readStatus);
 
   const save = async (patch: QuietHoursSetRequest): Promise<void> => {
-    if (saving || disposed) return;
+    if (saving || disposed || clockStale) return;
     const savesWindow = patch.from_minute !== undefined && patch.to_minute !== undefined;
     // A failed write may have reached the server. Restoring the old times is
     // still a draft until a fresh read or a window acknowledgement resolves it.
@@ -216,7 +222,10 @@ export const mountQuietHoursPanel = (
       const held = doc.activeElement === savingStatus;
       saving = false;
       if (!disposed) {
-        render();
+        if (recheckAfterSave) {
+          recheckAfterSave = false;
+          void refreshClock();
+        } else render();
         if (held) (initiator?.disabled ? view?.save : initiator)?.focus?.({ preventScroll: true });
       }
     }
@@ -308,7 +317,10 @@ export const mountQuietHoursPanel = (
   const updateView = (): void => {
     if (!view || !snapshot) return;
     if (hasDraft && !unconfirmedWindow && windowRestored()) hasDraft = false;
-    if (view.canArm !== snapshot.can_arm) {
+    if (clockStale) {
+      view.blockedHost.hidden = true;
+      view.canArm = null;
+    } else if (view.canArm !== snapshot.can_arm) {
       view.blockedHost.innerHTML = '';
       view.blockedHost.hidden = snapshot.can_arm;
       view.canArm = snapshot.can_arm;
@@ -333,17 +345,28 @@ export const mountQuietHoursPanel = (
     // segments and the active segment cannot be reconstructed from `value`.
     syncSavedWindow();
     view.toggle.checked = snapshot.policy.enabled;
-    view.toggle.disabled = saving || !snapshot.can_arm;
+    view.toggle.disabled = saving || clockStale || !snapshot.can_arm;
     view.approvals.checked = snapshot.policy.applies_to.includes('approval');
-    view.approvals.disabled = saving || !snapshot.can_arm;
+    view.approvals.disabled = saving || clockStale || !snapshot.can_arm;
     view.from.disabled = saving;
     view.to.disabled = saving;
-    view.save.disabled = saving;
+    view.save.disabled = saving || clockStale;
     view.save.innerHTML = renderActionLabel('save', saving ? 'Saving…' : 'Save');
+    const heldRetry = doc.activeElement === retry;
     view.feedbackHost.innerHTML = '';
-    view.feedbackHost.hidden = error === null && !saving;
+    view.feedbackHost.hidden = error === null && !saving && !clockStale;
     savingStatus = null;
-    if (error !== null) {
+    if (clockStale) {
+      const failed = state === 'error';
+      readStatus.textContent = failed ? 'Could not check quiet hours on the new clock. Retry to see when they apply.'
+        : 'Checking quiet hours on the current server clock…';
+      readStatus.setAttribute('role', failed ? 'alert' : 'status');
+      retry.setAttribute('aria-disabled', String(!failed));
+      retry.setAttribute('aria-busy', String(!failed));
+      view.feedbackHost.appendChild(readStatus);
+      if (failed || heldRetry) view.feedbackHost.appendChild(retry);
+      if (heldRetry) retry.focus?.({ preventScroll: true });
+    } else if (error !== null) {
       const p = el('p', error);
       p.setAttribute(QUIET_HOURS_ERROR_ATTR, '');
       p.setAttribute('role', 'alert');
@@ -359,15 +382,34 @@ export const mountQuietHoursPanel = (
     const heldLink = active?.getAttribute?.(QUIET_HOURS_TZ_LINK_ATTR) != null
       && view.previewHost.contains?.(active);
     view.previewHost.innerHTML = '';
-    renderPreview(view.previewHost);
+    if (clockStale) preview = null;
+    else renderPreview(view.previewHost);
+    if (heldRetry && !clockStale) view.from.focus?.({ preventScroll: true });
     if (heldLink) {
       const link = view.previewHost.querySelector?.<HTMLElement>(`[${QUIET_HOURS_TZ_LINK_ATTR}]`);
       (link ?? view.save).focus?.({ preventScroll: true });
     }
   };
 
+  // Only the acknowledged policy belongs in the overview. A failed write
+  // can have reached the server, and a time input can still be a draft.
+  const summarize = (): void => {
+    const publish = opts.onSummaryChange;
+    if (!publish) return;
+    if (clockStale && saving) return publish('Checking clock…');
+    if (state === 'loading') return publish('Loading…');
+    if (!snapshot || error !== null || (unconfirmedWindow && !saving)) return publish('Check settings');
+    if (!snapshot.can_arm) return publish('Set timezone');
+    const { enabled, from_minute, to_minute, applies_to } = snapshot.policy;
+    const scope = !enabled ? 'Off' : from_minute === to_minute ? 'Empty window'
+      : !applies_to.includes('approval') ? 'Reminders only'
+      : applies_to.includes('notification') ? 'Reminders + approvals' : 'Approvals only';
+    publish(saving ? 'Saving…' : scope, `Saved quiet hours ${toHHMM(from_minute)}–${toHHMM(to_minute)} · ${snapshot.resolved_zone}`);
+  };
+
   const render = (): void => {
     if (disposed) return;
+    summarize();
     opts.host.setAttribute(QUIET_HOURS_PANEL_ATTR, '');
     opts.host.setAttribute(QUIET_HOURS_STATE_ATTR, state);
     if (view) { updateView(); return; }
@@ -426,7 +468,7 @@ export const mountQuietHoursPanel = (
     btn.className = 'rx-btn rx-btn-secondary rx-btn-sm';
     btn.setAttribute(QUIET_HOURS_SAVE_ATTR, '');
     const submit = (): void => {
-      if (saving || disposed) return;
+      if (saving || disposed || clockStale) return;
       hasDraft = true;
       const from = fromHHMM(fromInput.value);
       const to = fromHHMM(toInput.value);
@@ -501,12 +543,24 @@ export const mountQuietHoursPanel = (
     if (returnToTime) fromInput.focus({ preventScroll: true });
   };
 
+  const refreshClock = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    // A read started before the timezone write cannot settle this check.
+    clockStale = true;
+    initialRead = null;
+    if (saving) {
+      recheckAfterSave = true;
+      render();
+      return Promise.resolve();
+    }
+    return refresh();
+  };
   const refresh = (): Promise<void> => {
     if (disposed || saving) return Promise.resolve();
     if (snapshot === null && initialRead !== null) return initialRead;
     const generation = ++loadGeneration;
     const initial = snapshot === null;
-    if (initial) {
+    if (initial || clockStale) {
       state = 'loading';
       error = null;
       render();
@@ -516,6 +570,7 @@ export const mountQuietHoursPanel = (
         const next = await opts.runGet();
         if (disposed || generation !== loadGeneration) return;
         snapshot = checkedSnapshot(next);
+        clockStale = false;
         unconfirmedWindow = false;
         state = 'ready';
         error = null;
@@ -538,9 +593,12 @@ export const mountQuietHoursPanel = (
   return {
     getState: () => state,
     getPreview: () => preview,
-    isBlocked: () => snapshot !== null && !snapshot.can_arm,
+    isBlocked: () => !clockStale && snapshot !== null && !snapshot.can_arm,
     getError: () => error,
     refresh,
+    refreshClock,
+    confirmedPolicy: () => !clockStale && !saving && !unconfirmedWindow && state === 'ready' && error === null
+      ? snapshot?.policy ?? null : null,
     hasInFlightWork: () => !disposed && saving,
     hasUnsavedChanges: () => !disposed && (hasDraft
       || view?.from.validity.badInput === true || view?.to.validity.badInput === true),

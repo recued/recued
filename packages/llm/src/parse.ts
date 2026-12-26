@@ -5,28 +5,44 @@
 
 import { stripCorePrefix } from '@recued/contracts';
 
-/** Strip ```json / ``` code fences and surrounding whitespace, returning
- *  the inner candidate text. Shared by `extractJSON` + `extractJSONArray`. */
-const stripFences = (raw: string): string => {
+/** A text without the ```json / ``` fence around it. */
+const unfenced = (raw: string): string => {
   const trimmed = raw.trim();
   const fencePattern = /^```(?:json)?\s*\n?([\s\S]*?)\n?```\s*$/i;
   const fenced = trimmed.match(fencePattern);
   return fenced ? fenced[1].trim() : trimmed;
 };
 
-/** Scan `candidate` for the first balanced `open`…`close` block. A bare
- *  block fast-paths; otherwise the first `open` is found and matched with
+/** The marks a model ends its thinking with. A provider can let that thinking through with the answer: a draft, "Wait — I must
+ *  include …", the mark, and only then the answer (2026-12-23, 7 of 1,847 saved answers of deepseek-flash). */
+const THINKING_ENDS = ['<｜end▁of▁thinking｜>', '</think>'] as const;
+
+/** Strip ```json / ``` code fences, surrounding whitespace and thinking that came with the answer, returning
+ *  the inner candidate text. Shared by `extractJSON` + `extractJSONArray`.
+ *
+ *  ⛔ What stands before the mark is a draft the model has left: read as the answer, it ran without the calls added since. The
+ *  mark counts only where an answer follows it, and never in a text that is whole, which may be speaking of it. */
+const stripFences = (raw: string): string => {
+  const text = unfenced(raw);
+  const end = Math.max(...THINKING_ENDS.map((mark) => (text.includes(mark) ? text.lastIndexOf(mark) + mark.length : -1)));
+  if (end === -1 || parsedOf(text) !== undefined) return text;
+  const answer = unfenced(text.slice(end));
+  return /^[{[]/.test(answer) ? answer : text;
+};
+
+/** Scan `candidate` for the first balanced `open`…`close` block, with
  *  string/escape awareness. The shared scanner behind `extractJSON`
- *  (objects) and `extractJSONArray` (arrays — D-162). */
+ *  (objects) and `extractJSONArray` (arrays — D-162).
+ *
+ *  ⛔ Text that opens and closes with the brackets is not always ONE block: a
+ *  model can write two whole answers one after the other. A shortcut that
+ *  returned such text as it stood made the parse fail, and with it the turn,
+ *  while the same two answers with a word after them gave the first (2026-12-22). */
 const scanBalanced = (
   candidate: string,
   open: string,
   close: string,
 ): string | null => {
-  // Fast path — already a bare open…close block
-  if (candidate.startsWith(open) && candidate.endsWith(close)) return candidate;
-
-  // Slow path — scan for the first balanced open … close block.
   const start = candidate.indexOf(open);
   if (start === -1) return null;
   let depth = 0;
@@ -56,59 +72,147 @@ const scanBalanced = (
   return null;
 };
 
+/** The first `open` block of a text that is not JSON as it stands, with two slips of a model's put right (2026-12-22):
+ *   - a line break or a tab written as it is inside a string;
+ *   - closing braces one short at the end of a list's item: `[{"tool":…,"args":{"body":{…}},{"tool":…`. After a comma an
+ *     object goes on with a key, so the `{` or `]` that comes there belongs to the list, and the item ended before it.
+ *
+ *  ⛔ Null for anything else, and above all for a text that ends with a block open: an answer cut short is no answer, and
+ *  closing it for the model would run a call with half of what it meant. */
+const mendBlock = (candidate: string, open: '{' | '['): string | null => {
+  const start = candidate.indexOf(open);
+  if (start === -1) return null;
+  const holds: string[] = [];
+  let out = '';
+  let inString = false;
+  let escape = false;
+  // The last mark that was not space, and a comma with the space after it, which waits for what it stands before.
+  let last = '';
+  let comma = '';
+  for (let i = start; i < candidate.length; i++) {
+    const ch = candidate[i]!;
+    if (inString) {
+      out += ch < ' ' ? JSON.stringify(ch).slice(escape ? 2 : 1, -1) : ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch.trim() === '') { if (comma === '') out += ch; else comma += ch; continue; }
+    if (ch === ',' && comma === '') { comma = ch; continue; }
+    if (holds.at(-1) === '{' && (ch === ']' || (ch === '{' && comma !== ''))) {
+      if (last !== '}' || holds.at(-2) !== '[') return null;
+      holds.pop();
+      out += '}';
+    }
+    out += comma + ch;
+    comma = '';
+    last = ch;
+    if (ch === '"') inString = true;
+    else if (ch === '{' || ch === '[') holds.push(ch);
+    else if (ch === '}' || ch === ']') {
+      if (holds.pop() !== (ch === '}' ? '{' : '[')) return null;
+      if (holds.length === 0) return out;
+    }
+  }
+  return null;
+};
+
 /** Strip common model decorations and extract the JSON object substring. */
 export const extractJSON = (raw: string): string | null => {
   if (!raw) return null;
   return scanBalanced(stripFences(raw), '{', '}');
 };
 
-/** D-162 — `extractJSON`'s array sibling: extract the JSON array substring.
+/** The text to read an array from, or null when it holds none of its own.
  *  Unlike the object scanner, this rejects an object-*wrapped* array
  *  (`{"results":[…]}`) — a batch response must be a JSON array, not an
  *  object (N.6). A `{` that opens before the first `[` means the array is
  *  nested inside an object; leading prose + code fences are still
  *  tolerated, since neither opens with `{`. */
-export const extractJSONArray = (raw: string): string | null => {
+const withArray = (raw: string): string | null => {
   if (!raw) return null;
   const candidate = stripFences(raw);
   const firstArray = candidate.indexOf('[');
   if (firstArray === -1) return null;
   const firstObject = candidate.indexOf('{');
-  if (firstObject !== -1 && firstObject < firstArray) return null;
-  return scanBalanced(candidate, '[', ']');
+  return firstObject !== -1 && firstObject < firstArray ? null : candidate;
+};
+
+/** D-162 — `extractJSON`'s array sibling: extract the JSON array substring. */
+export const extractJSONArray = (raw: string): string | null => {
+  const candidate = withArray(raw);
+  return candidate === null ? null : scanBalanced(candidate, '[', ']');
+};
+
+/** What a JSON text says, or undefined when it is none. */
+const parsedOf = (text: string | null): unknown => {
+  if (text === null) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
 };
 
 /** Parse raw text into an object. Returns null if not valid JSON or not an object. */
 export const parseJSONObject = (raw: string): Record<string, unknown> | null => {
-  const extracted = extractJSON(raw);
-  if (extracted == null) return null;
-  try {
-    const parsed = JSON.parse(extracted);
-    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
+  if (!raw) return null;
+  const parsed = parsedOf(extractJSON(raw)) ?? parsedOf(mendBlock(stripFences(raw), '{'));
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+};
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => v != null && typeof v === 'object' && !Array.isArray(v);
+const isCall = (v: unknown): boolean => isPlainObject(v) && typeof v.tool === 'string';
+/** How many brackets after the first part are looked at: a text with more is no answer in parts. */
+const LATER_PARTS_MAX = 40;
+
+/** A Chat answer written in parts, joined. Asked for one object, a model can close it early and go on in the next:
+ *  `{"reasoning":…}` and then `{"response":…,"tool_calls":[…]}`, or only its calls, as a list or one by one. By its first part
+ *  alone the answer says or calls nothing: the model is asked again, or its turn is over with nothing done (2026-12-22, 8 of
+ *  855 saved answers of deepseek-flash).
+ *
+ *  ⛔ A later part only adds what the answer does not say yet, and only to one that is not whole: of two whole answers the
+ *  first still counts, and nothing is added to one with calls of its own, or that says nothing is outstanding. */
+export const joinAnswerParts = (raw: string, first: Record<string, unknown>): Record<string, unknown> => {
+  const said = Object.fromEntries(Object.entries(first).filter(([, value]) => value != null));
+  if (!('reasoning' in said || 'response' in said) || 'tool_calls' in said || said.nothing_outstanding === true) return first;
+  const text = stripFences(raw);
+  const block = scanBalanced(text, '{', '}');
+  if (block === null) return first;
+  const calls: unknown[] = [];
+  let at = text.indexOf('{') + block.length;
+  for (let tried = 0; tried < LATER_PARTS_MAX; tried++) {
+    const next = text.slice(at).search(/[{[]/);
+    if (next === -1) break;
+    at += next;
+    const rest = text.slice(at);
+    const whole = rest.startsWith('[') ? scanBalanced(rest, '[', ']') : scanBalanced(rest, '{', '}');
+    const part = parsedOf(whole) ?? (rest.startsWith('{') ? parsedOf(mendBlock(rest, '{')) : undefined);
+    if (Array.isArray(part) && part.length > 0 && part.every(isCall)) return { ...said, tool_calls: part };
+    if (isCall(part)) calls.push(part);
+    else if (isPlainObject(part) && ((Array.isArray(part.tool_calls) && part.tool_calls.length > 0)
+      || (!('response' in said) && typeof part.response === 'string'))) return { ...part, ...said };
+    at += part === undefined || whole === null ? 1 : whole.length;
   }
+  return calls.length > 0 ? { ...said, tool_calls: calls } : first;
 };
 
 /** D-162 — `parseJSONObject`'s array sibling. Returns the parsed array, or
  *  null if the text is not valid JSON, not an array, or any element is not
  *  a plain (non-null, non-array) object. */
 export const parseJSONArray = (raw: string): Record<string, unknown>[] | null => {
-  const extracted = extractJSONArray(raw);
-  if (extracted == null) return null;
-  try {
-    const parsed = JSON.parse(extracted);
-    if (!Array.isArray(parsed)) return null;
-    for (const element of parsed) {
-      if (element == null || typeof element !== 'object' || Array.isArray(element)) {
-        return null;
-      }
+  const candidate = withArray(raw);
+  if (candidate === null) return null;
+  const parsed = parsedOf(scanBalanced(candidate, '[', ']')) ?? parsedOf(mendBlock(candidate, '['));
+  if (!Array.isArray(parsed)) return null;
+  for (const element of parsed as unknown[]) {
+    if (element == null || typeof element !== 'object' || Array.isArray(element)) {
+      return null;
     }
-    return parsed as Record<string, unknown>[];
-  } catch {
-    return null;
   }
+  return parsed as Record<string, unknown>[];
 };
 
 /** Type guards for field validation. */

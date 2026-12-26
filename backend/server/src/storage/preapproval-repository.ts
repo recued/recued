@@ -4,7 +4,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  MAIL_UNDO_SEND_MS, PREAPPROVAL_LIMITS, RpcError, preapprovalNeedsChecking, readReminderMailReference, safeGoogleCalendarEventUrl,
+  MAIL_UNDO_SEND_MS, PREAPPROVAL_LIMITS, RpcError, preapprovalInList, preapprovalNeedsChecking, readReminderMailReference, safeGoogleCalendarEventUrl,
   type Checkpoint, type MailDraft, type PreparePreapproval, type PreapprovalContinuationRequest,
   type PreapprovalDecisionReceipt, type PreapprovalDecisionRequest,
   type PreapprovalExecutionStatus, type PreapprovalGrantStatus, type PreapprovalHistoryView,
@@ -529,16 +529,16 @@ export class PreapprovalRepository {
   private continuationReason(loaded: LoadedPlan, outcomes: PreapprovalMemberOutcome[]): string | null {
     const execution = this.execution(loaded.execution.future_ref), proposal = this.proposal(loaded.proposal.proposal_id);
     if (!['partial', 'failed', 'in_doubt'].includes(execution.state) || proposal.status !== 'approved') {
-      return 'Only a stopped, previously approved execution can have its unfinished changes reviewed.';
+      return 'Only a run that was approved and then stopped can go on from there.';
     }
     const shape = continuationShapeReason(loaded.plan, selectedIds(proposal));
     if (shape) return shape;
     if (outcomes.some(member => effectiveContinuationOutcome(member) === 'uncertain')) {
-      return 'An attempt has an unknown outcome. Verified reconciliation is required before another review can continue it.';
+      return 'Recued cannot tell whether one of its actions went through. That has to be checked before the rest can go on.';
     }
-    if (outcomes.every(member => effectiveContinuationOutcome(member) === 'succeeded')) return 'Every operation already completed.';
+    if (outcomes.every(member => effectiveContinuationOutcome(member) === 'succeeded')) return 'Everything in it is done.';
     if (outcomes.some(member => effectiveContinuationOutcome(member) === 'succeeded' && !member.action_ref)) {
-      return 'A completed operation has no durable receipt.';
+      return 'Recued has no record of how one of its finished actions ended, so it cannot go on from there.';
     }
     return null;
   }
@@ -931,6 +931,33 @@ export class PreapprovalRepository {
         dispatch_deadline: execution.dispatch_deadline, members: plan.members.map(member => member.review),
         selected_member_ids: selectedIds(proposal), uncovered: plan.uncovered,
         interaction_notes: this.withSiblingNote(plan) };
+  }
+
+  /** The live reviews as the owner's own list says them, without minting a challenge or changing an expired proposal. One
+   * the owner prepared has no outgoing prompt (`asked: false`): the list is where it is asked. */
+  async waitingReviews(): Promise<Array<{ proposal_id: string; asked: boolean; title: string; about?: string; created_at: number }>> {
+    this.codec.assertUnlocked();
+    // Bounded by pending_per_realm. Read no historical snapshots or kernel prompts.
+    const candidates = this.db.prepare(`SELECT p.proposal_id,
+        EXISTS (SELECT 1 FROM preapproval_prompts n WHERE n.proposal_id = p.proposal_id) AS asked FROM preapproval_executions e
+      JOIN preapproval_proposals p ON p.future_ref = e.future_ref
+      WHERE e.state = 'prepared' AND e.lineage = ? AND p.status = 'awaiting_owner' AND p.decision_deadline > ?`)
+      .all(this.lineage(), this.now()) as Array<{ proposal_id: string; asked: number }>;
+    const reviews = [];
+    for (const { proposal_id, asked } of candidates) {
+      try {
+        const { plan } = await this.load(proposal_id);
+        if (!asked && (plan.origin.mode !== 'owner' || plan.origin.entry !== 'owner_ui')) continue;
+        // The owner may have answered while the snapshot was opening.
+        const proposal = this.proposal(proposal_id);
+        const execution = this.execution(proposal.future_ref);
+        if (proposal.status !== 'awaiting_owner' || proposal.decision_deadline <= this.now()
+          || execution.state !== 'prepared' || execution.lineage !== this.lineage()) continue;
+        reviews.push({ proposal_id, asked: asked === 1, ...preapprovalInList(this.reviewDetails(proposal, execution, plan)),
+          created_at: proposal.created_at });
+      } catch { /* One unreadable run must not hide the other questions. */ }
+    }
+    return reviews;
   }
 
   /** Reserve before notification delivery so restarts and outbox retries
@@ -1887,9 +1914,9 @@ export class PreapprovalRepository {
       const local = this.localMutationReceipt(loaded, row, member);
       const invalidLocal = !local && preapprovalLocalMutationKind(member) && this.localMutations.hasAttempt(claim.attempt_id);
       const settled = invalidLocal
-        ? { status: 'in_doubt' as const, result: null, message: 'The local receipt could not be verified. No automatic retry is allowed.' }
+        ? { status: 'in_doubt' as const, result: null, message: 'Recued cannot tell whether it was saved, and does not try again on its own.' }
         : local && outcome.status !== 'succeeded'
-          ? { status: 'succeeded' as const, result: null, message: 'The local change committed before the caller stopped.' } : outcome;
+          ? { status: 'succeeded' as const, result: null, message: 'It was saved before the run stopped.' } : outcome;
       const sealed = settled === outcome ? ciphertext : this.codec.sealSync(settled);
       assertSync(this.hooks.settleDispatch(claim, settled));
       this.db.prepare(`UPDATE preapproval_members SET state = ?, result_ciphertext = ?, revision = revision + 1,
@@ -2450,7 +2477,7 @@ export class PreapprovalRepository {
       const successor = this.blockingSuccessor(execution.future_ref);
       const reason = this.continuationReason(loaded, members);
       return { eligible: reason === null && !successor,
-        reason: successor ? 'This execution already has a continuation. Open its linked review.' : reason,
+        reason: successor ? 'The rest of this run already waits in another one. Open that one.' : reason,
         successor_proposal_id: successor?.proposal_id ?? null };
     })() : undefined;
     const editable = includeReview && this.pendingScheduledMail(execution) ? scheduledMailDraft(loaded.plan) : null;

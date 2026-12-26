@@ -59,10 +59,17 @@
  *  state, so paging cannot discard an in-progress sheet on this surface.
  */
 
-import { isNotSwitchedOn } from '@recued/contracts';
+import {
+  packActivation, PACK_APP_SWITCH_ON_ALL_ATTR, PACK_APP_SWITCH_ON_OUTCOME_ATTR,
+  REVIEW_ALL, REVIEW_CANCEL, REVIEW_CONFIRM, REVIEW_PICK, REVIEW_RETRY, type PackAppAutomationDishes,
+} from './pack-activation.js';
+export {
+  PACK_APP_AUTOMATION_ATTR, PACK_APP_AUTOMATION_STATE_ATTR, PACK_APP_SWITCH_ON_ALL_ATTR,
+  PACK_APP_SWITCH_ON_OUTCOME_ATTR, packAppAutomationState,
+  type PackAppAutomationState, type PackAppAutomationDishes,
+} from './pack-activation.js';
 import type {
   ConnectionNotSetUpDetails,
-  Dish,
   PackListEntry,
   RecipeInvocation,
   ResolvedTableEditDescriptor,
@@ -120,7 +127,6 @@ import {
   outputFilterSearchConfig,
   readWidgetValue,
   RefPicker,
-  renderReferenceLink,
   removeRow as gridRemoveRow,
   setCell as gridSetCell,
   setOutputFilterDraftValue,
@@ -143,15 +149,21 @@ import {
   restoreResultFilterActionFocus,
   restoreResultTableEditSubmitFocus,
   syncResultTableEditChrome,
+  wireResultFilterRefPickers,
   wireResultTableEditRefPickers,
 } from '../recipes/result-table-edit-host.js';
+import { bindRecordRefSearchToRecipe } from '../record-ref-search.js';
+import {
+  captureResultCodesTickFocus,
+  rememberResultCodesTick,
+  restoreResultCodesTickFocus,
+} from '../recipes/result-code-columns.js';
 
-import { lookupTargetVariable } from './pack-app-model.js';
+import { lookupTargetVariable, shortDescription } from './pack-app-model.js';
 import type { LaterRunResult } from '../held-run-follow.js';
 import type { PackAppRecipe, PackAppSurface } from './pack-app-model.js';
 import { projectPackAppNavigation } from './pack-app-navigation.js';
 import { PACK_REVIEW_MEDIA } from './pack-detail-styles.js';
-import { serializeShellRoute } from '../shell/route.js';
 import { runPageContextFromOutput, type RunPageContext } from '../shell/run-page-context.js';
 import {
   PACK_INSTALL_OFFER_STYLES,
@@ -171,41 +183,6 @@ export const PACK_APP_ATTR = 'data-recued-pack-app';
 export const PACK_APP_VIEW_TAB_ATTR = 'data-recued-pack-app-view';
 export const PACK_APP_VIEW_PANEL_ATTR = 'data-recued-pack-app-view-panel';
 export const PACK_APP_OPERATION_ATTR = 'data-recued-pack-app-operation';
-export const PACK_APP_AUTOMATION_ATTR = 'data-recued-pack-app-automation';
-/** D-321 W1 — an automation's state on its card: `on`, `off`, `not_switched_on`. */
-export const PACK_APP_AUTOMATION_STATE_ATTR = 'data-recued-pack-app-automation-state';
-/** D-321 W1 — the "Switch on all" button. */
-export const PACK_APP_SWITCH_ON_ALL_ATTR = 'data-recued-pack-app-switch-on-all';
-/** D-321 W1 — what "Switch on all" did. */
-export const PACK_APP_SWITCH_ON_OUTCOME_ATTR = 'data-recued-pack-app-switch-on-outcome';
-
-/** D-321 W1 — what "Runs on its own" reads and switches (D-319): the dishes,
- *  what a recipe's first dish starts from, and making one. */
-export interface PackAppAutomationDishes {
-  list: () => Promise<{ dishes: readonly Dish[] }>;
-  defaults: (args: { recipe_id: string }) => Promise<{ config_overlay: Record<string, unknown> }>;
-  create: (args: { recipe_id: string; config_overlay?: Record<string, unknown> }) => Promise<unknown>;
-}
-
-/** D-321 W1 — an automation's state, from its dishes: switched on (a dish on),
- *  off (dishes, none on), or never switched on (D-319's "Not switched on"). */
-export type PackAppAutomationState = 'on' | 'off' | 'not_switched_on';
-
-export const packAppAutomationState = (
-  automation: Pick<PackAppRecipe, 'recipe_id' | 'entry'>,
-  dishes: readonly Dish[],
-): PackAppAutomationState | null => {
-  const mine = dishes.filter((dish) => dish.recipe_id === automation.recipe_id);
-  if (isNotSwitchedOn({ recipe: automation.entry.recipe, dishes: mine.length })) return 'not_switched_on';
-  if (mine.length === 0) return null;
-  return mine.some((dish) => dish.enabled) ? 'on' : 'off';
-};
-
-const AUTOMATION_STATE_LABEL: Readonly<Record<PackAppAutomationState, string>> = {
-  on: 'On',
-  off: 'Off',
-  not_switched_on: 'Not switched on',
-};
 export const PACK_APP_RESULT_ATTR = 'data-recued-pack-app-result';
 export const PACK_APP_STATUS_ATTR = 'data-recued-pack-app-status';
 export const PACK_APP_MISSING_ATTR = 'data-recued-pack-app-missing';
@@ -299,7 +276,7 @@ export interface MountPackAppViewOptions {
    *  can replay a write is a URL that acts, and this is the boundary that keeps
    *  the address bar out of that business. */
   onOpenLookup?: (open: { readonly recipe_id: string; readonly target: string } | null) => void;
-  /** D-321 W1 — each automation's state and "Switch on all". Absent ⇒ the
+  /** D-321 W1 — review first setups and show current automation state. Absent ⇒ the
    *  block lists them with "Manage" only. */
   automationDishes?: PackAppAutomationDishes;
   /** D-321 W1 — a pack's name, for an automation of a pack this one uses. */
@@ -322,6 +299,8 @@ export interface PackAppViewMount {
   /** True while a run, result action, grid save, or file read still owns this
    *  view. Hosts use this to keep navigation from silently disposing it. */
   hasInFlightWork(): boolean;
+  activating(): boolean;
+  refreshAutomations(): void;
   /** True while an editable result table contains work not yet saved. */
   hasUnsavedChanges(): boolean;
   /** Re-run the open view after an external refresh signal. In-workspace task
@@ -411,11 +390,7 @@ export const mountPackAppView = (
    *  visible; refresh when the owner returns to the view. */
   let viewNeedsRefresh = false;
   let disposed = false;
-  /** D-321 W1 — the dishes "Runs on its own" reads its states from; null until read. */
-  let dishes: readonly Dish[] | null = null;
-  let dishesError: string | null = null;
-  let switchingOn = false;
-  let switchOnOutcome: { on: number; failed: Array<{ recipe_id: string; name: string; reason: string }> } | null = null;
+
   /** Registry for the CURRENTLY rendered result. Replaced on every paint —
    *  action ids are per-render, so holding an older one would resolve a button
    *  to a descriptor from a result no longer on screen. */
@@ -563,7 +538,7 @@ export const mountPackAppView = (
   };
 
   const hasInFlightWork = (): boolean =>
-    busy
+    activation.busy() || busy
     || fileBusy.size > 0
     || [...filterStates.values()].some((state) => state.busy)
     || [...gridStates.values()].some((state) => state.busy)
@@ -605,6 +580,18 @@ export const mountPackAppView = (
   };
 
   /** The descriptor + live state behind one rendered filter form. */
+  /** What a person typed or chose in the form of a result. No repaint: it would replace the box they are in. */
+  const takeFilterValue = (key: string, variableKey: string, value: unknown): void => {
+    const active = activeFilter(key);
+    if (active === null || active.state.busy) return;
+    filterStates = new Map(filterStates).set(key, {
+      ...setOutputFilterDraftValue(active.descriptor, active.state, variableKey, value),
+      busy: false,
+      busy_action: null,
+      error: null,
+    });
+  };
+
   const activeFilter = (key: string): {
     descriptor: NonNullable<ReturnType<typeof resolvedFilterDescriptor>>;
     state: RecipesResultFilterState;
@@ -1074,7 +1061,7 @@ export const mountPackAppView = (
       <div class="pack-app-context-copy">
         <p class="pack-app-context-kind">${taskResult ? 'What happened' : 'Current view'}</p>
         <h2 class="pack-app-context-title">${escapeHtml(recipe.name)}</h2>
-        ${recipe.description === '' ? '' : `<p class="pack-app-context-description">${escapeHtml(recipe.description)}</p>`}
+        ${recipe.description === '' ? '' : `<p class="pack-app-context-description">${escapeHtml(shortDescription(recipe))}</p>`}
         ${stale}
       </div>
       ${refresh}
@@ -1139,6 +1126,7 @@ export const mountPackAppView = (
         {
           heading: null,
           show_run_metrics: false,
+          provenance_in_summary: !showingTaskResult(),
           return_label: 'back',
           run_review_return: { surface: 'packs', packId: opts.pack.slug },
         },
@@ -1175,7 +1163,7 @@ export const mountPackAppView = (
         title="${escapeHtml(op.description)}"
         ${PACK_APP_OPERATION_ATTR}="${escapeHtml(op.recipe_id)}">
         <span class="pack-app-operation-name">${escapeHtml(op.name)}</span>
-        ${op.description === '' ? '' : `<span class="pack-app-operation-description">${escapeHtml(op.description)}</span>`}
+        ${op.description === '' ? '' : `<span class="pack-app-operation-description">${escapeHtml(shortDescription(op))}</span>`}
       </button>
     `).join('');
     return `<section class="pack-app-operations">
@@ -1187,131 +1175,85 @@ export const mountPackAppView = (
     </section>`;
   };
 
-  /** D-321 W1 — "Runs on its own": every recipe this pack, and the packs it
-   *  uses, start on their own, each with its state; and "Switch on all" for the
-   *  ones never switched on. Since D-319 none runs until switched on, and the
-   *  only word of it was a one-time notice. */
-  const renderSwitchOnAll = (): string => {
-    if (opts.automationDishes === undefined) return '';
-    if (dishesError !== null) return `<p class="pack-app-note" role="alert">${escapeHtml(dishesError)}</p>`;
-    const outcome = switchOnOutcome === null ? '' : renderSwitchOnOutcome(switchOnOutcome);
-    if (dishes === null) return outcome;
-    const off = surface.automations.filter((automation) => packAppAutomationState(automation, dishes!) === 'not_switched_on');
-    if (off.length === 0) return outcome;
-    return outcome + `<div class="pack-app-switch-on-all">
-      <p class="pack-app-operations-description">${off.length === 1 ? 'One of them is' : `${off.length} of them are`} not switched on, so ${off.length === 1 ? 'it does' : 'they do'} nothing yet. Switching on starts each with the settings the install chose.</p>
-      <button type="button" class="recipes-button pack-app-switch-on-all-button" ${PACK_APP_SWITCH_ON_ALL_ATTR}=""${switchingOn ? ' disabled aria-busy="true"' : ''}>${switchingOn ? 'Switching on…' : off.length === 1 ? 'Switch it on' : `Switch on all ${off.length}`}</button>
-    </div>`;
+  // The directory owns only the list of choices. Typing, checking status
+  // and reviewing starts must never remount the table or run the open view.
+  const packName = (slug: string) => opts.packNameOf?.(slug) ?? slug;
+  const groups = [
+    { key: 'views', label: 'Views', entries: surface.views },
+    { key: 'lookups', label: 'Lookups', entries: opts.openRunModal ? surface.lookups : [] },
+    { key: 'actions', label: 'Actions', entries: opts.openRunModal ? surface.operations : [] },
+    { key: 'automations', label: 'Automations', entries: surface.automations },
+  ].filter(group => group.entries.length);
+  const searchable = groups.length > 1 || groups.some(group => group.entries.length > 4);
+  let query = '';
+  let category = '';
+  const matches = (item: PackAppRecipe) => !query.trim() ||
+    [item.name, item.recipe_id, item.description, item.from_pack && packName(item.from_pack)]
+      .some(text => text?.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const visible = (key: string) => category && category !== key ? []
+    : groups.find(group => group.key === key)?.entries.filter(matches) ?? [];
+  const activation = packActivation(opts.pack.slug, surface.automations, opts.automationDishes,
+    packName, focus => updateDirectory(focus));
+  const finderLocked = () => activation.reviewing() || activation.busy();
+  const renderFinder = () => !searchable ? '' : `<div class="pack-finder">
+    <input type="search" data-pack-search${finderLocked() ? ' disabled' : ''} aria-label="Find work in this pack" placeholder="Find work in this pack" value="${escapeHtml(query)}">
+    <div class="pack-groups" role="group" aria-label="Filter work">
+      ${groups.map(group => `<button type="button" data-pack-group="${group.key}"${finderLocked() ? ' disabled' : ''} aria-pressed="${group.key === category}">${group.label}
+        <span>${group.entries.length}</span></button>`).join('')}
+    </div></div>`;
+  const renderDirectory = () => {
+    const automations = activation.render(visible('automations'));
+    if (activation.reviewing() || activation.busy()) return automations;
+    const views = query.trim() || category === 'views' ? visible('views') : [];
+    const lookups = visible('lookups');
+    const actions = visible('actions');
+    const total = views.length + actions.length + lookups.length + visible('automations').length;
+    const filtered = query.trim() || category;
+    return (filtered ? `<div class="pack-match">
+      <span role="status">${total ? `${total} ${total === 1 ? 'match' : 'matches'}` : 'No matching work'}</span>
+      ${displayedRecipe() ? '<button type="button" class="rx-btn rx-btn-secondary" data-pack-jump>Go to result</button>' : ''}
+      <button type="button" class="rx-btn rx-btn-secondary" data-pack-clear>Clear filters</button></div>` : '')
+      + (views.length ? `<section class="pack-app-operations"><h3 class="pack-app-operations-title">Views</h3>
+        ${views.map(v => `<button class="pack-app-operation" type="button" data-pack-open-view="${escapeHtml(v.recipe_id)}">
+          <span class="pack-app-operation-name">${escapeHtml(v.name)}</span></button>`).join('')}</section>` : '')
+      + renderRunnableRow('Find and look at things', 'Look up a record or a time.', lookups, 'lookup')
+      + renderRunnableRow('Get things done', 'Review inputs before running an action.', actions, 'action')
+      + automations;
   };
-
-  const renderSwitchOnOutcome = (outcome: NonNullable<typeof switchOnOutcome>): string => {
-    const lines = outcome.failed.map((failure) => `<li><strong>${escapeHtml(failure.name)}</strong>: ${escapeHtml(failure.reason)} `
-      + `<a class="rx-link" href="${escapeHtml(serializeShellRoute('automation', failure.recipe_id))}">Switch it on in Automation</a>, where its settings can be changed.</li>`).join('');
-    const said = outcome.failed.length === 0
-      ? `Switched on ${outcome.on === 1 ? 'one' : String(outcome.on)}.`
-      : `Switched on ${outcome.on} of ${outcome.on + outcome.failed.length}. ${outcome.failed.length === 1 ? 'This one was' : 'These were'} not:`;
-    return `<div class="pack-app-switch-on-outcome" ${PACK_APP_SWITCH_ON_OUTCOME_ATTR}="" role="status">`
-      + `<p class="pack-app-operations-description">${escapeHtml(said)}</p>`
-      + (lines === '' ? '' : `<ul>${lines}</ul>`)
-      + '</div>';
+  const focusDirectory = (focus: string) => {
+    const selector = focus === 'review' ? '[data-pack-review]' : focus === 'receipt'
+      ? `[${PACK_APP_SWITCH_ON_OUTCOME_ATTR}]` : focus === 'begin' ? `[${PACK_APP_SWITCH_ON_ALL_ATTR}]`
+      : focus === 'search' ? '[data-pack-search]' : `[${REVIEW_RETRY}]`;
+    const el = root.querySelector<HTMLElement>(selector) ?? root.querySelector<HTMLElement>('[data-pack-list]');
+    el?.focus?.({ preventScroll: true });
+    el?.scrollIntoView?.({ block: 'nearest' });
   };
-
-  const renderAutomations = (): string => {
-    if (surface.automations.length === 0) return '';
-    const cards = surface.automations.map((automation) => {
-      const state = dishes === null ? null : packAppAutomationState(automation, dishes);
-      const from = automation.from_pack === undefined
-        ? ''
-        : `<span class="pack-app-automation-from">From ${escapeHtml(opts.packNameOf?.(automation.from_pack) ?? automation.from_pack)}</span>`;
-      return `
-      <article class="pack-app-automation-card"${state === null ? '' : ` ${PACK_APP_AUTOMATION_STATE_ATTR}="${state}"`}>
-        <span class="pack-app-automation-head">
-          <span class="pack-app-operation-name">${escapeHtml(automation.name)}</span>
-          ${state === null ? '' : `<span class="pack-app-automation-state pack-app-automation-state--${state}">${AUTOMATION_STATE_LABEL[state]}</span>`}
-        </span>
-        ${from}
-        ${automation.description === '' ? '' : `<span class="pack-app-operation-description">${escapeHtml(automation.description)}</span>`}
-        ${renderReferenceLink({
-          label: 'Manage',
-          referenceId: automation.recipe_id,
-          href: serializeShellRoute('automation', automation.recipe_id),
-          className: 'pack-app-automation-manage',
-          ariaLabel: `Look after what runs on its own for ${automation.name} (${automation.recipe_id})`,
-          attributes: { [PACK_APP_AUTOMATION_ATTR]: automation.recipe_id },
-        })}
-      </article>
-    `;
-    }).join('');
-    return `<section class="pack-app-operations">
-      <header class="pack-app-operations-header">
-        <h3 class="pack-app-operations-title">Runs on its own</h3>
-        <p class="pack-app-operations-description">These start on their own once switched on: on a timer, or when something happens. Each runs with its settings; change them, or pause one, in Automation.</p>
-        ${renderSwitchOnAll()}
-      </header>
-      <div class="pack-app-operations-grid">${cards}</div>
-    </section>`;
-  };
-
-  /** D-321 W1 — read the dishes, then paint the states. */
-  const loadDishes = async (): Promise<void> => {
-    const caller = opts.automationDishes;
-    if (caller === undefined || surface.automations.length === 0) return;
-    try {
-      dishes = (await caller.list()).dishes;
-      dishesError = null;
-    } catch (err) {
-      dishesError = `Recued could not read which of these are switched on: ${errMessage(err)}`;
+  const updateDirectory = (focus?: string): void => {
+    if (disposed) return;
+    const list = root.querySelector<HTMLElement>('[data-pack-list]');
+    if (!list) { paint(); return; }
+    const locked = finderLocked();
+    const input = root.querySelector<HTMLInputElement>('[data-pack-search]');
+    if (input) input.disabled = locked;
+    for (const button of Array.from(root.querySelectorAll<HTMLButtonElement>('[data-pack-group]'))) {
+      button.disabled = locked;
+      button.setAttribute('aria-pressed', String(button.getAttribute('data-pack-group') === category));
     }
-    if (!disposed) paint();
-  };
-
-  /** D-321 W1 — switch on each automation never switched on, one at a time:
-   *  its first dish, from what the install chose (`dishes.defaults`, what
-   *  Automation's Switch on form starts from). The server refuses settings that
-   *  cannot run on their own (`dishes.create`), and each refusal is said with
-   *  the way to Automation's form. */
-  const switchOnAll = async (): Promise<void> => {
-    const caller = opts.automationDishes;
-    if (caller === undefined || switchingOn || dishes === null) return;
-    const targets = surface.automations.filter((automation) => packAppAutomationState(automation, dishes!) === 'not_switched_on');
-    if (targets.length === 0) return;
-    switchingOn = true;
-    switchOnOutcome = null;
-    paint();
-    let on = 0;
-    const failed: Array<{ recipe_id: string; name: string; reason: string }> = [];
-    for (const target of targets) {
-      try {
-        const { config_overlay } = await caller.defaults({ recipe_id: target.recipe_id });
-        await caller.create({ recipe_id: target.recipe_id, config_overlay });
-        on += 1;
-      } catch (err) {
-        failed.push({ recipe_id: target.recipe_id, name: target.name, reason: errMessage(err) });
-      }
-      if (disposed) return;
+    const active = doc.activeElement;
+    const owned = active && list.contains(active);
+    const attr = owned ? [REVIEW_PICK, REVIEW_ALL, REVIEW_CANCEL, REVIEW_CONFIRM, REVIEW_RETRY, PACK_APP_SWITCH_ON_ALL_ATTR,
+      PACK_APP_OPERATION_ATTR, 'data-recued-pack-app-automation', 'data-pack-open-view', 'data-pack-jump', 'data-pack-clear'].find(a => active.hasAttribute(a)) : undefined;
+    const offset = list.scrollTop;
+    list.innerHTML = renderDirectory();
+    list.scrollTop = offset;
+    root.toggleAttribute('data-pack-filtered', !!(category || query.trim() || locked || focus === 'receipt'));
+    if (focus) focusDirectory(focus);
+    else if (owned) {
+      const match = attr ? Array.from(list.querySelectorAll<HTMLElement>(`[${attr}]`))
+        .find(el => el.getAttribute(attr) === active.getAttribute(attr)) : null;
+      (match ?? list.querySelector<HTMLElement>('[data-pack-review], [data-recued-pack-app-switch-on-outcome]') ?? list)
+        .focus({ preventScroll: true });
     }
-    switchingOn = false;
-    switchOnOutcome = { on, failed };
-    await loadDishes();
-  };
-
-  /** Lookups first, then writes. Two rows rather than one: pressing "Tenant
-   *  statement" and pressing "End a tenancy" are not the same kind of act, and
-   *  one undifferentiated bar of eleven buttons says they are. */
-  const renderOperations = (): string => {
-    const automations = renderAutomations();
-    if (opts.openRunModal === undefined) return automations;
-    return renderRunnableRow(
-      'Find and look at things',
-      'Pick a record or a time, and what comes back stays here.',
-      surface.lookups,
-      'lookup',
-    ) + renderRunnableRow(
-      'Get things done',
-      'Finish a job, look at what it did, and come back to an updated page.',
-      surface.operations,
-      'action',
-    ) + automations;
   };
 
   /** A pack whose manifest ships recipes this server does not have is REPORTED.
@@ -1339,9 +1281,19 @@ export const mountPackAppView = (
     const focusedResultGridSubmitKey = captureResultTableEditSubmitFocus(
       doc.activeElement,
     );
+    const focusedResultCodesKey = captureResultCodesTickFocus(doc.activeElement);
     for (const picker of gridRefPickers.splice(0)) picker.destroy();
+    const finder = doc.activeElement as HTMLInputElement | null;
+    const editing = finder?.hasAttribute?.('data-pack-search');
+    const caret = editing ? finder?.selectionStart : null;
+    const offset = root.querySelector?.('[data-pack-list]')?.scrollTop ?? 0;
+    root.toggleAttribute?.('data-pack-filtered', !!(category || query.trim() || activation.reviewing() || activation.busy()));
+    root.toggleAttribute?.('data-pack-split', !!(!surface.missing.length && navigation.nodes.length && groups.some(g => g.key !== 'views')));
     root.innerHTML = `
       ${renderMissing()}
+      ${renderFinder()}
+      <div class="pack-app-output" tabindex="-1" aria-label="Current result">
+      ${searchable ? '<button type="button" class="rx-btn rx-btn-secondary" data-pack-find>Back to choices</button>' : ''}
       <div class="pack-app-header">
         ${renderContext()}
         ${renderViewTabs()}
@@ -1355,8 +1307,16 @@ export const mountPackAppView = (
             )}"`}>
         ${renderBody()}
       </div>
-      ${renderOperations()}
+      </div>
+      <div data-pack-list tabindex="-1" aria-label="Work in this pack">${renderDirectory()}</div>
     `;
+    const list = root.querySelector?.('[data-pack-list]');
+    if (list) list.scrollTop = offset;
+    if (editing) {
+      const input = root.querySelector<HTMLInputElement>('[data-pack-search]');
+      input?.focus({ preventScroll: true });
+      if (caret != null) input?.setSelectionRange(caret, caret);
+    }
     const buildSearch = opts.recordRefSearchCaller;
     if (buildSearch !== undefined && resultPanel !== null) {
       gridRefPickers = wireResultTableEditRefPickers(root, {
@@ -1381,8 +1341,13 @@ export const mountPackAppView = (
           syncResultTableEditChrome(gridRoot, next);
         },
       });
+      const search = bindRecordRefSearchToRecipe(buildSearch, { metadata: { recipe_bundle: `${opts.pack.publisher}/${opts.pack.slug}` } });
+      if (search !== undefined) gridRefPickers.push(...wireResultFilterRefPickers(root, {
+        search, active: activeFilter, onChange: (_form, key, field, value) => takeFilterValue(key, field, value),
+      }));
     }
     restoreResultTableEditSubmitFocus(root, focusedResultGridSubmitKey);
+    restoreResultCodesTickFocus(root, focusedResultCodesKey);
     restoreResultFilterActionFocus(root, focusedResultFilterAction);
     if (focusedRefresh) {
       const refresh = root.querySelector(
@@ -1607,6 +1572,11 @@ export const mountPackAppView = (
       }
       resetResultScopedState(nextResult);
       paint();
+      if (!later) {
+        const output = root.querySelector<HTMLElement>('.pack-app-output');
+        output?.focus?.({ preventScroll: true });
+        output?.scrollIntoView?.({ block: 'nearest' });
+      }
     }, prefill);
   };
 
@@ -1848,8 +1818,47 @@ export const mountPackAppView = (
       return;
     }
 
-    if (target.closest(`[${PACK_APP_SWITCH_ON_ALL_ATTR}]`) !== null) {
-      void switchOnAll();
+    if (target.closest(`[${PACK_APP_SWITCH_ON_ALL_ATTR}]`)) {
+      void activation.begin(visible('automations'));
+      return;
+    }
+    if (target.closest(`[${REVIEW_ALL}]`)) { activation.toggle(); updateDirectory(); return; }
+    if (target.closest('[data-pack-jump]')) {
+      const output = root.querySelector<HTMLElement>('.pack-app-output');
+      output?.focus({ preventScroll: true });
+      output?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (target.closest('[data-pack-find]')) {
+      focusDirectory(activation.reviewing() ? 'review' : activation.busy() ? 'receipt' : 'search');
+      return;
+    }
+    if (target.closest(`[${REVIEW_CONFIRM}]`)) {
+      if (searchable) category = 'automations';
+      void activation.commit();
+      return;
+    }
+    if (target.closest(`[${REVIEW_CANCEL}]`)) { activation.cancel(); return; }
+    if (target.closest(`[${REVIEW_RETRY}]`)) { void activation.load('retry'); return; }
+    const group = target.closest('[data-pack-group]')?.getAttribute('data-pack-group');
+    if (group) {
+      category = category === group ? '' : group;
+      updateDirectory();
+      const list = root.querySelector('[data-pack-list]');
+      if (list) list.scrollTop = 0;
+      return;
+    }
+    if (target.closest('[data-pack-clear]')) {
+      category = query = '';
+      const input = root.querySelector<HTMLInputElement>('[data-pack-search]');
+      if (input) input.value = '';
+      updateDirectory('search');
+      return;
+    }
+    const view = target.closest('[data-pack-open-view]')?.getAttribute('data-pack-open-view');
+    if (view) {
+      selectView(view, true);
+      if (activeViewId === view) root.querySelector<HTMLElement>('.pack-app-output')?.scrollIntoView?.({ block: 'start' });
       return;
     }
     const tab = target.closest(`[${PACK_APP_VIEW_TAB_ATTR}]`) as HTMLElement | null;
@@ -1925,6 +1934,27 @@ export const mountPackAppView = (
   const onInput = (ev: Event): void => {
     const target = ev.target as (HTMLElement & { dataset?: DOMStringMap }) | null;
     if (target === null || typeof target.closest !== 'function') return;
+    if (target.hasAttribute?.('data-pack-search')) {
+      if (ev.type !== 'input') return;
+      query = (target as HTMLInputElement).value;
+      updateDirectory();
+      const list = root.querySelector('[data-pack-list]');
+      if (list) list.scrollTop = 0;
+      return;
+    }
+    const choice = target.getAttribute?.(REVIEW_PICK);
+    if (choice && ev.type === 'change') {
+      // Keep the checkbox in place even at the bottom of a long review.
+      const { label, disabled, toggleLabel } = activation.pick(choice, (target as HTMLInputElement).checked);
+      const confirm = root.querySelector<HTMLButtonElement>(`[${REVIEW_CONFIRM}]`);
+      if (confirm) {
+        confirm.textContent = label;
+        confirm.disabled = disabled;
+      }
+      const toggle = root.querySelector<HTMLButtonElement>(`[${REVIEW_ALL}]`);
+      if (toggle) toggle.textContent = toggleLabel;
+      return;
+    }
     const gridInput = readResultTableEditCellInput(target);
     if (gridInput !== null) {
       const active = activeGrid(gridInput.key);
@@ -1945,22 +1975,14 @@ export const mountPackAppView = (
     const key = form?.getAttribute(RECIPES_ROUTE_RESULT_FILTER_ATTR) ?? null;
     const variableKey = target.dataset?.varKey;
     if (key === null || variableKey === undefined || variableKey.length === 0) return;
-    const active = activeFilter(key);
-    if (active === null || active.state.busy) return;
-    filterStates = new Map(filterStates).set(key, {
-      ...setOutputFilterDraftValue(
-        active.descriptor, active.state, variableKey, readWidgetValue(target),
-      ),
-      busy: false,
-      busy_action: null,
-      error: null,
-    });
+    takeFilterValue(key, variableKey, readWidgetValue(target));
   };
 
   root.addEventListener('click', onClick);
   root.addEventListener('keydown', onKeyDown);
   root.addEventListener('input', onInput);
   root.addEventListener('change', onInput);
+  root.addEventListener('change', rememberResultCodesTick);
   // D-282 B5 — resolve the bookmarked address against the roster installed NOW.
   // A miss (the recipe is gone, became an operation, or takes an argument no
   // single segment can express) silently leaves the first view open, which is
@@ -1979,7 +2001,10 @@ export const mountPackAppView = (
 
   opts.host.appendChild(root);
   paint();
-  void loadDishes();
+  const refreshStarts = () => { if (!disposed) void activation.load(); };
+  const unsubscribe = surface.automations.length ? opts.automationDishes?.subscribe?.(refreshStarts) : undefined;
+  if (surface.automations.length) doc.defaultView?.addEventListener?.('focus', refreshStarts);
+  refreshStarts();
   // Open on the first view already loaded — the app-not-launcher promise.
   //
   // D-282 B5 — a bookmarked detail runs AFTER the browse view, not instead of
@@ -2006,6 +2031,8 @@ export const mountPackAppView = (
       ? null
       : { recipe_id: requestedLookup.entry.recipe_id, target: opts.initialTarget }),
     hasInFlightWork,
+    activating: activation.busy,
+    refreshAutomations: () => { void activation.load(); },
     hasUnsavedChanges: () => anyTableEditDirty(gridStates),
     refresh: () => {
       if (hasInFlightWork()) return;
@@ -2018,6 +2045,9 @@ export const mountPackAppView = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      unsubscribe?.();
+      doc.defaultView?.removeEventListener?.('focus', refreshStarts);
+      activation.dispose();
       for (const picker of gridRefPickers.splice(0)) picker.destroy();
       // Bump both tokens so an in-flight run or file read cannot paint into a
       // torn-down root.
@@ -2040,6 +2070,7 @@ export const mountPackAppView = (
       root.removeEventListener('keydown', onKeyDown);
       root.removeEventListener('input', onInput);
       root.removeEventListener('change', onInput);
+      root.removeEventListener('change', rememberResultCodesTick);
       try {
         opts.host.removeChild(root);
       } catch {
@@ -2050,12 +2081,12 @@ export const mountPackAppView = (
 };
 
 const viewContext = `[${PACK_APP_CONTEXT_ATTR}="view"]`;
-const viewHeader = `[${PACK_APP_ATTR}] > .pack-app-header:has(> ${viewContext})`;
+const viewHeader = `[${PACK_APP_ATTR}] .pack-app-header:has(> ${viewContext})`;
 
 export const PACK_APP_STYLES = `
 ${PACK_INSTALL_OFFER_STYLES}
 [${PACK_APP_ATTR}] { display: grid; gap: 16px; }
-[${PACK_APP_ATTR}] > .pack-app-header { display: contents; }
+[${PACK_APP_ATTR}] .pack-app-header { display: contents; }
 [${PACK_APP_ATTR}] .pack-app-context {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
   padding: 16px; border: 1px solid var(--border); border-radius: 12px;
@@ -2152,7 +2183,7 @@ ${PACK_INSTALL_OFFER_STYLES}
   color: var(--fg-muted); font-size: 12px; line-height: 1.4;
 }
 @media ${PACK_REVIEW_MEDIA} {
-  [${PACK_APP_ATTR}]:has(> .pack-app-header > ${viewContext}) { row-gap: 12px; }
+  [${PACK_APP_ATTR}]:has(.pack-app-header > ${viewContext}) { row-gap: 12px; }
   ${viewHeader} {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0;
   }
@@ -2167,6 +2198,115 @@ ${PACK_INSTALL_OFFER_STYLES}
   [${PACK_APP_ATTR}] .pack-app-context { padding: 12px; }
   [${PACK_APP_ATTR}] .pack-app-view-tab {
     min-height: 44px; padding: 8px 9px; font-size: 12px;
+  }
+}
+
+
+/* The result and its editor stay mounted while the directory changes. */
+[data-recued-packs-detail-tab-panel]:has(> [data-recued-pack-app]) {
+  container: pack-work / inline-size;
+}
+[data-recued-pack-app] {
+  --work-accent: var(--accent-weak, var(--surface-subtle));
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+[data-recued-pack-app] :is(.pack-app-output, [data-pack-list], .pack-finder) {
+  display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr);
+}
+[data-recued-pack-app] :is(.pack-app-output, [data-pack-list]):empty { display: none; }
+[data-recued-pack-app] .pack-app-output:has(.pack-app-body > [data-recued-pack-app-empty]:only-child) { display: none; }
+[data-recued-pack-app][data-pack-filtered] .pack-app-output { order: 1; }
+[data-recued-pack-app] .pack-finder { gap: 8px; }
+[data-recued-pack-app] [data-pack-search] {
+  width: 100%; font: inherit; color: var(--fg); background: var(--surface);
+  padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-strong, var(--border));
+}
+[data-recued-pack-app] [data-pack-find] { display: none; }
+[data-recued-pack-app][data-pack-filtered] [data-pack-find] { display: inline-flex; justify-self: start; }
+[data-recued-pack-app] .pack-start-scope { font-weight: 600; color: var(--fg); }
+[data-recued-pack-app] [data-pack-toggle-starts] { justify-self: start; }
+[data-recued-pack-app] .pack-groups, [data-recued-pack-app] .pack-start-controls,
+[data-recued-pack-app] .pack-match { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+[data-recued-pack-app] .pack-match { justify-content: space-between; font-size: 13px; color: var(--fg-muted); }
+[data-recued-pack-app] .pack-groups button {
+  flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px;
+  border: 1px solid var(--border); border-radius: 8px; color: var(--fg); background: var(--surface);
+  cursor: pointer; font: inherit; font-weight: 600; font-size: 13px;
+}
+[data-recued-pack-app] .pack-groups button:disabled { cursor: default; opacity: .7; }
+[data-recued-pack-app] .pack-groups span {
+  background: var(--surface-subtle); font-size: 12px; font-variant-numeric: tabular-nums;
+  min-width: 20px; padding: 2px 5px; border-radius: 6px;
+}
+[data-recued-pack-app] .pack-groups button:is(:hover, [aria-pressed="true"]) {
+  border-color: var(--accent); color: var(--accent); background: var(--work-accent);
+}
+[data-recued-pack-app] .pack-groups button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--accent); }
+[data-recued-pack-app] .pack-app-operations { padding-top: 0; border: 0; gap: 6px; }
+[data-recued-pack-app] .pack-app-operations-title, [data-recued-pack-app] [data-pack-review] h3 {
+  font-size: 15px; margin: 0;
+}
+[data-recued-pack-app] .pack-app-operations-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 6px;
+}
+[data-recued-pack-app] .pack-app-operation {
+  gap: 3px; padding: 10px 12px; border-radius: 8px; min-height: 44px;
+}
+[data-recued-pack-app] .pack-app-operation-name { font-size: 14px; }
+[data-recued-pack-app] .pack-app-context { align-items: center; padding: 12px; gap: 8px; }
+[data-recued-pack-app] .pack-app-context-description { line-height: 1.45; }
+[data-recued-pack-app] :is(.pack-start-group, [data-pack-review]) { display: grid; gap: 8px; }
+[data-recued-pack-app] .pack-start-group h4 {
+  font-size: 13px; color: var(--fg-muted); margin: 8px 0 0;
+}
+[data-recued-pack-app] .pack-start-note {
+  display: block; font-size: 12px; color: var(--fg-muted); margin-top: 4px; line-height: 1.5;
+}
+[data-recued-pack-app] .pack-internal {
+  display: inline-block; margin-left: 6px; font-size: 11px; color: var(--fg-muted);
+  background: var(--surface-subtle); border-radius: 4px; padding: 1px 4px;
+}
+[data-recued-pack-app] :is(.pack-app-automation-card, .pack-start-choice) {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 12px;
+  border-radius: 8px; border: 1px solid var(--border); padding: 10px 12px; font-size: 14px;
+}
+[data-recued-pack-app] .pack-app-automation-card > div:first-child { flex: 1 1 190px; }
+[data-recued-pack-app] .pack-start-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+[data-recued-pack-app] .pack-app-automation-manage { display: inline-flex; align-items: center; margin: 0; font-size: 13px; }
+[data-recued-pack-app] .pack-app-automation-state--not_switched_on { border-color: var(--border); color: var(--fg-muted); }
+[data-recued-pack-app] .pack-app-automation-state--on { color: var(--accent); background: var(--work-accent); }
+[data-recued-pack-app] .pack-start-choice label { display: flex; align-items: start; gap: 10px; cursor: pointer; flex: 1 1 220px; }
+[data-recued-pack-app] .pack-start-choice input { scroll-margin-block: 80px 155px; flex: none; width: 18px; height: 18px; margin: 2px 0; accent-color: var(--accent); }
+[data-recued-pack-app] .pack-start-choice:has(:checked) { border-color: var(--accent); }
+[data-recued-pack-app] :is([data-pack-review], .pack-starts) p { margin: 0; font-size: 13px; }
+[data-recued-pack-app] .pack-start-result {
+  background: var(--surface-subtle); border-left: 3px solid var(--accent); padding: 12px; font-size: 13px;
+}
+[data-recued-pack-app] .pack-start-result ul { padding-left: 18px; margin: 4px 0 0; }
+[data-recued-pack-app] .pack-start-result li + li { margin-top: 6px; }
+[data-recued-pack-app] .pack-start-controls button { white-space: normal; height: auto; }
+[data-recued-pack-app] [data-pack-review] .pack-start-controls {
+  position: sticky; bottom: 0; background: var(--surface); padding-block: 8px; border-top: 1px solid var(--border);
+}
+@container pack-work (max-width: 440px) {
+  [data-recued-pack-app] .pack-groups { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  [data-recued-pack-app] .pack-groups button { gap: 4px; padding: 6px 4px; font-size: 12px; flex-wrap: wrap; }
+  [data-recued-pack-app] .pack-groups button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@container pack-work (min-width: 790px) {
+  [data-recued-pack-app][data-pack-split] :is([data-pack-jump], [data-pack-find]) { display: none; }
+  [data-recued-pack-app][data-pack-split] {
+    grid-template-columns: minmax(290px, 34%) minmax(0, 1fr);
+    column-gap: 20px; grid-template-rows: auto 1fr;
+  }
+  [data-recued-pack-app][data-pack-split] .pack-app-output { grid-column: 2; grid-row: 1 / span 2; }
+  [data-recued-pack-app][data-pack-split] .pack-finder { grid-column: 1; grid-row: 1; }
+  [data-recued-pack-app][data-pack-split] .pack-groups { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  [data-recued-pack-app][data-pack-split] [data-pack-list] {
+    grid-column: 1; grid-row: 2; max-height: max(340px, 55vh); overflow-y: auto; padding: 4px 8px 6px 4px;
+    scrollbar-gutter: stable; scroll-padding-block: 8px;
   }
 }
 

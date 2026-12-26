@@ -11,6 +11,11 @@
  *  site, the field and the kind), not a log. A password or a PIN is remembered, sealed, only when
  *  the owner asks; a sign-in code never.
  *
+ *  D-423 P3c — a sign-in code that has come by email (`mail-code-offer.ts`) is offered on the ask: its
+ *  second option types that one, and the owner's card shows it. An ask made before the email came is
+ *  made again when it does. It is typed without an ask where a yes to it stands already: the owner's to
+ *  the held step whose question showed this very email, or theirs to this sender's codes on this site.
+ *
  *  The wait is in memory, at most five minutes: the batch's tabs and what it has done wait in
  *  place. A restart ends it, so the secret asks a restart leaves open are ended at boot. One server,
  *  one owner: the process's registry, as the page reads and the flows are. */
@@ -18,17 +23,26 @@
 import { randomUUID } from 'node:crypto';
 
 import {
+  BROWSER_PASS_ALWAYS_OPTION_ID,
+  BROWSER_SECRET_ALWAYS_OPTION,
   BROWSER_SECRET_ASK_KIND,
+  BROWSER_SECRET_OFFER_OPTION,
   BROWSER_SECRET_STOP_OPTION,
+  BROWSER_SECRET_OTHER_CODE_LINE,
   BROWSER_SECRET_WAIT_MS,
   browserPassHostOf,
+  browserPassOptions,
+  readTypedFrom,
   type BrowserActSecret,
   type BrowserSecretPrompt,
+  type TypedFrom,
 } from '@recued/contracts';
 import type { InboundMessageRemoval, SecretAskState } from '@recued/notification';
 import type { ActivityAction, AuditLogStore } from '@recued/storage';
 
+import { CODE_ON_ITS_WAY_MS, emailRefKey, offeredFrom, type EmailedCodes, type FoundCode, type OfferedCode } from '../mail-code-offer.js';
 import type { BrowserLoginStore } from '../storage/browser-login-store.js';
+import { asTyped } from '../typed-text.js';
 
 /** D-335 slice Z (2026-11-17) — how long after a sign-in code's ask ends a code typed for it in a
  *  chat app is still taken: a code sent late must reach no chat turn (which keeps what it is sent and
@@ -65,6 +79,20 @@ export const TYPED_CODE_REMOVAL: Readonly<Record<InboundMessageRemoval, string>>
 
 /** Beneath an ask once its secret came: in a chat app, the prompt says it was taken. */
 const GIVEN_NOTE = 'Given: it went to your browser for that one step.';
+/** Beneath an ask made again because the code came by email meanwhile. */
+const CAME_NOTE = 'The code came by email: the next question shows it.';
+/** D-423 P3c — how often an open ask looks for the code's email, and has the mailboxes look. */
+const LOOK_AGAIN_MS = 2_000, LOOK_NOW_EVERY = 5;
+/** What an ask made again leaves the owner at least. */
+const AGAIN_WAIT_MS = 3 * 60_000;
+
+/** D-423 P3c — the owner's standing yes to a sender's sign-in codes on one site, for whoever asks in this run. */
+export interface StandingCodes {
+  /** Whether it stands, its use counted. */
+  use(sender: string): boolean;
+  /** Keep it from now on. `ref` names the answer that gives it. */
+  allow(sender: string, ref: string): void;
+}
 
 /** What a step asks for: the kind of secret, the origin of the page its field is on, and the field. */
 export interface BrowserSecretRequest {
@@ -86,15 +114,20 @@ export interface BrowserSecretRequest {
   /** The run's budget hook: the wait for the owner does not count against the run's time, as an
    *  approval's does not. */
   readonly extendBudget?: (ms: number) => void;
+  /** D-423 P3c — the owner said yes to this very step while it was held: a code its question showed is covered. */
+  readonly approved?: boolean;
+  readonly codes?: StandingCodes;
 }
 
 /** The secret, and where it came from; or why there is none, in the words of the step's error. */
 export type BrowserSecretAnswer =
-  | { readonly value: string; readonly from: 'saved' | 'owner' }
+  | { readonly value: string; readonly from: 'saved' | 'owner' | 'email' }
   | { readonly refused: string };
 
 export interface BrowserSecretSource {
   resolve(request: BrowserSecretRequest): Promise<BrowserSecretAnswer>;
+  /** D-423 P3c — this text was typed into a page: a sign-in code is used up with it. ⛔ Never a password or a PIN. */
+  typed?(text: string): void;
 }
 
 /** The slice of the notification block a secret ask needs. */
@@ -124,6 +157,8 @@ export interface BrowserSecretDeps {
   readonly notifier: BrowserSecretNotifier;
   readonly logins?: BrowserLoginStore;
   readonly auditLog?: AuditLogStore;
+  /** D-423 P3c — the codes that come by email. Absent: every sign-in code is given by hand. */
+  readonly emailed?: EmailedCodes;
   readonly now?: () => number;
   readonly waitMs?: number;
 }
@@ -149,10 +184,17 @@ export interface BrowserSecrets extends BrowserSecretSource, TypedSecretIntake {
 interface Waiting {
   readonly request: BrowserSecretRequest;
   readonly settle: (answer: BrowserSecretAnswer) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
   readonly onAbort: () => void;
-  ask_id?: string;
+  /** Its asks, the open one last. One made again leaves the one before it here: an answer that crosses it counts. */
+  readonly asks: string[];
+  /** The codes its asks offered, by their email. */
+  readonly offers: Map<string, OfferedCode>;
+  timer?: ReturnType<typeof setTimeout>;
+  expires_at: number;
 }
+
+/** The email whose code an ask offered, read back from its payload. */
+const offeredIn = (payload: Record<string, unknown>): string => emailRefKey(readTypedFrom(payload.typed_from)?.code_in ?? { slug: '', record_id: '' });
 
 const wording = (kind: BrowserActSecret, site: string) =>
   kind === 'sign-in code' ? `the sign-in code ${site} sent you` : `your ${kind} for ${site}`;
@@ -176,6 +218,10 @@ export const createBrowserSecrets = (): BrowserSecrets => {
         ...(request.browser !== undefined ? { browser: request.browser } : {}), ...extra }),
     }).catch(() => undefined);
   };
+  /** D-423 P3c — an emailed code goes to its step: noted by its email and never its digits. */
+  const typeEmailed = (request: BrowserSecretRequest, offer: OfferedCode, by: 'tap' | 'always' | 'question' | 'standing'): void => {
+    audit('browser_secret_given', request, { remembered: false, email: offer.email, by });
+  };
   /** End a wait: its ask closes everywhere unless the owner already answered it, with `note` beneath
    *  it where a chat app shows the closed prompt. */
   const finish = (request_id: string, answer: BrowserSecretAnswer, close: boolean, note?: string): void => {
@@ -184,30 +230,117 @@ export const createBrowserSecrets = (): BrowserSecrets => {
     waiting.delete(request_id);
     clearTimeout(wait.timer);
     wait.request.signal?.removeEventListener('abort', wait.onAbort);
-    if (wait.ask_id !== undefined) {
-      byAsk.delete(wait.ask_id);
+    for (const [index, ask_id] of wait.asks.entries()) {
+      byAsk.delete(ask_id);
       if (wait.request.kind === 'sign-in code') {
         pruneEnded();
-        ended.set(wait.ask_id, now());
+        ended.set(ask_id, now());
       }
-      if (close) {
+      // An ask made again closed the one before it; answering that one all the same leaves the newer to close.
+      if (index === wait.asks.length - 1 && (close || index > 0)) {
         // ⛔ No explicit trailing `undefined`: the call's arity is what a caller's assertion sees.
-        const closing = note === undefined ? deps?.notifier.cancelAsk(wait.ask_id) : deps?.notifier.cancelAsk(wait.ask_id, { note });
+        const closing = note === undefined ? deps?.notifier.cancelAsk(ask_id) : deps?.notifier.cancelAsk(ask_id, { note });
         void closing?.catch(() => undefined);
       }
     }
     wait.settle(answer);
+  };
+  const minutesSaid = (ms: number): string => {
+    const minutes = Math.round(ms / 60_000);
+    return minutes < 1 ? 'a short while' : minutes === 1 ? 'a minute' : `${minutes} minutes`;
+  };
+  /** Wait `ms` more for the owner, from now. */
+  const waitFor = (request_id: string, wait: Waiting, ms: number): void => {
+    clearTimeout(wait.timer);
+    wait.expires_at = now() + ms;
+    wait.timer = setTimeout(() => finish(request_id, { refused: `nobody gave ${wording(wait.request.kind, browserPassHostOf(wait.request.origin))} `
+      + `within ${minutesSaid(ms)}, so the task stopped at this step` }, true), ms);
+    wait.timer.unref?.();
+  };
+  /** Ask the owner for the secret of a waiting step: with what has come by email, for a sign-in code. */
+  const ask = async (request_id: string, wait: Waiting, found: FoundCode, remember: boolean): Promise<void> => {
+    const { request } = wait, site = browserPassHostOf(request.origin), how = minutesSaid(wait.expires_at - now()), { offer, named } = found;
+    // What it says of the code's email: the one it offers, or the one it does not.
+    const typed_from: TypedFrom | undefined = offer !== undefined ? offeredFrom(offer) : named !== undefined ? { sources: [named] } : undefined;
+    const prompt: BrowserSecretPrompt = { kind: request.kind, site, field: request.label,
+      remember, expires_at: wait.expires_at, ...(request.browser_name !== undefined ? { browser: request.browser_name } : {}) };
+    const title = request.kind === 'sign-in code' ? `The sign-in code for ${site}` : `Your ${request.kind} for ${site}`;
+    const needs = `A step in ${request.browser_name !== undefined ? `“${request.browser_name}”` : 'your browser'} needs `
+      + `${wording(request.kind, site)}, to type into the field “${request.label}”.`;
+    // Each on a line of its own, which the app's card shows once.
+    const came = typed_from === undefined ? '' : `${typed_from.sources.map(({ words, says }) => `\n${words}${says !== undefined ? `\nThe email says: “${says}”` : ''}`).join('')}\n`;
+    const always = offer?.code_from === undefined || request.codes === undefined ? undefined
+      : browserPassOptions(site, { code_from: offer.code_from }).find(({ id }) => id === BROWSER_PASS_ALWAYS_OPTION_ID)?.label;
+    if (offer !== undefined) wait.offers.set(emailRefKey(offer.email), offer);
+    const { ask_id } = await deps!.notifier.ask(
+      offer !== undefined ? {
+        title,
+        text: `${needs}${came}“Type it in” enters it, for this one step. The task waits ${how} for your answer.\n${BROWSER_SECRET_OTHER_CODE_LINE}`,
+        chat: { title, text: `${needs}${came}“Type it in” enters it, for this one step. To use another code, send it here, as a message on its own. The task waits ${how} for your answer.` },
+      } : { title,
+        text: `${needs}${came !== '' ? came : ' '}Give it in the Recued app, on this ask: it goes to your browser for that one step and is kept nowhere else`
+          + `${remember ? ', unless you choose to remember it' : ''}. Do not send it in a chat. `
+          + `The task waits ${how} for it.`,
+        // A sign-in code may come from a chat app the ask reached, since it is used once within
+        // minutes (D-335 slice Z); a password or a PIN only in the Recued app. The app's card and
+        // email keep the words above, which send the owner to the app.
+        ...(request.kind === 'sign-in code' ? { chat: { title, text: `${needs}${came !== '' ? came : ' '}Send the code here, as a message `
+          + 'on its own: it goes to your browser for that one step and is kept nowhere else. You can also give it '
+          + `in the Recued app, on this ask. The task waits ${how} for it.` } } : {}) },
+      [...(offer !== undefined ? [{ id: BROWSER_SECRET_OFFER_OPTION, label: 'Type it in' }] : []),
+        ...(always !== undefined ? [{ id: BROWSER_SECRET_ALWAYS_OPTION, label: always }] : []),
+        { id: BROWSER_SECRET_STOP_OPTION, label: 'Stop the task' }],
+      { kind: BROWSER_SECRET_ASK_KIND, payload: { ...prompt, request_id, ...(typed_from !== undefined ? { typed_from } : {}) } },
+    );
+    if (waiting.get(request_id) !== wait) {
+      // It ended while the ask was being made (the run stopped): close the ask too.
+      void deps!.notifier.cancelAsk(ask_id).catch(() => undefined);
+      return;
+    }
+    const [before] = wait.asks.slice(-1);
+    wait.asks.push(ask_id);
+    byAsk.set(ask_id, request_id);
+    if (before !== undefined) void deps!.notifier.cancelAsk(before, { note: CAME_NOTE }).catch(() => undefined);
+    audit('browser_secret_asked', request, offer !== undefined ? { email: offer.email } : {});
+  };
+  /** D-423 P3c — while the ask is open, a code that comes by email is asked about at once, in an ask that shows it. */
+  const keepLooking = async (request_id: string, wait: Waiting, emailed: EmailedCodes): Promise<void> => {
+    for (let round = 1; ; round += 1) {
+      await new Promise<void>((resolve) => { setTimeout(resolve, LOOK_AGAIN_MS).unref?.(); });
+      if (waiting.get(request_id) !== wait) return;
+      if (round % LOOK_NOW_EVERY === 0) emailed.lookNow();
+      const found = await emailed.find(wait.request.origin).catch((): FoundCode => ({}));
+      if (waiting.get(request_id) !== wait) return;
+      if (found.offer === undefined || found.offer.stopped === true || wait.offers.has(emailRefKey(found.offer.email))) continue;
+      const left = wait.expires_at - now();
+      if (left < AGAIN_WAIT_MS) {
+        wait.request.extendBudget?.(AGAIN_WAIT_MS - left);
+        waitFor(request_id, wait, AGAIN_WAIT_MS);
+      }
+      // One that cannot be asked leaves the ask before it as it is.
+      await ask(request_id, wait, found, false).catch(() => undefined);
+    }
   };
 
   return {
     async install(next) {
       deps = next;
       next.notifier.registerAskHandler(BROWSER_SECRET_ASK_KIND, (payload, answer) => {
-        if (answer.option !== BROWSER_SECRET_STOP_OPTION || typeof payload.request_id !== 'string') return;
+        if (typeof payload.request_id !== 'string') return;
         const wait = waiting.get(payload.request_id);
         if (wait === undefined) return;
-        finish(payload.request_id, { refused: `you stopped the task here, at the step that needed `
-          + `${wording(wait.request.kind, browserPassHostOf(wait.request.origin))}` }, false);
+        const { request } = wait, offer = wait.offers.get(offeredIn(payload));
+        if (answer.option === BROWSER_SECRET_STOP_OPTION) {
+          if (offer !== undefined) deps?.emailed?.stopped(offer.email);
+          finish(payload.request_id, { refused: `you stopped the task here, at the step that needed `
+            + `${wording(request.kind, browserPassHostOf(request.origin))}` }, false);
+          return;
+        }
+        if (offer === undefined || (answer.option !== BROWSER_SECRET_OFFER_OPTION && answer.option !== BROWSER_SECRET_ALWAYS_OPTION)) return;
+        const always = answer.option === BROWSER_SECRET_ALWAYS_OPTION && offer.code_from !== undefined;
+        if (always) request.codes?.allow(offer.code_from!, payload.request_id);
+        typeEmailed(request, offer, always ? 'always' : 'tap');
+        finish(payload.request_id, { value: offer.code, from: 'email' }, false);
       });
       for (const ask of await next.notifier.listOpenAsks().catch(() => [])) {
         if (ask.handler_kind === BROWSER_SECRET_ASK_KIND) await next.notifier.cancelAsk(ask.ask_id).catch(() => undefined);
@@ -229,51 +362,41 @@ export const createBrowserSecrets = (): BrowserSecrets => {
           return { value: saved, from: 'saved' };
         }
       }
+      // D-423 P3c — a sign-in code that has come by email, or is about to.
+      const emailed = request.kind === 'sign-in code' ? deps.emailed : undefined;
+      let found: FoundCode = {};
+      if (emailed !== undefined) {
+        // The owner's yes to this step while it was held is for the code its question showed.
+        const yes = request.approved === true ? await emailed.covered(request.run_id, request.origin).catch(() => undefined) : undefined;
+        if (yes !== undefined) {
+          typeEmailed(request, yes, 'question');
+          return { value: yes.code, from: 'email' };
+        }
+        request.extendBudget?.(CODE_ON_ITS_WAY_MS);
+        found = await emailed.find(request.origin, { ms: CODE_ON_ITS_WAY_MS, signal: request.signal }).catch((): FoundCode => ({}));
+        const { offer } = found;
+        if (request.signal?.aborted !== true && offer?.code_from !== undefined && offer.stopped !== true && request.codes?.use(offer.code_from) === true) {
+          typeEmailed(request, offer, 'standing');
+          return { value: offer.code, from: 'email' };
+        }
+      }
       if (request.signal?.aborted === true) return { refused: 'the task was stopped' };
       const waitMs = deps.waitMs ?? BROWSER_SECRET_WAIT_MS;
       // Waiting for the owner is no work of the run's: its budget grows by the most it can wait.
       request.extendBudget?.(waitMs);
       const request_id = randomUUID();
-      const prompt: BrowserSecretPrompt = { kind: request.kind, site, field: request.label,
-        remember: keeps, expires_at: now() + waitMs, ...(request.browser_name !== undefined ? { browser: request.browser_name } : {}) };
-      const minutes = Math.round(waitMs / 60_000);
-      const how = minutes < 1 ? 'a short while' : minutes === 1 ? 'a minute' : `${minutes} minutes`;
+      let wait!: Waiting;
       const answered = new Promise<BrowserSecretAnswer>((settle) => {
-        const timer = setTimeout(() => finish(request_id, { refused: `nobody gave ${wording(request.kind, site)} `
-          + `within ${how}, so the task stopped at this step` }, true), waitMs);
-        timer.unref?.();
         const onAbort = () => finish(request_id, { refused: 'the task was stopped while it waited for '
           + wording(request.kind, site) }, true);
         request.signal?.addEventListener('abort', onAbort, { once: true });
-        waiting.set(request_id, { request, settle, timer, onAbort });
+        wait = { request, settle, onAbort, asks: [], offers: new Map(), expires_at: 0 };
+        waiting.set(request_id, wait);
+        waitFor(request_id, wait, waitMs);
       });
-      const title = request.kind === 'sign-in code' ? `The sign-in code for ${site}` : `Your ${request.kind} for ${site}`;
-      const needs = `A step in ${request.browser_name !== undefined ? `“${request.browser_name}”` : 'your browser'} needs `
-        + `${wording(request.kind, site)}, to type into the field “${request.label}”. `;
       try {
-        const { ask_id } = await deps.notifier.ask(
-          { title,
-            text: `${needs}Give it in the Recued app, on this ask: it goes to your browser for that one step and is kept nowhere else`
-              + `${prompt.remember ? ', unless you choose to remember it' : ''}. Do not send it in a chat. `
-              + `The task waits ${how} for it.`,
-            // A sign-in code may come from a chat app the ask reached, since it is used once within
-            // minutes (D-335 slice Z); a password or a PIN only in the Recued app. The app's card and
-            // email keep the words above, which send the owner to the app.
-            ...(request.kind === 'sign-in code' ? { chat: { title, text: `${needs}Send the code here, as a message `
-              + 'on its own: it goes to your browser for that one step and is kept nowhere else. You can also give it '
-              + `in the Recued app, on this ask. The task waits ${how} for it.` } } : {}) },
-          [{ id: BROWSER_SECRET_STOP_OPTION, label: 'Stop the task' }],
-          { kind: BROWSER_SECRET_ASK_KIND, payload: { ...prompt, request_id } },
-        );
-        const wait = waiting.get(request_id);
-        if (wait === undefined) {
-          // It ended while the ask was being made (the run stopped): close the ask too.
-          void deps.notifier.cancelAsk(ask_id).catch(() => undefined);
-        } else {
-          wait.ask_id = ask_id;
-          byAsk.set(ask_id, request_id);
-          audit('browser_secret_asked', request);
-        }
+        await ask(request_id, wait, found, keeps);
+        if (emailed !== undefined) void keepLooking(request_id, wait, emailed);
       } catch {
         finish(request_id, { refused: `Recued could not ask you for ${wording(request.kind, site)}` }, false);
       }
@@ -295,17 +418,21 @@ export const createBrowserSecrets = (): BrowserSecrets => {
       }
       audit('browser_secret_given', request, { remembered, ...(via !== undefined ? { via } : {}) });
       if (remembered) audit('browser_login_saved', request);
-      finish(request_id, { value, from: 'owner' }, true,
+      // People write a code in groups, as the email does; its field holds six signs, not seven.
+      finish(request_id, { value: request.kind === 'sign-in code' ? asTyped(value) || value : value, from: 'owner' }, true,
         via !== undefined && removal !== undefined ? `${GIVEN_NOTE} ${TYPED_CODE_REMOVAL[removal]}` : GIVEN_NOTE);
       return true;
     },
+
+    typed(text) { deps?.emailed?.typed(text); },
 
     typedSecretAsks() {
       pruneEnded();
       const asks = new Map<string, SecretAskState>();
       for (const ask_id of ended.keys()) asks.set(ask_id, 'ended');
       for (const wait of waiting.values()) {
-        if (wait.request.kind === 'sign-in code' && wait.ask_id !== undefined) asks.set(wait.ask_id, 'waiting');
+        if (wait.request.kind !== 'sign-in code') continue;
+        for (const [index, ask_id] of wait.asks.entries()) asks.set(ask_id, index === wait.asks.length - 1 ? 'waiting' : 'ended');
       }
       return asks;
     },

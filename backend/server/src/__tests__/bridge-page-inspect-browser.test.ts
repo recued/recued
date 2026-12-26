@@ -530,6 +530,20 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(readBrowserSitemap(htmlOf(folded))).toBeUndefined();
   }, 60_000);
 
+  it('reads the live bounded quantity and leaves a one-time code hidden', async () => {
+    const { fixture, inspect } = await open('ordinary');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="qty" name="quantity" type="number" min="1" max="12" value="5">'
+        + '<input id="otp" name="code" type="number" min="1" max="12" autocomplete="one-time-code" value="7">';
+      (document.getElementById('qty') as HTMLInputElement).value = '1';
+    });
+    const html = htmlOf(await inspect({}));
+    const { text } = outlinePage(html);
+    expect(text).toContain(`quantity = 1 (min=1 max=12)](${refFor(html, 'qty')} #qty)`);
+    expect(html).not.toContain('value="7"');
+    expect(text).toContain(`code min=1 max=12](${refFor(html, 'otp')} #otp)`);
+  }, 60_000);
+
   it('marks the exact visible textarea in a unique selector read', async () => {
     const { fixture, inspect } = await open('ordinary');
     await fixture.page.evaluate(() => {
@@ -4729,13 +4743,20 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       expect(await visible.page.evaluate(() => document.activeElement?.id)).toBe('vertical');
 
       await mount();
+      // 2026-12-20 — Chrome sends a scrollbar press to the panes it last drew. A press that comes before it has
+      //   drawn the panes mount() just built goes to the pane they replaced: this pane gets the pointer events and
+      //   never scrolls, however long the poll below waits. Pressed 30 times here without the wait, 14 never
+      //   scrolled; with it, 30 of 30 did. The press came 1–6 ms after that frame began, a margin a loaded
+      //   machine lost (the Chrome lane on an M5; 26.12.14's step 5). Wait two frames: Chrome begins the second
+      //   once the first is in place.
+      await visible.page.evaluate(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const box = (await visible.page.locator('#vertical').boundingBox())!;
       await visible.page.keyboard.down('Shift');
       try { await visible.page.mouse.click(box.x + 290, box.y + 140); }
       finally { await visible.page.keyboard.up('Shift'); }
       const output = visible.page.locator('output');
-      // A native track click scrolls with its own animation: wait as the native offsets do below (5 s), not
-      // the poll's default second, which a loaded machine missed (26.12.14's step 5, while a VM ran).
+      // The track's own scroll takes about 0.2 s; 5 s leaves a slow machine room.
       await expect.poll(() => output.textContent(), { timeout: 5_000 }).toMatch(/^vertical:\d+,0 $/);
       const native = await output.textContent();
       await mount();

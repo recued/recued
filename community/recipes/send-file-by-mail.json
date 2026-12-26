@@ -1,0 +1,211 @@
+{
+  "recipe_id": "send-file-by-mail",
+  "chat_exposed": false,
+  "version": 2,
+  "ttl": 0,
+  "requires": [
+    "mail_send"
+  ],
+  "metadata": {
+    "name": "Send a file by email",
+    "description": "Use “Send a file by email” in Recued. Emails one file to the addresses you give, with your words above it. A file that is too big for an email is not sent, and no email goes without it. Started by a file that arrives, it sends that file, and to one address it sends it once. It can check the file for viruses first.",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "tags": [
+      "mail",
+      "file",
+      "send",
+      "outbound",
+      "attachment",
+      "deterministic"
+    ],
+    "budget_ms": 240000,
+    "min_recued_version": "26.12.26"
+  },
+  "variables": {
+    "file_id": {
+      "label": "File",
+      "type": "file_ref",
+      "default": "",
+      "optional": true,
+      "help": "The file to send. Leave it empty when a file starts it."
+    },
+    "sender_mail_instance": {
+      "label": "Send from",
+      "type": "string",
+      "default": "",
+      "help": "The mailbox to send from, by its name on this server."
+    },
+    "to": {
+      "label": "Send to",
+      "type": "array",
+      "default": [],
+      "help": "The addresses to send it to, one per entry."
+    },
+    "cc": {
+      "label": "Cc",
+      "type": "array",
+      "default": [],
+      "optional": true
+    },
+    "subject": {
+      "label": "Subject",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "Leave it empty to use the file's name."
+    },
+    "message": {
+      "label": "Message",
+      "type": "text",
+      "default": "",
+      "optional": true,
+      "help": "The words of the email. Leave it empty to use the file's name."
+    },
+    "check_viruses": {
+      "label": "Check for viruses first",
+      "type": "boolean",
+      "default": false,
+      "help": "On: the file is scanned first, and sent only if it is clean. This needs a virus scan pack, ClamAV or Windows Defender. Off, as it starts: it is sent without a scan."
+    }
+  },
+  "steps": [
+    {
+      "id": "started_by_file",
+      "transform": "compare",
+      "left": "{{context.event.payload.platform}}",
+      "operator": "equal",
+      "right": "file"
+    },
+    {
+      "id": "file",
+      "transform": "ternary",
+      "if": "{{step.started_by_file}}",
+      "then": "{{context.event.payload.record_id}}",
+      "else": "{{config.file_id}}",
+      "fail_on": "{{step.file}} is_empty",
+      "fail_reason": "Choose the file to send."
+    },
+    {
+      "id": "to_count",
+      "transform": "count",
+      "input": "{{config.to}}",
+      "fail_on": "{{config.to}} is_empty",
+      "fail_reason": "Give at least one address to send it to."
+    },
+    {
+      "id": "cc_count",
+      "transform": "count",
+      "input": "{{config.cc}}"
+    },
+    {
+      "id": "fenced",
+      "transform": "all",
+      "conditions": [
+        "{{step.started_by_file}} equal true",
+        "{{step.to_count}} equal 1",
+        "{{step.cc_count}} equal 0"
+      ]
+    },
+    {
+      "id": "recipient",
+      "transform": "ternary",
+      "if": "{{step.fenced}}",
+      "then": "{{config.to.0}}"
+    },
+    {
+      "id": "email",
+      "op": "core.mail.file-compose",
+      "cache": "fresh",
+      "args": {
+        "file_id": "{{step.file}}",
+        "subject": "{{config.subject}}",
+        "message": "{{config.message}}",
+        "recipient": "{{step.recipient}}"
+      }
+    },
+    {
+      "id": "scan_wanted",
+      "transform": "all",
+      "conditions": [
+        "{{config.check_viruses}} equal true",
+        "{{step.email.already_sent}} equal false"
+      ]
+    },
+    {
+      "id": "virus_check",
+      "op": "core.storage.file.scan",
+      "cache": "fresh",
+      "skip_when": "{{step.scan_wanted}} equal false",
+      "args": {
+        "file_ids": "{{step.email.attachments}}"
+      }
+    },
+    {
+      "id": "send",
+      "op": "core.mail.send",
+      "skip_when": "{{step.email.already_sent}} equal true",
+      "args": {
+        "sender_mail_instance": "{{config.sender_mail_instance}}",
+        "to": "{{config.to}}",
+        "cc": "{{config.cc}}",
+        "subject": "{{step.email.subject}}",
+        "body": "{{step.email.body}}",
+        "body_format": "text",
+        "attachments": "{{step.email.attachments}}",
+        "reconciliation_id": "{{step.email.reconciliation_id}}"
+      }
+    },
+    {
+      "id": "sent_before",
+      "transform": "any",
+      "conditions": [
+        "{{step.email.already_sent}} equal true",
+        "{{step.send.already_sent}} equal true"
+      ]
+    },
+    {
+      "id": "to_text",
+      "transform": "join",
+      "array": "{{config.to}}",
+      "separator": ", "
+    },
+    {
+      "id": "outcome",
+      "transform": "ternary",
+      "if": "{{step.sent_before}}",
+      "then": "Already sent: it was not sent again.",
+      "else": "Sent."
+    },
+    {
+      "id": "card",
+      "transform": "to_summary",
+      "fields": [
+        {
+          "label": "Sent to",
+          "value": "{{step.to_text}}"
+        },
+        {
+          "label": "File",
+          "value": "{{step.email.file.filename}}"
+        },
+        {
+          "label": "Subject",
+          "value": "{{step.email.subject}}"
+        },
+        {
+          "label": "Outcome",
+          "value": "{{step.outcome}}"
+        }
+      ]
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "summary",
+        "source": "step.card"
+      }
+    ]
+  }
+}

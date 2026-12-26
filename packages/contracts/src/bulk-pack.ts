@@ -616,11 +616,81 @@ export interface InstallGrantableOp {
   readonly risk: OperationRiskTier;
 }
 
+/** D-247 D15.1 — whether an Access level covers what a recipe may do: "Read only"
+ *  covers one that only looks, "Read + write" also one that makes or changes things,
+ *  "Full access" everything.
+ *
+ *  ⛔ ONE RULE for the install that turns a pack's recipes on and for the sheet that
+ *  lists them before it. `null` (nothing tells what it may do) is covered by Full
+ *  access alone: unknown is not safe. */
+export const installAccessCovers = (
+  access: InstallAccessTier,
+  risk: OperationRiskTier | null,
+): boolean => access === 'all' || risk === 'read' || (access === 'write' && risk === 'write');
+
+/** The lowest Access level that covers it. */
+export const installAccessFor = (risk: OperationRiskTier | null): InstallAccessTier =>
+  INSTALL_ACCESS_TIERS.find((access) => installAccessCovers(access, risk)) ?? 'all';
+
+/** D-247 D15.1 — what an install of a pack picked for the owner's own AI: an Access
+ *  level, or `none` when it was for others and the owner left themselves out. */
+export type OwnerPackLevel = InstallAccessTier | 'none';
+
+/** D-247 D15.1 — what decided one of the owner's own recipe switches (`grant_entry`
+ *  `decided_by`): the owner, one switch at a time (`hand`), or the installs of the packs
+ *  that include the recipe, each at the level picked for it, by the name its recipes are
+ *  saved under. Absent where neither has: its author's word, written when the server
+ *  first saw the recipe. Absent too on a row from before 2026-12-23. */
+export type RecipeSwitchDecision = 'hand' | Readonly<Record<string, OwnerPackLevel>>;
+
+const isOwnerPackLevel = (v: unknown): v is OwnerPackLevel =>
+  v === 'none' || (INSTALL_ACCESS_TIERS as readonly unknown[]).includes(v);
+
+export const isRecipeSwitchDecision = (v: unknown): v is RecipeSwitchDecision =>
+  v === 'hand'
+  || (typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every(isOwnerPackLevel));
+
+/** D-247 D15.1 — one of the owner's own recipe switches before an install of its pack:
+ *  how it stands, and why the install leaves it so whatever level is picked, where it
+ *  does: the owner set it (`set`), or it is on and another pack they have, which
+ *  includes the recipe too, keeps it on (`other_pack`). */
+export interface OwnerRecipeSwitch {
+  readonly on: boolean;
+  readonly stays?: 'set' | 'other_pack';
+}
+
+interface InstallableRecipe {
+  readonly recipe_id: string;
+  readonly top_risk: OperationRiskTier | null;
+  readonly owner_switch?: OwnerRecipeSwitch;
+}
+
+/** D-247 D15.1 — whether the owner's own AI has a recipe its author offers to AIs once
+ *  its pack is installed at this level. */
+export const recipeOnAfterInstall = (
+  recipe: Omit<InstallableRecipe, 'recipe_id'>,
+  access: OwnerPackLevel,
+): boolean =>
+  recipe.owner_switch?.stays !== undefined
+    ? recipe.owner_switch.on
+    : access !== 'none' && installAccessCovers(access, recipe.top_risk);
+
+/** D-247 D15.1 — every recipe the owner's own AI has once an install is done, of the
+ *  pack and of the ones it brings in, each at its own level.
+ *
+ *  ⛔ OVER ALL OF THEM TOGETHER: one recipe can come in several of these packs, and it
+ *  has one switch, which is on when any of them turns it on. */
+export const recipesOnAfterInstall = (
+  packs: ReadonlyArray<{ readonly access: OwnerPackLevel; readonly recipes: readonly InstallableRecipe[] }>,
+): ReadonlySet<string> =>
+  new Set(packs.flatMap(({ access, recipes }) =>
+    recipes.filter((recipe) => recipeOnAfterInstall(recipe, access)).map(({ recipe_id }) => recipe_id)));
+
 /** D-247 D15.1 — the per-recipe tiers {@link installGrantableOps} reads, from a
  *  `packs.install_preview` the server resolved; undefined when it did not.
  *
  *  ⛔ THE DIALOG MUST LIST A RECIPE UNDER THE TIER THAT ACTUALLY GRANTS IT, which
- *  the seed decides (`recipe-grant-seed.ts`: `exposed && accessCoversRisk`):
+ *  the seed decides (`recipe-grant-seed.ts`: offered, and {@link installAccessCovers}):
  *    - a recipe the preview does not list is not chat-exposed, so the install
  *      writes it CLOSED at every tier — it is left out. It used to be listed
  *      under "Read only", "Look at things only", which is how the Calendar
@@ -1124,7 +1194,22 @@ export interface BulkPackInstallResultLike {
      *  each without reading the message. Absent on every other failure, and from
      *  a server that cannot say. */
     missing_packs?: string[];
+    /** The owner's own recipes a pack's would take the place of, when they did
+     *  not agree to it (`packs.install` `replace_own_recipes`). Set on the
+     *  `permission_denied` refusal they cause: nothing was installed. */
+    own_recipes?: ReplacedOwnRecipe[];
   };
+}
+
+/** A recipe the owner wrote or changed, or has from another publisher, whose id
+ *  a recipe of the pack being installed has too. */
+export interface ReplacedOwnRecipe {
+  recipe_id: string;
+  /** The owner's recipe, by its name. */
+  name: string;
+  /** The pack whose recipe would take its place: the one installed, or one it
+   *  brings in. */
+  pack_name: string;
 }
 
 /** D-145 PA10 follow-on — `packs.list` rpc row.
@@ -1163,23 +1248,27 @@ export interface PackListEntry {
    *  packs outright (they are not owner-manageable, so there is nothing for a
    *  row to offer). The field stays on the shape because a client may read a row
    *  from an OLDER server that still emitted them, and because
-   *  `listInstalledPackManifests` and the install/uninstall refusals project the
+   *  `installedPackSignInNeeds` and the install/uninstall refusals project the
    *  same manifests internally. A client rendering a foundation badge is
    *  rendering a branch a current server cannot reach. */
   pre_install: boolean;
   /** True when the pack's installed content satisfies this manifest: every
-   * recipe is owned at its pinned version and, when inventory exists, the
-   * installed pack version is this version or newer. Empty-recipe packs read
-   * that direction-aware version fact solely from inventory. */
+   * recipe of its own is owned at its pinned version and, when inventory exists,
+   * the installed pack version is this version or newer. A recipe that a pack it
+   * brings in lists too is that pack's, not its own. One it shares with any other
+   * pack counts whichever of the two holds it, unless either ties its recipes to
+   * an app it carries. A pack with none of its own reads that direction-aware
+   * version fact solely from inventory. */
   installed: boolean;
   /** D-182 — installed at ANY version (the pack genuinely owns its installed
-   *  content), as distinct from `installed` (the owned content satisfies this
-   *  incoming manifest). They diverge when the installed version is lower or
+   *  content, or has none to own and an inventory row), as distinct from
+   *  `installed` (the owned content satisfies this incoming manifest). They
+   *  diverge when the installed version is lower or
    *  its recipe set no longer matches. The Discover join also reads the
    *  inventory's real version so a marketplace install above the server bundle
    *  remains current instead of "available" or a downgrade-shaped update.
-   *  Ownership-scoped, so a stale vendor-twin row (recipes owned by another pack)
-   *  stays `false`. Optional — an older handler omits it (join degrades to
+   *  Ownership-scoped, so a stale vendor-twin row (recipes tied to another pack's
+   *  app) stays `false`. Optional — an older handler omits it (join degrades to
    *  `installed`). */
   installed_any_version?: boolean;
   /** D-211 Slice 5 — global owner rulings whose stamped operation differs from
@@ -1199,7 +1288,9 @@ export interface PackListEntry {
    *  pack's grants, and starting at the fresh-install default ("Read only")
    *  quietly took a "Read + write" pack's writes away. Present only for an
    *  update where it can be told: the installed catalogs declare grouped
-   *  operations and at least their read groups are granted (D-293). */
+   *  operations and at least their read groups are granted (D-293), or, for a pack
+   *  with no such groups, the owner's own switches for its recipes tell (D-247
+   *  D15.1, `currentPackRecipeAccess`). */
   current_access?: InstallAccessTier;
   /** Who may use the pack NOW, read back from its install fan-out rows — where
    *  an update's "Who may use it" choice STARTS (D-294). An update replaces the
@@ -1361,6 +1452,15 @@ export interface InstalledPackVersion {
   version: number;
   /** Publisher handle when the inventory recorded one (`manifest.publisher`). */
   publisher?: string;
+  /** The name and description of a pack Recued made from an MCP server's tools: its slug is a
+   *  hash, and no catalog lists it. */
+  name?: string;
+  description?: string;
+  /** What signing in to the pack's service needs, as a row of `packs` says it (its scopes under the
+   *  service's name): for a pack that has no row there, which is nearly every one from the
+   *  marketplace. By what its install kept; absent for a pack that signs in to nothing, and for one
+   *  installed before 2026-12-24, until its next install or update. */
+  sign_in?: Pick<PackListEntry, 'name' | 'connection_requirements' | 'required_scopes_by_connection'>;
 }
 
 /** D-145 PA10 follow-on — `packs.list` rpc result. */

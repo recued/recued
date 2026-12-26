@@ -130,6 +130,7 @@ export const createFileAttachmentLifecycle = (db: Database.Database, now = Date.
       mime_type: hot.mime_type, size: hot.size,
       source_file_id: source, library_version_key: fileLibraryVersionKey(source, record),
       version_saved_at: hot.library_version_at ?? record.received_at,
+      ...(hot.origin === 'tool_output' ? { made_here: true as const } : {}),
       selection_revision: hash(JSON.stringify([record.record_id, record.received_at, hot.content_hash, hot.filename, hot.mime_type, hot.size,
         ...(hot.library_version_key ? [hot.library_version_key] : [])])) };
   };

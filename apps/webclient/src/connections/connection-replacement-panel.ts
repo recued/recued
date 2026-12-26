@@ -10,6 +10,7 @@
  *  same request, never a new one. Every control keeps a
  *  `data-replacement-focus` key so focus survives the re-render that follows
  *  each reply. */
+import { formatClientDateTime, formatClientTime } from '@recued/ui-shared';
 import type { ConnectionReplacementInspection as Inspection, ConnectionReplacementPlan as Plan,
   ConnectionReplacementReview as Review, ConnectionReplacementRollback as Rollback,
   ConnectionReplacementApply as Apply, ConnectionReplacementResult as Result,
@@ -127,7 +128,7 @@ export const mountConnectionReplacementPanel = (options: {
           const { receipt } = item, pairText = `${receipt.from.display_name} → ${receipt.to.display_name}`;
           const kind = receipt.direction === 'replace' ? 'replacement' : 'undo';
           const row = node('li'), heading = node('div', '', 'replacement-history-heading');
-          heading.append(node('strong', pairText), node('span', (receipt.direction === 'replace' ? 'Replacement' : 'Undo') + ' · ' + new Date(receipt.completed_at).toLocaleString(), 'replacement-muted'));
+          heading.append(node('strong', pairText), node('span', (receipt.direction === 'replace' ? 'Replacement' : 'Undo') + ' · ' + formatClientDateTime(receipt.completed_at), 'replacement-muted'));
           row.append(heading);
           const recover = button('Show result', 'receipt:' + receipt.review_id, () => {
             clear();pendingApply = structuredClone(item.request);void apply(true);
@@ -156,7 +157,7 @@ export const mountConnectionReplacementPanel = (options: {
       if (changes.childElementCount) { confirm.append(node('p', 'What changes', 'replacement-subtitle'), changes); }
       for (const issue of plan.blockers) confirm.append(alert(issue.message + (issue.resource ? ' (' + issue.resource + ')' : '')));
       if (!spent && !pendingApply) {
-        confirm.append(muted(plan.expires_at > Date.now() ? `This review is good until ${new Date(plan.expires_at).toLocaleTimeString()}.` : 'This review expired. Start over to review the current state.'));
+        confirm.append(muted(plan.expires_at > Date.now() ? `This review is good until ${formatClientTime(plan.expires_at)}.` : 'This review expired. Start over to review the current state.'));
         confirm.append(checkbox('I checked both accounts and the automation above, and want to make these changes.', 'ack', ack, value => { ack = value; }, !!plan.blockers.length));
         const go = button(plan.direction === 'rollback' ? 'Undo replacement' : 'Replace connection', 'confirm', () => { void apply(); }, 'primary');go.disabled = !applyable();
         confirm.append(actions(go));

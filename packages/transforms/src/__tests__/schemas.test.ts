@@ -77,8 +77,9 @@ describe('TRANSFORM_SCHEMAS', () => {
       // attendee_diff (D-117): accepts `prior`+`current` full events OR
       // `prior_attendees`+`current_attendees` raw arrays — both modes have
       // all-optional params to keep first-sync (`prior: null`) type-checking.
+      // amount_text: one `amount`, an `array` of records, or a `map`'s `row`.
       const exceptions = new Set([
-        'sort', 'merge', 'all', 'any', 'math', 'http_changed', 'attendee_diff',
+        'sort', 'merge', 'all', 'any', 'math', 'http_changed', 'attendee_diff', 'amount_text',
       ]);
       if (!exceptions.has(name)) {
         expect(hasRequired, `${name} has no required params`).toBe(true);

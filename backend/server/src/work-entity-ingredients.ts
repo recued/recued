@@ -57,7 +57,9 @@ import { NoteEditConflictError, noteEditRevision } from './note-edit-revision.js
  *         must NOT silently expire when the deadline passes").
  *       - `expired → cancelled` always allowed.
  *       - terminal lifecycle states (`fulfilled` / `cancelled`) reject
- *         further moves.
+ *         further moves, but for the owner's own word that one was not done
+ *         after all (`ownerCommitmentReopen`, D-343 §10.63), which no
+ *         ingredient reaches.
  *     `commitment-update` is metadata-only — lifecycle + due_status
  *     stay un-mutated by it; the dedicated `commitment-fulfill` /
  *     `commitment-cancel` ingredients are the only path to lifecycle
@@ -67,7 +69,7 @@ import { NoteEditConflictError, noteEditRevision } from './note-edit-revision.js
 
 import {
   AssetValidationError,
-  type Asset, type AssetCreateInput, type AssetUpdateInput, type AssetWriteSource,
+  type Asset, type AssetCreateInput, type AssetRule, type AssetUpdateInput, type AssetWriteSource,
   COMMITMENT_CANCEL_FROM_STATES,
   COMMITMENT_FULFILL_ALLOWED_EXPIRY_POLICIES,
   COMMITMENT_FULFILL_FROM_STATES,
@@ -96,6 +98,7 @@ import {
   type Note,
   type PlannedDependencyCreate,
   type Project,
+  type RecipeErrorCode,
   type ProjectUpdateInput,
   type SourceRegistration,
   type Task,
@@ -114,6 +117,7 @@ import type { CascadeEngine } from './storage/enrichment-cascade.js';
 import {
   WorkEntityValidationError,
   ZONELESS_DATE_TIME,
+  dueTextMs,
   unambiguousDateMs,
   type BookingWriteInput,
   type CommitmentWriteInput,
@@ -276,7 +280,8 @@ export class WorkEntityCreatePlanRequiredError extends Error {
  *  is saved and staged as a `pending_write` dirty marker — re-running
  *  the same write re-dispatches it. */
 export class WorkEntityVendorWriteError extends Error {
-  readonly code = 'WORK_ENTITY_VENDOR_WRITE_FAILED';
+  /** What the app said, in a recipe's own word where it has one (an ended sign-in, a rate limit), else which half refused. */
+  readonly code: RecipeErrorCode | 'WORK_ENTITY_VENDOR_NOT_SET_UP' | 'WORK_ENTITY_VENDOR_NOT_ALLOWED' | 'WORK_ENTITY_VENDOR_WRITE_FAILED';
   readonly source_id: string;
   readonly kind: WorkEntityKind;
   readonly failure: 'config' | 'policy' | 'error';
@@ -286,6 +291,7 @@ export class WorkEntityVendorWriteError extends Error {
     failure: 'config' | 'policy' | 'error',
     reason: string,
     staged: boolean,
+    recipe_code?: RecipeErrorCode,
   ) {
     super(
       `vendor write on Source '${source_id}' (${kind}) failed [${failure}]: ${reason}.`
@@ -294,6 +300,8 @@ export class WorkEntityVendorWriteError extends Error {
           : ''),
     );
     this.name = 'WorkEntityVendorWriteError';
+    this.code = recipe_code ?? (failure === 'config' ? 'WORK_ENTITY_VENDOR_NOT_SET_UP'
+      : failure === 'policy' ? 'WORK_ENTITY_VENDOR_NOT_ALLOWED' : 'WORK_ENTITY_VENDOR_WRITE_FAILED');
     this.source_id = source_id;
     this.kind = kind;
     this.failure = failure;
@@ -389,6 +397,17 @@ export class CommitmentLifecycleError extends Error {
   }
 }
 
+/** 2026-12-24 (D-343 §10.63) — a thing's closed reminder that cannot be opened again as it was, and why, for the chat's words: it
+ *  `lapsed` with its day; its thing is `gone` from use, or its reminder is `off`; or its thing has `moved` on from it since by
+ *  another hand, and `thing` names what brings it back (its `field`, `on` the date it stands for). */
+export class ReminderStaysClosedError extends CommitmentLifecycleError {
+  constructor(commitment: Pick<Commitment, 'id' | 'lifecycle_state'>, readonly why: 'lapsed' | 'gone' | 'off' | 'moved',
+    readonly thing?: { readonly asset_id: string; readonly asset_name: string; readonly field?: string; readonly kind?: AssetRule['when']['kind']; readonly on?: string }) {
+    super(commitment.id, commitment.lifecycle_state, 'pending', `its reminder stays closed (${why})`);
+    this.name = 'ReminderStaysClosedError';
+  }
+}
+
 /** D-325 §15.7 (2026-10-24) — a renewal's task fulfilled before its new date was entered.
  *  Still a forbidden lifecycle move (same `code`), but its message is the owner's words,
  *  and the rpc layer sends it as it is. `renewal` names the thing and the date that closes
@@ -408,6 +427,7 @@ export class RenewalDateRequiredError extends CommitmentLifecycleError {
  *  that closed the reminder also wrote the date in 5 of 5 runs, and the date's card ran
  *  first, so the reminder was recorded as cancelled. `reminder` names the one to keep. */
 export class AssetReminderOpenError extends Error {
+  readonly code = 'ASSET_REMINDER_OPEN';
   constructor(readonly reminder: { readonly commitment_id: string; readonly statement: string; readonly field: string }) {
     super(`“${reminder.statement}” is open, and keeping it records \`${reminder.field}\``);
     this.name = 'AssetReminderOpenError';
@@ -614,6 +634,17 @@ export interface WorkEntityIngredientDeps {
   /** Host-only owner close: commit its receipt in the same transaction as the
    * canonical transition, before publishing either warehouse event. */
   ownerCompletionWrite?: (prior: Commitment, at: number, write: () => Commitment) => Commitment;
+  /** 2026-12-25 — the owner set this due date themself, in the app or by saying so in a chat (`markOwnerDue`). */
+  onOwnerDue?: (kind: 'task' | 'commitment', id: string, due_at: number) => void;
+  /** 2026-12-24 (D-343 §10.62) — the owner marked a commitment kept (Today, Yours, a chat they approved): what it moves on
+   *  the thing it stands for moves now, as `onAssetChanged` does for an edit. Called, not awaited: the close holds its lock. */
+  onOwnerFulfilled?: (commitment: Commitment) => void;
+  /** 2026-12-24 (D-343 §10.63) — the owner's word that a kept or cancelled commitment was not done after all: opens it again and
+   *  puts its thing's date back, in one transaction (`createCommitmentReopenWriter`). Throws, and writes nothing, for a
+   *  reminder its thing has moved on from. Without it, a commitment opens alone. */
+  commitmentReopenWrite?: (prior: Commitment, write: () => Commitment) => { readonly commitment: Commitment; readonly asset?: { readonly before: Asset; readonly after: Asset } };
+  /** And its thing's clocks after that, as `onOwnerFulfilled` moves them. */
+  onOwnerReopened?: (commitment: Commitment) => void;
   /** D-325 §15.7 (2026-10-24) — may refuse any fulfil, by anyone, before it writes:
    *  a renewal waits for its new date (`createRenewalFulfillGuard`). */
   commitmentFulfillGuard?: (commitment: Commitment) => void;
@@ -752,6 +783,15 @@ export interface WorkEntityCreateOrigin {
    *  values), so it is unforgeable by a recipe / chat / MCP caller. */
   work_entity_write_preadmitted?: boolean;
 }
+
+/** After a write that may have set or moved a due date. The owner's own hand is the app's and a chat's (`user_self`): a run on a
+ *  schedule, an automation and an AI app are not. */
+const ownerSetDue = (
+  deps: WorkEntityIngredientDeps, kind: 'task' | 'commitment', id: string, due: number | undefined, before: number | undefined,
+  source: WorkEntityCreateOrigin['origin_execution_source'],
+): void => {
+  if (source?.actor === 'user_self' && due !== undefined && due !== before) deps.onOwnerDue?.(kind, id, due);
+};
 
 /* ⛔ `isLlmOriginCreate` is DELETED (D-187 Sources half). It existed to keep an
  *  AI create from inheriting a sticky per-kind default a HUMAN pinned. With the
@@ -1040,7 +1080,7 @@ const dispatchVendorWrite = async (
       );
     }
     throw new WorkEntityVendorWriteError(
-      source.id, kind, outcome.kind, outcome.reason, outcome.staged,
+      source.id, kind, outcome.kind, outcome.reason, outcome.staged, outcome.recipe_code,
     );
   }
   markSourceWriteCapable(deps, source);
@@ -1156,6 +1196,7 @@ const throwReadThroughDispatchFailure = (
     outcome.kind,
     outcome.reason,
     false,
+    outcome.recipe_code,
   );
 };
 
@@ -1402,6 +1443,9 @@ const verifyIdempotentReuse = (
 // Date inputs — one conversion for every work-entity date a caller sends
 // ────────────────────────────────────────────────────────────────
 
+/** The dates that can name a DAY. */
+const DUE_FIELDS: ReadonlySet<string> = new Set(['due_at', 'promised_for_at', 'target_completion_at']);
+
 /** A date a caller sent for `field`, as the epoch ms the store keeps.
  *
  *  ⛔ THE STORE KEEPS NUMBERS ONLY. A date kept as text reads as `NaN` to every
@@ -1412,7 +1456,8 @@ const verifyIdempotentReuse = (
  *  refused, not guessed: it is a different instant in every zone and the server
  *  cannot know whose clock it was (the webclient sends the owner's offset with
  *  one). `null` stays the caller's — an update clears a date with it; a blank
- *  string is no value at all. */
+ *  string is no value at all. A date that can name a DAY keeps a time a time
+ *  (`dueTextMs`). */
 const dateInputMs = (field: string, value: unknown): number | null | undefined => {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -1425,7 +1470,7 @@ const dateInputMs = (field: string, value: unknown): number | null | undefined =
   }
   const text = value.trim();
   if (text === '') return undefined;
-  const ms = unambiguousDateMs(text);
+  const ms = DUE_FIELDS.has(field) ? dueTextMs(text) : unambiguousDateMs(text);
   if (ms !== null) return ms;
   if (ZONELESS_DATE_TIME.test(text)) {
     throw new WorkEntityValidationError(
@@ -1433,7 +1478,7 @@ const dateInputMs = (field: string, value: unknown): number | null | undefined =
       field,
     );
   }
-  throw new WorkEntityValidationError(`${field} '${text.slice(0, 40)}' is not a date`, field);
+  throw new WorkEntityValidationError(`${field} '${text.slice(0, 40)}' is not a date: send a day (YYYY-MM-DD), epoch ms, or a time with its offset`, field);
 };
 
 /** `input` with each named date converted by `dateInputMs`; the same object
@@ -1674,14 +1719,17 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
         return { task: ensured.task };
       }
       emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', ensured.task));
+      ownerSetDue(deps, 'task', ensured.task.id, ensured.task.due_at, undefined, input.origin_execution_source);
       return { task: ensured.task };
     }
     const task = deps.store.writeTask(writeInput, deps.now?.());
     emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', task));
+    ownerSetDue(deps, 'task', task.id, task.due_at, undefined, input.origin_execution_source);
     return { task };
   };
 
-type TaskUpdatePatch = import('@recued/contracts').TaskUpdateInput & { repeat?: TaskRepeatOptions };
+type TaskUpdatePatch = import('@recued/contracts').TaskUpdateInput & { repeat?: TaskRepeatOptions }
+  & Pick<WorkEntityCreateOrigin, 'origin_execution_source'>;
 
 // A local task writer must not yield between its read and write. A reviewed
 // deadline change uses the same rows and may commit while a writer is waiting.
@@ -1905,6 +1953,7 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     const writeInput = taskUpdateWriteInput(deps, existing, input, clears);
     const task = deps.store.writeTask(writeInput, deps.now?.());
     publishTaskUpdate(deps, existing, task);
+    ownerSetDue(deps, 'task', task.id, task.due_at, existing.due_at, input.origin_execution_source);
     if (route !== null && sourceReg !== null) {
       // Vendor push: stage → read-before-write → narrow patch →
       // verify → mirror-refresh. A failure throws (typed) but the
@@ -2488,10 +2537,12 @@ const commitmentCreate = (deps: WorkEntityIngredientDeps) =>
         return { commitment: ensured.commitment };
       }
       emitWorkEntityEvent(deps, 'commitment', 'created', tagWorkEntity('commitment', ensured.commitment));
+      ownerSetDue(deps, 'commitment', ensured.commitment.id, ensured.commitment.promised_for_at, undefined, input.origin_execution_source);
       return { commitment: ensured.commitment };
     }
     const commitment = deps.store.writeCommitment(writeInput, deps.now?.());
     emitWorkEntityEvent(deps, 'commitment', 'created', tagWorkEntity('commitment', commitment));
+    ownerSetDue(deps, 'commitment', commitment.id, commitment.promised_for_at, undefined, input.origin_execution_source);
     return { commitment };
   };
 
@@ -2507,7 +2558,7 @@ const commitmentUpdate = (deps: WorkEntityIngredientDeps) =>
     blocks_task_ids?: readonly string[];
     blocks_project_ids?: readonly string[];
     source_extension_blob?: Record<string, unknown>;
-  }): Promise<{ commitment: Commitment }> => {
+  } & Pick<WorkEntityCreateOrigin, 'origin_execution_source'>): Promise<{ commitment: Commitment }> => {
     input = withDateInputs(input, ['promised_for_at']);
     const localId = resolveWorkEntityInputId(deps, 'commitment', input.id);
     const existing = deps.store.readCommitment(localId);
@@ -2603,6 +2654,7 @@ const commitmentUpdate = (deps: WorkEntityIngredientDeps) =>
       tagWorkEntity('commitment', commitment),
       tagWorkEntity('commitment', existing),
     );
+    ownerSetDue(deps, 'commitment', commitment.id, commitment.promised_for_at, existing.promised_for_at, input.origin_execution_source);
     // Codex P1 fold — when reschedule triggered a due_status move,
     // emit the corresponding bus event so subscribers see the
     // transition (consistent with the sweep-driven path that fires
@@ -2682,7 +2734,13 @@ const commitmentLifecycleMove = (
   deps: WorkEntityIngredientDeps,
   to: 'fulfilled' | 'cancelled',
   ownerAction = false,
-) => async (input: { id: string; fulfilled_at?: number; cancelled_at?: number }): Promise<{
+) => async (input: {
+  id: string;
+  fulfilled_at?: number;
+  cancelled_at?: number;
+  /** The record's side notes, sent back whole as an update sends them: an automation that closes one notes it there. */
+  source_extension_blob?: Record<string, unknown>;
+}): Promise<{
   commitment: Commitment;
 }> => {
   const existing = commitmentByInput(deps, input.id);
@@ -2727,7 +2785,8 @@ const commitmentLifecycleMove = (
   if (existing.source_record_hash !== undefined) writeInput.source_record_hash = existing.source_record_hash;
   if (existing.source_version_token !== undefined) writeInput.source_version_token = existing.source_version_token;
   if (existing.source_updated_at !== undefined) writeInput.source_updated_at = existing.source_updated_at;
-  if (existing.source_extension_blob !== undefined) writeInput.source_extension_blob = existing.source_extension_blob;
+  const sideNotes = input.source_extension_blob ?? existing.source_extension_blob;
+  if (sideNotes != null) writeInput.source_extension_blob = sideNotes;
   const persist = () => deps.store.writeCommitment(writeInput, now);
   const commitment = ownerAction && deps.ownerCompletionWrite
     ? deps.ownerCompletionWrite(existing, stamp, persist) : persist();
@@ -2753,6 +2812,37 @@ const commitmentLifecycleMove = (
     tagWorkEntity('commitment', existing),
   );
   cascadeOnWrite(deps, 'commitment', commitment.id, 'update');
+  if (ownerAction) deps.onOwnerFulfilled?.(commitment);
+  return { commitment };
+};
+
+/** 2026-12-24 (D-343 §10.63; the owner: "can the wrong be corrected if user tells model after the wrong") — a kept or cancelled
+ *  commitment open again, due as it was: closed for good until now, so a bill or a boiler's reminder closed by mistake was
+ *  lost. Only one Recued keeps itself; an expired one lapsed on its date, and nobody closed it. Its due status is read again,
+ *  as the sweep only moves an open one's on. */
+const commitmentReopenWrite = (deps: WorkEntityIngredientDeps, existing: Commitment): ReturnType<NonNullable<WorkEntityIngredientDeps['commitmentReopenWrite']>> => {
+  if (existing.lifecycle_state !== 'fulfilled' && existing.lifecycle_state !== 'cancelled') {
+    throw new CommitmentLifecycleError(existing.id, existing.lifecycle_state, 'pending', `transition not allowed from '${existing.lifecycle_state}'`);
+  }
+  if (existing.source_id !== RECUED_BUILTIN_SOURCE_ID('commitment')) throw new WorkEntityWriteCapabilityError(existing.source_id, 'commitment');
+  const now = deps.now?.() ?? Date.now();
+  const due_status = classifyCommitmentDueStatus(existing, now, undefined, deps.timeZone?.());
+  const write = () => deps.store.writeCommitment({ ...existing, lifecycle_state: 'pending', lifecycle_changed_at: now, state_changed_at: now,
+    due_status, ...(due_status !== existing.due_status ? { due_status_changed_at: now } : {}) }, now);
+  return deps.commitmentReopenWrite ? deps.commitmentReopenWrite(existing, write) : { commitment: write() };
+};
+const ownerCommitmentReopen = (deps: WorkEntityIngredientDeps) => async (input: { id: string }): Promise<{ commitment: Commitment }> => {
+  const existing = commitmentByInput(deps, input.id);
+  const { commitment, asset } = commitmentReopenWrite(deps, existing);
+  if (asset) {
+    emitWorkEntityEvent(deps, 'asset', 'updated', tagWorkEntity('asset', asset.after), tagWorkEntity('asset', asset.before));
+    cascadeOnWrite(deps, 'asset', asset.after.id, 'update');
+  }
+  for (const event of ['updated', 'state_changed'] as const) {
+    emitWorkEntityEvent(deps, 'commitment', event, tagWorkEntity('commitment', commitment), tagWorkEntity('commitment', existing));
+  }
+  cascadeOnWrite(deps, 'commitment', commitment.id, 'update');
+  deps.onOwnerReopened?.(commitment);
   return { commitment };
 };
 
@@ -2913,8 +3003,9 @@ const bookingUpdate = (deps: WorkEntityIngredientDeps) =>
       input.slot_start_at !== undefined || input.slot_end_at !== undefined;
     if (slotFieldSupplied) {
       if (input.slot_start_at === undefined || input.slot_end_at === undefined) {
-        throw new Error(
+        throw new WorkEntityValidationError(
           'booking-update: slot_start_at and slot_end_at move together — supply both to reschedule, or neither to leave the time alone',
+          'slot_start_at',
         );
       }
       writeInput.slot_start_at = input.slot_start_at;
@@ -3152,26 +3243,34 @@ const assetUpdate = (deps: WorkEntityIngredientDeps) => async (input: AssetUpdat
   await deps.onAssetChanged?.(asset, prior);
   return { asset };
 };
-const assetDelete = (deps: WorkEntityIngredientDeps) => async (input: { id: string; tombstone?: boolean }) => {
-  const id = resolveWorkEntityInputId(deps, 'asset', input.id);
+// A reviewed removal commits its receipt and the local rows together. Notify
+// other consumers only after the caller's outer transaction has committed.
+const removeAssetRecord = (deps: WorkEntityIngredientDeps) => (id: string, tombstoned: boolean, now?: number) => {
   const prior = deps.store.readAsset(id);
-  if (!prior) throw new WorkEntityNotFoundError('asset', input.id);
+  if (!prior) throw new WorkEntityNotFoundError('asset', id);
   const source = deps.store.getSource(prior.source_id);
   if (!source || source.source_kind !== 'builtin' || !source.write_capable) throw new WorkEntityWriteCapabilityError(prior.source_id, 'asset', 'delete');
-  const tombstoned = input.tombstone !== false;
   const children = deps.store.listAssetChildren(id);
-  if (!deps.store.deleteAsset(id, { tombstone: tombstoned, ...(deps.now ? { now: deps.now() } : {}) })) throw new WorkEntityNotFoundError('asset', input.id);
-  emitWorkEntityEvent(deps, 'asset', 'deleted', tagWorkEntity('asset', prior), tagWorkEntity('asset', prior));
-  cascadeOnWrite(deps, 'asset', id, 'delete');
+  if (!deps.store.deleteAsset(id, { tombstone: tombstoned, now })) throw new WorkEntityNotFoundError('asset', id);
   deps.annotationCascadeOnDelete?.('asset', id);
-  for (const child of children) {
-    const next = deps.store.readAsset(child.id);
-    if (next) {
-      emitWorkEntityEvent(deps, 'asset', 'updated', tagWorkEntity('asset', next), tagWorkEntity('asset', child));
-      cascadeOnWrite(deps, 'asset', child.id, 'update');
+  return async () => {
+    emitWorkEntityEvent(deps, 'asset', 'deleted', tagWorkEntity('asset', prior), tagWorkEntity('asset', prior));
+    cascadeOnWrite(deps, 'asset', id, 'delete');
+    for (const child of children) {
+      const next = deps.store.readAsset(child.id);
+      if (next) {
+        emitWorkEntityEvent(deps, 'asset', 'updated', tagWorkEntity('asset', next), tagWorkEntity('asset', child));
+        cascadeOnWrite(deps, 'asset', child.id, 'update');
+      }
     }
-  }
-  await deps.onAssetDeleted?.(prior);
+    await deps.onAssetDeleted?.(prior);
+  };
+};
+const assetDelete = (deps: WorkEntityIngredientDeps) => async (input: { id: string; tombstone?: boolean }) => {
+  const id = resolveWorkEntityInputId(deps, 'asset', input.id);
+  const tombstoned = input.tombstone !== false;
+  const publish = removeAssetRecord(deps)(id, tombstoned, deps.now?.());
+  await publish();
   return { ok: true as const, id, tombstoned };
 };
 
@@ -3609,6 +3708,7 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
       throw new WorkEntityValidationError('Not a current local task');
     if (before) publishTaskUpdate(deps, before, after);
     else emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', after));
+    if (after.due_at !== undefined && after.due_at !== before?.due_at) deps.onOwnerDue?.('task', after.id, after.due_at);
   },
   /** An owner-confirmed source title publishes after the pending edit is settled. */
   taskSourceVersionAccepted: (before: Task, task: Task): void => publishTaskUpdate(deps, before, task),
@@ -3754,6 +3854,10 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
   commitmentCloseCheck: (input: { commitment: Commitment; to: 'fulfilled' | 'cancelled' }): void => {
     commitmentLifecycleChecks(deps, input.commitment, input.to);
   },
+  /** 2026-12-24 (D-343 §10.63) — host-only, as `ownerCommitmentFulfill` is: a closed commitment open again on the owner's word,
+   *  and whether it would open, asked before they are (the move itself, rolled back). */
+  ownerCommitmentReopen: ownerCommitmentReopen(deps),
+  commitmentReopenCheck: (commitment: Commitment): void => { deps.store.dryRun(() => commitmentReopenWrite(deps, commitment)); },
   projectCreate: projectCreate(deps),
   projectUpdate: projectUpdate(deps),
   projectArchive: projectArchive(deps),
@@ -3784,12 +3888,13 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
     await deps.onAssetChanged?.(asset, prior); return { asset };
   },
   /** Paired owner UI only. Atomic source/target checks happen in the store. */
-  assetRecordAttributeReading: async (input: Parameters<WorkEntityStore['recordAttributeReading']>[0], actor: ExecutionSource) => {
+  assetRecordAttributeReading: async (input: Parameters<WorkEntityStore['recordAttributeReading']>[0], actor: ExecutionSource,
+    claim?: Parameters<WorkEntityStore['recordAttributeReading']>[3]) => {
     if (actor?.channel !== 'user' || actor.actor !== 'user_self') throw new AssetValidationError('Recording an attribute requires the owner');
     const id = resolveWorkEntityInputId(deps, 'asset', input.id);
     const prior = deps.store.readAsset(id);
     if (!prior || prior.deleted_at != null) throw new WorkEntityNotFoundError('asset', input.id);
-    const asset = deps.store.recordAttributeReading({ ...input, id }, { kind: 'owner', ref: 'paired-owner' }, deps.now?.());
+    const asset = deps.store.recordAttributeReading({ ...input, id }, { kind: 'owner', ref: 'paired-owner' }, deps.now?.(), claim);
     if (JSON.stringify(asset) !== JSON.stringify(prior)) {
       emitWorkEntityEvent(deps, 'asset', 'updated', tagWorkEntity('asset', asset), tagWorkEntity('asset', prior));
       cascadeOnWrite(deps, 'asset', id, 'update');
@@ -3815,6 +3920,7 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
     return { asset };
   },
   assetDelete: assetDelete(deps),
+  removeAssetRecord: removeAssetRecord(deps),
   assetObserve: async (input: Omit<Parameters<WorkEntityStore['writeAssetObservations']>[0], 'actor_ref' | 'recipe_hash'>, actorRef: string, recipeHash?: string, runId?: string) => {
     // Storage derives the asset and source from the binding. A caller cannot
     // select another asset or supply its own provenance/status fields.

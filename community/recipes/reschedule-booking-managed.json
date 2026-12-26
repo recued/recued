@@ -1,7 +1,7 @@
 {
   "recipe_id": "reschedule-booking-managed",
   "chat_exposed": false,
-  "version": 1,
+  "version": 2,
   "ttl": 60,
   "requires": [],
   "metadata": {
@@ -16,7 +16,8 @@
       "reception",
       "managed-door"
     ],
-    "budget_ms": 30000
+    "budget_ms": 30000,
+    "min_recued_version": "26.12.26"
   },
   "variables": {
     "booking_id": {
@@ -25,12 +26,14 @@
       "default": ""
     },
     "new_start_at": {
-      "label": "New start (unix ms)",
+      "label": "New start",
+      "format": "epoch_ms",
       "type": "number",
       "default": null
     },
     "new_end_at": {
-      "label": "New end (unix ms)",
+      "label": "New end",
+      "format": "epoch_ms",
       "type": "number",
       "default": null
     }

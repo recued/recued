@@ -200,6 +200,18 @@ describe('what starts it', () => {
 describe('what starts it — a trigger narrowed by its filter', () => {
   const invite = { event: 'data.file.received.*.created', filter: { 'record.mime_type': 'text/calendar' } };
 
+  it('says what is waiting on a public link without losing another condition', () => {
+    const event = 'composition.reception_form_submission';
+    const filter = { processing_outcome: 'pending' };
+    expect(whatStartsIt({ event_triggers: [{ event, filter }] } as never))
+      .toBe('It starts when a new form response is waiting.');
+    expect(eventTriggerInWords({ pattern: 'composition.reception_drop_blob_metadata', filter: { ...filter, kind: 'invoice' } }))
+      .toBe('new files are waiting at your drop link, only when kind is “invoice”');
+    expect(eventTriggerInWords({ pattern: 'composition.reception_approval_intent', filter }))
+      .toBe('an answer to your approval link is waiting');
+    expect(eventTriggerInWords({ pattern: event, filter: { processing_outcome: 'failed' } })).toContain('“failed”');
+  });
+
   it('names the kind of file a mime-type filter narrows to', () => {
     expect(whatStartsIt({ event_triggers: [invite] } as never))
       .toBe('It starts when a calendar invite arrives.');
@@ -227,5 +239,33 @@ describe('what starts it — a trigger narrowed by its filter', () => {
       .toBe('a calendar event changes in the “local” calendar');
     // A wildcard last part is every change, not just one.
     expect(eventTriggerInWords({ pattern: 'data.mail.**' })).toBe('an email arrives, changes or is removed');
+  });
+
+  it('D-417 slice 3 — says what a file\'s name is like, the folder it is in, and how it came', () => {
+    const pattern = 'data.file.documents.file.created';
+    const like = 'where # is any number or month';
+    expect(eventTriggerInWords({ pattern, filter: { 'record.folder_shape': '', 'record.name_shape': 'statement #-#.pdf' } }))
+      .toBe(`a file named like “statement #-#.pdf” arrives in the “documents” folder itself, ${like}`);
+    expect(eventTriggerInWords({ pattern, filter: { 'record.folder_shape': 'bills/#', 'record.name_shape': 'invoice.pdf' } }))
+      .toBe(`a file named like “invoice.pdf” arrives in “bills/#” in the “documents” folder, ${like}`);
+    // No number or month stands in either: nothing to explain.
+    expect(eventTriggerInWords({ pattern, filter: { 'record.folder_shape': 'bills', 'record.name_shape': 'invoice.pdf' } }))
+      .toBe('a file named like “invoice.pdf” arrives in “bills” in the “documents” folder');
+    const received = 'data.file.received.file.created';
+    expect(eventTriggerInWords({ pattern: received,
+      filter: { 'record.origin': 'mail_attachment', 'record.sent': false, 'record.name_shape': 'invoice.pdf' } }))
+      .toBe('a file named like “invoice.pdf” arrives by email');
+    expect(eventTriggerInWords({ pattern: received,
+      filter: { 'record.origin': 'messenger_media', 'record.name_shape': 'readme', 'record.mime_type': 'text/plain' } }))
+      .toBe('a file of type “text/plain” named like “readme” arrives in a messenger');
+    expect(eventTriggerInWords({ pattern: received, filter: { 'record.origin': 'reception_drop' } })).toBe('a file arrives through a form');
+    // One the owner sent starts only an automation that asks for it.
+    expect(eventTriggerInWords({ pattern: received, filter: { 'record.sent': true, 'record.origin': 'mail_attachment', 'record.name_shape': 'invoice.pdf' } }))
+      .toBe('a file named like “invoice.pdf” goes out in an email you send');
+    expect(eventTriggerInWords({ pattern: 'data.file.*.file.created', filter: { 'record.folder_shape': '' } }))
+      .toBe('a file arrives at the top of its folder');
+    // These words are a file's: on another record they are its own fields.
+    expect(eventTriggerInWords({ pattern: 'data.mail.*.message.created', filter: { 'record.name_shape': 'x#' } }))
+      .toBe('an email arrives, only when name shape is “x#”');
   });
 });

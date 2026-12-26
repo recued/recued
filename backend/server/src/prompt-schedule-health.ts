@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { PromptSchedule } from '@recued/contracts';
+import type { PromptModelIssue, PromptSchedule } from '@recued/contracts';
 
 export interface PromptScheduleQueueFailure {
   enabled: number;
@@ -35,6 +35,7 @@ export interface PromptScheduleFailureNotice {
   notice_at: number;
   history_recorded: number;
   failure_key: string | null;
+  model_issue?: PromptModelIssue | null;
   plan_id: string | null;
   message_id: string | null;
 }
@@ -105,6 +106,11 @@ export const createPromptScheduleHealthStore = (db: Database.Database) => {
           WHERE o.session_id=NEW.session_id AND o.turn_id=NEW.turn_id;
       END;`);
   }
+  // The reason belongs to the failed turn, even if accounts are changed while
+  // delivery is held for quiet hours. Legacy signals retain their generic copy.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('chat_prompt_failure_signals') WHERE name='model_issue'").get()) {
+    db.exec('ALTER TABLE chat_prompt_failure_signals ADD COLUMN model_issue TEXT');
+  }
   const view = `SELECT s.schedule_id, s.session_id, s.revision, s.enabled, s.next_run_at,
       n.queue_revision, n.queue_due_at, n.queue_since_at, admitted.turn_id AS admitted_turn_id, o.turn_id, q.status
     FROM chat_prompt_schedules s
@@ -132,7 +138,7 @@ export const createPromptScheduleHealthStore = (db: Database.Database) => {
   const resolve = db.prepare(`UPDATE chat_prompt_schedule_notices SET episode_open=0
     WHERE schedule_id=? AND episode_open=1 AND (? IS NULL OR episode_kind=?)`);
   const pending = db.prepare(`SELECT n.schedule_id, s.session_id, n.episode_no, n.episode_kind,
-      n.notice_at, n.history_recorded, n.failure_key,
+      n.notice_at, n.history_recorded, n.failure_key, f.model_issue,
       CASE WHEN f.source_kind='plan' THEN f.source_id ELSE NULL END AS plan_id,
       CASE WHEN f.source_kind='tool' THEN f.source_id ELSE NULL END AS message_id
     FROM chat_prompt_schedule_notices n JOIN chat_prompt_schedules s ON s.schedule_id=n.schedule_id
@@ -159,8 +165,8 @@ export const createPromptScheduleHealthStore = (db: Database.Database) => {
   // Native decoder failures complete the Chat transport with a diagnostic
   // reply. Keep their outcome separate from the queue's delivery status.
   const recordTurnFailure = db.prepare(`INSERT OR IGNORE INTO chat_prompt_failure_signals
-    (failure_key,schedule_id,session_id,turn_id,source_kind,source_id,checkpoint_turn_id,checkpoint_complete)
-    SELECT 'turn:' || o.turn_id,o.schedule_id,o.session_id,o.turn_id,'turn',o.turn_id,
+    (failure_key,schedule_id,session_id,turn_id,source_kind,source_id,model_issue,checkpoint_turn_id,checkpoint_complete)
+    SELECT 'turn:' || o.turn_id,o.schedule_id,o.session_id,o.turn_id,'turn',o.turn_id,?,
       (SELECT turn_id FROM chat_prompt_occurrences WHERE schedule_id=o.schedule_id ORDER BY due_at DESC,rowid DESC LIMIT 1),
       COALESCE((SELECT q.status='completed' FROM chat_prompt_occurrences recent JOIN chat_turn_queue q ON q.turn_id=recent.turn_id
         WHERE recent.schedule_id=o.schedule_id ORDER BY recent.due_at DESC,recent.rowid DESC LIMIT 1),0)
@@ -207,7 +213,7 @@ export const createPromptScheduleHealthStore = (db: Database.Database) => {
     observeSignal: (value: PromptScheduleFailureSignal, at: number, finished: boolean, failed: boolean): void => { observeSignal(value, at, finished, failed); },
     unresolvedSignal,
     signal: (key: string) => signal.get(key) as PromptScheduleFailureSignal | undefined,
-    recordTurnFailure: (session: string, turn: string): boolean => recordTurnFailure.run(session, turn).changes > 0,
+    recordTurnFailure: (session: string, turn: string, issue: PromptModelIssue | null): boolean => recordTurnFailure.run(issue, session, turn).changes > 0,
     heldNoticeIds: (): ReadonlySet<string> => new Set((db.prepare('SELECT activity_id FROM chat_prompt_notice_holds').all() as Array<{ activity_id: string }>).map(row => row.activity_id)),
   };
 };

@@ -109,7 +109,7 @@ const gcalEvent = (id: string, extra: Record<string, unknown> = {}): Record<stri
 const gcalConfig = { account_slug: 'work', expansion_future_days: 30, expansion_past_days: 7, poll_seconds: 60 };
 
 const syncTokens = (store: ReturnType<typeof makeStore>, provider: 'gcal'): string[] =>
-  [...store.data.entries()].filter(([key]) => key.startsWith(`${provider}.work.sync_token.`)).map(([, value]) => value);
+  [...store.data.entries()].filter(([key]) => key.startsWith(`${provider}.work.sync_token.`) && !key.endsWith('.listed_at')).map(([, value]) => value);
 
 describe('Google Calendar — a stop aborts what it is waiting on', () => {
   it('aborts the poll startSync runs at once, keeps the sync token, and starts no loop', async () => {

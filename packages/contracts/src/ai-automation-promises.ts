@@ -115,7 +115,7 @@ const PROMISE_WORDS: Readonly<Record<AiAutomationPromiseKind, string>> = {
   refund: 'a refund',
   change_owed: 'a discount or credit',
   booking: 'a booking',
-  delivery: 'a delivery',
+  delivery: 'a delivery or a job done',
   other: 'something',
 };
 

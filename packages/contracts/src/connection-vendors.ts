@@ -725,6 +725,8 @@ export const CONNECTION_VENDOR_ENTITIES: ReadonlyArray<ConnectionVendorEntity> =
       { key: 'name', type: 'string', source_path: 'properties.dealname', description: 'dealname' },
       { key: 'stage', type: 'string', source_path: 'properties.dealstage', description: 'dealstage (canonical or pipeline-specific id)' },
       { key: 'amount', type: 'number', source_path: 'properties.amount', description: 'amount in deal currency' },
+      // Display metadata only. A source_path would also enable writing this property through canonical deal ops.
+      { key: 'currency', type: 'string', description: 'Currency code of the mirrored deal amount, when supplied.' },
       { key: 'owner', type: 'string', source_path: 'properties.hubspot_owner_id', description: 'hubspot_owner_id (resolved to email when granted)' },
       { key: 'pipeline', type: 'string', source_path: 'properties.pipeline', description: 'pipeline id deal lives in' },
       { key: 'key_dates.close_date', type: 'date_ms', date_granularity: 'date', source_path: 'properties.closedate', description: 'closedate' },
@@ -951,6 +953,8 @@ export const CONNECTION_VENDOR_ENTITIES: ReadonlyArray<ConnectionVendorEntity> =
       { key: 'key_dates.created_at', type: 'date_ms', date_granularity: 'datetime', source_path: 'CreatedDate', description: 'CreatedDate (parsed ISO → ms)' },
       // D-338 §15 — not on the standard Opportunity, so SOQL refuses it in most orgs.
       { key: 'forecast_amount', type: 'number', source_path: 'ForecastAmount', description: 'ForecastAmount when surfaced (omitted otherwise)', select_if_present: true },
+      // Display metadata only, as for HubSpot. The reconciler requests it where the org allows it.
+      { key: 'currency', type: 'string', description: 'Currency code of the mirrored opportunity amount, when supplied.' },
       // PROJECTED tri-state computed from IsClosed + IsWon (closed_state derivation).
       { key: 'close_state', type: 'string', description: '"open" | "won" | "lost" derived from IsClosed + IsWon', derivation: { kind: 'closed_state', closed_path: 'IsClosed', won_path: 'IsWon' } },
       { key: 'probability', type: 'number', source_path: 'Probability', description: 'Probability percentage 0-100' },
@@ -1217,6 +1221,7 @@ export const HUBSPOT_DEAL_PROPERTIES = [
   'dealname',
   'dealstage',
   'amount',
+  'deal_currency_code',
   'closedate',
   'createdate',
   'hs_lastmodifieddate',
@@ -1841,6 +1846,7 @@ export const CANONICAL_CRM_FIELD_SCHEMA: Record<CrmAlias, ReadonlyArray<Canonica
     { name: 'name', type: 'string', required: true, description: 'Deal/opportunity title.' },
     { name: 'stage', type: 'string', required: true, description: 'Pipeline stage id (raw vendor stage).' },
     { name: 'amount', type: 'number', required: true, description: 'Deal value/amount.' },
+    { name: 'currency', type: 'string', required: false, description: 'Currency code of the deal amount when supplied by the CRM.' },
     { name: 'owner', type: 'string', required: true, description: 'Owning user id.' },
     { name: 'close_state', type: 'string', required: true, enum_values: ['open', 'won', 'lost'], description: "Won/lost tri-state — 'open' | 'won' | 'lost' (D-190 Slice 2 rename of is_closed; enum-enforced on literal filters)." },
     { name: 'key_dates.close_date', type: 'date_ms', required: true, description: 'Expected/actual close date.' },
@@ -1873,7 +1879,7 @@ export const CANONICAL_CRM_FIELD_SCHEMA: Record<CrmAlias, ReadonlyArray<Canonica
     // changes / merges / is promoted from a synthetic), and it therefore needs a DURABLE,
     // redirect-able link with a cascade — which already exists (`contact_platform_link`).
     // A read-time email join would re-introduce the exact bug D-205 spent an arc fixing.
-    { name: 'email', type: 'string', required: true, description: 'Primary email. ⛔ NOT a D-206 ref — identity, not a relationship (see the comment above).' },
+    { name: 'email', type: 'string', required: true, description: 'Primary email. It names the person and links to no other record.' },
     { name: 'owner', type: 'string', required: true, description: 'Owning user id.' },
     { name: 'first_name', type: 'string', required: false, description: 'First name.' },
     { name: 'last_name', type: 'string', required: false, description: 'Last name.' },

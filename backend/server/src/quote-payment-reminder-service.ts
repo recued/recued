@@ -1,9 +1,9 @@
 import { accountReminderOwnsInvoice } from './customer-payment-reminder-coordination.js';
 import type Database from 'better-sqlite3';
-import type { QuotePaymentReminder,QuotePaymentReminderSetInput,QuotePaymentReminderTarget } from '@recued/contracts';
+import { customerDayText,exactAmountText,type QuotePaymentReminder,type QuotePaymentReminderSetInput,type QuotePaymentReminderTarget } from '@recued/contracts';
 import type { QuoteSignoffService } from './quote-signoff-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
-import { createCustomerReminderService,type CustomerReminderState } from './customer-reminder-service.js';
+import { createCustomerReminderService,EARLIER_WRITING,type CustomerReminderState } from './customer-reminder-service.js';
 
 export const createQuotePaymentReminderService = (deps: {
   db: Database.Database;signoffs: QuoteSignoffService;codec: PreapprovalCodec;now: () => number;
@@ -13,10 +13,10 @@ export const createQuotePaymentReminderService = (deps: {
   // count without scanning every invoice in the pack for every reminder.
   deps.db.exec(`CREATE INDEX IF NOT EXISTS core_record_outbox_invoice_identity_idx
     ON core_record_outbox(publisher,pack_slug,pk) WHERE kind='invoice'`);
-  const invoiceLine = (request: Request) => {
+  const invoiceLine = (request: Request,amount = exactAmountText,day = customerDayText,earlier = false) => {
     const invoice = request.follow_up?.invoice;
     if (invoice?.availability !== 'current') return '';
-    return `Invoice ${request.invoice_ref}: ${invoice.outstanding} ${request.currency} recorded outstanding; due ${invoice.due_on}.`;
+    return `Invoice ${request.invoice_ref}: ${amount(invoice.outstanding,request.currency)} ${earlier ? 'recorded outstanding;' : 'still to pay,'} due ${day(invoice.due_on)}.`;
   };
   const service = createCustomerReminderService({ ...deps,kind: 'payment',
     requests: { get: deps.signoffs.paymentReminderSnapshot },identify: request => request.signoff_id,
@@ -24,11 +24,13 @@ export const createQuotePaymentReminderService = (deps: {
       && request.follow_up?.invoice.availability === 'current' && request.follow_up.invoice.status === 'open'
       && (!request.follow_up.invoice.refund_due || request.follow_up.invoice.refund_due==='0.0000')
       && request.invoice_fingerprint !== null,
-    fingerprint: request => request.invoice_fingerprint,invoiceLine,
-    notificationText: request => `${request.customer} — ${request.invoice_ref}. Review the follow-up in Reception → Customer jobs.`,
+    fingerprint: request => request.invoice_fingerprint,invoiceLine: request => invoiceLine(request),
+    earlierInvoiceLine: request => invoiceLine(request,...EARLIER_WRITING),
+    notificationSubject: request => request.invoice_ref,
+    // 2026-12-25 — neither "us" nor "me", as an automation's invoice reminder: "let us know" came from somebody who works alone.
     message: request => ({
       subject: `Payment reminder: ${request.invoice_ref}`,
-      body: `Hello ${request.customer},\n\nOur records show an outstanding balance for ${request.quote_reference ?? request.quote_label}.\n\n${invoiceLine(request)}\n\nIf you have already paid, please let us know so we can check our records.\n\nThank you.`,
+      body: `Hello ${request.customer},\n\nThere is still a balance to pay for ${request.quote_reference ?? request.quote_label}.\n\n${invoiceLine(request)}\n\nIf you have already paid, please reply to say so.\n\nThank you.`,
     }),
   });
   const reminder = ({ request_id,has_saved_link: _link,draft_stale,...state }: CustomerReminderState): QuotePaymentReminder =>

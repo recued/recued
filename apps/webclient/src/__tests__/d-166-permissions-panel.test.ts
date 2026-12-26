@@ -506,7 +506,7 @@ describe('D-166 Permissions override inventory panel', () => {
     const specificRow = rowFor(host, 'system', DEALS, DEALS_WRITE)!;
     expect(wideRow.getAttribute('data-operation-id')).toBe('');
     expect(specificRow.getAttribute('data-operation-id')).toBe(DEALS_WRITE);
-    expect(allText(wideRow).join(' ')).toContain('All operations');
+    expect(allText(wideRow).join(' ')).toContain('All actions');
     expect(allText(specificRow).join(' ')).toContain('write');
     expect(allText(specificRow).join(' ')).not.toContain(DEALS_WRITE);
     mount.dispose();

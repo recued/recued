@@ -60,7 +60,7 @@ import type {
   SessionGrantRevokeRequest,
   SessionGrantView,
 } from '@recued/contracts';
-import { passActionNames, shownPassPermits, stopAllowingSummary } from '@recued/contracts';
+import { grantSwitchText, passActionNames, refusedSwitch, shownPassPermits, stopAllowingSummary } from '@recued/contracts';
 import type { RunModal } from '@recued/ui-shared';
 import type { PreapprovalCaller, RunPreapprovedWrite, StopAllowingResult } from '@recued/contracts';
 import { callerPreapprovalGroupKey } from '../contracts/caller-preapproval-panel.js';
@@ -107,6 +107,8 @@ import {
   renderReferenceIdentity,
   renderReferenceLink,
   RefPicker,
+  clientTimeHtml,
+  formatExactDateTime,
 } from '@recued/ui-shared';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
@@ -261,6 +263,11 @@ export type RunsRecipeNamesCaller = () => Promise<{
   recipes: ReadonlyArray<{ recipe_id: string; name?: string }>;
 }>;
 
+/** The names behind the "Run by" filter: every contract there is, the ended ones too. */
+export type RunsContractNamesCaller = () => Promise<{
+  contracts: ReadonlyArray<{ contract_id: string; display_name: string }>;
+}>;
+
 /** Static config for the ★ ref-picker backing the Recipe filter. */
 const RECIPE_PICKER_CONFIG: RefPicker.RefPickerRenderConfig = {
   pickerId: 'logs-recipe-filter',
@@ -277,6 +284,8 @@ export interface RunsFilters {
   recipe_id: string;
   time_range: RunsTimeRange;
   kept_only?: boolean;
+  /** Only what this contract started. Set by the link on its page; the list says whose runs it shows. */
+  contract_id?: string;
 }
 
 const defaultRunsFilters = (): RunsFilters => ({
@@ -287,6 +296,7 @@ interface RunHistoryState {
   readonly draft: RunsFilters;
   readonly applied: RunsFilters;
   readonly recipeScope: string;
+  readonly contractScope?: string;
   readonly advancedFiltersOpen?: boolean;
 }
 
@@ -373,6 +383,9 @@ export interface BootstrapLogsRouteOptions {
    *  the first feed load queries it and the ref-picker shows it selected. The
    *  shell remounts on a hash change, so it is fixed for one mount. */
   initialRecipeId?: string;
+  /** `#logs/contract/<contract_id>`, from "Recent activity" on that contract's page: History opens on what it started. */
+  initialContractId?: string;
+  contractNamesCaller?: RunsContractNamesCaller;
   searchReturnHash?: string;
   searchReview?: RunSearchReview;
   /** R17 — which view to mount. `'logs'` (default) = History table + the capped
@@ -925,6 +938,9 @@ const LOGS_ROUTE_STYLES = `
 [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-fields {
   flex: 1 0 min(300px, 100%);
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-fields:has(> :nth-child(3)) {
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-advanced-fields {
   grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
@@ -2306,6 +2322,8 @@ const messageForError = (err: unknown): string =>
 const formatDateTime = (ts: number): string => {
   return formatClientDateTime(ts, { invalidText: String(ts) });
 };
+/** Inside one run: its start, steps and errors fall within a minute, so their order needs the second. */
+const formatStepTime = (at: number | string, invalidText = String(at)): string => formatExactDateTime(at, { invalidText });
 
 const formatDuration = (ms: number): string => {
   if (!Number.isFinite(ms)) return 'duration unknown';
@@ -2377,6 +2395,20 @@ const failedOutcome = (detail: RunDetail): RunOutcomeCore => {
         && /\((?:operation_not_granted|cli_reachability_disabled)\)\s*$/u.test(error.message)));
   if (refused) {
     const anApp = detail.audit.origin.actor === 'contracted_user';
+    // Its contract leaves off data the run touches, which has a switch of its own ("Your mail"). The app read only that
+    // it is not available, so this is where the owner learns which switch. A run certain to need it never started.
+    const kept = errors.flatMap((error) => error.details.needs).filter((entry): entry is string => typeof entry === 'string');
+    const off = kept.length > 0 ? kept : errors.flatMap((error) => refusedSwitch(error.message) ?? []);
+    if (anApp && off.length > 0) {
+      const names = [...new Set(off)].map((entry) => `“${grantSwitchText(entry)?.title ?? entry}”`).join(' and ');
+      return {
+        tone: 'danger',
+        title: 'Not allowed',
+        detail: `${kept.length > 0 ? 'The recipe' : 'A step it took'} needs ${names}, which the app's contract has turned off, so `
+          + (kept.length > 0 ? 'the run did not start.' : 'that step was not sent. Earlier steps may already have changed things.'),
+        nextStep: `To allow it, turn on ${names} for that contract, under Actions on the Contracts page.`,
+      };
+    }
     return {
       tone: 'danger',
       title: 'Not allowed',
@@ -2488,9 +2520,15 @@ const runOutcomeCore = (detail: RunDetail): RunOutcomeCore => {
           title: 'Waiting for a colleague\'s yes',
           detail: `The run stopped to ask ${waits.from.join(' or ')} to approve its next action ("${waits.name}"). `
             + 'Nothing else has run.'
-            + (waits.unread_reply !== undefined ? ` The reply from ${waits.unread_reply.by} could not be read as an answer`
-              + `${quotedReply(waits.unread_reply.text)}; they can reply again with just Approve or Do not approve.` : ''),
-          nextStep: `It carries on by itself when they answer, until ${until}; no answer by then refuses the action. `
+            + (waits.unread_reply === undefined ? ''
+              : waits.wrote_back_at !== undefined ? ` ${waits.unread_reply.by} wrote back${quotedReply(waits.unread_reply.text)}.`
+                : ` The reply from ${waits.unread_reply.by} could not be read as an answer`
+                  + `${quotedReply(waits.unread_reply.text)}; they can reply again with just Approve or Do not approve.`),
+          // 2026-12-25 — a colleague who wrote back is no silence: the wait has no time limit since.
+          nextStep: (waits.wrote_back_at !== undefined
+            ? 'It carries on by itself once they reply with just Approve, with no time limit. If they asked you something, '
+              + 'answer them yourself, then remind them in Approvals. '
+            : `It carries on by itself when they answer, until ${until}; no answer by then refuses the action. `)
             + 'To stop waiting, cancel it in Approvals. You cannot answer in their place.',
           action: { href: serializeShellRoute('approvals'), label: 'Open Approvals' },
         };
@@ -3154,6 +3192,7 @@ const renderFilters = (
   clearingFilters: boolean,
   canKeepRuns: boolean,
   advancedOpen: boolean,
+  runBy: readonly { readonly id: string; readonly name: string }[] | null,
 ): string => {
   const applyStateAttrs = feedBusy
     ? ' aria-disabled="true" aria-busy="true"'
@@ -3178,6 +3217,13 @@ const renderFilters = (
         <span>Recipe</span>
         ${recipePickerHtml}
       </div>
+      ${runBy === null ? '' : `<label class="logs-field">
+        <span>Run by</span>
+        <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="contract_id" ${LOGS_ROUTE_FILTER_KIND_ATTR}="contract_id">
+          <option value=""${filters.contract_id === undefined ? ' selected' : ''}>Anyone</option>
+          ${runBy.map(({ id, name }) => `<option value="${e(id)}"${filters.contract_id === id ? ' selected' : ''}>${e(name)}</option>`).join('')}
+        </select>
+      </label>`}
     </div>
     <details class="logs-filter-more"${advancedOpen ? ' open' : ''}>
       <summary class="logs-button">Filters${advancedCount === 0 ? ''
@@ -3251,7 +3297,7 @@ const renderHistoryRow = (
     const timestamp = new Date(row.started_at);
     const timeHtml = Number.isNaN(timestamp.getTime())
       ? '<span class="logs-card-time">Unknown start time</span>'
-      : `<time class="logs-card-time" datetime="${timestamp.toISOString()}" title="${e(formatDateTime(row.started_at))}">${e(shortRunTime.format(timestamp))}</time>`;
+      : `<time class="logs-card-time" datetime="${timestamp.toISOString()}" title="${e(formatExactDateTime(row.started_at))}">${e(shortRunTime.format(timestamp))}</time>`;
     return `
       <li class="logs-history-card" ${rowAttrs}>
         <button type="button" class="logs-button logs-row-open logs-row-title-action" ${openAction}
@@ -3268,7 +3314,7 @@ const renderHistoryRow = (
         <span class="logs-cell-sub">${e(row.recipe_id)}</span>
       </td>
       ${compact ? '' : `<td>${renderOrigin(row.origin)}</td>`}
-      <td>${e(formatDateTime(row.started_at))}</td>
+      <td>${clientTimeHtml(row.started_at, { invalidText: String(row.started_at) })}</td>
       ${compact ? '' : `<td>${e(formatDuration(row.duration_ms))}</td>`}
       <td class="logs-cell-status">${renderHistoryStatusCell(row)}</td>
       ${compact ? '' : `<td class="logs-cell-policy">${policy}</td>`}
@@ -3657,14 +3703,14 @@ const renderErrors = (errors: ReadonlyArray<RecipeError>): string => {
         const cli = err.details.cli_failure;
         return `
         <li class="logs-detail-row">
-          <strong>${e(err.severity)} / ${e(err.code)}</strong>
-          <div>${e(err.message)}</div>
+          <strong>${err.severity === 'warn' ? 'Warning: ' : ''}${e(err.message)}</strong>
           ${isCliFailureDetail(cli) ? renderCliFailureDetail(cli) : ''}
           <div class="logs-detail-meta">
-            <span>step ${e(err.source.step_id ?? 'n/a')}</span>
-            ${err.source.ingredient_slug ? `<span>op ${e(err.source.ingredient_slug)}</span>` : ''}
-            <span>retryable ${e(String(err.retryable))}</span>
-            <span>${e(formatClientDateTime(err.timestamp, { invalidText: 'Unknown time' }))}</span>
+            ${err.source.step_id ? `<span>step ${e(err.source.step_id)}</span>` : ''}
+            ${err.source.ingredient_slug ? `<span>action ${e(err.source.ingredient_slug)}</span>` : ''}
+            ${err.retryable ? '<span>can be tried again</span>' : ''}
+            <span>${e(formatStepTime(err.timestamp, 'Unknown time'))}</span>
+            <span>${e(err.code)}</span>
           </div>
         </li>
       `;
@@ -3680,7 +3726,7 @@ const renderApprovals = (detail: RunDetail): string => {
       <strong>${e(checkpoint.gated_step_id)}</strong>
       <div class="logs-detail-meta">
         <span>checkpoint ${e(checkpoint.checkpoint_id)}</span>
-        <span>${e(formatDateTime(checkpoint.created_at))}</span>
+        <span>${e(formatStepTime(checkpoint.created_at))}</span>
       </div>
     </li>
   `).join('');
@@ -3688,7 +3734,7 @@ const renderApprovals = (detail: RunDetail): string => {
     ? `<p class="logs-detail-row">Approval result: ${e(APPROVAL_OUTCOME_LABELS[approvals.outcome])}</p>`
     : '';
   if (checkpointRows.length === 0 && outcome.length === 0) {
-    return '<p class="logs-detail-row">No approval checkpoints joined to this run.</p>';
+    return '<p class="logs-detail-row">Nothing in this run waited for an approval.</p>';
   }
   return `
     ${outcome}
@@ -3707,7 +3753,7 @@ const renderGatewayTraceRow = (trace: RunGatewayCallTraceEntry): string => `
     <div class="logs-detail-meta">
       <span>ref ${e(trace.commit_id)}</span>
       <span>type ${e(trace.kind)}</span>
-      <span>${e(formatDateTime(trace.dispatched_at))}</span>
+      <span>${e(formatStepTime(trace.dispatched_at))}</span>
       ${trace.duration_ms !== undefined ? `<span>${e(formatDuration(trace.duration_ms))}</span>` : ''}
       ${trace.cached === true ? '<span>cached</span>' : ''}
     </div>
@@ -3999,7 +4045,7 @@ const renderHistoryPreviewOutcome = (detail: RunDetail): string => {
     ${renderRecordWarnings(summary.recordWarnings)}
     <dl class="logs-preview-facts">
       <dt>Policy decision</dt><dd>${renderPolicy(detail.gateway.policy_result)}</dd>
-      <dt>Started</dt><dd>${e(formatDateTime(audit.started_at))}</dd>
+      <dt>Started</dt><dd>${clientTimeHtml(audit.started_at, { invalidText: String(audit.started_at) })}</dd>
       <dt>Duration</dt><dd>${e(formatDuration(audit.duration_ms))}</dd>
       <dt>Initiated by</dt><dd>${renderOrigin(audit.origin)}</dd>
     </dl>
@@ -4106,7 +4152,7 @@ const renderConfirmedChanges = (traces: readonly RunGatewayCallTraceEntry[]): st
       <div class="logs-affected-copy">
         <div class="logs-affected-title"><strong>${e(update.id)}</strong></div>
         <span class="logs-affected-reference">${e(update.owner.publisher)}/${e(update.owner.pack_slug)} · ${e(update.entity)}</span>
-        <span class="logs-affected-reference">Changed ${e(update.changed_fields.join(', '))} · ${e(formatDateTime(receipt.committed_at))}</span>
+        <span class="logs-affected-reference">Changed ${e(update.changed_fields.join(', '))} · ${e(formatStepTime(receipt.committed_at))}</span>
       </div>
       <a class="logs-affected-action" ${LOGS_ROUTE_LINK_ATTR}="records-update:${e(receipt.receipt_id)}"
         aria-label="Open record ${e(update.id)}"
@@ -4262,9 +4308,8 @@ const renderDetail = (
       </div>
       <dl class="logs-run-context">
         <div><dt>Initiated by</dt><dd>${renderOrigin(audit.origin)}</dd></div>
-        <div><dt>Started</dt><dd>${e(formatDateTime(audit.started_at))}</dd></div>
+        <div><dt>Started</dt><dd>${e(formatStepTime(audit.started_at))}</dd></div>
         <div><dt>Duration</dt><dd>${e(formatDuration(audit.duration_ms))}</dd></div>
-        <div><dt>Trigger source</dt><dd>${e(audit.trigger_source ?? 'Not recorded')}</dd></div>
       </dl>
       ${compareAction || keepAction || summaryHtml
         ? `<section class="logs-run-actions" aria-label="Run actions">${compareAction}${keepAction}${summaryHtml}</section>` : ''}
@@ -4279,6 +4324,7 @@ const renderDetail = (
               ${renderStatus(audit.status)}
               ${audit.error_category !== undefined ? renderErrorCategory(audit.error_category) : ''}
             </div>
+            <p class="logs-detail-row">Trigger source: ${e(audit.trigger_source ?? 'not recorded')}</p>
             ${audit.instance_id !== null ? `<p class="logs-detail-row">Instance: ${e(audit.instance_id)}</p>` : ''}
             ${audit.output_string !== undefined
               ? `<p ${LOGS_ROUTE_REDACTED_IO_ATTR}>Redacted output is recorded for this run.</p>`
@@ -4318,6 +4364,7 @@ const buildQuery = (
   if (filters.origin !== 'all') query.origin = [filters.origin];
   const recipeId = filters.recipe_id.trim();
   if (recipeId.length > 0) query.recipe_id = recipeId;
+  if (filters.contract_id !== undefined) query.contract_id = filters.contract_id;
   const range = TIME_RANGE_MS[filters.time_range];
   if (range !== undefined) query.since = now - range;
   if (cursor !== null) query.cursor = cursor;
@@ -4380,13 +4427,17 @@ export const bootstrapLogsRoute = (
     view === 'active'
       ? `${continuityNamespace}:last-history`
       : opts.initialRunId === undefined
-        ? listContinuityKey(opts.initialRecipeId ?? '')
+        ? listContinuityKey(opts.initialContractId === undefined
+          ? opts.initialRecipeId ?? '' : `contract:${opts.initialContractId}`)
         : runContinuityKey(opts.initialRunId),
   );
   let listRecipeScope = rememberedHistory?.filter?.recipeScope
     ?? opts.initialRecipeId ?? '';
+  let listContractScope = rememberedHistory?.filter === undefined
+    ? opts.initialContractId : rememberedHistory.filter.contractScope;
   let filters: RunsFilters = rememberedHistory?.filter === undefined
-    ? { ...defaultRunsFilters(), recipe_id: opts.initialRecipeId ?? '' }
+    ? { ...defaultRunsFilters(), recipe_id: opts.initialRecipeId ?? '',
+        ...(opts.initialContractId === undefined ? {} : { contract_id: opts.initialContractId }) }
     : { ...rememberedHistory.filter.draft };
   let appliedFilters: RunsFilters = rememberedHistory?.filter === undefined
     ? { ...filters } : { ...rememberedHistory.filter.applied };
@@ -4425,6 +4476,9 @@ export const bootstrapLogsRoute = (
     && runReviewWorkspaceHref(opts.workspaceReturn) !== undefined ? opts.workspaceReturn : undefined;
   const workspaceReturnRunId = workspaceReturn === undefined ? null : selectedRunId;
   const historyListAddress = () => {
+    if (listContractScope !== undefined) {
+      return hierarchicalAddress('logs', hierarchicalLevel(`contract:${listContractScope}`, 'contract', listContractScope));
+    }
     const recipeId = listRecipeScope.trim();
     return recipeId.length === 0 ? hierarchicalAddress('logs')
       : hierarchicalAddress('logs', hierarchicalLevel(`recipe:${recipeId}`, 'recipe', recipeId));
@@ -4557,6 +4611,16 @@ export const bootstrapLogsRoute = (
     return { id, label: match?.label ?? id };
   };
 
+  // "Run by": here while the page was opened on one contract's runs, or keeps that filter from before.
+  let contractNames: ReadonlyArray<{ readonly id: string; readonly name: string }> = [];
+  const contractName = (id: string | undefined): string | undefined => contractNames.find((one) => one.id === id)?.name;
+  const runByOptions = (): readonly { readonly id: string; readonly name: string }[] | null => {
+    const chosen = filters.contract_id ?? appliedFilters.contract_id;
+    if (chosen === undefined && opts.initialContractId === undefined) return null;
+    return chosen === undefined || contractNames.some((one) => one.id === chosen)
+      ? contractNames : [{ id: chosen, name: 'The one you came from' }, ...contractNames];
+  };
+
   const recipeSearch = (
     query: string,
   ): Promise<readonly RefPicker.RefPickerOption[]> =>
@@ -4568,7 +4632,8 @@ export const bootstrapLogsRoute = (
   const hasFilterDraft = (): boolean =>
     filters.status !== appliedFilters.status || filters.origin !== appliedFilters.origin
     || filters.recipe_id.trim() !== appliedFilters.recipe_id.trim()
-    || filters.time_range !== appliedFilters.time_range || Boolean(filters.kept_only) !== Boolean(appliedFilters.kept_only);
+    || filters.time_range !== appliedFilters.time_range || Boolean(filters.kept_only) !== Boolean(appliedFilters.kept_only)
+    || filters.contract_id !== appliedFilters.contract_id;
   const paintFilterDraft = (): void => {
     const notice = routeRoot.querySelector?.<HTMLElement>('[data-recued-logs-filter-draft]');
     if (notice) notice.hidden = !hasFilterDraft();
@@ -4633,6 +4698,7 @@ export const bootstrapLogsRoute = (
       filter: {
         draft: { ...filters }, applied: { ...appliedFilters },
         recipeScope: listRecipeScope,
+        ...(listContractScope === undefined ? {} : { contractScope: listContractScope }),
         advancedFiltersOpen: historyFiltersDisclosure()?.open ?? advancedFiltersOpen,
       },
       page: Math.max(1, loadedPages),
@@ -4641,7 +4707,8 @@ export const bootstrapLogsRoute = (
         && active.getAttribute(LOGS_ROUTE_RUN_ID_ATTR) === rowId ? PREVIEW_RUN_ACTION : undefined,
       scroll: readListScroll(opts.root),
     };
-    returnHistory = updateListContinuity(doc, listContinuityKey(listRecipeScope), snapshot);
+    returnHistory = updateListContinuity(doc, listContinuityKey(
+      listContractScope === undefined ? listRecipeScope : `contract:${listContractScope}`), snapshot);
     updateListContinuity(doc, `${continuityNamespace}:last-history`, snapshot);
     if (focusedId !== undefined) {
       updateListContinuity(doc, runContinuityKey(focusedId), snapshot);
@@ -4826,6 +4893,7 @@ export const bootstrapLogsRoute = (
       || focusedFilterKindRaw === 'origin'
       || focusedFilterKindRaw === 'time_range'
       || focusedFilterKindRaw === 'kept_only'
+      || focusedFilterKindRaw === 'contract_id'
         ? focusedFilterKindRaw
         : null;
     const focusedRecipePickerShell = activeElement?.closest?.(
@@ -5038,6 +5106,7 @@ export const bootstrapLogsRoute = (
           RECIPE_PICKER_CONFIG,
         ),
         loadingFeed || loadingMore, applyingFilters, clearingFilters, canKeepRuns, advancedFiltersOpen,
+        runByOptions(),
       )}
       <p class="logs-filter-draft" data-recued-logs-filter-draft${hasFilterDraft() ? '' : ' hidden'}>Filter edits are not applied. Choose Apply to update history.</p>
       </section>
@@ -5046,7 +5115,7 @@ export const bootstrapLogsRoute = (
           <div class="logs-history-head">
             <div class="logs-history-caption">
               <h2${compactHistory ? ' class="logs-sr-only"' : ''}>Run history</h2>
-              <p class="logs-history-count">${loadingFeed && runs.length === 0 ? 'Loading recorded runs…' : `${runs.length} loaded ${runs.length === 1 ? 'run' : 'runs'}${compactHistory ? '' : ' · newest first'}`}</p>
+              <p class="logs-history-count">${loadingFeed && runs.length === 0 ? 'Loading recorded runs…' : `${runs.length} loaded ${runs.length === 1 ? 'run' : 'runs'}${contractName(appliedFilters.contract_id) === undefined ? '' : ` by ${e(contractName(appliedFilters.contract_id)!)}`}${compactHistory ? '' : ' · newest first'}`}</p>
             </div>
             <div class="logs-history-actions">
               ${toolbarError === undefined ? '' : `<div class="logs-history-refresh-error">${renderHistoryError(toolbarError)}${LAST_LOADED_RUNS_NOTICE}</div>`}
@@ -5401,6 +5470,17 @@ export const bootstrapLogsRoute = (
     }
   };
 
+  const loadContractNames = async (): Promise<void> => {
+    if (opts.contractNamesCaller === undefined) return;
+    try {
+      const { contracts } = await opts.contractNamesCaller();
+      contractNames = contracts.map(({ contract_id, display_name }) => ({ id: contract_id, name: display_name.trim() || 'No name' }));
+      if (!disposed) render();
+    } catch {
+      // The list of runs is right without it; only the name is missing.
+    }
+  };
+
   const readHistoryPreview = async (row: RunFeedRow, retrying = false): Promise<void> => {
     const caller = opts.getCaller;
     if (disposed || caller === undefined) return;
@@ -5465,6 +5545,8 @@ export const bootstrapLogsRoute = (
       ));
       if (disposed || seq !== feedSeq) return;
       if (queryFilters.kept_only && response.can_keep_runs !== true) throw new Error('This server could not filter for kept runs.');
+      // An older server does not know the filter and answers with everyone's runs: say so, never show them as this one's.
+      if (queryFilters.contract_id !== response.contract_id) throw new Error('This server is too old to show who ran what. Update it, or press Clear filters to see all runs.');
       let pageCount = 1;
       let restoredRuns: ReadonlyArray<RunFeedRow> = response.runs;
       while (mode === 'replace' && pageCount < requestedPages && response.next_cursor !== undefined) {
@@ -6095,6 +6177,7 @@ export const bootstrapLogsRoute = (
       pendingDetailFocusRunId = null;
       filters = defaultRunsFilters();
       listRecipeScope = '';
+      listContractScope = undefined;
       recipePicker?.setValue(null);
       // Drop a recipe-only list address without remounting the route. An
       // exact run and its return context stay open while its history resets.
@@ -6178,6 +6261,9 @@ export const bootstrapLogsRoute = (
       filters = { ...filters, time_range: target.value as RunsTimeRange };
     } else if (kind === 'kept_only') {
       filters = { ...filters, kept_only: target.value === 'kept' };
+    } else if (kind === 'contract_id') {
+      const { contract_id: _contract, ...rest } = filters;
+      filters = target.value === '' ? rest : { ...rest, contract_id: target.value };
     }
     paintFilterDraft();
   };
@@ -6289,6 +6375,7 @@ export const bootstrapLogsRoute = (
           : Promise.resolve(),
         hasActiveSection ? loadActive() : Promise.resolve(),
         loadRecipeNames(),
+        loadContractNames(),
       ])
   ).then(() => {
     if (!disposed) focusInitialRunOutcome();

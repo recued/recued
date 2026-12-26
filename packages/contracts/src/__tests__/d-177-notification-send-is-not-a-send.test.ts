@@ -76,7 +76,7 @@ describe('the tier and the set, at their two declaration sites', () => {
     // The removal must not have widened into its neighbours.
     for (const slug of [
       'mail-send', 'mail-post', 'slack-post',
-      'notify-booking-visitor', 'connection-mcp-write', 'peer-ask',
+      'notify-booking-visitor', 'connection-mcp-write', 'peer-ask', 'mail-document-reminder-send',
     ]) {
       expect(isOutboundSendSlug(slug), slug).toBe(true);
     }

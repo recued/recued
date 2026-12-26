@@ -101,6 +101,8 @@ import {
   CONNECTIONS_ROUTE_CONTENT_ATTR,
   CONNECTIONS_ROUTE_ENROLL_HOST_ATTR,
 } from '../connections/bootstrap-connections-route.js';
+import { DISCOVERY_SURFACE_TAB_ATTR } from '../discover/discovery-surface.js';
+import { RECIPE_DIALOG_INSTALL_ATTR } from '../discover/recipe-install-dialog.js';
 import {
   createBrowserCredentialRotationTabConvergence,
   serverUpdateProgressStorageKey,
@@ -195,7 +197,8 @@ import {
   parseRouteFromHash,
   type WebclientHashSource,
 } from '../webclient-bootstrap.js';
-import { PACKS_DETAIL_PIN_ATTR } from '../settings/packs-panel.js';
+import { PACKS_DETAIL_PIN_ATTR, PACKS_ROW_INSTALL_BTN_ATTR } from '../settings/packs-panel.js';
+import { PACKS_DIALOG_INSTALL_BTN_ATTR } from '../settings/packs-install-dialog.js';
 import type { PackConnectionsCallers } from '../settings/pack-connections-controls.js';
 import { WEBCLIENT_POLISH_STYLES } from '../shell/webclient-polish-styles.js';
 import {
@@ -2108,6 +2111,166 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     await handle.dispose();
   });
 
+  // ⚠ The question stands in front of the connection the composition root makes (`withOwnRecipeQuestion`), so a page test,
+  // which hands the page its own callers, cannot see it gone.
+  it('an install that would replace a recipe of the owner\'s own asks them, and sends their answer', async () => {
+    const fixture = buildOpts();
+    const body = makeFakeElement('body');
+    const make = fixture.fakeDoc.createElement.bind(fixture.fakeDoc);
+    Object.assign(fixture.fakeDoc, {
+      body,
+      createElement: (tag: string) => Object.assign(make(tag), tag === 'dialog' ? { showModal: () => undefined, close: () => undefined } : {}),
+    });
+    fixture.hashSource.setHash('#packs/app-pack');
+    const handle = await bootstrapWebclient({ ...fixture.opts, ...PACK_APP_TEST_OPTIONS });
+    await openPackDetail(fixture, { slug: 'app-pack', recipes: [], installed: false });
+    const answered = new Set<string>();
+    const settle = async (): Promise<void> => { for (let i = 0; i < 8; i += 1) await flush(); };
+    const installs = () => fixture.transportControls.sendCalls()
+      .filter((call) => (call as { method?: unknown } | null)?.method === 'packs.install')
+      .map((call) => (call as { args: Record<string, unknown> }).args);
+
+    findChildByAttr(fixture.root, PACKS_ROW_INSTALL_BTN_ATTR)!.click();
+    await settle();
+    answerAllRpc(fixture.transportControls, 'packs.install_preview', {}, answered);
+    await settle();
+    findChildByAttr(fixture.root, PACKS_DIALOG_INSTALL_BTN_ATTR)!.click();
+    await settle();
+    answerAllRpc(fixture.transportControls, 'ai_automation.record_starts.preview', { automations: [] }, answered);
+    await settle();
+    answerAllRpc(fixture.transportControls, 'packs.install', { result: { ok: false, installed: [], rolled_back: [], failure: {
+      code: 'permission_denied', message: 'no', own_recipes: [{ recipe_id: 'deal-risk', name: 'Deal risk', pack_name: 'App Pack' }],
+    } } }, answered);
+    await settle();
+    expect(subtreeText(body)).toContain('Replace your recipe “Deal risk”?');
+    const replace = findChildByAttrValue(body, 'data-recued-record-starts-action', 'continue')!;
+    expect(replace.textContent).toBe('Replace');
+    replace.click();
+    await settle();
+    expect(installs()).toHaveLength(2);
+    expect(installs()[1]).toEqual({ ...installs()[0], replace_own_recipes: ['deal-risk'] });
+    await handle.dispose();
+  });
+
+  // The packs a recipe needs go in after its questions because the composition root puts them there (`withPacksFirst`): a page
+  // test, which hands the page its own callers, cannot see it gone. Cancel used to leave the packs installed. Nor can it
+  // see the page handed no preview of a pack by its name, without which this dialog brings none in, nor the owner's
+  // connections, nor what is left to connect.
+  it('a recipe from Discover asks before the packs it needs go in, and goes with the answer after them', async () => {
+    const recipe = { recipe_id: 'deal-risk', publisher_id: 'recued-core', name: 'Deal risk', version: 4, depends_on: ['recued-core.salesforce'] };
+    const pack = { manifest_version: 2, slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', version: 1, requires: ['install_bulk_pack'], recipes: [{ slug: 'list-deals', version: 1 }],
+      contents: [{ type: 'recipe', ref: 'recued-core.list-deals', version: 1 }, { type: 'composition', composition: {
+        schema_version: 1, slug: 'acme-deals', ingredients: [{ slug: 'acme-deals', kind: 'http', http: { base: 'https://api.acme.com', connection: 'acme' } }], operations: [],
+      } }],
+      connection_requirements: [{ vendor: 'acme', api_base: 'https://api.acme.com', auth: { type: 'bearer' } }] };
+    vi.stubGlobal('fetch', async (url: string) => new Response(JSON.stringify(
+      url.includes('/catalog/recipes.json') ? [recipe]
+        : url.includes('/catalog/search') ? { rows: [recipe], total: 1, totalPages: 1, page: 1, facets: {} } : [])));
+    const fixture = buildOpts();
+    const body = makeFakeElement('body');
+    const make = fixture.fakeDoc.createElement.bind(fixture.fakeDoc);
+    Object.assign(fixture.fakeDoc, {
+      body,
+      createElement: (tag: string) => Object.assign(make(tag), tag === 'dialog' ? { showModal: () => undefined, close: () => undefined } : {}),
+    });
+    fixture.hashSource.setHash('#recipes/install/deal-risk');
+    const handle = await bootstrapWebclient({ ...fixture.opts, ...PACK_APP_TEST_OPTIONS, enableConnectionsEnrollPanel: true });
+    const answered = new Set<string>();
+    const own_recipe = { name: 'Deal risk', copy_name: 'My version of Deal risk' };
+    /** Every answer the server has to give, until there is nothing left to ask it. */
+    const settle = async (): Promise<void> => {
+      for (let i = 0; i < 12; i += 1) {
+        await flush();
+        for (const [method, result] of Object.entries({
+          'recipe.list': { recipes: [] },
+          'packs.list': { packs: [{ slug: 'salesforce', publisher: 'recued-core', name: 'Salesforce', installed: false, requires: ['install_bulk_pack'] }] },
+          'packs.install_preview': { manifest: pack, resolved: true, will_enable: [{ publisher_id: 'recued-core', recipe_id: 'list-deals', name: 'List deals', grant_class: 'read_adapter', top_risk: 'read', operation_ids: [] }], hidden_count: 0 },
+          'collection.connection.list': { connections: [] },
+          'packs.connections.signins': { signins: [{ slot: 'acme', label: 'acme', connections: [], rows: [{ pack_slug: 'salesforce', pack_name: 'Salesforce', members: [], cells: {} }] }] },
+          'ai_automation.record_starts.preview': { automations: [] },
+          'recipe.install_preview': { failure: { code: 'own_recipe', message: 'no', own_recipe } },
+          'packs.installBySlug': { result: { ok: true, installed: [], rolled_back: [] } },
+          'recipe.installBySlug': { result: { ok: true, recipe_id: 'deal-risk', version: 4 } },
+        })) answerAllRpc(fixture.transportControls, method, result, answered);
+      }
+    };
+    /** The installs sent, in order. */
+    const sent = () => fixture.transportControls.sendCalls()
+      .map((call) => call as { method?: string; args?: { slug?: string; own_recipe?: string; install_scope?: { access: string } } })
+      .filter(({ method }) => method === 'packs.installBySlug' || method === 'recipe.installBySlug')
+      .map(({ args }) => [args!.slug, args!.own_recipe ?? args!.install_scope?.access]);
+    const answer = async (action: string): Promise<void> => {
+      expect(subtreeText(body)).toContain('Replace your version of “Deal risk”?');
+      findChildByAttrValue(body, 'data-recued-record-starts-action', action)!.click();
+      await settle();
+    };
+    try {
+      await settle();
+      const install = () => findChildByAttr(fixture.root, RECIPE_DIALOG_INSTALL_ATTR);
+      expect(fixture.transportControls.sendCalls().filter((call) => (call as { method?: string }).method === 'packs.install_preview')
+        .map((call) => (call as { args?: unknown }).args)).toEqual([{ slug: 'salesforce' }]);
+      expect(subtreeText(fixture.root)).toContain('No Acme connection is set up yet.');
+      install()!.click();
+      await settle();
+      await answer('cancel');
+      expect(sent()).toEqual([]);
+
+      install()!.click();
+      await settle();
+      expect(sent()).toEqual([]);
+      await answer('continue');
+      expect(sent()).toEqual([['salesforce', 'read'], ['deal-risk', 'copy']]);
+      expect(install()).toBeNull();
+      expect(subtreeText(fixture.root)).toContain('Connect Acme before you use it.');
+    } finally {
+      vi.unstubAllGlobals();
+      await handle.dispose();
+    }
+  });
+
+  it('a connection form opened from a pack that the server\'s list doesn\'t describe reads the pack', async () => {
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#connections/others/enroll/acme/pack/deals/acme');
+    const handle = await bootstrapWebclient({ ...fixture.opts, ...PACK_APP_TEST_OPTIONS, enableConnectionsEnrollPanel: true });
+    const answered = new Set<string>();
+    try {
+      for (let i = 0; i < 12; i += 1) {
+        await flush();
+        answerAllRpc(fixture.transportControls, 'collection.connection.list', { connections: [] }, answered);
+        answerAllRpc(fixture.transportControls, 'packs.list', { packs: [], installed_versions: [{ slug: 'deals', version: 1 }] }, answered);
+      }
+      expect(fixture.transportControls.sendCalls().filter((call) => (call as { method?: string }).method === 'packs.resolveBySlug')
+        .map((call) => (call as { args?: unknown }).args)).toEqual([{ slug: 'deals' }]);
+    } finally {
+      await handle.dispose();
+    }
+  });
+
+  // A recipe installed in Discover, and the copy an update keeps of the owner's, were not on the Installed list until Refresh.
+  it('coming back to Installed from Discover reads the recipes again', async () => {
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#recipes');
+    const handle = await bootstrapWebclient({ ...fixture.opts, ...PACK_APP_TEST_OPTIONS });
+    const settle = async (): Promise<void> => { for (let i = 0; i < 8; i += 1) await flush(); };
+    const answered = new Set<string>();
+    const reads = () => fixture.transportControls.sendCalls()
+      .filter((call) => (call as { method?: unknown } | null)?.method === 'recipe.list').length;
+    const show = async (tab: 'installed' | 'discover'): Promise<number> => {
+      const before = reads();
+      findChildByAttrValue(fixture.root, DISCOVERY_SURFACE_TAB_ATTR, tab)!.click();
+      await settle();
+      answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [] }, answered);
+      await settle();
+      return reads() - before;
+    };
+    await settle();
+    answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [] }, answered);
+    await settle();
+    await show('discover');
+    expect(await show('installed')).toBe(1);
+    await handle.dispose();
+  });
+
   /** ⛔⛔ THE SEAT MUST STAY LIT ONCE PRESSED. Its address is `#packs/<slug>`
    *  and the packs route immediately canonicalizes to `#packs/<slug>/use/<view>`
    *  — three segments, which the exact-tail matcher does not match. Without
@@ -3238,6 +3401,7 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     expect(overviewCall).toBeDefined();
     expect(typeof overviewCall?.request_id).toBe('string');
     const overview: SellerOverview = {
+      supports_settings_compare: true,
       settings: {
         default_grace_hours: 72,
         sender_mail_instance_id: null,
@@ -3306,6 +3470,12 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     ) as { args?: unknown } | undefined;
     expect(settingsCall).toBeDefined();
     expect(settingsCall?.args).toEqual({
+      expected: {
+        default_grace_hours: 72,
+        sender_mail_instance_id: null,
+        status_policy_json: {},
+        email_policy_json: {},
+      },
       default_grace_hours: 24,
       sender_mail_instance_id: 'mail-primary',
       status_policy_json: { past_due: 'grace' },
@@ -3672,6 +3842,7 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     });
     await flush();
 
+    findChildByAttr(fixture.root, 'data-recued-seller-delivery-done')!.click();
     const sourceStatus = findChildByAttrValue(
       fixture.root,
       SELLER_CUSTOMER_LIFECYCLE_FIELD_ATTR,
@@ -5660,7 +5831,7 @@ describe('Data accepted response → manual automation run', () => {
     });
     const runModal = dataRoot!.parentRef?.childList.at(-1);
     expect(runModal).not.toBe(dataRoot);
-    expect(runModal?.innerHTML).toContain('Context JSON (prefilled)');
+    expect(runModal?.innerHTML).toContain('What it was opened with, as JSON');
     runModal?.fireAttributeClick({
       [RunModal.RUN_MODAL_ACTION_ATTR]: 'confirm-run',
     });
@@ -6268,6 +6439,7 @@ const openPackDetail = async (
     readonly slug: string;
     readonly recipes: ReadonlyArray<Record<string, unknown>>;
     readonly pinnedApps?: readonly string[];
+    readonly installed?: false;
   },
 ): Promise<void> => {
   const answered = new Set<string>();
@@ -6297,7 +6469,7 @@ const openPackDetail = async (
           description: manifest.description,
           version: manifest.version,
           pre_install: false,
-          installed: true,
+          installed: spec.installed ?? true,
           requires: [...manifest.requires],
           recipe_count: manifest.recipes.length,
           recipe_refs: manifest.recipes.map((r) => ({ slug: r.slug, version: r.version })),
@@ -7258,11 +7430,9 @@ describe('bootstrapWebclient: Account server profiles', () => {
     const beforeClick = fixture.transportControls.sendCalls().length;
     actionButton?.click();
     await flush();
-    // An update asks once: the first click turns the button into "Confirm update".
-    if (operation === 'update') {
-      findChildByAttr(fixture.root, buttonAttr)?.click();
-      await flush();
-    }
+    // Both operations open a review before sending a restart request.
+    findChildByAttr(fixture.root, buttonAttr)?.click();
+    await flush();
 
     const actionCalls = fixture.transportControls.sendCalls().slice(beforeClick).filter(
       (message): message is {
@@ -15567,21 +15737,27 @@ describe('D-209 — a dish save that moved a webhook door is told, whichever scr
     fixture.hashSource.setHash('#automation');
     for (let i = 0; i < 4; i += 1) await flush();
 
-    // The route settles its reads together: the dishes, and every other read
-    // refused (it tolerates each one failing).
     const answered = new Set<string>();
-    answerAllRpc(fixture.transportControls, 'dishes.list', { dishes: [MAIN_DISH], last_runs: {} }, answered);
-    for (const call of fixture.transportControls.sendCalls().slice(before)) {
-      const row = call as { type?: unknown; request_id?: unknown };
-      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
-      answered.add(row.request_id);
-      fixture.transportControls.fireMessage({
-        type: 'rpc_result',
-        request_id: row.request_id,
-        error: { code: 'unavailable', message: 'not part of this test' },
-      });
-    }
-    for (let i = 0; i < 8; i += 1) await flush();
+    const reply = async (review = false) => {
+      answerAllRpc(fixture.transportControls, 'dishes.list', { dishes: [MAIN_DISH], last_runs: {},
+        ...(review && { review: { dish_id: 'dsh_main', action: 'pause', revision: 'before', schedules: [], triggers: [], resume_at: {} } }),
+      }, answered);
+      answerAllRpc(fixture.transportControls, 'schedules.list', { schedules: [] }, answered);
+      answerAllRpc(fixture.transportControls, 'triggers.list', { triggers: [] }, answered);
+      answerAllRpc(fixture.transportControls, 'auto_run.list', { entries: [] }, answered);
+      for (const call of fixture.transportControls.sendCalls().slice(before)) {
+        const row = call as { type?: unknown; request_id?: unknown };
+        if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+        answered.add(row.request_id);
+        fixture.transportControls.fireMessage({
+          type: 'rpc_result',
+          request_id: row.request_id,
+          error: { code: 'unavailable', message: 'not part of this test' },
+        });
+      }
+      for (let i = 0; i < 8; i += 1) await flush();
+    };
+    await reply();
 
     const routeRoot = findChildByAttr(fixture.root, 'data-recued-automation-route');
     expect(routeRoot).not.toBeNull();
@@ -15590,9 +15766,18 @@ describe('D-209 — a dish save that moved a webhook door is told, whichever scr
       'data-rule-id': 'dsh_main',
     });
     for (let i = 0; i < 4; i += 1) await flush();
+    expect(fixture.transportControls.sendCalls()).toContainEqual(expect.objectContaining({
+      method: 'dishes.list', args: { review: { dish_id: 'dsh_main', action: 'pause' } },
+    }));
+    await reply(true);
+    routeRoot!.fireAttributeClick({
+      'data-recued-automation-action': 'review-confirm:dish',
+      'data-rule-id': 'dsh_main',
+    });
+    await flush();
     const update = fixture.transportControls.sendCalls().find((call) =>
       (call as { method?: unknown })?.method === 'dishes.update') as { args?: unknown } | undefined;
-    expect(update?.args).toEqual({ dish_id: 'dsh_main', enabled: false });
+    expect(update?.args).toEqual({ dish_id: 'dsh_main', enabled: false, expected_starts_revision: 'before' });
 
     answerAllRpc(fixture.transportControls, 'dishes.update', {
       dish: { ...MAIN_DISH, enabled: false },

@@ -103,32 +103,47 @@ describe('a value that is not a date is not 1970', () => {
     expect(date_diff({ from: 'now', to: 'now', unit: 'days' }, ctx)).toBe(0);
   });
 
-  it('RATCHET: every `new Date(` in date.ts sits behind the shared decider', () => {
+  it('reads a date as .NET writes it in JSON, which is how Xero sends every one', () => {
+    // An unread date is quiet: `is_past` answered null, so with Xero no invoice was ever overdue.
+    const at = Date.UTC(2018, 11, 30);
+    for (const sent of [`/Date(${at}+0000)/`, `/Date(${at})/`, `/Date(${at}-0500)/`, ` /Date(${at}+0000)/ `]) {
+      expect(date_parse({ input: sent }, ctx), sent).toBe(at);
+      // The number is the instant, so neither the owner's zone nor a demand for an offset changes it.
+      expect(date_parse({ input: sent, time_zone: 'Asia/Tokyo' }, ctx), sent).toBe(at);
+      expect(date_parse({ input: sent, require_offset: true }, ctx), sent).toBe(at);
+      expect(date_format({ date: sent, format: 'YYYY-MM-DD', time_zone: 'UTC' }, ctx), sent).toBe('2018-12-30');
+      expect(is_past({ date: sent }, ctx), sent).toBe(true);
+      expect(date_add({ date: sent, amount: 1, unit: 'days' }, ctx), sent).toBe('2018-12-31T00:00:00.000Z');
+      expect(date_diff({ from: sent, to: '2019-01-02', unit: 'days' }, ctx), sent).toBe(3);
+    }
+    expect(date_parse({ input: '/Date(-86400000+0000)/' }, ctx)).toBe(-86_400_000);
+    for (const no of ['/Date()/', '/Date(x)/', '/Date(1e3)/', 'Date(5)', '/Date(9999999999999999)/', '/Date(5)/ later']) {
+      expect(date_parse({ input: no, time_zone: 'UTC' }, ctx), no).toBeNull();
+      expect(is_past({ date: no }, ctx), no).toBeNull();
+    }
+  });
+
+  it('RATCHET: a caller\'s value becomes a date in one place in date.ts, behind the shared decider', () => {
     // ⚠ A fourth sibling would reintroduce this exactly as the third did. The
     //   file is small enough that the check is a read, not a parse.
     const src = readFileSync(
       fileURLToPath(new URL('../date.ts', import.meta.url)),
       'utf8',
     );
-    const constructions = [...src.matchAll(/new Date\(/g)];
-    expect(constructions.length, 'the scan found no `new Date(` at all').toBeGreaterThan(2);
-    // Each construction that takes a CALLER value must be preceded, within its
-    // function, by the shared decider. `new Date(d.getTime() + ms)` and
-    // `new Date(ms)` build from an already-validated number and are exempt.
-    const callerFed = [...src.matchAll(/new Date\((p\.\w+|raw|v) as string\)|new Date\((p\.\w+|raw|v)\)/g)];
-    expect(callerFed.length, 'no caller-fed `new Date(` found — the scan broke')
-      .toBeGreaterThanOrEqual(3);
+    expect([...src.matchAll(/new Date\(/g)].length, 'the scan found no `new Date(` at all').toBeGreaterThan(2);
+    // `new Date(d.getTime() + ms)` and `new Date(ms)` build from an already-validated number and are exempt.
+    const callerFed = [...src.matchAll(/new Date\((?:p\.\w+|raw|v)(?: as \w+)?\)|dateTextMs\(/g)].map((match) => match.index);
+    // Two in `instantIn` (text, and anything else); one in `parseInstantWithOffset`; one in `event_when`'s `instantOf`,
+    // which takes numbers and text only.
+    expect(callerFed.length, 'another place reads a caller\'s date: make it use `instantIn`').toBe(4);
+    const reader = src.indexOf('const instantIn =');
+    const end = src.indexOf('\n};', reader);
+    const inReader = callerFed.filter((at) => at > reader && at < end);
+    expect(inReader).toHaveLength(2);
+    const decider = src.indexOf('if (isNonDateValue(v)) return null;', reader);
+    expect(decider).toBeGreaterThan(reader);
+    for (const at of inReader) expect(at).toBeGreaterThan(decider);
     expect(src, 'the shared decider is gone').toContain('const isNonDateValue =');
-    // ⚠ CALL SITES ONLY — the declaration reads `isNonDateValue = (`, so it does
-    //   NOT match this pattern. The first cut of this assertion added one for it
-    //   and failed on the correct code, which is the whole reason to assert a
-    //   number you can derive rather than one you counted by hand.
-    const guards = [...src.matchAll(/isNonDateValue\(/g)];
-    expect(
-      guards.length,
-      `${callerFed.length} caller-fed \`new Date(\` but only ${guards.length} guarded — `
-        + 'a fourth date path was added without the decider',
-    ).toBeGreaterThanOrEqual(callerFed.length);
   });
 
   it('a bad `unit` is null, not NaN and not a RangeError', () => {

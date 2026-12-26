@@ -63,6 +63,24 @@ test('given to the automation at its start, for one person, and taken back on it
   } finally { f.dispose(); }
 });
 
+test('each choice stands to the left of its own words, and what it does stands under them', async ({ page }) => {
+  const f = await open(page, 'Front desk');
+  try {
+    await expect(ui(page).getByRole('checkbox', { name: /^Let Front desk follow it up/ })).toBeVisible();
+    const choices = await ui(page).locator('label:has(input[type="checkbox"])').evaluateAll(labels => labels.map(label => {
+      const box = label.querySelector('input')!.getBoundingClientRect();
+      const words = [...label.childNodes].find(node => node.nodeType === Node.TEXT_NODE)!;
+      const range = document.createRange(); range.selectNodeContents(words);
+      const line = range.getClientRects()[0]!; const hint = label.querySelector('small')?.getBoundingClientRect();
+      return { words: words.textContent, atTheLeft: Math.abs(box.left - label.getBoundingClientRect().left) < 1,
+        besideTheWords: box.right < line.left && line.left - box.right < 16 && box.top >= line.top && box.bottom <= line.bottom,
+        hintUnderTheWords: !hint || Math.abs(hint.left - line.left) < 1 && hint.top >= line.bottom - 1 };
+    }));
+    expect(choices).toEqual(['Notify me when a reply arrives', 'Prepare a reply in Chat when they reply', 'Let Front desk follow it up']
+      .map(words => ({ words, atTheLeft: true, besideTheWords: true, hintUnderTheWords: true })));
+  } finally { f.dispose(); }
+});
+
 test('where no AI automation would follow it up, the choice is not offered', async ({ page }) => {
   const f = await open(page);
   try {

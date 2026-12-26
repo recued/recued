@@ -14,7 +14,7 @@ export interface LocalRecoveryFixture {
 declare global { interface Window { __localRecovery: LocalRecoveryFixture } }
 export const atomic = (page: Page) => page.locator('[data-local-change-sets-route]');
 export const undo = (page: Page) => page.locator('[data-local-update-undo]').first();
-export const atomicApprove = (page: Page) => atomic(page).getByRole('button', { name: 'Approve changes together', exact: true });
+export const atomicApprove = (page: Page) => atomic(page).getByRole('button', { name: 'Say yes and make them all', exact: true });
 export const atomicRefresh = (page: Page) => atomic(page).getByRole('button', { name: 'Refresh', exact: true });
 export const openLocalRecovery = async (page: Page, options: {
   surface?: 'atomic' | 'approvals' | 'chat' | 'runs' | 'line' | 'migration'; held?: string[]; profiles?: boolean;
@@ -46,7 +46,7 @@ export const openLocalRecovery = async (page: Page, options: {
         : `&local_changes=direct#approvals/local-changes/${ATOMIC_SET}`;
   await page.goto(`${HARNESS_URL}?settle_reads=1&review_clock=browser${options.profiles ? '&server_profiles=multiple' : ''}${address}`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  if (options.surface === 'migration') await expect(page.getByRole('button', { name: 'Review as one atomic change set', exact: true })).toBeVisible();
+  if (options.surface === 'migration') await expect(page.getByRole('button', { name: 'Make these changes now, together…', exact: true })).toBeVisible();
   else if (options.surface && options.surface !== 'atomic') await expect(undo(page).getByRole('button', { name: 'Review undo', exact: true })).toBeVisible();
   else if (!options.held?.includes('local_changes.get')) await expect(atomicApprove(page)).toBeVisible();
 };

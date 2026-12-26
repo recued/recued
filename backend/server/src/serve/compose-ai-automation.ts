@@ -17,6 +17,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
+  isFreePoolSource,
   AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, aiAutomationUsesModel,
   AI_AUTOMATION_VARIABLE_WORDS, aiAutomationAddressOf, aiAutomationLeadLine, chatMailReplyDraftOf, MAIL_DRAFT_SOURCE_MAX, recipeAiAutomationWorks,
   SALES_VARIABLES, SUPPORT_DRAFT_VARIABLES, SUPPORT_VARIABLES, TENANT_REQUEST_VARIABLES, type ChatMailReplyDraft, type ChatPlanWithdrawal, type CollectionRecord, type Dish, type EventTrigger, type IngredientManifest,
@@ -33,10 +34,12 @@ import { createAiAutomationNotifyHolds, type AiAutomationNotifyHoldsDeps } from 
 import { defaultQuietHoursPolicy, resolveServerTimeZone, shouldSuppressForQuietHours } from '@recued/contracts';
 import type { NotifyFirstTiming } from '@recued/contracts';
 // D-410 slice 10, part 4 — whether an automation's Auto is on, read live from its dish.
-import { aiAutomationAutoOn, switchedOverAiAutomation } from '@recued/contracts';
+import { aiAutomationAutoOn, caseAlertLabel, switchedOverAiAutomation } from '@recued/contracts';
 // D-410 slice 12e, its second part — a tenant's repair, told to the owner (ruling 32), and Rental Book as its case reads it.
 import { aiAutomationTenantRepairNotice } from '@recued/contracts';
-import { rentalBookTenancies, type AiAutomationRentBook, type AiAutomationTenancies } from '../ai-automation/tenant-requests.js';
+import {
+  RENTAL_BOOK_CURRENCY_KEY, rentalBookTenancies, type AiAutomationRentBook, type AiAutomationTenancies,
+} from '../ai-automation/tenant-requests.js';
 // D-410 slice 12e, its third part — asking the contractor, and the day told to the tenant (ruling 34).
 import { AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, bookingLocalDay } from '@recued/contracts';
 // D-410 slice 12e, its fourth part — rent: its reminders asked of the owner, and swept (ruling 34).
@@ -54,7 +57,7 @@ import type { PublicAddressService } from '../public-address.js';
 import { countOwnerSettings } from '../owner-settings-count.js';
 import type { ContractStore } from '../storage/contract-store.js';
 import {
-  createAiAutomationService, type AiAutomationCaseNotice, type AiAutomationDish, type AiAutomationLeadAsk, type AiAutomationMailTaken,
+  createAiAutomationService, type AiAutomationCaseNotice, type AiAutomationDish, type AiAutomationLeadAsk, type AiAutomationMailTaken, type AiAutomationUnworkedEmail,
   type AiAutomationService, type AiAutomationServiceDeps,
   // D-410 part 5d, step 4d — a paid-documents automation's What it does readers.
   type AiAutomationPaidDocumentsWhatReaders,
@@ -105,9 +108,9 @@ import {
 } from '../ai-automation/comments.js';
 import { createDiscordComments, createDiscordCommentReads, type DiscordCommentInputs } from '../ai-automation/discord-comments.js';
 import {
-  caseCommentRunSettled, commentReplyTargetOf, DISCORD_COMMENT_REPLY, YOUTUBE_COMMENT_REPLY, type PendingCommentReply,
+  caseCommentRunSettled, commentReplyTargetOf, commentsLeftOpen, DISCORD_COMMENT_REPLY, YOUTUBE_COMMENT_REPLY, type PendingCommentReply,
 } from '../ai-automation/case-comment.js';
-import { AI_AUTOMATION_COMMENT_CHAT_TITLE, createAiAutomationCommentWork } from '../ai-automation/comment-work.js';
+import { createAiAutomationCommentWork } from '../ai-automation/comment-work.js';
 import { caseLookupConnection } from '../ai-automation/case-lookup.js';
 import { bundledPackManifestOf, catalogSlotsFrom } from '../pack-connection-slots.js';
 import { bindingsForCatalogs } from '../storage/connection-catalog-binding-store.js';
@@ -118,15 +121,17 @@ import { AI_AUTOMATION_DRAFT_READING_MANIFEST } from '../ai-automation/draft-rea
 import { startAiAutomationCommentTurn, startAiAutomationTurn } from '../ai-automation/turn-start.js';
 import { HIRING_MANIFEST, createCandidateLookup } from '../ai-automation/hiring.js';
 import {
-  MAIL_SENDER_CHECK_FIELD, storedReplyTo, storedSenderCheck, type MailCollection, type MailSendInput, type MailSendResult,
+  MAIL_SENDER_CHECK_FIELD, mailSentByOwner, storedReplyTo, storedSenderCheck, type MailCollection, type MailSendInput, type MailSendResult,
 } from '../collections/mail/mail-collection.js';
+import { mailReplyParentId } from '../collections/mail/provider.js';
 import { storedReplyAutomation } from '../collections/mail/reply-automation.js';
 import type { CollectionRegistry } from '../collections/registry.js';
 // D-410 slice 7, part 4 — a paid document's template, by its saved file, for what its send is learned as.
 import type { InboundFileCollection } from '../collections/file/inbound-file-collection.js';
-import type { AiAutomationTemplateAtom } from '@recued/contracts';
+import { EMAIL_AUTOMATION_RECIPE_ID, type AiAutomationInbox, type AiAutomationTemplateAtom } from '@recued/contracts';
 import type { RecipeStore } from '../recipe-store.js';
 import { aiPausedUntil, isAiPaused } from '../housekeeping/trust-store.js';
+import { suggestTemplate, TEMPLATE_MANIFEST } from '../ai-automation/suggest-template.js';
 import { mailFactAiCallThrough, readMailFactAiEmail } from '../mail-facts/ai-pass.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
@@ -134,11 +139,32 @@ import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { heldCallOpLabel } from '../trigger-preapproval-ops.js';
 import type { AppContext } from './compose-app-context.js';
 
+import type { CollectionContext } from './compose-collection-context.js';
+
+/** Switching on a guided job requires the installed mail recipe and the exact account the owner reviewed. */
+export const emailInboxReady = (
+  recipes: Pick<RecipeStore, 'get' | 'getStored'>,
+  collection: Pick<CollectionContext, 'mailStack' | 'collectionRegistry'>,
+  inbox: AiAutomationInbox,
+): boolean => {
+  const recipe = recipes.get(EMAIL_AUTOMATION_RECIPE_ID);
+  const events = recipe?.event_triggers;
+  const instances = collection.mailStack?.instances;
+  const account = instances?.get('mail', inbox.slug);
+  const mailbox = collection.collectionRegistry.get('mail', inbox.slug) as MailCollection | undefined;
+  return recipes.getStored(EMAIL_AUTOMATION_RECIPE_ID)?.publisher_id === 'recued-core'
+    && recipeAiAutomationWorks(recipe) === 'mail' && events?.length === 1 && events[0]?.event === 'data.mail.**.created'
+    && account != null && account.auth_state !== 'expired' && account.auth_state !== 'unauthorized'
+    && mailbox?.receiveCapable === true && mailbox.sendCapable
+    && instances?.getIncarnation?.('mail', inbox.slug) === inbox.receive_incarnation;
+};
+
 export interface ComposeAiAutomationInput {
+  readonly protectedTime?: import('../ai-automation/protected-time.js').ProtectedTime;
   readonly db: Database.Database;
   readonly app: Pick<AppContext,
     | 'keys' | 'chatDeps' | 'cacheBlobs' | 'privateAiCall' | 'privateAiCallForSession' | 'contactStoreRef' | 'userMemoryStore' | 'serverState'
-    | 'warehouseBus' | 'bindAiAutomation' | 'resolveLlmConfig' | 'onChatRunSettled'>;
+    | 'warehouseBus' | 'bindAiAutomation' | 'resolveLlmConfig' | 'onChatRunSettled' | 'goalsRef'>;
   readonly registry: Pick<CollectionRegistry, 'list'>;
   /** D-410 ruling 28 — each IMAP mailbox's pinned checker: one unpinned is named on What it does, and the pin's own email
    *  is the owner's, which no automation answers. Absent ⇒ none is pinned. */
@@ -258,6 +284,7 @@ export interface ComposeAiAutomationInput {
    *  its cases on (`aiAutomationInvoiceRemindersInputs`), and the owner's asks its reminders ask in. Absent: no invoice
    *  opens a case, and a getting-paid case's timer waits. */
   readonly invoiceReminders?: {
+    readonly claims?: import('../ai-automation/invoice-claims.js').InvoiceClaims;
     readonly books: InvoiceRemindersBooks;
     readonly block: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'>;
     /** The pause holding an automation, in words: Pause AI or its own. Absent: its own, as its settings say. */
@@ -368,6 +395,23 @@ export const aiAutomationUnratedNotice = (count: number, name?: string): Notific
     + `${name !== undefined ? ` “${name}”` : ''} uses, so ${count === 1 ? 'it was' : 'they were'} handled as Critical. `
     + `Check the model ${name !== undefined ? 'it' : 'the automation'} is set to use.`,
 });
+
+/** 2026-12-25 — the owner's notice that emails their automation took have no reply, since Recued could not start work on
+ *  them: which, by their subjects, at most five. */
+export const aiAutomationUnworkedNotice = (emails: ReadonlyArray<{ readonly subject?: string }>, name?: string): NotificationMessage => {
+  const automation = `Your AI automation${name !== undefined ? ` “${name}”` : ''}`;
+  if (emails.length === 1) {
+    const { subject } = emails[0]!;
+    return { title: 'AI automation: an email has no reply',
+      text: `${automation} could not start work on ${subject === undefined ? 'an email' : `“${subject}”`}, so it has no reply. It is yours to answer.` };
+  }
+  const named = emails.flatMap(({ subject }) => subject === undefined ? [] : [`- “${subject}”`]);
+  const shown = named.slice(0, 5);
+  const more = emails.length - shown.length;
+  return { title: 'AI automation: emails have no reply',
+    text: [`${automation} could not start work on ${emails.length} emails, so they have no reply. They are yours to answer${shown.length > 0 ? ':' : '.'}`,
+      ...shown, ...(shown.length > 0 && more > 0 ? [`and ${more} more`] : [])].join('\n') };
+};
 
 /** D-410 slice 4b — what a notice carries besides its message, as the notification block takes it: the history row the
  *  producer kept, and the place the app opens. */
@@ -597,6 +641,7 @@ const messageAtOf = (dayMessage: Pick<ScheduledSituations, 'messageNextAt'>) =>
  *  records or the asks, nothing. The composed tests' server takes it too (`mail-facts-live-server.ts`), and slice 12b's
  *  live drive works an invoice through it. */
 export const aiAutomationInvoiceRemindersInputs = (input: {
+  readonly claims?: import('../ai-automation/invoice-claims.js').InvoiceClaims;
   readonly records: Pick<RecordsStore, 'getNamespaceState' | 'ownerSearch' | 'ownerGet'> | undefined;
   readonly block: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'> | undefined;
   /** The server's execute deps, read when used: the pause they hold. */
@@ -606,7 +651,7 @@ export const aiAutomationInvoiceRemindersInputs = (input: {
   if (records === undefined || block === undefined) return {};
   return {
     invoiceReminders: {
-      books: invoiceBookBooks(records), block,
+      books: invoiceBookBooks(records), block, ...(input.claims && {claims:input.claims}),
       paused: (automation_id) => executeDeps().aiAutomationPaused?.(automation_id),
     },
   };
@@ -616,17 +661,19 @@ export const aiAutomationInvoiceRemindersInputs = (input: {
  *  tenancies, read from the owner's records as getting paid reads Invoice Book's invoices. Without the records, none.
  *  The composed tests' server takes it too (`mail-facts-live-server.ts`). Its third part — and the owner's asks, held
  *  by the pause that holds a run of the automation: without them, no contractor is emailed. Its fourth part — and the
- *  live contracts whose rent is chased, from the same reader: without the asks, none is reminded. */
+ *  live contracts whose rent is chased, from the same reader: without the asks, none is reminded. 2026-12-24 — and the
+ *  currency Rental Book keeps for the whole pack, from the shared store its workflows keep it in. */
 export const aiAutomationTenantRequestsInputs = (input: {
   readonly records: Pick<RecordsStore, 'getNamespaceState' | 'ownerSearch' | 'ownerGet'> | undefined;
   readonly block?: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'> | undefined;
-  /** The server's execute deps, read when used: the pause they hold. */
-  readonly executeDeps?: () => Pick<Parameters<typeof handleExecute>[0], 'aiAutomationPaused'>;
+  /** The server's execute deps, read when used: the pause they hold, and the shared store. */
+  readonly executeDeps?: () => Pick<Parameters<typeof handleExecute>[0], 'aiAutomationPaused' | 'sharedStore'>;
 }): Pick<ComposeAiAutomationInput, 'tenantRequests'> => {
   const { records, block, executeDeps } = input;
   if (records === undefined) return {};
   // Its fourth part — the same reader gives rent its live contracts.
-  const book = rentalBookTenancies(records);
+  const book = rentalBookTenancies(records, async () =>
+    (await executeDeps?.().sharedStore?.read(RENTAL_BOOK_CURRENCY_KEY))?.value);
   return {
     tenantRequests: {
       tenancies: book, rent: book,
@@ -959,6 +1006,16 @@ const SURFACED_WHOSE = {
   closed: '',
 } as const;
 
+/** 2026-12-24 — why a tenant's email was worked as a stranger's, and what the owner can do about it. The mailbox's page
+ *  said only that each reply asks, so the owner of a dripping tap read "your notes do not cover what the customer asks". */
+const unconfirmedTenantLine = (tenant: NonNullable<AiAutomationCaseNotice['unconfirmed_tenant']>): string => {
+  const whose = `It came from the address of ${tenant.name === undefined ? 'one of your tenants' : `your tenant ${tenant.name}`}`;
+  return tenant.unpinned === true
+    ? `${whose}, but this mailbox's sender check is not pinned. Recued could not confirm the sender, so it was handled as a`
+      + ' stranger\'s. Pin the check in Connections → Mail, on the mailbox\'s page.'
+    : `${whose}, but Recued could not confirm the sender, so it was handled as a stranger's.`;
+};
+
 export const aiAutomationCaseNotice = (notice: AiAutomationCaseNotice): NotificationMessage => {
   // §8 — the email that surfaced the case, or made it a lead, also made it Critical: that comes first, with why.
   const critical = notice.critical_because !== undefined
@@ -994,14 +1051,17 @@ export const aiAutomationCaseNotice = (notice: AiAutomationCaseNotice): Notifica
   // The owner's words for what it read (§7.1), shared with the case's header; a yes-or-no reading is not shown here.
   const read = Object.entries(notice.variables ?? {})
     .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && TEXT_VARIABLES.has(entry[0]))
-    .map(([name, value]) => `${AI_AUTOMATION_VARIABLE_WORDS[name]}: ${value}`);
+    // A sentence read whole ends as its writer ended it: one full stop follows the last, and none stands before a "; ".
+    .map(([name, value]) => `${AI_AUTOMATION_VARIABLE_WORDS[name]}: ${value.trim().replace(/[\s.]+$/u, '')}`);
+  const tenant = notice.unconfirmed_tenant === undefined ? [] : [unconfirmedTenantLine(notice.unconfirmed_tenant)];
   const text = notice.kind === 'surfaced'
     ? [
       ...critical,
       `“${notice.title}” needs you: ${notice.because}.${SURFACED_WHOSE[notice.not_handed_over ?? 'handed_over']}`,
-      ...(read.length > 0 ? [`What it read: ${read.join('; ')}.`] : []),
+      ...(read.length > 0 ? [`What it read: ${read.join('; ')}${/[?!…]$/u.test(read.at(-1)!) ? '' : '.'}`] : []),
+      ...tenant,
     ].join('\n')
-    : `“${notice.title}” is a Critical case: ${notice.because}.`;
+    : [`“${notice.title}” is a Critical case: ${notice.because}.`, ...tenant].join('\n');
   // Slice 4b — its place, the case's Chat, goes as each channel reads it (`aiAutomationNoticeDelivery`).
   return {
     title: notice.kind === 'surfaced' && critical.length === 0 ? 'AI automation: a case needs you' : 'AI automation: a Critical case',
@@ -1044,7 +1104,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     return dish === null
       ? undefined
       : {
-        dish_id: dish.dish_id, recipe_id: dish.recipe_id, enabled: dish.enabled,
+        dish_id: dish.dish_id, recipe_id: dish.recipe_id, enabled: dish.enabled, created_at: dish.created_at,
         ...(dish.ai_automation !== undefined ? { ai_automation: dish.ai_automation } : {}),
       };
   };
@@ -1054,8 +1114,15 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     aiAutomationAutoOn(switchedOverAiAutomation(input.dishes.get(dish_id) ?? {}));
   // Slice 4b — the mail a dish's triggers take, as the claim matches a new email's event. A trigger that takes the
   // event of a mailbox no one could have connected takes every mailbox, one connected later too.
+  const canReadInbox = (dish_id: string, slug: string): boolean => {
+    const inbox = input.dishes.get(dish_id)?.ai_automation?.inbox;
+    return !inbox || (inbox.slug === slug && input.mailboxIncarnation?.(slug) === inbox.receive_incarnation);
+  };
+  const readsMailbox = (dish_id: string, slug: string): boolean => canReadInbox(dish_id, slug)
+    && input.triggers.list().some((trigger) => trigger.dish_id === dish_id && trigger.enabled
+      && matchesPattern(trigger.pattern, eventPath('mail', slug, 'message', 'created')));
   const mailTakenOf = (dish_id: string): AiAutomationMailTaken => {
-    const boxes = mailboxes();
+    const boxes = mailboxes().filter(box => canReadInbox(dish_id, box.slug));
     const takes = (pattern: string, slug: string): boolean =>
       matchesPattern(pattern, eventPath('mail', slug, 'message', 'created'));
     const mine = input.triggers.list().filter((trigger) => {
@@ -1071,7 +1138,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       dish_on: input.dishes.get(dish_id)?.enabled !== false,
       triggers: mine.length,
       triggers_on: on.length,
-      all: on.some((trigger) => takes(trigger.pattern, ANY_MAILBOX)),
+      all: canReadInbox(dish_id, ANY_MAILBOX) && on.some((trigger) => takes(trigger.pattern, ANY_MAILBOX)),
       mailboxes: [...new Set(addresses)],
       filtered: on.some((trigger) => trigger.filter !== undefined),
     };
@@ -1106,6 +1173,18 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     db, createPreapprovalCodec(app.keys.keyProvider('vault'), 'Unlock Recued before AI automations work mail.'), Date.now,
     // Slice 4a, part 1's sixth step — a case whose view changed, told to the paired apps by its ids alone (§15.5).
     {
+      caseSteps(id) {
+        const dish = dishOf(id);
+        const settings = dish?.enabled && switchedOverAiAutomation(dish);
+        // The same reader guards both recording a milestone and taking one
+        // already in the queue, including links restored from an older store.
+        if (!settings || settings.paused || settings.draft_only || (settings.inbox &&
+            input.mailboxIncarnation?.(settings.inbox.slug) !== settings.inbox.receive_incarnation)) return;
+        const links = input.triggers.list().filter(link => link.enabled && link.dish_id
+          && link.pattern.startsWith(`case.${id}.`) && !input.dishes.get(link.dish_id)?.ai_automation?.draft_only);
+        return { alerts: settings.case_alerts ?? [], links };
+      },
+      stepsChanged: () => service.kick(),
       onCaseChanged: (change) => input.bus?.emit({
         kind: 'ai_automation.case_changed', case_id: change.case_id, automation_id: change.dish_id,
         ...(change.chat_session_id !== null ? { chat_session_id: change.chat_session_id } : {}),
@@ -1153,6 +1232,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     const in_reply_to = text('in_reply_to');
     const reconciliation_id = text('reconciliation_id');
     return {
+      received_at: row.received_at,
       from: typeof row.hot_fields.from === 'string' ? row.hot_fields.from : '',
       thread_id: typeof row.hot_fields.thread_id === 'string' && row.hot_fields.thread_id.length > 0 ? row.hot_fields.thread_id : null,
       sender_check: storedSenderCheck(row.hot_fields[MAIL_SENDER_CHECK_FIELD]),
@@ -1161,12 +1241,23 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       reads: storedReplyAutomation(row.hot_fields.reply_automation),
       reply_to: storedReplyTo(row.hot_fields.reply_to_kind),
       mailbox_address: box.accountEmail,
+      // Sent, and not still being written: a draft reached nobody.
+      ...(row.hot_fields.direction === 'outbound' && mailSentByOwner(row.hot_fields, box.accountEmail) ? {
+        sent_to: [row.hot_fields.to, row.hot_fields.cc].flatMap((list) => (Array.isArray(list) ? list : [])).map(aiAutomationAddressOf),
+      } : {}),
       send_capable: box.sendCapable,
       ...(subject !== undefined ? { subject } : {}),
       ...(rfc_message_id !== undefined ? { rfc_message_id } : {}),
       ...(in_reply_to !== undefined ? { in_reply_to } : {}),
       ...(reconciliation_id !== undefined ? { reconciliation_id } : {}),
     };
+  };
+  // The email one answers, as `mail.read` finds it (`mail-read-tool.ts`).
+  const mailAnswered: AiAutomationServiceDeps['mailAnswered'] = ({ slug, record_id }) => {
+    const box = mailboxes().find((entry) => entry.slug === slug);
+    const answers = mailReplyParentId(box?.get(record_id)?.hot_fields.in_reply_to);
+    const answered = answers === undefined ? null : box?.findReplyOriginal(answers) ?? null;
+    return answered === null ? null : { slug, record_id: answered.record_id };
   };
   // Slice 4a — a case's reply goes from the mailbox the email came to. A Gmail mailbox is given the email's thread so
   // its own view stays one thread, as the email door's answer is; other providers thread by the headers.
@@ -1181,6 +1272,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
   const reminding = input.invoiceReminders;
   const invoiceReminders = reminding === undefined ? undefined : createAiAutomationInvoiceReminders({
     store, dishes: mailDishes, dishById: dishOf, books: reminding.books, ownAddresses,
+    ...(reminding.claims && {claims:reminding.claims}),
     // The owner's ruling (2026-12-12): an invoice a payment follow-up of theirs in Customer jobs owns is that follow-up's.
     customerJobsFollowsUp: (invoice_id) => customerFollowUpOwnsInvoice(input.db, invoice_id),
     // A send-only SMTP account receives nothing: a client's reply to it never arrives.
@@ -1189,8 +1281,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       return box === undefined ? undefined : { send_capable: box.sendCapable, receives: box.provider?.kind !== 'smtp' };
     },
     // Whether a trigger of the automation's that is on takes the mailbox's new mail, as What it does reads it.
-    reads: (dish_id, slug) => input.triggers.list().some((trigger) => trigger.dish_id === dish_id && trigger.enabled
-      && matchesPattern(trigger.pattern, eventPath('mail', slug, 'message', 'created'))),
+    reads: readsMailbox,
     // Its setting's choice of mailbox: each by its address, as What it does names it.
     mailboxList: () => mailboxes().map((box) => ({ slug: box.slug, address: box.accountEmail.trim() !== '' ? box.accountEmail.trim() : box.slug })),
     sendMail, readMail,
@@ -1258,8 +1349,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       const box = mailboxes().find((entry) => entry.slug === slug);
       return box === undefined ? undefined : { send_capable: box.sendCapable, receives: box.provider?.kind !== 'smtp' };
     },
-    reads: (dish_id, slug) => input.triggers.list().some((trigger) => trigger.dish_id === dish_id && trigger.enabled
-      && matchesPattern(trigger.pattern, eventPath('mail', slug, 'message', 'created'))),
+    reads: readsMailbox,
     sendClaimStatus: (reconciliation_id) => sendClaims.get(reconciliation_id)?.status ?? null,
     ...(input.tenantRequests?.paused !== undefined ? { paused: input.tenantRequests.paused } : {}),
     autoOn: (dish_id) => autoOnNow(dish_id),
@@ -1286,8 +1376,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       const box = mailboxes().find((entry) => entry.slug === slug);
       return box === undefined ? undefined : { send_capable: box.sendCapable, receives: box.provider?.kind !== 'smtp' };
     },
-    reads: (dish_id, slug) => input.triggers.list().some((trigger) => trigger.dish_id === dish_id && trigger.enabled
-      && matchesPattern(trigger.pattern, eventPath('mail', slug, 'message', 'created'))),
+    reads: readsMailbox,
     // Its fifth part — its setting's choice of mailbox, each by its address, as an invoice's reminders list theirs.
     mailboxList: () => mailboxes().map((box) => ({ slug: box.slug, address: box.accountEmail.trim() !== '' ? box.accountEmail.trim() : box.slug })),
     sendMail, readMail,
@@ -1333,7 +1422,10 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
   };
   const ratingCall = (request: Record<string, unknown>, opts: { readonly timeout_ms: number }): Promise<unknown> =>
     mailFactAiCallThrough(app.privateAiCall, AI_AUTOMATION_RATING_MANIFEST)(request, opts);
+  input.protectedTime?.register({dishes:mailDishes,name:automationName});
   const service = createAiAutomationService({
+    ...(input.protectedTime && {availableAt:input.protectedTime.allow}),
+    suggestTemplate: request => suggestTemplate(mailFactAiCallThrough(app.privateAiCall, TEMPLATE_MANIFEST), request),
     store,
     mayReplyOnYouTube: (dish_id, life, reviewed) => youtube?.mayReply(dish_id, life, reviewed) ?? Promise.resolve(false),
     mayReplyOnDiscord: (dish_id, connection, target, reviewed) =>
@@ -1353,8 +1445,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       },
       // Not caught: a watch that cannot be read (the vault locked meanwhile) is not one that ended.
       watchOf: async (watch_id: string) => watchGivenOf(await input.mailFollowUps!.get(watch_id)),
-      takesMailbox: (dish_id: string, mailbox_slug: string) => input.triggers.list().some((trigger) => trigger.dish_id === dish_id
-        && trigger.enabled && matchesPattern(trigger.pattern, eventPath('mail', mailbox_slug, 'message', 'created'))),
+      takesMailbox: readsMailbox,
       dishes: mailDishes,
     } } : {}),
     ...(input.stopListed !== undefined ? { stopListed: input.stopListed } : {}),
@@ -1365,6 +1456,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     ...(errands !== undefined ? { errands } : {}),
     // D-410 slice 12e, its second part — a tenant found from their email, and their tenancy, in Rental Book.
     ...(input.tenantRequests !== undefined ? { tenancies: input.tenantRequests.tenancies } : {}),
+    unpinnedMailbox: (slug) => unpinnedImapMailboxes(mailboxes().filter((box) => box.slug === slug), input.checkerPins).length > 0,
     // D-410 slice 12e, its third part — the contractor asked, their answer, their silence, and the day told to the tenant.
     ...(tenantContractors !== undefined ? { tenantContractors } : {}),
     // D-410 slice 12e, its fourth part — a rent case's timer, its reminders' asks withdrawn, and a reminder's email landing.
@@ -1378,6 +1470,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     ...(input.prices?.keepPriceSource !== undefined ? { keepPriceSource: input.prices.keepPriceSource } : {}),
     // D-410 slice 10, part 4 — and the dish's write for its Auto.
     ...(input.keepAuto !== undefined ? { keepAuto: input.keepAuto } : {}),
+    ...(input.mailboxIncarnation !== undefined ? { mailboxIncarnation: input.mailboxIncarnation } : {}),
     dishOfTrigger: (trigger_id) => dishOf(input.triggers.get(trigger_id)?.dish_id),
     // D-410 slice 10 — the digest's refusals by cause and its calls on the owner's word, each op in the owner's words.
     ...(input.automationGate !== undefined ? { gateLedger: input.automationGate } : {}),
@@ -1416,8 +1509,9 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       // As a run finds its model: a slot it pins is there, or the free pool has an entry switched on.
       modelSetUp: (source) => {
         const config = app.resolveLlmConfig();
-        if (source === 'free_pool') return (config?.free_pool ?? []).some((entry) => entry.type === 'api' && entry.enabled !== false);
-        return config?.[source] !== undefined && config[source] !== null;
+        if (source === 'free_pool') return (config?.free_pool ?? []).some((entry) =>
+          entry.type === 'api' && entry.enabled !== false && !entry.ai_connection_status && isFreePoolSource(entry));
+        return config?.[source] != null && !config[source]?.ai_connection_status;
       },
       askChannels: () => {
         if (input.askSettings === undefined) return Promise.reject(new Error('This server sends no asks beyond the app.'));
@@ -1445,6 +1539,20 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       } : {}),
     },
     dishById: (dish_id) => dishOf(dish_id),
+    async caseStep(item) {
+      if (item.trigger_id) {
+        app.warehouseBus.emit({ platform: 'case', slug: item.dish_id, entity_type: item.milestone,
+          event_kind: 'state_changed', record_id: item.case_id, at: Date.now(),
+          record: { trigger_id: item.trigger_id, case_id: item.case_id, milestone: item.milestone } });
+      } else if (noticeDeps) {
+        await sendAiAutomationNotice(noticeDeps, {
+          message: { title: automationName(item.dish_id) || 'Automation',
+            text: caseAlertLabel({ on: item.milestone, minutes: item.minutes }) },
+          place: item.chat_session_id ? aiAutomationCaseLink(item.chat_session_id) : aiAutomationPageLink(item.dish_id),
+          target: item.case_id,
+        });
+      }
+    },
     // Slice 4b — the recipes that declare an AI automation, for the Set up page: each one the recipe list holds, kernel
     // recipes left out as it leaves them out (`metadata.author === 'recued'`), under the name it shows.
     automationRecipes: () => input.recipes.ids().flatMap((recipe_id) => {
@@ -1468,6 +1576,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     // D-410 slice 10 — a case's name where Today lists what waits in it: its Chat's title, as its asks name it.
     chatTitleOf: (chat_session_id) => app.chatDeps?.store.getSession(chat_session_id)?.title,
     readMail,
+    mailAnswered,
     // Slice 4a — the case's reply goes from the mailbox the email came to.
     sendMail,
     // Recued's own send claims (D-207), in the database the mail collection keeps them in: the reply landing back in
@@ -1479,13 +1588,17 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     ownAddresses,
     // D-410 ruling 28 — the email that pinned an IMAP mailbox's checker is the owner's.
     ...(input.checkerPins !== undefined ? { isPinEmail: input.checkerPins.isPinEmail } : {}),
-    // Every contact's domain, uncapped: the privacy layer's own seed read.
-    contactDomains: () => app.contactStoreRef?.listRecallAddressSeeds().domains ?? [],
-    isContact: (address) => app.contactStoreRef?.getByAnyEmail(address) != null,
+    // D-419 — the goals, composed after this.
+    goalMail: {
+      writes: () => app.goalsRef?.current?.tools.writesMail() === true, answers: (ref) => app.goalsRef?.current?.tools.handlesMail(ref) === true,
+    },
+    knownDomains: () => app.contactStoreRef?.listSenderDomains() ?? [],
+    isContact: (address) => app.contactStoreRef?.ownerKeeps(address) === true || mailboxes().some((box) => box.wroteTo(address)),
     readKnowledge,
     // D-410 slice 9, part 3 — the owner's own notes, for an automation's settings to offer: each one the owner wrote
     // (edited in place, never replaced; a delete removes it), and never an agent's, which may hold what the chat learned
     // about someone. Read without their bodies; a store that cannot be read throws.
+    noteCreateRequestIds: !!app.userMemoryStore?.createNoteOnce,
     ownerNotes: async () => {
       const notes = app.userMemoryStore;
       if (notes === undefined) throw new Error('This server keeps no notes.');
@@ -1528,6 +1641,15 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
           message: aiAutomationUnratedNotice(count, automationName(dish_id)),
           place: aiAutomationPageLink(dish_id),
           target: dish_id,
+        }).catch(() => undefined);
+      },
+      // 2026-12-25 — one email opens its case's Chat; several, or one with no Chat, the automation's page.
+      notifyUnworked: (dish_id: string, emails: readonly AiAutomationUnworkedEmail[]) => {
+        const chat = emails.length === 1 ? emails[0]!.chat_session_id : undefined;
+        void sendAiAutomationNotice(noticeDeps, {
+          message: aiAutomationUnworkedNotice(emails, automationName(dish_id)),
+          place: chat === undefined ? aiAutomationPageLink(dish_id) : aiAutomationCaseLink(chat),
+          target: emails.length === 1 ? emails[0]!.case_id : dish_id,
         }).catch(() => undefined);
       },
       notifyCase: (notice: AiAutomationCaseNotice) => {
@@ -1746,12 +1868,13 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
   const commentWork = reading === undefined ? undefined : createAiAutomationCommentWork({
     store, readKnowledge, call: ratingCall,
     ...(noticeDeps !== undefined ? {
-      notice: ({ dish_id, case_id, message }) => sendAiAutomationNotice(noticeDeps, { message, place: aiAutomationPageLink(dish_id), target: case_id }),
+      notice: ({ dish_id, case_id, message, chat_session_id }) => sendAiAutomationNotice(noticeDeps, { message,
+        place: chat_session_id === undefined ? aiAutomationPageLink(dish_id) : aiAutomationCaseLink(chat_session_id), target: case_id }),
     } : {}),
-    caseChat: async (held) => {
+    leftOpen: (case_id) => commentsLeftOpen(service.commentCase, case_id),
+    caseChat: async (held, title) => {
       const chat = app.chatDeps;
       if (chat === undefined) return null;
-      const title = held.life.playbook === 'comment' && held.life.discord ? 'A message on Discord' : AI_AUTOMATION_COMMENT_CHAT_TITLE;
       // A case's Chat, once kept, is its own: deleting it deletes the case.
       if (held.chat_session_id !== null) {
         return { chat_session_id: held.chat_session_id, title: chat.store.getSession(held.chat_session_id)?.title ?? title };

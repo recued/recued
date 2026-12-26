@@ -509,7 +509,10 @@ const main = async (): Promise<void> => {
   chromeApi.notifications?.onPermissionLevelChanged?.addListener(() => { readDesktopNotifications(); });
   const panelDocument = (globalThis as { document?: Document }).document;
   panelDocument?.addEventListener('visibilitychange', () => {
-    if (panelDocument.visibilityState === 'visible') readDesktopNotifications();
+    if (panelDocument.visibilityState === 'visible') {
+      readDesktopNotifications();
+      void refreshFrames(true);
+    }
   });
   if (sites) {
     void sites.refresh();
@@ -586,12 +589,22 @@ const main = async (): Promise<void> => {
    *  render-through read. Best-effort: a missing / failed reply keeps
    *  the prior items (the next tick recovers) rather than blanking the
    *  lists — they have no user-facing failure surface this slice. */
-  const refreshFrames = async (): Promise<void> => {
+  let lastAskRead = Date.now();
+  let framesRefreshSeq = 0;
+  let appliedFrameSeq = 0;
+  const refreshFrames = async (returning = false): Promise<void> => {
     const currentPair = capturePair();
     if (!currentPair()) return;
+    const seq = ++framesRefreshSeq;
     try {
+      // Only the visible panel needs to pick up unannounced reviews. Check
+      // one that is already on screen at the next tick, otherwise every 30s.
+      const refreshAsks = returning || (panelDocument?.visibilityState === 'visible'
+        && (store.getState().approvals.items.some(row => row.owner_review) || Date.now() - lastAskRead >= STATUS_REFRESH_MS));
+      if (refreshAsks) lastAskRead = Date.now();
       const reply = (await chromeApi.runtime.sendMessage({
         type: 'recued.bridge.side-panel.fetch-frames',
+        ...(refreshAsks ? { refreshAsks: true } : {}),
       })) as
         | {
             ok: true;
@@ -601,7 +614,8 @@ const main = async (): Promise<void> => {
           }
         | { ok: false; error: string }
         | null;
-      if (!currentPair() || reply === null || reply === undefined || reply.ok === false) return;
+      if (!currentPair() || seq < appliedFrameSeq || !reply?.ok) return;
+      appliedFrameSeq = seq;
       store.applyBusFrames(
         {
           recipe_results: reply.recipe_results,

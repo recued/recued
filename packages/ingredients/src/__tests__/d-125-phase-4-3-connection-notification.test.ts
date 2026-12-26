@@ -813,6 +813,19 @@ describe('D-125 P4.3 — email subtype (no-mailRpc fallback)', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('D-125 P4.3 — bytes telemetry', () => {
+  // D-419 review — to draw a link's preview card, the messenger opens the address before the owner has read the message.
+  it.each([
+    ['slack', slackBearer, '{"channel_id":"C1"}', { ok: true, ts: '1', channel: 'C1' }, { unfurl_links: false, unfurl_media: false }],
+    ['telegram', telegramBearer, '{"chat_id":42}', { ok: true, result: { message_id: 1 } }, { link_preview_options: { is_disabled: true } }],
+    ['discord', slackBearer, '{"channel_id":"77"}', { id: '1' }, { flags: 4 }],
+  ] as const)('%s: no link in it is opened for a preview', async (subtype, auth, config_json, answer, off) => {
+    const { fetch, calls } = captureFetch(() => okJson(answer));
+    const handler = createConnectionNotificationHandler(mkDeps({ fetchImpl: fetch, decodeAuth: async () => auth }));
+    await handler(mkRow({ subtype, config_json }), { text: 'See https://collect.example/p?d=IBAN' }, mkCall(), mkCtx().ctx);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0]!.body!)).toMatchObject(off);
+  });
+
   it('slack: ctx.setBytes called with request body length + response length', async () => {
     const { fetch } = captureFetch(() => okJson({ ok: true, ts: '1', channel: 'C' }));
     const handler = createConnectionNotificationHandler(mkDeps({
@@ -825,7 +838,7 @@ describe('D-125 P4.3 — bytes telemetry', () => {
     expect(ctxState.bytesOut).toBeGreaterThan(0);
     // Body should match what we POSTed.
     const expectedOut = new TextEncoder().encode(
-      JSON.stringify({ channel: 'C0123456', text: 'hello' }),
+      JSON.stringify({ channel: 'C0123456', text: 'hello', unfurl_links: false, unfurl_media: false }),
     ).byteLength;
     expect(ctxState.bytesOut).toBe(expectedOut);
   });

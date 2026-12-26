@@ -27,6 +27,7 @@ import {
   type BulkPackManifest,
   type OperationRiskTier,
 } from '@recued/contracts';
+import { counted } from '@recued/ui-shared';
 
 export const PACK_PERMISSION_PREVIEW_ATTR = 'data-recued-pack-permission-preview';
 /** One risk-tier row. Carries `data-tier` = the {@link OperationRiskTier}. */
@@ -164,7 +165,7 @@ export const renderPackPermissionPreview = (
   if (model.tiers.length > 0) {
     const heading = doc.createElement('h4');
     heading.className = 'pack-permission-preview-heading';
-    heading.textContent = `What it can do (${model.operationCount} operations)`;
+    heading.textContent = `What it can do (${counted(model.operationCount, 'action')})`;
     root.appendChild(heading);
 
     const list = doc.createElement('ul');
@@ -175,8 +176,7 @@ export const renderPackPermissionPreview = (
       item.setAttribute('data-tier', row.tier);
       item.className = 'pack-permission-preview-row';
       item.textContent =
-        `${TIER_LABEL[row.tier]} — ${row.count} `
-        + `${row.count === 1 ? 'operation' : 'operations'}, ${approvalPhrase(row.tier)}`;
+        `${TIER_LABEL[row.tier]} — ${counted(row.count, 'action')}, ${approvalPhrase(row.tier)}`;
       list.appendChild(item);
     }
     root.appendChild(list);

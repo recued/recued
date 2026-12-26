@@ -206,7 +206,7 @@ const resolution = (
   ws: { lan: true, public: false },
   mcp: { lan: true, public: false },
   llm_gateway: { lan: true, public: false },
-  webhooks: { lan: false, public: false },
+  webhooks: { lan: true, public: false },
   reception: { lan: false, public: false },
   oauth: { lan: false, public: false },
   ask: { lan: false, public: false },
@@ -725,10 +725,10 @@ describe('R26.2 Delta 2 — apex picker', () => {
     const { host } = await setup(); // default: webclient + reception not public
     const wc = findByAttr(host, EXPOSURE_APEX_ROW_ATTR, 'serve_webclient');
     expect(wc?.children[0]?.disabled).toBe(true);
-    expect(collectText(wc as FakeElement)).toMatch(/Open \/webclient in the list above/);
+    expect(collectText(wc as FakeElement)).toMatch(/public access to \/webclient/);
     const rec = findByAttr(host, EXPOSURE_APEX_ROW_ATTR, 'serve_reception');
     expect(rec?.children[0]?.disabled).toBe(true);
-    expect(collectText(rec as FakeElement)).toMatch(/Open \/reception in the list above/);
+    expect(collectText(rec as FakeElement)).toMatch(/public access to \/reception/);
   });
 
   it('enables serve_reception once /reception is public + selecting it calls runSetApex', async () => {
@@ -853,7 +853,7 @@ describe('Connection example — the MCP snippet lives where the endpoint is dec
     // ELEMENT rather than the modal's aggregate text: this suite's fake DOM does
     // not roll `textContent` up through children, so an aggregate read is
     // vacuously '' and would pass any assertion phrased as `.not.toContain`.
-    for (const id of ['claude-code', 'cursor', 'cline', 'codex', 'custom']) {
+    for (const id of ['claude-code', 'chatgpt-http', 'cursor', 'cline', 'codex', 'custom']) {
       const pre = findByAttr(host, EXPOSURE_CONNECT_SNIPPET_ATTR, id);
       expect(pre, id).not.toBeNull();
       const body = (pre as unknown as { textContent: string }).textContent;
@@ -866,14 +866,27 @@ describe('Connection example — the MCP snippet lives where the endpoint is dec
     const desktopBody = (desktop as unknown as { textContent: string }).textContent;
     expect(desktopBody).toContain('"--mcp"');
     expect(desktopBody).not.toContain('://');
+    // So does the ChatGPT desktop app on the server's computer.
+    const chatgpt = findByAttr(host, EXPOSURE_CONNECT_SNIPPET_ATTR, 'chatgpt');
+    expect(chatgpt).not.toBeNull();
+    const chatgptBody = (chatgpt as unknown as { textContent: string }).textContent;
+    expect(chatgptBody).toContain('args = ["--mcp", "--app", "chatgpt-desktop"]');
+    expect(chatgptBody).not.toContain('://');
     // Its second step follows it as a plain line, the command as code, and is
     // no tab stop: it carries neither the snippet attribute nor a tabindex.
     const lines = collectNotes(host);
-    // Claude Desktop's two steps, then the Codex plugin's: the saved-key command,
-    // and a plain line for older servers with no code at all.
+    // Claude Desktop's two steps; the ChatGPT desktop app's (the form instead, the
+    // saved-key command, older servers) and its HTTP entry's form line; Codex's line
+    // that the app sees no terminal variables; then the Codex plugin's: the
+    // saved-key command, and a plain line for older servers with no code at all.
     expect(lines.map((line) => line.children[0]?.textContent)).toEqual([
       'recued mcp-key set --app claude-desktop',
       expect.stringContaining('"RECUED_MCP_TOKEN"'),
+      undefined,
+      'recued mcp-key set --app chatgpt-desktop',
+      undefined,
+      undefined,
+      undefined,
       'recued mcp-key set',
       undefined,
     ]);
@@ -941,6 +954,17 @@ describe('D-272 — the LAN bind posture, moved here from Connect a device', () 
     expect(m.text(), 'the worst branch stopped saying the port is unencrypted')
       .toContain('not encrypted');
     expect(m.text()).toMatch(/firewall|bind it/i);
+  });
+
+  it('says the worst of it in words on red, not with a sign in front', async () => {
+    const seen = async (posture: typeof exposed, reached: boolean | null) => {
+      const m = await mountWith({ readLanPosture: async () => posture, readLanReachedFromOutside: () => reached });
+      return [findByAttr(m.host, 'data-tone')!.getAttribute('data-tone'), /⛔/u.test(m.text())];
+    };
+    expect(await seen(exposed, true)).toEqual(['danger', false]);
+    expect(await seen(exposed, false)).toEqual(['warning', false]);
+    expect(await seen(exposed, null)).toEqual(['warning', false]);
+    expect(await seen({ ...exposed, publiclyRoutable: false, publicAddresses: [] }, null)).toEqual(['calm', false]);
   });
 
   it('⛔ a LAN check cannot be started twice at once', async () => {

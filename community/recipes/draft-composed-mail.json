@@ -1,7 +1,7 @@
 {
   "recipe_id": "draft-composed-mail",
   "chat_exposed": false,
-  "version": 2,
+  "version": 3,
   "ttl": 0,
   "metadata": {
     "name": "Draft a composed email",
@@ -27,56 +27,67 @@
     "sender_email": {
       "label": "Sender email",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "to": {
       "label": "To",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "cc": {
       "label": "Cc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "bcc": {
       "label": "Bcc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "original_from": {
       "label": "Original from",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "original_subject": {
       "label": "Original subject",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "original_body": {
       "label": "Original body",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "body": {
       "label": "Body",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "brief": {
       "label": "Brief",
       "type": "text",
+      "optional": true,
       "default": ""
     },
     "original_to": {
       "label": "Original to",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "original_cc": {
       "label": "Original cc",
       "type": "array",
+      "optional": true,
       "default": []
     }
   },

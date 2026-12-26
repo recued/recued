@@ -1,9 +1,9 @@
 import { isCustomerJobArchived } from './storage/customer-job-archive-store.js';
 import type Database from 'better-sqlite3';
-import { customerAccountPaymentReminderLines,type CustomerAccountStatement,type CustomerAccountPaymentReminder,
+import { customerAccountPaymentReminderLines,customerDayText,exactAmountText,type CustomerAccountStatement,type CustomerAccountPaymentReminder,
   type CustomerAccountPaymentReminderSetInput,type CustomerAccountPaymentReminderListInput,type CustomerAccountPaymentReminderTarget } from '@recued/contracts';
 import type { CustomerAccountStatementService } from './customer-account-statement-service.js';
-import { createCustomerReminderService,type CustomerReminderRequest,type CustomerReminderState } from './customer-reminder-service.js';
+import { createCustomerReminderService,EARLIER_WRITING,type CustomerReminderRequest,type CustomerReminderState } from './customer-reminder-service.js';
 import { assertNoUncertainInvoiceReminders } from './customer-payment-reminder-coordination.js';
 import { QuoteSignoffError } from './quote-signoff-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
@@ -16,7 +16,8 @@ export const createCustomerAccountPaymentReminderService = (deps: {
     reference TEXT NOT NULL,signoff_id TEXT NOT NULL,PRIMARY KEY(reference,signoff_id)
   ); CREATE INDEX IF NOT EXISTS customer_account_payment_reminder_invoices_signoff
     ON customer_account_payment_reminder_invoices(signoff_id);`);
-  const core = (request: Request) => request.statement ? customerAccountPaymentReminderLines(request.statement).join('\n') : '';
+  const core = (request: Request,amount = exactAmountText,day = customerDayText,earlier = false) =>
+    request.statement ? customerAccountPaymentReminderLines(request.statement,amount,day,earlier).join('\n') : '';
   const invoiceIds = (request: Request) => request.statement?.jobs.flatMap(job => job.invoices.map(invoice => invoice.signoff_id)) ?? [];
   const service = createCustomerReminderService({ ...deps,kind: 'account_payment',
     requests: { capture: async id => {
@@ -34,10 +35,11 @@ export const createCustomerAccountPaymentReminderService = (deps: {
     current: request => Boolean(request.statement && request.statement.balances.some(balance => balance.outstanding !== '0.0000')
       && request.statement.balances.every(balance => balance.refund_due === '0.0000')
       && request.statement.jobs.every(job => job.outstanding === '0.0000' || !isCustomerJobArchived(deps.db,job.job_id))),
-    fingerprint: request => request.statement?.statement_hash ?? null,invoiceLine: core,
-    notificationText: request => `${request.customer} — review the account payment follow-up in Reception → Customer jobs → Customer accounts.`,
+    fingerprint: request => request.statement?.statement_hash ?? null,invoiceLine: request => core(request),
+    earlierInvoiceLine: request => core(request,...EARLIER_WRITING),
+    notificationSubject: () => 'unpaid invoices on their account',
     message: request => ({ subject: `Account payment reminder: ${request.customer}`,
-      body: `Hello ${request.customer},\n\nOur records show unpaid invoices on your account.\n\n${core(request)}\n\nThank you.` }),
+      body: `Hello ${request.customer},\n\nThere are unpaid invoices on your account.\n\n${core(request)}\n\nThank you.` }),
     assertReady: (request,reference) => assertNoUncertainInvoiceReminders(deps.db,invoiceIds(request),reference),
     reserveDraft: (request,reference) => {
       const reserve = deps.db.prepare('INSERT OR IGNORE INTO customer_account_payment_reminder_invoices (reference,signoff_id) VALUES (?,?)');

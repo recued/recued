@@ -204,10 +204,9 @@ export const CLI_INSTALL_MANAGER_SYSTEMS: Readonly<Record<CliInstallManager, rea
   scoop: ['windows'],
   apt: ['linux'],
   dnf: ['linux'],
-  // ⛔ Not Windows: npm installs a tool there as `.cmd` and `.ps1` scripts,
-  // which Node starts only through a shell, and an action is given none; the
-  // command would install a tool no action can start.
-  npm: ['macos', 'linux'],
+  // On Windows npm installs a tool as a `.cmd` script. An action starts the file
+  // that script starts (the server's `windows-program-start.ts`).
+  npm: ['macos', 'linux', 'windows'],
   pip: ['macos', 'linux', 'windows'],
   pipx: ['macos', 'linux', 'windows'],
   cargo: ['macos', 'linux', 'windows'],

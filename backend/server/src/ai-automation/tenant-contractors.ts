@@ -9,14 +9,16 @@
  *    repair's notice: a case the owner holds, a mailbox that cannot send or that the automation does not read, a
  *    contractor whose address is one of the owner's or on their stop list, a home with no address in Rental Book, or a
  *    grid that does not allow it. A contractor with no email address is named in the notice, as before.
- *  - **Its thread.** Kept by the email's reconciliation id before it goes (`noteContractorThread`), it joins the case once
- *    its copy lands in the mailbox (`landed`): the contractor's answer in it is the case's, worked by its own pass, never
- *    as the tenant's email.
+ *  - **Its thread.** Kept by the email's reconciliation id before it goes (`noteContractorThread`), it joins the case as
+ *    its send names it, or once its copy lands in the mailbox (`landed`): the contractor's answer in it is the case's,
+ *    worked by its own pass, never as the tenant's email.
  *  - **Their answer** (`answered`), as that pass read it, moves the case (`stepTenantRequestCase`): a day books the
  *    visit, and the tenant is told it in their thread (`aiAutomationTenantVisitCall`), on its own once learned or asking
  *    the owner, every time when the answer names a cost or asks something; then the owner is told what the contractor
  *    said, and what became of telling the tenant (`aiAutomationContractorNotice`). Silence for 2 days is told once
  *    (`late`).
+ *  - **Said once** (2026-12-24). A question opens with its news (the repair, a correction of it, or what the contractor
+ *    said), so while it waits no notice says the same beside it.
  *  - **The owner's answers.** Yes sends what was asked, made again from the case as it is now: one that changed asks
  *    again as it is now; one held (a pause, no model, a mailbox that cannot send) waits and asks again once it lifts.
  *    No: the contractor's email is not sent, and the owner arranges the repair; the tenant is not told the day by
@@ -29,11 +31,11 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   AI_AUTOMATION_CONTRACTOR_ALWAYS_ASKS, AI_AUTOMATION_CONTRACTOR_ASK_OPTIONS, AI_AUTOMATION_CONTRACTOR_REQUEST,
   AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, AI_AUTOMATION_TENANT_VISIT, AI_AUTOMATION_TENANT_VISIT_ASK_OPTIONS,
-  AI_AUTOMATION_TENANT_VISIT_ATOM, aiAutomationAiLine, aiAutomationContractorAskMessage,
+  AI_AUTOMATION_TENANT_VISIT_ATOM, aiAutomationSentLine, aiAutomationContractorAskMessage,
   aiAutomationContractorNotice, aiAutomationContractorRequestCall, aiAutomationContractorUnplacedNotice, aiAutomationLearnKeyHash, aiAutomationLimits, aiAutomationOf,
   aiAutomationOrderWithdrawnNote, aiAutomationPastLimit, aiAutomationReminderMailboxHold, aiAutomationReplyWithAiLine,
   aiAutomationTenantContractorFor, aiAutomationTenantSendFailedNotice, aiAutomationTenantVisitAskMessage, aiAutomationTenantVisitCall,
-  aiAutomationTenantRequestAskRows, aiAutomationTenantVisitDayOf, aiAutomationTenantVisitNotThisWords, aiAutomationTenantVisitRepairKey,
+  aiAutomationTenantRepairAskLead, aiAutomationTenantRequestAskRows, aiAutomationTenantVisitDayOf, aiAutomationTenantVisitNotThisWords, aiAutomationTenantVisitRepairKey,
   aiAutomationTenantVisitSettles,
   aiAutomationTurnSource, gridAdmission, parseAiAutomationTenantRequestAskPayload, sameTenantVisit, stopListRefusalOf,
   switchedOverAiAutomation,
@@ -126,7 +128,7 @@ export interface TenantContractorsDeps {
 
 /** What the repair's notice says of emailing the contractor (`aiAutomationTenantRepairNotice`'s `contractor_email`):
  *  asked, or why not offered. Undefined: no contractor with an email address is named, and the notice says nothing
- *  more. `raise`: the ask itself, raised once the notice has gone, so the owner reads the repair first. */
+ *  more. `raise`: the ask itself, which opens with the repair (`aiAutomationTenantRepairAskLead`). */
 export interface AiAutomationContractorOffer {
   readonly says?: 'asked' | { readonly not_offered: string };
   readonly raise: () => Promise<void>;
@@ -148,8 +150,9 @@ export interface AiAutomationContractorAnswer {
 }
 
 export interface AiAutomationTenantContractors {
-  /** A repair handed to the owner (its step's `repair`): the contractor's email decided, asking the owner. */
-  readonly offer: (case_id: string) => Promise<AiAutomationContractorOffer>;
+  /** A repair handed to the owner (its step's `repair`): the contractor's email decided, asking the owner. Its `raise`
+   *  answers whether the question now waits for them: it tells the repair, so no notice does. */
+  readonly offer: (case_id: string) => Promise<Pick<AiAutomationContractorOffer, 'says'> & { readonly raise: () => Promise<boolean> }>;
   /** The contractor's answer, read: the case moves, the tenant is told a day it books, and the owner what was said. */
   readonly answered: (case_id: string, answer: AiAutomationContractorAnswer) => Promise<void>;
   /** The contractor silent for 2 days (its step's `contractor: 'late'`): told to the owner, once. */
@@ -165,8 +168,9 @@ export interface AiAutomationTenantContractors {
   ) => Promise<void>;
   /** D-410 slice 12e, its seventh part — the tenant wrote while the owner's yes to the contractor's email waits: if what
    *  the case holds of the repair changed that email (a correction, a detail first said), its ask is withdrawn, saying
-   *  so, and asked again as it is now, so the owner never says yes to words that would not go. */
-  readonly changed: (case_id: string) => Promise<void>;
+   *  so, and asked again as it is now, so the owner never says yes to words that would not go. `corrected`: they corrected
+   *  what they had said. Resolves true when that question waits, which says so (2026-12-25): no notice says it as well. */
+  readonly changed: (case_id: string, corrected?: boolean) => Promise<boolean>;
   /** One of the owner's own emails landed in a mailbox: a contractor's email's copy joins its thread to its case. */
   readonly landed: (ref: { readonly slug: string; readonly record_id: string }, mail: {
     readonly thread_id: string | null; readonly reconciliation_id?: string;
@@ -334,12 +338,19 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
   /** D-410 slice 12e, its seventh part — the contractor's email still waiting for the owner, asked again as it is now
    *  when what the case holds of the repair changed it (`decideContractor`'s `replacing`). Driven live: told of a
    *  correction, the owner said yes to the email as first asked, which went nowhere, asked again behind the yes. */
-  const askedAsItIs = async (case_id: string): Promise<void> => {
+  const askedAsItIs = async (case_id: string, corrected: boolean): Promise<boolean> => {
     const waiting = deps.store.waitingAsks(case_id).find((action) => action.tool_name === AI_AUTOMATION_CONTRACTOR_REQUEST);
-    if (waiting === undefined) return;
-    const decided = await decideContractor(case_id, true, waiting);
-    if (decided.says === 'asked') await decided.raise();
+    if (waiting === undefined) return false;
+    const decided = await decideContractor(case_id, true, { action: waiting, corrected });
+    if (decided.says !== 'asked') return false;
+    await decided.raise();
+    return waits(case_id, 'contractor');
   };
+
+  /** 2026-12-24 — a question about this send waits for the owner now. One that could not be raised is closed
+   *  (`requireReapproval`), and a reply of the case's may wait beside it. */
+  const waits = (case_id: string, send: AiAutomationTenantRequestSend): boolean =>
+    deps.store.waitingAsks(case_id).some((action) => action.tool_name === toolOf(send));
 
   /** The case's title, as every case notice names it: its Chat's; the repair's own words when it has none. */
   const titleOf = async (held: AiAutomationCase): Promise<string> => {
@@ -405,11 +416,12 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
 
   // ── The contractor's email ──────────────────────────────────────────────────────────────────────────────────────────
 
-  /** The contractor's email as it would go now, from the case as it is and Rental Book as it holds the tenancy now. */
+  /** The contractor's email as it would go now, from the case as it is and Rental Book as it holds the tenancy now.
+   *  `again`: asked about again since the tenant wrote, which its question says first. */
   const prepareContractor = async (
-    held: AiAutomationCase & { readonly life: TenantRequestCaseLife }, settings: DishAiAutomation,
+    held: AiAutomationCase & { readonly life: TenantRequestCaseLife }, settings: DishAiAutomation, again?: 'corrected' | 'wrote',
   ): Promise<
-    | { readonly call: AiAutomationPreparedCall; readonly contractor: AiAutomationContractor; readonly slug: string }
+    | { readonly call: AiAutomationPreparedCall; readonly contractor: AiAutomationContractor; readonly slug: string; readonly lead: string }
     | { readonly not_offered: string } | undefined
   > => {
     const details = await deps.store.details(held.case_id);
@@ -419,7 +431,7 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     if (contractor?.email === undefined) return undefined;
     const tenancy = await deps.tenancy(held.life.contract_id);
     if (tenancy === undefined) return { not_offered: AI_AUTOMATION_CONTRACTOR_NOT_OFFERED.no_tenancy };
-    const aiLine = aiAutomationAiLine(settings);
+    const aiLine = aiAutomationSentLine(settings);
     const call = aiAutomationContractorRequestCall({
       contractor, details: details.variables, contract_id: held.life.contract_id, reported_at, from: details.slug,
       ...(tenancy.unit !== undefined ? { unit: tenancy.unit } : {}),
@@ -427,7 +439,14 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
       ...(tenancy.tenant_name !== undefined ? { tenant: tenancy.tenant_name } : {}),
       ...(aiLine !== undefined ? { ai_line: aiLine } : {}),
     });
-    return { call, contractor, slug: details.slug };
+    // 2026-12-24 — the question tells the repair, which its own notice did beside it.
+    const lead = aiAutomationTenantRepairAskLead({
+      title: await titleOf(held), variables: details.variables, ...(again !== undefined ? { again } : {}),
+      ...(settings.tenant_requests !== undefined ? { setting: settings.tenant_requests } : {}),
+      ...(tenancy.tenant_name !== undefined ? { tenant: tenancy.tenant_name } : {}),
+      ...(tenancy.unit !== undefined ? { unit: tenancy.unit } : {}),
+    });
+    return { call, contractor, slug: details.slug, lead };
   };
 
   /** Why the contractor at `to` is not emailed: one of the owner's own addresses, or on their stop list (or a stop list
@@ -446,7 +465,7 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
    *  asked now with other words. The same email, or one that cannot be made, or asked about, now, leaves it waiting: its
    *  yes looks again (`answerNow`), and says why it cannot go. */
   const decideContractor = async (
-    case_id: string, owner_yes = false, replacing?: AiAutomationAction,
+    case_id: string, owner_yes = false, replacing?: { readonly action: AiAutomationAction; readonly corrected: boolean },
   ): Promise<AiAutomationContractorOffer> => {
     const nothing: AiAutomationContractorOffer = { raise: async () => undefined };
     const held = tenantCase(case_id);
@@ -454,10 +473,11 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     const dish = deps.dishById(held.dish_id);
     const settings = settingsOf(dish);
     if (dish === undefined || settings?.tenant_requests === undefined) return nothing;
-    const prepared = await prepareContractor(held, settings);
+    const prepared = await prepareContractor(held, settings,
+      replacing === undefined ? undefined : replacing.corrected ? 'corrected' : 'wrote');
     if (prepared === undefined) return nothing;
     if ('not_offered' in prepared) return { says: { not_offered: prepared.not_offered }, raise: nothing.raise };
-    const { call, contractor, slug } = prepared;
+    const { call, contractor, slug, lead } = prepared;
     const not = (why: string): AiAutomationContractorOffer => ({ says: { not_offered: why }, raise: nothing.raise });
     if (!call.ok) return not(call.detail);
     if (held.life.handed_over && !owner_yes) return not(AI_AUTOMATION_CONTRACTOR_NOT_OFFERED.held);
@@ -473,7 +493,7 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     });
     if (decision?.grid === undefined) return nothing;
     if (replacing !== undefined) {
-      if (decision.grid.action !== 'ask' || planApproval.computePlanArgsHash(call.args) === replacing.args_hash) return nothing;
+      if (decision.grid.action !== 'ask' || planApproval.computePlanArgsHash(call.args) === replacing.action.args_hash) return nothing;
       await withdrawWaiting(case_id, 'the tenant wrote since, and the email is asked about again as it is now', undefined, ['contractor']);
     }
     const logged = deps.store.logAction({
@@ -488,11 +508,11 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     }
     if (logged === null) return nothing;
     const why = aiAutomationTenantRequestAskRows(decision.grid, 'contractor');
-    // Raised by the caller, in the case's lane: from outside it once the repair's notice has gone, or at once from
-    // inside it (an answer, a timer).
+    // Raised by the caller, in the case's lane: from outside it (a repair just told), or at once from inside it (an
+    // answer, a timer).
     return {
       says: 'asked',
-      raise: () => askAbout(case_id, 'contractor', logged.action_id, aiAutomationContractorAskMessage(contractor, call.rows ?? [], why),
+      raise: () => askAbout(case_id, 'contractor', logged.action_id, aiAutomationContractorAskMessage(contractor, call.rows ?? [], why, lead),
         AI_AUTOMATION_CONTRACTOR_ASK_OPTIONS),
     };
   };
@@ -553,8 +573,8 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     }));
   };
 
-  /** The contractor's email sent, as the owner approved it: in a thread of its own, kept before it goes so its copy
-   *  joins the case wherever it lands; then the case asks the contractor. */
+  /** The contractor's email sent, as the owner approved it: in a thread of its own, kept before it goes and joined to
+   *  the case as the send names it, or wherever its copy lands; then the case asks the contractor. */
   const sendContractor = async (
     held: AiAutomationCase & { readonly life: TenantRequestCaseLife }, settings: DishAiAutomation,
     call: Extract<AiAutomationPreparedCall, { ok: true }>, contractor: AiAutomationContractor,
@@ -565,9 +585,10 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     const reconciliation_id = aiAutomationReplyReconciliationId(held.case_id, call.settles);
     // The repair it asks about is the one the call was prepared for: an answer in its thread is that repair's.
     deps.store.noteContractorThread({ reconciliation_id, case_id: held.case_id, repair_at: args.reported_at, to: args.to });
+    let sent: MailSendResult;
     try {
-      await deps.sendMail(args.from, {
-        to: [args.to], subject: args.subject, body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationAiLine(settings)),
+      sent = await deps.sendMail(args.from, {
+        to: [args.to], subject: args.subject, body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationSentLine(settings)),
         reconciliation_id,
       });
     } catch (error) {
@@ -579,6 +600,11 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
         ...(tenancy?.unit !== undefined ? { unit: tenancy.unit } : {}),
       }));
       return;
+    }
+    // From the send itself: a mailbox that reads its inbox alone never sees this email's copy land.
+    if (sent.thread_id !== undefined && sent.thread_id !== '') {
+      deps.store.contractorThreadLanded(reconciliation_id,
+        mailThreadLinkKey({ slug: args.from, thread_id: sent.thread_id, seed_record_id: sent.source_id }));
     }
     deps.store.step(held.case_id, { kind: 'contractor_asked', at: now() });
     // Its seventh part — their silence is looked at in 2 days: the worker, asleep until a timer it knew of, looks again.
@@ -604,12 +630,11 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     const tenancy = await deps.tenancy(held.life.contract_id);
     const newest = deps.store.newestMessageOf(held.case_id);
     const mail = newest === null ? null : deps.readMail({ slug: newest.slug, record_id: newest.record_id });
-    const aiLine = aiAutomationAiLine(settings);
+    const aiLine = aiAutomationSentLine(settings);
     const call = aiAutomationTenantVisitCall({
       contract_id: held.life.contract_id, reported_at, to: details.sender, from: details.slug,
       contractor: contractor ?? 'The contractor', visit,
       ...(tenancy?.tenant_name !== undefined ? { tenant: tenancy.tenant_name } : {}),
-      ...(settings.voice?.speaks_for !== undefined ? { voice: settings.voice.speaks_for } : {}),
       ...(mail?.subject !== undefined ? { reply_subject: mail.subject } : {}),
       ...(check !== undefined ? { check } : {}),
       // D-410 slice 12e, its sixth part — a day from an email the contractor wrote new asks the owner every time.
@@ -625,7 +650,7 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
   /** The visit's notice decided at its case: sent on its own, asked, or not told, saying why (for the owner's notice).
    *  `back`: its seventh part — the case went back to this day (`notThisRepair`), which asks every time. */
   const decideVisit = async (
-    case_id: string, check: VisitCheck | undefined, back = false, reapproval = false,
+    case_id: string, check: VisitCheck | undefined, back = false, reapproval = false, news: 'booked' | 'moved' = 'booked',
   ): Promise<AiAutomationTenantVisitTold | undefined> => {
     const held = tenantCase(case_id);
     if (held === null || held.life.closed || held.life.state !== 'booked' || held.life.visit === undefined) return undefined;
@@ -685,7 +710,15 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     if (logged === null) return undefined;
     const why = aiAutomationTenantRequestAskRows(decision.grid, 'visit', notThis === undefined ? undefined
       : aiAutomationTenantVisitNotThisWords(notThis, held.life.contractor_late_told === true));
-    await askAbout(case_id, 'visit', logged.action_id, aiAutomationTenantVisitAskMessage(call.rows ?? [], why),
+    // 2026-12-24 — the question opens with what the contractor said, which their own notice told beside it.
+    const unit = (await deps.tenancy(held.life.contract_id))?.unit;
+    const lead = aiAutomationContractorNotice({
+      title: await titleOf(held), news, visit: held.life.visit,
+      ...(prepared.contractor !== undefined ? { contractor: prepared.contractor } : {}),
+      ...(unit !== undefined ? { unit } : {}),
+      ...(held.life.visit_new_email === true ? { new_email: true } : {}),
+    }).text;
+    await askAbout(case_id, 'visit', logged.action_id, aiAutomationTenantVisitAskMessage(call.rows ?? [], why, lead),
       AI_AUTOMATION_TENANT_VISIT_ASK_OPTIONS);
     return 'asked';
   };
@@ -703,7 +736,7 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     const reconciliation_id = aiAutomationReplyReconciliationId(held.case_id, settles);
     try {
       await deps.sendMail(args.from, {
-        to: [args.to], subject: args.subject, body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationAiLine(settings)),
+        to: [args.to], subject: args.subject, body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationSentLine(settings)),
         ...(options.unreviewed ? { automatic: true } : {}),
         ...(parent?.rfc_message_id !== undefined
           ? { in_reply_to: `<${parent.rfc_message_id}>`,
@@ -711,6 +744,13 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
           : {}),
         ...(thread_id !== null ? { thread_id } : {}),
         reconciliation_id,
+        before_dispatch: () => {
+          const current = deps.store.caseById(held.case_id)?.life;
+          if (current?.playbook !== 'tenant_request' || current.closed || current.handed_over || current.state !== 'booked'
+            || current.repair_review || current.reported_at !== held.life.reported_at || !sameTenantVisit(current.visit,held.life.visit)
+            || (current.visit_check_at !== undefined && current.visit_check_at <= now()))
+            throw new Error('This repair visit changed.');
+        },
       });
     } catch (error) {
       if (options.action_id !== undefined) unlearn(options.action_id, 'failed');
@@ -741,9 +781,11 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
     // The job declined: a day told to the tenant before, still waiting to go, is not theirs any more.
     if (stepped.contractor === 'declined') await withdrawWaiting(case_id, 'the contractor cannot do it', undefined, ['visit']);
     const check = stepped.visit === true || stepped.contractor === 'no_day' ? visitCheckOf(answer.read) : undefined;
-    const told = stepped.visit === true ? await decideVisit(case_id, check)
+    const told = stepped.visit === true
+      ? await decideVisit(case_id, check, false, false, stepped.contractor === 'moved' ? 'moved' : 'booked')
       : (stepped.contractor === 'booked' || stepped.contractor === 'moved') && life.handed_over ? 'held' as const : undefined;
-    if (!stepped.effects.includes('surface')) return;
+    // Asked about, the day is told by its question; one that could not be raised is told here, and asked about again.
+    if (!stepped.effects.includes('surface') || (told === 'asked' && waits(case_id, 'visit'))) return;
     await noticeOf(case_id, stepped.contractor, life, check, told, answer.thread.repair_at, answer.new_email === true);
   };
 
@@ -980,11 +1022,17 @@ export const createAiAutomationTenantContractors = (deps: TenantContractorsDeps)
   return {
     offer: async (case_id) => {
       const decided = await inLane(case_id, () => decideContractor(case_id), { raise: async () => undefined });
-      return { ...(decided.says !== undefined ? { says: decided.says } : {}), raise: () => inLane(case_id, decided.raise, undefined) };
+      return {
+        ...(decided.says !== undefined ? { says: decided.says } : {}),
+        raise: () => inLane(case_id, async () => {
+          await decided.raise();
+          return waits(case_id, 'contractor');
+        }, false),
+      };
     },
     answered: (case_id, answer) => inLane(case_id, () => answered(case_id, answer), undefined),
     late: (case_id) => inLane(case_id, () => late(case_id), undefined),
-    changed: (case_id) => inLane(case_id, () => askedAsItIs(case_id), undefined),
+    changed: (case_id, corrected = false) => inLane(case_id, () => askedAsItIs(case_id, corrected), false),
     unplaced,
     withdraw: (case_id, because, by, sends) => inLane(case_id, async () => {
       const again = deps.store.reapproval(case_id);

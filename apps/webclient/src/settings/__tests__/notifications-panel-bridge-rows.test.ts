@@ -8,6 +8,8 @@ import type {
 } from '@recued/contracts';
 
 import {
+  NOTIFICATIONS_BRIDGE_APPROVAL_NOTE,
+  NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR,
   NOTIFICATIONS_BRIDGE_EMPTY_ATTR,
   NOTIFICATIONS_BRIDGE_MODE_ATTR,
   NOTIFICATIONS_BRIDGE_MODE_BTN_ATTR,
@@ -450,5 +452,62 @@ describe('D-169 P1 notifications panel bridge rows', () => {
     expect(panel.getBridgeRowToggling().size).toBe(0);
     await panel.clickBridgeMode('bridge-2', 'notification');
     expect(panel.getBridgeRowError('bridge-2')).toContain('unpaired somewhere else');
+  });
+});
+
+describe('D-414 notifications panel: a Bridge with Approvals on answers as the owner', () => {
+  const mount = (
+    runDescribeBridges: () => Promise<{ rows: ReadonlyArray<NotificationBridgeRow> }>,
+  ) => {
+    const host = makeFakeElement('div');
+    const panel = mountNotificationsPanel({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      runDescribe: async () => ({ rows: channelRows }),
+      runSetChannel: async () => ({ ok: false, reason: 'ui_fixed' }),
+      runDescribeBridges,
+      runSetBridgeMode: async (args: { bridge_id: string; patch: Partial<NotificationBridgeRow['modes']> }) =>
+        okSettings(args.bridge_id, {
+          notification: args.patch.notification ?? false,
+          approval: args.patch.approval ?? false,
+        }),
+    });
+    return { host, panel };
+  };
+
+  const noteAboveTheSwitches = (host: FakeElement) => {
+    const notes = findAllByAttr(host, NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR);
+    expect(notes).toHaveLength(1);
+    expect(textOf(notes[0])).toBe(NOTIFICATIONS_BRIDGE_APPROVAL_NOTE);
+    const bridgeChannel = findByAttr(host, NOTIFICATIONS_ROW_CHANNEL_ATTR, 'bridge')!;
+    expect(findAllByAttr(bridgeChannel, NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR)).toHaveLength(1);
+    const group = notes[0].parent!;
+    const rows = findAllByAttr(group, NOTIFICATIONS_BRIDGE_ROW_ATTR);
+    expect(rows).toHaveLength(2);
+    expect(group.children.indexOf(notes[0])).toBeLessThan(group.children.indexOf(rows[0]));
+  };
+
+  it('says so once, above every paired Bridge and its switches, and still after a switch repaints the list', async () => {
+    const { host, panel } = mount(async () => ({ rows: bridgeRows }));
+    await panel.whenLoaded();
+    noteAboveTheSwitches(host);
+
+    await panel.clickBridgeMode('bridge-1', 'approval');
+    expect(panel.getBridgeRows().find((row) => row.client_token_id === 'bridge-1')?.modes.approval).toBe(true);
+    noteAboveTheSwitches(host);
+  });
+
+  it('is absent when no Bridge is paired or the list of devices could not load', async () => {
+    const empty = mount(async () => ({ rows: [] }));
+    await empty.panel.whenLoaded();
+    expect(findByAttr(empty.host, NOTIFICATIONS_BRIDGE_EMPTY_ATTR)).not.toBeNull();
+    expect(findAllByAttr(empty.host, NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR)).toHaveLength(0);
+
+    const failed = mount(async () => {
+      throw new Error('bridge roster offline');
+    });
+    await failed.panel.whenLoaded();
+    expect(findByAttr(failed.host, NOTIFICATIONS_BRIDGE_ROW_ERROR_ATTR)).not.toBeNull();
+    expect(findAllByAttr(failed.host, NOTIFICATIONS_BRIDGE_APPROVAL_NOTE_ATTR)).toHaveLength(0);
   });
 });

@@ -12,7 +12,7 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatClientDateTime } from '@recued/ui-shared';
 
-import { aiCaseItemLine } from '../../chat/ai-automation-case-bar.js';
+import { AI_CASE_NAME_SAID_MAX, aiCaseItemLine } from '../../chat/ai-automation-case-bar.js';
 import { classifyRpcError } from '../../shell/rpc-error-copy.js';
 import {
   AI_AUTOMATION_LOG_AGAIN_MS, AI_AUTOMATION_LOG_CONTROL_ATTR, AI_AUTOMATION_LOG_COUNTED_ATTR, AI_AUTOMATION_LOG_ENTRY_ATTR,
@@ -259,6 +259,37 @@ describe('D-410 slice 4b — an AI automation\'s log on its dish\'s page', () =>
     expect(h.doc.shown(h.control('more'))).toBe(true);
     expect(h.control('more').textContent).toBe(W.more);
     expect(h.reads).toHaveLength(1);
+  });
+
+  it('each entry says which case it is about: a stranger\'s words, so one line, cut, in quotes, and never a link', async () => {
+    const h = rig();
+    const about = (n: number): FakeEl => h.item(n).children[1]!;
+    const url = `https://pay.example/${'x'.repeat(200)}`;
+    h.reads[0]!.resolve(page([
+      entry(4, { case_name: 'Broken on arrival' }), entry(3, { case_name: ` Two\n lines <b>and</b> marks ` }),
+      entry(2, { case_name: url }), entry(1),
+    ]));
+    await settle();
+    expect(about(4).textContent).toBe('About “Broken on arrival”');
+    expect(about(3).textContent).toBe('About “Two lines <b>and</b> marks”');
+    expect(about(2).textContent).toBe(`About “${url.slice(0, AI_CASE_NAME_SAID_MAX)}…”`);
+    // Apart from the words around it, as text: a name written right to left turns nothing but itself.
+    expect(about(2).children.map((child) => child.tag)).toEqual(['span', 'bdi']);
+    // Its one link is Recued's own, to the case's Chat, and says which case to who cannot see the line.
+    const links = all(h.item(2)).filter((el) => el.tag === 'a');
+    expect(links.map((link) => link.href)).toEqual(['#chat/session/chat-1']);
+    expect(all(h.item(4)).find((el) => el.tag === 'a')!.getAttribute('aria-label'))
+      .toBe(`Its case: ${said(entry(4))} · About “Broken on arrival”`);
+    // One with no name says nothing of it.
+    expect(h.doc.shown(about(1))).toBe(false);
+    // The owner names the case's Chat: the entry says the new name, and is the same entry.
+    const kept = h.item(4);
+    h.panel.refresh();
+    h.reads[1]!.resolve(page([entry(4, { case_name: 'Ana, broken mug' }), entry(3), entry(2), entry(1)]));
+    await settle();
+    expect(h.item(4)).toBe(kept);
+    expect(about(4).textContent).toBe('About “Ana, broken mug”');
+    expect(h.doc.shown(about(3))).toBe(false);
   });
 
   it('says so when its AI has not acted yet, and offers nothing older', async () => {

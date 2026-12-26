@@ -8,7 +8,8 @@
  *                              is a rare multi-region pattern and
  *                              encoding would break the `.`).
  *    - path segment         → encodeURIComponent OR reject if the
- *                              value contains raw `/`.
+ *                              value contains raw `/`. A date and time keeps
+ *                              its colons (`INSTANT`).
  *    - query value          → encodeURIComponent.
  *    - fragment             → pass through (not used by any
  *                              ingredient today).
@@ -57,6 +58,10 @@ interface Segment {
 }
 
 const REF_RE = /\{\{([^}]+)\}\}/g;
+
+/** A whole date and time. A path may hold its colons as they are, and Carbon Intensity refuses them as `%3A`. Any other
+ *  value's stay encoded: after one, some services read the name of an action (`/v1/{{name}}:cancel`). */
+const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/u;
 
 /** Scan through the portion of the URL before the ref and classify
  *  which part of the URL the ref lands in. The scan is deliberately
@@ -128,7 +133,8 @@ const encodeForPosition = (
         `URL_REF_INVALID: ref '${ref}' value contains '/' — path-segment refs must resolve to a single path segment`,
       );
     }
-    return encodeURIComponent(value);
+    const encoded = encodeURIComponent(value);
+    return INSTANT.test(value) ? encoded.replaceAll('%3A', ':') : encoded;
   }
   if (position === 'query') {
     return encodeURIComponent(value);

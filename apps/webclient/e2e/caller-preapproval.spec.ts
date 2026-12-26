@@ -85,7 +85,7 @@ test('desktop app approvals confirms Stop allowing all and returns to the same g
   await page.waitForFunction(() => window.__app?.ready === true);
   const launcher = page.getByRole('button', { name: 'Runs without asking', exact: true });
   const approvals = page.getByRole('region', { name: 'Runs without asking', exact: true });
-  const search = page.getByRole('searchbox', { name: 'Find an operation' });
+  const search = page.getByRole('searchbox', { name: 'Find an action' });
   const shell = page.locator('[data-recued-webclient-content]');
   await expect(launcher).toBeInViewport({ ratio: 1 });
   await expect(approvals).toBeHidden();
@@ -121,7 +121,7 @@ test('desktop app approvals confirms Stop allowing all and returns to the same g
     { caller: CLAUDE, recipe_id: 'file-bill' },
   ]);
 
-  await page.getByRole('button', { name: 'Back to Ops', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Back to Actions', exact: true }).press('Enter');
   await expect(launcher).toBeFocused();
   await expect(approvals).toBeHidden();
   await expect(search).toHaveValue('core.ai');

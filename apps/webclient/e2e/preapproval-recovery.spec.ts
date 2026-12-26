@@ -25,13 +25,108 @@ test('refresh preserves a scope draft until its reviewed context changes', async
   });
   await refreshReview(page).click(); await expect(http).toBeChecked(); await expect(preapproval(page)).toContainText('Changed quarterly report');
   expect(await unloadGuarded(page)).toBe(false); await http.uncheck();
-  await preapproval(page).getByRole('button', { name: 'Bring this up to date', exact: true }).click();
+  await preapproval(page).getByRole('button', { name: 'Save selection', exact: true }).click();
   await expect(approveReview(page)).toBeEnabled(); expect(await unloadGuarded(page)).toBe(false);
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
 });
 
+test('the selection counts required reads, restores an empty draft and saves only independent choices', async ({ page }) => {
+  await openPreapproval(page, { resources: true });
+  await page.setViewportSize({ width: 390, height: 480 });
+  const review = preapproval(page);
+  const panel = review.getByRole('region', { name: 'Run controls' });
+  const send = review.getByRole('checkbox', { name: 'Send reviewed email' });
+  const read = review.getByRole('article', { name: 'report.pdf' });
+  const save = panel.getByRole('button', { name: 'Save selection' });
+  await expect(panel).toContainText('4 of 4 selected');
+  await expect(panel).toContainText('1 required step');
+  await send.uncheck();
+  await expect(panel).toContainText('3 of 4 selected');
+  await expect(panel).not.toContainText('1 required step');
+  await expect(read).toContainText('Excluded with its parent');
+  await expect(panel).not.toContainText('One yes covers everything');
+  for (const check of await review.getByRole('checkbox').all()) await check.uncheck();
+  await expect(panel).toContainText('0 of 4 selected');
+  await expect(panel).toContainText('Select at least one');
+  await expect(save).toBeDisabled();
+  await expect(approveReview(page)).toBeDisabled();
+  await expect(panel).not.toContainText('permanent changes');
+  await panel.getByRole('button', { name: 'Restore saved selection' }).click();
+  await expect(send).toBeChecked();
+  await expect(read).toContainText('Required by');
+  await expect(panel).toContainText('permanent changes');
+  expect(await unloadGuarded(page)).toBe(false);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.select'))).toBe(0);
+  await send.uncheck();
+  await save.click();
+  await expect(panel.getByText(/Selection saved/)).toBeFocused();
+  await expect(panel.getByText(/Selection saved/)).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.__preapprovalRecovery.calls.filter(call => call.method === 'preapproval.select')
+    .map(call => call.args.member_ids))).toEqual([['pam_http', 'pam_records', 'pam_calendar']]);
+  await send.check();
+  await expect(read).toContainText('Required by');
+  await expect(read).not.toContainText('Excluded');
+  await expect(panel).toContainText('Unsaved changes');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
+});
+
+test('an interrupted decision uses a fresh review after expiry, and never decides on refresh', async ({ page }) => {
+  const start = Date.UTC(2026, 11, 16, 12);
+  await page.clock.setFixedTime(start);
+  await openPreapproval(page, { interruptDecision: true, browserClock: true });
+  const review = preapproval(page);
+  await page.evaluate(now => {
+    const state = JSON.parse(sessionStorage.getItem('recued-test-preapproval')!);
+    state.review.challenge_expires_at = now + 60_000;
+    sessionStorage.setItem('recued-test-preapproval', JSON.stringify(state));
+  }, start);
+  await refreshReview(page).click();
+  await approveReview(page).click();
+  await expect(review.getByRole('alert')).toBeVisible();
+  await page.clock.setFixedTime(start + 61_000);
+  await page.evaluate(now => {
+    const state = JSON.parse(sessionStorage.getItem('recued-test-preapproval')!);
+    state.review.challenge = 'new-owner-review';
+    state.review.challenge_expires_at = now + 240_000;
+    sessionStorage.setItem('recued-test-preapproval', JSON.stringify(state));
+  }, start);
+  await review.getByRole('button', { name: 'Check status' }).click();
+  await expect(approveReview(page)).toBeEnabled();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
+  await approveReview(page).click();
+  await expect(review).toContainText('Approved, not run yet');
+  await expect(review).not.toContainText('Decide by');
+  await expect(review).not.toContainText('One yes covers');
+  const attempts = await page.evaluate(() => window.__preapprovalRecovery.calls.filter(call => call.method === 'preapproval.decide').map(call => call.args));
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]!.challenge).toBe('new-owner-review');
+  expect(attempts[1]!.request_id).not.toBe(attempts[0]!.request_id);
+});
+
+test('review expiry offers a read-only refresh while a passed deadline stays final', async ({ page }) => {
+  const start = Date.UTC(2026, 11, 16, 12);
+  await page.clock.setFixedTime(start);
+  await openPreapproval(page, { browserClock: true });
+  const review = preapproval(page);
+  await page.evaluate(now => {
+    const state = JSON.parse(sessionStorage.getItem('recued-test-preapproval')!);
+    state.review.challenge_expires_at = now + 1000;
+    sessionStorage.setItem('recued-test-preapproval', JSON.stringify(state));
+  }, start);
+  await refreshReview(page).click();
+  await expect(refreshReview(page)).toBeEnabled();
+  await page.clock.setFixedTime(start + 2000);
+  await expect(review.getByRole('button', { name: 'Refresh review' })).toBeVisible();
+  await expect(approveReview(page)).toBeDisabled();
+  await page.clock.setFixedTime(start + 301_000);
+  await expect(review).toContainText('The decision deadline has passed');
+  await expect(review.getByRole('button', { name: 'Refresh review' })).toHaveCount(0);
+  await expect(approveReview(page)).toBeDisabled();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
+});
+
 test('a pending decision guards departure and keeps the exact retry without stealing later shell focus', async ({ page }) => {
-  await openPreapproval(page, { held: ['preapproval.decide'] });
+  await openPreapproval(page, { held: ['preapproval.decide'], interruptDecision: true });
   await approveReview(page).focus(); await approveReview(page).press('Enter');
   await expect(preapproval(page).locator('[data-preapproval-progress]')).toBeFocused();
   expect(await unloadGuarded(page)).toBe(true);
@@ -39,10 +134,13 @@ test('a pending decision guards departure and keeps the exact retry without stea
   await page.evaluate(() => window.__app.setHash('#yours')); await expect.poll(() => dialogs.length).toBe(1);
   await expect(page).toHaveURL(/#approvals\/preapproval\/pap_browser$/u);
   const outside = page.locator('[data-recued-account-menu-trigger]'); await outside.focus();
-  await page.evaluate(() => window.__preapprovalRecovery.release('preapproval.decide', true));
+  await page.evaluate(() => window.__preapprovalRecovery.release('preapproval.decide'));
   await expect(preapproval(page).getByRole('alert')).toContainText('Review request unavailable'); await expect(outside).toBeFocused();
-  await page.evaluate(() => { window.__preapprovalRecovery.held = []; }); await approveReview(page).click();
-  await expect(preapproval(page)).toContainText('Execution: active');
+  await expect(approveReview(page)).toBeDisabled();
+  await page.evaluate(() => { window.__preapprovalRecovery.held = []; });
+  await preapproval(page).getByRole('button', { name: 'Check status' }).click();
+  await approveReview(page).click();
+  await expect(preapproval(page)).toContainText('Approved, not run yet');
   const requests = await page.evaluate(() => window.__preapprovalRecovery.calls.filter(call => call.method === 'preapproval.decide'));
   expect(requests).toHaveLength(2); expect(requests[1]).toEqual(requests[0]); expect(await unloadGuarded(page)).toBe(false);
 });
@@ -51,9 +149,12 @@ test('a saved decision followed by a failed read offers status recovery without 
   await openPreapproval(page, { failAfterDecision: true }); await approveReview(page).click();
   await expect(preapproval(page).getByRole('alert')).toContainText('Current status unavailable.');
   await expect(preapproval(page)).toContainText('Your decision was saved. Refresh to load its current status.');
-  await expect(approveReview(page)).toBeDisabled(); await expect(refreshReview(page)).toBeFocused();
+  const check = preapproval(page).getByRole('button', { name: 'Check status' });
+  await expect(approveReview(page)).toBeDisabled(); await expect(check).toBeFocused();
+  await expect(check).toBeInViewport({ ratio: 1 });
+  await expect(preapproval(page).getByRole('alert')).toBeInViewport({ ratio: 1 });
   await page.evaluate(() => { window.__preapprovalRecovery.failAfterDecision = false; });
-  await refreshReview(page).press('Enter'); await expect(preapproval(page)).toContainText('Execution: active');
+  await check.press('Enter'); await expect(preapproval(page)).toContainText('Approved, not run yet');
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
 });
 
@@ -154,7 +255,7 @@ test('an accepted departure retains the pending decision in server-switch review
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.get'))).toBe(reads);
   await expect(preapproval(page)).toHaveCount(0); await expect(page).toHaveURL(/#yours$/u);
   await page.evaluate(() => window.__app.setHash('#approvals/preapproval/pap_browser'));
-  await expect(preapproval(page)).toContainText('Execution: active'); expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
+  await expect(preapproval(page)).toContainText('Approved, not run yet'); expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
 });
 
 test('review-list pagination retains keyboard ownership through an error and the final page', async ({ page }) => {
@@ -280,7 +381,7 @@ for (const width of [360, 1280]) {
       await expect.poll(scroll).toBe(listTop);
     };
     const reviewHeading = preapproval(page).getByRole('heading', { name: 'Delivery review 0', exact: true });
-    const back = preapproval(page).getByRole('link', { name: 'Back to reviewed runs', exact: true });
+    const back = preapproval(page).getByRole('link', { name: 'Back to the runs', exact: true });
     await target.press('Enter');
     await expect(reviewHeading).toBeVisible();
     await page.goBack();
@@ -291,7 +392,7 @@ for (const width of [360, 1280]) {
 
     await target.press('Enter');
     await preapproval(page).getByRole('button', { name: 'Verify mail outcome', exact: true }).click();
-    await expect(preapproval(page).getByText('Verified outcome: succeeded')).toBeVisible();
+    await expect(preapproval(page).getByText('Checked: done')).toBeVisible();
     await back.press('Enter');
     await expect(outcome).toHaveValue('needs_checking');
     await expect(target).toHaveCount(0);

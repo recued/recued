@@ -3,9 +3,16 @@ import { isBrowserControlEvidence, type BrowserControlEvidence } from './browser
 import { isBrowserFieldEvidence, type BrowserFieldEvidence } from './browser-field-evidence.js';
 import { isBrowserExtractionTargets, type BrowserExtractionTargets } from './browser-extraction.js';
 import { isBrowserInteractionTargets, type BrowserInteractionTargets } from './browser-interactions.js';
-import { BROWSER_ACT_MAX_WAIT_SECONDS } from './browser-act.js';
+import { BROWSER_ACT_MAX_STEPS, BROWSER_ACT_MAX_WAIT_SECONDS } from './browser-act.js';
 
+/** Optional display index into one shortened, retained block. Never a locator map. */
+export interface BrowserRecordBlock {
+  block: string;
+  total: number;
+  titles: Array<{ ref: string; title: string }>;
+}
 export interface BrowserCurrentView {
+  record_block?: BrowserRecordBlock;
   page: string; url?: string; title?: string; outline: string; read_state: BrowserReadState;
   control_evidence?: BrowserControlEvidence; field_evidence?: BrowserFieldEvidence; extraction_targets?: BrowserExtractionTargets;
   interaction_targets?: BrowserInteractionTargets;
@@ -83,6 +90,8 @@ export interface BrowserPostActionState {
   /** One visible region controlled by the acknowledged target on this document. */
   controlled_region_ref?: string;
   after_step: number;
+  /** The adapter took a separate observation after later reads in this batch. */
+  view_after_reads?: true;
   action_status: 'acknowledged' | 'refused' | 'uncertain';
   /** Actual latest predicate outcome; unknown when its result was not observed.
    * A subsequent read/data failure does not change an earlier passed check. */
@@ -101,11 +110,20 @@ const object = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 const keys = (v: Record<string, unknown>, allowed: readonly string[]) => Object.keys(v).every(k => allowed.includes(k));
 const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
 const step = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 1 && Number(v) <= 20;
+export const isBrowserRecordBlock = (v: unknown): v is BrowserRecordBlock => object(v)
+  && keys(v, ['block', 'total', 'titles']) && typeof v.block === 'string' && /^b[1-9]\d{0,9}$/u.test(v.block)
+  && Array.isArray(v.titles) && v.titles.length >= 2 && v.titles.length <= 8
+  && Number.isSafeInteger(v.total) && Number(v.total) >= v.titles.length && Number(v.total) <= 32
+  && v.titles.every(item => object(item) && keys(item, ['ref', 'title']) && text(item.title, 120)
+    && typeof item.ref === 'string' && /^e[1-9]\d{0,8}$/u.test(item.ref))
+  && new Set(v.titles.map(item => item.ref)).size === v.titles.length && JSON.stringify(v).length <= 720;
 export const isBrowserCurrentView = (v: unknown): v is BrowserCurrentView => object(v)
-  && keys(v, ['page', 'url', 'title', 'outline', 'read_state', 'control_evidence', 'field_evidence', 'extraction_targets', 'interaction_targets', 'omitted']) && text(v.page, 512) && !/^https?:/i.test(v.page)
+  && keys(v, ['page', 'url', 'title', 'outline', 'read_state', 'control_evidence', 'field_evidence', 'extraction_targets', 'interaction_targets', 'omitted', 'record_block']) && text(v.page, 512) && !/^https?:/i.test(v.page)
   && (v.url === undefined || text(v.url, 2_048)) && (v.title === undefined || typeof v.title === 'string' && v.title.length <= 200)
   && typeof v.outline === 'string' && v.outline.length <= 3_000 && isBrowserReadState(v.read_state)
   && v.read_state.source === 'bridge_read' && v.read_state.scope.form === 'outline'
+  && (v.record_block === undefined || isBrowserRecordBlock(v.record_block) && v.read_state.complete && !v.read_state.truncated
+    && v.read_state.loading === false && v.read_state.scope.kind === 'page' && v.outline.includes('…(' + v.record_block.block + ')'))
   && (v.control_evidence === undefined || isBrowserControlEvidence(v.control_evidence))
   && (v.field_evidence === undefined || v.read_state.loading !== true && isBrowserFieldEvidence(v.field_evidence))
   && (v.extraction_targets === undefined || isBrowserExtractionTargets(v.extraction_targets)
@@ -139,9 +157,11 @@ export const isBrowserFailureObservation = (v: unknown): v is BrowserFailureObse
     : v.view_status === 'unavailable' && v.view === undefined && ['read_failed', 'not_fresh', 'cancelled'].includes(String(v.reason)))
   && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
 export const isBrowserPostActionState = (v: unknown): v is BrowserPostActionState => {
-  if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before'])
+  if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'view_after_reads', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before'])
     || v.target !== undefined && !isBrowserActionTarget(v.target)
-    || !Number.isSafeInteger(v.after_step) || Number(v.after_step) < 1 || Number(v.after_step) > 20
+    || !Number.isSafeInteger(v.after_step) || Number(v.after_step) < 1 || Number(v.after_step) > BROWSER_ACT_MAX_STEPS
+    || v.view_after_reads !== undefined && (v.view_after_reads !== true || v.view_status !== 'fresh'
+      || v.action_status !== 'acknowledged' || Number(v.after_step) === BROWSER_ACT_MAX_STEPS)
     || !['acknowledged', 'refused', 'uncertain'].includes(String(v.action_status))
     || !['passed', 'failed', 'unknown', 'not_requested'].includes(String(v.check_status)) || v.application_outcome !== 'unverified'
     || !text(v.before_page, 512) || /^https?:/i.test(v.before_page)

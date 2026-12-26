@@ -335,29 +335,12 @@ describe('extractVariableDefault', () => {
     expect(extractVariableDefault({ label: 'Subject', type: 'string' })).toBeUndefined();
   });
 
-  it('returns the first option for an enum hint with own options and no own default', () => {
-    const firstOption = { id: 'a' };
+  it('⛔ a choice nobody made is none, never its first option', () => {
+    const priority = { label: 'Priority', type: 'enum', options: ['low', 'medium', 'high'] };
 
-    expect(
-      extractVariableDefault({
-        label: 'Mode',
-        type: 'enum',
-        options: [firstOption, { id: 'b' }],
-      }),
-    ).toBe(firstOption);
-  });
-
-  it('prefers an own default over the first enum option', () => {
-    const defaultValue = { id: 'default' };
-
-    expect(
-      extractVariableDefault({
-        label: 'Mode',
-        type: 'enum',
-        default: defaultValue,
-        options: [{ id: 'a' }, { id: 'b' }],
-      }),
-    ).toBe(defaultValue);
+    expect(extractVariableDefault(priority)).toBeUndefined();
+    expect(extractVariableDefault({ ...priority, optional: true })).toBeUndefined();
+    expect(extractVariableDefault({ ...priority, default: 'medium' })).toBe('medium');
   });
 
   it('returns undefined for a hint with prototype-inherited default and own label', () => {

@@ -70,6 +70,9 @@ export const handleCompositionDecompose = (
     };
   }
 
+  if (args.expected_revision !== undefined && args.expected_revision !== draft.revision) {
+    return { ok: false, code: 'conflict', message: 'This draft changed. Review the latest version.', issues: [] };
+  }
   const validation = validateComposition(draft.body, { recipeValidator: validateRecipe });
   const review = compileForReview(draft.body) as CompositionReviewView;
   if (!validation.valid || !isDecomposedArtifacts(validation.decomposed)) {

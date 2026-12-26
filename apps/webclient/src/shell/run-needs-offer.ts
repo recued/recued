@@ -65,13 +65,21 @@ export const programNeedStep = (
     : { text: need.label !== undefined ? `Open ${need.label}` : 'Open its pack', href: serializeShellRoute('packs', need.pack_slug) },
 });
 
-/** D-346 follow-up — turns a program's switch on for the owner (`cli.reachability.set`). */
-export type ProgramSwitchSet = (need: Pick<RunSwitchNeed, 'ingredient_id' | 'operation_id'>) => Promise<void>;
+/** D-346 follow-up — turns a program's switch on for the owner (`cli.reachability.set`), or, with `entry_keys`, the
+ *  owner's switches for what a run does in a pack's own records (`contract.grant.write`). */
+export type ProgramSwitchSet = (need: Pick<RunSwitchNeed, 'ingredient_id' | 'operation_id' | 'entry_keys'>) => Promise<void>;
 
-/** A program switched off for the owner: what happened, and its pack's page. */
+/** What is switched on now, said in place of what was off. */
+export const switchedOnWords = (need: Pick<RunSwitchNeed, 'label' | 'entry_keys'>): string =>
+  need.entry_keys !== undefined ? 'It is on now.'
+    : `${need.label !== undefined ? `${need.label}'s program` : 'Its program'} is on now.`;
+
+/** A program switched off for the owner, or what the run does in a pack's own records: what happened, and the pack's page. */
 const switchNeedStep = (need: RunSwitchNeed): { lead: string; link: { text: string; href: string } | null } => ({
-  lead: `${need.label !== undefined ? `${need.label} runs a program on your server that` : 'A program this run uses'} `
-    + 'is switched off for you, so the run stopped there.',
+  lead: need.entry_keys !== undefined
+    ? `What this run does in ${need.label ?? 'its pack'} is switched off for you, so ${need.went_on === true ? 'that part did not run' : 'it stopped there'}.`
+    : `${need.label !== undefined ? `${need.label} runs a program on your server that` : 'A program this run uses'} `
+      + `is switched off for you, so ${need.went_on === true ? 'what needed it did not run' : 'the run stopped there'}.`,
   link: need.pack_slug === undefined
     ? null
     : { text: need.label !== undefined ? `Open ${need.label}` : 'Open its pack', href: serializeShellRoute('packs', need.pack_slug) },
@@ -192,12 +200,14 @@ export const runNeedsStep = (needs: readonly RunNeed[], turnOn?: ProgramSwitchSe
           action: {
             text: switches.length === 1 ? 'Turn it on' : 'Turn them on',
             run: async () => {
-              for (const need of switches) await turnOn({ ingredient_id: need.ingredient_id, operation_id: need.operation_id });
+              for (const { ingredient_id, operation_id, entry_keys } of switches) {
+                await turnOn({ ingredient_id, operation_id, ...(entry_keys !== undefined ? { entry_keys } : {}) });
+              }
             },
             // Said in place of what was off, so it names what is on.
-            done: `${switches.length === 1
-              ? `${switches[0]!.label !== undefined ? `${switches[0]!.label}'s program` : 'Its program'} is`
-              : 'Their programs are'} on now. Run it again.`,
+            done: `${switches.length === 1 ? switchedOnWords(switches[0]!)
+              : switches.every((need) => need.entry_keys === undefined) ? 'Their programs are on now.'
+                : 'They are on now.'} Run it again.`,
           },
         }
       : moveTo !== undefined
@@ -214,7 +224,7 @@ export const runNeedsStep = (needs: readonly RunNeed[], turnOn?: ProgramSwitchSe
   };
 };
 
-/** The run dialog's next step for a run that returned errors, or null. */
+/** The run dialog's next step for a run that returned errors or went on past items that failed, or null. */
 export const runNeedsNextStep = (result: ServerExecuteResponse, turnOn?: ProgramSwitchSet, move?: BrowserMove): RunModal.RunModalNextStep | null =>
   runNeedsStep(needsOf(result), turnOn, move);
 

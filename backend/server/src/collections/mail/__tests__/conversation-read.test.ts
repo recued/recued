@@ -40,6 +40,16 @@ describe('retained mail conversation reads', () => {
     expect(f.work.get('sent')).toEqual(expect.objectContaining(sent));
   });
 
+  it('names the sender of each email that carries a name', () => {
+    const f = fixture();
+    const named = record('named', 'thread-a', 101);
+    named.hot_fields.sender_name = 'Riverside Garage';
+    f.work.upsert(named); f.work.upsert(record('plain'));
+    const result = getMailConversation(f.deps, { slug: 'work', record_id: 'named' });
+    expect(result.anchor).toMatchObject({ from: 'sender@example.test', sender_name: 'Riverside Garage' });
+    expect(result.messages.map(message => message.sender_name)).toEqual(['Riverside Garage', undefined]);
+  });
+
   it('pages a timestamp burst without gaps or duplicates and retains an older opened anchor separately', () => {
     const f = fixture();
     for (let index = 0; index < 65; index++) f.work.upsert(record(`mail-${String(index).padStart(2, '0')}`));

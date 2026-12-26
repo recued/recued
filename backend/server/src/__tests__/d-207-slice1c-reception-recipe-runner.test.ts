@@ -184,7 +184,15 @@ describe('D-207 slice 1c — the runner goes THROUGH the gate, not around it', (
     const h = harness();
     await run(h);
     const [, req] = h.handleExecute.mock.calls[0] as unknown as [unknown, { context: Record<string, unknown> }];
-    expect(req.context).toEqual({ reception_submission: { email: 'v@example.com', note: 'hi' } });
+    expect(req.context).toMatchObject({ reception_submission: { email: 'v@example.com', note: 'hi' } });
+  });
+
+  it('it is told which submission it is and which form took it, whatever the visitor typed', async () => {
+    const h = harness();
+    await createReceptionRecipeRunner({ ...h }).run({ ...runInput('ep1', 'sub_1'), submission: { reference_id: 'typed', reception_record: 'typed' } });
+    const [, req] = h.handleExecute.mock.calls[0] as unknown as [unknown, { context: Record<string, unknown> }];
+    expect(req.context.reception_record).toEqual({ reference_id: 'sub_1', endpoint_id: 'ep1' });
+    expect(Object.keys(req.context).sort()).toEqual(['reception_record', 'reception_submission']);
   });
 });
 

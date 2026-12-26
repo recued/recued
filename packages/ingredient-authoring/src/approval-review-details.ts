@@ -6,40 +6,33 @@
  *  approvals named the action and never what it would change — a held unlock read
  *  "wants to run …lock.unlock" with no door named.
  *
- *  🔑 THE DECLARED INTERFACE, NEVER THE RAW HELD ARGS. D-270's fence holds: a
- *  checkpoint keeps its call's args unredacted, so nothing here enumerates them.
  *  The rows come from the action's own installed `request_schema` — the fields
- *  its pack declared, the same contract the gateway enforces — and only those the
- *  held call actually carries (an optional field it does not send commits to
- *  nothing, so leaving it out is not a partial block).
+ *  its pack declared, the same contract the gateway enforces, in its order — and
+ *  only those the held call actually carries (an optional field it does not send
+ *  commits to nothing, so leaving it out is not a partial block). 2026-12-23: what
+ *  the call carries beyond them is added after (`withEveryValue`, the server).
  *
  *  ⛔ A SECRET IS A ROW WITH ITS VALUE HIDDEN, NEVER A MISSING ROW. D-270 makes
  *  the block all-or-nothing — "a reader who sees three of four values has no way
  *  to know a fourth exists" — so a password field is listed and its value is
  *  not. The same names are hidden INSIDE a JSON body (`body_raw`, the commonest
  *  field in the corpus). The match is by name, so it is a display hygiene rule,
- *  not a boundary: a pack that needs exact control declares `editable_args`,
- *  which always wins.
+ *  not a boundary: name a secret as one.
  *
  *  ⚠ DISPLAY ONLY. This never feeds `resolveArgEditSchema`, whose allowlist is
  *  also what reception may EDIT at approve time; nothing becomes editable here. */
 
-import type { ArgEditField, MetaFieldType } from '@recued/contracts';
-
-/** Above this many fields a summary stops being one; the card shows no block, as
- *  before, and the payload stays in its technical details. Measured: median 2,
- *  p90 5, max 205 declared fields per action. */
-export const DEFAULT_REVIEW_FIELD_MAX = 12;
+import { isRetryKey, readArgPath, type ArgEditField, type MetaFieldType } from '@recued/contracts';
 
 export const HIDDEN_SECRET_VALUE = 'Hidden: this looks like a secret';
 
 const SECRET_WORD =
-  /(password|passphrase|passwd|secret|token|api[_-]?key|authori[sz]ation|credential|private[_-]?key|cookie)/i;
+  /(password|passphrase|passwd|passcode|secret|token|api[_-]?key|authori[sz]ation|credential|private[_-]?key|cookie|(?:^|[_-])(?:pin|otp|cvv|cvc|pwd)$|(?:security|verification)[_-]?code)/i;
 /** A field that NAMES or POINTS AT a secret is not one: `secret_name`, `token_id`. */
 const NAMES_A_SECRET = /(name|id|ids|type|count|url|uri|hint|expires?(_at)?|expiry)$/i;
 const TRANSPORT_PREFIX = /^(body|query|path|header|headers)\./;
 /** Plumbing, not what the action changes: a retry key says nothing to approve. */
-const PLUMBING = /idempotency/i;
+export { isRetryKey };
 /** Fields whose humanized key would read badly. */
 const LABELS: Readonly<Record<string, string>> = { body_raw: 'Data sent' };
 
@@ -66,17 +59,6 @@ const hideSecretsInJsonText = (text: string): string => {
   try { return JSON.stringify(hideSecretsIn(JSON.parse(text))); } catch { return text; }
 };
 
-const readArgPath = (args: Record<string, unknown>, key: string): unknown => {
-  if (Object.hasOwn(args, key)) return args[key];
-  if (!key.includes('.')) return undefined;
-  let cursor: unknown = args;
-  for (const segment of key.split('.')) {
-    if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor)) return undefined;
-    cursor = (cursor as Record<string, unknown>)[segment];
-  }
-  return cursor;
-};
-
 const metaTypeOf = (node: unknown): MetaFieldType => {
   const type = node !== null && typeof node === 'object' ? (node as { type?: unknown }).type : undefined;
   if (type === 'integer' || type === 'number') return 'number';
@@ -87,8 +69,20 @@ const metaTypeOf = (node: unknown): MetaFieldType => {
   return 'string';
 };
 
+/** One value of a call as a review row: under its own name, and hidden when that name is a secret's. */
+export const reviewField = (
+  key: string, value: unknown, type: MetaFieldType,
+): { readonly field: ArgEditField; readonly value: unknown } => {
+  const secret = isSecretShapedKey(key);
+  return {
+    // The transport prefix is plumbing; the card humanizes the rest.
+    field: { key, type: secret ? 'string' : type, label: LABELS[key] ?? key.replace(TRANSPORT_PREFIX, '') },
+    value: secret ? HIDDEN_SECRET_VALUE : typeof value === 'string' ? hideSecretsInJsonText(value) : hideSecretsIn(value),
+  };
+};
+
 /** The fields to show and the values to show them with, or null when there is
- *  nothing honest to show (no declared fields, none carried, or too many). */
+ *  nothing honest to show (no declared fields, or none carried). */
 export const defaultReviewDetails = (
   request_schema: unknown,
   args: Record<string, unknown>,
@@ -97,20 +91,13 @@ export const defaultReviewDetails = (
     ? (request_schema as { properties?: unknown }).properties : undefined;
   if (properties === null || typeof properties !== 'object' || Array.isArray(properties)) return null;
   const carried = Object.keys(properties)
-    .filter((key) => !PLUMBING.test(key) && readArgPath(args, key) !== undefined);
-  if (carried.length === 0 || carried.length > DEFAULT_REVIEW_FIELD_MAX) return null;
+    .filter((key) => !isRetryKey(key) && readArgPath(args, key) !== undefined);
+  if (carried.length === 0) return null;
   const shown: Record<string, unknown> = {};
   const fields = carried.map((key): ArgEditField => {
-    const value = readArgPath(args, key);
-    const secret = isSecretShapedKey(key);
-    shown[key] = secret ? HIDDEN_SECRET_VALUE
-      : typeof value === 'string' ? hideSecretsInJsonText(value) : hideSecretsIn(value);
-    return {
-      key,
-      type: secret ? 'string' : metaTypeOf((properties as Record<string, unknown>)[key]),
-      // The transport prefix is plumbing; the card humanizes the rest.
-      label: LABELS[key] ?? key.replace(TRANSPORT_PREFIX, ''),
-    };
+    const row = reviewField(key, readArgPath(args, key), metaTypeOf((properties as Record<string, unknown>)[key]));
+    shown[key] = row.value;
+    return row.field;
   });
   return { fields, args: shown };
 };

@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { isFileCloudCapture } from '@recued/contracts';
 
 const escape = (value: string): string => value.replace(/[&<>"']/g,
@@ -11,7 +12,7 @@ export const renderFileCloudCapture = (value: unknown): string => {
     `<div><dt>${escape(label)}</dt><dd>${escape(text)}</dd></div>`;
   return `<section data-file-cloud-capture aria-label="Cloud source" style="overflow-wrap:anywhere">
     <p>Saved copy from <strong>${escape(value.source_label)}</strong></p>
-    <p>Captured ${escape(new Date(value.captured_at).toLocaleString())}. Later cloud changes do not update this copy.</p>
+    <p>Captured ${escape(formatClientDateTime(value.captured_at))}. Later cloud changes do not update this copy.</p>
     <details><summary>Source details</summary><dl>
       ${field('Original filename', value.filename)}
       ${value.export_as ? field('Exported filename', value.export_as.filename) + field('Export format', value.export_as.mime_type) : ''}

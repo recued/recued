@@ -3,7 +3,7 @@ import { isPackReconnectWorklist, type PackReconnectGroup, type PackReconnectReq
 import { isAuthenticationRepairWorklist, CONNECTION_NAME_REGEX, type AuthenticationRepairCaller, type AuthenticationRepairWorklist, type AuthenticationRepairGroup, type AuthenticationRepairTarget } from '@recued/contracts';
 import { connectionsAccountAddress, connectionsEnrollAddress, connectionsReviewAccessAddress, connectionsOAuthAppsAddress, connectionsVerifyAccessAddress } from '../connections/connections-navigation.js';
 import { cloudFileSourceSlug } from '../data/cloud-file-explorer.js';
-import { authenticationIncidentHistoryHref } from '@recued/ui-shared';
+import { authenticationIncidentHistoryHref, formatClientDateTime } from '@recued/ui-shared';
 import type { ReconnectWorklistReturn } from './reconnect-worklist-continuity.js';
 import { createAuthenticationAccessPanel, appendAuthenticationAccessSummary, AUTHENTICATION_ACCESS_STYLES } from '../connections/authentication-access-panel.js';
 import { appendLatestAuthenticationAccess, LATEST_AUTHENTICATION_ACCESS_STYLES } from '../connections/authentication-access-summary.js';
@@ -108,7 +108,7 @@ export const createReconnectWorklistPanel = (deps: {
     if (repairError) { const p = node('p', repairError); p.setAttribute('role', 'alert'); section.appendChild(p); }
     for (const message of repairs?.unavailable ?? []) { const p = node('p', message); p.setAttribute('role', 'status'); section.appendChild(p); }
     if (repairs) {
-      const observed = node('p', 'Local status as of ' + new Date(repairs.observed_at).toLocaleString() + '. Only an access check confirms vendor permissions and access.');
+      const observed = node('p', 'Local status as of ' + formatClientDateTime(repairs.observed_at) + '. Only an access check confirms vendor permissions and access.');
       observed.className = 'reconnect-worklist-observed'; section.appendChild(observed);
     }
     if (notice) { const p = node('p', notice); p.setAttribute('role', 'status'); section.appendChild(p); }
@@ -187,7 +187,7 @@ export const createReconnectWorklistPanel = (deps: {
         const chip = node('span', authLabel(account)); chip.className = 'reconnect-worklist-chip'; heading.appendChild(chip);
         article.appendChild(heading);
         for (const issue of account.issues) {
-          const p = node('p', issue.message + (issue.observed_at === undefined ? '' : ' Recorded ' + new Date(issue.observed_at).toLocaleString() + '.'));
+          const p = node('p', issue.message + (issue.observed_at === undefined ? '' : ' Recorded ' + formatClientDateTime(issue.observed_at) + '.'));
           p.className = 'reconnect-worklist-issue'; p.setAttribute('data-authentication-repair-issue', issue.code); article.appendChild(p);
         }
         // The fix comes first: the exact local destination for each target.

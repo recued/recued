@@ -49,6 +49,7 @@ import {
   type CliToolState,
   type PackListEntry,
   type PackToolStatus,
+  type PacksListResult,
   type PacksToolStatusResult,
   thingStepWords,
 } from '@recued/contracts';
@@ -74,6 +75,9 @@ interface PackBrowseContinuityFilter {
   readonly installedOnly: boolean;
   readonly filtersOpen?: boolean;
 }
+
+/** What `packs.list` says of every installed pack, the ones its roster lacks included. */
+type InstalledInventory = NonNullable<PacksListResult['installed_versions']>;
 
 /** One roster pack the union corpus + install-state join read. Only the display
  *  + join fields are used; `manifest` (present on `PackListEntry`) feeds the
@@ -123,7 +127,7 @@ export interface RosterPack {
  *  reads `installed` / `installed_any_version` / `installed_versions`. */
 export type PackInstalledListCaller = () => Promise<{
   packs: ReadonlyArray<RosterPack>;
-  installed_versions?: ReadonlyArray<{ slug: string; version: number }>;
+  installed_versions?: InstalledInventory;
 }>;
 
 export interface MountPackDiscoveryOptions {
@@ -219,18 +223,8 @@ export const unionCorpus = (
   return [...catalog, ...extra];
 };
 
-/** service_kind slug → human label for the filter chips. Unknown kinds fall
- *  through to the raw slug. */
-const SERVICE_KIND_LABEL: Record<string, string> = {
-  entity_platform: 'Platform',
-  cli: 'CLI',
-  workflow: 'Workflow',
-  channel_door: 'Channel',
-  reception: 'Reception',
-};
-
 // Lives in `discover-specs.ts` alongside `recipeSpec` — see the note there.
-import { packSpec } from './discover-specs.js';
+import { packSpec, SERVICE_KIND_LABEL } from './discover-specs.js';
 
 export { packSpec };
 
@@ -504,10 +498,11 @@ export const packBadges = (
 
 export const packMeta = (r: CatalogPackRow): string => {
   // Installs omitted at 0 — see `recipeMeta`: `download_count` has no writer, so
-  // an unconditional chip asserted "0 installs" with nothing behind it.
-  const parts = [r.publisher_id];
+  // an unconditional chip asserted "0 installs" with nothing behind it. Items too:
+  // a pack of actions alone has none, and "0 items" reads as an empty pack.
+  const parts = r.publisher_id === '' ? [] : [r.publisher_id];
   if (r.download_count > 0) parts.push(`${r.download_count} install${r.download_count === 1 ? '' : 's'}`);
-  parts.push(`${r.item_count} item${r.item_count === 1 ? '' : 's'}`);
+  if (r.item_count > 0) parts.push(`${r.item_count} item${r.item_count === 1 ? '' : 's'}`);
   return parts.join(' · ');
 };
 
@@ -597,12 +592,12 @@ export const mountPackDiscovery = (
   let currentLookup: (slug: string) => number | null = () => null;
   /** The `installed_versions` inventory from the last roster snapshot — the ONLY
    *  place a marketplace-installed pack (absent from `packs[]`) appears. */
-  let installedInventory: ReadonlyArray<{ slug: string; version: number }> = [];
+  let installedInventory: InstalledInventory = [];
   // Last SUCCESSFUL roster — reused when a refresh's `packs.list` transiently
   // rejects (e.g. a broadcast-driven refresh racing a server hiccup) so the
   // install-state + roster-only rows keep their last-known values rather than
   // collapsing to "everything available" / dropping installed packs.
-  let lastRoster: { packs: ReadonlyArray<RosterPack>; installed_versions?: ReadonlyArray<{ slug: string; version: number }> } | null = null;
+  let lastRoster: { packs: ReadonlyArray<RosterPack>; installed_versions?: InstalledInventory } | null = null;
   // Last-known bundled roster — the packs the server MIGHT not know about. Used
   // to detect the ones it definitely doesn't (pinned rows, below).
   let bundledRoster: ReadonlyArray<RosterPack> = [];
@@ -624,7 +619,7 @@ export const mountPackDiscovery = (
    *  closing only via the atomic install-inventory follow-on. */
   const buildLookup = (
     packs: ReadonlyArray<RosterPack>,
-    installed_versions?: ReadonlyArray<{ slug: string; version: number }>,
+    installed_versions?: InstalledInventory,
   ): ((slug: string) => number | null) => {
     const invBySlug = new Map((installed_versions ?? []).map((iv) => [iv.slug, iv.version] as const));
     const bundledSlugs = new Set(packs.map((p) => p.slug));
@@ -765,7 +760,7 @@ export const mountPackDiscovery = (
   };
 
   const applyRoster = (
-    src: { packs: ReadonlyArray<RosterPack>; installed_versions?: ReadonlyArray<{ slug: string; version: number }> } | null,
+    src: { packs: ReadonlyArray<RosterPack>; installed_versions?: InstalledInventory } | null,
   ): ReadonlyArray<RosterPack> => {
     const roster = src?.packs ?? [];
     bundledRoster = roster;
@@ -877,6 +872,8 @@ export const mountPackDiscovery = (
         slug: iv.slug,
         version: iv.version,
         installed: true,
+        ...(iv.name !== undefined ? { name: iv.name } : {}),
+        ...(iv.description !== undefined ? { description: iv.description } : {}),
       }));
     }
     return rows;

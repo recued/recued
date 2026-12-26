@@ -33,7 +33,7 @@ test('Settings Housekeeping previews known, empty and unavailable source counts'
       });
       window.__app.setHash('#settings/housekeeping');
     }, count);
-    await page.getByRole('button', { name: 'Run enrichment.summary now' }).click();
+    await page.getByRole('button', { name: 'Run Mail summary now' }).click();
     const dialog = page.getByRole('dialog', { name: 'Run "Mail summary digest"?' });
     await expect(dialog).toContainText('Estimates cover the full source population');
     await expect(dialog).toContainText('Record count unavailable');
@@ -49,7 +49,7 @@ test('Settings Housekeeping previews known, empty and unavailable source counts'
     if (count === 3) await page.screenshot({ path: testInfo.outputPath('housekeeping-preview-mobile.png'), fullPage: true });
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await page.getByRole('button', { name: 'Expand summary details' }).click();
+    await page.getByRole('button', { name: 'Expand Mail summary details' }).click();
     const unknownReadScope = page.locator('.housekeeping-drawer-scope-entry').filter({ hasText: 'data.contact' });
     await expect(unknownReadScope).toContainText('Record count unavailable');
     if (count !== undefined) await expect(unknownReadScope).not.toContainText(`${count} records`);
@@ -71,15 +71,15 @@ test('Settings Housekeeping identifies repeated producer actions', async ({ page
     '[data-action="housekeeping-run-now-open"]'
       + '[data-task-id="enrichment.thread_signals"]',
   );
-  await expect(summaryRun).toHaveAccessibleName('Run enrichment.summary now');
+  await expect(summaryRun).toHaveAccessibleName('Run Mail summary now');
   await expect(signalsRun).toHaveAccessibleName(
-    'Run enrichment.thread_signals now',
+    'Run Thread signals now',
   );
   await expect(page.getByRole('button', {
-    name: 'Expand summary details',
+    name: 'Expand Mail summary details',
   })).toBeVisible();
   await expect(page.getByRole('button', {
-    name: 'Expand thread_signals details',
+    name: 'Expand Thread signals details',
   })).toBeVisible();
   const filterHeights = await page
     .locator('.housekeeping-producer-cost-segment')
@@ -129,11 +129,11 @@ test('Settings Housekeeping keeps every mobile control full-size and in bounds',
   };
 
   await expect(page.getByRole('button', {
-    name: 'Expand summary details',
+    name: 'Expand Mail summary details',
   })).toBeVisible();
   await assertTargets();
 
-  await page.getByRole('button', { name: 'Expand summary details' }).click();
+  await page.getByRole('button', { name: 'Expand Mail summary details' }).click();
   await expect(page.getByRole('link', {
     name: 'Manage read access in Contracts →',
   })).toBeVisible();
@@ -141,7 +141,7 @@ test('Settings Housekeeping keeps every mobile control full-size and in bounds',
 
   await page.getByRole('button', { name: 'Reset topic…' }).click();
   await expect(page.getByRole('dialog', {
-    name: 'Reset enrichment topic summary',
+    name: 'Reset Mail summary',
   })).toBeVisible();
   await assertTargets();
 });
@@ -155,7 +155,7 @@ test('Settings Housekeeping Run-now dialog owns keyboard focus', async ({ page, 
   await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
 
   const trigger = page.getByRole('button', {
-    name: 'Run enrichment.summary now',
+    name: 'Run Mail summary now',
   });
   await trigger.click();
 
@@ -195,12 +195,12 @@ test('Settings Housekeeping Reset dialog owns keyboard focus', async ({ page, br
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
 
-  await page.getByRole('button', { name: 'Expand summary details' }).click();
+  await page.getByRole('button', { name: 'Expand Mail summary details' }).click();
   const trigger = page.getByRole('button', { name: 'Reset topic…' });
   await trigger.click();
 
   const dialog = page.getByRole('dialog', {
-    name: 'Reset enrichment topic summary',
+    name: 'Reset Mail summary',
   });
   const toggle = dialog.getByRole('checkbox', {
     name: 'Also drop confidence-drift baselines for this topic',
@@ -241,9 +241,13 @@ const openHousekeepingSchedule = async (page: Page, query = '') => {
   await page.goto(`${HARNESS_URL}?housekeeping=ready&settle_reads=1&hold_rpc=${scheduleWriteRpc}&${query}#settings/housekeeping`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const panel = page.locator('[data-recued-housekeeping-panel-host]');
-  const schedule = panel.getByRole('region', { name: 'Idle schedule', exact: true });
+  // Inspect the original mounted draft even when the user has moved to
+  // a different view while a write is in flight.
+  const schedule = panel.locator('.housekeeping-schedule');
+  const scheduleTab = panel.getByRole('tab', { name: 'Idle schedule', exact: true });
+  const producersTab = panel.getByRole('tab', { name: 'AI producers', exact: true });
   return {
-    panel, schedule,
+    panel, schedule, scheduleTab, producersTab,
     preset: (value: string) => schedule.locator(`[data-action="housekeeping-preset-pick"][value="${value}"]`),
     budget: schedule.locator('[data-action="housekeeping-custom-budget"]'),
     interval: schedule.locator('[data-action="housekeeping-custom-interval"]'),
@@ -287,8 +291,8 @@ const expectSavedCustomSchedule = async (fields: Awaited<ReturnType<typeof openH
 
 const openHousekeepingBiasHints = async (page: Page, query = '') => {
   const fields = await openHousekeepingSchedule(page, `housekeeping_bias_hints=ready&${query}`);
-  await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
-  const drawer = fields.panel.getByRole('region', { name: 'Detail drawer for summary', exact: true });
+  await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
+  const drawer = fields.panel.locator('.housekeeping-drawer[data-topic="summary"]');
   const disclosure = drawer.locator('details.housekeeping-drawer-coverage-bias');
   const summary = disclosure.locator('summary');
   await expect(summary).toHaveText('Prompt bias hints (1)');
@@ -300,7 +304,7 @@ const openHousekeepingRunNowRefresh = async (page: Page, query = '') => {
   page.on('pageerror', (error) => errors.push(error.message));
   const fields = await openHousekeepingSchedule(page, query);
   const trigger = fields.panel.getByRole('button', {
-    name: 'Run enrichment.summary now', exact: true,
+    name: 'Run Mail summary now', exact: true,
   });
   await expect(trigger).toBeVisible();
   const before = await page.evaluate(() => window.__app.rpcCallCount('housekeeping.status.read'));
@@ -331,10 +335,10 @@ const openHousekeepingResetPreview = async (page: Page, query = '') => {
   page.on('pageerror', (error) => errors.push(error.message));
   const fields = await openHousekeepingSchedule(page,
     `housekeeping_reset=tracked&hold_rpc=housekeeping.topic.reset&${query}`);
-  await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).focus();
+  await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).focus();
   await page.keyboard.press('Enter');
   const trigger = fields.panel.getByRole('button', { name: 'Reset topic…', exact: true });
-  const dialog = page.getByRole('dialog', { name: 'Reset enrichment topic summary', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Reset Mail summary', exact: true });
   const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
   const toggle = dialog.getByRole('checkbox', {
     name: 'Also drop confidence-drift baselines for this topic', exact: true,
@@ -416,7 +420,7 @@ for (const size of [
         await fields.target.focus();
         expect(await page.evaluate((rpc) => window.__app.rpcCallCount(rpc), operation.rpc)).toBe(1);
         if (operation.action === 'housekeeping-drift-dismiss') {
-          await expect(fields.panel.getByRole('region', { name: 'Detail drawer for summary', exact: true })).toHaveCount(0);
+          await expect(fields.panel.getByRole('region', { name: 'Detail drawer for Mail summary', exact: true })).toHaveCount(0);
         } else {
           const otherRpc = operation.action === 'housekeeping-promotion-promote'
             ? 'housekeeping.trust.dismiss_promotion' : 'housekeeping.trust.write';
@@ -448,7 +452,7 @@ for (const size of [
         await page.evaluate(() => window.__app.setHash('#data'));
         await expect(fields.panel).toHaveCount(0);
         await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
-        await expect(fields.panel.getByRole('region', { name: 'Idle schedule', exact: true })).toBeVisible();
+        await expect(fields.panel.getByRole('region', { name: 'AI producers', exact: true })).toBeVisible();
         await expect(fields.banner).toHaveCount(0);
         expect(fields.errors).toEqual([]);
       });
@@ -482,7 +486,7 @@ for (const size of [
     test(`Settings Housekeeping banner focus ${size.name} respects a newer dialog after ${operation.name}`, async ({ page }) => {
       await page.setViewportSize(size.viewport);
       const fields = await openHousekeepingBannerWrite(page, operation);
-      const trigger = fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true });
+      const trigger = fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true });
       await trigger.focus();
       await page.keyboard.press('Enter');
       const cancel = fields.panel.locator('[data-action="housekeeping-run-now-cancel"]');
@@ -569,7 +573,7 @@ const remountDriftPanel = async (page: Page, panel: Locator) => {
   await page.evaluate(() => window.__app.setHash('#data'));
   await expect(panel).toHaveCount(0);
   await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
-  await expect(panel.getByRole('region', { name: 'Idle schedule', exact: true })).toBeVisible();
+  await expect(panel.getByRole('region', { name: 'AI producers', exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('housekeeping.drift.read'))).toBeGreaterThan(reads);
   await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 };
@@ -625,7 +629,7 @@ for (const size of [
           await target.fill('summary');
           await target.evaluate((element) => (element as HTMLInputElement).setSelectionRange(2, 5, 'backward'));
         } else if (owner === 'dialog') {
-          await fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true }).focus();
+          await fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true }).focus();
           await page.keyboard.press('Enter');
           target = fields.panel.locator('[data-action="housekeeping-run-now-cancel"]');
         }
@@ -753,7 +757,7 @@ for (const size of [
         } else if (owner === 'header') {
           target = page.getByRole('button', { name: 'Search your data', exact: true });
         } else if (owner === 'dialog') {
-          await fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true }).focus();
+          await fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true }).focus();
           await page.keyboard.press('Enter');
           target = fields.panel.locator('[data-action="housekeeping-run-now-cancel"]');
         } else {
@@ -863,7 +867,7 @@ const promotionEventOwner = async (page: Page, fields: Awaited<ReturnType<typeof
     await target.fill('summary');
     await target.evaluate((element) => (element as HTMLInputElement).setSelectionRange(2, 5, 'backward'));
   } else {
-    await fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true }).focus();
+    await fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true }).focus();
     await page.keyboard.press('Enter');
     target = fields.panel.locator('[data-action="housekeeping-run-now-cancel"]');
   }
@@ -1001,7 +1005,7 @@ for (const size of [
           await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
           await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('housekeeping.trust.read'))).toBe(beforeRemount + 1);
           await releaseTopicTrustWrite(page, 'housekeeping.trust.read');
-          await expect(fields.schedule).toBeVisible();
+          await expect(fields.producersTab).toBeVisible();
           if (genuine) await expect(fields.banner).toBeVisible();
           else await expect(fields.banner).toHaveCount(0);
           expect(fields.errors).toEqual([]);
@@ -1067,7 +1071,7 @@ for (const size of [
             await target.evaluate((element) => (element as HTMLInputElement).setSelectionRange(2, 5, 'backward'));
           } else if (owner === 'header') target = page.getByRole('button', { name: 'Search your data', exact: true });
           else {
-            await fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true }).focus();
+            await fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true }).focus();
             await page.keyboard.press('Enter');
             target = fields.panel.locator('[data-action="housekeeping-run-now-cancel"]');
           }
@@ -1248,7 +1252,7 @@ const openHousekeepingTrustWrite = async (page: Page, control: string, query = '
   page.on('pageerror', (error) => errors.push(error.message));
   const fields = await openHousekeepingSchedule(page,
     `housekeeping_trust=tracked&hold_rpc=housekeeping.trust.write&${query}`);
-  await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).focus();
+  await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).focus();
   await page.keyboard.press('Enter');
   const action = control === 'run-policy' ? 'housekeeping-trust-state-pick' : 'housekeeping-pool-policy-pick';
   const group = fields.panel.locator(control === 'run-policy'
@@ -1329,7 +1333,7 @@ for (const size of [
         await page.evaluate(() => window.__app.setHash('#data'));
         await expect(fields.panel).toHaveCount(0);
         await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
-        if (control === 'model-pool') await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
+        if (control === 'model-pool') await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
         await expect(fields.target).toBeChecked();
         expect(fields.errors).toEqual([]);
       });
@@ -1364,7 +1368,7 @@ for (const size of [
     test(`Settings Housekeeping trust focus ${size.name} respects a newer dialog after ${control} completes`, async ({ page }) => {
       await page.setViewportSize(size.viewport);
       const fields = await openHousekeepingTrustWrite(page, control);
-      const trigger = fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true });
+      const trigger = fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true });
       await trigger.focus();
       await page.keyboard.press('Enter');
       const dialog = page.getByRole('dialog', { name: 'Run "Mail summary digest"?', exact: true });
@@ -1490,13 +1494,13 @@ for (const size of [
     const fields = await openHousekeepingResetPreview(page);
     await page.keyboard.press('Escape');
     await expect(fields.dialog).toHaveCount(0);
-    await fields.panel.getByRole('button', { name: 'Collapse summary details', exact: true }).focus();
+    await fields.panel.getByRole('button', { name: 'Collapse Mail summary details', exact: true }).focus();
     await page.keyboard.press('Enter');
-    await fields.panel.getByRole('button', { name: 'Expand thread_signals details', exact: true }).focus();
+    await fields.panel.getByRole('button', { name: 'Expand Thread signals details', exact: true }).focus();
     await page.keyboard.press('Enter');
     await fields.trigger.focus();
     await page.keyboard.press('Enter');
-    const dialog = page.getByRole('dialog', { name: 'Reset enrichment topic thread_signals', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Reset Thread signals', exact: true });
     const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
     await expect(dialog).toHaveAttribute('data-phase', 'previewing');
     // Two closed summary previews remain ahead of the new topic's reply.
@@ -1546,7 +1550,7 @@ for (const size of [
   test(`Settings Housekeeping Run-now refresh ${size.name} preserves the drawer link and its native navigation`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingRunNowRefresh(page);
-    await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).focus();
+    await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).focus();
     await page.keyboard.press('Enter');
     const link = fields.panel.getByRole('link', { name: 'Manage read access in Contracts →', exact: true });
     await link.focus();
@@ -1561,7 +1565,7 @@ for (const size of [
   test(`Settings Housekeeping Run-now refresh ${size.name} respects a newer producer dialog`, async ({ page, browserName }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingRunNowRefresh(page);
-    const trigger = fields.panel.getByRole('button', { name: 'Run enrichment.thread_signals now', exact: true });
+    const trigger = fields.panel.getByRole('button', { name: 'Run Thread signals now', exact: true });
     await trigger.focus();
     await page.keyboard.press('Enter');
     const dialog = page.getByRole('dialog', { name: 'Run "Thread relationship signals"?', exact: true });
@@ -1630,6 +1634,7 @@ for (const size of [
   test(`Settings Housekeeping schedule focus ${size.name} follows the exact preset through keyboard picks`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page);
+    await fields.scheduleTab.click();
     for (const preset of ['light', 'balanced', 'aggressive', 'custom']) {
       const radio = fields.preset(preset);
       await radio.focus();
@@ -1656,6 +1661,7 @@ for (const size of [
   test(`Settings Housekeeping schedule focus ${size.name} preserves unblurred number text and its native caret`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page);
+    await fields.scheduleTab.click();
     await fields.preset('custom').focus();
     await page.keyboard.press('Space');
     await fields.budget.fill('6500');
@@ -1688,6 +1694,7 @@ for (const size of [
   test(`Settings Housekeeping schedule focus ${size.name} retains hour selects and allows Tab out of changed numbers`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page);
+    await fields.scheduleTab.click();
     await fields.preset('custom').focus();
     await page.keyboard.press('Space');
     await expect(fields.start).toHaveAccessibleName('Run window start hour');
@@ -1713,6 +1720,7 @@ for (const size of [
   test(`Settings Housekeeping schedule focus ${size.name} owns a busy Save and persists all custom fields`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page);
+    await fields.scheduleTab.click();
     await fillCustomSchedule(page, fields);
     await fields.save.focus();
     await page.keyboard.press('Enter');
@@ -1742,12 +1750,14 @@ for (const size of [
     await page.evaluate(() => window.__app.setHash('#data'));
     await expect(page).toHaveURL(/#data$/);
     await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
+    await fields.scheduleTab.click();
     await expectSavedCustomSchedule(fields);
   });
 
   test(`Settings Housekeeping schedule focus ${size.name} keeps a failed draft and accepts an explicit retry`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page, 'housekeeping_save=fail-first');
+    await fields.scheduleTab.click();
     await fillCustomSchedule(page, fields);
     await fields.save.focus();
     await page.keyboard.press('Enter');
@@ -1780,8 +1790,8 @@ for (const size of [
       const fields = await openHousekeepingSchedule(page, outcome === 'failure' ? 'housekeeping_save=fail-first' : '');
       const next = browserName === 'webkit' ? 'Alt+Tab' : 'Tab';
       const previous = browserName === 'webkit' ? 'Alt+Shift+Tab' : 'Shift+Tab';
-      await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
-      const drawer = fields.panel.getByRole('region', { name: 'Detail drawer for summary', exact: true });
+      await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
+      const drawer = fields.panel.getByRole('region', { name: 'Detail drawer for Mail summary', exact: true });
       const link = drawer.getByRole('link', { name: 'Manage read access in Contracts →', exact: true });
       const reset = drawer.getByRole('button', { name: 'Reset topic…', exact: true });
       await reset.focus();
@@ -1790,11 +1800,13 @@ for (const size of [
       await refreshScheduleStatus(page);
       await expect(link).toBeFocused();
 
+      await fields.scheduleTab.click();
       await fields.preset('light').focus();
       await page.keyboard.press('Space');
       await fields.save.focus();
       await page.keyboard.press('Enter');
       await expect(fields.save).toHaveText('Saving…');
+      await fields.producersTab.click();
       await reset.focus();
       await page.keyboard.press(previous);
       await expect(link).toBeFocused();
@@ -1816,12 +1828,14 @@ for (const size of [
       const errors: string[] = [];
       page.on('pageerror', (error) => errors.push(error.message));
       const fields = await openHousekeepingSchedule(page, outcome === 'failure' ? 'housekeeping_save=fail-first' : '');
+      await fields.scheduleTab.click();
       await fields.preset('light').focus();
       await page.keyboard.press('Space');
       await fields.save.focus();
       await page.keyboard.press('Enter');
       await expect(fields.save).toHaveText('Saving…');
-      await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
+      await fields.producersTab.click();
+      await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
       const link = fields.panel.getByRole('link', { name: 'Manage read access in Contracts →', exact: true });
       await expect(link).toHaveAttribute('href', '#contracts');
       await link.focus();
@@ -1836,6 +1850,7 @@ for (const size of [
       await expect(page).toHaveURL(/#contracts$/);
       await expect(outside).toBeFocused();
       await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
+      await fields.scheduleTab.click();
       await expect(fields.schedule).toContainText(outcome === 'failure' ? 'Currently balanced' : 'Currently light');
       expect(await page.evaluate((rpc) => window.__app.rpcCallCount(rpc), scheduleWriteRpc)).toBe(1);
       expect(errors).toEqual([]);
@@ -1845,12 +1860,14 @@ for (const size of [
       test(`Settings Housekeeping schedule focus ${size.name} preserves ${owner} ownership after ${outcome}`, async ({ page }) => {
         await page.setViewportSize(size.viewport);
         const fields = await openHousekeepingSchedule(page, outcome === 'failure' ? 'housekeeping_save=fail-first' : '');
+        await fields.scheduleTab.click();
         await fillCustomSchedule(page, fields);
         await fields.save.focus();
         await page.keyboard.press('Enter');
         await expect(fields.save).toHaveText('Saving…');
         const target = owner === 'search' ? fields.search : page.getByRole('button', { name: 'Search your data', exact: true });
         if (owner === 'search') {
+          await fields.producersTab.click();
           await fields.search.fill('summary');
           await fields.search.evaluate((input: HTMLInputElement) => input.setSelectionRange(2, 4, 'backward'));
         } else await target.focus();
@@ -1873,12 +1890,14 @@ for (const size of [
   test(`Settings Housekeeping schedule focus ${size.name} respects an open Run-now dialog when Save completes`, async ({ page }) => {
     await page.setViewportSize(size.viewport);
     const fields = await openHousekeepingSchedule(page);
+    await fields.scheduleTab.click();
     await fields.preset('light').focus();
     await page.keyboard.press('Space');
     await fields.save.focus();
     await page.keyboard.press('Enter');
     await expect(fields.save).toHaveText('Saving…');
-    const trigger = page.getByRole('button', { name: 'Run enrichment.summary now', exact: true });
+    await fields.producersTab.click();
+    const trigger = page.getByRole('button', { name: 'Run Mail summary now', exact: true });
     await trigger.focus();
     await page.keyboard.press('Enter');
     const dialog = page.getByRole('dialog', { name: 'Run "Mail summary digest"?' });
@@ -1916,6 +1935,7 @@ for (const size of [
       await page.keyboard.press(previous);
       await expect(fields.summary).toBeFocused();
 
+      await fields.scheduleTab.click();
       await fields.preset('light').focus();
       await page.keyboard.press('Space');
       await expect(fields.disclosure).toHaveAttribute('open');
@@ -1925,6 +1945,7 @@ for (const size of [
       await expect(fields.save).toHaveText('Saving…');
       await expect(fields.disclosure).toHaveAttribute('open');
       await expect(fields.save).toBeFocused();
+      await fields.producersTab.click();
       await fields.summary.focus();
       await refreshScheduleStatus(page);
       await expect(fields.disclosure).toHaveAttribute('open');
@@ -1948,13 +1969,17 @@ for (const size of [
       test(`Settings Housekeeping prompt bias ${size.name} preserves ${owner} focus after ${outcome}`, async ({ page }) => {
         await page.setViewportSize(size.viewport);
         const fields = await openHousekeepingBiasHints(page, outcome === 'failure' ? 'housekeeping_save=fail-first' : '');
+        await fields.scheduleTab.click();
         await fields.preset('light').focus();
         await page.keyboard.press('Space');
+        await fields.producersTab.click();
         await fields.summary.focus();
         await page.keyboard.press('Enter');
+        await fields.scheduleTab.click();
         await fields.save.focus();
         await page.keyboard.press('Enter');
         await expect(fields.save).toHaveText('Saving…');
+        await fields.producersTab.click();
         await expect(fields.disclosure).toHaveAttribute('open');
         const target = owner === 'read-access'
           ? fields.drawer.getByRole('link', { name: 'Manage read access in Contracts →', exact: true })
@@ -1985,23 +2010,23 @@ for (const size of [
     const fields = await openHousekeepingBiasHints(page);
     await fields.summary.focus();
     await page.keyboard.press('Enter');
-    await fields.panel.getByRole('button', { name: 'Collapse summary details', exact: true }).click();
-    await fields.panel.getByRole('button', { name: 'Expand thread_signals details', exact: true }).click();
-    const thread = fields.panel.getByRole('region', { name: 'Detail drawer for thread_signals', exact: true });
+    await fields.panel.getByRole('button', { name: 'Collapse Mail summary details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Expand Thread signals details', exact: true }).click();
+    const thread = fields.panel.getByRole('region', { name: 'Detail drawer for Thread signals', exact: true });
     const threadDisclosure = thread.locator('details.housekeeping-drawer-coverage-bias');
     await expect(threadDisclosure).not.toHaveAttribute('open');
     await threadDisclosure.locator('summary').focus();
     await page.keyboard.press('Enter');
-    await fields.panel.getByRole('button', { name: 'Collapse thread_signals details', exact: true }).click();
-    await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Collapse Thread signals details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
     await expect(fields.disclosure).toHaveAttribute('open');
     await fields.summary.focus();
     await page.keyboard.press('Space');
-    await fields.panel.getByRole('button', { name: 'Collapse summary details', exact: true }).click();
-    await fields.panel.getByRole('button', { name: 'Expand thread_signals details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Collapse Mail summary details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Expand Thread signals details', exact: true }).click();
     await expect(threadDisclosure).toHaveAttribute('open');
-    await fields.panel.getByRole('button', { name: 'Collapse thread_signals details', exact: true }).click();
-    await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Collapse Thread signals details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
     await expect(fields.disclosure).not.toHaveAttribute('open');
     await fields.summary.focus();
     await page.keyboard.press('Enter');
@@ -2013,7 +2038,7 @@ for (const size of [
     await page.evaluate(() => window.__app.setHash('#data'));
     await expect(fields.panel).toHaveCount(0);
     await page.evaluate(() => window.__app.setHash('#settings/housekeeping'));
-    await fields.panel.getByRole('button', { name: 'Expand summary details', exact: true }).click();
+    await fields.panel.getByRole('button', { name: 'Expand Mail summary details', exact: true }).click();
     await expect(fields.disclosure).not.toHaveAttribute('open');
   });
 
@@ -2023,17 +2048,19 @@ for (const size of [
       const fields = await openHousekeepingBiasHints(page);
       await fields.summary.focus();
       await page.keyboard.press('Enter');
+      await fields.scheduleTab.click();
       await fields.preset('light').focus();
       await page.keyboard.press('Space');
       await fields.save.focus();
       await page.keyboard.press('Enter');
       await expect(fields.save).toHaveText('Saving…');
+      await fields.producersTab.click();
       const trigger = modal === 'run-now'
-        ? fields.panel.getByRole('button', { name: 'Run enrichment.summary now', exact: true })
+        ? fields.panel.getByRole('button', { name: 'Run Mail summary now', exact: true })
         : fields.drawer.getByRole('button', { name: 'Reset topic…', exact: true });
       await trigger.focus();
       await page.keyboard.press('Enter');
-      const dialog = page.getByRole('dialog', { name: modal === 'run-now' ? 'Run "Mail summary digest"?' : 'Reset enrichment topic summary', exact: true });
+      const dialog = page.getByRole('dialog', { name: modal === 'run-now' ? 'Run "Mail summary digest"?' : 'Reset Mail summary', exact: true });
       const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
       await expect(cancel).toBeFocused();
       await refreshScheduleStatus(page);
@@ -2050,3 +2077,92 @@ for (const size of [
     });
   }
 }
+
+test('Housekeeping reviews a filtered producer and returns to the original alert, filters and expansion', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const { panel, search } = await openHousekeepingSchedule(page, 'housekeeping_banners=ready&housekeeping_trust=tracked');
+  const computed = panel.getByRole('button', { name: 'Computed', exact: true });
+  await computed.click();
+  await expect(computed).toBeInViewport();
+  await search.fill('thread');
+  await panel.getByRole('button', { name: 'Expand Thread signals details' }).click();
+  const original = panel.getByRole('region', { name: 'Detail drawer for Thread signals' });
+  await expect(original).toBeVisible();
+  const alert = panel.getByRole('button', { name: 'Review confidence drift for Mail summary' });
+  await alert.press('Enter');
+  const title = panel.getByRole('heading', { name: 'Confidence drift for summary' });
+  const details = panel.getByRole('region', { name: 'Detail drawer for Mail summary' });
+  await expect(title).toBeFocused();
+  await expect(title).toBeInViewport();
+  await expect(details.getByRole('heading', { name: 'Drift', exact: true })).toBeInViewport();
+  await expect(panel.getByRole('group', { name: 'Run policy for Mail summary' })).toBeInViewport();
+  await expect(original).toHaveCount(0);
+  await publishNewerDriftSignal(page);
+  await expect(details.locator('.housekeeping-drawer-drift')).toHaveAttribute('data-severity', 'moderate');
+  await expect(title).toBeFocused();
+  await panel.getByRole('button', { name: 'Run Mail summary now' }).click();
+  await expect(panel.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(details).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(alert).toBeFocused();
+  await expect(alert).toBeInViewport();
+  await expect(computed).toHaveAttribute('aria-pressed', 'true');
+  await expect(search).toHaveValue('thread');
+  await expect(original).toBeVisible();
+  await expect(details).toHaveCount(0);
+  const actions = ['trust.write', 'drift.dismiss', 'trust.dismiss_promotion', 'task.run_now', 'topic.reset'];
+  expect(await page.evaluate(keys => keys.filter(key => window.__app.rpcCallCount('housekeeping.' + key)), actions)).toEqual([]);
+});
+
+test('Housekeeping Finder and tab history preserve unsaved custom hours and raw number inputs', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const fields = await openHousekeepingSchedule(page, 'housekeeping_banners=ready');
+  const finder = page.getByRole('searchbox', { name: 'Find a setting' });
+  await finder.fill('idle schedule');
+  await finder.press('Enter');
+  await expect(fields.scheduleTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page).toHaveURL(/#settings\/housekeeping\/find\/idle-schedule$/);
+  await fillCustomSchedule(page, fields);
+  await fields.end.selectOption('8');
+  await expect(fields.end).toHaveAccessibleDescription(/leave no time for maintenance/);
+  await fields.end.selectOption('19');
+  await expect(fields.end).not.toHaveAccessibleDescription(/leave no time for maintenance/);
+  await fields.interval.fill('');
+  await finder.fill('confidence drift');
+  await finder.press('Enter');
+  await expect(fields.producersTab).toHaveAttribute('aria-selected', 'true');
+  await expect(fields.scheduleTab).toContainText('Unsaved changes');
+  await expect(fields.schedule).toBeHidden();
+  await refreshScheduleStatus(page);
+  await page.goBack();
+  await expect(fields.schedule).toBeVisible();
+  await expect(fields.budget).toHaveValue('065000');
+  await expect(fields.interval).toHaveValue('');
+  await expect(fields.start).toHaveValue('8');
+  await expect(fields.end).toHaveValue('19');
+  await fields.scheduleTab.press('ArrowLeft');
+  await expect(fields.producersTab).toBeFocused();
+  await expect(page).toHaveURL(/#settings\/housekeeping\/find\/ai-producers$/);
+  await fields.producersTab.press('ArrowRight');
+  await expect(fields.scheduleTab).toBeFocused();
+  await expect(fields.budget).toHaveValue('065000');
+  await expect(fields.interval).toHaveValue('');
+  expect(await page.evaluate(rpc => window.__app.rpcCallCount(rpc), scheduleWriteRpc)).toBe(0);
+});
+
+test('Housekeeping identifies a missing drift source without opening another producer', async ({ page }) => {
+  const { panel } = await openHousekeepingSchedule(page);
+  await expect(panel.getByRole('button', { name: 'Expand Mail summary details' })).toBeVisible();
+  await page.evaluate(now => window.__app.fireMessage({ type: 'server_event', event: {
+    kind: 'enrichment_drift_detected', source_topic: 'retired', computed_at: now,
+    severity: 'moderate', psi: 0.2, cursor: 104,
+  } }), FIXED_NOW);
+  const alert = panel.getByRole('button', { name: 'Review confidence drift for retired' });
+  await alert.click();
+  await expect(panel.getByText('This producer is no longer in the current list.', { exact: false })).toBeInViewport();
+  await expect(panel.getByRole('group', { name: /Run policy/ })).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Back to producers' }).click();
+  await expect(alert).toBeFocused();
+  await expect(panel.getByRole('button', { name: 'Expand Mail summary details' })).toBeVisible();
+});

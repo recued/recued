@@ -40,26 +40,28 @@ const strength: CanonicalEvent = { source_id: 'strength', calendar_id: 'local', 
 const disposers: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const dispose of disposers.splice(0).reverse()) await dispose(); });
 
+const changesOf = (event: CanonicalEvent, patch: Parameters<typeof calendarUpdateChanges>[1]) => calendarUpdateChanges(event, patch, 'local');
+
 describe('what an update would change of an event', () => {
   it('is the fields whose value the event does not have already', () => {
-    expect(calendarUpdateChanges(strength, { start_at: FRI_16, end_at: FRI_17, timezone: 'Europe/Dublin', is_all_day: false })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { start_at: SAT_16, end_at: SAT_17, timezone: 'Europe/Dublin', is_all_day: false }))
+    expect(changesOf(strength, { start_at: FRI_16, end_at: FRI_17, timezone: 'Europe/Dublin', is_all_day: false })).toEqual([]);
+    expect(changesOf(strength, { start_at: SAT_16, end_at: SAT_17, timezone: 'Europe/Dublin', is_all_day: false }))
       .toEqual(['start_at', 'end_at']);
-    expect(calendarUpdateChanges(strength, { summary: 'Strength session' })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { summary: 'Gym' })).toEqual(['summary']);
-    expect(calendarUpdateChanges(strength, { status: 'confirmed' })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { status: 'cancelled' })).toEqual(['status']);
+    expect(changesOf(strength, { summary: 'Strength session' })).toEqual([]);
+    expect(changesOf(strength, { summary: 'Gym' })).toEqual(['summary']);
+    expect(changesOf(strength, { status: 'confirmed' })).toEqual([]);
+    expect(changesOf(strength, { status: 'cancelled' })).toEqual(['status']);
     // A zone it has another of is a change; one it has none of is no change by itself: its times read the same.
-    expect(calendarUpdateChanges(strength, { timezone: 'America/New_York' })).toEqual(['timezone']);
-    expect(calendarUpdateChanges({ ...strength, timezone: '' }, { start_at: FRI_16, end_at: FRI_17, timezone: 'Europe/Dublin' })).toEqual([]);
+    expect(changesOf(strength, { timezone: 'America/New_York' })).toEqual(['timezone']);
+    expect(changesOf({ ...strength, timezone: '' }, { start_at: FRI_16, end_at: FRI_17, timezone: 'Europe/Dublin' })).toEqual([]);
     // 2026-12-11 (D-343 §10.47) — nor is another zone sent with times: they are instants. The season's 12-11 run sent the
     //   times the event had with "UTC", and the move went to the owner again. With other times, the times are the change.
-    expect(calendarUpdateChanges(strength, { start_at: FRI_16, end_at: FRI_17, timezone: 'UTC' })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { start_at: FRI_16, timezone: 'UTC' })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { start_at: SAT_16, end_at: SAT_17, timezone: 'UTC' })).toEqual(['start_at', 'end_at']);
+    expect(changesOf(strength, { start_at: FRI_16, end_at: FRI_17, timezone: 'UTC' })).toEqual([]);
+    expect(changesOf(strength, { start_at: FRI_16, timezone: 'UTC' })).toEqual([]);
+    expect(changesOf(strength, { start_at: SAT_16, end_at: SAT_17, timezone: 'UTC' })).toEqual(['start_at', 'end_at']);
     // An empty description is none.
-    expect(calendarUpdateChanges(strength, { description: '' })).toEqual([]);
-    expect(calendarUpdateChanges(strength, { description: 'Legs' })).toEqual(['description']);
+    expect(changesOf(strength, { description: '' })).toEqual([]);
+    expect(changesOf(strength, { description: 'Legs' })).toEqual(['description']);
   });
 
   it('says when an event is on the owner\'s clock, an all-day one by its days', () => {
@@ -113,9 +115,12 @@ describe('2026-12-07 — a calendar update the event already has is refused befo
   it('the calendar\'s own check says what an update would change, with the event as it stands', async () => {
     const r = await rig();
     expect(r.stack.writeChecks.update({ slug: 'local', source_id: 'strength', patch: { start_at: FRI_16, end_at: FRI_17, timezone: 'Europe/Dublin' } }))
-      .toEqual({ changes: [], event: { summary: 'Strength session', start_at: FRI_16, end_at: FRI_17, is_all_day: false } });
+      .toEqual({ changes: [], event: { summary: 'Strength session', start_at: FRI_16, end_at: FRI_17, is_all_day: false, timezone: 'Europe/Dublin', status: 'confirmed' }, alert: { sent_by: 'recued' } });
     expect(r.stack.writeChecks.update({ slug: 'local', source_id: 'strength', patch: { start_at: SAT_16, end_at: SAT_17 } }).changes)
       .toEqual(['start_at', 'end_at']);
+    // A place it has not got is not a place taken away.
+    expect(r.stack.writeChecks.update({ slug: 'local', source_id: 'strength', patch: { location: '' } }).changes).toEqual([]);
+    expect(r.stack.writeChecks.update({ slug: 'local', source_id: 'strength', patch: { location: 'Gym 2' } }).changes).toEqual(['location']);
   });
 
   it('the season\'s repeated move is refused before the owner is asked, and in a run before the calendar is called', async () => {

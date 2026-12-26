@@ -53,10 +53,13 @@ import {
   deriveCompanyNorm,
   deriveNameKey,
   evaluateContactMatch,
+  emailLocalPart,
   fallbackDisplayName,
+  namesSpelledBy,
   isActor,
   isOriginSurface,
   isContactAliasPlatform,
+  type KnownSenderDomain,
   normalizeAliasPattern,
   resolveContactIdentity,
   sanitizeNetworkDomains,
@@ -697,6 +700,21 @@ export const ensureContactSchema = (db: Database.Database): void => {
       ON ${CONTACT_SOURCE_BLOB_TABLE} (contact_id);
   `);
 
+  // D-410 ruling 14 (2026-12-25) — when the owner first saved this contact themself, in their app or from a file of theirs:
+  // set once, and no other writer clears it. ⛔ The origin facets cannot say it: they name the row's LAST writer, so a
+  // recipe that notes a phone number takes the owner off a contact they saved. Null: mail, a calendar, a form, a recipe or
+  // an AI made it, and the owner has not saved it since.
+  if (!cols.has('owner_saved_at')) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE ${CONTACT_TABLE} ADD COLUMN owner_saved_at INTEGER`);
+      // What the rows still tell of saves before this column: the app's stamp, the relationship only the owner sets, and
+      // the file import, the one writer that put values down as typed (`manual`) and stamped nothing.
+      db.exec(`UPDATE ${CONTACT_TABLE} SET owner_saved_at = updated_at
+        WHERE relationship IS NOT NULL OR (origin_actor = 'user_self' AND origin_surface = 'client_rpc')
+           OR (origin_surface = 'system' AND contact_id IN (SELECT contact_id FROM ${CONTACT_ATTRIBUTE_TABLE} WHERE source = 'manual'))`);
+    })();
+  }
+
   // D-192 C-2 slice 6a — RE-KEY the mirror from `(vendor, remote_id)` to
   // `(source_id, remote_id)`.
   //
@@ -1219,7 +1237,14 @@ export interface ContactWriteOptions {
    *  dispatch; absent → `'system'`. SERVER-DETERMINED, same boundary as
    *  `origin_actor`. */
   origin_surface?: OriginSurface;
+  /** 2026-12-25 — the owner's own act, though not their typing: a file of theirs they import. Said apart from the origin
+   *  facets, whose `client_rpc` reads a row as typed by the owner, which a file's text is not. SERVER-DETERMINED. */
+  saved_by_owner?: true;
 }
+
+/** Whether a write is the owner saving the contact: in their own app, or from their own file (`owner_saved_at`). */
+const ownerSaves = (opts: ContactWriteOptions): boolean =>
+  opts.saved_by_owner === true || (opts.origin_actor === 'user_self' && opts.origin_surface === 'client_rpc');
 
 /** Manual writes can defer their events until a surrounding import commits. */
 export interface ManualContactWriteOptions extends ContactWriteOptions {
@@ -1355,6 +1380,12 @@ export interface ContactStore {
    *  Uncapped, like `listAllNamesAndCompanies` — under-returning a PII seed set is a leak, not
    *  a smaller answer. */
   listRecallAddressSeeds(): { streets: string[]; domains: string[] };
+  /** 2026-12-25 (D-410 ruling 14) — every domain an address here has, with when it was first there and whether the owner
+   *  keeps someone at it: what a sender's domain is held against (`lookalikeDomainOf`). Uncapped, like the read above. */
+  listSenderDomains(): KnownSenderDomain[];
+  /** Whether the owner keeps the contact this address is one of: never because mail or a calendar brought it, which makes
+   *  a contact of anyone. */
+  ownerKeeps(address: string): boolean;
   /** D-167 (recall path, off-cap) — resolve text-extracted identifier candidates to
    *  the canonical stored forms of the contacts they match, STORE-WIDE + exact (no
    *  cap). The text-driven replacement for the recall index's old
@@ -2011,6 +2042,10 @@ export const createContactStore = (
        WHERE email = ?`,
   );
   const deleteStmt = db.prepare(`DELETE FROM ${CONTACT_TABLE} WHERE email = ?`);
+  const ownerSavedStmt = db.prepare(`UPDATE ${CONTACT_TABLE} SET owner_saved_at = COALESCE(owner_saved_at, ?) WHERE contact_id = ?`);
+  const markOwnerSaved = (contact_id: string, now: number, opts: ContactWriteOptions): void => {
+    if (ownerSaves(opts)) ownerSavedStmt.run(now, contact_id);
+  };
 
   // D-138 P1 — internal-table statements.
   const platformLinkUpsertStmt = db.prepare(
@@ -2563,6 +2598,7 @@ export const createContactStore = (
     }
     if ((input.relationship !== undefined || input.privacy_marks !== undefined)
       && (opts.origin_actor !== 'user_self' || opts.origin_surface !== 'client_rpc')) throw new Error('Contact relationship and privacy marks are owner controls');
+    markOwnerSaved(contact_id, now, opts);
     if (input.relationship !== undefined) {
       if (input.relationship !== null && !['family', 'friend', 'colleague', 'client'].includes(input.relationship)) throw new Error('Invalid contact relationship');
       db.prepare(`UPDATE ${CONTACT_TABLE} SET relationship=? WHERE contact_id=?`).run(input.relationship, contact_id);
@@ -2824,18 +2860,20 @@ export const createContactStore = (
   // flat to the value count + memoised once per recalling turn); only the two
   // columns the automaton needs, so no `rowToRecord` parse.
   const namesAndCompaniesStmt = db.prepare(
-    `SELECT name, company FROM ${CONTACT_TABLE}
+    `SELECT email, name, company FROM ${CONTACT_TABLE}
       WHERE name IS NOT NULL OR company IS NOT NULL`,
   );
   const listAllNamesAndCompanies = (): { names: string[]; companies: string[] } => {
     const rows = namesAndCompaniesStmt.all() as Array<{
+      email: string;
       name: string | null;
       company: string | null;
     }>;
     const names: string[] = [];
     const companies: string[] = [];
     for (const r of rows) {
-      if (r.name) names.push(r.name);
+      // One nobody named goes by the name the address spells, and a text may have it the other way round.
+      if (r.name) names.push(r.name, ...(r.name === fallbackDisplayName(r.email) ? namesSpelledBy(emailLocalPart(r.email)).slice(1) : []));
       if (r.company) companies.push(r.company);
     }
     return { names, companies };
@@ -2867,6 +2905,38 @@ export const createContactStore = (
       if (domain.length > 0 && domain.includes('.')) domains.add(domain);
     }
     return { streets: [...streets], domains: [...domains] };
+  };
+
+  /** Whether the owner keeps the contact `row`: they saved it themself (`owner_saved_at`), or it is in the address book or
+   *  the CRM list they brought in.
+   *
+   *  ⛔ Never by its `source` being `manual` or its address being on file: an AI, a recipe and a visitor's form write
+   *  `manual` too, and mail makes a contact of everyone in a message's From, To and Cc. */
+  const ownerKeepsRow = (row: string): string => `(${row}.owner_saved_at IS NOT NULL OR ${row}.source IN ('contact_book', 'crm_import')
+      OR ${row}.contact_id IN (SELECT contact_id FROM ${CONTACT_ATTRIBUTE_TABLE} WHERE source = 'contact_book'))`;
+  // Merged into another contact, it is kept where that one is.
+  const keptOrMerged = `(${ownerKeepsRow('c')} OR (m.contact_id IS NOT NULL AND ${ownerKeepsRow('m')}))`;
+  const senderDomainsStmt = db.prepare(
+    `SELECT lower(substr(address, instr(address, '@') + 1)) AS domain, MIN(first_seen) AS first_seen, MIN(added_at) AS added_at, MAX(kept) AS kept
+       FROM (SELECT c.email AS address, c.first_seen, c.created_at AS added_at, ${keptOrMerged} AS kept
+               FROM ${CONTACT_TABLE} c LEFT JOIN ${CONTACT_TABLE} m ON m.email = c.merged_into
+             UNION ALL
+             SELECT a.alias_pattern_normalized, a.created_at, a.created_at, ${keptOrMerged}
+               FROM ${CONTACT_ALIAS_TABLE} a JOIN ${CONTACT_TABLE} c ON c.contact_id = a.contact_id
+               LEFT JOIN ${CONTACT_TABLE} m ON m.email = c.merged_into
+              WHERE a.kind = 'email_alias' AND a.alias_pattern_normalized <> c.email)
+      GROUP BY domain`,
+  );
+  const listSenderDomains = (): KnownSenderDomain[] =>
+    (senderDomainsStmt.all() as Array<{ domain: string; first_seen: number; added_at: number; kept: number }>)
+      .filter((row) => row.domain.includes('.') && row.domain !== MENTION_ONLY_EMAIL_DOMAIN)
+      .map((row) => ({ ...row, kept: row.kept === 1 }));
+  const ownerKeepsStmt = db.prepare(`SELECT 1 FROM ${CONTACT_TABLE} c WHERE c.contact_id = ? AND ${ownerKeepsRow('c')}`);
+  const ownerKeeps = (address: string): boolean => {
+    // An email may name no sender at all, which the resolver below throws on.
+    if (!canonicalizeEmail(address)) return false;
+    const contact_id = resolvedLiveContact(address)?.contact_id;
+    return contact_id !== undefined && ownerKeepsStmt.get(contact_id) !== undefined;
   };
 
   // D-167 (recall path, off-cap) — resolve text-extracted identifier candidates to
@@ -3543,8 +3613,9 @@ export const createContactStore = (
           const target = resolvedLiveContact(survivor);
           if (target) {
             const marks = [...new Set([...(target.privacy_marks ? JSON.parse(target.privacy_marks) as string[] : []), ...(row.privacy_marks ?? [])])];
-            db.prepare(`UPDATE ${CONTACT_TABLE} SET privacy_marks=?,relationship=COALESCE(relationship,?) WHERE contact_id=?`)
-              .run(marks.length ? JSON.stringify(marks) : null, row.relationship ?? null, target.contact_id);
+            db.prepare(`UPDATE ${CONTACT_TABLE} SET privacy_marks=?,relationship=COALESCE(relationship,?),
+              owner_saved_at=COALESCE(owner_saved_at,(SELECT owner_saved_at FROM ${CONTACT_TABLE} WHERE email=?)) WHERE contact_id=?`)
+              .run(marks.length ? JSON.stringify(marks) : null, row.relationship ?? null, row.email, target.contact_id);
             reproject.add(target.contact_id);
           }
         } else {
@@ -3782,6 +3853,7 @@ export const createContactStore = (
       },
       now,
     );
+    markOwnerSaved(contactId, now, opts);
     materializeContactProjection(contactId, now);
     const row = getStmt.get(placeholderEmail) as ContactRow;
     const record = rowToRecord(row);
@@ -4041,6 +4113,7 @@ export const createContactStore = (
           now,
         );
       }
+      markOwnerSaved(input.contact_id, now, opts);
       // Re-project. This also derives `name_key`, which verified status now makes
       // load-bearing (it opens the contact to the D-138 candidate scan, and that
       // scan only ever compares pairs that already share a blocking key).
@@ -4175,6 +4248,7 @@ export const createContactStore = (
         now,
       );
       updateEmailIdentityStmt.run(targetEmail, 'verified', null, now, input.contact_id);
+      markOwnerSaved(input.contact_id, now, opts);
       upsertContactAlias(
         {
           contact_id: input.contact_id,
@@ -5348,7 +5422,8 @@ export const createContactStore = (
       // produce a wrong match, it produces NO match: the merge detector silently
       // stops seeing a duplicate it should have caught. A quiet false-negative in
       // dedup is the worst failure mode here, because nothing surfaces it.
-      name_key: deriveNameKey(name),
+      // ⛔ A name the address spells is no second sign that two contacts are one: whoever takes such an address has it.
+      name_key: winners.get('name')?.source === 'derived' && name === fallbackDisplayName(existing.email) ? null : deriveNameKey(name),
       address_zip_country_key: deriveAddressZipCountryKey(address),
       company_norm: deriveCompanyNorm(company),
       updated_at: nowOpt ?? nowFn(),
@@ -5627,7 +5702,7 @@ export const createContactStore = (
         const as_of = row.updated_at;
 
         // name → `manual` only if the user really typed it. A row whose name is
-        // exactly `fallbackDisplayName(email)` was never named by anyone —
+        // exactly the address's local-part was never named by anyone —
         // Recued derived it from the local-part — and calling that `manual` would
         // park a placeholder at the TOP of the ladder, where the real name from
         // the first address-book import could never beat it. Same reasoning as
@@ -5635,7 +5710,7 @@ export const createContactStore = (
         if (row.name) {
           const rung: ContactContributionSource =
             contactSourceToContributionRung(row.source) === 'manual' &&
-            row.name !== fallbackDisplayName(row.email)
+            row.name !== emailLocalPart(row.email)
               ? 'manual'
               : 'derived';
           upsertContactAttribute(
@@ -5775,6 +5850,19 @@ export const createContactStore = (
 
   runContributionCutover();
 
+  /** Until 2026-12-25 a contact nobody had named was called "ada.lindqvist". Once each: the name is another one then. */
+  const spellNamesOut = db.transaction((): void => {
+    const rows = db.prepare(`SELECT contact_id, email, name, updated_at FROM ${CONTACT_TABLE}
+      WHERE merged_into IS NULL AND name GLOB '*[._-]*' AND name = substr(email, 1, instr(email, '@') - 1)`)
+      .all() as Array<Pick<ContactRow, 'contact_id' | 'email' | 'updated_at'> & { name: string }>;
+    const respell = db.prepare(`UPDATE ${CONTACT_ATTRIBUTE_TABLE} SET value = ? WHERE contact_id = ? AND kind = 'name' AND source = 'derived' AND value = ?`);
+    for (const { contact_id, email, name, updated_at } of rows) {
+      const spelled = fallbackDisplayName(email);
+      if (spelled !== name && respell.run(JSON.stringify(spelled), contact_id, JSON.stringify(name)).changes > 0) materializeContactProjection(contact_id, updated_at);
+    }
+  });
+  spellNamesOut();
+
   const recipientGroups = createContactRecipientGroupStore(db, member => {
     const contact = getByContactIdResolved(member.contact_id);
     if (!contact || contact.merged_into !== undefined) return { ...member, status: 'contact_missing' };
@@ -5794,6 +5882,8 @@ export const createContactStore = (
     countPhoneForm,
     listAllNamesAndCompanies,
     listRecallAddressSeeds,
+    listSenderDomains,
+    ownerKeeps,
     resolveRecallIdentifiers,
     walkByEmail,
     delete: del,

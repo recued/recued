@@ -88,6 +88,8 @@ const harness = (recipeGranted: boolean) => {
     logActivity: async (a: { action: string; target: string; detail?: string }) => {
       activities.push(a);
     },
+    // The run's own audit row, which this drive does not read.
+    append: async () => undefined,
   } as unknown as ExecuteHandlerDeps['auditLog'];
   const deps: ExecuteHandlerDeps = {
     auditLog,
@@ -251,6 +253,26 @@ describe('D-247 — INHERITED coverage is not re-derived from the carrier body',
     expect(h.formResponseGet).toHaveBeenCalledTimes(1);
     // …and the owner arm was never consulted: the grant did not come from there.
     expect(h.isOwnerRecipeGranted).not.toHaveBeenCalled();
+  });
+
+  it('⛔ a run that waited carries its OWN recipe\'s grant back, which is no parent\'s: its own steps, and nothing else', async () => {
+    // `preflight-resumer` hands a resumed run the grant its row names, on the same field a host's carrier gets its
+    // parent's on. Read as inherited, the owner's yes admitted every op the contract keeps off (2026-12-22).
+    for (const own of [`recipe.${PUBLISHER}/${CARRIER_ID}`, `${PUBLISHER}/${CARRIER_ID}`]) {
+      const h = harness(false);
+      h.deps.recipeStore.register(CARRIER);
+      const result = await handleExecute(h.deps, {
+        recipe_id: CARRIER_ID, trigger_source: 'chat', execution_source: OWNER, config: { ingredient_slug: SLUG },
+      }, { granted_by_recipe: own } as never);
+      expect(JSON.stringify(result.errors)).toContain("'core.data.form-response.get' is turned off for you, so it did not run.");
+      expect(h.formResponseGet).not.toHaveBeenCalled();
+    }
+    // What its own steps do is allowed after the wait as it was before it.
+    const h = harness(false);
+    const result = await handleExecute(h.deps, { recipe_id: RECIPE_ID, trigger_source: 'chat', execution_source: OWNER },
+      { granted_by_recipe: GRANT_KEY } as never);
+    expect(result.success).toBe(true);
+    expect(h.formResponseGet).toHaveBeenCalledTimes(1);
   });
 
   it('the same carrier WITHOUT the inherited grant is refused', async () => {

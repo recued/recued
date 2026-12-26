@@ -7,7 +7,7 @@
  *  given offers "Use this version", which runs it again on that (§20.5); a stalled workflow offers Close. Reached at
  *  `#automation/workflows/<id>`. Pure markup from the page's state; the route renders the heading. */
 import type {
-  Dish, RunExitReason, WorkflowBranchView, WorkflowEntry, WorkflowKnotView, WorkflowSummary, WorkflowView,
+  Dish, RunExitReason, ServerSchedule, WorkflowBranchView, WorkflowEntry, WorkflowKnotView, WorkflowSummary, WorkflowView,
 } from '@recued/contracts';
 import { e, formatClientDateTime } from '@recued/ui-shared';
 
@@ -134,6 +134,15 @@ const EXIT_WORDS: Readonly<Record<RunExitReason, string>> = {
   failed: 'Failed',
   replaced: 'A newer version replaced it',
 };
+
+/** What became of a schedule's last run, as its row says it beside the time. One a step held says that it asked, then why
+ *  it ended without going on; it is never "skipped", which is a run that did not start. */
+export const scheduleRunWords = ({ last_status, last_held }: Pick<ServerSchedule, 'last_status' | 'last_held'>): string | undefined => {
+  if (last_status !== 'skipped' || last_held === undefined) return last_status ?? undefined;
+  const ended = last_held === 'asked' ? 'Asked for approval' : EXIT_WORDS[last_held] ?? 'Asked for approval';
+  return ended[0]!.toLowerCase() + ended.slice(1);
+};
+
 export const knotExitWords = (knot: WorkflowKnotView): string => {
   if (knot.held === 'owner') return 'Waiting for your approval';
   if (knot.held === 'colleague') {

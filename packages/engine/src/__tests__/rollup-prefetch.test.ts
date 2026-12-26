@@ -11,7 +11,8 @@
  *  cases below are mostly about refs that must PARSE. */
 import { describe, expect, it } from 'vitest';
 import type { NamespaceStores } from '@recued/contracts';
-import { parseAnnotationLinkRef, prefetchSharedRefs } from '../shared-prefetch.js';
+import { parseAnnotationLinkRef } from '@recued/contracts';
+import { prefetchSharedRefs } from '../shared-prefetch.js';
 import type { RootRollup, SharedResolvers } from '../shared-prefetch.js';
 
 describe('parseAnnotationLinkRef — the rollups grammar', () => {

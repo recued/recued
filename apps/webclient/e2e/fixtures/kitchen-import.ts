@@ -151,7 +151,7 @@ const createKitchenHomeFixture = () => {
     base: { recipe_id: 'quarterly-renewals', version: 2 },
   }];
   const drafts: IngredientDraftSummary[] = [{
-    draft_id: 'bookings', title: 'Bookings', slug: 'bookings', surface: null, operation_count: 2,
+    draft_id: 'bookings', revision: 'v1', title: 'Bookings', slug: 'bookings', surface: null, operation_count: 2,
     created_at: now - 600_000, updated_at: now - 360_000,
   }];
   return (method: string, args: unknown): FixtureAnswer => {
@@ -165,7 +165,9 @@ const createKitchenHomeFixture = () => {
       return { result: { draft_id: input.draft_id, discarded: true } };
     }
     if (method === 'ingredient.draft.delete') {
-      const index = drafts.findIndex(draft => draft.draft_id === (args as { draft_id: string }).draft_id);
+      const { reviewed } = args as { reviewed?: { draft_id: string; revision: string } };
+      const index = drafts.findIndex(draft => draft.draft_id === reviewed?.draft_id && draft.revision === reviewed.revision);
+      if (index < 0) return { result: { ok: false, code: 'conflict', message: 'The draft has changed.' } };
       if (index >= 0) drafts.splice(index, 1);
       return { result: { ok: true, deleted: index >= 0 } };
     }
@@ -272,7 +274,7 @@ const kitchenPackManifest = {
   description: 'Acme deals, made in Kitchen.', version: 1, recipes: [], requires: ['install_bulk_pack'],
   tags: ['crm'], pack_kind: 'app_pack', contents: [{ type: 'composition', composition: kitchenPackComposition }],
 };
-const kitchenPackDraft = { draft_id: 'pack-changes', title: 'Acme CRM', slug: 'acme', surface: 'api' as const,
+const kitchenPackDraft = { draft_id: 'pack-changes', revision: 'pack-revision', title: 'Acme CRM', slug: 'acme', surface: 'api' as const,
   operation_count: 1, created_at: 1_700_000_000_000, updated_at: 1_700_000_000_000, base_pack_slug: 'acme-crm' };
 /** Another author's pack, as the marketplace serves it: a composition and a recipe. */
 const marketPackManifest = {
@@ -322,13 +324,13 @@ const kitchenPack = async (method: string, args: unknown): Promise<FixtureAnswer
     return { result: { manifest: marketPackManifest } };
   }
   if (method === 'ingredient.draft.save') {
-    kitchenPackCopy = args as { title?: string; body: unknown; pack?: Record<string, unknown> };
-    return { result: { ok: true, draft: { draft_id: 'copy-1', title: kitchenPackCopy.title, body: kitchenPackCopy.body,
+    kitchenPackCopy = ((args as { commit?: unknown }).commit ?? args) as { title?: string; body: unknown; pack?: Record<string, unknown> };
+    return { result: { ok: true, draft: { draft_id: 'copy-1', revision: 'copy-revision', title: kitchenPackCopy.title, body: kitchenPackCopy.body,
       created_at: 1_700_000_000_000, updated_at: 1_700_000_000_000,
       ...(kitchenPackCopy.pack ? { pack: kitchenPackCopy.pack } : {}) } } };
   }
   if (method === 'ingredient.draft.get' && (args as { draft_id?: string }).draft_id === 'copy-1' && kitchenPackCopy) {
-    return { result: { ok: true, draft: { draft_id: 'copy-1', title: kitchenPackCopy.title, body: kitchenPackCopy.body,
+    return { result: { ok: true, draft: { draft_id: 'copy-1', revision: 'copy-revision', title: kitchenPackCopy.title, body: kitchenPackCopy.body,
       created_at: 1_700_000_000_000, updated_at: 1_700_000_000_000,
       ...(kitchenPackCopy.pack ? { pack: kitchenPackCopy.pack } : {}) } } };
   }
@@ -339,7 +341,7 @@ const kitchenPack = async (method: string, args: unknown): Promise<FixtureAnswer
   if (method === 'ingredient.draft.list') return { result: { ok: true, drafts: kitchenPackEdited ? [kitchenPackDraft] : [] } };
   if (method === 'ingredient.draft.get') {
     const { contents: _contents, recipes: _recipes, ...identity } = kitchenPackManifest;
-    return { result: { ok: true, draft: { draft_id: 'pack-changes', title: 'Acme CRM', body: kitchenPackComposition,
+    return { result: { ok: true, draft: { draft_id: 'pack-changes', revision: 'pack-revision', title: 'Acme CRM', body: kitchenPackComposition,
       created_at: 1_700_000_000_000, updated_at: 1_700_000_000_000, base_pack: { pack_slug: 'acme-crm', identity } } } };
   }
   return undefined;

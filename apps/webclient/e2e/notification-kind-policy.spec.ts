@@ -23,6 +23,8 @@ interface PolicySaveFixture {
 }
 declare global { interface Window { __kindPolicySave: PolicySaveFixture } }
 
+const openTiming = (page: Page) => page.getByRole('tab', { name: 'Reminder timing', exact: true }).click();
+const openChannels = (page: Page) => page.getByRole('tab', { name: 'Channels', exact: true }).click();
 const panel = (page: Page) => page.locator('[data-recued-kind-policy-panel]');
 const kindNames: Record<NotificationAnchoredKind, string> = {
   task: 'Task deadlines', commitment: 'Commitments', booking: 'Bookings', calendar: 'Calendar events',
@@ -93,7 +95,7 @@ const open = async (page: Page, width: number, initial: 'ready' | 'error' | 'hel
     button.textContent = 'Outside notification settings';
     document.body.appendChild(button);
     if (initial === 'held') window.__app.holdRpcResponses?.('notification.kind_policy.get');
-    window.__app.setHash('#settings/notifications');
+    window.__app.setHash('#settings/notifications/find/reminder-policy');
   }, { seed: NOTIFICATION_ANCHORED_KINDS.map(kind => defaultNotificationKindPolicy(kind)), initial });
   await expect(panel(page)).toHaveAttribute('data-recued-kind-policy-state', initial === 'held' ? 'loading' : initial);
   if (initial === 'error') await expect(panel(page).getByRole('alert')).toHaveText('Notification settings unavailable.');
@@ -129,7 +131,7 @@ interface ReachabilityFixture {
 declare global { interface Window { __reachabilitySync: ReachabilityFixture } }
 const reachabilityHint = (page: Page) => panel(page).locator('[data-recued-kind-policy-unreachable]');
 const channelToggle = (page: Page, channel = 'Telegram', axis = 'notifications') =>
-  page.getByRole('switch', { name: `${channel} ${axis}`, exact: true });
+  page.getByRole('switch', { name: `${channel} ${axis}`, exact: true, includeHidden: true });
 const releaseChannel = (page: Page, outcome: ChannelOutcome = 'success', index = 0) =>
   page.evaluate(({ outcome, index }) => window.__reachabilitySync.releaseChannel(outcome, index), { outcome, index });
 const reachabilityCounts = (page: Page) => page.evaluate(() => ({
@@ -214,21 +216,24 @@ for (const width of [390]) {
   for (const outcome of ['success', 'error'] as const) {
     test(`independent timing load waits for policy after channel lookup ${outcome} at ${width}px`, async ({ page }) => {
       await openReachability(page, width, { policyDescribe: 'held', holdPolicyRead: true });
+      await openTiming(page);
       await expect(readStatus(page)).toHaveText('Loading notification settings…'); const loading = await readStatus(page).elementHandle();
+      await openChannels(page);
       await channelToggle(page).focus();
       expect(await page.evaluate(outcome => window.__reachabilitySync.releaseDescribe(outcome), outcome)).toBe(true);
       await expect(panel(page)).toHaveAttribute('data-recued-kind-policy-state', 'loading');
-      await expect(readStatus(page)).toHaveText('Loading notification settings…'); await expect(panel(page).getByRole('alert')).toHaveCount(0);
-      await expect(control(page, 'enabled')).toHaveCount(0); await expect(retryRead(page)).toHaveCount(0);
+      await expect(panel(page).getByRole('status', { includeHidden: true })).toHaveText('Loading notification settings…');
+      await expect(panel(page).getByRole('alert', { includeHidden: true })).toHaveCount(0);
+      await expect(control(page, 'enabled')).toHaveCount(0); await expect(panel(page).getByRole('button', { includeHidden: true })).toHaveCount(0);
       await expect(channelToggle(page)).toBeFocused(); expect(await loading!.evaluate(node => node.isConnected)).toBe(true);
       expect(await unloadBlocked(page)).toBe(false); expect(await releaseRead(page)).toBe(1);
-      await expectTimingNames(page); await expect(channelToggle(page)).toBeFocused();
+      await expect(channelToggle(page)).toBeFocused(); await openTiming(page); await expectTimingNames(page);
       await expect(reachabilityHint(page)).toHaveCount(outcome === 'success' ? 1 : 0);
       expect(await reachabilityCounts(page)).toEqual({ describes: 2, policyReads: 1, policyCalls: [], channelCalls: [] });
     });
 
     test(`independent timing load exposes controls before a channel lookup ${outcome} at ${width}px`, async ({ page }) => {
-      await openReachability(page, width, { policyDescribe: 'held' }); await expectTimingNames(page);
+      await openReachability(page, width, { policyDescribe: 'held' }); await openTiming(page); await expectTimingNames(page);
       await expect(reachabilityHint(page)).toHaveCount(0); await control(page, 'offset', 'booking').focus();
       const timing = await control(page, 'offset', 'booking').elementHandle(); const before = await reachabilityCounts(page);
       expect(before).toEqual({ describes: 2, policyReads: 1, policyCalls: [], channelCalls: [] });
@@ -241,6 +246,7 @@ for (const width of [390]) {
 
     test(`independent timing load keeps a pending save and its focus through channel lookup ${outcome} at ${width}px`, async ({ page }) => {
       await openReachability(page, width, { policyDescribe: 'held' });
+      await openTiming(page);
       await page.evaluate(() => window.__app.holdRpcResponses?.('notification.kind_policy.set'));
       await activate(page, 'offset'); const saving = await status(page).elementHandle(); const before = await reachabilityCounts(page);
       expect(await page.evaluate(outcome => window.__reachabilitySync.releaseDescribe(outcome), outcome)).toBe(true);
@@ -255,6 +261,7 @@ for (const width of [390]) {
 
   test(`independent timing load retries failed policy reads while sharing a pending channel lookup at ${width}px`, async ({ page }) => {
     await openReachability(page, width, { policyDescribe: 'held', failPolicyRead: true });
+    await openTiming(page);
     await expect(panel(page).getByRole('alert')).toHaveText('Notification settings unavailable.');
     await holdRead(page); await page.evaluate(() => { window.__reachabilitySync.failNextPolicyRead = true; });
     await retryRead(page).focus(); await page.keyboard.press('Enter');
@@ -274,6 +281,7 @@ for (const width of [390]) {
 
   test(`independent timing load preserves a policy error when the channel lookup finishes at ${width}px`, async ({ page }) => {
     await openReachability(page, width, { policyDescribe: 'held', failPolicyRead: true });
+    await openTiming(page);
     await retryRead(page).focus(); const retry = await retryRead(page).elementHandle();
     expect(await page.evaluate(() => window.__reachabilitySync.releaseDescribe())).toBe(true);
     await expect(panel(page).getByRole('alert')).toHaveText('Notification settings unavailable.'); await expect(retryRead(page)).toBeFocused();
@@ -284,6 +292,7 @@ for (const width of [390]) {
 
   test(`independent timing load leaves another Settings section focused when channel data arrives at ${width}px`, async ({ page }) => {
     await openReachability(page, width, { policyDescribe: 'held' }); const before = await reachabilityCounts(page);
+    await openTiming(page);
     const server = page.locator('[data-recued-settings-nav-item="server"]'); await server.press('Enter');
     await expect(server).toBeFocused();
     await expect(page).toHaveURL(/#settings\/server$/u); expect(await page.evaluate(() => window.__reachabilitySync.releaseDescribe())).toBe(true);
@@ -297,7 +306,7 @@ for (const width of [390]) {
     await page.evaluate(() => window.__reachabilitySync.setChannels({ telegram: true }));
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     await page.evaluate(() => window.__app.setHash('#today')); await expect(panel(page)).toHaveCount(0); expect(dialogs).toEqual([]);
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expectTimingNames(page);
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/reminder-policy')); await expectTimingNames(page);
     await expect(channelToggle(page)).toHaveAttribute('aria-checked', 'true'); await expect(reachabilityHint(page)).toHaveCount(0);
     await control(page, 'offset', 'booking').focus(); const timing = await control(page, 'offset', 'booking').elementHandle();
     expect(await page.evaluate(() => window.__reachabilitySync.releaseDescribe())).toBe(true); await expect(reachabilityHint(page)).toHaveCount(0);
@@ -308,17 +317,21 @@ for (const width of [390]) {
 
 for (const width of [390]) {
   test(`reachability hint follows confirmed channel changes without reloading timing controls at ${width}px`, async ({ page }) => {
-    await openReachability(page, width); await expect(reachabilityHint(page)).toBeVisible();
+    await openReachability(page, width); await openTiming(page); await expect(reachabilityHint(page)).toBeVisible();
     const timing = await control(page, 'offset', 'booking').elementHandle(); const before = await reachabilityCounts(page);
+    await openChannels(page);
     await channelToggle(page).focus(); await page.keyboard.press('Space');
     await expect.poll(() => page.evaluate(() => window.__reachabilitySync.pendingChannels())).toBe(1);
-    await expect(reachabilityHint(page)).toBeVisible(); expect(await releaseChannel(page)).toBe(true);
+    await expect(reachabilityHint(page)).toHaveCount(1); expect(await releaseChannel(page)).toBe(true);
     await expect(channelToggle(page)).toHaveAttribute('aria-checked', 'true'); await expect(channelToggle(page)).toBeFocused();
     await expect(reachabilityHint(page)).toHaveCount(0);
-    expect(await timing!.evaluate(node => node.isConnected)).toBe(true); await expect(control(page, 'offset', 'booking')).toHaveValue('2700000');
+    expect(await timing!.evaluate(node => node.isConnected)).toBe(true);
     await page.keyboard.press('Enter'); await expect.poll(() => page.evaluate(() => window.__reachabilitySync.pendingChannels())).toBe(1);
     await expect(reachabilityHint(page)).toHaveCount(0); expect(await releaseChannel(page)).toBe(true);
-    await expect(reachabilityHint(page)).toBeVisible(); await expect(channelToggle(page)).toBeFocused();
+    await expect(channelToggle(page)).toBeFocused();
+    await openTiming(page);
+    await expect(reachabilityHint(page)).toBeVisible();
+    await expect(control(page, 'offset', 'booking')).toHaveValue('2700000');
     const after = await reachabilityCounts(page);
     expect(after).toEqual({ ...before, channelCalls: [
       { channel: 'telegram', patch: { notification: true } }, { channel: 'telegram', patch: { notification: false } },
@@ -330,9 +343,9 @@ for (const width of [390]) {
     await openReachability(page, width, { telegram: true, slack: true }); await expect(reachabilityHint(page)).toHaveCount(0);
     await channelToggle(page).click(); expect(await releaseChannel(page)).toBe(true); await expect(channelToggle(page)).toHaveAttribute('aria-checked', 'false');
     await expect(reachabilityHint(page)).toHaveCount(0);
-    await channelToggle(page, 'Slack').click(); expect(await releaseChannel(page)).toBe(true); await expect(reachabilityHint(page)).toBeVisible();
+    await channelToggle(page, 'Slack').click(); expect(await releaseChannel(page)).toBe(true); await expect(reachabilityHint(page)).toHaveCount(1);
     await channelToggle(page, 'Telegram', 'approvals').click(); expect(await releaseChannel(page)).toBe(true);
-    await expect(channelToggle(page, 'Telegram', 'approvals')).toHaveAttribute('aria-checked', 'true'); await expect(reachabilityHint(page)).toBeVisible();
+    await expect(channelToggle(page, 'Telegram', 'approvals')).toHaveAttribute('aria-checked', 'true'); await openTiming(page); await expect(reachabilityHint(page)).toBeVisible();
     expect((await reachabilityCounts(page)).policyCalls).toEqual([]);
   });
 
@@ -341,7 +354,7 @@ for (const width of [390]) {
       test(`reachability hint preserves ${enabled ? 'external' : 'in-app-only'} guidance after a ${outcome} channel save at ${width}px`, async ({ page }) => {
         await openReachability(page, width, { telegram: enabled });
         await expect(reachabilityHint(page)).toHaveCount(enabled ? 0 : 1); const before = await reachabilityCounts(page);
-        await channelToggle(page).click(); await control(page, 'offset', 'booking').focus();
+        await channelToggle(page).click(); await openTiming(page); await control(page, 'offset', 'booking').focus();
         const timing = await control(page, 'offset', 'booking').elementHandle(); expect(await releaseChannel(page, outcome)).toBe(true);
         await expect(channelToggle(page)).toHaveAttribute('aria-checked', String(enabled)); await expect(channelToggle(page)).toBeEnabled();
         await expect(reachabilityHint(page)).toHaveCount(enabled ? 0 : 1); await expect(control(page, 'offset', 'booking')).toBeFocused();
@@ -352,10 +365,12 @@ for (const width of [390]) {
 
     test(`reachability hint merges reversed concurrent channel ${enabled ? 'disables' : 'enables'} at ${width}px`, async ({ page }) => {
       await openReachability(page, width, { telegram: enabled, slack: enabled });
+      await openTiming(page);
       const before = await reachabilityCounts(page); const timing = await control(page, 'offset', 'booking').elementHandle();
+      await openChannels(page);
       await channelToggle(page).click(); await channelToggle(page, 'Slack').click();
       await expect.poll(() => page.evaluate(() => window.__reachabilitySync.pendingChannels())).toBe(2);
-      await expect(reachabilityHint(page)).toHaveCount(enabled ? 0 : 1); await control(page, 'offset', 'booking').focus();
+      await expect(reachabilityHint(page)).toHaveCount(enabled ? 0 : 1); await openTiming(page); await control(page, 'offset', 'booking').focus();
       expect(await releaseChannel(page, 'success', 1)).toBe(true);
       await expect(channelToggle(page, 'Slack')).toHaveAttribute('aria-checked', String(!enabled));
       await expect(reachabilityHint(page)).toHaveCount(0); await expect(control(page, 'offset', 'booking')).toBeFocused();
@@ -370,6 +385,7 @@ for (const width of [390]) {
 
   test(`reachability hint changes preserve a pending timing save and its focus at ${width}px`, async ({ page }) => {
     await openReachability(page, width); await channelToggle(page).click();
+    await openTiming(page);
     await page.evaluate(() => window.__app.holdRpcResponses?.('notification.kind_policy.set'));
     await activate(page, 'offset'); const saving = await status(page).elementHandle(); const before = await reachabilityCounts(page);
     expect(await releaseChannel(page)).toBe(true); await expect(reachabilityHint(page)).toHaveCount(0);
@@ -393,8 +409,9 @@ for (const width of [390]) {
     await openReachability(page, width, { policyDescribe: 'held' }); await channelToggle(page).press('Space');
     await expect(channelToggle(page)).toBeFocused();
     expect(await releaseChannel(page)).toBe(true); await expect(channelToggle(page)).toHaveAttribute('aria-checked', 'true');
-    expect(await page.evaluate(() => window.__reachabilitySync.releaseDescribe())).toBe(true); await expectTimingNames(page);
+    expect(await page.evaluate(() => window.__reachabilitySync.releaseDescribe())).toBe(true);
     await expect(reachabilityHint(page)).toHaveCount(0); await expect(channelToggle(page)).toBeFocused();
+    await openTiming(page); await expectTimingNames(page);
     expect((await reachabilityCounts(page)).policyCalls).toEqual([]);
   });
 
@@ -402,7 +419,7 @@ for (const width of [390]) {
     await openReachability(page, width); await channelToggle(page).click();
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
     await page.evaluate(() => window.__app.setHash('#today')); await expect(panel(page)).toHaveCount(0); expect(dialogs).toHaveLength(1);
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expectTimingNames(page); await expect(reachabilityHint(page)).toBeVisible();
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/reminder-policy')); await expectTimingNames(page); await expect(reachabilityHint(page)).toBeVisible();
     await control(page, 'offset', 'booking').focus(); const timing = await control(page, 'offset', 'booking').elementHandle();
     expect(await releaseChannel(page)).toBe(true); await expect(reachabilityHint(page)).toBeVisible(); await expect(control(page, 'offset', 'booking')).toBeFocused();
     expect(await timing!.evaluate(node => node.isConnected)).toBe(true);
@@ -493,7 +510,7 @@ for (const width of [390]) {
       await retryRead(page).press('Enter'); await expect.poll(() => reads(page)).toBe(2); expect(await unloadBlocked(page)).toBe(false);
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       await page.evaluate(() => window.__app.setHash('#today')); await expect(panel(page)).toHaveCount(0); expect(dialogs).toEqual([]);
-      await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect.poll(() => reads(page)).toBe(3);
+      await page.evaluate(() => window.__app.setHash('#settings/notifications/find/reminder-policy')); await expect.poll(() => reads(page)).toBe(3);
       expect(await releaseRead(page, 1)).toBe(1); await expectTimingNames(page);
       await control(page, 'offset', 'booking').focus(); const fresh = await control(page, 'offset', 'booking').elementHandle();
       expect(await releaseRead(page, 0)).toBe(1);

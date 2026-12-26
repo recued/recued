@@ -861,6 +861,31 @@ describe('wrapWithCommitGateway D-177 P1b action-identity stamping', () => {
     ]);
   });
 
+  // D-428 § 5.3 — GraphQL and MCP say no inside a normal answer. The catalog gate hands its reader down.
+  it('records a change the app turned down as failed, and hands its answer back', async () => {
+    const answer = { status: 200, result: { data: { orderUpdate: { userErrors: [{ message: 'Order is archived' }] } } } };
+    const inner = vi.fn<GatewayInner>(async () => answer);
+    const surface_refused = vi.fn((said: unknown) => said === answer);
+    const executor = wrapWithCommitGateway(inner, deps({
+      genCommitId: sequence(['refused', 'made', 'forged']),
+      genIdempotencyKey: sequence(['i1', 'i2', 'i3']),
+      now: sequence([1, 2, 3, 4, 5, 6]),
+    }));
+    const meta = { step_id: 'note', recipe_id: 'recipe-1', surface_dispatch: true, surface_operation_key: 'order.note.update' };
+
+    await expect(executor('shopify', {}, undefined, undefined, { ...meta, surface_refused })).resolves.toBe(answer);
+    await executor('shopify', {}, undefined, undefined, { ...meta, surface_refused: () => false });
+    // Only a call the catalog gate sent has a protocol to ask.
+    await executor('shopify', {}, undefined, undefined, { step_id: 'note', surface_refused: () => true });
+
+    expect(surface_refused).toHaveBeenCalledOnce();
+    expect(await store.get('refused')).toMatchObject({ status: 'failed', completed_at: 2 });
+    expect(await store.get('refused')).not.toHaveProperty('output');
+    expect(await store.get('made')).toMatchObject({ status: 'succeeded', output: answer });
+    expect(await store.get('forged')).toMatchObject({ status: 'succeeded' });
+    for (const [, , , , forwarded] of inner.mock.calls) expect(forwarded).not.toHaveProperty('surface_refused');
+  });
+
   it('keeps sensitive surface injection out of admission, commits, and raw output', async () => {
     const callbackUrl = 'https://hooks.example/v1/webhooks/opaque-public-id';
     const authorityInput = {

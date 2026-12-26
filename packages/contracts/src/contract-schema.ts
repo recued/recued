@@ -30,7 +30,7 @@
 // `contract_definition.door_types` value_shape below is DERIVED from it, because spelling
 // the members out a second time is exactly how `'reception'` ended up in the const and not
 // in the schema — which made `ContractStore.put` reject every reception door.
-import { DOOR_TYPES, KEY_AUTHORITIES, USAGE_CAP_PERIODS } from './contract-definition.js';
+import { DOOR_TYPES, KEY_AUTHORITIES, SIGN_IN_MAIL_CHOICES, USAGE_CAP_PERIODS } from './contract-definition.js';
 
 // ════════════════════════════════════════════════════════════════
 // Dispatch roles — the `applies_to` vocabulary
@@ -355,7 +355,7 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
   installed_pack_info: {
     fields: [
       'pack_slug', 'publisher', 'version', 'installed_at', 'ingredient_ids',
-      'authored_pack_slug', 'dependency_snapshot',
+      'authored_pack_slug', 'dependency_snapshot', 'sign_in', 'paid_operations',
     ],
     types: {
       pack_slug: 'string',
@@ -376,6 +376,14 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
       /** The installed manifest's declarations and observed dependency identities.
        * Missing on older inventory; absence never means dependency-free. */
       dependency_snapshot: 'json?',
+      /** The installed manifest's name and connection requirement (`{ name, requirement }`), for a pack that signs in to a
+       *  service. A server has the manifest of few of the packs it installed from the marketplace, and tells by this which
+       *  of the owner's connections one can use. Missing on a row written before it, until the pack's next install. */
+      sign_in: 'json?',
+      /** The operations of the pack's own app whose vendor bills each call (`spends_per_call`), empty when none does. The
+       *  app's catalog, which is what a server keeps of it, does not say. Missing on a row written before it, until the
+       *  pack's next install, and on a pack that brings no app or keeps the owner's own records. */
+      paid_operations: 'string[]?',
     },
     required: ['pack_slug', 'version', 'installed_at'],
   },
@@ -472,7 +480,14 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
    *  reinstall can clear EXACTLY that pack's fanned-out grants
    *  (`clearForSourcePack`) without disturbing a hand-minted door's own
    *  `scope.operation_ids` grant or an owner/manual row (which carry no
-   *  `source_pack`). Optional: mint-fold / owner / manual writes omit it. */
+   *  `source_pack`). Optional: mint-fold / owner / manual writes omit it.
+   *  Amended 2026-12-23 — `other_packs`: the other packs shared with the same agreement
+   *  that include the entry too, so the row stays while any of them does.
+   *
+   *  D-247 D15.1 — `decided_by` says what decided a recipe's switch on the owner's own
+   *  contract (`RecipeSwitchDecision`: their own hand, or the level picked for each pack
+   *  that includes it), so an install of a pack follows the level picked for it and
+   *  never undoes what the owner set, or what another pack has on. */
   /** The primitive-grandfather watermark. `primitive_count` is diagnostic, not a
    *  decision input — it records WHAT the contract was grandfathered against, so a
    *  later reader can tell a v1 mark (12 primitives) from one written after the set
@@ -486,11 +501,13 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
     required: ['grandfathered_at'],
   },
   grant_entry: {
-    fields: ['granted', 'set_at', 'source_pack'],
+    fields: ['granted', 'set_at', 'source_pack', 'other_packs', 'decided_by'],
     types: {
       granted: 'bool',
       set_at: 'datetime?',
       source_pack: 'string?',
+      other_packs: 'string[]?',
+      decided_by: 'json?',
     },
     required: ['granted'],
   },
@@ -698,6 +715,7 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
       'door_execution_policy',
       'key_authority',
       'read_spheres',
+      'sign_in_mail',
       'door_types',
       'max_risk_without_approval',
       'approved_actions_template',
@@ -735,6 +753,8 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
       // real store rejects every row carrying a member the string lacks.
       key_authority: `enum:${KEY_AUTHORITIES.join('|')}?`,
       read_spheres: 'enum:personal|professional[]?',
+      // D-423 — derived, as `key_authority` above is.
+      sign_in_mail: `enum:${SIGN_IN_MAIL_CHOICES.join('|')}?`,
       // D-187 §6 + D-196 — the level-1 door-type axis.
       // Optional array-of-enum: absent / `[]` = wildcard (any door type — the
       // behaviour-preserving default); a non-empty list restricts the contract

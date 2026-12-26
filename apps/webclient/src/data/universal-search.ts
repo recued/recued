@@ -59,7 +59,7 @@ import { serializeChatAnswerAddress } from '../shell/route.js';
 import { mailDraftRecipients, type MailDraftSearchState } from '../mail/mail-draft-search.js';
 import { mailRecoveryStatusText } from '../mail/compose-recovery.js';
 import { recoveryDraftLabel, SEARCH_OPEN_RECOVERY_DRAFT, SEARCH_REFRESH_RECOVERY_DRAFTS, SEARCH_RECOVERY_DRAFT_KEY, SEARCH_RECOVERY_DRAFT_TOKEN, type RecoveryDraftSearchState } from './recovery-draft-search.js';
-import { formatClientDateTime } from '@recued/ui-shared';
+import { formatClientDateTime, renderActionIcon } from '@recued/ui-shared';
 import { renderDocumentContentSearch, type DocumentSearchState } from './document-content-search.js';
 import { ASSET_STATUS_WORDS } from '../yours/asset-status.js';
 import { renderSearchExcerpt, renderSearchHighlights } from './search-excerpt.js';
@@ -68,6 +68,11 @@ import { renderSearchExcerpt, renderSearchHighlights } from './search-excerpt.js
 export const SEARCH_OPEN_RECORD_ACTION = 'universal-search-open-record';
 export const SEARCH_OPEN_GROUP_ACTION = 'universal-search-open-group';
 export const SEARCH_RETRY_ACTION = 'universal-search-retry';
+export const SEARCH_REFRESH_ACTION = 'universal-search-refresh';
+export const SEARCH_FILTER_ACTION = 'universal-search-filter';
+export const SEARCH_RESULT_TYPE = 'data-search-result-type';
+export const SEARCH_RETRY_SOURCE = 'data-search-retry-source';
+export type SearchRetrySource = 'records' | 'work' | 'capabilities';
 export const SEARCH_RECORD_ID_ATTR = 'data-search-record';
 export const SEARCH_GROUP_SLUG_ATTR = 'data-search-slug';
 export const SEARCH_GROUP_PLATFORM_ATTR = 'data-search-platform';
@@ -157,6 +162,8 @@ export interface UniversalSearchProps {
   query: string;
   resultType?: UniversalSearchResultType;
   sourcesOpen?: boolean;
+  groupOrder?: readonly string[];
+  rechecked?: SearchRetrySource | undefined;
   debouncing?: boolean;
   recordSearchAvailable?: boolean;
   workSearchAvailable?: boolean;
@@ -596,9 +603,9 @@ export const renderUniversalSearch = (
   props: UniversalSearchProps,
   now: number = Date.now(),
 ): string => {
-  const input = `<div class="rq-query-field"><label class="rq-search-label" for="rq-search-input">Search everything</label>
+  const input = `<div class="rq-query-field">${renderActionIcon('search')}<label class="rq-search-label" for="rq-search-input">Search everything</label>
 <input id="rq-search-input" class="rq-search-input" type="search" autocomplete="off" aria-describedby="rq-search-scope"
-  ${SEARCH_INPUT_ATTR} value="${e(props.query)}"${props.searchWriting || props.reminderTriage?.writing ? ' readonly' : ''} placeholder="Search your saved data or paste a record link…"></div>`;
+  ${SEARCH_INPUT_ATTR} value="${e(props.query)}"${props.searchWriting || props.reminderTriage?.writing ? ' readonly' : ''} placeholder="Search or paste a record link"></div>`;
   if (props.exactLink) {
     const exact = props.exactLink;
     const content = exact.state === 'ready' ? `<h3 class="rq-row-title">${e(exact.match.title)}</h3><p class="rq-subtle">${e(exact.match.details.join(' · '))}</p>
@@ -609,9 +616,13 @@ export const renderUniversalSearch = (
     return `<div class="rq-search">${input}<p id="rq-search-scope" class="rq-subtle">Find the saved record for this link.</p><section class="rq-group" aria-label="Record link" data-exact-record-link><h2 class="rq-group-head">Record link</h2>${content}</section></div>`;
   }
   const selectedType = props.resultType ?? 'all';
-  const typeCounts = searchTypeCounts(props)[selectedType];
-  const typeControls = renderSearchTypeFilter(props, true);
   const counts = searchTypeCounts(props);
+  const typeCounts = counts[selectedType];
+  const typeControls = renderSearchTypeFilter(props, true, counts);
+  const locked = props.searchWriting || props.reminderTriage?.writing;
+  const showFiles = selectedType === 'all' || selectedType === 'file';
+  const held = showFiles && props.documentSearch?.phase === 'held';
+  const partial = showFiles && props.documentSearch?.result?.partial === true;
   // Missing optional host seams are not failed reads. Report only sources this
   // host actually supplied, and keep partial/failing reads visible in the summary.
   const availableTypes = [
@@ -626,16 +637,30 @@ export const renderUniversalSearch = (
     ...(props.recipes !== undefined || props.packs !== undefined || props.capabilitiesLoading || props.capabilitiesError ? ['capability'] as const : []),
   ];
   const sourceCounts = availableTypes.filter(type => selectedType === 'all' || type === selectedType).map(type => counts[type]);
-  const sourcePending = props.debouncing || sourceCounts.some(value => value.pending);
+  // A held file read remains incomplete, but waiting for the owner is a
+  // different action from waiting for the network.
+  const sourcePending = props.debouncing || sourceCounts.some(value => value.pending
+    && !(held && value === counts.file && !props.loading && props.groups !== undefined));
   const sourceUnavailable = sourceCounts.some(value => value.unavailable);
   const sourceStale = (selectedType === 'all' || selectedType === 'run') && props.runSearch?.stale
     || (selectedType === 'all' || selectedType === 'connection') && props.connectionSearch?.stale
     || (selectedType === 'all' || selectedType === 'saved_view') && props.savedViewSearch?.stale;
   const sourceMore = sourceCounts.some(value => value.more);
-  const sourceStatus = !props.query.trim() ? 'Search sources' : [sourcePending ? 'Searching…' : '', sourceUnavailable ? 'Some sources unavailable' : '', sourceStale ? 'Refresh available' : '', sourceMore ? 'More available' : ''].filter(Boolean).join(' · ') || 'Checked sources';
+  const sourceStatus = !props.query.trim() ? '' : [
+    held ? 'Waiting for approval' : '', partial ? 'Partial file coverage' : '',
+    sourcePending ? 'Searching…' : '', sourceUnavailable ? 'Some sources unavailable' : '',
+    sourceStale ? 'Refresh available' : '', sourceMore && !typeCounts.loaded ? 'More available' : '',
+  ].filter(Boolean).join(' · ');
+  const matchingTypes = availableTypes.filter(type => counts[type].loaded > 0);
+  const filters = props.query.trim() && !props.debouncing && matchingTypes.length > 0
+    ? `<div class="rq-matches" role="group" aria-label="Matching types" data-recued-scroll-rail>
+      ${(['all', ...matchingTypes] as const).map(type => `<button type="button" ${props.actionAttr}="${SEARCH_FILTER_ACTION}" ${SEARCH_RESULT_TYPE}="${type}"
+        aria-pressed="${selectedType === type}"${locked ? ' disabled' : ''}>${type === 'all' ? 'All' : e(SEARCH_TYPE_LABELS[type])}
+        <span>${counts[type].loaded}${counts[type].more ? '+' : ''}</span></button>`).join('')}
+    </div>` : '';
   props = filterUniversalSearch(props, selectedType);
   const typeUncertain = selectedType !== 'all' && (typeCounts.pending || typeCounts.unavailable || typeCounts.more);
-  const typeFeedback = selectedType === 'all' ? '' : typeCounts.pending
+  const typeFeedback = selectedType === 'all' || held ? '' : typeCounts.pending
     ? `<p class="rq-hint" role="status">Searching ${e(SEARCH_TYPE_LABELS[selectedType])}…</p>`
     : typeCounts.unavailable ? `<p class="rq-subtle" role="status">${e(SEARCH_TYPE_LABELS[selectedType])} results could not all be confirmed.</p>`
       : typeCounts.more && !typeCounts.loaded ? `<p class="rq-subtle">More ${e(SEARCH_TYPE_LABELS[selectedType])} results may be available.</p>` : '';
@@ -662,11 +687,33 @@ export const renderUniversalSearch = (
   if (props.chatSearch && !props.chatSearch.unsupported) scope = `Chat messages, ${scope.charAt(0).toLowerCase()}${scope.slice(1)}`;
   if (selectedType !== 'all') scope = `Showing only ${SEARCH_TYPE_LABELS[selectedType]} results.`;
   const box = `<div class="rq-search-tools">${input}${typeControls}</div><p id="rq-search-scope" class="rq-search-scope">${selectedType === 'all' ? 'Search saved work on this server.' : `Showing only ${e(SEARCH_TYPE_LABELS[selectedType])} results.`}</p>`;
-  const documents = renderDocumentContentSearch(props.documentSearch, props.actionAttr, true);
-  const sourceDetails = (content: string, total?: string): string => `<div class="rq-source-bar"><details class="rq-sources"${props.sourcesOpen ? ' open' : ''}>
-    <summary data-search-sources-focus>${total ? `<span>${total}</span> · ` : ''}<span role="status">${e(sourceStatus)}</span><span class="rq-source-details-label"> · Details</span></summary>
-    <div class="rq-source-body"><p class="rq-subtle">${scope}${contactScope}${props.documentSearch ? ' Document contents are searched separately when you choose Search file contents.' : ''}</p><p class="rq-subtle" id="rq-type-counts">Counts show loaded results. + means more may be available.</p>${content}</div>
-  </details>${selectedType !== 'all' ? `<button type="button" class="rq-retry" ${props.actionAttr}="${SEARCH_CLEAR_TYPE_ACTION}"${props.searchWriting || props.reminderTriage?.writing ? ' disabled' : ''}>Clear type filter</button>` : ''}</div>`;
+  // Saved views can repaint while a new query is still being debounced.
+  // Wait until its file controls can act on that query.
+  const documentPanel = props.debouncing ? '' : renderDocumentContentSearch(props.documentSearch, props.actionAttr, true);
+  const documentAction = props.documentSearch?.phase === 'idle' ? documentPanel : '';
+  const documents = documentAction ? '' : documentPanel;
+  const refresh = q && !props.debouncing ? `<button type="button" class="rq-retry rq-refresh" ${props.actionAttr}="${SEARCH_REFRESH_ACTION}"${locked ? ' disabled' : ''}>Refresh all</button>` : '';
+  const retries: [SearchRetrySource, string, string | undefined, boolean | undefined][] = [
+    ['records', 'Mail, calendar and files', props.error, props.loading],
+    ['work', 'Tasks, notes, projects, commitments and bookings', props.workError, props.workLoading],
+    ['capabilities', 'Recipes and packs', props.capabilitiesError, props.capabilitiesLoading],
+  ];
+  const recovery = retries.map(([source, label, error, busy]) => {
+    if (!error) {
+      const relevant = selectedType === 'all' || (source === 'records' ? ['mail', 'file', 'calendar'].includes(selectedType)
+        : source === 'work' ? ['task', 'note', 'project', 'commitment', 'booking'].includes(selectedType) : selectedType === 'capability');
+      return props.rechecked === source && relevant && !busy
+        ? `<p class="rq-confirm" role="status">${label} checked.</p>` : '';
+    }
+    return `<div class="rq-recovery">
+      <span>${label}${busy ? ' · Checking…' : ' unavailable'}</span>
+      <button type="button" ${props.actionAttr}="${SEARCH_RETRY_ACTION}" ${SEARCH_RETRY_SOURCE}="${source}" aria-label="Retry ${label.toLowerCase()}"${busy ? ' aria-disabled="true" aria-busy="true"' : ''}${locked ? ' disabled' : ''}>Retry</button>
+    </div>`;
+  }).join('');
+  const sourceDetails = (content: string, total?: string): string => `${filters}<div class="rq-source-bar"><details class="rq-sources"${props.sourcesOpen ? ' open' : ''}>
+    <summary data-search-sources-focus><span>${total ?? 'Search sources'}</span><span class="rq-source-details-label"> · Details</span> ${sourceStatus ? `<span class="rq-source-state" role="status">${e(sourceStatus)}</span>` : ''}</summary>
+    <div class="rq-source-body" data-recued-scroll-rail tabindex="0" role="region" aria-label="Search source details">${refresh}${content}<p class="rq-subtle">${scope}${contactScope}${props.documentSearch ? ' Document contents are searched separately when you choose Search file contents.' : ''}</p><p class="rq-subtle" id="rq-type-counts">Counts show loaded results. + means more may be available.</p></div>
+  </details>${documentAction}${selectedType !== 'all' ? `<button type="button" class="rq-retry" ${props.actionAttr}="${SEARCH_CLEAR_TYPE_ACTION}"${props.searchWriting || props.reminderTriage?.writing ? ' disabled' : ''}>Clear type filter</button>` : ''}</div>${recovery}`;
   if (q === '') {
     return `<div class="rq-search">${box}${sourceDetails('')}
 ${selectedType === 'follow_up' ? renderFollowUpSearch(props.followUpSearch, props.actionAttr, true, props.debouncing, props.searchWriting) : selectedType === 'setting' ? renderSettingsSearch(props.settingsSearch, props.query, props.actionAttr, props.debouncing, props.searchWriting) : selectedType === 'saved_view' ? renderSavedViewSearch(props.savedViewSearch, props.actionAttr, props.savedViewOpening, props.savedViewOpenError, props.debouncing, props.searchWriting, props.currentSavedViewId) : selectedType === 'connection' ? renderConnectionSearch(props.connectionSearch, props.actionAttr, props.connectionOpening, props.connectionOpenError, props.debouncing, props.searchWriting) : selectedType === 'run' ? renderRunSearch(props.runSearch, props.actionAttr, props.runOpening, props.runOpenError, props.debouncing, props.searchWriting) : selectedType === 'draft' ? renderRecoveryDraftGroup(props) : selectedType === 'scheduled_prompt' ? renderPromptSearch(props.promptSearch, props.actionAttr, props.promptOpening, props.promptOpenError, props.debouncing, props.searchWriting) : selectedType === 'decision' ? renderDecisionSearch(props.decisionSearch, props.actionAttr, props.decisionOpening, props.decisionOpenError, props.debouncing, props.searchWriting) : selectedType === 'reminder' ? renderReminderSearch(props.reminderSearch, props.actionAttr, props.reminderStatus, props.reminderDatesHtml, props.reminderTriage) : ''}
@@ -741,35 +788,39 @@ ${props.recentSearchNotice ? `<p class="${props.recentSearchNotice.error ? 'rq-e
     || !!props.recoveryDraftSearch?.issues.length || props.recoveryDraftError !== undefined || !!promptsUncertain || !!decisionsUncertain && !runsUncertain;
   const searchErrors = [props.error ? `Mail, calendar and files: ${props.error}` : undefined,
     props.workError, props.capabilitiesError].filter((error): error is string => error !== undefined);
-  const errors = searchErrors.map(error => `<p class="rq-error" role="alert">${e(error)}</p>`).join('')
-    + (searchErrors.length > 0 ? `<button type="button" class="rq-retry" ${e(props.actionAttr)}="${SEARCH_RETRY_ACTION}">Try again</button>` : '');
+  const errors = searchErrors.map(error => `<p class="rq-error" role="alert">${e(error)}</p>`).join('');
   const didYouMean = props.didYouMean !== undefined
     && !documentActive
     && followUpCount === 0 && !followUpsUncertain && settingCount === 0 && savedViewCount === 0 && !savedViewsUncertain && connectionCount === 0 && !connectionsUncertain && runCount === 0 && decisionCount === 0 && !decisionsUncertain && !runsUncertain && promptCount === 0 && !promptsUncertain && reminderCount === 0 && !remindersUncertain && workCount === 0 && chatCount === 0 && !chatsUncertain && draftCount === 0 && !draftsUncertain && assetCount === 0 && !assetsUncertain && contactCount === 0 && !props.contactSearch?.loading && !props.contactSearch?.error && !props.contactSearch?.unsupported ? renderDidYouMean(props.didYouMean, props.actionAttr)
     : '';
-  // Saved work and records lead; each source keeps its own result order.
+  // Work and records lead the initial paint. Once a group has been
+  // displayed, later sources follow it, keeping each source's own ranking.
   const sourceGroups = [
-    ...visibleWork.map(group => ({ count: group.matches.length, html: renderWorkGroup(group, props.actionAttr, props.workLoadingKinds?.has(group.kind) === true, props.query) })),
-    ...groups.map(group => ({ count: group.matches.length, html: renderGroup(group, props.actionAttr, now, q) })),
-    { count: settingCount, html: settingGroup }, { count: savedViewCount, html: savedViewGroup },
-    { count: connectionCount, html: connectionGroup }, { count: runCount, html: runGroup },
-    { count: followUpCount, html: followUpGroup }, { count: decisionCount, html: decisionGroup }, { count: promptCount, html: promptGroup },
-    { count: reminderCount, html: reminderGroup }, { count: chatCount, html: chatGroup },
-    { count: draftCount, html: draftGroup }, { count: assetCount, html: assetGroup },
-    { count: contactCount, html: contactGroup },
-    { count: packs.length, html: packs.length ? renderPackGroup(packs, props.actionAttr) : '' },
-    { count: recipes.length, html: recipes.length ? renderRecipeGroup(recipes, props.actionAttr) : '' },
+    ...visibleWork.map(group => ({ key: group.kind, count: group.matches.length, html: renderWorkGroup(group, props.actionAttr, props.workLoadingKinds?.has(group.kind) === true, props.query) })),
+    ...groups.map(group => ({ key: `record:${group.platform}:${group.slug}`, count: group.matches.length, html: renderGroup(group, props.actionAttr, now, q) })),
+    { key: 'setting', count: settingCount, html: settingGroup }, { key: 'savedView', count: savedViewCount, html: savedViewGroup },
+    { key: 'connection', count: connectionCount, html: connectionGroup }, { key: 'run', count: runCount, html: runGroup },
+    { key: 'followUp', count: followUpCount, html: followUpGroup }, { key: 'decision', count: decisionCount, html: decisionGroup }, { key: 'prompt', count: promptCount, html: promptGroup },
+    { key: 'reminder', count: reminderCount, html: reminderGroup }, { key: 'chat', count: chatCount, html: chatGroup },
+    { key: 'draft', count: draftCount, html: draftGroup }, { key: 'asset', count: assetCount, html: assetGroup },
+    { key: 'contact', count: contactCount, html: contactGroup },
+    { key: 'packs', count: packs.length, html: packs.length ? renderPackGroup(packs, props.actionAttr) : '' },
+    { key: 'recipes', count: recipes.length, html: recipes.length ? renderRecipeGroup(recipes, props.actionAttr) : '' },
   ];
-  const matchingGroups = sourceGroups.filter(group => group.count > 0 || selectedType !== 'all').map(group => group.html).join('');
+  const prior = new Map(props.groupOrder?.map((key, i) => [key, i]));
+  const matchingGroups = selectedType === 'all'
+    ? sourceGroups.filter(group => group.count > 0)
+      .sort((a, b) => (prior.get(a.key) ?? prior.size) - (prior.get(b.key) ?? prior.size))
+      .map(group => `<div class="rq-place" data-search-place="${e(group.key)}">${group.html}</div>`).join('')
+    : sourceGroups.map(group => group.html).join('');
   const emptySources = selectedType === 'all' ? sourceGroups.filter(group => group.count === 0).map(group => group.html).join('') : '';
   const diagnostics = errors + progress + typeFeedback + emptySources;
   if (groups.length === 0 && followUpCount === 0 && settingCount === 0 && savedViewCount === 0 && connectionCount === 0 && runCount === 0 && decisionCount === 0 && promptCount === 0 && reminderCount === 0 && workCount === 0 && chatCount === 0 && draftCount === 0 && assetCount === 0 && contactCount === 0 && documentCount === 0 && recipes.length === 0 && packs.length === 0) {
     // An unfinished local read cannot establish an empty result or justify
     // offering a cloud search. Details retain source-specific retry actions.
     const uncertain = progress || failed || followUpsUncertain || savedViewsUncertain || connectionsUncertain || typeUncertain || decisionsUncertain || runsUncertain || promptsUncertain || remindersUncertain || assetsUncertain || draftsUncertain || chatsUncertain || documentUncertain;
-    return `<div class="rq-search">${box}${sourceDetails(diagnostics, '0 loaded')}${matchingGroups}${didYouMean}
+    return `<div class="rq-search">${box}${sourceDetails(diagnostics, '0 loaded')}${documents}${matchingGroups}${didYouMean}
       ${uncertain ? '' : `<p class="rq-empty">${selectedType === 'all' ? `No matches in the searched sources for “${e(q)}”. Sources still syncing will not appear yet.` : `No ${e(SEARCH_TYPE_LABELS[selectedType])} results loaded for “${e(q)}”.`}</p>`}
-      ${documents}
       ${uncertain ? '' : `${props.marketplaceError !== undefined
   ? `<p class="rq-error" role="alert">${e(props.marketplaceError)}</p>`
   : ''}
@@ -788,8 +839,8 @@ ${market.length === 0 && props.marketplaceOffered === true && !props.contactSear
   return `<div class="rq-search">${box}
 ${absent}${didYouMean}
 ${sourceDetails(diagnostics, `${total + followUpCount + settingCount + savedViewCount + connectionCount + runCount + decisionCount + promptCount + reminderCount + workCount + chatCount + draftCount + assetCount + contactCount + documentCount + recipes.length + packs.length}${props.followUpSearch?.next_cursor || props.runSearch?.next_cursor || groups.some((g) => g.more) || workGroups.some(group => group.more) || props.contactSearch?.more || props.assetSearch?.more || props.draftSearch?.next_cursor || props.chatSearch?.next_cursor || props.chatSearch?.incomplete || props.reminderSearch?.next_cursor || props.documentSearch?.result?.next_cursor || props.documentSearch?.result?.next_offset !== undefined ? '+' : ''} in ${places} ${places === 1 ? 'place' : 'places'}`)}
-${matchingGroups}
 ${documents}
+${matchingGroups}
 </div>`;
 };
 

@@ -15,6 +15,8 @@ import {
   vendorOAuthCallbackUrlForPwa,
   vendorOAuthAlternateCallbackUrl,
   vendorOAuthRedirectChoices,
+  openerRelayState,
+  readLoopbackOpenerFromState,
   gmailScopes,
   graphMailScopes,
   gcalScopes,
@@ -498,14 +500,37 @@ describe('alternateOAuthCallbackUrl — the URL the OTHER address needs', () => 
  *  app.recued.com's page cannot check a state whose key the dialog wrote into
  *  another origin's storage. The § A.12 direct choice is the one that works. */
 describe('vendorOAuthCallbackUrlForPwa — the callback a vendor connection sends', () => {
+  const anyAddress = { https_only: false };
+  const httpsOnly = { https_only: true };
+
   it('loopback keeps the self-served relay page', () => {
-    expect(vendorOAuthCallbackUrlForPwa('http://127.0.0.1:7841'))
+    expect(vendorOAuthCallbackUrlForPwa('http://127.0.0.1:7841', anyAddress))
       .toBe(`http://127.0.0.1:7841${WEBCLIENT_OAUTH_CALLBACK_PATH}`);
+  });
+
+  /** A real QuickBooks company from a Recued that opens only on its own
+   *  computer. Before, that owner needed a Pro address or a domain. */
+  it('⛔ loopback, where the provider takes https only: app.recued.com, and no second address to register', () => {
+    for (const origin of ['http://localhost:7717', 'http://127.0.0.1:7717', 'http://[::1]:7717', 'https://localhost:8443']) {
+      expect(vendorOAuthCallbackUrlForPwa(origin, httpsOnly), origin).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      expect(vendorOAuthAlternateCallbackUrl(origin, httpsOnly), origin).toBeNull();
+    }
+    // Intuit registers no address with a query string.
+    expect(new URL(OAUTH_CLOUD_CALLBACK_URL).search).toBe('');
+  });
+
+  it('an address that is https already does not change with it', () => {
+    for (const origin of ['https://alice.recued.net', 'https://app.recued.com', 'https://192.168.1.10:8443']) {
+      expect(vendorOAuthCallbackUrlForPwa(origin, httpsOnly), origin)
+        .toBe(vendorOAuthCallbackUrlForPwa(origin, anyAddress));
+      expect(vendorOAuthAlternateCallbackUrl(origin, httpsOnly), origin)
+        .toBe(vendorOAuthAlternateCallbackUrl(origin, anyAddress));
+    }
   });
 
   it("the server's own https name goes straight to its /oauth/complete — a choice startVendorOAuth accepts", () => {
     for (const origin of ['https://alice.recued.net', 'https://recued.example.com:8443']) {
-      const uri = vendorOAuthCallbackUrlForPwa(origin);
+      const uri = vendorOAuthCallbackUrlForPwa(origin, anyAddress);
       expect(uri, origin).toBe(`${origin}/oauth/complete`);
       // The server's allow-list for that same public URL contains it verbatim.
       expect(vendorOAuthRedirectChoices(origin), origin).toContain(uri);
@@ -514,13 +539,54 @@ describe('vendorOAuthCallbackUrlForPwa — the callback a vendor connection send
 
   it('everything else uses the app.recued.com callback', () => {
     for (const origin of ['https://app.recued.com', 'https://192.168.1.10:8443', 'https://app.recued2.com']) {
-      expect(vendorOAuthCallbackUrlForPwa(origin), origin).toBe(OAUTH_CLOUD_CALLBACK_URL);
+      expect(vendorOAuthCallbackUrlForPwa(origin, anyAddress), origin).toBe(OAUTH_CLOUD_CALLBACK_URL);
     }
   });
 
   it('names app.recued.com as the other address to register, from loopback and an own https name', () => {
-    expect(vendorOAuthAlternateCallbackUrl('http://localhost:7841')).toBe(OAUTH_CLOUD_CALLBACK_URL);
-    expect(vendorOAuthAlternateCallbackUrl('https://alice.recued.net')).toBe(OAUTH_CLOUD_CALLBACK_URL);
-    expect(vendorOAuthAlternateCallbackUrl('https://app.recued.com')).toBeNull();
+    expect(vendorOAuthAlternateCallbackUrl('http://localhost:7841', anyAddress)).toBe(OAUTH_CLOUD_CALLBACK_URL);
+    expect(vendorOAuthAlternateCallbackUrl('https://alice.recued.net', anyAddress)).toBe(OAUTH_CLOUD_CALLBACK_URL);
+    expect(vendorOAuthAlternateCallbackUrl('https://app.recued.com', anyAddress)).toBeNull();
+  });
+});
+
+describe('the address of a page at localhost, carried in `state`', () => {
+  const CLOUD = OAUTH_CLOUD_CALLBACK_ORIGIN;
+  const naming = (address: string): string =>
+    `${OAUTH_OPENER_RELAY_STATE_PREFIX}n.${Buffer.from(address).toString('base64url')}`;
+
+  it('is there when another origin takes the sign-in, and reads back as it was', () => {
+    for (const origin of ['http://localhost:7717', 'http://127.0.0.1:7717', 'http://[::1]:7717', 'https://localhost:8443', 'http://localhost']) {
+      const state = openerRelayState('nonce', origin, CLOUD);
+      expect(state, origin).toMatch(/^frelay_nonce\.[A-Za-z0-9_-]+$/);
+      // A provider's firewall may stop a request that names localhost.
+      expect(state, origin).not.toContain('localhost');
+      expect(readLoopbackOpenerFromState(state), origin).toBe(origin);
+    }
+  });
+
+  it('is not there for a page that takes its own sign-in, nor for one that is not at localhost', () => {
+    for (const [opener, callback] of [
+      ['http://localhost:7717', 'http://localhost:7717'],
+      ['https://app.recued.com', CLOUD],
+      ['https://192.168.1.50:8443', CLOUD],
+    ] as const) {
+      const state = openerRelayState('nonce', opener, callback);
+      expect(state, opener).toBe(`${OAUTH_OPENER_RELAY_STATE_PREFIX}nonce`);
+      expect(readLoopbackOpenerFromState(state), opener).toBeNull();
+    }
+  });
+
+  it('⛔ a `state` can name a page at localhost only: nothing registered vouches for it', () => {
+    for (const address of [
+      'https://evil.example', 'http://192.168.1.50:7717', 'https://localhost.evil.example', 'http://localhost@evil.example',
+      'http://localhost:7717/', 'http://localhost:7717/page', 'HTTP://LOCALHOST:7717', 'javascript:alert(1)', 'localhost:7717', '*', '',
+    ]) {
+      expect(readLoopbackOpenerFromState(naming(address)), address).toBeNull();
+    }
+    expect(readLoopbackOpenerFromState(naming('http://localhost:7717'))).toBe('http://localhost:7717');
+    // Not base64, or not a relay's state at all (a signed one has a dot too).
+    expect(readLoopbackOpenerFromState(`${OAUTH_OPENER_RELAY_STATE_PREFIX}n.%%%`)).toBeNull();
+    expect(readLoopbackOpenerFromState(naming('http://localhost:7717').slice(OAUTH_OPENER_RELAY_STATE_PREFIX.length))).toBeNull();
   });
 });

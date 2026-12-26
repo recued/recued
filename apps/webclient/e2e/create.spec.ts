@@ -62,7 +62,7 @@ test('Create keeps every action target usable on a narrow viewport', async ({ pa
   );
   // ⚠ NAME the actions, don't count them. This pinned `7`, went stale when a
   // sixth capture target shipped, and was replaced by "the chips plus exactly
-  // two more (Close and Commit)" — itself a count, which went red when D-325
+  // two more (Close and Save)" — itself a count, which went red when D-325
   // (a576e94be) put an Asset button in the header. Every target chip must be a
   // button, and each other action must be there by name, so one that
   // disappears still fails while one that is added is measured like the rest.
@@ -72,7 +72,7 @@ test('Create keeps every action target usable on a narrow viewport', async ({ pa
     .toHaveCount(chipCount);
   await expect(overlay.getByRole('button', { name: 'Asset', exact: true })).toBeVisible();
   await expect(overlay.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
-  await expect(overlay.getByRole('button', { name: /^Commit / })).toBeVisible();
+  await expect(overlay.getByRole('button', { name: /^Save / })).toBeVisible();
   expect(actionSizes.length).toBeGreaterThanOrEqual(chipCount + 3);
   // THE POINT: at 320px every one of them is still a usable tap target.
   expect(Math.min(...actionSizes.map(({ width }) => width)))
@@ -267,7 +267,7 @@ test('Create Commit retains action focus through confirmation', async ({ page })
   await commit.focus();
   await page.keyboard.press('Enter');
 
-  await expect(commit).toHaveText('Committing…');
+  await expect(commit).toHaveText('Saving…');
   await expect(commit).toBeFocused();
   await expect(commit).not.toHaveAttribute('disabled');
   await expect(commit).toHaveAttribute('aria-disabled', 'true');
@@ -290,7 +290,7 @@ test('Create Commit retains action focus through confirmation', async ({ page })
   await expect.poll(async () => page.evaluate(() =>
     window.__app.rpcCallCount('contact.upsert'))).toBe(1);
   const confirmation = page.locator('[data-recued-compose-confirmation]');
-  await expect(confirmation).toContainText('Committed Contact');
+  await expect(confirmation).toContainText('Contact saved');
   await expect(confirmation).toContainText('Lee Morgan');
   await expect(page.locator('[data-recued-compose-field="email"]')).toHaveValue('');
   await expect(close).not.toHaveAttribute('aria-disabled');
@@ -358,7 +358,7 @@ test('Chat Create retains an unresolved save across tab and route leave', async 
     .fill('Lee Morgan');
   const commit = page.locator('[data-recued-compose-commit]');
   await commit.click();
-  await expect(commit).toHaveText('Committing…');
+  await expect(commit).toHaveText('Saving…');
   expect(await page.evaluate(() => {
     const event = new Event('beforeunload', { cancelable: true });
     return window.dispatchEvent(event);
@@ -389,7 +389,7 @@ test('Chat Create retains an unresolved save across tab and route leave', async 
     window.__app.rpcCallCount('contact.upsert'))).toBe(1);
 
   await expect(page.locator('[data-recued-compose-confirmation]'))
-    .toContainText('Committed Contact');
+    .toContainText('Contact saved');
   await page.evaluate(() => window.__app.setHash('#data'));
   await expect(page).toHaveURL(/#data$/);
   await expect(overlay).toHaveCount(0);
@@ -468,7 +468,7 @@ test('every Create target COMPLETES a commit and the confirmation names it', asy
     const confirmation = page.locator('[data-recued-compose-confirmation]');
     await expect(confirmation).toBeVisible();
     await expect(confirmation).toContainText(label);
-    await expect(page.locator('[data-recued-create-overlay]')).not.toContainText('Committing');
+    await expect(page.locator('[data-recued-create-overlay]')).not.toContainText('Saving…');
   }
 });
 
@@ -492,7 +492,7 @@ test('keeps an unsent task for manual retry or discard across reconnect', async 
   const overlay = page.locator(`[${CREATE_OVERLAY}]`);
   await overlay.getByRole('button', { name: 'Task', exact: true }).click();
   const title = overlay.getByRole('textbox', { name: 'Title', exact: true });
-  const commit = () => overlay.getByRole('button', { name: 'Commit Task', exact: true });
+  const commit = () => overlay.getByRole('button', { name: 'Save task', exact: true });
   const disconnect = () => page.evaluate(() => {
     window.__app.setServerAvailable(false);
     window.__app.fireState('reconnecting');
@@ -567,7 +567,7 @@ test('checks the original task after a lost reply and retries only on request', 
   await overlay.getByRole('button', { name: 'Task', exact: true }).click();
   const title = overlay.getByRole('textbox', { name: 'Title', exact: true });
   const body = overlay.getByRole('textbox', { name: 'Body', exact: true });
-  const commit = () => overlay.getByRole('button', { name: 'Commit Task', exact: true });
+  const commit = () => overlay.getByRole('button', { name: 'Save task', exact: true });
   const check = () => overlay.getByRole('button', { name: 'Check save', exact: true });
 
   await title.fill('An already saved task');

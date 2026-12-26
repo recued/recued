@@ -508,13 +508,21 @@ const runInDocument = async (
   }
 };
 
-/** The identity guard returns one known outcome; a changed target names both states. */
+/** Only a refusal may also report competing matches. A mixed acknowledgement
+ *  must never authorize an action. */
 const isRebindAnswer = (answer: unknown): answer is ReturnType<typeof rebindPageRef> => {
   if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return false;
   const receipt = answer as Record<string, unknown>;
   const keys = Object.keys(receipt);
-  if (keys.length !== 1) return false;
-  const key = keys[0]!;
+  if ('matches' in receipt) {
+    const value = receipt.matches;
+    if (keys.length !== 2 || !keys.includes('matches') || (!keys.includes('stale') && !keys.includes('changed'))
+      || !value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const matches = value as Record<string, unknown>;
+    if (Object.keys(matches).length !== 2 || !Number.isSafeInteger(matches.count)
+      || Number(matches.count) < 2 || typeof matches.buttons !== 'boolean') return false;
+  } else if (keys.length !== 1) return false;
+  const key = keys[0] === 'matches' ? keys[1]! : keys[0]!;
   if (['kept', 'rebound', 'stale', 'missing'].includes(key)) return receipt[key] === true;
   const changed = receipt.changed;
   if (key !== 'changed' || !changed || typeof changed !== 'object' || Array.isArray(changed)) return false;
@@ -551,6 +559,11 @@ const rebindRef = async (
       'The browser could not verify that this is still the inspected element. Inspect the page before trying again.', ref) : undefined;
   }
   const answer = ran.result;
+  if ('matches' in answer && answer.matches) {
+    const message = 'changed' in answer ? bridgeElementChangedMessage(ref, answer.changed.now, answer.changed.was) : PAGE_CHANGED;
+    return { status: 'error', error: { code: 'selector_not_found', message,
+      ambiguous_ref: { ref, count: answer.matches.count, buttons: answer.matches.buttons } } };
+  }
   if ('changed' in answer) {
     return errorOutcome('selector_not_found', bridgeElementChangedMessage(ref, answer.changed.now, answer.changed.was));
   }
@@ -562,6 +575,15 @@ class CancelledReferenceRetry extends Error {}
 class RefusedReferenceRetry extends Error {
   constructor(readonly outcome: ActionExecutorOutcome) { super(); }
 }
+
+// Only a lone stale refusal in the requested document proves the script did
+// not act. A mixed reply or a reply from another document proves nothing.
+const staleRefusal = (ran: { document_id: string; result: unknown } | null, documentId: string | undefined) => {
+  const answer = ran?.result;
+  if (ran?.document_id !== documentId || !answer || typeof answer !== 'object' || Array.isArray(answer)) return false;
+  const keys = Object.keys(answer);
+  return keys.length === 1 && keys[0] === 'stale' && (answer as { stale?: unknown }).stale === true;
+};
 
 /** D-335 slice X (2026-11-06) — a script that reads or acts on an element by ref, run once more
  *  when the page rebuilt that element after {@link rebindRef} found it there. The page's own tasks
@@ -577,23 +599,23 @@ const byRef = async (
   api: BridgeBrowserApi,
   target: { tab_id: number; document_id?: string },
   ref: string | undefined,
-  act: boolean,
+  mode: boolean | 'describe',
   cancel: { signalled: boolean },
   run: () => Promise<{ document_id: string; result: unknown; frame_id?: number } | null>,
 ): Promise<{ document_id: string; result: unknown; frame_id?: number } | null> => {
   const ran = await run();
-  const answer = ran?.result;
-  // Only the requested document's lone stale refusal proves this attempt did
-  // not act. A mixed reply or another document cannot authorize a retry.
-  if (ref === undefined || ran?.document_id !== target.document_id || !answer
-    || typeof answer !== 'object' || Array.isArray(answer)) return ran;
-  const keys = Object.keys(answer);
-  if (keys.length !== 1 || keys[0] !== 'stale' || (answer as { stale?: unknown }).stale !== true) return ran;
+  if (ref === undefined || !staleRefusal(ran, target.document_id)) return ran;
   // A real completion above remains authoritative even if cancellation arrived
   // while it was running.
   if (cancel.signalled) throw new CancelledReferenceRetry();
-  const changed = await rebindRef(api, target, ref, act);
+  const changed = await rebindRef(api, target, ref, mode === true);
   if (cancel.signalled) throw new CancelledReferenceRetry();
+  if (mode !== true && changed?.error?.ambiguous_ref) {
+    // The approval check describes the target before a click is dispatched.
+    // Preserve the read retry and qualify only a second confirmed refusal.
+    const retry = await run();
+    if (mode !== 'describe' || !staleRefusal(retry, target.document_id)) return retry;
+  }
   if (changed) throw new RefusedReferenceRetry(changed);
   return run();
 };
@@ -1181,7 +1203,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           await new Promise((resolve) => setTimeout(resolve, Math.min(BRIDGE_READ_SETTLE_POLL_MS, budget - spent)));
         }
       }
-      const ran = await byRef(api, read, request.page ? request.scope.ref : undefined, false, cancel, () => runInDocument(api, read,
+      const ran = await byRef(api, read, request.page ? request.scope.ref : undefined, inspects ? false : 'describe', cancel, () => runInDocument(api, read,
         inspects ? inspectPage : describePageElement,
         inspects && command.args.preserve_structure === true
           ? [scope, request.limits, null, action === 'reread' ? PAGE_REREAD_KEPT_GONE : 0, command.args.dom_ready === true, null, true,
@@ -1501,7 +1523,9 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
             ? runInDocument(api, document, submitPageForm, [selector, fieldAddress, request.scope.ref ?? null])
             // Typing, and typing then sending in the same script (slice J).
             : runInDocument(api, document, fillPageField,
-              pastes ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard, 'paste']
+              // Slice Z — the owner's secret (`args.secret`, its kind) is marked in the page as it is typed.
+              command.args.secret !== undefined ? [selector, value, typesFirst ? fieldAddress : url, request.scope.ref ?? null, typesFirst, rowTexts, rowCard, null, command.args.secret === 'sign-in code' ? 'code' : 'other']
+                : pastes ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard, 'paste']
                 : typesFirst ? [selector, value, fieldAddress, request.scope.ref ?? null, true, ...(rowTexts !== null ? [rowTexts, rowCard] : [])]
                 : rowTexts !== null ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard] : [selector, value, url, ...ref]));
         if (!ran || ran.document_id !== document.document_id) return uncertain();
@@ -2139,19 +2163,26 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         await rebindRef(api, handle, scroll.scope.ref);
         tableWalk = { enclosing: plan!.enclosing!, scroll_scope: scroll.scope, ...(move ? { advance: move } : {}) };
       }
+      // 2026-12-21 — a row offset skips a plain table read's rendered rows; a virtual grid's walk reads by scrolling.
+      if (command.args.table_from !== undefined && (action !== 'read_table' || tableWalk !== undefined)) {
+        return errorOutcome('unknown', 'bridge: a table offset needs a plain table read');
+      }
       /** Recheck only a passive table capture. A window scroll itself runs once. */
       const captureTable = async (expectedUrl: string | undefined, walk: PageTableWalk | undefined, afterScroll = false): Promise<ActionExecutorOutcome> => {
         const gridCells = command.expects_output_keys.includes('grid_cells');
         const navigation = !walk && !afterScroll && command.expects_output_keys.includes('navigation_links');
         const cellLinks = !walk && !afterScroll && command.expects_output_keys.includes('cell_links');
         const cellLinkUrls = !walk && !afterScroll && command.expects_output_keys.includes('cell_link_urls');
-        const limits = navigation || cellLinks || cellLinkUrls ? { ...PAGE_TABLE_LIMITS,
+        // 2026-12-21 — a server that can continue a cut table expects where its next rows start.
+        const rowWindow = !walk && !afterScroll && command.expects_output_keys.includes('next_from');
+        const limits = navigation || cellLinks || cellLinkUrls || rowWindow ? { ...PAGE_TABLE_LIMITS,
           ...(navigation ? { navigation: BRIDGE_TABLE_NAVIGATION_LIMITS } : {}),
           ...(cellLinks ? { cellLinks: BRIDGE_TABLE_CELL_LINK_LIMITS } : {}),
-          ...(cellLinkUrls ? { cellLinkUrls: BRIDGE_TABLE_CELL_URL_LIMITS } : {}) } : PAGE_TABLE_LIMITS;
+          ...(cellLinkUrls ? { cellLinkUrls: BRIDGE_TABLE_CELL_URL_LIMITS } : {}),
+          ...(rowWindow ? { rowWindow: true as const } : {}) } : PAGE_TABLE_LIMITS;
         const options = { pattern: command.target_domain_pattern, window: walk !== undefined,
           sort: command.expects_output_keys.includes('sort'),
-          navigation, cellLinks, cellLinkUrls,
+          navigation, cellLinks, cellLinkUrls, rowWindow,
           ...(!afterScroll ? { displayOrder: command.expects_output_keys.includes('display_order'),
             positions: command.expects_output_keys.includes('positions'), cellHeaders: command.expects_output_keys.includes('cell_headers'), gridCells } : {}) };
         const from = Date.now();

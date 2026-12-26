@@ -3,8 +3,11 @@
  *  The run dialog and the result panel said only "Run returned errors", so the
  *  reason sat in the Logs detail, one page and one click away: a mistyped
  *  notification channel read as a failure with no cause (D-312's live drive).
- *  This is the first error's message, the step it came from, and how many more
- *  there were.
+ *  This is the first error's message, and how many more there were.
+ *
+ *  Its step is not in the line (2026-12-25): "Choose the project to show. (step
+ *  project_ref_required)" ended on a name only the workflow's author knows. The
+ *  Logs detail says the step beside each error.
  *
  *  ⚠ The owner's own run, so the message is theirs to read, as the Logs detail
  *  already shows it. An error's `details` are never read: they can carry
@@ -25,15 +28,12 @@ const bound = (text: string): string => {
 export const runFailureReason = (errors: readonly unknown[] | undefined): string | null => {
   if (errors === undefined || errors.length === 0) return null;
   const first = errors.find((error) => error !== null && typeof error === 'object') as
-    | { message?: unknown; code?: unknown; source?: { step_id?: unknown } }
+    | { message?: unknown; code?: unknown }
     | undefined;
   const more = errors.length > 1 ? ` · ${errors.length - 1} more` : '';
   if (first === undefined) return `${errors.length} error${errors.length === 1 ? '' : 's'}, none readable`;
   const message = typeof first.message === 'string' && first.message.trim().length > 0
     ? first.message
     : typeof first.code === 'string' ? defaultErrorMessage(first.code) : 'The run stopped.';
-  const step = typeof first.source?.step_id === 'string' && first.source.step_id.length > 0
-    ? ` (step ${first.source.step_id})`
-    : '';
-  return bound(`${message}${step}${more}`);
+  return bound(`${message}${more}`);
 };

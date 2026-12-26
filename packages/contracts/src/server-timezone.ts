@@ -180,6 +180,10 @@ export const isServerTimeZoneConfigured = (
  *  NOW, so a surface can render the two-clock preview without re-deriving the
  *  precedence (and without a browser mistaking its own zone for the server's). */
 export interface ServerTimeZoneGetResponse {
+  /** Supports a conditional write and read-only resolution of aliases. */
+  supports_timezone_compare?: true;
+  /** Returned only for a preview_zone lookup. Null means the server rejected the ID. */
+  canonical_zone?: string | null;
   setting: ServerTimeZoneSetting;
   /** What `resolveServerTimeZone` returns at this instant. Under
    *  `follows_host` this is the host reading and the only way a client can
@@ -194,6 +198,9 @@ export interface ServerTimeZoneGetResponse {
  *  one already stored; omitted under `follows_host` it leaves the stored value
  *  untouched (see `ServerTimeZoneSetting.zone`). */
 export interface ServerTimeZoneSetRequest {
+  /** Compare the saved row and the clock being previewed. Null means no row yet.
+   *  Older clients omit this property and retain the original write protocol. */
+  expected?: { setting: ServerTimeZoneSetting | null; resolved_zone: string };
   mode: ServerTimeZoneMode;
   zone?: string | null;
 }

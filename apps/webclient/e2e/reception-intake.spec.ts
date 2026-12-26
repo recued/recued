@@ -13,6 +13,7 @@ import { deriveFormSubmissionPiiKeyFromSubDek } from '../../../backend/server/sr
 import { createReceptionPortHandler } from '../../../backend/server/src/ports/reception/handler.js';
 import { createInMemoryIntakeFormNonceStore } from '../../../backend/server/src/ports/reception/handlers/intake-form.js';
 import { openReceptionRecordBlob } from '../../../backend/server/src/ports/reception/open-reception-record.js';
+import type { ReceptionOutputBlock } from '../../../backend/server/src/ports/reception/handlers/reception-page-render.js';
 import { createReceptionRateLimiter } from '../../../backend/server/src/ports/reception/rate-limiter.js';
 import { createReceptionRegistryCache } from '../../../backend/server/src/ports/reception/registry-cache.js';
 import { computeBearerHmac, deriveReceptionPepper } from '../../../backend/server/src/ports/reception/server-secret-pepper.js';
@@ -28,7 +29,11 @@ test.use({ javaScriptEnabled: false, viewport: { width: 1440, height: 800 } });
 const checkoutUrl = 'https://example.test/checkout';
 
 const startIntake = async ({
-  withReceipt = false, withAttachment = false, withRequestTypes = false, withItems = false,
+  withReceipt = false, withAttachment = false, withRequestTypes = false, withItems = false, result,
+}: {
+  withReceipt?: boolean; withAttachment?: boolean; withRequestTypes?: boolean; withItems?: boolean;
+  /** What a recipe shows on the page after sending, and on the one behind the status link. */
+  result?: ReadonlyArray<ReceptionOutputBlock>;
 } = {}) => {
   const db = new Database(':memory:');
   ensureReceptionSchema(db);
@@ -118,9 +123,10 @@ const startIntake = async ({
     coordinateIntakeFormPairedRun: async () => {
       runs++;
       return withReceipt
-        ? { kind: 'completed', render: [{ type: 'link_button', data: [{ label: 'Checkout', url: checkoutUrl }] }] }
+        ? { kind: 'completed', render: result ?? [{ type: 'link_button', data: [{ label: 'Checkout', url: checkoutUrl }] }] }
         : { kind: 'held' };
     },
+    ...(result ? { runReceptionLookupRecipe: async () => ({ kind: 'completed' as const, render: result, uses_ai: false }) } : {}),
   });
   const server = createServer((req, res) => {
     void handler(req, res).catch(() => { res.statusCode = 500; res.end(); });
@@ -427,6 +433,56 @@ test('an intake receipt keeps checkout first and opens the matching request stat
     await expect(page.getByText(referenceId, { exact: true })).toBeVisible();
     await expect(page.getByText('We have your request. Nothing has been decided yet.', { exact: true })).toBeVisible();
     await expect(page.getByText(notes, { exact: true })).toHaveCount(0);
+  } finally {
+    await intake.close();
+  }
+});
+
+test('on a phone a wide table keeps its words whole and scrolls in the card, after sending and behind the status link', async ({ page, browserName }) => {
+  const orders = ['Order', 'Placed', 'Items', 'Status', 'Delivered by', 'Total'];
+  const code = '7f3a9c2be44d41f0a1b2c3d4e5f60718'.repeat(2);
+  const intake = await startIntake({ withReceipt: true, result: [
+    { type: 'table', label: 'Your orders', data: { columns: orders.map((label, index) => ({ field: `f${index}`, label })),
+      rows: [{ f0: 'A20412', f1: 'December', f2: 'Walnut dining table, six chairs', f3: 'Being delivered', f4: 'Northwind Logistics', f5: '$1,240.11' }] } },
+    { type: 'checklist', data: { title: 'Documents', items: [{ label: 'Signed form', status: 'ok' }] } },
+    { type: 'text', data: `Your code is ${code}` },
+  ] });
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(intake.url);
+    await page.getByLabel(/^Email/).fill('morgan@example.test');
+    await page.getByLabel(/^Your name/).fill('Morgan Álvarez');
+    await page.getByLabel(/^Project type/).selectOption({ label: 'Commercial' });
+    await page.getByLabel(/^Project details/).fill('Six chairs and a table.');
+    await page.getByRole('button', { name: 'Send request', exact: true }).click();
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    for (const title of ['Submission received', 'Your request']) {
+      if (title === 'Your request') await page.getByRole('link', { name: 'Check request status', exact: true }).click();
+      await expect(page.getByRole('heading', { name: title, level: 1 })).toBeVisible();
+      const table = page.getByRole('region', { name: 'Your orders' });
+      expect(await table.evaluate(box => {
+        const cut: string[] = [], texts = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        for (let text = texts.nextNode(); text; text = texts.nextNode()) for (const word of text.textContent!.matchAll(/\S+/g)) {
+          const range = document.createRange(); range.setStart(text, word.index); range.setEnd(text, word.index + word[0].length);
+          if (new Set([...range.getClientRects()].map(line => Math.round(line.top))).size > 1) cut.push(word[0]);
+        }
+        return cut;
+      }), title).toEqual([]);
+      // Nothing sticks out of the card, which would cut it off.
+      const card = (await page.locator('.rcp-card').boundingBox())!;
+      const end = await page.getByText(code).evaluate(line => { const range = document.createRange(); range.selectNodeContents(line); return range.getBoundingClientRect().right; });
+      expect(end, title).toBeLessThanOrEqual(card.x + card.width);
+      expect((await page.getByRole('img', { name: 'Success' }).boundingBox())!.width, title).toBeLessThanOrEqual(20);
+      // The last column is there for a keyboard too.
+      const total = page.getByRole('cell', { name: '$1,240.11', exact: true });
+      await expect(total).not.toBeInViewport({ ratio: 0.99 });
+      await page.keyboard.press(tab);
+      await expect(table).toBeFocused();
+      await expect(async () => {
+        await page.keyboard.press('ArrowRight', { delay: 100 });
+        await expect(total).toBeInViewport({ ratio: 0.99, timeout: 200 });
+      }).toPass();
+    }
   } finally {
     await intake.close();
   }

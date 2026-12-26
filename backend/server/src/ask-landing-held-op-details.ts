@@ -32,7 +32,7 @@
  *  Spec: D-210 § A.8 slice 3d. */
 
 import { PREFLIGHT_HANDLER_KIND } from '@recued/gateway';
-import { askDetailLabel } from '@recued/contracts';
+import { askDetailLabel, namedMomentMs, readArgPath, rowsWithUnseenSaid, visitorRequestTimeZone } from '@recued/contracts';
 import type { ArgEditField, InboxItem, MetaFieldType } from '@recued/contracts';
 import type {
   AskLandingDetail,
@@ -54,7 +54,8 @@ export interface AskLandingHeldOpDetails {
  *  wall — but a silent cut would misreport what the operation carries, so
  *  the mark is not optional. */
 const MAX_VALUE_CHARS = 400;
-/** D-409 slice 2 — an AI-written text the card shows whole (a send's body), up to this many characters. */
+/** D-409 slice 2 — an AI-written text the card shows whole (a send's body), up to this many characters. A longer one
+ *  says how much more there is: at the end of an email, `…` alone reads as the email's own. */
 const WHOLE_VALUE_CHARS = 20_000;
 
 /** Rendered for an arg the held op does not carry. Distinguishable from a
@@ -90,27 +91,15 @@ const blankKind = (type: MetaFieldType, value: unknown): BlankKind | null => {
  *  and shifting it silently can. */
 const ZONE_BEARING = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 
-/** Read an arg by its `ArgEditField.key`. Literal-first: `edits` are keyed
- *  by the declared key verbatim (`validateEditsAgainstSchema` matches
- *  `arg_schema.fields[].key` against the flat override object), so a
- *  dotted key that exists literally IS the value the operation dispatches
- *  with. Only when there is no literal hit does a dotted key walk nested
- *  objects, matching how `resolveSchemaProperty` reads the request schema. */
-export const readArgPath = (args: Record<string, unknown>, key: string): unknown => {
-  if (Object.hasOwn(args, key)) return args[key];
-  if (!key.includes('.')) return undefined;
-  let cursor: unknown = args;
-  for (const segment of key.split('.')) {
-    if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor)) {
-      return undefined;
-    }
-    cursor = (cursor as Record<string, unknown>)[segment];
-  }
-  return cursor;
-};
+export { readArgPath };
 
 const truncate = (value: string): string =>
   value.length <= MAX_VALUE_CHARS ? value : `${value.slice(0, MAX_VALUE_CHARS)}…`;
+
+const wholeText = (value: string): string => {
+  const more = value.length - WHOLE_VALUE_CHARS;
+  return more <= 0 ? value : `${value.slice(0, WHOLE_VALUE_CHARS)}… (cut here: ${more.toLocaleString('en-US')} more character${more === 1 ? ' is' : 's are'} not shown)`;
+};
 
 type PlainValue = string | number | boolean;
 
@@ -129,7 +118,7 @@ const isPlainList = (value: unknown): value is readonly PlainValue[] =>
  *  would read as the few that fit: the ask text learned this on `to: [500
  *  addresses]`, approved as four (`renderInline`, contracts). So a long list
  *  is cut between items and ends "and N more". */
-const formatList = (items: readonly PlainValue[]): string => {
+const formatList = (items: readonly PlainValue[], max = MAX_VALUE_CHARS): string => {
   const texts = items.map((item) => {
     if (typeof item !== 'string') return String(item);
     // A newline would break the line the list reads on.
@@ -137,20 +126,20 @@ const formatList = (items: readonly PlainValue[]): string => {
     return text.length === 0 ? EMPTY_VALUE : text;
   });
   const whole = texts.join(', ');
-  if (whole.length <= MAX_VALUE_CHARS) return whole;
+  if (whole.length <= max) return whole;
   const more = (n: number): string => ` and ${n} more`;
   let kept = 0;
   let length = 0;
   for (const text of texts) {
     const next = length + (kept > 0 ? 2 : 0) + text.length;
-    if (next + more(texts.length - kept - 1).length > MAX_VALUE_CHARS) break;
+    if (next + more(texts.length - kept - 1).length > max) break;
     length = next;
     kept += 1;
   }
   if (kept === 0) {
     // One item longer than the cap: cut it visibly, and still count the rest.
     const tail = texts.length > 1 ? more(texts.length - 1) : '';
-    return `${texts[0]!.slice(0, MAX_VALUE_CHARS - tail.length - 1)}…${tail}`;
+    return `${texts[0]!.slice(0, max - tail.length - 1)}…${tail}`;
   }
   return `${texts.slice(0, kept).join(', ')}${more(texts.length - kept)}`;
 };
@@ -202,6 +191,8 @@ const formatValue = (
   value: unknown,
   timeZone: string,
   whole = false,
+  /** A list and a structure whole too, as a text is. */
+  wholeValues = false,
 ): string => {
   // A boolean arg is binary in this form context, and absent means
   // unchecked: the webclient inbox renders `field.value === true` into a
@@ -226,14 +217,14 @@ const formatValue = (
   }
 
   if (typeof value === 'string') {
-    if (!whole || value.length <= MAX_VALUE_CHARS) return truncate(value);
-    return value.length <= WHOLE_VALUE_CHARS ? value : `${value.slice(0, WHOLE_VALUE_CHARS)}…`;
+    return whole ? wholeText(value) : truncate(value);
   }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  if (isPlainList(value)) return formatList(value);
+  if (isPlainList(value)) return formatList(value, wholeValues ? WHOLE_VALUE_CHARS : MAX_VALUE_CHARS);
 
   try {
-    return truncate(JSON.stringify(value) ?? String(value));
+    const written = JSON.stringify(value) ?? String(value);
+    return wholeValues ? wholeText(written) : truncate(written);
   } catch {
     // A cyclic / unserialisable value. Say so rather than throw the page
     // away or print `[object Object]`, which reads as a real value.
@@ -274,6 +265,10 @@ const resolveEditControl = (
       // the read-only row names and the same zone the submitted value is
       // parsed back in. An ISO/UTC value here would move the booking by the
       // offset on every approve.
+      //
+      // ⛔ A time given as text has no box (2026-12-26): one that shows nothing
+      // sends "nothing" on the press of Approve, and the time would be gone.
+      if (typeof value === 'string' && value.trim() !== '') return null;
       const wall =
         typeof value === 'number' ? epochMsToZonedWallClock(value, timeZone) : null;
       return { ...base, control: 'datetime-local', value: wall ?? '' };
@@ -334,9 +329,19 @@ export const buildAskLandingDetails = (
      *  row, instead of a row each (the approval card). Ignored with `editable`:
      *  there a row is the field's control, and folding it would take that away. */
     readonly foldBlank?: boolean;
+    /** Fields already named by the change's Empties row, by path so two similar labels stay distinct. */
+    readonly emptied?: ReadonlySet<string>;
     /** D-409 slice 2 — the keys an AI step wrote, as the hold recorded them: their text is shown whole, and their
      *  row says so (`ai_written`). */
     readonly ai_written?: ReadonlySet<string>;
+    /** D-402 ruling 19 — every text whole (up to `WHOLE_VALUE_CHARS`), whoever wrote it: an approval card, where what
+     *  is approved is what is read. */
+    readonly whole_text?: boolean;
+    /** D-419 §5.6 — and every list and structure whole: a goal's call, whose AI wrote it with nobody looking on. */
+    readonly whole_values?: boolean;
+    /** 2026-12-24 — whether a value is one no person can read (`isInternalReference`): its row is marked `detail`, unless
+     *  the call says nothing else. */
+    readonly internal?: (key: string, value: unknown) => boolean;
   },
 ): AskLandingHeldOpDetails => {
   const details: AskLandingDetail[] = [];
@@ -352,9 +357,11 @@ export const buildAskLandingDetails = (
     const raw = readArgPath(item.args, field.key);
     const blank = fold ? blankKind(field.type, raw) : null;
     if (blank !== null) {
-      (blank === 'absent' ? absent : empty).push(label);
+      if (!opts.emptied?.has(field.key)) (blank === 'absent' ? absent : empty).push(label);
       continue;
     }
+    // An outside service's time is a number (`namedMomentMs`): the date it names, and the number that is sent.
+    const moment = field.type === 'number' || field.type === 'string' ? namedMomentMs(field.key, raw) : undefined;
     const edit =
       opts.editable === true ? resolveEditControl(field, raw, opts.timeZone) : null;
     details.push({
@@ -364,10 +371,14 @@ export const buildAskLandingDetails = (
       // `resolveArgEditSchema` always resolves one, so there is no display
       // default to fall back to — a `?? 'string'` here would be dead code
       // hiding a contract change behind a cast.
-      value: formatValue(field.type, raw, opts.timeZone, opts.ai_written?.has(field.key) === true),
+      value: moment === undefined ? formatValue(field.type, raw, opts.timeZone, opts.whole_text === true || opts.ai_written?.has(field.key) === true, opts.whole_values)
+        : `${formatInstant(moment, opts.timeZone)} (${String(raw).trim()})`,
       ...(opts.ai_written?.has(field.key) === true ? { ai_written: true as const } : {}),
+      ...(opts.internal?.(field.key, raw) === true ? { detail: true as const } : {}),
     });
   }
+  // An id that is all the call says stays in the open.
+  if (details.every((row) => row.detail === true)) for (const row of details) delete row.detail;
   // ⛔ FOLDED, NEVER DROPPED. Each name survives, so the block still accounts
   // for every field (one left out would read as a field the call does not
   // carry), and the two rows stay apart as the ask text keeps them: "nothing
@@ -392,11 +403,11 @@ export interface AskLandingDetailResolverDeps {
    *  an unknown / consumed / NON-RECEPTION hold, which is the fence that
    *  keeps an AI agent's held MCP write off a URL-bearer page. */
   readonly findHoldItem: (hold_id: string) => Promise<InboxItem | null>;
-  /** IANA zone every `datetime` renders in and NAMES. Defaults to the
-   *  server's own resolved zone — on a self-hosted box that is the owner's
-   *  zone — but injected so it is pinnable, and so tests can prove a
-   *  non-UTC host renders correctly. */
-  readonly timeZone?: string;
+  /** IANA zone every `datetime` renders in and NAMES: the owner's, read per
+   *  page, as the approval's card reads it (2026-12-26: a server on a rented
+   *  machine is in no zone of the owner's). A request that names its own zone
+   *  reads in that one (`visitorRequestTimeZone`). Absent ⇒ the server's. */
+  readonly timeZone?: string | (() => string | undefined);
   /** D-210 A.8 3d-2c — render form controls instead of static rows.
    *
    *  ⚠ MUST be true only when the POST side can actually accept an edited
@@ -430,6 +441,29 @@ const resolveDefaultTimeZone = (): string => {
   }
 };
 
+/** The one zone a request's times are shown in on the page and read back in from it (`ask-landing-edit-approval.ts`): two
+ *  would move the time by the hours between them on every change. */
+export const askLandingTimeZone = (
+  item: Pick<InboxItem, 'operation_id' | 'args'>, owner: AskLandingDetailResolverDeps['timeZone'],
+): string => visitorRequestTimeZone(item.operation_id, item.args)
+  ?? (typeof owner === 'function' ? owner() : owner) ?? resolveDefaultTimeZone();
+
+/** Whether the ask is about one held call: it is in no batch, or in one that we can read and that holds exactly one.
+ *  Fails closed on every uncertainty: a non-string id, no reader wired, a throwing or missing row.
+ *  ⛔ ONE ANSWER FOR BOTH HALVES OF THE PAGE. Until 2026-12-26 the half that saves refused every ask with a `batch_id`,
+ *  and a visitor's request always has one: the page offered boxes and Approve, and said "This request cannot be edited"
+ *  to the press of it, changed or not. */
+export const asksAboutOneCall = async (ask: PendingAsk, getBatch: AskLandingDetailResolverDeps['getBatch']): Promise<boolean> => {
+  const batch_id = ask.handler_payload.batch_id;
+  if (batch_id === undefined) return true;
+  if (typeof batch_id !== 'string' || batch_id.length === 0 || getBatch === undefined) return false;
+  try {
+    return (await getBatch(batch_id))?.members.length === 1;
+  } catch {
+    return false;
+  }
+};
+
 /** Build the `/ask` port's `resolveDetails` closure.
  *
  *  Returns null — no block — for every ask whose details cannot honestly be
@@ -459,32 +493,17 @@ const resolveDefaultTimeZone = (): string => {
 export const createAskLandingDetailResolver = (
   deps: AskLandingDetailResolverDeps,
 ): ((ask: PendingAsk) => Promise<AskLandingHeldOpDetails | null>) => {
-  const timeZone = deps.timeZone ?? resolveDefaultTimeZone();
   return async (ask: PendingAsk): Promise<AskLandingHeldOpDetails | null> => {
     if (ask.handler_kind !== PREFLIGHT_HANDLER_KIND) return null;
-    const batch_id = ask.handler_payload.batch_id;
-    if (batch_id !== undefined) {
-      // Fail closed on every uncertainty: a non-string id, no reader wired, a
-      // throwing or missing row, or more than one member. Only a row we can
-      // read AND that holds exactly one member may render.
-      if (typeof batch_id !== 'string' || batch_id.length === 0) return null;
-      if (deps.getBatch === undefined) return null;
-      let row: { readonly members: readonly unknown[] } | null;
-      try {
-        row = await deps.getBatch(batch_id);
-      } catch {
-        return null;
-      }
-      if (row === null || row.members.length !== 1) return null;
-    }
+    if (!await asksAboutOneCall(ask, deps.getBatch)) return null;
     const hold_id = ask.handler_payload.checkpoint_id;
     if (typeof hold_id !== 'string' || hold_id.length === 0) return null;
     const item = await deps.findHoldItem(hold_id);
     if (item === null) return null;
     const built = buildAskLandingDetails(item, {
-      timeZone,
+      timeZone: askLandingTimeZone(item, deps.timeZone),
       ...(deps.editable === true ? { editable: true } : {}),
     });
-    return built.details.length > 0 ? built : null;
+    return built.details.length > 0 ? { ...built, details: [...rowsWithUnseenSaid(built.details)] } : null;
   };
 };

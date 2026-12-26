@@ -17,7 +17,8 @@
  *
  *  Jurisdiction: this vocabulary governs the CLOSED `READABLE_COLLECTIONS` set (the
  *  user-data warehouse collections). Collections outside it — `memory` (gated by
- *  `read_memory`), `enrichment` topics (gated by D-136 MCP visibility), sidecar/infra
+ *  `read_memory`), `enrichment` topics (gated by D-136 MCP visibility), a pack's own
+ *  tables (`records`: see {@link SCOPE_FENCE_KEEP_PATTERNS}), sidecar/infra
  *  (`annotation` / `link` / `service` / `shared`) — keep their own gates and are NOT
  *  governed here.
  *
@@ -82,6 +83,15 @@ export const isReadableCollection = (name: string): name is ReadableCollection =
  *  these — collaterally deny the door's connection calls, enrichment writes,
  *  shared-store writes, and memory ops. Closed list of the non-governed
  *  families with their own gates (see the module doc's jurisdiction note).
+ *
+ *  `data.records` (a pack's own tables, 2026-12-22) has three. No door can list,
+ *  be granted or call a pack's tables directly (`isExternallyExposableIngredient`):
+ *  it reaches them only by a recipe its contract lets it run. That recipe's first
+ *  step must refuse anyone without a contract (`assertRecordsNonOwnerRecipeExposure`),
+ *  and the owner is asked before it changes a row, until they say not to be. No
+ *  switch names these tables, so a contract with any kind of data off refused the
+ *  change the owner had just said yes to, and nothing they could turn on would allow it.
+ *
  *  Deliberately ABSENT: `data.timeline` (the `timeline-read` unparseable-
  *  entity / platform-ref fallback scope — admitting it generically would let
  *  those reads bypass the per-collection fence; they fail closed instead) and
@@ -92,6 +102,7 @@ export const SCOPE_FENCE_KEEP_PATTERNS: readonly string[] = Object.freeze([
   'data.enrichment.*',
   'data.shared.*',
   'data.memory.*',
+  'data.records.*',
 ]);
 
 /** Lane A step 2 — derive the `scope_restrictions` value the door-config UI

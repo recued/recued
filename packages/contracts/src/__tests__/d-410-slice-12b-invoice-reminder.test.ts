@@ -31,22 +31,24 @@ describe('D-410 slice 12b — the reminder\'s words, Recued\'s own', () => {
     expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder: 1 })).toEqual({
       subject: 'Payment reminder: invoice INV-12',
       body: 'Hello Ana Lima,\n\nThis is a reminder that invoice INV-12 for £400.00 is due on 15 December 2026.\n\n'
-        + 'If you have already paid it, thank you, and please reply to let us know.',
+        + 'If you have already paid it, thank you, and please reply to say so.',
     });
     expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder: 2 })?.body).toBe('Hello Ana Lima,\n\n'
-      + 'This is a reminder that invoice INV-12 for £400.00 was due on 15 December 2026 and is still unpaid. Could you let us'
-      + ' know when it will be paid?\n\nIf you have already paid it, thank you, and please reply to let us know.');
+      + 'This is a reminder that invoice INV-12 for £400.00 was due on 15 December 2026 and is still unpaid. Could you'
+      + ' reply with the day it will be paid?\n\nIf you have already paid it, thank you, and please reply to say so.');
     expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder: 3 })?.body).toBe('Hello Ana Lima,\n\n'
       + 'This is a reminder that invoice INV-12 for £400.00 was due on 15 December 2026 and is still unpaid. Please pay it as'
-      + ' soon as you can, or reply to let us know when it will be paid.\n\nIf you have already paid it, thank you, and please'
-      + ' reply to let us know.');
+      + ' soon as you can, or reply with the day it will be paid.\n\nIf you have already paid it, thank you, and please'
+      + ' reply to say so.');
     // Every reminder of an invoice keeps one subject: the later ones go in its thread, as its ask shows them.
     expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder: 3 })?.subject).toBe('Payment reminder: invoice INV-12');
   });
 
-  it('speaks as the owner when the automation does, greets nobody by name it does not have, and reads no clock', () => {
-    expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder: 2, voice: 'owner' })?.body)
-      .toContain('Could you let me know when it will be paid?\n\nIf you have already paid it, thank you, and please reply to let me know.');
+  it('speaks for neither a company nor one person, greets nobody by name it does not have, and reads no clock', () => {
+    // 2026-12-24 — "let us know" came from someone who works alone, until they changed whom it speaks for.
+    for (const reminder of [1, 2, 3]) {
+      expect(aiAutomationPaymentReminderEmail({ facts: FACTS, reminder })?.body).not.toMatch(/\b(?:us|me|our|my|we|I)\b/u);
+    }
     expect(aiAutomationPaymentReminderEmail({ facts: { ...FACTS, client_name: '  ' }, reminder: 1 })?.body).toMatch(/^Hello,\n\n/u);
     // The same invoice and reminder say the same thing whenever they are made: an ask answered the next day sends the
     // text its owner read.
@@ -103,7 +105,7 @@ describe('D-410 slice 12b — the reminder as a call decided at its case', () =>
 
   it('shows the AI line it goes with, and asks every time once its client\'s email changed since a reminder went', () => {
     const lined = aiAutomationPaymentReminderCall({ ...input, ai_line: 'Sent by an AI assistant.' });
-    expect(lined.ok && lined.rows?.[1]).toEqual({ label: 'AI line', value: 'Sent by an AI assistant.' });
+    expect(lined.ok && lined.rows?.[1]).toEqual({ label: 'Ends with', value: 'Sent by an AI assistant.' });
     // The same client, written another way: nothing changed.
     const same = aiAutomationPaymentReminderCall({ ...input, reminder: 2, sent_to: 'ANA@example.test' });
     expect(same).toMatchObject({ ok: true });

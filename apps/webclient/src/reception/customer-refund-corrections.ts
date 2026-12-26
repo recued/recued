@@ -1,5 +1,6 @@
 import { setCustomerReviewLink } from './customer-review-link.js';
-import { CUSTOMER_REFUND_CORRECTION_RECIPE,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
+import { addRecordCodes,choiceNames } from './customer-record-codes.js';
+import { CUSTOMER_REFUND_CORRECTION_RECIPE,customerDayText,customerMomentText,exactAmountText,type Conn,type ServerRpcRegistry,type CustomerPaymentHistory,
   type CustomerRefundCorrectionPrepareInput,type CustomerRefundCorrectionPreview,type CustomerRefundCorrectionRecord } from '@recued/contracts';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 
@@ -30,7 +31,7 @@ export const mountCustomerRefundCorrections=(opts: {
   const reversed=input('Refund reversal date','date','refund_reversed_on',editor);const reason=area('Refund correction reason (shown on customer copies)','refund_correction_reason',editor);
   const prepare=doc.createElement('button');prepare.type='submit';prepare.textContent='Preview refund correction';editor.appendChild(prepare);
   const close=button('Close refund correction',editor,()=>reset());const editorActions=add('div','',editor);editorActions.className='financial-actions';editorActions.appendChild(prepare);editorActions.appendChild(close);const previewHost=add('div','',editor);previewHost.setAttribute('data-refund-correction-preview','');
-  const review=button('Review refund correction',editor,()=>{ void submit(); });review.hidden=true;const runs=add('a','Review refund correction in Runs',editor);runs.hidden=true;
+  const review=button('Review refund correction',editor,()=>{ void submit(); });review.hidden=true;const runs=add('a','Review refund correction in Logs',editor);runs.hidden=true;
   const status=add('p','',content);status.setAttribute('role','status');status.setAttribute('aria-live','polite');
   add('h4','Refund correction history',content);const rows=add('div','',content);rows.setAttribute('data-refund-correction-history','');const historyStatus=add('p','',content);historyStatus.setAttribute('role','status');
   const historyActions=add('div','',content);historyActions.className='financial-actions';
@@ -52,15 +53,17 @@ export const mountCustomerRefundCorrections=(opts: {
   };
   const reset=(focus=true)=>{ if(disposed || busy)return;generation++;frozen=null;prepared=null;dirty=queued=false;editor.hidden=true;previewHost.replaceChildren();review.hidden=true;runs.hidden=true;controls();opts.onStateChanged();if(focus)manage.focus(); };
   const show=(c: CustomerRefundCorrectionRecord)=>{
-    const card=add('article','',rows);card.setAttribute('data-refund-correction-id',c.correction_id);add('h5',`${c.applied_at===null ? 'Prepared correction for' : 'Reversed refund'} ${c.before.refund_ref}`,card);
-    add('p',c.applied_at===null ? 'Prepared only — no records changed.' : `Applied ${new Date(c.applied_at).toISOString()}. Reversal date: ${c.reversed_on}.`,card);
-    add('p',`Original refund: ${c.before.amount} ${c.currency} · ${c.before.returned_on}. ${c.before.reason}`,card);
-    add('p',c.replacement ? `Replacement ${c.replacement.refund_ref}: ${c.replacement.amount} ${c.currency} · ${c.replacement.returned_on}. ${c.replacement.reason}` : 'No replacement refund record.',card);
-    add('p',`Recorded refunds: ${c.before_balance.amount_refunded} → ${c.after_balance.amount_refunded} ${c.currency}. Refund owed: ${c.before_balance.refund_due} → ${c.after_balance.refund_due} ${c.currency}.`,card);
-    add('p',`Recorded net received: ${c.before_balance.net_received} → ${c.after_balance.net_received} ${c.currency}. Customer still owes: ${c.outstanding} ${c.currency}.`,card);
-    add('p',`Correction reason: ${c.reason}`,card);add('p',`Prepared by paired client ${c.prepared_by}.`,card);if(c.run_id)add('p',`Reviewed run: ${c.run_id}${c.actor ? ' · '+c.actor : ''}`,card);
+    const money=(amount: string)=>exactAmountText(amount,c.currency);
+    const card=add('article','',rows);card.setAttribute('data-refund-correction-id',c.correction_id);add('h5',`${c.applied_at===null ? 'Correction prepared for the refund of' : 'Reversed refund of'} ${money(c.before.amount)}`,card);
+    add('p',c.applied_at===null ? 'Prepared only — no records changed.' : `Applied ${customerMomentText(c.applied_at,opts.payment.serverTimeZone?.())}. Reversal date: ${customerDayText(c.reversed_on)}.`,card);
+    add('p',`Original refund: ${money(c.before.amount)} · ${customerDayText(c.before.returned_on)}. ${c.before.reason}`,card);
+    add('p',c.replacement ? `Replacement: ${money(c.replacement.amount)} · ${customerDayText(c.replacement.returned_on)}. ${c.replacement.reason}` : 'No replacement refund record.',card);
+    add('p',`Recorded refunds: ${money(c.before_balance.amount_refunded)} → ${money(c.after_balance.amount_refunded)}. Refund owed: ${money(c.before_balance.refund_due)} → ${money(c.after_balance.refund_due)}.`,card);
+    add('p',`Recorded net received: ${money(c.before_balance.net_received)} → ${money(c.after_balance.net_received)}. Customer still owes: ${money(c.outstanding)}.`,card);
+    add('p',`Correction reason: ${c.reason}`,card);
     if(c.applied_at!==null){copyButtons.push(button('View refund correction notice',card,()=>opts.onViewCopy(c.before.refund_id)));if(c.replacement)copyButtons.push(button('View corrected refund receipt',card,()=>opts.onViewCopy(c.replacement!.refund_id)));}
-    else if(c.run_id){const link=add('a','Check correction review in Runs',card);setCustomerReviewLink(doc,link,c.run_id,'#reception/signoffs/'+encodeURIComponent(c.signoff_id));}
+    else if(c.run_id){const link=add('a','Check correction review in Logs',card);setCustomerReviewLink(doc,link,c.run_id,'#reception/signoffs/'+encodeURIComponent(c.signoff_id));}
+    addRecordCodes(doc,card,[['Refund',c.before.refund_ref],['Replacement',c.replacement?.refund_ref],['Prepared in app',c.prepared_by],['Reviewed run',c.run_id],['Approved by',c.actor]]);
   };
   const loadHistory=async(requested?: string,trail=[...previous])=>{
     if(disposed || !history || content.hidden)return;const id=history.signoff_id;const current=++historyGeneration;loading=true;controls();
@@ -75,7 +78,8 @@ export const mountCustomerRefundCorrections=(opts: {
     if(disposed || busy || !editor.hidden || !history?.snapshot_hash || !opts.canReview())return;
     if(!(history.refunds??[]).some(r=>!r.reversal)){content.hidden=false;status.textContent='All recorded refunds have been reversed. Open a saved notice from correction history.';void loadHistory(undefined,[]);return;}
     opts.onOpen();frozen=history;prepared=null;dirty=queued=false;generation++;requestKey=crypto.randomUUID();source.replaceChildren();option(source,'','Choose a recorded refund');
-    for(const r of history.refunds??[])if(!r.reversal)option(source,r.refund_id,`${r.refund_ref} · ${r.amount} ${history.currency} · ${r.returned_on}`);
+    const recorded=(history.refunds??[]).filter(r=>!r.reversal);const names=choiceNames(recorded.map(r=>({ code: r.refund_id,name: `${exactAmountText(r.amount,history!.currency)} · ${customerDayText(r.returned_on)} · ${r.reason}` })));
+    recorded.forEach((r,at)=>option(source,r.refund_id,names[at]!));
     mode.value='reverse';seed();reason.value='';const today=new Date();reversed.value=`${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
     previewHost.replaceChildren();review.hidden=true;runs.hidden=true;editor.hidden=false;content.hidden=false;status.textContent='Preview the saved refund and exact balance change. No money is moved.';controls();editor.focus();opts.onStateChanged();void loadHistory(cursor,[...previous]);
   };
@@ -86,11 +90,11 @@ export const mountCustomerRefundCorrections=(opts: {
       const matches=inventory.recipes.filter(r=>r.recipe_id===CUSTOMER_REFUND_CORRECTION_RECIPE && r.recipe.recipe_id===CUSTOMER_REFUND_CORRECTION_RECIPE && r.publisher_id==='recued-core' && r.version>=1 && r.recipe.version===r.version && r.recipe.metadata?.recipe_bundle==='recued-core/reception-approval');
       if(matches.length!==1)throw new Error('Install or update Reception — Approval from Packs before reviewing refund corrections.');
       const result=await opts.payment.execute({recipe_id:CUSTOMER_REFUND_CORRECTION_RECIPE,config:{...target.preview.review}});if(disposed || current!==generation)return;
-      if(result.awaiting_approval===true){queued=true;dirty=false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.input.signoff_id));status.textContent='Refund correction is waiting for owner approval. Review the reversal, replacement and exact balances in Runs.';}
+      if(result.awaiting_approval===true){queued=true;dirty=false;setCustomerReviewLink(doc,runs,result.run_id,'#reception/signoffs/'+encodeURIComponent(target.input.signoff_id));status.textContent='Refund correction is waiting for owner approval. Review the reversal, replacement and exact balances in Logs.';}
       else if(result.success===true && result.run_terminated===undefined){const confirmed=await opts.conn('reception.signoff.refund.correction.prepare',target.input);if(disposed || current!==generation)return;
-        if(confirmed.correction.correction_id!==target.preview.correction.correction_id || confirmed.correction.signoff_id!==target.input.signoff_id || confirmed.correction.before.refund_id!==target.input.refund_id || confirmed.correction.applied_at===null || confirmed.review.expected_plan_hash!==target.preview.review.expected_plan_hash)throw new Error('The run finished, but the refund correction is unconfirmed. Check Runs and refresh payment history.');
+        if(confirmed.correction.correction_id!==target.preview.correction.correction_id || confirmed.correction.signoff_id!==target.input.signoff_id || confirmed.correction.before.refund_id!==target.input.refund_id || confirmed.correction.applied_at===null || confirmed.review.expected_plan_hash!==target.preview.review.expected_plan_hash)throw new Error('The run finished, but the refund correction is unconfirmed. Check Logs and refresh payment history.');
         dirty=false;applied=true;status.textContent='Refund correction applied. Refreshing the recorded balances.';
-      }else throw new Error('The refund correction was not applied. Check Runs before trying again.');
+      }else throw new Error('The refund correction was not applied. Check Logs before trying again.');
     }catch(error){if(!disposed && current===generation)status.textContent=message(error);}
     finally{if(!disposed && current===generation){busy=false;controls();opts.onStateChanged();if(applied)finish();}}
   };

@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { decodeUploadChunkFrame, remoteFileRecordId, type CloudFileSelection, type FileAttachmentSelection, type FileDownloadLinkCreated, type FileDownloadSetCreated, type UploadCreateRpcRequest } from '@recued/contracts';
 import type { createFileLifecycleFixture as Factory } from './harness/file-lifecycle-backend.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedListSupported = true, cloudUpdate = false,
   recipientDownloads = false, contextOptions?: BrowserContextOptions) => {
@@ -166,17 +167,29 @@ test('requests a new library version and reviews the upload against the changed 
     await openUsage(f.data);
     await f.data.getByRole('button', { name: 'Update file', exact: true }).click();
     await f.data.getByRole('button', { name: 'Request a new version', exact: true }).click();
-    const dialog = f.data.getByRole('dialog', { name: 'Request a new version' });
-    await dialog.getByRole('button', { name: 'Create upload link', exact: true }).click();
-    const link = dialog.getByLabel('One-time upload link');
+    const request = f.data.getByRole('dialog', { name: 'Request a new version' });
+    const sender = request.getByLabel('Your name or business, as the person you ask reads it');
+    await request.getByRole('button', { name: 'Create upload link', exact: true }).click();
+    await expect(sender).toBeFocused(); // The page behind the link says who asks, so an empty name creates none.
+    await sender.fill('Kelvin Studio');
+    await request.getByRole('button', { name: 'Create upload link', exact: true }).click();
+    const link = request.getByLabel('One-time upload link');
+    await showSecretLink(link, request.getByRole('button', { name: 'Show the link', exact: true }));
     await expect(link).toHaveValue(/^https:\/\/uploads\.example\.test\/reception\/drop\//);
     const endpointId = new URL(await link.inputValue()).pathname.split('/').at(-1)!;
     await f.fixture.receiveRequestedVersion(endpointId, 'Revised instructions from the supplier');
     const record_id = f.fixture.fileId;
+    expect(await f.fixture.rpc('reception.file_version_request.get', { record_id })).toMatchObject({ sender_name: 'Kelvin Studio' });
     const lifecycle = f.fixture.files!.attachmentLifecycle!;
     await f.fixture.rpc('data.file.rename', { record_id, revision: lifecycle.preview(record_id).revision, filename: 'Current instructions.pdf' });
-    await dialog.getByRole('button', { name: 'Refresh', exact: true }).click();
+    // As the notice of its arrival opens it.
+    await request.getByRole('button', { name: 'Close', exact: true }).click();
+    await f.data.goto(`/full-app-harness.html?journey=notice#data/files/record/received/${encodeURIComponent(record_id)}/new-version`);
+    const dialog = f.data.getByRole('dialog', { name: 'A new version has arrived' });
     await expect(dialog).toContainText('The library file changed since you requested the upload.');
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(f.data.getByRole('region', { name: 'File management' })).toContainText('A new version of this file has arrived.');
+    await f.data.getByRole('button', { name: 'Look at the new version', exact: true }).click();
     await expect(dialog).toContainText('Current instructions.pdf');
     await dialog.getByRole('button', { name: 'Preview upload', exact: true }).click();
     const preview = f.data.getByRole('dialog', { name: 'File preview' });
@@ -591,6 +604,7 @@ test('creates a download link for an older version and revokes it after reopenin
     await dialog.getByLabel('File version').selectOption(selected.file_id);
     await dialog.getByLabel('Link expires in').selectOption('hour');
     await dialog.getByRole('button', { name: 'Create download link' }).click();
+    await showSecretLink(dialog.getByRole('textbox', { name: 'Download link', exact: true }), dialog.getByRole('button', { name: 'Show the link', exact: true }));
     await expect(dialog.getByRole('textbox', { name: 'Download link', exact: true })).toHaveValue(/^https:\/\/downloads\.example\.test\/reception\/download\//);
     const active = dialog.getByRole('region', { name: 'Active download links' });
     await expect(active).toContainText('Attachment.pdf');
@@ -624,6 +638,7 @@ test('creates and verifies a Specific recipient download link on a phone', async
     await expect(create).toBeInViewport();
     await create.click();
     const link = dialog.getByRole('textbox', { name: 'Download link', exact: true });
+    await showSecretLink(link, dialog.getByRole('button', { name: 'Show the link', exact: true }));
     await expect(link).toHaveValue(/^https:\/\/127\.0\.0\.1:\d+\/reception\/download\//);
     const shared = await link.inputValue();
     expect(f.calls).toContain('data.file.download_links.create_recipient');
@@ -659,9 +674,31 @@ test('creates and verifies a Specific recipient download link on a phone', async
     const details = active.getByRole('region', { name: 'Selected download link', exact: true });
     await expect(details).toContainText('Specific recipient · customer@example.test · Verified');
     await expect(details).toContainText('1 verified download');
+    const prepare = details.getByRole('button', { name: 'Prepare replacement' });
+    await prepare.click();
+    const replacement = f.data.getByRole('dialog', { name: 'Prepare replacement' });
+    await expect(replacement.getByLabel('Who can download')).toBeDisabled();
+    await expect(replacement.getByLabel('Who can download')).toHaveValue('recipient');
+    await expect(replacement.getByLabel('Recipient email')).toHaveValue('customer@example.test');
+    await expect(replacement.getByLabel('Recipient email')).not.toBeEditable();
+    await replacement.getByLabel('Send code from').selectOption('work');
+    await replacement.getByRole('button', { name: 'Create download link', exact: true }).click();
+    const nextUrl = await showSecretLink(replacement.getByRole('textbox', { name: 'Download link', exact: true }),
+      replacement.getByRole('button', { name: 'Show the link', exact: true }));
+    expect(nextUrl).not.toBe(shared);
+    await forwarded.goto(nextUrl);
+    await expect(forwarded.getByRole('heading', { name: 'Verify to download' })).toBeVisible();
+    await replacement.getByRole('button', { name: 'Revoke previous link' }).click();
+    await expect(replacement.getByText('Download link revoked.', { exact: true })).toBeVisible();
+    expect((await guest.goto(shared))?.status()).toBe(404);
+    expect((await forwarded.goto(nextUrl))?.status()).toBe(200);
+    await replacement.getByRole('button', { name: 'Close', exact: true }).click();
+    await row.click();
+    await expect(details).toContainText('Specific recipient · customer@example.test');
+    await expect(details).not.toContainText('1 verified download');
     await details.getByRole('button', { name: 'Revoke link', exact: true }).click();
     await expect(row).toHaveCount(0);
-    const ended = await guest.goto(shared);
+    const ended = await forwarded.goto(nextUrl);
     expect(ended?.status()).toBe(404);
   } finally {
     await forwardedContext.close();
@@ -679,20 +716,15 @@ test('finds and revokes a saved file link without affecting another file’s dow
     const first = f.fixture.fileId;
     const second = files.list({ platform: 'file', slug: 'received', limit: 10 })
       .find(row => row.hot_fields.filename === 'Invoice 001.txt')!.record_id;
-    const bytes = Buffer.from('a revised document');
-    await files.updateLibraryFile!({
-      record_id: first, revision: files.attachmentLifecycle!.preview(first).version_history!.revision, mode: 'add_version',
-    }, {
-      upload_id: crypto.randomUUID(), filename: 'Revised document.txt', mime_type: 'text/plain',
-      content_hash: await f.fixture.blobs!.put(bytes), size_bytes: bytes.length,
-    }, () => {});
+    await saveTextVersion(f.fixture, 'Intermediate draft.txt', 'Private draft');
+    await saveTextVersion(f.fixture, 'Revised document.txt', 'a revised document');
     const histories = [first, second].map(id => files.attachmentLifecycle!.preview(id).version_history!);
     const share = async (record_id: string, version: typeof histories[number]['current']) =>
       await f.fixture.rpc('data.file.download_links.create', {
         record_id, version_id: version.file_id, selection_revision: version.selection_revision,
         request_id: crypto.randomUUID(), lifetime: 'day',
       }) as FileDownloadLinkCreated;
-    const older = await share(first, histories[0]!.older[0]!);
+    const older = await share(first, histories[0]!.older.find(file => file.filename === 'Attachment.pdf')!);
     const current = await share(second, histories[1]!.current);
     const original = await request.get(older.share_url);
     expect(original.ok()).toBe(true);
@@ -710,6 +742,14 @@ test('finds and revokes a saved file link without affecting another file’s dow
     await expect(details).toContainText('Older version · Attachment.pdf');
     await expect(details).toContainText('Expires');
     await expect(details).toContainText(/1 completed download · Last /);
+    await expect(oldRow).toContainText('Expires soon');
+    const compare = details.getByRole('button', { name: 'Compare versions of Attachment.pdf' });
+    await compare.click();
+    const comparing = f.data.getByRole('dialog', { name: 'Compare versions', exact: true });
+    await expect(comparing.getByLabel('Earlier version').locator('option:checked')).toContainText('Attachment.pdf');
+    await expect(comparing.getByLabel('Later version').locator('option:checked')).toContainText('Revised document.txt');
+    await f.data.keyboard.press('Escape');
+    await expect(compare).toBeFocused();
     await f.data.keyboard.press('Escape');
     await expect(opener).toBeFocused();
 
@@ -758,6 +798,7 @@ test('shares selected saved versions and revokes their link from Files', async (
     await expect(create).toBeInViewport();
     await review.getByLabel('Link expires in').selectOption('hour');
     await create.click();
+    await showSecretLink(review.getByRole('textbox', { name: 'Download link', exact: true }), review.getByRole('button', { name: 'Show the link', exact: true }));
     await expect(review.getByRole('textbox', { name: 'Download link', exact: true }))
       .toHaveValue(/^https:\/\/downloads\.example\.test\/reception\/download\/set\/[^?]+\?t=/);
     await expect(review.getByRole('status')).toContainText('Link created for 2 files.');

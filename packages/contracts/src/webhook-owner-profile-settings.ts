@@ -56,10 +56,10 @@ export interface WebhookOwnerProfileSettings {
 }
 
 const GENERIC_MANUAL_CREATE = Object.freeze({
-  default: 'The server creates an opaque endpoint. After saving, add that URL and the selected credentials in the vendor dashboard, then confirm registration here.',
+  default: 'Recued makes an address for it. After saving, set the sender up with that address and the keys you enter here, then say so on its card.',
 });
 const GENERIC_MANUAL_CONFIRM = Object.freeze({
-  default: 'Register or update the endpoint above in the vendor dashboard for {{events}}. Configure the profile-declared authentication fields, then confirm below.',
+  default: 'Set the sender up with the address shown here and the same keys, then say so here. It takes: {{events}}.',
 });
 const GENERIC_MANAGED_CREATE = Object.freeze({
   default: 'After creation, use Set up the address at the service. Trusted core uses only the paired connection, canonical endpoint, profile-approved events, and locked registration-driver settings; packs and recipes cannot read credentials or change provider request authority.',
@@ -75,7 +75,7 @@ const GENERIC_EXTERNAL_TEST = Object.freeze({
   test: 'Use the provider or an external sender.',
 });
 const GENERIC_TEST_BOUNDARY =
-  'The Recued test uses the current credential and canonical public endpoint. It is admitted like any other delivery and may run recipes bound to this test ingress. It does not prove the vendor dashboard is configured or that a third party can reach the endpoint.';
+  'The Recued test uses the current keys and the address its sender has. It is taken in like any other message and may run the recipes tied to this test webhook. It does not prove that the sender is set up, or that it can reach the address.';
 const GENERIC_RETIREMENT =
   'Retirement is permanent: intake stays closed and all active credentials are retired. Remote vendor endpoint cleanup may still be required.';
 const GENERIC_REBIND =
@@ -246,14 +246,14 @@ const SETTINGS_LIST: readonly WebhookOwnerProfileSettings[] = [
       },
     },
     manual_confirmation_instructions: {
-      default: 'In GitHub repository or organization Settings > Webhooks, set Payload URL to the endpoint above, Content type to application/json, Secret to the one-time Webhook secret generated here, keep SSL verification enabled, choose Let me select individual events, subscribe to exactly these event types: {{events}}, and leave Active selected. If the secret is no longer available, swap the keys to make a new one. Confirm below only after that exact hook configuration is saved in GitHub, then let them in here and use GitHub Recent deliveries to Redeliver the initial ping or trigger a selected event. GitHub does not automatically redeliver failed deliveries.',
+      default: 'In GitHub repository or organization Settings > Webhooks, set Payload URL to the address shown here, Content type to application/json, Secret to the one-time Webhook secret generated here, keep SSL verification enabled, choose Let me select individual events, subscribe to exactly these event types: {{events}}, and leave Active selected. If the secret is no longer available, swap the keys to make a new one. Say so here only after that exact hook configuration is saved in GitHub, then let them in here and use GitHub Recent deliveries to Redeliver the initial ping or trigger a selected event. GitHub does not automatically redeliver failed deliveries.',
     },
     managed_reconciliation_instructions: {
       default: 'Trusted core searches only the selected {{target_kind}} {{target_key}}, refuses ambiguous or foreign hooks, generates and encrypts the signing secret, and reads the exact URL, events, active state, JSON content type, and SSL verification back. The personal access token and webhook secret are never exposed to packs or recipes. GitHub sends its immediate setup ping before you let messages in and will not retry that failure automatically; after that, let messages in and use Recent deliveries to redeliver that ping or trigger a selected event.',
     },
-    generated_credential_instructions: 'In GitHub repository or organization Settings > Webhooks, set Payload URL to the endpoint above, Content type to application/json, Secret to this generated webhook_secret, keep SSL verification enabled, choose Let me select individual events, subscribe to exactly these event types: {{events}}, and leave Active selected. GitHub sends an immediate ping while Recued intake is still closed and does not automatically redeliver a failure; after confirming and enabling here, open Recent deliveries and Redeliver that ping or trigger a selected event. For rotation, update this same GitHub hook to the new secret, obtain an accepted delivery verified by the new credential, and only then retire the older local version.',
+    generated_credential_instructions: 'In GitHub repository or organization Settings > Webhooks, set Payload URL to the address shown here, Content type to application/json, Secret to this generated webhook_secret, keep SSL verification enabled, choose Let me select individual events, subscribe to exactly these event types: {{events}}, and leave Active selected. GitHub sends an immediate ping while Recued intake is still closed and does not automatically redeliver a failure; after confirming and enabling here, open Recent deliveries and Redeliver that ping or trigger a selected event. For rotation, update this same GitHub hook to the new secret, obtain an accepted delivery verified by the new credential, and only then retire the older local version.',
     credential_rotation_instructions: 'Saving mints a new Webhook secret credential version and shows its plaintext once. GitHub accepts one secret for a hook: update that same hook first, obtain an accepted delivery verified by the new credential, and only then retire the older local version.',
-    test_delivery_boundary: 'The Recued test uses the canonical public endpoint and may run recipes bound to this test ingress. During a two-secret rotation it deliberately signs with the older active credential, so it cannot verify the replacement or unlock retirement of the older version. It does not prove the GitHub dashboard is configured or that GitHub can reach the endpoint.',
+    test_delivery_boundary: 'The Recued test goes to the address GitHub was given and may run the recipes tied to this test webhook. During a two-secret rotation it deliberately signs with the older active credential, so it cannot verify the replacement or unlock retirement of the older version. It does not prove the GitHub dashboard is configured or that GitHub can reach the endpoint.',
     connection_rebind_instructions: 'Core verifies the replacement personal access token against the same repository or organization before changing authority. If target continuity cannot be proved, intake stays closed and no foreign hook is mutated.',
   }),
   genericSettings('cal.webhook.v1', 'Cal.com booking and meeting webhooks', {
@@ -264,7 +264,7 @@ const SETTINGS_LIST: readonly WebhookOwnerProfileSettings[] = [
       },
     },
     manual_confirmation_instructions: {
-      default: 'In Cal.com Settings > Developer > Webhooks, paste the Recued address above, enter the same signing secret, and select only {{events}}. Confirm below after saving.',
+      default: 'In Cal.com Settings > Developer > Webhooks, paste the Recued address shown here, enter the same signing secret, and select only {{events}}. Say so here after saving.',
     },
     external_test_guidance: {
       default: 'Trigger one of the selected Cal.com events with a test booking. For transcript events, complete a Cal Video meeting with transcription enabled.',

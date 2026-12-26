@@ -13,7 +13,10 @@ interface AssetPickerOptions {
   classes: readonly AssetClassPreset[];
   read(input: YoursReadRequest): Promise<YoursSnapshot>;
   allowed?(asset: Asset, known: readonly Asset[]): boolean;
-  onChange?(selection: RefPicker.RefPickerSelection | null): void;
+  hint?(asset: Asset): string | undefined;
+  explicitChoice?: boolean;
+  parentForm?: HTMLFormElement;
+  onChange?(selection: RefPicker.RefPickerSelection | null, asset?: Asset): void;
   onInput?(): void;
 }
 
@@ -72,29 +75,29 @@ export const mountAssetPicker = (parent: HTMLElement, options: AssetPickerOption
   const initialAsset = options.value ? known.get(options.value) : undefined;
   const initial = options.value ? { id: options.value, label: initialAsset?.name ?? 'Saved asset' } : null;
   const config: RefPicker.RefPickerRenderConfig = { pickerId: options.id, ariaLabel: options.label,
-    placeholder: 'Search assets by name…', emptyText: 'No matching assets.',
+    placeholder: options.parentForm ? 'Name, serial or place…' : 'Search assets by name…', emptyText: 'No matching assets.',
     truncatedText: 'More assets match. Type a more specific name to narrow the results.' };
   host.innerHTML = RefPicker.renderRefPicker(RefPicker.initialRefPickerState(initial), config);
   const input = host.querySelector<HTMLInputElement>('[data-ref-picker-input]')!;
   input.id = caption.htmlFor; input.maxLength = 200; input.dataset.yoursFocus = options.id;
   let destroyed = false; let selectionChanged = false;
   const allowed = (asset: Asset) => asset.deleted_at == null && (options.allowed?.(asset, [...known.values()]) ?? true);
-  const handle = RefPicker.wireRefPicker(host, { config, initialValue: initial, minChars: 0,
+  const handle = RefPicker.wireRefPicker(host, { config, initialValue: initial, minChars: 0, explicitChoice: options.explicitChoice,
     search: async query => {
-      const result = await options.read({ search: query, limit: 50, offset: 0, mark_shown: false });
+      const result = await options.read({ ...(options.parentForm ? { parent_picker: true } : {}), search: query, limit: 50, offset: 0, mark_shown: false });
       if (destroyed) return [];
       for (const asset of result.assets) known.set(asset.id, asset);
       return { options: result.assets.filter(allowed).map(asset => {
         const type = options.classes.find(preset => preset.id === asset.class_id)?.name ?? 'Asset';
         const place = asset.anchors.flatMap(anchor => anchor.kind === 'place' && anchor.name ? [anchor.name] : [])[0];
-        return { id: asset.id, label: asset.name,
-          sublabel: [type, asset.status, place, asset.serial_number ? `Serial ${asset.serial_number}` : undefined].filter(Boolean).join(' · ') };
+        const identity = asset.serial_number ? `Serial ${asset.serial_number}` : options.explicitChoice ? `Record ${asset.id.slice(-8)}` : undefined;
+        return { id: asset.id, label: asset.name, sublabel: [type, asset.status, place, identity, options.hint?.(asset)].filter(Boolean).join(' · ') };
       }), truncated: result.total_assets > result.assets.length };
     },
-    onChange: selection => { selectionChanged = true; status.hidden = true; options.onChange?.(selection); },
+    onChange: selection => { selectionChanged = true; status.hidden = true; options.onChange?.(selection, selection ? known.get(selection.id) : undefined); },
   });
   const onInput = () => options.onInput?.(); host.addEventListener('input', onInput);
-  const releaseActions = keepInlinePickerActionsInPlace(parent, host);
+  const releaseActions = keepInlinePickerActionsInPlace(options.parentForm ?? parent, host);
   // Proposal references can be outside the current page. Resolve their label
   // without replacing a query or a selection the owner made in the meantime.
   if (initial && !initialAsset) void (async () => {

@@ -87,6 +87,7 @@ export {
   mcpMintedHashes,
   mcpMintedHashesFromCatalog,
   mcpToolNamesFromCatalog,
+  mcpToolsFromCatalog,
   mcpToolOperationsFromCatalog,
   mcpConnectionForPackSlug,
   looksLikeGeneratedMcpPackSlug,
@@ -148,7 +149,7 @@ export { compositionLoweringDecision, type CompositionLoweringDecision } from '.
 export * from './response-schema-authoring.js';
 export * from './operation-scopes.js';
 export * from './vendor-entity-authoring.js';
-export { normalizeEntityId as normalizeVendorEntityId } from './decomposer.js';
+export { normalizeEntityId as normalizeVendorEntityId, receptionWorkflowBefore } from './decomposer.js';
 export { vendorEntitySchemaOrigins } from './vendor-entity-issues.js';
 
 export * from './workflow-authoring.js';

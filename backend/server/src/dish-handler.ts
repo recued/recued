@@ -19,9 +19,12 @@
  *  instance — no cloud sync (D-097/D-102).
  */
 
+import { feedYield } from './feed-yield.js';
 import type { RunDecisionStore } from './storage/run-decision-store.js';
 import {
   AI_AUTOMATION_AUTO_SET_BY_SWITCH,
+  EMAIL_AUTOMATION_RECIPE_ID, emailAutomationForInbox,
+  type AiAutomationInbox,
   AI_AUTOMATION_PRICE_SOURCE_SET_BY_TRY,
   aiAutomationKeepingAuto,
   aiAutomationKeepingPriceSource,
@@ -37,6 +40,8 @@ import {
   type DishGroup,
   type DishLastRun,
   type DishListRow,
+  type DishReview,
+  type DishReviewRequest,
   type DishRunRow,
   type DishWebhookDoorChange,
   type AiAutomationPriceSource,
@@ -48,10 +53,13 @@ import {
 import { canonicalJsonString } from '@recued/recipes';
 import { estimateSize, type StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
+import { checkReviewedTimers } from './ai-automation/playbook-evidence.js';
+import { checkedStart, checkedVersion } from './ai-automation/playbook-versions.js';
 import type { DishStore } from './dish-store.js';
 import type { DishGroupStore } from './dish-group-store.js';
 import type { DishContextStore } from './dish-context-store.js';
 import type { DishAutomation } from './dish-automation.js';
+import { checkDishReview, nextMain, reviewDish, type readDishStarts } from './dish-start-review.js';
 import type { UnattendedSettingsGate } from './unattended-settings-gate.js';
 import type { WsClient } from './ws-server.js';
 import { readConnectionChoices } from './run-connection-choice.js';
@@ -81,6 +89,9 @@ export interface DishHandlerDeps {
    *  Late-bound by the stage that composes triggers. Absent ⇒ dishes change
    *  and no row follows. */
   automation?: DishAutomation;
+  recipeHashOf?: (recipe_id: string) => string | null;
+  readStartCounts?: () => ReadonlyMap<string, { enabled: number; total: number }>;
+  readStarts?: (request: DishReviewRequest) => ReturnType<typeof readDishStarts>;
   /** D-319 — what a new dish of a recipe starts from beyond its variable
    *  defaults (D-315's mail templates). Late-bound. */
   defaultsFor?: (recipe_id: string) => Record<string, unknown>;
@@ -122,6 +133,8 @@ export interface DishHandlerDeps {
    *  as an AI automation, switched over (ruling 15); a dish of any other recipe is refused one. Late-bound by the
    *  websocket server. Absent ⇒ no recipe does. */
   recipeAiAutomation?: (recipe_id: string) => boolean;
+  /** Recheck the actual account at the write, after the owner has reviewed the setup. */
+  emailInboxReady?: (inbox: AiAutomationInbox) => boolean;
   /** A Discord recipe may run by hand. Background intake needs a separate grant for its channel. */
   recipeDiscordMessages?: (recipe_id: string) => boolean;
   /** D-410 slice 3 — a dish deleted takes its AI automation's cases with it (D-403). Late-bound. */
@@ -135,14 +148,21 @@ export interface DishHandlerDeps {
  *  read through the contracts' closed parse. D-410 part 5e — its price source kept as the dish holds it (`stored`): set
  *  only by trying it (`setDishPriceSource`), never by a save. */
 const requireDishAiAutomation = (
-  deps: DishHandlerDeps, recipe_id: string, value: unknown, stored: DishAiAutomation | undefined,
+  deps: DishHandlerDeps, recipe_id: string, value: unknown, stored: DishAiAutomation | undefined, creating = false,
 ): DishAiAutomation => {
   if (deps.recipeAiAutomation?.(recipe_id) !== true) {
     throw new RpcError('bad_request', 'This recipe does not support an AI automation.', 400);
   }
   const parsed = parseDishAiAutomation(value);
   if (!parsed.ok) throw new RpcError('bad_request', parsed.reason, 400);
-  const kept = aiAutomationKeepingPriceSource(parsed.value, stored);
+  if (!creating && !!parsed.value.draft_only !== !!stored?.draft_only)
+    throw new RpcError('bad_request', 'Create a separate automation to change the draft-only boundary.', 400);
+  const { inbox } = parsed.value;
+  if (!creating && inbox && (inbox.slug !== stored?.inbox?.slug || inbox.receive_incarnation !== stored.inbox.receive_incarnation)) {
+    throw new RpcError('bad_request', 'Set up a new automation to use a different inbox.', 400);
+  }
+  // A save from an older client can leave this field out. It cannot widen the inbox.
+  const kept = aiAutomationKeepingPriceSource(stored?.inbox ? { ...parsed.value, inbox: stored.inbox } : parsed.value, stored);
   if (kept === null) throw new RpcError('bad_request', AI_AUTOMATION_PRICE_SOURCE_SET_BY_TRY, 400);
   // D-410 slice 10, part 4 — and its Auto as the dish holds it: set only by Auto's switch, ended by Turn off Auto, and
   // gone when the save switches it back to today's rules.
@@ -308,13 +328,23 @@ const checkAdmission = (
 
 export const listDishes = async (
   deps: DishHandlerDeps,
-  query: { recipe_id?: string },
-): Promise<{ dishes: DishListRow[]; last_runs?: Record<string, DishLastRun> }> => {
+  query: { recipe_id?: string; review?: DishReviewRequest; pack_status?: boolean },
+): Promise<{ dishes: DishListRow[]; first_setup_supported?: true; review?: DishReview; last_runs?: Record<string, DishLastRun> }> => {
   const rows = query.recipe_id
     ? deps.store.listByRecipe(query.recipe_id)
     : deps.store.list();
+  const request = query.review;
+  if (request !== undefined && (!request || typeof request.dish_id !== 'string'
+      || !['pause', 'resume', 'remove'].includes(request.action))) {
+    throw new RpcError('bad_request', 'Choose a dish and an action to review.', 400);
+  }
+  // Before the audit await, so the dish and its review describe the same instant.
+  const subject = request && rows.find(d => d.dish_id === request.dish_id);
+  const review = request && subject ? reviewDish(deps, subject, request.action) : undefined;
   const groupOverlays = new Map<string, Record<string, unknown>>();
-  const dishes = rows.map(dish => {
+  const counts = query.pack_status && rows.length ? deps.readStartCounts?.() : undefined;
+  const dishes = rows.map(row => {
+    const dish = counts ? { ...row, starts: counts.get(row.dish_id) ?? { enabled: 0, total: 0 } } : row;
     if (!dish.group_id || !deps.groupStore) return dish;
     let overlay = groupOverlays.get(dish.group_id);
     if (!overlay) {
@@ -329,9 +359,11 @@ export const listDishes = async (
   // omitted entirely; the surface treats "no map" and "not in the map"
   // identically (unknown → "never run"), so this degrades rather than
   // rendering every dish as failed.
-  if (!deps.auditLog || dishes.length === 0) return { dishes };
+  const result = { dishes, ...(review && { review }),
+    ...(query.pack_status && deps.store.realmDatabase && deps.recipeHashOf && { first_setup_supported: true as const }) };
+  if (!deps.auditLog || dishes.length === 0) return result;
   const latest = await deps.auditLog.latestByDishes(dishes.map((d) => d.dish_id));
-  if (latest.size === 0) return { dishes };
+  if (latest.size === 0) return result;
   const last_runs: Record<string, DishLastRun> = {};
   for (const [dish_id, entry] of latest) {
     last_runs[dish_id] = {
@@ -340,7 +372,7 @@ export const listDishes = async (
       commit_status: entry.commit_status,
     };
   }
-  return { dishes, last_runs };
+  return { ...result, last_runs };
 };
 
 /** D-215 slice 5 — one dish's run history, newest first.
@@ -376,19 +408,23 @@ export const dishHistory = async (
     // History without its decisions is still the history.
   }
   return {
-    runs: entries.map((entry) => ({
-      run_id: entry.run_id,
-      started_at: entry.started_at,
-      duration_ms: entry.duration_ms,
-      commit_status: entry.commit_status,
-      trigger_source: entry.trigger_source,
-      error: ((entry.errors ?? [])[0] as { message?: string } | undefined)?.message ?? null,
-      // D-319 — a dish's settings are edited in place: what THIS run used.
-      config: entry.config_snapshot !== undefined && entry.config_snapshot !== null
-        ? { ...entry.config_snapshot }
-        : null,
-      ...(decisions.get(entry.run_id) !== undefined ? { decisions: decisions.get(entry.run_id)! } : {}),
-    })),
+    runs: entries.map((entry) => {
+      const tally = feedYield(entry.run_yield);
+      return {
+        ...(tally && { run_yield: tally }),
+        run_id: entry.run_id,
+        started_at: entry.started_at,
+        duration_ms: entry.duration_ms,
+        commit_status: entry.commit_status,
+        trigger_source: entry.trigger_source,
+        error: ((entry.errors ?? [])[0] as { message?: string } | undefined)?.message ?? null,
+        // D-319 — a dish's settings are edited in place: what THIS run used.
+        config: entry.config_snapshot !== undefined && entry.config_snapshot !== null
+          ? { ...entry.config_snapshot }
+          : null,
+        ...(decisions.get(entry.run_id) !== undefined ? { decisions: decisions.get(entry.run_id)! } : {}),
+      };
+    }),
   };
 };
 
@@ -407,6 +443,20 @@ const storeNewDish = (deps: DishHandlerDeps, dish: Dish, now: number): Dish => {
   }
 };
 
+// This is a precondition on the pack action. Ordinary dish creation must
+// still allow two intentional configurations of the same recipe.
+const checkFirstSetup = (deps: DishHandlerDeps, id: string, hash: unknown): void => {
+  if (!deps.store.realmDatabase || !deps.recipeHashOf) {
+    throw new RpcError('unavailable', 'Review this recipe in Automation.', 503);
+  }
+  if (typeof hash !== 'string' || !hash || deps.recipeHashOf(id) !== hash) {
+    throw new RpcError('conflict', 'The recipe changed. Reopen this pack to review it.', 409);
+  }
+  if (deps.store.listByRecipe(id).length) {
+    throw new RpcError('conflict', 'This recipe already has a setup. Review it in Automation.', 409);
+  }
+};
+
 /** D-319 — switch a recipe on: a dish with these settings. `switchOn`
  *  (default: the dish's own `enabled`) turns on every row it starts with —
  *  the recipe's declared triggers; a dish made only to hold a schedule's or
@@ -422,6 +472,8 @@ export const createDish = (
     group_id?: unknown;
     connections?: unknown;
     ai_automation?: unknown;
+    playbook_copy?: unknown;
+    first_for_hash?: unknown;
   },
   opts: { readonly switchOn?: boolean } = {},
 ): { dish: Dish; webhook_doors?: DishWebhookDoorChange[] } => {
@@ -457,9 +509,20 @@ export const createDish = (
   // D-410 slice 3 — a new dish of a recipe that declares support starts as an AI automation, switched over, with no
   // model chosen (ruling 15): nothing is handed until the owner chooses where its AI runs (ruling 14).
   const ai_automation = body.ai_automation !== undefined
-    ? requireDishAiAutomation(deps, recipe_id, body.ai_automation, undefined)
+    ? requireDishAiAutomation(deps, recipe_id, body.ai_automation, undefined, true)
     : deps.recipeDiscordMessages?.(recipe_id) ? { ...newDishAiAutomation(), switched_over: false }
     : deps.recipeAiAutomation?.(recipe_id) === true ? newDishAiAutomation() : undefined;
+  if (ai_automation?.inbox) {
+    const inbox = ai_automation.inbox;
+    if (recipe_id !== EMAIL_AUTOMATION_RECIPE_ID || !ai_automation.switched_over || !ai_automation.model_source_id
+      || !deps.emailInboxReady?.(inbox)) {
+      throw new RpcError('bad_request', 'Check the Reply Desk installation, inbox and AI model, then review your setup again.', 400);
+    }
+    // Keep two concurrent starts (or a retry after a lost reply) from creating competing rules.
+    if (emailAutomationForInbox(deps.store.listByRecipe(recipe_id), inbox)) {
+      throw new RpcError('bad_request', 'An existing automation covers this inbox. Open it to review its settings.', 400);
+    }
+  }
   if (ai_automation?.discord_channel_id && ai_automation.discord_channel_id !== config_overlay.channel_id) {
     throw new RpcError('bad_request', 'Confirm the same Discord channel as the one in the dish settings.', 400);
   }
@@ -475,7 +538,7 @@ export const createDish = (
   }
 
   const now = deps.now?.() ?? Date.now();
-  const dish = storeNewDish(deps, {
+  const save = () => checkedStart(deps.store.realmDatabase, body.playbook_copy, () => storeNewDish(deps, {
     dish_id,
     recipe_id,
     publisher_id,
@@ -487,7 +550,18 @@ export const createDish = (
     ...(connections !== undefined ? { connections } : {}),
     ...(ai_automation !== undefined ? { ai_automation } : {}),
     created_at: now,
-  }, now);
+  }, now));
+  const db = deps.store.realmDatabase;
+  const first = () => {
+    checkFirstSetup(deps, recipe_id, body.first_for_hash);
+    if (canonicalJsonString(deps.defaultsFor?.(recipe_id) ?? {}) !== canonicalJsonString(config_overlay)) {
+      throw new RpcError('conflict', 'Installation settings changed. Review them again.', 409);
+    }
+    return save();
+  };
+  // Take the writer lock before testing absence. A read followed by an
+  // ordinary create can otherwise race and become a secondary dish.
+  const dish = body.first_for_hash === undefined ? save() : db ? db.transaction(first).immediate() : first();
   deps.automation?.created(dish, { switchOn: opts.switchOn ?? enabled });
   // The recipe's first dish is its main one: its settings are what a pushed run
   // now takes, so a webhook door that could not exist before may exist now.
@@ -534,7 +608,7 @@ export const mainDishFor = (
 };
 
 /** Key-order-independent equality of two settings overlays. */
-const sameSettings = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+const sameSettings = (a: unknown, b: unknown): boolean => {
   const canonical = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonical);
     if (value !== null && typeof value === 'object') {
@@ -610,6 +684,9 @@ export const updateDish = (
     main?: unknown;
     connections?: unknown;
     ai_automation?: unknown;
+    expected_ai_automation?: unknown;
+    expected_playbook?: unknown;
+    expected_starts_revision?: unknown;
     workflow_entry?: unknown;
   },
 ): { dish: Dish; webhook_doors?: DishWebhookDoorChange[] } => {
@@ -661,9 +738,14 @@ export const updateDish = (
     if (connections === undefined) delete updated.connections;
     else updated.connections = connections;
   }
+  if (body.expected_ai_automation !== undefined && !sameSettings(existing.ai_automation, body.expected_ai_automation)) {
+    throw new RpcError('conflict', 'The AI settings changed. Refresh the flow and review your edit again.', 409);
+  }
   // D-410 slice 3 — replaces the dish's AI automation: switched over or back (its settings kept), its grid, model,
   // voice, knowledge set and lists.
   if (body.ai_automation !== undefined) {
+    if (existing.ai_automation?.booking?.allowed_days && body.expected_ai_automation === undefined && body.expected_playbook === undefined)
+      throw new RpcError('conflict', 'Review the current booking days in View flow before changing this automation.', 409);
     updated.ai_automation = requireDishAiAutomation(deps, existing.recipe_id, body.ai_automation, existing.ai_automation);
   }
   // Editing the manual run's channel never moves an existing grant to another channel.
@@ -686,7 +768,17 @@ export const updateDish = (
   const now = deps.now?.() ?? Date.now();
   const projected = Math.max(0, estimateSize(updated) - estimateSize(existing));
   checkAdmission(deps, projected, 'update', now);
-  deps.store.set(updated);
+  if (body.expected_starts_revision !== undefined) {
+    if (body.enabled === undefined || Object.keys(body).some(key => !['dish_id', 'enabled', 'expected_starts_revision'].includes(key))) {
+      throw new RpcError('bad_request', 'Review the switch separately from other edits.', 400);
+    }
+    checkDishReview(deps, existing, body.enabled ? 'resume' : 'pause', body.expected_starts_revision);
+  }
+  const db = deps.store.realmDatabase;
+  checkedVersion(db,dish_id,body.expected_playbook,()=>{
+    if (db && body.expected_playbook !== undefined) checkReviewedTimers(db,dish_id,existing.ai_automation,updated.ai_automation);
+    deps.store.set(updated);
+  });
   const stored = body.main === true ? deps.store.setMain(dish_id) ?? updated : updated;
   // D-410 slice 10, part 4 — switched back to today's rules with Auto on: Auto went off with it.
   if (existing.ai_automation?.auto !== undefined && updated.ai_automation?.auto === undefined) {
@@ -695,7 +787,7 @@ export const updateDish = (
 
   // A switch re-makes the recipe's rows before writing them, so settings
   // changed in the same call are followed by it too.
-  if (body.enabled !== undefined) deps.automation?.switched(stored);
+  if (body.enabled !== undefined) deps.automation?.switched(stored, body.expected_starts_revision !== undefined);
   else if (body.config_overlay !== undefined || body.group_id !== undefined) deps.automation?.settingsChanged(stored);
   else deps.automation?.touched();
   // The main dish's settings and its choice of connection are what a pushed run
@@ -735,6 +827,7 @@ export const setDishPriceSource = (
 export const setDishAuto = (deps: DishHandlerDeps, dish_id: string, auto: AiAutomationAuto | null): Dish | null => {
   const existing = deps.store.get(dish_id);
   if (!existing || existing.ai_automation === undefined) return null;
+  if (existing.ai_automation.draft_only && auto) throw new RpcError('bad_request', 'This support automation only saves drafts.', 400);
   const { auto: _was, ...rest } = existing.ai_automation;
   const updated: Dish = { ...existing, ai_automation: auto === null ? rest : { ...rest, auto: { on_at: auto.on_at } } };
   const now = deps.now?.() ?? Date.now();
@@ -750,20 +843,21 @@ export const setDishAuto = (deps: DishHandlerDeps, dish_id: string, auto: AiAuto
 export const deleteDish = (
   deps: DishHandlerDeps,
   dish_id: string,
+  expectedStartsRevision?: unknown,
 ): { deleted: true; webhook_doors?: DishWebhookDoorChange[] } => {
   // Read BEFORE deleting: the rows are found by the dish's id.
   const existing = deps.store.get(dish_id);
   if (!existing) {
     throw new RpcError('not_found', `Dish '${dish_id}' not found`, 404);
   }
+  checkDishReview(deps, existing, 'remove', expectedStartsRevision);
   if (!deps.store.delete(dish_id)) {
     throw new RpcError('not_found', `Dish '${dish_id}' not found`, 404);
   }
   deps.contextStore?.clear(dish_id);
   deps.forgetAiAutomation?.(dish_id);
   if (existing.is_default) {
-    const next = deps.store.listByRecipe(existing.recipe_id)
-      .sort((a, b) => a.created_at - b.created_at || (a.dish_id < b.dish_id ? -1 : 1))[0];
+    const next = nextMain(existing, deps.store.listByRecipe(existing.recipe_id));
     if (next !== undefined) deps.store.setMain(next.dish_id);
   }
   deps.automation?.deleted(existing);
@@ -900,12 +994,18 @@ export const deleteDishGroup = (
  *  defaults. */
 export const dishDefaults = (
   deps: DishHandlerDeps,
-  query: { recipe_id?: unknown },
-): { config_overlay: Record<string, unknown> } => {
+  query: { recipe_id?: unknown; first_for_hash?: unknown },
+): { config_overlay: Record<string, unknown>; first_setup_supported?: true } => {
   if (typeof query.recipe_id !== 'string' || query.recipe_id.length === 0) {
     throw new RpcError('bad_request', 'recipe_id is required', 400);
   }
-  return { config_overlay: deps.defaultsFor?.(query.recipe_id) ?? {} };
+  const recipe_id = query.recipe_id;
+  const config_overlay = deps.defaultsFor?.(recipe_id) ?? {};
+  if (query.first_for_hash === undefined) return { config_overlay };
+  checkFirstSetup(deps, recipe_id, query.first_for_hash);
+  refuseSwitchOnNotInstalled(deps, recipe_id);
+  deps.unattendedSettings?.assertDish({ dish_id: '', recipe_id, enabled: true, name: recipe_id, config_overlay });
+  return { config_overlay, first_setup_supported: true };
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -944,8 +1044,10 @@ export const makeDishHandlers = (
       'dish_groups.editor.change', 'dish_groups.delete',
     ],
     handlers: {
-      'dishes.list': async (args) =>
-        listDishes(deps, args as { recipe_id?: string }),
+      'dishes.list': async (args) => ({
+        ...await listDishes(deps, args),
+        ...(deps.recipeAiAutomation && { automation_limits: { booking_days: true as const, draft_only: true as const } }),
+      }),
       'dishes.create': async (args) => createDish(deps, args),
       'dishes.update': async (args) => {
         if (!args.dish_id || typeof args.dish_id !== 'string') {
@@ -958,7 +1060,7 @@ export const makeDishHandlers = (
         if (!args.dish_id || typeof args.dish_id !== 'string') {
           throw new RpcError('bad_request', 'dish_id is required', 400);
         }
-        return deleteDish(deps, args.dish_id);
+        return deleteDish(deps, args.dish_id, args.expected_starts_revision);
       },
       'dishes.history': async (args) =>
         dishHistory(deps, args as { dish_id?: unknown; limit?: unknown }),

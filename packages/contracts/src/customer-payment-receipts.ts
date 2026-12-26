@@ -1,3 +1,5 @@
+import { exactAmountText } from './amount-text.js';
+import { customerDayText,customerMomentText } from './customer-words.js';
 import { isCustomerAccountPaymentReminderReference } from './customer-account-payment-reminders.js';
 import { isCustomerRefundReceiptReference,type CustomerPaidCreditEntry,type CustomerRefundEntry,type CustomerRefundBalance,customerRefundBalanceLines } from './customer-refunds.js';
 import type { CustomerInvoiceCreditEntry } from './customer-invoice-credits.js';
@@ -54,19 +56,19 @@ export interface CustomerPaymentReceiptDraftInput {
 export interface CustomerPaymentReceiptDraftResult { idempotency_key: string;content: MailDraftContent }
 
 /** The same customer copy is used by the offline document and reviewed email. */
-export const customerPaymentReceiptLines = (receipt: CustomerPaymentReceipt): string[] => [
+export const customerPaymentReceiptLines = (receipt: CustomerPaymentReceipt,timeZone?: string): string[] => [
   `${receipt.business_name} · ${receipt.customer}`,
   `Invoice ${receipt.invoice_ref}${receipt.quote_reference ? ` · Quote ${receipt.quote_reference}` : ''}`,
-  `Recorded payment: ${receipt.payment.amount} ${receipt.currency}`,
-  `Received on: ${receipt.payment.received_on}`,
+  `Recorded payment: ${exactAmountText(receipt.payment.amount,receipt.currency)}`,
+  `Received on: ${customerDayText(receipt.payment.received_on)}`,
   ...(receipt.payment.method ? [`Method: ${receipt.payment.method}`] : []),
   ...(receipt.payment.reference ? [`Payment reference: ${receipt.payment.reference}`] : []),
-  `Invoice total: ${receipt.total} ${receipt.currency}`,
-  `Recorded paid: ${receipt.amount_paid} ${receipt.currency}`,
-  ...(receipt.amount_credited ? [`Recorded credits: ${receipt.amount_credited} ${receipt.currency}`] : []),
-  `Recorded outstanding: ${receipt.outstanding} ${receipt.currency}`,
+  `Invoice total: ${exactAmountText(receipt.total,receipt.currency)}`,
+  `Recorded paid: ${exactAmountText(receipt.amount_paid,receipt.currency)}`,
+  ...(receipt.amount_credited ? [`Recorded credits: ${exactAmountText(receipt.amount_credited,receipt.currency)}`] : []),
+  `Still to pay: ${exactAmountText(receipt.outstanding,receipt.currency)}`,
   ...customerRefundBalanceLines(receipt,receipt.currency),
-  `Invoice due: ${receipt.due_on}`,
-  `Snapshot captured ${new Date(receipt.captured_at).toISOString()}.`,
+  `Invoice due: ${customerDayText(receipt.due_on)}`,
+  `As of ${customerMomentText(receipt.captured_at,timeZone)}.`,
   'This receipt reflects the business’s recorded payment.',
 ];

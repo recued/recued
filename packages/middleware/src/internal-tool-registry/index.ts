@@ -47,11 +47,14 @@ import {
   type ConnectionMcpAnnotationState,
   type InternalToolRegistry,
   type Tier1ToolName,
+  type ToolCatalogView,
   type ToolEntry,
   type ToolTier,
 } from '@recued/contracts';
 import {
   buildTier2Catalog,
+  formatTier2ToolName,
+  isRecipeChatExposed,
   type IngredientKindLookup,
   type OpKindLookup,
   type Tier2RecipeEntry,
@@ -64,6 +67,14 @@ export type Tier1Handler = (
   args: unknown,
   ctx: ChatDispatchContext,
 ) => Promise<ChatDispatchResult>;
+
+/** Whether a recipe's author offers it to AIs (`chat_exposed`). */
+const offered = ({ recipe, user_authored }: Tier2RecipeEntry): boolean =>
+  isRecipeChatExposed(recipe, { user_authored: user_authored ?? false });
+
+/** Whether a read holds a recipe: one its author offers, or one the reader's own switch has on. */
+const heldBy = (recipe: Tier2RecipeEntry, view: ToolCatalogView | undefined): boolean =>
+  offered(recipe) || view?.hidden?.(formatTier2ToolName(recipe.publisher_id, recipe.recipe_id)) === true;
 
 /** P1 default handler — every Tier 1 entry resolves
  *  `{ ok: false, reason: 'not_implemented' }` until the per-primitive
@@ -222,8 +233,12 @@ export interface CreateInternalToolRegistryOptions {
    *  ⚠ VISIBILITY IS FILTERED ELSEWHERE, deliberately: the catalog projections
    *  live beside the registry because they need the turn's source and `list` /
    *  `listByTier` / `getByName` do not carry one. This callback exists because
-   *  hiding a tool is not the same as refusing it. */
-  admitTier2?: (name: string, ctx: ChatDispatchContext) => boolean;
+   *  hiding a tool is not the same as refusing it.
+   *
+   *  D-247 D8 — `hidden`: the recipe's author keeps it from AIs. It runs all the same for a
+   *  caller whose own switch has it on, and only this callback can see that switch: absent, no
+   *  hidden recipe runs. ⛔ One that cannot say a switch is on answers `false` for it. */
+  admitTier2?: (name: string, ctx: ChatDispatchContext, hidden: boolean) => boolean;
   /** D-137 Wave 2.1 — Tier 2 source. When absent, Tier 2 catalog is
    *  empty (matches P1 behaviour). When present, the factory pulls
    *  fresh recipes on every catalog read, so installing or removing a
@@ -379,20 +394,26 @@ export const createInternalToolRegistry = (
    *  cost is O(N_installed_recipes) per call. Source-side mutation
    *  (install / uninstall) surfaces at the next call without an
    *  explicit refresh signal. */
-  const projectTier2 = (): ReadonlyArray<ToolEntry> =>
-    buildTier2Catalog(tier2Source.listRecipes(), manifestLookup, opKindLookup);
+  const projectTier2 = (view?: ToolCatalogView): ReadonlyArray<ToolEntry> => {
+    const recipes = tier2Source.listRecipes();
+    const inView = view?.hidden === undefined ? recipes : recipes.filter((recipe) => heldBy(recipe, view));
+    return buildTier2Catalog(inView, manifestLookup, opKindLookup, view?.hidden !== undefined);
+  };
 
-  /** The Tier 2 entry under one name: built alone from the source's own entry
-   *  when it can read one (`recipeNamed`), else found in a fresh projection.
-   *  The same entry either way, since a projection builds each entry on its
-   *  own (`buildTier2Catalog`), with the same exposure rules. */
-  const tier2Named = (name: string): ToolEntry | null => {
-    if (tier2Source.recipeNamed === undefined) {
-      return projectTier2().find((entry) => entry.name === name) ?? null;
-    }
-    const recipe = tier2Source.recipeNamed(name);
-    if (recipe === null) return null;
-    return buildTier2Catalog([recipe], manifestLookup, opKindLookup)
+  /** The recipe a tool name spells, whoever may have it: read alone when the source can (`recipeNamed`), else found among
+   *  them all. */
+  const recipeNamed = (name: string): Tier2RecipeEntry | null => {
+    const spells = (recipe: Tier2RecipeEntry): boolean => formatTier2ToolName(recipe.publisher_id, recipe.recipe_id) === name;
+    const found = tier2Source.recipeNamed !== undefined ? tier2Source.recipeNamed(name) : tier2Source.listRecipes().find(spells);
+    return found && spells(found) ? found : null;
+  };
+
+  /** The Tier 2 entry under one name, as a projection has it: each entry is built on its own (`buildTier2Catalog`), and
+   *  the same recipes are left out. */
+  const tier2Named = (name: string, view?: ToolCatalogView): ToolEntry | null => {
+    const recipe = recipeNamed(name);
+    if (recipe === null || !heldBy(recipe, view)) return null;
+    return buildTier2Catalog([recipe], manifestLookup, opKindLookup, true)
       .find((entry) => entry.name === name) ?? null;
   };
 
@@ -422,27 +443,27 @@ export const createInternalToolRegistry = (
     });
   };
 
-  const list = (): ReadonlyArray<ToolEntry> => {
+  const list = (view?: ToolCatalogView): ReadonlyArray<ToolEntry> => {
     const tier1 = projectTier1ForList();
-    const tier2 = projectTier2();
+    const tier2 = projectTier2(view);
     const tier3 = projectTier3();
     if (tier2.length === 0 && tier3.length === 0) return tier1;
     return [...tier1, ...tier2, ...tier3];
   };
 
-  const listByTier = (tier: ToolTier): ReadonlyArray<ToolEntry> => {
+  const listByTier = (tier: ToolTier, view?: ToolCatalogView): ReadonlyArray<ToolEntry> => {
     if (tier === 1) return projectTier1ForList();
-    if (tier === 2) return projectTier2();
+    if (tier === 2) return projectTier2(view);
     if (tier === 3) return projectTier3();
     return [];
   };
 
-  const getByName = (name: string): ToolEntry | null => {
+  const getByName = (name: string, view?: ToolCatalogView): ToolEntry | null => {
     const t1 = tier1Index.get(name);
     if (t1) return t1;
     // Tier 2 is keyed on `<publisher>/<recipe_id>`: the one entry, read alone
     // when the source can (`tier2Named`).
-    const t2 = tier2Named(name);
+    const t2 = tier2Named(name, view);
     if (t2) return t2;
     // Tier 3 is keyed on `<connection_name>.<tool_name>`. Same
     // bounded-N argument — Mary's MCP enrollments are typically a
@@ -458,10 +479,7 @@ export const createInternalToolRegistry = (
   /** A Tier-2 recipe's own title, as the owner knows it ("Weekly digest"), or undefined. */
   const tier2RecipeTitle = (name: string): string | undefined => {
     try {
-      const entry = tier2Source.recipeNamed !== undefined
-        ? tier2Source.recipeNamed(name)
-        : tier2Source.listRecipes().find((recipe) => `${recipe.publisher_id}/${recipe.recipe_id}` === name) ?? null;
-      const title = entry?.recipe.metadata?.name;
+      const title = recipeNamed(name)?.recipe.metadata?.name;
       return typeof title === 'string' && title.trim() !== '' ? title.trim() : undefined;
     } catch { return undefined; }
   };
@@ -486,6 +504,12 @@ export const createInternalToolRegistry = (
     };
   };
   const tier1Blocked = (name: string, ctx: ChatDispatchContext): ChatDispatchResult => turnedOff(name, ctx, 'Ops');
+
+  const unknownTool = (name: string): ChatDispatchResult => ({
+    ok: false,
+    reason: 'unknown_tool',
+    detail: `no Tier 1 / Tier 2 / Tier 3 entry for tool name "${name}"`,
+  });
 
   /** D-329 — a Tier-1 write's own refusal before anyone is asked to approve it, behind the
    *  channel invariants and the contract gate a dispatch has: what the call would be
@@ -540,17 +564,27 @@ export const createInternalToolRegistry = (
       return handler(args, ctx);
     }
 
-    const t2 = tier2Named(name);
-    if (t2) {
+    const recipe = recipeNamed(name);
+    if (recipe !== null) {
       // ⛔ D-247 D9 — CATALOG MEMBERSHIP IS NOT THE ENFORCEMENT BOUNDARY. Tier-2
       // visibility is filtered beside the registry (where the turn's source is),
       // but a name the model already holds from an EARLIER turn survives a
       // revoke unless dispatch re-asks. Exactly the shape D-228 slice 5 proved on
       // Tier 1 above: absent callback ⇒ no contract substrate on this host.
-      if (options.admitTier2 && !options.admitTier2(name, ctx)) {
+      //
+      // D-247 D8 — a recipe its author keeps from AIs is asked about too. It was looked up here as
+      // a list has it, so one the owner had switched on was listed to their AI and answered
+      // "no entry" (until 2026-12-23).
+      const hidden = !offered(recipe);
+      if (options.admitTier2 ? options.admitTier2(name, ctx, hidden) : !hidden) {
+        return tier2Dispatch(name, args, ctx);
+      }
+      // Switched off, as its owner reads it. Anyone else is told of a hidden one what they are told
+      // of one that is not installed.
+      if (options.admitTier2 && (!hidden || isOwnersOwnCall(ctx.execution_source))) {
         return turnedOff(name, ctx, 'Recipes');
       }
-      return tier2Dispatch(name, args, ctx);
+      return unknownTool(name);
     }
 
     const tier3 = projectTier3();
@@ -559,11 +593,7 @@ export const createInternalToolRegistry = (
       return tier3Dispatch(name, args, ctx);
     }
 
-    return {
-      ok: false,
-      reason: 'unknown_tool',
-      detail: `no Tier 1 / Tier 2 / Tier 3 entry for tool name "${name}"`,
-    };
+    return unknownTool(name);
   };
 
   const subscribeRefresh = (callback: () => void): (() => void) => {

@@ -93,10 +93,21 @@ describe('D-337 — what the conversation is told', () => {
 
   it('tells it the owner said no, or that no one answered, with nothing to read as a result', () => {
     const refused = heldResultCall(continuation({ outcome: 'refused' }));
-    expect(refused).toMatchObject({ status: 'error', reason: 'plan_cancelled', detail: 'The owner said no to it, so it did not run.' });
+    expect(refused).toMatchObject({ status: 'error', reason: 'plan_cancelled', detail: 'The owner said no to it, so it did not run. '
+      + 'Until the owner says otherwise, don\'t do the same thing another way. Go on with the rest, and say what is not done.' });
     expect(refused).not.toHaveProperty('result');
     expect(heldResultCall(continuation({ outcome: 'expired' })))
-      .toMatchObject({ status: 'error', reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE });
+      .toMatchObject({ status: 'error', reason: 'plan_cancelled', detail: `${HELD_WRITE_EXPIRED_MESSAGE} `
+        + 'Until the owner says yes, don\'t do the same thing another way. Go on with the rest, and say what is not done.' });
+  });
+
+  it('an AI automation\'s case reads how far the no goes, and not to go on: the owner holds the case then', () => {
+    const source = aiAutomationTurnSource({ dish_id: 'dsh_desk', recipe_id: 'front-desk', case_id: 'case_1',
+      incident_rank: 'normal', settings: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'slot_2' } });
+    expect(heldResultCall(continuation({ outcome: 'refused', source })).detail)
+      .toBe('The owner said no to it, so it did not run. Until the owner says otherwise, don\'t do the same thing another way.');
+    expect(heldResultCall(continuation({ outcome: 'expired', source })).detail)
+      .toBe(`${HELD_WRITE_EXPIRED_MESSAGE} Until the owner says yes, don't do the same thing another way.`);
   });
 
   it('§7.3 — Recued\'s own line for each outcome, for when the continuation\'s model does not answer', () => {
@@ -113,6 +124,42 @@ describe('D-337 — what the conversation is told', () => {
     // No title, no words: what it was, and where to look.
     const { title: _title, ...untitled } = continuation({ outcome: 'failed', result: {} });
     expect(heldResultFallback(untitled)).toBe('The action that waited for your approval did not complete. Open Recued to see why.');
+  });
+
+  it('D-428 — a workflow that stopped may have done part of its work, so its record does not say that it did not go through', async () => {
+    const stopped = { outcome: 'failed' as const, title: 'Note and tag the order', result: { success: false, steps: [{ id: 'note' }, { id: 'tag' }], errors: [{ message: 'No such tag' }] } };
+    expect(heldResultFallback(continuation({ ...stopped, unstopped: true }))).toBe('Nobody stopped it, but it did not finish when its time came: Note and tag the order.');
+    expect(heldResultFallback(continuation({ ...stopped, colleague: { name: "The boss's yes", by: 'boss@acme.test', answer: 'yes' } })))
+      .toBe('boss@acme.test approved it ("The boss\'s yes"), but it did not finish: Note and tag the order.');
+    const rows: string[] = [];
+    const continuations = createHeldResultContinuations({ runTurn: async () => { throw new Error('not in this test'); },
+      queue: { register: () => undefined, routing: () => undefined, submit: async ({ message }: { message: string }) => { rows.push(message); } } as never });
+    await continuations.continueWith(continuation(stopped));
+    await continuations.continueWith(continuation({ outcome: 'failed', result: { ok: false, reason: 'channel_denied' } }));
+    expect(rows).toEqual(['Approved, but it did not finish: Note and tag the order.', 'Approved, but it did not go through: Add a calendar event.']);
+  });
+
+  it('D-428 — a loop that went on past the items an app refused: the answer, and how many went through', () => {
+    const loop = { title: 'Note the orders', result: { success: true, steps: [{ id: 'notes', foreach: { items: 3, failed: 1 } }] } };
+    const items = '2 of 3 items went through, the rest did not.';
+    expect(heldResultFallback(continuation(loop))).toBe(`Approved: Note the orders.\n${items}`);
+    expect(heldResultFallback(continuation({ ...loop, unstopped: true }))).toBe(`Nobody stopped it, so it went when its time came: Note the orders.\n${items}`);
+    // One that stopped after its loop is told by what stopped it.
+    expect(heldResultFallback(continuation({ ...loop, outcome: 'failed', result: { ...loop.result, success: false, errors: [{ message: 'No such tag' }] } })))
+      .toBe('The action that waited for your approval, "Note the orders", did not complete: No such tag');
+  });
+
+  it('D-419 — and where what it made is opened, in the app\'s own chat only', () => {
+    const page = '[Open the goal](#automation/goals/goal_1)';
+    const goal = { tool_name: 'goal.start', title: 'Start a goal', result: { success: true, result: { started: true, page } } };
+    const done = 'The action that waited for your approval, "Start a goal", is done.';
+    expect(heldResultFallback(continuation(goal))).toBe(`${done}\n\n${page}`);
+    expect(heldResultFallback(continuation({ ...goal, source: { channel: 'chat', actor: 'user_self' } as HeldResultContinuation['source'] }))).toBe(`${done}\n\n${page}`);
+    // A messenger opens no address of the app's.
+    expect(heldResultFallback(continuation({ ...goal, source: { channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: '1' } as HeldResultContinuation['source'] }))).toBe(done);
+    expect(heldResultFallback(continuation({ ...goal, outcome: 'failed', result: { success: false, errors: [{ message: 'disk full' }] } }))).not.toContain('#automation');
+    expect(heldResultFallback(continuation({ tool_name: 'schedule.run_prompt', title: 'Run a scheduled prompt now', result: { success: true, result: { session_id: 'chat-9' } } })))
+      .toMatch(/is done\.\n\n\[Open scheduled conversation\]\(#chat\/session\/chat-9\)$/u);
   });
 
   it('cuts a result too large to keep, and says so, within its budget in bytes', () => {

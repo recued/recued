@@ -48,8 +48,8 @@ import {
   aiAutomationBookingNoticeMs,
   valueAtPath,
   type AiAutomationBookingTypes,
-  type AiAutomationBookingTypesRequest,
-  type BookingFreeTimeReader,
+  type AiAutomationBookingChoicesRequest,
+  bookingDayAllowed, bookingDays, bookingHourAllowed, type BookingFreeTimeReader,
   BOOKING_APP_NAMES,
   aiAutomationBookingTerms,
   bookingInstant,
@@ -82,7 +82,7 @@ import {
   type AiAutomationWorks,
   type PaidDocumentAutomation,
   type SellerOffer,
-  type AiAutomationSetup,
+  RpcError, type AiAutomationSetup,
   type AiAutomationSetupLine,
   GRID_PRESET_NAMES,
   parseDishAiAutomation,
@@ -127,10 +127,14 @@ import {
   type AiAutomationCaseWaiting,
   type AiAutomationWaitingItem,
   type AiAutomationWaitingList,
+  type AiAutomationLogEntry,
   type AiAutomationLogPage,
+  type AutomationCasesRequest, type AutomationCasesPage, type AutomationHistoryRequest, type AutomationHistoryPage,
   type AiAutomationLogRequest,
   type AiAutomationDraftReading,
   type AiAutomationFloor,
+  type AiAutomationLookalike,
+  type KnownSenderDomain,
   type AiAutomationHandBackResult,
   type AiAutomationNoCause,
   type AiAutomationPlaybookId,
@@ -163,6 +167,7 @@ import {
   type IncidentRank,
   type MailSendClaimStatus,
   type WorkEntityKind,
+  readUnseenLetters,
 } from '@recued/contracts';
 // D-410 part 5e — the price checkpoint (§3.9).
 import {
@@ -188,7 +193,7 @@ import { aiAutomationDayMessagesUsed, aiAutomationNotifyFirstCells } from '@recu
 // D-410 slice 10 — the digest.
 import { AI_AUTOMATION_DIGEST_SPAN_MS, type AiAutomationDigestEntry, type AiAutomationDigestSpan } from '@recued/contracts';
 // D-410 slice 12a — outreach: the follow-ups of the owner's watched messages (ruling 29), held back by the stop list.
-import { ERRAND_VARIABLES, GETTING_PAID_VARIABLES, OUTREACH_TIMING, OUTREACH_VARIABLES, RENT_VARIABLES, stopListRefusalOf, type ContactStopListEntry } from '@recued/contracts';
+import { ERRAND_VARIABLES, GETTING_PAID_VARIABLES, OUTREACH_TIMING, OUTREACH_VARIABLES, RENT_VARIABLES, aiAutomationRentCurrencyOf, stopListRefusalOf, type ContactStopListEntry } from '@recued/contracts';
 // D-410 slice 12b, its fourth part — the mailboxes an automation's invoice reminders may go from, for its setting.
 import type { AiAutomationReminderMailboxes } from '@recued/contracts';
 // D-410 slice 12e, its second part — a tenant's request (ruling 32): its pass reads the repair, and its turn the tenancy.
@@ -240,7 +245,7 @@ import { mailThreadLinkKey } from '../storage/mail-work-store.js';
 import type { MailFactAiEmail } from '../mail-facts/ai-pass.js';
 import type { MailSendInput, MailSendResult } from '../collections/mail/mail-collection.js';
 import { mailChatAnswerReferences, mailChatAnswerSubject } from '../mail-chat-door/answers.js';
-import { aiAutomationReplyReconciliationId, isAiAutomationReplyReconciliationId } from './case-reply.js';
+import { aiAutomationReplyReconciliationId, isAiAutomationReplyReconciliationId, type AiAutomationRun } from './case-reply.js';
 import {
   aiAutomationSenderKey, type AiAutomationAction, type AiAutomationActionOutcome, type AiAutomationCase, type AiAutomationMessage,
   type AiAutomationNotifyItem, type AiAutomationStore, type AiAutomationVariables, type AiAutomationContractorReply,
@@ -251,6 +256,8 @@ import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_COMMENT_TOOL } from '@r
 // D-410 slice 12e, its sixth part — the tenant's notice of a visit's day, as a case's log names it.
 import { AI_AUTOMATION_TENANT_VISIT, aiAutomationTenantVisitDayOf, aiAutomationTenantVisitSettles } from '@recued/contracts';
 import { mayResumeCommentReply, prepareCaseCommentRead, prepareCaseCommentReply, type CaseCommentCaseDeps } from './case-comment.js';
+import { createCaseOffers } from './case-offers.js';
+import { createLiveCases } from './live-cases.js';
 import { caseBookingRunSettled, prepareCaseBooking, type CaseBookingCaseDeps } from './case-book.js';
 import {
   aiAutomationNotesWithLimit, buildAiAutomationRatingInput, parseAiAutomationRating, type AiAutomationKnowledgeNote,
@@ -258,7 +265,7 @@ import {
 } from './rating.js';
 import {
   aiAutomationAgreedTotalOf, aiAutomationDraftMisread, aiAutomationDraftPriced, aiAutomationPriceHeld,
-  aiAutomationPriceHeldLost, aiAutomationPriceNote,
+  aiAutomationPriceHeldLost, aiAutomationPriceNote, aiAutomationTenantNote,
   buildAiAutomationDraftFiguresInput, buildAiAutomationDraftReadingInput, parseAiAutomationDraftFigures,
   parseAiAutomationDraftReading, type AiAutomationPriceHeld,
 } from './draft-reading.js';
@@ -276,8 +283,10 @@ export type AiAutomationHandOutcome = 'handed' | 'stood_down' | 'not_handled';
 
 /** Why a message was not handed: another automation works its thread, or this one would not work it. */
 export type AiAutomationHandReason =
-  | 'thread_held' | 'not_from_trigger' | 'not_switched_over' | 'model_unset' | 'mail_gone'
+  | 'thread_held' | 'not_from_trigger' | 'not_switched_over' | 'wrong_inbox' | 'before_start' | 'model_unset' | 'mail_gone'
   | 'no_sender' | 'own_mail' | 'blocked_sender' | 'automatic_mail'
+  // D-419 — an answer to an email that one of the owner's goals sent, or the report that it did not arrive.
+  | 'goal_mail'
   // D-410 slice 12e, its sixth part — a contractor's new email, when Recued asked them about two or more open repairs.
   | 'contractor_unplaced';
 
@@ -295,12 +304,15 @@ const HAND_WORDS: Readonly<Record<AiAutomationHandReason, string>> = {
   thread_held: 'Left alone: another AI automation works this conversation.',
   not_from_trigger: 'Not handed: this run was not started by a new email.',
   not_switched_over: "Not handed: this automation keeps today's rules until it is switched over.",
+  before_start: 'This email predates the draft-only rule or its arrival time could not be checked.',
+  wrong_inbox: 'This email is outside the inbox you chose.',
   model_unset: "Not handed: choose where this automation's AI runs, and the next email goes to it.",
   mail_gone: 'Not handed: the email is no longer in the mailbox.',
   no_sender: 'Left alone: the email names no sender.',
   own_mail: 'Left alone: it is from one of your own addresses.',
   blocked_sender: "Left alone: its sender is on this automation's blocked list.",
   automatic_mail: 'Left alone: it was sent automatically.',
+  goal_mail: 'Left alone: it came back to an email one of your goals sent, and that goal handles it.',
   contractor_unplaced: 'Left alone: its sender is a contractor Recued asked about more than one of your repairs, so it cannot'
     + ' tell which this is about. You were told of it.',
 };
@@ -388,6 +400,7 @@ export interface AiAutomationStoreOrdersWhatReaders {
 
 /** The dish behind an automation, as the host reads it each time: its recipe and its settings. */
 export interface AiAutomationDish {
+  readonly created_at?: number;
   readonly dish_id: string;
   readonly recipe_id: string;
   readonly ai_automation?: unknown;
@@ -398,6 +411,7 @@ export interface AiAutomationDish {
 
 /** A stored email's fields the hand and the floors read. */
 export interface AiAutomationMailRow {
+  readonly received_at?: number;
   readonly from: string;
   readonly thread_id: string | null;
   /** Its stored sender check (`MAIL_SENDER_CHECK_FIELD`, read through `storedSenderCheck`). */
@@ -411,6 +425,9 @@ export interface AiAutomationMailRow {
   readonly reply_to: AiAutomationReplyTo;
   /** The mailbox it landed in, bare. */
   readonly mailbox_address: string;
+  /** Whom the owner sent it to (its To and Cc, bare), when they sent it. Absent for one that came in, whatever its sender
+   *  line says, and for a draft. */
+  readonly sent_to?: readonly string[];
   /** Slice 4a — what a reply in its thread needs: its subject, its Message-ID and its parent's (bare), and the
    *  reconciliation id it was sent with, when Recued sent it. */
   readonly subject?: string;
@@ -446,6 +463,10 @@ export interface AiAutomationCaseNotice {
    *  (`'answering'`: a tenant correcting their repair, or writing with its visit booked), or it closed (`'closed'`). Its
    *  notice does not say the case is the owner's now: it is not. Absent: it is theirs. */
   readonly not_handed_over?: 'answering' | 'closed';
+  /** 2026-12-24 — its email came from the address of a tenant in Rental Book and could not be confirmed as theirs, so an
+   *  automation that takes tenants' requests worked it as a stranger's: the tenant's name, and whether that is because
+   *  the mailbox is read over IMAP and its server's check is not pinned. Absent: no tenant's address, or no such automation. */
+  readonly unconfirmed_tenant?: { readonly name?: string; readonly unpinned?: true };
   /** D-410 slice 12e, its second part — a repair's notice: its tenant and their unit as Rental Book names them, read
    *  now, and the owner's contractors (ruling 32). Absent from any other notice. */
   readonly repair?: {
@@ -457,6 +478,17 @@ export interface AiAutomationCaseNotice {
     readonly contractor_email?: 'asked' | { readonly not_offered: string };
   };
 }
+
+/** 2026-12-25 — an email an automation took and could not work on: its turn never began, so nobody answers it. */
+export interface AiAutomationUnworkedEmail {
+  readonly case_id: string;
+  /** Its case's Chat, once it has one. */
+  readonly chat_session_id?: string;
+  readonly subject?: string;
+}
+/** Why a message settled with no turn that its owner is told of. Not here: what the owner did themselves (deleted the email,
+ *  took the case over, switched the automation back), and a message that asks for nothing. */
+const UNWORKED: ReadonlySet<string> = new Set(['start_failed', 'no_chat', 'not_worked']);
 
 /** D-410 part 5b — a case that became a lead (§7.3), for its ask to the owner: Create the lead, or Not a lead. */
 export interface AiAutomationLeadAsk {
@@ -508,7 +540,11 @@ export interface AiAutomationOutreachDeps {
 }
 
 export interface AiAutomationServiceDeps {
+  readonly availableAt?: (desk:string,at:number)=>boolean;
+  readonly suggestTemplate?: (request: import('@recued/contracts').TemplateRequest) => Promise<import('@recued/contracts').TemplateSuggestion>;
   readonly store: AiAutomationStore;
+  /** The current enrollment of this inbox. An unknown enrollment stops a scoped automation. */
+  readonly mailboxIncarnation?: (slug: string) => string | null;
   /** The dish a trigger belongs to (`trigger_id` → its dish). */
   readonly dishOfTrigger: (trigger_id: string) => AiAutomationDish | undefined;
   /** D-410 slice 4b — what an automation's What it does reads, each piece where it is set (§17.3). Absent: it is read
@@ -540,18 +576,29 @@ export interface AiAutomationServiceDeps {
   readonly chatTitleOf?: (chat_session_id: string) => string | undefined;
   readonly readMail: (ref: { slug: string; record_id: string }) => AiAutomationMailRow | null;
   readonly readEmail: (ref: { slug: string; record_id: string }) => Promise<MailFactAiEmail | null>;
+  /** The email this one answers, by its In-Reply-To, when its mailbox holds that one. Absent: none is looked for. */
+  readonly mailAnswered?: (ref: { readonly slug: string; readonly record_id: string }) => { readonly slug: string; readonly record_id: string } | null;
   /** Every address of the owner's own mailboxes, bare: their mail is never a case. */
   readonly ownAddresses: () => ReadonlySet<string>;
   /** D-410 ruling 28 — whether an email, by its mailbox and its Message-ID as stored, is the owner's email that pinned
    *  the mailbox's checker: the owner's own, never a case. Absent ⇒ none is. */
   readonly isPinEmail?: (mailbox_address: string, rfc_message_id: string | undefined) => boolean;
-  /** The domains in the owner's contacts, for the lookalike floor. */
-  readonly contactDomains: () => Iterable<string>;
+  /** D-419 §5.4 — the owner's goals that Recued works on and that may write emails: whether there is one, and whether an
+   *  email came back to one they sent, which that goal reads and answers. Absent ⇒ none. */
+  readonly goalMail?: {
+    readonly writes: () => boolean;
+    readonly answers: (ref: { slug: string; record_id: string; received_at?: number }) => boolean;
+  };
+  /** The domains in the owner's contacts, for the lookalike floor (`lookalikeDomainOf`). */
+  readonly knownDomains: () => Iterable<KnownSenderDomain>;
+  /** Whether an address is the owner's own contact: they keep it, or they have written to it. Never because it wrote to
+   *  them, which makes anyone a contact. */
   readonly isContact: (address: string) => boolean;
   readonly readKnowledge: (memory_ids: readonly string[]) => Promise<AiAutomationKnowledgeNote[]>;
   /** D-410 slice 9, part 3 (ruling 27) — the owner's own notes (each they wrote, never an agent's), with when each was
    *  written, for an automation's settings to offer. Throws when Recued cannot read its notes, so none is ever said to
    *  be gone for that. Absent: none is offered. */
+  readonly noteCreateRequestIds?: boolean;
   readonly ownerNotes?: () => Promise<ReadonlyArray<{ readonly memory_id: string; readonly ts: number }>>;
   /** One call through the chat's privacy layer; throws when none could be made. */
   readonly call: (input: Record<string, unknown>, opts: { readonly timeout_ms: number }) => Promise<unknown>;
@@ -582,7 +629,11 @@ export interface AiAutomationServiceDeps {
   readonly mayReplyOnDiscord?: CaseCommentCaseDeps['mayReplyOnDiscord'];
   /** One notice per automation: this many of its messages could not be rated and went on at Critical (§2, §8). Slice
    *  4b — by its dish, so the notice names the automation and links its own page, where its model is set. */
+  readonly caseStep?: (step: import('./case-steps.js').DueCaseStep) => Promise<void>;
   readonly notifyUnrated?: (dish_id: string, count: number) => void;
+  /** 2026-12-25 — one notice per automation and pass: these emails could not be worked on, so they have no reply. Only the
+   *  log said so, and the automation's page. */
+  readonly notifyUnworked?: (dish_id: string, emails: readonly AiAutomationUnworkedEmail[]) => void;
   /** Slice 4a — one notice about a case, linking to its Chat. */
   readonly notifyCase?: (notice: AiAutomationCaseNotice) => void;
   /** D-410 part 5b — the lead's ask, once per case that became a lead (§7.3), in place of its notice: Create the lead
@@ -686,6 +737,9 @@ export interface AiAutomationServiceDeps {
    *  contract a sender is the tenant on, and a tenancy as it stands now. Absent: no case takes the tenant's playbook,
    *  and one that has is worked without its tenancy. */
   readonly tenancies?: AiAutomationTenancies;
+  /** D-410 ruling 28 — whether a mailbox is read over IMAP with its server's check not pinned, so no sender there is
+   *  confirmed (`unpinnedImapMailboxes`). Absent: a notice does not say so. */
+  readonly unpinnedMailbox?: (slug: string) => boolean;
   /** D-410 slice 12e, its third part — asking the contractor (`tenant-contractors.ts`, ruling 34): the email offered as a
    *  repair goes to the owner, their answer once its pass read it, their silence, what waits withdrawn, and the email's
    *  copy landing. Absent: no contractor is emailed, and an answer in such a thread is never handed. Its sixth part — and
@@ -789,6 +843,11 @@ const priceHeldOf = (value: unknown): AiAutomationPriceHeld | undefined => {
  *  tool result, so it names the owner in the third person: "yours" would read as the model's own. */
 export const AI_AUTOMATION_CASE_HELD = 'the owner holds this case until they hand it back';
 
+/** D-410 §15.5 (2026-12-17) — how long a held call's note waits for its log entry (`noteHeldCall`): the entry follows the
+ *  hold within the same turn, so minutes are plenty; and how many notes are kept at once. */
+export const AI_AUTOMATION_HELD_CALL_NOTE_MS = 10 * 60_000;
+export const AI_AUTOMATION_HELD_CALL_NOTES_MAX = 200;
+
 const RANK_WORDS: Readonly<Record<IncidentRank, string>> = {
   routine: 'Routine', normal: 'Normal', important: 'Important', critical: 'Critical',
 };
@@ -796,7 +855,7 @@ const RANK_WORDS: Readonly<Record<IncidentRank, string>> = {
 /** Each floor, in the owner's words, for a notice (the turn's own words are in `turn-text.ts`). */
 const FLOOR_NOTICE_WORDS: Readonly<Record<AiAutomationFloor['kind'], string>> = {
   unauthenticated: 'its email failed its sender check',
-  lookalike_domain: 'the sender\'s domain is a character or two from one in your contacts',
+  lookalike_domain: 'the sender\'s address looks like one you know, but is not',
   government_domain: 'the sender\'s domain is a government\'s',
   important_sender: 'the sender is on the automation\'s important list',
   open_case: 'the sender has another open case at that rank',
@@ -807,9 +866,15 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   const now = deps.now ?? Date.now;
   /** D-410 part 5c, step 3b — a booking's case, as its call is filled and run (`case-book.ts`). */
   const bookingCase: CaseBookingCaseDeps = {
+    ...(deps.availableAt && {availableAt:deps.availableAt}),
     caseById: (case_id) => deps.store.caseById(case_id),
     details: (case_id) => deps.store.details(case_id),
     waitingAskFor: (case_id, settles) => deps.store.waitingAskFor(case_id, settles),
+    currentBooking: (dish_id) => {
+      const dish = deps.dishById(dish_id);
+      const current = settingsOf(dish);
+      return dish?.enabled === false || current?.paused ? undefined : current?.booking;
+    },
     hiring: (case_id, request) => {
       const newest = deps.store.newestMessageOf(case_id);
       if (!newest || newest.answered_at !== null || newest.slug !== request.slug || newest.record_id !== request.record_id) return undefined;
@@ -838,8 +903,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     now: () => now(),
   };
   const log = deps.log ?? (() => {});
-  const settingsOf = (dish: AiAutomationDish | undefined): DishAiAutomation | undefined =>
-    dish === undefined ? undefined : switchedOverAiAutomation(dish);
+  const settingsOf = (dish: AiAutomationDish | undefined): DishAiAutomation | undefined => {
+    const settings = dish === undefined ? undefined : switchedOverAiAutomation(dish);
+    const inbox = settings?.inbox;
+    return inbox && deps.mailboxIncarnation?.(inbox.slug) !== inbox.receive_incarnation ? undefined : settings;
+  };
   /** D-410 slice 12b — where the owner is, for a step that reads a calendar day (a date a client promised); none when it
    *  cannot be read: UTC. */
   const ownerZone = (): { readonly time_zone?: string } => {
@@ -874,14 +942,23 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   ): AiAutomationHandResult =>
     ({ handed: outcome === 'handed', outcome, case_id, reason, words: reason === null ? HANDED_WORDS : HAND_WORDS[reason] });
 
-  /** Whether an automation would work this mail at all: not the owner's own, not blocked, not automatic. */
-  const declines = (settings: DishAiAutomation, mail: AiAutomationMailRow): AiAutomationHandReason | null => {
+  /** A case that follows an unpaid invoice or rent reads its thread whoever wrote there last: a day they promise holds its
+   *  next reminder. */
+  const followsPayment = (ref: { slug: string; record_id: string }, mail: AiAutomationMailRow): boolean => {
+    const playbook = deps.store.caseByThread(threadKeyOf(ref, mail.thread_id))?.life.playbook;
+    return playbook === 'getting_paid' || playbook === 'rent';
+  };
+
+  /** Whether an automation would work this mail at all: not the owner's own, not blocked, not automatic, not a goal's. */
+  const declines = (settings: DishAiAutomation, mail: AiAutomationMailRow, ref: { slug: string; record_id: string }): AiAutomationHandReason | null => {
     const sender = aiAutomationAddressOf(mail.from);
     if (sender.length === 0) return 'no_sender';
     if (deps.ownAddresses().has(sender) || sender === aiAutomationAddressOf(mail.mailbox_address)) return 'own_mail';
     if (deps.isPinEmail?.(mail.mailbox_address, mail.rfc_message_id) === true) return 'own_mail';
     if (aiAutomationListHas(settings.blocked, sender)) return 'blocked_sender';
     if (mail.automatic) return 'automatic_mail';
+    if (deps.goalMail?.answers({ slug: ref.slug, record_id: ref.record_id, ...(mail.received_at !== undefined ? { received_at: mail.received_at } : {}) }) === true
+      && !followsPayment(ref, mail)) return 'goal_mail';
     return null;
   };
 
@@ -913,7 +990,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const message = deps.store.nextDueAt();
     const timerAt = deps.store.nextTimerAt();
     // D-410 slice 10 — and when the next batch kept past an automation's limits is asked about.
-    const dues = [message, timerAt, ...[...pastLimitBatches.values()].map((batch) => batch.due_at),
+    const dues = [message, timerAt, deps.caseStep ? deps.store.caseSteps.next() : undefined, ...[...pastLimitBatches.values()].map((batch) => batch.due_at),
       // D-410 slice 10 — and when the next Notify first item is looked at.
       notifyFirst?.nextAt()]
       .filter((due): due is number => due !== undefined);
@@ -932,8 +1009,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   const replyAiLine = (held: Pick<AiAutomationCase, 'life'>, settings: Pick<DishAiAutomation, 'voice'>): string | undefined =>
     aiAutomationAiLine(held.life.playbook === 'errand' ? { voice: { ...settings.voice, speaks_for: 'owner' as const } } : settings);
 
+  /** 2026-12-24 — nobody waits for an answer to it, as far as the email itself shows: a list's, a bulk sender's or a
+   *  delivery report's marks, or an address no person reads. The facts that keep a reply from going unreviewed (§5). */
+  const maybeNobodys = (mail: AiAutomationMailRow): boolean =>
+    mail.reads !== 'unmarked' || aiAutomationNoPersonAddress(aiAutomationAddressOf(mail.from));
+
   const rate = async (
-    message: AiAutomationMessage, settings: DishAiAutomation, model: ChatModelSourceId,
+    message: AiAutomationMessage, mail: AiAutomationMailRow, settings: DishAiAutomation, model: ChatModelSourceId,
     /** The playbook of the case the message is in. D-410 slice 12a — a reply in an outreach case: its pass also reads
      *  whether they ask to stop. Slice 12b, its third part — a client's email in an invoice's case: its pass reads only
      *  what they say of paying (`GETTING_PAID_VARIABLES`), and places it nowhere, since nothing moves out of that case.
@@ -954,9 +1036,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // D-410 part 5b, step 3 — a pass that reads sales' variables reads the owner's discount limit as one more note.
     const knowledge = aiAutomationNotesWithLimit(await deps.readKnowledge(settings.knowledge?.memory_ids ?? []),
       aiAutomationCanBeSales(pick) && !invoice && !errand && !tenant && !rent ? settings.sales?.discount_limit : undefined);
-    const place = pick === 'per_case' && !invoice && !errand && !tenant && !rent;
+    // 2026-12-24 (§7.4) — an automation set to one job places only an email nobody may be waiting on: of its answer "none"
+    // alone is used, so a newsletter or a receipt is left alone there too. A person's email is asked of as before.
+    const place = (pick === 'per_case' || maybeNobodys(mail)) && !invoice && !errand && !tenant && !rent;
     // D-410 part 5c, step 2b — picking per case, an automation that says where it books places an email in booking too.
-    const books = place && settings.booking !== undefined;
+    const books = place && (pick === 'booking' || (pick === 'per_case' && settings.booking !== undefined));
     const variables = invoice ? GETTING_PAID_VARIABLES : errand ? ERRAND_VARIABLES : tenant ? TENANT_REQUEST_VARIABLES
       : rent ? RENT_VARIABLES : playbook === 'outreach' ? [...passVariables(pick, books), ...OUTREACH_VARIABLES] : passVariables(pick, books);
     try {
@@ -964,7 +1048,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         ref: { slug: message.slug, record_id: message.record_id }, email, knowledge, variables,
         model_source_id: model, now: now(), ...(place ? { place } : {}), ...(books ? { booking: true } : {}),
       }), { timeout_ms: deps.timeoutMs ?? 60_000 });
-      const rating = parseAiAutomationRating(body, variables, place, books);
+      const rating = parseAiAutomationRating(body, variables, place, books)
+        ?? (pick === 'per_case' ? null : parseAiAutomationRating(body, variables));
       if (rating === null) throw new Error('the rating was not the shape asked for');
       return { rating, retry: false };
     } catch (error) {
@@ -975,17 +1060,24 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
   };
 
+  /** A sender whose domain only looks like one the owner knows (§2, ruling 14), as the case's approvals say it. */
+  const lookalikeOf = (sender: string): AiAutomationLookalike | undefined => {
+    const address = aiAutomationAddressOf(sender);
+    const of = lookalikeDomainOf(aiAutomationDomainOf(address), deps.knownDomains());
+    return of === undefined ? undefined : { sender: address, of };
+  };
+
   /** The floors for a case's sender, from facts the message cannot fake (§2). */
   const floorsFor = (input: {
     dish_id: string; settings: DishAiAutomation; sender: string; sender_check: AiAutomationSenderCheck; case_id: string;
+    lookalike: AiAutomationLookalike | undefined;
   }): AiAutomationFloor[] => {
     const sender_key = aiAutomationSenderKey(input.sender);
     const domain = aiAutomationDomainOf(input.sender);
-    const lookalike = lookalikeDomainOf(domain, deps.contactDomains());
     const openRank = deps.store.openCaseRankOf(input.dish_id, sender_key, input.case_id);
     return incidentFloors({
       sender_check: input.sender_check,
-      ...(lookalike !== undefined ? { lookalike_of: lookalike } : {}),
+      ...(input.lookalike !== undefined ? { lookalike_of: input.lookalike.of } : {}),
       // Slice 4a, part 3 (§18.1): the rating sees the domain only as an alias.
       ...(isGovernmentDomain(domain) ? { government: true } : {}),
       important: aiAutomationListHas(input.settings.important, input.sender),
@@ -1019,6 +1111,18 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       return undefined;
     }
   };
+  /** The one live contract in Rental Book its sender's address is the tenant's on, for an automation that takes tenants'
+   *  requests and a case that is not one yet. None when Rental Book cannot be read. */
+  const tenantContractOf = async (held: AiAutomationCase, sender: string, settings: DishAiAutomation): Promise<string | undefined> => {
+    if (settings.tenant_requests === undefined || deps.tenancies === undefined || held.life.playbook === 'tenant_request') return undefined;
+    try {
+      return (await deps.tenancies.contractOf(sender, ownerToday()))?.contract_id;
+    } catch (error) {
+      log('ai automation tenant not looked up: Rental Book could not be read',
+        { dish_id: held.dish_id, case_id: held.case_id, error: error instanceof Error ? error.name : 'error' });
+      return undefined;
+    }
+  };
   /** An automation that takes tenants' requests (`tenant_requests`) moves a case into the tenant's playbook when the
    *  email it works passed its sender check in a case never forged, and Rental Book holds its sender as the tenant on
    *  exactly one live contract (ruling 32's "Sender is a tenant"). The case's new life; none when it stays as it is: a
@@ -1027,20 +1131,29 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   const tenantSwitch = async (
     held: AiAutomationCase, sender: string, settings: DishAiAutomation, sender_check: AiAutomationSenderCheck,
   ): Promise<AiAutomationCaseLife | undefined> => {
-    if (settings.tenant_requests === undefined || deps.tenancies === undefined) return undefined;
-    if (held.life.playbook === 'tenant_request' || sender_check !== 'pass') return undefined;
-    let found: { readonly contract_id: string } | null;
-    try {
-      found = await deps.tenancies.contractOf(sender, ownerToday());
-    } catch (error) {
-      log('ai automation tenant not looked up: Rental Book could not be read',
-        { dish_id: held.dish_id, case_id: held.case_id, error: error instanceof Error ? error.name : 'error' });
-      return undefined;
-    }
-    if (found === null) return undefined;
-    const switched = deps.store.switchToTenantRequest(held.case_id, found.contract_id) ?? undefined;
+    if (sender_check !== 'pass') return undefined;
+    const contract_id = await tenantContractOf(held, sender, settings);
+    if (contract_id === undefined) return undefined;
+    const switched = deps.store.switchToTenantRequest(held.case_id, contract_id) ?? undefined;
     if (switched !== undefined) log('ai automation case is a tenant\'s request', { dish_id: held.dish_id, case_id: held.case_id });
     return switched;
+  };
+  /** 2026-12-24 — for a case's notice: the tenant whose address its newest email came from, when nothing confirmed that
+   *  they sent it, so `tenantSwitch` left the case a stranger's (`AiAutomationCaseNotice.unconfirmed_tenant`). Never for
+   *  an email that failed its check: its notice says that. */
+  const unconfirmedTenant = async (case_id: string): Promise<Pick<AiAutomationCaseNotice, 'unconfirmed_tenant'>> => {
+    const held = deps.store.caseById(case_id);
+    const newest = deps.store.newestMessageOf(case_id);
+    const settings = held === null ? undefined : settingsOf(deps.dishById(held.dish_id));
+    if (held === null || newest === null || settings === undefined) return {};
+    if (deps.readMail({ slug: newest.slug, record_id: newest.record_id })?.sender_check !== 'unknown') return {};
+    const sender = (await deps.store.details(case_id))?.sender;
+    const contract_id = sender === undefined ? undefined : await tenantContractOf(held, sender, settings);
+    if (contract_id === undefined) return {};
+    const name = (await tenancyOf(contract_id))?.tenant_name;
+    return { unconfirmed_tenant: {
+      ...(name !== undefined ? { name } : {}), ...(deps.unpinnedMailbox?.(newest.slug) === true ? { unpinned: true as const } : {}),
+    } };
   };
   /** A repair handed to the owner (ruling 32's "Tell the owner"), in its notice: what the case read, its tenant and their
    *  unit as Rental Book names them now, and the contractor the owner gave for its kind. */
@@ -1068,6 +1181,16 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ...(input.critical_because !== undefined ? { critical_because: input.critical_because } : {}),
     });
   };
+  /** D-410 slice 12e, its third part — a repair told to the owner, with Recued's offer to email the contractor for a day
+   *  (ruling 34). 2026-12-24 — once: by the question about that email, which opens with it, or, when nothing is asked, in
+   *  its own notice, saying why not. A Critical case always has its notice, before the question (§8). */
+  const tellRepair = async (input: Omit<Parameters<typeof notifyRepair>[0], 'contractor_email'>): Promise<void> => {
+    const offered = await deps.tenantContractors?.offer(input.case_id);
+    const critical = input.critical_because !== undefined;
+    if (!critical && offered?.says === 'asked' && await offered.raise()) return;
+    await notifyRepair({ ...input, ...(offered?.says !== undefined ? { contractor_email: offered.says } : {}) });
+    if (critical) await offered?.raise();
+  };
   /** D-410 slice 12e, its sixth part — whether a booked day is the turn's to tell: always, unless it came in an email the
    *  contractor wrote new (`visit_new_email`), which may be another job's; that one only once the owner let its notice to
    *  the tenant go (Send it, or a send of its own), so the tenant has been told it. */
@@ -1080,10 +1203,14 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       && (logged.outcome === 'approved' || logged.outcome === 'edited' || logged.outcome === 'auto' || logged.outcome === 'went'));
   };
   /** What a tenant's request's turn is told (`aiAutomationTenantTurnLine`): the tenancy, by Recued's id and its days,
-   *  and, where the owner holds the case and reads every reply first, its rent and balance; and the repair: none
-   *  reported, still asked about, with the owner, with a contractor asked for a day, or with the day they gave. */
-  const turnTenantOf = async (case_id: string, life: TenantRequestCaseLife): Promise<AiAutomationTurnTenant> => {
+   *  and, where the owner holds the case and reads every reply first, its rent and balance, in the currency a rent
+   *  reminder says them in; and the repair: none reported, still asked about, with the owner, with a contractor asked
+   *  for a day, or with the day they gave. */
+  const turnTenantOf = async (
+    case_id: string, life: TenantRequestCaseLife, settings: DishAiAutomation,
+  ): Promise<AiAutomationTurnTenant> => {
     const tenancy = await tenancyOf(life.contract_id);
+    const currency = aiAutomationRentCurrencyOf(settings.tenant_requests?.rent, tenancy);
     const reported = life.details_read?.includes('repair') === true;
     // D-410 slice 12e, its sixth part — a day from a contractor's new email the owner has not let go yet: the turn is told
     // the contractor was asked, never that a visit is booked (it may be another job's).
@@ -1101,6 +1228,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ...(tenancy?.end_date !== undefined ? { end_date: tenancy.end_date } : {}),
       ...(life.handed_over && tenancy?.rent !== undefined ? { rent: tenancy.rent } : {}),
       ...(life.handed_over && tenancy?.balance !== undefined ? { balance: tenancy.balance } : {}),
+      ...(life.handed_over && currency !== undefined ? { currency } : {}),
     };
   };
 
@@ -1127,7 +1255,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ? 'unknown' : await deps.candidateLookup?.find(setting.tracker, aiAutomationAddressOf(sender)).catch(() => 'unknown' as const);
     if (!stillWaiting()) return 'settled';
     if (match === 'absent' && life.playbook !== 'hiring') return undefined;
-    const floors = floorsFor({ dish_id, settings, sender, sender_check, case_id });
+    const lookalike = lookalikeOf(sender);
+    const floors = floorsFor({ dish_id, settings, sender, sender_check, case_id, lookalike });
     const rank = incidentRankOf({ rated: 'important', case_rated_max: current.rank, floors });
     const held = deps.store.recordHiring(case_id, {
       ...(match === 'candidate' && setting ? { tracker: setting.tracker } : {}),
@@ -1170,6 +1299,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
     const source = aiAutomationTurnSource({
       dish_id, recipe_id, settings, case_id, incident_rank: rank, sender_check, playbook: 'hiring',
+      ...(lookalike !== undefined ? { lookalike } : {}),
       ...(procedure.tool_name === AI_AUTOMATION_BOOK_TOOL ? { interview_request: ref } : {}),
     });
     try {
@@ -1233,11 +1363,12 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const caseLife = again ? current.life : await tenantSwitch(current, details.sender, settings, sender_check) ?? current.life;
     let rating: AiAutomationRating | null = null;
     if (!again) {
-      const rated = await rate(message, settings, settings.model_source_id, caseLife.playbook);
+      const rated = await rate(message, mail, settings, settings.model_source_id, caseLife.playbook);
       if (rated.retry) return 'retry';
       rating = rated.rating;
     }
-    const floors = floorsFor({ dish_id: dish.dish_id, settings, sender: details.sender, sender_check, case_id: current.case_id });
+    const lookalike = lookalikeOf(details.sender);
+    const floors = floorsFor({ dish_id: dish.dish_id, settings, sender: details.sender, sender_check, case_id: current.case_id, lookalike });
     let rank = current.rank;
     let life = caseLife;
     let because: string | undefined;
@@ -1285,7 +1416,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       // A case's only email, with nothing to answer, is not worked (§7.4): no step and no turn. Only below Important: one
       // that matters more (a tax office's demand, a scam) is worked as any email, as an automation set to Support works
       // it, and a Critical one is told to the owner (§8), so none is left unseen.
-      nothing = placed === 'none' && (rank === 'routine' || rank === 'normal')
+      nothing = !stops && rating?.playbook === 'none' && (rank === 'routine' || rank === 'normal')
         && deps.store.messagesOf(current.case_id, 2).length === 1;
       // Slice 4a — the case moves in its playbook on what the pass read from THIS message (§7.1, §7.2). Part 5a — with
       // whether the email passed its sender check, and the lead's variables the owner requires (§7.3).
@@ -1315,6 +1446,17 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         }
         log('ai automation case stopped: asked not to be written to again', { dish_id: dish.dish_id, case_id: current.case_id });
       }
+      // D-410 slice 12e, its seventh part — the contractor's email, still waiting for the owner's yes, asked again as it is
+      // now when this email changed what the case holds of the repair. Not on the email that handed the repair over: its
+      // ask is new. 2026-12-25 — a correction is told by that question, which says so first, and by a notice only when
+      // nothing is asked again; a case just made Critical has its notice (§8), then the question.
+      const openRepair = stepped !== null && stepped.repair !== true && stepped.life.playbook === 'tenant_request'
+        && stepped.life.state === 'with_owner';
+      const corrected = openRepair && stepped.effects.includes('surface') && !stepped.life.handed_over;
+      const askedAgain = async (): Promise<boolean> =>
+        await deps.tenantContractors?.changed(current.case_id, corrected) === true;
+      const askedFirst = corrected && madeCritical === undefined;
+      const toldByQuestion = askedFirst && await askedAgain();
       if (stepped?.lead === true && deps.askLead !== undefined) {
         // D-410 part 5b — a case that became a lead asks the owner, once (§7.3; the owner's choice, 2026-12-05: every case
         // reaching a lead). On the listed terms the automation keeps answering; asking off them, the ask says the case
@@ -1326,16 +1468,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
           ...(stepped.effects.includes('hand_over') ? { handed_over: 'now' as const } : life.handed_over ? { handed_over: 'already' as const } : {}),
         });
       } else if (stepped?.repair === true) {
-        // D-410 slice 12e, its second part — a tenant's repair goes to the owner in a notice of its own (ruling 32's "Tell
-        // the owner"), once: not the surfaced notice's, since its case is not handed over. Its third part — Recued offers
-        // to email the contractor for a day, asking the owner (ruling 34): the notice says so, or why not, and the ask
-        // follows it.
-        const offered = await deps.tenantContractors?.offer(current.case_id);
-        await notifyRepair({ case_id: current.case_id, chat, rank, because: stepped.because, settings,
-          ...(madeCritical !== undefined ? { critical_because: madeCritical } : {}),
-          ...(offered?.says !== undefined ? { contractor_email: offered.says } : {}) });
-        await offered?.raise();
-      } else if (stepped?.effects.includes('surface') === true) {
+        // D-410 slice 12e, its second part — a tenant's repair goes to the owner on its own (ruling 32's "Tell the
+        // owner"), once: not in the surfaced notice, since its case is not handed over.
+        await tellRepair({ case_id: current.case_id, chat, rank, because: stepped.because, settings,
+          ...(madeCritical !== undefined ? { critical_because: madeCritical } : {}) });
+      } else if (stepped?.effects.includes('surface') === true && !toldByQuestion) {
         const folded = (await deps.store.details(current.case_id))?.variables;
         // Part 5a — a case that became a lead is surfaced as one: it is not handed over (§7.3). Part 5b — only where no
         // ask can go, and never for a case the owner holds, which the lead notice would say the automation answers.
@@ -1346,6 +1483,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
           ...(madeCritical !== undefined ? { critical_because: madeCritical } : {}),
           // D-410 slice 12e, its seventh part — and whose the case is, as its step left it: a surfacing need not hand it over.
           ...(!stepped.life.handed_over ? { not_handed_over: stepped.life.closed ? 'closed' as const : 'answering' as const } : {}),
+          ...await unconfirmedTenant(current.case_id),
         });
       } else if (rank === 'critical' && current.rank !== 'critical') {
         // §8 — a Critical case always notifies the owner, once, when it becomes Critical.
@@ -1354,6 +1492,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
           // Slice 4b — no rating was made when the model failed, or answered that it was unsure (`rank: null`): either
           // way it did not rate it Critical, and the notice must not say it did.
           because: madeCritical ?? rankBecause(rank, floors, rated === null, unplaced),
+          ...await unconfirmedTenant(current.case_id),
         });
       }
       if (stepped !== null) ({ life, because } = stepped);
@@ -1372,12 +1511,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       if (stepped?.effects.includes('close') === true && stepped.life.playbook === 'tenant_request') {
         await deps.tenantContractors?.withdraw(current.case_id, stepped.because);
       }
-      // Its seventh part — and the contractor's email, still waiting for the owner's yes, asked again as it is now when
-      // this email changed what the case holds of the repair. Not on the email that handed the repair over: its ask is new.
-      if (stepped !== null && stepped.repair !== true && stepped.life.playbook === 'tenant_request'
-        && stepped.life.state === 'with_owner') {
-        await deps.tenantContractors?.changed(current.case_id);
-      }
+      if (openRepair && !askedFirst) await askedAgain();
     }
     if (nothing) {
       // Closed, so it is not one of the sender's open cases, whose rank floors their next (§2); their next email in the
@@ -1406,7 +1540,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // The host fills the source from the dish, now, as it starts the turn: its grid included.
     // D-410 slice 6 — and the sender check of the email it works: only a sender who passed has records it may read.
     const source = aiAutomationTurnSource({ dish_id: dish.dish_id, recipe_id: dish.recipe_id, settings, case_id: current.case_id,
-      incident_rank: rank, sender_check, playbook: life.playbook });
+      incident_rank: rank, sender_check, playbook: life.playbook, ...(lookalike !== undefined ? { lookalike } : {}) });
     const sender_key = aiAutomationSenderKey(details.sender);
     // D-410 slice 10 — the sender's earlier emails whose replies were withdrawn when they wrote again, given to this turn
     // to answer too (§4.1): with its own email alone it may answer the newest and leave theirs unanswered.
@@ -1414,10 +1548,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // D-410 slice 12c, its third part — an errand case's turn is told whose errand it is: the owner's own, with a company.
     const errand = life.playbook === 'errand' ? await deps.errands?.factsOf(current.case_id) : undefined;
     // D-410 slice 12e, its second part — a tenant's request's turn is told the tenancy and what the repair still lacks.
-    const tenant = life.playbook === 'tenant_request' ? await turnTenantOf(current.case_id, life) : undefined;
+    const tenant = life.playbook === 'tenant_request' ? await turnTenantOf(current.case_id, life, settings) : undefined;
     const text = aiAutomationTurnMessage({
       case_id: current.case_id, rank, unrated: again ? current.rated_max === undefined : rating === null, floors,
-      sender_is_contact: deps.isContact(details.sender),
+      // Written to is no word for one who only looks like somebody: the owner may have answered the copy too.
+      sender_is_contact: lookalike === undefined && deps.isContact(details.sender),
       other_cases: deps.store.otherOpenCases(dish.dish_id, sender_key, current.case_id),
       // Slice 4a — a case the owner holds only drafts, and its turn is told so (ruling 15).
       ...(life.handed_over ? { held: true } : {}),
@@ -1709,6 +1844,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     if (held.life.playbook === 'tenant_request') {
       const stepped = deps.store.step(held.case_id, { kind: 'timer', at: now() });
       // D-410 slice 12e, its third part — the contractor silent for 2 days: told to the owner, once (ruling 34).
+      if (stepped?.life.playbook === 'tenant_request' && stepped.life.repair_review === 'completion'
+        && stepped.effects.includes('withdraw')) {
+        await deps.tenantContractors?.withdraw(held.case_id,stepped.because);
+        return 'settled';
+      }
       if (stepped?.contractor === 'late') {
         await deps.tenantContractors?.late(held.case_id);
         return 'settled';
@@ -1720,10 +1860,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         log('ai automation repair not told: its thread has no Chat', { dish_id: dish.dish_id, case_id: held.case_id });
         return 'settled';
       }
-      const offered = await deps.tenantContractors?.offer(held.case_id);
-      await notifyRepair({ case_id: held.case_id, chat, rank: held.rank, because: stepped.because, settings,
-        ...(offered?.says !== undefined ? { contractor_email: offered.says } : {}) });
-      await offered?.raise();
+      await tellRepair({ case_id: held.case_id, chat, rank: held.rank, because: stepped.because, settings });
       log('ai automation repair told to the owner', { dish_id: dish.dish_id, case_id: held.case_id, because: stepped.because });
       return 'settled';
     }
@@ -1741,10 +1878,12 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const chat = await deps.threadChat(ref);
     if (chat === null) return 'settled';
     // D-410 slice 6 — the newest email's sender check, failed for good once a message in the case was forged (§2).
-    const newestCheck = held.forged ? 'fail' as const : deps.readMail(ref)?.sender_check ?? 'unknown';
+    const newestMail = deps.readMail(ref);
+    const newestCheck = held.forged ? 'fail' as const : newestMail?.sender_check ?? 'unknown';
+    const lookalike = newestMail === null ? undefined : lookalikeOf(newestMail.from);
     const source = aiAutomationTurnSource({
       dish_id: dish.dish_id, recipe_id: dish.recipe_id, settings, case_id: held.case_id, incident_rank: held.rank,
-      sender_check: newestCheck,
+      sender_check: newestCheck, ...(lookalike !== undefined ? { lookalike } : {}),
     });
     try {
       await deps.startTurn({
@@ -1763,6 +1902,16 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     let started = 0;
     // Slice 4b — per automation: each notice names its own.
     const unrated = new Map<string, number>();
+    const unworked = new Map<string, AiAutomationUnworkedEmail[]>();
+    /** An email that settled with no turn, for its automation's notice. One in a case the owner holds is theirs already. */
+    const noteUnworked = (email: { readonly dish_id: string; readonly case_id: string; readonly slug: string; readonly record_id: string }): void => {
+      const current = deps.store.caseById(email.case_id);
+      if (current === null || current.life.handed_over) return;
+      const subject = deps.readMail({ slug: email.slug, record_id: email.record_id })?.subject?.trim();
+      unworked.set(email.dish_id, [...unworked.get(email.dish_id) ?? [], { case_id: email.case_id,
+        ...(current.chat_session_id !== null ? { chat_session_id: current.chat_session_id } : {}),
+        ...(subject !== undefined && subject !== '' ? { subject } : {}) }]);
+    };
     let held = false;
     for (const message of deps.store.due(20)) {
       if (stopped || started >= STARTS_PER_PASS) break;
@@ -1770,17 +1919,18 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       try { deps.store.assertUnlocked(); } catch { held = true; break; }
       try {
         const outcome = await work(message);
+        const worked = deps.store.message(message.dish_id, message.slug, message.record_id);
         if (outcome === 'started') {
           started++;
-          if (deps.store.message(message.dish_id, message.slug, message.record_id)?.reason === 'unrated') {
-            unrated.set(message.dish_id, (unrated.get(message.dish_id) ?? 0) + 1);
-          }
-        }
+          if (worked?.reason === 'unrated') unrated.set(message.dish_id, (unrated.get(message.dish_id) ?? 0) + 1);
+        } else if (worked?.state === 'dropped' && UNWORKED.has(worked.reason ?? '')) noteUnworked(message);
       } catch (error) {
         // One message failing before its turn could start must not stop the others: tried again later, a few times.
         log('ai automation message not worked', { error: error instanceof Error ? error.name : 'error' });
-        if (message.attempts + 1 >= AI_AUTOMATION_WORK_ATTEMPTS) deps.store.settle(message, 'dropped', { reason: 'not_worked' });
-        else deps.store.retry(message, now() + Math.min(RETRY_MAX_MS, (deps.retryDelayMs ?? 30_000) * 2 ** message.attempts), 'not worked');
+        if (message.attempts + 1 >= AI_AUTOMATION_WORK_ATTEMPTS) {
+          deps.store.settle(message, 'dropped', { reason: 'not_worked' });
+          noteUnworked(message);
+        } else deps.store.retry(message, now() + Math.min(RETRY_MAX_MS, (deps.retryDelayMs ?? 30_000) * 2 ** message.attempts), 'not worked');
       }
     }
     // D-410 slice 12e, its third part — contractors' answers waiting for their pass: a few each pass, each one model call.
@@ -1792,8 +1942,10 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         await workContractorReply(reply);
       } catch (error) {
         log('ai automation contractor answer not worked', { error: error instanceof Error ? error.name : 'error' });
-        if (reply.attempts + 1 >= AI_AUTOMATION_WORK_ATTEMPTS) deps.store.settleContractorReply(reply, 'dropped', 'not_worked');
-        else {
+        if (reply.attempts + 1 >= AI_AUTOMATION_WORK_ATTEMPTS) {
+          deps.store.settleContractorReply(reply, 'dropped', 'not_worked');
+          noteUnworked(reply);
+        } else {
           deps.store.retryContractorReply(reply, now() + Math.min(RETRY_MAX_MS, (deps.retryDelayMs ?? 30_000) * 2 ** reply.attempts),
             'not worked');
         }
@@ -1811,7 +1963,19 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         deps.store.deferTimer(due.case_id, now() + HELD_RECHECK_MS);
       }
     }
+    if (deps.caseStep && !held && deps.store.caseSteps.next() !== undefined) {
+      for (let i = 0; !stopped && i < 20; i++) {
+        if (deps.isPaused()) { held = true; break; }
+        try { deps.store.assertUnlocked(); } catch { held = true; break; }
+        const item = deps.store.caseSteps.take();
+        if (item === undefined) break;
+        if (!item) continue;
+        try { await deps.caseStep(item); }
+        catch { log('case follow-up could not be delivered', { case_id: item.case_id, event: item.milestone }); }
+      }
+    }
     for (const [dish_id, count] of unrated) deps.notifyUnrated?.(dish_id, count);
+    for (const [dish_id, emails] of unworked) deps.notifyUnworked?.(dish_id, emails);
     // D-410 slice 10, part 2 — Notify first's items: a notice sent, a call let go or made to ask, as each one's time
     // comes. A pause does not hold them: an item whose time comes during one asks instead (§15.3). A locked vault does.
     if (!stopped && notifyFirst !== undefined && (notifyFirst.nextAt() ?? Infinity) <= now()) {
@@ -2038,6 +2202,14 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     });
   };
 
+  // A missing diagnostic must never change whether a rule works an email.
+  const recordSkip = (id: string, ref: { slug: string; record_id: string }, reason: AiAutomationHandReason) => {
+    try {
+      deps.store.assertUnlocked();
+      deps.store.live.skip(id, ref.slug, ref.record_id, deps.mailboxIncarnation?.(ref.slug) ?? undefined, HAND_WORDS[reason]);
+    } catch { log('automation skip reason unavailable', { dish_id: id }); }
+  };
+
   // ── The step ───────────────────────────────────────────────────
   const hand = async (input: {
     slug: string; record_id: string; origin_execution_source?: ExecutionSource; recipe_id?: string;
@@ -2048,12 +2220,19 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const dish = deps.dishOfTrigger(trigger_id);
     const settings = settingsOf(dish);
     if (dish === undefined || settings === undefined) return result('not_handled', 'not_switched_over');
-    if (settings.model_source_id === undefined) return result('not_handled', 'model_unset');
+    const skip = (reason: AiAutomationHandReason, stoodDown = false) => {
+      recordSkip(dish.dish_id, input, reason);
+      return result(stoodDown ? 'stood_down' : 'not_handled',reason);
+    };
+    if (settings.inbox && settings.inbox.slug !== input.slug) return skip('wrong_inbox');
+    if (settings.model_source_id === undefined) return skip('model_unset');
     const ref = { slug: input.slug, record_id: input.record_id };
     const mail = deps.readMail(ref);
     if (mail === null) return result('not_handled', 'mail_gone');
-    const declined = declines(settings, mail);
-    if (declined !== null) return result('not_handled', declined);
+    if (settings.draft_only && (!dish.created_at || !mail.received_at || mail.received_at <= dish.created_at))
+      return skip('before_start', true);
+    const declined = declines(settings, mail, ref);
+    if (declined !== null) return skip(declined);
     deps.store.assertUnlocked();
     const unplaced = contractorUnplaced(dish, ref, mail);
     if (unplaced !== undefined) {
@@ -2063,7 +2242,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         });
       }
       log('ai automation left a contractor\'s new email to the owner', { dish_id: dish.dish_id, repairs: unplaced.length });
-      return result('not_handled', 'contractor_unplaced');
+      return skip('contractor_unplaced');
     }
     const claim = await deps.store.claim({
       thread_key: threadKeyOf(ref, mail.thread_id), dish_id: dish.dish_id, sender: aiAutomationAddressOf(mail.from),
@@ -2071,7 +2250,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     });
     if (claim.holder !== dish.dish_id) {
       log('ai automation stood down: another automation works this thread', { dish_id: dish.dish_id, holder: claim.holder });
-      return result('stood_down', 'thread_held');
+      return skip('thread_held', true);
     }
     // D-410 slice 12e, its third part — an answer in the thread Recued's email to a contractor opened is its tenant's
     // request's, read by a pass of its own: never one of the case's messages, which are the tenant's (ruling 34).
@@ -2095,6 +2274,10 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     ref: { slug: string; record_id: string },
     automationRules: () => readonly string[],
   ): boolean => {
+    const origin = deps.dishOfTrigger(trigger_id);
+    const parsed = origin?.ai_automation === undefined ? undefined : parseDishAiAutomation(origin.ai_automation);
+    const inbox = parsed?.ok ? parsed.value.inbox : undefined;
+    if (inbox && (ref.slug !== inbox.slug || deps.mailboxIncarnation?.(ref.slug) !== inbox.receive_incarnation)) return false;
     const mail = deps.readMail(ref);
     if (mail === null) return true;
     const thread_key = threadKeyOf(ref, mail.thread_id);
@@ -2105,7 +2288,9 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         const settings = settingsOf(dish);
         // A switched-off dish runs nothing: its claim would leave the thread to no rule at all.
         if (dish === undefined || dish.enabled === false || settings === undefined || settings.model_source_id === undefined
-          || declines(settings, mail) !== null || contractorUnplaced(dish, ref, mail) !== undefined) continue;
+          || (settings.inbox && settings.inbox.slug !== ref.slug)
+          || (settings.draft_only && (!dish.created_at || !mail.received_at || mail.received_at <= dish.created_at))
+          || declines(settings, mail, ref) !== null || contractorUnplaced(dish, ref, mail) !== undefined) continue;
         try {
           holder = deps.store.claimSync({
             thread_key, dish_id: dish.dish_id, sender: aiAutomationAddressOf(mail.from), slug: ref.slug, thread_id: mail.thread_id,
@@ -2119,7 +2304,10 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
     if (holder === null) return true;
     const works = deps.dishOfTrigger(trigger_id)?.dish_id === holder;
-    if (!works) log('rule stood down: an AI automation works this thread', { trigger_id, holder });
+    if (!works) {
+      if (origin && settingsOf(origin)) recordSkip(origin.dish_id, ref, 'thread_held');
+      log('rule stood down: an AI automation works this thread', { trigger_id, holder });
+    }
     return works;
   };
 
@@ -2250,7 +2438,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
 
   /** Slice 4a — a no in a case (ruling 12, §7.1): the playbook moves it toward the owner, and the host does what the
    *  step says: a raise lifts its rank, and a surfacing sends the owner one notice linking to its Chat. */
-  const stepNo = async (held: AiAutomationCase, cause: AiAutomationNoCause): Promise<void> => {
+  const stepNo = async (held: AiAutomationCase, cause: AiAutomationNoCause, why?: string): Promise<void> => {
     const stepped = deps.store.step(held.case_id, { kind: 'no', at: now(), cause });
     if (stepped === null) return;
     let rank = held.rank;
@@ -2268,9 +2456,24 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     deps.notifyCase?.({
       kind: 'surfaced', case_id: held.case_id, chat_session_id: chat.chat_session_id, title: chat.title, rank,
       ...(held.life.playbook === 'hiring' ? { hiring: true } : {}),
-      because: stepped.because, ...(folded !== undefined ? { variables: folded } : {}),
+      because: why ?? stepped.because, ...(folded !== undefined ? { variables: folded } : {}),
+      ...await unconfirmedTenant(held.case_id),
     });
   };
+
+  /** ⛔ "Not sent" only on proof (D-207): no claim (it failed before any attempt), the provider's refusal (`not_sent`), or
+   *  the owner's word (`released`). Any other end may have reached the customer. */
+  const provenNotSent = (reconciliation_id: string): boolean => {
+    const claim = deps.sendClaimStatus?.(reconciliation_id) ?? null;
+    return claim === null || claim === 'not_sent' || claim === 'released';
+  };
+  /** Whether a failed call was a reply that may have gone all the same. */
+  const mayHaveGone = (action: AiAutomationAction): boolean => action.tool_name === AI_AUTOMATION_REPLY_TOOL
+    && action.settles !== undefined && !provenNotSent(aiAutomationReplyReconciliationId(action.case_id, action.settles));
+  /** 2026-12-25 — why a call that failed brought its case to the owner: of a reply, whether its customer may have it. */
+  const failedWhy = (action: AiAutomationAction): string | undefined => action.tool_name !== AI_AUTOMATION_REPLY_TOOL ? undefined
+    : mayHaveGone(action) ? 'its reply may have gone, and Recued could not tell. Look in the mailbox\'s sent mail before you answer'
+      : 'its reply was not sent';
 
   /** Slice 4a — an action a case's turn asked for, as its cell decided it, into the automation's log (§8, §15.5). A
    *  cell that does not allow it is a no in the case; a pause is not one: it holds the automation, not the case. Nor is
@@ -2279,6 +2482,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     readonly source: ExecutionSource; readonly session_id: string; readonly turn_id: string; readonly tool_name: string;
     readonly grid: GridDecision; readonly hold_run_id?: string; readonly args_hash: string; readonly settles?: string;
   }): Promise<void> => {
+    // §15.5 — once in the log, its note has done its work: every reader reads the log.
+    if (input.hold_run_id !== undefined) heldCalls.delete(input.hold_run_id);
     const automation = aiAutomationOf(input.source);
     if (automation?.case_id === undefined) return;
     const held = deps.store.caseById(automation.case_id);
@@ -2292,6 +2497,58 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     if (logged !== null && input.grid.action === 'refuse' && input.grid.paused !== true && input.grid.held !== true) {
       await stepNo(held, 'not_allowed');
     }
+  };
+
+  /** 2026-12-25 — what a call its cell let run came to. The log says it was done from the moment it is let go
+   *  (`logAction`), so one that was not is corrected here. The vendor's failure of what goes outside is a no in the case, as
+   *  it is after an approval (ruling 12), and what the call was learned by starts again (ruling 24). A refusal of Recued's
+   *  own (the customer wrote again, the owner answered first, the time was taken) moves nothing: the turn reads why. */
+  const ran = async (input: AiAutomationRun & { readonly result: ChatDispatchResult }): Promise<void> => {
+    const { source, result, ...run } = input;
+    const case_id = aiAutomationOf(source)?.case_id;
+    if (case_id === undefined) return;
+    if (result.ok && result.run_failed === undefined) {
+      const drafted = run.tool_name === AI_AUTOMATION_REPLY_TOOL && (result.result as { drafted?: unknown } | null | undefined)?.drafted === true;
+      if (drafted) deps.store.ranOtherwise({ case_id, ...run }, 'withdrawn');
+      return;
+    }
+    const action = deps.store.ranOtherwise({ case_id, ...run }, 'failed');
+    if (action === null || (action.grid?.action_rank ?? 0) < 2) return;
+    if (!result.ok && result.reason !== 'execution_error' && result.reason !== 'connection_unavailable') return;
+    deps.store.resetLearning(action.action_id, 'failed');
+    const held = deps.store.caseById(case_id);
+    if (held !== null) await stepNo(held, 'vendor_error', failedWhy(action));
+  };
+
+  /** D-410 §15.5 (2026-12-17) — a call a case's turn is about to hold, noted until its entry reaches the log. The log
+   *  is written once the hold is out (`logAutomationAction`), and
+   *  the ask goes to each channel before that: the ask a messenger receives in that moment reads its kind from here
+   *  (`heldCallOf`), so its line can say how many more of its kind wait. Only that line reads it; the app's card and
+   *  the approval of a kind read the log alone. Kept in memory, for minutes at most: a hold that never asked leaves a
+   *  note nobody reads. */
+  const heldCalls = new Map<string, { readonly case_id: string; readonly tool_name: string; readonly grid: GridDecision; readonly at: number }>();
+  const noteHeldCall = (input: {
+    readonly source: ExecutionSource; readonly tool_name: string; readonly grid: GridDecision; readonly hold_run_id: string;
+  }): void => {
+    const automation = aiAutomationOf(input.source);
+    if (automation?.case_id === undefined) return;
+    const held = deps.store.caseById(automation.case_id);
+    if (held === null || held.dish_id !== automation.automation_id) return;
+    const at = now();
+    for (const [hold_run_id, note] of heldCalls) {
+      if (at - note.at > AI_AUTOMATION_HELD_CALL_NOTE_MS) heldCalls.delete(hold_run_id);
+    }
+    if (heldCalls.size >= AI_AUTOMATION_HELD_CALL_NOTES_MAX) {
+      const oldest = heldCalls.keys().next();
+      if (oldest.done !== true) heldCalls.delete(oldest.value);
+    }
+    heldCalls.set(input.hold_run_id, { case_id: held.case_id, tool_name: input.tool_name, grid: input.grid, at });
+  };
+  /** The note of a call held a moment ago and not in the log yet, as the log's `actionByHold` gives one. */
+  const heldCallOf = (hold_run_id: string): { readonly case_id: string; readonly tool_name: string; readonly grid: GridDecision } | null => {
+    const note = heldCalls.get(hold_run_id);
+    if (note === undefined || now() - note.at > AI_AUTOMATION_HELD_CALL_NOTE_MS) return null;
+    return { case_id: note.case_id, tool_name: note.tool_name, grid: note.grid };
   };
 
   /** D-410 slice 10 — why a call its cell lets go waits for the owner instead (§4, §5; ruling 11): the automation has
@@ -2350,7 +2607,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       : input.outcome === 'expired' ? 'expired' : input.outcome === 'failed' ? 'vendor_error' : undefined;
     if (cause === undefined) return;
     const held = deps.store.caseById(action.case_id);
-    if (held !== null) await stepNo(held, cause);
+    if (held !== null) await stepNo(held, cause, cause === 'vendor_error' ? failedWhy(action) : undefined);
   };
 
   const onMailStored = async (ref: { slug: string; record_id: string }): Promise<void> => {
@@ -2406,6 +2663,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       if (one.rated_max === undefined || details === null) { own.set(one.case_id, one.rank); continue; }
       const floors = floorsFor({
         dish_id: held.dish_id, settings, sender: details.sender, sender_check: one.forged ? 'fail' : 'unknown', case_id: one.case_id,
+        lookalike: lookalikeOf(details.sender),
       }).filter((floor) => floor.kind !== 'open_case');
       own.set(one.case_id, incidentRankOf({ rated: one.rated_max, floors }));
     }
@@ -2415,6 +2673,26 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       for (const [case_id, other] of own) if (case_id !== one.case_id) rank = higherIncidentRank(rank, other);
       if (rank !== one.rank) deps.store.setRank(one.case_id, rank);
     }
+  };
+
+  /** Whether a turn working these emails reads this one too, though it was never handed over: an earlier email of the
+   *  same conversation, so that the AI knows what its sender is answering (§6, "the case's own conversation").
+   *
+   *  ⛔ Only one that sender already has: the owner sent it to them, or they wrote it. The turn's reply goes to them, and
+   *  a stranger may get an email into someone else's thread with a forged From and a copied `References` (§3.3): so
+   *  never for an email that did not pass its sender check, nor one the owner sent to somebody else. */
+  const readsEarlier = (attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+    ref: { readonly slug: string; readonly record_id: string }): boolean => {
+    const earlier = deps.readMail(ref);
+    return earlier !== null && earlier.thread_id !== null && attached.some((one) => {
+      const mail = one.slug === ref.slug ? deps.readMail(one) : null;
+      if (mail === null || mail.sender_check !== 'pass' || mail.thread_id !== earlier.thread_id) return false;
+      const sender = aiAutomationAddressOf(mail.from);
+      if (sender.length === 0 || deps.ownAddresses().has(sender) || sender === aiAutomationAddressOf(mail.mailbox_address)) return false;
+      return earlier.sent_to !== undefined
+        ? earlier.sent_to.includes(sender)
+        : earlier.sender_check === 'pass' && aiAutomationAddressOf(earlier.from) === sender;
+    });
   };
 
   /** Slice 4a — what a case's reply is, from what Recued read itself: the case, the email it answers (one the case
@@ -2473,12 +2751,10 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       // its answer is the reply that may have gone to it, by its send's claim (only `not_sent` or `released` proves none
       // went, as `sendReply` reads it).
       const message = deps.store.message(held.dish_id, answers.slug, answers.record_id);
-      const claim = message === null
-        ? deps.sendClaimStatus?.(aiAutomationReplyReconciliationId(held.case_id, aiAutomationReplySettles('reply', answers))) ?? null
-        : null;
+      const maybeSent = !provenNotSent(aiAutomationReplyReconciliationId(held.case_id, aiAutomationReplySettles('reply', answers)));
       const kind = aiAutomationReplyKind({
         from: to, case_sender: aiAutomationAddressOf(details.sender), sender_check: mail.sender_check, forged: held.forged,
-        answered: message !== null ? message.answered_at !== null : claim !== null && claim !== 'not_sent' && claim !== 'released',
+        answered: message !== null ? message.answered_at !== null : maybeSent,
         reminder_due: false, reply_to: mail.reply_to,
       });
       return { held, mail, kind, to };
@@ -2642,6 +2918,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     held: AiAutomationCase, answers: { readonly slug: string; readonly record_id: string }, draft: string,
     casePrice: AiAutomationCasePrice | undefined, quoted = false, agreed = false,
   ): Promise<AiAutomationDraftReading> => {
+    // 2026-12-25 — letters that draw nothing on a screen: the owner let texts go that they can read, so this one asks.
+    if (readUnseenLetters(draft) !== null) return { read: false };
     const settings = settingsOf(deps.dishById(held.dish_id));
     const model = settings?.model_source_id;
     const session_id = held.chat_session_id;
@@ -2660,9 +2938,12 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       // discount it offers as a share within the limit is in pattern.
       const discount_limit = held.life.playbook === 'sales' && price === undefined ? settings.sales?.discount_limit : undefined;
       const owners = await deps.readKnowledge(settings.knowledge?.memory_ids ?? []);
+      // 2026-12-24 — a tenant's request's draft is read with how the repair stands as one more note, as its turn was told.
+      const repair = held.life.playbook === 'tenant_request'
+        ? aiAutomationTenantNote(await turnTenantOf(held.case_id, held.life, settings)) : undefined;
       const knowledge = price !== undefined
         ? (price !== null ? [...owners, aiAutomationPriceNote(price)] : owners)
-        : aiAutomationNotesWithLimit(owners, discount_limit);
+        : [...aiAutomationNotesWithLimit(owners, discount_limit), ...(repair !== undefined ? [repair] : [])];
       const variables = DRAFT_VARIABLES[held.life.playbook];
       const opts = { timeout_ms: deps.timeoutMs ?? 60_000, session_id };
       const callDraft = deps.callDraft;
@@ -2703,7 +2984,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     return [
       { label: 'Reply', value: body, ai_written: true },
       // D-410 slice 10 — what Recued adds below it as it goes (§5): the owner reads the reply as it will arrive.
-      ...(aiLine !== undefined ? [{ label: 'AI line', value: aiLine }] : []),
+      ...(aiLine !== undefined ? [{ label: 'Ends with', value: aiLine }] : []),
       { label: 'To', value: to },
       ...(subject !== '' ? [{ label: 'Thread', value: `“${subject}”` }] : []),
     ];
@@ -2774,7 +3055,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         const listed = read.ok && read.result !== null && typeof read.result === 'object'
           ? (read.result as { readonly free?: unknown }).free : undefined;
         if (Array.isArray(listed) ? !listed.some((free) => bookingInstant(free) === prepared.start)
-          : aiAutomationOf(input.source)?.hiring === true) {
+          : aiAutomationOf(input.source)?.hiring === true || prepared.setting.allowed_days !== undefined) {
+          if (Array.isArray(listed) && prepared.action === 'book' && !aiAutomationOf(input.source)?.hiring) {
+            try { live.lost(prepared.case_id,prepared.setting,prepared.start,prepared.zone,listed,input.attached); }
+            catch { log('automation could not record time conflict', { case_id:prepared.case_id }); }
+          }
           return { ok: false, reason: 'invalid_args', detail: AI_AUTOMATION_BOOK_WORDS.not_free };
         }
       }
@@ -2789,6 +3074,9 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         },
         terms: aiAutomationBookingTerms(prepared.call.operation_id, 'call.args.', prepared.action === 'book' ? 'request' : undefined),
         settles: prepared.settles,
+        ...(prepared.action === 'book' && prepared.setting.ask_first_booking &&
+          (aiAutomationOf(input.source)?.sender_passed !== true || !deps.store.hasPriorBooking(prepared.case_id))
+          ? { send_rule: 'Ask before booking for someone without a previous confirmed booking on this desk.' } : {}),
         // What its ask shows, in place of the app's arguments.
         rows: [
           { label: 'Booking', value: prepared.action === 'book' ? `Book a time at ${app}`
@@ -2861,7 +3149,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // Slice 4a, part 1's sixth step — a case the owner holds only drafts (ruling 15, §7.1): its reply is a draft, ranked
     // 1 (look or draft), which `sendReply` keeps in the case's Chat and never sends. No pass reads what it promises: it
     // promises the sender nothing until the owner sends it.
-    if (facts.held.life.handed_over) {
+    if (facts.held.life.handed_over || settings?.draft_only || aiAutomationOf(input.source)?.draft_only) {
       return {
         ok: true,
         args: { body: reply, to: facts.to, answers: { slug: answers.slug, record_id: answers.record_id }, draft: true },
@@ -2929,6 +3217,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
    *  hold as it goes, and one its cell let go is marked automatic (`Auto-Submitted`). ⚠ Not yet the caps, which come
    *  before Auto does (slice 10's next step). */
   const sendReply = async (input: {
+    /** Revalidate a reviewed alternative after the last await. */
+    readonly beforeSend?: () => void;
     readonly source: ExecutionSource;
     readonly args: unknown;
     /** The arguments the owner changed on the ask (`ChatDispatchContext.owner_edits`). */
@@ -2960,7 +3250,9 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // Slice 4a, part 1's sixth step — a case the owner holds only drafts (ruling 15): a reply prepared as a draft, or
     // one let run after the owner took the case over (an ask they answered as they took it), is kept in the case's
     // Chat as a draft and never sent.
-    if (raw.draft === true || facts.held.life.handed_over) {
+    if (raw.draft === true || facts.held.life.handed_over || aiAutomationOf(input.source)?.draft_only
+      || settingsOf(deps.dishById(facts.held.dish_id))?.draft_only) {
+      if (input.beforeSend) return {ok:false, reason:'classification_blocked', detail:AI_AUTOMATION_REPLY_WORDS.changed};
       return keepReplyDraft({
         held: facts.held, answers, body, prepared_as_draft: raw.draft === true,
         session_id: input.session_id ?? facts.held.chat_session_id,
@@ -3000,6 +3292,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
     const settles = aiAutomationReplySettles(followUp ? 'follow_up' : reminder ? 'reminder' : 'reply', answers, held.life.waiting_since);
     if (held.life.handed_over) {
+      if (input.beforeSend) return {ok:false, reason:'classification_blocked', detail:AI_AUTOMATION_REPLY_WORDS.changed};
       return keepReplyDraft({ held, answers, body, prepared_as_draft: false, session_id: input.session_id ?? held.chat_session_id, settles });
     }
     const dish = deps.dishById(held.dish_id);
@@ -3027,6 +3320,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const parent = mail.rfc_message_id;
     const reconciliation_id = aiAutomationReplyReconciliationId(held.case_id, settles);
     let sent: MailSendResult;
+    input.beforeSend?.();
     try {
       sent = await deps.sendMail(answers.slug, {
         to: [facts.to],
@@ -3041,17 +3335,19 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
         reconciliation_id,
       });
     } catch (error) {
-      // ⛔ "Not sent" only on proof (D-207): no claim (it failed before any attempt), the provider's refusal
-      // (`not_sent`), or the owner's word (`released`). Any other end may have reached the sender.
-      const claim = deps.sendClaimStatus?.(reconciliation_id) ?? null;
-      const proven = claim === null || claim === 'not_sent' || claim === 'released';
-      log('ai automation reply not sent', { case_id: held.case_id, error: error instanceof Error ? error.name : 'error', claim });
+      log('ai automation reply not sent', { case_id: held.case_id, error: error instanceof Error ? error.name : 'error',
+        claim: deps.sendClaimStatus?.(reconciliation_id) ?? null });
       return {
         ok: false, reason: 'execution_error',
-        detail: proven
+        detail: provenNotSent(reconciliation_id)
           ? `The reply was not sent: ${error instanceof Error ? error.message : String(error)}`
           : AI_AUTOMATION_REPLY_WORDS.unsure,
       };
+    }
+    // An owner reviewing a new offer cannot be credited with an earlier reply. The mail
+    // claim identifies the question being answered, not which wording was delivered.
+    if (input.beforeSend && sent.already_sent) {
+      return { ok:true, result:{ sent:false, already_sent:true } };
     }
     // The case moves once per answer, read from the case and not from the send's result: an earlier attempt at the
     // same answer that went (`already_sent`) may have stopped before it moved the case.
@@ -3108,6 +3404,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     ...(action.hold_run_id !== undefined ? { hold_run_id: action.hold_run_id } : {}),
     ...(action.outcome !== undefined ? { outcome: action.outcome } : {}),
     ...(action.withdrawn_because !== undefined ? { withdrawn_because: action.withdrawn_because } : {}),
+    ...(action.outcome === 'failed' && mayHaveGone(action) ? { unconfirmed: true as const } : {}),
     decided_at: action.decided_at,
     ...(action.settled_at !== undefined ? { settled_at: action.settled_at } : {}),
     ...(action.corrected_at !== undefined ? { corrected_at: action.corrected_at } : {}),
@@ -3149,9 +3446,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
    *  Null when its dish is gone or keeps no AI automation settings. */
   /** D-410 part 5c, step 4a — what a booking app can book, read live for the automation's page (§7.5): its event or
    *  appointment types, by the id the setting keeps and the name the owner reads. Null for no such automation. */
-  const bookingTypes = async (request: AiAutomationBookingTypesRequest): Promise<AiAutomationBookingTypes | null> => {
-    const dish = deps.dishById(request.automation_id);
-    if (dish === undefined || dish.ai_automation === undefined) return null;
+  const bookingTypes = async (request: AiAutomationBookingChoicesRequest): Promise<AiAutomationBookingTypes | null> => {
+    if ('automation_id' in request && deps.dishById(request.automation_id)?.ai_automation === undefined) return null;
     const { app } = request;
     const name = BOOKING_APP_NAMES[app];
     const unreadable = { app, unavailable: AI_AUTOMATION_BOOKING_TYPES_WORDS.unreadable(name) };
@@ -3176,11 +3472,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
   };
 
-  const knowledgeRead = async (automation_id: string): Promise<AiAutomationKnowledgeRead | null> => {
-    const dish = deps.dishById(automation_id);
+  const knowledgeRead = async (automation_id: string | null): Promise<AiAutomationKnowledgeRead | null> => {
+    const dish = automation_id === null ? undefined : deps.dishById(automation_id);
     const parsed = dish?.ai_automation === undefined ? undefined : parseDishAiAutomation(dish.ai_automation);
-    if (parsed?.ok !== true) return null;
-    const ids = parsed.value.knowledge?.memory_ids ?? [];
+    if (automation_id !== null && parsed?.ok !== true) return null;
+    const ids = parsed?.ok ? parsed.value.knowledge?.memory_ids ?? [] : [];
     const owned = deps.ownerNotes === undefined ? [] : await deps.ownerNotes();
     const offered = owned.filter((note) => !ids.includes(note.memory_id)).sort((a, b) => b.ts - a.ts)
       .slice(0, AI_AUTOMATION_NOTE_CHOICES_MAX).map((note) => note.memory_id);
@@ -3194,6 +3490,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       notes: choices(ids),
       gone: ids.filter((memory_id) => !read.has(memory_id)),
       others: choices(offered),
+      ...(automation_id === null && deps.noteCreateRequestIds && { note_create_request_ids: true as const }),
+      ...(automation_id === null && owned.length > AI_AUTOMATION_NOTE_CHOICES_MAX && { recent_notes_only: true as const }),
       lookups: Object.keys(SENDER_LOOKUPS).map((op_id) => {
         const words = AI_AUTOMATION_LOOKUP_OWNER_WORDS[op_id];
         let installed: boolean | null = null;
@@ -3416,6 +3714,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       learned,
       limits_history,
       ...(messages !== undefined ? { messages } : {}),
+      ...(deps.goalMail?.writes() === true ? { goals_write: true as const } : {}),
       ...(rental_book !== undefined ? { rental_book } : {}),
       now,
       ...(time_zone !== undefined && time_zone !== 'unreadable' ? { time_zone } : {}),
@@ -3455,6 +3754,15 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
     return { automations };
   };
+  /** An entry as its automation's log lists it, and a learned rule the asks that taught it: with its case, and that
+   *  case's name as its Chat is titled now, read for the listing and kept nowhere else. */
+  const logEntryOf = (row: { readonly action: AiAutomationAction; readonly chat_session_id: string | null }): AiAutomationLogEntry => {
+    const case_name = caseNameOf(row.chat_session_id);
+    return {
+      ...caseActionOf(row.action), case_id: row.action.case_id, chat_session_id: row.chat_session_id,
+      ...(case_name !== undefined ? { case_name } : {}),
+    };
+  };
   /** Slice 4b — an automation's log, a page at a time, for its page (§17.1): its cases' entries, newest first, each with
    *  its case and the case's Chat. One more is read than shown, to know whether an older one is there. D-410 slice 10 —
    *  `counted`: only what a digest counted of it, in the span its digest read. */
@@ -3469,7 +3777,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ? deps.gateLedger?.recentAlert?.(request.automation_id) : undefined;
     return {
       ...(alert !== undefined ? { refusal_alert: alert } : {}),
-      entries: shown.map(({ action, chat_session_id }) => ({ ...caseActionOf(action), case_id: action.case_id, chat_session_id })),
+      entries: shown.map(logEntryOf),
       ...(rows.length > AI_AUTOMATION_LOG_PAGE && last !== undefined
         ? { next_cursor: { decided_at: last.action.decided_at, action_id: last.action.action_id } } : {}),
     };
@@ -3515,8 +3823,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
           learned_at: row.learned_at,
           lapses_at: row.lapses_at,
           ...(aiAutomationAutoOn(settingsOf(deps.dishById(row.dish_id))) ? {} : { rehearsal: true as const }),
-          taught_by: deps.store.actionsByIds(row.dish_id, row.taught_by)
-            .map(({ action, chat_session_id }) => ({ ...caseActionOf(action), case_id: action.case_id, chat_session_id })),
+          taught_by: deps.store.actionsByIds(row.dish_id, row.taught_by).map(logEntryOf),
         };
       }),
     };
@@ -3709,6 +4016,9 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const found = 'case_id' in ref ? deps.store.caseById(ref.case_id) : deps.store.caseByChat(ref.chat_session_id);
     return found === null ? null : viewOf(found);
   };
+  const visitRevision = (held:AiAutomationCase) => held.life.playbook === 'tenant_request' &&
+    held.life.state === 'booked' && held.life.visit && !held.life.closed
+    ? createHash('sha256').update(JSON.stringify([held.case_id,held.updated_at,held.life])).digest('hex') : undefined;
   const viewOf = async (held: AiAutomationCase): Promise<AiAutomationCaseView> => ({
     case_id: held.case_id,
     automation_id: held.dish_id,
@@ -3716,6 +4026,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     chat_session_id: held.chat_session_id,
     rank: held.rank,
     life: held.life,
+    ...(visitRevision(held) && {visit_revision:visitRevision(held)!}),
     ...(held.timer_at !== undefined ? { timer_at: held.timer_at } : {}),
     // Sealed with the vault: while it is locked, the case shows no variables rather than failing whole, and says so
     // (slice 4b), so its header never reads a case it could not open as one where nothing was read. D-410 part 5e —
@@ -3757,6 +4068,82 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   const caseNameOf = (chat_session_id: string | null): string | undefined => {
     const name = chat_session_id === null ? undefined : deps.chatTitleOf?.(chat_session_id)?.replace(/\s+/gu, ' ').trim();
     return name === '' ? undefined : name;
+  };
+  const live = createLiveCases(deps,now, id => {
+    const dish = deps.dishById(id);
+    return dish?.enabled === false ? undefined : settingsOf(dish);
+  },caseNameOf);
+  const stoppedMail = new Map<string,string>([
+    ['not_switched_over', HAND_WORDS.not_switched_over],
+    ['model_unset', HAND_WORDS.model_unset],
+    ['mail_gone', HAND_WORDS.mail_gone],
+    ['hiring_owner', 'The candidate’s case needed your review.'],
+    ['case_closed', 'The case was already closed.'],
+    ['nothing_to_answer', 'Recued found no message left to answer.'],
+    ['taken_over', 'You took over before Recued could reply.'],
+    ['owner_answered', 'You answered the conversation.'],
+    ['no_chat', 'The case had no Chat for a reply.'],
+    ['start_failed', 'Recued could not start work on this email.'],
+    ['not_worked', 'Processing stopped after repeated attempts.'],
+  ]);
+  const explainMail = (r: import('@recued/contracts').ExplainMailRequest): import('@recued/contracts').ExplainMailResult => {
+    deps.store.assertUnlocked();
+    const dish = deps.dishById(r.automation_id);
+    if (!dish?.ai_automation) throw new RpcError('bad_request', 'Check the selected automation.', 400);
+    const settings = settingsOf(dish);
+    const mail = deps.readMail(r);
+    const current = (reason:string) => ({ recorded:false,reason });
+    if (!mail) return current(HAND_WORDS.mail_gone);
+    const inbox = switchedOverAiAutomation(dish)?.inbox;
+    if (inbox && inbox.slug !== r.slug) return current(HAND_WORDS.wrong_inbox);
+    if (inbox && !settings) return current('Check the inbox and automation switch. The current connection may have changed.');
+    const message = deps.store.message(r.automation_id,r.slug,r.record_id);
+    if (message) return { recorded:true, case_id:message.case_id,
+      reason:message.answered_at !== null ? 'An answer was recorded in this conversation.'
+        : message.state === 'dropped' ? stoppedMail.get(message.reason ?? '') ?? 'Processing stopped before a reply was sent. Check the case history.'
+        : message.state === 'waiting' ? 'This email is queued for processing.'
+        : deps.store.caseNotifyItems(message.case_id).length ? 'This case has a scheduled action. Check the timing in Today.'
+        : deps.store.waitingAsks(message.case_id).length ? 'This case is waiting for your approval.'
+        : deps.store.caseById(message.case_id)?.life.handed_over ? 'The case is with you. No answer is recorded for this email.'
+        : 'This email reached a case. No answer is recorded for it.' };
+    const reason = deps.store.live.skipped(r.automation_id,r.slug,r.record_id,deps.mailboxIncarnation?.(r.slug) ?? undefined);
+    if (reason) return { recorded:true,reason };
+    if (!settings) return current(HAND_WORDS.not_switched_over);
+    if (dish.enabled === false || settings.paused || deps.isPaused()) return current('Processing is paused.');
+    if (!settings.model_source_id) return current(HAND_WORDS.model_unset);
+    const declined = declines(settings,mail,r);
+    if (declined) return current(HAND_WORDS[declined]);
+    const holder = threadHolder(r);
+    if (holder && holder !== dish.dish_id) return current(HAND_WORDS.thread_held);
+    return current('No matching decision is on file. Check when this inbox was enabled and which messages its rules accept.');
+  };
+  const casesPage = (request: AutomationCasesRequest): AutomationCasesPage => {
+    const rows = deps.store.casesOf(request.automation_id, AI_AUTOMATION_LOG_PAGE + 1, request.cursor);
+    const cases = rows.slice(0, AI_AUTOMATION_LOG_PAGE).map(({ case_id, updated_at, chat_session_id }) => {
+      const name = caseNameOf(chat_session_id);
+      return { case_id, updated_at, ...(name ? { name } : {}) };
+    });
+    const last = cases.at(-1);
+    return { cases, ...(last && rows.length > cases.length
+      ? { next_cursor: { case_id: last.case_id, updated_at: last.updated_at } } : {}) };
+  };
+  const caseHistory = (request: AutomationHistoryRequest): AutomationHistoryPage | null => {
+    const held = deps.store.caseById(request.case_id);
+    if (!held || held.dish_id !== request.automation_id) return null;
+    const { case_id, chat_session_id, rank, life, timer_at, created_at, updated_at } = held;
+    const rows = deps.store.caseEvents(case_id, AI_AUTOMATION_LOG_PAGE + 1, request.cursor);
+    const events = rows.slice(0, AI_AUTOMATION_LOG_PAGE).map(row =>
+      row.kind === 'action' || row.kind === 'outcome' ? { ...row, action: caseActionOf(row.action) } : row);
+    const last = events.at(-1);
+    const { waiting } = waitingOf(case_id);
+    const pending = deps.store.waitingAsks(case_id).filter(ask =>
+      !waiting?.some(item => item.hold_run_id === ask.hold_run_id)).length;
+    return {
+      current: { case_id, automation_id: held.dish_id, chat_session_id, rank, life, created_at, updated_at,
+        ...(timer_at !== undefined ? { timer_at } : {}), ...(waiting ? { waiting } : {}) },
+      pending, events, ...(last && rows.length > events.length
+        ? { next_cursor: { at: last.at, position: last.position } } : {}),
+    };
   };
   const waitingList = async (): Promise<AiAutomationWaitingList> => {
     const holds = deps.notifyFirst?.holds;
@@ -3846,6 +4233,17 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
    *  its contractor or its day's notice to the tenant, still waiting for the owner, is withdrawn, as when the tenant says
    *  so. Its other asks stay the owner's to answer. Null for a case that is not there; `not_a_request` for any other
    *  playbook's, which has no Done of the owner's. One already done is left as it is. */
+  const visitCancelled = async (case_id:string, revision:string):Promise<AiAutomationTenantRequestDoneResult|null> => {
+    const held = deps.store.caseById(case_id);
+    if (!held) return null;
+    if (visitRevision(held) !== revision) throw new RpcError('resource_changed','The visit changed. Review the new date.',409);
+    const step = deps.store.step(case_id,{kind:'visit_cancelled',at:now()});
+    if (!step?.effects.includes('withdraw')) throw new RpcError('resource_changed','Review this repair again.',409);
+    await deps.tenantContractors?.withdraw(case_id,step.because);
+    const current = deps.store.caseById(case_id);
+    return current && {case:await viewOf(current)};
+  };
+
   const requestDone = async (case_id: string): Promise<AiAutomationTenantRequestDoneResult | null | 'not_a_request'> => {
     const held = deps.store.caseById(case_id);
     if (held === null) return null;
@@ -4087,7 +4485,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     dispatchWorks,
     onMailStored,
     modelOf,
-    logAction,
+    logAction, ran,
     holdSettled,
     learningFor,
     readNotes,
@@ -4105,6 +4503,20 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     /** D-410 part 5c, step 3b — a booking's case, for its call's handler; the case moved by what its call came to; and a
      *  call held at its app's gate, settled. */
     bookingCase,
+    bookingAllowed: (source: import('@recued/contracts').ExecutionSource, at: number) => {
+      const turn = aiAutomationOf(source), original = aiAutomationTurnBookingOf(source);
+      if (!turn || !original || !turn.case_id || deps.isPaused()) return false;
+      const held = deps.store.caseById(turn.case_id);
+      if (!held || held.dish_id !== turn.automation_id || held.life.closed || held.life.handed_over || held.life.taken_over) return false;
+      const current = turn.hiring && turn.interview_request ? bookingCase.hiring?.(turn.case_id, turn.interview_request)?.interview
+        : bookingCase.currentBooking?.(turn.automation_id);
+      const zone = bookingCase.timeZone();
+      return !!current && current.app === original.app && current.event_type === original.event_type
+        && current.ask_first_booking === original.ask_first_booking && current.afternoons_only === original.afternoons_only
+        && bookingDays(original).join() === bookingDays(current).join()
+        && (deps.availableAt?.(turn.automation_id,at) ?? true)
+        && bookingDayAllowed(current, bookingLocalDay(at,zone)) && bookingHourAllowed(current, at, zone);
+    },
     stepBooking: stepBookingQuietly,
     /** D-410 slice 12g, its second part, its third step — a comment's case, for its tools' handlers (ruling 35). */
     commentCase,
@@ -4139,7 +4551,15 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     messageOn,
     waitingList,
     dayMessageItems,
-    caseView,
+    results:deps.store.evidence?.results, playbookShelf:deps.store.evidence?.shelf,
+    savePlaybook:deps.store.evidence?.save,
+    versions:(id:string,change?:import('@recued/contracts').RuleDraftRequest)=>{
+      const settings=settingsOf(deps.dishById(id));
+      if (!settings) throw new RpcError('not_found','Check the automation and refresh.',404);
+      return change?deps.store.evidence.saveRule(change,settings):deps.store.evidence.history(id,settings);
+    },
+    caseView, casesPage, caseHistory, changeReminder: deps.store.changeReminder, liveCases: live.page, attention: live.attention,
+    offer: createCaseOffers(deps, now, live, prepareCall, sendReply), explainMail, alternatives: live.alternatives,
     chatCases,
     caseAutomations,
     /** Slice 4b — an automation as its owner knows it, as a case's header names it, for its asks (§15.5). */
@@ -4164,7 +4584,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     reminderMailboxes,
     // D-410 slice 12e, its fifth part — what the tenants' setting offers, and the owner's Done on a tenant's request.
     tenantRequestsOffers,
-    requestDone,
+    requestDone, visitCancelled,
     /** D-410 slice 10 — the digest, for the day message that carries it or its own (§8). */
     digest,
     hasAutomations,
@@ -4172,6 +4592,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     bookingTypes,
     whatItDoes,
     setup,
+    suggestTemplate(request: import('@recued/contracts').TemplateRequest) {
+      if (deps.isPaused() || !deps.suggestTemplate || !deps.whatItDoes?.modelSetUp(request.model)) {
+        throw new RpcError('bad_request', 'Choose an available model and check that AI is on.', 400);
+      }
+      deps.store.assertUnlocked();
+      return deps.suggestTemplate(request);
+    },
     /** D-410 part 5e, step 1 — try a price source on an email's inputs (sets nothing), and keep one once its try holds. */
     tryPriceSource: async (request: AiAutomationPriceTryRequest): Promise<AiAutomationPriceTry | null> =>
       (await tryPriceSource(request))?.tried ?? null,
@@ -4213,9 +4640,10 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       const chat = await deps.threadChat(source);
       if (chat === null) return { started: false, because: 'Recued could not open its case\'s chat' };
       deps.store.attachChat(case_id, chat.chat_session_id);
+      const lookalike = lookalikeOf(mail.from);
       const turnSource = aiAutomationTurnSource({
         dish_id: dish.dish_id, recipe_id: dish.recipe_id, settings, case_id, incident_rank: held.rank,
-        sender_check: mail.sender_check, playbook: 'errand',
+        sender_check: mail.sender_check, playbook: 'errand', ...(lookalike !== undefined ? { lookalike } : {}),
       });
       // Two turns, one call each, so neither waits behind the other's question to the owner: the cancellation, when the
       // company takes email, then how to cancel it, in a task. Driven live, a call made behind one waiting for the owner
@@ -4247,8 +4675,14 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     // D-410 slice 10 — and what the gate kept of its calls for its digest.
     forgetDish: (dish_id: string): void => { deps.store.forgetDish(dish_id); deps.gateLedger?.forget(dish_id); },
     caseOf: (case_id: string): AiAutomationCase | null => deps.store.caseById(case_id),
+    /** D-419 — its cases by kind, for a goal that counts them. */
+    caseKinds: (dish_id: string) => deps.store.caseKinds(dish_id),
     /** Slice 4a, part 2's last step — the log's entry for a held write, for its ask's kind (§15.5). */
     actionByHold: (hold_run_id: string) => deps.store.actionByHold(hold_run_id),
+    /** D-410 §15.5 (2026-12-17) — a call about to be held, noted until its log entry is written; and the note, for the
+     *  line a messenger's ask carries while the log has none yet. */
+    noteHeldCall,
+    heldCallOf,
     /** D-410 slice 10 — a call held for its time, kept as an item: the case it is in, its hold and when it goes, for its
      *  notice's card (§15.5). */
     notifyItem: (hold_run_id: string): AiAutomationNotifyItem | null => deps.store.notifyItem(hold_run_id),
@@ -4258,7 +4692,17 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     /** D-410 slice 7 — the mark taken back from an ask the approval did not answer: it counts on its own again. */
     unmarkApprovedTogether: (hold_run_id: string, group_id: string): boolean =>
       deps.store.unmarkApprovedTogether(hold_run_id, group_id),
-    /** Slice 4a — whether the case holds this email: one of the messages handed to it, the only mail its turn reads.
+    readsEarlier,
+    /** The earlier email the turn's own answers, which its host opens for it beside that one (§6): what a customer's
+     *  "Tuesday is fine" is about. Undefined when there is none, or none the turn reads. */
+    answeredEmail: (attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>):
+    { readonly slug: string; readonly record_id: string } | undefined => {
+      const ref = attached[0] === undefined ? null : deps.mailAnswered?.(attached[0]) ?? null;
+      return ref !== null && !attached.some((one) => one.slug === ref.slug && one.record_id === ref.record_id)
+        && readsEarlier(attached, ref) ? ref : undefined;
+    },
+    /** Slice 4a — whether the case holds this email: one of the messages handed to it, which its turn reads, with the
+     *  earlier ones of their conversation (`readsEarlier`).
      *  D-410 slice 12a — and an outreach case, never handed one, holds the owner's own emails in its thread: the one its
      *  watch follows up, attached to its turn and written from (ruling 29), and the follow-ups that went; nobody else's.
      *  Found driven live: its turn read the owner's email first, was refused, and wrote nothing. */
@@ -4296,6 +4740,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       if (newest === null || deps.readMail({ slug: newest.slug, record_id: newest.record_id })?.sender_check !== 'pass') return undefined;
       const details = await deps.store.details(case_id);
       return details === null ? undefined : aiAutomationAddressOf(details.sender);
+    },
+    /** D-428 §5.3 — the email behind a run that this case started, by a milestone or a record: its newest, and whether a
+     *  message in it failed its sender check. Undefined when no email is behind it (a comment's case). */
+    caseEmail(case_id: string): { readonly forged: boolean; readonly email: { readonly slug: string; readonly record_id: string } } | undefined {
+      const held = deps.store.caseById(case_id), newest = held === null ? null : deps.store.newestMessageOf(case_id);
+      return held === null || newest === null ? undefined
+        : { forged: held.forged, email: { slug: newest.slug, record_id: newest.record_id } };
     },
     /** D-410 slice 11 — a call held to this case's sender, refused because its record is not the sender's: a no in the
      *  case (ruling 12), which surfaces it and hands it over. */

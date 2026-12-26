@@ -147,6 +147,7 @@ export const TRANSPARENCY_TEMPLATES_EN: Readonly<{
     if (e.reason === 'output_limit') {
       return 'the AI model used its whole output allowance before it answered, most likely on thinking — if it keeps happening, turn its thinking off in Settings → AI / Models';
     }
+    if (e.reason === 'model_refused') return 'the AI model declined this request';
     if (e.reason === 'model_unavailable') {
       return 'the provider does not have this AI model — choose another in Settings → AI / Models';
     }

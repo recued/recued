@@ -31,6 +31,8 @@
 import { createHash } from 'node:crypto';
 
 import { RECEPTION_PAGE_STATIC_PATH_PREFIX } from '@recued/contracts';
+import { tableEdgeStyles } from '@recued/renderer';
+import { aiAnalysisStyles } from '@recued/ui-shared/markdown';
 
 import { RECEPTION_DROP_UPLOADER_JS } from './drop-uploader-bundle.generated.js';
 
@@ -262,6 +264,8 @@ body {
 .block:first-child { margin-top: 0; }
 .block-empty, .block-error { color: var(--muted); font-size: 13px; }
 .text-block p { margin: 0; }
+/* A list or a record has several lines. */
+.text-block p, .summary-row dd { white-space: pre-line; }
 .summary-list, .copyable-content { margin: 0; }
 .summary-row {
   display: flex;
@@ -270,10 +274,16 @@ body {
   padding: 7px 0;
   border-bottom: 1px solid var(--border);
 }
-.summary-row dt { color: var(--muted); }
+.summary-row dt { color: var(--muted); overflow-wrap: break-word; }
 .summary-row dd { margin: 0; font-weight: 600; }
 .value-critical { color: var(--danger); }
 .value-warn { color: var(--accent-strong); }
+/* A card cuts off what sticks out of it. So a long link or code in a recipe's result breaks inside its line, and a table keeps
+   its words and amounts whole and scrolls in a box of its own. */
+.block { overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+.table-wrap:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.table-wrap table { overflow-wrap: normal; }
 .table-block table { width: 100%; border-collapse: collapse; }
 .table-block th, .table-block td {
   padding: 7px 8px;
@@ -281,14 +291,28 @@ body {
   border-bottom: 1px solid var(--border);
 }
 .table-block th { color: var(--muted); font-weight: 600; }
-.checklist-block ul { margin: 0; padding-left: 18px; }
-.checklist-block li { padding: 3px 0; }
+.table-block .is-numeric { text-align: right; font-variant-numeric: tabular-nums; }
+/* A web address that came back. With the padding, all of a row's height opens it. */
+.block .web-link { display: inline-block; margin-block: -6px; padding-block: 6px; color: var(--accent-strong); }
+.technical-details { color: var(--muted); }
+.technical-details > summary { cursor: pointer; }
+.checklist-block ul { margin: 0; padding: 0; list-style: none; }
+.checklist-item { display: flex; gap: 8px; padding: 4px 0; }
+/* Without a size of its own the icon fills the card. */
+.check-icon { flex: none; width: 16px; padding-top: 3px; }
+.check-icon svg { display: block; width: 16px; height: 16px; }
+.checklist-issue .check-icon { color: var(--danger); }
+.check-body { min-width: 0; }
+.check-detail { color: var(--muted); font-size: 13px; }
 .ai-block, .copyable-block, .file-artifact-card {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-sunk);
+  --table-edge-behind: var(--surface-sunk);
 }
+${aiAnalysisStyles('.ai-block')}
+${tableEdgeStyles('.block :is(.table-wrap, .ai-block .ai-table)')}
 .copyable-content pre {
   margin: 0;
   overflow-x: auto;
@@ -304,7 +328,8 @@ body {
   font-size: 13px;
 }
 .file-artifact-card dt { color: var(--muted); }
-.file-artifact-card dd { margin: 0; word-break: break-all; }
+.file-artifact-card dd { margin: 0; overflow-wrap: anywhere; }
+.file-artifact-card summary { margin-top: 8px; cursor: pointer; }
 .rcp-form {
   display: grid;
   gap: 18px;
@@ -645,7 +670,6 @@ body {
 .rcp-lookup-details dd { margin: 2px 0 0; font-size: 14px; overflow-wrap: anywhere; }
 .rcp-lookup-details code { font-size: 13px; }
 .rcp-lookup-output { margin-top: 18px; overflow-wrap: anywhere; }
-.rcp-lookup-output .table-wrap { overflow-x: auto; }
 .rcp-lookup-output pre { white-space: pre-wrap; }
 .rcp-claim-layout {
   display: grid;
@@ -912,6 +936,10 @@ body {
   .rcp-duration-form .rcp-button { width: 100%; }
   .rcp-receipt-fields { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .rcp-receipt-fields dd + dt { margin-top: 6px; }
+  /* What these are for: phone-columns.ts in the renderer. */
+  .table-block .is-text { min-width: 14ch; }
+  .table-block .is-long-text { min-width: 24ch; }
+  .table-block .web-link { min-height: 44px; max-width: 36ch; overflow-wrap: break-word; }
 }
 @media (prefers-color-scheme: dark) {
   :root {

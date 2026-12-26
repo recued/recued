@@ -29,7 +29,7 @@ import {
   type RecipeDefinition,
 } from '@recued/contracts';
 import { runCatalogOperation, type ExecutionContext } from '@recued/engine';
-import { mcpGeneratedPackSlug, mcpPackManifest, mcpToolOpSegment } from '@recued/ingredient-authoring';
+import { mcpGeneratedPackSlug, mcpMintedHashes, mcpPackManifest, mcpToolOpSegment } from '@recued/ingredient-authoring';
 
 import {
   handleConnectionEnroll,
@@ -49,7 +49,9 @@ import {
   type LocalManifestStore,
 } from '../ingredient-authoring/local-manifest-store.js';
 import { createManifestRegistry, type ManifestRegistry } from '../manifest-loader.js';
+import { _testing as mcpDoor } from '../mcp-server.js';
 import { mcpTrafficHealthJson } from '../mcp-tool-observation.js';
+import { buildRawOpToolDescriptors } from '../raw-op-tool-catalog.js';
 import { createScheduleStore } from '../schedule-store.js';
 import { createScheduler } from '../scheduler.js';
 import { createServerExecutor, type ServerExecutorConfig } from '../server-executor.js';
@@ -81,8 +83,11 @@ let endpoint: string;
 let published: McpToolDescriptor[];
 let toolCalls: string[];
 let listUnavailable: boolean;
+/** Set, the third party is a Recued server, and this is its real door. */
+let recuedDoor: ((request: unknown) => Promise<unknown>) | undefined;
 
 beforeEach(async () => {
+  recuedDoor = undefined;
   db = new Database(':memory:');
   store = createConnectionStore(db);
   recipeStore = createRecipeStore('/nonexistent-d225-drift', db);
@@ -101,6 +106,10 @@ beforeEach(async () => {
       const parsed = JSON.parse(body || '{}') as { id?: unknown; method?: string; params?: { name?: string } };
       if (parsed.method === 'tools/call') toolCalls.push(parsed.params?.name ?? '');
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (recuedDoor !== undefined) {
+        void recuedDoor(parsed).then((answer) => res.end(JSON.stringify(answer)));
+        return;
+      }
       if (parsed.method === 'tools/list' && listUnavailable) {
         res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Tool list unavailable' } }));
         return;
@@ -242,6 +251,22 @@ describe('D-225 § 12 — the drift badge, over a real socket', () => {
     await sweep();
     await sweep();
     expect((await status()).status).toBe('current');
+  });
+
+  it('D-418 — another Recued server lists its made packs to this one as it always has, not as to an AI app', async () => {
+    await installPack();
+    const scan = () => contractStore.scan('installed_pack');
+    const getManifest = (slug: string) => localManifestStore.getManifest(slug) as IngredientManifest | null;
+    const deps = { ownerAdmitAll: true, contractScan: scan, executorConfig: { manifests: { get: getManifest, slugs: () => [] } } };
+    recuedDoor = (request) => mcpDoor.dispatch(request, deps as unknown as Parameters<typeof mcpDoor.dispatch>[1]);
+    const asBefore = await mcpMintedHashes(buildRawOpToolDescriptors(scan, getManifest)
+      .map(({ wireName, inputSchema }) => ({ name: wireName, input_schema: inputSchema })));
+    expect(asBefore).toHaveLength(2);
+
+    const { health } = await handleConnectionProbe(probeDeps(), { name: NAME, kind: 'mcp' });
+    expect(health.status).toBe('ok');
+    expect(health.tool_hashes).toEqual(expect.arrayContaining(asBefore));
+    expect(health.tools!.filter((name) => name.startsWith('recued_op_'))).toHaveLength(2);
   });
 
   it('keeps a generated pack current when the peer also reflects one of our tools', async () => {

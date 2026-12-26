@@ -1,4 +1,5 @@
 /** D-322 §24 — resource checks on the exact account a pack signs in with. */
+import { formatClientDateTime } from '@recued/ui-shared';
 import {
   isPackAccessResponse, packAccessInput, type PackAccessPlan, type PackAccessRequest,
   type PackAccessResponse, type PackAccessResult, type PackConnectionChange,
@@ -194,7 +195,7 @@ export const createPackResourceAccessController = (opts: {
     if (result) {
       const receipt = el(block, 'div');
       receipt.setAttribute('data-pack-access-result', result.status); receipt.setAttribute('role', 'status');
-      el(receipt, 'p', resultCopy(result) + ' Checked ' + new Date(result.checked_at).toLocaleString() + '.');
+      el(receipt, 'p', resultCopy(result) + ' Checked ' + formatClientDateTime(result.checked_at) + '.');
       if (result.http_status) el(receipt, 'small', 'HTTP ' + result.http_status);
     }
   };

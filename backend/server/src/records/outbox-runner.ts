@@ -1,4 +1,4 @@
-import { RECORDS_MAX_CAUSAL_DEPTH, type RecordsWatcherAttempt } from '@recued/contracts';
+import { classifyAutomationFailure, RECORDS_MAX_CAUSAL_DEPTH, type RecordsWatcherAttempt } from '@recued/contracts';
 
 import type { RecordsStore } from './store.js';
 import type { RecordsSubscriberBinding } from './subscribers.js';
@@ -17,8 +17,15 @@ export interface RecordsOutboxRuntime {
   /** Re-check recipe body, trigger registration, grants/config and revocation
    * against the exact installed binding before crossing a side-effect seam. */
   admit(subscriber: RecordsSubscriberBinding): boolean | Promise<boolean>;
+  /** `error` = it failed, and the change is delivered again. Without one the change is handed over, whatever the outcome
+   *  says: done, skipped, or waiting for an answer. */
   deliver(dispatch: RecordsWatcherDispatch): Promise<void | { attempt: RecordsWatcherAttempt; error?: string }>;
 }
+
+/** How a run that did not succeed ended, for the change that started it: skipped when the recipe found nothing to do and
+ *  stopped with its reason, as every other automation reads it (D-268). */
+export const stoppedRunOutcome = (code: string | undefined): 'skipped' | 'failed' =>
+  classifyAutomationFailure({ code }).kind === 'not_a_failure' ? 'skipped' : 'failed';
 
 export interface RecordsOutboxDrainResult {
   attempted: number;

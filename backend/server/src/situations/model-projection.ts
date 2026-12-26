@@ -1,7 +1,8 @@
 import { contactExcludedFromProactive, type SituationItem, type SituationRef, type SituationResult } from '@recued/contracts';
 import type { ContactStore } from '../storage/contact-store.js';
-import { eventWhenOnTurnClock } from '../chat-clock.js';
+import { eventWhenOnTurnClock, withWeekdays } from '../chat-clock.js';
 import { assetContextModelProjection } from './asset-context-model-projection.js';
+import { OCCASION_NEXT_KIND } from './sources.js';
 
 /** A check's ref field names the record it is checked against
  * (`trip_validity:booking:<id>`, `trip_document:<traveller>`), and an id inside
@@ -28,8 +29,8 @@ const DAY_MS = 86_400_000;
 const dayAfter = (day: string, days: number): string => new Date(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
 
 /** When an item happens, written for a model on the turn's clock, as `calendar.search`
- * writes an event: `2026-10-20 09:00–10:00 (UTC-07:00)`. A declared whole day keeps its
- * own label in every zone (`when_day`): `2026-10-20, all day`, and its last day too when
+ * writes an event: `Tuesday 2026-10-20 09:00–10:00 (UTC-07:00)`. A declared whole day keeps its
+ * own label in every zone (`when_day`): `Tuesday 2026-10-20, all day`, and its last day too when
  * it spans several whole days. None without a zone (an MCP caller keeps its own clock)
  * or without a time. `when.value` stays epoch ms, which the overlap arithmetic reads.
  *
@@ -45,9 +46,20 @@ export const situationWhenText = (item: Pick<SituationItem, 'when' | 'when_day'>
     const days = Math.round(length / DAY_MS);
     const whole = days > 1 && Math.abs(length - days * DAY_MS) <= 90 * 60_000;
     const last = whole ? dayAfter(item.when_day, days - 1) : item.when_day;
-    return last === item.when_day ? `${item.when_day}, all day` : `${item.when_day} – ${last}, all day`;
+    return withWeekdays(last === item.when_day ? `${item.when_day}, all day` : `${item.when_day} – ${last}, all day`);
   }
   return window ? eventWhenOnTurnClock({ start_at: window.from, end_at: window.to }, zone) : undefined;
+};
+
+/** "When is the next one?" (D-407 slice 2) is a question about a date not given yet, asked on each day read until it is
+ * answered. A model reads it with no date and these words.
+ *
+ * ⛔ Live (2026-12-24, deepseek-flash), read as `2030-03-02, all day`, 23 of 42 replies to nine captured calls put the
+ * owner's counselling session on that day and planned a long run round it; with these words, 0 of 42. */
+export const NEXT_NOT_SET_TEXT = 'no date yet: the next one is not set, so nothing is on this day';
+const questionForModel = (item: SituationItem): SituationItem => {
+  const { when_day: _dayAsked, ...undated } = item;
+  return { ...undated, when: { ...item.when, value: null, verdict: 'unknown' }, when_text: NEXT_NOT_SET_TEXT };
 };
 
 /** How many of an item's people `who.contacts` names, as a `work.search` row names a note's related contacts:
@@ -79,7 +91,7 @@ export const situationItemForModel = (item: SituationItem, personName?: (id: str
   const named = new Map<string, string>();
   for (const { id, name } of people ?? []) if (name !== undefined && !named.has(id)) named.set(id, name);
   const contacts = [...named].slice(0, SITUATION_ITEM_CONTACTS_MAX).map(([contact_id, name]) => ({ contact_id, name }));
-  return { ref: refForModel(ref), kind, ...(view.isPrivate?.(item) ? { private: true as const } : {}),
+  const copy: SituationItem = { ref: refForModel(ref), kind, ...(view.isPrivate?.(item) ? { private: true as const } : {}),
     what: { ...what, evidence: what.evidence.map(refForModel) },
     when: { ...when, evidence: when.evidence.map(refForModel) },
     ...(when_text !== undefined ? { when_text } : {}),
@@ -89,15 +101,18 @@ export const situationItemForModel = (item: SituationItem, personName?: (id: str
       ...(contacts.length ? { contacts } : {}),
       evidence: item.who.evidence.map(refForModel) },
   };
+  return kind === OCCASION_NEXT_KIND ? questionForModel(copy) : copy;
 };
 
 /** D-407 slice 3 (I4) — a situation result as a recipe or an MCP app reads it (the kernel
- * `situation-query`): an item the Agenda keeps private says so beside its title, as the chat's
- * copy does (`situationItemForModel`), so every AI is told the same thing. Nothing else in the
- * result changes. Before, an app over MCP read a private occasion with no sign it was one. */
+ * `situation-query`): an item the Agenda keeps private says so beside its title, and "When is the
+ * next one?" says no date is set, as the chat's copy does (`situationItemForModel`), so every AI is
+ * told the same thing. Nothing else in the result changes: a recipe still has the question's day.
+ * Before, an app over MCP read a private occasion with no sign it was one. */
 export const markPrivateSituationItems = (result: SituationResult, isPrivate: (item: SituationItem) => boolean): SituationResult => ({
   ...result,
-  clusters: result.clusters.map(cluster => ({ ...cluster, items: cluster.items.map(item => {
+  clusters: result.clusters.map(cluster => ({ ...cluster, items: cluster.items.map(raw => {
+    const item = raw.kind === OCCASION_NEXT_KIND ? { ...raw, when_text: NEXT_NOT_SET_TEXT } : raw;
     if (!isPrivate(item)) return item;
     const { ref, kind, ...rest } = item;
     return { ref, kind, private: true as const, ...rest };

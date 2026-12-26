@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { ChatMessage, ChatPlanProposal, ToolEntry } from '@recued/contracts';
 import { planApproval } from '@recued/gateway';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -18,7 +18,7 @@ afterEach(async () => {
   for (const dispose of resourceFixtureDisposers.splice(0).reverse()) await dispose();
 });
 const key = new Uint8Array(32).fill(3);
-const registry = { getByName: (name: string): ToolEntry | null => name === 'calendar.update'
+const registry = { getByName: (name: string): ToolEntry | null => ['calendar.update', 'episode.record', 'work.update'].includes(name)
   ? { name, tier: 1, classification: 'write', description: name, topic_tags: [],
     concurrency_safe: false, arg_schema: { type: 'object' } } : null };
 const owner: ChatMessage = { id: 'owner', session_id: 's', turn_id: 'old', target_server: 'self',
@@ -35,10 +35,11 @@ const fixture = () => {
   createChatStore(db, () => key).createSession({ id: 's', now: 1 });
   let unlocked = true;
   const plans = createSqliteChatPlanStore(db, () => unlocked ? key : null, () => 100);
-  const put = async (id: string, turn_id = 'old', args: unknown = { source_id: 'evt_completed_735ad', summary: 'evt_freeform_985ab' }) => {
-    const plan = planApproval.buildPlanProposal({ session_id: 's', turn_id, tool: 'calendar.update',
+  const put = async (id: string, turn_id = 'old', args: unknown = { source_id: 'evt_completed_735ad', summary: 'evt_freeform_985ab' },
+    value_labels?: ChatPlanProposal['value_labels'], tool = 'calendar.update') => {
+    const plan = planApproval.buildPlanProposal({ session_id: 's', turn_id, tool,
       tier: 1, classification: 'write', args, mintId: () => id, now: () => 2 });
-    await plans.put({ ...plan, hold: { run_id: 'run-' + id } }); return plan;
+    await plans.put({ ...plan, ...(value_labels ? { value_labels } : {}), hold: { run_id: 'run-' + id } }); return plan;
   };
   const complete = async (plan: ChatPlanProposal) => {
     await plans.resolve(plan.plan_id, 'approved', 3);
@@ -50,6 +51,55 @@ const fixture = () => {
 };
 const stateFor = (rows: CompletedHeldActionRows, messages: readonly ChatMessage[] = [owner]) =>
   completedHeldActionState(rows, 's', messages, registry, 100);
+
+describe('D-343 §10.63 — what an approved call closed, or opened again', () => {
+  // The args carry the closed item's id beside the chat's own words: "Paid the bill" read as the right bill. And with the names
+  // in one place and the ids in another, Agnes took the other bill, or an id it made up.
+  const cite = (collection: string, id: string, title: string, outcome = 'done') => ({ title, outcome, item: { collection, id } });
+  const right = 'Send work.update with its `kind`, its `id` and `done: false` (a booking: `state: "confirmed"`): it opens again, and its day is put right. ';
+  const other = 'If they say it was another item, send work.update for that one with `done: true`, in the same set of calls. Nothing is put right until those calls are sent.';
+  const read = async (...calls: ReadonlyArray<readonly [string, string, unknown, ChatPlanProposal['value_labels']?]>) => {
+    const { plans, put, complete } = fixture();
+    for (const [id, tool, args, labels] of calls) await complete(await put(id, 'old', args, labels, tool));
+    return Object.fromEntries(stateFor(await plans.readCompletedHeldEvidenceRows('s')).actions.map((action) => [action.plan_id, action]));
+  };
+
+  it('is named as its ask named it, with the kind and id the call gave it, and none of the names its card alone may show', async () => {
+    const day = { day: '2027-01-12', records: [cite('commitment', 'c1', 'Paid the bill'), cite('booking', 'b1', 'Hair', 'skipped'), cite('mail_fact', 'm1', 'Water'),
+      { title: 'Went for a walk', outcome: 'done' }, cite('task', 't1', 'Called the clinic')] };
+    const { record, update } = await read(['record', 'episode.record', day, { closes: { c1: 'Pay Acme Power', m1: 'Reminder in Yours', gone: 'Not in the call' },
+      reopens: { b1: 'Haircut' }, item: { t1: 'A private task' }, id: { m1: 'Pay the clinic' } }],
+    ['update', 'work.update', { kind: 'commitment', id: 'we1:c2', done: false }, { reopens: { 'we1:c2': 'Pay City Water' } }]);
+    expect(record!.closes).toEqual([{ name: 'Pay Acme Power', kind: 'commitment', id: 'c1' }, { name: 'Reminder in Yours', kind: 'mail_fact', id: 'm1' }, { name: 'Not in the call' }]);
+    expect(record!.opens_again).toEqual([{ name: 'Haircut', kind: 'booking', id: 'b1' }]);
+    expect(update!.opens_again).toEqual([{ name: 'Pay City Water', kind: 'commitment', id: 'we1:c2' }]);
+    expect(JSON.stringify(record)).not.toMatch(/private task|Pay the clinic/u);
+    for (const none of ['closes', 'if_one_was_not_done']) expect(update).not.toHaveProperty(none);
+  });
+
+  it('says once how one is opened again, beside the last call that closed something', async () => {
+    const bill = (id: string) => ['work.update', { kind: 'commitment', id, done: true }, { closes: { [id]: `Bill ${id}` } }] as const;
+    const actions = await read(['first', ...bill('c1')], ['last', ...bill('c2')], ['plain', 'calendar.update', { id: 'e1' }], ['nameless', 'work.update', { id: 'c3' }, { closes: { c9: 'No id of its own' } }]);
+    expect(actions.last!.if_one_was_not_done).toBe(right + other);
+    for (const id of ['first', 'plain', 'nameless']) expect(actions[id]).not.toHaveProperty('if_one_was_not_done');
+    for (const none of ['closes', 'opens_again']) expect(actions.plain).not.toHaveProperty(none);
+  });
+
+  it('sends a task or a bill from the mail back to the day that recorded it', async () => {
+    // Opening the task leaves the day's "done"; the bill's id no longer names what its close made of it.
+    const names = { t1: 'Book the dentist', m1: 'City Water', c1: 'Pay Acme Power' }; const task = cite('task', 't1', 'Booked the dentist'); const mail = cite('mail_fact', 'm1', 'Paid it');
+    const said = async (tool: string, args: unknown, ...ids: ReadonlyArray<keyof typeof names>) =>
+      (await read(['call', tool, args, { closes: Object.fromEntries(ids.map((id) => [id, names[id]])) }])).call!.if_one_was_not_done;
+    const evening = (...records: readonly unknown[]) => ({ day: '2027-01-12', records });
+    const byDay = (words: string) => `${right}For ${words}, send episode.record for that \`day\` with it as \`skipped\` instead. ${other}`;
+    expect(await said('episode.record', evening(task), 't1')).toBe(byDay('a task'));
+    expect(await said('episode.record', evening(mail), 'm1')).toBe(byDay('a mail fact'));
+    expect(await said('episode.record', evening(mail, task), 'm1', 't1')).toBe(byDay('a task or a mail fact'));
+    // One whose close was no day's record has no day to go back to, and a bill of their own needs none.
+    expect(await said('work.update', { kind: 'task', id: 't1', done: true }, 't1')).toBe(right + other);
+    expect(await said('episode.record', evening(cite('commitment', 'c1', 'Paid it'), task), 'c1')).toBe(right + other);
+  });
+});
 
 it('reads only durable completed held executions and keeps identical actions tied to separate requests', async () => {
   const { db, plans, put, complete } = fixture();

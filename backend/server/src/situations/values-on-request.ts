@@ -164,11 +164,15 @@ export const withholdSituationValues = (result: SituationResult, withheldOf: (as
 
 /** A fact-context packet with such an asset's readings, observations, dates and details named, their
  *  values left out (`value_omitted`, the form the packet already uses for a value it cannot carry). */
-export const withholdFactContextValues = (packet: AssetFactContext, withheldOf: (assetId: string) => WithheldValues | undefined): AssetFactContext => ({
-  ...packet,
-  nodes: packet.nodes.map(node => {
+export const withholdFactContextValues = (packet: AssetFactContext, withheldOf: (assetId: string) => WithheldValues | undefined): AssetFactContext => {
+  // The native read receipt belongs to this exact packet. Keep it only when
+  // nothing was withheld. A redacted view must never inherit that receipt.
+  let withheld = false;
+  const nodes = packet.nodes.map(node => {
     if (node.kind !== 'field' || !['readings', 'observations', 'dates', 'attributes'].includes(node.ref.group)) return node;
     if (!withheldOf(node.ref.asset_id)) return node;
+    withheld = true;
     return { ...node, value: null, value_omitted: true as const };
-  }),
-});
+  });
+  return withheld ? { ...packet, nodes } : packet;
+};

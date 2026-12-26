@@ -335,6 +335,11 @@ const makeConn = (options: {
     savedDrafts.set(draftId, draft);
   }
   const conn = (async (method: string, payload: unknown) => {
+    if (method === 'ingredient.draft.save') {
+      payload = (payload as { commit: unknown }).commit;
+    } else if (method === 'ingredient.install') {
+      payload = (payload as { reviewed: unknown }).reviewed;
+    }
     calls.push({ method, payload });
     if (method === 'ingredient.draft.list') {
       if (options.draftListError !== undefined) throw options.draftListError;
@@ -342,7 +347,8 @@ const makeConn = (options: {
       const drafts = await (
         options.draftListResults?.[listCall] ?? options.drafts ?? []
       );
-      return { ok: true, drafts };
+      const rows = options.drafts || options.draftListResults ? drafts : Array.from(savedDrafts.keys(), draft_id => ({ draft_id }));
+      return { ok: true, drafts: rows.map(row => ({ revision: 'revision-1', ...row })) };
     }
     if (method === 'ingredient.draft.get') {
       const draftId = (payload as { draft_id?: string }).draft_id ?? '';
@@ -353,7 +359,7 @@ const makeConn = (options: {
       return {
         ok: true,
         draft: {
-          draft_id: draftId,
+          draft_id: draftId, revision: 'revision-1',
           title: stored.title,
           body: stored.body,
           created_at: 1,
@@ -400,7 +406,7 @@ const makeConn = (options: {
       };
     }
     if (method === 'ingredient.draft.delete') {
-      const draftId = (payload as { draft_id: string }).draft_id;
+      const draftId = (payload as { reviewed: { draft_id: string } }).reviewed.draft_id;
       const result = await (options.draftDelete ?? { ok: true as const, deleted: savedDrafts.has(draftId) });
       if (result.ok) savedDrafts.delete(draftId);
       return result;
@@ -427,7 +433,7 @@ const makeConn = (options: {
     return {
       ok: true,
       draft: {
-        draft_id: draftId,
+        draft_id: draftId, revision: 'revision-1',
         title,
         body,
         created_at: 1,
@@ -512,7 +518,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
       'Data fields Say which records these read or write',
     );
     expect(textOf(root)).toContain('Publish details');
-    expect(textOf(root)).toContain('Operation families 0 operations');
+    expect(textOf(root)).toContain('Operations 0 operations');
     expect(textOf(root)).not.toContain('Ungrouped 1 operation');
     expect(findByAttr(root, INGREDIENT_BUILDER_DRAFT_PICKER_ATTR)?.getAttribute('aria-label'))
       .toBe('In progress');
@@ -589,7 +595,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     expect(authoringCalls[0]!.method).toBe('ingredient.draft.save');
     expect(authoringCalls[1]).toEqual({
       method: 'ingredient.compose.decompose',
-      payload: { draft_id: 'draft-1' },
+      payload: { draft_id: 'draft-1', expected_revision: 'revision-1' },
     });
     const payload = authoringCalls[0]!.payload as {
       title: string;
@@ -2373,7 +2379,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     expect(previewCall).toEqual({
       method: 'ingredient.preview',
       payload: {
-        draft_id: 'draft-1',
+        draft_id: 'draft-1', expected_revision: 'revision-1',
         operation_key: 'contact.read',
         args: { contact_id: 'C1' },
       },
@@ -2538,7 +2544,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     // was, and focus moves on to the installed pack (across the list refresh's repaint).
     await tick();
     expect(calls.filter((call) => call.method === 'ingredient.draft.delete').map((call) => call.payload))
-      .toEqual([{ draft_id: 'draft-1' }]);
+      .toEqual([{ reviewed: { draft_id: 'draft-1', revision: 'revision-1' } }]);
     expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_STATUS_ATTR)?.textContent)
       .toBe('Installed pack hubspot-local-pack');
     expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)).toBeUndefined();
@@ -2640,13 +2646,13 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     resolveDelete({ ok: true, deleted: true });
     await tick();
 
-    // The edit is a new version: it keeps this draft, and saving it keeps it in progress.
-    expect(route.getState().draftId).toBe('draft-1');
-    expect(textOf(root)).not.toContain('It is no longer in progress in Kitchen.');
+    // The previous row is gone. The next save must create a separate draft.
+    expect(route.getState().draftId).toBeUndefined();
+    expect(route.hasUnsavedChanges()).toBe(true);
     findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
     await tick();
     expect(calls.filter((call) => call.method === 'ingredient.draft.save').at(-1)?.payload)
-      .toMatchObject({ draft_id: 'draft-1' });
+      .toMatchObject({ request_id: expect.any(String) });
   });
 
   it('keeps an installed draft in progress when the server does not remove it (D-333)', async () => {
@@ -2673,9 +2679,8 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     await tick();
 
     expect(route.getState().draftId).toBe('draft-1');
-    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_STATUS_ATTR)?.textContent)
-      .toBe('Installed pack hubspot-local-pack');
-    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)).toBeDefined();
+    expect(textOf(root)).toContain('Installed pack hubspot-local-pack');
+    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)).toBeUndefined();
   });
 
   it('drops an install completion after switching drafts', async () => {
@@ -2759,7 +2764,10 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
       '[{"type":"pack","slug":"github-pack","min_version":1}]',
     );
 
-    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)?.disabled).toBe(false);
+    findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)?.click();
+    expect(calls.some(call => call.method === 'ingredient.install')).toBe(false);
+    findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
+    await tick();
     findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)?.click();
     await tick();
 
@@ -2782,7 +2790,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
       tags: ['local', 'solo-business', 'starter'],
       dependencies: [{ type: 'pack', slug: 'github-pack', min_version: 1 }],
     });
-    expect(calls.filter((call) => call.method === 'ingredient.draft.save')).toHaveLength(1);
+    expect(calls.filter((call) => call.method === 'ingredient.draft.save')).toHaveLength(2);
   });
 
   it('round-trips and authors composition default_grants (Tier-2 Publish)', () => {
@@ -2973,7 +2981,7 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     expect(banner?.getAttribute('data-state')).toBe('invalid');
     expect(banner?.textContent).toBe('Check failed: 1 issue');
     expect(findByAttr(root, INGREDIENT_BUILDER_STATUS_ATTR)?.textContent)
-      .toBe('Check failed');
+      .toBe('Saved · Needs fixes');
     expect(findByAttr(root, INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR)?.textContent)
       .toBe('properties.email: email');
     expect(findByAttr(root, INGREDIENT_BUILDER_REVIEW_ISSUE_ATTR)?.textContent)
@@ -3542,6 +3550,87 @@ describe('pack editor polish — feedback correctness', () => {
     ],
   } as never;
 
+  it('reconciles a lost first save by its reserved id and updates only the returned revision', async () => {
+    const root = makeFakeElement('main');
+    let stored: Record<string, unknown> = {};
+    const saves: Array<{ commit: { request_id?: string; draft_id?: string; revision?: string } }> = [];
+    const reads: string[] = [];
+    const conn = (async (method: string, args: { draft_id?: string; commit: Record<string, unknown> }) => {
+      if (method === 'ingredient.draft.list') return { ok: true, drafts: stored.draft_id ? [stored] : [] };
+      if (method === 'ingredient.draft.get') {
+        reads.push(args.draft_id!);
+        return { ok: true, draft: stored };
+      }
+      if (method === 'ingredient.draft.save') {
+        saves.push(args);
+        if (!stored.draft_id) {
+          stored = { ...args.commit, draft_id: args.commit.request_id, revision: 'first' };
+          throw new Error('Reply lost');
+        }
+        stored = { ...args.commit, revision: 'second' };
+        return { ok: true, draft: stored };
+      }
+      return validDecompose();
+    }) as IngredientBuilderConn;
+    const route = bootstrapIngredientBuilderRoute({
+      root: root as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document, conn,
+    });
+    setValue(findByAttr(root, INGREDIENT_BUILDER_TITLE_ATTR), 'First title');
+    findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
+    await tick(14);
+    const id = saves[0]!.commit.request_id;
+    expect(id).toBeTruthy();
+    expect(reads).toEqual([id]);
+    expect(route.getState().draftId).toBe(id);
+    expect(route.hasUnsavedChanges()).toBe(false);
+    setValue(findByAttr(root, INGREDIENT_BUILDER_TITLE_ATTR), 'Second title');
+    findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
+    await tick();
+    expect(saves).toHaveLength(2);
+    expect(saves[1]?.commit).toMatchObject({ draft_id: id, revision: 'first', title: 'Second title' });
+    expect(saves[1]).not.toHaveProperty('body');
+  });
+
+  it('says to update a server that does not know this way to save, and keeps the pack on the page', async () => {
+    const root = makeFakeElement('main');
+    const conn = (async (method: string) => method === 'ingredient.draft.list' ? { ok: true, drafts: [] }
+      // What 26.12.14 answers to a save with a revision.
+      : { ok: false, code: 'bad_request', message: 'ingredient.draft.save: body must be an object' }) as IngredientBuilderConn;
+    const route = bootstrapIngredientBuilderRoute({
+      root: root as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document, conn,
+    });
+    setValue(findByAttr(root, INGREDIENT_BUILDER_TITLE_ATTR), 'Parcel desk');
+    findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
+    await tick();
+    expect(route.getState().status).toBe('Update your Recued server to save this pack. Keep this page open, then press Save again.');
+    expect(route.getState().title).toBe('Parcel desk');
+    expect(route.hasUnsavedChanges()).toBe(true);
+  });
+
+  it('invalidates a checked draft if another editor saves just before install', async () => {
+    const root = makeFakeElement('main');
+    const doc = makeFakeDocument();
+    const fixture = makeConn({ draftBodies: { open: { title: 'One', body: {} } } });
+    let reads = 0;
+    const conn = (async (method: string, args: unknown) => {
+      if (method === 'ingredient.draft.get' && ++reads === 2) {
+        return { ok: true, draft: { draft_id: 'open', title: 'One', revision: 'changed', body: {} } };
+      }
+      return (fixture.conn as (method: string, args: unknown) => Promise<unknown>)(method, args);
+    }) as IngredientBuilderConn;
+    const route = bootstrapIngredientBuilderRoute({
+      root: root as unknown as HTMLElement, document: doc as unknown as Document, conn, initialDraftId: 'open',
+    });
+    await tick();
+    findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)?.click();
+    await tick();
+    expect(reads).toBe(2);
+    expect(fixture.calls.map(call => call.method)).not.toContain('ingredient.install');
+    expect(route.getState().review).toBeUndefined();
+    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)).toBeUndefined();
+    expect(textOf(root)).toContain('Reopen latest');
+  });
+
   it('a focused field edit updates the topbar cues in place (no rerender)', async () => {
     const { root } = mount();
 
@@ -3752,16 +3841,21 @@ describe('pack editor polish — feedback correctness', () => {
     expect(issue?.getAttribute('data-severity')).toBe('error');
   });
 
-  it('a failed save colors the status line as an error', async () => {
-    const { root } = mount({ decompose: failedDecompose });
+  it('keeps a saved invalid draft selected and clean until the next edit', async () => {
+    const { root, route } = mount({ decompose: failedDecompose });
 
     setValue(findByAttrValue(root, INGREDIENT_BUILDER_FIELD_ATTR, 'operation'), 'contact.read');
     findByAttr(root, INGREDIENT_BUILDER_SAVE_ATTR)?.click();
     await tick();
 
     const status = findByAttr(root, INGREDIENT_BUILDER_STATUS_ATTR);
-    expect(status?.textContent).toBe('Check failed');
+    expect(route.hasUnsavedChanges()).toBe(false);
+    expect(findByAttr(root, INGREDIENT_BUILDER_DRAFT_PICKER_ATTR)?.value).toBe(route.getState().draftId);
+    expect(findByAttr(root, INGREDIENT_BUILDER_INSTALL_ATTR)).toBeUndefined();
+    expect(status?.textContent).toBe('Saved · Needs fixes');
     expect(status?.getAttribute('data-state')).toBe('error');
+    setValue(findByAttr(root, INGREDIENT_BUILDER_TITLE_ATTR), 'Edited');
+    expect(route.hasUnsavedChanges()).toBe(true);
   });
 
   it('Setup-only edits on a fresh draft count as unsaved content', () => {

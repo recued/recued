@@ -481,12 +481,13 @@ describe('D-132 P5 — renderHousekeepingEnrichmentProducerSection (reshaped)', 
     expect(html).toContain('<th>Last run</th>');
   });
 
-  it('shows the topic as the bare key (strips enrichment. prefix)', () => {
+  it('finds a job by its displayed name and keeps the original topic on its controls', () => {
     const html = renderHousekeepingEnrichmentProducerSection(
-      baseSectionProps([aiTask('enrichment.summary')]),
+      baseSectionProps([aiTask('enrichment.topic_cluster'), aiTask('enrichment.working_group')], { search: 'topic cluster' }),
     );
-    expect(html).toContain('<code>summary</code>');
-    expect(html).not.toContain('<code>enrichment.summary</code>');
+    expect(html).toContain('>Topic cluster<');
+    expect(html).toContain('data-topic="topic_cluster"');
+    expect(html).not.toContain('data-topic="working_group"');
   });
 
   it('renders the toggle button with data-action housekeeping-drawer-toggle', () => {
@@ -535,9 +536,9 @@ describe('D-132 P5 — renderHousekeepingEnrichmentProducerSection (reshaped)', 
         deterministicTask('enrichment.thread_signals'),
       ]),
     );
-    expect(html).toContain('aria-label="Run enrichment.summary now"');
+    expect(html).toContain('aria-label="Run Mail summary now"');
     expect(html).toContain(
-      'aria-label="Run enrichment.thread_signals now"',
+      'aria-label="Run Thread signals now"',
     );
   });
 

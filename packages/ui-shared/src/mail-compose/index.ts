@@ -1,6 +1,7 @@
 /** D-145 PA7 — mail-compose UI substrate barrel. */
 
 export {
+  mailComposeUnseenNotes,
   renderMailComposeDialog,
   type MailComposeDialogProps,
 } from './dialog.js';

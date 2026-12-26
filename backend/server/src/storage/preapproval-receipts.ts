@@ -62,7 +62,7 @@ export const createSqlitePreapprovalReceiptParticipant = (
         run_id: claim.run_id, recipe_id: recipe.recipe_id, gated_step_id: step.step_id,
         ingredient_slug: member.ingredient_slug, operation_id: member.op_id,
         ...(member.connection_id === null ? {} : { connection_name: member.connection_id }),
-        status: 'dispatching', status_message: 'Owner pre-approved this operation; dispatching the reviewed invocation.',
+        status: 'dispatching', status_message: 'It was approved in advance and is being done now.',
         dispatch_attempt_id: claim.attempt_id, settlement_mode: 'returned_result',
         created_at: timestamp, updated_at: timestamp, revision: 1, change_seq: clock.nextChangeSeqSync(),
         preapproval: { future_execution_ref: claim.future_execution_ref, proposal_id: grant.proposal_id,
@@ -82,8 +82,8 @@ export const createSqlitePreapprovalReceiptParticipant = (
       if (record.status !== 'dispatching') throw new Error('The pre-approval receipt was never dispatched.');
       const timestamp = now();
       const next: GatedActionRecord = { ...record, status,
-        status_message: status === 'succeeded' ? 'The reviewed operation succeeded.'
-          : status === 'failed' ? 'The reviewed operation failed.' : 'The operation outcome is uncertain; it will not be resent automatically.',
+        status_message: status === 'succeeded' ? 'It went through, as approved in advance.'
+          : status === 'failed' ? 'It was approved in advance, and it failed.' : 'Recued cannot tell whether it went through, and does not try again on its own.',
         updated_at: Math.max(timestamp, record.updated_at), terminal_at: timestamp,
         expires_at: timestamp + GATED_ACTION_TERMINAL_RETENTION_MS,
         revision: record.revision + 1, change_seq: clock.nextChangeSeqSync(),

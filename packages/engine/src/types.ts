@@ -1,4 +1,4 @@
-import type { PeerAskSpec } from '@recued/contracts';
+import type { ArgsBrief, PeerAskSpec } from '@recued/contracts';
 import type {
   Actor,
   Condition,
@@ -33,6 +33,7 @@ import type {
   OpDurationClassifier,
   RestExecutionBinding,
   ResolvedOutputSection,
+  ResolvedRecipeMeasure,
   RecordsExecutionBinding,
   RecordsExecutionCall,
   RecipeStep,
@@ -456,13 +457,15 @@ export interface ExecutionContext {
    *  closed after the catalog gate with `no_cli_executor`. */
   cliInvocationExecutor?: CliInvocationExecutor;
   /** D-221 first kernel gate for a core.records catalog operation. The
-   * namespace gate remains inside the Records store transaction. */
+   * namespace gate remains inside the Records store transaction.
+   * `'switched_off'` refuses as `false` does, and says why (2026-12-24): only the Access level chosen when the pack was
+   * installed leaves it out, and the run is the owner's, whose own switch turns it on. */
   recordsReachabilityResolver?: (
     principal: string | null,
     ingredient_id: string,
     operation_id: string,
     binding: RecordsExecutionBinding,
-  ) => boolean;
+  ) => boolean | 'switched_off';
   /** D-221 server-local dispatch after the ordinary catalog policy/approval
    * path admits. Absent means Records fails closed. */
   resourceReview?: import('@recued/contracts').ResourceReviewHooks;
@@ -694,8 +697,8 @@ export interface ExecutionContext {
    *  instead of `connectionProfileResolver` — for a catalog op whose connector
    *  binding is `cli_invocation`: may a recipe run under `principal` (the
    *  resolved full execution source → principal, see
-   *  `cliPrincipalFromExecutionSource`; this includes a server-derived owner
-   *  schedule while keeping other contract-free system work at `null` ⇒ deny)
+   *  `cliPrincipalFromExecutionSource`; this includes the run of an automation
+   *  the owner switched on, and keeps other contract-free system work at `null` ⇒ deny)
    *  reach this cli `ingredient_id`'s `operation_id`? A connection-less by-value
    *  cli pack has no connection profile to seed (the `no_connection_profile`
    *  gap), and cli is pack-only, so its authorization is a (contract × pack-op)
@@ -860,6 +863,7 @@ export interface ExecutionContext {
   /** D-410 slice 6 — the address of an AI automation case's sender, as the host keeps it sealed: what a lookup of the
    *  sender's own records is pointed at (§6). The gate asks only for a turn whose sender passed the sender check.
    *  Absent, or a throw: no lookup is read. */
+  aiAutomationBookingAllowed?: (source: ExecutionSource, at: number) => boolean;
   aiAutomationCaseSender?: (case_id: string) => string | undefined | Promise<string | undefined>;
   /** D-410 slice 11 — the case behind a run that is no case's turn: one a record an AI automation's case made started
    *  (ruling 17), followed back through records that rules' runs made in turn. Its `sender`, bare, only while the case's
@@ -1175,6 +1179,7 @@ export interface ExecutionContext {
      *  to the pre-snapshot resume path (aliases would pass through exactly
      *  as before for legacy checkpoints). */
     pii_ledgers?: PiiLedgerStoreSnapshot;
+    list_reads?: import('@recued/contracts').Checkpoint['list_reads'];
   };
 
 }
@@ -1195,6 +1200,8 @@ export interface StepLog {
   result: unknown;
   error: RecipeError | null;
   duration_ms: number;
+  /** Channels a notification missed, once per channel even inside a loop. The send itself completed. */
+  failed_channels?: readonly import('@recued/contracts').NotificationDeliveryChannel[];
   /** Per-item tally for a `foreach` step. Present only on those.
    *
    *  ⛔⛔ Why this exists. A `foreach` is continue-on-error by design: each
@@ -1227,6 +1234,8 @@ export interface StepLog {
     refused?: number;
     /** D-410 slice 1c — those refusals, by item, at most `RUN_REFUSALS_MAX`: each one's cause and record. */
     refusals?: Array<{ index: number; refusal: import('@recued/contracts').OpTermRefusal }>;
+    /** D-348 §8.7 — of `failed`, the items of a file save (`FILE_SAVING_KERNEL_OPS`) that left their file unsaved. */
+    files_unsaved?: number;
   };
 }
 
@@ -1286,6 +1295,9 @@ export interface ExecutionResult {
    *  Unlike `trigger_skipped`, work DID happen: the steps up to this one ran and
    *  their results are the answer. Absent when the run went to the end. */
   stopped?: { step_id: string; condition: string | Condition };
+  /** D-419 §5.2 — the numbers the recipe's `output.measures` gave, on a run that finished. The host hands them only to
+   *  the goal that reads one (`InternalExecuteOverrides.on_measures`), never to the run's caller. */
+  measures?: ResolvedRecipeMeasure[];
   /** D-232 § 19.3 — the receipt for an exchange this run FIRED. Present iff the
    *  run declared `output.exchange` and the fire succeeded (or was durably
    *  queued behind an owner's card, which is an acceptance too — the answer is
@@ -1361,6 +1373,8 @@ export interface ExecutionResult {
     step_state: Record<string, unknown>;
     /** Completed foreach items plus the exact paused index, when applicable. */
     foreach_progress?: ForeachCheckpointProgress;
+    /** What the held item of a foreach hands its action: `step_state` has the result of the item before it. */
+    foreach_call?: Record<string, unknown>;
     /** D-157 server-wiring — gateway-attached structured fields read
      *  off the caught `PreflightRequiredSignal`. Surfaced verbatim so
      *  the host can populate `PreflightAskContext` and the
@@ -1390,6 +1404,7 @@ export interface ExecutionResult {
     arg_shape_hash?: string;
     canonical_payload_hash?: string;
     args_preview?: Record<string, unknown>;
+    args_brief?: ArgsBrief;
     /** D-177 P5b (N.11) — the held call's open-projection pinned/varies
      *  summary, read off the caught signal. PRESENCE is the host's
      *  `grant_mode: 'open'` offer-feasibility marker (the Gateway's walk
@@ -1428,6 +1443,7 @@ export interface ExecutionResult {
      *  hydrates its run store from it. Deep-copied like `step_state` —
      *  safe to pass straight to `CheckpointStore.write`. */
     pii_ledgers?: PiiLedgerStoreSnapshot;
+    list_reads?: import('@recued/contracts').Checkpoint['list_reads'];
   };
   /** D-234 § 234.4 — THE RUN PAUSED WAITING FOR A PEER'S OWNER TO ANSWER.
    *
@@ -1462,6 +1478,7 @@ export interface ExecutionResult {
     /** Run-local PII alias ledger snapshot. The host persists this verbatim on
      * the peer checkpoint so a later answer can restore aliases safely. */
     pii_ledgers?: PiiLedgerStoreSnapshot;
+    list_reads?: import('@recued/contracts').Checkpoint['list_reads'];
   } & (
     | {
         /** The conversation id the answer will correlate on. Deterministic, minted

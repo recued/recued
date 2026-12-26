@@ -9,19 +9,24 @@
  *      alias→call→restore round-trip handles everything (single AND batch
  *      mode); downstream steps see real values — fully transparent.
  *
- *   2. BRACKET SYNTHESIS for the plan's gaps that carry an IDENTIFIER-kind
- *      leak: insert the `pii-protect` / `pii-restore` bracket the author
- *      would have written (§ 7: "auto-injects the bracket"). Per tainted
- *      source ref: one `pii-protect` step before the ai-step over exactly
- *      the value the payload reads, the payload refs rewritten into its
- *      `.aliased` output, then one chained `pii-restore` per protect after
- *      the ai-step, and every DOWNSTREAM reference to the ai-step rewired to
- *      the final restore's `.restored` — so later steps observe the same
- *      values they would have seen without the bracket (zero-failure-restore
+ *   2. BRACKET SYNTHESIS for the plan's gaps: insert the `pii-protect` /
+ *      `pii-restore` bracket the author would have written (§ 7: "auto-injects
+ *      the bracket"). One `pii-protect` step before the ai-step over every
+ *      tainted value its payload reads, each under a name of its own; the
+ *      payload refs rewritten into its `.aliased` output; one `pii-restore`
+ *      after the ai-step, and every DOWNSTREAM reference to the ai-step
+ *      rewired to its `.restored` — so later steps observe the same values
+ *      they would have seen without the bracket (zero-failure-restore
  *      invariant; restore passes unknown values through verbatim).
  *
+ * What hides a value depends on what it is (`piiTagsFor`). A value that is a
+ * name, an address, a number is replaced whole. A text with one in it is looked
+ * through instead (`content`), or a line made of a sender and a subject would
+ * reach the AI as one stand-in, with nothing left to read. What to look for in
+ * it is `known`: every name the steps so far have read (`finding.told`).
+ *
  * CONTENT-only findings are bracketed too (owner ruling, 2026-10-05): a
- * `content` tag hides the identifiers seeded by the same protect step's tags
+ * `content` tag hides the identifiers told by the same protect step's tags
  * plus — on a server — the warehouse's known contacts and every email in the
  * text (D-316 amendment), so it is no longer decorative. Such a bracket is
  * kept only if it covers EVERY content path the step receives — claiming
@@ -33,7 +38,10 @@
  *     trace re-runs; the bracket is kept only if the target finding's
  *     uncovered identifier set is now empty AND no other finding's verdict
  *     regressed AND no new flow opacity appeared — otherwise it rolls back
- *     and the finding lands in `residual`;
+ *     and the finding lands in `residual`. What no protection around the step
+ *     can get to (`isBeyondHiding`: a name that is the name of a field, or part
+ *     of a longer word) may be left, and `AppliedPiiBracket.left` says so: half
+ *     the names hidden and the owner told is better than none hidden;
  *   - a final `parseRecipe` gate: if the rewritten recipe carries more
  *     error-severity issues than the original, every bracket rolls back
  *     (injections are re-checked alone, then dropped too if still failing);
@@ -51,16 +59,19 @@
  * verdicts, an empty plan, and `changed: false`.
  *
  * Degrade-to-flag boundaries (each lands in `residual` with an outcome):
- *   - whole-value scalar taint (`{{step.contact_name}}` — the structure was
- *     collapsed upstream; a tag has no path to walk) → `no_bracketable_source`;
- *   - taint across an INTERIOR `[]` boundary of one source (a list nested
- *     inside the selected object; the runtime tag walk crosses at most the
- *     TOP-level list) → `no_bracketable_source`;
+ *   - an ai-step in a loop that reads what would be hidden in an entry for
+ *     something else too, a condition say → `no_bracketable_source`. Else the
+ *     list it goes through is what the protect step holds;
+ *   - nothing in it but what is beyond hiding: the KEYS of what a step gave
+ *     (`group_by` a sender, with no `aggregate`), a first and a last name put
+ *     into one text with nothing between → `out_of_reach`;
  *   - ai-step outside the sequential `steps` array (prefetch/trigger phases
  *     don't guarantee in-array ordering) → `unsupported_position`;
  *   - a `{{context.recipe.<ai_step>}}` prior-run continuity reference
  *     anywhere in the recipe (the engine snapshots the RAW step output —
- *     aliased text whose ledger dies with the run) → `continuity_reference`;
+ *     aliased text whose ledger dies with the run), or a later step that takes
+ *     every result at once (`{{step}}`), this raw one among them →
+ *     `continuity_reference`;
  *   - the ai-step's own `fail_on` reading its own output (it evaluates
  *     BEFORE the restore step) → `self_referential_fail_on`; the same for its
  *     own `stop_when` → `self_referential_stop_when`.
@@ -79,9 +90,11 @@
  */
 
 import {
-  ENTITY_FIELD_PRIVACY_KINDS,
-  PII_LIST_SEGMENT,
   deriveAutoPiiFieldInjections,
+  isBeyondHiding,
+  isOfItem,
+  piiTagsFor,
+  refsIn,
   tracePiiFlow,
 } from '@recued/contracts';
 import type {
@@ -96,19 +109,13 @@ import type {
 } from '@recued/contracts';
 import { parseRecipe } from './parse.js';
 
-/** Not in the contracts barrel yet (shared-file discipline) — indexed off the
- *  exported finding shape instead. */
-type PiiEgressSource = PiiEgressFinding['sources'][number];
-
 /* ──────────────── Result shapes ──────────────── */
 
-/** One synthesized protect step: which upstream value it wraps and which
- *  paths it tags (paths are item-relative when the value is a list). */
+/** One value of the payload that the protect step holds. */
 export interface AppliedPiiBracketSource {
-  /** The payload ref the protect wraps (`step.contacts_raw`). */
+  /** The payload ref (`step.contacts_raw`). */
   ref: string;
-  protect_step_id: string;
-  /** Tag path → kind, exactly as written into the protect step's `fields`. */
+  /** Path in that value → kind, `''` being the value itself. */
   fields: Readonly<Record<string, EntityFieldPrivacy>>;
 }
 
@@ -117,18 +124,27 @@ export interface AppliedPiiBracket {
   step_id: string;
   slug: string;
   sources: readonly AppliedPiiBracketSource[];
-  /** The chained restore steps (last one is what downstream refs read). */
-  restore_step_ids: readonly string[];
+  /** The steps whose names, addresses and numbers are looked for in the texts among `sources`. */
+  told: readonly string[];
+  /** Where one may still reach the AI: the places beyond hiding (`isBeyondHiding`). */
+  left: PiiEgressFinding['uncovered'];
+  protect_step_id: string;
+  /** What downstream refs read. */
+  restore_step_id: string;
 }
 
 export type AutoPiiResidualOutcome =
-  /** No payload source ref offers a runtime-walkable tag set (scalar
-   *  collapse, interior `[]` crossing, `item.*`-only sources). */
+  /** Nothing to wrap: the payload reads the entry of the step's own loop, and
+   *  so does something else of the step (`PiiEgressFinding.loop`). */
   | 'no_bracketable_source'
+  /** All there is to hide is beyond hiding: the name of a field, or part of a
+   *  longer word (`isBeyondHiding`). */
+  | 'out_of_reach'
   /** The ai-step is not in the sequential `steps` array. */
   | 'unsupported_position'
   /** A `{{context.recipe.<step>}}` continuity ref reads this ai-step's
-   *  prior-run output — bracketing would persist un-restorable aliases. */
+   *  prior-run output — bracketing would persist un-restorable aliases. Or a
+   *  later step takes every result at once (`{{step}}`), this one's among them. */
   | 'continuity_reference'
   /** The ai-step's own `fail_on` reads its own output — that condition
    *  evaluates BEFORE the synthesized restore, so it would observe aliased
@@ -174,6 +190,10 @@ type Rec = Record<string, unknown>;
 const asRecord = (v: unknown): Rec | null =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Rec) : null;
 
+/** What an ai-step sends: its `input`, or the `args` of a `core.ai.*` step. A run gets here with the second made the first; what
+ *  an install or a save tells is made from the recipe as it is written. */
+const payloadOf = (step: Rec): Rec | null => asRecord(step.input) ?? asRecord(step.args);
+
 /** Recipes are JSON documents — a JSON round-trip is a faithful deep clone
  *  and preserves key order (determinism). */
 const deepClone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -190,9 +210,10 @@ const VERDICT_RANK: Record<PiiEgressVerdict, number> = {
 const hasIdentifierLeak = (f: PiiEgressFinding): boolean =>
   f.uncovered.some((u) => u.kinds.some((k) => k !== 'content'));
 
-const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** What a protection around the step could hide and does not. */
+const stillToHide = (f: PiiEgressFinding): PiiEgressFinding['uncovered'] => f.uncovered.filter((u) => !isBeyondHiding(u.path));
 
-const LIST_LEAD = `${PII_LIST_SEGMENT}.`;
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The exact-ref pattern the engine's resolver matches: `{{ref}}` /
  *  `{{ref:format}}` with optional padding. Capture keeps the format hint. */
@@ -271,103 +292,13 @@ const findStep = (
   return null;
 };
 
-/** Identifier-first kind for a tag path (mirrors the plan derivation). */
-const pickKind = (kinds: readonly EntityFieldPrivacy[]): EntityFieldPrivacy =>
-  ENTITY_FIELD_PRIVACY_KINDS.find((k) => k !== 'content' && kinds.includes(k))
-  ?? 'content';
+/** Tags as `pii-protect` takes them, always in the same order. */
+const tagList = (tags: Readonly<Record<string, EntityFieldPrivacy>>): Array<{ path: string; kind: EntityFieldPrivacy }> =>
+  Object.entries(tags).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([path, kind]) => ({ path, kind }));
 
-interface QualifiedSource {
-  ref: string;
-  input_keys: string[];
-  /** Tag path → kind for the protect step (item-relative for lists). */
-  fields: Record<string, EntityFieldPrivacy>;
-}
-
-/**
- * Decide whether one source ref's taint can be FULLY covered by a single
- * protect step over exactly that ref, and derive its tag set.
- *
- * Runtime reality the shape rules mirror (pii-transforms + pii-alias):
- *   - a top-level ARRAY runs `aliasFieldsBatch` — tag paths are
- *     item-relative, so a profile whose identifier entries all sit under ONE
- *     leading `[].` qualifies with the lead stripped;
- *   - an OBJECT runs `aliasFields` — tag paths walk `getAtPath` exactly and
- *     never cross a `[]` boundary;
- *   - a whole-value entry (`''`) is a scalar/smeared string — no path to tag;
- *   - content paths that fit the same shape ride along; content paths that
- *     don't fit are dropped here, and the verification gate decides whether
- *     what remains covers the step;
- *   - a CONTENT-ONLY source (no identifier entries) is tagged by the same
- *     shape rules over its content paths (D-316 amendment: a `content` tag
- *     hides the server's known contacts and every email).
- */
-const qualifySource = (sources: readonly PiiEgressSource[]): QualifiedSource | null => {
-  const first = sources[0];
-  if (first === undefined) return null;
-  const ref = first.ref;
-  if (!ref.startsWith('step.')) return null; // item./config. — nothing to wrap
-  // Union the profile across (input_key, ref) entries — refTaint is
-  // deterministic so they agree; the union is belt-and-braces.
-  const merged = new Map<string, Set<EntityFieldPrivacy>>();
-  for (const s of sources) {
-    for (const [p, kinds] of Object.entries(s.profile)) {
-      let into = merged.get(p);
-      if (!into) {
-        into = new Set();
-        merged.set(p, into);
-      }
-      for (const k of kinds) into.add(k);
-    }
-  }
-  const identifierPaths = [...merged].filter(([, k]) => [...k].some((x) => x !== 'content'));
-  // The identifier entries set the shape (list vs object); a content-only
-  // source takes it from its content entries.
-  const shapePaths = identifierPaths.length > 0 ? identifierPaths : [...merged];
-  const isListPath = (p: string): boolean => p.startsWith(LIST_LEAD);
-  const listMode = shapePaths.length > 0 && shapePaths.every(([p]) => isListPath(p));
-  const tagPathOf = (p: string): string | null => {
-    const rel = listMode && isListPath(p) ? p.slice(LIST_LEAD.length) : p;
-    if (rel === '' || rel === PII_LIST_SEGMENT) return null;
-    if (listMode !== isListPath(p)) return null; // mixed shape — can't be both
-    if (rel.split('.').includes(PII_LIST_SEGMENT)) return null; // interior list
-    return rel;
-  };
-  const fields: Record<string, EntityFieldPrivacy> = {};
-  for (const [p, kinds] of identifierPaths) {
-    const tag = tagPathOf(p);
-    if (tag === null) return null; // an uncoverable identifier path → all-or-nothing
-    fields[tag] = pickKind([...kinds]);
-  }
-  // Content paths ride along when they fit the same shape.
-  for (const [p, kinds] of merged) {
-    if ([...kinds].some((x) => x !== 'content')) continue;
-    const tag = tagPathOf(p);
-    if (tag !== null && fields[tag] === undefined) fields[tag] = 'content';
-  }
-  if (Object.keys(fields).length === 0) return null; // nothing this shape can tag
-  return { ref, input_keys: [...new Set(sources.map((s) => s.input_key))], fields };
-};
-
-/** A `{{context.recipe.<aiId>…}}` prior-run continuity ref anywhere in the
- *  recipe — the engine snapshots the RAW (aliased) step output at run end,
- *  and the alias ledger dies with the run. Token-boundary safe. */
-const hasContinuityRef = (recipe: Rec, aiId: string): boolean =>
-  new RegExp(`\\{\\{\\s*context\\.recipe\\.${escapeRegExp(aiId)}[.:\\s}]`).test(
-    JSON.stringify(recipe),
-  );
-
-/** The ai-step's own `fail_on` / `stop_when` referencing its own output
- *  (`{{step.<self>…}}`, string or object condition form) — both run BEFORE the
- *  restore step, so under a bracket they would see aliased echoes. */
-const hasSelfReferentialCondition = (
-  aiStep: Rec,
-  aiId: string,
-  field: 'fail_on' | 'stop_when',
-): boolean =>
-  aiStep[field] !== undefined
-  && new RegExp(`\\{\\{\\s*step\\.${escapeRegExp(aiId)}[.:\\s}]`).test(
-    JSON.stringify(aiStep[field]),
-  );
+/** Whether something reads what a step gives, by its own name or with everything else in the store it stands in. */
+const reads = (value: unknown, ...name: readonly string[]): boolean =>
+  refsIn(value).some(({ ns, path }) => [ns, ...(path === '' ? [] : path.split('.'))].every((seg, i) => name[i] === undefined || seg === name[i]));
 
 /** Bare `step.<aiId>[.path]` rewiring for output section sources — the one
  *  recipe surface that holds step paths WITHOUT mustache braces (the engine
@@ -392,8 +323,8 @@ const rewireBareSources = (output: unknown, aiId: string, restoredRef: string): 
   return walk(output);
 };
 
-/** Verification gate: target finding fully identifier-covered, nobody else
- *  regressed, no new flow opacity. */
+/** Verification gate: every identifier of the target finding covered that can
+ *  be, nobody else regressed, no new flow opacity. */
 const verifyBracket = (
   prev: RecipePiiTrace,
   next: RecipePiiTrace,
@@ -401,10 +332,10 @@ const verifyBracket = (
   contentOnly: boolean,
 ): boolean => {
   const target = next.findings.find((f) => f.step_id === targetStepId);
-  if (!target || hasIdentifierLeak(target) || target.untraced) return false;
+  if (!target || stillToHide(target).some((u) => u.kinds.some((k) => k !== 'content')) || target.untraced) return false;
   // A content-only bracket has nothing else to show for itself: it must cover
   // every content path, or the summary would call a half-tagged body protected.
-  if (contentOnly && target.uncovered.length > 0) return false;
+  if (contentOnly && stillToHide(target).length > 0) return false;
   if (next.untraced_steps.length > prev.untraced_steps.length) return false;
   for (const nf of next.findings) {
     if (nf.step_id === targetStepId) continue;
@@ -447,7 +378,7 @@ export const applyAutoPiiProtection = (
   // ── 1. llm.pii_fields injections (executor-internal, position-free) ──
   for (const inj of plan.injections) {
     const loc = findStep(work, inj.step_id);
-    const inputRec = loc ? asRecord(loc.step.input) : null;
+    const inputRec = loc ? payloadOf(loc.step) : null;
     if (!loc || !inputRec) continue; // malformed — trace already trusted input
     const existing = inputRec['llm.pii_fields'];
     const authored = asRecord(existing);
@@ -470,7 +401,8 @@ export const applyAutoPiiProtection = (
   let currentTrace = injections.length > 0 ? tracePiiFlow(work, classifier) : trace;
 
   for (const gap of plan.gaps) {
-    const finding = trace.findings.find((f) => f.step_id === gap.step_id);
+    // Of the recipe as it is now: a bracket before this one moves what this step reads to its restored view.
+    const finding = currentTrace.findings.find((f) => f.step_id === gap.step_id);
     if (!finding) continue;
     const fail = (outcome: AutoPiiResidualOutcome): void => {
       residual.push({ step_id: gap.step_id, slug: gap.slug, gap_reason: gap.reason, outcome });
@@ -488,96 +420,72 @@ export const applyAutoPiiProtection = (
       fail('unsupported_position');
       continue;
     }
-    if (hasContinuityRef(work, gap.step_id)) {
+    const later = [...(work.steps as unknown[]).slice(loc.index + 1), work.output];
+    if (reads(work, 'context', 'recipe', gap.step_id) || refsIn(later).some(({ ns, path }) => ns === 'step' && path === '')) {
       fail('continuity_reference');
       continue;
     }
-    if (hasSelfReferentialCondition(loc.step, gap.step_id, 'fail_on')) {
+    if (reads(loc.step.fail_on, 'step', gap.step_id)) {
       fail('self_referential_fail_on');
       continue;
     }
-    if (hasSelfReferentialCondition(loc.step, gap.step_id, 'stop_when')) {
+    if (reads(loc.step.stop_when, 'step', gap.step_id)) {
       fail('self_referential_stop_when');
       continue;
     }
 
-    // Group sources by ref (one protect per upstream value).
-    const byRef = new Map<string, PiiEgressSource[]>();
-    for (const s of finding.sources) {
-      const list = byRef.get(s.ref);
-      if (list) list.push(s);
-      else byRef.set(s.ref, [s]);
-    }
-    const qualified: QualifiedSource[] = [];
-    for (const group of byRef.values()) {
-      const q = qualifySource(group);
-      if (q) qualified.push(q);
-    }
-    if (qualified.length === 0) {
+    // Each value of the payload once, however often it is read. For what it reads of the entry of its own loop, the list.
+    const { loop } = finding, ofSteps = finding.sources.filter(({ ref }) => !isOfItem(ref));
+    if (finding.sources.length === 0 || (ofSteps.length < finding.sources.length && loop === undefined)) {
       fail('no_bracketable_source');
       continue;
     }
+    const byRef = new Map([...ofSteps, ...(loop ? [loop] : [])].map(({ ref, profile }) => [ref, profile]));
 
     // ── Candidate rewrite on a clone of the working recipe ──
     const candidate = deepClone(work);
-    const candLoc = findStep(candidate, gap.step_id);
-    if (!candLoc || candLoc.where !== 'steps') continue;
     const steps = candidate.steps as unknown[];
-    const taken = allStepIds(candidate);
-    const aiStep = candLoc.step;
-    const aiInput = asRecord(aiStep.input);
+    const aiStep = steps[loc.index] as Rec;
+    const aiInput = payloadOf(aiStep);
     if (!aiInput) {
       fail('no_bracketable_source');
       continue;
     }
+    const taken = allStepIds(candidate);
+    const pid = mintId(`${gap.step_id}_pii_protect`, taken);
+    const rid = mintId(`${gap.step_id}_pii_restore`, taken);
 
-    const appliedSources: AppliedPiiBracketSource[] = [];
-    const protectSteps: Rec[] = [];
-    for (const q of qualified) {
-      const pid = mintId(`${gap.step_id}_pii_protect`, taken);
-      protectSteps.push({
-        id: pid,
-        transform: 'pii-protect',
-        data: `{{${q.ref}}}`,
-        fields: Object.entries(q.fields)
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          .map(([path, kind]) => ({ path, kind })),
-      });
-      // Rewrite the tainted ref inside the payload keys it was seen under.
-      const re = refPattern(q.ref);
-      for (const key of q.input_keys) {
-        if (aiInput[key] !== undefined) {
-          aiInput[key] = rewriteRef(aiInput[key], re, `step.${pid}.aliased`);
-        }
+    const names = new Set<string>();
+    const data: Rec = {};
+    let tags: Record<string, EntityFieldPrivacy> = {};
+    for (const [ref, profile] of byRef) {
+      const name = mintId(ref.replace(/^step\./, '').replace(/\W+/g, '_'), names);
+      data[name] = `{{${ref}}}`;
+      tags = { ...tags, ...piiTagsFor(name, profile) };
+      for (const key of new Set(ofSteps.filter((s) => s.ref === ref).map((s) => s.input_key))) {
+        aiInput[key] = rewriteRef(aiInput[key], refPattern(ref), `step.${pid}.aliased.${name}`);
       }
-      appliedSources.push({ ref: q.ref, protect_step_id: pid, fields: q.fields });
+      if (ref === loop?.ref) aiStep.foreach = `{{step.${pid}.aliased.${name}}}`;
     }
-    steps.splice(candLoc.index, 0, ...protectSteps);
-
-    // Chained restores: ai output → restore(p1) → restore(p2) → …
-    const restoreIds: string[] = [];
-    let restoreData = `{{step.${gap.step_id}}}`;
-    const restoreSteps: Rec[] = [];
-    for (const src of appliedSources) {
-      const rid = mintId(`${gap.step_id}_pii_restore`, taken);
-      restoreSteps.push({
-        id: rid,
-        transform: 'pii-restore',
-        data: restoreData,
-        ledger_handle: `{{step.${src.protect_step_id}.ledger_handle}}`,
-      });
-      restoreData = `{{step.${rid}.restored}}`;
-      restoreIds.push(rid);
-    }
-    const aiIndex = candLoc.index + protectSteps.length;
-    steps.splice(aiIndex + 1, 0, ...restoreSteps);
+    const told = Object.keys(finding.told);
+    steps.splice(loc.index + 1, 0, {
+      id: rid, transform: 'pii-restore', data: `{{step.${gap.step_id}}}`, ledger_handle: `{{step.${pid}.ledger_handle}}`,
+    });
+    steps.splice(loc.index, 0, {
+      id: pid,
+      transform: 'pii-protect',
+      data,
+      fields: tagList(tags),
+      ...(told.length > 0 ? { known: {
+        data: Object.fromEntries(told.map((id) => [id, `{{step.${id}}}`])),
+        fields: tagList(Object.assign({}, ...told.map((id) => piiTagsFor(id, finding.told[id]!)))),
+      } } : {}),
+    });
 
     // Rewire downstream consumers (later steps + every non-step top-level
-    // field) onto the final restore's view.
-    const lastRestore = restoreIds[restoreIds.length - 1] as string;
-    const restoredRef = `step.${lastRestore}.restored`;
-    const firstDownstream = aiIndex + 1 + restoreSteps.length;
-    for (let i = firstDownstream; i < steps.length; i++) {
+    // field) onto the restored view.
+    const restoredRef = `step.${rid}.restored`;
+    for (let i = loc.index + 3; i < steps.length; i++) {
       steps[i] = rewireStepRef(steps[i], gap.step_id, restoredRef);
     }
     for (const [key, value] of Object.entries(candidate)) {
@@ -595,13 +503,21 @@ export const applyAutoPiiProtection = (
       fail('verification_failed');
       continue;
     }
+    const left = nextTrace.findings.find((f) => f.step_id === gap.step_id)!.uncovered;
+    if (JSON.stringify(left) === JSON.stringify(finding.uncovered)) {
+      fail('out_of_reach');
+      continue;
+    }
     Object.assign(work, candidate);
     currentTrace = nextTrace;
     brackets.push({
       step_id: gap.step_id,
       slug: gap.slug,
-      sources: appliedSources,
-      restore_step_ids: restoreIds,
+      sources: [...byRef].map(([ref, profile]) => ({ ref, fields: piiTagsFor('', profile) })),
+      told,
+      left,
+      protect_step_id: pid,
+      restore_step_id: rid,
     });
   }
 
@@ -616,7 +532,7 @@ export const applyAutoPiiProtection = (
       const fallback = deepClone(rec);
       for (const inj of injections) {
         const loc = findStep(fallback, inj.step_id);
-        const inputRec = loc ? asRecord(loc.step.input) : null;
+        const inputRec = loc ? payloadOf(loc.step) : null;
         if (!loc || !inputRec) continue;
         const authored = asRecord(inputRec['llm.pii_fields']);
         inputRec['llm.pii_fields'] = { ...inj.fields, ...(authored ?? {}) };

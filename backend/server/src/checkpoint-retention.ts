@@ -67,6 +67,7 @@ import { preflightAskHoldsCheckpoint } from '@recued/gateway';
 import { browserTrials } from './bridges/browser-trials.js';
 import type { GatedActionRecord, GatedActionStore } from './gated-action-store.js';
 import type { McpActionStore } from './mcp-action-store.js';
+import type { OwnerCheckPersonAskStore } from './storage/owner-check-person-store.js';
 import { runAsklessCheckpointDecision } from './checkpoint-decisions.js';
 import { carriedFromPausedRun } from './execution/paused-run-carry.js';
 import { stageApprovalRecovery } from './approval-recovery.js';
@@ -77,7 +78,8 @@ import { stageApprovalRecovery } from './approval-recovery.js';
  *  knob: garbage rows are unconsumable regardless of approval policy. */
 export const GARBAGE_GRACE_MS = 24 * 3_600_000;
 
-/** D-410 ruling 22 — a colleague's hold older than the longest a check may wait, and a day: its ask was lost. */
+/** D-410 ruling 22 — a colleague's hold older than the longest a check may wait, and a day: its ask was lost, unless the
+ *  colleague wrote back, whose ask waits with no time limit (`CheckpointRetentionDeps.colleagueAsks`). */
 export const COLLEAGUE_HOLD_OUTLIVED_MS = OWNER_CHECK_PERSON_HOURS_MAX * 3_600_000 + GARBAGE_GRACE_MS;
 
 /** D-410 slice 10 — a hold for its time (Notify first) older than the longest an item waits, and a day: its item was
@@ -149,7 +151,10 @@ export interface CheckpointRetentionDeps {
   config: () => CheckpointRetentionConfig;
   /** Optional observer after a stale awaiting-approval run is durably retired.
    * Used by additive learners that had deferred closure while the run was held. */
-  onExpired?: (terminalEntry: AuditEntry) => Promise<void> | void;
+  onExpired?: (terminalEntry: AuditEntry, checkpoint: Checkpoint) => Promise<void> | void;
+  /** 2026-12-25 — the asks a colleague's holds wait on: one still open is no lost ask, however old its hold. Absent: a
+   *  hold is told by its age alone. */
+  colleagueAsks?: Pick<OwnerCheckPersonAskStore, 'waitingFor'>;
   /** D-329 — the AI app's view of a raw-op hold (`recued_actionStatus`). An expiry settles it
    *  `cancelled`: without this it stayed `awaiting_approval` until a status read found no
    *  checkpoint and reported `in_doubt`, "the side effect may have occurred", for a call that
@@ -404,6 +409,8 @@ export const createCheckpointRetention = (
       if (checkpoint.raw_op?.waiting_for === 'colleague') {
         if (age < COLLEAGUE_HOLD_OUTLIVED_MS) continue;
         try {
+          // The colleague wrote back, so their ask has no time limit: it still waits for this hold.
+          if (deps.colleagueAsks?.waitingFor(checkpoint.run_id)?.checkpoint_id === checkpoint.checkpoint_id) continue;
           await deps.checkpointStore.delete(checkpoint.checkpoint_id);
           result.expired++;
         } catch (e) {
@@ -568,7 +575,7 @@ export const createCheckpointRetention = (
           const expiry = {
             status: 'cancelled' as const,
             status_message:
-              'The pending raw operation approval expired before it was answered. Re-run the operation to try again.',
+              'Nobody answered in time, so nothing was done. Start it again if it is still wanted.',
             result: {
               code: 'RECIPE_APPROVAL_TIMEOUT',
               checkpoint_id: checkpoint.checkpoint_id,
@@ -593,7 +600,7 @@ export const createCheckpointRetention = (
           // Before the checkpoint goes, while a failure here still retries the row.
           await deps.mcpActionStore?.finish(checkpoint.run_id, {
             status: 'cancelled',
-            status_message: 'The approval expired before anyone answered it; nothing ran.',
+            status_message: 'Nobody answered in time, so nothing was done.',
             result: { status: 'cancelled', code: 'RECIPE_APPROVAL_TIMEOUT', expired: true,
               message: 'The owner did not answer the approval in time, so the call was not run. Ask again to try again.' },
           });
@@ -654,7 +661,7 @@ export const createCheckpointRetention = (
                 await deps.checkpointStore.delete(checkpoint.checkpoint_id);
                 recordRecipeExpiry(checkpoint.run_id, priorTimeout);
                 try {
-                  await deps.onExpired?.(anchor);
+                  await deps.onExpired?.(anchor, checkpoint);
                 } catch {
                   // The expiry is already durable. Advisory observers do not own
                   // receipt/checkpoint convergence.
@@ -844,7 +851,7 @@ export const createCheckpointRetention = (
             // D-402 slice C (§8.3) — a trial that expired at its hold: its saved test hears it ended.
             if (checkpoint.trial === true) browserTrials.endedAtHold(checkpoint.run_id);
             try {
-              await deps.onExpired?.(terminalEntry);
+              await deps.onExpired?.(terminalEntry, checkpoint);
             } catch {
               // The expiry is already durable. An advisory observer cannot turn it
               // back into a failed prune or resurrect the checkpoint.

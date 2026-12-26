@@ -1070,7 +1070,12 @@ export interface OwnerCheckPersonWait {
   readonly from: readonly string[];
   readonly details: readonly OwnerCheckPersonActionRow[];
   readonly asked_at: number;
+  /** When no reply refuses the action. It ends nothing once one of them wrote back (`wrote_back_at`). */
   readonly expires_at: number;
+  /** 2026-12-25 — when one of them first wrote back something other than an answer: a question is no silence, so the wait
+   *  has no time limit since. One of them answers, or the owner stops waiting. An automatic reply (out of office) is no
+   *  word of theirs, and leaves the time limit as it was. */
+  readonly wrote_back_at?: number;
   /** Whom it has been emailed to, and why the last try failed, when it did. */
   readonly delivered: readonly string[];
   readonly delivery_error?: string;
@@ -1084,7 +1089,8 @@ export interface OwnerCheckPersonWait {
 }
 
 /** D-410 ruling 22, slice 1c — the least time between two emails of one ask to its colleagues: its first, or the owner's
- *  last reminder. Sooner, a reminder would only bury the first. */
+ *  last reminder. Sooner, a reminder would only bury the first, unless they wrote back since (2026-12-25): then it goes on
+ *  with them, at once. */
 export const OWNER_CHECK_PERSON_REMIND_AFTER_MS = 3_600_000;
 
 /** D-410 ruling 22, slice 1c — what reminding a colleague did. It never answers for them. */

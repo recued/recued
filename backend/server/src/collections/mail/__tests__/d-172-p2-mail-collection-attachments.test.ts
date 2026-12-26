@@ -213,6 +213,22 @@ describe('D-172 P2 — MailCollection.send resolves attachment refs to bytes', (
     expect(sent.attachments?.map((x) => x.filename)).toEqual(['a.txt', 'b.txt']);
   });
 
+  // A phone calls every picture `image.jpg`: a mail program that saves them all keeps one.
+  it('files that share a name leave with a number, and the audit names them as sent', async () => {
+    const h = withHarness();
+    const refs = [];
+    for (const [i, name] of ['image.jpg', 'Image.jpg', 'image (2).jpg', 'notes', 'notes'].entries()) {
+      refs.push(await h.ingestFile(Buffer.from(`bytes ${String(i)}`), name, 'image/jpeg', `s-${String(i)}`));
+    }
+    await h.collection.send({ ...baseInput, attachments: refs });
+    const names = ['image.jpg', 'Image (2).jpg', 'image (2) (2).jpg', 'notes', 'notes (2)'];
+    const sent = h.stub.sendCalls[0]!.attachments!;
+    expect(sent.map((x) => x.filename)).toEqual(names);
+    expect(sent.map((x) => Buffer.from(x.bytes_b64, 'base64').toString())).toEqual(names.map((_, i) => `bytes ${String(i)}`));
+    const audit = h.auditRows.find((row) => row.action === 'mail_send')!;
+    expect((JSON.parse(audit.detail!) as { attachments: Array<{ filename: string }> }).attachments.map((x) => x.filename)).toEqual(names);
+  });
+
   it('no attachments field → provider.send receives no attachments (legacy shape unchanged)', async () => {
     const h = withHarness();
     await h.collection.send(baseInput);

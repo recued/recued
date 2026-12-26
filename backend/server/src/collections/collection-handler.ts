@@ -1,5 +1,5 @@
 import { getMailMessageAttachments, mailAttachmentVersion, mailConversationAttachments } from './mail/message-attachments.js';
-import { MailHistoryError, parseMailHistoryRequest, setMailHistoryFrom } from './mail/history.js';
+import { addMailSentFolder, MailHistoryError, parseMailHistoryRequest, setMailHistoryFrom } from './mail/history.js';
 import { KeepFromError } from '../storage/copies-purge.js';
 /** Phase D (D-106) — `collection.*` rpc handlers.
  *
@@ -59,6 +59,7 @@ import type { WsClient } from '../ws-server.js';
 import type { CollectionRegistry } from './registry.js';
 import type { Collection } from './types.js';
 import type { CalendarCollection } from './calendar/calendar-collection.js';
+import type { CalendarDispatcherDeps } from './calendar/calendar-dispatcher.js';
 import type { FileMetaStore } from '../storage/file-meta-store.js';
 import type { FileSourceSyncStateStore } from '../storage/file-source-sync-state.js';
 import { createFileViewResolverFromRegistry } from '../file-view-resolver.js';
@@ -157,6 +158,8 @@ export interface CollectionHandlerDeps {
    *  `not_configured` when absent. */
   calendarEnroll?: CalendarEnrollDeps;
   calendarEventCreations?: CalendarEventCreationStore;
+  /** Recued's usual alert before an event (`CalendarDispatcherDeps.usualAlertMinutes`). */
+  usualCalendarAlertMinutes?: CalendarDispatcherDeps['usualAlertMinutes'];
   calendarTimeBlocks?: CalendarTimeBlocks;
   readTaskForCalendar?: (id: string) => import('@recued/contracts').Task | null;
   readBookingsForCalendar?: import('../storage/work-entity-store.js').WorkEntityStore['listConfirmedBookingOverlaps'];
@@ -663,9 +666,10 @@ export const handleMirrorSearch = async (
       deps.fileSourceSyncState,
     );
     for (const v of resolver.searchFileViews(query, limit)) {
-      // label = filename (both postures carry it); sublabel = the remote path
-      // (CAS rows have none → omitted).
-      push(v.record_id, v.filename || fileBasename(v.path ?? '') || '(file)', v.path);
+      // label = filename (both postures carry it); sublabel = the remote path.
+      // A stored file has none: one Recued made says so, since it often has the
+      // name of the file it was made from (a photo cleaned for a customer).
+      push(v.record_id, v.filename || fileBasename(v.path ?? '') || '(file)', v.path ?? (v.origin === 'tool_output' ? 'Made by Recued' : undefined));
     }
   } else {
     // mail — generic FTS over from / to / cc / subject / body.
@@ -853,7 +857,7 @@ export const handleCollectionMailSend = async (
    *  seam that KNOWS its recipient is sealed visitor PII passes this, and the
    *  rpc path never passes it at all. ⇒ [[separate_authorization_axes]] */
   internal?: { readonly redact_audit_recipients?: boolean; readonly before_dispatch?: () => void;
-    readonly recheck_before_provider_dispatch?: true; readonly self_addressed?: boolean },
+    readonly recheck_before_provider_dispatch?: true; readonly self_addressed?: boolean; readonly withhold?: string },
 ): Promise<{
   source_id: string;
   message_id: string;
@@ -904,6 +908,7 @@ export const handleCollectionMailSend = async (
     ...(internal?.before_dispatch ? { before_dispatch: internal.before_dispatch,
       ...(internal.recheck_before_provider_dispatch && { recheck_before_provider_dispatch: true as const }) } : {}),
     ...(internal?.self_addressed === true ? { self_addressed: true as const } : {}),
+    ...(internal?.withhold !== undefined ? { withhold: internal.withhold } : {}),
   });
 };
 
@@ -1162,6 +1167,7 @@ export type CollectionMethods =
   | 'collection.mail.sync_watch.set'
   | 'collection.mail.first_read.set'
   | 'collection.mail.history.set'
+  | 'collection.mail.sent_mail.add'
   // D-318 step 1 — the email chat door's chat mailbox.
   | 'collection.mail.chat_door.get'
   | 'collection.mail.chat_door.set'
@@ -1332,6 +1338,7 @@ export const makeCollectionHandlers = (
       ...(deps.now ? { now: deps.now } : {}),
       ...(deps.isServerPaused ? { isPaused: deps.isServerPaused } : {}),
       getCollection: (slug: string) => deps.registry.get('calendar', slug) as CalendarCollection | undefined,
+      ...(deps.usualCalendarAlertMinutes ? { usualAlertMinutes: deps.usualCalendarAlertMinutes } : {}),
     };
   };
   const fileFolderPathDeps = (client: WsClient) => {
@@ -1392,6 +1399,7 @@ export const makeCollectionHandlers = (
       'collection.mail.sync_watch.set',
       'collection.mail.first_read.set',
       'collection.mail.history.set',
+      'collection.mail.sent_mail.add',
       'collection.mail.chat_door.get',
       'collection.mail.chat_door.set',
       'collection.mail.chat_door.check',
@@ -1450,8 +1458,17 @@ export const makeCollectionHandlers = (
         const { service, source } = ownerDocumentSearchFor(client);
         return service.get(args?.request_id, source);
       },
-      'collection.list': async (args) =>
-        handleCollectionList(deps, args as Parameters<typeof handleCollectionList>[1]),
+      'collection.list': async (args, client) => {
+        const result = await handleCollectionList(deps, args as Parameters<typeof handleCollectionList>[1]);
+        const snooze = client?.client_kind === 'webclient' && args.platform === 'mail'
+          ? mailMessageStateDeps.getCollection(args.slug)?.inboxSnooze : undefined;
+        if (!snooze?.available()) return result;
+        // "All saved mail" and a Gmail label keep showing a snoozed conversation, so each of its emails says when it comes back.
+        return { ...result, records: result.records.map(record => {
+          const snoozed_until = snooze.until(record.hot_fields.thread_id);
+          return snoozed_until === undefined ? record : { ...record, snoozed_until };
+        }) };
+      },
       'collection.search': async (args) =>
         handleCollectionSearch(deps, args as Parameters<typeof handleCollectionSearch>[1]),
       'collection.searchAll': async (args) =>
@@ -1583,7 +1600,7 @@ export const makeCollectionHandlers = (
       'collection.mail.chat_door.get': async () => handleMailChatDoorGet(requireMailChatDoor(deps)),
       'collection.mail.chat_door.set': async (args) => handleMailChatDoorSet(requireMailChatDoor(deps), args),
       'collection.mail.chat_door.check': async (args) => handleMailChatDoorCheck(requireMailChatDoor(deps), args),
-      'collection.mail.chat_door.recent': async () => handleMailChatDoorRecent(requireMailChatDoor(deps)),
+      'collection.mail.chat_door.recent': async (args) => handleMailChatDoorRecent(requireMailChatDoor(deps), args),
       'collection.mail.checker_pin.get': async () => {
         const pins = requireCheckerPins(deps);
         return { mailboxes: imapMailboxes(deps).map((box) => pinnedMailbox(pins, box)) };
@@ -1641,6 +1658,20 @@ export const makeCollectionHandlers = (
               ? new RpcError('failed_precondition', err.message, 409)
               : new RpcError('not_found', err.message, 404);
           }
+          if (err instanceof KeepFromError) throw new RpcError('not_configured', 'Mail is not running on this server.', 503);
+          throw err;
+        }
+      },
+      'collection.mail.sent_mail.add': async (args, client) => {
+        // 2026-12-24 — the owner brings in a mailbox's sent mail, from its page.
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Bringing in a mailbox\'s sent mail requires a paired webclient.', 401);
+        const request = (typeof args === 'object' && args !== null ? args : {}) as { slug?: unknown };
+        if (typeof request.slug !== 'string' || request.slug.length === 0) throw new RpcError('invalid_args', 'Name the mailbox.', 400);
+        try {
+          await addMailSentFolder(requireMailEnroll(deps), request.slug);
+          return { ok: true };
+        } catch (err) {
           if (err instanceof KeepFromError) throw new RpcError('not_configured', 'Mail is not running on this server.', 503);
           throw err;
         }
@@ -1746,8 +1777,8 @@ export const makeCollectionHandlers = (
         const eventDeps = calendarEventDeps(client);
         const ids = await changeLocalWeeklySeries(eventDeps, args);
         const snapshot = await getOwnerCalendarEvent(eventDeps, { slug: args.slug, source_id: args.source_id });
-        return args.action === 'reschedule'
-          ? { snapshot, cancelled_record_ids: [], rescheduled_record_ids: ids }
+        return args.action === 'reschedule' ? { snapshot, cancelled_record_ids: [], rescheduled_record_ids: ids }
+          : args.action === 'alert' ? { snapshot, cancelled_record_ids: [], alerted_record_ids: ids }
           : { snapshot, cancelled_record_ids: ids };
       },
       'collection.calendar.update': async (args) =>

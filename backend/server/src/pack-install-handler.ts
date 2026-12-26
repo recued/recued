@@ -46,6 +46,7 @@ import {
   isPureWorkflowRecipe,
   normalizeBulkPackInstallPlan,
   parseBulkPackManifest,
+  parseOpId,
   parseRecipeBundleKey,
   RECORDS_RUNTIME_CANARY_OP,
   recipeOpIds,
@@ -66,12 +67,17 @@ import {
   type PackWebhookDoorChoice,
   type PackWebhookPublisherChange,
   type MailTemplateInstallOutcome,
+  type OperationRiskTier,
+  type OwnerPackLevel,
+  type OwnerRecipeSwitch,
   type PackContentRef,
   type PackDependencyInstallScope,
   type PackInstallPlan,
   type PackPackDependency,
   type PacksResolveResult,
   type RecipeDefinition,
+  type ReplacedOwnRecipe,
+  type RecipeInstallFailure,
   type RecipePiiDisclosureEntry,
   type RecipeRunnabilityEntry,
   type RecipeTrustState,
@@ -103,11 +109,14 @@ import type { ContractGrantEntryStore } from './storage/contract-grant-entry-sto
 
 import { assessRecipePiiPosture } from './auto-pii-apply.js';
 import { isCoreFeaturePack, resolveBundledPackManifest } from './bundled-pack-source.js';
-import { buildPackInstallPreview, RISK_RANK } from './pack-install-preview.js';
-import { seedPackRecipeGrants } from './recipe-grant-seed.js';
+import { buildPackInstallPreview, RISK_RANK, type PackInstallPreviewDeps, type RecipeRiskLookups } from './pack-install-preview.js';
+import { copyRecipeSwitch, followPackLevel, ownerSwitchesBefore, seedPackRecipeGrants, turnOnPackRecipesForApps, type InstalledAs, type PackRecipe } from './recipe-grant-seed.js';
+import { createContractDefinitionStore } from './storage/contract-definition-store.js';
 import {
   applyInstallAudienceGrantIds,
+  installAudienceContracts,
   provisionPackCompositionForBulkInstall,
+  resolveInstallAudience,
   resolvePackOpStepRecipes,
   type SellerInstallAudienceStore,
 } from './ingredient-authoring/install-composition.js';
@@ -129,13 +138,11 @@ import {
 import { reviewOwnerOperationsForPackUpdate } from './owner-operation-update-review.js';
 import {
   carriesRecords,
-  compositionPackCurrentAccess,
   diffCompositionPackForUpdate,
   diffRecordsPackForUpdate,
-  recordsPackCurrentAccess,
 } from './pack-operation-update-diff.js';
 import { toolVersionReviewForPackUpdate } from './pack-tool-version-update-review.js';
-import { currentPackAudience, currentPackConnection } from './pack-update-carry-over.js';
+import { currentPackAudience, currentPackConnection, packCurrentAccess } from './pack-update-carry-over.js';
 import {
   newerServerMessage,
   packFloorRefusal,
@@ -148,7 +155,7 @@ import { triggersSwitchedOff } from './pack-trigger-preview.js';
 import { carryReceptionPairsAfterInstall, receptionPairsAtRisk } from './reception-pair-carry.js';
 import { settingsNoLongerUsed } from './pack-settings-preview.js';
 import { validateRecipeInline } from './recipe-save-handler.js';
-import type { RecipeStore } from './recipe-store.js';
+import { isOwnersOwn, type RecipeStore } from './recipe-store.js';
 import type { RecipeRunnabilityBroadcaster } from './recipe-runnability-handler.js';
 import {
   D201_WEBHOOK_RUNTIME_UNAVAILABLE,
@@ -162,6 +169,8 @@ import { packSavedViewId, packSavedViewsFrom } from './pack-saved-views.js';
 import type { ChatInboundTokenStore } from './storage/chat-inbound-token-store.js';
 import type { McpBodyVisibilityStore } from './storage/mcp-body-visibility-store.js';
 import type { WebhookConsumerStore } from './storage/webhook-consumer-store.js';
+import type { StoredRecipe } from './types.js';
+import { ownerFacingPackSlug } from './unrunnable-pack-notice.js';
 import type { WsClient } from './ws-server.js';
 import { makeBoundedOriginHttpFetcher } from './bounded-origin-http-fetcher.js';
 import {
@@ -181,6 +190,7 @@ import {
 } from './records/index.js';
 import type { RecordsUpdateReviewFence } from '@recued/contracts';
 import type { PackUpdateStore } from './storage/pack-update-store.js';
+import { keylessRequirement, type KeylessChoice } from './pack-keyless-connection.js';
 import { assertPackUpdateGroup, type PreparedPackUpdate, type PreparedPackUpdateMember } from './pack-update-plan.js';
 import { recipeReleaseDigest as packUpdateDigest } from './storage/recipe-release-authority.js';
 export type { PreparedPackUpdate } from './pack-update-plan.js';
@@ -205,9 +215,16 @@ export interface PackInstallBroadcastEmitter {
 }
 
 export interface PackInstallRpcDeps {
+  /** D-420 §10 — runs what writes a pack or a recipe, then asks the owner once about everyone who ran a recipe of it
+   *  without asking and whom the change has ended that for (`approval-ahead.ts`). Absent ⇒ each asks at its next run. */
+  aroundUpdate?: <T>(update: () => Promise<T>, updated: () => string) => Promise<T>;
   /** D-333 — the source a pack was installed from in Kitchen, while that install is the
    *  installed one. Such a pack is in neither the bundle nor the marketplace. */
   kitchenPackSource?: (packSlug: string) => BulkPackManifest | null;
+  /** The source of a pack Recued made from an MCP server's tools (`mcp-made-pack.ts`). */
+  madePackSource?: (packSlug: string) => Promise<BulkPackManifest | null>;
+  /** Is this MCP connection set up? Its pack then needs no sign-in of the owner's. */
+  hasMcpConnection?: (name: string) => boolean;
   /** Late-bound durable reviewed-update gate, also used by dependency preflight. */
   packUpdateStore?: PackUpdateStore;
   /** Paired-client authority supplied by the RPC adapter, never the request. */
@@ -232,6 +249,9 @@ export interface PackInstallRpcDeps {
    *  (`withSharedSignInConnections`). */
   isConnectionSetUp?: (connection_name: string) => boolean;
   sharedSignInConnections?: (manifest: BulkPackManifest) => Promise<Array<{ connection_name: string; display_name: string }>>;
+  /** The connection a first install puts a pack on when nobody chose one, for a service that asks for no key: one the
+   *  owner has, or one it sets up (`pack-keyless-connection.ts`). Absent ⇒ none, and the owner sets it up. */
+  keylessChoice?: (manifest: BulkPackManifest, broughtIn: boolean) => Promise<KeylessChoice | undefined>;
   /** Per-pair recipe store. Required — the handler resolves every
    *  manifest `recipes[]` entry through it (memory override → SQLite →
    *  bundled). Absent → composer returns the undefined-bundle + the
@@ -245,6 +265,10 @@ export interface PackInstallRpcDeps {
    *  recipe's with the chosen access ceiling applied. ⚠ Absent ⇒ the store's
    *  mutation hook seeds on `chat_exposed` alone and the ceiling is ignored. */
   grantEntryStore?: ContractGrantEntryStore;
+  /** What a recipe's switch goes through when the owner turns it on for an app by hand: throws, with why, for one an app may
+   *  not have (`checkAgreementKeyGrant`). The recipes of a pack shared with apps go through it too. ⛔ Absent ⇒ none of
+   *  them is turned on. */
+  checkKeyGrant?: (contract_id: string, entry_key: string) => void;
   /** D-221 namespaced Records authority. A recognized Records composition is
    * never deferred: absence of this store refuses before recipe mutation. */
   recordsStore?: RecordsStore;
@@ -453,6 +477,8 @@ type PacksInstallArgs = {
    *  `webhook_publisher_changes`: its door open or closed. Absent ⇒ the state
    *  the owner left it in. Travels down to the packs an install brings in. */
   webhook_door_choices?: ReadonlyArray<PackWebhookDoorChoice>;
+  /** The owner's own recipes, by id, they agreed a pack's takes the place of. */
+  replace_own_recipes?: ReadonlyArray<string>;
 };
 
 type InternalInstallOutcome = {
@@ -649,6 +675,34 @@ const recipeRefKey = (ref: { slug: string; version: number }): string => `${ref.
 
 const declaredRecipeKeys = (manifest: BulkPackManifest): Set<string> =>
   new Set(normalizeBulkPackInstallPlan(manifest).recipes.map(recipeRefKey));
+
+/** The recipes an install of `manifest` saves under it: those it lists, but for the ones a pack it brings in lists too,
+ *  however far down. Those are saved under that pack (`omitRecipeKeys`). */
+export const recipesOfItsOwn = (
+  manifest: BulkPackManifest,
+  packOf: (slug: string) => BulkPackManifest | null | undefined,
+): BulkPackManifest['recipes'] => {
+  const theirs = new Set<string>();
+  const seen = new Set([manifest.slug]);
+  const walk = [manifest];
+  for (const pack of walk) {
+    for (const dependency of pack.dependencies ?? []) {
+      if (dependency.type !== 'pack' || seen.has(dependency.slug)) continue;
+      seen.add(dependency.slug);
+      const broughtIn = packOf(dependency.slug);
+      if (broughtIn === null || broughtIn === undefined) continue;
+      for (const key of declaredRecipeKeys(broughtIn)) theirs.add(key);
+      walk.push(broughtIn);
+    }
+  }
+  return manifest.recipes.filter((ref) => !theirs.has(recipeRefKey(ref)));
+};
+
+/** Does an install of `manifest` tie the recipes it saves to an app the pack carries (`resolvePackOpStepRecipes`)? Then
+ *  its copy of a recipe works with that app alone, and another pack's cannot stand in for it: HubSpot and Salesforce
+ *  list the same two. Packs that carry none save the same copy. */
+export const tiesRecipesToItsApp = (manifest: BulkPackManifest): boolean =>
+  (manifest.contents ?? []).some((content) => content.type === 'composition' || content.type === 'ingredient');
 
 const emptySuccess = (): BulkPackInstallResultLike => ({
   ok: true,
@@ -1054,6 +1108,10 @@ const parsePacksInstallArgs = (args: PacksInstallArgs): { manifest: BulkPackMani
   assertDependencyInstallScopes('packs.install', args.dependency_install_scopes);
   assertMailTemplateChoices('packs.install', args.mail_template_choices);
   assertWebhookDoorChoices('packs.install', args.webhook_door_choices);
+  const agreed: unknown = args.replace_own_recipes;
+  if (agreed !== undefined && !(Array.isArray(agreed) && agreed.every((id) => typeof id === 'string' && id !== ''))) {
+    throw new RpcError('bad_request', 'packs.install: replace_own_recipes must be an array of recipe ids');
+  }
   if (args.expected_manifest_hash !== undefined
     && !/^[0-9a-f]{64}$/.test(args.expected_manifest_hash)) {
     throw new RpcError(
@@ -1209,9 +1267,7 @@ const carryOverUpdateChoices = (
   if (getInstalledPack(deps.contractStore, manifest.slug) === null) return args;
   let installScope = args.install_scope;
   if (installScope === undefined) {
-    const access = deps.localManifestStore !== undefined
-      ? compositionPackCurrentAccess(deps.contractStore, deps.localManifestStore, manifest)
-      : undefined;
+    const access = packCurrentAccess({ ...deps, contractStore: deps.contractStore }, manifest);
     const audience = currentPackAudience({
       contractStore: deps.contractStore,
       ...(deps.sellerStore !== undefined ? { sellerStore: deps.sellerStore } : {}),
@@ -1247,6 +1303,84 @@ const installPackOpResolution = (
         `${manifest.publisher}.${manifest.slug}`,
       )
     : undefined;
+
+/** D-247 D15.1 — where an install of `manifest` reads what a recipe's actions may do: the packs it writes, itself and the
+ *  ones it brings in, then the packs installed.
+ *
+ *  ⛔ ONE FOR THE SHEET, THE OWNER'S SWITCHES AND THE APPS', over the recipe as its author wrote it: a pack's own actions
+ *  are in no catalog until it is installed, and the sheet is read before that. */
+export const installRiskLookups = (deps: PackInstallRpcDeps, manifest: BulkPackManifest): RecipeRiskLookups => {
+  const written = buildPackOperationIndex((installTouchedManifests(deps, manifest) ?? [manifest])
+    .map((pack) => ({ slug: pack.slug, publisher: pack.publisher, name: pack.name, manifest: pack })));
+  const installed = installPackOpResolution(deps, manifest);
+  return {
+    getManifest: (slug) => deps.getManifest?.(slug),
+    packActionRisk: (opId) => {
+      const row = written.byOpId.get(opId)?.row;
+      if (row !== undefined) return row.risk;
+      const op = parseOpId(opId);
+      const pack = op?.tier === 'pack' ? installed?.get(op.pack_ref) : undefined;
+      return op?.tier === 'pack' && pack?.operations.has(op.operation) === true
+        ? deps.registry?.get(pack.catalog_slug)?.operations?.[op.operation]?.risk_tier
+        : undefined;
+    },
+  };
+};
+
+const installedAs = async (manifest: BulkPackManifest): Promise<InstalledAs> => {
+  if (!carriesRecords(manifest)) return { name: manifest.slug, filedUnder: [manifest.slug] };
+  const catalog = await recordsCatalogSlug({ publisher: manifest.publisher, pack_slug: manifest.slug });
+  return { name: catalog, filedUnder: [manifest.slug, catalog] };
+};
+
+const isInstalledOn = ({ contractStore }: Pick<PackInstallRpcDeps, 'contractStore'>) => (name: string): boolean =>
+  contractStore !== undefined && getInstalledPack(contractStore, name) !== null;
+
+/** D-247 D15.1 — how the owner's own switch stands for each Recipe of a pack, and whether an install of it leaves it so.
+ *  One with no switch yet is off. `undefined` where this server keeps no switches. */
+const ownerSwitchesFor = async (
+  deps: Pick<PackInstallRpcDeps, 'recipeStore' | 'grantEntryStore' | 'contractStore'>,
+  manifest: BulkPackManifest,
+  lookups: RecipeRiskLookups,
+): Promise<PackInstallPreviewDeps['ownerSwitch']> => {
+  const { recipeStore: store, grantEntryStore: grants } = deps;
+  if (grants === undefined) return undefined;
+  const pack = await installedAs(manifest);
+  return (recipe) => {
+    const before = ownerSwitchesBefore({ store, grants, isInstalled: isInstalledOn(deps), ...lookups }, pack, [recipe]).get(recipe.recipe_id);
+    return { on: before?.on ?? false, ...(before?.stays === undefined ? {} : { stays: before.stays }) };
+  };
+};
+
+/** D-247 D15.1 — a pack's recipes that a pack it brings in saves, as their author wrote them: the install leaves the
+ *  writing of them to that pack, and the level picked for this one decides their switch as well.
+ *
+ *  ⛔ WITHOUT THEM the sheet and the install disagreed: Solo Command Center at "Read + write" listed "Extract tasks from
+ *  mail" as on, and Personal Organizer Foundation, which it brings in at "Read only", left it off. */
+const recipesLeftToOtherPacks = async (
+  deps: PackInstallRpcDeps,
+  manifest: BulkPackManifest,
+  leftOut: ReadonlySet<string> | undefined,
+): Promise<PackRecipe[]> => {
+  const refs = normalizeBulkPackInstallPlan(manifest).recipes.filter((ref) => leftOut?.has(recipeRefKey(ref)) === true);
+  if (refs.length === 0) return [];
+  try {
+    return (await resolvePackRecipeBodies({ recipes: refs }, manifest.publisher, deps)).flatMap(({ recipe: found }) => {
+      if (found === null) return [];
+      // Its switch is under the publisher it was saved with.
+      const publisher_id = deps.recipeStore.getStored(found.recipe_id)?.publisher_id ?? found.publisher_id;
+      return [{ recipe_id: found.recipe_id, publisher_id, recipe: found.recipe }];
+    });
+  } catch (e) {
+    console.warn(`[d-247] ${JSON.stringify(manifest.slug)}: the recipes it shares with the packs it brings in could not be read, `
+      + `so they stay as those packs left them: ${(e as Error).message ?? String(e)}`);
+    return [];
+  }
+};
+
+/** D-247 D15.1 — what an install picked for the owner's own AI. `undefined` when nothing was picked. */
+const ownerPackLevel = (scope: InstallGrantSelection | undefined): OwnerPackLevel | undefined =>
+  scope === undefined ? undefined : resolveInstallAudience(scope).owner ? scope.access : 'none';
 
 /** D-320 phase 3 (3c) — what an update's recipe still reads a saved value under
  *  although it declares no such setting (`slotSettingNamesOf`), read against the
@@ -1442,11 +1576,35 @@ const lowerPackRecipes = (deps: PackInstallRpcDeps, manifest: BulkPackManifest, 
   return result;
 };
 
+/** Who published a pack that was sent whole: known when it is the one this server ships, to the letter. */
+const shippedPublisher = (deps: Pick<PackInstallRpcDeps, 'packDir'>, manifest: BulkPackManifest): string | undefined => {
+  const bundled = resolveBundledPackManifest(deps.packDir, manifest.slug);
+  return bundled !== null && recordsManifestReviewHash(bundled) === recordsManifestReviewHash(manifest)
+    ? bundled.publisher : undefined;
+};
+
+/** What an install of `manifest` does about its connection when none was chosen for it (`pack-keyless-connection.ts`):
+ *  the preview says it and the install does it, both from here. */
+const keylessChoiceFor = async (
+  deps: PackInstallRpcDeps,
+  manifest: BulkPackManifest,
+  pack: { readonly publisher: string | undefined; readonly broughtIn: boolean },
+): Promise<KeylessChoice | undefined> =>
+  deps.keylessChoice === undefined || deps.contractStore === undefined
+    || keylessRequirement(manifest) === undefined
+    || !compositionProvisionable(deps, compositionRefsOf(manifest))
+    || getInstalledPack(deps.contractStore, manifest.slug) !== null
+    || (pack.publisher ?? shippedPublisher(deps, manifest)) === undefined
+    ? undefined
+    : deps.keylessChoice(manifest, pack.broughtIn);
+
 const installSinglePack = async (
   deps: PackInstallRpcDeps,
   requestArgs: PacksInstallArgs,
   options: {
     omitRecipeKeys?: ReadonlySet<string>;
+    /** Another pack's install brings this one in. */
+    broughtIn?: boolean;
     verifiedPublisher?: string;
     recordsReviewFence?: RecordsUpdateReviewFence;
     checkVendorPermissions?: (manifest: BulkPackManifest) => Promise<boolean>;
@@ -1550,6 +1708,11 @@ const installSinglePack = async (
   // `resolved`) BEFORE the rewrite so trust is classified from what the author
   // wrote, then applied to the persisted (resolved) recipe id/version.
   const authoredRecipeDefs = resolved.map((r) => r.recipe?.recipe ?? null);
+  /** A recipe as the install sheet read it, which is what decides whether this install turns it on. ⛔ Not as it is saved:
+   *  of a rewritten step nobody can tell what it may do, and only "Everything" covers that. */
+  const asTheSheetReadIt = <T extends { readonly recipe_id: string; readonly recipe: RecipeDefinition }>(entry: T): T => ({
+    ...entry, recipe: authoredRecipeDefs.find((recipe) => recipe?.recipe_id === entry.recipe_id) ?? entry.recipe,
+  });
   const recordsMigrationPlans: RecordsMigrationPlan[] = [];
   let recordsMigrationArtifacts: readonly RecordsMigrationArtifact[] = [];
   let recordsReviewSourceRecipes: readonly ResolvedRecordsPackRecipe[] | undefined;
@@ -1791,13 +1954,32 @@ const installSinglePack = async (
       ? []
       : [[entry.recipe.recipe.recipe_id, deps.recipeStore.get(entry.recipe.recipe.recipe_id)] as const]),
   );
+  // D-247 D15.1 — the pack's recipes as the install sheet read them, with the ones a pack it brings in saves (the level
+  // picked for this pack decides those too), and the owner's own switches as they are now.
+  const packRecipes = resolved.flatMap((entry) => (entry.recipe === null ? [] : [{ slug: entry.slug, ...asTheSheetReadIt(entry.recipe) }]));
+  const recipesOfPacksBroughtIn = await recipesLeftToOtherPacks(deps, manifest, options.omitRecipeKeys);
+  const riskLookups = installRiskLookups(deps, manifest);
+  const pack = await installedAs(manifest);
+  const switchesBefore = deps.grantEntryStore === undefined
+    ? undefined
+    : ownerSwitchesBefore(
+        { store: deps.recipeStore, grants: deps.grantEntryStore, isInstalled: isInstalledOn(deps), ...riskLookups },
+        pack,
+        [...packRecipes, ...recipesOfPacksBroughtIn],
+      );
+  const pickedLevel = ownerPackLevel(requestArgs.install_scope);
   // Resolve shared accounts before the fence too; this lookup can await IO.
   const alsoConnections = canProvisionComposition && !recordsComposition
     ? await sharedAlsoConnections(deps, args, manifest) : [];
+  const keyless = args.chosen_connection !== undefined ? undefined
+    : await keylessChoiceFor(deps, manifest, { publisher: options.verifiedPublisher, broughtIn: options.broughtIn === true });
   if (options.checkVendorPermissions && !await options.checkVendorPermissions(manifest)) {
     return { result: staleVendorPermissionReview() };
   }
   let recordsAtomic = false;
+  // What marks the rows this install shares its pack by, so the next one replaces them: the pack's name, or a Records
+  // pack's own catalog.
+  let sharedAs = recordsComposition ? undefined : manifest.slug;
   let result: BulkPackInstallResultLike;
   if (recordsComposition) {
     if (!ready) {
@@ -1820,7 +2002,8 @@ const installSinglePack = async (
             contractStore: deps.contractStore!,
             registry: deps.registry!,
             now: () => now,
-            applyAudience: (operationIds, sourcePack, selection) =>
+            applyAudience: (operationIds, sourcePack, selection) => {
+              sharedAs = sourcePack;
               applyInstallAudienceGrantIds(
                 {
                   contractStore: deps.contractStore!,
@@ -1833,7 +2016,8 @@ const installSinglePack = async (
                 operationIds,
                 sourcePack,
                 selection,
-              ),
+              );
+            },
           },
           {
             manifest,
@@ -1881,23 +2065,19 @@ const installSinglePack = async (
       ...(packUpdatePermit ? { packUpdatePermit } : {}),
       recipeStore: deps.recipeStore,
       // ⛔ D-247 D15.1 — carry the owner's chosen ACCESS TIER into the grant
-      // seed. Without this the store's mutation hook seeds on `chat_exposed`
-      // alone and the dialog's answer is decorative: a pack shipping a
-      // `chat_exposed` destructive adapter would be enabled under "Read only".
+      // seed, so a recipe this server never had is not on, by its author's word
+      // alone, from the moment it is saved. (One that has a switch already follows
+      // the level below, once the recipes are in.)
       // ⚠ Default `read` when no `install_scope` was sent — the pre-D-182
       // callers, and the SAFE floor rather than a permissive guess.
       ...(deps.grantEntryStore
         ? {
             seedRecipeGrants: (recipes) => {
               seedPackRecipeGrants(
-                {
-                  store: deps.recipeStore,
-                  grants: deps.grantEntryStore!,
-                  now: () => now,
-                  ...(deps.getManifest ? { getManifest: deps.getManifest } : {}),
-                },
-                recipes,
-                args.install_scope?.access ?? 'read',
+                { store: deps.recipeStore, grants: deps.grantEntryStore!, now: () => now, ...riskLookups },
+                pack,
+                recipes.map(asTheSheetReadIt),
+                pickedLevel ?? 'read',
               );
             },
           }
@@ -1995,12 +2175,18 @@ const installSinglePack = async (
       args.install_scope,
       // D-194 2b — forward the owner's chosen connection so the grant + binding
       // re-source to it (step 3a). Absent ⇒ the authored `auth.connection` literal.
-      args.chosen_connection,
+      args.chosen_connection ?? keyless?.connection_name,
       // D-320 slice 2j — and the connections its sign-in shares, the ones still shared.
       alsoConnections.length > 0 ? { alsoConnections } : {},
     );
     if (provisioned.ok) {
       compositionProvisioned = true;
+      // Only now that the pack is in, so that one refused leaves no connection behind.
+      try {
+        await keyless?.setUp?.save();
+      } catch (e) {
+        console.warn(`[packs] ${manifest.slug} went in without its connection: ${(e as Error).message ?? String(e)}`);
+      }
     } else {
       console.warn(
         `[d-170] composition provisioning failed for pack ${JSON.stringify(manifest.slug)}: ${provisioned.code} — ${provisioned.message}`,
@@ -2156,6 +2342,53 @@ const installSinglePack = async (
     } catch (e) {
       console.warn(
         `[d-196.r6] failed to apply install audience for pack ${JSON.stringify(manifest.slug)}: ${(e as Error).message ?? String(e)}`,
+      );
+    }
+  }
+  const saved = new Set(result.installed.map((entry) => entry.slug));
+  const itsRecipes = [...packRecipes.filter((entry) => saved.has(entry.slug)), ...recipesOfPacksBroughtIn];
+  // D-247 D15.1 — the owner's own AI follows the level picked.
+  if (result.ok && deps.grantEntryStore && switchesBefore) {
+    try {
+      followPackLevel(
+        { grants: deps.grantEntryStore, now: () => now, ...riskLookups },
+        pack,
+        itsRecipes,
+        switchesBefore,
+        pickedLevel,
+      );
+    } catch (e) {
+      console.warn(
+        `[d-247] the recipes of ${JSON.stringify(manifest.slug)} do not follow the level picked for the owner: ${(e as Error).message ?? String(e)}`,
+      );
+    }
+  }
+  // D-247 — the names above are the ones a customer's key reads. An app's key reads each recipe's own switch, so they are
+  // turned on as well. Now that the pack is whole, what a recipe may cost and which records it touches can be told.
+  if (
+    result.ok
+    && deps.contractStore
+    && deps.grantEntryStore
+    && sharedAs !== undefined
+    && args.install_scope !== undefined
+    && (compositionRefs.length === 0 || compositionProvisioned)
+  ) {
+    try {
+      const refused = turnOnPackRecipesForApps(
+        { grants: deps.grantEntryStore, check: deps.checkKeyGrant, now: () => now, ...riskLookups },
+        installAudienceContracts(args.install_scope, createContractDefinitionStore(deps.contractStore),
+          deps.sellerStore?.listCustomers() ?? [], now),
+        itsRecipes,
+        args.install_scope.access,
+        sharedAs,
+      );
+      if (refused.length > 0) {
+        console.warn(`[d-247] ${manifest.slug} is shared with apps without ${String(refused.length)} of its recipes: `
+          + refused.map(({ recipe_id, why }) => `${recipe_id} (${why})`).join('; '));
+      }
+    } catch (e) {
+      console.warn(
+        `[d-247] the recipes of ${JSON.stringify(manifest.slug)} could not be turned on for apps: ${(e as Error).message ?? String(e)}`,
       );
     }
   }
@@ -2357,6 +2590,7 @@ const handlePacksInstallInternal = async (
   }
 
   context.visiting.add(manifest.slug);
+  const broughtIn = context.visiting.size > 1;
   const resolveDependency = dependencyManifestResolver(deps);
   const dependencyResults: BulkPackInstallResultLike[] = [];
   const dependencyRecipeKeys = new Set<string>();
@@ -2428,8 +2662,11 @@ const handlePacksInstallInternal = async (
     // left all seven Wise packs on a connection named `wise`, which the owner may not
     // have, and none of them ran. A dependency that is already installed keeps its own
     // choice (skipped above).
+    // ⛔ Not one whose service asks for no key: Airbyte's public health check got the
+    // suite's connection, and its key would have gone to an address that wants none.
     const dependencyConnection = args.chosen_connection !== undefined
       && signsInToSameApi(manifest, dependencyManifest)
+      && keylessRequirement(dependencyManifest) === undefined
       ? args.chosen_connection
       : undefined;
     const dependencyOutcome = await handlePacksInstallInternal(
@@ -2468,6 +2705,7 @@ const handlePacksInstallInternal = async (
 
   const ownInstall = await installSinglePack(deps, args, {
     omitRecipeKeys: dependencyRecipeKeys,
+    broughtIn,
     ...(context.planned !== undefined ? { planned: context.planned } : {}),
     ...(verifiedPublisher !== undefined ? { verifiedPublisher } : {}),
     ...(recordsReviewFence !== undefined ? { recordsReviewFence } : {}),
@@ -2565,6 +2803,9 @@ export interface InstallDependencyPack {
   /** D-310 REV 2 — the tier its OWN workflows need from its own Access, when
    *  above Read. `needs` covers only the other packs of the install. */
   own_needs?: 'write' | 'all';
+  /** D-247 D15.1 — the Recipes it offers to AIs and the owner's own switch for each; not
+   *  for one this install only updates. */
+  recipes?: Array<{ recipe_id: string; top_risk: OperationRiskTier | null; owner_switch: OwnerRecipeSwitch }>;
 }
 
 /** D-310 REV 2 — what an install's Access choices must cover: the packs it brings
@@ -2660,11 +2901,14 @@ export const installAccessNeedsFor = async (
     }
   }
   const out: InstallDependencyPack[] = [];
+  const lookups = installRiskLookups(deps, manifest);
   for (const pack of brought) {
+    const ownerSwitch = await ownerSwitchesFor(deps, pack, lookups);
     const preview = await buildPackInstallPreview(pack, {
       recipeStore: deps.recipeStore,
       ...(deps.resolveMarketplaceRecipe ? { resolveMarketplaceRecipe: deps.resolveMarketplaceRecipe } : {}),
-      getManifest: (slug: string) => deps.getManifest?.(slug),
+      ...lookups,
+      ...(ownerSwitch === undefined ? {} : { ownerSwitch }),
     });
     // The dialog's own derivation, so a pack brought in is offered exactly the
     // tiers its own install would offer.
@@ -2685,6 +2929,10 @@ export const installAccessNeedsFor = async (
         ? { needs: { access: accessTierForRisk(need.rank), by: [...need.by].sort() } }
         : {}),
       ...(ownNeeds.has(pack.slug) ? { own_needs: accessTierForRisk(ownNeeds.get(pack.slug)!) } : {}),
+      ...(installed || ownerSwitch === undefined || !preview.resolved ? {} : {
+        recipes: preview.will_enable.flatMap(({ recipe_id, top_risk, owner_switch }) =>
+          (owner_switch === undefined ? [] : [{ recipe_id, top_risk, owner_switch }])),
+      }),
     });
   }
   const own = ownNeeds.get(manifest.slug);
@@ -2707,9 +2955,9 @@ export interface InstallMissingPack {
  *
  *  ⛔ THE INSTALL REFUSED THEM ONLY AFTER EVERY CHOICE WAS MADE ("step 'x' uses the
  *  recued-core.federated-projects pack, which is not installed"), and the dialog
- *  could not offer them. Seven shipped meeting packs call Federated Projects
- *  without bringing it in, on purpose: the owner installs it deliberately, as their
- *  entry point.
+ *  could not offer them. No shipped pack leaves one out since 2026-12-24, when the
+ *  meeting packs began to bring Federated Projects in; a pack of another author can,
+ *  and so can an older copy of a shipped one.
  *
  *  🔑 The install's own reading throughout: its walk (`installTouchedManifests`),
  *  its recipe bodies, the lowering's view of a step (`unboundPackRefs`), and the
@@ -2791,6 +3039,53 @@ export const missingPacksRefusal = (
     },
   };
 };
+
+/** D-182, amended 2026-12-23 — the owner's own recipe that this one would take the place of: on its own under the same id,
+ *  written or changed by them or from another publisher, and it says something else. `null` when there is none. */
+const ownRecipeInPlaceOf = (
+  deps: Pick<PackInstallRpcDeps, 'recipeStore'>,
+  recipe: { readonly recipe_id: string; readonly publisher_id: string; readonly recipe_hash: string },
+): StoredRecipe | null => {
+  const own = deps.recipeStore.getStored(recipe.recipe_id);
+  return own !== null && own.pack_slug === null && isOwnersOwn(own, recipe) && own.recipe_hash !== recipe.recipe_hash ? own : null;
+};
+
+/** D-182, amended 2026-12-23 — the recipes the owner wrote or changed, or has from another publisher, that this install
+ *  would put a pack's in the place of, and they did not agree to: the same id means their schedules and automations would
+ *  run the pack's. A plain download of the same recipe, or one that says the same, is no question. Nor is one the install
+ *  refuses to take over by itself: any by a Records pack, and one with a webhook. */
+const ownRecipesReplaced = async (
+  deps: PackInstallRpcDeps,
+  manifest: BulkPackManifest,
+  agreed: ReadonlyArray<string> = [],
+): Promise<ReplacedOwnRecipe[]> => {
+  const replaced = new Map<string, ReplacedOwnRecipe>();
+  for (const pack of installTouchedManifests(deps, manifest) ?? [manifest]) {
+    const plan = normalizeBulkPackInstallPlan(pack);
+    if (plan.contents.some((content) => content.type === 'composition' && isRecordsComposition(content.composition))) continue;
+    for (const { recipe } of await resolvePackRecipeBodies(plan, pack.publisher, deps)) {
+      const own = recipe === null ? null : ownRecipeInPlaceOf(deps, recipe);
+      if (own === null || agreed.includes(own.recipe_id)) continue;
+      const theirs = JSON.parse(own.recipe_json) as RecipeDefinition;
+      if (hasNonEmptyWebhookDeclarations(theirs)) continue;
+      replaced.set(own.recipe_id, { recipe_id: own.recipe_id, name: theirs.metadata?.name ?? own.recipe_id, pack_name: pack.name });
+    }
+  }
+  return [...replaced.values()];
+};
+
+/** The refusal those cause, as data for the question the app asks. Its words are what an app too old to ask shows. */
+const ownRecipesRefusal = (own: ReplacedOwnRecipe[]): BulkPackInstallResultLike => ({
+  ok: false,
+  installed: [],
+  rolled_back: [],
+  failure: {
+    code: 'permission_denied',
+    message: `packs.install: ${own.map(({ name, pack_name }) => `${pack_name} has a recipe with the same ID as your own “${name}”`).join(', and ')}, `
+      + `and would replace ${own.length === 1 ? 'it' : 'them'}. Load the page again: Recued then asks you first.`,
+    own_recipes: own,
+  },
+});
 
 /** ⛔ D-295 — AN UPDATE THAT BRINGS NO WEBHOOK CHOICE KEEPS THE WEBHOOKS THE PACK
  *  USES NOW. The install requires one owner-selected webhook per binding and
@@ -2901,11 +3196,7 @@ export const handlePacksInstall = async (
   if (isRecords && effectiveVerifiedPublisher === undefined) {
     // The by-value UI route is authoritative only when the submitted body is
     // byte-semantically the exact bundled artifact reloaded by the server.
-    const bundled = resolveBundledPackManifest(deps.packDir, manifest.slug);
-    if (bundled !== null
-      && recordsManifestReviewHash(bundled) === recordsManifestReviewHash(manifest)) {
-      effectiveVerifiedPublisher = bundled.publisher;
-    }
+    effectiveVerifiedPublisher = shippedPublisher(deps, manifest);
   }
   let recordsReviewFence = prevalidatedRecordsReview?.fence;
   if (isRecords && prevalidatedRecordsReview === undefined) {
@@ -2984,9 +3275,12 @@ export const handlePacksInstall = async (
       return { result: dependencyPreflightFailure('permission_denied', 'Review vendor permissions and choose whether to install and reconnect later.') };
     }
   }
+  // Asked last, when nothing else stops the install; never for a plan of it, which writes nothing.
+  const own = planned !== undefined ? [] : await ownRecipesReplaced(deps, manifest, args.replace_own_recipes);
+  if (own.length > 0) return { result: ownRecipesRefusal(own) };
   // Preflight awaits may have changed dependency inventory or the saved proof.
   checkReviewedUpdate();
-  const { result } = await handlePacksInstallInternal(
+  const write = () => handlePacksInstallInternal(
     deps,
     args,
     { visiting: new Set(), installed: new Set(), recipeKeysByPack: new Map(), ...(planned !== undefined ? { planned } : {}),
@@ -2994,6 +3288,8 @@ export const handlePacksInstall = async (
     effectiveVerifiedPublisher,
     recordsReviewFence,
   );
+  const { result } = await (planned === undefined && deps.aroundUpdate !== undefined
+    ? deps.aroundUpdate(write, () => manifest.name) : write());
   // D-225 amendment — a curated pack on an MCP connection replaces that
   // connection's generated pack. Not for a generated pack's own install, which
   // binds the same connection and would otherwise retire itself.
@@ -3081,6 +3377,8 @@ type PacksInstallBySlugArgs = {
   mail_template_choices?: PacksInstallArgs['mail_template_choices'];
   /** D-201 Slice 10AF — forwarded verbatim to the by-value install. */
   webhook_door_choices?: PacksInstallArgs['webhook_door_choices'];
+  /** Forwarded verbatim to the by-value install. */
+  replace_own_recipes?: PacksInstallArgs['replace_own_recipes'];
 };
 
 const marketplaceManifestReviewHash = (
@@ -3745,6 +4043,7 @@ export const installPackBySlug = async (
         ...(args.webhook_door_choices !== undefined
           ? { webhook_door_choices: args.webhook_door_choices }
           : {}),
+        ...(args.replace_own_recipes !== undefined ? { replace_own_recipes: args.replace_own_recipes } : {}),
       },
       manifest.publisher,
       {
@@ -3827,10 +4126,15 @@ const resolveFetchErrorToResult = (err: unknown): PacksResolveResult => {
  *  marketplace-authoritative — the webclient never fetches or trusts it. On
  *  confirm the flow calls the trusted `packs.installBySlug`. A clean 404 →
  *  `unresolved`; any fetch / validation / version failure → the matching
- *  `failure` code (never throws for those — only a bad-args shape throws). */
+ *  `failure` code (never throws for those — only a bad-args shape throws).
+ *
+ *  `marketplaceOnly` leaves out the server's own copies: `packs.installBySlug`
+ *  installs the marketplace's whatever this server has, so a preview of that
+ *  install reads the marketplace's too. */
 export const resolvePackBySlug = async (
   deps: PackInstallRpcDeps,
   args: PacksResolveBySlugArgs,
+  { marketplaceOnly = false }: { marketplaceOnly?: boolean } = {},
 ): Promise<PacksResolveResult> => {
   if (args == null || typeof args !== 'object') {
     throw new RpcError('bad_request', 'packs.resolveBySlug: args required');
@@ -3851,26 +4155,31 @@ export const resolvePackBySlug = async (
   // that is bundled AND published resolves to the bundled bytes — which is the
   // copy `packs.install` would validate against anyway (see the records
   // review-hash comparison below).
-  const bundled = resolveBundledPackManifest(deps.packDir, args.slug);
+  const shipped = resolveBundledPackManifest(deps.packDir, args.slug);
   // Owner ruling 2026-09-07 — the third door. Add-a-pack takes a typed slug, so
   // a core feature could be reached by name even though no roster offers it, and
   // its detail would render an Install the install rpc then refuses. Refusing
   // here keeps "never shows up in Packs" true for the one surface that does not
   // read the roster.
-  if (bundled !== null && isCoreFeaturePack(bundled)) {
+  if (shipped !== null && isCoreFeaturePack(shipped)) {
     throw new RpcError(
       'forbidden',
       `packs.resolveBySlug: ${JSON.stringify(args.slug)} is a core feature the server installs itself`,
     );
   }
   const fetchFn = deps.marketplaceFetch ?? defaultMarketplaceFetch;
+  const bundled = marketplaceOnly ? null : shipped;
+  const own = bundled === null && !marketplaceOnly;
   // D-333 — a pack made in Kitchen resolves from the source it was installed from.
-  const kept = bundled === null ? deps.kitchenPackSource?.(args.slug) ?? null : null;
+  const kept = own ? deps.kitchenPackSource?.(args.slug) ?? null : null;
+  const made = own && kept === null ? await deps.madePackSource?.(args.slug) ?? null : null;
   let manifest: BulkPackManifest | null;
   if (bundled !== null) {
     manifest = bundled;
   } else if (kept !== null) {
     manifest = kept;
+  } else if (made !== null) {
+    manifest = made;
   } else {
     try {
       // DELIBERATELY UNMARKED. `ensureDetailResolved` calls this on every pack
@@ -4004,11 +4313,9 @@ export const resolvePackBySlug = async (
     : toolVersionReviewForPackUpdate(deps.contractStore, deps.localManifestStore, manifest);
   // Where the update's Access choice starts: what the pack holds now. A
   // Records pack's grants are keyed by its derived catalog id, not its slug.
-  const currentAccess = !isUpdate || deps.contractStore === undefined || deps.localManifestStore === undefined
+  const currentAccess = !isUpdate || deps.contractStore === undefined
     ? undefined
-    : preparedRecords !== null && preparedRecords !== undefined
-      ? recordsPackCurrentAccess(deps.contractStore, deps.localManifestStore, preparedRecords.target)
-      : compositionPackCurrentAccess(deps.contractStore, deps.localManifestStore, manifest);
+    : packCurrentAccess({ ...deps, contractStore: deps.contractStore }, manifest, preparedRecords?.target);
   // …and "Who may use it" at who has it now (D-294): the fan-out's stamp is the
   // pack slug, or a Records pack's catalog id.
   const audienceSource = preparedRecords !== null && preparedRecords !== undefined
@@ -4061,24 +4368,21 @@ type RecipeInstallBySlugResult =
         infos?: string[];
       };
     }
-  | {
-      ok: false;
-      failure: {
-        code: 'not_found' | 'validator_rejected' | 'fetch_error' | 'bundle_pack_required' | 'version_mismatch';
-        message: string;
-        pack_slug?: string;
-      };
-    };
+  | { ok: false; failure: RecipeInstallFailure };
 
 /** D-410 ruling 17 — the recipe `recipe.installBySlug` would save, as the marketplace serves it, or the failure the
  *  install answers instead, with nothing written: the install's own reading and checks, which the warning before it
  *  reads too (`ai_automation.record_starts.preview`). The install's read is marked as an install started
- *  (`install: true`); a preview's is not. */
+ *  (`install: true`); a preview's is not. `installed`: an installed pack has this recipe already, at this version or a
+ *  later one, so there is nothing to save. */
 export const recipeInstallBySlugRow = async (
-  deps: Pick<PackInstallRpcDeps, 'marketplaceFetch' | 'recipeStore'>,
+  deps: Pick<PackInstallRpcDeps, 'marketplaceFetch' | 'recipeStore' | 'contractStore'>,
   slug: string,
   opts: { readonly install: boolean },
-): Promise<{ ok: true; row: MarketplaceRecipeResult } | Extract<RecipeInstallBySlugResult, { ok: false }>> => {
+): Promise<
+  | { ok: true; row: MarketplaceRecipeResult; installed?: StoredRecipe }
+  | Extract<RecipeInstallBySlugResult, { ok: false }>
+> => {
   const fetchFn = deps.marketplaceFetch ?? defaultMarketplaceFetch;
   let row: MarketplaceRecipeResult | null;
   try {
@@ -4176,6 +4480,25 @@ export const recipeInstallBySlugRow = async (
     return { ok: false, failure: { code: 'version_mismatch', message: floorRefusal } };
   }
 
+  // An installed pack's recipe is the pack's to change (D-247 D6), so this install never writes it. Discover installs
+  // the packs a recipe needs first, and such a pack usually brings the recipe: it is installed, then. A newer version
+  // comes with the pack's own update.
+  const stored = deps.recipeStore.getStored(row.recipe_id);
+  const { contractStore } = deps;
+  if (stored?.pack_slug != null && (contractStore === undefined || getInstalledPack(contractStore, stored.pack_slug) !== null)) {
+    if (stored.publisher_id === row.publisher_id && stored.version >= row.version) return { ok: true, row, installed: stored };
+    const packSlug = contractStore === undefined ? stored.pack_slug : ownerFacingPackSlug(contractStore, stored.pack_slug);
+    return {
+      ok: false,
+      failure: {
+        code: 'bundle_pack_required',
+        message: `recipe.installBySlug: recipe ${JSON.stringify(slug)} is part of the installed pack ${JSON.stringify(packSlug)}, `
+          + 'which brings its new version when it is updated',
+        pack_slug: packSlug,
+      },
+    };
+  }
+
   if (hasNonEmptyWebhookDeclarations(row.recipe)) {
     return {
       ok: false,
@@ -4199,49 +4522,110 @@ export const recipeInstallBySlugRow = async (
   return { ok: true, row };
 };
 
-/** Install seam 5c — install a standalone marketplace recipe by slug. Fetch →
- *  validate → persist with the marketplace-authoritative `publisher_id`. Mirrors
- *  `recipe.save`'s validate-then-save shape (the same `validateRecipeInline`
- *  walk, the same roster-mutation hook via `save()`) but sourced from a
- *  marketplace fetch; like `recipe.save` it emits no broadcast and provisions no
- *  pack grants (a standalone recipe carries no pack `requires[]`). */
-export const installRecipeBySlug = async (
-  deps: PackInstallRpcDeps,
-  args: { slug: string; mail_template_choices?: ReadonlyArray<MailTemplateInstallChoice> },
-): Promise<{ result: RecipeInstallBySlugResult }> => {
-  if (args == null || typeof args !== 'object' || typeof args.slug !== 'string' || args.slug.length === 0) {
-    throw new RpcError('bad_request', 'recipe.installBySlug: slug must be a non-empty string');
+/** The owner's own recipe that the marketplace's would take the place of, with a copy of it: the same under a free id, and a
+ *  name that says whose it is, first: a phone's list cuts a long one off at its end. */
+interface OwnRecipeAndCopy { readonly own: StoredRecipe; readonly name: string; readonly copy: RecipeDefinition }
+
+const ownRecipeAndCopy = (deps: PackInstallRpcDeps, row: MarketplaceRecipeResult): OwnRecipeAndCopy | null => {
+  const own = ownRecipeInPlaceOf(deps, { ...row, recipe_hash: hashRecipe(row.recipe) });
+  if (own === null) return null;
+  const recipe = JSON.parse(own.recipe_json) as RecipeDefinition;
+  const name = recipe.metadata?.name ?? own.recipe_id;
+  for (let nth = 1; ; nth += 1) {
+    const recipe_id = `${own.recipe_id}-copy${nth === 1 ? '' : `-${nth}`}`;
+    if (deps.recipeStore.get(recipe_id) !== null) continue;
+    return { own, name, copy: { ...recipe, recipe_id, metadata: { ...recipe.metadata, name: `My version ${nth === 1 ? '' : `${nth} `}of ${name}` } } };
   }
-  assertMailTemplateChoices('recipe.installBySlug', args.mail_template_choices);
+};
 
-  const read = await recipeInstallBySlugRow(deps, args.slug, { install: true });
-  if (!read.ok) return { result: read };
-  const { row } = read;
+/** The refusal it causes until the owner says what becomes of theirs. Its words are what an app too old to ask shows. */
+const ownRecipeFailure = ({ name, copy }: OwnRecipeAndCopy): RecipeInstallFailure => ({
+  code: 'own_recipe',
+  message: `recipe.installBySlug: the marketplace has a recipe with the same ID as your own “${name}”, and would replace it. `
+    + 'Load the page again: Recued then asks you first.',
+  own_recipe: { name, copy_name: copy.metadata.name },
+});
 
+const assertRecipeSlug = (method: string, args: unknown): void => {
+  const slug = (args as { slug?: unknown } | null | undefined)?.slug;
+  if (typeof slug !== 'string' || slug.length === 0) throw new RpcError('bad_request', `${method}: slug must be a non-empty string`);
+};
+
+/** Saves the marketplace's recipe as the owner's own, with the mail template it brings; returns what became of those.
+ *  `keep`: their recipe under the same id, whose copy is saved first. */
+const saveMarketplaceRecipe = async (
+  deps: PackInstallRpcDeps,
+  row: MarketplaceRecipeResult,
+  mailTemplateChoices: ReadonlyArray<MailTemplateInstallChoice> | undefined,
+  keep: OwnRecipeAndCopy | null,
+): Promise<MailTemplateInstallOutcome[]> => {
   const now = deps.now?.() ?? Date.now();
   // Persist with the MARKETPLACE-authoritative `publisher_id` (vault scope is
   // keyed by publisher_id — never trust a client-supplied one). `'pair-sync'`
   // source mirrors the pack install path; `save()` fires the roster-mutation
   // hook so trigger reconciliation runs exactly as for `recipe.save`.
-  deps.recipeStore.save(row.recipe, row.publisher_id, 'pair-sync', now);
+  const save = async (): Promise<void> => {
+    // Still filed under a pack that is not installed any more: nothing else has the recipe, so it becomes the owner's own.
+    const left = deps.recipeStore.getStored(row.recipe_id)?.pack_slug;
+    if (left != null) deps.recipeStore.moveToPack?.(row.recipe_id, left, null);
+    if (keep !== null) {
+      const { own, copy } = keep;
+      if (deps.grantEntryStore) copyRecipeSwitch({ grants: deps.grantEntryStore, now: () => now }, own, copy.recipe_id);
+      deps.recipeStore.save(copy, own.publisher_id, own.source, now);
+    }
+    try {
+      deps.recipeStore.save(row.recipe, row.publisher_id, 'pair-sync', now);
+    } catch (error) {
+      if (keep !== null) deps.recipeStore.delete(keep.copy.recipe_id);
+      throw error;
+    }
+  };
+  await (deps.aroundUpdate !== undefined ? deps.aroundUpdate(save, () => row.recipe.metadata?.name ?? row.recipe_id) : save());
 
   // D-315 §5.2 — the template the recipe brings, created or re-applied now it
   // is saved. Best-effort, as in a pack install. With no dialog on this path,
   // a starter that reads the same mail as a template already on follows the
   // caller's choice, or the recipe's, and the result says what it switched off.
-  let mailTemplates: MailTemplateInstallOutcome[] = [];
   try {
-    mailTemplates = deps.getRecipeMailTemplates?.()?.sync({
+    return deps.getRecipeMailTemplates?.()?.sync({
       recipe: row.recipe,
       publisher_id: row.publisher_id,
       version: row.version,
-    }, args.mail_template_choices) ?? [];
+    }, mailTemplateChoices) ?? [];
   } catch (e) {
     console.warn(
       `[d-315] failed to sync the mail templates of recipe ${JSON.stringify(row.recipe_id)}: `
         + ((e as Error).message ?? String(e)),
     );
+    return [];
   }
+};
+
+/** Install seam 5c — install a standalone marketplace recipe by slug. Fetch →
+ *  validate → persist with the marketplace-authoritative `publisher_id`. Mirrors
+ *  `recipe.save`'s validate-then-save shape (the same `validateRecipeInline`
+ *  walk, the same roster-mutation hook via `save()`) but sourced from a
+ *  marketplace fetch; like `recipe.save` it emits no broadcast and provisions no
+ *  pack grants (a standalone recipe carries no pack `requires[]`). One an
+ *  installed pack has already is installed: nothing is saved. One that would take
+ *  the place of the owner's own waits for their answer (`own_recipe`). */
+export const installRecipeBySlug = async (
+  deps: PackInstallRpcDeps,
+  args: { slug: string; mail_template_choices?: ReadonlyArray<MailTemplateInstallChoice>; own_recipe?: 'copy' | 'replace' },
+): Promise<{ result: RecipeInstallBySlugResult }> => {
+  assertRecipeSlug('recipe.installBySlug', args);
+  assertMailTemplateChoices('recipe.installBySlug', args.mail_template_choices);
+  if (args.own_recipe !== undefined && args.own_recipe !== 'copy' && args.own_recipe !== 'replace') {
+    throw new RpcError('bad_request', "recipe.installBySlug: own_recipe must be 'copy' or 'replace'");
+  }
+
+  const read = await recipeInstallBySlugRow(deps, args.slug, { install: true });
+  if (!read.ok) return { result: read };
+  const { row, installed } = read;
+  const own = ownRecipeAndCopy(deps, row);
+  if (own !== null && args.own_recipe === undefined) return { result: { ok: false, failure: ownRecipeFailure(own) } };
+  const mailTemplates = installed === undefined
+    ? await saveMarketplaceRecipe(deps, row, args.mail_template_choices, args.own_recipe === 'copy' ? own : null) : [];
 
   // § 7 surfacing — disclose the recipe's run-time PII posture (same projection
   // `recipe.save` returns). Fail-safe (null when nothing to disclose).
@@ -4250,7 +4634,7 @@ export const installRecipeBySlug = async (
     result: {
       ok: true,
       recipe_id: row.recipe_id,
-      version: row.version,
+      version: installed?.version ?? row.version,
       name: row.recipe.metadata?.name ?? row.recipe_id,
       publisher_id: row.publisher_id,
       ...(mailTemplates.length > 0 ? { mail_templates: mailTemplates } : {}),
@@ -4272,13 +4656,27 @@ export const installRecipeBySlug = async (
   };
 };
 
+/** What `recipe.installBySlug` would refuse the recipe with, before its owner has said anything: the install's own reading,
+ *  unmarked, with nothing written. */
+export const previewRecipeInstallBySlug = async (
+  deps: PackInstallRpcDeps,
+  args: { slug: string },
+): Promise<{ failure?: RecipeInstallFailure }> => {
+  assertRecipeSlug('recipe.install_preview', args);
+  const read = await recipeInstallBySlugRow(deps, args.slug, { install: false });
+  if (!read.ok) return { failure: read.failure };
+  const own = ownRecipeAndCopy(deps, read.row);
+  return own === null ? {} : { failure: ownRecipeFailure(own) };
+};
+
 type PackInstallMethods =
   | 'packs.reconnect_later'
   | 'packs.install'
   | 'packs.install_preview'
   | 'packs.installBySlug'
   | 'packs.resolveBySlug'
-  | 'recipe.installBySlug';
+  | 'recipe.installBySlug'
+  | 'recipe.install_preview';
 
 export const makePackInstallHandlers = (
   deps: PackInstallRpcDeps | undefined,
@@ -4293,7 +4691,7 @@ export const makePackInstallHandlers = (
     methods: [
       'packs.reconnect_later',
       'packs.install', 'packs.install_preview', 'packs.installBySlug',
-      'packs.resolveBySlug', 'recipe.installBySlug',
+      'packs.resolveBySlug', 'recipe.installBySlug', 'recipe.install_preview',
     ],
     handlers: {
       'packs.reconnect_later': async args => reconnectLater(args),
@@ -4307,27 +4705,39 @@ export const makePackInstallHandlers = (
       // enables; a malformed manifest resolves to `resolved: false` rather than
       // throwing, because the picker's honest fallback is to render nothing.
       'packs.install_preview': async (args) => {
+        // Named rather than sent: what `packs.installBySlug` would install, read here,
+        // so the client never supplies a marketplace pack and holds the hash to send back.
+        const slug = (args as { slug?: unknown }).slug;
+        const named = slug === undefined
+          ? undefined
+          : await resolvePackBySlug(deps, { slug: slug as string }, { marketplaceOnly: true });
+        if (named?.manifest === null) {
+          throw new RpcError('not_found', named.failure?.message ?? `packs.install_preview: ${JSON.stringify(slug)} was not found`);
+        }
         const { manifest } = parsePacksInstallArgs({
-          manifest: (args as { manifest: unknown }).manifest,
+          manifest: named?.manifest ?? (args as { manifest?: unknown }).manifest,
           granted_permissions: [],
         } as never);
         // D-311 — a pack the dialog resolved from the marketplace installs through
         // `packs.installBySlug`, which takes its recipes and the packs it brings in
         // from the marketplace. The preview resolves them the same way, or it
         // describes an install that will not happen.
-        const fromMarketplace = (args as { marketplace?: unknown }).marketplace === true;
+        const fromMarketplace = named !== undefined || (args as { marketplace?: unknown }).marketplace === true;
         const previewDeps = fromMarketplace
           ? await marketplacePreviewDeps(deps, manifest)
           : deps;
         // D-320 slice 2j — the connections its sign-in shares, offered ticked.
         const sharedConnections = await deps.sharedSignInConnections?.(manifest).catch(() => []) ?? [];
         const vendorPermissions = await buildPackVendorPermissionReview(previewDeps, installTouchedManifests(previewDeps, manifest), manifest);
+        const lookups = installRiskLookups(previewDeps, manifest);
+        const ownerSwitch = await ownerSwitchesFor(previewDeps, manifest, lookups);
         const preview = await buildPackInstallPreview(manifest, {
           recipeStore: previewDeps.recipeStore,
           ...(previewDeps.resolveMarketplaceRecipe
             ? { resolveMarketplaceRecipe: previewDeps.resolveMarketplaceRecipe }
             : {}),
-          getManifest: (slug: string) => deps.getManifest?.(slug),
+          ...lookups,
+          ...(ownerSwitch === undefined ? {} : { ownerSwitch }),
         });
         const webhookPlan = await webhookPlanFor(previewDeps, manifest);
         // D-305 — what the packs it brings in need, so the dialog can grant it.
@@ -4410,14 +4820,25 @@ export const makePackInstallHandlers = (
             savedSettings,
             stillReadSettingNames(deps),
           ).map(({ recipe_id, recipe, setting }) => ({ recipe_id, recipe, setting }));
+        // The connections it sets up itself, for a service that asks for no key.
+        const keylessConnections: Array<{ pack_slug: string; address: string }> = [];
+        for (const pack of installTouchedManifests(previewDeps, manifest) ?? [manifest]) {
+          const choice = await keylessChoiceFor(previewDeps, pack, {
+            publisher: fromMarketplace ? pack.publisher : undefined, broughtIn: pack.slug !== manifest.slug,
+          }).catch(() => undefined);
+          if (choice?.setUp !== undefined) keylessConnections.push({ pack_slug: pack.slug, address: choice.setUp.address });
+        }
         // Widen the readonly view to the rpc's mutable wire shape.
         return {
           resolved: preview.resolved,
           hidden_count: preview.hidden_count,
+          ...(preview.recipe_names === undefined ? {} : { recipe_names: preview.recipe_names.map((recipe) => ({ ...recipe })) }),
+          ...(named?.manifest == null ? {} : { manifest: named.manifest, manifest_review_hash: named.manifest_review_hash }),
           ...(deps.packUpdateStore && deps.contractStore && getInstalledPack(deps.contractStore,manifest.slug)
             ? { update_tests: { managed: deps.packUpdateStore.managed(manifest.slug),manifest_hash: marketplaceManifestReviewHash(manifest) } } : {}),
           ...(vendorPermissions ? { vendor_permissions: vendorPermissions } : {}),
           ...(sharedConnections.length > 0 ? { shared_connections: sharedConnections } : {}),
+          ...(keylessConnections.length > 0 ? { keyless_connections: keylessConnections } : {}),
           ...(webhookPlan !== undefined ? { webhook_plan: webhookPlan } : {}),
           ...(dependencyRequires !== undefined ? { dependency_requires: dependencyRequires } : {}),
           ...(dependencyPacks !== undefined ? { dependency_packs: dependencyPacks } : {}),
@@ -4437,6 +4858,7 @@ export const makePackInstallHandlers = (
             grant_class: r.grant_class,
             top_risk: r.top_risk,
             operation_ids: [...r.operation_ids],
+            ...(r.owner_switch === undefined ? {} : { owner_switch: r.owner_switch }),
           })),
         };
       },
@@ -4452,6 +4874,7 @@ export const makePackInstallHandlers = (
         resolvePackBySlug(deps, args as Parameters<typeof resolvePackBySlug>[1]),
       'recipe.installBySlug': async (args) =>
         installRecipeBySlug(deps, args as Parameters<typeof installRecipeBySlug>[1]),
+      'recipe.install_preview': async (args) => previewRecipeInstallBySlug(deps, args),
     },
   };
 };

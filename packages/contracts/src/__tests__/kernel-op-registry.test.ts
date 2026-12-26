@@ -41,7 +41,9 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // D-261 — four individually governed durable draft operations.
   // D-315 — + core.mail.fact.get / .list, the mail-fact reads (18 → 20).
   // D-410 slice 3 — + core.mail.hand-to-ai-automation, an AI automation's step (20 → 21).
-  mail: 21,
+  // D-348 slice 1 — + core.mail.forward-compose / .attachments-read, a recipe's forward and its files (21 → 23).
+  // D-417 slice 2 — + core.mail.file-compose, an email that carries one stored file (23 → 24).
+  mail: 26,
   // D-336 slice F — + the NATIVE `core.contact.write`, the grant of the Tier-1 contact write (4 → 5).
   contact: 5,
   customer: 1,
@@ -93,7 +95,9 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // (D-315 slice 7).
   // 28 → 30 on 2026-10-15: file.folders and file.save-to-folder, so chat files an
   // emailed attachment into a folder the owner names (D-318 follow-up 11).
-  storage: 32,
+  // 32 → 33 on 2026-12-22: file.describe, one stored file's details by its id (D-417 slice 2).
+  // 33 → 34 the same day: file.scan, the virus check a recipe asks for before it uses a file (D-417).
+  storage: 34,
   schedule: 2,
   kitchen: 5,
   // D-207 §4.5 — 14 offer/order + the 4 D-196 `customer-access` ops merged in
@@ -279,11 +283,15 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.kitchen.draft.import|kitchen|kitchen-draft-import|write',
       'core.kitchen.draft.list|kitchen|kitchen-draft-list|read',
       'core.kitchen.draft.update|kitchen|kitchen-draft-update|write',
+      'core.mail.attachments-read|mail|mail-attachments-read|read',
       'core.mail.body-read|mail|mail-body-read|read',
       // D-239 — the write-back four. `delete` is destructive; D-261 adds
       // draft deletion with the same risk. Mark / flag / move are writes that stay
       // silent at the owner ceiling and surface under a contract.
       'core.mail.delete|mail|mail-delete|destructive',
+      // 2026-12-24 — a reminder about missing documents: the send makes the upload link its email carries.
+      'core.mail.document-reminder.send|mail|mail-document-reminder-send|write',
+      'core.mail.document-reminder.status|mail|mail-document-reminder-status|read',
       'core.mail.draft.create|mail|mail-draft-create|write',
       'core.mail.draft.delete|mail|mail-draft-delete|destructive',
       'core.mail.draft.read|mail|mail-draft-read|read',
@@ -294,7 +302,9 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.mail.email.search|mail|email-search|read',
       'core.mail.fact.get|mail|mail-fact-get|read',
       'core.mail.fact.list|mail|mail-fact-list|read',
+      'core.mail.file-compose|mail|mail-file-compose|read',
       'core.mail.flag|mail|mail-flag|write',
+      'core.mail.forward-compose|mail|mail-forward-compose|read',
       'core.mail.get|mail|mail-get|read',
       'core.mail.hand-to-ai-automation|mail|mail-hand-to-ai-automation|write',
       'core.mail.mark|mail|mail-mark|write',
@@ -397,6 +407,8 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.storage.data-file-read|storage|data-file-read|read',
       'core.storage.exchange.status|storage|exchange-status|read',
       'core.storage.file.delete|storage|file-delete|destructive',
+      // D-417 slice 2 — one stored file's details by its id.
+      'core.storage.file.describe|storage|file-describe|read',
       // ⛔ NATIVE (no backing ingredient) — the one grant that says "may bytes be
       // fetched from a connected vendor". It gates `resolveRemoteFileBytes`, the single
       // function both remote-reach routes funnel through (`handleFileRead`'s
@@ -416,6 +428,8 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.storage.file.read|storage|file-read|read',
       'core.storage.file.render-markdown-template|storage|file-render-markdown-template|write',
       'core.storage.file.save-to-folder|storage|file-save-to-folder|write',
+      // D-417 — the virus check a recipe asks for before it uses a file.
+      'core.storage.file.scan|storage|file-scan|read',
       'core.storage.file.set-scan-status|storage|file-set-scan-status|write',
       'core.storage.file.stat|storage|file-stat|read',
       'core.storage.file.write|storage|file-write|write',

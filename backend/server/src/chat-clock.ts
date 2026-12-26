@@ -1,4 +1,4 @@
-import { zonedWallClockToEpochMs } from '@recued/contracts';
+import { calendarCreateRepeat, calendarDayMs, calendarEventOnFirstDate, calendarWallClockCandidates, DAY_MS, timedDueMs, zonedWallClockToEpochMs } from '@recued/contracts';
 /** How the chat writes a clock for the model, shared by the turn's
  *  `current_date` and the tools that render an instant (`calendar.search`'s
  *  `when`, a booking's `slot_when`), so the two cannot write one offset two
@@ -23,9 +23,22 @@ export const utcOffsetLabel = (epochMs: number, zone: string): string => {
   return offsetPart ? offsetPart.replace(/^GMT/, 'UTC') : '';
 };
 
+const WEEKDAY = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: 'UTC' });
+/** Each date in a time written for a model, with its weekday before it, as `current_date` writes today's
+ *  (`Tuesday 2030-03-19`).
+ *
+ *  ⛔ Live (2026-12-24, deepseek-flash): given the date alone, a model counted the weekday from today's and was wrong. Of
+ *  60 replies to one Saturday morning of the demo's story, 15 named the day of an appointment on Tuesday 19 March, and
+ *  9 of them said Wednesday; with its weekday written, none of 10 did. */
+export const withWeekdays = (text: string): string =>
+  text.replace(/\b\d{4}-\d{2}-\d{2}\b/gu, (day) => {
+    const at = Date.parse(`${day}T00:00:00Z`);
+    return Number.isNaN(at) ? day : `${WEEKDAY.format(at)} ${day}`;
+  });
+
 /** When an event happens on the turn's clock, written beside the epoch-ms
- *  `start_at` / `end_at` it is read from: `2026-08-27 06:40–07:40 (UTC-07:00)`,
- *  or `2026-12-24, all day` (an all-day event is stored as the UTC midnight of
+ *  `start_at` / `end_at` it is read from: `Thursday 2026-08-27 06:40–07:40 (UTC-07:00)`,
+ *  or `Thursday 2026-12-24, all day` (an all-day event is stored as the UTC midnight of
  *  its day, which converted by hand west of UTC reads as the day before).
  *
  *  ⛔ Left to convert epoch ms itself, the model named the wrong day: bench 175
@@ -36,9 +49,10 @@ export const eventWhenOnTurnClock = (hot: unknown, zone: string | undefined): st
   if (zone === undefined || hot === null || typeof hot !== 'object') return undefined;
   const when = eventWhen({ event: hot, time_zone: zone });
   if (when === null) return undefined;
-  if (when.time === 'All day') return when.text;
+  const text = withWeekdays(when.text);
+  if (when.time === 'All day') return text;
   const offset = utcOffsetLabel(when.start, zone);
-  return offset ? `${when.text} (${offset})` : when.text;
+  return offset ? `${text} (${offset})` : text;
 };
 
 /** D-338 — the turn's clock zone in the stream's per-turn state, seeded by the
@@ -70,18 +84,53 @@ const WALL_CLOCK_DUE_TOOLS: ReadonlySet<string> = new Set(['work.create', 'work.
 const WALL_CLOCK = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/u;
 const DAY_ONLY = /^\d{4}-\d{2}-\d{2}$/u;
 
+/** 2026-12-23 — a `calendar.create` call's days and times as Unix ms, where the model wrote them as the user says them: a
+ *  day and time on the event's own zone, which is the user's when it names none, or for an all-day event its first and
+ *  its last day. A repeating event is put on the first of its days, so its ask, its hash and its run all carry the date
+ *  it starts on. ⛔ With no zone to read them in, or a time that is none, they stay as they came for the tool to refuse:
+ *  a time read in UTC looks right in the answer and is wrong on the user's phone. */
+const calendarTimesOnClock = (call: Record<string, unknown>, turnZone: string | undefined): Record<string, unknown> => {
+  const named = typeof call.timezone === 'string' ? call.timezone.trim() : '';
+  const timezone = named === '' ? turnZone : named;
+  if (timezone === undefined) return call;
+  const written = (at: unknown): string => typeof at === 'string' ? at.trim() : '';
+  const is_all_day = call.is_all_day === true || (DAY_ONLY.test(written(call.start_at)) && DAY_ONLY.test(written(call.end_at)));
+  const instant = (at: unknown, ends: boolean): unknown => {
+    const text = written(at);
+    if (!DAY_ONLY.test(text) && !WALL_CLOCK.test(text)) return at;
+    if (!is_all_day) return calendarWallClockCandidates(text, timezone)[0] ?? at;
+    const day = calendarDayMs(text.slice(0, 10));
+    // An all-day event is kept to the midnight after its last day; one written to a midnight already ends there.
+    return day === null ? at : ends && !/T00:00(?::00)?$/u.test(text) ? day + DAY_MS : day;
+  };
+  const start_at = instant(call.start_at, false);
+  const end_at = instant(call.end_at, true);
+  const next: Record<string, unknown> = { ...call, timezone, ...(is_all_day ? { is_all_day } : {}),
+    ...(start_at !== undefined ? { start_at } : {}), ...(end_at !== undefined ? { end_at } : {}) };
+  if (typeof start_at !== 'number' || typeof end_at !== 'number') return next;
+  try {
+    const repeat = calendarCreateRepeat(call);
+    return repeat === undefined ? next : { ...next, ...calendarEventOnFirstDate({ start_at, end_at, is_all_day, timezone }, repeat) };
+  } catch { return next; }
+};
+
 /** A call's `due_at` as Unix ms where the model wrote a day ("2026-11-15", that day, as a date-only
  *  due is kept: its UTC midnight) or a day and time on the turn's clock ("2026-11-15T17:00"). Done
  *  where the dispatch begins, as `withTurnZone` is, so the held call, the owner's approval and the
- *  approved run carry the one instant. Anything else is left for the tool to refuse. */
+ *  approved run carry the one instant. Anything else is left for the tool to refuse. A new calendar event's times are
+ *  read the same way (`calendarTimesOnClock`). */
 export const withTurnDates = (tool: string, args: unknown, zone: string | undefined): unknown => {
-  if (!WALL_CLOCK_DUE_TOOLS.has(tool) || args === null || typeof args !== 'object' || Array.isArray(args)) return args;
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return args;
+  if (tool === 'calendar.create') return calendarTimesOnClock(args as Record<string, unknown>, zone);
+  if (!WALL_CLOCK_DUE_TOOLS.has(tool)) return args;
   const due = (args as Record<string, unknown>).due_at;
   if (typeof due !== 'string') return args;
   const text = due.trim();
   const ms = DAY_ONLY.test(text) ? Date.parse(`${text}T00:00:00Z`)
     : WALL_CLOCK.test(text) ? zonedWallClockToEpochMs(text, zone ?? 'UTC') : null;
-  return ms !== null && Number.isFinite(ms) ? { ...(args as Record<string, unknown>), due_at: ms } : args;
+  if (ms === null || !Number.isFinite(ms)) return args;
+  // ⛔ A time stays a time where it falls on midnight UTC: there it reads as that whole day (`due-day.ts`).
+  return { ...(args as Record<string, unknown>), due_at: DAY_ONLY.test(text) ? ms : timedDueMs(ms) };
 };
 
 /** D-343 — how the owner reads a work tool's `due_at` on its approval: the day and time on the
@@ -101,11 +150,13 @@ const dueWords = (due: number, zone: string | undefined): string => {
   return time === undefined ? day : `${day}, ${time}`;
 };
 /** `before` — D-343 (the owner's day audit, 2026-11-15: a change showed only its new value): the
- *  row's due date before the change, `null` for none. Given, a changed due reads "before → after". */
+ *  row's due date before the change, `null` for none. Given, a changed due reads "before → after", and since 2026-12-23
+ *  one taken away "before → no due date". */
 export const dueValueLabels = (tool: string, args: unknown, zone: string | undefined,
   before?: number | null): Record<string, Record<string, string>> | undefined => {
   if (!WALL_CLOCK_DUE_TOOLS.has(tool) || args === null || typeof args !== 'object' || Array.isArray(args)) return undefined;
-  const due = (args as Record<string, unknown>).due_at;
+  const { due_at: due, clear_due_at } = args as Record<string, unknown>;
+  if (clear_due_at === true && typeof before === 'number' && Number.isFinite(before)) return { clear_due_at: { true: `${dueWords(before, zone)} → no due date` } };
   if (typeof due !== 'number' || !Number.isFinite(due)) return undefined;
   const after = dueWords(due, zone);
   if (before === undefined || before === due) return { due_at: { [String(due)]: after } };
@@ -124,8 +175,8 @@ export const dueValueLabels = (tool: string, args: unknown, zone: string | undef
  *  `UTC` off `UTC+00:00` for a Dublin owner, an hour out once summer time starts.
  *
  *  ⛔ Filled where the dispatch begins, never in the tool: a held call is checked, shown,
- *  hashed and kept with these arguments, and the approved run (`dispatchResumedTier1Call`)
- *  is given no zone, so the owner approves the zone it runs in and the run still has it.
+ *  hashed and kept with these arguments, so the owner approves the zone it runs in. (The approved
+ *  run, `dispatchResumedTier1Call`, is on the turn's clock too since 2026-12-24: its hold keeps the zone.)
  *  No zone (an MCP caller keeps its own clock) leaves the call as it came. */
 export const withTurnZone = (tool: string, args: unknown, zone: string | undefined): unknown => {
   const field = Object.hasOwn(TURN_ZONE_ARGS, tool) ? TURN_ZONE_ARGS[tool] : undefined;

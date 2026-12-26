@@ -201,6 +201,22 @@ describe('D-410 slice 7, part 3 — what an AI automation has learned, on its pa
       .toBe(`${W.end}: Replies to ana@shop.example (Reply, in Routine cases)`);
   });
 
+  it('the asks that taught it each say which case they were about, and a case renamed since says its new name', async () => {
+    const h = rig();
+    const about = (): string[] => all(h.ruleEl('ana')).filter((el) => el.className === 'ai-learned-ask-about' && h.doc.shown(el))
+      .map((el) => el.textContent);
+    const named = (first: string) => rule('ana', { taught_by: [ask(1, { case_name: first }), ask(2, { case_name: 'Opening hours' }), ask(3)] });
+    h.reads[0]!.resolve({ rules: [named('Do you ship to Ireland?')] });
+    await settle();
+    expect(about()).toEqual(['About “Do you ship to Ireland?”', 'About “Opening hours”']);
+    expect(all(h.ruleEl('ana')).filter((el) => el.tag === 'a').map((link) => link.getAttribute('aria-label'))[0])
+      .toBe(`${W.itsCase}: ${aiCaseItemLine(ask(1)).what}${aiCaseItemLine(ask(1)).rest} · About “Do you ship to Ireland?”`);
+    h.panel.refresh();
+    h.reads[1]!.resolve({ rules: [named('Ana, shipping')] });
+    await settle();
+    expect(about()).toEqual(['About “Ana, shipping”', 'About “Opening hours”']);
+  });
+
   it('on its page with none: says how a rule is learned; asks deleted with their cases are said to be', async () => {
     const h = rig();
     h.reads[0]!.resolve({ rules: [] });

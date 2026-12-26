@@ -22,6 +22,8 @@ import {
   MAX_WEBHOOK_REGISTRATION_TARGET_KIND_LENGTH,
   MAX_ACTIVE_WEBHOOK_CREDENTIAL_VERSIONS,
   webhookPairedConnectionKind,
+  isOwnNetworkWebhookUrl,
+  webhookOwnNetworkSupported,
   webhookProfile,
   webhookProfileRequiresPairedConnection,
   type WebhookCredentialVersionView,
@@ -1551,6 +1553,9 @@ export const createWebhookIngressStore = (
   const validConfirmedEndpointUrl = (
     value: string,
     publicId: string,
+    /** D-201 Slice 10CC — plain http, for an address in the owner's own
+     *  network. A service on the internet is only ever given https. */
+    ownNetwork = false,
   ): boolean => {
     if (Buffer.byteLength(value, 'utf8') > 4_096
       || value.includes('?')
@@ -1559,7 +1564,7 @@ export const createWebhookIngressStore = (
     }
     try {
       const parsed = new URL(value);
-      return parsed.protocol === 'https:'
+      return parsed.protocol === (ownNetwork ? 'http:' : 'https:')
         && parsed.username.length === 0
         && parsed.password.length === 0
         && parsed.pathname.endsWith(`/v1/webhooks/${publicId}`)
@@ -2610,10 +2615,14 @@ export const createWebhookIngressStore = (
         'manual registration confirmation requires manual registration mode',
       );
     }
-    if (!validConfirmedEndpointUrl(input.endpoint_url, current.public_id)) {
+    const profile = webhookProfile(current.profile_id);
+    const ownNetwork = isOwnNetworkWebhookUrl(input.endpoint_url)
+      && profile !== null
+      && webhookOwnNetworkSupported(profile, current.registration_mode);
+    if (!validConfirmedEndpointUrl(input.endpoint_url, current.public_id, ownNetwork)) {
       throw new WebhookIngressStoreError(
         'invalid_state',
-        'manual registration requires a canonical HTTPS endpoint URL',
+        'manual registration requires a canonical HTTPS endpoint URL, or one in the owner\'s own network for a sender that can stand there',
       );
     }
     if (activeCredentialCount(ingressId) === 0) {

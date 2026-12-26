@@ -68,6 +68,7 @@ test('keeps a restore receipt and exact retry in reach from the second page', as
     }));
     const chosen = entries[42]!;
     const stale = entries[43]!;
+    let interruptPage = true;
     const newer = { ...stale, deleted_at: now, deletion_id: 'replacement-deletion' };
     const attempts: DeletedWorkRestoreRequest[] = [];
     const reads: DeletedWorkListRequest[] = [];
@@ -76,6 +77,10 @@ test('keeps a restore receipt and exact retry in reach from the second page', as
       if (method === 'work_entity.deleted.list') {
         const request = args as DeletedWorkListRequest;
         reads.push(request);
+        if (request.before && interruptPage) {
+          interruptPage = false;
+          return { error: { code: 'unavailable', message: 'Interrupted page.' } };
+        }
         const live = entries.filter(entry => !restored.has(entry.id));
         const start = request.before ? live.findIndex(entry => entry.id === request.before!.id) + 1 : 0;
         const limit = request.limit ?? 40;
@@ -107,12 +112,20 @@ test('keeps a restore receipt and exact retry in reach from the second page', as
     });
     await expect(rows).toHaveCount(40);
     await deleted.getByRole('button', { name: 'Load more', exact: true }).click();
+    const retryPage = deleted.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retryPage).toBeFocused();
+    await expect(deleted.getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await expect(rows).toHaveCount(40);
+    await retryPage.press('Enter');
     await expect(rows).toHaveCount(48);
-    expect(reads.some(read => read.before?.id === 'work-40')).toBe(true);
+    await expect(rows.nth(40)).toBeFocused();
+    await expect.poll(() => receivesPointer(rows.nth(40))).toBe(true);
+    expect(reads.at(-1)?.before?.id).toBe('work-40');
+    expect(reads.at(-1)).toEqual(reads.at(-2));
 
     const row = rows.filter({ hasText: chosen.title! });
-    await row.getByRole('button', { name: `Restore ${chosen.title}`, exact: true }).click();
-    const retry = row.getByRole('button', { name: `Retry restore ${chosen.title}`, exact: true });
+    await row.getByRole('button', { name: `Restore ${chosen.title}, ${chosen.kind}, deleted` }).click();
+    const retry = row.getByRole('button', { name: `Retry restore ${chosen.title}, ${chosen.kind}, deleted` });
     await expect(row.getByRole('alert')).toBeInViewport({ ratio: 1 });
     await expect(retry).toBeFocused();
     await expect.poll(() => receivesPointer(retry)).toBe(true);
@@ -131,16 +144,19 @@ test('keeps a restore receipt and exact retry in reach from the second page', as
     })));
 
     const staleRow = rows.filter({ hasText: stale.title! });
-    const restoreTask = staleRow.getByRole('button', { name: `Restore ${stale.title}`, exact: true });
+    const restoreTask = staleRow.getByRole('button', { name: `Restore ${stale.title}, ${stale.kind}, deleted` });
     await restoreTask.click();
     await expect(staleRow.getByRole('alert')).toContainText('This deletion changed.');
-    const refreshList = staleRow.getByRole('button', { name: `Refresh list ${stale.title}`, exact: true });
+    const refreshList = staleRow.getByRole('button', { name: `Refresh list ${stale.title}, ${stale.kind}, deleted` });
     await expect(refreshList).toBeFocused();
     await expect(refreshList).toBeInViewport({ ratio: 1 });
     await refreshList.press('Enter');
     await expect(restoreTask).toBeVisible();
-    await expect(deleted.getByRole('heading', { name: 'Recently deleted', exact: true })).toBeFocused();
-    await expect(open).toHaveCount(0);
+    await expect(staleRow).toBeFocused();
+    await expect(staleRow.getByRole('status')).toContainText('deleted again');
+    await expect.poll(() => receivesPointer(restoreTask)).toBe(true);
+    await expect(open).toBeAttached();
+    expect(attempts).toHaveLength(3);
     await restoreTask.click();
     const openTask = staleRow.getByRole('link', { name: 'Open task', exact: true });
     await expect(openTask).toBeFocused();
@@ -150,4 +166,85 @@ test('keeps a restore receipt and exact retry in reach from the second page', as
   } finally {
     fixture.dispose();
   }
+});
+
+test('a new deletion leaves the original Restore target in place until requested', async ({ page }) => {
+  const fixture = await installTaskReaderFixture(page, { deletedWork: true });
+  try {
+    const remove = async (id: string) => {
+      fixture.seedNote(id, { title: id });
+      await fixture.rpc('work_entity.delete', { kind: 'note', id });
+    };
+    for (let i = 10; i < 32; i++) await remove(`Meeting ${i}`);
+    await page.goto(`${HARNESS_URL}?deleted-work=1&settle_reads=1#data/recently-deleted`);
+    const list = page.getByRole('region', { name: 'Recently deleted work' });
+    const intended = list.getByRole('button', { name: 'Restore Meeting 20,' });
+    await intended.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await intended.focus();
+    const point = await intended.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    });
+    await remove('New arrival');
+    await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: {
+      kind: 'warehouse', collection: 'note', op: 'update', id: 'New arrival', cursor: Date.now(),
+    } }));
+    const show = list.getByRole('button', { name: 'Show new items' });
+    await expect(show).toBeVisible();
+    await expect(intended).toBeFocused();
+    expect(await intended.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)), point)).toBe(true);
+    await show.click();
+    const newest = list.getByRole('listitem').first();
+    await expect(newest).toContainText('New arrival');
+    await expect(newest).toBeFocused();
+    expect(fixture.note('Meeting 20').deleted_at).toBeDefined();
+  } finally { fixture.dispose(); }
+});
+
+test('finds a specific older deletion, distinguishes duplicates and returns to the filtered neighbors', async ({ page }) => {
+  const fixture = await installTaskReaderFixture(page, { deletedWork: true });
+  try {
+    const title = 'Harbor walkthrough';
+    const note = 'local/visit?east';
+    const other = 'local/visit?west';
+    // Same title and deletion second. The newer task even shares the note ID.
+    for (const id of [note, other]) {
+      fixture.seedNote(id, { title, body: id === note ? 'Catering' : 'Lighting' });
+      await fixture.rpc('work_entity.delete', { kind: 'note', id });
+    }
+    fixture.seedTask(note, { title });
+    await fixture.rpc('work_entity.delete', { kind: 'task', id: note });
+    for (let i = 0; i < 42; i++) {
+      const id = `newer-${i}`;
+      fixture.seedTask(id);
+      await fixture.rpc('work_entity.delete', { kind: 'task', id });
+    }
+    const url = `${HARNESS_URL}?deleted-work=1&settle_reads=1`;
+    await page.goto(url + serializeShellRoute('data', 'recently-deleted', 'note', note));
+    const list = page.getByRole('region', { name: 'Recently deleted work' });
+    const rows = list.getByRole('listitem');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.getByRole('button', { name: `Restore ${title}, note,` })).toBeVisible();
+    await expect(rows).toBeFocused();
+    expect(fixture.note(note).deleted_at).toBeDefined();
+    await page.goto(url + '#data/recently-deleted');
+    await expect(rows).toHaveCount(40);
+    const search = list.getByRole('searchbox');
+    await search.fill('walkthrough');
+    await expect(rows).toHaveCount(3);
+    await list.getByRole('button', { name: 'Notes', exact: true }).click();
+    await expect(rows).toHaveCount(2);
+    await expect(list.getByText(/Catering|Lighting/)).toHaveCount(0);
+    await rows.getByRole('button', { name: /ID local\/visit\?east$/ }).click();
+    await list.getByRole('link', { name: 'Open note' }).click();
+    await expect(page.locator('[data-note-body]')).toHaveText('Catering');
+    await page.goBack();
+    await expect(search).toHaveValue('walkthrough');
+    await expect(list.getByRole('button', { name: 'Notes', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ has: page.getByRole('button', { name: /Restore Harbor/ }) })).toBeFocused();
+    await expect(rows.getByRole('link', { name: 'Open note' })).toHaveAttribute('href', serializeShellRoute('data', 'note', note));
+    expect(fixture.note(other).deleted_at).toBeDefined();
+    expect(fixture.task(note).deleted_at).toBeDefined();
+  } finally { fixture.dispose(); }
 });

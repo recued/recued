@@ -41,6 +41,50 @@ const unchanged = (f: Fixture) => {
 };
 
 describe('atomic local change sets', () => {
+  it('pages owner history by time and ID, even when the last matching change has since been declined', async () => {
+    const f = await resourceFixture();
+    const source = await f.service.prepare(f.request(), f.origin);
+    const prepareSet = () => sets(f).prepare({ proposal_id: source.proposal_id, request_id: randomUUID() }, f.origin);
+    const pending: LocalChangeSetInspection[] = [];
+    for (let i = 0; i < 51; i++) pending.push(await prepareSet());
+    const ids = pending.map(view => view.change_set_id).sort().reverse();
+    f.clock.now++;
+    const expired = await prepareSet(), other = await prepareSet();
+    f.db.prepare('UPDATE local_change_sets SET expires_at=? WHERE change_set_id=?').run(f.clock.now, expired.change_set_id);
+    f.db.prepare('UPDATE local_change_sets SET owner_id=? WHERE change_set_id=?').run('another', other.change_set_id);
+    const open = vi.spyOn(f.storage.localUndo!.codec, 'open');
+    const list = (args: unknown) => sets(f).list(parseLocalChangeSetList(args), f.origin);
+    const recent = list({ history: 'recent', cursor: '' });
+    expect(recent.items[0]).toMatchObject({ change_set_id: expired.change_set_id, status: 'expired' });
+    expect(recent.items.map(item => item.change_set_id).slice(1)).toEqual(ids.slice(0, 49));
+    expect(list({ cursor: '' }).items.map(item => item.change_set_id)).toEqual([...ids, expired.change_set_id].sort().slice(0, 50));
+    expect(() => list({ history: 'recent', cursor: other.change_set_id })).toThrow(/Refresh/);
+    expect(() => list({ history: 'anything', cursor: '' })).toThrow();
+    const first = list({ history: 'needs_review', cursor: '' });
+    expect(first.items.map(item => item.change_set_id)).toEqual(ids.slice(0, 50));
+    expect(first.next_cursor).toBe(ids[49]);
+    expect(first.items.every(item => item.review === undefined)).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+    const anchor = pending.find(item => item.change_set_id === first.next_cursor)!;
+    await sets(f).decide({ ...approve(anchor), decision: 'deny' }, f.origin);
+    const tail = list({ history: 'needs_review', cursor: first.next_cursor });
+    expect(tail.items.map(item => item.change_set_id)).toEqual(ids.slice(50));
+    expect(tail.next_cursor).toBeNull();
+  });
+
+  it('filters on confirmed receipts and live undo availability, including when stored completion loses proof', async () => {
+    const f = await resourceFixture(), { decision } = await prepare(f);
+    const inspect = (history: 'can_undo' | 'needs_checking') => sets(f).list({ cursor: '', history }, f.origin).items;
+    const saved = await sets(f).decide(decision, f.origin);
+    expect(inspect('can_undo')).toEqual([saved]);
+    expect(inspect('needs_checking')).toEqual([]);
+    f.db.prepare('DELETE FROM local_update_inverses WHERE receipt_id=?').run(saved.receipts[0]!.local_receipt.receipt_id);
+    expect(inspect('can_undo')).toEqual([]);
+    expect(inspect('needs_checking')).toEqual([]);
+    f.db.prepare('DELETE FROM local_change_set_members WHERE change_set_id=?').run(saved.change_set_id);
+    expect(inspect('needs_checking')).toMatchObject([{ change_set_id: saved.change_set_id, status: 'unknown', receipts: [] }]);
+  });
+
   it('refuses a private preview when its owner is revoked during decryption',async () => {
     const f = await resourceFixture(), { view } = await prepare(f);
     const codec = f.storage.localUndo!.codec, open = codec.open.bind(codec);

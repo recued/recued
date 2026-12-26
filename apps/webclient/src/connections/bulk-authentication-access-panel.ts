@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import { authenticationAccessRecheckResults, isAuthenticationRepairWorklist, type AuthenticationAccessChoice, type AuthenticationRepairCaller,
   type AuthenticationRepairGroup } from '@recued/contracts';
 import type { ManagedOAuthCaller } from '../settings/managed-oauth-panel.js';
@@ -93,7 +94,7 @@ export const createBulkAuthenticationAccessPanel = (deps: { document: Document; 
   };
   const renderAccountPicker = (section: HTMLElement, unit: string): void => {
     for (const message of unavailable) section.appendChild(node('p', message));
-    if (rechecking && observedAt !== undefined) section.appendChild(node('p', 'Local results read: ' + new Date(observedAt).toLocaleString() + '. Refresh to include checks completed since then.'));
+    if (rechecking && observedAt !== undefined) section.appendChild(node('p', 'Local results read: ' + formatClientDateTime(observedAt) + '. Refresh to include checks completed since then.'));
     const listTools = node('div');
     listTools.className = 'bulk-access-list-tools';
     listTools.appendChild(button(rechecking ? 'Show all saved accounts' : 'Recheck failed or unconfirmed reads', 'mode', () => {
@@ -128,7 +129,7 @@ export const createBulkAuthenticationAccessPanel = (deps: { document: Document; 
       const identity = node('span');
       const name = node('span', group.label);
       name.className = 'bulk-access-account-name';
-      const meta = node('span', 'evidence' in group ? group.evidence.length + ' non-passing read resource' + (group.evidence.length === 1 ? '' : 's') + ' · Finished ' + new Date(group.evidence[0]!.finished_at!).toLocaleString()
+      const meta = node('span', 'evidence' in group ? group.evidence.length + ' non-passing read resource' + (group.evidence.length === 1 ? '' : 's') + ' · Finished ' + formatClientDateTime(group.evidence[0]!.finished_at!)
         : group.authentication === 'direct_oauth' ? 'Recued direct OAuth' : group.authentication === 'broker' ? 'Broker sign-in' : 'Saved authentication');
       meta.className = 'bulk-access-account-meta';
       identity.appendChild(name);

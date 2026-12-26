@@ -43,10 +43,29 @@ const FAKES: Pick<
   | 'notificationKindPolicyDeps'
   | 'quietHoursDeps'
   | 'reminderDeps'
+  | 'arrivalOffersRpcDeps'
+  | 'arrivalSuggestionsRpcDeps'
   | 'receptionRecordDeps'
   | 'receptionManageMintDeps'
   | 'receptionLookupRevokeDeps'
 > = {
+  arrivalOffersRpcDeps: {
+    clientTokens: { get: () => null },
+    offers: {
+      list: async () => [],
+      never: (offer_id) => ({ offer_id }),
+      arm: async () => { throw new Error('An unpaired client reached arming'); },
+    },
+  },
+  arrivalSuggestionsRpcDeps: {
+    clientTokens: { get: () => null },
+    suggestions: {
+      consider: async () => {},
+      list: async () => [],
+      answer: async () => { throw new Error('An unpaired client reached an answer'); },
+      automate: async () => { throw new Error('An unpaired client made an automation'); },
+    },
+  },
   archiveDeps: {
     runtime: {} as never,
     dataPath: '/recued-archive-wiring-probe-nonexistent',
@@ -142,6 +161,35 @@ describe('rpc-dep forwarding into the ws-server (server.ts)', () => {
     });
     afterAll(async () => {
       await server.close();
+    });
+
+    it('checks for a paired owner before showing, dismissing or arming an arrival offer', async () => {
+      const ws = await connectWs(server.port);
+      try {
+        const offer = { offer_id: 'aoffer_test' };
+        const calls = { list: {}, never: offer, arm: { ...offer, request_id: 'press-1' },
+          expected_files: {}, file_examples: {}, csv_columns: {}, accept_file: {}, expect_file: {}, stop_expecting_file: {} };
+        for (const [method, args] of Object.entries(calls)) {
+          const result = await callRpc(ws, `automation.arrival_offers.${method}`, args);
+          expect(result.error?.code, method).toBe('unauthorized');
+        }
+      } finally {
+        ws.close();
+      }
+    });
+
+    it('checks for a paired owner before showing, answering or automating a suggestion (D-348 slices 4c, 4d)', async () => {
+      const ws = await connectWs(server.port);
+      try {
+        const calls = { list: {}, answer: { suggestion_id: 'suggestion-1', answer: 'do_it' },
+          automate: { suggestion_id: 'suggestion-1', request_id: 'press-1' } };
+        for (const [method, args] of Object.entries(calls)) {
+          const result = await callRpc(ws, `automation.arrival_suggestions.${method}`, args);
+          expect(result.error?.code, method).toBe('unauthorized');
+        }
+      } finally {
+        ws.close();
+      }
     });
 
     it('server.archive.import is wired (reaches the handler → not_found, not not_configured)', async () => {

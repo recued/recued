@@ -40,14 +40,17 @@ interface Turn {
   readonly model_source_id: string;
 }
 
-const setup = (answers: Record<string, unknown> = {}, opts: { chat?: 'none'; start?: 'fails' } = {}) => {
+const setup = (answers: Record<string, unknown> = {}, opts: { chat?: 'none'; start?: 'fails'; unread?: true } = {}) => {
   const db = new Database(':memory:');
   dbs.push(db);
   ensureChatSchema(db);
   let clock = NOW;
   const store = createAiAutomationStore(db, createPreapprovalCodec(() => new Uint8Array(32).fill(7)), () => clock);
   const asked: Array<Record<string, unknown>> = [];
-  const notices: Array<{ dish_id: string; case_id: string; message: { title: string; text: string } }> = [];
+  const notices: Array<{ dish_id: string; case_id: string; message: { title: string; text: string }; chat_session_id?: string }> = [];
+  /** What each turn leaves without a reply, and its end. */
+  let open: readonly string[] = [];
+  const ends: Array<() => void> = [];
   const logs: string[] = [];
   let fails = 0;
   const turns: Turn[] = [];
@@ -69,19 +72,23 @@ const setup = (answers: Record<string, unknown> = {}, opts: { chat?: 'none'; sta
     },
     notice: async (notice) => { notices.push(notice); },
     // The case's Chat, kept on the case as the composition keeps it.
-    caseChat: async (held) => {
+    caseChat: async (held, title) => {
       if (opts.chat === 'none') return null;
       chats.push(held.case_id);
       const chat_session_id = held.chat_session_id ?? `chat-${held.case_id}`;
       db.prepare('INSERT OR IGNORE INTO chat_sessions (session_id, created_at, last_active_at, title) VALUES (?,?,?,?)')
-        .run(chat_session_id, clock, clock, 'A comment under your video');
+        .run(chat_session_id, clock, clock, title);
       store.attachChat(held.case_id, chat_session_id);
-      return { chat_session_id, title: 'A comment under your video' };
+      return { chat_session_id, title };
     },
     startTurn: async (args) => {
       if (opts.start === 'fails') throw new Error('the chat is busy');
       turns.push(args as Turn);
-      return { turn_id: `turn-${String(turns.length)}` };
+      return { turn_id: `turn-${String(turns.length)}`, ended: new Promise<void>((done) => { ends.push(done); }) };
+    },
+    leftOpen: async () => {
+      if (opts.unread === true) throw new Error('the case could not be read');
+      return open;
     },
     ownerAnswered: async (case_id) => { answered.push(case_id); },
     now: () => clock,
@@ -100,6 +107,14 @@ const setup = (answers: Record<string, unknown> = {}, opts: { chat?: 'none'; sta
     store, work, asked, notices, logs, read, waiting, turns, chats, answered,
     at: (when: number) => { clock = when; },
     set fails(n: number) { fails = n; },
+    /** These have no reply now. */
+    set left(ids: readonly string[]) { open = ids; },
+    /** The newest turn ends, leaving these without a reply. */
+    ended: async (...left: string[]) => {
+      open = left;
+      ends.at(-1)!();
+      await new Promise((done) => { setTimeout(done, 0); });
+    },
   };
 };
 
@@ -264,5 +279,102 @@ describe('D-410 slice 12g, its second part, its third step — a comment case\'s
     await failing.work.work(DISH, SETTINGS);
     expect(failing.logs.filter((message) => message.includes('turn was not started'))).toHaveLength(1);
     expect(await failing.waiting(case_id)).toBe(0);
+  });
+});
+
+// 2026-12-24 — played with four comments at once: "How long does it stay in the oven?", which the notes do not say, was
+// left alone, rightly, and nothing reached the owner's phone. Only its Chat said so, one of three with the same name.
+describe('a comment its turn left without a reply', () => {
+  const OVEN = 'How long does it stay in the oven?';
+
+  it('is told to the owner once the turn is over, quoting it, its place the case\'s Chat, named by the video', async () => {
+    const w = setup({ [OVEN]: { rank: 'normal' } });
+    const case_id = await w.read(thread(comment('Ugx1', ANA, NOW, OVEN)));
+    expect(w.store.nameCommentVideo(case_id, 'vid_1', 'Lemon drizzle cake')).toBe(true);
+    await w.work.work(DISH, SETTINGS);
+    expect(w.turns[0]!.title).toBe('A comment under “Lemon drizzle cake”');
+    expect(w.notices).toEqual([]);
+    await w.ended('Ugx1');
+    expect(w.notices).toEqual([{ dish_id: 'dsh_channel', case_id, chat_session_id: `chat-${case_id}`, message: {
+      title: 'AI automation: a comment has no reply',
+      text: 'A comment under your video “Lemon drizzle cake” has no reply: “How long does it stay in the oven?” The automation wrote'
+        + ' none, so it is yours to answer. Its chat says why.',
+    } }]);
+    // Nothing new: nothing said again.
+    await w.work.work(DISH, SETTINGS);
+    expect(w.notices).toHaveLength(1);
+  });
+
+  it('is not told when a reply waits or was posted, or when it held nothing to answer', async () => {
+    const replied = setup({ [OVEN]: { rank: 'normal' } });
+    await replied.read(thread(comment('Ugx1', ANA, NOW, OVEN)));
+    await replied.work.work(DISH, SETTINGS);
+    await replied.ended();
+    expect(replied.notices).toEqual([]);
+    const thanks = setup();
+    await thanks.read(thread(comment('Ugx1', ANA, NOW, 'Thank you, that was lovely!')));
+    await thanks.work.work(DISH, SETTINGS);
+    await thanks.ended('Ugx1');
+    expect(thanks.notices).toEqual([]);
+  });
+
+  it('is the newest that needed an answer, though someone said thanks after it; none before the owner\'s own reply', async () => {
+    const w = setup({ [OVEN]: { rank: 'normal' }, 'Which tin?': { rank: 'normal' } });
+    await w.read(thread(comment('Ugx1', ANA, NOW, OVEN), comment('Ugx1.r1', BEN, NOW + MINUTE, 'Which tin?'),
+      comment('Ugx1.r2', ANA, NOW + 2 * MINUTE, 'Thanks!')));
+    await w.work.work(DISH, SETTINGS);
+    await w.ended('Ugx1', 'Ugx1.r1', 'Ugx1.r2');
+    expect(w.notices.map((notice) => notice.message.text)).toEqual([expect.stringContaining('“Which tin?”')]);
+    const own = setup({ [OVEN]: { rank: 'normal' } });
+    await own.read(thread(comment('Ugx1', ANA, NOW, OVEN), comment('Ugx1.r1', OWNER, NOW + MINUTE, '45 minutes.'),
+      comment('Ugx1.r2', ANA, NOW + 2 * MINUTE, 'Thanks!')));
+    await own.work.work(DISH, SETTINGS);
+    await own.ended('Ugx1.r2');
+    expect(own.notices).toEqual([]);
+  });
+
+  it('is not told twice when it was told as Critical; a second one in that case is', async () => {
+    const w = setup({ 'I know where your shop is.': { rank: 'critical' }, 'I mean it.': { rank: 'critical' } });
+    const case_id = await w.read(thread(comment('Ugx1', ANA, NOW, 'I know where your shop is.')));
+    w.store.nameCommentVideo(case_id, 'vid_1', 'Lemon drizzle cake');
+    await w.work.work(DISH, SETTINGS);
+    await w.ended('Ugx1');
+    expect(w.notices.map((notice) => notice.message)).toEqual([{ title: 'AI automation: a comment needs you',
+      text: 'A comment under your video “Lemon drizzle cake” needs you: “I know where your shop is.” The automation rated it Critical.' }]);
+    await w.store.takeCommentThread(case_id, thread(comment('Ugx1', ANA, NOW, 'I know where your shop is.'),
+      comment('Ugx1.r1', ANA, NOW + MINUTE, 'I mean it.')), CHANNEL);
+    await w.work.work(DISH, SETTINGS);
+    await w.ended('Ugx1', 'Ugx1.r1');
+    expect(w.notices.map((notice) => notice.message.title))
+      .toEqual(['AI automation: a comment needs you', 'AI automation: a comment has no reply']);
+    expect(w.notices[1]!.message.text).toContain('“I mean it.”');
+  });
+
+  // 2026-12-25 — a case whose turn could not even be started was written in the log and nowhere else.
+  it.each([['its turn could not be started', { start: 'fails' as const }], ['it has no Chat', { chat: 'none' as const }]])(
+    'is told when %s, its place the automation\'s page, and once', async (_why, opts) => {
+      const w = setup({ [OVEN]: { rank: 'normal' } }, opts);
+      const case_id = await w.read(thread(comment('Ugx1', ANA, NOW, OVEN)));
+      w.store.nameCommentVideo(case_id, 'vid_1', 'Lemon drizzle cake'); w.left = ['Ugx1'];
+      await w.work.work(DISH, SETTINGS); await w.work.work(DISH, SETTINGS);
+      expect(w.notices).toEqual([{ dish_id: 'dsh_channel', case_id, message: {
+        title: 'AI automation: a comment has no reply',
+        text: 'A comment under your video “Lemon drizzle cake” has no reply: “How long does it stay in the oven?” Recued could not start'
+          + ' work on it, so it is yours to answer.',
+      } }]);
+      // Thanks, or one already answered: nothing to tell.
+      const thanks = setup({}, opts); await thanks.read(thread(comment('Ugx1', ANA, NOW, 'Thank you!'))); thanks.left = ['Ugx1'];
+      await thanks.work.work(DISH, SETTINGS); expect(thanks.notices).toEqual([]);
+      const replied = setup({ [OVEN]: { rank: 'normal' } }, opts); await replied.read(thread(comment('Ugx1', ANA, NOW, OVEN)));
+      await replied.work.work(DISH, SETTINGS); expect(replied.notices).toEqual([]);
+    });
+
+  it('is said in the log when the case could not be read, and the sweep goes on', async () => {
+    const w = setup({ [OVEN]: { rank: 'normal' } }, { unread: true });
+    await w.read(thread(comment('Ugx1', ANA, NOW, OVEN)));
+    await w.work.work(DISH, SETTINGS);
+    await w.ended('Ugx1');
+    expect(w.notices).toEqual([]);
+    expect(w.logs).toContain('ai automation: a comment left without a reply was not told');
   });
 });

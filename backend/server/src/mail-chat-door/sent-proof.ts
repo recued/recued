@@ -100,7 +100,7 @@
  *
  *  Spec: D-318 §4.2, §4.9, §4.13, §8 steps 2, 3 and 6, §8.18. */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import type Database from 'better-sqlite3';
 import {
@@ -108,6 +108,9 @@ import {
   isMailReconciliationId,
   MAIL_CHAT_BURST_MAX,
   MAIL_CHAT_BURST_WINDOW_MS,
+  MAIL_CHAT_TEST_TTL_MS,
+  mailChatTestSubject,
+  type MailChatDoorRecentArgs,
   type MailSentByMessageIdResult,
 } from '@recued/contracts';
 import { extractAskId, type NotificationMessage } from '@recued/notification';
@@ -318,6 +321,10 @@ export interface MailChatSentProof {
   get(chat_slug: string, rfc_message_id: string): MailChatRequest | null;
   /** Step 7 — a chat mailbox's latest requests, newest first. */
   recent(chat_slug: string, limit: number): MailChatRequestProgress[];
+  /** Volatile, mailbox-bound reference for the owner's test. No mail is sent. */
+  test(query: MailChatDoorRecentArgs['test']):
+    | { status: 'watching'; code: string; request: MailChatRequestProgress | null }
+    | { status: 'expired' | 'changed' };
   /** Does an email referring to these Message-IDs (nearest first) continue a
    *  conversation of this chat mailbox — one chat has, or a request of it still
    *  on its way? One mailbox reads it to tell a reply from the owner's own mail
@@ -560,6 +567,41 @@ export const createMailChatSentProof = (deps: MailChatSentProofDeps): MailChatSe
       @received_at, 'pending', @arrived_at, @html_text, @html_cut, @attached_email, @recovered, @sender_auth,
       @stamped_by)`);
   const selectOne = db.prepare('SELECT * FROM mail_chat_requests WHERE chat_slug = ? AND rfc_message_id = ?');
+  // A watch only observes inserts that have already passed the normal filters.
+  // Keep a bounded set per running door. A restart loses the watch, never the
+  // mail. Poll by the original row even after it rolls out of Recent.
+  const tests = new Map<string, {
+    mailbox: string; address: string | null; prefix: string | null; expires: number; id?: string;
+  }>();
+  const pruneTests = (at: number): void => {
+    for (const [code, watch] of tests) if (at >= watch.expires) tests.delete(code);
+  };
+  const test: MailChatSentProof['test'] = (query) => {
+    const current = door.get();
+    const mailbox = current.chat_mailbox;
+    if (mailbox === null || mailbox !== query.chat_mailbox || current.chat_address !== query.chat_address
+      || current.ask_prefix !== query.ask_prefix || current.paused_at !== null) {
+      return { status: 'changed' };
+    }
+    const at = now();
+    pruneTests(at);
+    if (query.code === undefined) {
+      // Eviction has the same visible outcome as a restart. Multiple tabs
+      // can watch independently without an unbounded allocation per click.
+      if (tests.size >= 32) tests.delete(tests.keys().next().value!);
+      const code = randomBytes(8).toString('hex');
+      tests.set(code, { mailbox, address: current.chat_address, prefix: current.ask_prefix, expires: at + MAIL_CHAT_TEST_TTL_MS });
+      return { status: 'watching', code, request: null };
+    }
+    const watch = tests.get(query.code);
+    if (watch === undefined || watch.mailbox !== mailbox || watch.address !== current.chat_address
+      || watch.prefix !== current.ask_prefix) return { status: 'expired' };
+    if (watch.id === undefined) return { status: 'watching', code: query.code, request: null };
+    const row = selectOne.get(mailbox, watch.id) as RequestRow | undefined;
+    if (row === undefined) return { status: 'expired' };
+    return { status: 'watching', code: query.code, request: { ...toRequest(row), admit_reason: row.admit_reason } };
+  };
+
   const selectRecent = db.prepare(`SELECT * FROM mail_chat_requests WHERE chat_slug = ?
     ORDER BY arrived_at DESC, rowid DESC LIMIT ?`);
   const selectDue = db.prepare(`SELECT * FROM mail_chat_requests
@@ -1230,6 +1272,17 @@ export const createMailChatSentProof = (deps: MailChatSentProofDeps): MailChatSe
           sender_auth: sender.result,
           stamped_by: sender.stamped_by,
         }).changes > 0;
+        if (added && tests.size > 0 && settings.paused_at === null) {
+          pruneTests(arrived_at);
+          const subject = msg.subject.trim();
+          const code = subject.slice(subject.lastIndexOf(' ') + 1);
+          const watch = tests.get(code);
+          if (watch !== undefined && watch.id === undefined && watch.mailbox === ctx.slug
+            && watch.address === settings.chat_address && watch.prefix === prefix
+            && subject === mailChatTestSubject(prefix, code)) {
+            watch.id = rfc_message_id;
+          }
+        }
         if (added && started) void tick();
       } catch (error) {
         log?.('warn', 'chat mailbox request could not be recorded', {
@@ -1301,6 +1354,7 @@ export const createMailChatSentProof = (deps: MailChatSentProofDeps): MailChatSe
       const row = selectOne.get(chat_slug, rfc_message_id) as RequestRow | undefined;
       return row === undefined ? null : toRequest(row);
     },
+    test,
     recent(chat_slug, limit): MailChatRequestProgress[] {
       return (selectRecent.all(chat_slug, Math.max(0, Math.floor(limit))) as RequestRow[])
         .map((row) => ({ ...toRequest(row), admit_reason: row.admit_reason }));

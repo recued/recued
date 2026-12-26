@@ -17,6 +17,7 @@
     "@recued/renderer": "*",
     "@recued/transforms": "*",
     "@recued/ui-shared": "*",
+    "@recued/warehouse-events": "*",
     "jsonc-parser": "^3.3.1"
   },
   "dependencies": {

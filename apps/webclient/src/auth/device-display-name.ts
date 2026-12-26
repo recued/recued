@@ -116,7 +116,15 @@ export const deriveDeviceDisplayName = (
  *  reading `globalThis.crypto` in the boot path) so the pure
  *  `deriveDeviceDisplayName` stays trivially testable. Best-effort —
  *  any access failure falls through to the bare default. */
-export const resolveDeviceDisplayName = (): string => {
+export const resolveDeviceDisplayName = (): string => deriveDeviceDisplayName(browserHints());
+
+/** The operating system this page runs on, as the device roster names it. Null when it cannot be told. */
+export const resolveDeviceOs = (): string | null => {
+  const { userAgent, platform, uaDataPlatform } = browserHints();
+  return detectOs(userAgent ?? '', platform ?? '', uaDataPlatform ?? '');
+};
+
+const browserHints = (): DeriveDeviceDisplayNameInput => {
   try {
     const nav = (globalThis as {
       navigator?: {
@@ -125,13 +133,12 @@ export const resolveDeviceDisplayName = (): string => {
         userAgentData?: { platform?: string };
       };
     }).navigator;
-    if (!nav) return deriveDeviceDisplayName();
-    return deriveDeviceDisplayName({
-      userAgent: nav.userAgent ?? null,
-      platform: nav.platform ?? null,
-      uaDataPlatform: nav.userAgentData?.platform ?? null,
-    });
+    return {
+      userAgent: nav?.userAgent ?? null,
+      platform: nav?.platform ?? null,
+      uaDataPlatform: nav?.userAgentData?.platform ?? null,
+    };
   } catch {
-    return deriveDeviceDisplayName();
+    return {};
   }
 };

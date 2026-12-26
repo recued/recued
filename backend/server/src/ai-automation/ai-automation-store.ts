@@ -45,8 +45,8 @@
  *
  *  D-410 slice 12e, its third part (ruling 34) — `ai_automation_case_threads`: a tenant's request's second thread, the one
  *  Recued's own email to the contractor opened, kept by that email's reconciliation id before it goes and joined to the
- *  case once its copy lands (its thread key), so the contractor's answer is the case's and no other automation works
- *  it; with the address it went to as a key (`aiAutomationSenderKey`), never the address, so an answer from another is
+ *  case once its send names it, or its copy lands (its thread key), so the contractor's answer is the case's and no
+ *  other automation works it; with the address it went to as a key (`aiAutomationSenderKey`), never the address, so an answer from another is
  *  told as one. It is never the case's own thread: the owner writing in it answers no tenant's email and withdraws
  *  nothing. A thread a later email to a contractor lands in too is that email's: what is answered in it is answered to
  *  the newest.
@@ -57,9 +57,13 @@
  *  cases, messages, answered senders and learned keys (`forgetDish`). A message row is a few ids and a state, and goes with its case. Nothing here
  *  holds a mail body: the case's Chat holds the conversation, under the chat's own key. */
 import { createHash, randomUUID } from 'node:crypto';
+import { createPlaybookEvidence } from './playbook-evidence.js';
+import { createLiveCaseStore } from './live-case-store.js';
+import { createCaseSteps, type CaseStepSource } from './case-steps.js';
 import type Database from 'better-sqlite3';
 import {
   canCorrectAiAutomationAction, type AiAutomationWrongCallResult,
+  type AutomationCaseCursor, type AutomationEventCursor, type AutomationCaseEvent,
   RpcError, AI_AUTOMATION_ACTION_OUTCOMES, higherIncidentRank, isAiAutomationActionOutcome, isGridCell, isIncidentRank,
   aiAutomationCaseNextTimerAt, newOutreachCaseLife, newSupportCaseLife, parseAiAutomationCaseLife, stepAiAutomationCase,
   switchAiAutomationCasePlaybook, type AiAutomationActionOutcome, type AiAutomationCaseEvent, type AiAutomationCaseLife,
@@ -74,7 +78,7 @@ import {
   // D-410 slice 12d, its second part — a store's order (ruling 31).
   aiAutomationStoreOrderCaseKey, newStoreOrderCaseLife, type StoreOrderRead,
   // D-410 slice 12g, its second part — a comment on the owner's YouTube channel (ruling 35).
-  type DiscordCommentChannel, aiAutomationCommentCaseKey, commentAuthorOf, newCommentCaseLife, readCommentThread, type CommentAuthor, type CommentNews,
+  type DiscordCommentChannel, aiAutomationCommentCaseKey, commentAuthorOf, commentVideoTitleOf, newCommentCaseLife, readCommentThread, type CommentAuthor, type CommentNews,
   isCommentState, COMMENT_STATE_WORDS, type ChatSessionAiCase,
   type CommentRead, type CommentThreadRead,
   // D-410 slice 12e, its second part — a tenant's request, on its sender's contract (ruling 32).
@@ -130,6 +134,10 @@ export interface AiAutomationCaseDetails {
   /** D-410 slice 12b — a getting-paid case's newest reminder, as its own email landed back in the mailbox: the next
    *  reminder answers it, in its thread. Absent: none has landed yet. Slice 12e, its fourth part — a rent case's too. */
   readonly reminder_mail?: { readonly slug: string; readonly record_id: string };
+  /** The newest reminder's own Message-ID, and the one it answered, as its send gave them: the next reminder answers it
+   *  though its copy never lands (an IMAP account that reads only its inbox). Absent: sent before this was kept, or by a
+   *  provider whose send gives no Message-ID (Gmail), whose copy always lands. */
+  readonly reminder_sent?: { readonly message_id: string; readonly in_reply_to?: string };
   /** D-410 slice 12c — an errand case's email its commitment was read from (the bill, the renewal's notice): the
    *  company's, whom its replies answer, and whose thread it holds. Absent: not learned yet. */
   readonly source_mail?: { readonly slug: string; readonly record_id: string };
@@ -402,12 +410,13 @@ const lifeOfRow = (raw: string | null): AiAutomationCaseLife => {
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 
 /** D-410 slice 10 — what the digest counts of an automation's log, in a span: what went on its own, by column from 2
- *  and never in rehearsal, as its cell or a learned rule let it run or as Notify first's call went at its time; and the
+ *  and never in rehearsal, as its cell or a learned rule let it run (2026-12-25 — not one that then failed, or became a
+ *  draft) or as Notify first's call went at its time; and the
  *  calls its grid refused (a pause, or the owner holding the case, is no refusal). Each is one condition over
  *  `ai_automation_actions` as `a` names it, its `?`s the span's from and to, as often as `DIGEST_LOG_SPAN_PARAMS` says.
  *  The digest counts these, and its link shows them (slice 10, its third step's third part), so they cannot drift. */
 const digestLogCounted = (a: string): Readonly<Record<AiAutomationLogCountedKind, string>> => ({
-  on_its_own: `${a}rehearsal=0 AND json_extract(${a}grid,'$.action_rank')>=2 AND ((${a}decision='run' AND ${a}decided_at>?`
+  on_its_own: `${a}rehearsal=0 AND json_extract(${a}grid,'$.action_rank')>=2 AND ((${a}decision='run' AND ${a}outcome='auto' AND ${a}decided_at>?`
     + ` AND ${a}decided_at<=?) OR (${a}outcome='went' AND ${a}settled_at>? AND ${a}settled_at<=?))`,
   refused: `${a}decision='refuse' AND json_extract(${a}grid,'$.paused') IS NULL AND json_extract(${a}grid,'$.held') IS NULL`
     + ` AND ${a}decided_at>? AND ${a}decided_at<=?`,
@@ -447,6 +456,8 @@ export const createAiAutomationStore = (
   db: Database.Database, codec: PreapprovalCodec, now: () => number = Date.now,
   options: {
     /** Slice 4a — told after each change to what a case shows its owner. A listener that throws changes nothing. */
+    readonly caseSteps?: (dish: string) => CaseStepSource | undefined;
+    readonly stepsChanged?: () => void;
     readonly onCaseChanged?: (change: AiAutomationCaseChange) => void;
     /** D-410 slice 10 — told after each Notify first item kept, told to its owner, moved, or forgotten with its
      *  automation: what waits to go changed (Today, §17.1). By its automation alone. A listener that throws changes
@@ -468,6 +479,7 @@ export const createAiAutomationStore = (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS ai_automation_cases_updated ON ai_automation_cases(dish_id, updated_at, case_id);
   CREATE INDEX IF NOT EXISTS ai_automation_cases_sender ON ai_automation_cases(dish_id, sender_key, state);
   CREATE TABLE IF NOT EXISTS ai_automation_messages (
     dish_id TEXT NOT NULL,
@@ -483,6 +495,7 @@ export const createAiAutomationStore = (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (dish_id, slug, record_id)
   );
+  CREATE INDEX IF NOT EXISTS ai_automation_messages_case ON ai_automation_messages(case_id, created_at);
   CREATE INDEX IF NOT EXISTS ai_automation_messages_due ON ai_automation_messages(state, next_at);
   CREATE TABLE IF NOT EXISTS ai_automation_answered (
     dish_id TEXT NOT NULL,
@@ -820,6 +833,7 @@ export const createAiAutomationStore = (
   };
 
   /** Call inside the transaction that records the event. Publish the case only after it commits. */
+  const caseSteps = createCaseSteps(db, now, options.caseSteps);
   const stepInTransaction = (
     case_id: string, event: AiAutomationCaseEvent, settings: AiAutomationCaseStepSettings = {},
   ): AiAutomationCaseStep | null => {
@@ -853,7 +867,19 @@ export const createAiAutomationStore = (
         AND (outcome='auto' OR outcome='went') AND rehearsal=0 AND json_extract(grid,'$.action_rank')>=2`)
         .run(reason, case_id, now() - (AI_AUTOMATION_LIMIT_HISTORY_DAYS + 1) * 86_400_000);
     }
+    if ((event.kind==='take_over' || event.kind==='hand_back') && before.handed_over!==next.life.handed_over)
+      evidence.recordEvent(row.dish_id,case_id,event.kind);
+    // Only an incoming message completes a measured wait. A second send, quiet close or
+    // handoff may change the timer without any customer response. Booking has no waiting_since.
+    if (event.kind === 'message') evidence.recordEvent(row.dish_id,case_id,'received');
+    if (event.kind === 'reply_sent' && !event.reminder && !next.life.closed && !next.life.handed_over)
+      evidence.recordEvent(row.dish_id,case_id,'awaiting');
+    if (!before.closed && next.life.closed) evidence.recordEvent(row.dish_id,case_id,'closed');
     keepEnds(case_id, row.dish_id, before, next);
+    if (event.kind === 'message' || event.kind === 'reply_sent' || event.kind === 'take_over' || next.life.closed ||
+        (event.kind === 'booking_made' && next.life.playbook === 'booking' && next.life.booking) ||
+        (event.kind === 'no' && (event.cause === 'denied' || event.cause === 'stopped'))) live.retire(case_id);
+    if (caseSteps.record(case_id, row.dish_id, before, event, next) && options.stepsChanged) queueMicrotask(options.stepsChanged);
     return next;
   };
 
@@ -904,6 +930,8 @@ export const createAiAutomationStore = (
       ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(commitment_key) as CaseRow | undefined;
     return row ? toCase(row) : null;
   };
+  const live = createLiveCaseStore(db, now, id => changed(id));
+  const evidence = createPlaybookEvidence(db,codec,now,caseSteps);
   /** Slice 4a — tell the listener a case's view changed. Never throws: an announcement is not the change. */
   const changed = (case_id: string): void => {
     if (options.onCaseChanged === undefined) return;
@@ -1056,9 +1084,60 @@ export const createAiAutomationStore = (
   };
 
   return {
+    caseSteps, live, evidence,
+    changeReminder(input: import('@recued/contracts').ChangeReminderRequest) {
+      codec.assertUnlocked();
+      const result=db.transaction(()=>{
+        const reminder=caseSteps.changeReminder(input);
+        evidence.recordEvent(input.automation_id,input.case_id,input.minutes===1440?'day':'two_days');
+        return reminder;
+      }).immediate();
+      changed(input.case_id);
+      if (options.stepsChanged) queueMicrotask(options.stepsChanged);
+      return result;
+    },
     assertUnlocked: (): void => codec.assertUnlocked(),
     caseByThread,
     caseById,
+    hasPriorBooking(caseId: string): boolean {
+      return !!db.prepare(`SELECT 1 FROM ai_automation_cases history JOIN ai_automation_cases current
+        ON current.dish_id=history.dish_id AND current.sender_key=history.sender_key
+        WHERE current.case_id=? AND current.forged=0 AND history.forged=0 AND history.case_id<>current.case_id
+        AND json_extract(history.life,'$.playbook')='booking' AND json_extract(history.life,'$.booking.id') IS NOT NULL LIMIT 1`)
+        .get(caseId);
+    },
+    /** Include cases without a Chat or a single action. Equal update times page by case id. */
+    casesOf(dish: string, limit: number, cursor?: AutomationCaseCursor) {
+      const query = 'SELECT case_id, chat_session_id, updated_at FROM ai_automation_cases WHERE dish_id=?';
+      const order = ' ORDER BY updated_at DESC, case_id DESC LIMIT ?';
+      return (cursor
+        ? db.prepare(query + ' AND (updated_at, case_id) < (?, ?)' + order).all(dish, cursor.updated_at, cursor.case_id, limit)
+        : db.prepare(query + order).all(dish, limit)) as Array<AutomationCaseCursor & { chat_session_id: string | null }>;
+    },
+    /** Read the retained events of a single case. Only the selected action rows need their grid opened.
+     * A decision and a later settlement have separate positions. Equal timestamps page in a fixed order. */
+    caseEvents(id: string, limit: number, cursor?: AutomationEventCursor) {
+      const rows = db.prepare(`WITH events(at, position, kind, action, name, unconfirmed) AS (
+        SELECT created_at, rowid*8, 'mail', NULL, NULL, 0 FROM ai_automation_messages WHERE case_id=@id
+        UNION ALL SELECT created_at, rowid*8+1, CASE WHEN by_whom='owner' THEN 'owner_comment' ELSE 'comment' END,
+          NULL, NULL, 0 FROM ai_automation_comments WHERE case_id=@id
+        UNION ALL SELECT decided_at, rowid*8+2, 'action', action_id, NULL, 0 FROM ai_automation_actions WHERE case_id=@id
+        UNION ALL SELECT settled_at, rowid*8+3, 'outcome', action_id, NULL, 0 FROM ai_automation_actions
+          WHERE case_id=@id AND settled_at > decided_at AND outcome IS NOT NULL
+        UNION ALL SELECT ended_at, rowid*8+4, 'milestone', NULL, end_kind, unconfirmed FROM ai_automation_case_ends WHERE case_id=@id
+      ), page AS (
+        SELECT * FROM events WHERE (at, position) < (@at, @position) ORDER BY at DESC, position DESC LIMIT @limit
+      ) SELECT page.*, a.* FROM page LEFT JOIN ai_automation_actions a ON a.action_id=page.action
+        ORDER BY page.at DESC, page.position DESC`).all({
+          id, limit, at: cursor?.at ?? Number.MAX_SAFE_INTEGER, position: cursor?.position ?? Number.MAX_SAFE_INTEGER,
+        }) as Array<AutomationEventCursor & ActionRow & { kind: AutomationCaseEvent['kind']; name: string; unconfirmed: number }>;
+      return rows.map(row => {
+        const { at, position, kind } = row;
+        if (kind === 'action' || kind === 'outcome') return { at, position, kind, action: toAction(row) };
+        if (kind === 'milestone') return { at, position, kind, name: row.name, unconfirmed: row.unconfirmed === 1 };
+        return { at, position, kind };
+      });
+    },
     /** Slice 4a — the case a Chat is, if one is: a Chat is one thread's, and a thread one case's (§7). */
     caseByChat(chat_session_id: string): AiAutomationCase | null {
       const row = db.prepare('SELECT * FROM ai_automation_cases WHERE chat_session_id=? ORDER BY updated_at DESC LIMIT 1')
@@ -1101,7 +1180,7 @@ export const createAiAutomationStore = (
       return row?.dish_id ?? null;
     },
     /** D-410 slice 12e, its third part — Recued's email to a tenant's request's contractor, kept before it goes (ruling
-     *  34): its thread joins the case once its copy lands (`contractorThreadLanded`). `repair_at`: when the repair it asks
+     *  34): its thread joins the case as its send names it, else once its copy lands (`contractorThreadLanded`). `repair_at`: when the repair it asks
      *  about was reported, so an answer in it about an earlier repair is told as one; `to`: the address it goes to, kept
      *  as a key, so an answer from another is told as one. Kept once: the same email again is the same. */
     noteContractorThread(input: {
@@ -1112,7 +1191,7 @@ export const createAiAutomationStore = (
         SELECT ?, case_id, dish_id, NULL, ?, ?, ? FROM ai_automation_cases WHERE case_id=?`)
         .run(input.reconciliation_id, input.repair_at, aiAutomationSenderKey(input.to), now(), input.case_id);
     },
-    /** That email's copy landed in the mailbox, in this thread: the thread is its case's now. One an earlier email to a
+    /** That email went, or its copy landed in the mailbox, in this thread: the thread is its case's now. One an earlier email to a
      *  contractor joined (a provider that threads by subject) is this one's from now: an answer in it answers the newest.
      *  The case it joined; null for any other email, one whose thread joined already, or a thread that is a case's own. */
     contractorThreadLanded(reconciliation_id: string, thread_key: string): string | null {
@@ -1250,6 +1329,7 @@ export const createAiAutomationStore = (
     async openGettingPaidCase(input: {
       readonly dish_id: string; readonly invoice_key: string; readonly sender: string; readonly slug: string;
       readonly due_on: string; readonly time_zone?: string;
+      readonly reserve?: (case_id:string) => boolean;
     }): Promise<{ readonly case: AiAutomationCase; readonly opened: boolean } | null> {
       const kept = gettingPaidCaseOf(input.invoice_key);
       if (kept !== null) return { case: kept, opened: false };
@@ -1258,10 +1338,11 @@ export const createAiAutomationStore = (
       const sealed = await codec.seal({
         sender: input.sender, slug: input.slug, thread_id: null, variables: {},
       } satisfies AiAutomationCaseDetails);
-      const opened = db.transaction((): { readonly case: AiAutomationCase; readonly opened: boolean } => {
+      const opened = db.transaction((): { readonly case: AiAutomationCase; readonly opened: boolean } | null => {
         const again = gettingPaidCaseOf(input.invoice_key);
         if (again !== null) return { case: again, opened: false };
         const case_id = `case_${randomUUID()}`;
+        if (input.reserve && !input.reserve(case_id)) return null;
         const at = now();
         db.prepare(`INSERT INTO ai_automation_cases
           (thread_key,dish_id,case_id,sender_key,rank,rated_max,forged,state,chat_session_id,ciphertext,created_at,updated_at,life,timer_at)
@@ -1270,7 +1351,7 @@ export const createAiAutomationStore = (
             JSON.stringify(life), aiAutomationCaseNextTimerAt(life) ?? null);
         return { case: caseById(case_id)!, opened: true };
       })();
-      if (opened.opened) changed(opened.case.case_id);
+      if (opened?.opened) changed(opened.case.case_id);
       return opened;
     },
     /** D-410 slice 12e, its fourth part — a rent case, opened on a live contract (ruling 34): keyed by itself until its
@@ -1510,6 +1591,18 @@ export const createAiAutomationStore = (
       return (db.prepare(`SELECT * FROM ai_automation_cases WHERE dish_id=? AND state='open' AND life IS NOT NULL
         AND json_valid(life) AND json_extract(life,'$.playbook')='comment' ORDER BY created_at, case_id`)
         .all(dish_id) as CaseRow[]).map(toCase);
+    },
+    /** D-410 slice 12g — the title of the video a comment's case is under, kept once read. Whether it was: not for a case
+     *  of another video, nor for one that has it. */
+    nameCommentVideo(case_id: string, video_id: string, title: unknown): boolean {
+      const video_title = commentVideoTitleOf(title);
+      if (video_title === undefined) return false;
+      return db.transaction((): boolean => {
+        const life = caseById(case_id)?.life;
+        if (life?.playbook !== 'comment' || life.video_id !== video_id || life.video_title !== undefined) return false;
+        db.prepare('UPDATE ai_automation_cases SET life=? WHERE case_id=?').run(JSON.stringify({ ...life, video_title }), case_id);
+        return true;
+      })();
     },
     /** D-410 slice 12g, its second part — a read of a comment case's thread, taken in (`readCommentThread`): how far the
      *  case has read moves past it, and what it tells is kept in order, a commenter's comment sealed, waiting. Read twice,
@@ -1761,20 +1854,27 @@ export const createAiAutomationStore = (
         AND (json_extract(life,'$.reminded')=1 OR json_extract(life,'$.reminders')>0)
         ORDER BY created_at, case_id`).all() as CaseRow[]).map(toCase);
     },
-    /** D-410 slice 12b — a reminder's own email, landed back in the mailbox (or, from Gmail, its thread, as the send
-     *  returned it): the case keeps it as its newest reminder, which the next one answers, and a case still keyed by
-     *  itself moves to that email's thread, so the client's reply lands in it. Only to a thread no other case holds: one
-     *  that is taken leaves the case where it is. `mail`: the email, once it landed. Whether the case moved. A case with
-     *  no details is left as it is. */
+    /** D-410 slice 12b — a reminder's own email, as its send named it (`sent`, `reminderSentOf`) or once its copy landed
+     *  back in the mailbox (`mail`): the case keeps it as its newest reminder, which the next one answers, and a case
+     *  still keyed by itself moves to that email's thread, so the client's reply lands in it. Only to a thread no other
+     *  case holds: one that is taken leaves the case where it is. `sent` null: its send gave no Message-ID, and an older
+     *  reminder's is forgotten. Whether the case moved. A case with no details is left as it is. */
     async reminderLanded(case_id: string, landed: {
       readonly thread_key?: string; readonly slug: string; readonly thread_id: string | null;
       readonly mail?: { readonly slug: string; readonly record_id: string };
+      readonly sent?: { readonly message_id: string; readonly in_reply_to?: string } | null;
     }): Promise<boolean> {
-      const done = await changeDetails(case_id, (read) => read === null ? null : {
-        ...read, slug: landed.slug,
-        ...(landed.thread_id !== null ? { thread_id: landed.thread_id } : {}),
-        ...(landed.mail !== undefined ? { reminder_mail: { slug: landed.mail.slug, record_id: landed.mail.record_id } } : {}),
-      } satisfies AiAutomationCaseDetails, (wrote): boolean => {
+      const done = await changeDetails(case_id, (read) => {
+        if (read === null) return null;
+        const { reminder_sent: earlier, ...kept } = read;
+        const sent = landed.sent === undefined ? earlier : landed.sent;
+        return {
+          ...kept, slug: landed.slug,
+          ...(landed.thread_id !== null ? { thread_id: landed.thread_id } : {}),
+          ...(landed.mail !== undefined ? { reminder_mail: { slug: landed.mail.slug, record_id: landed.mail.record_id } } : {}),
+          ...(sent != null ? { reminder_sent: sent } : {}),
+        } satisfies AiAutomationCaseDetails;
+      }, (wrote): boolean => {
         if (!wrote) return false;
         const row = db.prepare('SELECT thread_key FROM ai_automation_cases WHERE case_id=?').get(case_id) as { thread_key: string };
         // D-410 slice 12e, its fourth part — a rent case's too, keyed by itself until then.
@@ -2237,6 +2337,19 @@ export const createAiAutomationStore = (
       changed(input.case_id);
       return toAction(db.prepare('SELECT * FROM ai_automation_actions WHERE action_id=?').get(action_id) as ActionRow);
     },
+    /** 2026-12-25 — a call its cell let run is kept as done from the moment it is let go. This is what it came to when it
+     *  was not done: `failed`, or `withdrawn` (a send kept as a draft, the case being the owner's by then; what was let go
+     *  as a draft was one). The newest such call of its turn, once; null when the log holds none. */
+    ranOtherwise(run: { readonly case_id: string; readonly turn_id: string; readonly tool_name: string; readonly args_hash: string },
+      outcome: 'failed' | 'withdrawn'): AiAutomationAction | null {
+      const row = db.prepare(`UPDATE ai_automation_actions SET outcome=?, settled_at=? WHERE rowid=(SELECT rowid FROM
+        ai_automation_actions WHERE case_id=? AND turn_id=? AND tool_name=? AND args_hash=? AND decision='run' AND outcome='auto'
+        AND (?='failed' OR json_extract(grid,'$.action_rank')>=2) ORDER BY rowid DESC LIMIT 1) RETURNING *`)
+        .get(outcome, now(), run.case_id, run.turn_id, run.tool_name, run.args_hash, outcome) as ActionRow | undefined;
+      if (row === undefined) return null;
+      changed(row.case_id);
+      return toAction(row);
+    },
     /** D-410 part 5d, step 3b — the owner's ask a waiting action was put as, once it was raised: kept once, and only while
      *  the action still waits (an answer that got there first leaves nothing to withdraw). */
     noteAsk(action_id: string, ask_id: string): boolean {
@@ -2470,6 +2583,12 @@ export const createAiAutomationStore = (
       const row = db.prepare(`SELECT * FROM ai_automation_actions WHERE case_id=? AND settles=? AND decision='ask'
         AND outcome IS NULL ORDER BY decided_at, rowid LIMIT 1`).get(case_id, settles) as ActionRow | undefined;
       return row === undefined ? null : toAction(row);
+    },
+    /** D-419 — the automation's cases by kind: how many are open, and when one last moved. */
+    caseKinds(dish_id: string): { playbook: AiAutomationPlaybookId; open: number; last_at: number }[] {
+      return db.prepare(`SELECT coalesce(json_extract(life,'$.playbook'),'support') AS playbook, sum(state='open') AS open,
+        max(updated_at) AS last_at FROM ai_automation_cases WHERE dish_id=? GROUP BY 1`).all(dish_id) as
+        { playbook: AiAutomationPlaybookId; open: number; last_at: number }[];
     },
     /** The case's asks still waiting for an answer, oldest first. */
     waitingAsks(case_id: string): AiAutomationAction[] {
@@ -2735,12 +2854,14 @@ export const createAiAutomationStore = (
     forgetDish(dish_id: string): void {
       let items = 0;
       db.transaction(() => {
+        live.forget(dish_id);
         items = db.prepare('DELETE FROM ai_automation_notify_items WHERE dish_id=?').run(dish_id).changes;
         db.prepare('DELETE FROM ai_automation_action_keys WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_learn_keys WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_turn_reads WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_actions WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_messages WHERE dish_id=?').run(dish_id);
+        db.prepare('DELETE FROM ai_automation_case_steps WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_case_ends WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_errand_asks WHERE dish_id=?').run(dish_id);
         db.prepare('DELETE FROM ai_automation_store_order_reads WHERE dish_id=?').run(dish_id);

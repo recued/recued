@@ -86,18 +86,26 @@ export const to_checklist: TransformFn = (p, ctx) => {
   return { title: p.title, items: evaluated };
 };
 
-export const to_table: TransformFn = (p) => {
+/** A money column or card field with its currency beside it, so that whoever draws the result, or reads it, knows: the one it
+ *  names, else the one the recipe says its amounts are in. */
+const inItsCurrency = <T extends TableColumn | SummaryField>(field: T, ctx: TransformContext): T => {
+  if (field === null || typeof field !== 'object' || field.format !== 'currency') return field;
+  if (Object.hasOwn(field, 'currency')) return { ...field, currency: field.currency ?? null };
+  return ctx.currency === undefined ? field : { ...field, currency: ctx.currency };
+};
+
+export const to_table: TransformFn = (p, ctx) => {
   const columns = p.columns as TableColumn[];
   const rows = p.array as unknown[];
   return {
-    columns: Array.isArray(columns) ? columns : [],
+    columns: Array.isArray(columns) ? columns.map((column) => inItsCurrency(column, ctx)) : [],
     rows: Array.isArray(rows) ? rows : [],
   };
 };
 
-export const to_summary: TransformFn = (p) => {
+export const to_summary: TransformFn = (p, ctx) => {
   const fields = p.fields as SummaryField[];
-  return { fields: Array.isArray(fields) ? fields : [] };
+  return { fields: Array.isArray(fields) ? fields.map((field) => inItsCurrency(field, ctx)) : [] };
 };
 
 interface CsvColumn { field: string; label: string }

@@ -97,6 +97,19 @@ describe('D-325 one situation tool and independent bounded prefetch', () => {
     expect(JSON.stringify(answer)).toContain(root.asset_id); expect(JSON.stringify(answer)).toContain(root.rule_id);
     expect(native.clusters[0]!.items[0]!.context).toEqual({ root });
   });
+  it('gives a reminder whose id is a word by that word, which the AI can send back', async () => {
+    // D-167, 2026-12-24: hidden, "service" was gone from the reminder's own title too.
+    const root = { kind: 'rule' as const, asset_id: 'private-asset-identifier', rule_id: 'service' };
+    const { access } = drive([fact(root.asset_id, { title: 'Service pump', ref: { collection: 'asset', id: root.asset_id, field: 'rules.service' }, context: { root } })]);
+    const resolver = createMetaFieldPrivacyResolver({ getEntitySchemas: () => [], getEntityPrivacyTags: () => CANONICAL_PII_ENTITY_PRIVACY_TAGS });
+    const plan = createPiiEgressPlanForSession({ ledgerStore: piiEgress.createSessionLedgerStore(), resolver }, 'worded-reminder', 'chat');
+    const block = renderEntityPartsForEgress(await prefetch(access, 'Service pump'), plan).join('\n');
+    const row = JSON.parse(block.split('\n').find(line => line.startsWith('{'))!) as { what: { value: string }; context: { root: typeof root } };
+    expect(row.what.value).toBe('Service pump'); expect(row.context.root.rule_id).toBe('service'); expect(row.context.root.asset_id).not.toBe(root.asset_id);
+    const corpus = groundingCorpusFromPacket(JSON.stringify({ prefetch: block }));
+    expect(ungroundedArgumentsInCall({ context: row.context }, corpus)).toEqual([]);
+    expect(ungroundedArgumentsInCall({ context: { root: { ...row.context.root, rule_id: 'inspection' } } }, corpus)).not.toEqual([]);
+  });
   it('qualifies bounded matching on versioned golden and held-out prompts, including known irrelevant name hits', async () => {
     const rows = [fact('passport-ana', { title: 'Passport · Ana' }), fact('passport-child', { title: 'Passport · Child' }),
       fact('boiler', { title: 'Boiler service' }), fact('insurance', { title: 'Travel insurance', place: { key: 'city:lisbon', name: 'Lisbon' } })];
@@ -167,7 +180,7 @@ describe('D-325 one situation tool and independent bounded prefetch', () => {
     await expect(access.read(input, source)).rejects.toThrow(/core.situation.read/); expect(read).not.toHaveBeenCalled();
     grant(source.contract_id, 'core.situation.read', true);
     // Work itself is separately owner-default-only.
-    expect(await access.read(input, source)).toEqual({ clusters: [], omitted: 0, ambiguous: [] }); expect(read).not.toHaveBeenCalled();
+    expect(await access.read(input, source)).toEqual({ looked_at: [], clusters: [], omitted: 0, ambiguous: [] }); expect(read).not.toHaveBeenCalled();
     grant(source.contract_id, 'core.work-entity.read', true); grant(source.contract_id, 'data.asset', false);
     expect((await access.read(input, source)).omitted).toBe(0); expect(read).not.toHaveBeenCalled();
     grant(source.contract_id, 'data.asset', true); expect((await access.read(input, source)).clusters).toHaveLength(1);

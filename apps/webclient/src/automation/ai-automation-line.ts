@@ -22,7 +22,8 @@
  *  `dishes.update`: a save of the dish keeps Auto as it is. */
 
 import {
-  AI_AUTOMATION_ALIAS_NOTE, AI_AUTOMATION_COMMENT_MODEL_NOTE,
+  isFreePoolSource,
+  AI_AUTOMATION_ALIAS_NOTE, aiAutomationCommentModelNote,
   HIRING_TRACKERS, HIRING_PROCEDURE_WORDS, type HiringTracker,
   AI_AUTOMATION_AUTO_NOTHING_MORE,
   AI_AUTOMATION_AUTO_REVIEW_MOVED,
@@ -32,7 +33,7 @@ import {
   // D-410 slice 12c, its fourth part — its errands' setting.
   AI_AUTOMATION_ERRAND_WORDS,
   GETTING_PAID_TIMING,
-  aiAutomationAiLine,
+  aiAutomationSentLine,
   aiAutomationPaymentReminderSample,
   aiAutomationReplyWithAiLine,
   type AiAutomationReminderMailboxes,
@@ -178,7 +179,7 @@ export interface AiAutomationModelChoice {
 
 /** What aliasing hides from the model, and what it does not (§18.1). Shown wherever the choice is made, and on the
  *  automation's What it does, whose server words it from the same contracts constant. */
-export { AI_AUTOMATION_ALIAS_NOTE, AI_AUTOMATION_COMMENT_MODEL_NOTE };
+export { AI_AUTOMATION_ALIAS_NOTE, aiAutomationCommentModelNote };
 
 /** A source by its fixed name, for a choice no longer set up. */
 const SOURCE_NAME: Readonly<Record<ChatModelSourceId, string>> = {
@@ -214,17 +215,19 @@ export const aiAutomationModelChoices = (config: LlmConfigRecord | null): AiAuto
       const slot = readLlmSlotDetail(config, option.id);
       const provider = slot?.provider || 'its provider';
       const model = slot?.model ?? '';
-      const destination = `${provider}${model !== '' ? ` (${model})` : ''}, on your own key.`;
+      const connected = !!asRecord(config?.[option.id])?.ai_connection_id;
+      const destination = `${provider}${model !== '' ? ` (${model})` : ''}, ${connected ? 'using your connected account' : 'on your own key'}.`;
       return {
         id: option.id,
-        label: `Your key: ${option.label}`,
+        label: connected ? option.label : `Your key: ${option.label}`,
         goesTo: `Customers' emails go to ${destination}`,
         commentsGoTo: `Comments go to ${destination}`,
       };
     }
     const entries = (Array.isArray(config?.free_pool) ? config.free_pool as unknown[] : [])
       .map(asRecord)
-      .filter((entry): entry is Record<string, unknown> => entry !== null && entry.enabled !== false);
+      .filter((entry): entry is Record<string, unknown> => entry !== null && entry.enabled !== false
+        && !entry.ai_connection_status && isFreePoolSource(entry));
     const providers = entries.map(freeProviderTerms);
     const names = [...new Set(providers.map((p) => p.name))];
     const flagged = [...new Map(providers.filter((p) => p.terms !== '').map((p) => [p.name, p])).values()];
@@ -817,7 +820,7 @@ const modelNote = (selected: ChatModelSourceId | '', models: AiAutomationLineVie
   const choice = models.find((candidate) => candidate.id === selected);
   if (publicReplies(works)) {
     const to = choice?.commentsGoTo ?? '';
-    return `<p class="automation-ai-note">${e(to)} ${e(AI_AUTOMATION_COMMENT_MODEL_NOTE)}</p>`;
+    return `<p class="automation-ai-note">${e(to)} ${e(aiAutomationCommentModelNote(works === 'discord'))}</p>`;
   }
   return `<p class="automation-ai-note">${choice !== undefined ? `${e(choice.goesTo)} ` : ''}${e(AI_AUTOMATION_ALIAS_NOTE)}</p>`;
 };
@@ -1209,6 +1212,7 @@ export const renderAiAutomationLine = (view: AiAutomationLineView): string => {
     <p class="automation-ai-head"><span class="automation-ai-title">AI automation</span>
       <span class="automation-ai-chip automation-ai-chip--${e(state)}">${e(chipWords(state, view.works))}</span>
       <span class="automation-ai-sentence">${e(stateSentence(state, settings, view.works))}</span></p>
+    ${settings?.inbox ? `<p class="automation-ai-sentence">This watches only <strong>${e(settings.inbox.slug)}</strong>. Replacing that account stops new mail reaching it. <a href="#approvals">Open Approvals</a></p>` : ''}
     ${switchedOver ? links(view) : ''}
     ${switchedOver && open === null && (view.works === undefined || publicReplies(view.works))
       ? `${Array.isArray(models) && (models.length > 0 || selected !== '') ? modelSelect(view, selected, models) : ''}${modelNote(selected, models, view.works)}`
@@ -1286,9 +1290,10 @@ const invoiceControls = (view: AiAutomationLineView): string => {
     ...(read === 'reading' ? [words.reading] : read === 'unavailable' ? [words.unreadable] : []),
     ...(view.remindedBy !== undefined && from !== undefined ? [words.reminded_by(view.remindedBy)] : []),
   ];
-  const line = view.settings === undefined ? undefined : aiAutomationAiLine(view.settings);
+  // Recued words a reminder itself, so it goes with the line of an email no AI wrote.
+  const line = view.settings === undefined ? undefined : aiAutomationSentLine(view.settings);
   const samples = Array.from({ length: GETTING_PAID_TIMING.reminders }, (_, index) => {
-    const sample = aiAutomationPaymentReminderSample(index + 1, view.settings?.voice?.speaks_for);
+    const sample = aiAutomationPaymentReminderSample(index + 1);
     return `<div class="automation-ai-reminder-text"><p class="automation-ai-reminder-subject">${e(sample.subject)}</p>
       <p class="automation-ai-reminder-body">${e(aiAutomationReplyWithAiLine(sample.body, line))}</p></div>`;
   }).join('');

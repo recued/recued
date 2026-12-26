@@ -1,9 +1,7 @@
 /** Settings → Privacy → Learning (D-219 slice 9c).
  *
- *  One control: whether Recued asks, after a turn where it worked through
- *  several steps, how the result turned out. That answer is the ONLY thing that
- *  becomes precedent — the substrate stopped counting its own account of a turn
- *  in D-219 — so this toggle is the tap for everything the AI learns from you.
+ *  The owner can stop requests for feedback and review past examples.
+ *  Independently verified outcomes can still count with feedback turned off.
  *
  *  Persisted as the per-pair `chat.execution_case_offer` instance pref
  *  (`prefs.get` / `prefs.set` pair rpc), like the Transparency panel next door.
@@ -38,6 +36,7 @@ import type {
 } from '@recued/contracts';
 import { getPref } from '@recued/contracts';
 import { renderActionLabel } from '@recued/ui-shared';
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -150,6 +149,8 @@ export type LearningDraftRecipeCaller = (args: {
 }>;
 
 export interface MountLearningPanelOptions {
+  historyLink?: (id: 'learned-requests' | 'browser-steps', title: string) => HTMLAnchorElement;
+  onReviewForget?: () => void;
   host: HTMLElement;
   document: Document;
   runPrefsGet: LearningPrefsGetCaller;
@@ -216,8 +217,9 @@ export interface LearningPanelMount {
   /** User-started preference, Forget, or recipe-draft work that has not
    *  settled. Excludes only the draft being handed to the Kitchen. */
   hasInFlightWork(): boolean;
-  /** A finished, already-paid-for recipe draft whose local Kitchen handoff
-   *  failed and would be lost if this panel were torn down. */
+  /** Unsubmitted instructions and finished drafts awaiting Kitchen handoff. */
+  hasEditedInstructions(): boolean;
+  dismissReview(): void;
   hasUnsavedChanges(): boolean;
   /** Latest initial or retry load, including history after settings succeed. */
   whenLoaded(): Promise<void>;
@@ -249,10 +251,7 @@ const DRAFT_HANDOFF_ERROR =
  *  how a turn went. Say that, and name the other source instead of implying
  *  there is none. */
 const OFFER_DETAIL =
-  'When Recued takes several steps to answer you, it asks whether '
-  + 'it got it right. It never takes its own word for it. It only counts '
-  + 'what you say, or something it can check for itself. This is the same on '
-  + 'every device. You are asked once, not once per screen.';
+  'This is the same on every device. Recued asks once and learns from your answer or an outcome it can verify.';
 
 export const mountLearningPanel = (
   opts: MountLearningPanelOptions,
@@ -302,6 +301,17 @@ export const mountLearningPanel = (
   let handoffCaseId: string | null = null;
   let pendingOfferValue: boolean | null = null;
   const promptFor = (case_id: string): string => drafts.get(case_id) ?? '';
+  const hasEditedInstructions = (): boolean => !disposed && Array.from(drafts.keys())
+    .some(id => id !== state.drafting && id !== handoffCaseId);
+  // A refusal is retryable in the current review. It must never arm a
+  // destructive action again after the owner has navigated elsewhere.
+  let reviewVersion = 0;
+  const dismissReview = (): void => {
+    reviewVersion++;
+    if (!disposed && (state.armed || state.flowArmed)) setState({ armed: null, flowArmed: null });
+  };
+  const historyBusy = (): boolean => state.drafting !== null || state.forgetting !== null || state.flowBusy !== null;
+  const hasSteps = !!(opts.runFlowForget && opts.runFlowRecipe && opts.onFlowDraftReady);
 
   opts.host.setAttribute(LEARNING_PANEL_HOST_ATTR, '');
 
@@ -384,6 +394,7 @@ export const mountLearningPanel = (
   };
 
   const caseFocusAttributes = [LEARNING_PANEL_CASES_RETRY_ATTR,
+    'data-recued-learning-cancel-forget', 'data-recued-learning-cancel-draft',
     LEARNING_PANEL_DRAFT_PROMPT_ATTR, LEARNING_PANEL_DRAFT_ATTR,
     LEARNING_PANEL_FLOW_RECIPE_ATTR, LEARNING_PANEL_FLOW_FORGET_ATTR,
     LEARNING_PANEL_FORGET_ATTR, LEARNING_PANEL_CASES_ERROR_ATTR,
@@ -489,6 +500,7 @@ export const mountLearningPanel = (
 
   const doForget = async (case_id: string): Promise<void> => {
     if (!opts.runCaseForget) return;
+    const review = reviewVersion;
     const previousIndex = state.cases?.findIndex(
       (entry) => entry.case_id === case_id,
     ) ?? 0;
@@ -507,6 +519,7 @@ export const mountLearningPanel = (
     try {
       await opts.runCaseForget({ case_id });
       if (disposed) return;
+      drafts.delete(case_id);
       // ⛔ RE-READ rather than splicing the row out locally. Forgetting removes
       // the case's SOURCE reports, and a report shared with another case takes
       // that one with it — the server says what actually went, and a local
@@ -532,7 +545,7 @@ export const mountLearningPanel = (
       );
       setState({
         forgetting: null,
-        armed: case_id,
+        armed: review === reviewVersion ? case_id : null,
         forgetError: { case_id, message: humanizeRpcError(err) },
       });
       if (returnToForget) {
@@ -587,7 +600,7 @@ export const mountLearningPanel = (
       LEARNING_PANEL_DRAFT_ATTR,
       case_id,
     );
-    setState({ drafting: case_id, draftArmed: case_id, draftError: null });
+    setState({ drafting: case_id, draftArmed: case_id, draftError: null, armed: null, flowArmed: null });
     if (returnFromDraft) {
       focusByAttribute(LEARNING_PANEL_DRAFT_ATTR, case_id);
     }
@@ -649,6 +662,7 @@ export const mountLearningPanel = (
       // storage is full, retrying must retry only this local transfer — never
       // ask the model to write the same recipe (and spend quota) again.
       const source = state.cases?.find(entry => entry.case_id === case_id);
+      drafts.delete(case_id);
       retainedDrafts.set(case_id, { ...completed, label: source ? caseRequestLabel(source) : 'the learned request' });
       // The host may synchronously route to the Kitchen. During that one
       // callback only this draft is excluded from the leave guard. Other
@@ -723,6 +737,8 @@ export const mountLearningPanel = (
       const failed = state.phase === 'error';
       if (failed && !loadFailed) {
         loadFailed = true;
+        if (opts.runCasesList) loadFeedback.setAttribute('data-recued-learning-requests', '');
+        if (hasSteps) loadFeedback.setAttribute('data-recued-learning-steps', '');
         loadFeedback.appendChild(prefsRetry);
       }
       loadStatus.className = failed ? '' : 'learning-muted';
@@ -836,8 +852,7 @@ export const mountLearningPanel = (
     block.setAttribute('aria-label', 'What Recued has learned');
     const heading = doc.createElement('h4');
     heading.className = 'learning-row-label';
-    heading.textContent = 'What Recued has learned';
-    block.appendChild(heading);
+    heading.textContent = 'Learned requests';
 
     if (casesReading || state.casesError !== null || state.cases === null) {
       const failed = state.casesError !== null && !casesReading;
@@ -857,31 +872,39 @@ export const mountLearningPanel = (
       }
     }
     if (state.casesError !== null || state.cases === null) {
-      renderRetainedDrafts(block, new Set());
-      opts.host.appendChild(block);
-      return;
-    }
-    const flowsShown = renderFlows(block);
-    if (state.cases.length === 0 && !flowsShown) {
-      const empty = doc.createElement('div');
-      empty.setAttribute(LEARNING_PANEL_CASES_EMPTY_ATTR, '');
-      empty.setAttribute('tabindex', '-1');
-      empty.className = 'learning-muted';
-      // Names the ONE way anything gets here, so an empty list reads as a
-      // stage rather than as a failure.
-      empty.textContent =
-        'Nothing yet. Recued only learns from the ones you answer, so this fills '
-        + 'up as you tell it how things went.';
-      block.appendChild(empty);
+      if (state.casesError) {
+        block.setAttribute('data-recued-learning-requests', '');
+        if (hasSteps) block.setAttribute('data-recued-learning-steps', '');
+      }
       renderRetainedDrafts(block, new Set());
       opts.host.appendChild(block);
       return;
     }
 
-    for (const entry of state.cases) {
-      block.appendChild(renderCase(entry));
+    const requests = doc.createElement('section');
+    requests.setAttribute('data-recued-learning-requests', '');
+    requests.appendChild(heading);
+    const flowCount = hasSteps ? state.flows?.length ?? 0 : 0;
+    if (opts.historyLink && !casesReading) {
+      const links = doc.createElement('nav');
+      links.className = 'learning-links';
+      links.setAttribute('aria-label', 'Saved activity');
+      links.appendChild(opts.historyLink('learned-requests', `Learned requests (${state.cases.length})`));
+      if (hasSteps) links.appendChild(opts.historyLink('browser-steps', `Browser steps (${flowCount})`));
+      block.appendChild(links);
     }
-    renderRetainedDrafts(block, new Set(state.cases.map(entry => entry.case_id)));
+    if (state.cases.length === 0) {
+      const empty = doc.createElement('div');
+      if (!flowCount) empty.setAttribute(LEARNING_PANEL_CASES_EMPTY_ATTR, '');
+      empty.setAttribute('tabindex', '-1');
+      empty.className = 'learning-muted';
+      empty.textContent = 'No learned requests yet. Your feedback and outcomes Recued can verify can appear here.';
+      requests.appendChild(empty);
+    }
+    for (const entry of state.cases) requests.appendChild(renderCase(entry));
+    renderRetainedDrafts(requests, new Set(state.cases.map(entry => entry.case_id)));
+    block.appendChild(requests);
+    if (hasSteps) renderFlows(block);
     opts.host.appendChild(block);
   };
 
@@ -896,6 +919,23 @@ export const mountLearningPanel = (
   // A finished result belongs to this browser until its Kitchen handoff works,
   // even if the next history read fails or no longer contains its source case.
   const renderRetainedDrafts = (block: HTMLElement, listed: Set<string>): void => {
+    // A re-read can lose the source (even another case may share its
+    // reports). Leave unsent text available to copy or discard.
+    for (const [id, value] of drafts) {
+      if (listed.has(id)) continue;
+      const card = doc.createElement('div');
+      card.className = 'learning-case';
+      const label = doc.createElement('div');
+      label.textContent = 'The original request is unavailable. You can copy your unsent recipe instructions.';
+      const field = doc.createElement('textarea');
+      field.readOnly = true;
+      field.value = value;
+      field.setAttribute('aria-label', 'Unsent recipe instructions');
+      card.appendChild(label);
+      card.appendChild(field);
+      card.appendChild(cancelDraft(id));
+      block.appendChild(card);
+    }
     for (const [case_id, retained] of retainedDrafts) {
       if (listed.has(case_id)) continue;
       const card = doc.createElement('div'); card.className = 'learning-case';
@@ -906,9 +946,9 @@ export const mountLearningPanel = (
       button.className = 'rx-btn rx-btn-secondary'; button.innerHTML = renderActionLabel('forward', 'Open finished draft');
       button.setAttribute(LEARNING_PANEL_DRAFT_ATTR, case_id);
       button.setAttribute('aria-label', `Open finished draft from what it learned: ${retained.label} (${case_id})`);
-      button.setAttribute('aria-disabled', String(state.drafting !== null || state.forgetting !== null));
+      button.setAttribute('aria-disabled', String(historyBusy()));
       button.addEventListener('click', () => {
-        if (!disposed && state.drafting === null && state.forgetting === null) retryDraftHandoff(case_id);
+        if (!disposed && button.isConnected !== false && !historyBusy()) retryDraftHandoff(case_id);
       });
       card.appendChild(button);
       const error = doc.createElement('div'); error.className = 'learning-row-detail';
@@ -922,12 +962,15 @@ export const mountLearningPanel = (
     item.setAttribute(LEARNING_PANEL_CASE_ATTR, entry.case_id);
     item.className = 'learning-case';
 
+    const info = doc.createElement('div');
+    info.className = 'learning-summary';
+    item.appendChild(info);
     const request = doc.createElement('div');
     request.className = 'learning-row-label';
     // A shape with no intent facet is possible and must still be legible
     // rather than rendering as a blank row the owner cannot act on.
     request.textContent = caseRequestLabel(entry);
-    item.appendChild(request);
+    info.appendChild(request);
 
     for (const flow of entry.flows) {
       const steps = doc.createElement('div');
@@ -947,13 +990,14 @@ export const mountLearningPanel = (
       //
       // ⚠ The prefix is not decoration. Without it the row is a bare list of op
       // names, and the arrow was at least implicitly saying what the list WAS.
-      steps.textContent = `May need: ${flow.tools_that_may_be_needed.join(', ')}`;
-      item.appendChild(steps);
+      steps.textContent = `May need: ${flow.tools_that_may_be_needed
+        .map((tool) => (entry.action_titles?.[tool] === undefined ? tool : `“${entry.action_titles[tool]}”`)).join(', ')}`;
+      info.appendChild(steps);
       for (const line of flow.outcome) {
         const outcome = doc.createElement('div');
         outcome.className = 'learning-row-detail';
         outcome.textContent = line;
-        item.appendChild(outcome);
+        info.appendChild(outcome);
       }
     }
 
@@ -967,7 +1011,7 @@ export const mountLearningPanel = (
       inert.textContent =
         'Kept, but not used, because it points at steps that are no '
         + 'longer available.';
-      item.appendChild(inert);
+      info.appendChild(inert);
     }
 
     const meta = doc.createElement('div');
@@ -977,7 +1021,7 @@ export const mountLearningPanel = (
     meta.textContent =
       `Seen ${entry.request_observations === 1 ? 'once' : `${entry.request_observations} times`}`
       + `, last on ${new Date(entry.last_seen_at).toLocaleDateString()}`;
-    item.appendChild(meta);
+    info.appendChild(meta);
 
     // D-219 — "you already made one of these". ⛔ Rendered from the SERVER's
     // record, not inferred from the recipe list: a recipe of a similar name
@@ -1000,23 +1044,87 @@ export const mountLearningPanel = (
         ? `You made a recipe from this: ${describe(entry.authored[0]!)}`
         : `You made ${entry.authored.length} recipes from this: `
           + entry.authored.map(describe).join(', ');
-      item.appendChild(made);
+      info.appendChild(made);
     }
 
-    if (opts.runDraftRecipe && opts.onDraftReady) {
-      for (const node of renderDraft(entry)) item.appendChild(node);
-    }
+    const actions = doc.createElement('div');
+    actions.className = 'learning-actions';
     if (opts.runCaseForget) {
-      item.appendChild(renderForget(entry));
+      if (state.armed === entry.case_id) {
+        const warning = `Forget “${caseRequestLabel(entry)}”? This also removes any requests that share its reports.`
+          + (drafts.has(entry.case_id) ? ' Your unsent instructions for this request will be discarded.' : '');
+        info.appendChild(removalReview(warning, renderForget(entry), LEARNING_PANEL_FORGET_ATTR, entry.case_id));
+      }
       if (state.forgetError?.case_id === entry.case_id) {
         const error = doc.createElement('div');
         error.setAttribute(LEARNING_PANEL_FORGET_ERROR_ATTR, entry.case_id);
         error.setAttribute('role', 'alert');
         error.textContent = `Recued could not forget it: ${state.forgetError.message}`;
-        item.appendChild(error);
+        info.appendChild(error);
       }
     }
+    // Keep the instructions in memory during review. Editing the same
+    // request here would invalidate the warning about discarding its text.
+    if (opts.runDraftRecipe && opts.onDraftReady && state.armed !== entry.case_id) {
+      const draft = renderDraft(entry);
+      if (state.draftArmed === entry.case_id && !retainedDrafts.has(entry.case_id)) {
+        const editor = doc.createElement('div');
+        editor.className = 'learning-editor';
+        const title = doc.createElement('div');
+        title.className = 'learning-row-label';
+        title.textContent = 'Recipe instructions';
+        editor.appendChild(title);
+        for (const node of draft) editor.appendChild(node);
+        item.appendChild(editor);
+      } else {
+        for (const node of draft) actions.appendChild(node);
+      }
+    }
+    if (opts.runCaseForget && state.armed !== entry.case_id) actions.appendChild(renderForget(entry));
+    info.appendChild(actions);
     return item;
+  };
+
+  const cancelDraft = (id: string): HTMLButtonElement => {
+    const cancel = doc.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'rx-btn rx-btn-secondary';
+    cancel.textContent = 'Cancel';
+    cancel.setAttribute('data-recued-learning-cancel-draft', id);
+    cancel.disabled = historyBusy();
+    cancel.addEventListener('click', () => {
+      if (disposed || cancel.isConnected === false || historyBusy()) return;
+      if (drafts.has(id) && !doc.defaultView?.confirm?.('Discard these unsaved recipe instructions?')) return;
+      drafts.delete(id);
+      setState({ ...(state.draftArmed === id ? { draftArmed: null, draftError: null } : {}), armed: null, flowArmed: null });
+      if (!focusByAttribute(LEARNING_PANEL_DRAFT_ATTR, id)) focusByAttribute(LEARNING_PANEL_CASES_ATTR);
+    });
+    return cancel;
+  };
+
+  const removalReview = (warning: string, confirm: HTMLButtonElement, attr: string, id: string): HTMLElement => {
+    const review = doc.createElement('div');
+    review.className = 'learning-review';
+    const message = doc.createElement('div');
+    message.setAttribute('role', 'alert');
+    message.textContent = warning;
+    review.appendChild(message);
+    const actions = doc.createElement('div');
+    actions.className = 'learning-actions';
+    const cancel = doc.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'rx-btn rx-btn-secondary';
+    cancel.textContent = 'Cancel';
+    cancel.setAttribute('data-recued-learning-cancel-forget', id);
+    cancel.addEventListener('click', () => {
+      if (disposed || cancel.isConnected === false) return;
+      dismissReview();
+      focusByAttribute(attr, id);
+    });
+    actions.appendChild(cancel);
+    actions.appendChild(confirm);
+    review.appendChild(actions);
+    return review;
   };
 
   /** D-219 item 2b — turn this case into a recipe.
@@ -1034,11 +1142,11 @@ export const mountLearningPanel = (
     const armed = state.draftArmed === entry.case_id;
     const busy = state.drafting === entry.case_id;
     const retained = retainedDrafts.has(entry.case_id);
-    const actionsLocked = state.drafting !== null || state.forgetting !== null
+    const actionsLocked = historyBusy()
       || (!retained && (casesReading || state.casesError !== null));
     const caseLabel = caseAccessibleLabel(entry);
 
-    if (armed) {
+    if (armed && !retained) {
       const confirm = doc.createElement('div');
       confirm.setAttribute(LEARNING_PANEL_DRAFT_CONFIRM_ATTR, entry.case_id);
       confirm.className = 'learning-row-detail';
@@ -1058,12 +1166,14 @@ export const mountLearningPanel = (
         // the verdict: the polarity is only available as rendered prose, and
         // matching on prose to pick a placeholder would break the moment the
         // wording changed.
-        'You can say what this Recipe should do, or what should be different '
-        + 'from last time. For example: run it every Monday.',
+        'What should this Recipe do differently? For example, run it every Monday.',
       );
       (prompt as HTMLTextAreaElement).value = promptFor(entry.case_id);
+      prompt.readOnly = busy || state.forgetting === entry.case_id;
       prompt.addEventListener('input', () => {
-        drafts.set(entry.case_id, (prompt as HTMLTextAreaElement).value);
+        if (disposed || prompt.readOnly || prompt.isConnected === false) return;
+        if (prompt.value.length) drafts.set(entry.case_id, prompt.value);
+        else drafts.delete(entry.case_id);
       });
       nodes.push(prompt);
     }
@@ -1080,7 +1190,7 @@ export const mountLearningPanel = (
         ? 'Asking your AI…'
         : armed
           ? 'Yes, write the draft'
-          : 'Make a Recipe…');
+          : drafts.has(entry.case_id) ? 'Continue Recipe…' : 'Make a Recipe…');
     button.setAttribute(
       'aria-label',
       retained
@@ -1095,27 +1205,28 @@ export const mountLearningPanel = (
       button.setAttribute('aria-disabled', 'true');
       if (busy) button.setAttribute('aria-busy', 'true');
     }
-    button.addEventListener('click', () => {
-      if (disposed || state.drafting !== null || state.forgetting !== null) return;
+    button.addEventListener('click', event => {
+      if (disposed || button.isConnected === false || historyBusy()) return;
       if (retainedDrafts.has(entry.case_id)) {
+        dismissReview();
         retryDraftHandoff(entry.case_id);
         return;
       }
       if (casesReading || state.casesError !== null) return;
       if (state.draftArmed !== entry.case_id) {
-        const returnToDraft = elementHasFocus(
-          LEARNING_PANEL_DRAFT_ATTR,
-          entry.case_id,
-        );
-        setState({ draftArmed: entry.case_id, draftError: null });
-        if (returnToDraft) {
-          focusByAttribute(LEARNING_PANEL_DRAFT_ATTR, entry.case_id);
+        const reveal = event?.isTrusted || elementHasFocus(LEARNING_PANEL_DRAFT_ATTR, entry.case_id);
+        setState({ draftArmed: entry.case_id, draftError: null, armed: null, flowArmed: null });
+        if (reveal) {
+          focusByAttribute(LEARNING_PANEL_DRAFT_PROMPT_ATTR, entry.case_id);
+          const field = doc.activeElement as HTMLElement | null;
+          if (field?.hasAttribute?.(LEARNING_PANEL_DRAFT_PROMPT_ATTR)) scrollSettingsTarget(field, 'center');
         }
         return;
       }
       pendingDraft = doDraft(entry.case_id);
     });
     nodes.push(button);
+    if (armed && !retained) nodes.push(cancelDraft(entry.case_id));
 
     if (state.draftError?.case_id === entry.case_id) {
       const error = doc.createElement('div');
@@ -1130,10 +1241,10 @@ export const mountLearningPanel = (
   /** Two-tap, like the destructive control in `clear-this-browser-panel`.
    *  Forgetting deletes the source turns and the answer the owner gave about
    *  them; there is no undo, so a single stray tap must not do it. */
-  const renderForget = (entry: ExecutionCaseLearnedEntry): HTMLElement => {
+  const renderForget = (entry: ExecutionCaseLearnedEntry): HTMLButtonElement => {
     const armed = state.armed === entry.case_id;
     const busy = state.forgetting === entry.case_id;
-    const actionsLocked = state.forgetting !== null || state.drafting !== null || casesReading || state.casesError !== null;
+    const actionsLocked = historyBusy() || casesReading || state.casesError !== null;
     const caseLabel = caseAccessibleLabel(entry);
     const button = doc.createElement('button');
     button.setAttribute('type', 'button');
@@ -1156,17 +1267,13 @@ export const mountLearningPanel = (
       button.setAttribute('aria-disabled', 'true');
       if (busy) button.setAttribute('aria-busy', 'true');
     }
-    button.addEventListener('click', () => {
-      if (disposed || state.forgetting !== null || state.drafting !== null || casesReading || state.casesError !== null) return;
+    button.addEventListener('click', event => {
+      if (disposed || button.isConnected === false || historyBusy() || casesReading || state.casesError !== null) return;
       if (state.armed !== entry.case_id) {
-        const returnToForget = elementHasFocus(
-          LEARNING_PANEL_FORGET_ATTR,
-          entry.case_id,
-        );
-        setState({ armed: entry.case_id, forgetError: null });
-        if (returnToForget) {
-          focusByAttribute(LEARNING_PANEL_FORGET_ATTR, entry.case_id);
-        }
+        const reveal = event?.isTrusted || elementHasFocus(LEARNING_PANEL_FORGET_ATTR, entry.case_id);
+        opts.onReviewForget?.();
+        setState({ armed: entry.case_id, flowArmed: null, forgetError: null });
+        if (reveal) focusByAttribute(LEARNING_PANEL_FORGET_ATTR, entry.case_id);
         return;
       }
       pendingForget = doForget(entry.case_id);
@@ -1204,18 +1311,23 @@ export const mountLearningPanel = (
 
   /** D-335 slice W4 — the browser flows the owner kept from the "Worth remembering?" ask: their
    *  steps in the owner's words, Make a recipe and Forget. Whether any were shown. */
-  const renderFlows = (block: HTMLElement): boolean => {
+  const renderFlows = (block: HTMLElement): void => {
     const flows = state.flows ?? [];
-    if (flows.length === 0 || !opts.runFlowForget || !opts.runFlowRecipe || !opts.onFlowDraftReady) return false;
-    const section = doc.createElement('div');
-    section.setAttribute(LEARNING_PANEL_FLOWS_ATTR, '');
-    const label = doc.createElement('div');
+    const section = doc.createElement('section');
+    section.setAttribute('data-recued-learning-steps', '');
+    if (flows.length) section.setAttribute(LEARNING_PANEL_FLOWS_ATTR, '');
+    const label = doc.createElement('h4');
     label.className = 'learning-row-label';
     label.textContent = 'Browser steps you kept';
     section.appendChild(label);
     for (const flow of flows) section.appendChild(renderFlow(flow));
+    if (!flows.length) {
+      const empty = doc.createElement('div');
+      empty.className = 'learning-muted';
+      empty.textContent = 'No browser steps saved on this server.';
+      section.appendChild(empty);
+    }
     block.appendChild(section);
-    return true;
   };
   const renderFlow = (flow: ExecutionBrowserFlowEntry): HTMLElement => {
     const item = doc.createElement('div');
@@ -1250,7 +1362,7 @@ export const mountLearningPanel = (
     meta.className = 'learning-muted';
     meta.textContent = `Kept on ${new Date(flow.kept_at).toLocaleDateString()}`;
     item.appendChild(meta);
-    const locked = state.flowBusy !== null || casesReading || state.casesError !== null;
+    const locked = historyBusy() || casesReading || state.casesError !== null;
     const make = doc.createElement('button');
     make.setAttribute('type', 'button');
     make.setAttribute(LEARNING_PANEL_FLOW_RECIPE_ATTR, flow.flow_id);
@@ -1262,10 +1374,12 @@ export const mountLearningPanel = (
     if (locked) make.setAttribute('aria-disabled', 'true');
     if (making) make.setAttribute('aria-busy', 'true');
     make.addEventListener('click', () => {
-      if (disposed || state.flowBusy !== null || casesReading) return;
+      if (disposed || make.isConnected === false || historyBusy() || casesReading || state.casesError !== null) return;
       pendingForget = doFlowRecipe(flow.flow_id);
     });
-    item.appendChild(make);
+    const actions = doc.createElement('div');
+    actions.className = 'learning-actions';
+    actions.appendChild(make);
     const armed = state.flowArmed === flow.flow_id;
     const forget = doc.createElement('button');
     forget.setAttribute('type', 'button');
@@ -1276,17 +1390,22 @@ export const mountLearningPanel = (
     forget.setAttribute('aria-label', `${armed ? 'Confirm forgetting' : 'Forget'} the browser steps on ${flow.sites.join(', ')}`);
     if (locked) forget.setAttribute('aria-disabled', 'true');
     if (forgetting) forget.setAttribute('aria-busy', 'true');
-    forget.addEventListener('click', () => {
-      if (disposed || state.flowBusy !== null || casesReading) return;
+    forget.addEventListener('click', event => {
+      if (disposed || forget.isConnected === false || historyBusy() || casesReading || state.casesError !== null) return;
       if (state.flowArmed !== flow.flow_id) {
-        const back = elementHasFocus(LEARNING_PANEL_FLOW_FORGET_ATTR, flow.flow_id);
-        setState({ flowArmed: flow.flow_id, flowError: null });
+        const back = event?.isTrusted || elementHasFocus(LEARNING_PANEL_FLOW_FORGET_ATTR, flow.flow_id);
+        opts.onReviewForget?.();
+        setState({ flowArmed: flow.flow_id, armed: null, flowError: null });
         if (back) focusByAttribute(LEARNING_PANEL_FLOW_FORGET_ATTR, flow.flow_id);
         return;
       }
       pendingForget = doFlowForget(flow.flow_id);
     });
-    item.appendChild(forget);
+    if (armed) {
+      item.appendChild(removalReview(`Forget the saved steps on ${flow.sites.join(', ')}? This removes them from this server.`,
+        forget, LEARNING_PANEL_FLOW_FORGET_ATTR, flow.flow_id));
+    } else actions.appendChild(forget);
+    item.appendChild(actions);
     if (state.flowError?.flow_id === flow.flow_id) {
       const error = doc.createElement('div');
       error.setAttribute(LEARNING_PANEL_FLOW_ERROR_ATTR, flow.flow_id);
@@ -1297,7 +1416,7 @@ export const mountLearningPanel = (
     return item;
   };
   const doFlowRecipe = async (flow_id: string): Promise<void> => {
-    setState({ flowBusy: flow_id, flowBusyAction: 'recipe', flowArmed: null, flowError: null });
+    setState({ flowBusy: flow_id, flowBusyAction: 'recipe', armed: null, flowArmed: null, flowError: null });
     try {
       const made = await opts.runFlowRecipe!({ flow_id });
       if (disposed) return;
@@ -1314,6 +1433,7 @@ export const mountLearningPanel = (
     }
   };
   const doFlowForget = async (flow_id: string): Promise<void> => {
+    const review = reviewVersion;
     setState({ flowBusy: flow_id, flowBusyAction: 'forget', flowArmed: null, flowError: null });
     try {
       await opts.runFlowForget!({ flow_id });
@@ -1322,7 +1442,7 @@ export const mountLearningPanel = (
       await loadCases(undefined, { flowBusy: null, flowBusyAction: null });
     } catch (err) {
       if (disposed) return;
-      setState({ flowBusy: null, flowBusyAction: null, flowArmed: flow_id, flowError: { flow_id, message: `Recued could not forget it: ${humanizeRpcError(err)}` } });
+      setState({ flowBusy: null, flowBusyAction: null, flowArmed: review === reviewVersion ? flow_id : null, flowError: { flow_id, message: `Recued could not forget it: ${humanizeRpcError(err)}` } });
     }
   };
 
@@ -1347,8 +1467,10 @@ export const mountLearningPanel = (
         || state.flowBusy !== null
         || (state.drafting !== null && state.drafting !== handoffCaseId)
       ),
-    hasUnsavedChanges: () => !disposed
-      && Array.from(retainedDrafts.keys()).some(case_id => case_id !== handoffCaseId),
+    dismissReview,
+    hasEditedInstructions,
+    hasUnsavedChanges: () => hasEditedInstructions() || (!disposed
+      && Array.from(retainedDrafts.keys()).some(case_id => case_id !== handoffCaseId)),
     whenLoaded: () => pendingLoad,
     whenCasesSettled: () => pendingCases,
     whenSaveSettled: () => pendingSave ?? Promise.resolve(),
@@ -1417,6 +1539,27 @@ export const LEARNING_PANEL_STYLES = `
 }
 [${LEARNING_PANEL_HOST_ATTR}] .learning-case button {
   justify-self: start;
+}
+[${LEARNING_PANEL_HOST_ATTR}] .learning-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 8px;
+}
+[${LEARNING_PANEL_HOST_ATTR}] .learning-summary { display: grid; gap: 8px; }
+[${LEARNING_PANEL_HOST_ATTR}] .learning-review, [${LEARNING_PANEL_HOST_ATTR}] .learning-editor {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--wc-radius, 9px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+[${LEARNING_PANEL_HOST_ATTR}] .learning-links {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+  gap: 8px;
 }
 [${LEARNING_PANEL_HOST_ATTR}] .learning-flow-steps {
   display: grid;

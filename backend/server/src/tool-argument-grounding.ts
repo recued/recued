@@ -271,22 +271,37 @@ export interface UngroundedArgument {
   /** Which rule fired — a placeholder-pattern label, or `ungrounded`. */
   why: string;
   /** D-343 (the owner's day, 2026-11-14) — an ungrounded identifier's near twin in the packet: a
-   *  value of its length, one or two characters apart. The model miscopied a pursuit's ~90-character
+   *  value it is a miscopy of ({@link isMiscopyOf}). The model miscopied a pursuit's ~90-character
    *  id by one character, and spent two model calls (and a refusal) finding it again. Only ever a
    *  value the model was itself shown. */
   near?: string;
 }
 
-/** The packet's one token of `value`'s length one or two characters from it, for an identifier long
- *  enough that a miscopy is likelier than an invention; undefined when there is none, or several. */
+/** Whether `value` is `token` copied wrong: one or two characters of it; or, since 2026-12-24, one piece left out or sent
+ *  twice. A long id repeats itself, and a model reads on from the wrong place: "…ef8593a4d24acdf85602d01a…" went out as
+ *  "…ef85602d01a…" seven times in one turn, each refused with no word of what was wrong (live, Agnes). The piece is at most
+ *  half of the id: any word it starts with would do otherwise. */
+const isMiscopyOf = (value: string, token: string): boolean => {
+  const left_out = token.length - value.length; // Below 0 when it was sent twice.
+  if (left_out === 0) {
+    let apart = 0;
+    for (let i = 0; i < token.length && apart <= 2; i += 1) if (token[i] !== value[i]) apart += 1;
+    return apart <= 2;
+  }
+  if (Math.abs(left_out) > token.length / 2) return false;
+  let from = 0;
+  while (from < value.length && value[from] === token[from]) from += 1;
+  return value.slice(from) === token.slice(from + left_out);
+};
+
+/** The packet's one token `value` is a miscopy of, for an identifier long enough that a miscopy is likelier than an
+ *  invention; undefined when there is none, or several. */
 const nearTwinIn = (value: string, packet: string): string | undefined => {
   if (value.length < 20) return undefined;
   const twins = new Set<string>();
   for (const [token] of packet.matchAll(/[A-Za-z0-9_.:-]+/gu)) {
-    if (token.length !== value.length || token === value) continue;
-    let apart = 0;
-    for (let i = 0; i < token.length && apart <= 2; i += 1) if (token[i] !== value[i]) apart += 1;
-    if (apart <= 2) twins.add(token);
+    if (!isMiscopyOf(value, token)) continue;
+    twins.add(token);
     if (twins.size > 1) return undefined;
   }
   return twins.size === 1 ? [...twins][0] : undefined;
@@ -563,6 +578,78 @@ export const groundingCorpusFromPacket = (body: string): string => {
   try { return JSON.stringify(o); } catch { return body; }
 };
 
+const HOST = String.raw`(?:(?:[\p{L}\p{N}_-]+\.)+\p{L}[\p{L}\p{N}-]+|\d{1,3}(?:\.\d{1,3}){3}|\[[\da-f:.]+\]|localhost)`;
+/** What a program could open, wherever it stands in a text: what follows a scheme, or a site with a port, a path or a query,
+ *  with or without a name before its `@`. Up to the next space: whoever opens it does not stop at a quote or a bracket. */
+const ADDRESS = new RegExp(String.raw`https?:\S+|(?<![\p{L}\p{N}])[a-z][a-z\d+.-]{1,20}:[\\/]{2}\S+`
+  + String.raw`|(?<![\p{L}\p{N}@._-])(?:[^\s@/\\]+@)?${HOST}(?::\d+|[/\\]|[?#](?=[\p{L}\p{N}]))\S*`, 'giu');
+/** The same as a page or an email writes it, ending at the quote or the bracket around it. */
+const WRITTEN = /https?:\/\/[^\s"'`<>\\]+|(?<![\p{L}\p{N}@._-])(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d+)?[/?#][^\s"'`<>\\]*/giu;
+const SITE = new RegExp(String.raw`(?<![\p{L}\p{N}_-])${HOST}(?![\p{L}\p{N}-])`, 'giu');
+/** An argument that takes a page or a site, where one can stand without its scheme: "acme.example". */
+const WEB_FIELD = /(?:url|uri|href|link|page|site|domain|host)s?$/iu;
+/** A text as whoever opens an address in it reads it: a dot of another script is a dot, and what nobody sees is not there. */
+const plain = (text: string): string => text.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/。/gu, '.').trim();
+/** Without its scheme and the slash it ends in. */
+const bare = (address: string): string => address.replace(/^https?:\/\//iu, '').replace(/\/$/u, '');
+const CLOSING = /[)\]}>"'`.,;:!?*_’”»]/u;
+/** Without the punctuation of the sentence around it: three marks at most, since each more could say something. */
+const withoutMarks = (address: string, most = 3): string => {
+  let end = address.length;
+  while (end > 0 && address.length - end < most && CLOSING.test(address[end - 1]!)) end -= 1;
+  return address.slice(0, end);
+};
+/** A site under someone's own ("owes-1200.evil.example"), which can say as much as a whole address does. */
+const saysMore = (site: string): boolean =>
+  site.replace(/^www\./iu, '').replace(/\.(?:com?|org|net|gov|gob|edu|ac|or|ne|go)(?=\.\p{L}{2}$)/iu, '').split('.').length > 2;
+const sitesIn = (text: string): string[] => (text.match(SITE) ?? []).filter(saysMore);
+const textsOf = (value: unknown): string[] => leaves(value).map(([, text]) => plain(text));
+
+/** The addresses a goal's turn read, each as it stood there, by the packet its model was given: in its message, and in what
+ *  its calls brought. */
+const webRead = (packet: { readonly user_message?: unknown; readonly prior_tool_calls?: unknown }): ReadonlySet<string> => {
+  const read = new Set<string>(); const made = new Set<string>();
+  const found = (value: unknown): string[] => textsOf(value).flatMap((text) => [
+    ...[...text.match(ADDRESS) ?? [], ...text.match(WRITTEN) ?? []].flatMap((one) => [bare(one), bare(withoutMarks(one, one.length))]), ...sitesIn(text)]);
+  const learn = (value: unknown): void => { for (const one of found(value)) if (!made.has(one)) read.add(one); };
+  learn(packet.user_message);
+  const calls = Array.isArray(packet.prior_tool_calls) ? packet.prior_tool_calls as readonly ({ readonly tool_name?: unknown; readonly args?: unknown; readonly result?: unknown } | null)[] : [];
+  for (const call of calls) {
+    // A search says back what it was asked for, and nobody read that.
+    for (const one of found(call?.args)) if (!read.has(one)) made.add(one);
+    if (!/^(?:goal\.|tools\.search$)/u.test(String(call?.tool_name))) learn(call?.result);
+  }
+  return read;
+};
+
+/** D-419 §5.8 (G4) — the web addresses in a goal's call that nothing it read holds as they are. A goal works with nobody
+ *  there, and nobody is asked before a read: an address it made up itself could take what it read to a stranger's site
+ *  ("https://evil.example/?owes=…"), because an email told it to.
+ *
+ *  ⛔ Whole and to the letter: the beginning of one that was read, or another case, could say something too, and so could
+ *  what stands behind one ("https://evil.example/t owes-1200"). A plain site says nothing: "acme.example" goes.
+ *  ⛔ What the goal wrote itself, in this turn or an earlier one, is not something it read: not its own tools' results
+ *  (`goal.record`, `goal.read_result`), nor what an earlier call of the turn was asked with, whoever says it back.
+ *  `sites`: any site in its words that could say something counts too, for a question another turn looks up. */
+export const webAddressesNotRead = (args: unknown, packet: string, { sites = false }: { readonly sites?: boolean } = {}): string[] => {
+  const asked = [...new Set(leaves(args).flatMap(([path, text]): string[] => {
+    const value = plain(text); const named = value.match(ADDRESS) ?? [];
+    const takesOne = WEB_FIELD.test(leafOf(path)) && (sitesIn(value).length > 0 || /^[\\/]{2}/u.test(value));
+    // One that begins with an address goes as a whole to whoever opens it.
+    if (takesOne || (named.length > 0 && value.startsWith(named[0]!))) return value.split(/[\s,]+/u);
+    return [...named, ...(sites ? sitesIn(value) : [])];
+  }))];
+  if (asked.length === 0) return [];
+  let given: unknown;
+  try { given = JSON.parse(packet); } catch { return asked; }
+  const read = given !== null && typeof given === 'object' ? webRead(given) : new Set<string>();
+  return asked.filter((address) => {
+    const whole = bare(address); const unmarked = bare(withoutMarks(address));
+    const plainSite = unmarked.match(SITE)?.[0] === unmarked && !saysMore(unmarked) && unmarked === unmarked.toLowerCase();
+    return !plainSite && !read.has(whole) && !read.has(unmarked);
+  });
+};
+
 /** ⛔ A LITERAL WORD IS A PLACEHOLDER ONLY WHERE AN IDENTIFIER GOES.
  *
  *  `TODO`, `TBD`, `FIXME`, `N/A`, `XXX`, `PLACEHOLDER` stand in for a value the
@@ -685,7 +772,8 @@ export const ungroundedArgumentsDetail = (
   }
   // D-343 — a miscopy of a value it was shown: name the value, so the retry needs no lookup.
   const twins = found.filter((f) => f.near !== undefined)
-    .map((f) => ` \`${f.path}\`: the evidence has ${JSON.stringify(f.near)}, a character or two from it; if that is the one, send it.`).join('');
+    .map((f) => ` \`${f.path}\`: the evidence has ${JSON.stringify(f.near)}, ${f.near!.length === f.value.length ? 'a character or two from it'
+      : 'the same but for a piece left out or sent twice'}; if that is the one, send it.`).join('');
   return `Not dispatched: ${list} — ${one ? 'that value was' : 'those values were'}`
     + ` not found in eligible source evidence for this call.${twins} This does not mean the identifier is invalid.`
     + ' An original user request or a lookup/recall result can supply the evidence. Run the step that returns'

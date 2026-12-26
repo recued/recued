@@ -597,6 +597,20 @@ describe('D-174 work_entity.list / get', () => {
     expect(resolveContact.mock.calls).toEqual([['contact-second'], ['contact-needle']]);
   });
 
+  it('finds a project by a word of its title or description, counts the matches and takes the text literally', async () => {
+    store.writeProject({ id: 'kitchen', source_id: 'recued.project', title: 'Kitchen for Morgan' }, NOW);
+    store.writeProject({ id: 'bath', source_id: 'recued.project', title: 'Bathroom', description: 'New tiles, 50% paid. École Street' }, NOW + 1);
+    const found = async (search: string) => {
+      const answer = await handleWorkEntityList(deps, { kind: 'project', source_id: 'recued.project', sync_states: ['live'], limit: 50, search });
+      return [answer.entities.map((row) => row.id), answer.total];
+    };
+    expect(await found('morgan')).toEqual([['kitchen'], 1]);
+    expect(await found('école')).toEqual([['bath'], 1]);
+    expect(await found('50%')).toEqual([['bath'], 1]);
+    expect(await found('5_%')).toEqual([[], 0]);
+    expect((await found(''))[1]).toBe(2);
+  });
+
   it('rejects search on unsupported kinds and booking lifecycle on other kinds', async () => {
     await expect(handleWorkEntityList(deps, { kind: 'note', search: 'x' }))
       .rejects.toMatchObject({ code: 'bad_request' });
@@ -1372,6 +1386,7 @@ describe('D-174 makeWorkEntityCrudHandlers slice', () => {
       'work_entity.task.duplicates.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
+      'work_entity.commitment.reopen',
       'work_entity.refund_credits.read',
       'work_entity.refund_credits.change',
       'work_entity.deleted.list',

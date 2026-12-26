@@ -217,3 +217,36 @@ describe('auto-run stop() during a restart drain', () => {
     expect(await run(false)).toEqual({ failures: 1, notices: 1 });
   });
 });
+
+/** D-348 §8.7, ruled 2026-12-20 — not a restart's: an auto-run whose run saved some of its files and not others tells
+ *  the owner, once for that run, and nothing moves toward stopping it (the owner: tell them, and keep it running). */
+describe('D-348 §8.7 — an auto-run that left some of its files unsaved', () => {
+  it('tells the owner and moves no breaker', async () => {
+    const db = new Database(':memory:');
+    try {
+      const onAutomationFailure = vi.fn();
+      // Named as the app names it (the owner, 2026-12-21: "fix it"): the dish's own name, then the recipe's.
+      const named = { ...recipe('r1'), metadata: { ...recipe('r1').metadata, name: 'Save an email’s files' } };
+      const handle = build(db, ['r1'], async (request) => response(request, {
+        steps: [{ id: 'save', type: 'ingredient', skipped: false, duration_ms: 1, error: null,
+          foreach: { items: 3, failed: 1, files_unsaved: 1 } }] as never,
+      }), {
+        onAutomationFailure,
+        recipeStore: recipeStore([named as RecipeDefinition]),
+        dishStore: {
+          get: (dish_id) => ({ dish_id, recipe_id: dish_id, enabled: true, name: 'Receipts' } as never),
+          listByRecipe: (recipe_id) => [{ dish_id: recipe_id, recipe_id, enabled: true, name: 'Receipts' } as never],
+        },
+      });
+      await handle.refreshRoster();
+      await handle.tick();
+      expect(handle.roster.get('r1')!.consecutive_failures).toBe(0);
+      expect(onAutomationFailure).toHaveBeenCalledTimes(1);
+      expect(onAutomationFailure.mock.calls[0]![0])
+        .toMatchObject({ title: 'Receipts · Save an email’s files did not save every file' });
+      expect(onAutomationFailure.mock.calls[0]![1]).toMatchObject({ kind: 'auto_run', recipe_id: 'r1' });
+    } finally {
+      db.close();
+    }
+  });
+});

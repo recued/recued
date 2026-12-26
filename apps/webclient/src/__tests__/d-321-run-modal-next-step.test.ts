@@ -19,7 +19,7 @@ import {
   connectionSetupLink,
   renderConnectionSetupOffer,
 } from '../shell/connection-setup-offer.js';
-import { programsBeforeRun, runModalNextStep } from '../shell/run-modal.js';
+import { programsBeforeRun, runModalNextStep, turnOnForRun } from '../shell/run-modal.js';
 import {
   RUN_NEEDS_OFFER_ATTR,
   RUN_NEEDS_OFFER_KIND_ATTR,
@@ -117,6 +117,14 @@ describe('a program switched off for the owner — "Turn it on"', () => {
     });
   });
 
+  // 2026-12-24 — a loop goes on past an item that failed: "so the run stopped there" was not so.
+  it('says what did not happen when the run went on past the items that needed it', () => {
+    expect(runNeedStep({ ...off, went_on: true }).lead)
+      .toBe('Ripgrep runs a program on your server that is switched off for you, so what needed it did not run.');
+    expect(runNeedStep({ ...off, label: undefined, went_on: true }).lead)
+      .toBe('A program this run uses is switched off for you, so what needed it did not run.');
+  });
+
   it('turns it on from the dialog when the dialog can, every one the run named at once', async () => {
     const turned: Array<{ ingredient_id: string; operation_id: string }> = [];
     const turnOn = async (need: { ingredient_id: string; operation_id: string }) => { turned.push(need); };
@@ -126,6 +134,28 @@ describe('a program switched off for the owner — "Turn it on"', () => {
     expect(turned).toEqual([{ ingredient_id: 'rg-catalog', operation_id: 'search' }]);
     const two = runNeedsStep([off, { ...off, step_id: 'list', operation_id: 'list' }], turnOn)!;
     expect(two.action).toMatchObject({ text: 'Turn them on', done: 'Their programs are on now. Run it again.' });
+  });
+
+  // 2026-12-24 — a pack installed at Read refused the owner's first "save a quote", and nothing here changed it.
+  it("what a run does in a pack's own records is turned on the same way, all of it at once", async () => {
+    const records: RunNeed = {
+      kind: 'switch', step_id: 'save', ingredient_id: 'records-1f', operation_id: 'quote.create',
+      entry_keys: ['recued-core.quote-pipeline.quote.create', 'recued-core.quote-pipeline.quote.update'],
+      pack_slug: 'quote-pipeline', label: 'Quote Pipeline',
+    };
+    expect(runNeedStep(records)).toEqual({
+      lead: 'What this run does in Quote Pipeline is switched off for you, so it stopped there.',
+      link: { text: 'Open Quote Pipeline', href: '#packs/quote-pipeline' },
+    });
+    expect(runNeedStep({ ...records, label: undefined, went_on: true }).lead)
+      .toBe('What this run does in its pack is switched off for you, so that part did not run.');
+    const turned: unknown[] = [];
+    const turnOn = async (need: unknown) => { turned.push(need); };
+    const one = runNeedsStep([records], turnOn)!;
+    expect(one.action).toMatchObject({ text: 'Turn it on', done: 'It is on now. Run it again.' });
+    await one.action!.run();
+    expect(turned).toEqual([{ ingredient_id: 'records-1f', operation_id: 'quote.create', entry_keys: records.entry_keys }]);
+    expect(runNeedsStep([records, off], turnOn)!.action).toMatchObject({ text: 'Turn them on', done: 'They are on now. Run it again.' });
   });
 
   it('links only, when the dialog cannot turn it on, or nothing is switched off', () => {
@@ -264,6 +294,20 @@ describe('programsBeforeRun — a program switched off for the owner, said befor
     expect(turned).toEqual([{ ingredient_id: 'rg-catalog', operation_id: 'file.search_content' }]);
   });
 
+  // 2026-12-24 — a loop goes on past an item it could not do, so the run does not stop there.
+  it('says what a loop needs would not run, and that a run stops where another step needs it too', async () => {
+    const looped = { id: 'each', ingredient: 'rg-catalog', foreach: '{{step.rows}}', input: { operation: 'file.search_content', args: {} } };
+    const alone = { id: 'once', ingredient: 'rg-catalog', input: { operation: 'file.list', args: {} } };
+    const of = (steps: unknown[]) => ({ recipe: { recipe_id: 'r', depends_on: ['recued-core.ripgrep'], steps } }) as unknown as Pick<ServerRecipeListEntry, 'recipe'>;
+    const lead = async (steps: unknown[]) => (await programsBeforeRun(of(steps), ready, { reads: reads([]) }))?.lead;
+    expect(await lead([looped])).toBe('rg is switched off for you, so what needs it would not run.');
+    expect(await lead([looped, alone])).toBe('rg is switched off for you, so a run would stop there.');
+    // The same action in a loop and outside one, in either order.
+    const once = { ...looped, id: 'again', foreach: undefined };
+    expect(await lead([looped, once])).toBe('rg is switched off for you, so a run would stop there.');
+    expect(await lead([once, looped])).toBe('rg is switched off for you, so a run would stop there.');
+  });
+
   it('says nothing when the owner has it on; an app\'s switch does not count for the owner', async () => {
     expect(await programsBeforeRun(recipe, ready, {
       reads: reads([{ principal: 'user_self', ingredient_id: 'rg-catalog', operation_id: 'file.search_content', allowed: true }]),
@@ -291,15 +335,153 @@ describe('programsBeforeRun — a program switched off for the owner, said befor
     ] };
     const asked: string[] = [];
     const step = await programsBeforeRun(row, ready, {
-      reads: { ...reads([]), recipeBody: async (recipe_id) => { asked.push(recipe_id); return whole; } },
+      reads: { ...reads([]), recipe: async (recipe_id) => { asked.push(recipe_id); return { recipe: whole }; } },
     });
     expect(asked).toEqual(['search-local-files-ripgrep']);
     expect(step?.lead).toBe('rg is switched off for you, so a run would stop there.');
     // Without the read, a row still says nothing (an older server, a read that fails).
     expect(await programsBeforeRun(row, ready, { reads: reads([]) })).toBeNull();
     expect(await programsBeforeRun(row, ready, {
-      reads: { ...reads([]), recipeBody: async () => { throw new Error('offline'); } },
+      reads: { ...reads([]), recipe: async () => { throw new Error('offline'); } },
     })).toBeNull();
+  });
+});
+
+// 2026-12-24 — "Work on GitHub Issues" with OpenCode chosen: six packs, and the note read the first four. It named Git,
+// which was right, and two coding tools the run would not use; "Turn them on" turned those on and left OpenCode off.
+describe('programsBeforeRun — a recipe that works with one of several programs, for the one the owner chose', () => {
+  const TOOLS = ['codex', 'claude', 'pi', 'opencode'];
+  const PACKS = ['git', ...TOOLS, 'github'];
+  const op = (pack: string, key: string) => ({ op: `recued-core.${pack}.${key}` });
+  const whole = { recipe_id: 'work-on-issues', steps: [
+    { id: 'issues', ...op('github', 'issue.search') },
+    { id: 'branch', ...op('git', 'branch.add') },
+    ...TOOLS.map((tool) => ({ id: `${tool}_task`, ...op(tool, 'task') })),
+    ...TOOLS.map((tool) => ({ id: `${tool}_resume`, ...op(tool, 'resume') })),
+    { id: 'commit', ...op('git', 'commit') },
+  ] };
+  const row = { recipe: { recipe_id: 'work-on-issues', depends_on: PACKS.map((pack) => `recued-core.${pack}`) } } as unknown as
+    Pick<ServerRecipeListEntry, 'recipe'>;
+  /** The steps the server says a run with these settings leaves out. */
+  const leftOut = (config: Readonly<Record<string, unknown>>): string[] => [
+    ...TOOLS.filter((tool) => tool !== config.tool).flatMap((tool) => [`${tool}_task`, `${tool}_resume`]),
+    ...(config.again === true ? [] : [`${String(config.tool)}_resume`]),
+    ...(config.commit === true ? [] : ['commit']),
+  ];
+  const setup = (over: { states?: Record<string, string>; answers?: boolean } = {}) => {
+    const read: string[] = [];
+    const turned: string[] = [];
+    // GitHub's pack runs no program, so the server answers with none for it.
+    const status = async ({ pack_slug }: { pack_slug: string }) => {
+      read.push(pack_slug);
+      return { system: 'darwin' as const, packs: pack_slug === 'github' ? [] : [{ slug: pack_slug, tools: [
+        { catalog: `${pack_slug}-cli`, binary: pack_slug, install: [], docs: [], state: over.states?.[pack_slug] ?? 'ready' },
+      ] }] } as never;
+    };
+    const reads = {
+      universe: async () => ({ tools: [
+        { operations: ['branch.add', 'commit'].map((operation_id) => ({ catalog_slug: 'git-cli', operation_id })) },
+        ...TOOLS.map((tool) => ({ operations: ['task', 'resume'].map((operation_id) => ({ catalog_slug: `${tool}-cli`, operation_id })) })),
+      ] }),
+      list: async () => ({ rows: turned.map((action) => ({
+        principal: 'user_self', ingredient_id: action.split(' ')[0]!, operation_id: action.split(' ')[1]!, allowed: true,
+      })) }),
+      recipe: async (_id: string, settings: Readonly<Record<string, unknown>>) =>
+        ({ recipe: whole, ...(over.answers === false ? {} : { steps_left_out: leftOut(settings) }) }),
+    };
+    const set = async ({ ingredient_id, operation_id }: { ingredient_id: string; operation_id: string }): Promise<void> => {
+      turned.push(`${ingredient_id} ${operation_id}`);
+    };
+    const ask = (config: Record<string, unknown>) => programsBeforeRun(row, status, { reads, set }, config);
+    /** "Turn it on" under a run with these settings that named `<catalog> <action>` as switched off. */
+    const press = (config: Record<string, unknown>, named: string, pack_slug?: string) => {
+      const [ingredient_id, operation_id] = named.split(' ') as [string, string];
+      const result = { run_needs: [
+        { kind: 'switch', step_id: 's', ingredient_id, operation_id, went_on: true, ...(pack_slug !== undefined ? { pack_slug } : {}) },
+      ] } as unknown as ServerExecuteResponse;
+      return turnOnForRun(row, result, config, set, status, reads)({ ingredient_id, operation_id });
+    };
+    return { ask, press, read, reads, turned };
+  };
+
+  // 2026-12-24 — a run names the action it reached: OpenCode's task, and only the next run its next one.
+  it('"Turn it on" under a run turns on what else the run uses of the program it names, and no other program', async () => {
+    const all = setup();
+    await all.press({ tool: 'opencode', again: true, commit: true }, 'opencode-cli task', 'opencode');
+    // Git is off as well: the sentence does not name it, so it is not turned on.
+    expect(all.turned).toEqual(['opencode-cli task', 'opencode-cli resume']);
+    expect(all.read).toEqual(['opencode']);
+    const once = setup();
+    await once.press({ tool: 'opencode' }, 'opencode-cli task', 'opencode');
+    expect(once.turned).toEqual(['opencode-cli task']);
+  });
+
+  it("what a run does in a pack's own records comes whole: nothing else is read or turned on", async () => {
+    const turned: unknown[] = [];
+    const records = { ingredient_id: 'records-1f', operation_id: 'quote.create', entry_keys: ['recued-core.quote-pipeline.quote.create'] };
+    let reads = 0;
+    const read = async (): Promise<never> => { reads += 1; throw new Error('read'); };
+    await turnOnForRun({ recipe: { recipe_id: 'r', steps: [] } } as unknown as Pick<ServerRecipeListEntry, 'recipe'>, { run_needs: [
+      { kind: 'switch', step_id: 's', pack_slug: 'quote-pipeline', ...records },
+    ] } as unknown as ServerExecuteResponse, {}, async (need) => { turned.push(need); }, read as never,
+    { universe: read, list: read })(records);
+    expect(turned).toEqual([records]);
+    expect(reads).toBe(0);
+  });
+
+  it('⛔ nor another program of the same pack', async () => {
+    const turned: string[] = [];
+    const recipe = { recipe: { recipe_id: 'r', steps: [{ id: 'a', ...op('duo', 'draw') }, { id: 'b', ...op('duo', 'print') }] } } as unknown as
+      Pick<ServerRecipeListEntry, 'recipe'>;
+    const programs = [['draw-cli', 'draw'], ['print-cli', 'print']] as const;
+    await turnOnForRun(recipe, { run_needs: [
+      { kind: 'switch', step_id: 'a', ingredient_id: 'draw-cli', operation_id: 'draw', pack_slug: 'duo', went_on: true },
+    ] } as unknown as ServerExecuteResponse, {}, async ({ operation_id }) => { turned.push(operation_id); },
+    async () => ({ system: 'darwin' as const, packs: [{ slug: 'duo', tools: programs.map(([catalog]) =>
+      ({ catalog, binary: catalog, install: [], docs: [], state: 'ready' })) }] }) as never, {
+      universe: async () => ({ tools: programs.map(([catalog_slug, operation_id]) => ({ operations: [{ catalog_slug, operation_id }] })) }),
+      list: async () => ({ rows: [{ principal: 'user_self', ingredient_id: 'draw-cli', operation_id: 'draw', allowed: true }] }),
+    })({ ingredient_id: 'draw-cli', operation_id: 'draw' });
+    expect(turned).toEqual(['draw']);
+  });
+
+  it('with no pack named, or a read that fails, it turns on the one the run named', async () => {
+    const unnamed = setup();
+    await unnamed.press({ tool: 'opencode', again: true }, 'opencode-cli task');
+    expect(unnamed.turned).toEqual(['opencode-cli task']);
+    const offline = setup();
+    offline.reads.universe = async () => { throw new Error('offline'); };
+    await offline.press({ tool: 'opencode', again: true }, 'opencode-cli task', 'opencode');
+    expect(offline.turned).toEqual(['opencode-cli task']);
+  });
+
+  it('names the program the choice needs, not the others, and turns on only what this run can use', async () => {
+    const { ask, read, turned } = setup();
+    const step = await ask({ tool: 'opencode' });
+    expect(step?.lead).toBe('git is switched off for you, so a run would stop there. '
+      + 'opencode is switched off for you, so a run would stop there.');
+    expect(read).toEqual(expect.arrayContaining(PACKS));
+    await step!.action!.run();
+    expect(turned).toEqual(['git-cli branch.add', 'opencode-cli task']);
+    expect(step?.action?.done).toBe('git, opencode are on now.');
+  });
+
+  it('follows the other settings too: continuing and committing need one action more each', async () => {
+    const { ask, turned } = setup();
+    await (await ask({ tool: 'opencode', again: true, commit: true }))!.action!.run();
+    expect(turned).toEqual(['git-cli branch.add', 'opencode-cli task', 'opencode-cli resume', 'git-cli commit']);
+  });
+
+  it('a tool that is not installed counts only when it is the chosen one', async () => {
+    const { ask } = setup({ states: { pi: 'missing' } });
+    expect((await ask({ tool: 'opencode' }))?.lead).not.toContain('pi is');
+    expect((await ask({ tool: 'pi' }))?.lead).toContain('pi is not installed on your server');
+  });
+
+  it('a server that does not say which steps are left out: the first four packs, as before', async () => {
+    const { ask, read } = setup({ answers: false });
+    expect((await ask({ tool: 'opencode' }))?.lead).toContain('codex is switched off for you');
+    expect(read).toEqual([...PACKS].sort().slice(0, 4));
   });
 });
 

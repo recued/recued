@@ -189,6 +189,21 @@ const PACKS_ROUTE_CHROME_STYLES = `
   gap: 6px;
   margin-bottom: 22px;
 }
+[${PACKS_ROUTE_HOST_ATTR}]:has([${PACKS_SURFACE_DETAIL_ATTR}]:not([hidden]) [data-pack-use-heading]) .packs-route-header {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+}
+${useWorkspace}.packs-route-section { margin-block-start: 0; gap: 8px; }
+${useWorkspace} > [${PACKS_ROUTE_NEEDS_ATTR}]:empty { display: none; }
+${useWorkspace} .packs-panel:has([data-pack-use-heading]) { gap: 8px; }
+${useWorkspace} .packs-panel > [data-pack-use-heading] {
+  display: block; padding: 0; border: none; background: transparent;
+}
+${useWorkspace} .packs-panel > [data-pack-use-heading] .packs-detail-name { margin: 0; font-size: 21px; }
+${useWorkspace} .packs-panel > [data-recued-packs-detail-section="needs"]:has(> [data-pack-ready]:only-child) {
+  padding: 0 12px;
+}
+${useWorkspace} [data-pack-ready] > summary { align-content: center; font-size: 13px; cursor: pointer; }
+${useWorkspace} [data-pack-ready][open] { padding-bottom: 12px; }
 [data-packs-catalogue] .packs-route-header {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 8px 12px; margin-block-end: 12px;
@@ -421,6 +436,8 @@ export interface BootstrapPacksRouteOptions {
   /** Opens the shared Run | Schedule modal for a pack operation. Owned HERE
    *  rather than in the panel so one-modal-at-a-time holds for the route. */
   openMonthlyRetainers?: (trigger: HTMLElement) => void;
+  expenseClaims?: import('./expense-claims.js').ExpenseClaimsCaller;
+  unbilledHours?: import('./unbilled-hours.js').UnbilledHoursCaller;
   openRunModal?: (
     entry: import('@recued/contracts').ServerRecipeListEntry,
     /** `later` rides a result that arrives after the modal closed — a held run
@@ -431,7 +448,8 @@ export interface BootstrapPacksRouteOptions {
     ) => void,
     /** A row action's `config` / `context`, so "Open" on a row opens the target
      *  recipe already filled with that row's id. */
-    prefill?: Pick<import('@recued/contracts').RecipeOutputAction, 'config' | 'context' | 'submit_label'>,
+    prefill?: Pick<import('@recued/contracts').RecipeOutputAction, 'config' | 'context' | 'submit_label'>
+      & { unbilled?: import('./unbilled-hours.js').UnbilledSelection },
   ) => void;
   /** R22 list→detail — the `#packs/<slug>` deep-link segment. Opens that pack's
    *  DETAIL view on mount; the panel keeps the hierarchical address aligned as
@@ -904,6 +922,8 @@ export const bootstrapPacksRoute = (
           // replaces the launcher with a receipt/detail, and returning from a
           // successful write refreshes the open browse view.
           ...(opts.openMonthlyRetainers ? { openMonthlyRetainers: opts.openMonthlyRetainers } : {}),
+          ...(opts.expenseClaims ? { expenseClaims: opts.expenseClaims } : {}),
+          ...(opts.unbilledHours ? { unbilledHours: opts.unbilledHours } : {}),
           ...(opts.openRunModal !== undefined
             ? { openRunModal: opts.openRunModal }
             : {}),
@@ -1048,7 +1068,9 @@ export const bootstrapPacksRoute = (
     cliGrantDialog: () => cliGrantDialog,
     whenLoaded: () => packs?.whenLoaded() ?? Promise.resolve(),
     hasInFlightWork: () => packs?.hasInFlightWork() === true || worklist?.busy() === true,
-    inFlightWorkPrompt: () => packs?.hasInFlightWork() === true || worklist?.busy() === true
+    inFlightWorkPrompt: () => packs?.isActivating?.()
+      ? 'Stop setting up automations and leave? A save already sent may still finish.'
+      : packs?.hasInFlightWork() === true || worklist?.busy() === true
       ? 'A pack action is still in progress. Leave Packs anyway?'
       : null,
     hasUnsavedChanges: () => packs?.hasUnsavedChanges() === true,

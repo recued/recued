@@ -15,9 +15,12 @@ import {
   createPackAccessController,
   packCompositionSlugs,
   PACK_ACCESS_ATTR,
+  PACK_ACCESS_CELL_ATTR,
   PACK_ACCESS_CELL_TOGGLE_ATTR,
   PACK_ACCESS_CONTRACT_ATTR,
   PACK_ACCESS_CONTRACT_TOGGLE_ATTR,
+  PACK_ACCESS_OUTSIDE_ATTR,
+  PACK_ACCESS_OUTSIDE_NOTE_ATTR,
   PACK_ACCESS_SUMMARY_ATTR,
 } from '../settings/pack-access-controls.js';
 import { PACK_CONNECTIONS_ATTR } from '../settings/pack-connections-controls.js';
@@ -48,6 +51,8 @@ import type {
   GrantReadCaller,
   GrantWriteCaller,
 } from '../contracts/contract-grants-panel.js';
+import { catalogOpUniverseEntries, OUTSIDE_PACK_ACCESS_NOTE } from '../contracts/grant-op-universe.js';
+import { opGrantEntry } from '@recued/contracts';
 import type {
   BulkPackManifest,
   CatalogIngredientView,
@@ -472,6 +477,11 @@ describe('pack access controller', () => {
     expect(text).toContain('acme/invoice.read');
     expect(text).toContain('acme/invoice.create');
     expect(text).not.toContain('acme/audio.transcribe');
+    // Each switch is named in words, with the action's code in small print under them.
+    const names = findAllByAttr(panel, PACK_ACCESS_CELL_ATTR).map((cell) => cell.children.find((part) => part.className === 'pa-cell-name')!);
+    expect(names.map((name) => [name.textContent, name.children[0]?.textContent])).toEqual([
+      ['Read invoice', 'acme/invoice.read'], ['Create invoice', 'acme/invoice.create'],
+    ]);
     expect(findAllByAttr(panel, 'data-risk')).toHaveLength(0);
     expect(findAllByAttr(panel, 'data-approval')).toHaveLength(0);
   });
@@ -494,10 +504,10 @@ describe('pack access controller', () => {
     const { ctrl } = mountController(h);
     await ctrl.refresh();
 
-    // Connection read op — author default ON (no explicit rows needed).
+    // Connection op — the owner's own AI has it, an app only by an explicit row, a read too.
     expect(ctrl.effectiveFor('user_self', 'acme/invoice.read')).toBe('on');
-    // Connection write op — author default OFF; door-a's explicit row flips it.
-    expect(ctrl.effectiveFor('user_self', 'acme/invoice.create')).toBe('off');
+    expect(ctrl.effectiveFor('user_self', 'acme/invoice.create')).toBe('on');
+    expect(ctrl.effectiveFor('door-a', 'acme/invoice.read')).toBe('off');
     expect(ctrl.effectiveFor('door-a', 'acme/invoice.create')).toBe('on');
     // CLI op — fail-closed per principal: self has a row, the door does not.
     expect(ctrl.effectiveFor('user_self', 'acme/audio.transcribe')).toBe('on');
@@ -505,17 +515,66 @@ describe('pack access controller', () => {
   });
 
   it('shows the N-of-M summary per contract row', async () => {
-    const h = makeCallers({ contracts: [] });
+    const h = makeCallers({ contracts: [door('door-a')], grants: { 'door-a': [{ entry_key: 'acme/invoice.read', granted: true }] } });
     const { ctrl } = mountController(h);
     await ctrl.refresh();
     const panel = ctrl.renderForPack(packEntry('stripe-pack')) as unknown as FakeElement;
-    // Self: read op on (default), write op off → 1 of 2.
-    const summary = findByAttr(panel, PACK_ACCESS_SUMMARY_ATTR)!;
-    expect(summary.textContent).toBe('1 of 2');
+    // Self has both by default, the app the one it was given.
+    expect(findAllByAttr(panel, PACK_ACCESS_SUMMARY_ATTR).map((summary) => summary.textContent)).toEqual(['2 of 2', '1 of 2']);
+  });
+
+  // 2026-12-24 — a pack installed at Read showed every action on for the owner, and its first "save" was refused.
+  it('an action the level chosen at the install leaves off is off for the owner, until their switch is on', async () => {
+    const h = makeCallers({ contracts: [door('door-a')], grants: { 'door-a': [{ entry_key: 'acme/invoice.create', granted: true }] } });
+    h.runCatalogOperations.mockResolvedValue({ ingredients: CATALOG.ingredients.map((ingredient) => ({
+      ...ingredient,
+      operations: ingredient.operations.map((entry) =>
+        (entry.operation_id === 'acme/invoice.create' ? { ...entry, off_at_install: true as const } : entry)),
+    })) });
+    const { ctrl } = mountController(h);
+    await ctrl.refresh();
+    const draw = () => ctrl.renderForPack(packEntry('stripe-pack')) as unknown as FakeElement;
+    const summaries = () => findAllByAttr(draw(), PACK_ACCESS_SUMMARY_ATTR).map((summary) => summary.textContent);
+    expect([ctrl.effectiveFor('user_self', 'acme/invoice.create'), ctrl.effectiveFor('user_self', 'acme/invoice.read')]).toEqual(['off', 'on']);
+    // 2026-12-25 — an app stays inside the level: its own switch is off there too, though a yes is stored for it.
+    expect(ctrl.effectiveFor('door-a', 'acme/invoice.create')).toBe('off');
+    expect(summaries()).toEqual(['1 of 2', '0 of 2']);
+    fireChange(findAllByAttr(draw(), PACK_ACCESS_CELL_TOGGLE_ATTR).find((e) =>
+      e.getAttribute('data-contract-id') === 'user_self' && e.getAttribute('data-entry') === 'acme/invoice.create')!);
+    await flush();
+    expect(h.runGrantWrite).toHaveBeenCalledWith({ contract_id: 'user_self', entry_key: 'acme/invoice.create', granted: true });
+    expect([ctrl.effectiveFor('user_self', 'acme/invoice.create'), ...summaries()]).toEqual(['on', '2 of 2', '0 of 2']);
+  });
+
+  // 2026-12-25 — it showed on, could be switched off and on, and the server refused the app either way.
+  it('says why an app’s switch for such an action stays off, and does not let it be turned', async () => {
+    const h = makeCallers({ contracts: [door('door-a')], grants: { 'door-a': [{ entry_key: 'acme/invoice.create', granted: true }] } });
+    h.runCatalogOperations.mockResolvedValue({ ingredients: CATALOG.ingredients.map((ingredient) => ({
+      ...ingredient,
+      operations: ingredient.operations.map((entry) =>
+        (entry.operation_id === 'acme/invoice.create' ? { ...entry, off_at_install: true as const } : entry)),
+    })) });
+    const { ctrl } = mountController(h);
+    await ctrl.refresh();
+    const draw = () => ctrl.renderForPack(packEntry('stripe-pack')) as unknown as FakeElement;
+    findAllByAttr(draw(), PACK_ACCESS_CONTRACT_TOGGLE_ATTR).find((e) => e.getAttribute('data-contract-id') === 'door-a')!.click();
+    const panel = draw();
+    const box = (contract: string, op: string) => findAllByAttr(panel, PACK_ACCESS_CELL_TOGGLE_ATTR).find((e) =>
+      e.getAttribute('data-contract-id') === contract && e.getAttribute('data-entry') === op)!;
+    expect([box('door-a', 'acme/invoice.create').checked, box('door-a', 'acme/invoice.create').getAttribute('disabled')]).toEqual([false, '']);
+    // The one inside the level is the app's to have, and the owner's own switch for the other stays theirs to turn.
+    expect(box('door-a', 'acme/invoice.read').getAttribute('disabled')).toBeNull();
+    expect(box('user_self', 'acme/invoice.create').getAttribute('disabled')).toBeNull();
+    const groups = findAllByAttr(panel, PACK_ACCESS_CONTRACT_ATTR);
+    expect(groups.map((group) => findAllByAttr(group, PACK_ACCESS_OUTSIDE_NOTE_ATTR).map((note) => note.textContent))).toEqual([[], [OUTSIDE_PACK_ACCESS_NOTE]]);
+    expect(findAllByAttr(panel, PACK_ACCESS_OUTSIDE_ATTR).map((cell) => collectTextContent(cell))).toEqual([expect.stringContaining('stays off')]);
+    fireChange(box('door-a', 'acme/invoice.create'));
+    await flush();
+    expect(h.runGrantWrite).not.toHaveBeenCalled();
   });
 
   it('toggling a connection op writes contract.grant.write and reconciles', async () => {
-    const h = makeCallers({ contracts: [door('door-a')] });
+    const h = makeCallers({ contracts: [door('door-a'), door('door-b')] });
     const { ctrl } = mountController(h);
     await ctrl.refresh();
 
@@ -548,7 +607,7 @@ describe('pack access controller', () => {
     // The reconcile re-read (grant fixture mutated by the write stub) lands.
     expect(ctrl.effectiveFor('door-a', 'acme/invoice.create')).toBe('on');
     // The other contract's cell is untouched.
-    expect(ctrl.effectiveFor('user_self', 'acme/invoice.create')).toBe('off');
+    expect(ctrl.effectiveFor('door-b', 'acme/invoice.create')).toBe('off');
   });
 
   it('toggling a cli op writes cli.reachability.set with the MAP KEY, not the qualified id', async () => {
@@ -668,6 +727,10 @@ describe('owner operation defaults controller', () => {
     const panel = ctrl.renderForPack(packEntry('stripe-pack')) as unknown as FakeElement;
     expect(findByAttr(panel, OWNER_OPERATION_ATTR)).toBe(panel);
     expect(findAllByAttr(panel, OWNER_OPERATION_ROW_ATTR)).toHaveLength(2);
+    expect(findAllByAttr(panel, OWNER_OPERATION_ROW_ATTR).map((row) => row.children[0]!.children.map((part) => part.textContent)))
+      .toEqual([['Read invoice', 'acme/invoice.read'], ['Create invoice', 'acme/invoice.create']]);
+    expect(findAllByAttr(panel, OWNER_OPERATION_RISK_ATTR).map((select) => select.getAttribute('aria-label')))
+      .toEqual(['Your risk setting for “Read invoice”', 'Your risk setting for “Create invoice”']);
     expect(collectTextContent(panel)).toContain('What the Pack says is the starting point everywhere');
     expect(collectTextContent(panel)).toContain('Pack · Automatic');
     const writeRow = findAllByAttr(panel, OWNER_OPERATION_ROW_ATTR).find(
@@ -720,6 +783,18 @@ describe('owner operation defaults controller', () => {
     const rows = findAllByAttr(panel, OWNER_OPERATION_ROW_ATTR);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.getAttribute('data-operation-id')).toBe('mail-send');
+  });
+
+  it('D-418 — an MCP server\'s tool goes by its own name, on its pack\'s page and in the access list', async () => {
+    const operation_id = `recued-local.mcp-${'0a'.repeat(16)}.delete_note_fc042932`;
+    const notes = { ingredient_id: 'stripe-pack-comp', name: 'notes', operations: [
+      { operation_id, operation_key: 'delete_note_fc042932', risk_tier: 'write' as const, groups: [] }] };
+    const { ctrl } = mountOwnerController({ ingredients: [notes] });
+    await ctrl.refresh();
+    const row = findByAttr(ctrl.renderForPack(packEntry('stripe-pack')) as unknown as FakeElement, OWNER_OPERATION_ROW_ATTR)!;
+    // The whole id stays under the name, as every pack's does.
+    expect(row.children[0]!.children.map((part) => part.textContent)).toEqual(['delete_note', operation_id]);
+    expect(catalogOpUniverseEntries([notes])).toMatchObject([{ label: 'delete_note', group: 'notes', entry_key: opGrantEntry(operation_id) }]);
   });
 
   it('deletes the exact global row when its last owner facet returns to Pack', async () => {
@@ -1081,7 +1156,7 @@ describe('owner operation defaults — a composition that renames its ingredient
     const panel = ctrl.renderForPack(renamingPack()) as unknown as FakeElement | null;
     expect(panel).not.toBeNull();
     expect(findAllByAttr(panel!, OWNER_OPERATION_ROW_ATTR)).toHaveLength(0);
-    expect(collectTextContent(panel!)).toContain('does not know this Pack’s operations yet');
+    expect(collectTextContent(panel!)).toContain('does not know this Pack’s actions yet');
   });
 
   /** ⛔ The case the slug fix did NOT reach. A Records pack registers its catalog
@@ -1121,7 +1196,7 @@ describe('owner operation defaults — a composition that renames its ingredient
     await ctrl.refresh();
     const panel = ctrl.renderForPack(renamingPack()) as unknown as FakeElement | null;
     expect(findAllByAttr(panel!, OWNER_OPERATION_ROW_ATTR)).toHaveLength(0);
-    expect(collectTextContent(panel!)).toContain('does not know this Pack’s operations yet');
+    expect(collectTextContent(panel!)).toContain('does not know this Pack’s actions yet');
   });
 
   it('a pack that genuinely declares no operations still renders nothing', async () => {

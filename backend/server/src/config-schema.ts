@@ -53,6 +53,7 @@ import {
   resolveCallerSystemPolicy,
   resolveLlmSystemPrompt,
 } from './llm-system-prompt.js';
+import { aiScheduleImpact, withAiAccountUsage, type AiScheduleReader } from './connections/ai-account-overview.js';
 import type { WsClient } from './ws-server.js';
 import type { ScheduleHandlerDeps } from './schedule-handler.js';
 
@@ -301,6 +302,7 @@ const normalizeRedactedConfig = (config: unknown): unknown => {
 export type ConfigMethods =
   | 'server.getConfigSchema'
   | 'server.setConfigField'
+  | 'collection.connection.aiAccount'
   | 'server.getLLMConfig'
   | 'server.setLLMConfig'
   | 'server.setLLMSlot'
@@ -332,6 +334,7 @@ export const makeConfigHandlers = (
   runtimeConfig: RuntimeConfigStore | undefined,
   probe?: ConfigSchemaDeps['probe'],
   usageSchedules?: UsageSchedules,
+  promptSchedules?: AiScheduleReader,
 ): HandlerSlice<ServerRpcRegistry, ConfigMethods, WsClient> | undefined => {
   if (!llmManager) return undefined;
   const deps: ConfigSchemaDeps = { llmManager, runtimeConfig, ...(probe ? { probe } : {}) };
@@ -350,6 +353,7 @@ export const makeConfigHandlers = (
     methods: [
       'server.getConfigSchema',
       'server.setConfigField',
+      'collection.connection.aiAccount',
       'server.getLLMConfig',
       'server.setLLMConfig',
       'server.setLLMSlot',
@@ -396,6 +400,37 @@ export const makeConfigHandlers = (
         }
         return { ok: true };
       },
+      'collection.connection.aiAccount': async (args, client) => {
+        const owner = client?.client_kind === 'webclient' && client.client_token_id && (client.token_instance_id ?? client.instance_id);
+        if (args?.action === 'schedule_impact') {
+          if (!owner) throw new RpcError('unauthorized', 'Schedule names require a paired webclient.', 401);
+          if (!promptSchedules) throw new RpcError('unavailable', 'Scheduled prompts are unavailable.', 503);
+          try {
+            return { schedule_impact: await aiScheduleImpact(args.target, llmManager.getConfig(), promptSchedules) };
+          } catch (error) {
+            if (error instanceof RpcError) throw error;
+            throw new RpcError('unavailable', 'Could not check scheduled prompts.', 503);
+          }
+        }
+        if (!llmManager.aiConnections || !llmManager.aiAccountUses) {
+          throw new RpcError('unavailable', 'AI connections need an encrypted server.', 503);
+        }
+        try {
+          const result = await llmManager.aiConnections.request(args, client, llmManager.aiAccountUses);
+          if (owner && result.accounts) {
+            if (promptSchedules) result.schedule_impact_available = true;
+            if (probe?.quota && result.accounts.length) {
+              // A failed usage read cannot undo a successful sign-in or disconnect.
+              try { result.accounts = withAiAccountUsage(result.accounts, llmManager.getConfig(), probe.quota); }
+              catch { /* Usage is optional. Never invent a zero balance. */ }
+            }
+          }
+          return result;
+        } catch (e) {
+          if (e instanceof RpcError) throw e;
+          throw new RpcError('unavailable', 'Could not complete the AI account request. Check the provider and try again.', 503);
+        }
+      },
       'server.getLLMConfig': async () => {
         try {
           // Redact every api_key off the wire (D-174 R28 Slice B) — the
@@ -405,7 +440,9 @@ export const makeConfigHandlers = (
           // name typed against it would be accepted and silently lost.
           return {
             config: redactLLMConfig(llmManager.getConfig()),
-            supports: { slot_provider_name: true, pool_entry_drafts: true, mail_compose_model_slots: true },
+            supports: { slot_provider_name: true, pool_entry_drafts: true, mail_compose_model_slots: true,
+              ...(llmManager.aiConnections ? { ai_accounts: true } : {}),
+              ...(promptSchedules ? { schedule_impact: true } : {}) },
           };
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -428,6 +465,11 @@ export const makeConfigHandlers = (
           throw e;
         }
         try {
+          for (const source of [cfg.slot_1, cfg.slot_2, ...cfg.free_pool ?? []]) {
+            if (!source?.ai_connection_id) continue;
+            if (!llmManager.aiConnections) throw new RpcError('unavailable', 'AI accounts are unavailable.', 503);
+            llmManager.aiConnections.check(source);
+          }
           if (cfg.slot_1 !== undefined) llmManager.setSlot1(cfg.slot_1 ?? null);
           if (cfg.slot_2 !== undefined) llmManager.setSlot2(cfg.slot_2 ?? null);
           if (cfg.embeddings_slot !== undefined) llmManager.setEmbeddingsSlot(cfg.embeddings_slot ?? null);
@@ -887,6 +929,8 @@ export const makeConfigHandlers = (
             provider: entry.provider,
             model: entry.model,
             api_key: entry.api_key,
+            ai_connection_id: entry.ai_connection_id,
+            thinking: entry.thinking,
             ...(entry.base_url !== undefined ? { base_url: entry.base_url } : {}),
             supports_json: entry.supports_json,
           };
@@ -927,13 +971,19 @@ export const makeConfigHandlers = (
           const contextUnchanged = stored !== undefined
             && stored.provider === draft.provider
             && stored.base_url === baseUrl;
-          const apiKey = draft.api_key && draft.api_key.length > 0
+          if (draft.ai_connection_id !== undefined && (!llmManager.aiConnections || !draft.ai_connection_id || draft.api_key
+            || (target.kind === 'slot' && target.slot_key !== 'slot_1' && target.slot_key !== 'slot_2'))) {
+            throw new RpcError('bad_request', 'Choose a saved account for a chat model.', 400);
+          }
+          const apiKey = draft.ai_connection_id ? '' : draft.api_key && draft.api_key.length > 0
             ? draft.api_key
             : (contextUnchanged ? stored?.api_key ?? '' : '');
           slot = {
             provider: draft.provider as LLMSlot['provider'],
             model: draft.model,
             api_key: apiKey,
+            ...(draft.ai_connection_id ? { ai_connection_id: draft.ai_connection_id } : {}),
+            ...(draft.thinking === 'on' || draft.thinking === 'off' ? { thinking: draft.thinking } : {}),
             ...(baseUrl !== undefined ? { base_url: baseUrl } : {}),
             ...(draft.supports_json !== undefined
               ? { supports_json: draft.supports_json }
@@ -949,7 +999,8 @@ export const makeConfigHandlers = (
             elapsed_ms: 0,
           };
         }
-        if (slot.api_key.length === 0) {
+        if (slot.ai_connection_id) llmManager.aiConnections?.check(slot);
+        if (!slot.ai_connection_id && slot.api_key.length === 0) {
           // Not a provider failure, so it never reaches the probe — but it IS
           // the answer, and it points at the field the owner has to fill.
           // ⚠ Two different answers. "No key is stored" was said even when one

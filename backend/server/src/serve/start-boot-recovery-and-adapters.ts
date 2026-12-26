@@ -22,7 +22,7 @@ import type { FileStack } from '../collections/file/compose.js';
 import type { WatchedFoldersAttachment } from '../collections/file/watched-folders.js';
 import type { CollectionContext } from './compose-collection-context.js';
 
-import type { ReceptionInboxFanoutMode } from '@recued/contracts';
+import type { Commit, ReceptionInboxFanoutMode } from '@recued/contracts';
 import type { GatedActionStore } from '../gated-action-store.js';
 import type { PreflightBootSweepDeps } from '../preflight-boot-sweep.js';
 import type { PreapprovalStorage } from '../storage/preapproval-storage.js';
@@ -30,6 +30,7 @@ import type { PreapprovalStorage } from '../storage/preapproval-storage.js';
 import type { TornSagaSweepResult } from '@recued/gateway';
 import type { PermanentPassRepairBootResult } from '../seller/permanent-pass-repair.js';
 import type { WorkEntityTextDatesNoticeResult } from '../work-entity-date-repair-notice.js';
+import type { OccasionTimesOnUtcBootResult } from '../situations/occasion-times-on-utc.js';
 import type { AutoRunSwitchOnNoticeResult } from '../auto-run-switch-on-notice.js';
 import type { AutoRunTimerRearmResult } from '../auto-run-timer-rearm.js';
 import type { MailAttachmentLinkRepairResult } from '../collections/mail/mail-attachment-link-repair.js';
@@ -51,6 +52,8 @@ export interface StartBootRecoveryAndAdaptersOptions {
    *  the correct degradation: a server with no notifier had nowhere to
    *  disclose anyway. */
   readonly sagaSweep?: () => Promise<TornSagaSweepResult>;
+  /** Names a call for the owner, for the questions about what a restart left unconfirmed (`describeCommitOperation`). */
+  readonly describeCommit?: (commit: Commit) => string | null;
   /** D-308 — the one-off repair of the passes D-306's defect left
    *  open-ended, pre-bound by the composition root. Absent ⇒ it waits for a
    *  boot that can tell the owner. */
@@ -59,6 +62,9 @@ export interface StartBootRecoveryAndAdaptersOptions {
    *  (`WORK_ENTITY_TEXT_DATES_REPAIR_ID`), pre-bound by the composition root.
    *  Absent without a notifier ⇒ it waits for a boot that has one. */
   readonly workEntityTextDatesNotice?: () => Promise<WorkEntityTextDatesNoticeResult>;
+  /** D-407 slice 2 — the one-off move of the appointments kept on UTC to the owner's clock, with its notice,
+   *  pre-bound by the composition root. Runs before anything reads their times: an alert goes by them. */
+  readonly occasionTimesOnUtcRepair?: () => Promise<OccasionTimesOnUtcBootResult>;
   /** D-319 — the one-time notice naming the recipes on a timer the update left
    *  switched off (`AUTO_RUN_SWITCH_ON_NOTICE_ID`), pre-bound by the
    *  composition root. On a boot with no notifier it records nothing and waits
@@ -263,6 +269,7 @@ export const startBootRecoveryAndAdapters = async (
         await raiseInDoubtForSweptCommits({
           block: notificationBlock,
           sweptCommits,
+          ...(options.describeCommit !== undefined ? { describe: options.describeCommit } : {}),
           // D-201 Slice 10AV (10AS finding 29) — a run held for the owner's try
           // again has its dead letter for what the death left in doubt.
           ...(options.approvalRestartContinuations !== undefined
@@ -336,6 +343,25 @@ export const startBootRecoveryAndAdapters = async (
       } catch (error) {
         warn(
           '[work-entities] text-dates repair notice failed, retrying next boot: '
+            + (error instanceof Error ? error.message : String(error)),
+        );
+      }
+    }
+
+    // D-407 slice 2 — an appointment's time a chat kept on UTC, on the owner's clock again, and the owner told, once.
+    // The rows and the ledger commit together, so a failure is retried by the next boot.
+    if (options.occasionTimesOnUtcRepair) {
+      try {
+        const repair = await options.occasionTimesOnUtcRepair();
+        if (repair.applied && (repair.moved > 0 || repair.left > 0)) {
+          warn(
+            `[occasions] D-407 — ${repair.moved} appointment time(s) kept on UTC moved to the owner's clock, `
+              + `${repair.left} changed since and left`,
+          );
+        }
+      } catch (error) {
+        warn(
+          '[occasions] D-407 times on UTC not put right, retrying next boot: '
             + (error instanceof Error ? error.message : String(error)),
         );
       }

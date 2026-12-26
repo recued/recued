@@ -767,7 +767,8 @@ describe('D-410 ruling 17, slices 2c and 2d — a recipe written: saved in the K
    *  `read` answers each slug asked for, which `asked` keeps. */
   const INSTALL = { slug: 'follow-up' };
   type InstallRead = Awaited<ReturnType<NonNullable<RecordStartsPreviewDeps['recipeInstallBySlug']>>>;
-  const served = (recipe: RecipeDefinition, publisher_id = 'recued-core'): InstallRead => ({ ok: true, row: { publisher_id, recipe } });
+  const served = (recipe: RecipeDefinition, publisher_id = 'recued-core', installed?: unknown): InstallRead =>
+    ({ ok: true, row: { publisher_id, recipe }, installed });
   const refused = (code: string): InstallRead => ({ ok: false, failure: { code, message: `recipe.installBySlug: ${code}` } });
   const fromMarketplace = (read: InstallRead, asked: string[] = []) => at([followRule(NOTES, { publisher_id: 'recued-core' })],
     { recipeInstallBySlug: async (slug) => { asked.push(slug); return read; } }, [NOTES], 'recued-core');
@@ -794,6 +795,9 @@ describe('D-410 ruling 17, slices 2c and 2d — a recipe written: saved in the K
     }
     await expect(recordStartsPreviewOf(fromMarketplace(refused('fetch_error')), 'recipe.installBySlug', INSTALL))
       .rejects.toThrow('Recued could not read the recipe from the marketplace to check it.');
+    // One an installed pack has already: the install saves nothing.
+    await expect(added(fromMarketplace(served(followUp([TASKS]), 'recued-core', {})), 'recipe.installBySlug', INSTALL))
+      .resolves.toEqual([]);
     // No slug, as the install refuses it: nothing read.
     const asked: string[] = [];
     expect(await added(fromMarketplace(served(followUp([TASKS])), asked), 'recipe.installBySlug', { slug: '' })).toEqual([]);

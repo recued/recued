@@ -2,7 +2,14 @@ import { calendarDayMs, dueSpan, evaluateAssetRuleClock, type Asset, type AssetR
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import type { AssetOccurrence } from '../storage/asset-occurrence-store.js';
 import type { AssetClockRow } from '../storage/asset-clock-store.js';
-import { assetIntervalCycle, assetObjectiveCycle } from './asset-interval-cycle.js';
+import { assetIntervalCycle, assetObjectiveCycle, closedRoundIsBack } from './asset-interval-cycle.js';
+
+// A later expiry outside the active reminder window fulfils the previous task.
+// Both the review and the reconciler use this decision when the cycle changes.
+export const replacedTaskOutcome = (rule: AssetRule, clock: AssetRuleClock, cycle: string) =>
+  rule.when.kind === 'expiry' && !clock.active && !clock.question
+    && calendarDayMs(cycle) !== null && calendarDayMs(clock.cycle) !== null && clock.cycle > cycle
+    ? 'fulfilled' as const : 'cancelled' as const;
 
 const DAY = 86_400_000;
 const MAX_TIME = 8.64e15;
@@ -63,10 +70,10 @@ export const assetRuleTimings = (asset: Asset, input: {
       readings: assetRuleReadings(input.work, asset.id, rule) });
     const timing: AssetRuleTiming = { rule, clock, settled: clock.recovered };
     if (input.commitments && !clock.recovered) {
-      const cycle = input.occurrences.find(row => row.rule_id === rule.id && row.cycle === clock.cycle && Boolean(row.commitment_id) === (rule.reaction.occurrence === 'action'));
+      const cycle = input.occurrences.find(row => !row.replaced && row.rule_id === rule.id && row.cycle === clock.cycle && Boolean(row.commitment_id) === (rule.reaction.occurrence === 'action'));
       if (cycle?.commitment_id) {
         if (input.work.readCommitment(cycle.commitment_id)?.lifecycle_state === 'pending') timing.represents = cycle.commitment_id;
-        else timing.settled = true;
+        else timing.settled = !closedRoundIsBack(rule, cycle);
       }
     }
     if (clock.due_on) timing.when = span(clock.due_on);

@@ -25,6 +25,7 @@ describe('D-196 seller overview rpc', () => {
       'server.seller.bulkAdjustManualTierCustomers',
       'server.seller.synchronizeStripeEntitlements',
       'server.seller.synchronizeProviderTiers',
+      'server.seller.importProviderTiers',
     ];
 
     for (const method of methods) {

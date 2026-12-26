@@ -25,6 +25,8 @@ import {
   type InternalToolRegistry,
   type RecuedServerSignature,
   type ToolEntry,
+  occasionTimeOn,
+  type OccasionInput,
 } from '@recued/contracts';
 import { planApproval, type PreflightNotifier } from '@recued/gateway';
 import type { PendingAsk } from '@recued/notification';
@@ -70,6 +72,8 @@ import type { ExecuteHandlerDeps } from '../execute-handler.js';
 import { buildChatTier1Handlers, memoryAskNotices } from '../chat-tool-handlers.js';
 import { createUserMemoryStore, type UserMemoryRow } from '../user-memory-store.js';
 import { createContactStore } from '../storage/contact-store.js';
+import { createProactiveHistoryStore } from '../storage/proactive-history-store.js';
+import { createProactiveProposalStore } from '../storage/proactive-proposal-store.js';
 import {
   handleMemoryDelete,
   handleMemorySaves,
@@ -112,6 +116,8 @@ const harness = (opts: {
   check?: (name: string, args: unknown) => ChatDispatchResult | null;
   /** The registry's `askValueLabels`: the names of the records a call names. */
   labels?: (name: string, args: unknown) => ApprovalValueLabels | undefined;
+  /** The due date a task had, as the server reads it for its approval. */
+  taskDueBefore?: (id: string) => number | null | undefined;
   /** D-336 (spec §41) — the contacts the card and the ask name people by. */
   contactStore?: unknown;
   /** D-336 slice G — the registry's `askNotices`: what a held call meets. */
@@ -296,6 +302,7 @@ const harness = (opts: {
     now,
     mintId: () => `mint-${(seq += 1)}`,
     ...(opts.contactStore !== undefined ? { getContactStore: () => opts.contactStore as never } : {}),
+    ...(opts.taskDueBefore !== undefined ? { taskDueBefore: opts.taskDueBefore } : {}),
   });
   /** `turn_state`: the turn's scratch, as one turn's calls share it (`buildTurnDriver`).
    *  `time_zone`: the turn's clock, as the turn executor gives every dispatch it makes. */
@@ -492,6 +499,19 @@ describe('D-329 B — the card and the ask name the records a call names', () =>
     expect((await h.plans.get(plan_id))!.hold).toBeDefined();
   });
 
+  // 2026-12-23 — "Due: no due date" did not say what the owner would lose.
+  it('names a changed or removed due date by what it was', async () => {
+    const at = (day: string) => Date.parse(`${day}T00:00:00Z`);
+    const h = harness({ tool: 'work.update', taskDueBefore: (id) => (id === 't1' ? at('2027-01-11') : null) });
+    const labels = async (turn: string, args: Record<string, unknown>) =>
+      (await h.plans.get(planIdOf(await h.dispatch(turn, { kind: 'task', ...args }, 'work.update', undefined, 'Europe/Dublin'))))!.value_labels;
+    expect(await labels('turn-1', { id: 't1', clear_due_at: true })).toEqual({ clear_due_at: { true: 'Mon 11 Jan → no due date' } });
+    expect(await labels('turn-2', { id: 't1', due_at: at('2027-01-15') })).toEqual({ due_at: { [String(at('2027-01-15'))]: 'Mon 11 Jan → Fri 15 Jan' } });
+    expect(await labels('turn-3', { id: 't2', clear_due_at: true })).toBeUndefined();
+    // A change that leaves the due date alone says nothing of it.
+    expect(await labels('turn-4', { id: 't1', title: 'Pay rent' })).toBeUndefined();
+  });
+
   // D-336 (spec §41) — and the people the call carries, by the contacts they are.
   const contactStore = {
     resolveCanonicalEmail: (email: string) => ({ canonical_email: email, chain_depth: 0 }),
@@ -506,7 +526,8 @@ describe('D-329 B — the card and the ask name the records a call names', () =>
     expect((await h.plans.get(plan_id))!.value_labels).toEqual({ ...NAMES, ...PEOPLE });
     expect(h.broadcasted.find((e) => e.kind === 'chat.plan_proposed')).toMatchObject({ plan_id, value_labels: { ...NAMES, ...PEOPLE } });
     expect([...h.checkpoints.values()][0]!.preflight_context?.value_labels).toEqual({ ...NAMES, ...PEOPLE });
-    expect(h.asks[0]!.message.text).toContain('guest: Mia Whitfield <mia.whitfield@example.test>');
+    // 2026-12-16 (D-342 §83) — under the name the app's card gives the argument.
+    expect(h.asks[0]!.message.text).toContain('\n  Guest: Mia Whitfield <mia.whitfield@example.test>\n');
   });
 
   it('a record lookup that throws keeps the people\'s names', async () => {
@@ -546,6 +567,17 @@ describe('D-329 B — approving from the card runs it', () => {
     const plan_id = planIdOf(await h.dispatch('turn-1', { title: 'Morning mail', prompt: 'Summarize work mail.' }));
     await h.answerTurn('turn-1'); await handlePlanApprove(h.rpcDeps, { plan_id }); await flush();
     expect((await h.reply(plan_id))?.content).toContain('[Open scheduled conversation](#chat/session/scheduled-conversation)');
+  });
+
+  it.each([
+    ['its start is approved', 'goal.start', { goal: 'Everything owed, paid', by: '2027-01-31' }, { started: true }],
+    ['something is passed on to it', 'goal.tell', { goal_id: 'goal_00001', text: 'Marta pays on Friday.' }, { told: true }],
+  ])('links the goal\'s page after %s in the app (D-419)', async (_when, tool, args, made) => {
+    const page = '[Open the goal](#automation/goals/goal_00001)';
+    const h = harness({ tool, result: { ...made, page } });
+    const plan_id = planIdOf(await h.dispatch('turn-1', args));
+    await h.answerTurn('turn-1'); await handlePlanApprove(h.rpcDeps, { plan_id }); await flush();
+    expect((await h.reply(plan_id))?.content).toContain(page);
   });
 
   it('holds a scheduled prompt write and resumes it with scheduled provenance', async () => {
@@ -610,7 +642,7 @@ describe('D-338 §13 — a scheduled prompt the model gave no zone is held, show
   const opArgsOf = (checkpoint: Checkpoint | undefined): unknown =>
     (checkpoint as unknown as { raw_op: { op_args: unknown } }).raw_op.op_args;
 
-  it('the card, the hold and the approved run carry the turn\'s zone, though the run itself is given none', async () => {
+  it('the card, the hold and the approved run carry the turn\'s zone, and the run is on its clock', async () => {
     const h = harness({ tool: 'schedule.run_prompt', result: { session_id: 'scheduled-conversation' } });
     const plan_id = planIdOf(await h.dispatch('turn-1', PROMPT, undefined, undefined, 'Europe/Dublin'));
     const zoned = { ...PROMPT, time_zone: 'Europe/Dublin' };
@@ -620,8 +652,26 @@ describe('D-338 §13 — a scheduled prompt the model gave no zone is held, show
     await handlePlanApprove(h.rpcDeps, { plan_id });
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]!.args).toEqual(zoned);
-    // ⛔ Why it is filled before the hold: the approved run has no clock of its own.
-    expect(h.calls[0]!.ctx.time_zone).toBeUndefined();
+    expect(h.calls[0]!.ctx.time_zone).toBe('Europe/Dublin');
+  });
+
+  it('⛔ 2026-12-24 — any other tool\'s approved run is on the turn\'s clock too, whatever channel said yes; a turn with none gives none', async () => {
+    // Given none, `work.create` kept "my first session is on Tuesday at eight" as 08:00 UTC: 09:00 in Dublin from April.
+    const h = harness();
+    const plan_id = planIdOf(await h.dispatch('turn-1', EVENT, undefined, undefined, 'America/New_York'));
+    expect([...h.checkpoints.values()][0]!.raw_op).toMatchObject({ tier1_tool: 'calendar.create', tier1_time_zone: 'America/New_York' });
+    await handlePlanApprove(h.rpcDeps, { plan_id });
+    expect(h.calls[0]!.ctx).toMatchObject({ session_id: h.session_id, turn_id: 'turn-1', time_zone: 'America/New_York' });
+
+    const phone = harness({ source: () => ({ channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: '42' }) });
+    await phone.dispatch('turn-1', EVENT, undefined, undefined, 'Asia/Tokyo');
+    await phone.answerElsewhere('approve');
+    await flush();
+    expect(phone.calls[0]!.ctx).toMatchObject({ execution_source: { channel: 'messenger' }, time_zone: 'Asia/Tokyo' });
+
+    const none = harness();
+    await handlePlanApprove(none.rpcDeps, { plan_id: planIdOf(await none.dispatch('turn-1')) });
+    expect(none.calls[0]!.ctx).not.toHaveProperty('time_zone');
   });
 
   it('keeps a zone the model names, a blank one is the turn\'s, and another tool gets none', async () => {
@@ -678,6 +728,20 @@ describe('D-337 — an answered held write continues its conversation', () => {
     expect(c.continued[0]!.run_id).toBe((await h.plans.get(plan_id))!.hold!.run_id);
     expect(await h.reply(plan_id)).toBeUndefined();
     expect(h.waiting).toHaveLength(0);
+  });
+
+  // 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — by the names its ask was given: the turn the owner's yes
+  //   opened read "Approved: Change a thing you own." on the wedding's evening.
+  it('approved: its title names a milestone\'s ending as its card does (D-342 §81)', async () => {
+    const c = continuing();
+    const h = harness({ tool: 'work.update', continueConversation: c.step,
+      labels: () => ({ id: { 'm-1': 'Play at Ciara’s wedding' }, kind: { asset: 'Milestone' } }) });
+    await h.dispatch('turn-1', { kind: 'asset', id: 'm-1', ended_as: 'reached' });
+    await h.answerTurn('turn-1');
+    await h.answerElsewhere('approve');
+    await flush();
+    expect(c.continued).toHaveLength(1);
+    expect(c.continued[0]).toMatchObject({ tool_name: 'work.update', outcome: 'ran', title: 'Mark a milestone reached' });
   });
 
   it('declined: it goes on knowing the owner said no', async () => {
@@ -863,6 +927,22 @@ describe('2026-12-12 (D-342 §67) — a call not asked meets its own check first
     expect(await h.dispatch('turn-1', { kind: 'task', id: 'TASK-PLUMBER', due: '2026-12-13' }, 'work.update', turn))
       .toEqual(notAsked('episode.record'));
     expect(c.asked).toEqual(['episode.record']);
+  });
+
+  // 2026-12-24 (D-343 §10.61; the owner: "yes go ahead, close bills and bookings too") — and what else its yes closes.
+  it('nor is a bill, a booking or an email’s bill the held record closes; one it records as skipped, or closes nothing of, is', async () => {
+    const day = { day: '2026-12-12', records: [{ title: 'Paid the power bill', outcome: 'done', item: { collection: 'commitment', id: 'bill-power' } },
+      { title: 'Had my hair cut', outcome: 'done', item: { collection: 'booking', id: 'booking-hair' } },
+      { title: 'Paid City Water', outcome: 'done', item: { collection: 'mail_fact', id: 'mthing_water' } },
+      { title: 'Did not call the bank', outcome: 'skipped', item: { collection: 'commitment', id: 'bill-bank' } },
+      { title: 'Team stand-up', outcome: 'done', item: { collection: 'calendar', id: 'work:standup' } }] };
+    const turn = new Map<string, unknown>();
+    noteWaitingInTurn(turn, 'episode.record', 'run-1', day);
+    for (const [kind, id] of [['commitment', 'bill-power'], ['booking', 'booking-hair'], ['mail_fact', 'mthing_water']]) {
+      expect(checkableWhileWaiting(turn, 'work.update', { kind, id, done: true })).toBe(false);
+    }
+    expect(checkableWhileWaiting(turn, 'work.update', { kind: 'commitment', id: 'bill-bank', done: true })).toBe(true);
+    expect(checkableWhileWaiting(turn, 'calendar.update', { id: 'work:standup' })).toBe(true);
   });
 
   it("a second record of the held record's day is not checked early: the day's records are what its check reads", async () => {
@@ -1593,6 +1673,36 @@ describe('D-336 slice E — the plan table keeps an owner\'s change sealed', () 
     await plans.resolve('plan-1', 'approved', NOW);
     expect(await plans.editHeld!('plan-1', 'run-1', { summary: 'other' })).toBeUndefined();
     expect((await plans.get('plan-1'))!.args).toMatchObject({ summary: "Mia is Dana's daughter" });
+  });
+});
+
+describe('2026-12-24 — an appointment\'s time, said yes to, is kept on the owner\'s clock', () => {
+  const FIRST = { kind: 'occasion', title: 'Counselling', on: '2030-02-19', time: '08:00', repeat: 'after_each', private: true };
+  const occasionTool = () => {
+    const db = new Database(':memory:');
+    const history = createProactiveHistoryStore(db, createProactiveProposalStore(db));
+    const handlers = buildChatTier1Handlers({
+      getOccasions: () => ({ read: (id: string) => history.occasion(id),
+        save: async (input: OccasionInput) => ({ id: history.saveOccasion(input, NOW).id }) }),
+      getWorkEntityCrudDeps: () => ({}),
+      getOpAdmissionGate: () => ({ isFrozenByPause: () => false, isOpGranted: () => true, isOwnerGoverned: () => true }),
+      now: () => Date.parse('2030-02-09T21:00:00Z'),
+    } as never) as Record<string, (args: unknown, ctx: ChatDispatchContext) => Promise<ChatDispatchResult>>;
+    return { history, run: (name: string, args: unknown, ctx: ChatDispatchContext) => handlers[name]!(args, ctx) };
+  };
+
+  it('⛔ "on Tuesday at eight", asked in February in Dublin, is still at eight in April: it was kept as 08:00 UTC, 09:00 from April', async () => {
+    const o = occasionTool();
+    const h = harness({ tool: 'work.create', run: o.run });
+    const plan_id = planIdOf(await h.dispatch('turn-1', FIRST, undefined, undefined, 'Europe/Dublin'));
+    expect(o.history.occasions()).toEqual([]);
+    await handlePlanApprove(h.rpcDeps, { plan_id });
+    const [kept] = o.history.occasions();
+    expect(kept).toMatchObject({ title: 'Counselling', time: '08:00', time_zone: 'Europe/Dublin' });
+    // Its zone is the owner's own, so what they said yes to names none.
+    expect(JSON.stringify(h.asks[0]!.message)).toContain('08:00');
+    expect(JSON.stringify(h.asks[0]!.message)).not.toContain('Dublin');
+    expect(occasionTimeOn(kept!, '2030-04-02')).toBe(Date.parse('2030-04-02T07:00:00Z'));
   });
 });
 

@@ -1,5 +1,5 @@
-import { BODY_GOAL_SETTING, BODY_RANGES_SETTING, readBodyGoal, readBodyRanges, type Asset, type BodyGoal, type BodyGoalProgress,
-  type SituationAssetDetails } from '@recued/contracts';
+import { BODY_GOAL_SETTING, BODY_RANGES_SETTING, readBodyGoal, readBodyRanges, WORK_ENTITY_EXTENSION_SCALAR_MAX_CHARS, type Asset,
+  type BodyGoal, type BodyGoalProgress, type SituationAssetDetails } from '@recued/contracts';
 import { assetTypeAttributeNames } from './asset-types.js';
 import { situationGoalDetails } from './body-goals.js';
 import { readingWords } from './values-on-request.js';
@@ -9,14 +9,16 @@ import { readingWords } from './values-on-request.js';
 export const SITUATION_ASSET_DETAILS_MAX_BYTES = 900;
 /** One text value, in characters; a longer one says how many it lost. */
 export const SITUATION_ASSET_TEXT_MAX = 200;
+/** 2026-12-24 (D-342 §39 amended a fourth time) — and an attribute's in full (`textInFull`): as long as one may be. */
+export const SITUATION_ASSET_TEXT_IN_FULL_MAX = WORK_ENTITY_EXTENSION_SCALAR_MAX_CHARS;
 const LEFT_OUT_NAMES = 5;
 const NAME_MAX = 64;
 
 const size = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
-const shortened = (value: string): string => {
+const shortened = (value: string, max = SITUATION_ASSET_TEXT_MAX): string => {
   const characters = [...value];
-  return characters.length <= SITUATION_ASSET_TEXT_MAX ? value
-    : `${characters.slice(0, SITUATION_ASSET_TEXT_MAX).join('')}… (${characters.length - SITUATION_ASSET_TEXT_MAX} more characters)`;
+  return characters.length <= max ? value
+    : `${characters.slice(0, max).join('')}… (${characters.length - max} more characters)`;
 };
 
 /** What a model reads of an asset beside its clocks. Settings and attributes are
@@ -29,6 +31,10 @@ export const situationAssetDetails = (
   /** D-339 slice 15 — a body goal's progress, worked out from its Body. Without it, the goal shows what
    *  it keeps: its reading, its target and where it started. */
   goalProgress?: (goal: BodyGoal) => BodyGoalProgress | undefined,
+  /** 2026-12-24 (D-342 §39 amended a fourth time) — a text attribute the block keeps is shown in full, its extra length
+   *  not counted in the block: a pursuit asked for a step, whose Where I am says at its end what is still to do, or what
+   *  is not to be done yet. */
+  textInFull = false,
 ): SituationAssetDetails => {
   const details: SituationAssetDetails = { ...(asset.class_id ? { class_id: asset.class_id } : {}), status: asset.status };
   const left: string[] = [];
@@ -65,6 +71,13 @@ export const situationAssetDetails = (
     }
   }
   for (const name of assetTypeAttributeNames(asset.class_id)) if (asset.attributes?.[name] == null) put('attributes', name, null);
+  if (textInFull) {
+    for (const [name, raw] of Object.entries(asset.attributes ?? {})) {
+      if (typeof raw === 'string' && details.attributes?.[name] !== undefined) {
+        details.attributes[name] = shortened(raw, SITUATION_ASSET_TEXT_IN_FULL_MAX);
+      }
+    }
+  }
   if (left.length) details.left_out = left.length > LEFT_OUT_NAMES ? [...left.slice(0, LEFT_OUT_NAMES), `+${left.length - LEFT_OUT_NAMES} more`] : left;
   return details;
 };

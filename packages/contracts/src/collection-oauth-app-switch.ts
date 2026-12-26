@@ -49,6 +49,17 @@ export type CollectionOAuthAppSwitchResponse =
   | { action: 'collection_authentication_app_status'; outcome: CollectionOAuthAppOutcome | null }
   | { action: 'collection_authentication_app_retire' };
 
+/** Keep the displayed permission request and the consent request in sync. */
+export const collectionOAuthAppRequestedScopes = (
+  issuer: OAuthAppIssuer,
+  required: readonly string[],
+  retained: readonly string[],
+  additional: readonly string[],
+): string[] => [...new Set([
+  ...required, ...retained, ...additional,
+  ...(issuer === 'microsoft' ? ['offline_access', 'User.Read'] : []),
+])].sort();
+
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const nonce = (v: unknown): boolean => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v);
 const fingerprint = (v: unknown): boolean => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);

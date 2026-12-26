@@ -531,6 +531,12 @@ export const validateReceptionPageConfig = (
 // ────────────────────────────────────────────────────────────────
 
 export interface ReceptionPageGetResult {
+  /** This server recognizes repeated wizard link requests without reissuing a secret. */
+  readonly setup_retry_supported?: true;
+  /** Opaque snapshot of the saved settings or of their absence. Omitted by older servers. */
+  readonly revision?: string;
+  /** A disabled or unreadable page must not be mistaken for an empty installation. */
+  readonly unavailable?: boolean;
   /** The stored singleton config, or `null` if the row has never been
    *  upserted (fresh-install state). The handler renders the
    *  substrate-defined placeholder in the `null` case. */
@@ -540,6 +546,8 @@ export interface ReceptionPageGetResult {
 }
 
 export interface ReceptionPageUpsertInput {
+  /** When supplied, compare in the same transaction as the write. */
+  readonly expected_revision?: string;
   readonly config: ReceptionPageConfig;
 }
 

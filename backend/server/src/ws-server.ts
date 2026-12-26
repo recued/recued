@@ -2,6 +2,9 @@ import { makeMailFollowUpHandlers, type MailFollowUpRpcDeps } from './mail-follo
 import { makeKitchenDraftHandlers } from './kitchen-draft-handler.js';
 import type { KitchenDraftStore } from './kitchen-draft-store.js';
 import { makeAutomationRehearsalHandlers, type AutomationRehearsalDeps } from './automation-rehearsal-handler.js';
+import { makeArrivalOffersHandlers, type ArrivalOffersRpcDeps } from './arrival-offers-handler.js';
+import { makeGoalsHandlers, type GoalsRpcDeps } from './goals-handler.js';
+import { makeArrivalSuggestionsHandlers, type ArrivalSuggestionsRpcDeps } from './arrival-suggestions-handler.js';
 /** WebSocket server — real-time channel between server and its paired clients.
  *
  *  Upgrades HTTP connections on /ws to WebSocket. Each connected client
@@ -126,6 +129,8 @@ import {
   makeConnectionHandlers,
   type ConnectionRpcDeps,
 } from './connection-handler.js';
+import { thisComputer } from './mcp-scan/app-settings.js';
+import { makeMcpImportHandlers } from './mcp-scan/import-handler.js';
 import {
   makeWebhookIngressHandlers,
   type WebhookIngressRpcDeps,
@@ -220,6 +225,7 @@ import {
   withDishConnectionCheck,
   withSharedSignInConnections,
 } from './pack-connections-handler.js';
+import { withKeylessConnections } from './pack-keyless-connection.js';
 // D-145 PA10 follow-on — `packs.list` rpc slice. Read counterpart to
 // `packs.install`. Same `packs.` reserved-prefix gate; same per-pair
 // `RecipeStore` handle for the `installed` join.
@@ -462,6 +468,7 @@ import { makeMailFactRpcHandlers, type MailFactRpcDeps } from './mail-facts/mail
 import { makeMailWorkRpcHandlers } from './mail-work-rpc-handler.js';
 import { makeRecordChatRpcHandlers } from './record-chat-service.js';
 import { makeAiAutomationCaseRpcHandlers } from './ai-automation/case-rpc-handler.js';
+import { makeAutomationRequestHandlers } from './ai-automation/request-rpc-handler.js';
 import { makeAiAutomationAsksRpcHandlers } from './ai-automation/asks-rpc-handler.js';
 import { makeOpProofRpcHandlers } from './op-proof-rpc.js';
 import { makeOwnerCheckRpcHandlers } from './owner-check-rpc.js';
@@ -1257,6 +1264,8 @@ export interface AttachWebSocketOptions {
    *  atomic step, so the reserved prefix keeps MCP-channel agents off
    *  the writer entirely. */
   packInstallDeps?: PackInstallRpcDeps;
+  /** D-418 — with `connectionDeps` and `packInstallDeps`, the list of the MCP servers in the owner's AI apps. */
+  mcpTakeOutDeps?: import('./mcp-scan/import-handler.js').TakeOutDeps;
   /** D-145 PA10 follow-on — `packs.list` rpc. Read counterpart to
    *  `packs.install`; reads bundled pack manifests off disk + joins
    *  with the per-pair `RecipeStore` to compute each pack's
@@ -1498,6 +1507,12 @@ export interface AttachWebSocketOptions {
   recipeRunCaptureDeps?: RecipeRunCaptureDeps;
   recipeReleaseDeps?: RecipeReleaseDeps;
   automationRehearsalDeps?: AutomationRehearsalDeps;
+  /** D-348 §8 slice 2 — path 1's offers (`automation.arrival_offers.*`). Absent ⇒ `not_configured`. */
+  arrivalOffersRpcDeps?: ArrivalOffersRpcDeps;
+  /** D-419 slice 1 — the owner's goals. Absent: this server has none to show. */
+  goalsRpcDeps?: GoalsRpcDeps;
+  /** D-348 §8.8 slice 4c — path 2's suggestions (`automation.arrival_suggestions.*`). Absent ⇒ `not_configured`. */
+  arrivalSuggestionsRpcDeps?: ArrivalSuggestionsRpcDeps;
   permissionRegressionDeps?: PermissionRegressionDeps;
   packUpdateDeps?: PackUpdateDeps;
   /** D-174 #22 — `data.timeline` read pair-RPC. Wraps the shared
@@ -1656,6 +1671,7 @@ const buildWsBinding = (
     historyDeps,
     executionFeedDeps,
     packInstallDeps,
+    mcpTakeOutDeps,
     packListDeps,
     packUnrunnableDeps,
     packToolStatusDeps,
@@ -1697,6 +1713,9 @@ const buildWsBinding = (
     recipeRunCaptureDeps,
     recipeReleaseDeps,
     automationRehearsalDeps,
+    arrivalOffersRpcDeps,
+    goalsRpcDeps,
+    arrivalSuggestionsRpcDeps,
     permissionRegressionDeps,
     packUpdateDeps,
     timelineRpcDeps,
@@ -1838,8 +1857,11 @@ const buildWsBinding = (
     };
     dishDeps.pairedBrowsers = () => bridgeDispatcher?.listBrowsers?.() ?? [];
   }
-  const regressionHandlers = makeRecipeRegressionHandlers(recipeRegressionDeps);
-  const reviewedPackInstallDeps = withSharedSignInConnections(packInstallDeps,packConnectionsDeps);
+  // A recipe tried out in Kitchen shows the day a real run would, whatever this server's clock.
+  const ownerTimeZone = (): string | undefined => executeDeps?.ownerTimeZone?.();
+  const regressionHandlers = makeRecipeRegressionHandlers(recipeRegressionDeps, ownerTimeZone);
+  const reviewedPackInstallDeps = withKeylessConnections(
+    withSharedSignInConnections(packInstallDeps,packConnectionsDeps),packConnectionsDeps,connectionDeps);
   const packInstallWithReview = reviewedPackInstallDeps ? { ...reviewedPackInstallDeps,
     ...(packUpdateDeps ? { packUpdateStore: packUpdateDeps.store } : {}),
   } : undefined;
@@ -1892,6 +1914,9 @@ const buildWsBinding = (
     makeConfigHandlers(llmConfigManager, runtimeConfig, llmProbe, scheduleDeps ? {
       schedules: scheduleDeps,
       recipeName: id => executeDeps?.recipeStore.get(id)?.metadata.name,
+    } : undefined, chatDeps?.orchestrator?.promptSchedules ? {
+      list: chatDeps.orchestrator.promptSchedules.modelRoutes,
+      defaultSource: () => chatDeps.store.getDefaultModelSourceId().source_id,
     } : undefined),
     makeSellerOverviewHandlers(sellerStore ? {
       sellerStore,
@@ -1978,11 +2003,14 @@ const buildWsBinding = (
     // Rides the recipe-list deps too (it only needs the writable store —
     // `recipeListDeps.store` is the full `recipeStore`).
     makeRecipeSaveHandlers(recipeSaveDeps ?? recipeListDeps),
-    makeRecipeSimulationHandlers(),
+    makeRecipeSimulationHandlers(ownerTimeZone),
     makeKitchenDraftHandlers(kitchenDraftStore),
     regressionHandlers,
     makeRecipeReleaseHandlers(recipeReleaseDeps,regressionHandlers),
     makeAutomationRehearsalHandlers(automationRehearsalDeps),
+    makeArrivalOffersHandlers(arrivalOffersRpcDeps),
+    makeGoalsHandlers(goalsRpcDeps),
+    makeArrivalSuggestionsHandlers(arrivalSuggestionsRpcDeps),
     makePermissionRegressionHandlers(permissionRegressionDeps),
     // D-247 D14.1 — `recipe.delete`. Rides the same writable store, plus the
     // `contract.*` store so the pack-ownership refusal can ask whether the owning
@@ -2016,6 +2044,9 @@ const buildWsBinding = (
     // update / delete / probe). Probe is a placeholder until P4.x
     // ships per-kind handlers.
     makeConnectionHandlers(connectionDeps),
+    // D-418 — the MCP servers the owner's AI apps use, and connecting one of them.
+    makeMcpImportHandlers(connectionDeps && packInstallDeps && mcpTakeOutDeps
+      ? { connections: connectionDeps, packs: packInstallDeps, computer: thisComputer, ...mcpTakeOutDeps } : undefined),
     // D-201 Slice 1 — draft ingress CRUD + encrypted credential-version
     // control plane. Intentionally independent of every HTTP listener.
     makeWebhookIngressHandlers(webhookIngressDeps),
@@ -2336,6 +2367,7 @@ const buildWsBinding = (
     makeRecordChatRpcHandlers(recordChatService),
     // D-410 slice 4a — an AI automation's case: read, taken over, handed back (ruling 15).
     makeAiAutomationCaseRpcHandlers(aiAutomationCases),
+    makeAutomationRequestHandlers(executeDeps?.automationRequests),
     // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once (§15.5).
     makeAiAutomationAsksRpcHandlers(aiAutomationAsks),
     // D-410 slice 9, part 2 — an op's proof (§3.4, 10).

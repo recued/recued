@@ -378,7 +378,7 @@ describe('D-335 slice J — a held sequence names each step as the page shows it
       + 'A click or a sent form cannot be undone. It stops at the first step that does not work.');
     expect(text).not.toContain('hunter2');
     const rows = await cardRows(checkpoint);
-    expect(rows).toContainEqual(expect.objectContaining({ value: '2 steps, listed in the ask' }));
+    expect(rows).toContainEqual(expect.objectContaining({ value: '2 steps, listed below' }));
     expect(JSON.stringify(rows)).not.toContain('hunter2');
   });
 

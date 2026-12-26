@@ -483,7 +483,12 @@ export const EXPOSURE_PRESET_PATH_MAP: Record<
     ws: { lan: true, public: false },
     mcp: { lan: true, public: false },
     llm_gateway: { lan: true, public: false },
-    webhooks: { lan: false, public: false },
+    // D-201 Slice 10CC (the owner's ruling of 2026-12-24: a webhook may be
+    // public, and "internal should also work too") — on for the LAN. The path
+    // answers 404 until the owner makes a webhook, gives its sender an address
+    // in their own network and lets messages in, and each message needs that
+    // webhook's own secret.
+    webhooks: { lan: true, public: false },
     reception: { lan: false, public: false },
     oauth: { lan: false, public: false },
     ask: { lan: false, public: false },
@@ -725,7 +730,7 @@ export const DEFAULT_PATH_RESOLUTION: Record<PathRole, PathResolution> = {
   ws: { lan: true, public: false },
   mcp: { lan: true, public: false },
   llm_gateway: { lan: true, public: false },
-  webhooks: { lan: false, public: false },
+  webhooks: { lan: true, public: false },
   reception: { lan: false, public: false },
   oauth: { lan: false, public: false },
   ask: { lan: false, public: false },

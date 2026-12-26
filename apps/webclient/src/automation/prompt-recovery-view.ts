@@ -4,12 +4,16 @@ import type { PromptDraftEntry, PromptRecoveryStore } from './prompt-draft-recov
 /** DOM text setters keep unfinished owner input out of HTML parsing. */
 export const promptRecoveryView = (options: {
   document: Document; store?: PromptRecoveryStore; disabled: boolean; error?: string; confirming?: PromptDraftEntry;
-  scheduleId?: string; creationDraftId?: string;
+  scheduleId?: string; creationDraftId?: string; source?: PromptDraftEntry['values']['copyOf'];
   resume(entry: PromptDraftEntry): void; confirm(entry?: PromptDraftEntry): void; remove(entry: PromptDraftEntry): void;
 }): HTMLElement | undefined => {
   if (!options.store) return;
   const read = options.store.inspect?.() ?? { entries: options.store.list(), unavailable: false };
-  if (options.scheduleId) read.entries = read.entries.filter(entry => entry.original?.schedule_id === options.scheduleId || entry.id === options.creationDraftId);
+  if (options.scheduleId) read.entries = read.entries.filter(entry => {
+    if (entry.original?.schedule_id === options.scheduleId || entry.id === options.creationDraftId) return true;
+    const copy = entry.values.copyOf, source = options.source;
+    return copy && source && copy.schedule_id === source.schedule_id && copy.session_id === source.session_id && copy.created_at === source.created_at;
+  });
   if (!read.entries.length && !read.unavailable && !options.error) return;
   const doc = options.document;
   const node = (tag: string, text: string) => { const el = doc.createElement(tag); el.textContent = text; return el; };
@@ -21,6 +25,7 @@ export const promptRecoveryView = (options: {
     const values = entry.values, card = doc.createElement('article'); card.dataset.promptDraftId = entry.id;
     card.append(node('h4', values.title.trim() || 'Untitled scheduled prompt'), node('p', values.prompt.slice(0, 180)));
     if (entry.original) card.append(node('p', `Edits to “${entry.original.title}”. Resume checks its current settings before saving.`));
+    if (values.copyOf) card.append(node('p', 'Unfinished copy. Saving creates a separate schedule and conversation.'));
     let timing = values.time.replace('T', ' ') + ' · ' + values.oneOffZone;
     if (values.mode === 'recurring') {
       try { timing = (values.frequency === 'custom' ? describeCron(values.cron) : values.frequency === 'weekly' ? 'Every week' : values.frequency === 'weekdays' ? 'Every weekday' : 'Every day') + ' · ' + (values.frequency === 'custom' ? values.cron : values.clock) + ' · ' + values.timezone; }

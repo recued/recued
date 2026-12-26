@@ -26,7 +26,7 @@ import {
   ACCOUNT_BINDING_LOADING_ATTR,
   ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR,
   ACCOUNT_BINDING_PANEL_STATE_ATTR,
-  ACCOUNT_BINDING_PANEL_STYLES,
+  ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR,
   ACCOUNT_BINDING_PRO_ITEM_ATTR,
   ACCOUNT_BINDING_PRO_LIFECYCLE_ATTR,
   ACCOUNT_BINDING_PRO_SUBSCRIBE_ATTR,
@@ -302,7 +302,8 @@ describe('D-174 account binding panel — status states', () => {
     await mount.connect();
 
     expect(mount.viewState()).toBe('connected-no-server');
-    expect(textOf(host)).toContain('Signed in, but your server is not hooked up');
+    expect(findByAttr(host, ACCOUNT_BINDING_SESSION_ATTR)?.textContent).toContain('mary@example.com');
+    expect(findByAttr(host, ACCOUNT_BINDING_STATUS_CHIP_ATTR)?.textContent).toBe('Not connected');
     mount.dispose();
   });
 
@@ -323,7 +324,7 @@ describe('D-174 account binding panel — status states', () => {
     // The word the card's own Connect and Disconnect use. ⛔ It said "Bound".
     expect(findByAttr(host, ACCOUNT_BINDING_STATUS_CHIP_ATTR)?.textContent).toBe('Connected');
     // ⛔ The Pro card named its protocols, "(DDNS)" and "(ACME)".
-    expect(rendered).toContain('a ready-to-use web address and an auto-renewing HTTPS certificate.');
+    expect(rendered).toContain('a public web address and an auto-renewing HTTPS certificate');
     expect(rendered).not.toMatch(/DDNS|ACME/);
     mount.dispose();
   });
@@ -442,6 +443,10 @@ describe('D-174 account binding panel — connect flow', () => {
     mount.dispose();
   });
 
+  const incomingSession = async () => ({
+    ...authedSession(), user: { id: 'acct-new', email: 'sara@example.com' },
+  });
+
   it('renders conflict and re-mints before confirm_rebind relay', async () => {
     let current = bound(summary({ account_id: 'acct-old', publisher_handle: 'old' }));
     const reboundBinding = summary({ account_id: 'acct-new', publisher_handle: 'new' });
@@ -464,6 +469,7 @@ describe('D-174 account binding panel — connect flow', () => {
     const { host, mount, opts } = mountFixture({
       runBindingStatus: vi.fn(async () => current),
       runBind,
+      runReadSession: incomingSession,
       mintBindingToken: vi.fn(async () => ({
         binding_token: tokens.shift() ?? 'missing',
         expires_at: 1_700_000_060_000,
@@ -480,7 +486,7 @@ describe('D-174 account binding panel — connect flow', () => {
       .toBe('account-binding-conflict-title');
     expect(findByAttr(host, ACCOUNT_BINDING_CONFIRM_REBIND_ATTR)).not.toBeNull();
     expect(textOf(host)).toContain('acct-old (@old)');
-    expect(textOf(host)).toContain('acct-new (@new)');
+    expect(textOf(host)).toContain('sara@example.com (@new)');
 
     await mount.confirmRebind();
     expect(opts.mintBindingToken).toHaveBeenCalledTimes(2);
@@ -492,7 +498,7 @@ describe('D-174 account binding panel — connect flow', () => {
     mount.dispose();
   });
 
-  it('keeps Yes, move it focusable, busy, and single-flight', async () => {
+  it('keeps the move confirmation focusable, busy, and single-flight', async () => {
     let resolveRebind!: (value: AccountBindResult) => void;
     const rebind = new Promise<AccountBindResult>((resolve) => {
       resolveRebind = resolve;
@@ -506,8 +512,9 @@ describe('D-174 account binding panel — connect flow', () => {
       });
     });
     const { host, mount, opts } = mountFixture({
-      runBindingStatus: vi.fn(async () => bound()),
+      runBindingStatus: vi.fn(async () => bound(summary({ account_id: 'acct-old' }))),
       runBind,
+      runReadSession: incomingSession,
     });
     await mount.whenLoaded();
     await mount.connect();
@@ -524,9 +531,8 @@ describe('D-174 account binding panel — connect flow', () => {
     expect(cancel?.disabled).toBe(false);
     confirm?.click();
     cancel?.click();
+    await vi.waitFor(() => expect(runBind).toHaveBeenCalledTimes(2));
     expect(opts.mintBindingToken).toHaveBeenCalledTimes(2);
-    await Promise.resolve();
-    expect(runBind).toHaveBeenCalledTimes(2);
 
     resolveRebind({
       outcome: 'rebound',
@@ -544,14 +550,15 @@ describe('D-174 account binding panel — connect flow', () => {
       incoming: { account_id: 'acct-new', publisher_handle: 'new' },
     }));
     const { host, mount } = mountFixture({
-      runBindingStatus: vi.fn(async () => bound()),
+      runBindingStatus: vi.fn(async () => bound(summary({ account_id: 'acct-old' }))),
       runBind,
+      runReadSession: incomingSession,
     });
     await mount.whenLoaded();
     await mount.connect();
 
     mount.cancelRebind();
-    expect(mount.viewState()).toBe('bound-active');
+    expect(mount.viewState()).toBe('bound-other-account');
     expect(findByAttr(host, 'role', 'alertdialog')).toBeNull();
     expect(mount.getState().actionMessage).toBe('Nothing was moved.');
     expect(runBind).toHaveBeenCalledTimes(1);
@@ -582,6 +589,7 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
   it('reviews Disconnect safely and Cancel does not call account.unbind', async () => {
     const { host, mount, opts } = mountFixture({
       runBindingStatus: vi.fn(async () => bound()),
+      runReadSession: async () => authedSession(),
     });
     await mount.whenLoaded();
 
@@ -633,7 +641,7 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
     expect(cancel?.disabled).toBe(false);
     confirm?.click();
     cancel?.click();
-    expect(runUnbind).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runUnbind).toHaveBeenCalledTimes(1));
 
     resolveUnbind({ outcome: 'unbound', previous: summary() });
     await Promise.resolve();
@@ -681,25 +689,21 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
     mount.dispose();
   });
 
-  it('renders only ddns + acme Pro items (handle is no longer Pro) with the not-entitled subscribe CTA', async () => {
+  it('offers the Free account a subscription and keeps the handle in Marketplace', async () => {
     const { host, mount } = mountFixture({
-      runProStatus: vi.fn(async () => proStatus({
+      runBindingStatus: async () => bound(),
+      runProStatus: async () => proStatus({
         entitlement: 'not_entitled',
         items: {
-          handle: proItem('inactive-free', { detail: 'free_account' }),
+          handle: proItem('active'),
           ddns: proItem('inactive-free', { detail: 'free_account' }),
           acme: proItem('inactive-free', { detail: 'free_account' }),
         },
-      })),
+      }),
     });
     await mount.whenLoaded();
-
-    // Post-R27 the Pro card carries only the DDNS web address + ACME cert; the
-    // handle is lifted into the Free-account card.
-    expect(findAllByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR)).toHaveLength(2);
-    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'handle')).toBeNull();
-    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'ddns')).not.toBeNull();
-    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'acme')).not.toBeNull();
+    expect(findAllByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR)).toHaveLength(0);
+    expect(textOf(host)).toContain('set up your own domain');
     const cta = findByAttr(host, ACCOUNT_BINDING_PRO_SUBSCRIBE_ATTR);
     expect(cta?.getAttribute('href')).toBe('https://dashboard.example/');
     expect(cta?.className).toContain('rx-btn-secondary');
@@ -765,7 +769,7 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
     expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBeNull();
     findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR)?.click();
     const retry = findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR);
-    expect(retry?.textContent).toBe('Checking your account again…');
+    expect(retry?.textContent).toBe('Refreshing…');
     expect(retry?.getAttribute('aria-disabled')).toBe('true');
     expect(retry?.getAttribute('aria-busy')).toBe('true');
     expect(retry?.disabled).toBe(false);
@@ -781,8 +785,9 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
     // The retry landed a KNOWN bound server — now the session read joins in.
     expect(runReadSession).toHaveBeenCalledTimes(1);
     expect(findAllByAttr(host, ACCOUNT_BINDING_ERROR_ATTR)).toHaveLength(0);
-    expect(findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR)).toBeNull();
-    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).not.toBeNull();
+    expect(findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR)?.textContent).toBe('Refresh status');
+    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBeNull();
+    expect(findByAttr(host, ACCOUNT_BINDING_UNBIND_ATTR)).not.toBeNull();
     mount.dispose();
   });
 
@@ -807,9 +812,8 @@ describe('D-174 account binding panel — unbind and Pro status', () => {
 describe('R27 account panel — Free-account card', () => {
   it('renders the marketplace handle, Publishing Free, and a Manage-in-dashboard link', async () => {
     const { host, mount } = mountFixture({
-      runBindingStatus: vi.fn(async () => bound()),
-      runProStatus: vi.fn(async () =>
-        proStatus({ entitlement: 'not_entitled', publisher_handle: 'mary' })),
+      runBindingStatus: async () => bound(),
+      runProStatus: async () => proStatus({ entitlement: 'not_entitled', publisher_handle: 'mary' }),
     });
     await mount.whenLoaded();
 
@@ -817,7 +821,7 @@ describe('R27 account panel — Free-account card', () => {
     expect(freeCard).not.toBeNull();
     expect(textOf(freeCard!)).toContain('Marketplace');
     expect(textOf(freeCard!)).toContain(
-      'Every recued.com account includes a name in the Marketplace, so you can share Recipes and Packs.',
+      'Publishing Recipes and Packs is free on every plan.',
     );
     expect(findByAttr(host, ACCOUNT_BINDING_FREE_HANDLE_ATTR)).not.toBeNull();
     expect(textOf(freeCard!)).toContain('@mary');
@@ -825,10 +829,7 @@ describe('R27 account panel — Free-account card', () => {
     const manage = findByAttr(host, ACCOUNT_BINDING_PUBLISHING_LINK_ATTR);
     expect(manage?.getAttribute('href')).toBe('https://dashboard.example/');
     expect(manage?.textContent).toBe('Manage in dashboard');
-    expect(manage?.className).toContain('account-bind-dashboard-inline');
-    expect(ACCOUNT_BINDING_PANEL_STYLES).toContain(
-      '.account-bind-dashboard-inline {\n  box-sizing: border-box;\n  min-height: 36px;',
-    );
+    expect(manage?.getAttribute('rel')).toBe('noopener noreferrer');
     expect(findByAttr(host, ACCOUNT_BINDING_FREE_CLAIM_ATTR)).toBeNull();
     mount.dispose();
   });
@@ -843,7 +844,7 @@ describe('R27 account panel — Free-account card', () => {
     await mount.whenLoaded();
     const card = textOf(findByAttr(host, ACCOUNT_BINDING_FREE_CARD_ATTR)!);
     expect(card).not.toContain('Free account');
-    expect(card).not.toContain('is free');
+    expect(card).not.toContain('account is free');
     expect(textOf(host)).toContain('Pro — active');
     mount.dispose();
   });
@@ -863,7 +864,7 @@ describe('R27 account panel — Free-account card', () => {
     mount.dispose();
   });
 
-  it('surfaces the proStatus error exactly once, on the Free card', async () => {
+  it('surfaces a plan failure once, before Marketplace and billing', async () => {
     const { host, mount } = mountFixture({
       runProStatus: vi.fn(async () => {
         throw new Error('not_configured: pro_convenience.status');
@@ -1110,14 +1111,15 @@ describe('R27 account panel — Pro lifecycle line', () => {
     ['entitled', 'Pro — active'],
     ['not_entitled', 'Free account'],
     ['unbound', 'No account connected'],
-    ['pending', 'Checking what you pay for'],
-    ['unavailable', 'Recued cannot tell'],
+    ['pending', 'Checking plan'],
+    ['unavailable', 'Plan unavailable'],
   ];
 
   for (const [entitlement, label] of cases) {
     it(`renders the "${label}" plan line for entitlement=${entitlement}`, async () => {
       const { host, mount } = mountFixture({
-        runProStatus: vi.fn(async () => proStatus({ entitlement })),
+        runBindingStatus: async () => entitlement === 'unbound' ? unbound() : bound(),
+        runProStatus: async () => entitlement === 'unbound' ? unboundProStatus() : proStatus({ entitlement }),
       });
       await mount.whenLoaded();
 
@@ -1130,7 +1132,8 @@ describe('R27 account panel — Pro lifecycle line', () => {
 
   it('labels the Pro CTA "Manage billing" when entitled', async () => {
     const { host, mount } = mountFixture({
-      runProStatus: vi.fn(async () => proStatus({ entitlement: 'entitled' })),
+      runBindingStatus: async () => bound(),
+      runProStatus: async () => proStatus(),
     });
     await mount.whenLoaded();
 
@@ -1158,12 +1161,16 @@ describe('Pro card — handle anchored to another server', () => {
     });
 
   it('says where the handle is and why nothing is set up here', async () => {
-    const { host, mount } = mountFixture({ runProStatus: vi.fn(async () => elsewhere()) });
+    const { host, mount } = mountFixture({ runBindingStatus: async () => bound(), runProStatus: async () => elsewhere() });
     await mount.whenLoaded();
 
     const text = textOf(host);
     expect(text).toContain('On another server');
-    expect(text).toContain('Only one of your servers can hold the handle at a time');
+    expect(findAllByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR)).toHaveLength(2);
+    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'handle')).toBeNull();
+    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'ddns')).not.toBeNull();
+    expect(findByAttr(host, ACCOUNT_BINDING_PRO_ITEM_ATTR, 'acme')).not.toBeNull();
+    expect(text).toContain('Only one server can use this address at a time');
     // The two words this exists to stop saying.
     expect(text).not.toContain('Not set up yet');
     // And it is not dressed as a fault: the account is fine, the plan is fine.
@@ -1179,6 +1186,7 @@ describe('Pro card — handle anchored to another server', () => {
    *  `textContent = undefined`, which the DOM renders as the word "undefined". */
   it('does not print "undefined" into the card for vocabulary it predates', async () => {
     const { host, mount } = mountFixture({
+      runBindingStatus: async () => bound(),
       runProStatus: vi.fn(async () => proStatus({
         entitlement: 'entitled',
         items: {
@@ -1215,13 +1223,13 @@ describe('D-174 account binding panel — a server on another account', () => {
     expect(mount.viewState()).toBe('bound-other-account');
     expect(findByAttr(host, ACCOUNT_BINDING_STATUS_CHIP_ATTR)?.textContent).toBe('On another account');
     expect(findByAttr(host, ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR)?.textContent).toBe(
-      'This server is on another recued.com account, not mary@example.com. Moving it takes it off that account.',
+      'Moving the server to mary@example.com removes it from the current account.',
     );
-    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Move it to mary@example.com');
+    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Move server to mary@example.com');
     mount.dispose();
   });
 
-  it('a server on the account signed in here reads as it did', async () => {
+  it('does not propose an ownership change for the signed-in account', async () => {
     const { host, mount } = mountFixture({
       runBindingStatus: vi.fn(async () => bound()),
       runReadSession: vi.fn(async () => authedSession()),
@@ -1229,7 +1237,7 @@ describe('D-174 account binding panel — a server on another account', () => {
     await mount.whenLoaded();
     expect(mount.viewState()).toBe('bound-active');
     expect(findByAttr(host, ACCOUNT_BINDING_OTHER_ACCOUNT_ATTR)).toBeNull();
-    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Check the connection again');
+    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBeNull();
     mount.dispose();
   });
 
@@ -1247,7 +1255,7 @@ describe('D-174 account binding panel — a server on another account', () => {
     await mount.whenLoaded();
     await mount.connect();
     expect(findByAttr(host, ACCOUNT_BINDING_CONFIRM_REBIND_ATTR)?.textContent)
-      .toBe('Yes, move it to mary@example.com');
+      .toBe('Move to mary@example.com');
     expect(textOf(host)).toContain('acct-old (@legacy)');
     expect(textOf(host)).toContain('mary@example.com (@mary)');
     mount.dispose();
@@ -1316,49 +1324,179 @@ describe("D-174 account binding panel — another of the account's servers holds
     expect(connect?.getAttribute('aria-describedby')).toBe('account-binding-public-server-note');
     const note = findByAttr(host, ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR);
     expect(note?.getAttribute('id')).toBe('account-binding-public-server-note');
-    expect(note?.textContent).toBe('Moves mary.recued.net and its certificate here from your other server.');
+    expect(note?.textContent).toBe('Only one server can use mary.recued.net at a time. Moving it here takes it off your other server.');
     mount.dispose();
   });
 
-  it('once the fresh read shows the move, says this server holds the address', async () => {
-    const runProStatus = vi.fn<() => Promise<ProConvenienceStatusResponse>>()
+  it.each([
+    ['active', proItem('active'), 'This server now holds mary.recued.net and its certificate.'],
+    ['pending', proItem('pending'), 'HTTPS certificate pending'],
+    ['expired', proItem('error', { detail: 'cert_expired' }), 'HTTPS certificate has expired'],
+    ['unreachable', proItem('awaiting-reachability'), 'Waiting for this server to be reachable'],
+  ] as const)('reports the refreshed certificate state after a move (%s)', async (kind, acme, words) => {
+    let transferred = false;
+    const { host, mount, opts } = mountFixture({
+      runBindingStatus: async () => bound(),
+      runReadSession: async () => authedSession(),
+      runProStatus: async () => transferred
+        ? proStatus({ items: { handle: proItem('active'), ddns: kind === 'unreachable' ? acme : proItem('active'), acme } })
+        : heldElsewhere(),
+      runBind: vi.fn(async (): Promise<AccountBindResult> => {
+        transferred = true;
+        return { outcome: 'bound', binding: summary() };
+      }),
+    });
+    await mount.whenLoaded();
+    await mount.connect();
+    expect(opts.mintBindingToken).not.toHaveBeenCalled();
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(opts.runBind).toHaveBeenCalledExactlyOnceWith({ binding_token: 'binding-token-1' });
+    const message = mount.getState().actionMessage;
+    expect(message).toContain(words);
+    if (kind !== 'active') expect(message).not.toContain('and its certificate');
+    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBeNull();
+    mount.dispose();
+  });
+
+  it('neither infers a transfer from a failed read nor retains the old hostname as an action', async () => {
+    const { host, mount } = mounted(vi.fn<() => Promise<ProConvenienceStatusResponse>>()
       .mockResolvedValueOnce(heldElsewhere())
-      .mockResolvedValue(proStatus());
-    const { host, mount } = mounted(runProStatus);
+      .mockResolvedValueOnce(heldElsewhere())
+      .mockRejectedValue(new Error('Plan unavailable')));
     await mount.whenLoaded();
     await mount.connect();
-    expect(findByAttr(host, ACCOUNT_BINDING_ACTION_MESSAGE_ATTR)?.textContent)
-      .toBe('This server now holds mary.recued.net and its certificate.');
-    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Check the connection again');
-    expect(findByAttr(host, ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR)).toBeNull();
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(mount.getState().actionMessage).toContain('unconfirmed');
+    expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBeNull();
+    expect(findByAttr(host, ACCOUNT_BINDING_ERROR_ATTR, 'proStatus')).not.toBeNull();
     mount.dispose();
   });
 
-  it('claims no move the fresh read does not show', async () => {
-    const { host, mount } = mounted(vi.fn(async () => heldElsewhere()));
+  it('leaves the move available if the name is still on the other server', async () => {
+    const { host, mount } = mounted(async () => heldElsewhere());
     await mount.whenLoaded();
     await mount.connect();
-    expect(findByAttr(host, ACCOUNT_BINDING_ACTION_MESSAGE_ATTR)?.textContent)
-      .toBe('Your server is hooked up to this recued.com account.');
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(mount.getState().actionMessage).toContain('still on another server');
     expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Make this your public server');
     mount.dispose();
   });
 
-  it('the server holding the address, and a Free account, keep "Check the connection again"', async () => {
-    const free = proStatus({
-      entitlement: 'not_entitled',
-      items: {
-        handle: proItem('active'),
-        ddns: proItem('inactive-free', { detail: 'free_account' }),
-        acme: proItem('inactive-free', { detail: 'free_account' }),
-      },
-    });
-    for (const status of [proStatus(), free]) {
-      const { host, mount } = mounted(vi.fn(async () => status));
+  it('keeps refreshing read-only through plan failures, recovery and an active address', async () => {
+    const runProStatus = vi.fn<() => Promise<ProConvenienceStatusResponse>>()
+      .mockRejectedValueOnce(new Error('Plan unavailable'))
+      .mockResolvedValueOnce(proStatus({ entitlement: 'unavailable' }))
+      .mockResolvedValueOnce(heldElsewhere())
+      .mockResolvedValue(proStatus());
+    const { host, mount, opts } = mounted(runProStatus);
+    await mount.whenLoaded();
+    for (const canMove of [false, false, true, false]) {
+      expect(!!findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)).toBe(canMove);
+      if (!canMove) await mount.connect();
+      findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR)!.click();
       await mount.whenLoaded();
-      expect(findByAttr(host, ACCOUNT_BINDING_CONNECT_ATTR)?.textContent).toBe('Check the connection again');
-      expect(findByAttr(host, ACCOUNT_BINDING_PUBLIC_SERVER_NOTE_ATTR)).toBeNull();
-      mount.dispose();
     }
+    expect(runProStatus).toHaveBeenCalledTimes(5);
+    expect(opts.mintBindingToken).not.toHaveBeenCalled();
+    expect(opts.runBind).not.toHaveBeenCalled();
+    expect(opts.runUnbind).not.toHaveBeenCalled();
+    mount.dispose();
+  });
+
+  it('keeps a lost connection recoverable without silently reconnecting', async () => {
+    const lost = proItem('error', { detail: 'server_disconnected' });
+    const { host, mount, opts } = mounted(async () => proStatus({
+      entitlement: 'unavailable',
+      items: { handle: lost, ddns: lost, acme: lost },
+    }));
+    await mount.whenLoaded();
+    findByAttr(host, ACCOUNT_BINDING_RETRY_ATTR)!.click();
+    await mount.whenLoaded();
+    findByAttr(host, 'data-recued-account-binding-reconnect')!.click();
+    expect(textOf(findByAttr(host, 'role', 'alertdialog')!)).toContain('public address');
+    expect(opts.mintBindingToken).not.toHaveBeenCalled();
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(opts.runBind).toHaveBeenCalledExactlyOnceWith({ binding_token: 'binding-token-1' });
+    expect(mount.getState().actionMessage).toBeNull();
+    expect(mount.getState().errors.action).toContain('disconnected');
+    mount.dispose();
+  });
+
+  it('requires a new review if the public name changes before confirmation', async () => {
+    let pro = heldElsewhere();
+    const { host, mount, opts } = mounted(async () => pro);
+    await mount.whenLoaded();
+    await mount.connect();
+    pro = { ...pro, ddns_hostname: 'new.recued.net' };
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_PUBLIC_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(opts.mintBindingToken).not.toHaveBeenCalled();
+    expect(opts.runBind).not.toHaveBeenCalled();
+    expect(findByAttr(host, 'role', 'alertdialog')).toBeNull();
+    expect(textOf(host)).toContain('new.recued.net');
+    mount.dispose();
+  });
+});
+
+describe('Account reviews belong to the original server and account', () => {
+  it('does not disconnect a replacement binding, even for the same account', async () => {
+    let owner = summary();
+    const { host, mount, opts } = mountFixture({ runBindingStatus: async () => bound(owner) });
+    await mount.whenLoaded();
+    findByAttr(host, ACCOUNT_BINDING_UNBIND_ATTR)!.click();
+    owner = { ...owner, bound_at: owner.bound_at + 1000 };
+    findByAttr(host, ACCOUNT_BINDING_CONFIRM_UNBIND_ATTR)!.click();
+    await mount.whenLoaded();
+    expect(opts.runUnbind).not.toHaveBeenCalled();
+    expect(findByAttr(host, 'role', 'alertdialog')).toBeNull();
+    expect(mount.getState().bindingStatus?.binding).toEqual(owner);
+    mount.dispose();
+  });
+
+  it('drops a late conflict when the user leaves Account while the initial bind is pending', async () => {
+    const owner = summary({ account_id: 'old' });
+    let resolveBind!: (result: AccountBindResult) => void;
+    const { host, mount, opts } = mountFixture({
+      runBindingStatus: async () => bound(owner),
+      runReadSession: async () => authedSession(),
+      runBind: vi.fn(() => new Promise<AccountBindResult>(resolve => { resolveBind = resolve; })),
+    });
+    await mount.whenLoaded();
+    const moving = mount.connect();
+    await vi.waitFor(() => expect(opts.runBind).toHaveBeenCalledTimes(1));
+    mount.dismissReview();
+    resolveBind({ outcome: 'conflict', current_owner: owner, incoming: { account_id: 'acct-1' } });
+    await moving;
+    expect(findByAttr(host, 'role', 'alertdialog')).toBeNull();
+    await mount.confirmRebind();
+    expect(opts.runBind).toHaveBeenCalledTimes(1);
+    expect(mount.hasInFlightWork()).toBe(false);
+    mount.dispose();
+  });
+
+  it('refuses to confirm a move for a different browser account', async () => {
+    const owner = summary({ account_id: 'old' });
+    let session = authedSession();
+    const { host, mount, opts } = mountFixture({
+      runBindingStatus: async () => bound(owner),
+      runReadSession: async () => session,
+      runBind: vi.fn(async (): Promise<AccountBindResult> => ({
+        outcome: 'conflict', current_owner: owner, incoming: { account_id: 'acct-1' },
+      })),
+    });
+    await mount.whenLoaded();
+    await mount.connect();
+    expect(mount.viewState()).toBe('conflict');
+    session = { ...session, user: { id: 'other', email: 'other@example.com' } };
+    await mount.confirmRebind();
+    expect(opts.runBind).toHaveBeenCalledTimes(1);
+    expect(opts.mintBindingToken).toHaveBeenCalledTimes(1);
+    expect(findByAttr(host, 'role', 'alertdialog')).toBeNull();
+    expect(textOf(host)).toContain('other@example.com');
+    mount.dispose();
   });
 });

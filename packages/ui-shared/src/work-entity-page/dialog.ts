@@ -88,7 +88,7 @@ export interface WorkEntityDialogProps {
   note_view?: WorkEntityNoteView;
   duplicate?: { can_duplicate: boolean; busy?: boolean; from?: string };
   close_label?: string;
-  commitment_lifecycle?: { state: string; can_change: boolean; can_fulfill?: boolean; can_cancel?: boolean };
+  commitment_lifecycle?: { state: string; can_change: boolean; can_fulfill?: boolean; can_cancel?: boolean; can_reopen?: boolean };
   commitment_view?: WorkEntityCommitmentView;
 }
 
@@ -107,6 +107,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
       source_label: props.sources.find(source => source.id === props.state.source_id)?.label ?? 'Source unavailable',
       can_fulfill: props.commitment_lifecycle?.can_fulfill ?? (props.commitment_lifecycle?.can_change === true),
       can_cancel: props.commitment_lifecycle?.can_cancel ?? (props.commitment_lifecycle?.can_change === true),
+      can_reopen: props.commitment_lifecycle?.can_reopen === true,
       busy: props.state.submitting, error: props.state.submit_error,
       history_html: props.history_html, close_label: props.close_label, inline: props.work_reader_inline,
     });
@@ -193,6 +194,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
       <p data-commitment-status role="status" tabindex="-1">${e(commitment.state)}</p>
       ${(commitment.can_fulfill ?? commitment.can_change) ? `<button type="button" data-action="fulfill-work-entity-commitment"${props.state.submitting ? ' disabled' : ''}>Mark fulfilled</button>` : ''}
       ${(commitment.can_cancel ?? commitment.can_change) ? `<button type="button" data-action="cancel-work-entity-commitment"${props.state.submitting ? ' disabled' : ''}>Cancel commitment</button>` : ''}
+      ${commitment.can_reopen ? `<button type="button" data-action="reopen-work-entity-commitment"${props.state.submitting ? ' disabled' : ''}>Reopen</button>` : ''}
     </section>`;
   return `
     <div

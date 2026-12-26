@@ -27,10 +27,10 @@ export const NOTE_SCHEMA: CanonicalSchema = {
     },
   ],
   relationships: [
-    { name: 'related_contact', ref: 'data.contact', cardinality: 'many' },
-    { name: 'related_calendar_event', ref: 'data.calendar.event', cardinality: 'many' },
-    { name: 'related_mail_thread', ref: 'data.mail.thread', cardinality: 'many' },
-    { name: 'related_project', ref: 'data.project', cardinality: 'many' },
+    { name: 'related_contact', ref: 'data.contact', cardinality: 'many', label: 'Related contacts' },
+    { name: 'related_calendar_event', ref: 'data.calendar.event', cardinality: 'many', label: 'Related calendar events' },
+    { name: 'related_mail_thread', ref: 'data.mail.thread', cardinality: 'many', label: 'Related emails' },
+    { name: 'related_project', ref: 'data.project', cardinality: 'many', label: 'Related projects' },
   ],
   // `fts5:body` declares the full-text search index over `body` per
   // § A.1.2. The form-renderer + read-side resolver treat the

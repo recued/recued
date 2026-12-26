@@ -92,11 +92,17 @@ export interface RunFeedRow {
   cli_failure_reason?: CliFailureReason;
 }
 
+/** Identify the rule from the host's execution source. Several rules may start the same recipe. */
+export interface ExecutionRuleFilter { kind: 'schedule' | 'event_trigger' | 'auto_run'; id: string }
+
 export interface ExecutionListQuery {
+  automation_rule?: ExecutionRuleFilter;
   status?: ReadonlyArray<RunAnchorStatus>;
   /** Actor-lane filter, sanitized by the server via the timeline filter. */
   origin?: ReadonlyArray<Actor>;
   recipe_id?: string;
+  /** Only the runs made under this contract: what one app, one form or one person with access started. */
+  contract_id?: string;
   trigger_source?: string;
   kept_only?: boolean;
   since?: number;
@@ -106,6 +112,10 @@ export interface ExecutionListQuery {
 }
 
 export interface ExecutionListResponse {
+  /** Returned only when the server applied the filter. Older servers may ignore it. */
+  automation_rule?: ExecutionRuleFilter;
+  /** The same for `contract_id`. */
+  contract_id?: string;
   runs: RunFeedRow[];
   next_cursor?: ExecutionListCursor;
   can_keep_runs?: true;
@@ -322,6 +332,24 @@ export const runYieldIsTotalRefusal = (runYield: unknown): boolean => {
   return failed === total;
 };
 
+/** D-348 §8.7 (ruled 2026-12-20) — how many files a run's file-saving loops left unsaved: the failed items of each
+ *  `foreach` over a file save (`FILE_SAVING_KERNEL_OPS`), as the step runner counts them. An automation whose run
+ *  completed with some tells the owner once for that run (`automation-failure-reporter.ts`); one whose every item
+ *  failed is a total refusal instead ({@link runYieldIsTotalRefusal}).
+ *
+ *  ⛔ A malformed tally counts nothing, as in {@link deriveRunYield}: `files_unsaved` is part of `failed`. */
+export const runFilesUnsaved = (
+  steps: ReadonlyArray<{ foreach?: { items: number; failed: number; files_unsaved?: number } }>,
+): number => {
+  let unsaved = 0;
+  for (const { foreach: f } of steps) {
+    if (f === undefined || !Number.isFinite(f.items) || !Number.isFinite(f.failed)) continue;
+    const n = f.files_unsaved;
+    if (n !== undefined && Number.isSafeInteger(n) && n > 0 && n <= f.failed) unsaved += n;
+  }
+  return unsaved;
+};
+
 export interface RunAuditSummary {
   run_id: string;
   recipe_id: string;
@@ -445,6 +473,8 @@ export interface RunPreapprovedWrite {
 
 export interface RunDetail {
   audit: RunAuditSummary;
+  /** The recorded workflow of this run. Only present while its link is kept. */
+  workflow_id?: string;
   /** Null for a keepable run with no keep. Absent when the control is unavailable. */
   kept_at?: number | null;
   /** D-410 slice 2 — which records the run made or changed, when nobody watched it (spec §8, §17). Absent when it

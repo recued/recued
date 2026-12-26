@@ -17,20 +17,22 @@
  *  and `onClose` (cleanup, e.g. re-arming a parent modal's trap).
  */
 
-import type { MailboxSetting, VariableDefault } from '@recued/contracts';
+import type { MailboxSetting, ProjectSetting, VariableDefault } from '@recued/contracts';
 
 import {
   asMailboxWidget,
   asBrowserWidget,
-  choiceListProblem,
+  asProjectWidget,
   FILE_REF_VARIABLE_ATTR,
   fileRefDisplayLabel,
   fileRefVariablePickerId,
   readWidgetValue,
   renderVariableWidget,
+  settingsToSend,
   toFileRefIds,
   isValidValueHint,
   toWidgetShape,
+  unansweredSetting,
   validateWidgetValue,
 } from './variable-widgets.js';
 import {
@@ -62,6 +64,10 @@ import {
   type MailboxVariablesHandle,
 } from './mailbox-variable.js';
 import { wireBrowserVariables, type BrowserVariableCallers, type BrowserVariablesHandle } from './browser-variable.js';
+import {
+  PROJECT_LIST_STYLES, wireProjectVariables, type ProjectVariableCallers, type ProjectVariablesHandle,
+} from './project-variable.js';
+import { TABLE_SETTING_STYLES, wireTableSettings } from './table-setting-view.js';
 
 const STYLES_MARKER = 'data-recued-config-editor-styles';
 const ACTION_ATTR = 'data-recued-config-editor-action';
@@ -129,6 +135,7 @@ const CONFIG_EDITOR_STYLES = `
   background: var(--surface);
   color: var(--fg);
 }
+.config-editor-panel:has(.var-table) { width: min(600px, 100%); }
 .config-editor-header {
   display: flex;
   align-items: flex-start;
@@ -194,6 +201,8 @@ const CONFIG_EDITOR_STYLES = `
 .config-editor-panel .var-row input[type="text"],
 .config-editor-panel .var-row input[type="number"],
 .config-editor-panel .var-row input[type="password"],
+.config-editor-panel .var-row input[type="date"],
+.config-editor-panel .var-row input[type="datetime-local"],
 .config-editor-panel .var-row select {
   box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 9px; background: var(--surface); color: var(--fg); font: inherit;
@@ -310,7 +319,8 @@ const CONFIG_EDITOR_STYLES = `
   }
 }
 ${FILE_REF_ARRAY_STYLES}
-`;
+${TABLE_SETTING_STYLES}
+${PROJECT_LIST_STYLES}`;
 
 /** D-410 slice 4a — "Where its AI runs": nothing chosen to start with; with no choice to make, only the words. */
 const aiModelRows = (aiModel: ConfigEditorOverlayOptions['aiModel']): string => {
@@ -481,6 +491,13 @@ export interface ConfigEditorOverlayOptions {
     readonly settings: ReadonlyArray<{ readonly key: string }>;
     readonly callers: BrowserVariableCallers;
   };
+  /** The settings that hold one of the owner's projects, or several
+   *  (`ServerRecipeListEntry.project_settings`), and the list of them. Present,
+   *  each is chosen by title; absent, a text box for their ids. */
+  projects?: {
+    readonly settings: ReadonlyArray<ProjectSetting>;
+    readonly callers: ProjectVariableCallers;
+  };
   /** D-319 — ask for the dish's name. `required` refuses an empty one (a
    *  second dish of a recipe needs one to be told apart); otherwise an empty
    *  name is `''`. Absent ⇒ no name box. */
@@ -599,13 +616,16 @@ export const wireConfigEditorOverlay = (
       const def = asked[key];
       return def === undefined
         ? ''
-        : renderVariableWidget(asBrowserWidget(asMailboxWidget(toWidgetShape(key, def, config[key]), opts.mailboxes?.settings),
-          opts.browsers?.settings), {
+        : renderVariableWidget(asProjectWidget(asBrowserWidget(
+          asMailboxWidget(toWidgetShape(key, def, config[key]), opts.mailboxes?.settings), opts.browsers?.settings),
+        opts.projects?.settings), {
             fileRefPicker: opts.fileRefSearch !== undefined,
             recordRefPicker: opts.recordRefSearch !== undefined,
             mailTemplatePicker: opts.mailTemplates !== undefined,
             mailboxPicker: opts.mailboxes !== undefined,
             browserPicker: opts.browsers !== undefined,
+            projectPicker: opts.projects !== undefined,
+            tableEditor: true,
             idPrefix: 'cfg-edit-var',
           });
     })
@@ -648,6 +668,7 @@ export const wireConfigEditorOverlay = (
   let mailTemplates: MailTemplateVariablesHandle | null = null;
   let mailboxes: MailboxVariablesHandle | null = null;
   let browsers: BrowserVariablesHandle | null = null;
+  let projects: ProjectVariablesHandle | null = null;
   let destroyed = false;
   let confirming = false;
 
@@ -664,6 +685,8 @@ export const wireConfigEditorOverlay = (
     mailboxes = null;
     browsers?.destroy();
     browsers = null;
+    projects?.destroy();
+    projects = null;
     trap?.release();
     trap = null;
     overlay.remove();
@@ -851,8 +874,10 @@ export const wireConfigEditorOverlay = (
       error.textContent = '';
     }
     // D-314 — a required list with every box unticked is not saved: dropped, its
-    // default would come back ticked; kept, the recipe would get no days.
-    const listProblem = choiceListProblem(asked, config);
+    // default would come back ticked; kept, the recipe would get no days. Nor is a
+    // needed number whose box is empty.
+    const emptyProblem = unansweredSetting(asked, config, overlay)?.text;
+    const tableProblem = tables.problem();
     // D-319 — a dish without a required setting would run without it.
     const settingProblem = opts.requireSettings === true ? requiredSettingProblem(asked, config) : null;
     const nameBox = queryOverlay<HTMLInputElement>(`[${CONFIG_EDITOR_NAME_ATTR}]`);
@@ -897,8 +922,8 @@ export const wireConfigEditorOverlay = (
       ? { limit: undefined }
       : sales.discount.read(queryOverlay<HTMLInputElement>(`[${CONFIG_EDITOR_DISCOUNT_ATTR}]`)?.value ?? '');
     const discountProblem = discountRead === null ? sales?.discount?.invalid ?? null : null;
-    const problem = listProblem ?? nameProblem ?? aiModelProblem ?? leadProblem ?? leadCrmProblem ?? discountProblem
-      ?? settingProblem;
+    const problem = emptyProblem ?? tableProblem ?? nameProblem ?? aiModelProblem ?? leadProblem ?? leadCrmProblem
+      ?? discountProblem ?? settingProblem;
     if (problem !== null) {
       showError(problem);
       return;
@@ -913,7 +938,7 @@ export const wireConfigEditorOverlay = (
           line.slot,
           queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_CONNECTION_ATTR}="${line.slot}"]`)?.value ?? line.selected,
         ]));
-      outcome = opts.onConfirm({ ...config }, {
+      outcome = opts.onConfirm(settingsToSend(asked, config), {
         ...(opts.name !== undefined ? { name } : {}),
         ...(cron !== '' ? { cron } : {}),
         ...(connections !== undefined ? { connections } : {}),
@@ -971,6 +996,13 @@ export const wireConfigEditorOverlay = (
 
   doc.body.appendChild(overlay);
 
+  const tables = wireTableSettings(overlay, {
+    variables: asked,
+    values: config,
+    idPrefix: 'cfg-edit-var',
+    onChange: (key, value) => { config[key] = value; },
+  });
+
   if (opts.mailTemplates !== undefined) {
     const callers = opts.mailTemplates;
     mailTemplates = wireMailTemplateVariables(overlay, {
@@ -996,6 +1028,13 @@ export const wireConfigEditorOverlay = (
   if (opts.browsers !== undefined) {
     browsers = wireBrowserVariables(overlay, {
       callers: opts.browsers.callers,
+      onChange: (key, value) => { config[key] = value; },
+    });
+  }
+  // A setting that must hold a project starts on the only one there is, saved with the form.
+  if (opts.projects !== undefined) {
+    projects = wireProjectVariables(overlay, {
+      callers: opts.projects.callers,
       onChange: (key, value) => { config[key] = value; },
     });
   }

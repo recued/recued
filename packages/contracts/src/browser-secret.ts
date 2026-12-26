@@ -14,11 +14,18 @@
 import type { BrowserActSecret } from './browser-act.js';
 
 /** The ask kind a secret is asked for under. Its answer is the value, given through
- *  `notification.giveSecret`, never one of the ask's options: the one option an ask for a secret
- *  offers is to stop the task. */
+ *  `notification.giveSecret`, never one of the ask's options: an ask for a secret offers to stop the
+ *  task, and for a sign-in code that has come by email, to type that one (D-423). */
 export const BROWSER_SECRET_ASK_KIND = 'browser_secret';
-/** The one option a secret ask offers, everywhere it is shown: to stop the task at that step. */
+/** The option every secret ask offers, everywhere it is shown: to stop the task at that step. */
 export const BROWSER_SECRET_STOP_OPTION = 'browser_secret_stop';
+/** D-423 P3c — for a sign-in code that has come by email: type that one. ⛔ The code is in no option's label or id: the ask
+ *  names its email, and the server types what stands there. */
+export const BROWSER_SECRET_OFFER_OPTION = 'browser_secret_offer';
+/** D-423 P3c — …and from now on type this sender's codes on this site without asking. */
+export const BROWSER_SECRET_ALWAYS_OPTION = 'browser_secret_always';
+/** …and where another code goes, a line of its own in the ask's text: the Recued app's card has the field for it instead. */
+export const BROWSER_SECRET_OTHER_CODE_LINE = 'To use another code, give it in the Recued app, on this ask.';
 /** How long a step waits for the owner to give a secret before the batch stops there. */
 export const BROWSER_SECRET_WAIT_MS = 5 * 60_000;
 /** The longest secret taken. */

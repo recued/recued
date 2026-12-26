@@ -1,192 +1,238 @@
 import type {
-  Asset, YoursAssetReservation, YoursAssetReservationMove, YoursCommandResult, YoursReadRequest, YoursSnapshot,
-  YoursKitReservationReview, YoursKitReservationReviewRequest,
+  YoursAssetReservation, YoursAssetReservationMove, YoursCommandResult, YoursKitReservationPart, YoursMoveDestination,
+  YoursReservationMoveReview,
 } from '@recued/contracts';
-import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
-import { assetAvailabilityWords } from './asset-lending-availability.js';
-import { yoursCalendarDate } from './yours-dates.js';
+import { moveButton, moveChanges, moveDecision, moveOption, moveSummary, moveTag, moveTitle } from './asset-move-view.js';
+import { confirmedMove, type AssetRequests } from './asset-requests.js';
+import type { YoursRouteOptions } from './bootstrap-yours-route.js';
+import { yoursNode as node } from './yours-view.js';
 
-type Destination = Pick<Asset, 'id' | 'created_at' | 'name'>;
-
-export const openAssetReservationMove = (doc: Document, opts: {
-  asset: Destination;
+interface Options {
+  form: HTMLFormElement;
+  source: YoursKitReservationPart;
   reservation: YoursAssetReservation;
-  today: string;
-  read(input: YoursReadRequest): Promise<YoursSnapshot>;
-  reviewReplacementKit?(input: YoursKitReservationReviewRequest): Promise<YoursKitReservationReview>;
-  save(input: YoursAssetReservationMove): Promise<YoursCommandResult>;
-  signal: AbortSignal;
-}): Promise<YoursCommandResult | null> => {
-  const { asset, reservation } = opts;
-  const dates = { pickup_on: reservation.pickup_on < opts.today ? opts.today : reservation.pickup_on, due_on: reservation.due_on };
-  const ui = createFilePickerDialog<YoursCommandResult>(doc, 'Move reservation', opts.signal);
-  const details = doc.createElement('p');
-  details.textContent = [
-    asset.name, reservation.borrower.name ?? 'Contact no longer on file',
-    `${yoursCalendarDate(reservation.pickup_on)} to ${yoursCalendarDate(reservation.due_on)}`,
-  ].join(' · ');
-  const parts = doc.createElement('p');
-  const included = reservation.included_parts ?? [];
-  parts.hidden = !included.length;
-  parts.textContent = opts.reviewReplacementKit
-    ? `Choose a kit to replace the booked equipment, including ${included.map(part => part.name).join(', ')}.`
-    : `The reservation moves with ${included.map(part => part.name).join(', ')}.`;
-  const replacement = doc.createElement('div');
-  const form = doc.createElement('form');
-  const query = doc.createElement('input');
-  query.type = 'search'; query.setAttribute('aria-label', 'Search available assets');
-  const search = doc.createElement('button'); search.type = 'submit'; search.textContent = 'Search';
-  form.append(query, search);
-  const choices = doc.createElement('fieldset');
-  const legend = doc.createElement('legend'); legend.textContent = 'Choose the destination asset';
-  const list = doc.createElement('div'); list.className = 'file-options';
-  choices.append(legend, list);
-  const more = doc.createElement('button'); more.type = 'button'; more.textContent = 'More available assets';
-  const status = doc.createElement('p');
-  status.setAttribute('role', 'status'); status.tabIndex = -1;
-  status.style.cssText = 'flex-basis:100%; margin:0; overflow-wrap:anywhere;';
-  const move = doc.createElement('button'); move.type = 'button';
-  ui.body.append(details, parts, form, choices, more, replacement);
-  ui.actions.append(status, move);
+  rpc: Pick<YoursRouteOptions, 'read' | 'change'>;
+  requests: AssetRequests;
+  active(): boolean;
+  dirty(value: boolean): void;
+  close(): void;
+  write(action: () => Promise<YoursCommandResult | undefined>): Promise<void>;
+}
 
-  const shown = new Set<string>();
-  let searchText = '';
-  let nextOffset: number | undefined;
-  let selected: Destination | undefined;
-  let reviewedKit: YoursKitReservationReview | undefined;
-  let request: YoursAssetReservationMove | undefined;
-  let busy: 'load' | 'review' | 'save' | undefined;
-  const report = (message: string) => { status.textContent = message; status.hidden = !message; };
-  const paint = () => {
-    search.disabled = query.disabled = choices.disabled = !!busy || !!request;
-    more.disabled = search.disabled;
-    more.hidden = nextOffset === undefined;
-    ui.cancel.disabled = busy === 'save';
-    ui.cancel.textContent = request && !busy ? 'Close' : 'Cancel';
-    move.disabled = !!busy || !selected || !!opts.reviewReplacementKit && !reviewedKit;
-    move.textContent = busy === 'save' ? 'Moving…' : request ? 'Retry move' : 'Move reservation';
-  };
-  const selectDestination = async (destination: Destination) => {
-    selected = destination;
-    const review = opts.reviewReplacementKit;
-    if (!review) { paint(); return; }
-    reviewedKit = undefined;
-    replacement.replaceChildren();
-    busy = 'review';
-    report('Checking the replacement kit’s parts…');
-    paint();
-    try {
-      const kit = await review({ asset_id: destination.id, asset_created_at: destination.created_at, ...dates });
-      if (!ui.alive()) return;
-      const heading = doc.createElement('h3');
-      heading.textContent = 'Replacement kit contents';
-      const list = doc.createElement('ul');
-      for (const part of kit.parts) {
-        const item = doc.createElement('li');
-        item.textContent = `${part.name} · ${assetAvailabilityWords(part.availability)}`;
-        list.append(item);
-      }
-      replacement.append(heading, list);
-      const unavailable = kit.kit.status === 'blocked' || kit.parts.some(part => part.availability.status === 'blocked');
-      if (!unavailable) reviewedKit = kit;
-      report(unavailable ? 'Choose a kit whose parts are all available.' : '');
-    } catch (cause) {
-      if (ui.alive()) report(classifyRpcError(cause).copy);
-    } finally {
-      busy = undefined;
-      if (ui.alive()) {
-        paint();
-        list.querySelector<HTMLInputElement>('input:checked')?.focus();
-      }
-    }
-  };
-  const load = async (offset = 0, notice = '') => {
-    if (!ui.alive() || busy || request) return;
-    busy = 'load';
-    if (!offset) {
-      shown.clear(); list.replaceChildren(); replacement.replaceChildren();
-      selected = undefined; reviewedKit = undefined; nextOffset = undefined;
-    }
-    report(notice || 'Checking availability…');
-    paint();
-    try {
-      const snapshot = await opts.read({ asset_lending_dates: dates, search: searchText || undefined,
-        limit: 24, offset, pursuits: 'exclude', mark_shown: false });
-      if (!ui.alive()) return;
-      const found = snapshot.asset_lending_availability?.search;
-      if (!found || found.dates.pickup_on !== dates.pickup_on || found.dates.due_on !== dates.due_on) {
-        throw new Error('Recued could not check availability for these dates.');
-      }
-      const assets = new Map(snapshot.assets.map(item => [item.id, item]));
-      for (const entry of found.entries) {
-        const destination = assets.get(entry.asset_id);
-        if (!destination || destination.id === asset.id || entry.status === 'blocked' || shown.has(destination.id)) continue;
-        shown.add(destination.id);
-        const label = doc.createElement('label');
-        const radio = doc.createElement('input'); radio.type = 'radio'; radio.name = 'reservation-destination';
-        radio.addEventListener('change', () => { void selectDestination(destination); });
-        label.append(radio, `${destination.name} · ${assetAvailabilityWords(entry)}`);
-        list.append(label);
-      }
-      const end = offset + found.entries.length;
-      nextOffset = found.entries.length && end < found.counts.available + found.counts.due_back ? end : undefined;
-      report(notice || (shown.size || nextOffset !== undefined ? '' : 'No other assets are available for these dates.'));
-    } catch (cause) {
-      if (ui.alive()) report([notice, classifyRpcError(cause).copy].filter(Boolean).join(' '));
-    } finally {
-      busy = undefined;
-      if (ui.alive()) paint();
-    }
-  };
-  const save = async () => {
-    const destination = selected;
-    if (move.disabled || !destination || !ui.alive()) return;
-    request ??= { action: 'asset.reservation.move', id: asset.id, asset_created_at: asset.created_at,
-      reservation_id: reservation.id, expected_revision: reservation.revision,
-      target_asset_id: destination.id, target_asset_created_at: destination.created_at,
-      request_id: `reservation-move:${globalThis.crypto.randomUUID()}`,
-      ...(reviewedKit ? { replacement_kit_revision: reviewedKit.revision } : {}) };
-    busy = 'save';
-    report('Moving reservation…');
-    paint();
-    let conflict = '';
-    try {
-      const result = await opts.save(request);
-      if (!ui.alive()) return;
-      if (result.id !== destination.id) throw new Error('Recued could not confirm the move.');
-      ui.close({ ...result, message: `Reservation moved to ${destination.name}.` });
-    } catch (cause) {
-      if (!ui.alive()) return;
-      const failure = classifyRpcError(cause);
-      if (failure.code === 'conflict') { request = undefined; conflict = failure.copy; }
-      if (failure.code === 'resource_changed' || failure.code === 'bad_request' || failure.code === 'unknown_method') {
-        request = undefined;
-        selected = undefined;
-        reviewedKit = undefined;
-        replacement.replaceChildren();
-        const checked = list.querySelector<HTMLInputElement>('input:checked');
-        if (checked) checked.checked = false;
-      }
-      report(request ? `${failure.copy} Retry to check whether the move was saved.` : failure.copy);
-      status.focus();
-    } finally {
-      busy = undefined;
-      if (ui.alive()) paint();
-    }
-    if (conflict) await load(0, conflict);
-  };
-
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    if (busy || request) return;
-    searchText = query.value.trim();
-    void load();
+export function mountAssetReservationMove(options: Options) {
+  const { form, source, reservation, requests, active, rpc } = options;
+  const ref = { id: source.id, asset_created_at: source.created_at, reservation_id: reservation.id, expected_revision: reservation.revision };
+  let review: YoursReservationMoveReview | undefined;
+  let selected: YoursMoveDestination | undefined;
+  let action: YoursAssetReservationMove['parts_action'];
+  let pending: YoursAssetReservationMove | undefined;
+  let saving = false;
+  let reading = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let offset = 0;
+  const heading = form.querySelector('h2')!;
+  heading.tabIndex = -1;
+  form.dataset.yoursMove = '';
+  const step = node(form, 'span', 'move-step', '1 of 2');
+  const status = node(form, 'div', 'kit-status');
+  status.setAttribute('role', 'status');
+  status.tabIndex = -1;
+  const summary = node(form, 'div', 'kit-panel move-facts');
+  const grid = node(form, 'div', 'kit-grid move-grid');
+  const main = node(grid, 'div', 'kit-panel');
+  const bar = node(main, 'div', 'kit-bar');
+  moveTitle(bar, 'Destination');
+  const count = node(bar, 'span', 'yours-muted');
+  count.setAttribute('aria-live', 'polite');
+  const search = node(main, 'input', '');
+  search.type = 'search';
+  search.maxLength = 256;
+  search.placeholder = 'Name or serial';
+  search.setAttribute('aria-label', 'Search by name or serial');
+  search.autocomplete = 'off';
+  const results = node(main, 'div', 'move-list');
+  results.setAttribute('role', 'radiogroup');
+  results.setAttribute('aria-label', 'Destination');
+  const pager = node(main, 'div', 'kit-bar');
+  const change = moveButton(main, 'Change destination', () => {
+    clearChoice();
+    search.focus();
   });
-  more.addEventListener('click', () => { if (nextOffset !== undefined) void load(nextOffset); });
-  move.addEventListener('click', () => { void save(); });
-  paint();
-  ui.show();
-  if (ui.alive()) { ui.cancel.focus({ preventScroll: true }); void load(); }
-  return ui.result;
-};
+  change.classList.add('move-change-destination');
+  node(main, 'p', 'yours-muted move-hint', 'Availability covers the reserved dates. Search also finds kits by their parts.');
+  const changes = node(grid, 'div', 'kit-panel');
+  const side = node(grid, 'div', 'kit-panel kit-side');
+  const reveal = (target: HTMLElement) => {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'start' });
+  };
+  const setStep = (confirm: boolean) => {
+    heading.textContent = confirm ? 'Review move' : 'Move reservation';
+    step.textContent = confirm ? '2 of 2' : '1 of 2';
+    main.hidden = confirm;
+    changes.hidden = !confirm;
+    changes.replaceChildren();
+    side.replaceChildren();
+  };
+  const confirm = () => {
+    if (!review || !selected || !action || saving || pending) return;
+    status.replaceChildren();
+    setStep(true);
+    moveChanges(changes, side, review, selected, action === 'replace');
+    const buttons = node(side, 'div', 'kit-actions');
+    moveButton(buttons, `Move to ${moveTag(selected.asset)}`, () => { void save(); }, true);
+    moveButton(buttons, 'Edit selection', () => { decide(); reveal(heading); });
+    moveButton(buttons, 'Cancel', options.close);
+    reveal(heading);
+  };
+  const decide = () => {
+    setStep(false);
+    if (review) moveDecision(side, review, selected, action, value => {
+      action = value;
+      next.disabled = false;
+    });
+    const buttons = node(side, 'div', 'kit-actions');
+    const next = moveButton(buttons, 'Review move', confirm, true);
+    next.disabled = !selected || !action;
+    moveButton(buttons, 'Cancel', options.close);
+  };
+  const clearChoice = () => {
+    selected = undefined;
+    action = undefined;
+    options.dirty(false);
+    for (const control of results.querySelectorAll<HTMLInputElement>('input:checked')) control.checked = false;
+    decide();
+  };
+  const showResults = (data: YoursReservationMoveReview) => {
+    review = data;
+    summary.hidden = false;
+    moveSummary(summary, data);
+    count.textContent = data.total === data.choices.length
+      ? `${data.total} ${data.total === 1 ? 'match' : 'matches'}`
+      : `${offset + 1}–${offset + data.choices.length} of ${data.total}`;
+    if (!data.choices.length) node(results, 'p', 'yours-muted', 'No matching destinations. Try another name or serial.');
+    for (const choice of data.choices) moveOption(results, choice, data.keep_issue, () => {
+      selected = choice;
+      action = data.reservation.included_parts?.length ? undefined : 'none';
+      options.dirty(true);
+      status.replaceChildren();
+      decide();
+    });
+    if (offset) moveButton(pager, 'Previous', () => { void load(Math.max(0, offset - 24)); reveal(search); });
+    const end = offset + data.choices.length;
+    if (end < data.total) moveButton(pager, 'Next', () => { void load(end); reveal(search); });
+    decide();
+  };
+  const load = async (start = 0, warning = '', refresh = false): Promise<void> => {
+    clearTimeout(timer);
+    if (pending || saving) return;
+    const generation = ++reading;
+    offset = start;
+    if (!refresh) {
+      status.textContent = warning;
+      results.replaceChildren();
+      pager.replaceChildren();
+      count.textContent = 'Checking…';
+      clearChoice();
+    }
+    try {
+      const data = (await rpc.read({ asset_id: source.id, mark_shown: false,
+        reservation_move: { ...ref, search: search.value.trim(), offset } })).reservation_move;
+      if (!active() || generation !== reading) return;
+      if (data?.reservation?.id !== reservation.id || data.source?.id !== source.id
+        || data.source.created_at !== source.created_at || data.reservation.revision !== reservation.revision)
+        throw new Error('Reload to review the current reservation with an updated server.');
+      if (refresh) {
+        // Background reads must leave the selection and focus alone while the reviewed facts still match.
+        if (selected && data.choices.some(item => item.revision === selected?.revision)) return;
+        if (selected) status.textContent = 'The equipment or availability changed. Choose the destination again.';
+        else if (review && JSON.stringify(review) === JSON.stringify(data)) return;
+        results.replaceChildren();
+        pager.replaceChildren();
+        clearChoice();
+      }
+      if (offset && !data.choices.length) return load(0, status.textContent ?? '');
+      showResults(data);
+    } catch (error) {
+      if (!active() || generation !== reading) return;
+      results.replaceChildren();
+      pager.replaceChildren();
+      count.textContent = '';
+      status.textContent = classifyRpcError(error).copy;
+      summary.hidden = true;
+      review = undefined;
+      clearChoice();
+      moveButton(results, 'Try again', () => { void load(); });
+    }
+  };
+  search.addEventListener('input', () => {
+    reading++;
+    clearTimeout(timer);
+    results.replaceChildren();
+    pager.replaceChildren();
+    count.textContent = 'Searching…';
+    clearChoice();
+    timer = setTimeout(() => { void load(); }, 180);
+  });
+  search.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); void load(); }
+  });
+
+  const uncertain = (checking: boolean) => {
+    heading.textContent = 'Move unconfirmed';
+    status.textContent = (checking ? 'Couldn’t check this move. ' : 'The move may have been saved. ')
+      + 'Checking shows the current reservation or stops this request if it hasn’t arrived yet.';
+    step.hidden = true;
+    const actions = node(status, 'div', 'move-recovery');
+    moveButton(actions, 'Check move', () => { void save(true); }, true);
+    moveButton(actions, 'Retry move', () => { void save(); });
+    moveButton(actions, 'Leave and check later', options.close);
+    grid.hidden = true;
+    options.dirty(false);
+    reveal(heading);
+  };
+  const save = async (checking = false) => {
+    if (!active() || saving || !selected || !action) return;
+    const command: YoursAssetReservationMove = pending ?? {
+      action: 'asset.reservation.move', ...ref, request_id: `move:${globalThis.crypto.randomUUID()}`,
+      target_asset_id: selected.asset.id, target_asset_created_at: selected.asset.created_at,
+      parts_action: action, review_revision: selected.revision,
+    };
+    reading++;
+    saving = true;
+    let warning = '';
+    await options.write(async () => {
+      try {
+        if (checking) return await requests.check(rpc.change, command.request_id);
+        requests.remember(command.request_id);
+        const result = await rpc.change(command);
+        const outcome = result.reservation_move_resolution;
+        if (!confirmedMove(result, command.request_id) || !outcome || outcome.state === 'stopped'
+          || outcome.destination.id !== command.target_asset_id || outcome.destination.created_at !== command.target_asset_created_at
+          || ('reservation' in outcome && outcome.reservation.id !== command.reservation_id))
+          throw new Error('Move unconfirmed.');
+        if (active()) requests.forget(command.request_id);
+        return result;
+      } catch (error) {
+        const failure = classifyRpcError(error);
+        // A rejected retry says nothing about the first delivery. Keep its reference until checked.
+        if (!pending && ['resource_changed', 'conflict', 'bad_request'].includes(failure.code ?? '')) {
+          requests.forget(command.request_id);
+          warning = failure.copy;
+        } else pending = command;
+        return undefined;
+      }
+    });
+    saving = false;
+    if (!active()) return;
+    if (pending) uncertain(checking);
+    else if (warning) {
+      await load(0, warning);
+      if (active()) reveal(status);
+    }
+  };
+  summary.hidden = true;
+  void load();
+  return { refresh: () => load(offset, '', true), dispose: () => { reading++; clearTimeout(timer); } };
+}

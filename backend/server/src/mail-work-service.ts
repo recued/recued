@@ -6,7 +6,7 @@ import { MAIL_WORK_SOURCE_CATALOG_NOTE } from './mail-work-evidence.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   KERNEL_AUTHOR, MAIL_WORK_CLAIM_KINDS, MAIL_WORK_REVIEW_TIMEOUT_MS, PII_ENTITY_MARKER_KEY, RpcError,
-  mailWorkOwnerNotesRecordedAtIso,
+  mailWorkOwnerNotesRecordedAtIso, mailWorkSummary,
   type CollectionRecord, type IngredientManifest, type MailWork, type MailWorkClaim,
   type MailWorkCreateRequest, type MailWorkDeleteRequest, type MailWorkDeleteResult, type MailWorkDetail,
   type MailWorkEmailRef, type MailWorkListRequest, type MailWorkSearchResult, type MailWorkThread,
@@ -16,6 +16,7 @@ import {
   type MailWorkReviseDraftRequest, parseMailDraftId,
   type MailWorkReplyPrepareSetRequest, type MailWorkReplyPrepareState, type ReminderMailReference,
 } from '@recued/contracts';
+import { MAIL_SENDER_NAME_FIELD } from './collections/mail/provider.js';
 import { storedReplyAutomation } from './collections/mail/reply-automation.js';
 import { holdsPiiAliasToken } from '@recued/transforms';
 import type { Collection } from './collections/types.js';
@@ -80,6 +81,11 @@ const emailRef = (value: unknown): MailWorkEmailRef => {
   return { slug: word(value.slug, 'Mailbox'), record_id: word(value.record_id, 'Email ID', 2048) };
 };
 const readable = (value: unknown): string => typeof value === 'string' ? value.slice(0, 2000) : value == null ? '' : JSON.stringify(value).slice(0, 2000);
+/** For the owner's page alone: an AI that reviews the work reads the address. */
+const senderName = ({ hot_fields }: Pick<CollectionRecord, 'hot_fields'>): { sender_name?: string } => {
+  const name = hot_fields[MAIL_SENDER_NAME_FIELD];
+  return typeof name === 'string' ? { sender_name: name } : {};
+};
 const revisionOf = (value: unknown): number => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new RpcError('bad_request', 'A current revision is required.', 400);
   return value;
@@ -118,6 +124,20 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     if (!found) throw new RpcError('not_found', 'This work is no longer available.', 404);
     return found;
   };
+  /** A save to any followed work can land while a read decrypts the work, asks Chat about it, or decides which
+   *  Chat a thread opens, and the store reports that as a conflict. The owner changed nothing, so the read runs
+   *  again on what is saved now instead of telling them to reload. A conflict with no save behind it (the email
+   *  moved, a chosen work no longer follows the thread) is real and is answered at once. Writes keep their
+   *  revision checks; a link claim refused for a save wrote nothing, so deciding again is safe. */
+  const reread = async <T>(read: () => Promise<T>): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      const version = deps.store.version();
+      try { return await read(); }
+      catch (error) {
+        if (attempt === 3 || !(error instanceof RpcError && error.code === 'conflict') || deps.store.version() === version) throw error;
+      }
+    }
+  };
   const threadFrom = (ref: MailWorkEmailRef): MailWorkThread => {
     const record = deps.registry.get('mail', ref.slug)?.get(ref.record_id);
     if (!record) throw new RpcError('not_found', 'The selected email is no longer available.', 404);
@@ -147,7 +167,7 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     assertThread(ref, thread);
     return result;
   };
-  const resolveThreadChat = async (ref: MailWorkEmailRef, thread: MailWorkThread, workId?: string): Promise<MailWorkThreadChatResult> => {
+  const linkThreadChat = async (ref: MailWorkEmailRef, thread: MailWorkThread, workId?: string): Promise<MailWorkThreadChatResult> => {
     const locator = threadLocator(thread);
     const thread_key = mailThreadLinkKey(locator);
     const enrollment = mailThreadEnrollmentKey(thread.mailbox_incarnation);
@@ -186,6 +206,10 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     if (workId && linked.chat_session_id !== id) mailWorkConflict();
     return ready(linked.chat_session_id);
   };
+  /** The Chat a thread opens, linking one when it has none. The choice reads every followed work and the link is
+   *  written only while none of them changed, so a save to any of them meanwhile makes it choose again. */
+  const resolveThreadChat = (ref: MailWorkEmailRef, thread: MailWorkThread, workId?: string): Promise<MailWorkThreadChatResult> =>
+    reread(() => linkThreadChat(ref, thread, workId));
   const snapshot = (work: MailWork): Snapshot => {
     const sources = new Map<string, Source>();
     const warnings: string[] = [];
@@ -228,7 +252,7 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
       ...(stored.chat_session_id !== undefined ? { thread_chat: true } : {}),
       needs_review: stored.work.reviewed_fingerprint !== current.fingerprint,
       warnings: current.warnings, sources: current.sources.map(source => ({ ...source.ref,
-        subject: readable(source.record.hot_fields.subject), from: readable(source.record.hot_fields.from),
+        subject: readable(source.record.hot_fields.subject), from: readable(source.record.hot_fields.from), ...senderName(source.record),
         date: readable(source.record.hot_fields.date) || new Date(source.record.received_at).toISOString(),
         changed: stored.reviewed_sources[keyOf(source.ref)] !== source.hash,
       })) };
@@ -253,7 +277,7 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
           if (seen.has(key)) continue;
           seen.add(key);
           emails.push({ slug: collection.slug, record_id: match.record_id, subject: readable(match.hot_fields.subject),
-            from: readable(match.hot_fields.from), thread_id: thread });
+            from: readable(match.hot_fields.from), ...senderName(match), thread_id: thread });
         }
       } catch { warnings.push(`Search is unavailable for ${collection.slug}.`); }
     }
@@ -265,7 +289,9 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     sessionId: string, pickedMail: () => Promise<readonly MailWorkEmailRef[]>,
   ): Promise<ReadLinkedMailThreads | null> => {
     if (!(await deps.store.threadChatsForSession(sessionId)).length) return null;
-    return async () => {
+    // A link saved before links recorded their thread is found by looking through followed work, which a save
+    // can overtake; recovering a link is a compare-and-set, so looking again is safe.
+    return () => reread(async () => {
       let links = await deps.store.threadChatsForSession(sessionId);
       const missing = new Map(links.filter(link => link.locator === undefined).map(link => [link.thread_key, link]));
       const recover = async (thread: MailWorkThread): Promise<void> => {
@@ -303,7 +329,7 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
         return link.enrollment === mailThreadEnrollmentKey(incarnation)
           ? [{ ...locator, ...(incarnation ? { mailbox_incarnation: incarnation } : {}) }] : [];
       });
-    };
+    });
   };
   /** One linked thread as a Chat's header shows it: its subject, its newest email, how many, and how many
    *  arrived after the Chat's last answer. Read from this server's mail only. */
@@ -433,18 +459,22 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
       if (input.before && (!Number.isSafeInteger(input.before.updated_at) || typeof input.before.id !== 'string')) {
         throw new RpcError('bad_request', 'Invalid page cursor.', 400);
       }
-      const page = input.email ? { rows: await matching(emailRef(input.email)), next_cursor: null } : await deps.store.list(input.before);
-      return { works: page.rows.map(({ work }) => ({ id: work.id, title: work.title, status: work.status, updated_at: work.updated_at,
-        needs_review: work.status === 'active' && work.reviewed_fingerprint !== snapshot(work).fingerprint })), next_cursor: page.next_cursor,
+      const page = await reread(async () => input.email
+        ? { rows: await matching(emailRef(input.email)), next_cursor: null } : await deps.store.list(input.before));
+      const works = page.rows.map(({ work }) => mailWorkSummary(work,
+        work.status === 'active' && (work.reviewed_fingerprint === null || work.reviewed_fingerprint !== snapshot(work).fingerprint)));
+      return { works, next_cursor: page.next_cursor,
         ...(input.email ? { matched_email: emailRef(input.email) } : {}) };
     },
     async get(id: unknown) {
-      const stored = await requireWork(id);
-      const result = detail(stored);
-      if (!deps.hasInvestigation) return result;
-      const investigation_started = await deps.hasInvestigation(result.chat_session_id);
-      if ((await requireWork(id)).work.revision !== stored.work.revision) mailWorkConflict();
-      return { ...detail(stored), investigation_started };
+      return reread(async () => {
+        const stored = await requireWork(id);
+        const result = detail(stored);
+        if (!deps.hasInvestigation) return result;
+        const investigation_started = await deps.hasInvestigation(result.chat_session_id);
+        if ((await requireWork(id)).work.revision !== stored.work.revision) mailWorkConflict();
+        return { ...detail(stored), investigation_started };
+      });
     },
     async create(input: MailWorkCreateRequest): Promise<MailWorkDetail> {
       const requestId = word(input.request_id, 'Request ID', 100);
@@ -455,7 +485,8 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
       if (input.separate !== undefined && typeof input.separate !== 'boolean') throw new RpcError('bad_request', 'Invalid separate-investigation choice.', 400);
       const creationKey = hash(JSON.stringify([ref, title, goal]));
       const id = `mw_${hash(requestId).slice(0, 32)}`;
-      const previous = await deps.store.get(id);
+      // A repeated request answers with the work as saved now, even when a save overtakes this read.
+      const previous = await reread(() => deps.store.get(id));
       if (previous) {
         if (previous.creation_key !== creationKey) mailWorkConflict();
         return detail(previous);

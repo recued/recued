@@ -205,7 +205,8 @@ export const createOccasionClockService = (deps: OccasionClockDeps): AdditionalC
         if (occasion.muted || !allowed(occasion)) continue;
         const on = occasionNextDate(occasion, today); if (!on) continue;
         const alertAt = occasionAlertAt(occasion, on); const startsAt = occasionTimeOn(occasion, on);
-        if (alertAt === undefined || startsAt === undefined || now() < alertAt || now() >= startsAt) continue;
+        // 2026-12-24 — "At the time" has no minute before it: it is sent from its time on, for five minutes. It never was.
+        if (alertAt === undefined || startsAt === undefined || now() < alertAt || now() >= startsAt + (alertAt === startsAt ? 5 * 60_000 : 0)) continue;
         // Its event carries the alert: never both.
         if (deps.calendarSync?.carriesAlert(occasion, on)) continue;
         if (deps.db.prepare('SELECT 1 FROM proactive_occasion_alerts WHERE occasion_id=? AND cycle=?').get(occasion.id, on)) continue;

@@ -55,6 +55,7 @@ import type { MissedSchedulePolicy } from '../missed-schedule-policy.js';
 import type { SpreadsheetImportDeclaration } from '../spreadsheet-import.js';
 import type { MailboxSetting } from '../mailbox-settings.js';
 import type { BrowserSetting } from '../browser-settings.js';
+import type { ProjectSetting } from '../project-settings.js';
 import type { RecipeSimulationRequest, RecipeSimulationResult } from '../recipe-simulation.js';
 import type { MailDraft, MailDraftSummary, MailDraftCreateRequest, MailDraftUpdateRequest, MailDraftDeleteRequest, MailDraftListRequest } from '../mail-drafts.js';
 import type {
@@ -369,6 +370,8 @@ import type {
   SessionGrantView,
   SetContractDoorTypesRequest,
   SetContractLimitsRequest,
+  SetContractSignInMailRequest,
+  SignInMailView,
 } from '../contract-definition.js';
 import type { DelegationRuleSuggestionRow } from '../delegation-suggestion.js';
 import type { QualityDelegationSuggestionRow } from '../quality-delegation-suggestion.js';
@@ -471,6 +474,8 @@ import type {
   HostnameAddRequest,
   HostnameAddressUsesResponse,
   HostnameSetAddressUseRequest,
+  HostnameSetProgramRequest,
+  HostnameSetProgramResponse,
   HostnameGetRequest,
   HostnameGetResponse,
   HostnameListResponse,
@@ -519,6 +524,8 @@ import type {
   SellerAcknowledgeLlmGatewayPaidResponse,
   SellerStripeSynchronizeRequest,
   SellerStripeSynchronizeResponse,
+  SellerProviderImportRequest,
+  SellerProviderImportResponse,
   SellerProviderTierSynchronizeRequest,
   SellerProviderTierSynchronizeResponse,
 } from '../seller.js';
@@ -792,6 +799,30 @@ export interface ServerLlmPrompt {
   caller_system_policy?: ServerLlmCallerSystemPolicy;
 }
 
+/** Why `recipe.installBySlug` saved nothing. */
+export interface RecipeInstallFailure {
+  code:
+    | 'not_found'
+    | 'validator_rejected'
+    | 'fetch_error'
+    | 'bundle_pack_required'
+    /** D-320 ruling 19 — the recipe names a newer Recued than this server
+     *  (`metadata.min_recued_version`); the message says which, and to update
+     *  Recued. */
+    | 'version_mismatch'
+    /** The owner's own recipe is under this id, and they have not said what
+     *  becomes of it (`own_recipe`). */
+    | 'own_recipe';
+  message: string;
+  /** Present for `bundle_pack_required`; derived from the already validated
+   *  `<publisher>/<pack_slug>` recipe_bundle key, or the installed pack that has
+   *  the recipe. */
+  pack_slug?: string;
+  /** Present for `own_recipe`: the owner's recipe by its name, and the name its
+   *  copy would get. */
+  own_recipe?: { name: string; copy_name: string };
+}
+
 // ────────────────────────────────────────────────────────────────
 // auth.* — encryption state, unlock, migration
 // ────────────────────────────────────────────────────────────────
@@ -876,6 +907,10 @@ export interface ServerSchedule {
   last_run_at: number | null;
   next_run_at: number | null;
   last_status: 'success' | 'error' | 'skipped' | null;
+  /** Beside `skipped`, when the last run stopped at a step that asks: `asked`, then why it ended without going on (a
+   *  no, no answer in time, a newer version in its place). One that went on after its answer reads `success` or
+   *  `error`. Absent on a skip of any other kind, and from an older server. */
+  last_held?: 'asked' | Exclude<import('../run-decisions.js').RunExitReason, 'done' | 'failed'>;
   last_error: string | null;
   /** D-268 — failures since the last success. Non-zero on a DISABLED schedule
    *  is the one signal that separates "the server stopped this" from "the owner
@@ -1170,6 +1205,9 @@ export interface ServerPendingAskDetail {
   readonly value: string;
   /** D-409 — an AI step wrote this value: the card shows it whole, a message up to 4,096 characters. */
   readonly ai_written?: true;
+  /** 2026-12-24 — how an AI automation's call was decided (`AiAutomationAskRow.detail`), or a value no person can read
+   *  (`isInternalReference`): the card keeps it under "The technical bits". */
+  readonly detail?: true;
 }
 
 /** D-410 slice 10, part 3 — one call of a batch an AI automation held past its limits, for its card (§17.1): its number
@@ -1214,6 +1252,12 @@ export interface ServerPendingAsk {
    *  field of its own and gives it with `notification.giveSecret`, never as an answer or a note.
    *  Named here for the same reason as `note_prompt`: the projection copies only what it names. */
   secret_prompt?: BrowserSecretPrompt;
+  /** D-423 P3b — where a number the held browser write types came from: the sentences its text says too, and each email by
+   *  its mailbox and record, for the card to open it. Named here for the same reason as `note_prompt`. */
+  typed_from?: import('../typed-from.js').TypedFrom;
+  /** D-423 P3c — the sign-in code a yes types, read from its email (`typed_from.code_in`) as this list is made, for the
+   *  owner's card to show. ⛔ Here alone: never in the ask's text, its stored payload, a chat app, a run or the audit. */
+  email_code?: string;
   /** D-270 — the resolved "what will happen" rows, so the decision is made with
    *  the VALUES in view rather than from the prose alone. The `/ask` landing page
    *  has had this since D-210 A.8 3d-2b; the card rendered only prose, a
@@ -1261,6 +1305,9 @@ export interface ServerPendingAsk {
    *  stays read-only (D-270: the link owns editing). Absent for any other ask, and from a
    *  server before slice N. */
   chat_plan?: { session_id: string; plan_id: string; changeable?: boolean };
+  /** The conversation a "Worth remembering?" ask is about (2026-12-25): the web app links to it, so the owner sees which
+   *  answer it means. Absent for any other ask, and from a server before this. */
+  chat_session_id?: string;
   /** D-410 ruling 19 — the AI's advice on this ask, for an action the owner switched it on for: still being read, its
    *  points and lean with what it read, or why it could not be read. Named here because the projection copies only
    *  what it names. Absent for any other ask, and from a server before this. */
@@ -1315,6 +1362,9 @@ export interface ServerPendingAsk {
    *  the projection copies only what it names. A call whose hold or case is no longer there is left out. Absent for
    *  any other ask, and from a server before this. */
   held_batch?: { readonly calls: readonly ServerHeldBatchCall[] };
+  /** D-419 §5.11 — the goals the automation whose step waits here serves, by their words. The answer stays the owner's,
+   *  and the approval the automation's: a goal never answers one. */
+  goals?: readonly { readonly goal_id: string; readonly words: string }[];
   /** D-188 — the owner paused the server, and this approval's held action is one the pause
    *  stops (an app's, a door's, the owner's AI's, an automation's), so it waits for Resume
    *  (the owner's ruling of 2026-11-08). `message` says so; `allowed_options` are the answers
@@ -1388,6 +1438,8 @@ export interface ServerExecuteResponse {
   };
   steps: {
     id: string; type: string; skipped: boolean; duration_ms: number; error: unknown;
+    /** Channels a notification missed. Only the owner sees them. */
+    failed_channels?: readonly import('../notifications.js').NotificationDeliveryChannel[];
     /** Per-item tally for a `foreach` step. A foreach is continue-on-error, so
      *  its failures never reach `error` / `errors[]` / `success` — this is the
      *  only place above the step output where "every item was refused" is
@@ -1652,6 +1704,11 @@ export interface ServerRecipeListEntry {
   /** D-402 slice H2 — the settings that name one of the owner's browsers (`recipeBrowserSettings`): the
    *  dish's settings offer the owner's paired browsers for each. Absent when the recipe has none. */
   browser_settings?: ReadonlyArray<BrowserSetting>;
+  /** The settings that hold the id of one of the owner's projects, or a list of them, read from where the
+   *  BODY uses them (`recipeProjectSettings`). The settings forms offer the owner's projects by title for
+   *  each. Absent when the recipe has none, and from a server that does not project it: the forms keep the
+   *  text box. */
+  project_settings?: ReadonlyArray<ProjectSetting>;
   /** Provenance — bundled with the server binary, pushed by the paired
    *  extension, or sent inline through `execute`. */
   source: 'bundled' | 'pair-sync' | 'inline';
@@ -1779,7 +1836,7 @@ export type ServerRpcRegistry = {
   'local_undo.get': RpcMethodSpec<{ receipt_id: string }, import('../local-update-undo.js').LocalUpdateUndoResult | null>;
   'local_changes.prepare': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetPrepare, import('../local-change-sets.js').LocalChangeSetInspection>;
   'local_changes.get': RpcMethodSpec<{ change_set_id: string }, import('../local-change-sets.js').LocalChangeSetInspection>;
-  'local_changes.list': RpcMethodSpec<{ cursor: string }, { items: import('../local-change-sets.js').LocalChangeSetInspection[]; next_cursor: string | null }>;
+  'local_changes.list': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetList, { items: import('../local-change-sets.js').LocalChangeSetInspection[]; next_cursor: string | null }>;
   'local_changes.decide': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetDecision, import('../local-change-sets.js').LocalChangeSetInspection>;
   'local_changes.prepare_undo': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetUndoPrepare, import('../local-change-sets.js').LocalChangeSetInspection>;
   'local_changes.run_undo_status': RpcMethodSpec<{ run_id: string }, import('../local-change-sets.js').LocalChangeSetRunUndoStatus>;
@@ -2005,6 +2062,9 @@ export type ServerRpcRegistry = {
       schedules: ServerSchedule[];
       mailbox_sync_available?: true;
       working_day_schedules_available?: true;
+      /** This client can move a repeating schedule to other days or another time (`schedules.timing.preview`, then
+       *  `schedules.update`). A server from before it ran a schedule as soon as it was moved. */
+      timing_edit_available?: true;
       working_day_calendars?: import('../schedule-working-days.js').WorkingDayCalendar[];
     }
   >;
@@ -2019,6 +2079,10 @@ export type ServerRpcRegistry = {
   'schedules.working_days.preview': RpcMethodSpec<
     import('../schedule-working-days.js').ScheduleWorkingDayPreviewRequest,
     import('../schedule-working-days.js').ScheduleWorkingDayPreview
+  >;
+  /** A repeating schedule's next runs at other times, worked out as saving them would. */
+  'schedules.timing.preview': RpcMethodSpec<
+    { schedule_id: string; cron_expression: string }, import('../prompt-schedule.js').PromptSchedulePreview
   >;
   'schedules.create': RpcMethodSpec<
     {
@@ -2051,6 +2115,8 @@ export type ServerRpcRegistry = {
     {
       schedule_id: string;
       cron_expression?: unknown;
+      /** The times that `cron_expression` replaces. The change is refused if the schedule has others by then. */
+      expected_cron_expression?: string;
       enabled?: unknown;
       /** Set explicit closures for a working-day schedule. An empty list clears them. */
       working_day_closed_dates?: string[];
@@ -2112,8 +2178,8 @@ export type ServerRpcRegistry = {
    *  no audit store is wired, so a caller must treat "no map" and "not in
    *  the map" alike: unknown, render "never run". */
   'dishes.list': RpcMethodSpec<
-    { recipe_id?: string },
-    { dishes: DishListRow[]; last_runs?: Record<string, DishLastRun> }
+    { recipe_id?: string; review?: import('../dish.js').DishReviewRequest; pack_status?: boolean },
+    { dishes: DishListRow[]; first_setup_supported?: true; review?: import('../dish.js').DishReview; last_runs?: Record<string, DishLastRun>; automation_limits?: import('../automation-capability.js').AutomationDeskLimits }
   >;
   /** D-319 — switch a recipe on: a dish with these settings. The recipe's
    *  first dish is its main one. The triggers the recipe declares are made
@@ -2121,6 +2187,9 @@ export type ServerRpcRegistry = {
   'dishes.create': RpcMethodSpec<
     {
       recipe_id: string;
+      /** Only from a reviewed first setup in Packs. Refuses any existing dish,
+       * changed recipe or changed installation defaults at the write. */
+      first_for_hash?: string;
       publisher_id?: string;
       name?: string;
       config_overlay?: Record<string, unknown>;
@@ -2143,8 +2212,8 @@ export type ServerRpcRegistry = {
    *  after install (D-315 §5.2 — the recipe's own when it is on, else the
    *  owner's twin that kept it off). */
   'dishes.defaults': RpcMethodSpec<
-    { recipe_id: string },
-    { config_overlay: Record<string, unknown> }
+    { recipe_id: string; first_for_hash?: string },
+    { config_overlay: Record<string, unknown>; first_setup_supported?: true }
   >;
   /** D-319 — settings change in place, from the dish's next run; the
    *  triggers narrowed to a template setting follow it. `enabled` switches
@@ -2153,6 +2222,10 @@ export type ServerRpcRegistry = {
   'dishes.update': RpcMethodSpec<
     {
       dish_id: string;
+      expected_starts_revision?: string;
+      /** A reviewed edit can require the current AI settings still to match its original. */
+      expected_playbook?: import('../automation-live.js').VersionGuard;
+      expected_ai_automation?: import('../ai-automation.js').DishAiAutomation;
       name?: unknown;
       config_overlay?: unknown;
       enabled?: unknown;
@@ -2185,7 +2258,7 @@ export type ServerRpcRegistry = {
    *  go with it. Removing the main dish makes the oldest remaining one
    *  main. */
   'dishes.delete': RpcMethodSpec<
-    { dish_id: string },
+    { dish_id: string; expected_starts_revision?: string },
     { deleted: true; webhook_doors?: DishWebhookDoorChange[] }
   >;
   /** D-215 slice 5 — one dish's run history, newest first, each run with
@@ -2256,6 +2329,8 @@ export type ServerRpcRegistry = {
    *  without `auto_run`, or a dish of another recipe → `not_found`. */
   'auto_run.update': RpcMethodSpec<
     {
+      /** Only for a named dish. A changed parent or timer refuses the switch and circuit reset. */
+      expected_switch_revision?: string;
       dish_id?: string;
       recipe_id?: string;
       enabled?: boolean;
@@ -2307,6 +2382,10 @@ export type ServerRpcRegistry = {
   >;
 
   // ── Server LLM config (instance-scoped, independent of extension) ──
+  /** Manage encrypted AI accounts shared by model slots and pool entries. */
+  'collection.connection.aiAccount': RpcMethodSpec<
+    import('../ai-connections.js').AiAccountRequest, import('../ai-connections.js').AiAccountResult
+  >;
   /** Read the paired server's LLM config. Requires unlocked server. */
   'server.getLLMConfig': RpcMethodSpec<void, {
     config: ServerLLMConfig;
@@ -2315,6 +2394,8 @@ export type ServerRpcRegistry = {
       /** `slot_1` / `slot_2` keep a free-text `provider_name` beside the
        *  protocol in `provider`. */
       slot_provider_name?: boolean;
+      ai_accounts?: boolean;
+      schedule_impact?: boolean;
       /** A free-pool entry can be edited and tested as a draft:
        *  `server.upsertFreePoolEntry` keeps the stored key when a draft leaves
        *  it blank (provider and base_url unchanged), and
@@ -2469,6 +2550,8 @@ export type ServerRpcRegistry = {
       draft?: {
         provider: string;
         model: string;
+        ai_connection_id?: string;
+        thinking?: 'on' | 'off';
         api_key?: string;
         base_url?: string;
         supports_json?: boolean;
@@ -2639,6 +2722,10 @@ export type ServerRpcRegistry = {
    *  older webclients call. A NEW method rather than a `provider` field on
    *  that alias: an older server rejects an unknown method outright, where an
    *  ignored field would have minted Stripe tiers for a Paddle request. */
+  'server.seller.importProviderTiers': RpcMethodSpec<
+    SellerProviderImportRequest,
+    SellerProviderImportResponse
+  >;
   'server.seller.synchronizeProviderTiers': RpcMethodSpec<
     SellerProviderTierSynchronizeRequest,
     SellerProviderTierSynchronizeResponse
@@ -2956,8 +3043,17 @@ export type ServerRpcRegistry = {
    *  body discloses connection and capability topology, the same reason
    *  `recipe.list` and `recipe.runnability` stay off the agent surface. */
   'recipe.get': RpcMethodSpec<
-    { recipe_id: string },
-    { recipe: ServerRecipeFullEntry | null }
+    {
+      recipe_id: string;
+      /** D-321 C2 (2026-12-24) — the settings a run form holds, to be told `steps_left_out` too. */
+      config?: Record<string, unknown>;
+    },
+    {
+      recipe: ServerRecipeFullEntry | null;
+      /** With `config`: the ids of the steps a run with these settings leaves out, whatever it finds (the coding tools
+       *  the owner did not choose). The run form names the programs of the rest. A server before 2026-12-24 sends none. */
+      steps_left_out?: string[];
+    }
   >;
 
   /** Run the installed Daily Ops starter with one explicit calendar and reviewed recipe identity. */
@@ -3035,10 +3131,11 @@ export type ServerRpcRegistry = {
       recipe_id: string;
       version: number;
       name: string;
-      /** D-182 — non-blocking op-step advisories (a Tier-P op the recipe names
-       *  but does not declare in `depends_on`). Present only when there is
-       *  something to surface; the recipe still saved. Mirrors the
-       *  `recued_saveRecipe` tool result. */
+      /** What the save says of a recipe it kept: a reference that is empty on
+       *  every run (the recipe check's `reference_reads_nothing`), and D-182's
+       *  op-step advisories (a Tier-P op the recipe names but does not declare
+       *  in `depends_on`). Present only when there is something to surface.
+       *  Mirrors the `recued_saveRecipe` tool result. */
       op_warnings?: string[];
       /** Run-time PII posture — same projection `recued_saveRecipe` returns.
        *  Present only when the recipe has something to disclose. */
@@ -3096,7 +3193,7 @@ export type ServerRpcRegistry = {
   /** D-332 — the owner discards an imported draft, checked against its revision. */
   'kitchen.draft.discard': RpcMethodSpec<{ draft_id: string; expected_revision: number }, import('../kitchen-drafts.js').KitchenDraftDiscardResult>;
   /** D-333 — Kitchen's In progress list: every origin's work, newest first, without source. */
-  'kitchen.draft.list': RpcMethodSpec<void, import('../kitchen-drafts.js').KitchenWorkItemList>;
+  'kitchen.draft.list': RpcMethodSpec<void | import('../kitchen-drafts.js').KitchenWorkQuery, import('../kitchen-drafts.js').KitchenWorkItemList>;
   /** D-333 — the owner starts new work in Kitchen (a new recipe's first autosave). */
   'kitchen.draft.create': RpcMethodSpec<import('../kitchen-drafts.js').KitchenDraftCreateInput, import('../kitchen-drafts.js').KitchenImportDraft>;
   'recipe.simulate': RpcMethodSpec<RecipeSimulationRequest, RecipeSimulationResult>;
@@ -3180,6 +3277,13 @@ export type ServerRpcRegistry = {
    *  targeted copy. A recipe with `metadata.recipe_bundle` returns
    *  `bundle_pack_required` plus the declared pack slug: clients must open the
    *  existing pack detail/consent flow rather than bypassing its atomic install.
+   *  A recipe an INSTALLED pack has is that pack's to change (D-247 D6). At this
+   *  version or a later one it is installed: `ok: true`, and nothing is saved. A
+   *  newer version, or another publisher's recipe of the same id, returns
+   *  `bundle_pack_required` with that pack's slug, for the client to open it.
+   *  One that would take the place of the owner's own recipe, which they wrote or
+   *  changed under this id, returns `own_recipe` until they answer (D-182, amended
+   *  2026-12-23): nothing is saved.
    *  Only arg-shape problems reach the rpc error channel as `bad_request`.
    *  Owner-only / local-UI — off the MCP surface via the `recipe.` reserved
    *  prefix. */
@@ -3189,6 +3293,10 @@ export type ServerRpcRegistry = {
       /** D-315 §5.2 — which template stays on where a starter reads the same
        *  mail as one already on. Absent ⇒ the recipe's. */
       mail_template_choices?: ReadonlyArray<import('../mail-facts.js').MailTemplateInstallChoice>;
+      /** What becomes of the owner's own recipe under this id: `copy` first saves it
+       *  as a recipe of its own, `replace` keeps none. Absent ⇒ the install is
+       *  refused as `own_recipe`. Nothing where there is none of theirs. */
+      own_recipe?: 'copy' | 'replace';
     },
     {
       result:
@@ -3210,26 +3318,16 @@ export type ServerRpcRegistry = {
               infos?: string[];
             };
           }
-        | {
-            ok: false;
-            failure: {
-              code:
-                | 'not_found'
-                | 'validator_rejected'
-                | 'fetch_error'
-                | 'bundle_pack_required'
-                /** D-320 ruling 19 — the recipe names a newer Recued than this
-                 *  server (`metadata.min_recued_version`); the message says
-                 *  which, and to update Recued. */
-                | 'version_mismatch';
-              message: string;
-              /** Present for `bundle_pack_required`; derived from the already
-               *  validated `<publisher>/<pack_slug>` recipe_bundle key. */
-              pack_slug?: string;
-            };
-          };
+        | { ok: false; failure: RecipeInstallFailure };
     }
   >;
+
+  /** What `recipe.installBySlug` would refuse this recipe with, read as it reads
+   *  it (D-182, amended 2026-12-23); no `failure` when it would go in. Nothing is
+   *  saved, and no install counted. Discover brings in the packs a recipe needs
+   *  before the recipe, and asks this first: neither the owner's Cancel nor a
+   *  recipe that cannot go in leaves those packs behind. */
+  'recipe.install_preview': RpcMethodSpec<{ slug: string }, { failure?: RecipeInstallFailure }>;
 
   /** D-119 Phase 10 — list every pending approval the server knows
    *  about. Includes server-originated (cron / reactive / mcp) +
@@ -4199,7 +4297,8 @@ export type ServerRpcRegistry = {
   >;
 
   /** Create or replace a connection. ON CONFLICT (kind, name) the row
-   *  is replaced in place — `enroll` is idempotent at the rpc layer.
+   *  is replaced in place — `enroll` is idempotent at the rpc layer —
+   *  unless `if_name_taken` says otherwise.
    *  `probe?` carries the honest pre-probe baseline (`unknown`) written
    *  with the row. A host promising "Save and probe" follows a successful
    *  enroll with `collection.connection.probe`; that separation keeps a
@@ -4229,10 +4328,21 @@ export type ServerRpcRegistry = {
        *  on a non-oauth enroll or a token-refresh re-enroll → the existing
        *  set is preserved (never wiped to "unknown"). */
       granted_scopes?: string[];
+      /** What a new connection does when one of its kind already has the name.
+       *  `'refuse'`: `conflict` with `details.name_taken`. The connect form asks
+       *  for it, because its own list can be out of date. `'replace'`: the owner
+       *  chose that, and nothing of the saved one is kept. Omitted, the saved one
+       *  is updated and keeps what this call leaves out, as when a script renews
+       *  its sign-in. An older server ignores it. */
+      if_name_taken?: 'refuse' | 'replace';
     },
     {
       connection: ConnectionView;
+      /** What a check found while it was saved. `unknown` when there was none. */
       probe?: ConnectionHealth;
+      /** kind=mcp: its pack is made from the server's tools. `deferred` when that could not be done yet; `reason` then says
+       *  why, for the owner. */
+      generated_pack?: { status: 'minted' | 'skipped' | 'deferred'; reason?: string };
     }
   >;
 
@@ -4638,6 +4748,11 @@ export type ServerRpcRegistry = {
        *  rather than empty. ⛔ The copy must not render an absence here as
        *  "nothing uses this" — a templated dispatch is unknowable, not idle. */
       underivable: string[];
+      /** What else a recipe needs before an app's contract can run it: the switches of the owner's data its own
+       *  steps touch, by grant entry ("data.mail"). Allowing a recipe allows its steps, never that data. `always`:
+       *  every run is refused without it; else only one that reaches the step, `when` saying for what if it is one
+       *  use of it ("to attach files"). Only recipes that need one. Absent from a server that does not say. */
+      needs?: Array<{ recipe_id: string; switches: Array<{ entry: string; always: boolean; when?: string }> }>;
     }
   >;
 
@@ -4726,7 +4841,8 @@ export type ServerRpcRegistry = {
   'collection.operation.cancelPersonWait': RpcMethodSpec<{ ask_id: string }, { cancelled: boolean }>;
 
   /** D-410 ruling 22, slice 1c — email a colleague's ask again, to each colleague it reached, at most once an hour
-   *  (`OWNER_CHECK_PERSON_REMIND_AFTER_MS`). It never answers for them: only their reply does. */
+   *  (`OWNER_CHECK_PERSON_REMIND_AFTER_MS`) unless they wrote back since. It never answers for them: only their reply
+   *  does. */
   'collection.operation.remindPersonWait': RpcMethodSpec<{ ask_id: string }, OwnerCheckPersonRemindOutcome>;
 
   /** D-410 slice 10, the digest's third step, its second part — how many of the owner's own settings stand apart from
@@ -4823,6 +4939,31 @@ export type ServerRpcRegistry = {
    *  `contract.contract_definition_changed` (op `update`). Settings-only. */
   'collection.contract.setLimits': RpcMethodSpec<
     SetContractLimitsRequest,
+    ContractDefinitionView
+  >;
+
+  /** D-423 — what a contract's page says about the emails that sign in (see
+   *  {@link SignInMailView}): whether its app reads mail, about how many came
+   *  lately, and what the app is told. `not_found` for anything that is not a
+   *  standing contract. Settings-only. */
+  'collection.contract.signInMail': RpcMethodSpec<
+    { contract_id: string },
+    SignInMailView
+  >;
+  /** What this contract's app called lately, the newest first, twenty at a
+   *  time (see {@link ContractCallsView}). Also of a contract that is revoked or
+   *  gone: what it did before stands in the audit. Settings-only. */
+  'collection.contract.calls': RpcMethodSpec<
+    { contract_id: string; before?: { at: number; id: string } },
+    import('../contract-definition.js').ContractCallsView
+  >;
+  /** D-423 — what this contract's app is told below an email that brings a
+   *  sign-in code or a password link (see {@link SetContractSignInMailRequest}).
+   *  `not_found` for anything that is not a standing contract; `bad_request` for
+   *  a value that is not a choice. Broadcasts `contract.contract_definition_changed`
+   *  (op `update`). Settings-only. */
+  'collection.contract.setSignInMail': RpcMethodSpec<
+    SetContractSignInMailRequest,
     ContractDefinitionView
   >;
 
@@ -5186,6 +5327,21 @@ export type ServerRpcRegistry = {
     { caller: import('../trigger-preapproval.js').PreapprovalCaller; recipe_id: string },
     { ended: import('../trigger-preapproval.js').StopAllowingResult }
   >;
+  /** D-420 §10 (Q2) — the recipes turned on for a contract that would ask the owner before their first run, each with
+   *  the question that run would ask, for the contract's page to ask ahead of it. Empty once nothing would ask;
+   *  `not_found` for a contract that is not there, or has ended. */
+  'collection.contract.approvalsAhead': RpcMethodSpec<
+    { contract_id: string },
+    import('../approval-ahead.js').ApprovalsAhead
+  >;
+  /** D-420 §10 (Q2) — "Always, for these recipes", given before anyone has run them: the standing pre-approval the
+   *  question before a run gives, for each recipe as it was read (`review_id`). All of them or none: one that changed
+   *  since, or was turned off, refuses the whole answer (`review_stale`). One already allowed stays as it is. A run
+   *  already waiting for the same answer goes ahead. Audited `allowed_ahead`; "Stop allowing" ends each. */
+  'collection.contract.allowAhead': RpcMethodSpec<
+    { contract_id: string; recipes: ReadonlyArray<{ recipe_id: string; review_id: string }> },
+    { allowed: string[] }
+  >;
   /** D-341 slice B2b — what a trigger's page offers to grant: each recipe the trigger starts (a
    *  schedule's or an event trigger's one, every one a webhook runs), the writes its steps make in
    *  the owner's words and whether a pre-approval may name each (never a destructive one, or one
@@ -5284,6 +5440,16 @@ export type ServerRpcRegistry = {
   'collection.hostname.setAddressUse': RpcMethodSpec<
     HostnameSetAddressUseRequest,
     HostnameAddressUsesResponse
+  >;
+
+  /** D-425 — let a name open another program on this computer, given by its
+   *  port, or Recued again (`port: null`). Recued keeps the certificate and
+   *  the address of the name, and opens the public port when a name needs it:
+   *  the answer says whether it is open, and if not, why. Refused with
+   *  `port_is_recueds` for a port Recued itself uses. */
+  'collection.hostname.setProgram': RpcMethodSpec<
+    HostnameSetProgramRequest,
+    HostnameSetProgramResponse
   >;
 
   /** Probe an existing connection and persist its fresh health snapshot.
@@ -5409,6 +5575,43 @@ export type ServerRpcRegistry = {
     }
   >;
 
+  /** D-418 — the MCP servers in the settings of the AI apps on the computer this server runs on, or in the `files` the
+   *  owner chose on another one. It reads them each time and keeps nothing. */
+  'collection.connection.mcpImportList': RpcMethodSpec<
+    import('../mcp-import.js').McpImportFrom,
+    import('../mcp-import.js').McpImportList
+  >;
+
+  /** D-418 — connect one server from that list, with the key its app has. The key goes from the app's file to the
+   *  encrypted connection; the caller never holds it, unless it chose the `files` itself. Checked before anything is saved: a server that refuses the key
+   *  or does not answer leaves nothing behind, and the error says why in the owner's words. Asking again for a server
+   *  that is connected returns it as it is. Returns the server's row of the list, now connected. */
+  'collection.connection.mcpImportConnect': RpcMethodSpec<
+    import('../mcp-import.js').McpImportConnect,
+    import('../mcp-import.js').McpImportServer
+  >;
+
+  /** D-418 R4 — take a connected server out of one app's own settings file, so the app reaches it only through Recued.
+   *  Recued first keeps what the settings had, key included, encrypted in its own database. Refused while the app could
+   *  not do the same through Recued. Returns the list as it is after that. */
+  'collection.connection.mcpImportTakeOut': RpcMethodSpec<
+    import('../mcp-import.js').McpImportTakeOut,
+    import('../mcp-import.js').McpImportList
+  >;
+
+  /** D-418 R4 — write a server that was taken out back into its app's settings, as it was. Changes no pack and no
+   *  connection, and Recued keeps its copy: an app can lose a server again. Returns the list as it is after that. */
+  'collection.connection.mcpImportPutBack': RpcMethodSpec<
+    import('../mcp-import.js').McpTakenOutChoice,
+    import('../mcp-import.js').McpImportList
+  >;
+
+  /** D-418 R4 — delete the copy Recued keeps of a server it took out. Returns the list as it is after that. */
+  'collection.connection.mcpImportForget': RpcMethodSpec<
+    import('../mcp-import.js').McpTakenOutChoice,
+    import('../mcp-import.js').McpImportList
+  >;
+
   /** D-129 P1.2 — vendor OAuth code-exchange. The enrollment dialog
    *  captures the auth `code` from the vendor's authorize redirect
    *  (P1.3 wires the in-app dance) and pushes it here with the user-
@@ -5466,6 +5669,9 @@ export type ServerRpcRegistry = {
        *  challenge in the authorize URL, and proves it here. Forwarded only
        *  to a registered vendor that uses PKCE; ignored for any other. */
       code_verifier?: string;
+      /** The company the owner chose, which QuickBooks names beside the code (`realmId`) and in no later answer. A vendor
+       *  whose API address is made of it (`realm_base`) is refused without one; ignored for any other. */
+      realm_id?: string;
     },
     {
       refresh_token: string;
@@ -6103,20 +6309,103 @@ export type ServerRpcRegistry = {
   'automation.deal_pauses.list': RpcMethodSpec<{ trigger_id: string }, import('../automation-deal-pause.js').AutomationDealPausesView>;
   'automation.deal_pauses.start': RpcMethodSpec<import('../automation-deal-pause.js').AutomationDealPauseStart, import('../automation-deal-pause.js').AutomationDealPausesView>;
   'automation.deal_pauses.resume': RpcMethodSpec<{ trigger_id: string; pause_id: string }, import('../automation-deal-pause.js').AutomationDealPausesView>;
+  /** D-419 slice 1 — the owner's goals, the paired owner's only (`goals.` is MCP-reserved): each an outcome by a date that
+   *  several of their automations serve (D-419 §5). `choices` is what the form offers: the numbers their
+   *  recipes can give, and their automations. `try_number` reads one once. `save` keeps a new goal (`revision` null, the id
+   *  made by the page) or a change to one; `start` reads its number and starts it, or starts one that ended again; `value`
+   *  is the owner's number today, for one only they can give. `delete` removes it with its readings and its trail. */
+  'goals.opportunities': RpcMethodSpec<{ view: 'automation' | 'today' }, import('../goals.js').GoalOpportunities>;
+  'goals.list': RpcMethodSpec<Record<string, never>, { goals: import('../goals.js').GoalSummary[] }>;
+  'goals.get': RpcMethodSpec<{ goal_id: string }, { page: import('../goals.js').GoalPage }>;
+  'goals.trail': RpcMethodSpec<{ goal_id: string; before: string }, { trail: import('../goals.js').GoalEntry[] }>;
+  'goals.choices': RpcMethodSpec<Record<string, never>, import('../goals.js').GoalChoices>;
+  'goals.try_number': RpcMethodSpec<{ number: import('../goals.js').GoalNumber; target_on: string }, { reading: import('../goals.js').GoalReading }>;
+  'goals.save': RpcMethodSpec<{ goal_id: string; revision: number | null; draft: import('../goals.js').GoalDraft; value?: number },
+    { goal: import('../goals.js').Goal }>;
+  'goals.start': RpcMethodSpec<{ goal_id: string; revision: number; value?: number }, { goal: import('../goals.js').Goal }>;
+  'goals.end': RpcMethodSpec<{ goal_id: string; revision: number }, { goal: import('../goals.js').Goal }>;
+  'goals.delete': RpcMethodSpec<{ goal_id: string }, { deleted: boolean }>;
+  'goals.answer': RpcMethodSpec<{ goal_id: string; value: number }, { page: import('../goals.js').GoalPage }>;
+  /** Slice 3 — Recued's own work on one: stopped and let go on, its answer to going on today past its AI turns, what its
+   *  owner tells it, and a result of its that they delete. */
+  'goals.pause': RpcMethodSpec<{ goal_id: string; revision: number; paused: boolean }, { goal: import('../goals.js').Goal }>;
+  'goals.go_on': RpcMethodSpec<{ goal_id: string; yes: boolean }, { page: import('../goals.js').GoalPage }>;
+  'goals.tell': RpcMethodSpec<{ goal_id: string; text: string }, { page: import('../goals.js').GoalPage }>;
+  'goals.remove_result': RpcMethodSpec<{ goal_id: string; result_id: string }, { removed: boolean }>;
+  /** Slice 4 — an automation that a goal's suggestion switched on, once the goal is over: it stays, or it is switched off
+   *  (G6). `automation`: its key in the goal. */
+  'goals.keep_automation': RpcMethodSpec<{ goal_id: string; automation: string; keep: boolean }, { page: import('../goals.js').GoalPage }>;
+  /** D-348 §8 slice 2 — path 1's offers, the paired owner's only: the recipes the owner ran on the last three emails
+   *  of one key with the same settings. `never` ends one for good (A5); `arm` makes its trigger, switched off, and
+   *  saves a rehearsal of it against past facts for the owner to review. Neither switches anything on. */
+  'automation.arrival_offers.expected_files': RpcMethodSpec<Record<string, never>, import('../arrival-offer.js').ExpectedFilesView>;
+  'automation.arrival_offers.file_examples': RpcMethodSpec<import('../arrival-offer.js').ExpectedFilePage, {
+    examples: import('../arrival-offer.js').ExpectedFileExample[];
+    before?: { received_at: number; record_id: string };
+  }>;
+  'automation.arrival_offers.csv_columns': RpcMethodSpec<import('../arrival-offer.js').ExpectedCsvSource, import('../arrival-offer.js').ExpectedCsvPreview>;
+  'automation.arrival_offers.accept_file': RpcMethodSpec<{ id: string; token: string }, import('../arrival-offer.js').ExpectedFileView>;
+  'automation.arrival_offers.expect_file': RpcMethodSpec<import('../arrival-offer.js').ExpectedFileInput, import('../arrival-offer.js').ExpectedFileView>;
+  'automation.arrival_offers.stop_expecting_file': RpcMethodSpec<{ id: string }, { removed: boolean }>;
+  'automation.arrival_offers.list': RpcMethodSpec<Record<string, never>, { offers: import('../arrival-offer.js').ArrivalOffer[] }>;
+  'automation.arrival_offers.never': RpcMethodSpec<{ offer_id: string }, { offer_id: string }>;
+  'automation.arrival_offers.arm': RpcMethodSpec<{ offer_id: string; request_id: string }, import('../arrival-offer.js').ArrivalOfferArmed>;
+  /** D-348 §8.8 slice 4c — path 2's suggestions, the paired owner's only: the would-be automation run on a new email of
+   *  a key the owner handled the same way three times, its change held. `list` reads those waiting, or one email's;
+   *  `answer` is the card's Do it (with `written`, the owner's change to what the AI wrote: Edit), Not this one, or Never
+   *  for this kind. The held change runs only on Do it. */
+  'automation.arrival_suggestions.list': RpcMethodSpec<{ email?: import('../mail-facts.js').MailFactEmailRef },
+    { suggestions: import('../arrival-offer.js').ArrivalSuggestion[] }>;
+  'automation.arrival_suggestions.answer': RpcMethodSpec<{ suggestion_id: string;
+    answer: import('../arrival-offer.js').ArrivalSuggestionAnswer; written?: Record<string, string> },
+    { suggestion_id: string; status: import('../arrival-offer.js').ArrivalSuggestionStatus }>;
+  /** D-348 §8.8 slice 4d — Make it an automation, from a suggestion's card: its draft saved as the owner's recipe and a
+   *  trigger on its key armed switched off, with a rehearsal of past emails saved on it in the owner's name. A second
+   *  call, or one for another suggestion of the key, gets what the first made. */
+  'automation.arrival_suggestions.automate': RpcMethodSpec<{ suggestion_id: string; request_id: string },
+    import('../arrival-offer.js').ArrivalSuggestionAutomated>;
   /** D-410 slice 4a — an AI automation's case, as the paired owner reads it (§7, §17), and taking it over and handing it
    *  back (ruling 15). Null: no such case, or the Chat is not a case's. MCP-reserved (`ai_automation.`). */
   'ai_automation.case.get': RpcMethodSpec<import('../ai-automation-playbook.js').AiAutomationCaseRef, import('../ai-automation-playbook.js').AiAutomationCaseView | null>;
+  'ai_automation.request.check': RpcMethodSpec<import('../automation-capability.js').AutomationCapabilityRequest, import('../automation-capability.js').AutomationCapability>;
+  'ai_automation.request.rehearse': RpcMethodSpec<import('../automation-request.js').AutomationRehearsalInput, import('../automation-request.js').AutomationRehearsalResult>;
+  'ai_automation.request.refine': RpcMethodSpec<import('../automation-request.js').AutomationRefinement, import('../automation-request.js').AutomationStart>;
+  'ai_automation.request.preview': RpcMethodSpec<import('../automation-request.js').AutomationPreviewInput | import('../automation-request.js').AutomationSavedPreview, import('../automation-request.js').AutomationPreview>;
+  'ai_automation.request.activate': RpcMethodSpec<import('../automation-request.js').AutomationRef, import('../automation-request.js').AutomationReceipt>;
+  'ai_automation.request.growth': RpcMethodSpec<import('../automation-growth.js').GrowthCommand, import('../automation-growth.js').GrowthView>;
+  'ai_automation.request.monitor': RpcMethodSpec<import('../automation-monitor.js').MonitorCommand, import('../automation-monitor.js').AutomationMonitor>;
+  'ai_automation.request.reply': RpcMethodSpec<import('../automation-request.js').AutomationReplyChoice, import('../mail-follow-up.js').MailFollowUp>;
+  'ai_automation.request.suggestions': RpcMethodSpec<import('../automation-request.js').AutomationSuggestionChoice, void>;
+  'ai_automation.request.history': RpcMethodSpec<import('../automation-request.js').AutomationRef, import('../automation-request.js').AutomationHistoryEstimate>;
+  'ai_automation.request.discard': RpcMethodSpec<import('../automation-request.js').AutomationRef, { discarded: true }>;
+  'ai_automation.request.control': RpcMethodSpec<import('../automation-request.js').AutomationControl, import('../automation-request.js').AutomationWatch>;
+  'ai_automation.request.status': RpcMethodSpec<void, import('../automation-request.js').AutomationStatus>;
   'ai_automation.case.take_over': RpcMethodSpec<{ case_id: string }, import('../ai-automation-playbook.js').AiAutomationTakeOverResult>;
   'ai_automation.case.hand_back': RpcMethodSpec<{ case_id: string }, import('../ai-automation-playbook.js').AiAutomationHandBackResult>;
   /** D-410 slice 12e, its fifth part — the owner says a tenant's request is done (ruling 32): it closes, and what waits
    *  for its contractor or its visit is withdrawn. Refused for any other case. The owner's alone. MCP-reserved
    *  (`ai_automation.`). */
+  'ai_automation.case.visit_cancelled': RpcMethodSpec<{ case_id:string; revision:string },
+    import('../ai-automation-tenant-request.js').AiAutomationTenantRequestDoneResult>;
   'ai_automation.case.done': RpcMethodSpec<{ case_id: string }, import('../ai-automation-tenant-request.js').AiAutomationTenantRequestDoneResult>;
   /** D-410 slice 4a, part 2's last step — approve every ask of one kind at once (§15.5): the asks the owner was shown,
    *  by id, at most `AI_AUTOMATION_ASKS_APPROVE_MAX`, all still of one kind. Refused while the server is paused. */
   'ai_automation.asks.approve': RpcMethodSpec<{ ask_ids: readonly string[] }, import('../ai-automation-playbook.js').AiAutomationAsksApproveResult>;
   /** D-410 slice 4b — an AI automation's log, newest first, a page at a time (§17.1): every entry of its cases' logs,
    *  each with its case and the case's Chat. The owner's alone, as its cases are. MCP-reserved (`ai_automation.`). */
+  'ai_automation.cases.attention': RpcMethodSpec<import('../automation-live.js').AttentionRequest, import('../automation-live.js').AttentionPage>;
+  'ai_automation.case.offer': RpcMethodSpec<import('../automation-live.js').OfferRequest, import('../automation-live.js').OfferReview>;
+  'ai_automation.case.change_reminder': RpcMethodSpec<import('../automation-live.js').ChangeReminderRequest, import('../automation-live.js').ReminderTiming>;
+  'ai_automation.playbooks.list': RpcMethodSpec<import('../automation-live.js').ShelfRequest, import('../automation-live.js').PlaybookShelf>;
+  'ai_automation.playbooks.save': RpcMethodSpec<import('../automation-live.js').PlaybookSaveRequest, import('../automation-live.js').PlaybookShelf>;
+  'ai_automation.playbook.versions': RpcMethodSpec<import('../automation-live.js').PlaybookRequest, import('../automation-live.js').PlaybookHistory>;
+  'ai_automation.playbook.draft': RpcMethodSpec<import('../automation-live.js').RuleDraftRequest, import('../automation-live.js').PlaybookHistory>;
+  'ai_automation.playbook.results': RpcMethodSpec<import('../automation-live.js').OutcomeRequest, import('../automation-live.js').OutcomeComparison>;
+  'ai_automation.cases.live': RpcMethodSpec<import('../automation-live.js').LiveCasesRequest, import('../automation-live.js').LiveCasesPage>;
+  'ai_automation.case.explain_mail': RpcMethodSpec<import('../automation-live.js').ExplainMailRequest, import('../automation-live.js').ExplainMailResult>;
+  'ai_automation.case.alternatives': RpcMethodSpec<import('../automation-live.js').BookingAlternativesRequest, import('../automation-live.js').BookingAlternatives>;
+  'ai_automation.cases.list': RpcMethodSpec<import('../ai-automation-playbook.js').AutomationCasesRequest, import('../ai-automation-playbook.js').AutomationCasesPage>;
+  'ai_automation.case.history': RpcMethodSpec<import('../ai-automation-playbook.js').AutomationHistoryRequest, import('../ai-automation-playbook.js').AutomationHistoryPage | null>;
   'ai_automation.log.list': RpcMethodSpec<import('../ai-automation-playbook.js').AiAutomationLogRequest, import('../ai-automation-playbook.js').AiAutomationLogPage>;
   /** D-410 slice 4b — an AI automation's What it does (§17.3): every piece of it, each in a sentence the server words,
    *  with where it is set and whether it holds for every automation; a piece it cannot read says so. Reads, sets none.
@@ -6154,7 +6443,7 @@ export type ServerRpcRegistry = {
   /** D-410 slice 9, part 3 (ruling 27) — what an automation knows and reads, for its settings: its notes by title (and
    *  the ones gone), the owner's other notes to add, and each lookup Recued declares with whether its app is installed
    *  (§6). Reads, sets none. The owner's alone. MCP-reserved (`ai_automation.`). */
-  'ai_automation.knowledge.read': RpcMethodSpec<import('../ai-automation-settings.js').AiAutomationKnowledgeRequest, import('../ai-automation-settings.js').AiAutomationKnowledgeRead>;
+  'ai_automation.knowledge.read': RpcMethodSpec<import('../ai-automation-settings.js').AiAutomationKnowledgeRequest | { for_setup: true }, import('../ai-automation-settings.js').AiAutomationKnowledgeRead>;
   /** D-410 slice 10, part 4 — what an automation's limits follow, for its settings (§4; ruling 11): its busiest hour and
    *  day of the last 30, from its log, from which its settings work out the limits it acts within, as its turn does.
    *  Reads, sets none. The owner's alone, as its log is. MCP-reserved (`ai_automation.`). */
@@ -6172,7 +6461,8 @@ export type ServerRpcRegistry = {
    *  where its bookings go (§7.5): its event or appointment types, read as the owner's own call on the app's one
    *  connection. Reads, sets none. The owner's alone. MCP-reserved (`ai_automation.`). It reaches the app, so a paused
    *  server refuses it. */
-  'ai_automation.booking.types': RpcMethodSpec<import('../ai-automation-booking.js').AiAutomationBookingTypesRequest, import('../ai-automation-booking.js').AiAutomationBookingTypes>;
+  'ai_automation.template.suggest': RpcMethodSpec<import('../playbook-template.js').TemplateRequest, import('../playbook-template.js').TemplateSuggestion>;
+  'ai_automation.booking.types': RpcMethodSpec<import('../ai-automation-booking.js').AiAutomationBookingChoicesRequest, import('../ai-automation-booking.js').AiAutomationBookingTypes>;
   /** D-410 slice 12b, its fourth part — the mailboxes an automation's invoice reminders may go from, for its setting
    *  (`reminds_invoices.from`): each it reads, held by the check a reminder makes before it goes, and the automation that
    *  reminds when it is another. Reads this server's own mailboxes and triggers, sets none. The owner's alone.
@@ -6467,7 +6757,14 @@ export type ServerRpcRegistry = {
    *  and the packs it brings in from the marketplace, as that install will (and
    *  unmarked: a preview installs nothing). Without it, both come from the server's
    *  bundled packs only, which on a deployed server hold only the foundation packs.
-   *  A server that predates D-311 ignores it and answers as before. */
+   *  A server that predates D-311 ignores it and answers as before.
+   *
+   *  `slug` — the marketplace's own copy of a pack, read by the server (whatever copy
+   *  it has itself), since that is what `packs.installBySlug` installs. The answer then
+   *  carries that `manifest` and its `manifest_review_hash`, to send back as the
+   *  install's `expected_manifest_hash`. Rejects `not_found` when the marketplace has
+   *  no such pack or could not be read; a server that predates it rejects
+   *  `bad_request`, as for any call without a manifest. */
   'packs.update.get': RpcMethodSpec<{ pack_slug: string }, import('../pack-update.js').PackUpdateView>;
   'packs.update.stage': RpcMethodSpec<import('../pack-update.js').PackUpdateStage, import('../pack-update.js').PackUpdateView>;
   'packs.update.test': RpcMethodSpec<import('../pack-update.js').PackUpdateTest, import('../pack-update.js').PackUpdateTestResult>;
@@ -6475,9 +6772,12 @@ export type ServerRpcRegistry = {
   'packs.update.release': RpcMethodSpec<import('../pack-update.js').PackUpdateRelease, import('../pack-update.js').PackUpdateView>;
   'packs.update.restore': RpcMethodSpec<import('../pack-update.js').PackRestoreStage, import('../pack-update.js').PackUpdateView>;
   'packs.install_preview': RpcMethodSpec<
-    { manifest: unknown; marketplace?: boolean },
+    { manifest: unknown; marketplace?: boolean } | { slug: string },
     {
       resolved: boolean;
+      /** The pack a `slug` named, and its review hash. */
+      manifest?: import('../bulk-pack.js').BulkPackManifest;
+      manifest_review_hash?: string;
       update_tests?: { managed: boolean; manifest_hash: string };
       vendor_permissions?: import('../pack-vendor-permissions.js').PackVendorPermissionReview;
       will_enable: Array<{
@@ -6489,15 +6789,29 @@ export type ServerRpcRegistry = {
         grant_class: 'constraining' | 'read_adapter' | 'open_adapter' | 'unknown';
         top_risk: 'read' | 'write' | 'admin' | 'destructive' | null;
         operation_ids: string[];
+        /** D-247 D15.1 — the owner's own switch for it as it stands, and whether this
+         *  install leaves it so whatever level is picked (`recipeOnAfterInstall`).
+         *  Absent from an older server, where the level decides nothing for a pack that
+         *  comes with Recued: the dialog then lists the Recipes as it did before. */
+        owner_switch?: import('../bulk-pack.js').OwnerRecipeSwitch;
       }>;
       /** Refs that resolved but install CLOSED (`chat_exposed` false). */
       hidden_count: number;
+      /** What each recipe the pack brings is called, hidden ones included: `will_enable`
+       *  names only those an AI may call, and a manifest knows a recipe by its slug alone.
+       *  Absent from a server that cannot say. */
+      recipe_names?: Array<{ slug: string; name: string }>;
       /** D-320 slice 2j (ruling 16) — the owner's connections every other installed
        *  pack of this pack's sign-in lists (one such pack at least), set up and
        *  accepted by its requirement: the install dialog offers them, ticked,
        *  beside "Will connect" (`packs.install`'s `also_connections`). Absent
        *  when there are none, and from a server without it. */
       shared_connections?: Array<{ connection_name: string; display_name: string }>;
+      /** The connections this install sets up by itself, the pack's own and those of the
+       *  packs it brings in: their service, at `address`, asks for no key, so there is
+       *  nothing for the owner to do. Absent when there are none, and from a server that
+       *  leaves each to the owner. */
+      keyless_connections?: Array<{ pack_slug: string; address: string }>;
       /** D-295 — the webhooks the owner must choose for this install (the pack
        *  and the dependencies it will install). Absent from a server that
        *  cannot say; empty when none are needed. */
@@ -6541,6 +6855,16 @@ export type ServerRpcRegistry = {
         /** D-310 REV 2 — the least tier its OWN workflows need from its own Access,
          *  when that is more than Read (`needs` covers only the other packs). */
         own_needs?: 'write' | 'all';
+        /** D-247 D15.1 — the Recipes it offers to AIs, as `will_enable` has them: which of
+         *  them the owner's own AI gets at the level this pack comes in at, and which of
+         *  the installing pack's own that level turns on (`recipesOnAfterInstall`). Absent
+         *  from an older server, and for a pack this install only updates: no level is
+         *  picked for that one, so each switch stays at its own. */
+        recipes?: Array<{
+          recipe_id: string;
+          top_risk: 'read' | 'write' | 'admin' | 'destructive' | null;
+          owner_switch: import('../bulk-pack.js').OwnerRecipeSwitch;
+        }>;
       }>;
       /** D-310 REV 2 — the least tier THIS pack's own workflows need from its own
        *  Access, when that is more than Read. At Read only the Access choice refuses
@@ -6657,6 +6981,11 @@ export type ServerRpcRegistry = {
        *  `webhook_publisher_changes`: its door open or closed. Absent ⇒ the
        *  state the owner left it in. */
       webhook_door_choices?: ReadonlyArray<import('../webhook-profiles.js').PackWebhookDoorChoice>;
+      /** The owner's own recipes, by id, they agreed a pack's recipe takes the
+       *  place of. An install that would replace one not named here is refused,
+       *  and names it (`failure.own_recipes`). Theirs is kept, and put back when
+       *  the pack is removed. */
+      replace_own_recipes?: ReadonlyArray<string>;
     },
     {
       result: import('../bulk-pack.js').BulkPackInstallResultLike;
@@ -6712,6 +7041,8 @@ export type ServerRpcRegistry = {
       mail_template_choices?: ReadonlyArray<import('../mail-facts.js').MailTemplateInstallChoice>;
       /** D-201 Slice 10AF — forwarded to `packs.install`. See its `webhook_door_choices`. */
       webhook_door_choices?: ReadonlyArray<import('../webhook-profiles.js').PackWebhookDoorChoice>;
+      /** Forwarded to `packs.install`. See its `replace_own_recipes`. */
+      replace_own_recipes?: ReadonlyArray<string>;
     },
     {
       result: import('../bulk-pack.js').BulkPackInstallResultLike;
@@ -7138,7 +7469,7 @@ export type ServerRpcRegistry = {
     WorkEntityGetRpcRequest,
     WorkEntityGetRpcResponse
   >;
-  'work_entity.note.share.review': RpcMethodSpec<import('../project-files.js').NoteFilesAddress, import('../note-share.js').NoteShareReview>;
+  'work_entity.note.share.review': RpcMethodSpec<import('../note-share.js').NoteShareReviewRequest, import('../note-share.js').NoteShareReview>;
   'work_entity.note.share.create': RpcMethodSpec<import('../note-share.js').NoteShareCreateRequest, import('../note-share.js').NoteShareCreated>;
   'work_entity.note.share.revoke': RpcMethodSpec<import('../note-share.js').NoteShareRevokeRequest, { revoked: true }>;
   'work_entity.note.versions.list': RpcMethodSpec<import('../note-versions.js').NoteVersionListRequest, import('../note-versions.js').NoteVersionList>;
@@ -7229,6 +7560,11 @@ export type ServerRpcRegistry = {
   'work_entity.commitment.cancel': RpcMethodSpec<
     { id: string }, { entity: Extract<import('../work-entities.js').WorkEntity, { _kind: 'commitment' }> }
   >;
+  /** D-343 §10.64 (2026-12-24) — one closed by mistake, open again as it was. `days_corrected`: the days whose records said that
+   *  it was done, and say skipped now. */
+  'work_entity.commitment.reopen': RpcMethodSpec<
+    { id: string }, { entity: Extract<import('../work-entities.js').WorkEntity, { _kind: 'commitment' }>; days_corrected?: readonly string[] }
+  >;
   'work_entity.refund_credits.read': RpcMethodSpec<
     import('../refund-credits.js').RefundCreditsRead, import('../refund-credits.js').RefundCreditsView
   >;
@@ -7299,6 +7635,11 @@ export type ServerRpcRegistry = {
   'records.recipe_batch.start': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchStart, import('../records-recipe-batch.js').RecordsRecipeBatch>;
   'records.recipe_batch.retry': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchRetry, import('../records-recipe-batch.js').RecordsRecipeBatch>;
   'records.recipe_batch.stop': RpcMethodSpec<{ batch_id: string }, import('../records-recipe-batch.js').RecordsRecipeBatch>;
+  'records.expense_claims.overview': RpcMethodSpec<{ period: string }, import('../expense-claims.js').ExpenseClaimsOverview>;
+  'records.expense_claims.read': RpcMethodSpec<{ id: string }, import('../expense-claims.js').ExpenseClaim>;
+  'records.expense_claims.create': RpcMethodSpec<import('../expense-claims.js').ExpenseClaimCreate, import('../expense-claims.js').ExpenseClaim>;
+  'records.expense_claims.change': RpcMethodSpec<import('../expense-claims.js').ExpenseClaimChange, import('../expense-claims.js').ExpenseClaim>;
+  'records.invoice_hours.unbilled': RpcMethodSpec<{ through: string }, import('../invoice-hours-review.js').UnbilledHoursOverview>;
   'records.invoice_hours.engagements': RpcMethodSpec<{ cursor?: string }, import('../invoice-hours-review.js').InvoiceHoursEngagementPage>;
   'records.invoice_hours.review': RpcMethodSpec<import('../invoice-hours-review.js').InvoiceHoursReviewRequest, import('../invoice-hours-review.js').InvoiceHoursReview>;
   'records.invoice_hours.apply': RpcMethodSpec<import('../invoice-hours-review.js').InvoiceHoursApplyRequest, import('../invoice-hours-review.js').InvoiceHoursApplyResult>;
@@ -7634,10 +7975,11 @@ export type ServerRpcRegistry = {
   /** List records from `(platform, slug)` with hot-field filters +
    *  `received_at` range + pagination. Returns empty `records` when
    *  the collection is registered but empty; `COLLECTION_NOT_FOUND`
-   *  when no adapter matches. */
+   *  when no adapter matches. An email of a snoozed conversation carries
+   *  when it comes back, for a paired webclient only; absent from an older server. */
   'collection.list': RpcMethodSpec<
     CollectionListQuery,
-    { records: CollectionRecord[]; source_freshness?: CollectionSourceFreshness }
+    { records: (CollectionRecord & { snoozed_until?: number })[]; source_freshness?: CollectionSourceFreshness }
   >;
   /** FTS5 search over `body_inline` for `(platform, slug)`. CAS-stored
    *  records are NOT indexed (documented limit; matches Phase A's
@@ -7754,6 +8096,8 @@ export type ServerRpcRegistry = {
       username: string;
       password: string;
       folders: string[];
+      /** Also bring in the folder the server marks as Sent, whatever its name. Absent: only `folders`. */
+      sent_mail?: boolean;
       smtp?: {
         host: string;
         port?: number;
@@ -7867,6 +8211,10 @@ export type ServerRpcRegistry = {
    *  copies is a purge, in Storage (D-403). Answers where the mailbox's mail now starts. */
   'collection.mail.history.set': RpcMethodSpec<import('../collections.js').MailHistorySetRequest,
     { history: import('../collections.js').MailHistory }>;
+  /** 2026-12-24 — bring in the sent mail of a mailbox, over IMAP or at Outlook, that reads its inbox alone
+   *  (`MailSyncStatus.sent_mail` is `'off'`): from where its history starts, as old mail, never news. One way, as its
+   *  history is. */
+  'collection.mail.sent_mail.add': RpcMethodSpec<{ slug: string }, { ok: true }>;
 
   /** D-318 step 1 — the email chat door's settings: which connected mailbox is
    *  the chat mailbox (one per server, or none). It must be able to send, since
@@ -7909,8 +8257,8 @@ export type ServerRpcRegistry = {
   /** D-318 step 7 — the latest requests and how far each got, for the test
    *  round trip. Never a subject or a body. */
   'collection.mail.chat_door.recent': RpcMethodSpec<
-    void,
-    { readonly requests: readonly import('../mail-chat-door.js').MailChatDoorRecentRequest[] }
+    import('../mail-chat-door.js').MailChatDoorRecentArgs | void,
+    import('../mail-chat-door.js').MailChatDoorRecentResult
   >;
   /** D-410 ruling 28 — each mailbox read over IMAP, and whether its server's checker is pinned: until it is, a pass in a
    *  stamp there proves nothing, and each AI automation's reply to its mail asks. Owner-only:
@@ -7985,6 +8333,8 @@ export type ServerRpcRegistry = {
   'triggers.list': RpcMethodSpec<void, { triggers: EventTrigger[] }>;
   'triggers.create': RpcMethodSpec<
     {
+      /** View flow only. Recheck the exact upstream run and the link graph before creating the rule. */
+      after_dish_id?: string;
       recipe_id: string;
       publisher_id: string;
       /** A bus pattern — or, instead, the authoring shorthand below. */
@@ -7997,6 +8347,10 @@ export type ServerRpcRegistry = {
       on?: string;
       fields?: string[];
       where?: Record<string, string | number | boolean>;
+      /** D-417 slice 3 — with `pattern` only: the event's own values the
+       *  trigger is narrowed to, each compared exactly (`{ "record.origin":
+       *  "mail_attachment" }`), as a recipe's own `filter` is. */
+      filter?: Record<string, string | number | boolean>;
       /** D-319 — the dish this trigger belongs to; it runs with the dish's
        *  settings. Absent ⇒ the recipe's main dish, made (on, with
        *  `config_overlay`) when the recipe has none. */
@@ -9538,6 +9892,18 @@ export type ServerRpcRegistry = {
   'reception.intake_details.list': RpcMethodSpec<import('../intake-details.js').IntakeDetailsListRequest, import('../intake-details.js').IntakeDetailsPage>;
   'reception.intake_details.get': RpcMethodSpec<import('../intake-details.js').IntakeDetailsAddress, { note: import('../intake-details.js').IntakeDetailsNote | null }>;
   'reception.intake_details.review': RpcMethodSpec<import('../intake-details.js').IntakeDetailsCursor, { reviewed: boolean }>;
+  // D-426 § 5 — owner settings, under the same paired-only Reception prefix.
+  'reception.program.list': RpcMethodSpec<
+    Record<string, never>, import('../reception-program.js').ReceptionProgramListResult
+  >;
+  'reception.program.set': RpcMethodSpec<
+    import('../reception-program.js').ReceptionProgramSetInput,
+    import('../reception-program.js').ReceptionProgramSetResult
+  >;
+  'reception.program.remove': RpcMethodSpec<
+    import('../reception-program.js').ReceptionProgramRemoveInput,
+    import('../reception-program.js').ReceptionProgramRemoveResult
+  >;
   'reception.emergency_disable_all': RpcMethodSpec<
     import('../reception-registry.js').ReceptionEmergencyDisableAllInput | void,
     import('../reception-registry.js').ReceptionEmergencyDisableAllResult
@@ -9840,7 +10206,7 @@ export type ServerRpcRegistry = {
    *  value IS the server's host reading, and a browser asking `Intl` would get
    *  its OWN zone and think it had the answer. */
   'server.timezone.get': RpcMethodSpec<
-    Record<string, never>,
+    { preview_zone?: string },
     import('../server-timezone.js').ServerTimeZoneGetResponse
   >;
   'server.timezone.set': RpcMethodSpec<
@@ -9890,12 +10256,14 @@ export type ServerRpcRegistry = {
     { lists: import('../yours.js').HouseholdHomeAssistantList[] }>;
   'yours.today': RpcMethodSpec<{ now: number; before: number }, import('../situation.js').ProactiveToday>;
   'yours.read': RpcMethodSpec<import('../yours.js').YoursReadRequest, import('../yours.js').YoursSnapshot>;
+  'yours.inventory.choices': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryChoiceQuery, import('../asset-inventory.js').AssetInventoryChoices>;
   'yours.inventory.list': RpcMethodSpec<{ offset?: number }, import('../asset-inventory.js').AssetInventoryPage>;
   'yours.inventory.read': RpcMethodSpec<{ id: string }, import('../asset-inventory.js').AssetInventoryCount>;
   'yours.inventory.start': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryStart, import('../asset-inventory.js').AssetInventoryCount>;
   'yours.inventory.mark': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryMark, import('../asset-inventory.js').AssetInventoryCount>;
   'yours.inventory.finish': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryFinish, import('../asset-inventory.js').AssetInventoryCount>;
   'yours.context': RpcMethodSpec<import('../asset-fact-context.js').AssetFactContextRequest, import('../asset-fact-context.js').AssetFactContext>;
+  'yours.asset.edit.review': RpcMethodSpec<import('../yours.js').YoursAssetEditRequest, import('../yours.js').YoursAssetEditResult>,
   'yours.asset.replace.review': RpcMethodSpec<import('../asset-replacement.js').AssetReplacementReviewRequest, import('../asset-replacement.js').AssetReplacementReview>;
   'yours.asset.service.review': RpcMethodSpec<import('../yours.js').YoursAssetServiceCorrectionInput, import('../yours.js').YoursAssetServiceCorrectionReview>;
   'yours.asset.service.appointments': RpcMethodSpec<{ query: string }, import('../yours.js').YoursServiceAppointmentChoices>;
@@ -10078,6 +10446,7 @@ export const SERVER_RPC_METHODS = [
   'schedules.reschedule',
   'schedules.skip.preview',
   'schedules.working_days.preview',
+  'schedules.timing.preview',
   'schedules.closure_calendars.review',
   'schedules.closure_calendars.save',
   'schedules.skip.change',
@@ -10104,6 +10473,7 @@ export const SERVER_RPC_METHODS = [
   'watch.list',
   'watch.update',
   'watch.run_now',
+  'collection.connection.aiAccount',
   'server.getLLMConfig',
   'server.setLLMConfig',
   'server.setLLMSlot',
@@ -10139,6 +10509,7 @@ export const SERVER_RPC_METHODS = [
   'server.seller.reapplyManualTier',
   'server.seller.synchronizeStripeEntitlements',
   'server.seller.synchronizeProviderTiers',
+  'server.seller.importProviderTiers',
   'pair.list',
   'pair.browsers',
   'pair.revoke',
@@ -10210,6 +10581,7 @@ export const SERVER_RPC_METHODS = [
   // this method rejects any bypass. Same `recipe.` reserved-prefix posture as
   // `recipe.save` (off the MCP-channel agent surface).
   'recipe.installBySlug',
+  'recipe.install_preview',
   'approval.list',
   'approval.resolve',
   'approval.subscribe',
@@ -10347,6 +10719,11 @@ export const SERVER_RPC_METHODS = [
   'collection.connection.mcpPackPreview',
   'collection.connection.mcpPackStatus',
   'collection.connection.mcpPackCommit',
+  'collection.connection.mcpImportList',
+  'collection.connection.mcpImportConnect',
+  'collection.connection.mcpImportTakeOut',
+  'collection.connection.mcpImportPutBack',
+  'collection.connection.mcpImportForget',
   'collection.connection.suggestSetup',
   'collection.connection.enroll',
   'collection.connection.update',
@@ -10437,6 +10814,10 @@ export const SERVER_RPC_METHODS = [
   'collection.contract.revokeContract',
   'collection.contract.setDoorTypes',
   'collection.contract.setReadSpheres',
+  // D-423 — the line below an email that signs in (same reserved prefix).
+  'collection.contract.setSignInMail',
+  'collection.contract.signInMail',
+  'collection.contract.calls',
   // D-327 — an agreement's limits, edited in place (same reserved prefix).
   'collection.contract.setLimits',
   'collection.contract.listContracts',
@@ -10487,6 +10868,8 @@ export const SERVER_RPC_METHODS = [
   // D-402 slice F4 — what callers may do without asking, and "Stop allowing" (same reserved prefix).
   'collection.contract.listCallerPreapprovals',
   'collection.contract.stopAllowing',
+  'collection.contract.approvalsAhead',
+  'collection.contract.allowAhead',
   'collection.contract.triggerPreapprovalChoices',
   // D-177 N.11 rule 5 (5.c, slice C) — scoped-grant proposal surface (same
   // reserved prefix — owner-only, never MCP).
@@ -10507,6 +10890,8 @@ export const SERVER_RPC_METHODS = [
   // The addresses handed out for things someone keeps, and the owner's picks.
   'collection.hostname.addressUses',
   'collection.hostname.setAddressUse',
+  // D-425 — what opens under a name.
+  'collection.hostname.setProgram',
   // D-129 Phase 1.2 — vendor OAuth code-exchange.
   'collection.connection.completeVendorOAuth',
   // D-148 § A.12 / D-165 enroll-host #1 — vendor OAuth-start.
@@ -10565,13 +10950,34 @@ export const SERVER_RPC_METHODS = [
   'automation.rehearsal.prepare', 'automation.rehearsal.activate', 'automation.rehearsal.delete',
   'automation.trace.search', 'automation.trace.start', 'automation.trace.get', 'automation.trace.clear',
   'automation.deal_pauses.list', 'automation.deal_pauses.start', 'automation.deal_pauses.resume',
+  // D-419 slice 1 — the owner's goals. `goals.` is MCP-reserved.
+  'goals.list', 'goals.opportunities', 'goals.get', 'goals.trail', 'goals.choices', 'goals.try_number', 'goals.save', 'goals.start', 'goals.end',
+  'goals.delete', 'goals.answer', 'goals.pause', 'goals.go_on', 'goals.tell', 'goals.remove_result', 'goals.keep_automation',
+  // D-348 §8 slice 2 — path 1's offers. `automation.arrival_offers.` is MCP-reserved.
+  'automation.arrival_offers.expected_files', 'automation.arrival_offers.file_examples',
+  'automation.arrival_offers.csv_columns', 'automation.arrival_offers.accept_file',
+  'automation.arrival_offers.expect_file', 'automation.arrival_offers.stop_expecting_file',
+  'automation.arrival_offers.list', 'automation.arrival_offers.never', 'automation.arrival_offers.arm',
+  // D-348 §8.8 slice 4c — path 2's suggestions. `automation.arrival_suggestions.` is MCP-reserved.
+  'automation.arrival_suggestions.list', 'automation.arrival_suggestions.answer', 'automation.arrival_suggestions.automate',
   // D-410 slice 4a — an AI automation's case: read, take over, hand back. `ai_automation.` is MCP-reserved.
   'ai_automation.case.get', 'ai_automation.case.take_over', 'ai_automation.case.hand_back',
+  'ai_automation.request.check', 'ai_automation.request.preview', 'ai_automation.request.refine', 'ai_automation.request.rehearse', 'ai_automation.request.activate',
+  'ai_automation.request.reply', 'ai_automation.request.monitor', 'ai_automation.request.growth',
+  'ai_automation.request.suggestions', 'ai_automation.request.history',
+  'ai_automation.request.discard', 'ai_automation.request.control', 'ai_automation.request.status',
   // D-410 slice 12e, its fifth part — a tenant's request the owner says is done.
+  'ai_automation.case.visit_cancelled',
   'ai_automation.case.done',
   // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once.
   'ai_automation.asks.approve',
   // D-410 slice 4b — an AI automation's log, a page at a time.
+  'ai_automation.cases.list', 'ai_automation.case.history',
+  'ai_automation.cases.live', 'ai_automation.case.explain_mail', 'ai_automation.case.alternatives',
+  'ai_automation.playbook.results',
+  'ai_automation.playbooks.list', 'ai_automation.playbooks.save', 'ai_automation.playbook.versions', 'ai_automation.playbook.draft',
+  'ai_automation.case.change_reminder',
+  'ai_automation.cases.attention', 'ai_automation.case.offer',
   'ai_automation.log.list',
   // D-410 slice 4b — an AI automation's What it does, and each AI automation's line on the Set up page.
   'ai_automation.what_it_does', 'ai_automation.setup',
@@ -10588,7 +10994,7 @@ export const SERVER_RPC_METHODS = [
   // D-410 slice 10 — every call held for its time, for Today.
   'ai_automation.waiting.list',
   // D-410 part 5c, step 4a — what a booking app can book, for where an automation's bookings go.
-  'ai_automation.booking.types',
+  'ai_automation.booking.types', 'ai_automation.template.suggest',
   // D-410 slice 10, part 4 — Auto switched on: its review, its switch, and Turn off Auto.
   'ai_automation.auto.review', 'ai_automation.auto.switch_on', 'ai_automation.auto.turn_off',
   // …and what an automation's limits follow, for its settings.
@@ -10831,6 +11237,7 @@ export const SERVER_RPC_METHODS = [
   'work_entity.task.duplicates.change',
   'work_entity.commitment.fulfill',
   'work_entity.commitment.cancel',
+  'work_entity.commitment.reopen',
   'work_entity.refund_credits.read',
   'work_entity.refund_credits.change',
   'work_entity.delete',
@@ -10863,6 +11270,8 @@ export const SERVER_RPC_METHODS = [
   'records.recipe_batch.start',
   'records.recipe_batch.retry',
   'records.recipe_batch.stop',
+  'records.expense_claims.overview', 'records.expense_claims.read', 'records.expense_claims.create', 'records.expense_claims.change',
+  'records.invoice_hours.unbilled',
   'records.invoice_hours.engagements',
   'records.invoice_hours.review',
   'records.invoice_hours.apply',
@@ -10996,6 +11405,7 @@ export const SERVER_RPC_METHODS = [
   'collection.mail.sync_watch.set',
   'collection.mail.first_read.set',
   'collection.mail.history.set',
+  'collection.mail.sent_mail.add',
   'collection.mail.chat_door.get',
   'collection.mail.chat_door.set',
   'collection.mail.chat_door.check',
@@ -11410,6 +11820,9 @@ export const SERVER_RPC_METHODS = [
   'reception.intake_details.list',
   'reception.intake_details.get',
   'reception.intake_details.review',
+  'reception.program.list',
+  'reception.program.set',
+  'reception.program.remove',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — singleton config rpcs (admin-only; `reception.`
   // reserved prefix keeps them off MCP).
@@ -11490,12 +11903,14 @@ export const SERVER_RPC_METHODS = [
   'yours.household_lists',
   'yours.today',
   'yours.read',
+  'yours.inventory.choices',
   'yours.inventory.list',
   'yours.inventory.read',
   'yours.inventory.start',
   'yours.inventory.mark',
   'yours.inventory.finish',
   'yours.context',
+  'yours.asset.edit.review',
   'yours.asset.replace.review',
   'yours.asset.service.review',
   'yours.asset.service.appointments',

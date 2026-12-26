@@ -39,7 +39,7 @@ export const bodyGoalProgress = (
   if (!body || body.deleted_at != null || !['active', 'lent'].includes(body.status)) return { ...base, problem: 'body_gone' };
   const reading = body.readings[goal.reading] ?? null;
   if (!reading || !Number.isFinite(reading.value)) return { ...base, problem: 'no_value' };
-  if (reading.unit !== goal.unit) return { ...base, problem: 'other_unit' };
+  if (reading.unit !== goal.unit) return { ...base, problem: 'other_unit', current_unit: reading.unit };
   const left = way === 'down' ? reading.value - goal.target : goal.target - reading.value;
   const progress: BodyGoalProgress = { ...base, now: { value: reading.value, day: readingDay(reading, timeZone) }, to_go: hundredths(Math.max(0, left)) };
   // The Body's own lenses over its days, for this reading alone, as its page draws them.

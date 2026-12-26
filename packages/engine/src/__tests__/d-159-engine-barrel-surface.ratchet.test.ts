@@ -40,7 +40,11 @@ const KEEP_MODULES = new Set([
   // Shared in-process checkpoint derivation (also carries D-261 phases).
   'resume-from-approval',
   'run-mode',
+  // D-402 ruling 19 — the steps a run's settings alone decide, over the step runner's own transform code.
+  'settled-steps',
   'shared-prefetch',
+  // D-182 — a step's arguments with the owner's settings filled in, an optional one left blank left out.
+  'step-args',
   'step-runner',
   'step-seed',
   'store-safety',
@@ -68,6 +72,9 @@ const EXPECTED_RUNTIME_EXPORTS = [
   // (an outbound dispatch that never became a run on the far side), and the
   // ratchet is here to make that a decision rather than a drift.
   'classifyRunFailure',
+  // A call the server makes outside a recipe gets the code a step of a recipe would get, by the step runner's own rule
+  // (`backend/server/src/source-mirror/fetch.ts`): a second copy of it told a refused task as a network error.
+  'adapterErrorCode',
   'fireExchangeOutput',
   'assertNestedRunCompleted',
   'assertNoRecipeCycle',
@@ -98,6 +105,11 @@ const EXPECTED_RUNTIME_EXPORTS = [
   'analyzeSteps',
   'computeStepCacheKey',
   'canonicalStepSpec',
+  // D-182 — the review of a scheduled run compares a step's input with the run's by hash, so it fills in the arguments
+  // with the engine's own rule (`backend/server/src/preapproval-prepare.ts`).
+  'resolveStepArgs',
+  // The same, for one of Recued's own actions: the review and a loop's list show what the run will send.
+  'leaveOutBlankSettings',
   'prefetchSharedRefs',
   // D-177 N.11 rule 1 — the prefetch's annotation/link ref grammar,
   // exported so the server's stored-row origin resolver parses the SAME
@@ -154,6 +166,15 @@ const EXPECTED_RUNTIME_EXPORTS = [
   // own copy of the rule, and both read an item the loop's filter skipped as
   // one that ran: one predicate, read by both.
   'loopAskedBeforeAnyItemRan',
+  // D-402 ruling 19 — the steps a run's settings alone decide. The server's question before a run shows what they hand
+  // on, which is true only while the engine's own transform code works them out.
+  'settleSteps',
+  // D-321 C2 (2026-12-24) — the steps a run's settings leave out. The server tells the run form, which may hold no engine
+  // code, so that it names the programs the owner's choice needs; read off the steps as the engine itself skips them.
+  'stepsLeftOut',
+  // D-312 (2026-12-25) — the notification adapter's note of which channels missed. It hangs on the answer object, which only
+  // the engine reads again: the step's result a recipe works with stays as it was.
+  'recordNotificationMisses',
 ].sort();
 
 const reexportSpecifiers = (txt: string): string[] =>

@@ -175,6 +175,12 @@ export const createProactiveProposalStore = (db: Database.Database) => {
       const drop = db.prepare('DELETE FROM proactive_intake_receipts WHERE source_key=?');
       return db.transaction(() => keys.reduce((count, key) => count + drop.run(key).changes, 0))();
     },
+    pendingRecalls(ids: string[]): Array<{ id: string; episode_id: string }> {
+      if (!ids.length) return [];
+      return db.prepare(`SELECT id, json_extract(value, '$.payload.episode_id') AS episode_id FROM proactive_proposals
+        WHERE state='proposed' AND kind='recall' AND json_extract(value, '$.payload.episode_id') IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify(ids)) as Array<{ id: string; episode_id: string }>;
+    },
     count: (kind?: ProactiveProposal['kind']): number => (db.prepare(`SELECT count(*) AS n FROM proactive_proposals WHERE state='proposed'${kind ? ' AND kind=?' : ''}`).get(...(kind ? [kind] : [])) as { n: number }).n,
     edit(id: string, patch: { title?: string; payload?: Record<string, unknown> }, at: number): ProactiveProposal {
       const old = read(id); if (old?.state !== 'proposed') throw new Error('This proposal is no longer waiting');

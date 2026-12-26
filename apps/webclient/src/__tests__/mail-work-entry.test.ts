@@ -151,3 +151,29 @@ describe('Follow this work opens Chat immediately', () => {
     }
   });
 });
+
+describe('followed work list reads', () => {
+  it('keeps review status from older servers and stops on a repeated cursor', async () => {
+    const f = setup();
+    const row = { id: 'older', title: 'Older offer', status: 'active' as const, updated_at: 100, needs_review: true };
+    const page = { works: [row], next_cursor: { updated_at: row.updated_at, id: row.id } };
+    const list = vi.fn<MailWorkCallers['list']>().mockResolvedValueOnce(page).mockResolvedValueOnce(page)
+      .mockRejectedValue(new Error('Unexpected third read'));
+    f.callers.list = list;
+    await f.mount(['work']).whenLoaded();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(rows(f.root.innerHTML)).toEqual([expect.stringContaining('Needs review')]);
+    expect(f.root.innerHTML).toContain('Check incomplete');
+  });
+  it('stops before requesting another batch when the owner leaves during a read', async () => {
+    const f = setup();
+    const list = vi.fn(async () => ({ works: [], next_cursor: { updated_at: 10, id: 'cursor' } }));
+    f.callers.list = list;
+    const route = f.mount(['work']);
+    route.dispose();
+    f.root.innerHTML = 'Another page';
+    await route.whenLoaded();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(f.root.innerHTML).toBe('Another page');
+  });
+});

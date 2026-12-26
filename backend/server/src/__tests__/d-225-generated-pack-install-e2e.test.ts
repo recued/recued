@@ -16,7 +16,7 @@
  *  and is called out at the end rather than faked here.
  */
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BULK_PACK_INSTALL_PERMISSION,
   D165_CONTRACT_SCHEMA,
@@ -24,18 +24,27 @@ import {
   parseOpId,
   RESERVED_GRANT_ENTRY_PREFIXES,
   RESERVED_HANDLES,
+  type Checkpoint,
   type IngredientManifest,
+  type InstallGrantSelection,
   type McpToolDescriptor,
 } from '@recued/contracts';
 import {
   mcpGeneratedPackSlug,
   mcpPackManifest,
   mcpToolOpSegment,
+  resolveArgEditSchema,
 } from '@recued/ingredient-authoring';
 
-import { handlePacksInstall } from '../pack-install-handler.js';
+import { heldCheckpointDetails } from '../ask-card-held-op-details.js';
+import { buildResolverDeps } from '../composition/bin/wire-reception-inbox-deps.js';
+import { madePackSource } from '../mcp-made-pack.js';
+import { handlePacksInstall, resolvePackBySlug } from '../pack-install-handler.js';
+import { handlePacksList } from '../pack-list-handler.js';
 import { buildPackOpResolution } from '../pack-inventory.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
+import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
+import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractStore, type ContractStore } from '../storage/contract-store.js';
 import {
   createLocalManifestStore,
@@ -72,11 +81,11 @@ beforeEach(() => {
 });
 afterEach(() => db.close());
 
-const install = async (descriptors: McpToolDescriptor[] = TOOLS) => {
+const install = async (descriptors: McpToolDescriptor[] = TOOLS, install_scope?: InstallGrantSelection) => {
   const manifest = await mcpPackManifest({ connection: CONNECTION, descriptors });
   const { result } = await handlePacksInstall(
     { recipeStore, contractStore, localManifestStore, registry, now: () => NOW },
-    { manifest, granted_permissions: [BULK_PACK_INSTALL_PERMISSION] } as never,
+    { manifest, granted_permissions: [BULK_PACK_INSTALL_PERMISSION], ...(install_scope ? { install_scope } : {}) } as never,
     GENERATED_PACK_PUBLISHER,
   );
   return { manifest, result };
@@ -128,6 +137,64 @@ describe('D-225 — a generated MCP pack survives the REAL install path', () => 
       if (parsed?.tier !== 'pack') throw new Error(`not a Tier-P op id: ${opId}`);
       expect(parsed.publisher).toBe(GENERATED_PACK_PUBLISHER);
     }
+  });
+
+  it('D-418 — has a page, and a name in the list: its source is read back from what is installed', async () => {
+    const { manifest, result } = await install();
+    if (!result.ok) throw new Error(result.failure?.message ?? 'install failed');
+    const slug = String(manifest.slug);
+    const peer = { ...CONNECTION, display_name: 'Peer projects' };
+    const sourceOf = (connections: Array<typeof peer>) => (id: string) =>
+      madePackSource(id, { installedCatalog: (one) => localManifestStore.getManifest(one), mcpConnections: () => connections });
+    const marketplaceFetch = vi.fn(async () => new Response('{}', { status: 404 }));
+    const page = (madePack: ReturnType<typeof sourceOf>, id = slug) => resolvePackBySlug(
+      { recipeStore, contractStore, localManifestStore, registry, marketplaceFetch, madePackSource: madePack } as never, { slug: id });
+    const mine = sourceOf([{ kind: 'mcp', name: 'another', display_name: 'Another' }, peer]);
+
+    // The pack that was installed, under the name the owner sees on its connection.
+    const { description, ...installed } = manifest;
+    const answer = await page(mine);
+    expect(answer.manifest).toEqual({ ...installed, name: 'Peer projects', description: expect.stringContaining('“Peer projects”') });
+    expect(answer).not.toHaveProperty('kitchen_editable');
+    expect(marketplaceFetch).not.toHaveBeenCalled();
+    const list = await handlePacksList({ recipeStore, contractStore, madePackSource: mine });
+    expect(list.installed_versions).toEqual([{
+      slug, version: 1, publisher: GENERATED_PACK_PUBLISHER, name: 'Peer projects', description: answer.manifest!.description,
+    }]);
+
+    // Its server is gone, or it is somebody else's pack: looked up as any other.
+    expect((await page(sourceOf([]))).manifest).toBeNull();
+    const catalog = localManifestStore.getManifest(slug)!;
+    expect(await madePackSource(slug, { installedCatalog: () => ({ ...catalog, author: 'acme' }), mcpConnections: () => [peer] })).toBeNull();
+    // The list asks about every installed pack, so another pack's stored copy is not even read.
+    const read = vi.fn(() => catalog);
+    expect(await madePackSource('acme-pack', { installedCatalog: read, mcpConnections: () => [peer] })).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('D-418 — shared at "Read only" it gives an app nothing, as its review says; "Read + write" gives every action', async () => {
+    const { contract_id } = createContractDefinitionStore(contractStore, { now: () => NOW }).mint({
+      minted_by: 'user:1', display_name: 'My app', scope: { channels: ['mcp'], actors: ['contracted_user'] },
+    });
+    const givenAt = async (access: 'read' | 'write'): Promise<number> => {
+      const { result } = await install(TOOLS, { access, audience: { owner: true, all_customers: false, all_other_contracts: true } });
+      expect(result.ok).toBe(true);
+      return createContractGrantEntryStore(contractStore).listForContract(contract_id).filter(({ granted }) => granted).length;
+    };
+    expect([await givenAt('read'), await givenAt('write')]).toEqual([0, TOOLS.length]);
+  });
+
+  it("D-418 — a held call's approval lists what it would send, by the names the server gave", async () => {
+    const { manifest } = await install();
+    const slug = String(manifest.slug);
+    const installed = buildResolverDeps(localManifestStore);
+    const rows = heldCheckpointDetails({
+      resolveArgEditSchema: (id, args) => resolveArgEditSchema(id, args, installed),
+      lookupRequestSchema: (id) => installed.lookupOperation(id)?.request_schema,
+      rawOpOperationId: (catalog, operation) => localManifestStore.getManifest(catalog)?.operations?.[operation]?.operation_id,
+    }, 'UTC', { checkpoint_id: 'c', run_id: 'r', step_state: {}, created_at: NOW, raw_op: { catalog_slug: slug,
+      operation: await mcpToolOpSegment(TOOLS[0]!), op_args: { limit: 5 } } } as unknown as Checkpoint);
+    expect(rows).toEqual([{ label: 'limit', value: '5' }]);
   });
 
   it('registers a catalog whose ops carry the mcp transport', async () => {

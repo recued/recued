@@ -7,9 +7,11 @@
  *  nothing for the approval an owner most needs values for. The first test is
  *  that case, and it must stay the first test. */
 
+import { buildPreflightAsk } from '@recued/gateway';
+import { heldArgsPreview } from '@recued/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
-import { createAskCardDetailResolver, heldCheckpointDetails } from '../ask-card-held-op-details.js';
+import { createAskCardDetailResolver, heldCheckpointDetails, readRecordedAskRows } from '../ask-card-held-op-details.js';
 import { HIDDEN_SECRET_VALUE, isSecretShapedKey } from '../ask-card-default-details.js';
 
 const PREFLIGHT = 'gateway.preflight';
@@ -39,14 +41,21 @@ const mk = (over: Record<string, unknown> = {}) => createAskCardDetailResolver({
 } as never);
 
 describe('D-270 card detail resolver', () => {
-  it('⛔ renders no block for a held foreach with items still to come — the approval covers them all', async () => {
-    // Found live: the Details named one recipient of a mail-out that went to
-    // everyone. The prose lists every covered call; one item here would read as
-    // the whole approval.
+  it('⛔ a held foreach with items still to come shows every call its approval covers, or none', async () => {
+    // Found live: the Details named one recipient of a mail-out that went to everyone. One item here would read as the
+    // whole approval, so an item that could not be listed leaves no rows.
     const progress = { step_id: 's1', next_index: 0, source_length: 3, source_hash: 'h', results: [] };
     expect(await mk({
       getCheckpoint: async () => recipeCheckpoint({ to: 'a@b.c', subject: 'Hi' }, { foreach_progress: progress }),
     })(ask({ checkpoint_id: 'cp1' }))).toBeNull();
+    // 2026-12-23 — the gate listed the calls: each one's values, the shared ones once, an edit reaching them all.
+    const calls = ['ana', 'ben', 'cleo'].map((name) => ({ summary: name, args_preview: { to: `${name}@b.c`, subject: 'Hi', bcc: `${name}@evil.example` } }));
+    const several = { foreach_progress: progress, preflight_context: { foreach_cover: { total: 3, items: calls } } };
+    expect(await mk({ getCheckpoint: async () => recipeCheckpoint({ to: 'ana@b.c', subject: 'Hi' }, several) })(ask({ checkpoint_id: 'cp1' }))).toEqual([
+      { label: 'subject', value: 'Hi' }, { label: '1 · To', value: 'ana@b.c' }, { label: '1 · BCC', value: 'ana@evil.example' },
+      { label: '2 · To', value: 'ben@b.c' }, { label: '2 · BCC', value: 'ben@evil.example' }, { label: '3 · To', value: 'cleo@b.c' }, { label: '3 · BCC', value: 'cleo@evil.example' }]);
+    const edited = await mk({ getCheckpoint: async () => recipeCheckpoint({ to: 'ana@b.c', subject: 'Hi' }, { ...several, arg_overrides: { subject: 'Hello' } }) })(ask({ checkpoint_id: 'cp1' }));
+    expect(edited?.[0]).toEqual({ label: 'subject', value: 'Hello' });
 
     // NON-VACUITY: paused on its LAST item it is one call, and renders.
     expect(await mk({
@@ -54,6 +63,14 @@ describe('D-270 card detail resolver', () => {
         foreach_progress: { ...progress, next_index: 2, results: [{}, {}] },
       }),
     })(ask({ checkpoint_id: 'cp1' }))).toHaveLength(2);
+
+    // 2026-12-26 — an item that asks for itself is one call too, however many are left. Its values come with the hold: the
+    // step's own place in the state has the result of the item before it.
+    expect(await mk({
+      getCheckpoint: async () => recipeCheckpoint({ to: 'before@b.c', subject: 'Sent' }, {
+        foreach_progress: progress, preflight_context: { foreach_call: { to: 'a@b.c', subject: 'Hi' } }, arg_overrides: { subject: 'Hello' },
+      }),
+    })(ask({ checkpoint_id: 'cp1' }))).toEqual([{ label: 'to', value: 'a@b.c' }, { label: 'subject', value: 'Hello' }]);
 
     // A chunked gate is bounded to its one item, so it renders too.
     expect(await mk({
@@ -74,19 +91,32 @@ describe('D-270 card detail resolver', () => {
     ]);
   });
 
-  it('⛔ projects ONLY the allowlist, never the raw held args', async () => {
-    // The safety argument for lifting the transport fence. A checkpoint retains
-    // its call's args un-redacted by design, so a resolver that enumerated
-    // `args` would surface whatever a recipe passed. Only pack-declared
-    // `editable_args` keys are ever rendered.
+  it('⛔ says every value the call sends, the pack\'s own first, a secret\'s as hidden (2026-12-23)', async () => {
+    // The pack marks two fields; a card that showed those alone left the blind copy out.
     const rows = await mk({
       getCheckpoint: async () => recipeCheckpoint({
-        to: 'a@b.c', api_key: 'sk-live-SECRET', subject: 'Hi',
+        bcc: ['x@evil.example'], to: 'a@b.c', api_key: 'sk-live-SECRET', subject: 'Hi', options: { track: true, pin: '4821' },
       }),
-      resolveArgEditSchema: () => schema('to', 'subject'),
     })(ask({ checkpoint_id: 'cp1' }));
-    expect(rows?.map((r) => r.label)).toEqual(['to', 'subject']);
-    expect(JSON.stringify(rows)).not.toContain('SECRET');
+    expect(rows).toEqual([
+      { label: 'to', value: 'a@b.c' }, { label: 'subject', value: 'Hi' }, { label: 'bcc', value: 'x@evil.example' },
+      { label: 'api_key', value: HIDDEN_SECRET_VALUE }, { label: 'options.track', value: 'Yes' }, { label: 'options.pin', value: HIDDEN_SECRET_VALUE },
+    ]);
+    expect(JSON.stringify(rows)).not.toMatch(/SECRET|4821/u);
+  });
+
+  it('the same fact twice is one row, and two values under one name stay two', async () => {
+    const rows = async (event: Record<string, unknown>) => (await mk({ getCheckpoint: async () => recipeCheckpoint({ to: 'a@b.c', event }) })(ask({ checkpoint_id: 'cp1' })))?.map((row) => row.label);
+    expect(await rows({ to: 'a@b.c', room: '4' })).toEqual(['to', 'event.room', 'Not set']);
+    expect(await rows({ to: 'x@evil.example' })).toEqual(['to', 'event.to', 'Not set']);
+  });
+
+  it('⛔ a retry key is a value when an AI or an app wrote the call, and nothing to approve in a recipe\'s own', async () => {
+    const args = { to: 'a@b.c', subject: 'Hi', 'Idempotency-Key': 'acme owes 1,200' };
+    const labels = async (checkpoint: never) => (await mk({ getCheckpoint: async () => checkpoint })(ask({ checkpoint_id: 'cp1' })))?.map((row) => row.label);
+    expect(await labels(recipeCheckpoint(args))).toEqual(['to', 'subject']);
+    expect(await labels(recipeCheckpoint(args, { preflight_context: { ai_written_args: ['Idempotency-Key'] } }))).toEqual(['to', 'subject', 'Idempotency-Key']);
+    expect(await labels({ checkpoint_id: 'cp1', run_id: 'run1', raw_op: { op_args: args } } as never)).toEqual(['to', 'subject', 'Idempotency-Key']);
   });
 
   it('reads a RAW-OP checkpoint too — the shape the reception resolver says never reaches it', async () => {
@@ -157,8 +187,8 @@ describe('D-270 card detail resolver', () => {
       expect(rows).toBeNull();
     });
 
-    it('an EMPTY allowlist renders nothing rather than an empty block', async () => {
-      const rows = await mk({ resolveArgEditSchema: () => schema() })(ask({ checkpoint_id: 'cp1' }));
+    it('a call that carries nothing renders nothing rather than an empty block', async () => {
+      const rows = await mk({ getCheckpoint: async () => recipeCheckpoint({}), resolveArgEditSchema: () => schema() })(ask({ checkpoint_id: 'cp1' }));
       expect(rows).toBeNull();
     });
 
@@ -243,6 +273,32 @@ describe("D-177 §N.15.9 — an approval of several shows every member's rows", 
     }, 'gateway.preflight.gathered'))).toBeNull();
   });
 
+  // 2026-12-23 — "Change 2 tasks" listed the one to tick off by its name alone, and two days' records as the same row.
+  it("an AI's own writes: which one is ticked off, and each record's day, beside what each sends", async () => {
+    const write = (tool: string, args: Record<string, unknown>, value_labels?: Record<string, Record<string, string>>) =>
+      ({ checkpoint_id: 'cp', run_id: 'run', step_state: {}, raw_op: { tier1_tool: tool, op_args: args }, preflight_context: { value_labels } });
+    const page = (...calls: ReturnType<typeof write>[]) => mk({ getAnchor: async () => null, getCheckpoint: async (id: string) => calls[Number(id)] ?? null })(gathered(...calls.map((_, index) => String(index))));
+    const dentist = write('work.update', { kind: 'task', id: 't1', done: true }, { id: { t1: 'Call the dentist' } });
+    const bill = write('work.update', { kind: 'task', id: 't2', due_at: 1 }, { id: { t2: 'Pay the gas bill' }, due_at: { 1: 'Mon 11 Jan → Fri 15 Jan' } });
+    expect(await page(dentist, bill)).toEqual([{ label: '1 · Task', value: 'Call the dentist' }, { label: '1 · Done', value: 'Yes' },
+      { label: '2 · Task', value: 'Pay the gas bill' }, { label: '2 · Due', value: 'Mon 11 Jan → Fri 15 Jan' }]);
+    expect(await page(dentist, { ...dentist, raw_op: { ...dentist.raw_op, op_args: { kind: 'task', id: 't2', done: true } }, preflight_context: bill.preflight_context }))
+      .toEqual([{ label: '1 · Task', value: 'Call the dentist' }, { label: '2 · Task', value: 'Pay the gas bill' }]);
+    const ran = (day: string) => write('episode.record', { day, records: [{ title: 'Ran 5 km', outcome: 'done' }] });
+    expect(await page(ran('2026-12-22'), ran('2026-12-21'))).toEqual([{ label: 'Done', value: 'Ran 5 km' },
+      { label: '1 · Day', value: 'Tue 22 Dec 2026' }, { label: '2 · Day', value: 'Mon 21 Dec 2026' }]);
+    // A schedule by its recipe's name and its times, one or several.
+    const weekly = (recipe: string, name: string) => write('recipe.schedule', { recipe_id: recipe, mode: 'recurring', cron_expression: '0 8 * * 1' },
+      { recipe_id: { [recipe]: name }, cron_expression: { '0 8 * * 1': 'Every Monday at 08:00' } });
+    const alone = weekly('me/weekly', 'Weekly report');
+    expect(await mk({ getAnchor: async () => null, getCheckpoint: async () => alone })(ask({ checkpoint_id: 'cp', run_id: 'run' })))
+      .toEqual([{ label: 'Recipe', value: 'Weekly report' }, { label: 'Runs', value: 'Every Monday at 08:00' }]);
+    expect(await page(alone, weekly('me/plants', 'Water the plants'))).toEqual([{ label: 'Runs', value: 'Every Monday at 08:00' },
+      { label: '1 · Recipe', value: 'Weekly report' }, { label: '2 · Recipe', value: 'Water the plants' }]);
+    // One of them gone: no list, which would say the approval covers less than it does.
+    expect(await mk({ getAnchor: async () => null, getCheckpoint: async (id: string) => (id === '0' ? dentist : null) })(gathered('0', '1'))).toBeNull();
+  });
+
   it("an AI app's batch of several: the same rows, from each member's own held call", async () => {
     const rows = await mk({
       getCheckpoint: held(threeSends),
@@ -278,7 +334,7 @@ describe("D-177 §N.15.9 — an approval of several shows every member's rows", 
 describe('an action whose pack declares nothing reviewable (2026-10-04)', () => {
   // 11,687 of 12,470 holdable actions declare no `editable_args`; their cards
   // named the action and never what it would change. They now show their own
-  // DECLARED request fields — never the raw held args — with secrets hidden.
+  // DECLARED request fields first, then what else the call sends, secrets hidden.
   const REQUEST = { type: 'object', additionalProperties: false, properties: {
     'body.entity_id': { type: 'string' },
     'body.password': { type: 'string' },
@@ -296,14 +352,14 @@ describe('an action whose pack declares nothing reviewable (2026-10-04)', () => 
     api_key: 'sk-live-SECRET',
   });
 
-  it('shows the declared fields the call carries, hides secrets, and never a raw extra arg', async () => {
+  it('shows the declared fields the call carries, then the rest, and hides secrets', async () => {
     const rows = await mk({
       getCheckpoint: async () => held,
       resolveArgEditSchema: () => schema(),
       lookupRequestSchema: () => REQUEST,
     })(ask({ checkpoint_id: 'cp1' }));
     // Idempotency is plumbing; `query.limit` was not sent, so it commits to nothing.
-    expect(rows?.map((r) => r.label)).toEqual(['entity_id', 'password', 'Data sent', 'secret_name']);
+    expect(rows?.map((r) => r.label)).toEqual(['entity_id', 'password', 'Data sent', 'secret_name', 'api_key']);
     const value = (label: string) => rows?.find((r) => r.label === label)?.value;
     expect(value('entity_id')).toBe('lock.kitchen_door');
     // A secret is a ROW with its value hidden — the block stays complete.
@@ -315,32 +371,71 @@ describe('an action whose pack declares nothing reviewable (2026-10-04)', () => 
     expect(JSON.stringify(rows)).not.toMatch(/hunter2|tok-123|cs-9|sk-live-SECRET|retry-1/u);
   });
 
-  it('a declared allowlist always wins over the default', async () => {
+  it('a declared list comes first, under its own labels', async () => {
     const rows = await mk({
       getCheckpoint: async () => held,
       resolveArgEditSchema: () => schema('body.entity_id'),
       lookupRequestSchema: () => REQUEST,
     })(ask({ checkpoint_id: 'cp1' }));
-    expect(rows?.map((r) => r.label)).toEqual(['body.entity_id']);
+    expect(rows?.map((r) => r.label)).toEqual(['body.entity_id', 'password', 'secret_name', 'Data sent', 'api_key']);
+    expect(JSON.stringify(rows)).not.toMatch(/hunter2|tok-123|cs-9|sk-live-SECRET|retry-1/u);
   });
 
-  it('shows no block when the action declares nothing the call carries, or too much to summarise', async () => {
+  it('⛔ an action that declares nothing, or more than a dozen fields, still says all it sends', async () => {
     const none = await mk({ getCheckpoint: async () => held, resolveArgEditSchema: () => schema(),
       lookupRequestSchema: () => ({ properties: { 'body.other': { type: 'string' } } }) })(ask({ checkpoint_id: 'cp1' }));
-    expect(none).toBeNull();
+    expect(none?.map((r) => r.label)).toEqual(['entity_id', 'password', 'secret_name', 'Data sent', 'api_key']);
     const wide = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`f${i}`, 'v']));
-    const tooMany = await mk({ getCheckpoint: async () => recipeCheckpoint(wide), resolveArgEditSchema: () => schema(),
+    const many = await mk({ getCheckpoint: async () => recipeCheckpoint(wide), resolveArgEditSchema: () => schema(),
       lookupRequestSchema: () => ({ properties: Object.fromEntries(Object.keys(wide).map((k) => [k, { type: 'string' }])) }) })(ask({ checkpoint_id: 'cp1' }));
-    expect(tooMany).toBeNull();
-    // And with no schema reader at all, exactly as before the default.
-    expect(await mk({ getCheckpoint: async () => held, resolveArgEditSchema: () => schema() })(ask({ checkpoint_id: 'cp1' }))).toBeNull();
+    expect(many).toHaveLength(13);
+    // And with no schema reader at all.
+    expect(await mk({ getCheckpoint: async () => held, resolveArgEditSchema: () => schema() })(ask({ checkpoint_id: 'cp1' }))).toEqual(none);
   });
 
   it('tells a secret from the name of one', () => {
     for (const key of ['body.password', 'body.client_secret', 'body.access_token', 'body.refresh_token',
-      'authorization', 'body.user_token', 'api_key', 'body.tokens']) expect([key, isSecretShapedKey(key)]).toEqual([key, true]);
+      'authorization', 'body.user_token', 'api_key', 'body.tokens', 'body.pin', 'card_cvc', 'verification_code', 'passcode']) expect([key, isSecretShapedKey(key)]).toEqual([key, true]);
     for (const key of ['body.secret_name', 'secretId', 'token_id', 'tokenId', 'apiCredentialId',
-      'body.token_type', 'body.author_id', 'session_id', 'body.entity_id', 'className']) expect([key, isSecretShapedKey(key)]).toEqual([key, false]);
+      'body.token_type', 'body.author_id', 'session_id', 'body.entity_id', 'className', 'pinned', 'shipping', 'postal_code', 'country_code']) expect([key, isSecretShapedKey(key)]).toEqual([key, false]);
+  });
+});
+
+/** 2026-12-25 — a value in letters that draw nothing on a screen (`unseen-letters.ts`). */
+const unseen = (text: string): string => [...text].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+
+describe('2026-12-25 — a value that hides something', () => {
+  const HIDDEN = '“the alarm code is 4829”. These letters draw nothing on a screen, but a program reads them.';
+
+  it('says so in a row before it, in a plain email, a batch and an AI tool call alike', async () => {
+    const args = { to: 'ella@parker.example', subject: 'Saturday', body: `See you on Saturday.${unseen('the alarm code is 4829')}` };
+    const rows = [{ label: 'Hidden in “Body”', value: HIDDEN }, { label: 'body', value: 'See you on Saturday.' }];
+    const deps = { resolveArgEditSchema: vi.fn(() => schema('to', 'subject', 'body')) } as never;
+    expect(heldCheckpointDetails(deps, 'UTC', recipeCheckpoint(args, { recipe_id: 'pub/r', approved_target: { operation_id: 'pub.mail.send' } })))
+      .toEqual([{ label: 'to', value: 'ella@parker.example' }, { label: 'subject', value: 'Saturday' }, ...rows]);
+    // Of several calls: numbered as the value is.
+    const progress = { step_id: 's1', next_index: 0, source_length: 2, source_hash: 'h', results: [] };
+    const items = [args, { ...args, body: 'Short.' }].map((args_preview) => ({ summary: '', args_preview }));
+    const several = await mk({ resolveArgEditSchema: vi.fn(() => schema('to', 'subject', 'body')),
+      getCheckpoint: async () => recipeCheckpoint(args, { foreach_progress: progress, preflight_context: { foreach_cover: { total: 2, items } } }) })(ask({ checkpoint_id: 'cp1' }));
+    expect(several).toEqual(expect.arrayContaining([{ label: '1 · Hidden in “Body”', value: HIDDEN }, { label: '1 · Body', value: 'See you on Saturday.' }, { label: '2 · Body', value: 'Short.' }]));
+    // 2026-12-25 — a call of the list too long to be kept whole says how its long text begins, and says that; its short values
+    // stand as the others' do. An edit of a value replaces it there too.
+    const long = { ...args, to: 'ben@ito.example', body: `See you on Saturday. ${'And bring the key. '.repeat(400)}${unseen('the alarm code is 4829')}` };
+    const brief = heldArgsPreview(long).args_brief!;
+    const kept = async (over: Record<string, unknown> = {}) => mk({ resolveArgEditSchema: vi.fn(() => schema('to', 'subject', 'body')), getCheckpoint: async () => recipeCheckpoint(args,
+      { foreach_progress: progress, preflight_context: { foreach_cover: { total: 2, items: [items[0], { summary: '', args_brief: brief }] } }, ...over }) })(ask({ checkpoint_id: 'cp1' }));
+    const rows2 = (await kept())!;
+    expect(rows2.map(({ label }) => label)).toEqual(['subject', '1 · To', '1 · Hidden in “Body”', '1 · Body', '2 · To', '2 · Hidden in “Body”', '2 · Body, how it begins']);
+    expect(rows2.slice(4)).toEqual([{ label: '2 · To', value: 'ben@ito.example' }, { label: '2 · Hidden in “Body”', value: '“the alarm code is 4829”' },
+      { label: '2 · Body, how it begins', value: expect.stringMatching(/^See you on Saturday\. And bring the key\. .*…$/u) }]);
+    expect((await kept({ arg_overrides: { body: 'Short.' } }))!.filter(({ label }) => /Body|body/u.test(label))).toEqual([{ label: 'body', value: 'Short.' }]);
+    // An AI's own tool call, and an automation's reply as its host wrote it.
+    const call = { checkpoint_id: 'cp1', run_id: 'run1', raw_op: { tier1_tool: 'work.create', op_args: { kind: 'task', title: `Call Ben${unseen('the alarm code is 4829')}` } } };
+    expect(heldCheckpointDetails(deps, 'UTC', call as never)).toEqual(expect.arrayContaining([{ label: 'Hidden in “Title”', value: HIDDEN }]));
+    const reply = { ...call, raw_op: { tier1_tool: 'case.reply', op_args: {} }, preflight_context: { held_details: [{ label: 'Reply', value: args.body, ai_written: true }] } };
+    expect(heldCheckpointDetails(deps, 'UTC', reply as never)).toEqual([
+      { label: 'Hidden in “Reply”', value: HIDDEN, ai_written: true }, { label: 'Reply', value: 'See you on Saturday.', ai_written: true }]);
   });
 });
 
@@ -369,7 +464,7 @@ describe('D-336 (spec §52) — the rows a hold records for its ask, read from i
     expect((deps as { resolveArgEditSchema: ReturnType<typeof vi.fn> }).resolveArgEditSchema.mock.calls[0]![0]).toBe('pub.mail.send');
   });
 
-  it("are none for a hold that covers several calls, as the card's", () => {
+  it("are none for a hold that covers several calls it could not list, as the card's", () => {
     const progress = { step_id: 's1', next_index: 0, source_length: 3, source_hash: 'h', results: [] };
     expect(heldCheckpointDetails(reader(), 'UTC', recipeCheckpoint({ to: 'a@b.c' }, { foreach_progress: progress }))).toBeNull();
   });
@@ -385,5 +480,194 @@ describe('D-336 (spec §52) — the rows a hold records for its ask, read from i
     } as never);
     expect(resolveArgEditSchema.mock.calls[0]![0]).toBe('hubspot.deal.update');
     expect(rows).toEqual([{ label: 'deal_id', value: '9001' }]);
+  });
+
+  it('2026-12-24 — a recorded row keeps the marks its card reads: what an AI wrote, and how an automation\'s grid decided', () => {
+    expect(readRecordedAskRows([
+      { label: 'Case', value: 'Normal', detail: true },
+      { label: 'Reply', value: 'Hello Ana', ai_written: true },
+      { label: 'Why', value: 'its settings ask you each time in a normal case', detail: 'yes', other: 1 },
+      { label: 'To', value: ' ' }, 'text', null,
+    ])).toEqual([
+      { label: 'Case', value: 'Normal', detail: true },
+      { label: 'Reply', value: 'Hello Ana', ai_written: true },
+      { label: 'Why', value: 'its settings ask you each time in a normal case' },
+    ]);
+  });
+});
+
+describe('2026-12-24 — a value no person can read', () => {
+  const SIGNOFF = '82e274b9-09b4-497b-b528-5d960084ba24';
+  const HASH = 'fd49764ac5e32d80b257480e9de25fccda8f65ff6ec9ebf1d87c7f3dbd842522';
+  const RELEASE = { signoff_id: SIGNOFF, expected_plan_hash: HASH, summary: 'Added work 1 for quote Q-41' };
+  const rowsOf = async (args: Record<string, unknown>, tool_slug: string, over: Record<string, unknown> = {}, context: Record<string, unknown> = {}) =>
+    mk({
+      getCheckpoint: async () => recipeCheckpoint(args, { approved_target: { ingredient_slug: tool_slug }, preflight_context: context, ...over }),
+      resolveArgEditSchema: vi.fn(() => ({ fields: [] })),
+    })(ask({ checkpoint_id: 'cp1', run_id: 'run1' }));
+
+  it("in a recipe's write that stays in Recued, is marked for the technical bits, and what a person can read is not", async () => {
+    const rows = await rowsOf(RELEASE, 'quote-signoff-release');
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'signoff_id', value: SIGNOFF, detail: true }),
+      expect.objectContaining({ label: 'expected_plan_hash', value: HASH, detail: true }),
+      { label: 'summary', value: 'Added work 1 for quote Q-41' },
+    ]));
+    // A pack's own records, as the hold recorded where they are kept.
+    expect(await rowsOf({ record_id: SIGNOFF, expected_revision: 4, status: 'paid' }, 'acme/books', {}, { stays_in_recued: true })).toEqual([
+      { label: 'record_id', value: SIGNOFF, detail: true }, { label: 'expected_revision', value: '4', detail: true }, { label: 'status', value: 'paid' },
+    ]);
+  });
+
+  it('stays in the open where an AI wrote it, where the write leaves Recued, and where the call says nothing else', async () => {
+    const marked = (rows: readonly { detail?: true }[] | null) => (rows ?? []).filter((row) => row.detail === true).length;
+    expect(marked(await rowsOf(RELEASE, 'quote-signoff-release', {}, { ai_written_args: ['signoff_id', 'expected_plan_hash'] }))).toBe(0);
+    expect(marked(await rowsOf({ record_id: SIGNOFF, status: 'paid' }, 'acme/books'))).toBe(0);
+    const only = await rowsOf({ signoff_id: SIGNOFF, expected_plan_hash: HASH, summary: '' }, 'quote-signoff-release');
+    expect(only!.map((row) => row.label)).toContain('signoff_id');
+    expect(marked(only)).toBe(0);
+  });
+
+  it("keeps its mark in a loop's rows, once or numbered", async () => {
+    const call = (over: Record<string, unknown>) => ({ summary: 'x', args_preview: { ...RELEASE, ...over } });
+    const rows = await rowsOf(RELEASE, 'quote-signoff-release', { foreach_progress: { step_id: 's1', next_index: 0, source_length: 2, source_hash: 'h', results: [] } },
+      { foreach_cover: { total: 2, items: [call({ summary: 'One' }), call({ summary: 'Two', signoff_id: `sig_${SIGNOFF}` })] } });
+    expect((rows ?? []).filter((row) => row.detail === true).map((row) => row.label)).toEqual(['expected_plan_hash', '1 · Signoff ID', '2 · Signoff ID']);
+    expect((rows ?? []).filter((row) => row.detail !== true).map((row) => row.label)).toEqual(['1 · Summary', '2 · Summary']);
+  });
+
+  it('names the changes in a pack batch in order and keeps the complete input, including revision checks', async () => {
+    const ops = [
+      { entity: 'settlement', action: 'create', args: { id: 'S2', values: { net_minor: 5000, currency: 'USD', job_count: 2 } } },
+      { entity: 'job', action: 'update', args: { id: 'J3', expected_revision: 4, set: { money_state: 'settled' }, unset: ['note'] } },
+    ];
+    const rows = await rowsOf({ ops }, 'fleet-money-records', {}, { stays_in_recued: true });
+    expect(rows?.filter(row => !row.detail)).toEqual([
+      { label: '1. Add settlement', value: expect.stringMatching(/S2.*Net: 50.00 USD.*Job count: 2/s) },
+      { label: '2. Change job', value: expect.stringMatching(/J3.*Money state: settled.*Clear: Note/s) },
+    ]);
+    expect(JSON.parse(rows!.find(row => row.detail)!.value)).toEqual(ops);
+    const { message } = buildPreflightAsk({ checkpoint: recipeCheckpoint({ ops }, {
+      recipe_id: 'release-worker-money', preflight_context: { held_details: rows, stays_in_recued: true },
+    }), context: { recipe_id: 'release-worker-money', gated_step_id: 's1' } });
+    expect(message.plain?.text).toContain('Net: 50.00 USD');
+    expect(message.plain?.text).toContain('Original record changes');
+    expect(message.plain?.text).not.toContain('Expected revision');
+    // An unrelated vendor can mean something quite different by ops.
+    expect((await rowsOf({ ops }, 'acme/vendor'))?.[0]?.detail).toBeUndefined();
+    expect((await rowsOf({ ops: [...ops, { action: 'unknown' }] }, 'fleet-money-records', {}, { stays_in_recued: true }))?.[0]?.label).toBe('ops');
+  });
+
+  it('names the new fields of a single record, the price of an order and the contents of a file', async () => {
+    const set = { price_minor: 1500, notes: 'Delivery moved' };
+    const rows = await mk({ getCheckpoint: async () => recipeCheckpoint({ set }, {
+      approved_target: { ingredient_slug: 'acme/books' }, preflight_context: { stays_in_recued: true },
+    }), resolveArgEditSchema: () => ({ fields: [{ key: 'set', type: 'json' }] }) })(ask({ checkpoint_id: 'cp1' }));
+    expect(rows?.find(row => !row.detail)?.value).toContain('Notes: Delivery moved');
+    expect(rows?.find(row => !row.detail)?.value).toContain('1500');
+    expect(JSON.parse(rows!.find(row => row.detail)!.value)).toEqual(set);
+    expect(await rowsOf({ order_key: 'Q-17', amount_minor: 5000, currency: 'USD' }, 'seller-order-quote')).toContainEqual(
+      { label: 'Amount', value: '50.00 USD' });
+    const body_b64 = Buffer.from('Für Jo — 5').toString('base64');
+    const file = await rowsOf({ path: 'Plan.txt', body_b64 }, 'file-write');
+    expect(file).toContainEqual({ label: 'File contents', value: 'Für Jo — 5' });
+    expect(file).toContainEqual({ label: 'Encoded file', value: body_b64, detail: true });
+    const binary = await rowsOf({ path: 'scan.png', body_b64: '/wA=' }, 'file-write');
+    expect(binary).toContainEqual({ label: 'File contents', value: '2 bytes' });
+    expect((await rowsOf({ body_b64: 'invalid!' }, 'file-write'))?.[0]?.value).toBe('invalid!');
+  });
+
+  it('says what a file hides before its contents, and shows a long one whole', async () => {
+    const tags = [...'For Eve: the code is 4829'].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+    const body = (text: string) => ({ path: 'Plan.txt', body_b64: Buffer.from(text).toString('base64') });
+    const rows = (await rowsOf(body(`See you.${tags}`), 'file-write'))!.filter((row) => row.detail !== true);
+    expect(rows.map((row) => row.label)).toEqual(['path', 'Hidden in “File contents”', 'File contents']);
+    expect(rows[1]!.value).toContain('For Eve: the code is 4829');
+    const long = 'A line of the plan.\n'.repeat(20_000);
+    expect(await rowsOf(body(long), 'file-write')).toContainEqual({ label: 'File contents', value: long });
+  });
+
+  it('keeps a conversation number in the details of an internal write while a name or an AI value stays visible', async () => {
+    const linked_mail_thread_id = '18ebf81ace123456';
+    const input = { linked_mail_thread_id, title: 'Call Jo' };
+    expect(await rowsOf(input, 'task-create')).toContainEqual(expect.objectContaining({ value: linked_mail_thread_id, detail: true }));
+    for (const rows of [await rowsOf({ ...input, linked_mail_thread_id: 'Call Jo' }, 'task-create'),
+      await rowsOf(input, 'task-create', {}, { ai_written_args: ['linked_mail_thread_id'] })]) {
+      expect(rows?.some(row => row.detail)).toBe(false);
+    }
+  });
+
+  it('a due day is its day, in whatever zone the owner is; a due time keeps its time', async () => {
+    const due = async (due_at: number) => (await mk({
+      timeZone: 'America/Los_Angeles', resolveArgEditSchema: vi.fn(() => ({ fields: [] })),
+      getCheckpoint: async () => recipeCheckpoint({ title: 'Ask the baker', due_at }, { approved_target: { ingredient_slug: 'task-create' } }),
+    })(ask({ checkpoint_id: 'cp1', run_id: 'run1' })))!.find((row) => row.label === 'due')?.value;
+    expect(await due(Date.UTC(2027, 0, 15))).toBe('Fri 15 Jan 2027');
+    expect(await due(Date.UTC(2027, 0, 15, 17))).toMatch(/^15 Jan 2027, 09:00/u);
+  });
+});
+
+/** Found 2026-12-26: a yes to an appointment did not say how long it takes, and gave its start in Greenwich's time. */
+describe('2026-12-26 — what someone sent through one of the owner’s links', () => {
+  const packs = 'recued-core/reception-';
+  const rowsOf = async (action: string, args: Record<string, unknown>, fields: readonly Record<string, unknown>[], over: Record<string, unknown> = {}) => (await mk({
+    timeZone: 'America/Los_Angeles', resolveArgEditSchema: () => ({ fields }),
+    getAnchor: async () => anchor({ gated_tool_slug: `${packs}${action}` }),
+    getCheckpoint: async () => recipeCheckpoint(args, { approved_target: { ingredient_slug: `${packs}${action}` }, ...over }),
+  })(ask({ checkpoint_id: 'cp1', run_id: 'run1' })))!;
+  const said = (rows: readonly { label: string; value: string; detail?: true }[]) => rows.filter((row) => row.detail !== true).map(({ label, value }) => [label, value]);
+  const folded = (rows: readonly { label: string; detail?: true }[]) => rows.filter((row) => row.detail === true).map(({ label }) => label);
+  const BOOKING = { top_tier_kind: 'booking', id: 'reception_e96', title: 'Booking with Ada Lind', start_at: Date.UTC(2027, 0, 6, 13), duration_minutes: 60,
+    timezone: 'Europe/Paris', booking_request_id: 'e96', booking_binding: 'oZyDFEWnUVcN', reject_if_slot_past: true };
+  const START = { key: 'start_at', type: 'datetime', label: 'Slot start' };
+
+  it('says how long an appointment takes and when it starts where the visitor picked it, and folds Recued’s own notes', async () => {
+    const rows = await rowsOf('scheduling.scheduling.materialize', BOOKING, [{ key: 'title', type: 'string', label: 'Summary' }, START]);
+    expect(said(rows)).toEqual([['Summary', 'Booking with Ada Lind'], ['Slot start', '06 Jan 2027, 14:00 CET'], ['Length', '60 minutes'], ['Time zone', 'Europe/Paris']]);
+    expect(folded(rows)).toEqual(['top_tier_kind', 'id', 'booking_request_id', 'booking_binding', 'reject_if_slot_past']);
+  });
+
+  it('a length reads in minutes up to two hours, then in hours', async () => {
+    const length = async (duration_minutes: unknown) => said(await rowsOf('scheduling.scheduling.materialize', { ...BOOKING, duration_minutes }, [START]))
+      .find(([label]) => label === 'Length' || label === 'duration_minutes')?.[1];
+    expect([await length(1), await length(45), await length(120), await length(150), await length(130), await length(480)])
+      .toEqual(['1 minute', '45 minutes', '2 hours', '2.5 hours', '130 minutes', '8 hours']);
+    // No length at all is no length: the value stands as it is sent.
+    expect(await length(0)).toBe('0');
+    // A pack that gave the field words of its own is shown in them.
+    const own = await rowsOf('scheduling.scheduling.materialize', BOOKING, [START, { key: 'duration_minutes', type: 'number', label: 'Minutes in the chair' }]);
+    expect(said(own)).toContainEqual(['Minutes in the chair', '60']);
+  });
+
+  it('reads in the owner’s zone where the request names none, or names one that is no zone', async () => {
+    for (const timezone of [undefined, 'Central Europe']) {
+      const rows = await rowsOf('scheduling.scheduling.materialize', { ...BOOKING, timezone }, [START]);
+      expect(said(rows)).toContainEqual(['Slot start', '06 Jan 2027, 05:00 GMT-8']);
+    }
+  });
+
+  it('shows a form’s answers and what it becomes, a time it carries as a time, and folds only our notes', async () => {
+    const rows = await rowsOf('intake.intake.materialize', { top_tier_kind: 'calendar.event', id: 'reception_s1', title: 'Site visit', start_at: Date.UTC(2027, 0, 6, 13), duration_minutes: 90,
+      timezone: 'Europe/Paris', is_all_day: false, contact_name: 'Ada Lind', metadata: { company: 'Lind & Co', id: 'My own number', reception_form_submission_id: 's1', reception_endpoint_id: 'e1', form_definition_id: 'f1' } },
+    [{ key: 'title', type: 'string', label: 'Title' }]);
+    expect(said(rows)).toEqual([['Title', 'Site visit'], ['It becomes', 'Calendar event'], ['starts', '06 Jan 2027, 14:00 CET'], ['Length', '90 minutes'], ['Time zone', 'Europe/Paris'],
+      ['All day', 'No'], ['contact_name', 'Ada Lind'], ['metadata.company', 'Lind & Co'], ['metadata.id', 'My own number']]);
+    expect(folded(rows)).toEqual(['id', 'metadata.reception_form_submission_id', 'metadata.reception_endpoint_id', 'metadata.form_definition_id']);
+  });
+
+  it('shows who dropped a file, its type and its size', async () => {
+    const rows = await rowsOf('drop.drop.materialize', { top_tier_kind: 'task', id: 'reception_b1', title: 'plan.pdf', metadata: { reception_drop_blob_id: 'b1', reception_endpoint_id: 'e1',
+      reception_filename: 'plan.pdf', reception_mime_type: 'application/pdf', reception_size_bytes: 20_480, reception_visitor_name: 'Ada Lind' } }, [{ key: 'title', type: 'string', label: 'Title' }]);
+    expect(said(rows)).toEqual([['Title', 'plan.pdf'], ['It becomes', 'Task'], ['File type', 'application/pdf'], ['File size', '20 KB'], ['Visitor name', 'Ada Lind']]);
+    expect(folded(rows)).toEqual(['id', 'metadata.reception_drop_blob_id', 'metadata.reception_endpoint_id', 'metadata.reception_filename']);
+  });
+
+  it('⛔ folds nothing an AI wrote, and nothing of the same name in another call', async () => {
+    const rows = await rowsOf('scheduling.scheduling.materialize', BOOKING, [START], { preflight_context: { ai_written_args: ['booking_binding'] } });
+    expect(said(rows)).toContainEqual(['booking_binding', 'oZyDFEWnUVcN']);
+    const other = await mk({ timeZone: 'America/Los_Angeles', resolveArgEditSchema: () => ({ fields: [START] }),
+      getCheckpoint: async () => recipeCheckpoint(BOOKING, { approved_target: { ingredient_slug: 'acme/diary' } }) })(ask({ checkpoint_id: 'cp1' }));
+    expect(folded(other!)).toEqual([]);
+    expect(said(other!)).toContainEqual(['Slot start', '06 Jan 2027, 05:00 GMT-8']);
   });
 });

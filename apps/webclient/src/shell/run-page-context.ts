@@ -9,6 +9,7 @@ import {
   listFromTypedText,
   listSettingChoices,
   recordFieldsSource,
+  recordRefTarget,
   type ServerRecipeListEntry,
   type VariableDefault,
   type RecordOutputSource,
@@ -169,7 +170,12 @@ export const recipePagePrefill = (
     if (!usableKey(key) && !(key === 'id' && (hint?.type === 'record_ref' || binding !== undefined))) return undefined;
     const candidates: Array<{ value: unknown; label: string; platform?: string;
       connection?: { slot: string; name: string; revision: string } }> = [];
-    for (const object of objects) {
+    // A setting can name another pack's records: only the page of one of those fills it.
+    const target = hint?.type === 'record_ref' && typeof hint.entity === 'string' ? recordRefTarget(hint.entity) : null;
+    const elsewhere = target?.owner;
+    const from = elsewhere === undefined ? objects : (context?.objects ?? []).filter(object =>
+      object.owner?.publisher === elsewhere.publisher && object.owner.pack_slug === elsewhere.pack_slug);
+    for (const object of from) {
       if (binding !== undefined && object.kind !== binding.kind) continue;
       const platforms = entry.recipe.metadata?.supported_platforms ?? [];
       const sourcePlatforms = object.apiSource ? [object.apiSource.platform] : object.platforms ?? [];
@@ -187,14 +193,14 @@ export const recipePagePrefill = (
       let value: unknown;
       if (hint?.type === 'record_ref') {
         // The hint's entity and pack namespace are the picker's own contract.
-        if (!object.owner || object.kind !== hint.entity) continue;
+        if (!object.owner || object.kind !== target?.entity) continue;
         const scope = record(hint.entity_filter) ?? {};
         if (!Object.entries(scope).every(([field, expected]) => own(object.values, field) === expected)) continue;
         const slots = Object.values(variables).filter(variable => {
           const other = record(variable);
-          return other?.type === 'record_ref' && other.entity === object.kind;
+          return other?.type === 'record_ref' && other.entity === hint.entity;
         }).length;
-        if (binding !== undefined && (binding.kind !== hint.entity || binding.field !== 'id')) continue;
+        if (binding !== undefined && (binding.kind !== target.entity || binding.field !== 'id')) continue;
         if (binding === undefined && slots > 1 && key !== `${object.kind}_id` && key !== `${object.kind}_ref` && key !== object.kind) continue;
         value = object.id;
       } else if (binding !== undefined) {

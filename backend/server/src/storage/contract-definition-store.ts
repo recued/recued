@@ -91,6 +91,10 @@ export interface MintContractInput {
    *  surface the contract authorizes. An empty/absent axis is a wildcard. */
   scope: ContractScope;
   read_spheres?: import('@recued/contracts').Sphere[];
+  /** D-423 — what the app is told below an email that signs in. Each door that
+   *  makes a contract for a NEW app passes `'ask_first'`; the boot backfill, which
+   *  gives an existing app its row, passes nothing, so that app keeps what it had. */
+  sign_in_mail?: import('@recued/contracts').SignInMailChoice;
   /** Server-derived per-run limits for a door. Not exposed by the generic owner mint RPC. */
   door_execution_policy?: DoorExecutionPolicy;
   /** D-327 — `'contract'`: the agreement is its key's whole authority and
@@ -547,6 +551,9 @@ export interface ContractDefinitionStore {
    *  standing doors and templates are human-editable here). Does NOT touch
    *  lifecycle; the value_shape gate validates the array on write. */
   setReadSpheres(contract_id: string, spheres: readonly import('@recued/contracts').Sphere[] | null): ContractDefinition | null;
+  /** D-423 — what a standing contract's app is told below an email that brings a
+   *  sign-in code or a password link, IN PLACE. `null` for any other row. */
+  setSignInMail(contract_id: string, choice: import('@recued/contracts').SignInMailChoice): ContractDefinition | null;
   setDoorTypes(
     contract_id: string,
     door_types: ReadonlyArray<DoorType>,
@@ -894,6 +901,7 @@ export const createContractDefinitionStore = (
         display_name: input.display_name,
         scope: input.scope,
         ...(input.read_spheres !== undefined ? { read_spheres: [...input.read_spheres] } : {}),
+        ...(input.sign_in_mail !== undefined ? { sign_in_mail: input.sign_in_mail } : {}),
         ...(input.door_execution_policy !== undefined
           ? { door_execution_policy: input.door_execution_policy }
           : {}),
@@ -1067,6 +1075,16 @@ export const createContractDefinitionStore = (
         const updated = { ...def };
         delete (updated as Record<string, unknown>).read_spheres;
         if (spheres !== null) (updated as { read_spheres?: readonly import('@recued/contracts').Sphere[] }).read_spheres = [...new Set(spheres)];
+        store.put(CONTRACT_DEFINITION_SCOPE, [contract_id], updated);
+        return updated;
+      });
+    },
+
+    setSignInMail(contract_id, sign_in_mail) {
+      return withTransaction(() => {
+        const def = read(contract_id);
+        if (!def || !isStandingContractDefinition(def)) return null;
+        const updated: ContractDefinition = { ...def, sign_in_mail };
         store.put(CONTRACT_DEFINITION_SCOPE, [contract_id], updated);
         return updated;
       });

@@ -101,6 +101,17 @@ describe('D-410 slice 3 — a dish is an AI automation only for a recipe that de
     Object.assign(deps, { recipeAiAutomation: (recipe_id: string) => recipe_id === 'front-desk' });
   const balanced = { switched_over: true, grid: { preset: 'balanced' } } as const;
 
+  it('rejects a stale flow review without replacing a newer owner edit', () => {
+    const deps = desk(makeDeps());
+    const { dish } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local' });
+    const paused = { ...balanced, paused: true };
+    updateDish(deps, dish.dish_id, { ai_automation: paused, expected_ai_automation: balanced });
+    expect(() => updateDish(deps, dish.dish_id, {
+      ai_automation: { ...balanced, grid: { preset: 'cautious' } }, expected_ai_automation: balanced,
+    })).toThrow(/settings changed/i);
+    expect(deps.store.get(dish.dish_id)?.ai_automation).toEqual(paused);
+  });
+
   it('a new dish of a declaring recipe starts switched over with no model chosen, so it hands nothing yet (ruling 15)', () => {
     const deps = desk(makeDeps());
     const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk' });
@@ -361,6 +372,17 @@ describe('D-215 slice 5 — dishes.history outlives the dish', () => {
     expect(r9.config).toEqual({ channel: '#ops' });
     // A run that recorded none says so, rather than borrowing the dish's.
     expect(runs.find((r) => r.run_id === 'r10')!.config).toBeNull();
+  });
+
+  it('returns bounded item counts without copying arbitrary audit fields or accepting impossible totals', async () => {
+    const deps = withAudit();
+    const counts = { steps_run: 3, steps_skipped: 0, items_total: 3, items_failed: 3 };
+    const raw = { ...counts, payload: 'private' };
+    await deps.auditLog.append(run({ dish_id: 'dsh_a', run_yield: raw }));
+    await deps.auditLog.append(run({ dish_id: 'dsh_a', run_id: 'r2', run_yield: { ...raw, items_failed: 4 } }));
+    const { runs } = await dishHistory(deps, { dish_id: 'dsh_a' });
+    expect(runs.find(row => row.run_id === 'r1')?.run_yield).toEqual(counts);
+    expect(runs.find(row => row.run_id === 'r2')).not.toHaveProperty('run_yield');
   });
 
   it('newest first, and honours an explicit limit', async () => {

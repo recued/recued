@@ -77,9 +77,13 @@ describe('D-342 what a pursuit says', () => {
   });
   // 2026-11-30 (the owner: "yea build how often, it is a better way for user to see what to expect from model").
   it('says on its page How often Recued brings it up, weekly when unset, and what to expect', () => {
-    expect(pursuitFacts(spanish, 'page').at(-1)).toEqual(['How often', 'Weekly: a step after a week without it', 'settings.how_often']);
+    // 2026-12-16 (D-342 §84) — as the server's scale has it: the fifth day, two weeks, sooner as a date nears.
+    expect(pursuitFacts(spanish, 'page').at(-1)).toEqual(['How often', 'Weekly: a step after two weeks without it, sooner as a date nears',
+      'settings.how_often']);
     expect(pursuitFacts(pursuit('Piano', { settings: { how_often: 'daily' } }), 'page').at(-1))
-      .toEqual(['How often', 'Daily: a step on any morning you have not done it', 'settings.how_often']);
+      .toEqual(['How often', 'Daily: a step after five days without it, sooner as a date nears', 'settings.how_often']);
+    expect(pursuitFacts(pursuit('Taxes', { settings: { how_often: 'monthly' } }), 'page').at(-1)?.[1]).toBe('Monthly: a step after a month without it');
+    expect(pursuitFacts(pursuit('Taxes', { settings: { how_often: 'off' } }), 'page').at(-1)?.[1]).toBe('Off: no steps and no evening question');
     // Not on its line on the Pursuits tab, which stays short.
     expect(pursuitFacts(spanish).map(([name]) => name)).not.toContain('How often');
   });
@@ -102,7 +106,7 @@ describe('D-342 what a pursuit says', () => {
     const schedule = { pursuit_id: 'Learn Spanish', today: '2026-11-10', last_done_on: '2026-11-07', step: { from: '2026-11-14' },
       evening: { from: '2026-11-14', last_on: '2026-11-03' }, milestone: { from: '2027-02-01', once_moved: true as const } };
     expect(pursuitFacts(spanish, 'page', undefined, schedule).slice(-4)).toEqual([
-      ['How often', 'Weekly: a step after a week without it', 'settings.how_often'],
+      ['How often', 'Weekly: a step after two weeks without it, sooner as a date nears', 'settings.how_often'],
       ['Next step', `From ${day('2026-11-14')} · last done ${day('2026-11-07')}`],
       ['Asked in the evening', `From ${day('2026-11-14')} · last done ${day('2026-11-07')}`],
       ['Milestone idea', `Once you do it, or your progress or Where I am moves, from ${day('2027-02-01')}, then at most once a season`],
@@ -129,6 +133,17 @@ describe('D-342 what a pursuit says', () => {
     expect(rows({ milestone: { from: '2027-01-01' } })['Milestone idea']).toBe(`From ${day('2027-01-01')}, then at most once a season`);
     expect(rows({ milestone: { from: today, once_moved: true } })['Milestone idea']).toBe('Once you do it, or your progress or Where I am moves, then at most once a season');
     expect(rows({})).not.toHaveProperty('Milestone idea');
+    // 2026-12-16 (D-342 §84 slice 3; the owner: "wait until a few weeks of sessions are in, or unless user set it manually")
+    //   — a server that says the next waits for a milestone the owner sets or takes; and what one waits for besides the day.
+    expect(rows({ milestone: { from: today, then: 'set' } })['Milestone idea']).toBe('Can come now, then the next once you set or take a milestone');
+    expect(rows({ milestone: { from: '2027-01-01', then: 'set' } })['Milestone idea'])
+      .toBe(`From ${day('2027-01-01')}, then the next once you set or take a milestone`);
+    expect(rows({ milestone: { from: today, waits: 'milestone', then: 'set' } })['Milestone idea']).toBe('None while a milestone is on its path');
+    expect(rows({ milestone: { from: '2027-01-01', waits: 'sessions', then: 'set' } })['Milestone idea'])
+      .toBe('After sessions in three different weeks, or once you set a milestone');
+    expect(rows({ milestone: { from: today, waits: 'set', then: 'set' } })['Milestone idea']).toBe('Once you set or take a milestone');
+    expect(rows({ milestone: { from: today, waits: 'break', then: 'set' } })['Milestone idea']).toBe('After your next session');
+    expect(rows({ milestone: { from: today, waits: 'newer' as never, then: 'set' } })['Milestone idea']).toBe('Not yet');
     // From an older server, none.
     expect(pursuitScheduleRows(undefined)).toEqual([]);
   });
@@ -136,17 +151,38 @@ describe('D-342 what a pursuit says', () => {
   //   or every x day?") — Days of week, beside How often.
   it('says on its page the days it comes up on, when not every day, and a Daily one\'s evenings on them', () => {
     const weekend = pursuit('Long run', { settings: { how_often: 'daily', days: ['sat', 'sun'] } });
-    expect(pursuitFacts(weekend, 'page').at(-1)).toEqual(['How often', 'Daily: a step on any morning you have not done it, only on Sat, Sun', 'settings.how_often']);
+    // 2026-12-16 (D-342 §84) — the days first, and a Daily one's five counted among them, two weeks at most.
+    expect(pursuitFacts(weekend, 'page').at(-1)).toEqual(['How often',
+      'Daily, only on Sat, Sun: a step after five of those days without it, two weeks at most, sooner as a date nears', 'settings.how_often']);
     expect(pursuitFacts(pursuit('Work out', { settings: { days: ['mon', 'tue', 'wed', 'thu', 'fri'] } }), 'page').at(-1)?.[1])
-      .toBe('Weekly: a step after a week without it, only on Mon–Fri');
+      .toBe('Weekly, only on Mon–Fri: a step after two weeks without it, sooner as a date nears');
     // Every day, set or not, says nothing more; nor does a value that is no set of days.
     for (const settings of [{}, { days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] }, { days: null }, { days: ['sat', 'sat'] }]) {
-      expect(pursuitFacts(pursuit('Read', { settings }), 'page').at(-1)?.[1], JSON.stringify(settings)).toBe('Weekly: a step after a week without it');
+      expect(pursuitFacts(pursuit('Read', { settings }), 'page').at(-1)?.[1], JSON.stringify(settings)).toBe('Weekly: a step after two weeks without it, sooner as a date nears');
     }
     // The Facts list leaves them to the Pursuit section.
     const schedule = { pursuit_id: 'Long run', today: '2026-11-10', step: { from: '2026-11-14' }, evening: { every_evening: true as const } };
     expect(Object.fromEntries(pursuitFacts(weekend, 'page', undefined, schedule))['Asked in the evening']).toBe('Every evening on Sat, Sun');
     expect(Object.fromEntries(pursuitScheduleRows(schedule))['Asked in the evening']).toBe('Every evening');
+  });
+  // 2026-12-16 (D-342 §84) — what brings its step sooner, as the server's scale reads it: its own date until Pace judges a
+  //   total, then the pace (a milestone's date still counting), and with the target reached a milestone's date only.
+  it('says on its page what brings a step sooner: a date nearing, or once Pace judges it, being behind', () => {
+    const piano = pursuit('Piano', { settings: { how_often: 'daily' } });
+    const at = (pace?: { state: string }, reached?: true) => pursuitFacts(piano, 'page', undefined, {
+      pursuit_id: 'Piano', today: '2026-11-10', step: { from: '2026-11-14' },
+      ...(pace ? { pace: { unit: 'hours', by: '2026-12-25', days_left: 45, to_go: 28, ...pace } } : {}),
+      ...(reached ? { target_reached: reached } : {}) } as never).find(([name]) => name === 'How often')?.[1];
+    for (const state of ['on_track', 'behind', 'far_behind']) {
+      expect(at({ state }), state).toBe('Daily: a step after five days without it, sooner while behind or as a milestone nears');
+    }
+    // No verdict yet, or one out of date: its own date still counts.
+    for (const state of ['unknown', 'not_current']) expect(at({ state }), state).toBe('Daily: a step after five days without it, sooner as a date nears');
+    expect(at(undefined, true)).toBe('Daily: a step after five days without it, sooner as a milestone nears');
+    // Another pursuit's schedule says nothing of this one's.
+    expect(pursuitFacts(piano, 'page', undefined, { pursuit_id: 'Violin', today: '2026-11-10', step: { from: '2026-11-14' },
+      pace: { unit: 'hours', by: '2026-12-25', days_left: 45, to_go: 28, state: 'behind' } } as never).find(([name]) => name === 'How often')?.[1])
+      .toBe('Daily: a step after five days without it, sooner as a date nears');
   });
   it('sends Days of week only when the owner changed them: Monday first, every day as none, and at least one', () => {
     const draft = pursuitDraft();

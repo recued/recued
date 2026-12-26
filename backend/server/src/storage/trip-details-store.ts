@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { isAssetDate, type TripDetails, type SituationRef } from '@recued/contracts';
+import { isAssetDate, type MailFact, type TripDetails, type SituationRef } from '@recued/contracts';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const key = (ref: SituationRef) => JSON.stringify([ref.collection, ref.id]);
 export const createTripDetailsStore = (db: Database.Database) => {
@@ -34,4 +34,17 @@ export const tripFromSource = (subject: SituationRef, input: unknown): TripDetai
     ...(country ? { destination_country: country } : {}),
     ...(isAssetDate(raw.entry_on) ? { entry_on: raw.entry_on } : {}), ...(isAssetDate(raw.exit_on) ? { exit_on: raw.exit_on } : {}),
     ...(raw.special_entry_status === true ? { special_entry_status: true } : {}) };
+};
+/** What a reservation says of its trip, for the owner's form to start from: saving the form is what names them (P30). A stay
+ * gives its country and both days. A journey gives the day it arrives, since the way home is another reservation. Days as the
+ * sender wrote them, so the day at the place; the newest email first. */
+export const tripAsBooked = (kind: unknown, variables: Readonly<Record<string, unknown>>, facts: readonly Pick<MailFact, 'data'>[]): Pick<TripDetails, 'destination_country' | 'entry_on' | 'exit_on'> => {
+  const written = facts.map(fact => object(fact.data)).reverse();
+  const day = (variable: string, name: string) => [variables[variable], ...written.map(data => data[name])]
+    .map(value => typeof value === 'string' ? value.slice(0, 10) : '').find(isAssetDate);
+  const from = day('starts_at', 'start'); const to = day('ends_at', 'end');
+  if (kind === 'transport') return to ?? from ? { entry_on: (to ?? from)! } : {};
+  if (kind !== 'lodging') return {};
+  const country = written.map(data => data.country).find((code): code is string => typeof code === 'string' && /^[A-Z]{2}$/u.test(code));
+  return { ...(country ? { destination_country: country } : {}), ...(from ? { entry_on: from } : {}), ...(to && (!from || to >= from) ? { exit_on: to } : {}) };
 };

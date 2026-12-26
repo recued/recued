@@ -56,6 +56,7 @@ const day = () => {
       async remove() {},
       stored: () => undefined,
       gone: async () => false,
+      noAlert: () => null,
     } });
   const sources = buildSituationSources({ db, work, reminders: createReminderStore(db), calendars, timeZone: () => 'UTC', now: () => tuesday });
   const query = createSituationQuery({ now: () => tuesday, sources, sourceForCollection: collection => ({ verb_op: 'core.work-entity.read', collection }) });

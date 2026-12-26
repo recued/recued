@@ -483,7 +483,7 @@ describe('a tool switched off for its caller names where it is turned on', () =>
 
   it('the owner’s own turn: their row on the Contracts page', async () => {
     expect(await refused({ ...ctxInternal(), execution_source: { channel: 'chat', actor: 'user_self' } as never })).toBe(
-      "'mail.search' is turned off for you, so it did not run. To use it, turn it on under Self (you) → Ops on the Contracts page.",
+      "'mail.search' is turned off for you, so it did not run. To use it, turn it on under Self (you) → Actions on the Contracts page.",
     );
   });
 

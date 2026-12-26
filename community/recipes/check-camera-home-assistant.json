@@ -1,11 +1,11 @@
 {
   "recipe_id": "check-camera-home-assistant",
-  "version": 2,
+  "version": 3,
   "chat_exposed": true,
   "ttl": 0,
   "metadata": {
     "name": "Home Assistant camera check",
-    "description": "Use “Home Assistant camera check” in Recued. Takes a picture from one camera, asks your AI a yes-or-no question about it, such as whether someone is at the door, and alerts you on yes. Run it yourself, from chat, or on a schedule that waits for a motion sensor. The picture goes to your AI, which can miss things: an extra pair of eyes, not a safety device.",
+    "description": "Use “Home Assistant camera check” in Recued. Takes a picture from one camera, asks your AI a yes-or-no question, such as whether someone is at the door, and alerts you on yes. On a schedule, every five minutes at most, it can look only when a motion sensor saw something since the last look. Your AI gets the picture and can miss things: not a safety device.",
     "author": "recued-core",
     "supported_platforms": [
       "home-assistant"
@@ -39,7 +39,7 @@
       "label": "Motion sensor, for schedules",
       "type": "string",
       "optional": true,
-      "help": "On a schedule, it looks only while this sensor is on, such as binary_sensor.front_door_person. Run any other way, it always looks."
+      "help": "On a schedule, it looks only when this sensor, such as binary_sensor.front_door_person, is on or was on since the last look. Run any other way, it always looks."
     },
     "alert_when": {
       "label": "Alert me",
@@ -365,12 +365,41 @@
       "right": "on"
     },
     {
+      "id": "sensor_changed",
+      "transform": "default",
+      "value": "{{step.sensor_rows.0.last_changed}}",
+      "fallback": ""
+    },
+    {
+      "id": "sensor_changed_before",
+      "transform": "coalesce",
+      "values": [
+        "{{context.recipe.sensor_changed}}",
+        "{{step.sensor_changed}}"
+      ]
+    },
+    {
+      "id": "sensor_moved",
+      "transform": "compare",
+      "left": "{{step.sensor_changed}}",
+      "operator": "not_equal",
+      "right": "{{step.sensor_changed_before}}"
+    },
+    {
+      "id": "sensor_active",
+      "transform": "any",
+      "conditions": [
+        "{{step.sensor_on}} equal true",
+        "{{step.sensor_moved}} equal true"
+      ]
+    },
+    {
       "id": "idle",
       "transform": "all",
       "conditions": [
         "{{step.gated}} equal true",
         "{{step.sensor_found}} equal true",
-        "{{step.sensor_on}} equal false"
+        "{{step.sensor_active}} equal false"
       ]
     },
     {
@@ -589,12 +618,6 @@
       "operator": "is_not_empty"
     },
     {
-      "id": "alert_list",
-      "transform": "join",
-      "array": "{{step.alert_channels}}",
-      "separator": ", "
-    },
-    {
       "id": "alert_unreached",
       "transform": "ternary",
       "if": "{{step.alert_tried}}",
@@ -605,7 +628,7 @@
       "id": "alert_text",
       "transform": "ternary",
       "if": "{{step.alert_reached}}",
-      "then": "Sent to {{step.alert_list}}",
+      "then": "{{step.alert_channels}}",
       "else": "{{step.alert_unreached}}"
     },
     {

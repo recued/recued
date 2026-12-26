@@ -42,6 +42,10 @@ it('authenticates every atomic RPC against the live paired owner and refuses for
       expect(prepared.error).toBeUndefined(); const view = prepared.result as LocalChangeSetInspection;
       expect((await rpc(ws,'local_changes.get',{ change_set_id: view.change_set_id })).result).toEqual(view);
       expect((await rpc(ws,'local_changes.list',{ cursor: '' })).result).toMatchObject({ items: [{ change_set_id: view.change_set_id }],next_cursor: null });
+      expect((await rpc(ws,'preapproval.capabilities',{})).result).toMatchObject({ local_change_history: true });
+      const pending = await rpc(ws,'local_changes.list',{ cursor: '',history: 'needs_review' });
+      expect(pending.result).toMatchObject({ items: [{ change_set_id: view.change_set_id }],next_cursor: null });
+      expect(pending.result).not.toHaveProperty('items.0.review');
       const decided = await rpc(ws,'local_changes.decide',{ change_set_id: view.change_set_id,review_hash: view.review!.review_hash,decision: 'approve' });
       expect(decided).toMatchObject({ result: { status: 'completed',receipts: [{},{},{}] } });
       const reverse = await rpc(ws,'local_changes.prepare_undo',{ change_set_id: view.change_set_id,request_id: randomUUID() });

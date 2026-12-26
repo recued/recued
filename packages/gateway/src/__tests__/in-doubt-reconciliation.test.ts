@@ -14,11 +14,13 @@ import {
   createInDoubtAnswerHandler,
   IN_DOUBT_ASK_OPTIONS,
   IN_DOUBT_HANDLER_KIND,
+  momentInWords,
   raiseInDoubtAsks,
   registerInDoubtHandler,
   type InDoubtAnnotationWriter,
   type InDoubtNotifier,
 } from '../in-doubt-reconciliation.js';
+import { describeCommitOperation } from '../saga-reconciliation.js';
 
 const DISPATCHED_AT = Date.parse('2026-05-22T17:24:30.123Z');
 const ANSWERED_AT = Date.parse('2026-05-22T17:25:10.456Z');
@@ -74,23 +76,20 @@ describe('buildInDoubtAsk', () => {
     });
 
     const ask = buildInDoubtAsk(c);
-    const dispatchedIso = new Date(c.dispatched_at).toISOString();
-    const renderedMessage = `${ask.message.title ?? ''} ${ask.message.text}`;
 
-    expect(ask.message.title).toEqual(expect.any(String));
-    expect(renderedMessage).toContain(c.tool);
-    expect(renderedMessage).toContain(c.ingredient);
-    expect(renderedMessage).toContain(dispatchedIso);
-    expect(dispatchedIso).toMatch(
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
-    );
+    // Without a name the question has the call's own id, once.
+    expect(ask.message).toEqual({ title: 'Unconfirmed action',
+      text: `Recued started “calendar.events.insert” on ${momentInWords(DISPATCHED_AT)} and cannot tell whether it went through. `
+        + 'Did it? Recued does not do it again by itself.' });
 
     expect(ask.options).toBe(IN_DOUBT_ASK_OPTIONS);
     expect(ask.options).toEqual([
-      { id: 'sent', label: 'Sent' },
-      { id: 'retry', label: 'No — retry' },
-      { id: 'skip', label: 'Skip' },
+      { id: 'sent', label: 'It went through' },
+      { id: 'retry', label: 'It did not' },
+      { id: 'skip', label: 'I don’t know' },
     ]);
+    // 2026-12-25 — no answer starts anything (I-2), so none of them may promise it: "No — retry" did.
+    expect(ask.options.map(({ label }) => label).join(' ')).not.toMatch(/retry|again|send|sent/iu);
 
     expect(ask.handler).toEqual({
       kind: IN_DOUBT_HANDLER_KIND,
@@ -103,6 +102,24 @@ describe('buildInDoubtAsk', () => {
     expect(JSON.parse(JSON.stringify(ask.handler.payload))).toEqual(
       ask.handler.payload,
     );
+  });
+});
+
+// 2026-12-25 — "Recued dispatched “mail-send” (mail-send) at 2026-12-25T20:29:11.133Z, then crashed before the outcome could be
+// confirmed. Did it complete?" reached the owner's phone after an email whose mail server was off.
+describe('the question, in words', () => {
+  it('names the action as its owner knows it and the moment as a person writes it', () => {
+    const c = commit({ ingredient: 'mail-send', tool: 'mail-send', dispatched_at: Date.UTC(2026, 11, 25, 20, 29, 11, 133) });
+    const named = buildInDoubtAsk(c, row => describeCommitOperation(row, () => ({ slug: 'mail-send', name: 'Send mail' }) as never));
+    expect(named.message.text).toBe('Recued started “Send mail” on 25 December 2026 at 20:29 UTC and cannot tell whether it went through. '
+      + 'Did it? Recued does not do it again by itself.');
+    expect(`${named.message.title ?? ''} ${named.message.text}`).not.toMatch(/dispatch|crash|mail-send|\dT\d|outcome/iu);
+  });
+
+  it('a manifest that has only the id for a name leaves the id, said once', () => {
+    const c = commit({ ingredient: 'mail-send', tool: 'mail-send' });
+    const said = buildInDoubtAsk(c, row => describeCommitOperation(row, () => ({ slug: 'mail-send', name: 'mail-send' }) as never));
+    expect(said.message.text.match(/mail-send/gu)).toHaveLength(1);
   });
 });
 

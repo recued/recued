@@ -12,6 +12,7 @@
 
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { RunNeed } from '@recued/contracts';
 import type { NotificationMessage } from '@recued/notification';
 
 import { createScheduleStore } from '../schedule-store.js';
@@ -54,13 +55,14 @@ type Outcome =
   | { ok: true }
   | { ok: false; code?: string }
   | { held: true }
-  | { refusal: { items: number; failed: number; mail_paused?: number } };
+  | { refusal: { items: number; failed: number; mail_paused?: number; files_unsaved?: number }; needs?: readonly RunNeed[] };
 
 /** Fires `outcomes.length` consecutive cron minutes, feeding one outcome each,
  *  and returns every notice the scheduler handed out. */
 const drive = async (
   outcomes: readonly Outcome[],
   threshold = 5,
+  executeDeps: ExecuteHandlerDeps = deps,
 ): Promise<{ notices: NotificationMessage[]; fires: number }> => {
   const notices: NotificationMessage[] = [];
   let i = 0;
@@ -68,7 +70,7 @@ const drive = async (
   let nowMs = START;
   const sched = createScheduler({
     store,
-    executeDeps: deps,
+    executeDeps,
     now: () => nowMs,
     failureThreshold: threshold,
     onAutomationFailure: (notice) => { notices.push(notice); },
@@ -85,6 +87,7 @@ const drive = async (
         return {
           success: true, errors: [],
           steps: [{ id: 'a', type: 'op', skipped: false, duration_ms: 1, error: null, foreach: outcome.refusal }],
+          ...(outcome.needs !== undefined ? { run_needs: outcome.needs } : {}),
         };
       }
       if (outcome.ok) return { success: true, steps: [], errors: [] };
@@ -181,6 +184,17 @@ describe('D-268 cron failure reporting', () => {
     expect(after.enabled).toBe(true);
   });
 
+  // 2026-12-24 — the server names what a loop's items needed, so this notice says how to fix it as a failed run's does.
+  it('a total refusal says how to fix what its items needed', async () => {
+    const { notices } = await drive([{ refusal: { items: 2, failed: 2 }, needs: [{
+      kind: 'switch', step_id: 'a', ingredient_id: 'opencode', operation_id: 'opencode.task',
+      pack_slug: 'opencode-pack', label: 'OpenCode', went_on: true,
+    }] }]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.text).toContain('OpenCode runs a program on your server that is switched off for you: turn it on');
+    expect(notices[0]!.link_url).toBe('#packs/opencode-pack');
+  });
+
   it('a partial refusal is an ordinary success and resets the counter', async () => {
     await drive([
       { ok: false, code: 'NETWORK_ERROR' },
@@ -199,6 +213,40 @@ describe('D-268 cron failure reporting', () => {
       enabled: true, consecutive_failures: 1, last_status: 'skipped',
       last_error: expect.stringContaining('paused for the recipients in Contacts'),
     });
+  });
+
+  // D-348 §8.7, ruled 2026-12-20 — the owner, of an automated save that kept some files and not others: tell them,
+  // and keep it running. Each such run is told of; none moves the counter.
+  it('a run that left some files unsaved tells the owner each time and never counts toward stopping', async () => {
+    const partial = { refusal: { items: 3, failed: 1, files_unsaved: 1 } };
+    const { notices } = await drive([{ ok: false, code: 'NETWORK_ERROR' }, partial, partial], 2);
+    expect(titles(notices)).toEqual([
+      'pub/renewal-notice failed',
+      'pub/renewal-notice did not save every file',
+      'pub/renewal-notice did not save every file',
+    ]);
+    expect(notices[1]!.text).toBe('One file could not be saved. The run says which and why. The automation keeps running.');
+    expect(store.get('s1')).toMatchObject({ enabled: true, consecutive_failures: 0, last_status: 'success' });
+  });
+
+  it('a file loop that saved none is a total refusal, told as a failure and not twice', async () => {
+    const { notices } = await drive([{ refusal: { items: 2, failed: 2, files_unsaved: 2 } }]);
+    expect(titles(notices)).toEqual(['pub/renewal-notice failed']);
+    expect(store.get('s1')!.consecutive_failures).toBe(1);
+  });
+
+  // The owner, of notices titled with a recipe id, 2026-12-21: "fix it".
+  it('names the automation as the app does', async () => {
+    const named = {
+      ...deps,
+      recipeStore: {
+        get: (id: string) => ({ recipe_id: id, version: 1, steps: [], metadata: { name: 'Renewal notice' } }),
+        size: () => 1,
+      },
+    } as unknown as ExecuteHandlerDeps;
+    const { notices } = await drive([{ ok: false, code: 'NETWORK_ERROR' }, { refusal: { items: 3, failed: 1, files_unsaved: 1 } }],
+      5, named);
+    expect(titles(notices)).toEqual(['Renewal notice failed', 'Renewal notice did not save every file']);
   });
 
   it('a successful run clears an episode silently', async () => {

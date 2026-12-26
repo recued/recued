@@ -45,6 +45,7 @@
     { "path": "../../packages/storage-gate" },
     { "path": "../../packages/transforms" },
     { "path": "../../packages/transport" },
+    { "path": "../../packages/ui-shared" },
     { "path": "../../packages/warehouse-events" }
   ]
 }

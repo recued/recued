@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '../date-time.js';
 import { fileSourceOAuthProvider } from '@recued/contracts';
 /** D-125 P7.1 — Settings → Connections page renderer.
  *
@@ -51,11 +52,13 @@ import { renderActionLabel } from '../icon-render.js';
 import { textInput, select as selectField, fieldHint } from '../primitives/field.js';
 import { inlineError, inlineHint, inlineOk } from '../primitives/message.js';
 import { emptyHint } from '../primitives/empty-hint.js';
+import { renderTakenConnectionName } from './taken-name.js';
 import {
   CONNECTION_KIND_CHOICES,
   CONNECTION_SUBTYPE_CHOICES,
   CONNECTION_NAME_REGEX,
   collectHeaderRows,
+  isNamedListField,
   nameKeyForListField,
   collectMatchPatternRows,
   matchPatternRowsToPatterns,
@@ -69,6 +72,7 @@ import {
   type ConnectionSchema,
   type HeaderRow,
   type MatchPatternRow,
+  type NamedListFieldType,
 } from '../connection-schemas/index.js';
 import {
   type ConnectionsPageState,
@@ -91,7 +95,7 @@ import {
   connectionRemovalSentence,
 } from '../connection-removal.js';
 import type { ConnectionsDeleteEffects } from './state.js';
-import { mcpPackBadge, type McpPackBadge, type McpPackStatusView } from './mcp-pack.js';
+import { MCP_PROGRAM_DOWNLOAD_NOTE, mcpPackBadge, type McpPackBadge, type McpPackStatusView } from './mcp-pack.js';
 import type { McpPackRecipeUse, McpPackToolChange } from '@recued/contracts';
 import type { McpPackReviewState } from './state.js';
 import {
@@ -159,7 +163,7 @@ const AUTH_LABELS: Record<ConnectionAuthType, string> = {
   none: 'No authentication', bearer: 'Bearer token', basic: 'Username and password', header: 'API key in headers',
   query: 'API key in URL', oauth2_refresh: 'Recued direct OAuth', managed_oauth: 'OAuth broker (Nango)',
   oauth2_client_credentials: 'OAuth app credentials', atproto_session: 'AT Protocol app password',
-  request_signature: 'Signed requests', body_field: 'Credentials in request body',
+  request_signature: 'Signed requests', body_field: 'Credentials in request body', env: 'Keys given to the program',
 };
 /** The sign-in methods a new API connection offers first, in the order an
  *  owner weighs them: Recued signs in itself, a broker does, or a key. */
@@ -517,7 +521,7 @@ const renderMcpPackRecipeUses = (uses: McpPackRecipeUse[]): string => {
     }).join('');
     const schedules = use.schedules.map(schedule => {
       const when = schedule.run_at === undefined
-        ? schedule.cron_expression : new Date(schedule.run_at).toLocaleString();
+        ? schedule.cron_expression : formatClientDateTime(schedule.run_at);
       return `<li>Schedule <code>${e(schedule.schedule_id)}</code> · ${schedule.enabled ? 'Enabled' : 'Paused'}${when ? ` · ${e(when)}` : ''}</li>`;
     }).join('');
     return `<li><strong>${e(use.name)}</strong><ul>${steps}${schedules}</ul></li>`;
@@ -561,20 +565,21 @@ const renderMcpPackToolChange = (change: McpPackToolChange, replacement: string 
  *  ⛔ A failed probe renders the ERROR, never an empty list — zero rows reads as
  *  "this server has no tools", and an owner could Save that believing they had
  *  reviewed something. */
-const renderMcpPackReview = (review: McpPackReviewState | null): string => {
+const renderMcpPackReview = (review: McpPackReviewState | null, connections: readonly ConnectionView[]): string => {
   if (review === null) return '';
   const conn = e(review.connection.name);
   const head = `<h3 class="connections-review-title" tabindex="-1" data-mcp-pack-review-heading="">Tools published by “${conn}”</h3>`;
   if (review.loading) {
+    const startsProgram = connections.some(({ kind, name, subtype }) => kind === 'mcp' && name === review.connection.name && subtype === 'stdio');
     return `<section class="connections-review" data-mcp-pack-review="${conn}">${head}
-      <p class="connections-review-note" role="status">Asking the server what it offers…</p>
-      <button type="button" data-action="connections-mcp-pack-cancel">Cancel</button></section>`;
+      <p class="connections-review-note" role="status">Asking the server what it offers…${startsProgram ? ` ${e(MCP_PROGRAM_DOWNLOAD_NOTE)}` : ''}</p>
+      <button type="button" class="rx-btn rx-btn-outline rx-btn-sm" data-action="connections-mcp-pack-cancel">Cancel</button></section>`;
   }
   if (review.error !== null) {
     return `<section class="connections-review" data-mcp-pack-review="${conn}" data-review-state="error">${head}
       <p class="connections-review-error">${e(review.error)}</p>
-      <button type="button" data-action="connections-mcp-pack-review" data-kind="mcp" data-name="${conn}">Try again</button>
-      <button type="button" data-action="connections-mcp-pack-cancel">Cancel</button>
+      <button type="button" class="rx-btn rx-btn-outline rx-btn-sm" data-action="connections-mcp-pack-review" data-kind="mcp" data-name="${conn}">Try again</button>
+      <button type="button" class="rx-btn rx-btn-outline rx-btn-sm" data-action="connections-mcp-pack-cancel">Cancel</button>
     </section>`;
   }
   const view = review.view;
@@ -606,7 +611,7 @@ const renderMcpPackReview = (review: McpPackReviewState | null): string => {
   }).join('');
   const save = view.rows.length === 0
     ? ''
-    : `<button type="button" class="connections-review-save" data-action="connections-mcp-pack-save"
+    : `<button type="button" class="rx-btn rx-btn-primary rx-btn-sm connections-review-save" data-action="connections-mcp-pack-save"
         data-kind="mcp" data-name="${conn}"${review.saving ? ' disabled' : ''}>${review.saving ? 'Installing…' : 'Install pack'}</button>`;
   const installScope = view.rows.length === 0
     ? ''
@@ -620,14 +625,14 @@ const renderMcpPackReview = (review: McpPackReviewState | null): string => {
       </section>` : ''}
       ${unresolved.length > 0 ? `<section class="connections-review-changes">
         <h4>Recipe steps to repair</h4>
-        <p>These steps still call operations removed from the installed pack.</p>
+        <p>These steps still call actions removed from the installed pack.</p>
         ${renderMcpPackRecipeUses(unresolved)}
       </section>` : ''}
       <p class="connections-review-summary">${e(view.summary)}</p>
       <ul class="connections-review-list">${rows}</ul>
       ${installScope}
       ${save}
-      <button type="button" data-action="connections-mcp-pack-cancel">Cancel</button>
+      <button type="button" class="rx-btn rx-btn-outline rx-btn-sm" data-action="connections-mcp-pack-cancel">Cancel</button>
     </section>
   `;
 };
@@ -806,6 +811,7 @@ const renderRecentProbe = (
           query: 'A key in the web address',
           request_signature: 'A pair of signing keys',
           body_field: 'A key sent with the request',
+          env: 'A key given to the program',
           oauth2_refresh: 'An OAuth refresh key',
           oauth2_client_credentials: 'An OAuth app key',
           atproto_session: 'AT Protocol app password',
@@ -824,7 +830,7 @@ const renderRecentProbe = (
   const httpStatus = p.last_error?.match(/^http_status_(\d{3})$/)?.[1];
   const tone = httpStatus || p.last_error && p.status === 'ok' ? 'warn' : p.status === 'ok' ? 'ok' : p.status === 'unknown' ? 'hint' : 'warn';
   const detail = httpStatus ? `Service responded with HTTP ${httpStatus}. Access was not verified.`
-    : p.last_error === 'body_field_auth_not_probeable' ? 'This check cannot test credentials sent in a request body. Verify them through a protected operation.'
+    : p.last_error === 'body_field_auth_not_probeable' ? 'This check cannot test credentials sent in a request body. Verify them through a protected action.'
     : p.last_error === 'managed_oauth_permissions_unverified' ? 'The broker reached the service. Vendor permissions remain unverified; test a protected resource.'
     : p.kind === 'api' && p.status === 'ok' ? 'The service responded. This does not confirm every permission or access to your data.'
     : p.status === 'auth_failed' ? 'The service denied access. Review the saved sign-in and vendor permissions.'
@@ -1587,6 +1593,13 @@ const resolveSelectOptions = (
  *  host's delegated input listener syncs them like every other field; Remove is
  *  a `data-action`. `position` is the 1-based display order; `total` gates the
  *  Remove button so the last row can't be removed (one row always stays). */
+/** What one row of each list is called, and an example of its name. */
+const NAMED_LIST_WORDS: Record<NamedListFieldType, { noun: string; title: string; example: string }> = {
+  'header-list': { noun: 'header', title: 'Header', example: 'X-API-Key' },
+  'body-field-list': { noun: 'field', title: 'Field', example: 'access_token' },
+  'env-list': { noun: 'key', title: 'Key', example: 'GITHUB_TOKEN' },
+};
+
 const renderHeaderRow = (
   baseKey: string,
   row: HeaderRow,
@@ -1594,24 +1607,23 @@ const renderHeaderRow = (
   total: number,
   saving: boolean,
   credentialRejected = false,
-  // ⚠ The two list fields differ ONLY here. Threading the field type rather
+  // ⚠ The list fields differ ONLY here. Threading the field type rather
   // than duplicating the renderer keeps the remove-button wiring, the
   // credential-rejection focus target and the password masking identical for
-  // both — three behaviours a copy would have to re-earn.
-  listType: 'header-list' | 'body-field-list' = 'header-list',
+  // all of them — three behaviours a copy would have to re-earn.
+  listType: NamedListFieldType = 'header-list',
 ): string => {
-  const isBody = listType === 'body-field-list';
-  const noun = isBody ? 'field' : 'header';
+  const { noun, title, example } = NAMED_LIST_WORDS[listType];
   const nameKey = `${baseKey}.${row.index}.${nameKeyForListField(listType)}`;
   const valueKey = `${baseKey}.${row.index}.value`;
   const nameInput = textInput({
     id: fieldId(nameKey),
     type: 'text',
     value: row.name,
-    placeholder: isBody ? 'access_token' : 'X-API-Key',
+    placeholder: example,
     spellcheck: false,
     disabled: saving,
-    ariaLabel: `${isBody ? 'Field' : 'Header'} ${position} name`,
+    ariaLabel: `${title} ${position} name`,
     ariaInvalid: credentialRejected,
     ariaErrormessage: credentialRejected
       ? 'connections-credential-correction-message'
@@ -1626,7 +1638,7 @@ const renderHeaderRow = (
     autocomplete: 'off',
     spellcheck: false,
     disabled: saving,
-    ariaLabel: `${isBody ? 'Field' : 'Header'} ${position} value`,
+    ariaLabel: `${title} ${position} value`,
     ariaInvalid: credentialRejected,
     ariaErrormessage: credentialRejected
       ? 'connections-credential-correction-message'
@@ -1663,7 +1675,7 @@ const renderHeaderList = (
   saving: boolean,
   credentialRejected = false,
 ): string => {
-  const listType = field.type === 'body-field-list' ? 'body-field-list' : 'header-list';
+  const listType = isNamedListField(field.type) ? field.type : 'header-list';
   const collected = collectHeaderRows(values, field.key, nameKeyForListField(listType));
   const rows: HeaderRow[] =
     collected.length > 0 ? collected : [{ index: 0, header_name: '', name: '', value: '' }];
@@ -1679,7 +1691,7 @@ const renderHeaderList = (
     ))
     .join('');
   const addBtn = button({
-    label: listType === 'body-field-list' ? '+ Add field' : '+ Add header',
+    label: `+ Add ${NAMED_LIST_WORDS[listType].noun}`,
     action: 'connections-add-header',
     size: 'sm',
     variant: 'secondary',
@@ -1830,7 +1842,7 @@ const renderField = (
   // A `header-list` renders its own repeatable-rows block, not the standard
   // single label+control wrapper.
   const credentialRejected = credentialCorrectionFieldKeys.includes(field.key);
-  if (field.type === 'header-list' || field.type === 'body-field-list') {
+  if (isNamedListField(field.type)) {
     return renderHeaderList(field, values, locked, credentialRejected);
   }
   // A `match-pattern-list` (D-192 M4c-UI) likewise renders its own repeatable
@@ -2113,9 +2125,9 @@ export const connectionFormValidationIssue = (
     // one complete row is required unless the field is optional. UX only — the
     // server re-validates the shape (+ cap + proto-guard) via
     // `validateHeaderAuthEntries`, so this never diverges from that authority.
-    if (field.type === 'header-list' || field.type === 'body-field-list') {
+    if (isNamedListField(field.type)) {
       const nameKey = nameKeyForListField(field.type);
-      const noun = field.type === 'body-field-list' ? 'field' : 'header';
+      const { noun } = NAMED_LIST_WORDS[field.type];
       let complete = 0;
       for (const row of collectHeaderRows(values, field.key, nameKey)) {
         const hasName = row.name.trim().length > 0;
@@ -2593,6 +2605,17 @@ const renderLoopbackNameSwitch = (dialog: ConnectionsDialogState): string => {
   </p>`;
 };
 
+/** Why the address above is app.recued.com's while the owner is at localhost
+ *  (`oauthCallbackHandedBack`), and what passes through that page. */
+const renderCallbackHandedBack = (dialog: ConnectionsDialogState): string => {
+  if (dialog.oauthCallbackHandedBack !== true || dialog.vendor === null) return '';
+  const name = vendorDisplayName(dialog.vendor, getVendorProvider(dialog.vendor));
+  return `<p class="connections-oauth-callback-alt" data-oauth-callback-handed-back>
+    For a real account, ${e(name)} sends the sign-in only to an <code>https</code> address, not to <code>localhost</code>.
+    So it comes back through a page at app.recued.com, which hands it to this window. Your secret and your tokens never go there.
+  </p>`;
+};
+
 /** The vendor form's own way in WITHOUT a redirect URL, named as its option
  *  and its field read on screen: any `auth.type` option other than the OAuth
  *  sign-in. HubSpot's Service Key today; null where sign-in is the only way. */
@@ -2806,6 +2829,7 @@ const renderVendorOAuth = (dialog: ConnectionsDialogState): string => {
           })}
         </div>
         ${renderLoopbackNameSwitch(dialog)}
+        ${renderCallbackHandedBack(dialog)}
         ${dialog.oauthCallbackAlternateUrl !== undefined
           ? `<p class="connections-oauth-callback-alt">⚠ This URL belongs to the address you are on right now (<code>${e(new URL(dialog.oauthCallbackUrl ?? OAUTH_CLOUD_CALLBACK_URL).origin)}</code>). If you also open Recued at <code>${e(new URL(dialog.oauthCallbackAlternateUrl).origin)}</code>, add <code>${e(dialog.oauthCallbackAlternateUrl)}</code> too ${'—'} <strong>you cannot get one from the other by swapping the domain</strong>, because the paths are different as well. Providers accept several redirect URLs, so adding both is the safe move.</p>`
           : ''}
@@ -2863,7 +2887,9 @@ const renderVendorConsentDisclosure = (dialog: ConnectionsDialogState): string =
     `;
   }
 
-  const requestedScopes = provider.oauth.scopes
+  // What the form asks for: the scopes a pack brought or the owner typed. Blank, the server asks for the service's own.
+  const entered = (dialog.values['auth.scopes'] ?? '').trim().split(/\s+/u).filter(Boolean);
+  const requestedScopes = (entered.length > 0 ? entered : provider.oauth.scopes)
     .map((scope) => `<li><code>${e(scope)}</code></li>`)
     .join('');
   const hasToken = (dialog.values['auth.refresh_token'] ?? '').trim().length > 0;
@@ -2964,6 +2990,7 @@ const renderConnectionSetupGuideHandoff = (
         <strong>Register Recued's exact callback URL</strong>
         <p>Paste this as an allowed redirect or callback URI, exactly as shown ${'—'} do not add a trailing slash.</p>
         ${renderLoopbackNameSwitch(dialog)}
+        ${renderCallbackHandedBack(dialog)}
         <div class="connections-setup-guide-copy-value">
           <code id="connection-setup-guide-callback">${e(dialog.oauthCallbackUrl ?? OAUTH_CLOUD_CALLBACK_URL)}</code>
           ${button({
@@ -3017,7 +3044,7 @@ const renderConnectionSetupGuide = (
   dialog: ConnectionsDialogState,
   schema: ConnectionSchema,
 ): string => {
-  if (schema.kind !== 'api' || dialog.values['auth.type'] === 'managed_oauth') return '';
+  if (schema.kind !== 'api' || ['managed_oauth', 'none'].includes(dialog.values['auth.type'] ?? '')) return '';
   const state = dialog.setupGuide;
   const titleId = 'connection-setup-guide-title';
   const panelAttrs = `data-connection-guide-panel tabindex="-1" aria-labelledby="${titleId}"`;
@@ -3354,10 +3381,19 @@ const renderCredentialRotation = (
     : replacing
       ? 'Replacement ready to verify'
       : 'Current credentials stay active';
-  const detail = replacing
-    ? 'Recued will verify this complete replacement with the provider before switching. If verification fails, nothing in this connection changes.'
-    : 'Leave credential fields blank to keep the current credentials. To rotate them, enter a complete replacement; Recued verifies it before switching.'
-      + (signInAgain ? ' To sign in again or change how it signs in, use Manage authentication.' : '');
+  // D-418: a program can hold several keys, and the owner enters the ones that change.
+  const savedKeys = dialog.values.saved_env_names;
+  const copy = savedKeys !== undefined
+    ? {
+        replacing: 'Recued starts the program with the new keys before switching. Keys you did not enter stay as they are. If the program does not start, nothing in this connection changes.',
+        current: `Saved for this program: ${savedKeys}. Leave the list empty to keep them. To change one, enter its name and the new key.`,
+      }
+    : {
+        replacing: 'Recued will verify this complete replacement with the provider before switching. If verification fails, nothing in this connection changes.',
+        current: 'Leave credential fields blank to keep the current credentials. To rotate them, enter a complete replacement; Recued verifies it before switching.'
+          + (signInAgain ? ' To sign in again or change how it signs in, use Manage authentication.' : ''),
+      };
+  const detail = replacing ? copy.replacing : copy.current;
   return `
     <section class="connections-credential-rotation" data-credential-rotation="${replacing ? 'replacement' : 'current'}" role="status">
       <strong>${e(title)}</strong>
@@ -3599,6 +3635,24 @@ const renderMcpSetupFile = (dialog: ConnectionsDialogState): string => {
   `;
 };
 
+/** The form in the words of the pack that opened it, when the vendor's is written for another of its services: a person
+ *  who connects YouTube read "Add Google Drive" and "Enable the Google Drive API" (2026-12-24). */
+const withPackWords = (schema: ConnectionSchema, dialog: ConnectionsDialogState): ConnectionSchema => {
+  if (dialog.mode !== 'create' || dialog.vendor === null || dialog.packService === undefined) return schema;
+  const { pack_name, api_base } = dialog.packService;
+  const words = resolveVendorSchema(dialog.vendor)?.wordsForPack?.(pack_name, api_base);
+  return words === undefined ? schema : {
+    ...schema,
+    label: `${vendorDisplayName(dialog.vendor, getVendorProvider(dialog.vendor))} for ${pack_name}`,
+    description: words.description,
+    fields: schema.fields.map((field) => ({
+      ...field,
+      ...(words.help[field.key] !== undefined ? { help: words.help[field.key]! } : {}),
+      ...(field.key === 'display_name' ? { placeholder: pack_name } : {}),
+    })),
+  };
+};
+
 const renderForm = (
   dialog: ConnectionsDialogState,
   dynamicOptions: Record<string, readonly string[]> | undefined,
@@ -3620,6 +3674,7 @@ const renderForm = (
     );
   }
   if (dialog.authenticationSwitch) schema = withAuthenticationSwitchSchema(schema);
+  schema = withPackWords(schema, dialog);
   const validationIssue = connectionFormValidationIssue(
     schema,
     dialog.values,
@@ -3705,12 +3760,20 @@ const renderForm = (
   const renderAuthMethodChoice = (field: ConnectionField): string => {
     const { options } = resolveSelectOptions(field, dynamicOptions);
     const current = dialog.values['auth.type'] || options[0] || '';
+    const title = '<span class="connections-auth-method-title" id="connections-auth-method-title">How it signs in</span>';
+    // Never one of the options: a pack whose service takes no sign-in opens the form this way.
+    if (current === 'none') {
+      return `<div class="connections-field-row connections-auth-method" data-field-key="auth.type" role="group" aria-labelledby="connections-auth-method-title">
+      ${title}
+      <p class="connections-auth-method-none">This service needs no sign-in.</p>
+    </div>`;
+    }
     const cards = AUTH_METHOD_CARDS.filter(card => options.includes(card.type) && (card.type !== 'managed_oauth' || managedOAuthAvailable));
     const others = options.filter(option => !cards.some(card => card.type === option));
     const locked = dialog.saving || dialog.oauthInFlight;
     const otherChosen = others.includes(current);
     return `<div class="connections-field-row connections-auth-method" data-field-key="auth.type" role="group" aria-labelledby="connections-auth-method-title">
-      <span class="connections-auth-method-title" id="connections-auth-method-title">How it signs in</span>
+      ${title}
       <div class="connections-auth-method-cards">${cards.map(card => `<button type="button" class="connections-auth-method-card" data-action="connections-choose-auth" data-auth-type="${e(card.type)}" aria-pressed="${current === card.type}"${locked ? ' disabled' : ''}>
         <strong>${e(card.title)}</strong><span>${e(card.description)}</span></button>`).join('')}</div>
       ${others.length ? `<label class="connections-auth-method-other" for="${e(fieldId(field.key))}"><span>Other ways to sign in</span>${selectField({
@@ -3873,6 +3936,8 @@ const renderForm = (
         : ''}
       ${/* In a switch or an edit, what is still missing is said beside the button it holds back. */
         dialog.authenticationSwitch || editingApi ? `<div class="connections-form-status">${validation}</div>` : ''}
+      ${dialog.saving && dialog.mode === 'create' && kind === 'mcp' && dialog.subtype === 'stdio'
+        ? `<p class="rx-msg rx-msg-hint" role="status">Starting the server. ${e(MCP_PROGRAM_DOWNLOAD_NOTE)}</p>` : ''}
       <div class="connections-dialog-footer">
       <p class="connections-form-draft-protection" data-connection-draft-protection>
         Changes stay in this tab until you save, and Recued asks before you leave.
@@ -3950,8 +4015,9 @@ const renderDialog = (props: ConnectionsPageProps): string => {
   } else if (d.stage === 'form') body = renderForm(d, props.dynamicOptions, props.managedOAuthAvailable);
   // `data-dialog-mode` lets the page around a new connection's setup step back
   // (the Connections route hides its Advanced tools while one is being added).
+  // A question about its name is answered before anything else in it.
   return `
-    <div class="connections-dialog" role="dialog" aria-label="Connection enrollment" data-dialog-mode="${d.mode}">
+    <div class="connections-dialog" role="dialog" aria-label="Connection enrollment" data-dialog-mode="${d.mode}"${d.takenName ? ' inert' : ''}>
       ${body}
     </div>
   `;
@@ -4078,7 +4144,8 @@ export const renderConnectionsPage = (props: ConnectionsPageProps): string => {
       ${renderPostSafeStopProfileHandoff(props)}
       ${dialogOpen ? renderDialog(props) : renderListView(props)}
       ${dialogOpen ? '' : renderDeleteConfirm(props)}
-      ${dialogOpen ? '' : renderMcpPackReview(props.mcpPackReview)}
+      ${props.dialog.takenName ? renderTakenConnectionName(props.dialog.takenName, summaryFor(props.dialog.takenName.existing)) : ''}
+      ${dialogOpen ? '' : renderMcpPackReview(props.mcpPackReview, props.connections)}
     </div>
   `;
 };
@@ -4578,6 +4645,7 @@ ${REFERENCE_PROVENANCE_STYLES}
 /* A new API connection's sign-in method: three cards, then every other way. */
 .connections-field-row.connections-auth-method { gap: 8px; }
 .connections-auth-method-title { font-size: 12px; font-weight: 500; }
+.connections-auth-method-none { margin: 0; font-size: 13px; }
 .connections-auth-method-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));

@@ -19,6 +19,8 @@ import {
   isRecordsExecutionBinding,
   validateApprovalLinkConfig,
   resolveServerTimeZone,
+  customerDayText,
+  exactAmountText,
   type ApprovalLinkConfig,
   type IngredientManifest,
   type QuoteSignoffPrepareInput,
@@ -61,11 +63,13 @@ const INVOICES = { publisher: 'recued-core', pack_slug: 'invoice-book' };
  *  its schema is checked: invoice-book 5 is 4 with `record-payment` pinned at v6 (the
  *  26.10.12 cut), and quote-pipeline 3 is 2 with `show-quote-quote-pipeline` pinned at v2
  *  and `record-outcome` at v4 (the 26.10.20 cut). quote-pipeline 4 is 3 with its recipes
- *  re-pinned for each stop's reason (the 26.10.22 cut). An owner who has not updated the
- *  pack yet keeps working. */
+ *  re-pinned for each stop's reason (the 26.10.22 cut), and 5 is 4 with its recipes and
+ *  words changed since (the 26.12.26 cut). invoice-book 10 is 9 with its
+ *  billing recipes re-pinned and its migrations moved into 10 (after the 26.12.14 cut).
+ *  An owner who has not updated the pack yet keeps working. */
 export const QUOTE_SIGNOFF_PACK_VERSIONS: Readonly<Record<string, readonly number[]>> = {
-  'quote-pipeline': [2, 3, 4],
-  'invoice-book': [4, 5, 6, 7, 8, 9],
+  'quote-pipeline': [2, 3, 4, 5],
+  'invoice-book': [4, 5, 6, 7, 8, 9, 10],
 };
 const TABLE = 'quote_signoffs';
 const BALANCES = 'quote_signoff_balance_invoices';
@@ -80,6 +84,9 @@ export class QuoteSignoffError extends Error {
 interface Plan {
   /** Stored with the plan digest so future renderers cannot restate an offer. */
   customer_preview?: string;
+  /** What the owner's yes does, stored the same way: a waiting approval is held to these words. Absent on an offer made
+   *  before 2026-12-24, whose words are `earlierReleaseText`. */
+  release_text?: string;
   display_name: string;
   scope: string;
   task_title: string;
@@ -330,9 +337,10 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
   // One formatter per time zone: building an Intl.DateTimeFormat costs more than the
   // formatting, and `today` runs several times per sign-off.
   const dayFormats = new Map<string, Intl.DateTimeFormat>();
+  const ownerTimeZone = (): string => deps.timeZone?.() ?? resolveServerTimeZone(createServerTimeZoneStore(deps.db).read(),
+    Intl.DateTimeFormat().resolvedOptions().timeZone);
   const today = (): string => {
-    const timeZone = deps.timeZone?.() ?? resolveServerTimeZone(createServerTimeZoneStore(deps.db).read(),
-      Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const timeZone = ownerTimeZone();
     let format = dayFormats.get(timeZone);
     if (!format) {
       format = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -657,9 +665,33 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     const balance = balanceForJob(root.signoff_id);
     return balance ? [invoiceSummary(root, balance)] : [];
   };
-  const customerPreview = (row: Row): string => {
+  /** The offer as its customer reads it, like a letter from the person who will do the work (2026-12-24): amounts and days as
+   *  people write them, and VAT only where there is some. The quote's own revision number is left out, since it also counts
+   *  changes the customer never saw; what they need to know is that an earlier link no longer holds. */
+  const offerText = (row: Row): string => {
     const quote = quoteOf(row); const plan = planOf(row);
-    if (plan.customer_preview !== undefined) return plan.customer_preview;
+    const amount = (value: string) => exactAmountText(value, String(quote.currency));
+    const about = `${String(quote.reference || quote.label)} — ${String(quote.customer)}`;
+    const vat = units(plan.vat_amount) > 0n
+      ? `This includes ${amount(plan.vat_amount)} VAT; without VAT it is ${amount(plan.net)}\n` : '';
+    if (plan.addition) return `Extra work for quote ${about}\n`
+      + `${amount(plan.amount)} for the extra work\n${vat}`
+      + `Agreed before: ${amount(plan.addition.base_amount)}\n`
+      + `New total: ${amount(plan.addition.total_amount)}\n\n`
+      + `The extra work:\n${plan.scope}\n\nAgreed before:\n${plan.addition.base_scope}`;
+    const balance = plan.billing?.balance;
+    const replaces = statement(`SELECT 1 FROM ${TABLE} WHERE quote_id=? AND endpoint_id IS NOT NULL LIMIT 1`).get(row.quote_id);
+    return `Quote ${about}\n${amount(plan.amount)} in total\n${vat}`
+      + (plan.billing ? `Deposit: ${amount(plan.billing.deposit.amount)}, due ${customerDayText(plan.due_on)}\n` : '')
+      + (balance ? `The rest: ${amount(balance.amount)}, invoiced once you have confirmed that the work is done. That invoice is due `
+        + (balance.due_days === 0 ? 'on its date\n' : `${balance.due_days} ${balance.due_days === 1 ? 'day' : 'days'} after its date\n`) : '')
+      + (replaces ? 'This replaces the earlier version of this quote\n' : '')
+      + `Valid until ${customerDayText(String(quote.valid_until))}\n\n${plan.scope}`;
+  };
+  /** The words of an offer saved without its own (before 2026-10-13). A receipt rebuilds them and a completion is held to
+   *  them, so they stay as they were. */
+  const earlierOfferText = (row: Row): string => {
+    const quote = quoteOf(row); const plan = planOf(row);
     if (plan.addition) return `Added work ${plan.addition.revision} for quote ${String(quote.reference || quote.label)} — ${String(quote.customer)}\n`
       + `Previously agreed: ${plan.addition.base_amount} ${String(quote.currency)} total\n`
       + `Added amount: ${plan.amount} ${String(quote.currency)} total\n`
@@ -676,20 +708,37 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
         : '')
       + `Valid through ${String(quote.valid_until)}\n\n${plan.scope}`;
   };
+  const customerPreview = (row: Row): string => planOf(row).customer_preview ?? earlierOfferText(row);
+  /** What the owner's yes to an accepted offer does, in the words they approve. */
+  const releaseText = (row: Row): string => {
+    const plan = planOf(row); const invoice = initialInvoiceTerms(plan);
+    return `Your yes adds ${plan.addition ? 'this work to the task' : 'the task'} “${plan.task_title}” and makes the `
+      + `${plan.billing ? 'deposit invoice' : 'invoice'} ${invoice.invoice_ref} for ${exactAmountText(invoice.amount, String(quoteOf(row).currency))}, `
+      + `dated ${customerDayText(invoice.issued_on)} and due ${customerDayText(invoice.due_on)}. No email goes out and no money moves.`;
+  };
+  const earlierReleaseText = (row: Row): string => {
+    const plan = planOf(row); const invoice = initialInvoiceTerms(plan);
+    return `${plan.addition ? `Append the added scope to existing task ${plan.addition.task.id}: ${plan.task_title}` : `Create task: ${plan.task_title}`}\n`
+      + `Issue ${plan.billing ? 'deposit invoice' : 'invoice'} ${invoice.invoice_ref}: ${invoice.amount} ${String(quoteOf(row).currency)} total; `
+      + `dated ${invoice.issued_on}, due ${invoice.due_on}. No email or payment is sent.`;
+  };
   const freezeCustomerPreview = (row: Row): void => {
     const quote = quoteOf(row); const plan = planOf(row);
-    const preview = customerPreview(row);
+    const preview = offerText(row);
     if (preview.length > QUOTE_SIGNOFF_CONTEXT_MAX) {
       throw new QuoteSignoffError('quote_signoff_invalid', 'The customer-visible agreement is too long.', 400);
     }
-    plan.customer_preview = preview;
+    plan.customer_preview = preview; plan.release_text = releaseText(row);
     row.plan_json = JSON.stringify(plan); row.plan_hash = hash({ quote, plan });
   };
   const approvalConfig = (id: string): ApprovalLinkConfig => {
     const row = load(id); const plan = planOf(row);
     const config: ApprovalLinkConfig = {
       display_name: plan.display_name, action_kind: 'approve_wording',
-      prompt: plan.addition ? 'Do you accept the added work and additional charge shown below?' : 'Do you accept this quote and the scope shown below?',
+      // A link is held to the words it was made with: an offer made before 2026-12-24 keeps its question.
+      prompt: plan.release_text !== undefined
+        ? plan.addition ? 'Do you accept this extra work and its price?' : 'Do you accept this quote for the work described below?'
+        : plan.addition ? 'Do you accept the added work and additional charge shown below?' : 'Do you accept this quote and the scope shown below?',
       context_raw: { summary: customerPreview(row) },
       visitor_field_constraints: { name: 'optional', email: 'optional' },
       expiry_days: plan.expiry_days,
@@ -700,15 +749,10 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     if (failures.length) throw new QuoteSignoffError('quote_signoff_invalid', failures[0]!.detail, 400);
     return config;
   };
-  const releaseInput = (row: Row): QuoteSignoffReleaseInput => {
-    const plan = planOf(row); const invoice = initialInvoiceTerms(plan);
-    return {
-      signoff_id: row.signoff_id, expected_plan_hash: row.plan_hash,
-      summary: `${customerPreview(row)}\n\n${plan.addition ? `Append the added scope to existing task ${plan.addition.task.id}: ${plan.task_title}` : `Create task: ${plan.task_title}`}\n`
-        + `Issue ${plan.billing ? 'deposit invoice' : 'invoice'} ${invoice.invoice_ref}: ${invoice.amount} ${String(quoteOf(row).currency)} total; `
-        + `dated ${invoice.issued_on}, due ${invoice.due_on}. No email or payment is sent.`,
-    };
-  };
+  const releaseInput = (row: Row): QuoteSignoffReleaseInput => ({
+    signoff_id: row.signoff_id, expected_plan_hash: row.plan_hash,
+    summary: `${customerPreview(row)}\n\n${planOf(row).release_text ?? earlierReleaseText(row)}`,
+  });
   const receipt = <T,C = undefined>(id: string, readResponse: (endpointId: string | null) => T,
     readCompletions?: (signoffIds: string[]) => C): {
       receipt: QuoteSignoffReceipt; responses: Array<{ endpoint_id: string | null; snapshot: T }>; completionSnapshot?: C;
@@ -906,6 +950,8 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     })();
   };
   return {
+    /** The zone the owner lives in, which an email to a customer tells its moments in. */
+    ownerTimeZone,
     resumeDraft(id: string) {
       const row = load(id); requireCurrent(row);
       if (row.state !== 'draft') throw new QuoteSignoffError('quote_signoff_not_draft', 'Only a saved draft can resume its preview.');

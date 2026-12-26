@@ -9,14 +9,11 @@
  */
 
 import {
-  KERNEL_OP_REGISTRY,
-  MCP_INGREDIENT_TOOL_PREFIX,
   STDIO_MCP_TOKEN_ID,
   contractPermitsDoorType,
   isContractActive,
-  isGrantableKernelOp,
   executionSourceContractId,
-  isCliIngredient,
+  goalWakeOf,
   isMcpInboundTokenActive,
   isMcpInboundTokenToolAuthorized,
   type ContractSnapshot,
@@ -25,6 +22,9 @@ import {
 } from '@recued/contracts';
 
 import { buildVersionedContractSnapshot } from './contract-snapshot-version.js';
+import { keyIngredients, mcpKeyTools, type McpKeyToolsDeps } from './mcp-key-tools.js';
+import type { RecipeStore } from './recipe-store.js';
+import { grantedRecipeTools } from './recipe-tools.js';
 import type { ContractDefinitionStore } from './storage/contract-definition-store.js';
 import { buildWebhookContractSnapshot } from './webhook-contract-snapshot.js';
 import { allowedToolsFor, buildReceptionContractSnapshot, grantedOperationsFor } from './reception-contract-snapshot.js';
@@ -38,6 +38,7 @@ import {
 import { resolveSellerCustomerUsagePolicy } from './seller/customer-usage-policy.js';
 import type { ServerExecutorConfig } from './server-executor.js';
 import type { ChatInboundTokenStore } from './storage/chat-inbound-token-store.js';
+import { GOAL_OVER, GOAL_UNREAD } from './approved-call-words.js';
 
 export type ApprovalResumeAuthorityDenyReason =
   | 'bearer_missing'
@@ -66,9 +67,16 @@ export interface ApprovalResumeAuthorityInput {
    * A Seller customer raw op uses `required_raw_op_id` + the live contract op
    * gate instead, matching the fresh MCP transport's authority split. */
   readonly required_bearer_tool_names?: ReadonlyArray<string>;
-  /** Tier-P raw op id without the `recued_op_` prefix. Present only for a
-   * recipe-less raw-op resume; customer-instance authority is keyed here. */
+  /** The id a raw op's pack declares for it (`declaredOpId`), which its switch in the contract is kept under: not the
+   * tool's, which no marketplace pack's switch is found by. Present only for a recipe-less raw-op resume;
+   * customer-instance authority is keyed here. */
   readonly required_raw_op_id?: string;
+  /** D-261 — leave out of the contract handed back every recipe the key was granted, and the Records
+   * tools they use. A plan approved ahead of time carries only the one recipe the owner read, whose
+   * grant it checks for itself: with the rest, an app granted one Records recipe could prepare a run
+   * of another it was never given. ⛔ Never for a run that started without it: its writes are checked
+   * against what it started with. */
+  readonly without_granted_recipes?: boolean;
 }
 
 export type ApprovalResumeAuthorityResult =
@@ -104,6 +112,10 @@ export interface ApprovalResumeAuthorityResolverDeps {
   readonly cliReachableSlugsForPrincipal?: (
     principal: string,
   ) => ReadonlyArray<string>;
+  /** The stores the MCP door names a key's recipes and their Records tools from (`mcpKeyTools`). Without
+   *  them a run that started with either is refused at its next write: its contract is not found again. */
+  readonly recipeStore?: Pick<RecipeStore, 'get' | 'getStored'>;
+  readonly recordsStore?: McpKeyToolsDeps['recordsStore'];
   /** Live Settings -> LLM route probe. Required for an llm_gateway source. */
   readonly isLlmGatewayRouteReady?: () => boolean;
   /** D-341 slice B2 — a webhook run's door, read live (D-209 #1 W3). Absent ⇒ a webhook run's
@@ -112,6 +124,9 @@ export interface ApprovalResumeAuthorityResolverDeps {
   /** D-341 slice B4 — a reception form's door, read live as its runner reads it. Absent ⇒ a form's
    *  approved local write is refused, as before. */
   readonly receptionDoors?: { readonly definitionStore: ContractDefinitionStore };
+  /** D-419 slice 3 — whether Recued still works on a goal: not on one that ended, was deleted or only watches. Undefined
+   *  while nobody can say, as before the server has its goals. */
+  readonly goalWorks?: (goal_id: string) => boolean | undefined;
   readonly now?: () => number;
 }
 
@@ -130,70 +145,22 @@ export const llmGatewayTokenId = (source: ExecutionSource): string | null => {
   return tokenId.length > 0 ? tokenId : null;
 };
 
+/** What the key reaches now, by the lists its runs start with: a run at the MCP door, `mcpKeyTools`; one
+ *  at the AI gateway's, which names no recipe, its ingredients alone (`listContractAllowedToolSlugs`). */
 const currentAllowedTools = (
   deps: ApprovalResumeAuthorityResolverDeps,
+  input: ApprovalResumeAuthorityInput,
   token: McpInboundTokenRecord,
-  source: ExecutionSource,
+  doorType: 'mcp' | 'llm_gateway',
+  customer: boolean,
   now: number,
 ): ReadonlyArray<string> => {
-  const slugs = deps.manifests.slugs();
-  const allowed = slugs.filter(
-    (slug) =>
-      isMcpInboundTokenToolAuthorized(token, slug, now)
-      || isMcpInboundTokenToolAuthorized(
-        token,
-        `${MCP_INGREDIENT_TOOL_PREFIX}${slug}`,
-        now,
-      ),
-  );
-  // ── D-232 §§ 20.19 / 20.20 — PARITY WITH `buildMcpContractSnapshot` ──
-  //
-  // ⛔ THIS IS A SECOND, INDEPENDENT SNAPSHOT BUILDER. It rebuilds
-  // `allowed_tools` from the token at RESUME time, so anything the dispatch-time
-  // builder admits and this one does not becomes a rule that holds until the
-  // owner approves and then stops holding — the worst shape a gate can have,
-  // because the denial lands after the human said yes. Two unions were missing:
-  //   § 20.20 — the backing slugs of granted kernel OPS, without which an
-  //     approved `core.data.calendar.list` step resumes into
-  //     `tool_not_in_contract`. Mirrors the dispatch-time union exactly,
-  //     including its bound: inside the loaded manifest set, and only EXPLICIT
-  //     token grants count (never author defaults).
-  //
-  // § 20.19's granted-recipe NAMES are deliberately NOT unioned here. That
-  // coverage rides the resumed run directly (`ExecuteInternal.granted_by_recipe`,
-  // re-threaded from the anchor), which is both more precise — it is the grant
-  // that ACTUALLY applied, not every grant the door happens to hold — and
-  // available for a host-dispatched carrier, whose own recipe name is
-  // structurally ungrantable and so could never appear in any snapshot.
-  // `requiredResumeBearerToolNames` re-verifies that exact name is still held
-  // before this resolver is consulted, so the anchor is not trusted blindly.
-  for (const entry of KERNEL_OP_REGISTRY) {
-    const backing = entry.backing_slug;
-    if (backing === undefined || !slugs.includes(backing)) continue;
-    if (allowed.includes(backing)) continue;
-    if (!isGrantableKernelOp(entry.op)) continue;
-    if (isMcpInboundTokenToolAuthorized(token, entry.op, now)) allowed.push(backing);
-  }
-  const principal = executionSourceContractId(source);
-  if (deps.cliReachableSlugsForPrincipal && principal && principal.length > 0) {
-    let reachable: ReadonlyArray<string> = [];
-    try {
-      reachable = deps.cliReachableSlugsForPrincipal(principal);
-    } catch {
-      // A failed CLI grant read can only narrow the snapshot. The exact CLI op
-      // gate will also fail closed later, so do not preserve stale CLI grants.
-    }
-    for (const slug of reachable) {
-      if (
-        !allowed.includes(slug)
-        && slugs.includes(slug)
-        && isCliIngredient(deps.manifests.get(slug))
-      ) {
-        allowed.push(slug);
-      }
-    }
-  }
-  return allowed;
+  const hasTool = (tool_name: string): boolean => isMcpInboundTokenToolAuthorized(token, tool_name, now);
+  const { recipeStore } = deps;
+  return doorType === 'mcp' && input.without_granted_recipes !== true
+    ? mcpKeyTools({ ...deps, recipeTools: () => (recipeStore === undefined ? [] : grantedRecipeTools(recipeStore, token.grants, { customer })) },
+      input.execution_source, hasTool)
+    : keyIngredients(deps, input.execution_source, hasTool);
 };
 
 const snapshot = (
@@ -352,7 +319,7 @@ const admitBoundInboundToken = (
     contract_snapshot: snapshot(
       deps,
       source,
-      currentAllowedTools(deps, token, source, now),
+      currentAllowedTools(deps, input, token, doorType, boundContractKind === 'customer_instance', now),
       now,
     ),
   };
@@ -448,8 +415,16 @@ export const createApprovalResumeAuthorityResolver = (
         if (client.revoked_at !== null) return deny('bearer_inactive', 'The original owner credential is revoked.');
       }
 
-      if (source.channel === 'schedule' && source.prompt_schedule !== undefined
-        && source.contract_id === undefined) {
+      // D-419 slice 3 — and a goal's own turn, which only the host starts, the same way, while Recued works on that goal.
+      // What it had asked is taken back as its owner ends it (`withdraw`): a yes that comes in between finds it over here.
+      const goal = goalWakeOf(source);
+      if (goal !== undefined) {
+        const works = deps.goalWorks?.(goal.goal_id);
+        if (works === undefined) return deny('authority_resolution_failed', GOAL_UNREAD);
+        if (!works) return deny('contract_unavailable', GOAL_OVER);
+      }
+      if ((source.channel === 'schedule' && source.prompt_schedule !== undefined
+        && source.contract_id === undefined) || goal !== undefined) {
         // The scheduler is host-authored. Current grants still gate the resumed
         // call; the saved occurrence is provenance, never a permission snapshot.
         if (!deps.opAdmissionGate) return deny('authority_resolution_failed', 'Current tool grants are unavailable.');

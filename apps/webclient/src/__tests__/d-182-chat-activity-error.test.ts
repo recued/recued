@@ -32,7 +32,7 @@ describe('D-182 — chat activity error line', () => {
   it('a switched-off call says what is off, in its own words', () => {
     expect(toolText({
       tool_name: 'mail.search', tier: 1, args: {}, status: 'error', reason: 'classification_blocked',
-      detail: "'mail.search' is turned off for you, so it did not run. To use it, turn it on under Self (you) → Ops on the Contracts page.",
+      detail: "'mail.search' is turned off for you, so it did not run. To use it, turn it on under Self (you) → Actions on the Contracts page.",
     })).toBe("couldn't search your mail: it is switched off");
     // A refusal that names something other than the call keeps its own words: it says what is off.
     expect(toolText({

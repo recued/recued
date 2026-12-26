@@ -59,6 +59,8 @@ const open = async (page: Page, width: number, opts: {
     return route.abort();
   });
   await page.setViewportSize({ width, height: 900 });
+  await page.goto(HARNESS_URL + '?settle_reads=1');
+  await page.waitForFunction(() => window.__app?.ready);
   await page.evaluate(options => {
     let releasePorts: ((reply: Reply) => void) | undefined;
     const ports = new Promise<Reply>(resolve => { releasePorts = resolve; });
@@ -109,10 +111,13 @@ const activate = async (page: Page) => {
 const expectResult = async (page: Page, outcome: Outcome) => {
   await expect(check(page)).toBeEnabled();
   if (outcome === 'error') {
-    await expect(panel(page).getByRole('alert')).toHaveText('That check could not run just now. Try again in a minute.');
+    await expect(panel(page).locator('[role=alert]')).toHaveText('That check could not run just now. Try again in a minute.');
     await expect(status(page)).toHaveCount(0);
   } else {
-    await expect(status(page)).toHaveText('Check finished. See the results above.');
+    await expect(status(page)).toContainText(outcome === 'reachable'
+      ? 'Port 443 answered from outside.' : 'could not reach port 443');
+    await expect(status(page)).toContainText('Remote access to the app is off.');
+    await expect(panel(page)).not.toContainText('Away from home works');
     await expect(status(page)).toHaveAttribute('role', 'status');
     await expect(panel(page).getByRole('alert')).toHaveCount(0);
     await expect(check(page)).toHaveText('Check again');
@@ -132,7 +137,10 @@ for (const width of [390, 1280]) {
         await page.keyboard.press('Enter');
         expect(fixture.requests).toHaveLength(1);
         if (owner === 'outside') await outside(page).focus();
-        else if (owner === 'address') await address(page).focus();
+        else if (owner === 'address') {
+          await panel(page).getByRole('tab', { name: 'This computer' }).click();
+          await address(page).focus();
+        }
         if (owner === 'check' && outcome === 'error') await page.screenshot({ path: info.outputPath('checking.png') });
         fixture.release(outcome);
         await expectResult(page, outcome);
@@ -182,11 +190,11 @@ for (const width of [390, 1280]) {
     await activate(page);
     await expect.poll(fixture.pending).toBe(1);
     await page.evaluate(() => window.__connectionCheck.releasePorts(8443));
-    await expect(panel(page).locator('[data-recued-connect-device-place="other_devices"]')).toContainText('8443');
+    await expect(panel(page).locator('[data-recued-connect-device-step-key="router"]')).toContainText('8443');
     await expect(status(page)).toBeFocused();
     fixture.release('reachable');
     await expect(check(page)).toHaveCount(0);
-    await expect(status(page)).toHaveText('Check finished. See the results above.');
+    await expect(status(page)).toContainText('port changed during the check');
     await expect(status(page)).toBeFocused();
     await expect(status(page)).toBeInViewport();
   });
@@ -199,9 +207,11 @@ for (const width of [390, 1280]) {
       await expect.poll(fixture.pending).toBe(1);
       await expect.poll(() => fixture.hereRequests.length).toBe(1);
       fixture.release('error');
-      await expectResult(page, 'blocked');
+      await expect(status(page)).toContainText('The outside check could not run.');
+      await expect(status(page)).toContainText(here ? 'This device reached' : 'This device could not reach');
+      await expect(panel(page).getByRole('alert')).toHaveCount(0);
       await expect(check(page)).toBeFocused();
-      const note = panel(page).locator('[data-recued-connect-device-place="other_devices"] [data-recued-connect-device-note]');
+      const note = panel(page).locator('[data-recued-connect-device-note]');
       await expect(note).toContainText(here ? 'This device reached that address' : 'This device could not reach that address');
       expect(fixture.hereRequests).toEqual(['GET']);
     });
@@ -224,3 +234,59 @@ for (const width of [390, 1280]) {
     expect(await page.evaluate(() => window.__app.rpcCallCount('network.port_mapping'))).toBe(reads);
   });
 }
+
+test('a late port read preserves the open setup method and its keyboard focus', async ({ page }) => {
+  await open(page, 390, { delayedPorts: true });
+  const setup = panel(page).locator('summary').filter({ hasText: 'Set up a safe address' });
+  await setup.click();
+  const method = panel(page).locator('summary').filter({ hasText: 'Caddy' });
+  await method.focus();
+  await method.press('Enter');
+  const example = panel(page).locator('pre').filter({ hasText: 'reverse_proxy' });
+  await expect(example).toBeVisible();
+  await page.evaluate(() => window.__connectionCheck.releasePorts(8446));
+  await expect(panel(page)).toContainText('8446');
+  await expect(method).toBeFocused();
+  await expect(example).toBeVisible();
+  await expect(panel(page)).toContainText('still let port 8446');
+  await expect(panel(page).locator('[data-recued-connect-device-pairing]')).not.toContainText('address above');
+});
+
+test('retrying an unread address offers the certified sign-in link and retires setup', async ({ page }) => {
+  await page.evaluate(() => {
+    let reads = 0;
+    Object.assign(window, { __connectionsFixture: async (method: string) => {
+      if (method === 'tls_domain.list') return ++reads === 1
+        ? { error: { code: 'UNAVAILABLE', message: 'Try again.' } }
+        : { result: { entries: [{ domain: 'home.example.test', expires_at: Date.now() + 60000 }] } };
+      return undefined;
+    } });
+    window.__app.setHash('#settings/server/connect-device');
+  });
+  const retry = panel(page).getByRole('button', { name: 'Retry address lookup' });
+  await expect(retry).toBeVisible();
+  await expect(panel(page).locator('[data-recued-connect-device-step-key="certificate"]'))
+    .toHaveAttribute('data-recued-connect-device-step-done', 'unknown');
+  await retry.press('Enter');
+  const link = panel(page).locator('[data-recued-connect-device-pairing]').getByRole('link');
+  await expect(link).toHaveAttribute('href', 'https://home.example.test/webclient/');
+  await expect(link).toBeFocused();
+  await expect(retry).toHaveCount(0);
+  await expect(panel(page).locator('[data-recued-connect-device-routes]')).toHaveCount(0);
+  await expect(panel(page).locator('[data-recued-connect-device-pairing]')).toContainText('address above');
+});
+
+test.describe('connection check on a touch screen', () => {
+  test.use({ hasTouch: true });
+  test('a tap shows the full answer and the remaining blocker beside the retry', async ({ page }) => {
+    const fixture = await open(page, 280);
+    await page.setViewportSize({ width: 280, height: 620 });
+    await check(page).evaluate(button => button.scrollIntoView({ block: 'end' }));
+    await check(page).tap();
+    await expect.poll(fixture.pending).toBe(1);
+    fixture.release('reachable');
+    await expectResult(page, 'reachable');
+    await expect(status(page)).toBeInViewport({ ratio: 1 });
+    await expect(check(page)).toBeInViewport({ ratio: 1 });
+  });
+});

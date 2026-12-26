@@ -183,6 +183,36 @@ describe('auto_run.update — one dish’s timer', () => {
       .rejects.toThrow(/no settings of its own/);
   });
 
+  it('rejects a changed parent or new failure before a reviewed switch can clear the stop', async () => {
+    const dish = createDish(dishDeps, { recipe_id: 'r', enabled: true }).dish;
+    const { dish_id } = dish;
+    const deps = makeDeps([storedRow(makeRecipe('r'))]);
+    const stop = { dish_id, recipe_id: 'r', consecutive_failures: 5, auto_disabled: true };
+    deps.circuitStore.set(stop);
+    const review = () => ({ dish_id, enabled: true, expected_switch_revision: listAutoRun(deps).entries[0]!.switch_revision! });
+    const stale = review();
+    dishDeps.store.set({ ...dish, enabled: false });
+    await expect(updateAutoRun(deps, stale)).rejects.toMatchObject({ code: 'conflict' });
+    await expect(updateAutoRun(deps, review())).rejects.toMatchObject({ code: 'conflict' });
+    dishDeps.store.set(dish);
+    deps.circuitStore.set({ ...stop, consecutive_failures: 6 });
+    await expect(updateAutoRun(deps, stale)).rejects.toMatchObject({ code: 'conflict' });
+    expect(deps.circuitStore.get(dish_id)?.consecutive_failures).toBe(6);
+    expect(deps.getHandle()!.refreshRoster).not.toHaveBeenCalled();
+    const current = review();
+    await expect(updateAutoRun(deps, current)).resolves.toMatchObject({ entry: { dish_id, enabled: true, auto_disabled: false } });
+    expect(deps.circuitStore.get(dish_id)).toBeNull();
+    await expect(updateAutoRun(deps, current)).rejects.toMatchObject({ code: 'conflict' });
+    expect(deps.getHandle()!.refreshRoster).toHaveBeenCalledTimes(1);
+  });
+
+  it('never turns a dish review into a recipe-level switch that can create a dish', async () => {
+    const deps = makeDeps([storedRow(makeRecipe('r'))]);
+    await expect(updateAutoRun(deps, { recipe_id: 'r', enabled: true, expected_switch_revision: 'a'.repeat(64) }))
+      .rejects.toMatchObject({ code: 'bad_request' });
+    expect(dishDeps.store.listByRecipe('r')).toEqual([]);
+  });
+
   it('pauses one dish’s timer, refreshes the roster, emits a rule change, and leaves the circuit and the other dish alone', async () => {
     const work = createDish(dishDeps, { recipe_id: 'r' }).dish;
     const home = createDish(dishDeps, { recipe_id: 'r', name: 'Home' }).dish;

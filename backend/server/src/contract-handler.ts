@@ -57,7 +57,7 @@ import {
   isOpLiftBasis, isOpLiftLevel, opLiftChecksOf, opLiftTermsHash, opLiftUnavailable, opLiftWords, operationTermsOf,
   opProofStands, ownerOperationLiftView,
 } from '@recued/contracts';
-import { RpcError, isActor, isChannel, isCatalogForm, ACTORS, CHANNELS, ContractMergeError, OVERRIDE_SCOPE, overrideRowValue, isEmptyOverridePolicy, OWNER_OPERATION_SCOPE, ownerOperationRowValue, isEmptyOwnerOperationPolicy, ownerOperationIngredientViews, OWNER_TOOL_VERSION_SCOPE, cliToolVersionHash, isCliVersionOutside, OWNER_TOOL_PATH_SCOPE, ownerToolPathProblem, cliToolFromConnectorRuntime, catalogIngredientViews, contractLifecycleState, DELEGATION_RULE_MAX_USES, DELEGATION_RULE_RISK_TIERS, DELEGATION_RULE_TTL_MS, DELEGATION_SUGGEST_LOOKBACK_MS, delegationRuleMintPlanFromSnapshot, delegationRuleSuggestionKeyHash, qualityDelegationMintPlanFromSnapshot, qualityDelegationSuggestionKeyHash, SCOPED_GRANT_MAX_USES_DEFAULT, SESSION_GRANT_RISK_TIERS, approvalFloorForRisk, isApprovalBelowRiskFloor, isOperationApproval, isRiskTier, RISK_TIER_RANK, renderScopedGrantSentence, scopedGrantSuggestionKeyHash, isDoorType, DOOR_TYPES, derivedDoorType, opGrantEntry, isReservedOwnerContractId, isReservedPublicContractId, CONTRACT_GRANT_KINDS, isContractGrantKind, isStandingContractDefinition, USAGE_CAP_PERIODS, isUsageCapPeriod, KEY_AUTHORITIES, isKeyAuthority, type KeyAuthority, type UsageCapPeriod, type DoorType } from '@recued/contracts';
+import { RpcError, isActor, isChannel, isCatalogForm, ACTORS, CHANNELS, ContractMergeError, OVERRIDE_SCOPE, overrideRowValue, isEmptyOverridePolicy, OWNER_OPERATION_SCOPE, ownerOperationRowValue, isEmptyOwnerOperationPolicy, ownerOperationIngredientViews, OWNER_TOOL_VERSION_SCOPE, cliToolVersionHash, isCliVersionOutside, OWNER_TOOL_PATH_SCOPE, ownerToolPathProblem, cliToolFromConnectorRuntime, catalogIngredientViews, contractLifecycleState, DELEGATION_RULE_MAX_USES, DELEGATION_RULE_RISK_TIERS, DELEGATION_RULE_TTL_MS, DELEGATION_SUGGEST_LOOKBACK_MS, delegationRuleMintPlanFromSnapshot, delegationRuleSuggestionKeyHash, qualityDelegationMintPlanFromSnapshot, qualityDelegationSuggestionKeyHash, SCOPED_GRANT_MAX_USES_DEFAULT, SESSION_GRANT_RISK_TIERS, approvalFloorForRisk, isApprovalBelowRiskFloor, isOperationApproval, isRiskTier, RISK_TIER_RANK, renderScopedGrantSentence, scopedGrantSuggestionKeyHash, isDoorType, DOOR_TYPES, derivedDoorType, opGrantEntry, isReservedOwnerContractId, isReservedPublicContractId, CONTRACT_GRANT_KINDS, isContractGrantKind, isStandingContractDefinition, USAGE_CAP_PERIODS, isUsageCapPeriod, KEY_AUTHORITIES, isKeyAuthority, type KeyAuthority, type UsageCapPeriod, type DoorType, isSignInMailChoice, SIGN_IN_MAIL_CHOICES } from '@recued/contracts';
 import type {
   Actor,
   CatalogIngredientView,
@@ -94,6 +94,7 @@ import type {
   SessionGrantView,
   SetContractDoorTypesRequest,
   SetContractLimitsRequest,
+  SignInMailChoice,
 } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 import { heldActionName } from './ask-card-action-name.js';
@@ -101,9 +102,11 @@ import type { WsClient } from './ws-server.js';
 import {
   ContractWriteInvalidError,
   ContractWriteLoosensError,
+  createContractScanFn,
   type ContractRow,
   type ContractStore,
 } from './storage/contract-store.js';
+import { recordsActionsOffAtInstall } from './records/reachability.js';
 import {
   DelegationRuleMintError,
   QualityDelegationMintError,
@@ -134,6 +137,7 @@ import { operationSpecHash } from './operation-spec-hash.js';
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
 import type { ConnectionStoreSqlite } from './storage/connection-store.js';
 import { readRecipeCoverageUsage } from './recipe-coverage-usage.js';
+import { recipeSwitchesNeeded } from './recipe-data-switches.js';
 import { buildRecipeOpDependencyIndex } from './derive-recipe-capability.js';
 import { isServerDoorRetireReason } from './mint-door-contract.js';
 import type { RecipeStore } from './recipe-store.js';
@@ -194,6 +198,12 @@ export interface ContractRpcDeps {
   triggerPreapprovalRecipes?: { get(recipe_id: string): import('@recued/contracts').RecipeDefinition | null };
   /** D-402 slice F4 — an AI app's name, as the owner gave its key, by its contract. */
   aiAppNameOf?: (contract_id: string) => string | undefined;
+  /** D-420 §10 — "Always" given on a contract's page before anyone has run the recipe. */
+  approvalAhead?: import('./approval-ahead.js').ApprovalAhead;
+  /** D-423 — what a contract's page says about emails that bring sign-in codes. Absent ⇒ `not_configured`. */
+  signInMail?: import('./sign-in-mail-view.js').SignInMailPage;
+  /** What an app called under its contract, from the audit. Absent ⇒ `not_configured`. */
+  appCalls?: import('./app-calls.js').AppCalls;
   triggerPreapprovalTargets?: TriggerPreapprovalTargets;
   /** D-341 slice B2 — the granter the resumer shares; when given, the rpc grants through it. */
   triggerPreapprovalGranter?: import('./trigger-preapproval-rpc.js').TriggerPreapprovalGranter;
@@ -234,6 +244,8 @@ export interface ContractRpcDeps {
    *  (the picker inventory), which filters to catalog-form + projects. Wired
    *  from the manifest registry (`slugs()` → `get()`). */
   listManifests: () => IngredientManifest[];
+  /** D-418 — the source of a pack Recued made from an MCP server's tools (`mcp-made-pack.ts`), for its name. */
+  madePackSource?: (packSlug: string) => Promise<{ readonly name: string } | null>;
   /** Clock (epoch-ms) for minted / revoked timestamps AND the response views'
    *  resolved `lifecycle_state`. One clock backs both the definition store and
    *  the view projection so a just-minted contract reads back `active`.
@@ -933,7 +945,7 @@ const resolveOwnerToolPath = (method: string, binary: string, raw: unknown): str
   const windows = process.platform === 'win32';
   const problem = ownerToolPathProblem(binary, path, windows);
   if (problem !== null) throw new RpcError('bad_request', `${method}: the location ${problem}`);
-  // On Windows the file found may carry `.exe`, which the launch needs.
+  // On Windows the file found has its ending, which the launch needs.
   const file = createCliBinaryPathResolver()(path);
   if (file === undefined) {
     throw new RpcError('bad_request', `${method}: there is no program the server can run at ${path}`);
@@ -1065,6 +1077,13 @@ const packSlugByIngredientId = (deps: ContractRpcDeps): Map<string, string> => {
   return out;
 };
 
+/** D-418 — a pack made from an MCP server's tools is listed under the server's name: its catalog's own is a hash. */
+const underServerNames = <V extends { ingredient_id: string; name: string }>(deps: ContractRpcDeps, views: readonly V[]): Promise<V[]> =>
+  Promise.all(views.map(async (view) => {
+    const made = await deps.madePackSource?.(view.ingredient_id);
+    return made ? { ...view, name: made.name } : view;
+  }));
+
 /** D-410 slice 9, piece 3 — how far back an op's row counts the actions that ran on the owner's word. */
 const OWNER_WORD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -1077,7 +1096,7 @@ const handleOwnerOperationListOperations = async (
   return {
     // Additive: an ingredient with no inventory row (a bundled manifest no pack
     // installed) keeps its previous shape and the client's existing slug match.
-    ingredients: ownerOperationIngredientViews(manifests).map((view) => {
+    ingredients: (await underServerNames(deps, ownerOperationIngredientViews(manifests))).map((view) => {
       const owner = owners.get(view.ingredient_id);
       // D-410 slice 9, part 3 — each op that asks every time: the lifts it can take, from its terms as the gate reads
       // them (Recued's own declarations for vendor packs included), or why it takes none.
@@ -1114,13 +1133,26 @@ const handleContractListCatalogOperations = async (
   deps: ContractRpcDeps,
 ): Promise<{ ingredients: CatalogIngredientView[] }> => {
   // The catalog-form filter + projection + deterministic sort live in the pure
-  // `catalogIngredientViews`; the handler supplies the manifest set and the one
-  // fact the manifests cannot carry — which pack installed each ingredient.
+  // `catalogIngredientViews`; the handler supplies the manifest set and the two
+  // facts the manifests cannot carry — which pack installed each ingredient, and
+  // which actions on its own records the level chosen then leaves off.
   const owners = packSlugByIngredientId(deps);
+  const manifests = deps.listManifests();
+  const bySlug = new Map(manifests.map((manifest) => [manifest.slug, manifest]));
+  const scan = createContractScanFn(deps.store);
   return {
-    ingredients: catalogIngredientViews(deps.listManifests()).map((view) => {
+    ingredients: (await underServerNames(deps, catalogIngredientViews(manifests))).map((view) => {
       const owner = owners.get(view.ingredient_id);
-      return owner === undefined ? view : { ...view, pack_slug: owner };
+      const manifest = bySlug.get(view.ingredient_id);
+      const off = manifest === undefined ? new Set<string>() : recordsActionsOffAtInstall(scan, manifest);
+      return {
+        ...view,
+        ...(off.size > 0
+          ? { operations: view.operations.map((operation) =>
+              (off.has(operation.operation_key) ? { ...operation, off_at_install: true as const } : operation)) }
+          : {}),
+        ...(owner !== undefined ? { pack_slug: owner } : {}),
+      };
     }),
   };
 };
@@ -1329,6 +1361,10 @@ const handleContractMint = async (
   const max_uses = ensureOptionalMaxUses(method, a.max_uses);
   const use_period = ensureOptionalUsePeriod(method, a.use_period, max_uses);
   const key_authority = ensureOptionalKeyAuthority(method, a.key_authority, grant_kind);
+  // D-423 R3 — a new app starts with the line below an email that signs in. A
+  // customer template is no app of the owner's, so it says nothing of it.
+  const sign_in_mail = a.sign_in_mail !== undefined ? ensureSignInMail(method, a.sign_in_mail)
+    : grant_kind === undefined ? 'ask_first' as const : undefined;
   // Provenance: which paired device minted the contract. `display_name` is always
   // populated on a connected client; the `?.` + fallback is defensive for a
   // db-less / synthetic ctx (the family is reserved out of MCP, so the caller is
@@ -1354,6 +1390,7 @@ const handleContractMint = async (
         display_name,
         scope,
         ...(read_spheres !== undefined && read_spheres !== null ? { read_spheres } : {}),
+        ...(sign_in_mail !== undefined ? { sign_in_mail } : {}),
         ...(grant_kind !== undefined ? { grant_kind } : {}),
         ...(key_authority !== undefined ? { key_authority } : {}),
         ...(door_types !== undefined ? { door_types } : {}),
@@ -1441,6 +1478,13 @@ const ensureReadSpheres = (raw: unknown): import('@recued/contracts').Sphere[] |
   if (!Array.isArray(raw) || raw.some(value => value !== 'personal' && value !== 'professional'))
     throw new RpcError('bad_request', 'read_spheres must be personal/professional array, or null for all spheres', 400);
   return [...new Set(raw)] as import('@recued/contracts').Sphere[];
+};
+
+/** D-423 — the closed {@link SIGN_IN_MAIL_CHOICES}: what an app is told below an
+ *  email that brings a sign-in code or a password link. */
+const ensureSignInMail = (method: string, raw: unknown): SignInMailChoice => {
+  if (isSignInMailChoice(raw)) return raw;
+  throw new RpcError('bad_request', `${method}: sign_in_mail must be one of ${SIGN_IN_MAIL_CHOICES.join(' | ')}`, 400, method);
 };
 
 const handleContractSetDoorTypes = async (
@@ -1601,6 +1645,7 @@ const handleContractList = async (
   definitionStore: ContractDefinitionStore,
   now: () => number,
   args: ContractListRequest | void,
+  recipes?: Pick<RecipeStore, 'get'>,
 ): Promise<ContractListResponse> => {
   const method = 'collection.contract.listContracts';
   const a = args === undefined || args === null ? {} : ensureRecordArgs(method, args);
@@ -1684,8 +1729,18 @@ const handleContractList = async (
   } else if (derivedOnly === true) {
     filtered = filtered.filter((def) => derivedDoorType(def.door_types) !== null);
   }
+  // The managed booking door is found by its stored name at boot. Name the
+  // form here only, keeping the stored name and all authored titles intact.
+  const listed = (def: ContractDefinition): ContractDefinitionView => {
+    const view = toContractView(def, at);
+    const prefix = 'Reception door — ';
+    if (derivedDoorType(def.door_types) !== 'reception' || !def.display_name.startsWith(prefix)) return view;
+    const id = def.display_name.slice(prefix.length);
+    const name = id === 'reschedule-booking-managed' ? 'Reschedule a booking' : recipes?.get(id)?.metadata?.name;
+    return name ? { ...view, display_name: `Public form — ${name}` } : view;
+  };
   if (!paged) {
-    return { contracts: filtered.map((def) => toContractView(def, at)) };
+    return { contracts: filtered.map(listed) };
   }
 
   const total = filtered.length;
@@ -1695,7 +1750,7 @@ const handleContractList = async (
   const probe = afterCursor.slice(0, limit + 1);
   const page = probe.slice(0, limit);
   return {
-    contracts: page.map((def) => toContractView(def, at)),
+    contracts: page.map(listed),
     total,
     next_cursor:
       probe.length > limit && page.length > 0
@@ -2765,6 +2820,9 @@ type ContractMethods =
   | 'collection.contract.revokeContract'
   | 'collection.contract.setDoorTypes'
   | 'collection.contract.setReadSpheres'
+  | 'collection.contract.setSignInMail'
+  | 'collection.contract.signInMail'
+  | 'collection.contract.calls'
   | 'collection.contract.setLimits'
   | 'collection.contract.listContracts'
   | 'collection.contract.session_grant.list'
@@ -2804,7 +2862,9 @@ type ContractMethods =
   | 'collection.contract.revokeTriggerPreapproval'
   | 'collection.contract.triggerPreapprovalChoices'
   | 'collection.contract.listCallerPreapprovals'
-  | 'collection.contract.stopAllowing';
+  | 'collection.contract.stopAllowing'
+  | 'collection.contract.approvalsAhead'
+  | 'collection.contract.allowAhead';
 
 export const makeContractHandlers = (
   deps: ContractRpcDeps | undefined,
@@ -2848,6 +2908,9 @@ export const makeContractHandlers = (
       'collection.contract.revokeContract',
       'collection.contract.setDoorTypes',
       'collection.contract.setReadSpheres',
+      'collection.contract.setSignInMail',
+      'collection.contract.signInMail',
+      'collection.contract.calls',
       'collection.contract.setLimits',
       'collection.contract.listContracts',
       'collection.contract.session_grant.list',
@@ -2888,6 +2951,8 @@ export const makeContractHandlers = (
       'collection.contract.triggerPreapprovalChoices',
       'collection.contract.listCallerPreapprovals',
       'collection.contract.stopAllowing',
+      'collection.contract.approvalsAhead',
+      'collection.contract.allowAhead',
     ],
     handlers: {
       // D-329 §3.4 — the write rules an AI's approvals teach.
@@ -2925,6 +2990,7 @@ export const makeContractHandlers = (
         }) } : {}),
         ...(deps.triggerPreapprovalRecipes !== undefined ? { recipeOf: (id: string) => deps.triggerPreapprovalRecipes!.get(id) } : {}),
         ...(deps.aiAppNameOf !== undefined ? { aiAppNameOf: deps.aiAppNameOf } : {}),
+        ...(deps.approvalAhead !== undefined ? { ahead: deps.approvalAhead } : {}),
         now,
       }),
       // D-341 slice B1 — triggers' standing pre-approvals.
@@ -2977,14 +3043,13 @@ export const makeContractHandlers = (
         // CHOICE. D11's row puts the STATIC "which recipes could reach this op"
         // beside the ACTUAL "which runs did" — two fetches could describe two
         // different moments, and the row would contradict itself on screen.
+        const recipes = (deps.recipeStore?.ids() ?? []).flatMap((id) => {
+          const recipe = deps.recipeStore!.get(id);
+          return recipe === null ? [] : [{ id, recipe }];
+        });
         const dependency = deps.recipeStore === undefined
           ? { byOp: new Map<string, readonly string[]>(), underivable: [] as readonly string[] }
-          : buildRecipeOpDependencyIndex(
-              deps.recipeStore.ids().flatMap((id) => {
-                const recipe = deps.recipeStore!.get(id);
-                return recipe === null ? [] : [{ id, recipe }];
-              }),
-            );
+          : buildRecipeOpDependencyIndex(recipes);
         // D-327 — one agreement's runs when the caller names it, so a row on that
         // agreement's page never counts another agreement's runs as its own.
         const contract_id = typeof args?.contract_id === 'string' && args.contract_id.length > 0
@@ -3012,6 +3077,10 @@ export const makeContractHandlers = (
           window_days: usage.window_days,
           oldest_scanned_at: usage.oldest_scanned_at,
           underivable: [...dependency.underivable],
+          needs: recipes.flatMap(({ id, recipe }) => {
+            const switches = recipeSwitchesNeeded(recipe, deps.getManifest);
+            return switches.length === 0 ? [] : [{ recipe_id: id, switches }];
+          }),
         };
       },
       'collection.operation.listOperations': async () =>
@@ -3086,6 +3155,34 @@ export const makeContractHandlers = (
         emitContractChanged(deps.broadcast, 'update', id);
         return toContractView(view, now());
       },
+      'collection.contract.signInMail': async (args) => {
+        const method = 'collection.contract.signInMail';
+        const id = ensureNonEmptyString(method, 'contract_id', ensureRecordArgs(method, args).contract_id);
+        if (deps.signInMail === undefined) throw new RpcError('not_configured', `${method}: this server reads no mail`, 503, method);
+        const view = await deps.signInMail.view(id);
+        if (view === null) throw new RpcError('not_found', 'No standing contract', 404, method);
+        return view;
+      },
+      'collection.contract.calls': async (args) => {
+        const method = 'collection.contract.calls';
+        const a = ensureRecordArgs(method, args);
+        const id = ensureNonEmptyString(method, 'contract_id', a.contract_id);
+        const before = a.before === undefined ? undefined : ensureRecordArgs(method, a.before);
+        if (before !== undefined && (typeof before.at !== 'number' || !Number.isFinite(before.at) || typeof before.id !== 'string')) {
+          throw new RpcError('bad_request', `${method}: before is the last call shown: its at and its id`, 400, method);
+        }
+        if (deps.appCalls === undefined) throw new RpcError('not_configured', `${method}: this server keeps no audit`, 503, method);
+        return deps.appCalls.list(id, before as { at: number; id: string } | undefined);
+      },
+      'collection.contract.setSignInMail': async (args) => {
+        const method = 'collection.contract.setSignInMail';
+        const a = ensureRecordArgs(method, args);
+        const id = ensureNonEmptyString(method, 'contract_id', a.contract_id);
+        const view = definitionStore.setSignInMail(id, ensureSignInMail(method, a.sign_in_mail));
+        if (!view) throw new RpcError('not_found', 'No editable standing contract', 404);
+        emitContractChanged(deps.broadcast, 'update', id);
+        return toContractView(view, now());
+      },
       'collection.contract.setDoorTypes': async (args) => {
         const view = await handleContractSetDoorTypes(
           definitionStore,
@@ -3109,6 +3206,7 @@ export const makeContractHandlers = (
           definitionStore,
           now,
           args as Parameters<typeof handleContractList>[2],
+          deps.recipeStore,
         ),
       // D-186 Slice C — live-control "Active passes". Owner-only by the same
       // gate as every sibling here: the `collection.contract.` MCP-reserved

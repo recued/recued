@@ -22,7 +22,11 @@
  *  ⚠ The parse is lenient on purpose: a body the server capped, or a format this
  *  client does not know, falls back to the raw text — never to an error. */
 
-import type { ChatMessage, ChatToolCallRecord } from '@recued/contracts';
+import type { AmountCurrency, ChatMessage, ChatToolCallRecord } from '@recued/contracts';
+import {
+  answerParts, answerWords, displayText, formatCardValue, isPlainRecord, listNotice, listPage, readableTime, withoutTechnicalRows,
+} from '@recued/renderer';
+import { deliveryNote } from '../recipes/delivery-note.js';
 import { callName } from './activity.js';
 
 export interface LateToolResult {
@@ -118,31 +122,68 @@ export const planToolRows = (messages: readonly ChatMessage[]): ToolRowPlan => {
   return { folded, late_results, result_text_by_call };
 };
 
+interface ResultField {
+  readonly label: string;
+  readonly value: string;
+  /** Also visible when the card is closed. */
+  readonly preview?: boolean;
+  readonly details?: string;
+}
+
 export interface ReadableToolResult {
   /** A recipe's own summary fields, as its result card shows them. */
-  readonly summary: ReadonlyArray<{ readonly label: string; readonly value: string }>;
+  readonly summary: readonly ResultField[];
   /** A plain message the result carries (a refusal, a cancellation). */
   readonly message?: string;
   /** The body, pretty-printed when it parses; as written when it does not. */
   readonly raw: string;
 }
 
-const summaryFieldsOf = (value: unknown): Array<{ label: string; value: string }> => {
+const summaryFieldsOf = (value: unknown, chatChannels?: unknown): ResultField[] => {
   if (value === null || typeof value !== 'object') return [];
   const render = (value as { output?: { render?: unknown } }).output?.render;
-  if (!Array.isArray(render)) return [];
-  return render.flatMap((section: unknown) => {
-    if (section === null || typeof section !== 'object'
-      || (section as { type?: unknown }).type !== 'summary') return [];
-    const fields = (section as { data?: { fields?: unknown } }).data?.fields;
+  const { sections, notes, technical } = withoutTechnicalRows((Array.isArray(render) ? render : []).filter(isPlainRecord) as unknown as ReadonlyArray<{ type: string; label?: unknown; data: unknown; list_note?: unknown; list_setting?: unknown }>);
+  const rows = sections.flatMap((section) => {
+    if (section.type !== 'summary') return [];
+    const fields = (section.data as { fields?: unknown } | null | undefined)?.fields;
     if (!Array.isArray(fields)) return [];
     return fields.flatMap((field: unknown) => {
       if (field === null || typeof field !== 'object') return [];
-      const { label, value: fieldValue } = field as { label?: unknown; value?: unknown };
-      if (typeof label !== 'string' || label.length === 0 || fieldValue === undefined || fieldValue === null) return [];
-      return [{ label, value: typeof fieldValue === 'string' ? fieldValue : JSON.stringify(fieldValue) }];
+      const { label, value: fieldValue, format, currency } = field as { label?: unknown; value?: unknown; format?: unknown; currency?: AmountCurrency };
+      if (typeof label !== 'string' || label.length === 0 || fieldValue === undefined || fieldValue === null || fieldValue === '') return [];
+      return [{ label, value: readableTime(typeof format === 'string' ? formatCardValue(fieldValue, format, currency, readableTime)
+        : displayText(fieldValue, readableTime)) }];
     });
   });
+  // Paging alone can add a note, never a new result card.
+  const answer = sections.flatMap((section): ResultField[] => {
+    const { type, label, data, originalJson } = section;
+    if (type === 'json') return []; // Alongside a result this stays in the details.
+    const title = typeof label === 'string' ? label : '';
+    const notice = listNotice(section);
+    const fields: ResultField[] = notice ? [{ label: title || 'Note', value: notice, preview: true }] : [];
+    const parts = type === 'text' && data && typeof data === 'object' ? answerParts(data, 'chat') : undefined;
+    for (const part of parts ?? []) {
+      if ('rows' in part && part.extra?.length) fields.push({
+        label: part.label || title || 'Details', preview: true,
+        value: `Show all ${part.columns.length + part.extra.length} fields`,
+        details: formatCardValue(part.rows, undefined, undefined, readableTime, true),
+      });
+    }
+    if (originalJson === undefined && (rows.length > 0 || technical.length === 0)) {
+      if (!notice && type === 'text' && isPlainRecord(data)) {
+        const { note } = listPage(data);
+        if (note) fields.push({ label: 'Note', value: note });
+      }
+    } else {
+      const words = answerWords(type === 'table' && isPlainRecord(data) ? data.rows : data, Boolean(notice), parts)
+        || (originalJson === undefined ? '' : 'Nothing came back.');
+      if (words) fields.push({ label: title || 'Result', value: words });
+    }
+    return fields;
+  });
+  const missed = deliveryNote((value as { steps?: unknown }).steps, sections, chatChannels);
+  return [...rows, ...answer, ...(missed ? [{ label: 'Note', value: missed }] : []), ...notes.map((note) => ({ label: 'Note', value: note }))];
 };
 
 /** Read a result row body (`<name>: <result>`) for a person. */
@@ -159,7 +200,7 @@ export const readToolResult = (text: string): ReadableToolResult => {
     value !== null && typeof value === 'object' ? (value as { message?: unknown }).message : undefined)
     .find((value): value is string => typeof value === 'string' && value.length > 0);
   return {
-    summary: summaryFieldsOf(inner),
+    summary: summaryFieldsOf(inner, isPlainRecord(parsed) ? parsed.failed_channels : undefined),
     ...(message !== undefined ? { message } : {}),
     raw: JSON.stringify(parsed, null, 2),
   };

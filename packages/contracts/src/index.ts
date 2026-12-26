@@ -1,4 +1,9 @@
+export * from './automation-request.js';
+export * from './automation-monitor.js';
+export * from './automation-growth.js';
+export * from './automation-capability.js';
 export * from './customer-refunds.js';
+export * from './ai-connections.js';
 export { isLlmRetryTime, formatLlmRetryTime } from './llm-retry-time.js';
 // D-329 §3.4 — the write rules an AI's approvals teach.
 export * from './write-approval-rule.js';
@@ -8,6 +13,8 @@ export * from './trigger-preapproval.js';
 export * from './kind-session-grant.js';
 // D-335 slice F — passes for Browser Toolkit writes, and what their approvals teach.
 export * from './browser-pass.js';
+export * from './typed-from.js';
+export * from './site-org.js';
 // D-335 slice J — a sequence of steps on one web page, approved once (`core.dom.act`).
 export * from './browser-act.js';
 export * from './browser-collect.js';
@@ -32,10 +39,11 @@ export * from './browser-interactions.js';
 export * from './browser-secret.js';
 export * from './browser-trial.js';
 export * from './run-question.js';
+export * from './approval-ahead.js';
 export type { LocalUpdateUndoReview, LocalUpdateUndoDecision, LocalUpdateUndoResult } from './local-update-undo.js';
-export { hasLocalUpdateResources, LOCAL_CHANGE_SET_LIMITS } from './local-change-sets.js';
+export { hasLocalUpdateResources, matchesLocalChangeHistory, LOCAL_CHANGE_SET_LIMITS } from './local-change-sets.js';
 export type { LocalChangeSetPrepare, LocalChangeSetUndoPrepare, LocalChangeSetRunUndoPrepare,
-  LocalChangeSetRunUndoStatus, LocalChangeSetDecision, LocalChangeSetReview, LocalChangeSetInspection } from './local-change-sets.js';
+  LocalChangeSetRunUndoStatus, LocalChangeHistoryView, LocalChangeSetList, LocalChangeSetDecision, LocalChangeSetReview, LocalChangeSetInspection } from './local-change-sets.js';
 export * from './customer-refund-corrections.js';
 // Runtime constants
 export { OPS, UNARY_OPS } from './conditions.js';
@@ -51,7 +59,10 @@ export { MIN_TTL } from './vault.js';
 
 // Utility functions
 export { isRef, hasInterpolation, parseCondition, stepType } from './values.js';
-export { resolveRef, resolveValue, resolveDeep, formatHint, interpolationText, collectRefs, walkPath } from './resolve.js';
+export { APPLY_VALUE_PARAM, applyValueParam, readElementText, replaceElementRefs, type ElementText } from './map-element.js';
+export { resolveRef, resolveValue, resolveDeep, formatHint, interpolationText, collectRefs, currencyIn, namesAllOf, namesLoopEntry, ownerTimeZoneIn, parseRef, refsIn, refsInJson, walkPath } from './resolve.js';
+export type { WrittenRef } from './resolve.js';
+export { namedRecordKind, parseAnnotationLinkRef, type AnnotationLinkRef, type AnnotationLinkTag } from './record-refs.js';
 export { escapeSoqlStringLiteral, soqlQuotedLiteral, soqlLikeOperand } from './soql.js';
 export { testDeclaredPattern, DECLARED_PATTERN_FAST_PATHS } from './declared-pattern.js';
 export {
@@ -67,6 +78,7 @@ export {
   projectClosedRequestSchemaForJsonSchema,
   projectDescriptiveRequestSchemaForJsonSchema,
 } from './closed-request-schema.js';
+export { argsByListedNames } from './request-field-names.js';
 
 // Types — conditions
 export type { ConditionOp, Condition } from './conditions.js';
@@ -108,9 +120,10 @@ export {
   crmFieldPackTypeConforms,
   vendorEntitiesFromComposition,
 } from './connection-agnostic.js';
-export { parseMailDraftId, parseMailDraftContent, mailDraftRecipeConfig, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete, parseMailDraftList,
+export { hasUnknownMailDraftFields, parseMailDraftId, parseMailDraftContent, mailDraftRecipeConfig, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete, parseMailDraftList,
   type MailDraft, type MailDraftContent, type MailDraftSummary, type MailDraftCreateRequest, type MailDraftUpdateRequest, type MailDraftDeleteRequest, type MailDraftListRequest } from './mail-drafts.js';
 export { normalizeMailReplyMessageId } from './mail-compose/message.js';
+export { isUnseenRowLabel, readUnseenLetters, rowsWithUnseenSaid, unseenLettersNote, withUnseenSaid, type UnseenLetters, type UnseenRow } from './unseen-letters.js';
 export type {
   MailInboxCursor, MailInboxEntry, MailInboxListRequest, MailInboxListResult, MailSnoozeChangeRequest, MailSnoozeState,
   MailAllInboxesCursor, MailAllInboxesRequest, MailAllInboxesResult, MailAllInboxesRow, MailAllInboxesSource,
@@ -136,7 +149,7 @@ export type {
   TableEditSpec, ResolvedTableEditDescriptor, OutputTableEditInvocation,
   TableSelectSpec, ResolvedTableSelectDescriptor, OutputTableSelectInvocation,
   TableAppendedColumn, TableColumnControl,
-  OutputSection, OutputType, RecipeOutput, RecipeExchangeOutput, ResolvedFilterDescriptor,
+  OutputSection, OutputType, RecipeOutput, RecipeExchangeOutput, RecipeMeasure, ResolvedRecipeMeasure, ResolvedFilterDescriptor,
   ResolvedOutputSection, OutputFilterInvocation, RecipeInvocation,
   RecipeOutputAction, RecipeDefinition,
   RecipeEventTrigger,
@@ -151,6 +164,9 @@ export {
   TABLE_COLUMN_CONTROLS,
   tableColumnInputType,
   recipeOutputSections,
+  RECIPE_MEASURE_LABEL_MAX,
+  RECIPE_MEASURE_NOT_COUNTED_MAX,
+  RECIPE_MEASURES_MAX,
   FILTER_CONFIG_KEY_NOT_ALLOWED,
   FILTER_INVOCATION_STALE,
   FILTER_INVOCATION_FORBIDDEN,
@@ -203,6 +219,8 @@ export {
   receptionPairBindingEquals,
   receptionPairBinding,
   receptionSchedulingPairBinding,
+  receptionRecipeSells,
+  RECEPTION_SELLER_OFFER_CONFIG_KEY,
 } from './reception-pair-binding.js';
 
 // D-148 — pre-auth server-identity probe. Both the server and the webclient
@@ -333,6 +351,7 @@ export type {
   ReceptionIntakeRecipePairBindResult,
   // D-207 slice 1c — the door minted alongside the pair (the ACCESS half).
   ReceptionDoorBindView,
+  ReceptionPairPermissions,
   ReceptionDoorRefusalReason,
   ReceptionIntakeRecipePairConfigureInput,
   ReceptionIntakeRecipePairConfigureResult,
@@ -352,6 +371,9 @@ export {
   WEBHOOK_PAIRED_CONNECTION_KINDS,
   webhookPairedConnectionKind,
   type WebhookPairedConnectionKind,
+  // D-201 Slice 10CC — a webhook used from the owner's own network.
+  webhookOwnNetworkSupported,
+  isOwnNetworkWebhookUrl,
   WEBHOOK_TRANSPORT_ASSURANCES,
   WEBHOOK_SOURCE_TRUTH_POLICIES,
   WEBHOOK_DECODER_KINDS,
@@ -428,6 +450,8 @@ export type {
   WebhookCredentialVersionView,
   WebhookIngressReadinessBlocker,
   WebhookIngressReadinessView,
+  WebhookOwnNetworkAddress,
+  WebhookOwnNetworkView,
   WebhookIngressHealthStatus,
   WebhookIngressHealthView,
   WebhookIngressView,
@@ -844,6 +868,8 @@ export {
   isInstallGrantSelection, isInstallAudienceSelection,
   // D-310 — the Access tiers a pack's install offers, for it and the packs it brings in.
   installGrantableOps, installAccessOptions, installRecipeRiskFromPreview,
+  // D-247 D15.1 — which recipes an Access level gives the owner's own AI, and what decided one of its switches.
+  installAccessCovers, installAccessFor, isRecipeSwitchDecision, recipeOnAfterInstall, recipesOnAfterInstall,
   // Install-vs-browse marker on the apex install-manifest fetch (shared by the
   // server-side sender and the D-180 SSR worker that reads it).
   INSTALL_MANIFEST_MARKER_HEADER,
@@ -868,6 +894,7 @@ export type {
   // D-145 PA10 follow-on — engine result mirror for `packs.install` rpc
   BulkPackInstallEntryLike,
   BulkPackInstallResultLike,
+  ReplacedOwnRecipe,
   // D-145 PA10 follow-on — `packs.list` rpc surface
   PackListEntry,
   PackMissingPack,
@@ -895,6 +922,8 @@ export type {
   InstallGrantSelection, InstallAudienceSelection, InstallAccessTier, InstallScopeWho,
   // D-310 — per-pack Access for the packs an install brings in.
   PackDependencyInstallScope, InstallGrantableOp,
+  // D-247 D15.1
+  RecipeSwitchDecision, OwnerPackLevel, OwnerRecipeSwitch,
   CompositionIngredient, CompositionSurface, CompositionAuthModel,
   OperationRow, EntityFieldRow,
   PackDependency, PackIngredientDependency, PackPackDependency,
@@ -973,6 +1002,8 @@ export * from './op-terms.js';
 export * from './kernel-op-terms.js';
 // D-410 slice 1c — the checks Recued writes for an op's terms, and the proof a declaration owes.
 export * from './op-term-checks.js';
+export * from './amount-text.js';
+export * from './customer-words.js';
 // D-410 slice 8 — Recued's own declarations for its vendor packs' payouts and refunds.
 export * from './vendor-op-terms.js';
 // D-410 part 5c — Make a booking on Recued's booking packs, and the free-time check.
@@ -1001,6 +1032,9 @@ export * from './workflows.js';
 // D-410 slice 6 — reach at the gate: what an AI automation's AI may read, and the sender's own records.
 export * from './ai-automation-reach.js';
 export * from './ai-automation-booking.js';
+export * from './automation-case-steps.js';
+export * from './automation-live.js';
+export * from './playbook-template.js';
 export * from './ai-automation-hiring.js';
 export * from './hiring-op-terms.js';
 export * from './ai-automation-order.js';
@@ -1033,21 +1067,33 @@ export {
   KERNEL_OP_GUIDE,
   TIER1_TOOL_GUIDE,
   grantSwitchText,
+  approvalDayWords,
+  approvalEventTime,
+  calendarWriteLine,
+  SAME_TIME_LABELS,
+  SAME_TIME_ROW,
   tier1CallDetails,
+  tier1DetailLabel,
   episodeRecordChecklist,
+  episodeRecordOnlyLeavesOut,
   episodeRecordTickOffs,
   tier1CallTitle,
   tier1CallsTitle,
+  tier1CallsDetails,
+  tier1SharedTitle,
   tier1KindsPhrase,
   isTier1RecordLabel,
   memorySaveConflictRows,
   toolsNeedingSwitch,
+  PURSUIT_NOUNS,
 } from './grant-switch-guide.js';
-export type { GrantSwitchText, Tier1ToolGuide, Tier1ToolNeed } from './grant-switch-guide.js';
+export type { CalendarWriteLine, GrantSwitchText, PursuitNoun, Tier1Call, Tier1ToolGuide, Tier1ToolNeed } from './grant-switch-guide.js';
 // Whether a held kernel write provably changes only Recued's own stores — the
 // approval ask's "in Recued" vs "outside Recued" sentence.
 export {
+  kernelWriteKeepsHistory,
   kernelWriteStaysInRecued,
+  packWriteStaysInRecued,
   RESERVED_LOCAL_CALENDAR_SLUG,
   tier1WriteStaysInRecued,
   WRITE_STAYS_IN_RECUED_CLAUSE,
@@ -1077,6 +1123,7 @@ export {
   CRON_PRESETS,
   buildCronFromInterval,
   describeCron,
+  ordinal,
 } from './cron-presets.js';
 export {
   WORKING_DAY_CRON_PRESETS, readMonthlyWorkingDay, workingDayCron, readWorkingDayClosedDates, workingDayClosedDates, isWorkingDayCalendarId,
@@ -1114,15 +1161,15 @@ export type {
   RegenPolicy, RegenInputInvariant, RegenDeterminism, RegenTrigger,
 } from './ingredient.js';
 export {
-  isLocalIngredient, isKernelManifest, KERNEL_AUTHOR, GENERATED_PACK_PUBLISHER,
+  isLocalIngredient, isKernelManifest, KERNEL_AUTHOR, GENERATED_PACK_PUBLISHER, madePackTool,
   INGREDIENT_KINDS, KIND_ALLOWED_TIERS,
   // D-203 — canonical RiskTier ladder / rank / label (single source of truth)
   RISK_TIERS, RISK_TIER_SET, isRiskTier, RISK_TIER_RANK, RISK_TIER_LABELS, riskTierLabel,
   // D-136 §A.4 — regen-policy closed lists
   REGEN_TRIGGERS, REGEN_DETERMINISMS, REGEN_INPUT_INVARIANTS,
 } from './ingredient.js';
-export type { ValueHintType, ValueHint, RecipePageBinding } from './value-hint.js';
-export { VALUE_HINT_KEYS, RECIPE_PAGE_BINDING_KEYS, isRecipePageBinding } from './value-hint.js';
+export type { ValueHintType, ValueHint, RecipePageBinding, RecordRefTarget } from './value-hint.js';
+export { VALUE_HINT_KEYS, RECIPE_PAGE_BINDING_KEYS, isRecipePageBinding, recordRefTarget, recordRefWords } from './value-hint.js';
 export {
   isListOfNumbers,
   isListSetting,
@@ -1139,6 +1186,7 @@ export {
   recipeCodeForRpcRefusal,
   recipeCodeForRpcStatus,
   RECORDS_REFUSAL_RECIPE_CODES,
+  WORK_RECORD_REFUSAL_RECIPE_CODES,
   RPC_CODES_LEFT_UNNAMED,
   RPC_REFUSAL_RECIPE_CODES,
 } from './rpc-refusal.js';
@@ -1358,6 +1406,9 @@ export type {
   // D-187 §6 (step 7) — the level-1 door-type axis + the in-place edit rpc request.
   DoorType, AuthorableDoorType, DerivedDoorType, SetContractDoorTypesRequest,
   KeyAuthority, SetContractLimitsRequest,
+  // D-423 — the line below an email that signs in.
+  SignInMailChoice, SignInMailView, SetContractSignInMailRequest,
+  AppCallView, ContractCallsView,
   // D-186 Slice C — session-grant live-control surface DTOs.
   SessionGrantView, SessionGrantPermits,
   SessionGrantListRequest, SessionGrantListResponse, SessionGrantRevokeRequest,
@@ -1389,6 +1440,8 @@ export {
   DERIVED_DOOR_TYPES, derivedDoorType,
   // D-327 — an agreement that is its key's whole authority.
   KEY_AUTHORITIES, isKeyAuthority, isKeyAuthorityContract,
+  // D-423 — what an app is told below an email that brings a sign-in code or a password link.
+  SIGN_IN_MAIL_CHOICES, isSignInMailChoice, signInMailChoice,
 } from './contract-definition.js';
 // D-177 P2 — the N.4 session-grant match predicate (pure). A session grant is a
 // `contract_definition` row with `grant_kind: 'session'`, consumed at the
@@ -1505,6 +1558,10 @@ export type {
   SellerStripeSynchronizeRequest,
   SellerStripeSynchronizeResponse,
   SellerProviderSource,
+  SellerProviderImportRequest,
+  SellerProviderImportItem,
+  SellerProviderImportReview,
+  SellerProviderImportResponse,
   SellerProviderTierSynchronizeRequest,
   SellerProviderTierSynchronizeResponse,
   SellerAcknowledgeLlmGatewayPaidRequest,
@@ -1516,6 +1573,11 @@ export type {
 // `'created' | 'extended'` at a new site.
 export type { ConvergentWriteResult } from './convergent-write.js';
 export { CONVERGENT_WRITE_RESULTS } from './convergent-write.js';
+export {
+  resolveSellerCustomerUsagePolicy,
+  setSellerUsageLimits,
+  type SellerCustomerUsagePolicy,
+} from './seller-usage-policy.js';
 export {
   SELLER_OFFER_KINDS,
   SELLER_OFFER_ID_MAX_LENGTH,
@@ -1804,6 +1866,7 @@ export {
   situationHistoryGrantEntry,
   isOwnerDefaultOnlyEntry,
   isGeneratedPackOpEntry,
+  isMarketplacePackOpEntry,
   ownerOnlyAdjustedAuthorDefault,
 } from './grant-resolve.js';
 // D-177 P5a — batched approval (N.10): the channel-resolved origin unit, the
@@ -1814,9 +1877,11 @@ export type {
   BatchAskKey,
   BatchAskMember,
   BatchAskRecord,
+  ArgsBrief,
   BatchAskState,
   BatchedApprovalItem,
   BatchedApprovalPayload,
+  ListedCall,
   OriginUnit,
   OriginUnitKind,
 } from './batched-approval.js';
@@ -1826,17 +1891,25 @@ export {
   BATCH_ASK_RENDER_MAX_ITEMS,
   BATCH_GRANT_TTL_MS,
   batchAskKeyMatches,
+  batchItemsPlainLister,
+  briefShortArgs,
   deriveOriginUnit,
+  heldArgsPreview,
   projectBatchedApprovalPayload,
+  internalReferencesLine,
   renderBatchItemsBlock,
+  renderBatchItemsPlainly,
   summarizeArgsPreview,
+  namedMomentMs,
 } from './batched-approval.js';
 // D-270 — how an approval's detail rows name a field, shared by the server and the cards.
 export {
-  ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, askDetailLabel, humanizeAskField, KNOWN_FIELD_NAMES,
-  mergeValueLabels, nameValuesIn,
+  ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, askDetailLabel, emptiesDetail, gatheredEmpties, gatheredWarnings, isApprovalWarning, isEmptiesDetail, messageGapDetail, humanizeAskField, isInternalReference, isRetryKey, sharedRecordName,
+  KNOWN_FIELD_NAMES, mergeValueLabels, nameValuesIn, WORKFLOW_NOTES_LABEL,
 } from './ask-detail-label.js';
 export type { ApprovalValueLabels } from './ask-detail-label.js';
+// 2026-12-26 — how what a visitor sent through one of the owner's links reads wherever the owner decides about it.
+export { acceptsVisitorRequest, isVisitorRequestNote, visitorRequestTimeZone } from './visitor-request.js';
 // D-336 (spec §42) — an email passed encoded, read by its headers on an approval.
 export { describeEncodedEmail, readEncodedEmailHeaders, type EncodedEmailHeaders } from './encoded-email.js';
 // D-166 override-write path — rpc DTOs + pure wire normalizer for the
@@ -2129,6 +2202,8 @@ export {
   ACTORS,
   isActor,
   executionSourceContractId,
+  AUTO_RUN_TICK_EVENT_KIND,
+  automationOfReactiveRun,
   executionSourceHasContract,
   ownerApprovesCallsOf,
   STDIO_MCP_TOKEN_ID,
@@ -2275,6 +2350,7 @@ export {
   evaluateScopeRestrictions,
   matchScopePattern,
   deriveDispatchScope,
+  dispatchDataSwitch,
 } from './policy-enforcement.js';
 export type {
   AdmissionDenyCode,
@@ -2575,7 +2651,9 @@ export {
   parseAddress,
   splitAddressList,
   parseAddressListEmails,
+  emailLocalPart,
   fallbackDisplayName,
+  namesSpelledBy,
   // D-205 #5 — the ContactSources an IMPORT stamps (observe refuses them; the C-2
   // cutover backfill skips them; only these may be stamped on a created row).
   CONTACT_IMPORT_ROW_SOURCES,
@@ -2827,6 +2905,7 @@ export {
   CONNECTION_API_TIMEOUT_MS,
   OAUTH2_REFRESH_LEAD_MS,
   MCP_CLIENT_IDLE_TIMEOUT_MS,
+  MCP_PROGRAM_START_MS,
   ENRICHMENT_TRUST_MIN_DEFAULT,
   CONNECTION_CREDENTIAL_ROTATION_ATTEMPT_ID_REGEX,
   CONNECTION_CREDENTIAL_SAFE_STOP_TOKEN_REGEX,
@@ -2845,7 +2924,9 @@ export type {
   ConnectionAuth,
   HeaderAuthEntry,
   BodyFieldAuthEntry,
+  EnvAuthEntry,
   HeaderAuthIssue,
+  EnvAuthIssue,
   ConnectionRecord,
   ConnectionHealth,
   McpPushCapability,
@@ -2880,6 +2961,7 @@ export {
   // its own copy (the descriptor list, the enrollment form, the handler's
   // enrollable set) now derives from this one.
   CONNECTION_AUTH_TYPES,
+  API_FORM_AUTH_TYPES,
   // D-192 CORE #6 make-live — the same seam for the messenger SEND path, so the
   // enroll gate and every generic outbound path agree on what a chat-transport
   // credential is. Replaces two hand-rolled `auth.type !== 'bearer'` checks that
@@ -2894,6 +2976,8 @@ export {
   describeHeaderAuthIssue,
   validateBodyFieldAuthEntries,
   describeBodyFieldAuthIssue,
+  validateEnvAuthEntries,
+  describeEnvAuthIssue,
   MAX_HEADER_AUTH_ENTRIES,
   // granted-scopes — shared row-column parse (view + server-side record decode).
   parseGrantedScopesJson,
@@ -2920,7 +3004,7 @@ export {
   scopeCoverage,
   UNECHOED_AUTHORIZATION_SCOPES,
 } from './connection-scope-coverage.js';
-export type { ScopeCoverage } from './connection-scope-coverage.js';
+export type { PackSignInNeeds, ScopeCoverage } from './connection-scope-coverage.js';
 
 // D-128 Phase 4 — vendor-entity registry. Empty at D-128; vendor Ds
 // (D-129 HubSpot, D-130 Salesforce) populate. Validator gates
@@ -3171,6 +3255,7 @@ export {
   getVendorProvider,
   listVendorProviders,
   resolveVendorOAuthEndpoints,
+  vendorNeedsHttpsCallback,
   vendorOAuthRequestedScopes,
   buildVendorAuthorizeUrl,
   resolveVendorOAuthRuntimeBase,
@@ -3547,9 +3632,11 @@ export type {
   ReminderListRequest,
   ReminderListPageInput,
   ReminderListCursor,
+  ReminderCreateInput,
   ReminderCreateResult,
   ReminderCreateRequest,
   ReminderRecordReference,
+  ReminderUpdateInput,
   ReminderUpdateResult,
   ReminderCancelResult,
   ReminderFollowUp,
@@ -3565,8 +3652,16 @@ export type { ReminderTriageAction, ReminderTriagePreviewRequest, ReminderTriage
 // D-269 step 3 follow-on — zoned wall clock, shared by the server sweep and the
 // client's quiet-hours preview (which cannot import from `backend/`).
 export { zonedWallClockToEpochMs, zoneOffsetMsAt, cronZoneFor } from './zoned-wall-clock.js';
+// Date text with no zone, read on the owner's clock and not the server's.
+export { listPage, MAY_HAVE_MORE, HAS_MORE, isPlainRecord, isTechnicalLink } from './list-page.js';
+export { dateTextMs, knownTimeZone } from './date-text.js';
 export { calendarWallClockCandidates, calendarWallClockValue } from './calendar-wall-clock.js';
-export { localCalendarWeeklySpans, localCalendarWeeklySpansForWeeks, LOCAL_CALENDAR_WEEKLY_LIMIT } from './local-calendar-weekly.js';
+export { CALENDAR_CREATE_REPEAT_ARGS, calendarCreateRepeat, calendarRepeatedCall, type CalendarRepeatDates, type CalendarRepeatedCall } from './calendar-create-call.js';
+export {
+  CALENDAR_REPEAT_MAX_MONTHS, CALENDAR_REPEAT_MAX_WEEKS, calendarEventRepeatRule, calendarMonthDayWords, calendarNthWords, calendarRepeatDays, calendarRepeatWords,
+  calendarWeeklyDaysWords, normalizeCalendarEventRepeat, type CalendarEventMonthlyRepeat, type CalendarEventRepeat, type CalendarEventWeeklyRepeat, type CalendarMonthDay,
+} from './calendar-repeat.js';
+export { calendarEventOnFirstDate, calendarRepeatSpans, localCalendarRepeatSpans, localCalendarSeries, localCalendarWeeklySpansForWeeks, LOCAL_CALENDAR_WEEKLY_LIMIT, type LocalCalendarSeries } from './local-calendar-weekly.js';
 export { isWithinTimeWindow, wallClockAt, type TimeWindow, type WallClock } from './time-window.js';
 // A due at UTC midnight names a DAY (live drive: "due Monday" read overdue on
 // Sunday evening in Pacific time). One rule, every reader.
@@ -3676,6 +3771,7 @@ export type {
   MailHistoryStart,
   MailHistory,
   MailHistorySetRequest,
+  MailSentState,
   MailboxSyncWatch,
   MailboxSyncWatchSetRequest,
   // D-117 — calendar caps live on the same instance row as the file
@@ -3709,9 +3805,11 @@ export {
   CALENDAR_QUOTA_BYTES_DEFAULT,
   CalendarAdapterError,
 } from './calendar.js';
-export { CALENDAR_EVENT_ALERT_MINUTES_MAX, CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, isCalendarEventAlertMinutes, normalizeCalendarEventGuests, normalizeCalendarEventWeeklyRepeat, calendarEventWeeklyRule } from './calendar-event-rpc.js';
+export { CALENDAR_EVENT_ALERT_MINUTES_MAX, CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, isCalendarEventAlertMinutes, normalizeCalendarEventGuests } from './calendar-event-rpc.js';
 export { calendarTaskIdentity, calendarTaskIdentityKey, canScheduleTask, readCalendarTaskIdentity, type CalendarTaskIdentity } from './calendar-event-rpc.js';
-export type { CalendarEventGuest, CalendarEventWeeklyRepeat, CalendarEventCreated, CalendarEventSeriesCreated } from './calendar-event-rpc.js';
+export { CALENDAR_ALERT_CHOICES, CALENDAR_ALL_DAY_ALERT_CHOICES, calendarAlertArg, calendarAlertAt, calendarAlertReminders, calendarAlertWords, calendarEventAlerts, calendarLaterDatesWords } from './calendar-alert.js';
+export type { CalendarEventAlertSetting, CalendarEventAlertSource } from './calendar-event-rpc.js';
+export type { CalendarEventGuest, CalendarEventCreated, CalendarEventSeriesCreated } from './calendar-event-rpc.js';
 export * from './calendar-meeting-note.js';
 export * from './calendar-busy-share.js';
 export { AVAILABILITY_POLL_LIMITS, RECEPTION_AVAILABILITY_POLL_PATH } from './availability-poll.js';
@@ -3824,7 +3922,7 @@ export type {
 } from './supervision.js';
 
 // D-179 P1 — dishes (execution instances); P3 — dish groups.
-export type { Dish, DishGroup, DishLastRun, DishListRow, DishRunRow, DishWebhookDoorChange } from './dish.js';
+export type { Dish, DishGroup, DishLastRun, DishListRow, DishReview, DishReviewRequest, DishRunRow, DishWebhookDoorChange } from './dish.js';
 export type { DishGroupEditorState, DishGroupEditorChangeRequest, DishGroupMember, DishGroupSetting, DishGroupValue } from './dish.js';
 export {
   DISH_ID_PREFIX,
@@ -3840,6 +3938,8 @@ export {
 } from './dish.js';
 // D-410 slice 3 — the AI automation on a dish, its turn, and the floors under its incident rank.
 export * from './ai-automation.js';
+export * from './free-mail-domains.js';
+export * from './lookalike-domain.js';
 // D-410 slice 4a — a case's playbook: the support playbook's variables, states, timers and moves.
 export * from './ai-automation-playbook.js';
 // D-410 slice 4b — an AI automation's What it does (§17.3).
@@ -3869,6 +3969,9 @@ export {
   MESSENGER_ON_SHORTHAND,
   RECEPTION_ON_SHORTHAND,
   FORM_RESPONSE_ON_SHORTHAND,
+  FILE_EVENT_NAME_SHAPE,
+  FILE_EVENT_FOLDER_SHAPE,
+  FILE_EVENT_SENT,
   parseTriggerOn,
   whereToDispatchFilter,
   compileTriggerSugarEntry,
@@ -3921,8 +4024,13 @@ export type {
   RecipePiiDisclosureEntry,
 } from './recipe-pii-trace.js';
 export {
+  LLM_NON_PAYLOAD_KEYS,
   PII_FLOW_RULES,
   PII_LIST_SEGMENT,
+  isBeyondHiding,
+  isOfItem,
+  piiPlaceText,
+  piiTagsFor,
   tracePiiFlow,
   deriveAutoPiiFieldInjections,
   recipePiiPostureHasContent,
@@ -4111,6 +4219,8 @@ export {
   canBindHostname,
   HOSTNAME_ADDRESS_USES,
   isHostnameAddressUse,
+  HOSTNAME_PUBLIC_PORT_FAILURES,
+  isProgramPort,
 } from './hostname.js';
 export type {
   HostnameCertSource,
@@ -4139,6 +4249,9 @@ export type {
   HostnameAddressChoice,
   HostnameAddressUsesResponse,
   HostnameSetAddressUseRequest,
+  HostnameSetProgramRequest,
+  HostnameSetProgramResponse,
+  HostnamePublicPortFailure,
 } from './hostname.js';
 
 // D-235 P1 — bring-your-own-domain enrolment + preflight.
@@ -4403,6 +4516,14 @@ export type {
   ReceptionTableName,
   ReceptionSubmissionRecordKind,
 } from './reception.js';
+
+// D-426 §§ 2, 5 — programs under Reception.
+export { RECEPTION_OWN_WORDS, RECEPTION_PROGRAM_LIMIT, receptionProgramWordError } from './reception-program.js';
+export type {
+  ReceptionProgram, ReceptionProgramStatus, ReceptionProgramWordError, ReceptionProgramErrorCode,
+  ReceptionProgramListResult, ReceptionProgramSetInput, ReceptionProgramSetResult,
+  ReceptionProgramRemoveInput, ReceptionProgramRemoveResult,
+} from './reception-program.js';
 
 // D-149 P3 — `public_endpoint_registry` rpc + source-query allowlist
 // + per-IP rate-limit substrate. Registry rpc contracts mirror the
@@ -5153,6 +5274,7 @@ export {
   // D-225 auto-mint — the raw-op wire prefix, shared with the loopback filter.
   RAW_OP_TOOL_PREFIX,
   CANONICAL_OP_TOOL_PREFIX,
+  isPackActionTool,
   buildDefaultMcpInboundTokenGrants,
   isMcpInboundTokenActive,
   isMcpInboundTokenToolAuthorized,
@@ -5176,6 +5298,7 @@ export type {
   ChatDispatchResult,
   ChatRunHeld,
   InternalToolRegistry,
+  ToolCatalogView,
   HeldCallNotices,
   ChatModelRoutingLayer,
   ChatModelSourceId,
@@ -5700,6 +5823,8 @@ export {
   selfServesOAuthCallback,
   vendorOAuthCallbackUrlForPwa,
   vendorOAuthAlternateCallbackUrl,
+  openerRelayState,
+  readLoopbackOpenerFromState,
   alternateOAuthCallbackUrl,
   oauthCallbackUrlForPwa,
   pickOAuthCallbackHost,
@@ -5831,6 +5956,7 @@ export type {
   ServerBootstrapStageResult,
   ServerStatus,
   ServerPressureReclaimResult,
+  RecipeInstallFailure,
   TlsDomainUploadErrorDetails,
   RpcHandler,
   HandlerRegistry,
@@ -6168,7 +6294,7 @@ export type {
 // `runYieldIsTotalRefusal` is the shared reading of that yield: one definition
 // for the owner-facing notice, the reactive predicate and the case compiler, so
 // three surfaces cannot drift into three different ideas of "produced nothing".
-export { deriveRunYield, runYieldIsTotalRefusal } from './execution-rpc.js';
+export { deriveRunYield, runFilesUnsaved, runYieldIsTotalRefusal } from './execution-rpc.js';
 // D-410 slice 1c — a run's refused items, by item.
 export { RUN_REFUSALS_MAX, type RunRefusal } from './execution-rpc.js';
 export { RUN_SEARCH_OUTCOMES, RUN_SEARCH_TIME_RANGES, parseRunSearchFilters, parseRunSearchScope,
@@ -6286,6 +6412,7 @@ export {
 } from './file-meta.js';
 export type { FileMetaProjection } from './file-meta.js';
 export { parseRemoteFileRecordId, remoteFileRecordId } from './remote-file-record-id.js';
+export type { StoredFileDescription } from './stored-file.js';
 export { CONNECTED_PDF_MAX_BYTES, CONNECTED_PDF_TURN_KEY, connectedPdfContextOf, connectedPdfQuestion,
   connectedPdfSelectable, readConnectedPdfQuestion } from './connected-pdf-question.js';
 export type { ConnectedPdfContext } from './connected-pdf-question.js';
@@ -6460,6 +6587,7 @@ export type {
   WorkEntityCanonicalTransformFn,
   WorkEntityCanonicalDerivation,
   WorkEntityCanonicalNumberEquals,
+  WorkEntityCompletionStatus,
   WorkEntityCanonicalTransformDerivation,
   WorkEntitySourceProjection,
   WorkEntitySourceRelationship,
@@ -6614,6 +6742,8 @@ export type {
 } from './mail-compose/index.js';
 export {
   MAIL_COMPOSE_MODES,
+  MAIL_SOURCE_LABEL,
+  mailHtmlWords,
   normalizeMailSend,
   EMPTY_MAIL_COMPOSE_VALUES,
   MAIL_COMPOSE_AI_ACTIONS,
@@ -6640,6 +6770,16 @@ export {
   composePayloadToSendRecipeConfig,
   SAVE_COMPOSED_DRAFT_TO_MAILBOX_RECIPE_ID,
   SEND_COMPOSED_MAIL_RECIPE_ID,
+  FORWARD_MAIL_RECIPE_ID,
+  SEND_FILE_BY_MAIL_RECIPE_ID,
+  MAIL_SEND_RECIPE_IDS,
+  isMailSendRecipe,
+  MAIL_FORWARD_NOTE_MAX,
+  type MailForwardComposeResult,
+  type MailFileComposeResult,
+  type MailAttachmentFile,
+  type MailAttachmentUnavailable,
+  type MailAttachmentsReadResult,
   composeRewriteRecipeConfig,
   REWRITE_COMPOSED_MAIL_RECIPE_ID,
   composeDraftRecipeConfig,
@@ -6663,6 +6803,8 @@ export {
   formFromCanonicalSchema,
   formFromCanonicalSchemaWithExtension,
   humanizeName,
+  canonicalFieldWords,
+  formForEdit,
   BUILTIN_VALIDATORS,
   evaluateShowIf,
   resolveDiscriminatedVariant,
@@ -7551,6 +7693,8 @@ export type { PureWorkflowStepKind } from './approval.js';
 // Epoch normalisation for recent timestamps — the single decider of
 // unix-ms vs unix-seconds. See recent-date.ts for why the window is bounded.
 export {
+  dotNetDateText,
+  serviceDateText,
   toRecentMs,
   RECENT_MS_MIN,
   RECENT_MS_MAX,
@@ -7626,7 +7770,9 @@ export * from './records-view.js';
 export * from './task-data-view.js';
 export * from './commitment-data-view.js';
 export * from './preapproval.js';
+export * from './preapproval-rows.js';
 export * from './operation-phrase.js';
+export * from './permission-words.js';
 
 export * from './chat-turn-queue.js';
 export * from './chat-saved-draft.js';
@@ -7693,6 +7839,9 @@ export type { MailboxCollection, MailboxSetting } from './mailbox-settings.js';
 // D-402 slice H2 — the settings that name one of the owner's browsers.
 export { browserStepBinding, recipeBrowserSettings, recipeBrowserSteps } from './browser-settings.js';
 export type { BrowserSetting, BrowserSettingStep } from './browser-settings.js';
+/** The settings that name one of the owner's projects. */
+export { FEDERATED_PROJECTS_CATALOG, PROJECT_ARGUMENT_OPS, readProjectSettings, recipeProjectSettings } from './project-settings.js';
+export type { OwnProjectId, ProjectSetting } from './project-settings.js';
 /** D-323 — what chat offers to install when nothing installed can do the job. */
 export { INSTALL_OFFER_LIMIT, INSTALL_OFFER_RECIPE_NAMES_LIMIT, installOffersOf } from './install-offers.js';
 export type { InstallOffer } from './install-offers.js';
@@ -7702,6 +7851,11 @@ export type { ChatAssetProjectionScope, ChatSourceCitation } from './chat-source
 // D-315 — mail facts: the built-in fact types, the template shape, the fact and
 // thing records, and the event vocabulary.
 export * from './mail-facts.js';
+export * from './arrival-key.js';
+export * from './arrival-offer.js';
+export * from './goals.js';
+export * from './goal-source.js';
+export * from './goal-work.js';
 export {
   MAIL_CHAT_ASK_PREFIX_DEFAULT,
   MAIL_CHAT_ASK_PREFIX_MAX_LENGTH,
@@ -7729,6 +7883,10 @@ export {
   type MailChatDoorCheck,
   type MailChatDoorCheckResult,
   type MailChatDoorRecentRequest,
+  type MailChatDoorRecentArgs,
+  type MailChatDoorRecentResult,
+  MAIL_CHAT_TEST_TTL_MS,
+  mailChatTestSubject,
   type MailChatDoorSettings,
   type MailChatEnrolFailure,
   type MailChatEnrolledSender,
@@ -7838,6 +7996,7 @@ export type { BodyNumbersMode, HeldReadHooks } from './body-numbers.js';
 export * from './yours.js';
 // 2026-12-11 (D-342 §56) — a pursuit's target read as a number and what it measures: a total or a best.
 export * from './pursuit-target.js';
+export * from './asset-links.js';
 export * from './asset-replacement.js';
 export type * from './asset-contents-check.js';
 export * from './asset-inventory.js';
@@ -7846,18 +8005,19 @@ export * from './asset-writer-setup.js';
 export * from './asset-fact-context.js';
 export * from './asset-documents.js';
 export * from './asset-search-terms.js';
+export * from './asset-facts.js';
 export * from './proactive-history.js';
 export type {
   SituationBasis, SituationVerdict, SituationReason, SituationRef, SituationPlace,
   SituationDimension, SituationWindow, TripDetails, SituationAssetDetails, SituationGoalDetails, SituationRecordedDays, SituationPursuitPace, SituationPursuitPaceState,
   SituationQuery, SituationQueryInput, SituationFact, SituationItem,
-  SituationCluster, SituationResult, SituationState, SituationDismissal,
+  SituationCluster, SituationCalendar, SituationTargetDay, SituationResult, SituationDue, SituationState, SituationDismissal,
   SituationSnapshot, SituationRevision, SituationDigestLookAhead, SituationDeliverySettings, SituationDeliveryStatus, ProactiveToday,
   SituationAgendaSettings, SituationAgendaStatus, SituationCloseDaySettings, SituationCloseDayStatus, EmailClosingReplyStatus,
   SituationRunTiming, SituationSuggestionsOutcome,
   SituationStreamKind, SituationStreamSettings, SituationStreamStatus, SituationStreamsStatus, SituationStreamPreview,
 } from './situation.js';
-export { SITUATION_QUERY_SCHEMA, SITUATION_CONTEXT_MAX_BYTES, SITUATION_SUGGESTIONS_NOTES_MAX, SITUATION_TOOL_MAX_ITEMS, parseSituationQueryInput } from './situation.js';
+export { ASSET_LOAN_KIND, SITUATION_QUERY_SCHEMA, SITUATION_CONTEXT_MAX_BYTES, SITUATION_SUGGESTIONS_NOTES_MAX, SITUATION_TOOL_MAX_ITEMS, parseSituationQueryInput, situationDay } from './situation.js';
 
 export { isContactAnnualDate, contactExcludedFromProactive } from './contact.js';
 export type { ContactRelationship, ContactPrivacyMark } from './contact.js';
@@ -7869,6 +8029,7 @@ export * from './pack-repair.js';
 export * from './recipe-run-capture.js';
 
 export * from './connection-replacement.js';
+export * from './mcp-import.js';
 
 export * from './permission-regression.js';
 
@@ -7900,6 +8061,7 @@ export {
 } from './contact-recipient-groups.js';
 export * from './csv-toolkit-authoring.js';
 export { typedKernelArguments, type KernelArgumentSchema } from './kernel-argument-schema.js';
+export { workWriteFieldIssue, type WorkWriteOperation } from './work-entity-input.js';
 export * from './file-content-read.js';
 export * from './search-passage.js';
 
@@ -7914,6 +8076,7 @@ export type { CalendarFollowUpRef, CalendarFollowUpMeeting, CalendarFollowUpTask
 export * from './task-handoff.js';
 export * from './task-time.js';
 export type * from './invoice-hours-review.js';
+export type * from './expense-claims.js';
 export * from './task-pending-title.js';
 export * from './task-duplicates.js';
 export { readReminderMailReference, sameReminderMailReference, reminderMailReference } from './reminder.js';

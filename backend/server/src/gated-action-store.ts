@@ -258,7 +258,7 @@ export const reconcileInterruptedGatedActionsAtBoot = async (
     if (await options.preserve?.(record)) continue;
     const settled = await store.finish(record.action_ref, {
       status: 'in_doubt',
-      status_message: 'Recued restarted while this approved operation was dispatching. Inspect Logs before retrying.',
+      status_message: 'Recued restarted while it was doing this and cannot tell whether it went through. Check Logs before you try again.',
       result: { reason: 'server_restarted_while_dispatching' },
       observed: { items: 1, succeeded: 0, failed: 0 },
     });
@@ -547,7 +547,7 @@ export const projectGatedActionReceipt = (
   status: record.status,
   terminal: isGatedActionTerminal(record.status),
   status_message: record.status_message + (record.local_receipt && record.status !== 'succeeded'
-    ? ' The local change has a saved confirmation.' : ''),
+    ? ' Recued has since found the change saved.' : ''),
   created_at: record.created_at,
   updated_at: record.updated_at,
   change_seq: record.change_seq,
@@ -646,30 +646,31 @@ export const projectGatedActionApprovalGroup = (
     ? receipts[0]!.status_message
     : !terminal
       ? status === 'dispatching'
-        ? `Approved actions are dispatching (${receipts.length} operation${receipts.length === 1 ? '' : 's'}).`
-        : `Waiting for approval (${receipts.length} operation${receipts.length === 1 ? '' : 's'}).`
+        ? `Approved, and being done now (${receipts.length} actions).`
+        : `Waiting for approval (${receipts.length} actions).`
       : status === 'in_doubt'
-        ? 'At least one approved operation has an uncertain outcome. Inspect Logs before retrying.'
+        ? 'Recued cannot tell whether everything you allowed went through. Check Logs before you try again.'
         : status === 'partial'
-          ? `${counts.succeeded + counts.dispatched} of ${counts.items} approved item${counts.items === 1 ? '' : 's'} completed or were handed off.`
+          ? `${counts.succeeded + counts.dispatched} of ${counts.items} approved items went through${counts.dispatched > 0 ? ' or were passed on' : ''}.`
           : status === 'dispatched'
             ? counts.succeeded > 0
-              ? `${counts.succeeded} approved item${counts.succeeded === 1 ? '' : 's'} completed; ${counts.dispatched} operation${counts.dispatched === 1 ? '' : 's'} handed off.`
-              : `${counts.dispatched} approved operation${counts.dispatched === 1 ? '' : 's'} handed off.`
+              ? `${counts.succeeded} went through; ${counts.dispatched} ${counts.dispatched === 1 ? 'was passed on and finishes' : 'were passed on and finish'} on ${counts.dispatched === 1 ? 'its' : 'their'} own.`
+              : `${counts.dispatched} ${counts.dispatched === 1 ? 'was passed on and finishes on its' : 'were passed on and finish on their'} own.`
             : status === 'succeeded'
-              ? `${counts.succeeded} approved item${counts.succeeded === 1 ? '' : 's'} completed.`
+              ? `All ${counts.succeeded} went through.`
               : status === 'denied'
-                ? 'The owner denied the pending action.'
+                ? 'They were declined and were not done.'
                 : status === 'cancelled'
-                  ? 'The pending action was cancelled.'
-                  : 'The approved action failed.';
+                  ? 'They were cancelled.'
+                  : 'None of them went through.';
 
   return {
     approval_ref: approvalRef,
     status,
     terminal,
-    status_message: statusMessage + (receipts.some(receipt => receipt.local_receipt) && status !== 'succeeded'
-      ? ' A local change has a saved confirmation.' : ''),
+    // One receipt already says it in its own message.
+    status_message: statusMessage + (receipts.length > 1 && receipts.some(receipt => receipt.local_receipt) && status !== 'succeeded'
+      ? ' At least one of the changes is saved in Recued.' : ''),
     action_refs: receipts.map((receipt) => receipt.action_ref),
     ...counts,
     updated_at: Math.max(...receipts.map((receipt) => receipt.updated_at)),
@@ -1080,7 +1081,7 @@ export const createGatedActionStore = (
               : {
                   status: 'dispatching',
                   status_message:
-                    input.status_message ?? 'Approved; dispatching the held operation.',
+                    input.status_message ?? 'Approved, and being done now.',
                   dispatch_attempt_id: input.attempt_id,
                 });
           return updated.status === 'dispatching'
@@ -1152,7 +1153,7 @@ export const createGatedActionStore = (
             : {
                 status: 'dispatching',
                 status_message:
-                  status_message ?? 'Approved; dispatching the held operation.',
+                  status_message ?? 'Approved, and being done now.',
               });
       });
     },
@@ -1169,7 +1170,7 @@ export const createGatedActionStore = (
             : {
                 status: 'awaiting_approval',
                 status_message:
-                  status_message ?? 'The operation requires renewed owner approval.',
+                  status_message ?? 'It needs a yes again.',
                 current_checkpoint_id: checkpoint_id,
                 dispatch_attempt_id: undefined,
               });
@@ -1214,7 +1215,8 @@ export const createGatedActionStore = (
           const proof = options.localMutationReceipt?.(current);
           return {
             status: proof ? 'succeeded' : input.status,
-            status_message: proof ? 'The local change committed. No automatic replay was needed.' : input.status_message,
+            // The proof is the saved change itself, made once: whatever the run said of it, it is done.
+            status_message: proof ? 'The change is saved in Recued.' : input.status_message,
             ...(proof ? { local_receipt: proof } : {}),
             terminal_at: at,
             expires_at: at + terminalRetentionMs,
@@ -1248,7 +1250,7 @@ export const createGatedActionStore = (
           return {
             status: 'dispatched',
             status_message: input.status_message
-              ?? 'The approved peer question was handed off; its authenticated answer has returned.',
+              ?? 'The question was sent to the other server, and its answer is here.',
             terminal_at: at,
             expires_at: at + terminalRetentionMs,
             result: {

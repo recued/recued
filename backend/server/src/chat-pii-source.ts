@@ -9,11 +9,10 @@ import {
 import { piiEgress } from '@recued/gateway';
 import type { EntityPromptPart, PromptPart } from '@recued/middleware';
 
-import type { RetainedAliasCandidate } from './storage/chat-store.js';
+import { MAX_RETAINED_CANDIDATES, type RetainedAliasCandidate } from './storage/chat-store.js';
 
 export const MAX_ENTITY_PARTS = 64;
 export const MAX_ENTITY_RECORDS = 256;
-const MAX_RETAINED_CANDIDATES = 1_024;
 const MAX_SOURCE_BYTES = 1_048_576;
 const MAX_SOURCE_VALUES = 8_192;
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -477,9 +476,8 @@ const projectPacket = (
     )) {
       const key = `${field.kind}\u0000${value}`;
       if (seen.has(key)) continue;
-      if (out.length >= MAX_RETAINED_CANDIDATES) {
-        throw new Error('chat-pii-source: retained candidate limit exceeded');
-      }
+      // The first ones, not none: a list this long says by its length that it may have been cut.
+      if (out.length >= MAX_RETAINED_CANDIDATES) return out;
       retainedBytes += textEncoder.encode(value).byteLength;
       if (retainedBytes > MAX_SOURCE_BYTES) {
         throw new Error('chat-pii-source: retained candidate byte limit exceeded');

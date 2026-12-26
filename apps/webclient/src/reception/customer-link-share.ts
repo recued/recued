@@ -1,4 +1,6 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { CustomerRequestClock } from './customer-request-clock.js';
+import { paintSecretLink, secretLink, secretToggleLabel, toggleSecretLink } from '../shell/secret-on-screen.js';
 
 /** Keep bearer links in the current view only. A late clipboard response must
  * never update a replacement view or a disposed route. */
@@ -28,13 +30,16 @@ export const mountCustomerLinkShare = (opts: {
   const expiry = doc.createElement('p'); expiry.textContent = 'Expires ';
   const time = doc.createElement('time');
   time.dateTime = new Date(opts.expiresAt).toISOString();
-  time.textContent = new Date(opts.expiresAt).toLocaleString(undefined, { timeZoneName: 'short' });
+  time.textContent = formatClientDateTime(opts.expiresAt);
   expiry.appendChild(time); root.appendChild(expiry);
   const label = doc.createElement('label'); label.textContent = opts.label;
-  const input = doc.createElement('input'); input.type = 'url'; input.readOnly = true; input.value = opts.url;
+  // The link paints its server's address and a mask until Show (`../shell/secret-on-screen.ts`).
+  const input = doc.createElement('input'); input.type = 'url'; input.readOnly = true; paintSecretLink(input, opts.url);
   label.appendChild(input); root.appendChild(label);
   input.addEventListener('focus', () => input.select());
   const copy = doc.createElement('button'); copy.type = 'button'; copy.textContent = 'Copy link'; root.appendChild(copy);
+  const show = doc.createElement('button'); show.type = 'button'; show.textContent = secretToggleLabel(false, 'the link');
+  show.addEventListener('click', () => toggleSecretLink(input, show)); root.appendChild(show);
   const message = doc.createElement('p'); message.setAttribute('role', 'status'); root.appendChild(message);
   const retry = doc.createElement('button'); retry.type = 'button'; retry.textContent = 'Check link availability'; retry.hidden = true; root.appendChild(retry);
   let revision = 0; let available = true; let disposed = false;
@@ -51,7 +56,7 @@ export const mountCustomerLinkShare = (opts: {
   const now = opts.now ?? Date.now;
   const expired = () => now() >= opts.expiresAt;
   const unavailable = (isExpired = false) => {
-    revision++; available = false; copy.disabled = true; input.disabled = true; input.value = ''; retry.hidden = true;
+    revision++; available = false; copy.disabled = true; input.disabled = true; paintSecretLink(input, ''); show.disabled = true; retry.hidden = true;
     heading.textContent = 'Link unavailable';
     help.textContent = isExpired ? 'This saved link has expired. Review the request before preparing another link.'
       : 'This saved link is no longer available. Review the request in history before sharing another link.';
@@ -70,7 +75,7 @@ export const mountCustomerLinkShare = (opts: {
   };
   const checking = () => {
     if (disposed) return;
-    revision++; available = false; copy.disabled = true; input.disabled = true; input.value = ''; retry.hidden = true;
+    revision++; available = false; copy.disabled = true; input.disabled = true; paintSecretLink(input, ''); show.disabled = true; retry.hidden = true;
     heading.textContent = 'Checking saved link';
     message.textContent = 'Checking whether this saved link is still available…';
   };
@@ -79,7 +84,7 @@ export const mountCustomerLinkShare = (opts: {
     if (expired()) { unavailable(true); return Promise.resolve(false); }
     if (!opts.check) return Promise.resolve(available);
     if (inFlight?.revision === revision) return inFlight.promise;
-    const selection = doc.activeElement === input && !input.disabled && input.value === opts.url
+    const selection = doc.activeElement === input && !input.disabled && secretLink(input) === opts.url
       ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection, interaction,
         fallback: message.textContent?.startsWith('Copy is unavailable.') ? message.textContent : undefined } : undefined;
     checking(); const current = revision;
@@ -92,7 +97,8 @@ export const mountCustomerLinkShare = (opts: {
         })]);
         if (disposed || !root.isConnected || current !== revision) return false;
         if (!valid || expired()) { unavailable(expired()); return false; }
-        available = true; copy.disabled = false; input.disabled = false; input.value = opts.url;
+        available = true; copy.disabled = false; input.disabled = false; paintSecretLink(input, opts.url);
+        show.disabled = false; show.textContent = secretToggleLabel(false, 'the link');
         heading.textContent = opts.heading;
         help.textContent = 'This saved link is still available. Copy it to share with your customer.';
         message.textContent = 'Link available.';

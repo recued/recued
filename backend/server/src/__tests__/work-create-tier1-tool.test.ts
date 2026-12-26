@@ -227,6 +227,9 @@ describe('work.create — every field goes where its kind keeps it, on the real 
       promised_for_at: '2026-10-02T15:00:00+02:00',
     }, ctx()));
     expect(store.readCommitment(timed.result.id)?.promised_for_at).toBe(Date.parse('2026-10-02T13:00:00Z'));
+    // ⛔ 2026-12-24 — 7:00 PM in Chicago is midnight UTC, which alone would be kept as the whole of the next day.
+    const evening = created(await create({ kind: 'commitment', title: 'Anna sends the photos', direction: 'inbound', promised_for_at: '2026-10-01T19:00:00-05:00' }, ctx()));
+    expect(store.readCommitment(evening.result.id)?.promised_for_at).toBe(Date.UTC(2026, 9, 2) + 1);
   });
 
   it('a task and a note are created as before', async () => {

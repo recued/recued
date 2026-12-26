@@ -174,7 +174,18 @@ describe('buildBackfillMetadata', () => {
       { last_run_at: last, cron_expression: '0 * * * *' },
       last + 6 * HOUR,
     );
-    expect(meta).toEqual({ missed_cycles: 5, last_run_at_before: last });
+    expect(meta).toEqual({ missed_cycles: 5, last_run_at_before: last, due_at: last + 6 * HOUR });
+  });
+
+  it('⛔ says when the run was due: the last one missed, on the schedule’s own clock', () => {
+    // Mondays at nine in Berlin; the server sleeps from one Monday to the Tuesday two weeks on.
+    const monday = Date.UTC(2026, 11, 7, 8, 0, 0), tuesday = Date.UTC(2026, 11, 22, 10, 30, 0);
+    const weekly = { last_run_at: monday, cron_expression: '0 9 * * 1', time_zone: 'Europe/Berlin' };
+    expect(buildBackfillMetadata(weekly, tuesday))
+      .toEqual({ missed_cycles: 1, last_run_at_before: monday, due_at: Date.UTC(2026, 11, 21, 8, 0, 0) });
+    // One the owner took out is not one that was due.
+    expect(buildBackfillMetadata({ ...weekly, skipped_occurrences: [Date.UTC(2026, 11, 21, 8, 0, 0)] }, tuesday))
+      .toEqual({ missed_cycles: 0, last_run_at_before: monday, due_at: Date.UTC(2026, 11, 14, 8, 0, 0) });
   });
 
   it('⛔ the AUDIT count is exact where the CARD count is capped — different cadences of use', () => {
@@ -187,7 +198,7 @@ describe('buildBackfillMetadata', () => {
     expect(countOutstandingOccurrences('0 * * * *', last, now, DISPLAY_OCCURRENCE_LIMIT))
       .toEqual({ count: 99, capped: true });
     expect(buildBackfillMetadata({ last_run_at: last, cron_expression: '0 * * * *' }, now))
-      .toEqual({ missed_cycles: 215, last_run_at_before: last });
+      .toEqual({ missed_cycles: 215, last_run_at_before: last, due_at: now });
   });
 
   it('reports "unknown" on an unreadable cron but still records last_run_at_before', () => {

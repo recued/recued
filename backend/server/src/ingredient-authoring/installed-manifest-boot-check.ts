@@ -179,23 +179,8 @@ export type NotifyUnrunnablePacks = (
 export const notifyUnrunnablePacks = async (
   found: ReadonlyArray<UnrunnableInstalledManifest>,
   notify: NotifyUnrunnablePacks,
-  /** ⚠ OPTIONAL BECAUSE THE BASE URL IS, NOT BECAUSE THE ROUTE IS.
-   *
-   *  🔑 An earlier revision of this comment claimed no URL could be built here
-   *  at all, reasoning from ONE helper (`buildOwnerSurfaceLink` is per-RECIPE)
-   *  instead of asking whether the server knows its own address. It does:
-   *  `#packs/<slug>` is a real parsed webclient address
-   *  (`serializeShellRoute('packs', slug)` → `parsePacksAddress`), and
-   *  `buildPacksSurfaceLink` mints it absolute from the same
-   *  `RECUED_PUBLIC_BASE_URL` its sibling uses — a boot-time fact available
-   *  well before this call site. The composition root passes one whenever the
-   *  server HAS a public base.
-   *
-   *  ⛔ Still absent on a non-public server, and that absence is deliberate, not
-   *  a gap: `execute-handler.ts:3014` — "a dead link in the only notification
-   *  the owner gets reads as 'nothing here' and as 'couldn't find it' at the
-   *  same time — no link at all is the honest version." The named packs still
-   *  say where to go. */
+  /** The page of the app it opens (`packsPlace`): one pack's, or the list. The notification block gives each channel
+   *  the spelling it can open, and none where it cannot. */
   packs_link_url?: string,
 ): Promise<boolean> => {
   if (found.length === 0) return false;

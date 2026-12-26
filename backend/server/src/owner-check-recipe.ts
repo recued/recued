@@ -16,24 +16,24 @@
  *  nothing until the check is written again, which proves it again. The proof walks every installed pack's ops, so
  *  it runs when the check is written, not at each call. */
 import {
-  aiOutputReachOf, aiOutputReachOfSteps, buildPackOperationIndex, getKernelOp, isProvablyReadOnly, kernelOpSpendsPerRun,
-  parseOpId, recipeOpIds, recipeRecordsUsage, referableStepIds,
-  type AiOutputReach, type OwnerCheckRecipeOption, type RecipeDefinition, type RecordsUsagePack,
+  aiOutputReachOf, aiOutputReachOfSteps, getKernelOp, isProvablyReadOnly, kernelOpSpendsPerRun,
+  parseOpId, recipeOpIds, recipeRecordsUsage, referableStepIds, refsIn,
+  type AiOutputReach, type OwnerCheckRecipeOption, type PackOperationIndex, type RecipeDefinition,
 } from '@recued/contracts';
 import { canonicalJsonString, canonicalRecipeDefinition } from '@recued/recipes';
 import { createHash } from 'node:crypto';
 
 import { handleExecute, type ExecuteHandlerDeps } from './execute-handler.js';
 import type { OwnerCheckRecipeRun } from './owner-check-sources.js';
-import { packCatalogRefs } from './pack-catalog-refs.js';
+import { readPackOperations, type PackOperationSource } from './pack-operation-source.js';
 import { recipeAiSteps, type TriggerPreapprovalOpDeps } from './trigger-preapproval-ops.js';
 
 export interface OwnerCheckRecipeDeps {
   readonly recipeOf: (recipe_id: string) => RecipeDefinition | null;
   /** Part 5b — the owner's own recipes: installed or saved on this server, never a bundled one they have not taken. */
   readonly ownRecipeIds?: () => readonly string[];
-  /** The packs whose ops a recipe is read against, as `recipe.list` builds its read-only proof. */
-  readonly packRoster: () => readonly RecordsUsagePack[];
+  /** The pack operations a recipe is read against, as `recipe.list` builds its read-only proof. */
+  readonly packOperations: PackOperationSource;
   /** What tells an AI step from a read: the manifests and the installed packs' catalogs. */
   readonly opDeps: () => TriggerPreapprovalOpDeps;
 }
@@ -88,8 +88,11 @@ export const recipeOutputAiReach = (
  *  Ruling 18 lets it sit in a check's recipe, its cost said on the form. */
 const recuedAiOp = (op: string): boolean => parseOpId(op)?.tier === 'kernel' && getKernelOp(op)?.entity === 'ai';
 
-/** A reference to a store Recued keeps, anywhere in the recipe: what it read there, Recued (or a run) wrote. */
-const RECUED_STORE_REF = /\{\{\s*(data|shared|vault|context\.recipe)\b/;
+/** Whether a recipe refers to a store Recued keeps: what it read there, Recued (or a run) wrote. All of `{{context}}` has
+ *  what its last run kept in it. `own`: how the names start that are not Recued's after all. */
+export const readsRecuedStore = (recipe: unknown, own: readonly string[] = []): boolean => refsIn(recipe).some(({ ns, path }) =>
+  /^(?:data|shared|vault|context(?:\.recipe)?)$/.test(ns === 'context' && path !== '' ? `context.${path.split('.', 1)[0]}` : ns)
+  && !own.some((start) => `${ns}.${path}`.startsWith(start)));
 
 /** A recipe's outputs: `render`, the canonical surface, or a legacy recipe's `sidebar`, which the parser moves there.
  *  Never both: a run returns its sections in each, and one output counted twice is two outputs of that name. */
@@ -106,8 +109,7 @@ type OwnerCheckRecipeVerdict = { readonly proof: OwnerCheckRecipeProof } | { rea
 
 /** The proof, ready for many recipes: the roster it walks is every pack's ops, so it is built once. */
 const proverFor = async (deps: OwnerCheckRecipeDeps): Promise<(recipe: RecipeDefinition) => OwnerCheckRecipeVerdict> => {
-  const packs = deps.packRoster();
-  const roster = buildPackOperationIndex(packs, await packCatalogRefs(packs));
+  const roster = (await readPackOperations(deps.packOperations))();
   const opDeps = deps.opDeps();
   return (recipe) => proveWith(recipe, roster, opDeps);
 };
@@ -143,7 +145,7 @@ export const listOwnerCheckRecipes = async (deps: OwnerCheckRecipeDeps): Promise
 };
 
 const proveWith = (
-  recipe: RecipeDefinition, roster: ReturnType<typeof buildPackOperationIndex>, opDeps: TriggerPreapprovalOpDeps,
+  recipe: RecipeDefinition, roster: PackOperationIndex, opDeps: TriggerPreapprovalOpDeps,
 ): OwnerCheckRecipeVerdict => {
   const problems: string[] = [];
   if (!isProvablyReadOnly(recipe as never, roster)) {
@@ -154,7 +156,7 @@ const proveWith = (
   // bars it, an AI vendor's among them.
   const ops = recipeOpIds(recipe as never, roster);
   if (ops.some((op) => !recuedAiOp(op) && (kernelOpSpendsPerRun(op) || roster.byOpId.get(op)?.row.spends_per_call === true))) {
-    problems.push('It costs something each run, and a check runs at every call.');
+    problems.push('It may cost something each run, and a check runs at every call.');
   }
   // Ruling 18 — an AI step bars only the outputs whose values its reading decides; it bars the recipe when that is
   // every output there is.
@@ -170,7 +172,7 @@ const proveWith = (
   if (recipeRecordsUsage(recipe as never, roster).length > 0) {
     problems.push('It reads your Records, which runs write: a check on a Records read knows who wrote each record.');
   }
-  if (RECUED_STORE_REF.test(JSON.stringify(recipe))) {
+  if (readsRecuedStore(recipe)) {
     problems.push('It reads what Recued keeps itself, which Recued or a run may have written.');
   }
   const sections = recipeOutputLabels(recipe);
@@ -182,7 +184,7 @@ const proveWith = (
 };
 
 /** The first error a run reported, in a few words, for the check's refusal. */
-const runFailure = (errors: readonly unknown[]): string => {
+export const runFailure = (errors: readonly unknown[]): string => {
   const first = errors[0] as { message?: unknown } | undefined;
   // A step's reason is written as a sentence, and each caller ends its own: a reason's full stop would double it.
   const said = typeof first?.message === 'string' ? first.message.slice(0, 200).replace(/[\s.]+$/u, '') : '';

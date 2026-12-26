@@ -6,8 +6,9 @@ import { describePageElement, PAGE_GONE } from '../actions/page-inspect.js';
 import { clickPageElement } from '../actions/page-fields.js';
 
 afterEach(() => vi.unstubAllGlobals());
-type Fault = 'none' | 'lost' | 'thrown' | 'foreign' | 'empty' | 'mixed' | 'false-kept';
-type Mode = 'initial' | 'retry' | 'success' | 'rebound' | 'recovery' | 'read-lost' | 'stale' | 'missing';
+type Fault = 'none' | 'lost' | 'thrown' | 'foreign' | 'empty' | 'mixed' | 'false-kept' | 'mixed-matches';
+type Mode = 'initial' | 'retry' | 'success' | 'rebound' | 'recovery' | 'read-lost' | 'stale' | 'missing'
+  | 'retry-twins' | 'describe-recovered';
 
 // Real guard, description and click functions with DOM/fingerprint adapters.
 // Transport failures are injected after the real identity guard has answered.
@@ -37,6 +38,10 @@ const run = async (mode: Mode, fault: Fault = 'none') => {
     original.isConnected = false; shown = mode === 'rebound' ? [control()] : [];
   }
   if (mode === 'missing') refs.byRef.clear();
+  if (mode === 'describe-recovered') {
+    original.isConnected = false;
+    shown = [control(), control()];
+  }
   vi.stubGlobal('document', doc); vi.stubGlobal('location', { href: url });
   vi.stubGlobal('recuedInertOf', undefined); vi.stubGlobal('recuedValidation', undefined);
   vi.stubGlobal('recuedPageRefs', refs);
@@ -47,9 +52,13 @@ const run = async (mode: Mode, fault: Fault = 'none') => {
       if (![rebindPageRef, describePageElement, clickPageElement].some(f => f === func)) {
         throw new Error(`unexpected script ${func.name}`);
       }
-      if (func === describePageElement) descriptions++;
-      if (func === clickPageElement && ++attempts === 1 && (mode === 'retry' || mode === 'recovery')) {
+      if (func === describePageElement && ++descriptions === 2 && mode === 'describe-recovered') {
+        original.isConnected = true;
+        shown = [original];
+      }
+      if (func === clickPageElement && ++attempts === 1 && (mode === 'retry' || mode === 'recovery' || mode === 'retry-twins')) {
         original.isConnected = false;
+        if (mode === 'retry-twins') shown = [control(), control()];
       }
       const result = await func(...args);
       if (func === rebindPageRef) {
@@ -60,6 +69,7 @@ const run = async (mode: Mode, fault: Fault = 'none') => {
           if (fault === 'foreign') return { document_id: 'OTHER', result: { kept: true } };
           if (fault === 'empty') return { document_id: 'DOC7', result: {} };
           if (fault === 'mixed') return { document_id: 'DOC7', result: { kept: true, rebound: true } };
+          if (fault === 'mixed-matches') return { document_id: 'DOC7', result: { kept: true, matches: { count: 2, buttons: true } } };
           if (fault === 'false-kept') return { document_id: 'DOC7', result: { kept: false } };
         }
         if (mode === 'read-lost') return null;
@@ -71,7 +81,7 @@ const run = async (mode: Mode, fault: Fault = 'none') => {
       return { document_id: 'DOC7', result };
     },
   };
-  const action = mode === 'read-lost' ? 'describe' : 'click';
+  const action = mode === 'read-lost' || mode === 'describe-recovered' ? 'describe' : 'click';
   const command: BridgeCommand = {
     command_id: 'ack', recipe_run_id: 'run', step_id: 'step',
     ingredient: { publisher_id: 'fixture', slug: 'fixture', version: '1', surface_kind: 'authoring',
@@ -89,6 +99,7 @@ describe('identity guard acknowledgements', () => {
     { mode: 'initial', fault: 'lost' }, { mode: 'retry', fault: 'lost' },
     { mode: 'initial', fault: 'thrown' }, { mode: 'retry', fault: 'foreign' },
     { mode: 'initial', fault: 'empty' }, { mode: 'initial', fault: 'mixed' },
+    { mode: 'initial', fault: 'mixed-matches' },
     { mode: 'initial', fault: 'false-kept' },
   ] as const)('stops $mode execution after a $fault guard reply', async ({ mode, fault }) => {
     const t = await run(mode, fault);
@@ -136,6 +147,23 @@ describe('identity guard acknowledgements', () => {
     expect(t.clicks).toEqual([]); expect(t.attempts).toBe(0);
     expect(t.outcome).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
     expect(t.guards[0]).toMatchObject({ act: true, result: { [mode]: true } });
+  });
+
+  it('reports twins found between attempts without repeating the click', async () => {
+    const t = await run('retry-twins');
+    expect(t.attempts).toBe(1);
+    expect(t.clicks).toEqual([]);
+    expect(t.outcome).toMatchObject({ status: 'error', error: {
+      code: 'selector_not_found', ambiguous_ref: { ref: 'e2', count: 2, buttons: true },
+    } });
+  });
+
+  it('uses a successful second description even if the retry guard saw two candidates', async () => {
+    const t = await run('describe-recovered');
+    expect(t.guards.at(-1)).toMatchObject({ act: false, result: { stale: true, matches: { count: 2 } } });
+    expect(t.descriptions).toBe(2);
+    expect(t.outcome).toMatchObject({ status: 'ok', outputs: { label: 'Save' } });
+    expect(t.outcome.error).toBeUndefined();
   });
 
   it('keeps an ordinary read working when its guard reply is lost', async () => {

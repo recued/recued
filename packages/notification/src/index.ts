@@ -26,10 +26,10 @@
  *  Spec: D-158 § N.1-N.9 / A.1-A.9 / P0.
  */
 
-import { CHANNEL_ROLES, RpcError, isResourceReview } from '@recued/contracts';
+import { CHANNEL_ROLES, RpcError, isResourceReview, withUnseenSaid } from '@recued/contracts';
 import { installProtectedAskHost, isProtectedAskKind, requireProtectedAskCreation } from './protected-asks.js';
 export { createProtectedAskController, type ProtectedAskController, type ProtectedAskAuthority } from './protected-asks.js';
-import { ASK_BODY_MAX, ASK_NOTE_MAX } from './types.js';
+import { ASK_BODY_MAX, ASK_NOTE_MAX, withHiddenSaid } from './types.js';
 import type { PersistedNotifyExtras } from './types.js';
 import { HANDLED_ASK_RETENTION_MS as ASK_LOAD_WINDOW_MS } from './ask-store.js';
 import type { AskStore, NewPendingAsk } from './ask-store.js';
@@ -65,7 +65,7 @@ import {
   routeBridgeAsk,
   routeBridgeNotify,
 } from './bridge-routing.js';
-import type { Channel } from './channels/channel.js';
+import type { Channel, ChannelClose } from './channels/channel.js';
 import type {
   Answer,
   AskHandlerFn,
@@ -298,6 +298,26 @@ export interface NotificationBlockDeps {
    *  or answering `undefined` (no public address right now) → the ask stays
    *  text-only, exactly as it was. */
   askAnswerLink?: (ask_id: string) => string | undefined;
+  /** 2026-12-25 — the server's public address, for a notice or an ask whose `link_url` is a page of the owner's app
+   *  (`#…`). The app opens that page itself. On every other channel it is no link: an email ended with
+   *  "#reception/jobs". There it goes as the page behind this address, or as no link while the server has none.
+   *
+   *  Asked per delivery, and injected, for the reasons `askAnswerLink` is. */
+  ownerAppAddress?: () => string | null;
+  /** D-410 §15.5 (2026-12-17) — a line the host adds to an ask sent to a
+   *  messenger (an `inline` channel other than the app), before its answer
+   *  link: for an AI automation's ask, how many more of its kind wait in
+   *  Approvals. Asked once per delivery, as the ask goes, so the count is the
+   *  one when it went.
+   *
+   *  ⛔ Never the app's (`ui`): its card has the selection beside it already.
+   *  ⛔ Words only: the owner kept D-336 ("Name only"), so a messenger's ask
+   *  sends no address and no id. And never a button — approving stays in the
+   *  paired app, so a press in a group approves nothing.
+   *
+   *  Injected for the reason `askAnswerLink` is: the block is a LEAF. Absent,
+   *  answering `undefined`, or throwing → the ask goes as it was. */
+  askMessengerLine?: (ask_id: string) => Promise<string | undefined>;
   /** D-269 step 5 — may this ask's DELIVERY be held until quiet hours ends?
    *
    *  ⛔ INJECTED, because the block is a LEAF and must not learn about
@@ -861,6 +881,40 @@ export const createNotificationBlock = (
     return { ...message, text: `${message.text}\n\nOpen to review or edit: ${url}` };
   };
 
+  /** D-410 §15.5 — a messenger: an `inline` channel other than the app, whose card offers the selection itself. */
+  const isMessenger = (channel: Channel): boolean => channel.capability === 'inline' && channel.name !== 'ui';
+
+  /** D-410 §15.5 — the line after each text a messenger may show of the message: its own, its plain words
+   *  (`forTextChannel`) and its chat words (`forChatChannel`). Added to `text` alone, it would be lost on every ask
+   *  with plain words, which is every AI automation's. */
+  const withMessengerLine = (message: NotificationMessage, line: string): NotificationMessage => ({
+    ...message,
+    text: `${message.text}\n\n${line}`,
+    ...(message.plain !== undefined ? { plain: { ...message.plain, text: `${message.plain.text}\n\n${line}` } } : {}),
+    ...(message.chat !== undefined ? { chat: { ...message.chat, text: `${message.chat.text}\n\n${line}` } } : {}),
+  });
+
+  /** D-410 §15.5 (2026-12-17) — the host's line for this ask on a messenger, read once per delivery; nothing when no
+   *  target is a messenger. A host that throws costs the ask its line, never its delivery. */
+  const messengerLineFor = async (targets: readonly Channel[], ask_id: string): Promise<string | undefined> => {
+    if (deps.askMessengerLine === undefined || !targets.some(isMessenger)) return undefined;
+    try {
+      const line = (await deps.askMessengerLine(ask_id))?.trim();
+      return line !== undefined && line !== '' ? line : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** A notice or an ask as a channel beside the app carries it (`ownerAppAddress`). */
+  const besideTheApp = (message: NotificationMessage): NotificationMessage => {
+    const { link_url: page, ...rest } = message;
+    if (page?.startsWith('#') !== true) return message;
+    let base: string | null = null;
+    try { base = deps.ownerAppAddress?.() ?? null; } catch { /* the notice goes without its link */ }
+    return base === null || base === '' ? rest : { ...rest, link_url: `${base.replace(/\/+$/u, '')}/${page}` };
+  };
+
   /** Best-effort `ask` fan-out — a single channel's delivery failure
    *  never fails `ask` (TR-10: a transient no-reachable-channel state
    *  must not drop a durable decision). The ask is already persisted
@@ -877,11 +931,17 @@ export const createNotificationBlock = (
     extras?: AskExtras,
     protectedAsk = false,
   ): Promise<void> => {
+    // D-410 §15.5 — before the answer link, so the link stays last: a messenger that trims a long ask keeps its
+    // tail (`fitText`), and the tail is where the link to answer it is.
+    const line = protectedAsk ? undefined : await messengerLineFor(targets, ask_id);
+    const beside = besideTheApp(message);
     for (const channel of targets) {
       try {
+        const own = channel.name === 'ui' ? message : beside;
+        const lined = line !== undefined && isMessenger(channel) ? withMessengerLine(own, line) : own;
         await channel.deliverAsk(
           ask_id,
-          protectedAsk ? message : withAnswerLink(channel, ask_id, message),
+          protectedAsk ? own : withAnswerLink(channel, ask_id, lined),
           options,
           channelAskExtras(extras, channel),
         );
@@ -931,7 +991,7 @@ export const createNotificationBlock = (
     if (/^allow in this chat$/iu.test(label)) return 'Allowed in this chat.';
     return label === '' ? undefined : `Answered: ${label}.`;
   };
-  const closeOnAllChannels = async (ask: PendingAsk, note?: string, tell?: true): Promise<void> => {
+  const closeOnAllChannels = async (ask: PendingAsk, note?: string, close?: ChannelClose): Promise<void> => {
     if (ask.delivery_group_id) {
       if (!deliveries) throw new Error('Reminder delivery store is unavailable');
       await deliveries.withdraw(ask);
@@ -939,7 +999,7 @@ export const createNotificationBlock = (
     }
     for (const channel of channelsForAsk(ask)) {
       try {
-        await channel.closeAsk(ask.ask_id, note, tell === true ? { tell, message: ask.message } : undefined);
+        await channel.closeAsk(ask.ask_id, note, close);
       } catch {
         // best-effort — a stale prompt on an unreachable channel is
         // tolerable; the answer is already durably recorded.
@@ -963,13 +1023,14 @@ export const createNotificationBlock = (
   };
   const deliverNotify = async (message: NotificationMessage, channels?: ChannelSelector, extras?: PersistedNotifyExtras): Promise<{ attempted: number; accepted: number }> => {
     let attempted = 0, accepted = 0;
+    const beside = besideTheApp(message);
     const { channels: targets, bridgeNotify } =
       await resolveNotifyChannels(channels);
     for (const channel of targets) {
       attempted++;
       try {
         if (channel.name === 'ui' && extras) await channel.deliverNotify(message, extras);
-        else await channel.deliverNotify(message);
+        else await channel.deliverNotify(channel.name === 'ui' ? message : beside);
         accepted++;
       } catch {
         // best-effort — `notify` collects no reply and never throws.
@@ -983,7 +1044,7 @@ export const createNotificationBlock = (
       for (let i = 0; i < bridgeNotify; i += 1) {
         attempted++;
         try {
-          await bridgeChannel.deliverNotify(message);
+          await bridgeChannel.deliverNotify(beside);
           accepted++;
         } catch {
           // best-effort — same contract as the channel loop above.
@@ -1074,7 +1135,9 @@ export const createNotificationBlock = (
     async notify(message, channels, extras) { await deliverNotify(message, channels, extras); },
     notifyWithResult: deliverNotify,
 
-    async ask(message, options, handler, channels, extras) {
+    async ask(asked, options, handler, channels, extras) {
+      const message = withHiddenSaid(asked);
+      if (extras?.body !== undefined) extras = { ...extras, body: withUnseenSaid(extras.body) };
       if (extras?.resource_review !== undefined && (!isResourceReview(extras.resource_review)
         || new TextEncoder().encode(JSON.stringify(extras.resource_review)).length > 64 * 1024)) {
         throw new Error('NotificationBlock.ask: invalid or oversized resource review');
@@ -1250,7 +1313,7 @@ export const createNotificationBlock = (
             try {
               await bridgeChannel.deliverAsk(
                 ask_id,
-                message,
+                besideTheApp(message),
                 options,
                 channelAskExtras(extras, bridgeChannel),
               );
@@ -1293,7 +1356,8 @@ export const createNotificationBlock = (
           // Resolve the now-stale prompt on every delivered surface —
           // same close-broadcast the answered path runs (idempotent per
           // channel; best-effort inside `closeOnAllChannels`).
-          await closeOnAllChannels(ask, options?.note, options?.tell);
+          await closeOnAllChannels(ask, options?.note,
+            { unanswered: true, ...(options?.tell === true ? { tell: true, message: ask.message } : {}) });
         }
       });
       return outcome;

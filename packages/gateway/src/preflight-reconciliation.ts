@@ -52,6 +52,7 @@ import {
   OPEN_PREVIEW_MAX_LINES,
   RISK_TIERS,
   approvalFieldLabel,
+  ANY_ARGUMENT,
   approvalValueLabel,
   askDetailLabel,
   BROWSER_PASS_SESSION_TTL_MS,
@@ -64,8 +65,15 @@ import {
   isApprovalWorkflowOperation,
   isBrowserPassOptionId,
   readBrowserPassOffer,
+  readTypedFrom,
   describeTriggerPreapprovalOffer,
+  EVENT_PICKED_NOTES,
   readAiWrittenArgs,
+  readEmailPickedArgs,
+  readEventPickedBy,
+  readStartingEmail,
+  UNCONFIRMED_SENDER_NOTES,
+  unconfirmedSenderOf,
   TRIGGER_PREAPPROVAL_AI_NOTE,
   readTriggerPreapprovalOffer,
   TRIGGER_PREAPPROVAL_OPTION_ID,
@@ -79,18 +87,28 @@ import {
   KIND_GRANT_OPTION_ID,
   kindGrantOption,
   readKindGrantOffer,
-  mergeValueLabels,
+  mergeValueLabels, gatheredWarnings,
   reviewedEachTime,
   isEveryTimeLiftReason,
   isOperationSpecHash,
+  internalReferencesLine,
+  isInternalReference,
+  isRetryKey,
+  kernelWriteKeepsHistory,
   kernelWriteStaysInRecued,
   browserActNamesTabs,
   parseBrowserActSteps,
   parseBridgeKey,
+  isUnseenRowLabel,
   renderBatchItemsBlock,
+  rowsWithUnseenSaid,
+  withUnseenSaid,
+  batchItemsPlainLister,
   tier1CallDetails,
+  tier1DetailLabel,
   tier1CallTitle,
   grantSwitchText,
+  tier1CallsDetails,
   tier1CallsTitle,
   tier1KindsPhrase,
   isTier1RecordLabel,
@@ -98,17 +116,22 @@ import {
   getMessengerVendorDeclaration,
   MAIL_CHAT_DOOR_VENDOR,
   WRITE_STAYS_IN_RECUED_CLAUSE,
+  GOAL_SUGGEST_TOOL,
   aiAutomationOf,
+  isGoalTurnSource,
+  madePackTool,
 } from '@recued/contracts';
 import type {
   ApprovalValueLabels,
   BatchedApprovalItem,
   Checkpoint,
+  ListedCall,
   OriginUnit,
   OriginUnitKind,
   AuthorizationProvenance,
   ExecutionSource,
   BrowserPassAnswerKind,
+  TypedFrom,
   BrowserPassOffer,
   OperationApproval,
   PreflightForeachCover,
@@ -354,8 +377,10 @@ export interface PreflightAskContext {
    *  answer is given to in turn. Raise-time only, as `batch` is; ignored beside it. The ask keeps
    *  "Allow in this chat" (the members share the op) and drops the answers of one call. */
   gathered?: {
-    items: ReadonlyArray<Pick<BatchedApprovalItem, 'summary' | 'args_preview'>>;
+    items: ReadonlyArray<ListedCall>;
     members: ReadonlyArray<Record<string, unknown>>;
+    /** 2026-12-23 — what held AI tool calls are called together (`tier1SharedTitle`). Absent: the first one's title. */
+    title?: string;
     /** D-410 slice 10, part 3 — a batch an AI automation held past its limits: answered Release or Hold
      *  (`PREFLIGHT_HELD_BATCH_OPTIONS`), in its own words, offering nothing that stands. Its members are the
      *  automation's own calls, each a raw hold (a Tier-1 write of its case's chat), so a recipe's words never read it. */
@@ -527,6 +552,9 @@ const tierClause = (tier: string | undefined): string | undefined =>
  *  `kernelWriteStaysInRecued`; anything it cannot prove keeps the outside
  *  wording, because a false warning is cheaper than a false reassurance. */
 const LOCAL_WRITE_CLAUSE = WRITE_STAYS_IN_RECUED_CLAUSE;
+/** The write clause for what a goal suggests about an automation (D-419 §5.12). It changes nothing outside Recued, and to
+ *  say that it stays there would be false too: from then on the automation does what it does. */
+const AUTOMATION_WRITE_CLAUSE = 'Write actions change your automations';
 
 const isArgsRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -535,7 +563,8 @@ const isArgsRecord = (v: unknown): v is Record<string, unknown> =>
  *  unknown — a partial list would let one unread call ride on the others'
  *  proof. A batch lists its members; a foreach cover lists its items when it
  *  can; a single hold is the gated step's resolved input, which the engine
- *  records on the checkpoint when it holds a step. */
+ *  records on the checkpoint when it holds a step (`foreach_call` for one item
+ *  of a loop). */
 const coveredCallArgs = (
   checkpoint: Checkpoint,
   batch: { readonly items: ReadonlyArray<Pick<BatchedApprovalItem, 'args_preview'>> } | undefined,
@@ -547,6 +576,8 @@ const coveredCallArgs = (
     return args.every(isArgsRecord) ? args : [];
   }
   if (cover !== undefined) return [];
+  const item = checkpoint.preflight_context?.foreach_call;
+  if (isArgsRecord(item)) return [item];
   const gated = checkpoint.gated_step_id !== undefined
     ? checkpoint.step_state?.[checkpoint.gated_step_id]
     : undefined;
@@ -555,15 +586,20 @@ const coveredCallArgs = (
 };
 
 /** Why the hold stopped here, as a consequence: what its tier does, or, for a write
- *  `kernelWriteStaysInRecued` proves local, that it stays in Recued. The ask and the
- *  passive notice both say it, so they never tell the owner different things about
- *  the same hold. */
+ *  `kernelWriteStaysInRecued` proves local, or its host did from the operation's
+ *  installed manifest (`stays_in_recued`: a pack's own records), that it stays in
+ *  Recued. So for a correction of recorded money, whose tier would have said that it
+ *  removes data for good (`kernelWriteKeepsHistory`). The ask and the passive notice both say it, so they never tell the owner
+ *  different things about the same hold. */
 const heldConsequence = (
   riskTier: string | undefined,
   named: string | undefined,
   args: ReadonlyArray<Record<string, unknown>>,
+  checkpoint: Checkpoint,
 ): string | undefined =>
-  riskTier === 'write' && named !== undefined && kernelWriteStaysInRecued(named, args)
+  (riskTier === 'write' && (checkpoint.preflight_context?.stays_in_recued === true
+    || (named !== undefined && kernelWriteStaysInRecued(named, args))))
+    || (riskTier === 'destructive' && named !== undefined && kernelWriteKeepsHistory(named))
     ? LOCAL_WRITE_CLAUSE
     : tierClause(riskTier);
 
@@ -584,10 +620,17 @@ const BROWSER_DOING: Readonly<Record<string, 'clicks' | 'types into'>> = {
   'dom-write': 'types into',
 };
 
+/** D-423 P3b — where a number the held browser write types came from, a sentence a line, below what the write does, and what
+ *  the email of a sign-in code says around it. The server's words, with an email's in them, so each stays one line. */
+const typedFromLines = (typed: TypedFrom | undefined): string =>
+  (typed === undefined ? '' : [...typed.sources.flatMap(({ words, says }) => [words, ...(says !== undefined ? [`The email says: “${says}”`] : [])]),
+    ...(typed.why !== undefined ? [typed.why] : [])].map(oneLine).join('\n'));
+
 const heldBrowserLine = (
   named: string | undefined,
   target: unknown,
   args: Record<string, unknown> | undefined,
+  codeStep?: number,
 ): string | undefined => {
   // Slice C — an opened page has no element yet: the ask shows the whole
   // address, which is what can carry the owner's data to a site.
@@ -596,7 +639,7 @@ const heldBrowserLine = (
       ? `This opens a new tab in your browser at this address:\n${JSON.stringify(args.address)}`
       : undefined;
   }
-  if (named === 'dom-act') return heldBrowserSteps(target, args);
+  if (named === 'dom-act') return heldBrowserSteps(target, args, codeStep);
   // D-335 slice U — a click call with a key presses that key in the element instead.
   const key = named === 'dom-click' && typeof args?.key === 'string' && args.key.trim() !== ''
     ? parseBridgeKey(args.key)?.name ?? oneLine(args.key) : undefined;
@@ -659,7 +702,8 @@ const heldBrowserLine = (
 const fileSizeSaid = (bytes: number): string => (bytes < 1_000 ? `${String(bytes)} bytes`
   : bytes < 1_000_000 ? `${String(Math.round(bytes / 1_000))} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`);
 
-const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undefined): string | undefined => {
+/** `codeStep` (D-423 P3c): the step whose sign-in code the question offers from its email. */
+const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undefined, codeStep?: number): string | undefined => {
   if (target === null || typeof target !== 'object') return undefined;
   const read = target as Record<string, unknown>;
   const parsed = parseBrowserActSteps(args?.steps, { page: args?.page });
@@ -801,7 +845,7 @@ const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undef
       // Slice Z — a secret is never in the step, so never in the ask: Recued types it when the step runs.
       acts ||= step.submit === true;
       lines.push(`${n} Types your ${step.secret} into ${element}${step.submit === true ? ', then sends its form' : ''}. `
-        + (step.secret === 'sign-in code' ? 'Recued asks you for it when the step runs.'
+        + (step.secret === 'sign-in code' ? codeStep === index + 1 ? 'It is the one that came by email.' : 'Recued asks you for it when the step runs.'
           : 'Recued types the one you saved for this field on this site, or asks you for it when the step runs.'));
     } else {
       // Slice L — then the suggestion it picks, by its text, which the ask names as the model gave it.
@@ -863,6 +907,8 @@ const tier1Proposer = (source: unknown, automationName?: string): string => {
   if (s?.channel === 'schedule' && s.actor === 'system' && s.prompt_schedule !== undefined) return 'Your scheduled prompt';
   // D-410 slice 4b — by its name too, as the owner named it: an owner with two automations reads whose ask it is.
   if (isAiAutomationSource(source)) return automationName !== undefined ? `Your AI automation “${automationName}”` : 'Your AI automation';
+  // D-419 slice 3 — a goal of the owner's: which one is a row of the ask's own (`ai_automation_rows`).
+  if (isGoalTurnSource(source)) return 'Your goal';
   if (s?.actor !== 'user_self') return 'An AI agent';
   // D-343 (the owner's day audit, 2026-11-15) — the AI in the chat proposes it, not the chat.
   if (s.channel === 'chat') return 'The AI in your chat';
@@ -883,11 +929,13 @@ const tier1HoldOf = (checkpoint: Checkpoint, riskTier: string | undefined) => {
   return {
     tool,
     // The kind of thing a work tool adds or changes, so the owner reads "Change a thing you
-    // own", not "Change a task, note or more".
-    title: oneLine(tier1CallTitle(tool, args) ?? tool),
+    // own", not "Change a task, note or more". 2026-12-16 (D-342 §81) — and what its record is, by the names its
+    // ask was given: "Mark a milestone reached".
+    title: oneLine(tier1CallTitle(tool, args, checkpoint.preflight_context?.value_labels) ?? tool),
     proposer: tier1Proposer(checkpoint.raw_op!.execution_source, aiAutomationNamesOf(checkpoint).automation),
     args,
-    clause: riskTier === 'write' && tier1WriteStaysInRecued(tool, args) ? LOCAL_WRITE_CLAUSE : tierClause(riskTier),
+    clause: riskTier !== 'write' ? tierClause(riskTier)
+      : tool === GOAL_SUGGEST_TOOL ? AUTOMATION_WRITE_CLAUSE : tier1WriteStaysInRecued(tool, args) ? LOCAL_WRITE_CLAUSE : tierClause(riskTier),
   };
 };
 const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text.slice(1);
@@ -896,23 +944,27 @@ const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text
  *  tool call waits, in a message's plain words. The card's own line stays the tier's clause. */
 const PLAIN_CLAUSES = new Map<string, readonly [string, string]>([
   [LOCAL_WRITE_CLAUSE, ['This changes your data in Recued', 'These change your data in Recued']],
+  [AUTOMATION_WRITE_CLAUSE, ['This changes your automations', 'These change your automations']],
   [TIER_CLAUSE.write, ['This changes data outside Recued', 'These change data outside Recued']],
   [TIER_CLAUSE.admin, ['This changes account settings or access', 'These change account settings or access']],
   [TIER_CLAUSE.destructive, ['This permanently removes data and cannot be undone', 'These permanently remove data and cannot be undone']],
   [TIER_CLAUSE.read, ['Your policy asks before this read', 'Your policy asks before these reads']],
 ]);
-const plainHeldLine = (clause: string | undefined, many: boolean): string => {
+/** `goesUnlessStopped` (D-410 slice 10): the notice of a call that goes on its own says what the call changes and no
+ *  more. It waits for no yes, and with nothing to say of what it changes, it says nothing. */
+const plainHeldLine = (clause: string | undefined, many: boolean, goesUnlessStopped = false): string => {
   const words = clause !== undefined ? PLAIN_CLAUSES.get(clause) : undefined;
+  if (goesUnlessStopped) return words !== undefined ? `${words[many ? 1 : 0]}.` : '';
   return `${words !== undefined ? words[many ? 1 : 0] : 'Recued asks you first'}, so ${many ? 'they wait' : 'it waits'} for your yes.`;
 };
 /** One held call's details as a message lists them: the record by its name alone ("Call the
- *  plumber", not "Task: Call the plumber"), then any other detail as the card shows it. A tick-off's
- *  `done: true` is its title's to say. */
-const plainItemParts = (args: Readonly<Record<string, unknown>>, labels: ApprovalValueLabels | undefined): string[] => {
-  const { done, ...rest } = args;
-  const shown = done === true ? rest : args;
-  if (Object.keys(shown).length === 0) return [];
-  return renderBatchItemsBlock([{ summary: '', args_preview: shown }], labels).split('\n')
+ *  plumber", not "Task: Call the plumber"), then any other detail as the card shows it.
+ *  2026-12-16 (D-342) — "as the card shows it" by name too: "Ended as: Reached", where it printed the bare key
+ *  ("ended_as: Reached"); a record's own name keeps its key, which the line drops. */
+const plainItemParts = (args: Readonly<Record<string, unknown>>, labels: ApprovalValueLabels | undefined, value_max?: number): string[] => {
+  if (Object.keys(args).length === 0) return [];
+  const words = (label: string): string => isTier1RecordLabel(label) ? label : tier1DetailLabel(label);
+  return renderBatchItemsBlock([{ summary: '', args_preview: args }], labels, undefined, words, value_max).split('\n')
     .map((line) => line.trim()).filter((line) => line.length > 0)
     .map((line) => {
       const at = line.indexOf(': ');
@@ -931,10 +983,11 @@ const UNIT_PHRASE: Record<OriginUnitKind, string> = {
   run: 'this run',
 };
 
-/** Render a millisecond TTL for the ask body — whole hours when round,
+/** Render a millisecond TTL for the ask body — whole days from two on, whole hours when round,
  *  else whole minutes (sub-minute TTLs round up to 1 min; the rendering is
  *  advisory, the enforced bound is `expiry_at`). */
 const renderTtl = (ttl_ms: number): string => {
+  if (ttl_ms >= 2 * 86_400_000 && ttl_ms % 86_400_000 === 0) return `${ttl_ms / 86_400_000} days`;
   if (ttl_ms >= 3_600_000 && ttl_ms % 3_600_000 === 0) {
     const h = ttl_ms / 3_600_000;
     return `${h} hour${h === 1 ? '' : 's'}`;
@@ -946,7 +999,8 @@ const renderTtl = (ttl_ms: number): string => {
 /** One line of the open-grant block, whatever it holds: a fixed value is
  *  whatever the model typed, so a line break in it could otherwise write lines,
  *  or a paragraph, of the block's own. */
-const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+/** On one line, with what it hides said in front (2026-12-25, `unseen-letters.ts`): an AI's words stand in most of these. */
+const oneLine = (text: string): string => withUnseenSaid(text).replace(/\s+/g, ' ').trim();
 
 /** One preview value, parsed back from the JSON the walk rendered it as.
  *  `undefined` when it is not whole JSON: the walk clips a long value. */
@@ -1077,19 +1131,24 @@ const renderOpenGrantBlock = (
 /** D-336 (spec §52) — at most this many of a held call's rows go in its ask, the rest by count:
  *  its card shows them all. */
 const HELD_DETAILS_MAX_ROWS = 12;
-/** …each value this long at most: the card shows it whole. */
+/** …each value this long at least, and longer where the message has room: the card shows it whole. */
 const HELD_DETAIL_VALUE_CLIP = 200;
-/** D-409 ruling 9 (the owner, 2026-11-28: *"using 4096 will cover most cases and more convinient for users"*) — a
- *  value an AI step wrote is shown in a message up to this many characters, and never so far that the whole message
- *  passes `ASK_MESSAGE_TEXT_BUDGET`: Telegram's transport would cut its middle, and every line after the value. */
-const AI_TEXT_IN_MESSAGE_MAX = 4_096;
-/** What a clipped AI text says of the rest. */
-const AI_TEXT_REST = ' (the rest in Recued)';
+/** D-409 ruling 9 (the owner, 2026-11-28: *"using 4096 will cover most cases and more convinient for users"*) — a value
+ *  is shown in a message up to this many characters, and never so far that the whole message passes
+ *  `ASK_MESSAGE_TEXT_BUDGET`: Telegram's transport would cut its middle, and every line after the value. An AI's alone at
+ *  first, and every value since 2026-12-23. */
+const LONG_VALUE_IN_MESSAGE_MAX = 4_096;
+/** …and of several calls each value this long at least, as the card's text lists them. */
+const LIST_VALUE_AT_LEAST = 96;
+/** What a clipped value says of the rest. */
+const VALUE_REST = ' (the rest in Recued)';
 /** Room kept in a Telegram message for the link line a reminder of the ask adds (`ui_link_url`). */
 const MESSAGE_LINK_RESERVE = 160;
 /** D-409 ruling 9 — the longest an ask's message may be in Telegram, the channel it is sized to: the Telegram
  *  transport's own budget (`TELEGRAM_TEXT_BUDGET`, `@recued/transport`; a backend test holds the two equal). */
 export const ASK_MESSAGE_TEXT_BUDGET = 4_096 - 96;
+/** What an ask may say in a message, its title, a blank line and its text together, leaving room for a reminder's link. */
+export const ASK_MESSAGE_ROOM = ASK_MESSAGE_TEXT_BUDGET - MESSAGE_LINK_RESERVE;
 
 /** A single held call's recorded rows (`preflight_context.held_details`) as its ask's lines.
  *  Read defensively: they are stored JSON, and display only.
@@ -1098,39 +1157,76 @@ export const ASK_MESSAGE_TEXT_BUDGET = 4_096 - 96;
  *  reads an indented `  key: value` line as an argument the call sent and puts it in its
  *  technical bits (`projectGeneratedApprovalAsk`, `@recued/ui-shared`), and it shows these rows
  *  from the server already. Each value is one line, its whitespace collapsed, so no value can
- *  open a line of its own: a `Reason:` or `Started by:` line, or the question's paragraph. */
-const renderHeldDetailsBlock = (rows: unknown, aiClip: number = HELD_DETAIL_VALUE_CLIP): string => {
-  if (!Array.isArray(rows)) return '';
-  const lines = rows.flatMap((row: unknown) => {
-    if (row === null || typeof row !== 'object') return [];
-    const { label, value, ai_written } = row as { label?: unknown; value?: unknown; ai_written?: unknown };
-    if (typeof label !== 'string' || typeof value !== 'string') return [];
-    const shownLabel = oneLine(askDetailLabel(label));
-    const shownValue = oneLine(value);
-    if (shownLabel === '' || shownValue === '') return [];
-    // D-409 ruling 9 — a value an AI step wrote at up to `aiClip`, saying where the rest is when it is cut.
-    const clip = ai_written === true ? Math.max(HELD_DETAIL_VALUE_CLIP, aiClip) : HELD_DETAIL_VALUE_CLIP;
-    const clipped = shownValue.length > clip
-      ? `${shownValue.slice(0, clip - 1)}…${ai_written === true ? AI_TEXT_REST : ''}`
-      : shownValue;
-    return [`- ${shownLabel}: ${clipped}`];
-  });
-  if (lines.length === 0) return '';
-  const more = lines.length - HELD_DETAILS_MAX_ROWS;
-  return `\n\n${[
-    ...lines.slice(0, HELD_DETAILS_MAX_ROWS),
-    ...(more > 0 ? [`- and ${more} more in Recued`] : []),
-  ].join('\n')}`;
+ *  open a line of its own: a `Reason:` or `Started by:` line, or the question's paragraph. In a
+ *  message (`in_lines`) a value keeps its lines, each behind a mark (`markedLines`). */
+const renderHeldDetailsBlock = (rows: unknown, clip: number = HELD_DETAIL_VALUE_CLIP, names_folded = false, in_lines = false): string => {
+  const lines = askRowLines(rows, Math.max(HELD_DETAIL_VALUE_CLIP, clip), HELD_DETAILS_MAX_ROWS, names_folded, in_lines);
+  return lines === '' ? '' : `\n\n${lines}`;
 };
 
-/** The longest value an AI step wrote among a hold's recorded rows, as a message shows it (0 for none). */
-const heldAiTextLength = (rows: unknown): number => (Array.isArray(rows)
-  ? Math.max(0, ...rows.map((row: unknown) => {
-    const { value, ai_written } = (row !== null && typeof row === 'object' ? row : {}) as
-      { value?: unknown; ai_written?: unknown };
-    return ai_written === true && typeof value === 'string' ? oneLine(value).length : 0;
-  }))
-  : 0);
+/** 2026-12-25 — the lines of a value that has several, for a message: a held reply of four paragraphs was one block in
+ *  Telegram, "Hi Ana, Yes, the cottage is dog friendly. Best, Robin". ⛔ The mark stands before every one of them, so that a
+ *  line somebody wrote ("Approve?", "- To: …") never reads as the message's own. Undefined for a value of one line. */
+const markedLines = (value: string, clip: number): string | undefined => {
+  const lines = value.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/u).map(oneLine)
+    .filter((line, at, all) => line !== '' || (at > 0 && all[at - 1] !== ''));
+  if (lines.at(-1) === '') lines.pop();
+  if (lines.length < 2) return undefined;
+  let left = clip;
+  const cut = lines.findIndex((line) => (left -= line.length) < 0);
+  if (cut !== -1) lines.splice(cut, Infinity, `${lines[cut]!.slice(0, Math.max(0, left + lines[cut]!.length - 1))}…${VALUE_REST}`);
+  return lines.map((line) => `│ ${line}`.trimEnd()).join('\n');
+};
+
+/** Rows as lines, each value cut at `clip` and then saying where the rest is, the first `max_rows` of them and then how
+ *  many more. 2026-12-24 — a row the card keeps under "The technical bits" (`detail`) is no line: how an AI automation's
+ *  grid decided goes unsaid, and a value the call sends (`names_folded`) is named with the others in one line. */
+const askRowLines = (rows: unknown, clip: number, max_rows: number, names_folded = false, in_lines = false): string => {
+  if (!Array.isArray(rows)) return '';
+  const folded = new Set<string>();
+  const said = rowsWithUnseenSaid(rows.flatMap((row: unknown) => {
+    if (row === null || typeof row !== 'object') return [];
+    const { label, value, detail } = row as { label?: unknown; value?: unknown; detail?: unknown };
+    return typeof label === 'string' && typeof value === 'string' ? [{ label, value, detail }] : [];
+  }));
+  // What a value hides comes first, so that "and 3 more" never means it.
+  const hides = said.filter(({ label }) => isUnseenRowLabel(label));
+  const lines = [...hides, ...said.filter((row) => !hides.includes(row))].flatMap((row) => {
+    const { label, value, detail } = { detail: undefined, ...row };
+    const shownLabel = oneLine(askDetailLabel(label));
+    if (detail === true) {
+      if (shownLabel !== '') folded.add(shownLabel);
+      return [];
+    }
+    const shownValue = oneLine(value);
+    if (shownLabel === '' || shownValue === '') return [];
+    const marked = in_lines ? markedLines(value, clip) : undefined;
+    return [marked !== undefined ? `- ${shownLabel}:\n${marked}` : `- ${shownLabel}: ${shownValue.length > clip ? `${shownValue.slice(0, clip - 1)}…${VALUE_REST}` : shownValue}`];
+  });
+  const more = lines.length - max_rows;
+  return [...lines.slice(0, max_rows), ...(more > 0 ? [`- and ${more} more in Recued`] : []),
+    ...(names_folded && folded.size > 0 ? [`- ${internalReferencesLine([...folded])}`] : [])].join('\n');
+};
+
+/** Rows in the `room` a message has left for them: each value at the greatest length at which they all fit, a cut one
+ *  saying where the rest is. */
+const rowLinesWithin = (rows: unknown, room: number, in_lines = false): string => {
+  const at = (clip: number): string => askRowLines(rows, clip, HELD_DETAILS_MAX_ROWS, true, in_lines);
+  return at(greatestThatFits(HELD_DETAIL_VALUE_CLIP, LONG_VALUE_IN_MESSAGE_MAX, (clip) => at(clip).length <= room));
+};
+
+/** The greatest length that still fits; the least one where none does. */
+const greatestThatFits = (least: number, most: number, fits: (length: number) => boolean): number => {
+  while (least < most) {
+    const length = Math.ceil((least + most) / 2);
+    if (fits(length)) least = length;
+    else most = length - 1;
+  }
+  return least;
+};
+
+/** D-402 ruling 19 — the rows of the question before a run, as lines of its text: whole, or what fits in a message's `room`. */
+export const runQuestionRowLines = (rows: unknown, room?: number): string => (room === undefined ? askRowLines(rows, Infinity, Infinity, true) : rowLinesWithin(rows, room, true));
 
 /** What "Allow this session" lets happen when the grant is EXACT, or a raw op's,
  *  which is exact too: the same call again, inputs and all. Only the open grant
@@ -1149,6 +1245,12 @@ const renderExactGrantBlock = (offer: { ttl_ms: number; max_uses: number }, acto
  *  out (`splitSessionGrantTerms` takes only "'Allow this session' lets …"): every surface
  *  shows it, since "Always allow" does not end by itself. */
 const renderBrowserPassBlock = (offer: BrowserPassOffer): string => {
+  // D-423 P3b — for a sign-in code the one answer is for its sender's codes on this site.
+  if (offer.key.code_from !== undefined) {
+    return oneLine(`“${browserPassOptions(offer.host, { code_from: offer.key.code_from })[0]!.label}” lets `
+      + `${offer.key.principal.kind === 'owner_chat' ? 'your chats' : 'this AI app'} type sign-in codes from this sender on `
+      + `${offer.host} without asking, until you end it under Contracts.`);
+  }
   const acts = browserPassActsOf(offer.key);
   const everywhere = offer.key.principal.kind === 'owner_chat' ? 'in all your chats' : 'for this AI app';
   // D-402 (2026-11-23) — the narrowest, first, as its button is: an AI app's job ends when the app ends it, starts
@@ -1205,6 +1307,13 @@ const connectionPhrase = (
 const titleOperation = (named: string): string =>
   named.slice(named.indexOf('/') + 1);
 
+/** What a title names when it has no words of its own: the operation. D-418 — an MCP server's tool also names its
+ *  connection, since two servers can each have a `search`. */
+const titleSubject = (named: string | undefined, onConnection: string): string | undefined => {
+  const madeTool = named === undefined ? undefined : madePackTool(named);
+  return madeTool !== undefined ? `${madeTool}${onConnection}` : named === undefined ? undefined : titleOperation(named);
+};
+
 /** The held recipe's own title, when the run recorded one. Read defensively off
  *  the persisted checkpoint: a missing or malformed value titles the ask by its
  *  operation instead. A raw-op hold has no recipe and no title. */
@@ -1216,10 +1325,13 @@ const recipeTitleOf = (checkpoint: Checkpoint): string | undefined => {
 
 /** The tier, in the title, in words, and only where it changes the decision: a
  *  write is what an approval usually is, and the body's second line says what
- *  each tier does. Two branches, not a lookup: the tier is a widened string read
- *  back off persisted JSON. */
-const tierTitleWords = (tier: string | undefined): string =>
-  tier === 'destructive'
+ *  each tier does. Where that line says the write stays in Recued, the title adds
+ *  nothing (a correction that keeps its history). Two branches, not a lookup: the
+ *  tier is a widened string read back off persisted JSON. */
+const tierTitleWords = (tier: string | undefined, clause: string | undefined): string =>
+  clause === LOCAL_WRITE_CLAUSE
+    ? ''
+    : tier === 'destructive'
     ? ' — cannot be undone'
     : tier === 'admin'
       ? ' — changes account settings or access'
@@ -1316,8 +1428,8 @@ export const readForeachCover = (value: unknown): PreflightForeachCover | undefi
     && items.length === total
     && items.every((item) => item !== null && typeof item === 'object'
       && typeof (item as { summary?: unknown }).summary === 'string'
-      && (item as { args_preview?: unknown }).args_preview !== null
-      && typeof (item as { args_preview?: unknown }).args_preview === 'object')
+      && ((item as { args_preview?: unknown }).args_preview === undefined ? Array.isArray((item as { args_brief?: unknown }).args_brief)
+        : isArgsRecord((item as { args_preview?: unknown }).args_preview)))
     ? items as PreflightForeachCover['items']
     : undefined;
   return listed !== undefined ? { total, items: listed } : { total };
@@ -1326,6 +1438,9 @@ export const readForeachCover = (value: unknown): PreflightForeachCover | undefi
 export const buildPreflightAsk = (args: {
   checkpoint: Checkpoint;
   context: PreflightAskContext;
+  /** D-410 slice 10 — the words are for the notice of a call that goes on its own unless it is stopped: the message
+   *  says what it changes, and not that it waits for a yes. Its title and its closing line are the notice's own. */
+  goes_unless_stopped?: boolean;
 }): PreflightAsk => {
   const { checkpoint, context } = args;
   // D-177 P5a (N.10) — the items rendering: a batch-registered hold
@@ -1349,7 +1464,9 @@ export const buildPreflightAsk = (args: {
   // whose gate origin can't be classified: say that, rather than name
   // something we don't know.
   const named = context.raw_op?.op_id ?? context.tool_slug;
-  const action = named ?? 'a boundary-crossing call';
+  // D-418 — an MCP server's tool by its own name: the rest of its id is a code, and the connection says which server.
+  const madeTool = named === undefined ? undefined : madePackTool(named);
+  const action = madeTool ?? named ?? 'a boundary-crossing call';
   // A bound customer acceptance always needs a fresh owner decision.
   const freshReview = named !== undefined && isApprovalWorkflowOperation(named)
     || ['core.work-entity.customer-account-payment.correct','customer-account-payment-correct','core-customer-account-payment-correct','core.work-entity.customer-account-payment.apply','customer-account-payment-apply','core-customer-account-payment-apply','core.work-entity.customer-refund.correct','customer-refund-correct','core-customer-refund-correct','core.work-entity.customer-refund.apply','customer-refund-apply','core-customer-refund-apply','core.work-entity.customer-payment.correct','customer-payment-correct','core-customer-payment-correct','core.work-entity.customer-invoice.credit','customer-invoice-credit','core-customer-invoice-credit','core.work-entity.customer-invoice.credit.correct','customer-invoice-credit-correct','core-customer-invoice-credit-correct'].includes(named ?? '')
@@ -1361,6 +1478,8 @@ export const buildPreflightAsk = (args: {
   const browserPass = freshReview || listed !== undefined || cover !== undefined
     ? undefined
     : readBrowserPassOffer(checkpoint.preflight_context?.browser_pass);
+  // D-423 P3b — where a number it types came from. One call only: a list of calls says it on each one's own ask.
+  const typedFrom = listed !== undefined || cover !== undefined ? undefined : readTypedFrom(checkpoint.preflight_context?.typed_from);
   // D-341 slice B2 — a held write a trigger's run made offers its pre-approval on that trigger,
   // in place of "Allow this session" too: an exact grant matches the same values only, and the
   // next post, morning or event brings new ones. One call only, as a site pass; or a round's
@@ -1378,13 +1497,14 @@ export const buildPreflightAsk = (args: {
   // place of "Allow this session", whose exact grant matches the very same call only. One call
   // only, and never on a review the owner gives each time. A send is no exception (§N.15.6: Q7's
   // "never an hour of sending" went with the by-name send lift; every op follows its setting).
+  // D-423 P3b — nor for a sign-in code that has just come: "in this chat" would let the next ones go too.
   const kindOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
-    || triggerOffer !== undefined || reviewedEachTime(context.authorization_provenance?.lift_reason)
+    || triggerOffer !== undefined || typedFrom?.sign_in_code === true || reviewedEachTime(context.authorization_provenance?.lift_reason)
     ? undefined
     : readKindGrantOffer(checkpoint.preflight_context?.kind_grant);
   // A gathered approval is many calls: an exact grant from one of them would match that one only.
   const sessionGrant = freshReview || gathered !== undefined || browserPass !== undefined || triggerOffer !== undefined
-    || kindOffer !== undefined
+    || kindOffer !== undefined || typedFrom?.sign_in_code === true
     ? undefined : context.session_grant;
   // A gathered approval keeps its three answers; an op's own setting is changed on one call's ask.
   const overrideOffer = freshReview || gathered !== undefined ? undefined : context.owner_override_offer;
@@ -1403,7 +1523,8 @@ export const buildPreflightAsk = (args: {
   // line right after the consequence, where the approval card reads them. A
   // hold with no recorded title (an older checkpoint) keeps its old sentence.
   const recipeTitle = context.raw_op === undefined ? recipeTitleOf(checkpoint) : undefined;
-  const tier1 = tier1HoldOf(checkpoint, context.risk_tier);
+  const own = tier1HoldOf(checkpoint, context.risk_tier);
+  const tier1 = own === undefined || gathered?.title === undefined ? own : { ...own, title: oneLine(gathered.title) };
   const opening =
     tier1 !== undefined
       ? count > 1 && gathered !== undefined
@@ -1444,6 +1565,7 @@ export const buildPreflightAsk = (args: {
     context.risk_tier,
     named,
     coveredCallArgs(checkpoint, listed, cover),
+    checkpoint,
   );
   // ⛔ THE SECOND LINE OF THE BODY, AND THE CARD READS IT THERE. The approval
   // card (`projectGeneratedApprovalAsk`) shows this clause as its consequence
@@ -1469,7 +1591,7 @@ export const buildPreflightAsk = (args: {
     ? `\nTechnical: tool ${tier1.tool}.`
     : recipeTitle !== undefined
     ? `\nTechnical: recipe ${clipRecipeId(context.recipe_id)}, step ${context.gated_step_id}, `
-      + `action ${action}${onConnection}.`
+      + `action ${named ?? action}${onConnection}.`
     : '';
 
   const startedBy = startedByPhrase(checkpoint.preflight_context?.origin_actor);
@@ -1486,6 +1608,14 @@ export const buildPreflightAsk = (args: {
   const aiWrites = tier1 === undefined && context.raw_op === undefined
     && readAiWrittenArgs(checkpoint.preflight_context).length > 0;
   const aiLine = aiWrites ? `\n\n${TRIGGER_PREAPPROVAL_AI_NOTE}` : '';
+  // D-348 A10, D-416 — a write only the owner sees that asks because what started its run picked its record, named
+  // as that run's event is (`event_picked_by`): said as the AI's line is, beside it.
+  const emailLine = tier1 === undefined && context.raw_op === undefined
+    && readEmailPickedArgs(checkpoint.preflight_context).length > 0
+    ? `\n\n${EVENT_PICKED_NOTES[readEventPickedBy(checkpoint.preflight_context)]}` : '';
+  // D-428 §5.3 — and one in a run whose email's sender nothing confirms, where no standing yes counts.
+  const unconfirmed = unconfirmedSenderOf(readStartingEmail(checkpoint.starting_email));
+  const senderLine = unconfirmed !== undefined ? `\n\n${UNCONFIRMED_SENDER_NOTES[unconfirmed]}` : '';
 
   // The policy decision's own words, when it had any. Kept on its own
   // labeled line rather than jammed into the sentence as a dash clause —
@@ -1498,7 +1628,7 @@ export const buildPreflightAsk = (args: {
   // could open a paragraph could write terms the grant does not have.
   const reasonLine =
     context.reason !== undefined && context.reason.length > 0
-      ? `\n\nReason: ${context.reason.split(/\r?\n/).filter((line) => line.trim() !== '').join('\n')}`
+      ? `\n\nReason: ${withUnseenSaid(context.reason).split(/\r?\n/).filter((line) => line.trim() !== '').join('\n')}`
       : '';
 
   // D-217 § 6.1 — the amplification bound, on its own line.
@@ -1550,38 +1680,29 @@ export const buildPreflightAsk = (args: {
     ? undefined
     // D-336 slice G — and a held save's notes in memory it meets ("Contradicts").
     : { title: tier1.title, ...tier1CallDetails(tier1.tool, tier1.args, valueLabels, checkpoint.preflight_context?.memory_conflicts) };
-  // D-410 slice 4a, part 2 — an AI automation's held call whose host wrote its rows (its reply: the text, whom it goes
-  // to, its thread) lists those, in place of its arguments, its AI's text at up to 4,096 (D-409 ruling 9). Any other
-  // held AI tool call lists its arguments, as it did, whatever rows it carries.
-  const tier1Recorded = tier1Shown !== undefined && gathered === undefined
-    && isAiAutomationSource(checkpoint.raw_op?.execution_source)
-    && renderHeldDetailsBlock(checkpoint.preflight_context?.held_details) !== '';
+  // D-336 (spec §52), and since 2026-12-23 every value the call sends (D-419 §5.8, ruling 3): a single held call's rows, as
+  // its card shows them, recorded when it was held. It listed nothing, so an ask answered in Telegram, Slack or email
+  // named the action alone. An AI automation's reply has the rows its host wrote (D-410 slice 4a, part 2).
+  const rows = count === 1 ? checkpoint.preflight_context?.held_details : undefined;
   // D-410 slice 4a, part 2 — and an AI automation's call, why it asks, as its host wrote it: in a paragraph of its own
   // after what the call does. An approval of several has no one call's.
   const automationBlock = count === 1 ? renderHeldDetailsBlock(checkpoint.preflight_context?.ai_automation_rows) : '';
-  const itemsBlockAt = (aiClip: number): string => {
-    if (tier1Recorded) return renderHeldDetailsBlock(checkpoint.preflight_context?.held_details, aiClip);
+  // D-409 ruling 9 — a long value goes in at up to 4,096 characters first; below, it takes what is left of a Telegram
+  // message once everything else is said.
+  const recorded = renderHeldDetailsBlock(rows, LONG_VALUE_IN_MESSAGE_MAX, true);
+  const listedBlock = (): string => {
+    // A hold recorded before its rows were. 2026-12-16 (D-342) — by the card's names for them ("Ended as", not "ended_as").
     if (tier1Shown !== undefined && gathered === undefined) {
-      return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels)}`;
+      return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels, undefined, tier1DetailLabel)}`;
     }
-    // D-336 (spec §52) — a single held call lists what it changes, as its card shows it,
-    // from the rows the server recorded when it held the call. It listed nothing, so an
-    // ask answered in Telegram, Slack or email named the action alone.
-    const recorded = count === 1 ? renderHeldDetailsBlock(checkpoint.preflight_context?.held_details, aiClip) : '';
-    // D-409 (found live, slice 5) — a batch of one is this call: its recorded rows, as any single held call's, in the
-    // owner's words and with its AI's text at up to 4,096 (ruling 9). A run the owner started by hand is held as one,
-    // and listed its raw arguments instead (`sender_mail_instance`, `body_format`), the AI's reply cut short.
     // D-410 slice 10, part 3 — a held batch's tail says its answer covers every call: it is answered Release or Hold.
-    if (listed !== undefined) {
-      return recorded !== '' ? recorded
-        : `\n\n${renderBatchItemsBlock(listed.items, valueLabels, heldBatch ? 'your answer' : undefined)}`;
-    }
-    if (cover?.items !== undefined) return `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}`;
-    return recorded;
+    if (listed !== undefined) return `\n\n${renderBatchItemsBlock(listed.items, valueLabels, heldBatch ? 'your answer' : undefined)}`;
+    return cover?.items !== undefined ? `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}` : '';
   };
-  // D-409 ruling 9 — a value an AI step wrote goes in at up to 4,096 characters first; below, it takes what is left
-  // of a Telegram message once everything else is said.
-  let itemsBlock = itemsBlockAt(AI_TEXT_IN_MESSAGE_MAX);
+  // D-429 §3.2 — a batch, a gathered approval and a loop keep their own lists. Only the indexed
+  // warning precedes them, in both the approval page's text and the channels' plain version.
+  const warning = count > 1 ? renderHeldDetailsBlock(gatheredWarnings([checkpoint.preflight_context?.held_details]), LONG_VALUE_IN_MESSAGE_MAX) : '';
+  let itemsBlock = recorded !== '' ? recorded : warning + listedBlock();
 
   // D-177 P5b (N.11 rule 7) — an OPEN offer renders its confirm sentence:
   // every clause maps 1:1 onto an enforced bound (use budget → `max_uses`,
@@ -1648,21 +1769,21 @@ export const buildPreflightAsk = (args: {
   // held; any other by its operation. The tier is said in words only where it
   // changes the decision. The approval card reads it from the body's second
   // line, which states it in full (`askConsequence`, `@recued/ui-shared`).
-  const subject = tier1?.title ?? recipeTitleOf(checkpoint) ?? (named !== undefined ? titleOperation(named) : undefined);
+  const subject = tier1?.title ?? recipeTitleOf(checkpoint) ?? titleSubject(named, onConnection);
   const scope = count > 1 ? `, ${upTo}${count} ${listed !== undefined ? 'actions' : 'items'}` : '';
   // D-410 slice 10, part 3 — a held batch is titled by its two answers.
   const verb = heldBatch ? 'Release or hold' : 'Approve';
   const title =
     subject !== undefined
-      ? `${verb}: ${subject}${scope}${tierTitleWords(context.risk_tier)}`
+      ? `${verb}: ${subject}${scope}${tierTitleWords(context.risk_tier, clause)}`
       : 'Approval required';
 
   // D-335 slice B — the page and element a held browser call acts on, for one
   // call only: a batch or a foreach cover lists its own items.
   const browserLine = count === 1 && moreArgs.length === 0
-    ? heldBrowserLine(named, checkpoint.preflight_context?.browser_target, heldArgs)
-    : undefined;
-  const browserBlock = browserLine !== undefined ? `\n\n${browserLine}` : '';
+    ? [heldBrowserLine(named, checkpoint.preflight_context?.browser_target, heldArgs, typedFrom?.step), typedFromLines(typedFrom)].filter(Boolean).join('\n')
+    : '';
+  const browserBlock = browserLine !== '' ? `\n\n${browserLine}` : '';
 
   // D-343 (the owner, 2026-11-14) — a held AI tool call in a message's plain words, for the channels
   // that show text (Telegram, Slack, email): what it does and to which records, why it waits, and
@@ -1671,45 +1792,58 @@ export const buildPreflightAsk = (args: {
   const kindWords = kindOffer === undefined ? ''
     : `\n\n${describeKindGrantOfferPlainly(kindOffer, tier1KindsPhrase(kindOffer.name))}`;
   const plainRestAfter = `${browserBlock}${egressBoundLine}${reasonLine}${resourceBlock}${clampWarning}`;
-  const plainRest = `${startedByLine}${aiLine}${plainRestAfter}`;
+  const plainRest = `${startedByLine}${aiLine}${emailLine}${senderLine}${plainRestAfter}`;
+  const plainHeld = plainHeldLine(clause, count > 1, args.goes_unless_stopped === true);
+  const plainHeldBlock = plainHeld === '' ? '' : `\n\n${plainHeld}`;
   // D-409 ruling 16 — the learned rule's terms before "Allow this session"'s, which the card reads right before the question.
   const plainAnswers = `${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}\n\n${question}`;
-  const plainFor = (rowsBlock: string): { title: string; text: string } => tier1 !== undefined && tier1Shown !== undefined ? (() => {
+  // The listed calls of a recipe or an outside agent, in words.
+  const calls = tier1 !== undefined || recorded !== '' ? undefined : listed?.items ?? cover?.items;
+  const aiArgs = readAiWrittenArgs(checkpoint.preflight_context);
+  const byRecipe = (key: string): boolean =>
+    context.raw_op === undefined && !aiArgs.some((arg) => key === arg || key.startsWith(`${arg}.`));
+  const callList = calls === undefined ? undefined : batchItemsPlainLister(calls, {
+    ...(valueLabels !== undefined ? { labels: valueLabels } : {}),
+    ...(heldBatch ? { answering: 'your answer' } : {}),
+    leave_out: (key) => byRecipe(key) && isRetryKey(key),
+    internal: (key, value) => clause === LOCAL_WRITE_CLAUSE && byRecipe(key) && isInternalReference(key, value),
+  });
+  const plainFor = (rowsBlock: string, value_max?: number): { title: string; text: string } => tier1 !== undefined && tier1Shown !== undefined ? (() => {
     const many = count > 1 && gathered !== undefined;
     const titled = many ? tier1CallsTitle(tier1.title, count) : tier1.title;
     const items = (gathered !== undefined ? gathered.items.map((item) => item.args_preview) : [tier1Shown.args])
-      .map((itemArgs) => plainItemParts(itemArgs as Record<string, unknown>, gathered !== undefined ? valueLabels : tier1Shown.labels));
-    const list = tier1Recorded
+      .map((itemArgs) => plainItemParts(itemArgs as Record<string, unknown>, gathered !== undefined ? valueLabels : tier1Shown.labels, value_max));
+    const list = recorded !== ''
       ? rowsBlock.replace(/^\n\n/u, '\n')
       : many
-        ? items.map((parts, i) => `\n  ${String(i + 1)}. ${parts.join(' · ') || '(no details)'}`).join('')
+        ? warning + items.map((parts, i) => `\n  ${String(i + 1)}. ${parts.join(' · ') || '(no details)'}`).join('')
         : (items[0] ?? []).map((part) => `\n  ${part}`).join('');
     // D-343 (the owner's day audit, 2026-11-15) — the title asks ("Approve: Change a task") and the
     // buttons answer, so a single call's message ends without asking a third time.
     const answers = count > 1 ? plainAnswers : `${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
     return {
-      title: `${verb}: ${titled}${tierTitleWords(context.risk_tier)}`,
+      title: `${verb}: ${titled}${tierTitleWords(context.risk_tier, clause)}`,
       text: `${tier1.proposer} wants to ${lowerFirst(titled)}${list === '' ? '.' : `:${list}`}${automationBlock}`
-        + `\n\n${plainHeldLine(clause, count > 1)}${plainRest}${answers}`,
+        + `${plainHeldBlock}${plainRest}${answers}`,
     };
   })() : (() => {
     // A recipe's hold, or an outside agent's call: the recipe by its title, a built-in operation by
     // its name on the Grant switches page ("Send an email"), any other by its own short name. The
-    // listed items as the card lists them, with "For all 3:" for what they share.
+    // listed items in words, with "For all 3:" for what they share (2026-12-24, `renderBatchItemsPlainly`).
     const opName = named !== undefined ? grantSwitchText(named)?.title : undefined;
-    const rawName = opName ?? checkpoint.raw_op?.operation ?? (named !== undefined ? titleOperation(named) : undefined);
+    const rawName = opName ?? madeTool ?? checkpoint.raw_op?.operation ?? (named !== undefined ? titleOperation(named) : undefined);
     const who = recipeTitle !== undefined ? `"${recipeTitle}" wants to go ahead`
       : context.raw_op !== undefined && rawName !== undefined
         ? `An AI agent wants to ${opName !== undefined ? lowerFirst(opName) : `use “${rawName}”`}` : undefined;
     const times = cover !== undefined ? ` for ${upTo}${String(count)} items` : count > 1 ? ` ${String(count)} times` : '';
-    const items = rowsBlock.replace(/^ {2}All (\d+) share: /mu, '  For all $1: ').replace(/^ {2}All (\d+) are the same call:/mu, '  All $1 are the same:');
+    const items = callList === undefined ? rowsBlock : warning + `\n\n${callList(value_max)}`;
     const plainTitle = recipeTitle === undefined && context.raw_op !== undefined && rawName !== undefined
-      ? `${verb}: ${opName ?? rawName}${scope}${tierTitleWords(context.risk_tier)}` : title;
+      ? `${verb}: ${madeTool !== undefined ? subject : rawName}${scope}${tierTitleWords(context.risk_tier, clause)}` : title;
     return {
       title: plainTitle,
       text: who === undefined
         // No name to say it by: the sentence it has, without its technical line.
-        ? `${opening}\n${plainHeldLine(clause, count > 1)}${plainRest}${items}${automationBlock}${plainAnswers}`
+        ? `${opening}\n${plainHeld}${plainRest}${items}${automationBlock}${plainAnswers}`
         // D-409 ruling 9 — its AI is named beside the values it wrote, in the first line: a channel that trims a
         // long message cuts its middle, and the line goes only with the message.
         : `${who}${times}${onConnection}`
@@ -1718,25 +1852,28 @@ export const buildPreflightAsk = (args: {
             : items === ''
               ? `.${aiWrites ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''}`
               : `${aiWrites ? `. ${TRIGGER_PREAPPROVAL_AI_NOTE.replace(/\.$/u, '')}` : ''}:${items.replace(/^\n\n/u, '\n')}`)
-          + `${automationBlock}\n\n${plainHeldLine(clause, count > 1)}${startedByLine}${plainRestAfter}${plainAnswers}`,
+          + `${automationBlock}${plainHeldBlock}${startedByLine}${emailLine}${senderLine}${plainRestAfter}${plainAnswers}`,
     };
   })();
-  // D-409 ruling 9 — the AI's text takes what is left of a Telegram message once everything else is said (the title,
-  // a reminder's link line and the answers among it), so the whole message fits and its transport cuts nothing.
+  // D-409 ruling 9 — its long values take what is left of a Telegram message once everything else is said (the title, a
+  // reminder's link line and the answers among it), so the whole message fits and its transport cuts nothing.
   let plain = plainFor(itemsBlock);
-  const longestAiText = heldAiTextLength(count === 1 ? checkpoint.preflight_context?.held_details : undefined);
-  const over = plain.title.length + 2 + plain.text.length - (ASK_MESSAGE_TEXT_BUDGET - MESSAGE_LINK_RESERVE);
-  if (over > 0 && longestAiText > HELD_DETAIL_VALUE_CLIP) {
-    const shownNow = longestAiText <= AI_TEXT_IN_MESSAGE_MAX
-      ? longestAiText
-      : AI_TEXT_IN_MESSAGE_MAX + AI_TEXT_REST.length;
-    itemsBlock = itemsBlockAt(shownNow - over - AI_TEXT_REST.length);
-    plain = plainFor(itemsBlock);
+  const overBy = ({ title: titled, text }: { title: string; text: string }): number => titled.length + 2 + text.length - ASK_MESSAGE_ROOM;
+  if (recorded !== '') {
+    if (overBy(plain) > 0) itemsBlock = `\n\n${rowLinesWithin(rows, recorded.length - 2 - overBy(plain))}`;
+    // The message has them with their lines, the card's text without.
+    const inLines = renderHeldDetailsBlock(rows, LONG_VALUE_IN_MESSAGE_MAX, true, true);
+    plain = plainFor(inLines);
+    if (overBy(plain) > 0) plain = plainFor(`\n\n${rowLinesWithin(rows, inLines.length - 2 - overBy(plain), true)}`);
+  } else if (count > 1) {
+    // 2026-12-25 — and so do the values of several calls: two emails showed the first 96 characters each, one alone all of it.
+    const max = greatestThatFits(LIST_VALUE_AT_LEAST, LONG_VALUE_IN_MESSAGE_MAX, (length) => overBy(plainFor(itemsBlock, length)) <= 0);
+    plain = plainFor(itemsBlock, max);
   }
   const message: NotificationMessage = {
     title,
     text:
-      `${opening}\n${held}${technicalLine}${startedByLine}${aiLine}${browserBlock}${egressBoundLine}${reasonLine}`
+      `${opening}\n${held}${technicalLine}${startedByLine}${aiLine}${emailLine}${senderLine}${browserBlock}${egressBoundLine}${reasonLine}`
       + `${resourceBlock}${clampWarning}${itemsBlock}${automationBlock}${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindBlock}\n\n${question}`,
     plain,
   };
@@ -1773,6 +1910,7 @@ export const buildPreflightAsk = (args: {
       ...(triggerOffer !== undefined ? { trigger_preapproval_decision_version: 1 } : {}),
       ...(chainOffer !== undefined ? { chain_rule_decision_version: 1 } : {}),
       ...(browserPass !== undefined ? { browser_pass_decision_version: 1 } : {}),
+      ...(typedFrom !== undefined ? { typed_from: typedFrom } : {}),
       ...(kindOffer !== undefined ? { kind_grant_decision_version: 1 } : {}),
       ...(context.authorization_provenance !== undefined
         ? { authorization_provenance: context.authorization_provenance }
@@ -1802,7 +1940,8 @@ export const buildPreflightAsk = (args: {
           ...(sessionGrant !== undefined ? [ALLOW_SESSION_ASK_OPTION] : []),
           ...(browserPass !== undefined
             ? browserPassOptions(browserPass.host, { request: browserPassOffersRequest(browserPass),
-              job: browserPassOffersJob(browserPass) }) : []),
+              job: browserPassOffersJob(browserPass),
+              ...(browserPass.key.code_from !== undefined ? { code_from: browserPass.key.code_from } : {}) }) : []),
           // D-409 ruling 16 — the limited "always" before the forever one, as their terms read above them.
           ...(chainOffer !== undefined ? [chainRuleAskOption()] : []),
           ...(triggerOffer !== undefined ? [triggerPreapprovalOfferOption(triggerOffer)] : []),
@@ -1810,12 +1949,13 @@ export const buildPreflightAsk = (args: {
           ...(overrideOffer !== undefined ? [overrideAskOption(overrideOffer)] : []),
           PREFLIGHT_ASK_OPTIONS[1],
         ];
-  return {
-    message,
-    options,
-    handler,
-    ...(checkpoint.resource_review ? { extras: { resource_review: structuredClone(checkpoint.resource_review) } } : {}),
+  const extras: import('@recued/notification').AskExtras = {
+    ...(checkpoint.resource_review ? { resource_review: structuredClone(checkpoint.resource_review) } : {}),
+    // D-419 §5.11 — beside their answer to a goal the owner may say how they want it: a no with a note lets it ask for
+    // that instead, and nobody else is there to be told. Unasked for, the block drops what they wrote.
+    ...(isGoalTurnSource(checkpoint.raw_op?.execution_source) ? { note_prompt: 'optional' as const } : {}),
   };
+  return { message, options, handler, ...(Object.keys(extras).length > 0 ? { extras } : {}) };
 };
 
 /** D-177 P3 — narrow the persisted `session_grant` payload back to the
@@ -1883,6 +2023,7 @@ const readAuthorizationProvenance = (
     && v.lift_reason !== 'review_customer_payment'
     && v.lift_reason !== 'quality'
     && v.lift_reason !== 'ai_automation_cell'
+    && v.lift_reason !== 'review_goal'
     && !isEveryTimeLiftReason(v.lift_reason)
   ) return undefined;
   return {
@@ -2343,7 +2484,7 @@ export type HeldBatchHold = (members: ReadonlyArray<Record<string, unknown>>) =>
 export interface GatheredHoldAsk {
   readonly checkpoint: Checkpoint;
   readonly context: PreflightAskContext;
-  readonly item: Pick<BatchedApprovalItem, 'summary' | 'args_preview'>;
+  readonly item: ListedCall;
 }
 
 /** D-177 §N.15.9 — a round's gathered approval: one member asks as its hold would have; two or
@@ -2363,17 +2504,27 @@ export const buildGatheredPreflightAsk = (
     buildPreflightAsk({ checkpoint: member.checkpoint, context: member.context }).handler.payload);
   // D-177 §N.15.9 (1c-b) — a chat's own write is listed as its own approval lists it: its kind's
   // title, and its arguments as the owner reads them, the records by their names.
-  const listed = members.map((member) => {
+  const calls = members.flatMap(({ checkpoint: { raw_op, preflight_context } }) => raw_op?.tier1_tool === undefined ? []
+    : [{ tool: raw_op.tier1_tool, args: raw_op.op_args, labels: preflight_context?.value_labels, conflicts: preflight_context?.memory_conflicts }]);
+  const { title, each } = calls.length === members.length ? tier1CallsDetails(calls) : { title: undefined, each: undefined };
+  const listed = members.map((member, index) => {
+    const shown = each?.[index];
     const tier1 = tier1HoldOf(member.checkpoint, member.context.risk_tier);
-    if (tier1 === undefined) return { item: member.item, labels: member.checkpoint.preflight_context?.value_labels };
-    const shown = tier1CallDetails(tier1.tool, tier1.args, member.checkpoint.preflight_context?.value_labels,
-      member.checkpoint.preflight_context?.memory_conflicts);
-    return { item: { summary: tier1.title, args_preview: shown.args }, labels: shown.labels };
+    if (tier1 === undefined || shown === undefined) return { item: member.item, labels: member.checkpoint.preflight_context?.value_labels };
+    // 2026-12-23 — each value by its own call's name for it: of two tasks moved to one day, both had the first one's old
+    //   date. The people a call carries are named alike in every one.
+    const args_preview = Object.fromEntries(Object.entries(shown.args)
+      .map(([key, value]) => [key, approvalValueLabel(shown.labels, key, value) ?? value]));
+    const people = shown.labels?.[ANY_ARGUMENT];
+    return { item: { summary: tier1.title, args_preview }, labels: people === undefined ? undefined : { [ANY_ARGUMENT]: people } };
   });
   let labels: ReturnType<typeof mergeValueLabels>;
   for (const entry of listed) labels = mergeValueLabels(labels, entry.labels);
-  const checkpoint: Checkpoint = labels === undefined ? lead.checkpoint
-    : { ...lead.checkpoint, preflight_context: { ...lead.checkpoint.preflight_context, value_labels: labels } };
+  // Never the lead's own names: they would name the others' values too.
+  // D-429 §3.2 — only the combined warning belongs above the list, never the lead's own.
+  const held_details = gatheredWarnings(members.map((member) => member.checkpoint.preflight_context?.held_details));
+  const checkpoint: Checkpoint = { ...lead.checkpoint,
+    preflight_context: { ...lead.checkpoint.preflight_context, value_labels: labels, held_details } };
   return buildPreflightAsk({
     checkpoint,
     context: {
@@ -2381,6 +2532,7 @@ export const buildGatheredPreflightAsk = (
       gathered: {
         items: listed.map((entry) => entry.item),
         members: answers,
+        ...(title !== undefined ? { title } : {}),
         ...(opts?.held === true ? { held: true as const } : {}),
       },
     },
@@ -2465,7 +2617,7 @@ export const raisePreflightNotify = async (
   // Same vocabulary the ask body uses, so the two surfaces name the same
   // call the same way.
   const named = context.raw_op?.op_id ?? context.tool_slug;
-  const action = named ?? 'a boundary-crossing call';
+  const action = (named === undefined ? undefined : madePackTool(named)) ?? named ?? 'a boundary-crossing call';
   const onConnection = connectionPhrase(context.connection_name, named);
   const recipeTitle = context.raw_op === undefined ? recipeTitleOf(checkpoint) : undefined;
   const tier1 = tier1HoldOf(checkpoint, context.risk_tier);
@@ -2488,6 +2640,7 @@ export const raisePreflightNotify = async (
     context.risk_tier,
     named,
     coveredCallArgs(checkpoint, undefined, cover),
+    checkpoint,
   );
   const held =
     clause !== undefined
@@ -2497,17 +2650,17 @@ export const raisePreflightNotify = async (
   const startedByLine = startedBy !== undefined ? `\n\nStarted by: ${startedBy}.` : '';
   const reasonLine =
     context.reason !== undefined && context.reason.length > 0
-      ? `\n\nReason: ${context.reason}`
+      ? `\n\nReason: ${withUnseenSaid(context.reason)}`
       : '';
 
   // The ask's subject: the notice names the hold as its approval would have.
   // The tier is said in words only where it changes the decision; the body's
   // second line states it in full.
-  const subject = tier1?.title ?? recipeTitle ?? (named !== undefined ? titleOperation(named) : undefined);
+  const subject = tier1?.title ?? recipeTitle ?? titleSubject(named, onConnection);
   await notifier.notify({
     title:
       subject !== undefined
-        ? `Waiting for you: ${subject}${tierTitleWords(context.risk_tier)}`
+        ? `Waiting for you: ${subject}${tierTitleWords(context.risk_tier, clause)}`
         : 'Waiting for you',
     // No question, and no implied deadline: the closing line says where the
     // decision lives, because this surface cannot take one.

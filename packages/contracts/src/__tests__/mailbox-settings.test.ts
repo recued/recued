@@ -162,6 +162,10 @@ describe('the operations it knows', () => {
       'core.mail.fact.get', 'core.mail.fact.list', 'core.mail.sent.reconcile',
       'core.mail.draft.create', 'core.mail.draft.read', 'core.mail.draft.update',
       'core.mail.draft.delete', 'core.mail.draft.save-to-mailbox',
+      // D-417: an email around a file, by the file's id; the send that follows names the mailbox.
+      'core.mail.file-compose',
+      // Whether a client needs a reminder: the send that follows names the mailbox.
+      'core.mail.document-reminder.status',
     ]);
     const unlisted = KERNEL_OP_REGISTRY
       .map((entry) => entry.op)

@@ -52,6 +52,7 @@ import {
   parseOpId,
   resolveTrustCeiling,
   stripCorePrefix,
+  eventOfRun,
   ownerAutomation,
   ownerRunByHand,
   stepTrustCeiling,
@@ -484,7 +485,12 @@ const classifySteps = (recipe: RecipeDefinition, via: readonly string[], reading
   // D-409 — read once per recipe, as the run reads it once (`recipeAiDecidedWrites`, `recipeOwnerOnlyWrites`).
   const opDeps = { manifestOf: reading.lookups.getManifest, packs: reading.lookups.packOps() };
   const aiDecided = ownerRunByHand(reading.source) ? recipeAiDecidedWrites(recipe, opDeps) : undefined;
-  const ownerOnly = ownerAutomation(reading.source) ? recipeOwnerOnlyWrites(recipe, opDeps) : undefined;
+  // D-348 A10, D-416 — in a run an event starts, a write whose record the words of what started it pick asks, as the
+  // gate has it.
+  const startedBy = eventOfRun(reading.source);
+  const ownerOnly = ownerAutomation(reading.source)
+    ? recipeOwnerOnlyWrites(recipe, opDeps, startedBy !== undefined ? { event: startedBy } : undefined)
+    : undefined;
   const { aiDecided: _parentAi, ownerOnly: _parentOwner, ...base } = reading;
   const forRecipe: Reading = { ...base, ...(aiDecided !== undefined ? { aiDecided } : {}),
     ...(ownerOnly !== undefined ? { ownerOnly } : {}) };

@@ -49,8 +49,7 @@ test.afterEach(async ({ page }) => {
   expect(await page.evaluate(() => window.__exposureReadRecovery?.writes ?? [])).toEqual([]);
 });
 
-// Connect a device also reads exposure.get at startup. Hold and settle the
-// whole initial group before measuring the Exposure panel's own Retry reads.
+// Settle the initial read before measuring the Exposure panel's Retry reads.
 const open = async (page: Page, width: number, lanMode: LanMode = 'ready', outcome: Outcome = 'error') => {
   await page.setViewportSize({ width, height: 900 });
   await page.goto(`${HARNESS_URL}?settle_reads=1`);

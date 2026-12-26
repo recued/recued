@@ -41,12 +41,14 @@ import {
 } from './ai-automation-booking.js';
 import { parseAiAutomationHiringSetting, type AiAutomationHiringSetting } from './ai-automation-hiring.js';
 // D-410 part 5c, step 2b — a turn's case's playbook (a type only: the playbook module imports this one).
+import { isCaseAlerts, type CaseAlert } from './automation-case-steps.js';
 import type { AiAutomationPlaybookId } from './ai-automation-playbook.js';
 import {
   aiAutomationOf,
   INCIDENT_RANKS,
   isAiAutomationGrid,
   type AiAutomationGrid,
+  type AiAutomationLookalike,
   type AiAutomationSourceContext,
   type IncidentRank,
 } from './ai-automation-grid.js';
@@ -180,14 +182,43 @@ export const isSalesLeadVariable = (value: unknown): value is SalesLeadVariable 
 /** *Recommended* (§12, part 5a): the need, and the quantity or scope. */
 export const SALES_REQUIRED_DEFAULT: readonly SalesLeadVariable[] = ['need', 'scope'];
 
+/** Reply Desk's installed email recipe. */
+export const EMAIL_AUTOMATION_RECIPE_ID = 'answer-customer-support-mail';
+
+/** The inbox chosen before switching on. Reusing a disconnected account's name
+ *  must never give the new account's mail to the previous automation. */
+export interface AiAutomationInbox {
+  readonly slug: string;
+  readonly receive_incarnation: string;
+}
+
+export const isAiAutomationInbox = (value: unknown): value is AiAutomationInbox =>
+  isRecord(value) && Object.keys(value).every(key => key === 'slug' || key === 'receive_incarnation')
+  && typeof value.slug === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value.slug)
+  && typeof value.receive_incarnation === 'string' && value.receive_incarnation.trim().length > 0
+  && value.receive_incarnation.length <= 256;
+
+/** Both the setup page and the final write check for a competing live rule.
+ * A pre-existing Reply Desk without a pinned inbox can take any new mailbox. */
+export const emailAutomationForInbox = (
+  dishes: readonly import('./dish.js').Dish[],
+  inbox: AiAutomationInbox,
+) => dishes.find(dish => dish.recipe_id === EMAIL_AUTOMATION_RECIPE_ID && dish.enabled && dish.ai_automation?.switched_over
+  && (!dish.ai_automation.inbox || (dish.ai_automation.inbox.slug === inbox.slug
+    && dish.ai_automation.inbox.receive_incarnation === inbox.receive_incarnation)));
+
 /** What the dish holds for its AI automation (§1, §1.2). The sources are its triggers; the learned rules are keyed by
  *  its dish (§4, slice 7). */
 export interface DishAiAutomation {
+  /** Absent on existing installations. In that case the recipe's original triggers still apply. */
+  readonly inbox?: AiAutomationInbox;
   /** Ruling 15 — the owner switched the dish over: its AI rates and works its messages under the grid. A new dish of
    *  a recipe that declares support starts switched over; a dish made before its recipe declared support has no
    *  `ai_automation` and keeps today's rules, its pre-approvals included, until the owner switches it over. `false`:
    *  switched back to today's rules, its settings kept. */
   readonly switched_over: boolean;
+  /** A separate support desk restricted to saving drafts in the case. */
+  readonly draft_only?: true;
   /** §4 — the preset, or the owner's own cells. */
   readonly grid: AiAutomationGrid;
   /** Ruling 14 — where its AI runs, pinned for its rating and everything its turn runs: one of the owner's own keys
@@ -224,6 +255,8 @@ export interface DishAiAutomation {
   readonly reach?: import('./ai-automation-reach.js').AiAutomationReach;
   /** D-410 part 5a — the playbook its cases follow (§7.4). Absent: Support, as every automation made before it. */
   readonly playbook?: AiAutomationPlaybookPick;
+  /** Optional notifications for the owner. They never authorize a reply or change a case. */
+  readonly case_alerts?: readonly CaseAlert[];
   /** D-410 part 5c, step 3a — where its bookings go (§7.5): the app and what is booked there. Copied to each turn of an
    *  automation set to Booking, which reads its free times there. Absent: it books nowhere and reads no free times. */
   readonly booking?: AiAutomationBookingSetting;
@@ -327,9 +360,10 @@ export const AI_AUTOMATION_KNOWLEDGE_REVIEW_DAYS = 90;
 export const AI_AUTOMATION_AI_LINE_MAX = 200;
 
 /** D-410 slice 10 — Recued's own AI line, in the automation's voice (§1, §5; ruling 9, Q10). Recued keeps no name for
- *  the owner or the business, so its words speak as one: "our" for the business, "my" for the owner in person. */
+ *  the owner or the business: "my" for the owner in person, "an" for a business. "Our" until 2026-12-25: a business is
+ *  what every automation speaks for unless told otherwise, and many are one person. */
 export const AI_AUTOMATION_AI_LINE_DEFAULTS: Readonly<Record<AiAutomationVoice, string>> = {
-  business: 'Written by our AI assistant.',
+  business: 'Written by an AI assistant.',
   owner: 'Written by my AI assistant.',
 };
 
@@ -341,6 +375,20 @@ export const aiAutomationAiLine = (settings: Pick<DishAiAutomation, 'voice'>): s
   if (own !== undefined) return own.trim().length > 0 ? own.trim() : undefined;
   return AI_AUTOMATION_AI_LINE_DEFAULTS[settings.voice?.speaks_for ?? 'business'];
 };
+
+/** 2026-12-24 — Recued's own AI line under an email it words itself, with no AI in it: a payment or rent reminder, a
+ *  contractor's request, a visit's notice. "Written by an AI assistant." was not true of them. It still says an AI
+ *  assistant is at work, which reads what they answer (§5; ruling 9). */
+export const AI_AUTOMATION_SENT_LINE_DEFAULTS: Readonly<Record<AiAutomationVoice, string>> = {
+  business: 'Sent by an AI assistant.',
+  owner: 'Sent by my AI assistant.',
+};
+
+/** 2026-12-24 — the AI line of an email Recued words itself: the owner's own words or none, as its replies carry
+ *  (`aiAutomationAiLine`), else Recued's for an email no AI wrote. */
+export const aiAutomationSentLine = (settings: Pick<DishAiAutomation, 'voice'>): string | undefined =>
+  settings.voice?.ai_line !== undefined ? aiAutomationAiLine(settings)
+    : AI_AUTOMATION_SENT_LINE_DEFAULTS[settings.voice?.speaks_for ?? 'business'];
 
 /** D-410 slice 10 — a reply's text as it goes: its own, then the AI line on a line of its own. The host adds it as the
  *  reply is sent (§15.4), so neither the model nor an edit to the draft can leave it out. */
@@ -516,9 +564,9 @@ const parsePausedWhy = (value: unknown): AiAutomationPausedWhy | string => {
 /** The dish's settings read back from a caller: every field closed, nothing defaulted but what it says. */
 export const parseDishAiAutomation = (value: unknown): DishAiAutomationParse => {
   if (!isRecord(value)) return { ok: false, reason: 'ai_automation must be an object' };
-  const known = new Set(['switched_over', 'grid', 'model_source_id', 'voice', 'knowledge', 'new_sender_floor', 'important', 'blocked', 'paused',
-    'reach', 'paused_why', 'playbook', 'sales', 'limits', 'booking', 'paid_documents', 'auto', 'follows_up',
-    'reminds_invoices', 'handles_errands', 'store_orders', 'tenant_requests', 'hiring', 'discord_channel_id', 'discord_since']);
+  const known = new Set(['switched_over', 'draft_only', 'grid', 'model_source_id', 'voice', 'knowledge', 'new_sender_floor', 'important', 'blocked', 'paused',
+    'reach', 'paused_why', 'playbook', 'case_alerts', 'sales', 'limits', 'booking', 'paid_documents', 'auto', 'follows_up',
+    'reminds_invoices', 'handles_errands', 'store_orders', 'tenant_requests', 'hiring', 'discord_channel_id', 'discord_since', 'inbox']);
   const unknown = Object.keys(value).find((key) => !known.has(key));
   if (unknown !== undefined) return { ok: false, reason: `ai_automation has no setting '${unknown}'` };
   if (typeof value.switched_over !== 'boolean') return { ok: false, reason: 'ai_automation.switched_over must be true or false' };
@@ -527,6 +575,10 @@ export const parseDishAiAutomation = (value: unknown): DishAiAutomationParse => 
     switched_over: value.switched_over,
     grid: value.grid,
   };
+  if (value.inbox !== undefined) {
+    if (!isAiAutomationInbox(value.inbox)) return { ok: false, reason: 'Choose one connected inbox.' };
+    out.inbox = { slug: value.inbox.slug, receive_incarnation: value.inbox.receive_incarnation };
+  }
   if (value.model_source_id !== undefined) {
     if (!isChatModelSourceId(value.model_source_id)) {
       return { ok: false, reason: 'ai_automation.model_source_id must be slot_1, slot_2 or free_pool' };
@@ -656,6 +708,10 @@ export const parseDishAiAutomation = (value: unknown): DishAiAutomationParse => 
     out.hiring = parsed.setting;
   }
   // D-410 part 5a — the playbook its cases follow, and the lead's required variables.
+  if (value.case_alerts !== undefined) {
+    if (!isCaseAlerts(value.case_alerts)) return { ok: false, reason: 'Check the case events and reminder times.' };
+    out.case_alerts = value.case_alerts;
+  }
   if (value.playbook !== undefined) {
     if (!isAiAutomationPlaybookPick(value.playbook)) {
       return { ok: false, reason: `ai_automation.playbook must be one of ${AI_AUTOMATION_PLAYBOOK_PICKS.join(', ')}` };
@@ -729,6 +785,14 @@ export const parseDishAiAutomation = (value: unknown): DishAiAutomationParse => 
     if (!isAiAutomationAuto(value.auto)) return { ok: false, reason: 'ai_automation.auto must say when it was switched on (on_at)' };
     out.auto = { on_at: value.auto.on_at };
   }
+  if (value.draft_only !== undefined) {
+    if (value.draft_only !== true || !out.switched_over || !out.inbox || !out.model_source_id || out.playbook !== 'support'
+      || out.knowledge?.memory_ids.length !== 1 || out.auto || out.reach || out.booking || out.sales || out.follows_up
+      || out.paid_documents || out.handles_errands || out.reminds_invoices || out.tenant_requests || out.hiring
+      || out.store_orders || out.discord_channel_id || out.case_alerts?.length)
+      return { ok: false, reason: 'Draft-only support needs one inbox and one note, with Auto, other work and case links off.' };
+    out.draft_only = true;
+  }
   return { ok: true, value: out };
 };
 
@@ -745,7 +809,7 @@ export const switchedOverAiAutomation = (dish: { readonly ai_automation?: unknow
 /** The source an AI automation's turn runs under: a `reactive` one with the `system` actor, carrying the automation
  *  (`ai_automation`). The host sets it each time it starts the turn, and after an ask the conversation carries on
  *  under it (§15.1). Never `user_self`, never `owner_verified`. */
-export type AiAutomationTurnSource = Extract<ExecutionSource, { channel: 'reactive' }> & {
+export type AiAutomationTurnSource = Extract<ExecutionSource, { channel: 'reactive'; source_recipe: string }> & {
   readonly ai_automation: AiAutomationSourceContext;
 };
 
@@ -770,6 +834,8 @@ export const aiAutomationTurnSource = (input: {
   readonly playbook?: AiAutomationPlaybookId;
   readonly discord?: boolean;
   readonly interview_request?: { readonly slug: string; readonly record_id: string };
+  /** 2026-12-25 — the sender's domain only looks like one the owner knows (§2): each approval of the turn says it. */
+  readonly lookalike?: AiAutomationLookalike;
 }): AiAutomationTurnSource => ({
   channel: 'reactive',
   actor: 'system',
@@ -780,11 +846,13 @@ export const aiAutomationTurnSource = (input: {
     case_id: input.case_id,
     incident_rank: input.incident_rank,
     grid: input.settings.grid,
+    ...(input.settings.draft_only && { draft_only: true as const }),
     // D-410 slice 10, part 4 — out of rehearsal once the owner switched Auto on: the cells decide (§1.1).
     ...(aiAutomationAutoOn(input.settings) ? { auto_on: true } : {}),
     // D-410 slice 6 — its reach as the dish allows it now, and whether its sender passed the check (§6).
     ...(input.playbook !== 'hiring' && input.settings.reach !== undefined ? { reach: input.settings.reach } : {}),
     ...(input.sender_check === 'pass' ? { sender_passed: true as const } : {}),
+    ...(input.lookalike !== undefined ? { lookalike: input.lookalike } : {}),
     // D-410 slice 7, part 2 — whether it has notes to read (ruling 26).
     ...(input.playbook !== 'hiring' && (input.settings.knowledge?.memory_ids.length ?? 0) > 0 ? { notes: true as const } : {}),
     // D-410 part 5c, step 3a — where a booking automation books: its turn reads the free times there. Step 2b — and
@@ -973,8 +1041,8 @@ export const AI_AUTOMATION_COMMENT_DRAFT_MODEL = 'ai-automation-comment-draft';
 export const AI_AUTOMATION_COMMENT_TOOL_ENTRY: ToolEntry = {
   name: AI_AUTOMATION_COMMENT_TOOL,
   tier: 1,
-  description: 'Read this case\'s comment thread under the owner\'s YouTube video: each comment in the order it was'
-    + ' posted, whose it is (the owner\'s, the commenter\'s who started the thread, or another commenter\'s), and which'
+  description: 'Read this case\'s comment thread under the owner\'s YouTube video: the video\'s title, then each comment in'
+    + ' the order it was posted, whose it is (the owner\'s, the commenter\'s who started the thread, or another commenter\'s), and which'
     + ' have no answer yet.',
   arg_schema: { type: 'object', properties: {} },
   topic_tags: ['comments'],
@@ -1063,6 +1131,9 @@ export const aiAutomationOnlyToolEntriesFor = (source: ExecutionSource | undefin
   const notes = aiAutomationOf(source)?.notes === true ? [AI_AUTOMATION_NOTES_TOOL_ENTRY] : [];
   // D-410 slice 12g, its second part, its third step — a comment's case's turn: its thread and its reply, with the
   // notes; never the email's reply, a lookup or a booking (ruling 35).
+  if (aiAutomationOf(source)?.draft_only) return [
+    { ...AI_AUTOMATION_REPLY_TOOL_ENTRY, description: 'Save an unsent reply draft for the owner in this case. Only draft text.' }, ...notes,
+  ];
   if (aiAutomationOf(source)?.comment === true) {
     if (aiAutomationOf(source)?.discord) {
       return [
@@ -1083,19 +1154,28 @@ export const aiAutomationOnlyToolEntriesFor = (source: ExecutionSource | undefin
   return [AI_AUTOMATION_REPLY_TOOL_ENTRY, ...(names.length > 0 ? [aiAutomationLookupToolEntry(names)] : []), ...notes, ...freeTimes];
 };
 
+/** What a case's read of an email may say: which email, by its exact mailbox and id, and where in a long one to go on. */
+const CASE_MAIL_READ_ARGS: ReadonlySet<string> = new Set(['slug', 'record_id', 'offset', 'read_version']);
+
 /** Whether an AI automation's turn may make a call: a tool on {@link AI_AUTOMATION_TURN_TOOLS}, or `mail.read` of an
- *  email the host attached to the turn (the case's own), by its exact mailbox and id. Anything else is refused at the
- *  dispatch, whoever asks for it: the model, an opening read, a continuation. */
+ *  email the host attached to the turn (the case's own), by its exact mailbox and id, or of an earlier one of its
+ *  conversation that its host says the sender already has (`earlier`; §6). Anything else is refused at the dispatch,
+ *  whoever asks for it: the model, an opening read, a continuation. */
 export const aiAutomationTurnAdmitsCall = (
   tool_name: string,
   args: unknown,
   attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+  source?: ExecutionSource,
+  earlier?: (ref: { readonly slug: string; readonly record_id: string }) => boolean,
 ): boolean => {
+  if (aiAutomationOf(source)?.draft_only && tool_name !== AI_AUTOMATION_REPLY_TOOL
+    && tool_name !== AI_AUTOMATION_NOTES_TOOL && tool_name !== 'mail.read') return false;
   if (AI_AUTOMATION_TURN_TOOLS.has(tool_name)) return true;
   if (tool_name !== 'mail.read' || !isRecord(args)) return false;
-  const keys = Object.keys(args);
-  if (keys.some((key) => key !== 'slug' && key !== 'record_id')) return false;
-  return attached.some((ref) => ref.slug === args.slug && ref.record_id === args.record_id);
+  const { slug, record_id } = args;
+  if (typeof slug !== 'string' || typeof record_id !== 'string') return false;
+  if (Object.keys(args).some((key) => !CASE_MAIL_READ_ARGS.has(key))) return false;
+  return attached.some((ref) => ref.slug === slug && ref.record_id === record_id) || earlier?.({ slug, record_id }) === true;
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -1191,11 +1271,11 @@ export interface AiAutomationSendRuleFacts {
   readonly errand?: boolean;
 }
 
-/** D-410 slice 11 — a placeholder left for someone to fill in: a short bracketed word or phrase, such as "[Owner]" or
- *  "[Your Name]" (driven live 2026-12-11: a complaint's draft signed "[Owner]"). Not the owner's quote's own marker
- *  (`[QUOTE]`, part 5e), nor a link's text (`[our site](https://…)`). A bracket that is no placeholder only makes the
- *  reply ask. */
-const PLACEHOLDER = /\[\s*([A-Za-z][A-Za-z .'\u2019-]{0,38})\s*\](?!\()/gu;
+/** D-410 slice 11 — a placeholder left for someone to fill in: a short bracketed word or phrase in any language, such as
+ *  "[Owner]", "[Your Name]" or "[Número de teléfono]" (driven live 2026-12-11: a complaint's draft signed "[Owner]").
+ *  Not the owner's quote's own marker (`[QUOTE]`, part 5e), nor a link's text (`[our site](https://…)`). A bracket that
+ *  is no placeholder only makes the reply ask. */
+const PLACEHOLDER = /\[\s*(\p{L}[\p{L}\p{M} .,:\/'\u2019-]{0,58})\s*\](?!\()/gu;
 
 /** D-410 slice 11 — the placeholders a reply's text still holds, as written. */
 export const aiAutomationPlaceholdersIn = (text: string): string[] =>
@@ -1404,7 +1484,8 @@ export interface AiAutomationFloor {
 export interface AiAutomationFloorFacts {
   /** The newest message's authentication, or a failed one anywhere in the case: a forged message stays in the case. */
   readonly sender_check: AiAutomationSenderCheck;
-  /** The contact's domain the sender's is a character or two from (`paypa1.com` beside `paypal.com`), if any. */
+  /** The domain the owner knows that the sender's looks like and is not (`paypal.com`, for a sender at `paypa1.com`;
+   *  `lookalikeDomainOf`), if any. The rating cannot see it: a domain reaches the model as an alias (§18.1). */
   readonly lookalike_of?: string;
   /** Slice 4a, part 3 (§18.1) — the sender's domain is a government's ({@link isGovernmentDomain}). */
   readonly government?: boolean;
@@ -1453,7 +1534,7 @@ export const incidentRankOf = (input: {
 };
 
 // ────────────────────────────────────────────────────────────────
-// Addresses, lists and lookalike domains
+// Addresses and lists
 // ────────────────────────────────────────────────────────────────
 
 /** The bare address of a `From`-style value, lower-cased: `Ana <ana@acme.com>` → `ana@acme.com`. */
@@ -1472,43 +1553,6 @@ export const aiAutomationListHas = (list: readonly string[] | undefined, address
   if (list === undefined || address.length === 0) return false;
   const domain = aiAutomationDomainOf(address);
   return list.includes(address) || (domain.length > 0 && list.includes(`@${domain}`));
-};
-
-/** Edit distance between two strings, or `max + 1` once it is past `max`. */
-const editDistanceWithin = (a: string, b: string, max: number): number => {
-  if (Math.abs(a.length - b.length) > max) return max + 1;
-  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const current = [i];
-    let rowMin = i;
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + cost);
-      rowMin = Math.min(rowMin, current[j]!);
-    }
-    if (rowMin > max) return max + 1;
-    previous = current;
-  }
-  return previous[b.length]!;
-};
-
-/** Domains shorter than this are not compared: `ab.io` and `ac.io` are a character apart and nobody's lookalike. */
-export const AI_AUTOMATION_LOOKALIKE_MIN_LENGTH = 6;
-
-/** Ruling 14 — the contact's domain a sender's is a character or two from, and not the same (`paypa1.com` beside
- *  `paypal.com`). The rating cannot see it, since a domain reaches the model as an alias (§18.1), so the host sets it
- *  as a floor from the real value. */
-export const lookalikeDomainOf = (domain: string, known: Iterable<string>): string | undefined => {
-  const sender = domain.trim().toLowerCase();
-  if (sender.length < AI_AUTOMATION_LOOKALIKE_MIN_LENGTH) return undefined;
-  let found: string | undefined;
-  for (const raw of known) {
-    const candidate = raw.trim().toLowerCase();
-    if (candidate === sender) return undefined;
-    if (found !== undefined || candidate.length < AI_AUTOMATION_LOOKALIKE_MIN_LENGTH) continue;
-    if (editDistanceWithin(sender, candidate, 2) <= 2) found = candidate;
-  }
-  return found;
 };
 
 /** The suffixes only a government registers under: the `gov` and `mil` domains, and the few a country sets apart under

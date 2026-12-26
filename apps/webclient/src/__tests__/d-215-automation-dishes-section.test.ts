@@ -170,9 +170,9 @@ describe('D-215 slice 3 — the dishes section exists as a fourth token', () => 
     // The deep-link vocabulary. D-319 §5.4 put the page's views first (D-410
     // ruling 22, step 3c added Done as the third): the lists by kind are no
     // longer tabs, but their links still land.
-    // D-410 ruling 23, step 23e added the records' workflows last, reached by link only.
+    // D-410 ruling 23, step 23e added the records' workflows, and D-419 a goal's page, both reached by link only.
     expect(AUTOMATION_SECTION_TOKENS).toEqual([
-      'all', 'coming-up', 'done', 'auto-run', 'triggers', 'schedules', 'dishes', 'workflows',
+      'all', 'coming-up', 'done', 'auto-run', 'triggers', 'schedules', 'dishes', 'workflows', 'goals',
     ]);
   });
 });
@@ -249,7 +249,7 @@ describe('D-215 slice 3 — dish rows', () => {
     });
     await settle();
     const html = rig.host.innerHTML;
-    expect(html).toContain('1 config value(s)');
+    expect(html).toContain('1 config value');
     expect(html).toContain('recipe defaults');
   });
 
@@ -516,7 +516,10 @@ describe('D-215 slice 4 — the write lands on the RIGHT rpc', () => {
   const rig4 = async (patch: Partial<Dish>, sched?: Record<string, unknown>) => {
     const calls: string[] = [];
     const rig = mount({
-      dishesListCaller: async () => ({ dishes: [dish({ dish_id: 'dsh_t', ...patch })] }),
+      dishesListCaller: async review => ({
+        dishes: [dish({ dish_id: 'dsh_t', ...patch })],
+        ...(review && { review: { ...review, revision: 'current', triggers: [], schedules: [], resume_at: {} } }),
+      }),
       schedulesListCaller: async () => ({ schedules: sched ? [schedule(sched)] : [] }),
       dishesUpdateCaller: async (a) => { calls.push(`dishes.update:${a.dish_id}`); return { dish: dish() }; },
       dishesDeleteCaller: async (a) => { calls.push(`dishes.delete:${a.dish_id}`); return { deleted: true as const }; },
@@ -529,7 +532,10 @@ describe('D-215 slice 4 — the write lands on the RIGHT rpc', () => {
 
   it('an ASSIGNED dish toggles and removes through dishes.*', async () => {
     const { rig, calls } = await rig4({});
-    clickAction(rig.root.children[0] as FakeEl, 'toggle:dish:off', 'dsh_t');
+    clickAction(rig.host, 'toggle:dish:off', 'dsh_t');
+    await settle();
+    expect(calls).toEqual([]);
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_t');
     await settle();
     expect(calls).toEqual(['dishes.update:dsh_t']);
   });
@@ -538,7 +544,8 @@ describe('D-215 slice 4 — the write lands on the RIGHT rpc', () => {
     const { rig, calls } = await rig4({});
     clickAction(rig.root.children[0] as FakeEl, 'delete:dish', 'dsh_t');
     expect(calls).toEqual([]);
-    clickAction(rig.root.children[0] as FakeEl, 'delete-confirm:dish', 'dsh_t');
+    await settle();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_t');
     await settle();
     expect(calls).toEqual(['dishes.delete:dsh_t']);
   });
@@ -586,7 +593,7 @@ describe('D-215 slice 4b — rename, create, config', () => {
     const { rig } = await rigB();
     expect(rig.host.innerHTML).toContain('rename:dish');
     expect(rig.host.innerHTML).toContain(
-      'aria-label="Rename Tuesday post (dsh_t)"',
+      'aria-label="Rename Tuesday post · daily-brief"',
     );
   });
 
@@ -625,7 +632,7 @@ describe('D-215 slice 4b — rename, create, config', () => {
     const { rig } = await rigB();
     expect(rig.host.innerHTML).toContain('configure:dish');
     expect(rig.host.innerHTML).toContain(
-      'aria-label="Config Tuesday post (dsh_t)"',
+      'aria-label="Settings Tuesday post · daily-brief"',
     );
 
     const bare = { ...recipeEntry, recipe: { ...recipeEntry.recipe, variables: {} } };

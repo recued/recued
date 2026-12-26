@@ -38,7 +38,6 @@
 import type Database from 'better-sqlite3';
 import type { ActivityAction, AuditLogStore } from '@recued/storage';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
-import type { ReminderLedger } from '../../work-entity-reminder-sweep.js';
 import type { EventBus } from '../../events/bus.js';
 import type { ContactStore } from '../../storage/contact-store.js';
 import type { ContractStore } from '../../storage/contract-store.js';
@@ -485,18 +484,6 @@ export interface ComposeHousekeepingSchedulerDeps {
   /** D-269 step 3 — the one quiet-hours window, and the zone it is read in.
    *  Either absent ⇒ the sweep is never quiet, which is today's behaviour. */
   quietHoursStore?: import('../../storage/quiet-hours-store.js').QuietHoursStore;
-  /** D-269 — the sink a booking/calendar reminder is DELIVERED through.
-   *
-   *  ⛔ A NOTIFY, NOT AN EVENT, AND THAT IS THE POINT. The due-status sweep
-   *  gates a warehouse event, which drives recipes — so quiet hours there can in
-   *  principle delay WORK. Here the policy gates a DELIVERY, which is what quiet
-   *  hours is defined to suppress. These two kinds are the shape the other two
-   *  should migrate to, not the exception. */
-  notifyReminder?: (message: { title: string; text: string }) => void;
-  /** D-269 step 4 — called once when the quiet-hours window ENDS, with a digest
-   *  recomputed from the anchor rows. ⚠ Absent ⇒ the edge is still tracked (so
-   *  it is not mis-detected later) but no card is sent. */
-  onQuietHoursReleased?: (digest: import('@recued/contracts').QuietHoursDigest) => void;
   serverTimeZoneStore?: import('../../storage/server-timezone-store.js').ServerTimeZoneStore;
   /** RUNG 4 — the owner's memory pool, for the `memory-embed-backlog` task.
    *  Absent on dbless boots ⇒ the task no-ops. */
@@ -521,6 +508,9 @@ export interface ComposeHousekeepingSchedulerDeps {
    *  session/scratch reaper + staged-archive TTL prune. Absent on a db-less
    *  boot ⇒ the task doesn't register. */
   archiveUploadService?: Pick<ArchiveUploadService, 'sweepExpired'>;
+  /** D-348 §8 slice 0 — the dark measure's scan of the owner's chat turns, built in the collection context with
+   *  the chat, audit and fact stores. Absent on a boot without them ⇒ the task doesn't register. */
+  arrivalMeasureTask?: HousekeepingTaskInstance;
   /** The file stack's watched folders; gates the `watched-folder-walk` task.
    *  Absent on a db-less boot ⇒ the task doesn't register. */
   watchedFolders?: Pick<FileStack, 'watchedFolderWalks' | 'walkFolderAgain'>;
@@ -782,31 +772,6 @@ export const composeHousekeepingScheduler = async (
     );
   }
 
-  // D-269 follow-on — ONE reminder ledger, shared by the release card and the
-  // per-item reminders. ⛔ Hoisted rather than built inside each block BECAUSE
-  // THE SHARING IS THE POINT: the card skips what the reminders already marked
-  // and vice versa. Two stores over the same table would happen to work, but
-  // only because sqlite is the real shared state — a fact about the storage
-  // engine standing in for a design decision, and the next person to swap it for
-  // anything in-process would break the exclusion silently.
-  // ⛔⛔ LAZY, AND THAT IS NOT A MICRO-OPTIMISATION — IT IS THE GUARD. Built
-  // eagerly on `deps.db` alone this ran a `CREATE TABLE` for every caller that
-  // merely HAS a db, including harnesses whose `db` is a stub with no `.exec`,
-  // and 42 composition tests crashed before a single task registered. The
-  // original code created the store inside the one block that needed it; the
-  // hoist is for SHARING the instance, so it must not also widen WHEN it is
-  // built. Created at first use, under the same guards as before.
-  let reminderLedgerMemo: ReminderLedger | undefined;
-  const reminderLedgerFor = async (handle: Database.Database): Promise<ReminderLedger> => {
-    if (reminderLedgerMemo === undefined) {
-      const { createReminderLedgerStore } = await import(
-        '../../storage/reminder-ledger-store.js'
-      );
-      reminderLedgerMemo = createReminderLedgerStore(handle);
-    }
-    return reminderLedgerMemo;
-  };
-
   // D-145 PA4 — `work-entity-due-status-sweep` registers conditional
   // on the work-entity store being enrolled. Tests + dbless harnesses
   // without a work-entity store skip it cleanly (the housekeeping
@@ -844,24 +809,6 @@ export const composeHousekeepingScheduler = async (
                   }),
               }
             : {}),
-          // D-269 step 4 — the release edge and the card. The marker is ONE
-          // integer in the quiet-hours row; the card is recomputed from anchor
-          // rows at release, so nothing is held during the window.
-          ...(deps.quietHoursStore
-            ? {
-                wasQuiet: (): number | null => deps.quietHoursStore!.readLastActiveAt(),
-                markQuiet: (at: number | null): void => deps.quietHoursStore!.writeLastActiveAt(at),
-              }
-            : {}),
-          ...(deps.onQuietHoursReleased
-            ? { onReleased: deps.onQuietHoursReleased }
-            : {}),
-          // ⚠ Gated on the RELEASE CALLBACK, not merely on a db: the exclusion
-          // exists so the card and the per-item reminders do not both speak, and
-          // with no callback there is no card to keep quiet.
-          ...(deps.onQuietHoursReleased && deps.db
-            ? { reminderLedger: await reminderLedgerFor(deps.db) }
-            : {}),
           ...(deps.notificationKindPolicyStore
             ? {
                 policy: (kind: 'task' | 'commitment') => {
@@ -870,97 +817,6 @@ export const composeHousekeepingScheduler = async (
                 },
               }
             : {}),
-        },
-      }),
-    );
-  }
-
-  // D-269 — booking / calendar reminders. Registered only when BOTH the work
-  // store and a notify sink exist: this sweep's entire output is a `notify`, so
-  // without one it is not a degraded feature but a no-op burning a cycle slot.
-  if (deps.workEntityStore && deps.notifyReminder && deps.db) {
-    const workEntityStore = deps.workEntityStore;
-    const notifyReminder = deps.notifyReminder;
-    const db = deps.db;
-    const { buildWorkEntityReminderSweepTask } = await import(
-      '../../housekeeping/tasks/work-entity-reminder-sweep.js'
-    );
-    const { createCalendarTable } = await import(
-      '../../collections/calendar/calendar-table.js'
-    );
-    const { createInstanceStore } = await import('../../collections/instance-store.js');
-    const instances = createInstanceStore({ db });
-    // ⚠ Tables are memoised per slug but the ENROLLED SET is resolved on every
-    // read, so a calendar enrolled later is swept without a restart — the same
-    // choice the MCP business-context reader makes, and for the same reason.
-    const tables = new Map<string, ReturnType<typeof createCalendarTable>>();
-    const tableFor = (slug: string): ReturnType<typeof createCalendarTable> => {
-      const hit = tables.get(slug);
-      if (hit) return hit;
-      const made = createCalendarTable({ db, slug });
-      tables.set(slug, made);
-      return made;
-    };
-
-    registerHousekeepingTask(
-      buildWorkEntityReminderSweepTask({
-        deps: {
-          listBookings: () => workEntityStore.listBookings({ sync_states: ['live'] }),
-          // D-269 follow-on — the two kinds that had an emitter onto the bus and
-          // nobody on the other end. Same `sync_states: ['live']` filter as the
-          // bookings above, and a row created in Recued defaults to `live`
-          // (`work-entity-store.ts:932`) — so a task you make HERE is swept the
-          // moment its deadline enters the horizon, which is the whole point.
-          listTasks: () => workEntityStore.listTasks({ sync_states: ['live'] }),
-          listCommitments: () => workEntityStore.listCommitments({ sync_states: ['live'] }),
-          listCalendar: (from, to) => {
-            const out: Array<{ record_id: string; summary: string; start_at: number; status?: string; is_all_day: boolean }> = [];
-            for (const instance of instances.list('calendar')) {
-              // ⚠ BOUNDED BY THE HORIZON the caller passed. An unbounded read
-              // over a synced account is fine on a fixture and ruinous in life.
-              for (const row of tableFor(instance.slug).list({
-                start_since: from, start_until: to, order_by: 'start_at', limit: 200,
-              })) {
-                out.push({
-                  record_id: `${instance.slug}:${row.ical_uid ?? row.summary}:${row.start_at}`,
-                  summary: row.summary,
-                  start_at: row.start_at,
-                  is_all_day: row.is_all_day === true,
-                  ...(row.status !== undefined ? { status: row.status } : {}),
-                });
-              }
-            }
-            return out;
-          },
-          policy: (kind) => {
-            const row = deps.notificationKindPolicyStore?.get(kind);
-            return row
-              ? { enabled: row.enabled, offset_ms: row.offset_ms }
-              // ⚠ No policy store ⇒ the kind is OFF rather than defaulted on.
-              // True for all four: booking and calendar had no emitter at all
-              // before D-269, and task and commitment had one onto a bus with
-              // no reader — so "absent" means the same thing for each of them,
-              // which is the behaviour that was actually there: silence.
-              : { enabled: false, offset_ms: 0 };
-          },
-          ...(deps.quietHoursStore && deps.serverTimeZoneStore
-            ? {
-                isQuiet: (at): boolean => shouldSuppressForQuietHours({
-                  policy: deps.quietHoursStore!.read(),
-                  instant: at,
-                  timeZone: resolveServerTimeZone(
-                    deps.serverTimeZoneStore!.read(),
-                    Intl.DateTimeFormat().resolvedOptions().timeZone,
-                  ),
-                }),
-              }
-            : {}),
-          // A date-only due is judged by its DAY in the owner's zone (`due-day.ts`).
-          timeZone: ownerTimeZone,
-          // ⚠ The hoisted instance — `deps.db` is in this block's own guard, so
-          // it is present whenever this task registers.
-          ledger: await reminderLedgerFor(db),
-          notify: notifyReminder,
         },
       }),
     );
@@ -1030,6 +886,10 @@ export const composeHousekeepingScheduler = async (
       buildArchiveUploadSweepTask({ service: deps.archiveUploadService }),
     );
   }
+
+  // D-348 §8 slice 0 — each idle cycle, the owner's chat turns that came since, then a count when something did or
+  // the last is a day old. Dark: nothing on screen but its row in Settings → Housekeeping.
+  if (deps.arrivalMeasureTask) registerHousekeepingTask(deps.arrivalMeasureTask);
 
   // Each watched folder walked again on the idle cadence, for the changes its
   // watch missed without a word (`watched-folder-walk.ts`).

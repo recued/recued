@@ -19,6 +19,7 @@ import {
   validateComposition,
   type CompositionIngredient,
 } from '@recued/ingredient-authoring';
+import { OWNER_CONTRACT_ID, opGrantEntry } from '@recued/contracts';
 import { validateIngredient } from '@recued/ingredients';
 import { validateRecipe } from '@recued/recipes';
 
@@ -33,6 +34,7 @@ import {
   removePackReceptionTemplates,
 } from '../pack-reception-templates.js';
 import type { RecipeStore } from '../recipe-store.js';
+import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractGrantStore } from '../storage/contract-grant-store.js';
 import type { ContractStore } from '../storage/contract-store.js';
 import {
@@ -986,6 +988,12 @@ export const uninstallRecordsPackAtomic = async (
       }
       createContractGrantStore(deps.contractStore).removePackGroups(internalPackId);
       deps.applyAudience?.([], internalPackId, undefined);
+      // 2026-12-24 — an action the owner switched on for themselves goes past the level (`reachability.ts`), so it goes with
+      // the pack: installed again at Read, it would start on. One they switched off stays off.
+      const switches = createContractGrantEntryStore(deps.contractStore);
+      for (const { operation_id } of Object.values(deps.localManifestStore.getManifest(internalPackId)?.operations ?? {})) {
+        if (switches.get(OWNER_CONTRACT_ID, opGrantEntry(operation_id)) === true) switches.clear(OWNER_CONTRACT_ID, opGrantEntry(operation_id));
+      }
       removePackInventory(deps.contractStore, internalPackId);
       deps.localManifestStore.delete(internalPackId);
       // D-220 Slice B (follow-up) — and its shipped intake templates go with it, in

@@ -33,8 +33,17 @@ const fixture = async () => {
     f.clock.now += 1_000;
     return { original, before, request: { proposal_id: original.proposal_id, member_id: uncertain!.member_id } };
   };
+  /** The email ends with proof that nothing left: its server said no. */
+  const refused = async () => {
+    send.mockRejectedValueOnce(new IngredientError('MAIL_SEND_FAILED', 'Provider rejected before accepting', { not_sent: true }));
+    const original = await f.service.prepare(f.request(), f.origin);
+    await f.storage.repository.decide(await f.decision(original.proposal_id), f.responder);
+    expect((await f.run(original.future_execution_ref)).success).toBe(false);
+    f.clock.now += 1_000;
+    return { original, inspection: await f.storage.repository.inspect(original.proposal_id) };
+  };
   const reconcile = f.composed.handlers.reconcile!;
-  return { ...f, send, lookup, provider, prepare, reconcile };
+  return { ...f, send, lookup, provider, prepare, refused, reconcile };
 };
 
 it('verifies the exact attempted message and prepares only remaining work under a new owner decision', async () => {
@@ -192,16 +201,24 @@ it('uses a retained acknowledgement without asking the provider again after resu
   expect(f.send).toHaveBeenCalledTimes(1);
 });
 
-it('distinguishes explicit rejection from absence and still requires a fresh review to send', async () => {
-  const f = await fixture();
-  f.send.mockRejectedValueOnce(new IngredientError('MAIL_SEND_FAILED', 'Provider rejected before accepting', { not_sent: true }));
-  const { request, original } = await f.prepare();
-  const result = await f.reconcile(request, f.responder);
-  expect(result.inspection.members[0]).toMatchObject({ status: 'in_doubt', reconciled_outcome: 'failed' });expect(f.lookup).not.toHaveBeenCalled();
+it('an email its server refused has failed at once, with nothing to check, and still requires a fresh review to send', async () => {
+  const f = await fixture(), { original, inspection } = await f.refused();
+  expect(inspection.members[0]).toMatchObject({ status: 'failed', reconciled_outcome: null });
+  expect(inspection.execution_status).toBe('failed');expect(inspection.recovery?.eligible).toBe(true);expect(f.lookup).not.toHaveBeenCalled();
   const next = await f.service.continuePlan({ proposal_id: original.proposal_id, idempotency_key: randomUUID(),
     activation: { kind: 'one_shot', run_at: f.clock.now + 60_000, time_zone: 'UTC' },
     decision_deadline: f.clock.now + 30_000, dispatch_deadline: f.clock.now + 120_000 }, f.responder);
   expect((await f.storage.repository.review(next.proposal_id, f.responder)).members).toHaveLength(2);expect(f.send).toHaveBeenCalledTimes(1);
+});
+
+it('reads a refusal whose result was lost from what the attempt kept, without asking the provider', async () => {
+  const f = await fixture(), { request } = await f.prepare();
+  const marker = f.send.mock.calls[0]![0].reconciliation_id!;
+  // What a stop leaves behind between the refusal and the run's own note of it.
+  f.db.prepare("UPDATE mail_send_claims SET status='not_sent' WHERE reconciliation_id=?").run(marker);
+  const result = await f.reconcile(request, f.responder);
+  expect(result.inspection.members[0]).toMatchObject({ status: 'in_doubt', reconciled_outcome: 'failed' });expect(f.lookup).not.toHaveBeenCalled();
+  expect(result.inspection.recovery?.eligible).toBe(true);expect(f.send).toHaveBeenCalledTimes(1);
 });
 
 it('does not promote an owner recollection into provider proof', async () => {
@@ -285,10 +302,8 @@ for (const subject of ['', 's'.repeat(999)]) it(`preserves reviewed sends outsid
 });
 
 for (const drift of ['revision', 'replacement'] as const) it(`refuses a remaining mail continuation after sender ${drift}`, async () => {
-  const f = await fixture();
-  f.send.mockRejectedValueOnce(new IngredientError('MAIL_SEND_FAILED', 'Provider rejected before accepting', { not_sent: true }));
-  const { original, request } = await f.prepare();
-  expect((await f.reconcile(request, f.responder)).inspection.members[0]?.reconciled_outcome).toBe('failed');
+  const f = await fixture(), { original, inspection } = await f.refused();
+  expect(inspection.members[0]?.status).toBe('failed');
   const instance = f.mail!.instances.get('mail', 'work')!;
   if (drift === 'replacement') f.mail!.instances.delete('mail', 'work');
   f.mail!.instances.upsert({ ...instance, config: { ...instance.config, account_email: 'replacement@example.com' } });

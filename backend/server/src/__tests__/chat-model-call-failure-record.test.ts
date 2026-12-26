@@ -168,7 +168,7 @@ describe('a failed model call, recorded beside the turn', () => {
     expect(calls).toBe(3);
     expect(warnings.filter((w) => w.includes('waiting it out once'))).toHaveLength(1);
     expect((await store.listMessages('s1')).find((m) => m.role === 'assistant')?.content)
-      .toMatch(/^The AI provider failed partway through this turn, after some tools had already run\./u);
+      .toMatch(/^The AI provider failed partway through its answer\. It had only looked things up, so nothing was changed\./u);
     expect(assistantRow().model_call_failed).toMatchObject({ reason: 'provider_failure', site: 'tool_loop' });
   });
 

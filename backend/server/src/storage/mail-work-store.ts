@@ -170,7 +170,9 @@ export const createMailWorkStore = (db: Database.Database, codec: PreapprovalCod
         : db.prepare('SELECT * FROM mail_work ORDER BY updated_at DESC, id LIMIT 31').all()) as Row[];
       const page = rows.slice(0, 30);
       const last = page.at(-1);
-      return { rows: await Promise.all(page.map(decode)), next_cursor: rows.length > 30 && last ? { updated_at: last.updated_at, id: last.id } : null };
+      const decoded = await Promise.all(page.map(decode));
+      assertUnlocked();
+      return { rows: decoded, next_cursor: rows.length > 30 && last ? { updated_at: last.updated_at, id: last.id } : null };
     },
     async put(value: StoredMailWork, expected: number | null, assertCurrent: () => void = () => {}): Promise<void> {
       const ciphertext = await codec.seal(value).catch(lockedForWork);

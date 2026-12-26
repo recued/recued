@@ -73,8 +73,9 @@ const legacyBody = (p: Packet): string => {
     ...(p.current_date ? { current_date: p.current_date } : {}),
     ...(p.in_flight_context ? { in_flight_context: p.in_flight_context } : {}),
     user_message: p.content.user_message,
-    ...(recall.length > 0 ? { recall_context: recall } : {}),
+    // D-164 amendment 7 (2026-12-19): recall after the retained history, which it no longer splits from the cache.
     ...(prior.length > 0 ? { prior_tool_calls: prior } : {}),
+    ...(recall.length > 0 ? { recall_context: recall } : {}),
   });
 };
 

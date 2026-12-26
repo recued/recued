@@ -233,7 +233,7 @@ describe('D-410 slice 10, part 4, step 4c-3 — the line each reply it sends end
     aiAutomationWhatItDoes(facts({ settings: settingsWith(voice !== undefined ? { voice } : {}) }));
 
   it('Recued\'s words, in its voice, or the owner\'s own, as its replies carry them', () => {
-    expect(line(said(), 'ai_line')?.text).toBe('Each reply it sends ends with “Written by our AI assistant.”, Recued\'s words,'
+    expect(line(said(), 'ai_line')?.text).toBe('Each reply it sends ends with “Written by an AI assistant.”, Recued\'s words,'
       + ' so whoever reads it knows an AI wrote it.');
     expect(line(said({ speaks_for: 'owner' }), 'ai_line')?.text).toBe('Each reply it sends ends with “Written by my AI'
       + ' assistant.”, Recued\'s words, so whoever reads it knows an AI wrote it.');
@@ -241,6 +241,19 @@ describe('D-410 slice 10, part 4, step 4c-3 — the line each reply it sends end
       .toBe('Each reply it sends ends with “Sent by Ana\'s AI assistant.”, your own words, so whoever reads it knows an AI'
         + ' wrote it.');
     expect(sectionOf(said(), 'ai_line')).toBe('on_its_own');
+  });
+
+  it('2026-12-24 — an email Recued words itself ends with a line that is true of it, where the automation sends one', () => {
+    const line_ = (over: Partial<DishAiAutomation>) => line(aiAutomationWhatItDoes(facts({ settings: settingsWith(over) })), 'ai_line')?.text;
+    const replies = 'Each reply it sends ends with “Written by an AI assistant.”, Recued\'s words, so whoever reads it knows an AI wrote it.';
+    expect(line_({ reminds_invoices: { from: 'gmail-main' } }))
+      .toBe(`${replies} An email Recued words itself, such as a payment reminder, ends with “Sent by an AI assistant.”`);
+    expect(line_({ tenant_requests: {} }))
+      .toBe(`${replies} An email Recued words itself, such as the one to your contractor, ends with “Sent by an AI assistant.”`);
+    // The owner's own words end every email alike, so nothing more is said.
+    expect(line_({ reminds_invoices: { from: 'gmail-main' },
+      voice: { speaks_for: 'business', ai_line: 'Sent by Ana\'s AI assistant.' } }))
+      .toBe('Each reply it sends ends with “Sent by Ana\'s AI assistant.”, your own words, so whoever reads it knows an AI wrote it.');
   });
 
   it('turned off, it says so and why it is on by default; nothing asks because of it, so it is no gap', () => {

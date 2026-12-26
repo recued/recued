@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { EventTrigger, ServerSchedule } from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 
@@ -31,13 +31,19 @@ const checkWithPendingReply = async (page: Page, method: string, check: () => Pr
   expect(await page.evaluate((method) => window.__app.releaseRpcResponses!(method), method)).toBe(1);
 };
 
+/** The settings as JSON stand folded in the window. */
+const openJson = async (dialog: Locator): Promise<Locator> => {
+  await dialog.getByText('Edit as JSON', { exact: true }).click();
+  return dialog.locator('[data-recued-run-modal-config]');
+};
+
 test('the shared Run modal leaves composing Escape to its config editor', async ({ page }) => {
   await openDesktopRecipePreview(page);
 
   const opener = page.locator('[data-recued-recipes-run-button]').first();
   await opener.click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
-  const config = dialog.locator('[data-recued-run-modal-config]');
+  const config = await openJson(dialog);
   await config.fill('{"名前":"レポート"}');
   await config.focus();
   const composingEscape = await config.evaluate((field) => {
@@ -109,7 +115,7 @@ test('the shared Run modal preserves focus across execution repaints', async ({ 
   const completeThirdRun = await holdCompletion();
   await runAgain.click();
   await expect(dialog.locator('[data-recued-run-modal-result]')).toHaveCount(0);
-  const config = dialog.locator('[data-recued-run-modal-config]');
+  const config = await openJson(dialog);
   await config.fill('{"next":true}');
   await config.evaluate((field) => {
     (field as HTMLTextAreaElement).setSelectionRange(2, 2);
@@ -188,8 +194,8 @@ test('Recipes keeps mixed Run inputs in keyboard order and submits them after re
   const opener = detail.getByRole('button', { name: 'Run', exact: true });
   await opener.click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
-  const advanced = dialog.getByText('Advanced — raw config JSON', { exact: true });
-  const json = dialog.getByRole('textbox', { name: /Config JSON/ });
+  const advanced = dialog.getByText('Edit as JSON', { exact: true });
+  const json = dialog.getByRole('textbox', { name: /as JSON/ });
   const scheduleTab = dialog.getByRole('tab', { name: 'Schedule', exact: true });
   const runTab = dialog.getByRole('tab', { name: 'Run', exact: true });
   await advanced.press('Enter');
@@ -275,7 +281,7 @@ test('Recipes keeps mixed Run inputs in keyboard order and submits them after re
     },
   });
   const result = dialog.locator('[data-recued-run-modal-result]');
-  const viewResult = dialog.getByRole('button', { name: 'View result', exact: true });
+  const viewResult = dialog.locator('footer').getByRole('button', { name: 'View result', exact: true });
   await expect(result).toContainText('Run completed');
   await expect(json).toBeHidden();
 
@@ -285,15 +291,65 @@ test('Recipes keeps mixed Run inputs in keyboard order and submits them after re
   await run.focus();
   await page.keyboard.press('Shift+Tab');
   await expect(viewResult).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(result).toBeFocused();
-  await expect(result).toBeInViewport({ ratio: 0.99 });
-  await expect(viewResult).toBeHidden();
 
+  // On a phone the outcome sits below the whole form too, so its button is there. It leads to the whole result, which the
+  // page behind the window shows.
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(viewResult).toBeHidden();
-  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await expect(opener).toBeFocused();
+  await expect(result).not.toBeInViewport();
+  await expect(viewResult).toBeInViewport({ ratio: 1 });
+  await viewResult.click();
+  await expect(dialog).toBeHidden();
+  const whole = page.locator('[data-recued-recipes-result-panel]');
+  await expect(whole).toBeFocused();
+  await expect(whole.getByRole('heading', { name: 'Result', exact: true })).toBeInViewport({ ratio: 1 });
+});
+
+test('the shared Run modal offers the projects by title on a phone, and runs with the ones chosen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const entry = {
+      recipe_id: 'send-minutes', publisher_id: 'recued-core', version: 1, recipe_hash: 'hash-minutes',
+      source: 'pair-sync', installed_at: 1_700_000_000_000,
+      project_settings: [{ key: 'project_ref', many: false }, { key: 'project_refs', many: true }],
+      recipe: {
+        recipe_id: 'send-minutes', version: 1, ttl: 0, requires: [], output: { sidebar: [] },
+        metadata: { name: 'Send the minutes', description: '', author: 'recued-core', supported_platforms: [] },
+        variables: {
+          project_ref: { label: 'Project', type: 'string' },
+          project_refs: { label: 'Projects to compare', type: 'array', default: [] },
+        },
+      },
+    };
+    const projects = [['p-site', 'Website relaunch', 'active'], ['p-move', 'Move the office', 'paused'], ['p-garden', 'Garden', 'active']]
+      .map(([id, title, state]) => ({ _kind: 'project', id, title, state, source_id: 'recued.project', source_record_id: id,
+        sync_state: 'live', created_at: 1, updated_at: 1, last_activity_at: 1 }));
+    window.__connectionsFixture = async (method, args) => {
+      if (method === 'recipe.list') return { result: { recipes: [entry] } };
+      if (method === 'recipe.get') return { result: { recipe: { ...entry, recipe: { ...entry.recipe, steps: [], prefetch_steps: [] } } } };
+      if (method === 'work_entity.list' && (args as { kind: string }).kind === 'project') {
+        return { result: { entities: projects, total: projects.length } };
+      }
+      if (method === 'execute') sessionStorage.setItem('projects-request', JSON.stringify(args));
+      return undefined;
+    };
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed#recipes/send-minutes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.locator('[data-recued-recipes-detail="send-minutes"]').getByRole('button', { name: 'Run', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
+  const one = dialog.getByRole('combobox', { name: 'Project', exact: true });
+  const several = dialog.getByRole('group', { name: 'Projects to compare' });
+  await expect(one.getByRole('option')).toHaveText(['Choose a project', 'Garden', 'Website relaunch', 'Move the office (paused)']);
+  await one.selectOption({ label: 'Website relaunch' });
+  await several.getByText('Garden', { exact: true }).click();
+  await several.getByText('Move the office (paused)', { exact: true }).click();
+  await dialog.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('projects-request') ?? 'null')))
+    .toMatchObject({ config: { project_ref: 'p-site', project_refs: ['p-garden', 'p-move'] } });
+  // The run painted the window again: what was chosen is still chosen.
+  await expect(dialog.locator('[data-recued-run-modal-result]')).toContainText('Run completed');
+  await expect(one).toHaveValue('p-site');
+  await expect(several.getByRole('checkbox', { checked: true })).toHaveCount(2);
 });
 
 test('the shared Run modal reveals a clipped setup warning before running', async ({ page }) => {
@@ -331,6 +387,11 @@ test('the shared Run modal reveals a clipped setup warning before running', asyn
       };
       if (method === 'cli.reachability.universe') return { result: { tools: [] } };
       if (method === 'cli.reachability.list') return { result: { rows: [] } };
+      if (method === 'execute') return { result: {
+        recipe_id: id, recipe_hash: 'hash-handoff', success: true, duration_ms: 3, errors: [], output: { sidebar: [] },
+        steps: [{ id: 'search', type: 'op', skipped: false, duration_ms: 1, error: null, foreach: { items: 2, failed: 2 } }],
+        run_needs: [{ kind: 'program', step_id: 'search', problem: 'not_found', tool: 'rg', pack_slug: 'ripgrep' }],
+      } };
       return undefined;
     };
   }, recipeId);
@@ -374,11 +435,48 @@ test('the shared Run modal reveals a clipped setup warning before running', asyn
   await dialog.locator('.run-modal-scroll').evaluate((node) => { node.scrollTop = 0; });
   await expect(shortcut).toBeVisible();
   await shortcut.focus();
+
+  // On a phone the warning sits below the whole form: its button is there too, above Cancel and Run, which stay put.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(warning).not.toBeInViewport();
+  await expect(shortcut).toBeInViewport({ ratio: 1 });
+  await expect(shortcut).toBeFocused();
+  const withButton = await run.boundingBox();
+  await shortcut.click();
+  await expect(warning).toBeInViewport({ ratio: 0.99 });
+  await expect(warning).toBeFocused();
   await expect(shortcut).toBeHidden();
-  await expect(run).toBeFocused();
+  expect(await run.boundingBox()).toEqual(withButton);
   await expect(reference).toHaveValue(draft);
   expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(callsBefore);
+
+  // A number the form needs is asked for beside Run, in view, with the caret in its box.
+  await dialog.locator('.run-modal-scroll').evaluate((node) => { node.scrollTop = 0; });
+  await run.click();
+  await expect(footer.getByRole('alert')).toHaveText('Maximum items: type a number.');
+  await expect(footer.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('spinbutton', { name: 'Maximum items', exact: true })).toBeFocused();
+  await page.keyboard.type('12');
+  // So is a choice nobody made.
+  await run.click();
+  await expect(footer.getByRole('alert')).toHaveText('Report grouping: choose one.');
+  const grouping = dialog.getByRole('combobox', { name: 'Report grouping', exact: true });
+  await expect(grouping).toBeFocused();
+  await grouping.selectOption('Project');
+
+  // Run all the same: what the run needed takes the warning's place, below the form too, and a button leads there.
+  await dialog.locator('.run-modal-scroll').evaluate((node) => { node.scrollTop = 0; });
+  await run.click();
+  const result = dialog.locator('[data-recued-run-modal-result]');
+  const viewResult = footer.getByRole('button', { name: 'View result', exact: true });
+  await expect(footer.getByText('All items failed', { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(warning).toHaveCount(0);
+  await expect(result).not.toBeInViewport();
+  expect(await run.boundingBox()).toEqual(withButton);
+  await viewResult.click();
+  await expect(result).toBeInViewport({ ratio: 0.99 });
+  await expect(result).toContainText('rg is not installed on your server');
+  await expect(viewResult).toBeHidden();
 });
 
 test('the shared Run modal reveals a clipped outcome from its pinned actions', async ({ page }) => {
@@ -387,7 +485,7 @@ test('the shared Run modal reveals a clipped outcome from its pinned actions', a
   await page.setViewportSize({ width: 1120, height: 220 });
 
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
-  const config = dialog.locator('[data-recued-run-modal-config]');
+  const config = await openJson(dialog);
   const scroller = dialog.locator('.run-modal-scroll');
   const run = dialog.getByRole('button', { name: 'Run', exact: true });
   const result = dialog.locator('[data-recued-run-modal-result]');
@@ -420,7 +518,7 @@ test('the shared Run modal reveals a clipped outcome from its pinned actions', a
   await scroller.evaluate((node) => { node.scrollTop = 0; });
   await expect(viewResult).toBeVisible();
   await viewResult.focus();
-  await page.setViewportSize({ width: 1280, height: 380 });
+  await page.setViewportSize({ width: 1280, height: 560 });
   await expect(result).toBeInViewport({ ratio: 0.99 });
   await expect(viewResult).toBeHidden();
   await expect(run).toBeFocused();
@@ -586,7 +684,7 @@ test('the shared Run modal tabs form one arrow-key keyboard stop', async ({ page
   await expect(run).toBeFocused();
 
   await page.setViewportSize({ width: 1280, height: 380 });
-  await expect(panel.locator('[data-recued-run-modal-config]')).toBeInViewport({ ratio: 0.99 });
+  await expect(panel.getByText('Edit as JSON', { exact: true })).toBeInViewport({ ratio: 0.99 });
   await expect(run).toBeFocused();
 });
 

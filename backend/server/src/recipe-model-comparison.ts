@@ -5,12 +5,13 @@ import {
   type RecipeModelComparisonSide, type ServerRpcRegistry,
 } from '@recued/contracts';
 import { checkRecipeRegressionAssertion, simulateRecipe } from '@recued/engine';
+import { cloneLedger, createPiiLedgerStore } from '@recued/transforms';
 import {
-  LLMError, buildContractedPrompt, demoteSystemMessages, estimateConservativeMessagesTokens, executeLLM, prepareLLMInput,
+  LLMError, buildContractedPrompt, demoteSystemMessages, estimateConservativeMessagesTokens, executeLLM, prepareLLMInput, tellOfStandIns,
   type LLMConfig, type LLMExecutorDeps, type TokenUsage,
 } from '@recued/llm';
 import { applyAutoPiiProtection } from '@recued/recipes';
-import { isAutoPiiDisabled } from './auto-pii-apply.js';
+import { isAutoPiiDisabled, piiShieldFor } from './auto-pii-apply.js';
 import { KERNEL_MANIFESTS } from './kernel-manifests.js';
 import { createCanonicalPiiSourceClassifier } from './pii-trace-classifier.js';
 import { resourceReviewHash } from './resource-review.js';
@@ -56,16 +57,16 @@ const modelSources = (config: LLMConfig) => {
   const sources = new Map<string, { summary: RecipeComparisonModel; config: LLMConfig }>();
   for (const [id, label] of [['slot_1', 'Slot 1'], ['slot_2', 'Slot 2']] as const) {
     const slot = config[id];
-    if (slot?.api_key && slot.model) sources.set(id, {
+    if ((slot?.api_key || slot?.ai_connection_id) && !slot.ai_connection_status && slot.model) sources.set(id, {
       summary: { id, label, model: slot.model, provider: slot.provider_name || slot.provider },
       config: { [id]: slot },
     });
   }
   for (const entry of config.free_pool ?? []) {
-    if (entry.type !== 'api' || !entry.enabled || !entry.api_key || !entry.model) continue;
+    if (entry.type !== 'api' || !entry.enabled || entry.ai_connection_status || (!entry.api_key && !entry.ai_connection_id) || !entry.model) continue;
     const id = `pool:${entry.id}`;
     sources.set(id, {
-      summary: { id, label: `Free pool · ${entry.id}`, model: entry.model, provider: entry.provider },
+      summary: { id, label: `${entry.ai_connection_id ? 'Pool' : 'Free pool'} · ${entry.id}`, model: entry.model, provider: entry.provider },
       config: { free_pool: [entry] },
     });
   }
@@ -93,7 +94,7 @@ const fileReference = (value: unknown): boolean => {
 };
 
 export const makeRecipeModelComparisonHandlers = (
-  requireStore: (client: WsClient) => RecipeRegressionStore, deps?: RecipeModelComparisonDeps,
+  requireStore: (client: WsClient) => RecipeRegressionStore, deps?: RecipeModelComparisonDeps, ownerTimeZone?: () => string | undefined,
 ): HandlerSlice<ServerRpcRegistry, Methods, WsClient> => {
   const enabled = () => {
     if (!deps) throw new RpcError('not_configured', 'Model comparison is unavailable on this server.', 503);
@@ -119,7 +120,12 @@ export const makeRecipeModelComparisonHandlers = (
     const { fail_on: _fail, stop_when: _stop, ...step } = recipe.steps[at]!;
     const before = { ...recipe, steps: [...recipe.steps.slice(0, at), step] };
     const mock = (result: unknown) => ({ ...test.sample, mocks: { ...test.sample.mocks, [stepId]: { result } } });
-    const trace = await simulateRecipe(before, mock({}), signal);
+    // The stand-ins the sample's own steps gave, for the call to go on with, as in a run.
+    const ledgers = createPiiLedgerStore();
+    const trace = await simulateRecipe(before, mock({}), signal, ownerTimeZone?.(), ledgers);
+    const given = ledgers.fork();
+    ledgers.dispose();
+    const piiShield = piiShieldFor({ ledger: () => cloneLedger(given) });
     check();
     const target = trace.steps.find(item => item.phase === 'sequential' && item.id === stepId);
     if (target?.status !== 'passed' || !target.input || typeof target.input !== 'object' || Array.isArray(target.input)) {
@@ -146,10 +152,13 @@ export const makeRecipeModelComparisonHandlers = (
     // receives these five inputs, using the explicitly reviewed model sources.
     const input = Object.fromEntries(['llm.data', 'llm.fields', 'llm.context', 'llm.pii_fields', 'llm.model_hint']
       .filter(key => raw[key] !== undefined).map(key => [key, raw[key]]));
+    // The sample may be of another day, so its AI is not told today's; its times are written out as in a run.
+    const time_zone = ownerTimeZone?.();
+    const ownerClock = time_zone === undefined ? undefined : { time_zone };
     let messages;
     try {
-      const prepared = prepareLLMInput(manifest, input, settings.piiKnownValues);
-      messages = buildContractedPrompt(manifest.slug, prepared.input);
+      const prepared = prepareLLMInput(manifest, input, settings.piiKnownValues, piiShield, ownerClock);
+      messages = tellOfStandIns(buildContractedPrompt(manifest.slug, prepared.input), prepared.shows);
     } catch (error) {
       if (error instanceof LLMError) return invalid('The saved inputs could not be prepared for text extraction. Check the field and privacy settings.');
       throw error;
@@ -162,15 +171,14 @@ export const makeRecipeModelComparisonHandlers = (
     const fingerprint = resourceReviewHash({ suite: version.digest, input, messages, sources: models.map(item => item.config) });
 
     const restore = async (output: unknown) => {
-      const restoreIds = bracket?.restore_step_ids ?? [];
-      if (!restoreIds.length) return output;
-      const steps = [...before.steps, ...recipe.steps.filter(item => restoreIds.includes(item.id))];
-      const restored = await simulateRecipe({ ...before, steps }, mock(output), signal);
-      const last = restored.steps.find(item => item.id === restoreIds.at(-1));
+      if (!bracket) return output;
+      const steps = [...before.steps, ...recipe.steps.filter(item => item.id === bracket.restore_step_id)];
+      const restored = await simulateRecipe({ ...before, steps }, mock(output), signal, ownerTimeZone?.());
+      const last = restored.steps.find(item => item.id === bracket.restore_step_id);
       if (last?.status !== 'passed') throw new RpcError('unavailable', 'The extracted values could not be restored from the reviewed sample.', 503);
       return regressionObject(last.output).restored;
     };
-    return { fingerprint, fields, messages, models, input, assertions, restore };
+    return { fingerprint, fields, messages, models, input, piiShield, ownerClock, assertions, restore };
   };
 
   const reviews = new WeakMap<WsClient['ws'], { id: string; request: RecipeModelComparisonRequest; fingerprint: string; expires: number }>();
@@ -241,7 +249,7 @@ export const makeRecipeModelComparisonHandlers = (
             try {
               const output = await executeLLM(manifest, plan.input, {
                 config, adapters: settings.adapters, quota: settings.quota, tabProbe: settings.tabProbe,
-                piiKnownValues: settings.piiKnownValues, timeout_ms: MODEL_TIMEOUT_MS, signal: abort.signal,
+                piiKnownValues: settings.piiKnownValues, piiShield: plan.piiShield, ownerClock: plan.ownerClock, timeout_ms: MODEL_TIMEOUT_MS, signal: abort.signal,
                 matchContext: () => ({ allowUpgrade: true }),
                 beforeComplete: async ({ messages, options }) => {
                   if (!allowedPrompts.has(resourceReviewHash(messages))) changed();

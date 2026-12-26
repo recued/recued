@@ -87,6 +87,29 @@ describe('shouldBrief — derived from the ladder\'s own arithmetic', () => {
     expect(r.reason).toMatch(/room 21419/);
   });
 
+  // 2026-12-21 (the owner: "do step 1") — a fold's own call has its own budget: the window at the lowest ratio, without
+  //   the floor a main packet proved (`resolveChatBriefTokenBudget`).
+  it('⛔ the capacity is what the FOLD\'S call can read: its own budget when smaller, never more than the trim\'s', () => {
+    const four = Array.from({ length: 4 }, () => call(9_600));   // ~19,360 est accumulated
+    expect(shouldBrief({ priorToolCalls: four, ...REAL }).outcome).toBe('folded');
+    // 20,000 − 2,441 − 250 − 400 = 16,909 est: the call can no longer read all four.
+    expect(shouldBrief({ priorToolCalls: four, ...REAL, briefBudgetTokens: 20_000 }).outcome).toBe('capacity_refused');
+    expect(shouldBrief({ priorToolCalls: four, ...REAL, briefBudgetTokens: 60_000 }))
+      .toEqual(shouldBrief({ priorToolCalls: four, ...REAL }));
+  });
+
+  it('⛔ a capacity under the room still folds, one result short of it', () => {
+    // 18,000 − 3,091 = 14,909 est, under the room's 21,419. As `min(room − largest, capacity)` the trigger was the
+    // capacity itself: three results (~14,520) did not reach it and the fourth (~19,360) jumped past it, so the turn
+    // could never fold. Reserving the largest (~4,840) folds at three.
+    const small = { ...REAL, briefBudgetTokens: 18_000 };
+    const three = Array.from({ length: 3 }, () => call(9_600));
+    expect(shouldBrief({ priorToolCalls: three, ...small }).outcome).toBe('folded');
+    expect(shouldBrief({ priorToolCalls: [...three, call(9_600)], ...small }).outcome).toBe('capacity_refused');
+    // With one budget for both, three results are short of the ladder's trigger, as before.
+    expect(shouldBrief({ priorToolCalls: three, ...REAL }).outcome).toBe('not_triggered');
+  });
+
   // ⛔⛔ THE SECOND CEILING BINDS ON THE CARRY, NOT THE HEAD — and an earlier
   //   note here called it inert, which was wrong. The ordering is exactly
   //   `catalog − INSTR − max(RENDERED, carried)`:

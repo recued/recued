@@ -95,6 +95,13 @@ import {
   isCertainlyBlockedServerAddress,
   readPageProtocol,
 } from '../net/insecure-origin.js';
+import {
+  SECRET_STATE_ATTR,
+  SECRET_WORD_MASK,
+  secretState,
+  secretText,
+  secretToggleLabel,
+} from '../shell/secret-on-screen.js';
 
 // ════════════════════════════════════════════════════════════════
 // Stable DOM ids — tests + Settings → Privacy inspector read these.
@@ -112,6 +119,11 @@ export const PAIR_CODE_INPUT_INSECURE_ADDRESS_ID = 'pair-code-input-insecure-add
 export const PAIR_CODE_INPUT_CODE_ID = 'webclient-pair-code-input-code';
 export const PAIR_CODE_INPUT_SUBMIT_ID = 'webclient-pair-code-input-submit';
 export const PAIR_CODE_INPUT_STATUS_ID = 'webclient-pair-code-input-status';
+/** D-414: a paired browser acts as the owner, a screen agent's clicks included, so the form says so
+ *  just above its button, where the owner decides. */
+export const PAIR_CODE_INPUT_SCOPE_NOTE =
+  'A paired browser can do anything you can in Recued, including approving what an AI asks to do. An AI that controls this computer’s screen can do the same.';
+export const PAIR_CODE_INPUT_SCOPE_NOTE_ATTR = 'data-pair-code-input-scope-note';
 const PAIR_CODE_INPUT_TITLE_ID = 'webclient-pair-code-input-title';
 const PAIR_CODE_INPUT_SECURE_RESUME_NOTICE_ID =
   'webclient-pair-code-input-secure-resume-notice';
@@ -256,6 +268,10 @@ const PAIR_CODE_INPUT_MODE_GENERATE_ACTION = 'pair-code-input-mode-generate';
 const PAIR_CODE_INPUT_GENERATE_ACTION = 'pair-code-input-generate';
 const PAIR_CODE_INPUT_GENERATE_ACK_ACTION = 'pair-code-input-generate-ack';
 const PAIR_CODE_INPUT_GENERATE_RESTART_ACTION = 'pair-code-input-generate-restart';
+/** Show or hide the 24 generated words. They start hidden (`../shell/secret-on-screen.ts`). */
+const PAIR_CODE_INPUT_GENERATE_SHOW_ACTION = 'pair-code-input-generate-show';
+/** Show or hide the typed recovery words. They start covered (`../shell/secret-on-screen.ts`). */
+const PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION = 'pair-code-input-recovery-show';
 
 // M5 S3.3 — the third recovery-source mode: restore a `.recued.archive`
 // backup as this browser's FIRST action (the no-pair-then-restore migration
@@ -699,7 +715,9 @@ type PairCodeInputFocusTarget =
   | 'recoveryDiagnosticStatus'
   | 'recoveryDiagnosticSummary'
   | 'replacementReview'
-  | 'generateRecoveryKey';
+  | 'generateRecoveryKey'
+  | 'generatedKeyToggle'
+  | 'recoveryWordsToggle';
 
 export interface MountPairCodeInputHostOptions {
   /** Slot the form renders into. The webclient main typically passes
@@ -986,6 +1004,12 @@ interface PairCodeInputState {
    *  through writing + challenging; the user never sees it again once
    *  pairing commits. Null in enter mode / before minting. */
   generatedKey: string | null;
+  /** The generated words are painted only after the owner pressed "Show the words". Minting a key
+   *  and leaving the writing stage both hide them again; absent = hidden. */
+  generatedKeyShown?: boolean;
+  /** The typed recovery words are painted as letters only after "Show the words"; until then every
+   *  box but the one being typed in shows discs. A flow that clears the words covers them again. */
+  recoveryWordsShown?: boolean;
   generateStage: PairGenerateStage;
   /** S3.3 restore mode — the picked `.recued.archive` (or a seeded retained
    *  file on a bounce re-mount). Null until the user picks one. */
@@ -1280,6 +1304,10 @@ export const PAIR_CODE_INPUT_STYLES = `
   min-width: 14px;
   text-align: right;
 }
+/* The grid covers its words inline; the box being typed in stays readable. */
+.pair-code-input-form .rx-recovery-words[data-recued-secret="hidden"] input:focus {
+  -webkit-text-security: none !important;
+}
 .pair-code-input-form .rx-recovery-words input {
   text-align: center;
   padding: 5px 4px;
@@ -1306,6 +1334,12 @@ export const PAIR_CODE_INPUT_STYLES = `
 }
 .pair-code-input-requirement:empty {
   display: none;
+}
+.pair-code-input-scope {
+  margin: 12px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.45;
 }
 .pair-code-input-error {
   margin: 10px 0 0;
@@ -1845,6 +1879,7 @@ export const mountPairCodeInputHost = (
       options.seed?.sameOriginResume === true
       && seededServerUrl.trim().length > 0,
     recoveryWords: toRecoveryWords(''),
+    recoveryWordsShown: false,
     recoveryPaused: safeStopReentryRequested,
     recoveryPausedFromReentry: safeStopReentryRequested,
     recoveryResumeOutcome: replacementServerReentryRequested
@@ -1952,6 +1987,10 @@ export const mountPairCodeInputHost = (
           ? `#${PAIR_CODE_INPUT_REPLACEMENT_REVIEW_ID}`
           : focusField === 'generateRecoveryKey'
             ? `[data-action="${PAIR_CODE_INPUT_GENERATE_ACTION}"]`
+            : focusField === 'generatedKeyToggle'
+              ? `[data-action="${PAIR_CODE_INPUT_GENERATE_SHOW_ACTION}"]`
+            : focusField === 'recoveryWordsToggle'
+              ? `[data-action="${PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"]`
             : focusField === 'submit'
               ? `#${PAIR_CODE_INPUT_SUBMIT_ID}`
               : focusField === 'recoveryCorrection'
@@ -2424,6 +2463,7 @@ export const mountPairCodeInputHost = (
     setState({
       recoveryMode: mode,
       recoveryWords: toRecoveryWords(''),
+      recoveryWordsShown: false,
       generatedKey: null,
       generateStage: 'start',
       restoreFile: null,
@@ -2478,10 +2518,25 @@ export const mountPairCodeInputHost = (
     ) return;
     setState({
       generatedKey: generateImpl(),
+      generatedKeyShown: false,
       generateStage: 'writing',
       recoveryWords: toRecoveryWords(''),
+      recoveryWordsShown: false,
       error: null,
     });
+  };
+
+  // Showing or hiding the words changes nothing saved, so a disabled form still allows it.
+  const toggleGeneratedKeyShown = (): void => {
+    if (state.generateStage !== 'writing' || !state.generatedKey) return;
+    pendingFocus = 'generatedKeyToggle';
+    setState({ generatedKeyShown: !state.generatedKeyShown });
+  };
+
+  // Like the generated words, the typed ones may be shown while the form is busy.
+  const toggleRecoveryWordsShown = (): void => {
+    pendingFocus = 'recoveryWordsToggle';
+    setState({ recoveryWordsShown: !state.recoveryWordsShown });
   };
 
   const ackGenerateWritten = (): void => {
@@ -2491,7 +2546,9 @@ export const mountPairCodeInputHost = (
     ) return;
     setState({
       generateStage: 'challenging',
+      generatedKeyShown: false,
       recoveryWords: toRecoveryWords(''),
+      recoveryWordsShown: false,
       error: null,
     });
   };
@@ -2500,8 +2557,10 @@ export const mountPairCodeInputHost = (
     if (isPairEditingDisabled(state)) return;
     setState({
       generatedKey: null,
+      generatedKeyShown: false,
       generateStage: 'start',
       recoveryWords: toRecoveryWords(''),
+      recoveryWordsShown: false,
       error: null,
     });
   };
@@ -2663,6 +2722,7 @@ export const mountPairCodeInputHost = (
         replacementServerFreshStart: false,
         recoveryMode: 'enter',
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         generatedKey: null,
         generateStage: 'start',
         sameOriginResume: false,
@@ -2687,6 +2747,7 @@ export const mountPairCodeInputHost = (
         replacementServerFreshStart: true,
         recoveryMode: 'generate',
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         generatedKey: null,
         generateStage: 'start',
         error: null,
@@ -2710,6 +2771,7 @@ export const mountPairCodeInputHost = (
       setState({
         pairingCode: '',
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         replacementServerStage: 'details',
         replacementServerFreshStart: false,
         recoveryMode: 'enter',
@@ -2736,6 +2798,7 @@ export const mountPairCodeInputHost = (
       notifyRecoveryCheckpointChange('replacement_server');
       setState({
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         replacementServerStage: 'existing_key',
         replacementServerFreshStart: false,
         recoveryMode: 'enter',
@@ -2794,6 +2857,7 @@ export const mountPairCodeInputHost = (
       pendingFocus = 'archiveKey';
       setState({
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         error: null,
       });
       return;
@@ -2825,6 +2889,7 @@ export const mountPairCodeInputHost = (
         setState({
           pairingCode: '',
           recoveryWords: toRecoveryWords(''),
+          recoveryWordsShown: false,
           recoveryPaused: true,
           recoveryPausedFromReentry: false,
           recoveryResumeOutcome: null,
@@ -2904,6 +2969,14 @@ export const mountPairCodeInputHost = (
     }
     if (target.closest?.(`[data-action="${PAIR_CODE_INPUT_GENERATE_RESTART_ACTION}"]`)) {
       restartGenerate();
+      return;
+    }
+    if (target.closest?.(`[data-action="${PAIR_CODE_INPUT_GENERATE_SHOW_ACTION}"]`)) {
+      toggleGeneratedKeyShown();
+      return;
+    }
+    if (target.closest?.(`[data-action="${PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"]`)) {
+      toggleRecoveryWordsShown();
       return;
     }
   };
@@ -3013,6 +3086,7 @@ export const mountPairCodeInputHost = (
             generatedKey: null,
             generateStage: 'start' as const,
             recoveryWords: toRecoveryWords(''),
+            recoveryWordsShown: false,
           }
         : {}),
     };
@@ -3489,6 +3563,7 @@ export const mountPairCodeInputHost = (
                     generatedKey: null,
                     generateStage: 'start' as const,
                     recoveryWords: toRecoveryWords(''),
+                    recoveryWordsShown: false,
                   }
                 : {}),
             }, !guidedRecoveryRejection && !malformedRecoveryKey);
@@ -3626,6 +3701,7 @@ export const mountPairCodeInputHost = (
         ...state,
         pairingCode: '',
         recoveryWords: toRecoveryWords(''),
+        recoveryWordsShown: false,
         recoveryPaused: false,
         recoveryPausedFromReentry: false,
         recoveryResumeOutcome: null,
@@ -4552,6 +4628,7 @@ const renderForm = (
           ${recoveryCorrection}
           ${recoveryStop}
           ${replacementServerReview}
+          ${state.recoveryPaused || replacementServerReviewing ? '' : `<p class="pair-code-input-scope" ${PAIR_CODE_INPUT_SCOPE_NOTE_ATTR}>${e(PAIR_CODE_INPUT_SCOPE_NOTE)}</p>`}
         </div>
 
         <div class="pair-code-input-actions${pinAction ? ' pair-code-input-actions--pinned' : ''}"${state.recoveryPaused || replacementServerReviewing ? ' hidden aria-hidden="true"' : ''}>
@@ -4603,6 +4680,18 @@ const renderRecoveryModeToggle = (state: PairCodeInputState): string => {
   `;
 };
 
+/** The 24 word boxes every recovery body shares. Covered until "Show the words". */
+const pairRecoveryGrid = (state: PairCodeInputState): string => recoveryGrid({
+  words: state.recoveryWords,
+  fieldName: PAIR_CODE_INPUT_RECOVERY_FIELD_NAME,
+  fieldValue: PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE,
+  idPrefix: PAIR_CODE_INPUT_RECOVERY_PREFIX,
+  disabled: isPairEditingDisabled(state),
+  shown: state.recoveryWordsShown === true,
+  showAction: PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION,
+  showClass: 'pair-code-input-linkbtn',
+});
+
 const renderRestoreBody = (state: PairCodeInputState): string => `
   <p class="field-hint">
     Choose a <code>.recued.archive</code> file and paste the backup’s 24-word recovery key into any box.
@@ -4619,26 +4708,14 @@ const renderRestoreBody = (state: PairCodeInputState): string => `
       ? `<p class="pair-code-input-restore-file-name" data-restore-file-name>Selected: ${e(state.restoreFileName)}</p>`
       : ''}
   </div>
-  ${recoveryGrid({
-    words: state.recoveryWords,
-    fieldName: PAIR_CODE_INPUT_RECOVERY_FIELD_NAME,
-    fieldValue: PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE,
-    idPrefix: PAIR_CODE_INPUT_RECOVERY_PREFIX,
-    disabled: isPairEditingDisabled(state),
-  })}
+  ${pairRecoveryGrid(state)}
 `;
 
 const renderEnterBody = (state: PairCodeInputState): string => `
   <p class="field-hint">
     Paste all 24 words into any box or type them one at a time. Pairing checks the key against your server’s sealed verifier.
   </p>
-  ${recoveryGrid({
-    words: state.recoveryWords,
-    fieldName: PAIR_CODE_INPUT_RECOVERY_FIELD_NAME,
-    fieldValue: PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE,
-    idPrefix: PAIR_CODE_INPUT_RECOVERY_PREFIX,
-    disabled: isPairEditingDisabled(state),
-  })}
+  ${pairRecoveryGrid(state)}
 `;
 
 const renderGenerateBody = (state: PairCodeInputState): string => {
@@ -4677,10 +4754,11 @@ const renderGenerateWriting = (state: PairCodeInputState): string => {
       </p>
     `;
   }
+  const shown = state.generatedKeyShown === true;
   const cells = key.split(/\s+/).map((w, i) => `
     <div class="rx-recovery-word rx-recovery-word-readonly">
       <label>${i + 1}</label>
-      <span>${e(w)}</span>
+      <span>${e(secretText(w, shown, SECRET_WORD_MASK))}</span>
     </div>
   `).join('');
   return `
@@ -4688,8 +4766,14 @@ const renderGenerateWriting = (state: PairCodeInputState): string => {
       ${state.replacementServerFreshStart
         ? "Write this server\'s 24 words on paper. Keep them apart from any old server\'s key. This is the only time you will see them. Do not show them to anyone."
         : "Write these 24 words on paper and keep them somewhere safe. This is the only time you will see them. Do not show them to anyone. Next, you will type them back to check."}
+      The words stay hidden until you show them. Show them only when nothing is recording or sharing your screen.
     </p>
-    <div class="rx-recovery-words rx-recovery-words-readonly">
+    <div class="pair-code-input-generate-actions">
+      <button type="button"
+        class="pair-code-input-secondary-btn"
+        data-action="${e(PAIR_CODE_INPUT_GENERATE_SHOW_ACTION)}">${e(secretToggleLabel(shown, 'the words'))}</button>
+    </div>
+    <div class="rx-recovery-words rx-recovery-words-readonly" ${SECRET_STATE_ATTR}="${secretState(shown)}">
       ${cells}
     </div>
     <div class="pair-code-input-generate-actions">
@@ -4711,13 +4795,7 @@ const renderGenerateChallenge = (state: PairCodeInputState): string => `
       ? "Type the 24 new words you wrote down for this server. This checks the new key you just saved, not any key from the old server."
       : 'Type the 24 words you wrote down, to check you saved them correctly. You can paste into any box and the words spread across the rest.'}
   </p>
-  ${recoveryGrid({
-    words: state.recoveryWords,
-    fieldName: PAIR_CODE_INPUT_RECOVERY_FIELD_NAME,
-    fieldValue: PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE,
-    idPrefix: PAIR_CODE_INPUT_RECOVERY_PREFIX,
-    disabled: isPairEditingDisabled(state),
-  })}
+  ${pairRecoveryGrid(state)}
   <div class="pair-code-input-generate-actions">
     <button type="button"
       class="pair-code-input-linkbtn"

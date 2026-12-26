@@ -77,37 +77,37 @@ export const makePreapprovalHandlers = (
     handlers: {
       'local_changes.prepare': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.prepare(parseLocalChangeSetPrepare(args),origin);
       },
       'local_changes.get': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.get(parseLocalChangeSetLocator(args),origin);
       },
       'local_changes.list': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.list(parseLocalChangeSetList(args),origin);
       },
       'local_changes.decide': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.decide(parseLocalChangeSetDecision(args),origin);
       },
       'local_changes.prepare_undo': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.prepareUndo(parseLocalChangeSetUndo(args),origin);
       },
       'local_changes.run_undo_status': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.runUndoStatus(parseLocalRunUndoStatus(args), origin);
       },
       'local_changes.prepare_run_undo': async (args, client) => {
         const { origin } = owner(client);
-        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'This server cannot make changes together.', 503);
         return deps.localChanges.prepareRunUndo(parseLocalRunUndo(args), origin);
       },
       'local_undo.get': async (args, client) => {
@@ -131,7 +131,8 @@ export const makePreapprovalHandlers = (
       'mail.drafts.update': async (args, client) => draft('update', args, client),
       'mail.drafts.delete': async (args, client) => draft('delete', args, client),
       'preapproval.capabilities': async (_args, client) => {
-        owner(client); return { ...deps.capabilities(), reviewed_run_history: true };
+        owner(client);
+        return { ...deps.capabilities(), reviewed_run_history: true, draft_undo_send: true, ...(deps.localChanges ? { local_change_history: true } : {}) };
       },
       'preapproval.prepare': async (args, client) => {
         const { origin } = owner(client);

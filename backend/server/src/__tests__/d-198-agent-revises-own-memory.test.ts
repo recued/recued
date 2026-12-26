@@ -333,7 +333,7 @@ describe('memory.forget — an agent drops an entry it saved', () => {
       ok: false,
       reason: 'classification_blocked',
       detail: '\'memory.forget\' needs "Save to your memory", which is turned off for you, so it did not run. '
-        + 'To use it, turn on "Save to your memory" under Self (you) → Ops on the Contracts page.',
+        + 'To use it, turn on "Save to your memory" under Self (you) → Actions on the Contracts page.',
     });
     expect(await h.call('memory.forget', { memory_id: 'umem_1' }, door('door-a'))).toMatchObject({
       ok: false,

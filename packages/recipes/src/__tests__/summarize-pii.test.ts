@@ -47,6 +47,13 @@ const aiClassify = (
   },
 });
 
+/** An AI step that goes through a list and also decides on what would be hidden in it: nothing can be put before it. */
+const deciding = (id: string, of: string): Step => ({
+  ...aiClassify(id, { 'llm.prompt': '{{item.who}} text' }),
+  foreach: `{{step.${of}}}`,
+  skip_when: '{{item.who}} equal nobody@example.com',
+});
+
 const injectableRecipe = (): RecipeDefinition => recipeWith([
   source(),
   aiClassify('ai', { 'llm.data': '{{step.profile}}' }),
@@ -56,187 +63,119 @@ const injectableClassifier = classifierFrom({
   'profile-source': { email: ['email'], name: ['name'] },
 });
 
+const HIDDEN = 'Its AI gets stand-ins for your contacts and for every email address and link. You see the real ones.';
+const said = (lines: readonly { message: string }[]): string[] => lines.map(({ message }) => message);
+
 describe('summarizeRecipePiiPosture', () => {
-  it('replaces an injectable llm.pii_fields warning with an auto_protected line', () => {
-    const summary = summarizeRecipePiiPosture(injectableRecipe(), injectableClassifier);
-
-    expect(summary).toEqual({
-      headline: 'Recued will auto-protect 1 AI step at run time.',
-      auto_protected: [
-        {
-          step_id: 'ai',
-          message:
-            "AI step 'ai' (ai-classify): Recued injects llm.pii_fields at run time — "
-            + 'email (email), name (name) aliased before egress.',
-        },
-      ],
+  it('says what a step hides beside the contacts', () => {
+    expect(summarizeRecipePiiPosture(injectableRecipe(), injectableClassifier)).toEqual({
+      headline: HIDDEN,
+      auto_protected: [{ step_id: 'ai', message: "Step 'ai': its AI gets stand-ins for email (email), name (name)." }],
       warnings: [],
       infos: [],
     });
   });
 
-  it('keeps no-bracketable residual warnings with the decline suffix', () => {
-    const recipe = recipeWith([
-      source('email', 'email-source'),
-      aiClassify('ai', { 'llm.prompt': '{{step.email}} text' }),
-    ]);
-
-    const summary = summarizeRecipePiiPosture(recipe, classifierFrom({
-      'email-source': { '': ['email'] },
-    }));
-
-    expect(summary).toEqual({
-      headline: '1 AI step sends unprotected PII to the model at run time — manual protection needed.',
+  it('says of whom the AI gets the name as written, and why no more can be hidden', () => {
+    const recipe = recipeWith([source('people', 'people-source'), deciding('ai', 'people')]);
+    expect(summarizeRecipePiiPosture(recipe, classifierFrom({ 'people-source': { '[].who': ['name'] } }))).toEqual({
+      headline: HIDDEN,
       auto_protected: [],
-      warnings: [
-        {
-          step_id: 'ai',
-          message:
-            "AI step 'ai' (ai-classify) receives unprotected PII: llm.prompt (email) — "
-            + 'the payload is an interpolated string — protect the structured source fields upstream '
-            + 'with a pii-protect / pii-restore bracket, then interpolate the aliased values '
-            + '(auto-protection declined: no payload source offers a runtime-walkable tag set)',
-        },
-      ],
-      infos: [],
-    });
-  });
-
-  it('renders mixed auto/manual headline grammar for singular and plural manual counts', () => {
-    const mixedOneManual = summarizeRecipePiiPosture(recipeWith([
-      source('profile', 'profile-source'),
-      aiClassify('auto', { 'llm.data': '{{step.profile}}' }),
-      source('email', 'email-source'),
-      aiClassify('manual', { 'llm.prompt': '{{step.email}} text' }),
-    ]), classifierFrom({
-      'profile-source': { email: ['email'] },
-      'email-source': { '': ['email'] },
-    }));
-
-    expect(mixedOneManual.headline).toBe(
-      'Recued will auto-protect 1 AI step at run time; 1 remains manual.',
-    );
-
-    const mixedTwoManual = summarizeRecipePiiPosture(recipeWith([
-      source('profile', 'profile-source'),
-      aiClassify('auto', { 'llm.data': '{{step.profile}}' }),
-      source('email', 'email-source'),
-      aiClassify('manual_one', { 'llm.prompt': '{{step.email}} text' }),
-      source('phone', 'phone-source'),
-      aiClassify('manual_two', { 'llm.prompt': '{{step.phone}} text' }),
-    ]), classifierFrom({
-      'profile-source': { email: ['email'] },
-      'email-source': { '': ['email'] },
-      'phone-source': { '': ['phone'] },
-    }));
-
-    expect(mixedTwoManual.headline).toBe(
-      'Recued will auto-protect 1 AI step at run time; 2 remain manual.',
-    );
-  });
-
-  it('keeps every pii_reaches_llm warning unsuffixed when autoProtection is false', () => {
-    const recipe = recipeWith([
-      source('profile', 'profile-source'),
-      aiClassify('auto', { 'llm.data': '{{step.profile}}' }),
-      source('email', 'email-source'),
-      aiClassify('manual', { 'llm.prompt': '{{step.email}} text' }),
-    ]);
-
-    const summary = summarizeRecipePiiPosture(recipe, classifierFrom({
-      'profile-source': { email: ['email'] },
-      'email-source': { '': ['email'] },
-    }), { autoProtection: false });
-
-    expect(summary).toEqual({
-      headline: '2 AI steps send unprotected PII to the model at run time — manual protection needed.',
-      auto_protected: [],
-      warnings: [
-        {
-          step_id: 'auto',
-          message:
-            "AI step 'auto' (ai-classify) receives unprotected PII: llm.data.email (email) — "
-            + 'declaring llm.pii_fields on these paths (or letting auto-PII inject it) aliases them before egress',
-        },
-        {
-          step_id: 'manual',
-          message:
-            "AI step 'manual' (ai-classify) receives unprotected PII: llm.prompt (email) — "
-            + 'the payload is an interpolated string — protect the structured source fields upstream '
-            + 'with a pii-protect / pii-restore bracket, then interpolate the aliased values',
-        },
-      ],
-      infos: [],
-    });
-    expect(summary.warnings.map((w) => w.message).join('\n')).not.toContain(
-      'auto-protection declined',
-    );
-  });
-
-  // D-316 amendment (owner ruling 2026-10-05): auto-PII tags content-only
-  // findings too, and the line says what a `content` tag hides — never that
-  // the whole field is aliased.
-  it('a content-only step is auto-protected, in words that say what a content tag hides', () => {
-    const contentOnly = summarizeRecipePiiPosture(recipeWith([
-      source('message', 'message-source'),
-      aiClassify('ai', { 'llm.data': '{{step.message}}' }),
-    ]), classifierFrom({
-      'message-source': { body: ['content'] },
-    }));
-
-    expect(contentOnly).toEqual({
-      headline: 'Recued will auto-protect 1 AI step at run time.',
-      auto_protected: [
-        {
-          step_id: 'ai',
-          message:
-            "AI step 'ai' (ai-classify): Recued injects llm.pii_fields at run time — "
-            + 'the contacts the server knows and every email in body aliased before egress.',
-        },
-      ],
       warnings: [],
-      infos: [
-        {
-          step_id: 'ai',
-          message:
-            "AI step 'ai' (ai-classify) receives free-text content fields that may mention identifiers — "
-            + 'Recued tags them `content` at run time, which hides the contacts the server knows and every '
-            + 'email in them; tag the identifier fields they draw on (llm.pii_fields) to hide the rest',
-        },
-      ],
+      infos: [{ step_id: 'ai', message: "Step 'ai': of somebody who is not among your contacts, its AI gets llm.prompt (name) as written, because the step also decides by it." }],
     });
   });
 
-  it('an identifier and a content tag are each described for what they hide', () => {
-    const mixed = summarizeRecipePiiPosture(recipeWith([
-      source('message', 'message-source'),
-      aiClassify('ai', { 'llm.data': '{{step.message}}' }),
+  it('an address stays with nobody: it is hidden whoever has it', () => {
+    const recipe = recipeWith([source('emails', 'emails-source'), deciding('ai', 'emails')]);
+    expect(summarizeRecipePiiPosture(recipe, classifierFrom({ 'emails-source': { '[].who': ['email'] } })))
+      .toEqual({ headline: HIDDEN, auto_protected: [], warnings: [], infos: [] });
+  });
+
+  it('says what a protect step hides: values on their own, and what a text made of them is looked through for', () => {
+    const summary = summarizeRecipePiiPosture(recipeWith([
+      source('mails', 'mails-source'),
+      { id: 'lines', transform: 'map', array: '{{step.mails}}', expression: '{{item.sender}}: {{item.subject}}' },
+      aiClassify('ai', { 'llm.prompt': '{{step.mails.0.sender}} wrote last. {{step.lines}}' }),
     ]), classifierFrom({
-      'message-source': { from: ['email'], body: ['content'] },
+      'mails-source': { '[].sender': ['name'], '[].subject': ['content'] },
     }));
 
-    expect(mixed.auto_protected).toEqual([
-      {
+    expect(summary).toEqual({
+      headline: HIDDEN,
+      auto_protected: [{
         step_id: 'ai',
-        message:
-          "AI step 'ai' (ai-classify): Recued injects llm.pii_fields at run time — from (email) aliased; "
-          + 'the contacts the server knows and every email in body aliased before egress.',
-      },
-    ]);
+        message: "Step 'ai': its AI gets stand-ins for mails.0.sender (name); and in lines.[] for your contacts, every email address, "
+          + "and the names, addresses and numbers that 'mails' read.",
+      }],
+      warnings: [],
+      infos: [],
+    });
   });
 
-  it('a content-only step auto-PII cannot tag is an info line, never a manual identifier leak', () => {
-    const interpolated = summarizeRecipePiiPosture(recipeWith([
-      source('message', 'message-source'),
-      { id: 'ai', ingredient: 'ai-prompt', input: { 'llm.prompt': 'Summarize: {{step.message.body}}' } },
-    ]), classifierFrom({
-      'message-source': { body: ['content'] },
-    }));
+  it.each([
+    ['{{item.sender}}_{{item.subject}}', { '[].sender': ['name'] }, ''],
+    ['{{item.sender}}_{{item.subject}}', { '[].sender': ['name'], '[].subject': ['name'] }, ''],
+    ['{{item.sender}}: {{item.id}}', { '[].sender': ['name'], '[].id': ['external_id'] }, ' An id in a text may stay as it is.'],
+    [{ who: '{{item.sender}}_{{item.id}}', sender: '{{item.sender}}' }, { '[].sender': ['name'], '[].id': ['external_id'] },
+      ' One that is the name of a field, is cut in two, or has a letter, a digit or a sign such as _ right beside it, stays as it is. An id in a text may stay as it is.'],
+  ] as const)('%j: says what the AI may still read', (expression, fields, left) => {
+    const summary = summarizeRecipePiiPosture(recipeWith([source('mails', 'mails-source'), { id: 'lines', transform: 'map', array: '{{step.mails}}', expression },
+      aiClassify('ai', { 'llm.prompt': '{{step.lines}}' })]), classifierFrom({ 'mails-source': fields }));
+    // Nothing in it that the step's own tags could hide: a line says why.
+    if (left === '') {
+      expect(summary.auto_protected).toEqual([]);
+      expect(said(summary.infos)[0]).toContain('as written, because it is the name of a field, is cut in two, or has a letter, a digit or a sign such as _ right beside it.');
+    } else expect(said(summary.auto_protected)[0]!.replace(/^.*? read\./u, '')).toBe(left);
+  });
 
-    expect(interpolated.headline).toBe('');
-    expect(interpolated.auto_protected).toEqual([]);
-    expect(interpolated.warnings).toEqual([]);
-    expect(interpolated.infos.map((line) => line.step_id)).toEqual(['ai']);
+  it('an id is called one', () => {
+    const summary = summarizeRecipePiiPosture(recipeWith([source('deal', 'deal-source'), aiClassify('ai', { 'llm.data': '{{step.deal}}' })]),
+      classifierFrom({ 'deal-source': { number: ['external_id'], account: ['account_id'] } }));
+    expect(said(summary.auto_protected)).toEqual(["Step 'ai': its AI gets stand-ins for account (id), number (id)."]);
+  });
+
+  it('while hiding is turned off, says so, and what each step hands its AI', () => {
+    const recipe = recipeWith([
+      source('profile', 'profile-source'),
+      aiClassify('data', { 'llm.data': '{{step.profile}}' }),
+      source('email', 'email-source'),
+      aiClassify('text', { 'llm.prompt': '{{step.email}} text' }),
+    ]);
+
+    expect(summarizeRecipePiiPosture(recipe, classifierFrom({
+      'profile-source': { email: ['email'] },
+      'email-source': { '': ['email'] },
+    }), { autoProtection: false })).toEqual({
+      headline: 'Its AI gets names, addresses and numbers as they are: hiding them is turned off in Settings.',
+      auto_protected: [],
+      warnings: [
+        { step_id: 'data', message: "Step 'data': its AI gets llm.data.email (email) as written." },
+        { step_id: 'text', message: "Step 'text': its AI gets llm.prompt (email) as written." },
+      ],
+      infos: [],
+    });
+  });
+
+  // D-316 amendment (owner ruling 2026-10-05): the line says what a `content` tag hides, never that the whole field is.
+  it('a text is looked through for the contacts, never hidden whole', () => {
+    const line = (fields: PiiPathProfile): string[] => said(summarizeRecipePiiPosture(recipeWith([
+      source('message', 'message-source'),
+      aiClassify('ai', { 'llm.data': '{{step.message}}' }),
+    ]), classifierFrom({ 'message-source': fields })).auto_protected);
+
+    expect(line({ body: ['content'] })).toEqual(["Step 'ai': its AI gets stand-ins in body for your contacts and every email address."]);
+    expect(line({ from: ['email'], body: ['content'] }))
+      .toEqual(["Step 'ai': its AI gets stand-ins for from (email); and in body for your contacts and every email address."]);
+  });
+
+  it('a text the step\'s own tags cannot reach is hidden from as every text is: nothing more to say', () => {
+    expect(summarizeRecipePiiPosture(recipeWith([
+      source('messages', 'messages-source'),
+      { ...deciding('ai', 'messages'), ingredient: 'ai-prompt' },
+    ]), classifierFrom({
+      'messages-source': { '[].who': ['content'] },
+    }))).toEqual({ headline: HIDDEN, auto_protected: [], warnings: [], infos: [] });
   });
 
   it('keeps declaration-only findings out of the headline', () => {

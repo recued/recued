@@ -318,12 +318,14 @@ describe('checkpoint-retention — staleness guard', () => {
       settlement_mode: 'returned_result',
     });
     vi.spyOn(actions, 'finish').mockRejectedValueOnce(new Error('receipt disk busy'));
-    const h = harness({ gatedActionStore: actions });
+    const onExpired = vi.fn();
+    const h = harness({ gatedActionStore: actions, onExpired });
     await seed(h, [checkpoint({
       preflight_context: { gated_action_settlement_mode: 'returned_result' },
     })], [anchor()]);
 
     const first = await h.retention.run();
+    expect(onExpired).not.toHaveBeenCalled();
 
     expect(first).toMatchObject({ expired: 0, failed: 1 });
     expect((await h.auditLog.get('run-1'))?.errors?.[0]).toMatchObject({
@@ -343,6 +345,8 @@ describe('checkpoint-retention — staleness guard', () => {
       status: 'cancelled',
       result: { code: 'RECIPE_APPROVAL_TIMEOUT', checkpoint_id: 'cp-1' },
     });
+    // Its end is told once, with what it was paused on.
+    expect(onExpired.mock.calls).toEqual([[expect.objectContaining({ run_id: 'run-1' }), expect.objectContaining({ checkpoint_id: 'cp-1' })]]);
   });
 
   it('keeps a marked checkpoint when its exact receipt is missing', async () => {

@@ -44,6 +44,14 @@ export const isAiAutomationReplyReconciliationId = (value: unknown): value is st
 export const isAiAutomationTurnCall = (source: ExecutionSource | undefined): boolean =>
   source !== undefined && aiAutomationOf(source) !== undefined && executionSourceContractId(source) === undefined;
 
+/** 2026-12-25 — a write its cell let run, as its automation's log knows it: what it came to is told by it. */
+export interface AiAutomationRun {
+  readonly source: ExecutionSource;
+  readonly turn_id: string;
+  readonly tool_name: string;
+  readonly args_hash: string;
+}
+
 /** What runs one of the automation's own tools: does it, or says why not. */
 export type AiAutomationToolHandler = (args: unknown, ctx: ChatDispatchContext) => Promise<ChatDispatchResult>;
 
@@ -60,7 +68,7 @@ export const wrapRegistryWithAiAutomationTools = (
   const entries = new Map(AI_AUTOMATION_ONLY_TOOL_ENTRIES.map((entry) => [entry.name, entry]));
   return {
     ...inner,
-    getByName: (name) => entries.get(name) ?? inner.getByName(name),
+    getByName: (name, view) => entries.get(name) ?? inner.getByName(name, view),
     dispatch: async (name, args, ctx) => {
       if (!isAiAutomationOnlyTool(name)) return inner.dispatch(name, args, ctx);
       const handler = Object.hasOwn(handlers, name) ? handlers[name] : undefined;

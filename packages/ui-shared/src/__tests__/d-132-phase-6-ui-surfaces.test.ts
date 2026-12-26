@@ -257,7 +257,7 @@ describe('D-132 P6 — promotion banner', () => {
       writeError: {},
     });
     expect(html).toContain('housekeeping-promotion-banner');
-    expect(html).toContain('<code>summary</code>');
+    expect(html).toContain('<span>Mail summary</span>');
     expect(html).toContain('3 times manually');
     expect(html).toContain('~30,000 tokens');
   });

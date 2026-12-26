@@ -28,7 +28,9 @@ import {
 import { handlePacksInstall } from '../pack-install-handler.js';
 import { handlePacksUninstall } from '../pack-uninstall-handler.js';
 import {
+  declaredSignIn,
   getInstalledPack,
+  installedPackSignIn,
   listInstalledPacks,
   recordPackInventory,
   removePackInventory,
@@ -72,6 +74,30 @@ describe('recordPackInventory', () => {
       { pack_slug: 'records-3818e4b4', version: 1, authored_pack_slug: 'body-signals' },
       { pack_slug: 'sales-pack', version: 2 },
     ]);
+  });
+
+  // D-182, amended 2026-12-23 — the server has the manifest of few of the packs it installed from the marketplace.
+  it('keeps what the pack signs in to until an install that says otherwise', () => {
+    const requirement = { vendor: 'hetzner_cloud', auth: { type: 'bearer' }, api_base: 'https://api.hetzner.cloud' };
+    const signIn = declaredSignIn({ name: 'Hetzner', connection_requirements: [requirement, { ...requirement, vendor: 'other' }] })!;
+    expect(signIn).toEqual({ name: 'Hetzner', requirement });
+    // With an app, the name its operations give that connection too.
+    const contents = [{ type: 'composition', composition: { ingredients: [{ slug: 'servers', http: { base: '', connection: 'hetzner-cloud' } }], operations: [] } }];
+    expect(declaredSignIn({ name: 'Hetzner', connection_requirements: [requirement], contents })).toEqual({ name: 'Hetzner', requirement, slot: 'hetzner-cloud' });
+    const install = (over: { sign_in?: typeof signIn }) =>
+      recordPackInventory(store, { pack_slug: 'servers', pack_version: 1, installed_at: NOW, contents: [], ...over });
+    install({ sign_in: signIn });
+    expect(installedPackSignIn(store, 'servers')).toEqual(signIn);
+    install({});
+    expect(installedPackSignIn(store, 'servers')).toBeUndefined();
+    expect(installedPackSignIn(store, 'never-in')).toBeUndefined();
+  });
+
+  it.each([
+    ['nothing', { name: 'Files' }],
+    ['an empty list', { name: 'Files', connection_requirements: [] }],
+  ])('a pack that declares %s signs in to nothing', (_what, manifest) => {
+    expect(declaredSignIn(manifest)).toBeUndefined();
   });
 
   it('writes installed_pack + one installed_ingredient per ingredient content (both addressing modes)', () => {

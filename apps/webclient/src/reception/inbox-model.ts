@@ -6,7 +6,11 @@
  */
 
 import {
+  askDetailLabel,
+  calendarWallClockValue,
   isReceptionInboxRpcErrorCode,
+  readArgPath,
+  visitorRequestTimeZone,
   type ArgEditField,
   type InboxItem,
   type ReceptionInboxApproveInput,
@@ -17,6 +21,7 @@ import {
   type ReceptionInboxScanStatus,
   type ReceptionInboxStatus,
   type ReceptionInboxView,
+  type ServerPendingAskDetail,
   type SourceRegistration,
 } from '@recued/contracts';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
@@ -97,6 +102,8 @@ export interface ReceptionInboxFieldModel {
   picker_stubbed: boolean;
   value: unknown;
   value_text: string;
+  /** 2026-12-26 — of a `datetime`: the zone its box shows the time in, and reads it back in. */
+  time_zone: string | null;
   validation: ArgEditField['validation'] | null;
 }
 
@@ -168,8 +175,17 @@ export interface ReceptionInboxDetailModel {
    *  sent back as an approval edit. */
   review_body: string | null;
   immutable_arg_keys: ReadonlyArray<string>;
+  /** 2026-12-26 — the values without a box, in words (`InboxItem.fixed_rows`): those the owner decides on, and those
+   *  under "The technical bits". Null from an older server, which the page names them for as before. */
+  fixed_rows: ReadonlyArray<ReceptionInboxFixedRow> | null;
+  technical_rows: ReadonlyArray<ReceptionInboxFixedRow>;
   attachment: ReceptionInboxAttachmentModel | null;
   approve_disabled_reason: string | null;
+}
+
+export interface ReceptionInboxFixedRow {
+  label: string;
+  value: string;
 }
 
 export interface ReceptionInboxModel {
@@ -372,21 +388,27 @@ const inputKindForField = (
   }
 };
 
-const readArgValue = (args: Readonly<Record<string, unknown>>, key: string): unknown => {
-  if (Object.prototype.hasOwnProperty.call(args, key)) return args[key];
-  return undefined;
-};
+/** The zone the owner's own times read in on this device. */
+const browserTimeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 export const valueToReceptionInboxInputText = (
   value: unknown,
   type: ArgEditField['type'],
+  time_zone: string = browserTimeZone(),
 ): string => {
   if (value === undefined || value === null) return '';
   if (type === 'datetime') {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return new Date(value).toISOString().slice(0, 16);
+    // 2026-12-26 — the box showed Greenwich's time and read a change as the browser's own: moving an appointment in Paris
+    // by a quarter of an hour moved it by an hour and a quarter.
+    if (typeof value === 'number' && Number.isFinite(value)) return calendarWallClockValue(value, time_zone);
+    // A time given as text with its zone is a moment too; one without a zone is that clock time.
+    if (typeof value === 'string') {
+      const at = /T.*(?:Z|[+-]\d{2}:?\d{2})$/u.test(value) ? Date.parse(value) : NaN;
+      if (Number.isFinite(at)) return calendarWallClockValue(at, time_zone);
+      // A day alone is its midnight. What the box cannot show leaves it empty, and an empty box left alone is no change.
+      const text = /^\d{4}-\d{2}-\d{2}$/u.test(value) ? `${value}T00:00` : value.slice(0, 16);
+      return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(text) ? text : '';
     }
-    if (typeof value === 'string') return value.slice(0, 16);
   }
   if (type === 'json') {
     if (typeof value === 'string') return value;
@@ -403,9 +425,12 @@ export const valueToReceptionInboxInputText = (
 export const buildReceptionInboxFieldModel = (
   field: ArgEditField,
   args: Readonly<Record<string, unknown>>,
+  /** The zone the request names (`visitorRequestTimeZone`). Without one, this device's. */
+  request_time_zone?: string,
 ): ReceptionInboxFieldModel => {
-  const value = readArgValue(args, field.key);
+  const value = readArgPath(args, field.key);
   const optionsSource = field.options_source ?? null;
+  const time_zone = field.type === 'datetime' ? request_time_zone ?? browserTimeZone() : null;
   return {
     key: field.key,
     label: field.label ?? field.key,
@@ -419,7 +444,8 @@ export const buildReceptionInboxFieldModel = (
     options: [],
     picker_stubbed: optionsSource !== null,
     value,
-    value_text: valueToReceptionInboxInputText(value, field.type),
+    value_text: valueToReceptionInboxInputText(value, field.type, time_zone ?? undefined),
+    time_zone,
     validation: field.validation ?? null,
   };
 };
@@ -527,8 +553,13 @@ export const buildReceptionInboxDetailModel = (
   now: number,
 ): ReceptionInboxDetailModel => {
   const editable = new Set(item.arg_schema.fields.map((f) => f.key));
+  // A group such as a contact's `body.properties` counts by its parts: each has a box of its own, or is named here.
+  const fixed = (key: string, value: unknown): string[] => editable.has(key) ? []
+    : value !== null && typeof value === 'object' && !Array.isArray(value) && [...editable].some((field) => field.startsWith(`${key}.`))
+      ? Object.entries(value).flatMap(([name, part]) => fixed(`${key}.${name}`, part))
+      : [key];
   const immutable_arg_keys = (item.source.kind === 'quote_signoff' || item.source.kind === 'quote_completion') ? []
-    : Object.keys(item.args).filter((key) => !editable.has(key)).sort();
+    : Object.entries(item.args).flatMap(([key, value]) => fixed(key, value)).sort();
   const attachment = buildReceptionInboxAttachmentModel(item.attachment);
   const approve_disabled_reason =
     attachment?.approve_blocked === true ? 'Recued is checking the file for viruses.' : null;
@@ -540,15 +571,24 @@ export const buildReceptionInboxDetailModel = (
     && item.args.body.trim().length > 0
       ? item.args.body
       : null;
+  const time_zone = visitorRequestTimeZone(item.operation_id, item.args);
+  const inWords = (rows: readonly ServerPendingAskDetail[] | undefined, folded: boolean): ReceptionInboxFixedRow[] =>
+    (rows ?? []).filter((row) => (row.detail === true) === folded).map((row) => ({ label: askDetailLabel(row.label), value: row.value }));
   return {
     item: buildReceptionInboxRowModel(item, now),
     destination_label: item.source.kind === 'intake_form' && item.args.top_tier_kind === item.top_tier_kind
       && !editable.has('top_tier_kind') ? DESTINATION_KIND_COPY[item.top_tier_kind] : null,
     fields: item.arg_schema.fields.map((field) =>
-      buildReceptionInboxFieldModel(field, item.args),
+      buildReceptionInboxFieldModel(field, item.args, time_zone),
     ),
     review_body,
     immutable_arg_keys,
+    fixed_rows: item.fixed_rows === undefined ? null : inWords(item.fixed_rows, false),
+    technical_rows: item.fixed_rows === undefined ? [] : [
+      ...inWords(item.fixed_rows, true),
+      // What the chip above named: a turned-away request has no operation left to name.
+      ...(item.operation_id === '' ? [] : [{ label: 'Action', value: item.operation_id }]),
+    ],
     attachment,
     approve_disabled_reason,
   };

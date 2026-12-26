@@ -204,13 +204,14 @@ export const AI_AUTOMATION_SETTINGS_WORDS = {
   tenantsDueDayOption: (day: number): string => `the ${tenantRentDayWords(day)} of each month`,
   tenantsDueDayNote: `One day for every tenancy, a day every month has: the 1st to the ${tenantRentDayWords(TENANT_RENT_DUE_DAY_MAX)}.`,
   tenantsCurrency: 'Your currency',
-  tenantsCurrencyNote: 'Three letters, such as GBP: every amount a reminder says is in it.',
+  tenantsCurrencyNote: 'Three letters, such as GBP: every amount a reminder says is in it. Left blank, it is the currency you'
+    + ' set in Rental Book with “Set the currency”.',
   tenantsInvalidName: (kind: string): string => `Your contractor for ${kind} needs a name, at most 80 characters.`,
   tenantsInvalidPhone: (kind: string): string => `The phone number for ${kind} is digits, spaces and + ( ) - ., at most 40`
     + ' characters. Leave it blank for none.',
   tenantsInvalidEmail: (kind: string): string => `The email address for ${kind} is one email address. Leave it blank for`
     + ' none.',
-  tenantsInvalidCurrency: 'Rent needs your currency: its three letters, such as GBP.',
+  tenantsInvalidCurrency: 'Your currency is its three letters, such as GBP. Leave it blank for the one you set in Rental Book.',
   tenantsInvalidSetting: 'Recued cannot keep this setting: choose the mailbox and the day again.',
   tenantsSave: 'Save',
   tenantsFailed: 'Not saved',
@@ -332,7 +333,7 @@ export type TenantRequestsInvalid =
   | { readonly field: 'currency' | 'setting' };
 
 /** …read: the setting it keeps (none: off), as the server keeps it, or the first field that is not one. A kind left
- *  blank names nobody; a phone number or an email address left blank is none. */
+ *  blank names nobody; a phone number or an email address left blank is none; a currency left blank is Rental Book's. */
 export const readAiAutomationTenantRequestsTyped = (typed: TenantRequestsTyped):
   { readonly setting: AiAutomationTenantRequestsSetting | undefined } | { readonly invalid: TenantRequestsInvalid } => {
   if (!typed.on) return { setting: undefined };
@@ -347,7 +348,9 @@ export const readAiAutomationTenantRequestsTyped = (typed: TenantRequestsTyped):
     if (email !== '' && !isTenantContractorEmail(email)) return { invalid: { field: 'email', kind } };
     contractors[kind] = { name, ...(phone !== '' ? { phone } : {}), ...(email !== '' ? { email } : {}) };
   }
-  if (typed.rent_from !== '' && !isTenantRentCurrency(typed.currency)) return { invalid: { field: 'currency' } };
+  if (typed.rent_from !== '' && typed.currency.trim() !== '' && !isTenantRentCurrency(typed.currency)) {
+    return { invalid: { field: 'currency' } };
+  }
   const parsed = parseAiAutomationTenantRequestsSetting({
     ...(Object.keys(contractors).length > 0 ? { contractors } : {}),
     ...(typed.rent_from !== '' ? { rent: { from: typed.rent_from, due_day: Number(typed.due_day), currency: typed.currency } } : {}),

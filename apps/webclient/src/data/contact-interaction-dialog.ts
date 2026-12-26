@@ -7,7 +7,7 @@ import {
   type ContactInteractionChange,
   type TimelineEntry,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -49,7 +49,7 @@ export const openContactInteractionDialog = (
   form.id = 'contact-interaction-form';
   const initialTime = localTime(interaction?.occurred_at ?? options.now());
   form.innerHTML = `<p>${e(options.contactName)}</p>${options.remove
-    ? `<p><strong>${e(contactInteractionLabel(options.interaction.kind))}</strong> · ${e(new Date(options.interaction.occurred_at).toLocaleString())}</p>
+    ? `<p><strong>${e(contactInteractionLabel(options.interaction.kind))}</strong> · ${e(formatClientDateTime(options.interaction.occurred_at))}</p>
        <p>${e(options.interaction.summary)}</p>`
     : `<label>Type <select name="kind">
          <option value="phone_call">Phone call</option>

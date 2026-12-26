@@ -103,13 +103,13 @@ const conn = (async (method: string, payload?: unknown) => {
         balance: { invoice_ref: input.billing.balance_invoice_ref, amount: amount.toFixed(4), net: (amount - vat).toFixed(4),
           vat_amount: vat.toFixed(4), due_days: input.billing.balance_due_days ?? 30 },
       };
-      savedBillingText = `Deposit: ${deposit.toFixed(4)} GBP\nBalance: ${amount.toFixed(4)} GBP after completion\n`;
+      savedBillingText = `Deposit: £${deposit.toFixed(2)}, due 10 November 2026\nThe rest: £${amount.toFixed(2)}, invoiced once you have confirmed that the work is done. That invoice is due 7 days after its date\n`;
     } else {
       delete signoff.billing_schedule;
       savedBillingText = '';
     }
     return { signoff: structuredClone(signoff), preview_hash: 'b'.repeat(64),...previewClock(),
-      customer_preview: `Quote Q-1 — Morgan\nRevision 3\n120.0000 GBP total\n${savedBillingText}\n${input.scope}` };
+      customer_preview: `Quote Q-1 — Morgan\n£120.00 in total\n${savedBillingText}Valid until 31 October 2026\n\n${input.scope}` };
   }
   if (method === 'reception.signoff.prepare_addition') {
     const input = payload as QuoteSignoffAdditionPrepareInput; const createdAt = serverNow(); savedInput = structuredClone(input);
@@ -118,7 +118,7 @@ const conn = (async (method: string, payload?: unknown) => {
       addition: { root_signoff_id: signoff.signoff_id, parent_signoff_id: input.parent_signoff_id, revision: 1,
         base_scope: signoff.scope, base_amount: signoff.amount, total_amount: '150.0000' } };
     return { signoff: structuredClone(addition), preview_hash: 'd'.repeat(64),...previewClock(),
-      customer_preview: `Added work for Morgan\nPreviously agreed: 120.0000 GBP\nNew agreed total: 150.0000 GBP\n\n${input.scope}` };
+      customer_preview: `Extra work for quote Q-1 — Morgan\n£30.00 for the extra work\nAgreed before: £120.00\nNew total: £150.00\n\nThe extra work:\n${input.scope}\n\nAgreed before:\n${signoff.scope}` };
   }
   if (method === 'reception.signoff.publish') {
     const selected = addition?.signoff_id === (payload as { signoff_id: string }).signoff_id ? addition : signoff;
@@ -157,7 +157,7 @@ const conn = (async (method: string, payload?: unknown) => {
       requests: [{ signoff_id: saved.signoff_id, parent_signoff_id: null, revision: 0, business_name: 'Studio', customer: saved.customer,
         quote_label: saved.quote_label, quote_reference: 'Q-1', quote_revision: saved.quote_revision,
         amount: saved.amount, net: saved.net, vat_amount: saved.vat_amount, currency: saved.currency, scope: saved.scope,
-        customer_preview: `Quote Q-1 — ${saved.customer}\nRevision 3\n120.0000 GBP total\n\n${saved.scope}`,
+        customer_preview: `Quote Q-1 — ${saved.customer}\n£120.00 in total\nValid until 31 October 2026\n\n${saved.scope}`,
         offer_text_source: params.has('legacy_receipt') ? 'reconstructed' : 'saved',
         state: saved.state, prepared_at: saved.created_at, expires_at: saved.expires_at,
         response: { decision: saved.state === 'accepted' ? 'accepted' : 'not_recorded', received_at: null, recorded_at: null }, release: null }] };

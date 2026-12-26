@@ -26,6 +26,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connect } from 'node:net';
+import { processStartIdentity } from '../../../../backend/server/src/lifecycle/process-identity.js';
 
 /** The binary ships as TWO files and says so when the second is missing:
  *  `lib/better_sqlite3.node` must sit beside the executable. The release
@@ -217,10 +218,10 @@ export const reapOrphanedFolders = (prefix: string, base = tmpdir(), now = Date.
   }
   if (names.length === 0) return 0;
   // Its servers name the realm in their arguments (`--db <realm>/verify.db`).
-  // `ww`: never cut a long command line short.
+  // `ww`: never cut a long command line short. The size: `processesNaming` (scripts/lib/process-group.mjs).
   const processes = process.platform === 'win32'
     ? []
-    : (spawnSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout ?? '')
+    : (spawnSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout ?? '')
       .split('\n')
       .map((row) => /^\s*(\d+)\s+(.*)$/.exec(row))
       .filter((match): match is RegExpExecArray => match !== null)
@@ -350,6 +351,8 @@ export const bootLiveServer = async (
     throw error;
   }
   const childEnv = {
+    // A built server asks the live release feed (internal design notes § 2a, point 7).
+    RECUED_RELEASE_MANIFEST_URL: '',
     ...process.env,
     ...env,
     ...(config.passphrase ? { RECUED_IDENTITY_PASSPHRASE: config.passphrase } : {}),
@@ -408,11 +411,17 @@ export const bootLiveServer = async (
    *  the pid file must match the realm's own instance lock, on this port. */
   const ownedDaemonPid = (): number | undefined => {
     try {
-      const pid = Number(readFileSync(join(dir, 'recued-server.pid'), 'utf8').trim());
-      const lock = JSON.parse(readFileSync(join(dir, 'recued-server.lock'), 'utf8')) as { pid: number; bind_port: number };
-      return Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid && lock.pid === pid && lock.bind_port === port
-        ? pid
-        : undefined;
+      // Newer daemons record a process start identity on the second line.
+      // Refuse to signal a reused PID, even if both files agree on its number.
+      const [first, start, extra] = readFileSync(join(dir, 'recued-server.pid'), 'utf8').trim().split(/\r?\n/u);
+      const pid = Number(first);
+      const lock = JSON.parse(readFileSync(join(dir, 'recued-server.lock'), 'utf8')) as { pid: number; bind_port: number; proc_start?: string };
+      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || lock.pid !== pid || lock.bind_port !== port || extra !== undefined) return undefined;
+      if (start || lock.proc_start) {
+        const current = processStartIdentity(pid);
+        if (!current || (start && start !== current) || (lock.proc_start && lock.proc_start !== current)) return undefined;
+      }
+      return pid;
     } catch {
       return undefined;
     }

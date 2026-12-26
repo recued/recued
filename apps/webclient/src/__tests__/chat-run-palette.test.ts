@@ -600,6 +600,24 @@ describe('run-palette wire', () => {
     handle.destroy();
   });
 
+  it.each([true, false])('the Run modal it opens lists the owner\'s projects where the host can (%s)', async (can) => {
+    const recipe = recipeEntry('manual-1', 'Mail the briefing', { variables: { project_ref: { label: 'Project', type: 'string' } } as never });
+    const { doc, handle } = mount({
+      recipeList: vi.fn(async () => ({ recipes: [{ ...recipe, project_settings: [{ key: 'project_ref', many: false }] }] })),
+      execute: vi.fn(async () => executeResponse()),
+      ...(can ? { projects: { list: async () => ({ projects: [], total: 0 }) } } : {}),
+    });
+    await tick();
+    handle.selectRecipe('manual-1');
+    const overlay = collectByAttr(doc.body, RUN_PALETTE_OVERLAY_ATTR)[0]!;
+    collectByAttr(overlay, RUN_PALETTE_ACTION_ATTR).find((a) => a.textContent === 'Run')!.click();
+    await tick();
+    const { innerHTML } = doc.body.children.find((c) => c.className === 'run-modal-overlay-root')!;
+    expect(innerHTML).toContain('data-var-key="project_ref"');
+    expect(innerHTML.includes('data-recued-project-variable="project_ref"')).toBe(can);
+    handle.destroy();
+  });
+
   it('selecting an armed auto-run recipe offers Pause and drives auto_run.update', async () => {
     const autoRunUpdate = vi.fn(async () => ({}));
     const { doc, handle } = mount({

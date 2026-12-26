@@ -1,6 +1,6 @@
 const detail = '[data-recued-packs-panel].packs-panel:has(> [data-recued-packs-detail-section="identity"])';
 const needs = '[data-recued-packs-detail-section="needs"]';
-const desktopDetail = `${detail}:has(> ${needs} + .packs-detail-content)`;
+const desktopDetail = `${detail}:has(> ${needs} + .packs-detail-content):not(:has([data-pack-ready]:only-child))`;
 const installReview = `${detail} > .packs-dialog`;
 const updateControls = `${installReview} > .packs-dialog-decision > .packs-update-controls`;
 const removalWorkspace = '[data-recued-packs-panel].packs-panel > .packs-removal-workspace';
@@ -35,7 +35,8 @@ ${detail} :is([data-recued-packs-detail-section="identity"], [data-recued-packs-
 ${detail} ${needs} { padding: clamp(14px, 2vw, 20px); }
 ${detail} [data-recued-packs-detail-section="identity"] {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  /* Not \`auto\`: the sentence under the buttons made their column as wide as the sentence, and the name kept 130 of 950 pixels. */
+  grid-template-columns: minmax(0, 1fr) fit-content(50%);
   align-items: start;
   gap: 16px;
   padding: clamp(14px, 2vw, 20px);
@@ -63,8 +64,9 @@ ${detail} [data-recued-packs-detail-tab-panel] { gap: 16px; padding: clamp(14px,
 ${detail} [data-recued-packs-detail-tab-panel] > .packs-detail-section { gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: var(--wc-radius, 6px); background: var(--surface-subtle); }
 ${detail} .packs-detail-heading { font-size: 15px; line-height: 1.4; color: var(--fg); text-transform: none; letter-spacing: normal; }
 ${detail} :is(.packs-detail-counts, .packs-detail-desc, .packs-detail-tags, .packs-detail-note) { font-size: 13px; line-height: 1.5; }
-${detail} :is(button, a, summary) { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
-${detail} :is(button[class], a[class]) { white-space: normal; overflow-wrap: anywhere; }
+/* A web address in a result has the styles of the result, on this page as on any other: breaking anywhere, its column shrank to a letter. */
+${detail} :is(button, a, summary):where(:not(.web-link)) { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+${detail} :is(button[class], a[class]):where(:not(.web-link)) { white-space: normal; overflow-wrap: anywhere; }
 ${detail} :is(button, a, select, input, textarea, summary, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 ${detail} :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), select, textarea) { min-height: 44px; }
 ${detail} select { height: 44px; overflow: hidden; text-overflow: ellipsis; }

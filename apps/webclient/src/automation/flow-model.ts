@@ -1,0 +1,125 @@
+import type {
+  AiAutomationWhatItDoes, AutoRunStatusEntry, Conn, DishListRow, EventTrigger, PromptSchedule, RecipeDefinition, ServerRpcRegistry, ServerSchedule,
+} from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
+import { serializeShellRoute } from '../shell/route.js';
+import { promptScheduleHref, readPromptSchedules } from './prompt-search.js';
+
+export type FlowCall = Conn<ServerRpcRegistry>;
+const sections = ['dishes', 'triggers', 'schedules', 'auto-run', 'prompts'] as const;
+export type FlowSection = typeof sections[number];
+export interface FlowTarget { section: FlowSection; id: string; caseId?: string; rule?: string; today?: boolean }
+export const ruleHref = (id:string,rule:string,today=false) =>
+  serializeShellRoute('automation','flow','dishes',id,'rules',rule,today?'today':undefined);
+export const caseHref = (id:string, caseId:string, today=false):string =>
+  serializeShellRoute('automation','flow','dishes',id,'cases',caseId,today?'today':undefined);
+export const flowHref = (section: FlowSection, id: string): string => serializeShellRoute('automation', 'flow', section, id);
+export const flowTarget = (segments: readonly string[]): FlowTarget | undefined => {
+  const [token, kind, id] = segments;
+  const section = sections.find(name => name === kind);
+  if (token==='flow' && section==='dishes' && id && (segments[3]==='cases'||segments[3]==='rules') && segments[4] &&
+      (segments.length===5 || segments.length===6 && segments[5]==='today')) {
+    return {section,id,...(segments[3]==='rules'?{rule:segments[4]}:{caseId:segments[4]}),today:segments.length===6};
+  }
+  return token === 'flow' && section && id && segments.length === 3 ? { section, id } : undefined;
+};
+export const settingsLink = (section: FlowSection, id: string): FlowLink => ({
+  label: section === 'dishes' ? 'Automation details' : section === 'prompts' ? 'Prompt settings' : 'Rule settings',
+  href: section === 'prompts' ? promptScheduleHref(id) : serializeShellRoute('automation', section, id),
+});
+
+export interface FlowLink { label: string; href: string }
+export interface FlowStep {
+  /** Stable local identity within the current plan or recorded run. */
+  key?: string;
+  /** A start can be held by a parent, a pause or a failure stop. */
+  blocked?: boolean;
+  timing?: string;
+  role?: 'start' | 'check' | 'job' | 'permission' | 'related' | 'connections' | 'setup' | 'decision' | 'case-options' | 'instruction' | 'notification';
+  rule?: import('@recued/contracts').RehearsalTarget;
+  title: string;
+  text: string;
+  tag?: string;
+  tone?: 'done' | 'waiting' | 'stop' | 'next';
+  facts?: string[];
+  links?: FlowLink[];
+  at?: number;
+  /** Alternative paths from this step, never an ordered list of work. */
+  paths?: FlowStep[];
+}
+export interface Flow {
+  result?: { title: string; text: string; tone?: FlowStep['tone']; at: number; href: string };
+  title: string;
+  note: string;
+  steps: FlowStep[];
+  warnings: string[];
+}
+export interface FlowSource {
+  target: FlowTarget;
+  name: string;
+  enabled: boolean;
+  dish?: DishListRow;
+  timeZone?: string;
+  prompt?: PromptSchedule;
+  recipe?: RecipeDefinition;
+  recipeId?: string;
+  dishes: DishListRow[];
+  schedules: ServerSchedule[];
+  triggers: EventTrigger[];
+  timers: AutoRunStatusEntry[];
+  what?: AiAutomationWhatItDoes;
+  limits?: import('@recued/contracts').AutomationDeskLimits;
+  warnings: string[];
+}
+export const when = (at: number): string => formatClientDateTime(at);
+export const words = (id: string): string => id.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[._-]+/g, ' ').trim()
+  .replace(/^./, first => first.toUpperCase());
+
+/** Load one definition, only when opened. A missing list must never turn into a claim that no rule exists. */
+export const readFlowSource = async (target: FlowTarget, call: FlowCall, timeZone?: string): Promise<FlowSource | null> => {
+  const { section, id } = target;
+  const warnings: string[] = [];
+  if (section === 'prompts') {
+    const prompt = readPromptSchedules(await call('chat.schedules.list', {})).find(row => row.schedule_id === id);
+    return prompt ? { target, prompt, name: prompt.title, enabled: prompt.enabled, dishes: [], schedules: [],
+      triggers: [], timers: [], warnings } : null;
+  }
+  const attempt = async <T>(read: Promise<T>, label: string): Promise<T | undefined> => {
+    try { return await read; } catch { warnings.push(`Could not read ${label}. Refresh to try again.`); return undefined; }
+  };
+  const [rows, events, times, timers] = await Promise.all([
+    call('dishes.list', {}), attempt(call('triggers.list', undefined), 'event rules'),
+    attempt(call('schedules.list', {}), 'schedules'), attempt(call('auto_run.list', undefined), 'timers'),
+  ]);
+  const dishes = rows.dishes;
+  const triggers = events?.triggers ?? [];
+  const schedules = times?.schedules ?? [];
+  const entries = timers?.entries ?? [];
+  const rule = section === 'triggers' ? triggers.find(row => row.trigger_id === id)
+    : section === 'schedules' ? schedules.find(row => row.schedule_id === id)
+    : section === 'auto-run' ? entries.find(row => (row.dish_id ?? row.recipe_id) === id) : undefined;
+  const dish = dishes.find(row => row.dish_id === (section === 'dishes' ? id : rule?.dish_id));
+  if (section === 'dishes' ? !dish : !rule) {
+    if (warnings.length && section !== 'dishes') throw new Error(warnings.join(' '));
+    return null;
+  }
+  const recipeId = (rule ?? dish)!.recipe_id;
+  if (rule?.dish_id && !dish) throw new Error('The dish for this rule could not be verified. Refresh to check again.');
+  if (dish && rule && dish.recipe_id !== recipeId) return null;
+  const [definition, info] = await Promise.all([
+    attempt(call('recipe.get', { recipe_id: recipeId }), 'the recipe'),
+    dish?.ai_automation && attempt(call('ai_automation.what_it_does', { automation_id: dish.dish_id }), 'the current permissions'),
+  ]);
+  const recipe = definition?.recipe?.recipe;
+  const what = info?.automation_id === dish?.dish_id ? info : undefined;
+  if (info && !what) warnings.push('The permissions did not match this automation. Refresh to try again.');
+  if (definition && (!recipe || recipe.recipe_id !== recipeId)) warnings.push('The recipe is no longer available.');
+  const actual = recipe?.recipe_id === recipeId ? recipe : undefined;
+  const name = dish?.name || what?.name || actual?.metadata.name || words(recipeId);
+  return { target, name, recipeId, dishes, schedules, triggers, timers: entries, warnings, ...(timeZone && { timeZone }),
+    ...(rows.automation_limits && { limits: rows.automation_limits }),
+    enabled: dish?.enabled !== false && !(dish?.ai_automation?.switched_over && dish.ai_automation.paused)
+      && rule?.enabled !== false && !(rule && 'auto_disabled' in rule && rule.auto_disabled)
+      && !(rule && 'timed_pause' in rule && rule.timed_pause?.pending),
+    ...(dish && { dish }), ...(actual && { recipe: actual }), ...(what && { what }) };
+};

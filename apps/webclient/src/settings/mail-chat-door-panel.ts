@@ -1,3 +1,4 @@
+import { counted } from '@recued/ui-shared';
 import { mailAccountCanReceive, mailAccountHasSentSource } from '@recued/contracts';
 /** D-318 step 7 — Settings → Email chat: switching the email chat door on, its
  *  settings, and the test round trip (§4.12).
@@ -47,11 +48,15 @@ import {
   MAIL_CHAT_STALE_AFTER_MINUTES_MAX,
   MAIL_CHAT_STALE_AFTER_MINUTES_MIN,
   type MailChatDoorCheckResult,
+  mailChatTestSubject,
+  type MailChatDoorRecentArgs,
+  type MailChatDoorRecentResult,
   type MailChatDoorRecentRequest,
   type MailChatDoorSettings,
   type MailChatEnrolFailure,
   type MailChatEnrolledSender,
 } from '@recued/contracts';
+import { createMailChatTest, MAIL_CHAT_DOOR_TEST_POLL_MS, type MailChatTestState } from './mail-chat-test.js';
 import { EMAIL_CHAT_WORKSPACE_STYLES } from './email-chat-workspace-styles.js';
 
 export const MAIL_CHAT_DOOR_PANEL_ATTR = 'data-recued-mail-chat-door-panel';
@@ -87,12 +92,8 @@ export const MAIL_CHAT_DOOR_ENROL_CODE_ATTR = 'data-recued-mail-chat-door-enrol-
 export const MAIL_CHAT_DOOR_ENROL_REMOVE_ATTR = 'data-recued-mail-chat-door-enrol-remove';
 export const MAIL_CHAT_DOOR_ENROL_RETRY_ATTR = 'data-recued-mail-chat-door-enrol-retry';
 
-/** How often the test round trip looks for its email, and for how long. The
- *  proof waits up to ten minutes for a Sent copy, so the watch outlasts it. */
-export const MAIL_CHAT_DOOR_TEST_POLL_MS = 3_000;
-export const MAIL_CHAT_DOOR_TEST_WATCH_MS = 15 * 60_000;
-/** With nothing arrived after this long, the panel says what to check. */
-export const MAIL_CHAT_DOOR_TEST_HINT_MS = 2 * 60_000;
+export { MAIL_CHAT_DOOR_TEST_POLL_MS, MAIL_CHAT_DOOR_TEST_WATCH_MS, MAIL_CHAT_DOOR_TEST_HINT_MS }
+  from './mail-chat-test.js';
 
 /** A connected mailbox, as `collection.mail.list` lists it. */
 export interface MailChatDoorMailboxRow {
@@ -122,7 +123,7 @@ export interface MountMailChatDoorPanelOptions {
   runGet: () => Promise<MailChatDoorSettings>;
   runSet: (args: MailChatDoorSetArgs) => Promise<MailChatDoorSettings>;
   runCheck: (args: { chat_mailbox: string; owner_mailboxes: readonly string[] }) => Promise<MailChatDoorCheckResult>;
-  runRecent: () => Promise<{ readonly requests: readonly MailChatDoorRecentRequest[] }>;
+  runRecent: (args?: MailChatDoorRecentArgs) => Promise<MailChatDoorRecentResult>;
   runListMailboxes: () => Promise<{ readonly instances: readonly MailChatDoorMailboxRow[] }>;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -175,14 +176,8 @@ const ENROL_FAILURE_WORDS: Readonly<Record<MailChatEnrolFailure, string>> = {
 const durationWords = (minutes: number): string => {
   if (minutes % 1440 === 0) return minutes === 1440 ? 'a day' : `${minutes / 1440} days`;
   if (minutes % 60 === 0) return minutes === 60 ? 'an hour' : `${minutes / 60} hours`;
-  return `${minutes} minutes`;
+  return counted(minutes, 'minute');
 };
-
-/** Settled: nothing more will happen to it. */
-const isSettled = (request: MailChatDoorRecentRequest): boolean =>
-  request.state === 'not_proven' || request.state === 'ignored'
-  || request.chat === 'dropped' || request.chat === 'gave_up'
-  || request.answer === 'sent' || request.answer === 'failed' || request.answer === 'dropped';
 
 export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): MailChatDoorPanelMount => {
   const doc = opts.document ?? (globalThis as { document?: Document }).document;
@@ -199,6 +194,8 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   let recent: MailChatDoorRecentRequest[] = [];
   let error: string | null = null;
   let busy = false;
+  let operation: 'rules' | 'senders' | 'pause' | 'off' = 'rules';
+  let rulesSaved = false;
   let disposed = false;
   let pendingRead: Promise<void> | null = null;
   let retryOffered = false;
@@ -221,9 +218,13 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   let ownersSeeded = false;
   // Switched on.
   let confirmingOff = false;
-  /** The test round trip: the newest request before it began, and when. */
-  let test: { readonly after: number; readonly started: number } | null = null;
-  let timer: unknown = null;
+  let test: MailChatTestState | null = null;
+  let connection: HTMLElement | null = null;
+  let activity: HTMLElement | null = null;
+  let senderList: HTMLElement | null = null;
+  let recentRead = 0;
+  let recentFailed = false;
+  let loadingRecent = false;
   /** Step 8 — the address being typed, and the look for a code's email. */
   let enrolDraft = '';
   let enrolTimer: unknown = null;
@@ -239,13 +240,22 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   };
 
   const acceptSettings = (next: MailChatDoorSettings): void => {
-    if (settings?.chat_mailbox !== next.chat_mailbox) {
+    const mailboxChanged = settings?.chat_mailbox !== next.chat_mailbox || settings?.chat_address !== next.chat_address;
+    const current = normalize(next);
+    if (mailboxChanged || settings?.ask_prefix !== next.ask_prefix || !canTest(current)) {
+      watch.stop();
+      test = null;
+    }
+    if (mailboxChanged) {
+      recentRead++;
+      recent = [];
+      recentFailed = loadingRecent = confirmingOff = rulesSaved = false;
       prefixDraft = null;
       staleDraft = null;
       enrolDraft = '';
       rememberSetup();
     }
-    settings = normalize(next);
+    settings = current;
   };
 
   const el = (tag: string, text?: string): HTMLElement => {
@@ -282,24 +292,37 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   // ── reads and writes ──────────────────────────────────────────────────────
 
   const loadRecent = async (): Promise<void> => {
+    const id = ++recentRead;
+    loadingRecent = true;
     try {
-      recent = [...(await opts.runRecent()).requests];
+      const { requests } = await opts.runRecent();
+      if (disposed || id !== recentRead) return;
+      recent = [...requests];
+      recentFailed = false;
     } catch {
-      // The last list stays: a failed look is not "nothing arrived".
+      if (!disposed && id === recentRead) recentFailed = true;
+    } finally {
+      if (id === recentRead) loadingRecent = false;
     }
   };
 
   const save = async (patch: MailChatDoorSetArgs): Promise<boolean> => {
     if (busy) return false;
     busy = true;
+    operation = patch.enroll || patch.unenroll ? 'senders' : patch.resume ? 'pause'
+      : patch.chat_mailbox === null ? 'off' : 'rules';
     error = null;
+    rulesSaved = false;
     render();
     try {
       const next = await opts.runSet(patch);
       if (disposed) return false;
       settingsVersion += 1;
       acceptSettings(next);
-      if (patch.ask_prefix !== undefined) prefixDraft = null;
+      if (patch.ask_prefix !== undefined) {
+        prefixDraft = null;
+        rulesSaved = true;
+      }
       if (patch.stale_after_minutes !== undefined) staleDraft = null;
       return true;
     } catch (err) {
@@ -321,6 +344,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     busy = true;
     error = null;
     checks = null;
+    let enabled = false;
     render();
     const owner_mailboxes = [...pickOwners];
     try {
@@ -333,20 +357,25 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
         settingsVersion += 1;
         acceptSettings(next);
         checks = null;
-        await startTest();
+        enabled = true;
       }
     } catch (err) {
       if (disposed) return;
       error = message(err);
     } finally {
       busy = false;
-      if (!disposed) render();
+      if (!disposed) {
+        render();
+        if (enabled && settings?.chat_mailbox && connection !== null) {
+          if (canTest(settings)) watch.start(settings);
+          // Only take focus after setup if it has not moved elsewhere.
+          if (!doc.activeElement || doc.activeElement === doc.body || doc.activeElement === opts.host.parentElement) {
+            connection.focus?.({ preventScroll: true });
+            connection.scrollIntoView?.({ block: 'start' });
+          }
+        }
+      }
     }
-  };
-
-  const stopTest = (): void => {
-    if (timer !== null) clearTimer(timer);
-    timer = null;
   };
 
   // ── step 8: addresses Recued does not read ────────────────────────────────
@@ -372,8 +401,18 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
           const next = await opts.runGet();
           if (disposed) return;
           if (version === settingsVersion) {
+            const before = settings;
             acceptSettings(next);
-            if (!busy) render();
+            if (!busy && settings !== null && before !== null) {
+              if (before.chat_mailbox !== next.chat_mailbox || before.chat_address !== next.chat_address
+                || before.ask_prefix !== next.ask_prefix || before.stale_after_minutes !== next.stale_after_minutes
+                || before.paused_at !== next.paused_at || before.owner_mailboxes.join() !== next.owner_mailboxes.join()) {
+                render();
+              } else if (JSON.stringify(before.enrolled_senders) !== JSON.stringify(settings.enrolled_senders)) {
+                renderSenders(settings);
+                renderConnection(settings);
+              }
+            }
           }
         } catch {
           // The last view stays: a failed look is not "nothing arrived".
@@ -386,6 +425,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   const enrol = async (address: string): Promise<void> => {
     const bare = address.trim().toLowerCase();
     if (!isMailChatEnrollableAddress(bare)) {
+      operation = 'senders';
       error = 'Enter an email address, such as me@example.com.';
       render();
       return;
@@ -397,34 +437,30 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     }
   };
 
-  const testRequest = (): MailChatDoorRecentRequest | null => {
-    if (test === null) return null;
-    const after = test.after;
-    // Newest first; the oldest one after the test began is the test.
-    const arrived = recent.filter((request) => request.arrived_at > after);
-    return arrived.length === 0 ? null : arrived[arrived.length - 1]!;
-  };
+  const canTest = (current: MailChatDoorSettings): boolean =>
+    current.chat_mailbox !== null && current.paused_at === null
+    && (current.owner_mailboxes.length > 0 || current.enrolled_senders.some(sender => sender.state === 'confirmed'));
 
-  const watch = async (): Promise<void> => {
-    timer = null;
-    if (disposed || test === null) return;
-    await loadRecent();
-    if (disposed || test === null) return;
-    render();
-    const request = testRequest();
-    if ((request === null || !isSettled(request)) && now() - test.started < MAIL_CHAT_DOOR_TEST_WATCH_MS) {
-      timer = setTimer(() => { void watch(); }, MAIL_CHAT_DOOR_TEST_POLL_MS);
-    }
-  };
-
-  const startTest = async (): Promise<void> => {
-    stopTest();
-    await loadRecent();
-    // ⚠ The server's clock, not this browser's: the test is whatever the door
-    // stores after its newest request now.
-    test = { after: recent.reduce((max, request) => Math.max(max, request.arrived_at), 0), started: now() };
-    void watch();
-  };
+  const watch = createMailChatTest({
+    read: opts.runRecent, now, setTimer, clearTimer,
+    update(next, requests) {
+      if (disposed || !settings) return;
+      const opening = test?.phase === 'preparing' && next.phase === 'waiting';
+      const changed = JSON.stringify(next) !== JSON.stringify(test);
+      test = next;
+      if (changed) renderConnection(settings);
+      if (opening && connection?.contains?.(doc.activeElement)) {
+        connection.scrollIntoView?.({ block: 'nearest' });
+      }
+      if (requests !== undefined) {
+        recentRead++;
+        const redraw = recentFailed || loadingRecent || JSON.stringify(requests) !== JSON.stringify(recent);
+        recentFailed = loadingRecent = false;
+        recent = [...requests];
+        if (redraw) renderActivity();
+      }
+    },
+  });
 
   // ── rendering ─────────────────────────────────────────────────────────────
 
@@ -458,13 +494,15 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
   };
 
   const renderOff = (into: HTMLElement, heading: HTMLElement): void => {
+    const setup = el('div');
+    setup.className = 'mcd-editors';
+    into.appendChild(setup);
     const mailboxesCard = el('section');
     mailboxesCard.className = 'mcd-card mcd-mailboxes';
     mailboxesCard.appendChild(heading);
-    into.appendChild(mailboxesCard);
+    setup.appendChild(mailboxesCard);
     mailboxesCard.appendChild(el('p',
-      'Write to Recued by email. You send from your own mailbox to a second one you connect for this, the chat '
-      + 'mailbox, and Recued answers from it, in the same thread.'));
+      'Choose where to send your questions. Recued replies in the same email thread.'));
 
     // The chat mailbox: one that can send, since the answers go from it.
     const chatLabel = el('label');
@@ -513,6 +551,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
       box.disabled = busy;
       box.setAttribute(MAIL_CHAT_DOOR_OWNER_PICK_ATTR, row.slug);
       box.addEventListener('change', () => {
+        confirmed = false;
         if (pickOwners.has(row.slug)) pickOwners.delete(row.slug);
         else pickOwners.add(row.slug);
         checks = null;
@@ -542,7 +581,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     const consentCard = el('section');
     consentCard.className = 'mcd-card mcd-consent';
     consentCard.appendChild(el('h3', 'Before you turn it on'));
-    into.appendChild(consentCard);
+    setup.appendChild(consentCard);
 
     // ⛔ P20 — the owner's word that no one else sends from them.
     if (pickOwners.size > 0) renderConfirm(consentCard);
@@ -623,21 +662,217 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     }
   };
 
-  const recentWords = (request: MailChatDoorRecentRequest): string => {
-    const steps = testSteps(request);
-    return `${time(request.arrived_at)} · ${request.from} · ${steps[steps.length - 1]}`;
+  const renderActivity = (): void => {
+    const card = activity;
+    if (!card) return;
+    const refocus = card.contains?.(doc.activeElement);
+    card.innerHTML = '';
+    const header = el('div');
+    header.className = 'mcd-bar';
+    header.appendChild(el('h3', 'Recent emails'));
+    const refreshButton = button(loadingRecent ? 'Refreshing…' : 'Refresh', 'data-recued-mail-chat-door-refresh', () => {
+      if (loadingRecent || busy) return;
+      const read = loadRecent();
+      renderActivity();
+      void read.then(() => { if (!disposed) renderActivity(); });
+    });
+    refreshButton.setAttribute('aria-label', 'Refresh recent emails');
+    if (loadingRecent) refreshButton.setAttribute('aria-disabled', 'true');
+    header.appendChild(refreshButton);
+    card.appendChild(header);
+    if (recentFailed) {
+      const failed = hint('Could not refresh recent emails. Try refreshing again.');
+      failed.setAttribute('role', 'alert');
+      card.appendChild(failed);
+    }
+    if (recent.length > 0) {
+      const list = el('ul');
+      list.setAttribute(MAIL_CHAT_DOOR_RECENT_ATTR, '');
+      for (const item of recent) {
+        const row = el('li');
+        row.appendChild(el('span', time(item.arrived_at)));
+        row.appendChild(el('strong', item.from));
+        const steps = testSteps(item);
+        row.appendChild(el('span', steps[steps.length - 1]));
+        list.appendChild(row);
+      }
+      card.appendChild(list);
+    } else if (!recentFailed) {
+      card.appendChild(hint('Emails to this mailbox will appear here with the last step Recued reached.'));
+    }
+    if (refocus) refreshButton.focus?.({ preventScroll: true });
   };
 
-  /** Step 8 — the addresses Recued does not read: each one's state, and
-   *  adding another. */
-  const renderEnrolment = (into: HTMLElement, current: MailChatDoorSettings, chat: string): void => {
-    const section = el('section');
-    section.className = 'mcd-card';
-    section.setAttribute(MAIL_CHAT_DOOR_ENROL_ATTR, '');
-    section.appendChild(el('h3', 'Other addresses you write from'));
-    section.appendChild(hint('An address Recued does not read, such as a personal Yahoo or iCloud address. Recued '
-      + 'knows an email from it is yours by the sender check your chat mailbox’s provider makes, so you confirm it '
-      + 'once, by sending a code from it.'));
+  const renderConnection = (current: MailChatDoorSettings): void => {
+    const card = connection;
+    if (!card) return;
+    const owned = card.contains?.(doc.activeElement);
+    const stopping = doc.activeElement?.hasAttribute?.('data-recued-mail-chat-door-test-stop');
+    card.innerHTML = '';
+    const chat = current.chat_address ?? current.chat_mailbox ?? '';
+    const owners = [
+      ...current.owner_mailboxes.map(slug => slug === current.chat_mailbox ? chat : addressOf(slug)),
+      ...current.enrolled_senders.filter(sender => sender.state === 'confirmed').map(sender => sender.address),
+    ];
+    const self = isMailChatOneMailbox(current) && owners.length === 1;
+    const bar = el('div');
+    bar.className = 'mcd-bar';
+    const identity = el('div');
+    identity.className = 'mcd-identity';
+    const paused = current.paused_at !== null;
+    const status = el('span', paused ? 'Paused' : owners.length === 0 ? 'Needs a sender' : 'On');
+    status.className = canTest(current) ? 'mcd-status mcd-on' : 'mcd-status';
+    identity.appendChild(status);
+    identity.appendChild(el('h3', chat));
+    bar.appendChild(identity);
+    card.appendChild(bar);
+    if (canTest(current) && test === null) {
+      bar.appendChild(button('Test email', MAIL_CHAT_DOOR_TEST_START_ATTR, () => {
+        card.focus?.({ preventScroll: true });
+        watch.start(current);
+      }, 'primary'));
+    }
+    const facts = el('div');
+    facts.className = 'mcd-facts';
+    const fact = (label: string, text: string): void => {
+      const pair = el('div');
+      pair.appendChild(el('span', label));
+      pair.appendChild(el('strong', text));
+      facts.appendChild(pair);
+    };
+    if (owners.length > 0) fact('Write from', self ? 'Yourself at this mailbox' : owners.join(' or '));
+    fact('Saved prefix', current.ask_prefix ?? 'None required');
+    card.appendChild(facts);
+    if (current.paused_at !== null) {
+      const notice = el('div');
+      notice.setAttribute(MAIL_CHAT_DOOR_PAUSED_ATTR, '');
+      notice.appendChild(el('p',
+        `Paused since ${time(current.paused_at)}: more than ${MAIL_CHAT_BURST_MAX} of your emails reached the chat `
+        + 'mailbox within a minute. Recued won’t answer mail that arrives while paused. Check for a repeating '
+        + 'mail rule or an app resending its outbox before resuming.'));
+      notice.appendChild(button('Resume', MAIL_CHAT_DOOR_RESUME_ATTR, () => { void save({ resume: true }); }, 'primary'));
+      card.appendChild(notice);
+    } else if (owners.length === 0) {
+      card.appendChild(hint('Add and confirm a sender below before testing. To choose your own mailboxes, turn email chat off and on again.'));
+      if (enrolSupported) card.appendChild(button('Add a sender', 'data-recued-mail-chat-door-add-sender', () => {
+        editControls.get(MAIL_CHAT_DOOR_ENROL_INPUT_ATTR)?.focus?.();
+      }, 'primary'));
+    } else if (test !== null) {
+      renderTest(card, current, chat, owners, self, test);
+    }
+    if (operation === 'pause') renderError(card);
+    if (owned) {
+      const target = (stopping && test?.phase !== 'waiting'
+        ? card.querySelector?.<HTMLElement>('[data-recued-mail-chat-door-test-stop]') : null)
+        ?? card.querySelector?.<HTMLElement>('button:not(:disabled)') ?? card;
+      target.focus?.({ preventScroll: true });
+    }
+  };
+
+  const renderTest = (card: HTMLElement, current: MailChatDoorSettings, chat: string, owners: string[],
+    self: boolean, result: MailChatTestState): void => {
+    const box = el('div');
+    box.className = 'mcd-test';
+    box.setAttribute('data-recued-mail-chat-door-test-state', result.phase);
+    const actions = el('div');
+    actions.className = 'mcd-row';
+    const announce = (text: string, failed = false): void => {
+      const title = el('h4', text);
+      title.setAttribute('role', failed ? 'alert' : 'status');
+      box.appendChild(title);
+    };
+    const restart = (label: string): void => {
+      actions.appendChild(button(label, MAIL_CHAT_DOOR_TEST_START_ATTR, () => watch.start(current), 'primary'));
+    };
+    if (result.phase === 'preparing') {
+      announce(result.code ? 'Reconnecting…' : 'Preparing your email test…');
+    } else if (result.phase === 'legacy') {
+      announce('This server can only show recent emails.');
+      box.appendChild(el('p', 'Update the server to track one test. Until then, send an email with the saved prefix and refresh Recent emails to check the result.'));
+    } else if (result.phase === 'unavailable') {
+      announce(result.code ? 'Could not check your test.' : 'Could not start the test.', true);
+      box.appendChild(el('p', result.code ? 'Retry to check the same email. You don’t need to send it again.'
+        : 'Check the connection and retry before sending an email.'));
+      actions.appendChild(button('Retry', MAIL_CHAT_DOOR_TEST_START_ATTR, () => watch.retry(current), 'primary'));
+    } else if (result.phase === 'changed') {
+      announce('The mailbox settings changed. Reload them before testing again.', true);
+      actions.appendChild(button('Reload settings', MAIL_CHAT_DOOR_TEST_START_ATTR, () => {
+        if (pendingRead === null) void refresh().then(() => {
+          if (!disposed && state === 'ready' && test === result) {
+            stopWatching();
+          }
+        });
+      }));
+    } else if (result.phase === 'expired') {
+      announce('This test has ended.');
+      box.appendChild(el('p', 'The watch expires after 15 minutes or when the server restarts. Check Recent emails for late replies or start a new test.'));
+      restart('Test again');
+    } else if (result.request !== null) {
+      const request = result.request;
+      const finished = result.phase === 'finished';
+      const failed = finished && request.answer !== 'sent';
+      announce(finished ? failed ? 'Test stopped before a reply was sent' : 'Test reply sent' : 'Test email received', failed);
+      const list = el('ol');
+      for (const step of testSteps(request)) {
+        const item = el('li', step);
+        item.setAttribute(MAIL_CHAT_DOOR_TEST_STEP_ATTR, '');
+        list.appendChild(item);
+      }
+      box.appendChild(list);
+      if (finished) restart('Test again');
+    } else if (result.code) {
+      announce('Waiting for your email…');
+      const instruction = self
+        ? `Send an email to yourself, ${chat}, with the subject below.`
+        : `From ${owners.join(' or ')}, send an email to ${chat} with the subject below.`;
+      box.appendChild(el('p', instruction));
+      const subject = mailChatTestSubject(current.ask_prefix, result.code);
+      const row = el('div');
+      row.className = 'mcd-subject';
+      const code = el('code', subject);
+      code.setAttribute('data-recued-mail-chat-door-test-subject', '');
+      row.appendChild(code);
+      const copy = button('Copy subject', 'data-recued-mail-chat-door-test-copy', () => {
+        void (async () => {
+          try {
+            const clipboard = doc.defaultView?.navigator.clipboard;
+            if (!clipboard) throw new Error('Clipboard unavailable');
+            await clipboard.writeText(subject);
+            copy.textContent = 'Copied';
+          } catch {
+            if (!copy.isConnected) return;
+            const selection = doc.defaultView?.getSelection();
+            selection?.selectAllChildren(code);
+            copy.textContent = 'Copy manually';
+          }
+        })();
+      });
+      copy.setAttribute('aria-live', 'polite');
+      row.appendChild(copy);
+      box.appendChild(row);
+      box.appendChild(hint(result.hint
+        ? 'No match yet. Check the sender, destination and full subject, including the code.'
+        : 'Use the whole subject in a new email. Recued will watch for 15 minutes.'));
+    }
+    if (result.phase !== 'changed') {
+      actions.appendChild(button(['legacy', 'finished', 'expired'].includes(result.phase) ? 'Close' : 'Stop watching',
+        'data-recued-mail-chat-door-test-stop', stopWatching));
+    }
+    box.appendChild(actions);
+    card.appendChild(box);
+  };
+
+  const stopWatching = (): void => {
+    watch.stop();
+    test = null;
+    if (settings) renderConnection(settings);
+  };
+
+  const renderSenders = (current: MailChatDoorSettings): void => {
+    if (!senderList) return;
+    senderList.innerHTML = '';
+    senderList.hidden = current.enrolled_senders.length === 0;
+    const chat = current.chat_address ?? current.chat_mailbox ?? '';
     if (current.enrolled_senders.length > 0) {
       const list = el('ul');
       for (const sender of current.enrolled_senders) {
@@ -679,8 +914,22 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
         }
         list.appendChild(item);
       }
-      section.appendChild(list);
+      senderList.appendChild(list);
     }
+  };
+
+  /** Step 8 — the addresses Recued does not read: each one's state, and
+   *  adding another. */
+  const renderEnrolment = (into: HTMLElement, current: MailChatDoorSettings): void => {
+    const section = el('section');
+    section.className = 'mcd-card';
+    section.setAttribute(MAIL_CHAT_DOOR_ENROL_ATTR, '');
+    section.appendChild(el('h3', 'Other sender addresses'));
+    section.appendChild(hint('Write from a mailbox Recued doesn’t read. Send a code from that address once so '
+      + 'Recued can verify it with your chat mailbox’s provider.'));
+    senderList = el('div');
+    section.appendChild(senderList);
+    renderSenders(current);
     const input = doc.createElement('input');
     input.type = 'email';
     input.className = 'rx-input';
@@ -695,42 +944,35 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     label.appendChild(el('span', 'Add an address'));
     label.appendChild(input);
     section.appendChild(label);
-    section.appendChild(button(busy ? 'Adding…' : 'Add', MAIL_CHAT_DOOR_ENROL_ADD_ATTR, () => { void enrol(input.value); }));
-    section.appendChild(hint('Its mail provider decides who can send as it: anyone it lets send as you, such as '
-      + 'others on a company mail server, could write to your chat.'));
+    section.appendChild(button(busy && operation === 'senders' ? 'Updating…' : 'Add',
+      MAIL_CHAT_DOOR_ENROL_ADD_ATTR, () => { void enrol(input.value); }));
+    if (operation === 'senders') renderError(section);
+    section.appendChild(hint('Anyone your provider allows to send as this address could write to your chat. '
+      + 'Only add addresses you control.'));
     into.appendChild(section);
   };
 
   const renderOn = (into: HTMLElement, current: MailChatDoorSettings, heading: HTMLElement): void => {
+    connection = el('section');
+    connection.className = 'mcd-card mcd-connection';
+    connection.setAttribute(MAIL_CHAT_DOOR_TEST_ATTR, '');
+    connection.setAttribute('tabindex', '-1');
+    connection.setAttribute('aria-label', 'Mailbox and email test');
+    into.appendChild(connection);
+    renderConnection(current);
+
+    const editors = el('div');
+    editors.className = 'mcd-editors';
+    into.appendChild(editors);
     const rulesCard = el('section');
     rulesCard.className = 'mcd-card mcd-rules';
-    rulesCard.appendChild(heading);
-    into.appendChild(rulesCard);
+    const ruleHeader = el('div');
+    ruleHeader.className = 'mcd-bar';
+    ruleHeader.appendChild(heading);
+    rulesCard.appendChild(ruleHeader);
+    editors.appendChild(rulesCard);
     const chat = current.chat_address ?? current.chat_mailbox ?? '';
-    // §8.18 — the chat mailbox is one of the owner's own: they write to themselves.
     const oneMailbox = isMailChatOneMailbox(current);
-    // Whoever can write to it: the owner's mailboxes, and the addresses added.
-    const owners = [
-      ...current.owner_mailboxes.map((slug) => (slug === current.chat_mailbox ? 'itself' : addressOf(slug))),
-      ...current.enrolled_senders.filter((sender) => sender.state === 'confirmed').map((sender) => sender.address),
-    ];
-    rulesCard.appendChild(el('p', oneMailbox && owners.length === 1
-      ? `Email chat is on. Write to yourself at ${chat}.`
-      : owners.length > 0
-        ? `Email chat is on. Write to ${chat} from ${owners.join(' or ')}.`
-        : `Email chat is on, from ${chat}, but no address can write to it yet: add one below, or turn it off and on `
-          + 'again to name one of your mailboxes.'));
-
-    if (current.paused_at !== null) {
-      const paused = el('div');
-      paused.setAttribute(MAIL_CHAT_DOOR_PAUSED_ATTR, '');
-      paused.appendChild(el('p',
-        `Paused since ${time(current.paused_at)}: more than ${MAIL_CHAT_BURST_MAX} of your emails reached the chat `
-        + 'mailbox within a minute, which a person writing does not do. Emails that arrive while it is paused are '
-        + 'not answered. A mail rule, a script or a mail app sending its outbox again can do this: stop it first.'));
-      paused.appendChild(button('Resume', MAIL_CHAT_DOOR_RESUME_ATTR, () => { void save({ resume: true }); }, 'primary'));
-      rulesCard.appendChild(paused);
-    }
 
     // The settings.
     const prefixOn = doc.createElement('input');
@@ -749,7 +991,15 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     prefix.setAttribute(MAIL_CHAT_DOOR_PREFIX_ATTR, '');
     prefix.setAttribute('aria-label', 'Subject prefix');
     editControls.set(MAIL_CHAT_DOOR_PREFIX_ATTR, prefix);
-    const keepPrefixDraft = (): void => { prefixDraft = { enabled: prefixOn.checked, text: prefix.value }; };
+    const markEditing = (): void => {
+      if (!rulesSaved) return;
+      rulesSaved = false;
+      saveButton.textContent = 'Save';
+    };
+    const keepPrefixDraft = (): void => {
+      markEditing();
+      prefixDraft = { enabled: prefixOn.checked, text: prefix.value };
+    };
     prefix.addEventListener('input', keepPrefixDraft);
     prefixOn.addEventListener('change', () => {
       keepPrefixDraft();
@@ -758,14 +1008,12 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     const prefixLabel = el('label');
     prefixLabel.className = 'rx-checkbox-row mcd-prefix-row';
     prefixLabel.appendChild(prefixOn);
-    prefixLabel.appendChild(el('span', ' Start a conversation only with a subject that begins with '));
-    prefixLabel.appendChild(prefix);
+    prefixLabel.appendChild(el('span', 'Require a subject prefix for new conversations'));
     rulesCard.appendChild(prefixLabel);
+    rulesCard.appendChild(prefix);
     rulesCard.appendChild(hint(oneMailbox
-      ? 'A reply in a conversation needs no prefix. You write to yourself, so the prefix stays on: without it, '
-        + 'every email you send yourself would start a conversation.'
-      : 'A reply in a conversation needs no prefix. Without one, any email you send the chat mailbox starts a '
-        + 'conversation, a forwarding rule’s too.'));
+      ? 'You write to yourself, so the prefix stays on. Replies in the same thread need no prefix.'
+      : 'Replies need no prefix. Turning this off lets any new email start a chat, including forwarded mail.'));
 
     const stale = doc.createElement('input');
     stale.type = 'number';
@@ -776,7 +1024,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     stale.setAttribute('max', String(MAIL_CHAT_STALE_AFTER_MINUTES_MAX));
     stale.setAttribute(MAIL_CHAT_DOOR_STALE_ATTR, '');
     editControls.set(MAIL_CHAT_DOOR_STALE_ATTR, stale);
-    stale.addEventListener('input', () => { staleDraft = stale.value; });
+    stale.addEventListener('input', () => { markEditing(); staleDraft = stale.value; });
     const staleLabel = el('label');
     staleLabel.className = 'mcd-stale-field';
     staleLabel.appendChild(el('span', 'An email is late after'));
@@ -786,11 +1034,12 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
     duration.appendChild(el('span', 'minutes'));
     staleLabel.appendChild(duration);
     rulesCard.appendChild(staleLabel);
-    rulesCard.appendChild(hint('Recued answers an email it reaches that late in one line, and does not act on it. '
-      + `Now ${durationWords(current.stale_after_minutes)}. This covers Recued being off, or its vault locked, `
-      + 'when you wrote.'));
+    rulesCard.appendChild(hint(`Now ${durationWords(current.stale_after_minutes)}. Recued sends a short reply `
+      + 'to late emails without acting on them, even after a restart.'));
 
-    const saveButton = button(busy ? 'Saving…' : 'Save', MAIL_CHAT_DOOR_SAVE_ATTR, () => {
+    const saveLabel = busy && operation === 'rules' ? 'Saving…' : rulesSaved ? 'Saved' : 'Save';
+    const saveButton = button(saveLabel, MAIL_CHAT_DOOR_SAVE_ATTR, () => {
+      operation = 'rules';
       keepPrefixDraft();
       staleDraft = stale.value;
       const minutes = Number(stale.value);
@@ -808,68 +1057,22 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
       }
       void save({ ask_prefix: withPrefix ? text : null, stale_after_minutes: minutes });
     });
-    rulesCard.appendChild(saveButton);
-    renderError(rulesCard);
+    saveButton.setAttribute('aria-label', 'Save conversation rules');
+    ruleHeader.appendChild(saveButton);
+    if (operation === 'rules') renderError(rulesCard);
 
-    if (enrolSupported) renderEnrolment(into, current, chat);
-
-    // The test round trip.
-    const section = el('section');
-    section.className = 'mcd-card';
-    section.setAttribute(MAIL_CHAT_DOOR_TEST_ATTR, '');
-    section.appendChild(el('h3', 'Test it'));
-    const subject = current.ask_prefix === null ? 'ping' : `${current.ask_prefix} ping`;
-    const instruction = el('p');
-    instruction.appendChild(el('span', oneMailbox && owners.length === 1
-      ? `Send an email to yourself, ${chat}, with the subject `
-      : `From ${owners.length > 0 ? owners.join(' or ') : 'your address'}, send an email to ${chat} with the subject `));
-    const subjectText = el('strong', subject);
-    subjectText.className = 'mcd-nowrap';
-    instruction.appendChild(subjectText);
-    instruction.appendChild(el('span', '. Recued answers it in the same thread.'));
-    section.appendChild(instruction);
-    const request = testRequest();
-    if (test === null) {
-      section.appendChild(button('Watch for my test email', MAIL_CHAT_DOOR_TEST_START_ATTR, () => { void startTest(); }));
-    } else if (request === null) {
-      section.appendChild(el('p', 'Waiting for your email…'));
-      if (now() - test.started >= MAIL_CHAT_DOOR_TEST_HINT_MS) {
-        section.appendChild(hint(current.ask_prefix === null
-          ? `Nothing has arrived yet. Check it went to ${chat}.`
-          : `Nothing has arrived yet. Check it went to ${chat}, and that its subject begins with “${current.ask_prefix}”.`));
-      }
-    } else {
-      const list = el('ol');
-      for (const step of testSteps(request)) {
-        const item = el('li', step);
-        item.setAttribute(MAIL_CHAT_DOOR_TEST_STEP_ATTR, '');
-        list.appendChild(item);
-      }
-      section.appendChild(list);
-      if (isSettled(request)) {
-        section.appendChild(button('Watch for another', MAIL_CHAT_DOOR_TEST_START_ATTR, () => { void startTest(); }));
-      }
-    }
-    into.appendChild(section);
-
-    // What arrived lately.
-    if (recent.length > 0) {
-      const recentCard = el('section');
-      recentCard.className = 'mcd-card';
-      const list = el('ul');
-      list.setAttribute(MAIL_CHAT_DOOR_RECENT_ATTR, '');
-      for (const item of recent) list.appendChild(el('li', recentWords(item)));
-      recentCard.appendChild(el('h3', 'Recent emails to the chat mailbox'));
-      recentCard.appendChild(list);
-      into.appendChild(recentCard);
-    }
+    if (enrolSupported) renderEnrolment(editors, current);
+    activity = el('section');
+    activity.className = 'mcd-card mcd-activity';
+    into.appendChild(activity);
+    renderActivity();
 
     const offCard = el('section');
     offCard.className = 'mcd-card mcd-turn-off';
     offCard.appendChild(el('h3', 'Turn off email chat'));
     into.appendChild(offCard);
-    offCard.appendChild(el('p', 'Recued’s answers stay in the chat mailbox’s Sent folder and in your inbox, at those '
-      + 'mail providers.'));
+    if (operation === 'off') renderError(offCard);
+    offCard.appendChild(hint('Previous replies stay in the chat mailbox’s Sent folder and in your inbox.'));
     if (!confirmingOff) {
       offCard.appendChild(button('Turn off email chat', MAIL_CHAT_DOOR_TURN_OFF_ATTR, () => {
         confirmingOff = true;
@@ -885,14 +1088,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
       actions.className = 'mcd-row';
       offCard.appendChild(actions);
       actions.appendChild(button('Turn off', MAIL_CHAT_DOOR_TURN_OFF_CONFIRM_ATTR, () => {
-        void save({ chat_mailbox: null }).then((saved) => {
-          if (!saved || disposed) return;
-          confirmingOff = false;
-          stopTest();
-          test = null;
-          recent = [];
-          render();
-        });
+        void save({ chat_mailbox: null });
       }, 'danger'));
       actions.appendChild(button('Keep it on', MAIL_CHAT_DOOR_KEEP_ON_ATTR, () => {
         confirmingOff = false;
@@ -920,6 +1116,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
       start: editing[1].selectionStart, end: editing[1].selectionEnd, direction: editing[1].selectionDirection,
     };
     editControls.clear();
+    connection = activity = senderList = null;
     retryNode = null;
     opts.host.innerHTML = '';
     opts.host.setAttribute(MAIL_CHAT_DOOR_PANEL_ATTR, '');
@@ -998,12 +1195,14 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
         if (next.chat_mailbox !== null) await loadRecent();
         if (disposed || version !== settingsVersion) return;
         state = 'ready';
+        rulesSaved = false;
         error = null;
         retryOffered = false;
         watchEnrolment();
       } catch (err) {
         if (disposed || version !== settingsVersion) return;
         state = 'error';
+        operation = 'rules';
         error = message(err);
         retryOffered = true;
       }
@@ -1040,7 +1239,7 @@ export const mountMailChatDoorPanel = (opts: MountMailChatDoorPanelOptions): Mai
       disposed = true;
       retryNode = null;
       editControls.clear();
-      stopTest();
+      watch.stop();
       stopEnrolWatch();
     },
   };

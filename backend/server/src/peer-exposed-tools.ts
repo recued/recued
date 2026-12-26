@@ -46,6 +46,7 @@ import {
 
 import { MCP_ACTION_STATUS_TOOL_NAME } from './mcp-action-store.js';
 import { KERNEL_MANIFESTS } from './kernel-manifests.js';
+import type { PackToolNames } from './raw-op-tool-catalog.js';
 import type { ContractGrantEntryStore } from './storage/contract-grant-entry-store.js';
 import type { ChatInboundTokenStore } from './storage/chat-inbound-token-store.js';
 
@@ -73,6 +74,10 @@ const EXPOSED_KERNEL_SLUGS: ReadonlySet<string> = new Set(KERNEL_MANIFESTS
 export interface PeerExposedToolsDeps {
   grantEntryStore?: Pick<ContractGrantEntryStore, 'listForContract'>;
   inboundTokenStore?: Pick<ChatInboundTokenStore, 'listTokens'>;
+  /** The tool names of an installed pack's action, by the id its switch is kept under (`toolNamesByDeclaredOp`). QuickBooks'
+   *  `recued-core/quickbooks-accounting.bill.search` is offered as `recued-core.accounting-quickbooks.bill.search`: the
+   *  row alone does not say so. */
+  packToolNames?: PackToolNames;
 }
 
 /** A `contract_grant` entry key is either a bare op id (`<publisher>.<pack>.<op>`
@@ -96,9 +101,12 @@ export const exposedToolNamesForPeerContract = (
 
   // Axis 1 — the contract's own grant rows. An entry key is an OP ID; the door
   // prefixes it to reach the wire name a peer actually sees.
-  for (const row of deps.grantEntryStore?.listForContract(contract_id) ?? []) {
+  const rows = deps.grantEntryStore?.listForContract(contract_id) ?? [];
+  const packToolNames = rows.length > 0 ? deps.packToolNames?.() : undefined;
+  for (const row of rows) {
     if (!row.granted || isCollectionEntry(row.entry_key)) continue;
     out.add(`${RAW_OP_TOOL_PREFIX}${row.entry_key}`);
+    for (const name of packToolNames?.get(row.entry_key) ?? []) out.add(name);
     // A kernel op grant is reached through its ingredient or static wire tool.
     const backing = kernelOpBackingSlug(row.entry_key);
     if (backing !== undefined && EXPOSED_KERNEL_SLUGS.has(backing)) out.add(`${MCP_INGREDIENT_TOOL_PREFIX}${backing}`);

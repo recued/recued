@@ -47,18 +47,34 @@ describe('formatResult', () => {
     expect(out).toContain('bad_step');
   });
 
+  it('leaves out a note, table, checklist or summary whose step was skipped, and still names a missing answer of an AI', () => {
+    const note = { type: 'text', data: 'All read.' };
+    const skipped = ['text', 'table', 'checklist', 'summary'].map((type) => ({ type, data: null, label: `Skipped ${type}` }));
+    expect(formatResult({ ...base, output: renderOutput([...skipped, note]) })).toBe(formatResult({ ...base, output: renderOutput([note]) }));
+    expect(formatResult({ ...base, output: renderOutput([{ type: 'ai_analysis', data: null, label: 'Advice' }]) })).toContain('Advice');
+  });
+
   it('renders summary section', () => {
     const out = formatResult({
       ...base,
       output: renderOutput([{
           type: 'summary',
-          data: { fields: [{ label: 'Risk Score', value: '72/100' }, { label: 'Stage', value: 'Negotiation' }] },
+          data: { fields: [{ label: 'Risk Score', value: '72/100' }, { label: 'Stage', value: 'Negotiation' }, { label: 'Pipeline', value: 48_500, format: 'currency' }, { label: 'Won', value: 950, format: 'currency', currency: 'EUR' }] },
         }]),
     });
+    expect(out).toContain('$48,500.00');
+    expect(out).toContain('€950.00');
     expect(out).toContain('Risk Score');
     expect(out).toContain('72/100');
     expect(out).toContain('Stage');
     expect(out).toContain('Negotiation');
+  });
+
+  it('⛔ prints a dash after a label whose value is empty', () => {
+    const fields = [{ label: 'Status', value: '' }, { label: 'Since', value: '', format: 'date' }, { label: 'Open', value: 0 }];
+    // eslint-disable-next-line no-control-regex
+    const out = formatResult({ ...base, output: renderOutput([{ type: 'summary', data: { fields } }]) }).replace(/\x1b\[\d+m/gu, '');
+    expect(out).toMatch(/Status +–\n +Since +—\n +Open +0/u);
   });
 
   it('renders checklist section', () => {
@@ -128,6 +144,26 @@ describe('formatResult', () => {
     expect(out).toContain('Alice');
     expect(out).toContain('Champion');
     expect(out).toContain('Bob');
+  });
+
+  it('uses the row or column currency for amounts and keeps other cells as they came', () => {
+    const out = formatResult({
+      ...base,
+      output: renderOutput([{ type: 'table', data: {
+        columns: [
+          { field: 'total', format: 'currency', currency: 'EUR', currency_field: 'order.code' },
+          { field: 'share', format: 'percent' },
+        ],
+        rows: [{ total: '1,240.11', order: { code: 'GBP' }, share: 0.5 }, { total: -18_250, share: 0.25 }],
+      } }]),
+    });
+    expect(out).toMatch(/£1,240\.11 +0\.5/);
+    expect(out).toMatch(/-€18,250\.00 +0\.25/);
+    const lines = out.replace(/\u001b\[\d+m/g, '').split('\n');
+    const endOf = (value: string): number => lines.find((line) => line.includes(value))!.indexOf(value) + value.length;
+    expect(endOf('total')).toBe(endOf('£1,240.11'));
+    expect(endOf('£1,240.11')).toBe(endOf('-€18,250.00'));
+    expect(endOf('0.5')).toBe(endOf('0.25'));
   });
 
   it('renders table action columns as inert recipe action descriptors', () => {
@@ -340,6 +376,40 @@ describe('formatResult', () => {
     expect(out).toContain('https://crm.example.com/deal/123');
     expect(out).toContain('Copy Summary');
     expect(out).toContain('Re-run');
+  });
+
+  const printed = (...sections: Array<Record<string, unknown>>): string =>
+    formatResult({ ...base, output: renderOutput(sections as unknown as RenderSection[]) }).replace(/\u001b\[\d+m/g, '');
+
+  it('writes a list and a record in words, as the owner’s page does', () => {
+    const out = printed(
+      { type: 'summary', data: { fields: [{ label: 'Notified', value: ['in_app', 'slack'] }, { label: 'Why', value: ['Too slow.', 'Too dear.'] }] } },
+      { type: 'text', data: { status: 'open', labels: ['bug'], plan: { name: 'Pro' } } },
+      { type: 'checklist', data: { items: [{ label: 'Reviewers', status: 'issue', detail: ['ana', 'tom'] }] } },
+      { type: 'summary', data: { message_id: 'm-1' } },
+    );
+    expect(out).toContain('  Notified  In-app, Slack\n  Why       • Too slow.\n            • Too dear.');
+    expect(out).toContain('  Status: open\n  Labels: bug\n  Plan name: Pro');
+    expect(out).toContain('Reviewers  ana, tom');
+    expect(out).toContain('  Message ID: m-1');
+    expect(out).not.toMatch(/[[{]"|in_app/);
+  });
+
+  it('prints the rows of a table that follows a record type under its columns, and no form', () => {
+    const out = printed(
+      { type: 'filter', data: { rows: [{ id: 'r-1' }] }, filter: {} },
+      { type: 'table', data: [{ id: 'r-1', amount: 5 }], record_columns: { entity: 'receipt', columns: [{ field: 'amount', label: 'Amount', kind: 'decimal' }] } },
+      { type: 'record_fields', data: { id: 'r-1' }, record_fields: { entity: 'receipt', fields: [{ key: 'due', label: 'Due', kind: 'date', present: false }, { key: 'paid', label: 'Paid', kind: 'boolean', present: true, value: true }] } },
+    );
+    expect(out).toContain('  Amount\n  ──────\n       5');
+    expect(out).toContain('  Due   Not set\n  Paid  yes');
+    expect(out).not.toContain('r-1');
+  });
+
+  it('⛔ names a picture instead of printing its bytes', () => {
+    const out = printed({ type: 'file_preview', label: 'The photo', data: { bytes_b64: 'QUJD', mime_type: 'image/jpeg', filename: 'beach.jpg' } });
+    expect(out).toContain('The photo:\n  beach.jpg (image/jpeg)');
+    expect(out).not.toContain('QUJD');
   });
 
   it('handles unknown block type gracefully', () => {

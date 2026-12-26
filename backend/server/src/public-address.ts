@@ -75,6 +75,7 @@ export type PublicHostnameRow = Pick<
   | 'cert_source'
   | 'cert_fingerprint'
   | 'cert_provisioning'
+  | 'program_port'
 >;
 
 export interface PublicHostnameSource {
@@ -463,13 +464,23 @@ export const createPublicAddressService = (
   let lastPublished: string | null = null;
   let probing: Promise<void> | null = null;
 
-  const configuredOrigin = (): string | null => resolvePublicBaseUrl(deps.configured());
+  /** `RECUED_PUBLIC_BASE_URL`, unless its name opens another program (D-425):
+   *  a link of ours there would show that program what the link carries. */
+  const configured = (): string | undefined => {
+    const raw = deps.configured()?.trim();
+    if (raw === undefined || !URL.canParse(raw)) return raw;
+    const name = normalizeHostname(new URL(raw).hostname);
+    return deps.hostnames.list().some((row) => row.hostname === name && row.program_port !== undefined)
+      ? undefined
+      : raw;
+  };
+  const configuredOrigin = (): string | null => resolvePublicBaseUrl(configured());
 
-  /** Every usable name, in registry order. */
+  /** Every name that is an address of Recued's, in registry order. */
   const candidates = (): Candidate[] => {
     const out: Candidate[] = [];
     for (const row of deps.hostnames.list()) {
-      if (!canBindHostname(row) || !holdsCertificate(row)) continue;
+      if (!canBindHostname(row) || !holdsCertificate(row) || row.program_port !== undefined) continue;
       const port = listenerPort(row);
       if (port === undefined) continue;
       const origin = originFor(row.hostname, port);
@@ -533,7 +544,7 @@ export const createPublicAddressService = (
 
   /** The configured address, if this use may be given it. */
   const configuredFor = (use: HostnameAddressUse): string | null => {
-    const raw = deps.configured()?.trim();
+    const raw = configured();
     if (raw === undefined || raw.length === 0) return null;
     if (use === 'reception') {
       const value = raw.replace(/\/+$/, '');
@@ -588,7 +599,7 @@ export const createPublicAddressService = (
     if (wanted === null) throw new AddressChoiceError(`'${hostname}' is not a hostname`);
     if (!addressChoices().some((choice) => choice.hostname === wanted)) {
       throw new AddressChoiceError(
-        `'${wanted}' cannot be used: it must be one of your names that is verified, switched on and has a certificate`,
+        `'${wanted}' cannot be used: it must be one of your names that is verified, switched on, has a certificate and opens Recued`,
       );
     }
     deps.store.setPin(use, { hostname: wanted, by: 'owner', at: now() });

@@ -92,7 +92,10 @@ export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined
   const ideas = options.off === true ? yoursInput(preferences, 'Milestone ideas', 'pursuit-milestone-ideas', '', changed, 'checkbox') : undefined;
   if (ideas) {
     ideas.checked = draft.milestone_ideas;
-    yoursNode(preferences, 'small', 'yours-muted', 'A season apart, your morning suggestions can offer a milestone to look into, such as an exam by a date. Untick it for none.');
+    // 2026-12-16 (D-342 §84 slice 3) — when, as the server's `milestoneDue` has it. 2026-12-24 (§101) — the next a season
+    //   after the last, taken or not: was "only once you set or take one".
+    yoursNode(preferences, 'small', 'yours-muted', 'After a few weeks of sessions, your morning suggestions can offer a milestone to look into, such as an '
+      + 'exam by a date. None comes while a milestone is on its path, and the next comes at least three months after the last. Untick it for none.');
   }
   const household = yoursInput(preferences, 'Shared with your household', 'pursuit-household', '', changed, 'checkbox'); household.checked = draft.household;
   const doc = host.ownerDocument;

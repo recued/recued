@@ -106,12 +106,8 @@ import {
   type ReceptionKindSection,
   type ReceptionPageModel,
 } from './spine.js';
-import {
-  ABUSE_INBOX_ERROR_COPY,
-  type AbuseInboxBlockedEntryModel,
-  type AbuseInboxRowModel,
-  type AbuseInboxSubviewModel,
-} from './abuse-inbox.js';
+import { ABUSE_INBOX_ERROR_COPY } from './abuse-inbox.js';
+import { currentAbuseVisit } from './abuse-investigation.js';
 import {
   attachIntakePreviewChooser,
   INTAKE_PREVIEW_REQUEST_TYPE_FIELD,
@@ -139,6 +135,7 @@ import type {
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { reconcileNativeField } from '../shell/reconcile-native-field.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
+import { createEndpointInventory, readInventoryPosition, renderInventoryFilters, type InventoryPosition } from './endpoint-inventory.js';
 import { RECEPTION_ENDPOINT_WORKSPACE_STYLES, RECEPTION_SCHEDULING_DESKTOP_MEDIA } from './endpoint-workspace-styles.js';
 import { receptionSectionAddress } from './navigation.js';
 
@@ -427,10 +424,11 @@ const renderStatusHeader = (
   // route (the D-158 ask inbox); it sits before Settings as the more
   // actionable "what's waiting on me" entry. N.9 — a count badge
   // ("N awaiting you") rides inside the link when `pendingAsksCount > 0`.
-  const links = `
-    <a class="reception-status-nav-link reception-compose-link" ${RECEPTION_COMPOSE_LINK_ATTR} data-action="reception-open-templates" href="#" role="button">+ New</a>
-    <a class="reception-status-nav-link" data-recued-approvals-link href="#approvals">Approvals${renderApprovalsCountBadge(pendingAsksCount)}</a>
-    <a class="reception-status-nav-link" data-recued-settings-link href="#settings">Settings</a>`;
+  const create = `<a class="reception-status-nav-link reception-compose-link" ${RECEPTION_COMPOSE_LINK_ATTR} data-action="reception-open-templates" href="#" role="button">+ New</a>`;
+  const mobileCreate = `<a class="reception-compose-fab" ${RECEPTION_COMPOSE_FAB_ATTR} data-action="reception-open-templates" href="#" role="button" aria-label="New endpoint" title="New endpoint">+</a>`;
+  const approvals = `<a class="reception-status-nav-link" data-recued-approvals-link href="#approvals">Approvals${renderApprovalsCountBadge(pendingAsksCount)}</a>`;
+  const settings = '<a class="reception-status-nav-link" data-recued-settings-link href="#settings">Settings</a>';
+  const links = create + approvals + settings;
   const refresh = button({ label: 'Refresh', size: 'xs', action: 'reception-refresh' });
   const emergency = button({ label: 'Emergency disable all', size: 'xs', variant: 'danger-text', action: 'reception-emergency-disable-all' });
   const status = badge({ label, tone: serving ? 'ok' : 'off' });
@@ -440,6 +438,21 @@ const renderStatusHeader = (
       ${renderSchedulingDisclosure('tools', 'Endpoint tools', `<div class="reception-scheduling-actions">${links}</div>`)}
     </div>
   </div>`;
+
+  if (resolveReceptionActiveView(state) === 'list') return `
+    <header class="endpoint-header">
+      <div class="endpoint-heading">
+        <h2 class="reception-status-title">Endpoints</h2>
+        ${status}${create}${mobileCreate}
+      </div>
+      <div class="endpoint-tools">
+        <div class="endpoint-utilities">${counts}${approvals}${refresh}</div>
+        <details data-inventory-menu="server">
+          <summary>Server</summary>
+          <div class="endpoint-options">${baseUrlBlock}${settings}${emergency}</div>
+        </details>
+      </div>
+    </header>`;
 
   return `
     <header class="reception-status-header">
@@ -452,7 +465,7 @@ const renderStatusHeader = (
         ${links}${refresh}${emergency}
       </div>
       ${baseUrlBlock}
-      <a class="reception-compose-fab" ${RECEPTION_COMPOSE_FAB_ATTR} data-action="reception-open-templates" href="#" role="button" aria-label="New endpoint" title="New endpoint">+</a>
+      ${mobileCreate}
     </header>
   `;
 };
@@ -470,7 +483,7 @@ const renderSafetyLabels = (row: ReceptionEndpointRow): string => {
       ${row.safety_labels
         .map(
           (lbl) =>
-            `<span class="reception-safety-label" title="${e(RECEPTION_SAFETY_LABEL_TOOLTIP[lbl.kind])}">${e(lbl.emoji)} ${e(lbl.text)}</span>`,
+            `<span class="reception-safety-label" title="${e(RECEPTION_SAFETY_LABEL_TOOLTIP[lbl.kind])}">${e(lbl.emoji)} ${e(lbl.kind === 'expires_in' ? row.expiry_label : lbl.text)}</span>`,
         )
         .join('')}
     </div>
@@ -522,126 +535,87 @@ const renderRowActions = (
       ],
     });
   }
-  const children: string[] = [];
+  const primary: string[] = [];
+  const more: string[] = [];
   const visitorShareAvailable = isReceptionEndpointKindAvailable(row.kind);
   if (row.status === 'active') {
-    children.push(button({ label: 'Disable', size: 'xs', action: 'reception-disable', data }));
     if (visitorShareAvailable) {
-      children.push(
-        button({
-          label: 'View as visitor',
-          size: 'xs',
-          action: 'reception-preview-as-visitor',
-          data,
-        }),
-        button({ label: 'Rotate token', size: 'xs', action: 'reception-rotate-token', data }),
-      );
+      primary.push(button({ label: 'View as visitor', size: 'xs', action: 'reception-preview-as-visitor', data }));
+      more.push(button({ label: 'Rotate token', size: 'xs', action: 'reception-rotate-token', data }));
     }
-    children.push(
-      button({ label: 'Extend', size: 'xs', action: 'reception-extend', data }),
-    );
+    more.push(button({ label: 'Extend', size: 'xs', action: 'reception-extend', data }));
   } else if (row.status === 'disabled') {
-    children.push(
-      button({ label: 'Enable', size: 'xs', variant: 'primary', action: 'reception-enable', data }),
-    );
+    primary.push(button({ label: 'Enable', size: 'xs', variant: 'primary', action: 'reception-enable', data }));
   } else if (row.status === 'expired') {
-    children.push(
-      button({ label: 'Extend', size: 'xs', variant: 'primary', action: 'reception-extend', data }),
-    );
+    primary.push(button({ label: 'Extend', size: 'xs', variant: 'primary', action: 'reception-extend', data }));
   }
-  // D-210 R-2 slice 4 — offered for every kind that has something to RUN the pair, derived
-  // from the same `RECEPTION_PAIR_CONSUMER` the rpc gate refuses on. A hand-kept list here
-  // would eventually offer a button that 409s, or hide one that works.
-  //
-  // The label was 'Checkout recipe' — D-200's vocabulary, and already stale for intake since
-  // D-207 3d·6d split the general pair out of the payment module: any statically-analyzable
-  // recipe may be paired (lead capture, triage, booking), and most pair nothing to buy.
+  primary.push(detailBtn);
+  if (row.status === 'active') {
+    primary.push(button({ label: 'Disable', size: 'xs', action: 'reception-disable', data }));
+  }
+  // A revoked link can still have a separately durable recipe pair.
   if (isReceptionPairableKind(row.kind)) {
-    children.push(
-      button({
-        label: 'Recipe',
-        size: 'xs',
-        action: 'reception-pair-intake-recipe',
-        data,
-      }),
-    );
+    more.push(button({ label: 'Recipe', size: 'xs', action: 'reception-pair-intake-recipe', data }));
   }
-  children.push(detailBtn);
   if (row.status !== 'revoked') {
-    children.push(
-      button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data }),
-    );
+    more.push(button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data }));
   }
-  return actionBar({ gap: 4, children });
+  const actions = actionBar({ gap: 4, children: primary });
+  if (!more.length) return actions;
+  return `<div class="endpoint-actions">
+    ${actions}
+    <details data-inventory-menu="row">
+      <summary>More</summary>
+      <div class="endpoint-options">${more.join('')}</div>
+    </details>
+  </div>`;
 };
 
-/** One endpoint row in a kind section. */
+/** Name, lifecycle and the safety labels stay visible with the actions they qualify. */
 const renderEndpointRow = (
   row: ReceptionEndpointRow,
+  kind: string,
   now: number,
   editPageGated: boolean,
 ): string => {
-  const name = row.is_singleton ? 'Reception page' : row.endpoint_id;
-  const lastAccessed =
-    row.last_accessed_at !== null
-      ? `Last access ${e(timeAgo(row.last_accessed_at, now))}`
-      : 'No access yet';
-  const revocation =
-    row.status === 'revoked' && row.revocation_reason
-      ? `<span class="reception-row-revocation">Revoked: ${e(row.revocation_reason)}</span>`
-      : '';
+  const name = row.display_name || (row.is_singleton ? 'Reception page' : row.endpoint_id);
+  const lastAccessed = row.last_accessed_at !== null ? `Last access ${timeAgo(row.last_accessed_at, now)}` : 'No access yet';
+  const expiry = row.expires_at === null ? `<span class="reception-row-meta">${e(row.expiry_label)}</span>` : '';
+  const revocation = row.status === 'revoked' && row.revocation_reason
+    ? `<span class="reception-row-revocation">Revoked: ${e(row.revocation_reason)}</span>` : '';
+  const identity = [
+    ...(!row.is_singleton || row.display_name ? [kind.charAt(0).toUpperCase() + kind.slice(1)] : []),
+    ...(row.display_name && !row.is_singleton ? [row.endpoint_id] : []),
+  ].map(e).join(' · ');
   return `
-    <div class="reception-row" ${dataAttrs({ 'endpoint-id': row.endpoint_id })}>
-      <div class="reception-row-head">
-        <span class="reception-row-name">${e(name)}</span>
-        ${badge({ label: statusLabel(row.status), tone: statusBadgeTone(row.status) })}
-        <span class="reception-row-meta">${e(row.expiry_label)}</span>
-        <span class="reception-row-meta">${row.audit_count} ${row.audit_count === 1 ? 'access' : 'accesses'}</span>
-        <span class="reception-row-meta">${e(lastAccessed)}</span>
+    <article class="reception-row" ${dataAttrs({ 'endpoint-id': row.endpoint_id, kind: row.kind, status: row.status })} aria-label="${e(name)}">
+      <div class="endpoint-identity">
+        <div class="reception-row-head">
+          <h3 class="reception-row-name">${e(name)}</h3>
+          ${badge({ label: statusLabel(row.status), tone: statusBadgeTone(row.status) })}
+        </div>
+        ${identity ? `<span class="reception-row-meta">${identity}</span>` : ''}
+        <span class="reception-row-meta">${row.audit_count} ${row.audit_count === 1 ? 'access' : 'accesses'} · ${e(lastAccessed)}</span>
+        ${revocation}
       </div>
-      ${renderSafetyLabels(row)}
-      ${revocation}
+      <div class="endpoint-safety">${renderSafetyLabels(row)}${expiry}</div>
       ${renderRowActions(row, editPageGated)}
-    </div>
-  `;
+    </article>`;
 };
 
-/** One per-kind list section. The `reception_page` create button (which
- *  shares the `reception-edit-page` action when `can_create` + no
- *  singleton row exists yet) is disabled while `editPageGated` is true,
- *  same gate the singleton row's "Edit page" button uses. */
-const renderKindSection = (
-  section: ReceptionKindSection,
-  now: number,
-  editPageGated: boolean,
-): string => {
-  const rows =
-    section.rows.length > 0
-      ? section.rows.map((r) => renderEndpointRow(r, now, editPageGated)).join('')
-      : emptyHint({ message: `No ${section.singular} endpoints yet.` });
-  const isSingletonCreate = section.kind === 'reception_page';
-  const createBtn = section.can_create
-    ? button({
-        label: section.create_label,
-        size: 'sm',
-        variant: 'primary',
-        action: isSingletonCreate ? 'reception-edit-page' : 'reception-new-endpoint',
-        data: { kind: section.kind },
-        ...(isSingletonCreate && editPageGated
-          ? { disabled: true, title: EDIT_PAGE_GATED_TOOLTIP }
-          : {}),
-      })
-    : '';
-  return `
-    <section class="reception-section" ${dataAttrs({ kind: section.kind })}>
-      <div class="reception-section-head">
-        <h3 class="reception-section-title">${e(section.section_label)}</h3>
-        ${createBtn}
-      </div>
-      <p class="reception-section-desc">${e(section.description)}</p>
-      <div class="reception-section-rows">${rows}</div>
-    </section>
-  `;
+/** Creation is scoped to available kinds, independent of the current filter results. */
+const renderKindCreate = (section: ReceptionKindSection, editPageGated: boolean): string => {
+  if (!section.can_create) return '';
+  const singleton = section.kind === 'reception_page';
+  return button({
+    label: section.create_label,
+    size: 'sm',
+    action: singleton ? 'reception-edit-page' : 'reception-new-endpoint',
+    data: { kind: section.kind },
+    ...(singleton && editPageGated
+      ? { disabled: true, title: EDIT_PAGE_GATED_TOOLTIP }
+      : { title: section.description }),
+  });
 };
 
 /** The § A.20.1 first-run CTA — surfaced when no endpoint is enabled. */
@@ -665,110 +639,31 @@ const renderFirstRunCta = (): string =>
   });
 
 // ════════════════════════════════════════════════════════════════
-// Abuse Inbox panel (inline within the list view)
-// ════════════════════════════════════════════════════════════════
-
-const renderAbuseInboxRow = (row: AbuseInboxRowModel): string => {
-  const data = { 'endpoint-id': row.endpoint_id, 'source-ip-hash': row.source_ip_hash };
-  const banBtn = row.ip_blocked
-    ? button({ label: 'Unban IP', size: 'xs', action: 'reception-unban-ip', data })
-    : button({ label: 'Ban IP', size: 'xs', variant: 'danger-text', action: 'reception-ban-ip', data });
-  const detailBtn = button({
-    label: 'Investigate',
-    size: 'xs',
-    action: 'reception-open-detail',
-    data: { 'endpoint-id': row.endpoint_id },
-  });
-  return `
-    <div class="reception-abuse-row">
-      <div class="reception-abuse-row-head">
-        <span class="reception-abuse-signal">${e(row.signal_label)}</span>
-        ${row.ip_blocked ? badge({ label: 'Banned', tone: 'off' }) : ''}
-        <span class="reception-row-meta">${row.event_count} ${row.event_count === 1 ? 'event' : 'events'}</span>
-        <span class="reception-row-meta">first ${e(row.first_seen_label)}</span>
-        <span class="reception-row-meta">last ${e(row.last_seen_label)}</span>
-      </div>
-      <p class="reception-abuse-desc">${e(row.signal_description)}</p>
-      <p class="reception-abuse-detail">
-        Endpoint <code class="reception-mono">${e(row.endpoint_id)}</code>
-        · source <code class="reception-mono">${e(row.source_ip_hash_prefix)}…</code>
-      </p>
-      <p class="reception-abuse-suggest">${e(row.suggested_action)}</p>
-      ${actionBar({ gap: 4, children: [detailBtn, banBtn] })}
-    </div>
-  `;
-};
-
-const renderAbuseInboxBlockedEntry = (entry: AbuseInboxBlockedEntryModel): string => {
-  const data = { 'endpoint-id': entry.endpoint_id, 'source-ip-hash': entry.source_ip_hash };
-  return `
-    <div class="reception-abuse-blocked-row">
-      <span class="reception-row-meta">
-        <code class="reception-mono">${e(entry.source_ip_hash_prefix)}…</code>
-        on <code class="reception-mono">${e(entry.endpoint_id)}</code>
-        · banned ${e(entry.blocked_at_label)}
-        ${entry.reason ? `· ${e(entry.reason)}` : ''}
-      </span>
-      ${button({ label: 'Unban IP', size: 'xs', action: 'reception-unban-ip', data })}
-    </div>
-  `;
-};
-
-/** Render the Abuse Inbox panel from its subview model. Exported so the
- *  R19 first-class Abuse section (`abuse-section.ts`) reuses the
- *  exact rendering (signal-cluster rows + the banned-IP block list +
- *  Refresh) the spine grew it as; the abuse section drives the same
- *  `reception-{open-abuse-inbox,ban-ip,unban-ip,open-detail}` actions
- *  through its own dispatcher. */
-export const renderAbuseInboxPanel = (inbox: AbuseInboxSubviewModel): string => {
-  const body = inbox.header.is_empty
-    ? emptyHint({ message: `No abuse signals in ${inbox.header.window_label.toLowerCase()}.` })
-    : inbox.rows.map(renderAbuseInboxRow).join('');
-  const blocked =
-    inbox.blocked_entries.length > 0
-      ? `
-        <div class="reception-abuse-blocked">
-          <h4 class="reception-subhead">Currently banned (${inbox.header.blocked_count})</h4>
-          ${inbox.blocked_entries.map(renderAbuseInboxBlockedEntry).join('')}
-        </div>
-      `
-      : '';
-  return panel({
-    title: 'Abuse Inbox',
-    body: `
-      <div class="reception-abuse-head">
-        <span class="reception-row-meta">${e(inbox.header.window_label)} · ${inbox.header.total_signals} ${inbox.header.total_signals === 1 ? 'cluster' : 'clusters'}</span>
-        ${button({ label: 'Refresh', size: 'xs', action: 'reception-open-abuse-inbox' })}
-      </div>
-      <p class="reception-abuse-threshold">${e(inbox.header.threshold_explanation)}</p>
-      <div class="reception-abuse-rows">${body}</div>
-      ${blocked}
-    `,
-  });
-};
-
-// ════════════════════════════════════════════════════════════════
 // Spine list view
 // ════════════════════════════════════════════════════════════════
 
 const renderListView = (
   page: ReceptionPageModel,
-  _state: ReceptionPageShellState,
   now: number,
   editPageGated: boolean,
 ): string => {
-  // R19 — the spine is the ENDPOINTS section only: first-run CTA + the
-  // per-kind endpoint sections. The Abuse Inbox graduated to its own
-  // first-class `#reception/abuse` section (`abuse-section.ts`),
-  // and the inline intake-form Templates panel was retired (the live
-  // "+ New" templates gallery is the modal `mountTemplatesBrowser`), so
-  // both left the spine.
   const firstRun = page.is_first_run ? renderFirstRunCta() : '';
-  const sections = page.sections.map((s) => renderKindSection(s, now, editPageGated)).join('');
+  const rows = page.sections.flatMap(section => section.rows.map(row =>
+    renderEndpointRow(row, section.singular, now, editPageGated)));
+  const create = page.sections.map(section => {
+    const control = renderKindCreate(section, editPageGated);
+    return rows.length || !control ? control : `<div>${control}<p class="reception-section-desc">${e(section.description)}</p></div>`;
+  }).join('');
   return `
+    ${rows.length ? `<div data-endpoint-inventory>
+      ${renderInventoryFilters(page)}
+      <div class="reception-sections">${rows.join('')}</div>
+    </div>` : ''}
     ${firstRun}
-    <div class="reception-sections">${sections}</div>
-  `;
+    ${create ? `<section class="endpoint-create">
+      <h3>Create by type</h3>
+      <div class="endpoint-create-options">${create}</div>
+    </section>` : ''}`;
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -940,7 +835,7 @@ const renderBookingAvailability = (
   </div>`;
 };
 
-const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, state: ReceptionPageShellState, schedulingStatus?: string): string => {
+const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, state: ReceptionPageShellState, schedulingStatus?: string, fromAbuse = false): string => {
   const row = detail.row;
   const pkt = detail.packet_declaration;
   const schedulingDesktop = schedulingStatus !== undefined;
@@ -986,7 +881,7 @@ const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, sta
   const intake = row.kind === 'scheduling_link' && row.status !== 'revoked' && state.booking_intake_forms
     ? renderBookingIntakeSetting(detail, state.booking_intake_forms, state.loading, schedulingDesktop) : '';
   const meta = `<div class="reception-detail-meta">
-    <span class="reception-row-meta">${e(row.expiry_label)}</span>
+    ${row.expires_at === null ? `<span class="reception-row-meta">${e(row.expiry_label)}</span>` : ''}
     <span class="reception-row-meta">Created ${e(timeAgo(row.created_at, now))}</span>
     <span class="reception-row-meta">${row.audit_count} ${row.audit_count === 1 ? 'access' : 'accesses'}</span>
     <span class="reception-row-meta">${detail.distinct_source_ip_count} distinct ${detail.distinct_source_ip_count === 1 ? 'source IP' : 'source IPs'}</span>
@@ -1004,12 +899,13 @@ const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, sta
     ${renderShareCards(detail, schedulingDesktop)}
   </div>`;
   const safety = renderSafetyLabels(row);
-  const name = schedulingDesktop && typeof detail.metadata.display_name === 'string' ? detail.metadata.display_name.trim() : '';
-  const title = row.is_singleton ? 'Reception page' : name || row.endpoint_id;
+  const title = row.is_singleton ? 'Reception page' : schedulingDesktop && row.display_name ? row.display_name : row.endpoint_id;
+  const displayName = row.display_name && title !== row.display_name
+    ? `<span class="reception-row-meta">${e(row.display_name)}</span>` : '';
   return `
     <div class="reception-detail${schedulingDesktop ? ' reception-scheduling-detail' : ''}" ${dataAttrs({ 'detail-endpoint-id': row.endpoint_id })}>
       <div class="reception-detail-head">
-        ${button({ label: '← Back to Reception', size: 'xs', action: 'reception-close-detail' })}
+        ${button({ label: fromAbuse ? '← Back to Abuse' : '← Back to Reception', size: 'xs', action: 'reception-close-detail' })}
         <h3 class="reception-detail-title" tabindex="-1">${e(title)}</h3>
         ${badge({ label: statusLabel(row.status), tone: statusBadgeTone(row.status) })}
         ${schedulingDesktop ? visitor : ''}
@@ -1024,7 +920,7 @@ const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, sta
           ${availability}
           <div class="reception-scheduling-intake-share">${intake}${share}</div>
         </div>`
-        : safety + meta + (row.is_singleton ? '' : actions)}
+        : displayName + safety + meta + (row.is_singleton ? '' : actions)}
       ${row.kind === 'intake_form' && row.status !== 'revoked' ? `
         <div class="reception-detail-section">
           <a href="${e(intakeReplySettingsHref(row.endpoint_id))}">Reply deadline</a>
@@ -1155,6 +1051,8 @@ export const renderViewAsVisitorView = (vav: ViewAsVisitorModel, closeAction = '
 
 /** Render options for `renderReceptionPage`. */
 export interface RenderReceptionPageOptions {
+  /** Only a detail entered from this shell's Abuse view returns there. */
+  investigation?: string;
   /** Use the scheduling-link workspace on wide, fine-pointer desktops. */
   schedulingDesktop?: boolean;
   /** When true, the singleton's "Edit page" button + the section's
@@ -1207,9 +1105,19 @@ export const renderReceptionPage = (
     body = renderViewAsVisitorView(state.view_as_visitor);
   } else if (view === 'detail' && state.detail !== null) {
     body = renderDetailView(state.detail, now, state,
-      schedulingDesktop ? renderStatusHeader(state, pendingAsksCount, true) : undefined);
+      schedulingDesktop ? renderStatusHeader(state, pendingAsksCount, true) : undefined,
+      opts.investigation === state.detail.row.endpoint_id);
+  } else if (opts.investigation) {
+    // A stale signal can refer to an endpoint that no longer exists. Keep
+    // the way back available while loading, after a failure and on removal.
+    const message = state.loading ? 'Loading endpoint…'
+      : state.last_error ? 'Could not load this endpoint. Refresh to try again.' : 'This endpoint is no longer available.';
+    body = `<div class="reception-detail-head">
+      ${button({ label: '← Back to Abuse', size: 'xs', action: 'reception-close-detail' })}
+      <p role="status">${message}</p>
+    </div>`;
   } else if (view === 'list' && state.page !== null) {
-    body = renderListView(state.page, state, now, editPageGated);
+    body = renderListView(state.page, now, editPageGated);
   } else {
     body = panel({
       tone: 'info',
@@ -1316,11 +1224,6 @@ const defaultSelectValue = (select: HTMLSelectElement): string =>
   Array.from(select.options).find(option => option.defaultSelected)?.value ?? select.options[0]?.value ?? '';
 const inventoryHash = receptionSectionAddress('endpoints').hash;
 
-interface SchedulingInventoryPosition {
-  id: string;
-  scrollTop: number;
-}
-
 /** Mount the Reception page into a host element — the `mountServerPill`
  *  shape. Subscribes to the shell, re-renders on every state change, and
  *  installs a delegated `data-action` dispatcher: the mount-native
@@ -1346,12 +1249,13 @@ export const mountReceptionPage = (
   const schedulingDesktop = doc?.defaultView?.matchMedia?.(RECEPTION_SCHEDULING_DESKTOP_MEDIA);
   const view = doc?.defaultView;
   const pageScroller = () => host.closest?.('[data-recued-webclient-content]') ?? doc?.scrollingElement ?? null;
-  let detailFocus: { id: string; current: () => boolean } | null = null;
-  let inventoryReturn: (SchedulingInventoryPosition & { opened: boolean }) | null = null;
-  const savedPosition = view?.location?.hash === inventoryHash
-    ? view.history?.state?.recuedSchedulingInventory as Partial<SchedulingInventoryPosition> | undefined : undefined;
-  let browserReturn = typeof savedPosition?.id === 'string' && typeof savedPosition.scrollTop === 'number'
-    && Number.isFinite(savedPosition.scrollTop) ? { id: savedPosition.id, scrollTop: savedPosition.scrollTop } : null;
+  const investigation = currentAbuseVisit(shell, view, 'detail');
+  let detailFocus: { id: string; current: () => boolean } | null = investigation
+    ? { id: investigation.endpointId, current: focusOwner?.capture() ?? (() => false) } : null;
+  let inventoryReturn: (InventoryPosition & { opened: boolean }) | null = null;
+  let browserReturn = view?.location?.hash === inventoryHash
+    ? readInventoryPosition(view.history?.state?.recuedEndpointInventory) : null;
+  const inventory = createEndpointInventory(host, browserReturn);
   let renderedDetailId: string | undefined;
   const schedulingDisclosures = new Map<string, boolean>();
   const schedulingChoices = new Map<string, { value: string; saved: string }>();
@@ -1363,12 +1267,19 @@ export const mountReceptionPage = (
   let waitlistEditor: { endpointId: string; abort: AbortController } | null = null;
   const findAction = (action: string, endpointId?: string): HTMLElement | undefined =>
     Array.from(host.querySelectorAll?.<HTMLElement>('[data-action]') ?? []).find(el =>
-      el.dataset.action === action && el.dataset.endpointId === endpointId && !el.matches(':disabled'));
+      el.dataset.action === action && el.dataset.endpointId === endpointId && !el.matches(':disabled')
+      && !el.closest('[hidden], details:not([open])'));
 
-  const restoreInventory = (origin: SchedulingInventoryPosition, focus: boolean): void => {
+  const inventoryFallback = () =>
+    host.querySelector?.<HTMLElement>('[data-inventory-field="query"]') ?? findAction('reception-refresh');
+
+  const restoreInventory = (origin: InventoryPosition): void => {
     const scroller = pageScroller();
     if (scroller) scroller.scrollTop = origin.scrollTop;
-    if (focus) findAction('reception-open-detail', origin.id)?.focus({ preventScroll: true });
+    // The row can have moved, disappeared, or stopped matching a status filter.
+    const target = findAction('reception-open-detail', origin.id) ?? inventoryFallback();
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const restorePreviewOrigin = (origin: VisitorPreviewOrigin): void => {
@@ -1412,10 +1323,12 @@ export const mountReceptionPage = (
       editPageGated: gateEditPage(),
       pendingAsksCount: resolvePendingAsksCount(),
       schedulingDesktop: schedulingDesktop?.matches,
+      ...(investigation ? { investigation: investigation.endpointId } : {}),
     });
     if (html === lastHtml) return;
     const active = doc?.activeElement as HTMLElement | null;
     const focused = active && host.contains(active) ? active : null;
+    const restoreFilters = inventory.preserve(focused);
     const previous = focused ? { action: focused.dataset.action, id: focused.dataset.endpointId } : null;
     const endpointId = state.detail?.row.endpoint_id;
     const sameDetail = endpointId !== undefined && endpointId === renderedDetailId;
@@ -1448,6 +1361,7 @@ export const mountReceptionPage = (
     renderedPreview = preview;
     renderedDetailId = endpointId;
     lastHtml = html;
+    restoreFilters();
     for (const disclosure of host.querySelectorAll?.<HTMLDetailsElement>(schedulingDisclosureSelector) ?? []) {
       disclosure.open = schedulingDisclosures.get(disclosure.dataset.receptionSchedulingDisclosure!) === true;
     }
@@ -1478,29 +1392,46 @@ export const mountReceptionPage = (
       (host.querySelector?.<HTMLElement>(`select[${focusedChoice}]`) ?? heading)?.focus({ preventScroll: true });
     }
     if (inventoryReturn && endpointId === inventoryReturn.id) inventoryReturn.opened = true;
+    const focusInPage = focused || !active || active === doc?.body || active === pageScroller();
     if (inventoryReturn?.opened && state.detail_endpoint_id === null && endpointId === undefined) {
       const origin = inventoryReturn;
       inventoryReturn = null;
-      restoreInventory(origin, !!focused || !active || active === doc?.body);
+      // WebKit can leave focus on the scrolling main when Back was tapped.
+      if (focusInPage) restoreInventory(origin);
     }
-    if (browserReturn && state.detail_endpoint_id === null && endpointId === undefined
-      && findAction('reception-open-detail', browserReturn.id)) {
+    if (browserReturn && state.detail_endpoint_id === null && state.page && !state.loading && !preview) {
       const origin = browserReturn;
       const ownsFocus = focusOwner?.capture();
       browserReturn = null;
       // The route host is attached after its initial render on browser Back.
       view?.requestAnimationFrame?.(() => {
-        if (!disposed && view.location.hash === inventoryHash) restoreInventory(origin, ownsFocus?.() === true);
+        if (!disposed && view.location.hash === inventoryHash && focusInPage && ownsFocus?.()) restoreInventory(origin);
       });
+    }
+    if (detailFocus && investigation && !state.loading && !state.detail && host.isConnected) {
+      if (detailFocus.current()) {
+        const back = findAction('reception-close-detail');
+        back?.focus({ preventScroll: true });
+        back?.scrollIntoView({ block: 'center' });
+      }
+      detailFocus = null;
+    }
+    if (detailFocus && !investigation && !state.loading && !state.detail && state.last_error) {
+      if (detailFocus.current()) {
+        findAction('reception-refresh')?.focus({ preventScroll: true });
+        host.querySelector?.('[role="alert"]')?.scrollIntoView({ block: 'center' });
+      }
+      detailFocus = null;
     }
     if (detailFocus && state.detail?.row.endpoint_id === detailFocus.id) {
       const requested = detailFocus; detailFocus = null;
       if (requested.current()) {
-        if (schedulingDesktop?.matches && state.detail.row.kind === 'scheduling_link') {
-          const scroller = pageScroller();
-          if (scroller) scroller.scrollTop = 0;
-        }
+        const scroller = pageScroller();
+        if (scroller) scroller.scrollTop = 0;
         heading?.focus({ preventScroll: true });
+        if (heading && scroller && heading.getBoundingClientRect().bottom > scroller.getBoundingClientRect().bottom) {
+          heading.closest('.reception-detail')?.scrollIntoView({ block: 'start' });
+        }
       }
     }
     if (revealPreview) {
@@ -1520,7 +1451,11 @@ export const mountReceptionPage = (
     if (shell.getState().loading) return;
     const current = focusOwner?.capture();
     swallow(work().finally(() => {
-      if (!disposed && current?.()) (findAction(action, endpointId) ?? findAction(counterpart ?? 'reception-refresh', endpointId) ?? findAction('reception-refresh'))?.focus({ preventScroll: true });
+      if (disposed || !current?.()) return;
+      const target = findAction(action, endpointId) ?? (counterpart ? findAction(counterpart, endpointId) : undefined)
+        ?? inventoryFallback();
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView?.({ block: 'nearest' });
     }));
   };
   const forward = (action: ReceptionPageAction) => (dataset: DOMStringMap): void => {
@@ -1530,20 +1465,18 @@ export const mountReceptionPage = (
   const handlers = {
     'reception-refresh': () => runAction(() => {
       const state = shell.getState();
-      const id = state.detail_endpoint_id ?? state.detail?.row.endpoint_id;
+      const id = state.detail_endpoint_id ?? state.detail?.row.endpoint_id ?? investigation?.endpointId;
+      if (id && !state.detail) detailFocus = { id, current: focusOwner?.capture() ?? (() => false) };
       return id ? shell.openDetail(id) : shell.loadPage();
     }, 'reception-refresh'),
     'reception-open-detail': (d: DOMStringMap) => {
       if (!d.endpointId) return;
       if (previewOrigin !== null) closeVisitorPreview();
-      const fromDesktopSchedulingRow = schedulingDesktop?.matches && shell.getState().page?.sections.some(section =>
-        section.kind === 'scheduling_link' && section.rows.some(row => row.endpoint_id === d.endpointId));
-      inventoryReturn = fromDesktopSchedulingRow
-        ? { id: d.endpointId, scrollTop: pageScroller()?.scrollTop ?? 0, opened: false } : null;
-      if (inventoryReturn && view?.location?.hash === inventoryHash && view.history) {
-        const { id, scrollTop } = inventoryReturn;
+      const position = inventory.position(d.endpointId, pageScroller()?.scrollTop ?? 0);
+      inventoryReturn = { ...position, opened: false };
+      if (view?.location?.hash === inventoryHash && view.history) {
         try {
-          view.history.replaceState({ ...view.history.state, recuedSchedulingInventory: { id, scrollTop } }, '');
+          view.history.replaceState({ ...view.history.state, recuedEndpointInventory: position }, '');
         } catch { /* Embedded browsers can deny History writes. */ }
       }
       detailFocus = { id: d.endpointId, current: focusOwner?.capture() ?? (() => false) };
@@ -1557,18 +1490,23 @@ export const mountReceptionPage = (
       swallow(shell.openDetail(d.endpointId));
     },
     'reception-close-detail': () => {
+      if (view && investigation && currentAbuseVisit(shell, view, 'detail') === investigation) {
+        view.history.back();
+        return;
+      }
       const id = shell.getState().detail?.row.endpoint_id;
+      const fromList = inventoryReturn?.opened;
       if (previewOrigin !== null) closeVisitorPreview();
       detailFocus = null;
       // R19 Slice 4 — routed detail: navigate back to the endpoints list.
       // Falls back to the in-place close when no navigator is wired.
-      if (opts.onExitDetail !== undefined) {
-        opts.onExitDetail();
-        findAction('reception-open-detail', id)?.focus({ preventScroll: true });
-        return;
+      if (opts.onExitDetail) opts.onExitDetail();
+      else shell.closeDetail();
+      if (!fromList) {
+        const target = findAction('reception-open-detail', id) ?? inventoryFallback();
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView?.({ block: 'nearest' });
       }
-      shell.closeDetail();
-      findAction('reception-open-detail', id)?.focus({ preventScroll: true });
     },
     'reception-enable': (d: DOMStringMap) => {
       if (d.endpointId) runAction(() => shell.enableEndpoint(d.endpointId!), 'reception-enable', d.endpointId, 'reception-disable');
@@ -1939,71 +1877,12 @@ export const RECEPTION_PAGE_STYLES = `
   flex-direction: column;
   gap: 16px;
 }
-.reception-sections {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.reception-section {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 17px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.035);
-}
-.reception-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.reception-section-title {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  color: var(--fg);
-  margin: 0;
-}
 .reception-section-desc {
   max-width: 72ch;
   font-size: 13px;
   line-height: 1.5;
   color: var(--fg-muted);
   margin: 0;
-}
-.reception-section-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.reception-row {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 13px 14px;
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  background: var(--surface-sunk);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-.reception-row:hover {
-  border-color: var(--border-strong, var(--border));
-  box-shadow: 0 4px 14px rgba(24, 24, 27, 0.045);
-}
-.reception-row-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.reception-row-name {
-  font-size: 13px;
-  font-weight: 650;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  color: var(--fg);
 }
 .reception-row-meta {
   font-size: 12px;
@@ -2026,10 +1905,6 @@ export const RECEPTION_PAGE_STYLES = `
   border-radius: 999px;
   background: var(--surface);
   cursor: help;
-}
-.reception-row > .rx-action-bar {
-  padding-top: 9px;
-  border-top: 1px solid var(--border);
 }
 .reception-mono {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -2060,61 +1935,12 @@ export const RECEPTION_PAGE_STYLES = `
   color: var(--fg);
   margin: 12px 0 6px;
 }
-.reception-abuse-head,
 .reception-templates-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
-}
-.reception-abuse-threshold {
-  font-size: 12px;
-  color: var(--fg-muted);
-  margin: 0 0 8px;
-}
-.reception-abuse-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.reception-abuse-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 12px 13px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-sunk);
-}
-.reception-abuse-row-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.reception-abuse-signal {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.reception-abuse-desc,
-.reception-abuse-detail,
-.reception-abuse-suggest {
-  font-size: 12px;
-  color: var(--fg-muted);
-  margin: 0;
-}
-.reception-abuse-suggest { color: var(--fg); }
-.reception-abuse-blocked {
-  margin-top: 10px;
-}
-.reception-abuse-blocked-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 0;
 }
 .reception-templates-grid {
   display: flex;
@@ -2262,11 +2088,6 @@ export const RECEPTION_PAGE_STYLES = `
   .reception-status-header { padding: 16px 14px; border-radius: 12px; }
   .reception-status-spacer { display: none; }
   .reception-status-url { width: 100%; }
-  .reception-section { padding: 14px; border-radius: 12px; }
-  .reception-section-head { align-items: flex-start; }
-  .reception-section-head .rx-btn { flex-shrink: 0; }
-  .reception-row { padding: 12px; }
-  .reception-row > .rx-action-bar .rx-btn { flex: 1 1 auto; }
   .reception-detail-meta { gap: 7px; }
   .reception-vav-frame { height: 300px; }
 }

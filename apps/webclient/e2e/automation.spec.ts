@@ -167,9 +167,20 @@ test('Dish groups: what one workflow follows, the triggers\' or the owner\'s cho
     const fixture = (window as unknown as { __dishGroupFixture: NonNullable<Window['__connectionsFixture']> }).__dishGroupFixture;
     window.__connectionsFixture = (method, args) => fixture(method, args);
   });
-  await page.goto(`${HARNESS_URL}?automation=dishes#automation/dishes`);
+  await page.goto(`${HARNESS_URL}?automation=dishes&hold_rpc=triggers.list#automation/dishes`);
   const open = page.getByRole('button', { name: 'Dish groups', exact: true });
-  await open.click();
+  // The list can finish loading between pressing the button and lifting a finger.
+  await open.hover();
+  await page.mouse.down();
+  try {
+    // The button can appear before the server has a response to release.
+    // Keep the pointer down until exactly one response has reached the page.
+    const released = await page.waitForFunction(() => window.__app.releaseRpcResponses!('triggers.list'));
+    expect(await released.jsonValue()).toBe(1);
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  } finally {
+    await page.mouse.up();
+  }
   const dialog = page.getByRole('dialog', { name: 'Dish groups', exact: true });
   const choice = dialog.getByRole('region', { name: 'Workflow' }).getByLabel('What one workflow follows');
   // Both choices named, and what holds without one: "Record the bill" starts on a record's event.
@@ -858,21 +869,33 @@ test('a recurring schedule saves its daily AI call limit and links to the stoppe
   await expect(page).toHaveURL(/#logs\/budget-stopped-run$/);
 });
 
-const openTriggerWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' | 'refused'): Promise<void> => {
+const openTriggerWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' | 'refused' | 'phone'): Promise<void> => {
   await page.addInitScript((scenario) => {
     const now = Date.UTC(2026, 10, 24, 12);
+    const dishes: Dish[] = ['North desk', 'South desk'].map((name, index) => ({
+      name, dish_id: `dsh_${index}`, recipe_id: 'daily-brief', publisher_id: 'recued-core',
+      created_at: now, is_default: index === 0, config_overlay: {}, enabled: true,
+    }));
+    let dishUnavailable = scenario === 'phone';
     let triggers: EventTrigger[] = Array.from({ length: scenario === 'review' ? 32 : 2 }, (_, index) => ({
       trigger_id: `desk-trigger-${index + 1}`,
-      recipe_id: index === 1 && scenario !== 'review' ? 'autorun-live-1' : 'daily-brief',
+      recipe_id: 'daily-brief',
+      dish_id: scenario === 'review' ? undefined : dishes[index]!.dish_id,
       publisher_id: 'recued-core',
-      pattern: `data.mail.mailbox-${index + 1}.created`,
+      pattern: scenario === 'review' ? `data.mail.mailbox-${index + 1}.created` : 'data.mail.**.created',
       enabled: scenario !== 'review' || index === 31,
       created_at: now - 86_400_000,
       last_fired_at: now - index * 3_600_000,
-      last_error: scenario === 'review' && index !== 31 ? `Last dispatch for mailbox ${index + 1} failed.` : null,
-      origin: index === 30 ? 'recipe' : 'user',
+      last_error: scenario === 'review' && index !== 31 ? `Last dispatch for mailbox ${index + 1} failed.`
+        : scenario === 'phone' && index === 1 ? 'Mailbox unavailable' : null,
+      origin: scenario === 'phone' || index === 30 ? 'recipe' : 'user',
     }));
     Object.assign(window, { __connectionsFixture: async (method: string, args: { trigger_id?: string; enabled?: boolean }) => {
+      if (method === 'dishes.list') {
+        if (!dishUnavailable) return { result: { dishes } };
+        dishUnavailable = false;
+        return { error: { code: 'UNAVAILABLE', message: 'Dish read failed.' } };
+      }
       if (method === 'triggers.list') return { result: { triggers } };
       if (method !== 'triggers.update') return undefined;
       const original = triggers.find(row => row.trigger_id === args.trigger_id);
@@ -885,10 +908,58 @@ const openTriggerWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' 
       return { result: { trigger } };
     } });
   }, mode);
-  const address = mode === 'review' ? '#automation/all' : '&hold_rpc=triggers.update#automation/triggers';
+  const address = mode === 'review' ? '#automation/all'
+    : mode === 'phone' ? '#automation/triggers' : '&hold_rpc=triggers.update#automation/triggers';
   await page.goto(`${HARNESS_URL}?automation=rules${address}`);
   await page.waitForFunction(() => window.__app?.ready === true);
 };
+
+test('Triggers recovers dish names and keeps a manual pause with its last error on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await openTriggerWorkspaceFixture(page, 'phone');
+  const action = (name: RegExp) => page.getByRole('button', { name });
+  const status = page.locator(`[${AUTOMATION_STATUS_FILTER}]`);
+  const origin = page.locator(`[${AUTOMATION_ORIGIN_FILTER}]`);
+  const north = action(/^Details North desk/);
+  const south = action(/^Details South desk/);
+  await expect(action(/^Details Dish unavailable/)).toHaveCount(2);
+  await page.getByRole('alert').getByRole('button', { name: 'Retry' }).press('Enter');
+  await expect(north).toBeInViewport({ ratio: 1 });
+  await expect(south).toBeAttached();
+  await expect(action(/^Remove /)).toHaveCount(0);
+  await origin.selectOption('recipe');
+  await south.focus();
+  const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(el => el.scrollTop);
+  const position = await scroll();
+  expect(position).toBeGreaterThan(0);
+  await south.press('Enter');
+  const heading = page.getByRole('heading', { name: /South desk/ });
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect.poll(scroll).toBe(0);
+  await page.goBack();
+  await expect(south).toBeFocused();
+  await expect.poll(scroll).toBe(position);
+  await expect(origin).toHaveValue('recipe');
+  await south.press('Enter');
+  await action(/^Pause South desk/).press('Enter');
+  await expect(action(/^Resume South desk/)).toBeFocused();
+  await expect(page.getByText(/Mailbox unavailable/)).toBeVisible();
+  await page.getByRole('button', { name: 'Back to Triggers' }).click();
+  await expect(south).toBeFocused();
+  await expect(action(/^Pause North desk/)).toBeVisible();
+  for (const label of ['Off', 'With errors']) {
+    await status.selectOption({ label });
+    await expect(south).toBeVisible();
+    await expect(north).toHaveCount(0);
+    await expect(action(/^Resume South desk/)).toBeVisible();
+  }
+  await origin.selectOption('user');
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(page.getByRole('heading', { name: 'Triggers', exact: true })).toBeFocused();
+  await expect(north).toBeVisible();
+  await expect(south).toBeVisible();
+});
 
 test('Automation desktop trigger review restores the filters, scroll and last row on Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -916,7 +987,7 @@ test('Automation desktop trigger review restores the filters, scroll and last ro
   const inspector = workspace.getByRole('region', { name: 'Trigger details', exact: true });
   await expect(inspector.getByRole('heading', { name: 'What starts it' })).toBeVisible();
   await expect(inspector.getByRole('region', { name: 'What starts it' })).toContainText('Last dispatch for mailbox 25 failed.');
-  await expect(inspector.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+  await expect(inspector.getByRole('button', { name: /^Resume / })).toBeVisible();
   await inspector.getByText('Matching rules', { exact: true }).click();
   await expect(inspector.getByText('data.mail.mailbox-25.created', { exact: true })).toBeVisible();
   await expect(selected).toHaveAttribute('aria-current', 'true');
@@ -961,16 +1032,20 @@ for (const result of ['saved', 'refused'] as const) {
     const inspector = workspace.getByRole('region', { name: 'Trigger details', exact: true });
     const heading = inspector.locator('[data-recued-automation-detail-heading]');
     await paused.getByRole('button').click();
-    const pause = inspector.getByRole('button', { name: 'Pause', exact: true });
+    await expect(paused.getByRole('button')).toHaveAccessibleName(/North desk/);
+    await expect(other).toHaveAccessibleName(/South desk/);
+    const pause = inspector.getByRole('button', { name: /^Pause North desk/ });
     await pause.press('Enter');
-    const pending = inspector.getByRole('button', { name: 'Pausing…', exact: true });
+    const pending = inspector.getByRole('button', { name: /^Pausing… / });
     await expect(pending).toHaveAttribute('aria-busy', 'true');
     await pending.dispatchEvent('click');
     await other.click();
     await expect(other).toHaveAttribute('aria-current', 'true');
     await expect(heading).toBeFocused();
     await expect(paused).toContainText('Pausing…');
-    await expect(pause).not.toHaveAttribute('aria-busy');
+    const otherPause = inspector.getByRole('button', { name: /^Pause South desk/ });
+    await expect(otherPause).toBeVisible();
+    await expect(otherPause).not.toHaveAttribute('aria-busy');
     if (result === 'saved') {
       await page.goBack();
       await expect(inspector).toHaveCount(0);
@@ -981,17 +1056,17 @@ for (const result of ['saved', 'refused'] as const) {
     }
     expect(await page.evaluate(() => window.__app.releaseRpcResponses!('triggers.update'))).toBe(1);
     if (result === 'saved') {
-      await expect(paused.locator('[data-recued-automation-state]')).toHaveText('Paused');
+      await expect(paused.locator('[data-recued-automation-state]')).toHaveText('Off');
     } else {
       await expect(paused.getByRole('alert')).toHaveText('The trigger could not be paused.');
     }
     await expect(paused).not.toContainText('Pausing…');
-    await expect(pause).toBeVisible();
+    await expect(otherPause).toBeVisible();
     await expect(heading).toBeFocused();
     await expect(inspector).not.toContainText('The trigger could not be paused.');
     expect(await page.evaluate(() => window.__app.rpcCallCount('triggers.update'))).toBe(1);
     await paused.getByRole('button').click();
-    if (result === 'saved') await expect(inspector.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+    if (result === 'saved') await expect(inspector.getByRole('button', { name: /^Resume / })).toBeVisible();
     else await expect(inspector.getByRole('region', { name: 'What starts it' })).toContainText('The trigger could not be paused.');
   });
 }
@@ -1323,6 +1398,16 @@ const openAutoRunWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' 
     });
     window.__connectionsFixture = async (method, raw) => {
       if (method === 'auto_run.list') return { result: { entries } };
+      if (method === 'dishes.list') return { result: { dishes: entries.map((t, i) => ({
+        dish_id: t.dish_id, name: t.dish_name, recipe_id: t.recipe_id, publisher_id: t.publisher_id,
+        enabled: true, config_overlay: {}, is_default: i === 0, created_at: now,
+      })) } };
+      if (method === 'recipe.list') return { result: { recipes: ['daily-brief', 'weekly-report'].map(recipe_id => ({
+        recipe_id, publisher_id: 'recued-core', version: 1, recipe_hash: 'brief',
+        recipe: { recipe_id, version: 1, ttl: 0, metadata: { author: 'recued-core',
+          name: recipe_id === 'daily-brief' ? 'Daily brief' : 'Weekly report',
+          description: '', supported_platforms: [] }, variables: {}, output: { render: [] }, auto_run: { interval_ms: 900_000 } },
+      })) } };
       if (method !== 'auto_run.update') return undefined;
       const args = raw as { dish_id?: string; enabled?: boolean };
       const original = entries.find(row => row.dish_id === args.dish_id);
@@ -1360,7 +1445,7 @@ test('Automation desktop Auto-run restores the filters, exact timer, focus and s
   await expect(autoRunWorkspaceRow(page, 34)).toContainText('On');
   await expect(autoRunWorkspaceRow(page, 36)).toContainText('Paused');
   await recipe.fill('daily');
-  await page.getByRole('option', { name: 'daily-brief', exact: true }).click();
+  await page.getByRole('option', { name: 'Daily brief daily-brief', exact: true }).click();
   await status.selectOption('tripped');
   await expect(rows).toHaveCount(33);
 
@@ -1394,7 +1479,7 @@ test('Automation desktop Auto-run restores the filters, exact timer, focus and s
   await expect(page).toHaveURL(/#automation\/auto-run$/);
   await expect(inspector).toHaveCount(0);
   await expect(selected).toBeFocused();
-  await expect(recipe).toHaveValue('daily-brief');
+  await expect(recipe).toHaveValue('Daily brief');
   await expect(status).toHaveValue('tripped');
   await expect(rows).toHaveCount(33);
   await expect.poll(scrollPosition).toEqual(savedScroll);
@@ -1964,9 +2049,7 @@ test('Automation gives standalone row navigation a full mobile target', async ({
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#automation/dishes'));
 
-  const recipe = page.locator('.automation-row-title a', {
-    hasText: 'Morning digest',
-  });
+  const recipe = page.getByRole('button', { name: /^Details Morning digest · daily-brief/ });
   await expect(recipe).toBeVisible();
   expect((await recipe.boundingBox())?.height).toBeGreaterThanOrEqual(36);
 
@@ -1984,7 +2067,8 @@ test('Automation gives list and detail handoffs full mobile targets', async ({ p
 
   const route = page.locator('[data-recued-automation-route]');
   const listHandoffs = route.locator('a:visible');
-  await expect(listHandoffs).toHaveCount(2);
+  await expect(route.getByRole('link', { name: /^View flow/ })).toHaveAttribute('href', '#automation/flow/schedules/schedule-e2e-1');
+  await expect(listHandoffs).toHaveCount(3);
   for (const link of await listHandoffs.all()) {
     const target = await link.boundingBox();
     expect(target?.width).toBeGreaterThanOrEqual(36);
@@ -1996,7 +2080,8 @@ test('Automation gives list and detail handoffs full mobile targets', async ({ p
     + '[data-rule-id="schedule-e2e-1"]',
   ).click();
   const detailHandoffs = route.locator('a:visible');
-  await expect(detailHandoffs).toHaveCount(3);
+  await expect(route.getByRole('link', { name: 'View flow', exact: true })).toHaveAttribute('href', '#automation/flow/schedules/schedule-e2e-1');
+  await expect(detailHandoffs).toHaveCount(4);
   for (const link of await detailHandoffs.all()) {
     const target = await link.boundingBox();
     expect(target?.width).toBeGreaterThanOrEqual(36);
@@ -2022,7 +2107,7 @@ test('Automation recovers a failed dish history read without losing focus', asyn
   await details.focus();
   await page.keyboard.press('Enter');
 
-  const heading = page.getByRole('heading', { name: 'Morning digest', exact: true });
+  const heading = page.getByRole('heading', { name: 'Morning digest · daily-brief', exact: true });
   const error = page.locator(
     `[${AUTOMATION_DISH_HISTORY_ERROR}="dish-e2e-1"]`,
   );
@@ -2060,6 +2145,109 @@ test('Automation recovers a failed dish history read without losing focus', asyn
   await expect(heading).toBeFocused();
 });
 
+test('View flow requires a fresh confirmation when a schedule joins a paused dish', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const dish: Dish = {
+    dish_id: 'dsh_orders', recipe_id: 'orders', publisher_id: 'local', name: 'Orders',
+    enabled: false, is_default: true, created_at: FIXED_NOW, config_overlay: {},
+  };
+  const schedules: ServerSchedule[] = [];
+  const writes: unknown[] = [];
+  await page.exposeFunction('reviewOrders', (method: string, raw: unknown) => {
+    if (method === 'schedules.list') return { result: { schedules } };
+    if (method === 'dishes.list') {
+      const { review } = raw as { review?: { dish_id: string; action: string } };
+      return { result: { dishes: [dish], ...(review?.action === 'resume' && { review: {
+        ...review, revision: schedules.length ? 'updated' : 'original', schedules, triggers: [], resume_at: {},
+      } }) } };
+    }
+    if (method === 'dishes.update') {
+      writes.push(raw);
+      if ((raw as { expected_starts_revision: string }).expected_starts_revision !== 'updated') {
+        return { error: { code: 'conflict', message: 'Starts changed.' } };
+      }
+      dish.enabled = schedules[0]!.enabled = true;
+      return { result: { dish } };
+    }
+    return undefined;
+  });
+  await page.addInitScript(() => {
+    window.__connectionsFixture = (window as unknown as { reviewOrders: NonNullable<Window['__connectionsFixture']> }).reviewOrders;
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation/flow/dishes/dsh_orders`);
+  await page.getByRole('button', { name: 'Resume', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const resume = dialog.getByRole('button', { name: 'Resume all', exact: true });
+  await expect(resume).toBeVisible();
+  schedules.push({
+    dish_id: dish.dish_id, recipe_id: dish.recipe_id, publisher_id: dish.publisher_id, schedule_id: 'added',
+    cron_expression: '0 12 * * *', enabled: false, created_at: FIXED_NOW, last_run_at: null,
+    next_run_at: null, last_status: null, last_error: null,
+  });
+  await resume.click();
+  await dialog.getByRole('button', { name: 'Review changes' }).click();
+  await expect(dialog.getByRole('link', { name: /Review schedule/ })).toHaveAttribute('href', '#automation/schedules/added');
+  expect(writes).toEqual([{ dish_id: dish.dish_id, enabled: true, expected_starts_revision: 'original' }]);
+  expect(dish.enabled).toBe(false);
+  await resume.click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual({ dish_id: dish.dish_id, enabled: true, expected_starts_revision: 'updated' });
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+});
+
+test('Dishes reopens the review when a rule joins a same-named dish before removal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const dishes: Dish[] = ['handoff', 'invoices'].map(recipe_id => ({
+    dish_id: 'dsh_' + recipe_id, recipe_id, publisher_id: 'local', name: 'South desk',
+    is_default: true, enabled: true, config_overlay: {}, created_at: FIXED_NOW,
+  }));
+  const schedules: ServerSchedule[] = [];
+  const deleted: unknown[] = [];
+  await page.exposeFunction('readDesk', (method: string, raw: unknown) => {
+    if (method === 'schedules.list') return { result: { schedules } };
+    if (method === 'dishes.list') {
+      const { review } = raw as { review?: { dish_id: string; action: string } };
+      return { result: { dishes, ...(review && { review: {
+        ...review, revision: schedules.length ? 'new' : 'initial', schedules, triggers: [], resume_at: {},
+      } }) } };
+    }
+    if (method === 'dishes.delete') {
+      deleted.push(raw);
+      dishes.shift();
+      schedules.length = 0;
+      return { result: { deleted: true } };
+    }
+    return undefined;
+  });
+  await page.addInitScript(() => {
+    window.__connectionsFixture = (window as unknown as { readDesk: NonNullable<Window['__connectionsFixture']> }).readDesk;
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation/dishes`);
+  await expect(page.getByRole('button', { name: /^Details South desk · invoices/ })).toBeVisible();
+  const row = page.locator('[data-recued-automation-row="dish:dsh_handoff"]');
+  await row.locator('summary').click();
+  await row.getByRole('button', { name: 'Remove South desk · handoff' }).click();
+  const review = page.getByRole('dialog', { name: 'Remove this dish?' });
+  const remove = review.getByRole('button', { name: 'Remove dish', exact: true });
+  await expect(remove).toBeVisible();
+  schedules.push({
+    dish_id: 'dsh_handoff', recipe_id: 'handoff', schedule_id: 'late', publisher_id: 'local',
+    cron_expression: '0 16 * * *', enabled: true, created_at: FIXED_NOW, last_run_at: null,
+    next_run_at: FIXED_NOW + 86_400_000, last_status: null, last_error: null,
+  });
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: { kind: 'automation_rule_changed', cursor: 47 } }));
+  await expect(review.getByRole('link', { name: /Review schedule/ })).toHaveAttribute('href', '#automation/schedules/late');
+  await expect(remove).toHaveCount(0);
+  expect(deleted).toEqual([]);
+  await review.getByRole('button', { name: 'Review changes' }).click();
+  await remove.click();
+  await expect(review).toHaveCount(0);
+  expect(deleted).toEqual([{ dish_id: 'dsh_handoff', expected_starts_revision: 'new' }]);
+  await expect(row).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Details South desk · invoices/ })).toBeVisible();
+});
+
 test('Automation keeps dish rename focus through cancel and save reconciliation', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
@@ -2069,20 +2257,20 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
   await page.evaluate(() => window.__app.setHash('#automation/dishes'));
 
   const rename = page.getByRole('button', {
-    name: 'Rename Morning digest (dish-e2e-1)',
+    name: 'Rename Morning digest · daily-brief',
     exact: true,
   });
   await rename.focus();
   await page.keyboard.press('Enter');
 
   const input = page.getByRole('textbox', {
-    name: 'Rename Morning digest (dish-e2e-1)',
+    name: 'Rename Morning digest · daily-brief',
     exact: true,
   });
   await expect(input).toHaveValue('Morning digest');
   await expect(input).toBeFocused();
   const cancel = page.getByRole('button', {
-    name: 'Cancel renaming Morning digest (dish-e2e-1)',
+    name: 'Cancel renaming Morning digest · daily-brief',
     exact: true,
   });
   await cancel.focus();
@@ -2093,8 +2281,18 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
   await page.keyboard.press('Enter');
   await expect(input).toBeFocused();
   await input.fill('Evening digest');
+  await input.evaluate(field => (field as HTMLInputElement).setSelectionRange(1, 6));
+  const beforeRefresh = await page.evaluate(() => {
+    const count = window.__app.rpcCallCount('dishes.list');
+    window.__app.fireMessage({ type: 'server_event', event: { kind: 'automation_rule_changed', cursor: 34 } });
+    return count;
+  });
+  await page.waitForFunction(count => window.__app.rpcCallCount('dishes.list') > count, beforeRefresh);
+  await expect(input).toHaveValue('Evening digest');
+  await expect(input).toBeFocused();
+  expect(await input.evaluate(el => [(el as HTMLInputElement).selectionStart, (el as HTMLInputElement).selectionEnd])).toEqual([1, 6]);
   const save = page.getByRole('button', {
-    name: 'Save name for Morning digest (dish-e2e-1)',
+    name: 'Save name for Morning digest · daily-brief',
     exact: true,
   });
   const updatesBefore = await page.evaluate(() => {
@@ -2105,7 +2303,7 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
   await page.keyboard.press('Enter');
 
   const renaming = page.getByRole('button', {
-    name: 'Renaming… Morning digest (dish-e2e-1)',
+    name: 'Renaming… Morning digest · daily-brief',
     exact: true,
   });
   await expect(renaming).toHaveText('Renaming…');
@@ -2121,7 +2319,7 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
   expect(await page.evaluate(() => window.__app.releaseRpcResponses!('dishes.update'))).toBe(1);
 
   const renamed = page.getByRole('button', {
-    name: 'Rename Evening digest (dish-e2e-1)',
+    name: 'Rename Evening digest · daily-brief',
     exact: true,
   });
   await expect(renamed).toBeVisible();

@@ -49,6 +49,7 @@ import type {
   OperationApproval,
 } from './ingredient-catalog.js';
 import type { ForeachCheckpointProgress } from './foreach-checkpoint.js';
+import type { ArgsBrief } from './batched-approval.js';
 
 /** Stable `name` marker for `PreflightRequiredSignal` — the value the
  *  `isPreflightRequiredSignal` guard tests for. Exported so the gateway
@@ -118,9 +119,10 @@ export interface PreflightSignalDetails {
    *  `args_preview`). Secret-free by construction: the hash basis
    *  resolves with `{{vault.*}}` refs left intact (`deferVault`), so the
    *  preview carries placeholders, never credentials. Size-capped at the
-   *  raise site (`BATCH_ARGS_PREVIEW_MAX_BYTES`); absent when over-cap or
-   *  unavailable. */
+   *  raise site (`heldArgsPreview`), where an over-long call has its brief
+   *  in its place; absent when unavailable. */
   args_preview?: Record<string, unknown>;
+  args_brief?: ArgsBrief;
   /** D-177 P5b (N.11) — the held call's open-projection pinned/varies
    *  summary, attached when the Gateway's walk fully classified the
    *  dispatch's authority-bearing args. PRESENCE is the host's
@@ -173,7 +175,7 @@ export interface PreflightSignalDetails {
   /** D-410 slice 8 — inside an AI automation, the rows its ask shows: its case, the action and its rank, its grid, the
    *  sums of a payout (`aiAutomationAskRows`). The host records them on the hold
    *  (`PreflightCheckpointContext.ai_automation_rows`), so a pack op held at the catalog gate says why it asks. */
-  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string }>;
+  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly detail?: true }>;
   /** D-410 ruling 16, part 5c — the call waits for a colleague's yes, not the owner's: the one field the engine DOES
    *  branch on. It ends the run with `awaiting_peer`, never `awaiting_approval`, so no host path offers the owner an
    *  answer that is not theirs to give (D-234: the owner can only cancel or wait on such a hold). */
@@ -197,6 +199,9 @@ export class PreflightRequiredSignal extends Error {
   readonly name: string = PREFLIGHT_REQUIRED_SIGNAL_NAME;
   /** Engine-authored only: exact progress when this signal crossed a foreach. */
   foreach_progress?: ForeachCheckpointProgress;
+  /** Engine-authored only: what the held item of a foreach hands its action. The step's own place in the
+   *  run's state holds the result of the item before it. */
+  foreach_call?: Record<string, unknown>;
   /** Host-created continuation marker. This waits for an existing child run;
    * it is never itself an owner approval request. */
   preapproval_nested_wait?: { child_run_id: string };
@@ -223,6 +228,7 @@ export class PreflightRequiredSignal extends Error {
   readonly arg_shape_hash?: string;
   readonly canonical_payload_hash?: string;
   readonly args_preview?: Record<string, unknown>;
+  readonly args_brief?: ArgsBrief;
   /** D-177 P5b (N.11) — open-grant feasibility + pinned/varies rendering.
    *  See `PreflightSignalDetails`. */
   readonly open_projection_preview?: PreflightSignalDetails['open_projection_preview'];
@@ -271,6 +277,7 @@ export class PreflightRequiredSignal extends Error {
     if (details?.args_preview !== undefined) {
       this.args_preview = details.args_preview;
     }
+    if (details?.args_brief !== undefined) this.args_brief = details.args_brief;
     if (details?.open_projection_preview !== undefined) {
       this.open_projection_preview = details.open_projection_preview;
     }

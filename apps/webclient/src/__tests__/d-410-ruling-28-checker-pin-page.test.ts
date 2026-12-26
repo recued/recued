@@ -74,7 +74,8 @@ describe('D-410 ruling 28 — an IMAP mailbox\'s sender check, on its page', () 
     // Read after the list, it comes a moment later.
     await vi.waitFor(() => expect(m.h.html()).toContain('Sender check'));
     expect(m.h.html()).toMatch(/data-accounts-checker-pin data-state="unpinned"/u);
-    expect(m.h.html()).toContain('each AI automation&#39;s reply to its mail asks you');
+    expect(m.h.html()).toContain('Each AI automation&#39;s reply to its mail asks you. A recipe that its mail starts asks you too, even with'
+      + ' “Always allow”. An email from a tenant or a customer is handled as a stranger&#39;s.');
     expect(m.h.html()).toContain('you send it to shop@owner.example from another address of yours');
 
     const listed = m.list.mock.calls.length;
@@ -101,7 +102,7 @@ describe('D-410 ruling 28 — an IMAP mailbox\'s sender check, on its page', () 
 
   it('a server that adds no stamp, and each way a code fails, each say why', async () => {
     const cases: Array<[MailCheckerPin, string]> = [
-      [{ state: 'no_stamp', at: 1 }, 'this mailbox&#39;s server does not check who sends its mail'],
+      [{ state: 'no_stamp', at: 1 }, 'A recipe that its mail starts asks you too, even with “Always allow”.'],
       [{ state: 'failed', failure: 'foreign_check', at: 1 }, 'Send the code from an address at another provider.'],
       [{ state: 'failed', failure: 'own_address', at: 1 }, 'that email came from this mailbox itself'],
       [{ state: 'failed', failure: 'expired', at: 1 }, 'the code ran out before its email came'],

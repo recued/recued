@@ -25,7 +25,9 @@ import {
   FILE_REF_VARIABLE_ATTR,
   fileRefVariablePickerId,
   readWidgetValue,
+  settingsToSend,
   RefPicker,
+  unansweredSetting,
   wireFocusTrap,
   type FocusTrapHandle,
 } from '@recued/ui-shared';
@@ -556,7 +558,7 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
       let result: ServerExecuteResponse;
       try {
         result = await opts.execute({
-          recipe_id: recipeId, config: buildRunConfig(declaration, state, false),
+          recipe_id: recipeId, config: settingsToSend(variables, buildRunConfig(declaration, state, false)),
         });
       } catch (err) {
         if (destroyed) return;
@@ -614,11 +616,17 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
    *  moved on during the check keeps where they went. */
   async function runCheck(refocus: string | null): Promise<void> {
     if (!canCheck(state, ctx)) return;
+    const own = Object.fromEntries(settingKeys(declaration, variables).map((key) => [key, variables[key]]));
+    const unanswered = unansweredSetting(own, state.settings, overlay);
+    if (unanswered !== null) {
+      set({ step: 'check', checkResult: null, runError: unanswered.text, notice: null });
+      return;
+    }
     const token = editToken;
     set({ step: 'check', busy: 'check', checkResult: null, runError: null, notice: null });
     try {
       const result = await opts.execute({
-        recipe_id: recipeId, config: buildRunConfig(declaration, state, true),
+        recipe_id: recipeId, config: settingsToSend(variables, buildRunConfig(declaration, state, true)),
       });
       if (destroyed) return;
       set(token === editToken

@@ -51,6 +51,27 @@ describe('startDrainingInterval', () => {
     await stop();
   });
 
+  it('D-423 — starts a pass at once when asked, never beside a running one, and none after stop', async () => {
+    const releases: Array<() => void> = [];
+    const tick = vi.fn(() => new Promise<void>((resolve) => { releases.push(resolve); }));
+    const stop = startDrainingInterval({ tick, intervalMs: 30_000 });
+    stop.now();
+    stop.now();
+    expect(tick).toHaveBeenCalledOnce();
+    releases[0]!();
+    await vi.advanceTimersByTimeAsync(0);
+    stop.now();
+    expect(tick).toHaveBeenCalledTimes(2);
+    // The clock goes on as it was.
+    releases[1]!();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    releases[2]!();
+    await stop();
+    stop.now();
+    expect(tick).toHaveBeenCalledTimes(3);
+  });
+
   it('does not settle stop until the active poll has finished', async () => {
     let release: () => void = () => {};
     const stop = startDrainingInterval({

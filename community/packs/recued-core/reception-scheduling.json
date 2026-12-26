@@ -4,24 +4,25 @@
   "publisher": "recued-core",
   "name": "Reception — Scheduling",
   "description": "Use Reception — Scheduling in Recued. It includes 1 built-in action and 4 ready-to-run workflows. Actions that change data use Recued's approval controls.",
-  "version": 6,
+  "version": 7,
+  "min_recued_version": "26.12.26",
   "pre_install": true,
   "recipes": [
     {
       "slug": "reschedule-calendar-event",
-      "version": 2
+      "version": 3
     },
     {
       "slug": "reschedule-booking",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "reschedule-booking-managed",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "tell-booking-visitor",
-      "version": 1
+      "version": 2
     }
   ],
   "requires": [
@@ -82,7 +83,7 @@
               "start_at",
               "notify_visitor"
             ],
-            "description": "Materialize a reviewed reservation into a BOOKING row (the review-then-approve projection). ⛔ It does NOT create a calendar event and never has since D-210 A.2: booking ⟂ calendar, so the booking carries its own slot_start_at / slot_end_at and is the only artifact. Approval-required: the Gateway gate holds it pending so the owner reviews + edits the slot start / details before it runs, and the EDITED value is what is minted — the reservation row keeps what the visitor originally ASKED, this records what was AGREED. A past-slot booking is never materialized (I-7) — the projection refuses once the slot is in the past. Set notify_visitor to tell the visitor their booking is confirmed; it is off unless the owner turns it on for this approval, and it needs a send-capable sender configured on the scheduling link. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+            "description": "Materialize a reviewed reservation into a BOOKING row (the review-then-approve projection). It does NOT create a calendar event and never has: booking ⟂ calendar, so the booking carries its own slot_start_at / slot_end_at and is the only artifact. Approval-required: the Gateway gate holds it pending so the owner reviews + edits the slot start / details before it runs, and the EDITED value is what is minted — the reservation row keeps what the visitor originally ASKED, this records what was AGREED. A past-slot booking is never materialized (I-7) — the projection refuses once the slot is in the past. Set notify_visitor to tell the visitor their booking is confirmed; it is off unless the owner turns it on for this approval, and it needs a send-capable sender configured on the scheduling link. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
             "bind": {
               "kind": "rest",
               "method": "POST",
@@ -123,7 +124,8 @@
               {
                 "key": "start_at",
                 "type": "datetime",
-                "label": "Slot start"
+                "label": "Slot start",
+                "required": true
               },
               {
                 "key": "notify_visitor",

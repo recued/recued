@@ -1,22 +1,20 @@
-import { CUSTOMER_FOLLOWUP_WORKSPACE_STYLES } from './followups-abuse-styles.js';
-import { CUSTOMER_JOB_FILTERS } from '@recued/contracts';
+import { mountCustomerFollowupsWorkspace } from './customer-followups-workspace.js';
+import { CUSTOMER_JOB_FILTERS, exactAmountText } from '@recued/contracts';
 import { parseShellRoute } from '../shell/route.js';
 import { parseReceptionAddress, receptionCustomerJobAddress, CUSTOMER_JOB_TABS, type ReceptionAddress, receptionInboxTargetAddress, receptionHierarchicalAddress } from './navigation.js';
 import { mountCustomerJobsPanel, type CustomerJobsPanelOptions, type CustomerJobsBoardState } from './customer-jobs-panel.js';
-import { mountQuoteSignoffReminders } from './quote-signoff-reminders.js';
-import { mountQuoteCompletionReminders } from './quote-completion-reminders.js';
-import { mountQuotePaymentReminders } from './quote-payment-reminders.js';
-import { mountCustomerAccountPaymentReminders } from './customer-account-payment-reminders.js';
-import { mountCustomerAccountWork } from './customer-account-work.js';
+import { mountCustomerAccountsPanel } from './customer-accounts-panel.js';
 type WorkAddress = Extract<ReceptionAddress, {
-    kind: 'customer-job' | 'customer-account-work';
+    kind: 'customer-job' | 'customer-account-work' | 'customer-followups';
 }> | {
     kind: 'section';
     section: 'jobs' | 'accounts' | 'receivables' | 'followups';
 };
 const isWorkAddress = (a: ReceptionAddress | null): a is WorkAddress => !!a && (
-    a.kind === 'customer-job' || a.kind === 'customer-account-work'
+    a.kind === 'customer-job' || a.kind === 'customer-account-work' || a.kind === 'customer-followups'
     || a.kind === 'section' && ['jobs', 'accounts', 'receivables', 'followups'].includes(a.section));
+const isAccountAddress = (address: WorkAddress) =>
+    address.kind === 'customer-account-work' || address.kind === 'section' && address.section === 'accounts';
 const labels = { overview: 'Overview', activity: 'Activity', billing: 'Billing', followups: 'Follow-ups', closeout: 'Closeout' };
 /** Own the board and its return position while a routed job workspace is open. */
 export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
@@ -49,6 +47,7 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
             hint.hidden = tabs.scrollWidth <= tabs.clientWidth + 1;
     } };
     let detail: Panel | undefined;
+    let accounts: ReturnType<typeof mountCustomerAccountsPanel> | undefined;
     let disposed = false;
     let scrollTop = 0;
     let returnJob: string | undefined;
@@ -94,46 +93,20 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
         catch { /* Embedded browsers can deny History writes. */ }
     };
     const openJob = (id: string, tab: import('./navigation.js').CustomerJobTab) => { returnJob = id; save(); opts.navigate(receptionCustomerJobAddress(id, tab).hash); };
-    const followups = (): Panel => {
-        const followupHost = doc.createElement('section');followupHost.setAttribute('data-customer-followups-workspace','');detailHost.appendChild(followupHost);
-        const style = doc.createElement('style');style.textContent = CUSTOMER_FOLLOWUP_WORKSPACE_STYLES;followupHost.appendChild(style);
-        const heading = doc.createElement('h2');
-        heading.textContent = 'Customer follow-ups';
-        followupHost.appendChild(heading);
-        if (!opts.reminders) {
-            const p = doc.createElement('p');
-            p.textContent = 'Connect Mail to prepare follow-up emails.';
-            followupHost.appendChild(p);
-            return { dispose: () => { } };
-        }
-        const panels: Array<Pick<ReturnType<typeof mountQuoteSignoffReminders>, 'dispose' | 'update' | 'hasOpenEmail' | 'hasUnsavedChanges' | 'hasInFlightWork'>> = [];
-        type ReminderPanel = (typeof panels)[number];
-        const addPanel = (label:string,mount: (options: Omit<Parameters<typeof mountQuoteSignoffReminders>[0], 'conn'> & {
-            conn: CustomerJobsPanelOptions['conn'];
-        }) => ReminderPanel) => {
-            const group=doc.createElement('details');group.setAttribute('data-customer-followup-group','');const summary=doc.createElement('summary');summary.textContent=label;group.appendChild(summary);followupHost.appendChild(group);
-            let initialized=false;
-            let panel: ReminderPanel;
-            panel = mount({ ...opts.reminders!, document: doc, host: group, conn: opts.conn,
-                onStateChanged:()=>{const queue=group.querySelector('[data-signoff-reminder-queue],[data-completion-reminder-queue],[data-payment-reminder-queue],[data-account-payment-reminder-queue]');const failed=[...group.querySelectorAll('[role=status]')].some(node=>node.textContent?.startsWith('Could not load follow-ups.'));if(!initialized && (queue?.children.length || failed)){initialized=true;group.open=failed || !!queue?.querySelector('article');}},
-                canReviewEmail: () => panels.every(other => other === panel || !other.hasOpenEmail() && !other.hasInFlightWork() && !other.hasUnsavedChanges()) });
-            panels.push(panel);
-        };
-        addPanel('Sign-off requests',mountQuoteSignoffReminders);
-        addPanel('Completion requests',mountQuoteCompletionReminders);
-        addPanel('Invoice payments',mountQuotePaymentReminders);
-        addPanel('Account payments',mountCustomerAccountPaymentReminders);
-        return { dispose: () => panels.forEach(p => p.dispose()), update: () => panels.forEach(p => p.update()),
-            hasUnsavedChanges: () => panels.some(p => p.hasUnsavedChanges() || p.hasOpenEmail()), hasInFlightWork: () => panels.some(p => p.hasInFlightWork()) };
-    };
     const show = (next: WorkAddress) => {
         if (showing && address.kind === 'section' && address.section === 'jobs')
             scrollTop = pane()?.scrollTop ?? scrollTop;
         focusBoardOnReturn = showing;
         showing = true;
         address = next;
+        if (accounts && isAccountAddress(next)) {
+            if (next.kind === 'customer-account-work') accounts.openAccount(next.accountId);
+            else accounts.showDirectory();
+            return;
+        }
         detail?.dispose();
         detail = undefined;
+        accounts = undefined;
         detailHost.replaceChildren();
         const isBoard = next.kind === 'section' && next.section === 'jobs';
         boardHost.hidden = !isBoard;
@@ -156,12 +129,19 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
                 board.update();
             return;
         }
-        if (next.kind === 'section' && next.section === 'followups') {
-            detail = followups();
+        if (next.kind === 'customer-followups' || next.kind === 'section' && next.section === 'followups') {
+            detail = mountCustomerFollowupsWorkspace({ ...opts, host: detailHost,
+                ...(next.kind === 'customer-followups' ? { queue: next.queue } : {}) });
             return;
         }
-        if (next.kind === 'customer-account-work') {
-            detail = mountCustomerAccountWork({ host: detailHost, document: doc, conn: opts.conn, accountId: next.accountId });
+        if (isAccountAddress(next)) {
+            const panel = mountCustomerAccountsPanel({
+                host: detailHost, document: doc, conn: opts.conn, routed: true,
+                mail: opts.reminders?.mail, payment: opts.payment, now: opts.reminders?.now,
+            });
+            accounts = panel;
+            detail = { ...panel, hasUnsavedChanges: () => panel.hasUnsavedChanges() || panel.hasOpenEmail() };
+            void panel.open(undefined, next.kind === 'customer-account-work' ? next.accountId : undefined);
             return;
         }
         if (next.kind === 'customer-job') {
@@ -209,12 +189,12 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
             doc.defaultView?.requestAnimationFrame(revealTab);
         }
         detail = mountCustomerJobsPanel({ ...opts, host: detailHost, jobId: next.kind === 'customer-job' ? next.jobId : undefined,
-            tab: next.kind === 'customer-job' ? next.tab : undefined, workspace: next.kind === 'section' ? next.section as 'accounts' | 'receivables' : undefined,
+            tab: next.kind === 'customer-job' ? next.tab : undefined, workspace: next.kind === 'section' && next.section === 'receivables' ? 'receivables' : undefined,
             onJobLoaded: job => {
                 if (headerTitle) headerTitle.textContent = job.customer + ' — ' + job.quote_label;
                 if (headerSummary) {
                     const balance = job.payment.status === 'not_invoiced' ? 'No invoice released'
-                        : job.payment.outstanding === null ? 'Balance needs review' : job.payment.outstanding + ' ' + job.currency + ' outstanding';
+                        : job.payment.outstanding === null ? 'Balance needs review' : exactAmountText(job.payment.outstanding, job.currency) + ' outstanding';
                     headerSummary.textContent = [job.quote_reference, balance].filter(Boolean).join(' · ');
                 }
                 if (primary) {

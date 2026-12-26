@@ -4,6 +4,8 @@ import { formatReminderTimePreview, reminderWallClockValue } from '../reminders/
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { promptPausePreset } from './prompt-pause-controls.js';
 
+export const RESUME_CONFLICT = 'This timed pause changed. Review the new pause before resuming.';
+
 export interface SchedulePauseCallers {
   preview(input: SchedulePausePreviewRequest): Promise<SchedulePausePreview>;
   change(input: SchedulePauseChange): Promise<{ schedule: ServerSchedule }>;
@@ -42,7 +44,6 @@ export const mountSchedulePauseControls = (options: {
     element.addEventListener('click', action);
     return element;
   };
-  const summary = make(host, 'p');
   const actions = make(host, 'div');
   actions.className = 'automation-row-actions';
   const open = button(actions, 'Pause until…', () => {
@@ -115,10 +116,7 @@ export const mountSchedulePauseControls = (options: {
     const pending = state?.pending;
     const words = (at: number, zone: string) => formatReminderTimePreview(at, zone);
     const active = pending !== undefined && pending.until_at > options.now();
-    summary.hidden = !active;
-    summary.textContent = pending && state
-      ? `Paused until ${words(pending.until_at, state.time_zone)} (${state.time_zone}).`
-      : '';
+    host.toggleAttribute('data-reviewing-pause', editing || !!retry);
     open.hidden = editing || !!retry || !state?.can_pause;
     open.textContent = active ? 'Change resume time' : 'Pause until…';
     open.disabled = saving;
@@ -191,8 +189,9 @@ export const mountSchedulePauseControls = (options: {
       options.onCurrent(result.schedule);
     } catch (failure) {
       if (disposed) return;
-      error = humanizeRpcError(failure);
       const code = classifyRpcError(failure).code;
+      error = code === 'conflict' && request.until_at === null
+        ? RESUME_CONFLICT : humanizeRpcError(failure);
       if (code && ['bad_request', 'conflict', 'forbidden', 'unauthorized', 'not_found', 'unknown_method', 'unavailable',
         'preapproval_target_mismatch', 'preapproval_stale', 'storage_pressure'].includes(code)) {
         retry = undefined;

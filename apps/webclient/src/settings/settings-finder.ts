@@ -1,3 +1,4 @@
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { SETTINGS_FINDER_TARGETS, locateSetting, searchSettingsTargets, type SettingsFinderTarget } from './settings-finder-targets.js';
 
 let sequence = 0;
@@ -16,6 +17,9 @@ export const mountSettingsFinder = (opts: {
   content: HTMLElement;
   document: Document;
   activateSection(section: string): void;
+  /** Addressed pages and guarded departures must go through the shell before
+   *  revealing a different section. */
+  requestNavigation?(entry: SettingsFinderTarget): boolean;
   onOpen(entry: SettingsFinderTarget): void;
 }): SettingsFinder => {
   const doc = opts.document, id = `settings-finder-${++sequence}`;
@@ -69,12 +73,13 @@ export const mountSettingsFinder = (opts: {
     expanded = false; results.hidden = true;
     status.textContent = `Opened ${entry.title}.`;
     markPanel(element, entry);
-    element.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    scrollSettingsTarget(element);
     element.focus?.({ preventScroll: true });
     focused = { id: entry.id, element };
     return true;
   };
   const open = (entry: SettingsFinderTarget): void => {
+    if (opts.requestNavigation?.(entry)) return;
     if (reveal(entry.id, entry.section)) opts.onOpen(entry);
     else { refresh(); input.focus?.(); unavailable(); }
   };

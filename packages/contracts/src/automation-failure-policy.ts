@@ -113,6 +113,8 @@ export const ENVIRONMENT_RETRY_POLICY: Readonly<Record<string, 'retry' | 'stop'>
   STORAGE_PRESSURE: 'retry',
   INGREDIENT_ADAPTER_ALL_FAILED: 'retry',
   MCP_TOOL_ERROR: 'retry',
+  // D-428 § 5.3 — one order, one invoice the app would not change: the next one may go through.
+  API_REFUSED: 'retry',
   NOTIFICATION_SEND_FAILED: 'retry',
   DOM_WRITE_FAILED: 'retry',
   // D-335 slice J — a CAPTCHA, an error on the page or a page that did not move on: the same
@@ -162,6 +164,12 @@ export const ENVIRONMENT_RETRY_POLICY: Readonly<Record<string, 'retry' | 'stop'>
   MAIL_DRAFT_ATTACHMENTS_OMITTED: 'stop',
   // "This one needs a human": re-sending could duplicate a message the customer has.
   MAIL_SEND_CLAIM_UNRESOLVED: 'stop',
+  // D-348 slice 1 — one email a forward could not carry whole: the next one may.
+  MAIL_FORWARD_UNAVAILABLE: 'retry',
+  // D-348 §8.7, ruled 2026-12-20 — one email gone before a save or a task read it: the next one may be there.
+  MAIL_MESSAGE_GONE: 'retry',
+  // D-417 slice 2 — one file gone, too big or damaged: the next file that starts the automation is another.
+  FILE_UNAVAILABLE: 'retry',
   // A server handler's refusal behind a kernel op. A missing thing or a missing
   // setup is missing next time too; a conflict re-reads, and a server fault is a
   // 5xx like any other.

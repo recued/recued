@@ -397,3 +397,28 @@ test('a delayed list uses the latest query and a delayed selection cannot overri
     expect(new URL(page.url()).hash).toBe('#automation/schedules'); expect(mutations(f)).toEqual([]);
   } finally { f.dispose(); }
 });
+
+test('Back to search keeps the selected same-title result through a refresh and explains its disappearance', async ({ page }) => {
+  const f = await prepare(page);
+  try {
+    const title = 'Morning handoff';
+    await f.seed({ title, prompt: 'North shop collections.' });
+    await f.seed({ title, prompt: 'South shop deliveries.', cron_expression: '30 17 * * 1-5' });
+    await go(page); await search(page, title); await type(page).selectOption('scheduled_prompt');
+    const results = found(page).locator('[data-search-prompt-id]');
+    await expect(results).toHaveCount(2);
+    const id = (await results.nth(1).getAttribute('data-search-prompt-id'))!;
+    await choice(page, id).click(); await expect(card(page, id)).toBeVisible();
+    await f.pause(id);
+    await page.getByRole('button', { name: 'Back to search' }).click();
+    await expect(choice(page, id)).toContainText('Paused');
+    await expect(choice(page, id)).toBeFocused(); await page.keyboard.press('Enter');
+    await expect(card(page, id)).toBeVisible();
+    await f.remove(id);
+    await page.getByRole('button', { name: 'Back to search' }).click();
+    await expect(results).toHaveCount(1);
+    await expect(found(page).getByRole('alert')).toContainText('no longer in these results');
+    await expect(searchbox(page)).toBeFocused();
+    expect(mutations(f)).toEqual([]);
+  } finally { f.dispose(); }
+});

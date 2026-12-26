@@ -5,10 +5,8 @@
  *       recipe writes via `enrichment-upsert` without declaring
  *       `requires: ['write_enrichment']`.
  *    2. `read_connection_permission_missing` — soft warn when a recipe
- *       reads (or writes) a platform-reference scope without declaring
- *       any `read_connection_<connection_name>` slug. The runtime
- *       resolver is the authoritative gate; the validator surfaces a
- *       hint pointing at the convention.
+ *       writes a platform-reference scope without declaring any
+ *       `read_connection_<connection_name>` slug.
  *    3. `requires_unknown` does NOT fire on `read_connection_*` slugs —
  *       the open-prefix family is recognised by `isConnectionReadPermission`. */
 
@@ -182,88 +180,22 @@ describe('D-128 P6 — read_connection_* permission family', () => {
 });
 
 // ────────────────────────────────────────────────────────────────
-// Platform-reference scope read hint
+// Platform-reference scope reads
 // ────────────────────────────────────────────────────────────────
 
-describe('D-128 P6 — read_connection_permission_missing hint (reads)', () => {
-  it('warns when a recipe reads a platform-reference scope without read_connection_*', () => {
-    const recipe: RecipeDefinition = {
+describe('D-128 P6 — a read of a platform-reference scope by its name', () => {
+  // The hint said to declare the permission "so the resolver can gate" the read. No resolver reads such a reference, with
+  // the permission or without, so since 2026-12-25 the check says that instead (`named-records-validate.test.ts`).
+  it.each([[undefined], [['read_connection_acme_hubspot']]])('is empty with requires %j, and no permission is advised for it', (requires) => {
+    const result = validateRecipe({
       ...base,
-      steps: [
-        {
-          id: 'noop',
-          transform: 'concat',
-          values: [
-            'risk: {{data.enrichment.connection.api.hubspot.deal.hubspot_deal_47291.deal_health_score.score}}',
-          ],
-        },
-      ],
-    };
-    const result = validateRecipe(recipe);
-    expect(codes(result)).toContain('read_connection_permission_missing');
-    const msg = messagesFor(result, 'read_connection_permission_missing')[0]!;
-    expect(msg).toContain("'connection.api.hubspot.deal'");
-    expect(msg).toContain('hubspot');
-    // Soft warn — recipe is still valid.
+      ...(requires === undefined ? {} : { requires }),
+      steps: [{ id: 'noop', transform: 'concat', values: [
+        'risk: {{data.enrichment.connection.api.hubspot.deal.hubspot_deal_47291.deal_health_score.score}}'] }],
+    });
+    expect(codes(result)).toContain('reference_reads_nothing');
+    expect(codes(result)).not.toContain('read_connection_permission_missing');
     expect(result.valid).toBe(true);
-  });
-
-  it('does NOT fire when the recipe declares any read_connection_<name> slug', () => {
-    const recipe: RecipeDefinition = {
-      ...base,
-      requires: ['read_connection_acme_hubspot'],
-      steps: [
-        {
-          id: 'read_score',
-          transform: 'concat',
-          values: [
-            'risk: {{data.enrichment.connection.api.hubspot.deal.hubspot_deal_47291.deal_health_score.score}}',
-          ],
-        },
-      ],
-    };
-    const result = validateRecipe(recipe);
-    expect(codes(result)).not.toContain('read_connection_permission_missing');
-  });
-
-  it('does NOT fire on closed-list scope reads (mail / contact / calendar / file)', () => {
-    const recipe: RecipeDefinition = {
-      ...base,
-      steps: [
-        {
-          id: 'read_rollup',
-          transform: 'concat',
-          values: [
-            'rollup: {{data.enrichment.contact.bob@x.com.contact_timeline_rollup}}',
-          ],
-        },
-      ],
-    };
-    const result = validateRecipe(recipe);
-    expect(codes(result)).not.toContain('read_connection_permission_missing');
-  });
-
-  it('lists each unique platform-reference scope touched by the recipe', () => {
-    const recipe: RecipeDefinition = {
-      ...base,
-      steps: [
-        {
-          id: 'read_health',
-          transform: 'concat',
-          values: [
-            '{{data.enrichment.connection.api.hubspot.deal.d1.deal_health_score.score}}',
-            '{{data.enrichment.connection.api.salesforce.opportunity.o1.deal_health_score.score}}',
-          ],
-        },
-      ],
-    };
-    const result = validateRecipe(recipe);
-    const msg = messagesFor(result, 'read_connection_permission_missing')[0]!;
-    expect(msg).toContain("'connection.api.hubspot.deal'");
-    expect(msg).toContain("'connection.api.salesforce.opportunity'");
-    // Multi-vendor recipes drop the bare-vendor mention from the
-    // "<vendor> connection name" parenthetical because ambiguity wins.
-    expect(msg).toContain('connection name at install');
   });
 });
 

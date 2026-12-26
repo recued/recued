@@ -19,7 +19,7 @@ import { renderEntityDetailPanel, renderRollupsSection } from '../memory/entity-
 
 const COMPLETE: TimelineRollup = {
   publisher: 'recued-core', pack_slug: 'billable-hours', label: 'Unbilled time',
-  value: { unbilled_minutes: 135, entry_count: 3, last_task: 'ENG-502' }, complete: true,
+  value: { unbilled_minutes: 135, entry_count: 3, last_task: 'ENG-502', last_worked_on: '2026-01-02' }, complete: true,
 };
 const PARTIAL: TimelineRollup = {
   publisher: 'recued-core', pack_slug: 'job-status-board', label: 'Open jobs',
@@ -31,9 +31,22 @@ describe('renderRollupsSection', () => {
   it('renders one card per declaring pack, with its values', () => {
     const html = renderRollupsSection([COMPLETE]);
     expect(html).toContain('Unbilled time');
-    expect(html).toContain('unbilled_minutes');
-    expect(html).toContain('135');
-    expect(html).toContain('recued-core/billable-hours');
+    expect(html).toContain('2 h 15 min');
+    expect(html).toContain('Last worked on');
+    expect(html).toContain(new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date('2026-01-02')));
+    expect(html).toContain('Billable Hours');
+    expect(html).toContain('ENG-502');
+    expect(html).not.toMatch(/unbilled_minutes|last_worked_on|recued-core\/billable-hours/);
+  });
+
+  // The store keeps money with four decimals, "0.0000" for none. No figure is rounded away.
+  it('writes a sum of money as money', () => {
+    const html = renderRollupsSection([{ publisher: 'recued-core', pack_slug: 'invoice-book', label: 'Owes you · GBP',
+      value: { outstanding: '1200.0000', paid: '0.0000', per_page: '0.0125', task: 'v1.0000-beta', code: '0007.0000', all: '90000000000000.0100' }, complete: true }]);
+    const written = (value: number | `${number}`): string => new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(value);
+    // A code stays a code, and a very long sum keeps its last penny.
+    for (const said of [written(1200), written(0), written(0.0125), 'v1.0000-beta', '0007.0000', written('90000000000000.0100')]) expect(html).toContain(`>${said}<`);
+    expect(html).not.toMatch(/1200\.0000|>0\.0000/);
   });
 
   it('⛔ marks an incomplete rollup as a FLOOR, in words a person reads', () => {
@@ -54,7 +67,7 @@ describe('renderRollupsSection', () => {
 
   it('still names the pack when it declared no label', () => {
     const { label: _drop, ...unlabelled } = COMPLETE;
-    expect(renderRollupsSection([unlabelled as TimelineRollup])).toContain('billable-hours');
+    expect(renderRollupsSection([unlabelled as TimelineRollup])).toContain('Billable Hours');
   });
 
   it('undefined renders NOTHING — the collection has no rollup surface', () => {

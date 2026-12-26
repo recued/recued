@@ -86,6 +86,8 @@ describe('D-402 slice E4c — a compiled draft that is changes to a saved recipe
       made_from: fromChat, base });
     expect(made).toMatchObject({ base, notes: ['A way added.'], made_from: fromChat });
     expect(store.listAll().find((item) => item.draft_id === made.draft_id)).toMatchObject({ base, from: 'your chat' });
+    expect(store.listPage({ base_recipe_id: base.recipe_id }).items)
+      .toMatchObject([{ draft_id: made.draft_id, base, from: 'your chat' }]);
     // A second from the chat, or the owner's own edit, would leave two items for one recipe.
     expect(() => store.createCompiled({ origin: kitchenCompiledOrigin(fromChat), kind: 'recipe', source: recipe, notes: [],
       made_from: fromChat, base })).toThrow(/already in progress/u);

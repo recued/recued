@@ -23,6 +23,7 @@
 import {
   RpcError,
   type HandlerSlice,
+  type ReleaseCheckResponse,
   type ServerRpcRegistry,
   type UpdateApplyResponse,
   type UpdateMode,
@@ -126,6 +127,29 @@ const VALID_MODES: readonly UpdateMode[] = ['auto', 'notify', 'off'];
 const UPDATE_OPERATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const REQUESTED_OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// A remote feed can announce a version but cannot say which binary this
+// installation kept. Read the local record after the asynchronous check.
+const rollbackPreview = (
+  deps: UpdateApplyDeps | undefined,
+  currentVersion: string,
+): NonNullable<ReleaseCheckResponse['rollback']> => {
+  if (!deps) return { status: 'delegated' };
+  try {
+    const ctx = deps.rollbackContext();
+    if (!ctx || !deps.ports.hasPreviousBinary()) return { status: 'none' };
+    if (ctx.toVersion !== currentVersion || !ctx.commitId) return { status: 'unavailable' };
+    return {
+      status: 'recorded',
+      version: ctx.fromVersion,
+      commit_id: ctx.commitId,
+      requires_snapshot: ctx.appliedMigration,
+    };
+  } catch {
+    // Missing local history must not hide an otherwise valid release.
+    return { status: 'unavailable' };
+  }
+};
+
 export const makeUpdateHandlers = (
   deps: UpdateHandlerDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, UpdateMethods, WsClient> | undefined => {
@@ -151,7 +175,8 @@ export const makeUpdateHandlers = (
     handlers: {
       'update.check': async (_args, client) => {
         requireRegisteredClient(client);
-        return runReleaseCheck(deps.releaseCheckDeps);
+        const check = await runReleaseCheck(deps.releaseCheckDeps);
+        return { ...check, rollback: rollbackPreview(applyDeps, check.current_version) };
       },
       'update.mode': async (_args, client) => {
         requireRegisteredClient(client);
@@ -430,6 +455,11 @@ export const makeUpdateHandlers = (
         // No prior committed apply → nothing to roll back to (the rollback
         // guard would refuse on the missing `recued.old` anyway).
         if (!ctx) return { status: 'refused', detail: 'no previous release to roll back to' };
+        if (args?.expected_commit_id !== undefined
+          && (!ctx.commitId || args.expected_commit_id !== ctx.commitId
+            || ctx.toVersion !== deps.releaseCheckDeps.currentVersion)) {
+          return { status: 'refused', detail: 'The previous version changed. Check for updates and review rollback again.' };
+        }
         const requestedId = typeof args?.operation_id === 'string' ? args.operation_id : undefined;
         if (requestedId !== undefined) {
           if (!REQUESTED_OPERATION_ID.test(requestedId)) {

@@ -1,11 +1,11 @@
 /** D-410 slice 4a, part 2 — an AI automation's held call asks in the owner's words, in every channel (§1.1, §15.5): its
  *  automation proposes it, a reply is named by what it does, the rows its host wrote are listed in place of its
  *  arguments (the reply's text at up to 4,096, D-409 ruling 9), and why it asks follows in a paragraph of its own: the
- *  case's rank, the action's term and rank, the cell, what a no does. Built from the checkpoint, so a boot re-raise says
- *  the same. */
+ *  reason in words and what a no does. Since 2026-12-24 how its grid came to it (the case's rank, the action's term and
+ *  rank, the cell) is in no text: the app's card shows it. Built from the checkpoint, so a boot re-raise says the same. */
 import { describe, expect, it } from 'vitest';
 import {
-  aiAutomationAskRows, aiAutomationOf, decideInsideAiAutomation, type Checkpoint, type ExecutionSource,
+  aiAutomationAskRows, aiAutomationOf, decideInsideAiAutomation, goalTurnSource, type Checkpoint, type ExecutionSource,
 } from '@recued/contracts';
 
 import {
@@ -45,10 +45,23 @@ const reply = (body: string, extra: Record<string, unknown> = {}) => {
   return buildPreflightAsk({ checkpoint: hold.checkpoint, context: hold.context }).message;
 };
 const WHY_LINES = [
-  '- Case: Normal', '- Action: Reply, rank 4 of 5', '- Its grid: Ask until learned, from Balanced',
+  '- Why: its settings ask you until you have approved this a few times',
   '- If you deny: the case becomes yours, and its AI only drafts in it until you hand it back',
 ];
-const RAW = ['case.reply', 'answers', 'slug', 'record_id', 'mail:a461', 'body:', 'An AI agent'];
+const WORKINGS = ['- Case:', '- Action:', '- Its grid:', 'rank 4 of 5'];
+const RAW = ['case.reply', 'answers', 'slug', 'record_id', 'mail:a461', 'body:', 'An AI agent', ...WORKINGS];
+
+describe('D-419 §5.11 — words beside the answer', () => {
+  it('a goal\'s call invites them, for the goal reads them; no other held call does', () => {
+    const extras = (source: ExecutionSource) => {
+      const { checkpoint, context } = held(1, 'goal.send_email', { to: 'ana@shop.example' }, {});
+      return buildPreflightAsk({ checkpoint: { ...checkpoint, raw_op: { ...checkpoint.raw_op!, execution_source: source } }, context }).extras;
+    };
+    expect(extras(goalTurnSource({ goal_id: 'goal_1', wake_id: 'wake_1', uses: { kinds: ['mail'], packs: [] } }, { chat_session_id: 'goal_goal_1', turn_id: 't1' }))).toEqual({ note_prompt: 'optional' });
+    expect(extras(SOURCE)).toBeUndefined();
+    expect(extras({ channel: 'chat', actor: 'user_self', chat_session_id: 'cs_1' } as unknown as ExecutionSource)).toBeUndefined();
+  });
+});
 
 describe('D-410 slice 4a — an AI automation\'s ask, in the owner\'s words, in every channel (§15.5)', () => {
   it('a reply: its automation, what it would send whole, to whom and in which thread, then why it asks', () => {
@@ -82,8 +95,8 @@ describe('D-410 slice 4a — an AI automation\'s ask, in the owner\'s words, in 
     ]);
     expect(message.text).toContain(`\n\n- Reply: ${body}\n- To: Ana Ortiz <ana@shop.example>\n- Thread: “Quick question”\n\n${WHY_LINES.join('\n')}\n\n`);
     expect(message.text.trimEnd().endsWith('Approve?')).toBe(true);
-    // Its arguments are not listed as well.
-    expect(message.text).not.toContain('record_id');
+    // Its arguments are not listed as well, nor how its grid came to it.
+    for (const gone of ['record_id', ...WORKINGS]) expect(message.text).not.toContain(gone);
   });
 
   it('a long reply takes what is left of a Telegram message, and why it asks is never cut', () => {
@@ -105,7 +118,7 @@ describe('D-410 slice 4a — an AI automation\'s ask, in the owner\'s words, in 
       'Your AI automation wants to add a task:', '  Call Ana back about Saturday', '',
     ]);
     expect(plain!.text).toContain(`\n\n${WHY_LINES.join('\n')}\n\n`);
-    expect(text).toContain('title: Call Ana back about Saturday');
+    expect(text).toContain('Title: Call Ana back about Saturday');
     expect(text).toContain(`\n\n${WHY_LINES.join('\n')}\n\n`);
   });
 
@@ -118,7 +131,10 @@ describe('D-410 slice 4a — an AI automation\'s ask, in the owner\'s words, in 
     const { text, plain } = buildPreflightAsk({
       checkpoint, context: { recipe_id: 'answer-customers', gated_step_id: 'send', tool_slug: 'mail-send', risk_tier: 'write' },
     }).message;
-    for (const said of [text, plain!.text]) expect(said).toContain(`\n\n${WHY_LINES.join('\n')}\n\n`);
+    for (const said of [text, plain!.text]) {
+      expect(said).toContain(`\n\n${WHY_LINES.join('\n')}\n\n`);
+      for (const gone of WORKINGS) expect(said).not.toContain(gone);
+    }
     expect(plain!.text.split('\n')[0]).toBe('"Answer customers" wants to go ahead.');
     // An older hold, which recorded no recipe title, says it too.
     const untitled = { ...checkpoint, preflight_context: { ...checkpoint.preflight_context, recipe_title: undefined } } as Checkpoint;
@@ -132,7 +148,7 @@ describe('D-410 slice 4a — an AI automation\'s ask, in the owner\'s words, in 
   it('an approval of several lists no one call\'s reasons', () => {
     const task = (n: number) => held(n, 'work.create', { kind: 'task', title: `Task ${String(n)}` }, { ai_automation_rows: WHY });
     const { text, plain } = buildGatheredPreflightAsk([task(3), task(4)]).message;
-    for (const said of [text, plain!.text]) expect(said).not.toContain('Its grid');
+    for (const said of [text, plain!.text]) expect(said).not.toMatch(/Its grid|its settings ask you|If you deny/u);
   });
 });
 

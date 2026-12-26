@@ -1,8 +1,12 @@
 import { allDayEventDays, calendarDayMs, DAY_MS, CALENDAR_EVENT_EDIT_LIMITS, type CalendarEventDetails, type CalendarEventPatch } from '@recued/contracts';
+import { calendarAlertChoice, calendarAlertSetting } from './calendar-alert-choice.js';
 import { calendarWallClockCandidates, calendarWallClockValue } from './calendar-wall-clock.js';
 
-export type Field = 'summary' | 'description' | 'location' | 'start' | 'end' | 'startChoice' | 'endChoice';
+export type Field = 'summary' | 'description' | 'location' | 'start' | 'end' | 'startChoice' | 'endChoice' | 'alert';
 export type CalendarEventDraft = Record<Field, string>;
+/** What of the event a field of the form changes. */
+export const calendarPatchKey = (field: Field): keyof CalendarEventPatch => field === 'start' || field === 'startChoice' ? 'start_at'
+  : field === 'end' || field === 'endChoice' ? 'end_at' : field === 'alert' ? 'alert_minutes' : field;
 
 export const calendarEventDraft = (event: CalendarEventDetails): CalendarEventDraft => {
   const days = event.is_all_day ? allDayEventDays(event) : null;
@@ -14,6 +18,7 @@ export const calendarEventDraft = (event: CalendarEventDetails): CalendarEventDr
     start: days?.first ?? calendarWallClockValue(event.start_at, event.timezone),
     end: days?.last ?? calendarWallClockValue(event.end_at, event.timezone),
     startChoice: String(event.start_at), endChoice: String(event.end_at),
+    alert: calendarAlertChoice(event.alerts),
   };
 };
 
@@ -53,6 +58,8 @@ export const calendarEventPatch = (
   if (end <= start) return { error: event.is_all_day ? 'The last day must be on or after the first day.' : 'The end must be after the start.' };
   if (start !== event.start_at) patch.start_at = start;
   if (end !== event.end_at) patch.end_at = end;
+  const alert = draft.alert === initial.alert ? undefined : calendarAlertSetting(draft.alert);
+  if (alert !== undefined) patch.alert_minutes = alert;
   return { patch };
 };
 

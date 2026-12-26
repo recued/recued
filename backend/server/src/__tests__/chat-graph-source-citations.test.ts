@@ -21,7 +21,7 @@ const NOW = Date.parse('2026-10-26T12:00:00Z');
 const ID = 'asset:graph-private';
 const ctx: ChatDispatchContext = { channel: 'internal_function_call', execution_source: { channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 'graph' } };
 const close: Array<() => void> = []; afterEach(() => close.splice(0).forEach(fn => fn()));
-const fixture = () => {
+const fixture = (hideValues = () => false) => {
   const db = new Database(':memory:'); close.push(() => db.close()); ensureWorkEntitySchema(db);
   const work = createWorkEntityStore(db); autoRegisterRecuedBuiltinSources(work);
   const rule: AssetRule = { id: 'private_rule_id', title: 'Check length', enabled: true, muted: false, pinned: true, consequence: 'routine',
@@ -32,7 +32,8 @@ const fixture = () => {
   let time = NOW; let name = 'Current writer'; let unlocked = true;
   const native = createAssetFactContextReader({ work, writers: assetContextWriters(db, () => name), now: () => time, snapshot: read => db.transaction(read)() });
   const access = createSituationAccess({ contracts: createContractStore(db), query: async (): Promise<SituationResult> => ({ clusters: [], omitted: 0, ambiguous: [] }),
-    factContext: native, now: () => time, isVaultUnlocked: () => unlocked });
+    factContext: native, withheldValues: id => id === ID && hideValues() ? { readings: ['length'], states: [] } : undefined,
+    now: () => time, isVaultUnlocked: () => unlocked });
   const deps: ChatToolHandlerDeps = { getCollectionRegistry: () => undefined, getContactStore: () => undefined, getAuditLog: () => undefined, getEnrichmentStore: () => undefined,
     getRecipeStore: () => { throw new Error('Unexpected recipe'); }, getExecutorConfig: () => { throw new Error('Unexpected execution'); },
     getExecuteRecipe: () => undefined, getSituationAccess: () => access, now: () => time };
@@ -108,6 +109,20 @@ describe('native relationship citation authority', () => {
     expect(answer(old.fact.id, updated.selection)).toBeUndefined();
     expect(answer(updated.fact.id, updated.selection)).toContain('5 m above the declared falling target of 20 m');
     expect(updated.fact.sources.map(row => row.id)).toEqual([source(next, 'field').id, source(next, 'context').id]);
+  });
+
+  it('keeps the writer citation for a visible asset but withholds it when the reading is hidden', async () => {
+    let hidden = false;
+    const f = fixture(() => hidden);
+    f.work.bindAssetObservations(f.binding);
+    const request = { context: { root: { asset_id: ID, kind: 'field', group: 'readings', field: 'length' } } };
+    const result = await f.query(request);
+    expect(source(result, 'context').projection.kind).toBe('context');
+    hidden = true;
+    const redacted = await f.query(request);
+    if (!redacted.ok) throw new Error(redacted.reason);
+    expect(redacted.result).toMatchObject({ fact_context: { nodes: expect.arrayContaining([expect.objectContaining({ value_omitted: true, value: null })]) } });
+    expect(chatSourceCitationsOf(redacted.source_citations)).toEqual([]);
   });
 
   it('versions registrations, manual priority, rule configuration and writer labels independently of the unchanged field', async () => {

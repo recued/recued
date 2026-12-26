@@ -115,6 +115,34 @@ describe('calendar recency floor', () => {
       res.some((r) => JSON.stringify(r).includes('Kestrel')),
       'the recently CHANGED event must survive truncation',
     ).toBe(true);
+
+    // More recent changes on the wrong calendar or day must neither enter the page
+    // nor squeeze out the in-window correction.
+    for (let i = 0; i < 10; i++) {
+      const other = ev('other' + i, now, 'Ridgeway elsewhere', 'Ridgeway');
+      if (i % 2) other.event.calendar_id = 'family';
+      else { other.event.start_at += day; other.event.end_at += day; }
+      table.upsert(other as never);
+    }
+    const page = table.search({ query: 'ridgeway', calendar_id: 'primary', start_until: now + day, limit: 20 });
+    expect(page).toHaveLength(20);
+    expect(page.some(r => r.source_id === 'new1')).toBe(true);
+    expect(page.some(r => r.source_id.startsWith('other'))).toBe(false);
+    // But it is not the answer when only one is asked for.
+    expect(table.search({ query: 'ridgeway', calendar_id: 'primary', start_until: now + day, limit: 1 }).map(r => r.source_id)).toEqual([expect.stringMatching(/^old/)]);
+  });
+});
+
+describe('a calendar search with OR', () => {
+  it('⛔ finds either side: it wanted every word, "or" included, and found nothing', async () => {
+    const { createCalendarTable } = await import('../collections/calendar/calendar-table.js');
+    const table = createCalendarTable({ db: open(), slug: 'work' }); const now = 1_800_000_000_000;
+    for (const summary of ['Viewing in Calle Betis', 'Visit from the gas fitter', 'Lunch']) {
+      table.upsert({ event: { source_id: summary, ical_uid: `${summary}@x`, calendar_id: 'primary', summary, start_at: now, end_at: now + 3_600_000,
+        timezone: 'UTC', is_all_day: false, status: 'confirmed', attendees: [], created_at: now, updated_at: now }, size_bytes: 20, body_inline: `${summary}.`, now } as never);
+    }
+    const found = (query: string): number => table.search({ query, limit: 20 }).length;
+    expect([found('viewing OR visit'), found('viewing visit'), found('dentist OR doctor')]).toEqual([2, 0, 0]);
   });
 });
 

@@ -694,7 +694,7 @@ const MANIFESTS = [
   {
     "slug": "annotation-create",
     "name": "Create or replace an annotation",
-    "description": "Recipe-friendly write into the annotations sidecar. Accepts `target` as a combined `<collection>:<id>` string (e.g., `contact:jane@acme.com`) — the kernel adapter splits on the FIRST colon. \u26d4 `<collection>` is the CANONICAL bare collection name (`contact` / `mail` / `calendar`), NOT a `data.`-prefixed path: it is stored verbatim as `target_collection` and the per-record read path (`{{data.<collection>.<id>.annotations.<key>}}`) queries the bare name, so a `data.contact:` target writes a row no ref can ever read. `key` follows canonical-shapes.md (snake_case, dotted hierarchy ok), `value` is any JSON; optional `confidence` (0–1) is folded into the stored value as `{ value, confidence }` so consumers reading per-record refs see both. Idempotent on (target, key): re-runs replace the prior row's value rather than appending — engine deletes the previous annotation row before insert. `source_record_hash` is required wire-side and names the source record's content, so a changed source reads as stale. (`recipe_hash` was RETIRED \u2014 D-120: no author could produce a correct one, since the recipe hash covers the step's own args.)",
+    "description": "Recipe-friendly write into the annotations sidecar. Accepts `target` as a combined `<collection>:<id>` string (e.g., `contact:jane@acme.com`) — the kernel adapter splits on the FIRST colon. `<collection>` is the CANONICAL bare collection name (`contact` / `mail` / `calendar`), NOT a `data.`-prefixed path: it is stored verbatim as `target_collection` and the per-record read path (`{{data.<collection>.<id>.annotations.<key>}}`) queries the bare name, so a `data.contact:` target writes a row no ref can ever read. `key` follows canonical-shapes.md (snake_case, dotted hierarchy ok), `value` is any JSON; optional `confidence` (0–1) is folded into the stored value as `{ value, confidence }` so consumers reading per-record refs see both. Idempotent on (target, key): re-runs replace the prior row's value rather than appending — engine deletes the previous annotation row before insert. `source_record_hash` is required wire-side and names the source record's content, so a changed source reads as stale. (`recipe_hash` was RETIRED \u2014 D-120: no author could produce a correct one, since the recipe hash covers the step's own args.)",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -806,7 +806,7 @@ const MANIFESTS = [
   {
     "slug": "calendar-create",
     "name": "Create an event on a warehouse calendar collection",
-    "description": "Push a new event to the provider on the named calendar instance, then reflect the verified canonical event back into the warehouse. Not idempotent — re-fire creates duplicates; authors that might re-fire dedupe via `shared.*` snapshots keyed by `ical_uid`, or list by `ical_uid` first. `event.ical_uid` gives the event a UID of the caller's — an emailed invite's own, so its later updates find it by `calendar-list`'s `ical_uid` — kept by CalDAV (when safe as a file name), the local calendar and Google (as an import); Outlook assigns its own, and the returned `ical_uid` says which was kept. Returns `{ source_id, ical_uid }` on verified success. Rejects with `CALENDAR_CAPABILITY_DENIED` when caps lack `create_event`, `CALENDAR_QUOTA_EXCEEDED` on provider 429, `CALENDAR_IO_ERROR` for network / 5xx (outcome unknown — may have landed on the provider; the next sync tick reflects whatever actually happened).",
+    "description": "Push a new event to the provider on the named calendar instance, then reflect the verified canonical event back into the warehouse. Not idempotent — re-fire creates duplicates; authors that might re-fire dedupe via `shared.*` snapshots keyed by `ical_uid`, or list by `ical_uid` first. `event.ical_uid` gives the event a UID of the caller's — an emailed invite's own, so its later updates find it by `calendar-list`'s `ical_uid` — kept by CalDAV (when safe as a file name), the local calendar and Google (as an import); Outlook assigns its own, and the returned `ical_uid` says which was kept. A recipe that keeps the event up to date may also send `last_written`, what it last wrote for it by the event's own field names: adding it again after it was taken off the calendar then asks the owner, whatever they allowed ahead. Returns `{ source_id, ical_uid }` on verified success. Rejects with `CALENDAR_CAPABILITY_DENIED` when caps lack `create_event`, `CALENDAR_QUOTA_EXCEEDED` on provider 429, `CALENDAR_IO_ERROR` for network / 5xx (outcome unknown — may have landed on the provider; the next sync tick reflects whatever actually happened).",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -994,7 +994,7 @@ const MANIFESTS = [
   {
     "slug": "calendar-update",
     "name": "Patch an event on a warehouse calendar collection",
-    "description": "Apply a partial patch to one event on the named calendar instance, then reflect the verified canonical event back into the warehouse. Idempotent at the provider level — repeating a no-op patch is safe. `scope` controls recurring-series semantics: `'this_instance'` (default) edits one occurrence; `'this_and_future'` truncates the master series and creates a new one starting at this instance (gcal/graph only — caldav rejects with `CALENDAR_RRULE_UNSUPPORTED`); `'series'` patches the master RRULE. Returns `{ source_id }` on verified success.",
+    "description": "Apply a partial patch to one event on the named calendar instance, then reflect the verified canonical event back into the warehouse. Idempotent at the provider level — repeating a no-op patch is safe. `scope` controls recurring-series semantics: `'this_instance'` (default) edits one occurrence; `'this_and_future'` truncates the master series and creates a new one starting at this instance (gcal/graph only — caldav rejects with `CALENDAR_RRULE_UNSUPPORTED`); `'series'` patches the master RRULE. A recipe that keeps the event up to date may also send `last_written`, what it last wrote there by the event's own field names: a value changed since is then replaced only after the owner is asked, whatever they allowed ahead. Returns `{ source_id }` on verified success.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -1194,7 +1194,7 @@ const MANIFESTS = [
   {
     "slug": "connection",
     "name": "Connection (direct)",
-    "description": "HOST dispatch primitive for outbound calls against an enrolled connection record — NOT a recipe ingredient. Its three callers are D-234 peer exchange (peer-ask delivery, the answer going home, withdrawal notices); each pins connection_kind and pins the tool to a literal constant, and each dispatches run-less on purpose, because preflight is a property of a RUN and there is none here. Recipes are refused on BOTH roads (§ 234.4p.16c): a literal bind fails authoring validation (connection_direct_not_recipe_bindable) and a resolved bind — including the templated `{{config.slug}}` shape a validator cannot see — fails at the adapter (CONNECTION_DIRECT_NOT_RECIPE_BINDABLE, keyed on `stepMeta` presence, which the engine sets for every step and the host callers never pass). To reach a connection FROM a recipe, call the operation its pack declares: enrolling an MCP connection generates one op per tool, each with its own risk tier and approval. Wrapper ingredients with `kind: 'connection'` share this adapter but are ordinary ingredients carrying their own per-op declarations. ⛔ `permission` here is an AUDIT INTENT string, never a gate (it only fills the activity row's intent column), and `risk_tier: 'admin'` is not one either — at the contract-less owner ceiling admin RELAXES to silent, which is why the run-less host callers raise nothing. Per-kind input, flat: mcp = `tool` + `args` (or `resource` / `resources_list`); notification = the subtype's payload fields (`text` / `title` / `link_url`). ⛔ THE api KIND IS UNREACHABLE THROUGH THIS SLUG: `method` is a D-112 ENGINE_LOCKED_INPUT_KEY, stripped from every untrusted step input, and only a catalog-gateway `surface_dispatch` skips that strip — which never targets this slug. Use a catalog op for HTTP.",
+    "description": "HOST dispatch primitive for outbound calls against an enrolled connection record — NOT a recipe ingredient. Its three callers are D-234 peer exchange (peer-ask delivery, the answer going home, withdrawal notices); each pins connection_kind and pins the tool to a literal constant, and each dispatches run-less on purpose, because preflight is a property of a RUN and there is none here. Recipes are refused on BOTH roads (§ 234.4p.16c): a literal bind fails authoring validation (connection_direct_not_recipe_bindable) and a resolved bind — including the templated `{{config.slug}}` shape a validator cannot see — fails at the adapter (CONNECTION_DIRECT_NOT_RECIPE_BINDABLE, keyed on `stepMeta` presence, which the engine sets for every step and the host callers never pass). To reach a connection FROM a recipe, call the operation its pack declares: enrolling an MCP connection generates one op per tool, each with its own risk tier and approval. Wrapper ingredients with `kind: 'connection'` share this adapter but are ordinary ingredients carrying their own per-op declarations. `permission` here is an AUDIT INTENT string, never a gate (it only fills the activity row's intent column), and `risk_tier: 'admin'` is not one either — at the contract-less owner ceiling admin RELAXES to silent, which is why the run-less host callers raise nothing. Per-kind input, flat: mcp = `tool` + `args` (or `resource` / `resources_list`); notification = the subtype's payload fields (`text` / `title` / `link_url`). THE api KIND IS UNREACHABLE THROUGH THIS SLUG: `method` is a D-112 ENGINE_LOCKED_INPUT_KEY, stripped from every untrusted step input, and only a catalog-gateway `surface_dispatch` skips that strip — which never targets this slug. Use a catalog op for HTTP.",
     "author": "recued",
     "kind": "connection",
     "version": 1,
@@ -1219,7 +1219,7 @@ const MANIFESTS = [
   {
     "slug": "connection-mcp-read",
     "name": "MCP Tool Call (read)",
-    "description": "Kernel dispatch surface for a READ-classified tool on an enrolled MCP connection (D-177 P2b). Backs the chat Tier-3 path: the chat agent's `<connection>.<tool>` call routes through the run-ingredient kernel recipe onto this manifest, so the commit Gateway stamps the action envelope and the policy verdict applies like every other dispatch. The read tier is not self-declared at call time — the server's connection-adapter gate re-checks the user's per-tool classification (Settings → Connections → Tools) at dispatch and refuses any tool the user has not enabled and classified 'read' (MCP_TOOL_NOT_CLASSIFIED). connection_kind is pinned to 'mcp' by the same gate. Recipes may bind this directly, subject to the identical classification gate. ⛔ There is no escape hatch for an UNCLASSIFIED tool: the admin-tier `connection` slug this line used to name is a host primitive recipes are now refused on (§ 234.4p.16c). Classify the tool under Settings → Connections → Tools, or call the op the connection's generated pack declares for it.",
+    "description": "Kernel dispatch surface for a READ-classified tool on an enrolled MCP connection (D-177 P2b). Backs the chat Tier-3 path: the chat agent's `<connection>.<tool>` call routes through the run-ingredient kernel recipe onto this manifest, so the commit Gateway stamps the action envelope and the policy verdict applies like every other dispatch. The read tier is not self-declared at call time — the server's connection-adapter gate re-checks the user's per-tool classification (Settings → Connections → Tools) at dispatch and refuses any tool the user has not enabled and classified 'read' (MCP_TOOL_NOT_CLASSIFIED). connection_kind is pinned to 'mcp' by the same gate. Recipes may bind this directly, subject to the identical classification gate. There is no escape hatch for an UNCLASSIFIED tool: the admin-tier `connection` slug this line used to name is a host primitive recipes are now refused on (§ 234.4p.16c). Classify the tool under Settings → Connections → Tools, or call the op the connection's generated pack declares for it.",
     "author": "recued",
     "kind": "connection",
     "version": 1,
@@ -1245,7 +1245,7 @@ const MANIFESTS = [
   {
     "slug": "connection-mcp-write",
     "name": "MCP Tool Call (write)",
-    "description": "Kernel dispatch surface for a WRITE-classified tool on an enrolled MCP connection (D-177 P2b). Backs the chat Tier-3 path: the chat agent's `<connection>.<tool>` call routes through the run-ingredient kernel recipe onto this manifest, so the commit Gateway stamps the action envelope and the policy verdict applies like every other dispatch — and because it is a write, in the owner's chat (which follows each op's approval) a write-classified external tool call holds for approval instead of dispatching immediately (the D-177 N.12 hole closure). The server's connection-adapter gate re-checks the user's per-tool classification (Settings → Connections → Tools) at dispatch and refuses any tool the user has not enabled and classified (MCP_TOOL_NOT_CLASSIFIED); read-classified tools pass (over-gating is safe). connection_kind is pinned to 'mcp' by the same gate. Recipes may bind this directly, subject to the identical gates. ⛔ There is no escape hatch for an UNCLASSIFIED tool: the admin-tier `connection` slug this line used to name is a host primitive recipes are now refused on (§ 234.4p.16c). Classify the tool under Settings → Connections → Tools, or call the op the connection's generated pack declares for it.",
+    "description": "Kernel dispatch surface for a WRITE-classified tool on an enrolled MCP connection (D-177 P2b). Backs the chat Tier-3 path: the chat agent's `<connection>.<tool>` call routes through the run-ingredient kernel recipe onto this manifest, so the commit Gateway stamps the action envelope and the policy verdict applies like every other dispatch — and because it is a write, in the owner's chat (which follows each op's approval) a write-classified external tool call holds for approval instead of dispatching immediately (the D-177 N.12 hole closure). The server's connection-adapter gate re-checks the user's per-tool classification (Settings → Connections → Tools) at dispatch and refuses any tool the user has not enabled and classified (MCP_TOOL_NOT_CLASSIFIED); read-classified tools pass (over-gating is safe). connection_kind is pinned to 'mcp' by the same gate. Recipes may bind this directly, subject to the identical gates. There is no escape hatch for an UNCLASSIFIED tool: the admin-tier `connection` slug this line used to name is a host primitive recipes are now refused on (§ 234.4p.16c). Classify the tool under Settings → Connections → Tools, or call the op the connection's generated pack declares for it.",
     "author": "recued",
     "kind": "connection",
     "version": 1,
@@ -2513,7 +2513,7 @@ const MANIFESTS = [
   {
     "slug": "file-folders",
     "name": "List the folders a file can be saved into",
-    "description": "The owner's connected folders (file instances), each with `folder` (its name, which file-save-to-folder takes), `adapter` (fs for a folder on this machine), `root_name` (a folder on this machine's own name on disk), `writable` (whether a file can be saved into it now), and `subfolders` (the folders inside it that hold files, as paths from it). An empty folder holds no file, so it is not listed: a path names it, and a save creates it.",
+    "description": "The owner's connected folders (file instances), each with `folder` (its name, which file-save-to-folder takes), `adapter` (fs for a folder on this machine), `root_name` (a folder on this machine's own name on disk), `writable` (whether a file can be saved into it now), `subfolders` (the folders inside it, as paths from it: at most 50, those nearest the top first) and `inside` (the same as one line, with how many more there are). An empty folder is known only in a folder on this machine; elsewhere a path names it, and a save creates it.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2652,7 +2652,7 @@ const MANIFESTS = [
   {
     "slug": "csv-transform",
     "name": "Transform CSV files into a new file",
-    "description": "Apply an explicit operation to source (stored file_ref), save a new CSV and return file_ref, counts, bounded preview and source hashes. Original files remain unchanged. Prefer the individual CSV Toolkit recipes for argument documentation. operation=filter: conditions [{column,operator,value,comparison}], match=all|any; project: columns, names; concat: other_source, schema=strict|union; join: other_source, left_keys, right_keys, join_type=inner|left|full, duplicates=error|all, right_prefix; diff: other_source, keys, compare_columns; aggregate: group_by, aggregations [{op:count|sum|avg|min|max,column,as}], empty_numeric=error|skip, average_scale=0..12. delimiter and other_delimiter default comma. Exact text keys; blank join keys never match. Decimals require explicit comparison=decimal and plain decimal text. Strict UTF-8 input, 32 MiB per file, 250000 rows, 256 columns, 2000000 cells; fail before saving on errors or limits. Output uses comma delimiters.",
+    "description": "Apply an explicit operation to stored CSV files, save a new CSV and return file_ref, counts, bounded preview and source hashes. Original files remain unchanged. Prefer the individual CSV Toolkit recipes for argument documentation. Reconcile takes sources [{file_ref,membership_column,delimiter?}], keys and optional retained columns. The other operations take source (stored file_ref). operation=filter: conditions [{column,operator,value,comparison}], match=all|any; project: columns, names; concat: other_source, schema=strict|union; join: other_source, left_keys, right_keys, join_type=inner|left|full, duplicates=error|all, right_prefix; diff: other_source, keys, compare_columns; aggregate: group_by, aggregations [{op:count|sum|avg|min|max,column,as}], empty_numeric=error|skip, average_scale=0..12. delimiter and other_delimiter default comma. Exact text keys; blank join keys never match. Decimals require explicit comparison=decimal and plain decimal text. Strict UTF-8 input, 32 MiB per file, 250000 rows, 256 columns, 2000000 cells; fail before saving on errors or limits. Output uses comma delimiters.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2669,6 +2669,7 @@ const MANIFESTS = [
       "source": null,
       "delimiter": null,
       "operation": null,
+      "sources": null,
       "other_source": null,
       "other_delimiter": null,
       "conditions": null,
@@ -3311,7 +3312,7 @@ const MANIFESTS = [
   {
     "slug": "http-get",
     "name": "HTTP Get",
-    "description": "Kernel backing ingredient for the Tier-K `core.http.get` op (D-345). The server fetches a public web address itself (no browser, nothing of the owner's sent: no cookies, no credentials) and returns what the site answered: `{ url, status, status_text, type, size, headers, json?, text?, truncated?, note? }` — `url` after redirects, `json` parsed for a JSON answer, `text` up to 40,000 characters for any other text, and for anything else a `note` that Download takes it. `headers_only: true` asks for the headers alone (HEAD). Refuses an address that is not public (loopback, private, link-local, shared, metadata), checked for every address the name resolves to and every redirect. read-tier: changes nothing.",
+    "description": "Kernel backing ingredient for the Tier-K `core.http.get` op (D-345). The server fetches a public web address itself (no browser, nothing of the owner's sent: no cookies, no credentials) and returns what the site answered: `{ url, status, status_text, type, size, headers, json?, text?, truncated?, note? }` — `url` after redirects, `json` parsed for a JSON answer, `text` up to 40,000 characters for any other text, and for anything else a `note` that Download takes it. `headers_only: true` asks for the headers alone (HEAD). Use `feed_address` alone for up to 16 public RSS or Atom items as JSON over HTTPS, with no redirects. Refuses an address that is not public (loopback, private, link-local, shared, metadata), checked for every address the name resolves to and every redirect. read-tier: changes nothing.",
     "author": "recued",
     "kind": "storage",
     "surface_kind": "reading",
@@ -3327,6 +3328,7 @@ const MANIFESTS = [
     ],
     "input": {
       "address": null,
+      "feed_address": null,
       "headers_only": false
     },
     "output": {
@@ -3890,6 +3892,61 @@ const MANIFESTS = [
     }
   },
   {
+    "slug": "file-describe",
+    "name": "Look up one stored file",
+    "description": "D-417 — one stored file's details by its id alone, wherever it is kept: received, in a watched folder, or a connected file source's. Returns { found, file_id, filename, mime_type, size, folder, origin, scan_status, version }, never what is in it. file_id is the file's own id, also when the id given is that of the copy a message keeps. folder is said as save-to-folder takes one, and null for a file in none. version tells this file from another saved later under the same name in the same place. found is false when no such file is here now, or with missing: 'refuse' the read fails FILE_UNAVAILABLE, which an automation reports to the owner and keeps running past (a fail_on over found is never reported).",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "file",
+      "warehouse",
+      "read"
+    ],
+    "input": {
+      "file_id": null,
+      "missing": null
+    },
+    "output": {
+      "found": "found",
+      "file_id": "file_id",
+      "filename": "filename",
+      "mime_type": "mime_type",
+      "size": "size",
+      "folder": "folder",
+      "origin": "origin",
+      "scan_status": "scan_status",
+      "version": "version"
+    }
+  },
+  {
+    "slug": "file-scan",
+    "name": "Check files for viruses",
+    "description": "D-417 — the virus check a recipe asks for before it uses files: file_ids, a list. Returns { clean: true, files } only when every one is clean. A file no scan has checked is scanned now, by the scan recipe installed on this server (a recipe that starts on a received file and writes set-scan-status: the ClamAV and Windows Defender scan packs). A file that is flagged, gone, or that the scan could not check fails FILE_UNAVAILABLE, which an automation reports to the owner and keeps running past; with no scan installed the step fails NOT_CONFIGURED, which stops the automation and says what to install. Received files only: pass the copy core.mail.file-compose made of a connected folder's file (its attachments), not the folder's own id. An empty list is clean. Put it behind a setting that starts off: Recued sends without a scan unless the owner asks for one.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "file",
+      "security",
+      "virus-scan",
+      "read"
+    ],
+    "input": {
+      "file_ids": null
+    },
+    "output": {
+      "clean": "clean",
+      "files": "files"
+    }
+  },
+  {
     "slug": "file-write",
     "name": "Write a file record to a warehouse file collection",
     "description": "Persist bytes to a record on the named file instance. Body is base64-encoded in the input so the rpc envelope stays JSON-clean. `mime` is optional — when omitted the adapter falls back to extension-based detection (fs) or the adapter's default (s3, ext-downloads). Creates the record when absent, overwrites in place when present. Rejects with `FILE_CAPABILITY_DENIED` when the instance lacks the `write` cap, `FILE_INSTANCE_DEGRADED` when auth has drifted, `FILE_TOO_LARGE` when the body exceeds the adapter's v1 ceiling. Returns `{ ok: true, bytes_written }` on success.",
@@ -4063,6 +4120,98 @@ const MANIFESTS = [
     }
   },
   {
+    "slug": "mail-forward-compose",
+    "name": "Write a forward of one email",
+    "description": "D-348 — a forward of one email in data.mail.{slug} (by record_id), whole: the subject and text the app's Forward writes (the note, then the original's From, Date, Subject, To and Cc, then its whole text; Fwd: on the subject unless it has one) and every file the email came with, by file id. The original is checked at its mailbox first. A read: nothing is sent and nothing is marked read. Send subject, body and attachments with mail-send from the same mailbox. Given recipient (the one address it goes to), it also returns the reconciliation_id that sends this forward once, the same for the email read again or moved, and already_sent when that forward went. It refuses an email it cannot carry whole, never thinning it: MAIL_FORWARD_UNAVAILABLE when no mailbox holds it now, its text is too long to quote, a file is not saved on this server or is over 25 MB, or the server is paused; MAIL_SEND_NOT_CAPABLE when its mailbox cannot send.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "mail",
+      "warehouse",
+      "read",
+      "forward"
+    ],
+    "input": {
+      "slug": null,
+      "record_id": null,
+      "note": null,
+      "recipient": null
+    },
+    "output": {
+      "subject": "subject",
+      "body": "body",
+      "attachments": "attachments",
+      "files": "files",
+      "reconciliation_id": "reconciliation_id",
+      "already_sent": "already_sent"
+    }
+  },
+  {
+    "slug": "mail-attachments-read",
+    "name": "List one email's files",
+    "description": "D-348 — the files saved from one email in data.mail.{slug} (by record_id), each checked against that email's own mailbox, as the app lists them: attachments (file_id, filename, mime_type, size) for each file this server holds a readable copy of, file_ids (their ids, for mail-send's attachments or a foreach), unavailable (each linked file without one, and why), warnings, and truncated past 100 files. An inline image is listed like an attached file. found is false for an email the mailbox does not hold, or with missing: 'refuse' the read fails MAIL_MESSAGE_GONE, which an automation reports to the owner and keeps running past (a fail_on over found is never reported).",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "mail",
+      "warehouse",
+      "read",
+      "attachments"
+    ],
+    "input": {
+      "slug": null,
+      "record_id": null,
+      "missing": null
+    },
+    "output": {
+      "found": "found",
+      "attachments": "attachments",
+      "file_ids": "file_ids",
+      "unavailable": "unavailable",
+      "warnings": "warnings",
+      "truncated": "truncated"
+    }
+  },
+  {
+    "slug": "mail-file-compose",
+    "name": "Write an email around one file",
+    "description": "D-417 — an email that carries one stored file, by its id, ready for mail-send: subject and body (the words given, else the file's name), attachments and file. The file or no email: one gone from the server, over the size an email carries, of a size not known here, or still being written fails FILE_UNAVAILABLE, which an automation reports to the owner and keeps running past. A connected folder's file is attached as a copy, kept in the received files, so what the owner approves is what goes. Given the one address it goes to (recipient), reconciliation_id makes mail-send send this file there once, and already_sent says it went. A read: nothing is sent.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "mail",
+      "file",
+      "read",
+      "attachment"
+    ],
+    "input": {
+      "file_id": null,
+      "subject": null,
+      "message": null,
+      "recipient": null
+    },
+    "output": {
+      "subject": "subject",
+      "body": "body",
+      "attachments": "attachments",
+      "file": "file",
+      "reconciliation_id": "reconciliation_id",
+      "already_sent": "already_sent"
+    }
+  },
+  {
     "slug": "mail-hand-to-ai-automation",
     "name": "Hand a message to its AI automation",
     "description": "D-410 — the step of a recipe that declares AI automation support (metadata.ai_automation). Hands one message in data.mail.{slug} (address it by record_id, from a mail trigger's context.event.payload) to the AI automation the run's dish is: the automation rates it, works out the floors under its rank from what the message cannot fake, and starts its case's turn in the thread's Chat, under its own grid. Only a run its dish's trigger started hands a message; a dish its owner has not switched over keeps today's rules and hands nothing. Returns { handed, outcome, case_id, reason }: outcome is handed (the message waits for its turn), stood_down (another automation works this thread), or not_handled, with the reason (not_from_trigger, not_switched_over, model_unset, mail_gone, no_sender, own_mail, blocked_sender, automatic_mail; thread_held when stood down).",
@@ -4216,7 +4365,7 @@ const MANIFESTS = [
   {
     "slug": "mail-get",
     "name": "Mail Get",
-    "description": "Fetches a single mail record from the warehouse by record_id. Returns the full canonical mail JSON; missing records return { record: null }. Symmetric with calendar-get — the load-record primitive recipes use when a mail-watcher trigger surfaces a record_id and the body wants to materialize {{step.record.*}} for downstream step.* refs (no nested templates required).",
+    "description": "Fetches a single mail record from the warehouse by record_id. Returns the full canonical mail JSON; missing records return { record: null }, or with missing: 'refuse' fail MAIL_MESSAGE_GONE, which an automation reports to the owner and keeps running past (a fail_on over the null is never reported). Symmetric with calendar-get — the load-record primitive recipes use when a mail-watcher trigger surfaces a record_id and the body wants to materialize {{step.record.*}} for downstream step.* refs (no nested templates required).",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -4230,7 +4379,8 @@ const MANIFESTS = [
     ],
     "input": {
       "slug": null,
-      "record_id": null
+      "record_id": null,
+      "missing": null
     },
     "output": {
       "record": "record"
@@ -4291,7 +4441,7 @@ const MANIFESTS = [
   {
     "slug": "mail-sent-reconcile",
     "name": "Reconcile one outbound send against provider source truth",
-    "description": "Answers exactly one question: did the message you claimed at this reconciliation_id actually leave the building? It takes the reconciliation_id and NOTHING else. Core reads the claim mail-send durably wrote BEFORE it dispatched, derives the whole provider query from that row — recipient, subject, time window, and the attachment byte-proof — and asks the provider's Sent source truth. You cannot supply the recipient, the sender, the subject, the window, the provider evidence, the ambiguity reason, or the outcome: a caller who could author those could forge a match, and a forged match marks a document DELIVERED that was never sent. The claim settles on the provider's verdict, never on a status you name. ⛔ NOTHING HERE AUTHORIZES A RESEND, INCLUDING not_found. Absent from the Sent folder is not the same as not sent — the provider may not have indexed it, the window can miss it, IMAP lags — so not_found and unavailable change nothing at all, and the claim stays exactly where a machine must not re-send it from. Only matched settles it (reconciled, pinning the provider message id), and contradictory evidence settles it ambiguous for a human. A settled claim never moves again, so repeated calls do not churn it. Re-sending an unresolved claim is a decision for the owner, not for a retry.",
+    "description": "Answers exactly one question: did the message you claimed at this reconciliation_id actually leave the building? It takes the reconciliation_id and NOTHING else. Core reads the claim mail-send durably wrote BEFORE it dispatched, derives the whole provider query from that row — recipient, subject, time window, and the attachment byte-proof — and asks the provider's Sent source truth. You cannot supply the recipient, the sender, the subject, the window, the provider evidence, the ambiguity reason, or the outcome: a caller who could author those could forge a match, and a forged match marks a document DELIVERED that was never sent. The claim settles on the provider's verdict, never on a status you name. NOTHING HERE AUTHORIZES A RESEND, INCLUDING not_found. Absent from the Sent folder is not the same as not sent — the provider may not have indexed it, the window can miss it, IMAP lags — so not_found and unavailable change nothing at all, and the claim stays exactly where a machine must not re-send it from. Only matched settles it (reconciled, pinning the provider message id), and contradictory evidence settles it ambiguous for a human. A settled claim never moves again, so repeated calls do not churn it. Re-sending an unresolved claim is a decision for the owner, not for a retry.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -4399,6 +4549,74 @@ const MANIFESTS = [
     "output": {
       "notified": "notified",
       "reason": "reason"
+    }
+  },
+  {
+    "slug": "mail-document-reminder-send",
+    "name": "Remind a client about missing documents, with an upload link",
+    "description": "Email the client of one Client Document Intake request about the documents they still owe, with an upload link the server makes for this email. request is the request's record id; documents are the record ids of the missing documents the email names, 1 to 20, and the page behind the link lists exactly these. to must be the client email on that request. subject and body are plain text; write [new upload link] in the body where the link goes. The link is put in as the email leaves: this step never returns it and no run shows it, so do not promise to show or repeat it. It works for seven days; earlier links of the request keep working until their own end. upload_link is new, which is also what leaving it out means. Only when the owner gave you an upload link of their own: pass that as upload_link and write it in the body in place of [new upload link]; then no link is made. The same documents are asked for once while their link works: a repeat sends nothing, makes no link and answers already_sent with the first email's message_id, sent_at and link_ends_at. In the last 12 hours of a link, or after it, a repeat is a new reminder with a new link; an email with the owner's own link goes out once for each list of documents. Refused, with nothing sent, when the request is closed, a named document is no longer missing, all of them wait for the owner's look, or the server has no public address. MAIL_SEND_CLAIM_UNRESOLVED means nobody knows whether the last one went out: the owner has been asked, so do not retry before they answer. Call core.mail.document-reminder.status first, so the owner is not asked to approve a reminder that is not due.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "action",
+    "risk_tier": "write",
+    "permission": "mail_send",
+    "authority_args": [
+      "request",
+      "to",
+      "sender_mail_instance"
+    ],
+    "tags": [
+      "kernel",
+      "mail",
+      "send",
+      "documents",
+      "reminder",
+      "write"
+    ],
+    "input": {
+      "request": null,
+      "to": null,
+      "sender_mail_instance": null,
+      "documents": null,
+      "upload_link": null,
+      "subject": null,
+      "body": null
+    },
+    "output": {
+      "message_id": "message_id",
+      "sent_at": "sent_at",
+      "already_sent": "already_sent",
+      "link_ends_at": "link_ends_at"
+    }
+  },
+  {
+    "slug": "mail-document-reminder-status",
+    "name": "Check whether a client needs a reminder about documents",
+    "description": "Say whether a reminder about these missing documents of one Client Document Intake request is due, before core.mail.document-reminder.send. Takes the same request, documents and upload_link. already_sent is true when the client has a reminder of exactly these documents and its link still works; message_id, sent_at and link_ends_at then describe that email (link_ends_at is null when the owner gave the link). handed_in lists those of the named documents that the client has handed in: they wait for the owner's look, so leave them out of the email, and when it is all of them there is nothing to ask for. Takes up to 100 documents. Nothing is sent and no link is made.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": [
+      "kernel",
+      "mail",
+      "documents",
+      "reminder",
+      "read"
+    ],
+    "input": {
+      "request": null,
+      "documents": null,
+      "upload_link": null
+    },
+    "output": {
+      "already_sent": "already_sent",
+      "handed_in": "handed_in",
+      "message_id": "message_id",
+      "sent_at": "sent_at",
+      "link_ends_at": "link_ends_at"
     }
   },
   {
@@ -4823,9 +5041,9 @@ const MANIFESTS = [
   {
     slug: 'situation-query', name: 'Read situation', author: 'recued', kind: 'storage', version: 1,
     category: 'data', risk_tier: 'read', tags: ['kernel', 'situation', 'read'],
-    description: 'Read a bounded, ranked situation for a time or span. Each source retains its own verb and data grant; contract spheres restrict every value and count. Returns actual what/when/where/who values, verdicts, reasons and evidence. Cannot request digest-only history or mutate anything.',
+    description: 'Read what is on for the owner on a day, over days or at a moment, ranked: calendar events, tasks, reminders, promises, bookings, birthdays, trips, renewals, and bills and reservations from email. `time` is "today", "tomorrow", "2026-11-05" or {"first_day","last_day"} with both included, on the owner\'s clock, or Unix ms. `day` says which day was read, `looked_at` what was read, `calendars` which are up to date, and `target_days` the pursuits whose target date is in it. Each source retains its own verb and data grant; contract spheres restrict every value and count. Returns actual what/when/where/who values, verdicts, reasons and evidence. Cannot request digest-only history or mutate anything.',
     input: { time: null, place: null, people: null, subjects: null, text: null, changed_since: null, limit_clusters: null, limit_items: null },
-    output: { clusters: 'clusters', omitted: 'omitted', ambiguous: 'ambiguous' },
+    output: { day: 'day', looked_at: 'looked_at', calendars: 'calendars', note: 'note', target_days: 'target_days', clusters: 'clusters', omitted: 'omitted', ambiguous: 'ambiguous' },
   },
   {
     slug: 'asset-observe', name: 'Record bound asset observations', author: 'recued', kind: 'storage', version: 1,

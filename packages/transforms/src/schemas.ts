@@ -173,6 +173,10 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     source: OPT('object'),
     sources: OPT('array'),
   },
+  reconcile_rows: {
+    array: REQ('array'), with: REQ('array'), keys: REQ('array'), value_field: REQ('string'),
+    decisions_field: REQ('string'), fill: OPT('array'),
+  },
   enrich_by: {
     array: REQ('array'),
     with: REQ('array'),
@@ -305,6 +309,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     date: REQ('any'),
     format: REQ('string'),
     time_zone: OPT('string'),
+    days: OPT('number'),
   },
   date_add: {
     date: REQ('any'),
@@ -321,6 +326,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     input: REQ('any'),
     require_offset: OPT('boolean'),
     time_zone: OPT('string'),
+    deadline: OPT('boolean'),
   },
   is_past: {
     date: REQ('any'),
@@ -421,6 +427,8 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
   'pii-protect': {
     data: REQ('any'),
     fields: OPT('array'),
+    // `{ data, fields }`: what else a `content` text in `data` can have a name from. It is looked for, and goes on nowhere.
+    known: OPT('object'),
   },
   'pii-restore': {
     data: REQ('any'),
@@ -438,6 +446,17 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
   },
   to_summary: {
     fields: REQ('array'),
+  },
+  // One amount (`amount`), the total of a list (`array`), or each row's own from a `map` with no `field` (`row`).
+  amount_text: {
+    amount: OPT('any'),
+    currency: OPT('string'),
+    array: OPT('array'),
+    row: OPT('object'),
+    amount_field: OPT('string'),
+    currency_field: OPT('string'),
+    unit: OPT_ENUM(['major', 'minor']),
+    decimals: OPT('object'),
   },
   // Serialize rows → a CSV string artifact. `columns` is optional (omitted →
   // columns derived from the union of row keys); accepts field-name strings or
@@ -610,51 +629,4 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
 export const getTransformSchema = (name: string): TransformSchema | undefined =>
   TRANSFORM_SCHEMAS[name];
 
-/** Where `map` apply-mode injects the per-item field value: the target
- *  transform's value-input parameter name. The dominant convention is
- *  `input` (string / numeric / logic transforms — the default); the
- *  exceptions are listed here. One table shared by the runtime injection
- *  (collection.ts apply mode) and the recipe validator's apply-target
- *  param check, so the two can't drift.
- *
- *  History: apply mode used to inject as `from` whenever `field` was set,
- *  which only `date_diff` reads — every other field-carrying apply target
- *  (`compare` → left, `switch`/`math`-classic → input, `is_past` /
- *  `is_future` / `date_format` / `date_add` → date) silently computed on
- *  undefined and attached null / a wrong constant.
- *
- *  ⚠ ADDING AN ENTRY HERE UNBLOCKS A TARGET — `apply_target_incompatible`
- *  rejects any target whose schema lacks the injected param, so a transform
- *  is unusable in apply mode until it appears here (or already reads
- *  `input`). Two conditions have to hold before adding one:
- *
- *    1. The value param is unambiguous — the target takes exactly one
- *       "the thing being operated on" parameter.
- *    2. The target's schema does NOT declare `field`. Apply mode spreads
- *       every non-(array|apply|output_field) key of the map step into the
- *       target, so the step's `field` — which apply mode ALREADY uses to
- *       extract the per-item value — would arrive as the target's `field`
- *       too and mean something different. `sum`, `unique`, `pluck`,
- *       `min_by`, `filter`, `sort` and friends all collide that way: you
- *       cannot say "extract item.rows, then sum .amount inside it" with one
- *       `field`. They stay blocked deliberately, not by oversight. */
-export const APPLY_VALUE_PARAM: Record<string, string> = {
-  date_diff: 'from',
-  date_add: 'date',
-  date_format: 'date',
-  // A whole row, from a `map` with no `field`.
-  event_when: 'event',
-  is_past: 'date',
-  is_future: 'date',
-  compare: 'left',
-  // {array, separator} — no `field`, so no collision. Turning a per-row array
-  // into a testable string is the common shape (`pubTypeList.pubType` →
-  // "Retracted Publication; Journal Article"). Conditions also support exact
-  // array membership through `contains`; joining remains useful for display
-  // and text substring matching.
-  join: 'array',
-};
-
-/** Resolve the apply-mode value parameter for a transform name. */
-export const applyValueParam = (name: string): string =>
-  APPLY_VALUE_PARAM[name] ?? 'input';
+export { APPLY_VALUE_PARAM, applyValueParam } from '@recued/contracts';

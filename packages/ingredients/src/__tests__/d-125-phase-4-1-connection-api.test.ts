@@ -1168,6 +1168,120 @@ describe('connection.api handler — status classification', () => {
 });
 
 // ────────────────────────────────────────────────────────────────
+// The app's own reason for refusing a call
+// ────────────────────────────────────────────────────────────────
+
+describe('connection.api handler — the reason an app gives for refusing', () => {
+  const refusal = async (
+    body: string | null, status: number,
+    { type = 'application/json', auth = { type: 'none' }, tier = 'write', url }: {
+      readonly type?: string; readonly auth?: ConnectionAuth; readonly tier?: string; readonly url?: string;
+    } = {},
+  ): Promise<IngredientError> => {
+    const { deps } = mkDeps(auth, () => {
+      const response = new Response(body, { status, statusText: 'Status Text', headers: { 'content-type': type } });
+      if (url !== undefined) Object.defineProperty(response, 'url', { value: url });
+      return response;
+    });
+    const thrown = await createConnectionApiHandler(deps)(
+      mkRow(), { method: 'POST', path: '/x' }, mkCall({ slug: 'n8n', risk_tier: tier as ResolvedCall['risk_tier'] }),
+    ).then(() => undefined, (error: unknown) => error);
+    if (!(thrown instanceof IngredientError)) throw new Error('the call was not refused');
+    return thrown;
+  };
+
+  it.each([
+    // n8n 2.49.9, read off a real one.
+    [{ message: 'Cannot delete a published workflow. Unpublish it before deleting.' }, 'Cannot delete a published workflow. Unpublish it before deleting.'],
+    // Google and Stripe keep it one level down.
+    [{ error: { code: 400, message: 'Invalid value for: maxResults', status: 'INVALID_ARGUMENT' } }, 'Invalid value for: maxResults'],
+    // Salesforce answers with a list.
+    [[{ message: 'Required fields are missing: [Name]', errorCode: 'REQUIRED_FIELD_MISSING', fields: ['Name'] }], 'Required fields are missing: [Name]'],
+    [{ errors: [{ message: 'Due date is in the past' }] }, 'Due date is in the past'],
+    [{ errors: ['Email is taken'] }, 'Email is taken'],
+    // Shopify names the field, and Telegram calls it a description.
+    [{ errors: { title: ["can't be blank"], price: ['is not a number'] } }, "title: can't be blank"],
+    [{ errors: 'Not allowed here' }, 'Not allowed here'],
+    [{ ok: false, error_code: 400, description: 'Bad Request: chat not found' }, 'Bad Request: chat not found'],
+    // OAuth's own shape: the sentence, not the code.
+    [{ error: 'invalid_request', error_description: 'The start time is missing.' }, 'The start time is missing.'],
+    [{ error: 'not_found' }, 'not_found'],
+    // RFC 9457: the detail says more than the title.
+    [{ type: 'about:blank', title: 'Conflict', detail: 'That time was booked a moment ago.' }, 'That time was booked a moment ago.'],
+    // QuickBooks: the message is the kind of error, and the detail is what is wrong.
+    [{ Fault: { Error: [{ Message: 'Duplicate Name Exists Error', Detail: 'The name supplied already exists. : null', code: '6240', element: '' }], type: 'ValidationFault' }, time: '2026-12-24T09:00:00.000-08:00' },
+      'The name supplied already exists.'],
+    [{ Fault: { Error: [{ Message: 'Object Not Found', code: '610' }], type: 'ValidationFault' } }, 'Object Not Found'],
+    // Xero: one list for each record that was sent, as in its OpenAPI file; and what it says of a sign-in.
+    [{ ErrorNumber: 10, Type: 'ValidationException', Message: 'A validation exception occurred', Elements: [{ Code: '123456', ValidationErrors: [{ Message: 'Please enter a unique Name.' }] }] },
+      'Please enter a unique Name.'],
+    [{ ErrorNumber: 10, Type: 'ValidationException', Message: 'A validation exception occurred', Elements: [] }, 'A validation exception occurred'],
+    [{ Type: null, Title: 'Forbidden', Status: 403, Detail: 'AuthenticationUnsuccessful' }, 'AuthenticationUnsuccessful'],
+  ])('says it in the app\'s own words: %j', async (body, words) => {
+    expect((await refusal(JSON.stringify(body), 409)).message).toBe(`n8n returned 409 Status Text: ${words}`);
+  });
+
+  it('reads plain text and a problem document, never a web page', async () => {
+    expect((await refusal('Name is required', 422, { type: 'text/plain; charset=utf-8' })).message)
+      .toBe('n8n returned 422 Status Text: Name is required');
+    expect((await refusal('{"detail":"Out of credit"}', 403, { type: 'application/problem+json' })).message)
+      .toBe('n8n returned 403 Status Text: Out of credit');
+    expect((await refusal('<html><body>Not here</body></html>', 404, { type: 'text/html' })).message).toBe('n8n returned 404 Status Text');
+  });
+
+  it.each([['{}'], ['{"message":"  "}'], ['{"message":{"text":"x"}}'], ['{"errors":[]}'], ['{"errors":{}}'], ['not json'], ['null'], [null],
+    ['{"message":"status text"}']])(
+    'stays as it was when the answer gives no reason: %j', async (body) => {
+      expect((await refusal(body, 404)).message).toBe('n8n returned 404 Status Text');
+    });
+
+  it('is one line, and a short one', async () => {
+    expect((await refusal(JSON.stringify({ message: 'No.\n\n  Try\u200b again\tlater.' }), 400)).message)
+      .toBe('n8n returned 400 Status Text: No. Try again later.');
+    const said = (await refusal(JSON.stringify({ message: 'é'.repeat(5_000) }), 400)).message;
+    expect(said).toBe(`n8n returned 400 Status Text: ${'é'.repeat(299)}…`);
+    // An answer larger than a reason ever is, is not read for one.
+    expect((await refusal(JSON.stringify({ message: 'x'.repeat(70_000) }), 400)).message).toBe('n8n returned 400 Status Text');
+  });
+
+  it('never repeats the credential the call was made with', async () => {
+    const token = 'sk_test_0123456789abcd';
+    const auths: ConnectionAuth[] = [
+      { type: 'bearer', token }, { type: 'basic', username: 'robin', password: token }, { type: 'query', param_name: 'key', value: token },
+      { type: 'header', headers: [{ header_name: 'X-Key', value: token }] },
+      // An app quotes the key, not the word a header has before it.
+      { type: 'header', headers: [{ header_name: 'Authorization', value: `Token ${token}` }] },
+    ];
+    for (const auth of auths) {
+      expect((await refusal(JSON.stringify({ message: `Invalid API key provided: ${token}.` }), 401, { auth })).message)
+        .toBe('n8n returned 401 Status Text: Invalid API key provided: ***.');
+    }
+    // A permission is no secret, and is what the owner has to add.
+    expect((await refusal('{"message":"This key needs the permission crm.objects.deals.write"}', 403, { auth: {
+      type: 'oauth2_client_credentials', client_id: 'client-1', client_secret: 'client-secret-1', scope: 'crm.objects.deals.write',
+      token_endpoint: 'https://api.hubapi.com/token', current_access_token: token, expires_at: Date.now() + 3_600_000,
+    } })).message).toBe('n8n returned 403 Status Text: This key needs the permission crm.objects.deals.write');
+    // Blanked before the reason is cut: half a key is a key's first half.
+    expect((await refusal(JSON.stringify({ message: `${'a'.repeat(290)} ${token}` }), 401, { auth: { type: 'bearer', token } })).message)
+      .not.toContain('sk_test');
+  });
+
+  it('marks a refusal as one, so an approved action that met it is not told as in doubt', async () => {
+    for (const status of [400, 401, 403, 404, 409, 422, 429]) {
+      expect((await refusal('{"message":"No"}', status)).details).toEqual({ status, refused: true });
+    }
+    // A request that did not arrive whole, and a server that broke: neither says nothing was done.
+    expect((await refusal('{"message":"No"}', 408)).details).toEqual({ status: 408 });
+    const broke = await refusal('{"message":"Half of it is done"}', 500);
+    expect(broke.code).toBe('ACTION_DELIVERY_UNCERTAIN');
+    expect(broke.details).not.toHaveProperty('refused');
+    // The POST may have done its work, and sent the reader to a page that is gone.
+    expect((await refusal('{"message":"Gone"}', 404, { url: 'https://api.hubapi.com/x/made/1' })).details).toEqual({ status: 404 });
+    expect((await refusal('{"message":"Gone"}', 404, { url: 'https://api.hubapi.com/x' })).details).toEqual({ status: 404, refused: true });
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
 // Network errors + timeout
 // ────────────────────────────────────────────────────────────────
 

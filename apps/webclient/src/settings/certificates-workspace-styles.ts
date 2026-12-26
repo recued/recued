@@ -7,6 +7,11 @@ const renewal = `${tab} [data-recued-tls-renew-panel]`;
 const pin = `${tab} [data-recued-cert-pin-stale-panel]`;
 
 export const CERTIFICATES_WORKSPACE_STYLES = `
+/* Reserve the first screen while the domain list loads so a direct link
+   can position its tab before the first server reply. */
+${tab}[data-active="true"] { min-height: calc(100dvh - 96px); }
+${server} [data-recued-settings-subtab="certificates"] { scroll-margin-top: 6px; }
+${panel} .tls-certs-form, ${panel}, ${renewal} { scroll-margin-top: 8px; }
 ${server} { gap: 16px; font-size: 13px; line-height: 1.5; }
 ${server} > h2 { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 600; }
 ${tab},
@@ -21,7 +26,32 @@ ${panel} {
 }
 ${tab} :where(*, *::before, *::after),
 ${panel} :where(*, *::before, *::after) { box-sizing: border-box; min-width: 0; }
-${panel} .tls-certs-inventory { gap: 12px; }
+${tab} .tls-pin-host:not(:has([data-recued-cert-pin-stale-panel])) { display: none; }
+${panel} { container: certificates / inline-size; gap: 12px; }
+${panel} .tls-certs-inventory { gap: 10px; }
+${panel} .tls-certs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+${panel} .tls-certs-workspace { display: flex; flex-direction: column; gap: 12px; }
+${panel} :is(.tls-certs-list, .tls-certs-selected, .tls-certs-upload-host):empty,
+${panel} .tls-certs-workspace:not(:has(.tls-certs-form)) { display: none; }
+${panel} .tls-certs-selected .tls-certs-row { border-color: var(--accent); }
+${panel} .tls-certs-list, ${panel} .tls-certs-selected { container: certificate-list / inline-size; }
+@container certificates (min-width: 640px) {
+  ${panel} .tls-certs-workspace {
+    display: grid;
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+    grid-template-rows: auto 1fr;
+    gap: 12px 16px;
+  }
+  ${panel} .tls-certs-upload-host { grid-area: 1 / 2 / 3 / 3; }
+  ${panel} .tls-certs-workspace > :is(.tls-certs-list, .tls-certs-selected) { grid-column: 1; }
+}
 ${panel} :is(.tls-certs-title, .tls-certs-form-title) {
   margin: 0;
   font-size: 16px;
@@ -33,7 +63,7 @@ ${panel} .tls-certs-muted {
   font-size: 12px;
   line-height: 1.5;
 }
-${panel} .tls-certs-list { gap: 12px; }
+${panel} .tls-certs-list { gap: 10px; }
 ${panel} :is(.tls-certs-row, .tls-certs-form, .tls-certs-result) {
   padding: 16px;
   gap: 12px;
@@ -45,13 +75,45 @@ ${panel} [data-recued-tls-certs-empty] {
   border-radius: var(--wc-radius-lg, 14px);
   background: var(--surface);
 }
+${panel} .tls-certs-row { gap: 6px; padding: 12px 14px; }
+${panel} [data-recued-tls-certs-details] {
+  background: transparent;
+  color: var(--accent);
+  border-color: transparent;
+  padding-inline: 6px;
+}
+${panel} [data-recued-tls-certs-details]:is(:hover, [aria-expanded="true"]) { background: var(--accent-weak); }
+${panel} .tls-certs-row-meta[hidden] { display: none; }
+${panel} .tls-certs-row > .tls-certs-row-meta {
+  margin-top: 6px;
+  padding: 12px;
+  background: var(--surface-sunk);
+  border-radius: var(--wc-radius, 9px);
+}
+${panel} .tls-certs-row a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+${panel} .tls-certs-management a {
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-height: var(--wc-control-h);
+}
+${panel} :is(.tls-certs-chip-expired, .tls-certs-chip-expiring_critical) {
+  background: var(--danger-weak);
+  color: color-mix(in srgb, var(--danger) 78%, var(--fg));
+}
+${panel} .tls-certs-chip-expiring_soon { background: var(--accent-weak); color: var(--accent); }
 ${panel} .tls-certs-row-main {
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 8px 12px;
 }
 ${panel} .tls-certs-row-name {
-  flex: 1 1 18rem;
+  flex: 1 1 auto;
   max-width: 100%;
   font-size: 14px;
   line-height: 1.4;
@@ -140,7 +202,21 @@ ${tab} ${panel} .tls-certs-field input[type="file"].tls-certs-file::file-selecto
   font: inherit;
 }
 ${panel} .tls-certs-actions { gap: 10px; }
-${panel} .tls-certs-row > .tls-certs-actions { justify-content: flex-start; }
+${panel} .tls-certs-row > .tls-certs-actions { justify-content: flex-start; gap: 6px; }
+${panel} .tls-certs-row > .tls-certs-actions button { padding-inline: 9px; }
+${panel} .rx-btn-danger { color: color-mix(in srgb, var(--danger) 80%, var(--fg)); }
+@container certificate-list (min-width: 595px) {
+  ${panel} .tls-certs-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 14px;
+  }
+  ${panel} .tls-certs-row-main { justify-content: flex-start; align-items: center; }
+  ${panel} .tls-certs-row-name { flex: 0 1 auto; }
+  ${panel} .tls-certs-row > .tls-certs-actions { grid-area: 1 / 2 / 3 / 3; }
+  ${panel} .tls-certs-row > :is(.tls-certs-row-meta, .tls-certs-management, .tls-certs-confirm) { grid-column: 1 / -1; }
+}
 ${panel} .tls-certs-confirm { gap: 12px; padding-top: 14px; }
 ${panel} :is(.tls-certs-error, .tls-certs-issue) { padding: 12px; border-radius: var(--wc-radius, 9px); }
 ${tab} :is([data-recued-tls-renew-panel], [data-recued-cert-pin-stale-panel]) {
@@ -151,6 +227,23 @@ ${tab} :is([data-recued-tls-renew-panel], [data-recued-cert-pin-stale-panel]) {
   line-height: 1.5;
 }
 ${tab} [data-recued-tls-renew-panel] { background: var(--surface); }
+${tab} { container: certificate-tab / inline-size; }
+${renewal}[data-recued-tls-renew-panel-state="idle"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  background: var(--surface-sunk);
+  border-color: transparent;
+}
+${renewal}[data-recued-tls-renew-panel-state="idle"] .tls-renew-actions { grid-area: 1 / 2 / 3 / 3; }
+${renewal} .tls-renew-help { color: var(--fg-muted); }
+@container certificate-tab (max-width: 315px) {
+  ${renewal}[data-recued-tls-renew-panel-state="idle"] { display: flex; align-items: stretch; gap: 6px; }
+  ${panel} .tls-certs-header button { width: 100%; }
+  ${panel} .tls-certs-header { gap: 4px; }
+  ${panel} .tls-certs-row-main { gap: 4px; }
+}
 ${renewal} .tls-renew-title,
 ${pin} .cert-pin-stale-title { font-size: 16px; line-height: 1.4; }
 ${renewal} .tls-renew-help { line-height: 1.5; }
@@ -196,7 +289,7 @@ ${pin} .cert-pin-stale-fp { font-size: 12px; }
   ${panel} :is(.tls-certs-row, .tls-certs-form, .tls-certs-result),
   ${panel} [data-recued-tls-certs-empty],
   ${tab} :is([data-recued-tls-renew-panel], [data-recued-cert-pin-stale-panel]) { padding: 12px; }
-  ${panel} :is(.tls-certs-actions, .tls-certs-upload-actions) button,
+  ${panel} :is(.tls-certs-form, .tls-certs-confirm) button,
   ${renewal} button { width: 100%; justify-content: center; }
 }
 `;

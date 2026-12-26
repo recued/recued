@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { McpInboundTokenRecord } from '@recued/contracts';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
+import { SECRET_MASK } from '../src/shell/secret-on-screen.js';
 
 declare global {
   interface Window {
@@ -77,7 +78,9 @@ const open = async (page: Page, options: { active?: boolean; failRead?: boolean 
 };
 const create = async (page: Page, number = 1): Promise<void> => {
   await control(page, 'create').click();
-  await expect(control(page, 'value')).toHaveText('fixture-only-key-' + number);
+  // Hidden until Show (shell/secret-on-screen.ts): the clipboard, not the page, proves the value.
+  await expect(control(page, 'value')).toHaveText(SECRET_MASK);
+  await expect(control(page, 'value')).toHaveAttribute('data-recued-secret', 'hidden');
   await expect(panel(page)).toHaveAttribute('aria-busy', 'false');
 };
 const refresh = async (page: Page): Promise<void> => {
@@ -130,7 +133,7 @@ test('keyboard creation, copying and turn-off retain focus and guard duplicate c
   await control(page, 'create').dispatchEvent('click'); await control(page, 'create').press('Enter');
   expect((await calls(page, 'chat.inbound_token.issue')).length).toBe(1);
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('chat.inbound_token.issue'))).toBe(1);
-  await expect(control(page, 'value')).toHaveText('fixture-only-key-1'); await expect(control(page, 'copy')).toBeFocused();
+  await expect(control(page, 'value')).toHaveText(SECRET_MASK); await expect(control(page, 'copy')).toBeFocused();
   await expect(panel(page)).toContainText('Showing the last confirmed key state');
   await control(page, 'retry').click(); await expect(panel(page)).toHaveAttribute('aria-busy', 'false');
   await page.evaluate(() => { window.__keyFixture.copyMode = 'hold'; });
@@ -176,12 +179,12 @@ test('desktop Connect keeps the selected setup and one-time key across tabs', as
   await expect(setup.getByRole('heading')).toHaveText('OpenClaw');
   await expect(setup).not.toContainText('fixture-only-key-1');
 
-  await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
+  await page.getByRole('tab', { name: 'Actions', exact: true }).press('Enter');
   await expect(connect).toHaveCount(0);
   await page.getByRole('tab', { name: 'Connect', exact: true }).press('Enter');
   await expect(picker).toHaveValue('openclaw');
   await expect(setup.getByRole('heading')).toHaveText('OpenClaw');
-  await expect(control(page, 'value')).toHaveText('fixture-only-key-1');
+  await expect(control(page, 'value')).toHaveText(SECRET_MASK);
   await control(page, 'copy').press('Enter');
   await expect(control(page, 'copy')).toHaveText('Copied');
   expect(await page.evaluate(() => window.__keyFixture.clipboard)).toEqual(['fixture-only-key-1']);
@@ -194,9 +197,12 @@ test('clipboard denial, absence and a throwing getter explain manual copying and
     await page.evaluate(value => { window.__keyFixture.copyMode = value; }, mode);
     await control(page, 'copy').focus(); await control(page, 'copy').press('Enter');
     await expect(control(page, 'copy-status')).toContainText('copy it manually');
-    await expect(control(page, 'copy')).toBeFocused(); await expect(control(page, 'value')).toHaveText('fixture-only-key-1');
+    await expect(control(page, 'copy')).toBeFocused(); await expect(control(page, 'value')).toHaveText(SECRET_MASK);
+    await expect(control(page, 'copy-status')).toContainText('Show the key, then select it');
     await expect(panel(page)).not.toContainText('private-clipboard-detail');
   }
+  await control(page, 'show').click(); await expect(control(page, 'value')).toHaveText('fixture-only-key-1');
+  await expect(control(page, 'copy-status')).toContainText('Select the key above and copy it manually');
   await control(page, 'value').evaluate(node => { const text = node.firstChild!; getSelection()!.setBaseAndExtent(text, 9, text, 2); });
   const selected = await page.evaluate(() => getSelection()!.toString());
   await refresh(page);
@@ -207,6 +213,26 @@ test('clipboard denial, absence and a throwing getter explain manual copying and
   await page.evaluate(() => { window.__keyFixture.copyMode = 'ok'; });
   await control(page, 'copy').click(); await expect(control(page, 'copy-status')).toHaveText('Key copied.');
   expect(await page.evaluate(() => window.__keyFixture.clipboard)).toEqual(['fixture-only-key-1', 'fixture-only-key-1']);
+});
+
+test('the key stays out of the page until Show, Show and Hide keep focus, and a new key starts hidden', async ({ page }) => {
+  await open(page); await create(page);
+  expect(await panel(page).evaluate(node => node.innerHTML.includes('fixture-only-key-1'))).toBe(false);
+  await expect(control(page, 'show')).toHaveText('Show key');
+  await control(page, 'show').focus(); await control(page, 'show').press('Enter');
+  await expect(control(page, 'value')).toHaveText('fixture-only-key-1');
+  await expect(control(page, 'value')).toHaveAttribute('data-recued-secret', 'shown');
+  await expect(control(page, 'show')).toHaveText('Hide key'); await expect(control(page, 'show')).toBeFocused();
+  await control(page, 'show').press('Enter');
+  await expect(control(page, 'value')).toHaveText(SECRET_MASK); await expect(control(page, 'show')).toHaveText('Show key');
+  await expect(control(page, 'show')).toBeFocused();
+  await control(page, 'copy').click(); await expect(control(page, 'copy')).toHaveText('Copied');
+  expect(await page.evaluate(() => window.__keyFixture.clipboard)).toEqual(['fixture-only-key-1']);
+  await expect(control(page, 'value')).toHaveText(SECRET_MASK);
+  await control(page, 'show').click(); await expect(control(page, 'value')).toHaveText('fixture-only-key-1');
+  await control(page, 'turn-off').click(); await control(page, 'confirm').click(); await expect(control(page, 'create')).toBeEnabled();
+  await create(page, 2);
+  expect(await panel(page).evaluate(node => node.innerHTML.includes('fixture-only-key-2'))).toBe(false);
 });
 
 test('an old clipboard response cannot label a replacement key Copied', async ({ page }) => {

@@ -1,5 +1,7 @@
-import type { Conn, CustomerJobCloseoutReport, QuoteSignoffSummary, ServerRpcRegistry } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import {
+  customerDayText, exactAmountText, type Conn, type CustomerJobCloseoutReport, type QuoteSignoffSummary, type ServerRpcRegistry,
+} from '@recued/contracts';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { customerInvoiceRecordAddress } from '../data/records-navigation.js';
 import { CUSTOMER_JOB_CLOSEOUT_STYLES } from './customer-job-closeout-styles.js';
 import { focusCustomerWorkspace, restoreCustomerWorkspaceControl } from './customer-workspace-focus.js';
@@ -10,7 +12,7 @@ export type CustomerJobCloseoutConn = Conn<Pick<ServerRpcRegistry,
 
 const link = (label: string, href: string) => `<a href="${e(href)}">${e(label)}</a>`;
 const fact = (label: string, value: string) => `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;
-const money = (amount: string | null | undefined, currency: string) => amount == null ? 'Unavailable' : `${amount} ${currency}`;
+const money = (amount: string | null | undefined, currency: string) => amount == null ? 'Unavailable' : exactAmountText(amount, currency);
 const invoiceNeedsReview = (invoice: QuoteSignoffSummary): boolean => {
   const balance = invoice.follow_up?.invoice;
   return balance?.availability !== 'current' || balance.outstanding !== '0.0000'
@@ -72,7 +74,7 @@ const renderInvoices = (job: NonNullable<CustomerJobCloseoutReport['job']>) => j
         return `<tr>
           <td>${invoice.invoice_id ? link(invoice.invoice_ref, customerInvoiceRecordAddress(invoice.invoice_id)) : e(invoice.invoice_ref)}</td>
           <td>${current ? e(money(current.outstanding, job.currency)) : 'Balance needs review'}</td>
-          <td>${current ? e(current.due_on) : '—'}</td>
+          <td>${current ? e(customerDayText(current.due_on)) : '—'}</td>
         </tr>`;
       }).join('')}</tbody>
     </table>
@@ -91,8 +93,8 @@ const renderEvidence = ({ job, reminders, archive, events, has_older_events }: C
   </section>
   ${archive.archived_at !== null || events.length || has_older_events ? `<section class="closeout-card closeout-history">
     <h4>Recent archive history</h4>
-    ${archive.archived_at !== null ? `<p>Archived ${e(new Date(archive.archived_at).toLocaleString())}.</p>` : ''}
-    ${events.length ? `<ul>${events.map(event => `<li>${event.action === 'archive' ? 'Archived' : 'Restored'} ${e(new Date(event.recorded_at).toLocaleString())}</li>`).join('')}</ul>` : ''}
+    ${archive.archived_at !== null ? `<p>Archived ${e(formatClientDateTime(archive.archived_at))}.</p>` : ''}
+    ${events.length ? `<ul>${events.map(event => `<li>${event.action === 'archive' ? 'Archived' : 'Restored'} ${e(formatClientDateTime(event.recorded_at))}</li>`).join('')}</ul>` : ''}
     ${has_older_events ? '<p class="closeout-note">Earlier archive events remain saved. This view shows the latest 50.</p>' : ''}
   </section>` : ''}`;
 

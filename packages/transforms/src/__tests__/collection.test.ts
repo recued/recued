@@ -39,6 +39,14 @@ describe('filter', () => {
     expect(r).toHaveLength(1);
   });
   it('returns empty for null array', () => expect(filter({ array: null, field: 'x', operator: 'equal' }, c)).toEqual([]));
+  it('⛔ without a field, tests each item of a list of plain values', () => {
+    const names = ['Ana', 'Ben', 'Carla'], known = ['Ben', 'Dan'];
+    expect(filter({ array: names, operator: 'not_in', value: known }, c)).toEqual(['Ana', 'Carla']);
+    expect(filter({ array: names, operator: 'in', value: known }, c)).toEqual(['Ben']);
+    expect(filter({ array: [3, 12, 7], operator: 'greater', value: 5 }, c)).toEqual([12, 7]);
+    expect(filter({ array: ['a', '', null], operator: 'is_not_empty' }, c)).toEqual(['a']);
+    expect(partition({ array: names, operator: 'in', value: known }, c)).toEqual({ matched: ['Ben'], unmatched: ['Ana', 'Carla'] });
+  });
   it('supports conditions array (AND by default)', () => {
     const r = filter({
       array: deals,

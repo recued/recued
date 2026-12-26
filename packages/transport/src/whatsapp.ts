@@ -366,8 +366,9 @@ export const createWhatsAppTransport = (
   const send = (message: OutboundMessage): Promise<TransportSendResult> =>
     postMessage(message.recipient, message.token, () => ({
       type: 'text',
-      // `preview_url` lets WhatsApp render a link card for `link_url`.
-      text: { preview_url: true, body: composeWhatsAppText(message) },
+      // ⛔ Never `true`: to draw a link's card WhatsApp opens the address before its owner has read the message, and an AI may
+      // have written that address with what it read inside it (D-419 review).
+      text: { preview_url: false, body: composeWhatsAppText(message) },
     }));
 
   const sendPrompt = async (prompt: OutboundPrompt): Promise<TransportSendResult> => {

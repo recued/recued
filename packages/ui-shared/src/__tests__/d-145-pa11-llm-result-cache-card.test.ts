@@ -149,8 +149,8 @@ describe('D-145 PA11 — renderHousekeepingLlmResultCacheCard', () => {
     expect(html).toContain('<dt>Total hits</dt>');
     expect(html).toContain('<dd>36</dd>');
     // Per-topic rows.
-    expect(html).toContain('<code>summary</code>');
-    expect(html).toContain('<code>embedding</code>');
+    expect(html).toContain('<span>Mail summary</span>');
+    expect(html).toContain('<span>Mail embedding</span>');
     // Last GC formatted relative.
     expect(html).toContain('3h ago');
     // Clear button rendered + NOT in confirm strip yet.

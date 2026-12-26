@@ -9,6 +9,7 @@
 import type { McpPackReviewView, McpPackStatusView } from './mcp-pack.js';
 import type { McpPackChangeReview } from '@recued/contracts';
 import type { InstalledPackScopes } from './pack-usage.js';
+import type { ConnectionsTakenNameState } from './taken-name.js';
 import type { ConnectionRemovalEffect, ConnectionRemovalRecipeEffect } from '../connection-removal.js';
 import type {
   ConnectionAuthType,
@@ -136,8 +137,8 @@ export interface ConnectionsDialogState {
   /** Non-secret metadata for the current server's saved issuer apps. */
   savedOAuthApps?: { loading: boolean;config?: import('@recued/contracts').OAuthAppConfigSnapshot;error?: string;canManage?: boolean };
   /** The EXACT callback URL to register with the provider, resolved for THIS
-   *  PWA's origin (`oauthCallbackUrlForPwa`). Threaded in because this renderer
-   *  is pure and has no `window`.
+   *  PWA's origin and the connection in the form (`vendorOAuthCallbackUrlForPwa`).
+   *  Threaded in because this renderer is pure and has no `window`.
    *
    *  ⚠ Absent ⇒ the cloud URL, which is correct for every NON-loopback PWA and
    *  is what the form always printed. A loopback host that forgets to set it
@@ -148,6 +149,14 @@ export interface ConnectionsDialogState {
    *  because the loopback and cloud paths are not guessable from each other and
    *  an owner who uses both addresses needs both registered. */
   oauthCallbackAlternateUrl?: string;
+  /** This page is at localhost and the address above is app.recued.com's: the
+   *  provider sends a real account's sign-in to https only, so the page there
+   *  hands it back to this one. The form says so, because every other address it
+   *  prints is one of the owner's own. */
+  oauthCallbackHandedBack?: boolean;
+  /** The pack this form was opened for, when the vendor's form is written for another of its services
+   *  (`VendorConnectionSchema.wordsForPack`): its title and help then speak of the pack. */
+  packService?: { pack_name: string; api_base: string } | undefined;
   stage: ConnectionsDialogStage;
   /** Edit mode pins identity (kind, name) and pre-fills the form
    *  from an existing record's projection. The host hydrates the
@@ -193,6 +202,9 @@ export interface ConnectionsDialogState {
   /** Inline error from the most recent submit. Cleared on next
    *  field edit / stage change. */
   error: string | null;
+  /** Asked on Save when the new connection's name is taken. The form behind it
+   *  waits for the answer. */
+  takenName: ConnectionsTakenNameState | null;
   /** Structured provider rejection. Kept separate from `error` so unrelated
    * edits cannot dismiss it and the renderer can associate it with the exact
    * correction controls. */
@@ -560,6 +572,7 @@ export const initialConnectionsDialogState = (): ConnectionsDialogState => ({
   credentialRotationOwnership: null,
   saving: false,
   error: null,
+  takenName: null,
   credentialCorrection: null,
   credentialSafeStopClosureNotice: null,
   recentProbe: null,

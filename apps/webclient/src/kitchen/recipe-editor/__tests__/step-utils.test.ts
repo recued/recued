@@ -533,6 +533,18 @@ describe('renameStepIdInRecipe', () => {
     } });
   });
 
+  it('renames a step inside the numbers a goal follows (output.measures), not only where the output shows it', () => {
+    const r = mkRecipe({
+      steps: [{ id: 'total', transform: 'coalesce', values: [5] }],
+      output: { render: [{ type: 'summary', source: 'step.total' }],
+        measures: [{ label: 'Still owed', value: '{{step.total}}', unit: 'EUR', complete: '{{step.total.whole}}' }] },
+    });
+    expect(renameStepIdInRecipe(r, 'total', 'owed').output).toEqual({
+      render: [{ type: 'summary', source: 'step.owed' }],
+      measures: [{ label: 'Still owed', value: '{{step.owed}}', unit: 'EUR', complete: '{{step.owed.whole}}' }],
+    });
+  });
+
   it('converts legacy output.sidebar sources to canonical render on edit', () => {
     const r = mkRecipe({
       steps: [{ id: 'score' } as unknown as RecipeStep],

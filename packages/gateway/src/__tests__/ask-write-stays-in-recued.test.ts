@@ -89,6 +89,33 @@ describe('the write ask says whether the write stays in Recued', () => {
     )).toBe('Write actions change data outside Recued, so Recued held them for you.');
   });
 
+  it('a write to a pack\'s own records stays in Recued, by what its host read when it held it', () => {
+    const held = (stays_in_recued?: true): Checkpoint => ({ ...checkpoint({ amount: 150 }), preflight_context: stays_in_recued ? { stays_in_recued } : {} });
+    expect(secondLine(held(true), context('create_payment'))).toBe(LOCAL);
+    expect(secondLine(held(), context('create_payment'))).toBe(OUTSIDE);
+    // It says where a write lands, never that a removal is one.
+    expect(secondLine(held(true), context('delete_payment', { risk_tier: 'destructive' })))
+      .toBe('Destructive actions permanently remove data and cannot be undone, so Recued held it for you.');
+  });
+
+  // 2026-12-25 — it read "Approve: Correct a recorded payment — cannot be undone" and "This permanently removes data", above
+  // its own "What was recorded before stays in the history".
+  it('a correction of recorded money says what it changes, and not that it removes something or cannot be undone', () => {
+    const summary = 'Correct a payment on invoice INV-41.\nWhat was recorded before stays in the history.';
+    const cp: Checkpoint = { ...checkpoint({ correction_id: 'c-1', summary }), preflight_context: { recipe_title: 'Correct a recorded payment' } };
+    for (const slug of ['customer-payment-correct', 'core.work-entity.customer-refund.apply']) {
+      const { message } = buildPreflightAsk({ checkpoint: cp, context: context(slug, { risk_tier: 'destructive' }) });
+      expect(message.text.split('\n')[1]).toBe(LOCAL);
+      expect([message.title, message.plain?.title]).toEqual(['Approve: Correct a recorded payment', 'Approve: Correct a recorded payment']);
+      expect(message.plain?.text).toContain('This changes your data in Recued, so it waits for your yes.');
+      expect(JSON.stringify(message)).not.toMatch(/cannot be undone|permanently/u);
+    }
+    // What does remove something still says so, in the title too.
+    const { message } = buildPreflightAsk({ checkpoint: cp, context: context('booking-delete', { risk_tier: 'destructive' }) });
+    expect(message.title).toBe('Approve: Correct a recorded payment — cannot be undone');
+    expect(message.plain?.text).toContain('This permanently removes data and cannot be undone, so it waits for your yes.');
+  });
+
   it('a send keeps the outside wording, and other tiers keep theirs', () => {
     expect(secondLine(checkpoint({ to: 'a@b.test' }), context('mail-send'))).toBe(OUTSIDE);
     expect(secondLine(checkpoint({ id: 'x' }), context('booking-delete', { risk_tier: 'destructive' })))

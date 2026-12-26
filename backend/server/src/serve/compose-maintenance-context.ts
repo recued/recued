@@ -225,6 +225,8 @@ export const composeMaintenanceContext = (
         gate: gateRegistry?.schedules,
         auditLog,
         eventBus,
+        ...(storage.runDecisionStore !== undefined
+          ? { runExitOf: (run_id: string) => storage.runDecisionStore!.exitsFor([run_id]).get(run_id)?.reason } : {}),
       }
     : undefined;
 

@@ -6,9 +6,14 @@
  *  ill-formed block shows up as a readable failure row. */
 
 import { e } from './escape.js';
+import { renderBlockLabel } from './label.js';
 
-export const renderBlockEmpty = (kind: string): string =>
-  `<div class="block block-empty">No ${e(kind)} data.</div>`;
+/** What a person could have acted on is named, so a page never loses it silently. True for a step that was skipped as well. */
+const NOT_HERE: Readonly<Record<string, string>> = {
+  button: 'no button', link_button: 'no link', copyable: 'nothing to copy', file_artifact: 'no file', 'file preview': 'no file',
+};
+export const renderBlockEmpty = (kind: string, label?: string): string =>
+  `<div class="block block-empty">${renderBlockLabel(label)}${NOT_HERE[kind] === undefined ? 'Nothing here yet.' : `There is ${NOT_HERE[kind]} here.`}</div>`;
 
 /** A collection that came back EMPTY — which is not the same as a block that could not
  *  be drawn.
@@ -22,11 +27,11 @@ export const renderBlockEmpty = (kind: string): string =>
  *  `company` → "companys", `person` → "persons" are wrong, and the entity keys are the
  *  pack author's, not a vocabulary this file controls. "records" is the plural instead,
  *  which is grammatical after any noun. */
-export const renderEmptyCollection = (entity?: string): string => {
+export const renderEmptyCollection = (entity?: string, label?: string, listNote?: string): string => {
   const human = entity === undefined || entity.trim() === ''
     ? undefined
     : entity.replace(/[._]/g, ' ').trim();
-  return `<div class="block block-empty">${
+  return `<div class="block block-empty">${renderBlockLabel(label, listNote)}${
     human === undefined ? 'Nothing here yet.' : `No ${e(human)} records yet.`
   }</div>`;
 };

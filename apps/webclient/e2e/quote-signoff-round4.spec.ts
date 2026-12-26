@@ -2,7 +2,7 @@ import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {expect,test,type Page} from '@playwright/test';
 import {HARNESS_ORIGIN} from './helpers/harness-origin.js';
-import {openSignoffRequestDetails} from './helpers/signoff-request.js';
+import {openSignoffRequestDetails,selectSignoffView} from './helpers/signoff-request.js';
 import {installCustomerWorkFixture} from './fixtures/customer-work.js';
 import type {} from './harness/quote-signoff-harness.js';
 
@@ -57,9 +57,11 @@ const openQueue=async(page:Page)=>{
   await page.addInitScript(installCustomerWorkFixture);
   await page.addInitScript(()=>setInterval(()=>window.__app?.fireMessage({type:'server_heartbeat',payload:{server_id:'fixture-server',last_seen_at:Date.now(),lifecycle_state:'running',uptime_s:120,supervisor_mode:'systemd'}}),1000));
   await page.goto(`${HARNESS_ORIGIN}/full-app-harness.html?jobs=1&completions=60#reception/signoffs`);
-  const filter=page.getByRole('combobox',{name:'Completion requests',exact:true});await filter.selectOption('review');
+  await selectSignoffView(page, 'Completion requests');
+  const filter=page.getByRole('combobox',{name:'Completion status',exact:true});await filter.selectOption('review');
   await page.getByRole('button',{name:'Older completions',exact:true}).click();
   const card=page.locator('[data-completion-history] article').first();await expect(card).toHaveAttribute('data-completion-id','completion-51');
+  await expect(card.getByRole('heading')).toBeFocused();
   await card.locator('[data-completion-disclosure=terms] summary').click();
   return card;
 };
@@ -72,7 +74,8 @@ const leaveQueue=async(page:Page)=>{
 };
 test('restores completion filter, page, disclosures, scroll and return focus after review and native Back',async({page})=>{
   await openQueue(page);const scroll=await leaveQueue(page);await page.goBack();
-  await expect(page.getByRole('combobox',{name:'Completion requests',exact:true})).toHaveValue('review');
+  await expect(page.getByRole('tab', { name: 'Completion requests' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('combobox',{name:'Completion status',exact:true})).toHaveValue('review');
   const cards=page.locator('[data-completion-history] article');await expect(cards).toHaveCount(10);await expect(cards.first()).toHaveAttribute('data-completion-id','completion-51');
   await expect(cards.first().locator('[data-completion-disclosure=terms]')).toHaveAttribute('open','');
   await expect(cards.first().getByRole('link',{name:'Review completion in Reception Inbox',exact:true})).toBeFocused();
@@ -84,6 +87,7 @@ test('restores completion filter, page, disclosures, scroll and return focus aft
 test('a delayed completion restoration respects the owner moving focus elsewhere',async({page})=>{
   await openQueue(page);await leaveQueue(page);
   await page.evaluate(()=>{(window as unknown as {__customerUxHold:string}).__customerUxHold='reception.signoff.completion.list';});await page.goBack();
+  await selectSignoffView(page, 'Quote requests');
   const search=page.getByLabel('Find customer, quote or invoice',{exact:true});await search.click();await search.fill('An unfinished search');
   await page.evaluate(()=>{(window as unknown as {__customerUxRelease?:()=>void}).__customerUxRelease?.();});
   await expect(page.locator('[data-completion-history] article').first()).toHaveAttribute('data-completion-id','completion-51');await expect(search).toBeFocused();await expect(search).toHaveValue('An unfinished search');
@@ -91,8 +95,10 @@ test('a delayed completion restoration respects the owner moving focus elsewhere
 
 for(const kind of['quote','completion'] as const)test(`keeps the published ${kind} customer identity on its retained share card`,async({page})=>{
   const share=await publish(page,kind,'two_quotes');const url=await share.locator('input').inputValue();
+  await selectSignoffView(page, 'Quote requests');
   const creation=page.locator('[data-signoff-create]');if(!await creation.evaluate(n=>(n as HTMLDetailsElement).open))await creation.locator('summary').click();
   await page.getByRole('combobox',{name:'Open quote',exact:true}).selectOption('Q2');await page.getByLabel('Complete scope shown to the customer',{exact:true}).fill('A new brand book for Taylor.');
+  if (kind === 'completion') await selectSignoffView(page, 'Completion requests');
   const identity=share.locator('[data-customer-link-identity]');await expect(identity).toContainText('Drawings — Morgan');await expect(identity).not.toContainText('Taylor');
   if(kind==='quote')await expect(identity).toContainText('Quote Q1');
   await expect(share.locator('input')).toHaveValue(url);await expect(share.getByRole('button',{name:'Copy link',exact:true})).toBeEnabled();

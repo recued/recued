@@ -47,15 +47,15 @@ for (const width of [390, 1280]) {
     expect(await guards(page)).toEqual({ work: false, dirty: false }); expect(await writes(page)).toEqual([]);
   });
 
-  test(`a fixed-mode draft stays guarded while a successful follow-host choice retires only the active setting at ${width}px`, async ({ page }) => {
+  test(`restoring the saved follow-host mode keeps the inactive fixed draft without writing at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 }); await open(page, 'follows_host');
     await page.locator('[data-recued-server-timezone-mode="fixed"]').press('Space');
     expect(await guards(page)).toEqual({ work: false, dirty: true }); await zone(page).fill('Asia/Tokyo'); expect(await writes(page)).toEqual([]);
     await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space');
-    expect(await guards(page)).toEqual({ work: true, dirty: true }); await release(page, 'set');
+    await expect(save(page)).toBeDisabled();
     expect(await guards(page)).toEqual({ work: false, dirty: false }); await expect(zone(page)).toHaveCount(0);
     await page.locator('[data-recued-server-timezone-mode="fixed"]').press('Space'); await expect(zone(page)).toHaveValue('Asia/Tokyo');
-    expect(await guards(page)).toEqual({ work: false, dirty: true }); expect(await writes(page)).toEqual([{ mode: 'follows_host' }]);
+    expect(await guards(page)).toEqual({ work: false, dirty: true }); expect(await writes(page)).toEqual([]);
   });
 
   for (const outcome of ['error', 'applied_error'] as const) {
@@ -71,20 +71,25 @@ for (const width of [390, 1280]) {
     });
   }
 
-  test(`an unchanged timezone save still needs confirmation after its reply fails at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 }); await open(page); await activateSave(page); await release(page, 'set', 0, 'error');
-    await zone(page).fill('Europe/London'); expect(await guards(page)).toEqual({ work: false, dirty: true });
-    await page.evaluate(() => window.__timezone.refresh()); await release(page, 'get', 1);
-    expect(await guards(page)).toEqual({ work: false, dirty: false }); expect(await writes(page)).toEqual([{ mode: 'fixed', zone: 'Europe/London' }]);
+  test(`Enter and Save cannot replay the unchanged timezone at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 }); await open(page);
+    await expect(save(page)).toBeDisabled(); await zone(page).press('Enter');
+    await zone(page).fill('  Europe/London  '); await zone(page).press('Enter');
+    await expect(save(page)).toBeDisabled(); expect(await writes(page)).toEqual([]);
+    expect(await guards(page)).toEqual({ work: false, dirty: false });
   });
 
   test(`an uncertain follow-host write preserves a fixed draft through recovery at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 }); await open(page); await zone(page).fill('Asia/Tokyo');
-    await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space'); await release(page, 'set', 0, 'applied_error');
+    await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space');
+    await activateSave(page); await release(page, 'set', 0, 'applied_error');
     expect(await guards(page)).toEqual({ work: false, dirty: true }); await page.evaluate(() => window.__timezone.refresh()); await release(page, 'get', 1);
-    await expect(zone(page)).toHaveValue('Asia/Tokyo'); expect(await guards(page)).toEqual({ work: false, dirty: true });
-    await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space'); await release(page, 'set', 1);
-    expect(await guards(page)).toEqual({ work: false, dirty: false }); expect(await writes(page)).toEqual([{ mode: 'follows_host' }, { mode: 'follows_host' }]);
+    await expect(save(page)).toBeDisabled();
+    expect(await guards(page)).toEqual({ work: false, dirty: false });
+    await page.locator('[data-recued-server-timezone-mode="fixed"]').press('Space');
+    await expect(zone(page)).toHaveValue('Asia/Tokyo');
+    expect(await guards(page)).toEqual({ work: false, dirty: true });
+    expect(await writes(page)).toEqual([{ mode: 'follows_host' }]);
   });
 
   for (const outcome of ['incomplete', 'missing_zone', 'invalid_zone_type'] as const) {
@@ -145,12 +150,14 @@ for (const width of [390, 1280]) {
     await expect(page.locator('[data-recued-server-timezone-clock-role="authoritative"]')).toContainText('Europe/London');
     await release(page, 'set', 0, 'error');
     await expect(page.getByRole('alert')).toHaveText('Connection interrupted. Try saving again.');
-    await expect(zone(page)).toHaveValue('  Asia/Tokyo  '); await expect(save(page)).toBeFocused();
-    await page.keyboard.press('Enter');
+    await expect(zone(page)).toHaveValue('  Asia/Tokyo  '); await expect(checkSaved(page)).toBeFocused();
+    await expect(save(page)).toBeDisabled();
+    await page.keyboard.press('Enter'); await release(page, 'get', 1);
+    await expect(zone(page)).toBeFocused(); await activateSave(page);
     expect(await writes(page)).toEqual([{ mode: 'fixed', zone: 'Asia/Tokyo' }, { mode: 'fixed', zone: 'Asia/Tokyo' }]);
     await release(page, 'set', 1);
     await expect(page.getByText('Saved as Asia/Tokyo.', { exact: true })).toBeVisible();
-    await expect(zone(page)).toHaveValue('Asia/Tokyo'); await expect(save(page)).toBeFocused();
+    await expect(zone(page)).toHaveValue('Asia/Tokyo'); await expect(save(page)).toBeDisabled(); await expect(zone(page)).toBeFocused();
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
@@ -163,6 +170,8 @@ test('Enter saves the labeled zone and preserves its selection after failure bef
   await page.keyboard.press('Enter'); await expect(pending(page)).toBeFocused();
   await release(page, 'set', 0, 'error'); await expect(zone(page)).toBeFocused();
   expect(await zone(page).evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd, input.selectionDirection])).toEqual([1, 2, 'backward']);
+  await page.keyboard.press('Enter'); expect(await writes(page)).toHaveLength(1);
+  await checkSaved(page).press('Enter'); await release(page, 'get', 1);
   await page.keyboard.press('Enter'); await release(page, 'set', 1);
   await expect(zone(page)).toHaveValue('America/Los_Angeles'); await expect(zone(page)).toBeFocused();
   await expect(page.getByText('Saved as America/Los_Angeles.', { exact: true })).toBeVisible();
@@ -183,6 +192,7 @@ test('a save reply never reclaims focus after the owner moves outside the panel'
   await open(page); await zone(page).fill('Asia/Tokyo'); await activateSave(page);
   await outside(page).focus(); await release(page, 'set', 0, 'error');
   await expect(outside(page)).toBeFocused(); await expect(zone(page)).toHaveValue('Asia/Tokyo');
+  await checkSaved(page).press('Enter'); await release(page, 'get', 1);
   await activateSave(page); await outside(page).focus(); await release(page, 'set', 1);
   await expect(outside(page)).toBeFocused(); await expect(zone(page)).toHaveValue('Asia/Tokyo');
 });
@@ -235,9 +245,11 @@ for (const kind of ['get', 'set'] as const) {
 test('a failed follow-host change retains the fixed draft and a successful retry keeps it available', async ({ page }) => {
   await open(page); await zone(page).fill('Asia/Tokyo');
   const follows = page.locator('[data-recued-server-timezone-mode="follows_host"]');
-  await follows.focus(); await page.keyboard.press('Space'); await release(page, 'set', 0, 'error');
-  await expect(zone(page)).toHaveValue('Asia/Tokyo'); await expect(follows).toBeFocused();
-  await page.keyboard.press('Space'); await release(page, 'set', 1); await expect(zone(page)).toHaveCount(0);
+  await follows.focus(); await page.keyboard.press('Space'); await activateSave(page); await release(page, 'set', 0, 'error');
+  await expect(save(page)).toBeDisabled(); await expect(checkSaved(page)).toBeFocused();
+  await checkSaved(page).press('Enter'); await release(page, 'get', 1);
+  await expect(follows).toBeChecked();
+  await activateSave(page); await release(page, 'set', 1); await expect(zone(page)).toHaveCount(0);
   await expect(follows).toBeChecked(); await expect(follows).toBeFocused();
   await page.locator('[data-recued-server-timezone-mode="fixed"]').focus(); await page.keyboard.press('Space');
   await expect(zone(page)).toHaveValue('Asia/Tokyo');
@@ -304,8 +316,11 @@ for (const width of [390, 1280]) {
 
   test(`timezone recovery preserves a fixed draft when the server confirms follow-host mode at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 }); await open(page); await zone(page).fill('  Asia/Tokyo  ');
-    await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space'); await release(page, 'set', 0, 'applied_error');
+    await page.locator('[data-recued-server-timezone-mode="follows_host"]').press('Space');
+    await activateSave(page); await release(page, 'set', 0, 'applied_error');
     await checkSaved(page).press('Enter'); await release(page, 'get', 1);
+    await expect(page.locator('[data-recued-server-timezone-mode="follows_host"]')).toBeFocused();
+    await page.locator('[data-recued-server-timezone-mode="fixed"]').press('Space');
     await expect(zone(page)).toHaveValue('  Asia/Tokyo  '); await expect(zone(page)).toBeFocused();
     await expect(page.locator('[data-recued-server-timezone-mode="fixed"]')).toBeChecked();
     await expect(page.getByText('Following this machine — currently Europe/London.', { exact: true })).toBeVisible();
@@ -321,11 +336,16 @@ for (const width of [390, 1280]) {
       expect(await guards(page)).toEqual({ work: false, dirty: outcome === 'error' });
     });
 
-    test(`timezone recovery ignores a stale check ${outcome} after a newer save at ${width}px`, async ({ page }) => {
+    test(`timezone recovery blocks a newer save until checking succeeds after ${outcome} at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 }); await open(page); await uncertainSave(page); await checkSaved(page).press('Enter');
-      await zone(page).fill('Pacific/Auckland'); await zone(page).press('Enter'); await expect(checking(page)).toHaveCount(0);
-      await release(page, 'set', 1); await expect(page.getByText('Saved as Pacific/Auckland.', { exact: true })).toBeVisible();
+      await zone(page).fill('Pacific/Auckland'); await zone(page).press('Enter');
+      await expect(save(page)).toBeDisabled(); expect(await writes(page)).toHaveLength(1);
       await release(page, 'get', 1, outcome); await expect(zone(page)).toHaveValue('Pacific/Auckland'); await expect(zone(page)).toBeFocused();
+      if (outcome === 'error') {
+        await expect(save(page)).toBeDisabled(); await checkSaved(page).press('Enter'); await release(page, 'get', 2);
+      }
+      await activateSave(page); await release(page, 'set', 1);
+      await expect(page.getByText('Saved as Pacific/Auckland.', { exact: true })).toBeVisible();
       await expect(page.getByRole('alert')).toHaveCount(0); await expect(checkSaved(page)).toHaveCount(0);
       expect(await guards(page)).toEqual({ work: false, dirty: false });
       expect(await writes(page)).toEqual([{ mode: 'fixed', zone: 'Asia/Tokyo' }, { mode: 'fixed', zone: 'Pacific/Auckland' }]);

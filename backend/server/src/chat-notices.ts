@@ -132,7 +132,7 @@ export interface ChatNoticeDeps {
 
 /** A notice row in a conversation: its text, and its title and where it went encrypted beside it,
  *  shown in an open app at once. The messenger's notices and the app's own (D-343) are written so. */
-const appendNotice = async (deps: Pick<ChatNoticeDeps, 'chatStore' | 'signature' | 'broadcast'>, session_id: string,
+export const appendNotice = async (deps: Pick<ChatNoticeDeps, 'chatStore' | 'signature' | 'broadcast'>, session_id: string,
   vendor: string,
   message: { text: string; title?: string; link_url?: string; mail_ref?: { readonly slug: string; readonly record_id: string } },
   ts: number,

@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import {
   RECUED_BUILTIN_SOURCE_ID,
   type Project,
@@ -150,7 +151,7 @@ export const createProjectCloseoutDialog = (doc: Document, callers?: ProjectClos
         }
         const receipt = history?.receipt ?? saved;
         if (!showingReview && receipt) {
-          const time = new Date(receipt.closed_at).toLocaleString();
+          const time = formatClientDateTime(receipt.closed_at);
           summary.textContent = `Completed ${time}. ${receipt.moved_count ? `${receipt.moved_count} moved to ${receipt.destination?.title}. ` : ''}${receipt.remaining_count} left open at closeout.`;
         }
       };

@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { shouldSuppressForQuietHours } from '@recued/contracts';
+import { shouldSuppressForQuietHours, type PromptModelIssue } from '@recued/contracts';
 import type { NotificationBlock } from '@recued/notification';
 import type { AuditLogStore } from '@recued/storage';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -14,6 +14,7 @@ import { createPromptSchedules } from '../prompt-schedules.js';
 import { createPromptScheduleAlertRuntime } from '../prompt-schedule-alert-runtime.js';
 import { createEventBus } from '../events/bus.js';
 import { settleChatToolCall } from '../storage/chat-tool-call-store.js';
+import { renderToolRow } from '../chat-tool-row.js';
 import { recordLocalMutation } from '../local-mutation-context.js';
 
 const NOW = Date.parse('2026-10-29T12:00:00Z');
@@ -21,14 +22,17 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 const latch = () => { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; };
 type Activity = Parameters<AuditLogStore['logActivity']>[0];
-const fixture = () => {
+const fixture = (modelIssue?: PromptModelIssue) => {
   const db = new Database(':memory:'); db.pragma('foreign_keys=ON'); ensureChatSchema(db);
   const store = createChatStore(db), plans = createSqliteChatPlanStore(db), quiet = createQuietHoursStore(db), events = createEventBus();
   let at = NOW, behavior: 'success' | 'fail' | 'decoder_failure' = 'fail', refuse = false, unlocked = true;
+  let during: ((turn_id: string) => Promise<void>) | undefined;
   const runTurn = async (input: { queue_turn_id?: string; session_id: string }): Promise<{ turn_id: string }> => {
+    await during?.(input.queue_turn_id!);
     if (behavior === 'fail') throw new Error('PRIVATE provider diagnostic and account secret');
     if (behavior === 'decoder_failure') service.recordFailure({ kind: 'chat.transparency', session_id: input.session_id,
-      turn_id: input.queue_turn_id!, event: { kind: 'engine.decoder_unavailable', reason: 'provider_failure', site: 'initial' } });
+      turn_id: input.queue_turn_id!, event: { kind: 'engine.decoder_unavailable', reason: 'provider_failure', site: 'initial',
+        ...(modelIssue ? { scheduled_model_issue: modelIssue } : {}) } });
     return { turn_id: input.queue_turn_id! };
   };
   // These tests exercise real admission and terminal queue rows; no model or action runs.
@@ -69,6 +73,7 @@ const fixture = () => {
   };
   return { db, store, plans, quiet, events, service, runtime, log, history, notify, create, run, settled,
     clock: (time: number) => { at = time; }, behavior: (value: typeof behavior) => { behavior = value; },
+    during: (value: typeof during) => { during = value; },
     refuse: (value: boolean) => { refuse = value; }, unlocked: (value: boolean) => { unlocked = value; } };
 };
 
@@ -88,6 +93,28 @@ describe('scheduled prompt failure notices', () => {
     expect((await f.service.get(schedule.schedule_id)).last_outcome?.status).toBe('finished');
     f.clock(NOW + 2); f.behavior('decoder_failure'); await f.run(schedule, 'failed-again'); await second.tick();
     expect(f.notify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['account_limit', 'usage limit', '#connections/others/ai-accounts'],
+    ['reconnect', 'sign-in', '#connections/others/ai-accounts'],
+    ['daily_limit', 'daily token limit', '#settings/ai-models/providers'],
+    ['mixed', 'selected models', '#settings/ai-models/providers'],
+  ] as const)('preserves %s through quiet hours, restart and one alert with a recovery link', async (issue, reason, hash) => {
+    const f = fixture(issue), schedule = await f.create();
+    f.behavior('decoder_failure'); await f.run(schedule, 'blocked');
+    expect((await f.service.get(schedule.schedule_id)).last_outcome).toMatchObject({ status: 'failed', reason: 'turn_failed', model_issue: issue });
+    f.quiet.write({ enabled: true, from_minute: 11 * 60, to_minute: 13 * 60 }, NOW);
+    const before = f.runtime(); await before.tick(); await before.stop();
+    expect(f.notify).not.toHaveBeenCalled();
+    const after = f.runtime();
+    f.quiet.write({ enabled: false }, NOW); await after.tick(); await after.tick();
+    expect(f.notify).toHaveBeenCalledOnce();
+    expect(f.notify.mock.calls[0]![0]).toMatchObject({ text: expect.stringContaining(reason),
+      link_url: 'https://owner.example.test/' + hash });
+    expect(f.history.size).toBe(1);
+    expect(JSON.stringify([...f.history.values()])).toContain(hash);
+    expect(JSON.stringify([...f.history.values()])).not.toContain('PRIVATE');
   });
 
   it('ignores failure events for other turns and removed schedules, and does not treat normal Chat completion as a failure', async () => {
@@ -186,6 +213,28 @@ describe('scheduled prompt failure notices', () => {
     await notices.tick(); await notices.tick(); expect(get).toHaveBeenCalledTimes(calls);
   });
 
+  it.each([['names its request', true], ['goes without the name of a request it cannot read', false]] as const)(
+    'a notice sent while the run still works %s', async (_what, readable) => {
+      const f = fixture(), schedule = await f.create(); f.behavior('success');
+      const failed = latch(), finish = latch(); cleanup.push(finish.release);
+      f.during(async turn_id => {
+        await f.store.toolCalls!.start({ id: 'failed-mid-run', session_id: schedule.session_id, turn_id,
+          tool_name: 'mail.send', role: 'tool', content: 'Waiting', target_server: 'self',
+          picker_at_send: { display_name: 'Self', signature: { server_kind: 'recued', version: 'fixture', instance_id: 'fixture' } },
+          model_used: { provider: 'fixture', model_id: 'fixture' } });
+        settleChatToolCall(f.db, schedule.session_id, { message_id: 'failed-mid-run', state: 'failed' }, NOW + 1);
+        failed.release(); await finish.promise;
+      });
+      const run = f.run(schedule, 'working'); await failed.promise;
+      expect((await f.service.get(schedule.schedule_id)).last_status).toBe('running');
+      if (!readable) vi.spyOn(f.service, 'get').mockRejectedValue(new Error('PRIVATE decryption failure'));
+      await f.runtime().tick();
+      expect(f.notify).toHaveBeenCalledOnce();
+      expect(f.notify.mock.calls[0]![0].text).toMatch(readable ? /^“Morning briefing” did not finish/u : /^A scheduled prompt did not finish/u);
+      expect(JSON.stringify([...f.history.values()]).includes('Morning briefing')).toBe(readable);
+      finish.release(); await run;
+    });
+
   it('rechecks a completed turn when a recorded action fails later, without alerting for normal approval waits', async () => {
     const f = fixture(), schedule = await f.create(); f.behavior('success'); await f.run(schedule, 'turn');
     const turn = (await f.service.get(schedule.schedule_id)).last_turn_id!;
@@ -269,6 +318,80 @@ describe('scheduled prompt failure notices', () => {
     await notices.tick(); expect(f.notify).toHaveBeenCalledOnce();
     expect(f.notify.mock.calls[0]![0].link_url).toBe(`https://owner.example.test/#chat/session/${schedule.session_id}/answer/held-tool`);
     expect(JSON.stringify(f.notify.mock.calls)).not.toContain('PRIVATE');
+  });
+
+  // 2026-12-25 — the notice said that the request "reported a failure or an interrupted run": on a phone, neither what failed nor why.
+  describe('says which action failed, and why', () => {
+    const row = { role: 'tool' as const, target_server: 'self' as const,
+      picker_at_send: { display_name: 'Self', signature: { server_kind: 'recued' as const, version: 'fixture', instance_id: 'fixture' } },
+      model_used: { provider: 'fixture', model_id: 'fixture' } };
+    /** A run whose one call, `tool_name`, is still at work; then `end` settles it, and the notice goes. */
+    const notice = async (call: { tool_name: string; args?: object; recipe_name?: string; run_id?: string },
+      end: (f: ReturnType<typeof fixture>, session: string, turn: string) => Promise<void> | void) => {
+      const f = fixture(), schedule = await f.create(); f.behavior('success'); await f.run(schedule, 'first');
+      const turn = (await f.service.get(schedule.schedule_id)).last_turn_id!;
+      await f.store.toolCalls!.start({ ...row, id: 'the-call', session_id: schedule.session_id, turn_id: turn, tool_name: call.tool_name,
+        ...(call.recipe_name === undefined ? {} : { recipe_name: call.recipe_name }), content: renderToolRow(call.tool_name, call.args, undefined) });
+      if (call.run_id !== undefined) f.store.toolCalls!.bind('the-call', call.run_id);
+      await end(f, schedule.session_id, turn);
+      const notices = f.runtime(); await notices.tick(); await notices.tick();
+      expect(f.notify).toHaveBeenCalledOnce();
+      return { sent: f.notify.mock.calls[0]![0].text, kept: (JSON.parse([...f.history.values()][0]!.detail!) as { text: string }).text };
+    };
+    const settles = (id: string, tool_name: string, result: object) => async (f: ReturnType<typeof fixture>, session_id: string, turn_id: string) => {
+      await f.store.appendMessage({ ...row, id, session_id, turn_id, content: renderToolRow(tool_name, undefined, result), ts: NOW + 1,
+        tool_call_settlements: [{ message_id: 'the-call', state: 'failed' }] });
+    };
+    const END = 'Open its conversation and check what was done before you ask for it again.';
+
+    it('a call of an AI tool, by what it does; the history keeps no reason, which is not sealed there', async () => {
+      expect(await notice({ tool_name: 'calendar.create', args: { title: 'Dentist' } },
+        settles('the-call:result', 'calendar.create', { ok: false, reason: 'execution_error', detail: 'The calendar of Mia Reyes is read only' }))).toEqual({
+        sent: `“Morning briefing” tried “Add a calendar event”, and it ended with an error: The calendar of Mia Reyes is read only. ${END}`,
+        kept: `“Morning briefing” tried “Add a calendar event”, and it ended with an error. ${END}` });
+    });
+
+    it('a workflow, by its name, with its run\'s own error', async () => {
+      expect((await notice({ tool_name: 'recipe.run', args: { recipe_id: 'send-the-mail' }, recipe_name: 'Send a composed email' },
+        settles('the-call:result', 'recipe.run', { ok: true, result: { success: false }, run_failed: { detail: 'The mail server refused the password.' } }))).sent)
+        .toBe(`“Morning briefing” tried “Send a composed email”, and it ended with an error: The mail server refused the password. ${END}`);
+    });
+
+    it('one that waited for a yes first: its run settles in a row of its own', async () => {
+      expect((await notice({ tool_name: 'recipe.run', recipe_name: 'Send a composed email', run_id: 'run-7' },
+        settles('settle:run-7', 'recipe.run', { success: false, errors: [{ code: 'MAIL_SEND_FAILED', message: 'The address does not exist' }] }))).sent)
+        .toBe(`“Morning briefing” tried “Send a composed email”, and it ended with an error: The address does not exist. ${END}`);
+    });
+
+    it('one that never said how it ended', async () => {
+      expect((await notice({ tool_name: 'calendar.update', args: { source_id: 'ev-1' } },
+        f => { f.store.toolCalls!.interrupt('the-call'); })).sent)
+        .toBe(`“Morning briefing” started “Change a calendar event”, and Recued can't tell whether it finished. ${END}`);
+    });
+
+    it('a held action that was approved: from its receipt, a key in it left out', async () => {
+      const f = fixture(), schedule = await f.create(); f.behavior('success'); await f.run(schedule, 'first');
+      const turn = (await f.service.get(schedule.schedule_id)).last_turn_id!;
+      await f.plans.put({ plan_id: 'approved', session_id: schedule.session_id, turn_id: turn, tool: 'calendar.create',
+        tier: 1, classification: 'write', args: {}, args_hash: planApproval.computePlanArgsHash({}), status: 'proposed', created_at: NOW });
+      await f.plans.resolve('approved', 'approved', NOW + 1); await f.plans.consumeForDispatch!('approved', NOW + 2, 'execution');
+      await f.plans.recordExecution!('approved', { status: 'failed', turn_id: 'execution', reason: 'execution_error',
+        detail: 'POST https://calendar.example.test/events?key=PRIVATE answered 401: the sign-in has ended' });
+      await f.runtime().tick(); expect(f.notify).toHaveBeenCalledOnce();
+      expect(f.notify.mock.calls[0]![0].text).toBe('“Morning briefing” tried “Add a calendar event”, and it ended with an error: '
+        + `POST https://calendar.example.test/events answered 401: the sign-in has ended. ${END}`);
+    });
+
+    it('and says as much as it can when nothing can be read', async () => {
+      const f = fixture(), schedule = await f.create(); await f.run(schedule, 'first');
+      await f.runtime().tick(); expect(f.notify.mock.calls[0]![0].text).toBe(`“Morning briefing” did not finish. ${END}`);
+      const g = fixture(), other = await g.create(); g.behavior('success'); await g.run(other, 'first');
+      await g.store.toolCalls!.start({ ...row, id: 'the-call', session_id: other.session_id, turn_id: (await g.service.get(other.schedule_id)).last_turn_id!,
+        tool_name: 'acme.orders.refund.create', content: 'acme.orders.refund.create' });
+      settleChatToolCall(g.db, other.session_id, { message_id: 'the-call', state: 'failed' }, NOW + 3);
+      await g.runtime({ schedules: { ...g.service, failedAction: async () => { throw new Error('PRIVATE store failure'); } } }).tick();
+      expect(g.notify.mock.calls[0]![0].text).toBe(`“Morning briefing” did not finish. ${END}`);
+    });
   });
 
   it('D-337 slice R — a held tool whose approval expired is no failure, as one refused is not: no notice', async () => {

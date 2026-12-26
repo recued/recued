@@ -1,6 +1,8 @@
+import { signInMailIn, signInResultLine, withWhoseNote } from './mail-sign-in-line.js';
 import { createReadScope, SPHERE_READ_REFUSAL } from './situations/read-scope.js';
 import { stoppedCount } from './stop-allowing.js';
 import { liftBrowserImages } from './mcp-browser-images.js';
+import { mcpKeyTools } from './mcp-key-tools.js';
 import { withMcpToolProgress, type McpProgressSink } from './mcp-tool-progress.js';
 /** MCP server — expose recued-server as tools over stdio.
  *
@@ -36,7 +38,7 @@ import {
   canonicalOpToolsForConnections,
   runCanonicalSearchFanout,
 } from './canonical-op-tool-catalog.js';
-import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR } from '@recued/recipes';
+import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, formatTier2ToolName } from '@recued/recipes';
 import { CANONICAL_OP_TOOL_PREFIX, KERNEL_AUTHOR, type ApprovalValueLabels, type HeldCallNotices } from '@recued/contracts';
 import { deriveChannelSessionId, planApproval } from '@recued/gateway';
 import { resolveConnectionVendor } from './storage/connection-store.js';
@@ -47,6 +49,7 @@ import {
   approvalElsewhereMessage,
   HELD_FOR_APPROVAL_MESSAGE,
   projectRunResultForAgent,
+  runErrorForAgent,
   withoutRenderAlias,
 } from './run-result-agent-projection.js';
 import {
@@ -56,18 +59,24 @@ import {
   oneIdenticalMcpCallAtATime,
 } from './raw-op-dispatch.js';
 import { useWriteRule } from './write-rules.js';
+import { madePackServers } from './mcp-made-pack.js';
 import { buildPackOpResolution, type InstalledPackScan } from './pack-inventory.js';
 // D-225 § 9.5.1 — the raw-op projection now lives in a shared module so the
 // CHAT catalog can consume the same source the door does. Behaviour unchanged.
 import {
   OP_TOOL_PREFIX,
   RAW_OP_TOOL_INPUT_SCHEMA,
+  appToolName,
+  codeOfToolName,
+  plainToolName,
   buildRawOpToolDescriptors,
+  declaredOpId,
   ingredientRiskToGrantClassification,
   rawOpToolEntries,
   type RawOpToolDescriptor,
 } from './raw-op-tool-catalog.js';
-import { executionSourceContractId, isAiAutomationOnlyTool, isExchangeEnvelopeKey } from '@recued/contracts';
+import { executionSourceContractId, isAiAutomationOnlyTool, isExchangeEnvelopeKey, isGoalOnlyTool, parseOpId } from '@recued/contracts';
+import { recipeToolOfApp } from './recipe-tools.js';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
 import { browserFlows as processBrowserFlows } from './bridges/browser-flow-record.js';
 import { browserJobs as processBrowserJobs, browserJobSession } from './bridges/browser-job-registry.js';
@@ -106,27 +115,25 @@ import type {
   RiskTier,
   Tier1ToolName,
   TimelineRequest,
+  ToolCatalogView,
   ToolEntry,
   VectorSimilaritySearchRpcInput,
 } from '@recued/contracts';
 import {
   admitByOpRisk,
-  cliPrincipalFromExecutionSource,
   contractUnavailableSentence,
   derivePerOpDependencyReads,
   ENGAGEMENT_BODY_CONTENT_REGISTRY_KEY,
   ENGAGEMENT_VENDOR_VALUES,
-  isCliIngredient,
   isExternallyExposableIngredient,
   primitiveGrantEntry,
   readOwnerOperationOverride,
   resolveTrustCeiling,
   STDIO_MCP_TOKEN_ID,
-  KERNEL_OP_REGISTRY,
-  isGrantableKernelOp,
   kernelOpForMcpTool,
   preapprovalCallerOf,
   TIER1_TOOL_GUIDE,
+  TIER1_TOOL_NAMES,
 } from '@recued/contracts';
 import {
   AUTHOR_DEFAULT_READ_GRANT_CHECKER,
@@ -176,14 +183,12 @@ import {
   D201_WEBHOOK_RUNTIME_UNAVAILABLE,
   hasNonEmptyWebhookDeclarations,
 } from './webhook-declaration-gate.js';
-import {
-  assertRecordsNonOwnerRecipeExposure,
-  recipeUsesInstalledRecordsOperation,
-} from './records/non-owner-exposure.js';
+import { assertRecordsNonOwnerRecipeExposure } from './records/non-owner-exposure.js';
 import {
   MCP_MODERN_PROTOCOL_VERSION,
   MCP_SUPPORTED_PROTOCOL_VERSIONS,
   MCP_UNSUPPORTED_PROTOCOL_VERSION,
+  MCP_CLIENT_INFO_META_KEY,
   hasModernMcpClientCapabilities,
   mcpServerResultMeta,
   readMcpRequestProtocolVersion,
@@ -236,6 +241,8 @@ const CUSTOMER_STATUS_OP_ID = 'core.customer.status';
 /** The scheduled prompts' tools (`createPromptScheduleHandler`), which only the owner's chat and messenger use. */
 export const PROMPT_SCHEDULE_TOOLS = ['schedule.run_prompt', 'schedule.list', 'schedule.update', 'schedule.pause',
   'schedule.resume', 'schedule.remove'] as const;
+/** The owner's goals (`goals/goal-chat-tools.ts`), which only their chat and messenger use. */
+export const GOAL_TOOLS = ['goal.read', 'goal.start', 'goal.tell'] as const;
 /** Registry tools the MCP wire does not carry, each with what its refusal says
  *  after "is not offered on the MCP wire": the wire tool that does the same job,
  *  or why there is none. `recipe.stop` is chat's stop (D-259 § 7.4.3): it calls the same
@@ -264,15 +271,18 @@ const MCP_WIRE_HIDDEN_REGISTRY_TOOLS: ReadonlyMap<string, string> = new Map([
     + 'or Automation.'],
   ...PROMPT_SCHEDULE_TOOLS.map((name) => [name, ': an AI app cannot use scheduled prompts. The owner schedules them in '
     + 'Recued, from their own chat or Automation.'] as const),
+  // D-419 §5.10 — goals are for the owner's own chat and page; an AI app may read or propose one in a later slice.
+  ...GOAL_TOOLS.map((name) => [name, ': an AI app cannot use goals. The owner sets them in Recued, from their own chat '
+    + 'or Automation.'] as const),
 ]);
 /** True for a registry entry the MCP wire lists, calls and offers for a grant. ⛔ D-410 slice 4a — never an AI
  *  automation's own tool (`case.reply`): the registry answers it by name so a held reply resumes, and no AI app is
- *  ever given it (§5: an outside actor never borrows the grid). */
+ *  ever given it (§5: an outside actor never borrows the grid). D-419 slice 3 — nor a goal's own. */
 export const isMcpWireRegistryTool = (entry: { readonly name: string; readonly tier: number }): boolean =>
-  entry.tier !== 3 && !MCP_WIRE_HIDDEN_REGISTRY_TOOLS.has(entry.name) && !isAiAutomationOnlyTool(entry.name);
+  entry.tier !== 3 && !MCP_WIRE_HIDDEN_REGISTRY_TOOLS.has(entry.name) && !isAiAutomationOnlyTool(entry.name) && !isGoalOnlyTool(entry.name);
 const mcpWireHiddenToolRefusal = (name: string): string | undefined => {
   // An automation's own tool reads as one the wire does not have, as it is not listed.
-  if (isAiAutomationOnlyTool(name)) return `Unknown tool: ${name}`;
+  if (isAiAutomationOnlyTool(name) || isGoalOnlyTool(name)) return `Unknown tool: ${name}`;
   const rest = MCP_WIRE_HIDDEN_REGISTRY_TOOLS.get(name);
   return rest === undefined ? undefined : `Tool '${name}' is not offered on the MCP wire${rest}`;
 };
@@ -558,57 +568,15 @@ const isCheckedListGranted = (deps: McpDeps, tool_name: string): boolean => {
   return opId !== undefined && gate(opId);
 };
 
-/** D-182 §8 door-cli authorization path — the cli ingredient slugs THIS door's
- *  principal may reach internally (a recipe it triggers shells out to the
- *  binary), to UNION into {@link buildMcpContractSnapshot}'s `allowed_tools`.
+/** D-247 D8 — the recipes a caller has besides those their authors offer to AIs: what its own contract, or its key's list,
+ *  has on. The author's word is where the owner's switch starts, not a limit on it: until 2026-12-23 the switch of a recipe
+ *  its author keeps from AIs could not be turned on for an app at all.
  *
- *  A `cli` ingredient is §8-fenced from raw door exposure, so it is ungrantable
- *  as a `recued_ingredient_<slug>` tool and never enters a door's per-token
- *  grants → never lands in `allowed_tools`. The policy gate would then deny a
- *  door-triggered recipe's cli step `tool_not_in_contract` BEFORE the catalog-
- *  gateway's per-risk-tier reachability resolver ever runs. This re-admits a cli
- *  slug to the allowlist IFF the door's principal has a §7.2 reachability grant
- *  for it (any risk tier). It is a COARSE slug-level admit: it only gets the step
- *  TO the gateway resolver, which then enforces the EXACT op risk tier (stricter
- *  — a grant for `read` here can never let a `destructive` op past the resolver).
- *  The raw `recued_ingredient_<cli>` call stays refused by the unconditional
- *  dispatch backstop, so this never re-opens §8.
- *
- *  Principal = `cliPrincipalFromExecutionSource(source)` — the SAME mapping the
- *  catalog-gateway resolver uses, so the snapshot admit and the gateway verdict
- *  key on one principal (a door's `contract_id`). A `null` principal (no definite
- *  principal) ⇒ no admit. Fails CLOSED (no admit) on a throwing lister so a
- *  transient store error never widens the allowlist. Returns only granted slugs
- *  that the loaded manifest registry knows AND that are genuine cli ingredients.
- *
- *  The cli-kind guard (`isCliIngredient`) is load-bearing (Codex F4-HIGH fold):
- *  the `cli.reachability.set` rpc does NOT verify the row's `ingredient_id` is a
- *  cli ingredient, so a (owner-authored) stray row for a non-cli slug — notably a
- *  `service`, which has NO §7.2 reachability auth path and must stay fully fenced
- *  — would otherwise leak into `allowed_tools`. The catalog-gateway is already
- *  safe (it consults reachability only for `isCliInvocationOp` ops); this guard
- *  closes the same hole on the snapshot-admit side so the two stay in lockstep. */
-const cliReachableSlugsForSnapshot = (
-  source: ExecutionSource,
-  deps: McpDeps,
-  allSlugs: readonly string[],
-): readonly string[] => {
-  if (!deps.cliReachableSlugsForPrincipal) return [];
-  const principal = cliPrincipalFromExecutionSource(source);
-  if (principal === null) return [];
-  let granted: ReadonlyArray<string>;
-  try {
-    granted = deps.cliReachableSlugsForPrincipal(principal);
-  } catch {
-    return [];
-  }
-  if (granted.length === 0) return [];
-  const present = new Set(allSlugs);
-  return granted.filter(
-    (slug) =>
-      present.has(slug) && isCliIngredient(deps.executorConfig.manifests.get(slug)),
-  );
-};
+ *  ⛔ None for a seller's customer. Its key holds a copy of its contract's rows, and sharing a pack with every customer writes
+ *  one for each of its recipes, those kept from AIs with the rest, so a row there is nobody's word that it may have one.
+ *  None for the owner's own client either, which has no switches and runs no recipe here. */
+const recipesSwitchedOn = ({ inboundTokenAuthorize, customerContractGrants }: McpDeps): ToolCatalogView =>
+  inboundTokenAuthorize !== undefined && customerContractGrants !== true ? { hidden: inboundTokenAuthorize } : {};
 
 /** D-153 P2.C — resolve the per-token `ContractSnapshot` at dispatch
  *  time (spec line 443: "The Gateway populates this at dispatch time
@@ -629,7 +597,7 @@ const cliReachableSlugsForSnapshot = (
  *    drift between the layered checks. The per-tool gate keys on WIRE
  *    names while `allowed_tools` keys on raw ingredient slugs, so a
  *    `recued_ingredient_<slug>` grant is aliased to its raw slug here
- *    (see the filter below) — otherwise granting a direct-ingredient
+ *    (`mcpKeyTools`) — otherwise granting a direct-ingredient
  *    tool would pass the wire gate but the run-ingredient recipe step
  *    would still be denied `tool_not_in_contract` at the policy gate.
  *
@@ -646,37 +614,6 @@ const buildMcpContractSnapshot = (
       `D-153 P2.C buildMcpContractSnapshot: expected (channel: 'mcp', actor: 'contracted_user'); got (${source.channel}, ${source.actor}).`,
     );
   }
-  const allSlugs = deps.executorConfig.manifests.slugs();
-  const installedSlugs = new Set(allSlugs);
-  // D-221 §3.3 — a Records catalog is deliberately absent from every raw
-  // MCP tool/grant surface, so its slug can never enter `allowed_tools` through
-  // the ordinary `recued_ingredient_*` alias below. A granted recipe remains a
-  // legitimate receiving boundary, however. Admit the hidden catalog only when
-  // this token can invoke the generic recipe umbrella or an exact Tier-2 recipe
-  // whose immutable body uses an installed Records operation. Raw guessed calls
-  // remain structurally fenced at list, grant, and dispatch.
-  const tokenAdmitsRecordsRecipe = deps.inboundTokenAuthorize !== undefined
-    && deps.recordsStore !== undefined
-    && (
-      deps.inboundTokenAuthorize('recued_runRecipe')
-      || deps.inboundTokenAuthorize('recipe.run')
-      || (deps.internalRegistry?.listByTier(2).some((entry) => {
-        if (!deps.inboundTokenAuthorize!(entry.name)) return false;
-        const separator = entry.name.indexOf('/');
-        if (separator <= 0 || separator === entry.name.length - 1) return false;
-        const recipe = deps.recipeStore.get(entry.name.slice(separator + 1));
-        return recipe !== null && recipeUsesInstalledRecordsOperation(recipe, {
-          isOperationId: (operationId) =>
-            deps.recordsStore!.isInstalledOperationId(operationId),
-          isCatalogOperation: (catalogSlug, operationKey) =>
-            deps.recordsStore!.isInstalledCatalogOperation(catalogSlug, operationKey),
-        });
-      }) ?? false)
-    );
-  const recordsRecipeSlugs = tokenAdmitsRecordsRecipe
-    ? allSlugs.filter((slug) =>
-        deps.executorConfig.manifests.get(slug)?.surfaces?.records !== undefined)
-    : [];
   // D-166 P2 token↔contract binding kill-switch — a token bound to a minted
   // contract that is no longer live (revoked / expired / exhausted / deleted)
   // authorizes NOTHING: the snapshot allowlist collapses to empty so every tool
@@ -685,94 +622,23 @@ const buildMcpContractSnapshot = (
   // kill-switch over a running agent. `boundContractActive !== true` is
   // fail-closed: a bound token whose liveness couldn't be resolved also denies.
   // A live bound token / an unbound token keeps the per-token grant gate.
-  // D-171 slice-2c follow-on #1 — `allowed_tools` keys on raw ingredient slugs
-  // (the policy gate resolves each step's `tool.slug`), but the per-token gate +
-  // `grants` key on WIRE names. A direct-ingredient tool is granted under its
-  // wire name `recued_ingredient_<slug>`, so admit the raw `<slug>` when EITHER
-  // the raw slug OR its `recued_ingredient_<slug>` wire name is authorized —
-  // else a granted direct-ingredient call (and a `recued_runRecipe` recipe step
-  // using it) would pass the wire gate but die `tool_not_in_contract` at the
-  // engine policy gate. Additive: a slug is admitted only when the user
-  // explicitly granted its ingredient tool — no incorrect widening.
+  //
+  // ⛔ What a live key reaches is `mcpKeyTools`, which the contract read again before a
+  // write uses too. Nothing is added to it here: a tool only this list had would be
+  // refused after the owner said yes.
   const allowed_tools =
     deps.boundContractId !== undefined && deps.boundContractActive !== true
       ? []
       : deps.inboundTokenAuthorize
-        ? Array.from(
-            new Set([
-              ...allSlugs.filter(
-                (slug) =>
-                  deps.inboundTokenAuthorize!(slug)
-                  || deps.inboundTokenAuthorize!(`${INGREDIENT_TOOL_PREFIX}${slug}`),
-              ),
-              // D-182 §8 door-cli authorization path — also admit the cli
-              // ingredient slugs this door's principal has a §7.2 reachability
-              // grant for. cli is §8-ungrantable as a raw tool, so it is never in
-              // the per-token grants above; a recipe a door TRIGGERS authorizes
-              // its cli step via the per-contract reachability allowlist, not a
-              // tool grant. This coarse slug-level admit only clears the
-              // `tool_not_in_contract` policy gate — the catalog-gateway resolver
-              // still enforces the exact op risk tier, and the raw direct call
-              // stays §8-fenced (dispatch backstop). The dead-contract kill-switch
-              // (`[]` above) is reached first, so a revoked door admits nothing.
-              ...cliReachableSlugsForSnapshot(source, deps, allSlugs),
-              // D-232 § 20.20 — the backing slugs of KERNEL OPS this token was
-              // explicitly granted. Without this the grant is inert: an owner
-              // could name `core.data.calendar.list` and the policy gate would
-              // still deny the step, because it looks for the ingredient SLUG
-              // and a grant names the OP. Same coarse slug-level admit as the
-              // cli union above — it only clears `tool_not_in_contract`; the
-              // gateway resolver still enforces the exact op risk tier, so a
-              // granted `read` can never carry a `destructive` past it.
-              //
-              // ⛔ DRIVEN BY THE TOKEN'S EXPLICIT GRANTS, never by author
-              // defaults. Kernel `core.*` is documented as "the standard toolset
-              // (default-available)", so resolving author defaults here would
-              // admit 116 slugs — 53 of them reads, including `email-list` and
-              // `mail-get` — for every door that ever connects. `inbound-
-              // TokenAuthorize` answers only what the owner actually chose at
-              // mint time, which is the whole difference between a grant surface
-              // and an open door.
-              //
-              // ⚠ BOUNDED BY `allSlugs`, like every sibling here. The registry is
-              // a STATIC list of 122 ops; iterating it unbounded consults the
-              // token authorizer once per op even on a server that has none of
-              // those ingredients loaded — which broke the seller-customer
-              // invariant that a bound-contract door is gated by its CONTRACT and
-              // "not the token checklist" (a test asserts the authorizer is never
-              // called there, and it was, 102 times). Admitting a slug for an
-              // ingredient this server does not have is meaningless anyway.
-              ...KERNEL_OP_REGISTRY.filter((entry) =>
-                entry.backing_slug !== undefined
-                && installedSlugs.has(entry.backing_slug)
-                && isGrantableKernelOp(entry.op)
-                && deps.inboundTokenAuthorize!(entry.op),
-              ).map((entry) => entry.backing_slug!),
-              // ── D-232 § 20.19 — THE GRANTED RECIPE'S OWN NAME ──
-              // Without this entry the § 20.19 rule is INERT: the policy gate
-              // asks "was this recipe granted", `allowed_tools` held ingredient
-              // slugs only, and the answer was structurally always no. Exact
-              // Tier-2 grants only — a door holding the GENERIC `recued_runRecipe`
-              // umbrella can run recipes, but naming no recipe it grants none,
-              // and each step of what it runs stays gated as before.
-              //
-              // ⚠ SAFE ONLY BECAUSE THE VOCABULARIES ARE DISJOINT: these are
-              // `<publisher>/<recipe_id>` wire names and an ingredient slug never
-              // contains `/`, so neither can be mistaken for the other by the
-              // `admitContractToolAccess` equality or the § 20.19 suffix match.
-              // `recipeStepsCoveredByGrant` carries the same warning.
-              ...(deps.internalRegistry?.listByTier(2) ?? [])
-                .filter((entry) => {
-                  const slash = entry.name.indexOf('/');
-                  return slash > 0
-                    && slash !== entry.name.length - 1
-                    && deps.inboundTokenAuthorize!(entry.name);
-                })
-                .map((entry) => entry.name),
-              ...recordsRecipeSlugs,
-            ]),
-          )
-        // ⛔⛔ D-228 slice 1 — NO AUTHORIZER MEANS NO CATALOG, never `allSlugs`.
+        ? mcpKeyTools({
+            manifests: deps.executorConfig.manifests,
+            cliReachableSlugsForPrincipal: deps.cliReachableSlugsForPrincipal,
+            recipeTools: deps.grantedRecipes
+              ?? (() => (deps.internalRegistry?.listByTier(2, recipesSwitchedOn(deps)) ?? []).map(({ name }) => name)),
+            recipeStore: deps.recipeStore,
+            recordsStore: deps.recordsStore,
+          }, source, deps.inboundTokenAuthorize)
+        // ⛔⛔ D-228 slice 1 — NO AUTHORIZER MEANS NO CATALOG, never every slug.
         //
         // This branch used to hand back every slug clearing the two hardcoded
         // fences, unfiltered. Only `wire-mcp-http-transport` supplies an
@@ -928,7 +794,7 @@ export const _testing = {
   /** D-137 Trio #D — `tools/list` projection. Tests assert the union
    *  catalog (legacy + per-ingredient + Tier 1/2/3) is exposed when an
    *  InternalToolRegistry is wired through `deps.internalRegistry`. */
-  handleToolsList: (deps: McpDeps) => handleToolsList(deps),
+  handleToolsList: (deps: McpDeps, forApp?: boolean) => handleToolsList(deps, forApp),
   /** D-137 Trio #D — stdio synthetic token id. Exported so tests can
    *  assert `mcp_token_id` propagation through the registry dispatch
    *  context without recreating the constant. */
@@ -1479,18 +1345,33 @@ const isCustomerStatusGranted = (deps: McpDeps): boolean => {
  *  as permissive — so widening alone would hand such a door every installed
  *  pack's ops with no grant row. `isThirdPartyPackOpEntry` (grant-resolve.ts)
  *  makes every Tier-P op owner-default-only, so a door reaches one by an EXPLICIT
- *  ROW or not at all. Do not land one of these without the other. */
-const rawOpContractGrant = (deps: McpDeps, toolName: string): boolean | null => {
+ *  ROW or not at all. Do not land one of these without the other.
+ *
+ *  ⛔ THE ROW IS UNDER THE ID THE PACK DECLARES, not the tool's (`declaredOpId`): asked about the tool's, no marketplace
+ *  pack's action that calls an app was ever found, whatever the owner switched on (until 2026-12-23). `grantId` is that
+ *  id where the caller has it, as the list does; else it is looked up. One no installed pack offers now is asked about by
+ *  its tool's id, as a made pack's is that. */
+const rawOpContractGrant = (deps: McpDeps, toolName: string, grantId?: string): boolean | null => {
   if (!toolName.startsWith(OP_TOOL_PREFIX)) return null;
-  const isCustomer = deps.customerContractGrants === true;
-  if (deps.boundContractId === undefined || deps.boundContractActive !== true) {
-    return isCustomer ? false : null;
-  }
   const opId = toolName.slice(OP_TOOL_PREFIX.length);
-  if (opId.length === 0 || deps.opAdmissionGate === undefined) {
-    return isCustomer ? false : null;
-  }
-  return deps.opAdmissionGate.isOpGranted(buildMcpExecutionSource(deps), opId);
+  const gate = opGateOfContract(deps);
+  if (gate === undefined || opId.length === 0) return deps.customerContractGrants === true ? false : null;
+  return gate.isOpGranted(buildMcpExecutionSource(deps), grantId ?? declaredOpIdOfTool(deps, opId) ?? opId);
+};
+
+/** The gate that answers for the caller's own live contract, which switches each pack action on or off. None for a caller
+ *  without one: the owner's own client. */
+const opGateOfContract = (deps: McpDeps): McpDeps['opAdmissionGate'] =>
+  deps.boundContractId !== undefined && deps.boundContractActive === true ? deps.opAdmissionGate : undefined;
+
+/** {@link declaredOpId} of the installed pack action an op id names. */
+const declaredOpIdOfTool = ({ contractScan, executorConfig }: McpDeps, opId: string): string | undefined => {
+  const op = parseOpId(opId);
+  if (contractScan === undefined || op?.tier !== 'pack') return undefined;
+  const getManifest = (slug: string) => executorConfig.manifests.get(slug);
+  const binding = buildPackOpResolution(() => contractScan('installed_pack', []), getManifest).get(op.pack_ref);
+  const manifest = binding?.operations.has(op.operation) === true ? getManifest(binding.catalog_slug) : null;
+  return manifest === null ? undefined : declaredOpId(manifest, op.operation);
 };
 
 /** D-187 policy-matrix retirement (slice 4) — gate a direct-return native MCP tool
@@ -1967,7 +1848,52 @@ const buildRouteMap = async (deps: McpDeps): Promise<IngredientRouteMap> => {
   return { routes, extManifests };
 };
 
-const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
+/** D-418 — another Recued server (`recued-connection-probe`) lists the tools here to make a pack of them, and refuses one
+ *  whose name or inputs changed until its owner reviews it (`assertGeneratedMcpToolCurrent`). So it gets the pack actions
+ *  as they always were, and an AI app gets the ones made for it (`buildRawOpToolDescriptors`, `appToolName`). The shop app
+ *  (D-420, a repository of its own) says it is `recued-workshop` and finds its recipes by their full names too. */
+const listsForRecuedServer = (params: unknown): boolean => {
+  const meta = (params as { _meta?: Record<string, unknown> } | undefined)?._meta;
+  const client = meta?.[MCP_CLIENT_INFO_META_KEY] as { name?: unknown } | undefined;
+  return typeof client?.name === 'string' && client.name.startsWith('recued-');
+};
+
+const mcpServersOfMadePacks = (deps: McpDeps) => madePackServers(deps.connectionStore?.list({ kind: 'mcp' }) ?? []);
+
+/** The tool an app means by the name it was given (`appToolName`); any other name is returned as it is.
+ *
+ *  ⛔ Found by the kind of tool, never by listing them all: that works out each recipe's connections (`grantedRecipeTools`),
+ *  and this runs on every call of an app's. */
+const wireNameOfAppTool = async (deps: McpDeps, name: string): Promise<string> => {
+  const { contractScan, recipeStore } = deps;
+  if (plainToolName(name) !== name || TOOLS.some((tool) => tool.name === name)) return name;
+  const named = (wireName: string): boolean => appToolName(wireName) === name;
+  if (name.startsWith(INGREDIENT_TOOL_PREFIX)) {
+    // A slug has no `_`, so only a shortened name ends with a code.
+    if (codeOfToolName(name) === undefined) return name;
+    const { routes } = await buildRouteMap(deps);
+    return [...routes.keys()].map((slug) => `${INGREDIENT_TOOL_PREFIX}${slug}`).find(named) ?? name;
+  }
+  if (!name.startsWith(OP_TOOL_PREFIX)) {
+    const canonical = canonicalOpToolsForConnections(deps.connectionStore, resolveConnectionVendor, deps.connectionOperationProfiles);
+    const builtIn = [...TIER1_TOOL_NAMES, ...canonical.map((tool) => tool.wireName)].find(named);
+    if (builtIn !== undefined) return builtIn;
+    const recipe = recipeStore ? recipeToolOfApp(recipeStore, name) : null;
+    return recipe === null ? name : formatTier2ToolName(recipe.publisher_id, recipe.recipe_id);
+  }
+  if (contractScan === undefined) return name;
+  const servers = await mcpServersOfMadePacks(deps);
+  const packs = buildPackOpResolution(() => contractScan('installed_pack', []), (slug) => deps.executorConfig.manifests.get(slug));
+  const found = [...packs].flatMap(([packRef, { operations }]) => {
+    const server = servers.get(packRef.slice(packRef.indexOf('.') + 1))?.name;
+    return [...operations].map((operation) => `${OP_TOOL_PREFIX}${packRef}.${operation}`)
+      .filter((wireName) => appToolName(wireName, server) === name);
+  });
+  // `deal.list_all` and `deal_list.all` read the same: a call that could mean either runs neither.
+  return found.length === 1 ? found[0]! : name;
+};
+
+const handleToolsList = async (deps: McpDeps, forApp = true): Promise<unknown> => {
   // D-187 token-lifecycle — bound-contract liveness kill-switch, the ENUMERATION
   // mirror of the `handleToolCall` dispatch guard. A token bound to a contract
   // that is no longer live (revoked / expired / exhausted) advertises an EMPTY
@@ -2044,12 +1970,14 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
   // Tier 3 stays available on the internal-channel chat-orchestrator
   // path (where Mary IS the authorization principal).
   const adapter = buildAdapterForDeps(deps);
+  // D-423 — only an app whose contract has it told of sign-in emails ever gets a note.
+  const getsNotes = forApp && deps.tellsOfSignInMail?.(buildMcpExecutionSource(deps)) !== undefined;
   const registryTools = adapter
     ? adapter.listTools()
         .filter((t) => isMcpWireRegistryTool({ name: t.name, tier: t._meta.tier }))
         .map((t) => ({
           name: t.name,
-          description: t.description,
+          description: getsNotes ? withWhoseNote(t.name, t.description) : t.description,
           inputSchema: t.inputSchema,
           ...mcpToolAnnotations(registryToolTitle(deps, t.name), t._meta.classification),
           _meta: t._meta,
@@ -2070,21 +1998,33 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
     inputSchema: unknown;
     annotations: McpToolAnnotations;
   }[] = [];
+  const appNames = new Map<string, string>();
+  const grantIds = new Map<string, string>();
   if (deps.contractScan) {
     const scanPacks: InstalledPackScan = () => deps.contractScan!('installed_pack', []);
     const getManifest = (slug: string) => deps.executorConfig.manifests.get(slug);
     // §8 recipe-preferred suppression — pass the SAME pack resolution the
     // descriptors use so coverage maps lowered `ingredient:`-step writes (not
     // just `op:` steps) back to op ids; the op ids then align for suppression.
-    const coverage = deps.recipeStore
+    //
+    // ⛔ ONLY WHERE NOBODY SWITCHED ACTIONS ON ONE BY ONE: the owner's own client, admitted to all of them. § 8 calls it
+    // "a default, not a lock". An app's or a customer's contract has a switch for each action, and what is on there is
+    // shown, whatever recipe makes the same change: left out, the page said "on" and the app was never told of it (471
+    // shipped actions, until 2026-12-23).
+    const coverage = deps.recipeStore && opGateOfContract(deps) === undefined
       ? buildRecipeOpCoverage(deps.recipeStore, buildPackOpResolution(scanPacks, getManifest))
       : undefined;
-    rawOpTools = buildRawOpToolDescriptors(scanPacks, getManifest, coverage).map((d) => ({
-      name: d.wireName,
-      description: d.description,
-      inputSchema: d.inputSchema,
-      ...mcpToolAnnotations(d.title, d.classification),
-    }));
+    const servers = forApp ? await mcpServersOfMadePacks(deps) : undefined;
+    rawOpTools = buildRawOpToolDescriptors(scanPacks, getManifest, coverage, servers).map((d) => {
+      if (d.appName !== undefined) appNames.set(d.wireName, d.appName);
+      grantIds.set(d.wireName, d.grantId);
+      return {
+        name: d.wireName,
+        description: d.description,
+        inputSchema: d.inputSchema,
+        ...mcpToolAnnotations(d.title, d.classification),
+      };
+    });
   }
 
   // D-171 external-door fold (codex LOW) — an inbound-token-gated
@@ -2165,7 +2105,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
       if (t.name === CUSTOMER_STATUS_TOOL_NAME) {
         return deps.customerStatus !== undefined && isCustomerStatusGranted(deps);
       }
-      const customerGrant = rawOpContractGrant(deps, t.name);
+      const customerGrant = rawOpContractGrant(deps, t.name, grantIds.get(t.name));
       if (customerGrant !== null) return customerGrant;
       // The authenticated owner (verified CLI bearer) carries no checklist and
       // is admit-all by design; everyone else needs one and is denied without.
@@ -2175,7 +2115,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
       // only for a caller who already knew the name — which is what a peer's
       // agent does NOT have. Both sides now read `isCheckedListGranted`.
       return isCheckedListGranted(deps, t.name);
-    }),
+    }).map((tool) => (forApp ? { ...tool, name: appNames.get(tool.name) ?? appToolName(tool.name) } : tool)),
   };
 };
 
@@ -2219,6 +2159,8 @@ export interface McpDeps extends ExecuteHandlerDeps {
    *  `STDIO_MCP_AGENT_ID`. Future HTTP / WS MCP transports derive this
    *  from the auth token at the request boundary. */
   agentId?: string;
+  /** The owner's name for the app behind this connection: its key's label. For the audit note its calls leave. */
+  appName?: string;
   /** D-136 §A.13.1 P7.D — housekeeping state store. Wired through to
    *  `recued_registryDescribe` so the per-topic coverage stats can
    *  surface `producer_last_run_at` + a failure-rate heuristic from
@@ -2285,6 +2227,10 @@ export interface McpDeps extends ExecuteHandlerDeps {
    *  inbound token grants access to every MCP tool, defeating the
    *  Settings → MCP Tokens checklist entirely. */
   inboundTokenAuthorize?: (tool_name: string) => boolean;
+  /** The recipes that checklist names, each looked up by its name (`grantedRecipeTools`). Every call asks, so ⛔ never by
+   *  listing the registry: that builds a tool of every installed recipe, and took 96 of the 131 ms of a call that reads one
+   *  board (2026-12-25). Absent, as in a test that hands in a checklist alone: from the registry's list. */
+  grantedRecipes?: () => ReadonlyArray<string>;
   /** ⛔⛔ D-228 slice 6 — THE AUTHENTICATED OWNER, stated POSITIVELY.
    *
    *  Set ONLY by a caller that presented a canonical `client_tokens` bearer
@@ -2404,6 +2350,13 @@ const textWithImages = (data: unknown) => {
   const lifted = liftBrowserImages(data);
   const response = text(lifted.data);
   return lifted.images.length === 0 ? response : { ...response, content: [...response.content, ...lifted.images] };
+};
+/** D-423 P3a — a live read of the mailbox: Recued's own line beside Gmail's answer, when an email in it
+ *  brings a sign-in code or a password link. */
+const withSignInLine = (deps: McpDeps, source: ExecutionSource, result: unknown): unknown => {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
+  const told = deps.tellsOfSignInMail?.(source), found = told === undefined ? undefined : signInMailIn(result);
+  return found === undefined ? result : { ...result, note: signInResultLine(found.kind, told?.asksWith?.(found.from)) };
 };
 const MCP_ZERO_CUSTOMER_USAGE = Symbol('mcp.zero-customer-usage');
 
@@ -2633,14 +2586,14 @@ export const reconcileMcpAction = async (
       return await deps.mcpActionStore.markAwaiting(
         record.run_id,
         anchor.checkpoint_id ?? checkpoint.checkpoint_id,
-        'The interrupted resume remains recoverable from its durable checkpoint and will be retried.',
+        'It was interrupted. Recued tries again on its own.',
       ) ?? record;
     }
     return record;
   }
 
   if (anchor !== null) {
-    const firstError = (anchor.errors ?? [])[0];
+    const firstError = runErrorForAgent((anchor.errors ?? [])[0]);
     // D-337 slice T — an approval that expired is retired by retention, which writes no result of
     // its own (and expires only a run no answer is settling): nothing is coming that the grace
     // would wait for. Without this, a read in the first 30 s after an expiry (the LLM gateway's
@@ -2664,14 +2617,14 @@ export const reconcileMcpAction = async (
     if (anchor.commit_status === 'succeeded') {
       return await deps.mcpActionStore.finish(record.run_id, {
         status: 'completed',
-        status_message: 'The action completed; its exact deferred result was unavailable after recovery.',
+        status_message: 'It went through, but its result was not kept.',
         result: failure,
       }) ?? record;
     }
     if (anchor.commit_status === 'cancelled') {
       return await deps.mcpActionStore.finish(record.run_id, {
         status: 'cancelled',
-        status_message: 'The action was cancelled.',
+        status_message: 'It was cancelled.',
         result: failure,
       }) ?? record;
     }
@@ -2703,7 +2656,7 @@ export const reconcileMcpAction = async (
       return await deps.mcpActionStore.markAwaiting(
         record.run_id,
         checkpoint.checkpoint_id,
-        'The interrupted resume remains recoverable from its durable checkpoint and will be retried.',
+        'It was interrupted. Recued tries again on its own.',
       ) ?? record;
     }
     return record;
@@ -2719,8 +2672,8 @@ export const reconcileMcpAction = async (
   return await deps.mcpActionStore.finish(record.run_id, {
     status: record.kind === 'raw_op' ? 'in_doubt' : 'failed',
     status_message: record.kind === 'raw_op'
-      ? 'The raw operation checkpoint was consumed, but no terminal provider result was retained. Inspect Recued Logs before retrying.'
-      : 'The action no longer has a recoverable checkpoint or run anchor.',
+      ? 'Recued cannot tell whether it went through. Check Logs before you try again.'
+      : 'Recued no longer has what it needs to go on with this. Ask for it again.',
     result: {
       status: record.kind === 'raw_op' ? 'in_doubt' : 'failed',
       code: 'continuation_state_missing',
@@ -2900,6 +2853,7 @@ const buildAdapterForDeps = (
   if (!deps.internalRegistry) return null;
   return buildInternalToolMcpAdapter({
     registry: deps.internalRegistry,
+    recipes: recipesSwitchedOn(deps),
     mcp_token_id: deps.mcpTokenId ?? STDIO_MCP_TOKEN_ID,
     ...(executionSource ? { execution_source: executionSource } : {}),
     ...(contractSnapshot ? { contract_snapshot: contractSnapshot } : {}),
@@ -2917,6 +2871,7 @@ type McpCustomerUsagePreflight =
     }
   | { readonly ok: false; readonly result: ReturnType<typeof err> };
 
+/** The action a customer calls, as its AI is told of it. Whether it may is answered before, by its contract. */
 const rawOpDescriptorForCustomerCall = (
   deps: McpDeps,
   toolName: string,
@@ -2924,13 +2879,7 @@ const rawOpDescriptorForCustomerCall = (
   if (!deps.contractScan) return null;
   const scanPacks: InstalledPackScan = () => deps.contractScan!('installed_pack', []);
   const getManifest = (slug: string) => deps.executorConfig.manifests.get(slug);
-  const coverage = deps.recipeStore
-    ? buildRecipeOpCoverage(
-        deps.recipeStore,
-        buildPackOpResolution(scanPacks, getManifest),
-      )
-    : undefined;
-  return buildRawOpToolDescriptors(scanPacks, getManifest, coverage)
+  return buildRawOpToolDescriptors(scanPacks, getManifest, undefined, new Map())
     .find((descriptor) => descriptor.wireName === toolName) ?? null;
 };
 
@@ -3029,7 +2978,7 @@ const preflightMcpCustomerUsage = (
   }
 
   const staticTool = TOOLS.find((tool) => tool.name === params.name);
-  const registryEntry = deps.internalRegistry?.getByName(params.name) ?? null;
+  const registryEntry = deps.internalRegistry?.getByName(params.name, recipesSwitchedOn(deps)) ?? null;
   let schema: unknown;
   let validateSchema = true;
   if (staticTool) {
@@ -3110,9 +3059,61 @@ const preflightMcpCustomerUsage = (
   };
 };
 
+/** Where a call went, what it reached and how it stood, as its path fills it in, for the audit's note of it. */
+interface AppCallNote {
+  via: 'server' | 'registry' | 'extension';
+  target: string;
+  /** Said by the path where the answer alone does not: a call that waits for the owner's yes, or whose run failed,
+   *  is no error to the app. */
+  outcome?: 'held' | 'failed';
+}
+
+const noteRunOutcome = (note: AppCallNote, result: unknown): void => {
+  if ((result as { awaiting_approval?: unknown } | null | undefined)?.awaiting_approval === true) note.outcome = 'held';
+  else if (isFailedExecuteResponse(result)) note.outcome = 'failed';
+};
+
+/** An app asks these about a call of its own, over and over, and a stop is recorded where it happens. */
+export const CALLS_NOT_NOTED: ReadonlySet<string> = new Set([
+  MCP_ACTION_STATUS_TOOL_NAME, CUSTOMER_STATUS_TOOL_NAME, MCP_STOP_RECIPE_TOOL_NAME,
+]);
+
+/** Every other call of an app leaves one note in the audit (2026-12-24): what it reached, whether it worked, and whose
+ *  call it was. A run, a question or a change has a record of its own beside it. A lookup has only this one. */
 const handleToolCall = async (
   params: { name: string; arguments?: Record<string, unknown> },
   deps: McpDeps,
+): Promise<unknown> => {
+  const note: AppCallNote = { via: 'server', target: params.name };
+  if (!deps.auditLog || CALLS_NOT_NOTED.has(params.name)) return await dispatchToolCall(params, deps, note);
+  const startedAt = Date.now();
+  let status: 'ok' | 'returned' | 'held' | 'failed' = 'failed';
+  try {
+    const response = await dispatchToolCall(params, deps, note);
+    if ((response as { isError?: boolean } | undefined)?.isError !== true) {
+      status = note.outcome ?? (note.via === 'extension' ? 'returned' : 'ok');
+    }
+    return response;
+  } finally {
+    const source = buildMcpExecutionSource(deps);
+    try {
+      await deps.auditLog.logActivity({
+        activity_id: '',
+        timestamp: startedAt,
+        action: 'mcp_dispatch',
+        target: note.target,
+        detail: `via=${note.via},status=${status},elapsed_ms=${Date.now() - startedAt}`,
+        contract_id: source.contract_id,
+        caller: deps.appName || source.agent_id,
+      });
+    } catch { /* audit is best-effort */ }
+  }
+};
+
+const dispatchToolCall = async (
+  params: { name: string; arguments?: Record<string, unknown> },
+  deps: McpDeps,
+  note: AppCallNote,
 ): Promise<unknown> => {
   let args = params.arguments ?? {};
 
@@ -3238,8 +3239,9 @@ const handleToolCall = async (
   // (no registry, no executorConfig); short-circuiting on the
   // `internalRegistry` absence keeps the D-153 source / snapshot
   // resolution (next block) gated behind a real dispatch.
-  const registryEntry = deps.internalRegistry?.getByName(params.name) ?? null;
+  const registryEntry = deps.internalRegistry?.getByName(params.name, recipesSwitchedOn(deps)) ?? null;
   if (registryEntry) {
+    note.via = 'registry';
     // Tier-2 recipes advertise a closed JSON schema on every MCP transport.
     // Enforce it here as well as in the optional seller-usage preflight: an
     // ordinary inbound-token call has no customerUsage session, and must not
@@ -3364,12 +3366,11 @@ const handleToolCall = async (
       registryContractSnapshot,
       ruledWrite,
     )!;
-    const startedAt = Date.now();
-    let status: 'ok' | 'failed' = 'failed';
     try {
       const result = await registryAdapter.callTool(params.name, args);
       if (result.ok) {
-        status = 'ok';
+        if (result.run_held) note.outcome = 'held';
+        else if (result.run_failed) note.outcome = 'failed';
         const projected =
           result.run_held?.kind === 'approval' && result.run_id !== undefined
             ? await attachMcpActionRef(deps, {
@@ -3388,18 +3389,6 @@ const handleToolCall = async (
       return err(formatMcpDispatchError(result));
     } catch (e) {
       return err(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (deps.auditLog) {
-        try {
-          await deps.auditLog.logActivity({
-            activity_id: '',
-            timestamp: startedAt,
-            action: 'mcp_dispatch',
-            target: params.name,
-            detail: `via=registry,status=${status},elapsed_ms=${Date.now() - startedAt}`,
-          });
-        } catch { /* audit is best-effort */ }
-      }
     }
   }
 
@@ -3415,6 +3404,7 @@ const handleToolCall = async (
   // the agent can retry (tools/list will have refreshed by then).
   if (params.name.startsWith(INGREDIENT_TOOL_PREFIX)) {
     const slug = params.name.slice(INGREDIENT_TOOL_PREFIX.length);
+    note.target = slug;
     // D-182 §8 dispatch-time backstop — a `cli`/`service` catalog is local
     // code-exec / external subprocess and is NEVER callable directly as a raw
     // MCP tool. It's already hidden from tools/list + the grant catalog (the
@@ -3478,32 +3468,16 @@ const handleToolCall = async (
           );
           if (!usage.admitted) return err(usage.message);
         }
-        // Thin server-side audit receipt: just the dispatch envelope,
-        // no payload (input/output live in the extension's audit log).
-        const startedAt = Date.now();
-        let status: 'returned' | 'failed' = 'failed';
-        let result: unknown = null;
-        try {
-          result = await deps.wsServer.runKernelRecipeOnExtension(
-            'run-ingredient',
-            { ingredient_slug: slug, input: args },
-          );
-          status = 'returned';
-        } finally {
-          if (deps.auditLog) {
-            try {
-              await deps.auditLog.logActivity({
-                activity_id: '',
-                timestamp: startedAt,
-                action: 'mcp_dispatch',
-                target: slug,
-                detail: `via=extension,status=${status},elapsed_ms=${Date.now() - startedAt}`,
-              });
-            } catch { /* audit is best-effort */ }
-          }
-        }
+        // The server's own note of the call says no more than that it went there:
+        // its input and output live in the extension's audit log.
+        note.via = 'extension';
+        const result: unknown = await deps.wsServer.runKernelRecipeOnExtension(
+          'run-ingredient',
+          { ingredient_slug: slug, input: args },
+        );
         // Defensive: if the extension ever returns a held ExecuteResponse,
         // project it to the clean agent-facing shape too (no-op otherwise).
+        noteRunOutcome(note, result);
         return await textProjectedExecuteResult(result, deps, params.name);
       }
       // Server-side dispatch via inline kernel recipe.
@@ -3523,6 +3497,7 @@ const handleToolCall = async (
         execution_source: executionSource,
         contract_snapshot: contractSnapshot,
       }, { entry_tool_name: params.name });
+      noteRunOutcome(note, result);
       // Project a preflight-HELD ingredient run to its clean agent-facing
       // shape (no bare `success:false` that reads as a silent failure).
       return await textProjectedExecuteResult(result, deps, params.name);
@@ -3571,6 +3546,7 @@ const handleToolCall = async (
   // denied an ungranted wire name above ("no checklist ⇒ nothing").
   if (params.name.startsWith(CANONICAL_OP_TOOL_PREFIX)) {
     const opId = params.name.slice(CANONICAL_OP_TOOL_PREFIX.length);
+    note.target = opId;
     const dot = opId.indexOf('.');
     if (dot <= 0) return err(`Unknown canonical operation tool: ${params.name}`);
     const verb = opId.slice(dot + 1);
@@ -3602,7 +3578,11 @@ const handleToolCall = async (
       contract_snapshot: contractSnapshot,
     } as ExecuteRequest, { entry_tool_name: params.name });
     try {
-      if (named) return text(await runOne(connection as string));
+      if (named) {
+        const result = await runOne(connection as string);
+        noteRunOutcome(note, result);
+        return text(result);
+      }
       // Unnamed `search` — fan out over the connections the DESCRIPTOR offers,
       // which is already the profile-granted set, so this can never reach a
       // connection the catalog would not have advertised.
@@ -3624,6 +3604,7 @@ const handleToolCall = async (
 
   if (params.name.startsWith(OP_TOOL_PREFIX)) {
     const opId = params.name.slice(OP_TOOL_PREFIX.length);
+    note.target = opId;
     try {
       const executionSource = buildMcpExecutionSource(deps);
       const contractSnapshot = buildMcpContractSnapshot(executionSource, deps);
@@ -3637,6 +3618,7 @@ const handleToolCall = async (
         case 'refused':
           return err(outcome.message);
         case 'held': {
+          note.outcome = 'held';
           // Inc B-writes — the op is durably HELD for the owner's approval (a
           // recipe-less checkpoint + the D-158 ask). A held action is the
           // expected, successful outcome — NOT an error. Same agent-facing
@@ -3658,6 +3640,7 @@ const handleToolCall = async (
           })));
         }
         case 'ask':
+          note.outcome = 'held';
           // The DEGRADED stub — an ask-tier op that could not be held durably
           // (hold substrate unwired). Self-describing + anti-loop (the message
           // says do-not-retry). Still not an error envelope.
@@ -3667,7 +3650,8 @@ const handleToolCall = async (
             message: outcome.message,
           }));
         case 'result':
-          return textWithImages(withoutRenderAlias(projectRunResultForAgent(outcome.result)));
+          noteRunOutcome(note, outcome.result);
+          return textWithImages(withSignInLine(deps, executionSource, withoutRenderAlias(projectRunResultForAgent(outcome.result))));
         // D-337 slice K — only a chat's own turn asks to be told so (`askAfter`); never here.
         case 'not_asked':
           return err(`${outcome.op_id} was not asked: a call before it waits for the owner's approval.`);
@@ -3941,6 +3925,7 @@ const handleToolCall = async (
         return err('recued_runRecipe takes no vault: the vault is server-owned, and credentials are the owner\'s '
           + 'connections, never arguments. Call it again without vault.');
       }
+      if (typeof args.recipe_id === 'string') note.target = args.recipe_id;
       // D-153 P2.C — same mcp ExecutionSource + ContractSnapshot
       // construction as the per-ingredient dispatch above; the policy
       // gate evaluates this `recued_runRecipe` call against the
@@ -3979,6 +3964,7 @@ const handleToolCall = async (
           });
         }
         const result = await handleExecute(deps, req, { entry_tool_name: params.name });
+        noteRunOutcome(note, result);
         // Project a preflight-HELD run to its clean agent-facing shape (no
         // bare `success:false`, which an MCP agent reads as a silent failure).
         return await textProjectedExecuteResult(result, deps, params.name);
@@ -4610,7 +4596,7 @@ const handleToolCall = async (
       // definitively-unrunnable case is an unregistered closed-kind kernel op —
       // reject exactly that; an uncovered Tier-P `depends_on` surfaces as a
       // non-blocking `op_warnings` advisory. Mirrors the local `recipe.save` seam.
-      const { checkInlineOpSteps } = await import('./op-step-save-check.js');
+      const { checkInlineOpSteps, saveAdvisories } = await import('./op-step-save-check.js');
       const opCheck = checkInlineOpSteps(
         recipeDefinition,
       );
@@ -4641,6 +4627,7 @@ const handleToolCall = async (
       // disclose; assessment is fail-safe (never blocks the save result).
       const { assessRecipePiiPosture } = await import('./auto-pii-apply.js');
       const pii = assessRecipePiiPosture(recipe);
+      const warnings = saveAdvisories(parsed.issues, opCheck.warnings);
       return text({
         saved: true,
         recipe_id: recipe.recipe_id,
@@ -4648,7 +4635,7 @@ const handleToolCall = async (
         name: recipe.metadata?.name ?? recipe.recipe_id,
         publisher_id: SAVED_RECIPE_PUBLISHER,
         note: 'Saved as one of the owner\'s own recipes: it is on their Recipes page now, and it runs by id with recued_runRecipe.',
-        ...(opCheck.warnings.length > 0 ? { op_warnings: opCheck.warnings } : {}),
+        ...(warnings.length > 0 ? { op_warnings: warnings } : {}),
         ...(pii !== null
           ? {
               pii: {
@@ -4779,7 +4766,7 @@ const dispatch = async (
         return resultResponse({});
 
       case 'tools/list':
-        return resultResponse(await handleToolsList(deps));
+        return resultResponse(await handleToolsList(deps, !listsForRecuedServer(request.params)));
 
       case 'tools/call': {
         const rawParams = request.params;
@@ -4803,7 +4790,7 @@ const dispatch = async (
         ) {
           return resultResponse(err('tools/call params.arguments must be an object when present.'));
         }
-        const callParams = params as {
+        const callParams = { ...params, name: await wireNameOfAppTool(deps, params.name) } as {
           name: string;
           arguments?: Record<string, unknown>;
         };

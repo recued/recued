@@ -20,15 +20,15 @@ import {
 import { renderWaitedCallsContext } from '../chat-waited-calls-context.js';
 import { HELD_CARRIES_ON_MESSAGE, HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE } from '../chat-carries-on.js';
 import {
-  createHeldResultContinuations, createWatchedRunSettlement, HELD_RESULT_QUEUE_FAMILY, HELD_RESULT_REFUSED_DETAIL,
+  createHeldResultContinuations, createWatchedRunSettlement, HELD_RESULT_EXPIRED_DETAIL, HELD_RESULT_QUEUE_FAMILY, HELD_RESULT_REFUSED_DETAIL,
   heldResultCall, heldResultFallback, heldResultRecord, type HeldResultContinuation,
 } from '../chat-held-results.js';
 import { createHeldRunWatchStore } from '../storage/chat-held-result-store.js';
-import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
 import { createChatRunSettledSink } from '../chat-run-settled-sink.js';
 import { HELD_FOR_COLLEAGUE_NOT_EMAILED, heldForColleagueChatMessage, projectRawOpOutcome } from '../chat-tool-handlers.js';
 import { heldCallColleagueOf, type HeldCallColleague } from '../held-call-colleague.js';
 import { colleagueSettledResult, continueColleagueChatCall, withColleagueAnswer } from '../owner-check-person-chat-call.js';
+import { AFTER_NO_ANSWER, AFTER_OWNER_NO } from '../owner-no-words.js';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import type { RawOpColleagueContinuation } from '../raw-op-dispatch.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -65,6 +65,10 @@ describe('D-410 ruling 22 — the held call, as the model is told of it', () => 
       colleague: { name: 'B', from: ['b@x.test'], until: 0, undelivered: 'the mailbox could not send' } });
     expect(undelivered).toMatchObject({ result: { email: HELD_FOR_COLLEAGUE_NOT_EMAILED } });
     expect((undelivered as { result: Record<string, unknown> }).result).not.toHaveProperty('after_approval');
+    // Held again on an ask its colleague already wrote back to: it has no time limit, so none is named (2026-12-25).
+    const unlimited = projectRawOpOutcome({ kind: 'held', op_id: 'op', run_id: 'hold-3', colleague: { name: 'B', from: ['b@x.test'] } });
+    expect(unlimited).toMatchObject({ result: { status: 'awaiting_colleague' } });
+    expect((unlimited as { result: Record<string, unknown> }).result).not.toHaveProperty('waits_until');
     // The owner's own hold is as it was.
     expect(projectRawOpOutcome({ kind: 'held', op_id: 'op', run_id: 'r' }, CHAT))
       .toMatchObject({ run_held: { kind: 'approval' }, result: { status: 'awaiting_approval', after_approval: HELD_CARRIES_ON_MESSAGE } });
@@ -128,13 +132,13 @@ describe('D-410 ruling 22 — what the conversation is told when the wait ends',
 
   it('the model reads that the colleague said no, or that no answer came, never that the owner said no', () => {
     expect(heldResultCall(continuation())).toMatchObject({ status: 'error', reason: 'plan_cancelled',
-      detail: 'The colleague asked for "The boss\'s yes" said no to it, so it did not run.' });
+      detail: `The colleague asked for "The boss's yes" said no to it, so it did not run. ${AFTER_OWNER_NO}` });
     expect(heldResultCall(continuation({ colleague: { ...BOSS, answer: 'withdrawn' } })).detail)
-      .toBe('The owner stopped waiting for "The boss\'s yes", the colleague\'s approval it needed, so it did not run.');
+      .toBe(`The owner stopped waiting for "The boss's yes", the colleague's approval it needed, so it did not run. ${AFTER_OWNER_NO}`);
     expect(heldResultCall(continuation({ outcome: 'expired', colleague: { name: 'The boss\'s yes', answer: 'expired' } })).detail)
-      .toBe('No answer came in time for "The boss\'s yes", the colleague\'s approval it needed, so it did not run.');
+      .toBe(`No answer came in time for "The boss's yes", the colleague's approval it needed, so it did not run. ${AFTER_NO_ANSWER}`);
     expect(heldResultCall(continuation({ colleague: undefined })).detail).toBe(HELD_RESULT_REFUSED_DETAIL);
-    expect(heldResultCall(continuation({ outcome: 'expired', colleague: undefined })).detail).toBe(HELD_WRITE_EXPIRED_MESSAGE);
+    expect(heldResultCall(continuation({ outcome: 'expired', colleague: undefined })).detail).toBe(HELD_RESULT_EXPIRED_DETAIL);
   });
 
   it('the turn\'s note says a colleague\'s wait ended, for one call or among several, and keeps its unconfirmed sentence', () => {

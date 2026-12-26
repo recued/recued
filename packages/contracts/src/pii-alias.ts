@@ -185,6 +185,10 @@ export interface PiiLedgerStoreSnapshot {
   counters: Array<[string, number]>;
   sibling_counters: Array<[string, number]>;
   pre_scan_literals: Array<[string, RedactionAliasEntry]>;
+  /** By handle, the readable aliases its text showed, each by the form without
+   *  its prefix (`Person3` → `pii.Person3`). Absent when no handle has one, and
+   *  in a checkpoint from before it (2026-12-25): only `pii.Person3` restores. */
+  unprefixed?: Array<[string, Array<[string, string]>]>;
 }
 
 /**
@@ -225,7 +229,7 @@ export type PiiAliasableData =
 /** Per-field PII tag for recipe-author-supplied structured data. Mirrors the
  *  catalog's `MetaField.privacy` declaration, applied at recipe author time. */
 export interface PiiFieldTag {
-  /** Dot-path into the structured `data` (`"owner.email"`). */
+  /** Dot-path into the structured `data` (`"owner.email"`); `[]` is each entry of a list (`"mails.[].from"`). */
   path: string;
   kind: EntityFieldPrivacy;
 }
@@ -252,8 +256,12 @@ export interface EntityPrivacyTag {
   /** Bare field templates ROOTED AT THE MARKED RECORD — `email`, `name`,
    *  `owner` (NOT full packet paths). The resolver prefixes each path with the
    *  marked object's location when it walks a packet. Same `{ path, kind }`
-   *  shape as the recipe-mode `PiiFieldTag`. */
-  fields: readonly PiiFieldTag[];
+   *  shape as the recipe-mode `PiiFieldTag`.
+   *
+   *  `unless_word` (2026-12-24): an id that is private only while it is a code.
+   *  One that is a single word (`service`) is left as it is. ⛔ An alias takes its
+   *  value out of ALL the model reads, not only out of this field. */
+  fields: ReadonlyArray<PiiFieldTag & { readonly unless_word?: true }>;
 }
 
 /**
@@ -319,6 +327,8 @@ export const normalizePiiFields = (raw: unknown): PiiFieldTag[] => {
 export interface PiiProtectInput {
   data: PiiAliasableData;
   fields?: PiiFieldTag[];
+  /** What else the `content` fields can have a name, an address or a number from. It is looked for, and goes on nowhere. */
+  known?: { data: unknown; fields: PiiFieldTag[] };
 }
 
 export interface PiiProtectOutput {

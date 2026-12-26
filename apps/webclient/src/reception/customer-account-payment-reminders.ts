@@ -1,5 +1,5 @@
 import { readCustomerAccountContactDefaults,type CustomerAccountContactDefaultsReadConn } from './customer-account-contact-defaults.js';
-import type { Conn,ServerRpcRegistry,CustomerAccount,CustomerAccountPaymentReminderTarget } from '@recued/contracts';
+import { exactAmountText,type Conn,type ServerRpcRegistry,type CustomerAccount,type CustomerAccountPaymentReminderTarget } from '@recued/contracts';
 import { mountCustomerReminders,type CustomerReminderOptions,type CustomerReminderRequest } from './customer-reminders.js';
 
 export type CustomerAccountPaymentReminderConn = CustomerAccountContactDefaultsReadConn & Conn<Pick<ServerRpcRegistry,
@@ -7,7 +7,7 @@ export type CustomerAccountPaymentReminderConn = CustomerAccountContactDefaultsR
   | 'reception.accounts.payment.reminders.list' | 'reception.accounts.payment.reminders.draft'>>;
 const request = (account: CustomerAccountPaymentReminderTarget): CustomerReminderRequest => ({
   request_id: account.account_id,customer: account.customer,quote_label: 'Customer account',
-  detail: `${account.job_count} linked jobs · ${account.balances.map(balance => `${balance.outstanding} ${balance.currency} recorded outstanding`).join(' · ')}`,
+  detail: `${account.job_count} linked job${account.job_count === 1 ? '' : 's'} · ${account.balances.map(balance => `${exactAmountText(balance.outstanding,balance.currency)} still to pay`).join(' · ')}`,
 });
 export const mountCustomerAccountPaymentReminders = (opts: CustomerReminderOptions & {
   host: HTMLElement;document: Document;conn: CustomerAccountPaymentReminderConn;onChanged?: () => void;

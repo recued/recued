@@ -10,7 +10,7 @@
  *  chrome, not the row loop — so a few hundred lines suffice (R-decision 1).
  *
  *  ── Two kept-alive roots, one load ───────────────────────────────────────
- *  The route mounts Ops and Entities as SEPARATE tabs, but both read the SAME
+ *  The route mounts Actions and Records as SEPARATE tabs, but both read the SAME
  *  loaded state. So this mount owns TWO root elements — {@link opsRoot}
  *  (op-kind entries) + {@link entitiesRoot} (collection + topic entries) — and
  *  renders into both on every state change. The route attaches whichever tab is
@@ -53,6 +53,7 @@ import {
   TIER1_TOOL_DESCRIPTORS,
   TIER1_TOOL_GUIDE,
   TIER1_TOOL_NAMES,
+  ENRICHMENT_REGISTRY,
   collectionGrantEntry,
   grantSwitchText,
   toolsNeedingSwitch,
@@ -87,6 +88,9 @@ import {
   cliRowsForPrincipal,
   effectiveGrantState,
   hasExplicitGrant,
+  OUTSIDE_PACK_ACCESS_NOTE,
+  OUTSIDE_PACK_ACCESS_TAG,
+  outsidePackAccess,
   type GrantUniverseEntry,
 } from './grant-op-universe.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
@@ -188,7 +192,13 @@ export type GrantRecipeOpUsageCaller = (args: {
   window_days: number;
   oldest_scanned_at: number | null;
   underivable: readonly string[];
+  /** What else a recipe needs before an app's contract can run it: the switches of the owner's data its steps touch,
+   *  by grant entry. Absent from an older server, whose rows then say nothing. */
+  needs?: ReadonlyArray<{ recipe_id: string; switches: ReadonlyArray<GrantRecipeNeed> }>;
 }>;
+
+/** One of them. `always`: every run is refused without it; else only one that reaches the step. */
+interface GrantRecipeNeed { entry: string; always: boolean; when?: string }
 
 /** `housekeeping.registry.describe` — the topic universe (+ `mcp_exposed`). */
 export type GrantRegistryDescribeCaller = () => Promise<RegistryDescribeRpcOutput>;
@@ -370,10 +380,13 @@ const buildUniverse = (
   }
 
   for (const t of registry?.topics ?? []) {
+    // The name Housekeeping gives it, as an action has one. A server newer than this page may know one this page does not.
+    const name: string | undefined = ENRICHMENT_REGISTRY[t.topic as EnrichmentTopic]?.name;
     entries.push({
       entry_key: topicGrantEntry(t.topic as EnrichmentTopic),
       kind: 'topic',
       label: t.topic,
+      ...(name === undefined ? {} : { title: name }),
       group: '',
       description: t.description,
       authorDefault: t.mcp_exposed === 'public',
@@ -392,8 +405,14 @@ export const CONTRACT_GRANTS_HOST_ATTR = 'data-recued-contract-grants';
 export const CONTRACT_GRANTS_LOADING_ATTR = 'data-recued-contract-grants-loading';
 export const CONTRACT_GRANTS_EMPTY_ATTR = 'data-recued-contract-grants-empty';
 export const CONTRACT_GRANTS_ERROR_ATTR = 'data-recued-contract-grants-error';
-/** The "N of M granted" summary for a tab. */
+/** The "N of M granted" summary for a tab. It opens and closes the names below it. */
 export const CONTRACT_GRANTS_SUMMARY_ATTR = 'data-recued-contract-grants-summary';
+/** What is switched on in a tab, by its plain names, one line per section. */
+export const CONTRACT_GRANTS_ON_LINE_ATTR = 'data-recued-contract-grants-on-line';
+/** No more than this many are named without being asked: about a third of a phone's screen. */
+export const CONTRACT_GRANTS_NAMED_AT_ONCE = 24;
+/** Until 2026-12-24 a new owner found out what an AI may do by scrolling through every switch. */
+export const CONTRACT_GRANTS_NOTHING_ON = 'Nothing is switched on here.';
 /** Debounced type-along filter for the operation universe. */
 export const CONTRACT_GRANTS_OP_FILTER_ATTR = 'data-recued-contract-grants-op-filter';
 /** Visible match count / debounce status beside the operation filter. */
@@ -428,7 +447,7 @@ export const CONTRACT_GRANTS_AXIS_NOTE_ATTR = 'data-recued-contract-grants-axis-
  *  one — calling the toggle "visibility" would undersell it in the opposite
  *  direction from the error it exists to correct. */
 export const CONTRACT_GRANTS_AXIS_NOTE =
-  'What it may reach decides which operations this contract can use. How risky they are, and when you get asked, '
+  'What it may reach decides which actions this contract can use. How risky they are, and when you get asked, '
   + 'come from the Pack and are the same for every contract.';
 
 export const CONTRACT_GRANTS_ALSO_READS_ATTR = 'data-recued-contract-grants-also-reads';
@@ -439,7 +458,11 @@ export const CONTRACT_GRANTS_SOURCE_ATTR = 'data-recued-contract-grants-source';
  *  allowed here that could reach it) and `data-ran` (this agreement's run count),
  *  so a test can assert BOTH halves rather than a rendered string. */
 export const CONTRACT_GRANTS_STILL_USED_ATTR = 'data-recued-contract-grants-still-used';
-/** D-327 follow-on — the plain title beside a switch's id ("Create a task"). */
+/** D-310 §6.5 — on a row its pack's Access level holds off here, whatever this contract's own switch says. */
+export const CONTRACT_GRANTS_OUTSIDE_ATTR = 'data-recued-contract-grants-outside';
+/** Said once over a pack's rows while any of them is held off that way. */
+export const CONTRACT_GRANTS_OUTSIDE_NOTE_ATTR = 'data-recued-contract-grants-outside-note';
+/** D-327 follow-on — a switch's plain title ("Create a task"), which leads its row; the id stands under it. */
 export const CONTRACT_GRANTS_TITLE_ATTR = 'data-recued-contract-grants-title';
 /** D-327 follow-on — the "Also needs" line under an AI tool. Carries `data-entry`
  *  (the tool's entry key). */
@@ -461,6 +484,8 @@ export const CONTRACT_GRANTS_AI_TOOLS_NOTE_ATTR = 'data-recued-contract-grants-a
 export const CONTRACT_GRANTS_AI_TOOLS_NOTE =
   'An AI app, or your own chat, calls these by name. Recipes never do. '
   + 'Under each tool are the other switches it needs. You can switch them on right there.';
+/** Said under the AI tools and among what is on, where this page's switches are not what the key holds. */
+const KEY_KEEPS_ITS_TOOLS = 'This key keeps its original AI tools.';
 export const CONTRACT_GRANTS_OLDER_KEY_NOTE_ATTR = 'data-recued-contract-grants-older-key-note';
 /** ⛔ Shown only where it is true ({@link MountContractGrantsPanelOptions.keyKeepsItsTools}).
  *  Until 2026-10-25 nothing here said it, and an owner who switched notes tools on for
@@ -485,7 +510,7 @@ export const CONTRACT_GRANTS_JOB_TOOLS_NOTE =
 // ════════════════════════════════════════════════════════════════
 
 const KIND_TITLE: Record<GrantEntryKind, string> = {
-  op: 'Operations',
+  op: 'Actions',
   collection: 'Collections',
   topic: 'Topics',
   // D-234 § 234.4h — what this peer may ASK the owner about. Titled for the
@@ -499,8 +524,8 @@ const KIND_TITLE: Record<GrantEntryKind, string> = {
   recipe: 'Recipes the AI can run',
 };
 
-/** Render order WITHIN each tab. Ops tab shows `op` and the peer labels — both
- *  are things this contract may DO, as opposed to data it may read; Entities tab
+/** Render order WITHIN each tab. Actions tab shows `op` and the peer labels — both
+ *  are things this contract may DO, as opposed to data it may read; Records tab
  *  shows the two read kinds (collections then topics).
  *
  *  ⚠ THE COMPILER PUT THIS LINE HERE. `KIND_TITLE` is a `Record` over the kind
@@ -608,6 +633,9 @@ export interface MountContractGrantsPanelOptions {
   /** D-121 broadcast subscribe seam — re-loads on
    *  `contract.contract_definition_changed`. */
   subscribe?: BroadcastSubscriber['on'];
+  /** D-420 §10 — told of each switch once it is written, so the page can read what the change means elsewhere: a recipe
+   *  turned on that will ask the owner before its first run. */
+  onGrantWritten?: (entry_key: string) => void;
   /** Trailing debounce for the grant filters. Defaults to 250 ms;
    *  tests may pass 0 for deterministic immediate filtering. */
   operationFilterDebounceMs?: number;
@@ -616,19 +644,20 @@ export interface MountContractGrantsPanelOptions {
 }
 
 export interface ContractGrantsPanelMount {
-  /** The Ops tab content (op-kind entries). Kept alive across tab switches. */
+  /** The Actions tab content (op-kind entries). Kept alive across tab switches. */
   readonly opsRoot: HTMLElement;
   /** Hosts the filter and contract actions available while reviewing Ops. */
   readonly opsToolbar: HTMLElement;
-  /** The Entities tab content (collection + topic entries). */
+  /** The Records tab content (collection + topic entries). */
   readonly entitiesRoot: HTMLElement;
   /** D-247 — the Recipes tab content: `recipe.*` entries, one per installed
-   *  non-kernel recipe. ⛔ OWNER-ONLY at the host: a door's recipe authority is
-   *  its inbound token, so a switch here would write a row nothing reads. */
+   *  non-kernel recipe. ⛔ The host shows it for the owner's own contract, and for one that
+   *  is its key's whole authority (D-327): any other key keeps a list of its own, so a
+   *  switch here would write a row nothing reads. */
   readonly recipesRoot: HTMLElement;
   /** Current load phase. */
   getState(): ContractGrantsPanelState;
-  /** Top-level load-error message. Null when the last load succeeded. */
+  /** What the last load, or the last change, failed with. Null when it went through. */
   getError(): string | null;
   /** The entry universe in display order. */
   getEntries(): ReadonlyArray<GrantUniverseEntry>;
@@ -706,6 +735,8 @@ export const mountContractGrantsPanel = (
   }>();
   /** The window the counts describe, or null when nothing was read. */
   let recipeOpUsageWindowDays: number | null = null;
+  /** What else each recipe needs, by recipe id. */
+  let recipeNeeds = new Map<string, readonly GrantRecipeNeed[]>();
   /** D-327 — the Recipes-tab rows by bare recipe id. `could` names a recipe by its
    *  id and the ledger by `<publisher>/<id>` (or the owner's `recipe.` entry key),
    *  so this is the join from those to a row the page can test and name. */
@@ -751,10 +782,13 @@ export const mountContractGrantsPanel = (
     const apply = (): void => {
       timer = null;
       query = normalized();
-      // A filter used from the sticky sidebar should reveal the new results.
-      const showResults = doc.activeElement === input && sidebar.isConnected
-        && sidebar.getClientRects().length > 0
-        && results.getBoundingClientRect().top < sidebar.getBoundingClientRect().top;
+      // A filter that stays in view while the list scrolls should reveal the new results. What stays is
+      // the sidebar or, in a narrow window, where that has no box of its own, the filter's bar.
+      const pinned = doc.activeElement === input
+        ? [sidebar, toolbar].find((el) => el.getClientRects().length > 0)
+        : undefined;
+      const showResults = pinned !== undefined
+        && results.getBoundingClientRect().top < pinned.getBoundingClientRect().top;
       render();
       if (showResults) results.scrollIntoView({ block: 'start', inline: 'nearest' });
     };
@@ -795,7 +829,7 @@ export const mountContractGrantsPanel = (
   const opsResults = doc.createElement('div');
   opsResults.className = 'cg-filter-results';
   const operationFilter = mountFilter(opsToolbar, opsResults, {
-    label: 'Find an operation', noun: 'operations',
+    label: 'Find an action', noun: 'actions',
     inputAttr: CONTRACT_GRANTS_OP_FILTER_ATTR, statusAttr: CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR,
   });
   const opsNavigation = doc.createElement('nav');
@@ -816,7 +850,6 @@ export const mountContractGrantsPanel = (
     opsJumpButtons.set(name, button);
     opsNavigation.appendChild(button);
   }
-  opsSidebar.appendChild(opsNavigation);
   const opsOverview = doc.createElement('div');
   opsOverview.className = 'cg-grant-overview';
   const opsStatus = doc.createElement('div');
@@ -831,6 +864,7 @@ export const mountContractGrantsPanel = (
   opsGuide.appendChild(opsGuideBody);
   opsOverview.appendChild(opsGuide);
   opsSidebar.appendChild(opsOverview);
+  opsSidebar.appendChild(opsNavigation);
   opsRoot.appendChild(opsResults);
   const entitiesRoot = doc.createElement('div');
   entitiesRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
@@ -838,7 +872,6 @@ export const mountContractGrantsPanel = (
   const recipesRoot = doc.createElement('div');
   recipesRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
   recipesRoot.setAttribute('data-grant-view', 'recipes');
-  recipesRoot.tabIndex = -1;
   const recipesSidebar = doc.createElement('div');
   recipesSidebar.className = 'cg-grant-sidebar';
   recipesRoot.appendChild(recipesSidebar);
@@ -872,7 +905,9 @@ export const mountContractGrantsPanel = (
 
   // ── derivation (the ONE resolver — matches the gate; shared with the
   //    by-PACK view via grant-op-universe.ts) ──────────────────────────
+  const outside = (entry: GrantUniverseEntry): boolean => outsidePackAccess(entry, contractId);
   const effective = (entry: GrantUniverseEntry): 'on' | 'off' => {
+    if (outside(entry)) return 'off';
     if (
       opts.explicitGrantRowsOnly === true
       || (opts.keyAgreement === true && entry.cli === undefined)
@@ -959,7 +994,7 @@ export const mountContractGrantsPanel = (
       entry.label,
       entry.entry_key,
       entry.group,
-      entry.title ?? '',
+      entry.title ?? entry.words ?? '',
       entry.description ?? '',
       entry.ingredientId ?? '',
       entry.risk_tier ?? '',
@@ -996,6 +1031,9 @@ export const mountContractGrantsPanel = (
     rowLabel.setAttribute('data-effective', eff);
     rowLabel.setAttribute('data-source', explicit ? 'explicit' : 'default');
     rowLabel.className = 'cg-cell';
+    // D-310 §6.5 — the pack's Access level leaves the action out here, whatever this contract's own switch says.
+    const locked = outside(entry);
+    if (locked) rowLabel.setAttribute(CONTRACT_GRANTS_OUTSIDE_ATTR, '');
 
     const box = doc.createElement('input');
     box.setAttribute('type', 'checkbox');
@@ -1015,7 +1053,7 @@ export const mountContractGrantsPanel = (
       box.addEventListener('change', () => {
         box.checked = eff === 'on';
       });
-    } else if (cliInert) box.setAttribute('disabled', '');
+    } else if (cliInert || locked) box.setAttribute('disabled', '');
     else
       box.addEventListener('change', () => {
         void runToggle(entry.entry_key);
@@ -1026,20 +1064,22 @@ export const mountContractGrantsPanel = (
     name.className = 'cg-cell-name';
     name.textContent = entry.label;
 
-    // D-327 follow-on — the owner's words under the id, and the whole sentence on
-    // hover. The id stays the name: it is what the docs, the MCP tool list and the
-    // audit trail call the switch.
+    // D-327 follow-on — the owner's words, the id under them, and the whole sentence
+    // on hover. The words lead (2026-12-24): someone new reads those. The id stays in
+    // the row and in the search, because it is what the docs, the MCP tool list and
+    // the audit trail call the switch.
     // ⚠ UNDER, NOT BESIDE: side by side the two shared one line, and on a phone the
     // id broke mid-word ("recipe.sche dule") to make room for its own title.
-    if (entry.title !== undefined) {
+    const words = entry.title ?? entry.words;
+    if (words !== undefined) {
       const text = doc.createElement('span');
       text.className = 'cg-cell-text';
-      text.appendChild(name);
       const title = doc.createElement('span');
       title.setAttribute(CONTRACT_GRANTS_TITLE_ATTR, '');
       title.className = 'cg-cell-title';
-      title.textContent = entry.title;
+      title.textContent = words;
       text.appendChild(title);
+      text.appendChild(name);
       rowLabel.appendChild(text);
     } else {
       rowLabel.appendChild(name);
@@ -1086,7 +1126,8 @@ export const mountContractGrantsPanel = (
     // ⛔ RETENTION IS NOT HISTORY. `data.audit` evicts oldest-first, so the copy
     // says "in the last N days" and never "never used". And when the evidence was
     // not read at all, this renders NOTHING rather than a zero.
-    if (entry.kind === 'op' && eff === 'off') {
+    // ⛔ Nor for one the pack's Access level leaves out: a recipe allowed here cannot run it either.
+    if (entry.kind === 'op' && eff === 'off' && !locked) {
       const usage = recipeOpUsage.get(entry.entry_key);
       const allowed = usage === undefined ? [] : allowedRecipesAmong(usage.could);
       if (usage !== undefined && (allowed.length > 0 || usage.count > 0)) {
@@ -1119,7 +1160,7 @@ export const mountContractGrantsPanel = (
         );
         used.textContent = parts.join(' ');
         used.title =
-          'Switching an operation off stops the AI using it on its own. A recipe allowed '
+          'Switching an action off stops the AI using it on its own. A recipe allowed '
           + 'here can still run it as one of its steps, and asks you first like any other '
           + 'step that changes something. To stop that too, switch the recipe off under '
           + `Recipes. Runs older than ${days} days are not kept, so "not run" covers the `
@@ -1130,9 +1171,9 @@ export const mountContractGrantsPanel = (
 
     const source = doc.createElement('span');
     source.setAttribute(CONTRACT_GRANTS_SOURCE_ATTR, '');
-    source.setAttribute('data-source', explicit ? 'explicit' : 'default');
+    source.setAttribute('data-source', explicit && !locked ? 'explicit' : 'default');
     source.className = 'cg-source';
-    source.textContent = explicit ? 'set' : 'default';
+    source.textContent = locked ? OUTSIDE_PACK_ACCESS_TAG : explicit ? 'set' : 'default';
     rowLabel.appendChild(source);
 
     renderedCellToggles.set(entry.entry_key, box);
@@ -1140,11 +1181,55 @@ export const mountContractGrantsPanel = (
 
     const guide = aiToolGuideFor(entry);
     if (guide !== undefined && (guide.needs.length > 0 || guide.note !== undefined)) {
-      parent.appendChild(renderNeeds(entry, guide));
+      parent.appendChild(renderNeeds(entry, guide, toolNeedsStatus(entry, guide.needs)));
     }
+    const needs = recipeNeedsOf(entry);
+    if (needs.length > 0) parent.appendChild(renderNeeds(entry, { needs }, recipeNeedsStatus(entry, needs)));
   };
 
-  // ── render: what else an AI tool needs (D-327 follow-on) ──────────────
+  /** What a recipe needs beside its own switch. ⛔ Only on an app's contract: a data switch limits no run of the
+   *  owner's own, and none that comes in by a public form or a webhook. */
+  const recipeNeedsOf = (entry: GrantUniverseEntry): readonly GrantRecipeNeed[] => {
+    if (entry.kind !== 'recipe' || contractId === OWNER_CONTRACT_ID || opts.explicitGrantRowsOnly === true) return [];
+    const wire = parseGrantEntry(entry.entry_key).value;
+    return recipeNeeds.get(wire.slice(wire.indexOf('/') + 1)) ?? [];
+  };
+
+  const needIsOn = (need: { readonly entry: string }): boolean => {
+    const target = entryByKey.get(need.entry);
+    return target !== undefined && effective(target) === 'on';
+  };
+  const needTitle = (need: { readonly entry: string }): string => grantSwitchText(need.entry)?.title ?? need.entry;
+
+  interface NeedsStatus { readonly state: 'blocked' | 'works'; readonly text: string }
+
+  /** The owner, 2026-11-21 — while the tool is on, what it can do. */
+  const toolNeedsStatus = (tool: GrantUniverseEntry, needs: readonly Tier1ToolNeed[]): NeedsStatus | undefined => {
+    if (effective(tool) !== 'on') return undefined;
+    const perKind = needs.filter((need) => need.kind !== undefined);
+    const missing = needs.filter((need) => need.kind === undefined && !needIsOn(need)).map(needTitle);
+    const working = perKind.filter(needIsOn).map(needTitle);
+    const noKind = perKind.length > 0 && working.length === 0;
+    if (missing.length > 0 || noKind) {
+      const until = [...(missing.length > 0 ? [missing.join(' and ')] : []), ...(noKind ? ['one switch per kind below'] : [])];
+      return { state: 'blocked', text: `Every call is refused until ${until.join(', and ')} is on.` };
+    }
+    return perKind.length > 0 ? { state: 'works', text: `Works for: ${working.join(', ')}.` } : undefined;
+  };
+
+  /** While the recipe is on: which of its runs its contract refuses. One use of a step says what for on its own
+   *  button ("to attach files"), so it is no warning. */
+  const recipeNeedsStatus = (recipe: GrantUniverseEntry, needs: readonly GrantRecipeNeed[]): NeedsStatus | undefined => {
+    if (effective(recipe) !== 'on') return undefined;
+    const missing = needs.filter((need) => need.when === undefined && !needIsOn(need));
+    const always = missing.filter((need) => need.always);
+    const named = always.length > 0 ? always : missing;
+    if (named.length === 0) return undefined;
+    return { state: 'blocked', text: `${always.length > 0 ? 'Every run is' : 'Some runs are'} refused until `
+      + `${named.map(needTitle).join(' and ')} ${named.length === 1 ? 'is' : 'are'} on.` };
+  };
+
+  // ── render: what else an AI tool or a recipe needs (D-327 follow-on) ──
   //
   // ⛔ OUTSIDE THE ROW'S <label>, NOT INSIDE IT. A button nested in the label of
   // another control is interactive content inside a label, which screen readers
@@ -1152,32 +1237,26 @@ export const mountContractGrantsPanel = (
   //
   // ⛔ THE SAME SWITCH AS ITS OWN ROW, NOT A COPY. A click runs `runToggle` on the
   // needed entry, so the line and the row below can never disagree.
-  const renderNeeds = (tool: GrantUniverseEntry, guide: Tier1ToolGuide): HTMLElement => {
+  const renderNeeds = (
+    tool: GrantUniverseEntry, guide: Pick<Tier1ToolGuide, 'needs' | 'note'>, said: NeedsStatus | undefined,
+  ): HTMLElement => {
     const line = doc.createElement('div');
     line.setAttribute(CONTRACT_GRANTS_NEEDS_ATTR, '');
     line.setAttribute('data-entry', tool.entry_key);
     line.className = 'cg-needs';
     // The owner, 2026-11-21 — the binding made plain. A switch every call needs is "Also needs"; a switch for one
     // kind of item is one of "One switch per kind", which the tool cannot do without (`work.create` alone adds
-    // nothing: live, an app saw it listed and every task refused). While the tool is on, a line says what it can do.
+    // nothing: live, an app saw it listed and every task refused).
     const plain = guide.needs.filter((need) => need.kind === undefined);
     const perKind = guide.needs.filter((need) => need.kind !== undefined);
-    const isOn = (need: Tier1ToolNeed): boolean => { const target = entryByKey.get(need.entry); return target !== undefined && effective(target) === 'on'; };
-    const titleOf = (need: Tier1ToolNeed): string => grantSwitchText(need.entry)?.title ?? need.entry;
-    if (effective(tool) === 'on' && guide.needs.length > 0) {
-      const missing = plain.filter((need) => !isOn(need)).map(titleOf);
-      const working = perKind.filter(isOn).map(titleOf);
-      const blocked = missing.length > 0 || (perKind.length > 0 && working.length === 0);
-      if (blocked || perKind.length > 0) {
-        const status = doc.createElement('span');
-        status.setAttribute(CONTRACT_GRANTS_NEEDS_STATUS_ATTR, '');
-        status.setAttribute('data-state', blocked ? 'blocked' : 'works');
-        status.setAttribute('role', 'status');
-        status.className = 'cg-needs-status';
-        const until = [...(missing.length > 0 ? [missing.join(' and ')] : []), ...(perKind.length > 0 && working.length === 0 ? ['one switch per kind below'] : [])];
-        status.textContent = blocked ? `Every call is refused until ${until.join(', and ')} is on.` : `Works for: ${working.join(', ')}.`;
-        line.appendChild(status);
-      }
+    if (said !== undefined) {
+      const status = doc.createElement('span');
+      status.setAttribute(CONTRACT_GRANTS_NEEDS_STATUS_ATTR, '');
+      status.setAttribute('data-state', said.state);
+      status.setAttribute('role', 'status');
+      status.className = 'cg-needs-status';
+      status.textContent = said.text;
+      line.appendChild(status);
     }
     const heading = (text: string): void => {
       const label = doc.createElement('span');
@@ -1189,8 +1268,8 @@ export const mountContractGrantsPanel = (
       if (need === plain[0]) heading('Also needs:');
       if (need === perKind[0]) heading('One switch per kind:');
       const target = entryByKey.get(need.entry);
-      const on = target !== undefined && effective(target) === 'on';
-      const name = grantSwitchText(need.entry)?.title ?? need.entry;
+      const on = needIsOn(need);
+      const name = needTitle(need);
       const button = doc.createElement('button');
       button.setAttribute('type', 'button');
       button.setAttribute(CONTRACT_GRANTS_NEED_ATTR, '');
@@ -1235,6 +1314,10 @@ export const mountContractGrantsPanel = (
     opsTargets.set(name, heading);
   };
 
+  /** A person's phone holds this contract's key as well as an AI app does. */
+  const kindTitle = (kind: GrantEntryKind): string =>
+    kind === 'recipe' && opts.keyAgreement === true ? 'Recipes it can run' : KIND_TITLE[kind];
+
   // ── render: a kind sub-group ────────────────────────────────────────
   const renderKindGroup = (
     parent: HTMLElement,
@@ -1251,7 +1334,7 @@ export const mountContractGrantsPanel = (
     group.className = 'cg-kind';
     const heading = doc.createElement('div');
     heading.className = 'cg-kind-name';
-    heading.textContent = KIND_TITLE[kind];
+    heading.textContent = kindTitle(kind);
     group.appendChild(heading);
     if (parent === opsResults && kind === 'collection') registerOpsTarget(KIND_TITLE.collection, heading);
 
@@ -1275,7 +1358,14 @@ export const mountContractGrantsPanel = (
           if (entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP && opts.keyKeepsItsTools === true) {
             const note = doc.createElement('p');
             note.className = 'cg-ai-tools-note';
-            note.textContent = 'This key keeps its original AI tools.';
+            note.textContent = KEY_KEEPS_ITS_TOOLS;
+            sub.appendChild(note);
+          }
+          if (entries.some((e) => e.group === entry.group && outside(e))) {
+            const note = doc.createElement('p');
+            note.setAttribute(CONTRACT_GRANTS_OUTSIDE_NOTE_ATTR, '');
+            note.className = 'cg-ai-tools-note';
+            note.textContent = OUTSIDE_PACK_ACCESS_NOTE;
             sub.appendChild(note);
           }
           group.appendChild(sub);
@@ -1311,6 +1401,74 @@ export const mountContractGrantsPanel = (
     }
   };
 
+  // ── render: what is on, by name ─────────────────────────────────────
+  /** Section → names, in the order of the list. A pack's operation has no plain name of its own, so a pack's
+   *  operations are counted under the pack's name. */
+  const namesOfWhatIsOn = (granted: readonly GrantUniverseEntry[]): Map<string, string[]> => {
+    const sections = new Map<string, string[]>();
+    const say = (section: string, name: string): void => {
+      sections.set(section, [...(sections.get(section) ?? []), name]);
+    };
+    const packs = new Set<string>();
+    for (const entry of granted) {
+      const aiTool = entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP;
+      if (aiTool && opts.keyKeepsItsTools === true) continue;
+      if (entry.kind === 'op' && entry.title === undefined) {
+        if (packs.has(entry.group)) continue;
+        packs.add(entry.group);
+        const count = granted.filter((e) => e.kind === 'op' && e.title === undefined && e.group === entry.group).length;
+        say(KIND_TITLE.op, `${entry.group} (${count} ${count === 1 ? 'action' : 'actions'})`);
+        continue;
+      }
+      // On, but refused until a switch it needs is on too: the row says which one.
+      const needs = aiToolGuideFor(entry)?.needs;
+      const status = needs !== undefined ? toolNeedsStatus(entry, needs) : recipeNeedsStatus(entry, recipeNeedsOf(entry));
+      say(aiTool ? CONTRACT_GRANTS_AI_TOOLS_GROUP : kindTitle(entry.kind),
+        `${entry.title ?? entry.words ?? entry.label}${status?.state === 'blocked' ? ' (needs another switch)' : ''}`);
+    }
+    return sections;
+  };
+
+  /** One per tab, kept across renders, so it stays open or closed as the reader left it. */
+  const onLists = new Map<HTMLElement, { details: HTMLDetailsElement; summary: HTMLElement; names: HTMLElement }>();
+  const addOnList = (overview: HTMLElement, open: boolean) => {
+    const details = doc.createElement('details');
+    details.className = 'cg-on';
+    details.open = open;
+    const summary = doc.createElement('summary');
+    summary.setAttribute(CONTRACT_GRANTS_SUMMARY_ATTR, '');
+    summary.className = 'cg-summary';
+    details.appendChild(summary);
+    const names = doc.createElement('div');
+    details.appendChild(names);
+    const list = { details, summary, names };
+    onLists.set(overview, list);
+    return list;
+  };
+  const renderWhatIsOn = (
+    overview: HTMLElement, granted: readonly GrantUniverseEntry[], count: string, aiToolsHere: boolean,
+  ): void => {
+    const { details, summary, names } = onLists.get(overview)
+      ?? addOnList(overview, granted.length <= CONTRACT_GRANTS_NAMED_AT_ONCE);
+    summary.textContent = count;
+    clearChildren(names);
+    const line = (section: string, text: string): void => {
+      const row = appendLine(names, CONTRACT_GRANTS_ON_LINE_ATTR, 'cg-on-line', '');
+      const heading = doc.createElement('span');
+      heading.className = 'cg-on-section';
+      heading.textContent = section === '' ? '' : `${section}: `;
+      row.appendChild(heading);
+      const said = doc.createElement('span');
+      said.textContent = text;
+      row.appendChild(said);
+    };
+    if (aiToolsHere && opts.keyKeepsItsTools === true) line('', KEY_KEEPS_ITS_TOOLS);
+    const sections = namesOfWhatIsOn(granted);
+    for (const [section, said] of sections) line(section, said.join(' · '));
+    if (sections.size === 0) line('', CONTRACT_GRANTS_NOTHING_ON);
+    overview.appendChild(details);
+  };
+
   // ── render: one tab root ────────────────────────────────────────────
   const renderInto = (
     root: HTMLElement,
@@ -1322,25 +1480,26 @@ export const mountContractGrantsPanel = (
     clearChildren(root);
     const filterOperations = root === opsResults;
     const recipeView = root === recipesResults;
-    const filterRecipes = recipeView && recipesUseSidebar();
     const overview = filterOperations ? opsStatus : recipeView ? recipesOverview : root;
     if (overview !== root) clearChildren(overview);
 
+    // Until the first list arrives there is no count to give: "0 recipes" would say there are none.
+    const waiting = state.phase === 'loading' && state.universe.length === 0;
     const allScoped = entriesOfKinds(kinds);
     let scoped = allScoped;
     if (filterOperations) {
       scoped = allScoped.filter((entry) => entry.kind !== 'op' || operationMatchesFilter(entry));
-      operationFilter.updateStatus(allScoped.length, scoped.length);
+      if (!waiting) operationFilter.updateStatus(allScoped.length, scoped.length);
       opsGuide.hidden = allScoped.length === 0;
       clearChildren(opsGuideBody);
     }
-    if (filterRecipes) {
+    if (recipeView) {
       const query = recipeFilter.query;
       if (query !== '') {
         scoped = allScoped.filter((entry) =>
           entry.label.toLowerCase().includes(query) || entry.entry_key.toLowerCase().includes(query));
       }
-      recipeFilter.updateStatus(allScoped.length, scoped.length);
+      if (!waiting) recipeFilter.updateStatus(allScoped.length, scoped.length);
     }
 
     if (state.error !== null) {
@@ -1348,12 +1507,12 @@ export const mountContractGrantsPanel = (
         overview,
         CONTRACT_GRANTS_ERROR_ATTR,
         'cg-error',
-        `Recued could not load what you have said yes to: ${state.error}`,
+        state.error,
       );
       if (recipeView) error.setAttribute('role', 'alert');
     }
 
-    if (state.phase === 'loading' && state.universe.length === 0) {
+    if (waiting) {
       appendLine(overview, CONTRACT_GRANTS_LOADING_ATTR, 'cg-loading', 'Loading what you have said yes to…');
       return;
     }
@@ -1364,16 +1523,13 @@ export const mountContractGrantsPanel = (
       }
       return;
     }
-    let on = 0;
-    for (const entry of allScoped) if (effective(entry) === 'on') on += 1;
-    const total = allScoped.length;
-    const summary = doc.createElement('div');
-    summary.setAttribute(CONTRACT_GRANTS_SUMMARY_ATTR, '');
-    summary.className = 'cg-summary';
-    summary.textContent = filterOperations && operationFilter.query.length > 0
-      ? `${on} of ${total} granted · ${scoped.length} matching`
-      : `${on} of ${total} granted`;
-    overview.appendChild(summary);
+    const granted = allScoped.filter((entry) => effective(entry) === 'on');
+    const count = `${granted.length} of ${allScoped.length} granted`;
+    renderWhatIsOn(
+      overview, granted,
+      filterOperations && operationFilter.query.length > 0 ? `${count} · ${scoped.length} matching` : count,
+      allScoped.some((entry) => entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP),
+    );
 
     if (axisNote !== undefined) {
       appendLine(filterOperations ? opsGuideBody : overview, CONTRACT_GRANTS_AXIS_NOTE_ATTR, 'cg-axis-note', axisNote);
@@ -1390,17 +1546,17 @@ export const mountContractGrantsPanel = (
     }
 
     if (scoped.length === 0) {
-      const filter = filterRecipes ? recipeFilter : operationFilter;
+      const filter = recipeView ? recipeFilter : operationFilter;
       appendLine(
         root,
         CONTRACT_GRANTS_EMPTY_ATTR,
         'cg-empty',
-        `No ${filterRecipes ? 'recipes' : 'operations'} match “${filter.input.value.trim()}”.`,
+        `No ${recipeView ? 'recipes' : 'actions'} match “${filter.input.value.trim()}”.`,
       );
       return;
     }
 
-    if (filterRecipes) renderRecipePublishers(root, scoped);
+    if (recipeView && recipesUseSidebar()) renderRecipePublishers(root, scoped);
     else for (const kind of kinds) renderKindGroup(root, kind, scoped);
   };
 
@@ -1418,6 +1574,7 @@ export const mountContractGrantsPanel = (
       ? `${activeElement.getAttribute('data-tool') ?? ''}::${activeElement.getAttribute('data-entry') ?? ''}`
       : null;
     const focusedSection = [...opsTargets].find(([, target]) => target === activeElement)?.[0];
+    const focusedCount = [...onLists.values()].find(({ summary }) => summary === activeElement)?.summary;
     opsTargets.clear();
     entryByKey = new Map(state.universe.map((e) => [e.entry_key, e]));
     renderedNeedButtons.clear();
@@ -1425,7 +1582,7 @@ export const mountContractGrantsPanel = (
     renderInto(
       opsResults,
       OPS_KINDS,
-      'This server has no operations yet.',
+      'This server has no actions yet.',
       CONTRACT_GRANTS_AXIS_NOTE,
     );
     opsNavigation.hidden = opsTargets.size === 0;
@@ -1478,12 +1635,15 @@ export const mountContractGrantsPanel = (
       RECIPE_KINDS,
       'You have no Recipes yet. Install a Pack, or write one in the Kitchen.',
       // ⚠ The two-axis note, because the row is otherwise read as approval.
-      // A recipe grant makes the recipe REACHABLE; every write inside it still
-      // asks, and turning one off does not turn its operations off (D3/D4).
-      'Switching a Recipe on lets the AI find it and run it. Anything inside it that changes something '
-      + 'still asks you. Switching it off does not switch its operations off — those live in '
-      + 'the Ops tab.',
+      // A recipe grant makes the recipe REACHABLE; one that changes something
+      // asks before its first run unless the owner said "Always" (D-402 §7.6),
+      // which switching it off ends (D-420 §10). Turning one off does not turn
+      // its operations off (D3/D4).
+      `Switching a Recipe on lets ${opts.keyAgreement === true ? 'whoever has this contract’s key' : 'the AI'} find it and run it. `
+      + 'One that changes something asks you first, unless you said “Always” for it. Switching it off ends that “Always”. '
+      + 'You can switch its individual actions off under Actions.',
     );
+    focusedCount?.focus({ preventScroll: true });
     if (focusedEntry !== null) {
       const replacement = renderedCellToggles.get(focusedEntry);
       if (replacement !== undefined && !replacement.disabled) {
@@ -1506,20 +1666,25 @@ export const mountContractGrantsPanel = (
     }
   };
 
+  /** The list stays where it is on the screen, so the row just pressed is still under the finger. In a narrow window
+   *  the names of what is on stand above it, and a switch makes them a line longer or shorter. And the browser lays
+   *  the page out while the list is half gone (a switch among the Collections holds the focus), which loses its place. */
+  const renderWithListInPlace = (): void => {
+    const listTop = (): number => [opsRoot, entitiesRoot, recipesRoot].reduce((sum, root) =>
+      sum + (root.querySelector(`[${CONTRACT_GRANTS_KIND_GROUP_ATTR}]`)?.getBoundingClientRect?.().top ?? 0), 0);
+    const before = listTop();
+    render();
+    const page = [opsRoot, entitiesRoot, recipesRoot]
+      .map((root) => root.closest?.('[data-recued-webclient-content]')).find((el) => el != null);
+    if (page) page.scrollTop += listTop() - before;
+  };
+
   const onRecipeLayoutChange = (): void => {
-    const focused = doc.activeElement;
-    const hadFocus = recipesRoot.contains(focused);
+    const hadFocus = recipesRoot.contains(doc.activeElement);
     render();
     if (!hadFocus) return;
-    if (!recipesUseSidebar() && focused === recipeFilter.input) {
-      recipesRoot.focus({ preventScroll: true });
-    } else if (recipesUseSidebar() && !recipesRoot.contains(doc.activeElement)) {
-      recipeFilter.input.focus({ preventScroll: true });
-    }
-    const target = doc.activeElement;
-    if (target && recipesRoot.contains(target)) {
-      target.scrollIntoView({ block: target === recipesRoot ? 'start' : 'center', inline: 'nearest' });
-    }
+    if (!recipesRoot.contains(doc.activeElement)) recipeFilter.input.focus({ preventScroll: true });
+    doc.activeElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
   };
   opts.recipeFilterMedia?.addEventListener?.('change', onRecipeLayoutChange);
 
@@ -1556,7 +1721,9 @@ export const mountContractGrantsPanel = (
       // "no usage" (a zero the owner would read as proof).
       recipeOpUsage = new Map();
       recipeOpUsageWindowDays = null;
+      recipeNeeds = new Map();
       if (usageR.status === 'fulfilled' && usageR.value !== undefined) {
+        for (const { recipe_id, switches } of usageR.value.needs ?? []) recipeNeeds.set(recipe_id, switches);
         recipeOpUsageWindowDays = usageR.value.window_days;
         for (const row of usageR.value.operations) recipeOpUsage.set(row.operation_id, row);
       }
@@ -1631,7 +1798,7 @@ export const mountContractGrantsPanel = (
         universe,
         grants,
         cliRows,
-        error: errors.length > 0 ? errors.join('; ') : null,
+        error: errors.length > 0 ? `Recued could not load what you have said yes to: ${errors.join('; ')}` : null,
       };
       render();
     })();
@@ -1696,6 +1863,7 @@ export const mountContractGrantsPanel = (
     // A CLI op routes to cli_reachability; with no set caller its toggle is inert
     // (the cell also renders disabled), so bail before touching pending state.
     if (cli !== undefined && opts.runCliReachabilitySet === undefined) return;
+    if (outside(entry)) return;
 
     // Toggle relative to the current EFFECTIVE state (the same resolver the cell
     // renders), so the write target is correct whether the prior value came from
@@ -1709,7 +1877,7 @@ export const mountContractGrantsPanel = (
     // reconciling re-read below.
     loadGeneration += 1;
     if (state.error !== null) state = { ...state, error: null };
-    render();
+    renderWithListInPlace();
     try {
       if (cli !== undefined) {
         // CLI op — write the cli_reachability allowlist (principal = contractId),
@@ -1728,18 +1896,19 @@ export const mountContractGrantsPanel = (
       } else {
         await opts.runGrantWrite({ contract_id: contractId, entry_key: entryKey, granted: target });
         if (disposed) return;
+        opts.onGrantWritten?.(entryKey);
         await reloadGrants();
       }
       if (disposed) return;
     } catch (err) {
       if (disposed) return;
-      state = { ...state, error: errMessage(err) };
+      state = { ...state, error: `Recued could not change that: ${errMessage(err)}` };
     } finally {
       pendingCells.delete(entryKey);
       // The "write epoch" backstop: bump again so a refresh that STARTED during
       // this write is invalidated and can't apply a pre-reconcile snapshot.
       loadGeneration += 1;
-      if (!disposed) render();
+      if (!disposed) renderWithListInPlace();
     }
   };
 
@@ -1893,13 +2062,18 @@ export const CONTRACT_GRANTS_PANEL_STYLES = `
   color: var(--danger, #b3261e);
   padding: 6px 2px;
 }
-[${CONTRACT_GRANTS_HOST_ATTR}] .cg-summary {
-  font-size: 11px;
-  color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin: 2px 0 8px;
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-on,
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-on-line {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-on-line {
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 0 0 6px;
+}
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-on-section { color: var(--muted); }
 [${CONTRACT_GRANTS_HOST_ATTR}] .cg-axis-note {
   font-size: 11px;
   color: var(--muted);
@@ -1936,6 +2110,8 @@ export const CONTRACT_GRANTS_PANEL_STYLES = `
   padding: 3px 0 3px 8px;
   cursor: pointer;
 }
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-cell[${CONTRACT_GRANTS_OUTSIDE_ATTR}] { cursor: default; }
+[${CONTRACT_GRANTS_HOST_ATTR}] .cg-cell[${CONTRACT_GRANTS_OUTSIDE_ATTR}] .cg-cell-name { color: var(--muted); }
 [${CONTRACT_GRANTS_HOST_ATTR}] .cg-cell-box {
   flex: 0 0 auto;
   cursor: pointer;
@@ -1963,12 +2139,13 @@ export const CONTRACT_GRANTS_PANEL_STYLES = `
 }
 [${CONTRACT_GRANTS_HOST_ATTR}] .cg-cell-text > .cg-cell-name {
   flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
 }
 [${CONTRACT_GRANTS_HOST_ATTR}] .cg-cell-title {
   min-width: 0;
   max-width: 100%;
-  font-size: 12px;
-  color: var(--muted);
+  font-size: 13px;
   overflow-wrap: anywhere;
 }
 [${CONTRACT_GRANTS_HOST_ATTR}] .cg-ai-tools-note {

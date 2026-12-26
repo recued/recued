@@ -87,9 +87,9 @@ import { escapeHtml } from '@recued/ui-shared';
 import { validatePackPermissionRepair, type PackPermissionRepair } from './pack-permission-repair.js';
 import { isWorklistRepair, validateWorklistRepair, type ConnectionPermissionRepair } from './reconnect-worklist-continuity.js';
 import { createOAuthTroubleshooting } from '../connections/oauth-troubleshooting.js';
-import { savedOAuthAppIssuerForEndpoints } from '@recued/contracts';
+import { declaredConnectionSlots, requiredScopesByConnection, savedOAuthAppIssuerForEndpoints, signInLabel } from '@recued/contracts';
 import type { PackReconnectCaller } from './reconnect-worklist-panel.js';
-import type { PacksInstallPreviewCaller } from './packs-panel.js';
+import type { PacksInstallPreviewCaller, PacksResolveCaller } from './packs-panel.js';
 import {
   runOAuthPopup,
   defaultFoundationalOAuthEnv,
@@ -98,6 +98,7 @@ import {
 import { mintPkceVerifier, pkceS256Challenge } from '../connections/pkce.js';
 import {
   createSignInGridController,
+  SIGNIN_OFFER_ATTR,
   type SignInGridCallers,
 } from '../connections/sign-in-grid-controls.js';
 import type {
@@ -125,14 +126,15 @@ import type {
   InstallGrantSelection,
   MessageMatchPattern,
   PackListEntry,
+  PacksListResult,
   ReprobeEngagementCapabilitiesResponse,
   RpcResponse,
   ServerRpcRegistry,
 } from '@recued/contracts';
 import {
   OAUTH_CLOUD_CALLBACK_URL,
-  buildOpenerRelayRedirectUri,
   isLoopbackOrigin,
+  vendorNeedsHttpsCallback,
   vendorOAuthAlternateCallbackUrl,
   vendorOAuthCallbackUrlForPwa,
   CONNECTION_AUTH_TYPES,
@@ -147,12 +149,14 @@ import {
   savedOAuthAppRequestedScopes,
   savedOAuthAppsForIssuer,
   getVendorProvider,
+  isSameVendorService,
   vendorOAuthRequestedScopes,
   MAX_HEADER_AUTH_ENTRIES,
   MESSAGE_MATCH_MAX_PATTERNS,
 } from '@recued/contracts';
 import {
   collectHeaderRows,
+  listNameKeyFrom,
   collectMatchPatternRows,
   matchPatternRowsToPatterns,
   renderConnectionsPage,
@@ -175,6 +179,10 @@ import {
   applyConnectionHints,
   connectionHintValues,
   initialVendorSchemaValues,
+  freeConnectionName,
+  startingWithAFreeName,
+  takenConnectionName,
+  valuesThatKeepBoth,
   type AppliedConnectionHint,
   type ConnectionHintSource,
   syncVendorOAuthEndpointValue,
@@ -216,6 +224,7 @@ import {
   createActionDispatcher,
   type ActionHandlers,
 } from '@recued/ui-shared/action-dispatcher';
+import { wireFocusTrap } from '@recued/ui-shared/focus-trap';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
@@ -237,6 +246,7 @@ import type {
 import type { ProviderSetupContinuityStore } from '../connections/provider-setup-continuity.js';
 import {
   installGrantModelFromMcpReviewRows,
+  mcpToolNamer,
   renderInstallGrantPicker,
   resolveInstallAudienceSelection,
   type InstallGrantPickerModel,
@@ -259,12 +269,13 @@ export type ConnectionsEnrollListCaller = () => Promise<{
 }>;
 
 /** `collection.connection.enroll` caller. Takes the `projectConnection
- *  Payload` output verbatim (its shape IS the enroll rpc input). The optional
- *  `probe` response is the enrollment baseline retained for wire compatibility;
- *  "Save and probe" always follows with the authoritative probe rpc. */
+ *  Payload` output verbatim (its shape IS the enroll rpc input). `probe` is
+ *  what the server found when it checked an MCP server while saving it, and
+ *  `unknown` for every other kind (and from an older server): "Save and test"
+ *  then follows with the authoritative probe rpc. */
 export type ConnectionsEnrollCaller = (
   args: ConnectionPayload,
-) => Promise<{ connection: ConnectionView; probe?: ConnectionHealth }>;
+) => Promise<RpcResponse<ServerRpcRegistry, 'collection.connection.enroll'>>;
 
 /** `collection.connection.update` caller. Identity (`kind`, `name`) is
  *  immutable and credential material is intentionally excluded; replacement
@@ -541,6 +552,7 @@ export type ConnectionsCompleteVendorOAuthCaller = (args: {
   token_endpoint?: string;
   sandbox?: boolean;
   code_verifier?: string;
+  realm_id?: string;
 }) => Promise<{ refresh_token: string; granted_scopes: string[]; instance_url?: string }>;
 
 export interface VendorOAuthBrowserEnv {
@@ -738,16 +750,20 @@ export interface MountConnectionsEnrollPanelOptions {
    *  vendor defaults UNIONed with the installed packs' `required_scopes` for
    *  that vendor, and the start passes the (edited) set. Absent / failed → the
    *  field stays blank and the server computes the union itself (Fork 1 A). */
-  runPacksList?: () => Promise<{ packs: ReadonlyArray<PackListEntry> }>;
+  runPacksList?: () => Promise<Pick<PacksListResult, 'packs' | 'installed_versions'>>;
+  /** OPTIONAL — `packs.resolveBySlug`. A form opened from a pack `packs.list` has no
+   *  connection details of (one from the marketplace) reads them here. Absent /
+   *  failed → the owner enters the service's address. */
+  runResolvePack?: PacksResolveCaller;
   /** OPTIONAL (packs "Set up" deep link) — a vendor segment to open the
    *  enroll form pre-selected for, once the initial load settles (the packs
    *  fetch rides the load, so the registered-vendor scope pre-fill is ready).
    *  A registered vendor opens its vendor form (same path as clicking its
    *  picker card); an unregistered API-key vendor (Stripe, Exa, …) opens the
    *  bare `api` form seeded with `name` + the hidden `config.vendor` tag so
-   *  readiness vendor-matching recognizes the enrollment. Ignored when it
-   *  fails the connection-name regex or the user has already begun a dialog
-   *  interaction by the time the load settles. */
+   *  readiness vendor-matching recognizes the enrollment. Ignored when it is
+   *  neither a service id nor a connection name, or when the user has already
+   *  begun a dialog interaction by the time the load settles. */
   initialVendor?: string;
   /** Trusted memory-only handoff from Mail/Calendar, never credential or scope URL parameters. */
   initialAccountSetup?: { vendor: string; base_url: string; name: string; scopes: readonly string[] };
@@ -773,6 +789,9 @@ export interface ConnectionsEnrollPanelMount {
   refresh(): Promise<void>;
   /** D-322 §22 — broker usage opens the current saved row, respecting an existing draft. */
   openConnection(kind: ConnectionKind, name: string, expectedUpdatedAt?: number): Promise<boolean>;
+  /** D-418 — opens the review of an MCP connection's tools, where the owner chooses what its pack may do. Throws while
+   *  another change is being saved. An unsaved form is only left when the owner says so. */
+  reviewMcpTools(name: string): void;
   selectInventoryConnection(selection: ConnectionInventorySelection | null): boolean;
   /** Initial / most-recent load promise — resolves after the list settles. */
   whenLoaded(): Promise<void>;
@@ -838,6 +857,9 @@ type ConnectionsEnrollAction =
   | 'connections-dismiss-post-safe-stop-profile'
   | 'connections-copy-credential-admin-handoff'
   | 'connections-submit-form'
+  | 'connections-taken-name-back'
+  | 'connections-taken-name-keep'
+  | 'connections-taken-name-replace'
   | 'connections-clear-mcp-trust'
   | 'connections-add-header'
   | 'connections-remove-header'
@@ -884,6 +906,8 @@ type ConnectionsEnrollAction =
   | 'connections-mcp-pack-cancel';
 
 const SUBMIT_SELECTOR = '[data-action="connections-submit-form"]';
+const NAME_FIELD_SELECTOR = '[data-conn-field="name"]';
+const TAKEN_NAME_SELECTOR = '[data-connections-taken-name]';
 const SAFE_STOP_CHECK_SAVED_SELECTOR =
   '[data-action="connections-check-saved-after-safe-stop"]';
 const FORM_VALIDATION_PANEL_SELECTOR = '[data-connection-form-validation]';
@@ -1320,7 +1344,7 @@ const connectionCredentialCorrectionFromError = (
 
 /** Map only failures with a concrete, evidenced remedy. Unknown provider
  * responses stay verbatim instead of guessing which credential is wrong. */
-const oauthCorrection = (message: string): OAuthCorrection => {
+const oauthCorrection = (message: string, callbackUrl: string): OAuthCorrection => {
   const normalized = message.toLowerCase();
   if (normalized.includes('requires client_secret')) {
     return {
@@ -1360,7 +1384,7 @@ const oauthCorrection = (message: string): OAuthCorrection => {
     return {
       // Same defect d97baf6c7 fixed on the form: naming the CLOUD URL here sends
       // a loopback owner to register a URI their flow will never use.
-      message: `The callback did not match. Register ${resolveOAuthCallbackUrlForThisPwa()} exactly in the provider app, then retry.`,
+      message: `The callback did not match. Register ${callbackUrl} exactly in the provider app, then retry.`,
       fieldKey: null,
     };
   }
@@ -1478,6 +1502,25 @@ const canRunFreshStartCredentialRotationPreflight = (
     || recovery.phase === 'restart_resolved'
   );
 
+/** What the enroll form reads of a pack: its `packs.list` row, or the same facts
+ *  read from its manifest. */
+type EnrollmentPackRow = Pick<PackListEntry,
+  'slug' | 'publisher' | 'name' | 'connection_requirements' | 'connection_hints'
+  | 'required_scopes_by_connection'>;
+
+/** A vendor id as its form names it: `home_assistant` can't be a connection's
+ *  name, `home-assistant` can. */
+const vendorConnectionName = (vendor: string): string => vendor.replaceAll('_', '-');
+
+/** Whether `name` is what `pack` calls its connection to `vendor`. A pack of one
+ *  service may call it anything (`atlassian-compass` for `atlassian`); a pack of
+ *  several names each after its service. */
+const packCallsVendor = (pack: EnrollmentPackRow, vendor: string, name: string): boolean => {
+  const [only, ...more] = pack.connection_requirements ?? [];
+  return name === vendor || name === vendorConnectionName(vendor)
+    || (more.length === 0 && only?.vendor === vendor);
+};
+
 /** Seed a bare-kind form's `<select>` defaults so the first-option the
  *  renderer auto-selects is actually captured into `values` (the renderer
  *  shows option[0] selected, but never writes it to state until the user
@@ -1532,20 +1575,30 @@ const oauthJwksKey = (flow_id: string): string => `oauth_jwks_${flow_id}`;
  *  server's own https name a vendor goes straight to `<origin>/oauth/complete`
  *  through `startVendorOAuth`, where mail self-serves its relay page.
  *
+ *  It depends on the connection in the form as well: QuickBooks takes no
+ *  `http://localhost` for a real company, so there the address is
+ *  app.recued.com's, whose page hands the sign-in back to this one.
+ *
  *  Falls back to the cloud URL off-browser, which is what a PWA that is neither
- *  loopback nor the server's own https name resolves to anyway. */
-const resolveOAuthCallbackUrlForThisPwa = (): string => {
+ *  loopback nor the server's own https name resolves to anyway.
+ *
+ *  With it, the OTHER usable address's callback URL, when there is one to name. */
+const oauthCallbackForThisPwa = (
+  form: Pick<ConnectionsDialogState, 'vendor' | 'values'>,
+): { oauthCallbackUrl: string; oauthCallbackAlternateUrl: string | undefined; oauthCallbackHandedBack: boolean } => {
   const origin = (globalThis as { location?: { origin?: string } }).location?.origin;
-  return typeof origin === 'string' && origin.length > 0
-    ? vendorOAuthCallbackUrlForPwa(origin)
-    : OAUTH_CLOUD_CALLBACK_URL;
-};
-
-/** The OTHER usable address's callback URL, when there is one to name. */
-const resolveOAuthCallbackAlternateForThisPwa = (): string | undefined => {
-  const origin = (globalThis as { location?: { origin?: string } }).location?.origin;
-  if (typeof origin !== 'string' || origin.length === 0) return undefined;
-  return vendorOAuthAlternateCallbackUrl(origin) ?? undefined;
+  if (typeof origin !== 'string' || origin.length === 0) {
+    return { oauthCallbackUrl: OAUTH_CLOUD_CALLBACK_URL, oauthCallbackAlternateUrl: undefined, oauthCallbackHandedBack: false };
+  }
+  const https_only = vendorNeedsHttpsCallback(
+    form.vendor === null ? null : getVendorProvider(form.vendor),
+    { sandbox: isVendorSandboxSelected(form.values) },
+  );
+  return {
+    oauthCallbackUrl: vendorOAuthCallbackUrlForPwa(origin, { https_only }),
+    oauthCallbackAlternateUrl: vendorOAuthAlternateCallbackUrl(origin, { https_only }) ?? undefined,
+    oauthCallbackHandedBack: https_only && isLoopbackOrigin(origin),
+  };
 };
 
 /** Derive the default browser env from `globalThis.window`. Returns undefined
@@ -1677,6 +1730,9 @@ export const mountConnectionsEnrollPanel = (
   let renderedDialogStage: string = state.dialog.stage;
   let pendingControlFocus: Record<string, string | undefined> | undefined;
   let returnControlFocus: Record<string, string | undefined> | undefined;
+  /** The form closed while the list was still being read (a save does that): the control that gets the focus back is not
+   *  there yet. */
+  let returnFocusOwed = false;
   // Safe snapshot of the exact list row an edit form was built from. Form
   // values (including replacement credentials) stay in `dialog.values`; this
   // carries only the server revision + auth-excluded view fingerprint used to
@@ -1709,12 +1765,11 @@ export const mountConnectionsEnrollPanel = (
   // remount (a fresh mount starts unlocked) — `dispose()` doesn't abort the
   // already-issued rpc, the same ambient property every webclient write panel
   // has (none abort on dispose). Nor does it fence a second CLIENT. The real
-  // cross-remount / cross-client guard is server-side CAS / idempotency on the
-  // `collection.connection.enroll` upsert — a server concern, not this host's
+  // cross-remount / cross-client guard is server-side: a new connection is
+  // refused once its name is taken — a server concern, not this host's
   // (a module-global lock here would risk a permanent global wedge if an rpc
   // never settled). The narrow in-view concurrent-submit case is what this
-  // closes; the outcome of the tail race is recoverable last-write-wins on a
-  // record the user is actively creating.
+  // closes.
   let submitInFlight = false;
   // Bumped before every mail-list await; a post-await write only lands when its
   // captured generation is still current (a slow earlier hydrate can't clobber
@@ -2032,6 +2087,7 @@ export const mountConnectionsEnrollPanel = (
       model,
       access: effectiveMcpPackInstallScope()?.access ?? model.defaultAccess,
       audience: mcpPackGrantAudience,
+      nameOf: mcpToolNamer(review.view.rows),
       disabled: review.saving,
       onAccess: setMcpPackGrantAccess,
       onAudience: setMcpPackGrantAudience,
@@ -2092,8 +2148,9 @@ export const mountConnectionsEnrollPanel = (
       && (activeControl.dataset?.action || activeControl.dataset?.connField || activeControl.dataset?.connInventoryFilter
         || activeControl.hasAttribute?.('data-connection-dialog-heading') || activeControl.hasAttribute?.('data-manage-authentication-heading')
         || activeControl.hasAttribute?.('data-connection-detail-heading') || activeControl.hasAttribute?.('data-mcp-pack-review-heading'));
+    const onSomething = !!activeControl && !['BODY', 'MAIN'].includes(activeControl.tagName);
     if (ownControl) pendingControlFocus = { ...activeControl.dataset };
-    else if (activeControl && !['BODY', 'MAIN'].includes(activeControl.tagName)) pendingControlFocus = undefined;
+    else if (onSomething) pendingControlFocus = undefined;
     if (renderedDialogStage === 'closed' && ownControl && activeControl.dataset.action) returnControlFocus = { ...activeControl.dataset };
     const stageChanged = renderedDialogStage !== state.dialog.stage; renderedDialogStage = state.dialog.stage;
     const selectionStart = activeControl?.selectionStart; const selectionEnd = activeControl?.selectionEnd;
@@ -2101,6 +2158,14 @@ export const mountConnectionsEnrollPanel = (
     // as it settles, including a metadata response received during that attempt.
     reconcileSavedOAuthApp();
     state.dialog.savedOAuthApps = savedOAuthApps ? { ...savedOAuthApps, canManage: Boolean(opts.onManageOAuthApps) } : undefined;
+    /** ⛔⛔⛔ THE CALLBACK URL BELONGS TO EVERY DIALOG, SET HERE ONCE. The paths that open
+     *  a form each used to set it, and the `#connections/others/enroll/<vendor>` deep
+     *  link (where the packs "Set up" CTA lands) forgot. The renderer falls back to
+     *  `OAUTH_CLOUD_CALLBACK_URL` on an unset field, so at a loopback address that form
+     *  told the owner to register a URL the flow does not use and the provider cannot
+     *  match, while the re-authorize dialog showed the right one. On every draw, because
+     *  it follows the provider and "Environment", which change while the form is open. */
+    Object.assign(state.dialog, oauthCallbackForThisPwa(state.dialog));
     let serverUpdateProgress: ServerUpdateTabProgress | null = null;
     if (state.dialog.stage === 'form') {
       serverUpdateProgress = opts.credentialRotationTabConvergence
@@ -2153,7 +2218,7 @@ export const mountConnectionsEnrollPanel = (
         key: JSON.stringify([dialogGen, state.dialog.values['auth.type'], state.dialog.values['auth.saved_oauth_app_id'], state.dialog.values['auth.client_id']]),
         route: 'direct', ...(helpIssuer ? { issuer: helpIssuer } : {}),
         ...(state.dialog.values['auth.type'] === 'oauth2_client_credentials' ? { flow: 'client_credentials' as const }
-          : { callbackUrl: state.dialog.oauthCallbackUrl ?? resolveOAuthCallbackUrlForThisPwa() }),
+          : { callbackUrl: state.dialog.oauthCallbackUrl }),
         savedApp: Boolean(selectedSavedOAuthAppIssuer(state.dialog)), pending: state.dialog.saving || state.dialog.oauthInFlight || credentialRotationOwnershipLease !== null,
       } : null);
     const directImpact = host.querySelector<HTMLElement>('[data-direct-oauth-impact]');
@@ -2174,11 +2239,17 @@ export const mountConnectionsEnrollPanel = (
     const restore = (dataset: Record<string, string | undefined> | undefined) => dataset
       ? [...host.querySelectorAll?.<HTMLElement>('[data-action],[data-conn-field],[data-conn-inventory-filter],[data-connection-dialog-heading],[data-manage-authentication-heading],[data-connection-detail-heading],[data-mcp-pack-review-heading]') ?? []]
         .find(node => Object.entries(dataset).every(([key, value]) => node.dataset[key] === value) && !node.hasAttribute('disabled')) : undefined;
-    if (stageChanged) {
-      if (state.dialog.stage !== 'closed') { const heading = host.querySelector<HTMLElement>('[data-connection-dialog-heading]'); heading?.focus(); heading?.scrollIntoView?.({ block: 'nearest' }); }
-      else (restore(returnControlFocus) ?? inventoryHeading() ?? host.querySelector<HTMLElement>('[data-action="connections-open-add"]'))?.focus();
+    if (stageChanged && state.dialog.stage !== 'closed') {
+      const heading = host.querySelector<HTMLElement>('[data-connection-dialog-heading]'); heading?.focus(); heading?.scrollIntoView?.({ block: 'nearest' });
+      returnFocusOwed = false;
+      pendingControlFocus = undefined;
+    } else if (stageChanged || (returnFocusOwed && !onSomething)) {
+      const target = restore(returnControlFocus) ?? inventoryHeading() ?? host.querySelector<HTMLElement>('[data-action="connections-open-add"]');
+      target?.focus();
+      returnFocusOwed = !target && state.loading;
       pendingControlFocus = undefined;
     } else {
+      returnFocusOwed = false;
       const replacement = restore(pendingControlFocus) as HTMLInputElement | undefined;
       if (replacement) {
         replacement.focus({ preventScroll: true });
@@ -2404,7 +2475,7 @@ export const mountConnectionsEnrollPanel = (
   /** R26.2 Option B — the loopback self-serve path is wired INDEPENDENTLY of the
    *  cloud one, and deliberately so: it needs neither `startVendorOAuth` (whose
    *  signed state demands a public server URL) nor `takeVendorOAuthResult` nor
-   *  the broadcast bus, because the code never leaves this machine. Gating it
+   *  the broadcast bus, because the code comes back to this page. Gating it
    *  behind `vendorOAuthWired()` would refuse a loopback-only host for missing
    *  exactly the callers it has no use for. */
   const loopbackSelfServeWired = (): boolean =>
@@ -2478,7 +2549,7 @@ export const mountConnectionsEnrollPanel = (
         p.credentialSafeStop !== undefined
         && state.dialog.credentialCorrection === null
       ) state.dialog.credentialCorrection = p.credentialSafeStop;
-      setOAuthCorrection(oauthCorrection(outcome.error));
+      setOAuthCorrection(oauthCorrection(outcome.error, oauthCallbackForThisPwa(state.dialog).oauthCallbackUrl));
     } else {
       const patch: VendorOAuthResultValuePatch = {
         refresh_token: outcome.result.refresh_token,
@@ -2597,7 +2668,7 @@ export const mountConnectionsEnrollPanel = (
          *  because this one line never asked for it.
          *  ⚠ It must equal what the form TELLS the owner to register; the two
          *  now come from the same helper so they cannot drift apart. */
-        redirect_uri: resolveOAuthCallbackUrlForThisPwa(),
+        redirect_uri: oauthCallbackForThisPwa(state.dialog).oauthCallbackUrl,
         sandbox: ctx.sandbox,
         ...(ctx.authorize_url !== undefined ? { authorize_url: ctx.authorize_url } : {}),
         ...(ctx.token_endpoint !== undefined ? { token_endpoint: ctx.token_endpoint } : {}),
@@ -2612,7 +2683,7 @@ export const mountConnectionsEnrollPanel = (
           ctx.credentialSafeStop !== undefined
           && state.dialog.credentialCorrection === null
         ) state.dialog.credentialCorrection = ctx.credentialSafeStop;
-        setOAuthCorrection(oauthCorrection(errMessage(err)));
+        setOAuthCorrection(oauthCorrection(errMessage(err), oauthCallbackForThisPwa(state.dialog).oauthCallbackUrl));
         render();
         focusOAuthCorrection(state.dialog.oauthErrorFieldKey);
       }
@@ -2698,9 +2769,7 @@ export const mountConnectionsEnrollPanel = (
     };
   };
 
-  /** Click handler — SYNCHRONOUS up to `window.open` so the popup survives the
-   *  blocker, then hands off to the async driver. */
-  /** R26.2 Option B for vendor connections — the whole dance on this machine.
+  /** R26.2 Option B for vendor connections — the dance of a page at loopback.
    *
    *  Runs INSTEAD of `startVendorOAuth` when the PWA is on loopback, because
    *  that rpc refuses without a clean HTTPS server public URL: its signed state
@@ -2716,10 +2785,12 @@ export const mountConnectionsEnrollPanel = (
    *  pure-exchange rpc that never needed a public server. Option B simply was
    *  never pointed at vendor connections.
    *
-   *  ⚠ `noQueryMarker: true`. Entra rejects a query string in a registered
-   *  redirect URI, and on the loopback page the marker is redundant anyway —
-   *  that page is opener-relay-only and discriminates on the state prefix. It
-   *  also makes the registered URI byte-identical to what the form prints.
+   *  A real QuickBooks company takes the same path with app.recued.com's copy of
+   *  the relay page, which hands the code back here (`vendorNeedsHttpsCallback`).
+   *
+   *  ⚠ The address has no `recued_relay` marker. Entra and Intuit reject a query
+   *  string in a registered redirect URI, and the page discriminates on the
+   *  state prefix. It is byte-identical to what the form prints.
    *
    *  ⛔ A REGISTERED vendor's form has no `auth.authorize_url` (the registry
    *  holds it), and this path used to build the link from that field alone:
@@ -2737,7 +2808,11 @@ export const mountConnectionsEnrollPanel = (
     const complete = opts.runCompleteVendorOAuth;
     const fenv = opts.foundationalOAuthEnv ?? defaultFoundationalOAuthEnv();
     if (complete === undefined) return;
-    const redirect_uri = buildOpenerRelayRedirectUri(fenv.origin, true);
+    const registered = getVendorProvider(vendor);
+    const sandbox = isVendorSandboxSelected(values);
+    const redirect_uri = vendorOAuthCallbackUrlForPwa(fenv.origin, {
+      https_only: vendorNeedsHttpsCallback(registered, { sandbox }),
+    });
     const authorizeBase = (values['auth.authorize_url'] ?? '').trim();
     const token_endpoint = (values['auth.token_endpoint'] ?? '').trim();
     const client_id = (values['auth.client_id'] ?? '').trim();
@@ -2745,8 +2820,6 @@ export const mountConnectionsEnrollPanel = (
     const oauth_app_issuer = selectedSavedOAuthAppIssuer({ vendor: state.dialog.vendor,values });
     const oauth_app_id = oauth_app_issuer ? values['auth.saved_oauth_app_id'] : undefined;
     const scopes = (values['auth.scopes'] ?? '').trim();
-    const registered = getVendorProvider(vendor);
-    const sandbox = isVendorSandboxSelected(values);
     let code_verifier: string | undefined;
     const gen = dialogGen;
 
@@ -2754,8 +2827,8 @@ export const mountConnectionsEnrollPanel = (
     render();
     const outcome = await runOAuthPopup(fenv, {
       popup: popup as unknown as Parameters<typeof runOAuthPopup>[1]['popup'],
-      // Same-origin by construction on loopback: the relay page is served from
-      // this very origin, so the only sender we trust is ourselves.
+      // The only sender we trust is the page this address serves: our own
+      // server's copy, so ourselves, or app.recued.com's.
       expectedSenderOrigin: new URL(redirect_uri).origin,
       buildAuthorizeUrl: async (oauthState) => {
         if (registered !== null) {
@@ -2828,7 +2901,7 @@ export const mountConnectionsEnrollPanel = (
         ...(registered !== null
           // The server reads a registered vendor's endpoints from its registry;
           // it needs the environment the flow ran in, and the PKCE proof.
-          ? { sandbox, ...(code_verifier === undefined ? {} : { code_verifier }) }
+          ? { sandbox, ...(code_verifier === undefined ? {} : { code_verifier }), ...(outcome.realm_id === undefined ? {} : { realm_id: outcome.realm_id }) }
           : {
               ...(authorizeBase.length > 0 ? { authorize_url: authorizeBase } : {}),
               ...(token_endpoint.length > 0 ? { token_endpoint } : {}),
@@ -2840,7 +2913,8 @@ export const mountConnectionsEnrollPanel = (
       const patch: VendorOAuthResultValuePatch = {
         refresh_token: result.refresh_token,
         // The API host the token response named (a Salesforce org's, a
-        // Pipedrive company's), which the saved connection then calls.
+        // Pipedrive company's), or the one the server made of the company
+        // (QuickBooks), which the saved connection then calls.
         ...(result.instance_url !== undefined ? { instance_url: result.instance_url } : {}),
       };
       state.dialog.values = applyVendorOAuthResultValues(
@@ -2858,12 +2932,14 @@ export const mountConnectionsEnrollPanel = (
       if (disposed || gen !== dialogGen) return;
       state.dialog.oauthInFlight = false;
       oauthHelp.observeFailure(err);
-      setOAuthCorrection(oauthCorrection(humanizeRpcError(err)));
+      setOAuthCorrection(oauthCorrection(humanizeRpcError(err), redirect_uri));
       render();
       focusOAuthCorrection(null);
     }
   };
 
+  /** Click handler — SYNCHRONOUS up to `window.open` so the popup survives the
+   *  blocker, then hands off to the async driver. */
   const startVendorOAuthFromClick = (): void => {
     if (state.dialog.directAuthenticationReview && !hasInFlightWork()) {
       retireDirectAuthenticationReview();
@@ -3204,8 +3280,6 @@ export const mountConnectionsEnrollPanel = (
     const recentProbe = state.dialog.recentProbe ?? null;
     state.dialog = {
       ...initialConnectionsDialogState(),
-      oauthCallbackUrl: resolveOAuthCallbackUrlForThisPwa(),
-      oauthCallbackAlternateUrl: resolveOAuthCallbackAlternateForThisPwa(),
       recentProbe,
     };
   };
@@ -3232,22 +3306,7 @@ export const mountConnectionsEnrollPanel = (
     editorRevision = null;
     dialogDraftBaseline = null;
     state.dialog.saving = false;
-    /** ⛔⛔⛔ THE CALLBACK URL BELONGS TO EVERY OPENED DIALOG, SET HERE ONCE. The five
-     *  in-place open paths MUTATE the existing dialog field by field rather than
-     *  rebuilding it, so each carries a hand-written list of what to set — and
-     *  `openVendorEnrollForm` (the `#connections/others/enroll/<vendor>` deep link,
-     *  which is where the packs "Set up" CTA lands) never listed the callback fields.
-     *  The renderer falls back to `OAUTH_CLOUD_CALLBACK_URL` on an unset field, so
-     *  that form told the owner to register the CLOUD callback while on a loopback
-     *  address — a URL the flow does not use and the provider cannot match. The
-     *  re-authorize dialog, which REBUILDS its state, showed the right one; the same
-     *  screen disagreeing with itself is what makes this class of bug so hard to
-     *  read from the outside.
-     *  ⇒ Set on the shared entry every open path already calls, so a sixth path
-     *  cannot reintroduce it by forgetting a line. The rebuilding sites set it too;
-     *  that is harmless duplication, not a second source — both call one resolver. */
-    state.dialog.oauthCallbackUrl = resolveOAuthCallbackUrlForThisPwa();
-    state.dialog.oauthCallbackAlternateUrl = resolveOAuthCallbackAlternateForThisPwa();
+    state.dialog.takenName = null;
     // A Back/pick clicked mid-OAuth must not leave the new form stuck on
     // "Authorizing…" or carry the prior provider's correction/scopes into a
     // different connection (this mutates the existing dialog object in place).
@@ -4658,7 +4717,7 @@ export const mountConnectionsEnrollPanel = (
        *  copied the cloud constant unconditionally, so on a loopback webclient
        *  the owner pasted a URL the flow never uses — and copy is what people
        *  actually paste. */
-      void copy(resolveOAuthCallbackUrlForThisPwa())
+      void copy(oauthCallbackForThisPwa(state.dialog).oauthCallbackUrl)
         .then(() => {
           if (!disposed) feedback('Copied', 'Callback URL copied.');
         })
@@ -4995,6 +5054,24 @@ export const mountConnectionsEnrollPanel = (
   // that no packs use these connections.
   let installedPacks: PackListEntry[] | null = null;
   let availablePacks: readonly PackListEntry[] = [];
+  let installedPackVersions: PacksListResult['installed_versions'];
+  /** The pack the form was opened from, as its manifest describes it, when the
+   *  list doesn't: it has no connection details of a marketplace pack. */
+  let resolvedPack: EnrollmentPackRow | undefined;
+  const packRow = (slug: string): EnrollmentPackRow | undefined =>
+    resolvedPack?.slug === slug ? resolvedPack : availablePacks.find((pack) => pack.slug === slug);
+  /** The installed packs: those the list has a row of, and the others, most of the marketplace's, by what their
+   *  install kept of their sign-in. */
+  const listedPackRows = (): readonly EnrollmentPackRow[] => {
+    const rows = installedPacks ?? [], listed = new Set(rows.map((pack) => pack.slug));
+    return [...rows, ...(installedPackVersions ?? []).flatMap(({ slug, publisher = '', sign_in }) =>
+      sign_in === undefined || listed.has(slug) ? [] : [{ slug, publisher, ...sign_in }])];
+  };
+  const installedPackRows = (): readonly EnrollmentPackRow[] => [
+    ...(resolvedPack !== undefined && installedPackVersions?.some((pack) => pack.slug === resolvedPack?.slug)
+      ? [resolvedPack] : []),
+    ...listedPackRows().filter((pack) => pack.slug !== resolvedPack?.slug),
+  ];
   let packsFetchAttempted = false;
   let packsFetchInFlight: Promise<void> | null = null;
   let packsFetchGeneration = 0;
@@ -5038,12 +5115,13 @@ export const mountConnectionsEnrollPanel = (
       .then((r) => {
         if (!disposed && generationAtDispatch === packsFetchGeneration) {
           availablePacks = r.packs;
+          installedPackVersions = r.installed_versions;
           installedPacks = r.packs.filter((p) => p.installed);
           // Surface to the renderer so each api connection row can show its
           // "Used by packs" coverage, and re-render — the connection list
           // typically painted before this best-effort fetch resolved.
           // D-321 P8 — each pack named there links to its page.
-          state.installedPacks = installedPacks.map((pack) => ({ ...pack, href: serializeShellRoute('packs', pack.slug) }));
+          state.installedPacks = listedPackRows().map((pack) => ({ ...pack, href: serializeShellRoute('packs', pack.slug) }));
           const reclaimFocus = packRetryOwnsFocus();
           delete state.packInventoryRecovery;
           if (reclaimFocus) {
@@ -5107,6 +5185,27 @@ export const mountConnectionsEnrollPanel = (
     );
   }
 
+  /** Read the pack a form opens from, when the list says nothing of its
+   *  connection, and which of its sign-ins the form is for: the one asked for, else
+   *  the only one it has. */
+  const readEnrollmentPack = async (
+    source: import('../connections/connections-navigation.js').ConnectionEnrollmentPack,
+  ): Promise<import('../connections/connections-navigation.js').ConnectionEnrollmentPack> => {
+    if (opts.runResolvePack === undefined || packRow(source.slug)?.connection_requirements !== undefined) return source;
+    const manifest = await opts.runResolvePack(source.slug).then((r) => r.manifest, () => null);
+    if (manifest === null) return source;
+    resolvedPack = {
+      slug: source.slug,
+      publisher: manifest.publisher,
+      name: manifest.name,
+      ...(manifest.connection_requirements !== undefined ? { connection_requirements: manifest.connection_requirements } : {}),
+      ...(manifest.connection_hints !== undefined ? { connection_hints: manifest.connection_hints } : {}),
+      required_scopes_by_connection: requiredScopesByConnection(manifest),
+    };
+    const [only, ...more] = Object.keys(declaredConnectionSlots(manifest));
+    return source.slot === undefined && only !== undefined && more.length === 0 ? { ...source, slot: only } : source;
+  };
+
   /** Fork 1 B — the pre-filled scopes for a vendor's editable field: the vendor
    *  const seed UNIONed with the installed packs' needs. Empty when the pack list
    *  hasn't loaded (→ the field stays blank + the start passes nothing → the
@@ -5127,9 +5226,9 @@ export const mountConnectionsEnrollPanel = (
    *  rather than assumed equal to the segment: every slot a pack of this vendor
    *  actually binds contributes, and the segment stays in the set so nothing that
    *  worked before can stop working. */
-  const scopeSlotsForVendor = (vendor: string): string[] => {
+  const scopeSlotsForVendor = (vendor: string, packs: readonly EnrollmentPackRow[]): string[] => {
     const slots = new Set<string>([vendor]);
-    for (const pack of installedPacks ?? []) {
+    for (const pack of packs) {
       const declares = (pack.connection_requirements ?? [])
         .some((r) => (r as { vendor?: string }).vendor === vendor);
       if (!declares) continue;
@@ -5139,10 +5238,13 @@ export const mountConnectionsEnrollPanel = (
   };
   const prefillVendorScopes = (vendor: string): string => {
     if (installedPacks === null) return '';
-    const seed = getVendorProvider(vendor)?.oauth.scopes ?? [];
-    const union = scopeSlotsForVendor(vendor).flatMap((slot) =>
-      (installedPacks ?? []).flatMap((pack) => pack.required_scopes_by_connection?.[slot] ?? []));
-    return [...new Set([...seed, ...union])].sort().join(' ');
+    const provider = getVendorProvider(vendor);
+    // A form signs in to one of its vendor's services: Google's to Google Drive. A pack of another can't use that connection.
+    const packs = installedPackRows().filter((pack) => (pack.connection_requirements ?? []).every((need) =>
+      need.vendor !== vendor || need.per_org === true || provider === null || isSameVendorService(need.api_base, provider.default_base_url, vendor)));
+    const union = scopeSlotsForVendor(vendor, packs).flatMap((slot) =>
+      packs.flatMap((pack) => pack.required_scopes_by_connection?.[slot] ?? []));
+    return [...new Set([...(provider?.oauth.scopes ?? []), ...union])].sort().join(' ');
   };
 
   /** D-223 — the installed packs' declared pre-fills for this connection.
@@ -5150,12 +5252,23 @@ export const mountConnectionsEnrollPanel = (
    *  entirely until the pack list settles. A hint only ever contributes a VALUE,
    *  and `applyConnectionHints` drops any aimed at a field the schema renders
    *  hidden or readonly — so a pre-fill can never set something the owner cannot
-   *  see and change. */
-  const hintSourcesFor = (): ConnectionHintSource[] => {
+   *  see and change. The pack the form was opened from speaks first, and under its
+   *  own name for the connection: a hint for `adobe-sign` is one for the service
+   *  `adobe_sign`. */
+  const hintSourcesFor = (vendor: string): ConnectionHintSource[] => {
     if (installedPacks === null) return [];
-    return installedPacks
-      .filter((p) => Array.isArray(p.connection_hints) && p.connection_hints.length > 0)
-      .map((p) => ({ publisher: p.publisher, hints: p.connection_hints ?? [] }));
+    const hinting = installedPackRows()
+      .filter((p) => Array.isArray(p.connection_hints) && p.connection_hints.length > 0);
+    const opener = hinting.find((p) => p.slug === packEnrollmentSource?.slug);
+    return [
+      ...(opener === undefined ? [] : [{
+        publisher: opener.publisher,
+        hints: (opener.connection_hints ?? [])
+          .filter((hint) => packCallsVendor(opener, vendor, hint.connection))
+          .map((hint) => ({ ...hint, connection: vendor })),
+      }]),
+      ...hinting.filter((p) => p !== opener).map((p) => ({ publisher: p.publisher, hints: p.connection_hints ?? [] })),
+    ];
   };
 
   /** Open the enroll form pre-selected for a vendor — the shared body behind
@@ -5192,11 +5305,11 @@ export const mountConnectionsEnrollPanel = (
       // the installed packs' needs (empty when the pack list isn't loaded →
       // the field stays blank + the server computes the union itself).
       const prefill = prefillVendorScopes(vendor);
-      const vendorHints = applyConnectionHints(schema, hintSourcesFor(), vendor);
+      const vendorHints = applyConnectionHints(schema, hintSourcesFor(vendor), vendor);
       return {
         vendor,
         values: {
-          ...initialVendorSchemaValues(vendor),
+          ...startingWithAFreeName(initialVendorSchemaValues(vendor), 'api', state.connections),
           ...(prefill.length > 0 ? { 'auth.scopes': prefill } : {}),
           // Last so a hint beats a schema default — but `applyConnectionHints`
           // has already dropped anything targeting a hidden/readonly field, so
@@ -5208,7 +5321,7 @@ export const mountConnectionsEnrollPanel = (
       };
     }
     const schema = resolveConnectionSchema('api');
-    const genericHints = applyConnectionHints(schema, hintSourcesFor(), vendor);
+    const genericHints = applyConnectionHints(schema, hintSourcesFor(vendor), vendor);
     /** ⛔ THE GENERIC FORK PRE-FILLS SCOPES TOO. A vendor with no REGISTERED schema
      *  (`excel` is one) falls through to here, and the prefill used to live only in
      *  the registered-vendor branch above — so its Scopes box was blank however
@@ -5223,7 +5336,7 @@ export const mountConnectionsEnrollPanel = (
         ...(schema ? seedSchemaDefaults(schema) : {}),
         // Name defaults to the vendor so recipe `{{connection.api.<name>}}`
         // NAME-matching lines up with the pack's vendor-matching; editable.
-        ...(CONNECTION_NAME_REGEX.test(vendor) ? { name: vendor } : {}),
+        name: freeConnectionName(state.connections, 'api', vendorConnectionName(vendor)),
         'config.vendor': vendor,
         ...(genericPrefill.length > 0 ? { 'auth.scopes': genericPrefill } : {}),
         ...connectionHintValues(genericHints),
@@ -5233,14 +5346,50 @@ export const mountConnectionsEnrollPanel = (
     };
   };
 
-  const openVendorEnrollForm = (vendor: string, source?: import('../connections/connections-navigation.js').ConnectionEnrollmentPack): void => {
+  const openVendorEnrollForm = (asked: string, source?: import('../connections/connections-navigation.js').ConnectionEnrollmentPack): void => {
     beginDialogNavigation();
     hasPackEnrollmentContext = source !== undefined;
     packEnrollmentSource = source;
-    const seed = vendorEnrollSeed(vendor);
-    const pack = source === undefined ? undefined : availablePacks.find((p) => p.slug === source.slug);
-    const requirements = pack?.connection_requirements?.filter((r) => r.vendor === vendor) ?? [];
+    const pack = source === undefined ? undefined : packRow(source.slug);
+    const declared = pack?.connection_requirements ?? [];
+    // A page that doesn't know the service of a pack's sign-in asks for it by the
+    // pack's name for it, which only a pack of one service answers.
+    const requirements = asked === source?.slot && declared.length === 1
+      ? declared : declared.filter((r) => r.vendor === asked);
     const unresolvedService = source !== undefined && requirements.length !== 1;
+    const vendor = unresolvedService ? asked : requirements[0]?.vendor ?? asked;
+    const seed = vendorEnrollSeed(vendor);
+    // A form is written for one of its vendor's services: Google's for Google Drive. A pack of another, such as
+    // YouTube, brings its own address and scopes below, and the form then says it is for that pack (2026-12-24).
+    const packService = pack !== undefined && requirements.length === 1 && requirements[0]!.per_org !== true
+      && resolveVendorSchema(vendor)?.wordsForPack !== undefined
+      && requirements[0]!.api_base !== getVendorProvider(vendor)?.default_base_url
+      ? { pack_name: pack.name, api_base: requirements[0]!.api_base } : undefined;
+    // A hint can't say a service takes no sign-in (the form has no such choice),
+    // so the requirement does. A registered vendor's form has its own.
+    if (requirements[0]?.auth.type === 'none' && requirements.length === 1 && seed.vendor === null) {
+      seed.values['auth.type'] = 'none';
+    }
+    if (source !== undefined) {
+      // The pack's own name for the connection: the server can offer the pack one
+      // of another name only when it knows the pack's service.
+      const wanted = source.slot !== undefined && CONNECTION_NAME_REGEX.test(source.slot)
+        ? source.slot : vendorConnectionName(vendor);
+      const name = freeConnectionName(state.connections, 'api', wanted);
+      seed.values.name = name;
+      if (packService !== undefined) {
+        // The pack's name, beside the sign-ins of the other Google packs; a second account of the same pack is numbered.
+        const labels = new Set(state.connections.map((row) => row.display_name));
+        let label = packService.pack_name;
+        for (let n = 2; labels.has(label); n += 1) label = `${packService.pack_name} ${n}`;
+        seed.values.display_name = label;
+      }
+      else if (name === wanted && !unresolvedService) {
+        // Where one vendor has several services, the form's own is named: "Google Drive", not "Google".
+        seed.values.display_name = resolveVendorSchema(vendor)?.wordsForPack !== undefined ? resolveVendorSchema(vendor)!.label
+          : signInLabel(vendor, wanted, pack === undefined ? [] : [pack.name]);
+      }
+    }
     // A descriptor is service metadata, unlike editable pack hints. Do not seed a
     // placeholder per-account host, or guess among several service requirements.
     if (requirements.length === 1 && requirements[0]!.per_org !== true) {
@@ -5253,8 +5402,9 @@ export const mountConnectionsEnrollPanel = (
     state.dialog.kind = 'api';
     state.dialog.subtype = null;
     state.dialog.vendor = unresolvedService ? null : seed.vendor;
+    state.dialog.packService = packService;
     state.dialog.values = unresolvedService ? {
-      name: vendor, display_name: pack?.name ?? vendor, 'config.vendor': vendor,
+      name: seed.values.name, display_name: pack?.name ?? vendor, 'config.vendor': vendor,
       'config.base_url': '', 'auth.type': 'managed_oauth',
     } : seed.values;
     if (!source && opts.initialAccountSetup?.vendor === vendor) {
@@ -5337,8 +5487,6 @@ export const mountConnectionsEnrollPanel = (
     guideGeneration += 1;
     state.dialog = {
       ...initialConnectionsDialogState(),
-      oauthCallbackUrl: resolveOAuthCallbackUrlForThisPwa(),
-      oauthCallbackAlternateUrl: resolveOAuthCallbackAlternateForThisPwa(),
       stage: 'form',
       mode: 'create',
       kind: 'api',
@@ -7113,11 +7261,72 @@ export const mountConnectionsEnrollPanel = (
     return matchPatternRowsToPatterns(collectMatchPatternRows(values, field.key));
   };
 
+  // ── A new connection's name that is taken ─────────────────────
+  /** Saving under a taken name replaces the connection that has it, so the owner
+   *  is asked. False when the name is free. */
+  const askAboutTakenName = (schema: ConnectionSchema): boolean => {
+    state.dialog.takenName = takenConnectionName(schema, state.dialog.values, state.connections);
+    if (state.dialog.takenName === null) return false;
+    state.dialog.error = null;
+    render();
+    focusGuideTarget(`${TAKEN_NAME_SELECTOR} button`);
+    return true;
+  };
+
+  /** The server knows a connection of that name which this page's list did not have yet. */
+  const askOnceListed = async (schema: ConnectionSchema): Promise<void> => {
+    const gen = dialogGen;
+    await relistAfterCheck();
+    if (!disposed && gen === dialogGen) askAboutTakenName(schema);
+  };
+
+  /** Back to the form, on the control `selector` names. */
+  const closeTakenName = (selector: string): void => {
+    state.dialog.takenName = null;
+    render();
+    focusGuideTarget(selector);
+  };
+
+  const goBackFromTakenName = (): void => {
+    const asked = state.dialog.takenName;
+    if (asked !== null) closeTakenName(asked.freeName === undefined ? SUBMIT_SELECTOR : NAME_FIELD_SELECTOR);
+  };
+
+  const keepBothConnections = (): void => {
+    const asked = state.dialog.takenName;
+    if (asked === null) return;
+    state.dialog.values = valuesThatKeepBoth(state.dialog.values, asked);
+    closeTakenName(SUBMIT_SELECTOR);
+    void submitForm();
+  };
+
+  const replaceTheOtherConnection = (): void => {
+    if (state.dialog.takenName === null) return;
+    closeTakenName(SUBMIT_SELECTOR);
+    void submitForm(true);
+  };
+
+  const onKeydown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || state.dialog.takenName === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    goBackFromTakenName();
+  };
+
   // ── Submit (enroll on create, update on edit) ─────────────────
-  const submitForm = async (): Promise<void> => {
+  /** `replacing` once the owner has chosen to put a new connection in the place of
+   *  the one that has its name. */
+  const submitForm = async (replacing = false): Promise<void> => {
     // A write rpc from a PRIOR submit is still settling — block a concurrent
-    // one (this survives a Back / Cancel that cleared `dialog.saving`).
-    if (submitInFlight) return;
+    // one (this survives a Back / Cancel that cleared `dialog.saving`), and say
+    // so on the form it blocks: a program has a minute and a half to start.
+    if (submitInFlight) {
+      if (state.dialog.saving) return;
+      state.dialog.error = 'Recued is still saving the connection before this one. Try again in a moment.';
+      renderPreservingActiveField();
+      syncSubmitDisabled();
+      return;
+    }
     // Re-entrancy guard — a second submit while one is in flight is dropped
     // (the rendered button is disabled, but a delegated double-fire isn't).
     if (state.dialog.saving || state.dialog.oauthInFlight) return;
@@ -7193,6 +7402,7 @@ export const mountConnectionsEnrollPanel = (
       if (dialog.values['auth.saved_oauth_app_id']) payload.oauth_app_id = dialog.values['auth.saved_oauth_app_id'];
     }
     const isEdit = dialog.mode === 'edit';
+    if (!isEdit && !replacing && askAboutTakenName(schema)) return;
     const switching = Boolean(dialog.authenticationSwitch);
     const permissionRepair = activePermissionRepair;
     if (permissionRepair && (payload.name !== permissionRepair.name
@@ -7264,6 +7474,7 @@ export const mountConnectionsEnrollPanel = (
     try {
       let probeStatus: string | undefined;
       let probeDetail: string | undefined; let probedAt: number | undefined;
+      let unreadTools: string | undefined;
       let credentialVerification: ConnectionCredentialVerification | undefined;
       // The saved connection's CANONICAL name (the server trims / canonicalizes
       // on enroll) — used for the trigger write so a padded create name can't
@@ -7406,8 +7617,14 @@ export const mountConnectionsEnrollPanel = (
           savedName = connection.name;
         }
       } else {
-        const result = await opts.runEnroll(payload);
+        const result = await opts.runEnroll({ ...payload, if_name_taken: replacing ? 'replace' : 'refuse' });
         savedName = result.connection.name;
+        const checkedOnSave = result.probe !== undefined && result.probe.status !== 'unknown'
+          ? { health: result.probe }
+          : undefined;
+        if (checkedOnSave !== undefined && checkedOnSave.health.status !== 'ok') {
+          unreadTools = result.generated_pack?.reason;
+        }
         // Enrollment is the durable completion boundary even if its follow-up
         // probe or this route later disappears. Do not resurrect an already
         // saved provider-app guide on the next mount.
@@ -7418,9 +7635,10 @@ export const mountConnectionsEnrollPanel = (
         // unreachable service cannot roll back the credential/config the user
         // needs to repair. The button promises a real probe, though, so invoke
         // the same rpc as the row action and surface either its health or its
-        // transport-level failure in the retained banner.
+        // transport-level failure in the retained banner. An MCP server was
+        // checked while it was saved; a second check would start its program again.
         try {
-          const { health } = await opts.runProbe({
+          const { health } = checkedOnSave ?? await opts.runProbe({
             name: savedName,
             kind: payload.kind,
           });
@@ -7446,8 +7664,12 @@ export const mountConnectionsEnrollPanel = (
         });
       }
       // Stale-completion guard: a cancel / back / new add during the rpc moved
-      // the user to a different dialog — don't reset it or drop their input.
-      if (disposed || gen !== dialogGen) return;
+      // the user to a different dialog — don't reset it or drop their input. A
+      // new connection was saved all the same, so the list has to show it.
+      if (disposed || gen !== dialogGen) {
+        if (!disposed && !isEdit) await relistAfterCheck();
+        return;
+      }
       if (submittedRotationAttemptId !== null) {
         opts.credentialRotationContinuity?.retire(submittedRotationAttemptId);
       }
@@ -7457,7 +7679,7 @@ export const mountConnectionsEnrollPanel = (
       const returnTo = !isEdit && packEnrollmentSource !== undefined
         ? {
           href: serializeShellRoute('packs', packEnrollmentSource.slug),
-          label: availablePacks.find((pack) => pack.slug === packEnrollmentSource!.slug)?.name ?? packEnrollmentSource.slug,
+          label: packRow(packEnrollmentSource.slug)?.name ?? packEnrollmentSource.slug,
         }
         : undefined;
       resetDialog();
@@ -7500,6 +7722,9 @@ export const mountConnectionsEnrollPanel = (
       // sign-in may use it (when any could), every one ticked.
       if (!disposed && dialogGen === postSaveDialogGen && !isEdit && payload.kind === 'api') {
         signInGrid.offerNewConnection(savedName);
+        void signInGrid.whenSettled().then(() => {
+          host.querySelector<HTMLElement>(`[${SIGNIN_OFFER_ATTR}]`)?.scrollIntoView({ block: 'nearest' });
+        });
       }
       // A newly enrolled MCP server is not finished until the owner reviews
       // its live tool list and chooses the generated pack's install scope.
@@ -7514,7 +7739,7 @@ export const mountConnectionsEnrollPanel = (
         && opts.runMcpPackPreview !== undefined
         && opts.runMcpPackCommit !== undefined
       ) {
-        void openMcpPackReview(savedName);
+        void openMcpPackReview(savedName, unreadTools);
       }
     } catch (err) {
       let presentedError = err;
@@ -7523,6 +7748,7 @@ export const mountConnectionsEnrollPanel = (
       let rotationOwnedElsewhere = false;
       let credentialCorrectionToFocus = false;
       const classified = classifyRpcError(err);
+      const nameTaken = isRecordValue(err) && isRecordValue(err.details) && err.details.name_taken === true;
       const credentialCorrectionResult = isEdit && patch.auth !== undefined
         ? connectionCredentialCorrectionFromError(
             err,
@@ -7666,6 +7892,7 @@ export const mountConnectionsEnrollPanel = (
         state.dialog.error = errMessage(presentedError);
       }
       render();
+      if (nameTaken) void askOnceListed(schema);
       if (credentialCorrectionToFocus) focusCredentialCorrection();
       if (credentialSafeStop) {
         void reconcileCredentialRotationSafeStop(
@@ -7691,14 +7918,17 @@ export const mountConnectionsEnrollPanel = (
   // `contract.ownerOperation.*`, which enforces the approval floor and the
   // downgrade confirm.
 
-  /** Open the review and probe the server for what it publishes NOW. */
-  const openMcpPackReview = async (name: string): Promise<void> => {
+  /** Open the review and probe the server for what it publishes NOW. `unread`
+   *  says why that has just failed, while the connection was saved: its program
+   *  may have used up its whole time, so only the owner's "Try again" starts it
+   *  once more. */
+  const openMcpPackReview = async (name: string, unread?: string): Promise<void> => {
     if (disposed || !opts.runMcpPackPreview) return;
     resetMcpPackGrantSelection();
     const loadingReview = {
       connection: { kind: 'mcp' as const, name },
-      loading: true,
-      error: null,
+      loading: unread === undefined,
+      error: unread ?? null,
       pack_slug: null,
       view: null,
       saving: false,
@@ -7708,6 +7938,7 @@ export const mountConnectionsEnrollPanel = (
     const heading = host.querySelector<HTMLElement>('[data-mcp-pack-review-heading]');
     heading?.focus();
     heading?.scrollIntoView?.({ block: 'nearest' });
+    if (unread !== undefined) return;
     try {
       const preview = await opts.runMcpPackPreview({ name, kind: 'mcp' });
       const { pack_slug, rows } = preview;
@@ -8053,8 +8284,6 @@ export const mountConnectionsEnrollPanel = (
     editorRevision = connectionEditorRevision(view);
     state.dialog = {
       ...initialConnectionsDialogState(),
-      oauthCallbackUrl: resolveOAuthCallbackUrlForThisPwa(),
-      oauthCallbackAlternateUrl: resolveOAuthCallbackAlternateForThisPwa(),
       ...patch,
     };
     captureDialogDraftBaseline();
@@ -9302,6 +9531,9 @@ export const mountConnectionsEnrollPanel = (
     'connections-submit-form': () => {
       void submitForm();
     },
+    'connections-taken-name-back': goBackFromTakenName,
+    'connections-taken-name-keep': keepBothConnections,
+    'connections-taken-name-replace': replaceTheOtherConnection,
     'connections-clear-mcp-trust': () => {
       const dialog = state.dialog;
       if (dialog.kind !== 'mcp' || dialog.subtype !== 'sse' || dialog.saving || dialog.externalChange !== null) return;
@@ -9467,10 +9699,7 @@ export const mountConnectionsEnrollPanel = (
       if (state.dialog.saving) return;
       const baseKey = dataset.baseKey;
       if (baseKey === undefined) return;
-      // ⚠ Defaults to `header_name` when the button carries no `name-key` —
-      // every header-list button rendered before this existed, and the
-      // header-list is the shape this handler was written for.
-      const nameKey = dataset.nameKey === 'field_name' ? 'field_name' : 'header_name';
+      const nameKey = listNameKeyFrom(dataset.nameKey);
       const collected = collectHeaderRows(state.dialog.values, baseKey, nameKey);
       const shown =
         collected.length > 0
@@ -9503,7 +9732,7 @@ export const mountConnectionsEnrollPanel = (
       const baseKey = dataset.baseKey;
       const idx = dataset.headerIndex;
       if (baseKey === undefined || idx === undefined) return;
-      const nameKey = dataset.nameKey === 'field_name' ? 'field_name' : 'header_name';
+      const nameKey = listNameKeyFrom(dataset.nameKey);
       const next = { ...state.dialog.values };
       delete next[`${baseKey}.${idx}.${nameKey}`];
       delete next[`${baseKey}.${idx}.value`];
@@ -9914,13 +10143,7 @@ export const mountConnectionsEnrollPanel = (
       return;
     }
     if (!current()) return;
-    let name = dialog.values.name;
-    if (!name) {
-      name = 'officeroutines';
-      for (let suffix = 2; state.connections.some(row => row.kind === 'mcp' && row.name === name); suffix++) {
-        name = `officeroutines-${suffix}`;
-      }
-    }
+    const name = dialog.values.name || freeConnectionName(state.connections, 'mcp', 'officeroutines');
     dialog.values = {
       ...dialog.values, ...values, name,
       display_name: dialog.values.display_name || 'OfficeRoutines',
@@ -10266,6 +10489,14 @@ export const mountConnectionsEnrollPanel = (
   });
   host.addEventListener('input', onFieldEvent);
   host.addEventListener('change', onFieldEvent);
+  host.addEventListener('keydown', onKeydown);
+  // Tab stays in the question while there is one, and goes its own way otherwise.
+  const takenNameTrap = wireFocusTrap({
+    document: doc,
+    getContainer: () => host.querySelector<HTMLElement>(TAKEN_NAME_SELECTOR),
+    initialFocus: false,
+    restoreFocus: false,
+  });
   desktopInventory?.addEventListener?.('change', onDesktopInventoryChange);
   credentialRotationTabUnsub =
     opts.credentialRotationTabConvergence?.subscribe((hint) => {
@@ -10334,8 +10565,9 @@ export const mountConnectionsEnrollPanel = (
       ? verification
       : null;
   })();
+  // A service's id, or the name a pack gives its connection to it.
   const initialVendor = opts.initialVendor !== undefined
-    && CONNECTION_NAME_REGEX.test(opts.initialVendor)
+    && CONNECTION_NAME_REGEX.test(vendorConnectionName(opts.initialVendor))
     ? opts.initialVendor
     : null;
   if (initialCredentialRotationServerUpdateRetry !== null) {
@@ -10369,10 +10601,13 @@ export const mountConnectionsEnrollPanel = (
   // A packs "Set up" deep link still waits for the best-effort pack fetch so
   // its new vendor form receives the normal installed-pack scope prefill.
   if (initialVendor !== null) {
-    void pendingLoad.then(() => {
-      if (disposed || dialogGen !== 0 || state.dialog.stage !== 'closed') return;
+    const overtaken = (): boolean => disposed || dialogGen !== 0 || state.dialog.stage !== 'closed';
+    void pendingLoad.then(async () => {
+      if (overtaken()) return;
+      const source = opts.initialPack === undefined ? undefined : await readEnrollmentPack(opts.initialPack);
+      if (overtaken()) return;
       retireProviderSetupContinuity();
-      openVendorEnrollForm(initialVendor, opts.initialPack);
+      openVendorEnrollForm(initialVendor, source);
       render();
     });
   }
@@ -10639,6 +10874,14 @@ export const mountConnectionsEnrollPanel = (
       openEditConnection(kind, name);
       return true;
     },
+    reviewMcpTools: (name) => {
+      if (disposed) return;
+      if (hasInFlightWork()) throw new Error('Finish the current connection action first.');
+      if (!confirmDiscardConnectionDraft()) return;
+      // The review is drawn with the list, and an open form takes the list's place.
+      if (state.dialog.stage !== 'closed') resetDialog();
+      void openMcpPackReview(name);
+    },
     refresh: async () => {
       void loadSavedOAuthApps();
       // Re-pull the send-from options too (a mail account may have been
@@ -10735,6 +10978,8 @@ export const mountConnectionsEnrollPanel = (
       detachActions();
       host.removeEventListener('input', onFieldEvent);
       host.removeEventListener('change', onFieldEvent);
+      host.removeEventListener('keydown', onKeydown);
+      takenNameTrap.release();
       desktopInventory?.removeEventListener?.('change', onDesktopInventoryChange);
       host.innerHTML = '';
     },

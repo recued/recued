@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   PII_LIST_SEGMENT,
   deriveAutoPiiFieldInjections,
+  isBeyondHiding,
+  piiPlaceText,
   tracePiiFlow,
 } from '@recued/contracts';
 import type {
@@ -76,6 +78,28 @@ describe('tracePiiFlow', () => {
         pii_untraced: false,
       });
     }
+  });
+
+  it('tells the classifier what a step is given, in every shape a step is written in', () => {
+    const asked: unknown[] = [];
+    tracePiiFlow({
+      trigger_steps: [{ id: 'due', op: 'core.watch.time', args: { cron: '0 8 * * *' } }],
+      prefetch_steps: [{ id: 'before', op: 'core.work-entity.list', args: { kind: 'asset' } }],
+      steps: [
+        { id: 'read', ingredient: 'work-entity-list', input: { kind: '{{config.kind}}' } },
+        { id: 'each', foreach: '{{step.read.entities}}', op: 'core.work-entity.get', args: { kind: 'task', id: '{{item.id}}' } },
+        { id: 'said', op: 'core.ai.summarize', args: { 'llm.data': 'x' } },
+        { id: 'bare', ingredient: 'shared-list' },
+      ],
+    }, ({ ingredient, op, input }) => { asked.push([ingredient ?? op, input]); return undefined; });
+    expect(asked).toEqual([
+      ['time-watcher', { cron: '0 8 * * *' }],
+      ['work-entity-list', { kind: 'asset' }],
+      ['work-entity-list', { kind: '{{config.kind}}' }],
+      ['work-entity-get', { kind: 'task', id: '{{item.id}}' }],
+      ['core-ai-summarize', { 'llm.data': 'x' }],
+      ['shared-list', {}],
+    ]);
   });
 
   it('reports a classified source field reaching llm.data directly', () => {
@@ -186,28 +210,26 @@ describe('tracePiiFlow', () => {
     expect(finding(t, 'ai').verdict).toBe('clean');
   });
 
-  it('collapses interpolation and rendering transforms to whole-value taint', () => {
+  it('a value that is an address stays one through lowercase; a text made of it is a text with one in it', () => {
     const t = trace([
       { id: 'contact', ingredient: 'contact-source' },
       { id: 'lowered', transform: 'lowercase', input: '{{step.contact.email}}' },
       { id: 'trimmed', transform: 'trim', input: '{{step.contact.email}}' },
       { id: 'rendered', transform: 'template', template: 'email={{step.contact.email}}' },
-      { id: 'summary', transform: 'to_summary', fields: { e: '{{step.contact.email}}' } },
       { id: 'joined', transform: 'join', array: ['{{step.contact.email}}'] },
       { id: 'ai_interp', ingredient: 'ai-classify', input: { 'llm.data': 'x {{step.contact.email}}' } },
       { id: 'ai_lowered', ingredient: 'ai-classify', input: { 'llm.data': '{{step.lowered}}' } },
       { id: 'ai_trimmed', ingredient: 'ai-classify', input: { 'llm.data': '{{step.trimmed}}' } },
       { id: 'ai_rendered', ingredient: 'ai-classify', input: { 'llm.data': '{{step.rendered}}' } },
-      { id: 'ai_summary', ingredient: 'ai-classify', input: { 'llm.data': '{{step.summary}}' } },
       { id: 'ai_joined', ingredient: 'ai-classify', input: { 'llm.data': '{{step.joined}}' } },
     ], {
       'contact-source': { email: ['email'] },
     });
 
-    for (const id of ['ai_interp', 'ai_lowered', 'ai_trimmed', 'ai_rendered', 'ai_summary', 'ai_joined']) {
-      expect(uncoveredOf(finding(t, id))).toEqual([
-        { input_key: 'llm.data', path: '', kinds: ['email'] },
-      ]);
+    // The first is hidden whole. The second is looked through, or the AI would read one stand-in for a whole letter.
+    for (const [id, kinds] of Object.entries({ ai_lowered: ['email'], ai_trimmed: ['email'],
+      ai_interp: ['email', 'content'], ai_rendered: ['email', 'content'], ai_joined: ['email', 'content'] })) {
+      expect(uncoveredOf(finding(t, id)), id).toEqual([{ input_key: 'llm.data', path: '', kinds }]);
     }
   });
 
@@ -223,8 +245,8 @@ describe('tracePiiFlow', () => {
       'contact-source': { email: ['email'] },
     });
 
-    for (const id of ['ai_text', 'ai_whole']) {
-      expect(uncoveredOf(finding(t, id)), id).toEqual([{ input_key: 'llm.data', path: '', kinds: ['email'] }]);
+    for (const [id, path] of [['ai_text', ''], ['ai_whole', 'text']] as const) {
+      expect(uncoveredOf(finding(t, id)), id).toEqual([{ input_key: 'llm.data', path, kinds: ['email'] }]);
     }
   });
 
@@ -260,7 +282,7 @@ describe('tracePiiFlow', () => {
     });
 
     expect(uncoveredOf(finding(t, 'ai'))).toEqual([
-      { input_key: 'llm.data', path: '', kinds: ['email', 'phone'] },
+      { input_key: 'llm.data', path: '', kinds: ['email', 'phone', 'content'] },
     ]);
   });
 
@@ -279,7 +301,8 @@ describe('tracePiiFlow', () => {
 
     expect(pathsOf(finding(t, 'ai_omit'))).toEqual(['email', 'name']);
     expect(pathsOf(finding(t, 'ai_rename'))).toEqual(['name', 'phone', 'primary_email']);
-    expect(pathsOf(finding(t, 'ai_set'))).toEqual(['copy.email', 'email', 'name', 'phone']);
+    // The run makes ONE field called `copy.email`, which neither a reference nor a tag can walk to: the dot in it is no step.
+    expect(pathsOf(finding(t, 'ai_set'))).toEqual(['copy․email', 'email', 'name', 'phone']);
   });
 
   it('remaps prefixed object keys without laundering their classified values', () => {
@@ -296,7 +319,7 @@ describe('tracePiiFlow', () => {
       'form-response-source': { email: ['email'], full_name: ['name'] },
     });
 
-    expect(pathsOf(finding(t, 'ai'))).toEqual(['response.email', 'response.full_name']);
+    expect(pathsOf(finding(t, 'ai'))).toEqual(['response․email', 'response․full_name']);
     expect(t.untraced_steps).toEqual([]);
   });
 
@@ -345,11 +368,11 @@ describe('tracePiiFlow', () => {
 
     expect(uncoveredOf(finding(t, 'ai'))).toEqual([
       { input_key: 'llm.data', path: `${PII_LIST_SEGMENT}.contact`, kinds: ['email'] },
-      { input_key: 'llm.data', path: `${PII_LIST_SEGMENT}.display`, kinds: ['name'] },
+      { input_key: 'llm.data', path: `${PII_LIST_SEGMENT}.display`, kinds: ['name', 'content'] },
     ]);
   });
 
-  it('destroys item-only operator expressions in map context', () => {
+  it('a sum keeps what is written in digits, and nothing of a name', () => {
     const t = trace([
       { id: 'rows', ingredient: 'row-list' },
       { id: 'math', transform: 'map', array: '{{step.rows}}', expression: '{{item.a}} * {{item.b}} / 100' },
@@ -365,7 +388,8 @@ describe('tracePiiFlow', () => {
       },
     });
 
-    expect(finding(t, 'ai_math').verdict).toBe('clean');
+    // `{{item.phone}} * 1` is the phone. A name counts as 0.
+    expect(uncoveredOf(finding(t, 'ai_math'))).toEqual([{ input_key: 'llm.data', path: PII_LIST_SEGMENT, kinds: ['external_id', 'account_id'] }]);
     expect(finding(t, 'ai_name_join').verdict).toBe('clean');
   });
 
@@ -382,8 +406,139 @@ describe('tracePiiFlow', () => {
     });
 
     expect(uncoveredOf(finding(t, 'ai'))).toEqual([
-      { input_key: 'llm.data', path: '', kinds: ['name'] },
+      { input_key: 'llm.data', path: '{unseen}', kinds: ['name', 'content'] },
     ]);
+  });
+
+  // The look through a text takes a name and what stands right beside it for one longer word, and passes over both.
+  it.each([
+    ['From {{step.who.name}}, today', ['']],
+    ['({{step.who.name}})', ['']],
+    ['{{step.who.name}}. Thanks', ['']],
+    ['From:\n{{step.who.name}}\nto us', ['']],
+    ['{{step.who.name}} {{step.who.email}}', ['']],
+    ['你好{{step.who.name}}', ['']],
+    ['See https://example.com/who?e={{step.who.email}}', ['']],
+    // A script without spaces between words: the next one is no part of the name.
+    ['{{step.who.name}}您好', ['']],
+    ['{{step.who.name}}s', ['{unseen}']],
+    ['_{{step.who.name}}_', ['{unseen}']],
+    ['@{{step.who.name}}', ['{unseen}']],
+    ['tag-{{step.who.name}}', ['{unseen}']],
+    ['{{step.who.name}}.csv', ['{unseen}']],
+    ['{{step.who.name}}{{step.who.email}}', ['{unseen}']],
+    ['{{step.who.name}}.{{step.who.email}}', ['{unseen}']],
+    // A web address goes on to the first space, and a name has one.
+    ['See https://example.com/who/{{step.who.name}}', ['{unseen}']],
+    // Of a text with names in it, only the one at its edge.
+    ['{{step.who.note}}x', ['', '{unseen}']],
+    // An id may be digits alone, and no number is looked for in a text.
+    ['No. {{step.who.id}}', ['', '{unseen}']],
+  ])('%j: a name is found in it, or is said to be passed over', (text, paths) => {
+    const t = trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', transform: 'template', template: text },
+      { id: 'ai', ingredient: 'ai-prompt', input: { 'llm.prompt': '{{step.made}}' } }], {
+      'contact-source': { name: ['name'], email: ['email'], id: ['external_id'], note: ['name', 'content'] },
+    });
+    expect(pathsOf(finding(t, 'ai'))).toEqual(paths);
+    expect(finding(t, 'ai').uncovered.map((u) => isBeyondHiding(u.path))).toEqual(finding(t, 'ai').uncovered.map((u) => u.path !== ''));
+  });
+
+  it.each([
+    ['a list joined with a space', { transform: 'join', array: ['{{step.who.name}}', 'x'], separator: ' ' }, ['']],
+    ['a list joined with nothing', { transform: 'join', array: ['{{step.who.name}}', 'x'], separator: '' }, ['{unseen}']],
+    ['a list joined with a dash', { transform: 'join', array: ['{{step.who.name}}', 'x'], separator: '-' }, ['{unseen}']],
+    ['pieces put together, a space among them', { transform: 'concat', values: ['Dear ', '{{step.who.name}}', ', hello'] }, ['']],
+    ['pieces put together', { transform: 'concat', values: ['{{step.who.name}}', 'x'] }, ['{unseen}']],
+    ['a list from elsewhere put together', { transform: 'concat', values: '{{step.who}}' }, ['{unseen}']],
+    ['two fields of each entry', { transform: 'map', array: ['{{step.who}}'], expression: { $concat: { parts: ['{{item.name}}', '{{item.email}}'], separator: ' ' } } }, ['']],
+    ['the same with nothing between', { transform: 'map', array: ['{{step.who}}'], expression: { $concat: { parts: ['{{item.name}}', '{{item.email}}'] } } }, ['{unseen}']],
+    ['a table as text', { transform: 'to_csv', array: ['{{step.who}}'] }, ['']],
+    ['a text with a word replaced by another', { transform: 'replace', input: 'for {{step.who.name}}', pattern: 'for', replacement: ' to ' }, ['']],
+    ['a text with a sign taken out', { transform: 'replace', input: '{{step.who.name}}|x', pattern: '|' }, ['', '{unseen}']],
+    ['the lines of a text', { transform: 'split', input: 'for {{step.who.name}}', delimiter: '\n' }, ['']],
+    ['the words of a text', { transform: 'split', input: 'for {{step.who.name}}', delimiter: ' ' }, ['', '{unseen}']],
+    ['a text cut where only the run knows', { transform: 'split', input: 'for {{step.who.name}}', delimiter: '{{step.who.sign}}' }, ['', '{unseen}']],
+    ['a text cut short', { transform: 'truncate', input: 'for {{step.who.name}}', max_length: 9 }, ['', '{unseen}']],
+    ['the fields of a text', { transform: 'json_parse', input: '{"{{step.who.name}}": 1}' }, ['', '{unseen}']],
+    ['a field called by a sender', { transform: 'group_by', array: ['{{step.who}}'], field: 'name' }, ['', '{unseen}']],
+  ])('%s', (_what, step, paths) => {
+    const t = trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', ...step },
+      { id: 'ai', ingredient: 'ai-prompt', input: { 'llm.prompt': 'Look: {{step.made}}' } }], {
+      'contact-source': { name: ['name'], email: ['email'] },
+    });
+    expect(pathsOf(finding(t, 'ai'))).toEqual(paths);
+  });
+
+  it('a name that names a field is found in a text of it, and nowhere else', () => {
+    const t = trace([{ id: 'mails', ingredient: 'mail-list' }, { id: 'by', transform: 'group_by', array: '{{step.mails}}', field: 'from' },
+      { id: 'text', transform: 'json_stringify', input: '{{step.by}}' },
+      { id: 'as_is', ingredient: 'ai-prompt', input: { 'llm.prompt': '{{step.by}}' } }, { id: 'in_text', ingredient: 'ai-prompt', input: { 'llm.prompt': '{{step.text}}' } }],
+    { 'mail-list': { '[].from': ['email'] } });
+    expect(pathsOf(finding(t, 'as_is'))).toEqual(['{}.[].from', '{key}']);
+    expect(pathsOf(finding(t, 'in_text'))).toEqual(['']);
+    expect(['{}.[].from', '{key}', 'a.{key}', 'a.{unseen}', ''].map(isBeyondHiding)).toEqual([false, true, true, true, false]);
+    // What a message calls a place: the text itself, and a field by the name it has.
+    expect(['lines.[].{unseen}', '{unseen}', 'copy\u2024email', 'who.name'].map(piiPlaceText)).toEqual(['lines.[]', '', 'copy.email', 'who.name']);
+  });
+
+  it('a name that only the run knows can be a person: said where a setting writes one', () => {
+    const named = (step: Record<string, unknown>) => pathsOf(finding(trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', ...step },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'contact-source': { name: ['name'] } }), 'ai'));
+    const rows = [{ size: 1 }], name = '{{step.who.name}}';
+    expect(named({ transform: 'map', array: rows, expression: '{{item.size}}', output_field: name })).toEqual(['[].{key}']);
+    expect(named({ transform: 'map', array: rows, apply: 'round', field: 'size', output_field: `of ${name}` })).toEqual(['[].{key}']);
+    expect(named({ transform: 'group_by', array: rows, field: 'size', group_as: name, aggregate: { n: { operator: 'count' } } })).toEqual(['[].{key}']);
+    expect(named({ transform: 'set', source: { size: 1 }, field: name, value: 'x' })).toEqual(['{key}']);
+    expect(named({ transform: 'rename', source: { size: 1 }, mapping: { size: name } })).toEqual(['{key}']);
+    // The words of a date's format that stand for no part of it are printed as they are.
+    expect(named({ transform: 'date_format', date: '2026-12-20', format: `${name}, YYYY` })).toEqual(['']);
+  });
+
+  it('a row that is a list becomes a thing with the field a map adds: its places have names then', () => {
+    const t = trace([{ id: 'lists', ingredient: 'list-source' }, { id: 'made', transform: 'map', array: '{{step.lists}}', expression: 'x', output_field: 'more' },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'list-source': { '[].[].email': ['email'] } });
+    expect(pathsOf(finding(t, 'ai'))).toEqual(['[].{}.email']);
+  });
+
+  it('flatten opens a list in the list, and leaves a thing there as it is, one with a number for a name too', () => {
+    const t = trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', transform: 'flatten', array: [['{{step.who.name}}'], { 0: '{{step.who.name}}' }] },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'contact-source': { name: ['name'] } });
+    expect(pathsOf(finding(t, 'ai'))).toEqual(['[]', '[].{}']);
+    // How deep it goes may be a setting: then the name can stand at each of these.
+    const deep = trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', transform: 'flatten', array: [[['{{step.who.name}}']]], depth: '{{config.depth}}' },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'contact-source': { name: ['name'] } });
+    expect([...pathsOf(finding(deep, 'ai'))].sort()).toEqual(['[]', '[].0', '[].0.0']);
+  });
+
+  it('two lists compared: a person of either stands in its rows, its pairs, and in the choices it hands on to be saved', () => {
+    const made = (source: Record<string, unknown>) => trace([{ id: 'who', ingredient: 'contact-list' }, { id: 'made', transform: 'reconcile_rows', array: [], with: [], keys: ['shop'], value_field: 'total', decisions_field: 'notes', ...source },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'contact-list': { '[].name': ['name'], '[].notes': ['content'] } });
+    const pair = (side: string) => ['decided', 'pairs', 'pending'].flatMap((list) => [`${list}.[].${side}.name`, `${list}.[].${side}.notes`]);
+    const undo = ['decided', 'pairs', 'pending'].map((list) => `${list}.[].undo`);
+    expect([...new Set(pathsOf(finding(made({ array: '{{step.who}}' }), 'ai')))].filter((path) => !path.includes('{')).sort())
+      .toEqual([...pair('left'), ...undo, 'missing.[].name', 'missing.[].notes', 'rows.[].name', 'rows.[].notes'].sort());
+    expect([...pathsOf(finding(made({ with: '{{step.who}}' }), 'ai'))].sort()).toEqual([...pair('right'), 'rows.[].name', 'rows.[].notes'].sort());
+  });
+
+  it('what a step that wakes a workflow has read goes on into the run', () => {
+    const recipe = { trigger_steps: [{ id: 'new', ingredient: 'mail-list' }], steps: [
+      { id: 'ai', ingredient: 'ai-prompt', input: { 'llm.prompt': '{{trigger.new.0.from}}' } }, { id: 'all', ingredient: 'ai-classify', input: { 'llm.data': '{{trigger}}' } },
+      { id: 'own', ingredient: 'mail-list' }, { id: 'after', ingredient: 'ai-classify', input: { 'llm.data': '{{trigger}}' } }] };
+    const t = tracePiiFlow(recipe, classifierFrom({ 'mail-list': { '[].from': ['email'] } }));
+    expect(pathsOf(finding(t, 'ai'))).toEqual(['']);
+    expect(pathsOf(finding(t, 'all'))).toEqual(['new.[].from']);
+    // `{{trigger}}` is those steps, and not the ones of the run itself.
+    expect(pathsOf(finding(t, 'after'))).toEqual(['new.[].from']);
+  });
+
+  it('what a page shows keeps its places: a table, a card, a checklist', () => {
+    const shown = (step: Record<string, unknown>) => pathsOf(finding(trace([{ id: 'who', ingredient: 'contact-source' }, { id: 'made', ...step },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.made}}' } }], { 'contact-source': { name: ['name'], email: ['email'] } }), 'ai'));
+    expect(shown({ transform: 'to_table', array: ['{{step.who}}'], columns: [{ field: 'name', label: 'Of {{step.who.name}}' }] })).toEqual(['columns.0.label', 'rows.0.email', 'rows.0.name']);
+    expect(shown({ transform: 'to_summary', fields: [{ label: 'From', value: '{{step.who.name}}' }] })).toEqual(['fields.0.value']);
+    // The condition itself is not shown.
+    expect(shown({ transform: 'to_checklist', title: 'Look', items: [{ label: 'Mail', issue: '{{step.who.email}} is_empty', detail_ok: 'to {{step.who.email}}',
+      action: { label: 'Write', to: '{{step.who.email}}' } }] })).toEqual(['items.[].actions.[].to', 'items.[].detail']);
   });
 
   it('keeps map item profiles while date_diff destroys the derived output_field', () => {
@@ -412,7 +567,7 @@ describe('tracePiiFlow', () => {
     expect(pathsOf(finding(t, 'ai'))).not.toContain(`${PII_LIST_SEGMENT}.age`);
   });
 
-  it('keeps group_by key taint and destroys aggregate values', () => {
+  it('group_by keeps the value it goes by, and without aggregate every row under it', () => {
     const t = trace([
       { id: 'contacts', ingredient: 'contact-list' },
       {
@@ -420,19 +575,30 @@ describe('tracePiiFlow', () => {
         transform: 'group_by',
         array: '{{step.contacts}}',
         field: 'email',
-        aggregates: { count: 'count', total: { op: 'sum', field: 'amount' } },
+        aggregate: { count: { operator: 'count' }, latest: { operator: 'last', field: 'account' } },
       },
+      { id: 'by_sender', transform: 'group_by', array: '{{step.contacts}}', field: 'email' },
       { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': '{{step.grouped}}' } },
+      { id: 'ai_by_sender', ingredient: 'ai-classify', input: { 'llm.data': '{{step.by_sender}}' } },
+      { id: 'ai_one', ingredient: 'ai-classify', input: { 'llm.data': '{{step.by_sender.someone.0.account}}' } },
     ], {
       'contact-list': {
         [`${PII_LIST_SEGMENT}.email`]: ['email'],
-        [`${PII_LIST_SEGMENT}.amount`]: ['account_id'],
+        [`${PII_LIST_SEGMENT}.account`]: ['account_id'],
       },
     });
 
     expect(uncoveredOf(finding(t, 'ai'))).toEqual([
       { input_key: 'llm.data', path: `${PII_LIST_SEGMENT}.email`, kinds: ['email'] },
+      { input_key: 'llm.data', path: `${PII_LIST_SEGMENT}.latest`, kinds: ['account_id'] },
     ]);
+    // An object, its keys the addresses themselves.
+    expect(uncoveredOf(finding(t, 'ai_by_sender'))).toEqual([
+      { input_key: 'llm.data', path: '{}.[].account', kinds: ['account_id'] },
+      { input_key: 'llm.data', path: '{}.[].email', kinds: ['email'] },
+      { input_key: 'llm.data', path: '{key}', kinds: ['email'] },
+    ]);
+    expect(uncoveredOf(finding(t, 'ai_one'))).toEqual([{ input_key: 'llm.data', path: '', kinds: ['account_id'] }]);
   });
 
   it('honors list-boundary reads, item picks, and pluck rewrapping', () => {
@@ -517,8 +683,9 @@ describe('tracePiiFlow', () => {
       reason: "pii-protect 'fields' is not a static tag array",
     });
 
+    // A `content` tag finds an address by its look; the one beside it has no tag.
     expect(finding(t, 'ai_content_only').verdict).toBe('pii_reaches_llm');
-    expect(pathsOf(finding(t, 'ai_content_only'))).toEqual(['email', 'note']);
+    expect(pathsOf(finding(t, 'ai_content_only'))).toEqual(['email']);
     expect(finding(t, 'ai_content_seeded').verdict).toBe('protected_alias');
   });
 
@@ -543,7 +710,7 @@ describe('tracePiiFlow', () => {
     });
 
     expect(uncoveredOf(finding(t, 'ai'))).toEqual([
-      { input_key: 'llm.data', path: 'restored', kinds: ['email'] },
+      { input_key: 'llm.data', path: 'restored', kinds: ['email', 'content'] },
       { input_key: 'llm.data', path: 'restored.email', kinds: ['email'] },
     ]);
   });
@@ -574,12 +741,13 @@ describe('tracePiiFlow', () => {
       `contacts.${PII_LIST_SEGMENT}.email`,
     ]);
     expect(uncoveredOf(finding(t, 'ai_mapping'))).toEqual([
-      { input_key: 'llm.data', path: '', kinds: ['email', 'name'] },
+      { input_key: 'llm.data', path: '', kinds: ['email', 'name', 'content'] },
     ]);
+    // The data itself, with nothing around it.
     expect(pathsOf(finding(t, 'ai_restored'))).toEqual([
-      'data.contact.email',
-      'data.contact.name',
-      `data.contacts.${PII_LIST_SEGMENT}.email`,
+      'contact.email',
+      'contact.name',
+      `contacts.${PII_LIST_SEGMENT}.email`,
     ]);
   });
 
@@ -696,7 +864,7 @@ describe('tracePiiFlow', () => {
     expect(finding(t, 'ai_none').legacy_content).toEqual([]);
   });
 
-  it('applies llm.pii_fields only to exact contracted llm.data paths', () => {
+  it('llm.pii_fields hides its place in llm.data and what is under it, of the functions that take one', () => {
     const t = trace([
       { id: 'record', ingredient: 'record-source' },
       { id: 'contacts', ingredient: 'contact-list' },
@@ -738,7 +906,8 @@ describe('tracePiiFlow', () => {
     });
 
     expect(finding(t, 'ai_exact').verdict).toBe('protected_declared');
-    expect(finding(t, 'ai_root').verdict).toBe('pii_reaches_llm');
+    // An object where an address is declared is replaced whole (`[pii.unaliasable]`).
+    expect(finding(t, 'ai_root').verdict).toBe('protected_declared');
     expect(finding(t, 'ai_prompt').verdict).toBe('pii_reaches_llm');
     expect(finding(t, 'ai_batch').verdict).toBe('protected_declared');
     expect(finding(t, 'ai_batch').declared.batch).toBe(true);
@@ -811,8 +980,10 @@ describe('tracePiiFlow', () => {
       { step_id: 'opaque', reason: "transform 'future_transform' has no PII-flow rule" },
     ]);
     expect(finding(t, 'ai_opaque').verdict).toBe('pii_untraced');
+    // A loop gives a list, each entry with its `result` and the `item` it was at.
     expect(uncoveredOf(finding(t, 'ai_foreach'))).toEqual([
-      { input_key: 'llm.data', path: 'email', kinds: ['email'] },
+      { input_key: 'llm.data', path: '[].item.email', kinds: ['email'] },
+      { input_key: 'llm.data', path: '[].result.email', kinds: ['email'] },
     ]);
   });
 
@@ -870,8 +1041,10 @@ describe('tracePiiFlow', () => {
 
     const plan = deriveAutoPiiFieldInjections(t);
     expect(plan.injections).toEqual(expect.arrayContaining([
-      { step_id: 'ai_scalar', slug: 'ai-classify', fields: { email: 'email' } },
+      // A text with an address in it, which `content` finds by its look.
+      { step_id: 'ai_scalar', slug: 'ai-classify', fields: { email: 'content' } },
       { step_id: 'ai_batch_list', slug: 'ai-classify', fields: { x: 'email' } },
+      { step_id: 'ai_list_value', slug: 'ai-classify', fields: { [PII_LIST_SEGMENT]: 'email' } },
       // D-316 amendment (owner ruling 2026-10-05): a content-only finding is
       // injected too — on a server a `content` tag hides the known contacts
       // and every email in the text, so it is no longer decorative.
@@ -880,10 +1053,34 @@ describe('tracePiiFlow', () => {
     expect(plan.gaps).toEqual(expect.arrayContaining([
       { step_id: 'ai_prompt', slug: 'ai-prompt', reason: 'slug_not_contracted' },
       { step_id: 'ai_whole', slug: 'ai-classify', reason: 'unstructured_payload' },
-      { step_id: 'ai_list_value', slug: 'ai-classify', reason: 'list_crossing' },
       { step_id: 'ai_opaque', slug: 'ai-classify', reason: 'untraced' },
     ]));
     expect(plan.gaps.map((g) => g.step_id)).not.toContain('ai_content');
+  });
+
+  it.each(['First name', 'Größe', 'from/to', 'a:b', 'who?', 'E-Mail'])('a column called %s is followed like any other', (column) => {
+    const rows = { 'sheet-source': { [`rows.[].${column}`]: ['name'] } } as Record<string, PiiPathProfile>;
+    const steps = (data: unknown, map: unknown = `{{item.${column}}}`) => [{ id: 'sheet', ingredient: 'sheet-source' },
+      { id: 'list', transform: 'map', array: '{{step.sheet.rows}}', expression: map },
+      { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': data } }];
+    for (const data of [`{{step.sheet.rows.0.${column}}}`, `Write to {{ step.sheet.rows.0.${column} }}.`, '{{step.list}}']) {
+      expect(uncoveredOf(finding(trace(steps(data), rows), 'ai')).flatMap(({ kinds }) => kinds), data).toEqual(data.startsWith('Write') ? ['name', 'content'] : ['name']);
+    }
+    expect(finding(trace(steps(`{{step.sheet.rows.0.${column} too}}`, '{{item.other}}'), rows), 'ai').verdict).toBe('clean');
+  });
+
+  it('{{step}} is everything the steps before it gave, each part hidden under its own name', () => {
+    const steps = (data: unknown) => [{ id: 'contact', ingredient: 'contact-source' }, { id: 'ai', ingredient: 'ai-classify', input: { 'llm.data': data } },
+      { id: 'later', ingredient: 'contact-source' }];
+    const profiles = { 'contact-source': { email: ['email'], 'card.full': ['name'] } } as Record<string, PiiPathProfile>;
+    for (const all of ['{{step}}', '{{ step }}', '{{step.}}']) {
+      const t = trace(steps(all), profiles);
+      expect(pathsOf(finding(t, 'ai')), all).toEqual(['contact.card.full', 'contact.email']);
+      expect(deriveAutoPiiFieldInjections(t).injections, all)
+        .toEqual([{ step_id: 'ai', slug: 'ai-classify', fields: { 'contact.email': 'email', 'contact.card.full': 'name' } }]);
+      expect(pathsOf(finding(trace(steps({ known: all }), profiles), 'ai')), all).toEqual(['known.contact.card.full', 'known.contact.email']);
+    }
+    expect(finding(trace(steps('{{config}}'), profiles), 'ai').verdict).toBe('clean');
   });
 
   it('de-aliases taint on ai output echo into a later ai step', () => {
@@ -903,7 +1100,7 @@ describe('tracePiiFlow', () => {
 
     expect(finding(t, 'first_ai').verdict).toBe('protected_alias');
     expect(uncoveredOf(finding(t, 'second_ai'))).toEqual([
-      { input_key: 'llm.data', path: '', kinds: ['email'] },
+      { input_key: 'llm.data', path: '', kinds: ['email', 'content'] },
     ]);
   });
 });

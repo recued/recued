@@ -57,6 +57,7 @@ import type { MailCollection } from '../collections/mail/mail-collection.js';
 import { normalizeRfcMessageId } from '../collections/mail/provider.js';
 import { messengerInstallOfferLines } from '../install-offers/messenger-lines.js';
 import { messengerReplyDraftLine } from '../chat-reply-draft-messenger-line.js';
+import { answerOutsideApp } from '../chat-answer-outside-app.js';
 import { PUSH_GRACE_MS, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import type { ChatStore } from '../storage/chat-store.js';
@@ -278,9 +279,11 @@ export const mailChatAnswerBody = (
     : names.length === files.length
       ? `\n\n(In Recued with this answer: ${names.join(', ')}.)`
       : `\n\n(${files.length === 1 ? 'A file comes' : `${files.length} files come`} with this answer. Open the conversation in Recued to see ${files.length === 1 ? 'it' : 'them'}.)`;
-  const text = message.content.trim();
-  if (text.length === 0 && files.length === 0) return '';
   const draft = chatMailReplyDraftOf(message.mail_reply_draft);
+  // Its sources and the app's other links as words: an email opens no address of the app's (D-419). A reply draft goes as
+  // it is, the text that is saved.
+  const text = (draft !== undefined ? message.content : answerOutsideApp(message.content)).trim();
+  if (text.length === 0 && files.length === 0) return '';
   const draftLine = message.session_id === undefined ? ''
     // D-410 slice 3 — one worker per thread: an AI automation works this email's conversation, so no draft is offered.
     : draft !== undefined && replyDraftThreadHeld?.({ slug: draft.slug, record_id: draft.record_id }) === true

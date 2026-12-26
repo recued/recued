@@ -182,8 +182,8 @@ test('desktop New Booking shows both time fields and saves once into the chosen 
     const editor = page.getByRole('dialog', { name: 'New Booking', exact: true });
     const source = editor.getByRole('combobox', { name: 'Source', exact: true });
     const bookingTitle = editor.getByRole('textbox', { name: 'Title', exact: true });
-    const start = editor.getByLabel('Slot start at', { exact: true });
-    const end = editor.getByLabel('Slot end at', { exact: true });
+    const start = editor.getByLabel('Starts', { exact: true });
+    const end = editor.getByLabel('Ends', { exact: true });
     const save = editor.getByRole('button', { name: 'Save', exact: true });
     const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
     await open.press('Enter');
@@ -230,8 +230,8 @@ test('desktop booking times fit on open and a reschedule keeps the selected book
     await row.click();
     const edit = reader(page).getByRole('button', { name: 'Edit / reschedule', exact: true });
     const editor = page.getByRole('dialog', { name: 'Edit Booking', exact: true });
-    const start = editor.getByLabel('Slot start at', { exact: true });
-    const end = editor.getByLabel('Slot end at', { exact: true });
+    const start = editor.getByLabel('Starts', { exact: true });
+    const end = editor.getByLabel('Ends', { exact: true });
     const save = editor.getByRole('button', { name: 'Save', exact: true });
     const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
     await edit.click();

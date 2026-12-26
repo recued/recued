@@ -22,7 +22,7 @@ import {
   type ChatMessage,
 } from '@recued/contracts';
 
-import { runNeedStep, type ProgramSwitchSet } from '../shell/run-needs-offer.js';
+import { runNeedStep, switchedOnWords, type ProgramSwitchSet } from '../shell/run-needs-offer.js';
 import { serializeShellRoute } from '../shell/route.js';
 import {
   buildChatHintErrorLine,
@@ -143,8 +143,9 @@ export const chatFixRows = (
         ? {
             action: {
               text: 'Turn it on',
-              run: () => can.program({ ingredient_id: need.ingredient_id, operation_id: need.operation_id }),
-              done: `${need.label !== undefined ? `${need.label}'s program` : 'The program'} is on now.`,
+              run: () => can.program({ ingredient_id: need.ingredient_id, operation_id: need.operation_id,
+                ...(need.entry_keys !== undefined ? { entry_keys: need.entry_keys } : {}) }),
+              done: switchedOnWords(need),
             },
           }
         : {}),

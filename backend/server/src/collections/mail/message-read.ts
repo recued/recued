@@ -8,6 +8,7 @@ import type { BlobStore } from '../../storage/blob-store.js';
 import type { MailCollection } from './mail-collection.js';
 import { readMailMessageState } from './message-state.js';
 import { mailConversationThreadId } from './conversation-read.js';
+import { mailSenderName } from './provider.js';
 
 export interface MailMessageReadDeps {
   getCollection(slug: string): (Pick<MailCollection, 'get' | 'accountEmail'> & Partial<Pick<MailCollection, 'findReplyOriginal'>> & {
@@ -22,6 +23,23 @@ export interface MailMessageReadDeps {
 
 /** D-188 — why a paused server shows the stored copy without Reply or Forward. */
 export const MAIL_REPLY_PAUSED_REASON = 'The server is paused. Resume it to reply or forward.';
+
+/** D-348 slice 1 — why Forward (and Reply) is unavailable, by name. The owner reads the words;
+ *  a recipe's forward (`mail-recipe-reads.ts`) reads the name, to tell a refusal about this email
+ *  or a pause (that forward does not go; an automation keeps running) from one about its mailbox
+ *  (an automation stops, or retries a check that did not answer). */
+export const MAIL_MESSAGE_UNAVAILABLE = {
+  paused: MAIL_REPLY_PAUSED_REASON,
+  sending_off: 'Sending is unavailable for this mailbox. Enable sending in Connections to reply or forward.',
+  sending_unchecked: 'Sending could not be checked. Refresh this email to try again.',
+  cannot_verify: 'This mailbox cannot verify the original email.',
+  original_unverified: 'The original email could not be verified. Refresh Mail before replying or forwarding.',
+  mailbox_changed: 'This mailbox changed. Refresh Mail before replying or forwarding.',
+  unchecked: 'Email details could not be checked. Refresh this email to try again.',
+  too_long: 'Forward requires the full email text. This long email is only partially loaded.',
+  undated: 'This email’s original timestamp could not be verified.',
+} as const;
+const why = MAIL_MESSAGE_UNAVAILABLE;
 
 const strings = (value: unknown): string[] => Array.isArray(value)
   ? value.filter((item): item is string => typeof item === 'string') : [];
@@ -66,7 +84,9 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
   assertScope();
   const hot = record.hot_fields;
   const snapshot: MailMessageSnapshot = {
-    slug: input.slug, record_id: input.record_id, from: text(hot.from), to: strings(hot.to), cc: strings(hot.cc), subject: text(hot.subject),
+    slug: input.slug, record_id: input.record_id, from: text(hot.from),
+    ...(typeof hot.sender_name === 'string' ? { sender_name: hot.sender_name } : {}),
+    to: strings(hot.to), cc: strings(hot.cc), subject: text(hot.subject),
     received_at: record.received_at,
     body: null, body_truncated: false, read: 'stored', reply: null, forward: null,
     ...(reminderMailReference(input.slug, record, incarnation) ? { reminder_ref: reminderMailReference(input.slug, record, incarnation) } : {}),
@@ -96,21 +116,21 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
   };
   // D-188 — the emergency stop: nothing reaches the mailbox. The owner still reads what this
   // server holds; replying and forwarding verify the original at the mailbox first, so they wait.
-  if (deps.isPaused?.() === true) return unavailable(MAIL_REPLY_PAUSED_REASON);
+  if (deps.isPaused?.() === true) return unavailable(why.paused);
   const canSend = async (): Promise<boolean> => {
     const listed = await deps.listMailInstances();
     return listed.instances.some(row => row.slug === input.slug && row.send_capable && row.auth_state === 'healthy');
   };
   try {
-    if (!await canSend()) return unavailable('Sending is unavailable for this mailbox. Enable sending in Connections to reply or forward.');
-  } catch { return unavailable('Sending could not be checked. Refresh this email to try again.'); }
+    if (!await canSend()) return unavailable(why.sending_off);
+  } catch { return unavailable(why.sending_unchecked); }
   const fetch = collection.provider.fetchMessage;
-  if (!fetch) return unavailable('This mailbox cannot verify the original email.');
+  if (!fetch) return unavailable(why.cannot_verify);
   try {
     const message = checkedState.message === undefined ? await fetch.call(collection.provider, sourceId) : checkedState.message;
     const messageId = rfcId(message?.rfc_message_id);
     if (!message || message.source_id !== sourceId || storedId !== null && storedId !== messageId) {
-      return unavailable('The original email could not be verified. Refresh Mail before replying or forwarding.');
+      return unavailable(why.original_unverified);
     }
     // Forwarding does not need a Reply-To address, an inbound direction, or
     // RFC thread headers. Those checks govern Reply independently.
@@ -139,16 +159,18 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
     if (deps.getCollection(input.slug) !== collection || !current || current.source_id !== sourceId
       || current.hot_fields.rfc_message_id !== storedRfcId || !stillSending
       || collection.accountEmail !== mailboxAddress || deps.getIncarnation?.(input.slug) !== incarnation) {
-      return unavailable('This mailbox changed. Refresh Mail before replying or forwarding.');
+      return unavailable(why.mailbox_changed);
     }
     body = message.body_text;
     snapshot.from = message.from; snapshot.to = message.to; snapshot.cc = message.cc; snapshot.subject = message.subject;
+    const senderName = mailSenderName(message);
+    if (senderName === undefined) delete snapshot.sender_name; else snapshot.sender_name = senderName;
     snapshot.read = 'provider';
     snapshot.body_truncated = body.length > MAIL_DRAFT_SOURCE_MAX;
     snapshot.body = body.slice(0, MAIL_DRAFT_SOURCE_MAX);
     assertScope();
-    if (snapshot.body_truncated) snapshot.forward_unavailable_reason = 'Forward requires the full email text. This long email is only partially loaded.';
-    else if (!Number.isFinite(new Date(message.received_at).getTime())) snapshot.forward_unavailable_reason = 'This email’s original timestamp could not be verified.';
+    if (snapshot.body_truncated) snapshot.forward_unavailable_reason = why.too_long;
+    else if (!Number.isFinite(new Date(message.received_at).getTime())) snapshot.forward_unavailable_reason = why.undated;
     else snapshot.forward = {
       original_source_id: input.slug, mailbox_address: mailboxAddress,
       original_message: { from: message.from, to: [...message.to], cc: [...message.cc], subject: message.subject,
@@ -165,7 +187,7 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
     };
     return finish();
   } catch {
-    return unavailable('Email details could not be checked. Refresh this email to try again.');
+    return unavailable(why.unchecked);
   }
 };
 

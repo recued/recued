@@ -37,12 +37,12 @@ const textOf = (result: unknown): string =>
 describe('canonical op tools — listing', () => {
   it('lists one tool per (alias, verb) for the bound connections', async () => {
     const names = await listNames(depsWith());
-    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}contact.update`);
+    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}contact_update`);
     // ⚠ NOT `deal.search` — a Tier-1 `deal.search` already fans out wider, so the
     // canonical one is suppressed. CRUD is what this layer uniquely provides.
-    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}deal.update`);
+    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}deal_update`);
     // ⛔ The connection is an ARG, never part of the name.
-    expect(names.filter((n) => n.includes('contact.update'))).toHaveLength(1);
+    expect(names.filter((n) => n.includes('contact_update'))).toHaveLength(1);
     for (const n of names) expect(n).not.toMatch(/acme-corp|sf1/);
   });
 
@@ -63,8 +63,8 @@ describe('canonical op tools — listing', () => {
     const names = await listNames(depsWith({
       inboundTokenAuthorize: (t: string) => t !== `${CANONICAL_OP_TOOL_PREFIX}contact.update`,
     }));
-    expect(names).not.toContain(`${CANONICAL_OP_TOOL_PREFIX}contact.update`);
-    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}contact.read`);
+    expect(names).not.toContain(`${CANONICAL_OP_TOOL_PREFIX}contact_update`);
+    expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}contact_read`);
   });
 
   // 2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") — the
@@ -75,10 +75,10 @@ describe('canonical op tools — listing', () => {
       tools: Array<{ name: string; annotations?: Record<string, unknown> }>;
     };
     const byName = new Map(res.tools.map((t) => [t.name, t.annotations]));
-    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}contact.read`)).toEqual({
+    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}contact_read`)).toEqual({
       title: 'Read a contact in a connected app', readOnlyHint: true, destructiveHint: false,
     });
-    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}deal.delete`)).toEqual({
+    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}deal_delete`)).toEqual({
       title: 'Delete a deal in a connected app', readOnlyHint: false, destructiveHint: true,
     });
   });
@@ -103,6 +103,12 @@ describe('canonical op tools — dispatch', () => {
     expect(out).toContain('canonical op-step');
     expect(out).toContain("connection 'acme-corp'");
     expect(out).toContain('could not be resolved at dispatch');
+  });
+
+  it('reaches it by the name in an app\'s list too (D-418, R8)', async () => {
+    const answer = await _testing.dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: `${CANONICAL_OP_TOOL_PREFIX}contact_update`, arguments: { connection: 'acme-corp', args: { id: 'c-1' } } } }, depsWith() as never);
+    expect(textOf(answer!.result)).toContain('could not be resolved at dispatch');
   });
 
   it('⛔ refuses a call with no connection, and never defaults one', async () => {

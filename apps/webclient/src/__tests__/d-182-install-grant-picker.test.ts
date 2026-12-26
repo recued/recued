@@ -29,6 +29,7 @@ import {
   INSTALL_GRANT_SCOPE_OPTION_ATTR,
   installGrantModelFromManifest,
   installGrantModelFromMcpReviewRows,
+  mcpToolNamer,
   installGrantModelFromReviewFamilies,
   renderInstallGrantPicker,
 } from '../settings/install-grant-picker.js';
@@ -391,6 +392,17 @@ describe('D-228 — generated MCP review install grants', () => {
     ]);
   });
 
+  it('names each tool as the review beside the choice does, without the hash of its operation', () => {
+    const rows = [{ op: 'delete_docs_a1b2c3d4', tool: 'delete_docs', stored: { risk: 'write' as const, approval: 'ask' as const } }];
+    const text = collectText(renderInstallGrantPicker({
+      document: makeFakeDocument() as unknown as Document, model: installGrantModelFromMcpReviewRows(rows)!, access: 'read',
+      audience: { owner: true, all_customers: false, all_other_contracts: true }, nameOf: mcpToolNamer(rows),
+      onAccess: () => {}, onAudience: () => {},
+    }) as unknown as FakeElement);
+    expect(text).toContain('Adds: delete_docs');
+    expect(text).not.toContain('a1b2c3d4');
+  });
+
   it('returns no consent model when the healthy server publishes no tools', () => {
     expect(installGrantModelFromMcpReviewRows([])).toBeNull();
   });
@@ -609,6 +621,20 @@ describe('D-182 §7.1 (5b.2) — renderInstallGrantPicker', () => {
     expect(text).toContain('invoice.create');
     expect(text).toContain('invoice.delete');
   });
+
+  it('D-418 — "Read only", which starts chosen, says when it allows none of the Pack\'s actions', () => {
+    const shown = (read: string[]): string => collectText(renderInstallGrantPicker({
+      document: makeFakeDocument() as unknown as Document,
+      model: { ...model, grantsByAccess: { ...model.grantsByAccess, read } },
+      access: 'read',
+      scope: 'owner',
+      onAccess: () => {},
+      onScope: () => {},
+    }) as unknown as FakeElement);
+    const words = 'Every action of this Pack counts as a change, so this allows none of them.';
+    expect(shown([])).toContain(words);
+    expect(shown(['invoice.search'])).not.toContain(words);
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════
@@ -713,7 +739,7 @@ describe('D-346 follow-up — the Access choice shows where it decides something
   it('a Pack with recipes keeps the choice for the owner alone, saying what it decides for them', () => {
     const node = render(installGrantModelFromManifest(compositionPack('http', [op('invoice.create', 'write')]))!, ownerOnly);
     expect(findAllByAttr(node, INSTALL_GRANT_ACCESS_OPTION_ATTR).length).toBeGreaterThan(0);
-    expect(textOf(node)).toContain('for you, it decides which of this Pack’s workflows you can use');
+    expect(textOf(node)).toContain('for you, it decides which of this Pack’s Recipes your own AI can use');
   });
 });
 

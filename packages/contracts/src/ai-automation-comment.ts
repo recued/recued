@@ -100,6 +100,16 @@ export interface CommentRead {
   readonly published_at: number;
 }
 
+/** The most of a video's title a comment's case keeps (YouTube's own most is 100 characters). */
+export const COMMENT_VIDEO_TITLE_MAX = 200;
+
+/** A video's title, on one line, as a comment's case keeps it; undefined when there is none. */
+export const commentVideoTitleOf = (value: unknown): string | undefined => {
+  // eslint-disable-next-line no-control-regex
+  const title = typeof value === 'string' ? value.replace(/[\s\u0000-\u001f\u007f]+/gu, ' ').trim().slice(0, COMMENT_VIDEO_TITLE_MAX).trim() : '';
+  return title === '' ? undefined : title;
+};
+
 /** What one read of a thread says: its top comment and its replies, and whether a reply can go under it (YouTube says
  *  so per viewer: `canReply`). A list of threads holds at most 5 of each one's replies, so the host reads a thread's
  *  replies whole before it steps its case (part 2). */
@@ -189,21 +199,52 @@ export const AI_AUTOMATION_COMMENT_NOTICE_TITLE = 'AI automation: a comment need
 /** The most of a comment's words its notice quotes. */
 export const AI_AUTOMATION_COMMENT_NOTICE_QUOTE = 280;
 
+/** What a notice about a comment tells the owner of it: its words, and the video it stands under, by its title, where
+ *  that was read ("Can I freeze it?" does not say what). */
+export interface CommentNoticeOf {
+  readonly text: string;
+  readonly video_title?: string;
+  readonly discord?: boolean;
+}
+
+const noticeWords = (text: string): string => {
+  const words = text.replace(/\s+/gu, ' ').trim();
+  return words.length > AI_AUTOMATION_COMMENT_NOTICE_QUOTE
+    ? `${words.slice(0, AI_AUTOMATION_COMMENT_NOTICE_QUOTE - 1).trimEnd()}…` : words;
+};
+
+const whichComment = (of: CommentNoticeOf): string => of.discord ? 'A Discord message'
+  : `A comment under your video${of.video_title === undefined ? '' : ` “${of.video_title}”`}`;
+
 /** D-410 slice 12g, its second part — the notice a comment's case sends the owner once, when it becomes Critical: the
  *  comment's words (their first 280 characters, on one line) and why: its automation rated it Critical, or could not
  *  rate it, which is Critical (§2). */
-export const aiAutomationCommentNotice = (input: { readonly text: string; readonly unrated: boolean; readonly discord?: boolean }): {
+export const aiAutomationCommentNotice = (input: CommentNoticeOf & { readonly unrated: boolean }): {
   readonly title: string; readonly text: string;
-} => {
-  const words = input.text.replace(/\s+/gu, ' ').trim();
-  const quoted = words.length > AI_AUTOMATION_COMMENT_NOTICE_QUOTE
-    ? `${words.slice(0, AI_AUTOMATION_COMMENT_NOTICE_QUOTE - 1).trimEnd()}…` : words;
-  return {
-    title: input.discord ? 'AI automation: a Discord message needs you' : AI_AUTOMATION_COMMENT_NOTICE_TITLE,
-    text: `${input.discord ? 'A Discord message' : 'A comment under your video'} needs you: “${quoted}” ${input.unrated
-      ? 'It could not be rated, so it is Critical.' : 'The automation rated it Critical.'}`,
-  };
-};
+} => ({
+  title: input.discord ? 'AI automation: a Discord message needs you' : AI_AUTOMATION_COMMENT_NOTICE_TITLE,
+  text: `${whichComment(input)} needs you: “${noticeWords(input.text)}” ${input.unrated
+    ? 'It could not be rated, so it is Critical.' : 'The automation rated it Critical.'}`,
+});
+
+/** 2026-12-24 — the notice for a comment that needs an answer and got none: its automation's turn is over, no reply was
+ *  posted and none waits for the owner's yes (their notes do not say, most often). Before, only its Chat said so, and a
+ *  question the notes do not answer was left alone without a word to the owner's phone. 2026-12-25 — `not_started`: its
+ *  turn never began, so no chat says why. That stood in the server's log alone. */
+export const aiAutomationCommentOpenNotice = (input: CommentNoticeOf & { readonly not_started?: boolean }): {
+  readonly title: string; readonly text: string;
+} => ({
+  title: input.discord ? 'AI automation: a Discord message has no reply' : 'AI automation: a comment has no reply',
+  text: `${whichComment(input)} has no reply: “${noticeWords(input.text)}” ${input.not_started === true
+    ? 'Recued could not start work on it, so it is yours to answer.'
+    : 'The automation wrote none, so it is yours to answer. Its chat says why.'}`,
+});
+
+/** 2026-12-24 — the title of a comment's case's Chat, in the owner's own words: their video's title, where it was read
+ *  before the Chat was made. Never the commenter's name or words (ruling 35). Without it every such Chat had one name. */
+export const aiAutomationCommentChatTitle = (of: { readonly video_title?: string; readonly discord?: unknown }): string =>
+  of.discord !== undefined ? 'A message on Discord'
+    : of.video_title === undefined ? 'A comment under your video' : `A comment under “${of.video_title}”`;
 
 /** A mark as a case keeps it, read back; null when it is not one. */
 export const commentReadMarkOf = (value: unknown): CommentReadMark | null => {

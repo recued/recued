@@ -5,7 +5,7 @@
  *  that run in Logs, and Close, which ends it until its record's next change starts it again. Below them, the owner's
  *  setting: how long a workflow whose steps all went through stays quiet before it shows here. One a refusal, a failure
  *  or an approval nobody answered left shows at once. Pure markup from the page's state. */
-import type { StalledWorkflow } from '@recued/contracts';
+import { stallReasonWords, type StalledWorkflow } from '@recued/contracts';
 import { e, formatClientDateTime } from '@recued/ui-shared';
 
 import { serializeLogsRunAddress, serializeShellRoute } from '../shell/route.js';
@@ -56,19 +56,7 @@ export const stalledRecordWords = (workflow: Pick<StalledWorkflow, 'record' | 't
 
 /** Why it stalled, in the owner's words: the exit of the step that left it so, and when. */
 export const stalledReasonWords = (stall: StalledWorkflow['stall'], recipe: string, when: string): string =>
-  capital(reasonOf(stall, recipe, when));
-const reasonOf = (stall: StalledWorkflow['stall'], recipe: string, when: string): string => {
-  switch (stall.reason) {
-    case 'refused_by_owner': return `You declined ${recipe} on ${when}`;
-    case 'refused_by_colleague': return `A colleague said no to ${recipe} on ${when}`;
-    case 'refused_by_check': return `One of your checks refused ${recipe} on ${when}`;
-    case 'nobody_answered': return `Nobody answered in time for ${recipe} on ${when}`;
-    case 'failed': return `${recipe} failed on ${when}`;
-    case 'replaced': return `A newer version replaced ${recipe} on ${when}`;
-    case 'done': return `Nothing since ${recipe} on ${when}`;
-    default: return `Stopped after ${recipe} on ${when}`;
-  }
-};
+  capital(`${stallReasonWords(stall.reason, recipe)} on ${when}`);
 
 const when = (at: number): string => formatClientDateTime(at, { includeSeconds: false });
 

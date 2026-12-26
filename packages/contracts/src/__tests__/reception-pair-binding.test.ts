@@ -261,7 +261,7 @@ describe('reception pair binding (D-207 3d·6d split of the D-200 pair contracts
     expect(paidDocumentDirectCheckoutSellerAssociation(v1Recipe)).toBeNull();
   });
 
-  it('requires later form-response promotion, a required email, and JSON-clean snapshots', () => {
+  it('requires later form-response promotion and JSON-clean snapshots', () => {
     const config = formConfig();
     expect(receptionPairBinding({
       form_config: {
@@ -270,14 +270,6 @@ describe('reception pair binding (D-207 3d·6d split of the D-200 pair contracts
           ...config.submission_processing_rule,
           target_kind: 'task',
         },
-      },
-      recipe: recipe(),
-      seller_offer_id: null,
-    })).toBeNull();
-    expect(receptionPairBinding({
-      form_config: {
-        ...config,
-        required_visitor_fields: { email: 'optional' },
       },
       recipe: recipe(),
       seller_offer_id: null,
@@ -295,6 +287,26 @@ describe('reception pair binding (D-207 3d·6d split of the D-200 pair contracts
       recipe: { ...recipe(), recipe_id: 'Invalid Recipe' },
       seller_offer_id: null,
     })).toBeNull();
+  });
+
+  it('requires the visitor\'s email of a form that sells, and only of one that sells', () => {
+    const withoutEmail: IntakeFormConfig = { ...formConfig(), required_visitor_fields: { email: 'optional' } };
+    const selling = { ...recipe(), variables: { seller_offer_id: 'offer-1' } };
+    // ⛔ A recipe that sells declares the setting before the owner has chosen an offer, so the email is asked for then too.
+    const sellingOnceAnOfferIsChosen = { ...recipe(), variables: { seller_offer_id: '' } };
+    const joined = (form_config: IntakeFormConfig, joinedRecipe: RecipeDefinition, seller_offer_id: string | null) =>
+      receptionPairBinding({ form_config, recipe: joinedRecipe, seller_offer_id });
+
+    expect(joined(withoutEmail, selling, 'offer-1')).toBeNull();
+    expect(joined(withoutEmail, selling, null)).toBeNull();
+    expect(joined(withoutEmail, sellingOnceAnOfferIsChosen, null)).toBeNull();
+    // An offer named by the pair itself counts, whatever the recipe declares.
+    expect(joined(withoutEmail, recipe(), 'offer-1')).toBeNull();
+    // The same recipes are joined once the form requires it, so it was the email that refused them.
+    expect(joined(formConfig(), selling, 'offer-1')).not.toBeNull();
+    expect(joined(formConfig(), sellingOnceAnOfferIsChosen, null)).not.toBeNull();
+    // D-207 § 6.1a — a queue number needs no address to send it to.
+    expect(joined(withoutEmail, recipe(), null)).toMatchObject({ recipe_id: 'research-brief-checkout', recipe_version: 3 });
   });
 
   it('fails closed on malformed builder inputs and ambiguous snapshot bytes', () => {

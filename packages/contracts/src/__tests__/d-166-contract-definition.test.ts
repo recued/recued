@@ -289,6 +289,8 @@ describe('D-166 contract_definition schema substrate', () => {
         // D-327 — an agreement that is its key's whole authority.
         'key_authority',
         'read_spheres',
+        // D-423 — what the app is told below an email that signs in.
+        'sign_in_mail',
         // D-187 §6 (step 7) — the level-1 door-type axis.
         'door_types',
         // D-209 #1 — the derived door's authored stage-trust ceiling.
@@ -371,6 +373,7 @@ describe('D-166 contract_definition schema substrate', () => {
         entity_scope: 'string?',
         approved_action_ref: 'string?',
         scoped_source: 'enum:forwarded_item_sender?',
+        sign_in_mail: 'enum:ask_first|may_use?',
       },
       required: ['contract_id', 'minted_at', 'minted_by', 'display_name', 'scope'],
     });

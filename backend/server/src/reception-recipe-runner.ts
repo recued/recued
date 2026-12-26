@@ -44,6 +44,7 @@ import {
   buildReceptionOrderContext,
   contractPermitsDoorType,
   isContractActive,
+  RECEPTION_SELLER_OFFER_CONFIG_KEY,
   type ContractSnapshot,
   type ExecutionSource,
   type RecipeDefinition,
@@ -89,7 +90,7 @@ import {
  *  `confirm-payment`. Proving the two agree would require the form itself to be RENDERED
  *  from the offer — a real architecture, and not this slice. A mislabelled form shows the
  *  visitor a price the checkout then corrects. It can never charge one. */
-export const RECEPTION_SELLER_OFFER_CONFIG_KEY = 'seller_offer_id' as const;
+export { RECEPTION_SELLER_OFFER_CONFIG_KEY };
 
 /** Why a selling form could not start a buyer's payment, when the owner can fix it. The
  *  owner's notice (`reception-turned-away-notice.ts`) says which of these it was and where
@@ -506,6 +507,10 @@ export const createReceptionRecipeRunner = (
           recipe_id: pair.binding.recipe_id,
           context: {
             reception_submission: input.submission,
+            // Which submission this is and which form took it, both the server's own. The
+            // reference is the one on the visitor's receipt, so a record written now is the one
+            // their "Check request status" page finds (`reception_lookup.record.reference_id`).
+            reception_record: { reference_id: input.submission_id, endpoint_id: input.endpoint_id },
             // Absent when the pair sells nothing — §4.4: an order exists iff there is an
             // offer. A plain intake recipe sees exactly what it saw before.
             ...(order.context === null ? {} : { reception_order: order.context }),

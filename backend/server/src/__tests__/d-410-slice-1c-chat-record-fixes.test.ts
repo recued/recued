@@ -71,11 +71,11 @@ describe('a direct call refused at its record', () => {
 describe('a recipe run in chat', () => {
   const resp = (over: Partial<ExecuteResponse>): ExecuteResponse => ({ recipe_id: 'r1', success: true, errors: [], ...over }) as ExecuteResponse;
 
-  it('that went through with items refused offers each record, and only those, beside what the model reads', () => {
+  it('that went through with items refused offers what they needed, each record and each switch, beside what the model reads', () => {
     const result = wrapRecipeRunResult(resp({ success: true, run_needs: [RECORD_NEED, SWITCH_NEED] }));
-    expect(result).toMatchObject({ ok: true, fixes: [{ kind: 'run_need', need: RECORD_NEED }] });
+    expect(result).toMatchObject({ ok: true, fixes: [{ kind: 'run_need', need: RECORD_NEED }, { kind: 'run_need', need: SWITCH_NEED }] });
     expect(JSON.stringify((result as { result: unknown }).result)).not.toContain('d410-invoices');
-    expect(underTheAnswer(result)).toEqual([{ kind: 'run_need', need: RECORD_NEED }]);
+    expect(underTheAnswer(result)).toEqual([{ kind: 'run_need', need: RECORD_NEED }, { kind: 'run_need', need: SWITCH_NEED }]);
   });
 
   it('that went through with nothing refused reads as it always did; a failed one still offers every need', () => {

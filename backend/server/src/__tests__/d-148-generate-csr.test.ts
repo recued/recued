@@ -542,8 +542,9 @@ describe('generateCsr — integration with createAcmeDomainRenewer', () => {
     const chains = new Map<string, TLSDomainCertChain>([
       [chain.domain, chain],
     ]);
-    const store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload'> = {
+    const store: Pick<SqliteTlsDomainStore, 'lookup' | 'upload' | 'prepare'> = {
       lookup: (domain: string) => chains.get(domain) ?? null,
+      prepare: async () => undefined,
       upload: async (args): Promise<TLSDomainUploadResult> => {
         chains.set(args.domain, {
           domain: args.domain,

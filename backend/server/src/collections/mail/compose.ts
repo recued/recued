@@ -263,6 +263,7 @@ const buildImapConfig = (
     username: String(cfg.username ?? ''),
     password,
     folders: Array.isArray(cfg.folders) ? (cfg.folders as string[]) : ['INBOX'],
+    ...(cfg.sent_mail === true ? { sent_mail: true } : {}),
     ...(smtp ? { smtp } : {}),
   };
 };
@@ -281,6 +282,7 @@ export const buildMailCollectionConfig = (
     // D-413 slice 3 — where the mailbox's history starts, when it was enrolled with one.
     ...(cfg.history_from === 'all' || (typeof cfg.history_from === 'number' && cfg.history_from > 0)
       ? { history_from: cfg.history_from } : {}),
+    ...(typeof cfg.sent_mail_since === 'number' && cfg.sent_mail_since > 0 ? { sent_mail_since: cfg.sent_mail_since } : {}),
   };
 };
 
@@ -440,6 +442,7 @@ export const composeMailStack = (
         ...(Array.isArray(cfg.folder_filter)
           ? { folder_filter: cfg.folder_filter as string[] }
           : {}),
+        ...(cfg.sent_mail === true ? { sent_mail: true } : {}),
         granted_scopes: cachedScopes ?? [],
       });
       return createGraphProvider({
@@ -679,6 +682,7 @@ export const composeMailStack = (
     draftCapable: (slug) => live.get(slug)?.draftCapable,
     mailboxAccessVerified: (slug) => live.get(slug)?.mailboxAccessVerified,
     firstRead: (slug) => live.get(slug)?.firstRead(),
+    sentMail: (slug) => live.get(slug)?.sentMail,
     setFirstReadPaused: async (slug, paused) => {
       const mailbox = live.get(slug);
       if (!mailbox) return false;

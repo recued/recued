@@ -35,6 +35,7 @@ import type { RefPickerSearchCaller } from '../ref-picker/types.js';
 import type { ConnectionLineSlot } from '../connection-lines.js';
 import type { RecordRefVariableSearch } from '../record-ref-variable.js';
 import type { MailboxVariableCallers } from '../mailbox-variable.js';
+import type { ProjectVariableCallers } from '../project-variable.js';
 
 /** Which tab the modal opens on. A manual recipe's `[Run]` opens `run`;
  *  its `[Schedule]` opens `schedule`; R21's Automation "Add" opens
@@ -202,17 +203,22 @@ export interface RunModalState {
   executing: boolean;
   /** Last run error, surfaced in the result block. */
   run_error: string | null;
+  /** What the form still asked for as Run was pressed (a number box left empty, a cell of a table to fill). It is
+   *  shown beside Run, not as a result, while `run_error` is still that text. */
+  run_ask?: string;
   /** D-321 P2 — what the host read from that error to offer instead (a pack to
    *  install, a connection to set up), with the error it was read from: it is
    *  shown only while `run_error` is still that error, so a later problem never
    *  sits under an older one's links. */
   run_next_step: { readonly error: string; readonly step: RunModalNextStep } | null;
-  /** D-321 P2 / C2 — what the host read from a run that returned errors (a
-   *  program to install, a connection to set up or reconnect), with the result
-   *  it was read from: shown under that result's reason only. */
+  /** D-321 P2 / C2 — what the host read from a run that returned errors, or went
+   *  on past items that failed (a program to install or turn on, a connection to
+   *  set up or reconnect), with the result it was read from: shown under that
+   *  result's outcome only. */
   result_next_step: { readonly result: ServerExecuteResponse; readonly step: RunModalNextStep } | null;
   /** D-321 C2 — what the host found, as the dialog opened, that would stop a run
-   *  (a program missing on the server), shown above Run. Null when nothing does. */
+   *  (a program missing on the server), shown above Run. Null when nothing does,
+   *  and once a run has said what it needed itself: one next step at a time. */
   before_run: RunModalNextStep | null;
   /** D-346 follow-up — where the shown next step's action stands: `idle` until its
    *  button is pressed, `running` while it works, then `done` or `failed` (with
@@ -342,13 +348,17 @@ export interface WireRunModalOptions {
   /** D-321 P2 — read a refused run's error for a next step to show in place of
    *  its message. Absent, or null for this error: the message, as before. */
   nextStepFor?: (err: unknown) => RunModalNextStep | null;
-  /** D-321 P2 / C2 — read a run that returned errors for a next step to show
-   *  under its reason. Absent, or null for this result: the reason alone. */
-  nextStepForResult?: (result: ServerExecuteResponse) => RunModalNextStep | null;
-  /** D-321 C2 — read once as the dialog opens: what would stop a run before it
-   *  starts, to say above Run. It does not hold Run: a run still reports its own
-   *  outcome. Absent, null, or a failed read: nothing is said. */
-  beforeRun?: () => Promise<RunModalNextStep | null>;
+  /** D-321 P2 / C2 — read a run that returned errors, or went on past items that
+   *  failed (`incompleteRunLabel`), for a next step to show under its outcome.
+   *  `config` is the settings it ran with. Absent, or null for this result: the
+   *  outcome alone. */
+  nextStepForResult?: (result: ServerExecuteResponse, config: Readonly<Record<string, unknown>>) => RunModalNextStep | null;
+  /** D-321 C2 — what would stop a run before it starts, to say above Run: read as
+   *  the dialog opens, with the settings it shows, and again once they have changed
+   *  (2026-12-24: the coding tool the owner chooses decides which program a run
+   *  needs). It does not hold Run: a run still reports its own outcome. Absent,
+   *  null, or a failed read: nothing is said. */
+  beforeRun?: (config: Readonly<Record<string, unknown>>) => Promise<RunModalNextStep | null>;
   /** D-200 — owner-file inventory search for `type:'file_ref'` variables.
    * Absent keeps a pasteable durable-ref input. */
   fileRefSearch?: RefPickerSearchCaller;
@@ -361,6 +371,10 @@ export interface WireRunModalOptions {
    *  the only one that fits a setting that must be set. Absent keeps a text
    *  box. */
   mailboxes?: MailboxVariableCallers;
+  /** The owner's projects, for the settings that hold one or several
+   *  (`ServerRecipeListEntry.project_settings`): chosen by title. Absent keeps
+   *  a text box for their ids. */
+  projects?: ProjectVariableCallers;
   /** `schedules.list` rpc. Absent → the Schedule tab shows a
    *  "not available" note (and the modal hides the Schedule tab unless
    *  it opened on it). */
@@ -395,6 +409,9 @@ export interface WireRunModalOptions {
   /** Fired after a successful run, so the host can route to the Log /
    *  surface the live-control bubble. */
   onRan?: (result: ServerExecuteResponse) => void;
+  /** The page behind the window shows the whole result: "View result" closes the window, then this leads the owner to
+   *  it there. Absent: the window's own line is all there is, and "View result" scrolls to it. */
+  onViewResult?: () => void;
 }
 
 /** Imperative handle returned by `wireRunModal`.

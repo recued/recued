@@ -3,8 +3,8 @@ import type {
   PurchaseComparisonRead, PurchaseComparisonTerms, PurchaseRequest, QuoteCompletionDeliverableSelection,
   SupplierQuote, SupplierQuoteTerms,
 } from '@recued/contracts';
-import { localDayAsDateOnly } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { customerDayText, exactAmountText, localDayAsDateOnly } from '@recued/contracts';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog, openExistingFilePicker, type ChatFileListCaller } from '../chat/existing-file-picker.js';
 import type { FilePreviewCallers } from '../files/file-preview.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -165,18 +165,18 @@ dialog[data-chat-file-picker][data-purchase-comparison] { width:min(820px,calc(1
     const { currency, needed_on } = comparison.terms;
     const late = !!offer.delivery_on && offer.delivery_on > needed_on;
     const expired = !!offer.valid_through && offer.valid_through < localDay(comparison.decision?.recorded_at);
-    const freight = offer.freight.kind === 'extra' ? ` · Freight ${e(offer.freight.amount)} ${e(currency)}`
+    const freight = offer.freight.kind === 'extra' ? ` · Freight ${e(exactAmountText(offer.freight.amount, currency))}`
       : offer.freight.kind === 'included' ? ' · Freight included or none' : ' · Freight unconfirmed';
     return {
       late, expired,
-      total: offer.delivered_total === null ? 'Unknown' : e(offer.delivered_total + ' ' + currency),
-      quoted: e(offer.quoted_total + ' ' + currency) + freight,
-      arrival: e(offer.delivery_on ?? 'Unconfirmed') + (late ? ' <span class="purchase-offer-warning">· After needed-by date</span>' : ''),
-      validity: e(offer.valid_through ?? 'Unconfirmed') + (expired ? ' <span class="purchase-offer-warning">· Expired</span>' : ''),
+      total: offer.delivered_total === null ? 'Unknown' : e(exactAmountText(offer.delivered_total, currency)),
+      quoted: e(exactAmountText(offer.quoted_total, currency)) + freight,
+      arrival: e(customerDayText(offer.delivery_on ?? 'Unconfirmed')) + (late ? ' <span class="purchase-offer-warning">· After needed-by date</span>' : ''),
+      validity: e(customerDayText(offer.valid_through ?? 'Unconfirmed')) + (expired ? ' <span class="purchase-offer-warning">· Expired</span>' : ''),
       scope: offer.scope === 'matches' ? 'Matches purchase scope'
         : offer.scope === 'different' ? `<strong>Different scope</strong> · ${e(offer.quoted_scope)}` : 'Unconfirmed',
       source: e(offer.quote.filename) + (offer.quote_available
-        ? ` · ${e(new Date(offer.quote.version_saved_at).toLocaleString())}` : ' · Unavailable'),
+        ? ` · ${e(formatClientDateTime(offer.quote.version_saved_at))}` : ' · Unavailable'),
     };
   };
   const sourceEmail = (offer: SupplierQuote) => offer.origin
@@ -274,7 +274,7 @@ dialog[data-chat-file-picker][data-purchase-comparison] { width:min(820px,calc(1
     } else if (mode === 'comparison' && selected) {
       const comparison = selected;
       body = `<h3 tabindex="-1">${e(comparison.terms.description)}</h3>
-        <p>Needed by ${e(comparison.terms.needed_on)} · ${e(comparison.terms.currency)}</p>
+        <p>Needed by ${e(customerDayText(comparison.terms.needed_on))} · ${e(comparison.terms.currency)}</p>
         ${comparison.decision ? `<p><strong>Purchase request created</strong>${comparison.decision.reason
           ? ' · ' + e(comparison.decision.reason) : ''}</p>` : ''}
         ${comparison.offers.length ? `<div class="purchase-comparison-offers">${renderOffers(comparison)}</div>`
@@ -315,9 +315,9 @@ dialog[data-chat-file-picker][data-purchase-comparison] { width:min(820px,calc(1
       body = `<h3 tabindex="-1">Use quote from ${e(offer.supplier)}</h3>
         <div class="purchase-choice"><div class="purchase-choice-summary">
           <p>${facts.total} · ${e(offer.quote.filename)}</p>
-          <p>Promised arrival ${e(offer.delivery_on ?? 'unconfirmed')} · Needed by ${e(selected.terms.needed_on)}
+          <p>Promised arrival ${e(customerDayText(offer.delivery_on ?? 'unconfirmed'))} · Needed by ${e(customerDayText(selected.terms.needed_on))}
             ${facts.late ? '<strong class="purchase-offer-warning">· After needed-by date</strong>' : ''}</p>
-          ${facts.expired ? `<p><strong class="purchase-offer-warning">Expired</strong> · Valid through ${e(offer.valid_through!)}</p>` : ''}
+          ${facts.expired ? `<p><strong class="purchase-offer-warning">Expired</strong> · Valid through ${e(customerDayText(offer.valid_through!))}</p>` : ''}
           ${offer.scope === 'different' ? `<p>${facts.scope}</p>` : ''}
         </div>` + form(`
         ${field('Approver email', 'approver_email', approver, 'required type="email" maxlength="254"')}

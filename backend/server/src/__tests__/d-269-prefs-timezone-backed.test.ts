@@ -94,7 +94,7 @@ describe('D-269 — and the supplier EXISTS, which is the half that was missing'
     // MENTIONS the thing it must pass, which catches a deleted supply and
     // nothing else. It cannot catch a wrong one. Kept because the alternative
     // here is no coverage at all — unlike the sweep wiring, which is now driven
-    // in `d-269-reminder-composition-drive.test.ts`. See D-269 REV 21.
+    // in `d-269-due-status-composition.test.ts`. See D-269 REV 21.
       expect(src).toContain('prefsTimezone:');
       expect(src).toContain('serverTimeZoneStore.read()');
     }

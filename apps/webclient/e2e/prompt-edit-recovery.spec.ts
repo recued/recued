@@ -36,10 +36,16 @@ test('keeps raw edited input through immediate refresh and saves only the origin
     await form(page).getByLabel('Repeat', { exact: true }).selectOption('custom');
     await form(page).getByLabel('Custom schedule (cron)', { exact: true }).fill('  30   10 * * 1-5  ');
     await form(page).getByLabel('Recurring timezone', { exact: true }).fill('Europe/Paris');
+    // Finish the choice before the suggestions can cover the notification checkbox.
+    await form(page).getByRole('option', { name: 'Europe/Paris', exact: true }).click();
     await expect(form(page).getByLabel('Model', { exact: true })).toBeVisible(); await form(page).getByLabel('Model', { exact: true }).selectOption('slot_2');
     await form(page).getByLabel('Notify me when it’s done', { exact: true }).check(); await refresh(page);
     expect((await stored(page))[0]?.original).toMatchObject({ schedule_id: saved.schedule_id, revision: saved.revision });
-    await resume(page); await ready(page); await expect(form(page).getByLabel('Request to run', { exact: true })).toHaveValue(request);
+    await resume(page); await ready(page);
+    page.once('dialog', dialog => dialog.dismiss());
+    await form(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(form(page).getByLabel('Request to run', { exact: true })).toHaveValue(request);
+    expect((await stored(page))[0]?.values.prompt).toBe(request);
     await expect(form(page).getByLabel('Custom schedule (cron)', { exact: true })).toHaveValue('  30   10 * * 1-5  ');
     await expect(form(page).getByLabel('Model', { exact: true })).toHaveValue('slot_2'); await expect(form(page).getByLabel('Notify me when it’s done', { exact: true })).toBeChecked();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -156,6 +162,7 @@ test('compares an interrupted update against later changes instead of declaring 
     await form(page).getByRole('button', { name: 'Check save', exact: true }).click(); await expect(comparison(page)).toBeVisible(); expect(f.updates).toHaveLength(1);
     await comparison(page).getByRole('combobox', { name: 'Request: which version?', exact: true }).selectOption('saved'); await comparison(page).getByRole('button', { name: 'Prepare draft', exact: true }).click(); await ready(page);
     await expect(form(page).getByLabel('Request to run', { exact: true })).toHaveValue('A later saved request.');
+    page.once('dialog', dialog => dialog.accept());
     await form(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(form(page)).toHaveCount(0); expect(await stored(page)).toEqual([]); expect(f.updates).toHaveLength(1);
   } finally { f.dispose(); }
 });
@@ -197,6 +204,7 @@ test('storage failure blocks Keep, dispatch and discard until the latest edits c
     await form(page).getByLabel('Request to run', { exact: true }).fill('Latest input must be preserved.'); await form(page).getByRole('button', { name: 'Keep draft for later', exact: true }).click();
     await expect(form(page).getByRole('alert')).toContainText('could not be confirmed');
     await form(page).getByRole('button', { name: 'Save changes', exact: true }).click(); await expect(form(page).getByRole('alert')).toContainText('save could not start'); expect(f.updates).toEqual([]);
+    page.once('dialog', dialog => dialog.accept());
     await form(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(form(page).getByRole('alert')).toContainText('could not be discarded');
     await page.evaluate(() => { delete document.documentElement.dataset.blockPromptWrite; }); await keep(page); expect((await stored(page))[0]?.values.prompt).toBe('Latest input must be preserved.');
   } finally { f.dispose(); }

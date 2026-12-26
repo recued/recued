@@ -327,6 +327,30 @@ describe('createFsWatcher — a folder the watch names alone', () => {
     await watcher.stop();
   });
 
+  /** What a save finds a folder in (`foldersInside`): one the owner made a moment ago holds no file yet. */
+  it('tells every folder there is now, an empty one too', async () => {
+    renameSync(outside('Projects'), join(h.root, 'Projects'));
+    mkdirSync(join(h.root, 'Empty'));
+    mkdirSync(join(h.root, 'Logs.log'));
+    const { watcher, events, report } = await start();
+    const folders = () => sorted(watcher.folders());
+    expect(folders()).toEqual(['Empty', 'Projects', 'Projects/sub']);
+    mkdirSync(join(h.root, 'Statements'));
+    report('Statements');
+    await vi.waitFor(() => expect(folders()).toEqual(['Empty', 'Projects', 'Projects/sub', 'Statements']));
+    renameSync(join(h.root, 'Projects'), join(h.root, '..', 'Away'));
+    report('Projects');
+    await vi.waitFor(() => expect(events).toContain('remove:Projects'));
+    expect(folders()).toEqual(['Empty', 'Statements']);
+    // One that went, and one made, while the watch missed it: the walk it asks for sets both right.
+    rmSync(join(h.root, 'Empty'), { recursive: true });
+    mkdirSync(join(h.root, 'Taxes', '2026'), { recursive: true });
+    expect(folders()).toEqual(['Empty', 'Statements']);
+    await expect(watcher.rescan()).resolves.toEqual({ complete: true });
+    expect(folders()).toEqual(['Statements', 'Taxes', 'Taxes/2026']);
+    await watcher.stop();
+  });
+
   it.skipIf(process.platform === 'win32')('does not walk into a link to a folder, as no walk does', async () => {
     symlinkSync(outside('Elsewhere'), join(h.root, 'link'));
     const { watcher, events, report } = await start();

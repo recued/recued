@@ -26,7 +26,7 @@ import {
   type GridPresetName,
 } from './ai-automation-grid.js';
 import {
-  AI_AUTOMATION_KNOWLEDGE_REVIEW_DAYS, AI_AUTOMATION_OUTREACH_WORDS, AI_AUTOMATION_START_LIMITS, aiAutomationAiLine, aiAutomationAutoOn,
+  AI_AUTOMATION_KNOWLEDGE_REVIEW_DAYS, AI_AUTOMATION_OUTREACH_WORDS, AI_AUTOMATION_START_LIMITS, aiAutomationAiLine, aiAutomationAutoOn, aiAutomationSentLine,
   AI_AUTOMATION_GETTING_PAID_WORDS, AI_AUTOMATION_ERRAND_WORDS,
   aiAutomationCanBeSales, aiAutomationCanBook, aiAutomationLimits, aiAutomationPlaybookPickOf, aiAutomationSalesRequired,
   type DishAiAutomation,
@@ -194,6 +194,8 @@ export interface AiAutomationWhatFacts {
   /** …and the messages its Notify first cells wait for, each as the server has it, null where it cannot tell (§4.1).
    *  Absent: not said, as where none waits for one. */
   readonly messages?: AiAutomationDayMessages | 'unreadable';
+  /** D-419 — a goal Recued works on may write emails for the owner, and answers what comes back to them. */
+  readonly goals_write?: true;
   /** D-410 slice 12e, its fifth part — Rental Book, read while it takes tenants' requests. Absent: not said. */
   readonly rental_book?: RentalBookState | 'unreadable';
   readonly now: number;
@@ -205,8 +207,8 @@ export interface AiAutomationWhatFacts {
 export const AI_AUTOMATION_WHAT_CALLS_READ = 200;
 
 /** The commenter’s identity is omitted from the thread read. People may still identify themselves in the text. */
-export const AI_AUTOMATION_COMMENT_MODEL_NOTE =
-  'The model reads the thread and the notes you choose. Recued leaves out author names and channel IDs. People can still identify themselves in their comments.';
+export const aiAutomationCommentModelNote = (discord: boolean): string =>
+  `The model reads the thread${discord ? '' : ', the title of its video'} and the notes you choose. Recued leaves out author names and channel IDs. People can still identify themselves in their comments.`;
 
 /** What aliasing hides from the model, and what it does not (§18.1): said wherever where its AI runs is said. */
 export const AI_AUTOMATION_ALIAS_NOTE =
@@ -262,11 +264,12 @@ const plural = (count: number, one: string, many: string): string => `${String(c
 
 /** D-410 slice 9 — what a note would cover, and what a reply promised, for each kind of promise (§17.3). */
 const NOTE_ON: Readonly<Record<AiAutomationPromiseKind, string>> = {
-  refund: 'refunds', change_owed: 'discounts and credits', booking: 'bookings', delivery: 'delivery',
+  refund: 'refunds', change_owed: 'discounts and credits', booking: 'bookings', delivery: 'deliveries or jobs',
   other: 'what it may promise',
 };
 const PROMISED: Readonly<Record<AiAutomationPromiseKind, string>> = {
-  refund: 'a refund', change_owed: 'a discount or credit', booking: 'a booking', delivery: 'a delivery', other: 'something',
+  refund: 'a refund', change_owed: 'a discount or credit', booking: 'a booking', delivery: 'a delivery or a job done',
+  other: 'something',
 };
 
 /** D-410 slice 9 — the next step its log offers when its notes leave out what its replies promised (§17.3): "Add a note
@@ -466,7 +469,9 @@ export const aiAutomationWhatItDoes = (facts: AiAutomationWhatFacts): AiAutomati
     lines.missing.push({
       key: 'unpinned',
       text: `Each reply to mail at ${listed(unpinned)} asks you: ${one ? 'it is' : 'they are'} read over IMAP, and`
-        + ` ${one ? 'its' : 'their'} server's check is not pinned, so Recued can confirm no sender there.`,
+        + ` ${one ? 'its' : 'their'} server's check is not pinned, so Recued can confirm no sender there.`
+        // Rental Book knows a tenant by their address, and only a confirmed sender counts (2026-12-24).
+        + (settings.tenant_requests !== undefined ? ' It handles a tenant\'s email there as a stranger\'s.' : ''),
       where: CONNECTIONS_MAIL,
     });
   }
@@ -675,11 +680,16 @@ export const aiAutomationWhatItDoes = (facts: AiAutomationWhatFacts): AiAutomati
   // D-410 slice 10, part 4, step 4c-3 — the line each reply it sends ends with, the owner's approved ones too (§5;
   // ruling 9, Q10). Turned off, nothing asks because of it, so it is no gap: said here, with why it is on by default.
   const aiLine = aiAutomationAiLine(settings);
+  // 2026-12-24 — an email Recued words itself is not the AI's writing, and does not say so.
+  const worded = settings.reminds_invoices !== undefined ? 'a payment reminder'
+    : settings.tenant_requests !== undefined ? 'the one to your contractor' : undefined;
   lines.on_its_own.push(aiLine !== undefined
     ? {
       key: 'ai_line',
       text: `Each reply it sends ends with “${aiLine}”, ${settings.voice?.ai_line !== undefined ? 'your own words' : 'Recued\'s words'},`
-        + ' so whoever reads it knows an AI wrote it.',
+        + ' so whoever reads it knows an AI wrote it.'
+        + (worded !== undefined && settings.voice?.ai_line === undefined
+          ? ` An email Recued words itself, such as ${worded}, ends with “${aiAutomationSentLine(settings) ?? ''}”` : ''),
     }
     : {
       key: 'ai_line',
@@ -826,6 +836,9 @@ export const aiAutomationWhatItDoes = (facts: AiAutomationWhatFacts): AiAutomati
     text: 'In a thread it holds, your other rules on that mail stand down, and so do the reply drafts Recued prepares,'
       + ' watch alerts and the email door\'s drafts.',
   });
+  if (facts.goals_write === true) {
+    lines.others.push({ key: 'goals', text: 'An answer to an email that one of your goals sent goes to that goal, not to this automation.' });
+  }
 
   // ── What may be out of date ────────────────────────────────────
   if (knowledge !== 'unreadable' && knowledge.found > 0) {
@@ -952,6 +965,7 @@ export const aiAutomationCommentsWhatItDoes = (
     ],
     tells_you: [
       { key: 'critical', text: 'It alerts you when a case becomes Critical, including threats and legal claims.' },
+      { key: 'open', text: `It tells you when a ${discord ? 'message' : 'comment'} needs an answer and it wrote none, for example because your notes do not say.` },
       asks, aiAutomationPauseAllLine(facts.paused_all, facts.time_zone),
     ],
   };
@@ -991,7 +1005,7 @@ export const aiAutomationCommentsWhatItDoes = (
       : facts.model_set_up === false ? `Set up ${MODEL_WORDS[model]} again or choose another model.`
         : 'Recued could not check the selected model.' });
   } else {
-    lines.reads.push({ key: 'model', where: LINE, text: `Its AI uses ${MODEL_WORDS[model]}. ${AI_AUTOMATION_COMMENT_MODEL_NOTE}` });
+    lines.reads.push({ key: 'model', where: LINE, text: `Its AI uses ${MODEL_WORDS[model]}. ${aiAutomationCommentModelNote(discord === true)}` });
   }
   if (knowledge === 'unreadable') {
     lines.reads.push({ key: 'knowledge', text: 'Recued could not read its notes.', unreadable: true });

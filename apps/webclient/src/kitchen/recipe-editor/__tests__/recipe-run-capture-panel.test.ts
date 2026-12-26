@@ -79,6 +79,18 @@ describe('D-402 slice C — the saved recipe\'s page offers its trial as its sav
       .toBe('From your trial before you saved this recipe: review it, then import it as its saved test.');
   });
 
+  it('opens that run in Logs, and the runs of its recipe while no run is recorded', async () => {
+    const link = async (over: Partial<RecipeRunCaptureSummary>) => {
+      const { root } = panel([summary({ trial: true, run_outcome: 'passed', ...over })]);
+      await tick();
+      const all = (node: FakeNode): FakeNode[] => [node, ...(node.children ?? []).flatMap(all)];
+      const found = all(root).find(node => node.tagName === 'a')!;
+      return [found.textContent, found.href];
+    };
+    expect(await link({ run_id: 'run-7' })).toEqual(['Open run in Logs', '#logs/run-7']);
+    expect(await link({})).toEqual(['Open Logs for run details', '#logs/recipe/browser-plan-shop']);
+  });
+
   it('stays closed when no trial left one ready (a trial still waiting, a trial that stopped, a capture of its own)', async () => {
     for (const captures of [[summary({ trial: true, state: 'running' })], [summary({ trial: true, state: 'unavailable' })], [summary({})], []]) {
       const { root, get } = panel(captures);

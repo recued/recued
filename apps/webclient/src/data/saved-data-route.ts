@@ -149,7 +149,7 @@ const viewManagement = (view: SavedDataView, busy: boolean, popup: string, pendi
     : `<button type="button" data-view-action="hide" data-view-id="${e(view.id)}" aria-label="${view.hidden ? 'Show' : 'Hide'} ${e(view.name)}"
       ${pendingHiddenId === view.id ? 'aria-disabled="true" aria-busy="true"' : busy ? 'disabled' : ''}>${pendingHiddenId === view.id ? '…' : view.hidden ? 'Show' : 'Hide'}</button>`;
 
-const renderRouteTitle = (title: 'Data' | 'Saved views'): string =>
+const renderRouteTitle = (title: 'Data' | 'Saved views' | 'Search' | 'Recently deleted'): string =>
   `<h1 class="data-title" data-recued-data-route-heading tabindex="-1">${title}</h1>`;
 
 const createDataHeader = (doc: Document, tools: HTMLElement) => {
@@ -166,7 +166,7 @@ const createDataHeader = (doc: Document, tools: HTMLElement) => {
   panels.className = 'saved-data-tools-panels';
   header.append(lens, actions, rail);
   tools.append(header, panels);
-  return { lens, actions, rail, panels };
+  return { lens, actions, rail, panels, heading: header.querySelector('h1') };
 };
 
 type ViewEdit = { kind: 'create'; view: null; name: string; title: 'Save current view' | 'Save as new'; reviewed?: SavedDataViewDefinition }
@@ -618,11 +618,16 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     const packViews = views.filter((view) => view.pack !== undefined)
       .sort((a, b) => Number(a.hidden ?? false) - Number(b.hidden ?? false));
     listOpen = tools.querySelector<HTMLDetailsElement>(VIEW_LIBRARY)?.open ?? listOpen;
-    const title = renderRouteTitle(chrome === 'views' ? 'Saved views' : 'Data');
+    const searching = chrome === 'data' && definition?.tab === 'search';
+    const deleted = chrome === 'data' && child?.activeLens() === 'data' && child.activeTab() === 'recently-deleted';
+    const pageTitle = chrome === 'views' ? 'Saved views' : searching ? 'Search' : deleted ? 'Recently deleted' : 'Data';
+    const title = renderRouteTitle(pageTitle);
+    if (dataHeader?.heading && dataHeader.heading.textContent !== pageTitle) dataHeader.heading.textContent = pageTitle;
+    tools.classList?.toggle('saved-data-compact', searching || deleted);
     const actions = `
       ${desktopView ? alertControls(desktopView, alertDisabled, pendingAlertId, 'toolbar', previousAlertDetails?.open === true) : ''}
       ${desktopView ? desktopUpdate : ''}
-      ${(child === null && !createAttempt) || (createAttempt && edit?.kind === 'create') ? '' : `<button type="button" class="wc-button" data-view-action="new"${canReviewInDialog(candidate) ? ' aria-haspopup="dialog"' : ''} ${!busy && (createAttempt || canSave) ? '' : 'disabled'}>${createAttempt ? 'Check saved view' : createTitle()}</button>`}
+      ${((child === null || deleted) && !createAttempt) || (createAttempt && edit?.kind === 'create') ? '' : `<button type="button" class="wc-button" data-view-action="new"${canReviewInDialog(candidate) ? ' aria-haspopup="dialog"' : ''} ${!busy && (createAttempt || canSave) ? '' : 'disabled'}>${createAttempt ? 'Check saved view' : createTitle()}</button>`}
       ${chrome === 'views' ? `<button type="button" class="wc-button" data-view-action="refresh" aria-label="Refresh saved views"${refreshState}>${listing ? 'Refreshing…' : desktopView ? 'Refresh' : 'Refresh saved views'}</button>` : ''}
       ${desktopView ? `<a class="saved-data-views-link" data-view-action="manage" href="${e(serializeShellRoute('views'))}">Manage views</a>` : ''}
       ${chrome === 'data' ? `<a class="saved-data-views-link" href="${e(serializeShellRoute('views'))}">Saved views</a>` : ''}`;

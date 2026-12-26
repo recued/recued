@@ -20,6 +20,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { IngredientError } from '@recued/ingredients';
 import {
   buildImapRfc5322,
+  canonicalizeImap,
   createImapProvider,
   smtpProvablyNotAccepted,
   generateImapMessageId,
@@ -317,7 +318,8 @@ describe('D-127 P1.5 — send() happy path', () => {
       source_id: '<fixed-uuid-1234@example.com>',
       message_id: '<fixed-uuid-1234@example.com>',
     });
-    expect(meta.thread_id).toBeUndefined();
+    // SMTP has none: the message's own headers name it, bare, as a message that lands has it.
+    expect(meta.thread_id).toBe('fixed-uuid-1234@example.com');
     expect(meta.warnings).toBeUndefined();
 
     // SMTP got the raw RFC 5322 + envelope listing every recipient.
@@ -335,6 +337,30 @@ describe('D-127 P1.5 — send() happy path', () => {
     expect(h.imapClients[0]?.appendCalls).toHaveLength(1);
     expect(h.imapClients[0]?.appendCalls[0]?.path).toBe('Sent');
     expect(h.imapClients[0]?.appendCalls[0]?.flags).toEqual(['\\Seen']);
+  });
+
+  // An account that reads only its inbox never sees its own sent copy: a customer's "I've paid" was matched to nothing.
+  it('names the thread an answer to it lands in, as the first of a thread and as an answer itself', async () => {
+    const h = newHarness();
+    await h.provider.connect();
+    assertSendCapable(h.provider);
+    const landing = async (raw: string) => (await canonicalizeImap(Buffer.from(raw, 'utf8'), {
+      uid: 1, folder: 'INBOX', flags: new Set(), internalDate: new Date(),
+    })).thread_id;
+    const answerTo = (references: string) => ['From: bob@example.com', 'To: alice@example.com', 'Subject: Re: hello',
+      'Message-ID: <answer@bob.example>', `References: ${references}`, 'Content-Type: text/plain', '', 'I have paid.'].join('\r\n');
+
+    const first = await h.provider.send(minimalMsg);
+    expect(await landing(answerTo(first.message_id))).toBe(first.thread_id);
+
+    const next = await h.provider.send({ ...minimalMsg, in_reply_to: '<second@example.com>',
+      references: ['<first@example.com>', '<second@example.com>'] });
+    expect(next.thread_id).toBe('first@example.com');
+    expect(await landing(answerTo(`<first@example.com> <second@example.com> ${next.message_id}`))).toBe(next.thread_id);
+    // The copy it files in Sent, where that folder is read, says the same.
+    expect(await landing(String(h.smtpTransports[1]?.calls[0]?.raw))).toBe(next.thread_id);
+
+    expect((await h.provider.send({ ...minimalMsg, in_reply_to: '<parent@example.com>' })).thread_id).toBe('parent@example.com');
   });
 
   it('SMTP creds default to IMAP creds when omitted', async () => {

@@ -64,10 +64,16 @@ export type RunSwitchNeed = {
   ingredient_id: string;
   /** The operation the step called (its catalog key), as `cli.reachability.set` names it. */
   operation_id: string;
+  /** 2026-12-24 — not a program but what the run does in a pack's own records, which the Access level chosen at the
+   *  install leaves off: the owner's switches that turn it on (`contract.grant.write`), the ones the pack's Access tab
+   *  shows. The action the run stopped at, then the others its steps use, so one press is enough. */
+  entry_keys?: readonly string[];
   /** The pack that runs it. */
   pack_slug?: string;
   /** The pack's name. */
   label?: string;
+  /** 2026-12-24 — it stopped items of a loop, not the run: a loop goes on past an item that failed. */
+  went_on?: true;
 };
 
 /** D-402 slice H3c (ruling 14) — a browser a recipe's setting names that is no longer paired, or not
@@ -106,12 +112,15 @@ export type RunRecordNeed = {
 };
 export type RunNeed = RunConnectionNeed | RunProgramNeed | RunSwitchNeed | RunBrowserNeed | RunRecordNeed;
 
-/** What the catalog gateway attaches to a cli operation it refused because it is switched
- *  off for the owner (`cli_reachability_disabled`), and the engine keeps in the step error's
- *  `details.program_switch`: the switch `cli.reachability.set` turns on. */
+/** What the catalog gateway attaches to an operation it refused only because it is switched off for the owner, and the
+ *  engine keeps in the step error's `details.program_switch`: a program's (`cli_reachability_disabled`), which
+ *  `cli.reachability.set` turns on, or a pack's action on its own records (`entry_key`). */
 export interface ProgramSwitchDetail {
   readonly ingredient_id: string;
   readonly operation_id: string;
+  /** 2026-12-24 — a pack's action on its own records, off for the owner since the install: the switch is the owner's
+   *  own grant for it (`contract.grant.write`), not a program's. */
+  readonly entry_key?: string;
 }
 
 export const isProgramSwitchDetail = (value: unknown): value is ProgramSwitchDetail =>
@@ -119,7 +128,9 @@ export const isProgramSwitchDetail = (value: unknown): value is ProgramSwitchDet
   && typeof (value as { ingredient_id?: unknown }).ingredient_id === 'string'
   && (value as { ingredient_id: string }).ingredient_id.length > 0
   && typeof (value as { operation_id?: unknown }).operation_id === 'string'
-  && (value as { operation_id: string }).operation_id.length > 0;
+  && (value as { operation_id: string }).operation_id.length > 0
+  && ((value as { entry_key?: unknown }).entry_key === undefined
+    || (typeof (value as { entry_key?: unknown }).entry_key === 'string' && (value as { entry_key: string }).entry_key.length > 0));
 
 /** The program problems a run need names, in `CliFailureReason` order. */
 export const RUN_PROGRAM_NEED_PROBLEMS: readonly RunProgramNeed['problem'][] = [

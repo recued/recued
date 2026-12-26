@@ -1170,6 +1170,24 @@ export const isRecordsExecutionBinding = (
   && typeof (value as RecordsExecutionBinding).declaration_hash === 'string'
   && typeof (value as RecordsExecutionBinding).operation_digest === 'string';
 
+/** Who or what a record is about, where it has no name of its own. */
+const RECORD_SUBJECT_KEYS = ['customer', 'client', 'merchant', 'filename', 'memo', 'code', 'path'] as const;
+/** A text that is a word of a fixed list ("scheduled", "GBP") or a key: no record is called that. */
+const RECORD_WORD_KEY = /(?:^|_)(?:id|key|ref|status|state|kind|type|role|method|source|origin|currency|period|direction|category|verdict|outcome)$/u;
+
+/** A record's text fields, in the order in which they can say which record it is. `naming` holds what a person calls it:
+ *  a name of its own, a name in it (`client_name`), who or what it is about. `rest` only describes it, the words of a
+ *  fixed list last. Every place that calls a stored record by a name asks this one. */
+export const recordNameFields = (keys: readonly string[]): { naming: string[]; rest: string[] } => {
+  const naming = [...new Set([
+    ...['name', 'label', 'title', 'description'].filter((key) => keys.includes(key)),
+    ...keys.filter((key) => /_(?:name|title)$/u.test(key)),
+    ...RECORD_SUBJECT_KEYS.filter((key) => keys.includes(key)),
+  ])];
+  const rest = keys.filter((key) => !naming.includes(key));
+  return { naming, rest: [...rest.filter((key) => !RECORD_WORD_KEY.test(key)), ...rest.filter((key) => RECORD_WORD_KEY.test(key))] };
+};
+
 export const recordsSlotKind = (slot: string): RecordsFieldKind | undefined => {
   for (const [kind, slots] of Object.entries(RECORDS_SLOT_FAMILIES)) {
     if ((slots as readonly string[]).includes(slot)) return kind as RecordsFieldKind;

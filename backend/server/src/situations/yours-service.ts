@@ -1,18 +1,29 @@
-import { createTripDetailsStore, tripFromSource } from '../storage/trip-details-store.js';
+import { createTripDetailsStore, tripAsBooked, tripFromSource } from '../storage/trip-details-store.js';
 import { createHash } from 'node:crypto';
 import { canonicalRecipeDefinition, canonicalJsonString } from '@recued/recipes';
 import type Database from 'better-sqlite3';
-import { OCCASION_TIME, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, PURSUIT_OFF, pursuitHowOften, pursuitIsMilestone, YOURS_PURSUIT_HISTORY_DEFAULT, YOURS_PURSUIT_HISTORY_MAX, YOURS_PURSUIT_TASKS_MAX, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
-  type ProactiveProposal, type SituationRef, type YoursAssetLendingAvailability, type YoursAssetLendingSearch, type YoursAssetSummary, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
+import { isMentionOnlyEmail, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, assetDocumentDetails, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, PURSUIT_OFF, pursuitHowOften, pursuitIsMilestone, YOURS_PURSUIT_HISTORY_DEFAULT, YOURS_PURSUIT_HISTORY_MAX, YOURS_PURSUIT_TASKS_MAX, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
+  type ProactiveProposal, type SituationItem, type SituationRef, type TripDetails, type YoursAssetLendingAvailability, type YoursAssetLendingSearch, type YoursAssetSummary, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
   BODY_CLASS_ID, WEARABLE_CLASS_ID, BODY_GOAL_SETTING, BODY_RANGES_SETTING, bodyGoalWay, isBodyGoalField, readBodyGoal, readBodyRanges, type BodyGoal, type BodyGoalField,
-  type BodyGoalProgress, type BodyRange } from '@recued/contracts';
+  RpcError, workEntityIdFromIdempotencyKey, type BodyGoalProgress, type BodyRange } from '@recued/contracts';
 import type { ConnectionRow } from '@recued/contracts';
 import type { AssetReadingCorrectionReviewRequest, AssetReadingHistoryRequest } from '@recued/contracts';
 import type { Episode } from '@recued/contracts';
+import { createAssetEvidence } from './asset-evidence.js';
+import { createReadingCorrections } from './asset-reading-corrections.js';
+import { createAttributeReadings } from './asset-attribute-readings.js';
+import { createAssetObservations } from './asset-observations.js';
+import { createAssetWriterChanges } from './asset-writer-changes.js';
+import { createAssetEdits } from './asset-edits.js';
+import { createAssetRuleEdits } from './asset-rule-edits.js';
+import { createOccasionEdits } from './occasion-edits.js';
+import { createEpisodeEdits } from './episode-edits.js';
 import { pursuitOutline, PURSUIT_OUTLINE_READ } from './pursuit-outline.js';
 import type { NotificationBlock } from '@recued/notification';
-import { assetSummaryHistoryFields, type WorkEntityStore } from '../storage/work-entity-store.js';
+import { ASSET_TABLE, assetListWhere, assetSummaryHistoryFields, type WorkEntityStore } from '../storage/work-entity-store.js';
+import { createAssetDeletions } from './asset-deletions.js';
 import { createAssetLoanStore, openAssetLoan, validateAssetReservationDates } from '../storage/asset-loan-store.js';
+import { createAssetLinkStore } from '../storage/asset-link-store.js';
 import { createAssetReplacementStore } from '../storage/asset-replacement-store.js';
 import { createAssetContentsCheckStore } from '../storage/asset-contents-check-store.js';
 import { createAssetInventoryStore } from '../storage/asset-inventory-store.js';
@@ -27,12 +38,12 @@ import { createContactInteractions } from './contact-interactions.js';
 import { createSphereStore, type SphereStore } from '../storage/sphere-store.js';
 import type { SituationStore } from '../storage/situation-store.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
-import { LINK_TABLE, type AnnotationStore } from '../storage/annotation-store.js';
+import type { AnnotationStore } from '../storage/annotation-store.js';
 import type { FileAttachmentLifecycle } from '../storage/file-attachment-lifecycle.js';
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { createAssetClassStore, assetClassPatch } from './asset-classes.js';
 import { typeIdsNamedLike, typesARecipeActsOn } from '../next-steps/thing-steps.js';
-import { assetTypeNeedsHolder } from './asset-types.js';
+import { assetTypeNeedsHolder, typeReminderWords } from './asset-types.js';
 import { createAssetIntake } from './asset-intake.js';
 import { createMailProof, MAIL_PROOF_TAG, proofTarget } from './mail-proof.js';
 import type { AssetOccurrenceService } from './asset-occurrence-service.js';
@@ -60,6 +71,7 @@ import { createBodySummarySetup, type BodySummarySetup } from './body-summary-se
 import { createWearableCheckSetup, type WearableCheckSetup } from './wearable-check-setup.js';
 import { pursuitPartsCounted } from './pursuit-schedule.js';
 import { compareSavedAssetReading } from '../asset-reading-comparison.js';
+import { tripCheckAnswer } from './travel-document-relations.js';
 
 /** "Never this kind" names what stops, in the owner's words; a mail fact kind as the learner names it. */
 const DISMISSED_KINDS: Record<string, string> = { travel_validity: 'travel document checks', episode: 'last-time suggestions',
@@ -122,6 +134,9 @@ export interface YoursServiceDeps {
    *  pursuit's page is kept there, as the chat's no until a day is. Read when used, as the composition makes them after this
    *  service. Absent ⇒ a pursuit's page cannot pause it. */
   closingRecords?(): ClosingRecords | undefined;
+  /** The passport checks of a trip just saved, as Today reads them, and whether an installed rule covers its destination.
+   *  Absent ⇒ the answer to its save names none. */
+  tripChecks?(trip: TripDetails & { destination_country: string }): Promise<{ checks: readonly SituationItem[]; covered: boolean }>;
 }
 /** Where the owner forwards proof: the address with `+done` of each mailbox whose
  * mail can propose (`mail:<slug>` on). An address already carrying a tag cannot
@@ -136,6 +151,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
   const now = deps.now ?? Date.now;
   const proposals = createProactiveProposalStore(deps.db);
   const history = createProactiveHistoryStore(deps.db, proposals);
+  const episodeEdits = createEpisodeEdits(deps, history, proposals, now);
   const contactInteractions = deps.contacts && createContactInteractions(deps.db, history, deps.contacts, now);
   const classes = createAssetClassStore(deps.db);
   const trips = createTripDetailsStore(deps.db);
@@ -160,13 +176,29 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     if (scheduled?.streamsActive()) throw new Error('Your Agenda and Coming up are part of your daily and weekly streams now. Set them on Today: open Daily stream.');
   };
   let subscribers: { store: import('../triggers/store.js').EventTriggersStore; contracts: import('../storage/contract-definition-store.js').ContractDefinitionStore; changed(): void } | undefined;
-  deps.db.exec(`CREATE TABLE IF NOT EXISTS asset_identity_links (
-    left_id TEXT NOT NULL, right_id TEXT NOT NULL, merged INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL,
-    PRIMARY KEY(left_id,right_id)
-  );`);
+  const recordLinks = createAssetLinkStore(deps.db, deps.work, now);
   const requireOpen = () => { if (deps.isVaultUnlocked?.() === false) throw new Error('Unlock the vault to open Yours'); };
   const asset = (id: string): Asset => {
     const value = deps.work.readAsset(id); if (!value || value.deleted_at != null) throw new Error('Asset not found'); return value;
+  };
+  // Follow the live links that retireAsset follows. Bind approval to identities and
+  // parentage, including replacements with the same name and an initially empty set.
+  const pursuitEndReview = (root: Asset): NonNullable<YoursSnapshot['pursuit_end_review']> => {
+    const parts: string[] = []; const contracts: string[] = [];
+    const queue = [root]; const seen = new Set([root.id]);
+    const digest = createHash('sha256');
+    const include = (row: Asset) => digest.update(JSON.stringify([row.id, row.source_id, row.created_at, row.updated_at,
+      row.name, row.belongs_to, row.retirement, row.status, row.dates.target_on]));
+    include(root);
+    for (const parent of queue) {
+      for (const child of deps.work.listAssetChildren(parent.id)) {
+        if (seen.has(child.id) || (child.status !== 'active' && child.status !== 'lent')) continue;
+        seen.add(child.id); include(child);
+        if (child.retirement === 'part') { parts.push(child.name); queue.push(child); }
+        else contracts.push(child.name);
+      }
+    }
+    return { revision: digest.digest('hex'), parts, contracts };
   };
   // §15.3 — the asset page names its holder. The picker stores a contact id, or an
   // email for a contact without one, as mail-proof reads it.
@@ -178,22 +210,44 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     return { contact_id: id, name: contact ? contact.name ?? contact.email : null };
   };
   const assetDay = (at: number) => assetDateAt(at, deps.timeZone?.() ?? 'UTC');
+  const withDays = (count: import('@recued/contracts').AssetInventoryCount): import('@recued/contracts').AssetInventoryCount =>
+    ({ ...count, days: { at_start: assetDay(count.started_at), current: assetDay(count.finished_at ?? now()) } });
   const contentsChecks = createAssetContentsCheckStore(deps.db, deps.work);
   const loans = createAssetLoanStore(deps.db, deps.work, id => {
     const contact = savedContact(id);
-    return contact && !contact.merged_into ? { contact_id: contact.contact_id ?? contact.email, name: contact.name ?? contact.email } : null;
+    if (!contact || contact.merged_into) return null;
+    const email = isMentionOnlyEmail(contact.email) ? undefined : contact.email;
+    return { contact_id: contact.contact_id ?? contact.email, name: contact.name?.trim() || email || 'Unnamed contact', email };
   }, assetDay, contentsChecks, deps.fileEvidence);
+  const deletions = createAssetDeletions(deps, loans, rows, assetDay);
+  const loanResult = (input: import('@recued/contracts').YoursLoanResolutionRequest): YoursCommandResult => {
+    const state = loans.resolveLoan(input);
+    return { id: input.id, loan_resolution: state, message: state === 'stopped' ? 'Loan request stopped.'
+      : state === 'closed' ? 'The earlier loan was recorded and has since closed.' : 'Loan recorded.' };
+  };
+  const contentsResult = (id: string, resolution: import('@recued/contracts').AssetContentsResolution): YoursCommandResult => {
+    const returned = resolution.status === 'saved' && resolution.check.returned;
+    const message = resolution.status === 'stopped' ? 'Request stopped. No changes were saved by this request.'
+      : !returned ? 'Contents check saved.' : returned.repair ? 'Return and damage recorded. A repair hold was saved.'
+      : returned.lending_paused ? 'Return and contents check recorded. Lending is paused.' : 'Return and contents check recorded.';
+    return { id, message, contents_resolution: resolution };
+  };
   const inventory = createAssetInventoryStore(deps.db, deps.work, loans.inventoryCustody);
   const publishLoanChange = async (changed: ReturnType<typeof loans.recordReturn>) => {
     if (!changed) return;
     deps.dispatchers.ruleAssetWritten(changed.after, changed.before);
     await deps.occurrences.reconcileAsset(changed.after.id);
   };
-  const replacements = createAssetReplacementStore(deps.db, deps.work);
+  const replacements = createAssetReplacementStore(deps.db, deps.work, asset => loans.replacementLending(asset, assetDay(now())));
   const ownerArgs = (owner: ExecutionSource) => ({ origin_execution_source: owner, source: { kind: 'owner' as const, ref: 'paired-owner' } });
   const silencesClock = (rule: AssetRule | undefined): boolean => !rule?.enabled || rule.muted || !rule.reaction.notify || rule.consequence !== 'floor'
     || rule.when.kind !== 'condition' && !rule.schedule.before.length && !rule.schedule.on_day;
   const update = (id: string, patch: AssetPatch, owner: ExecutionSource) => deps.dispatchers.assetUpdate({ ...patch, id, ...ownerArgs(owner) });
+  const evidence = createAssetEvidence(deps);
+  const corrections = createReadingCorrections(deps, rows, now);
+  const copies = createAttributeReadings(deps, rows, now);
+  const observations = createAssetObservations(deps, rows, now);
+  const ruleEdits = createAssetRuleEdits(deps, rows, now, silencesClock);
   const saveRule = async (asset_id: string, rule: AssetRule, owner: ExecutionSource, confirmFloor = false,
     expectedMileage?: Extract<YoursCommand, { action: 'rule.save' }>['expected_mileage_service']) => {
     const current = asset(asset_id); const previous = current.rules.find(row => row.id === rule.id);
@@ -209,8 +263,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const rules = [...current.rules.filter(row => row.id !== rule.id), { ...rule, pinned: true }];
     await update(asset_id, { rules }, owner);
   };
-  const applyClass = async (asset_id: string, class_id: string, owner: ExecutionSource) => {
-    const current = asset(asset_id); const preset = classes.get(class_id); if (!preset) throw new Error('Class not found');
+  const classPatch = (current: Asset, class_id: string) => {
+    const preset = classes.get(class_id); if (!preset) throw new Error('Class not found');
     const source = deps.work.getSource(current.source_id);
     if (current.sync_state !== 'live' || !source?.write_capable || source.source_kind !== 'builtin') throw new Error('This asset source cannot confirm a preset update');
     const previousIds = Array.isArray(current.settings.class_rule_ids) ? current.settings.class_rule_ids : [];
@@ -226,6 +280,13 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         throw new Error('This preset would stop a safety, legal or travel clock. Review that rule and confirm its change first.');
       }
     }
+    return patch;
+  };
+  const edits = createAssetEdits({ deps, now, rows, spheres, household, classPatch,
+    kitHolds: part => loans.partHolds(part, assetDay(now())) });
+  const applyClass = async (asset_id: string, class_id: string, owner: ExecutionSource) => {
+    const current = asset(asset_id);
+    const patch = classPatch(current, class_id);
     const updated = deps.work.writeAsset({ ...patch, id: current.id, source_id: current.source_id,
       source: { kind: 'owner', ref: `owner:${owner.channel === 'user' ? owner.user_id : 'local'}` }, preset_application: true }, now());
     if (JSON.stringify(updated) !== JSON.stringify(current)) deps.dispatchers.ruleAssetWritten(updated, current);
@@ -254,6 +315,14 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     })();
     return { id };
   };
+  const observationSource = (id: string, row = recipes?.getStored(id)) => {
+    const recipe = row && recipes?.get(id);
+    if (!row || !recipe || !observationRecipe(recipe)) return undefined;
+    const hash = definitionDigest(recipe);
+    return hash === definitionDigest(JSON.parse(row.recipe_json))
+      ? { id, name: recipe.metadata.name, publisher: row.publisher_id, hash } : undefined;
+  };
+  const writerChanges = createAssetWriterChanges(deps, observationSource, enrolWriter);
   /** D-339 slice 19 — the Body's summary set up by itself. Needs the dishes, which the composition binds late. */
   let writerDishes: AssetWriterRuntime['dishes'] | undefined;
   let writerSchedules: AssetWriterRuntime['schedules'] | undefined;
@@ -290,6 +359,12 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     : 'The summary is set up: it writes this Body’s readings from Records after each post, and after a weight or height you type.';
   const create = async (input: Omit<AssetCreateInput, 'source'>, class_id: string | undefined, owner: ExecutionSource, evidence?: string) => {
     const chosen = class_id ?? input.class_id ?? undefined;
+    if (chosen === PURSUIT_CLASS_ID && input.settings?.milestone === true && input.belongs_to) {
+      const parent = asset(input.belongs_to);
+      if (parent.class_id !== PURSUIT_CLASS_ID || (parent.status !== 'active' && parent.status !== 'lent')) {
+        throw new Error('This pursuit is no longer active. Refresh before adding a milestone.');
+      }
+    }
     const preset = chosen ? classes.get(chosen) : null;
     if (chosen && !preset) throw new Error('Class not found');
     if (preset && assetTypeNeedsHolder(preset) && !input.holder_contact) throw new Error('Choose the contact who holds this document');
@@ -304,18 +379,37 @@ export const createYoursService = (deps: YoursServiceDeps) => {
   // one of its body-composition readings; its progress is that reading, worked out when read.
   const GOAL_PROPOSAL_CLASS = 'goal-reached';
   const goalZone = () => deps.timeZone?.() ?? 'UTC';
+  const occasionEdits = createOccasionEdits(deps, history, now, goalZone, silencesClock);
   /** D-407 slice 2 (Q2, D-269) — a time of day sent without its zone is on the owner's clock: the server stamps the
    *  owner's zone, never the zone of whichever browser sent it. */
   const ownerZoned = <T extends { time?: string; time_zone?: string }>(occasion: T): T =>
     typeof occasion.time === 'string' && occasion.time_zone === undefined ? { ...occasion, time_zone: goalZone() } : occasion;
-  /** The active pursuits that keep a goal, with it. */
-  const goalPursuits = (): Array<{ pursuit: Asset; goal: BodyGoal }> =>
-    deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 }).flatMap(pursuit => {
-      const goal = pursuit.deleted_at == null && ['active', 'lent'].includes(pursuit.status) ? readBodyGoal(pursuit.settings) : undefined;
-      return goal ? [{ pursuit, goal }] : [];
+  // A goal is unique per Body and reading, independently of the order or size of the
+  // Pursuits list. Use the same visibility filter for the page, writes and proposals.
+  type GoalPursuit = Pick<Asset, 'id' | 'name' | 'dates'>;
+  const goalPursuits = (bodyId?: string, field?: BodyGoalField): Array<{ pursuit: GoalPursuit; goal: BodyGoal }> => {
+    const { where } = assetListWhere({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' } });
+    // Ordinary asset views also refresh proposals. Leave unrelated readings, history,
+    // rules and private notes out of memory when checking their goals.
+    const rows = deps.db.prepare(`SELECT id, name, json_extract(data_blob,'$.dates.target_on') AS target_on,
+      json_extract(data_blob,'$.settings.goal') AS goal_json
+      FROM ${ASSET_TABLE} ${where.sql} AND status IN ('active','lent')
+      AND json_type(data_blob,'$.settings.goal')='object'
+      ${bodyId ? "AND json_extract(data_blob,'$.settings.goal.asset_id')=?" : ''}
+      ${field ? "AND json_extract(data_blob,'$.settings.goal.reading')=?" : ''}
+      ORDER BY updated_at DESC,id ASC`).all(...where.params, ...(bodyId ? [bodyId] : []), ...(field ? [field] : [])) as
+        Array<{ id: string; name: string; target_on: string | null; goal_json: string }>;
+    return rows.flatMap(({ id, name, target_on, goal_json }) => {
+      const goal = readBodyGoal({ [BODY_GOAL_SETTING]: JSON.parse(goal_json) });
+      return goal ? [{ pursuit: { id, name, dates: { target_on } }, goal }] : [];
     });
+  };
+  const bodyConflict = (message: string): never => {
+    throw new RpcError('resource_changed', message, 409);
+  };
+  const changedUnit = () => bodyConflict('The reading now uses a different unit. Review the current reading before saving.');
   /** From the Body's days in Records, as its page reads them; else the reading's own history. */
-  const goalProgress = (pursuit: Pick<Asset, 'id' | 'name' | 'dates'>, goal: BodyGoal): BodyGoalProgress => {
+  const goalProgress = (pursuit: GoalPursuit, goal: BodyGoal): BodyGoalProgress => {
     const body = deps.work.readAsset(goal.asset_id);
     return bodyGoalProgress(pursuit, goal, body, (field, limit, since) => (body ? deps.readingDays?.(body, field, limit, since) : undefined)
       ?? deps.work.assetReadingHistory(goal.asset_id, field, limit, since), now(), goalZone());
@@ -329,18 +423,29 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const words = readingWords(input.reading);
     const reading = body.readings[input.reading] ?? null;
     if (!reading || !Number.isFinite(reading.value)) throw new Error(`Set a goal once the Body has a ${words} reading.`);
-    const target = input.target;
+    const expected = input.expected;
+    if (expected && expected.unit !== reading.unit) changedUnit();
+    const mine = goalPursuits(body.id, input.reading);
+    const own = input.pursuit_id === undefined ? undefined : mine.find(row => row.pursuit.id === input.pursuit_id);
+    if (input.pursuit_id !== undefined && !own) bodyConflict('This goal has ended or changed. Refresh the page.');
+    if (expected && own) {
+      const prior = expected.goal;
+      if (!prior || prior.unit !== own.goal.unit
+        || (input.target !== undefined && prior.target !== own.goal.target)
+        || (input.target_on !== undefined && prior.target_on !== (own.pursuit.dates.target_on ?? null))) {
+        bodyConflict('The goal changed in another window. Review the saved goal and your draft.');
+      }
+      if (own.goal.unit !== reading.unit && (!input.replace_unit || input.target === undefined)) changedUnit();
+      if (input.name !== undefined || input.why !== undefined) throw new Error('Edit the name or reason from the pursuit.');
+    }
+    const target = input.target === undefined && own ? own.goal.target : input.target;
     if (typeof target !== 'number' || !Number.isFinite(target) || target <= 0 || reading.unit === '%' && target >= 100)
       throw new Error(`Enter the ${words} you are working toward, in ${reading.unit}.`);
     if (input.target_on != null && !isAssetDate(input.target_on)) throw new Error('Choose a date, or leave it empty.');
     const why = typeof input.why === 'string' ? input.why.trim() : '';
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (name.length > 200) throw new Error('Keep the name under 200 characters.');
-    // One goal a reading: a Body with a weight goal changes that one.
-    const mine = goalPursuits().filter(row => row.goal.asset_id === body.id && row.goal.reading === input.reading);
-    if (input.pursuit_id !== undefined) {
-      const own = mine.find(row => row.pursuit.id === input.pursuit_id);
-      if (!own) throw new Error('This goal has ended or changed. Refresh the page.');
+    if (own) {
       // Its start stays: it says which way the goal goes. A Body whose reading is in another unit now starts it there.
       const goal: BodyGoal = own.goal.unit === reading.unit ? { ...own.goal, target }
         : { ...own.goal, target, unit: reading.unit, start: reading.value, start_day: readingDay(reading, goalZone()) };
@@ -350,14 +455,24 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         ...(input.why !== undefined ? { attributes: { why: why || null } } : {}) }, owner);
       return { id: own.pursuit.id, message: 'Goal changed.' };
     }
-    if (mine.length) throw new Error(`${body.name} already has a ${words} goal. Change that one.`);
+    if (mine.length) {
+      const saved = input.idempotency_key && workEntityIdFromIdempotencyKey('asset', input.idempotency_key);
+      const same = mine.find(row => row.pursuit.id === saved);
+      if (same && same.goal.target === target && same.goal.unit === reading.unit
+        && (same.pursuit.dates.target_on ?? null) === (input.target_on ?? null)) return { id: same.pursuit.id, message: 'Goal set.' };
+      bodyConflict(`${body.name} already has a ${words} goal. Change that one.`);
+    }
+    if (expected && expected.goal !== null) bodyConflict('The goal changed. Review this reading again.');
     if (target === reading.value) throw new Error(`That is where it is now. Enter the ${words} you are working toward.`);
     // The start and the unit are the Body's, never the page's.
     const goal: BodyGoal = { asset_id: body.id, reading: input.reading, target, unit: reading.unit, start: reading.value, start_day: readingDay(reading, goalZone()) };
-    const created = await create({ name: name || `${goalReadingTitle(input.reading)} goal · ${body.name}`,
+    const created = await create({ idempotency_key: input.idempotency_key, name: name || `${goalReadingTitle(input.reading)} goal · ${body.name}`,
       // It takes the Body's privacy (D-342 §17): private in messages, its numbers held from a model's general reads.
       settings: { [BODY_GOAL_SETTING]: goal, sensitive: body.settings.sensitive === true, values_on_request: body.settings.values_on_request === true },
       ...(input.target_on ? { dates: { target_on: input.target_on } } : {}), ...(why ? { attributes: { why } } : {}) }, PURSUIT_CLASS_ID, owner);
+    const saved = readBodyGoal(created.asset.settings);
+    if (!saved || saved.asset_id !== body.id || saved.reading !== input.reading || saved.unit !== reading.unit
+      || saved.target !== target || !['active', 'lent'].includes(created.asset.status)) bodyConflict('This goal has changed. Review the saved goals.');
     return { id: created.asset.id, message: 'Goal set.' };
   };
   /** D-339 slice 16 — the owner's own range for a Body's reading, kept on the Body: not a pursuit, since nothing
@@ -368,7 +483,23 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     if (!isBodyGoalField(input.reading)) throw new Error('A range can be set on weight, body fat, lean body mass, muscle mass or waist.');
     const words = readingWords(input.reading);
     const ranges = readBodyRanges(body.settings);
-    if (input.low == null && input.high == null) {
+    const current = ranges[input.reading];
+    const expected = input.expected;
+    const prior = expected?.range;
+    const replacing = current && current.unit !== body.readings[input.reading]?.unit;
+    if (expected) {
+      if (expected.unit !== body.readings[input.reading]?.unit) changedUnit();
+      const whole = !!input.intent || replacing;
+      if ((!current && prior !== null) || (current && (!prior || prior.unit !== current.unit
+        || (whole && prior.set_on !== current.set_on)
+        || ((whole || input.low !== undefined) && prior.low !== current.low)
+        || ((whole || input.high !== undefined) && prior.high !== current.high)))) {
+        bodyConflict('The range changed in another window. Review the saved range and your draft.');
+      }
+      if (input.intent && !current) bodyConflict('There is no longer a range for this reading.');
+      if (replacing && input.intent !== 'remove' && (!input.replace_unit || input.intent === 'confirm')) changedUnit();
+    }
+    if (input.intent === 'remove' || (!expected && input.low == null && input.high == null && !input.intent)) {
       if (!ranges[input.reading]) return { id: body.id, message: 'There was no range to remove.' };
       const { [input.reading]: _removed, ...rest } = ranges;
       await update(body.id, { settings: { [BODY_RANGES_SETTING]: rest } }, owner);
@@ -383,7 +514,12 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         throw new Error(`Enter the ${end} of your ${words} range, in ${reading.unit}.`);
       return value;
     };
-    const low = bound(input.low, 'low end'); const high = bound(input.high, 'high end');
+    // A confirmation never writes the browser's copy. Unit replacement never inherits
+    // either bound from a different unit, even when the new range is one-sided.
+    const merge = expected && !replacing ? current : undefined;
+    const low = input.intent === 'confirm' || input.low === undefined ? merge?.low : bound(input.low, 'low end');
+    const high = input.intent === 'confirm' || input.high === undefined ? merge?.high : bound(input.high, 'high end');
+    if (low === undefined && high === undefined) throw new Error('Enter a low end, a high end, or both.');
     if (low !== undefined && high !== undefined && low >= high) throw new Error('Make the low end less than the high end.');
     const range: BodyRange = { ...(low !== undefined ? { low } : {}), ...(high !== undefined ? { high } : {}), unit: reading.unit,
       set_on: assetDateAt(now(), goalZone()) };
@@ -399,7 +535,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
   const refreshGoals = () => {
     let rows: ReturnType<typeof goalPursuits>;
     try { rows = goalPursuits(); } catch (error) { console.warn('[yours] Goals unavailable', error); return; }
-    const live = new Map<string, { pursuit: Asset; goal: BodyGoal; reached: boolean }>();
+    const live = new Map<string, { pursuit: GoalPursuit; goal: BodyGoal; reached: boolean }>();
     for (const { pursuit, goal } of rows) {
       let reached = false;
       try { reached = goalProgress(pursuit, goal).reached; } catch (error) { console.warn('[yours] Goal progress unavailable', pursuit.id, error); }
@@ -511,7 +647,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       }
       const payload = { trip, proposal_class: 'trip-details' };
       if (proposals.allows({ kind: 'trip', payload })) proposals.ensure({ key: `trip-details:${ref.collection}:${ref.id}`, kind: 'trip', title: `Who is travelling? · ${title}`,
-        explanation: 'Choose each traveller and the trip dates so each holder’s passport can be checked. The booking counterparty is not assumed to be travelling.',
+        explanation: 'Choose who is travelling and the dates of the trip, so that each person’s passport can be checked.',
         payload, subject: ref, sources: [ref], confidence: 'high', origin: 'pack' }, now());
     };
     // A reservation tracked as a booking is asked about once, on the booking.
@@ -534,6 +670,18 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         const last = page.at(-1)!; cursor = { updated_at: last.updated_at, thing_id: last.thing_id };
       }
     }
+  };
+  /** "Who is travelling?" starts from what the reservation says (§6.3). Read each time it is shown, never kept in the
+   * suggestion: a later email may move the stay, and only the owner's save gives the trip its country and days (P30). */
+  const asBooked = (proposal: ProactiveProposal): ProactiveProposal => {
+    const ref = proposal.subject; if (proposal.kind !== 'trip' || proposal.edited_at !== undefined || !ref) return proposal;
+    const booking = ref.collection === 'booking' ? deps.work.readBooking(ref.id) : null; const blob = record(booking?.source_extension_blob);
+    const thing = deps.mailFacts?.getThing(ref.collection === 'mail_fact' ? ref.id : String(blob.thing_id ?? ''));
+    // A booking made from an email may hold an end nobody wrote (a day, two hours): only the email's own days are offered.
+    const booked = thing?.type === 'reservation' ? tripAsBooked(thing.variables.kind, thing.variables, deps.mailFacts!.factsForThing(thing.thing_id))
+      : booking?.slot_start_at !== undefined && booking.slot_end_at !== undefined && blob.fact_type !== 'reservation'
+        ? tripAsBooked(blob.kind === 'transport' ? 'transport' : 'lodging', { starts_at: assetDay(booking.slot_start_at), ends_at: assetDay(booking.slot_end_at) }, []) : {};
+    return { ...proposal, payload: { ...proposal.payload, trip: { ...booked, ...record(proposal.payload.trip) } } };
   };
   // An offer belongs to the asset's current class and live lifecycle. Recheck
   // when accepting too: an owner need not open another snapshot after editing.
@@ -559,7 +707,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         const payload = { asset_id: current.id, class_id: preset.id, preset_version: preset.version, apply_class: true, proposal_class: `class-update:${preset.id}` };
         if (!proposals.allows({ kind: 'rule', payload }, suppressions ??= proposals.suppressions())) continue;
         const pinned = current.rules.filter(rule => rule.pinned).length;
-        const changes = preset.rules.slice(0, 12).map(rule => `${rule.title}: ${rule.when.field}; remind ${rule.schedule.before.map(point => `${point.amount} ${point.unit}`).join(', ')}${rule.schedule.on_day ? ', on the day' : ''}`).join('\n');
+        const changes = preset.rules.slice(0, 12).map(typeReminderWords).join('\n');
+        const kept = pinned === 0 ? '' : pinned === 1 ? ' The reminder you changed yourself stays as it is.' : ` The ${pinned} reminders you changed yourself stay as they are.`;
         if (!loaded) {
           loaded = true;
           try {
@@ -576,7 +725,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           } catch { /* Keep earlier saves before a later legacy eligibility error, or fall back if prefetch is unavailable. */ }
         }
         proposals.ensure({ key: `class-update:${current.id}:${preset.id}:${preset.version}`, kind: 'rule', title: `${preset.name} preset update · ${current.name}`,
-          explanation: `Version ${preset.version} is available. ${pinned} edited rows stay pinned.\n${changes}${preset.rules.length > 12 ? '\nSee Classes for the remaining rows.' : ''}`.slice(0, 4000),
+          explanation: `The type ${preset.name} has changed. Accept to use what it brings now.${kept}\n${changes}${preset.rules.length > 12 ? '\nSee Classes for the remaining rows.' : ''}`.slice(0, 4000),
           payload,
           subject: { collection: 'asset', id: current.id }, sources: [{ collection: 'asset', id: current.id }], confidence: 'high', origin: preset.origin === 'owner' ? 'owner' : 'pack' }, now(), prefetched);
       }
@@ -681,6 +830,15 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       await update(other_id, { status: 'retired' }, owner);
     } else deps.db.prepare('INSERT OR IGNORE INTO asset_identity_links(left_id,right_id,merged,at) VALUES(?,?,0,?)')
       .run(...[id, other_id].sort(), now());
+  };
+  /** The answer to "Save and check" on a trip: what each traveller's passport says. It said only that each is checked
+   *  until 2026-12-24, and the owner first read of a passport too old for the trip in the week of the flight. */
+  const tripSaved = async (trip: TripDetails): Promise<string> => {
+    const { destination_country, travellers } = trip;
+    if (!deps.tripChecks || !destination_country || !travellers.length) return 'Trip details saved. Each traveller’s own passport is checked.';
+    const { checks, covered } = await deps.tripChecks({ ...trip, destination_country });
+    return `Trip details saved. ${tripCheckAnswer(checks, { covered, documentName: id => deps.work.readAsset(id)?.name,
+      personName: id => holderOf(id).name ?? 'A traveller' })}`;
   };
   const accept = async (proposal: ProactiveProposal, owner: ExecutionSource): Promise<SituationRef | undefined> => {
     if (proposal.state !== 'proposed') return proposal.result;
@@ -854,19 +1012,21 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     }
     if (proposal.kind === 'recall') {
       if (proposal.origin === 'learner' && deps.situations.readSetting<'on' | 'off' | 'unasked'>('last_time.choice', 'unasked') !== 'on') throw new Error('Last-time suggestions are off');
-      const episode = history.episode(text(payload.episode_id, 'Precedent'));
-      if (!episode || history.suppressed(episode) || episode.sensitive.length) throw new Error('This precedent is no longer available');
-      if (deps.episodeRuntime && !deps.episodeRuntime.episodeAllowed(episode.id)) throw new Error('This precedent is excluded from memory suggestions');
+      const episodeId = text(payload.episode_id, 'Precedent');
       if (!isAssetDate(payload.on) || payload.on < assetDateAt(now(), deps.timeZone?.() ?? 'UTC')) throw new Error('Review the future date for this task');
       const on = payload.on;
       const statement = text(payload.statement, 'Task');
       const result = deps.db.transaction(() => {
+        if (proposals.read(proposal.id)?.state !== 'proposed') throw new Error('This proposal is no longer available');
+        const episode = history.episode(episodeId);
+        if (!episode || history.suppressed(episode) || episode.sensitive.length) throw new Error('This precedent is no longer available');
+        if (deps.episodeRuntime && !deps.episodeRuntime.episodeAllowed(episode.id)) throw new Error('This precedent is excluded from memory suggestions');
         const value = deps.work.ensureCommitment({ id: `commitment-${proposal.id}`, source_id: 'recued.commitment', direction: 'outbound',
           statement, derivation: 'user_declared', expiry_policy: 'strict_expire', promised_for_at: calendarDayMs(on)!,
           source_extension_blob: { recall_proposal_id: proposal.id, episode_id: episode.id },
         }, now());
         proposals.outcome(proposal.id, 'accepted', now(), { collection: 'commitment', id: value.commitment.id }); return value;
-      })();
+      }).immediate();
       if (result.created) deps.dispatchers.ownerCommitmentWritten(result.commitment, owner);
       return { collection: 'commitment', id: result.commitment.id };
     }
@@ -877,10 +1037,20 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const next = previous.catch(() => {}).then(fn); mutations.set(key, next);
     void next.finally(() => { if (mutations.get(key) === next) mutations.delete(key); }).catch(() => {}); return next;
   };
-  const command = async (input: YoursCommand, owner: ExecutionSource): Promise<YoursCommandResult> => {
+  const refreshOffers = (message: string) => {
+    const withdrawn = deps.episodeRuntime?.refreshSuppressed();
+    return withdrawn ? `${message} ${withdrawn} open suggestion${withdrawn === 1 ? '' : 's'} withdrawn.` : message;
+  };
+  const command = async (input: YoursCommand, owner: ExecutionSource, origin?: 'webclient'): Promise<YoursCommandResult> => {
     requireOpen();
     if (!owner || owner.channel !== 'user' || owner.actor !== 'user_self') throw new Error('Yours changes require the owner');
     if (!input || JSON.stringify(input).length > 256000) throw new Error('Invalid or oversized Yours change');
+    if (origin === 'webclient' && input.action === 'asset.return' && input.repair === undefined)
+      throw new RpcError('resource_changed', 'Refresh the webclient to review this equipment before recording its return.', 409);
+    if (origin === 'webclient' && (input.action === 'asset.repair.report' || input.action === 'asset.repair.recheck'
+      || (input.action === 'asset.return' && input.repair !== undefined))) {
+      throw new RpcError('resource_changed', 'Refresh the webclient to review the repair before saving.', 409);
+    }
     switch (input.action) {
       case 'asset.create': {
         const result = await create(input.input, input.class_id, owner);
@@ -896,25 +1066,59 @@ export const createYoursService = (deps: YoursServiceDeps) => {
             return { id: result.asset.id, message: `Body added. Its summary could not be set up (${error instanceof Error ? error.message : String(error)}): choose Set up the summary on its page.` };
           }
         }
-        return { id: result.asset.id, message: 'Asset created.' };
+        return { id: result.asset.id, message: result.asset.class_id === PURSUIT_CLASS_ID ? 'Pursuit added.' : 'Asset created.' };
       }
       case 'goal.set': return setGoal(input, owner);
       case 'range.set': return setRange(input, owner);
       case 'asset.change_return_date':
-        loans.changeReturnDate(input, now());
-        return { id: input.id, message: input.due_on ? 'Return date updated.' : 'Return date cleared.' };
+      case 'asset.return_date.resolve': {
+        const result = input.action === 'asset.return_date.resolve'
+          ? loans.resolveReturnDate(input, owner.user_id)
+          : loans.changeReturnDate(input, now(), owner.user_id, origin === 'webclient');
+        if (!result) return { id: input.id, message: input.action === 'asset.change_return_date' && input.due_on
+          ? 'Return date updated.' : 'Return date cleared.' };
+        const message = result.state === 'stopped' ? 'Request stopped. This change cannot arrive later.'
+          : result.state === 'closed' ? 'The date was saved. This loan has since ended.'
+          : result.state === 'later_changed' ? 'The date was saved. A later change is in place.'
+          : result.current_due_on ? 'Return date updated.' : 'Return date cleared.';
+        return { id: input.id, message, return_date_resolution: result };
+      }
       case 'asset.lending_block.save':
-        loans.saveBlock(input, now());
-        return { id: input.asset_id, message: input.block ? 'Blocked dates updated.' : 'Lending dates blocked.' };
       case 'asset.lending_block.clear':
-        loans.clearBlock(input);
-        return { id: input.asset_id, message: 'Blocked dates cleared.' };
+      case 'asset.lending_block.resolve': {
+        const result = input.action === 'asset.lending_block.resolve'
+          ? loans.resolveBlock(input, now(), owner.user_id) : loans.saveBlock(input, now(), owner.user_id);
+        const message = {
+          created: 'Lending dates blocked.', updated: 'Blocked dates updated.', cleared: 'Blocked dates cleared.',
+          later_cleared: 'The block was saved and has since been cleared.', later_changed: 'The block has since changed.',
+          stopped: 'Request stopped. No changes made.', ended: 'The blocked dates have passed.',
+        }[result.state];
+        return { id: input.asset_id, message, lending_block_resolution: result };
+      }
       case 'asset.lending.pause':
         loans.savePause(input, now());
         return { id: input.asset_id, message: 'Lending paused.' };
       case 'asset.lending.resume':
         loans.resume(input, now());
         return { id: input.asset_id, message: 'Lending resumed.' };
+      case 'asset.repair.resolve':
+      case 'asset.repair.save': {
+        const { resolution, change } = loans.changeRepair(input, ownerArgs(owner).source, now(), owner.user_id);
+        try { await publishLoanChange(change); }
+        catch { throw new RpcError('unavailable', 'Check the repair before trying again.', 503); }
+        let message: string;
+        if (resolution.state === 'stopped') message = 'Repair request stopped. It cannot change the hold or loan later.';
+        else {
+          const report = resolution.mode !== 'recheck';
+          message = resolution.state === 'unavailable' ? 'Repair saved. The original record is no longer available.'
+            : resolution.state === 'superseded' ? 'A newer repair hold is active. Lending is still paused.'
+            : resolution.state === 'held' ? 'Damage recorded. Lending is paused for repair.'
+            : report ? 'Damage was recorded. This hold has since been cleared.' : 'Recheck recorded. This repair hold is clear.';
+          if (resolution.loan) message += { open: ' The original loan remains open.', returned: ' The equipment was returned.',
+            closed: ' The original loan has ended.', unavailable: ' The original loan is no longer available.' }[resolution.loan.state];
+        }
+        return { id: input.asset_id, message, repair_resolution: resolution };
+      }
       case 'asset.repair.report':
         loans.reportRepair(input, now());
         return { id: input.asset_id, message: 'Damage recorded. Lending is paused for repair.' };
@@ -924,41 +1128,95 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'asset.reserve':
         loans.reserve(input, now());
         return { id: input.id, message: 'Reservation saved.' };
+      case 'asset.loan.resolve': return loanResult(input);
+      case 'asset.reservation.resolve':
+        return { id: input.id, message: 'Reservation checked.', reservation_resolution: loans.resolveReservation(input, now()) };
       case 'asset.reservation.edit':
         loans.editReservation(input, now());
         return { id: input.id, message: 'Reservation updated.' };
-      case 'asset.reservation.move':
-        loans.moveReservation(input, now());
-        return { id: input.target_asset_id, message: 'Reservation moved.' };
+      case 'asset.reservation.move': {
+        const result = loans.moveReservation(input, now(), owner.user_id, origin === 'webclient');
+        if (!result) return { id: input.target_asset_id, message: 'Reservation moved.' };
+        const unchanged = result.state === 'reserved' && result.reservation.revision === result.moved_revision;
+        return { id: 'asset' in result ? result.asset.id : input.id, message: unchanged ? 'Reservation moved.' : 'Reservation checked.',
+          reservation_move_resolution: result };
+      }
+      case 'asset.reservation.move.resolve':
+        return { id: input.request_id, message: 'Move checked.', reservation_move_resolution: loans.resolveMove(input.request_id, owner.user_id) };
       case 'asset.reservation.cancel':
         loans.cancelReservation(input);
         return { id: input.id, message: 'Reservation cancelled.' };
+      case 'asset.return.resolve':
+      case 'asset.return.save': {
+        const { change, resolution } = loans.changeReturn(input, ownerArgs(owner).source, now(), owner.user_id);
+        try { await publishLoanChange(change); }
+        catch { throw new RpcError('unavailable', 'Check the return before trying again.', 503); }
+        return { id: input.id, return_resolution: resolution, message: resolution.state === 'saved'
+          ? 'Return recorded.' : 'Return stopped. This request cannot close the loan later.' };
+      }
+      case 'asset.transfer.resolve':
       case 'asset.reservation.transfer': {
-        const change = loans.transferReservation(input, ownerArgs(owner).source, now());
-        await publishLoanChange(change);
-        return { id: input.id, message: 'Loan transferred.' };
+        const { resolution, change } = input.action === 'asset.transfer.resolve'
+          ? { resolution: loans.resolvePickup(input, owner.user_id), change: undefined }
+          : loans.transferReservation(input, ownerArgs(owner).source, now(), owner.user_id);
+        try { await publishLoanChange(change); }
+        catch { throw new RpcError('unavailable', 'Check the transfer before handing over the equipment.', 503); }
+        const message = {
+          current: 'Loan transferred.', stopped: 'Transfer stopped. This request cannot transfer the loan later.',
+          returned: 'Transfer saved. The equipment was returned afterwards.',
+          transferred: 'Transfer saved. The loan has since been transferred again.',
+          closed: 'Transfer saved. That loan has since ended.',
+          unavailable: 'Transfer saved. The original loan is no longer on file.',
+        }[resolution.state];
+        return { id: input.id, message, transfer_resolution: resolution };
       }
       case 'asset.return_with_check': {
-        const result = loans.recordCheckedReturn(input, ownerArgs(owner).source, now());
-        await publishLoanChange(result.change);
-        return { id: input.id, message: input.repair ? 'Return and damage recorded. A repair hold was saved.'
-          : result.paused ? 'Return and contents check recorded. Lending is paused.' : 'Return and contents check recorded.' };
+        if (origin === 'webclient' && input.repair && (!input.reviewed_repair || input.repair.request_id !== input.request_id))
+          throw new RpcError('resource_changed', 'Reload the webclient and confirm the damaged item before recording this return.', 409);
+        const result = loans.recordCheckedReturn(input, ownerArgs(owner).source, now(), owner.user_id);
+        try { await publishLoanChange(result.change); }
+        catch { throw new RpcError('unavailable', 'Check the recorded return before trying again.', 503); }
+        return contentsResult(input.id, { status: 'saved', check: result.check });
+      }
+      case 'asset.pickup.resolve':
+      case 'asset.reservation.checkout': {
+        const result = input.action === 'asset.pickup.resolve'
+          ? { resolution: loans.resolvePickup(input, owner.user_id), change: undefined }
+          : loans.checkoutReservation(input, ownerArgs(owner).source, now(), origin === 'webclient' ? owner.user_id : undefined);
+        try { await publishLoanChange(result.change); }
+        catch { throw new RpcError('unavailable', 'Check the recorded pickup before trying again.', 503); }
+        const receipt = result.resolution;
+        if (!receipt) return { id: input.id, message: 'Loan recorded.' };
+        const message = {
+          current: 'Pickup recorded. The loan is open.', stopped: 'Pickup stopped. This request cannot start a loan later.',
+          returned: 'Pickup recorded. The equipment has already been returned.',
+          transferred: 'Pickup recorded. The loan has since been transferred.',
+          closed: 'Pickup recorded. This loan has since ended.',
+          unavailable: 'Pickup recorded. The original loan is no longer on file.',
+        }[receipt.state];
+        return { id: input.id, message, pickup_resolution: receipt };
       }
       case 'asset.lend':
-      case 'asset.return':
-      case 'asset.reservation.checkout': {
+      case 'asset.return': {
         const source = ownerArgs(owner).source;
         const at = now();
         const changed = input.action === 'asset.lend' ? loans.lend(input, source, at)
-          : input.action === 'asset.return' ? loans.recordReturn(input, source, at) : loans.checkoutReservation(input, source, at);
+          : loans.recordReturn(input, source, at);
+        if (!changed && input.action === 'asset.lend') return loanResult({
+          action: 'asset.loan.resolve', id: input.id, asset_created_at: asset(input.id).created_at, request_id: input.request_id,
+        });
         await publishLoanChange(changed);
         return { id: input.id, message: input.action === 'asset.return'
           ? input.repair ? 'Return and damage recorded. Lending is paused for repair.' : 'Return recorded.'
           : 'Loan recorded.' };
       }
       case 'asset.check_contents':
-        contentsChecks.save(input, now());
-        return { id: input.asset_id, message: 'Contents check saved.' };
+        return contentsResult(input.asset_id, { status: 'saved', check: contentsChecks.save(input, now(), undefined, owner.user_id) });
+      case 'asset.contents.resolve': {
+        const outcome = contentsChecks.resolve(input, owner.user_id);
+        if (outcome.status === 'saved' && outcome.check.returned) await deps.occurrences.reconcileAsset(input.asset_id);
+        return contentsResult(input.asset_id, outcome);
+      }
       case 'asset.service.log': {
         const files = deps.fileEvidence;
         const saved = await deps.occurrences.logServiceVisit(input, files?.configured() ? selection => {
@@ -977,9 +1235,55 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'asset.service.appointment.set':
         deps.occurrences.setServiceAppointment(input);
         return { id: input.asset_id, message: input.event ? 'Appointment linked.' : 'Appointment link removed.' };
+      case 'asset.observation.record': return observations.record(input, owner.user_id);
+      case 'asset.fact.resolve': {
+        const fact_resolution = edits.resolveFact(input, owner.user_id);
+        return { id: input.id, fact_resolution, message: fact_resolution === 'saved'
+          ? 'Your save went through. Current values are shown below.' : 'The request was stopped. It made no changes.' };
+      }
+      case 'asset.parent.resolve': {
+        const parent_resolution = edits.resolveParent(input, owner.user_id);
+        return { id: input.id, parent_resolution, message: parent_resolution === 'saved' ? 'Parent change saved.' : 'Parent change stopped.' };
+      }
+      case 'asset.edit': {
+        const result = await edits.save(input, owner.user_id);
+        if (result.classChanged && result.asset?.class_id === BODY_CLASS_ID) {
+          try { bodySummary()?.ensure(result.asset); } catch { /* As for class.apply, retry from the Body page. */ }
+        }
+        if (input.patch.belongs_to !== undefined && result.asset) {
+          const words = followWearableBody(asset(input.id));
+          const message = input.patch.belongs_to === null ? 'Parent removed.' : 'Parent updated.';
+          return { id: input.id, message: [message, words, result.pending && 'Task changes are still pending.'].filter(Boolean).join(' ') };
+        }
+        if (input.fact_field) return { id: input.id, fact_resolution: 'saved', message: result.replayed
+          ? 'This fact was already saved. Showing its current value.' : result.pending ? 'Fact saved. Task changes are still pending.' : 'Fact saved.' };
+        if (result.pending) return { id: input.id, message: 'Asset updated. Task changes are still pending.' };
+        return { id: input.id, message: result.replayed ? 'This edit was already saved. Showing the latest details.' : 'Asset updated.' };
+      }
       case 'asset.update': {
         const previous = asset(input.id);
+        if (origin === 'webclient' && input.patch.belongs_to !== undefined && previous.class_id !== PURSUIT_CLASS_ID)
+          throw new RpcError('resource_changed', 'Reload the webclient to review the parent before saving.', 409);
+        // The former fact editor submitted a single scalar with no review.
+        // Pursuit changes and structured settings use separate commands on this route.
+        if (origin === 'webclient' && previous.class_id !== PURSUIT_CLASS_ID && Object.keys(input.patch).length === 1) {
+          const entries = Object.values(input.patch.attributes ?? input.patch.settings ?? {});
+          if (entries.length === 1 && ['string', 'number', 'boolean'].includes(typeof entries[0]))
+            throw new RpcError('resource_changed', 'Reload the webclient to review this fact before saving.', 409);
+        }
+        // Cached Record date forms send a bare dates patch with no revision. The
+        // pursuit editor owns target_on. Body chat records birth date with its approval.
+        if (origin === 'webclient' && input.patch.dates && Object.keys(input.patch).length === 1
+          && !(previous.class_id === PURSUIT_CLASS_ID && Object.keys(input.patch.dates).every(key => key === 'target_on')))
+          throw new RpcError('resource_changed', 'Reload the webclient to review this date before saving.', 409);
         if (input.patch.status && ['sold', 'lost', 'retired'].includes(input.patch.status) && input.patch.status !== previous.status && !input.confirm_retirement) throw new Error('Review the parts, contracts and open occurrences before retiring this asset');
+        if (input.pursuit_end_revision !== undefined || (previous.class_id === PURSUIT_CLASS_ID && input.patch.status === 'retired')) {
+          if (previous.class_id !== PURSUIT_CLASS_ID || input.patch.status !== 'retired'
+            || (previous.status !== 'active' && previous.status !== 'lent')
+            || input.pursuit_end_revision !== pursuitEndReview(previous).revision) {
+            throw new Error('The pursuit or its parts changed. Refresh and review what will end before trying again.');
+          }
+        }
         // 2026-12-11 (D-342 §52) — a pause ended from Yours is ended at this server's time at the latest: a device clock ahead
         //   of it would hold off a no the owner gives just after.
         const lifted = input.patch.settings?.pause_lifted_at;
@@ -1009,49 +1313,33 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           ...(reason ? { reason } : { keepReason: true as const }) }] });
         return { id: pursuit.id, message: `${pursuit.name} is paused until ${input.until}.` };
       }
+      case 'asset.replace.resolve': {
+        const state = replacements.resolve(input);
+        return { id: input.asset_id, replacement_resolution: state,
+          message: state === 'saved' ? 'Asset replaced.' : 'Replacement request stopped.' };
+      }
       case 'asset.replace': {
         const changes = replacements.apply(input, ownerArgs(owner).source, now());
         for (const { before, after } of changes) deps.dispatchers.ruleAssetWritten(after, before);
         for (const { after } of changes) {
           try {
-            if (after.id === input.asset_id) await deps.occurrences.retireAsset(after.id);
+            if (after.status === 'retired') await deps.occurrences.retireAsset(after.id);
             else await deps.occurrences.reconcileAsset(after.id);
           } catch (error) { console.warn('[assets] replacement clock reconcile failed; the minute service will retry', error); }
         }
         return { id: input.asset_id, message: 'Asset replaced.' };
       }
-      case 'asset.record_attribute_reading': {
-        await deps.dispatchers.assetRecordAttributeReading(input, owner);
-        return { id: input.id, message: 'Reading recorded. The original text is unchanged.' };
-      }
-      case 'asset.reading.correct': {
-        const written = deps.work.readingCorrections.apply(input, now());
-        if (written) {
-          deps.dispatchers.ruleAssetWritten(written.after, written.before);
-          try { await deps.occurrences.reconcileAsset(written.after.id); }
-          catch (error) { console.warn('[assets] reading correction clock reconcile failed; the minute service will retry', error); }
-        }
-        return { id: input.asset_id, message: 'correction_id' in input.target ? 'Reading restored.' : 'Reading marked incorrect.' };
-      }
-      case 'asset.add_evidence': {
-        if (!deps.annotations) throw new Error('File links are unavailable');
-        const files = deps.fileEvidence;
-        if (!files) throw new Error('File versions are unavailable');
-        await deps.dispatchers.assetAddEvidence(input, owner, assetId => {
-          const attachment = deps.db.prepare(`SELECT to_id FROM ${LINK_TABLE} WHERE id=? AND from_collection='asset' AND from_id=? AND to_collection='file' AND role='attachment'`)
-            .get(input.attachment_id, assetId) as { to_id: string } | undefined;
-          const selected = input.evidence.id;
-          if (!attachment || (input.replace_evidence ? files.rootId(attachment.to_id) : attachment.to_id) !== selected) {
-            throw new Error('This file is no longer attached. Refresh and choose supporting evidence again.');
-          }
-          if (input.replace_evidence && files.rootId(input.replace_evidence.id) !== selected) {
-            throw new Error('Choose the current version of the same supporting file.');
-          }
-          return files.retainEvidence(assetId, selected, input.selection_revision);
-        });
-        return { id: input.id, message: input.replace_evidence ? 'Document evidence confirmed.' : 'Document evidence added.' };
-      }
-      case 'asset.delete': if (!input.confirmed) throw new Error('Confirm removing the asset and its open clocks');
+      case 'asset.record_attribute_reading': return copies.record(input, owner, origin === 'webclient');
+      case 'asset.attribute_reading.resolve': return copies.resolve(input, owner.user_id);
+      case 'asset.reading.correct': return corrections.apply(input, owner.user_id);
+      case 'asset.reading.resolve': return corrections.resolve(input, owner.user_id);
+      case 'asset.add_evidence': return evidence.save(input, owner, origin === 'webclient');
+      case 'asset.evidence.resolve': return evidence.resolve(input, owner.user_id);
+      case 'asset.delete.save':
+      case 'asset.delete.resolve': return deletions.change(input, owner.user_id, now());
+      case 'asset.delete':
+        if (origin === 'webclient') throw new RpcError('resource_changed', 'Refresh the webclient to review this asset before deleting it.', 409);
+        if (!input.confirmed) throw new Error('Confirm removing the asset and its open clocks');
         await deps.dispatchers.assetDelete({ id: input.id }); return { message: 'Asset removed.' };
       case 'asset.automatic_updates': {
         const { asset } = await deps.dispatchers.assetAllowAutomaticUpdates({ id: input.id, path: input.path, expected: input.expected }, owner);
@@ -1060,15 +1348,31 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           : 'Automatic updates allowed. Your entry stays until a fresh authorized observation arrives.' };
       }
       case 'asset.link': {
+        // Cached parent pickers have neither a reviewed assignment nor a save receipt.
+        if (origin === 'webclient') throw new RpcError('resource_changed', 'Reload the webclient to review the parent before saving.', 409);
         await update(input.id, { belongs_to: input.parent_id }, owner);
         // D-339 slice 20 — a Wearable moved under a Body: its sync check sets itself up. Slice 22: moved out of one,
         // its check is switched off until it belongs to a Body again.
         const words = followWearableBody(asset(input.id));
         return { message: words ? `Parent updated. ${words}` : 'Parent updated.' };
       }
-      case 'asset.same_thing': await sameThing(input.id, input.other_id, input.merge, owner); return { message: input.merge ? 'References now point to the kept asset. Both source records remain in history.' : 'The two source records are linked.' };
-      case 'class.save': classes.saveOwner(input.preset, input.create === true); return { id: input.preset.id, message: 'Class saved. Existing assets keep their edited rows.' };
-      case 'class.delete': classes.deleteOwner(input.id); return { message: 'Class removed. Existing assets keep their rules.' };
+      case 'asset.record_link': {
+        const state = recordLinks.save(input);
+        return { id: input.asset_id, link_resolution: state, message: state === 'linked'
+          ? 'Records linked. Each keeps its own history.' : 'Link removed. Both records keep their own history.' };
+      }
+      case 'asset.record_link.resolve': {
+        const state = recordLinks.resolve(input);
+        return { id: input.asset_id, link_resolution: state, message: state === 'stopped'
+          ? 'The request was stopped. It made no changes.' : state === 'linked'
+            ? 'The link was saved. Current links are shown below.' : 'The link was removed. Current links are shown below.' };
+      }
+      case 'asset.same_thing':
+        if (origin === 'webclient' && input.merge !== true)
+          throw new RpcError('resource_changed', 'Reload the webclient to review both records before linking.', 409);
+        await sameThing(input.id, input.other_id, input.merge, owner); return { message: input.merge ? 'References now point to the kept asset. Both source records remain in history.' : 'The two source records are linked.' };
+      case 'class.save': classes.saveOwner(input.preset, input.create, input.request_id); return { id: input.preset.id, message: 'Class saved. Existing assets keep their edited rows.' };
+      case 'class.delete': classes.deleteOwner(input.id, { version: input.expected_version, revision: input.expected_revision }); return { message: 'Class removed. Existing assets keep their rules.' };
       case 'class.apply': await applyClass(input.asset_id, input.class_id, owner); return { message: 'Class applied; pinned rules and known facts kept.' };
       case 'proposal.create': { const proposal = proposals.ensure({ ...input.proposal, origin: 'owner' }, now()); return { id: proposal.id, message: 'Proposal saved for review.' }; }
       case 'proposal.edit': proposals.edit(input.id, { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.payload !== undefined ? { payload: input.payload } : {}) }, now()); return { message: 'Proposal updated.' };
@@ -1077,10 +1381,24 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         let changed = 0; const failed: NonNullable<YoursCommandResult['failed']> = [];
         for (const id of new Set(input.ids)) {
           try { await runOne(id, async () => { const proposal = proposals.read(id); if (!proposal) throw new Error('Proposal not found');
-            const result = await accept(proposal, owner); proposals.outcome(id, 'accepted', now(), result); }); changed += 1; }
+            const result = await accept(proposal, owner);
+            // An accepted retry keeps its original result. An old screen can
+            // also submit an offer the owner has since excluded or dismissed.
+            const saved = proposals.outcome(id, 'accepted', now(), result);
+            if (saved.state === 'accepted') changed++;
+            else failed.push({ id, unavailable: true, reason: saved.state === 'retracted'
+              ? 'This proposal was withdrawn.' : 'This proposal was already dismissed.' });
+          }); }
           catch (error) { failed.push({ id, reason: error instanceof Error ? error.message : String(error) }); }
         }
-        return { changed, ...(failed.length ? { failed } : {}), message: `${changed} proposal${changed === 1 ? '' : 's'} accepted.${failed.length ? ` ${failed.length} need more information.` : ''}` };
+        const trip = changed === 1 && input.ids.length === 1 ? proposals.read(input.ids[0]!) : undefined;
+        if (trip?.kind === 'trip') return { changed, message: await tripSaved(record(trip.payload.trip) as unknown as TripDetails) };
+        const unavailable = failed.filter(row => row.unavailable).length;
+        const pending = failed.length - unavailable;
+        const message = [`${changed} proposal${changed === 1 ? '' : 's'} accepted.`,
+          unavailable ? `${unavailable} no longer available.` : '', pending ? `${pending} need more information.` : ''].filter(Boolean).join(' ');
+        return { changed, ...(failed.length ? { failed } : {}),
+          message: input.ids.length === 1 && unavailable ? failed[0]!.reason : message };
       }
       case 'proposal.dismiss': {
         if (!['not_now', 'not_this_one', 'never_this_kind', 'wrong', 'not_an_asset'].includes(input.code)) throw new Error('Choose a dismissal reason');
@@ -1089,10 +1407,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           if (proposal.kind === 'recall' && input.episode_correction) {
             const id = text(input.episode_correction.id, 'Episode');
             if (id !== proposal.payload.episode_id) throw new Error('Correct this proposal’s own episode');
-            const previous = history.episode(id);
-            history.saveEpisode({ ...input.episode_correction, basis: 'declared', storage_reason: 'owner_correction' }, now());
-            history.recordOwnerCorrection(id, now(), previous?.assembly_rule);
-            deps.situations.measure('episode.correction', 1, { basis: previous?.basis ?? 'inferred' }, now(), `episode-correction:${id}:${now()}`);
+            return episodeEdits.save({ action: 'episode.save', episode: input.episode_correction }, input.id);
           } else {
             if (!input.correction) throw new Error('Choose the underlying fact to correct');
             await update(input.correction.asset_id, input.correction.patch, owner);
@@ -1115,13 +1430,32 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'occurrence.renewed': await renewed(input.id, input.on); return { message: 'New date saved. This task is done, and the next reminders follow the new date.' };
       case 'occurrence.acknowledge': acknowledge(input.id);
         return { message: 'Noted. It stays open until its new date is entered under Yours → Due, and Today shows it again at its next reminder.' };
-      case 'rule.save': await saveRule(input.asset_id, input.rule, owner, input.confirm_floor_mute, input.expected_mileage_service); return { message: 'Rule saved.' };
-      case 'rule.delete': {
-        const current = asset(input.asset_id); const rule = current.rules.find(rule => rule.id === input.rule_id);
-        if (rule?.consequence === 'floor' && !input.confirm_floor_delete) throw new Error('Confirm removing this safety, legal or travel clock');
-        await update(current.id, { rules: current.rules.filter(rule => rule.id !== input.rule_id) }, owner); return { message: 'Rule removed; its open occurrence is cancelled.' };
+      case 'rule.save': {
+        if (input.creating && asset(input.asset_id).rules.some(rule => rule.id === input.rule.id))
+          throw new RpcError('resource_changed', 'A rule with this identity already exists. Review the saved rule.', 409);
+        await saveRule(input.asset_id, input.rule, owner, input.confirm_floor_mute, input.expected_mileage_service);
+        return { message: 'Rule saved.' };
       }
-      case 'suppression.save': return { id: proposals.saveSuppression(input.suppression, now()).id, message: 'Suppression saved for all memory suggestions.' };
+      case 'rule.delete': case 'rule.mute': case 'rule.edit': case 'rule.replace_task': {
+        const decision = ruleEdits.prepare(input);
+        if (decision.replace) {
+          await decision.replace();
+          return { message: 'A new task is in Due. The cancelled task stays in history.' };
+        }
+        if (decision.remove) {
+          const current = asset(input.asset_id);
+          await update(current.id, { rules: current.rules.filter(rule => rule.id !== input.rule_id) }, owner);
+          return { message: 'Rule removed.' };
+        }
+        await saveRule(input.asset_id, decision.next, owner,
+          input.action !== 'rule.replace_task' && input.action !== 'rule.delete' && input.confirm_floor_mute === true,
+          input.action === 'rule.edit' ? input.expected_mileage_service : undefined);
+        return { message: input.action === 'rule.mute' ? input.muted ? 'Reminders muted.' : 'Reminders unmuted.' : 'Rule saved.' };
+      }
+      case 'suppression.save': return deps.db.transaction(() => {
+        const row = proposals.saveSuppression(input.suppression, now());
+        return { id: row.id, message: refreshOffers('Exclusion saved.') };
+      }).immediate();
       case 'suppression.delete': proposals.deleteSuppression(input.id); return { message: 'Suppression removed.' };
       case 'sphere.source': { const result = spheres.setSource(input.source, input.sphere); return { message: `Source placement updated. ${result.retained} items keep the placement you pinned.` }; }
       case 'sphere.item':
@@ -1136,16 +1470,11 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         } else spheres.setItem(input.ref, input.sphere);
         return { message: 'Item placement updated. You can apply it to its source separately.' };
       case 'unmatched.dismiss': await notifier?.dismissUnmatchedAskReply(input.id); return { message: 'Unmatched reply dismissed; no item changed.' };
-      case 'occasion.save': {
-        const previous = input.occasion.id ? history.occasion(input.occasion.id) : null;
-        if (previous && !input.confirm_floor_mute && previous.rules.some(rule => rule.enabled && !rule.muted && rule.consequence === 'floor' && (() => {
-          const next = input.occasion.rules.find(value => value.id === rule.id);
-          return input.occasion.muted || silencesClock(next);
-        })())) throw new Error('Confirm stopping this safety, legal or travel clock');
-        const occasion = history.saveOccasion(ownerZoned({ ...input.occasion,
-          ...(previous?.source ? { source_pinned: true, ...(previous.month_day !== input.occasion.month_day ? { source_next_on: undefined } : {}) } : {}) }), now());
-        await deps.reminders?.tick(); return { id: occasion.id, message: occasion.after_each === true ? 'Occasion saved: after each one, Recued asks when the next is.' : occasion.source_next_on !== undefined && !occasion.source ? 'Occasion saved with its one-time clock.' : 'Occasion saved with its annual clock.' };
-      }
+      case 'occasion.save':
+      case 'occasion.rule':
+      case 'occasion.mute':
+      case 'occasion.next':
+      case 'occasion.delete': return occasionEdits.change(input);
       // D-407 slice 5 (§4.1, Q4, Q5) — the Occasion tick on an event in the owner's calendar: an occasion wraps it, or it
       // is the next one of an occasion waiting for its date; on an event held already, its privacy. The event is never
       // written.
@@ -1165,48 +1494,19 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           : outcome === 'waiting' ? 'The event is let go, and its occasion waits for its next date again. The event stays in your calendar.'
             : 'The event is not an occasion now. It stays in your calendar.' };
       }
-      // D-407 slice 2 — "When is the next one?": its date sets the next one; `null` ("No next one") ends it, and it
-      // stays a one-time occasion that has happened.
-      case 'occasion.next': {
-        const occasion = history.occasion(input.id);
-        if (!occasion) throw new Error('Occasion not found');
-        if (occasion.after_each !== true) throw new Error('This occasion does not ask for its next date');
-        const { after_each: _after, ...rest } = occasion;
-        if (input.on === null) {
-          history.saveOccasion(rest, now()); await deps.reminders?.tick();
-          return { id: occasion.id, message: 'No next one: it keeps its last date.' };
-        }
-        const today = assetDateAt(now(), goalZone());
-        if (typeof input.on !== 'string' || !isAssetDate(input.on) || input.on < today) throw new Error(`Choose ${today} or a later date`);
-        // Its time of day, on its own zone, else the owner's; `null` makes it a day again.
-        // A day again keeps no alert either: an alert is minutes before a time.
-        const { time: _time, time_zone: _zone, alert_minutes: _alert, ...untimed } = occasion;
-        if (input.time !== undefined && input.time !== null && (typeof input.time !== 'string' || !OCCASION_TIME.test(input.time))) throw new Error('Choose a time as HH:mm');
-        const timed = input.time === undefined ? occasion : input.time === null ? untimed : { ...occasion, time: input.time, time_zone: occasion.time_zone ?? goalZone() };
-        history.saveOccasion({ ...timed, source_next_on: input.on, month_day: input.on.slice(5) }, now()); await deps.reminders?.tick();
-        return { id: occasion.id, message: `Next one saved: ${input.on}${typeof input.time === 'string' ? ` at ${input.time}` : ''}.` };
-      }
-      case 'occasion.delete':
-        if (!input.confirm_floor_delete && history.occasion(input.id)?.rules.some(rule => rule.enabled && rule.consequence === 'floor')) throw new Error('Confirm removing this safety, legal or travel clock');
-        history.deleteOccasion(input.id); await deps.reminders?.tick(); return { message: 'Occasion removed; its open clocks will be withdrawn.' };
       case 'contact_interaction.save':
       case 'contact_interaction.remove':
         if (!contactInteractions) throw new Error('Contact interactions are unavailable');
         return contactInteractions.change(input);
-      case 'episode.save': {
-        const previous = input.episode.id ? history.episode(input.episode.id) ?? (await deps.episodeRuntime?.ownerEpisodes())?.find(row => row.id === input.episode.id) : null;
-        const episode = history.saveEpisode({ ...input.episode, ...(input.episode.where ? { where: history.place(input.episode.where.name) } : {}),
-          basis: 'declared', storage_reason: previous ? 'owner_correction' : 'owner_record' }, now());
-        if (previous?.basis !== 'declared' && previous) {
-          history.recordOwnerCorrection(episode.id, now(), previous.assembly_rule);
-          deps.situations.measure('episode.correction', 1, { basis: previous.basis }, now(), `episode-correction:${episode.id}:${now()}`);
-        }
-        return { id: episode.id, message: 'Episode saved from your record.' };
-      }
+      case 'episode.save':
+      case 'episode.edit': return episodeEdits.save(input);
       case 'episode.delete': {
         // An assembled episode is not stored, so its evidence comes from the assembly.
         const assembled = history.episode(input.id) ? undefined : (await deps.episodeRuntime?.ownerEpisodes())?.find(row => row.id === input.id);
-        history.deleteEpisode(input.id, now(), input.suppress !== false, assembled?.evidence, assembled?.title);
+        deps.db.transaction(() => {
+          history.deleteEpisode(input.id, now(), input.suppress !== false, assembled?.evidence, assembled?.title);
+          episodeEdits.withdraw(input.id, now());
+        }).immediate();
         return { message: 'Episode removed. It will not be suggested again.' };
       }
       case 'episode.hide': {
@@ -1234,11 +1534,11 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         await deps.homeAssistant.configure(input); return { message: input.connection_name === null ? 'Home Assistant projection stopped.'
           : 'Home Assistant list saved. Shared assets’ open tasks will show there; you mark them done in Recued.' };
       }
-      case 'trip.save': trips.save(input.trip); return { message: 'Trip details saved. Each traveller’s own passport is checked.' };
-      case 'binding.save': {
-        const { id } = enrolWriter(input.asset_id, input.recipe_id, input.fields, input.expected_recipe_hash);
-        return { id, message: 'This recipe version can write only the selected readings and conditions. Copy its binding id into the recipe settings.' };
-      }
+      case 'trip.save': trips.save(input.trip); return { message: await tripSaved(input.trip) };
+      case 'binding.save':
+      case 'binding.disable':
+      case 'binding.resolve':
+        return writerChanges.apply(input, owner.user_id, origin === 'webclient');
       // D-339 slice 20 — "Set up the sync check" on a Wearable's page, the owner's own act.
       case 'wearable.check.setup': {
         const current = asset(input.asset_id);
@@ -1260,44 +1560,80 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         if (!done) throw new Error('The summary can’t be set up here: install Body signals first');
         return { id: done.binding_id, message: bodySummaryWords(done) };
       }
-      case 'binding.disable': {
-        const old = deps.work.listAssetObservationBindings(input.asset_id).find(row => row.id === input.id); if (!old) throw new Error('Binding not found');
-        deps.work.bindAssetObservations({ ...old, enabled: false }); return { message: 'Observation writer disabled.' };
-      }
-      case 'file.attach': {
-        asset(input.asset_id); if (!deps.annotations) throw new Error('File links are unavailable');
-        const id = text(input.record_id, 'File');
-        if (!id.startsWith('file:')) throw new Error('Choose a file from the file browser');
-        const old = (await deps.annotations.listLinks({ from_collection: 'asset', from_id: input.asset_id, role: 'attachment', to_collection: 'file', to_id: id })).find(row => row.to_collection === 'file' && row.to_id === id);
-        const link = old ?? await deps.annotations.link({ from_collection: 'asset', from_id: input.asset_id, to_collection: 'file', to_id: id,
-          role: 'attachment', authored_by_recipe_id: 'owner', origin_actor: 'user_self', origin_surface: 'client_rpc' });
-        return { id: link._id, message: 'File attached by reference.' };
-      }
-      case 'file.detach': {
-        const current = asset(input.asset_id); if (!deps.annotations) throw new Error('File links are unavailable');
-        const links = await deps.annotations.listLinks({ from_collection: 'asset', from_id: input.asset_id, role: 'attachment', to_collection: 'file', to_id: text(input.record_id, 'File') });
-        const link = links.find(row => row._id === input.link_id);
-        if (!link) throw new Error('Attachment not found');
-        const documents = { ...record(current.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE]) };
-        if (links.length === 1 && Object.hasOwn(documents, link.to_id)) {
-          delete documents[link.to_id];
-          await update(current.id, { attributes: { [ASSET_DOCUMENT_DETAILS_ATTRIBUTE]: documents } }, owner);
-        }
-        await deps.annotations.deleteLink(link._id); return { message: 'Attachment removed.' };
-      }
+      case 'file.attach':
+      case 'file.detach':
       case 'file.details': {
-        const current = asset(input.asset_id); if (!deps.annotations) throw new Error('File links are unavailable');
-        const details = normalizeAssetDocumentDetails(input.details);
-        const link = (await deps.annotations.listLinks({ from_collection: 'asset', from_id: current.id, role: 'attachment', to_collection: 'file', to_id: text(input.record_id, 'File') })).find(row => row._id === input.link_id);
-        if (!link) throw new Error('Attachment not found');
-        const documents = { ...record(current.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE]) };
-        if (Object.keys(details).length) documents[link.to_id] = details; else delete documents[link.to_id];
-        await update(current.id, { attributes: { [ASSET_DOCUMENT_DETAILS_ATTRIBUTE]: documents } }, owner);
-        return { message: 'Document details saved.' };
+        const links = deps.annotations;
+        if (!links) throw new Error('File links are unavailable');
+        const id = text(input.record_id, 'File');
+        // Keep the read, comparison and write on the same SQLite connection. Another
+        // document may have changed since this page opened. Always use the current map.
+        const saved = deps.db.transaction(() => {
+          const current = asset(input.asset_id);
+          if (!links.outboundLinksSync) throw new Error('File links are unavailable');
+          const matches = links.outboundLinksSync('asset', current.id)
+            .filter(link => link.role === 'attachment' && link.to_collection === 'file' && link.to_id === id);
+          if (input.action === 'file.attach') {
+            if (!id.startsWith('file:')) throw new Error('Choose a file from the file browser');
+            if (!links.linkSync || !deps.fileEvidence?.configured()) throw new Error('The file library is unavailable.');
+            if (!input.selection_revision) throw new Error('Reload the webclient and select the file again.');
+            const selected = deps.fileEvidence.selection(id);
+            if (selected.file_id !== id || (selected.source_file_id && selected.source_file_id !== id)
+              || selected.selection_revision !== input.selection_revision) {
+              throw new RpcError('file_selection_changed', 'This file changed. Check the latest version before attaching it.', 409);
+            }
+            const link = matches[0] ?? links.linkSync({ from_collection: 'asset', from_id: current.id, to_collection: 'file', to_id: id,
+              role: 'attachment', authored_by_recipe_id: 'owner', origin_actor: 'user_self', origin_surface: 'client_rpc' });
+            return { id: link._id, message: 'File attached by reference.' };
+          }
+          const link = matches.find(row => row._id === input.link_id);
+          if (!link) throw new Error('Attachment not found. Refresh to see the current files.');
+          if (!input.expected_details) throw new Error('Reload the webclient to review the current document details.');
+          const previous = assetDocumentDetails(current, id);
+          const last = matches.length === 1;
+          if (JSON.stringify(previous) !== JSON.stringify(normalizeAssetDocumentDetails(input.expected_details))
+            || (input.action === 'file.detach' && input.expected_last_reference !== last)) {
+            throw new RpcError('resource_changed', 'This attachment changed. Review its current details.', 409);
+          }
+          const documents = { ...record(current.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE]) };
+          if (input.action === 'file.detach') {
+            if (!links.deleteLinkSync?.(link._id)) throw new Error('Attachment not found');
+            if (!last || !Object.hasOwn(documents, id)) return { message: 'Attachment removed.' };
+            delete documents[id];
+          } else {
+            const details = normalizeAssetDocumentDetails(input.details);
+            if (Object.keys(details).length) documents[id] = details;
+            else delete documents[id];
+          }
+          const source = deps.work.getSource(current.source_id);
+          if (source?.source_kind !== 'builtin' || !source.write_capable) throw new Error('This asset cannot be edited.');
+          const after = deps.work.writeAsset({ id: current.id, source_id: current.source_id, source: ownerArgs(owner).source,
+            attributes: { [ASSET_DOCUMENT_DETAILS_ATTRIBUTE]: documents } }, now());
+          return { before: current, after, message: input.action === 'file.detach' ? 'Attachment removed.' : 'Document details saved.' };
+        }).immediate();
+        if ('after' in saved && saved.after && saved.before && JSON.stringify(saved.before) !== JSON.stringify(saved.after)) {
+          deps.dispatchers.ruleAssetWritten(saved.after, saved.before);
+          try {
+            if (['sold', 'lost', 'retired'].includes(saved.after.status)) await deps.occurrences.retireAsset(saved.after.id);
+            else await deps.occurrences.reconcileAsset(saved.after.id);
+          } catch (error) { console.warn('[assets] immediate clock reconcile failed; the minute service will retry', error); }
+        }
+        return { message: saved.message, ...('id' in saved ? { id: saved.id } : {}) };
       }
-      case 'place.save': {
-        const known = history.place(input.name);
-        return { id: history.savePlace({ ...input, ...(!input.key && !known.key.startsWith('label:') ? { key: known.key, name: known.name } : {}) }).key, message: 'Place names now refer to the same place.' };
+      case 'place.save':
+      case 'place.exclude': {
+        if (typeof input.name !== 'string' || !input.name.trim()) throw new Error('Enter a place name.');
+        return deps.db.transaction(() => {
+          const known = history.place(input.name);
+          const existing = known.key.startsWith('label:') ? undefined : known;
+          if (input.action === 'place.exclude') {
+            const place = existing ?? history.savePlace({ name: input.name.trim(), aliases: [] });
+            const row = proposals.saveSuppression({ kind: 'place', value: place.key }, now());
+            return { id: row.id, message: refreshOffers(`${place.name} excluded from memory suggestions.`) };
+          }
+          const place = history.savePlace({ ...input, ...(!input.key && existing ? existing : {}) });
+          return { id: place.key, message: refreshOffers(`Names saved for ${place.name}.`) };
+        }).immediate();
       }
       case 'delivery.update': if (!scheduled) throw new Error('The overview service is unavailable'); streamsTookOver(); scheduled.setSettings(input.settings); return { message: 'Overview schedule saved.' };
       case 'delivery.send_now': if (!scheduled) throw new Error('The overview service is unavailable'); streamsTookOver(); await scheduled.sendNow(); return { message: 'Overview checked. It sends only when something changed.' };
@@ -1331,6 +1667,23 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'stream.preview': {
         if (!scheduled || !scheduled.streamsActive()) throw new Error('This server has no streams yet');
         return { message: '', preview: await scheduled.streamPreview(input.stream) };
+      }
+      // 2026-12-24 (D-343 §10.65; the owner: "go ahead") — the app's one question after a pursuit is added: a small idea in
+      // the morning and a short check-in in the evening. The yes sets what Today's Daily stream and the pursuit's own "Ask
+      // me in the evening" set, and nothing else.
+      case 'pursuit_messages.offer': {
+        const offered = scheduled?.pursuitMessages.offer(asset(input.id));
+        return { message: '', ...(offered ? { pursuit_messages: offered } : {}) };
+      }
+      case 'pursuit_messages.turn_on': {
+        if (!scheduled) throw new Error('The overview service is unavailable');
+        const pursuit = asset(input.id);
+        if (pursuit.class_id !== PURSUIT_CLASS_ID) throw new Error(`${pursuit.name} is not a pursuit`);
+        const pursuit_messages = scheduled.pursuitMessages.turnOn({ morning: input.morning, evening: input.evening, channel: input.channel });
+        if (pursuit.settings.evening !== true) await update(pursuit.id, { settings: { evening: true } }, owner);
+        try { await scheduled.syncStreamSuggestions('daily'); }
+        catch (error) { throw new Error(`Both are on, but the morning ideas could not be set up: ${error instanceof Error ? error.message : String(error)}`); }
+        return { id: pursuit.id, message: 'Morning idea and evening check-in are on.', pursuit_messages };
       }
       // D-343 slice 4 — Close the day: its settings, Send now, and Today's "Close the day", which opens a
       // conversation holding today's evening notice for the app's reply to quote (ruling 20).
@@ -1436,7 +1789,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     for (const { source, sphere } of spheres.sources()) sources.set(source, { source, name: source, ...(sphere ? { sphere } : {}) });
     return [...sources.values()];
   };
-  const snapshot = async (input: YoursReadRequest = {}): Promise<YoursSnapshot> => {
+  const snapshot = async (input: YoursReadRequest = {}, user?: string): Promise<YoursSnapshot> => {
     // D-339 slice 15 — goals refresh only on a read that shows them (the Pursuits tab, an asset's own page), so
     // every other read, an attention read above all (D-325), pays for no pursuit scan; the minute's tick does the rest.
     requireOpen(); deps.episodeRuntime?.refreshSuppressed(); deps.learning?.refreshPending(); refreshQuestions(); refreshClassUpdates();
@@ -1455,6 +1808,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     // D-342 §7 — the Pursuits tab reads pursuits alone, and the Assets tab every asset but them.
     // Every read path below takes this query, so the page, its count and its filters agree.
     const searchQuery = { ...(input.search ? { search: input.search } : {}),
+      ...(input.parent_picker === true ? { asset_parent_search: true as const } : {}),
       ...(input.pursuits ? { asset_class: { id: PURSUIT_CLASS_ID, match: input.pursuits === 'only' ? 'only' as const : 'except' as const } } : {}) };
     const summaryAt = now(); const summaryZone = deps.timeZone?.() ?? 'UTC';
     const lendingToday = assetDateAt(summaryAt, summaryZone);
@@ -1494,8 +1848,14 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const summaryWorkFor = (summaryAssets: readonly Asset[]): Pick<WorkEntityStore, 'readCommitment' | 'assetReadingHistory'> | undefined => {
       if (!summaryAssets.length) return undefined;
       try {
-        const histories = deps.work.assetReadingHistories(summaryAssets.flatMap(asset =>
-          assetSummaryHistoryFields(asset).map(field => ({ asset_id: asset.id, field }))));
+        const histories = deps.work.assetReadingHistories(summaryAssets.flatMap(asset => {
+          // A review also needs disabled clocks and mileage triggers. Batch those
+          // with the summary fields, leaving ordinary list and detail reads alone.
+          const fields = input.include_asset_rule_reviews && input.asset_id === asset.id
+            ? asset.rules.flatMap(({ when }) => when.kind === 'objective' ? [when.field] : when.kind === 'interval' && when.mileage ? ['odometer'] : [])
+            : assetSummaryHistoryFields(asset);
+          return fields.map(field => ({ asset_id: asset.id, field }));
+        }));
         return { readCommitment: deps.work.readCommitment, assetReadingHistory: (id, field, limit) =>
           (limit === undefined || limit === 100 ? histories.get(id)?.get(field) : undefined) ?? deps.work.assetReadingHistory(id, field, limit) };
       } catch { return undefined; /* Preserve individual history errors within the guarded summary. */ }
@@ -1677,22 +2037,25 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       total_assets = deps.work.countByKind('asset', searchQuery);
     }
     const opened = input.asset_id ? assets.find(row => row.id === input.asset_id) : undefined;
-    const assetLoans = opened ? loans.snapshot(opened, lendingToday) : undefined;
+    const readingReview = input.attribute_reading_review && copies.review(input.attribute_reading_review, opened, user);
+    const observationCheck = input.observation_check && observations.check(input.observation_check, opened, user);
+    const assetLoans = opened ? loans.snapshot(opened, lendingToday, input.review_return_date === true ? user ?? 'local' : undefined) : undefined;
     const assetRepairs = opened ? loans.repairSnapshot(opened, lendingToday, input.repair_offset ?? 0) : undefined;
     const assetOpenLoans = onLoan ? loans.openForAssets(assets.map(asset => asset.id), lendingToday) : undefined;
     const assetServiceVisits = opened ? deps.occurrences.serviceVisits(opened, input.service_visit_offset ?? 0,
-      deps.fileEvidence?.configured() === true) : undefined;
+      deps.fileEvidence?.configured() === true, input.service_visit_id) : undefined;
     const assetReplacement = opened ? replacements.status(opened) : undefined;
     const assetContentsChecks = opened ? contentsChecks.snapshot(opened.id, input.contents_check_offset ?? 0) : undefined;
     const assetContentsCheck = opened && input.contents_check_id ? contentsChecks.get(opened, input.contents_check_id) : undefined;
+    const reviewedAsset = input.include_asset_rule_reviews ? opened : undefined;
+    const summaryWork = reviewedAsset || (asset_summaries && (!input.asset_filter || onLoan)) ? summaryWorkFor(assets) : undefined;
     if (asset_summaries && (!input.asset_filter || onLoan)) {
-      const summaryWork = summaryWorkFor(assets);
       for (const asset of assets) { const summary = summarize(asset, undefined, summaryWork); if (summary) asset_summaries.push(summary); }
     }
     if (input.proposal_offset !== undefined && (!Number.isSafeInteger(input.proposal_offset) || input.proposal_offset < 0)) throw new Error('Invalid proposal page');
     // §15.2 — a suggestion also shows on the asset or occasion it would change (P42).
     const subject = input.asset_id ? { collection: 'asset', id: input.asset_id } : input.occasion_id ? { collection: 'occasion', id: input.occasion_id } : undefined;
-    const shown = proposals.list({ state: 'proposed', ...(subject ? { subject } : {}), ...(input.proposal_kind ? { kind: input.proposal_kind } : {}), limit, offset: input.proposal_offset ?? 0 });
+    const shown = proposals.list({ state: 'proposed', ...(subject ? { subject } : {}), ...(input.proposal_kind ? { kind: input.proposal_kind } : {}), limit, offset: input.proposal_offset ?? 0 }).map(asBooked);
     if (input.mark_shown === true) for (const proposal of shown) proposals.markShown(proposal.id, now());
     const today = assetDateAt(now(), deps.timeZone?.() ?? 'UTC');
     // A notice has no commitment to close, so it stays listed only while its
@@ -1707,16 +2070,19 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       const title = `${asset.name}: ${rule.title}`;
       try {
         const clock = assetOccurrenceClock({ asset, rule, row, now: now(), timeZone: deps.timeZone?.() ?? 'UTC',
-          ...(rule.when.kind === 'objective' ? { readings: deps.work.assetReadingHistory(asset.id, rule.when.field) } : {}) });
+          ...(rule.when.kind === 'objective' ? { readings: (summaryWork ?? deps.work).assetReadingHistory(asset.id, rule.when.field) } : {}) });
         return clock || input.include_closed ? { title, due_on: clock?.due_on ?? null } : null;
       } catch (error) {
         console.warn('[yours] Asset notice clock unavailable', row.id, error);
         return input.include_closed ? { title, due_on: null } : null;
       }
     };
-    const occurrences = (occurrenceRows ?? rows.all()).filter(row => (!input.asset_id || row.subject_kind !== 'occasion' && row.asset_id === input.asset_id)
-      && (!input.occasion_id || row.subject_kind === 'occasion' && row.asset_id === input.occasion_id)).flatMap(row => {
+    const pageRows = (occurrenceRows ?? rows.all()).filter(row => (!input.asset_id || row.subject_kind !== 'occasion' && row.asset_id === input.asset_id)
+      && (!input.occasion_id || row.subject_kind === 'occasion' && row.asset_id === input.occasion_id));
+    const reviewTasks = new Map<string, ReturnType<WorkEntityStore['readCommitment']>>();
+    const occurrences = pageRows.flatMap(row => {
       const commitment = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
+      if (reviewedAsset && row.commitment_id) reviewTasks.set(row.commitment_id, commitment);
       if (!input.include_closed && commitment && commitment.lifecycle_state !== 'pending') return [];
       const label = commitment ? { title: commitment.statement, due_on: commitment.promised_for_at === undefined ? null : new Date(commitment.promised_for_at).toISOString().slice(0, 10) } : notice(row);
       if (!label) return [];
@@ -1729,6 +2095,12 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         ...label, question: row.question, commitment, current_ask_id: control.current_ask_id, later_until: control.later_until,
         ...(target ? { closes_by_proof: true as const } : {}), ...(renewal?.current === row.cycle ? { renewal } : {}) }];
     }).sort((a, b) => (a.due_on ?? '9999').localeCompare(b.due_on ?? '9999'));
+    // Review the same receipts as Due, newest first as in byAsset, before the
+    // first asynchronous delivery read. A write still rechecks live storage.
+    const reviews = reviewedAsset && ruleEdits.snapshot(reviewedAsset, [...pageRows].reverse(), {
+      readCommitment: id => reviewTasks.get(id) ?? null,
+      assetReadingHistory: summaryWork?.assetReadingHistory ?? deps.work.assetReadingHistory,
+    });
     const destinations = await notifier?.getReminderDestinations();
     const children = input.asset_id ? deps.work.listAssetChildren(input.asset_id) : [];
     const descendants: Asset[] = []; const seen = new Set<string>(input.asset_id ? [input.asset_id] : []);
@@ -1742,8 +2114,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     // load so counts include receipt changes made during that await.
     const affectedOpen = retiring.size ? rows.all().filter(row => retiring.has(row.asset_id) && row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending').length : 0;
     const parent = input.asset_id && assets[0]?.belongs_to ? deps.work.readAssetEffective(assets[0].belongs_to) : null;
-    const linked = input.asset_id ? (deps.db.prepare('SELECT left_id,right_id FROM asset_identity_links WHERE left_id=? OR right_id=?').all(input.asset_id, input.asset_id) as { left_id: string; right_id: string }[])
-      .flatMap(row => { const linked = deps.work.readAssetEffective(row.left_id === input.asset_id ? row.right_id : row.left_id); return linked ? [linked] : []; }) : [];
+    const linked = opened ? recordLinks.list(opened.id) : undefined;
+    const linkReview = input.review_asset_link !== undefined ? recordLinks.review(input.asset_id ?? '', input.review_asset_link) : undefined;
     // P44 — an occasion's page lists its own history, and no list shows an episode the
     // owner hid; at its own address it still opens. D-343 slice 5 — an asset's page lists the
     // episodes that cite it: a pursuit's history.
@@ -1794,6 +2166,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     // leaves the page saying How often alone.
     let pursuit_schedule: YoursSnapshot['pursuit_schedule'];
     let pursuit_tasks: YoursSnapshot['pursuit_tasks'];
+    let pursuit_task_page: YoursSnapshot['pursuit_task_page'];
     let pursuit_history: YoursSnapshot['pursuit_history']; let pursuit_history_more = false;
     let pursuit_outline: YoursSnapshot['pursuit_outline'];
     let pursuit_path: YoursSnapshot['pursuit_path'];
@@ -1804,7 +2177,13 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       const open = tasks.filter(task => !task.done)
         .sort((a, b) => (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.updated_at - a.updated_at);
       const done = tasks.filter(task => task.done).sort((a, b) => (b.completed_at ?? b.updated_at) - (a.completed_at ?? a.updated_at));
-      pursuit_tasks = [...open, ...done].slice(0, YOURS_PURSUIT_TASKS_MAX);
+      const ordered = [...open, ...done];
+      const size = Math.min(YOURS_PURSUIT_TASKS_MAX, Math.max(1, Math.floor(Number(input.pursuit_task_limit)) || YOURS_PURSUIT_TASKS_MAX));
+      const anchor = input.pursuit_task_id ? ordered.findIndex(task => task.id === input.pursuit_task_id) : -1;
+      const index = anchor >= 0 ? anchor : Math.min(ordered.length - 1, Number(input.pursuit_task_offset) || 0);
+      const offset = Math.max(0, Math.floor(index / size) * size);
+      pursuit_task_page = { offset, total: ordered.length };
+      pursuit_tasks = ordered.slice(offset, offset + size);
       // 2026-12-06 (the owner: "or pursuits if benefit more than one), and the history shows that?"; D-342 §37) — its
       // History: what Close the day recorded of it or of a part counted in it, and the tasks for any of them that were
       // done, newest first, each once, with the part it came through. The parts are those whose work counts in it (§34).
@@ -1852,7 +2231,9 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           if (!pursuitIsMilestone(child)) continue;
           const on = typeof child.dates.target_on === 'string' && isAssetDate(child.dates.target_on) ? child.dates.target_on : undefined;
           const status = child.status === 'active' || child.status === 'lent' ? 'ahead' as const
-            : child.attributes.ended_as === 'reached' ? 'reached' as const : 'let_go' as const;
+            : child.attributes.ended_as === 'reached' ? 'reached' as const
+            : child.attributes.ended_as === 'let_go' ? 'let_go' as const
+            : child.field_sources.status?.ref.startsWith('retirement:') ? 'ended_with_parent' as const : 'ended' as const;
           path.push({ id: child.id, name: child.name, ...(on ? { on } : {}), status, ...(parent.id !== own.id ? { through: { id: parent.id, name: parent.name } } : {}) });
         }
       }
@@ -1869,7 +2250,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         const goal = ['active', 'lent'].includes(pursuit.status) ? readBodyGoal(pursuit.settings) : undefined;
         return goal ? [{ pursuit, goal }] : [];
       });
-      const onBody = input.asset_id && assets[0]?.class_id === BODY_CLASS_ID ? goalPursuits().filter(row => row.goal.asset_id === assets[0]!.id) : [];
+      const onBody = input.asset_id && assets[0]?.class_id === BODY_CLASS_ID ? goalPursuits(assets[0].id) : [];
       const goals = [...shown, ...onBody];
       if (goals.length) goal_progress = goals.map(({ pursuit, goal }) => goalProgress(pursuit, goal));
     } catch (error) { console.warn('[yours] Goal progress unavailable', error); }
@@ -1885,6 +2266,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     }
     if (input.contact_id) { episodes = episodes.filter(row => row.people.includes(input.contact_id!)); derived = derived?.filter(row => row.people.includes(input.contact_id!)); }
     for (const episode of derived ?? []) history.recordShown(episode, now());
+    const episodeReceipt = input.episode_request_id !== undefined ? episodeEdits.receipt(input.episode_request_id) : undefined;
     const occasions = (input.occasion_id ? [history.occasion(input.occasion_id)].filter((value): value is NonNullable<typeof value> => !!value)
       : input.contact_id ? history.forPerson('occasion', input.contact_id, limit, offset) : history.occasions(limit, offset)).filter(row => !input.contact_id || row.people.includes(input.contact_id));
     const placementRefs: SituationRef[] = [...assets.map(row => ({ collection: 'asset', id: row.id })),
@@ -1915,6 +2297,13 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         const row = recipes?.getStored(binding.actor_ref.slice('recipe:'.length));
         return { ...binding, available: ['active', 'lent'].includes(current.status) && (!binding.recipe_hash || !!row && definitionDigest(JSON.parse(row.recipe_json)) === binding.recipe_hash) };
       }));
+    };
+    const writerState = () => {
+      const observation_recipes = recipes?.listStored().flatMap(row => observationSource(row.recipe_id, row) ?? []) ?? [];
+      const observation_bindings = observationBindings();
+      return { observation_recipes, observation_bindings, ...(input.asset_id && assets[0] ? {
+        writer_reviews: writerChanges.reviews(assets[0], observation_recipes, observation_bindings),
+      } : {}) };
     };
     const preferences = (): YoursSnapshot['settings'] => {
       const values = deps.situations.readSettings?.({
@@ -1979,6 +2368,11 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       ...(reading_staleness ? { reading_staleness } : {}),
       ...(input.asset_id && assets[0]?.class_id === BODY_CLASS_ID ? bodyNumbersOnPage() : {}),
       ...(input.asset_id && assets[0]?.holder_contact ? { holder: holderOf(assets[0].holder_contact) } : {}),
+      ...(input.reservation_move ? { reservation_move: loans.reviewMove(input.reservation_move, now()) } : {}),
+      ...(opened && input.review_repair === true ? { repair_review: loans.reviewRepair(opened, lendingToday, user ?? 'local') } : {}),
+      ...(opened && input.review_deletion === true ? { deletion_review: deletions.review(opened.id, user ?? 'local', now()) } : {}),
+      ...(opened && input.review_return === true ? { return_plan: loans.returnPlan(opened, lendingToday, user ?? 'local') } : {}),
+      ...(opened && input.review_pickup ? { pickup_review: loans.reviewPickup(opened, input.review_pickup, lendingToday, user ?? 'local') } : {}),
       ...(assetLoans ? { asset_loans: assetLoans } : {}),
       ...(assetRepairs ? { asset_repairs: assetRepairs } : {}),
       ...(assetOpenLoans ? { asset_open_loans: assetOpenLoans } : {}),
@@ -1987,11 +2381,15 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       ...(assetReplacement ? { asset_replacement: assetReplacement } : {}),
       ...(assetContentsChecks ? { asset_contents_checks: assetContentsChecks } : {}),
       ...(assetContentsCheck ? { asset_contents_check: assetContentsCheck } : {}),
-      related_assets: [...new Map([...(parent ? [parent] : []), ...descendants, ...linked].map(asset => [asset.id, asset])).values()], total_assets,
+      ...(linked ? { asset_links: linked } : {}),
+      ...(linkReview ? { asset_link_review: linkReview } : {}),
+      related_assets: [...new Map([...(parent ? [parent] : []), ...descendants].map(asset => [asset.id, asset])).values()], total_assets,
       ...(input.asset_filter ? { asset_filter: { kind: input.asset_filter, unavailable } } : {}), classes: classes.list(), proposals: shown,
       ...(input.asset_sphere ? { asset_sphere: input.asset_sphere } : {}), ...(input.pursuits ? { pursuits: input.pursuits } : {}),
       ...(pursuit_activity ? { pursuit_activity } : {}),
       ...(goal_progress ? { goal_progress } : {}),
+      ...(reviews ? { asset_rule_reviews: reviews } : {}),
+      ...(input.asset_id && (assets[0]?.class_id === BODY_CLASS_ID || goal_progress) ? { body_edits: true as const } : {}),
       ...(asset_summaries ? { asset_summaries } : {}), total_proposals: proposals.count(), matching_proposals: proposals.count(input.proposal_kind), occurrences,
       household: { telegram: household.telegram(), ...(deps.homeAssistant ? { home_assistant: deps.homeAssistant.read() } : {}),
         ...(sharedAssets ? { shared_assets: sharedAssets } : {}),
@@ -2000,7 +2398,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
           ...(row.display_name ? { display_name: row.display_name } : {}) }] : [];
       }) },
       ...(deps.mailboxes ? { proof_addresses: proofAddresses(deps.mailboxes(), source => proposals.sourceEnabled(source)) } : {}),
-      occasions,
+      occasions, occasion_context: occasionEdits.context(occasions),
       // D-407 slice 3 — said so an app offers the Private choice only to a server that reads it.
       occasion_privacy: true,
       // D-407 slice 2 — and an occasion that comes back whenever the last one says, with its "When is the next one?".
@@ -2010,8 +2408,15 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       // D-407 slice 4 — and an occasion's own calendar event, in the calendar chosen once.
       ...(deps.occasionEvents ? { occasion_calendar_events: true as const, occasion_events: deps.occasionEvents() } : {}),
       episodes,
+      episode_context: episodeEdits.context([...episodes, ...(derived ?? []), ...(pursuit_history ?? []).flatMap(line => line.kind === 'record' ? [line.episode] : [])]),
+      ...(opened && deps.fileEvidence && deps.annotations ? { evidence_review_available: true as const } : {}),
+      ...(readingReview ? { attribute_reading_review: readingReview } : {}),
+      ...(observationCheck ? { observation_check: observationCheck } : {}),
+      ...(episodeReceipt && history.episode(episodeReceipt.id) ? { episode_receipt: { id: episodeReceipt.id } } : {}),
       ...(pursuit_schedule ? { pursuit_schedule } : {}),
-      ...(pursuit_tasks ? { pursuit_tasks } : {}),
+      ...(pursuit_tasks ? { pursuit_tasks, pursuit_task_page } : {}),
+      ...(input.review_pursuit_end && input.asset_id && assets[0]?.class_id === PURSUIT_CLASS_ID
+        ? { pursuit_end_review: pursuitEndReview(assets[0]) } : {}),
       ...(pursuit_history ? { pursuit_history } : {}), ...(pursuit_history_more ? { pursuit_history_more: true as const } : {}),
       ...(pursuit_outline ? { pursuit_outline } : {}),
       ...(pursuit_path ? { pursuit_path } : {}),
@@ -2027,6 +2432,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       ...(deps.episodeRuntime ? { recall_rates: deps.episodeRuntime.rates(), history_receipts: deps.episodeRuntime.receipts(),
         history_evidence: input.trace_id ? [deps.episodeRuntime.trace(input.trace_id)].filter((value): value is NonNullable<typeof value> => !!value) : [],
         ...(derived ? { derived_episodes: derived } : {}) } : {}),
+      ...(input.include_memory_places === true ? { memory_places: history.places() } : {}),
       sources: intake.sources(), situation_dismissals: dismissals.list(now()).map(({ ref: _ref, ...row }) => row), suppressions: proposals.suppressions(), intake: intake.progress(),
       sphere_sources: sphereSources(),
       unmatched_replies: (await notifier?.listUnmatchedAskReplies() ?? []).map(({ id, text, reason, created_at }) => ({ id, text, reason, created_at })),
@@ -2035,11 +2441,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         subscribers: subscribers.store.list().map(row => ({ trigger_id: row.trigger_id, recipe_id: row.recipe_id, pattern: row.pattern, ...(row.read_contract_id ? { contract_id: row.read_contract_id } : {}) })),
         subscriber_contracts: subscribers.contracts.list().filter(row => (row.grant_kind ?? 'standing') === 'standing' && row.revoked_at == null && (row.expiry_at == null || row.expiry_at > now())).map(row => ({ id: row.contract_id, name: row.display_name })),
       } : {}),
-      observation_recipes: recipes?.listStored().flatMap(row => { const recipe = recipes!.get(row.recipe_id);
-        return recipe && definitionDigest(recipe) === definitionDigest(JSON.parse(row.recipe_json)) && observationRecipe(recipe)
-          ? [{ id: row.recipe_id, name: recipe.metadata.name, publisher: row.publisher_id, hash: definitionDigest(recipe) }] : []; }) ?? [],
+      ...writerState(),
       ...(thingRecipes ? { thing_recipes: thingRecipes } : {}),
-      observation_bindings: observationBindings(),
       observation_handoffs: input.asset_id && assets.length ? deps.work.assetObservationHandoffs(input.asset_id) : [],
       phone_ready: reachesPhone(destinations?.destinations),
       ...(scheduled ? { delivery: scheduled.status() } : {}),
@@ -2050,9 +2453,19 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     };
   };
   return {
-    proposals, classes, spheres, history, intake, command: (input: YoursCommand, owner: ExecutionSource) => runOne('yours-command', async () => {
-      const result = await command(input, owner); deps.learning?.refreshPending(); publishProposalEvents(proposals, deps.situations, spheres); return result;
+    /** 2026-12-25 — Chat records that a lent thing came back, on its owner's yes, as Record return on its page does. */
+    lentThings: {
+      out: (thing: Asset) => { requireOpen(); return loans.lentOut(thing); },
+      returned: (id: string, loan_id: string | undefined, owner: ExecutionSource) => runOne('yours-command', () => command(loan_id === undefined
+        ? { action: 'asset.update', id, patch: { status: 'active' } } : { action: 'asset.return', id, loan_id }, owner)),
+    },
+    proposals, classes, spheres, history, intake, command: (input: YoursCommand, owner: ExecutionSource, origin?: 'webclient') => runOne('yours-command', async () => {
+      const result = await command(input, owner, origin); deps.learning?.refreshPending(); publishProposalEvents(proposals, deps.situations, spheres); return result;
     }), snapshot,
+    reviewAssetEdit(input: import('@recued/contracts').YoursAssetEditRequest, user: string) {
+      requireOpen();
+      return edits.review(input, user);
+    },
     replacementReview(input: import('@recued/contracts').AssetReplacementReviewRequest) {
       requireOpen();
       return replacements.review(input);
@@ -2063,7 +2476,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     },
     readingCorrectionReview(input: AssetReadingCorrectionReviewRequest) {
       requireOpen();
-      return deps.db.transaction(() => deps.work.readingCorrections.review(input))();
+      return corrections.review(input);
     },
     serviceCorrectionReview(input: import('@recued/contracts').YoursAssetServiceCorrectionInput) {
       requireOpen();
@@ -2077,23 +2490,24 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       requireOpen();
       return loans.reviewPause(input, now());
     },
-    loanTransferReview(input: import('@recued/contracts').YoursAssetLoanTransferReviewRequest) {
+    loanTransferReview(input: import('@recued/contracts').YoursAssetLoanTransferReviewRequest, owner: string) {
       requireOpen();
-      return loans.reviewTransfer(input, now());
+      return loans.reviewTransfer(input, now(), owner);
     },
     kitReservationReview(input: import('@recued/contracts').YoursKitReservationReviewRequest) {
       requireOpen();
       return loans.reviewKitReservation(input, now());
     },
+    inventoryChoices(input: import('@recued/contracts').AssetInventoryChoiceQuery) { requireOpen(); return inventory.choices(input); },
     listInventory(offset?: number) { requireOpen(); return inventory.list(offset); },
-    readInventory(id: string) { requireOpen(); return inventory.read(id); },
-    startInventory(input: import('@recued/contracts').AssetInventoryStart) { requireOpen(); return inventory.start(input, now()); },
-    markInventory(input: import('@recued/contracts').AssetInventoryMark) { requireOpen(); return inventory.mark(input, now()); },
+    readInventory(id: string) { requireOpen(); return withDays(inventory.read(id)); },
+    startInventory(input: import('@recued/contracts').AssetInventoryStart) { requireOpen(); return withDays(inventory.start(input, now())); },
+    markInventory(input: import('@recued/contracts').AssetInventoryMark) { requireOpen(); return withDays(inventory.mark(input, now())); },
     finishInventory(input: import('@recued/contracts').AssetInventoryFinish) {
       requireOpen();
       const { count, tasks } = inventory.finish(input, now());
       for (const task of tasks) deps.dispatchers.ownerTaskWritten(task);
-      return count;
+      return withDays(count);
     },
     serviceAppointmentChoices(query: string) {
       requireOpen();

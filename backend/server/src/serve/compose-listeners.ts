@@ -1,8 +1,10 @@
 import { createMailReplacementSourceReader } from '../mail-follow-up-replacement-source.js';
 import type { AiAutomationService } from '../ai-automation/ai-automation-service.js';
-import { aiAutomationNoticeInputs, aiAutomationNotifyFirstInputs, composeAiAutomation, aiAutomationErrandsInputs, aiAutomationHiringInputs, aiAutomationStoreOrdersInputs, aiAutomationCommentsInputs, aiAutomationInvoiceRemindersInputs, aiAutomationTenantRequestsInputs, aiAutomationPaidDocumentsInputs,
-  aiAutomationOwnerSettingsInput,
+import { aiAutomationNoticeInputs, aiAutomationNotifyFirstInputs, composeAiAutomation, emailInboxReady, aiAutomationErrandsInputs, aiAutomationHiringInputs, aiAutomationStoreOrdersInputs, aiAutomationCommentsInputs, aiAutomationInvoiceRemindersInputs, aiAutomationTenantRequestsInputs, aiAutomationPaidDocumentsInputs,
+  aiAutomationOwnerSettingsInput, sendAiAutomationNotice, type AiAutomationNoticeDeps,
 } from './compose-ai-automation.js';
+import { composeGoals, dishStartsReader, goalInputs, type ComposedGoals } from './compose-goals.js';
+import type { GoalService } from '../goals/goal-service.js';
 import { getMailMessageAttachments } from '../collections/mail/message-attachments.js';
 import { createMailAttachmentReader } from '../mail-attachment-evidence.js';
 import { createPayoutReadBackNotice } from '../payout-read-back-notice.js';
@@ -20,6 +22,18 @@ import { createMailFollowUpTaskWriter } from '../mail-follow-up-task-create.js';
 import { createMailFollowUpSendService } from '../mail-follow-up-send-service.js';
 import { createMailFollowUpRuntime } from '../mail-follow-up-runtime.js';
 import { requirePreapprovalOwner } from '../preapproval-handler.js';
+import { createInvoiceClaims } from '../ai-automation/invoice-claims.js';
+import { createInvoiceMonitor } from '../ai-automation/invoice-monitor.js';
+import { verifiedInvoiceBook } from '../ai-automation/verified-invoices.js';
+import { createProtectedTime } from '../ai-automation/protected-time.js';
+import { calendarInterval, readMeeting } from '../ai-automation/meeting-monitor.js';
+import { growthReception } from '../ai-automation/growth-reception.js';
+import { createGrowth } from '../ai-automation/growth.js';
+import { growthPack } from '../ai-automation/growth-sources.js';
+import { createAutomationRequests } from '../ai-automation/automation-requests.js';
+import { createGatedReadGrantResolver } from '../read-grant-checker.js';
+import { createSignInMailPage, GMAIL_LIVE_READS } from '../sign-in-mail-view.js';
+import { createAppCalls } from '../app-calls.js';
 import { createKitchenDraftStore, describeKitchenDraftOrigin } from '../kitchen-draft-store.js';
 import { createKitchenPackSourceStore } from '../ingredient-authoring/kitchen-pack-source-store.js';
 import { installedPackInstalledAt } from '../pack-inventory.js';
@@ -29,6 +43,7 @@ import { canonicalizeEmail } from '@recued/contracts';
 import { handleExecute, buildRpcUserExecutionSource } from '../execute-handler.js';
 import { createAutomationRehearsalHost } from '../automation-rehearsal-host.js';
 import { browserPassBrowserFrom } from '../browser-pass-rpc.js';
+import { usualAlertMinutes } from '../collections/calendar/event-alerts.js';
 import { createCalendarTimeBlocks } from '../collections/calendar/time-blocks.js';
 import { createCalendarEventCreationStore } from '../storage/calendar-event-creations.js';
 import { checkAvailabilityPollCalendar, createAvailabilityPollRescheduleCalendar } from '../collections/calendar/availability-poll-calendar.js';
@@ -42,6 +57,11 @@ import { randomBytes } from 'node:crypto';
 import { createSavedDataViewStore } from '../saved-data-view-store.js';
 import { createSavedTaskViewReader } from '../saved-data-view-task-reader.js';
 import { createSavedRecordsViewReader } from '../saved-data-view-records-reader.js';
+import { createExpenseClaims } from '../records/expense-claims.js';
+import { createExpectedFiles } from '../expected-files.js';
+import { MAX_EXPECTED_CSV_BYTES } from '../expected-csv.js';
+import { handleFileRead } from '../collections/file/file-read-handler.js';
+import { createExpectedFileSources } from '../expected-file-sources.js';
 import { createSavedDataViewAlertRuntime } from '../saved-data-view-alert-runtime.js';
 import { createCustomerDecisionWatch } from '../customer-decision-watch.js';
 import { connectionIdentity, connectionRevision } from '../connection-revision.js';
@@ -59,6 +79,7 @@ import { recipeAiAutomationWorks, recipeDeclaresAiAutomation } from '@recued/con
 import { getMailFactBuiltinType } from '@recued/contracts';
 import { createFormDefinitionReader } from '../form-contract-gate.js';
 import { join, dirname } from 'node:path';
+import { isIPv4 } from 'node:net';
 
 import { createCertChainHolder, DEFAULT_PUBLIC_PORT } from '@recued/server-tls';
 import { createCliBinaryReachabilityProbe } from '../cli-binary-reachability.js';
@@ -92,10 +113,12 @@ import { assertRecipeAuthoringGates } from '../recipe-save-handler.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { composeInboundEmailAnswer, emailAnswerAccountsOf } from '../composition/bin/wire-inbound-email-answer.js';
 import { createOwnerCheckPersonAnswersFor } from '../composition/bin/wire-owner-check-person-sweep.js';
+import type { OwnerCheckPersonNotice } from '../owner-check-person-answers.js';
 import { heldCallConversationOf } from '../owner-check-person-chat-call.js';
 import { createOwnerCheckPersonTests } from '../owner-check-person-tests.js';
 import { createEmailCloseDay, emailQuotedLines } from '../email-close-day.js';
 import { repliedClosingTitle } from '../chat-closing-day.js';
+import { takeBackDays } from '../episode-record-tool.js';
 import { emailReplyText } from '@recued/notification';
 import { normalizeRfcMessageId } from '../collections/mail/provider.js';
 import { createOwnerEmailConnection, createOwnerNotificationConnection } from '../composition/bin/owner-email-connection.js';
@@ -112,7 +135,7 @@ import { createMailFollowUpReplyPrepareRuntime, createMailFollowUpReplyPrepareSt
 import { createMailThreadReplyPrepareRuntime, createMailThreadReplyPrepareStore } from '../mail-thread-reply-prepare.js';
 import { createRecordChatService, createRecordChatStore } from '../record-chat-service.js';
 import { createOwnerStorage } from '../owner-storage.js';
-import { buildStorageSurfaceLink, createDiskRoomNotifier } from '../storage/disk-room-notice.js';
+import { createDiskRoomNotifier } from '../storage/disk-room-notice.js';
 import { createCopiesPurge, restartUnderCollectionLock } from '../storage/copies-purge.js';
 import { createConversationsPurge } from '../storage/conversations-purge.js';
 import { createVisitsPurge } from '../storage/visits-purge.js';
@@ -144,7 +167,7 @@ import { createInMemoryAskLandingNonceStore } from '../ask-landing-nonce-store.j
 import { createAskLandingDetailResolver } from '../ask-landing-held-op-details.js';
 import { createAskActionNamer } from '../ask-card-action-name.js';
 import { chainCallName, chainCallPinLabels } from '../chain-call-name.js';
-import { createAskCardDetailResolver } from '../ask-card-held-op-details.js';
+import { createAskCardDetailResolver, heldCallDetailRows } from '../ask-card-held-op-details.js';
 import { resolveArgEditSchema } from '../preflight-arg-schema-resolver.js';
 import { buildResolverDeps } from '../composition/bin/wire-reception-inbox-deps.js';
 import { createAskLandingInboxApproval } from '../ask-landing-inbox-approval.js';
@@ -154,11 +177,19 @@ import { createAuthenticationAccessChecks } from '../authentication-access-check
 import { createInstanceStore } from '../collections/instance-store.js';
 import { findReceptionHoldItem } from '../reception-inbox-handler.js';
 import {
-  buildPacksSurfaceLink,
-  buildUpdatesSurfaceLink,
+  packsPlace,
+  UPDATES_PLACE,
 } from '../ask-landing-answer-link.js';
 import { createListenerPublicAddressFacts } from '../public-address.js';
 import { createWebhookProfileListener } from '../webhook-profile-listener.js';
+import { isOwnNetworkWebhookUrl, webhookOwnNetworkSupported } from '@recued/contracts';
+import {
+  ownNetworkWebhookAddresses,
+  ownNetworkWebhookAddressStands,
+  type OwnNetworkWebhookFacts,
+} from '../webhook-own-network.js';
+import { collectLanInterfaces } from '../cli/url-enumerate.js';
+import { runningInContainer } from '../lifecycle/supervisor.js';
 import { createWebhookProfileRuntimeRegistry } from '../webhook-profile-runtime.js';
 import {
   createBuiltinWebhookDeliveryProfileAdapters,
@@ -294,6 +325,7 @@ import {
   type AskAiAutomationDeps, type HistoryDeps,
 } from '../history-handler.js';
 import { composeAiAutomationAsksApproval } from '../ai-automation/asks-rpc-handler.js';
+import { composeAskKindLine } from '../ai-automation/ask-kind-line.js';
 import { askWaitsForResume } from '../pause-approval.js';
 import type { WsServerHandle } from '../ws-server.js';
 import type { BridgeDispatcher } from '../bridges/dispatcher.js';
@@ -327,8 +359,11 @@ import { supervisorWillRespawn as supervisorRespawns } from '@recued/contracts';
 import { resolveServerTimeZone } from '@recued/contracts';
 import type { Lifecycle } from '../lifecycle/index.js';
 import { recoverPendingAsksOnceRunning } from '../composition/bin/wire-notification-block.js';
+import { composeApprovalAhead } from './compose-approval-ahead.js';
 import type { ArchiveRpcDeps } from '../archive/archive-handler.js';
-import { createHostnameSniBindingLookup } from '../hostname/index.js';
+import { createHostnameSniBindingLookup, createNamedPrograms } from '../hostname/index.js';
+import { createReceptionProgramStore } from '../storage/reception-program-store.js';
+import { onHostnamesChanged } from '../storage/hostname-registry.js';
 import type { CollectionContext } from './compose-collection-context.js';
 import type { ExecutionContext } from './compose-execution-context.js';
 import type { AppContext } from './compose-app-context.js';
@@ -345,8 +380,10 @@ import { removeRetiredShippedRecipes } from '../retired-recipe-removal.js';
 import { forgetTimeRelativeWatcherRecipe } from '../watchers/time-relative-watcher.js';
 import { forgetHttpWatcherRecipe } from '../watchers/http-watcher-memory.js';
 import { createDishAutomation } from '../dish-automation.js';
+import { readDishStarts, readDishStartCounts } from '../dish-start-review.js';
 import { mainDishFor, setDishAuto, setDishPriceSource } from '../dish-handler.js';
-import { bundledPackName, bundledPacksShippingRecipe, loadBundledPackManifests, resolveBundledPackManifest } from '../bundled-pack-source.js';
+import { bundledPackName, bundledPacksShippingRecipe, resolveBundledPackManifest } from '../bundled-pack-source.js';
+import { serverPackOperations } from '../pack-operation-source.js';
 import { startsOnItsOwn } from '@recued/contracts';
 import { createUnattendedSettingsGate } from '../unattended-settings-gate.js';
 import { deleteSchedule, listSchedules, updateSchedule } from '../schedule-handler.js';
@@ -354,11 +391,14 @@ import { createScheduleMailboxSyncReader } from '../schedule-mailbox-sync.js';
 import { createReceptionClosureReview } from '../reception-closure-calendars.js';
 import type { EventTriggerDispatcher } from '../triggers/dispatcher.js';
 import { switchOffUserTriggers } from '../triggers/handler.js';
+import { arrivalOpDepsOf, composeArrivalOffers } from './compose-arrival-offers.js';
+import { composeArrivalSuggestions } from './compose-arrival-suggestions.js';
 import type { PollManagerHandle } from '../watch/poll-manager.js';
 import {
   RpcError,
   catalogSlugForVendor,
-  unionRequiredScopesForConnection,
+  getVendorProvider,
+  managedOAuthRequiredScopes,
   verifyWebclientBundle,
   type ConnectionDataPurgeSummary,
   type IngredientManifest,
@@ -372,6 +412,7 @@ import {
   GENERATED_PACK_PUBLISHER,
   DEFAULT_ROOT_APEX_MODE,
   type FormFieldContractFormView,
+  type HostnameSetProgramResponse,
   type RootApexMode,
   readOwnerOperationOverride,
 } from '@recued/contracts';
@@ -396,6 +437,7 @@ import {
 } from '../connection-handler.js';
 // D-225 auto-mint — the loopback diff's exposed-tool-set resolver.
 import { exposedToolNamesForPeerContract } from '../peer-exposed-tools.js';
+import { toolNamesByDeclaredOp, type PackToolNames } from '../raw-op-tool-catalog.js';
 // D-228 slice 3 — the tool_overrides -> pack-op classification migration.
 import { carryMcpToolClassifications } from '../mcp-classification-carryover.js';
 import {
@@ -405,6 +447,9 @@ import {
 import type { McpPackFirstMintDeps } from '../housekeeping/tasks/mcp-pack-first-mint.js';
 import { removePackOwnerRulings } from '../pack-inventory.js';
 import { curatedCatalogsFor, retireSupersededGeneratedPacks } from '../mcp-curated-pack.js';
+import { madePackSource } from '../mcp-made-pack.js';
+import { createAppKeys } from '../mcp-scan/app-access.js';
+import { createTakenOutStore } from '../mcp-scan/taken-out-store.js';
 import { catalogBindingsOf, createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
 import { mcpConnectionForPackSlug, recordsCatalogSlug } from '@recued/ingredient-authoring';
 import { executeLLM } from '@recued/llm';
@@ -421,7 +466,7 @@ import {
   purgeConnectionData as runPurgeConnectionData,
   previewConnectionPurgeCount as runPreviewConnectionPurgeCount,
 } from '../source-mirror/connection-purge.js';
-import { listInstalledPackManifests } from '../pack-list-handler.js';
+import { installedPackSignInNeeds } from '../pack-list-handler.js';
 import type { InitialAcmeDomainIssuer } from '../keys/rotation/acme-domain-renewer.js';
 import { buildApplyOrchestratorDeps, buildReleaseCheckDeps, buildUpdateModeDeps } from '../update/release-config.js';
 import { buildUpdateReleaseEntry, updateAutoApplyRegistry } from '../update/auto-apply-registry.js';
@@ -469,6 +514,8 @@ export interface ComposeListenersResult {
    *  exit recomputes via the late-bound getter. */
   watchManager: PollManagerHandle | undefined;
   taskReadyReminders?: TaskReadyReminders;
+  /** D-419 — the goals' hourly look, which the post-listener runtime ticks. */
+  goals?: Pick<GoalService, 'tick'>;
   formResponseBatches?: FormResponseBatches;
   recordsRecipeBatches?: RecordsRecipeBatches;
   fileRecipeBatches?: FileRecipeBatches;
@@ -571,11 +618,15 @@ export interface ComposeListenersOptions {
     | 'browserLoginStore'
     // D-341 slice B1 — the owner's rpc over triggers' standing pre-approvals.
     | 'triggerPreapprovalStore'
+    // D-420 §10 — what ran without asking before this start updated Recued's own packs.
+    | 'approvalsBeforeStart'
     // D-339 slice 12a — the owner's chats' switch for a Body's numbers.
     | 'bodyNumbers'
   >
   // D-410 ruling 16, part 5c-2 — a colleague's asks, whose emailed replies the inbound funnel takes.
-  & Partial<Pick<StorageContext, 'ownerCheckPersonAskStore' | 'browserReminders'>>;
+  & Partial<Pick<StorageContext, 'ownerCheckPersonAskStore' | 'browserReminders'
+    // D-419 — the goals, and what their look reads: the workflows, and what became of each step that waited.
+    | 'goalStore' | 'workflowStore' | 'runDecisionStore'>>;
   app: Pick<
     AppContext,
     | 'authDeps'
@@ -624,6 +675,10 @@ export interface ComposeListenersOptions {
     // resolver.
     | 'workEntitySourceSyncStateRef'
     | 'workEntityCrudDepsRef'
+    // D-343 §10.64 — the owner's days, which the app's Reopen corrects.
+    | 'closingRecordsRef'
+    | 'mailFactsRef'
+    | 'situationAccessRef'
     | 'getWorkEntityTargetedReadDeps'
     | 'workEntityWriteExecutorRef'
     | 'calendarWriteDepsRef'
@@ -654,6 +709,9 @@ export interface ComposeListenersOptions {
     // `data.contact.engagements.list` pair-RPC (and the MCP read).
     | 'contactEngagementsResolveDepsRef'
     | 'chatDeps'
+    // D-419 — what the owner's Chat reads and starts goals through, and a goal's own turns work through, set here once
+    // they are composed.
+    | 'goalsRef'
     | 'bindLinkedMailThreads'
     | 'bindMailboxIncarnation'
     | 'bindMailboxTakesDrafts'
@@ -698,8 +756,11 @@ export interface ComposeListenersOptions {
     | 'yours'
     // D-407 slice 5 — the Occasion tick on a calendar event.
     | 'occasionEventAdoption'
+    | 'occasionEvents'
     // D-315 §6.3 — the one fact writer, for a backfill.
     | 'mailFactWriter'
+    // D-348 §8 slice 2 — what path 1's offers are made from.
+    | 'arrivalOfferSources'
     | 'mailFactTriggerRoom'
     // D-318 P23 — bound here once the notification block exists.
     | 'emailAnswerHook'
@@ -765,6 +826,8 @@ export interface ComposeListenersOptions {
     | 'connectionOperationProfileStore'
     // D-410 ruling 19 — where the AI's advice on the owner's asks is published.
     | 'publishAskAdvisor'
+    // D-410 §15.5 (2026-12-17) — and the line a messenger's ask carries, how many more of its kind wait.
+    | 'publishAskMessengerLine'
     | 'reconcileConnectionProfile'
     // D-209 #1 W2b — the webhook door mint writes into the SAME contract
     // stores the Gateway reads (threaded, never rebuilt here).
@@ -928,8 +991,15 @@ export const composeListeners = async (
   // (the door's reply drafts, the trigger dispatcher, D-408's watches and preparations) compose before it and read it
   // late; until it is there, none is held.
   let aiAutomationService: AiAutomationService | undefined;
+  // D-419 — the goals, composed beside the AI automations below: an approval's card names those its automation serves.
+  let goals: ComposedGoals | undefined;
   const aiAutomationHolds = (ref: { slug: string; record_id: string }): boolean =>
     aiAutomationService?.threadHolder(ref) != null;
+  // What a pack action's switch is called as a tool: its row in a contract does not say.
+  const packToolNames: PackToolNames = () => toolNamesByDeclaredOp(
+    () => execution.executeDeps.contractScan?.('installed_pack', []) ?? [],
+    (slug) => execution.executorConfig.manifests.get(slug),
+  );
 
   // D-259 launch gate — this is the FIRST stateful work in this composer. Repair
   // only the hash-pinned, authority-equivalent CLI migrations before any mail,
@@ -973,22 +1043,14 @@ export const composeListeners = async (
         unrunnable,
         app.contractStoreRef,
       );
-      // D-259 — the deep link. `#packs/<slug>` is a real parsed webclient
-      // address, so the only open question was the ORIGIN, and the server has
-      // one whenever it is publicly named. Exactly one unrunnable pack has an
+      // D-259 — the page it opens. Exactly one unrunnable pack has an
       // unambiguous destination (its detail page); several do not, so they get
-      // the list. `buildPacksSurfaceLink` returns null on a non-public server
-      // and the ping then carries no link at all — deliberately, per
-      // `execute-handler.ts:3014`.
-      const packsLink = buildPacksSurfaceLink(storage.publicAddress.baseUrl('root'));
-      const linkUrl =
-        packsLink === null
-          ? undefined
-          : packsLink(
-              notices.exact_pack_identities && notices.findings.length === 1
-                ? notices.findings[0]?.slug
-                : undefined,
-            );
+      // the list.
+      const linkUrl = packsPlace(
+        notices.exact_pack_identities && notices.findings.length === 1
+          ? notices.findings[0]?.slug
+          : undefined,
+      );
       // ⚠ NO RESTART DEDUP, AND NONE IS NEEDED. This is `notify`, not `ask`:
       // fire-and-forget, persisting no row, so a restart cannot accumulate
       // anything to deduplicate. The dedup this replaced existed only to stop
@@ -1034,6 +1096,10 @@ export const composeListeners = async (
   storage.triggerPreapprovalStore?.onChange(({ change, id, holder }) => {
     storage.eventBus.emit({ kind: 'contract.preapproval_changed', change, id, holder });
   });
+
+  // D-420 §10 — "Always, for this recipe" before anyone has run it: on a contract's page, and asked once after an update.
+  const approvalAhead = composeApprovalAhead({ storage, app, execution });
+  approvalAhead?.register();
 
   // The public-reachability switch for every inbound webhook surface: the
   // runtime key `collection.webhook.public_reachable` or the older
@@ -1337,18 +1403,26 @@ export const composeListeners = async (
       ...(execution.executeDeps.deliverOwnerCheckPersonAsk !== undefined
         ? { deliver: execution.executeDeps.deliverOwnerCheckPersonAsk } : {}) })
     : undefined;
+  const personNotices = aiAutomationNoticeInputs({
+    block: execution.notificationBlock, auditLog: storage.auditLog, publicAddress: storage.publicAddress,
+  });
   const personAnswers = personAskStore !== undefined && storage.auditLog !== undefined && personCheckpoints !== undefined
     ? createOwnerCheckPersonAnswersFor({ store: personAskStore, auditLog: storage.auditLog, checkpoints: personCheckpoints,
       getExecuteDeps: () => execution.executeDeps,
       ...(execution.executeDeps.deliverOwnerCheckPersonAsk !== undefined
         ? { deliver: execution.executeDeps.deliverOwnerCheckPersonAsk } : {}),
+      // 2026-12-25 — what a colleague wrote back instead of an answer, told to the owner at once.
+      ...(personNotices.notify !== undefined ? { tellOwner: ((notices: AiAutomationNoticeDeps) =>
+        ({ ask_id, message }: OwnerCheckPersonNotice) => sendAiAutomationNotice(notices, { message, place: '#approvals', target: ask_id })
+      )({ ...personNotices, notify: personNotices.notify }) } : {}),
       ...(storage.ownerCheckTestStore !== undefined ? { tests: storage.ownerCheckTestStore } : {}) })
     : undefined;
   const inboundEmailAnswer = composeInboundEmailAnswer({
     ...(personAskStore !== undefined && personAnswers !== undefined ? { personAsks: {
       get: (ask_id: string) => personAskStore.get(ask_id),
       answer: (input: { readonly ask_id: string; readonly by: string; readonly answer: 'yes' | 'no' }) => personAnswers.answer(input),
-      unread: (input: { readonly ask_id: string; readonly by: string; readonly text: string }) => personAnswers.unread(input),
+      unread: (input: { readonly ask_id: string; readonly by: string; readonly text: string; readonly automatic?: boolean }) =>
+        personAnswers.unread(input),
       // D-410 ruling 23, step 23f — and a reply to one a newer version replaced is answered, saying so, once.
       ...(execution.executeDeps.tellOwnerCheckPersonReplaced !== undefined ? { replaced: ((tell) =>
         (input: { readonly ask_id: string; readonly to: string; readonly in_reply_to?: string }) =>
@@ -1628,6 +1702,9 @@ export const composeListeners = async (
     : undefined;
   const calendarStack = collection.calendarStack;
   const calendarEventCreations = calendarStack && storage.db ? createCalendarEventCreationStore(storage.db) : undefined;
+  // Said only where they are sent, and of an event as they are sent for it (`wireCalendarAlerts`).
+  const usualCalendarAlertMinutes = storage.db && execution.notificationBlock
+    ? usualAlertMinutes(() => storage.notificationKindPolicyStore.get('calendar'), collection.occasionEvents?.usualAlert) : undefined;
   const readTaskForCalendar = calendarEventCreations && collection.workEntityDispatchers ? storage.workEntityStoreRef?.readTask : undefined;
   const mailboxSyncWatch = collection.mailStack && storage.db && storage.auditLog && execution.notificationBlock
     ? createMailboxSyncWatchStore(storage.db, collection.mailStack.enrollDeps.instances) : undefined;
@@ -1672,6 +1749,7 @@ export const composeListeners = async (
       ? { calendarEnroll: collection.calendarStack.enrollDeps }
       : {}),
     ...(calendarEventCreations ? { calendarEventCreations } : {}),
+    ...(usualCalendarAlertMinutes ? { usualCalendarAlertMinutes } : {}),
     ...(calendarStack && storage.db ? { calendarTimeBlocks: createCalendarTimeBlocks(storage.db) } : {}),
     ...(readTaskForCalendar ? { readTaskForCalendar } : {}),
     ...(storage.workEntityStoreRef ? { readBookingsForCalendar: storage.workEntityStoreRef.listConfirmedBookingOverlaps } : {}),
@@ -1932,7 +2010,7 @@ export const composeListeners = async (
   const updateOwnerAlert = execution.notificationBlock
     ? createUpdateOwnerAlertSink(
         execution.notificationBlock,
-        () => buildUpdatesSurfaceLink(storage.publicAddress.baseUrl('root')) ?? undefined,
+        UPDATES_PLACE,
       )
     : undefined;
   const runUpdateBootReconcile =
@@ -1979,20 +2057,33 @@ export const composeListeners = async (
   // coupling this entry exists to undo. `resolveArgEditSchema` + `buildResolverDeps`
   // are importable on their own and need only the manifest store, so the card's
   // resolver needs nothing the reception lane owns.
+  // 2026-12-26 — how a held call reads: one way, for its card here and for the request's own page further down.
+  const heldCallReading: Parameters<typeof heldCallDetailRows>[0] = {
+    manifest: (slug) => execution.executorConfig.manifests.get(slug),
+    ...(execution.executeDeps.recordNow ? { recordNow: execution.executeDeps.recordNow } : {}),
+    resolveArgEditSchema: (operationId, prefilledArgs) =>
+      resolveArgEditSchema(
+        operationId,
+        prefilledArgs,
+        buildResolverDeps(storage.localManifestStore),
+      ),
+    // An action whose pack declares no reviewable fields: its declared request
+    // fields, read from the same installed catalog (display only).
+    lookupRequestSchema: (operationId) =>
+      buildResolverDeps(storage.localManifestStore).lookupOperation(operationId)?.request_schema,
+    // An attachment reads as its file — name and where it lives — not as its
+    // id, on every surface that shows these rows (the tray and Approvals).
+    describeFileRef: createFileRefDescriber(createFileViewResolverFromRegistry(
+      collection.collectionRegistry,
+      app.fileMetaStoreRef,
+      app.fileSourceSyncStateRef,
+    )),
+  };
   const askCardDetails = storage.auditLog && execution.executeDeps.checkpointStore
     ? createAskCardDetailResolver({
+      ...heldCallReading,
       getCheckpoint: (id: string) => execution.executeDeps.checkpointStore!.get(id),
       getAnchor: (run_id: string) => storage.auditLog!.get(run_id),
-      resolveArgEditSchema: (operationId, prefilledArgs) =>
-        resolveArgEditSchema(
-          operationId,
-          prefilledArgs,
-          buildResolverDeps(storage.localManifestStore),
-        ),
-      // An action whose pack declares no reviewable fields: its declared request
-      // fields, read from the same installed catalog (display only).
-      lookupRequestSchema: (operationId) =>
-        buildResolverDeps(storage.localManifestStore).lookupOperation(operationId)?.request_schema,
       // D-336 (spec §50) — a held raw op's installed id, as its resume binds it.
       rawOpOperationId: (catalogSlug, operation) =>
         execution.executorConfig.manifests.get(catalogSlug)?.operations?.[operation]?.operation_id ?? operation,
@@ -2006,13 +2097,6 @@ export const composeListeners = async (
       ...(execution.executeDeps.ownerTimeZone !== undefined
         ? { timeZone: execution.executeDeps.ownerTimeZone }
         : {}),
-      // An attachment reads as its file — name and where it lives — not as its
-      // id, on every surface that shows these rows (the tray and Approvals).
-      describeFileRef: createFileRefDescriber(createFileViewResolverFromRegistry(
-        collection.collectionRegistry,
-        app.fileMetaStoreRef,
-        app.fileSourceSyncStateRef,
-      )),
     })
     : undefined;
 
@@ -2054,6 +2138,14 @@ export const composeListeners = async (
         chatTitleOf: (chat_session_id: string) => app.chatDeps?.store.getSession(chat_session_id)?.title,
       })
     : undefined;
+  // D-410 §15.5 (2026-12-17; the owner kept D-336, "Name only") — on an AI automation's ask sent to a messenger, how
+  // many more of its kind wait in Approvals, in words: no address, no id. Its kind is its card's, read from the log; a
+  // call held a moment ago is not in the log yet when its ask goes, so its note stands in (`noteHeldCall`), for this
+  // line alone.
+  execution.publishAskMessengerLine?.(composeAskKindLine({
+    block: execution.notificationBlock, askDeps: askAiAutomationDeps,
+    heldCallOf: (hold_run_id) => aiAutomationService?.heldCallOf(hold_run_id),
+  }));
 
   const historyDeps: HistoryDeps = {
     ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
@@ -2077,6 +2169,8 @@ export const composeListeners = async (
     ...(askAiAutomationDeps !== undefined ? { findHeldBatchCalls: createHeldBatchCallsFinder(askAiAutomationDeps) } : {}),
     // D-410 ruling 19 — the AI's advice on an ask, for an action the owner switched it on for.
     ...(askAdvisor !== undefined ? { askAdviceOf: (ask: PendingAsk) => askAdvisor.adviceOf(ask) } : {}),
+    // D-419 §5.11 — the goals the automation it waits in serves.
+    goalsOfAsk: async (ask: PendingAsk) => await goals?.goalsOfAsk(ask) ?? [],
     // D-188 — an approval the owner's pause holds back, so its card says so (the owner's rulings
     // of 2026-11-08: no held run can be approved until Resume).
     ...(app.serverState !== undefined
@@ -2088,6 +2182,8 @@ export const composeListeners = async (
     ...(execution.notificationBlock
       ? {
           listOpenAsks: () => execution.notificationBlock!.listOpenAsks(),
+          // D-423 P3c — the sign-in code a question offers to type, read from its email for the card.
+          ...(execution.executeDeps.emailedCodes !== undefined ? { emailedCodeIn: execution.executeDeps.emailedCodes.codeIn } : {}),
           // D-335 slice Z — the secret a browser step waits for, given from its ask's card.
           giveSecret: (ask_id: string, value: string, remember: boolean) => browserSecrets.give(ask_id, value, remember),
           // D-169 P2 Slice 3 — the bridge approval card's submit funnel.
@@ -2209,6 +2305,9 @@ export const composeListeners = async (
     localManifestStore: storage.localManifestStore,
     eventBus: storage.eventBus,
     subviewStore: receptionInboxSubviewStore,
+    describeHeldCall: (checkpoint, operation_id, args, apart) => heldCallDetailRows(heldCallReading,
+      execution.executeDeps.ownerTimeZone?.() ?? 'UTC', checkpoint, operation_id, { args, apart, hideSecrets: true }),
+    recipeNameOf: (recipe_id) => execution.executeDeps.recipeStore.get(recipe_id)?.metadata.name,
     // D-173 D7 — "confirmed at approval": the OWNER-facing overlap count over
     // every calendar they have, so a held booking can say what else is on then.
     // Absent (no calendar stack) ⇒ no count surfaces, and the inbox renders
@@ -2466,6 +2565,12 @@ export const composeListeners = async (
   // bundle (D-210 A.8 3d-2c). They must never come apart: controls the
   // submit path cannot honour would let the owner retime a slot, approve,
   // and have the original value land at `success: true`.
+  // 2026-12-26 — and so are what both halves read by: the owner's zone, as the card has it (or a time would be shown in one
+  // zone and read back in another), and the count of a batch (or a visitor's request would be offered and then refused).
+  const askReading = {
+    ...(execution.executeDeps.ownerTimeZone !== undefined ? { timeZone: execution.executeDeps.ownerTimeZone } : {}),
+    ...(execution.getBatch !== undefined ? { getBatch: execution.getBatch } : {}),
+  };
   const askDetailDeps: Pick<
     NonNullable<ServerConfig['askLandingPortDeps']>,
     'resolveDetails' | 'submitEditedApproval'
@@ -2481,13 +2586,12 @@ export const composeListeners = async (
             // on every one of them and the `/ask` page shows no details and no
             // edit controls — which is exactly what it did before this was
             // wired. Not passing it is a silent feature-off, so it is threaded
-            // from the same bundle that owns the batch rows.
-            ...(execution.getBatch !== undefined
-              ? { getBatch: execution.getBatch }
-              : {}),
+            // from the same bundle that owns the batch rows (`askReading`).
+            ...askReading,
             editable: true,
           }),
           submitEditedApproval: createAskLandingInboxApproval({
+            ...askReading,
             inbox: receptionInboxBundle.receptionInboxDeps,
             submitAnswer: (reply, options) => execution.notificationBlock!.submitAnswer(reply, options),
           }),
@@ -2574,6 +2678,11 @@ export const composeListeners = async (
     ? createKitchenPackSourceStore(storage.db, (slug) =>
       app.contractStoreRef ? installedPackInstalledAt(app.contractStoreRef, slug) : null)
     : undefined;
+  // D-418 — the source of a pack Recued made from an MCP server's tools, for its page and its name in the list.
+  const sourceOfMadePack = (slug: string): Promise<BulkPackManifest | null> => madePackSource(slug, {
+    installedCatalog: (id) => storage.localManifestStore.getManifest(id),
+    mcpConnections: () => app.connectionStoreRef?.list({ kind: 'mcp' }) ?? [],
+  });
   const ingredientDraftDeps: IngredientDraftRpcDeps = {
     draftStore: storage.draftStore,
     localManifestStore: storage.localManifestStore,
@@ -2790,6 +2899,7 @@ export const composeListeners = async (
       },
     }) : undefined;
   if (preapproval) {
+    historyDeps.waitingReviews = preapproval.waitingReviews;
     if (scheduleDeps) {
       scheduleDeps.preapprovalStatus = preapproval.scheduleStatus;
       scheduleDeps.releaseSkipReview = preapproval.releaseScheduleReview;
@@ -2953,6 +3063,14 @@ export const composeListeners = async (
         packs: installed || !starts ? [] : bundledPacksShippingRecipe(recipe_id),
       };
     };
+    dishDeps.recipeHashOf = id => execution.executeDeps.recipeStore.getStored(id)?.recipe_hash ?? null;
+    const timers = rpc.autoRunDeps;
+    if (scheduleDeps && eventTriggersBundle && timers) {
+      dishDeps.readStartCounts = () => readDishStartCounts(scheduleDeps, eventTriggersBundle.triggersDeps,
+        { ...timers, ...(preapproval && { preapprovalStatus: preapproval.autoRunStatus }) });
+    }
+    dishDeps.readStarts = request => readDishStarts(request, scheduleDeps, eventTriggersBundle?.triggersDeps,
+      rpc.autoRunDeps ? { ...rpc.autoRunDeps, ...(preapproval && { preapprovalStatus: preapproval.autoRunStatus }) } : undefined);
     dishDeps.automation = createDishAutomation({
       ...(eventTriggersBundle
         ? {
@@ -3097,6 +3215,7 @@ export const composeListeners = async (
         ...(execution.reconcileConnectionProfile
           ? { reconcileConnectionProfile: execution.reconcileConnectionProfile }
           : {}),
+        ...(approvalAhead ? { aroundUpdate: approvalAhead.around } : {}),
       }
     : undefined;
 
@@ -3335,6 +3454,7 @@ export const composeListeners = async (
                 ...(app.chatInboundTokenStoreRef
                   ? { inboundTokenStore: app.chatInboundTokenStoreRef }
                   : {}),
+                packToolNames,
               },
               contract_id,
             ),
@@ -3713,15 +3833,16 @@ export const composeListeners = async (
     // …and a catalog operation run outside a recipe (`runGatedCatalogOperation`).
     execution.executorConfig.isServerPaused = () => serverState.isPaused();
   }
-  const webhookPublicExposureEnabled = async (): Promise<boolean> => {
+  const webhookExposed = async (side: 'lan' | 'public'): Promise<boolean> => {
     try {
       const machine = exposureDeps?.getMachine();
       return machine !== undefined
-        && (await machine.current()).resolution.webhooks.public;
+        && (await machine.current()).resolution.webhooks[side];
     } catch {
       return false;
     }
   };
+  const webhookPublicExposureEnabled = (): Promise<boolean> => webhookExposed('public');
   const webhookPublicListenerBound = (): boolean => {
     try {
       return listenerCoordinator.status().some(
@@ -3731,6 +3852,38 @@ export const composeListeners = async (
       return false;
     }
   };
+  // D-201 Slice 10CC — the addresses this server has in the owner's own
+  // network, read live: the LAN listener as it is bound, and where this
+  // computer is on that network now. Kept for a few seconds: on macOS the
+  // default route is a subprocess, and a list of webhooks asks once for each.
+  let webhookOwnNetworkRead: { at: number; facts: OwnNetworkWebhookFacts } | null = null;
+  const webhookOwnNetworkFacts = (): OwnNetworkWebhookFacts => {
+    const at = Date.now();
+    if (webhookOwnNetworkRead !== null
+      && at >= webhookOwnNetworkRead.at
+      && at - webhookOwnNetworkRead.at < 5_000) return webhookOwnNetworkRead.facts;
+    let bound: OwnNetworkWebhookFacts['listener'] = null;
+    try {
+      const status = listenerCoordinator.status().find(
+        (row) => row.listener === 'lan' && row.listening,
+      );
+      if (status !== undefined && status.bind_address !== null) {
+        bound = { port: status.port, bind_address: status.bind_address };
+      }
+    } catch {
+      bound = null;
+    }
+    const facts: OwnNetworkWebhookFacts = {
+      listener: bound,
+      lan_address: readLanAddressNow(),
+      interface_addresses: collectLanInterfaces().filter((address) => isIPv4(address)),
+      in_container: runningInContainer(),
+      set_by_owner: storage.publicAddress.ownBaseUrls()
+        .filter((base) => base.startsWith('http://')),
+    };
+    webhookOwnNetworkRead = { at, facts };
+    return facts;
+  };
   const webhookTestDelivery = app.webhookIngressStoreRef !== undefined
     && app.webhookDeliveryStoreRef !== undefined
     ? createWebhookTestDeliveryService({
@@ -3739,8 +3892,10 @@ export const composeListeners = async (
         profiles: webhookProfiles,
       })
     : undefined;
-  const webhookProfileListener = webhooksEnabled
-    && webhookOutboxRuntime !== undefined
+  // D-201 Slice 10CC — composed whether or not `webhooks_enabled` is on. That
+  // switch is for messages from the internet, and closes them below; a webhook
+  // whose sender is in the owner's own network never needed it.
+  const webhookProfileListener = webhookOutboxRuntime !== undefined
     && app.webhookIngressStoreRef !== undefined
     && app.webhookDeliveryStoreRef !== undefined
     ? createWebhookProfileListener({
@@ -3751,7 +3906,10 @@ export const composeListeners = async (
         ...(app.serverState
           ? { isPaused: (): boolean => app.serverState!.isPaused() }
           : {}),
-        isIntakeReachable: async () => app.isVaultUnlocked()
+        isOwnNetworkIntakeOpen: async () => app.isVaultUnlocked()
+          && await webhookExposed('lan'),
+        isIntakeReachable: async () => webhooksEnabled
+          && app.isVaultUnlocked()
           && webhookPublicBaseUrl() !== null
           && webhookPublicReachabilityEnabled()
           && webhookPublicListenerBound()
@@ -3782,6 +3940,9 @@ export const composeListeners = async (
     // invitation to infer reachability from the URL alone.
     const webhookPublicExposed = await webhookPublicExposureEnabled();
     const publicListenerBound = webhookPublicListenerBound();
+    const ownNetwork = webhookOwnNetworkSupported(profile, ingress.registration_mode)
+      ? webhookOwnNetworkFacts()
+      : null;
     let clockReady = true;
     if (profile.mechanism_kind === 'timestamped_hmac') {
       try {
@@ -3800,6 +3961,23 @@ export const composeListeners = async (
       listener_available: webhookProfileListener !== undefined
         && (webhookOutboxRuntime?.isStarted() ?? false)
         && publicListenerBound,
+      switched_on: webhooksEnabled,
+      ...(ownNetwork !== null ? {
+        own_network: {
+          addresses: ownNetworkWebhookAddresses(ownNetwork, ingress.public_id),
+          confirmed_stands: ingress.confirmed_endpoint_url === null
+            || ownNetworkWebhookAddressStands(
+              ownNetwork,
+              ingress.public_id,
+              ingress.confirmed_endpoint_url,
+            ),
+          listener_available: webhookProfileListener !== undefined
+            && (webhookOutboxRuntime?.isStarted() ?? false)
+            && ownNetwork.listener !== null,
+          enabled: await webhookExposed('lan'),
+          in_container: ownNetwork.in_container,
+        },
+      } : {}),
       public_reachability_enabled: webhookPublicReachabilityEnabled()
         && webhookPublicExposed,
       tls_ready: endpointTransportReady,
@@ -3945,9 +4123,34 @@ export const composeListeners = async (
     const [source_freshness] = entity ? deps.resolver.sourceFreshness('task', { source_id: entity.source_id }) ?? [] : [];
     return { entity, source, ...(source_freshness ? { source_freshness } : {}) };
   };
+  const mailReadGrants = app.contractStoreRef && createGatedReadGrantResolver(app.contractStoreRef);
+  // D-423 — the contract page's line about emails that bring sign-in codes and password links: over the mailboxes kept
+  // here, for a contract that lets its app read them, or read a Gmail account live.
+  const signInMail = mailReadGrants && execution.contractDefinitionStore ? createSignInMailPage({
+    contract: (id) => execution.contractDefinitionStore!.get(id),
+    mayReadMail: (id) => {
+      const grants = mailReadGrants.resolveForContract(id);
+      return grants.isCollectionReadGranted('mail') || GMAIL_LIVE_READS.some((op) => grants.isVerbOpGranted(op));
+    },
+    mailboxes: () => collection.collectionRegistry.list().filter(({ platform }) => platform === 'mail'),
+  }) : undefined;
+  const mayReadMail = () => {
+    if (!app.isVaultUnlocked?.() || app.serverState?.isPaused() || process.env.RECUED_AUTOMATION_MAIL_DRAFTS === '0') return false;
+    const grants = mailReadGrants?.resolveForSource({ channel: 'chat', actor: 'user_self',
+      chat_session_id: 'automation-reply', user_id: storage.serverInstanceId });
+    return !!grants?.isVerbOpGranted('core.mail.get') && grants.isCollectionReadGranted('mail');
+  };
   const mailFollowUpService = storage.mailFollowUpStore && preapproval?.handlers.drafts && storage.preapprovalStorage && collection.mailStack
     ? createMailFollowUpService({
       store: storage.mailFollowUpStore,
+      privateDraftAllowed: (id, _mailbox, operation) => {
+        const owner = app.clientTokensRef?.get(id);
+        // A rehearsal only examines the indexed thread. Starting a watch
+        // and preparing its draft both require activation to remain enabled.
+        return owner?.client_kind === 'webclient' && owner.revoked_at === null && mayReadMail()
+          && (operation === 'preview' ? process.env.RECUED_AUTOMATION_PREVIEW !== '0'
+            : process.env.RECUED_AUTOMATION_ACTIVATE !== '0');
+      },
       automationHolds: (watch) => automationForWatches?.holdsWatch(watch) ?? false,
       automationFor: (slug) => automationForWatches?.followerOf(slug),
       automationSent: (row) => automationForWatches?.sentByAutomation(
@@ -4129,7 +4332,7 @@ export const composeListeners = async (
   // suggestions only on a day the Agenda itself went.
   const promptScheduleDone = storage.db && promptSchedules && execution.notificationBlock && storage.auditLog && app.chatStoreRef
     ? createPromptScheduleDoneRuntime({ db: storage.db, schedules: promptSchedules, readAnswer: readScheduledAnswer,
-      auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      auditLog: storage.auditLog, notifier: execution.notificationBlock, events: storage.eventBus,
       canRun: () => (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
       isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
         timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
@@ -4209,6 +4412,16 @@ export const composeListeners = async (
     manifest: owner => execution.executorConfig.manifests.get(owner.pack_slug === INVOICE_BOOK_OWNER.pack_slug ? invoiceBookCatalog : taskTimeCatalog),
     ...(storage.workEntityStoreRef ? { work: storage.workEntityStoreRef } : {}),
   }) : undefined;
+  const expenseClaims = storage.db && app.keys && storage.recordsStore ? createExpenseClaims({
+    db: storage.db, records: storage.recordsStore,
+    codec: createPreapprovalCodec(app.keys.keyProvider('vault'), 'Unlock Recued to manage reimbursements.'),
+    ...(app.cacheBlobs ? { receipt: async (record_id: string, maxBytes: number) => {
+      const { blob_hash, filename, mime_type, size_bytes } = await handleFileRead({
+        registry: collection.collectionRegistry, blobs: app.cacheBlobs!, auditLog: storage.auditLog,
+      }, { record_id }, undefined, { maxBytes });
+      return { record_id, blob_hash, filename, mime_type, size_bytes };
+    } } : {}),
+  }) : undefined;
   const retainers = storage.db ? createBillableRetainers({
     db: storage.db, records: storage.recordsStore,
     timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
@@ -4217,7 +4430,99 @@ export const composeListeners = async (
     db: storage.db, work: storage.workEntityStoreRef, records: storage.recordsStore,
     manifest: () => execution.executorConfig.manifests.get(taskTimeCatalog),
   }) : undefined;
+  const invoiceSource = verifiedInvoiceBook(storage.recordsStore,
+    () => invoiceBookCatalog ? execution.executorConfig.manifests.get(invoiceBookCatalog) : undefined,
+    {
+      userId: storage.serverInstanceId,
+      enabled: () => !!app.isVaultUnlocked?.() && !app.serverState?.isPaused()
+        && process.env.RECUED_AUTOMATION_MONITORS !== '0' && process.env.RECUED_AUTOMATION_INVOICES !== '0',
+      gate: execution.executeDeps.opAdmissionGate,
+      scan: execution.executeDeps.contractScan,
+    });
+  const invoiceClaims = storage.db && createInvoiceClaims(storage.db,invoiceSource,slug => {
+    const instance = collection.mailStack?.instances.get('mail',slug), box = mailOf(slug), id = incarnationOf(slug);
+    if (!id || !box?.sendCapable || !instance || ['expired','unauthorized'].includes(instance.auth_state ?? '')) return;
+    return JSON.stringify([id,instance.adapter_type,box.accountEmail]);
+  }, () => process.env.RECUED_AUTOMATION_ACTIVATE !== '0' && process.env.RECUED_AUTOMATION_INVOICE_MAIL !== '0' && mayReadMail(), () => {
+    const gate=execution.executeDeps.opAdmissionGate;
+    const source={channel:'chat',actor:'user_self',chat_session_id:'automation-invoices',user_id:storage.serverInstanceId} as const;
+    return !!gate && !gate.isFrozenByPause(source) && gate.isOpGranted(source,'core.mail.send');
+  });
+  const protectedTime = storage.db && createProtectedTime(storage.db,calendarStack ? calendarInterval(calendarStack) : undefined);
+  const invoiceChecks = invoiceClaims && createInvoiceMonitor(invoiceSource,invoiceClaims);
   const taskSourceConnections = app.connectionStoreRef;
+  const ownerTokens = app.clientTokensRef;
+  if (storage.db && app.keys && storage.workEntityStoreRef && ownerTokens && app.contractStoreRef) {
+    const reads = createGatedReadGrantResolver(app.contractStoreRef);
+    const sync = app.workEntitySourceSyncStateRef;
+    const growthDb = storage.db;
+    execution.executeDeps.automationRequests = createAutomationRequests({
+      growth: createGrowth({
+        db: growthDb, workspace: storage.serverInstanceId, key: app.keys.keyProvider('chat'),
+        ...growthPack(app.contractStoreRef,execution.executeDeps.recipeStore),
+        ...(storage.publicEndpointRegistryStoreRef && storage.intakeFormSubmissionStoreRef &&
+          {reception:growthReception(growthDb,storage.publicEndpointRegistryStoreRef)}),
+        available: () => !!app.isVaultUnlocked?.() && !app.serverState?.isPaused()
+          && process.env.RECUED_AUTOMATION_PREVIEW !== '0',
+        activate: () => process.env.RECUED_AUTOMATION_ACTIVATE !== '0',
+        reads: () => reads.resolveForSource({ channel:'chat', actor:'user_self',
+          chat_session_id:'automation-growth', user_id:storage.serverInstanceId }).isVerbOpGranted('core.http.get'),
+        ai: (model,scheduled) => !!app.privateAiCall && !isAiPaused(growthDb,Date.now())
+          && !app.llmManager?.isScheduleCutoff() && (!scheduled || model === 'free_pool' || isByokAllowedForBackground(growthDb)),
+        // A draft takes a slow model 30 to 45 seconds and sorting up to 85. One that is cut off holds the day's AI. A run has 180, or 240 with sorting.
+        generate: (input,authorize,manifest) => app.privateAiCall!(manifest,input,{
+          timeout_ms: 120_000, before_provider_call: authorize,
+        }),
+      }),
+      monitors: {
+        work: storage.workEntityStoreRef,
+        ...(invoiceChecks && {invoices:invoiceChecks}),
+        ...(mailFollowUpService && {replies:{allowed:mayReadMail,read:mailFollowUpService.reportWatch}}),
+        ...(protectedTime && {protection:protectedTime}),
+        ...(calendarStack && { meeting:readMeeting(calendarStack,storage.workEntityStoreRef) }),
+        allowed: kind => {
+          if (!app.isVaultUnlocked?.() || app.serverState?.isPaused() || process.env.RECUED_AUTOMATION_MONITORS === '0') return false;
+          const grants = reads.resolveForSource({ channel:'chat',actor:'user_self',
+            chat_session_id:'automation-monitor',user_id:storage.serverInstanceId });
+          if (kind === 'protection') return !!calendarStack && process.env.RECUED_AUTOMATION_PROTECTION !== '0'
+            && grants.isCollectionReadGranted('calendar') && grants.isVerbOpGranted('core.data.calendar.list');
+          if (kind === 'invoices') return !!invoiceChecks?.available();
+          if (!grants.isVerbOpGranted('core.work-entity.read')) return false;
+          if (kind === 'meeting') return !!calendarStack && grants.isCollectionReadGranted('note')
+            && grants.isCollectionReadGranted('calendar') && grants.isVerbOpGranted('core.data.calendar.list');
+          if (kind === 'project') return grants.isCollectionReadGranted('project') && grants.isCollectionReadGranted('task');
+          return grants.isCollectionReadGranted('commitment');
+        },
+      },
+      suggestions: () => process.env.RECUED_AUTOMATION_SUGGESTIONS !== '0',
+      ...(mailFollowUpService ? { reply: mailFollowUpService, mayReadMail } : {}),
+      db: storage.db, workspace: storage.serverInstanceId, key: app.keys.keyProvider('chat'),
+      work: storage.workEntityStoreRef,
+      zone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+      owner: client => { requirePreapprovalOwner(client, ownerTokens, storage.serverInstanceId); },
+      mayRead: () => {
+        if (!app.isVaultUnlocked?.() || app.serverState?.isPaused()) return false;
+        const grants = reads.resolveForSource({ channel: 'chat', actor: 'user_self',
+          chat_session_id: 'automation-private-check', user_id: storage.serverInstanceId });
+        return grants.isCollectionReadGranted('task') && grants.isVerbOpGranted('core.work-entity.read');
+      },
+      allow: operation => {
+        if (operation === 'connected') return process.env.RECUED_AUTOMATION_CONNECTED === '1';
+        if (operation === 'preview') return process.env.RECUED_AUTOMATION_PREVIEW !== '0';
+        if (operation === 'activate') return process.env.RECUED_AUTOMATION_ACTIVATE !== '0';
+        return process.env.RECUED_AUTOMATION_TASKS !== '0';
+      },
+      recipe: id => execution.executeDeps.recipeStore.get(id),
+      ...(rpc.autoRunDeps && { recipeTimers: rpc.autoRunDeps.settingsStore }),
+      ...(sync && taskSourceConnections && process.env.RECUED_AUTOMATION_CONNECTED === '1' ? {
+        connected: { sync, reads: app.getWorkEntityTargetedReadDeps, account: (name, vendor) => {
+          const row = taskSourceConnections.get('api', name);
+          return row && connectionVendorOf(row) === vendor
+            ? connectionRevision(connectionIdentity(row, taskSourceConnections.getAuthSourceId?.('api', name))) : undefined;
+        } },
+      } : {}),
+    });
+  }
   const taskPendingTitleReview = storage.db && storage.workEntityStoreRef && taskSourceConnections && collection.workEntityDispatchers
     ? createTaskPendingTitleReview({
         db: storage.db,
@@ -4274,6 +4579,12 @@ export const composeListeners = async (
               : {},
           ),
           dispatchers: collection.workEntityDispatchers,
+          // D-343 §10.64 — the app's Reopen corrects the day as the chat's call does.
+          takeBackDays: (commitment: import('@recued/contracts').Commitment) => takeBackDays({
+            getWorkEntityCrudDeps: () => app.workEntityCrudDepsRef.current ?? undefined, getClosingRecords: () => app.closingRecordsRef?.current,
+            getMailFacts: () => app.mailFactsRef?.current, getSituationAccess: () => app.situationAccessRef?.current,
+          }, { collection: 'commitment', id: commitment.id }, commitment.statement),
+          ...(collection.yours ? { lentThings: collection.yours.lentThings } : {}),
           ...(calendarStack ? { calendarFollowUp: (ref: import('@recued/contracts').CalendarFollowUpRef) =>
             readCalendarFollowUp(calendarStack, ref) } : {}),
           ...(calendarStack && calendarEventCreations ? { scheduledTime: (task: import('@recued/contracts').CalendarTaskIdentity, limit: number, offset: number) =>
@@ -4352,6 +4663,13 @@ export const composeListeners = async (
         checkCalendarUpdate: collection.calendarStack.writeChecks.update,
         // D-336 (spec §48) — the calendar a create naming none goes on, on any account.
         defaultCalendar: collection.calendarStack.defaultCalendar,
+        // 2026-12-23 — what is on the calendars, or booked, at the time an event would take.
+        clashes: collection.calendarStack.clashes(storage.workEntityStoreRef?.listConfirmedBookingOverlaps),
+        // 2026-12-23 — an event every week, saved as New event saves one.
+        ...(calendarEventCreations ? { repeating: collection.calendarStack.repeatingEvents(calendarEventCreations) } : {}),
+        // 2026-12-24 — the alert of a repeating event on a date and every later one, and the usual one before every event.
+        seriesAlerts: collection.calendarStack.seriesAlerts,
+        ...(usualCalendarAlertMinutes ? { usualAlertMinutes: usualCalendarAlertMinutes } : {}),
       } as never
     : null;
 
@@ -4521,6 +4839,62 @@ export const composeListeners = async (
           triggers: eventTriggersBundle.triggersDeps, timers: rpc.autoRunDeps })),
     } : undefined;
 
+  // D-348 §8 slice 2 — path 1's offers: made from what the scan kept, armed as a switched-off trigger with a
+  // rehearsal saved for the owner's review (`arrival-offers.ts`). Arming needs the dishes, the triggers and rehearsal.
+  const expectedFiles = app.keys && app.clientTokensRef && storage.auditLog && execution.notificationBlock
+    ? createExpectedFiles({
+      db: storage.db, codec: createPreapprovalCodec(app.keys.keyProvider('vault'), 'Unlock Recued to check expected files.'),
+      files: createExpectedFileSources(collection.collectionRegistry),
+      ...(app.cacheBlobs ? { readCsv: async (record_id: string) => {
+        const file = await handleFileRead({ registry: collection.collectionRegistry, blobs: app.cacheBlobs!,
+          auditLog: storage.auditLog }, { record_id }, undefined, { maxBytes: MAX_EXPECTED_CSV_BYTES });
+        return Buffer.from(file.bytes_b64, 'base64');
+      } } : {}),
+      timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+      auditLog: storage.auditLog, notifier: execution.notificationBlock, publicUrl: () => storage.publicAddress.baseUrl('root'),
+      canRun: () => (!lifecycle || lifecycle.machine.state === 'running')
+        && !!app.isVaultUnlocked?.() && !app.serverState?.isPaused(),
+    }) : undefined;
+  const arrivalOffersRpcDeps = (collection.arrivalOfferSources || expectedFiles) && app.clientTokensRef ? {
+    clientTokens: app.clientTokensRef,
+    ...(expectedFiles ? { expectedFiles } : {}),
+    offers: collection.arrivalOfferSources && composeArrivalOffers({
+      sources: collection.arrivalOfferSources,
+      recipes: execution.executeDeps.recipeStore,
+      manifestOf: (slug) => execution.executorConfig.manifests.get(slug),
+      ...(execution.executeDeps.contractScan ? { contractScan: execution.executeDeps.contractScan } : {}),
+      ...(automationRehearsalDeps && dishDeps && eventTriggersBundle && execution.executeDeps.dishStore ? { arming: {
+        dishes: dishDeps, dishStore: execution.executeDeps.dishStore, triggers: eventTriggersBundle.triggersDeps,
+        rehearsal: automationRehearsalDeps.store,
+      } } : {}),
+      timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+    }),
+  } : undefined;
+
+  // D-348 §8.8 slice 4c — path 2's suggestions: on each mail fact the bus carries, the draft of a kept pattern runs on
+  // the new email with its change held for the owner (`arrival-suggestions.ts`). Answered as the approval card answers.
+  const arrivalSuggestions = collection.arrivalOfferSources && app.clientTokensRef && app.keys && storage.auditLog
+    && execution.notificationBlock && execution.executeDeps.checkpointStore ? composeArrivalSuggestions({
+      sources: collection.arrivalOfferSources,
+      audit: storage.auditLog,
+      recipes: execution.executeDeps.recipeStore,
+      writes: arrivalOpDepsOf((slug) => execution.executorConfig.manifests.get(slug), execution.executeDeps.contractScan),
+      executeDeps: execution.executeDeps,
+      checkpoints: execution.executeDeps.checkpointStore,
+      notificationBlock: execution.notificationBlock,
+      vaultKey: app.keys.keyProvider('vault'),
+      ...(app.chatStoreRef ? { chat: app.chatStoreRef } : {}),
+      bus: app.warehouseBus,
+      // Slice 4d — Make it an automation: saved as Kitchen saves, armed as path 1's offers arm.
+      ...(automationRehearsalDeps && dishDeps && eventTriggersBundle && execution.executeDeps.dishStore ? { arming: {
+        dishes: dishDeps, dishStore: execution.executeDeps.dishStore, triggers: eventTriggersBundle.triggersDeps,
+        rehearsal: automationRehearsalDeps.store, recipeSave: { store: storage.recipeStore },
+      } } : {}),
+      timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+    }) : undefined;
+  const arrivalSuggestionsRpcDeps = arrivalSuggestions && app.clientTokensRef
+    ? { clientTokens: app.clientTokensRef, suggestions: arrivalSuggestions.suggestions } : undefined;
+
   // D-408 slice 8 — where a Chat's "prepare an answer when a reply arrives" is kept.
   const mailThreadReplyPrepareStore = storage.db ? createMailThreadReplyPrepareStore(storage.db) : undefined;
   const mailWorkService = storage.mailWorkStore && app.cacheBlobs ? createMailWorkService({
@@ -4547,6 +4921,7 @@ export const composeListeners = async (
   if (dishDeps) {
     const recipeStore = execution.executeDeps.recipeStore;
     dishDeps.recipeAiAutomation = recipe_id => recipeDeclaresAiAutomation(recipeStore.get(recipe_id));
+    dishDeps.emailInboxReady = inbox => emailInboxReady(recipeStore, collection, inbox);
     dishDeps.recipeDiscordMessages = recipe_id => recipeAiAutomationWorks(recipeStore.get(recipe_id)) === 'discord';
   }
   // D-410 ruling 17 — where a recipe's steps' ops are read from, for the records it makes: installed (What it does), or
@@ -4565,9 +4940,7 @@ export const composeListeners = async (
     recipeOf: (recipe_id: string) => execution.executeDeps.recipeStore.get(recipe_id),
     // Part 5b — the owner's own: installed or saved here, never a bundled recipe they have not taken.
     ownRecipeIds: () => ownRecipeIdsOf(execution.executeDeps.recipeStore),
-    packRoster: () => loadBundledPackManifests(rpc.packInstallDeps?.packDir).map((manifest) => ({
-      slug: manifest.slug, publisher: manifest.publisher, name: manifest.name, manifest,
-    })),
+    packOperations: serverPackOperations(execution.executeDeps, rpc.packInstallDeps?.packDir),
     opDeps: () => ({
       manifestOf: (slug: string) => execution.executorConfig.manifests.get(slug),
       ...(execution.executeDeps.contractScan
@@ -4580,6 +4953,7 @@ export const composeListeners = async (
   // the case's turn runs in the thread's Chat under the source the host fills from the dish.
   const aiAutomation = storage.db && mailWorkService && execution.executeDeps.dishStore && eventTriggersBundle
     ? composeAiAutomation({
+        ...(protectedTime && {protectedTime}),
         db: storage.db, app, registry: collection.collectionRegistry,
         // D-410 ruling 28 — which IMAP mailboxes' checkers are pinned, and the pin's own email, which it leaves alone.
         ...(collection.mailCheckerPins ? { checkerPins: collection.mailCheckerPins } : {}),
@@ -4628,6 +5002,7 @@ export const composeListeners = async (
         // D-410 slice 12b — getting paid: Invoice Book's open invoices, read from the owner's records, and the reminders'
         // asks in the owner's asks. The composed test's server takes the same function.
         ...aiAutomationInvoiceRemindersInputs({
+          ...(invoiceClaims && {claims:invoiceClaims}),
           records: storage.recordsStore, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
         }),
         // D-410 slice 12e, its second part — tenants' requests: Rental Book's tenants and tenancies, read from the owner's
@@ -4773,6 +5148,22 @@ export const composeListeners = async (
     followerOf: (slug) => aiAutomation.watches.followerOf(slug),
     sentByAutomation: (reconciliation_id) => aiAutomation.watches.sentByAutomation(reconciliation_id),
   };
+  // D-419 slice 1 — goals: what each reads of its automations, its number through the owner's recipe, its notices and its
+  // question through the owner's channels.
+  const goalsFrom = goalInputs({
+    storage, app, execution, collection, number: ownerCheckRecipeDeps, dishDeps, scheduleDeps, aiAutomation: () => aiAutomationService,
+    madePackName: async (slug) => (await sourceOfMadePack(slug))?.name,
+    preapprovals: () => triggerPreapprovalGranter.list('goals.look'),
+    stepsOf: async (trigger) => (await triggerPreapprovalGranter.choices({ trigger }, 'goals.draft')).recipes,
+    startsNow: dishStartsReader({
+      ...(eventTriggersBundle ? { triggers: eventTriggersBundle.store } : {}),
+      ...(scheduleDeps ? { schedules: () => listSchedules(scheduleDeps, {}).schedules } : {}),
+      ...(rpc.autoRunDeps ? { timers: rpc.autoRunDeps.settingsStore, circuits: rpc.autoRunDeps.circuitStore } : {}),
+    }),
+  });
+  if (goalsFrom !== undefined) goals = composeGoals(goalsFrom);
+  // Slice 2 — and the owner's Chat reads and starts them.
+  if (app.goalsRef) app.goalsRef.current = goals?.chat;
   // A deleted dish's cases go with it (§15.6).
   if (aiAutomation && dishDeps) dishDeps.forgetAiAutomation = dish_id => aiAutomation.service.forgetDish(dish_id);
   // D-410 slice 10, part 4 — a save that switched an automation back to today's rules turned its Auto off.
@@ -4915,11 +5306,27 @@ export const composeListeners = async (
     ],
   }) : undefined;
 
+  // D-425 § 2 and D-426 § 5 — bound now, and the ones asked for: a port of
+  // ours held by something else for the moment is ours again after a restart.
+  const ownPorts = () => [
+    ...listenerCoordinator.status().filter((status) => status.listening).map((status) => status.port),
+    port, boundPublicPort, requestedPublicPort,
+  ];
+
+  // D-426 — the public listener reads the list the owner edits and checks
+  // the same pause switch as Reception itself, on every visit.
+  const receptionPrograms = storage.db && exposureDeps && receptionRpcDeps
+    ? createReceptionProgramStore(storage.db, receptionRpcDeps.now) : undefined;
+  const receptionPaused = () => app.serverState?.isPaused() ?? receptionPortDeps?.isPaused?.() ?? false;
+
   const serverHandlerSet = createServerHandlerSet({
     ...(recipeRegressionDeps ? { recipeRegressionDeps } : {}),
     ...(recipeRunCaptureDeps ? { recipeRunCaptureDeps } : {}),
     ...(recipeReleaseDeps ? { recipeReleaseDeps } : {}),
     ...(automationRehearsalDeps ? { automationRehearsalDeps } : {}),
+    ...(arrivalOffersRpcDeps ? { arrivalOffersRpcDeps } : {}),
+    ...(goals && app.clientTokensRef ? { goalsRpcDeps: { goals: goals.service, opportunities: goals.opportunities, clientTokens: app.clientTokensRef } } : {}),
+    ...(arrivalSuggestionsRpcDeps ? { arrivalSuggestionsRpcDeps } : {}),
     ...(permissionRegressionDeps ? { permissionRegressionDeps } : {}),
     ...(packUpdateDeps ? { packUpdateDeps } : {}),
     ...(preapproval ? { preapprovalDeps: preapproval.handlers } : {}),
@@ -5377,10 +5784,13 @@ export const composeListeners = async (
                     // Fork 1 — request a registered vendor's installed packs'
                     // required scopes on top of its const floor (lazy: only
                     // evaluated when the client passes no explicit set).
+                    // Those of the service this sign-in is for: a connection to one of a
+                    // vendor's services can't serve the packs of another.
                     installedPackScopeUnion: (vendor) =>
-                      unionRequiredScopesForConnection(
-                        listInstalledPackManifests(app.contractStoreRef),
+                      managedOAuthRequiredScopes(
+                        installedPackSignInNeeds(app.contractStoreRef, (slug) => execution.executeDeps?.executorConfig.manifests.get(slug)),
                         vendor,
+                        getVendorProvider(vendor)?.default_base_url ?? '',
                       ),
                   },
                   vendorOAuthResult: {
@@ -5435,6 +5845,9 @@ export const composeListeners = async (
             triggerPreapprovalRecipes: execution.executeDeps.recipeStore,
             ...(app.chatInboundTokenStoreRef !== undefined && app.chatInboundTokenStoreRef !== null ? { aiAppNameOf: (contract_id: string) =>
               app.chatInboundTokenStoreRef!.listTokens().find((token) => token.contract_id === contract_id && token.revoked_at === null)?.label } : {}),
+            ...(approvalAhead ? { approvalAhead } : {}),
+            ...(signInMail !== undefined ? { signInMail } : {}),
+            ...(storage.db ? { appCalls: createAppCalls(storage.db) } : {}),
             // D-335 slice Z — the logins remembered for browser steps.
             browserLogins: storage.browserLoginStore,
             // D-402 slice H5 — each by the browser it was saved in, named as its owner named it.
@@ -5465,6 +5878,7 @@ export const composeListeners = async (
                 return manifest ? [manifest] : [];
               });
             },
+            madePackSource: sourceOfMadePack,
             // D-171 — emit `contract_definition` lifecycle (mint / revoke) on the
             // D-121 bus so paired clients' Contracts inspector + the MCP-door
             // Advanced cap/expiry summary re-list off the authoritative signal
@@ -5561,11 +5975,18 @@ export const composeListeners = async (
       // picks (Settings → Server → Hostnames).
       publicAddress: storage.publicAddress,
       // Webhooks registered at their vendor with the address the webhooks
-      // pick moves. An operation-bound one carries its address per call.
+      // pick moves. An operation-bound one carries its address per call, and
+      // one in the owner's own network has none of these names (D-201 Slice
+      // 10CC).
       countRegisteredWebhooks: () =>
         (app.webhookIngressStoreRef?.list() ?? []).filter((ingress) =>
           ingress.confirmed_endpoint_url !== null
+          && !isOwnNetworkWebhookUrl(ingress.confirmed_endpoint_url)
           && ingress.registration_mode !== 'operation_bound').length,
+      publicPort: {
+        settle: () => settlePublicPort(),
+        ownPorts,
+      },
     },
     // LAN-URL kickstart — `network.local_urls` reports the loopback + LAN URLs.
     // `getPort` reads the LIVE listener port at call time via the `server`
@@ -5684,12 +6105,25 @@ export const composeListeners = async (
     // audit log + notification block). Always passed; the slice self-gates
     // per-source on the deps.
     historyDeps,
+    ...(storage.db && app.keys && app.chatInboundTokenStoreRef && execution.contractDefinitionStore && execution.grantEntryStore
+      ? {
+          mcpTakeOutDeps: {
+            takenOut: createTakenOutStore(storage.db, app.keys.keyProvider('connection')),
+            appKeys: createAppKeys({
+              db: storage.db, tokens: app.chatInboundTokenStoreRef,
+              contracts: execution.contractDefinitionStore, grants: execution.grantEntryStore, packToolNames,
+            }),
+          },
+        }
+      : {}),
     ...(packInstallDepsWithComposition
       ? {
           packInstallDeps: {
             ...packInstallDepsWithComposition,
             ...(kitchenPackSources ? { kitchenPackSource: (slug: string) => kitchenPackSources.current(slug) } : {}),
+            madePackSource: sourceOfMadePack,
             ...(app.connectionStoreRef ? {
+              hasMcpConnection: (name) => app.connectionStoreRef!.get('mcp', name) !== null,
               getVendorPermissionSourceId: name => app.connectionStoreRef!.getAuthSourceId?.('api', name),
               getVendorPermissionSnapshot: () => JSON.stringify(app.connectionStoreRef!.list({ kind: 'api' })
                 .map(row => [row.pk, row.updated_at, row.auth_ciphertext, row.config_json, row.granted_scopes_json])),
@@ -5789,6 +6223,7 @@ export const composeListeners = async (
             // The installed catalogs an update is diffed against — the SAME
             // store `packs.install` provisions them into (above).
             localManifestStore: storage.localManifestStore,
+            madePackSource: sourceOfMadePack,
             // Customer packages, so an update's audience names the tiers it is
             // shared with (D-294).
             ...(app.sellerStoreRef ? { sellerStore: app.sellerStoreRef } : {}),
@@ -5917,6 +6352,7 @@ export const composeListeners = async (
     ...(app.contractStoreRef
       ? {
           ingredientAuthoringDeps: {
+            draftStore: storage.draftStore,
             localManifestStore: storage.localManifestStore,
             contractStore: app.contractStoreRef,
             ...(kitchenPackSources ? { kitchenPackSources } : {}),
@@ -5999,6 +6435,7 @@ export const composeListeners = async (
                 contract_id,
                 entry_key,
               ),
+            ...(approvalAhead ? { recipeTurnedOff: approvalAhead.turnedOff } : {}),
           },
         }
       : {}),
@@ -6146,6 +6583,7 @@ export const composeListeners = async (
     recordsRpcDeps: {
       store: storage.recordsStore,
       ...(invoiceHours ? { invoiceHours } : {}),
+      ...(expenseClaims ? { expenseClaims } : {}),
       ...(retainers ? { retainers } : {}),
       ...(preapproval?.handlers.localUndo ? { changeReview: {
         available: preapproval.handlers.localUndo.reviewableRecordEvents,
@@ -6161,6 +6599,7 @@ export const composeListeners = async (
       packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir),
       // D-410 slice 2 — what runs nobody watched made or changed each record, on its page.
       runLedger: storage.runRecordLedgerStore,
+      ...(storage.auditLog ? { runs: storage.auditLog } : {}),
       recipeName: (recipe_id) => {
         const name = storage.recipeStore.get(recipe_id)?.metadata?.name;
         return typeof name === 'string' && name.length > 0 ? name : undefined;
@@ -6302,6 +6741,7 @@ export const composeListeners = async (
     fileReadRpcDeps: {
       ...(fileRecipeBatches ? { recipeBatches: fileRecipeBatches } : {}),
       ...(fileUsage ? { fileUsage } : {}),
+      ...(receptionRpcDeps?.fileVersionRequests ? { versionArrived: receptionRpcDeps.fileVersionRequests.hasArrived } : {}),
       ...(fileDownloadLinks ? { downloadLinks: fileDownloadLinks } : {}),
       diskRoom: () => storage.diskRoom.read(),
       conversions: {
@@ -6377,6 +6817,18 @@ export const composeListeners = async (
       : {}),
     ...(receptionRpcDeps ? { receptionRpcDeps: {
       ...receptionRpcDeps,
+      // D-426 § 5 — a path follows Reception's switch. Saving retries a
+      // failed bind when needed, but a path of its own never opens the port.
+      ...(receptionPrograms && exposureDeps ? { programs: {
+        store: receptionPrograms,
+        ownPorts,
+        status: async (action) => {
+          const machine = exposureDeps.getMachine();
+          if (action === 'set') await machine.rebind();
+          const { resolution } = await machine.current();
+          return { reception_public: resolution.reception.public, public_port: publicPortStatus() };
+        },
+      } } : {}),
       ...(calendarBusyShares ? { calendarBusyShares } : {}),
       ...(fileDownloadLinks ? { fileDownloadLinks } : {}),
       ...(taskHandoffs ? { taskHandoffs } : {}),
@@ -6396,7 +6848,7 @@ export const composeListeners = async (
             ...(calendarBusyShares ? { calendarBusyShares } : {}),
             ...(fileDownloadLinks ? { fileDownloadLinks } : {}),
             ...(taskHandoffs ? { taskHandoffs } : {}),
-            ...(app.serverState ? { isPaused: (): boolean => app.serverState!.isPaused() } : {}),
+            isPaused: receptionPaused,
           },
         }
       : {}),
@@ -6850,10 +7302,10 @@ export const composeListeners = async (
     );
   }
 
-  // Cert holder starts empty — TLS-on-public is configured at a later
-  // bind phase (Pro ACME flow / BYO upload via § A.6.3 TLSDomainStore).
-  // Public listener binds plaintext when the holder is empty (upstream
-  // proxy mode) or never binds if no path's `public` bit is true.
+  // Stays empty: the certificates are per name, in the TLS domain store, which
+  // the public listener asks at every handshake (`tls_domain_lookup` below).
+  // ⛔ Filling this one would make the listener https only, and a proxy in
+  // front of it sends plain http.
   const certChain = createCertChainHolder(null);
   // ⚠ The same value the port mapping is derived from — see `boundPublicPort`.
   const publicPort = boundPublicPort;
@@ -6861,6 +7313,7 @@ export const composeListeners = async (
   const hostnameBindingLookup = tlsDomainStore
     ? createHostnameSniBindingLookup(storage.hostnameRegistryStore)
     : undefined;
+  const namedPrograms = createNamedPrograms(storage.hostnameRegistryStore);
 
   const listenerCoordinator = createProductionPathListenerCoordinator({
     handlers: serverHandlerSet.handlers,
@@ -6890,8 +7343,16 @@ export const composeListeners = async (
     cert_chain: certChain,
     ...(hostnameBindingLookup ? { hostname_binding_lookup: hostnameBindingLookup } : {}),
     ...(tlsDomainStore
-      ? { tls_domain_lookup: (servername: string) => tlsDomainStore.lookup(servername) }
+      ? {
+          tls_domain_lookup: (servername: string) => tlsDomainStore.lookup(servername),
+          tls_domain_prepare: (servername: string) => tlsDomainStore.prepare(servername),
+        }
       : {}),
+    named_programs: namedPrograms,
+    ...(receptionPrograms && receptionPortDeps ? { reception_programs: {
+      portFor: receptionPrograms.portFor,
+      isPaused: receptionPaused,
+    } } : {}),
     lan_port: port,
     // Public listener port defaults to 443 unless overridden in
     // recued.config. The persisted exposure state's `public` bits are
@@ -6919,6 +7380,39 @@ export const composeListeners = async (
       fn(`[listener] ${msg}`, data ?? '');
     },
   });
+
+  // ── the public port follows the names ───────────────────────────────────
+  //
+  // D-425 — a name that opens another program needs the public port open, with
+  // or without a public path of Recued's own. Names change in the background
+  // too: one is verified, or switched off with the Pro subscription.
+  const settlePublicPort = async (): Promise<HostnameSetProgramResponse['public_port']> => {
+    const machine = exposureDeps?.getMachine();
+    if (machine === undefined) throw new Error('exposure machine not wired');
+    await machine.rebind();
+    return publicPortStatus();
+  };
+  const publicPortStatus = (): HostnameSetProgramResponse['public_port'] => {
+    const status = listenerCoordinator.status().find((one) => one.listener === 'public');
+    return status?.listening === true
+      ? { port: status.port, listening: true }
+      : {
+          port: requestedPublicPort,
+          listening: false,
+          ...(status?.failure !== undefined ? { failure: status.failure } : {}),
+        };
+  };
+  let openForPrograms: boolean | undefined;
+  const stopFollowingNames = storage.db
+    ? onHostnamesChanged(storage.db, () => {
+        const wanted = namedPrograms.any();
+        if (wanted === openForPrograms) return;
+        openForPrograms = wanted;
+        settlePublicPort().catch((err: unknown) => {
+          console.warn('[listener] the public port did not follow the names', err);
+        });
+      })
+    : undefined;
 
   // ── the public address's facts ──────────────────────────────────────────
   //
@@ -6985,7 +7479,9 @@ export const composeListeners = async (
           requestedPublicPort = wanted;
           const statuses = await listenerCoordinator.apply({
             resolution,
-            bind_addresses: { lan: lanBindAddress, public: lanBindAddress },
+            // ⛔ The address the exposure machine binds, or the coordinator
+            // rebuilds BOTH listeners, now and at the next exposure change.
+            bind_addresses: { lan: lanBindAddress, public: '0.0.0.0' },
             ports: { public: wanted },
           });
           if (statuses.public.listening) {
@@ -7043,6 +7539,7 @@ export const composeListeners = async (
     ? recoverPendingAsksOnceRunning({ block: execution.notificationBlock, ...(lifecycle ? { lifecycle } : {}),
       ...(receptionInboxBundle?.recoverPendingRejections
         ? { recoverInboxRejections: receptionInboxBundle.recoverPendingRejections } : {}),
+      ...(approvalAhead ? { askAfterStart: () => approvalAhead.after(storage.approvalsBeforeStart ?? [], 'Recued') } : {}),
     })
     : undefined;
   webhookOutboxRuntime?.start();
@@ -7054,6 +7551,7 @@ export const composeListeners = async (
   mailReplyPrepare?.start();
   mailThreadReplyPrepare?.start();
   savedDataViewAlerts?.start();
+  expectedFiles?.start();
   customerWatches?.start();
   mailboxSyncAlerts?.start();
   authenticationAlerts?.start();
@@ -7074,7 +7572,6 @@ export const composeListeners = async (
         monitor: storage.diskRoom,
         notify: (message) => execution.notificationBlock!.notify(message),
         growing: () => ownerStorage?.read().growing,
-        link: () => buildStorageSurfaceLink(storage.publicAddress.baseUrl('root')),
         log: (message, error) => console.warn(`[storage] ${message}`, error),
       })
     : undefined;
@@ -7165,8 +7662,10 @@ export const composeListeners = async (
       ...(mailReplyPrepare ? [begin(() => mailReplyPrepare.stop())] : []),
       ...(mailThreadReplyPrepare ? [begin(() => mailThreadReplyPrepare.stop())] : []),
       ...(aiAutomation ? [begin(() => aiAutomation.dispose())] : []),
+      ...(goals ? [begin(() => goals!.dispose())] : []),
       ...(mailFollowUpRuntime ? [begin(() => mailFollowUpRuntime.stop())] : []),
       ...(savedDataViewAlerts ? [begin(() => savedDataViewAlerts.stop())] : []),
+      ...(expectedFiles ? [begin(() => expectedFiles.stop())] : []),
       ...(mailboxSyncAlerts ? [begin(() => mailboxSyncAlerts.stop())] : []),
       ...(authenticationAlerts ? [begin(() => authenticationAlerts.stop())] : []),
       ...(promptScheduleAlerts ? [begin(() => promptScheduleAlerts.stop())] : []),
@@ -7178,12 +7677,17 @@ export const composeListeners = async (
         ? [begin(() => messengerIngressSupervisor.stop())]
         : []),
       begin(() => inboundEmailAnswer.dispose()),
+      // D-348 slice 4c — no fact heard any more, and a suggestion still being made finishes (it writes its row after its
+      // run) before the database closes.
+      ...(arrivalSuggestions ? [begin(async () => { arrivalSuggestions.dispose(); await arrivalSuggestions.drained(); })] : []),
       ...(emailCloseDay ? [begin(() => emailCloseDay.stop())] : []),
       ...(mailChatProof !== undefined ? [begin(() => mailChatProof.dispose())] : []),
       ...(mailChatAnswers !== undefined ? [begin(() => mailChatAnswers!.dispose())] : []),
       ...(stopMailChatSettled !== undefined ? [begin(() => stopMailChatSettled!())] : []),
       begin(() => { storage.eventBus?.unsubscribe(publicAddressSubscriber); }),
       begin(() => serverHandlerSet.close()),
+      // First, so a name that changes now does not open the port again.
+      begin(() => { stopFollowingNames?.(); }),
       begin(() => listenerCoordinator.stop()),
       // ⛔⛔ THE PORT-MAPPING SUPERVISOR WAS STARTED AND NEVER STOPPED. Its
       // renewal timer and its runtime-config subscription outlived listener
@@ -7240,6 +7744,7 @@ export const composeListeners = async (
     eventTriggerDispatcher: eventTriggersBundle?.dispatcher,
     watchManager: watchBundle?.manager,
     ...(taskReadyReminders ? { taskReadyReminders } : {}),
+    ...(goals ? { goals: goals.service } : {}),
     ...(formResponseBatches ? { formResponseBatches } : {}),
     ...(recordsRecipeBatches ? { recordsRecipeBatches } : {}),
     ...(fileRecipeBatches ? { fileRecipeBatches } : {}),

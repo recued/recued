@@ -355,6 +355,9 @@ const rowFor = (host: FakeElement, _slug: string): FakeElement => {
 const DELETE_BODY_GRANTS_LABEL =
   'This Pack will stop being able to read:';
 const CONTACT_BODY_GRANT = 'data.contact.engagements.body_content';
+/** What the page says for that key; one it has no words for is shown as it is. */
+const CONTACT_BODY_WORDS = 'What your emails, meeting notes and call notes with your contacts say';
+const inWords = (key: string): string => (key === CONTACT_BODY_GRANT ? CONTACT_BODY_WORDS : key);
 
 const asBodyGrants = (
   grants: ReadonlyArray<string>,
@@ -496,7 +499,7 @@ const expectDeleteBodyDisclosure = (
   expect(list).not.toBeNull();
   const items = deleteBodyGrantItemsFor(row);
   expect(items).toHaveLength(grants.length);
-  expect(items.map((item) => item.textContent)).toEqual(grants);
+  expect(items.map((item) => item.textContent)).toEqual(grants.map(inWords));
   return { heading: heading!, list: list!, items };
 };
 
@@ -531,7 +534,7 @@ describe('D-145 Slice G - disclosure visibility positive cases', () => {
     expect(heading.tagName).toBe('P');
     expect(list.tagName).toBe('UL');
     expect(items[0]!.tagName).toBe('LI');
-    expect(items[0]!.textContent).toBe(CONTACT_BODY_GRANT);
+    expect(items[0]!.textContent).toBe(CONTACT_BODY_WORDS);
   });
 
   it('renders one li per grant key and carries each key on the li attribute', async () => {
@@ -827,7 +830,7 @@ describe('D-145 Slice G - symmetry parity with install dialog', () => {
 
     const dialogItems = findAllByAttr(host, PACKS_DIALOG_BODY_GRANT_ATTR);
     expect(dialogItems).toHaveLength(grants.length);
-    expect(dialogItems.map((item) => item.textContent)).toEqual(grants);
+    expect(dialogItems.map((item) => item.textContent)).toEqual(grants.map(inWords));
     expect(dialogItems.map((item) =>
       item.getAttribute(PACKS_DIALOG_BODY_GRANT_ATTR),
     )).toEqual(grants);
@@ -908,7 +911,7 @@ describe('D-145 Slice G - read-only no-listener surface', () => {
 // ==================================================================
 
 describe('D-145 Slice G - defensive XSS-shape', () => {
-  it('renders the grant key through textContent exactly', async () => {
+  it('renders the grant\'s words through textContent exactly', async () => {
     // Catches implementations that interpolate grant keys into markup strings instead of assigning textContent.
     const grants = [CONTACT_BODY_GRANT];
     const { host, mount } = setupMount([
@@ -920,7 +923,7 @@ describe('D-145 Slice G - defensive XSS-shape', () => {
 
     const row = rowFor(host, 'xss-shape-pack');
     const { items } = expectDeleteBodyDisclosure(row, grants);
-    expect(items[0]!.textContent).toBe(CONTACT_BODY_GRANT);
+    expect(items[0]!.textContent).toBe(CONTACT_BODY_WORDS);
     expect(items[0]!.children).toEqual([]);
     expect(items[0]!.getAttribute(PACKS_ROW_DELETE_BODY_GRANT_ATTR)).toBe(
       CONTACT_BODY_GRANT,

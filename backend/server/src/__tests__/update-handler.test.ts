@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { makeUpdateHandlers, type UpdateApplyDeps, type UpdateModeDeps } from '../update-handler.js';
 import type { ReleaseCheckDeps, ResolveForApplyResult } from '../update/release-check.js';
-import type { ApplyOrchestratorPorts, RollbackContext } from '../update/apply-orchestrator.js';
+import { deriveCommittedRelease, type ApplyOrchestratorPorts, type RollbackContext } from '../update/apply-orchestrator.js';
 import { createUpdateModeStore } from '../update/update-mode-store.js';
 
 const stubDeps = (over: Partial<ReleaseCheckDeps> = {}): ReleaseCheckDeps => ({
@@ -526,6 +526,42 @@ describe('makeUpdateHandlers', () => {
     await settle();
     expect(terminalStatus(emitted)).toBe('verify-failed');
     expect(emitted.find((e) => e.phase === 'result')?.detail).toMatch(/sha256/);
+  });
+
+  it('reviews the local rollback even without a feed and refuses a changed commit before or during lock acquisition', async () => {
+    const ledger = memLedger();
+    const commit = (id: string, migration = false): void => {
+      ledger.append({
+        id, kind: 'apply_committed', at: 1, from_version: '1.2.0', to_version: '1.3.0',
+        channel: 'stable', trigger: 'manual', release_identity: 'stable:1.3.0', migration,
+      });
+    };
+    const swap = vi.fn();
+    const acquired = vi.fn(() => ({ release: vi.fn() }));
+    const ports = okPorts({ ledger, rollbackSwap: swap, acquireUpdateLease: acquired });
+    const slice = applyHandler(stubApplyDeps({ ports, rollbackContext: () => deriveCommittedRelease(ledger) }));
+    expect(await call(slice, 'update.check', undefined, REG)).toMatchObject({ rollback: { status: 'none' } });
+    commit('first', true);
+    expect(await call(slice, 'update.check', undefined, REG)).toMatchObject({
+      status: 'not-configured',
+      rollback: { status: 'recorded', version: '1.2.0', commit_id: 'first', requires_snapshot: true },
+    });
+    commit('second');
+    expect(await call(slice, 'update.rollback', { expected_commit_id: 'first' }, REG))
+      .toMatchObject({ status: 'refused' });
+    expect(acquired).not.toHaveBeenCalled();
+    acquired.mockImplementationOnce(() => {
+      commit('third');
+      return { release: vi.fn() };
+    });
+    expect(await call(slice, 'update.rollback', { expected_commit_id: 'second' }, REG))
+      .toMatchObject({ status: 'refused' });
+    expect(swap).not.toHaveBeenCalled();
+    expect(ports.requestRestart).not.toHaveBeenCalled();
+    expect(await call(slice, 'update.rollback', { expected_commit_id: 'third' }, REG))
+      .toMatchObject({ status: 'rolled-back' });
+    expect(swap).toHaveBeenCalledOnce();
+    expect(await call(slice, 'update.check', undefined, REG)).toMatchObject({ rollback: { status: 'none' } });
   });
 
   it('update.rollback → not-applicable without applyDeps', async () => {

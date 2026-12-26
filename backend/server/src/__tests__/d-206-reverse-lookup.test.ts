@@ -183,6 +183,40 @@ describe('D-206 §2.2c — the reverse lookup reports a COMPLETE total', () => {
     expect(e.total).toBe(BOBS_DEALS);
   });
 
+  it('a name, a state and closing dates narrow this person’s deals, and the total with them', async () => {
+    const closing = (i: number, close_state: string, close_date: number, contact_id = RAW_PERSON_ID) => mirror.upsert({ scope: SCOPE, target_id: `${VENDOR}_deal_acme_r${i}`, now: 1,
+      meta: { name: `Renewal ${i}`, contact_id, close_state, key_dates: { close_date }, snapshot_at: 1, snapshot_hash: `r${i}` } as never });
+    closing(1, 'won', 1_000); closing(2, 'open', 1_000); closing(3, 'won', 9_000); closing(4, 'won', 1_000, '999');
+    const ask = async (args: Record<string, unknown>) => {
+      const e = env(await dealSearch(buildDeps(['contact']), { contact: EMAIL, limit: 20, ...args }));
+      return [e.candidates.map(c => c.record.name).sort(), e.total];
+    };
+    expect(await ask({ query: 'renewal' })).toEqual([['Renewal 1', 'Renewal 2', 'Renewal 3'], 3]);
+    expect(await ask({ query: 'renewal', limit: 1 })).toEqual([[expect.stringMatching(/^Renewal/u)], 3]);
+    expect(await ask({ close_state: 'won' })).toEqual([['Renewal 1', 'Renewal 3'], 2]);
+    expect(await ask({ query: 'renewal', close_state: 'won', close_until: 5_000 })).toEqual([['Renewal 1'], 1]);
+    expect(await ask({ query: 'passport' })).toEqual([[], 0]);
+  });
+
+  it('a CRM read live because its copy is old gives this person’s deals only, counted from what was read', async () => {
+    const live = new Map(([['1', 'Bob, new', RAW_PERSON_ID], ['2', 'Someone else', '999'], ['3', 'Bob, won', RAW_PERSON_ID], ['4', 'Nobody named', undefined]] as const)
+      .map(([id, name, contact_id]) => [id, { name, ...(contact_id ? { contact_id } : {}), close_state: id === '3' ? 'won' : 'open', snapshot_at: 1, snapshot_hash: id }] as const));
+    const deps = (grants: string[]) => ({ ...buildDeps(grants), getCrmLiveRecords: async () => live,
+      getCrmConnectionFreshness: () => [{ connection_name: 'acme', vendor: VENDOR, entity: 'deal', synced_at: null }] }) as unknown as ChatToolHandlerDeps;
+    const own = { channel: 'internal_function_call', session_id: 'S', turn_id: 'T' } as never;
+    const ask = async (grants: string[], args = {}) => env(await buildChatTier1Handlers(deps(grants))['deal.search']!({ contact: EMAIL, limit: 20, ...args }, own));
+    const bobs = await ask(['contact']);
+    expect(bobs.candidates.map(c => c.record.name).sort()).toEqual(['Bob, new', 'Bob, won']);
+    expect(bobs.total).toBe(2);
+    const won = await ask(['contact'], { close_state: 'won' });
+    expect([won.candidates.map(c => c.record.name), won.total]).toEqual([['Bob, won'], 1]);
+    // A second account of the same CRM, whose copy is not read again, keeps its own.
+    mirror.upsert({ scope: SCOPE, target_id: `${VENDOR}_deal_second_1`, now: 1,
+      meta: { name: 'Bob, elsewhere', contact_id: RAW_PERSON_ID, close_state: 'won', snapshot_at: 1, snapshot_hash: 's1' } as never });
+    const both = await ask(['contact'], { close_state: 'won' });
+    expect([both.candidates.map(c => c.record.name).sort(), both.total]).toEqual([['Bob, elsewhere', 'Bob, won'], 2]);
+  });
+
   it('the store door itself: the page CLAMPS, the total does NOT', () => {
     // Straight at the substrate, past the tool. `listByRef` must never let a caller hold a
     // page without the true size — the cap applies to rows and NEVER to the count.

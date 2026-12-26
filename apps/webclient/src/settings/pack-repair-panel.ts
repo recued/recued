@@ -1,3 +1,4 @@
+import { formatClientTime } from '@recued/ui-shared';
 import type {
   PackRepairApply,
   PackRepairApplyResult,
@@ -190,7 +191,7 @@ export const createPackRepairPanel = (options: {
     parent.append(node(
       'p',
       current.entries.length + ' local pack identities inspected at '
-        + new Date(current.inspected_at).toLocaleTimeString() + '.',
+        + formatClientTime(current.inspected_at) + '.',
     ));
     if (current.entries.length) {
       const entries = node('ul');
@@ -274,7 +275,7 @@ export const createPackRepairPanel = (options: {
       'p',
       'Local identity: ' + current.entry.pack.inventory_key
         + (current.entry.pack.publisher ? ' · ' + current.entry.pack.publisher : '')
-        + '. Valid until ' + new Date(current.expires_at).toLocaleTimeString() + '.',
+        + '. Valid until ' + formatClientTime(current.expires_at) + '.',
     ));
     for (const blocker of current.blockers) {
       const warning = node('p', blocker.message);

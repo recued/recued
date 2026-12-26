@@ -24,15 +24,19 @@ class Node {
   insertBefore(node: Node,reference: Node | null) { node.remove();const index=reference===null ? this.children.length : this.children.indexOf(reference);if(index<0)throw new Error('Reference is not a child');node.parent=this;this.children.splice(index,0,node);return node; }
   replaceChildren() { this.children.forEach(n => { n.parent = null; }); this.children = []; }
   setAttribute(key: string, value: string) { this.attrs.set(key, value); }
+  getAttribute(key: string) { return this.attrs.get(key) ?? null; }
+  closest(selector: string): Node | null { return this.attrs.has(selector.slice(1, -1)) ? this : this.parent?.closest(selector) ?? null; }
   addEventListener(event: string, listener: (event: { preventDefault: () => void }) => void) {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
   }
   fire(event: string) { this.listeners.get(event)?.forEach(listener => listener({ preventDefault: () => {} })); }
+  focus() {}
   click() { if (!this.disabled) this.fire('click'); }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this);this.parent=null; }
 }
 const nodes = (root: Node): Node[] => [root, ...root.children.flatMap(nodes)];
 const content = (root: Node) => nodes(root).map(n => n.textContent).join('\n');
+const button = (root: Node, label: string) => nodes(root).find(n => n.tag === 'button' && (n.attrs.get('aria-label') ?? n.textContent) === label)!;
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 const initial: QuoteSignoffFollowUp = { checked_at: 1,
   task: { availability: 'current', title: 'Deliver drawings', done: false, state: 'success', progress: 100 },
@@ -114,14 +118,14 @@ describe('sign-off panel — owner follow-up', () => {
     try {
       await flush();
       expect(content(h.host)).toContain('Work unfinished: Deliver drawings. State: success. Progress: 100%.');
-      expect(content(h.host)).toContain('99.8766 GBP outstanding · overdue. Due 2026-10-01.');
-      expect(content(h.host)).toContain('Recorded paid: 20.1234 GBP.');
+      expect(content(h.host)).toContain('£99.8766 outstanding · overdue. Due 1 October 2026.');
+      expect(content(h.host)).toContain('Recorded paid: £20.1234.');
       expect(nodes(h.host).find(n => n.textContent === 'Open task')?.attrs.get('href')).toBe('#data/task/quote_signoff_agreement-1');
       expect(nodes(h.host).find(n => n.textContent === 'Browse Records')?.attrs.get('href')).toBe('#data/records/recued-core/invoice-book/invoice/quote_signoff_agreement-1');
       expect(nodes(h.host).some(n => n.textContent === 'Add work')).toBe(true);
       h.set({ ...initial, task: { availability: 'current', title: 'Drawings delivered', done: true },
         invoice: { availability: 'current', status: 'settled', amount_paid: '120.0000', outstanding: '0.0000', due_on: '2026-10-01', overdue: false } });
-      nodes(h.host).find(n => n.textContent === 'Refresh')!.click(); await flush();
+      button(h.host, 'Refresh').click(); await flush();
       expect(content(h.host)).toContain('Work complete: Drawings delivered.');
       expect(content(h.host)).toContain('Invoice INV-101: recorded paid in full.');
       expect(content(h.host)).not.toContain('99.8766');
@@ -165,7 +169,6 @@ describe('sign-off panel — owner follow-up', () => {
 
 
 describe('sign-off panel — search and older requests', () => {
-  const button = (root: Node, label: string) => nodes(root).find(n => n.tag === 'button' && n.textContent === label)!;
   const titles = (root: Node) => nodes(root).filter(n => n.tag === 'article')
     .map(card => nodes(card).find(n => n.tag === 'h3')?.textContent);
   const search = (root: Node) => nodes(root).find(n => n.attrs.get('name') === 'signoff_search')!;
@@ -314,12 +317,45 @@ describe('sign-off panel — search and older requests', () => {
 });
 
 
+describe('an owner review that has ended', () => {
+  const link = (host: Node) => nodes(host).find(node => node.tag === 'a' && node.textContent === 'Look at the run')?.attrs.get('href');
+  it('opens the run of that sign-off, and the runs of its workflow when an older server does not name it', async () => {
+    const h = setup();
+    try {
+      const closed: QuoteSignoffSummary = { ...signoff(initial), state: 'accepted', release_review: 'closed' };
+      h.respond(() => ({ signoffs: [{ ...closed, release_run_id: 'reception-quote-signoff-ep-1' }], truncated: false }));
+      h.panel.update(); await flush();
+      expect(link(h.host)).toBe('#logs/reception-quote-signoff-ep-1/return/reception/signoffs/agreement-1');
+      h.respond(() => ({ signoffs: [closed], truncated: false })); h.panel.update(); await flush();
+      expect(link(h.host)).toBe('#logs/recipe/reception-quote-signoff-release');
+    } finally { h.panel.dispose(); }
+  });
+  it('opens the run of that completion, which had no link at all', async () => {
+    const host = new Node('main'); let run: string | undefined = 'reception-quote-completion-ep';
+    const conn = (async () => ({ completions: [{ completion_id: 'c', signoff_id: 's', root_signoff_id: 's', customer: 'Morgan', quote_label: 'Drawings',
+      business_name: 'Studio', agreed_scope: 'Scope', delivery_summary: 'Delivery', customer_preview: 'Delivery', state: 'accepted', availability: 'current',
+      created_at: 1, expires_at: 2, endpoint_id: 'ep', response: { decision: 'accepted', received_at: 1, recorded_at: 1 }, owner_action: null,
+      review: 'closed', ...(run ? { review_run_id: run } : {}) }] })) as unknown as QuoteSignoffConn;
+    const panel = mountQuoteCompletionPanel({ host: host as unknown as HTMLElement, document: { createElement: (tag: string) => new Node(tag) } as unknown as Document, conn, onChanged: () => {} });
+    try {
+      panel.update(); await flush();
+      expect(link(host)).toBe('#logs/reception-quote-completion-ep/return/reception/signoffs/s');
+      run = undefined; panel.update(); await flush();
+      expect(link(host)).toBe('#logs/recipe/reception-quote-completion-review');
+    } finally { panel.dispose(); }
+  });
+});
+
+
 describe('completion queue audit regressions',() => {
-  it('keeps the global completion queue visible when the current sign-off page has no released work',async () => {
+  it('keeps the completion view available when quotes have no released work',async () => {
     const h = setup();
     try {
       h.respond(() => ({ signoffs: [],truncated: false }));h.panel.update();await flush();
-      expect(nodes(h.host).find(node => node.attrs.has('data-signoff-completions'))?.hidden).toBe(false);
+      button(h.host, 'Completion requests').click();
+      const queue = nodes(h.host).find(node => node.attrs.has('data-signoff-completions'));
+      expect(queue?.hidden).toBe(false);
+      expect(queue?.parent?.hidden).toBe(false);
     } finally { h.panel.dispose(); }
   });
   it('does not advance the page history twice after a failed older page load',async () => {
@@ -333,11 +369,10 @@ describe('completion queue audit regressions',() => {
       return { completions: [entry],...(input?.cursor ? {} : { next_cursor: 'page-2' }) };
     }) as QuoteSignoffConn;
     const panel = mountQuoteCompletionPanel({ host: host as unknown as HTMLElement,document: { createElement: (tag: string) => new Node(tag) } as unknown as Document,conn,onChanged: () => {} });
-    const button = (label: string) => nodes(host).find(node => node.tag === 'button' && node.textContent === label)!;
     try {
-      panel.update();await flush();button('Older completions').click();await flush();
-      expect(content(host)).toContain('Page unavailable');button('Older completions').click();await flush();
-      button('Newer completions').click();await flush();expect(calls.map(call => call.cursor)).toEqual([undefined,'page-2','page-2',undefined]);
+      panel.update();await flush();button(host, 'Older completions').click();await flush();
+      expect(content(host)).toContain('Page unavailable');button(host, 'Older completions').click();await flush();
+      button(host, 'Newer completions').click();await flush();expect(calls.map(call => call.cursor)).toEqual([undefined,'page-2','page-2',undefined]);
     } finally { panel.dispose(); }
   });
 });

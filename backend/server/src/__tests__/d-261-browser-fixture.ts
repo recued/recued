@@ -49,6 +49,20 @@ const WORKER_READY_MS = Number(process.env.D261_WORKER_READY_MS ?? 180_000);
  * background tabs. This is setup time, separate from recipe/command budgets. */
 const PAGE_LOAD_MS = 30_000;
 
+/** Chrome features Playwright turns off itself (`disabledFeatures`, playwright-core 1.61). Chrome goes by the last
+ *  `--disable-features` it is given, so ours names these too. */
+const PLAYWRIGHT_TURNS_OFF = [
+  'AvoidUnnecessaryBeforeUnloadCheckSync', 'BoundaryEventDispatchTracksNodeRemoval', 'DestroyProfileOnBrowserClose',
+  'DialMediaRouteProvider', 'GlobalMediaControls', 'HttpsUpgrades', 'LensOverlay', 'MediaRouter', 'PaintHolding',
+  'ThirdPartyStoragePartitioning', 'Translate', 'AutoDeElevate', 'RenderDocument', 'OptimizationHints',
+  'msForceBrowserSignIn', 'msEdgeUpdateLaunchServicesPreferredVersion',
+];
+/** ⛔ THE EXTENSION'S PROCESS AT THE PRIORITY OF A PAGE IN FRONT. It shows no page, so Chrome gives it background priority on a Mac,
+ *  whatever Playwright's `--disable-renderer-backgrounding` says. macOS then keeps it on the slow cores, after all else that runs there
+ *  (a backup, Spotlight, seven other tests' Chromes). On the M1 Max it got 8 to 10 times less done than a page, and nine files of the
+ *  shared run of 2026-12-24 ran out of time while the fast cores were idle. */
+const NORMAL_PRIORITY = `--disable-features=${[...PLAYWRIGHT_TURNS_OFF, 'MacAllowBackgroundingRenderProcesses'].join(',')}`;
+
 const workerReady = async (worker: Worker): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -227,7 +241,7 @@ globalThis.d261 = {
     const browser = await chromium.launchPersistentContext(join(dir, 'profile'), { channel: 'chromium', headless: true,
       ...(options.executablePath ? { executablePath: options.executablePath } : {}),
       ...(options.visibleScrollbars ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {}),
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, NORMAL_PRIORITY] });
     try {
       const worker: Worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
       // ⛔⛔ `waitForEvent('serviceworker')` FIRES ON REGISTRATION, NOT ON THE

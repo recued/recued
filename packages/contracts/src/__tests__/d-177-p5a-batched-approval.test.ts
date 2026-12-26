@@ -9,6 +9,7 @@ import {
   deriveOriginUnit,
   projectBatchedApprovalPayload,
   renderBatchItemsBlock,
+  namedMomentMs,
   summarizeArgsPreview,
   type BatchAskKey,
   type BatchAskRecord,
@@ -722,6 +723,20 @@ describe('an instant reads as a date, not a millisecond count', () => {
       .toBe('at: 17 Oct 2026, 17:00:12 UTC');
   });
 
+  // Gmail's vacation reply asked for approval as `startTime: 1798909200000` (2026-12-26). The number stays: it is what is sent.
+  it('reads a number an outside service takes as a time, milliseconds or seconds, and keeps the number', () => {
+    expect(summarizeArgsPreview({ 'body.startTime': '1798909200000' })).toBe('body.startTime: 02 Jan 2027, 17:00 UTC (1798909200000)');
+    expect(summarizeArgsPreview({ 'query.end': 1798909200 })).toBe('query.end: 02 Jan 2027, 17:00 UTC (1798909200)');
+    for (const key of ['due_date', 'expiresAt', 'period[end]', 'post_at', 'cancel_at', 'hs_timestamp', 'body.created_at_after', 'status_change_at_ms']) expect(namedMomentMs(key, 1798909200), key).toBe(1798909200000);
+  });
+
+  it('⛔ takes nothing else for a time: a phone number, an id, a count, a length', () => {
+    for (const [key, value] of Object.entries({
+      to: 4155550123, from: '4155550123', phone: '1415555012345', chat_id: 1798909200, 'body.amount': 1798909200000, snapshotExpiration: 2592000000,
+      insert_after: 1798909200, before: 1798909200, lead_time: 45, end: 12, start: '2027-01-02', 'body.time': 5555550123, 'body.date': 17989092001, until: null, end_at: 4200000000000,
+    })) expect(namedMomentMs(key, value), key).toBeUndefined();
+  });
+
   it('renders it inside a nested object too, in the item block', () => {
     const block = renderBatchItemsBlock([{
       summary: 'event',
@@ -734,9 +749,9 @@ describe('an instant reads as a date, not a millisecond count', () => {
       .toBe('slots: 1: {start_at: 17 Oct 2026, 17:00 UTC}');
   });
 
-  it('leaves everything that is not a millisecond instant alone', () => {
-    // Epoch SECONDS would read as January 1970 — the range is the guard.
-    expect(summarizeArgsPreview({ expires_at: 1792256400 })).toBe('expires_at: 1792256400');
+  it('leaves everything that is not an instant alone', () => {
+    // Epoch SECONDS never read as January 1970: they are read as seconds, and the number stays behind the date.
+    expect(summarizeArgsPreview({ expires_at: 1792256400 })).toBe('expires_at: 17 Oct 2026, 17:00 UTC (1792256400)');
     // Not an `_at` key, even with a millisecond-sized value.
     expect(summarizeArgsPreview({ amount: 1792256400000 })).toBe('amount: 1792256400000');
     // `format` ends in "at" but is not an instant key.

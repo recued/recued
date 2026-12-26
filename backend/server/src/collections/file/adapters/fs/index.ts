@@ -13,8 +13,8 @@
 
 import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
-import type { FileRecordStat } from '@recued/contracts';
 import type {
+  AdapterRecordStat,
   FileAdapterContext,
   FileAdapterFactory,
   FileMutationCapable,
@@ -154,6 +154,9 @@ export const fsAdapterFactory: FileAdapterFactory = {
       async rescan() {
         return watcher ? watcher.rescan() : { complete: false };
       },
+      folders() {
+        return watcher?.folders() ?? [];
+      },
       async writeRecord(path, body) {
         const abs = ensureInsideRoot(root, path);
         try {
@@ -182,7 +185,7 @@ export const fsAdapterFactory: FileAdapterFactory = {
           throw classifyNodeFsError(err, path);
         }
       },
-      async statRecord(path): Promise<FileRecordStat> {
+      async statRecord(path): Promise<AdapterRecordStat> {
         let abs: string;
         try {
           abs = ensureInsideRoot(root, path);
@@ -200,6 +203,7 @@ export const fsAdapterFactory: FileAdapterFactory = {
             exists: true,
             size_bytes: st.size,
             modified_at_ms: Math.trunc(st.mtimeMs),
+            changed_at_ms: Math.trunc(st.ctimeMs),
             mime: mimeForPath(path),
           };
         } catch (err) {

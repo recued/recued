@@ -104,7 +104,7 @@ export interface KitchenDraftDiscardResult { draft_id: string; discarded: true }
  *  exists until it is saved (it becomes a recipe or an installed pack) or discarded. */
 /** The owner's own work in Kitchen; each connection that hands over source has its own origin. */
 export const KITCHEN_OWNER_ORIGIN = 'kitchen';
-/** The owner's In progress list shows at most this many, newest first. */
+/** Maximum summaries per owner page, newest first. */
 export const KITCHEN_WORK_LIST_MAX = 200;
 /** Owner only (paired webclient): one item of work in progress, from any origin, without its source. */
 export interface KitchenWorkItem {
@@ -124,7 +124,15 @@ export interface KitchenWorkItem {
   /** Changes to a saved recipe: continued at that recipe's own Kitchen address. */
   base?: KitchenWorkBase;
 }
-export interface KitchenWorkItemList { items: KitchenWorkItem[] }
+export interface KitchenWorkCursor { updated_at: number; draft_id: string }
+export type KitchenWorkQuery =
+  | { before?: KitchenWorkCursor; base_recipe_id?: never }
+  | { base_recipe_id: string; before?: never };
+export interface KitchenWorkItemList {
+  items: KitchenWorkItem[];
+  /** Exclusive continuation. Null at the end, absent on older servers. */
+  next?: KitchenWorkCursor | null;
+}
 /** Owner only: start new work in Kitchen from source (a new recipe's first autosave), or keep
  *  changes to a saved recipe (`base`; one item per recipe, a second is a conflict). */
 export interface KitchenDraftCreateInput { kind: 'recipe' | 'pack'; source: string; base?: KitchenWorkBase }

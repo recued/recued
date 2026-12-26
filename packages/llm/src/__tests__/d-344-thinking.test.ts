@@ -36,7 +36,10 @@ describe('D-344 — each provider\'s switch', () => {
     expect(openAiThinkingSwitch(slotAt('https://api.openai.com/v1'), true)).toEqual({ reasoning_effort: 'medium' });
     // No address sends an OpenAI-compatible slot to api.openai.com, so it gets OpenAI's switch.
     expect(openAiThinkingSwitch(slotAt(undefined), false)).toEqual({ reasoning_effort: 'none' });
-    expect(openAiThinkingSwitch(slotAt('https://api.deepseek.com/v1'), false)).toBeUndefined();
+    // DeepSeek's own `thinking.type`, both ways: deepseek-chat, which it still serves, does not think by default, so
+    // on cannot be left to the model (2026-12-19).
+    expect(openAiThinkingSwitch(slotAt('https://api.deepseek.com/v1'), false)).toEqual({ thinking: { type: 'disabled' } });
+    expect(openAiThinkingSwitch(slotAt('https://api.deepseek.com'), true)).toEqual({ thinking: { type: 'enabled' } });
     // A server it does not know: the chat template's switch, as vLLM and SGLang read it.
     expect(openAiThinkingSwitch(slotAt('http://localhost:8000/v1'), false)).toEqual({ chat_template_kwargs: { enable_thinking: false } });
   });

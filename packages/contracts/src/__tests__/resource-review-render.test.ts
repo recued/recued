@@ -46,6 +46,17 @@ describe('a calendar event\'s change', () => {
     expect(text).toBe('Team sync, on your Recued calendar\n  Last day: Thu, 24 Dec 2026 → Sat, 26 Dec 2026');
   });
 
+  it('its alerts as the event form says them: the minutes before, none, or nothing set', () => {
+    const alert = (before: unknown, after: unknown, more: Record<string, unknown> = {}) => renderResourceReview(review(event(
+      { ...fields, ...more, summary: 'Team sync', reminders: before }, { ...fields, ...more, summary: 'Team sync', reminders: after })), LONDON).split('\n').slice(1);
+    const popup = (...minutes: number[]) => minutes.map(at => ({ method: 'popup', minutes: at }));
+    expect(alert(undefined, popup(15))).toEqual(['  Alert: Not set → 15 minutes before']);
+    expect(alert(popup(1440, 10), [])).toEqual(['  Alert: 1 day before, 10 minutes before → None']);
+    expect(alert(popup(15), popup(0))).toEqual(['  Alert: 15 minutes before → At the start']);
+    expect(alert(null, popup(360), { is_all_day: true, start_at: Date.UTC(2026, 11, 24), end_at: Date.UTC(2026, 11, 25) })).toEqual(['  Alert: Not set → The day before at 18:00']);
+    expect(alert(popup(15), popup(15))).toEqual(['  Nothing changes']);
+  });
+
   it('a delete says so; a change that changes nothing says that', () => {
     expect(renderResourceReview(review(event({ ...fields, summary: 'Team sync' }, null)), LONDON))
       .toBe('Team sync, on your Recued calendar\n  Deleted');
@@ -63,6 +74,14 @@ describe('a record\'s change', () => {
     expect(text).toBe([
       'note new (new)', '  Title: New', '  Amount: 12.5000', '  Done: No', '  Tags: a, b', '  Details owner ID: u-1',
     ].join('\n'));
+  });
+
+  it('reads each side of an amount in its own currency with no guessed currency on a bare number', () => {
+    const text = renderResourceReview(review(record({
+      before: { amount_minor: 550, currency: 'USD' }, after: { amount_minor: 5000, currency: 'JPY' },
+    }), record({ precondition: { kind: 'records_absent' }, before: {}, after: { delta_minor: -173 } })), LONDON);
+    expect(text).toContain('Amount: 5.50 USD → 5000 JPY');
+    expect(text).toContain('Delta: -173 in the smallest currency unit');
   });
 
   it('a batch reads step by step, numbered as its operations are', () => {

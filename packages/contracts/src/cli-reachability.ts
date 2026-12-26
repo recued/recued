@@ -20,7 +20,7 @@
  *  Spec: D-182 §7.2; decisions-log D-182 amendment (F1 RESOLVED). */
 
 import { aiAutomationRunDecisionOf } from './ai-automation-order.js';
-import type { ExecutionSource } from './commits.js';
+import { automationOfReactiveRun, type ExecutionSource } from './commits.js';
 
 /** The owner's principal key (the "Self (you)" row of the §7.2 grid). The owner
  *  is D-177 `user_self`; their cli reachability bit lives under this principal,
@@ -42,8 +42,9 @@ export interface CliReachabilityState {
  *  retain compatibility with legacy/source-less dispatches that can supply only
  *  actor + contract identity. */
 export interface CliReachabilityExecutionSource {
-  /** The execution channel. A server-derived `schedule` is the one unattended
-   *  source that inherits the owner's already-authored cli reachability row. */
+  /** The execution channel. A server-derived `schedule`, and a `reactive` run an
+   *  event trigger or a timer started, are the unattended sources that inherit
+   *  the owner's already-authored cli reachability row. */
   channel?: string;
   /** Schedule cadence. Required with the other schedule-variant fields so a
    *  partial `{ channel, actor }` object cannot inherit owner reachability. */
@@ -58,6 +59,12 @@ export interface CliReachabilityExecutionSource {
    *  Required alongside `schedule × system` before owner reachability applies;
    *  a partial source cannot promote a bare system actor. */
   source_recipe?: string;
+  /** What a reactive run's host names it was started by: an event trigger, or a
+   *  dish's timer on its own tick (`automationOfReactiveRun`). A run of neither
+   *  is no automation's, and stays without a principal. */
+  trigger_id?: string;
+  dish_id?: string;
+  event_kind?: string;
   /** D-410 — an AI automation's source context; only a run its automation decided at its case reads as the owner's
    *  (`aiAutomationRunDecisionOf`). */
   ai_automation?: unknown;
@@ -75,18 +82,23 @@ export interface CliReachabilityExecutionSource {
  *    1. a `contract_id` present → that contract's principal (honor the contract);
  *    2. else the actor is the UNRESTRICTED owner (`user_self`, no contract) →
  *       the owner principal;
- *    3. else a complete, server-derived `schedule × system` source → the owner
- *       principal. D-215 deliberately keeps owner automation contract-free; the
- *       schedule inherits only the owner's pre-authored cli ACCESS row, while the
- *       independent risk/approval gate still decides whether the op holds;
+ *    3. else a run one of the owner's own automations started → the owner
+ *       principal: a complete, server-derived `schedule × system` source, or the
+ *       `reactive × system` run of an event trigger or a timer, which its host
+ *       names on it (D-417 Q7; the owner, 2026-12-22: "yes"; before, every
+ *       shipped recipe that runs a program on a timer or as something arrives was
+ *       refused). The owner switched each on, and D-215 deliberately keeps owner
+ *       automation contract-free; the run inherits only the owner's pre-authored
+ *       cli ACCESS row, while the independent risk/approval gate still decides
+ *       whether the op holds;
  *    4. else a run an AI automation decided at its case (D-410 slice 11: a
  *       decision on its source, which only the host sets) → the owner principal,
  *       inherited as a schedule inherits it; the case's decision still decides
  *       whether the op holds;
  *    5. else (any other actor with no contract — `contracted_user` / `anonymous`
- *       / reactive or housekeeping `system`, an AI automation's turn included) →
- *       `null`, and the resolver DENIES (fail-closed; the unwired increment never
- *       widens reachability).
+ *       / housekeeping `system`, or a reactive one no automation started: a fire
+ *       of the server's own, a replay, an AI automation's turn) → `null`, and the
+ *       resolver DENIES (fail-closed).
  *
  *  A `contracted_user` can never reach branch 2 — the engine sets `actor` from the
  *  execution source, an agent can't forge `user_self`, and a contracted run always
@@ -97,12 +109,12 @@ export const cliPrincipalFromExecutionSource = (
   if (typeof src.contract_id === 'string' && src.contract_id.length > 0) return src.contract_id;
   if (src.actor === CLI_REACHABILITY_OWNER_PRINCIPAL) return CLI_REACHABILITY_OWNER_PRINCIPAL;
   if (
-    src.channel === 'schedule'
-    && src.actor === 'system'
-    && typeof src.cron === 'string'
-    && src.cron.length > 0
+    src.actor === 'system'
     && typeof src.source_recipe === 'string'
     && src.source_recipe.length > 0
+    && (src.channel === 'schedule'
+      ? typeof src.cron === 'string' && src.cron.length > 0
+      : automationOfReactiveRun(src as ExecutionSource) !== undefined)
   ) {
     return CLI_REACHABILITY_OWNER_PRINCIPAL;
   }

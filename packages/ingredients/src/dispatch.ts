@@ -156,6 +156,20 @@ export const withoutManifestPlaceholders = (
   return out ?? input;
 };
 
+/** What one of Recued's own actions receives: its input without the manifest's placeholders, and a change to a calendar event
+ *  without the fields that were given no value. The event keeps those. The owner, 2026-12-25, of an event that lost its place
+ *  when nobody had given one: "keep the place". A connected calendar passes over them by itself. On Recued's own, no value takes
+ *  a field away: that is how an Undo puts back an event that had none, and an Undo calls the calendar directly.
+ *  ⛔ The Gateway's action-identity basis is made here too: a review that reads another change than the action refuses it. */
+export const kernelActionInput = (
+  slug: string, input: Record<string, unknown>, manifestInput: Record<string, unknown> | undefined, stepInput: Record<string, unknown>,
+): Record<string, unknown> => {
+  const given = withoutManifestPlaceholders(input, manifestInput, stepInput);
+  const { patch } = given;
+  if (slug !== 'calendar-update' || patch === null || typeof patch !== 'object') return given;
+  return { ...given, patch: Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) };
+};
+
 /** Output selectors can be effects for DOM/chat adapters. Preparation must
  * pin the same merged mapping that the real adapter receives. */
 export const mergeManifestStepOutput = (
@@ -269,6 +283,9 @@ export interface IngredientDispatchOptions {
   /** D-402 slice B4 — `slug` lets the host leave what an ingredient resolves itself (Act's data
    *  steps' `{{item.*}}`) unresolved. */
   resolveRefs?: (obj: Record<string, unknown>, slug?: string) => Record<string, unknown>;
+  /** What a step says itself: its input with only the workflow's settings filled in, so the words its author and its owner
+   *  wrote, apart from what the steps before it read. Asked for an AI step only, handed on as `ResolvedCall.own_words`. */
+  ownWords?: (obj: Record<string, unknown>) => NonNullable<ResolvedCall['own_words']>;
 }
 
 /** Build an IngredientExecutor that routes by manifest.
@@ -421,11 +438,12 @@ export const createIngredientExecutor = (
     // it reviewed, which was built with the placeholders (`preapproval-execution`
     // `validateProvider`). Stripping theirs would refuse every pre-approved run.
     input: slot === 'kernel'
-      ? withoutManifestPlaceholders(dispatchInput, manifest.input, stepInput)
+      ? kernelActionInput(manifest.slug, dispatchInput, manifest.input, stepInput)
       : dispatchInput,
     output: mergedOutput,
     fallback: manifest.fallback,
     ...(stepMeta ? { stepMeta } : {}),
+    ...(slot === 'ai' && options.ownWords ? { own_words: options.ownWords(mergedInput) } : {}),
   };
 
   if (!piiHash) return adapter(resolved);

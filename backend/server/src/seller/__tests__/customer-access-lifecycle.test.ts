@@ -811,7 +811,7 @@ describe('seller customer access lifecycle', () => {
     // What the owner set for THIS customer after it was issued…
     grantEntryStore.set(before, 'core.current', false, NOW + 1);
     grantEntryStore.set(before, 'core.extra', true, NOW + 2);
-    grantEntryStore.set(before, 'pack.op', true, NOW + 3, 'shared-pack');
+    for (const pack of ['shared-pack', 'second-pack']) grantEntryStore.setForSourcePack(before, 'pack.op', true, NOW + 3, pack);
     contractStore.put(CONTRACT_DEFINITION_SCOPE, [before], {
       ...customerDefinition(before), max_uses: 100, uses_remaining: 7, use_period: 'month',
     });
@@ -839,7 +839,7 @@ describe('seller customer access lifecycle', () => {
     expect(grantEntryStore.listForContract(after)).toEqual([
       { entry_key: 'core.current', granted: false, set_at: NOW + 1 },
       { entry_key: 'core.extra', granted: true, set_at: NOW + 2 },
-      { entry_key: 'pack.op', granted: true, set_at: NOW + 3, source_pack: 'shared-pack' },
+      { entry_key: 'pack.op', granted: true, set_at: NOW + 3, source_pack: 'shared-pack', other_packs: ['second-pack'] },
     ]);
     expect(createCliReachabilityStore(contractStore).isAllowed(after, 'cli-tool', 'cli.op')).toBe(true);
     // The usage moved with them: the limit keeps counting, the history stays in view.
@@ -849,8 +849,10 @@ describe('seller customer access lifecycle', () => {
     expect(inboundTokenStore.getTokenById(reissued.issued_token.record.token_id)?.grants).toEqual({
       'core.current': false, 'core.extra': true, 'pack.op': true,
     });
-    // The pack still finds its share there (D-294): its update or uninstall clears it.
+    // Each pack still finds its share there (D-294): its update or uninstall clears it, and leaves the other's.
     grantEntryStore.clearForSourcePack('shared-pack');
+    expect(grantEntryStore.get(after, 'pack.op')).toBe(true);
+    grantEntryStore.clearForSourcePack('second-pack');
     expect(grantEntryStore.get(after, 'pack.op')).toBeUndefined();
   });
 

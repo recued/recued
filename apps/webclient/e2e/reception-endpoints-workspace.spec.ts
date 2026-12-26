@@ -5,6 +5,7 @@ import { CONSULTATION, endpointPage, endpointRow, endpointPrompt, endpointCount,
 test.beforeEach(async ({ page }) => installEndpointPage(page));
 const action = (page: Page, name: string, id = CONSULTATION) => endpointRow(page, id).locator(`[data-action="reception-${name}"]`);
 const refresh = (page: Page) => endpointPage(page).getByRole('button', { name: 'Refresh', exact: true });
+const moreActions = (page: Page, id = CONSULTATION) => endpointRow(page, id).getByText('More', { exact: true });
 const promptSubmit = (page: Page) => endpointPrompt(page).locator('[data-action="reception-prompt-submit"]');
 const pending = (page: Page, method: string) => expect.poll(() => page.evaluate(method => (window as any).__endpoints.pending(method), method)).toBe(1);
 const visitorPreview = (page: Page) => endpointPage(page).locator('.reception-vav');
@@ -38,6 +39,78 @@ test('refresh does not replace later Account focus', async ({ page }) => {
   await releaseEndpoint(page, 'reception.endpoints.list'); await expect(refresh(page)).toBeEnabled(); await expect(close).toBeFocused();
 });
 
+test('search and type narrow the inventory locally and a status change never targets a hidden action', async ({ page }) => {
+  await loadedEndpoints(page);
+  await page.evaluate(() => {
+    const endpoints = (window as any).__endpoints.endpoints;
+    endpoints.find((row: { endpoint_id: string }) => row.endpoint_id === 'customer-intake').metadata.display_name = 'Project enquiries';
+  });
+  await refresh(page).click();
+  const intake = endpointRow(page, 'customer-intake');
+  await expect(intake).toContainText('Project enquiries');
+  const reads = await endpointCount(page, 'reception.endpoints.list');
+  const search = page.getByRole('searchbox', { name: 'Search endpoints' });
+  const type = page.getByLabel('Endpoint type', { exact: true });
+  const status = page.getByLabel('Endpoint status', { exact: true });
+  await search.fill('  PROJECT ');
+  await expect(endpointRow(page, 'project-approval')).toBeVisible();
+  await expect(intake).toBeVisible();
+  await type.selectOption('intake_form');
+  await expect(endpointRow(page, 'project-approval')).toBeHidden();
+  await status.selectOption('disabled');
+  await expect(intake).toBeVisible();
+  expect(await endpointCount(page, 'reception.endpoints.list')).toBe(reads);
+  await action(page, 'enable', 'customer-intake').press('Enter');
+  await expect(intake).toBeHidden();
+  await expect(endpointPage(page).getByText('No matching endpoints')).toBeVisible();
+  await expect(search).toBeFocused();
+  await endpointPage(page).getByRole('button', { name: 'Clear filters' }).press('Enter');
+  await expect(search).toBeFocused();
+  await expect(action(page, 'disable', 'customer-intake')).toBeVisible();
+  await expect(endpointRow(page, 'project-approval')).toBeVisible();
+  expect(await endpointCount(page, 'reception.endpoint.enable')).toBe(1);
+});
+
+test.describe('phone endpoint navigation', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+  test('returns from an intake form to the same place by touch and restores filtered results on browser Back', async ({ page }) => {
+    await loadedEndpoints(page);
+    await expect(action(page, 'edit-page', '__reception_page__')).toBeInViewport({ ratio: 1 });
+    const opener = action(page, 'open-detail', 'customer-intake');
+    const pane = page.locator('[data-recued-webclient-content]');
+    const scroll = () => pane.evaluate(el => el.scrollTop);
+    const heading = endpointPage(page).getByRole('heading', { name: 'customer-intake', exact: true });
+    await opener.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    const origin = await scroll();
+    expect(origin).toBeGreaterThan(0);
+    await opener.tap();
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    const back = endpointPage(page).getByRole('button', { name: '← Back to Reception', exact: true });
+    await expect(back).toBeInViewport({ ratio: 1 });
+    await back.tap();
+    await expect(opener).toBeFocused();
+    await expect(opener).toBeInViewport({ ratio: 1 });
+    await expect.poll(async () => Math.abs(await scroll() - origin)).toBeLessThan(3);
+
+    const search = page.getByRole('searchbox', { name: 'Search endpoints' });
+    const type = page.getByLabel('Endpoint type', { exact: true });
+    const status = page.getByLabel('Endpoint status', { exact: true });
+    await search.fill('customer');
+    await type.selectOption('intake_form');
+    await status.selectOption('disabled');
+    await opener.press('Enter');
+    await expect(heading).toBeFocused();
+    await page.goBack();
+    await expect(opener).toBeFocused();
+    await expect(opener).toBeInViewport({ ratio: 1 });
+    await expect(search).toHaveValue('customer');
+    await expect(type).toHaveValue('intake_form');
+    await expect(status).toHaveValue('disabled');
+    await expect(endpointRow(page)).toBeHidden();
+  });
+});
+
 for (const [operation, id, counterpart] of [['disable', CONSULTATION, 'enable'], ['enable', 'customer-intake', 'disable']] as const) {
   test(`keyboard ${operation} returns focus to the same endpoint's ${counterpart} control`, async ({ page }) => {
     await loadedEndpoints(page); await action(page, operation, id).focus(); await page.keyboard.press('Enter');
@@ -61,7 +134,7 @@ test('desktop scheduling detail reveals its heading and restores the source endp
   const opener = action(page, 'open-detail');
   const scroller = page.locator('[data-recued-webclient-content]');
   const scrollTop = () => scroller.evaluate(element => element.scrollTop);
-  await opener.scrollIntoViewIfNeeded();
+  await opener.evaluate(button => button.scrollIntoView({ block: 'center' }));
   const origin = await scrollTop();
   expect(origin).toBeGreaterThan(0);
   const openDetail = async () => {
@@ -97,7 +170,7 @@ test('desktop visitor review shows the page beside its field checklist and retur
   await loadedEndpoints(page);
   const opener = action(page, 'preview-as-visitor');
   const scroller = page.locator('[data-recued-webclient-content]');
-  await opener.scrollIntoViewIfNeeded();
+  await opener.evaluate(button => button.scrollIntoView({ block: 'center' }));
   const scrollTop = () => scroller.evaluate(element => element.scrollTop);
   const originalScroll = await scrollTop();
   expect(originalScroll).toBeGreaterThan(0);
@@ -184,7 +257,8 @@ test('a late visitor preview leaves the selected endpoint detail in view', async
 });
 
 test('lifecycle prompts announce their purpose, cycle Tab and return focus on Escape', async ({ page }) => {
-  await loadedEndpoints(page); await action(page, 'rotate-token').focus(); await page.keyboard.press('Enter');
+  await loadedEndpoints(page); await moreActions(page).press('Enter');
+  await action(page, 'rotate-token').focus(); await page.keyboard.press('Enter');
   const dialog = endpointPrompt(page).getByRole('dialog', { name: 'Swap the secret', exact: true });
   await expect(dialog).toBeFocused(); await promptSubmit(page).focus(); await page.keyboard.press('Tab');
   await expect(dialog.getByLabel('Rotation reason')).toBeFocused(); await page.keyboard.press('Shift+Tab');
@@ -194,7 +268,7 @@ test('lifecycle prompts announce their purpose, cycle Tab and return focus on Es
 });
 
 test('a pending revoke submits once and retains its reason and retry focus on failure', async ({ page }) => {
-  await loadedEndpoints(page); await action(page, 'revoke').click();
+  await loadedEndpoints(page); await moreActions(page).click(); await action(page, 'revoke').click();
   await endpointPrompt(page).getByLabel('Revocation reason').fill('Updated project scope');
   const method = 'reception.endpoint.revoke'; await holdEndpoint(page, method); await promptSubmit(page).click(); await pending(page, method);
   await expect(promptSubmit(page)).toBeDisabled(); const rect = await promptSubmit(page).boundingBox();
@@ -209,9 +283,10 @@ test('a pending revoke submits once and retains its reason and retry focus on fa
 });
 
 test('a rotated one-shot URL survives closing the pending prompt without replacing a newer prompt', async ({ page }) => {
-  await loadedEndpoints(page); await action(page, 'rotate-token').click(); await holdEndpoint(page, 'reception.endpoint.rotate_token');
+  await loadedEndpoints(page); await moreActions(page).click(); await action(page, 'rotate-token').click(); await holdEndpoint(page, 'reception.endpoint.rotate_token');
   await promptSubmit(page).click(); await pending(page, 'reception.endpoint.rotate_token');
   await endpointPrompt(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await moreActions(page, 'customer-intake').click();
   await action(page, 'revoke', 'customer-intake').click(); await releaseEndpoint(page, 'reception.endpoint.rotate_token');
   await expect.poll(() => endpointCount(page, 'reception.endpoints.list')).toBeGreaterThan(1);
   await expect(endpointPrompt(page)).toContainText('Take this link back');
@@ -251,7 +326,9 @@ for (const operation of ['enable', 'disable', 'extend', 'revoke', 'rotate_token'
   test(`pending ${operation} remains owned after leaving Endpoints`, async ({ page }) => {
     await loadedEndpoints(page); const method = operation === 'emergency_disable_all' ? 'reception.emergency_disable_all' : 'reception.endpoint.' + operation;
     await holdEndpoint(page, method);
+    if (['rotate_token', 'revoke', 'extend'].includes(operation)) await moreActions(page).click();
     if (operation === 'emergency_disable_all') {
+      await endpointPage(page).getByText('Server', { exact: true }).click();
       await endpointPage(page).locator('[data-action="reception-emergency-disable-all"]').click();
       await endpointPrompt(page).getByLabel('Confirmation phrase').fill('TURN EVERYTHING OFF NOW');
     } else await action(page, operation === 'rotate_token' ? 'rotate-token' : operation, operation === 'enable' ? 'customer-intake' : CONSULTATION).click();

@@ -33,7 +33,9 @@ export const WEEKLY_SUGGESTIONS_KEY = 'situations.weekly_suggestions';
 type Agenda = Required<SituationAgendaSettings> & { names_private?: boolean; head_start?: boolean;
   /** 2026-12-05 (the owner's list, item 7) — a stream's notes for its suggestions (`suggestions_notes`): the request ends
    *  with them. */
-  notes?: string };
+  notes?: string;
+  /** 2026-12-25 (D-342 §106) — when Close the day asks how the day went ("21:00"), while it is on. */
+  evening_at?: string };
 
 /** D-340 slice 4 (§3.3, ruling 9) started a stream's suggestions 10 minutes before it, and sent them
  *  on their own when they missed it. ⛔ The owner, 2026-11-15 (D-340 ruling 13): a second message that
@@ -78,6 +80,12 @@ const spanWords = (agenda: Agenda): string => agenda.frequency === 'weekly'
   ? `the seven days starting ${agenda.day === 'tomorrow' ? 'tomorrow' : 'today'}`
   : agenda.day === 'tomorrow' ? 'tomorrow' : 'today';
 
+/** 2026-12-25 (D-342 §106) — the evening check-in, for a step's time: only one still to come when the message goes. */
+const eveningWords = (agenda: Agenda): string => agenda.evening_at === undefined
+  || (agenda.frequency !== 'weekly' && agenda.day === 'today' && agenda.time >= agenda.evening_at) ? ''
+  : `At ${agenda.evening_at} my evening check-in asks how the day went. Give a step its usual time, or, where it has none, one in a free `
+    + 'stretch that leaves it done by then, if there is one, and say nothing of the check-in. ';
+
 /** The scheduled prompt's request. ⚠ Model-facing — see `chat-prompt-optimization-log.md`.
  *
  *  ⛔ Measured live (2026-11-04, D-338 §7): asked to build the day in epoch ms, the model asked
@@ -111,6 +119,13 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     //   two that mark a step, each step and the milestone idea as often as before (8 of 8).
     + `the same items my agenda does, and beside them what I am working toward (kind pursuit) when one of those is due a `
     + `step or a milestone idea: give it ${span} as ${agenda.frequency === 'weekly' ? 'dates' : 'a date'}. `
+    // 2026-12-19 (D-342 §88; the owner: "go ahead with both, checklist first") — and what it is due, in one list. The marks
+    //   were each inside its pursuit's item, in a read of ~48,000 characters: on case 1's check-in 10 the model listed four
+    //   pursuits, found one marked of two ("Only one marked pursuit → one step"), and gave the other no line. Not asked
+    //   to check its answer against the list: replayed, qwen3.7-plus reasoned a fifth more for that than with the list
+    //   alone (two fifths more than with none) and gave no line more; the host checks the answer (`dueReviewCalls`).
+    + 'Its due list, first in the read, names each line I am due from it (a step or a milestone idea on a pursuit, the '
+    + 'offer a pace makes, going easy after a bad night): give each as below. '
     // D-340 slice 4 — bounded: the day once, then at most a detail or two (ruling 9).
     + 'That read has what most suggestions need, and the days I recorded each pursuit it lists: look something else up '
     + `only if a suggestion cannot do without it, at most ${String(SUGGESTIONS_TOOL_ROUNDS - 1)} lookups besides the read. `
@@ -133,9 +148,22 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     //   a pursuit is due exactly when the week holds no session of it. Live: "Piano practice at 11:00: free from 10:30
     //   after parkrun; a calm session on a Grade 2 piece fits a recovery day", "Meditation at 08:00: you are free until
     //   the 09:30 stand-up". Its mark now says why (`SituationStepDue`).
-    + 'saying in a few words why it is due today from its suggest_step: how long since I last did it (its days_since), or, '
-    + 'with none, that it is a good day to start (for example "- Piano practice at 11:00: 8 days since your last session, '
-    + 'and you are free from 10:30"). '
+    // 2026-12-16 (D-342 §84; the owner: "maybe we can simplify to without needing a day count", and "we probably need a
+    //   better restart policy in this case") — the why-line above went. It counted the owner's own pause ("25 days" back
+    //   from the holiday) and each plain no, it came back on 100 of the 106 step lines two recorded years gave, and under
+    //   §84's scale a step no longer comes because a time is up. Its example's line, "- <the pursuit> at <time>: …", stays
+    //   as a form: the host finds a step by a word of the pursuit's name before its time (`stepLineIn`), its day count no
+    //   longer. A break (`after_break`) is told only as one, and its step is easy.
+    + 'each its own line naming the pursuit before its time ("- <the pursuit> at <time>: <the step>"). A step needs no '
+    + 'reason: its line gives one only from why I do it, a date it works toward, its pace or a bad night, as below, and '
+    + 'never says how long since I last did it. With after_break in its suggest_step, the step is my return after a '
+    + 'break: an easy one, short and on something I already know, with nothing new and no catching up. '
+    // 2026-12-22 (D-342 §39 amended a third time; the owner chose "Fix day-before step") — case 1's degree
+    //   application: on the bad night before applications closed, a return after a break by its read, its step was "a
+    //   few lines written and saved, nothing new", and it was never sent. Replayed: a step that sends it 18 of 18 with
+    //   the mark and these words, 10 of 15 as captured, 10 of 15 with the mark alone (D-342 §39).
+    + 'With last_day in its suggest_step, its own date is today or tomorrow: the step gets it done by then, even '
+    + 'after a bad night or a break, as the least that still does it. '
     // 2026-12-08 (D-342 §44; the owner: "will that added example steer model differently? … I am worry that the example is
     //   already an answer to a suggestion", then "go") — how much and what, by the step's purpose, with no case named: an
     //   example is an answer the model copies, and caps a stronger model at it. Replayed on pace-live-a's Saturday and
@@ -145,38 +173,134 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     //   back in stock words, "a short, easy restart", and once told of "the passages that felt rough yesterday", which no
     //   record said), about 3 of 16 with neither; without the purpose, "An hour on the Grade 5 pieces" after 46 days off. No
     //   hobbyist pushed and no normal day made bigger or smaller under any of them; nothing quoted back.
-    + 'Shape each step from what I recorded, how long it has been and why I do it, as a good coach would for me today, so '
-    + 'that I am likely to do it and it moves me toward why I do it: how much to do and what, not only when. '
+    // 2026-12-16 (D-342 §84) — no longer from how long it has been, which the request no longer gives; how much stays my
+    //   usual session, less after a bad night or on a return after a break, more only by its pace (§42).
+    + 'Shape each step from what I recorded and why I do it, as a good coach would for me today, so that I am likely to do '
+    + 'it and it moves me toward why I do it: what to do, not only when, and as much as I usually do, less after a bad '
+    + 'night or on a return after a break, more only by its pace. '
     // 2026-12-05 (the owner: "go ahead with 1 and 2", of a teen's "Become a lawyer" set in grade 10: "reaching at the end
     //   will be a huge sucess") — a pursuit's part_of names the bigger pursuits it is part of (`sources.ts`). The morning
     //   was never told what Part of means, so a step on "Debate club" could not say it was toward becoming a lawyer.
     + 'A marked pursuit with part_of is part of those bigger pursuits, the nearest first: its line also says in a few words '
-    + 'which one it works toward (for example "- Debate practice at 16:30: 7 days since your last session, toward becoming '
-    + 'a lawyer"). '
+    + 'which one it works toward (for example "- Debate practice at 16:30: …, toward becoming a lawyer"). '
     // 2026-12-07 (D-342 §42 slice 2; the owner: "a two hour out of 30 hour piano practice with 10 more days to Xmas, it is
     //   logical to push more right?", then "do slice 2") — what a marked pursuit's pace (`pursuit-pace.ts`) does to its line.
     //   Replayed on the season's mornings, each state as the host gives it: without words the pace sized no step and its
     //   offer never came. Told only "one line more", the offer came 0 of 3 and once after a bad night; its form in my own
     //   words came back as "my pace"; "<what is needed>" gave the amount left, not a rate; without "and only then" an
     //   offer came with no mark; without "one gentle step", a bad night got a bigger step and the offer.
+    // 2026-12-18 (D-342 §86; the owner: "bigger step can say the recorded # units, so both big or small works the same") —
+    //   the bigger step's size, from the read (`size`), named in its unit. Was "a longer session", which an owner counting
+    //   units read as one: the Spanish year's 18 behind mornings named two once.
     + 'A marked pursuit with pace has a number to reach by a day: pace gives what is left (to_go, in its unit), the '
-    + 'days left, what they need a day or a week (needed), what my own numbers show I have done (so_far), and where '
-    + 'that leaves me (state). On its line, after why it is due: on_track, nothing more, or that I am on track; behind '
-    + 'or far_behind, make the step itself a little bigger than usual (such as a longer session, naming no length the '
-    + 'read does not give) and say in a few words what is left and the days left; unknown, what the days left need, as '
-    + 'needed gives it, never that I am behind; not_current, nothing of it. With offer_smaller, and only then, give a '
+    + 'days left, what they need a day or a week (needed), what my own numbers show I have done (so_far), where that '
+    + 'leaves me (state), and, behind, what a usual day of mine adds and a bigger step\'s size, in its unit (size: '
+    + 'usual, bigger). On its line: on_track, nothing more, or that I am on track; behind or far_behind, make the step '
+    + 'itself bigger than usual: with size, as big as its bigger, named in its unit ("<bigger> <its unit>"); without, '
+    + 'such as a longer session, naming no length the read does not give; and say in a few words what is left and the '
+    + 'days left; unknown, what the days left need, as '
+    // 2026-12-24 (D-342 §102) — not_current goes by the latest sessions: after weeks of ankle exercises, the usual long run
+    //   came 6 of 14 without it, 0 of 18 with it; a club runner whose runs name no distance kept the usual run, 13 of 13.
+    + 'needed gives it, never that I am behind; not_current, nothing of it: go by my latest sessions, and where they were '
+    + 'something else, such as exercises for an injury, make it an easy return. '
+    // 2026-12-19 (D-342 §89; the owner: "go ahead with both, checklist first") — a best's next one to reach. Its pace
+    //   gave what was left and the days left only: case 1's run stayed "1 minute of jogging at a time" on each of its
+    //   seven mornings from check-in 12 to 23, its best 0.1 km throughout, the model noting "no needed / so_far / size
+    //   fields". Replayed on four of those mornings (deepseek-flash): the run's line named its next best in 20 of 20
+    //   answers, "without stopping" in each, and in none of 18 without it. Told "make the step reach that best", it
+    //   named it as often but called it "your best so far" 2 times of 19, and "without stopping" 16.
+    + 'With best, the number is my best so far, not a total: with next_best, make the step one try at that next '
+    + 'best, the way the target counts it, named in its unit ("<next_best> <its unit>"), and say in a few words what '
+    + 'is left and the days left. '
+    // 2026-12-23 (D-342 §98; the owner chose "Teach a race build-up") — a long race's peak, held once reached, the easing
+    //   off, and a long run's hours in daylight. Case 1's year 3 (deepseek-flash, `case1-v4j`): from a best of 35.4 km
+    //   the marathon's next bests grew 1.3 km a fortnight to its whole 42.2 km on 30 June, 112 days before it, the last
+    //   at 15:30 and 19:00. Replayed on four of those mornings with the read's peak reached (an answer that looked
+    //   something up first not counted): a long run of 33 to 33.8 km in 14 of 14 answers, none a new best, "keeps your
+    //   distance for race day" in each (as captured, next bests of 39.3 and 40.6 km in 6 of 6); 30 June's at 07:45 or
+    //   08:00, before the 11:30 shop (19:00 as captured). With the race moved to 14 days off: an easy 22.5 km in 8 of 8.
+    // 2026-12-24 (D-342 §100; the owner chose "Teach recovery") — after a very long run, the coming back (`recover_to`),
+    //   then a long run's own size (`long_run`), not the peak its race's best is past. Two weeks after case 1's marathon,
+    //   aimed at 50 km by June: 30 to 40 km as captured; now about 11.8 km in 4 of 4 answers, 23.6 km two weeks later in 7
+    //   of 7, then 25 to 36 km in 14 of 14; three days after it, a walk or a rest in 7 of 7. "Race day" is not said here:
+    //   these words named it, and so did every line for a pursuit with no race; now none of 32. "Shorter when fewer are
+    //   free": without it, a morning with three free hours lost its long run in 5 of 10; with it, in none of 11.
+    // 2026-12-25 (D-342 §105; the owner's yes to "Put easier weeks between the longest runs?") — an easier one after a long
+    //   one (`easy_run`). Case 1's Saturdays before its marathon each asked for a long run of 33.8 km: five in a row. Replayed
+    //   on six mornings with the read's easier size (an answer that looked something up first not counted): that size, so
+    //   "you are fresh for the next long one", in 29 of 29, none with the kilometres left. "Between two long ones" in place
+    //   of "so I am fresh …": the size in 26 of 26, and the kilometres left beside it in 22.
+    + 'With peak, it is a long distance to run on its date: the longest run before that day is the peak, reached by '
+    + 'peak_by, about three weeks before, never the whole distance. With long_run, make the step a long run of about '
+    + 'that size or less, not a new best, and say it keeps my distance for that day, by its date or by what the pursuit '
+    + 'calls it; with easy_run, I ran a long one in the last nine days: an easier run of about that size after it, not a '
+    + 'new best, so I am fresh for the next long one, and say nothing of what is left; with ease_to, that day is near: an '
+    + 'easy run of that size, the easing off before it. With recover_to, I '
+    + 'ran a very long one in the last four weeks: make the step an easy run of about that size, coming back from it, '
+    + 'not a new best; at 0, a walk or a rest, no run yet. With back_to, I am coming back after weeks without one: make '
+    + 'the step an easy one of about that size, not a new best, less where I said how far I may go, and say nothing of '
+    + 'what is left. A long run takes hours: put it where that many hours are free, early enough to end in daylight, and '
+    + 'make it shorter when fewer are free. '
+    // 2026-12-24 (D-342 §103; the owner: "go ahead", to the whole of it on the day itself) — a goal's own day, near enough
+    //   to it. Until then the read gave nothing that day: with no race in the calendar, 9 of 11 mornings asked for an
+    //   ordinary 13 to 27 km on the day of the 50 km. Replayed (deepseek-flash, an answer that looked something up first
+    //   not counted): all of it, "today is the day you set", in 11 of 11 for the 50 km, 6 of 6 for 10 km, 15 of 15 for a
+    //   marathon in the calendar, 9 of 9 for 50 push-ups; what is in its way named. After a bad night none, 13 of 13.
+    + 'With whole, today is the day I set for it: make the step all of it in one go, named in its unit ("<whole> <its '
+    + 'unit>"), early enough, and say that today is the day I set; where an item is in its way, say which. '
+    // 2026-12-25 (D-342 §108) — what else that day asks of the body. On case 1's second marathon, 09:00 to 14:30, the
+    //   morning gave "a 90-minute walk with Biscuit" for 16:00, as on any Saturday. Replayed (deepseek-flash, an answer that
+    //   looked something up first not counted): 80 or 90 minutes in 9 of 9, ten or fifteen in 6 of 6 now; on a bike in its
+    //   place 90 in 5 of 5, then ten or fifteen in 6 of 6. What is no work for the body keeps its length: 80 or 90 minutes at
+    //   the piano, 6 of 6. "Takes hours": told that it takes a lot out of me, a day of 50 push-ups cut that walk to ten
+    //   minutes in 5 of 5; now 90 in 8 of 8.
+    + 'Where all of it takes hours, any other step that day that is work for the body is a short, gentle one after it, '
+    + 'ten or fifteen easy minutes, whatever its milestone still needs. '
+    + 'With offer_smaller, and only then, give a '
     + 'line of its own right after the step, as "- <the pursuit>: <needed> <its unit> a <day or week> by <its day> is '
     + 'more than twice your <so_far> so far; would you rather aim for less by then, or a later date?", for me to '
-    + 'decide. Pace never adds a step, and after a bad night it changes nothing: one gentle step, with no bigger step '
-    + 'and no offer. '
+    + 'decide. With later_date, and only then, that line is "- <the pursuit>: after your weeks off, <its day> comes too '
+    + 'soon; would you rather make it <later_date>?", each day in words ("5 May"). '
+    // 2026-12-16 (D-342 §84) — nor on a return after a break: an easy step, with no catching up.
+    + 'Pace never adds a step, and after a bad night or on a return after a break it changes nothing: one gentle '
+    + 'step, with no bigger step and no offer. '
     // 2026-12-06 (D-342 §36; the owner: "so if the reason is I dont have the time/mood today, model can suggest again, but
     //   I hated it, model will suggest something else?", then "yes go ahead") — what came of a step decides the next.
     + 'Read what I said no to before you suggest: after a reason about the day (no time, not in the mood), the same can come '
     + 'again another day; after one about the thing itself (I hated it), suggest something else for that pursuit. A no with '
     + 'no reason means not now. A step I never answered (no_answer) comes again only in other words, or as another step. '
     // 2026-12-06 (D-342 §39; the owner: "yes go ahead", to milestones as dated parts) — a date on the path.
-    + 'A pursuit with milestone is a dated checkpoint on the path of the pursuits it is part of: never a step of its own; '
-    + 'when it is near (its milestone days_left), a step toward it may say so in a few words ("…, the LSAT in 5 weeks"). '
+    // 2026-12-22 (§39 amended; the owner chose "Amend §39" after case 1's year 2 let a degree application due 30 April
+    //   close with nothing sent, its parent's step the course's reading every morning and its date named on three;
+    //   replayed, 6 answers an arm: application work 0 of 6 → 6 of 6 eight days before, 0 of 4 → 3 of 3 at 29 days) —
+    //   a near one's parent's step works toward it. Was "a step toward it may say so in a few words".
+    // 2026-12-24 (§39 amended a fourth time) — near is the host's to say (`steps_left`), with how many steps are left to
+    //   get it done. Left to the model ("when it is near (its milestone days_left)"), case 1's placement form, due 26
+    //   April, was "not near" at 41 and 27 days, the step the week's chapter; it closed unsent. "By its date, never by
+    //   that count": without it the count was told in 26 of 64 answers ("one of the two walks still needed for your
+    //   30-minutes-three-times-a-week goal"), with it in 2 of 77, neither a number of steps left. "Never past the size
+    //   its pace gives": without it a run three days before "Run 25 km without stopping" was 25 km in 3 of 10, its next
+    //   best 23.7; with it, 23.7 in 16 of 16.
+    + 'A pursuit with milestone is a dated checkpoint on the path of the pursuits it is part of: never a step of its own. '
+    + 'With steps_left in it, its date is near: the step of the pursuit it is part of works toward it, '
+    + 'a part of what it still needs (a draft, a form, a booking), enough of it that all is done in that many steps, '
+    + 'this one counted, but never past the size its pace gives, and may say so in a few words, by its date, never by '
+    + 'that count ("…, the LSAT in 5 weeks"). '
+    // 2026-12-23 (D-342 §96; the owner chose "Fix it, rerun part 1" after case 1's year 3 made the first-year essay a task
+    //   for its pursuit, due 5 March, and no morning read it until five days after) — a near task's pursuit steps toward
+    //   it, as a near milestone's. Replayed (deepseek-flash, run 1's second rounds, 6 answers an arm), the step on the
+    //   essay: 23 days before, 0 of 6 as captured, 1 of 4 with `open_tasks` alone, 3 of 6 with these words; 9 days before,
+    //   0 of 3, 5 of 5, 4 of 4; 37 days before, after a bad night, 0 in each (a gentle step); no essay line besides it.
+    + 'A pursuit with open_tasks has tasks to get done for it by a day (due, days_left), the soonest first: when one '
+    + 'is near, its step works on it, a part of what it still needs, and may say so in a few words ("…, due on 12 May"). '
+    // 2026-12-23 (D-342 §97; the owner chose "Mornings see all dated tasks", after the close made the essay a task for no
+    //   pursuit twice in three runs) — the owner's other dated tasks ahead. Replayed (deepseek-flash, run 4's second
+    //   rounds, 6 answers an arm; an answer that looked something up first is not counted), the essay worked on: 9 days
+    //   before, 0 of 4 as captured, 4 of 4 with these (the career step on it); 16 days, its pursuit due no step, 0 of 5,
+    //   1 of 3 (a line of its own); 23 days, 0 of 5, 1 of 2; 30 days, 0 of 4, 1 of 6.
+    + 'The read\'s tasks_ahead lists their other open tasks with a due day in the coming weeks (due, days_left), the '
+    + 'soonest first: when one is near, give it a line of its own at a free time, or let the step of a pursuit it serves '
+    + 'work on it, a part of what it still needs; say so in a few words ("…, due on 12 May"). '
     // 2026-12-05 (the owner: "go ahead add and after item 5", of many pursuits due on one day) — up to two marked
     //   (`STEPS_A_MORNING`): one a morning, pursuits due together took turns, two kept to Saturdays each every other one.
     // 2026-12-12 (D-342 §57; the owner: "the role of recued is to be the glue, and leave the decisions to the model &
@@ -251,7 +375,22 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     // message that reached the owner at 16:31.
     + (agenda.head_start === true ? 'before this reaches me (allow 15 minutes from now) ' : 'one already past ')
     + 'and not over a timed item, and say why it fits (for example "- Spanish lesson at 12:00: you are '
-    + 'free until the 17:00 call"). Give each its own time: two in one gap only if both fit in it, one after the other. '
+    + 'free until the 17:00 call"). '
+    // 2026-12-24 (D-342 §99; the owner: "yes do 1") — a session of it I planned is the step, not a reason for a second one.
+    //   With "Guitar practice" 18:00 in the calendar the step was a session at 16:15; with a run at 06:00, a second at 11:45;
+    //   with a club's run at 18:30, one at 08:00. Replayed on seven such days (deepseek-flash), the step was right in 0 of 62
+    //   answers without these words and 61 of 61 with them; a lesson day still gets its practice (D-342 §99).
+    + 'A timed item can already be a session of that pursuit I planned (such as "Piano practice" for learning piano, or a '
+    + 'club\'s run for running): the step is then for that session, at its time, saying what to do in it, with no other '
+    + 'session of it that day; once it is over, give that pursuit no step that day. A lesson someone teaches me is not such '
+    + 'a session. '
+    // 2026-12-25 (D-342 §106; the owner's yes to fixing "steps for 21:00 and 21:15, although the evening message comes at
+    //   21:00") — a step is done before the evening asks about it. Asked again (deepseek-flash) on five mornings with a
+    //   dinner from 19:00 to 21:00 and a free afternoon: at 21:00 or later in 7 of 18 answers as recorded, none of 22 now.
+    //   A habit stays: 20:30 or 21:30 in 14 of 14, 19:30 with a check-in at 18:00 in 7 of 7. Without "its usual time",
+    //   that 19:30 went to 16:00 or 17:00 in 4 of 4; without the last words, the step's line named the check-in.
+    + eveningWords(agenda)
+    + 'Give each its own time: two in one gap only if both fit in it, one after the other. '
     // D-343 (busy-day drives, 2026-11-15) — "free between the 18:30 Team review and the 20:00 Dentist" for
     // a gap that opened at 19:30, when the review ended.
     + 'Name a gap by when the item before it ends ("free from 19:30, after the team review"), not when it starts. '

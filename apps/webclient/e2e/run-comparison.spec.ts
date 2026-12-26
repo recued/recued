@@ -18,10 +18,12 @@ const boot = async (page: Page, { race = false, longEvidence = false } = {}): Pr
       run_id: 'last-success', recipe_id: 'inventory-check', name: 'Inventory check', started_at: at - 100_000,
       finished_at: at - 99_000, duration_ms: 1_000, status: 'succeeded', origin: { actor: 'system', label: 'system' },
       policy_result: 'released-after-approval', links: [],
+      run_yield: { steps_run: 5, steps_skipped: 0, items_total: 40, items_failed: 0, skipped_step_ids: [], stopped_at: null },
     };
     const older = { ...earlier, run_id: 'older-success', started_at: at - 200_000, finished_at: at - 199_000, policy_result: 'allowed' as const };
     const latest = { ...earlier, run_id: 'blocked-run', started_at: at, finished_at: at + 1_000,
-      status: 'failed' as const, policy_result: 'blocked' as const };
+      status: 'failed' as const, policy_result: 'blocked' as const,
+      run_yield: { steps_run: 2, steps_skipped: 1, items_total: 0, items_failed: 0, skipped_step_ids: ['write_items'], stopped_at: null } };
     const call = (id: string, decision: RunGatewayCallTraceEntry['decision'], verdict: RunGatewayCallTraceEntry['verdict'], tool = 'write'): RunGatewayCallTraceEntry => ({
       commit_id: id, kind: 'action', ingredient: 'inventory', tool, decision, verdict, dispatched_at: at,
     });
@@ -81,6 +83,7 @@ test('compares an earlier successful run and opens exact run records from the ev
   await expect(picker(page).locator('option')).toHaveCount(2);
   await picker(page).selectOption('last-success');
   await expect(dialog(page).getByText('Same recorded recipe definition.')).toBeVisible();
+  await expect(table(page).getByRole('row', { name: /Items attempted/ }).getByRole('cell')).toHaveText(['40', '0']);
   const approval = table(page).getByRole('row', { name: /Approval outcome/ });
   await expect(approval.getByRole('cell')).toHaveText(['Approved', 'Denied']);
   const operation = table(page).getByRole('row', { name: /inventory \/ write/ });

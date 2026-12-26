@@ -70,7 +70,7 @@ import {
   isInternalDomain,
   parseEmailList,
   parseUnixMs,
-  pickBodyPreview as pickBodyPreviewShared,
+  pickBodyPreview,
   resolveEngagementTzHint,
   type EngagementCrmAssociations,
 } from './engagement-shared.js';
@@ -79,6 +79,7 @@ import {
   type HubSpotSearchDeps,
   type RawHubSpotRecord,
 } from './_hubspot-search.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Public types
@@ -480,7 +481,7 @@ export const projectEmailEngagementRow = (
     meta.message_id = raw.properties.hs_email_internet_message_id;
   if (raw.properties.hs_email_thread_id)
     meta.thread_id = raw.properties.hs_email_thread_id;
-  const bodyPreview = pickBodyPreview(raw);
+  const bodyPreview = pickBodyPreview(body_inline);
   if (bodyPreview) meta.body_preview = bodyPreview;
   if (raw.properties.hubspot_owner_id)
     meta.owner = `hubspot_owner_id:${raw.properties.hubspot_owner_id}`;
@@ -699,9 +700,7 @@ export const pickBodyState = (
 } => {
   // D-184 Decision 2 — body_state from CRM body only at ingest; the
   // 'mail_link' state is applied live in the resolver on a Message-ID twin.
-  const text = raw.properties.hs_email_text ?? '';
-  const html = raw.properties.hs_email_html ?? '';
-  const body = text.length > 0 ? text : html;
+  const body = emailBodyOf(raw);
 
   if (body.length === 0) return { body_state: 'none' };
 
@@ -728,15 +727,9 @@ export const pickBodyState = (
   };
 };
 
-/** Email-specific body preview reader — picks `hs_email_text` first
- *  with `hs_email_html` fallback. Threads through engagement-shared's
- *  generic `pickBodyPreview(string)` for the actual truncation. */
-const pickBodyPreview = (raw: RawHubSpotRecord): string | null => {
-  const text = raw.properties.hs_email_text ?? '';
-  const html = raw.properties.hs_email_html ?? '';
-  const body = text.length > 0 ? text : html;
-  return pickBodyPreviewShared(body);
-};
+/** What the email shows, as text (D-421). */
+const emailBodyOf = (raw: RawHubSpotRecord): string =>
+  emailShownText({ text: raw.properties.hs_email_text, html: raw.properties.hs_email_html });
 
 // ────────────────────────────────────────────────────────────────
 // Helpers

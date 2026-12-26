@@ -110,6 +110,8 @@ describe('managed foundational accounts', () => {
     const row = f.instances.get('mail', 'work')!;
     expect(row.config).toMatchObject({ account_slug: 'managed-mail:work', managed_oauth: { connection_name: 'source' },
       managed_send_enabled: false, managed_mutation_enabled: false, backfill_days: 400 });
+    // Outlook reads folder by folder: its sent mail comes in too (2026-12-24). Gmail's always does.
+    expect(row.config.sent_mail).toBe(provider === 'graph' ? true : undefined);
     expect(f.accountData.size).toBe(0);
     expect(f.connections.get('api', 'source')!.granted_scopes_json ?? null).toBeNull();
     expect(JSON.stringify(row.config)).not.toContain('fixture-environment-key');
@@ -304,6 +306,20 @@ describe('managed foundational accounts', () => {
     expect(f.accountData.has('graph.managed-calendar:work.cal_delta_link.primary')).toBe(false);
     expect(f.accountData.get('graph.work.refresh_token')).toBe('direct-grant');
     await remove(); expect(f.connections.get('api', 'source')).toBeNull();
+  });
+  it('is not replaced by a new connection of the same name while a mailbox signs in through it', async () => {
+    const f = await setup();
+    f.proxy.mockImplementation(async () => Response.json({ emailAddress: 'owner@example.test' }));
+    await handleMailEnrollManagedOAuth(f.mail, { provider: 'gmail', account_slug: 'work', connection_name: 'source' });
+    const profile = () => f.consumers.fetch('gmail', f.instances.get('mail', 'work')!.config.managed_oauth)(
+      'https://gmail.googleapis.com/gmail/v1/users/me/profile');
+    const save = () => f.handlers['collection.connection.enroll']({ kind: 'api', name: 'source', display_name: 'Another',
+      config: { base_url: 'https://api.example.test' }, auth: { type: 'bearer', token: 'another-key' } }, undefined as never);
+    await expect(save()).rejects.toMatchObject({ code: 'conflict',
+      message: expect.stringContaining('open it and choose Manage authentication') });
+    expect((await profile()).status).toBe(200);
+    await handleMailDelete(f.mail, { slug: 'work' });
+    await expect(save()).resolves.toMatchObject({ connection: { display_name: 'Another' } });
   });
 });
 

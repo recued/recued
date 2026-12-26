@@ -31,15 +31,16 @@
  *  `data.audit.*` is the run-provenance trail (`audit_entries` /
  *  `audit_activities`, gated on `read_audit`). Neither aliases the
  *  other; the validator gates each namespace on its own permission.
- *  Both are read-only at the recipe layer.
+ *  Both are read-only at the recipe layer, and no run loads a
+ *  `data.audit` row by name (`record-refs.ts`).
  *
  *  D-125 (Phase 1.1) added `connection` — synced outbound endpoint
  *  records (mcp / api / notification). Read-only at the recipe layer;
  *  the kernel `connection` adapter (D-125 P3, plugged into D-126's
  *  `AdapterRegistry` at `kind: 'connection'`) is the only code path
- *  that constructs calls and injects credentials. Records ref via
- *  `{{connection.<kind>.<name>.<field>}}`; auth fields are excluded
- *  from the resolver view projection.
+ *  that constructs calls and injects credentials. No run fills the
+ *  namespace in, so `{{connection.<kind>.<name>.<field>}}` reads
+ *  nothing; which connection a run used is in `context.connections`.
  *
  *  D-125 (Phase 5.2) retired the `account.*` runtime + sync atomic
  *  with the ingredient migration. The `'account'` literal is preserved

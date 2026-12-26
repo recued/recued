@@ -32,9 +32,16 @@ afterEach(() => {
   }
 });
 
-const spawnNode = (source: string): number => {
-  const child = spawn(process.execPath, ['-e', source], { stdio: 'ignore' });
+/** Runs `source` in a child Node and resolves once the child has run it, so its signal handlers are in
+ *  place. A signal sent before then meets the default action, which kills the child without the handler
+ *  running. A fixed 300 ms wait lost that race once under the full suite's load. */
+const spawnNode = async (source: string): Promise<number> => {
+  const child = spawn(process.execPath, ['-e', `${source}\nprocess.stdout.write('ready');`], { stdio: ['ignore', 'pipe', 'ignore'] });
   children.push(child);
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('exit', (code, signal) => reject(new Error(`the child exited (${code ?? signal}) before it was ready`)));
+  });
   return child.pid!;
 };
 
@@ -75,8 +82,7 @@ const fakeRun = () => {
 describe.skipIf(unsupported)('`recued stop` waits out the drain', () => {
   it('⛔ a server that takes 6 s to drain is let finish, not SIGKILLed at 5 s', async () => {
     // Exits on its own 6 s after SIGTERM — a drain longer than the old 5 s.
-    const pid = spawnNode("process.on('SIGTERM', () => setTimeout(() => process.exit(0), 6000)); setInterval(() => {}, 1000);");
-    await new Promise((r) => setTimeout(r, 300));          // let it install its handler
+    const pid = await spawnNode("process.on('SIGTERM', () => setTimeout(() => process.exit(0), 6000)); setInterval(() => {}, 1000);");
     const dir = mkdtempSync(join(tmpdir(), 'recued-stop-grace-'));
     const out = await captured(() => daemonStop({ dbPath: realmHeldBy(dir, pid) }, 'linux'));
     expect(out).toMatch(/Waiting for the server/);
@@ -92,8 +98,7 @@ describe.skipIf(unsupported)('`recued restart` under a supervisor', () => {
   it('⛔ asks a supervised server to restart itself, and starts nothing of its own', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'recued-restart-'));
     const marker = join(dir, 'got-sigusr2');
-    const pid = spawnNode(`process.on('SIGUSR2', () => { require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.exit(0); }); setInterval(() => {}, 1000);`);
-    await new Promise((r) => setTimeout(r, 300));
+    const pid = await spawnNode(`process.on('SIGUSR2', () => { require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.exit(0); }); setInterval(() => {}, 1000);`);
     const { calls, run } = fakeRun();
     const out = await captured(() => daemonRestart(opts(realmHeldBy(dir, pid, 'launchd')), process.platform, run));
     expect(existsSync(marker)).toBe(true);
@@ -104,23 +109,20 @@ describe.skipIf(unsupported)('`recued restart` under a supervisor', () => {
   it('reports the server its supervisor brought back', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'recued-restart-back-'));
     const marker = join(dir, 'got-sigusr2');
-    const first = spawnNode(`process.on('SIGUSR2', () => { require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.exit(0); }); setInterval(() => {}, 1000);`);
-    await new Promise((r) => setTimeout(r, 300));
+    const first = await spawnNode(`process.on('SIGUSR2', () => { require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.exit(0); }); setInterval(() => {}, 1000);`);
     const dbPath = realmHeldBy(dir, first, 'systemd');
     const { run } = fakeRun();
     const restarting = captured(() => daemonRestart(opts(dbPath), process.platform, { ...run, waitMs: 10_000 }));
     // The supervisor relaunches: a new server claims the realm.
     for (let i = 0; i < 100 && !existsSync(marker); i += 1) await new Promise((r) => setTimeout(r, 50));
-    const second = spawnNode('setInterval(() => {}, 1000);');
-    await new Promise((r) => setTimeout(r, 200));
+    const second = await spawnNode('setInterval(() => {}, 1000);');
     realmHeldBy(dir, second, 'systemd');
     expect(await restarting).toMatch(new RegExp(`Server restarted \\(pid ${first} → ${second}`));
   }, 20_000);
 
   it('a server no supervisor relaunches is stopped and started, as before — not signalled', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'recued-restart-dev-'));
-    const pid = spawnNode('setInterval(() => {}, 1000);');   // SIGUSR2 would kill it
-    await new Promise((r) => setTimeout(r, 300));
+    const pid = await spawnNode('setInterval(() => {}, 1000);');   // SIGUSR2 would kill it
     const { calls, run } = fakeRun();
     await captured(() => daemonRestart(opts(realmHeldBy(dir, pid, 'dev')), process.platform, run));
     expect(calls).toEqual(['stop', 'start']);
@@ -129,8 +131,7 @@ describe.skipIf(unsupported)('`recued restart` under a supervisor', () => {
 
   it('a lock that names no supervisor (an older server) is stopped and started, not signalled', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'recued-restart-old-'));
-    const pid = spawnNode('setInterval(() => {}, 1000);');
-    await new Promise((r) => setTimeout(r, 300));
+    const pid = await spawnNode('setInterval(() => {}, 1000);');
     const { calls, run } = fakeRun();
     await captured(() => daemonRestart(opts(realmHeldBy(dir, pid)), process.platform, run));
     expect(calls).toEqual(['stop', 'start']);
@@ -139,8 +140,7 @@ describe.skipIf(unsupported)('`recued restart` under a supervisor', () => {
 
   it('Windows has no SIGUSR2: stop and start, whatever the lock says', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'recued-restart-win-'));
-    const pid = spawnNode('setInterval(() => {}, 1000);');
-    await new Promise((r) => setTimeout(r, 300));
+    const pid = await spawnNode('setInterval(() => {}, 1000);');
     const { calls, run } = fakeRun();
     await captured(() => daemonRestart(opts(realmHeldBy(dir, pid, 'launchd')), 'win32', run));
     expect(calls).toEqual(['stop', 'start']);

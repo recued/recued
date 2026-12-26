@@ -6,8 +6,11 @@ export const mountPromptSchedulePreview = (options: {
   host: HTMLElement;
   readTiming: () => PromptScheduleTiming;
   calculate: (timing: PromptScheduleTiming) => Promise<PromptSchedulePreview>;
+  onPreview?: (preview?: PromptSchedulePreview) => void;
   paused: boolean;
   inactiveOneOffAt?: number;
+  /** What happens to the runs missed while Recued was off. */
+  missedNote?: string;
 }) => {
   const { host } = options, doc = host.ownerDocument;
   host.className = 'prompt-schedule-preview'; host.dataset.promptSchedulePreview = '';
@@ -18,11 +21,12 @@ export const mountPromptSchedulePreview = (options: {
   };
   const failure = (error: unknown, retryable = true) => {
     host.setAttribute('aria-busy', 'false');
+    options.onPreview?.();
     const classified = classifyRpcError(error);
     const unavailable = classified.code === 'unknown_method' || classified.code === 'not_configured';
     const message = node('p', unavailable ? 'Preview unavailable. You can still save this schedule.' : classified.copy);
     message.className = 'prompt-schedule-note';
-    if (!retryable || unavailable || classified.code === 'bad_request') { host.replaceChildren(message); return; }
+    if (!retryable || unavailable || classified.code === 'bad_request' || classified.code === 'invalid_cron') { host.replaceChildren(message); return; }
     const retry = node('button', 'Retry preview'); retry.type = 'button';
     retry.addEventListener('click', () => refresh(0)); host.replaceChildren(message, retry);
   };
@@ -60,7 +64,9 @@ export const mountPromptSchedulePreview = (options: {
           }
           const note = node('p', past ? 'This one-off has no future runs. Saving keeps them off; use Run now to repeat the saved request.' : result.mode === 'one_shot'
             ? 'Runs once when Recued is available, including after downtime.'
-            : `Timing is checked about once a minute. After downtime, missed runs combine into one.${result.next_runs.length < 3 ? ' Showing runs within the next year.' : ''}`);
+            : ['Timing is checked about once a minute.', options.missedNote ?? 'After downtime, missed runs combine into one.',
+              result.next_runs.length < 3 ? 'Showing runs within the next year.' : ''].filter(Boolean).join(' '));
+          options.onPreview?.(result);
           note.className = 'prompt-schedule-note'; host.replaceChildren(heading, list, note);
           host.setAttribute('aria-busy', 'false');
         } catch (error) { if (!disposed && request === sequence) failure(error); }

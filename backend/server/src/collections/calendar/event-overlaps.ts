@@ -6,7 +6,7 @@ import {
 } from '@recued/contracts';
 import type { WorkEntityStore } from '../../storage/work-entity-store.js';
 import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
-import type { CalendarCollectionTable, CalendarListQuery, CalendarListRow } from './calendar-table.js';
+import { CALENDAR_MAX_LIST_LIMIT, type CalendarCollectionTable, type CalendarListQuery, type CalendarListRow } from './calendar-table.js';
 
 const ROW_LIMIT = 200;
 const PREVIEW_LIMIT = 12;
@@ -149,6 +149,66 @@ export const readCalendarAvailability = (
     busy: incomplete ? [] : mergeBusyIntervals(window, [...events.map(event => event.span), ...booked]),
     ...(bookings ? { bookings: bookings.status === 'checked' ? { status: 'checked', truncated: bookings.truncated } : bookings } : {}),
   };
+};
+
+/** 2026-12-23 — one thing already at the time of an event about to be added or moved: a saved event, or a confirmed booking
+ *  (no `slug`), and which of that event's `dates` it is on. */
+export interface CalendarClash {
+  readonly slug?: string;
+  readonly source_id?: string;
+  readonly summary: string;
+  readonly marked_private?: true;
+  readonly start_at: number;
+  readonly end_at: number;
+  /** Places in the request's `dates`. */
+  readonly on: readonly number[];
+}
+export interface CalendarClashRequest {
+  /** The times it would take: one, or each date of a repeat. */
+  readonly dates: ReadonlyArray<{ readonly start_at: number; readonly end_at: number }>;
+  /** The event being moved, which is no clash with itself, nor are its copies on other calendars. */
+  readonly exclude?: { readonly slug: string; readonly source_id: string };
+}
+
+/** What holds those times already, on every calendar, soonest first. An all-day event, one marked free, one called off and an
+ *  invitation the owner declined hold none. A calendar that cannot be read says nothing: this is told, and never a gate. */
+export const readCalendarClashes = (
+  deps: CalendarDispatcherDeps, { dates, exclude }: CalendarClashRequest,
+  readBookings?: WorkEntityStore['listConfirmedBookingOverlaps'],
+): CalendarClash[] => {
+  if (dates.length === 0) return [];
+  const window = { start: Math.min(...dates.map(date => date.start_at)), end: Math.max(...dates.map(date => date.end_at)) };
+  const heldOn = (row: { start_at: number; end_at: number }): number[] => row.end_at <= row.start_at ? []
+    : dates.flatMap((date, index) => row.start_at < date.end_at && row.end_at > date.start_at ? [index] : []);
+  const moved = exclude ? deps.getCollection(exclude.slug)?.table.get(exclude.source_id)?.event : undefined;
+  // The moved event's own copies, and the second copy of any other, share a UID and a time.
+  const known = new Set([moved ? fingerprint(moved) : null]);
+  const clashes: CalendarClash[] = [];
+  for (const { slug } of deps.instances.list('calendar')) {
+    try {
+      const table = deps.getCollection(slug)?.table;
+      for (let offset = 0; table; offset += CALENDAR_MAX_LIST_LIMIT) {
+        const rows = table.listBusy({ end_after: window.start, start_until: window.end, is_all_day: false, limit: CALENDAR_MAX_LIST_LIMIT, offset });
+        for (const row of rows) {
+          const on = heldOn(row), copy = fingerprint(row);
+          if (on.length === 0 || copy !== null && known.has(copy) || slug === exclude?.slug && row.source_id === exclude.source_id) continue;
+          const event = table.get(row.source_id)?.event;
+          if (!event || event.attendees?.some(guest => guest.is_self === true && guest.response_status === 'declined')) continue;
+          if (copy !== null) known.add(copy);
+          clashes.push({ slug, source_id: row.source_id, summary: row.summary.trim().slice(0, 1024) || 'Untitled event',
+            ...(event.marked_private ? { marked_private: true as const } : {}), start_at: row.start_at, end_at: row.end_at, on });
+        }
+        if (rows.length < CALENDAR_MAX_LIST_LIMIT) break;
+      }
+    } catch { /* The other calendars still answer. */ }
+  }
+  try {
+    for (const { title, start_at, end_at } of readBookings?.(window.start, window.end, BOOKING_LIMIT) ?? []) {
+      const on = heldOn({ start_at, end_at });
+      if (on.length > 0) clashes.push({ summary: title.trim().slice(0, 1024) || 'A booking', start_at, end_at, on });
+    }
+  } catch { /* The calendars' answer stands without Bookings. */ }
+  return clashes.sort((a, b) => a.start_at - b.start_at || a.summary.localeCompare(b.summary));
 };
 
 const CONFLICT_LIMIT = 100;

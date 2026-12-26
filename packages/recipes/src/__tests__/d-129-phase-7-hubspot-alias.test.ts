@@ -176,27 +176,14 @@ describe('D-129 P7 — error messages preserve the alias ref shape', () => {
 });
 
 // ────────────────────────────────────────────────────────────────
-// `read_connection_*` permission hint
+// No recipe reads the alias
 // ────────────────────────────────────────────────────────────────
 
-describe('D-129 P7 — read_connection_* hint on alias-form reads', () => {
-  it('fires the hint when the recipe reads an alias without declaring read_connection_*', () => {
-    const recipe = recipeWithRef(
-      '{{data.hubspot.deal.47291.enrichments.deal_health_score}}',
-    );
-    const result = validateRecipe(recipe);
-    expect(codes(result)).toContain('read_connection_permission_missing');
-    const messages = messagesFor(result, 'read_connection_permission_missing');
-    expect(messages.some((m) => m.includes("'connection.api.hubspot.deal'"))).toBe(true);
-    expect(messages.some((m) => m.includes('hubspot'))).toBe(true);
-  });
-
-  it('suppresses the hint when the recipe declares any read_connection_* slug', () => {
-    const recipe = recipeWithRef(
-      '{{data.hubspot.deal.47291.enrichments.deal_health_score}}',
-      ['read_connection_my_hubspot'],
-    );
-    const result = validateRecipe(recipe);
+describe('D-129 P7 — an alias reads nothing, and no permission makes it', () => {
+  it.each([[undefined], [['read_connection_my_hubspot']]])('says so with requires %j, naming the reference as written', (requires) => {
+    const ref = '{{data.hubspot.deal.47291.enrichments.deal_health_score}}';
+    const result = validateRecipe(recipeWithRef(ref, requires));
+    expect(messagesFor(result, 'reference_reads_nothing')).toEqual([expect.stringContaining(`${ref} is always empty`)]);
     expect(codes(result)).not.toContain('read_connection_permission_missing');
   });
 });
@@ -226,7 +213,6 @@ describe('D-129 P7 — alias matcher ignores unrelated data.* refs', () => {
     // data sub-namespace. The runtime resolver returns undefined.
     expect(codes(result)).not.toContain('enrichment_topic_unknown');
     expect(codes(result)).not.toContain('enrichment_scope_unsupported');
-    expect(codes(result)).not.toContain('read_connection_permission_missing');
   });
 
   it('does not enforce topic validation on a registered vendor with an unregistered entity', () => {

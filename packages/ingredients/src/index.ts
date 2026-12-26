@@ -6,6 +6,9 @@ export { executeDOM, type DOMContext, type DOMWriteResult } from './dom.js';
 export { createChatAdapter, type ChatAdapterDeps, type ChatConfig, type ChatAuditEntry } from './chat.js';
 export { matchUrlPattern } from './url-match.js';
 export { composeApiUrl } from './url-template.js';
+export { connectionAuthSecrets } from './connection-auth-secrets.js';
+export { createHiddenTail, hideValues } from './hide-values.js';
+export { graphqlRefusal, graphqlRefusalLine } from './graphql-refusal.js';
 export {
   fetchOriginPinned,
   CrossOriginRedirectError,
@@ -23,7 +26,7 @@ export { withIngredientCache, type IngredientCacheOptions, type IngredientCacheS
 export {
   createIngredientExecutor,
   mergeManifestStepInput,
-  withoutManifestPlaceholders,
+  kernelActionInput,
   mergeManifestStepOutput,
   resolveDispatchSlot,
   type Adapter,
@@ -99,6 +102,8 @@ export {
   type StdioMcpLaunchSpec,
   type StdioMcpLaunchSpecResult,
   resolveStdioMcpLaunchSpec,
+  stdioSecretReference,
+  withStdioLaunchSecrets,
 } from './connection-mcp.js';
 export {
   createConnectionNotificationHandler,

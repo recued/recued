@@ -19,6 +19,27 @@ export interface InvoiceHoursRange {
   through: string;
 }
 
+/** From the oldest eligible entry to the newest. An engagement can have
+ * ordinary time before its first retainer month. */
+export interface UnbilledEngagement extends InvoiceHoursRange {
+  client: string;
+  label: string;
+  currency: string;
+  minutes: number;
+  amount_cents: number;
+  prior_months_cents: number;
+}
+
+/** One snapshot through the same local calendar day used by Review hours.
+ * Amounts are estimates at current rates, rounded on each entry. */
+export interface UnbilledHoursOverview {
+  through: string;
+  engagements: UnbilledEngagement[];
+  totals: { currency: string; amount_cents: number; prior_months_cents: number }[];
+  has_retainer_time: boolean;
+  unpriced_entries: number;
+}
+
 export interface InvoiceHoursReviewRequest extends InvoiceHoursRange {
   cursor?: string;
 }

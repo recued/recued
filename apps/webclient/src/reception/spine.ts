@@ -24,8 +24,8 @@
  *
  *    - **Reception list view** (the route's landing) — the
  *      status header (serving / emergency-disabled / public-exposure
- *      posture + base URL) plus six per-kind sections, each listing its
- *      endpoints with status, § A.20.6 safety labels, audit count, and
+ *      posture + base URL) plus a filterable inventory of the six
+ *      kinds with status, § A.20.6 safety labels, audit count, and
  *      expiry. Zero enabled endpoints surfaces the Launch Wizard CTA
  *      (`is_first_run`).
  *    - **Per-endpoint detail** (Reception → `<endpoint>`) —
@@ -208,6 +208,8 @@ export const RECEPTION_ERROR_COPY: Readonly<Record<ReceptionRpcErrorCode, string
     'Recued does not know one of those settings. Load the page again and try once more.',
   allowed_action_unknown_for_kind:
     'This kind of link cannot do that. Load the page again and try once more.',
+  reception_setup_link_exists: 'This link was already created. Check Endpoints before trying again.',
+  reception_page_changed: 'The Reception page changed. Review the latest settings before saving.',
   reception_page_config_invalid:
     'Something on your Reception page is wrong. Check your details, the sections, and the links.',
   scheduling_link_config_invalid:
@@ -221,21 +223,21 @@ export const RECEPTION_ERROR_COPY: Readonly<Record<ReceptionRpcErrorCode, string
   status_link_config_invalid:
     'Something about your status page is wrong. Check what it is showing, and which parts.',
   intake_recipe_pair_invalid:
-    'Recued could not read that. Load the form and the Recipe again, then try once more.',
+    'Refresh this pairing and check the recipe before trying again.',
   intake_recipe_pair_wrong_endpoint_kind:
-    'You can only pair a form with a checkout Recipe.',
+    'Only intake forms and booking links can use a paired recipe.',
   intake_recipe_pair_recipe_not_found:
     'That Recipe is gone. Load the list again and pick another.',
   intake_recipe_pair_recipe_invalid:
     'That Recipe is broken, or is not the one Recued saved. Fix it or replace it first.',
   intake_recipe_pair_incompatible:
-    'That form and that Recipe do not go together. Check what the form makes, and that it asks for an email.',
+    'The recipe does not match this endpoint. Check its required fields or choose another recipe.',
   intake_recipe_pair_conflict:
-    'Someone changed this on another device. Load it again before you save.',
+    'The pairing or its permissions changed. Review the current settings before trying again.',
   intake_recipe_pair_recipe_not_editable:
     'You cannot change this Recipe here. Make your own copy with a new name, then pair that.',
   intake_recipe_pair_stored_invalid:
-    'What Recued saved is broken. Clear it, then pair the form and the Recipe again.',
+    'The saved pairing is unreadable. Remove it and join the recipe again.',
   compose_intent_invalid:
     'Recued could not read that. Try a shorter description, or load the page again.',
   compose_ai_unavailable:
@@ -361,6 +363,8 @@ const extractSafetyLabelConfig = (
  *  per the `exposure-surface.ts` convention). */
 export interface ReceptionEndpointRow {
   endpoint_id: string;
+  /** Visitor-facing name, when the endpoint supplies one. IDs still identify every action. */
+  display_name?: string;
   kind: ReceptionEndpointKind;
   /** True for the per-server `reception_page` singleton (well-known
    *  endpoint id). The singleton is token-less + has no per-link expiry
@@ -392,6 +396,8 @@ export const buildReceptionEndpointRow = (
   now: number,
 ): ReceptionEndpointRow => ({
   endpoint_id: summary.endpoint_id,
+  ...(typeof summary.metadata.display_name === 'string' && summary.metadata.display_name.trim()
+    ? { display_name: summary.metadata.display_name.trim() } : {}),
   kind: summary.kind,
   is_singleton: summary.endpoint_id === RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
   status: deriveReceptionEndpointStatus(summary, now),

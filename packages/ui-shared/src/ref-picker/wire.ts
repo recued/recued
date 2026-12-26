@@ -221,7 +221,7 @@ export const wireRefPicker = (
     invalidateSearch();
     state = commitOption(state, option);
     paint();
-    opts.onChange?.({ id: option.id, label: option.label });
+    opts.onChange?.(opts.explicitChoice ? option : { id: option.id, label: option.label });
   };
   const doClear = (): void => {
     invalidateSearch();
@@ -234,8 +234,10 @@ export const wireRefPicker = (
   const onInput = (event: EventLike): void => {
     if (!isInput(event.target)) return;
     const value = (inputEl?.value as string | undefined) ?? '';
-    state = setQuery(state, value);
+    const invalidated = opts.explicitChoice && state.selectedId !== null;
+    state = setQuery(invalidated ? clearSelection(state) : state, value);
     paint();
+    if (invalidated) opts.onChange?.(null);
     runSearch(value, false);
   };
 
@@ -278,9 +280,13 @@ export const wireRefPicker = (
     }
   };
 
-  // Option selection runs on pointerdown (mousedown on older/test DOMs), with
-  // preventDefault, so the input never blurs first — the canonical fix for
-  // the option-click-vs-blur race. Pointer events also cover touch + pen.
+  const chooseRow = (row: ElementLike): void => {
+    const raw = row.getAttribute(REF_PICKER_OPTION_INDEX_ATTR);
+    const index = raw === null ? NaN : Number(raw);
+    if (Number.isInteger(index)) select(index);
+  };
+  // Prevent blur on press. Explicit choices keep the row under the pointer
+  // through release, so the ensuing click cannot land on a form action.
   const onPress = (event: EventLike): void => {
     keepQueryOnBlur = closestWithAttr(event.target, REF_PICKER_KEEP_QUERY_ATTR, shellEl) !== null;
     const optionEl = closestWithAttr(
@@ -290,15 +296,20 @@ export const wireRefPicker = (
     );
     if (optionEl !== null) {
       prevent(event);
-      const raw = optionEl.getAttribute(REF_PICKER_OPTION_INDEX_ATTR);
-      const index = raw === null ? NaN : Number(raw);
-      if (Number.isInteger(index)) select(index);
-      return;
+      if (!opts.explicitChoice) chooseRow(optionEl);
     }
   };
 
   const onClick = (event: EventLike): void => {
     keepQueryOnBlur = false;
+    if (opts.explicitChoice) {
+      const row = closestWithAttr(event.target, REF_PICKER_OPTION_INDEX_ATTR, shellEl);
+      if (row !== null) {
+        prevent(event);
+        chooseRow(row);
+        return;
+      }
+    }
     if (closestWithAttr(event.target, REF_PICKER_RETRY_ATTR, shellEl) !== null) {
       prevent(event);
       if (destroyed || state.loading || state.retryableError === null) return;
@@ -350,7 +361,7 @@ export const wireRefPicker = (
     if (restoringFocus) return;
     hadFocus = false;
     const keep = keepQueryOnBlur; keepQueryOnBlur = false;
-    if (keep || shellEl !== null && closestWithAttr(event.relatedTarget, 'data-ref-picker', shellEl) === shellEl) {
+    if (opts.explicitChoice || keep || shellEl !== null && closestWithAttr(event.relatedTarget, 'data-ref-picker', shellEl) === shellEl) {
       state = closeList(state);
       paint();
       return;
@@ -392,7 +403,9 @@ export const wireRefPicker = (
     bind(shellEl, 'keydown', onKeydown);
     const pointerEventsAvailable =
       typeof (globalThis as { PointerEvent?: unknown }).PointerEvent === 'function';
-    bind(shellEl, pointerEventsAvailable ? 'pointerdown' : 'mousedown', onPress);
+    // For click selection, prevent the focus transfer on mousedown only.
+    // Cancelling touch pointerdown can suppress WebKit’s click altogether.
+    bind(shellEl, pointerEventsAvailable && !opts.explicitChoice ? 'pointerdown' : 'mousedown', onPress);
     bind(shellEl, 'pointercancel', () => { keepQueryOnBlur = false; });
     bind(shellEl, 'click', onClick);
     bind(shellEl, 'focusin', onFocusin);

@@ -27,7 +27,7 @@ const parse = (raw: unknown, id: string): Operation | undefined => {
  * lost reply to whatever occurrence happens to be next after a refresh. */
 export const createPromptSkipControls = (options: {
   document: Document; call: PromptSkipClient; busy(): boolean; blocked(): boolean;
-  redraw(focus?: string): void; refresh(): Promise<void>; mutate(work: () => Promise<void>): Promise<void>;
+  acceptSchedule(saved: PromptSchedule): void; redraw(focus?: string): void; refresh(): Promise<void>; mutate(work: () => Promise<void>): Promise<void>;
 }) => {
   const doc = options.document, memory = new Map<string, Operation>();
   let disposed = false, sequence = 0, timer: ReturnType<typeof setTimeout> | undefined, expiredStamp = '';
@@ -68,7 +68,7 @@ export const createPromptSkipControls = (options: {
           || reply.expected_skip_revision !== op.request.expected_skip_revision || reply.skip_revision !== op.request.expected_skip_revision + 1
           || !saved.skip_state || saved.skip_state.revision < reply.skip_revision
           || !['applied', 'replayed'].includes(reply.disposition)) throw Error('This scheduled run change could not be confirmed.');
-        forget(row, op);
+        options.acceptSchedule(saved); forget(row, op);
       } catch (failure) {
         const definitive = ['bad_request', 'invalid_args', 'conflict', 'not_found', 'unauthorized', 'forbidden', 'unknown_method', 'not_configured'].includes(classifyRpcError(failure).code ?? '');
         if (definitive) forget(row, op);

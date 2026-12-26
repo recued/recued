@@ -54,7 +54,7 @@ describe('D-338 situation.query reads a day the model names on the owner\'s cloc
   it('refuses a day that does not exist, days out of order, and days under from and to, saying what it takes', () => {
     for (const time of ['2026-02-30', '2026-11-5', '05/11/2026', { first_day: '2026-11-06', last_day: '2026-11-05' }, { first_day: '2026-11-05' },
       { from: '2026-11-05', to: '2026-11-05' }, { first_day: '2026-11-05', last_day: '2026-11-05', from: 1 }, { from: 2, to: 1 }]) {
-      expect(() => parseSituationQueryInput({ time }, LA), JSON.stringify(time)).toThrow('give time as a day "YYYY-MM-DD", days {"first_day","last_day"} or Unix ms');
+      expect(() => parseSituationQueryInput({ time }, LA), JSON.stringify(time)).toThrow('give time as a day "YYYY-MM-DD", "today" or "tomorrow", days {"first_day","last_day"} or Unix ms');
     }
   });
 
@@ -64,7 +64,7 @@ describe('D-338 situation.query reads a day the model names on the owner\'s cloc
       : branch.type === 'string' ? typeof value === 'string' && new RegExp(String(branch.pattern), 'u').test(value)
         : Boolean(value) && typeof value === 'object'
           && JSON.stringify(Object.keys(value as object).sort()) === JSON.stringify([...(branch.required as string[])].sort()));
-    for (const time of ['2026-11-05', { first_day: '2026-11-05', last_day: '2026-11-11' }, 5, { from: 1, to: 2 }]) {
+    for (const time of ['2026-11-05', 'today', 'tomorrow', { first_day: '2026-11-05', last_day: '2026-11-11' }, { first_day: 'today', last_day: '9999-12-31' }, 5, { from: 1, to: 2 }]) {
       expect(() => parseSituationQueryInput({ time }, LA)).not.toThrow();
       expect(matches(time), JSON.stringify(time)).toHaveLength(1);
     }
@@ -93,7 +93,7 @@ const fact = (id: string, title: string, from: string, to: string): SituationFac
 };
 // 23:00–23:30 on Monday 19 and on Tuesday 20 October in Los Angeles; in Tokyo, 15:00 the next day.
 const facts = [fact('monday', 'Monday call', '2026-10-20T06:00:00Z', '2026-10-20T06:30:00Z'), fact('tuesday', 'Tuesday call', '2026-10-21T06:00:00Z', '2026-10-21T06:30:00Z')];
-const accessOver = (extra: { timeZone?: () => string; isPrivate?: (item: SituationItem) => boolean } = {}, over: SituationFact[] = facts) => {
+const accessOver = (extra: { timeZone?: () => string; isPrivate?: (item: Pick<SituationItem, 'ref' | 'evidence'>) => boolean } = {}, over: SituationFact[] = facts) => {
   const query = createSituationQuery({ now: () => at, sources: [{ id: 'calendar', collection: 'calendar', verb_op: 'core.work-entity.read', read: vi.fn(() => over) }],
     sourceForCollection: collection => ({ verb_op: 'core.work-entity.read', collection }) });
   return createSituationAccess({ contracts, query, now: () => at, isVaultUnlocked: () => true, ...extra });
@@ -128,7 +128,7 @@ const resolver = () => createMetaFieldPrivacyResolverFromLocalManifestStore(crea
   CANONICAL_PII_ENTITY_SCHEMAS, CANONICAL_PII_CATALOG_MANIFESTS, CANONICAL_PII_ENTITY_PRIVACY_TAGS);
 
 describe('D-338 a model is told which items the owner\'s notifications keep private', () => {
-  const privateTuesday = (item: SituationItem) => item.ref.id === 'work:tuesday';
+  const privateTuesday = (item: Pick<SituationItem, 'ref'>) => item.ref.id === 'work:tuesday';
 
   it('marks them beside the title in situation.query\'s result, and no other', async () => {
     const handlers = buildChatTier1Handlers({ getSituationAccess: () => accessOver({ isPrivate: privateTuesday }) } as ChatToolHandlerDeps);
@@ -208,9 +208,19 @@ describe('D-343 (the owner, 2026-11-14) — the chat can open a day for closing 
   });
 
   it('takes `close` for one day only, and only in the chat\'s own schema', async () => {
-    for (const args of [{ time: { first_day: '2026-10-19', last_day: '2026-10-20' }, close: true }, { time: '2026-10-20', close: false }]) {
+    for (const args of [{ time: { first_day: '2026-10-19', last_day: '2026-10-20' }, close: true }, { time: '2026-10-20', close: 'yes' }]) {
       expect(await closing()(args, { execution_source: owner, time_zone: LA } as never)).toMatchObject({ ok: false });
     }
+    // 2026-12-19 (the Pursuits demo, deepseek-flash) — the schema's `close` is a boolean: `false` closes nothing, and the
+    //   day is read as without it; a range from and to one day is that day. Each was refused, a round lost.
+    const plain = await closing()({ time: '2026-10-20', close: false }, { execution_source: owner, time_zone: LA } as never) as { ok: true; result: Record<string, unknown> };
+    expect(plain.ok).toBe(true);
+    expect(matched(plain.result)).toEqual(['Tuesday call']);
+    expect(plain.result.how_to_close).toBeUndefined();
+    const range = await closing()({ time: { first_day: '2026-10-20', last_day: '2026-10-20' }, close: true },
+      { execution_source: owner, time_zone: LA } as never) as { ok: true; result: Record<string, unknown> };
+    expect(range.ok).toBe(true);
+    expect(range.result.how_to_close).toContain('one episode.record call with day 2026-10-20');
     expect((TIER1_TOOL_DESCRIPTORS['situation.query']!.arg_schema as { properties: object }).properties).toHaveProperty('close');
     expect(SITUATION_QUERY_SCHEMA.properties).not.toHaveProperty('close');
   });

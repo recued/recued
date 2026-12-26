@@ -2,7 +2,7 @@ import {
   TASK_TIME_DESCRIPTION_MAX, type TaskTimeChangeRequest, type TaskTimeEngagement,
   type TaskTimeEngagementPage, type TaskTimeEngagementRequest, type TaskTimeEntry, type TaskTimeRef, type TaskTimeRunning, type TaskTimeStopped, type TaskTimeView,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime, counted } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -317,7 +317,7 @@ export const createTaskTimeSurface = (deps: {
       ${view?.log_target ? action('log', 'Log time', disabled) : ''}
       ${action('refresh', 'Refresh time', disabled || target.reading === true)}
       ${view?.stopped.length ? `<ul class="work-entity-note-related" aria-label="Stopped timers">${view.stopped.map(timer => `<li>
-        <span>${e(new Date(timer.started_at).toLocaleString())} · ${taskTimeElapsedLabel(timer.stopped_at - timer.started_at)} awaiting review</span>
+        <span>${e(formatClientDateTime(timer.started_at))} · ${taskTimeElapsedLabel(timer.stopped_at - timer.started_at)} awaiting review</span>
         ${view.available ? action('review', 'Review time', disabled, timer.timer_id) : ''}
         ${action('discard', 'Discard timer', disabled, timer.timer_id)}
       </li>`).join('')}</ul>` : ''}
@@ -327,7 +327,7 @@ export const createTaskTimeSurface = (deps: {
           ${entry.description ? `<p>${e(entry.description)}</p>` : ''}
           ${entry.billing ? `<p>Claimed for billing${entry.billing.reference ? ' · ' + e(entry.billing.reference) : ''}</p>`
             : isEditable(entry) ? action('edit', 'Edit time', disabled, entry.id,
-              `Edit time for ${entry.worked_on}, ${entry.minutes} minutes`) : ''}</li>`).join('')}</ul>` : ''}
+              `Edit time for ${entry.worked_on}, ${counted(entry.minutes, 'minute')}`) : ''}</li>`).join('')}</ul>` : ''}
     </section>`;
     updateClock();
     if (active && !host.hidden) clock ??= win.setInterval(updateClock, 1000);

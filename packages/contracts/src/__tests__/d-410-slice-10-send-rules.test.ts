@@ -44,6 +44,9 @@ describe('the send rule (§5)', () => {
     expect(aiAutomationPlaceholdersIn('Thanks, [Your Name] at [Company Name]')).toEqual(['[Your Name]', '[Company Name]']);
     expect(aiAutomationPlaceholdersIn('Kind regards, [ Owner\u2019s name ]')).toEqual(['[ Owner\u2019s name ]']);
     // Not the owner's quote's marker, a link's text, a number, or plain text.
+    // In the customer's language, or with a word on what belongs there.
+    expect(aiAutomationPlaceholdersIn('Un saludo, [Tu nombre], [Número de teléfono]. С уважением, [Имя]')).toEqual(['[Tu nombre]', '[Número de teléfono]', '[Имя]']);
+    expect(aiAutomationPlaceholdersIn('Kind regards, [Name, if known]')).toEqual(['[Name, if known]']);
     expect(aiAutomationPlaceholdersIn('Here is our price: [QUOTE]')).toEqual([]);
     expect(aiAutomationPlaceholdersIn('See [our hours](https://shop.example/hours).')).toEqual([]);
     expect(aiAutomationPlaceholdersIn('As in note [1], we open at 9.')).toEqual([]);
@@ -70,7 +73,7 @@ describe('the send rule (§5)', () => {
 
 describe('the AI line (§5; ruling 9, Q10)', () => {
   it('is on by default, in the automation\'s voice: the business\'s when it names none', () => {
-    expect(aiAutomationAiLine({})).toBe('Written by our AI assistant.');
+    expect(aiAutomationAiLine({})).toBe('Written by an AI assistant.');
     expect(aiAutomationAiLine({ voice: { speaks_for: 'business' } })).toBe(AI_AUTOMATION_AI_LINE_DEFAULTS.business);
     expect(aiAutomationAiLine({ voice: { speaks_for: 'owner' } })).toBe('Written by my AI assistant.');
   });
@@ -83,8 +86,8 @@ describe('the AI line (§5; ruling 9, Q10)', () => {
   });
 
   it('goes below the reply, on a line of its own, and nothing is added when it is off', () => {
-    expect(aiAutomationReplyWithAiLine('We open 9 to 1.', 'Written by our AI assistant.'))
-      .toBe('We open 9 to 1.\n\nWritten by our AI assistant.');
+    expect(aiAutomationReplyWithAiLine('We open 9 to 1.', 'Written by an AI assistant.'))
+      .toBe('We open 9 to 1.\n\nWritten by an AI assistant.');
     expect(aiAutomationReplyWithAiLine('We open 9 to 1.', undefined)).toBe('We open 9 to 1.');
   });
 });

@@ -19,6 +19,8 @@ export interface ProjectConversationLink extends ProjectConversationCursor {
     email: ProjectConversationMailRef;
     subject: string;
     from: string;
+    /** The name the email gives, as the mail lists show it; its sender wrote it. */
+    sender_name?: string;
     received_at: number;
     snippet: string;
     unread: boolean;

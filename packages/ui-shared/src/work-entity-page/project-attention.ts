@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '../date-time.js';
 import { dueDayIso, type ProjectAttentionScope, type WorkEntityProjectAttentionRpcResponse, type ProjectAttentionIssue } from '@recued/contracts';
 import { e } from '../template.js';
 import { commitmentDeadlineLabel, commitmentDirectionLabel, commitmentStatusLabel } from './commitment-reader.js';
@@ -33,9 +34,9 @@ export const renderProjectAttention = (view: ProjectAttentionView | undefined, b
     ${view.error && view.phase !== 'unsupported' ? `<p role="alert" tabindex="-1" data-project-focus="attention-error">${e(view.error)}${data ? ' Counts below are from the last successful read.' : ''}</p>` : ''}
     ${view.phase === 'loading' ? '<p role="status">Checking saved project work…</p>' : ''}`;
   const actionError = view.action_error ? `<p role="alert" data-project-attention-action-error>${e(view.action_error)}</p>` : '';
-  const date = (value: number) => dueDayIso(value) ?? new Date(value).toLocaleString(undefined, { timeZone: data!.time_zone });
+  const date = (value: number) => dueDayIso(value) ?? formatClientDateTime(value, { timeZone: data!.time_zone, includeTimeZone: false });
   const scopeHint = '<p class="project-work-hint">All explicitly linked work saved on this server. Project search and list filters do not change these totals.</p>';
-  const dateHint = data ? `<p class="project-work-hint">${desktop ? 'Due soon covers the next 7 days, including today. Dates use' : 'Upcoming dates include today and use'} ${e(data.time_zone)}. Dates as of ${e(new Date(data.as_of).toLocaleString(undefined, { timeZone: data.time_zone }))}.</p>` : '';
+  const dateHint = data ? `<p class="project-work-hint">${desktop ? 'Due soon covers the next 7 days, including today. Dates use' : 'Upcoming dates include today and use'} ${e(data.time_zone)}. Dates as of ${e(formatClientDateTime(data.as_of, { timeZone: data.time_zone, includeTimeZone: false }))}.</p>` : '';
   const summary = `
     <header class="project-work-head${listFirst ? ' project-attention-summary-head' : ''}"><h3 tabindex="-1" data-project-focus="attention-summary">Needs attention</h3>
       <div class="project-work-actions">${listFirst ? '' : refresh}

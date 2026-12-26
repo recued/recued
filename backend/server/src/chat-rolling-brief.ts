@@ -235,6 +235,11 @@ export const shouldBrief = (input: {
   readonly priorToolCalls: readonly ChatPriorToolCall[];
   /** The trim budget in tokens. */
   readonly budgetTokens: number;
+  /** 2026-12-21 (the owner: "do step 1") — the budget the fold's own call is held to, when it is smaller: the window
+   *  counted at the lowest ratio any call has shown, without the floor a main packet proved
+   *  (`resolveChatBriefTokenBudget`). A fold's call carries no catalog, only results, which count low; the capacity
+   *  below is what that call can READ, so it comes from this. Absent, the trim budget, as before. */
+  readonly briefBudgetTokens?: number;
   /** Est tokens the catalog occupies — the caller reads this from the SAME
    *  composition the ladder measures, so the trigger cannot drift from the
    *  ladder's real behaviour when the catalog mode steps down. */
@@ -371,7 +376,7 @@ export const shouldBrief = (input: {
   const carriedTokens = input.previous == null
     ? 0
     : Math.ceil(JSON.stringify(input.previous).length / 2);
-  const briefCapacity = input.budgetTokens - input.overheadTokens
+  const briefCapacity = Math.min(input.budgetTokens, input.briefBudgetTokens ?? input.budgetTokens) - input.overheadTokens
     - BRIEF_INSTRUCTION_TOKENS - Math.max(BRIEF_RENDERED_TOKENS, carriedTokens);
   if (accumulated > briefCapacity) {
     return {
@@ -446,7 +451,14 @@ export const shouldBrief = (input: {
   //   ⇒ The real fix upstream is bounding the carry (tool-derived findings are
   //   recomputable and evictable; user-stated facts expire when their intent
   //   closes). This min is the guard that keeps the mechanism alive until then.
-  const trigger = Math.min(room - largest, briefCapacity);
+  //   ⛔⛔ 2026-12-21 (the owner: "do step 1") — NO LONGER INERT, SO IT RESERVES THE LARGEST TOO. A fold's call now has
+  //   its own budget, without the floor a main packet proved (`briefBudgetTokens`), so `briefCapacity` can sit below
+  //   `room` whenever the floor clears the counted window by more than the catalog. As `min(…, briefCapacity)` the fold
+  //   then fired only when the results landed EXACTLY on the capacity, and every jump past it was `capacity_refused`:
+  //   the turn could no longer fold at all. Reserving the largest result on this side, as on the ladder's, folds one
+  //   result short of what the call can read. With one budget for both it moves the fold only through the carry, by
+  //   at most one result.
+  const trigger = Math.min(room - largest, briefCapacity - largest);
   return accumulated >= trigger
     ? {
         brief: true, outcome: 'folded',
@@ -520,14 +532,14 @@ export const BRIEF_INSTRUCTION =
   'You are compressing your own working context mid-task, because the tool '
   + 'results below no longer fit and are about to be discarded. Write the '
   + 'carry-forward that lets you finish without them.\n\n'
-  + '⛔ `constraints` and `findings` in `carried_forward` ARE ALREADY KEPT. Do '
+  + '`constraints` and `findings` in `carried_forward` ARE ALREADY KEPT. Do '
   + 'not repeat them, do not re-rank them, do not drop them — they are merged '
   + 'for you and cannot be lost. Report only what is NEW in '
   + '`tool_results_since`.\n\n'
   // ⛔⛔ 2026-11-30 — this said "repeats are de-duplicated … omitting removes nothing", the union of
   //   2026-09-06c. `2974336a` (2026-09-07) made `pending` a derived view the merge REPLACES and left
   //   these words, so the prompt again promised a merge the code does not do (09-06c's own bug class).
-  + '⛔⛔ `pending` WORKS DIFFERENTLY: it is rebuilt from what you write each time. '
+  + '`pending` WORKS DIFFERENTLY: it is rebuilt from what you write each time. '
   + 'List EVERY action still outstanding now, carried ones included, and leave '
   + 'out any that is done or no longer wanted: an item you leave out is removed.\n\n'
   + 'Anything the USER stated — amounts, rules, names, preferences — no tool '
@@ -557,15 +569,105 @@ export const BRIEF_INSTRUCTION =
   //   ⚠ Deleting this on that evidence would have been the exact error the
   //   prompt log records for the bytes-per-token constant: a corpus that never
   //   exercises a content class reports it as ABSENT, not as SAFE.
-  + '⛔⛔ DO NOT CALCULATE ANYTHING NEW. You are recording what is already '
+  + 'DO NOT CALCULATE ANYTHING NEW. You are recording what is already '
   + 'known, not making progress on the task. Never compute a total the '
   + 'conversation has not already reached.\n\n'
   + 'Emit ONLY the JSON object, no prose around it.';
 
+/** 2026-12-19 (D-347 §12; the owner: "look into the compressing issue, because it happens now it could happen to other
+ *  users") — told to a fold of a turn that runs a saved scheduled request. Its `user_request` is the saved request, in
+ *  the owner's own voice ("Reply with the suggestions only, …"), and the instruction above has every rule the user
+ *  stated copied exactly: every morning of case 1's year copied the "Your day" request's rules into `constraints` (a
+ *  median 18 of them), and on 10 of 67 mornings the fold, thinking it over, spent its whole 16,000 tokens before
+ *  writing anything. The saved request is sent again whole on every call and every run: nothing of it can be lost. */
+export const SAVED_REQUEST_BRIEF_GUIDANCE =
+  '`user_request` is a saved request this time (it begins "[Scheduled request: …]"): it runs on a schedule, and it is '
+  + 'kept as saved and sent again whole on every call and every run, so none of it can be lost. Write none of its rules '
+  + 'or instructions in `constraints`; take `intent` from it in a few words.';
+
+/** 2026-12-19 (D-347 §12) — told to the fold that closes a turn once its reply is complete (`reply_given`): a
+ *  scheduled run's, and the owner's own turn's. The instruction above has it compressing "mid-task" so that it can
+ *  "finish", and a closing fold was never told the turn had finished: 26 of 29 morning briefs kept "Send the final
+ *  suggestion reply …" in `pending`, a reply already sent kept as work still to do, and the fold drafted that reply in
+ *  its thinking to know what to keep; on the owner's own turns, 73 of 122 briefs. See the executor's note where it is
+ *  sent. */
+export const REPLY_GIVEN_BRIEF_GUIDANCE =
+  '`reply_given` is the answer this turn already gave the user: what they asked for is done as far as that answer '
+  + 'goes. `pending` holds only what it leaves open (a question it asked them, a write waiting for their yes), never the '
+  + 'answer itself.';
+
+/** 2026-12-25 (D-347 §20; the owner: "fix") — told after it when the message is the owner's own and its turn changed nothing
+ *  for it: answered in words alone ("That task is already on your list"), the request stood as a rule of theirs, for good, in
+ *  62 of 66 notes replayed from live chats, and in 16 of 108 with this. ⛔ Its last two examples keep a figure given inside a
+ *  request: with neither 8 of 85 notes lost one, with both 2 of 134. ⛔ Told only when nothing waits unanswered: beside a
+ *  question no turn had answered, that one was dropped from `pending` too, in 5 of 14 notes against 0 of 16. */
+export const OWN_REQUEST_BRIEF_GUIDANCE =
+  'The request itself is no line of `constraints`, in no wording: not what to add, book, move or find, nor by when, done or '
+  + 'not. What else they told you there is, every figure and condition with it: how many, how much, what time of day, a rule, '
+  + 'a fact, how they want it. Of "Add a task to call Bo on Friday. Bo hates mornings." it gets "Bo hates mornings.", not '
+  + '"Call Bo on Friday" or "Task: call Bo", on their list or not; of "Move the dentist to Tuesday" nothing; of "Find us a '
+  + 'hotel, six people, under 90 a night" "six people, under 90 a night"; of "What is ring 5 with the levy at 340?" "the levy '
+  + 'is 340".';
+
+/** 2026-12-24 (D-347 §18; the owner: "fix") — told to a fold of a turn the owner sent nothing in: the one that carries on
+ *  after they answered an approval (`host_message`). Its message is Recued's own note, and given as `user_request` it was
+ *  taken for theirs, whose rules are copied exactly and kept for good: 48 of 118 such notes in case 1's runs filed
+ *  "Approved: Record your day, Sat 16 Mar." or "do not record that day again" among the owner's rules. */
+export const NO_NEW_MESSAGE_BRIEF_GUIDANCE =
+  'There is no `user_request` this time: the user sent no new message. They answered an approval, and '
+  + '`tool_results_since` holds what came of it. Their yes or no is no rule of theirs: write nothing about it in '
+  + '`constraints`. Take `intent` from what they asked for before.';
+
+/** 2026-12-25 (D-347 §19; the owner: "go ahead") — told to a fold given what the owner asked for that was acted on, each
+ *  request with what was done for it and what came of it, as the main packet gives them (D-343 §10.42). Given as bare words
+ *  among what no brief has recorded yet, a request read as a wish of theirs that nobody had served: of 23 live chats 19 kept
+ *  one, as a rule for good ("Add a task: buy Ana a birthday present by the 14th.") and mostly as work still to do too,
+ *  though the task was made. What else they said there is read beside the fold, in a call of its own
+ *  (`chat-acted-on-words.ts`): asked to leave the request out and keep the rest, one fold did either the one or the other.
+ *  Work begun and not finished stays, and better told than before: midway through twelve files a fold given the words
+ *  alone had all but the three just read still to read, and one told what was done has the four that are left. */
+export const ACTED_ON_BRIEF_GUIDANCE =
+  '`acted_on_user_statements` is what the user said that was acted on, `user_request` too when it is there: each with what '
+  + 'was done for it (`actions`) and how that ended (`outcome`). What they said there is read apart from this: write nothing '
+  + 'of it in `constraints`, and in `pending` only what is left of work that was begun and is not finished.';
+
+/** 2026-12-25 (D-347 §20; the owner: "fix") — told to a fold given a waiting message with the answer its own turn gave it. As
+ *  bare words a question long answered read as one nobody had: it stood as work still to do in 30 of 35 live notes ("Answer
+ *  which of the user's tasks are due this week"), and in 152 of 185 replayed. ⛔ With the answer, not only word that there was
+ *  one: told that alone, a note dropped what the answer had left open in 14 of 18 ("For how many people?"). */
+export const ANSWERED_BRIEF_GUIDANCE =
+  'An entry of `pending_user_statements` with a `reply_given` got that answer then: what they asked there is done as far as '
+  + 'that answer goes. `pending` holds only what it leaves open (a question it asked them, something it could not do), never '
+  + 'the question or the answer itself. Anything durable they said there belongs in `constraints` all the same, copied exactly.';
+
+/** 2026-12-25 (D-347 §20) — what waits for a note, as its call is given it ({@link ANSWERED_BRIEF_GUIDANCE}). */
+export interface WaitingStatement { readonly said: string; readonly reply_given?: string }
+/** The most of one answer a note is given: its start, and its end, where what it leaves open mostly stands. */
+export const REPLY_FOR_NOTE_CHARS = 600;
+/** The answer each message's own turn gave (`replies`, by turn), as a note is given it: none for one that has none. Together
+ *  they take no more than the messages may ({@link UNFOLDED_MESSAGE_BYTES}). */
+export const answersForNote = (statements: ReadonlyArray<{ readonly turn_id?: string }>, replies: ReadonlyMap<string, string>): ReadonlyArray<{ readonly reply_given?: string }> => {
+  const answers = statements.map(({ turn_id }) => (turn_id === undefined ? '' : replies.get(turn_id)?.trim() ?? ''));
+  const answered = answers.filter((answer) => answer !== '').length;
+  const half = Math.floor(Math.min(REPLY_FOR_NOTE_CHARS, UNFOLDED_MESSAGE_BYTES / answered) / 2);
+  return answers.map((answer) => (answer === '' ? {} : { reply_given: answer.length <= half * 2 ? answer
+    : `${answer.slice(0, half).trimEnd()} […] ${answer.slice(-half).trimStart()}` }));
+};
+/** The waiting messages, each with its answer, oldest first. The words alone when none has one. */
+export const waitingForNote = (open: readonly OpenStatement[], replies: ReadonlyMap<string, string>): ReadonlyArray<string | WaitingStatement> => {
+  const answers = answersForNote(open, replies);
+  return answers.some(({ reply_given }) => reply_given !== undefined) ? open.map(({ text }, i) => ({ said: text, ...answers[i] })) : open.map(({ text }) => text);
+};
+
 /** The brief call's user body: the previous brief, then what has happened
  *  since. */
 export const buildBriefPrompt = (input: {
-  readonly userMessage: string;
+  /** What the owner wrote, without a line of Recued's on its end. Absent when they wrote nothing
+   *  ({@link NO_NEW_MESSAGE_BRIEF_GUIDANCE}). */
+  readonly userMessage?: string;
+  /** The answer the turn gave, for the fold that closes it once its reply is complete
+   *  ({@link REPLY_GIVEN_BRIEF_GUIDANCE}). */
+  readonly replyGiven?: string;
   readonly previous: RollingBrief | null;
   readonly since: readonly ChatPriorToolCall[];
   /** The turn's recall dispatches, verbatim from `partitionPriorToolCalls`.
@@ -583,14 +685,23 @@ export const buildBriefPrompt = (input: {
    *  from `peekUnfoldedUserMessages`. A tool-free turn runs no closing fold
    *  (27% of measured turns), and this call otherwise receives only the CURRENT
    *  `userMessage`, so without this a rule stated on such a turn reaches no
-   *  brief and `chat_tail` forgets it in ~2 turns. Oldest first. */
-  readonly earlierUserMessages?: readonly string[];
+   *  brief and `chat_tail` forgets it in ~2 turns. Oldest first. 2026-12-25 (D-347 §19) — those no turn acted on; §20:
+   *  each with the answer it got ({@link waitingForNote}). */
+  readonly earlierUserMessages?: ReadonlyArray<string | WaitingStatement>;
+  /** 2026-12-25 (D-347 §19) — those their own turn acted on, each with what it did and what came of it, as the main packet
+   *  gives them; and the turn's own message, last, when it acted on that ({@link ACTED_ON_BRIEF_GUIDANCE}). */
+  readonly actedOnStatements?: ReadonlyArray<{ readonly said: string;
+    readonly actions?: ReadonlyArray<{ readonly action: string; readonly outcome: string }> }>;
 }): string =>
   JSON.stringify({
-    user_request: input.userMessage,
+    ...(input.userMessage !== undefined ? { user_request: input.userMessage } : {}),
+    ...(input.replyGiven !== undefined ? { reply_given: input.replyGiven } : {}),
     ...(input.earlierUserMessages !== undefined
       && input.earlierUserMessages.length > 0
       ? { pending_user_statements: input.earlierUserMessages }
+      : {}),
+    ...(input.actedOnStatements !== undefined && input.actedOnStatements.length > 0
+      ? { acted_on_user_statements: input.actedOnStatements }
       : {}),
     ...(input.recallContext !== undefined && input.recallContext.length > 0
       ? { recall_context: input.recallContext }
@@ -1436,9 +1547,18 @@ export const clearPendingAfterWait = (stored_json: string): string | null => {
  *  (`foldableToolResults`), but the turn's own answer does ("It is awaiting your approval"), and the
  *  fold files it as a fact: 12 of the 22 distinct findings the D-337 scheduled-run drive's folds
  *  wrote ("… is awaiting owner approval", "Status: awaiting_approval", "Approval required for
- *  work.create …"), 2026-11-09. The other 10 said the task was created, or "Once approved, …". */
+ *  work.create …"), 2026-11-09. The other 10 said the task was created, or "Once approved, …".
+ *
+ *  2026-12-24 (D-347 §17) — or that a call was sent for it, as the host's own words for a held call put it
+ *  (`HELD_WRITE_CARRIES_ON_DETAIL`), or sent back until another is answered (`not_asked_yet`). In case 1's three years all 9
+ *  waits the folds filed were so worded ("The episode.record call for 2027-01-16 was sent for approval and awaits its
+ *  outcome; it runs automatically once approved"), and none went: that one was still there at the end of 2029. ⚠ "Sent for
+ *  approval" alone is not enough: a quote can be, to a landlord. */
 const WAITS_FOR_APPROVAL =
-  /\bawaiting[ _](?:the )?(?:owner(?:'s)? |your )?approval\b|\b(?:waiting for|pending) (?:the )?(?:owner(?:'s)? |your )?approval\b|\bapproval required\b/iu;
+  /\bawaiting[ _](?:the )?(?:owner(?:'s)? |your )?approval\b|\b(?:waiting for|pending) (?:the )?(?:owner(?:'s)? |your )?approval\b|\bapproval required\b|\bnot_asked_yet\b/iu;
+const SENT_FOR_APPROVAL =
+  /\bsent (?:to (?:the owner|them|you) )?for (?:(?:the )?owner(?:'s)? |your )?approval\b.*\b(?:awaits? its outcome|runs? (?:by itself|automatically))\b/isu;
+const waitsForApproval = (finding: string): boolean => WAITS_FOR_APPROVAL.test(finding) || SENT_FOR_APPROVAL.test(finding);
 
 /** D-337 slice Z — a brief once the calls its conversation waited on have settled: what it wrote
  *  around the wait goes, its `pending` (as `clearPendingAfterWait` clears a stored one) and its
@@ -1448,10 +1568,10 @@ const WAITS_FOR_APPROVAL =
  *  the approval: the next turn read it as still on. What still waits reaches the model from the
  *  durable record, as the waited-calls lines. */
 export const briefAfterWait = (brief: RollingBrief): RollingBrief => {
-  const findings = brief.findings.filter((finding) => !WAITS_FOR_APPROVAL.test(finding));
+  const findings = brief.findings.filter((finding) => !waitsForApproval(finding));
   return brief.pending.length === 0 && findings.length === brief.findings.length
     ? brief
-    : withoutPending(brief, (finding) => !WAITS_FOR_APPROVAL.test(finding));
+    : withoutPending(brief, (finding) => !waitsForApproval(finding));
 };
 
 /** ⛔⛔ USER STATEMENTS FROM TURNS THAT NEVER GOT A FOLD.
@@ -1494,6 +1614,8 @@ export interface ActedOnAction {
 /** 2026-12-06 (D-343 §10.42) — a statement its own turn acted on, with that turn and what it did. */
 export interface ActedOnStatement {
   readonly text: string;
+  /** 2026-12-25 (D-347 §19) — when they said it ({@link PendingStatement.at}). */
+  readonly at?: number;
   readonly turn_id?: string;
   readonly actions: readonly ActedOnAction[];
 }
@@ -1512,9 +1634,12 @@ interface PendingStatement {
    *  the owner's yes (`turnActedOn`). It stays for the fold to record, and the main packet gives it apart from the
    *  pending ones ({@link peekActedOnUserMessages}). */
   acted_on?: true;
-  /** 2026-12-06 (D-343 §10.42) — the turn that acted on it, and the writes it made for it. */
+  /** Its own turn: 2026-12-06 (D-343 §10.42), when that acted on it, with the writes it made for it; 2026-12-25 (D-347 §20),
+   *  always when known, for the answer it gave ({@link waitingForNote}). */
   turn_id?: string;
   actions?: readonly ActedOnAction[];
+  /** 2026-12-25 (D-347 §19) — how many notes could not read what else it says ({@link clearIngestedUserMessages}). */
+  unread?: number;
 }
 const SESSION_UNFOLDED_MESSAGES = new Map<string, PendingStatement[]>();
 const SESSION_STATEMENT_SEQ = new Map<string, number>();
@@ -1566,12 +1691,14 @@ export const appendUnfoldedUserMessage = (
   message: string,
   /** 2026-12-11 (D-343 §10.47) — when it was said ({@link PendingStatement.at}). */
   at?: number,
+  /** 2026-12-25 (D-347 §20) — the turn it began ({@link PendingStatement.turn_id}). */
+  turn_id?: string,
 ): void => {
   if (message.trim().length === 0) return;
   const seq = (SESSION_STATEMENT_SEQ.get(session_id) ?? 0) + 1;
   SESSION_STATEMENT_SEQ.set(session_id, seq);
   const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
-  list.push({ text: message, seq, ...(at !== undefined && Number.isFinite(at) ? { at } : {}) });
+  list.push({ text: message, seq, ...(at !== undefined && Number.isFinite(at) ? { at } : {}), ...(turn_id !== undefined ? { turn_id } : {}) });
   // Keep the OLDEST — see the note above; the tail still holds the newest.
   while (
     list.length > UNFOLDED_MESSAGE_LIMIT
@@ -1609,9 +1736,14 @@ export const appendUnfoldedUserMessage = (
  *  oldest first: the un-folded statements less those their own turn acted on. Named pending and explained nowhere, a
  *  morning's "Please add a task …", made, stayed on it for days: the evening's close made the task a second time, a
  *  session a day-old reply had asked to move was moved again, and a milestone already kept was offered again (D-342 §36,
- *  §40 live). The fold still reads them all ({@link peekUnfoldedUserMessages}). */
+ *  §40 live). 2026-12-25 (D-347 §19) — and the fold, as its `pending_user_statements`. */
 export const peekOpenUserMessages = (session_id: string): readonly string[] =>
-  (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on !== true).map((e) => e.text);
+  peekOpenUserStatements(session_id).map((e) => e.text);
+/** 2026-12-25 (D-347 §20) — the same, each with its own turn, for a fold to read the answer that turn gave. */
+export type OpenStatement = Pick<PendingStatement, 'text' | 'turn_id'>;
+export const peekOpenUserStatements = (session_id: string): readonly OpenStatement[] =>
+  (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on !== true)
+    .map((e) => ({ text: e.text, ...(e.turn_id !== undefined ? { turn_id: e.turn_id } : {}) }));
 /** 2026-12-06 (D-343 §10.41) — those their own turn acted on, for the main packet's `acted_on_user_statements`: what the
  *  owner said there still holds (a fact, a wish), and what they asked was done or put to them. */
 export const peekActedOnUserMessages = (session_id: string): readonly string[] =>
@@ -1620,7 +1752,8 @@ export const peekActedOnUserMessages = (session_id: string): readonly string[] =
  *  turn that acted on it and the writes it made ({@link ActedOnAction}), for the main packet to say what was done. */
 export const peekActedOnUserStatements = (session_id: string): readonly ActedOnStatement[] =>
   (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on === true)
-    .map((e) => ({ text: e.text, ...(e.turn_id !== undefined ? { turn_id: e.turn_id } : {}), actions: e.actions ?? [] }));
+    .map((e) => ({ text: e.text, ...(e.at !== undefined ? { at: e.at } : {}), ...(e.turn_id !== undefined ? { turn_id: e.turn_id } : {}),
+      actions: e.actions ?? [] }));
 /** 2026-12-06 (D-343 §10.41) — mark acted on the statement at `mark`, in the list's own numbering (a mark from before a
  *  rebuild names nothing; one a fold has taken is gone). Returns whether it marked one. §10.42: with the turn that acted
  *  and what it did, when given. */
@@ -1660,7 +1793,9 @@ export const peekUnfoldedUserMessages = (
  *  last statement appended (0 before any), and which numbering it was (`gen`: a rebuild after a restart numbers the list
  *  anew, {@link restoreUnfoldedUserMessages}). A close's first turn marks it just before its own statement joins
  *  (`OpenClosing.statements_from`), so the statements after the mark are the close's ({@link dropStatementsAfter}). */
-export interface StatementMark { readonly gen: number; readonly seq: number }
+export interface StatementMark { readonly gen: number; readonly seq: number;
+  /** 2026-12-25 (D-347 §18) — when a close's first turn took it: what the close looked up came after. */
+  readonly at?: number }
 export const statementMark = (session_id: string): StatementMark =>
   ({ gen: SESSION_STATEMENT_GEN.get(session_id) ?? 0, seq: SESSION_STATEMENT_SEQ.get(session_id) ?? 0 });
 
@@ -1668,15 +1803,23 @@ export const statementMark = (session_id: string): StatementMark =>
  *  notice and the answers to its questions. The year's "Your day" kept its first eight evenings' replies waiting all year
  *  (no fold of it was ever stored), and its 48th evening recorded five of those days again. A mark from before the list
  *  was rebuilt takes nothing: its ordinals name other statements now. Returns how many it took and how many are left.
- *  A list left empty goes with its counters, as a fold's clear does (bounded as the lists are). */
-export const dropStatementsAfter = (session_id: string, mark: StatementMark): { readonly dropped: number; readonly left: number } => {
+ *  A list left empty goes with its counters, as a fold's clear does (bounded as the lists are). 2026-12-24 (D-347 §18) —
+ *  returns what it took, oldest first, not only how many: it is read once more before it goes (`chat-recorded-day.ts`). */
+export const dropStatementsAfter = (session_id: string, mark: StatementMark): TakenStatements => {
   const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
-  if ((SESSION_STATEMENT_GEN.get(session_id) ?? 0) !== mark.gen) return { dropped: 0, left: list.length };
-  const keep = list.filter((e) => e.seq <= mark.seq);
-  if (keep.length === list.length) return { dropped: 0, left: list.length };
+  if ((SESSION_STATEMENT_GEN.get(session_id) ?? 0) !== mark.gen) return { taken: [], left: list.length };
+  return takeStatements(session_id, list, (e) => e.seq > mark.seq);
+};
+/** A statement of the owner's, and when they said it, if it is known. */
+export type SaidStatement = Pick<PendingStatement, 'text' | 'at'>;
+/** What a close's record took off the waiting list, oldest first, and how many it left. */
+export interface TakenStatements { readonly taken: readonly SaidStatement[]; readonly left: number }
+const takeStatements = (session_id: string, list: readonly PendingStatement[], takes: (entry: PendingStatement) => boolean): TakenStatements => {
+  const keep = list.filter((e) => !takes(e));
+  if (keep.length === list.length) return { taken: [], left: list.length };
   if (keep.length === 0) clearUnfoldedUserMessages(session_id);
   else SESSION_UNFOLDED_MESSAGES.set(session_id, keep);
-  return { dropped: list.length - keep.length, left: keep.length };
+  return { taken: list.filter(takes).map(({ text, at }) => ({ text, ...(at !== undefined ? { at } : {}) })), left: keep.length };
 };
 
 /** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — take off the list what was said before
@@ -1685,16 +1828,15 @@ export const dropStatementsAfter = (session_id: string, mark: StatementMark): { 
  *  runs of the D-342 §36 season, Thursday morning's move rode as pending into every later evening; where it had been made,
  *  later evenings made it again, and where it never had been, they moved Friday's session twice and, on Monday,
  *  Thursday's session four days after its day. Replayed (Qwen) with the request off the list: 0 of 16, from 8 of 16. A
- *  statement with no time stays. Returns how many it took and how many are left; a list left empty goes with its
+ *  statement with no time stays. Returns what it took and how many are left; a list left empty goes with its
  *  counters, as {@link dropStatementsAfter}'s does. */
-export const dropStatementsSaidBefore = (session_id: string, until: number): { readonly dropped: number; readonly left: number } => {
-  const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
-  const keep = list.filter((e) => e.at === undefined || e.at >= until);
-  if (keep.length === list.length) return { dropped: 0, left: list.length };
-  if (keep.length === 0) clearUnfoldedUserMessages(session_id);
-  else SESSION_UNFOLDED_MESSAGES.set(session_id, keep);
-  return { dropped: list.length - keep.length, left: keep.length };
-};
+export const dropStatementsSaidBefore = (session_id: string, until: number): TakenStatements =>
+  takeStatements(session_id, SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [], (e) => e.at !== undefined && e.at < until);
+
+/** 2026-12-25 (D-347 §19) — take off the list the messages acted on that `which` names, once a note is saved: those that
+ *  tell a day are read as a day's words, not with it (`tellsADay`). */
+export const dropActedOnStatements = (session_id: string, which: (statement: Pick<ActedOnStatement, 'actions'>) => boolean): TakenStatements =>
+  takeStatements(session_id, SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [], (e) => e.acted_on === true && which({ actions: e.actions ?? [] }));
 
 /** How many user turns the OLDEST unclassified statement has been waiting, or 0
  *  when the pen is empty. (A diagnostic since the deadline was lifted; nothing
@@ -1751,6 +1893,9 @@ export const clearUnfoldedUserMessages = (session_id: string): void => {
 const unpromotedFigures = (text: string, carried: string): readonly string[] =>
   [...new Set(text.match(/\b\d{3,}\b/g) ?? [])].filter((v) => !carried.includes(v));
 
+/** How many notes try to read what else a message acted on says (D-347 §19), as a recorded day's words (`TURNS_MAX`). */
+export const ACTED_ON_READS_MAX = 3;
+
 /** Clear the backlog of everything the fold DEMONSTRABLY carried, and keep what
  *  it did not.
  *
@@ -1770,10 +1915,17 @@ const unpromotedFigures = (text: string, carried: string): readonly string[] =>
  *  ⚠ RETAINED STATEMENTS ARE RE-OFFERED to the next fold, which is the recovery:
  *  a fold that failed to promote gets another chance rather than one attempt.
  *  Bounded by the existing 12-entry / 4 KB cap and the per-server LRU, so an
- *  entry that is never promoted still cannot accumulate without limit. */
+ *  entry that is never promoted still cannot accumulate without limit.
+ *
+ *  2026-12-25 (D-347 §19) — one its own turn acted on goes by whether it was read
+ *  (`actedOnRead`), not by its figures: what it asked for is left out of the note on
+ *  purpose, and "Add a task to pay the plumber 274.50" would wait for good. Not read,
+ *  it stays for the next note, {@link ACTED_ON_READS_MAX} notes at most: a list filled
+ *  with such messages takes no new one. */
 export const clearIngestedUserMessages = (
   session_id: string,
   brief: RollingBrief,
+  actedOnRead: boolean,
 ): { cleared: number; retained: readonly string[] } => {
   const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
   if (list.length === 0) {
@@ -1784,7 +1936,12 @@ export const clearIngestedUserMessages = (
   //   `findings` is carried just as durably, and treating that as unpromoted
   //   would retain a statement the brief already holds.
   const carried = JSON.stringify(brief);
-  const keep = list.filter((e) => unpromotedFigures(e.text, carried).length > 0);
+  const keep = list.filter((e) => {
+    if (e.acted_on !== true) return unpromotedFigures(e.text, carried).length > 0;
+    if (actedOnRead) return false;
+    e.unread = (e.unread ?? 0) + 1;
+    return e.unread < ACTED_ON_READS_MAX;
+  });
   if (keep.length === 0) {
     SESSION_UNFOLDED_MESSAGES.delete(session_id);
     SESSION_STATEMENT_SEQ.delete(session_id);
@@ -1810,18 +1967,23 @@ export const statementsRestoreNeeded = (session_id: string): boolean =>
  *  {@link appendUnfoldedUserMessage} does. No fold recorded and a brief held means
  *  which messages it took is unknown, so the list starts empty, as before; no fold
  *  and no brief means none was ever taken. Nothing is copied anywhere: the messages
- *  are the conversation's own rows. Returns how many it holds. */
+ *  are the conversation's own rows. Returns how many it holds.
+ *  2026-12-24 (D-347 §18) — one said on a day since recorded (`day_recorded`) comes back only when nothing took it yet: an
+ *  evening leaves its day's figures out of the note on purpose, so "the brief does not carry it" is no sign of a loss, and
+ *  weeks of "Paid the plumber 274.50" would come back as still open. 2026-12-25 (D-347 §19) — so does one
+ *  that was acted on: it counts as taken only once a note read what else it says, and what it asked for is left out. */
 export const restoreUnfoldedUserMessages = (
   session_id: string,
   saved: ReadonlyArray<{ readonly text: string; readonly ts: number; readonly acted_on?: true; readonly turn_id?: string;
-    readonly actions?: readonly ActedOnAction[] }>,
+    readonly actions?: readonly ActedOnAction[]; readonly day_recorded?: true }>,
   folded_at: number | null,
   brief: RollingBrief | null,
 ): number => {
   const carried = brief === null ? '' : JSON.stringify(brief);
   const waiting = folded_at === null && brief !== null ? [] : saved
     .filter((m) => m.text.trim().length > 0)
-    .filter((m) => folded_at === null || m.ts > folded_at || unpromotedFigures(m.text, carried).length > 0)
+    .filter((m) => folded_at === null || m.ts > folded_at
+      || (m.day_recorded !== true && m.acted_on !== true && unpromotedFigures(m.text, carried).length > 0))
     .slice().sort((a, b) => a.ts - b.ts);
   const list: PendingStatement[] = [];
   let bytes = 0;
@@ -1830,9 +1992,10 @@ export const restoreUnfoldedUserMessages = (
     // 2026-12-06 (D-343 §10.41) — one its own turn acted on stays so after a restart, read from the saved conversation;
     //   §10.42: with that turn and what it did, read from the calls saved with its answer.
     // 2026-12-11 (D-343 §10.47) — with when it was said, so an evening close's record takes it after a restart too.
+    // 2026-12-25 (D-347 §20) — with its own turn, acted on or not.
     list.push({ text: m.text, seq: list.length + 1, ...(Number.isFinite(m.ts) ? { at: m.ts } : {}),
-      ...(m.acted_on === true ? { acted_on: true as const,
-      ...(m.turn_id !== undefined ? { turn_id: m.turn_id } : {}), ...(m.actions !== undefined ? { actions: m.actions } : {}) } : {}) });
+      ...(m.turn_id !== undefined ? { turn_id: m.turn_id } : {}),
+      ...(m.acted_on === true ? { acted_on: true as const, ...(m.actions !== undefined ? { actions: m.actions } : {}) } : {}) });
     bytes += m.text.length;
   }
   if (list.length > 0) {

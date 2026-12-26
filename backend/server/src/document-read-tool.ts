@@ -11,7 +11,7 @@ import { DOCUMENT_READER_OPS, documentReadRecipe, documentReaderTakes, isDocumen
 export { documentReadRecipe } from './document-read-recipe.js';
 import { executeResponseAuditRunId, stampExecuteResponseAuditRun, type ExecuteResponse } from './types.js';
 import { isWatchedFolderCollection, parseWatchedFileRecordId } from './collections/file/watched-folder-collection.js';
-import { sourceCitation, sourceCitationHint } from './chat-source-citations.js';
+import { documentSourceGuidance, sourceCitation, sourceCitationHint } from './chat-source-citations.js';
 import { watchedFileSelection } from './folder-file-attachments.js';
 import { documentIndexAuthority, type DocumentIndexEntry, type DocumentSearchIndex } from './storage/document-search-index.js';
 import { MAX_DOCUMENT_TEXT_BYTES as MAX_TEXT_BYTES, decodeDocumentText, documentMediaType, isPlainDocumentText } from './document-text.js';
@@ -149,9 +149,9 @@ const createConnectedPdfReader = (deps: DocumentReadDeps) => {
           body: page?.body ?? '', offset, next_offset: page?.next_offset ?? null,
           ...physicalPdfPages(converter, read.text, offset, page),
           text_incomplete: !page || page.next_offset !== null, extraction_complete: false,
-          ...(citation ? sourceCitationHint(citation) : {}),
+          ...(citation ? sourceCitationHint(citation, ctx.channel) : {}),
           warnings: ['PDF text extraction may omit images, tables, annotations or layout.'],
-          hint: read.text.trim() ? 'Use the returned source_ref as a Markdown link. Continue with next_offset and read_version when needed.'
+          hint: read.text.trim() ? `${documentSourceGuidance(ctx.channel)} Continue with next_offset and read_version when needed.`
             : 'The reader found no usable text. Try a reader with OCR support for scanned pages.',
         } };
       };
@@ -357,7 +357,7 @@ export const createDocumentReadHandler = (deps: DocumentReadDeps): Tier1Handler 
         converter: converter ?? 'text', cached: cached !== undefined, body: page?.body ?? '', offset,
         next_offset: page?.next_offset ?? null,
         ...pdfPages,
-        ...(citation ? sourceCitationHint(citation) : {}),
+        ...(citation ? sourceCitationHint(citation, ctx.channel) : {}),
         text_incomplete: page === null || page.next_offset !== null,
         extraction_complete: direct && text.trim().length > 0,
         ...(searchIndexUnavailable ? { search_index_unavailable: true } : {}),
@@ -366,7 +366,7 @@ export const createDocumentReadHandler = (deps: DocumentReadDeps): Tier1Handler 
             + (pdfPages ? '' : ' No page or sheet locations are asserted by this reader.')]),
           ...(searchIndexUnavailable ? ['The search index is unavailable. This reading is usable, but its text may not be saved for later searches.'] : []),
         ],
-        hint: text.trim() ? 'Continue using next_offset and this read_version, keeping the same converter. Cite the returned source_ref as a Markdown link, keeping content_hash as the version reference. Reading all extracted text does not prove complete extraction. Keep conclusions that depend on missing content provisional.'
+        hint: text.trim() ? `Continue using next_offset and this read_version, keeping the same converter. ${documentSourceGuidance(ctx.channel)} Reading all extracted text does not prove complete extraction. Keep conclusions that depend on missing content provisional.`
           : converter === 'tesseract' ? 'Local OCR recovered no readable text. The image may still contain text.'
             : 'No usable text was extracted. Try Docling for OCR, or ask for a readable copy. Do not infer that the attachment contains no requirements.',
       } };

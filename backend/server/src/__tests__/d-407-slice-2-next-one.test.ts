@@ -13,11 +13,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { occasionTimeOn, occasionWaitingForNext, type AssetRule, type ExecutionSource, type OccasionInput, type SituationItem } from '@recued/contracts';
 
+import { makeYoursHandlers } from '../situations/yours-handler.js';
 import { buildChatTier1Handlers, checkWorkUpdate, type ChatOccasions, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
 import type { NotificationSendArgs } from '../notification-handler.js';
 import { createAssetOccurrenceService } from '../situations/asset-occurrence-service.js';
 import { createSituationAccess } from '../situations/access.js';
-import { situationItemForModel } from '../situations/model-projection.js';
+import { markPrivateSituationItems, NEXT_NOT_SET_TEXT, situationItemForModel } from '../situations/model-projection.js';
 import { createSituationQuery } from '../situations/query.js';
 import { createScheduledSituations } from '../situations/scheduled-situations.js';
 import { buildSituationSources, OCCASION_NEXT_KIND } from '../situations/sources.js';
@@ -105,6 +106,42 @@ const yours = (zone = 'UTC') => {
 };
 
 describe('D-407 slice 2 — "When is the next one?" answered through Yours', () => {
+  it('a reminder edit preserves a concurrent reschedule, rejects obsolete rules and cannot revive a deletion', async () => {
+    const f = yours();
+    const old = f.history.saveOccasion(doctor({ private: false, time: '11:00', time_zone: 'UTC', alert_minutes: 30 }), NOW);
+    const id = old.id;
+    const api = makeYoursHandlers(f.service)!.handlers;
+    const client = { instance_id: 'test', client_kind: 'webclient' } as never;
+    const view = (await f.service.snapshot({ occasion_id: id })).occasion_context![id]!;
+    const mute = { action: 'occasion.mute' as const, id, rule_id: 'date', expected_rule: view.rules.date!, muted: true };
+    // Same millisecond. A timestamp alone would let the old page overwrite this update.
+    const newer = f.history.saveOccasion({ ...old, private: true, alert_minutes: 120, month_day: '01-21', source_next_on: '2027-01-21' }, NOW);
+    await expect(api['yours.change']({ action: 'occasion.save', occasion: old }, client)).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(f.service.command({ action: 'occasion.save', occasion: old, expected_revision: view.revision }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(f.service.command({ action: 'occasion.delete', id, expected_revision: view.revision }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await api['yours.change'](mute, client);
+    expect(f.history.occasion(id)).toEqual({ ...newer, rules: [{ ...newer.rules[0], muted: true, pinned: true }] });
+    await expect(f.service.command({ ...mute, muted: false }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    const current = (await f.service.snapshot({ occasion_id: id })).occasion_context![id]!;
+    await f.service.command({ action: 'occasion.delete', id, expected_revision: current.revision }, owner);
+    await expect(f.service.command(mute, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(f.service.command({ action: 'occasion.save', occasion: old, expected_revision: current.revision }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.history.occasion(id)).toBeNull();
+  });
+
+  it('answers only the displayed cycle and keeps the safety confirmation on a reminder change', async () => {
+    const f = yours();
+    const { id } = f.history.saveOccasion(doctor({ rules: [{ ...onTheDay, consequence: 'floor' }] }), NOW);
+    const rule = (await f.service.snapshot({})).occasion_context![id]!.rules.date!;
+    const mute = { action: 'occasion.mute' as const, id, rule_id: 'date', muted: true, expected_rule: rule };
+    await expect(f.service.command(mute, owner)).rejects.toThrow(/Confirm stopping/u);
+    await f.service.command({ ...mute, confirm_floor_mute: true }, owner);
+    const answer = { action: 'occasion.next' as const, id, expected_last_on: '2026-11-17', on: '2027-01-22' };
+    await f.service.command(answer, owner);
+    await expect(f.service.command({ ...answer, on: null }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.history.occasion(id)).toMatchObject({ after_each: true, source_next_on: '2027-01-22', rules: [{ muted: true }] });
+  });
+
   it('the snapshot says this server asks it; a date sets the next one; "No next one" ends it, keeping its last date', async () => {
     const f = yours();
     const { id } = await f.service.command({ action: 'occasion.save', occasion: doctor() }, owner);
@@ -195,12 +232,31 @@ describe('D-407 slice 2 — where the question is asked', () => {
     const f = day();
     const hidden = f.history.saveOccasion(doctor(), NOW - 1000);
     f.history.saveOccasion(doctor({ title: 'Haircut with Sam', private: false }), NOW - 1000);
-    expect(await f.agenda()).toEqual(['All day · Reminder in Yours\nAll day · When is the next one? · Haircut with Sam']);
+    // 2026-12-24 — the question itself is on no day: "All day" before it read as the visit being today.
+    expect(await f.agenda()).toEqual(['All day · Reminder in Yours\nWhen is the next one? · Haircut with Sam']);
     const items: SituationItem[] = (await f.query({ time: { from: NOW, to: NOW + 86_400_000 } }, ownerRead)).clusters.flatMap(cluster => cluster.items);
     const copies = items.map(item => situationItemForModel(item, undefined, { zone: 'UTC', isPrivate: (one) => f.service.isPrivateItem(one) }));
     expect(copies.map(copy => [copy.kind, copy.what.value, copy.private ?? false])).toEqual(expect.arrayContaining([
       [OCCASION_NEXT_KIND, 'When is the next one? · Dr. Lee', true], [OCCASION_NEXT_KIND, 'When is the next one? · Haircut with Sam', false]]));
     expect(copies.find(copy => copy.what.value?.includes('Dr. Lee'))!.ref).toEqual({ collection: 'occasion', id: hidden.id, field: 'next' });
+  });
+
+  it('2026-12-24 — a model reads it with no date: a question, and nothing on the day it is asked', async () => {
+    const f = day();
+    f.history.saveOccasion(doctor(), NOW - 1000);
+    f.history.saveOccasion(doctor({ title: 'Dentist', source_next_on: '2026-11-19', month_day: '11-19' }), NOW - 1000);
+    const read = await f.query({ time: { from: NOW, to: NOW + 86_400_000 } }, ownerRead);
+    const items: SituationItem[] = read.clusters.flatMap(cluster => cluster.items);
+    const asked = items.find(item => item.kind === OCCASION_NEXT_KIND)!; const visit = items.find(item => item.what.value === 'Dentist')!;
+    // In the store's own read it has the day it is asked on, which the Agenda and a recipe go by.
+    expect([asked.when.value !== null, asked.when_day]).toEqual([true, '2026-11-19']);
+    const copy = situationItemForModel(asked, undefined, { zone: 'UTC' });
+    expect([copy.when.value, copy.when.verdict, copy.when_text, 'when_day' in copy]).toEqual([null, 'unknown', NEXT_NOT_SET_TEXT, false]);
+    // Without a clock (an app over MCP) it says so too, and a visit that has its day keeps it.
+    expect(situationItemForModel(asked).when_text).toBe(NEXT_NOT_SET_TEXT);
+    expect(situationItemForModel(visit, undefined, { zone: 'UTC' })).toMatchObject({ when_text: 'Thursday 2026-11-19, all day', when_day: '2026-11-19' });
+    const app = markPrivateSituationItems(read, () => false).clusters.flatMap(cluster => cluster.items);
+    expect(app.filter(item => item.when_text !== undefined).map(item => [item.kind, item.when_text, item.when_day])).toEqual([[OCCASION_NEXT_KIND, NEXT_NOT_SET_TEXT, '2026-11-19']]);
   });
 });
 

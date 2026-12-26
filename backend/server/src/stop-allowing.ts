@@ -4,7 +4,8 @@
  *  A caller is the owner's chats or one AI app (its contract). What it ends, for that caller and that
  *  recipe:
  *  - its pre-approvals, every version, and a live one-run row (`trigger_preapprovals`, F2);
- *  - its site passes for the recipe (D-335 slice F);
+ *  - its site passes for the recipe (D-335 slice F), and its passes for sign-in codes, which are for whichever
+ *    recipe types them (D-423 P3b);
  *  - its session grants pinned to the recipe, "Allow in this chat" among them (D-177);
  *  - its delegation rules and quality delegations pinned to the recipe (D-177 N.13, D-202);
  *  - its write rules that name the recipe (D-329: the recipe a schedule runs).
@@ -45,8 +46,9 @@ export interface StopAllowingDeps {
 }
 
 
-/** Who asked for it: the owner (in the app, a chat, or a run's result) or the AI app itself. */
-export type StopAllowingBy = 'owner_app' | 'owner_chat' | 'run_result' | 'ai_app';
+/** Who asked for it: the owner (in the app, a chat, or a run's result; by "Ask me again" after an update; by turning the
+ *  recipe off for that contract) or the AI app itself. */
+export type StopAllowingBy = 'owner_app' | 'owner_chat' | 'run_result' | 'after_update' | 'recipe_off' | 'ai_app';
 
 /** Whether a principal as a pass or a write rule names it is this caller. */
 const isCaller = (principal: WriteRulePrincipal, caller: PreapprovalCaller): boolean =>
@@ -80,7 +82,7 @@ export const stopAllowing = (
   }
   let site_passes = 0;
   for (const pass of deps.browserPasses?.listPasses(now) ?? []) {
-    if (pass.key.recipe !== recipe_id || !isCaller(pass.key.principal, caller)) continue;
+    if ((pass.key.recipe !== recipe_id && pass.key.code_from === undefined) || !isCaller(pass.key.principal, caller)) continue;
     deps.browserPasses!.revoke(pass.pass_id, now);
     site_passes += 1;
   }

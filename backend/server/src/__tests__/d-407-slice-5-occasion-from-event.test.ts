@@ -30,7 +30,7 @@ import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js'
 import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
 
-import { createOccasionCalendarSync, occasionEventFields, occasionOwningEvent, occasionOwningInvite, openBookingsByInvite,
+import { createOccasionCalendarSync, occasionEventFacts, occasionEventFields, occasionOwningEvent, occasionOwningInvite, openBookingsByInvite,
   type OccasionEventFields, type StoredEvent } from '../situations/occasion-calendar-sync.js';
 import { createOccasionEventAdoption } from '../situations/occasion-event-adoption.js';
 import { canonicalizeGraphEvent } from '../collections/calendar/graph-provider.js';
@@ -83,6 +83,7 @@ const world = () => {
       async remove(_slug, source_id) { calls.push({ op: 'remove', source_id }); events.delete(source_id); },
       stored: (_slug, source_id) => stored(source_id),
       async gone(_slug, _calendar, source_id) { asked.push(source_id); return !events.has(source_id); },
+      noAlert: () => null,
     } });
   const adoption = createOccasionEventAdoption({ db, history, timeZone: () => 'UTC', now: () => current,
     event: (slug, source_id) => { const event = slug === SLUG ? events.get(source_id) : undefined; return event ? { event, calendar_name: event.calendar_name ?? slug } : undefined; },
@@ -290,6 +291,23 @@ const yours = (tick = true) => {
 };
 
 describe('D-407 slice 5 — the tick, as the owner\'s Yours commands', () => {
+  it('a linked appointment owns its time until a reviewed edit explicitly separates the schedule', async () => {
+    const service = yours();
+    const { id } = await service.command({ action: 'occasion.adopt_event', slug: SLUG, source_id: 'invite-1', private: true }, owner);
+    const view = await service.snapshot({ occasion_id: id! });
+    const context = view.occasion_context![id!]!;
+    expect(context.event).toEqual({ slug: SLUG, source_id: 'invite-1', adopted: true });
+    const save = { action: 'occasion.save' as const, occasion: { ...view.occasions[0]!, time: '15:00' }, expected_revision: context.revision };
+    await expect(service.command(save, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect((await service.snapshot({})).occasions[0]).toEqual(view.occasions[0]);
+    await expect(service.command({ ...save, detach_event: true, occasion: { ...save.occasion, time: '25:00' } }, owner)).rejects.toThrow();
+    expect((await service.snapshot({})).occasion_context![id!]!.event).toEqual(context.event);
+    await service.command({ ...save, detach_event: true }, owner);
+    const separate = await service.snapshot({ occasion_id: id! });
+    expect(separate.occasions[0]?.time).toBe('15:00');
+    expect(separate.occasion_context![id!]!.event).toBeUndefined();
+  });
+
   it('adopt and release say what became of the occasion and of the event; an older server refuses them', async () => {
     const service = yours();
     const made = await service.command({ action: 'occasion.adopt_event', slug: SLUG, source_id: 'invite-1', private: true }, owner);
@@ -332,6 +350,22 @@ describe('D-407 slice 5 — the event read carries the tick', () => {
     expect(await read(false)).not.toHaveProperty('occasion');
   });
 
+  it('2026-12-24: says of an event the occasion wrote whether the usual alert comes for it, and of one it only holds nothing', async () => {
+    const f = world(), facts = occasionEventFacts(f.db, id => f.history.occasion(id));
+    f.adoption.adopt({ slug: SLUG, source_id: 'invite-1', private: true });
+    const { id } = f.history.saveOccasion(waiting({ title: 'Haircut', after_each: undefined, month_day: '12-14', source_next_on: '2026-12-14', time: '10:00',
+      time_zone: 'UTC', in_calendar: true, private: false }), at('07:00'));
+    await f.tick();
+    expect(f.calls.map(({ op }) => op)).toEqual(['create']);
+    const said = (source_id: string) => [facts.isPrivate(SLUG, source_id), facts.usualAlert(SLUG, source_id)];
+    expect(said('invite-1')).toEqual([true, undefined]);
+    expect(said('own-1')).toEqual([false, true]);
+    f.history.saveOccasion({ ...f.history.occasion(id)!, muted: true, private: true }, at('07:05'));
+    expect(said('own-1')).toEqual([true, false]);
+    expect(said('nobody’s')).toEqual([false, undefined]);
+    expect(facts.usualAlert('elsewhere', 'own-1')).toBeUndefined();
+  });
+
   // Source-level, as the composition root's other obligations are: each piece passes its own tests without the line
   // that wires it.
   it('is composed: the adoption beside the bond, the read, Yours, and the chat\'s marks', () => {
@@ -340,7 +374,10 @@ describe('D-407 slice 5 — the event read carries the tick', () => {
     expect(context).toMatch(/occasionEventAdoption = occasionCalendar && proactiveHistory \? createOccasionEventAdoption\(\{ db, history: proactiveHistory,/);
     expect(context).toMatch(/\.\.\.\(occasionEventAdoption \? \{ occasionEventAdoption \} : \{\}\),\n\s+inboundFileCollection,/);
     expect(context).toMatch(/\.\.\.\(occasionEventAdoption \? \{ occasionEventAdoption \} : \{\}\),\n\s+\.\.\.\(options\.bodyNumbers/);
-    expect(context).toMatch(/eventPrivate: \(\(\) => \{ const holder = occasionOwningEvent\(db\);/);
+    expect(context).toMatch(/occasionEvents = db && yours \? occasionEventFacts\(db, id => yours\.history\.occasion\(id\)\)/);
+    expect(context).toMatch(/occasionEvents \? \{ eventPrivate: occasionEvents\.isPrivate \}/);
+    // 2026-12-24 — and the alerts before events read the same.
+    expect(at('serve/start-post-listener-runtime.ts')).toMatch(/wireCalendarAlerts\(\{[^}]*\.\.\.\(occasionEvents \? \{ occasionEvents \} : \{\}\)/);
     expect(context).toMatch(/const bookings = openBookingsByInvite\(db,/);
     expect(at('serve/compose-listeners.ts')).toMatch(/calendarEventOccasion: \(slug: string, source_id: string\) =>\s+collection\.occasionEventAdoption!\.block\(slug, source_id\)/);
   });

@@ -57,6 +57,9 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   // D-410 slice 4a, part 2's last step — approving every ask of one kind lets each held write go ahead, and no held run
   // is approved until Resume (D-188, the owner's rulings of 2026-11-08). Its Deny is each card's, which stays open.
   ['ai_automation.asks.approve', true],
+  // D-348 — Do it approves the held change, including after an edit.
+  // The two refusals close the ask and stay available during a pause.
+  ['automation.arrival_suggestions.answer', (args) => args?.answer !== 'not_this_one' && args?.answer !== 'never'],
   // D-410 slice 9, part 2 — an op's proof reads a record at the vendor, through the pack's own read.
   ['collection.operation.proveTerms', true],
   // D-410 ruling 16, part 3 — a check of the owner's own is tested on evidence read at the vendor, or from mail.
@@ -64,8 +67,14 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   // D-410 part 5e — trying or keeping a price source runs the owner's recipe, which reads their accounts; taking one
   // away (`price_source: null`) runs nothing.
   ['ai_automation.price_source.try', true],
+  // D-419 — reading a goal's number once runs the owner's recipe.
+  ['goals.try_number', true],
   // D-410 part 5c, step 4a — what a booking app can book: a live read of the owner's account at the app.
   ['ai_automation.booking.types', true],
+  ['ai_automation.template.suggest', true],
+  ['ai_automation.case.offer', true],
+  ['ai_automation.case.change_reminder', true],
+  ['ai_automation.case.alternatives', true],
   ['ai_automation.price_source.set', (args) => args?.price_source !== null],
   // D-410 ruling 16, part 5c-3 — stopping a colleague's wait continues its run to the gate's refusal, and no held run
   // goes on until Resume, as the colleague sweep holds its own.
@@ -118,6 +127,7 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['storage.copies.keep_from', true],
   // D-413 slice 3 — moving a mailbox's start back starts reading it.
   ['collection.mail.history.set', true],
+  ['collection.mail.sent_mail.add', true],
   // Files: a remote record's bytes, cloud drives, a bucket's probe.
   ['data.file.read', isRemoteFileRecord],
   ['data.file.attachments.preview', isRemoteFileRecord],
@@ -134,6 +144,7 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['collection.connection.rotateCredentials', true],
   ['collection.connection.mcpPackPreview', true],
   ['collection.connection.mcpPackCommit', true],
+  ['collection.connection.mcpImportConnect', true],
   ['collection.connection.completeVendorOAuth', true],
   ['collection.connection.managedOAuth', true],
   ['collection.connection.reprobeEngagementCapabilities', true],
@@ -150,12 +161,14 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   // `runGatedCatalogOperation`; here the owner reads why in plain words).
   ['server.seller.synchronizeStripeEntitlements', true],
   ['server.seller.synchronizeProviderTiers', true],
+  ['server.seller.importProviderTiers', true],
   ['server.seller.issueManualCustomer', sendsClaimEmail],
   ['server.seller.reissueManualCustomerToken', sendsClaimEmail],
   // Messengers and notifications.
   ['chat.messenger.connect', true],
   ['notification.send', true],
   // A model provider.
+  ['collection.connection.aiAccount', true],
   ['server.probeLlmSource', true],
   ['recipe.modelComparison.run', true],
   ['chat.execution.draft_recipe', true],
@@ -185,6 +198,7 @@ export const PAUSE_OPEN_OUTSIDE: ReadonlyMap<string, string> = new Map<string, s
   // D-410 slice 4a — taking a case over is the owner saying the automation will not act in it (ruling 15).
   ['ai_automation.case.take_over', "taking a case over withdraws its asks, closing them on the owner's own channels"],
   // D-410 slice 12e, its fifth part — the owner saying a tenant's request is done (ruling 32), as the tenant's own does.
+  ['ai_automation.case.visit_cancelled', 'reporting a cancelled visit withdraws its pending notices'],
   ['ai_automation.case.done', "marking a tenant's request done withdraws its asks, closing them on the owner's own channels"],
   ['webhook.ingress.disable', 'switching an integration off removes its endpoint at the vendor'],
   ['webhook.ingress.retire', 'switching an integration off removes its endpoint at the vendor'],
@@ -222,6 +236,7 @@ export const PAUSE_OPEN_OUTSIDE: ReadonlyMap<string, string> = new Map<string, s
   ['packs.installBySlug', "Recued's own marketplace"],
   ['packs.resolveBySlug', "Recued's own marketplace"],
   ['recipe.installBySlug', "Recued's own marketplace"],
+  ['recipe.install_preview', "Recued's own marketplace"],
   ['packs.update.stage', "Recued's own marketplace"],
   ['packs.update.apply', "Recued's own marketplace"],
   ['passport.fetch', "Recued's own account"],

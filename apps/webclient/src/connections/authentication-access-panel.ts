@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import { isAuthenticationAccessPreview, isAuthenticationAccessVerification, authenticationAccessRecheckResults, authenticationIncidentScope,
   type AuthenticationAccessPreview, type AuthenticationAccessSelection, type AuthenticationAccessVerification,
   type AuthenticationAccessChoice, type AuthenticationAccessResult, type AuthenticationAccessSummaryEvidence } from '@recued/contracts';
@@ -17,7 +18,7 @@ export const matchesAuthenticationAccessTargets = (value: Pick<AuthenticationAcc
 export const appendAuthenticationAccessSummary = (doc: Document, parent: HTMLElement, value: AuthenticationAccessVerification, repair?: AccessRepairRenderer, targetId?: string): void => {
   const add = (tag: 'p' | 'h4', text: string, where = parent): HTMLElement => { const node = doc.createElement(tag); node.textContent = text; where.appendChild(node); return node; };
   const section = doc.createElement('div'); section.setAttribute('data-authentication-access-result', value.id); parent.appendChild(section);
-  add('p', value.status === 'checking' ? 'Access checks are running in the background.' : 'Access check finished: ' + new Date(value.finished_at!).toLocaleString() + '.', section);
+  add('p', value.status === 'checking' ? 'Access checks are running in the background.' : 'Access check finished: ' + formatClientDateTime(value.finished_at!) + '.', section);
   if (value.selection.kind === 'verification') add('p', 'This is a separate recheck of selected reads. Earlier results remain in history; they are not new proof of access.', section);
   for (const result of value.results) { appendAuthenticationAccessResult(doc, section, result); repair?.(section, value, result); }
   if (repair && value.results.some(r => authenticationAccessRepairLabel(value, r))) add('p', 'Review authentication opens current settings before any sign-in or change. An unconfirmed read may need a resource choice instead.', section);
@@ -161,7 +162,7 @@ export const createAuthenticationAccessPanel = (deps: { document: Document; call
         section.appendChild(article);
       }
       section.appendChild(node('p', 'No messages are sent, events edited, or workflows executed. Remote reads can refresh an expired OAuth token.'));
-      if (selection?.kind === 'verification') section.appendChild(node('p', selected.size + ' of ' + preview.targets.length + ' targets selected.'));
+      if (selection?.kind === 'verification') section.appendChild(node('p', selected.size + ' of ' + counted(preview.targets.length, 'target') + ' selected.'));
       if (error && attempt) section.appendChild(node('p', 'Retry keeps the same selected targets and resources. Choose Review again to change them.'));
       section.appendChild(button('Run checks', 'run', () => { void run(); }, busy || repairs.busy() || picker.active() || selection?.kind === 'verification' && !selected.size));
     }

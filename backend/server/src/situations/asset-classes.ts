@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { ASSET_SEARCH_TERMS, PURSUIT_CLASS_ID, assetSearchTerms, validateAssetClassPreset, type Asset, type AssetClassPreset, type AssetRule } from '@recued/contracts';
 import { reindexAssetTypeSearchTerms } from '../storage/work-entity-store.js';
@@ -15,8 +17,10 @@ const notice = (floor: boolean): AssetRule => ({ ...expiry('notice', 'Cancel or 
 const condition = (id: string, title: string, field: string, floor: boolean, notice = false): AssetRule => ({
   ...expiry(id, title, field, floor, [], notice), when: { kind: 'condition', field, certainty: 'conditional' },
 });
-const interval = (title: string, field: string, floor: boolean): AssetRule => ({ ...expiry('service', title, field, floor, [month(1)]),
-  when: { kind: 'interval', field, every: { amount: 12, unit: 'months' } } });
+/** A thing done again every so many months. A yearly one is announced a month before; a monthly one on its day, as a
+ *  month before is the day it was last done. */
+const interval = (title: string, field: string, floor: boolean, months = 12): AssetRule => ({
+  ...expiry('service', title, field, floor, months > 1 ? [month(1)] : []), when: { kind: 'interval', field, every: month(months) } });
 const preset = (id: string, name: string, dates: string[], rules: AssetRule[], patch: Partial<AssetClassPreset> = {}): AssetClassPreset => ({
   id, name, version: 1, origin: 'builtin', fields: { dates: Object.fromEntries(dates.map(field => [field, null])),
     readings: {}, observations: {}, settings: {} }, rules, audience: 'owner', retirement: 'part', ...patch,
@@ -40,7 +44,9 @@ export const STARTER_ASSET_CLASSES: readonly AssetClassPreset[] = [
     interval('Service', 'last_serviced_on', false), condition('recall', 'Check vehicle recall', 'open_recall', true)], { version: 2, audience: 'household', fields: { dates: { legal_check_on: null, last_serviced_on: null },
     readings: { odometer: null }, observations: { open_recall: null }, settings: {} } }),
   preset('boiler', 'Boiler', ['last_serviced_on'], [interval('Service boiler', 'last_serviced_on', true)], { audience: 'household' }),
-  preset('smoke_alarm', 'Smoke or CO alarm', ['last_tested_on'], [interval('Test alarm', 'last_tested_on', true), condition('battery', 'Replace alarm battery', 'battery_low', true)], { audience: 'household',
+  // v2 (2026-12-24) — a test every month, as fire services advise; v1 asked for one a year. An alarm already kept is
+  // offered it in Yours, and keeps its own until the owner accepts.
+  preset('smoke_alarm', 'Smoke or CO alarm', ['last_tested_on'], [interval('Test alarm', 'last_tested_on', true, 1), condition('battery', 'Replace alarm battery', 'battery_low', true)], { version: 2, audience: 'household',
     fields: { dates: { last_tested_on: null }, readings: { battery: null }, observations: { battery_low: null }, settings: {} } }),
   preset('warranty_purchase', 'Warranty-bearing purchase', ['warranty_ends_on'], [expiry('warranty', 'Warranty ends', 'warranty_ends_on', false, [month(1)], true)]),
   preset('home', 'Home', [], [condition('hazard', 'Check nearby hazard', 'fire_nearby', true, true)], { audience: 'household', fields: { dates: {}, readings: {}, observations: { fire_nearby: null }, settings: { hazard_radius_km: 5 } } }),
@@ -103,25 +109,53 @@ export const createAssetClassStore = (db: Database.Database) => {
       })();
     },
     list: (): AssetClassPreset[] => (db.prepare('SELECT value FROM asset_class_presets ORDER BY id').all() as { value: string }[]).map(row => JSON.parse(row.value)),
-    saveOwner(value: AssetClassPreset, create = false): void {
+    saveOwner(value: AssetClassPreset, create?: boolean, requestId?: string): void {
       if (value.origin !== 'owner') throw new Error('Save an owner copy to edit a pack class');
-      if (create) {
-        db.transaction(() => {
-          const preset = { ...value, version: 1 }; validateAssetClass(preset);
-          const result = db.prepare('INSERT INTO asset_class_presets(id,version,origin,value) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING')
-            .run(preset.id, preset.version, preset.origin, JSON.stringify(preset));
-          if (!result.changes) throw new Error('This class id already exists. Choose a different id or edit the existing class.');
-          reindexAssetTypeSearchTerms(db, preset.id);
-        })();
-        return;
+      if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/u.test(requestId))) {
+        throw new Error('Invalid class save request');
       }
-      const old = get(value.id);
-      if (old?.origin && old.origin !== 'owner') throw new Error('Choose a new id for your copy');
-      register({ ...value, version: (old?.version ?? 0) + 1 });
+      db.transaction(() => {
+        const old = get(value.id);
+        // The request id belongs to the submitted revision only. A replay cannot
+        // turn different content into an acknowledged write or advance the version.
+        if (requestId && old?.origin === 'owner' && requestId === old.owner_revision) {
+          const repeat = { ...value, version: create ? 1 : value.version + 1, owner_revision: requestId,
+            ...(create ? { owner_generation: requestId } : {}) };
+          if (!isDeepStrictEqual(JSON.parse(JSON.stringify(repeat)), old)) throw new Error('This class save has different details. Check the saved class.');
+          return;
+        }
+        if (create && old) throw new Error('This class id already exists. Choose a different id or edit the existing class.');
+        // Older callers omitted create for the first save. An explicit edit or
+        // a draft carrying an owner revision must never insert a missing row.
+        if (!old && (create === false || (!create && (value.owner_revision || requestId)))) {
+          throw new Error('This class was removed. Save a new copy to keep your changes.');
+        }
+        if (old && old.origin !== 'owner') throw new Error('Choose a new id for your copy');
+        if (old && (old.version !== value.version || old.owner_revision !== value.owner_revision || old.owner_generation !== value.owner_generation)) {
+          throw new Error('This class changed. Review its latest version before saving.');
+        }
+        const { owner_revision: _revision, owner_generation: _generation, ...details } = value;
+        const revision = requestId ?? (old?.owner_revision ? randomUUID() : undefined);
+        const generation = old ? old.owner_generation : requestId;
+        const preset = { ...details, version: (old?.version ?? 0) + 1,
+          ...(generation ? { owner_generation: generation } : {}), ...(revision ? { owner_revision: revision } : {}) };
+        if (old) { register(preset); return; }
+        validateAssetClass(preset);
+        db.prepare('INSERT INTO asset_class_presets(id,version,origin,value) VALUES(?,?,?,?)')
+          .run(preset.id, preset.version, preset.origin, JSON.stringify(preset));
+        reindexAssetTypeSearchTerms(db, preset.id);
+      }).immediate();
     },
-    deleteOwner(id: string): void {
-      if (get(id)?.origin !== 'owner') throw new Error('Only an owner class can be removed');
-      db.transaction(() => { db.prepare('DELETE FROM asset_class_presets WHERE id=?').run(id); reindexAssetTypeSearchTerms(db, id); })();
+    deleteOwner(id: string, expected?: { version: number; revision?: string }): void {
+      db.transaction(() => {
+        const current = get(id);
+        if (current?.origin !== 'owner') throw new Error('Only an owner class can be removed');
+        if (expected && (expected.version !== current.version || expected.revision !== current.owner_revision)) {
+          throw new Error('This class changed. Review its latest version before deleting it.');
+        }
+        db.prepare('DELETE FROM asset_class_presets WHERE id=?').run(id);
+        reindexAssetTypeSearchTerms(db, id);
+      }).immediate();
     },
   };
 };

@@ -129,6 +129,13 @@ export interface PolicyGateResult {
  *  deleted the retired matrix-baseline `scan` + per-step overlay-cell resolver args
  *  (slice 4 had left them unconsumed on the signature). The authoritative ACCESS gate
  *  (op-admission, Layer 1) fires per-call at the gateway, not in this pre-run walk. */
+/** Whether a recipe grant's entry is this recipe's own: a door's `<publisher>/<recipe>` or the owner's
+ *  `recipe.<publisher>/<recipe>`. */
+export const grantNamesRecipe = (entry: string, recipeId: string): boolean => {
+  const slash = entry.indexOf('/');
+  return slash > 0 && entry.slice(slash + 1) === recipeId;
+};
+
 /** D-232 § 20.19 — is this recipe one the door was GRANTED, such that its own
  *  steps ride the grant? The three enforcement layers (pre-run static walk,
  *  per-call preflight probe, nested carrier run) must answer this identically or
@@ -159,10 +166,7 @@ export const grantingRecipeEntry = (
    *  kills an outstanding approval; a yes/no cannot answer it. */
   ownerRecipeGrantEntry?: () => string | undefined,
 ): string | undefined => {
-  const fromSnapshot = contractSnapshot?.allowed_tools.find((entry) => {
-    const slash = entry.indexOf('/');
-    return slash > 0 && entry.slice(slash + 1) === recipeId;
-  });
+  const fromSnapshot = contractSnapshot?.allowed_tools.find((entry) => grantNamesRecipe(entry, recipeId));
   if (fromSnapshot !== undefined) return fromSnapshot;
   // No snapshot ⇒ not a door. `gateRecipeAgainstPolicy` throws when a
   // contract-bearing source arrives without one, so this branch is the owner or a

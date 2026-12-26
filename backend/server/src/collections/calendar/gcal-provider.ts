@@ -18,7 +18,9 @@ import { managedOAuthFetcherFor, type ManagedOAuthConsumers } from '../../manage
  *  surface as HTTP 410 Gone — the adapter drops the cached token and
  *  lists the whole window again in the same tick. That listing reports no
  *  deletion, so a row in the window it does not hold is removed
- *  (`CalendarSnapshot`).
+ *  (`CalendarSnapshot`). The window is listed again once a week too: a
+ *  token tells of changed events only, and an unchanged one comes into the
+ *  window as the days pass (`windowMoveMs`).
  *
  *  Recurrence expansion is server-side (`singleEvents=true`); every
  *  emitted instance carries the raw RRULE via `recurrence_rule` and
@@ -43,7 +45,7 @@ import {
   readProviderStringContinuation,
 } from '../../provider-pagination-guard.js';
 
-import { calendarSyncFailureOf, listedWindow } from './provider.js';
+import { calendarSyncFailureOf, listedWindow, windowMoveMs } from './provider.js';
 import type {
   CalendarProvider,
   CalendarProviderHealth,
@@ -82,6 +84,7 @@ import {
   type ProviderPollScheduler,
   type ProviderPollStop,
 } from '../draining-interval.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -266,11 +269,12 @@ const pickConferenceUrl = (event: GcalEvent): string | undefined => {
   return entry?.uri;
 };
 
+/** Its own alerts; `[]` when it has none and does not take its calendar's default either (2026-12-24), undefined when it does. */
 const mapReminders = (
   event: GcalEvent,
 ): CanonicalEvent['reminders'] | undefined => {
   const overrides = event.reminders?.overrides ?? [];
-  if (overrides.length === 0) return undefined;
+  if (overrides.length === 0) return event.reminders?.useDefault === false ? [] : undefined;
   const out: Array<{ method: 'popup' | 'email'; minutes: number }> = [];
   for (const o of overrides) {
     const m = o.method === 'email' ? 'email' : 'popup';
@@ -456,7 +460,7 @@ export const createGcalProvider = (
   const nowOf = (): number => opts.now?.() ?? Date.now();
 
   let lastSuccessfulSyncAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
   let accessToken = '';
   let pollStop: ProviderPollStop | null = null;
@@ -479,6 +483,14 @@ export const createGcalProvider = (
 
   const syncTokenKey = (calendarId: string): string =>
     `${keyPrefix('gcal', opts.config.account_slug)}.sync_token.${calendarIdKeySuffix(calendarId)}`;
+  /** When the listing that gave a calendar's sync token was made. Under the
+   *  token's own key, so removing a calendar's cursors removes it too. A
+   *  start's scan that keeps an older token leaves it: Google does not say
+   *  whether a token tells of a change past the window it was listed over. */
+  const listedAtKey = (calendarId: string): string => `${syncTokenKey(calendarId)}.listed_at`;
+  /** Due too when that is not on record: a token from before 2026-12-23. */
+  const windowMoved = async (calendarId: string, now: number): Promise<boolean> =>
+    !(now - Number(await opts.accountStore.get(listedAtKey(calendarId))) < windowMoveMs(opts.config.expansion_future_days));
 
   const ensureToken = async (force: boolean): Promise<string | undefined> => {
     if (opts.managedFetcher) return undefined;
@@ -496,7 +508,7 @@ export const createGcalProvider = (
   };
 
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, {
       err: err instanceof Error ? err.message : String(err),
     });
@@ -731,6 +743,7 @@ export const createGcalProvider = (
         && !(await opts.accountStore.get(syncTokenKey(cal.id)))) {
         throwIfStopped(signal);
         await opts.accountStore.set(syncTokenKey(cal.id), lastSyncToken);
+        await opts.accountStore.set(listedAtKey(cal.id), String(now));
       }
     }
     if (!aborted && failures.length > 0) {
@@ -759,8 +772,10 @@ export const createGcalProvider = (
       let syncToken: string | undefined =
         (await opts.accountStore.get(syncTokenKey(cal.id))) ?? undefined;
       // Up to two passes: the first with the cached token, the second
-      // without it after a 410 Gone. More than two would mean the full
-      // window scan itself 410'd, which is a gcal bug, not ours.
+      // without it after a 410 Gone, or once the window has moved. More
+      // than two would mean the full window scan itself 410'd, which is a
+      // gcal bug, not ours.
+      let moved = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         let pageToken: string | undefined;
         let lastSyncToken: string | undefined;
@@ -799,6 +814,13 @@ export const createGcalProvider = (
               await opts.accountStore.delete(syncTokenKey(cal.id));
               syncToken = undefined;
               retry = true;
+              break;
+            }
+            // The token has told every change, and the next poll lists again.
+            if (moved && !signal.aborted) {
+              markError(`gcal window listing failed calendar=${cal.id}`, err);
+              deliveryFailed = true;
+              clean = false;
               break;
             }
             throw err;
@@ -872,6 +894,13 @@ export const createGcalProvider = (
         if (!deliveryFailed && lastSyncToken) {
           throwIfStopped(signal);
           await opts.accountStore.set(syncTokenKey(cal.id), lastSyncToken);
+          if (listed) {
+            await opts.accountStore.set(listedAtKey(cal.id), String(now));
+          } else if (await windowMoved(cal.id, now)) {
+            moved = true;
+            syncToken = undefined;
+            continue;
+          }
         }
         break;
       }
@@ -1062,7 +1091,7 @@ export const createGcalProvider = (
       ...(canCancel ? { can_cancel_occurrence: true as const } : {}),
       ...(pollGuests?.length ? { poll_guest_emails: pollGuests } : {}), notify_attendees,
       edit_notice: current.privateCopy ? 'Changes are saved to this private event copy.'
-        : 'Changes are saved to this Google calendar.' + (notify_attendees ? ' Google is asked to notify existing guests.' : ''),
+        : 'Changes are saved to this Google calendar.' + (notify_attendees ? ' Google is asked to notify existing guests, unless only the alert changes.' : ''),
       notification_supported: Boolean(accountEmail) && writable && current.organizer?.self !== true,
       decline_without_reply: Boolean(accountEmail) && writable && isOutsideInvitation(current) };
   };
@@ -1163,7 +1192,7 @@ export const createGcalProvider = (
     health(): CalendarProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize,
         pending_series_expansions: 0,
       };

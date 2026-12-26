@@ -103,7 +103,7 @@ export const createPromptBulkControls=(options:{document:Document;call:PromptBul
       const visible=shown.filter(row=>row.bulk_control_available),outside=[...selected].filter(id=>!shown.some(row=>row.schedule_id===id)).length;
       const status=node('p',`${selected.size} selected${outside?' · '+outside+' outside this filter':''}`);status.setAttribute('role','status');section.append(status);
       const actions=node('div','');actions.dataset.promptScheduleActions='';section.append(actions);
-      const select=button(actions,options.selectionLabel?.(visible.length)??`Select all ${visible.length} matching prompts`,'all',()=>{for(const row of visible)selected.add(row.schedule_id);options.redraw('all');});select.disabled=options.busy()||!!review||!visible.length||!!storageError;
+      const select=button(actions,options.selectionLabel?.(visible.length)??(visible.length===1?'Select 1 matching prompt':`Select all ${visible.length} matching prompts`),'all',()=>{for(const row of visible)selected.add(row.schedule_id);options.redraw('all');});select.disabled=options.busy()||!!review||!visible.length||!!storageError;
       if(selected.size){const reset=button(actions,'Clear selection','clear',()=>{selected.clear();options.redraw('all');});reset.disabled=options.busy()||!!review;
         if(!review){button(actions,'Pause selected','pause',()=>begin('pause'));button(actions,'Pause until selected…','until',()=>begin('pause_until'));button(actions,'Resume selected','resume',()=>begin('resume'));}}
       if(storageError){const error=node('p',storageError);error.setAttribute('role','alert');section.append(error);

@@ -12,7 +12,12 @@
  *
  *  The sweep also ends what nobody answered: an ask past its time expires, and its run continues so the gate refuses
  *  the action, saying so. Who an answer is from is the caller's to prove (5c-2: the reply's own sender authentication);
- *  the store takes it only from one of the people named, never one the action is for, and only the first. */
+ *  the store takes it only from one of the people named, never one the action is for, and only the first.
+ *
+ *  A colleague who wrote back something other than an answer is no silence (the owner, 2026-12-25): the owner is told at
+ *  once, in the colleague's words, and the ask waits with no time limit until one of the two decides. */
+import type { NotificationMessage } from '@recued/notification';
+
 import type {
   OwnerCheckPersonAnswerOutcome,
   OwnerCheckPersonAsk,
@@ -35,10 +40,45 @@ export interface OwnerCheckPersonAnswersDeps {
   /** D-410 ruling 22, step 3a — told how a hold's ask ended (their answer, their silence, the owner's stop), once, to keep
    *  it as a decision of the chain it held. Never what continues the hold; best effort. */
   readonly decided?: (ask: OwnerCheckPersonAsk) => void;
+  /** 2026-12-25 — tell the owner what a colleague wrote back, opening Approvals. Best effort. Absent: only the wait
+   *  itself shows it. */
+  readonly tellOwner?: (notice: OwnerCheckPersonNotice) => unknown;
   readonly now?: () => number;
   /** How long an answered ask is left to its answer's own continuation before the sweep takes it up. */
   readonly retryAfterMs?: number;
 }
+
+/** A notice about a colleague's ask. */
+export interface OwnerCheckPersonNotice {
+  readonly ask_id: string;
+  readonly message: NotificationMessage;
+}
+
+/** What a colleague wrote, on one line and bounded, as the owner's notice quotes it. */
+const WROTE_BACK_MAX = 300;
+const quoted = (text: string): string => {
+  const line = text.replace(/\s+/gu, ' ').trim();
+  return line === '' ? '' : `“${line.length > WROTE_BACK_MAX ? `${line.slice(0, WROTE_BACK_MAX - 1)}…` : line}”`;
+};
+
+/** The owner's notice that a colleague wrote back something other than an answer: their words, what they were asked to
+ *  approve (without the op's own name, or the account), and what can happen now. ⛔ It never says they asked something:
+ *  "Approved, thanks" is no answer either. */
+export const colleagueWroteBackNotice = (
+  ask: Pick<OwnerCheckPersonAsk, 'from' | 'details' | 'unread_reply'>,
+): NotificationMessage => {
+  const rows = ask.details.flatMap((row) => (row.label === 'What' ? [row.value.split(':')[0]!.trim()]
+    : row.label === 'Account' ? [] : [`${row.label}: ${row.value}`]));
+  const words = quoted(ask.unread_reply?.text ?? '');
+  const they = ask.from.length > 1 ? 'one of the people you asked replies' : 'they reply';
+  return {
+    title: `${ask.unread_reply?.by ?? 'A colleague'} wrote back about an approval`,
+    text: `${words !== '' ? words : 'Recued found no words of their own in the reply: read it in your mailbox.'}\n\n`
+      + `${rows.length > 0 ? `They were asked to approve: ${rows.join(', ')}. ` : ''}It now waits with no time limit, until `
+      + `${they} with just Approve or Do not approve. If they asked you something, answer them yourself. On Approvals you can `
+      + 'remind them, or stop waiting.',
+  };
+};
 
 export interface OwnerCheckPersonAnswerResult {
   readonly outcome: OwnerCheckPersonAnswerOutcome;
@@ -59,9 +99,10 @@ export interface OwnerCheckPersonAnswers {
    *  longer waits (answered, lapsed, or stopped already). */
   cancel(ask_id: string): Promise<{ readonly cancelled: boolean; readonly continued?: PeerHoldResumeOutcome; readonly deferred?: string }>;
   /** A reply from an address the caller proved that named no answer (2026-12-05; it had been only logged): kept on the
-   *  ask while it is open, for the owner to see in Approvals, and for a test ask in the check's test too. False when
-   *  the ask is not open. */
-  unread(input: { readonly ask_id: string; readonly by: string; readonly text: string }): boolean;
+   *  ask while it is open, for the owner to see in Approvals, and for a test ask in the check's test too. One that holds
+   *  an action has no time limit from then on, and the owner is told what they wrote (2026-12-25); an `automatic` reply
+   *  (out of office) is only kept. False when nothing was. */
+  unread(input: { readonly ask_id: string; readonly by: string; readonly text: string; readonly automatic?: boolean }): boolean;
 }
 
 export const createOwnerCheckPersonAnswers = (deps: OwnerCheckPersonAnswersDeps): OwnerCheckPersonAnswers => {
@@ -96,10 +137,17 @@ export const createOwnerCheckPersonAnswers = (deps: OwnerCheckPersonAnswersDeps)
       return { cancelled: true, ...(await continueOnce(ask)) };
     },
     unread: (input) => {
-      if (!deps.store.noteUnreadReply(input.ask_id, { by: input.by, at: now(), text: input.text })) return false;
+      const automatic = input.automatic === true;
+      if (!deps.store.noteUnreadReply(input.ask_id, { by: input.by, at: now(), text: input.text }, { automatic })) return false;
       const ask = deps.store.get(input.ask_id);
       // A test ask's round is the check's test: it says whose reply could not be read.
-      if (ask?.kind === 'test') { try { deps.onTestAsk?.(ask); } catch { /* shown when the round next changes */ } }
+      if (ask?.kind === 'test') {
+        try { deps.onTestAsk?.(ask); } catch { /* shown when the round next changes */ }
+      } else if (ask !== undefined && !automatic && deps.tellOwner !== undefined) {
+        const tell = deps.tellOwner;
+        void (async () => { await tell({ ask_id: ask.ask_id, message: colleagueWroteBackNotice(ask) }); })()
+          .catch(() => { /* Approvals shows it all the same */ });
+      }
       return true;
     },
     answer: async (input) => {

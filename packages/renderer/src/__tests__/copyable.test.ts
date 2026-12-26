@@ -46,6 +46,6 @@ describe('renderCopyableBlock', () => {
   });
 
   it('renders null / undefined as an empty placeholder', () => {
-    expect(renderCopyableBlock(null)).toContain('No copyable data');
+    expect(renderCopyableBlock(null)).toContain('There is nothing to copy here.');
   });
 });

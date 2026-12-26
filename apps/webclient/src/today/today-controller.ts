@@ -19,13 +19,14 @@
  *  tab strip, a standalone route has only this view to worry about.
  */
 import type { SituationDismissal, WorkEntity, YoursCommand, YoursCommandResult } from '@recued/contracts';
-import { timedDueMs } from '@recued/contracts';
+import { RECUED_BUILTIN_SOURCE_ID, timedDueMs } from '@recued/contracts';
 import { formatTimestampForInput, taskDueShortcutDue, type TaskDueShortcut } from '@recued/ui-shared';
 import {
   loadToday, replaceTodayTask, situationRefHref, writableTodayTask,
   type TodaySnapshot, type TodayTaskEdit,
 } from '../data/today-view.js';
 import type { BootstrapDataRouteOptions } from '../data/bootstrap-data-route.js';
+import { reopenedWords } from '../data/commitment-reopened.js';
 
 /** The eight seams Today actually needs — what it reads and writes, and
  *  nothing else.
@@ -38,7 +39,7 @@ import type { BootstrapDataRouteOptions } from '../data/bootstrap-data-route.js'
 export type TodayCallers = Pick<BootstrapDataRouteOptions,
   | 'spheres' | 'proactiveTodayCaller' | 'noteProceduresListCaller' | 'intakeRepliesListCaller' | 'workEntityListCaller' | 'collectionListCaller' | 'collectionListInstancesCaller'
   | 'workEntitySourceListCaller' | 'workEntityGetCaller' | 'taskMarkDoneCaller'
-  | 'workEntityUpsertCaller' | 'commitmentCloseCaller' | 'reminderCallers'>
+  | 'workEntityUpsertCaller' | 'commitmentCloseCaller' | 'commitmentReopenCaller' | 'reminderCallers'>
   & {
     followUpListCaller?: import('../mail/mail-follow-up-search.js').MailFollowUpListCaller;
     taskReplyWatchListCaller?: NonNullable<import('../mail/mail-follow-up-surface.js').MailFollowUpCallers['tasks']>['list'];
@@ -118,11 +119,15 @@ export interface TodayController {
   error: () => string | null;
   /** The key the notice's Undo restores, after a dismissal. */
   undoDismissal: () => string | null;
+  /** Whether the notice's Undo opens the commitment just closed again (D-343 §10.64). */
+  canUndoClose: () => boolean;
   /** Answers a cluster item; resolves to its record's address for "That's wrong". */
   dismissSituation: (clusterId: string, index: number, code: SituationDismissal) => Promise<string | null>;
   restoreSituation: (key: string) => Promise<void>;
   recordOpen: (clusterId: string, index: number) => void;
   closeCommitment: (key: string, outcome: 'fulfill' | 'cancel') => Promise<void>;
+  /** The one just closed here, open again. */
+  undoClose: () => Promise<void>;
   /** D-407 slice 2 — an occasion's next date (`on`), or `null` for "No next one". */
   answerOccasionNext: (id: string, on: string | null, time?: string) => Promise<void>;
   /** D-343 slice 4 — "Close the day", once at a time. */
@@ -154,7 +159,7 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
   let error: string | null = null;
   let closingCommitment = false;
   let closingDay = false;
-  let undoDismissal: string | null = null;
+  let undo: { dismissal: string } | { closed: { id: string; title: string } } | null = null;
   let sequence = 0;
 
   const dueSelector = `[${host.actionAttr}="today-task-due"]`;
@@ -265,7 +270,7 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
       const carryFocus = host.ownsFocus();
       if (snapshot) snapshot = replaceTodayTask(snapshot, done);
       edit = null;
-      notice = `${current.action === 'complete' ? 'Completed' : current.clearDue ? 'Cleared the due date for' : 'Rescheduled'} “${current.title}”.`; undoDismissal = null;
+      notice = `${current.action === 'complete' ? 'Completed' : current.clearDue ? 'Cleared the due date for' : 'Rescheduled'} “${current.title}”.`; undo = null;
       // Retire any older read before it can restore the pre-write row. Do not
       // hold a successful task change hostage to an unrelated calendar read.
       host.refreshActive();
@@ -289,7 +294,7 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
     if (action === 'complete'
       ? !host.callers.taskMarkDoneCaller : !host.callers.workEntityUpsertCaller) return false;
     sequence += 1;
-    notice = null; undoDismissal = null;
+    notice = null; undo = null;
     edit = { key: item.key, id: item.taskId, title: item.title, action,
       value: toDatetimeLocal(item.when),
       ...(item.allDay === true ? { allDay: true } : {}),
@@ -315,17 +320,18 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
     edit: () => edit,
     notice: () => notice,
     error: () => error,
-    undoDismissal: () => undoDismissal,
+    undoDismissal: () => undo && 'dismissal' in undo ? undo.dismissal : null,
+    canUndoClose: () => undo !== null && 'closed' in undo,
     dismissSituation: async (clusterId, index, code) => {
       const change = host.callers.situationChangeCaller;
       const item = snapshot?.items.find(row => row.cluster?.id === clusterId)?.cluster?.items[index];
       if (!change || !item || item.basis === 'declared' || closingCommitment || edit?.busy || host.isDisposed() || !host.isActive()) return null;
       const mine = ++sequence;
-      closingCommitment = true; error = null; notice = null; undoDismissal = null; host.render();
+      closingCommitment = true; error = null; notice = null; undo = null; host.render();
       try {
         const result = await change({ action: 'situation.dismiss', ref: item.ref, kind: item.kind, code, label: item.what.value ?? 'This item' });
         if (host.isDisposed() || mine !== sequence) return null;
-        notice = result.message; undoDismissal = result.id ?? null;
+        notice = result.message; undo = result.id === undefined ? null : { dismissal: result.id };
         host.refreshActive();
         return code === 'wrong' ? situationRefHref(item.ref) : null;
       } catch (cause) {
@@ -353,7 +359,7 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
       try {
         const result = await change({ action: 'situation.restore', key });
         if (host.isDisposed() || mine !== sequence) return;
-        notice = result.message; undoDismissal = null;
+        notice = result.message; undo = null;
         host.refreshActive();
       } catch (cause) {
         if (!host.isDisposed() && mine === sequence) error = host.errMessage(cause);
@@ -384,7 +390,7 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
       // closes it (Yours → Due), so it stays open, and Today shows it again at its next reminder.
       const acknowledge = outcome === 'fulfill' && item.renewalOccurrenceId ? host.callers.occurrenceAcknowledgeCaller : undefined;
       const mine = ++sequence;
-      closingCommitment = true; error = null; notice = null; undoDismissal = null; host.render();
+      closingCommitment = true; error = null; notice = null; undo = null; host.render();
       try {
         if (acknowledge) {
           const result = await acknowledge({ action: 'occurrence.acknowledge', id: item.renewalOccurrenceId! });
@@ -400,8 +406,33 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
         }
         if (snapshot) snapshot = { ...snapshot, items: snapshot.items.filter(row => row.key !== key) };
         notice = `${outcome === 'fulfill' ? 'Done' : 'Cancelled'} “${item.title}”.`;
+        // One from another app is opened again there.
+        if (host.callers.commitmentReopenCaller && entity.source_id === RECUED_BUILTIN_SOURCE_ID('commitment')) undo = { closed: { id: entity.id, title: item.title } };
         host.refreshActive();
       } catch (cause) {
+        if (!host.isDisposed() && mine === sequence) error = host.errMessage(cause);
+      } finally {
+        closingCommitment = false;
+        if (!host.isDisposed() && mine === sequence) {
+          const carryFocus = host.ownsFocus(); host.render();
+          if (carryFocus) host.focusTask(error ? '[data-today-task-error]' : '[data-today-task-notice]');
+        }
+      }
+    },
+    undoClose: async () => {
+      const closed = undo && 'closed' in undo ? undo.closed : undefined;
+      const reopen = host.callers.commitmentReopenCaller;
+      if (!closed || !reopen || closingCommitment || edit?.busy || host.isDisposed() || !host.isActive()) return;
+      const mine = ++sequence;
+      closingCommitment = true; error = null; host.render();
+      try {
+        const { entity, days_corrected } = await reopen({ id: closed.id });
+        if (host.isDisposed() || mine !== sequence) return;
+        if (entity.id !== closed.id || entity.lifecycle_state !== 'pending') throw new Error('The server did not confirm that it is open again. Refresh Today to check it.');
+        notice = reopenedWords(closed.title, days_corrected); undo = null;
+        host.refreshActive();
+      } catch (cause) {
+        // Its Undo stays: what failed may work a moment later.
         if (!host.isDisposed() && mine === sequence) error = host.errMessage(cause);
       } finally {
         closingCommitment = false;
@@ -416,10 +447,10 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
       const waiting = snapshot?.proactive?.occasions_waiting?.find(row => row.id === id);
       if (!answer || !waiting || closingCommitment || edit?.busy || host.isDisposed() || !host.isActive()) return;
       const mine = ++sequence;
-      closingCommitment = true; error = null; notice = null; undoDismissal = null; host.render();
+      closingCommitment = true; error = null; notice = null; undo = null; host.render();
       try {
         if (on !== null && on.trim() === '') throw new Error(`Choose the date of the next “${waiting.title}”, or No next one.`);
-        const result = await answer({ action: 'occasion.next', id, on, ...(on !== null && time ? { time } : {}) });
+        const result = await answer({ action: 'occasion.next', id, expected_last_on: waiting.last_on, on, ...(on !== null && time ? { time } : {}) });
         if (host.isDisposed() || mine !== sequence) return;
         if (snapshot?.proactive) snapshot = { ...snapshot, proactive: { ...snapshot.proactive,
           occasions_waiting: (snapshot.proactive.occasions_waiting ?? []).filter(row => row.id !== id) } };
@@ -457,6 +488,6 @@ export const createTodayController = (host: TodayControllerHost): TodayControlle
     },
     closeEditor,
     submit,
-    reset: () => { edit = null; notice = null; error = null; undoDismissal = null; sequence += 1; },
+    reset: () => { edit = null; notice = null; error = null; undo = null; sequence += 1; },
   };
 };

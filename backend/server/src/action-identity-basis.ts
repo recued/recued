@@ -15,9 +15,9 @@
 
 import type { IngredientManifest } from '@recued/contracts';
 import {
+  kernelActionInput,
   mergeManifestStepInput,
   resolveDispatchSlot,
-  withoutManifestPlaceholders,
 } from '@recued/ingredients';
 
 export const actionIdentityBasis = (
@@ -31,6 +31,6 @@ export const actionIdentityBasis = (
   });
   const resolved = resolve(merged);
   return resolveDispatchSlot(manifest) === 'kernel'
-    ? withoutManifestPlaceholders(resolved, manifest.input, input)
+    ? kernelActionInput(manifest.slug, resolved, manifest.input, input)
     : resolved;
 };

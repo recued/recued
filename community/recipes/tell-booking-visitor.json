@@ -1,12 +1,12 @@
 {
   "recipe_id": "tell-booking-visitor",
   "chat_exposed": true,
-  "version": 1,
+  "version": 2,
   "ttl": 0,
   "requires": [],
   "metadata": {
     "name": "Tell a booking's visitor about a change",
-    "description": "Use “Tell a booking's visitor about a change” in Recued. Emails the visitor who booked through your reception page about a change to their booking, such as a new time or a cancellation. Their address stays sealed in Recued, and it asks you before it sends.",
+    "description": "Use “Tell a booking's visitor about a change” in Recued. Emails the visitor who booked through your reception page about a change to their booking, such as a new time or a cancellation. Their address stays sealed in Recued. Run it yourself and it is sent at once. When an AI or a schedule runs it, Recued asks you first.",
     "author": "recued-core",
     "supported_platforms": [],
     "tags": ["booking", "reception", "notify", "visitor"],
@@ -16,7 +16,7 @@
     "booking_id": { "label": "Booking", "type": "string" },
     "message": { "label": "What to tell the visitor", "type": "string" },
     "subject": { "label": "Subject", "type": "string", "default": "About your booking" },
-    "sender_mail_instance": { "label": "Send from (mail account slug)", "type": "string", "default": "" }
+    "sender_mail_instance": { "label": "Send from", "help": "The mailbox’s name under Connections → Mail.", "type": "string", "default": "" }
   },
   "prefetch_steps": [],
   "steps": [

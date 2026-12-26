@@ -35,7 +35,7 @@ const CHOICES: readonly PresetChoice[] = [
   {
     value: 'custom',
     label: 'Custom',
-    description: 'Pick budget, interval, and quiet-hours window.',
+    description: 'Choose the cycle budget, interval and hours when maintenance can run.',
   },
 ];
 

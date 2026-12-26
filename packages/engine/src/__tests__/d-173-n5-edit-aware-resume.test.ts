@@ -28,6 +28,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   executeRecipe,
+  resumeFromApproval,
   type ExecutionContext,
   type IngredientExecutor,
 } from '@recued/engine';
@@ -39,7 +40,8 @@ import type {
   RecipeDefinition,
   RecipeStep,
 } from '@recued/contracts';
-import { runStep } from '../step-runner.js';
+import { buildConnectionApiBody } from '@recued/ingredients';
+import { mergeArgOverrides, runStep } from '../step-runner.js';
 
 const METADATA = {
   name: 'D-173 N.5 edit-aware resume',
@@ -743,6 +745,99 @@ describe('D-157 N.5 (args-aware) — Boundary preserved on the catalog-op path',
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     // No own polluting key smuggled onto the dispatched wire input.
     expect((executorCalls[0].input as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+});
+
+describe('a correction inside a held contact update', () => {
+  // A made-up address book. Its one operation writes, and asks first.
+  const contacts: IngredientManifest = {
+    ...writeCatalogManifest, slug: 'contacts-catalog', name: 'Contacts (catalog)',
+    operations: { 'contact.update': {
+      operation_id: 'recued-core/contacts.contact.update', risk_tier: 'write', groups: ['recued-core/contacts.contact.write'], approval: 'ask',
+    } },
+    surfaces: { api: {
+      transport: 'rest', default_base_url: 'https://api.example.com', auth: { kind: 'none' },
+      executes: { 'contact.update': { kind: 'rest', method: 'PATCH', path_template: '/contacts/{{contact_id}}' } },
+    } },
+  };
+
+  it('changes only the most specific argument and leaves the saved groups intact', () => {
+    const input = { operation: 'contact.update', args: {
+      body: { address: { city: 'Portland', state: 'Oregon' } },
+      'body.properties': { jobtitle: 'Partner', phone: '555' },
+      'body.properties.email': 'old@example.test',
+    } };
+    const saved = structuredClone(input);
+    const updated = mergeArgOverrides(input, {
+      'body.address.city': 'Salem', 'body.properties.jobtitle': 'Manager',
+      'body.properties.email': 'new@example.test', 'body.properties.phone': '',
+    });
+    expect(updated.args).toEqual({
+      body: { address: { city: 'Salem', state: 'Oregon' } },
+      'body.properties': { jobtitle: 'Manager', phone: '' },
+      'body.properties.email': 'new@example.test',
+    });
+    expect(input).toEqual(saved);
+  });
+
+  it('leaves out what the owner emptied, wherever it stands, and nothing else', () => {
+    const input = { operation: 'contact.update', args: {
+      body: { address: { city: 'Portland', state: 'Oregon' } },
+      'body.note': 'Old note',
+      'body.properties': { jobtitle: 'Partner', phone: '' },
+      'body.properties.email': 'old@example.test',
+      // Groups that hold nothing else, and one the workflow sends empty.
+      'body.custom': { tier: 'gold' }, 'body.billing': { address: { city: 'Salem' } }, 'body.labels': {},
+    } };
+    const saved = structuredClone(input);
+    const updated = mergeArgOverrides(input, {
+      'body.address.city': null, 'body.note': null, 'body.properties.jobtitle': null, 'body.properties.email': null,
+      'body.custom.tier': null, 'body.billing.address.city': null,
+      'body.address.country.code': null, 'body.labels.first': null, // never set
+    });
+    expect(updated.args).toEqual({ body: { address: { state: 'Oregon' } }, 'body.properties': { phone: '' }, 'body.labels': {} });
+    expect(input).toEqual(saved);
+  });
+
+  it('keeps a group where one field is emptied and another filled in, in either order', () => {
+    const input = { operation: 'issue.update', args: { input: { title: 'Old' } } };
+    const edits = Object.entries({ 'input.title': null, 'input.description': 'New' });
+    for (const order of [edits, [...edits].reverse()]) {
+      expect(mergeArgOverrides(input, Object.fromEntries(order)).args).toEqual({ input: { description: 'New' } });
+    }
+  });
+
+  it.each([false, true])('sends only the corrected title and keeps its siblings (foreach: %s)', async (loop) => {
+    const properties = { jobtitle: 'Partner', phone: '555' };
+    const recipe = makeRecipe(asSteps([{
+      id: 'change', ingredient: contacts.slug, ...(loop ? { foreach: '{{config.people}}' } : {}),
+      input: { operation: 'contact.update', connection: 'crm', args: {
+        contact_id: '42', 'body.properties': loop ? '{{item}}' : { ...properties },
+      } },
+    }]));
+    const calls: Record<string, unknown>[] = [];
+    const ctx = (): ExecutionContext => ({
+      recipe, stores: { ...baseStores(), config: { people: [properties] } },
+      manifestGetter: () => contacts,
+      connectionProfileResolver: () => ({ allowed_operations: ['contact.update'], catalog_slug: contacts.slug }),
+      ingredientExecutor: async (_slug, input) => { calls.push(input as Record<string, unknown>); return { result: {} }; },
+    });
+    const paused = await executeRecipe(ctx());
+    expect(paused.awaiting_approval).toBeDefined();
+    expect(calls).toHaveLength(0);
+    const resume = resumeFromApproval(paused.awaiting_approval!);
+    const next = ctx();
+    const result = await executeRecipe({
+      ...next, stores: { ...next.stores, step: resume.step_state },
+      resumeFrom: { ...resume, arg_overrides: { 'body.properties.jobtitle': 'Manager' } },
+    });
+    expect(result.success, JSON.stringify(result.errors)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(buildConnectionApiBody(calls[0]!, new Headers())!)).toEqual({
+      properties: { jobtitle: 'Manager', phone: '555' },
+    });
+    expect(properties.jobtitle).toBe('Partner');
+    expect(JSON.stringify(recipe)).not.toContain('Manager');
   });
 });
 

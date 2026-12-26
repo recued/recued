@@ -482,6 +482,16 @@ const NO_GOVERNED_COLLECTION_SLUGS: ReadonlySet<string> = new Set([
   'situation-query',
 ]);
 
+/** The grant entry of the owner's data a dispatch touches ("data.mail"), when that data has a switch of its own on the
+ *  Contracts page; undefined for a dispatch that touches none, or data no switch covers. By {@link deriveDispatchScope},
+ *  the rule a contract's dispatch is refused by, so what a recipe is said to need is what it would be refused for. */
+export const dispatchDataSwitch = (
+  tool: { readonly kind: IngredientKind; readonly slug: string }, input: Record<string, unknown> | undefined,
+): string | undefined => {
+  const scope = deriveDispatchScope(tool, input);
+  return scope !== null && scope.startsWith('data.') && isReadableCollection(scope.slice('data.'.length)) ? scope : undefined;
+};
+
 export const deriveDispatchScope = (
   tool: { readonly kind: IngredientKind; readonly slug: string },
   input: Record<string, unknown> | undefined,

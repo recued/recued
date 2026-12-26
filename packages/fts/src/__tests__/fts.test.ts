@@ -9,9 +9,11 @@ import {
   deleteByPrefix,
   search,
   rebuildIndex,
+  toFtsExpression,
   toFtsMatch,
   toFtsMatchLadder,
   tokenizeFtsQuery,
+  withoutFieldNames,
 } from '../index.js';
 
 let db: Database.Database;
@@ -228,6 +230,34 @@ describe('tokenizeFtsQuery', () => {
   it('no word tokens at all', () => {
     expect(tokenizeFtsQuery('@#$.')).toEqual({ all: [], content: [] });
   });
+});
+
+describe('toFtsExpression', () => {
+  it.each([
+    ['INV-101 OR INV-102 OR INV-103', '"INV" "101" OR "INV" "102" OR "INV" "103"'],
+    ['anna@berg.example OR marta@cruz.example', '"anna" "berg" "example" OR "marta" "cruz" "example"'],
+    ['INV-101 AND overdue', '"INV" "101" "overdue"'],
+    ['INV-101 AND overdue OR pay*', '"INV" "101" "overdue" OR "pay"*'],
+    // What is quoted is one phrase, and an OR inside it is a word of it.
+    ['Cruz & Co OR "INV-103" OR "accounts@cruz.example"', '"Cruz" "Co" OR "INV 103" OR "accounts cruz example"'],
+    ['"Cruz & Co" AND late OR "pay OR late*"', '"Cruz Co" "late" OR "pay OR late"'],
+    ['"续约" OR INV-103', '"续 约" OR "INV" "103"'],
+  ])('keeps the OR and AND a query was written with: %s', (raw, expression) => { expect(toFtsExpression(raw)).toBe(expression); });
+
+  it.each(['INV-101 INV-102', 'an email or a letter', 'OR INV-101', 'INV-101 OR', 'INV-101 OR OR INV-102', 'INV-101 OR ...', '(INV-101 OR INV-102) overdue', '"INV-101 OR paid', '"&" OR paid', '"INV-101 OR paid"', 'paid NOT INV-101 OR late'])(
+    'is no such query, and stays every word of it: %s', (raw) => { expect(toFtsExpression(raw)).toBeNull(); });
+});
+
+describe('withoutFieldNames', () => {
+  it.each([
+    ['from:billing@acme.example', 'billing@acme.example'],
+    ['From: billing@acme.example', 'billing@acme.example'],
+    ['from:anna@berg.example OR (to:marta@cruz.example subject:"signed quote")', 'anna@berg.example OR (marta@cruz.example "signed quote")'],
+    ['"from:anna@berg.example"', '"anna@berg.example"'],
+  ])('takes a field\'s name for no word to find: %s', (raw, words) => { expect(withoutFieldNames(raw)).toBe(words); });
+
+  it.each(['a letter from Acme to us', 'Re: invoice', 'platform:web', 'the subject of it', 'from:', 'mailto:anna@berg.example'])(
+    'leaves other words alone: %s', (raw) => { expect(withoutFieldNames(raw)).toBe(raw); });
 });
 
 describe('toFtsMatchLadder', () => {

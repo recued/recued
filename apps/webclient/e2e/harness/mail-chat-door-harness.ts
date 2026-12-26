@@ -92,10 +92,13 @@ const panel = mountMailChatDoorPanel({
     calls.push({ method: 'collection.mail.chat_door.check', args: structuredClone(args) });
     return check;
   },
-  runRecent: async () => {
+  runRecent: async args => {
     recentReadCount += 1;
     if (holdRecent) await new Promise<void>(resolve => { recentWaiters.push(resolve); });
-    return { requests: recent };
+    if (!args) return { requests: recent };
+    return { requests: recent, test: {
+      status: 'watching', code: 'abcd234567890abc', request: args.test.code ? recent[0] ?? null : null,
+    } };
   },
   runListMailboxes: () => read('mailboxes', () => ({
     instances: [

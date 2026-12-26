@@ -1,5 +1,5 @@
 import type { ArchiveBackupIntegrityPolicy, ArchiveBackupIntegrityStatus } from '@recued/contracts';
-import { formatClientDateTime, renderActionLabel } from '@recued/ui-shared';
+import { formatClientDateTime, renderActionLabel, counted } from '@recued/ui-shared';
 import { createBackupStatusRefresh, type BackupStatusRefreshOutcome } from './backup-status-refresh.js';
 import { createBackupFormValidation, isBackupUtcTime, isBackupWholeNumber } from './backup-form-validation.js';
 
@@ -17,7 +17,7 @@ export const mountBackupIntegrity = (options: {
   host: HTMLElement; document: Document; ports: BackupIntegrityPorts;
   now?: () => number;
   onRefreshPendingChange?: (pending: boolean) => void;
-  onAttentionChange?: (attention: boolean) => void;
+  onAttentionChange?: (attention: boolean, target?: HTMLElement) => void;
 }) => {
   const { host, document: doc, ports } = options;
   const validation = createBackupFormValidation(doc, 'backup-integrity');
@@ -77,7 +77,8 @@ export const mountBackupIntegrity = (options: {
     const changed = hasDraft(), discardDisabled = disposed || busy || !changed;
     if (!disposed && discardDisabled && doc.activeElement === discard) enabled.focus();
     discard.disabled = discardDisabled; save.disabled = disposed || busy || current === undefined || current.monitoring === 'unavailable';
-    draftStatus.textContent = changed ? 'Unsaved S3 check changes.' : 'No unsaved S3 check changes.';
+    const message = changed ? 'Unsaved S3 check changes.' : 'No unsaved S3 check changes.';
+    if (draftStatus.textContent !== message) draftStatus.textContent = message;
     if (setupFeedback) feedback.textContent = changed ? 'S3 check schedule saved. Your newer edits still need saving.' : 'S3 check schedule saved.';
   };
   const clearSetupFeedback = (): void => { if (setupFeedback) { setupFeedback = false; feedback.textContent = ''; } };
@@ -91,12 +92,14 @@ export const mountBackupIntegrity = (options: {
     const r = value.last_run;
     run.textContent = !r || value.monitoring === 'unavailable' ? ''
       : `${r.destination_id === value.destination?.destination_id ? 'Last scan' : 'Last scan for a prior storage destination'} ${formatClientDateTime(r.started_at)} · ${r.outcome === 'running' ? 'In progress' : r.outcome === 'failed' ? 'Needs attention' : 'Completed'}`
-        + ` · ${r.checked} of ${r.total} copies checked · ${r.failed} failed · ${r.skipped} busy or removed copies skipped`
+        + ` · ${r.checked} of ${counted(r.total, 'copy', 'copies')} checked · ${r.failed} failed · ${counted(r.skipped, 'busy or removed copy', 'busy or removed copies')} skipped`
         + (r.total === 0 && r.issue !== 'history_unavailable' ? ' · No previously verified retained copies were selected' : '')
         + (r.issue === 'stopped' ? ' · Scan stopped before all copies were checked' : r.issue ? ' · Review the saved backup receipts and storage connection' : '')
         + ` · Scan ${r.operation_id}`;
     alerts.textContent = value.monitoring === 'unavailable' ? '' : value.alert_pending ? 'S3 check alert awaiting notification delivery.' : '';
-    options.onAttentionChange?.(value.monitoring === 'unavailable' || r?.outcome === 'failed' || (r?.failed ?? 0) > 0 || value.alert_pending === true);
+    const problem = value.monitoring === 'unavailable' ? status
+      : r?.outcome === 'failed' || (r?.failed ?? 0) > 0 ? run : value.alert_pending ? alerts : undefined;
+    options.onAttentionChange?.(!!problem, problem);
     current = value;
     if (value.monitoring !== 'unavailable') {
       confirmedPolicy = structuredClone(value.policy); if (!keepDraft) restoreConfirmed(); preserveAfterSave = false;

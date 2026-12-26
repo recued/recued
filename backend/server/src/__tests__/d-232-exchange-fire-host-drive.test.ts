@@ -225,6 +225,8 @@ const buildEnv = (
       instanceId: 'd232-fire-drive',
       auditLog: {
         append: (entry: AuditEntry) => { audit.push(entry); return Promise.resolve(); },
+        // The resend check reads a session's rows back, newest first, as the store does.
+        listByChannelSession: async (id: string) => audit.filter((e) => e.channel_session_id === id).reverse(),
       } as unknown as ExecuteHandlerDeps['auditLog'],
       ...(opts.peerConnections
         ? {

@@ -139,9 +139,14 @@ export type OccasionInput = Omit<Occasion, 'id' | 'created_at' | 'updated_at'> &
 /** D-407 slice 3 (Q4) — whether an occasion is private: its own choice when it has one, else the rule before
  *  per-occasion privacy, so an occasion private before stays private: one with a person in it (a birthday, an
  *  anniversary, a doctor). A value is read only when it is `true` or `false`: an older server stored whatever
- *  a client sent, unchecked. One rule for the server and the app (the form's start state). */
-export const occasionIsPrivate = (occasion: Pick<Occasion, 'people'> & { private?: unknown }): boolean =>
-  typeof occasion.private === 'boolean' ? occasion.private : occasion.people.length > 0;
+ *  a client sent, unchecked. One rule for the server and the app (the form's start state).
+ *
+ *  2026-12-24 (the owner's yes to "name birthdays from contacts; everything else private stays hidden") — a birthday
+ *  kept on a contact is shown by name until its owner makes it private: "Reminder in Yours" told them there was one,
+ *  and not whose, and the Agenda's Birthdays line (D-338) never had a name to say. */
+export const occasionIsPrivate = (occasion: Pick<Occasion, 'people' | 'source'> & { private?: unknown }): boolean =>
+  typeof occasion.private === 'boolean' ? occasion.private
+    : occasion.people.length > 0 && !(occasion.source?.collection === 'contact' && occasion.source.field === 'birthday');
 /** D-407 slice 2 (Q2) — a time of day as an occasion keeps one. */
 export const OCCASION_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
 /** Whether an IANA zone reads (`Intl` knows it). */

@@ -24,8 +24,9 @@ import {
   type PacksInstallCaller,
   type PacksListCaller,
 } from '../settings/packs-panel.js';
+import { INSTALL_CONNECT_ATTR } from '../settings/install-connect-picker.js';
+import { INSTALL_RECIPE_DISCLOSURE_ATTR } from '../settings/install-recipe-list.js';
 import {
-  INSTALL_RECIPE_DISCLOSURE_ATTR,
   PACKS_DIALOG_DEPENDENCIES_ATTR,
   PACKS_DIALOG_DEPENDENCY_INSTALL_ATTR,
   PACKS_DIALOG_DEPENDENCY_ATTR,
@@ -45,6 +46,8 @@ import {
   INSTALL_GRANT_ACCESS_OPTION_ATTR,
   INSTALL_GRANT_OWN_NEEDS_ATTR,
   INSTALL_GRANT_PICKER_ATTR,
+  INSTALL_GRANT_SCOPE_ATTR,
+  INSTALL_GRANT_SCOPE_OPTION_ATTR,
 } from '../settings/install-grant-picker.js';
 import type { BulkPackManifest, PackListEntry } from '@recued/contracts';
 import { PACK_VENDOR_PERMISSION_CONSENT_ATTR, PACK_VENDOR_PERMISSION_REVIEW_ATTR, PACK_VENDOR_PERMISSION_REFRESH_ATTR, PACK_VENDOR_PERMISSION_RECONNECT_ATTR, renderPackVendorPermissions } from '../settings/pack-vendor-permissions.js';
@@ -249,6 +252,21 @@ const openDialog = async (h: Harness): Promise<void> => {
   // the panel's own `render()` re-entry rides on.
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
 };
+
+it('a service that asks for no key: the dialog waits for the server to say the install connects it', async () => {
+  let answer = (_: InstallPreview): void => undefined;
+  const requirement = { api_base: 'https://rates.example.com', vendor: 'rates', auth: { type: 'none' as const } };
+  const h = setup(() => new Promise((resolve) => { answer = resolve; }), undefined, {}, { ...entry, connection_requirements: [requirement] });
+  const section = (): string => {
+    const read = (el: FakeElement): string => el.textContent + el.children.map(read).join('');
+    return read(findByAttr(h.host, INSTALL_CONNECT_ATTR)!);
+  };
+  await openDialog(h);
+  expect(section()).toBe('Rates connectionChecking its connection…');
+  answer({ ...preview, keyless_connections: [{ pack_slug: entry.slug, address: requirement.api_base }] });
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  expect(section()).toContain('Will connect: Rates');
+});
 
 describe('vendor permission review is reached before installation', () => {
   const vendorPreview = (fingerprint = 'a'.repeat(64)): InstallPreview => ({ ...preview, vendor_permissions: {
@@ -474,8 +492,32 @@ describe('D-247 D15 — the preview seam is actually called', () => {
     ]));
     // `refund-payment-square` is destructive: Full access adds it, Read does not.
     expect([...byTier.keys()]).toEqual(['read', 'all']);
-    expect(byTier.get('all')).toContain('Adds: recued-core/refund-payment-square');
+    expect(byTier.get('all')).toContain('Adds: Refund Square payment');
     expect(byTier.get('read')).not.toContain('Adds:');
+  });
+
+  // The list above the choice read "reconcile-meeting-outcomes-minutes (v3)": a manifest knows a recipe by its slug alone.
+  it('⛔ each recipe is listed by the name the server gives, one no AI may call too; an older server names those it offers', async () => {
+    const listed: PackListEntry = {
+      ...entry, recipe_count: 2,
+      manifest: { ...manifest, recipes: [...manifest.recipes, { slug: 'square-payment-events', version: 2 }] },
+    };
+    const namesWith = async (answer: InstallPreview): Promise<string[]> => {
+      const h = setup(async () => answer, undefined, {}, listed);
+      await openDialog(h);
+      const rows: FakeElement[] = [];
+      const walk = (n: FakeElement): void => {
+        if (n.className === 'packs-dialog-list') rows.push(...n.children);
+        n.children.forEach(walk);
+      };
+      walk(findByAttr(h.host, PACKS_DIALOG_ATTR)!);
+      return rows.map((row) => row.textContent ?? '');
+    };
+    expect(await namesWith({ ...preview, recipe_names: [
+      { slug: 'refund-payment-square', name: 'Refund Square payment' },
+      { slug: 'square-payment-events', name: 'Note a payment that came in' },
+    ] })).toEqual(['Refund Square payment', 'Note a payment that came in']);
+    expect(await namesWith(preview)).toEqual(['Refund Square payment', 'Square payment events']);
   });
 
   it('no seam wired ⇒ the dialog still opens (an older host)', async () => {
@@ -486,6 +528,119 @@ describe('D-247 D15 — the preview seam is actually called', () => {
     const dialog = findByAttr(h.host, PACKS_DIALOG_ATTR);
     expect(dialog).not.toBeNull();
     expect(findByAttr(dialog!, INSTALL_RECIPE_DISCLOSURE_ATTR)).toBeNull();
+  });
+});
+
+/** Ticks or unticks a checkbox of the drawn dialog, as a person does. */
+const tick = (box: FakeElement, on: boolean): void => {
+  box.checked = on;
+  for (const changed of box.listeners.get('change') ?? []) changed({});
+};
+/** Step 2's "You". */
+const owner = (host: FakeElement): FakeElement =>
+  findAllByAttr(host, INSTALL_GRANT_SCOPE_OPTION_ATTR).find((box) => box.getAttribute('data-scope') === 'owner')!;
+
+/** D-247 D15.1 — the list used to say "Installing lets the AI use 11 Recipes" whatever was picked, while at "Read only" the
+ *  install leaves the ones that change something off. */
+describe('the Recipes the dialog lists follow the level picked', () => {
+  type Row = InstallPreview['will_enable'][number];
+  const recipe = (recipe_id: string, top_risk: Row['top_risk'], owner_switch?: Row['owner_switch']): Row => ({
+    publisher_id: 'recued-core', recipe_id, name: recipe_id, grant_class: 'constraining', top_risk, operation_ids: [],
+    ...(owner_switch === undefined ? {} : { owner_switch }),
+  });
+  const all: readonly Row[] = [
+    recipe('look', 'read', { on: true }), recipe('sort', 'write', { on: true }), recipe('merge', 'write', { on: false }),
+    recipe('purge', 'destructive', { on: false }),
+  ];
+  const mounted = async (will_enable: readonly Row[], listed: Partial<PackListEntry> = {}, dependency_packs: InstallPreview['dependency_packs'] = []): Promise<Harness> => {
+    const h = setup(async () => ({ resolved: true, will_enable, hidden_count: 0, dependency_packs }), undefined, {}, {
+      ...entry, ...listed, manifest: { ...manifest, recipes: will_enable.map(({ recipe_id }) => ({ slug: recipe_id, version: 1 })) },
+    });
+    await openDialog(h);
+    return h;
+  };
+  const list = (h: Harness): FakeElement => findByAttr(h.host, INSTALL_RECIPE_DISCLOSURE_ATTR)!;
+  const heading = (h: Harness): string => list(h).children[0]!.textContent;
+  /** Each line as it reads: the word in front, and what follows the Recipe's own sentence. */
+  const lines = (h: Harness): string[] => findAllByAttr(list(h), 'data-recipe')
+    .map((li) => [li.children[0]!.textContent, li.getAttribute('data-recipe'), li.children[2]?.textContent].filter(Boolean).join(' '));
+
+  it('⛔ says what the owner\'s own AI gets at each level, one line for each Recipe in one order', async () => {
+    const h = await mounted(all);
+    expect(heading(h)).toBe('At “Read only”, your own AI can use 1 of this Pack’s 4 Recipes:');
+    expect(lines(h)).toEqual(['On look', 'Off sort Needs “Read + write”.', 'Off merge Needs “Read + write”.', 'Off purge Needs “Full access”.']);
+    h.mount.clickAccessOption('write');
+    expect(heading(h)).toBe('At “Read + write”, your own AI can use 3 of this Pack’s 4 Recipes:');
+    expect(lines(h)).toEqual(['On look', 'On sort Needs “Read + write”.', 'On merge Needs “Read + write”.', 'Off purge Needs “Full access”.']);
+    h.mount.clickAccessOption('all');
+    expect(heading(h)).toBe('At “Full access”, your own AI can use all 4 of this Pack’s Recipes:');
+  });
+
+  it('⛔ stands under the level choice and above step 2, so a pick moves nothing the owner is looking at', async () => {
+    const h = await mounted(all);
+    const picker = findByAttr(h.host, INSTALL_GRANT_PICKER_ATTR)!;
+    const at = (attr: string): number => picker.children.findIndex((child) => child.hasAttribute(attr));
+    expect(at(INSTALL_RECIPE_DISCLOSURE_ATTR)).toBeGreaterThan(picker.children.findIndex((child) => child.className === 'igp-access-list'));
+    expect(at(INSTALL_RECIPE_DISCLOSURE_ATTR)).toBe(at(INSTALL_GRANT_SCOPE_ATTR) - 1);
+  });
+
+  it('leaves the ones the owner set themselves, and one another Pack of theirs includes, whatever is picked, and says why', async () => {
+    const h = await mounted([recipe('look', 'read', { on: false, stays: 'set' }), recipe('sort', 'write', { on: true, stays: 'set' }),
+      recipe('merge', 'write', { on: true, stays: 'other_pack' })]);
+    const said = ['Off look You turned it off, so it stays off.', 'On sort You turned it on, so it stays on.',
+      'On merge Another Pack you have includes it, so it stays on.'];
+    expect(heading(h)).toBe('At “Read only”, your own AI can use 2 of this Pack’s 3 Recipes:');
+    expect(lines(h)).toEqual(said);
+    h.mount.clickAccessOption('write');
+    expect(lines(h)).toEqual(said);
+  });
+
+  it('gives the owner\'s own AI none while “You” is not ticked', async () => {
+    const h = await mounted(all);
+    h.mount.clickAccessOption('all');
+    tick(owner(h.host), false);
+    expect(heading(h)).toBe('Without “You” ticked in step 2, your own AI can use none of this Pack’s 4 Recipes:');
+    expect(lines(h).map((line) => line.split(' ')[0])).toEqual(['Off', 'Off', 'Off', 'Off']);
+  });
+
+  it('an update says what it turns on or off', async () => {
+    const h = await mounted(all, { installed: false, installed_any_version: true, current_access: 'write' });
+    expect(lines(h).map((line) => line.split(' Needs')[0])).toEqual(['On look', 'On sort', 'Turns on merge', 'Off purge']);
+    h.mount.clickAccessOption('read');
+    expect(lines(h).map((line) => line.split(' Needs')[0])).toEqual(['On look', 'Turns off sort', 'Off merge', 'Off purge']);
+  });
+
+  it('⛔ one Recipe that a Pack brought in includes too is on when either has it on, and the line and that Pack\'s row say so', async () => {
+    const book = (over: object) => ({ pack_slug: 'ledger-book', name: 'Ledger book', needed_by: ['Square'], access_options: ['read', 'write'] as const,
+      recipes: [recipe('look', 'read', { on: true }), recipe('sort', 'write', { on: true }), recipe('file', 'write', { on: true })] as never, ...over });
+    const row = (h: Harness): string => findByAttr(h.host, PACKS_DIALOG_DEPENDENCY_NEEDS_ATTR)!.textContent;
+    // It comes in at “Read + write”, so what it shares with this Pack is on at any level picked here.
+    const wide = await mounted(all, {}, [book({ own_needs: 'write' })]);
+    expect(heading(wide)).toBe('At “Read only”, your own AI can use 2 of this Pack’s 4 Recipes:');
+    expect(lines(wide)).toEqual(['On look', 'On sort Ledger book includes it too, at “Read + write”.', 'Off merge Needs “Read + write”.', 'Off purge Needs “Full access”.']);
+    expect(row(wide)).not.toContain('Your own AI');
+    tick(owner(wide.host), false);
+    expect(lines(wide)).toContain('Off sort Needs “Read + write”.');
+    // It comes in at “Read only”, and the level picked here turns on the one they share.
+    const narrow = await mounted(all, {}, [book({})]);
+    expect(row(narrow)).toBe('Install all gives it Read only. Your own AI can use 1 of its 3 Recipes then.');
+    narrow.mount.clickAccessOption('write');
+    expect(lines(narrow)).toContain('On sort Needs “Read + write”.');
+    expect(row(narrow)).toBe('Install all gives it Read only. Your own AI can use 2 of its 3 Recipes then.');
+  });
+
+  it('one Recipe reads as one', async () => {
+    const h = await mounted([recipe('sort', 'write', { on: true })]);
+    expect(heading(h)).toBe('At “Read only”, your own AI can’t use this Pack’s Recipe:');
+    h.mount.clickAccessOption('write');
+    expect(heading(h)).toBe('At “Read + write”, your own AI can use this Pack’s Recipe:');
+  });
+
+  it('⛔ claims nothing about the level where an older server did not say how the switches stand', async () => {
+    const h = await mounted([recipe('look', 'read'), recipe('sort', 'write')]);
+    expect(heading(h)).toBe('Installing lets the AI use 2 Recipes:');
+    expect(findAllByAttr(list(h), 'data-recipe').map((li) => [li.textContent, li.children.length])).toEqual([
+      ['look — a narrower capability than the actions it uses', 0], ['sort — a narrower capability than the actions it uses', 0]]);
   });
 });
 
@@ -939,6 +1094,15 @@ describe('D-346 C — the packs an install brings in: Install all, or each in it
     expect(installLabel(h.host)).toBe('Install all 2 and Month-end closer');
   });
 
+  it('says which of them the install connects by itself, and where to', async () => {
+    const h = mountWith(async () => ({
+      ...withPacks([ledger, statements]), keyless_connections: [{ pack_slug: 'statement-import', address: 'https://rates.example.com' }],
+    }));
+    await open(h);
+    expect(text(row(h.host, 'statement-import')!)).toContain('Also connects to https://rates.example.com, which asks for no key.');
+    expect(text(row(h.host, 'ledger-book')!)).not.toContain('Also connects');
+  });
+
   it('⛔ Install all sends each at what the actions need, with the pack\'s own audience', async () => {
     const h = mountWith(async () => withPacks([ledger, statements]));
     await open(h);
@@ -1200,10 +1364,36 @@ describe('D-346 C — the packs an install brings in: Install all, or each in it
   });
 
   it('REV 2 — a server that predates it sends no `own_needs`: no note, and Read is still suggested', async () => {
-    const h = mountWith(async () => preview);
+    const looks = { ...preview, will_enable: [{ ...preview.will_enable[0]!, grant_class: 'read_adapter' as const, top_risk: 'read' as const }] };
+    const h = mountWith(async () => looks);
     await open(h);
     expect(ownLine(h.host)).toBeUndefined();
     expect(readHint(h.host)).toBe('Look at things only. Safe, and running it twice changes nothing. This is what we suggest.');
+  });
+
+  // D-247 D15.1 — nor is it suggested where it leaves some of the Pack's Recipes off for the owner's own AI.
+  it('⛔ Read is not suggested for a Pack whose Recipes it leaves off', async () => {
+    const h = mountWith(async () => preview);
+    await open(h);
+    expect(ownLine(h.host)).toBeUndefined();
+    expect(readHint(h.host)).toBe('Look at things only. Safe, and running it twice changes nothing.');
+  });
+
+  /** D-247 D15.1 — nobody picks a level for a Pack brought in here, so its row says what its Recipes get at the one it has. */
+  it('⛔ the row of a Pack brought in says how many of its Recipes the owner\'s own AI gets', async () => {
+    const recipes = (pack: string, ...risks: Array<'read' | 'write' | 'destructive'>) =>
+      risks.map((top_risk, at) => ({ recipe_id: `${pack}-${at}`, top_risk, owner_switch: { on: true } }));
+    const h = mountWith(async () => withPacks([
+      { ...statements, recipes: recipes('statements', 'read', 'read', 'write', 'destructive') }, { ...ledger, recipes: recipes('ledger', 'read', 'write') },
+    ]));
+    await open(h);
+    expect(needsLine(h.host, 'statement-import')).toBe('Install all gives it Read only. Your own AI can use 2 of its 4 Recipes then.');
+    // Read + write covers both of Ledger book's, so there is nothing to add.
+    expect(needsLine(h.host, 'ledger-book')).toBe('Month-end closer adds and changes things in it. Install all gives it Read + write.');
+    // The owner left themselves out in step 2, for the Packs it brings in as for this one.
+    tick(owner(h.host), false);
+    expect(needsLine(h.host, 'ledger-book')).toBe('Month-end closer adds and changes things in it. Install all gives it Read + write. '
+      + 'Your own AI can use none of its 2 Recipes, since “You” is not ticked in step 2.');
   });
 });
 

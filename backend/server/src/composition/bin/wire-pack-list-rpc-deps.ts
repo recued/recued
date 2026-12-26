@@ -39,6 +39,8 @@ export interface ComposePackListRpcDepsInput {
   installedPackRefs?: () => ReadonlySet<string>;
   /** D-404 slice E — `PackListRpcDeps.missingThings`. */
   missingThings?: PackListRpcDeps['missingThings'];
+  /** D-247 D15.1 — `PackListRpcDeps.getManifest`. */
+  getManifest?: PackListRpcDeps['getManifest'];
 }
 
 export interface PackListRpcBundle {
@@ -65,6 +67,7 @@ export const composePackListRpcDeps = (
     ...(input.isConnectionSetUp !== undefined ? { isConnectionSetUp: input.isConnectionSetUp } : {}),
     ...(input.installedPackRefs !== undefined ? { installedPackRefs: input.installedPackRefs } : {}),
     ...(input.missingThings !== undefined ? { missingThings: input.missingThings } : {}),
+    ...(input.getManifest !== undefined ? { getManifest: input.getManifest } : {}),
   };
 
   return { packListDeps };

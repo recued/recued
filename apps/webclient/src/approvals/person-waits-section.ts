@@ -2,13 +2,14 @@
  *  a run's step or (ruling 22) a call of the owner's own chat.
  *
  *  Not a decision of the owner's, so not among Pending decisions. Each wait names the check, whom it asked, the action
- *  in words and until when it waits, with Remind, Cancel and ⛔ NO APPROVE: the owner answering in the colleague's place
- *  would be the owner's word, not the check. Cancelling refuses the action (it goes on to the gate's refusal), and an
- *  answer that comes later counts for nothing, so it asks once more before it does. Remind emails the ask again
- *  (ruling 22, slice 1c), at most once an hour. A run's wait links to its run; a chat's, to its chat. */
+ *  in words and until when it waits, if it has a time limit, with Remind, Cancel and ⛔ NO APPROVE: the owner answering in
+ *  the colleague's place would be the owner's word, not the check. Cancelling refuses the action (it goes on to the gate's
+ *  refusal), and an answer that comes later counts for nothing, so it asks once more before it does. Remind emails the ask
+ *  again (ruling 22, slice 1c), at most once an hour, unless they wrote back since. A run's wait links to its run; a
+ *  chat's, to its chat. */
 import type { OwnerCheckPersonRemindOutcome, OwnerCheckPersonWait } from '@recued/contracts';
 
-import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeChatSessionAddress, serializeLogsRunAddress } from '../shell/route.js';
 
 export const PERSON_WAITS_ATTR = 'data-recued-person-waits';
@@ -17,7 +18,8 @@ export const PERSON_WAIT_CANCEL_ATTR = 'data-recued-person-wait-cancel';
 export const PERSON_WAIT_CONFIRM_ATTR = 'data-recued-person-wait-confirm';
 export const PERSON_WAIT_KEEP_ATTR = 'data-recued-person-wait-keep';
 export const PERSON_WAITS_NOTE_ATTR = 'data-recued-person-waits-note';
-/** A colleague's reply that named no answer (2026-12-05). */
+/** A colleague's reply that named no answer (2026-12-05). What they wrote themselves leaves the wait with no time limit
+ *  (2026-12-25); an automatic reply (out of office) is only shown. */
 export const PERSON_WAIT_UNREAD_ATTR = 'data-recued-person-wait-unread';
 /** D-410 ruling 22, slice 1c — Remind, and the link to the chat a call waits in. */
 export const PERSON_WAIT_REMIND_ATTR = 'data-recued-person-wait-remind';
@@ -114,8 +116,9 @@ export const createPersonWaitsSection = (opts: {
     for (const wait of waits) {
       const item = el('li', { class: 'approvals-person-wait', [PERSON_WAIT_ATTR]: wait.ask_id });
       item.appendChild(el('strong', {}, wait.name));
-      item.appendChild(el('p', {}, `Asked ${wait.from.join(' or ')} on ${when(wait.asked_at)}. It waits until `
-        + `${when(wait.expires_at)}; no answer by then refuses the action.`
+      item.appendChild(el('p', {}, `Asked ${wait.from.join(' or ')} on ${when(wait.asked_at)}. `
+        + (wait.wrote_back_at !== undefined ? 'It waits with no time limit, as they wrote back.'
+          : `It waits until ${when(wait.expires_at)}; no answer by then refuses the action.`)
         + (wait.reminded_at !== undefined ? ` You reminded them on ${when(wait.reminded_at)}.` : '')));
       if (wait.details.length > 0) {
         const rows = el('dl', { class: 'approvals-person-wait-details' });
@@ -131,8 +134,12 @@ export const createPersonWaitsSection = (opts: {
       }
       if (wait.unread_reply !== undefined) {
         item.appendChild(el('p', { class: 'approvals-person-wait-warning', [PERSON_WAIT_UNREAD_ATTR]: wait.ask_id },
-          `The reply from ${wait.unread_reply.by} on ${when(wait.unread_reply.at)} could not be read as an answer`
-          + `${quotedReply(wait.unread_reply.text)}. They can reply again with just Approve or Do not approve.`));
+          wait.wrote_back_at !== undefined
+            ? `${wait.unread_reply.by} wrote back on ${when(wait.unread_reply.at)}${quotedReply(wait.unread_reply.text)}. `
+              + 'Only Approve or Do not approve counts as their answer. If they asked you something, answer them yourself, then '
+              + 'remind them.'
+            : `The reply from ${wait.unread_reply.by} on ${when(wait.unread_reply.at)} could not be read as an answer`
+              + `${quotedReply(wait.unread_reply.text)}. They can reply again with just Approve or Do not approve.`));
       }
       if (confirming === wait.ask_id) {
         item.appendChild(el('p', { class: 'approvals-person-wait-warning' },
@@ -177,7 +184,16 @@ export const createPersonWaitsSection = (opts: {
       if (confirming !== null && !next.some((wait) => wait.ask_id === confirming)) confirming = null;
     } catch (err) {
       if (disposed || mine !== seq) return;
-      note = { text: `What waits for a colleague could not be loaded: ${humanizeRpcError(err)}`, warn: true };
+      // A server older than colleague waits (26.11.29 had none) cannot hold one: nothing waits, and the section stays
+      // hidden. It said "could not be loaded: This needs a newer Recued server" on every visit to Approvals, about a
+      // check no such server can ask.
+      if (classifyRpcError(err).code === 'unknown_method') {
+        waits = [];
+        confirming = null;
+        note = null;
+      } else {
+        note = { text: `What waits for a colleague could not be loaded: ${humanizeRpcError(err)}`, warn: true };
+      }
     }
     render();
   };

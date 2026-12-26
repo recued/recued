@@ -56,8 +56,10 @@ import { createOwnerWordLedgerStore, type OwnerWordLedgerStore } from '../storag
 import { createAutomationGateLedgerStore, type AutomationGateLedgerStore } from '../storage/automation-gate-ledger-store.js';
 import { createRunDecisionStore, type RunDecisionStore } from '../storage/run-decision-store.js';
 import { createWorkflowStore, type WorkflowStore } from '../storage/workflow-store.js';
+import { createGoalStore, type GoalStore } from '../goals/goal-store.js';
 import { createOwnerCheckPersonAskStore, type OwnerCheckPersonAskStore } from '../storage/owner-check-person-store.js';
 import { createBrowserPassStore, type BrowserPassStore } from '../storage/browser-pass-store.js';
+import { standingApprovals, type StandingApproval } from '../approval-ahead.js';
 import { createTriggerPreapprovalStore, type TriggerPreapprovalStore } from '../storage/trigger-preapproval-store.js';
 import { createBrowserLoginStore, type BrowserLoginStore } from '../storage/browser-login-store.js';
 
@@ -328,12 +330,17 @@ export interface StorageContext {
   runDecisionStore: RunDecisionStore;
   /** D-410 ruling 23, step 23b — the workflows runs are knots of: a record's, and an occurrence's of more than one knot. */
   workflowStore: WorkflowStore;
+  /** D-419 — the owner's goals. */
+  goalStore: GoalStore;
   /** D-410 ruling 16, part 5c — the asks a check whose evidence is a colleague's yes makes, and their answers. */
   ownerCheckPersonAskStore: OwnerCheckPersonAskStore;
   /** D-335 slice F — passes for Browser Toolkit writes, and what their approvals teach. */
   browserPassStore: BrowserPassStore;
   /** D-341 slice B1 — the owner's standing pre-approvals on triggers. */
   triggerPreapprovalStore: TriggerPreapprovalStore;
+  /** D-420 §10 — what apps and people ran without asking, read before the packs Recued brings were updated: whom to ask the
+   *  owner about once the server runs. */
+  approvalsBeforeStart?: readonly StandingApproval[];
   /** D-339 slice 12a — the owner's chats' switch for a Body's numbers: Off · Ask · Allow. */
   bodyNumbers: BodyNumbersSetting;
   /** D-335 slice Z — the logins the owner remembered for browser steps, sealed under the vault key. */
@@ -780,7 +787,7 @@ export const composeStorageContext = async (
   //   acme     — `expires_at` for the hostname, read directly from `tls_domains`.
   //
   // ⚠ THE CERT READ IS A COLUMN, NOT THE STORE. `SqliteTlsDomainStore.lookup()`
-  // decrypts the private key and warms a per-handshake cache; it needs the
+  // hands out the decrypted private key (`prepare()` decrypts it); it needs the
   // sub-DEK seam and belongs to the listener path, not to a status read. Building
   // a second instance here to learn one integer would drag key material into a
   // display query. This reads `expires_at` and nothing else.
@@ -944,6 +951,7 @@ export const composeStorageContext = async (
   const mailFollowUpStore = createMailFollowUpStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to use reply watches.'));
   const mailFollowUpSendStore = createMailFollowUpSendStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to use reply watches.'));
   const mailWorkStore = createMailWorkStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null));
+  const goalStore = createGoalStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to see your goals.'));
   // Receipt content stays in the owner-only RPC. The bus frame only wakes
   // paired surfaces so reconnect/replay remains safe and bounded.
   gatedActionStore.subscribe(({ record }) => {
@@ -988,6 +996,12 @@ export const composeStorageContext = async (
   // body grant; it installs via the marketplace path, but the wire is symmetric).
   const mcpBodyVisibilityStore: McpBodyVisibilityStore = createMcpBodyVisibilityStore(db);
 
+  let approvalsBeforeStart: readonly StandingApproval[] = [];
+  try {
+    approvalsBeforeStart = standingApprovals(triggerPreapprovalStore, (id) => recipeStore.get(id));
+  } catch (error) {
+    console.warn('[approval-ahead] what runs without asking could not be read; a recipe this start updates asks at its next run', error);
+  }
   const { preInstallFoundationPacks } = await import('../foundation-pack-pre-install.js');
   const foundationResult = await preInstallFoundationPacks({
     recipeStore,
@@ -1182,9 +1196,11 @@ export const composeStorageContext = async (
     automationGateLedgerStore,
     runDecisionStore,
     workflowStore,
+    goalStore,
     ownerCheckPersonAskStore,
     browserPassStore,
     triggerPreapprovalStore,
+    approvalsBeforeStart,
     bodyNumbers,
     browserLoginStore,
     settledRunResults,

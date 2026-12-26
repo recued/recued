@@ -793,6 +793,53 @@ describe('D-201 Slice 1 webhook ingress store', () => {
     ]);
   });
 
+  it('takes an address in the own network only for a sender that can stand there (Slice 10CC)', async () => {
+    const { store } = makeStore();
+    const home = store.create({
+      display_name: 'Front door camera',
+      profile_id: 'generic.static-header-token.v1',
+      environment: 'live',
+      paired_connection_id: null,
+      registration_mode: 'manual',
+      selected_event_types: ['delivery'],
+    });
+    await store.writeCredentialVersion(home.ingress_id, {
+      header_name: 'x-camera',
+      header_token: 'camera-secret',
+    });
+    const address = `http://192.168.1.20:7777/v1/webhooks/${home.public_id}`;
+    for (const wrong of [
+      `http://192.168.1.20:7777/v1/webhooks/${'Z'.repeat(32)}`,
+      `http://name:word@192.168.1.20:7777/v1/webhooks/${home.public_id}`,
+      `${address}?token=1`,
+      `ftp://192.168.1.20/v1/webhooks/${home.public_id}`,
+    ]) {
+      expect(() => store.confirmManualRegistration(home.ingress_id, {
+        requires_handshake: false,
+        endpoint_url: wrong,
+      }), wrong).toThrowError(WebhookIngressStoreError);
+    }
+    expect(store.confirmManualRegistration(home.ingress_id, {
+      requires_handshake: false,
+      endpoint_url: address,
+    })).toMatchObject({
+      confirmed_endpoint_url: address,
+      registration_state: 'registered',
+      intake_state: 'ready',
+    });
+    expect(store.enable(home.ingress_id)).toMatchObject({ intake_state: 'enabled' });
+
+    // Stripe is always on the internet.
+    const { store: other } = makeStore();
+    const stripe = createStripe(other);
+    await other.writeCredentialVersion(stripe.ingress_id, { endpoint_secret: 'secret' });
+    expect(() => other.confirmManualRegistration(stripe.ingress_id, {
+      requires_handshake: false,
+      endpoint_url: `http://192.168.1.20:7777/v1/webhooks/${stripe.public_id}`,
+    })).toThrowError(WebhookIngressStoreError);
+    expect(other.get(stripe.ingress_id)?.confirmed_endpoint_url).toBeNull();
+  });
+
   it('does not clear an unrelated health fault when a manual URL is reconfirmed', async () => {
     const { db, store } = makeStore();
     const row = createStripe(store);

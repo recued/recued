@@ -220,8 +220,9 @@ export type BrowserActStep = BrowserActTab & (
    *  single-page collections without Next. Data steps may follow either. */
   | (BrowserCollectSpec & { readonly do: 'collect'; readonly as?: string })
   | BrowserDataStep
-  /** Capture a table through read_table; neither target selects the first table. */
-  | { readonly do: 'table'; readonly ref?: string; readonly selector?: string;
+  /** Capture a table through read_table; neither target selects the first table. `from` skips that many
+   *  body rows: a cut capture's `next_step` carries it (2026-12-21). */
+  | { readonly do: 'table'; readonly ref?: string; readonly selector?: string; readonly from?: number;
       readonly choices?: readonly BrowserChoiceTarget[]; readonly choose?: BrowserChoiceRanking;
       readonly link_column?: string;
       readonly expected_unique_headers?: readonly string[]; readonly as?: string }
@@ -308,7 +309,7 @@ const STEP_KEYS: Readonly<Record<BrowserActStep['do'], readonly string[]>> = {
   read: ['do', 'form', 'data_format', 'find', 'from', 'chars', 'ready_seconds', 'ref', 'selector', 'as', 'urls', 'urls_from', 'url_field', ...TAB_KEYS],
   collect: ['do', ...BROWSER_COLLECT_KEYS, 'as', ...TAB_KEYS],
   data: ['do', 'source', 'pipeline', 'classify', 'describe', 'return', 'select', 'as', 'retain'],
-  table: ['do', 'ref', 'selector', 'choices', 'choose', 'link_column', 'expected_unique_headers', 'as', ...TAB_KEYS],
+  table: ['do', 'ref', 'selector', 'from', 'choices', 'choose', 'link_column', 'expected_unique_headers', 'as', ...TAB_KEYS],
   ask: ['do', 'question', 'from', ...TAB_KEYS],
   scroll: ['do', ...ELEMENT_KEYS, 'to', 'screen', 'percent', 'viewports', ...TAB_KEYS],
   go: ['do', 'address', 'then_read', 'then_read_form', ...TAB_KEYS],
@@ -846,6 +847,10 @@ const parseBrowserActStepsInner = (
       if (value.ref !== undefined && value.selector !== undefined
         || value.ref !== undefined && !text(value.ref, MAX_SELECTOR)
         || value.selector !== undefined && !text(value.selector, MAX_SELECTOR)) return fail(`${at}: table takes one observed ref or selector, or neither for the first table`);
+      if (value.from !== undefined && (!(typeof value.from === 'number' && Number.isSafeInteger(value.from) && value.from >= 0)
+        || value.choices !== undefined)) {
+        return fail(`${at}: table from is the number of rows to skip on a plain table read: copy it from a cut capture's next_step`);
+      }
       const linkColumn = value.link_column;
       if (linkColumn !== undefined && (!text(linkColumn, 160) || value.choices !== undefined)) {
         return fail(`${at}: table link_column needs an exact data_columns field on a plain table read`);
@@ -889,7 +894,9 @@ const parseBrowserActStepsInner = (
         choose = { column: ranking.column, order: ranking.order, ...(ranking.format ? { format: ranking.format } : {}) };
       }
       steps.push({ ...tab, ...retainedName, do: 'table', ...(typeof value.ref === 'string' ? { ref: value.ref } : {}),
-        ...(typeof value.selector === 'string' ? { selector: value.selector } : {}), ...(choices.length ? { choices } : {}),
+        ...(typeof value.selector === 'string' ? { selector: value.selector } : {}),
+        // 0 skips nothing, so it is dropped: the read is the plain one an older Bridge can run.
+        ...(typeof value.from === 'number' && value.from > 0 ? { from: value.from } : {}), ...(choices.length ? { choices } : {}),
         ...(typeof linkColumn === 'string' ? { link_column: linkColumn } : {}),
         ...(choose ? { choose } : {}), ...(Array.isArray(expected) ? { expected_unique_headers: expected } : {}) });
       continue;
@@ -1014,7 +1021,13 @@ const parseBrowserActStepsInner = (
         || value.data_format !== undefined || value.find !== undefined)) {
         return fail(`${at}: transcript needs a ref or selector for one observed media player. Omit find and data_format`);
       }
-      if (value.find !== undefined && !text(value.find, MAX_FIND)) return fail(`${at}: find is the text of the section to find`);
+      if (value.find !== undefined && !text(value.find, MAX_FIND)) {
+        const problem = typeof value.find === 'string'
+          ? !value.find.trim() ? 'is blank' : 'exceeds ' + MAX_FIND + ' characters'
+          : 'received ' + (value.find === null ? 'null' : Array.isArray(value.find) ? 'an array' : typeof value.find === 'object' ? 'an object' : typeof value.find);
+        return fail(`${at}: find ${problem}. Use one non-empty section heading of at most ${MAX_FIND} characters, `
+          + 'e.g. {"do":"read","find":"History"}. Omit find for an unfiltered read.');
+      }
       if (value.from !== undefined && !(typeof value.from === 'number' && Number.isSafeInteger(value.from)
         && value.from >= (value.form === 'transcript' ? 0 : 1))) {
         return fail(value.form === 'transcript' ? `${at}: from is a nonnegative cue index` : `${at}: from is a line number, such as 213`);

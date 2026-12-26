@@ -35,6 +35,7 @@
  *  Spec: D-149 § A.3 + § A.18.2 + § Must Hold I-1 / I-5 /
  *  I-10. */
 
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
   RECEPTION_ENDPOINT_KIND_SET,
@@ -171,7 +172,12 @@ export interface PublicEndpointRegistryStore {
     expires_at: number | null;
     long_lived_acknowledged_at: number | null;
     metadata: Readonly<Record<string, unknown>>;
+    setup?: { request_id: string; preview_hash: string };
   }): EndpointSummary;
+  /** Only the creating device can reconcile its original immutable draft. */
+  findSetupRequest(id: string): {
+    endpoint_id: string; created_by_client_id: string; setup_preview_hash: string; revoked_at: number | null;
+  } | undefined;
   /** § A.3 endpoint.list — paginated + filtered list view for the
    *  Settings UX renderer. */
   list(filter?: ReceptionEndpointsListFilter): ReadonlyArray<EndpointSummary>;
@@ -309,11 +315,17 @@ export interface PublicEndpointRegistryStore {
    *  `'created'` when the row was just inserted, `'updated'` when it
    *  already existed. */
   upsertReceptionPageSingleton(input: {
+    expected_revision?: string;
     config: ReceptionPageConfig;
     now: number;
     actor_instance_id: string;
-  }): 'created' | 'updated';
+  }): 'created' | 'updated' | 'conflict';
 }
+
+// last_accessed_at is also an access stamp. Compare the actual reviewed content,
+// including writes made within the same millisecond.
+export const receptionPageRevision = (config: ReceptionPageConfig | null): string =>
+  config === null ? 'absent' : createHash('sha256').update(JSON.stringify(config)).digest('hex');
 
 // ────────────────────────────────────────────────────────────────
 // Implementation
@@ -328,12 +340,13 @@ export const createPublicEndpointRegistryStore = (
       endpoint_id, kind, enabled, packet_declaration, bearer_secret_hmac,
       single_use_secret_hmac, consumed_at, consumed_by_visitor_email_encrypted,
       created_at, created_by_client_id, expires_at, long_lived_acknowledged_at,
-      revoked_at, revocation_reason, audit_count, last_accessed_at, metadata_blob
+      revoked_at, revocation_reason, audit_count, last_accessed_at, metadata_blob,
+      setup_request_id, setup_preview_hash
     ) VALUES (
       @endpoint_id, @kind, 0, @packet_declaration, @bearer_secret_hmac,
       NULL, NULL, NULL,
       @created_at, @created_by_client_id, @expires_at, @long_lived_acknowledged_at,
-      NULL, NULL, 0, NULL, @metadata_blob
+      NULL, NULL, 0, NULL, @metadata_blob, @setup_request_id, @setup_preview_hash
     )
   `);
 
@@ -418,7 +431,85 @@ export const createPublicEndpointRegistryStore = (
      WHERE endpoint_id = @endpoint_id
   `);
 
+  const writePage = db.transaction(({
+    config, now, actor_instance_id, expected_revision,
+  }: Parameters<PublicEndpointRegistryStore['upsertReceptionPageSingleton']>[0]) => {
+    // The singleton row carries a sentinel `bearer_secret_hmac` (a
+    // zero-byte buffer) per § A.5.1 "No per-link tokens" — the
+    // listener special-cases the bare `/reception/` path so the
+    // sentinel HMAC is never compared. Stored as a 32-byte zero
+    // buffer to match the HMAC-SHA256 output length of other rows
+    // (defense in depth — if a future migration drops the special
+    // case + treats every row uniformly, the sentinel is
+    // constant-time-comparable but cryptographically unable to
+    // match any real secret).
+    const sentinel_hmac = Buffer.alloc(32, 0);
+    const existing = selectByIdStmt.get({
+      endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
+    }) as RegistryRow | undefined;
+    if (expected_revision !== undefined) {
+      if (existing && (existing.enabled === 0 || existing.revoked_at !== null || existing.kind !== 'reception_page')) {
+        return 'conflict';
+      }
+      const saved = existing ? parseMetadataBlob(existing.metadata_blob) as unknown as ReceptionPageConfig : null;
+      if (expected_revision !== receptionPageRevision(saved)) return 'conflict';
+    }
+    if (!existing) {
+      insertStmt.run({
+        endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
+        kind: 'reception_page',
+        packet_declaration: JSON.stringify({
+          packet_kind: 'reception_page_packet',
+          source_query_ref: { kind: 'reception_page_config' },
+        } satisfies PacketDeclaration),
+        bearer_secret_hmac: sentinel_hmac,
+        created_at: now,
+        created_by_client_id: actor_instance_id,
+        expires_at: null,
+        long_lived_acknowledged_at: now,
+        setup_request_id: null, setup_preview_hash: null,
+        metadata_blob: JSON.stringify(config),
+      });
+      // Flip enabled to 1 on first upsert — the singleton is always
+      // reachable per § A.5.1 (the page exists at `/reception/`
+      // regardless of section toggles; sections-all-off surfaces
+      // the substrate placeholder). The default-off enforcement
+      // around link-style endpoints does not apply here because
+      // the singleton has no bearer secret to leak.
+      enableStmt.run({ endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID });
+      bumpAuditStmt.run({
+        endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
+        now,
+      });
+      return 'created';
+    }
+    // Update path — replace the metadata_blob + bump last_accessed_at
+    // (which doubles as the most-recent-upsert stamp for the
+    // singleton). Re-stamping `created_at` is intentional: the
+    // singleton's first-upsert stamp records when Mary first
+    // configured the page, not when the row was last touched.
+    const updateStmt = db.prepare(`
+      UPDATE public_endpoint_registry
+         SET metadata_blob = @metadata_blob,
+             last_accessed_at = @now,
+             audit_count = audit_count + 1
+       WHERE endpoint_id = @endpoint_id
+    `);
+    updateStmt.run({
+      endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
+      metadata_blob: JSON.stringify(config),
+      now,
+    });
+    return 'updated';
+  });
+
   return {
+    findSetupRequest(id) {
+      return db.prepare(`SELECT endpoint_id, created_by_client_id, setup_preview_hash, revoked_at
+        FROM public_endpoint_registry WHERE setup_request_id = ?`).get(id) as
+          ReturnType<PublicEndpointRegistryStore['findSetupRequest']>;
+    },
+
     create(input) {
       insertStmt.run({
         endpoint_id: input.endpoint_id,
@@ -429,6 +520,8 @@ export const createPublicEndpointRegistryStore = (
         created_by_client_id: input.created_by_client_id,
         expires_at: input.expires_at,
         long_lived_acknowledged_at: input.long_lived_acknowledged_at,
+        setup_request_id: input.setup?.request_id ?? null,
+        setup_preview_hash: input.setup?.preview_hash ?? null,
         metadata_blob: JSON.stringify(input.metadata),
       });
       const row = selectByIdStmt.get({ endpoint_id: input.endpoint_id }) as
@@ -734,66 +827,6 @@ export const createPublicEndpointRegistryStore = (
       return parsed as unknown as ReceptionPageConfig;
     },
 
-    upsertReceptionPageSingleton({ config, now, actor_instance_id }) {
-      // The singleton row carries a sentinel `bearer_secret_hmac` (a
-      // zero-byte buffer) per § A.5.1 "No per-link tokens" — the
-      // listener special-cases the bare `/reception/` path so the
-      // sentinel HMAC is never compared. Stored as a 32-byte zero
-      // buffer to match the HMAC-SHA256 output length of other rows
-      // (defense in depth — if a future migration drops the special
-      // case + treats every row uniformly, the sentinel is
-      // constant-time-comparable but cryptographically unable to
-      // match any real secret).
-      const sentinel_hmac = Buffer.alloc(32, 0);
-      const existing = selectByIdStmt.get({
-        endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
-      }) as RegistryRow | undefined;
-      if (!existing) {
-        insertStmt.run({
-          endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
-          kind: 'reception_page',
-          packet_declaration: JSON.stringify({
-            packet_kind: 'reception_page_packet',
-            source_query_ref: { kind: 'reception_page_config' },
-          } satisfies PacketDeclaration),
-          bearer_secret_hmac: sentinel_hmac,
-          created_at: now,
-          created_by_client_id: actor_instance_id,
-          expires_at: null,
-          long_lived_acknowledged_at: now,
-          metadata_blob: JSON.stringify(config),
-        });
-        // Flip enabled to 1 on first upsert — the singleton is always
-        // reachable per § A.5.1 (the page exists at `/reception/`
-        // regardless of section toggles; sections-all-off surfaces
-        // the substrate placeholder). The default-off enforcement
-        // around link-style endpoints does not apply here because
-        // the singleton has no bearer secret to leak.
-        enableStmt.run({ endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID });
-        bumpAuditStmt.run({
-          endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
-          now,
-        });
-        return 'created';
-      }
-      // Update path — replace the metadata_blob + bump last_accessed_at
-      // (which doubles as the most-recent-upsert stamp for the
-      // singleton). Re-stamping `created_at` is intentional: the
-      // singleton's first-upsert stamp records when Mary first
-      // configured the page, not when the row was last touched.
-      const updateStmt = db.prepare(`
-        UPDATE public_endpoint_registry
-           SET metadata_blob = @metadata_blob,
-               last_accessed_at = @now,
-               audit_count = audit_count + 1
-         WHERE endpoint_id = @endpoint_id
-      `);
-      updateStmt.run({
-        endpoint_id: RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
-        metadata_blob: JSON.stringify(config),
-        now,
-      });
-      return 'updated';
-    },
+    upsertReceptionPageSingleton: input => writePage.immediate(input),
   };
 };

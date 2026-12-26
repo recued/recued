@@ -139,7 +139,7 @@ describe('the card for a held send', () => {
       { label: 'body', value: 'Hi Dana,\n\nPlease find attached the notes from our kickoff.' },
       { label: 'body_format', value: 'text' },
       { label: 'attachments', value: 'kickoff-notes.md (clients folder: Sandhurst/kickoff-notes.md)' },
-      { label: 'Not set', value: 'Reconciliation ID' },
+      // 2026-12-24 — its `reconciliation_id` keeps the send from going twice: a retry key, and no row.
       { label: 'Empty', value: 'CC, BCC, In reply to, References, Reply to' },
     ]);
   });

@@ -1,4 +1,4 @@
-import { typedKernelArguments, type KernelArgumentSchema } from '@recued/contracts';
+import { getKernelOp, typedKernelArguments, workWriteFieldIssue, type KernelArgumentSchema } from '@recued/contracts';
 import { referencePath as formatReferencePath } from './reference-locations.js';
 import { REF_PATTERN, type AddFn } from './helpers.js';
 
@@ -43,7 +43,20 @@ export const validateKernelArguments = (recipe: Record<string, unknown>, add: Ad
   for (const group of ['steps', 'prefetch_steps', 'trigger_steps']) {
     const steps = recipe[group]; if (!Array.isArray(steps)) continue;
     steps.forEach((step, index) => {
-      if (!object(step) || typeof step.op !== 'string') return;
+      if (!object(step)) return;
+      // Check literal names even when the value comes from a reference. A
+      // computed name can only be checked once the step has been resolved.
+      const slug = typeof step.op === 'string' ? getKernelOp(step.op)?.backing_slug : step.ingredient;
+      const source = typeof step.op === 'string' ? 'args' : 'input';
+      const input = step[source];
+      if (typeof slug === 'string' && object(input)) {
+        for (const field of Object.keys(input)) {
+          if (dynamic(field)) continue;
+          const issue = workWriteFieldIssue(slug, field);
+          if (issue) add('error', 'kernel_argument_unknown', formatReferencePath([group, index, source, field]), issue);
+        }
+      }
+      if (typeof step.op !== 'string') return;
       const schema = typedKernelArguments(step.op, object(step.args) ? step.args : {}); if (!schema) return;
       visit(step.args === undefined ? {} : step.args, schema, [group, index, 'args']);
     });

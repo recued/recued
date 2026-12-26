@@ -6,7 +6,7 @@
  * hidden-input synchronization, and best-effort label hydration.
  */
 
-import type { VariableDefault } from '@recued/contracts';
+import { recordRefTarget, recordRefWords, type VariableDefault } from '@recued/contracts';
 
 import {
   RECORD_REF_VARIABLE_ATTR,
@@ -20,7 +20,8 @@ import {
   type RefPickerSearchCaller,
 } from './ref-picker/index.js';
 
-/** Build a search caller for one entity, optionally narrowed by equality
+/** Build a search caller for one entity, as the variable names it (another
+ * pack's with that pack, `recordRefTarget`), optionally narrowed by equality
  * filters declared on the variable. The filter is discovery UX, not auth. */
 export type RecordRefVariableSearch = (
   entity: string,
@@ -109,7 +110,7 @@ export const wireRecordRefVariables = (
       search,
       config: {
         pickerId,
-        placeholder: `Search ${shape.entity.replace(/_/g, ' ')}`,
+        placeholder: `Search ${recordRefWords(shape.entity)}`,
         ariaLabel: `Choose ${shape.label}`,
         emptyText: 'No matching records.',
       },
@@ -127,7 +128,7 @@ export const wireRecordRefVariables = (
     // after mounting, but only relabel if the same id is still selected: a slow
     // hydration must never overwrite a choice the owner made meanwhile.
     if (raw !== '') {
-      const entityPrefix = `${shape.entity}/`;
+      const entityPrefix = `${recordRefTarget(shape.entity)?.entity ?? shape.entity}/`;
       const lookup = raw.startsWith(entityPrefix)
         ? raw.slice(entityPrefix.length)
         : raw;

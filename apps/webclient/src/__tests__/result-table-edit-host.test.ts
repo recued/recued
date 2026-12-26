@@ -3,6 +3,7 @@ import {
   RECORD_REF_CELL_ATTR,
   RECORD_REF_CELL_ENTITY_ATTR,
   RECORD_REF_CELL_FILTER_ATTR,
+  RECORD_REF_VARIABLE_ATTR,
   RefPicker,
 } from '@recued/ui-shared';
 
@@ -19,6 +20,7 @@ import {
   restoreResultFilterActionFocus,
   restoreResultTableEditSubmitFocus,
   syncResultTableEditChrome,
+  wireResultFilterRefPickers,
   wireResultTableEditRefPickers,
 } from '../recipes/result-table-edit-host.js';
 
@@ -299,6 +301,50 @@ describe('shared result table edit host', () => {
       'tag_ref',
       '',
     );
+    handles[0]!.destroy();
+  });
+
+  /** 2026-12-25 — "Book ticked lines to" could be chosen by its name in the window that starts the run, and on the page that
+   *  the run then shows it was a plain box that wanted the id. */
+  const filter = { section_index: 1, recipe_hash: 'stored-hash', recipe_id: 'book-lines', fields: ['period', 'to_account'], hidden: [], submit: 'Show',
+    definitions: { period: { label: 'Month', type: 'string' }, to_account: { label: 'Book ticked lines to', type: 'record_ref', entity: 'recued-core.ledger-book.account' } },
+    values: { period: '2026-08', to_account: 'supplies' }, declared: ['period', 'to_account'] };
+
+  it('offers a stored record by its name in the form of a result, where the page can search', () => {
+    const section = { type: 'filter', data: {}, filter } as never;
+    const registry = createResultActionRegistry([], new Map(), false, new Set(), new Map(), new Set());
+    const drawn = (canSearch: boolean) => renderRecipeResultSection(section, registry, new Map(), 'book-lines', false, new Map(), false, canSearch);
+    expect(drawn(true)).toContain('data-ref-picker="result-filter-1-record-ref-to_account"');
+    expect(drawn(true)).toContain('data-recued-record-ref-entity="recued-core.ledger-book.account"');
+    expect(drawn(false)).not.toContain('data-ref-picker=');
+    expect(drawn(false)).toContain('data-var-key="to_account"');
+  });
+
+  it('hands the record chosen there to the form, by its id', async () => {
+    const root = new FakeNode();
+    const form = root.append(new FakeNode()); form.setAttribute(RECIPES_ROUTE_RESULT_FILTER_ATTR, 'book-lines:stored-hash:1');
+    const row = form.append(new FakeNode()); row.setAttribute(RECORD_REF_VARIABLE_ATTR, 'to_account');
+    const shell = row.append(new FakeNode()); shell.setAttribute('data-ref-picker', 'result-filter-1-record-ref-to_account');
+    const field = shell.append(new FakeNode());
+    const input = field.append(new FakeNode()); input.setAttribute(RefPicker.REF_PICKER_INPUT_ATTR, '');
+    field.append(new FakeNode()).setAttribute(RefPicker.REF_PICKER_CLEAR_ATTR, '');
+    shell.append(new FakeNode()).setAttribute(RefPicker.REF_PICKER_RESULTS_ATTR, '');
+    const hidden = row.append(new FakeNode()); hidden.setAttribute('data-var-key', 'to_account');
+    const caller = vi.fn<RefPicker.RefPickerSearchCaller>(async () => [{ id: 'bank', label: 'Business account' }, { id: 'supplies', label: 'Supplies' }]);
+    const search = vi.fn(() => caller), onChange = vi.fn();
+    const wired = (active: Parameters<typeof wireResultFilterRefPickers>[1]['active']) => wireResultFilterRefPickers(root as unknown as ParentNode, { search, active, onChange });
+    expect(wired(() => null)).toEqual([]);
+    const handles = wired(() => ({ descriptor: filter as never, state: { draft_values: { period: '2026-08', to_account: 'supplies' } } }));
+    expect(handles).toHaveLength(1);
+    expect(search).toHaveBeenCalledWith('recued-core.ledger-book.account', {});
+    // What the form holds is shown by its name.
+    await settle(); await settle();
+    expect(input.value).toBe('Supplies');
+    emit(shell, 'focusin', input); await settle();
+    const option = new FakeNode(); option.parentElement = shell; option.setAttribute(RefPicker.REF_PICKER_OPTION_INDEX_ATTR, '0');
+    emit(shell, 'mousedown', option);
+    expect(onChange).toHaveBeenLastCalledWith(form, 'book-lines:stored-hash:1', 'to_account', 'bank');
+    expect(hidden.value).toBe('bank');
     handles[0]!.destroy();
   });
 });

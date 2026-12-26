@@ -1,7 +1,7 @@
 import { BROWSER_ACT_MAX_STEPS, BROWSER_DATA_LATEST_REF, BROWSER_DATA_REF, BROWSER_OBSERVED_NUMBER_FORMAT, BROWSER_COLLECT_MAX_PAGES, BROWSER_COLLECT_MAX_ITEMS, BRIDGE_TEXT_MAX_CHARS,
   browserConcatProjection, browserConvertedEnrichmentPipeline, browserDataAlias, browserDataOutputName, browserDisplayedNumberFields, browserItemReferences, browserLiteralFilter, isBridgeFormControls, isBridgeTableCellLinks, isBrowserControlEvidence, isBrowserExtractionTargets, isBrowserJsonNamedGroupMismatch, isBrowserJsonRowGroups, isBrowserJsonRowIssues, isBrowserJsonRowMismatch,
   isBrowserDataLatest, isBrowserDataRanking, isBrowserEnrichmentInputsStep, isBrowserNumberFormat, isBrowserObservedNumberFormat, isBrowserPostActionState, isBrowserReadState,
-  parseBrowserActSteps, parseBrowserDataStep, readBrowserFailure, type BrowserActStep, type BrowserDataFailure, type BrowserDataOperation, type BrowserDataStep, type BrowserJsonRowGroup,
+  parseBrowserActSteps, parseBrowserDataStep, readBrowserFailure, type BrowserActStep, type BrowserDataFailure, type BrowserDataOperation, type BrowserDataStep, type BrowserFailureDetails, type BrowserJsonRowGroup,
   type BrowserJsonRowMismatch, type BrowserJsonRowsRecovery, type ChatPriorToolCall } from '@recued/contracts';
 import { collectionSourceCounts, recoveredCollectionChain } from './bridges/browser-data-store.js';
 import { inferBrowserNumberFormat, isBrowserCurrencyMarkerRepair } from './bridges/browser-data-numeric.js';
@@ -745,8 +745,13 @@ const computedConcatOption = (failure: BrowserDataFailure | undefined) => {
         : 'The batch already computed these rows. Run this checked data-only step to append those results in order with their added columns and original cell values. Reuse the returned data_ref for this group. The rest of the batch is pending.') };
 };
 
+const plainConcat = (op: BrowserDataOperation, allowId: boolean) =>
+  (op.transform === 'array.concat' || op.transform === 'table.concat')
+  && Object.keys(op).every(key => key === 'transform' || key === 'other' || allowId && key === 'id'
+    || key === 'schema' && op.transform === 'table.concat' && op.schema === 'strict');
+
 const concatOperandRef = (op: BrowserDataOperation, allowId: boolean) => {
-  if (op.transform !== 'array.concat' || !Object.keys(op).every(key => key === 'transform' || key === 'other' || allowId && key === 'id')
+  if (!plainConcat(op, allowId)
     || !object(op.other) || Object.keys(op.other).length !== 1 || !dataRef(op.other.data_ref)) return;
   return op.other.data_ref;
 };
@@ -755,12 +760,24 @@ const concatOperandRef = (op: BrowserDataOperation, allowId: boolean) => {
  * and writes are outside the checked append and stay pending. */
 export function checkedConcatForMissingSource(first: BrowserActStep | undefined, plan: BrowserActStep | undefined):
   BrowserDataStep | undefined {
-  if (first?.do !== 'data' || first.source !== undefined || !first.pipeline
-    || plan?.do !== 'data' || !dataRef(plan.source) || !plan.pipeline || !plan.pipeline.length || plan.pipeline.length > 3
+  if (first?.do !== 'data' || first.source !== undefined || !first.pipeline?.length
+    || plan?.do !== 'data' || !dataRef(plan.source) || !plan.pipeline?.length || JSON.stringify(plan).length > 2_000
     || !Object.keys(plan).every(key => ['do', 'source', 'pipeline'].includes(key))) return;
-  const refs = plan.pipeline.map(op => concatOperandRef(op, false));
-  if (!refs.every((ref, index) => ref && first.pipeline![index] && concatOperandRef(first.pipeline![index]!, true) === ref)
-    || new Set([plan.source, ...refs]).size !== refs.length + 1) return;
+  // A retry may copy just the pipeline or list the starting operand again.
+  // Neither spelling supplies data.source in a fresh batch.
+  const head = first.pipeline[0]!;
+  const offset = concatOperandRef(head, true) === plan.source ? 1 : 0;
+  if (offset && head.schema !== plan.pipeline[0]!.schema) return;
+  const seen = new Set([plan.source]);
+  for (const [index, op] of plan.pipeline.entries()) {
+    const ref = concatOperandRef(op, false);
+    const copy = first.pipeline[index + offset];
+    if (!ref || seen.has(ref) || !copy || copy.transform !== op.transform || op.transform !== head.transform
+      || copy.schema !== op.schema || concatOperandRef(copy, true) !== ref) return;
+    seen.add(ref);
+  }
+  const next = first.pipeline[plan.pipeline.length + offset]?.transform;
+  if (next === 'array.concat' || next === 'table.concat') return;
   return plan;
 }
 
@@ -895,7 +912,7 @@ export function activeBrowserDataArgumentRecovery(call: ChatPriorToolCall | unde
         next_call: { tool: call.tool_name, args: { steps: recovered.steps } },
         note: recovered.steps.length === 2
           ? 'Run this checked data-only call to recover both groups. The first result, enrichment_inputs, contains the filtered source rows used by these calculations. The final result contains the appended calculated rows. Use their exact data_refs to assemble the draft.'
-          : 'Run this checked append with its explicit data.source. Use the returned data_ref for these rows. Prepare other groups separately before assembling the final draft. No step of the refused batch ran.' };
+          : 'Copy the entire data step, including source. Use its returned data_ref for any remaining calculations. No step of the refused batch ran.' };
     }
   }
   const enriched = guidance.options.find(option => object(option) && option.kind === 'prepare_enriched_numeric_inputs');
@@ -947,6 +964,54 @@ export function activeBrowserDataArgumentRecovery(call: ChatPriorToolCall | unde
       : 'No part of the previous batch ran. Use this checked data-only call and review its result before continuing with any browser action.' };
 }
 
+/** A batch may list every capture, or only the operands after an omitted
+ * starting table. Only the first case authorizes automatic continuation.
+ * The second offers a choice over the retained rows, never another click. */
+function tableAppendPlan(args: Record<string, unknown>, details: BrowserFailureDetails, mode: 'listed' | 'include_first') {
+  const { batch_progress: progress, completed_data: rows, data_failure: failure, post_action: post } = details;
+  const proof = failure?.repeated_concat;
+  const start = mode === 'listed' ? 0 : 1;
+  if (!proof || proof.covered_by || !rows?.length || details.completed_data_truncated || details.executed === false
+    || details.failure_observation || details.completed_files?.length || details.check_failure || details.ready_failure
+    || !progress || progress.failed_step !== progress.total_steps || progress.completed_steps.length !== progress.failed_step - 1
+    || progress.effects.some(effect => effect.step >= progress.failed_step || effect.attempted !== effect.acknowledged)
+    || progress.effects.length && !post
+    || post && (post.action_status !== 'acknowledged' || post.check_status === 'failed' || post.check_status === 'unknown')
+    || proof.operand !== rows.length - start || new Set(rows.map(row => row.data_ref)).size !== rows.length
+    || proof.row_count !== rows.slice(start).reduce((sum, row) => sum + (row.row_count ?? 0), 0)) return;
+  const plan = parseBrowserActSteps(args.steps, { page: args.page });
+  if (!plan.ok || plan.steps.length !== progress.total_steps) return;
+  const last = plan.steps.at(-1);
+  if (last?.do !== 'data' || last.source !== undefined || !last.pipeline) return;
+  if (mode === 'listed' && (last.pipeline.length !== rows.length
+    || !Object.keys(last).every(key => ['do', 'as', 'pipeline'].includes(key)))) return;
+  const captures = plan.steps.flatMap((step, index) => step.do === 'table' ? [{ step, index }] : []);
+  if (captures.length !== rows.length || new Set(captures.map(({ step }) => step.as)).size !== rows.length) return;
+  const first = captures[0]!.step;
+  if (mode === 'include_first' && (!first.selector || captures.some(({ step }) =>
+    step.selector !== first.selector || step.page !== first.page)
+    || last.pipeline.slice(proof.operand).some(op => op.transform === 'array.concat' || op.transform === 'table.concat'))) return;
+  const fields = canonicalJSONStringify(rows[0]!.fields);
+  const pipeline: BrowserDataOperation[] = [];
+  for (const [i, row] of rows.entries()) {
+    const { step, index } = captures[i]!;
+    if (row.step !== index + 1 || row.from !== 'table' || !row.source_complete || !row.fields_complete || !row.row_count
+      || !row.fields.length || row.positional_columns || canonicalJSONStringify(row.fields) !== fields
+      || !step.as || step.choices) return;
+    if (i < start) continue;
+    const op = last.pipeline[i - start];
+    if (!op || browserDataAlias(op.other) !== step.as || op.transform !== failure.transform || !plainConcat(op, true)) return;
+    if (i > 0) {
+      const { id: _id, ...append } = op;
+      pipeline.push({ ...append, other: { data_ref: row.data_ref } });
+    }
+  }
+  const expected = { do: 'data', source: rows[start]!.data_ref, pipeline: pipeline.slice(start) };
+  if (canonicalJSONStringify(proof.step) !== canonicalJSONStringify(expected)) return;
+  const step: BrowserDataStep = { do: 'data', source: rows[0]!.data_ref, pipeline };
+  if (validExample(step)) return { step, row_count: rows.reduce((sum, row) => sum + row.row_count!, 0) };
+}
+
 /** Dispatch only checked computations over retained data. The stopped
  * program's later steps still need their own model decision. */
 export function checkedBrowserDataContinuation(call: ChatPriorToolCall | undefined) {
@@ -961,6 +1026,11 @@ export function checkedBrowserDataContinuation(call: ChatPriorToolCall | undefin
   const [error] = call.result.errors;
   if (!object(error) || !object(error.source) || error.source.ingredient_slug !== 'dom-act') return;
   const details = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
+  if (details?.data_failure?.repeated_concat && error.code === 'DOM_CHECK_FAILED'
+    && /^(recued-core|kitchen)\/act-on-web-page$/u.test(call.tool_name)) {
+    const append = tableAppendPlan(call.args, details, 'listed');
+    if (append) return { tool: call.tool_name, args: { steps: [append.step] } };
+  }
   const mismatch = details?.json_row_mismatch;
   const merge = mismatch && browserJsonRetainedGroupsStep(mismatch);
   const rows = details?.json_rows_recovery;
@@ -1133,6 +1203,17 @@ export function activeBrowserRecovery(call: ChatPriorToolCall | undefined) {
       const joinPrefix = checkedDataRecovery(call.tool_name, joinPrefixOption(data), failure?.details.batch_progress?.failed_step);
       if (joinPrefix) return joinPrefix;
       const append = data?.repeated_concat;
+      if (append && failure && object(call.args) && error.code === 'DOM_CHECK_FAILED') {
+        const all = tableAppendPlan(call.args, failure.details, 'include_first');
+        if (all) return {
+          state: 'implicit_append_source_repeated', operand: append.operand, row_count: all.row_count,
+          failed_step: failure.details.batch_progress!.failed_step,
+          next_call: { tool: call.tool_name, args: { steps: [all.step] } },
+          note: 'The listed operands alone omit the first table capture and contain ' + append.row_count + ' rows. '
+            + 'For all ' + all.row_count + ' captured rows, use next_call with its explicit source. '
+            + 'For a subset choose the intended source and operands explicitly. Apply any remaining transforms after the append. Do not repeat navigation.',
+        };
+      }
       if (append) return {
         state: 'implicit_append_source_repeated', operand: append.operand, row_count: append.row_count,
         failed_step: failure?.details.batch_progress?.failed_step ?? 1,
@@ -1141,7 +1222,7 @@ export function activeBrowserRecovery(call: ChatPriorToolCall | undefined) {
           ? 'The latest rows are a selection from one of the listed append inputs. This checked data-only call starts with the listed inputs in order and keeps the filters. '
           : append.step.pipeline?.at(-1)?.transform === 'table.rows'
             ? 'The append used the last selection twice. This checked data-only call combines the two distinct selections and preserves the requested column order. '
-            : 'The implicit starting rows are already listed in the append. This data-only call uses the listed operands in order. ')
+            : 'The implicit source would repeat a listed input. Copy next_call including source to append each dataset once in order, keeping equal rows. Leave completed actions alone. ')
           + 'Review the returned rows before resuming the unfinished work.',
       };
       const missing = data?.concat_input_missing;
@@ -1732,6 +1813,22 @@ export const browserAgentGuidance = (result: Record<string, unknown>): Record<st
               : 'value is the selected record at the computed extreme of the ranked input. When the rank matches the requested criteria and scope, take the answer from this record and ranking.score.')
             : scalarOnly ? 'Only the returned scalar value or named fields are available, with no accompanying records or unreturned fields. Answer directly when this value and earlier returned evidence satisfy the request. For missing names, titles or other record fields, query retained input_source in a data-only call, preserving the requested filter and projection. Do not infer those facts or replay collection with a page handle from before pagination. Source coverage still applies.'
             : 'The computed value is already returned. If all requested actions and verification are complete and it supplies the requested facts, produce the requested JSON/text directly, including field names and simple presentation edits. Do not run a formatting pipeline just to match the answer shape.' + coverageNote };
+        // 2026-12-20 — a filter that matched nothing in a table capture cut short: the row may lie past the captured
+        // rows, which a query of the same capture cannot reach (bench AR64: Qwen sent the same table and filter until
+        // the turn was stopped). First, so it is the option read; `browser-data-pipeline.ts` names the filter's text.
+        const pastCapture = empty && value.source_complete === false && object(value.capture_find)
+          && handle(value.capture_find.page) && typeof value.capture_find.find === 'string' ? value.capture_find : undefined;
+        if (pastCapture) add('find_past_capture',
+          'The filter matched none of the rows this table capture holds, and the table has more. This read searches the whole page for the filter\'s text.',
+          { do: 'read', page: pastCapture.page, form: 'outline', find: pastCapture.find });
+        // 2026-12-21 — and the table's own next rows, when the Bridge said where they start (`table_row_windows`).
+        const nextRows = empty && value.source_complete === false && object(value.capture_next) && value.capture_next.do === 'table'
+          && handle(value.capture_next.page) && Number.isSafeInteger(value.capture_next.from) && Number(value.capture_next.from) > 0
+          ? value.capture_next : undefined;
+        if (nextRows) add('next_rows',
+          'The filter matched none of the rows this table capture holds, and the table has more. This reads its next rows; run the same filter on them.',
+          { do: 'table', page: nextRows.page, ...(typeof nextRows.ref === 'string' ? { ref: nextRows.ref } : {}),
+            ...(typeof nextRows.selector === 'string' ? { selector: nextRows.selector } : {}), from: nextRows.from });
         if (object(value.input_source) && (empty || scalarOnly && (!ranking || ranking.tied)) && value.input_source.kind === 'array' && dataRef(value.input_source.data_ref)) add('inspect_query_source',
           'Only if record facts are missing: query this retained input with the requested filter/projection. This bounded preview is an example, not a replacement query or coverage proof. No browser action is replayed.',
           { do: 'data', source: value.input_source.data_ref, pipeline: [{ transform: 'slice', start: 0, end: 10 }] });

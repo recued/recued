@@ -427,8 +427,7 @@ const wsDeps = (
   return { deps, ws };
 };
 
-/** Build mcp deps wired to a mock stdio spawner. stdio has no auth, so
- *  `decodeAuth` is a never-called stub (the stdio path doesn't decode). */
+/** Build mcp deps wired to a mock stdio spawner, for a program that needs no key. */
 const stdioDeps = (
   responder: (frame: WsFrame) => MockReply,
   opts: Parameters<typeof mockStdio>[1] = {},
@@ -936,6 +935,38 @@ describe('connection.mcp handler — transport dispatch', () => {
     )).resolves.toMatchObject({ ok: true, tools: ['legacy-search'] });
     expect(calls.map((call) => call.method)).toEqual(['GET', 'POST', 'POST', 'POST']);
     expect(calls[1]?.url).toBe('https://mcp.example/messages?s=1');
+  });
+
+  it('removes the opening credential from a later tool error on a pooled two-endpoint SSE session', async () => {
+    const encoder = new TextEncoder();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const { fetch: fetchImpl } = captureFetch(call => {
+      if (call.method === 'GET') {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            controller.enqueue(encoder.encode('event: endpoint\ndata: /messages\n\n'));
+          },
+        }), { headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (!call.url.endsWith('/messages')) return new Response(null, { status: 405 });
+      const { id, method } = JSON.parse(call.body!);
+      if (id !== undefined) {
+        const result = method === 'initialize' ? { protocolVersion: '2024-11-05', capabilities: {} }
+          : { isError: true, content: [{ type: 'text', text: 'Check opening-token' }] };
+        stream.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`));
+      }
+      return new Response(null, { status: 202 });
+    });
+    let token = 'opening-token';
+    const handler = createConnectionMcpHandler({ decodeAuth: async () => ({ type: 'bearer', token }), fetchImpl });
+    try {
+      await handler(mkRow(), { tool: 'change' }, mkCall());
+      token = 'later-token';
+      await expect(handler(mkRow(), { tool: 'change' }, mkCall())).resolves.toMatchObject({
+        status: 'tool_error', result: { content: [{ text: 'Check ***' }] },
+      });
+    } finally { stream?.close(); }
   });
 
   it('does not downgrade when HTTP discovery returns a recognized modern error', async () => {
@@ -1939,6 +1970,17 @@ describe('connection.mcp handler — websocket transport', () => {
       .resolves.toEqual({ status: 'tool_error', result: toolResult, headers: undefined });
   });
 
+  it('takes the handshake key out of a JSON-RPC error on a reused websocket', async () => {
+    const { deps, ws } = wsDeps({ type: 'bearer', token: 'opening-token' },
+      () => ({ error: { code: -32000, message: 'Check opening-token' } }));
+    const handler = createConnectionMcpHandler(deps);
+    await handler(wsRow(), { tool: 'list' }, mkCall());
+    await expect(handler(wsRow(), { tool: 'change' }, mkCall())).resolves.toMatchObject({
+      status: 'tool_error', result: { code: -32000, message: 'Check ***' },
+    });
+    expect(ws.connects).toHaveLength(1);
+  });
+
   it('reuses one socket + one modern discovery across calls to the same record', async () => {
     const { deps, ws } = wsDeps({ type: 'none' }, () => ({ result: { ok: true } }));
     const handler = createConnectionMcpHandler(deps);
@@ -2235,6 +2277,24 @@ describe('connection.mcp handler — stdio transport', () => {
     });
   });
 
+  it('removes the local program’s key from both forms of error on the same stdio child', async () => {
+    const value = 'sample-stdio-value';
+    let calls = 0;
+    const { deps, stdio } = stdioDeps(() => ++calls === 1
+      ? { error: { code: -32001, message: 'Check ' + value } }
+      : { result: { isError: true, content: [{ type: 'text', text: 'Replace ' + value }] } },
+    {}, { decodeAuth: async () => ({ type: 'env', variables: [{ env_name: 'APP_KEY', value }] }) });
+    const handler = createConnectionMcpHandler(deps);
+    const change = () => handler(stdioRow(), { tool: 'change' }, mkCall({ risk_tier: 'write' }));
+    const replies = [await change(), await change()];
+    expect(stdio.spawns).toHaveLength(1);
+    expect(stdio.spawns[0]!.env).toEqual({ APP_KEY: value });
+    expect(replies).toMatchObject([
+      { status: 'tool_error', result: { code: -32001, message: 'Check ***' } },
+      { status: 'tool_error', result: { isError: true, content: [{ type: 'text', text: 'Replace ***' }] } },
+    ]);
+  });
+
   it('resource read over stdio → resources/read JSON-RPC', async () => {
     const { deps, stdio } = stdioDeps(() => ({ result: { contents: [{ uri: 'file:///a', text: 'hi' }] } }));
     const handler = createConnectionMcpHandler(deps);
@@ -2422,12 +2482,15 @@ describe('connection.mcp handler — stdio transport', () => {
     expect(stdio.spawns).toHaveLength(0);
   });
 
-  it('allows a bare PATH-resolved command name (npx / uvx)', async () => {
+  it.each([
+    ['a bare PATH-resolved command name (npx / uvx)', 'npx'],
+    ['a Windows path with forward slashes', 'C:/Program Files/nodejs/npx.cmd'],
+  ])('allows %s', async (_, command) => {
     const { deps, stdio } = stdioDeps(() => ({ result: {} }));
     const handler = createConnectionMcpHandler(deps);
-    const row = stdioRow({ config_json: '{"transport":"stdio","command":"npx"}' });
+    const row = stdioRow({ config_json: JSON.stringify({ transport: 'stdio', command }) });
     await expect(handler(row, { tool: 'list' }, mkCall())).resolves.toBeDefined();
-    expect(stdio.spawns[0]!.command).toBe('npx');
+    expect(stdio.spawns[0]!.command).toBe(command);
   });
 
   it('throws IOVF when config.args is not a string array', async () => {

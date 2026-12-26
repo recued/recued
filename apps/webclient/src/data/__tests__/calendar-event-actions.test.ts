@@ -22,8 +22,8 @@ describe('Calendar event quick actions', () => {
 
   it('copies the event zone and both readings of a repeated hour with the location and saved link', () => {
     const text = calendarEventCopyText(event);
-    expect(text).toContain('Launch planning\nStart: Sunday, November 1, 2026 at 1:30:00 AM PDT');
-    expect(text).toContain('End: Sunday, November 1, 2026 at 1:30:00 AM PST');
+    expect(text).toContain('Launch planning\nStart: Sunday, November 1, 2026 at 1:30 AM PDT');
+    expect(text).toContain('End: Sunday, November 1, 2026 at 1:30 AM PST');
     expect(text).toContain('Time zone: America/Los_Angeles\nLocation: Room 2\nMeeting link: ' + event.conference_url);
     expect(text).not.toContain(event.description);
     const unknown = calendarEventCopyText({ ...event, timezone: 'Unavailable/Zone', conference_url: 'javascript:alert(1)', status: 'cancelled' });

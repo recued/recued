@@ -10,6 +10,7 @@
 import { e } from './escape.js';
 import { renderBlockEmpty, renderBlockError } from './block-error.js';
 import { renderActionGroupInline } from './action.js';
+import { displayText } from './format.js';
 import { renderBlockLabel } from './label.js';
 import type { ChecklistData } from './types.js';
 
@@ -47,18 +48,20 @@ export const renderChecklistBlock = (data: unknown, label?: string): string => {
         // while every sibling kind honoured it — the same silence, one kind deep.
         renderBlockLabel(label) || (d.title ? `<h3 class="block-title">${e(String(d.title))}</h3>` : '')
       }
-      <ul class="checklist">
+      <ul class="checklist" role="list">
         ${items
           .map(
-            (item) => `
+            (item) => {
+              const detail = displayText(item.detail);
+              return `
           <li class="checklist-item checklist-${e(String(item.status ?? 'null'))}">
             <span class="check-icon">${renderChecklistIcon(item.status)}</span>
             <div class="check-body">
-              <div class="check-label">${e(String(item.label ?? ''))}</div>
+              <div class="check-label">${e(displayText(item.label))}</div>
               ${item.detail
-                ? String(item.detail).length > 80
-                  ? `<details class="check-detail-expand"><summary class="check-detail">${e(String(item.detail).slice(0, 77))}...</summary><p>${e(String(item.detail))}</p></details>`
-                  : `<div class="check-detail">${e(String(item.detail))}</div>`
+                ? detail.length > 80
+                  ? `<details class="check-detail-expand"><summary class="check-detail">${e(detail.slice(0, 77))}...</summary><p>${e(detail)}</p></details>`
+                  : `<div class="check-detail">${e(detail)}</div>`
                 : ''}
               ${Array.isArray(item.actions)
                 ? renderActionGroupInline(item.actions)
@@ -67,7 +70,8 @@ export const renderChecklistBlock = (data: unknown, label?: string): string => {
                   : ''}
             </div>
           </li>
-        `,
+        `;
+            },
           )
           .join('')}
       </ul>

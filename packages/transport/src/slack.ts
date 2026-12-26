@@ -19,16 +19,19 @@ import { join } from 'node:path';
 import { decodeChoice, encodeChoice } from './callback.js';
 import { attachmentFilename, sendSlackAttachment } from './attachments.js';
 import { fitText } from './fit-text.js';
+import { quotedMessage } from './quoted-message.js';
 import {
   DEFAULT_TIMEOUT_MS,
   classifyHttpError,
   downloadToFile,
+  getJson,
   notSentMark,
   postJson,
   type HttpPostOutcome,
 } from './http.js';
 import type {
   ClosePrompt,
+  ConversationMessage,
   FetchedMedia,
   InteractiveTransport,
   MediaRef,
@@ -36,12 +39,14 @@ import type {
   OutboundPrompt,
   ParsedInbound,
   ParsedInboundChoice,
+  QuotedMessage,
   TransportSendResult,
 } from './types.js';
 
 const SLACK_POST_MESSAGE_URL = 'https://slack.com/api/chat.postMessage';
 const SLACK_UPDATE_URL = 'https://slack.com/api/chat.update';
 const SLACK_FILES_INFO_URL = 'https://slack.com/api/files.info';
+const SLACK_REPLIES_URL = 'https://slack.com/api/conversations.replies';
 
 export interface SlackTransportOptions {
   /** Inject for testing; defaults to `globalThis.fetch`. */
@@ -113,6 +118,13 @@ const escapeSlackText = (text: string): string =>
     .split('&').join('&amp;')
     .split('<').join('&lt;')
     .split('>').join('&gt;');
+/** …and back, for a text Slack gives back: a web address stands in `<…>` there, with its label after a `|`. */
+const plainSlackText = (text: string): string =>
+  text
+    .replace(/<(https?:[^|>]+)(?:\|[^>]*)?>/gu, '$1')
+    .split('&gt;').join('>')
+    .split('&lt;').join('<')
+    .split('&amp;').join('&');
 
 /** Escape a body, then fit it. ORDER IS LOAD-BEARING both ways round:
  *
@@ -148,6 +160,8 @@ const composeSlackText = (msg: {
   const tail = msg.link_url ? `\n${escapeSlackText(msg.link_url)}` : '';
   return fitSlack(`${head}${escapeSlackText(msg.text)}${tail}`);
 };
+/** A message `composeSlackText` gave a title. */
+const TITLED = /^\*([^\n]+)\*\n([\s\S]+)$/u;
 
 interface SlackEnvelope {
   ok?: boolean;
@@ -279,6 +293,10 @@ const extractSlackMedia = (ev: Record<string, unknown>): MediaRef[] => {
 const unpackMimeType = (contentType: string | undefined, fallback: string): string =>
   contentType?.split(';', 1)[0]?.trim() || fallback || 'application/octet-stream';
 
+/** No preview card for a link. ⛔ To draw one, the messenger opens the address as the message arrives: before its owner has
+ *  read it, or answered what it asks. An AI may have written that address, with what it read inside it (D-419 review). */
+const NO_PREVIEW = { unfurl_links: false, unfurl_media: false } as const;
+
 export const createSlackTransport = (
   options: SlackTransportOptions = {},
 ): InteractiveTransport => {
@@ -305,9 +323,8 @@ export const createSlackTransport = (
     const outcome = await post(
       SLACK_POST_MESSAGE_URL,
       { channel: message.recipient, text: message.lossless ? plain : composeSlackText(message),
-        ...(message.thread_id ? { thread_ts: message.thread_id } : {}),
+        ...(message.thread_id ? { thread_ts: message.thread_id } : {}), ...NO_PREVIEW,
         ...(message.lossless ? { mrkdwn: false, parse: 'none', link_names: false,
-          unfurl_links: false, unfurl_media: false,
           blocks: [{ type: 'section', text: { type: 'plain_text', text: plain, emoji: false } }],
         } : {}),
       },
@@ -334,7 +351,8 @@ export const createSlackTransport = (
       vendor_message_id === undefined ? SLACK_POST_MESSAGE_URL : SLACK_UPDATE_URL,
       {
         channel: prompt.recipient,
-        ...(vendor_message_id === undefined ? {} : { ts: vendor_message_id }),
+        // An update takes no word on previews: the post it changes had them off.
+        ...(vendor_message_id === undefined ? NO_PREVIEW : { ts: vendor_message_id }),
         // `text` is the notification-preview fallback for the blocks.
         text: messageText,
         blocks: [
@@ -373,6 +391,18 @@ export const createSlackTransport = (
       ref.token,
     );
     return handleSlackOutcome(outcome);
+  };
+
+  /** A reply's event names its thread's first message and gives none of it. The scopes are the ones receiving a message
+   *  needs anyway (`channels:history`, `groups:history` or `im:history`). */
+  const readMessage = async (ref: ConversationMessage): Promise<QuotedMessage | undefined> => {
+    const query = new URLSearchParams({ channel: ref.recipient, ts: ref.vendor_message_id, limit: '1' });
+    const got = await getJson(`${SLACK_REPLIES_URL}?${query.toString()}`,
+      { headers: { Authorization: `Bearer ${ref.token}` }, timeoutMs, fetchImpl });
+    const messages = got.ok ? (got.json as { messages?: Array<{ user?: unknown; text?: unknown; ts?: unknown }> } | null)?.messages : undefined;
+    const message = Array.isArray(messages) ? messages.find(({ ts }) => ts === ref.vendor_message_id) : undefined;
+    return quotedMessage(message?.user, typeof message?.text === 'string' ? plainSlackText(message.text) : undefined,
+      TITLED, Number(message?.ts) * 1000);
   };
 
   const fetchMedia = async (ref: MediaRef, token: string): Promise<FetchedMedia> => {
@@ -525,6 +555,7 @@ export const createSlackTransport = (
     parseInbound,
     parseConversationId,
     fetchMedia,
+    readMessage,
     sendPrompt,
     updatePrompt: prompt => sendPrompt(prompt, prompt.vendor_message_id),
     parseInboundChoice,

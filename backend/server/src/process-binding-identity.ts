@@ -4,7 +4,9 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { basename, delimiter, isAbsolute, resolve } from 'node:path';
+import { pathOfEnvironment } from './cli-binary-reachability.js';
 import { preapprovalHash } from './preapproval-invocations.js';
+import { programFileStart } from './windows-program-start.js';
 
 const fingerprints = new Map<string, { hash: string; shebang: string | null }>();
 const version = (stat: BigIntStats) => ({ device: String(stat.dev), inode: String(stat.ino),
@@ -42,6 +44,10 @@ const fileIdentity = (path: string) => {
 };
 
 const findExecutable = (command: string, cwd: string, environment: NodeJS.ProcessEnv): string => {
+  // Windows starts no file without an ending. npm puts one beside each of its scripts, for Unix shells: not what would run.
+  if (process.platform === 'win32' && !/\.(?:com|exe|bat|cmd)$/i.test(command)) {
+    throw new Error('The enrolled executable cannot be resolved on this host.');
+  }
   const candidates = command.includes('/') || isAbsolute(command) ? [resolve(cwd, command)]
     : (environment.PATH ?? '/usr/bin:/bin').split(delimiter).map(dir => resolve(cwd, dir || '.', command));
   for (const candidate of candidates) {
@@ -57,7 +63,8 @@ export const describeProcessBinding = (input: { command: string; args: string[];
   const dir = statSync(cwd, { bigint: true });
   if (!dir.isDirectory()) throw new Error('The process working scope is unavailable.');
   const executable = fileIdentity(findExecutable(input.command, cwd, environment));
-  const name = basename(input.command).toLowerCase();
+  // On Windows a launcher is a script or has its ending: `npx.cmd`, `uvx.exe`.
+  const name = basename(input.command).toLowerCase().replace(/\.(?:com|exe|bat|cmd)$/, '');
   if (['npx', 'npm', 'pnpm', 'yarn', 'uv', 'uvx', 'pipx', 'bunx'].includes(name)) {
     throw new Error('A package launcher cannot freeze a future executable; use the installed executable or script.');
   }
@@ -72,6 +79,11 @@ export const describeProcessBinding = (input: { command: string; args: string[];
     interpreters.push(fileIdentity(findExecutable(interpreter, cwd, environment)));
   }
   const scripts = [];
+  // npm's script on Windows only starts a file beside it, and stays the same when that file is changed.
+  const start = programFileStart(executable.path, [], pathOfEnvironment(environment));
+  if (start.command !== executable.path && start.windowsVerbatimArguments !== true) {
+    scripts.push(...[start.command, ...start.args.filter(arg => isAbsolute(arg))].map(fileIdentity));
+  }
   if (/^(node(?:js)?|python[\d.]*|ruby[\d.]*|perl[\d.]*|bash|dash|sh|zsh)$/.test(name)) {
     const args = input.args;
     // Eval input is already immutable argv. Module/package discovery is a

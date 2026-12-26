@@ -10,18 +10,18 @@
  *  W3.4 ships the substrate alongside the legacy per-port factory; the
  *  legacy `createListenerSet` stays in place and existing tests pass
  *  unchanged. The ExposureState rewires + caller migration land in W3.5;
- *  multi-domain SNI production wiring lands in W3.6. Until then this
- *  factory still uses the single-cert `CertChainHolder` (one cert covers
- *  every domain) — the SNICallback reads through the holder identically
- *  to the legacy flow.
+ *  multi-domain SNI production wiring lands in W3.6. With a certificate per
+ *  name (`tls_domain_lookup`, which production always passes) the public
+ *  listener speaks https and plain http on its one port (D-425 § 3); the
+ *  single-cert `CertChainHolder` is for callers without one.
  *
  *  Listener bind rule per § A.6.1:
  *
  *  ```
  *  LAN listener (plain HTTP, port 80 by default):
  *    bind iff anyPathLan(resolution)
- *  Public listener (TLS, port 443 by default; plaintext if no cert):
- *    bind iff anyPathPublic(resolution)
+ *  Public listener (https and plain http, port 443 by default):
+ *    bind iff anyPathPublic(resolution), or a name opens another program
  *  ```
  *
  *  Both listeners can bind simultaneously (typical non-maintenance
@@ -39,7 +39,8 @@
 
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
-import type { Socket } from 'node:net';
+import type { Server as NetServer, Socket } from 'node:net';
+import type { SecureContext } from 'node:tls';
 import {
   anyPathLan,
   anyPathPublic,
@@ -57,7 +58,11 @@ import {
   type PathRouterLegacyAlias,
   type PathRouterListener,
 } from './path-router.js';
+import { createProgramHandover, type NamedPrograms } from './program-handover.js';
+import type { ReceptionPrograms } from './reception-program.js';
+import { createTwoWayServer } from './two-way-server.js';
 import type {
+  CertChain,
   ListenerFailureReason,
   PortRequestHandler,
   PortUpgradeHandler,
@@ -99,6 +104,13 @@ export const DEFAULT_LAN_BIND_ADDRESS = '127.0.0.1' as const;
  *  necessary because the public hostname's DNS A record terminates
  *  on whatever interface the upstream firewall forwards 443 to. */
 export const DEFAULT_PUBLIC_BIND_ADDRESS = '0.0.0.0' as const;
+
+/** D-426 § 4 — how many connections may wait in line until this server takes
+ *  them. Node's own number is 511, and a waiting room that loads its page again
+ *  brings more than that in a moment. Whoever comes beyond it is not told: the
+ *  connection asks again after 1, 3 and 7 seconds, and some are cut off. The
+ *  system has a most of its own (Linux 4,096, a Mac 128). */
+export const CONNECTIONS_IN_LINE = 4096;
 
 export interface HostnameSniBinding {
   hostname: string;
@@ -230,31 +242,33 @@ export interface PathListenerSetOptions {
    *  bundle is present, so a self-hoster can pair to their own server
    *  offline. Unset → LAN bare `/` 404s as today. */
   lanRootHandler?: PortRequestHandler;
-  /** Shared cert holder. When `current() === null` the public listener
-   *  binds plaintext (the upstream proxy holds the cert in `certbot` /
-   *  `caddy` modes); when set, the public listener wraps `https` with
-   *  `SNICallback` reading through the holder so rotation is a pointer
-   *  swap with no re-bind. Multi-domain SNI lands in W3.6 — this slot
-   *  still serves as the per-listener bind discriminator (TLS vs.
-   *  plaintext) AND as the bootstrap cert that
-   *  `tls.createServer(options.cert)` requires before the
-   *  per-handshake `SNICallback` can swap the right cert in. */
+  /** One certificate for every name, for callers that have no certificate
+   *  per name. While it holds one, the public listener speaks https only, and
+   *  reads through the holder so rotation is a pointer swap with no re-bind.
+   *
+   *  ⛔ Production creates it EMPTY and never fills it, and until 2026-12-25
+   *  an empty holder made the public listener plain http for good: no name
+   *  was ever served over https, whatever certificates the server held
+   *  (D-425 § 3). `tls_domain_lookup` decides now. */
   cert_chain: CertChainHolder;
   /** D-148 W3.6 — optional per-handshake `SNICallback` lookup. When
    *  provided, the public listener routes every TLS handshake through
    *  `lookup(servername)` for per-domain cert dispatch. Unknown
    *  ServerName → connection close (the SNICallback signals the
    *  failure rather than serving the bootstrap cert with a mismatch
-   *  warning). When omitted, the listener falls back to single-cert
-   *  flow (legacy behavior reading through `cert_chain`).
+   *  warning). It is asked at every handshake, so a certificate counts from
+   *  the moment it is stored. When omitted, the listener falls back to
+   *  single-cert flow (legacy behavior reading through `cert_chain`).
    *
-   *  The lookup must be SYNCHRONOUS — Node's `SNICallback` runs at
-   *  handshake time on the I/O thread; an async path would force every
-   *  handshake to bounce through the event loop. The W3.6 SQLite-
-   *  backed store warms its decrypted-private-key cache at boot so
-   *  the per-handshake lookup is a single SQLite point query + a
-   *  Map.get(). */
+   *  Synchronous: one SQLite point query and a `Map.get()` per handshake.
+   *  What needs waiting for, a key that is still encrypted, is
+   *  `tls_domain_prepare`'s. */
   tls_domain_lookup?: (servername: string) => TLSDomainCertChain | null;
+  /** Makes a certificate ready that `tls_domain_lookup` does not find yet
+   *  though the server holds it: its private key is decrypted when it is first
+   *  needed, not at boot. Awaited once per handshake that found none, then the
+   *  lookup is asked again. */
+  tls_domain_prepare?: (servername: string) => Promise<void>;
   /** D-152 P0 — optional multi-hostname registry gate. When supplied,
    *  every TLS handshake first reads the hostname registry binding for
    *  the ClientHello ServerName. Only enabled + ownership-verified +
@@ -266,6 +280,12 @@ export interface PathListenerSetOptions {
    *  terminated hostnames close the TLS handshake instead of falling
    *  through to the bootstrap cert. */
   hostname_binding_lookup?: HostnameSniBindingLookup;
+  /** D-425 — names that open another program on this computer. Asked by the
+   *  PUBLIC listener only: the port for the owner's own network does not
+   *  choose by name. */
+  named_programs?: NamedPrograms;
+  /** D-426 — shares Reception's public switch. A path never opens a port. */
+  reception_programs?: ReceptionPrograms;
   /** Port for the LAN listener. Defaults to standard port 80. Pass 0
    *  in tests so the OS picks a free port. */
   lan_port?: number;
@@ -308,9 +328,9 @@ export interface PathListenerStatus {
   listening: boolean;
   /** The interface the listener bound to. Null when not bound. */
   bind_address: string | null;
-  /** True iff the listener wrapped `https` (cert present). False for
-   *  plaintext binds (LAN listener always; public listener when the
-   *  cert holder is empty). */
+  /** True iff the listener speaks https, for the names it has a certificate
+   *  for. False for plaintext binds (LAN listener always; public listener when
+   *  it has nowhere to get a certificate from). */
   tls: boolean;
   /** Closed-list failure reason when `listening === false` and the
    *  listener was supposed to bind (i.e., at least one path enabled
@@ -376,7 +396,7 @@ const classifyListenError = (err: unknown): ListenerFailureReason => {
 
 interface ActivePathListener {
   listener: PathRouterListener;
-  server: HttpServer | HttpsServer;
+  server: NetServer;
   bind_address: string;
   port: number;
   tls: boolean;
@@ -387,6 +407,18 @@ interface ActivePathListener {
    *  directly to release the bind. */
   sockets: Set<Socket>;
 }
+
+/** Lazy-import keeps node:tls out of the substrate's top-level imports — it is
+ *  only loaded when at least one TLS handshake fires. */
+const secureContext = (
+  cert: string,
+  key: string,
+  cb: (err: Error | null, ctx?: SecureContext) => void,
+): void => {
+  void import('node:tls')
+    .then(({ createSecureContext }) => createSecureContext({ cert, key }))
+    .then((ctx) => cb(null, ctx), (err: unknown) => cb(err as Error));
+};
 
 /** Build the two-listener orchestrator. The set is dormant until
  *  `.start()` — listener servers are constructed at start time, not at
@@ -402,7 +434,10 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     lanRootHandler,
     cert_chain,
     tls_domain_lookup,
+    tls_domain_prepare,
     hostname_binding_lookup,
+    named_programs,
+    reception_programs,
     lan_port = DEFAULT_LAN_PORT,
     lan_bind_address = DEFAULT_LAN_BIND_ADDRESS,
     public_port = DEFAULT_PUBLIC_PORT,
@@ -412,6 +447,13 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
 
   const active = new Map<PathRouterListener, ActivePathListener>();
   const failures = new Map<PathRouterListener, ListenerFailureReason>();
+
+  const publicWanted = (): boolean => anyPathPublic(resolution) || named_programs?.any() === true;
+
+  const usableChain = (): CertChain | null => {
+    const chain = cert_chain.current();
+    return chain && chain.cert_pem && chain.private_key_pem ? chain : null;
+  };
 
   /** Wrap the dispatcher so a handler-returned rejected promise lands
    *  a controlled 500 response + log instead of bubbling to the
@@ -476,7 +518,73 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     return httpServer;
   };
 
-  const buildPublicServer = (): { server: HttpServer | HttpsServer; tls: boolean } => {
+  /** The public listener's certificate for one handshake. */
+  const answerSni = (
+    servername: string,
+    cb: (err: Error | null, ctx?: SecureContext) => void,
+  ): void => {
+    // W3.6 multi-domain dispatch — route the per-handshake ServerName through
+    // `tls_domain_lookup` for per-domain cert resolution. Unknown domain →
+    // close the connection by signalling an error to the callback (Node's TLS
+    // layer aborts the handshake without serving the bootstrap cert).
+    if (tls_domain_lookup || hostname_binding_lookup) {
+      const select = (): SniCertDispatchResult => selectSniCertChain({
+        servername,
+        ...(hostname_binding_lookup ? { hostname_binding_lookup } : {}),
+        ...(tls_domain_lookup ? { tls_domain_lookup } : {}),
+      });
+      const answer = (selected: SniCertDispatchResult): void => {
+        if (!selected.ok) {
+          cb(new Error(selected.reason));
+          return;
+        }
+        // Codex W3.6 P1 #3 fold — intermediates MUST be concatenated into the
+        // `cert` value, NOT placed in `ca`. `ca` configures trusted CAs for
+        // **client** cert verification; the server's chain sent to browsers
+        // comes from `cert`. Concatenating the leaf + chain into `cert` is the
+        // canonical multi-PEM pattern for `tls.createSecureContext`.
+        const { cert_pem, chain_pem, private_key_pem } = selected.entry;
+        secureContext(chain_pem ? `${cert_pem}\n${chain_pem}` : cert_pem, private_key_pem, cb);
+      };
+      try {
+        const selected = select();
+        if (selected.ok || selected.reason !== 'tls_domain_unknown' || !tls_domain_prepare) {
+          answer(selected);
+          return;
+        }
+      } catch (err) {
+        cb(err as Error);
+        return;
+      }
+      void tls_domain_prepare(servername).then(select)
+        .then(answer, (err: unknown) => cb(err as Error));
+      return;
+    }
+    // Legacy single-cert flow — read through the holder so rotation propagates
+    // without a re-bind. Used by tests + pre-W3.6 dev configs.
+    const c = cert_chain.current();
+    if (!c || !c.cert_pem || !c.private_key_pem) {
+      cb(new Error('tls_cert_unavailable'));
+      return;
+    }
+    secureContext(c.cert_pem, c.private_key_pem, cb);
+  };
+
+  // Share the limits across HTTP, HTTPS and upgrades, even when the public port moves.
+  const handover = named_programs || reception_programs
+    ? createProgramHandover({
+        ...(named_programs ? { programs: named_programs } : {}),
+        ...(reception_programs ? { reception: {
+          portFor: (word) => reception_programs.portFor(word),
+          isPaused: () => reception_programs.isPaused(),
+          isPublic: () => resolution.reception.public,
+        } } : {}),
+        isOwnPort: (port) => [...active.values()].some((entry) => entry.port === port),
+        ...(log ? { log } : {}),
+      })
+    : undefined;
+
+  const buildPublicServer = (): { server: NetServer; tls: boolean } => {
     const router = createPathRouter({
       resolution,
       handlers,
@@ -490,95 +598,29 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
       listener: PUBLIC_LISTENER,
       log,
     });
-    const chain = cert_chain.current();
-    if (chain && chain.cert_pem && chain.private_key_pem) {
-      // HTTPS via SNICallback so rotation propagates through the holder
-      // (single-cert) OR the per-handshake `tls_domain_lookup` (W3.6
-      // multi-domain) without a re-bind. The bootstrap `cert` + `key`
-      // options remain set to the holder's current chain — Node
-      // requires a default secure context at server creation time, even
-      // when SNICallback overrides per-handshake. The bootstrap cert
-      // is only served when SNICallback returns null without an error
-      // AND the SNI lookup found nothing — which is exactly the path
-      // we close cleanly when `tls_domain_lookup` is wired (per § A.6.3
-      // "unknown ServerName → connection close — safer than serving
-      // the default cert with a mismatch warning").
+    const request = safeDispatch(handover?.request(router.request) ?? router.request, PUBLIC_LISTENER);
+    const upgrade = handover?.upgrade(router.upgrade) ?? router.upgrade;
+    const chain = usableChain();
+    if (chain) {
+      // One certificate for every name: https only. The bootstrap `cert` + `key`
+      // are what a caller without a ServerName gets.
       const httpsServer = createHttpsServer(
-        {
-          SNICallback: (servername, cb) => {
-            // W3.6 multi-domain dispatch — when the production wiring
-            // supplies a `tls_domain_lookup`, route the per-handshake
-            // ServerName through it for per-domain cert resolution.
-            // Unknown domain → close the connection by signalling an
-            // error to the callback (Node's TLS layer aborts the
-            // handshake without serving the bootstrap cert).
-            if (tls_domain_lookup || hostname_binding_lookup) {
-              const selected = selectSniCertChain({
-                servername,
-                ...(hostname_binding_lookup ? { hostname_binding_lookup } : {}),
-                ...(tls_domain_lookup ? { tls_domain_lookup } : {}),
-              });
-              if (!selected.ok) {
-                cb(new Error(selected.reason));
-                return;
-              }
-              try {
-                // Lazy-import keeps node:tls out of the substrate's
-                // top-level imports — it's only loaded when at least
-                // one TLS handshake fires.
-                import('node:tls').then(({ createSecureContext }) => {
-                  // Codex W3.6 P1 #3 fold — intermediates MUST be
-                  // concatenated into the `cert` value, NOT placed in
-                  // `ca`. `ca` configures trusted CAs for **client**
-                  // cert verification; the server's chain sent to
-                  // browsers comes from `cert`. Concatenating the
-                  // leaf + chain into `cert` is the canonical
-                  // multi-PEM pattern for `tls.createSecureContext`.
-                  const certBundle = selected.entry.chain_pem
-                    ? `${selected.entry.cert_pem}\n${selected.entry.chain_pem}`
-                    : selected.entry.cert_pem;
-                  cb(
-                    null,
-                    createSecureContext({
-                      cert: certBundle,
-                      key: selected.entry.private_key_pem,
-                    }),
-                  );
-                }).catch((err) => cb(err as Error));
-              } catch (err) {
-                cb(err as Error);
-              }
-              return;
-            }
-            // Legacy single-cert flow — read through the holder so
-            // rotation propagates without a re-bind. Used by tests +
-            // pre-W3.6 dev configs.
-            const c = cert_chain.current();
-            if (!c || !c.cert_pem || !c.private_key_pem) {
-              cb(new Error('tls_cert_unavailable'));
-              return;
-            }
-            try {
-              import('node:tls').then(({ createSecureContext }) => {
-                cb(null, createSecureContext({ cert: c.cert_pem, key: c.private_key_pem }));
-              }).catch((err) => cb(err as Error));
-            } catch (err) {
-              cb(err as Error);
-            }
-          },
-          cert: chain.cert_pem,
-          key: chain.private_key_pem,
-        },
-        safeDispatch(router.request, PUBLIC_LISTENER),
+        { SNICallback: answerSni, cert: chain.cert_pem, key: chain.private_key_pem },
+        request,
       );
-      httpsServer.on('upgrade', router.upgrade);
+      httpsServer.on('upgrade', upgrade);
       return { server: httpsServer, tls: true };
     }
-    // No cert loaded — upstream-TLS modes (certbot / caddy) terminate
-    // at the reverse proxy; the public listener binds plaintext.
-    const httpServer = createHttpServer(safeDispatch(router.request, PUBLIC_LISTENER));
-    httpServer.on('upgrade', router.upgrade);
-    return { server: httpServer, tls: false };
+    const httpServer = createHttpServer(request);
+    httpServer.on('upgrade', upgrade);
+    // Nowhere to get a certificate from: plain http is all it can speak.
+    if (!tls_domain_lookup) return { server: httpServer, tls: false };
+    // A certificate per name. No default one: a caller that names nothing, or
+    // a name this server holds no certificate for, is closed rather than
+    // served a mismatch warning (§ A.6.3).
+    const httpsServer = createHttpsServer({ SNICallback: answerSni }, request);
+    httpsServer.on('upgrade', upgrade);
+    return { server: createTwoWayServer({ plain: httpServer, secure: httpsServer }), tls: true };
   };
 
   const startListener = (
@@ -586,7 +628,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     shouldBind: boolean,
     port: number,
     bind_address: string,
-    build: () => { server: HttpServer | HttpsServer; tls: boolean },
+    build: () => { server: NetServer; tls: boolean },
   ): Promise<PathListenerStatus> => {
     if (!shouldBind) {
       // Listener elected off — no path enabled for this listener's
@@ -600,7 +642,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
         tls: false,
       });
     }
-    let built: { server: HttpServer | HttpsServer; tls: boolean };
+    let built: { server: NetServer; tls: boolean };
     try {
       built = build();
     } catch (err) {
@@ -650,7 +692,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
         });
       };
       server.once('error', onError);
-      server.listen(port, bind_address, () => {
+      server.listen({ port, host: bind_address, backlog: CONNECTIONS_IN_LINE }, () => {
         server.removeListener('error', onError);
         const addr = server.address();
         const resolvedPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -718,7 +760,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     const failure = failures.get(listener);
     // Off-by-resolution → no failure recorded; render listening=false
     // with the configured port + null bind_address.
-    const shouldBind = listener === LAN_LISTENER ? anyPathLan(resolution) : anyPathPublic(resolution);
+    const shouldBind = listener === LAN_LISTENER ? anyPathLan(resolution) : publicWanted();
     const status: PathListenerStatus = {
       listener,
       port: listener === LAN_LISTENER ? lan_port : public_port,
@@ -748,7 +790,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
       out.push(
         await startListener(
           PUBLIC_LISTENER,
-          anyPathPublic(resolution),
+          publicWanted(),
           public_port,
           public_bind_address,
           () => buildPublicServer(),
@@ -778,7 +820,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
         shouldBind: boolean,
         port: number,
         bind_address: string,
-        build: () => { server: HttpServer | HttpsServer; tls: boolean },
+        build: () => { server: NetServer; tls: boolean },
         wantsTls: boolean,
       ): Promise<PathListenerStatus> => {
         const isUp = active.has(listener);
@@ -828,11 +870,8 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
         }
         return buildStatus(listener);
       };
-      // The public listener binds https iff the cert holder currently has
-      // a usable chain — the same predicate `buildPublicServer` applies.
-      // LAN is always plaintext.
-      const pubChain = cert_chain.current();
-      const publicWantsTls = !!(pubChain && pubChain.cert_pem && pubChain.private_key_pem);
+      // What `buildPublicServer` would build now. LAN is always plaintext.
+      const publicWantsTls = usableChain() !== null || tls_domain_lookup !== undefined;
       const out: PathListenerStatus[] = [];
       out.push(
         await reconcile(
@@ -847,7 +886,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
       out.push(
         await reconcile(
           PUBLIC_LISTENER,
-          anyPathPublic(resolution),
+          publicWanted(),
           ports?.public ?? public_port,
           public_bind_address,
           () => buildPublicServer(),

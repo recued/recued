@@ -203,7 +203,7 @@ describe('bulk native saved-app switching', () => {
     const firstRenders = children[0]!.render.mock.calls.length; const secondRenders = children[1]!.render.mock.calls.length;
     await vi.advanceTimersByTimeAsync(600001);
     expect(children[0]!.render).toHaveBeenCalledTimes(firstRenders + 1); expect(children[1]!.render).toHaveBeenCalledTimes(secondRenders);
-    expect(f.footer.innerHTML).toContain('1 sign-in groups ready'); expect(f.list).toHaveBeenCalledOnce();
+    expect(f.footer.innerHTML).toContain('1 sign-in group ready'); expect(f.list).toHaveBeenCalledOnce();
   });
   it('reports corrupt recovery data without starting a switch or preventing a fresh account review', async () => {
     const f = fixture(refs, new Map([['recued:collection-oauth-app:bulk', '{broken']])); await f.panel.open('mail');

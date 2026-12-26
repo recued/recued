@@ -24,9 +24,15 @@
  *  with the handlers' own constants. */
 
 import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL } from './ai-automation.js';
+import { GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL, type GoalSuggests } from './goal-work.js';
 import { ANY_ARGUMENT, approvalValueLabel, type ApprovalValueLabels } from './ask-detail-label.js';
 import { isAssetDate } from './assets.js';
+import { calendarAlertArg, calendarAlertWords } from './calendar-alert.js';
+import { CALENDAR_CREATE_REPEAT_ARGS, calendarRepeatedCall, type CalendarRepeatDates } from './calendar-create-call.js';
+import { allDayEventDays } from './calendar-days.js';
+import { calendarWallClockValue } from './calendar-wall-clock.js';
 import type { Tier1ToolName } from './chat.js';
+import { describeCron } from './cron-presets.js';
 import { COLLECTION_GRANT_PREFIX, PRIMITIVE_GRANT_PREFIX } from './grant-entry.js';
 import { memoryClaimArgLine } from './memory-relations.js';
 import type { WorkEntityKind } from './work-entities.js';
@@ -88,10 +94,15 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.mail.get': t('Read one email', 'Reads one email from the copy of your mail on your server.'),
   'core.mail.body-read': t('Read the full text of an email', 'Reads the whole text of one email.'),
   'core.mail.thread-read': t('Read an email thread', 'Puts every email in one thread together, oldest first.'),
+  'core.mail.forward-compose': t('Write a forward of an email', 'Writes a forward of one email, with the files it came with, checked against your mail account first. Nothing is sent.'),
+  'core.mail.attachments-read': t('List the files of an email', 'Lists the files that came with one email and that your server keeps a copy of.'),
+  'core.mail.file-compose': t('Write an email around a file', 'Writes an email that carries one stored file, and checks whether that file already went to that address. A file in a connected folder is copied into your files first. Nothing is sent.'),
   'core.mail.fact.get': t('Read one mail fact', 'Reads one thing Recued found in your mail, like a parcel or a bill, and the facts behind it.'),
   'core.mail.fact.list': t('List mail facts', 'Lists the parcels, orders and bills Recued found in your mail, newest first.'),
   'core.mail.send': t('Send an email', 'Sends an email from one of your mail accounts.'),
   'core.mail.notify-booking-visitor': t('Email the visitor of a booking', 'Tells the person behind a booking that it changed. Recued finds their address itself, so the recipe never sees it.'),
+  'core.mail.document-reminder.send': t('Send a document reminder', 'Asks a client by email for the documents still missing on their request. The email has an upload link made for it, or one you gave. A new link works for seven days and stands only in that email.'),
+  'core.mail.document-reminder.status': t('Check if a client needs a reminder', 'Says whether the client has a reminder of these documents whose link still works. It also says which of them have arrived. Nothing is sent.'),
   'core.mail.sent.reconcile': t('Check that an email really went', 'Asks your mail provider whether an email Recued sent really left, and records the answer.'),
   'core.mail.mark': t('Mark an email read or unread', 'Marks one email read or unread, in your mail account and on your server.'),
   'core.mail.flag': t('Flag an email', 'Stars or flags one email, or takes the flag off.'),
@@ -135,7 +146,7 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.work-entity.commitment.propose': t('Suggest a commitment', 'Suggests a commitment for you to check. It is only added once you say yes.'),
   'core.work-entity.commitment.update': t('Change a commitment', 'Changes the details of a commitment.'),
   'core.work-entity.commitment.cancel': t('Cancel a commitment', 'Marks a commitment as cancelled.'),
-  'core.work-entity.commitment.fulfill': t('Mark a commitment kept', 'Marks a commitment as kept.'),
+  'core.work-entity.commitment.fulfill': t('Mark a commitment kept', 'Marks a commitment as kept, or opens a closed one again.'),
   'core.work-entity.project.create': t('Create a project', 'Adds a project. It goes on your server unless the recipe picks a connected app.'),
   'core.work-entity.project.update': t('Change a project', 'Changes the fields of a project.'),
   'core.work-entity.project.archive': t('Archive a project', 'Moves a project to the archive.'),
@@ -229,12 +240,14 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.storage.file.list': t('List files', 'Lists the files in a connected folder.'),
   'core.storage.file.move': t('Move a file', 'Moves a file to another place.'),
   'core.storage.file.stat': t('Check a file', 'Checks whether a file exists and reads its size and date, without what is in it.'),
+  'core.storage.file.describe': t('Look up one file', 'Reads one file\'s name, type, size and folder, by its id, without what is in it.'),
   'core.storage.file.persist': t('Keep a file a step made', 'Keeps a file that a recipe step made, so it is not thrown away when the run ends.'),
   'core.storage.file.read-temp': t('Read a file a step made', 'Reads a file that an earlier step in the same run made.'),
   'core.storage.file.put-ref': t('Copy a file into a folder', 'Writes a stored file into a named place in a connected folder.'),
   'core.storage.file.folders': t('List your folders', 'Lists your connected folders, and whether a file can be saved into each one.'),
   'core.storage.file.save-to-folder': t('Save a file into a folder', 'Saves a stored file, like an email attachment, into the folder you named.'),
   'core.storage.file.render-markdown-template': t('Fill in a document template', 'Fills a Markdown template with a few set values, like a name and a date.'),
+  'core.storage.file.scan': t('Check files for viruses', 'Checks files with the virus scan installed on this server. The recipe stops unless every file is clean.'),
   'core.storage.file.set-scan-status': t('Record a virus scan result', 'Marks a received file as clean or flagged, after a virus scan.'),
   'core.storage.file.fetch-remote': t('Fetch files from connected apps', 'Lets Recued fetch what is in a file from a connected app, like a cloud drive. It applies to the whole server.'),
   'core.storage.csv.filter': t('Save matching spreadsheet rows', 'Saves the rows of a CSV file that match into a new file.'),
@@ -323,9 +336,35 @@ const WORK_READ_NEEDS: readonly Tier1ToolNeed[] = [
 
 const CRM_LIVE_NOTE = 'To search the CRM itself, the search switch of that CRM must be on too.';
 
+/** What a goal suggests of an automation (D-419 §5.12), as its approval's title opens. */
+const GOAL_SUGGEST_WORDS: Readonly<Record<GoalSuggests, string>> = { add: 'Add', change: 'Change', switch_on: 'Switch on', switch_off: 'Switch off' };
+
 /** The kind of thing a work tool adds or changes, as an approval names it. */
 const WORK_KIND_WORDS: Readonly<Partial<Record<WorkEntityKind, string>>> = {
   task: 'a task', note: 'a note', commitment: 'a commitment', project: 'a project', asset: 'a thing you own', booking: 'a booking',
+};
+/** 2026-12-16 (D-342 §81; the pursuits demo's fifth year) — a pursuit, and a milestone on its path, are assets of their own
+ *  type and no thing the owner owns, so a change to one names it as what it is: "Mark a milestone reached", where the
+ *  wedding's ending read "Change a thing you own" on the evening the owner wrote "Mum cried". A change names only the
+ *  record's id, so what it is comes from its ask's name for its `kind` (`workAskLabels` reads the record:
+ *  `{ kind: { asset: 'Milestone' } }`) or, without that, from an argument only a pursuit takes. */
+export const PURSUIT_NOUNS = ['Pursuit', 'Milestone'] as const;
+export type PursuitNoun = typeof PURSUIT_NOUNS[number];
+const PURSUIT_NOUN_WORDS: Readonly<Record<PursuitNoun, string>> = { Pursuit: 'a pursuit', Milestone: 'a milestone' };
+/** The arguments `work.update` takes for pursuits alone (their descriptions say "Pursuits only"; `private`, "Occasions and
+ *  pursuits", is a pursuit's on an asset). A test holds this list to the tool's: it first missed `milestone_ideas`. */
+const PURSUIT_ONLY_UPDATE_ARGS = [
+  'ended_as', 'end_pause', 'how_often', 'days', 'evening', 'milestone_ideas', 'milestone', 'private',
+] as const;
+const pursuitNounOf = (tool: string, call: Readonly<Record<string, unknown>>, labels?: unknown): PursuitNoun | undefined => {
+  if ((tool !== 'work.create' && tool !== 'work.update') || call.kind !== 'asset') return undefined;
+  // Read off a stored hold, so a malformed name names nothing.
+  const kinds = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).kind : undefined;
+  const named = kinds !== null && typeof kinds === 'object' && !Array.isArray(kinds) && Object.hasOwn(kinds, 'asset')
+    ? (kinds as Record<string, unknown>).asset : undefined;
+  if ((PURSUIT_NOUNS as readonly unknown[]).includes(named)) return named as PursuitNoun;
+  if (tool === 'work.create') return call.type !== PURSUIT_CLASS_ID ? undefined : call.milestone === true ? 'Milestone' : 'Pursuit';
+  return PURSUIT_ONLY_UPDATE_ARGS.some((key) => call[key] !== undefined) ? 'Pursuit' : undefined;
 };
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -349,12 +388,15 @@ const recordsByOutcome = (records: unknown, outcome: 'done' | 'skipped' | 'said_
   });
 /** D-343 (the owner, 2026-11-14: "it takes up two approvals which should have been just one") — the
  *  records of an `episode.record` call that tick a task off: each one done that cites a task, in the
- *  owner's words. The call ticks them off with the record, so the day is one approval. */
+ *  owner's words. The call ticks them off with the record, so the day is one approval.
+ *  2026-12-24 (D-343 §10.61; the owner: "yes go ahead, close bills and bookings too") — and what else its yes closes, a
+ *  bill or another commitment, a booking: those the ask names (`closes`), as only the server knows which can be closed (a
+ *  renewal waits for its new date). */
 export const episodeRecordTickOffs = (args: unknown, labels?: unknown): string[] => {
   const records = args !== null && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>).records : undefined;
   // The task by its own name when the ask was given it ("Spanish lesson"), else the owner's words.
-  const named = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).item : undefined;
-  const nameOf = (id: unknown): string | undefined => {
+  const given = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? labels as Record<string, unknown> : {};
+  const nameOf = (id: unknown, named: unknown = given.item): string | undefined => {
     if (typeof id !== 'string' || named === null || typeof named !== 'object' || !Object.hasOwn(named, id)) return undefined;
     const name = (named as Record<string, unknown>)[id];
     return typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined;
@@ -362,8 +404,17 @@ export const episodeRecordTickOffs = (args: unknown, labels?: unknown): string[]
   return (Array.isArray(records) ? records : []).flatMap((record: unknown) => {
     const row = record !== null && typeof record === 'object' && !Array.isArray(record) ? record as Record<string, unknown> : {};
     const item = row.item !== null && typeof row.item === 'object' && !Array.isArray(row.item) ? row.item as Record<string, unknown> : {};
-    return row.outcome === 'done' && item.collection === 'task' && typeof row.title === 'string' ? [nameOf(item.id) ?? row.title] : [];
+    if (row.outcome !== 'done' || typeof row.title !== 'string') return [];
+    const closes = item.collection === 'task' ? nameOf(item.id) ?? row.title : nameOf(item.id, given.closes);
+    return closes === undefined ? [] : [closes];
   });
+};
+/** 2026-12-24 (D-343 §10.63) — the names a call's labels list under `key`: what a day's record opens again that it kept as done
+ *  (`reopens`), the days whose records a change corrects (`corrects`), or (§10.66) what it takes off the day (`takes_off`). */
+const labelledNames = (labels: unknown, key: 'reopens' | 'corrects' | 'takes_off'): string[] => {
+  const names = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>)[key] : undefined;
+  if (names === null || typeof names !== 'object' || Array.isArray(names)) return [];
+  return Object.values(names as Record<string, unknown>).filter((name): name is string => typeof name === 'string' && name.trim() !== '');
 };
 /** A record's words without the "did" / "didn't" / "did not" its heading already says, first letter
  *  raised: "Didn't call the plumber" → "Call the plumber". Words that are nothing else stay. */
@@ -403,36 +454,73 @@ export const episodeRecordChecklist = (args: unknown): Array<{ title: string; ou
   // 2026-12-06 (D-342 §36) — and what they said no to, last, so the owner sees each before saying yes.
   return (['done', 'skipped', 'said_no'] as const).flatMap(outcome => recordsByOutcome(call.records, outcome, call.day).map(title => ({ title, outcome })));
 };
+/** 2026-12-25 (D-343 §10.66) — whether an `episode.record` call only takes something off a day already recorded: it names what to
+ *  leave out, and no record. ⛔ Such a call is not the record of a day: it ends no evening's close, takes none of what the owner
+ *  said that evening off the waiting list, and replaces no record that waits for them. */
+export const episodeRecordOnlyLeavesOut = (args: unknown): boolean => {
+  const call = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
+  return Array.isArray(call.left_out) && call.left_out.length > 0 && !(Array.isArray(call.records) && call.records.length > 0);
+};
 /** D-329 — what one call of an AI tool does, in the owner's words: the tool's title, or
  *  for the work tools the kind of thing it adds or changes ("Change a thing you own"). A
  *  held call's ask, its card and the chat's reply name it so. `undefined` for a name that
- *  is no AI tool. */
-export const tier1CallTitle = (tool: string, args: unknown): string | undefined => {
+ *  is no AI tool. `labels`, the names its ask was given (`ApprovalValueLabels`), say what a
+ *  pursuit's change is about (D-342 §81); without them its arguments do, as far as they can. */
+export const tier1CallTitle = (tool: string, args: unknown, labels?: unknown): string | undefined => {
   const call = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
   // D-410 slice 4a, part 2 — an AI automation's reply: no AI tool of the owner's (it has no switch), named by what it does.
-  if (tool === AI_AUTOMATION_REPLY_TOOL) return call.reminder === true ? 'Send a reminder' : 'Reply to an email';
+  // 2026-12-24 — a follow-up (slice 12a) answers nobody's email: it follows up the owner's own.
+  if (tool === AI_AUTOMATION_REPLY_TOOL) {
+    return call.reminder === true ? 'Send a reminder' : call.follow_up === true ? 'Follow up on your email' : 'Reply to an email';
+  }
   // D-410 slice 12g, its second part, its third step — its reply under a comment, which everyone can read (ruling 35).
   if (tool === AI_AUTOMATION_COMMENT_REPLY_TOOL) return call.discord_channel ? 'Reply to a message on Discord' : 'Reply under a comment on your video';
+  // D-419 slice 3 — an email a goal wrote: no AI tool of the owner's either.
+  if (tool === GOAL_EMAIL_TOOL) return call.answers !== undefined ? 'Reply to an email' : 'Send an email';
+  // D-419 slice 4 — what a goal suggests about an automation, by its name.
+  if (tool === GOAL_SUGGEST_TOOL) {
+    const verb = typeof call.do === 'string' && Object.hasOwn(GOAL_SUGGEST_WORDS, call.do) ? GOAL_SUGGEST_WORDS[call.do as GoalSuggests] : 'Change';
+    return `${verb} the automation${typeof call.automation === 'string' ? ` “${call.automation}”` : ''}`;
+  }
   if (!Object.hasOwn(TIER1_TOOL_GUIDE, tool)) return undefined;
+  if (tool === 'calendar.create' && isPursuitDays(call.repeat_weekly_on)) return 'Add a weekly calendar event';
+  if (tool === 'calendar.create' && Array.isArray(call.repeat_monthly_on) && call.repeat_monthly_on.length > 0) {
+    return `Add a ${Number(call.repeat_every_months ?? 1) > 1 ? 'repeating' : 'monthly'} calendar event`;
+  }
   const words = typeof call.kind === 'string' && Object.hasOwn(WORK_KIND_WORDS, call.kind)
     ? WORK_KIND_WORDS[call.kind as WorkEntityKind] : undefined;
   // D-407 slice 1 (§4.1, Q4) — a new occasion, and whether it is private, which the owner sees before saying yes.
   if (tool === 'work.create' && call.kind === 'occasion') return call.private === true ? 'Add a private occasion' : 'Add an occasion';
   // D-342 slice 4 — a pursuit is an asset of its own type, and no thing the owner owns.
-  if (words !== undefined && tool === 'work.create') return call.kind === 'asset' && call.type === PURSUIT_CLASS_ID ? 'Add a pursuit' : `Add ${words}`;
+  // 2026-12-16 (D-342 §81) — nor is a milestone, which is one too.
+  const pursuit = pursuitNounOf(tool, call, labels);
+  if (words !== undefined && tool === 'work.create') return pursuit !== undefined ? `Add ${PURSUIT_NOUN_WORDS[pursuit]}` : `Add ${words}`;
   // D-343 slice 2 — the day the records are for, as the card heads them ("Record your day, Thu 6 Nov").
   // D-343 (the owner's day audit, 2026-11-15) — a comma, not "·": the title is read inside a sentence
   // too ("The AI in your Telegram chat wants to record your day, Sun 15 Nov:").
-  if (tool === 'episode.record') return `Record your day${typeof call.day === 'string' && isAssetDate(call.day) ? `, ${dayWords(call.day)}` : ''}`;
+  // 2026-12-25 (D-343 §10.66) — one that only takes something off a day already recorded changes its record.
+  if (tool === 'episode.record') {
+    return `${episodeRecordOnlyLeavesOut(args) ? 'Change your day’s record' : 'Record your day'}`
+      + `${typeof call.day === 'string' && isAssetDate(call.day) ? `, ${dayWords(call.day)}` : ''}`;
+  }
   // D-343 slice 1 — an occasion made in Yours, which is no work row.
   if (tool === 'work.update' && call.kind === 'occasion') return call.muted === true ? 'Stop an occasion’s reminders' : 'Change an occasion';
   // D-343 slice 1 (ruling 15) — a mail fact closed, in the words its grants use.
   if (tool === 'work.update' && call.kind === 'mail_fact') {
-    return call.state === 'no_show' ? 'Mark a reservation a no-show' : call.state === 'cancelled' ? 'Mark a mail fact cancelled' : 'Mark a mail fact done';
+    return call.state === 'no_show' ? 'Mark a reservation a no-show' : call.state === 'cancelled' ? 'Mark a mail fact cancelled'
+      : call.done === true ? 'Mark a mail fact done' : 'Change a mail fact';
+  }
+  // 2026-12-16 (D-342 §81) — a pursuit's or a milestone's change by what it is, and its ending in Yours's words for it
+  //   (Reached, Let go).
+  if (pursuit !== undefined && tool === 'work.update') {
+    const one = PURSUIT_NOUN_WORDS[pursuit];
+    return call.ended_as === 'reached' ? `Mark ${one} reached` : call.ended_as === 'let_go' ? `Let ${one} go` : `Change ${one}`;
   }
   if (words !== undefined && tool === 'work.update') {
     // D-343 slice 1 — a commitment is kept or cancelled, in the words its grants use.
     if (call.kind === 'commitment' && call.done === true) return 'Mark a commitment kept';
+    // 2026-12-24 (D-343 §10.63) — one closed by mistake, open again.
+    if ((call.kind === 'commitment' || call.kind === 'task') && call.done === false) return `Reopen ${words}`;
     if (call.kind === 'commitment' && call.state === 'cancelled') return 'Cancel a commitment';
     // D-343 slice 1 — how a booking went, or its new time.
     if (call.kind === 'booking') {
@@ -440,6 +528,8 @@ export const tier1CallTitle = (tool: string, args: unknown): string | undefined 
       if (typeof call.state === 'string' && Object.hasOwn(ended, call.state)) return ended[call.state as keyof typeof ended];
       if (call.starts_at !== undefined) return 'Move a booking';
     }
+    // 2026-12-25 — a lent thing that came back.
+    if (call.kind === 'asset' && call.returned === true) return 'Record that a lent thing is back';
     return call.done === true ? 'Tick a task off' : `Change ${words}`;
   }
   if (tool === 'contact.write') {
@@ -448,12 +538,37 @@ export const tier1CallTitle = (tool: string, args: unknown): string | undefined 
   return TIER1_TOOL_GUIDE[tool as Tier1ToolName].title;
 };
 
+/** 2026-12-23 — one title for several calls that are asked about together: theirs where they share it, else the one for what every
+ *  call carries alike. It was the first call's, so a weekly class with a visit to the dentist was "Add a weekly calendar event",
+ *  and a booking cancelled with another one moved, "Cancel 2 bookings". Undefined where one call of the tool has no title. */
+export const tier1SharedTitle = (
+  calls: ReadonlyArray<{ readonly tool: string; readonly args: unknown; readonly labels?: unknown }>,
+): string | undefined => {
+  const [lead, ...others] = calls;
+  if (lead === undefined) return undefined;
+  const title = tier1CallTitle(lead.tool, lead.args, lead.labels);
+  if (others.every((call) => tier1CallTitle(call.tool, call.args, call.labels) === title)) return title;
+  const given = (args: unknown): Record<string, unknown> =>
+    args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
+  const alike = Object.fromEntries(Object.entries(given(lead.args)).filter(([key, value]) =>
+    others.every((call) => JSON.stringify(given(call.args)[key]) === JSON.stringify(value))));
+  // A milestone with a pursuit is a pursuit; either with a thing the owner owns, a thing.
+  const nouns = calls.map((call) => pursuitNounOf(call.tool, given(call.args), call.labels));
+  const noun = nouns.includes(undefined) ? undefined : nouns.includes('Pursuit') ? 'Pursuit' : nouns[0];
+  return tier1CallTitle(lead.tool, alike, noun === undefined ? undefined : { kind: { asset: noun } });
+};
+
 /** The kinds a call's title names, and how several of them read. Longest first, so "a thing you
  *  own" is never read as something shorter. */
 const TITLE_KIND_PLURALS: ReadonlyArray<readonly [string, string]> = [
   ['a thing you own', 'things you own'], ['a commitment', 'commitments'], ['a reservation', 'reservations'],
   ['an occasion', 'occasions'], ['a mail fact', 'mail facts'], ['a booking', 'bookings'], ['a project', 'projects'],
-  ['a pursuit', 'pursuits'], ['a contact', 'contacts'], ['a task', 'tasks'], ['a note', 'notes'],
+  ['a milestone', 'milestones'], ['a pursuit', 'pursuits'], ['a contact', 'contacts'], ['a task', 'tasks'], ['a note', 'notes'],
+  // 2026-12-23 — "Add a weekly calendar event, 3 times" read as one event added three times.
+  ['a repeating calendar event', 'repeating calendar events'], ['a monthly calendar event', 'monthly calendar events'],
+  ['a weekly calendar event', 'weekly calendar events'], ['a calendar event', 'calendar events'],
+  ['a saved fact', 'saved facts'],
+  ['a scheduled request', 'scheduled requests'], ['an AI request', 'AI requests'], ['a recipe', 'recipes'],
 ];
 const kindIn = (title: string): readonly [string, string, number] | undefined => {
   for (const [one, many] of TITLE_KIND_PLURALS) {
@@ -487,8 +602,9 @@ const WORK_KIND_NOUNS: Readonly<Partial<Record<WorkEntityKind | 'occasion' | 'ma
 /** Whether a field of a held call's details is the record it is about ("Task: Call the plumber"),
  *  which a message names by its name alone. */
 export const isTier1RecordLabel = (label: string): boolean =>
-  label === 'title' || label === 'name' || label === 'Event' || label === 'Contact'
-  || Object.values(WORK_KIND_NOUNS).includes(label);
+  label === 'title' || label === 'name' || label === 'Event' || label === 'Contact' || label === 'Saved fact' || label === 'Day'
+  || label === 'Recipe' || label === 'Scheduled request'
+  || Object.values(WORK_KIND_NOUNS).includes(label) || (PURSUIT_NOUNS as readonly string[]).includes(label);
 /** D-336 slice G (§3.9) — a held save's conflicts as an approval lists them, after its
  *  arguments: what it contradicts, in memory or (slice S) among the saves asked while it
  *  waits, the same fact saved already (slice J), asked already (slice O) or asked again after
@@ -569,6 +685,229 @@ const occasionCreateRows = (args: Readonly<Record<string, unknown>>, labels?: Ap
     : 'A week before, and on the day';
   return rows;
 };
+/** A day as an approval says it, with its year: "Tue 12 Jan 2027". */
+export const approvalDayWords = (day: string): string => `${dayWords(day)} ${day.slice(0, 4)}`;
+/** The lines the server put on an approval under `group`, a group of labels that names no argument. */
+const labelLines = (labels: unknown, group: string): string[] => {
+  const known = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Readonly<Record<string, unknown>>)[group] : undefined;
+  return known === null || typeof known !== 'object' || Array.isArray(known) ? []
+    : Object.values(known).filter((line): line is string => typeof line === 'string' && line !== '');
+};
+/** 2026-12-23 — what is on the calendars already at the time of an event to be added or moved, on its approval: the row, and the
+ *  group of labels the server puts its lines in ("History, 11:30–12:45, on all 12 dates"). No row when nothing is. */
+export const SAME_TIME_ROW = 'At the same time';
+export const SAME_TIME_LABELS = 'same_time';
+/** An event's rows with that one after its times. */
+const withSameTime = (rows: Record<string, unknown>, labels: unknown): Record<string, unknown> => {
+  const lines = labelLines(labels, SAME_TIME_LABELS);
+  if (lines.length === 0) return rows;
+  const times = ['Last date', 'end_at', 'start_at'].find((key) => Object.hasOwn(rows, key));
+  const said = { [SAME_TIME_ROW]: lines.join(' · ') };
+  return times === undefined ? { ...rows, ...said }
+    : Object.fromEntries(Object.entries(rows).flatMap(([key, value]) => [[key, value], ...(key === times ? Object.entries(said) : [])]));
+};
+/** 2026-12-24 — the alert an event's write asks for, as its approval says it: "15 minutes before", "None". Undefined, no row, for a call
+ *  that says nothing of it. An alert that cannot be read is shown as the call has it; its own check refuses it. */
+const eventAlertWords = (value: unknown, isAllDay: boolean): string | undefined => {
+  try {
+    const minutes = calendarAlertArg(value);
+    return minutes === undefined ? undefined : minutes === null ? 'None' : calendarAlertWords(minutes, isAllDay);
+  } catch { return String(value); }
+};
+/** 2026-12-23 — a repeating event as its approval lists it: its days and its time in one row, then its first and last
+ *  date and how many that makes, in place of a start, an end and the repeat's own fields. The rest of what the call
+ *  carries follows as it is. Undefined for an event that happens once. */
+const repeatingEventRows = (args: Readonly<Record<string, unknown>>): Record<string, unknown> | undefined => {
+  const repeated = calendarRepeatedCall(args);
+  if (repeated === undefined) return undefined;
+  const { first, last, count } = repeated.dates;
+  const worded: readonly string[] = ['summary', 'start_at', 'end_at', 'is_all_day', 'alert_minutes_before', ...CALENDAR_CREATE_REPEAT_ARGS];
+  const rest = Object.fromEntries(Object.entries(args).filter(([key]) => !worded.includes(key)));
+  const alert = eventAlertWords(args.alert_minutes_before, args.is_all_day === true);
+  return { ...(args.summary !== undefined ? { summary: args.summary } : {}), Repeats: repeated.words, 'First date': approvalDayWords(first),
+    'Last date': last === undefined ? 'None: it has no end' : `${approvalDayWords(last)}${count === undefined ? '' : ` (${String(count)} date${count === 1 ? '' : 's'})`}`,
+    ...(alert !== undefined ? { Alert: alert } : {}), ...rest };
+};
+/** 2026-12-23 — when an event is, as an approval says it, on one clock: "Fri 15 Jan 2027, 10:00–11:00", "Fri 15 Jan 2027, 22:00 –
+ *  Sat 16 Jan 2027, 06:00", and an all-day event by its days, "Mon 29 Mar 2027, all day". One with no end by its start.
+ *  Undefined where its times or the clock cannot be read. */
+export const approvalEventTime = (
+  event: { readonly start_at?: unknown; readonly end_at?: unknown; readonly is_all_day?: unknown }, zone: string,
+): string | undefined => {
+  const { start_at, end_at } = event;
+  if (typeof start_at !== 'number' || typeof end_at !== 'number') return undefined;
+  try {
+    if (event.is_all_day === true) {
+      const { first, last } = allDayEventDays({ start_at, end_at });
+      return `${approvalDayWords(first)}${last === first ? '' : ` – ${approvalDayWords(last)}`}, all day`;
+    }
+    const from = calendarWallClockValue(start_at, zone), to = calendarWallClockValue(end_at, zone);
+    if (from === '' || to === '') return undefined;
+    const said = (wall: string): string => `${approvalDayWords(wall.slice(0, 10))}, ${wall.slice(11)}`;
+    return end_at <= start_at ? said(from) : from.slice(0, 10) === to.slice(0, 10) ? `${said(from)}–${to.slice(11)}` : `${said(from)} – ${said(to)}`;
+  } catch { return undefined; }
+};
+/** A repeat's dates in a few words: "From 12 Jan to 30 Mar 2027 (12 dates)". Its line names the weekday already. */
+const repeatDatesWords = ({ first, last, count }: CalendarRepeatDates): string => {
+  const day = (date: string, year: boolean): string => `${dayWords(date).replace(/^\S+ /u, '')}${year ? ` ${date.slice(0, 4)}` : ''}`;
+  return last === undefined ? `From ${day(first, true)}, with no end` : last === first ? `Only on ${day(first, true)}`
+    : `From ${day(first, first.slice(0, 4) !== last.slice(0, 4))} to ${day(last, true)} (${String(count)} dates)`;
+};
+/** 2026-12-23 — one event's write where a card lists several, each in a line (the owner: "go ahead", to the day and time on each): its
+ *  name and when it is, "Football practice, every Tue, 11:00–12:30", and in `rest` what else its approval lists, for beneath it: a
+ *  repeat's dates, the place, what a change changes. `zone` is the reader's clock; an event on another one says so. What is on
+ *  the calendar at its time (`SAME_TIME_ROW`) is the card's to say. Undefined for any other write. */
+export interface CalendarWriteLine { readonly line: string; readonly rest: readonly string[] }
+export const calendarWriteLine = (
+  tool: string, args: unknown, labels: ApprovalValueLabels | undefined, zone: string,
+): CalendarWriteLine | undefined => {
+  if ((tool !== 'calendar.create' && tool !== 'calendar.update') || args === null || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  const call = args as Readonly<Record<string, unknown>>;
+  const adds = tool === 'calendar.create';
+  const lead = adds ? 'summary' : 'Event';
+  const { args: rows, labels: names } = tier1CallDetails(tool, call, labels);
+  if (typeof rows[lead] !== 'string') return undefined;
+  const clock = typeof call.timezone === 'string' && calendarWallClockValue(0, call.timezone) !== '' ? call.timezone : zone;
+  const repeated = adds ? calendarRepeatedCall(call) : undefined;
+  const when = repeated !== undefined ? `${repeated.words.charAt(0).toLowerCase()}${repeated.words.slice(1)}` : approvalEventTime(call, clock);
+  // What the line says already, or the card does.
+  const said = new Set([lead, SAME_TIME_ROW, ...(call.timezone === zone ? ['timezone'] : []),
+    ...(when === undefined ? [] : ['start_at', 'end_at', 'is_all_day', 'Repeats', 'First date', 'Last date'])]);
+  const rest = Object.entries(rows).flatMap(([key, value]) => {
+    const empty = value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0);
+    // A new event's empty field sets nothing; a change's may clear one.
+    if (said.has(key) || (adds && empty)) return [];
+    const words = approvalValueLabel(names, key, value) ?? (empty ? '(empty)'
+      : key.endsWith('_at') ? approvalEventTime({ start_at: value, end_at: value }, clock) : undefined)
+      ?? (typeof value === 'string' ? value : JSON.stringify(value));
+    return [`${tier1DetailLabel(key)}: ${words}`];
+  });
+  const name = approvalValueLabel(names, lead, rows[lead]) ?? rows[lead];
+  return adds ? { line: when === undefined ? name : `${name}, ${when}`, rest: [...(repeated !== undefined ? [repeatDatesWords(repeated.dates)] : []), ...rest] }
+    : { line: name, rest: [...(when !== undefined ? [`New time: ${when}`] : []), ...rest] };
+};
+/** D-419 slice 2 (§5.3, §5.11) — a goal as its approval lists it, from what the server read before it asked
+ *  (`goalAskLabels`): what measures it, what that is today, where it has to get to, the automations that serve it, what
+ *  Recued does on it itself (slice 3) and what each still asks. One that nothing would work on says so. */
+const goalStartRows = (args: Readonly<Record<string, unknown>>, labels?: ApprovalValueLabels): Record<string, unknown> => {
+  const rows: Record<string, unknown> = {};
+  // Where the server could read none of it, the call's own words stand in.
+  const row = (name: string, group: string, called: readonly unknown[] = []): void => {
+    const read = labelLines(labels, group); const list = read.length > 0 ? read : called.filter((value) => value !== undefined && value !== null && value !== '').map(String);
+    if (list.length > 0) rows[name] = list.length === 1 ? list[0] : list;
+  };
+  if (typeof args.goal === 'string') rows.Goal = args.goal;
+  if (typeof args.waits_on === 'string' && args.waits_on.trim() !== '') rows['Waits on'] = args.waits_on;
+  row('Measured by', 'measured_by', [args.question ?? args.number]);
+  row('Today', 'today', [args.question === undefined ? undefined : args.today]);
+  row('Target', 'target', [args.target]);
+  if (typeof args.by === 'string') rows.By = isAssetDate(args.by) ? `${dayWords(args.by)} ${args.by.slice(0, 4)}` : args.by;
+  row('Automations', 'automations', Array.isArray(args.automations) ? args.automations : []);
+  rows.Automations ??= args.works === false ? 'None yet, so nothing works on it until you add one' : 'None yet';
+  row('Recued\'s own work', 'work', [args.works === false ? 'None: it only watches' : undefined]);
+  row('Reads by itself', 'reads', Array.isArray(args.may_use) ? args.may_use : []);
+  row('Still asks you first', 'asks');
+  return rows;
+};
+/** The tools whose approval says what a schedule runs, or which recipe stops, and every argument of theirs its rows say. */
+const SCHEDULE_TOOLS: ReadonlySet<string> = new Set<Tier1ToolName>(['recipe.schedule', 'recipe.stop',
+  'schedule.run_prompt', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.remove']);
+const SCHEDULE_ARGS: ReadonlySet<string> = new Set(['recipe_id', 'run_id', 'dish_id', 'schedule_id', 'title', 'prompt', 'mode',
+  'cron_expression', 'run_at', 'time_zone', 'enabled', 'notify_on_done', 'expected_revision']);
+/** 2026-12-23 — what a schedule runs and when, as its approval lists it: the recipe or the saved request by its name and the times in
+ *  words, both from the server (`scheduleAskLabels`), without a date or a repeat its mode does not use. One read "Recipe id:
+ *  acme/weekly-report · Mode: recurring · Cron expression: 0 8 * * 1", and a pause "Schedule id: ps_1f0c · Expected revision: 3".
+ *  An argument it does not know is shown as the call has it. Undefined for any other tool. */
+const scheduleCallRows = (tool: string, args: Readonly<Record<string, unknown>>, labels?: ApprovalValueLabels): Record<string, unknown> | undefined => {
+  if (!SCHEDULE_TOOLS.has(tool)) return undefined;
+  const named = (key: string): unknown => approvalValueLabel(labels, key, args[key]) ?? args[key];
+  // A one-off is told by its date, a repeat by its times, and a change of clock alone by that.
+  const when = args.mode === 'one_shot' ? 'run_at' : ['cron_expression', 'run_at', 'time_zone'].find((key) => args[key] !== undefined) ?? 'run_at';
+  const plain = when === 'cron_expression' && typeof args[when] === 'string' ? describeCron(args[when]) : args[when];
+  // `recipe.schedule` takes no clock, so one sent to it anyway is not said to be its.
+  const zone = tool === 'recipe.schedule' ? undefined : args.time_zone;
+  const runs = approvalValueLabel(labels, when, args[when])
+    ?? (when !== 'time_zone' && typeof plain === 'string' && typeof zone === 'string' ? `${plain} (${zone})` : plain);
+  const changes = tool === 'schedule.update';
+  const rows: ReadonlyArray<readonly [string, unknown]> = [
+    ['Recipe', named('recipe_id')], ['Run id', args.run_id], ['Dish', args.dish_id], ['Scheduled request', named('schedule_id')],
+    [changes ? 'New name' : 'title', args.title], [changes ? 'New times' : 'Runs', runs],
+    ['Status', args.enabled === false ? 'Off until you turn it on' : undefined],
+    ['Notifies you when it finishes', args.notify_on_done === undefined ? undefined : args.notify_on_done === true ? 'Yes' : 'No'],
+    // Last: it can be long, and a message cuts what is.
+    [changes ? 'New request' : 'Request', args.prompt],
+  ];
+  return Object.fromEntries([...rows.filter(([, value]) => value !== undefined && value !== null && value !== ''),
+    ...Object.entries(args).filter(([key]) => !SCHEDULE_ARGS.has(key))]);
+};
+/** 2026-12-16 (D-342) — an argument's name as an approval shows it, in the card's words, which a message in Telegram,
+ *  Slack or email now uses too: it printed the bare key ("ended_as: Reached", "how_often: Weekly") where the card said
+ *  "Ended as: Reached". Moved here from the chat's card, which had them alone. Read with `Object.hasOwn`: a key that
+ *  names something every object has (`constructor`) is no label. */
+const TIER1_DETAIL_LABELS: Readonly<Record<string, string>> = {
+  bcc: 'Bcc', body: 'Message', cc: 'Cc', content: 'Content', description: 'Description', due_at: 'Due', due_date: 'Due date',
+  end_at: 'Ends', from: 'From', location: 'Location', message: 'Message', start_at: 'Starts', subject: 'Subject', title: 'Title',
+  to: 'To',
+};
+export const tier1DetailLabel = (key: string): string => {
+  const lower = key.toLowerCase();
+  if (Object.hasOwn(TIER1_DETAIL_LABELS, lower)) return TIER1_DETAIL_LABELS[lower]!;
+  const readable = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[._-]+/g, ' ').trim();
+  if (readable.length === 0) return 'Detail';
+  return readable.charAt(0).toUpperCase() + readable.slice(1);
+};
+/** 2026-12-16 (D-342) — a pursuit's target date, when its `dates` name it alone. */
+const pursuitTargetOn = (dates: unknown): string | undefined => {
+  if (dates === null || typeof dates !== 'object' || Array.isArray(dates)) return undefined;
+  const on = (dates as Record<string, unknown>).target_on;
+  return Object.keys(dates).length === 1 && isAssetDate(on) ? on : undefined;
+};
+/** 2026-12-16 (D-342) — a pursuit's own facts in words, by the names Yours gives them: the fifth year's check-in 3 asked
+ *  "Attributes where i am: Just pieces, no scales". Only when its `attributes` hold nothing else, each words or cleared. */
+const PURSUIT_FACT_NAMES: Readonly<Record<string, string>> = { horizon: 'Horizon', why: 'Why', where_i_am: 'Where I am', target: 'Target' };
+const pursuitFacts = (attributes: unknown): ReadonlyArray<readonly [string, string | null]> | undefined => {
+  if (attributes === null || typeof attributes !== 'object' || Array.isArray(attributes)) return undefined;
+  const facts = Object.entries(attributes);
+  if (facts.length === 0) return undefined;
+  if (!facts.every(([key, value]) => Object.hasOwn(PURSUIT_FACT_NAMES, key) && (value === null || typeof value === 'string'))) return undefined;
+  return facts.map(([key, value]) => [PURSUIT_FACT_NAMES[key]!, value as string | null] as const);
+};
+/** 2026-12-23 — fields whose own name is no word of the owner's, as an approval names them: a task's text was its "Message", a
+ *  promise's day "Promised for at", and a fact to forget a "Memory id". */
+const WORK_FIELD_NAMES: Readonly<Record<string, string>> = {
+  body: 'Details', project_id: 'Project', off_project_id: 'No longer under', returned: 'Back from', pursuit_ids: 'Counts toward', promised_for_at: 'Promised for', target_completion_at: 'Target date',
+  counterparty_email: 'With', direction: 'Promised by',
+};
+const MEMORY_FIELD_NAMES: Readonly<Record<string, string>> = { body: 'Details', memory_id: 'Saved fact', despite_revoked: 'You marked this wrong' };
+/** A change's fields: "Title: Read chapter 4" and "State: cancelled" read as what the thing is now. */
+const WORK_CHANGE_NAMES: Readonly<Record<string, string>> = { title: 'New name', state: 'New status', on: 'New date', starts_at: 'New start', ends_at: 'New end' };
+/** What a change takes away, said in the row it empties. */
+const WORK_CLEARS: Readonly<Record<string, readonly [row: string, words: string]>> = {
+  clear_due_at: ['Due', 'no due date'], clear_promised_for_at: ['Promised for', 'no date'],
+  clear_target_completion_at: ['Target date', 'no date'], clear_pursuits: ['Counts toward', 'no pursuit'],
+};
+const WORK_VALUE_WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  direction: { outbound: 'You', inbound: 'Them', internal: 'Your own team' }, state: { no_show: 'no-show' }, done: { true: 'Yes', false: 'No' },
+  no_next: { true: 'There is none' },
+};
+const WORK_DAY_FIELDS: ReadonlySet<string> = new Set(['promised_for_at', 'target_completion_at', 'done_on', 'on']);
+/** A birthday, "4 Mar 1990", or "4 Mar" where its year is not known (`--03-04`). */
+const annualDateWords = (value: unknown): string | undefined => {
+  const day = typeof value === 'string' ? value.trim().replace(/^-(?=-\d\d-\d\d$)/u, '2000') : '';
+  return isAssetDate(day) ? `${dayWords(day).replace(/^\S+ /u, '')}${day === (value as string).trim() ? ` ${day.slice(0, 4)}` : ''}` : undefined;
+};
+/** A field's value in the owner's words, where the server gave none. */
+const fieldValueWords = (tool: string, key: string, value: unknown): string | undefined => {
+  if (tool === 'contact.write') return key === 'birthday' || key === 'anniversary' ? annualDateWords(value) : undefined;
+  if (tool !== 'work.create' && tool !== 'work.update') return undefined;
+  if (WORK_DAY_FIELDS.has(key)) return isAssetDate(value) ? approvalDayWords(value) : undefined;
+  if (key === 'alert_minutes_before' && typeof value === 'number') return occasionAlertCardWords(value);
+  return Object.hasOwn(WORK_VALUE_WORDS, key) ? approvalValueLabel(WORK_VALUE_WORDS, key, value) : undefined;
+};
+/** Whether a call's own title says it is done ("Tick a task off", "Mark a commitment kept") or not after all ("Reopen a
+ *  task"), so its rows need not. */
+const titleSaysDone = (tool: string, args: Readonly<Record<string, unknown>>, labels: unknown): boolean =>
+  typeof args.done === 'boolean' && tier1CallTitle(tool, args, labels) !== tier1CallTitle(tool, { ...args, done: undefined }, labels);
 /** D-329 — one call of an AI tool's arguments as an approval lists them: the record it
  *  changes named as what it is ("Thing: Family car", not "id: Family car"), and its `kind`
  *  left to the title, which already says it ("Change a thing you own"). The names recorded
@@ -595,6 +934,10 @@ export const tier1CallDetails = (
     // D-343 (the owner, 2026-11-14: one approval for the day) — a task recorded as done is ticked
     // off by the same call, and its ask says so.
     const ticks = episodeRecordTickOffs(args, labels);
+    // 2026-12-24 (D-343 §10.63) — and what it opens again.
+    const reopens = labelledNames(labels, 'reopens');
+    // 2026-12-25 (D-343 §10.66) — and what the day keeps that comes off it.
+    const removes = labelledNames(labels, 'takes_off');
     // D-343 (2026-11-15) — what the day already holds, recorded earlier from any conversation; a
     // record of the same item replaces its earlier one.
     const before = episodeRecordEarlier(labels);
@@ -602,10 +945,17 @@ export const tier1CallDetails = (
     const toward = episodeRecordCountsToward(labels);
     const leftOut = episodeRecordLeftOut(labels);
     return { args: { ...(done.length > 0 ? { Done: done } : {}), ...(skipped.length > 0 ? { Skipped: skipped } : {}),
-      ...(saidNo.length > 0 ? { 'Said no': saidNo } : {}),
-      ...(ticks.length > 0 ? { 'Ticks off': ticks } : {}), ...(toward.length > 0 ? { 'Counts toward': toward } : {}),
+      ...(saidNo.length > 0 ? { 'Said no': saidNo } : {}), ...(removes.length > 0 ? { Removes: removes } : {}),
+      ...(ticks.length > 0 ? { 'Ticks off': ticks } : {}), ...(reopens.length > 0 ? { 'Opens again': reopens } : {}), ...(toward.length > 0 ? { 'Counts toward': toward } : {}),
       ...(before.length > 0 ? { 'Already recorded': before } : {}), ...(leftOut.length > 0 ? { 'Left out': leftOut } : {}) } };
   }
+  if (tool === 'goal.start') return { args: goalStartRows(args, labels) };
+  const scheduled = scheduleCallRows(tool, args, labels);
+  if (scheduled !== undefined) return { args: scheduled };
+  const repeating = tool === 'calendar.create' ? repeatingEventRows(args) : undefined;
+  if (repeating !== undefined) return { args: withSameTime(repeating, labels) };
+  // 2026-12-23 — what the owner has a goal told, and which goal, by its words.
+  if (tool === 'goal.tell') return { args: { Goal: approvalValueLabel(labels, 'goal', args.goal) ?? args.goal, 'You tell it': args.text } };
   // D-407 slice 1 — a new occasion in the owner's words: when, who, where, whether it is private, and what comes first.
   if (tool === 'work.create' && args.kind === 'occasion') return { args: occasionCreateRows(args, labels) };
   // A key's name on the approval, or `null` for a key the title already says.
@@ -615,20 +965,40 @@ export const tier1CallDetails = (
   // 2026-12-05 — a pursuit's Days of week, in words ("Mon–Fri", "Sat, Sun") rather than the list of names it carries.
   const pursuitDays = (tool === 'work.create' || tool === 'work.update') && args.kind === 'asset' && isPursuitDays(args.days)
     ? pursuitDaysWords(args.days) : undefined;
+  if (tool === 'work.create' || tool === 'work.update') Object.assign(shownAs, WORK_FIELD_NAMES, tool === 'work.update' ? WORK_CHANGE_NAMES : {});
+  if (tool === 'memory.write' || tool === 'memory.forget') Object.assign(shownAs, MEMORY_FIELD_NAMES);
+  if (titleSaysDone(tool, args, labels)) shownAs.done = null;
   if (noun !== undefined && (tool === 'work.create' || tool === 'work.update')) {
-    Object.assign(shownAs, { kind: null, id: noun, belongs_to: 'Part of', ...(pursuitDays !== undefined ? { days: null } : {}) });
+    // 2026-12-16 (D-342 §81) — a pursuit or a milestone by what it is ("Milestone: Play at Ciara's wedding"), not "Thing".
+    Object.assign(shownAs, { kind: null, id: pursuitNounOf(tool, args, labels) ?? noun, belongs_to: 'Part of',
+      ...(pursuitDays !== undefined ? { days: null } : {}) });
     // D-343 — a due date named on the owner's clock reads as "Due"; with no such name it keeps its
     // key, which the renderer reads as a date (renamed, it would show the bare Unix ms).
     const dueNames = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).due_at : undefined;
     if (dueNames !== null && typeof dueNames === 'object' && Object.hasOwn(dueNames, String(args.due_at))) shownAs.due_at = 'Due';
   }
+  // 2026-12-16 (D-342) — a new pursuit's type, and whether it is a milestone, are its title's to say ("Add a milestone"); a
+  //   pursuit's target date reads as Yours shows it ("Target date: Sat 2 Jan 2027"), not "dates.target_on: 2027-01-02".
+  const pursuit = pursuitNounOf(tool, args, labels);
+  const targetOn = pursuit !== undefined ? pursuitTargetOn(args.dates) : undefined;
+  const facts = pursuit !== undefined ? pursuitFacts(args.attributes) : undefined;
+  if (pursuit !== undefined && tool === 'work.create') Object.assign(shownAs, { type: null, milestone: null });
+  if (targetOn !== undefined) shownAs.dates = null;
+  if (facts !== undefined) shownAs.attributes = null;
   if (tool === 'work.update' && args.kind === 'occasion') {
-    Object.assign(shownAs, { private: 'Private', where: 'Where', add_steps: null, in_calendar: null });
+    Object.assign(shownAs, { private: 'Private', where: 'Where', time: 'New time', alert_minutes_before: 'Alert', no_next: 'Next one', add_steps: null, in_calendar: null });
   }
-  if (tool === 'calendar.update') shownAs.source_id = 'Event';
-  if (tool === 'contact.write') shownAs.target_id = 'Contact';
+  // 2026-12-23 — asked to cancel a class, "Status: cancelled" read as if it was cancelled already, and "Summary" as no name.
+  if (tool === 'calendar.update') Object.assign(shownAs, { source_id: 'Event', status: 'New status', summary: 'New name' });
+  // 2026-12-24 — the alert, and whether it is every later date's too. Neither has a row in a call that says nothing of it.
+  const event = tool === 'calendar.create' || tool === 'calendar.update';
+  const alert = event ? eventAlertWords(args.alert_minutes_before, args.is_all_day === true) : undefined;
+  if (event) Object.assign(shownAs, { alert_minutes_before: alert === undefined ? null : 'Alert', all_later_dates: args.all_later_dates === true ? 'Dates' : null });
+  if (tool === 'contact.write') Object.assign(shownAs, { target_id: 'Contact', ...(typeof args.target_id === 'string' && args.target_id.trim() !== '' ? { name: 'New name' } : {}) });
   // Read off a stored hold, so a malformed value names nothing (`approvalValueLabel`).
   const known = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? labels : {};
+  // Whom a lent thing is back from, when that is known; that it is back is the title's to say.
+  if (!Object.hasOwn(known, 'returned')) shownAs.returned = null;
   const shown: Record<string, unknown> = {};
   const named: Record<string, Readonly<Record<string, string>>> = {};
   for (const [key, value] of Object.entries(args)) {
@@ -641,13 +1011,28 @@ export const tier1CallDetails = (
         continue;
       }
     }
+    if (tool === 'work.update' && value === true && Object.hasOwn(WORK_CLEARS, key)) {
+      const [row, words] = WORK_CLEARS[key]!;
+      shown[row] = approvalValueLabel(known, key, value) ?? words;
+      continue;
+    }
+    // The pursuits by name, without the count a list has ("2: Play the piano, Read music").
+    if (key === 'pursuit_ids' && Array.isArray(value)) {
+      shown[WORK_FIELD_NAMES.pursuit_ids!] = value.map((id) => approvalValueLabel(known, key, id) ?? id).join(', ');
+      continue;
+    }
     const renamed = Object.hasOwn(shownAs, key) ? shownAs[key] as string | null : key;
     if (renamed === null) continue;
     const as = renamed !== key && Object.hasOwn(args, renamed) ? key : renamed;
     shown[as] = value;
+    const words = Object.hasOwn(known, key) ? undefined
+      : event && key === 'alert_minutes_before' ? alert : event && key === 'all_later_dates' ? 'This date and all later ones' : fieldValueWords(tool, key, value);
     if (Object.hasOwn(known, key)) named[as] = known[key]!;
+    else if (words !== undefined) named[as] = { [String(value)]: words };
   }
   if (pursuitDays !== undefined && !Object.hasOwn(shown, 'Days of week')) shown['Days of week'] = pursuitDays;
+  if (targetOn !== undefined && !Object.hasOwn(shown, 'Target date')) shown['Target date'] = `${dayWords(targetOn)} ${targetOn.slice(0, 4)}`;
+  for (const [name, value] of facts ?? []) if (!Object.hasOwn(shown, name)) shown[name] = value;
   // D-407 slice 1 — the steps a change adds to an occasion, in words.
   if (tool === 'work.update' && args.kind === 'occasion') {
     const steps = occasionStepWords(args.add_steps);
@@ -656,6 +1041,9 @@ export const tier1CallDetails = (
     const calendar = typeof args.in_calendar === 'boolean' ? occasionCalendarWords(args.in_calendar, labels) : undefined;
     if (calendar !== undefined) shown.Calendar = calendar;
   }
+  // 2026-12-24 (D-343 §10.63) — and the day's record it corrects: one opened again that a day says they did.
+  const corrects = tool === 'work.update' ? labelledNames(labels, 'corrects') : [];
+  if (corrects.length > 0) shown['Also corrects'] = `Your record of ${corrects.join(', ')}`;
   if (tool === 'memory.write') {
     for (const [row, said] of Object.entries(memorySaveConflictRows(conflicts))) {
       if (!Object.hasOwn(shown, row)) shown[row] = said;
@@ -663,7 +1051,30 @@ export const tier1CallDetails = (
   }
   // D-336 (spec §41) — the people the call carries, named wherever it carries them.
   if (Object.hasOwn(known, ANY_ARGUMENT)) named[ANY_ARGUMENT] = known[ANY_ARGUMENT]!;
-  return { args: shown, ...(Object.keys(named).length > 0 ? { labels: named } : {}) };
+  const listed = event ? withSameTime(shown, labels) : shown;
+  // 2026-12-23 — the record first, wherever the AI wrote it: a new contact read "Email: ana@example.com · Ana Ruiz".
+  const lead = Object.keys(listed).find(isTier1RecordLabel);
+  const rows = lead === undefined ? listed : { [lead]: listed[lead], ...listed };
+  return { args: rows, ...(Object.keys(named).length > 0 ? { labels: named } : {}) };
+};
+/** 2026-12-23 — several calls that one approval covers, for every place that lists them (Chat's card, a message, the Approvals page):
+ *  the title that is true of each (`tier1SharedTitle`), and each one's rows, with what its own title says and that one does
+ *  not. Asked to tick one task off and to move another, "Change 2 tasks" did not say which would be ticked off. */
+export interface Tier1Call {
+  readonly tool: string; readonly args: Readonly<Record<string, unknown>>; readonly labels?: ApprovalValueLabels; readonly conflicts?: unknown;
+}
+export const tier1CallsDetails = (calls: readonly Tier1Call[]): {
+  title?: string; each: Array<{ args: Record<string, unknown>; labels?: ApprovalValueLabels }>;
+} => {
+  const title = tier1SharedTitle(calls);
+  const each = calls.map(({ tool, args, labels, conflicts }) => {
+    const details = tier1CallDetails(tool, args, labels, conflicts);
+    if (tier1CallTitle(tool, args, labels) === title) return details;
+    if (tool === 'episode.record' && isAssetDate(args.day)) return { ...details, args: { Day: approvalDayWords(args.day), ...details.args } };
+    return { ...details, args: { ...details.args, ...(titleSaysDone(tool, args, labels) ? { Done: args.done === true ? 'Yes' : 'No' } : {}),
+      ...(tool === 'work.create' && pursuitNounOf(tool, args, labels) === 'Milestone' ? { Milestone: 'Yes' } : {}) } };
+  });
+  return { ...(title !== undefined ? { title } : {}), each };
 };
 
 /** Every AI tool: what it does, and the other switches it checks first. An AI app,
@@ -748,7 +1159,7 @@ export const TIER1_TOOL_GUIDE: Readonly<Record<Tier1ToolName, Tier1ToolGuide>> =
     title: 'Search worked-out facts',
     summary: 'Finds facts Recued worked out about records, like a score or a summary.',
     needs: [],
-    note: 'Each kind of fact also needs its own switch on the Entities tab.',
+    note: 'Each kind of fact also needs its own switch on the Records tab.',
   },
   'deal.search': {
     title: 'Search CRM deals',
@@ -798,7 +1209,7 @@ export const TIER1_TOOL_GUIDE: Readonly<Record<Tier1ToolName, Tier1ToolGuide>> =
   },
   'calendar.create': {
     title: 'Add a calendar event',
-    summary: 'Adds an event to your calendar.',
+    summary: 'Adds an event to your calendar, once or every week.',
     needs: [{ entry: 'core.data.calendar.create' }],
   },
   'calendar.update': {
@@ -816,6 +1227,10 @@ export const TIER1_TOOL_GUIDE: Readonly<Record<Tier1ToolName, Tier1ToolGuide>> =
       { entry: 'core.work-entity.project.update', when: 'to change projects', kind: 'project' },
       { entry: 'core.work-entity.asset.update', when: 'to change things you own', kind: 'asset' },
       { entry: 'core.work-entity.task.mark-done', when: 'to tick a task off', kind: 'task' },
+      // 2026-12-24 (D-343 §10.61) — checked since D-343 slice 1 and not listed: with `episode.record` naming the first,
+      //   switching it off would have said only that tool stops.
+      { entry: 'core.work-entity.commitment.fulfill', when: 'to mark a commitment kept', kind: 'commitment' },
+      { entry: 'core.work-entity.commitment.cancel', when: 'to cancel a commitment', kind: 'commitment' },
       // The handler checks these two as well; the page could not show them (D-343, D-407).
       { entry: 'core.work-entity.booking.update', when: 'to change bookings', kind: 'booking' },
       { entry: 'core.situation.occasion-update', when: 'to change occasions', kind: 'occasion' },
@@ -826,9 +1241,33 @@ export const TIER1_TOOL_GUIDE: Readonly<Record<Tier1ToolName, Tier1ToolGuide>> =
   },
   'episode.record': {
     title: 'Record your day',
-    summary: 'Records what you did or skipped on a day, in your words, and ticks off tasks you did.',
-    needs: [{ entry: 'core.situation.record' }, { entry: 'core.work-entity.task.mark-done', when: 'to tick off a task you did' }],
+    summary: 'Records what you did or skipped on a day, in your words. It ticks off tasks you did, marks bills and other commitments kept, and '
+      + 'marks bookings completed. If you say one was not done after all, it opens it again. If you want something skipped left out, it takes '
+      + 'that off the day.',
+    needs: [
+      { entry: 'core.situation.record' },
+      { entry: 'core.work-entity.task.mark-done', when: 'to tick off a task you did' },
+      { entry: 'core.work-entity.commitment.fulfill', when: 'to mark a bill or other commitment kept' },
+      { entry: 'core.work-entity.booking.update', when: 'to mark a booking completed' },
+    ],
     note: 'Naming an item from your agenda also needs the read switch for that kind of item.',
+  },
+  'goal.read': {
+    title: 'Read your goals',
+    summary: 'Reads your goals, where each one stands, what Recued did on it, and what a goal can use. Only you can use it, in your own chat.',
+    needs: [],
+  },
+  'goal.start': {
+    title: 'Start a goal',
+    summary: 'Starts a goal you asked for in your own chat. You approve each one.',
+    needs: [],
+    note: 'Recued then works on it by itself. It reads what you let it, and asks before it sends or changes anything. Changing, pausing or ending it stays yours, on its page.',
+  },
+  'goal.tell': {
+    title: 'Tell a goal something',
+    summary: 'Passes on to one of your goals what you said in your own chat, so Recued uses it there. You approve each one.',
+    needs: [],
+    note: 'It changes nothing else about the goal. Its number, its date and what it may use stay yours to change, on its page.',
   },
   'file.search': {
     title: 'Search your files',

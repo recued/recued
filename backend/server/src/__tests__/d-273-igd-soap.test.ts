@@ -171,6 +171,24 @@ describe('D-273 — finding the WAN connection service', () => {
       .toBe('http://192.168.1.1/ctl/IPConn');
   });
 
+  it('⛔ finds the service of a version 2 router, which names no version 1', () => {
+    // What miniupnpd 2.3.1 (Debian's build) answers to a search for IGD:1, cut
+    // down to its services. Discovery searched for both versions and this list
+    // knew only one, so "Open this port for me" said that no router answered.
+    const v2 = `<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0" configId="1337"><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:2</deviceType><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:DeviceProtection:1</serviceType><controlURL>/ctl/DP</controlURL></service></serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANDevice:2</deviceType><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/ctl/CmnIfCfg</controlURL></service></serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:2</deviceType><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType><controlURL>/ctl/IPConn</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:WANIPv6FirewallControl:1</serviceType><controlURL>/ctl/IP6FCtl</controlURL></service></serviceList></device></deviceList></device></deviceList></device></root>`;
+    expect(findIgdControlTarget(v2, 'http://192.168.77.2:5000/rootDesc.xml')).toEqual({
+      serviceType: 'urn:schemas-upnp-org:service:WANIPConnection:2',
+      controlUrl: 'http://192.168.77.2:5000/ctl/IPConn',
+    });
+    // The action has to name the service it goes to, or the router refuses it.
+    expect(buildSoapRequest({
+      serviceType: 'urn:schemas-upnp-org:service:WANIPConnection:2',
+      action: 'GetExternalIPAddress',
+      params: [],
+    }).soapAction).toBe('"urn:schemas-upnp-org:service:WANIPConnection:2#GetExternalIPAddress"');
+  });
+
   it('⚠ tolerates namespace prefixes, which vary by vendor', () => {
     const prefixed = DESCRIPTION
       .replace(/<service>/g, '<u:service>').replace(/<\/service>/g, '</u:service>')

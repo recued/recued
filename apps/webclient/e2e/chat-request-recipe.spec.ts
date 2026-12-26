@@ -37,7 +37,12 @@ test.beforeAll(async () => {
   kitchenBundle = (await build({ ...esbuild, stdin: { resolveDir: process.cwd(), contents: `
     import { mountKitchenWorkItemRoute } from './apps/webclient/src/kitchen/work-item-route.ts';
     const draft = { draft_id: 'd-1', kind: 'recipe', title: 'Create a repository',
-      source: JSON.stringify({ recipe_id: 'create-repository', metadata: { name: 'Create a repository' } }),
+      source: JSON.stringify({ recipe_id: 'create-repository', metadata: { name: 'Create a repository' },
+        steps: [
+          { id: 'open', op: 'core.dom.open', args: { target: 'https://example.test/*', address: 'https://example.test/new' } },
+          { id: 'create', op: 'core.dom.act', args: { target: 'https://example.test/*', page: '{{step.open.page}}',
+            steps: [{ do: 'click', selector: 'SELECTOR-TO-FILL' }] } },
+        ] }),
       source_hash: 'h', revision: 1, created_at: 1, updated_at: 1, validation: { valid: true, issues: [], total_issues: 0 },
       notes: ['Step 2 has no selector (SELECTOR-TO-FILL): pick the element before you run it.',
         'Asked for at each run: the repository name.'],
@@ -166,7 +171,9 @@ for (const width of [390, 1280]) {
     ]);
     const header = await page.locator('[data-recued-kitchen-work] header').boundingBox();
     const list = await notes.boundingBox();
-    const editor = await page.locator('[data-test-editor]').boundingBox();
+    const recipeEditor = page.locator('[data-test-editor]');
+    await expect(recipeEditor).toBeVisible();
+    const editor = await recipeEditor.boundingBox();
     expect(header!.y + header!.height).toBeLessThanOrEqual(list!.y);
     expect(list!.y + list!.height).toBeLessThanOrEqual(editor!.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

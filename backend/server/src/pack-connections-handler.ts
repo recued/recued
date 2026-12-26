@@ -21,6 +21,7 @@ import {
   findEndpointCandidates,
   type BulkPackManifest,
   type ConnectionAuthType,
+  type ConnectionRequirement,
   type ConnectionRow,
   type ConnectionView,
   type DishWebhookDoorChange,
@@ -35,7 +36,7 @@ import {
 import { resolveBundledPackManifest } from './bundled-pack-source.js';
 import { decodeAuthFromStorage, type ConnectionRpcDeps } from './connection-handler.js';
 import type { PackInstallRpcDeps } from './pack-install-handler.js';
-import { getInstalledPack, listInstalledPacks, packIngredientIds } from './pack-inventory.js';
+import { getInstalledPack, installedPackSignIn, listInstalledPacks, packIngredientIds } from './pack-inventory.js';
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
 import type { ConnectionStoreSqlite } from './storage/connection-store.js';
 import { createContractScanFn, type ContractStore } from './storage/contract-store.js';
@@ -43,7 +44,7 @@ import { createPackConnectionDefaultStore } from './storage/pack-connection-defa
 import { createPackConnectionHolderStore } from './storage/pack-connection-holder-store.js';
 import { addConnectionToPackList, syncBorrowersOf } from './pack-connection-borrowing.js';
 import { effectiveSlotDefault, removalOutcome } from './pack-connection-outcomes.js';
-import { authoredSlotOf, requirementVendor, signInLabel, slotOfCatalog } from './pack-connection-slots.js';
+import { authoredSlotOf, signInLabel, slotOfCatalog } from './pack-connection-slots.js';
 import { recipeConnectionSlots, recipeRemovalEffects } from './recipe-connection-choices.js';
 import { notOnList, unknownSlot } from './run-connection-choice.js';
 import type { DishHandlerDeps } from './dish-handler.js';
@@ -101,14 +102,13 @@ const GRANT_SCOPE = 'grant';
 
 /** The owner's connections that could join a slot: set up, an API connection the
  *  pack's requirement accepts (`findEndpointCandidates`, as the install dialog
- *  offers them), not already listed. A pack whose manifest is not at hand offers
+ *  offers them), not already listed. A pack whose requirement is not known offers
  *  the connections at the same API host as the ones already listed. */
 const candidatesFor = (
-  manifest: BulkPackManifest | null,
+  requirement: ConnectionRequirement | undefined,
   views: readonly ConnectionView[],
   listed: readonly string[],
 ): PackConnectionCandidate[] => {
-  const requirement = manifest?.connection_requirements?.[0];
   const found = requirement !== undefined
     ? findEndpointCandidates(requirement, views).map((c) => ({ name: c.name, display_name: c.display_name }))
     : (() => {
@@ -128,8 +128,8 @@ const candidatesFor = (
 };
 
 /** The api connections' views, with each one's auth type as the list rpc reads it. */
-const apiViews = async (
-  deps: PackConnectionsDeps,
+export const apiViews = async (
+  deps: Pick<PackConnectionsDeps, 'authTypeOf'>,
   rows: readonly ConnectionRow[],
 ): Promise<ConnectionView[]> =>
   Promise.all(rows.filter((row) => row.kind === 'api').map(async (row) => {
@@ -148,19 +148,27 @@ const displayNameOf = (rows: readonly ConnectionRow[], name: string): string =>
   (rows.find((r) => r.name === name && r.kind === 'api') ?? rows.find((r) => r.name === name))
     ?.display_name || name;
 
-/** A pack's manifest and its name (its slug when the manifest is not at hand),
- *  each read once per call: one read over many packs resolves each once. */
+/** A pack's manifest, read once per call: one read over many packs resolves each once.
+ *  Its connection requirement and its name (its slug when neither has one) are the
+ *  manifest's, or what its install kept of them (`installedPackSignIn`) when that is not
+ *  at hand. */
 const packManifests = (deps: PackConnectionsDeps) => {
   const manifests = new Map<string, BulkPackManifest | null>();
   const manifestOf = (pack_slug: string): BulkPackManifest | null => {
     if (!manifests.has(pack_slug)) manifests.set(pack_slug, deps.resolvePackManifest?.(pack_slug) ?? null);
     return manifests.get(pack_slug)!;
   };
+  const requirementOf = (pack_slug: string): ConnectionRequirement | undefined => {
+    const manifest = manifestOf(pack_slug);
+    return manifest !== null
+      ? manifest.connection_requirements?.[0]
+      : installedPackSignIn(deps.contractStore, pack_slug)?.requirement;
+  };
   const nameOf = (pack_slug: string): string => {
-    const name = manifestOf(pack_slug)?.name;
+    const name = manifestOf(pack_slug)?.name ?? installedPackSignIn(deps.contractStore, pack_slug)?.name;
     return typeof name === 'string' && name.trim().length > 0 ? name : pack_slug;
   };
-  return { manifestOf, nameOf };
+  return { manifestOf, requirementOf, nameOf };
 };
 
 /** What one read needs once: the connection rows and their views, the bindings,
@@ -238,13 +246,12 @@ const ownView = (
   pack_slug: string,
 ): PackConnectionsView => {
   const { all, rows, enrolled, scan, views } = ctx;
-  const manifest = ctx.manifestOf(pack_slug);
-  const vendor = requirementVendor(manifest);
+  const requirement = ctx.requirementOf(pack_slug);
   // The pack's own catalogs: the ones it installed that a connection can serve.
   const catalogs = connectionCatalogsOf(deps, pack_slug);
   const borrowers = ctx.holders.borrowersOf(pack_slug);
   const mine = all.filter((b) => b.installed_pack_id === pack_slug && catalogs.includes(b.catalog_slug));
-  const slots: PackConnectionSlot[] = [...catalogsBySlot(catalogs, mine, manifest)].map(([slot, ofSlot]) => {
+  const slots: PackConnectionSlot[] = [...catalogsBySlot(catalogs, mine, ctx.manifestOf(pack_slug))].map(([slot, ofSlot]) => {
     const listed = [...new Set(mine.filter((b) => ofSlot.includes(b.catalog_slug)).map((b) => b.connection_name))];
     // D-320 slice 2g — the connection a run that names none uses, by the run's own
     // rule. A deleted connection is never it, though the pack stays bound to it;
@@ -260,9 +267,9 @@ const ownView = (
         enrolled: enrolled.has(name),
         is_default: name === theDefault,
       })),
-      candidates: candidatesFor(manifest, views, listed),
+      candidates: candidatesFor(requirement, views, listed),
       ...(borrowers.length > 0 ? { shared_with: borrowers, shared_with_names: borrowers.map(ctx.nameOf) } : {}),
-      ...(vendor !== undefined ? { vendor } : {}),
+      ...(requirement !== undefined ? { vendor: requirement.vendor } : {}),
     };
   });
   return { pack_slug, slots };
@@ -622,14 +629,7 @@ export const connectionRemovalView = (
     || !sharedByAnotherKind
     || (args.delete_kind === 'api'
       && catalogs.every((catalog) => deps.getManifest(catalog)?.surfaces?.api?.transport !== 'mcp'));
-  // The catalog each set-up api connection serves by its registered vendor, on
-  // no list (`CATALOG_VENDOR_SLUGS`).
-  const vendorCatalog = new Map<string, string>();
-  for (const row of rows) {
-    if (row.kind !== 'api') continue;
-    const slug = catalogSlugForVendor((connectionViewFromRow(row) as { vendor?: unknown }).vendor as string | undefined);
-    if (slug !== undefined) vendorCatalog.set(row.name, slug);
-  }
+  const vendorCatalog = catalogsByVendor(rows);
   const scan = createContractScanFn(deps.contractStore);
   const all = createConnectionCatalogBindingStore(deps.contractStore).list();
   const holders = createPackConnectionHolderStore(deps.contractStore);
@@ -888,6 +888,20 @@ export const checkDishConnections = (deps: PackConnectionsDeps) =>
       }
     }
   };
+
+/** The catalog each set-up api connection serves by its registered vendor, on no
+ *  list (`CATALOG_VENDOR_SLUGS`). */
+export const catalogsByVendor = (
+  rows: ReturnType<PackConnectionsDeps['connectionStore']['list']>,
+): Map<string, string> => {
+  const byName = new Map<string, string>();
+  for (const row of rows) {
+    if (row.kind !== 'api') continue;
+    const slug = catalogSlugForVendor((connectionViewFromRow(row) as { vendor?: unknown }).vendor as string | undefined);
+    if (slug !== undefined) byName.set(row.name, slug);
+  }
+  return byName;
+};
 
 /** D-320 audit — a connection is set up while a row of its name is (the Access tab's
  *  rule): a deleted connection's binding stays, dormant, and must not count. */

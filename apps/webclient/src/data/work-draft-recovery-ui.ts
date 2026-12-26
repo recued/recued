@@ -3,7 +3,7 @@ import type { WorkDraftKind, WorkRecoveryEntry } from './work-draft-recovery.js'
 
 export const WORK_DRAFT_ACTION = 'work-draft-';
 const label = (field: string): string => field === 'body' ? 'Notes' : field === 'due_at' ? 'Due date'
-  : field === 'target_completion_at' ? 'Target completion' : field === 'title' ? 'Title'
+  : field === 'target_completion_at' ? 'Target date' : field === 'title' ? 'Title'
     : field.replace(/_/g, ' ').replace(/^./, char => char.toUpperCase());
 export const renderWorkDraftRecoveries = (props: {
   kind: WorkDraftKind; entries: WorkRecoveryEntry[]; busy: string | null; preview: string | null; discard: string | null;

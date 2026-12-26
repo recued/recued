@@ -88,7 +88,7 @@ describe('D-133 P5 — drift banner content', () => {
       writing: {},
       writeError: {},
     });
-    expect(html).toMatch(/<code>purpose<\/code>/);
+    expect(html).toContain('Mail purpose');
     expect(html).toMatch(/low-confidence answers up 16 points/);
     expect(html).not.toMatch(/PSI=/);
   });
@@ -134,7 +134,7 @@ describe('D-133 P5 — drift banner content', () => {
       writing: {},
       writeError: {},
     });
-    expect(html).toMatch(/<code>purpose<\/code>/);
+    expect(html).toContain('Mail purpose');
     expect(html).toMatch(/has drifted/);
     expect(html).not.toMatch(/PSI=/);
     expect(html).not.toMatch(/points/);

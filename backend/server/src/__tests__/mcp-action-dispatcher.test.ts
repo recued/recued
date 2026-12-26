@@ -110,7 +110,7 @@ describe.skipIf(unsupported)('a resumed recipe that still has its checkpoint', (
   it('⛔ a dead dispatcher returns it to a recoverable wait at once', async () => {
     const record = await resumedRecipe(await deadDispatcher(), Date.now());
     expect(record.status).toBe('awaiting_approval');
-    expect(record.status_message).toMatch(/interrupted resume remains recoverable/);
+    expect(record.status_message).toMatch(/^It was interrupted\. Recued tries again/);
   });
 
   it('⛔ a live dispatcher is left to finish, however long it has run', async () => {

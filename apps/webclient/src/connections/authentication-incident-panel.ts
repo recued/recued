@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import { isAuthenticationIncidentHistoryPage, authenticationIncidentScope, authenticationAccessRecheckResults, type AuthenticationIncident, type AuthenticationIncidentHistoryCaller,
   type AuthenticationIncidentScope, type AuthenticationRepairTarget, type AuthenticationRepairAction, type AuthenticationRepairMethod,
   authenticationIncidentHistoryFilters, isAuthenticationIncidentHistoryFilters, authenticationHistoryEntryMatches,
@@ -284,7 +285,7 @@ export const createAuthenticationIncidentPanel = (deps: { document: Document; sc
       const repairCount = rows.filter(repairRow).length;
       const verificationCount = rows.filter(accessRow).length;
       const renewalCount = rows.filter(renewalRow).length;
-      const status = node('p', `History read: ${new Date(observedAt).toLocaleString()}. ${incidents.length} incident${incidents.length === 1 ? '' : 's'} shown.`
+      const status = node('p', `History read: ${formatClientDateTime(observedAt)}. ${incidents.length} incident${incidents.length === 1 ? '' : 's'} shown.`
         + (repairHistoryAvailable ? ` ${repairCount} repair action${repairCount === 1 ? '' : 's'} shown.` : ' This server does not provide repair-action history.')
         + (verificationCount ? ` ${verificationCount} access check${verificationCount === 1 ? '' : 's'} shown.` : '')
         + (renewalCount ? ` ${renewalCount} renewal check${renewalCount === 1 ? '' : 's'} shown.` : '')
@@ -300,8 +301,8 @@ export const createAuthenticationIncidentPanel = (deps: { document: Document; sc
         article.appendChild(node('h3', 'Token renewal verification'));
         article.appendChild(node('p', row.app_label + ' · ' + (row.issuer === 'google' ? 'Google' : 'Microsoft') + ' · App revision ' + row.app_revision));
         article.appendChild(node('p', row.status === 'checking' ? 'Renewal checks are running in the background. Refresh history to read saved progress.' : 'Saved renewal results'));
-        article.appendChild(node('p', 'Started: ' + new Date(row.started_at).toLocaleString() + (row.finished_at === undefined ? '.' : '. Finished: ' + new Date(row.finished_at).toLocaleString() + '.')));
-        if (row.history_started_at > row.started_at) article.appendChild(node('p', 'Added to history: ' + new Date(row.history_started_at).toLocaleString() + '. This earlier check was imported from its saved receipt. Its position shows when it was added.'));
+        article.appendChild(node('p', 'Started: ' + formatClientDateTime(row.started_at) + (row.finished_at === undefined ? '.' : '. Finished: ' + formatClientDateTime(row.finished_at) + '.')));
+        if (row.history_started_at > row.started_at) article.appendChild(node('p', 'Added to history: ' + formatClientDateTime(row.history_started_at) + '. This earlier check was imported from its saved receipt. Its position shows when it was added.'));
         article.appendChild(node('p', 'This review lists checked, excluded and unavailable authorizations separately. A passed renewal proves token issuance and saving. It does not prove data access, sending, editing, sync or incident recovery.'));
         const results = node('ul');
         for (const r of row.results) {
@@ -349,13 +350,13 @@ export const createAuthenticationIncidentPanel = (deps: { document: Document; sc
         const article = node('article'); article.setAttribute('data-authentication-repair', row.id);
         article.appendChild(node('h3', repairLabel[row.action]));
         article.appendChild(node('p', row.status === 'checking' ? 'Checking repair' : row.status === 'applied' ? 'Authentication updated' : 'Repair failed · Saved authentication kept'));
-        article.appendChild(node('p', 'Started: ' + new Date(row.started_at).toLocaleString() + (row.finished_at === undefined ? '.' : '. Finished: ' + new Date(row.finished_at).toLocaleString() + '.')));
+        article.appendChild(node('p', 'Started: ' + formatClientDateTime(row.started_at) + (row.finished_at === undefined ? '.' : '. Finished: ' + formatClientDateTime(row.finished_at) + '.')));
         if (row.from) article.appendChild(node('p', 'From: ' + methodLabel(row.from)));
         if (row.to) article.appendChild(node('p', 'To: ' + methodLabel(row.to)));
         if (row.reason) article.appendChild(node('p', failureLabel[row.reason]));
         if (row.restart_required) article.appendChild(node('p', 'Authentication was saved; collection restart still needs attention.'));
         if (row.recovery_confirmed_at !== undefined) article.appendChild(node('p', 'Later successful operations recorded for every related incident: '
-          + new Date(row.recovery_confirmed_at).toLocaleString() + '. This does not prove every permission or establish which repair caused recovery.'));
+          + formatClientDateTime(row.recovery_confirmed_at) + '. This does not prove every permission or establish which repair caused recovery.'));
         else if (row.status === 'applied') article.appendChild(node('p', row.action === 'rotate_secret'
           ? 'The secret was saved locally. Vendor access was not checked. Later successful operations are needed to confirm recovery.'
           : 'The reviewed change was saved. Later successful operations are needed to confirm recovery for affected uses. Failed work was not retried.'));
@@ -398,9 +399,9 @@ export const createAuthenticationIncidentPanel = (deps: { document: Document; sc
         ? 'Broker sign-in' : incident.group.authentication === 'other' ? 'Saved authentication' : 'Authentication details were unavailable'));
       article.appendChild(node('p', (incident.status === 'recovered' ? 'Successful operations recorded' : incident.status === 'retired' ? 'Closed without confirmed recovery'
         : incident.currently_reported ? 'Open problem' : 'Awaiting access evidence') + ' · ' + levelLabel[incident.level]));
-      article.appendChild(node('p', `First observed: ${new Date(incident.started_at).toLocaleString()}. Last problem observed: ${incident.last_problem_at === undefined ? 'Unknown' : new Date(incident.last_problem_at).toLocaleString()}.`));
+      article.appendChild(node('p', `First observed: ${formatClientDateTime(incident.started_at)}. Last problem observed: ${incident.last_problem_at === undefined ? 'Unknown' : formatClientDateTime(incident.last_problem_at)}.`));
       if (incident.last_problem_at === undefined) article.appendChild(node('p', 'Earlier alert state did not retain the last problem observation time.'));
-      if (incident.ended_at !== undefined) article.appendChild(node('p', 'Ended: ' + new Date(incident.ended_at).toLocaleString() + '.'));
+      if (incident.ended_at !== undefined) article.appendChild(node('p', 'Ended: ' + formatClientDateTime(incident.ended_at) + '.'));
       if (incident.retirement_reason) article.appendChild(node('p', retirementLabel[incident.retirement_reason]));
       if (incident.status === 'recovered') article.appendChild(node('p', 'A later successful operation was recorded for every reported problem. This does not verify every permission or replay failed work.'));
       if (incident.status === 'open' && !incident.currently_reported) article.appendChild(node('p', 'The recorded problem is no longer present. Recovery still needs later positive evidence for every failed use.'));
@@ -411,12 +412,12 @@ export const createAuthenticationIncidentPanel = (deps: { document: Document; sc
       details.appendChild(node('p', 'These are historical references. Their current authentication or availability may have changed.'));
       for (const target of incident.group.targets.slice(0, 4)) { const d = destination(target); details.appendChild(link(d.text, d.href)); }
       article.appendChild(details);
-      const timeline = node('details'); timeline.open = incident.status === 'open'; timeline.appendChild(node('summary', 'Timeline (' + incident.events.length + ' events)'));
-      const events = node('ol'); for (const event of incident.events) events.appendChild(node('li', new Date(event.at).toLocaleString() + ' · ' + eventLabel[event.kind]
+      const timeline = node('details'); timeline.open = incident.status === 'open'; timeline.appendChild(node('summary', 'Timeline (' + counted(incident.events.length, 'event') + ')'));
+      const events = node('ol'); for (const event of incident.events) events.appendChild(node('li', formatClientDateTime(event.at) + ' · ' + eventLabel[event.kind]
         + (event.kind === 'opened' || event.kind === 'recorded' || event.kind === 'changed' ? ' · ' + levelLabel[event.level] : '')));
       timeline.appendChild(events); article.appendChild(timeline);
       if (incident.events_truncated) article.appendChild(node('p', 'Some intermediate events were omitted. The first event and most recent events are shown.'));
-      if (incident.history_started_at > incident.started_at) article.appendChild(node('p', 'History recording began ' + new Date(incident.history_started_at).toLocaleString() + '. Earlier alert state supplied the first observation date.'));
+      if (incident.history_started_at > incident.started_at) article.appendChild(node('p', 'History recording began ' + formatClientDateTime(incident.history_started_at) + '. Earlier alert state supplied the first observation date.'));
       liveRecords.append(article, row); section.appendChild(article);
     }
     if (cursor) section.appendChild(button(repairHistoryAvailable ? 'Load older history' : 'Load older incidents', 'older', true));

@@ -48,6 +48,12 @@
       "sea": "inlined",
       "why": "Node fetch dispatcher for a connection-scoped HTTPS MCP trust store."
     },
+    "sax": {
+      "reached_by": "static-import",
+      "esm": "inlined",
+      "sea": "inlined",
+      "why": "The public feed reader imports the XML parser directly. Both bundles carry it so RSS and Atom work without a separate install."
+    },
     "mailparser": {
       "reached_by": "static-import",
       "esm": "inlined",

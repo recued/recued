@@ -32,7 +32,7 @@ test('an atomic decision keeps pending ownership, read recovery and a boot-owned
   await expect(atomic(page).getByRole('alert')).toContainText('Local result read unavailable'); await expect(atomicApprove(page)).toBeDisabled();
   await page.evaluate(() => { window.__localRecovery.failing = []; });
   await atomic(page).getByRole('button', { name: 'Check result', exact: true }).click();
-  await expect(atomic(page)).toContainText('No decision has been recorded.'); await expect(atomicApprove(page)).toBeEnabled();
+  await expect(atomic(page)).toContainText('Your answer was not saved.'); await expect(atomicApprove(page)).toBeEnabled();
   expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(1);
   await atomicApprove(page).click(); page.once('dialog', dialog => dialog.accept()); await page.evaluate(() => window.__app.setHash('#yours'));
   await expect(atomic(page)).toHaveCount(0); await account.click();
@@ -45,7 +45,7 @@ test('an atomic decision keeps pending ownership, read recovery and a boot-owned
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await expect(atomic(page)).toHaveCount(0); expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.get'))).toBe(reads);
   await page.evaluate(id => window.__app.setHash('#approvals/local-changes/' + id), ATOMIC_SET);
-  await expect(atomic(page)).toContainText('All 2 local changes are confirmed.');
+  await expect(atomic(page)).toContainText('All 2 changes were made.');
   const decisions = await page.evaluate(() => window.__localRecovery.calls.filter(call => call.method === 'local_changes.decide'));
   expect(decisions).toHaveLength(2); expect(decisions[1]).toEqual(decisions[0]);
 });
@@ -73,17 +73,17 @@ test('an atomic approval checks current expiry even before the next timer paint'
   const expires = await page.evaluate(id => JSON.parse(sessionStorage.getItem('recued-test-local-changes')!)[id].review.expires_at, ATOMIC_SET);
   await page.clock.setFixedTime(expires + 1); await old!.evaluate(button => (button as HTMLButtonElement).click());
   expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(0);
-  await expect(atomic(page)).toContainText('This review expired.');
+  await expect(atomic(page)).toContainText('The time to decide has passed.');
 });
 
 test('grouped undo preparation retries its exact request and navigates after pending work settles', async ({ page }) => {
   await openLocalRecovery(page, { held: ['local_changes.prepare_undo'] }); await atomicApprove(page).click();
-  await atomic(page).getByRole('button', { name: 'Review undo together', exact: true }).click();
+  await atomic(page).getByRole('button', { name: 'Undo them all…', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__localRecovery.pending('local_changes.prepare_undo'))).toBe(1);
   await page.evaluate(() => window.__localRecovery.release('local_changes.prepare_undo', true));
   await expect(atomic(page).getByRole('alert')).toContainText('Local review temporarily unavailable');
   await page.evaluate(() => { window.__localRecovery.held = []; });
-  await atomic(page).getByRole('button', { name: 'Review undo together', exact: true }).press('Enter');
+  await atomic(page).getByRole('button', { name: 'Undo them all…', exact: true }).press('Enter');
   await expect(page).toHaveURL(new RegExp(ATOMIC_UNDO + '$'));
   const attempts = await page.evaluate(() => window.__localRecovery.calls.filter(call => call.method === 'local_changes.prepare_undo'));
   expect(attempts).toHaveLength(2); expect(attempts[1]).toEqual(attempts[0]);
@@ -147,28 +147,113 @@ test('a departed undo read never starts a late review request', async ({ page })
   expect(await page.evaluate(() => window.__app.rpcCallCount('local_undo.review'))).toBe(0); await expect(page).toHaveURL(/#yours$/u);
 });
 
-test('atomic history retains pagination focus through an error and the final page', async ({ page }) => {
+test('a failed history page retries in place and both return paths restore the selected change', async ({ page }) => {
   await openLocalRecovery(page);
+  await page.setViewportSize({ width: 390, height: 480 });
   await page.evaluate(id => {
-    const original = JSON.parse(sessionStorage.getItem('recued-test-local-changes')!)[id]; let attempts = 0;
+    const original = JSON.parse(sessionStorage.getItem('recued-test-local-changes')!)[id];
+    delete original.review;
+    const history = Array.from({ length: 104 }, (_, index) => ({
+      ...original, created_at: original.created_at - index * 1000,
+      change_set_id: index === 66 ? id : 'lcs_' + String(index).padStart(8, '0') + '-0000-4000-8000-000000000000',
+    }));
+    let fail = true;
     Object.assign(window, { __localChangeFixture: async (method: string, args: Record<string, unknown>) => {
       if (method !== 'local_changes.list') return undefined;
       window.__localRecovery.calls.push({ method, args });
-      if (args.cursor && ++attempts === 1) return { error: { code: 'UNAVAILABLE', message: 'Next local changes unavailable.' } };
-      const next = !!args.cursor, row = structuredClone(original);
-      row.change_set_id = next ? 'lcs_33333333-3333-4333-8333-333333333333' : id;
-      row.review.title = next ? 'Next local review' : 'First local review';
-      return { result: { items: [row], next_cursor: next ? null : 'local-next' } };
+      if (args.cursor && fail) {
+        fail = false;
+        return { error: { code: 'UNAVAILABLE', message: 'Next local changes unavailable.' } };
+      }
+      const start = args.cursor ? history.findIndex(row => row.change_set_id === args.cursor) + 1 : 0;
+      const items = history.slice(start, start + 50);
+      return { result: { items, next_cursor: start + items.length < history.length ? items.at(-1)!.change_set_id : null } };
     } });
     window.__app.setHash('#approvals/local-changes');
   }, ATOMIC_SET);
-  const more = atomic(page).getByRole('button', { name: 'Load more', exact: true }); await more.focus(); await more.press('Enter');
-  await expect(atomic(page).getByRole('alert')).toContainText('Next local changes unavailable'); await expect(more).toBeFocused();
-  await more.press('Enter'); await expect(atomic(page).getByRole('link', { name: 'Next local review', exact: true })).toBeFocused();
-  await expect(atomic(page).getByRole('link', { name: 'First local review', exact: true })).toBeVisible(); await expect(more).toHaveCount(0);
-  expect(await page.evaluate(() => window.__localRecovery.calls.filter(call => call.method === 'local_changes.list').map(call => call.args)))
-    .toEqual([{ cursor: '' }, { cursor: 'local-next' }, { cursor: 'local-next' }]);
+  const host = atomic(page), rows = host.locator('[data-local-change-entry]');
+  await expect(rows).toHaveCount(50);
+  const more = host.getByRole('button', { name: 'Load more', exact: true });
+  await more.focus(); await more.press('Enter');
+  const alert = host.getByRole('alert'), retry = host.getByRole('button', { name: 'Retry', exact: true });
+  await expect(alert).toContainText('Next local changes unavailable');
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expectUncoveredFocus(retry);
+  await expect(rows).toHaveCount(50);
+  await retry.press('Enter');
+  await expectUncoveredFocus(rows.nth(50));
+  await more.click();
+  await expect(rows).toHaveCount(104);
+  await expectUncoveredFocus(rows.nth(100));
+  await expect(more).toHaveCount(0);
+  const selected = rows.nth(66);
+  await selected.evaluate(row => row.scrollIntoView({ block: 'center' }));
+  const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(root => root.scrollTop);
+  const top = await scroll();
+  expect(top).toBeGreaterThan(0);
+  for (const method of ['link', 'browser']) {
+    await selected.click();
+    await expect(host.getByRole('heading', { name: 'Update records and meeting' })).toBeVisible();
+    if (method === 'link') await host.getByRole('link', { name: 'Back to changes' }).click();
+    else await page.goBack();
+    await expect(rows).toHaveCount(104);
+    await expectUncoveredFocus(selected);
+    expect(await scroll()).toBe(top);
+  }
+  const requests = await page.evaluate(() => window.__localRecovery.calls.filter(call => call.method === 'local_changes.list').map(call => call.args));
+  expect(requests).toEqual(['', 49, 49, 99].map(index => ({
+    cursor: index === '' ? '' : 'lcs_' + String(index).padStart(8, '0') + '-0000-4000-8000-000000000000', history: 'recent',
+  })));
   expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(0);
+});
+
+test('a decision updates the filtered history without opening other reviews or losing the neighbor', async ({ page }) => {
+  await openLocalRecovery(page);
+  await page.evaluate(([id, other]) => {
+    const records = JSON.parse(sessionStorage.getItem('recued-test-local-changes')!);
+    records[other] = { ...records[id], change_set_id: other, created_at: records[id].created_at - 1000 };
+    sessionStorage.setItem('recued-test-local-changes', JSON.stringify(records));
+    window.__app.setHash('#approvals/local-changes');
+  }, [ATOMIC_SET, ATOMIC_UNDO] as const);
+  const host = atomic(page), filter = host.getByRole('combobox', { name: 'Show changes' });
+  const rows = host.locator('[data-local-change-entry]');
+  await filter.selectOption('needs_review');
+  await expect(rows).toHaveCount(2);
+  await expect(host).not.toContainText('Update records and meeting');
+  await expect(rows.first()).toContainText('#11111111');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.get'))).toBe(1);
+  await rows.first().click();
+  await expect(host.locator('summary')).toContainText('#11111111');
+  await atomicApprove(page).click();
+  await expect(host.getByRole('button', { name: 'Undo them all…' })).toBeVisible();
+  await host.getByRole('link', { name: 'Back to changes' }).click();
+  await expect(filter).toHaveValue('needs_review');
+  await expect(rows).toHaveCount(1);
+  await expectUncoveredFocus(rows.first());
+  await expect(host).toContainText('no longer matches');
+  await filter.selectOption('can_undo');
+  await expect(rows.first()).toContainText('#11111111');
+  await expect(rows.first()).toContainText('Records ×1 · Calendar ×1');
+  await expect(rows.first()).toContainText('Can undo');
+  await filter.selectOption('needs_checking');
+  await expect(host).toContainText('No results need checking.');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.get'))).toBe(2);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.prepare_undo'))).toBe(0);
+});
+
+test('older servers receive cursor-only history requests', async ({ page }) => {
+  await openLocalRecovery(page);
+  await page.evaluate(() => {
+    const url = new URL(location.href);
+    url.searchParams.set('legacy_changes', '1');
+    history.replaceState(history.state, '', url);
+    window.__app.setHash('#approvals/local-changes');
+  });
+  await expect(atomic(page).locator('[data-local-change-entry]')).toHaveCount(1);
+  await expect(atomic(page).getByRole('combobox')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__localRecovery.calls.filter(call => call.method === 'local_changes.list').map(call => call.args)))
+    .toEqual([{ cursor: '' }]);
 });
 
 test('Chat retains its open undo and pending route owner through a real thread repaint', async ({ page }) => {
@@ -193,7 +278,7 @@ test('Chat retains its open undo and pending route owner through a real thread r
 
 test('migration to an atomic review retries one preparation without approving either review', async ({ page }) => {
   await openLocalRecovery(page, { surface: 'migration', held: ['local_changes.prepare'] });
-  const prepare = page.getByRole('button', { name: 'Review as one atomic change set', exact: true }); await prepare.click();
+  const prepare = page.getByRole('button', { name: 'Make these changes now, together…', exact: true }); await prepare.click();
   await expect.poll(() => page.evaluate(() => window.__localRecovery.pending('local_changes.prepare'))).toBe(1);
   await page.evaluate(() => window.__localRecovery.release('local_changes.prepare', true));
   await expect(page.locator('[data-recued-preapproval-route]').getByRole('alert')).toContainText('Local review temporarily unavailable');
@@ -216,12 +301,12 @@ test('an unknown individual undo stays read-only through checks and reload', asy
       return ['local_undo.get', 'local_undo.decide'].includes(method) ? { result } : undefined;
     } });
   });
-  await undo(page).getByRole('button', { name: 'Approve undo', exact: true }).click(); await expect(undo(page)).toContainText('Undo outcome is unknown.');
-  await undo(page).getByRole('button', { name: 'Check undo result', exact: true }).click(); await expect(undo(page)).toContainText('Undo outcome is unknown.');
+  await undo(page).getByRole('button', { name: 'Approve undo', exact: true }).click(); await expect(undo(page)).toContainText('Recued cannot tell whether the change was undone. It will not try again.');
+  await undo(page).getByRole('button', { name: 'Check undo result', exact: true }).click(); await expect(undo(page)).toContainText('Recued cannot tell whether the change was undone. It will not try again.');
   await expect(undo(page).getByRole('button', { name: 'Approve undo', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.__app.rpcCallCount('local_undo.decide'))).toBe(1);
   await page.reload(); await undo(page).getByRole('button', { name: 'Review undo', exact: true }).click();
-  await expect(undo(page)).toContainText('Undo outcome is unknown.'); expect(await page.evaluate(() => window.__app.rpcCallCount('local_undo.review') + window.__app.rpcCallCount('local_undo.decide'))).toBe(0);
+  await expect(undo(page)).toContainText('Recued cannot tell whether the change was undone. It will not try again.'); expect(await page.evaluate(() => window.__app.rpcCallCount('local_undo.review') + window.__app.rpcCallCount('local_undo.decide'))).toBe(0);
 });
 
 test('a delayed undo review that expires keeps later shell focus', async ({ page }) => {

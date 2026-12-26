@@ -23,6 +23,7 @@
  *
  *  Spec: D-136 §A.12 + §A.13.5. */
 
+import { jobName } from './job-name.js';
 import { e } from '../../template.js';
 import { button } from '../../primitives/button.js';
 import { inlineError } from '../../primitives/message.js';
@@ -109,7 +110,7 @@ const renderPreviewView = (
     : '';
   return `
     <p class="housekeeping-reset-warning">
-      Reset will tombstone every non-pinned row for <code>${e(topic)}</code> + enqueue
+      Reset will tombstone every non-pinned row for <span>${e(jobName(topic))}</span> + enqueue
       a recompute on the next housekeeping cycle. This cannot be undone.
     </p>
     ${renderImpactSummary(state.impact, modelUnitCostUsd)}
@@ -143,7 +144,7 @@ const renderPreviewView = (
 
 const renderConfirmingView = (topic: string): string => `
   <p class="housekeeping-reset-warning">
-    Applying reset for <code>${e(topic)}</code>…
+    Applying reset for <span>${e(jobName(topic))}</span>…
   </p>
   <div class="housekeeping-reset-actions">
     ${button({
@@ -170,7 +171,7 @@ const renderAppliedView = (
   if (!state.appliedSummary) return '';
   return `
     <p class="housekeeping-reset-applied-headline">
-      Reset complete for <code>${e(topic)}</code>.
+      Reset complete for <span>${e(jobName(topic))}</span>.
     </p>
     ${renderAppliedSummary(state.appliedSummary)}
     <p class="housekeeping-reset-applied-followup">
@@ -209,7 +210,7 @@ const renderErrorView = (
 `;
 
 const renderPreviewingView = (topic: string): string => `
-  <p class="housekeeping-reset-loading">Loading impact preview for <code>${e(topic)}</code>…</p>
+  <p class="housekeeping-reset-loading">Loading impact preview for <span>${e(jobName(topic))}</span>…</p>
   <div class="housekeeping-reset-actions">
     ${button({
       label: 'Cancel',
@@ -240,7 +241,7 @@ export const renderHousekeepingTopicResetModal = (
       class="housekeeping-reset-modal"
       role="dialog"
       aria-modal="true"
-      aria-label="Reset enrichment topic ${e(topic)}"
+      aria-label="Reset ${e(jobName(topic))}"
       tabindex="-1"
       ${state.phase === 'previewing' || state.phase === 'confirming'
         ? 'aria-busy="true"'
@@ -251,7 +252,7 @@ export const renderHousekeepingTopicResetModal = (
       <div class="housekeeping-reset-modal-backdrop" data-action="housekeeping-reset-cancel"></div>
       <div class="housekeeping-reset-modal-card">
         <header class="housekeeping-reset-modal-header">
-          <h3>Reset <code>${e(topic)}</code></h3>
+          <h3>Reset <span>${e(jobName(topic))}</span></h3>
         </header>
         <div class="housekeeping-reset-modal-body">${body}</div>
       </div>

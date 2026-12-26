@@ -1,6 +1,6 @@
 {
   "recipe_id": "read-video-frame-text",
-  "version": 1,
+  "version": 2,
   "ttl": 0,
   "chat_exposed": true,
   "metadata": {
@@ -29,12 +29,14 @@
     "ref": {
       "label": "Video reference",
       "type": "string",
+      "optional": true,
       "help": "Observed eN reference of the video on this page. Use either ref or selector.",
       "default": ""
     },
     "selector": {
       "label": "Video selector",
       "type": "string",
+      "optional": true,
       "help": "Observed CSS selector for exactly one native video. Use either selector or ref.",
       "default": ""
     },
@@ -53,6 +55,7 @@
     "bridge_id": {
       "label": "Browser",
       "type": "string",
+      "optional": true,
       "help": "Optional paired browser ID for a page given by URL.",
       "default": ""
     }
@@ -281,6 +284,46 @@
         "source": "{{item.file_ref}}",
         "language": "eng"
       }
+    },
+    {
+      "id": "ocr_off",
+      "transform": "filter",
+      "array": "{{step.ocr}}",
+      "field": "error.message",
+      "operator": "contains",
+      "value": "cli_reachability_disabled"
+    },
+    {
+      "id": "ocr_off_count",
+      "transform": "count",
+      "input": "{{step.ocr_off}}"
+    },
+    {
+      "id": "ocr_off_guard",
+      "guard": "{{step.ocr_off_count}} greater 0",
+      "fail_reason": "No text was read: this run may not start tesseract, the program on your server that reads the words in a picture. You can allow it for your own runs and for a schedule of this workflow."
+    },
+    {
+      "id": "ocr_gone",
+      "transform": "filter",
+      "array": "{{step.ocr}}",
+      "field": "error.details.cli_failure.reason",
+      "operator": "in",
+      "value": [
+        "not_found",
+        "untested_version",
+        "broken"
+      ]
+    },
+    {
+      "id": "ocr_gone_count",
+      "transform": "count",
+      "input": "{{step.ocr_gone}}"
+    },
+    {
+      "id": "ocr_gone_guard",
+      "guard": "{{step.ocr_gone_count}} greater 0",
+      "fail_reason": "No text was read: tesseract, the program on your server that reads the words in a picture, is missing or cannot be used. Its pack’s page shows what to do."
     },
     {
       "id": "local_text",

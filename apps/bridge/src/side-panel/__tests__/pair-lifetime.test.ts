@@ -115,6 +115,31 @@ const expectEmpty = (store: SidePanelStore): void => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('side-panel server data belongs to its pairing lifetime', () => {
+  it('rechecks visible reviews and keeps a slow poll from bringing a removed row back', async () => {
+    const visibility = new EventTarget();
+    const doc = Object.assign(visibility, { visibilityState: 'visible' });
+    vi.stubGlobal('document', doc);
+    const h = await openPanel();
+    const review = { ...lists('pending'), approvals: [{ ask_id: 'email', title: 'Send an email',
+      text: 'Read it first.', options: [], created_at: 1, owner_review: { kind: 'preapproval', proposal_id: 'email' } }] };
+    h.reply('fetch-history', review);
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.requests('fetch-frames')[0]?.message.refreshAsks).toBe(true);
+    doc.visibilityState = 'hidden';
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.requests('fetch-frames')[1]?.message.refreshAsks).toBeUndefined();
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(h.requests('fetch-frames')[2]?.message.refreshAsks).toBe(true);
+    h.reply('fetch-frames', { ...review, approvals: [] }, 2);
+    await flush();
+    h.reply('fetch-frames', review, 0);
+    h.reply('fetch-frames', review, 1);
+    await flush();
+    expect(h.store.getState().approvals.items).toEqual([]);
+  });
+
   it('matches picker feedback to the launch, including a result arriving before the launch reply', async () => {
     const h = await openPanel();
     h.pushPicker({ launch_id: 'unsolicited', ok: true });

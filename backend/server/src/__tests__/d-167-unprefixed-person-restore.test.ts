@@ -30,11 +30,11 @@ const contactHit = (person: { email: string; name: string }) => ({
 
 /** One turn over the family's contacts: the model reads the aliases it was sent
  *  and answers with `answer(aliases)`; returns the body the seam hands back. */
-const turn = async (userMessage: string, answer: (aliases: string[]) => AIOutput) => {
+const turn = async (userMessage: string, answer: (aliases: string[]) => AIOutput, calls: readonly unknown[] = FAMILY.map(contactHit), people = FAMILY) => {
   const db = new Database(':memory:');
   dbs.push(db);
   const store = createContactStore(db);
-  for (const person of FAMILY) store.upsertManual(person, 1);
+  for (const person of people) store.upsertManual(person, 1);
   const plan = createPiiEgressPlanForSession({
     ledgerStore: piiEgress.createSessionLedgerStore(),
     resolver: createMetaFieldPrivacyResolver({ getEntitySchemas: () => [], getEntityPrivacyTags: () => CANONICAL_PII_ENTITY_PRIVACY_TAGS }),
@@ -43,12 +43,12 @@ const turn = async (userMessage: string, answer: (aliases: string[]) => AIOutput
   let sent = '';
   const model: ExecuteChatAiCall = async (_manifest, input) => {
     sent = String(input['llm.prompt']);
-    const names = (JSON.parse(sent) as { prior_tool_calls: Array<{ result: { candidates: Array<{ record: { name: string } }> } }> })
-      .prior_tool_calls.map((call) => call.result.candidates[0]!.record.name);
+    const names = (JSON.parse(sent) as { prior_tool_calls: Array<{ result: { candidates?: Array<{ record: { name: string } }> } }> })
+      .prior_tool_calls.flatMap((call) => call.result.candidates?.[0]?.record.name ?? []);
     return { body: answer(names) };
   };
   const out = await wrapExecuteAiCallForPii(model, plan)({} as IngredientManifest, {
-    'llm.prompt': JSON.stringify({ user_message: userMessage, prior_tool_calls: FAMILY.map(contactHit) }),
+    'llm.prompt': JSON.stringify({ user_message: userMessage, prior_tool_calls: calls }),
   });
   return { sent, out: out.body as AIOutput };
 };
@@ -65,6 +65,22 @@ describe('D-167 — a person alias written without its prefix', () => {
     expect(sent).toContain('pii.Person1');
     expect(out.response).toBe("Daniel Okafor's passport expires January 10, and Samuel Bello's on February 5.");
     expect(out.tool_calls).toEqual([{ tool: 'situation.query', args: { people: ['Samuel Bello'] } }]);
+  });
+
+  it('⛔ reaches the owner as the name when the email spells it in another casing than the contact', async () => {
+    // Found live (2026-12-22, a goal's own turn, 2 of 2 runs): the contact is kept as "nora", from her address, and she
+    // signs "Nora", so the model saw `cap_pii.Person1` alone. It wrote `pii.Person1`, and the task it left its owner read
+    // "Answer pii.Person1 about the 26 December visit".
+    const email = { tool_name: 'mail.search', tier: 1, args: {}, status: 'ok',
+      result: { matches: [{ collection_slug: 'inbox', record_id: 'mail:1', body: 'The payslips and the letter are still missing. Nora' }] } };
+    const { sent, out } = await turn('How far is the lease?', () => ({
+      response: 'pii.Person1 still needs two papers.', events: [],
+      tool_calls: [{ tool: 'goal.add_task', args: { title: 'Answer pii.Person1 about the visit' } }],
+    }), [email], [{ email: 'nora@lindhomes.example', name: 'nora' }]);
+    expect(sent).toContain('are still missing. cap_pii.Person1');
+    expect(sent).not.toMatch(/(?<!cap_)pii\.Person1/u);
+    expect(out.response).toBe('Nora still needs two papers.');
+    expect(out.tool_calls).toEqual([{ tool: 'goal.add_task', args: { title: 'Answer Nora about the visit' } }]);
   });
 
   it('⛔ stays as written when the owner wrote that bare form', async () => {

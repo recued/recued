@@ -1,9 +1,12 @@
-import { createPromptSchedules, type PromptSchedules } from '../../prompt-schedules.js';
+import { promptModelOptions, scheduledModelIssue } from '../../prompt-schedule-models.js';
+import { createPromptSchedules, type ModelPrefFor, type PromptSchedules } from '../../prompt-schedules.js';
 import { Agent } from 'undici';
 import { createChatModelCallWatch } from '../../chat-model-call-watch.js';
 import { startMessengerTyping } from './messenger-typing.js';
 import { aiAutomationModelPref } from '../../ai-automation/ai-automation-service.js';
 import { wrapRegistryWithAiAutomationTools } from '../../ai-automation/case-reply.js';
+import { wrapRegistryWithGoalTools } from '../../goals/goal-tools.js';
+import { createGoalTurns } from '../../goals/goal-turns.js';
 // D-410 slice 6 — the case's lookup of its sender's own records, decided at the catalog gate.
 import { runCaseLookup } from '../../ai-automation/case-lookup.js';
 // D-410 part 5c, step 3a — a booking case's free times, decided at the catalog gate.
@@ -13,7 +16,7 @@ import { runCaseBook } from '../../ai-automation/case-book.js';
 // D-410 slice 12g, its second part, its third step — a comment's case's own tools (ruling 35).
 import { readCaseComment, runCaseCommentReply } from '../../ai-automation/case-comment.js';
 import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_COMMENT_TOOL } from '@recued/contracts';
-import { AI_AUTOMATION_BOOK_TOOL, AI_AUTOMATION_FREE_TIMES_TOOL, AI_AUTOMATION_LOOKUP_TOOL, AI_AUTOMATION_NOTES_TOOL, AI_AUTOMATION_REPLY_TOOL, BODY_NUMBERS_RECIPE, BODY_NUMBERS_TURN_ON_UNDER, chatCalendarRefsOf, chatMailRefsOf, isChatSetupFeature, preapprovalCallerOf, type ChatSetupFeature } from '@recued/contracts';
+import { AI_AUTOMATION_BOOK_TOOL, AI_AUTOMATION_FREE_TIMES_TOOL, AI_AUTOMATION_LOOKUP_TOOL, AI_AUTOMATION_NOTES_TOOL, AI_AUTOMATION_REPLY_TOOL, BODY_NUMBERS_RECIPE, BODY_NUMBERS_TURN_ON_UNDER, chatCalendarRefsOf, chatMailRefsOf, goalWakeOf, isChatSetupFeature, preapprovalCallerOf, type ChatSetupFeature } from '@recued/contracts';
 import type { CalendarCollection } from '../../collections/calendar/calendar-collection.js';
 import { runBrowsersOf } from '../../browser-step-check.js';
 import { holdsStandingPreapproval } from '../../run-question.js';
@@ -71,7 +74,7 @@ import {
   executeLLM,
   createDefaultTranscriptionRegistry,
 } from '@recued/llm';
-import { resolveChatInputTokenBudget } from '../../chat-context-budget.js';
+import { accountPoolForSchedule, resolveChatBriefTokenBudget, resolveChatInputTokenBudget } from '../../chat-context-budget.js';
 import type { PreflightRunSettled } from '../../preflight-resumer.js';
 import { buildPriorToolPointers } from '../../chat-orchestrator.js';
 import { createChatRunSettledSink } from '../../chat-run-settled-sink.js';
@@ -81,8 +84,7 @@ import {
   CHAT_MESSAGE_RECALL_ELIGIBILITY,
   deriveChatMessageRecallEligibility,
 } from '../../storage/chat-store.js';
-import { chatThinkingOffPrompt } from '../../chat-output-policy.js';
-import { MAIL_WORK_OUTPUT_SHAPE } from '../../mail-work-investigation-guidance.js';
+import { chatOffSystemPrompt, withClaudePrompt } from '../../chat-output-policy.js';
 import type {
   AdapterRegistry as LLMAdapterRegistry,
   LLMConfig,
@@ -113,6 +115,7 @@ import {
 } from '../../recipe-capability-wiring.js';
 import {
   analyzeReceptionRecipeCost,
+  recipeSwitchRefusal,
   RECEPTION_RECIPE_MAX_STEPS,
 } from '../../reception-recipe-cost-policy.js';
 import {
@@ -180,11 +183,13 @@ import {
 } from '../../execution-case-precedent.js';
 import {
   buildRecipeAuthoringVocabulary,
+  firstSentence,
   draftRecipeForCase,
   recipeShapeExample,
   RECIPE_DRAFT_MANIFEST,
   RECIPE_DRAFT_FIELDS,
 } from '../../execution-case-recipe-draft.js';
+import { packActionsForDraft, parsePackDraft } from '../../recipe-draft-pack-actions.js';
 import {
   aliasCasePromptForAuthoring,
 } from '../../execution-case-draft-egress.js';
@@ -234,6 +239,7 @@ import {
   type ChatStore,
 } from '../../storage/chat-store.js';
 import { createSqliteChatPlanStore } from '../../storage/chat-plan-store.js';
+import { readArrivalMeasureState } from '../../storage/arrival-measure-store.js';
 import {
   createChatConnectionMcpStore,
   ensureChatConnectionMcpAnnotationSchema,
@@ -279,7 +285,7 @@ import {
   type LlmPromptSurface,
 } from '../../llm-system-prompt.js';
 import type { ChatRpcDeps } from '../../chat-handler.js';
-import { assertRecordsNonOwnerRecipeExposure } from '../../records/non-owner-exposure.js';
+import { RecordsNonOwnerExposureError, assertRecordsNonOwnerRecipeExposure } from '../../records/non-owner-exposure.js';
 import { buildChatToolRegistryInputs, buildChatTier1Handlers, type ChatToolHandlerDeps } from '../../chat-tool-handlers.js';
 import { createDocumentSearchIndex, type DocumentSearchIndex } from '../../storage/document-search-index.js';
 import type { FileViewResolver } from '../../file-view-resolver.js';
@@ -309,6 +315,7 @@ import type { CollectionRegistry } from '../../collections/registry.js';
 import type { RecipeStore } from '../../recipe-store.js';
 import type { ServerExecutorConfig } from '../../server-executor.js';
 import type { PairedInstancesStore } from '../../paired-instances-store.js';
+import { chatMessageCheck } from '../../chat-message-gaps.js';
 import type { ExecuteHandlerDeps } from '../../execute-handler.js';
 import type { SharedStore } from '../../storage/shared-store.js';
 import { handleExecute } from '../../execute-handler.js';
@@ -328,6 +335,8 @@ import {
 } from '../../chat-held-results.js';
 import { createHeldResultTurnStore, createHeldRunWatchStore } from '../../storage/chat-held-result-store.js';
 import { recipeToolActsInBrowser, recipeToolTitle } from '../../recipe-tool-name.js';
+import { serverPackOperations } from '../../pack-operation-source.js';
+import { recipeOnlyReads } from '../../recipe-only-reads.js';
 import { useWriteRule } from '../../write-rules.js';
 import { tier1KindGrantHoldAnswer, useTier1KindGrant } from '../../kind-grants.js';
 import { recipeConnectionChoices } from '../../recipe-connection-choices.js';
@@ -389,6 +398,8 @@ export interface ComposeChatOrchestratorDeps {
    *  the current config at read time (a slot's speed/locality can change via
    *  field-level writes). Distinct from the boot-snapshot `llmConfig`. */
   getLlmConfig: () => LLMConfig | undefined;
+  aiAccountLabel?: (id: string) => string | undefined;
+  aiAccountStatus?: (id: string) => import('@recued/contracts').AiAccount['status'] | undefined;
   /** D-250 § D — the owner's daily token counter (`LLMConfigManager.addUsage`).
    *
    *  ⛔ CHAT NEVER REACHED IT, AND THAT MADE THE BUDGET A HALF-MEASURE. The
@@ -464,6 +475,8 @@ export interface ComposeChatOrchestratorDeps {
   getOccasions?: () => import('../../chat-tool-handlers.js').ChatOccasions | undefined;
   getMailFacts?: () => import('../../situations/mail-fact-records.js').MailFactClose | undefined;
   getClosingRecords?: () => import('../../situations/closing-records.js').ClosingRecords | undefined;
+  /** D-419 slice 2 — the owner's goals, for `goal.read` and `goal.start`. */
+  getGoals?: () => import('../../goals/goal-tools.js').GoalsInChat | undefined;
   getContractStore?: () => ContractStore | undefined;
   /** D-323 — the server's copy of the marketplace catalogue. Present, chat's
    *  `tools.search` offers a pack to install when nothing installed matches;
@@ -931,6 +944,7 @@ export const composeChatOrchestrator = (
     // D-339 slice 12a — the owner's chats' switch for a Body's numbers, as the run's gate reads it.
     bodyNumbers: () => getExecuteDeps()?.bodyNumbers,
     aiAppContractOf: (name) => getExecuteDeps()?.aiAppContractOf?.(name),
+    tellsOfSignInMail: (source) => getExecuteDeps()?.tellsOfSignInMail?.(source),
     getDocumentSearchIndex: () => documentSearchIndex ??= createDocumentSearchIndex(deps.db),
     ...(deps.selectConnectedPdf ? { selectConnectedPdf: deps.selectConnectedPdf } : {}),
     getPromptSchedules: () => promptSchedules,
@@ -1155,9 +1169,13 @@ export const composeChatOrchestrator = (
     // D-410 slice 4a — an AI automation's turn reads its case's own email past the sphere fence (late-bound: the
     // automation is composed after the chat).
     aiAutomationCaseHolds: (automation, ref) => deps.getAiAutomation?.()?.caseHolds(automation, ref) === true,
+    // …and the earlier emails of its conversation that its sender already has.
+    aiAutomationReadsEarlier: (attached, ref) => deps.getAiAutomation?.()?.readsEarlier(attached, ref) === true,
     ...(deps.getOccasions ? { getOccasions: deps.getOccasions } : {}),
     ...(deps.getMailFacts ? { getMailFacts: deps.getMailFacts } : {}),
     ...(deps.getClosingRecords ? { getClosingRecords: deps.getClosingRecords } : {}),
+    ...(deps.getGoals ? { getGoals: deps.getGoals } : {}),
+    goalReads: (goal, name) => deps.getGoals?.()?.tools.reads(goal, name) === true,
     ...(getWorkEntityCrudDeps ? { getWorkEntityCrudDeps } : {}),
     // D-325 — the asset types behind `work.type` and an asset's `work.create`.
     getAssetTypes: () => assetTypes(db),
@@ -1181,6 +1199,8 @@ export const composeChatOrchestrator = (
   /** D-410 part 5c, step 3 — what a booking case's free times and its booking read through: the installed catalogs, the
    *  pack connections, the raw-op dispatch, and the owner's zone, each read per call. */
   const caseFreeTimesDeps = (): CaseFreeTimesDeps => ({
+    availableAt: (id,at) => deps.getAiAutomation?.()?.bookingCase.availableAt?.(id,at) ?? true,
+    currentBooking: id => deps.getAiAutomation?.()?.bookingCase.currentBooking?.(id),
     manifestOf: (slug) => getExecutorConfig()?.manifests.get(slug) ?? undefined,
     contractScan: () => getExecuteDeps()?.contractScan,
     enrolled: () => {
@@ -1224,8 +1244,8 @@ export const composeChatOrchestrator = (
   // rather than advisory.
   //
   // ⚠ null for anything NOT owner-governed, leaving the registry's own
-  // (still flag-filtered) entries in place. A door has no `recipe.*` axis, so
-  // handing it the unfiltered set would widen it with nothing left to narrow it.
+  // (still flag-filtered) entries in place. Nothing here can see another
+  // caller's switches: an app's list is the MCP door's (`recipesSwitchedOn`).
   //
   // ⚠ Shared by BOTH owner exposure surfaces — the main catalog and
   // `tools.search`. Wiring one and not the other is a grant that works in the
@@ -1254,7 +1274,8 @@ export const composeChatOrchestrator = (
   // source gets none, because a contract's app learns nothing about what is installed.
   const BODY_NUMBERS_TOOL = formatTier2ToolName(BODY_NUMBERS_RECIPE.publisher_id, BODY_NUMBERS_RECIPE.recipe_id);
   const ownerTurnedOff = (source?: ExecutionSource): ReadonlyArray<ToolsSearchTurnedOffEntry> => {
-    if (source === undefined) return [];
+    // D-419 slice 3 — nor a goal's own turn: nobody is there to turn one on.
+    if (source === undefined || goalWakeOf(source) !== undefined) return [];
     const gate = getExecuteDeps()?.opAdmissionGate;
     if (gate === undefined || !gate.isOwnerGoverned(source)) return [];
     const reachable = chatToolRegistryInputs.tier2GrantFilter(source);
@@ -1296,7 +1317,8 @@ export const composeChatOrchestrator = (
 
   // D-410 slice 4a — the automation's own tools (`case.reply`) are answered by name here, under the server's pause and
   // every view of the registry, so a held reply resumes once the owner approves it; no list shows them.
-  const internalRegistry = withServerPause(wrapRegistryWithAiAutomationTools(createInternalToolRegistry({
+  // D-419 slice 3 — and a goal's own tools, for the same reason: an email it wrote goes once the owner says yes.
+  const internalRegistry = withServerPause(wrapRegistryWithGoalTools(wrapRegistryWithAiAutomationTools(createInternalToolRegistry({
     tier1Handlers: chatToolRegistryInputs.tier1Handlers,
     // D-329 — a write's own refusal, asked before the owner is: the chat's proposals and
     // the MCP door's holds both call `checkBeforeAsking`.
@@ -1325,17 +1347,24 @@ export const composeChatOrchestrator = (
     // registry (three surfaces, each holding the turn's source); this is what
     // stops a name the model already holds from an earlier turn surviving a
     // revoke. Same late-binding as `admitTier1` above, for the same reason.
-    admitTier2: (name, ctx) => {
+    //
+    // D-247 D8 — `hidden`: its author keeps it from AIs, so only a caller's own switch lets it run. The owner's is read
+    // below. An app's is in the contract its call runs under, which names each recipe on for it (`mcpKeyTools`).
+    admitTier2: (name, ctx, hidden) => {
+      const offeredOrOn = !hidden || ctx.contract_snapshot?.allowed_tools.includes(name) === true;
       const gate = getExecuteDeps()?.opAdmissionGate;
-      if (gate === undefined || ctx.execution_source === undefined) return true;
+      if (gate === undefined || ctx.execution_source === undefined) return offeredOrOn;
       // ⛔⛔ ASK "IS THIS THE OWNER" BEFORE "IS IT GRANTED". `isOwnerRecipeGranted`
       // answers `false` for a DOOR structurally — its recipe authority is its
       // inbound token, not the owner's contract — so skipping this check would
       // refuse every Tier-2 dispatch on every door, a total outage that reads
       // like a working gate.
-      if (!gate.isOwnerGoverned(ctx.execution_source)) return true;
+      if (!gate.isOwnerGoverned(ctx.execution_source)) return offeredOrOn;
       const slash = name.indexOf('/');
-      if (slash <= 0 || slash === name.length - 1) return true;
+      if (slash <= 0 || slash === name.length - 1) return offeredOrOn;
+      // D-419 slice 3 — a goal's own turn: the recipes it was proven to only read with, and no other.
+      const goal = goalWakeOf(ctx.execution_source);
+      if (goal !== undefined) return deps.getGoals?.()?.tools.reads(goal, name) === true;
       return gate.isOwnerRecipeGranted(
         ctx.execution_source,
         recipeGrantEntry(name.slice(0, slash), name.slice(slash + 1)),
@@ -1423,7 +1452,18 @@ export const composeChatOrchestrator = (
         case: automation.commentCase,
       }, args, ctx);
     },
-  }));
+  }), () => deps.getGoals?.()?.tools));
+
+  // D-247 D8 — the same registry, finding a recipe by its name whether or not its author offers it to AIs: for those who
+  // ask the switch themselves. The chat: what its owner switched on runs, and what they have off is refused as turned off,
+  // with the offer to turn it on (`admitTier2`). And the check before a switch goes on (`preflightExternalToolGrant`).
+  // Read as a list has it, the first was listed to the owner's AI and answered "no entry", and the second refused every
+  // recipe its author keeps from AIs (until 2026-12-23).
+  // ⛔ By name alone. What is listed stays the authors' choice, to which `tier2OwnerCatalog` adds the owner's.
+  const anyRecipeRegistry: InternalToolRegistry = {
+    ...internalRegistry,
+    getByName: (name) => internalRegistry.getByName(name, { hidden: () => true }),
+  };
 
   // D-164 per-topic enrichment entries — CHAT-ONLY registry view. The
   // orchestrator (catalog build + tool-loop dispatch + tier/concurrency
@@ -1595,7 +1635,7 @@ export const composeChatOrchestrator = (
   // outside it: they only follow an empty search of the owner's things.
   const baseChatRegistry = wrapRegistryWithThingSteps(wrapRegistryWithNeededPackOffers(wrapRegistryWithRecallSearch(
     wrapChatRegistryForCatalogModes(
-      wrapRegistryWithEnrichmentTopicTools(internalRegistry, {
+      wrapRegistryWithEnrichmentTopicTools(anyRecipeRegistry, {
         listTopicsWithRows: () =>
           getEnrichmentStore()?.listTopicsWithRows() ?? null,
         resolveTrustState: (topic) =>
@@ -1724,7 +1764,9 @@ export const composeChatOrchestrator = (
     getContactStore,
     ...(chatKeyProvider ? { chatKeyProvider } : {}),
     registry: baseChatRegistry,
+    packActionOf: chatToolRegistryInputs.packActionOf,
     getSpanAnchorDeps,
+    timeZone: () => ownerTimeZone(),
     ...(d214Experiment ? { experiment: d214Experiment } : {}),
     ...(process.env.RECUED_D214_EXPERIMENT_SECRET
       ? {
@@ -1798,14 +1840,20 @@ export const composeChatOrchestrator = (
       deps.addOwnerTokenUsage?.(u.total_tokens, opts?.budget_kind);
     };
     // The privacy wrapper has already prepared this instruction text. Select
-    // its off variant inside @recued/llm, after the actual source is resolved.
+    // its variant inside @recued/llm, after the actual source is resolved.
     const basePrompt = input['llm.system_prompt'];
-    const offPrompt = typeof basePrompt === 'string'
-      ? chatThinkingOffPrompt(basePrompt, MAIL_WORK_OUTPUT_SHAPE, opts?.browser_action_mode === true) : undefined;
-    const effectiveInput = offPrompt !== undefined && offPrompt !== basePrompt
-      ? { ...input, 'llm.system_prompt_when_thinking_off': offPrompt } : input;
-    const body = await executeLLM(manifest, effectiveInput, {
-      config: cfg,
+    const offPrompt = typeof basePrompt === 'string' ? chatOffSystemPrompt(basePrompt, opts?.browser_action_mode === true) : basePrompt;
+    const effectiveInput = { ...withClaudePrompt(input),
+      ...(offPrompt !== basePrompt ? { 'llm.system_prompt_when_thinking_off': offPrompt } : {}) };
+    // 'any' operates exclusively on this narrowed pool. The normal 'free'
+    // policy still excludes every plan-backed model on other requests.
+    const connectedPool = opts?.budget_kind === 'scheduled_prompt' && opts.account_pool === true;
+    const scopedInput = connectedPool
+      ? { ...effectiveInput, 'llm.force_layer': 'any', 'llm.pin_slot': undefined }
+      : effectiveInput;
+    let matchedSlot: import('@recued/llm').LLMSlot | undefined;
+    const body = await executeLLM(manifest, scopedInput, {
+      config: connectedPool ? accountPoolForSchedule(cfg) : cfg,
       adapters: llmAdapterRegistry,
       quota: llmQuota,
       tabProbe: emptyTabProbe,
@@ -1815,6 +1863,7 @@ export const composeChatOrchestrator = (
         // executeLLM resolves a new winner on each fallback. On success the
         // last match is the destination of this call, even without usage.
         const slot = winner.slot;
+        matchedSlot = slot;
         destination = { provider: slot.provider_name?.trim() || slot.provider, model_id: slot.model };
       },
       onFinishReason: reason => { finishReason = reason; },
@@ -1829,6 +1878,12 @@ export const composeChatOrchestrator = (
       ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
       // D-342 §70 — an owner's turn waits for its answer however long.
       ...(opts?.unbounded_wait === true ? { dispatcher: unboundedModelConnection() } : {}),
+    }).catch((error: unknown) => {
+      if (opts?.budget_kind === 'scheduled_prompt' && error instanceof LLMError) {
+        const issue = scheduledModelIssue(error, cfg, llmQuota, connectedPool, matchedSlot, deps.aiAccountStatus);
+        if (issue) throw new LLMError(error.code, error.message, { ...error.details, scheduled_model_issue: issue }, error.retryable);
+      }
+      throw error;
     });
     return {
       body,
@@ -1941,7 +1996,12 @@ export const composeChatOrchestrator = (
     ...(deps.resolveLinkedMailThreads ? { resolveLinkedMailThreads: deps.resolveLinkedMailThreads } : {}),
     ...(deps.mailboxIncarnation ? { mailboxIncarnation: deps.mailboxIncarnation } : {}),
     recipeTitle: (recipe_ref) => recipeToolTitle(recipeStore, recipe_ref),
+    checkMessage: chatMessageCheck(getExecuteDeps),
+    // 2026-12-16 (D-342 §81) — a pursuit's or a milestone's change named as what it is in the turn's own line.
+    titleLabels: chatToolRegistryInputs.titleLabels,
     recipeActsInBrowser: (recipe_ref) => recipeToolActsInBrowser(recipeStore, recipe_ref),
+    // Read per call: a pack installed since boot counts.
+    recipeOnlyReads: (recipe) => recipeOnlyReads(recipeStore, recipe, serverPackOperations(getExecuteDeps())),
     revalidateProjectionRead: createProjectionVersionProbe({
       query: chatToolRegistryInputs.tier1Handlers['situation.query']!,
       fieldVersion: async (request, ctx) => deps.getSituationAccess?.()?.fieldVersion(request, ctx.execution_source),
@@ -1975,6 +2035,7 @@ export const composeChatOrchestrator = (
     // ⚠ Resolved PER TURN, not captured. Under `follows_host` the answer is the
     // host clock, so a laptop that flew overnight anchors on where it woke up.
     serverTimeZone: ownerTimeZone,
+    automationRequests: () => getExecuteDeps()?.automationRequests,
     // D-259 §7.4.2 — read the singleton registry at TURN time. The source is
     // host-minted; deriving the same channel-session key used at registration
     // keeps a concurrent chat/messenger turn scoped to its own live work.
@@ -2214,6 +2275,16 @@ export const composeChatOrchestrator = (
       }
       return names;
     },
+    // D-417 (F3) — how each came, read as its name is: which of a message's files a turn looks up first.
+    resolveFileOrigins: (ids) => {
+      const origins = new Map<string, string>();
+      const collection = getCollectionRegistry()?.get('file', DATA_FILE_RECEIVED_SLUG);
+      for (const id of ids) {
+        const record = collection?.get(id) ?? null;
+        if (record !== null) origins.set(id, String(record.hot_fields.origin ?? 'unknown'));
+      }
+      return origins;
+    },
     /** The learned-bounds half of context fitting.
      *
      *  ⛔⛔ WHY THIS EXISTS AT ALL. `input_token_budget` is the one input to
@@ -2236,6 +2307,8 @@ export const composeChatOrchestrator = (
      *  contributes nothing, so a fresh install stays exactly as it is today. */
     resolveInputTokenBudget: (route) =>
       resolveChatInputTokenBudget(getLlmConfig(), route),
+    // 2026-12-21 — what a fold's own call may read: the same window, at the lowest ratio, with no floor.
+    resolveBriefTokenBudget: (route) => resolveChatBriefTokenBudget(getLlmConfig(), route),
     forwardedSenderIndex,
     heldRunWatches: watchHeldRunsIn(heldRunWatchStore),
     // D-348 — each request of the owner's chats, and the calls it held, for chains to learn from.
@@ -2300,9 +2373,8 @@ export const composeChatOrchestrator = (
     // authoritative rather than advisory.
     //
     // ⚠ Returns null for anything NOT owner-governed, which leaves the
-    // registry's own (still `chat_exposed`-filtered) entries in place. A door has
-    // no `recipe.*` axis, so handing it the unfiltered set would widen it with
-    // nothing left to narrow it.
+    // registry's own (still `chat_exposed`-filtered) entries in place: nothing
+    // here can see another caller's switches.
     tier2OwnerCatalog,
     // The paired dispatch half. Raw ops stay outside InternalToolRegistry
     // because their visible set is contract-derived per turn; the orchestrator
@@ -2391,6 +2463,18 @@ export const composeChatOrchestrator = (
       void deps.getAiAutomation?.()?.logAction(entry)
         .catch((error: unknown) => console.warn('[ai-automation] an action was not logged', error));
     },
+    // 2026-12-25 — and what one that ran by itself came to, when it was not done.
+    aiAutomationRan: (entry) => {
+      void deps.getAiAutomation?.()?.ran(entry)
+        .catch((error: unknown) => console.warn('[ai-automation] what an action came to was not logged', error));
+    },
+    // D-410 §15.5 (2026-12-17) — and each it is about to hold, noted before its ask goes, for a messenger's line.
+    aiAutomationNoteHold: (entry) => { deps.getAiAutomation?.()?.noteHeldCall(entry); },
+    // D-419 slice 3 — what a goal's turn may do, late-bound: the goals are composed after the Chat.
+    goalTools: () => deps.getGoals?.()?.tools,
+    // D-410 §6 — which earlier emails of its conversation a case's turn may open, and the one opened for it.
+    aiAutomationReadsEarlier: (attached, ref) => deps.getAiAutomation?.()?.readsEarlier(attached, ref) === true,
+    aiAutomationAnsweredEmail: (attached) => deps.getAiAutomation?.()?.answeredEmail(attached),
     // D-410 slice 4a — a case's call, filled in from the case before the gate (a reply's recipient and its email).
     aiAutomationPrepareCall: async (input) => deps.getAiAutomation?.()?.prepareCall({
       ...input,
@@ -2481,7 +2565,7 @@ export const composeChatOrchestrator = (
   const messengerBridge = createChatMessengerBridge({
     // D-342 §72 — "typing…" in a messenger conversation while the turn after an approval answers there.
     startTyping: startMessengerTyping,
-    db, store: chatStore, getKey: chatKeyProvider, broadcast,
+    db, store: chatStore, getKey: chatKeyProvider, broadcast, signature: selfSignature,
     // D-188 — no reply leaves for a messenger while the owner's pause holds.
     ...(deps.isServerPaused !== undefined ? { isPaused: deps.isServerPaused } : {}),
     ...(deps.publicBaseUrl !== undefined ? { publicBaseUrl: deps.publicBaseUrl } : {}),
@@ -2505,28 +2589,43 @@ export const composeChatOrchestrator = (
   });
   const openNoticeConversation = createNoticeConversationOpener({ chatStore, signature: selfSignature, broadcast });
 
+  // D-344 slice D — a schedule's model, read against the live configuration as the chat's default is.
+  const modelPrefFor: ModelPrefFor = (source_id) => {
+    const routing = resolveDefaultModelSourceId(getLlmConfig(), source_id);
+    return { current: routing.layer, ...(routing.model_hint !== undefined ? { model_hint: routing.model_hint } : {}) };
+  };
   promptSchedules = createPromptSchedules({ db, store: chatStore, queue: orchestrator.turnQueue!,
     instanceId: selfSignature.instance_id,
     runTurn: (input) => executionOrchestrator.runTurn(input), getKey: chatKeyProvider, broadcast,
     readPlans: (session, turn) => planApprovalStoreShared.listForTurn(session, turn),
-    // D-344 slice D — a schedule's model, read against the live configuration as the chat's default is.
-    modelPrefFor: (source_id) => {
-      const routing = resolveDefaultModelSourceId(getLlmConfig(), source_id);
-      return { current: routing.layer, ...(routing.model_hint !== undefined ? { model_hint: routing.model_hint } : {}),
-        ...(routing.source_id !== undefined ? { source_id: routing.source_id } : {}) };
-    },
+    recipeTitle: (recipe_ref) => recipeToolTitle(recipeStore, recipe_ref),
+    hasAccountPool: () => getLlmConfig()?.free_pool?.some(entry => entry.enabled && !!entry.ai_connection_id) === true,
+    modelPrefFor,
     recordChange: (action, id, revision) => {
       void auditLog?.logActivity({ activity_id: '', timestamp: Date.now(), action: action === 'created' ? 'schedule_create' : action === 'remove' ? 'schedule_delete' : 'schedule_update',
         target: id, detail: JSON.stringify({ kind: 'prompt', change: action, revision }) }).catch(() => undefined);
     },
   });
   orchestrator.promptSchedules = promptSchedules;
+  // D-419 slice 3 — the goals' own turns, each in its goal's Chat and in that Chat's line.
+  orchestrator.goalTurns = createGoalTurns({
+    queue: orchestrator.turnQueue!, runTurn: (input) => executionOrchestrator.runTurn(input), modelPrefFor, timeZone: ownerTimeZone,
+    said: async (session_id, turn_id) => (await chatStore.listRecentConversational(session_id, 10))
+      .find((message) => message.role === 'assistant' && message.turn_id === turn_id)?.content,
+    log: (message, detail) => console.warn(`[goals] ${message}`, detail ?? ''),
+  });
 
   // D-402 slices E4b, E4c — the chat kept for each run a hand-off stopped: opened by "Carry on in Chat",
   // and read by "Make a recipe" in that chat.
   const runCarryOnStore = createRunCarryOnStore(db);
   const chatDeps: ChatRpcDeps = {
     store: chatStore,
+    scheduleModelOptions: () => {
+      const config = getLlmConfig() ?? {};
+      const saved = chatStore.getDefaultModelSourceId().source_id;
+      const source = saved && resolveDefaultModelSourceId(config, saved).source_id;
+      return promptModelOptions(config, llmQuota, source ?? 'automatic', deps.aiAccountLabel);
+    },
     // D-410 slice 4b — the Chats that are AI automation cases, from the automation the listeners bind: until it is,
     // and on a server with none, no Chat is a case.
     aiCases: {
@@ -2591,7 +2690,7 @@ export const composeChatOrchestrator = (
         }
         return;
       }
-      const entry = internalRegistry.getByName(toolName);
+      const entry = anyRecipeRegistry.getByName(toolName);
       if (entry === null) {
         throw new Error(`tool '${toolName}' is not currently grantable`);
       }
@@ -2627,29 +2726,10 @@ export const composeChatOrchestrator = (
           : { resolveIngredientKind: composeRecipeIngredientKindResolver(costExecuteDeps) }),
         ...(opKinds === undefined ? {} : { resolveOpKinds: opKinds }),
       });
-      if (!cost.ok) {
-        // ⛔⛔ SAY WHICH PACK, BECAUSE THE REFUSAL NAMES A STEP THE OWNER DID
-        // NOT WRITE. `cost_unknown_dispatch_kind` on a pack op means one thing
-        // only — that pack is not installed HERE, YET — and the bare reason
-        // sends the owner to read a step id inside someone else's recipe. A
-        // live two-server drive spent its whole run on this: it reported
-        // `cost_unknown_dispatch_kind (step 'participant_lookup')` for a
-        // recipe that grants perfectly well once `federated-projects` is in.
-        // ⚠ The refusal itself STANDS. An op we cannot classify is one we
-        // cannot prove is not AI, and the grant is standing while the
-        // resolution is a snapshot — so this widens the MESSAGE, never the gate.
-        const target = cost.refusal.reason === 'cost_unknown_dispatch_kind'
-          ? cost.refusal.target
-          : undefined;
-        const packHint = target !== undefined && !target.startsWith('core.')
-          ? ` — '${target}' belongs to a pack that is not installed on this server,`
-            + ' so its cost cannot be read. Install the pack, then grant.'
-          : '';
-        throw new Error(
-          `recipe '${toolName}' cannot be granted to a token: ${cost.refusal.reason}`
-          + ` (step '${cost.refusal.step_id ?? '<recipe>'}')${packHint}`,
-        );
-      }
+      // ⛔ An action of a pack that is not installed HERE, YET is refused with the pack's own words: a live two-server drive
+      // spent its whole run on the bare reason, for a recipe that is grantable once `federated-projects` is in. ⚠ The
+      // refusal itself STANDS: an op we cannot classify is one we cannot prove is not AI.
+      if (!cost.ok) throw new Error(recipeSwitchRefusal(recipe, cost.refusal));
       // ⛔⛔⛔ THE AI REFUSAL IS GONE, AND ITS DELETION IS THE RULING (owner,
       // 2026-08-22). It used to throw on any granted recipe carrying an `ai-*`
       // step. The owner's objection: **the grant IS the consent.** A token's
@@ -2688,15 +2768,20 @@ export const composeChatOrchestrator = (
       // change of mind belongs on `core.ai.*`'s RISK TIER, which is a ruling for
       // every caller rather than a clause here.
       if (recordsStore === undefined) return;
-      assertRecordsNonOwnerRecipeExposure(
-        recipe,
-        'mcp',
-        {
-          isOperationId: (operationId) => recordsStore.isInstalledOperationId(operationId),
-          isCatalogOperation: (catalogSlug, operationKey) =>
-            recordsStore.isInstalledCatalogOperation(catalogSlug, operationKey),
-        },
-      );
+      try {
+        assertRecordsNonOwnerRecipeExposure(
+          recipe,
+          'mcp',
+          {
+            isOperationId: (operationId) => recordsStore.isInstalledOperationId(operationId),
+            isCatalogOperation: (catalogSlug, operationKey) =>
+              recordsStore.isInstalledCatalogOperation(catalogSlug, operationKey),
+          },
+        );
+      } catch (cause) {
+        if (cause instanceof RecordsNonOwnerExposureError) throw new Error(recipeSwitchRefusal(recipe, 'made_for_the_owner'), { cause });
+        throw cause;
+      }
     },
     /** Door standing closure, MCP arm — what the owner's tick actually means.
      *
@@ -2754,6 +2839,8 @@ export const composeChatOrchestrator = (
             : { operation_ids: [...standingClosureOperationIds] }),
         },
         door_types: ['mcp'],
+        // D-423 R3 — a new app starts with the line below an email that signs in.
+        sign_in_mail: 'ask_first',
         ...(doorPolicy === undefined ? {} : { door_execution_policy: doorPolicy }),
         ...(limits?.max_uses === undefined ? {} : { max_uses: limits.max_uses }),
         ...(limits?.expiry_at === undefined ? {} : { expiry_at: limits.expiry_at }),
@@ -2788,7 +2875,7 @@ export const composeChatOrchestrator = (
           if (opId.length > 0) out.add(opId);
           continue;
         }
-        const entry = internalRegistry.getByName(toolName);
+        const entry = anyRecipeRegistry.getByName(toolName);
         if (entry === null || entry.tier !== 2) continue;
         const separator = toolName.indexOf('/');
         if (separator <= 0 || separator === toolName.length - 1) continue;
@@ -2839,7 +2926,8 @@ export const composeChatOrchestrator = (
         }))]),
       );
       return rows
-        .map((row) => executionCaseLearnedEntry(row, resolved.get(row.case_key)))
+        .map((row) => executionCaseLearnedEntry(row, resolved.get(row.case_key),
+          (tool) => chatToolRegistryInputs.packActionOf(tool)?.title))
         .sort((left, right) => right.last_seen_at - left.last_seen_at);
     },
     // D-219 — the owner SAVED a recipe they drafted from a case. Recorded here
@@ -2967,6 +3055,8 @@ export const composeChatOrchestrator = (
     // is a slow one against the owner's quota. Concurrent drafts of the SAME
     // case can only produce the same answer twice.
     executionCaseDraftRecipe: async (input) => {
+      const installedPacks = () => chatToolHandlerDeps.scanInstalledPacks?.() ?? [];
+      const packManifest = (slug: string) => getExecutorConfig()?.manifests.get(slug) ?? null;
       if (draftsInFlight.has(input.case_id)) {
         return {
           ok: false as const,
@@ -3020,12 +3110,7 @@ export const composeChatOrchestrator = (
             return typeof content === 'string' ? content : JSON.stringify(body);
           });
         },
-        parse: (value) => {
-          const parsed = parseRecipe(value);
-          return parsed.ok
-            ? { ok: true, recipe: parsed.recipe, issues: parsed.issues }
-            : { ok: false, issues: parsed.issues };
-        },
+        parse: (value) => parsePackDraft(value, { scanInstalledPacks: installedPacks, getManifest: packManifest }),
         loadEntry: async (case_id) => {
           const row = await executionCases.caseStore.get(case_id);
           return row ? executionCaseLearnedEntry(row) : undefined;
@@ -3075,7 +3160,7 @@ export const composeChatOrchestrator = (
         },
         aliasRequest: (aliasInput) => aliasCasePromptForAuthoring(
           {
-            harvest: chatStore.harvestPiiSources!,
+            candidates: chatStore.readAliasCandidates!,
             // ⛔ A DETACHED ledger store, never `sessionLedgerStore`. Drafting
             // is an offline read that can overlap a live turn, and the live
             // path stages/commits a ledger clone per request precisely so two
@@ -3105,6 +3190,20 @@ export const composeChatOrchestrator = (
         },
         vocabulary: () =>
           buildRecipeAuthoringVocabulary(KERNEL_MANIFESTS, KERNEL_OP_REGISTRY),
+        packActions: ({ tools, ran, previousRecipe, instruction }) => packActionsForDraft({
+          scanInstalledPacks: installedPacks,
+          getManifest: packManifest,
+          ...(chatToolHandlerDeps.getCanonicalOpTools ? { canonicalTools: chatToolHandlerDeps.getCanonicalOpTools } : {}),
+        }, {
+          tools,
+          // A recipe changed since is not what the work ran.
+          recipes: [
+            ...ran.map((ref) => recipeStore.get(ref.recipe_id))
+              .filter((recipe, at) => recipe !== null && hashRecipe(recipe) === ran[at]!.recipe_hash),
+            previousRecipe as { steps?: unknown[] } | undefined,
+          ],
+          instruction,
+        }, firstSentence),
       },
           {
             case_id: input.case_id,
@@ -3121,6 +3220,8 @@ export const composeChatOrchestrator = (
     executionCaseDiagnostics: async () => ({
       active_experiment:
         executionCases.activeExperimentReport !== undefined,
+      // D-348 §8 slice 0 — the dark measure's counts, once a pass has finished. Read here, never on screen.
+      arrival_measure: readArrivalMeasureState(db),
       compiler: await executionCases.compiler.diagnostics(),
       // D-219 — what RETRIEVAL did this boot. `attached / ranked` is the rate
       // the relevance filter exists to hold down, and `single_term_cards` is

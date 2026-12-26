@@ -21,7 +21,7 @@ declare global { interface Window { __certificateReadRecovery: CertificateReadFi
 const panel = (page: Page) => page.locator('[data-recued-tls-certs-panel]');
 const retry = (page: Page) => panel(page).getByRole('button', { name: 'Retry loading certificates', exact: true });
 const loading = (page: Page) => panel(page).locator('[data-recued-tls-certs-status]');
-const heading = (page: Page) => panel(page).getByRole('heading', { name: 'Installed certificates', exact: true });
+const heading = (page: Page) => panel(page).getByRole('heading', { name: 'Domain certificates', exact: true });
 const row = (page: Page) => panel(page).locator('[data-recued-tls-certs-row]');
 const empty = (page: Page) => panel(page).locator('[data-recued-tls-certs-empty]');
 const form = (page: Page) => panel(page).locator('[data-recued-tls-certs-upload-form]');

@@ -3,9 +3,9 @@ import { formatClientDateTime } from '@recued/ui-shared';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import {
   receptionCustomerJobAddress, receptionEndpointDetailAddress, receptionInboxTargetAddress,
-  receptionSectionAddress, receptionSignoffAddress,
+  receptionSignoffAddress,
 } from './navigation.js';
-import { focusCustomerWorkspace, restoreCustomerWorkspaceControl } from './customer-workspace-focus.js';
+import { restoreCustomerWorkspaceControl } from './customer-workspace-focus.js';
 
 const groups = [
   { id: 'needs_action', label: 'Needs your action' },
@@ -49,10 +49,9 @@ export const mountCustomerAccountWork = (opts: {
   add('style', accountWorkStyles, root);
   const header = add('header', '', root);
   header.className = 'account-work-header';
-  const heading = add('h2', 'Open work', header);
+  add('h3', 'Open work', header);
   const tools = add('div', '', header);
   tools.setAttribute('data-account-work-tools','');
-  add('a','← Back to customer accounts',tools).href = receptionSectionAddress('accounts').hash;
   const refresh = add('button', 'Refresh open work', tools);
   refresh.type = 'button';
   const status = add('p', '', header);
@@ -67,7 +66,6 @@ export const mountCustomerAccountWork = (opts: {
     const focusedJob = doc.activeElement?.closest<HTMLElement>('[data-account-work-job]')?.dataset.accountWorkJob;
     let nextFocus: HTMLElement | undefined = focusedJob === undefined ? undefined : refresh;
     const columns = doc.createDocumentFragment();
-    heading.textContent = `Open work — ${report.customer}`;
     if (report.unavailable_job_count > 0) {
       const count = report.unavailable_job_count;
       status.textContent = `${count} linked ${count === 1 ? 'job needs' : 'jobs need'} a status check. Refresh open work to try again.`;
@@ -84,7 +82,7 @@ export const mountCustomerAccountWork = (opts: {
       section.dataset.accountWorkGroup = group.id;
       const groupHeader = add('div', '', section);
       groupHeader.className = 'account-work-group-header';
-      add('h3', group.label, groupHeader);
+      add('h4', group.label, groupHeader);
       add('span', `${jobs.length} ${jobs.length === 1 ? 'job' : 'jobs'}`, groupHeader).className = 'account-work-count';
       const rows = add('ul', '', section);
       rows.setAttribute('role','list');
@@ -93,7 +91,7 @@ export const mountCustomerAccountWork = (opts: {
         item.dataset.accountWorkJob = job.job_id;
         const identity = add('div', '', item);
         identity.className = 'account-work-job-heading';
-        add('h4', job.quote_label, identity);
+        add('h5', job.quote_label, identity);
         if (job.quote_reference) add('span', job.quote_reference, identity).className = 'account-work-reference';
         const milestone = add('p', job.milestone.title, item);
         milestone.className = 'account-work-milestone';
@@ -137,7 +135,6 @@ export const mountCustomerAccountWork = (opts: {
         if (body.contains(doc.activeElement)) nextFocus = refresh;
         body.replaceChildren();
         hasReport = false;
-        heading.textContent = 'Open work';
         status.textContent = failure.copy;
         refresh.textContent = 'Retry loading open work';
       }
@@ -152,7 +149,6 @@ export const mountCustomerAccountWork = (opts: {
     }
   };
   refresh.addEventListener('click',() => { void load(); });
-  focusCustomerWorkspace(root);
   void load();
   return { dispose: () => { disposed = true; root.remove(); } };
 };
@@ -163,14 +159,13 @@ const accountWorkStyles = `
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 16px;
   padding-block: 8px; background: var(--surface);
 }
-[data-customer-account-work] .account-work-header h2 { margin: 0; font-size: 1.2rem; line-height: 1.4; }
+[data-customer-account-work] .account-work-header h3 { margin: 0; font-size: 1.2rem; line-height: 1.4; }
 [data-account-work-tools] { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 [data-customer-account-work] [data-account-work-tools] button, [data-customer-account-work] .account-work-action {
   box-sizing: border-box; max-width: 100%; min-height: 44px; padding: 6px 10px;
   color: var(--fg); background: var(--surface); border: 1px solid var(--border-strong);
   border-radius: var(--wc-radius, 9px); font: inherit; line-height: 1.4;
 }
-[data-account-work-tools] a { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); }
 [data-account-work-tools] button { cursor: pointer; }
 [data-account-work-tools] button:disabled { opacity: .6; cursor: default; }
 [data-customer-account-work] .account-work-header [role="status"] { flex-basis: 100%; margin: 0; }
@@ -185,7 +180,7 @@ const accountWorkStyles = `
 }
 .account-work-group-header, .account-work-job-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .account-work-group-header { justify-content: space-between; margin-block-end: 8px; }
-[data-customer-account-work] :is(h3, h4) { margin: 0; font-size: .875rem; line-height: 1.45; }
+[data-customer-account-work] :is(h4, h5) { margin: 0; font-size: .875rem; line-height: 1.45; }
 .account-work-count, .account-work-reference, .account-work-milestone time { color: var(--fg-muted); font-size: .8rem; }
 .account-work-reference, .account-work-milestone time { font-variant-numeric: tabular-nums; }
 .account-work-groups ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
@@ -205,7 +200,7 @@ const accountWorkStyles = `
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   .account-work-header { position: sticky; inset-block-start: 0; z-index: 1; border-block-end: 1px solid var(--border); }
   .account-work-groups { grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
-  [data-customer-account-work] :is([data-account-work-tools] a, [data-account-work-tools] button, .account-work-action) {
+  [data-customer-account-work] :is([data-account-work-tools] button, .account-work-action) {
     min-height: 36px;
   }
   .account-work-action { scroll-margin-block-start: 7rem; }

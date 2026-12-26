@@ -70,6 +70,7 @@ import {
 } from '@recued/contracts';
 import type { WarehouseEvent } from '@recued/warehouse-events';
 
+import type { MailRecordsRemoval } from '../collections/mail/mail-collection.js';
 import type { MailFactAiJob, MailFactStore, StoredMailFact } from '../storage/mail-fact-store.js';
 import { identityValueKey, MAIL_FACT_NAME_VARIABLES, MAIL_FACT_READING_VERSION } from './normalize.js';
 import { readAsSent, recognizeOwnerRequest } from './owner-request.js';
@@ -161,8 +162,10 @@ export interface MailFactWriter {
    *  queued again since settles nothing. */
   applyAi(job: MailFactAiJob, readings: readonly MailFactAiReading[]): MailFactWriteResult;
   /** An email was deleted, pruned or dropped from sync: its facts go, and their
-   *  things re-fold silently. */
-  removeEmails(slug: string, record_ids: readonly string[]): void;
+   *  things re-fold silently. D-348: an email read here that can come back
+   *  (`removal`, any way but the owner's purge) is stamped by its Message-ID,
+   *  and back, it is not news (`mailFactGoneKey`). */
+  removeEmails(slug: string, record_ids: readonly string[], removal?: MailRecordsRemoval): void;
   /** An email moved and was given a new id: its facts follow it. */
   rekeyEmail(slug: string, old_record_id: string, new_record_id: string): void;
   /** §5.3 — what a delete or a move whose hook failed left behind: one page of
@@ -190,6 +193,14 @@ export const mailFactCopyKey = (email: MailFactSourceEmail, envelope: MailFactEn
   }
   return hash.digest('hex');
 };
+
+/** D-348 — what an email that left its mailbox is known by when it comes back: its Message-ID, hashed. A restore or a
+ *  move back keeps it, where its id may not (IMAP gives it a new one) and its labels do not (Gmail's change as it is
+ *  read), so the copy key will not do. `null` without one: nothing then says the email back is the one that left. */
+export const mailFactGoneKey = (rfc_message_id: string | null | undefined): string | null =>
+  rfc_message_id === null || rfc_message_id === undefined || rfc_message_id === ''
+    ? null
+    : createHash('sha256').update('mail-fact-gone\u0000').update(rfc_message_id).digest('hex');
 
 /** Emails a sweep looks at per page. */
 export const MAIL_FACT_SWEEP_PAGE = 500;
@@ -568,6 +579,49 @@ const thingOf = (
   updated_at,
 });
 
+/** D-348 §8 slice 2 — the event one email made on its thing when it came, rebuilt from the thing's facts as they
+ *  are now, by the replay's rule below (`fold`): the thing as the emails before it had it, then with this email's
+ *  facts. `null` when the email is not among them, or told the thing nothing new, so that no event came of it then
+ *  either. Path 1's rehearsal is made of these: whether a trigger would start on each past fact. Its `origin` is
+ *  left out, as the live event's is. */
+export const pastMailFactEvent = (
+  spec: MailFactTypeSpec,
+  thing: MailFactThing,
+  facts: readonly StoredMailFact[],
+  email: MailFactEmailRef,
+): WarehouseEvent | null => {
+  const ofEmail = (fact: StoredMailFact): boolean =>
+    fact.email.slug === email.slug && fact.email.record_id === email.record_id;
+  const mine = facts.filter(ofEmail);
+  if (mine.length === 0) return null;
+  const first = mine.reduce((a, b) => (b.created_at < a.created_at ? b : a));
+  // The fold's own order (`thing-fold.ts`): the email's date, then the order mail was first read in, then when
+  // the fact was made.
+  const before = (fact: StoredMailFact): boolean => fact.email_at < first.email_at
+    || (fact.email_at === first.email_at && ((fact.arrival ?? 0) < (first.arrival ?? 0)
+      || ((fact.arrival ?? 0) === (first.arrival ?? 0) && fact.created_at < first.created_at)));
+  const earlier = facts.filter((fact) => !ofEmail(fact) && before(fact));
+  const was = earlier.length === 0 ? null : foldThing(spec, earlier);
+  const now = foldThing(spec, [...earlier, ...mine]);
+  const change = diffThing(spec, was, now, new Set(mine.map((fact) => fact.fact_id)));
+  if (change === null) return null;
+  const cause = [...mine].sort((a, b) => b.position - a.position)[0]!;
+  const told = thingOf(thing.thing_id, spec, [...earlier, ...mine], now, thing.created_at, thing.updated_at);
+  return {
+    platform: MAIL_FACT_EVENT_PLATFORM,
+    slug: spec.id,
+    entity_type: MAIL_FACT_EVENT_ENTITY_TYPE,
+    event_kind: change.kind,
+    record_id: thing.thing_id,
+    at: cause.email_at,
+    record: { ...mailFactTriggerRecord(told, cause) },
+    ...(was !== null
+      ? { prev: thingRecord(thingOf(thing.thing_id, spec, earlier, was, thing.created_at, thing.updated_at)) }
+      : {}),
+    changed_fields: [...change.changed_fields],
+  };
+};
+
 export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter => {
   const { store } = deps;
   const isSecurityNotice = deps.isSecurityNotice ?? looksLikeSecurityNotice;
@@ -888,7 +942,13 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
       ? store.emailCopyOf(input.ref.slug, copyKey, input.ref.record_id)
       : null;
     const copy = original !== null;
-    const news = !copy && (input.may_trigger || ledger?.news === true);
+    // D-348 — the email back after it left the mailbox (restored from the
+    // trash, moved back): read here before, its news was told then, so its
+    // facts come back silently. Its stamp goes with this reading; leaving
+    // again stamps it again.
+    const goneKey = input.force !== true && ledger?.fingerprint == null ? mailFactGoneKey(input.envelope?.rfc_message_id) : null;
+    const back = goneKey !== null && store.emailWasGone(input.ref.slug, goneKey);
+    const news = !copy && !back && (input.may_trigger || ledger?.news === true);
     // Health counts each email once per template revision (§6.2).
     const counted = new Set(ledger?.counted ?? []);
     const ledgerRead = (skipped: 'security_notice' | null, email_at: number) => {
@@ -1214,6 +1274,7 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
       }
 
       store.saveEmailLedger(ledgerRead(null, emailAt));
+      if (back && goneKey !== null) store.forgetEmailGone(input.ref.slug, goneKey);
       events.push(...placement.fold(at, input.origin));
     });
 
@@ -1383,10 +1444,28 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
     return { facts: placed, events: events.length };
   };
 
-  const removeEmails = (slug: string, record_ids: readonly string[]): void => {
+  const removeEmails = (slug: string, record_ids: readonly string[], removal?: MailRecordsRemoval): void => {
     if (record_ids.length === 0) return;
     const at = deps.now();
     const removed = store.transaction(() => {
+      // D-348 — an email that can come back (restored from the trash, moved
+      // back), read here, and with nothing left to tell, keeps a stamp after
+      // it and its facts go: back, it is not news. Not news not yet read, nor
+      // news a call to the AI holds: back, it is told then. Not an email with
+      // no facts, which starts nothing. Not the owner's purge (D-403: fetched
+      // again, it is `relisted`), and nothing without a Message-ID.
+      if (removal !== undefined && removal.purged !== true) {
+        for (const record_id of record_ids) {
+          const key = mailFactGoneKey(removal.message_ids?.[record_id]);
+          if (key === null) continue;
+          const email = { slug, record_id };
+          const ledger = store.getEmailLedger(email);
+          if (ledger === null || ledger.fingerprint === null || ledger.news) continue;
+          if (store.aiJobsForEmail(email).some((job) => job.may_trigger)) continue;
+          if (store.factRecordsForEmail(email).length === 0) continue;
+          store.recordEmailGone(slug, key, at);
+        }
+      }
       // Runs first: an email whose facts a re-read already dropped can still
       // hold the runs they started.
       store.deleteRunsForEmails(slug, record_ids);

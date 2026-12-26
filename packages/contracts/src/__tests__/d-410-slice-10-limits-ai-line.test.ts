@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AI_AUTOMATION_AI_LINE_WORDS, AI_AUTOMATION_LIMITS_WORDS, AI_AUTOMATION_START_LIMITS, aiAutomationAiLine,
   aiAutomationAiLineTyped, aiAutomationLimits, aiAutomationLimitsLoosened, aiAutomationLimitsRaisedWords,
-  aiAutomationLimitsStartWords, aiAutomationLimitsTyped, isAiAutomationLimits, parseDishAiAutomation,
+  aiAutomationLimitsStartWords, aiAutomationLimitsTyped, aiAutomationSentLine, isAiAutomationLimits, parseDishAiAutomation,
   type DishAiAutomation,
 } from '../index.js';
 
@@ -96,8 +96,8 @@ describe('D-410 slice 10, part 4 — what keeping a typed AI line sets (§5; rul
   const off: Pick<DishAiAutomation, 'voice'> = { voice: { speaks_for: 'owner', ai_line: '' } };
 
   it('the line its replies carry already changes nothing', () => {
-    expect(aiAutomationAiLineTyped(recued, 'Written by our AI assistant.')).toBeNull();
-    expect(aiAutomationAiLineTyped(recued, '  Written by our AI assistant.  ')).toBeNull();
+    expect(aiAutomationAiLineTyped(recued, 'Written by an AI assistant.')).toBeNull();
+    expect(aiAutomationAiLineTyped(recued, '  Written by an AI assistant.  ')).toBeNull();
     expect(aiAutomationAiLineTyped(own, 'Sent by Ana\'s AI assistant.')).toBeNull();
     expect(aiAutomationAiLineTyped(off, '   ')).toBeNull();
     expect(aiAutomationAiLineTyped({ voice: { speaks_for: 'owner' } }, 'Written by my AI assistant.')).toBeNull();
@@ -109,10 +109,10 @@ describe('D-410 slice 10, part 4 — what keeping a typed AI line sets (§5; rul
 
   it('the owner\'s own words are theirs, trimmed; Recued\'s typed in their place go back to Recued\'s', () => {
     expect(aiAutomationAiLineTyped(recued, ' Sent by Ana\'s AI assistant. ')).toBe('Sent by Ana\'s AI assistant.');
-    expect(aiAutomationAiLineTyped(own, 'Written by our AI assistant.')).toBeUndefined();
+    expect(aiAutomationAiLineTyped(own, 'Written by an AI assistant.')).toBeUndefined();
     expect(aiAutomationAiLineTyped(off, 'Written by my AI assistant.')).toBeUndefined();
     // Recued's words in the other voice are the owner's own here.
-    expect(aiAutomationAiLineTyped(off, 'Written by our AI assistant.')).toBe('Written by our AI assistant.');
+    expect(aiAutomationAiLineTyped(off, 'Written by an AI assistant.')).toBe('Written by an AI assistant.');
     expect(aiAutomationAiLineTyped(off, 'An AI wrote this.')).toBe('An AI wrote this.');
   });
 
@@ -121,6 +121,14 @@ describe('D-410 slice 10, part 4 — what keeping a typed AI line sets (§5; rul
     expect(aiAutomationAiLineTyped(own, ' ')).toBe('');
     // What it sets is the line its replies carry.
     expect(aiAutomationAiLine({ voice: { speaks_for: 'business', ai_line: '' } })).toBeUndefined();
+  });
+
+  it('2026-12-24 — an email Recued words itself does not say an AI wrote it; the owner\'s own line, or none, is as in its replies', () => {
+    expect(aiAutomationSentLine(recued)).toBe('Sent by an AI assistant.');
+    expect(aiAutomationSentLine({ voice: { speaks_for: 'owner' } })).toBe('Sent by my AI assistant.');
+    expect(aiAutomationSentLine(own)).toBe('Sent by Ana\'s AI assistant.');
+    expect(aiAutomationSentLine({ voice: { speaks_for: 'business', ai_line: '  Mine.  ' } })).toBe('Mine.');
+    expect(aiAutomationSentLine(off)).toBeUndefined();
   });
 
   it('turning it off says the EU requires it', () => {

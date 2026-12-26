@@ -27,7 +27,13 @@
  *  route around, it is what makes this seam cover every way a recipe can LEAVE —
  *  including the two uninstall paths (`pack-uninstall-handler` and the bulk-pack
  *  engine's `markUninstalled`) and whichever is added next. A grant naming a
- *  recipe that is not installed refers to nothing.
+ *  recipe this server no longer has refers to nothing.
+ *
+ *  ⛔ A RECIPE THAT COMES WITH RECUED DOES NOT LEAVE WITH ITS PACK: its saved copy
+ *  goes and the shipped one is there again, so its switch stays as it is
+ *  ({@link onOnceItsPackGoes}). Until 2026-12-23 a removal wrote it back to its
+ *  author's word, which turned on for the owner's AI what "Read only" had off, and
+ *  what the owner had turned off themselves.
  *
  *  ## No marker, and the reason is better than a marker
  *
@@ -39,21 +45,27 @@
  *  ⇒ Pinned by test rather than hidden behind a flag — a marker would have made
  *  the property invisible instead of true. */
 
+import { isDeepStrictEqual } from 'node:util';
+
 import { isRecipeChatExposed } from '@recued/recipes';
-import type {
-  IngredientManifest,
-  InstallAccessTier,
-  OperationRiskTier,
-  RecipeDefinition,
+import type { InstallAccessTier, OwnerPackLevel, OwnerRecipeSwitch, RecipeDefinition } from '@recued/contracts';
+import {
+  INSTALL_ACCESS_TIERS,
+  installAccessCovers,
+  installAccessFor,
+  isKeyAuthorityContract,
+  isRecipeGrantEntry,
+  OWNER_CONTRACT_ID,
+  recipeGrantEntry,
 } from '@recued/contracts';
-import { recipeGrantEntry } from '@recued/contracts';
 
-import { recipeTopRisk } from './pack-install-preview.js';
+import { recipeTopRisk, type RecipeRiskLookups } from './pack-install-preview.js';
 
-import type { ContractGrantEntryStore } from './storage/contract-grant-entry-store.js';
+import type { ContractDefinitionStore } from './storage/contract-definition-store.js';
+import { createContractGrantEntryStore, packsSharing, type ContractGrantEntryStore, type GrantEntryRow } from './storage/contract-grant-entry-store.js';
+import type { ContractStore } from './storage/contract-store.js';
 import { recipeGrantKeyFor } from './recipe-grant-identity.js';
 import type { RecipeStore } from './recipe-store.js';
-import { isRecipeGrantEntry, OWNER_CONTRACT_ID } from '@recued/contracts';
 
 export interface RecipeGrantSeedDeps {
   store: RecipeStore;
@@ -66,15 +78,11 @@ export interface RecipeGrantSeedDeps {
 export const syncRecipeGrant = (
   deps: RecipeGrantSeedDeps,
   recipe_id: string,
-  /** ⛔⛔ `from_mutation` DISTINGUISHES A CALLER, NOT A STATE, AND WITHOUT IT THE
-   *  CORPUS SCAN REWRITES EVERY BUNDLED ROW ON EVERY BOOT.
-   *
-   *  "No stored row but the recipe still resolves" means two different things
-   *  depending on who is asking. From the MUTATION HOOK it means a DB row was
-   *  just removed and the bundled body resurfaced — the pack-era grant is stale
-   *  and must be overwritten. From the CORPUS SCAN it means an ordinary bundled
-   *  recipe that never had a row, and overwriting there clobbers the owner's
-   *  revoke on every restart.
+  /** ⛔⛔ `from_mutation` DISTINGUISHES A CALLER, NOT A STATE. "No stored row but the
+   *  recipe still resolves" means two different things depending on who is asking.
+   *  From the MUTATION HOOK it means a saved copy was just removed and the bundled
+   *  body resurfaced. From the CORPUS SCAN it means an ordinary bundled recipe that
+   *  never had a row, and there is nothing to do but give it a switch if it has none.
    *
    *  Measured before this existed: a real boot re-wrote all 2,264 rows, twice,
    *  in 1.7s then 3.4s — the pass was not idempotent at all, and every owner
@@ -88,13 +96,44 @@ export const syncRecipeGrant = (
   // `store.get` falls back to the BUNDLED definition when the SQLite row is
   // gone, so a pack-installed recipe that shadowed a bundled one still resolves
   // after uninstall — and keying the purge on `get` took the keep branch and
-  // left the pack-era grant live over a different body. Codex review finding 3.
+  // left another publisher's grant live beside the shipped recipe's. Codex review
+  // finding 3.
   const storedRow = typeof deps.store.getStored === 'function'
     ? deps.store.getStored(recipe_id)
     : null;
   const bundledOnly = storedRow === null && recipe !== null;
 
-  if (recipe === null || bundledOnly) {
+  const switches = () => switchesOf(recipe_id, deps.grants.listForContract(OWNER_CONTRACT_ID));
+
+  // A recipe that still resolves from the BUNDLE is not gone — it reverted to the
+  // shipped body.
+  if (bundledOnly) {
+    const key = recipeGrantKeyFor(deps.store, recipe_id, recipe);
+    if (key === undefined) return 'no_identity';
+    if (opts?.from_mutation !== true) {
+      // Corpus scan over an ordinary bundled recipe: insert-if-absent, like every
+      // other seed. ⛔⛔⛔ AND NO SWEEP OF ITS OTHER ADDRESSES: it once ran here too and
+      // CLEARED the row it was about to re-add, so every boot wiped the owner's revoke
+      // of a bundled recipe and reseeded the author default. Measured on the real
+      // corpus: 2,264 rows rewritten on pass 1 AND pass 2, i.e. not idempotent at all.
+      return deps.grants.setIfAbsent(OWNER_CONTRACT_ID, key, offeredToAIs(recipe), deps.now())
+        ? 'seeded'
+        : 'kept';
+    }
+    // Its saved copy was just removed. Its own switch stays; that of a copy another
+    // publisher had in its place goes, and what it had off is off here, for the reason
+    // it was.
+    const standing = switches();
+    const on = onOnceItsPackGoes(standing, recipe);
+    for (const { entry_key } of standing) if (entry_key !== key) deps.grants.clear(OWNER_CONTRACT_ID, entry_key);
+    const own = standing.find(({ entry_key }) => entry_key === key);
+    if (own?.granted === on) return 'kept';
+    const why = (own ?? standing.find(({ granted }) => !granted))?.decided_by;
+    deps.grants.set(OWNER_CONTRACT_ID, key, on, deps.now(), undefined, why);
+    return 'seeded';
+  }
+
+  if (recipe === null) {
     // ── D14 — THE SUBJECT IS GONE, SO THE GRANT REFERS TO NOTHING ──────────
     //
     // ⛔⛔ PURGE BY SUBJECT, NOT BY A RECONSTRUCTED ADDRESS. The hook fires
@@ -107,52 +146,9 @@ export const syncRecipeGrant = (
     // ⚠ Scanning also fixes a case the key never could: a recipe re-saved under
     // a DIFFERENT publisher leaves a stale row at the old address, and only a
     // subject-keyed sweep can see it.
-    //
-    // The suffix match is exact — a `recipe_id` cannot contain `/`, the same
-    // property `grantingRecipeEntry` relies on for `allowed_tools`.
-    //
-    // ⛔⛔⛔ THE SWEEP RUNS ONLY WHEN THE RECIPE IS ACTUALLY GONE. It used to run
-    // for the bundled case too, and that CLEARED the row it was about to re-add
-    // — so every boot wiped the owner's revoke of a bundled recipe and reseeded
-    // the author default. Measured on the real corpus: 2,264 rows rewritten on
-    // pass 1 AND pass 2, i.e. not idempotent at all. Two correct-looking pieces
-    // (purge-by-subject, then re-seed) composed into a lie.
-    const purgeStaleAddresses = (): boolean => {
-      const suffix = `/${recipe_id}`;
-      let removed = false;
-      for (const entry of deps.grants.listForContract(OWNER_CONTRACT_ID)) {
-        if (!isRecipeGrantEntry(entry.entry_key) || !entry.entry_key.endsWith(suffix)) continue;
-        deps.grants.clear(OWNER_CONTRACT_ID, entry.entry_key);
-        removed = true;
-      }
-      return removed;
-    };
-
-    // A recipe that still resolves from the BUNDLE is not gone — it reverted to
-    // the shipped body.
-    if (bundledOnly && recipe !== null) {
-      const key = recipeGrantKeyFor(deps.store, recipe_id, recipe);
-      if (key === undefined) return 'no_identity';
-      const exposed = isRecipeChatExposed(recipe, { user_authored: false });
-      if (opts?.from_mutation !== true) {
-        // Corpus scan over an ordinary bundled recipe: insert-if-absent, like
-        // every other seed. An overwrite here reopens the owner's revoke on
-        // every boot.
-        return deps.grants.setIfAbsent(OWNER_CONTRACT_ID, key, exposed, deps.now())
-          ? 'seeded'
-          : 'kept';
-      }
-      // A DB row was just deleted and the bundled body resurfaced. Drop any
-      // stale address first (the pack may have used a different publisher), then
-      // write the shipped body's default — which is what makes an uninstall land
-      // where a never-installed server sits.
-      purgeStaleAddresses();
-      deps.grants.set(OWNER_CONTRACT_ID, key, exposed, deps.now());
-      return 'seeded';
-    }
-    // Genuinely gone: no stored row and nothing resolves. The grant refers to
-    // nothing, so every address for this subject goes.
-    return purgeStaleAddresses() ? 'purged' : 'no_identity';
+    const stale = switches();
+    for (const { entry_key } of stale) deps.grants.clear(OWNER_CONTRACT_ID, entry_key);
+    return stale.length > 0 ? 'purged' : 'no_identity';
   }
 
   const key = recipeGrantKeyFor(deps.store, recipe_id, recipe);
@@ -166,12 +162,8 @@ export const syncRecipeGrant = (
   // linger. Failure it prevents: R is granted under A, re-saved under B, the B
   // identity is revoked, R is saved under A again, and the stale `true`
   // reattaches with no owner decision. Codex review finding 5.
-  for (const entry of deps.grants.listForContract(OWNER_CONTRACT_ID)) {
-    if (entry.entry_key === key) continue;
-    if (!isRecipeGrantEntry(entry.entry_key)) continue;
-    if (!entry.entry_key.endsWith(`/${recipe_id}`)) continue;
-    deps.grants.clear(OWNER_CONTRACT_ID, entry.entry_key);
-  }
+  const others = switches().filter(({ entry_key }) => entry_key !== key);
+  for (const { entry_key } of others) deps.grants.clear(OWNER_CONTRACT_ID, entry_key);
 
   // INSERT-IF-ABSENT, in ONE statement. A `get`-then-`set` pair is not atomic
   // across PROCESSES — the two boot paths share a WAL database — and the losing
@@ -186,13 +178,29 @@ export const syncRecipeGrant = (
   // prevent. `'inline'` is the authoring source; a bundled recipe has no stored
   // row at all, which is correctly NOT owner-authored rather than a lookup miss.
   const user_authored = stored?.source === 'inline';
+  // ⛔ WHAT WAS OFF AT THE OTHER ADDRESS STAYS OFF (D-182, amended 2026-12-23), as when a pack goes. An update from the
+  // marketplace over the owner's own recipe turned on for their AI what they had off. Once the owner makes a recipe their
+  // own, only what they turned off by hand counts, not its author's word: what they write is on.
+  const off = others.find(({ granted, decided_by }) => !granted && (decided_by === 'hand' || !user_authored));
   const wrote = deps.grants.setIfAbsent(
     OWNER_CONTRACT_ID,
     key,
-    isRecipeChatExposed(recipe, { user_authored }),
+    off === undefined && isRecipeChatExposed(recipe, { user_authored }),
     deps.now(),
+    off?.decided_by,
   );
   return wrote ? 'seeded' : 'kept';
+};
+
+/** Give a copy of one of the owner's recipes the switch theirs has, BEFORE it is saved: the hook would have it on for their AI,
+ *  as anything they write, where they had theirs off. */
+export const copyRecipeSwitch = (
+  { grants, now }: Pick<RecipeGrantSeedDeps, 'grants' | 'now'>,
+  own: { readonly publisher_id: string; readonly recipe_id: string },
+  copy_id: string,
+): void => {
+  const row = grants.getRow(OWNER_CONTRACT_ID, recipeGrantEntry(own.publisher_id, own.recipe_id));
+  if (row !== undefined) grants.setIfAbsent(OWNER_CONTRACT_ID, recipeGrantEntry(own.publisher_id, copy_id), row.granted, now(), row.decided_by);
 };
 
 /** Walk every recipe the server already holds and seed what has no row.
@@ -222,67 +230,269 @@ export const installRecipeGrantSeed = (deps: RecipeGrantSeedDeps): number => {
 };
 
 // ════════════════════════════════════════════════════════════════
-// D-247 D15.1 — the install's chosen ACCESS CEILING
+// D-247 D15.1 — the Access level an install picks for the owner's own AI
 // ════════════════════════════════════════════════════════════════
 
-/** Does `access` cover a recipe whose closure tops out at `risk`?
+export interface PackRecipe {
+  readonly recipe_id: string;
+  readonly publisher_id: string;
+  readonly recipe: RecipeDefinition;
+}
+
+/** A pack as this server keeps it: the name it is installed under, which a switch remembers its level by, and every name
+ *  its recipes may be saved under. Both are its slug, and a Records pack is installed under its own catalog. */
+export interface InstalledAs {
+  readonly name: string;
+  readonly filedUnder: readonly string[];
+}
+
+// Pack content, so `user_authored` is false — the same call the mutation hook makes.
+const offeredToAIs = (recipe: RecipeDefinition): boolean => isRecipeChatExposed(recipe, { user_authored: false });
+
+type ListedSwitch = ReturnType<ContractGrantEntryStore['listForContract']>[number];
+
+/** A recipe's switches on the owner's own contract: one, or one for each publisher it was saved under. The match is exact:
+ *  a `recipe_id` cannot contain `/`, the same property `grantingRecipeEntry` relies on for `allowed_tools`. */
+const switchesOf = (recipe_id: string, listed: readonly ListedSwitch[]): readonly ListedSwitch[] =>
+  listed.filter(({ entry_key }) => isRecipeGrantEntry(entry_key) && entry_key.endsWith(`/${recipe_id}`));
+
+/** D-247 D14, amended 2026-12-23 — whether the owner's own AI has a recipe that comes with Recued once its saved copy goes
+ *  with its pack, by the owner's switches as they stand before that.
  *
- *  `read` covers read; `write` covers read + write; `all` covers everything.
- *  ⛔ `null` (underivable closure) is NOT covered by anything below `all`: we
- *  cannot say what it reaches, and "unknown" must not resolve to "safe". The
- *  owner can still grant it afterwards from Contracts, where the decision is
- *  taken with the recipe in front of them. */
-export const accessCoversRisk = (
-  access: InstallAccessTier,
-  risk: OperationRiskTier | null,
-): boolean => {
-  if (access === 'all') return true;
-  if (risk === null) return false;
-  if (access === 'write') return risk === 'read' || risk === 'write';
-  return risk === 'read';
+ *  ⛔ WHAT IS OFF STAYS OFF, whoever turned it off, and whoever published the copy that goes: removing a pack gives the
+ *  owner's AI nothing it did not have.
+ *
+ *  What is on stays on where the shipped copy's author offers it to AIs. That copy can be an older one that they do not.
+ *  There only what the owner turned on by hand stays on: a level turns on only what the author offers, and a switch that
+ *  says nothing is their word on the copy that goes. */
+export const onOnceItsPackGoes = (listed: readonly ListedSwitch[], shipped: RecipeDefinition): boolean => {
+  const standing = switchesOf(shipped.recipe_id, listed), author = shipped.metadata?.author;
+  const itsOwn = ({ entry_key }: ListedSwitch): boolean => !!author && entry_key === recipeGrantEntry(author, shipped.recipe_id);
+  return offeredToAIs(shipped)
+    ? standing.every(({ granted }) => granted)
+    : standing.some((row) => row.granted && row.decided_by === 'hand' && itsOwn(row));
 };
 
-/** D-247 D15.1 — write each pack recipe's grant row with the owner's chosen
- *  ceiling applied, BEFORE the recipes are saved.
+const levelCovers = (level: OwnerPackLevel, recipe: RecipeDefinition, lookups: RecipeRiskLookups): boolean =>
+  level !== 'none' && installAccessCovers(level, recipeTopRisk(recipe, lookups));
+
+/** Whether an install at this level turns a pack's recipe on for an AI: its author offers it to them, and the level
+ *  covers what it may do. The install sheet lists the same ones (`buildPackInstallPreview`, `recipeOnAfterInstall`). */
+const turnedOnByInstall = ({ recipe }: PackRecipe, level: OwnerPackLevel, lookups: RecipeRiskLookups): boolean =>
+  offeredToAIs(recipe) && levelCovers(level, recipe, lookups);
+
+/** D-247 D15.1 — write the switch of each pack recipe that has none yet, at the owner's
+ *  chosen level, BEFORE the recipes are saved.
  *
  *  ⛔⛔ THE ORDERING IS THE MECHANISM, AND IT IS WHY THIS EXISTS AT ALL. The
  *  ordinary seed rides `RecipeStore`'s mutation hook, which knows only a
  *  `recipe_id` — the install dialog's answer is nowhere in scope there, so a pack
- *  recipe would be seeded on `chat_exposed` ALONE and the owner's "Read only"
- *  would mean nothing. Writing here, first, and letting the hook's
- *  INSERT-IF-ABSENT no-op afterwards, is what carries the answer across without
- *  threading ambient install state through the store.
+ *  recipe would be on from its author's word ALONE from the moment it is saved.
+ *  Writing here, first, and letting the hook's INSERT-IF-ABSENT no-op afterwards,
+ *  is what carries the answer across without threading ambient install state
+ *  through the store.
  *
  *  ⚠ The hook is still the general seam and still covers every other producer.
  *  This is the one path that has an extra fact to contribute.
  *
- *  ⛔ Insert-if-absent HERE TOO. A reinstall over a recipe the owner revoked must
- *  not reopen it — D14's "an owner's revoke survives every update" does not stop
- *  applying because the install had an opinion. */
+ *  ⛔ Insert-if-absent HERE TOO: a recipe the owner turned off stays off. A switch that
+ *  is there already is `followPackLevel`'s, once the recipes are saved. */
 export const seedPackRecipeGrants = (
-  deps: RecipeGrantSeedDeps & {
-    readonly getManifest?: (slug: string) => IngredientManifest | undefined;
-  },
-  recipes: ReadonlyArray<{
-    readonly recipe_id: string;
-    readonly publisher_id: string;
-    readonly recipe: RecipeDefinition;
-  }>,
-  access: InstallAccessTier,
+  deps: RecipeGrantSeedDeps & RecipeRiskLookups,
+  pack: InstalledAs,
+  recipes: ReadonlyArray<PackRecipe>,
+  level: OwnerPackLevel,
 ): number => {
   let seeded = 0;
-  const getManifest = deps.getManifest ?? (() => undefined);
   for (const entry of recipes) {
-    // Pack content, so `user_authored` is false — the same call the hook makes.
-    const exposed = isRecipeChatExposed(entry.recipe, { user_authored: false });
-    const withinCeiling = accessCoversRisk(access, recipeTopRisk(entry.recipe, getManifest));
     const wrote = deps.grants.setIfAbsent(
       OWNER_CONTRACT_ID,
       recipeGrantEntry(entry.publisher_id, entry.recipe_id),
-      exposed && withinCeiling,
+      turnedOnByInstall(entry, level, deps),
       deps.now(),
+      { [pack.name]: level },
     );
     if (wrote) seeded += 1;
   }
   return seeded;
+};
+
+/** One of the owner's own recipe switches as an install of a pack finds it, with the levels it remembers. */
+export interface OwnerSwitchBefore extends OwnerRecipeSwitch {
+  /** What was picked for this pack at its last install. */
+  readonly level?: OwnerPackLevel;
+  /** What was picked for each other pack they have that includes the recipe. */
+  readonly others: Readonly<Record<string, OwnerPackLevel>>;
+}
+
+/** The owner's own switches for a pack's recipes, by recipe id, and why an install of the pack leaves one as it is, where
+ *  it does.
+ *
+ *  ⛔ READ THEM BEFORE THE RECIPES ARE SAVED: a save moves the date an old switch is told by, and the pack it is filed
+ *  under.
+ *
+ *  A switch says what decided it (`decided_by`). One from before 2026-12-23 does not, and follows the level only where it
+ *  is the server's own writing: an install wrote it at the moment it saved the recipe, or it is a recipe that comes with
+ *  Recued and stands as its author had it, which is what the server writes when it starts. Any other was changed by
+ *  someone, so it stays.
+ *
+ *  ⛔ ONE RECIPE CAN COME IN SEVERAL PACKS AND HAS ONE SWITCH, so it stays on while the level picked for another pack
+ *  they have covers it. A pack from before 2026-12-23 has no level to go by: what it has on stays on. */
+export const ownerSwitchesBefore = (
+  deps: Pick<RecipeGrantSeedDeps, 'store' | 'grants'> & RecipeRiskLookups & { readonly isInstalled: (name: string) => boolean },
+  pack: InstalledAs,
+  recipes: ReadonlyArray<PackRecipe>,
+): ReadonlyMap<string, OwnerSwitchBefore> => {
+  const out = new Map<string, OwnerSwitchBefore>();
+  for (const { recipe_id, publisher_id, recipe } of recipes) {
+    const row = deps.grants.getRow(OWNER_CONTRACT_ID, recipeGrantEntry(publisher_id, recipe_id));
+    if (row === undefined) continue;
+    const { granted: on, set_at, decided_by } = row;
+    const levels: Readonly<Record<string, OwnerPackLevel>> = typeof decided_by === 'object' ? decided_by : {};
+    const others = Object.fromEntries(Object.entries(levels)
+      .filter(([name]) => !pack.filedUnder.includes(name) && deps.isInstalled(name)));
+    const saved = deps.store.getStored(recipe_id);
+    const writtenByTheServer = (): boolean => {
+      if (saved !== null && saved.installed_at === set_at) return true;
+      const shipped = deps.store.getBundled(recipe_id) === null ? null : deps.store.get(recipe_id);
+      return shipped !== null && on === offeredToAIs(shipped);
+    };
+    const anotherPackHasItOn = (): boolean => {
+      const from = saved?.pack_slug ?? null;
+      return (from !== null && !pack.filedUnder.includes(from) && levels[from] === undefined)
+        || Object.values(others).some((level) => levelCovers(level, recipe, deps));
+    };
+    const stays = decided_by === 'hand' || (decided_by === undefined && !writtenByTheServer())
+      ? 'set' as const
+      : on && anotherPackHasItOn() ? 'other_pack' as const : undefined;
+    const level = pack.filedUnder.map((name) => levels[name]).find((picked) => picked !== undefined);
+    out.set(recipe_id, { on, others, ...(stays === undefined ? {} : { stays }), ...(level === undefined ? {} : { level }) });
+  }
+  return out;
+};
+
+/** D-247 D15.1 — the owner's own AI follows the level picked for a pack, once its recipes are saved: each recipe its
+ *  author offers to AIs is on when the level covers what it may do, and off when it does not.
+ *
+ *  ⛔ UNTIL 2026-12-23 THE LEVEL DECIDED NOTHING FOR A PACK THAT COMES WITH RECUED. The server writes a switch for every
+ *  recipe it ships when it starts, from the author's word alone, and an install only filled in what was missing. So
+ *  CSV Toolkit at "Read only" left on all ten of its recipes that change a file, under a sheet that said "for you, it
+ *  decides which of this Pack's workflows you can use".
+ *
+ *  ⛔ WHAT THE OWNER SET BY HAND STAYS (D14), AND SO DOES WHAT ANOTHER PACK HAS ON, and the sheet says which those are
+ *  (`owner_switch`).
+ *
+ *  `picked` undefined is an update nobody picked a level for (a pack another one brought up to date): the pack keeps the
+ *  level of its last install, read against each recipe as it is now. Where that is not known, a switch that is there
+ *  stays as it is, and a recipe new to this server starts at "Read only". */
+export const followPackLevel = (
+  deps: Pick<RecipeGrantSeedDeps, 'grants' | 'now'> & RecipeRiskLookups,
+  pack: InstalledAs,
+  recipes: ReadonlyArray<PackRecipe>,
+  before: ReadonlyMap<string, OwnerSwitchBefore>,
+  picked: OwnerPackLevel | undefined,
+): void => {
+  const kept = levelAtLastInstall(before);
+  for (const entry of recipes) {
+    const was = before.get(entry.recipe_id);
+    const level = picked ?? kept ?? (was === undefined ? 'read' : undefined);
+    if (level === undefined || was?.stays === 'set' || !offeredToAIs(entry.recipe)) continue;
+    const key = recipeGrantEntry(entry.publisher_id, entry.recipe_id);
+    const on = was?.stays === 'other_pack' || turnedOnByInstall(entry, level, deps);
+    const decided_by = { ...was?.others, [pack.name]: level };
+    const row = deps.grants.getRow(OWNER_CONTRACT_ID, key);
+    if (row?.granted === on && isDeepStrictEqual(row.decided_by, decided_by)) continue;
+    deps.grants.set(OWNER_CONTRACT_ID, key, on, deps.now(), undefined, decided_by);
+  }
+};
+
+/** The level picked at the pack's last install, as its switches remember it. Each install writes the same one on all of
+ *  them; should they ever differ, the lowest, which gives out the least. */
+const levelAtLastInstall = (switches: ReadonlyMap<string, OwnerSwitchBefore>): OwnerPackLevel | undefined => {
+  const levels = new Set([...switches.values()].map(({ level }) => level));
+  return (['none', ...INSTALL_ACCESS_TIERS] as const).find((level) => levels.has(level));
+};
+
+/** D-247 D15.1 — the level an installed pack's recipes are at, where its actions cannot tell (`currentPackAccess`): where
+ *  an update's choice starts. Starting every update at "Read only" would take away what the owner's AI uses today, on
+ *  nobody's word.
+ *
+ *  What its last install picked, where its switches remember it. Else, for a pack whose level decides nothing but its
+ *  recipes (`onlyRecipes`), the lowest level that covers every one that is on now: for the apps it is shared with, or,
+ *  shared with nobody, for the owner, leaving out what stays on whatever is picked. A pack with actions of its own is
+ *  never raised by its recipes: that would give out actions nobody picked.
+ *
+ *  ⛔ `includes` ARE THE RECIPES ITS MANIFEST NAMES, for the ones another pack saved: a starter pack can have all of its
+ *  own under the packs it brought in, and none under itself. */
+export const currentPackRecipeAccess = (
+  deps: { readonly store: RecipeStore; readonly contractStore: ContractStore; readonly isInstalled: (name: string) => boolean } & RecipeRiskLookups,
+  pack: InstalledAs & { readonly includes: readonly string[]; readonly onlyRecipes: boolean },
+): InstallAccessTier | undefined => {
+  const ids = new Set([...pack.filedUnder.flatMap((name) => deps.store.listForPack(name)), ...pack.includes]);
+  const recipes = [...ids].flatMap((recipe_id): PackRecipe[] => {
+    const recipe = deps.store.get(recipe_id);
+    const publisher_id = deps.store.getStored(recipe_id)?.publisher_id;
+    return recipe === null || publisher_id === undefined || !offeredToAIs(recipe) ? [] : [{ recipe_id, publisher_id, recipe }];
+  });
+  if (recipes.length === 0) return undefined;
+  const switches = ownerSwitchesBefore({ ...deps, grants: createContractGrantEntryStore(deps.contractStore) }, pack, recipes);
+  const picked = levelAtLastInstall(switches);
+  if (picked !== undefined && picked !== 'none') return picked;
+  if (!pack.onlyRecipes) return undefined;
+  const shared = new Set(deps.contractStore.scan('contract_grant', []).flatMap(({ segments: [contract_id, entry_key], value }) => {
+    const row = value as Partial<GrantEntryRow> | null;
+    return contract_id !== OWNER_CONTRACT_ID && row?.granted === true && packsSharing(row).some((name) => pack.filedUnder.includes(name))
+      ? [entry_key]
+      : [];
+  }));
+  const on = recipes.filter(({ recipe_id, publisher_id }) => {
+    if (shared.size > 0) return shared.has(recipeGrantEntry(publisher_id, recipe_id));
+    const now = switches.get(recipe_id);
+    return now?.on === true && now.stays === undefined;
+  });
+  return INSTALL_ACCESS_TIERS[Math.max(0, ...on.map(({ recipe }) =>
+    INSTALL_ACCESS_TIERS.indexOf(installAccessFor(recipeTopRisk(recipe, deps)))))];
+};
+
+/** The same recipes, turned on for each app a pack is shared with.
+ *
+ *  An app's key reads a recipe's own switch (`recipe.<publisher>/<recipe>`, D-327), and an install wrote only the name a
+ *  seller's customer reads. So a pack shared with every app brought its actions and none of its recipes, while its sheet
+ *  said they may do both (until 2026-12-23).
+ *
+ *  ⛔ `check` is the one a switch turned on by hand goes through (`checkAgreementKeyGrant`): what one call may cost, and a
+ *  recipe that works on the owner's records without first refusing whoever has no contract (D-221 §3.3). What it refuses
+ *  stays off, and without it nothing is turned on.
+ *  ⛔ A switch the owner set by hand stays as they set it (`setForSourcePack`), and the rows go with the last pack that
+ *  shares them (`clearForSourcePack`), so an install writes them again each time.
+ *
+ *  Returns what stayed off, and why. */
+export const turnOnPackRecipesForApps = (
+  deps: {
+    readonly grants: Pick<ContractGrantEntryStore, 'setForSourcePack'>;
+    readonly check: ((contract_id: string, entry_key: string) => void) | undefined;
+    readonly now: () => number;
+  } & RecipeRiskLookups,
+  contracts: ReturnType<ContractDefinitionStore['list']>,
+  recipes: ReadonlyArray<PackRecipe>,
+  access: InstallAccessTier,
+  sourcePack: string,
+): ReadonlyArray<{ readonly recipe_id: string; readonly why: string }> => {
+  const apps = contracts.filter(isKeyAuthorityContract);
+  if (apps.length === 0) return [];
+  const refused: { recipe_id: string; why: string }[] = [];
+  for (const entry of recipes) {
+    if (!turnedOnByInstall(entry, access, deps)) continue;
+    const entry_key = recipeGrantEntry(entry.publisher_id, entry.recipe_id);
+    try {
+      if (deps.check === undefined) throw new Error('it could not be checked for an app');
+      // The recipe is what is checked, not the app: once for them all.
+      deps.check(apps[0]!.contract_id, entry_key);
+    } catch (error) {
+      refused.push({ recipe_id: entry.recipe_id, why: error instanceof Error ? error.message : String(error) });
+      continue;
+    }
+    for (const app of apps) deps.grants.setForSourcePack(app.contract_id, entry_key, true, deps.now(), sourcePack);
+  }
+  return refused;
 };

@@ -54,7 +54,6 @@
  *  independent (e.g. `recipe.list` works in a dbless harness even
  *  though `audit.export.*` is `not_configured`). */
 
-import { loadBundledPackManifests } from '../../bundled-pack-source.js';
 import type Database from 'better-sqlite3';
 import type { LaneStatus } from '@recued/contracts';
 import type { AuditLogStore, CheckpointStore, CommitStore } from '@recued/storage';
@@ -74,6 +73,7 @@ import type { PairingManager } from '../../pairing.js';
 import type { RecipeListHandlerDeps } from '../../recipe-list-handler.js';
 import type { RecipeStore } from '../../recipe-store.js';
 import type { StatusPageDeps } from '../../status-page.js';
+import type { PackOperationSource } from '../../pack-operation-source.js';
 import type { WorkEntityStore } from '../../storage/work-entity-store.js';
 import { workEntityTitle } from '../../work-entity-search.js';
 import { createWorkEntityResolver } from '../../work-entity-resolver.js';
@@ -87,10 +87,9 @@ export interface ComposeObservabilityRpcDepsInput {
   retryDishStore?: Pick<DishStore, 'get'>;
   /** In-memory approval store — required (always populated at boot). */
   approvalStore: ApprovalStore;
-  /** Override for the bundled pack directory, forwarded to the
-   *  `provably_read_only` projection's roster. Undefined uses the bundled
-   *  location, exactly as every other reader of that roster does. */
-  packDir?: string;
+  /** The packs this server ships and has installed: what `recipe.list` proves a
+   *  recipe only reads by, and tells its cost by (`serverPackOperations`). */
+  packOperations: PackOperationSource;
   /** D-121 broadcast bus — required (always populated at boot). */
   eventBus: EventBus;
   /** Epoch ms at server boot. Surfaces as the fallback `installed_at`
@@ -191,7 +190,7 @@ export const composeObservabilityRpcDeps = (
     recipeStore,
     retryDishStore,
     approvalStore,
-    packDir,
+    packOperations,
     eventBus,
     serverStartedAt,
     db,
@@ -218,22 +217,7 @@ export const composeObservabilityRpcDeps = (
     getLaneStatus,
   } = input;
 
-  const recipeListDeps: RecipeListHandlerDeps = {
-    store: recipeStore,
-    serverStartedAt,
-    /** ⛔ A THUNK, NOT A VALUE. Read per call so a pack installed since boot is
-     *  in the roster; the loader caches per unchanged tree, so re-reading is a
-     *  stat sweep rather than a re-parse. The roster is deliberately every
-     *  BUNDLED pack, not just the installed ones — a pack's recipes routinely
-     *  call ops from dependency packs, and an op that does not resolve makes
-     *  the read-only rule fail closed on a recipe that is genuinely fine. */
-    packRoster: () => loadBundledPackManifests(packDir).map((manifest) => ({
-      slug: manifest.slug,
-      publisher: manifest.publisher,
-      name: manifest.name,
-      manifest,
-    })),
-  };
+  const recipeListDeps: RecipeListHandlerDeps = { store: recipeStore, serverStartedAt, packOperations };
 
   const approvalDeps: ApprovalHandlerDeps = {
     store: approvalStore,

@@ -15,6 +15,7 @@ import { buildIdentityProbePayload } from '@recued/contracts';
 import { ed25519Sign } from '@recued/server/keys/index.js';
 import type { Ed25519Keypair } from '@recued/server/keys/index.js';
 
+import { createServerAddressSaves } from '../server-address-saves.js';
 import { serverMountIdentity } from '../../auth/server-url-change-guard.js';
 import {
   mountServerAddressPanel,
@@ -405,6 +406,50 @@ describe('Settings → Account & Servers — changing a server address', () => {
     expect(panel.statusText('p1')).toContain(NEW);
   });
 
+  it('reconciles a write that finishes while the reopened roster is still reading, without reloading', async () => {
+    const keypair = realKeypair();
+    const release = vi.fn();
+    const saves = createServerAddressSaves(() => release);
+    let finishWrite!: (value: string) => void;
+    const retarget = vi.fn(() => new Promise<string>(resolve => { finishWrite = resolve; }));
+    const load = async () => [profile(keypair)];
+    const onActiveAddressChanged = vi.fn(() => 'reloading' as const);
+    const options = {
+      document: makeDoc(), saves, connectedProfile: { id: 'p1', serverUrl: OLD },
+      activeProfileId: async () => 'p1', onActiveAddressChanged,
+      deps: {
+        tokenStore: { wrap: async () => { throw new Error('unused'); }, unwrap: async () => 'b' },
+        retarget, fetch: signingServer(keypair),
+      },
+    };
+    const first = mountServerAddressPanel({ ...options, host: makeEl('div') as never, listProfiles: load });
+    const saving = saveP1(first);
+    await vi.waitFor(() => expect(retarget).toHaveBeenCalledOnce());
+    first.dispose();
+    const host = makeEl('div');
+    let finishRead!: (profiles: WebclientServerProfile[]) => void;
+    const second = mountServerAddressPanel({
+      ...options, host: host as never,
+      listProfiles: () => new Promise(resolve => { finishRead = resolve; }),
+    });
+    const reading = second.refresh();
+    expect(second.hasInFlightWork()).toBe(true);
+    finishWrite(NEW);
+    await saving;
+    finishRead(await load());
+    await reading;
+    expect(release).toHaveBeenCalledOnce();
+    expect(second.hasInFlightWork()).toBe(false);
+    expect(second.rowState('p1')).toBe('saved');
+    expect(onActiveAddressChanged).not.toHaveBeenCalled();
+    second.clickEdit('p1');
+    expect(findIn(host, SERVER_ADDRESS_INPUT_ATTR)?.value).toBe(NEW);
+    second.clickCancel('p1');
+    const codes = walk(host).filter(node => node.tagName === 'CODE');
+    expect(codes.map(node => node.textContent)).toEqual([OLD, NEW]);
+    expect(findIn(host, 'data-server-address-status')?.textContent).toContain('Reload');
+  });
+
   it('keeps a newer address edit when an inactive-profile lookup settles after the save', async () => {
     let finish!: (id: string | null) => void;
     const readActive = vi.fn(() => new Promise<string | null>(resolve => { finish = resolve; }));
@@ -563,6 +608,59 @@ describe('Settings → Account & Servers — changing a server address', () => {
     // ⛔ The late verdict must NOT arm Save on a row the user closed.
     expect(panel.rowState('p1')).toBe('idle');
     expect(retarget).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { firstPasses: true, second: 'wss://next.example/ws' },
+    { firstPasses: false, second: NEW },
+  ])('only the latest check can settle a reopened editor (first passes $firstPasses)', async ({ firstPasses, second }) => {
+    const keypair = realKeypair();
+    const replies: Array<(passes: boolean) => void> = [];
+    const { panel, retarget } = mount({
+      keypair,
+      fetch: (url, init) => new Promise<Response>(resolve => {
+        replies.push(passes => resolve(passes ? signingServer(keypair)(url, init) : new Response(null, { status: 404 })));
+      }),
+    });
+    await panel.refresh();
+    panel.clickEdit('p1'); panel.typeAddress('p1', NEW);
+    const first = panel.clickCheck('p1');
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    panel.clickCancel('p1');
+    panel.clickEdit('p1'); panel.typeAddress('p1', second);
+    const current = panel.clickCheck('p1');
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    replies[0]!(firstPasses);
+    await first;
+    expect(panel.rowState('p1')).toBe('checking');
+    await panel.clickSave('p1');
+    expect(retarget).not.toHaveBeenCalled();
+    replies[1]!(!firstPasses);
+    await current;
+    expect(panel.rowState('p1')).toBe(firstPasses ? 'refused' : 'verified');
+  });
+
+  it('keeps the text but requires another check after a profile or a section change', async () => {
+    const keypair = realKeypair();
+    const { panel, host, retarget } = mount({
+      keypair,
+      listProfiles: async () => [profile(keypair), { ...profile(keypair), id: 'p2', server_url: 'wss://other.example/ws' }],
+    });
+    await panel.refresh();
+    panel.clickEdit('p1'); panel.typeAddress('p1', NEW); await panel.clickCheck('p1');
+    panel.clickEdit('p2');
+    expect(panel.hasUnsavedChanges()).toBe(true);
+    panel.clickEdit('p1');
+    expect(findIn(rowEl(host, 'p1'), SERVER_ADDRESS_INPUT_ATTR)?.value).toBe(NEW);
+    await panel.clickSave('p1');
+    expect(retarget).not.toHaveBeenCalled();
+    await panel.clickCheck('p1');
+    expect(panel.rowState('p1')).toBe('verified');
+    panel.dismissReview();
+    expect(panel.rowState('p1')).toBe('editing');
+    expect(findIn(rowEl(host, 'p1'), SERVER_ADDRESS_INPUT_ATTR)?.value).toBe(NEW);
+    panel.clickCancel('p1');
+    expect(panel.hasUnsavedChanges()).toBe(false);
   });
 
   it('⛔ Cancel cannot interrupt a save in flight', async () => {

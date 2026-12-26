@@ -379,6 +379,11 @@ describe('D-329 A — the hold\'s shape and words', () => {
     expect(isCheckpoint(held({ tier1_turn_id: '' }))).toBe(false);
     expect(isCheckpoint(held({ tier1_tool: undefined, catalog_slug: 'hubspot-catalog', op_id: 'x', operation: 'x',
       tier1_turn_id: 'turn-1' }))).toBe(false);
+    // 2026-12-24 — the time zone a chat's held write was asked on, on a Tier-1 hold only.
+    expect(isCheckpoint(held({ tier1_time_zone: 'Europe/Dublin' }))).toBe(true);
+    expect(isCheckpoint(held({ tier1_time_zone: '' }))).toBe(false);
+    expect(isCheckpoint(held({ tier1_tool: undefined, catalog_slug: 'hubspot-catalog', op_id: 'x', operation: 'x',
+      tier1_time_zone: 'Europe/Dublin' }))).toBe(false);
   });
 
   it('says a write stays in Recued only when it provably does', () => {
@@ -394,6 +399,9 @@ describe('D-329 A — the hold\'s shape and words', () => {
     // The memory store has no outside half; a schedule's runs act on their own.
     expect(tier1WriteStaysInRecued('memory.write', { summary: 'x' })).toBe(true);
     expect(tier1WriteStaysInRecued('memory.forget', { memory_id: 'm1' })).toBe(true);
+    // D-419 — a goal is Recued's own record; what its automations do asks for itself.
+    expect(tier1WriteStaysInRecued('goal.start', { goal: 'x' })).toBe(true);
+    expect(tier1WriteStaysInRecued('goal.tell', { goal: 'x', text: 'y' })).toBe(true);
     expect(tier1WriteStaysInRecued('recipe.schedule', { recipe_id: 'r', mode: 'one_shot' })).toBe(false);
   });
 
@@ -407,6 +415,15 @@ describe('D-329 A — the hold\'s shape and words', () => {
       'Technical: tool work.create.',
     ]);
     expect(ask.message.text).toContain('Call the dentist');
+  });
+
+  it('says that a goal\'s suggestion changes an automation: nothing outside Recued, and no word that it stays inside either', () => {
+    const suggestion = held({ tier1_tool: 'goal.suggest', op_id: 'goal.suggest', operation: 'goal.suggest', op_args: { do: 'switch_on', automation: 'Chase invoices' } });
+    const ask = buildPreflightAsk({ checkpoint: suggestion, context: { raw_op: { op_id: 'goal.suggest' }, tool_slug: 'goal.suggest', risk_tier: 'write' } });
+    expect(ask.message.title).toBe('Approve: Switch on the automation “Chase invoices”');
+    expect(ask.message.text.split('\n')[1]).toBe('Write actions change your automations, so Recued held it for you.');
+    expect(ask.message.plain!.text).toContain('This changes your automations, so it waits for your yes.');
+    expect(tier1WriteStaysInRecued('goal.suggest', { do: 'switch_on' })).toBe(false);
   });
 
   it('names the thing an update changes as the owner knows it, never by its id', () => {
@@ -423,7 +440,7 @@ describe('D-329 A — the hold\'s shape and words', () => {
     expect(ask.message.text.split('\n')[0]).toBe('An AI agent wants to change a thing you own.');
     // Named as what it is, not "id: Family car", and its kind left to the title (2026-10-27).
     expect(ask.message.text).toContain('\n  Thing: Family car');
-    expect(ask.message.text).not.toMatch(/^ {2}(kind|id): /m);
+    expect(ask.message.text).not.toMatch(/^ {2}(kind|id): /imu);
     expect(ask.message.text).not.toContain('e1a798e8');
     // With no name recorded (an older hold), the id is still shown.
     expect(buildPreflightAsk({ checkpoint: update, context: { raw_op: { op_id: 'work.update' }, tool_slug: 'work.update', risk_tier: 'write' } })
@@ -438,8 +455,8 @@ describe('D-329 A — the hold\'s shape and words', () => {
       context: { raw_op: { op_id: 'work.create' }, tool_slug: 'work.create', risk_tier: 'write' },
     });
     expect(partAsk.message.title).toBe('Approve: Add a thing you own');
-    expect(partAsk.message.text).toContain('\n  title: Bike lock\n  Part of: Road bike');
-    expect(partAsk.message.text).not.toMatch(/^ {2}(kind|belongs_to): /m);
+    expect(partAsk.message.text).toContain('\n  Title: Bike lock\n  Part of: Road bike');
+    expect(partAsk.message.text).not.toMatch(/^ {2}(kind|belongs[_ ]to): /imu);
     const move = held({ tier1_tool: 'calendar.update', op_id: 'calendar.update', operation: 'calendar.update',
       op_args: { source_id: 'evt-9', summary: 'Dentist (moved)' } });
     const moveAsk = buildPreflightAsk({
@@ -447,7 +464,7 @@ describe('D-329 A — the hold\'s shape and words', () => {
       context: { raw_op: { op_id: 'calendar.update' }, tool_slug: 'calendar.update', risk_tier: 'write' },
     });
     expect(moveAsk.message.text).toContain('\n  Event: Dentist, Tue 10:00');
-    expect(moveAsk.message.text).not.toContain('source_id');
+    expect(moveAsk.message.text).not.toMatch(/source[_ ]id/iu);
   });
 
   it('names who proposed it: the owner\'s chat, their messenger or email chat, else an AI agent', () => {

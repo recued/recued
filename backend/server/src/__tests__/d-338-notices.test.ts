@@ -16,7 +16,7 @@ import { buildChatTail, createChatOrchestrator, TAIL_QUOTE_MAX_CHARS } from '../
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
 import { handleSend } from '../chat-handler.js';
 import { createChatMessengerBridge } from '../chat-messenger-bridge.js';
-import { conversationHoldsNotices, createChatNotices } from '../chat-notices.js';
+import { APP_DAY_SESSION_ID, conversationHoldsNotices, createChatNotices } from '../chat-notices.js';
 import { FEATURE_TEXT_NOTICES } from '../chat-turn-executor.js';
 import { createPromptCacheGateDeps } from '../chat-prompt-cache-gate.js';
 import { recordAnswerInBrief } from '../chat-no-model-answers.js';
@@ -34,7 +34,7 @@ const TELEGRAM_RULE = '— Sent by Recued. The chat sees it once you reply to it
 const contactStore = (): ContactStore =>
   ({ list: () => [{ email: 'pat@x.com', name: 'Pat Lee' }], addressSet: (email: string) => [email] }) as unknown as ContactStore;
 
-const fixture = (options: { gateDeps?: GateDeps; briefWriteDelayMs?: number } = {}) => {
+const fixture = (options: { gateDeps?: GateDeps; briefWriteDelayMs?: number; recorded?: readonly string[] } = {}) => {
   const db = new Database(':memory:'); ensureChatSchema(db);
   let key: Uint8Array | null = new Uint8Array(32).fill(53);
   const getKey = () => key;
@@ -56,11 +56,12 @@ const fixture = (options: { gateDeps?: GateDeps; briefWriteDelayMs?: number } = 
       return { body: { response: `answer ${calls.length}`, events: [], tool_calls: [] } satisfies AIOutput };
     },
     noticesHere: (sid) => conversationHoldsNotices(db, sid),
+    ...(options.recorded ? { getClosingRecords: () => ({ recorded: (day: string) => (options.recorded!.includes(day) ? [{}] : []) }) as never } : {}),
   });
   const orchestrator = withQueuedChatTurns(raw, { db, store, getKey, pollMs: 5 });
   cleanups.push(() => { orchestrator.turnQueue!.close(); db.close(); });
   // The bridge after the database's cleanup, so it closes first.
-  const bridge = createChatMessengerBridge({ db, store, getKey, pollMs: 5, minSendIntervalMs: 0 });
+  const bridge = createChatMessengerBridge({ db, store, getKey, pollMs: 5, minSendIntervalMs: 0, signature });
   cleanups.push(() => bridge.close());
   bridge.bind('telegram', 'chat-1', 'telegram:42', 's');
   const sends: OutboundMessage[] = [];
@@ -117,6 +118,17 @@ describe('D-338 a notification to a linked chat is a notice in it', () => {
     expect(await f.store.listRecentConversational('s', 3)).toEqual([]);
     expect(f.events).toEqual([expect.objectContaining({ kind: 'chat.message_complete', session_id: 's',
       final: expect.objectContaining({ id: notice.id, role: 'notice' }) })]);
+  });
+
+  it('one another conversation holds is kept in this one when it is answered here, as the owner saw it', async () => {
+    const f = fixture();
+    // As the messenger gives it back: the words, with the line that explains the rule.
+    const context = await f.bridge.keepNotice('s', 'telegram', '801',
+      { from: '42', title: AGENDA.title!, text: `${AGENDA.text}\n\n${TELEGRAM_RULE}`, sent_at: 1_000 });
+    const notice = await f.noticeOf();
+    expect(context).toEqual({ message_id: notice.id, role: 'notice', text: SEEN });
+    expect(notice).toMatchObject({ content: AGENDA.text, ts: 1_000, notice: { vendor: 'telegram', title: AGENDA.title } });
+    expect(await f.bridge.nativeReply('s', 'telegram', '801')).toEqual(context);
   });
 
   it('leaves every other notification as it was', async () => {
@@ -249,6 +261,18 @@ describe('D-338 an answer given without a model', () => {
     await f.send('plain', question, 'gate');
     await f.settled('plain', 1);
     expect(JSON.parse((await f.store.readSessionBrief('plain'))!)).toMatchObject({ findings: [answer] });
+  });
+
+  // 2026-12-24 (D-347 §17) — but not in "Your day" what is of a day already recorded.
+  it('in "Your day", starts a note of today\'s where the one there is of a recorded day; elsewhere adds to it', async () => {
+    const f = fixture({ gateDeps: gate(), recorded: ['2026-11-01'] }); f.store.createSession({ id: APP_DAY_SESSION_ID });
+    const old = { intent: 'Close the day', constraints: [], pending: [], findings: ['The day of 1 November is recorded.'], completed: [], day: '2026-11-01' };
+    for (const [sid, findings] of [[APP_DAY_SESSION_ID, [answer]], ['plain', [...old.findings, answer]]] as const) {
+      await f.store.writeSessionBrief(sid, JSON.stringify(old));
+      await f.send(sid, question, `gate-${sid}`);
+      await f.settled(sid, 1);
+      expect(JSON.parse((await f.store.readSessionBrief(sid))!), sid).toMatchObject({ findings });
+    }
   });
 
   it('keeps what the brief already holds, the still-to-do list included', async () => {

@@ -1,0 +1,232 @@
+{
+  "recipe_id": "forward-mail",
+  "chat_exposed": true,
+  "version": 2,
+  "ttl": 0,
+  "requires": [
+    "mail_send"
+  ],
+  "metadata": {
+    "name": "Forward an email",
+    "description": "Use “Forward an email” in Recued. Forwards one email whole to the addresses you give, from the mailbox it came to: its text under your note, with every file it came with. Pass its mailbox and id as reading it shows them. An email whose files are not all saved here is not forwarded. It can check the files for viruses first. A mail fact can start it.",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "tags": [
+      "mail",
+      "forward",
+      "send",
+      "outbound",
+      "attachment",
+      "mail-fact",
+      "deterministic"
+    ],
+    "budget_ms": 240000,
+    "min_recued_version": "26.12.26"
+  },
+  "variables": {
+    "slug": {
+      "label": "Mailbox",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "record_id": {
+      "label": "Email",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "to": {
+      "label": "Forward to",
+      "type": "array",
+      "default": [],
+      "help": "The addresses to forward it to, one per entry."
+    },
+    "cc": {
+      "label": "Cc",
+      "type": "array",
+      "default": [],
+      "optional": true
+    },
+    "note": {
+      "label": "Note",
+      "type": "text",
+      "default": "",
+      "optional": true,
+      "help": "A few words above the forwarded email. Leave it empty to forward it as it is."
+    },
+    "check_viruses": {
+      "label": "Check for viruses first",
+      "type": "boolean",
+      "default": false,
+      "help": "On: its files are scanned first, and it is forwarded only if every one is clean. This needs a virus scan pack, ClamAV or Windows Defender. Off, as it starts: it is forwarded without a scan."
+    }
+  },
+  "steps": [
+    {
+      "id": "email",
+      "transform": "defaults",
+      "fields": {
+        "mail_slug": {
+          "value": "{{context.event.payload.record.fact.email.slug}}",
+          "fallback": "{{config.slug}}"
+        },
+        "mail_record_id": {
+          "value": "{{context.event.payload.record.fact.email.record_id}}",
+          "fallback": "{{config.record_id}}"
+        }
+      }
+    },
+    {
+      "id": "has_email",
+      "transform": "all",
+      "conditions": [
+        "{{step.email.mail_slug}} is_not_empty",
+        "{{step.email.mail_record_id}} is_not_empty"
+      ],
+      "fail_on": "{{step.has_email}} equal false",
+      "fail_reason": "Choose the email to forward: its mailbox and its id, as reading the email shows them."
+    },
+    {
+      "id": "to_count",
+      "transform": "count",
+      "input": "{{config.to}}",
+      "fail_on": "{{config.to}} is_empty",
+      "fail_reason": "Give at least one address to forward it to."
+    },
+    {
+      "id": "cc_count",
+      "transform": "count",
+      "input": "{{config.cc}}"
+    },
+    {
+      "id": "fenced",
+      "transform": "all",
+      "conditions": [
+        "{{context.event.payload.record.fact.email.record_id}} is_not_empty",
+        "{{step.to_count}} equal 1",
+        "{{step.cc_count}} equal 0"
+      ]
+    },
+    {
+      "id": "recipient",
+      "transform": "ternary",
+      "if": "{{step.fenced}}",
+      "then": "{{config.to.0}}"
+    },
+    {
+      "id": "forward",
+      "op": "core.mail.forward-compose",
+      "cache": "fresh",
+      "args": {
+        "slug": "{{step.email.mail_slug}}",
+        "record_id": "{{step.email.mail_record_id}}",
+        "note": "{{config.note}}",
+        "recipient": "{{step.recipient}}"
+      }
+    },
+    {
+      "id": "scan_wanted",
+      "transform": "all",
+      "conditions": [
+        "{{config.check_viruses}} equal true",
+        "{{step.forward.already_sent}} equal false"
+      ]
+    },
+    {
+      "id": "virus_check",
+      "op": "core.storage.file.scan",
+      "cache": "fresh",
+      "skip_when": "{{step.scan_wanted}} equal false",
+      "args": {
+        "file_ids": "{{step.forward.attachments}}"
+      }
+    },
+    {
+      "id": "send",
+      "op": "core.mail.send",
+      "skip_when": "{{step.forward.already_sent}} equal true",
+      "args": {
+        "sender_mail_instance": "{{step.email.mail_slug}}",
+        "to": "{{config.to}}",
+        "cc": "{{config.cc}}",
+        "subject": "{{step.forward.subject}}",
+        "body": "{{step.forward.body}}",
+        "body_format": "text",
+        "attachments": "{{step.forward.attachments}}",
+        "reconciliation_id": "{{step.forward.reconciliation_id}}"
+      }
+    },
+    {
+      "id": "sent_before",
+      "transform": "any",
+      "conditions": [
+        "{{step.forward.already_sent}} equal true",
+        "{{step.send.already_sent}} equal true"
+      ]
+    },
+    {
+      "id": "to_text",
+      "transform": "join",
+      "array": "{{config.to}}",
+      "separator": ", "
+    },
+    {
+      "id": "file_names",
+      "transform": "map",
+      "array": "{{step.forward.files}}",
+      "expression": "{{item.filename}}"
+    },
+    {
+      "id": "file_list",
+      "transform": "join",
+      "array": "{{step.file_names}}",
+      "separator": ", "
+    },
+    {
+      "id": "files_text",
+      "transform": "default",
+      "value": "{{step.file_list}}",
+      "fallback": "None"
+    },
+    {
+      "id": "outcome",
+      "transform": "ternary",
+      "if": "{{step.sent_before}}",
+      "then": "Already forwarded: it was not sent again.",
+      "else": "Forwarded."
+    },
+    {
+      "id": "card",
+      "transform": "to_summary",
+      "fields": [
+        {
+          "label": "Forwarded to",
+          "value": "{{step.to_text}}"
+        },
+        {
+          "label": "Subject",
+          "value": "{{step.forward.subject}}"
+        },
+        {
+          "label": "Files",
+          "value": "{{step.files_text}}"
+        },
+        {
+          "label": "Outcome",
+          "value": "{{step.outcome}}"
+        }
+      ]
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "summary",
+        "source": "step.card"
+      }
+    ]
+  }
+}

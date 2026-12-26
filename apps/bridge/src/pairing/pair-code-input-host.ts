@@ -131,6 +131,9 @@ const BRIDGE_PAIR_CODE_INPUT_RECOVERY_FIELD_NAME = 'bridge-pair-code-input-recov
 const BRIDGE_PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE = 'recovery-word';
 const BRIDGE_PAIR_CODE_INPUT_SUBMIT_ACTION = 'bridge-pair-code-input-submit';
 const BRIDGE_PAIR_CODE_INPUT_START_OVER_ACTION = 'bridge-pair-code-input-start-over';
+/** Show or hide the typed recovery words. They start covered: a screen recording, a screen share
+ *  or a screen-reading AI takes whatever the side panel paints. */
+export const BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION = 'bridge-pair-code-input-recovery-show';
 
 // ════════════════════════════════════════════════════════════════
 // Error codes + copy
@@ -487,6 +490,9 @@ interface BridgePairCodeInputState {
   serverUrl: string;
   pairingCode: string;
   recoveryKey: string;
+  /** The typed words are painted as letters only after "Show the words"; until then every box but
+   *  the one being typed in shows discs. */
+  recoveryWordsShown: boolean;
   /** D-402 slice H1b — the name the owner gives this browser ("Work"), which Recued shows when it asks
    *  which browser to use. Starts as the device label ("Chrome on macOS"). */
   browserName: string;
@@ -540,6 +546,7 @@ export const mountBridgePairCodeInputHost = (
     serverUrl: options.seed?.serverUrl ?? '',
     pairingCode: options.seed?.pairingCode ?? '',
     recoveryKey: '',
+    recoveryWordsShown: false,
     browserName: options.displayName ?? '',
     submitting: false,
     error: null,
@@ -619,6 +626,14 @@ export const mountBridgePairCodeInputHost = (
   const onClick = (event: Event): void => {
     const target = event.target as DelegatedEventTarget | null;
     if (!target) return;
+    const showSelector = `[data-action="${BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION}"]`;
+    if (target.closest?.(showSelector)) {
+      // Changes nothing saved, so it works while pairing runs. The form redraws from markup:
+      // put the keyboard back on the button.
+      setState({ recoveryWordsShown: !state.recoveryWordsShown });
+      (splashEl.querySelector?.(showSelector) as HTMLElement | null)?.focus?.();
+      return;
+    }
     const startOver = target.closest?.(
       `[data-action="${BRIDGE_PAIR_CODE_INPUT_START_OVER_ACTION}"]`,
     ) as HTMLButtonElement | null;
@@ -1096,6 +1111,8 @@ const renderForm = (state: BridgePairCodeInputState): string => {
             fieldValue: BRIDGE_PAIR_CODE_INPUT_RECOVERY_FIELD_VALUE,
             idPrefix: BRIDGE_PAIR_CODE_INPUT_RECOVERY_PREFIX,
             disabled: state.submitting,
+            shown: state.recoveryWordsShown,
+            showAction: BRIDGE_PAIR_CODE_INPUT_RECOVERY_SHOW_ACTION,
           })}
         </div>
       </fieldset>

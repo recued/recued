@@ -34,7 +34,7 @@
  */
 
 import {
-  BATCH_ARGS_PREVIEW_MAX_BYTES,
+  heldArgsPreview,
   MAX_DISPATCH_DEPTH,
   browserActCallUploads,
   canonicalArgHash,
@@ -272,13 +272,17 @@ export interface QualityGateHooks {
  *  model supplied; it counts the use and audits it. A pass has no use limit, so nothing is
  *  consumed at the proceed point. Async: reading the page's origin asks the Bridge. A throw
  *  or `false` leaves the ask standing (fail closed). Absent dep ⇒ every browser write asks,
- *  as before slice F. */
+ *  as before slice F.
+ *
+ *  `'ask'` (D-423 P3b): it types a sign-in code that has just come. No pass covers it, and nor
+ *  does a yes the run's caller got before the run (`TriggerPreapprovalHooks`), which was given
+ *  before anyone knew the code: that one is not consulted, and the ask stands. */
 export interface BrowserPassHooks {
   admit: (call: {
     readonly slug: string;
     /** The resolved arguments (`address`, or `page` and `ref`). */
     readonly input: Record<string, unknown>;
-  }) => Promise<boolean>;
+  }) => Promise<boolean | 'ask'>;
 }
 
 /** D-341 slice B1 — a trigger's standing pre-approval for a held write: the run a schedule, an
@@ -729,13 +733,16 @@ export class DispatchDepthExceededError extends Error {
  *  resumed gated step carries it; the two siblings are only ever set
  *  alongside `preflight_admitted`). D-201 also strips the pre-injection
  *  authority input on every sensitive surface dispatch; the connection adapter
- *  needs only the boolean sensitivity marker for generic error auditing. */
+ *  needs only the boolean sensitivity marker for generic error auditing. The
+ *  reader of an answer that says no (`surface_refused`, D-428 § 5.3) is for this
+ *  gate alone too. */
 const stripPreflightMarker = (
   stepMeta: StepMeta | undefined,
 ): StepMeta | undefined => {
   if (stepMeta === undefined) return undefined;
   if (stepMeta.preflight_admitted !== true
     && stepMeta.surface_dispatch_authority_input === undefined
+    && stepMeta.surface_refused === undefined
     && stepMeta.contract_dispatch_reservation === undefined) return stepMeta;
   const {
     preflight_admitted: _,
@@ -744,6 +751,7 @@ const stripPreflightMarker = (
     preflight_batch_claim: ____,
     surface_dispatch_authority_input: _____,
     contract_dispatch_reservation: ______,
+    surface_refused: _______,
     ...rest
   } = stepMeta;
   return rest;
@@ -998,7 +1006,7 @@ export const wrapWithCommitGateway = (
     // hashes computed (a non-canonicalizable payload is never a batch
     // member) and only under the size cap (an over-sized preview is
     // dropped; the hold still carries its hashes).
-    let argsPreview: Record<string, unknown> | undefined;
+    let argsPreview: ReturnType<typeof heldArgsPreview> = {};
     // D-177 N.11 rule 5 (slice D) — the resolved hash basis, retained for the
     // scoped-grant destination extraction below (same merged-resolved sibling
     // the hashes cover; secret-free — `{{vault.*}}` stays a placeholder).
@@ -1020,12 +1028,7 @@ export const wrapWithCommitGateway = (
           // Byte-accurate cap (codex LOW fold) — the budget is durable-row
           // bytes, not UTF-16 code units; non-ASCII previews must not
           // overshoot it.
-          if (
-            new TextEncoder().encode(JSON.stringify(projected)).length
-            <= BATCH_ARGS_PREVIEW_MAX_BYTES
-          ) {
-            argsPreview = projected;
-          }
+          argsPreview = heldArgsPreview(projected);
           resolvedConnectionName =
             typeof resolved.connection === 'string' && resolved.connection.length > 0
               ? resolved.connection
@@ -1063,7 +1066,7 @@ export const wrapWithCommitGateway = (
             canonical_payload_hash: argHashes.canonical_payload_hash,
           }
         : {}),
-      ...(argsPreview !== undefined ? { args_preview: argsPreview } : {}),
+      ...argsPreview,
     };
 
     // D-177 P5b (N.11) — the dispatch's open projection, computed lazily at
@@ -1460,6 +1463,7 @@ export const wrapWithCommitGateway = (
             // the host reads now. Only where the owner's own policy leaves the ask waivable
             // (as a D-177 grant: `never` or `ask` before the lift) and below destructive.
             let browserPassAdmitted = false;
+            let browserMustAsk = false;
             if (
               grantId === null
               && deps.browserPasses !== undefined
@@ -1475,10 +1479,12 @@ export const wrapWithCommitGateway = (
               && !reviewedEachTime(decision.authorization_provenance.lift_reason)
             ) {
               try {
-                browserPassAdmitted = await deps.browserPasses.admit({
+                const admitted = await deps.browserPasses.admit({
                   slug,
                   input: resolvedArgsForScoped ?? input,
                 });
+                browserPassAdmitted = admitted === true;
+                browserMustAsk = admitted === 'ask';
               } catch {
                 browserPassAdmitted = false; // fail closed — the ask stands
               }
@@ -1490,6 +1496,7 @@ export const wrapWithCommitGateway = (
             if (
               grantId === null
               && !browserPassAdmitted
+              && !browserMustAsk
               && deps.triggerPreapprovals !== undefined
               && identity !== undefined
               && decision.risk_tier !== 'destructive'
@@ -1970,6 +1977,12 @@ export const wrapWithCommitGateway = (
           commitOutcomeRecorded: true,
         });
       }
+      // D-428 § 5.3 — the app answered, and said no. Kept as made, a run that stops here would tell its owner that this
+      // change "had already gone through". The answer still goes back: the catalog gateway fails the step with it.
+      if (surfaceDispatch && stepMeta?.surface_refused?.(result) === true) {
+        await recordOutcome({ status: 'failed', completed_at: now() });
+        return result;
+      }
       await recordOutcome({
         status: 'succeeded',
         // Content isolation (storage-gdrive `file.download`): a
@@ -2008,9 +2021,9 @@ export const wrapWithCommitGateway = (
       if (!alreadyRecorded) {
         await recordOutcome({ status, completed_at: now() });
       }
-      // D-157 A.1 step 1, runtime half. The three other `recordOutcome` sites
-      // above settle `cancelled` / `cancelled` / `succeeded`, so this is the
-      // ONLY place a dispatch can settle `in_doubt`.
+      // D-157 A.1 step 1, runtime half. The other `recordOutcome` sites above
+      // settle `cancelled`, `failed` or `succeeded`, so this is the ONLY place a
+      // dispatch can settle `in_doubt`.
       //
       // 🔑 RE-READ RATHER THAN TRUST THE WRITE. `recordOutcomeBestEffort`
       // SWALLOWS a failed outcome write on purpose — the row then stays

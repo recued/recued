@@ -17,13 +17,14 @@ import { RunModal } from '@recued/ui-shared';
 import { RpcError } from '@recued/contracts';
 
 import { connectionsEnrollAddress, connectionsReviewAccessAddress } from '../connections/connections-navigation.js';
-import { setRunModalToolStatus } from '../shell/run-modal.js';
+import { setRunModalProgramSwitch, setRunModalProgramSwitchReads, setRunModalToolStatus } from '../shell/run-modal.js';
 
 import {
   RECIPES_ROUTE_BACK_ATTR,
   RECIPES_ROUTE_CONNECTIONS_ATTR,
   RECIPES_ROUTE_CONNECTIONS_LINK_ATTR,
   RECIPES_ROUTE_DEFINITION_ATTR,
+  RECIPES_ROUTE_PII_ATTR,
   RECIPES_ROUTE_DETAIL_ATTR,
   RECIPES_ROUTE_DETAIL_HEADING_ATTR,
   RECIPES_ROUTE_EDIT_LINK_ATTR,
@@ -972,6 +973,30 @@ describe('R24 — Recipes route: list -> detail (delta 1)', () => {
     expect(html).toContain(RECIPES_ROUTE_DEFINITION_ATTR);
     // The deep link no longer auto-opens the run modal.
     expect(runModalHtml(rig.root)).toBe('');
+
+    rig.route.dispose();
+  });
+
+  it('says what its AI gets in one sentence; the steps and their fields stand folded, a warning does not', async () => {
+    const rig = mountRoute({
+      initialRecipeId: 'daily-brief',
+      piiCaller: async () => ({ recipes: [{ recipe_id: 'daily-brief', summary: {
+        headline: 'Its AI gets stand-ins for your contacts.',
+        auto_protected: [{ step_id: 'ai', message: 'Step one hides mails.records.[].hot_fields.from.' }],
+        warnings: [{ step_id: 'ai', message: 'Step one names a field it never gets.' }],
+        infos: [{ step_id: 'two', message: 'Step two gets a name as written.' }],
+      } }] }),
+    });
+    await rig.route.whenLoaded();
+
+    const [, line = ''] = shellHtml(rig.root).split(`${RECIPES_ROUTE_PII_ATTR}="`);
+    const [seen = '', folded = ''] = line.split('</div>')[0]!.split('<details');
+    expect(seen).toContain('Its AI gets stand-ins for your contacts.');
+    expect(seen).toContain('Step one names a field it never gets.');
+    expect(seen).not.toContain('hot_fields');
+    expect(folded).toContain('<summary>What each AI step gets</summary>');
+    expect(folded).toContain('hot_fields.from');
+    expect(folded).toContain('Step two gets a name as written.');
 
     rig.route.dispose();
   });
@@ -2339,6 +2364,73 @@ describe('R24 — Recipes route: run + schedule modal', () => {
     rig.route.dispose();
   });
 
+  it.each([true, false])('a setting that holds a project offers the owner’s projects in the run window and the settings, where the host can list them (%s)', async (can) => {
+    const entry = recipeEntry('daily-brief', {
+      recipe: recipeDefinition('daily-brief', { variables: { project_ref: { label: 'Project', type: 'string' } } as unknown as RecipeDefinition['variables'] }),
+      project_settings: [{ key: 'project_ref', many: false }],
+    });
+    const rig = mountRoute({
+      body: true,
+      initialRecipeId: 'daily-brief',
+      recipesListCaller: vi.fn(async () => ({ recipes: [entry] })),
+      dishesListCaller: vi.fn(async () => ({ dishes: [dishOf({ dish_id: 'dsh_a', recipe_id: 'daily-brief' })] })),
+      dishesUpdateCaller: vi.fn() as never,
+      ...(can ? { projectCallers: { list: async () => ({ projects: [], total: 0 }) } } : {}),
+    });
+    await rig.route.whenLoaded();
+    const marked = 'data-recued-project-variable="project_ref"';
+
+    rig.route.openRunModal('daily-brief');
+    const runWindow = runModalHtml(rig.doc.body!);
+    expect(runWindow).toContain('data-var-key="project_ref"');
+    expect(runWindow.includes(marked)).toBe(can);
+
+    clickRunningAs(rig.root, 'settings', { dish_id: 'dsh_a' });
+    await vi.waitFor(() => expect(settingsForm(rig.doc)?.innerHTML).toContain('data-var-key="project_ref"'));
+    expect(settingsForm(rig.doc)!.innerHTML.includes(marked)).toBe(can);
+    rig.route.dispose();
+  });
+
+  it('the saved settings name a project by its title, read again after a save; one that cannot be named shows nothing', async () => {
+    const entry = recipeEntry('daily-brief', {
+      recipe: recipeDefinition('daily-brief', { variables: {
+        project_ref: { label: 'Project', type: 'string' },
+        project_refs: { label: 'Projects to compare', type: 'array', default: [] },
+      } as unknown as RecipeDefinition['variables'] }),
+      project_settings: [{ key: 'project_ref', many: false }, { key: 'project_refs', many: true }],
+    });
+    const project = (id: string, title: string) => ({ id, title, state: 'active' as const, created_at: 1 });
+    const open = async (list: () => Promise<{ projects: ReturnType<typeof project>[]; total: number }>) => {
+      const rig = mountRoute({
+        body: true,
+        initialRecipeId: 'daily-brief',
+        recipesListCaller: vi.fn(async () => ({ recipes: [entry] })),
+        dishesListCaller: vi.fn(async () => ({ dishes: [dishOf({ dish_id: 'dsh_a', recipe_id: 'daily-brief',
+          config_overlay: { project_ref: 'p-site', project_refs: ['p-garden', 'p-gone', 'p-site'] } })] })),
+        dishesUpdateCaller: vi.fn(async () => ({ dish: dishOf() })) as never,
+        projectCallers: { list },
+      });
+      await rig.route.whenLoaded();
+      return rig;
+    };
+    const list = vi.fn(async () => ({ projects: [project('p-site', 'Website relaunch'), project('p-garden', 'Garden')], total: 2 }));
+    const rig = await open(list);
+    await vi.waitFor(() => expect(shellHtml(rig.root))
+      .toContain('Project: Website relaunch · Projects to compare: Garden, Website relaunch'));
+    expect(shellHtml(rig.root)).not.toContain('p-site');
+    expect(list).toHaveBeenCalledTimes(1);
+    clickRunningAs(rig.root, 'settings', { dish_id: 'dsh_a' });
+    confirmForm(settingsForm(rig.doc)!);
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    rig.route.dispose();
+
+    const without = await open(async () => { throw new Error('offline'); });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(shellHtml(without.root)).toContain('running-as');
+    expect(shellHtml(without.root)).not.toMatch(/p-site|Projects to compare:/);
+    without.route.dispose();
+  });
+
   it('runs a recipe through the modal caller with parsed config', async () => {
     const execute = vi.fn<RecipeExecuteCaller>(async () =>
       executeResponse({
@@ -2435,7 +2527,7 @@ describe('R24 — Recipes route: run + schedule modal', () => {
     expect(shellHtml(rig.root)).toContain('Not set');
     expect(shellHtml(rig.root)).toContain('Acme');
     expect(shellHtml(rig.root)).toContain('Negotiation');
-    expect(shellHtml(rig.root)).toContain('$1.5K');
+    expect(shellHtml(rig.root)).toContain('$1,500.00');
     expect(shellHtml(rig.root)).toContain('82.5%');
     expect(shellHtml(rig.root)).toContain('Owner can proceed');
     expect(shellHtml(rig.root)).toContain('copy this value');
@@ -2593,11 +2685,11 @@ describe('R24 — Recipes route: run + schedule modal', () => {
     await vi.waitFor(() => expect(shellHtml(rig.root)).toContain(href));
     expect(shellHtml(rig.root)).toContain('Exa did not accept this run’s sign-in.');
     expect(shellHtml(rig.root)).toContain(RECIPES_ROUTE_RESULT_REASON_ATTR);
-    expect(shellHtml(rig.root)).toContain('exa-catalog returned 401 Unauthorized (step search)');
+    expect(shellHtml(rig.root)).toContain('exa-catalog returned 401 Unauthorized');
 
     rig.route.openRunModal('primitive-defaults');
     await rig.route.confirmRun();
-    expect(runModalHtml(rig.root)).toContain('exa-catalog returned 401 Unauthorized (step search)');
+    expect(runModalHtml(rig.root)).toContain('exa-catalog returned 401 Unauthorized');
     expect(runModalHtml(rig.root)).toContain(`${href} ${RunModal.RUN_MODAL_NEXT_STEP_ATTR}>Reconnect Exa</a>`);
     rig.route.dispose();
   });
@@ -2648,11 +2740,13 @@ describe('R24 — Recipes route: run + schedule modal', () => {
     rig.route.openRunModal('daily-brief');
     await rig.route.confirmRun();
 
-    const shown = 'notification-send: &quot;slak&quot; is not a channel (step send)';
+    const shown = 'notification-send: &quot;slak&quot; is not a channel';
     expect(runModalHtml(rig.root)).toContain(RunModal.RUN_MODAL_REASON_ATTR);
     expect(runModalHtml(rig.root)).toContain(shown);
     expect(shellHtml(rig.root)).toContain(RECIPES_ROUTE_RESULT_REASON_ATTR);
     expect(shellHtml(rig.root)).toContain(shown);
+    // The step's name is for the workflow's author (2026-12-25): the Logs detail says it.
+    expect(`${runModalHtml(rig.root)}${shellHtml(rig.root)}`).not.toContain('(step');
     rig.route.dispose();
   });
 
@@ -3130,12 +3224,12 @@ describe('R24 — Recipes route: run + schedule modal', () => {
     expect(runModalHtml(rig.root)).toContain(`${RunModal.RUN_MODAL_OVERLAY_ATTR}="reply-action"`);
     expect(runModalHtml(rig.root)).toContain('Reply action');
     expect(runModalHtml(rig.root)).toContain('&quot;tone&quot;: &quot;warm&quot;');
-    expect(runModalHtml(rig.root)).toContain('Target — entity_id');
-    expect(runModalHtml(rig.root)).toContain('Context JSON (prefilled)');
+    expect(runModalHtml(rig.root)).toContain('Entity ID');
+    expect(runModalHtml(rig.root)).toContain('<li>Review: <span>Mode: draft; Recipients: owner, legal</span></li>');
+    expect(runModalHtml(rig.root)).toContain('<li>Notify: <span>yes</span></li>');
     expect(runModalHtml(rig.root)).toContain('&quot;entity_id&quot;: 42');
     expect(runModalHtml(rig.root)).toContain('&quot;mode&quot;: &quot;draft&quot;');
-    expect(runModalHtml(rig.root)).toContain('Target recipe: <code>reply-action</code>');
-    expect(runModalHtml(rig.root)).toContain('Publisher: <code>recued-core</code>');
+    expect(runModalHtml(rig.root)).toContain('Recipe <code>reply-action</code> · Publisher <code>recued-core</code>');
 
     await rig.route.confirmRun();
 
@@ -4872,6 +4966,38 @@ describe('R24 — Recipes route detail → connection needs (UX flow-10)', () =>
 
     rig.route.dispose();
   });
+
+  it('knows a connection by its service, whatever it is called', async () => {
+    // A permission has the pack's word for the service, or an older one; no connection's name can have a `_`.
+    const entry = recipeEntry('look-up', {
+      recipe: recipeDefinition('look-up', {
+        requires: ['open_meteo', 'air_quality', 'wikipedia', 'nominatim'].map((name) => `read_connection_${name}`),
+        metadata: { name: 'Look up', description: '', author: 'recued-core', retired_connections: { air_quality: 'open-meteo-air-quality' } },
+        steps: [{ id: 'rate', ingredient: 'reader', input: { base: '{{connection.api.frankfurter.base_url}}' } }],
+      } as never),
+    });
+    const rig = mountRoute({
+      initialRecipeId: 'look-up',
+      recipesListCaller: vi.fn<RecipesListCaller>(async () => ({ recipes: [entry] })),
+      connectionsListCaller: vi.fn<RecipesConnectionsListCaller>(async () => ({
+        connections: [
+          enrolledConnection('open-meteo', 'Open-Meteo'),
+          enrolledConnection('open-meteo-air-quality', 'Air Quality'),
+          { ...enrolledConnection('my-encyclopedia', 'My encyclopedia'), vendor: 'wikipedia' },
+          { ...enrolledConnection('rates', 'Rates'), vendor: 'frankfurter' },
+        ],
+      })),
+    });
+    await rig.route.whenLoaded();
+
+    const html = shellHtml(rig.root);
+    for (const name of ['Open-Meteo', 'Air Quality', 'My encyclopedia']) expect(html).toContain(`${name} — connected`);
+    expect(html).toContain('nominatim — needs setup');
+    // One a step reads by name is that one, or none.
+    expect(html).toContain('frankfurter (api) — needs setup');
+
+    rig.route.dispose();
+  });
 });
 
 // ── runnability consumer (the visible half) ──────────────────────────
@@ -5082,7 +5208,7 @@ describe('R24 — targeting guard (design § 8) — run modal warn + disable', (
     await rig.route.confirmRun();
 
     expect(execute).not.toHaveBeenCalled();
-    expect(rig.route.runModal()?.error).toContain('needs a target record');
+    expect(rig.route.runModal()?.error).toMatch(/^This works on one record\. Fill in “[^”]+” first\.$/u);
 
     rig.route.dispose();
   });
@@ -5163,7 +5289,7 @@ describe('D-222 — recipe detail defaults and resolved output filters', () => {
     expect(rig.route.inFlightWorkPrompt()).toBeNull();
 
     clickRecipeAction(rig.root, 'open-run', 'primitive-defaults');
-    expect(runModalHtml(rig.root)).toContain('<summary>Run with overrides</summary>');
+    expect(runModalHtml(rig.root)).toContain('<summary>Edit as JSON</summary>');
     expect(runModalHtml(rig.root)).toContain('data-recued-run-modal-config');
 
     rig.route.dispose();
@@ -5456,18 +5582,113 @@ describe('a run that refused items says so', () => {
     return shellHtml(rig.root);
   };
 
+  it('names each missed delivery beside completion, even when the loop also refused an item', async () => {
+    const result = RESULT({ items: 3, failed: 1 });
+    const html = await drive({ ...result, steps: [
+      { ...result.steps[0], failed_channels: ['slack', 'email'] }, { id: 'again', failed_channels: ['slack'] },
+    ] });
+    expect(html).toContain('Run completed');
+    expect(html).toContain('1 of 3 items');
+    expect(html).toContain('<p class="recipes-result-refused" role="alert">Couldn’t send to Slack or email.</p>');
+  });
+
+  it('keeps a recipe’s own warning without repeating it or losing a second missed channel', async () => {
+    const html = await drive({ ...RESULT(undefined), steps: [{ id: 'send', failed_channels: ['slack', 'teams'] }],
+      output: { render: [{ type: 'summary', data: { fields: [
+        { label: 'Could not send to', value: ['slack'] }, { label: 'Delivered to', value: ['teams'] },
+      ] } }] },
+    });
+    expect(html).toContain('Could not send to');
+    expect(html).toContain('Couldn’t send to Teams.');
+    expect(html).not.toContain('Couldn’t send to Slack');
+  });
+
   it('reports how many items were refused, and in which step', async () => {
     const html = await drive(RESULT({ items: 12, failed: 3 }));
     expect(html).toContain('data-recued-recipes-result-refused="3"');
-    expect(html).toContain('3 of 12 items');
-    expect(html).toContain('recorded');
+    // The step in words, never its id in code type.
+    expect(html).toContain('3 of 12 items in “Recorded” did not go through. The rest of the run went on.');
   });
 
   it('says plainly when EVERY item was refused', async () => {
     // The remedy differs from a partial failure — a broken recipe refuses
     // everything, bad data refuses one — so the owner needs the distinction.
     const html = await drive(RESULT({ items: 2, failed: 2 }));
-    expect(html).toContain('were all refused');
+    expect(html).toContain('None of the 2 items in “Recorded” went through.');
+    expect(await drive(RESULT({ items: 1, failed: 1 }))).toContain('The one item in “Recorded” did not go through.');
+  });
+
+  // 2026-12-24 — with a coding tool switched off that every issue needed, the page and the dialog said "Run completed"
+  // and offered nothing.
+  it('says what the items needed that the run went on past, on the page and in the dialog, whose button turns it on', async () => {
+    const turned: string[] = [];
+    setRunModalToolStatus(async () => ({ system: 'darwin', packs: [{ slug: 'opencode-pack', tools: [
+      { catalog: 'opencode', binary: 'opencode', state: 'ready', install: [], docs: [] },
+    ] }] }) as never);
+    setRunModalProgramSwitchReads({
+      universe: async () => ({ tools: [{ operations: ['opencode.task', 'opencode.commit_message']
+        .map((operation_id) => ({ catalog_slug: 'opencode', operation_id })) }] }),
+      list: async () => ({ rows: [] }),
+      recipe: async (recipe_id) => ({ recipe: { recipe_id, steps: [
+        { id: 'task', op: 'recued-core.opencode-pack.opencode.task' },
+        { id: 'message', op: 'recued-core.opencode-pack.opencode.commit_message' },
+      ] }, steps_left_out: [] }),
+    });
+    setRunModalProgramSwitch(async ({ operation_id }) => { turned.push(operation_id); });
+    try {
+      const rig = mount({ ...RESULT({ items: 3, failed: 2 }), run_needs: [{
+        kind: 'switch', step_id: 'recorded', ingredient_id: 'opencode', operation_id: 'opencode.task',
+        pack_slug: 'opencode-pack', label: 'OpenCode', went_on: true,
+      }] });
+      await rig.route.whenLoaded();
+      rig.route.openRunModal('collect');
+      await rig.route.confirmRun();
+      const lead = 'OpenCode runs a program on your server that is switched off for you, so what needed it did not run.';
+      const page = shellHtml(rig.root);
+      expect(page).toMatch(/recipes-result-status">Partial result/u);
+      expect(page).toContain(lead);
+      expect(page).toContain('href="#packs/opencode-pack"');
+      expect(page).toMatch(/2 of 3 items in “Recorded” did not go through\.\s*<\/p>/u);
+      expect(page).not.toContain('The rest of the run went on');
+      expect(runModalHtml(rig.root)).toContain('<span>Partial result</span>');
+      expect(runModalHtml(rig.root)).toContain(lead);
+
+      const button = { getAttribute: (name: string) => (name === RunModal.RUN_MODAL_ACTION_ATTR ? 'next-action' : null), focus: () => {} };
+      const overlay = rig.root.children.find((child) => child.innerHTML.includes(RunModal.RUN_MODAL_OVERLAY_ATTR))!;
+      for (const pressed of overlay.listeners.get('click') ?? []) {
+        pressed({ target: { closest: (sel: string) => (sel === `[${RunModal.RUN_MODAL_ACTION_ATTR}]` ? button : null) } } as unknown as Event);
+      }
+      await vi.waitFor(() => expect(runModalHtml(rig.root)).toContain('is on now. Run it again.'));
+      // The commit message its next step writes, too: the run never reached it.
+      expect(turned).toEqual(['opencode.task', 'opencode.task', 'opencode.commit_message']);
+      rig.route.dispose();
+    } finally {
+      setRunModalToolStatus(null);
+      setRunModalProgramSwitchReads(null);
+      setRunModalProgramSwitch(null);
+    }
+  });
+
+  it('a record that was refused inside a loop is named under the run that went on, with the way to it (D-410)', async () => {
+    const html = await drive({ ...RESULT({ items: 3, failed: 1 }), run_needs: [{ kind: 'record', step_id: 'recorded', refusal: {
+      cause: 'more_than_due', term: 'take_payment', words: 'The amount is more than is still due on the invoice.', fix: 'Take what is due, or correct the invoice.',
+      record: { kind: 'invoice', id: 'inv_1', read_op: 'invoice.get', in_records: { publisher: 'recued-core', pack_slug: 'invoices', entity: 'invoice' } },
+    } }] });
+    expect(html).toMatch(/recipes-result-status">Partial result/u);
+    expect(html).toContain('The amount is more than is still due on the invoice. Take what is due, or correct the invoice.');
+    expect(html).toContain('>Open the invoice</a>');
+  });
+
+  it('every item failing is no completed run, though nothing is known to fix', async () => {
+    const html = await drive(RESULT({ items: 2, failed: 2 }));
+    expect(html).toMatch(/recipes-result-status">All items failed/u);
+    expect(html).not.toContain('The rest of the run went on');
+  });
+
+  it('⛔ some items failing and nothing known to fix: completed as before, and the note says that the run went on', async () => {
+    const html = await drive(RESULT({ items: 12, failed: 3 }));
+    expect(html).toMatch(/recipes-result-status">Run completed/u);
+    expect(html).toContain('3 of 12 items in “Recorded” did not go through. The rest of the run went on.');
   });
 
   it('stays SILENT on a clean run and on a run with no foreach at all', async () => {

@@ -48,6 +48,7 @@
 
 import {
   CalendarAdapterError,
+  calendarEventAlerts,
   type CalendarCollectionCaps,
   type CanonicalEvent,
 } from '@recued/contracts';
@@ -73,7 +74,7 @@ export interface ProviderEventPayload {
   /** The provider's copy did not change; Recued reads it differently now (a
    *  CalDAV time read in its zone, 2026-10-07). The row is corrected without
    *  an `updated` event — a reschedule tracker would otherwise count every
-   *  event once. */
+   *  event once — and one it adds starts no automation. */
   correction?: true;
   /** A create's asked-for UID that the calendar did not keep: Recued's copy
    *  keeps it from now on (`CalendarUpsertInput.kept_ical_uid`). Set by the
@@ -92,12 +93,14 @@ export interface CalendarSeriesSnapshot {
   /** Inclusive bounds on `start_at`. */
   window: { start: number; end: number };
   keep: readonly string[];
+  /** As a payload's: the rows it removes were never the event's dates, so no automation starts. */
+  correction?: true;
 }
 
 /** Every row one calendar makes in a window, after a listing that read all of
  *  it: CalDAV's scan of every resource, or Google's and Outlook's listing of the
  *  window in place of a sync token or delta link (expired, or not yet held, or
- *  Outlook's window moving), which reports no deletion. A row of that calendar
+ *  the window having moved), which reports no deletion. A row of that calendar
  *  inside the window and not in `keep` is one the calendar no longer holds: an
  *  event deleted while Recued was not watching, or a row an older reader filed
  *  under another identity (it took an alert's UID for its event's). It is
@@ -125,12 +128,21 @@ export const listedWindow = (from: number, until: number): CalendarSnapshot['win
   end: until - 86_400_000,
 });
 
+/** How far a calendar's window moves before its days ahead are read again. A
+ *  provider tells of a changed event, and a repeating event does not change
+ *  when its next date comes into the window as the days pass: read once, a
+ *  weekly meeting had no date left after 90 days without a restart
+ *  (2026-12-23). A week, or half the days ahead where that is less; at least a
+ *  day. */
+export const windowMoveMs = (futureDays: number): number =>
+  Math.max(1, Math.min(7, futureDays / 2)) * 86_400_000;
+
 /** One event delivered by the continuous sync loop. */
 export interface CalendarSyncEvent {
   /** `series` (CalDAV): reconcile one event's rows with `series`.
    *  `calendar` (Google, Outlook): reconcile one calendar's rows with
    *  `calendar`, after a listing of the whole window: one that replaced an
-   *  expired or missing cursor, or Outlook's new link when its window moves. */
+   *  expired or missing cursor, or gave a new one as the window moved. */
   kind: 'created' | 'updated' | 'deleted' | 'series' | 'calendar' | 'feed_snapshot';
   /** Stable identifier within this provider/account. gcal: event id,
    *  graph: message id, caldav: `<calendar>:<uid>[:<occurrence>]`. The
@@ -155,8 +167,10 @@ export interface CalendarProviderHealth {
   /** Unix-ms of the last successful poll tick. 0 before first
    *  success. */
   last_successful_sync_at: number;
-  /** Rolling error count across the last 24 h. */
+  /** Rolling error count across the last 24 h, and when the last one was
+   *  (`recent-errors.ts`). */
   error_count_24h: number;
+  last_error_at?: number;
   /** Depth of the adapter's internal fetch queue. 0 when idle. */
   pending_queue_size: number;
   /** Count of recurring-event series queued for re-expansion after a
@@ -483,3 +497,8 @@ export const calendarAddressOf = (calendar: object): { address: string; provider
     provider: Object.hasOwn(CALENDAR_PROVIDER_LABELS, kind) ? CALENDAR_PROVIDER_LABELS[kind as CalendarProviderKind] : '',
   };
 };
+
+/** 2026-12-24 — the alerts set on an event, as its calendar says them (`calendarEventAlerts`). Google and Recued's own calendar tell
+ *  an event with none from one with nothing set on it; Outlook and a CalDAV server say only which it has, so there none is no alert. */
+export const eventAlertsIn = (kind: string, event: Pick<CanonicalEvent, 'reminders'>): number[] | undefined =>
+  calendarEventAlerts(event) ?? (kind === 'graph' || kind === 'caldav' ? [] : undefined);

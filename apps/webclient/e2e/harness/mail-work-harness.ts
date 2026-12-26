@@ -2,6 +2,7 @@ import { bootstrapWebclient } from '../../src/webclient-bootstrap.js';
 import { createInMemoryWebclientLocalStore } from '../../src/storage/local-store.js';
 import type { WebclientWsTransport, WebclientWsState } from '../../src/realtime/ws-client.js';
 import { HARNESS_SERVER_PUBLIC_KEY } from './server-identity.js';
+import { SERVER_HEARTBEAT_INTERVAL_MS } from '@recued/contracts';
 
 const messages = new Set<(message: unknown) => void>();
 const states = new Set<(state: WebclientWsState) => void>();
@@ -12,8 +13,17 @@ const connectionReady = new Promise<void>(resolve => {
 Object.assign(window, { mailWorkTestEvent: (event: unknown) => {
   for (const listener of messages) listener(event);
 } });
+// A running server pushes a beat every SERVER_HEARTBEAT_INTERVAL_MS. Without one the app calls the connection
+// stalled three missed beats after it opens (about 17 s) and refuses every call with "Your server isn't
+// responding right now.", so a longer test would fail for a reason no real server gives.
+const beat = () => { for (const listener of messages) listener({ type: 'server_heartbeat', ts: Date.now() }); };
+let beating: ReturnType<typeof setInterval> | undefined;
 const transport: WebclientWsTransport = {
-  async open() { await connectionReady; for (const listener of states) listener('connected'); }, async close() {},
+  async open() {
+    await connectionReady; for (const listener of states) listener('connected');
+    beat(); beating ??= setInterval(beat, SERVER_HEARTBEAT_INTERVAL_MS);
+  },
+  async close() { clearInterval(beating); beating = undefined; },
   onMessage(listener) { messages.add(listener); return () => messages.delete(listener); },
   onState(listener) { states.add(listener); return () => states.delete(listener); },
   async send(payload) {

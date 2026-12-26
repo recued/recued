@@ -12,9 +12,12 @@ import {
   DEFAULT_MISSED_SCHEDULE_POLICY,
   type Dish,
   type DishListRow,
+  FIRST_PARTY_PUBLISHER,
+  humanizeAskField,
   type EventTrigger,
   type ServerRecipeListEntry,
   type ServerSchedule,
+  type TargetRequirement,
 } from '@recued/contracts';
 
 import { connectionLines, type ConnectionLine } from '../connection-lines.js';
@@ -23,6 +26,33 @@ import type { RunModalMailFactDraft, RunModalState, RunModalTab } from './types.
 /** Display name for a recipe row — its metadata name, else its id. */
 export const recipeDisplayName = (entry: ServerRecipeListEntry): string =>
   entry.recipe.metadata?.name?.trim() || entry.recipe_id;
+
+/** Who made a recipe, in words. Its publisher's code and its own stand folded beside this ("Technical details"). */
+export const recipeMaker = (publisher_id: string): string =>
+  publisher_id === FIRST_PARTY_PUBLISHER ? 'Made by Recued'
+    // What a save in the recipe editor, or from Chat, is stored under.
+    : publisher_id === 'kitchen' || publisher_id === 'local' ? 'Your own recipe'
+      : `Made by ${publisher_id}`;
+
+/** What the form calls a setting: its author's label, else its name in words. */
+export const settingLabel = (key: string, variables: Readonly<Record<string, unknown>> = {}): string => {
+  const hint = Object.hasOwn(variables, key) ? variables[key] : undefined;
+  const label = typeof hint === 'object' && hint !== null ? (hint as { label?: unknown }).label : undefined;
+  return typeof label === 'string' && label.trim() !== '' ? label.trim() : humanizeAskField(key);
+};
+
+/** What the window says while the record a run works on is not chosen. An AI or a script gets the names of the fields
+ *  instead (`buildTargetRequiredMessage`); a person sees the fields. */
+export const targetRequiredText = (
+  missing: ReadonlyArray<TargetRequirement>,
+  variables: Readonly<Record<string, unknown>> = {},
+): string => {
+  const fields = missing.filter((target) => target.kind !== 'page')
+    .map((target) => `“${settingLabel(target.key, variables)}”`);
+  return fields.length > 0
+    ? `This works on one record. Fill in ${fields.join(' and ')} first.`
+    : 'This works on a page that is open in a connected browser. You can also run it from Chat, and the AI will find the right one for you.';
+};
 
 /** `3 steps` / `1 step`. */
 export const plural = (n: number, word: string): string =>

@@ -34,6 +34,11 @@ const cronFieldMatches = (field: string, value: number): boolean => {
   return false;
 };
 
+/** Do all five fields match? ⛔ In the last one Sunday is 7 as well as 0, as cron has it. Read as 0 alone, until 2026-12-23,
+ *  `6,7` ran on Saturdays only and `1-7` on no Sunday, and nothing said so. */
+const fieldsMatch = (parts: readonly string[], fields: readonly number[]): boolean =>
+  parts.every((part, i) => cronFieldMatches(part, fields[i]!) || (i === 4 && fields[i] === 0 && cronFieldMatches(part, 7)));
+
 /** D-269 — the zone a cron expression is READ IN.
  *
  *  ⛔⛔ WITHOUT THIS, `0 9 * * *` MEANT "9am WHEREVER THE PROCESS HAPPENS TO
@@ -81,7 +86,7 @@ export const cronMatchesAt = (
     const at = Math.floor(d.getTime() / 60_000) * 60_000;
     return nextMonthlyWorkingDay(rule, at, 1, timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone, closedDates) === at;
   }
-  return parts.every((part, i) => cronFieldMatches(part, fields[i]));
+  return fieldsMatch(parts, fields);
 };
 
 /** Is this a FIXED-TIME cron, one pinned to a wall-clock time? Neither its
@@ -187,7 +192,7 @@ export const nextCronMatch = (
     }
     const repeated = local < latestLocal;
     if (local > latestLocal) latestLocal = local;
-    if (!(fixedTime && repeated) && parts.every((part, f) => cronFieldMatches(part, fields[f]))) return ms;
+    if (!(fixedTime && repeated) && fieldsMatch(parts, fields)) return ms;
     ms += 60_000; // advance one minute
   }
   return null;

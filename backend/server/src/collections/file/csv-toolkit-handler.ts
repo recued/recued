@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
-  CSV_TOOLKIT_LIMITS, parseCsvInspectInput, parseCsvTransformInput,
+  CSV_TOOLKIT_LIMITS, parseCsvInspectInput, parseCsvFileTransformInput,
   type CsvInspectResult, type CsvTransformInput, type CsvTransformResult, type CsvSourceReceipt,
 } from '@recued/contracts';
-import { parseCsvTable, summarizeCsvTable, serializeCsvTable, operateCsvTable, type CsvTable } from '@recued/transforms';
+import { parseCsvTable, summarizeCsvTable, serializeCsvTable, operateCsvTable, reconcileCsvTables,
+  type CsvTable, type CsvTableOperationResult } from '@recued/transforms';
 import type { CsvFileReader, CsvOutputIngestor } from './csv-filter-handler.js';
 
 export interface CsvToolkitReadDeps { reader: CsvFileReader }
@@ -57,8 +58,21 @@ export const handleCsvInspect = async (deps: CsvToolkitReadDeps, raw: unknown): 
 
 /** No full table leaves this boundary. Only a durable output ref and bounded metadata enter step state. */
 export const handleCsvTransform = async (deps: CsvToolkitDeps, raw: unknown): Promise<CsvTransformResult> => {
-  const input = parseCsvTransformInput(raw), [left, right] = await readInputs(deps, input);
-  const result = operateCsvTable(left.table, input, right?.table);
+  const input = parseCsvFileTransformInput(raw);
+  const sources: CsvSourceReceipt[] = [];
+  let result: CsvTableOperationResult;
+  if (input.operation === 'reconcile') {
+    result = await reconcileCsvTables(input, async source => {
+      const saved = await read(deps, source.file_ref, source.delimiter);
+      sources.push({ ...saved.receipt, membership_column: source.membership_column });
+      return saved.table;
+    });
+  } else {
+    const [left, right] = await readInputs(deps, input);
+    sources.push(left.receipt);
+    if (right) sources.push(right.receipt);
+    result = operateCsvTable(left.table, input, right?.table);
+  }
   const bytes = Buffer.from(serializeCsvTable(result.table), 'utf8');
   const filename = `csv-${input.operation}.csv`, mime_type = 'text/csv';
   // All validation and output bounds finish before the single write. The source
@@ -68,5 +82,5 @@ export const handleCsvTransform = async (deps: CsvToolkitDeps, raw: unknown): Pr
   return { ...summarizeCsvTable(result.table), operation: input.operation,
     file_ref: saved.record_id, record_id: saved.record_id, filename, mime_type,
     content_hash, bytes: bytes.length, sha256: content_hash, size_bytes: bytes.length, generated_at: Date.now(),
-    sources: [left.receipt, ...(right ? [right.receipt] : [])], counts: result.counts, notes: result.notes };
+    sources, counts: result.counts, notes: result.notes };
 };

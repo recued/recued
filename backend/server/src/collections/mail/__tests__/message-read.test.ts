@@ -61,6 +61,17 @@ describe('owner message read and reply context', () => {
     expect(JSON.stringify(read.reply)).not.toContain('uid-1@INBOX');
   });
 
+  it('names the sender beside the address: from the mailbox when it answers, else from the stored copy', async () => {
+    const f = fixture();
+    f.message.from_name = 'Riverside Garage';
+    expect(await getMailMessage(f.deps, ref)).toMatchObject({ read: 'provider', from: 'sender@example.test', sender_name: 'Riverside Garage' });
+    f.record.hot_fields.sender_name = 'Riverside Garage, as stored';
+    f.message.from_name = '';
+    expect(await getMailMessage(f.deps, ref)).not.toHaveProperty('sender_name');
+    f.setSending(false);
+    expect(await getMailMessage(f.deps, ref)).toMatchObject({ read: 'stored', sender_name: 'Riverside Garage, as stored' });
+  });
+
   it('only exposes a saved-reply target if it remains unique when a read-only message returns', async () => {
     const f = fixture();
     f.setSending(false);

@@ -10,7 +10,9 @@ export type OfflineCalendarEvent = Pick<
 
 export type OfflineCalendarFile = OfflineCopyFile;
 
-interface OfflineCalendarSummary extends OfflineCopySummary {
+export interface OfflineCalendarSummary extends OfflineCopySummary {
+  /** Absent on older copies whose attachment is known only when opened. */
+  readonly attachmentName?: string | null;
   readonly event: OfflineCalendarEvent;
 }
 
@@ -21,6 +23,9 @@ export const createOfflineCalendarStore = (factory: IDBFactory, app: URL, scope:
   const store = createOfflineCopyStore<OfflineCalendarSummary>(factory, app, 'calendar', scope);
   return {
     ...store,
+    save: (copy, baseline, signal) => store.save({
+      ...copy, attachmentName: copy.file?.filename ?? null,
+    }, baseline, signal),
     list: async () => (await store.list()).sort((a, b) => a.event.start_at - b.event.start_at || a.id.localeCompare(b.id)),
   };
 };

@@ -1546,6 +1546,7 @@ describe('MCP tool: recued_runRecipe held projection', () => {
       checkpointStore: checkpointStore as unknown as ExecuteHandlerDeps['checkpointStore'],
       auditLog: {
         append: vi.fn(async () => undefined),
+        listByChannelSession: vi.fn(async () => []), // the resend check: no earlier row
       } as unknown as ExecuteHandlerDeps['auditLog'],
       contractOverlay,
       customerUsage,
@@ -2119,9 +2120,8 @@ describe('MCP per-ingredient dispatch', () => {
 
       const parsed = JSON.parse((res as { content: Array<{ text: string }> }).content[0].text);
       expect(parsed.success).toBe(true);
-      // No mcp_dispatch receipt when the call landed on the server — the
-      // audit path only fires for extension-routed dispatches.
-      expect(audit.activities).toHaveLength(0);
+      // Its note says it landed on the server, not in the extension (2026-12-24: every call an app makes leaves one).
+      expect(audit.activities.map((a) => [a.target, a.detail?.split(',').slice(0, 2).join()])).toEqual([['fetch-thing', 'via=server,status=ok']]);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2647,6 +2647,16 @@ describe('MCP tool: recued_saveRecipe — op-step acceptance (D-182)', () => {
     expect(deps.recipeStore.get('mcp-op-step-recipe')).toBeTruthy();
   });
 
+  it('saves a recipe that names a contact no recipe reads by name, and tells the AI which step reads one', async () => {
+    const deps = dbDeps();
+    const res = await _testing.handleToolCall({ name: 'recued_saveRecipe', arguments: { recipe: { ...concreteRecipe,
+      steps: [{ id: 'msg', transform: 'template', template: 'Dear {{data.contact.ada@example.com.name}}' }] } } }, deps);
+    expect(errored(res)).toBe(false);
+    expect(JSON.parse(errText(res)).op_warnings).toEqual([expect.stringMatching(/ is always empty: .*core\.contact\.resolve/u)]);
+    const plain = await _testing.handleToolCall({ name: 'recued_saveRecipe', arguments: { recipe: concreteRecipe } }, dbDeps());
+    expect(JSON.parse(errText(plain))).not.toHaveProperty('op_warnings');
+  });
+
   it('saves a slotless op-step recipe (D-320 3d: new recipes name no connection)', async () => {
     const deps = dbDeps();
     const res = await _testing.handleToolCall(
@@ -2976,12 +2986,12 @@ describe('tools/list labels every tool: its title, and whether it only reads, fr
         { ...registryTool('recued-core/not-installed', 2), classification: 'unknown' },
       ]),
     } as unknown as McpDeps);
-    expect(tools.get('work.search')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.search'].title, ...READ });
-    expect(tools.get('work.create')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.create'].title, ...WRITE });
+    expect(tools.get('work_search')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.search'].title, ...READ });
+    expect(tools.get('work_create')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.create'].title, ...WRITE });
     // An installed recipe: its own name (SIMPLE_RECIPE's), and an unknown is held to a write's hints.
-    expect(tools.get('recued-core/mcp-test-recipe')?.annotations).toEqual({ title: 'MCP Test', ...WRITE });
+    expect(tools.get('recued-core_mcp-test-recipe')?.annotations).toEqual({ title: 'MCP Test', ...WRITE });
     // A recipe the store does not know keeps its name as its title, never an empty one.
-    expect(tools.get('recued-core/not-installed')?.annotations).toEqual({ title: 'recued-core/not-installed', ...WRITE });
+    expect(tools.get('recued-core_not-installed')?.annotations).toEqual({ title: 'recued-core/not-installed', ...WRITE });
   });
 
   it('labels the native tools with their own titles: the reads as reads, the rest as writes', async () => {

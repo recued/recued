@@ -14,8 +14,9 @@
  *    statement is read again first, and the reminder goes from the setting's mailbox to the tenant's email in Rental
  *    Book, under one reconciliation id per reminder, so it never goes twice: the first opens the tenancy's thread, the
  *    rest answer the one before. A No sends nothing and hands nothing over: the next is asked in its time.
- *  - **Its thread.** A reminder's own email landing back in the mailbox moves its case to that email's thread
- *    (`landed`), so the tenant's reply lands in the case, read for what they say of paying.
+ *  - **Its thread.** A reminder that went moves its case to its email's thread, as the send names it
+ *    (`reminder-thread.ts`), so the tenant's reply lands in the case, read for what they say of paying. Its own copy
+ *    landing back in the mailbox (`landed`) does the same where a send named none.
  *  - **Held.** While the automation is paused or off, has no model (a reply could not be read, so no reminder may go
  *    past one), or its mailbox cannot send or is not one it reads, a timer waits and is looked at again; nothing is
  *    decided.
@@ -25,8 +26,9 @@
  *  Spec: D-410 §12 (slice 12e). */
 import {
   AI_AUTOMATION_RENT_ALWAYS_ASKS, AI_AUTOMATION_RENT_ASK_KIND, AI_AUTOMATION_RENT_ASK_OPTIONS, AI_AUTOMATION_RENT_REMIND,
-  aiAutomationAiLine, aiAutomationInvoiceDayWords, aiAutomationListHas, aiAutomationOrderWithdrawnNote, aiAutomationRentAskMessage,
-  aiAutomationRentAskRows, aiAutomationRentNotice, aiAutomationRentOwes, aiAutomationRentReminderCall, aiAutomationRentTenantOf,
+  aiAutomationSentLine, aiAutomationInvoiceDayWords, aiAutomationListHas, aiAutomationOrderWithdrawnNote, aiAutomationRentAskMessage,
+  aiAutomationRentAskRows, aiAutomationRentCurrencyOf, aiAutomationRentNotice, aiAutomationRentOwes, aiAutomationRentReminderCall,
+  aiAutomationRentTenantOf,
   aiAutomationReminderMailboxHold, aiAutomationReplyWithAiLine, aiAutomationTurnSource, bookingLocalDay, gridAdmission,
   parseAiAutomationRentAskPayload, switchedOverAiAutomation, tenantRentDueDayOf,
   type AdmissionDecision, type AiAutomationAskRow, type AiAutomationCaseEvent, type AiAutomationCaseStep,
@@ -38,11 +40,11 @@ import {
 import { planApproval } from '@recued/gateway';
 
 import type { MailSendInput, MailSendResult } from '../collections/mail/mail-collection.js';
-import { mailChatAnswerReferences } from '../mail-chat-door/answers.js';
 import { mailThreadLinkKey } from '../storage/mail-work-store.js';
 import type { AiAutomationCase, AiAutomationCaseDetails, AiAutomationStore } from './ai-automation-store.js';
 import { approvalCellAllows } from './approval-cell.js';
 import { aiAutomationReplyReconciliationId, isAiAutomationReplyReconciliationId } from './case-reply.js';
+import { reminderAnswers, reminderParentOf, reminderSentOf } from './reminder-thread.js';
 import type { AiAutomationLiveTenancy, AiAutomationRentBook, AiAutomationTenancy } from './tenant-requests.js';
 
 /** A mail automation's dish, as rent reads it: its settings as stored, read through `switchedOverAiAutomation`. */
@@ -278,7 +280,7 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
     if (held === null) return;
     const read = known ?? await readTenancy(held.life.contract_id);
     const tenancy = read === null || read === 'unreadable' ? undefined : read;
-    const currency = rentOf(settingsOf(deps.dishById(held.dish_id)))?.currency;
+    const currency = aiAutomationRentCurrencyOf(rentOf(settingsOf(deps.dishById(held.dish_id))), tenancy);
     await deps.notice({ dish_id: held.dish_id, case_id, message: aiAutomationRentNotice(tenancy, currency, because, handed_over) })
       .catch((error: unknown) => {
         log('ai automation: a rent notice was not sent', { case_id, error: error instanceof Error ? error.message : String(error) });
@@ -323,10 +325,9 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
     held: RentCase, settings: DishAiAutomation, rent: AiAutomationTenantRentSetting, tenancy: AiAutomationTenancy,
     due_on: string, reminder: number, details: AiAutomationCaseDetails,
   ): AiAutomationPreparedCall => {
-    const aiLine = aiAutomationAiLine(settings);
+    const aiLine = aiAutomationSentLine(settings);
     return aiAutomationRentReminderCall({
-      tenancy, currency: rent.currency, due_on, reminder, from: rent.from,
-      ...(settings.voice?.speaks_for !== undefined ? { voice: settings.voice.speaks_for } : {}),
+      tenancy, currency: aiAutomationRentCurrencyOf(rent, tenancy), due_on, reminder, from: rent.from,
       ...(aiLine !== undefined ? { ai_line: aiLine } : {}),
       // Its earlier reminders went to the tenant the case opened with: one changed since is said in the ask.
       ...(held.life.reminders > 0 ? { sent_to: details.sender } : {}),
@@ -420,7 +421,7 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
       readonly to: string; readonly from: string; readonly subject: string; readonly body: string; readonly due_on: string;
       readonly reminder: number;
     };
-    const parent = details.reminder_mail === undefined ? null : deps.readMail(details.reminder_mail);
+    const parent = reminderParentOf(details, deps.readMail);
     const reconciliation_id = aiAutomationReplyReconciliationId(case_id, call.settles);
     const which = `its reminder for the rent due on ${aiAutomationInvoiceDayWords(args.due_on) ?? args.due_on}`;
     let sent: MailSendResult;
@@ -428,12 +429,8 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
       sent = await deps.sendMail(args.from, {
         to: [args.to],
         subject: args.subject,
-        body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationAiLine(settings)),
-        ...(parent?.rfc_message_id !== undefined
-          ? { in_reply_to: `<${parent.rfc_message_id}>`,
-            references: mailChatAnswerReferences(parent.in_reply_to !== undefined ? [parent.in_reply_to] : [], parent.rfc_message_id) }
-          : {}),
-        ...(details.thread_id !== null ? { thread_id: details.thread_id } : {}),
+        body_text: aiAutomationReplyWithAiLine(args.body, aiAutomationSentLine(settings)),
+        ...reminderAnswers(details, parent, args.from),
         reconciliation_id,
       });
     } catch (error) {
@@ -446,6 +443,13 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
         ? `${which} was not sent (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})`
         : `${which} may have gone, and Recued could not tell: look in the mailbox's sent mail before you send it again`);
       return;
+    }
+    // Its thread, from the send itself: its copy may never land here, and the client's answer must be heard either way.
+    const went = reminderSentOf(args.from, sent, parent);
+    if (went !== undefined) {
+      try { await deps.store.reminderLanded(case_id, went); } catch (error) {
+        log('ai automation: a rent reminder\'s thread was not kept', { case_id, error: error instanceof Error ? error.name : 'error' });
+      }
     }
     const after = rentCase(case_id);
     if (after !== null && after.life.reminded === true && after.life.due_on === args.due_on && after.life.slot === args.reminder) {

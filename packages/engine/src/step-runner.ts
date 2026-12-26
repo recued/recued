@@ -1,3 +1,4 @@
+import { trackList } from './list-coverage.js';
 import type {
   AccessKind,
   Actor,
@@ -5,6 +6,7 @@ import type {
   EntityTouch,
   ExecutionSource,
   IngredientManifest,
+  PrefetchStep,
   RecipeStep,
   StepMeta,
   StepOptions,
@@ -26,6 +28,11 @@ import {
   // D-410 slice 1c — a call refused at the record it settles.
   isOpTermRefusal,
   RUN_REFUSALS_MAX,
+  // D-348 §8.7 — a loop that saves files counts the ones it did not save.
+  kernelIngredientSavesFile,
+  NOTIFICATION_DELIVERY_CHANNELS,
+  stripCorePrefix,
+  type NotificationDeliveryChannel,
   readBrowserFailure,
   isContainerPickDetail,
   isCreatePlanDetail,
@@ -33,6 +40,8 @@ import {
   isPreflightRequiredSignal,
   isRef,
   markResolvedInput,
+  mergeArgEdits,
+  namesLoopEntry,
   hashForeachCheckpointSource,
   parseDataEntityRef,
   parsePlatformRecordTargetId,
@@ -54,6 +63,8 @@ import { getTransform } from '@recued/transforms';
 import { estimateSize } from '@recued/cache';
 import type { ExecutionContext, StepLog } from './types.js';
 import { requireRecipe } from './require-recipe.js';
+import { leaveOutBlankSettings, resolveStepArgs } from './step-args.js';
+import { withCardFormats } from './card-formats.js';
 import { evaluateCondition } from './condition.js';
 import { createTransformContext } from './context.js';
 import {
@@ -63,9 +74,40 @@ import {
   type StepTouchDescriptor,
 } from '@recued/provenance';
 import { prefetchSharedRefs } from './shared-prefetch.js';
-import { isPrototypeSensitiveKey, setNamespaceValue } from './store-safety.js';
+import { setNamespaceValue } from './store-safety.js';
 import { recipesEqual, canonicalJsonString } from '@recued/recipes';
 import { sha256Hex } from '@recued/crypto/hash';
+
+/** D-103 — read the records a step names in its text (`{{shared.…}}`, `{{data.shared.…}}`, a memory, a record's
+ *  annotations, links and rollups) into the stores, for the sync resolver to walk. Nothing to do when the host wires no
+ *  resolver. One that cannot be read is not there: the step sees undefined, as for a record that does not exist. */
+export const loadNamedRecords = async (
+  step: RecipeStep | PrefetchStep,
+  ctx: Pick<ExecutionContext, 'stores' | 'sharedResolvers'>,
+): Promise<void> => {
+  if (!ctx.sharedResolvers) return;
+  try {
+    await prefetchSharedRefs(step, ctx.stores, ctx.sharedResolvers);
+  } catch { /* what could be read is in the stores */ }
+};
+
+// A fan-out that reached nobody has a legacy `failed` list that includes channels never set up.
+// Only the dispatcher knows which were configured. Keep that fact until the step log takes it,
+// without adding anything to the value passed to the recipe or sent over RPC.
+const attemptedMisses = new WeakMap<object, readonly NotificationDeliveryChannel[]>();
+export const recordNotificationMisses = (answer: object, channels: readonly NotificationDeliveryChannel[]): void => {
+  attemptedMisses.set(answer, channels);
+};
+
+/** The dispatcher knows which channels were attempted. A similarly named field from any other ingredient
+ *  is ordinary data. The recipe still reads the original result, including in a loop. */
+const missedChannels = (step: RecipeStep, ctx: ExecutionContext, result: unknown): readonly NotificationDeliveryChannel[] => {
+  if (result === null || typeof result !== 'object' || !('failed' in result) || !Array.isArray(result.failed)
+    || result.failed.length === 0 || stripCorePrefix(extractIngredientSlug(step, ctx)) !== 'notification-send') return [];
+  return attemptedMisses.get(result) ?? result.failed.filter(
+    (channel): channel is NotificationDeliveryChannel => NOTIFICATION_DELIVERY_CHANNELS.includes(channel),
+  );
+};
 
 /** Execute a single recipe step. Returns a StepLog.
  *
@@ -77,7 +119,13 @@ import { sha256Hex } from '@recued/crypto/hash';
  *  failures accumulate into the result array without aborting the
  *  step. Output is an array of per-iteration results
  *  `{ ok, result?, error? }`. */
-export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<StepLog> => {
+export const runStep = async (
+  step: RecipeStep,
+  ctx: ExecutionContext,
+  /** The caller has read the records this step names (`loadNamedRecords`), and the step is to work on those same values,
+   *  each turn of a loop included: the step cache made its key from them. */
+  recordsLoaded = false,
+): Promise<StepLog> => {
   const start = Date.now();
   const type = stepType(step as unknown as Record<string, unknown>) as StepLog['type'];
   const id = step.id;
@@ -150,6 +198,9 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
       `step '${id}' is a foreach: a recorded value cannot stand in for its items`,
     );
   }
+  // Before the loop below, too: its list and its `skip_when` may name a record, and read nothing until 2026-12-24.
+  if (!recordsLoaded) await loadNamedRecords(step, ctx);
+
   // D-201 Slice 10BN (10BM finding 1) — a loop that finished stands in as
   // `runForeach` returned it, the approved loop and a later one alike. Down a
   // plain step's path its items' `skip_when` and `fail_on` were read once with
@@ -180,7 +231,7 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
     // already in the corpus and neither author was wrong to write what they
     // wrote — the reading of each is unambiguous, only the behaviour was.
     const skip = step.skip_when;
-    if (typeof skip === 'string' && skip.length > 0 && !ITEM_REF_IN_CONDITION.test(skip)
+    if (typeof skip === 'string' && skip.length > 0 && !namesLoopEntry(skip)
       && evaluateCondition(skip, ctx.stores)) {
       setNamespaceValue(ctx.stores.step as Record<string, unknown>, id, null);
       return {
@@ -191,18 +242,8 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
     }
     // `stop_when` is one decision about the whole step, so it reads the collected
     // result once the loop is done — `runForeach` strips it from each iteration.
-    const log = await runForeach(step, ctx, foreachRef, type, start);
+    const log = await runForeach(step, ctx, foreachRef, type, start, recordsLoaded);
     return log.error === null && stopsRun(step, ctx) ? { ...log, stopped: true } : log;
-  }
-
-  // D-103: pre-fetch any `{{shared.*}}` / `{{data.shared.*}}` refs into
-  // `stores.shared` / `stores.data.shared` so the sync resolver pipeline
-  // can walk them. No-op when no resolvers are wired. Failures degrade
-  // silently — missing keys surface as undefined via walkPath.
-  if (ctx.sharedResolvers) {
-    try {
-      await prefetchSharedRefs(step, ctx.stores, ctx.sharedResolvers);
-    } catch { /* best-effort pre-fetch */ }
   }
 
   // skip_when check. A replayed step's was answered before the stop, a later
@@ -258,8 +299,11 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
         setNamespaceValue(ctx.stores.step as Record<string, unknown>, field, value);
       }
     }
+    trackList(step, result, ctx.stores);
     trackContextSize(ctx, result);
 
+    const misses = type === 'ingredient' ? missedChannels(step, ctx, result) : [];
+    const delivery = misses.length ? { failed_channels: [...new Set(misses)] } : {};
     // fail_on check
     if (step.fail_on && evaluateCondition(step.fail_on, ctx.stores)) {
       // D-232 § 21 — a guard that says WHAT it is says so in `details.fail_kind`.
@@ -279,7 +323,7 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
         failReasonOf(step) ?? `fail_on triggered on step ${id}`,
         failKind === 'policy' || failKind === 'config' ? { fail_kind: failKind } : {},
       );
-      return { id, type, skipped: false, result, error, duration_ms: Date.now() - start };
+      return { id, type, skipped: false, result, error, duration_ms: Date.now() - start, ...delivery };
     }
 
     // stop_when — after `fail_on`, so a failure on the same step wins.
@@ -295,6 +339,7 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
 
     return {
       id, type, skipped: false, result, error: null, duration_ms: Date.now() - start,
+      ...delivery,
       ...(stopped ? { stopped: true } : {}),
     };
   } catch (e) {
@@ -526,6 +571,7 @@ const replayedLoop = (
 ): StepLog => {
   throwIfRunKilled(ctx);
   setNamespaceValue(ctx.stores.step as Record<string, unknown>, step.id, value);
+  trackList(step, value, ctx.stores);
   trackContextSize(ctx, value);
   const entries: readonly unknown[] | undefined = Array.isArray(value) ? value : undefined;
   const log: StepLog = {
@@ -558,6 +604,7 @@ const runForeach = async (
   foreachRef: unknown,
   type: StepLog['type'],
   start: number,
+  recordsLoaded: boolean,
 ): Promise<StepLog> => {
   const id = step.id;
   const resolved = resolveValue(foreachRef, ctx.stores);
@@ -662,8 +709,15 @@ const runForeach = async (
   // source scan, not each item." (The source-scan ref itself has no
   // entity_id — it's a collection root — so foreach loops emit zero
   // links by design.)
+  const missed = new Set<NotificationDeliveryChannel>();
   enterForeach(ctx);
   try {
+    // A resumed loop has already sent these notices. Read the saved outcomes without sending again.
+    for (const entry of results) {
+      if (!entry.ok || entry.skipped) continue;
+      storesMut.item = entry.item;
+      for (const channel of missedChannels(innerStep, ctx, entry.result)) missed.add(channel);
+    }
     for (let index = startIndex; index < resolved.length; index++) {
       const item = resolved[index];
       storesMut.item = item;
@@ -673,7 +727,8 @@ const runForeach = async (
       const previousTurns = ctx.foreachIndices;
       ctx.foreachIndices = [...(previousTurns ?? []), index];
       try {
-        const log = await runStep(innerStep, ctx);
+        const log = await runStep(innerStep, ctx, recordsLoaded);
+        for (const channel of log.failed_channels ?? []) missed.add(channel);
         if (log.error) {
           results.push({ ok: false, error: log.error, item });
         } else {
@@ -723,7 +778,8 @@ const runForeach = async (
       // D-402 slice C — and a trial of a draft asks before every change, each item's included.
       if (
         resumingThisStep && ctx.resumeFrom?.gated_step_id === id
-        && (ctx.resumeFrom.egress_bound !== undefined || ctx.resumeFrom.resource_review !== undefined || ctx.trial === true)
+        && (ctx.resumeFrom.egress_bound !== undefined || ctx.resumeFrom.resource_review !== undefined
+          || ctx.resumeFrom.foreach_progress?.single_message === true || ctx.trial === true)
       ) {
         ctx.resumeFrom = undefined;
       }
@@ -739,6 +795,7 @@ const runForeach = async (
   // step state like any other result — count it toward the context-size
   // budget the non-foreach path already tracks.
   trackContextSize(ctx, results);
+  trackList(step, results, ctx.stores);
   // ⛔ The tally rides on the step log, NOT in `errors[]`. Pushing a warn there
   // would give every partially-failing run an `error_category` in history
   // (`history-handler.ts` reads `errors[0].code` unconditionally) and print it
@@ -758,6 +815,11 @@ const runForeach = async (
       refusals.push({ index, refusal: error.details.refusal });
     }
   });
+  // D-348 §8.7 (ruled 2026-12-20) — a loop over a file save counts the items that left their file unsaved, so an
+  // automation that saved some of its files and not others can tell the owner (`runFilesUnsaved`).
+  const ingredient = (step as { ingredient?: unknown }).ingredient;
+  const filesUnsaved = failures.length > 0 && typeof ingredient === 'string' && kernelIngredientSavesFile(ingredient)
+    ? failures.length : 0;
   return {
     id,
     type,
@@ -765,16 +827,22 @@ const runForeach = async (
     result: results,
     error: null,
     duration_ms: Date.now() - start,
+    ...(missed.size > 0 ? { failed_channels: [...missed] } : {}),
     foreach: {
       items: results.length,
       failed: failures.length,
       ...(paused > 0 ? { mail_paused: paused } : {}),
       ...(refused > 0 ? { refused, ...(refusals.length > 0 ? { refusals } : {}) } : {}),
+      ...(filesUnsaved > 0 ? { files_unsaved: filesUnsaved } : {}),
     },
   };
 };
 
-const runTransform = (step: RecipeStep, ctx: ExecutionContext): unknown => {
+/** What a transform can reach of a run: its values, and what the host adds. */
+type TransformRun = Pick<ExecutionContext, 'stores' | 'extendBudget' | 'readEnrichmentRow' | 'piiLedgerStore' | 'piiKnownValues'>;
+
+/** Exported for `settled-steps.ts`, which works a step out before the run. */
+export const runTransform = (step: RecipeStep, ctx: TransformRun): unknown => {
   const {
     id: _, transform: name, skip_when: __, fail_on: ___, stop_when: ____, ...params
   } = step as Record<string, unknown>;
@@ -790,7 +858,8 @@ const runTransform = (step: RecipeStep, ctx: ExecutionContext): unknown => {
 };
 
 /** Resolve params but preserve condition strings in to_checklist items and any/all conditions. */
-const resolveTransformParams = (params: Record<string, unknown>, name: string, ctx: ExecutionContext): Record<string, unknown> => {
+const resolveTransformParams = (params: Record<string, unknown>, name: string, ctx: Pick<ExecutionContext, 'stores'>): Record<string, unknown> => {
+  if (name === 'to_summary') return resolveDeep(withCardFormats(params), ctx.stores) as Record<string, unknown>;
   if (name === 'to_checklist' && Array.isArray(params.items)) {
     return {
       ...resolveDeep(params, ctx.stores) as Record<string, unknown>,
@@ -828,15 +897,11 @@ const resolveTransformParams = (params: Record<string, unknown>, name: string, c
   return resolveDeep(params, ctx.stores) as Record<string, unknown>;
 };
 
-/** Does a condition read the per-iteration binding? Decides whether a
- *  `foreach` step's `skip_when` gates the STEP or each ITEM. */
-const ITEM_REF_IN_CONDITION = /\{\{\s*item(?:\.|\s*\}\})/;
-
 /** Does this step's `stop_when` hold now that it has run? Read against the live
  *  stores, so it sees the step's own result. Exported for the L2 step-cache
  *  replay, which bypasses `runStep` and must still end the run where a fresh
  *  run would. */
-export const stopsRun = (step: RecipeStep, ctx: ExecutionContext): boolean =>
+export const stopsRun = (step: RecipeStep, ctx: Pick<ExecutionContext, 'stores'>): boolean =>
   step.stop_when !== undefined && evaluateCondition(step.stop_when, ctx.stores);
 
 /** Resolve step.ingredient to a concrete slug. Handles the kernel
@@ -955,8 +1020,7 @@ const isCatalogOpInputShape = (input: Record<string, unknown>): boolean =>
  *  `arg_overrides` over the GATED step's authored/prefilled `input`, producing
  *  a NEW object (never mutating the step's `input` literal).
  *
- *  - PLAIN step → shallow flat merge over `input` (today's behavior, unchanged
- *    and byte-identical for a no-override resume).
+ *  - PLAIN step → apply edits directly to `input`.
  *  - CATALOG-OP step (`{ operation, args:{…} }`) → the two structural keys
  *    (`operation` / `connection`) and a wholesale `args` replacement stay
  *    top-level; every other override key descends INTO a fresh `input.args`
@@ -971,34 +1035,23 @@ export const mergeArgOverrides = (
   input: Record<string, unknown>,
   overrides: Record<string, unknown>,
 ): Record<string, unknown> => {
-  const merged: Record<string, unknown> = { ...input };
+  const catalog = isCatalogOpInputShape(input);
+  const merged = catalog ? { ...input } : mergeArgEdits(input, overrides);
   copyResolvedInputFields(input, merged);
-  if (!isCatalogOpInputShape(input)) {
-    for (const [key, value] of Object.entries(overrides)) {
-      if (!isPrototypeSensitiveKey(key)) merged[key] = value;
-    }
-    return merged;
-  }
+  if (!catalog) return merged;
   // Catalog-op step: split the overrides into structural (top-level) and
   // content (into `args`). A wholesale `args` override (the legacy whole-
   // payload form) REPLACES the authored payload and becomes the base the
   // content keys then merge over; otherwise the authored `args` is cloned so
   // the step's payload literal is never mutated across re-runs.
   const wholesaleArgs = overrides.args;
-  const mergedArgs: Record<string, unknown> =
-    wholesaleArgs !== null && typeof wholesaleArgs === 'object' && !Array.isArray(wholesaleArgs)
-      ? { ...(wholesaleArgs as Record<string, unknown>) }
-      : { ...(input.args as Record<string, unknown>) };
-  for (const [key, value] of Object.entries(overrides)) {
-    if (isPrototypeSensitiveKey(key)) continue;
-    if (key === 'args') continue; // already folded into the args base above
-    if (CATALOG_STRUCTURAL_OVERRIDE_KEYS.has(key)) {
-      merged[key] = value;
-    } else {
-      mergedArgs[key] = value;
-    }
+  const base = wholesaleArgs !== null && typeof wholesaleArgs === 'object' && !Array.isArray(wholesaleArgs)
+    ? wholesaleArgs : input.args;
+  const edits = Object.fromEntries(Object.entries(overrides).filter(([key]) => key !== 'args' && !CATALOG_STRUCTURAL_OVERRIDE_KEYS.has(key)));
+  for (const key of CATALOG_STRUCTURAL_OVERRIDE_KEYS) {
+    if (Object.hasOwn(overrides, key)) merged[key] = overrides[key];
   }
-  merged.args = mergedArgs;
+  merged.args = mergeArgEdits(base as Record<string, unknown>, edits);
   return merged;
 };
 
@@ -1015,59 +1068,28 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
   // with manifest defaults. Non-object resolution falls back to `{}`.
   const rawInput = s.input;
   let input: Record<string, unknown>;
+  let keptDraftFields: string[] | undefined;
   if (typeof rawInput === 'string' && isRef(rawInput)) {
     const resolved = resolveValue(rawInput, ctx.stores);
     input = (resolved && typeof resolved === 'object' && !Array.isArray(resolved))
       ? markResolvedInput(resolved as Record<string, unknown>)
       : {};
+    // Not in a loop: a part that one of its items lacks is refused, because no approval would name it.
+    if (stripCorePrefix(ingredientSlug) === 'mail-draft-update' && ctx.stores.item === undefined) {
+      input = leaveOutBlankSettings(ingredientSlug, input, ctx.stores, requireRecipe(ctx));
+    }
   } else {
-    input = (rawInput as Record<string, unknown>) ?? {};
+    const written = (rawInput as Record<string, unknown>) ?? {};
+    input = leaveOutBlankSettings(ingredientSlug, written, ctx.stores, requireRecipe(ctx));
+    if (stripCorePrefix(ingredientSlug) === 'mail-draft-update' && !Object.hasOwn(written, 'keep') && Array.isArray(input.keep)) {
+      keptDraftFields = input.keep;
+    }
   }
 
-  // D-173 N.5 — edit-aware resume merge. When the run is resuming from a
-  // preflight checkpoint that carried `arg_overrides` (the admin-only
-  // `reception.inbox.approve` rpc approved-with-edits), shallow-merge the
-  // overrides over THIS step's authored/prefilled args — but ONLY for the
-  // GATED STEP (`s.id === ctx.resumeFrom.gated_step_id`). Every other step
-  // on the resume path is left byte-identical to today's binary-gate
-  // resume, and a resume with no `arg_overrides` at all is untouched.
-  //
-  // Boundary (D-173 N.5 MUST). `ctx.resumeFrom.arg_overrides` is the ONLY
-  // source read here; the host populates it EXCLUSIVELY from the consumed
-  // checkpoint (`buildResumeInputs` off `checkpoint.arg_overrides`), never
-  // from caller / channel / context input — so no non-inbox path can reach
-  // this merge. The override values were already allowlist-validated by
-  // `reception.inbox.approve` against the operation's `ArgEditSchema`
-  // (N.6), so the merge is wholesale (no re-allowlisting here).
-  //
-  // The merge produces a NEW object — it never mutates the step's authored
-  // `input` literal (which would corrupt the recipe definition across
-  // re-runs). Override keys win over authored keys; `__proto__` /
-  // `constructor` / `prototype` override keys are dropped (a corrupted /
-  // hostile on-disk checkpoint can never inject prototype pollution into
-  // the dispatched payload — defense in depth behind isCheckpoint's
-  // narrowing). Override values are concrete (the user typed them at
-  // approve time), so they are NOT re-resolved as `{{ref}}`s downstream.
-  //
-  // D-157 N.5 (args-aware) — a CATALOG-OP step nests its operation's
-  // editable args INSIDE `input.args` (the N.18 decomposer compiles the
-  // gated step as `{ operation, args }`, and the catalog gateway dispatches
-  // `asRecord(input.args)`). The inbox's `reception.inbox.approve` writes
-  // the validated edits as FLAT allowlist keys (`title` / `body` /
-  // `source_id` / …) — the args payload's OWN field names, not wrapped in an
-  // `args` envelope. So for a catalog-op step the overrides are merged INTO
-  // `input.args` (a fresh args object), where the gateway reads them, rather
-  // than landing flat BESIDE `input.args` (where the gateway would ignore
-  // them). The two top-level catalog-structural keys the gateway reads off
-  // `input` directly — `operation` (`extractCatalogCall`) and `connection`
-  // (`resolveCatalogConnection`'s `input.connection` fallback) — plus a
-  // wholesale `args` replacement stay TOP-LEVEL; only the remaining
-  // (content) override keys descend into `args`. A PLAIN (non-catalog) step
-  // keeps the flat merge unchanged. This changes ONLY the nesting of where
-  // an allowlisted override lands — never the Boundary: overrides are still
-  // read solely from `resumeFrom.arg_overrides` (checkpoint-sourced),
-  // already allowlist-validated, gated-step-only, prototype-safe, and a
-  // no-override resume is byte-identical.
+  // D-173 N.5 — only the gated step takes edits from the consumed checkpoint.
+  // The approval form has already checked them against its editable fields.
+  // Apply them to concrete arguments, never reinterpreting a catalog edit as
+  // a recipe reference or overwriting a group that an item reference supplies.
   const resumeFrom = (ctx.executionPhase ?? 'sequential') === (ctx.resumeFrom?.execution_phase ?? 'sequential')
     ? ctx.resumeFrom : undefined;
   // D-173 capstone — resume-time prefill re-seed (the gated step's resolved
@@ -1103,13 +1125,8 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
       input = { ...input, args: capturedInput };
     }
   }
-  if (
-    resumeFrom?.arg_overrides !== undefined
-    && typeof s.id === 'string'
-    && s.id === resumeFrom.gated_step_id
-  ) {
-    input = mergeArgOverrides(input, resumeFrom.arg_overrides);
-  }
+  const edits = typeof s.id === 'string' && s.id === resumeFrom?.gated_step_id
+    ? resumeFrom.arg_overrides : undefined;
 
   const output = s.output as Record<string, string> | undefined;
   const piiFields = s.pii_fields as string[] | undefined;
@@ -1151,6 +1168,7 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
     stepMeta.resource_review = resumeFrom.resource_review;
   }
   stepMeta.recipe_definition_sha256 = ctx.recipeDefinitionSha256 ?? sha256Hex(canonicalJsonString(requireRecipe(ctx)));
+  if (keptDraftFields) stepMeta.keep_draft_fields = keptDraftFields;
   if (ctx.governing_recipe_grant !== undefined) stepMeta.governing_recipe_grant = ctx.governing_recipe_grant;
   if (ctx.entry_tool_name !== undefined) stepMeta.entry_tool_name = ctx.entry_tool_name;
   if (ctx.preapprovalAddressing) stepMeta.invocation_path = preapprovalStepPath(
@@ -1179,35 +1197,11 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
     throw new Error('The held step no longer resolves to the reviewed operation.');
   }
   if (isCatalogForm(manifest) && manifest) {
-    // D-173 capstone — resolve the catalog op's `args` payload BEFORE the
-    // gateway reads it. The N.18 decomposer compiles the gated step as
-    // `input: { operation, args: '{{context.event.payload}}' }` — a STRING
-    // `{{ref}}`, not a literal object. The catalog gateway reads
-    // `asRecord(input.args)` directly (it does NOT resolve refs — refs are a
-    // dispatch-layer concern), so a ref-shaped `args` would coerce to `{}` and
-    // the projection payload (title/body/…) would be silently dropped at the
-    // gateway — on a fresh dispatch AND on every resume. Resolving here makes
-    // `input.args` the concrete payload object the gateway dispatches and the
-    // N.5 args-aware merge nests edits into (`isCatalogOpInputShape` now sees an
-    // object). A literal-object `args` (the simple-form / pre-resolved case)
-    // round-trips unchanged through `resolveDeep`; `operation` / `connection`
-    // are read off `input` directly and left untouched. The wholesale
-    // `arg_overrides.args` an inbox approve writes was already merged over
-    // `input` above, so its concrete object wins and resolveDeep is a no-op on
-    // it (the values are user-typed literals, not refs).
-    // Resolve the catalog op's `args` payload BEFORE the gateway reads it,
-    // whether it is a STRING `{{ref}}` (the N.18 decomposer's
-    // `'{{context.event.payload}}'` form) OR a literal OBJECT whose values are
-    // refs (a hand-authored op step like `{ file_id: '{{step.pick.id}}' }`).
-    // `resolveDeep` recurses object values (resolving inner refs, preserving
-    // type) and is a no-op on a concrete object with no refs — so a wholesale
-    // `arg_overrides.args` of user-typed literals round-trips unchanged. Without
-    // resolving the object case, every ref VALUE in an authored `args` object
-    // reached the adapter as a literal `{{…}}` string (Codex review).
-    const resolvedInput =
-      input.args !== undefined
-        ? { ...input, args: resolveDeep(input.args, ctx.stores) }
-        : input;
+    // Resolve both a whole payload reference and references inside it before
+    // applying the correction. A loop's grouped argument can itself be {{item}}.
+    const authored = input.args === undefined ? input
+      : { ...input, args: resolveStepArgs(input.args, ctx.stores, requireRecipe(ctx)) };
+    const resolvedInput = edits === undefined ? authored : mergeArgOverrides(authored, edits);
     const resolvedArgs = resolvedInput.args && typeof resolvedInput.args === 'object' && !Array.isArray(resolvedInput.args)
       ? resolvedInput.args as Record<string, unknown> : {};
     if (recovered) {
@@ -1240,10 +1234,13 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
           s.id,
           { input: resolvedArgs },
         );
+        if (isInsideForeach(ctx)) e.foreach_call = resolvedArgs;
       }
       throw e;
     }
   }
+
+  if (edits !== undefined) input = mergeArgOverrides(input, edits);
 
   // ── Simple-form (non-catalog) dispatch — `invokeGoverned`. PERMANENT, not
   //    "legacy to delete" (D-182 §10.4's "delete the ingredient: resolution
@@ -1298,11 +1295,11 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
   } catch (e) {
     // ⛔ THREE GUARDS, each learned by breaking something:
     //
-    // 1. NOT inside a `foreach`. Every iteration's inner `runStep` writes to
-    //    `step.<same id>`, so a capture here would clobber the last-completed
-    //    iteration's result that the pause path documents as its observed
-    //    artifact — and "which iteration's input?" has no answer. A gated step
-    //    needing a prefill is never a fan-out.
+    // 1. NOT into the state inside a `foreach`. Every iteration's inner
+    //    `runStep` writes to `step.<same id>`, so a capture here would clobber
+    //    the last-completed iteration's result that the pause path documents as
+    //    its observed artifact. The held item's goes with the signal instead:
+    //    without it an approval for one item named the recipe and nothing else.
     // 2. RESOLVE first. Object-shaped `input` reaches this branch RAW (the
     //    dispatch layer resolves it), so capturing verbatim would put literal
     //    `{{item}}` / `{{step.x}}` strings into the inbox prefill — the owner
@@ -1313,18 +1310,15 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
     //    a key carrying no information — churn on every inputless gate, and a
     //    reader could mistake the empty object for "the args were empty"
     //    rather than "there were none". Absent stays absent.
-    if (
-      isPreflightRequiredSignal(e)
-      && typeof s.id === 'string'
-      && !isInsideForeach(ctx)
-    ) {
+    if (isPreflightRequiredSignal(e) && typeof s.id === 'string') {
       const resolved = resolveDeep(input, ctx.stores);
       const heldInput =
         resolved && typeof resolved === 'object' && !Array.isArray(resolved)
           ? (resolved as Record<string, unknown>)
           : {};
       if (Object.keys(heldInput).length > 0) {
-        setNamespaceValue(
+        if (isInsideForeach(ctx)) e.foreach_call = heldInput;
+        else setNamespaceValue(
           ctx.stores.step as Record<string, unknown>,
           s.id,
           { input: heldInput },

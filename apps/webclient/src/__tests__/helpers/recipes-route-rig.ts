@@ -355,6 +355,7 @@ export const mountRoute = (overrides: {
   fileReadCaller?: RecipeFileReadCaller;
   connectionsListCaller?: RecipesConnectionsListCaller;
   runnabilityCaller?: RecipesRunnabilityCaller | null;
+  piiCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['piiCaller'];
   schedulesListCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['schedulesListCaller'];
   schedulesCreateCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['schedulesCreateCaller'];
   autoRunListCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['autoRunListCaller'];
@@ -380,6 +381,7 @@ export const mountRoute = (overrides: {
   /** A settings form mounts on `document.body` (D-319 "Running as"). */
   body?: boolean;
   recordRefSearchCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['recordRefSearchCaller'];
+  projectCallers?: Parameters<typeof bootstrapRecipesRoute>[0]['projectCallers'];
   history?: FakeHistory;
   document?: FakeDoc;
   root?: FakeEl;
@@ -447,6 +449,7 @@ export const mountRoute = (overrides: {
     ...(runnabilityCaller !== null
       ? { runnabilityCaller }
       : {}),
+    ...(overrides.piiCaller !== undefined ? { piiCaller: overrides.piiCaller } : {}),
     ...(overrides.schedulesListCaller !== undefined
       ? { schedulesListCaller: overrides.schedulesListCaller }
       : {}),
@@ -498,6 +501,9 @@ export const mountRoute = (overrides: {
     ...(overrides.subscribe !== undefined ? { subscribe: overrides.subscribe } : {}),
     ...(overrides.recordRefSearchCaller !== undefined
       ? { recordRefSearchCaller: overrides.recordRefSearchCaller }
+      : {}),
+    ...(overrides.projectCallers !== undefined
+      ? { projectCallers: overrides.projectCallers }
       : {}),
   });
   return {

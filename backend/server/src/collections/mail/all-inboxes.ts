@@ -91,6 +91,7 @@ export async function listAllMailInboxes(
         source, folder, nextWakeAt: inboxPage?.next_wake_at, rows: records.map(({ record_id, received_at, hot_fields }): MailAllInboxesRow => ({
           slug, record_id, received_at,
           from: typeof hot_fields.from === 'string' ? hot_fields.from : '',
+          ...(typeof hot_fields.sender_name === 'string' ? { sender_name: hot_fields.sender_name } : {}),
           subject: typeof hot_fields.subject === 'string' ? hot_fields.subject : '',
           is_read: hot_fields.is_read === false || hot_fields.is_read === 0 ? false
             : hot_fields.is_read === true || hot_fields.is_read === 1 ? true : null,

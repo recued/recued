@@ -18,6 +18,8 @@
  *    `prototype` never resolve, and nothing inherited does.
  *  Anything else is `undefined`, which a cell shows as "—". */
 
+import { asCurrencyCode, NUMERIC_FIELD_KINDS, type AmountCurrency } from '@recued/contracts';
+
 const UNSAFE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 const walk = (value: unknown, segments: readonly string[]): unknown => {
@@ -36,3 +38,14 @@ const walk = (value: unknown, segments: readonly string[]): unknown => {
 /** The value a table column shows for one row. */
 export const tableFieldValue = (row: unknown, field: string): unknown =>
   typeof field === 'string' && field.length > 0 ? walk(row, field.split('.')) : undefined;
+
+/** Align a whole column by its declaration. An amount can arrive as text and an ID as a number. */
+export const isNumericColumn = ({ type, format, kind }: { type?: unknown; format?: unknown; kind?: unknown }): boolean =>
+  type !== 'action' && (format === 'currency' || format === 'number' || format === 'percent'
+    || typeof kind === 'string' && NUMERIC_FIELD_KINDS.has(kind));
+
+/** The currency of one cell of a money column: the row's own, where the column names the field that holds it, else the column's.
+ *  A column that asks the row, and gets no answer from either, is not known to be in dollars. */
+export const cellCurrency = (row: unknown, column: { readonly currency?: AmountCurrency; readonly currency_field?: string }): AmountCurrency =>
+  (column.currency_field === undefined ? column.currency
+    : asCurrencyCode(tableFieldValue(row, column.currency_field)) ?? column.currency ?? null);

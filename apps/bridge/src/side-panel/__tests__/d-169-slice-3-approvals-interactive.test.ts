@@ -128,6 +128,20 @@ const ask = {
 };
 
 describe('D-169 P2 Slice 3 — interactive approvals section', () => {
+  it.each([false, true])('opens a waiting review on the paired server without any answer control, approval mode %s', interactive => {
+    const onAnswer = vi.fn();
+    const row = { ...ask, title: 'Approve: Send an email', text: 'Read what it would do, then decide.', options: [],
+      owner_review: { kind: 'preapproval' as const, proposal_id: 'pap_email' } };
+    const section = renderApprovalsSection(makeFakeDocument() as unknown as Document, frame([row]), NOW,
+      { serverUrl: 'wss://alice.example.test:8443/ws', ...(interactive ? { onAnswer } : {}) }) as unknown as FakeEl;
+    expect(allText(section)).toContain(row.title);
+    expect(collectByAttr(section, 'href').map(el => el.getAttribute('href'))).toEqual([
+      'https://alice.example.test:8443/#approvals/preapproval/pap_email',
+    ]);
+    expect(collectByAttr(section, ASK_CARD_OPTION_ATTR)).toHaveLength(0);
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
   it('renders an interactive card per open ask when onAnswer is wired', () => {
     const onAnswer = vi.fn();
     const doc = makeFakeDocument();

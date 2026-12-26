@@ -6,6 +6,8 @@ import type { CustomerAccountPaymentCorrectionPrepareInput,CustomerAccountPaymen
 import type { CustomerAccountPaymentService } from './customer-account-payment-service.js';
 import type { CustomerPaymentCorrectionService,CustomerPaymentCorrectionPlan } from './customer-payment-correction-service.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
+import { earlierAccountPaymentCorrectionQuestion } from './earlier-money-questions.js';
+import { accountPaymentCorrectionQuestion } from './money-questions.js';
 import { QuoteSignoffError,type QuoteSignoffService } from './quote-signoff-service.js';
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const invalid = (message: string): never => { throw new QuoteSignoffError('customer_account_correction_invalid',message,400); };
@@ -24,20 +26,12 @@ const optional = (v: unknown): string | undefined => {
   if (typeof v !== 'string' || v.length > 512 || /[\x00-\x1f\x7f]/.test(v)) return invalid('Payment details must fit 512 characters on one line.');return v;
 };
 interface Row { correction_id: string;request_key: string;account_payment_id: string;plan_hash: string;plan_ciphertext: string;created_at: number;applied_at: number | null;run_id: string | null;actor: string | null }
-interface Plan { request: CustomerAccountPaymentCorrectionPrepareInput;request_hash: string;correction: CustomerAccountPaymentCorrectionRecord;children: CustomerPaymentCorrectionPlan[] }
-const summary = (c: CustomerAccountPaymentCorrectionRecord) => [
-  `${c.action === 'void' ? 'Void' : 'Correct'} account payment ${c.account_payment_id} for ${c.customer} (${c.account_id}).`,
-  `Current recorded allocations: ${c.before_amount} → ${c.after_amount} ${c.currency}.`,
-  ...c.allocations.flatMap(a => [
-    `Invoice ${a.invoice_ref} (${a.invoice_id}), payment ${a.payment_id}.`,
-    `Before: ${a.before.amount} ${c.currency}, ${a.before.received_on}; method ${a.before.method || '(none)'}; reference ${a.before.reference || '(none)'}.`,
-    a.after ? `After: ${a.after.amount} ${c.currency}, ${a.after.received_on}; method ${a.after.method || '(none)'}; reference ${a.after.reference || '(none)'}.` : 'After: remove this entry from the active ledger.',
-    `Recorded paid: ${a.before_balance.amount_paid} → ${a.after_balance.amount_paid}; outstanding: ${a.before_balance.outstanding} → ${a.after_balance.outstanding} ${c.currency}.`,
-    `Invoice status: ${a.before_balance.status} → ${a.after_balance.status}; settled date: ${a.before_balance.settled_on || '(none)'} → ${a.after_balance.settled_on || '(none)'}.`,
-    ...(a.before_balance.amount_credited ? [`Invoice credits stay ${a.before_balance.amount_credited} ${c.currency}.`] : []),
-  ]),
-  `Reason: ${c.reason}`,'Apply every invoice change and correction history together after fresh owner review. This corrects local records; it does not move or refund money.',
-].join('\n');
+interface Plan {
+  request: CustomerAccountPaymentCorrectionPrepareInput;request_hash: string;correction: CustomerAccountPaymentCorrectionRecord;children: CustomerPaymentCorrectionPlan[];
+  /** What the owner was asked, word for word. Missing in one prepared before 2026-12-25. */
+  question?: string;
+}
+const asked = (plan: Plan): string => plan.question ?? earlierAccountPaymentCorrectionQuestion(plan.correction);
 export const createCustomerAccountPaymentCorrectionService = (deps: {
   db: Database.Database;signoffs: QuoteSignoffService;payments: CustomerAccountPaymentService;corrections: CustomerPaymentCorrectionService;codec: PreapprovalCodec;now: () => number;
 }) => {
@@ -61,7 +55,7 @@ export const createCustomerAccountPaymentCorrectionService = (deps: {
   const entry = (r: Row,p: Plan): CustomerAccountPaymentCorrectionRecord => ({ ...p.correction,applied_at: r.applied_at,
     ...(r.run_id ? { run_id: r.run_id } : {}),...(r.actor ? { actor: r.actor } : {}),allocations: p.correction.allocations.map(a => ({ ...a,applied_at: r.applied_at,
       ...(r.run_id ? { run_id: r.run_id } : {}),...(r.actor ? { actor: r.actor } : {}) })) });
-  const preview = (r: Row,p: Plan): CustomerAccountPaymentCorrectionPreview => ({ correction: entry(r,p),review: { correction_id: r.correction_id,expected_plan_hash: r.plan_hash,summary: summary(p.correction) } });
+  const preview = (r: Row,p: Plan): CustomerAccountPaymentCorrectionPreview => ({ correction: entry(r,p),review: { correction_id: r.correction_id,expected_plan_hash: r.plan_hash,summary: asked(p) } });
   const check = (p: Plan,capture: Awaited<ReturnType<CustomerAccountPaymentService['captureCorrection']>>) => {
     deps.codec.assertUnlocked();if (capture.read().statement_hash !== p.request.expected_receipt_hash) return stale();p.children.forEach(child => deps.corrections.validateForGroup(child));
   };
@@ -116,8 +110,9 @@ export const createCustomerAccountPaymentCorrectionService = (deps: {
         const correction: CustomerAccountPaymentCorrectionRecord = { correction_id: randomUUID(),account_payment_id: copy.payment.account_payment_id,account_id: copy.payment.account_id,
           customer: copy.payment.customer,currency: copy.payment.currency,action: request.action,reason: request.reason,before_amount: copy.current_allocated,after_amount: request.amount ?? '0.0000',
           allocations: children.map(c => c.correction),prepared_at: deps.now(),prepared_by,applied_at: null };
-        if (summary(correction).length > 60_000) invalid('This correction is too large to review safely. Shorten the payment details or reason.');
-        const p: Plan = { request,request_hash: hash(request),correction,children };const ciphertext = deps.codec.sealSync(p);check(p,capture);
+        const question = accountPaymentCorrectionQuestion(correction);
+        if (question.length > 60_000) invalid('This correction is too large to review safely. Shorten the payment details or reason.');
+        const p: Plan = { request,request_hash: hash(request),correction,children,question };const ciphertext = deps.codec.sealSync(p);check(p,capture);
         deps.db.prepare(`INSERT INTO customer_account_payment_corrections (correction_id,request_key,account_payment_id,plan_hash,plan_ciphertext,created_at)
           VALUES (?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING`).run(correction.correction_id,key,correction.account_payment_id,hash(p),ciphertext,correction.prepared_at);
         const stored = winnerFor(key);if (!stored) return stale();return { row: stored,plan: stored.correction_id === correction.correction_id ? p : null };
@@ -126,7 +121,7 @@ export const createCustomerAccountPaymentCorrectionService = (deps: {
     },
     async apply(input: CustomerAccountPaymentCorrectionApplyInput,meta?: StepMeta): Promise<CustomerAccountPaymentCorrectionApplyResult> {
       const row = rowFor(uuid(input.correction_id));if (!row) return stale();const p = await open(row);
-      if (input.expected_plan_hash !== row.plan_hash || input.summary !== summary(p.correction)) return stale();
+      if (input.expected_plan_hash !== row.plan_hash || input.summary !== asked(p)) return stale();
       const result = (already_applied: boolean): CustomerAccountPaymentCorrectionApplyResult => ({ correction_id: row.correction_id,account_payment_id: row.account_payment_id,account_id: p.correction.account_id,already_applied });
       if (fresh(row).applied_at !== null) return result(true);
       let capture: Awaited<ReturnType<CustomerAccountPaymentService['captureCorrection']>>;

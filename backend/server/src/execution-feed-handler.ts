@@ -7,7 +7,7 @@
  *  server.
  */
 
-import { DONE_PAGE_SPAN_MS, WORKFLOW_QUIET_DEFAULT_HOURS } from '@recued/contracts';
+import { DONE_PAGE_SPAN_MS, executionSourceContractId, WORKFLOW_QUIET_DEFAULT_HOURS } from '@recued/contracts';
 import { listDoneChains } from './done-chains.js';
 import { preapprovalCallerName } from './caller-preapproval-rpc.js';
 import type Database from 'better-sqlite3';
@@ -55,10 +55,8 @@ import {
   type RunProvenanceLink,
   type RunAnchorStatus,
   type ServerRpcRegistry,
-  // D-410 slice 1c — a run's refused items.
-  isOpTermRefusal,
-  RUN_REFUSALS_MAX,
 } from '@recued/contracts';
+import { feedYield } from './feed-yield.js';
 import type {
   AuditEntry,
   AuditExportLinkRow,
@@ -136,9 +134,11 @@ export interface ExecutionFeedRpcDeps {
 }
 
 interface ValidatedExecutionListQuery {
+  automation_rule?: NonNullable<ExecutionListQuery['automation_rule']>;
   status?: readonly RunAnchorStatus[];
   origin?: readonly Actor[];
   recipe_id?: string;
+  contract_id?: string;
   trigger_source?: string;
   kept_only?: boolean;
   since?: number;
@@ -296,6 +296,7 @@ const validateListQuery = (raw: ExecutionListQuery): ValidatedExecutionListQuery
   const status = optionalStatusFilter('execution.list', args.status);
   const origin = optionalActorFilter(args.origin);
   const recipeId = optionalString('execution.list', args.recipe_id, 'recipe_id');
+  const contractId = optionalString('execution.list', args.contract_id, 'contract_id');
   const triggerSource = optionalString(
     'execution.list',
     args.trigger_source,
@@ -309,7 +310,16 @@ const validateListQuery = (raw: ExecutionListQuery): ValidatedExecutionListQuery
   if (status) out.status = status;
   if (origin) out.origin = origin;
   if (recipeId) out.recipe_id = recipeId;
+  if (contractId) out.contract_id = contractId;
   if (triggerSource) out.trigger_source = triggerSource;
+  if (args.automation_rule !== undefined) {
+    const { kind, id } = asObject('execution.list', args.automation_rule);
+    if (!recipeId || (kind !== 'schedule' && kind !== 'event_trigger' && kind !== 'auto_run')
+      || typeof id !== 'string' || !id.trim() || id.length > 256) {
+      throw new RpcError('bad_request', 'execution.list: automation_rule requires a recipe, rule kind and id', 400);
+    }
+    out.automation_rule = { kind, id };
+  }
   if (since !== undefined) out.since = since;
   if (until !== undefined) out.until = until;
   if (cursor) out.cursor = cursor;
@@ -338,6 +348,8 @@ const derivePolicyResult = (entry: AuditEntry): PolicyResult => {
   const out = entry.output_string?.toLowerCase() ?? '';
   if (out.includes('approval:allow')) return 'released-after-approval';
   if (out.includes('approval:deny')) return 'denied';
+  // Refused before its first step, or by the owner's no to the whole run: there is no commit to say so.
+  if (entry.errors?.some((error) => error.code === 'RECIPE_POLICY_DENIED') === true) return 'denied';
   return 'allowed';
 };
 
@@ -453,34 +465,6 @@ const cliFailureReasonOf = (entry: AuditEntry): CliFailureReason | undefined => 
   return undefined;
 };
 
-// A history tally carries only the recorded counters and stop marker. Keep
-// arbitrary legacy properties (including payloads) out of the list response.
-const feedYield = (value: AuditEntry['run_yield']): AuditEntry['run_yield'] => {
-  if (value == null || ![value.steps_run, value.steps_skipped, value.items_total, value.items_failed]
-    .every(count => Number.isSafeInteger(count) && count >= 0)
-    || value.items_failed > value.items_total) return undefined;
-  return {
-    steps_run: value.steps_run, steps_skipped: value.steps_skipped,
-    items_total: value.items_total, items_failed: value.items_failed,
-    ...(value.items_mail_paused !== undefined && Number.isSafeInteger(value.items_mail_paused)
-      && value.items_mail_paused > 0 && value.items_mail_paused <= value.items_failed
-      ? { items_mail_paused: value.items_mail_paused } : {}),
-    // D-410 slice 1c — refused at their record, counted apart ("2 of 40 refused"), with each one's record (§8).
-    ...(value.items_refused !== undefined && Number.isSafeInteger(value.items_refused)
-      && value.items_refused > 0 && value.items_refused <= value.items_failed
-      ? {
-          items_refused: value.items_refused,
-          ...(Array.isArray(value.refusals)
-            ? { refusals: value.refusals.filter((one) => typeof one?.step_id === 'string' && Number.isSafeInteger(one.index)
-              && isOpTermRefusal(one.refusal)).slice(0, RUN_REFUSALS_MAX) }
-            : {}),
-        }
-      : {}),
-    ...(value.stopped_at === null || typeof value.stopped_at === 'string'
-      ? { stopped_at: value.stopped_at } : {}),
-  };
-};
-
 const projectRunFeedRow = (
   entry: AuditEntry,
   links: readonly AuditExportLinkRow[],
@@ -587,6 +571,14 @@ const matchesListFilter = (
   query: ValidatedExecutionListQuery,
 ): boolean => {
   if (query.status && !query.status.includes(entry.commit_status)) return false;
+  if (query.automation_rule) {
+    const { kind, id } = query.automation_rule;
+    const source = entry.execution_source;
+    if (kind === 'schedule' && !(source?.channel === 'schedule' && source.schedule_id === id)) return false;
+    if (kind === 'event_trigger' && !(source?.channel === 'reactive' && source.trigger_id === id)) return false;
+    if (kind === 'auto_run' && !(source?.channel === 'reactive' && source.event_kind === 'auto_run_tick'
+      && !source.trigger_id && source.dish_id === id)) return false;
+  }
   if (
     query.origin
     && !query.origin.includes(entry.execution_source?.actor ?? 'system')
@@ -596,6 +588,12 @@ const matchesListFilter = (
   if (
     query.trigger_source !== undefined
     && entry.trigger_source !== query.trigger_source
+  ) {
+    return false;
+  }
+  if (
+    query.contract_id !== undefined
+    && (entry.execution_source === undefined || executionSourceContractId(entry.execution_source) !== query.contract_id)
   ) {
     return false;
   }
@@ -665,14 +663,19 @@ export const handleExecutionList = async (
   pageEntries.forEach((entry, index) => {
     commitsByRun.set(entry.run_id, commitPages[index] ?? []);
   });
-  const runs = pageEntries.map((entry) =>
-    projectRunFeedRow(
+  // The list is read by a person: the recipe's name, as a search over the same runs answers it, not its code.
+  const names = new Map([...new Set(pageEntries.map((entry) => entry.recipe_id))].map((id) => [id, deps.recipeNameOf?.(id) || id]));
+  const runs = pageEntries.map((entry) => ({
+    ...projectRunFeedRow(
       entry,
       linksByRun.get(entry.run_id) ?? [],
       commitsByRun.get(entry.run_id) ?? [],
     ),
-  );
+    name: names.get(entry.recipe_id)!,
+  }));
   const response: ExecutionListResponse = { runs, ...(deps.keptRuns ? { can_keep_runs: true } : {}) };
+  if (query.automation_rule) response.automation_rule = query.automation_rule;
+  if (query.contract_id !== undefined) response.contract_id = query.contract_id;
   if (matches.length > query.limit && pageEntries.length > 0) {
     response.next_cursor = cursorFromEntry(pageEntries[pageEntries.length - 1]!);
   }
@@ -750,7 +753,11 @@ export const handleExecutionGet = async (
     deps.approvalRecovery?.inspect(entry),
   ]);
   const approvalOutcome = deriveApprovalOutcome(entry.output_string);
+  // Resolve a recorded link only. A record may have other independent runs of the same recipe.
+  const workflow_id = client?.client_kind === 'webclient' && client.instance_id
+    ? deps.workflowViews?.workflowIdOf?.(runId) : undefined;
   const detail: RunDetail = {
+    ...(workflow_id ? { workflow_id } : {}),
     audit: projectAuditSummary(entry),
     ...(deps.keptRuns && client?.client_kind === 'webclient' && canKeepRun(entry)
       ? { kept_at: deps.keptRuns.get(runId) } : {}),

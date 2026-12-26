@@ -94,6 +94,15 @@ describe('runUpdateProfile (recued update)', () => {
     );
   });
 
+  it('says so when the install has no release feed', async () => {
+    await runUpdateProfile({
+      args: ['update', '--db', join(dir, 'recued.db')], serverVersion: '1.4.0',
+      env: { ...process.env, RECUED_DISTRIBUTION_CHANNEL: 'binary', RECUED_RELEASE_MANIFEST_URL: '' },
+    });
+    expect(logSpy.mock.calls.map((c: unknown[]) => String(c[0])).join('\n'))
+      .toBe('recued 1.4.0 (stable channel) — this build does not check for updates (it has no release key or no release feed).');
+  });
+
   it('refuses before opening SQLite while a stopped rollback owns recovery', async () => {
     writeFileSync(join(dir, MANUAL_ROLLBACK_JOURNAL_FILE), '{}\n');
 

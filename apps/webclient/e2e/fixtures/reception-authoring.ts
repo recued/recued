@@ -69,8 +69,17 @@ export const installReceptionAuthoringFixture = (fixture: { page: ReceptionPageC
         return { booking_id, start_at, end_at, previous_host: 'Maya', new_host: candidates.find(c => c.email === choice.replacement_email)!.name };
       }) } };
     }
-    if (method === 'reception.page.get') return { result: { config: structuredClone(state.page), last_updated_at: state.page ? now : null } };
-    if (method === 'reception.page.upsert') { state.page = args.config; state.saves.push(structuredClone(args.config)); return { result: { ok: true, last_updated_at: now } }; }
+    const revision = () => state.page ? JSON.stringify(state.page) : 'absent';
+    if (method === 'reception.page.get') return { result: { config: structuredClone(state.page),
+      last_updated_at: state.page ? now : null, ...(params.has('legacy_page') ? {} : { revision: revision(), setup_retry_supported: true }) } };
+    if (method === 'reception.page.upsert') {
+      if (args.expected_revision !== undefined && args.expected_revision !== revision()) {
+        return { error: { code: 'reception_page_changed', message: 'The Reception page changed.' } };
+      }
+      state.page = args.config;
+      state.saves.push(structuredClone(args.config));
+      return { result: { ok: true, last_updated_at: now } };
+    }
     if (method === 'reception.approval.targets') return { result: { targets: [
       { kind: 'task', id: 'task-project', label: 'Prepare customer project' },
       { kind: 'commitment', id: 'commitment-project', label: 'Deliver customer project' },
@@ -83,6 +92,9 @@ export const installReceptionAuthoringFixture = (fixture: { page: ReceptionPageC
     }
     if (method === 'reception.endpoint.create') {
       if (state.previews[args.preview_hash] !== canonical(args)) return { error: { code: 'preview_hash_mismatch', message: 'Review the updated settings before creating the link.' } };
+      const prior = args.setup_request_id ? state.created.findIndex(row => row.setup_request_id === args.setup_request_id) : -1;
+      if (prior >= 0) return { error: { code: 'reception_setup_link_exists', message: 'This link has already been created.',
+        details: { endpoint_id: 'created-' + (prior + 1), setup_request_id: args.setup_request_id } } };
       const id = 'created-' + (state.created.length + 1); state.created.push(args);
       view.__endpoints.endpoints.push({ endpoint_id: id, kind: args.kind, enabled: false, packet_declaration: args.packet_declaration,
         metadata: args.metadata, expires_at: args.expires_at ?? null, created_at: now, created_by_client_id: 'fixture-owner',

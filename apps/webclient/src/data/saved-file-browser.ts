@@ -9,7 +9,8 @@ export const SAVED_FILE_PAGE_SIZE = 30;
  * these placeholders never supply the detail's timestamps or provenance. */
 export const savedFileRecord = (file: FileAttachmentSelection): CollectionRecord => ({
   record_id: file.file_id, source_id: file.file_id, received_at: 0, modified_at: 0, size_bytes: file.size,
-  hot_fields: { filename: file.filename, mime_type: file.mime_type, size: file.size, media_class: file.media_class },
+  hot_fields: { filename: file.filename, mime_type: file.mime_type, size: file.size, media_class: file.media_class,
+    ...(file.made_here ? { origin: 'tool_output' } : {}) },
 });
 
 type Attempt = { query: string; archived: boolean; cursor?: string };

@@ -29,6 +29,7 @@ import {
   describePromptRecipePreapproval,
   describeTriggerPreapproval,
   describeTriggerPreapprovalTier1Op,
+  emailStartsTrigger,
   readTriggerPreapprovalTier1Op,
   normalizeTriggerPreapprovalGrant,
   readTriggerPreapprovalTrigger,
@@ -84,7 +85,13 @@ export interface TriggerPreapprovalTargets {
   /** D-341 slice B2b — the recipes the trigger starts: a schedule's, an event trigger's and an
    *  auto-run's one, every recipe a webhook's bindings run. Empty for a trigger that is gone. */
   recipesOf(trigger: TriggerPreapprovalTrigger): string[];
+  /** D-348 A10, D-416 — the pattern of the events that start the trigger's runs: an event trigger's. What those
+   *  events carry that someone else wrote carries, so a write whose record it picks asks, and is offered. */
+  eventOf?(trigger: TriggerPreapprovalTrigger): string | undefined;
 }
+
+/** D-416 — a trigger's event, as `recipeStepWrites` takes it. */
+const eventOption = (event: string | undefined): { readonly event?: string } => (event !== undefined ? { event } : {});
 
 /** The targets check over the stores the server keeps: a webhook starts a recipe when one of its
  *  bindings carries a trigger row for it (every row of one recipe carries the same door); a
@@ -103,7 +110,7 @@ export const createTriggerPreapprovalTargets = (stores: {
     } }>;
   };
   readonly schedules?: { get(schedule_id: string): { readonly recipe_id: string } | null };
-  readonly triggers?: { get(trigger_id: string): { readonly recipe_id: string } | null };
+  readonly triggers?: { get(trigger_id: string): { readonly recipe_id: string; readonly pattern?: string } | null };
   /** B1b — the recipe a dish's timer runs: the dish's recipe, while that recipe runs on its own
    *  (installed with `auto_run`). Undefined for a dish that is gone or has no timer. */
   readonly timers?: { recipeOf(dish_id: string): string | undefined };
@@ -138,6 +145,10 @@ export const createTriggerPreapprovalTargets = (stores: {
         if (row !== undefined) return row.contract_id !== null ? { door_contract_id: row.contract_id } : {};
       }
       return undefined;
+    },
+    eventOf(trigger) {
+      if (trigger.kind !== 'event_trigger') return undefined;
+      return stores.triggers?.get(trigger.trigger_id)?.pattern;
     },
   };
   return targets;
@@ -299,7 +310,10 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
     // D-402 ruling 5 — a row covering the whole recipe names its version's writes, those a pre-approval
     // can stand in for.
     const stepWrites = recipe !== null
-      ? recipeStepWrites(recipe, opDeps, { automation: ownerAutomationTrigger(row.trigger.kind) }) : [];
+      ? recipeStepWrites(recipe, opDeps, {
+        automation: ownerAutomationTrigger(row.trigger.kind),
+        ...eventOption(deps.targets?.eventOf?.(row.trigger)),
+      }) : [];
     const write_labels = coversWholeRecipe(row)
       ? stepWrites.filter((write) => write.offerable).map((write) => write.label)
       : row.writes.map((op) => labels.get(op) ?? op);
@@ -533,6 +547,7 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
       }
       if (deps.targets === undefined) throw new RpcError('not_configured', `${method}: triggers cannot be checked here`, 501, method);
       const opDeps = opDepsNow();
+      const event = deps.targets.eventOf?.(trigger);
       const recipes: TriggerPreapprovalChoice[] = [];
       for (const recipe_id of deps.targets.recipesOf(trigger)) {
         const recipe = deps.recipeStore?.get(recipe_id) ?? null;
@@ -541,10 +556,14 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
           recipe_id,
           recipe_name: recipe.metadata.name,
           ai_steps: recipeAiSteps(recipe, opDeps),
-          writes: recipeStepWrites(recipe, opDeps, { automation: ownerAutomationTrigger(trigger.kind) }),
+          writes: recipeStepWrites(recipe, opDeps, {
+            automation: ownerAutomationTrigger(trigger.kind),
+            ...eventOption(event),
+          }),
           preapprovals: await Promise.all(rows.filter((row) => row.recipe_id === recipe_id).map((row) => view(row))),
           // D-402 ruling 5 — what this page grants: every write of the version.
           grants_whole_recipe: true,
+          ...(event !== undefined && emailStartsTrigger(event) ? { email_starts_it: true as const } : {}),
         });
       }
       return { recipes };

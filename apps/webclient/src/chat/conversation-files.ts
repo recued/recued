@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { ConversationFile, ConversationFileListRequest, ConversationFileListResult, FileAttachmentSelection } from '@recued/contracts';
 import { serializeChatAnswerAddress, serializeSourceRecordAddress } from '../shell/route.js';
 import { renderFileCloudCapture } from '../data/file-cloud-capture.js';
@@ -96,7 +97,7 @@ export const createConversationFilesView = (deps: ConversationFilesDeps) => {
         details.textContent = [file.mime_type, `${file.size.toLocaleString()} bytes`,
           file.version_count > 1 ? `Version ${file.version_number} of ${file.version_count}` : null,
           `${file.message_count} message${file.message_count === 1 ? '' : 's'}`,
-          `Last shared ${new Date(file.last_message_at).toLocaleString()}`, availability,
+          `Last shared ${formatClientDateTime(file.last_message_at)}`, availability,
           file.legacy_capture ? 'Original version unverified' : null].filter(Boolean).join(' · ');
         row.append(details);
         row.insertAdjacentHTML('beforeend', renderFileCloudCapture(file.cloud_capture));

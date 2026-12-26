@@ -9,6 +9,62 @@ declare global { interface Window {
 
 installFullAppHooks();
 
+test.describe('Phone asset details', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('Body recording and keyboard actions stay in view on a narrow screen', async ({ page, browserName }) => {
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review#yours/asset/sample-body`);
+    const route = page.locator('[data-recued-yours]');
+    const more = route.getByLabel('More actions for Sample Body', { exact: true });
+    const actions = route.getByRole('group', { name: 'Actions for Sample Body', exact: true });
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    await expect(route.getByRole('heading', { name: 'Sample Body', exact: true })).toBeVisible();
+    const record = route.getByRole('button', { name: 'Record reading', exact: true });
+    await expect(record).toBeInViewport({ ratio: 1 });
+    await more.press('Enter');
+    await page.keyboard.press(tab);
+    const save = actions.getByRole('button', { name: 'Save as class' });
+    await expect(save).toBeFocused();
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await page.setViewportSize({ width: 320, height: 620 });
+    await page.keyboard.press(tab);
+    const remove = actions.getByRole('button', { name: 'Delete asset' });
+    await expect(remove).toBeFocused();
+    await expect(remove).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Escape');
+    await expect(actions).toBeHidden();
+    await expect(more).toBeFocused();
+
+    await expect(record).toBeInViewport({ ratio: 1 });
+    await record.tap();
+    await route.getByRole('button', { name: 'Cancel', exact: true }).tap();
+    await expect(record).toBeFocused();
+    await expect(record).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+  });
+
+  test('A Body shows its readings first and its settings after them, folded and in plain words', async ({ page }) => {
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review#yours/asset/sample-body`);
+    const route = page.locator('[data-recued-yours]');
+    await expect(route.locator('[data-yours-body-readings]')).toBeInViewport();
+    const settings = route.locator('details.yours-disclosure').filter({ has: page.getByText('Body settings', { exact: true }) });
+    await expect(settings).toHaveJSProperty('open', false);
+    const top = (locator: typeof settings) => locator.evaluate(node => node.getBoundingClientRect().top);
+    expect(await top(route.locator('[data-yours-body-readings]'))).toBeLessThan(await top(settings));
+    await settings.locator(':scope > summary').tap();
+    const row = (name: string) => settings.locator('.yours-fact').filter({ has: page.getByText(name, { exact: true }) });
+    await expect(row('AI reads the numbers only when you allow it').locator('[data-yours-fact]')).toContainText('Yes');
+    await expect(row('A night counts as short under this many minutes').locator('[data-yours-fact]')).toContainText('360');
+    // No system name, no empty list, and nothing the Body's type wrote for itself.
+    await expect(settings).not.toContainText(/[{}\[\]_]|Hrv|Class/u);
+    const night = row('A night counts as short under this many minutes');
+    await night.getByLabel('More actions for A night counts as short under this many minutes', { exact: true }).tap();
+    await night.getByRole('button', { name: 'Edit fact', exact: true }).tap();
+    await expect(route.getByRole('heading', { name: 'Edit setting', exact: true })).toBeVisible();
+    await expect(route.getByRole('textbox', { name: 'Fact name', exact: true })).toHaveValue('A night counts as short under this many minutes');
+  });
+});
+
 test('The stacked overview keeps its order and disclosure state with and without comparisons', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.clock.setFixedTime(new Date('2027-04-15T12:00:00Z'));
@@ -88,14 +144,17 @@ test('Desktop asset overview keeps recording actions in view and returns focus a
   await page.setViewportSize({ width: 390, height: 844 });
   await cancel.click();
   await expect(overview.getByRole('link', { name: 'Saved reading', exact: true })).toBeFocused();
-  const command = { action: 'asset.update', id: 'passport',
+  const command = { action: 'asset.observation.record', id: 'passport', request_id: expect.any(String),
     patch: { readings: { odometer: { value: 9750, unit: 'km', as_of: asOf, evidence: [] } } } };
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([command, command]);
+  const writes = await page.evaluate(() => window.__assetFactWrites);
+  expect(writes).toMatchObject([command, command]);
+  expect(writes[1]).toEqual(writes[0]);
 });
 
 test('Relationship inputs and rules open the exact saved target', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields=1#yours/asset/passport/view/rules`);
   const route = page.locator('[data-recued-yours]'); const rule = route.locator('[data-yours-rule="meter_service"]');
+  await route.locator('[data-yours-select-rule="meter_service"]').click();
   await rule.getByRole('button', { name: 'Explain this rule', exact: true }).click();
   const context = route.locator('[data-yours-context]'); await expect(context).toContainText('Service by distance uses Odometer.');
   await context.getByRole('link', { name: 'Open saved field', exact: true }).click();
@@ -103,10 +162,32 @@ test('Relationship inputs and rules open the exact saved target', async ({ page 
   await route.getByRole('navigation', { name: 'Asset sections', exact: true }).getByRole('link', { name: 'Rules', exact: true }).click();
   await rule.getByRole('button', { name: 'Explain this rule', exact: true }).click();
   await context.getByRole('link', { name: 'Open rule on asset', exact: true }).click(); await expect(rule).toBeFocused();
+  await route.locator('[data-yours-select-rule="renew"]').click();
   await route.locator('[data-yours-rule="renew"]').getByRole('button', { name: 'Explain this rule', exact: true }).click();
   await context.getByRole('link', { name: 'Open saved field', exact: true }).click();
   await expect(route.locator('[data-yours-field="dates.expires_on"]')).toBeFocused();
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+});
+
+test('A file that changed after browsing needs a fresh attachment decision', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_file_pages=1#yours/asset/passport/view/files`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Browse files', exact: true }).click();
+  await expect(route.getByText('Passport receipt.txt', { exact: true })).toBeVisible();
+  await route.getByRole('button', { name: 'More files', exact: true }).press('Enter');
+  const second = route.getByRole('article').filter({ hasText: 'Boiler certificate.txt' });
+  await expect(second.getByRole('button', { name: 'Preview', exact: true })).toBeFocused();
+  await page.evaluate(() => window.__assetReplaceEvidenceFile());
+  await route.getByRole('article').filter({ hasText: 'Passport receipt.txt' }).getByRole('button', { name: 'Attach', exact: true }).click();
+  await expect(route.getByText('This file changed', { exact: true })).toBeVisible();
+  await expect(route.locator('[data-yours-document]')).toHaveCount(0);
+  await route.getByRole('button', { name: 'Preview latest version' }).click();
+  const preview = page.getByRole('dialog', { name: 'File preview' });
+  await expect(preview).toContainText('Updated passport receipt');
+  await preview.getByRole('button', { name: 'Close preview' }).click();
+  await route.getByRole('button', { name: 'Attach latest version' }).click();
+  await expect(route.locator('[data-yours-document]')).toContainText('Updated passport receipt.txt');
 });
 
 test('Uploading keeps an explicit return to the asset and never attaches a file without the owner choosing it', async ({ page }) => {
@@ -275,6 +356,7 @@ test('Rule editor returns focus to the initiating row after Cancel Save and refr
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields#yours/asset/passport/view/rules`);
   const route = page.locator('[data-recued-yours]');
   const row = (title: string) => route.getByRole('article').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
+  await route.locator('[data-yours-select-rule="meter_service"]').click();
   const action = row('Service by distance').getByRole('button', { name: 'Edit rule', exact: true });
   await action.focus(); await page.keyboard.press('Enter');
   const form = route.locator('[data-yours-editor]'); await form.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -284,7 +366,7 @@ test('Rule editor returns focus to the initiating row after Cancel Save and refr
   const saved = row('Mileage service').getByRole('button', { name: 'Edit rule', exact: true });
   await expect(saved).toBeFocused();
   await (await holdMenuRefresh(page))(); await expect(saved).toBeFocused();
-  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.save', rule: { id: 'meter_service', title: 'Mileage service' } }]);
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.edit', rule_id: 'meter_service', changes: { title: 'Mileage service' } }]);
 });
 
 test('Class editor keeps its entity origin through nested preset rule steps', async ({ page }) => {
@@ -339,6 +421,31 @@ test('Occasion and habit editors return to their own repeated actions', async ({
   await habit.click(); await form.getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(habit).toBeFocused();
   await habit.click(); await form.getByLabel('Title', { exact: true }).fill('Picnic planning');
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(habit).toBeFocused();
+});
+
+test('Occasion detail verifies a lost mute reply and returns focus to the same reminder', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_occasion_workspace&yours_occasion_lost_mute#yours/occasions/occasion/clinic-follow-up`);
+  const route = page.locator('[data-recued-yours]');
+  await expect(route.getByRole('heading', { level: 2, name: 'Clinic follow-up' })).toBeVisible();
+  const on = route.getByLabel('Date of the next one', { exact: true });
+  await on.fill('2027-03-11');
+  await route.getByRole('button', { name: 'Save next date' }).click();
+  await expect(route.getByText(/Next Mar 11, 2027/u)).toBeVisible();
+  const mute = route.getByRole('button', { name: 'Mute reminder · Bring clinic records' });
+  const writes = () => page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  const before = await writes();
+  await mute.press('Enter');
+  const resume = route.getByRole('button', { name: 'Resume reminder · Bring clinic records' });
+  await expect(resume).toBeFocused();
+  await expect(resume).toBeInViewport({ ratio: 1 });
+  await expect(route.getByText('Reminder muted.', { exact: true })).toBeVisible();
+  expect(await writes()).toBe(before + 1);
+  await resume.press('Enter');
+  await expect(mute).toBeFocused();
+  await expect(route.getByText(/Next Mar 11, 2027/u)).toBeVisible();
+  await expect(route.getByText('First clinic appointment')).toBeVisible();
 });
 
 test.describe('Desktop Occasions', () => {
@@ -722,12 +829,18 @@ test('Recording text as a reading confirms value unit and time and keeps the not
   await route.getByRole('button', { name: 'Save fact', exact: true }).click();
   await route.getByLabel('More actions for length', { exact: true }).click(); await route.getByRole('button', { name: 'Record as a reading', exact: true }).click();
   const form = route.locator('[data-yours-editor]');
+  await expect(form.getByLabel('Reading', { exact: true })).toHaveValue('');
+  await form.getByLabel('Reading', { exact: true }).selectOption('__new__');
   await expect(form.locator('blockquote')).toHaveText('about 25 meters');
   await expect(form.getByLabel('Value', { exact: true })).toHaveValue(''); await expect(form.getByLabel('Unit', { exact: true })).toHaveValue('');
   await expect(form.getByLabel('Observed at', { exact: true })).toHaveValue('');
   await expect(form.getByLabel('Field name', { exact: true })).toHaveValue('length');
   await form.getByLabel('Value', { exact: true }).fill('25'); await form.getByLabel('Unit', { exact: true }).fill('m');
   await form.getByRole('button', { name: 'Observed now', exact: true }).click();
+  await form.getByRole('button', { name: 'Review reading', exact: true }).click();
+  await expect(form).toContainText('25 m');
+  await expect(form).toContainText('No task changes');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
   await page.screenshot({ path: testInfo.outputPath('confirm-reading-phone.png'), fullPage: true });
   await form.getByRole('button', { name: 'Record reading', exact: true }).click(); await expect(form).toHaveCount(0);
   await expect(route.locator('[data-yours-fact="attributes.length"]')).toContainText('about 25 meters');
@@ -742,12 +855,40 @@ test('Recording text as a reading confirms value unit and time and keeps the not
   expect(await page.evaluate(() => window.__app.rpcCallCount('yours.context'))).toBe(0);
 });
 
+test('Check save resolves one original reading even after the field was updated', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_provenance&yours_copy_lost_reply#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByLabel('More actions for cover', { exact: true }).click();
+  await route.getByRole('button', { name: 'Record as a reading', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Reading', { exact: true }).selectOption('__new__');
+  await form.getByLabel('Value', { exact: true }).fill('25');
+  await form.getByLabel('Unit', { exact: true }).fill('m');
+  await form.getByRole('button', { name: 'Observed now' }).click();
+  await form.getByRole('button', { name: 'Review reading' }).click();
+  await form.getByRole('button', { name: 'Record reading' }).click();
+  await expect(form.getByRole('button', { name: 'Check save' })).toBeVisible();
+  await expect(form.getByLabel('Reading', { exact: true })).toBeHidden();
+  await form.getByRole('button', { name: 'Leave and check later' }).click();
+  await route.getByRole('button', { name: 'Check save' }).click();
+  const receipt = route.locator('[data-yours-reading-receipt]');
+  await expect(receipt).toContainText('25 m');
+  await expect(receipt).toContainText('27 m');
+  const sent = await page.evaluate(() => window.__assetFactWrites);
+  expect(sent).toMatchObject([{ action: 'asset.record_attribute_reading' }, { action: 'asset.attribute_reading.resolve' }]);
+  if (sent[0]?.action !== 'asset.record_attribute_reading') throw new Error('Missing original reading');
+  expect(sent[1]).toMatchObject({ request_id: sent[0].request_id });
+});
+
 test('A rejected reading copy preserves the reviewed note and complete observation draft', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_provenance=1&yours_copy_conflict=1#yours/asset/passport`);
   const route = page.locator('[data-recued-yours]'); await route.getByLabel('More actions for cover', { exact: true }).click();
   await route.getByRole('button', { name: 'Record as a reading', exact: true }).click();
-  const form = route.locator('[data-yours-editor]'); await form.getByLabel('Value', { exact: true }).fill('25'); await form.getByLabel('Unit', { exact: true }).fill('m');
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Reading', { exact: true }).selectOption('__new__');
+  await form.getByLabel('Value', { exact: true }).fill('25'); await form.getByLabel('Unit', { exact: true }).fill('m');
   await form.getByRole('button', { name: 'Observed now', exact: true }).click(); const time = await form.getByLabel('Observed at', { exact: true }).inputValue();
+  await form.getByRole('button', { name: 'Review reading', exact: true }).click();
   await form.getByRole('button', { name: 'Record reading', exact: true }).click();
   await expect(route.getByRole('alert')).toContainText('changed'); await expect(form.locator('blockquote')).toHaveText('Blue');
   await expect(form.getByLabel('Value', { exact: true })).toHaveValue('25'); await expect(form.getByLabel('Unit', { exact: true })).toHaveValue('m');
@@ -797,12 +938,19 @@ test('A reading opens its own rule and writer flows without surrendering the man
   await form.getByLabel('Installed observation recipe', { exact: true }).selectOption('health');
   await expect(form.getByLabel('Odometer · reading', { exact: true })).toBeChecked(); await expect(form.getByLabel('Damage · condition', { exact: true })).toBeChecked();
   await page.screenshot({ path: testInfo.outputPath('writer-review-phone.png'), fullPage: true });
-  await form.getByRole('button', { name: 'Enroll writer', exact: true }).click();
-  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([{ action: 'binding.save', asset_id: 'passport', recipe_id: 'health', expected_recipe_hash: 'fixture', fields: ['readings.odometer', 'observations.damage'] }]);
+  await expect(form.getByRole('button', { name: 'Review changes' })).toBeDisabled();
+  await form.getByLabel('Damage · condition', { exact: true }).uncheck();
+  await form.getByRole('button', { name: 'Review changes' }).click();
+  await expect(form.getByText('Remove', { exact: true }).locator('..')).toContainText('Damage');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([]);
+  await form.getByRole('button', { name: 'Save changes' }).click();
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{ action: 'binding.save', asset_id: 'passport',
+    recipe_id: 'health', expected_recipe_hash: 'fixture', fields: ['readings.odometer'], request_id: expect.stringMatching(/^writer:/u), expected_revision: 'health-0' }]);
   await expect(reading).toContainText('9500 km'); await expect(reading).toContainText('Your entry takes priority');
   expect(await page.evaluate(() => window.__assetHandoffWrites)).toEqual([]);
   await route.getByRole('navigation', { name: 'Asset sections', exact: true }).getByRole('link', { name: 'Rules', exact: true }).click();
   await route.locator('[data-yours-disclosure="Observation writers"]>summary').click(); await route.getByRole('button', { name: 'Disable writer', exact: true }).click();
+  await form.getByRole('button', { name: 'Confirm disable' }).click();
   await route.getByRole('navigation', { name: 'Asset sections', exact: true }).getByRole('link', { name: 'Overview', exact: true }).click();
   await expect(reading).toContainText('9500 km'); await expect(reading).toContainText('Entered by you');
 });
@@ -836,19 +984,18 @@ test('Desktop rules expose writer actions and return focus to the writer under r
 
   const recipe = form.getByLabel('Installed observation recipe', { exact: true });
   const pressure = form.getByRole('checkbox', { name: 'Pressure · reading', exact: true });
-  for (const candidate of ['health', 'second']) {
-    await enroll.press('Enter');
-    await recipe.selectOption(candidate);
-    if (candidate === 'second') await pressure.check();
-    await form.getByRole('button', { name: 'Enroll writer', exact: true }).press('Enter');
-    await expect(form).toHaveCount(0);
-    await expect(enroll).toBeFocused();
-  }
+  await enroll.press('Enter');
+  await recipe.selectOption('second');
+  await pressure.check();
+  await form.getByRole('button', { name: 'Review changes', exact: true }).press('Enter');
+  await form.getByRole('button', { name: 'Enroll writer', exact: true }).press('Enter');
+  await expect(form).toHaveCount(0);
+  await expect(enroll).toBeFocused();
 
   const second = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Second monitor', exact: true }) });
   const review = second.getByRole('button', { name: 'Review writer', exact: true });
   await review.press('Enter');
-  await expect(recipe).toHaveValue('second');
+  await expect(form.getByText('Second monitor', { exact: true })).toBeVisible();
   await expect(pressure).toBeChecked();
   await expect(form.getByRole('checkbox', { name: 'Odometer · reading', exact: true })).not.toBeChecked();
   await page.setViewportSize({ width: 390, height: 844 });
@@ -859,14 +1006,14 @@ test('Desktop rules expose writer actions and return focus to the writer under r
   await expect(review).toBeFocused();
 
   await second.getByRole('button', { name: 'Disable writer', exact: true }).click();
+  await form.getByRole('button', { name: 'Confirm disable' }).click();
   await expect(second.getByText('Disabled', { exact: true })).toBeVisible();
   await expect(monitor.getByText('Enabled for these fields', { exact: true })).toBeVisible();
   expect(await allRules.allTextContents()).toEqual(savedRules);
   await sections.getByRole('link', { name: 'Overview', exact: true }).click();
   await expect(reading).toContainText('9500 km');
   await expect(reading).toContainText('Entered by you');
-  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([
-    { action: 'binding.save', asset_id: 'passport', recipe_id: 'health', expected_recipe_hash: 'fixture', fields: ['readings.odometer', 'observations.damage'] },
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([
     { action: 'binding.save', asset_id: 'passport', recipe_id: 'second', expected_recipe_hash: 'second-fixture', fields: ['readings.pressure'] },
     { action: 'binding.disable', asset_id: 'passport', id: 'writer-second' },
   ]);
@@ -881,13 +1028,37 @@ test('Adding supporting evidence preserves the value and the explicit automatic-
   await reading.getByRole('button', { name: 'Update reading', exact: true }).click(); await route.getByLabel('Value', { exact: true }).fill('9500');
   await route.getByRole('button', { name: 'Save reading', exact: true }).click(); await reading.getByRole('button', { name: 'Allow automatic updates', exact: true }).click();
   await reading.getByLabel('More actions for Odometer reading', { exact: true }).click(); await reading.getByRole('button', { name: 'Add evidence', exact: true }).click();
-  const form = route.locator('[data-yours-editor]'); await form.getByLabel('Supporting file', { exact: true }).selectOption({ label: 'Passport receipt.txt' });
+  const form = route.locator('[data-yours-editor]'); await form.getByRole('button', { name: /^Preview.*Passport receipt/ }).click();
   await page.screenshot({ path: testInfo.outputPath('supporting-evidence.png'), fullPage: true });
-  await form.getByRole('button', { name: 'Add evidence', exact: true }).click();
+  await form.getByRole('button', { name: 'Cite this version', exact: true }).click();
   await expect(reading).toContainText('9500 km'); await expect(reading).toContainText('Automatic updates allowed.'); await expect(reading).toContainText('Entered by you');
   await expect(reading.getByRole('button', { name: 'Open evidence', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.read'))).toBe(0);
   expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{ action: 'asset.add_evidence', path: 'readings.odometer', evidence: { collection: 'file', id: expect.any(String) } }]);
+});
+
+test('same-name attachments stay distinguishable and a lost reply checks the selected version without a second write', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_file_details=duplicates&yours_evidence_lost_reply#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  const reading = route.locator('[data-yours-reading="odometer"]');
+  await reading.getByLabel('More actions for Odometer reading', { exact: true }).click();
+  await reading.getByRole('button', { name: 'Add evidence', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByRole('button', { name: /Preview.*Old inspection.*A1/ }).click();
+  await expect(form.getByLabel('File text')).toHaveText('Old receipt');
+  await form.getByRole('button', { name: 'Choose another file' }).click();
+  await form.getByRole('button', { name: /Preview.*Renewal.*B2/ }).click();
+  await expect(form.getByLabel('File text')).toHaveText('Passport receipt');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([]);
+  await form.getByRole('button', { name: 'Cite this version' }).click();
+  await expect(form.getByRole('button', { name: 'Check save' })).toBeVisible();
+  await expect(form.getByRole('button', { name: 'Cite this version' })).toHaveCount(0);
+  await form.getByRole('button', { name: 'Leave and check later' }).click();
+  await route.getByRole('button', { name: 'Check evidence save' }).click();
+  await expect(route.locator('[data-yours-evidence-receipt]')).toContainText('Renewal');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([
+    { action: 'asset.add_evidence', attachment_id: 'existing-file', reviewed: { document: { purpose: 'Renewal', revision: 'B2' } } },
+  ]);
 });
 
 test('Document evidence opens the cited version until the owner confirms the current one', async ({ page }) => {
@@ -898,8 +1069,8 @@ test('Document evidence opens the cited version until the owner confirms the cur
   const editor = route.locator('[data-yours-editor]');
   await reading.getByLabel('More actions for Odometer reading', { exact: true }).click();
   await reading.getByRole('button', { name: 'Add evidence', exact: true }).click();
-  await editor.getByLabel('Supporting file', { exact: true }).selectOption({ label: 'Passport receipt.txt' });
-  await editor.getByRole('button', { name: 'Add evidence', exact: true }).click();
+  await editor.getByRole('button', { name: /^Preview.*Passport receipt/ }).click();
+  await editor.getByRole('button', { name: 'Cite this version', exact: true }).click();
   await expect(reading.getByRole('button', { name: 'Open evidence', exact: true })).toBeVisible();
 
   await page.evaluate(() => window.__assetReplaceEvidenceFile());
@@ -921,14 +1092,17 @@ test('Document evidence opens the cited version until the owner confirms the cur
   await checkPreview('Passport receipt');
   await editor.getByRole('button', { name: 'Open current version' }).click();
   await checkPreview('Updated passport receipt');
-  await editor.getByRole('button', { name: 'Confirm current version', exact: true }).click();
+  await editor.getByRole('button', { name: 'Review replacement', exact: true }).click();
+  await expect(editor).toContainText('Only the citation changes');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toHaveLength(1);
+  await editor.getByRole('button', { name: 'Replace citation', exact: true }).click();
   await expect(editor).toBeHidden();
-  await expect(review).toBeFocused();
+  await expect(route.locator('[data-yours-evidence-receipt]')).toBeFocused();
   await openEvidence.click();
   await checkPreview('Updated passport receipt');
   await review.click();
   await expect(editor).toContainText('The cited version is current.');
-  await expect(editor.getByRole('button', { name: 'Confirm current version' })).toBeHidden();
+  await expect(editor.getByRole('button', { name: 'Review replacement' })).toBeHidden();
 });
 
 test('A citation with unknown version stays unconfirmed until reviewed', async ({ page }) => {
@@ -954,19 +1128,66 @@ for (const mode of ['retry', 'mismatch']) test(`Evidence cannot cite a file befo
   const route = page.locator('[data-recued-yours]'); const reading = route.locator('[data-yours-reading="odometer"]');
   await reading.getByLabel('More actions for Odometer reading', { exact: true }).click();
   await reading.getByRole('button', { name: 'Add evidence', exact: true }).click();
-  const form = route.locator('[data-yours-editor]'); const choice = form.getByLabel('Supporting file', { exact: true });
+  const form = route.locator('[data-yours-editor]'); const preview = form.getByRole('button', { name: /^Preview/ });
   await expect(form.getByRole('button', { name: 'Retry file name', exact: true })).toBeVisible();
-  await expect(choice.locator('option').last()).toHaveJSProperty('disabled', true);
+  await expect(preview).toHaveCount(0);
   await expect(form).not.toContainText('Unrelated private file.txt');
   expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([]);
   if (mode === 'retry') {
     await form.getByRole('button', { name: 'Retry file name', exact: true }).click();
-    await choice.selectOption({ label: 'Passport receipt.txt' });
-    await form.getByRole('button', { name: 'Add evidence', exact: true }).click();
+    await preview.click();
+    await form.getByRole('button', { name: 'Cite this version', exact: true }).click();
     await expect(form).toHaveCount(0);
     expect(await page.evaluate(() => window.__assetRelationshipWrites)).toHaveLength(1);
   }
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.read'))).toBe(0);
+});
+
+test('Review keeps disabled versions separate and cannot grant an old field by saving an unchanged form', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_handoff_writer&yours_writer_history#yours/asset/passport/view/rules`);
+  const route = page.locator('[data-recued-yours]');
+  const writers = route.getByRole('region', { name: 'Observation writers' });
+  const review = writers.getByRole('button', { name: 'Review writer' });
+  const form = route.locator('[data-yours-editor]');
+  await review.first().click();
+  const pressure = form.getByRole('checkbox', { name: 'Pressure · reading' });
+  await expect(pressure).not.toBeChecked();
+  await expect(form.getByRole('button', { name: 'Review changes' })).toBeDisabled();
+  await form.evaluate(node => (node as HTMLFormElement).requestSubmit());
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await review.last().click();
+  await expect(form.getByRole('heading', { name: 'This version is disabled' })).toBeVisible();
+  await expect(form.getByRole('checkbox')).toHaveCount(0);
+  await form.getByRole('button', { name: 'Review installed version' }).click();
+  await expect(pressure).not.toBeChecked();
+  await pressure.check();
+  await form.getByRole('button', { name: 'Review changes' }).click();
+  await expect(form.getByText('Add', { exact: true }).locator('..')).toContainText('Pressure');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([]);
+  await form.getByRole('button', { name: 'Save changes' }).click();
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{ action: 'binding.save', recipe_id: 'health',
+    fields: ['readings.odometer', 'readings.pressure', 'observations.damage'] }]);
+});
+
+test('Checking an unconfirmed writer change shows the later disable without sending another enrollment', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_handoff_writer&yours_writer_lost_reply#yours/asset/passport/view/rules`);
+  const route = page.locator('[data-recued-yours]');
+  const form = route.locator('[data-yours-editor]');
+  await route.locator('[data-yours-disclosure="Observation writers"]>summary').click();
+  await route.getByRole('button', { name: 'Review writer' }).click();
+  await form.getByRole('checkbox', { name: 'Pressure · reading' }).check();
+  await form.getByRole('button', { name: 'Review changes' }).click();
+  await form.getByRole('button', { name: 'Save changes' }).click();
+  await form.getByRole('button', { name: 'Check writer access' }).click();
+  const outcome = route.locator('[data-writer-receipt]');
+  await expect(outcome).toContainText('The earlier change was saved.');
+  await expect(outcome).toContainText('Asset monitor · Disabled');
+  const sent = await page.evaluate(() => window.__assetRelationshipWrites);
+  expect(sent).toMatchObject([{ action: 'binding.save' }, { action: 'binding.resolve', request_id: expect.any(String) }]);
+  if (sent[0]?.action !== 'binding.save') throw new Error('Missing writer request');
+  expect(sent[1]).toMatchObject({ request_id: sent[0].request_id });
 });
 
 test('Switching observation recipes preserves the field choices reviewed for each one', async ({ page }) => {
@@ -981,6 +1202,7 @@ test('Switching observation recipes preserves the field choices reviewed for eac
   await expect(odometer).toBeChecked(); await damage.uncheck();
   await recipe.selectOption('second'); await recipe.selectOption('health');
   await expect(odometer).toBeChecked(); await expect(damage).not.toBeChecked();
-  await form.getByRole('button', { name: 'Enroll writer', exact: true }).click();
+  await form.getByRole('button', { name: 'Review changes' }).click();
+  await form.getByRole('button', { name: 'Save changes' }).click();
   expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{ action: 'binding.save', recipe_id: 'health', expected_recipe_hash: 'fixture', fields: ['readings.odometer'] }]);
 });

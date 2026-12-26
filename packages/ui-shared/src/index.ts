@@ -6,6 +6,7 @@
  *  one statement. */
 
 export * from './template.js';
+export * from './counted.js';
 export * from './date-time.js';
 export { MCP_SETUP_FILE_LIMIT, parseOfficeRoutinesMcpSetup } from './connections/mcp-setup.js';
 export { renderAuthenticationReconnect } from './connections/authentication-reconnect.js';
@@ -16,6 +17,7 @@ export { renderCollectionPermissionChoices, sameCollectionPermissionChoices } fr
 export * from './two-clock.js';
 export * from './run-facts.js';
 export * from './run-failure-reason.js';
+export * from './incomplete-run-label.js';
 export * from './reference-provenance.js';
 export * from './icon-render.js';
 export * as Icons from './icons.generated.js';
@@ -27,12 +29,15 @@ export * from './usage-cap-copy.js';
 export * from './variable-widgets.js';
 export * from './output-filter.js';
 export * from './file-ref-array.js';
+export * from './table-setting-view.js';
 export * from './record-ref-variable.js';
 export * from './mail-template-variable.js';
 export * from './mailbox-variable.js';
 export * from './schedule-mailbox-sync.js';
 // D-402 slice H2b — a setting that names one of the owner's browsers.
 export * from './browser-variable.js';
+// A setting that holds one of the owner's projects, or several.
+export * from './project-variable.js';
 export * from './config-editor-overlay.js';
 export * from './connection-lines.js';
 export * from './connection-removal.js';
@@ -163,12 +168,18 @@ export {
   type ConnectionOAuthCredentialRequirement,
   type ConnectionPayload,
   type ConnectionEditDialogPatch,
+  freeConnectionName,
+  startingWithAFreeName,
+  takenConnectionName,
+  valuesThatKeepBoth,
+  type ConnectionsTakenNameState,
   applyConnectionHints,
   connectionHintSetupSlug,
   connectionHintValues,
   type AppliedConnectionHint,
   type ConnectionHintSource,
   // D-225 Slice 2 — the MCP generated-pack owner surfaces.
+  MCP_PROGRAM_DOWNLOAD_NOTE,
   mcpPackBadge,
   mcpPackReviewView,
   packRemovalMessage,
@@ -291,6 +302,8 @@ export {
   CONNECTION_SUBTYPE_CHOICES,
   CONNECTION_NAME_REGEX,
   collectHeaderRows,
+  isNamedListField,
+  listNameKeyFrom,
   nameKeyForListField,
   collectMatchPatternRows,
   matchPatternRowsToPatterns,
@@ -375,6 +388,7 @@ export {
 // D-145 PA7 — mail-compose substrate (compose dialog wrapping the
 // PA5 form-renderer + sender-Source picker + governed AI rewrite controls).
 export {
+  mailComposeUnseenNotes,
   renderMailComposeDialog,
   renderAiAssistSidebar,
   mailComposeDraftLabel,

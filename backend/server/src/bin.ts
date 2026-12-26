@@ -12,6 +12,8 @@ import { classifyBootProfile, createBootTrace, type BootCommandProfile } from '.
 import {
   FLAGS_WITH_VALUES,
   RETIRED_FLAGS,
+  describeJoinedOption,
+  findJoinedOptions,
   findRetiredFlags,
   getArg,
   getFlag,
@@ -36,6 +38,7 @@ const KNOWN_SUBCOMMANDS = new Set([
   'audit',
   'llm',
   'mcp-key',
+  'mcp-scan',
   'archive',
   'update',
   'serve',
@@ -63,6 +66,9 @@ const KNOWN_SUBCOMMANDS = new Set([
   'release-floor',
   // D-403 slice 3 — give the space deletes freed back to the disk, with the server stopped.
   'compact',
+  // D-348 §8 slice 0 — print what the dark measure of how the owner handled what arrived kept. Read-only, and
+  // not in the help: it reads an experiment nothing in the apps shows.
+  'measure',
   // The server's own folder-watch process (`collections/file/watch-host.ts`): the
   // packaged binary takes no `node -e`, so the server starts it as this. Internal,
   // so not in the help.
@@ -140,6 +146,23 @@ const dispatch = async (): Promise<void> => {
   if (versionRequested) {
     bootTrace.mark('dispatch-version');
     console.log(SERVER_VERSION);
+    return;
+  }
+
+  // An app's settings that took a whole line as ONE argument (`findJoinedOptions`):
+  // refused before help as well as before any profile, and on stderr only. An MCP
+  // app reads stdout, so the help page a stray positional would bring, or a server
+  // started on its pipe, is worse there than this one line in its log.
+  const joinedOptions = findJoinedOptions(args);
+  if (joinedOptions.length > 0) {
+    bootTrace.mark('dispatch-joined-option', String(joinedOptions.length));
+    for (const arg of joinedOptions) {
+      console.error(
+        `recued: "${describeJoinedOption(arg)}" came as one argument. Give each option and each value `
+        + 'its own argument (in an app\'s settings, its own entry).',
+      );
+    }
+    process.exitCode = 1;
     return;
   }
 
@@ -449,6 +472,12 @@ const dispatch = async (): Promise<void> => {
       await runMcpKeyProfile({ args, bootTrace });
       return;
     }
+    case 'mcp-scan': {
+      bootTrace.markImport('./cli-context/mcp-scan.js');
+      const { runMcpScanProfile } = await import('./cli-context/mcp-scan.js');
+      runMcpScanProfile({ bootTrace });
+      return;
+    }
     case 'mcp': {
       bootTrace.markImport('./cli-context/mcp.js');
       const { runMcpProfile } = await import('./cli-context/mcp.js');
@@ -515,6 +544,12 @@ const dispatch = async (): Promise<void> => {
       bootTrace.markImport('./cli-context/doctor.js');
       const { runDoctorProfile } = await import('./cli-context/doctor.js');
       await runDoctorProfile({ args, bootTrace });
+      return;
+    }
+    case 'measure': {
+      bootTrace.markImport('./cli-context/measure.js');
+      const { runMeasureProfile } = await import('./cli-context/measure.js');
+      await runMeasureProfile({ args, bootTrace });
       return;
     }
     case 'self-test': {

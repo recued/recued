@@ -313,6 +313,12 @@ export const CANONICAL_PII_ENTITY_SCHEMAS: readonly EntitySchemaIngredientInput[
     }),
   );
 
+/** A reminder's own id. The app makes a long code; a ready-made reminder's, or one the AI named, may be a word: `renew`, `battery`.
+ *  ⛔ 2026-12-24: hidden, that word was gone from all the AI read. With a boiler's reminder called `service` its own title came
+ *  as "cap_pii.Id5 boiler", and a recipe it searched for as "Plan today's pii.Id5 day". It protected nothing: `field` beside it says
+ *  `rules.service`. */
+const REMINDER_ID = { kind: 'external_id', unless_word: true } as const;
+
 /** D-167 E.1 — the shipped operation-FREE entity-marker privacy tags (the
  *  entity-keyed counterpart of `CANONICAL_PII_ENTITY_SCHEMAS`). Once a producer
  *  stamps a record's `__entity` (the P2 slice — `projectLocalContact` /
@@ -369,13 +375,13 @@ export const CANONICAL_PII_ENTITY_PRIVACY_TAGS: readonly EntityPrivacyTag[] =
     { entity_id: 'asset_context_asset', fields: [{ path: 'id', kind: 'external_id' }, { path: 'name', kind: 'content' }] },
     { entity_id: 'chat_source_reference', fields: [{ path: 'asset_id', kind: 'external_id' }, { path: 'file_ref', kind: 'external_id' }] },
     { entity_id: 'asset_context_ref', fields: [
-      { path: 'asset_id', kind: 'external_id' }, { path: 'rule_id', kind: 'external_id' }, { path: 'binding_id', kind: 'external_id' },
+      { path: 'asset_id', kind: 'external_id' }, { path: 'rule_id', ...REMINDER_ID }, { path: 'binding_id', kind: 'external_id' },
     ] },
     { entity_id: 'asset_context_evidence', fields: [{ path: 'id', kind: 'external_id' }, { path: 'value', kind: 'content' }] },
     { entity_id: 'chat_source_fact', fields: [{ path: 'text', kind: 'content' }, { path: 'qualifications[]', kind: 'content' }] },
     { entity_id: 'asset_context_node', fields: [
       { path: 'label', kind: 'content' }, { path: 'title', kind: 'content' }, { path: 'name', kind: 'content' },
-      { path: 'value', kind: 'content' }, { path: 'rule', kind: 'content' }, { path: 'rule.id', kind: 'external_id' }, { path: 'source.ref', kind: 'external_id' },
+      { path: 'value', kind: 'content' }, { path: 'rule', kind: 'content' }, { path: 'rule.id', ...REMINDER_ID }, { path: 'source.ref', kind: 'external_id' },
     ] },
     {
       entity_id: 'asset',
@@ -386,7 +392,10 @@ export const CANONICAL_PII_ENTITY_PRIVACY_TAGS: readonly EntityPrivacyTag[] =
         ...OWNER_TYPED_ASSET_FIELDS.map(path => ({ path, kind: 'content' as const })),
         // `work.read` names the holder beside `holder_contact` (an id): a name, so it
         // reads as the same alias as the person the model was asked about.
-        { path: 'holder_name', kind: 'name' as const }],
+        { path: 'holder_name', kind: 'name' as const },
+        // And the borrower of one that is out on loan (2026-12-24), with what the owner typed about its services.
+        { path: 'on_loan.borrower_contact', kind: 'external_id' as const }, { path: 'on_loan.borrower_name', kind: 'name' as const },
+        { path: 'on_loan.with_kit', kind: 'content' as const }, { path: 'services.latest[].work', kind: 'content' as const }],
     },
     // `work.read` and `work.search` name a commitment's counterparty beside its contact id
     // (2026-11-27, `counterpartyFor`), stamping only a row that shows them: the name reads as
@@ -411,7 +420,7 @@ export const CANONICAL_PII_ENTITY_PRIVACY_TAGS: readonly EntityPrivacyTag[] =
       // one entity merge, so these add to the item's schema-derived tags.
       entity_id: 'situation_item',
       fields: [...OWNER_TYPED_ASSET_FIELDS.map(path => ({ path: `details.${path}`, kind: 'content' as const })),
-        ...['context.root.asset_id', 'context.root.rule_id'].map(path => ({ path, kind: 'external_id' as const })),
+        { path: 'context.root.asset_id', kind: 'external_id' as const }, { path: 'context.root.rule_id', ...REMINDER_ID },
         // The chat's lookup sends its items without markers (the chat refuses a
         // producer's own), so the item tags the id of each ref it holds, as a
         // `situation_ref` marker does in the tool's result. A contact's id can be
@@ -784,9 +793,9 @@ export const CRM_NAME_PLACEHOLDER_SOURCE_KEY = 'email';
  *  aliases EVERY occurrence of it in a recalled memory body — "Q3 sales were up; the
  *  support team flagged billing" would reach the model as "Q3 pii.Person1 were up; the
  *  pii.Person2 pii.Person3 flagged pii.Person4". That is CORRUPTION, the same class the
- *  phone known-only rule guards against — and **B4 does NOT catch it**: `sales` / `info`
- *  / `support` / `admin` / `billing` / `team` / `office` / `accounts` are all ABSENT
- *  from the common-single-token list, so every one of them would seed.
+ *  phone known-only rule guards against. B4 catches the usual desks since 2026-12-23
+ *  (`ROLE_ADDRESS_WORDS`: `sales`, `support`, `billing`, …), and an address may be any other
+ *  word, so this rule stands beside it.
  *
  *  Case-insensitive (a vendor may title-case the fallback). Comparing against the row's
  *  OWN email is what keeps it surgical: a contact who genuinely IS mononymous ("Cher")

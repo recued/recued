@@ -1,6 +1,6 @@
 /** Production jobs, follow-up editor and mail composer; deterministic local RPCs. */
 import type { CustomerJob,QuoteSignoffSummary,QuoteCompletionSummary,QuoteCompletionReminder,QuotePaymentReminder,MailDraft,MailDraftContent } from '@recued/contracts';
-import { customerJobCloseoutBlockers,type CustomerJobCloseoutReport } from '@recued/contracts';
+import { customerDayText,customerJobCloseoutBlockers,exactAmountText,type CustomerJobCloseoutReport } from '@recued/contracts';
 import type { CustomerJobsConn } from '../../src/reception/customer-jobs-panel.js';
 import { mountCustomerWorkHarness } from './customer-work-harness.js';
 import type { MailComposeDeps } from '../../src/mail/mail-compose-host.js';
@@ -71,7 +71,7 @@ const conn = (async (method: string,payload?: unknown) => {
     if (paymentReminder.draft_stale) throw new Error('The invoice changed. Save a new follow-up.');draftedInvoiceRevision = invoiceRevision;
     const invoice = currentInvoice();const ref = `qpr_${agreement.signoff_id}_${paymentReminder.revision}`;
     const content: MailDraftContent = { sender_mail_instance: paymentReminder.sender_mail_instance!,to: [paymentReminder.recipient_email!],subject: `Payment reminder: ${agreement.invoice_ref}`,
-      body: `Hello Morgan,\n\nInvoice ${agreement.invoice_ref}: ${invoice.outstanding} GBP recorded outstanding; due ${invoice.due_on}.\n\nIf you already paid, please let us know.`,body_format: 'text',reconciliation_id: ref };
+      body: `Hello Morgan,\n\nInvoice ${agreement.invoice_ref}: ${exactAmountText(invoice.outstanding,'GBP')} still to pay, due ${customerDayText(invoice.due_on)}.\n\nIf you have already paid, please reply to say so.`,body_format: 'text',reconciliation_id: ref };
     return { idempotency_key: ref,content };
   };
 

@@ -20,6 +20,8 @@
  *
  *  Spec: D-318 §4.1, §4.2, §8 steps 1, 6, 7 and 8. */
 
+import { siteOrgOf } from './site-org.js';
+
 export interface MailChatDoorSettings {
   /** The chat mailbox's slug (`data.mail.<slug>`), or `null` when none is set. */
   readonly chat_mailbox: string | null;
@@ -117,25 +119,14 @@ export type MailChatEnrolFailure =
   /** Too many emails with a wrong code arrived from the address. */
   | 'too_many_attempts';
 
-/** A country's second level, under which an organisation takes three labels
- *  (`example.co.uk`). Without the public suffix list, the common ones. */
-const SECOND_LEVEL = new Set(['ac', 'co', 'com', 'edu', 'gob', 'go', 'gov', 'mil', 'ne', 'net', 'or', 'org']);
-
 /** D-318 step 8 — the organisation a checker's name belongs to: its last two
  *  labels, or three under a country's second level. A provider names each of
  *  its receiving hosts (`mx1.messagingengine.com`, `mx2.…`), so a request from
  *  an enrolled address is held to the provider, not to one host:
  *  `mx3.messagingengine.com` → `messagingengine.com`, `mail.example.co.uk` →
  *  `example.co.uk`. `''` (Microsoft's checker, which names none) stays `''`.
- *  ⚠ A heuristic: an organisation under a suffix this list does not know
- *  (`example.github.io`) reads as the suffix's. */
-export const mailChatCheckerOrg = (name: string): string => {
-  const labels = name.toLowerCase().split('.').filter((label) => label !== '');
-  if (labels.length <= 2) return labels.join('.');
-  const tld = labels[labels.length - 1]!;
-  const second = labels[labels.length - 2]!;
-  return labels.slice(tld.length === 2 && SECOND_LEVEL.has(second) ? -3 : -2).join('.');
-};
+ *  ⚠ A heuristic (`siteOrgOf`). */
+export const mailChatCheckerOrg = (name: string): string => siteOrgOf(name);
 
 /** How many addresses the owner may enrol. */
 export const MAIL_CHAT_ENROLLED_SENDERS_MAX = 5;
@@ -253,6 +244,30 @@ export interface MailChatDoorRecentRequest {
   /** When that answer was sent. */
   readonly answered_at: number | null;
 }
+
+/** Start a short-lived watch against the saved mailbox, then poll with the
+ *  code returned by that watch. Omit test entirely to read only the activity list. */
+export interface MailChatDoorRecentArgs {
+  readonly test: Pick<MailChatDoorSettings, 'chat_mailbox' | 'chat_address' | 'ask_prefix'> & {
+    readonly code?: string;
+  };
+}
+
+export interface MailChatDoorRecentResult {
+  readonly requests: readonly MailChatDoorRecentRequest[];
+  /** Absent on older servers. Never infer a match from the activity list. */
+  readonly test?:
+    | { readonly status: 'watching'; readonly code: string; readonly request: MailChatDoorRecentRequest | null }
+    | { readonly status: 'expired' | 'changed' };
+}
+
+/** Fifteen minutes. Keep the literal tree-shakeable for unrelated contract consumers. */
+export const MAIL_CHAT_TEST_TTL_MS = 900_000;
+
+/** Construct the outgoing instruction from the saved rule and server code.
+ *  Neither an incoming subject nor a provider ID is returned to the client. */
+export const mailChatTestSubject = (prefix: string | null, code: string): string =>
+  `${prefix === null ? '' : prefix + ' '}ping ${code}`;
 
 /** How many recent requests `collection.mail.chat_door.recent` answers with. */
 export const MAIL_CHAT_RECENT_REQUESTS_MAX = 10;

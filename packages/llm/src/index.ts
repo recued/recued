@@ -18,6 +18,8 @@ export {
   requiredModalities, supportsModalities, hasModalityDemand,
 } from './types.js';
 
+export { completeChatGpt } from './adapters/chatgpt.js';
+export { readBoundedProviderText, readBoundedProviderJson } from './provider-http.js';
 // Provider-neutral, conservative context-window accounting for text prompts.
 export {
   DEFAULT_CONTEXT_SAFETY_MARGIN_TOKENS,
@@ -51,7 +53,7 @@ export type {
 } from './adapters/index.js';
 
 // Router
-export { resolveSlot, computeMaxTokens, shouldEnableThinking, resolveThinking, thinkingSettingOf } from './router.js';
+export { resolveSlot, computeMaxTokens, outputAllowance, THINKING_OUTPUT_ALLOWANCE, shouldEnableThinking, resolveThinking, thinkingSettingOf } from './router.js';
 export { inspectLLMOutput } from './output-diagnostics.js';
 export type { LLMOutputDiagnostics } from './output-diagnostics.js';
 // D-344 — a model's thinking switch, by provider and host.
@@ -59,7 +61,7 @@ export { openAiThinkingSwitch } from './thinking-switch.js';
 export type { ResolvedSlot } from './router.js';
 
 // Prompts
-export { CONTRACTED_SLUGS, isContractedSlug, buildContractedPrompt, buildUncontractedPrompt } from './prompts.js';
+export { CONTRACTED_SLUGS, isContractedSlug, buildContractedPrompt, buildUncontractedPrompt, dayTold, tellOfStandIns, tellTheDay } from './prompts.js';
 
 // Parse
 export {
@@ -121,6 +123,8 @@ export {
   noteContextRefused,
   learnedContextWindow,
   provenAcceptedInput,
+  provenAcceptedInputWithin,
+  provenRoomWithin,
   minLearnedContextWindow,
   knownContextWindow,
   minKnownContextWindow,
@@ -130,6 +134,8 @@ export {
   TOKEN_RATIO_MIN_SAMPLES,
   TOKEN_RATIO_RANGE,
   maxProvenAcceptedInput,
+  maxProvenAcceptedInputWithin,
+  maxProvenRoomWithin,
 } from './endpoint-capabilities.js';
 export type { EndpointCapabilityNote } from './endpoint-capabilities.js';
 // Test connection — one real call, reported in terms the owner can act on.
@@ -144,7 +150,7 @@ export {
 export { PROBE_PICTURE } from './probe-picture.js';
 export type { LlmProbeResult, LlmProbeDiagnosis, ProbeLlmSourceDeps } from './probe.js';
 
-export type { LLMProviderInvocation, LLMExecutorDeps, MatchContextHook, LLMMatchResolved } from './executor.js';
+export type { LLMProviderInvocation, LLMExecutorDeps, MatchContextHook, LLMMatchResolved, OwnerClock, PiiCallShield } from './executor.js';
 
 // Timeout policy
 export {

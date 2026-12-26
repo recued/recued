@@ -1,4 +1,4 @@
-import { e } from '@recued/ui-shared';
+import { e, clientTimeHtml } from '@recued/ui-shared';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
 import { CONNECTION_SEARCH_LABELS, SEARCH_OPEN_CONNECTION, type ConnectionSearchState } from './connection-search.js';
 export { SEARCH_OPEN_CONNECTION };
@@ -20,7 +20,7 @@ export const renderConnectionSearch = (state: ConnectionSearchState | undefined,
     <ul class="rq-rows">${state.matches.map(row => `<li class="rq-row"><a class="rq-row-btn" href="${e(row.href)}" ${actionAttr}="${SEARCH_OPEN_CONNECTION}" ${SEARCH_CONNECTION_KEY}="${e(row.key)}" aria-label="${e(`Open connection: ${row.name} · ${CONNECTION_SEARCH_LABELS[row.kind]}`)}"${debouncing || opening || writing || state.sources.find(source => source.kind === row.kind)?.loading ? ' aria-disabled="true"' : ''}>
       <span class="rq-row-title">${renderSearchHighlights(row.name, state.query)}</span>
       <span class="rq-row-excerpt">${renderSearchHighlights([CONNECTION_SEARCH_LABELS[row.kind], row.providerLabel, row.id !== row.name ? row.id : '', row.email].filter(Boolean).join(' · '), state.query)}</span>
-      <span class="rq-row-when">${e(row.status)}${row.lastSyncedAt === null ? ' · Never synced' : row.lastSyncedAt === undefined ? '' : ` · Last synced <time datetime="${new Date(row.lastSyncedAt).toISOString()}">${e(new Date(row.lastSyncedAt).toLocaleString())}</time>`}</span></a></li>`).join('')}</ul>
+      <span class="rq-row-when">${e(row.status)}${row.lastSyncedAt === null ? ' · Never synced' : row.lastSyncedAt === undefined ? '' : ` · Last synced ${clientTimeHtml(row.lastSyncedAt)}`}</span></a></li>`).join('')}</ul>
     ${state.loaded && !busy && !state.stale && !state.matches.length && !state.sources.some(source => source.error || source.unavailable) ? '<p class="rq-subtle">No saved connections match this search.</p>' : ''}
     <button type="button" class="rq-retry" ${actionAttr}="${SEARCH_REFRESH_CONNECTIONS}"${disabled ? ' disabled' : ''}>Refresh connections</button>
   </section>`;

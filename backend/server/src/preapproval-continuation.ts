@@ -15,7 +15,7 @@ export const continuationShapeReason = (plan: PreparedFutureExecution, selected:
   if (plan.request.subject.kind !== 'recipe' || plan.recipe_snapshots.length !== 1 || !root
     || plan.uncovered.length !== 0 || selected.length !== plan.members.length
     || plan.members.some(member => !selected.includes(member.member_id))) {
-    return 'Continuation requires a fully reviewed resource plan. Uncovered or unselected calls need a separate review.';
+    return 'It can go on only when the yes covered everything in it. The rest has to be asked for anew.';
   }
   if (root.definition.prefetch_steps?.length || root.definition.trigger_steps?.length
     || root.definition.steps.length !== plan.members.length
@@ -30,7 +30,7 @@ export const continuationShapeReason = (plan: PreparedFutureExecution, selected:
         || member.review.conditional || step.foreach != null || step.skip_when != null || step.fail_on != null
         || step.stop_when != null || step.optional === true
         || (Array.isArray(step.pii_fields) && step.pii_fields.length > 0);
-    })) return 'Continuation currently supports sequential Calendar, Records and plain mail changes without loops, branches, optional steps or required child calls.';
+    })) return 'Recued can go on only with runs that change the calendar or records, or send plain emails, one after the other. The rest has to be asked for anew.';
   return null;
 };
 

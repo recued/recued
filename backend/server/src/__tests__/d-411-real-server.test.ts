@@ -301,14 +301,14 @@ it('an app is given a key, runs the contract through the pipe, and hears a held 
   // The contract's catalog: registry tools and Recued's own, and nothing ungranted.
   const list = await app.request('tools/list', {});
   const names = ((list.result as { tools?: Array<{ name: string }> }).tools ?? []).map((tool) => tool.name);
-  expect(names).toContain('work.search');
-  expect(names).toContain('work.create');
+  expect(names).toContain('work_search');
+  expect(names).toContain('work_create');
   expect(names.some((name) => name.startsWith('recued_')), names.join(', ')).toBe(true);
-  expect(names).not.toContain('recipe.run');
+  expect(names).not.toContain('recipe_run');
 
   // ── a write is held for the owner ──
   const created = await app.request('tools/call', {
-    name: 'work.create', arguments: { kind: 'note', title: 'D-411 drive note', body: 'Written through the pipe.' },
+    name: 'work_create', arguments: { kind: 'note', title: 'D-411 drive note', body: 'Written through the pipe.' },
   });
   const createdText = textOf(created);
   const actionRef = (createdText.match(/"?action_ref"?\s*[:=]\s*\\?"([^"\\]+)/) ?? [])[1];

@@ -314,11 +314,11 @@ const bareOperation = (ingredientId: string, operationId: string): string => {
     : operationId;
 };
 
-/** The operation label for a row — `All operations` for an ingredient-wide
+/** The operation label for a row — `All actions` for an ingredient-wide
  *  override, else the bare op. */
 const operationLabel = (v: OverrideView): string =>
   v.operation_id === null
-    ? 'All operations'
+    ? 'All actions'
     : bareOperation(v.ingredient_id, v.operation_id);
 
 /** The non-empty policy facets, each as a short human label. Mirrors the

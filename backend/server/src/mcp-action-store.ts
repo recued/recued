@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 import type { Collection } from '@recued/storage';
 import type Database from 'better-sqlite3';
 import { pidWasReused, processStartIdentity } from './lifecycle/process-identity.js';
+import { AFTER_NO_ANSWER, AFTER_OWNER_NO } from './owner-no-words.js';
 
 export const MCP_ACTION_STATUS_TOOL_NAME = 'recued_actionStatus';
 export const MCP_ACTION_NOTIFICATION_METHOD = 'notifications/recued/action-status';
@@ -31,6 +32,12 @@ export const MCP_ACTION_AWAITING_STATUS_MESSAGE =
 /** The same, for a resumed action held again at its next approval. */
 export const MCP_ACTION_NEXT_GATE_STATUS_MESSAGE =
   'The resumed action reached another owner-approval gate. Do not check again until the user says they have answered.';
+
+/** What an app reads beside an action the owner said no to, or never answered: how far that goes (`owner-no-words.ts`).
+ *  Never that nothing ran: a run held at a later step had done the ones before it, and its result says which.
+ *  ⚠ Model-facing (chat-prompt log). */
+export const MCP_ACTION_DENIED_MESSAGE = `The owner said no to this. ${AFTER_OWNER_NO}`;
+export const MCP_ACTION_UNANSWERED_MESSAGE = `No one answered this in time. ${AFTER_NO_ANSWER}`;
 
 /** Final results are a continuation aid, not an archive. */
 export const MCP_ACTION_TERMINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -111,6 +118,8 @@ export interface McpActionPublicState {
   status: McpActionStatus;
   terminal: boolean;
   status_message: string;
+  /** What to do about it, where the status alone leaves that open: after the owner's no, or no answer (`messageFor`). */
+  message?: string;
   approval_round: number;
   created_at: number;
   updated_at: number;
@@ -233,6 +242,16 @@ const ACTION_STATUSES: ReadonlySet<string> = new Set([
   'in_doubt',
 ]);
 
+const codeOf = (value: unknown): unknown => (typeof value === 'object' && value !== null ? (value as { code?: unknown }).code : undefined);
+
+/** An approval that expired is kept as the run's own end (a recipe's `failed`, an operation's `cancelled`); only its
+ *  result's code says nobody answered. */
+const messageFor = ({ status, result }: McpActionRecord): { message?: string } => {
+  if (status === 'denied') return { message: MCP_ACTION_DENIED_MESSAGE };
+  const expired = [codeOf(result), codeOf((result as { error?: unknown } | undefined)?.error)].includes('RECIPE_APPROVAL_TIMEOUT');
+  return expired ? { message: MCP_ACTION_UNANSWERED_MESSAGE } : {};
+};
+
 /** Narrow untrusted JSON read from the generic SQLite collection. */
 export const isMcpActionRecord = (value: unknown): value is McpActionRecord => {
   if (!isPlainObject(value)) return false;
@@ -282,6 +301,7 @@ export const projectMcpActionPublicState = (
   status: record.status,
   terminal: isMcpActionTerminal(record.status),
   status_message: record.status_message,
+  ...messageFor(record),
   approval_round: record.approval_round,
   created_at: record.created_at,
   updated_at: record.updated_at,
@@ -549,7 +569,7 @@ export const createMcpActionStore = (
           ? null
           : {
               status: 'running',
-              status_message: status_message ?? 'Owner approval received; Recued resumed the original action.',
+              status_message: status_message ?? 'Approved, and being done now.',
               ...(me !== null ? { dispatcher: me } : {}),
             });
       });

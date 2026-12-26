@@ -17,9 +17,9 @@ declare global { interface Window { __privacyFlows: {
   calls: Array<{ method: string; args: unknown }>;
 } } }
 
-const open = async (page: Page, width: number, count = 2) => {
+const open = async (page: Page, width: number, count = 2, includeRequest = false) => {
   await page.setViewportSize({ width, height: 900 });
-  await page.addInitScript(count => {
+  await page.addInitScript(({ count, includeRequest }) => {
     let flows = ['first', 'second'].slice(0, count).map((flow_id, index) => ({
       flow_id, kept_at: 1_700_000_000_000, sites: [`reports-${index + 1}.example.test`],
       steps: [{ do: 'click', url: `https://reports-${index + 1}.example.test/`, title: 'Reports',
@@ -35,7 +35,12 @@ const open = async (page: Page, width: number, count = 2) => {
       const failure = (message: string) => ({ error: { code: 'UNAVAILABLE', message } });
       if (method === 'chat.execution.learned') {
         if (controls.failRead) { controls.failRead = false; return failure('Learning history could not be checked.'); }
-        return { result: { cases: [], browser_flows: structuredClone(flows) } };
+        const cases = includeRequest ? [{
+          case_id: 'quarterly', request: ['send the quarterly report'], shown_to_model: true,
+          request_observations: 1, last_seen_at: 1_700_000_000_000,
+          flows: [{ tools_that_may_be_needed: ['file.search'], outcome: ['You confirmed this was right.'] }],
+        }] : [];
+        return { result: { cases, browser_flows: structuredClone(flows) } };
       }
       if (method === 'chat.execution.browser_flow.recipe') return controls.failRecipe
         ? failure('The recipe could not be made. Try again.')
@@ -44,7 +49,7 @@ const open = async (page: Page, width: number, count = 2) => {
       flows = flows.filter(flow => flow.flow_id !== (args as { flow_id: string }).flow_id);
       return { result: { removed: true } };
     } });
-  }, count);
+  }, { count, includeRequest });
   await page.goto(`${HARNESS_URL}?settle_reads=1&hold_rpc=${recipeMethod}&hold_rpc=${forgetMethod}#settings/privacy`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await expect(action(page, 'recipe')).toBeVisible();
@@ -53,6 +58,34 @@ const open = async (page: Page, width: number, count = 2) => {
 const pageErrors = new WeakMap<Page, string[]>();
 test.beforeEach(({ page }) => { const errors: string[] = []; pageErrors.set(page, errors); page.on('pageerror', error => errors.push(error.message)); });
 test.afterEach(({ page }) => { expect(pageErrors.get(page)).toEqual([]); });
+
+test('Privacy reviews one removal at a time and a late refusal cannot reopen it after leaving', async ({ page }) => {
+  await open(page, 1280, 1, true);
+  const saved = action(page, 'forget');
+  const learned = page.locator('[data-recued-learning-forget="quarterly"]');
+  const cancel = page.locator('[data-recued-learning-cancel-forget]');
+  await press(saved);
+  await press(learned);
+  await expect(saved).toHaveText('Forget');
+  await expect(learned).toHaveText('Tap again to forget');
+  await expect(cancel).toHaveCount(1);
+  await cancel.click();
+  await expect(learned).toBeFocused();
+  await expect(learned).toHaveText('Forget');
+  expect(await calls(page, forgetMethod)).toEqual([]);
+
+  await press(saved);
+  await saved.press('Enter');
+  await expect(saved).toHaveAttribute('aria-busy', 'true');
+  await page.locator('[data-recued-settings-nav-item="notifications"]').click();
+  await expect(saved).not.toBeVisible();
+  await release(page, forgetMethod);
+  await page.locator('[data-recued-settings-nav-item="privacy"]').click();
+  await expect(page.locator('[data-recued-learning-flow-error="first"]')).toContainText('could not be forgotten');
+  await expect(saved).toHaveText('Forget');
+  await expect(cancel).toHaveCount(0);
+  expect(await calls(page, forgetMethod)).toHaveLength(1);
+});
 
 for (const width of [390, 1280]) {
   test(`Settings Learning kept-step recipes retain the current keyboard owner through pending and refusal at ${width}px`, async ({ page }) => {

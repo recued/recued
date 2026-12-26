@@ -1,4 +1,4 @@
-import { renderResourceReview } from '@recued/contracts';
+import { BROWSER_SECRET_OTHER_CODE_LINE, renderResourceReview } from '@recued/contracts';
 /** D-169 P2 Slice 3 — shared approval (D-158 `ask`) card.
  *
  *  ONE interactive primitive both the webclient and the bridge side panel
@@ -30,7 +30,8 @@ import { renderResourceReview } from '@recued/contracts';
  *  Spec: D-169 § N.5 #4 / I-11 / I-12 / TR-9. */
 
 import {
-  TRIGGER_PREAPPROVAL_AI_NOTE, WRITE_STAYS_IN_RECUED_CLAUSE, askDetailLabel, humanizeAskField,
+  BROWSER_SECRET_OFFER_OPTION, MAIL_FACT_PICKED_NOTE, RUN_QUESTION_ONCE, TRIGGER_PREAPPROVAL_AI_NOTE, WRITE_STAYS_IN_RECUED_CLAUSE, askDetailLabel,
+  eventPickedNoteIn, humanizeAskField, internalReferencesLine, unconfirmedSenderNoteIn,
 } from '@recued/contracts';
 
 import { formatClientDateTime } from '../date-time.js';
@@ -109,9 +110,12 @@ export interface AskCardModel {
    *  one (resolved from the held op, in a named zone). Reopen if a real case
    *  shows the two DISAGREEING on a value rather than on formatting.
    *
+   *  2026-12-24 — a row marked `detail` holds what no person can read, an id or a hash of Recued's own: it is shown
+   *  under "The technical bits".
+   *
    *  Mirrors `ServerPendingAsk.details` structurally, like every other field
    *  here. */
-  details?: ReadonlyArray<{ label: string; value: string }>;
+  details?: ReadonlyArray<{ label: string; value: string; detail?: true }>;
   /** The held action's name as the owner knows it ("Send mail"), resolved by
    *  the server. Mirrors `ServerPendingAsk.action_name`. The "Action" row shows
    *  it, and the action's id moves to the technical bits. Absent ⇒ an ask in the
@@ -141,6 +145,14 @@ export interface AskCardModel {
     /** D-402 slice H5 — the browser it is typed in, by the owner's name: a remembered one is that browser's. */
     browser?: string;
   };
+  /** D-423 P3b — where a number the held browser write types came from ("This number came by email at 10:42: …"), each
+   *  email by its mailbox and record (`AskCardOptions.emailHref`), and why it asks where the owner lets these writes run.
+   *  The ask's text says the same. `code_in` (P3c): the email whose sign-in code a yes types. Mirrors
+   *  `ServerPendingAsk.typed_from` structurally. */
+  typed_from?: { sources: ReadonlyArray<{ words: string; email?: { slug: string; record_id: string }; says?: string }>; why?: string;
+    code_in?: { slug: string; record_id: string } };
+  /** D-423 P3c — that code itself, which stands in no text of the ask. Mirrors `ServerPendingAsk.email_code`. */
+  email_code?: string;
   /** D-188 — the owner paused the server and this approval's held action is one the pause
    *  stops, so it waits for Resume: the card says so above its buttons and offers only
    *  `allowed_options` (declining); the others stay visible but unavailable. The server
@@ -157,7 +169,8 @@ export interface AskCardModel {
     /** D-410 part 5b, step 4 — a lead's ask, which holds no call: Take over leaves it, and with the case the owner's
      *  the card says so instead of offering it. */
     lead?: true;
-    why: ReadonlyArray<{ label: string; value: string }>;
+    /** 2026-12-24 — `detail`: how it was decided, shown under "The technical bits". */
+    why: ReadonlyArray<{ label: string; value: string; detail?: true }>;
     /** D-410 slice 4b — the case by its Chat's title: the card names it, linked to its Chat (`AskCardOptions.caseHref`). */
     case_title?: string;
     /** D-410 slice 4b — the record the call acts on: an `email` is linked as "Open the email"
@@ -174,6 +187,9 @@ export interface AskCardModel {
    *  number in the text, which the card lists under the text, each linked to its Chat (`AskCardOptions.heldCallHref`).
    *  Mirrors `ServerPendingAsk.held_batch` structurally. */
   held_batch?: { calls: ReadonlyArray<AskCardHeldCall> };
+  /** D-419 §5.11 — the running goals its automation works for, in the owner's words: the card names each, linked to its
+   *  page (`AskCardOptions.goalHref`). Mirrors `ServerPendingAsk.goals` structurally. */
+  goals?: ReadonlyArray<{ goal_id: string; words: string }>;
   /** D-410 ruling 19 — the AI's advice on the ask, for an action the owner switched it on for: still being read, its
    *  points and lean with what it read, or why there is none. It changes nothing; the card never shows the lean as a
    *  pass. Mirrors `ServerPendingAsk.advice` structurally. */
@@ -245,6 +261,12 @@ export interface AskCardOptions {
   /** D-410 slice 10, part 3 (§17.1) — a held batch's call's case Chat (`#chat/…`), an in-app route the host builds from
    *  the call's Chat. Anything else is dropped. A host with no Chat passes none: each case is named. */
   heldCallHref?: (call: AskCardHeldCall) => string | undefined;
+  /** D-419 §5.11 — a goal's page (`#automation/…`), an in-app route the host builds from its id. Anything else is dropped.
+   *  A host with no such page, the Bridge's panel, passes none: the goal is named. */
+  goalHref?: (goal_id: string) => string | undefined;
+  /** D-423 P3b — an email's page in Data (`#data/…`), an in-app route the host builds from its ids. Anything else is
+   *  dropped. A host with no Data, the Bridge's panel, passes none: the email is named. */
+  emailHref?: (email: { readonly slug: string; readonly record_id: string }) => string | undefined;
 }
 
 /** Stable hook on the card root — the value is the `ask_id` so a host can
@@ -254,6 +276,14 @@ export const ASK_CARD_ATTR = 'data-recued-ask-card';
  *  number (`ASK_CARD_HELD_CALL_ATTR`). */
 export const ASK_CARD_HELD_CALLS_ATTR = 'data-recued-ask-held-calls';
 export const ASK_CARD_HELD_CALL_ATTR = 'data-recued-ask-held-call';
+/** D-419 §5.11 — the line naming a goal the ask serves (value: the goal's id). */
+export const ASK_CARD_GOAL_ATTR = 'data-recued-ask-goal';
+/** D-423 P3b — where a number the held write types came from (value: the ask id). */
+export const ASK_CARD_TYPED_FROM_ATTR = 'data-recued-ask-typed-from';
+/** D-423 P3c — in it, the sign-in code a yes types (value: the ask id). */
+export const ASK_CARD_EMAIL_CODE_ATTR = 'data-recued-ask-email-code';
+/** What a held browser write does, in the question's words, where no row says it (value: the ask id). */
+export const ASK_CARD_BROWSER_ATTR = 'data-recued-ask-browser';
 /** What heads a held batch's list of its calls' cases. */
 export const ASK_CARD_HELD_CALLS_HEADING = 'Each call\'s case';
 /** Stable hook on each option button — the value is the `AskOption.id`. */
@@ -263,6 +293,10 @@ export const ASK_CARD_OPTION_ATTR = 'data-recued-ask-option';
 export const ASK_CARD_NOTE_ATTR = 'data-recued-ask-note';
 /** D-409 slice 2 — stable hook on the "Its AI decides what it writes." line of a held write an AI wrote. */
 export const ASK_CARD_AI_NOTE_ATTR = 'data-recued-ask-ai-note';
+/** D-348 A10 — stable hook on the "The email that started it picks which one it changes." line. */
+export const ASK_CARD_EMAIL_NOTE_ATTR = 'data-recued-ask-email-note';
+/** D-428 §5.3 — on the line saying that nothing confirms who sent the email behind the run. */
+export const ASK_CARD_SENDER_NOTE_ATTR = 'data-recued-ask-sender-note';
 /** D-234 § 234.4f — stable hook on the readable-body disclosure; the value is
  *  the `ask_id`. */
 export const ASK_CARD_BODY_ATTR = 'data-recued-ask-body';
@@ -318,6 +352,17 @@ export const AI_AUTOMATION_NOTICE_TAKE_OVER_WORDS = 'You answer the case yoursel
   + ' withdrawn, and a reply stays in its Chat as a draft.';
 export const ASK_CARD_RECORD_LINK_ATTR = 'data-recued-ask-record-link';
 
+const oneSpaced = (text: string): string => text.replace(/\s+/gu, ' ').trim();
+/** D-423 — what an email says around its sign-in code, as an ask's text says it. */
+const emailSays = (says: string): string => `The email says: “${says}”`;
+/** D-423 — the lines of an ask's text that its card shows in a way of its own, and not twice: beside the email's link, and as the
+ *  field for another code. */
+const typedFromSaid = (model: AskCardModel): ReadonlySet<string> => new Set([
+  ...(model.typed_from?.sources ?? []).flatMap(({ words, says }) => [words, ...(says !== undefined ? [emailSays(says)] : [])]),
+  ...(model.typed_from?.why !== undefined ? [model.typed_from.why] : []),
+  ...(model.typed_from?.code_in !== undefined ? [BROWSER_SECRET_OTHER_CODE_LINE] : []),
+].map(oneSpaced));
+
 /** D-335 slice Z — an ask for a secret a browser step types takes the value in a field of its own,
  *  given with its own button: never as an option's answer or a note, both of which are kept. The
  *  field is cleared once the value is sent, and nothing else holds it. A host that cannot give one
@@ -334,6 +379,8 @@ const renderAskSecret = (
   rememberPending: boolean,
 ): HTMLElement => {
   const prompt = model.secret_prompt!;
+  // D-423 P3c — the ask offers the code from its email, so this field is for another one.
+  const offered = model.typed_from?.code_in !== undefined;
   const form = doc.createElement('form');
   form.className = 'rx-ask-card-secret';
   form.setAttribute(ASK_CARD_SECRET_ATTR, model.ask_id);
@@ -350,7 +397,7 @@ const renderAskSecret = (
   label.setAttribute('for', id);
   const inBrowser = prompt.browser !== undefined ? `, in “${prompt.browser}”` : '';
   label.textContent = prompt.kind === 'sign-in code'
-    ? `The sign-in code for ${prompt.site}${inBrowser}`
+    ? `${offered ? 'Another' : 'The sign-in'} code for ${prompt.site}${inBrowser}`
     : `Your ${prompt.kind} for ${prompt.site}${inBrowser}, for the field “${prompt.field}”`;
   const input = doc.createElement('input');
   input.id = id;
@@ -380,7 +427,7 @@ const renderAskSecret = (
   }
   const give = doc.createElement('button');
   give.type = 'submit';
-  give.className = 'rx-ask-card-btn rx-ask-card-btn--approve';
+  give.className = `rx-ask-card-btn rx-ask-card-btn--${offered ? 'neutral' : 'approve'}`;
   give.textContent = 'Use it';
   if (busy) { give.setAttribute('aria-busy', 'true'); give.setAttribute('aria-disabled', 'true'); }
   const status = doc.createElement('div');
@@ -575,7 +622,32 @@ interface ProjectedApprovalAsk {
   /** D-409 slice 2 — the composer said its AI decides what it writes (a flush-left line before any
    *  `Reason:`): the card says so above the values. */
   aiWrites: boolean;
+  /** D-348 A10 — the composer said the email that started the run picks the record (a flush-left line before any
+   *  `Reason:`): the card says so above the values. D-416: or a calendar event, a file, a record, a run. */
+  emailPicks: boolean;
+  /** D-416 §6 — which of those notes the composer wrote (`EVENT_PICKED_NOTES`), for the card to say the same. */
+  pickedNote?: string;
+  /** D-428 §5.3 — the composer said that nothing confirms who sent the email behind the run
+   *  (`UNCONFIRMED_SENDER_NOTES`), claimed as those are: the card says the same. */
+  senderNote?: string;
+  /** What a held browser write does ({@link browserWordsIn}). Null ⇒ it holds none. */
+  browser: readonly string[] | null;
 }
+
+/** What a held browser write does, the paragraph the composer gives it: "On “Checkout” (example.com), this clicks the button
+ *  “Pay”. …", each step of a sequence, and where a number it types came from. ⛔ A projected card shows what it claims and
+ *  nothing else, and nothing claimed these lines: with no rows from the server, as in the Bridge's panel, it offered
+ *  Approve for a click without saying on what, and a sequence's steps were listed on no card (found building D-423).
+ *  Only before a `Reason:`, whose text the body carries raw. What a page or an email says stays on one line of it. */
+const browserWordsIn = (lines: readonly string[]): readonly string[] | null => {
+  const reason = lines.findIndex((line) => /^Reason:/iu.test(line.trim()));
+  const own = reason === -1 ? lines : lines.slice(0, reason);
+  const first = own.findIndex((line) =>
+    /^(?:(?:On .+|In your browser), this |This (?:opens a new tab in your browser at this address:|does \d+ steps? in your browser, in order:)$)/u.test(line));
+  if (first === -1) return null;
+  const end = own.indexOf('', first);
+  return own.slice(first, end === -1 ? undefined : end);
+};
 
 /** The composer's "why it was held" clause — line 2 of a generated ask
  *  (`buildPreflightAsk`): *"Write actions change your data in Recued, so
@@ -627,6 +699,33 @@ const askIdentity = (
     };
 };
 
+/** D-402 ruling 19 — the words of the question before a run on each side of the rows it lists ("- To:
+ *  dana@example.com"), which are then drawn as the rows the server sent, each value as it was written, where the text
+ *  has them. Null when its text lists none of them, or others: it is shown as it is, so nothing it says is lost. Null
+ *  too for every other ask ("Yes, this time" is this question's answer alone), whose own layout places its rows.
+ *  2026-12-25 — `folded`: the text's line for the rows no person reads (`detail`), which it names and does not list; a
+ *  question asked before then lists them too. */
+export const askWordsAroundRows = (
+  ask: Pick<AskCardModel, 'text' | 'details' | 'options'>,
+): { readonly before: string; readonly folded: string; readonly after: string } | null => {
+  const rows = ask.details ?? [];
+  if (rows.length === 0 || !ask.options.some((option) => option.id === RUN_QUESTION_ONCE)) return null;
+  const lines = ask.text.split('\n');
+  const first = lines.findIndex((line) => line.startsWith('- '));
+  if (first === -1) return null;
+  let next = first;
+  for (const row of rows) {
+    if (lines[next]?.startsWith(`- ${askDetailLabel(row.label)}: `)) next += 1;
+    else if (row.detail !== true) return null;
+  }
+  const names = [...new Set(rows.filter((row) => row.detail === true).map((row) => askDetailLabel(row.label)))];
+  const named = names.length > 0 && lines[next] === `- ${internalReferencesLine(names)}`;
+  return {
+    before: lines.slice(0, first).join('\n').trim(), folded: named ? lines[next]!.slice(2) : '',
+    after: lines.slice(named ? next + 1 : next).join('\n').trim(),
+  };
+};
+
 const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null => {
   const lines = text.split(/\r?\n/);
   const identity = askIdentity(lines);
@@ -636,6 +735,9 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
   let reason: string | null = null;
   let origin: string | null = null;
   let aiWrites = false;
+  let emailPicks = false;
+  let pickedNote: string | undefined;
+  let senderNote: string | undefined;
   let reasonSeen = false;
   // The notification block groups fields nested under a shared path beneath
   // a value-less header (`metadata:` then its leaves, indented further).
@@ -684,6 +786,13 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
     // D-409 slice 2 — claimed only before a `Reason:`, whose text the body carries raw: the composer writes this
     // line first, so no reason's text can make the card say an AI wrote a call it did not.
     if (!reasonSeen && line.trim() === TRIGGER_PREAPPROVAL_AI_NOTE) aiWrites = true;
+    // D-348 A10, D-416 — the same, for what started the run picking the record, by whichever note the composer wrote.
+    const picked = reasonSeen ? undefined : eventPickedNoteIn(line.trim());
+    if (picked !== undefined) {
+      emailPicks = true;
+      pickedNote = picked;
+    }
+    if (!reasonSeen) senderNote ??= unconfirmedSenderNoteIn(line.trim());
     // D-161 Part B — the composer emits this FLUSH-LEFT so it never reaches the
     // field rule above. Claimed here explicitly rather than left to fall
     // through as ignored prose: a projected card renders only what it projects,
@@ -708,9 +817,13 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
     reason,
     origin,
     aiWrites,
+    emailPicks,
+    ...(pickedNote !== undefined ? { pickedNote } : {}),
+    ...(senderNote !== undefined ? { senderNote } : {}),
     fields,
     highlights: askHighlights(fields),
     consequence: askConsequence(text),
+    browser: browserWordsIn(lines),
   };
 };
 
@@ -799,6 +912,7 @@ export { askDetailLabel };
 type AskOptionIntent = 'approve' | 'reject' | 'neutral';
 
 const askOptionIntent = (option: AskCardOption): AskOptionIntent => {
+  if (option.id === BROWSER_SECRET_OFFER_OPTION) return 'approve';
   const value = `${option.id} ${option.label}`.toLocaleLowerCase();
   // D-410 slice 10, part 3 — a held batch's Release lets every call in it go: an approving answer, confirmed as one.
   // Its Hold lets none go and refuses none: neither.
@@ -862,6 +976,9 @@ export const renderAskCard = (
   const actionSubject = askActionSubject(model);
 
   const projected = projectGeneratedApprovalAsk(model.text);
+  // 2026-12-24 — what the call sends that a person can read, and what none can, which "The technical bits" hold.
+  const openRows = (model.details ?? []).filter((row) => row.detail !== true);
+  const foldedRows = (model.details ?? []).filter((row) => row.detail === true);
   // D-410 slice 4a, part 2 — an AI automation's held call, laid out from its text and the rows the server gives whole.
   const automationAsk = model.ai_automation;
   // D-410 slice 4b — the case it is in, by its Chat's name, which the card says on a line of its own.
@@ -906,6 +1023,18 @@ export const renderAskCard = (
     // still answer "since when" on hover without a second element.
     age.title = new Date(model.created_at).toLocaleString();
     card.appendChild(age);
+  }
+
+  // D-419 §5.11 — which goal it serves, on every kind of ask, before what it would do.
+  for (const goal of model.goals ?? []) {
+    const href = options.goalHref?.(goal.goal_id);
+    const linked = typeof href === 'string' && /^#automation\//u.test(href) ? href : null;
+    const line = doc.createElement(linked !== null ? 'a' : 'p');
+    line.className = 'rx-ask-card-case';
+    line.setAttribute(ASK_CARD_GOAL_ATTR, goal.goal_id);
+    if (linked !== null) line.setAttribute('href', linked);
+    line.textContent = `For your goal “${goal.words.replace(/\s+/gu, ' ').trim()}”`;
+    card.appendChild(line);
   }
 
   const appendRows = (
@@ -972,6 +1101,51 @@ export const renderAskCard = (
     card.appendChild(line);
   };
 
+  /** D-423 P3b — where a number it types came from, each email with a link to open it, and why it asks here. P3c — with a
+   *  sign-in code its yes types, and what the email says of it. */
+  const appendTypedFrom = (): void => {
+    const typed = model.typed_from;
+    if (typed === undefined) return;
+    const box = doc.createElement('div');
+    box.className = 'rx-ask-card-typed-from';
+    box.setAttribute(ASK_CARD_TYPED_FROM_ATTR, model.ask_id);
+    for (const { words, email, says } of typed.sources) {
+      const line = doc.createElement('p');
+      const said = doc.createElement('span');
+      said.textContent = words;
+      line.appendChild(said);
+      const href = email === undefined ? undefined : options.emailHref?.(email);
+      if (typeof href === 'string' && /^#data\//u.test(href)) {
+        const open = doc.createElement('a');
+        open.setAttribute('href', href);
+        open.textContent = 'Open the email';
+        open.setAttribute('aria-label', contextualActionLabel('Open the email', words));
+        line.appendChild(open);
+      }
+      box.appendChild(line);
+      if (model.email_code !== undefined && email !== undefined && email.slug === typed.code_in?.slug && email.record_id === typed.code_in.record_id) {
+        const code = doc.createElement('p');
+        code.className = 'rx-ask-card-email-code';
+        code.setAttribute(ASK_CARD_EMAIL_CODE_ATTR, model.ask_id);
+        code.textContent = model.email_code;
+        box.appendChild(code);
+      }
+      if (says !== undefined) {
+        const around = doc.createElement('p');
+        around.className = 'rx-ask-card-typed-from-why';
+        around.textContent = emailSays(says);
+        box.appendChild(around);
+      }
+    }
+    if (typed.why !== undefined) {
+      const why = doc.createElement('p');
+      why.className = 'rx-ask-card-typed-from-why';
+      why.textContent = typed.why;
+      box.appendChild(why);
+    }
+    card.appendChild(box);
+  };
+
   /** D-410 slice 10, part 3 (§17.1) — a held batch's calls, each by its number in the text, with its case linked to its
    *  Chat. A case with no Chat, or a host with none, is named. */
   const appendHeldCalls = (): void => {
@@ -1007,10 +1181,25 @@ export const renderAskCard = (
     card.appendChild(box);
   };
 
+  const appendTechnicalBits = (technical: ReadonlyArray<{ label: string; value: string }>): void => {
+    if (technical.length === 0) return;
+    const details = doc.createElement('details');
+    details.className = 'rx-ask-card-details';
+    details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
+    const detailsSummary = doc.createElement('summary');
+    detailsSummary.textContent = `The technical bits (${String(technical.length)})`;
+    detailsSummary.setAttribute('aria-label', `The technical bits for ${actionSubject} (${String(technical.length)})`);
+    const list = doc.createElement('dl');
+    appendRows(list, technical, 'rx-ask-card-detail-row');
+    details.appendChild(detailsSummary);
+    details.appendChild(list);
+    card.appendChild(details);
+  };
+
   if (automation !== null && automationAsk !== undefined) {
     // D-410 slice 4a, part 2 (§7, §15.5) — what the call does, in its opening's words and the rows the server gives
     // whole (a reply keeps its line breaks); why it asks; then the technical bits. The Action row a recipe's ask shows
-    // is left out: why it asks has an Action row of its own, the action's term and rank.
+    // is left out: the technical bits have an Action row of their own, the action's term and rank.
     const lead = doc.createElement('p');
     lead.className = 'rx-ask-card-text';
     lead.textContent = automation.opening;
@@ -1025,8 +1214,8 @@ export const renderAskCard = (
     }
     // Which conversation it is, read before what it would send.
     appendCaseLine();
-    const shown = model.details !== undefined && model.details.length > 0
-      ? model.details.map((row) => ({ label: askDetailLabel(row.label), value: row.value }))
+    const shown = openRows.length > 0
+      ? openRows.map((row) => ({ label: askDetailLabel(row.label), value: row.value }))
       : askHighlights(automation.fields).map((field) => ({ label: humanizeAskField(field.key), value: field.value }));
     if (shown.length > 0) {
       const summary = doc.createElement('dl');
@@ -1035,7 +1224,9 @@ export const renderAskCard = (
       appendRows(summary, shown, 'rx-ask-card-summary-row');
       card.appendChild(summary);
     }
-    if (automationAsk.why.length > 0) {
+    // 2026-12-24 — its reasons in the open; how the grid came to them (a rank, a term, a cell) with the technical bits.
+    const reasons = automationAsk.why.filter((row) => row.detail !== true);
+    if (reasons.length > 0) {
       const why = doc.createElement('div');
       why.className = 'rx-ask-card-why';
       why.setAttribute(ASK_CARD_WHY_ATTR, model.ask_id);
@@ -1044,7 +1235,7 @@ export const renderAskCard = (
       heading.textContent = 'Why it asks';
       const list = doc.createElement('dl');
       list.setAttribute('aria-label', 'Why it asks');
-      appendRows(list, automationAsk.why.map((row) => ({ label: askDetailLabel(row.label), value: row.value })),
+      appendRows(list, reasons.map((row) => ({ label: askDetailLabel(row.label), value: row.value })),
         'rx-ask-card-detail-row');
       why.appendChild(heading);
       why.appendChild(list);
@@ -1057,28 +1248,37 @@ export const renderAskCard = (
       text.textContent = paragraph;
       card.appendChild(text);
     }
-    const technical = [
+    appendTechnicalBits([
+      ...automationAsk.why.filter((row) => row.detail === true).map((row) => ({ label: askDetailLabel(row.label), value: row.value })),
       ...(automation.tool !== null ? [{ label: 'Tool', value: automation.tool }] : []),
       ...automation.fields.map((field) => ({ label: humanizeAskField(field.key), value: field.value })),
-    ];
-    if (technical.length > 0) {
-      const details = doc.createElement('details');
-      details.className = 'rx-ask-card-details';
-      details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
-      const detailsSummary = doc.createElement('summary');
-      detailsSummary.textContent = `The technical bits (${String(technical.length)})`;
-      detailsSummary.setAttribute('aria-label', `The technical bits for ${actionSubject} (${String(technical.length)})`);
-      const list = doc.createElement('dl');
-      appendRows(list, technical, 'rx-ask-card-detail-row');
-      details.appendChild(detailsSummary);
-      details.appendChild(list);
-      card.appendChild(details);
-    }
+    ]);
   } else if (projected === null) {
-    const body = doc.createElement('div');
-    body.className = 'rx-ask-card-text';
-    body.textContent = model.text;
-    card.appendChild(body);
+    const appendWords = (text: string): void => {
+      const body = doc.createElement('div');
+      body.className = 'rx-ask-card-text';
+      body.textContent = text;
+      card.appendChild(body);
+    };
+    // D-402 ruling 19 — the question before a run: what it will do, what that sends or changes, then its answers.
+    const around = askWordsAroundRows(model);
+    // D-423 P3c — the question for a sign-in code that came by email: what needs it, the code and its email, what to do.
+    const beside = typedFromSaid(model), lines = model.text.split('\n'), at = lines.findIndex((line) => beside.has(oneSpaced(line)));
+    if (at >= 0) {
+      appendWords(lines.slice(0, at).join('\n'));
+      appendTypedFrom();
+      appendWords(lines.slice(at).filter((line) => !beside.has(oneSpaced(line))).join('\n'));
+    } else if (around === null) appendWords(model.text);
+    else {
+      appendWords(around.before);
+      const summary = doc.createElement('dl');
+      summary.className = 'rx-ask-card-summary';
+      summary.setAttribute(ASK_CARD_SUMMARY_ATTR, '');
+      appendRows(summary, openRows.map((row) => ({ label: askDetailLabel(row.label), value: row.value })), 'rx-ask-card-summary-row');
+      card.appendChild(summary);
+      if (around.after !== '') appendWords(around.after);
+      appendTechnicalBits(foldedRows.map((row) => ({ label: askDetailLabel(row.label), value: row.value })));
+    }
     // D-410 part 5b, step 4 — an AI automation's ask that is not a held call (a lead's) names its case too.
     if (automationAsk !== undefined) appendCaseLine();
     // D-410 slice 10, part 3 — a held batch, each of its calls' cases.
@@ -1105,6 +1305,23 @@ export const renderAskCard = (
       note.textContent = TRIGGER_PREAPPROVAL_AI_NOTE;
       card.appendChild(note);
     }
+    if (projected.emailPicks) {
+      // D-348 A10 — above the values, as the AI's line is: which record the email picked is what the owner checks.
+      const note = doc.createElement('p');
+      note.className = 'rx-ask-card-ai-note';
+      note.setAttribute(ASK_CARD_EMAIL_NOTE_ATTR, '');
+      note.textContent = projected.pickedNote ?? MAIL_FACT_PICKED_NOTE;
+      card.appendChild(note);
+    }
+    if (projected.senderNote !== undefined) {
+      const note = doc.createElement('p');
+      note.className = 'rx-ask-card-ai-note';
+      note.setAttribute(ASK_CARD_SENDER_NOTE_ATTR, '');
+      note.textContent = projected.senderNote;
+      card.appendChild(note);
+    }
+    // Above the values too: where a number came from is what a yes to typing it goes by.
+    appendTypedFrom();
 
     const summary = doc.createElement('dl');
     summary.className = 'rx-ask-card-summary';
@@ -1149,13 +1366,23 @@ export const renderAskCard = (
       // ⚠ Applied ONLY to an identifier-shaped label, never to a declared one:
       // `humanizeAskField` splits on `[._-]`, which would mangle a real label
       // like "e-mail" into "E mail".
-      for (const row of model.details) appendSummaryRow(askDetailLabel(row.label), row.value);
+      for (const row of openRows) appendSummaryRow(askDetailLabel(row.label), row.value);
     } else {
       for (const field of projected.highlights) {
         appendSummaryRow(humanizeAskField(field.key), field.value);
       }
     }
     card.appendChild(summary);
+    // Beside the server's rows, only a sequence, whose steps no row lists; and never what the lines above say already.
+    const said = typedFromSaid(model);
+    const browser = (projected.browser ?? []).filter((line) => !said.has(line));
+    if (browser.length > 0 && ((model.details ?? []).length === 0 || browser[0]!.endsWith('in order:'))) {
+      const words = doc.createElement('div');
+      words.className = 'rx-ask-card-browser';
+      words.setAttribute(ASK_CARD_BROWSER_ATTR, model.ask_id);
+      words.textContent = browser.join('\n');
+      card.appendChild(words);
+    }
     appendAdvice();
 
     const details = doc.createElement('details');
@@ -1163,6 +1390,7 @@ export const renderAskCard = (
     details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
     const detailsSummary = doc.createElement('summary');
     const technicalDetailCount = projected.fields.length
+      + foldedRows.length
       + 2
       + (idInSummary ? 0 : 1)
       + (projected.target === null ? 0 : 1)
@@ -1190,6 +1418,7 @@ export const renderAskCard = (
     if (!idInSummary) appendDetail('Action', projected.operation);
     if (projected.target !== null) appendDetail('Target', projected.target);
     if (projected.reason !== null) appendDetail('Reason', projected.reason);
+    for (const row of foldedRows) appendDetail(askDetailLabel(row.label), row.value);
     for (const field of projected.fields) {
       appendDetail(humanizeAskField(field.key), field.value);
     }
@@ -1310,7 +1539,7 @@ export const renderAskCard = (
     label.setAttribute('for', noteId);
     // ⚠ The label says which it is. "Why (required)" is the difference between a
     // user who types and one who hits a guard they did not see coming.
-    label.textContent = required ? 'Why? (required)' : 'Why? (optional)';
+    label.textContent = required ? 'Why? (required)' : 'Add a note (optional)';
     noteEl.id = noteId;
     noteEl.className = 'rx-ask-card-note-input';
     noteEl.setAttribute(ASK_CARD_NOTE_ATTR, model.ask_id);
@@ -1322,7 +1551,7 @@ export const renderAskCard = (
     if (required) noteEl.required = true;
     noteEl.placeholder = required
       ? 'Say why — this answer needs a reason'
-      : 'Add a reason (optional)';
+      : 'Why, or what you want instead';
     noteRequiredError = doc.createElement('div');
     noteRequiredError.className = 'rx-ask-card-note-error';
     noteRequiredError.setAttribute('role', 'alert');
@@ -1374,6 +1603,7 @@ export const renderAskCard = (
     // D-410 slice 10, part 3 — a held batch's two answers, by what they do.
     if (option.id === 'release') return 'Releasing…';
     if (option.id === 'hold') return 'Holding…';
+    if (option.id === BROWSER_SECRET_OFFER_OPTION) return 'Typing it in…';
     const intent = askOptionIntent(option);
     return intent === 'approve'
       ? 'Approving…'
@@ -1624,8 +1854,11 @@ export const renderAskCard = (
     card.appendChild(offers);
   }
   // D-335 slice Z — the secret's own field and button, above the one option (to stop the task).
-  if (model.secret_prompt !== undefined) card.appendChild(renderAskSecret(doc, model, handlers.onSecret,
-    options.busy === true || options.secretBusy === true, options.secretError, options.secretRemember === true));
+  // D-423 P3c — below the buttons, folded, where the ask offers the code from its email.
+  const secret = model.secret_prompt === undefined ? undefined : renderAskSecret(doc, model, handlers.onSecret,
+    options.busy === true || options.secretBusy === true, options.secretError, options.secretRemember === true);
+  const offered = model.typed_from?.code_in !== undefined;
+  if (secret !== undefined && !offered) card.appendChild(secret);
   // D-188 — why approving waits, right above the buttons it explains.
   if (model.paused !== undefined) {
     const paused = doc.createElement('p');
@@ -1636,6 +1869,16 @@ export const renderAskCard = (
     card.appendChild(paused);
   }
   card.appendChild(actions);
+  if (secret !== undefined && offered && handlers.onSecret !== undefined) {
+    const other = doc.createElement('details');
+    other.className = 'rx-ask-card-secret-other';
+    if (options.secretBusy === true || options.secretError) other.setAttribute('open', '');
+    const summary = doc.createElement('summary');
+    summary.textContent = 'Use another code';
+    other.appendChild(summary);
+    other.appendChild(secret);
+    card.appendChild(other);
+  }
   card.appendChild(errorEl);
   if (retained) {
     keepAskChildren(retained.wrap, Array.from(noteWrap.childNodes).map(node => node === noteSlot ? noteEl : node));
@@ -2339,6 +2582,18 @@ export const ASK_CARD_STYLES = `
   color: var(--fg);
   font-weight: 600;
 }
+/* D-423 P3b - where a number it types came from, and why it asks here. */
+.rx-ask-card-typed-from { min-width: 0; margin: 0 0 10px; font-size: 13px; line-height: 1.4; color: var(--fg); overflow-wrap: anywhere; }
+.rx-ask-card-typed-from p { margin: 0 0 4px; font-weight: 600; }
+.rx-ask-card-typed-from p:last-child { margin-bottom: 0; }
+.rx-ask-card-typed-from a { margin-left: 6px; color: var(--accent, #2563eb); white-space: nowrap; }
+.rx-ask-card-typed-from .rx-ask-card-typed-from-why { font-weight: 400; }
+/* D-423 P3c - the sign-in code a yes types. */
+.rx-ask-card-typed-from .rx-ask-card-email-code { margin: 8px 0; font: 600 26px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.12em; }
+.rx-ask-card-secret-other { min-width: 0; margin: 10px 0 0; font-size: 13px; }
+.rx-ask-card-secret-other > summary { cursor: pointer; padding: 6px 0; color: var(--fg-muted, var(--fg)); }
+/* What a held browser write does, each line as its ask says it. */
+.rx-ask-card-browser { min-width: 0; margin: 10px 0 0; font-size: 13px; line-height: 1.5; color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rx-ask-card-grant {
   min-width: 0;
   margin: 10px 0 0;
@@ -2568,7 +2823,7 @@ export const ASK_CARD_STYLES = `
   overflow-wrap: anywhere;
 }
 /* D-410 slice 4b - the case an AI automation's call is in, on a line of its own under what the call does; a link to
-   its Chat where the host has one. */
+   its Chat where the host has one. D-419 - a goal the ask serves, under its title; a link to the goal's page. */
 .rx-ask-card-case {
   display: block;
   min-width: 0;

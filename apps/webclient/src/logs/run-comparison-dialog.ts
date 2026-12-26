@@ -2,9 +2,9 @@ import type {
   ExecutionGetRequest, ExecutionGetResponse, ExecutionListCursor, ExecutionListQuery, ExecutionListResponse,
   PolicyResult, RunAnchorStatus, RunApprovalOutcome, RunDetail, RunFeedRow,
 } from '@recued/contracts';
-import { escapeHtml as e, formatClientDateTime } from '@recued/ui-shared';
+import { escapeHtml as e, formatExactDateTime } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { canCompareRun, compareGatewayOperations, isEarlierSuccessfulRun, matchesComparisonBaseline } from './run-comparison.js';
+import { canCompareRun, compareGatewayOperations, compareRunWork, isEarlierSuccessfulRun, matchesComparisonBaseline } from './run-comparison.js';
 import { runReviewHref } from './run-review.js';
 
 interface Labels {
@@ -19,7 +19,8 @@ interface ComparisonDeps {
   labels: Labels;
 }
 
-const stamp = (ts: number): string => formatClientDateTime(ts, { invalidText: 'Time unavailable' });
+/** Two runs of one workflow often start within the same minute: the second tells them apart. */
+const stamp = (ts: number): string => formatExactDateTime(ts, { invalidText: 'Time unavailable' });
 
 const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: string, labels: Labels): string => {
   const earlierHash = earlier.audit.recipe_hash?.trim();
@@ -27,6 +28,7 @@ const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: str
   const definitionsMatch = !!earlierHash && earlierHash === laterHash;
   const earlierApproval = earlier.approvals.outcome;
   const laterApproval = later.approvals.outcome;
+  const work = compareRunWork(earlier.audit, later.audit);
   const facts = [
     { label: 'Run status', earlier: labels.status[earlier.audit.status], later: labels.status[later.audit.status] },
     { label: 'Recorded policy result', earlier: labels.policy[earlier.gateway.policy_result], later: labels.policy[later.gateway.policy_result] },
@@ -34,6 +36,7 @@ const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: str
       earlier: earlierApproval ? labels.approval[earlierApproval] : 'No outcome recorded',
       later: laterApproval ? labels.approval[laterApproval] : 'No outcome recorded' }] : []),
     ...(earlierHash && laterHash && !definitionsMatch ? [{ label: 'Recipe definition', earlier: earlierHash, later: laterHash }] : []),
+    ...work.rows,
   ];
   const beforeCalls = earlier.gateway.per_call_trace;
   const afterCalls = later.gateway.per_call_trace;
@@ -46,12 +49,16 @@ const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: str
     <th scope="row">${e(operation.ingredient)} / ${e(operation.tool)}<small>${e(operation.kind)}</small></th>
     <td>${outcomeList(operation.earlier)}</td><td>${outcomeList(operation.later)}</td>
   </tr>`).join('');
-  const factRows = (changed: boolean): string => facts.filter(fact => (fact.earlier !== fact.later) === changed)
-    .map(fact => `<tr><th scope="row">${e(fact.label)}</th><td>${e(fact.earlier)}</td><td>${e(fact.later)}</td></tr>`).join('');
-  const changes = factRows(true) + operationRows;
-  const matches = factRows(false);
+  const factRows = (group: 'changed' | 'matched' | 'incomplete'): string => facts.filter(fact => {
+    if (fact.earlier === undefined || fact.later === undefined) return group === 'incomplete';
+    return group === (fact.earlier === fact.later ? 'matched' : 'changed');
+  }).map(fact => `<tr><th scope="row">${e(fact.label)}</th><td>${e(fact.earlier ?? 'Not recorded')}</td><td>${e(fact.later ?? 'Not recorded')}</td></tr>`).join('');
+  const changes = factRows('changed') + operationRows;
+  const matches = factRows('matched');
+  const incomplete = factRows('incomplete');
   const earlierHref = runReviewHref(earlier.audit.run_id);
   return `
+    ${work.summary ? `<p><strong>${e(work.summary)}</strong></p>` : ''}
     <table aria-label="Recorded run evidence">
       <thead><tr><th scope="col">Evidence</th>
         <th scope="col">${earlierHref ? `<a href="${e(earlierHref)}" data-comparison-run="earlier">Earlier run</a>` : 'Earlier run'}
@@ -60,8 +67,10 @@ const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: str
           <small>${e(stamp(later.audit.started_at))}</small></th>
       </tr></thead>
       ${changes ? `<tbody><tr class="run-comparison-group"><th scope="rowgroup" colspan="3">Recorded differences</th></tr>${changes}</tbody>` : ''}
+      ${incomplete ? `<tbody><tr class="run-comparison-group"><th scope="rowgroup" colspan="3">Recorded for one run only</th></tr>${incomplete}</tbody>` : ''}
       ${matches ? `<tbody><tr class="run-comparison-group"><th scope="rowgroup" colspan="3">Matching evidence</th></tr>${matches}</tbody>` : ''}
     </table>
+    ${work.rows.length ? '<p>Item counts include each attempt in a repeating step. One item can be counted in several steps.</p>' : ''}
     ${definitionsMatch ? '<p>Same recorded recipe definition.</p>' : !earlierHash || !laterHash
       ? '<p>Recipe definition comparison is unavailable. A run is missing its recorded hash.</p>' : ''}
     ${!beforeCalls.length || !afterCalls.length ? `<p>${!beforeCalls.length && !afterCalls.length

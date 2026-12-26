@@ -37,7 +37,7 @@ import { canonicalJsonString, parseRecipe } from '@recued/recipes';
 import { closedByOwner, doorCapabilityChanged } from './mint-door-contract.js';
 import { assessRecipePiiPosture } from './auto-pii-apply.js';
 import { checkFormContract } from './form-contract-gate.js';
-import { checkInlineOpSteps } from './op-step-save-check.js';
+import { checkInlineOpSteps, saveAdvisories } from './op-step-save-check.js';
 import { deriveResolvedRecipeCapability } from './derive-recipe-capability.js';
 import {
   D201_WEBHOOK_RUNTIME_UNAVAILABLE,
@@ -414,7 +414,7 @@ export const validateRecipeInline = (
 
 /** Shared authoring admission for ordinary saves and reviewed releases. Runs
  * schema, op-step and live form-contract checks without persisting a recipe;
- * returns non-blocking op warnings for the caller to disclose. */
+ * returns what the save says all the same (`saveAdvisories`) for the caller to disclose. */
 export const assertRecipeAuthoringGates = (deps: Pick<RecipeSaveHandlerDeps,'formDefinitionReader'>, recipe: RecipeDefinition, caller = 'recipe.save'): string[] => {
   // Validate against the recipe schema before accepting — reject on any
   // error-severity issue (warn / info are non-blocking).
@@ -463,7 +463,7 @@ export const assertRecipeAuthoringGates = (deps: Pick<RecipeSaveHandlerDeps,'for
     throw new RpcError('form_contract_unsatisfied', formContract.message, 409);
   }
 
-  return opCheck.warnings;
+  return saveAdvisories(parsed.issues, opCheck.warnings);
 };
 
 /** Validate and persist an inline-authored recipe through the ordinary store. */
@@ -481,8 +481,8 @@ export const saveRecipeInline = (
   recipe_id: string;
   version: number;
   name: string;
-  /** D-182 — non-blocking op-step advisories (an uncovered Tier-P `depends_on`).
-   *  Present only when there is something to surface; the recipe still saved. */
+  /** What the save says of a recipe it kept (`saveAdvisories`): each reference that is always empty, and D-182's
+   *  op-step advisories. Present only when there is something to surface. */
   op_warnings?: string[];
   pii?: {
     headline?: string;

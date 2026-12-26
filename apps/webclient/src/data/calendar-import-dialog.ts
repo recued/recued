@@ -1,9 +1,10 @@
 import {
-  CALENDAR_IMPORT_MAX_BYTES, DAY_MS, type CalendarImportApplyRequest, type CalendarImportDetailChange, type CalendarImportResult,
-  type CalendarImportReview, type CalendarImportReviewRequest, type CalendarImportRow, type CalendarImportTiming,
+  CALENDAR_IMPORT_MAX_BYTES, type CalendarImportApplyRequest, type CalendarImportDetailChange, type CalendarImportResult,
+  type CalendarImportReview, type CalendarImportReviewRequest, type CalendarImportRow,
 } from '@recued/contracts';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { calendarImportDateChange, calendarImportGoesOn, calendarImportWhen } from './calendar-import-copy.js';
 
 export interface CalendarImportCallers {
   review(args: CalendarImportReviewRequest): Promise<CalendarImportReview>;
@@ -23,16 +24,6 @@ type ReviewChoice = {
 };
 const IMPORT_SPLIT_QUERY = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
 const eventCount = (count: number): string => `${count} event${count === 1 ? '' : 's'}`;
-
-const dateRange = (event: CalendarImportTiming): string => {
-  if (event.is_all_day) {
-    const day = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
-    return `${day.formatRange(event.start_at, event.end_at - DAY_MS)} · All day`;
-  }
-  const time = (timeZone: string) => new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium', timeStyle: 'short' });
-  try { return `${time(event.timezone).formatRange(event.start_at, event.end_at)} · ${event.timezone}`; }
-  catch { return `${time('UTC').formatRange(event.start_at, event.end_at)} · UTC`; }
-};
 
 export const createCalendarImportDialog = (doc: Document, callers?: CalendarImportCallers) => {
   let active: { current(): boolean; close(): void } | undefined;
@@ -145,18 +136,27 @@ export const createCalendarImportDialog = (doc: Document, callers?: CalendarImpo
       };
       const renderComparison = (row: CalendarImportRow) => {
         const heading = text('h3', row.summary);
-        const time = row.timing ? dateRange(row.timing) : 'Time unavailable';
+        const time = row.timing ? calendarImportWhen({ ...row, timing: row.timing }) : 'Time unavailable';
         if (row.update && row.existing) {
           comparison.setAttribute('aria-label', 'Event comparison');
           const headings = doc.createElement('div');
           headings.className = 'calendar-import-value-headings';
           headings.setAttribute('aria-hidden', 'true');
           headings.append(text('span', 'On your calendar'), text('span', 'From file'));
-          comparison.replaceChildren(heading, headings, fieldComparison('When', dateRange(row.existing.timing), time));
+          comparison.replaceChildren(heading, headings, fieldComparison('When', calendarImportWhen(row.existing), time));
           if (row.existing.summary !== row.summary) {
             comparison.append(fieldComparison('Title', row.existing.summary, row.summary));
           }
-          for (const { field, before, after } of row.update.details) {
+          const { dates, details, more_dates = 0 } = row.update;
+          if (dates) {
+            const list = doc.createElement('ul');
+            list.className = 'calendar-import-dates';
+            list.append(...dates.map(date => text('li', calendarImportDateChange(date))));
+            if (more_dates) list.append(text('li', `${more_dates} more`));
+            comparison.append(text('h4', `Dates that change (${dates.length + more_dates})`), list);
+            if (details.length) comparison.append(text('p', 'Also, on one or more of these dates:'));
+          }
+          for (const { field, before, after } of details) {
             comparison.append(fieldComparison(DETAIL_LABELS[field], before, after, field === 'description'));
           }
         } else {
@@ -164,6 +164,7 @@ export const createCalendarImportDialog = (doc: Document, callers?: CalendarImpo
           comparison.replaceChildren(heading, text('h4', 'When'), text('p', time));
           if (row.location) comparison.append(text('h4', 'Location'), text('p', row.location));
         }
+        if (row.repeat?.continues) comparison.append(text('p', calendarImportGoesOn(row.repeat)));
         if (row.source_zone) comparison.append(text('p', `File zone · ${row.source_zone}`));
       };
       const placeComparison = () => {
@@ -201,8 +202,9 @@ export const createCalendarImportDialog = (doc: Document, callers?: CalendarImpo
         const content = doc.createElement('span');
         content.className = 'calendar-import-event-label';
         content.append(text('strong', row.summary));
-        const description = [row.timing && dateRange(row.timing), !row.update && row.location].filter(Boolean).join(' · ');
+        const description = [row.timing && calendarImportWhen({ ...row, timing: row.timing }), !row.update && row.location].filter(Boolean).join(' · ');
         if (description) content.append(text('span', description));
+        if (row.repeat?.continues && row.status !== 'duplicate') content.append(text('span', calendarImportGoesOn(row.repeat)));
         return content;
       };
       const eventList = () => {
@@ -407,6 +409,9 @@ dialog[data-calendar-import] .calendar-import-select-all { min-height:36px; font
 .calendar-import-detail h4, .calendar-import-detail p { margin:0; }
 .calendar-import-detail h4, .calendar-import-field summary { font-size:.875rem; font-weight:600; }
 .calendar-import-field summary { cursor:pointer; }
+.calendar-import-dates { font-size:.875rem; }
+.calendar-import-detail .calendar-import-dates { display:grid; gap:4px; list-style:none; margin:0; padding:0; }
+.calendar-import-detail .calendar-import-dates li { border:0; }
 .calendar-import-value-headings { display:none; }
 .calendar-import-values { display:grid; gap:6px; margin-top:4px; }
 .calendar-import-values > div {

@@ -296,6 +296,11 @@ describe('D-269 step 2 — the reminder offset is reachable, per kind', () => {
     });
   });
 
+  it('says when the reminder of a due date without a time comes: an hour before a day is no hour', async () => {
+    const { host } = await mountKinds();
+    expect(allText(host)).toContain('If a due date has no time, its reminder comes at 9 AM.');
+  });
+
   it('⚠ a disabled kind cannot be re-timed, but CAN be re-enabled', async () => {
     // The offset of a kind you are not told about is not a live setting; the
     // switch that brings it back must stay reachable or the row is a dead end.

@@ -4,13 +4,18 @@ import { NS } from './namespaces.js';
 import { tryRewriteVendorEnrichmentAlias } from './connection-vendor-aliases.js';
 import { tryRewriteCrmAlias } from './connection-vendor-crm-aliases.js';
 import { activeVendorAliasRegistry } from './vendor-alias-registry.js';
+import { amountIn, amountText, isCurrencyDeclaration, type AmountCurrency } from './amount-text.js';
+import { asCurrencyCode } from './op-term-checks.js';
 import type { RefHint } from './values.js';
 import { isRefHint, isRef, hasInterpolation } from './values.js';
 import { soqlLikeOperand, soqlQuotedLiteral } from './soql.js';
-import { toRecentMs } from './recent-date.js';
+import { serviceDateText, toRecentMs } from './recent-date.js';
+import { dateTextMs, knownTimeZone } from './date-text.js';
+import { localDayAsDateOnly } from './due-day.js';
+import { fillText } from './one-or-many.js';
 import { parseBrowserJsonDecode, parseBrowserJsonLookup, parseBrowserRowExpression, parseBrowserRowLookup } from './browser-row-conditional.js';
 
-const PROTOTYPE_SENSITIVE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const PROTOTYPE_SENSITIVE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** `account`, `prefs`, `shared`, `data`, `connection`, `item`, and
  *  `trigger` are optional — not every execution carries them. `account`
@@ -72,16 +77,19 @@ export const walkPath = (obj: unknown, path: string): unknown => {
  *  D-120 Phase 4 collapsed `audit` onto `memory` as a pure path rewrite,
  *  correct while audit WAS the memory substrate. D-198 split the stores and
  *  left the rewrite pointing at the wrong one; removing it is what lets each
- *  name reach its own backing object. Hosts now populate `stores.data.memory`
- *  and `stores.data.audit` independently.
+ *  name reach its own backing object. A run fills in `stores.data.memory` for
+ *  each step that names an entry; nothing fills in `stores.data.audit`.
 
 /** Parse "ns.path" or "ns.path:hint" into parts. Applies the canonical
- *  path rewrites (the `data.audit` → `data.memory` alias collapse + the
- *  D-129/D-130 vendor / CRM enrichment aliases), so consumers that
+ *  path rewrites (the D-129/D-130 vendor / CRM enrichment aliases), so
+ *  consumers that
  *  CLASSIFY refs by namespace+path (the D-177 P5b open-projection walker)
  *  see the same canonical form the resolver walks. Exported for that
  *  walker; resolution-side callers keep using `resolveRef` / `resolveValue`. */
 export const parseRef = (inner: string): { ns: string; path: string; hint?: RefHint } => {
+  // `{{item:number}}`: the entry of a loop itself, with a format, as a `map` has always read it.
+  const entryHint = /^item\s*:(.+)$/.exec(inner)?.[1];
+  if (entryHint !== undefined && isRefHint(entryHint)) return { ns: 'item', path: '', hint: entryHint };
   const dot = inner.indexOf('.');
   const ns = dot === -1 ? inner : inner.slice(0, dot);
   let path = dot === -1 ? '' : inner.slice(dot + 1);
@@ -94,13 +102,11 @@ export const parseRef = (inner: string): { ns: string; path: string; hint?: RefH
       path = path.slice(0, colon);
     }
   }
-  // D-120 Phase 4 — collapse `data.audit.*` onto `data.memory.*` at
-  // the resolver boundary so hosts only populate one backing object.
   // D-129 Phase 7 — collapse the cosmetic vendor alias
   // `data.<vendor>.<entity>.<id>.enrichments[.<rest>]` onto canonical
   // `data.enrichment.connection.api.<vendor>.<entity>.<id>[.<rest>]`
-  // so hosts populate only one backing object (the existing enrichment
-  // store) and both forms walk the same tree.
+  // so both forms mean one row. ⚠ No run loads that row by name: a recipe
+  // reads it in a step, and the validator says so (`record-refs.ts`).
   // D-130 Phase 7 — collapse the cross-vendor alias
   // `data.crm.<crm_alias>.<full_target_id>.enrichments[.<rest>]` onto
   // the canonical D-128 path via the registry's `crm_alias` annotation
@@ -119,6 +125,33 @@ export const parseRef = (inner: string): { ns: string; path: string; hint?: RefH
   }
   return { ns, path, hint };
 };
+
+/** One `{{…}}` written in a value's JSON: what a run reads in it, the text itself, and where the JSON holds it. */
+export interface WrittenRef { ns: string; path: string; raw: string; index: number; length: number }
+
+const REF_IN_JSON = /\{\{(?=((?:[^"\\{}]|\\.|\{(?!\{)|\}(?!\}))+)\}\})/g;
+
+/** Every `{{…}}` in a value's JSON, read as a run reads it: trimmed, then `parseRef`. Of one inside another, the inner one,
+ *  which a run settles first. ⛔ A check asks this and keeps no pattern of its own: until 2026-12-25 the checks passed each
+ *  name their pattern could not read, and a run filled it in all the same (`{{vault}}`, and a memory by its id, which has
+ *  hyphens). */
+export const refsInJson = (json: string): WrittenRef[] => [...json.matchAll(REF_IN_JSON)].map((match) => {
+  const written = match[1]!, inside = JSON.parse(`"${written}"`) as string;
+  const { ns, path } = parseRef(inside.trim());
+  return { ns, path, raw: `{{${inside}}}`, index: match.index, length: written.length + 4 };
+});
+
+/** Every `{{…}}` in a value: a text, or an object of any depth. Never one's JSON, which would be packed twice. */
+export const refsIn = (value: unknown): WrittenRef[] =>
+  typeof value === 'string' && !value.includes('{{') ? [] : refsInJson(JSON.stringify(value) ?? '');
+
+/** Whether a value names a whole namespace, `{{step}}` or `{{context}}`, and so hands over everything in it at once. ⛔ A
+ *  check that follows one value has to count this as naming it. Until 2026-12-25 neither the one that follows an AI's words
+ *  into a send nor the one that hides names from an AI did. */
+export const namesAllOf = (value: unknown, ns: Namespace): boolean => refsIn(value).some((ref) => ref.ns === ns && ref.path === '');
+
+/** Whether a value names the entry a loop is at, or a field of it. */
+export const namesLoopEntry = (value: unknown): boolean => refsIn(value).some((ref) => ref.ns === 'item');
 
 /** String form of a resolved value in TEXT position — interpolation
  *  fragments, the format-hint fallback, and `map`'s item-ref substitution.
@@ -151,19 +184,38 @@ const isoFromRecentEpoch = (value: number): string | null => {
   return ms === null ? null : new Date(ms).toISOString();
 };
 
+/** The owner's zone, which the server puts on every run it hosts (`context.server.time_zone`). Undefined on a host that does
+ *  not say whose clock it is, or when what it says is no zone: the machine's clock is then all there is. */
+export const ownerTimeZoneIn = (stores: { readonly context?: unknown }): string | undefined =>
+  knownTimeZone(walkPath(stores.context, 'server.time_zone'));
+
+/** The currency the recipe says its amounts are in: `metadata.currency`, a code or a reference to one. `null` when it says so
+ *  and the run could not find out, undefined when it says nothing. */
+export const currencyIn = (stores: NamespaceStores): AmountCurrency => {
+  const said = walkPath(stores.meta, 'currency');
+  if (said === undefined) return undefined;
+  return (isCurrencyDeclaration(said) ? asCurrencyCode(isRef(said) ? resolveRef(said, stores) : said) : undefined) ?? null;
+};
+
 /** Apply a value hint for string interpolation. Uses environment locale (browser or
- *  Node) for the display hints. */
-export const formatHint = (value: unknown, hint: RefHint): string => {
+ *  Node) for the display hints.
+ *
+ *  `timeZone` is the owner's (`ownerTimeZoneIn`): `:date` prints the day it is there, and `:relative` counts from their
+ *  today. Without it both used the server's clock, so on a server in UTC an evening's email was dated tomorrow.
+ *
+ *  `currency` is the one the amount is in (`currencyIn`), for `:currency`. */
+export const formatHint = (value: unknown, hint: RefHint, timeZone?: string, currency?: AmountCurrency, now?: number): string => {
   // Internal SOQL escape hints (build-generated by the connection-agnostic search
   // builder, B1) run BEFORE the null-guard: a SOQL value position needs a
   // syntactically valid literal even for a null/undefined ref (`''`), never the bare
   // empty string the display hints return — that would malform the query.
   if (hint === 'soql_string') return soqlQuotedLiteral(value);
   if (hint === 'soql_like') return soqlLikeOperand(value);
-  if (value == null) return '';
-  const n = Number(value);
+  // Blank text is no number either, and `Number('')` is 0: an amount somebody cleared in HubSpot ("") read "$0.00".
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return '';
+  const n = hint === 'currency' ? amountIn(value) : Number(value);
   if (hint === 'number' && !isNaN(n)) return new Intl.NumberFormat().format(n);
-  if (hint === 'currency' && !isNaN(n)) return new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }).format(n);
+  if (hint === 'currency' && !isNaN(n)) return amountText(n, currency);
   if (hint === 'percent' && !isNaN(n)) return new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 }).format(n);
   // ⛔⛔ THESE TWO WERE `typeof value === 'string'` ONLY, SO AN EPOCH NUMBER FELL
   //   THROUGH TO `String(value)` AND PRINTED THE RAW INTEGER. The renderer's
@@ -183,40 +235,50 @@ export const formatHint = (value: unknown, hint: RefHint): string => {
   //   same zero-regression argument the renderer makes.
   if (hint === 'date' || hint === 'relative') {
     const iso = typeof value === 'string'
-      ? value
+      ? serviceDateText(value) ?? value
       : typeof value === 'number'
         ? isoFromRecentEpoch(value)
         : null;
     if (iso !== null) {
-      const d = new Date(iso);
-      // A string that does not parse keeps its pre-existing passthrough.
-      if (isNaN(d.getTime())) return String(value);
       // ⛔ A date with no time (`2026-08-01`) names a calendar DAY. It parses as
       // midnight UTC, so formatting it in the local zone put it a day early west
       // of UTC (Jul 31; the month-end drive, 2026-09-24). Shown in UTC it stays
       // that day, and it is counted from today's calendar day, not from now.
       const dateOnly = /^\d{4}-\d{2}-\d{2}$/u.test(iso.trim());
+      const at = dateTextMs(dateOnly ? iso.trim() : iso, timeZone);
+      // A string that does not parse keeps its pre-existing passthrough.
+      if (at === null) return String(value);
       if (hint === 'date') {
         return new Intl.DateTimeFormat(undefined, {
           dateStyle: 'medium',
-          ...(dateOnly ? { timeZone: 'UTC' } : {}),
-        }).format(d);
+          timeZone: dateOnly ? 'UTC' : timeZone,
+        }).format(at);
       }
-      const today = new Date();
-      const from = dateOnly
-        ? Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
-        : today.getTime();
-      const days = Math.floor((from - d.getTime()) / 86_400_000);
+      // Compare the two calendar dates at a common midnight. A local day can be 23 or 25 hours long.
+      const day = (instant: number): number => {
+        if (timeZone !== undefined) return localDayAsDateOnly(instant, timeZone);
+        const local = new Date(instant);
+        return Date.UTC(local.getFullYear(), local.getMonth(), local.getDate());
+      };
+      const days = (day(now ?? Date.now()) - (dateOnly ? at : day(at))) / 86_400_000;
       if (days === 0) return 'today';
       if (days === 1) return 'yesterday';
-      if (days > 0) return `${days} days ago`;
-      return `in ${Math.abs(days)} days`;
+      if (days === -1) return 'tomorrow';
+      // From a year on nobody counts days: "18 months ago", "3 years ago", not "1204 days ago".
+      const far = Math.abs(days);
+      const span = far < 365 ? `${far} days` : far < 730 ? `${Math.floor(far / 30.4)} months` : `${Math.floor(far / 365)} years`;
+      return days > 0 ? `${span} ago` : `in ${span}`;
     }
   }
   // A hint on a value its branch can't format falls through here — keep the
   // garble-aware text form so a hinted object never renders "[object Object]".
   return interpolationText(value);
 };
+
+/** A hinted reference as text, its dates on the owner's clock and its amounts in the recipe's currency. */
+const hintedText = (value: unknown, hint: RefHint, stores: NamespaceStores): string =>
+  formatHint(value, hint, hint === 'date' || hint === 'relative' ? ownerTimeZoneIn(stores) : undefined,
+    hint === 'currency' ? currencyIn(stores) : undefined);
 
 /** Resolver options. `deferItem` leaves `{{item.*}}` refs intact (raw) so the
  *  consuming transform resolves them itself — `map` rebinds `item` per array
@@ -318,7 +380,7 @@ const resolveNested = (
       ? walkPath(stores[ns as Namespace], path)
       : stores[ns as Namespace];
     const asStr = hint
-      ? formatHint(resolved, hint)
+      ? hintedText(resolved, hint, stores)
       : resolved == null
         ? ''
         : typeof resolved === 'object'
@@ -381,15 +443,17 @@ export const resolveValue = (
   if (!hasInterpolation(str)) return resolveRef(str, stores, opts);
 
   // Interpolation — replace all {{ref}} / {{ref:hint}}, return string
-  return str.replace(/\{\{([^}]+)\}\}/g, (_match, inner: string) => {
+  return fillText(str, /\{\{([^}]+)\}\}/g, (_match, inner) => {
     const { ns, path, hint } = parseRef(inner.trim());
     // Deferred `{{item.*}}` stays raw for the consuming transform.
     if (opts?.deferItem && isItemRef(ns)) return _match;
     // Deferred `{{vault.*}}` stays raw — the secret-free placeholder.
     if (opts?.deferVault && ns === 'vault') return _match;
     if (!NS.has(ns as Namespace)) return _match;
-    const resolved = walkPath(stores[ns as Namespace], path);
-    if (hint) return formatHint(resolved, hint);
+    // `{{item}}` is the loop's entry itself, a word or a number. Any other name without a path is a whole store, which is
+    // no text.
+    const resolved = ns === 'item' && path === '' ? stores.item : walkPath(stores[ns as Namespace], path);
+    if (hint) return hintedText(resolved, hint, stores);
     return interpolationText(resolved);
   });
 };

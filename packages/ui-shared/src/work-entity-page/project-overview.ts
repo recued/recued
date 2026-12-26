@@ -68,7 +68,7 @@ export interface ProjectOverviewProps {
 }
 export const formatProjectDate = (value: number) => dueDayIso(value) ?? new Date(value).toLocaleDateString();
 const states: Record<Project['state'], string> = { active: 'Active', paused: 'Paused', completed: 'Completed', archived: 'Archived' };
-export const projectStatusLabel = (project: Project): string =>
+export const projectStatusLabel = (project: Pick<Project, 'state' | 'work_hold_at'>): string =>
   project.work_hold_at === undefined ? states[project.state] : 'On hold';
 const minutesNumber = new Intl.NumberFormat();
 export const formatLoggedMinutes = (minutes: number): string => {

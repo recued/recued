@@ -28,7 +28,8 @@ type Cell = string | { text?: string; attrs?: Record<string, string>; children?:
 
 // The real reader and layout run against a small HTML table/visibility adapter.
 // Native DOM behavior is also qualified separately with local browser fixtures.
-const table = (headers: Cell[][], rows: Cell[][], limits: PageTableLimits = PAGE_TABLE_LIMITS) => {
+const table = (headers: Cell[][], rows: Cell[][], limits: PageTableLimits = PAGE_TABLE_LIMITS,
+  scope: Parameters<typeof readPageTable>[0] = {}) => {
   const group = (tag: 'thead' | 'tbody', cells: Cell[][]) => {
     const parentElement = element(tag);
     const cellTag = tag === 'thead' ? 'th' : 'td';
@@ -45,7 +46,7 @@ const table = (headers: Cell[][], rows: Cell[][], limits: PageTableLimits = PAGE
   vi.stubGlobal('location', { href: 'https://example.test/table' });
   vi.stubGlobal('Node', { ELEMENT_NODE: 1, TEXT_NODE: 3 });
   vi.stubGlobal('getComputedStyle', () => ({ display: 'table-cell' }));
-  const answer = readPageTable({}, limits);
+  const answer = readPageTable(scope, limits);
   if (!('outputs' in answer)) throw new Error('fixture returned no table');
   return answer.outputs;
 };
@@ -280,5 +281,59 @@ describe('table column labels and cells share one text budget', () => {
     const out = table([], [['one', 'two'], ['three', 'four']]);
     bounded(out);
     expect(out).toMatchObject({ columns: ['column 1', 'column 2'], rows: [['one', 'two'], ['three', 'four']], truncated: false });
+  });
+});
+
+// 2026-12-21 — a cut table says where its next rows start, and a read from there answers them: the same rows a whole
+// read holds after the offset, so a later step reading on neither repeats nor skips one.
+describe('a table read from a row offset', () => {
+  const rows = (count: number): Cell[][] => Array.from({ length: count }, (_, i) => [`row ${i + 1}`, `value ${i + 1}`]);
+  const windows = { ...PAGE_TABLE_LIMITS, max_rows: 3, rowWindow: true as const };
+  const document = { tab_id: 1, document_id: 'fixture' };
+
+  it('answers where the next rows start, and reads them from there to the last row', () => {
+    const all = rows(7);
+    const first = table([['Name', 'Value']], all, windows, { table_from: 0 });
+    expect(first).toMatchObject({ rows: [['row 1', 'value 1'], ['row 2', 'value 2'], ['row 3', 'value 3']],
+      truncated: true, from: 0, next_from: 3 });
+    const second = table([['Name', 'Value']], all, windows, { table_from: first.next_from! });
+    expect(second).toMatchObject({ rows: [['row 4', 'value 4'], ['row 5', 'value 5'], ['row 6', 'value 6']],
+      truncated: true, from: 3, next_from: 6 });
+    const last = table([['Name', 'Value']], all, windows, { table_from: second.next_from! });
+    expect(last).toMatchObject({ rows: [['row 7', 'value 7']], truncated: false, from: 6 });
+    expect(last).not.toHaveProperty('next_from');
+    const past = table([['Name', 'Value']], all, windows, { table_from: 9 });
+    expect(past).toMatchObject({ rows: [], truncated: false, from: 9 });
+    expect(past).not.toHaveProperty('next_from');
+  });
+
+  it('reads the rows a whole read holds after the offset, blank rows and a cell spanning across it included', () => {
+    const spanning: Cell[][] = [['a', '1'], ['', ''], ['b', '2'], [{ text: 'c', attrs: { rowspan: '3' } }, '3'], ['4'], ['5'], ['d', '6']];
+    const whole = table([['Name', 'Value']], spanning, { ...PAGE_TABLE_LIMITS, rowWindow: true });
+    expect(whole.rows).toEqual([['a', '1'], ['b', '2'], ['c', '3'], ['c', '4'], ['c', '5'], ['d', '6']]);
+    for (let from = 0; from <= whole.rows.length; from++) {
+      const part = table([['Name', 'Value']], spanning, windows, { table_from: from });
+      expect(part.rows, `from ${from}`).toEqual(whole.rows.slice(from, from + 3));
+      expect(part.next_from, `from ${from}`).toBe(from + 3 < whole.rows.length ? from + 3 : undefined);
+    }
+  });
+
+  it('starts the next rows after the last row a character cut kept', () => {
+    // 4 characters of heading and 6 per row: the rows loop takes two rows, the shared budget keeps one.
+    const out = table([['Name']], [['row 01'], ['row 02'], ['row 03']],
+      { ...PAGE_TABLE_LIMITS, max_chars: 14, rowWindow: true }, { table_from: 0 });
+    expect(out).toMatchObject({ rows: [['row 01']], truncated: true, next_from: 1 });
+  });
+
+  it('keeps the answer an older server reads, and refuses the new keys to a command that did not expect them', () => {
+    const legacy = table([['Name', 'Value']], rows(7), { ...PAGE_TABLE_LIMITS, max_rows: 3 });
+    expect(legacy).not.toHaveProperty('from');
+    expect(legacy).not.toHaveProperty('next_from');
+    const outputs = table([['Name', 'Value']], rows(7), windows, { table_from: 0 });
+    expect(tableOutcome({ outputs }, document, {}).status).toBe('error');
+    expect(tableOutcome({ outputs }, document, { rowWindow: true })).toMatchObject({ status: 'ok', outputs: { from: 0, next_from: 3 } });
+    expect(tableOutcome({ outputs: { ...outputs, next_from: 0 } }, document, { rowWindow: true }).status).toBe('error');
+    expect(tableOutcome({ outputs: { ...outputs, truncated: false } }, document, { rowWindow: true }).status).toBe('error');
+    expect(tableOutcome({ outputs: { ...outputs, from: -1 } }, document, { rowWindow: true }).status).toBe('error');
   });
 });

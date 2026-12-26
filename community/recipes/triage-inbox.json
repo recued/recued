@@ -1,7 +1,7 @@
 {
   "recipe_id": "triage-inbox",
   "chat_exposed": true,
-  "version": 2,
+  "version": 3,
   "ttl": 60,
   "metadata": {
     "name": "Triage inbox",
@@ -22,7 +22,7 @@
       "help": "Sends to every channel you have set up, unless you choose some, such as Slack, email or in-app."
     },
     "min_confidence": {
-      "label": "Min confidence to notify (0..1)",
+      "label": "How sure the AI must be to tell you (0 to 1)",
       "type": "number",
       "default": 0.6
     }
@@ -42,6 +42,22 @@
     }
   ],
   "steps": [
+    {
+      "id": "is_from_owner",
+      "transform": "all",
+      "conditions": [
+        {
+          "field": "{{step.message.record.hot_fields.direction}}",
+          "operator": "in",
+          "value": [
+            "outbound",
+            "draft"
+          ]
+        },
+        "{{step.message.record.hot_fields.came_in}} not_equal true"
+      ],
+      "stop_when": "{{step.is_from_owner}} equal true"
+    },
     {
       "id": "defaults",
       "transform": "defaults",

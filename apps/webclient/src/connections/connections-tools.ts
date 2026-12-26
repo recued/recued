@@ -13,6 +13,8 @@
  *  Built with createElement / appendChild / setAttribute / textContent only:
  *  the route's unit tests mount it on a string-only fake DOM. */
 
+import { AI_ACCOUNT_STYLES } from './ai-account-styles.js';
+
 export const CONNECTIONS_ADVANCED_ATTR = 'data-recued-connections-advanced';
 export const CONNECTIONS_TOOL_ATTR = 'data-recued-connections-tool';
 
@@ -95,7 +97,7 @@ const TOOL_PANELS = [
 export const connectionsToolsStyles = (scope: string): string => `
 ${scope} .connections-advanced { display: grid; gap: 10px; min-width: 0; margin-top: 32px; }
 /* Adding a connection is the page's one job: the tools for existing ones step back. */
-${scope}:has(.connections-dialog[data-dialog-mode="create"]) .connections-advanced { display: none; }
+${scope}:has(.connections-dialog[data-dialog-mode="create"]) :is(.connections-advanced, [${CONNECTIONS_TOOL_ATTR}="mcp-import"]) { display: none; }
 ${scope} :is(.connections-advanced, .connections-tool)[hidden],
 ${scope} .connections-tool-body [hidden] { display: none !important; }
 ${scope} .connections-advanced-header { display: grid; gap: 3px; min-width: 0; margin-bottom: 2px; }
@@ -131,6 +133,7 @@ ${scope} .connections-tool-chevron {
 }
 ${scope} .connections-tool[open] > summary .connections-tool-chevron { margin-bottom: -2px; transform: rotate(-135deg); }
 ${scope} .connections-tool-body { min-width: 0; padding: 14px 16px 16px; overflow-wrap: anywhere; }
+${AI_ACCOUNT_STYLES}
 ${scope} .connections-tool-body > :first-child { margin-top: 0; }
 ${scope} .connections-tool-body > :last-child { margin-bottom: 0; }
 ${scope} .connections-tool-body .oauth-apps,
@@ -144,6 +147,37 @@ ${scope} .connections-tool-body .connections-broker-manager {
 }
 ${scope} .connections-tool-body .connections-broker-manager > .rx-btn { justify-self: start; min-height: 36px; }
 ${scope} .connections-tool-body .connections-broker-manager-intro p { font-size: 13px; }
+${scope} [${CONNECTIONS_TOOL_ATTR}="mcp-import"] { margin-top: 32px; }
+${scope} [${CONNECTIONS_TOOL_ATTR}="mcp-import"] + .connections-advanced { margin-top: 24px; }
+${scope} .mcp-import-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+${scope} .mcp-import-row {
+  display: grid; gap: 2px; min-width: 0; margin: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere;
+}
+${scope} .mcp-import-title { display: flex; align-items: center; gap: 8px; color: var(--fg-strong, var(--fg)); font-size: 13.5px; font-weight: 650; }
+${scope} label.mcp-import-title { cursor: pointer; }
+${scope} .mcp-import-title input { flex: none; margin: 0; }
+${scope} .mcp-import-row p { margin: 0; color: var(--fg-muted); font-size: 12.5px; }
+${scope} .mcp-import-row p[role=alert] { color: var(--danger); }
+${scope} .mcp-import-link { justify-self: start; margin-top: 4px; font-size: 12.5px; }
+${scope} .mcp-import-next { justify-self: start; margin-top: 6px; }
+${scope} .mcp-import-row .mcp-import-own-copy { margin-top: 8px; }
+${scope} .mcp-import-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+${scope} .mcp-import-list[inert] { opacity: .6; }
+${scope} .mcp-import-fields { display: grid; gap: 8px; margin-top: 6px; }
+${scope} .mcp-import-field { display: grid; gap: 4px; max-width: 420px; font-size: 12.5px; }
+${scope} .mcp-import-note { color: var(--fg-muted); font-size: 12.5px; }
+${scope} .mcp-import-intro:empty { display: none; }
+${scope} .mcp-import-intro:focus { outline: none; }
+${scope} .mcp-import-elsewhere { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--fg-muted); font-size: 12.5px; }
+${scope} .mcp-import-elsewhere summary { color: var(--fg-strong, var(--fg)); font-weight: 650; cursor: pointer; }
+${scope} .mcp-import-elsewhere p { margin: 8px 0 0; }
+${scope} .mcp-import-elsewhere p[role=alert] { color: var(--danger); }
+${scope} .mcp-import-elsewhere .mcp-import-actions { margin-top: 10px; }
+${scope} .mcp-import-elsewhere .mcp-import-actions + div + p { margin-top: 14px; }
+${scope} .mcp-import-paths { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+${scope} .mcp-import-status:empty { display: none; }
+${scope} .mcp-import-status:focus { outline: none; }
 ${scope} .connections-tool-note { margin: 0 0 12px; color: var(--fg-muted); font-size: 13px; line-height: 1.5; }
 ${scope} .connections-tool-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 

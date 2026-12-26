@@ -3,7 +3,7 @@ import { customerInvoiceRecordAddress } from '../data/records-navigation.js';
 import { paymentReceiptDocument,customerFinancialDocumentHtml,renderCustomerFinancialDocument,CUSTOMER_FINANCIAL_DOCUMENT_STYLES } from './customer-financial-document.js';
 import { focusCustomerWorkspace,trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 import { mountCustomerRefunds } from './customer-refunds.js';
-import { customerRefundBalanceLines } from '@recued/contracts';
+import { customerDayText,customerRefundBalanceLines,exactAmountText } from '@recued/contracts';
 import { mountCustomerInvoiceCredits } from './customer-invoice-credits.js';
 import { mountCustomerPaymentCorrections } from './customer-payment-corrections.js';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
@@ -12,6 +12,7 @@ import { composeDialog,customerPaymentReceiptLines,type Conn,type ServerRpcRegis
 import { FORM_RENDERER_STYLES,MAIL_COMPOSE_STYLES } from '@recued/ui-shared';
 import { mountMailCompose,type MailComposeDeps } from '../mail/mail-compose-host.js';
 import { downloadReceiptHtml } from './quote-signoff-receipt.js';
+import { fileNameOf } from '../shell/file-name.js';
 
 export type CustomerInvoiceSection = 'payments' | 'credits' | 'refunds' | 'documents';
 export type CustomerPaymentHistoryConn = Conn<Pick<ServerRpcRegistry,
@@ -106,7 +107,7 @@ export const mountCustomerPaymentHistory = (opts: {
   });
   const download = button('Download payment receipt',receiptActions,() => {
     if (!receipt || disposed) return;
-    try { downloadReceiptHtml(doc,root,`payment-${receipt.receipt_hash.slice(0,16)}.html`,customerPaymentReceiptHtml(receipt)); }
+    try { downloadReceiptHtml(doc,root,fileNameOf('payment',[receipt.invoice_ref,receipt.customer,receipt.payment.received_on],'html'),customerPaymentReceiptHtml(receipt)); }
     catch (error) { status.textContent = message(error); }
   });
   const emailForm = doc.createElement('form');emailForm.hidden = true;emailForm.setAttribute('aria-label','Prepare payment receipt email');receiptRegion.appendChild(emailForm);
@@ -194,16 +195,16 @@ export const mountCustomerPaymentHistory = (opts: {
       history = result;cursor = requestedCursor;previous = [...requestedPrevious];receipt = null;clearPrint();receiptRegion.hidden = true;emailForm.hidden = true;
       heading.textContent = `Invoice billing — ${result.invoice_ref} — ${result.customer}`;
       entries.replaceChildren();documents.replaceChildren();balances.replaceChildren();rowButtons = [];
-      if (result.invoice.availability === 'current' && result.invoice.amount_credited) add('p',`Recorded credits: ${result.invoice.amount_credited} ${result.currency}`,balances);
-      if (result.invoice.availability === 'current') add('p',`Recorded paid: ${result.invoice.amount_paid} ${result.currency} · outstanding: ${result.invoice.outstanding} ${result.currency}.`,balances);
+      if (result.invoice.availability === 'current' && result.invoice.amount_credited) add('p',`Recorded credits: ${exactAmountText(result.invoice.amount_credited,result.currency)}`,balances);
+      if (result.invoice.availability === 'current') add('p',`Recorded paid: ${exactAmountText(result.invoice.amount_paid,result.currency)} · outstanding: ${exactAmountText(result.invoice.outstanding,result.currency)}.`,balances);
       if (result.invoice.availability === 'current') customerRefundBalanceLines(result.invoice,result.currency).forEach(line=>add('p',line,balances));
       for (const payment of result.payments) {
         const article = add('article','',entries);article.setAttribute('data-payment-id',payment.payment_id);
-        add('h4',`${payment.amount} ${result.currency} · ${payment.received_on}`,article);
+        add('h4',`${exactAmountText(payment.amount,result.currency)} · ${customerDayText(payment.received_on)}`,article);
         if (payment.method) add('p',`Method: ${payment.method}`,article);
         if (payment.reference) add('p',`Payment reference: ${payment.reference}`,article);
         const receiptButton = button('View payment receipt',article,() => {void viewReceipt(payment.payment_id,receiptButton);});rowButtons.push(receiptButton);
-        const documentButton=button(`Payment receipt — ${payment.amount} ${result.currency} · ${payment.received_on}`,documents,()=>{void viewReceipt(payment.payment_id,receiptButton);});rowButtons.push(documentButton);
+        const documentButton=button(`Payment receipt — ${exactAmountText(payment.amount,result.currency)} · ${customerDayText(payment.received_on)}`,documents,()=>{void viewReceipt(payment.payment_id,receiptButton);});rowButtons.push(documentButton);
         if (corrections && !result.paid_credits?.some(c=>c.payment_id===payment.payment_id)) rowButtons.push(button('Correct recorded payment',article,() => {
           if (disposed || busy || !history?.snapshot_hash || !canReplace()) return;
           generation++;receipt = null;clearPrint();copy.replaceChildren();receiptRegion.hidden = true;emailForm.hidden = true;

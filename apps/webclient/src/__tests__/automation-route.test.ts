@@ -23,10 +23,13 @@ import {
   RpcError,
 } from '@recued/contracts';
 
-// The Add picker mounts inert on the fake document, so its search is read off
-// the real `wireRefPicker` call. Pass-through: every export is the real one.
+// The Add picker mounts inert on the fake document, so its search and its pick
+// are read off the real `wireRefPicker` call, and what a run window is given off
+// the real `wireRunModal` call. Pass-through: every export is the real one.
 const addPicker = vi.hoisted(() => ({
   searches: [] as Array<(query: string) => Promise<ReadonlyArray<{ id: string }>>>,
+  picks: [] as Array<(selection: { id: string }) => void>,
+  runWindows: [] as Array<{ projects?: unknown }>,
 }));
 vi.mock('@recued/ui-shared', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@recued/ui-shared')>();
@@ -36,7 +39,15 @@ vi.mock('@recued/ui-shared', async (importOriginal) => {
       ...actual.RefPicker,
       wireRefPicker: (...args: Parameters<typeof actual.RefPicker.wireRefPicker>) => {
         addPicker.searches.push(args[1].search as (typeof addPicker.searches)[number]);
+        addPicker.picks.push(args[1].onChange as (typeof addPicker.picks)[number]);
         return actual.RefPicker.wireRefPicker(...args);
+      },
+    },
+    RunModal: {
+      ...actual.RunModal,
+      wireRunModal: (opts: Parameters<typeof actual.RunModal.wireRunModal>[0]) => {
+        addPicker.runWindows.push(opts);
+        return actual.RunModal.wireRunModal(opts);
       },
     },
   };
@@ -564,8 +575,31 @@ describe('Automation route — rendering', () => {
     expect(rig.host.innerHTML).not.toContain('17 4 9 12 *');
   });
 
+  it('offers other days and times for a repeating schedule, where its server can change them and its next run is not approved', async () => {
+    const page = async (row: Partial<ServerSchedule>, server: { timing_edit_available?: true } = { timing_edit_available: true }): Promise<string> => {
+      const rig = mountRoute({ initialSection: 'schedules', recurringTimingCallers: { preview: vi.fn(), save: vi.fn() },
+        schedulesListCaller: async () => ({ schedules: [schedule(row)], ...server }) });
+      await rig.route.whenLoaded();
+      clickAction(rig.host, 'detail:schedule', 'sch_1');
+      return rig.host.innerHTML;
+    };
+    const button = 'data-edit-recurring-timing="sch_1"', approved = 'The next run is approved. Remove that approval to change the timing.';
+    expect(await page({})).toContain(button);
+    expect(await page({ enabled: false })).toContain(button);
+    // An older server runs a moved schedule at once; a one-off has Reschedule, and a working day its own window.
+    for (const html of [await page({}, {}), await page({ mode: 'one_shot', run_at: NOW + 60_000 }), await page({ cron_expression: '0 9 LW * *' })]) {
+      expect(html).toContain('data-recued-automation-detail="sch_1"');
+      expect(html).not.toContain(button);
+      expect(html).not.toContain(approved);
+    }
+    const held = await page({ preapproval: { proposal_id: 'p1', future_execution_ref: 'f1', execution_status: 'active' } });
+    expect(held).toContain(approved);
+    expect(held).not.toContain(button);
+  });
+
   it('labels disarmed and tripped states distinctly inside their active tabs', async () => {
     const rig = mountRoute({
+      autoRunUpdateCaller: vi.fn<AutoRunUpdateCaller>(),
       initialSection: 'auto-run',
       schedulesListCaller: async () => ({
         schedules: [schedule({ enabled: false })],
@@ -593,8 +627,10 @@ describe('Automation route — rendering', () => {
     expect(rig.host.innerHTML).toContain('Paused');
 
     clickSubnav(rig.host, 'triggers');
-    expect(rig.host.innerHTML).toContain('Auto-disabled');
-    expect(rig.host.innerHTML).toContain('errors_24h=10');
+    expect(rig.host.innerHTML).not.toContain('Auto-disabled');
+    expect(rig.host.innerHTML).toContain('Last error · errors_24h=10');
+    changeSelect(rig.host, AUTOMATION_ROUTE_STATUS_FILTER_ATTR, 'off');
+    expect(rig.host.innerHTML).toContain('event_trigger:t-1');
   });
 
   it('D-268 — a schedule the SERVER stopped reads differently from one the owner paused', async () => {
@@ -805,7 +841,8 @@ describe('Automation route — hash and tab state', () => {
 
     expect(rig.route.getActiveSection()).toBe('triggers');
     expectOnlySection(rig.host.innerHTML, 'event_trigger');
-    expect(rig.host.innerHTML).toContain('Nothing sets this Recipe off.');
+    expect(rig.route.getRecipeFilter()).toBe('schedule-only');
+    expect(rig.host.innerHTML).toContain('No triggers match these filters.');
   });
 });
 
@@ -831,7 +868,7 @@ describe('Automation route — filters', () => {
 
     changeSelect(rig.host, AUTOMATION_ROUTE_STATUS_FILTER_ATTR, 'on');
     expect(rig.host.innerHTML).not.toContain(`${AUTOMATION_ROUTE_ROW_ATTR}="auto_run:ticker"`);
-    expect(rig.host.innerHTML).toContain('You have no Recipes that run on their own.');
+    expect(rig.host.innerHTML).toContain('No timers match these filters.');
   });
 
   it('filters trigger rows by origin', async () => {
@@ -850,11 +887,32 @@ describe('Automation route — filters', () => {
     await rig.route.whenLoaded();
 
     expect(rig.host.innerHTML).toContain(`${AUTOMATION_ROUTE_ROW_ATTR}="event_trigger:t-recipe"`);
-    expect(rig.host.innerHTML).toContain('from recipe');
+    expect(rig.host.innerHTML).not.toContain('delete:event_trigger');
 
     changeSelect(rig.host, AUTOMATION_ROUTE_ORIGIN_FILTER_ATTR, 'user');
     expect(rig.host.innerHTML).not.toContain(`${AUTOMATION_ROUTE_ROW_ATTR}="event_trigger:t-recipe"`);
-    expect(rig.host.innerHTML).toContain('Nothing sets a Recipe off yet.');
+    expect(rig.host.innerHTML).toContain('No triggers match these filters.');
+  });
+
+  it('keeps the trigger switch, latest error and held approval independently discoverable', async () => {
+    const rig = mountRoute({
+      initialSection: 'triggers',
+      triggersListCaller: async () => ({ triggers: [
+        trigger({ trigger_id: 'still-on', last_error: 'Last run failed' }),
+        trigger({ trigger_id: 'held', enabled: false, preapproval: {
+          proposal_id: 'review', future_execution_ref: 'run', execution_status: 'held',
+        } }),
+      ] }),
+    });
+    await rig.route.whenLoaded();
+    for (const status of ['on', 'tripped']) {
+      changeSelect(rig.host, AUTOMATION_ROUTE_STATUS_FILTER_ATTR, status);
+      expect(rig.host.innerHTML).toContain('event_trigger:still-on');
+      expect(rig.host.innerHTML).not.toContain('event_trigger:held');
+    }
+    changeSelect(rig.host, AUTOMATION_ROUTE_STATUS_FILTER_ATTR, 'waiting');
+    expect(rig.host.innerHTML).toContain('event_trigger:held');
+    expect(rig.host.innerHTML).not.toContain('event_trigger:still-on');
   });
 
   it('does not let a filtered-out paused trigger claim its tripped backing watch', async () => {
@@ -906,6 +964,23 @@ describe('Automation route — D-319: one auto-run timer per dish', () => {
     enabled: true,
     created_at: 1,
     ...over,
+  });
+
+  it('directs a paused dish to review and rejects attempts to resume just its timer', async () => {
+    const autoRunUpdateCaller = vi.fn<AutoRunUpdateCaller>();
+    const rig = mountRoute({
+      initialSection: 'auto-run',
+      dishesListCaller: async () => ({ dishes: [dishRow({ enabled: false })] }),
+      autoRunListCaller: async () => ({ entries: [autoRunEntry({ dish_id: 'dsh_work', enabled: false })] }),
+      autoRunUpdateCaller,
+    });
+    await rig.route.whenLoaded();
+    clickAction(rig.host, 'detail:auto_run', 'dsh_work');
+    expect(rig.host.innerHTML).toContain('#automation/dishes/dsh_work');
+    expect(rig.host.innerHTML).not.toContain('toggle:auto_run:on');
+    clickAction(rig.host, 'toggle:auto_run:on', 'dsh_work');
+    await flush();
+    expect(autoRunUpdateCaller).not.toHaveBeenCalled();
   });
 
   it('two dishes of one recipe are two timers: each row is its dish, and its switch names it', async () => {
@@ -999,6 +1074,48 @@ describe('Automation route — D-319: one auto-run timer per dish', () => {
     expect(editor!.innerHTML).toContain('data-var-key="topic"');
   });
 
+  it.each([true, false])('a setting that holds a project offers the owner’s projects in every form here, where the host can list them (%s)', async (can) => {
+    const watch = { ...recipeEntry('ticker', 'Ticker recipe'), project_settings: [{ key: 'project_ref', many: false }] };
+    watch.recipe.variables = { project_ref: { label: 'Project', type: 'string' } } as never;
+    const projectCallers = { list: async () => ({ projects: [], total: 0 }) };
+    const variables = watch.recipe.variables ?? {};
+    const mount = (dish_id: string | null) => mountRoute({
+      initialSection: 'auto-run',
+      autoRunListCaller: async () => ({ entries: [autoRunEntry({ dish_id, dish_name: '', enabled: false, variables })] }),
+      autoRunUpdateCaller: vi.fn<AutoRunUpdateCaller>(),
+      dishesListCaller: async () => ({ dishes: dish_id === null ? [] : [dishRow()] }),
+      dishesUpdateCaller: vi.fn(async () => ({ dish: dishRow() })) as never,
+      schedulesCreateCaller: vi.fn() as never,
+      recipeEntriesCaller: async () => ({ recipes: [watch] }),
+      ...(can ? { projectCallers } : {}),
+    });
+    const marked = 'data-recued-project-variable="project_ref"';
+    // A dish's settings, and a timer's own on a host that makes no dishes.
+    for (const [dish_id, action, row] of [['dsh_work', 'configure:auto_run', 'dsh_work'], [null, 'toggle:auto_run:on', 'ticker']] as const) {
+      const rig = mount(dish_id);
+      await rig.route.whenLoaded();
+      await flush();
+      await flush();
+      const before = rig.doc.body.children.length;
+      clickAction(rig.host, action, row);
+      await flush();
+      const form = rig.doc.body.children[before];
+      expect(form?.innerHTML, action).toContain('data-var-key="project_ref"');
+      expect(form!.innerHTML.includes(marked), action).toBe(can);
+      rig.route.dispose();
+    }
+    // The window that adds a schedule, whose Run tab asks the same settings.
+    const rig = mount(null);
+    Object.assign(rig.doc, { addEventListener: () => undefined, removeEventListener: () => undefined });
+    await rig.route.whenLoaded();
+    clickAdd(rig.host, 'schedules');
+    await flush();
+    await flush();
+    addPicker.picks.at(-1)!({ id: 'ticker' });
+    expect(addPicker.runWindows.at(-1)!.projects).toBe(can ? projectCallers : undefined);
+    rig.route.dispose();
+  });
+
   it('D-320 — a dish’s Settings show a Connection line from the recipe’s slots, not the setting', async () => {
     const withConnection = recipeEntry('ticker', 'Ticker recipe');
     withConnection.recipe.variables = {
@@ -1074,6 +1191,67 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
     enabled: true,
     created_at: 1,
     ...over,
+  });
+
+  it('distinguishes repeated schedules and never treats a timed pause as an ordinary switch on an older host', async () => {
+    const update = vi.fn<SchedulesUpdateCaller>();
+    const destination = { recipe_id: 'parcels', dish_id: 'a' };
+    const rig = mountRoute({
+      initialSection: 'schedules', schedulesUpdateCaller: update,
+      schedulesListCaller: async () => ({ schedules: [
+        schedule({ ...destination, schedule_id: 'morning' }),
+        schedule({ ...destination, schedule_id: 'same-hour', enabled: false, timed_pause: {
+          can_pause: true, time_zone: 'UTC',
+          pending: { until_at: NOW + 5000, first_run_at: null, resume_revision: 'keep-me' },
+        } }),
+        schedule({ recipe_id: 'parcels', dish_id: 'b', schedule_id: 'other' }),
+      ] }),
+      dishesListCaller: async () => ({ dishes: [
+        dishOf({ dish_id: 'a', name: 'Intake' }),
+        dishOf({ dish_id: 'b', name: 'Other publisher', publisher_id: 'other' }),
+      ] }),
+    });
+    await rig.route.whenLoaded();
+    const list = rig.host.innerHTML;
+    expect(list).toContain('Intake · morning');
+    expect(list).toContain('Intake · same-hour');
+    expect(list).toContain('No first run scheduled');
+    expect(list).not.toContain('Other publisher');
+    expect(list).not.toContain('toggle:schedule:on');
+    clickAction(rig.host, 'toggle:schedule:on', 'same-hour');
+    await flush();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes same-name dishes and refuses to reuse a stale or mismatched trigger destination', async () => {
+    let unavailable = false;
+    const rig = mountRoute({
+      initialSection: 'triggers',
+      triggersListCaller: async () => ({ triggers: ['a', 'b', 'other', 'missing'].map(dish_id =>
+        trigger({ recipe_id: 'parcels', trigger_id: `rule-${dish_id}`, dish_id })) }),
+      dishesListCaller: async () => {
+        if (unavailable) throw new Error('Dishes unavailable');
+        return { dishes: [
+          dishOf({ dish_id: 'a', name: 'Intake' }),
+          dishOf({ dish_id: 'b', name: 'Intake', is_default: false, enabled: false }),
+          dishOf({ dish_id: 'other', recipe_id: 'other', name: 'Wrong recipe' }),
+        ] };
+      },
+    });
+    await rig.route.whenLoaded();
+    const list = rig.host.innerHTML;
+    expect(list).toContain('Details Intake · a');
+    expect(list).toContain('Details Intake · b');
+    expect(list).toContain('Dish is off');
+    expect(list).not.toContain('Wrong recipe');
+    expect(list).toContain('Dish unavailable · missing');
+    clickAction(rig.host, 'detail:event_trigger', 'rule-a');
+    expect(rig.host.innerHTML).toContain('Pause Intake · a');
+    unavailable = true;
+    await rig.route.refresh();
+    expect(rig.host.innerHTML).not.toContain('Intake');
+    expect(rig.host.innerHTML).toContain('Dish unavailable · a');
+    expect(rig.host.innerHTML).toContain(`${AUTOMATION_ROUTE_RETRY_ATTR}="triggers"`);
   });
 
   const clickChip = (host: FakeEl, chip: string): void => {
@@ -1204,7 +1382,9 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
       dish: dishOf({ enabled: args.enabled ?? true }),
     }));
     const rig = mountRoute({
-      dishesListCaller: async () => ({ dishes: [dishOf()] }),
+      dishesListCaller: async review => ({
+        ...(review && { review: { ...review, revision: 'seen', schedules: [], triggers: [], resume_at: {} } }),
+        dishes: [dishOf()] }),
       dishesUpdateCaller: dishesUpdateCaller as never,
       recipeEntriesCaller: async () => ({ recipes: [recipeEntry('parcels', 'Shop parcels watch')] }),
       recipeNamesCaller,
@@ -1221,7 +1401,56 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
 
     clickAction(rig.host, 'toggle:dish:off', 'dsh_work');
     await flush();
+    expect(dishesUpdateCaller).not.toHaveBeenCalled();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_work');
+    await flush();
+    expect(dishesUpdateCaller).toHaveBeenCalledWith({ expected_starts_revision: 'seen', dish_id: 'dsh_work', enabled: false });
+  });
+
+  it('a server before 26.12.26 gives no review: pause and remove still ask, and send the call it knows', async () => {
+    let dishes = [dishOf()];
+    const dishesUpdateCaller = vi.fn(async (args: { enabled?: boolean }) => {
+      dishes = [dishOf({ enabled: args.enabled! })];
+      return { dish: dishes[0]! };
+    });
+    const dishesDeleteCaller = vi.fn(async () => { dishes = []; return { deleted: true as const }; });
+    const rig = mountRoute({
+      dishesListCaller: async () => ({ dishes }), dishesUpdateCaller: dishesUpdateCaller as never, dishesDeleteCaller,
+      recipeEntriesCaller: async () => ({ recipes: [recipeEntry('parcels', 'Shop parcels watch')] }),
+      recipeNamesCaller, autoRunListCaller: async () => ({ entries: [] }),
+    });
+    const settle = async () => { await rig.route.whenLoaded(); await flush(); await flush(); };
+    await settle();
+    clickAction(rig.host, 'toggle:dish:off', 'dsh_work');
+    await settle();
+    expect(dishesUpdateCaller).not.toHaveBeenCalled();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_work');
+    await settle();
     expect(dishesUpdateCaller).toHaveBeenCalledWith({ dish_id: 'dsh_work', enabled: false });
+    // The list answers that it is paused, so the question is closed and the next one can open.
+    clickAction(rig.host, 'delete:dish', 'dsh_work');
+    await settle();
+    expect(dishesDeleteCaller).not.toHaveBeenCalled();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_work');
+    await settle();
+    expect(dishesDeleteCaller).toHaveBeenCalledWith({ dish_id: 'dsh_work' });
+  });
+
+  it('⛔ a server that knows reviews and gives none is not taken for an older one', async () => {
+    const dishesUpdateCaller = vi.fn();
+    const rig = mountRoute({
+      dishesListCaller: async () => ({ dishes: [dishOf()], automation_limits: { booking_days: true, draft_only: true } }),
+      dishesUpdateCaller: dishesUpdateCaller as never,
+      recipeEntriesCaller: async () => ({ recipes: [recipeEntry('parcels', 'Shop parcels watch')] }),
+      recipeNamesCaller, autoRunListCaller: async () => ({ entries: [] }),
+    });
+    await rig.route.whenLoaded();
+    await flush();
+    clickAction(rig.host, 'toggle:dish:off', 'dsh_work');
+    await flush();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_work');
+    await flush();
+    expect(dishesUpdateCaller).not.toHaveBeenCalled();
   });
 
   it('a dish the server stopped a row of offers Start again: switching it on again restarts it', async () => {
@@ -1229,7 +1458,9 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
       dish: dishOf({ enabled: args.enabled ?? true }),
     }));
     const rig = mountRoute({
-      dishesListCaller: async () => ({ dishes: [dishOf(), dishOf({ dish_id: 'dsh_bad', name: 'Home', is_default: false, created_at: 2 })] }),
+      dishesListCaller: async review => ({
+        ...(review && { review: { ...review, revision: 'seen', schedules: [], triggers: [], resume_at: {} } }),
+        dishes: [dishOf(), dishOf({ dish_id: 'dsh_bad', name: 'Home', is_default: false, created_at: 2 })] }),
       dishesUpdateCaller: dishesUpdateCaller as never,
       triggersListCaller: async () => ({
         triggers: [
@@ -1251,7 +1482,10 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
 
     clickAction(rig.host, 'toggle:dish:on', 'dsh_work');
     await flush();
-    expect(dishesUpdateCaller).toHaveBeenCalledWith({ dish_id: 'dsh_work', enabled: true });
+    expect(dishesUpdateCaller).not.toHaveBeenCalled();
+    clickAction(rig.host, 'review-confirm:dish', 'dsh_work');
+    await flush();
+    expect(dishesUpdateCaller).toHaveBeenCalledWith({ expected_starts_revision: 'seen', dish_id: 'dsh_work', enabled: true });
   });
 
   it('filters: On, Off, Needs you, Failing — each line answers to one; a second press clears', async () => {
@@ -1764,12 +1998,12 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
     });
     await rig.route.whenLoaded();
     await flush();
-    expect(rig.host.innerHTML).toContain('Shop parcels watch</a>');
+    expect(rig.host.innerHTML).toContain('Schedule details for Shop parcels watch');
 
     listeners.get('automation_rule_changed')!({ kind: 'automation_rule_changed', mechanism: 'schedule', cursor: 1 });
     await flush();
     expect(schedulesListCaller).toHaveBeenCalledTimes(2);
-    expect(rig.host.innerHTML).toContain('Shop parcels watch</a>');
+    expect(rig.host.innerHTML).toContain('Schedule details for Shop parcels watch');
     expect(rig.host.innerHTML).not.toContain('Loading…');
     second.resolve({ schedules: [] });
     await rig.route.whenLoaded();
@@ -1810,6 +2044,7 @@ describe('Automation route — mutations', () => {
       schedulesListCaller,
       schedulesUpdateCaller,
       triggersUpdateCaller,
+      autoRunListCaller: async () => ({ entries: [autoRunEntry({ enabled: false, next_run_at: null })] }),
       autoRunUpdateCaller,
     });
     await rig.route.whenLoaded();
@@ -2098,11 +2333,15 @@ describe('Automation route — detail view', () => {
     expect(rig.host.innerHTML).toContain('Daily brief');
     expect(rig.host.innerHTML).toContain('Cadence');
     expect(rig.host.innerHTML).toContain('Daily at 9:00 AM');
+    // Both ways into Logs from this page open the runs of this workflow, not everybody's.
     expect(rig.host.innerHTML).toContain(
-      '<a href="#logs">Logs<span aria-hidden="true">.</span></a>',
+      '<a href="#logs/recipe/daily-brief">Logs<span aria-hidden="true">.</span></a>',
     );
+    expect(rig.host.innerHTML).toContain('<a href="#logs/recipe/daily-brief">Run history ');
+    expect(rig.host.innerHTML).not.toContain('href="#logs"');
 
     clickBack(rig.host);
+    expect(rig.host.innerHTML).toContain('<a href="#logs">Run history ');
     expect(rig.route.getDetailId()).toBeNull();
     expectOnlySection(rig.host.innerHTML, 'schedule');
 
@@ -2300,7 +2539,7 @@ describe('Automation route — recipe-focus deep-link', () => {
     expect(rig.host.innerHTML).not.toContain('schedule:sch_other');
 
     clickSubnav(rig.host, 'auto-run');
-    expect(rig.host.innerHTML).toContain('This Recipe does not run on its own.');
+    expect(rig.host.innerHTML).toContain('No timers match these filters.');
     expect(rig.host.innerHTML).not.toContain('someone-else');
   });
 
@@ -2678,7 +2917,7 @@ describe('Automation route — a trigger on facts read from mail (D-315)', () =>
 
     clickAction(rig.host, 'detail:event_trigger', 't-1');
     const detail = rig.host.innerHTML;
-    expect(detail).toContain('<dt>Starts on</dt><dd>a fact read from mail, when state changes, only when state is delivered, read by “UPS notices”</dd>');
+    expect(detail).toContain('a fact read from mail, when state changes, only when state is delivered, read by “UPS notices”');
     expect(detail).not.toContain('<dt>Pattern</dt>');
     expect(detail).not.toContain('<dt>Fields</dt>');
   });
@@ -2705,7 +2944,7 @@ describe('Automation route — a trigger on facts read from mail (D-315)', () =>
 
     clickAction(rig.host, 'detail:event_trigger', 't-1');
     const detail = rig.host.innerHTML;
-    expect(detail).toContain('<dt>Starts when</dt><dd>a calendar invite arrives</dd>');
+    expect(detail).toContain('a calendar invite arrives');
     expect(detail).toContain('<dt>Pattern</dt><dd><code>data.file.received.*.created</code></dd>');
     // The filter used to be missing from Details entirely.
     expect(detail).toContain('<dt>Filter</dt><dd><code>record.mime_type = text/calendar</code></dd>');

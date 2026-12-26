@@ -10,7 +10,18 @@ export const CSV_INSPECT_ARGUMENTS = { type: 'object', additionalProperties: fal
   source, delimiter, preview_rows: { type: 'integer', default: 5, minimum: 0, maximum: CSV_TOOLKIT_LIMITS.preview_rows, description: 'Maximum number of preview rows. Zero returns headers and counts only.' },
 } } as const;
 export const CSV_TRANSFORM_ARGUMENTS = { type: 'object', additionalProperties: false, required: ['source', 'operation'], properties: {
-  source, delimiter, operation: { type: 'string', enum: CSV_TRANSFORM_OPERATIONS, description: 'Operation to perform. Its selection determines the remaining arguments.' },
+  source, delimiter, operation: { type: 'string', enum: [...CSV_TRANSFORM_OPERATIONS, 'reconcile'], description: 'Operation to perform. Its selection determines the remaining arguments.' },
+} } as const;
+export const CSV_RECONCILE_ARGUMENTS = { type: 'object', additionalProperties: false, required: ['operation', 'sources', 'keys'], properties: {
+  operation: { type: 'string', enum: ['reconcile'] },
+  sources: { type: 'array', minItems: 2, maxItems: CSV_TOOLKIT_LIMITS.sources, items: {
+    type: 'object', additionalProperties: false, required: ['file_ref', 'membership_column'], properties: {
+      file_ref: source, membership_column: { type: 'string', description: 'Unique output column for this file, with 1 for present and 0 for absent.' },
+      delimiter,
+    },
+  } },
+  keys: { ...columns, minItems: 1 },
+  columns: { ...columns, default: [], description: 'Retained source headers in output order, including all keys. You may include the full output order by ending with every membership column in source order. Omit for matching headers in the first CSV’s column order.' },
 } } as const;
 const pair = { other_source: source, other_delimiter: delimiter };
 const predicate = { type: 'object', required: ['column', 'operator'], properties: {
@@ -53,7 +64,7 @@ export const CSV_TRANSFORM_ARGUMENT_VARIANTS = {
   concat: { required: ['other_source'], properties: { ...pair, schema: { type: 'string', enum: CSV_SCHEMA_MODES, default: 'strict' } } },
   join: { required: ['other_source', 'left_keys', 'right_keys'], properties: { ...pair, left_keys: columns, right_keys: columns,
     join_type: { type: 'string', enum: CSV_JOIN_TYPES, default: 'left' }, duplicates: { type: 'string', enum: CSV_DUPLICATE_MODES, default: 'error' },
-    right_prefix: { type: 'string', default: 'right_', description: 'Prefix for conflicting right-hand column names.' } } },
+    right_prefix: { type: 'string', default: 'right_', description: 'Prefix for all right-hand column names, including join keys.' } } },
   diff: { required: ['other_source', 'keys'], properties: { ...pair, keys: columns, compare_columns: { ...columns, default: [] } } },
   aggregate: { required: ['aggregations'], properties: { group_by: { ...columns, default: [] }, aggregations: { type: 'array', items: aggregation, minItems: 1, maxItems: 32 },
     empty_numeric: { type: 'string', enum: CSV_EMPTY_NUMERIC_MODES, default: 'error' }, average_scale: { type: 'integer', minimum: 0, maximum: 12, default: 6 } } },

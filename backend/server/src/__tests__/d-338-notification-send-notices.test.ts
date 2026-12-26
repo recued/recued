@@ -76,7 +76,7 @@ describe('D-338 the Agenda in the owner\'s chat with Recued is a notice', () => 
     expect((await s.send()).delivered_to).toContain('telegram');
 
     expect(s.telegram).toEqual([{ chat_id: 3001, text: 'Agenda · Sat 7 Nov\n\n09:00  Run 5 km\n18:00  Spanish lesson\n\n'
-      + '— Sent by Recued. The chat sees it once you reply to it.' }]);
+      + '— Sent by Recued. The chat sees it once you reply to it.', link_preview_options: { is_disabled: true } }]);
     const notice = (await s.store.listMessages('s')).filter((m) => m.role === 'notice');
     expect(notice).toEqual([expect.objectContaining({ content: AGENDA.text, notice: expect.objectContaining({ vendor: 'telegram', title: AGENDA.title }) })]);
     // The owner replies to message 102 on Telegram: it resolves to the notice, with what they saw.
@@ -89,7 +89,7 @@ describe('D-338 the Agenda in the owner\'s chat with Recued is a notice', () => 
 
     await s.send();
 
-    expect(s.telegram).toEqual([{ chat_id: 4000, text: `${AGENDA.title}\n\n${AGENDA.text}` }]);
+    expect(s.telegram).toEqual([{ chat_id: 4000, text: `${AGENDA.title}\n\n${AGENDA.text}`, link_preview_options: { is_disabled: true } }]);
     expect((await s.store.listMessages('s')).filter((m) => m.role === 'notice')).toEqual([]);
     // No chat is bound to that recipient, so the bot's identity is not asked for.
     expect(s.accountFor).not.toHaveBeenCalled();

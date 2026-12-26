@@ -3,6 +3,7 @@ import { findUnstorableStrings } from './storable-encoding.js';
 /** File-backed CSV operations. Field names and matching rules are supplied by the caller. */
 export const CSV_TOOLKIT_LIMITS = {
   bytes: 32 * 1024 * 1024,
+  sources: 16,
   rows: 250_000,
   columns: 256,
   cells: 2_000_000,
@@ -71,7 +72,26 @@ export type CsvTransformInput = CsvSourceInput & (
   | { operation: 'deduplicate'; keys: string[]; keep: 'error' | 'first' | 'last'; empty_keys: 'keep' | 'error' | 'match' }
 );
 
-export interface CsvSourceReceipt { file_ref: string; content_hash: string; rows: number; bytes: number }
+export interface CsvReconcileSource {
+  file_ref: string;
+  membership_column: string;
+  delimiter: string;
+}
+export interface CsvReconcileInput {
+  operation: 'reconcile';
+  sources: CsvReconcileSource[];
+  keys: string[];
+  columns: string[];
+}
+export type CsvFileTransformInput = CsvTransformInput | CsvReconcileInput;
+
+export interface CsvSourceReceipt {
+  file_ref: string;
+  content_hash: string;
+  rows: number;
+  bytes: number;
+  membership_column?: string;
+}
 export interface CsvTableSummary {
   columns: string[];
   rows: number;
@@ -84,7 +104,7 @@ export interface CsvInspectResult extends CsvTableSummary {
   empty_cells: number[];
 }
 export interface CsvTransformResult extends CsvTableSummary {
-  operation: CsvTransformInput['operation'];
+  operation: CsvFileTransformInput['operation'];
   file_ref: string;
   record_id: string;
   filename: string;
@@ -257,4 +277,36 @@ export const parseCsvTransformInput = (raw: unknown): CsvTransformInput => {
         average_scale: integer(o.average_scale, 6, 0, 12, 'average_scale') };
     }
   }
+};
+
+/** The file operation also accepts explicitly labeled collections of sources. */
+export const parseCsvFileTransformInput = (raw: unknown): CsvFileTransformInput => {
+  const o = object(raw, 'arguments');
+  if (o.operation !== 'reconcile') return parseCsvTransformInput(o);
+  only(o, ['operation', 'sources', 'keys', 'columns']);
+  if (!Array.isArray(o.sources) || o.sources.length < 2 || o.sources.length > CSV_TOOLKIT_LIMITS.sources) {
+    return bad(`sources must contain 2 to ${CSV_TOOLKIT_LIMITS.sources} stored CSV files`);
+  }
+  const sources = o.sources.map((raw, index): CsvReconcileSource => {
+    const label = `sources[${index}]`;
+    const source = object(raw, label);
+    only(source, ['file_ref', 'membership_column', 'delimiter']);
+    const membership_column = text(source.membership_column, label + '.membership_column');
+    if (!membership_column.trim()) bad(label + '.membership_column must have a nonblank name');
+    return { file_ref: file(source.file_ref, label + '.file_ref'), membership_column, delimiter: delimiter(source.delimiter) };
+  });
+  if (new Set(sources.map(source => source.file_ref)).size !== sources.length) bad('sources must use distinct file references');
+  const keys = list(o.keys, 'keys');
+  const requestedColumns = list(o.columns ?? [], 'columns', true);
+  const membershipColumns = sources.map(source => source.membership_column);
+  const retainedCount = requestedColumns.length - membershipColumns.length;
+  const includesMembershipSuffix = retainedCount > 0
+    && membershipColumns.every((name, index) => requestedColumns[retainedCount + index] === name);
+  const columns = includesMembershipSuffix ? requestedColumns.slice(0, retainedCount) : requestedColumns;
+  if (columns.some(name => membershipColumns.includes(name))) {
+    bad('columns may include membership names only as the complete suffix in source order');
+  }
+  list([...columns, ...membershipColumns], 'output columns');
+  if (columns.length && keys.some(key => !columns.includes(key))) bad('columns must include all key columns');
+  return { operation: 'reconcile', sources, keys, columns };
 };

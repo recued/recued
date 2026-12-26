@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { RECEIVABLE_AGING_BUCKETS,type CustomerReceivablesAging,type CustomerReceivablesAgingInput,
   type CustomerReceivableInvoice,type CustomerReceivablesCurrency,type ReceivableAgingBucket } from '@recued/contracts';
 import { QuoteSignoffError,type QuoteSignoffService } from './quote-signoff-service.js';
+import { INVOICE_BOOK_OWNER,type RecordsStore } from './records/store.js';
 import type { PreapprovalCodec } from './storage/preapproval-codec.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value,(key,v) => ['captured_at','checked_at'].includes(key) ? undefined : v)).digest('hex');
@@ -25,7 +26,7 @@ const bucketFor = (days: number): ReceivableAgingBucket => days === 0 ? 'current
 /** Current recorded receivables, read in one synchronous SQLite snapshot.
  * Business calendar dates determine age; elapsed hours and task status do not. */
 export const createCustomerReceivablesAgingService = (deps: {
-  db: Database.Database;signoffs: QuoteSignoffService;codec: Pick<PreapprovalCodec,'assertUnlocked'>;now: () => number;timeZone: () => string;
+  db: Database.Database;records: Pick<RecordsStore,'getNamespaceState'>;signoffs: QuoteSignoffService;codec: Pick<PreapprovalCodec,'assertUnlocked'>;now: () => number;timeZone: () => string;
 }) => ({
   get(input: CustomerReceivablesAgingInput = {}): CustomerReceivablesAging {
     if (!input || typeof input !== 'object' || Array.isArray(input)
@@ -97,6 +98,7 @@ export const createCustomerReceivablesAgingService = (deps: {
       const page = matching.slice(start,start+size);const last = page.at(-1);deps.codec.assertUnlocked();
       return { format: 'recued.customer-receivables-aging',version: 1,captured_at,as_of,time_zone,snapshot_hash,balances,currencies,rows: page,
         matching_rows: matching.length,review_count,complete: review_count === 0,evaluated_invoices,
+        invoice_book_ready: deps.records.getNamespaceState(INVOICE_BOOK_OWNER)?.state === 'ready',
         notes: ['Includes all released Customer jobs invoices, including archived jobs and released added work. Other Invoice Book invoices stay in Records.',
           'Current means due today or later. Overdue age uses calendar dates in the server time zone.',
           'These are current recorded balances at capture, not a historical statement or a bank reconciliation.',

@@ -7,9 +7,9 @@
  *  `.var-*` widget rules under the modal host).
  */
 
+import { formatClientDateTime } from '../date-time.js';
 import { describePickedInstantOnServer } from '../two-clock.js';
 import {
-  buildTargetRequiredMessage,
   CRON_PRESETS,
   describeCron,
   formatReminderWhen,
@@ -29,8 +29,10 @@ import { e } from '../template.js';
 import { renderScheduleMailboxSyncFields } from '../schedule-mailbox-sync.js';
 import { formatRecipeRunFacts } from '../run-facts.js';
 import { runFailureReason } from '../run-failure-reason.js';
+import { incompleteRunLabel } from '../incomplete-run-label.js';
 import {
   asMailboxWidget,
+  asProjectWidget,
   isInvocationVariable,
   renderVariableWidget,
   toWidgetShape,
@@ -45,7 +47,7 @@ import {
   mailFactWhereOptions,
 } from './mail-fact-trigger.js';
 import { eventTriggerInWords } from '../dish-lead.js';
-import { configTextAsDish, parseRunConfig, plural, recipeDisplayName, runConnectionLines, runTargetGate } from './model.js';
+import { configTextAsDish, parseRunConfig, plural, recipeDisplayName, recipeMaker, runConnectionLines, runTargetGate, settingLabel, targetRequiredText } from './model.js';
 import { connectionSettings } from '../connection-lines.js';
 import type { RunModalNextStep, RunModalState, RunModalTab } from './types.js';
 
@@ -66,6 +68,8 @@ export const RUN_MODAL_CONNECTION_ATTR = 'data-recued-run-modal-connection';
 export const RUN_MODAL_TARGET_ATTR = 'data-recued-run-modal-target';
 export const RUN_MODAL_TARGET_WARNING_ATTR = 'data-recued-run-modal-target-warning';
 export const RUN_MODAL_CONTEXT_ATTR = 'data-recued-run-modal-context';
+/** The list of values a run was opened with that no field shows. */
+export const RUN_MODAL_ALREADY_SET_ATTR = 'data-recued-run-modal-already-set';
 export const RUN_MODAL_IDENTITY_ATTR = 'data-recued-run-modal-identity';
 export const RUN_MODAL_RESULT_ATTR = 'data-recued-run-modal-result';
 export const RUN_MODAL_RESULT_SHORTCUT_ATTR = 'data-recued-run-modal-result-shortcut';
@@ -119,6 +123,10 @@ export interface RunModalCaps {
   canPickRecords?: boolean;
   /** Whether a setting naming a mailbox or calendar can list the owner's. */
   canPickMailboxes?: boolean;
+  /** Whether a setting that holds a project, or several, can list the owner's. */
+  canPickProjects?: boolean;
+  /** The page behind the window shows the whole result, and "View result" leads there. */
+  resultBehind?: boolean;
 }
 
 /** Render one widget per value a run asks for, pre-filled from the config
@@ -128,47 +136,80 @@ export interface RunModalCaps {
 const renderVariableRows = (
   recipe: ServerRecipeListEntry,
   config_text: string,
-  caps: Pick<RunModalCaps, 'canPickFiles' | 'canPickRecords' | 'canPickMailboxes' | 'desktopFieldGrid'>,
+  caps: Pick<RunModalCaps, 'canPickFiles' | 'canPickRecords' | 'canPickMailboxes' | 'canPickProjects' | 'desktopFieldGrid'>,
   /** D-320 — the settings a Connection line stands in for: not asked here. */
   hidden: ReadonlySet<string> = new Set(),
-): string => {
+): { html: string; asJson: string[] } => {
   const variables = recipe.recipe.variables ?? {};
   const varKeys = Object.keys(variables)
     .filter((key) => !hidden.has(key) && isInvocationVariable(variables[key]!));
-  if (varKeys.length === 0) return '';
+  // The settings that have no field and are changed in the JSON alone.
+  const asJson: string[] = [];
   let overrides: Record<string, unknown> = {};
   try {
     overrides = parseRunConfig(config_text);
   } catch {
     overrides = {};
   }
-  return varKeys
+  const html = varKeys
     .map((key) => {
       const def = variables[key];
       if (def === undefined) return '';
-      const widget = asMailboxWidget(toWidgetShape(key, def, overrides[key]), recipe.mailbox_settings);
+      const widget = asProjectWidget(asMailboxWidget(toWidgetShape(key, def, overrides[key]), recipe.mailbox_settings),
+        recipe.project_settings);
       const declaredType = def !== null && typeof def === 'object' && !Array.isArray(def)
         ? (def as { type?: unknown }).type : undefined;
-      // JSON/object hints normally fall back to text. The existing JSON
-      // editor preserves objects and scalar JSON types through edits.
-      if (declaredType === 'object' || declaredType === 'json'
+      // JSON that is no table normally falls back to text. The existing JSON
+      // editor preserves lists and scalar JSON types through edits.
+      if (widget.type !== 'table' && (declaredType === 'json'
         || (widget.type === 'text' && widget.list === undefined
-          && widget.value !== undefined && widget.value !== null && typeof widget.value !== 'string')) {
-        return `<p class="run-modal-meta">${e(widget.label)}: Edit <code>${e(key)}</code> in Config JSON below.</p>`;
+          && widget.value !== undefined && widget.value !== null && typeof widget.value !== 'string'))) {
+        asJson.push(key);
+        return `<p class="run-modal-meta">${e(widget.label)}: change it under “Edit as JSON” below, as <code>${e(key)}</code>.</p>`;
       }
       const row = renderVariableWidget(widget, {
         fileRefPicker: caps.canPickFiles === true,
         recordRefPicker: caps.canPickRecords === true,
         mailboxPicker: caps.canPickMailboxes === true,
+        projectPicker: caps.canPickProjects === true,
+        tableEditor: true,
         idPrefix: 'run-modal-var',
       });
       if (caps.desktopFieldGrid && widget.list === undefined
-        && ['text', 'number', 'select', 'secret', 'date', 'datetime'].includes(widget.type)) {
+        && (['text', 'number', 'select', 'secret', 'date', 'datetime'].includes(widget.type)
+          // A yes or no without a preset is a list of answers, not a check box.
+          || (widget.type === 'boolean' && widget.noPreset === true))) {
         return `<div class="run-modal-compact-field">${row}</div>`;
       }
       return row;
     })
     .join('');
+  return { html, asJson };
+};
+
+/** What a run was opened with and no field of the form shows, in words, so that it is seen before Run (D-195). */
+const renderAlreadySet = (
+  values: Readonly<Record<string, unknown>>,
+  variables: Readonly<Record<string, unknown>>,
+): string => {
+  const inWords = (value: unknown, depth = 0): string => {
+    if (typeof value === 'boolean') return value ? 'yes' : 'no';
+    if (typeof value === 'string') return value === '' ? 'empty' : value.length > 200 ? `${value.slice(0, 200)}…` : value;
+    if (typeof value !== 'object') return String(value ?? 'empty');
+    const parts = value === null ? [] : Array.isArray(value) ? value.map((item) => inWords(item, depth + 1))
+      : Object.entries(value).map(([key, item]) => `${settingLabel(key)}: ${inWords(item, depth + 1)}`);
+    if (parts.length === 0) return 'empty';
+    return depth > 3 ? '…' : parts.join(Array.isArray(value) ? ', ' : '; ');
+  };
+  const rows = Object.entries(values).map(([key, value]) => {
+    const secret = (variables[key] as { type?: unknown } | null | undefined)?.type === 'secret';
+    return `<li>${e(settingLabel(key, variables))}: ${secret ? 'set, not shown' : `<span>${e(inWords(value))}</span>`}</li>`;
+  });
+  return rows.length === 0 ? '' : `
+      <div class="run-modal-set" ${RUN_MODAL_ALREADY_SET_ATTR}>
+        <p class="run-modal-copy">Already set for this run</p>
+        <ul>${rows.join('')}</ul>
+      </div>`;
 };
 
 /** D-319 — which dish: "Run as" on the Run tab, "Add to" on the others. With
@@ -199,7 +240,7 @@ const dishOfRow = (dishes: readonly Dish[], dish_id: string | undefined): string
 const runResultStatusLabel = (result: NonNullable<RunModalState['result']>): string => {
   if (result.awaiting_approval === true) return 'Awaiting approval';
   if (result.run_terminated !== undefined) return 'Run terminated';
-  return result.success ? 'Run completed' : 'Run returned errors';
+  return result.success ? incompleteRunLabel(result) ?? 'Run completed' : 'Run returned errors';
 };
 
 /** One body owns scrolling; actions stay outside it, including on short screens. */
@@ -218,7 +259,6 @@ const renderRunTab = (
   dishes: readonly Dish[],
 ): string => {
   const variables = recipe.recipe.variables ?? {};
-  const varKeys = Object.keys(variables);
   // D-319 — the fields show the dish's settings; what the owner changes
   // applies to this run alone.
   const shownConfig = configTextAsDish(
@@ -228,7 +268,8 @@ const renderRunTab = (
   // D-320 — the Connection lines, preselected from the dish it runs as; the
   // settings they stand in for are not asked.
   const lines = runConnectionLines(state, dishes);
-  const widgetRows = renderVariableRows(recipe, shownConfig, caps, connectionSettings(state.connection_slots ?? []));
+  const slotSettings = connectionSettings(state.connection_slots ?? []);
+  const { html: widgetRows, asJson } = renderVariableRows(recipe, shownConfig, caps, slotSettings);
   const connectionRows = lines.map((line) => `
       <label class="run-modal-copy" for="run-modal-connection-${e(line.slot)}">${e(line.label)}</label>
       <select id="run-modal-connection-${e(line.slot)}" class="run-modal-select" ${RUN_MODAL_CONNECTION_ATTR}="${e(line.slot)}">${line.options.map((option) => {
@@ -240,38 +281,18 @@ const renderRunTab = (
   const runChoices = caps.desktopFieldGrid && choices.length > 1
     ? `<div class="run-modal-run-choices">${choices.map((choice) => `<div>${choice}</div>`).join('')}</div>`
     : choices.join('');
-  let hasConfigValues = false;
+  // The settings as JSON stay folded. The fold starts open only where the JSON is the one place that holds a value (a
+  // setting with no field) or holds what must be repaired; any other value the run came with is said in words.
+  let given: Record<string, unknown> = {};
+  let jsonOpen = false;
   try {
-    hasConfigValues = Object.keys(parseRunConfig(state.config_text)).length > 0;
+    given = parseRunConfig(state.config_text);
+    jsonOpen = caps.submitLabel === undefined && asJson.some((key) => Object.hasOwn(given, key));
   } catch {
-    // The raw editor stays visible below and confirmRun surfaces the parse error.
+    jsonOpen = true;
   }
-  // ⚠ The qualifier describes the FIELDS ABOVE, so it follows `widgetRows` — not
-  // `varKeys`. D-222 Slice 0 split the two: a recipe whose variables are all
-  // defaulted primitives declares variables (`varKeys` non-empty) and renders NO
-  // invoke fields, so keying the copy on `varKeys` promised "the fields above" to
-  // a reader looking at an empty "Run with overrides" panel.
-  const jsonField = `
-        <label class="run-modal-copy" for="run-modal-config">Config JSON${
-          widgetRows.length > 0 ? ' (advanced — overrides the fields above)' : ''
-        }</label>
-        <textarea id="run-modal-config" ${RUN_MODAL_CONFIG_ATTR}>${e(state.config_text)}</textarea>`;
-  const configBody = widgetRows.length > 0
-    ? `
-        <div class="run-modal-fields">${widgetRows}</div>
-        <details class="run-modal-advanced" ${RUN_MODAL_ADVANCED_CONFIG_ATTR}${
-          hasConfigValues && caps.submitLabel === undefined ? ' open' : ''
-        }>
-          <summary>Advanced — raw config JSON</summary>
-          ${jsonField}
-        </details>`
-    : varKeys.length > 0
-      ? `
-        <details class="run-modal-advanced"${hasConfigValues ? ' open' : ''}>
-          <summary>Run with overrides</summary>
-          ${jsonField}
-        </details>`
-      : jsonField;
+  const hasField = (key: string): boolean => slotSettings.has(key) || asJson.includes(key)
+    || (Object.hasOwn(variables, key) && isInvocationVariable(variables[key]!));
 
   // Targeting guard (design § 8) — warn + disable Run until the target is
   // supplied. Context targets get dedicated inputs; config targets ride
@@ -298,27 +319,24 @@ const renderRunTab = (
         }
         return `
         <div class="run-modal-context-target">
-          <span class="run-modal-copy">Target — ${e(t.key)}</span>
+          <span class="run-modal-copy">${e(settingLabel(t.key, variables))}</span>
           <code>${e(value)}</code>
-          <span class="run-modal-meta">Prefilled in action context</span>
+          <span class="run-modal-meta">Filled in for you</span>
         </div>`;
       }
       return `
-        <label class="run-modal-copy" for="run-modal-target-${e(t.key)}">Target — ${e(t.key)}</label>
+        <label class="run-modal-copy" for="run-modal-target-${e(t.key)}">${e(settingLabel(t.key, variables))}</label>
         <input id="run-modal-target-${e(t.key)}" type="text"
           ${RUN_MODAL_TARGET_ATTR}="${e(t.key)}" data-target-key="${e(t.key)}"
           value="${e(state.target_values[t.key] ?? '')}"
           placeholder="The record's id (e.g. a deal id)" />`;
     })
     .join('');
-  const pageMissing = gate.assessment.missing.some((t) => t.kind === 'page');
   const targetWarning = gate.assessment.ok
     ? ''
     : `
         <div ${RUN_MODAL_TARGET_WARNING_ATTR} role="alert" class="run-modal-target-warning">
-          ${e(buildTargetRequiredMessage(recipe.recipe_id, gate.assessment.missing))}${
-            pageMissing ? ` ${e('You can also run it from Chat, and the AI will find the right one for you.')}` : ''
-          }
+          ${e(targetRequiredText(gate.assessment.missing, variables))}
         </div>`;
   const targetBody = targetRows.length > 0 || targetWarning.length > 0
     ? `${targetWarning}${targetRows.length > 0 ? `<div class="run-modal-fields">${targetRows}</div>` : ''}`
@@ -335,10 +353,35 @@ const renderRunTab = (
   const contextReview = contextJson === ''
     ? ''
     : `
-      <details class="run-modal-context-review"${caps.submitLabel === undefined ? ' open' : ''}>
-        <summary>Context JSON (prefilled)</summary>
+      <details class="run-modal-context-review">
+        <summary>What it was opened with, as JSON</summary>
         <pre ${RUN_MODAL_CONTEXT_ATTR}>${e(contextJson)}</pre>
       </details>`;
+  // A host with a button of its own ("Create WordPress draft") has shown the owner what it sends.
+  const alreadySet = caps.submitLabel !== undefined ? '' : renderAlreadySet({
+    ...Object.fromEntries(Object.entries(given).filter(([key]) => !hasField(key))),
+    ...Object.fromEntries(Object.entries(state.context_values).filter(([key]) => !contextTargets.some((t) => t.key === key))),
+  }, variables);
+  // Whoever writes the JSON needs the names of the settings that have no field, and what they are now (D-222 §2.3).
+  let shownValues: Record<string, unknown> = {};
+  try { shownValues = parseRunConfig(shownConfig); } catch { /* the JSON is being repaired */ }
+  const bare = Object.keys(variables).filter((key) => !hasField(key)).map((key) => {
+    const now = JSON.stringify(Object.hasOwn(shownValues, key) ? shownValues[key] : variables[key]) ?? '';
+    return `<code>${e(key)}</code> (now ${e(now.length > 40 ? `${now.slice(0, 40)}…` : now)})`;
+  });
+  const nothingToFill = widgetRows === '' && targetBody === '' && runChoices === '' && alreadySet === ''
+    ? '<p class="run-modal-meta">There is nothing to fill in.</p>'
+    : '';
+  const configBody = `
+        ${widgetRows === '' ? '' : `<div class="run-modal-fields">${widgetRows}</div>`}${nothingToFill}${alreadySet}
+        <details class="run-modal-advanced" ${RUN_MODAL_ADVANCED_CONFIG_ATTR}${jsonOpen ? ' open' : ''}>
+          <summary>Edit as JSON</summary>${bare.length === 0 ? '' : `
+          <p class="run-modal-meta">Settings that have no field here: ${bare.join(', ')}.</p>`}
+          <label class="run-modal-copy" for="run-modal-config">Settings of this run, as JSON${
+            widgetRows === '' ? '' : '. They win over the fields above.'
+          }</label>
+          <textarea id="run-modal-config" ${RUN_MODAL_CONFIG_ATTR}>${e(state.config_text)}</textarea>
+        </details>`;
 
   const runFacts = state.result === null
     ? null
@@ -349,15 +392,22 @@ const renderRunTab = (
   const failureReason = state.result !== null && resultStatus === 'Run returned errors'
     ? runFailureReason(state.result.errors)
     : null;
-  // D-321 P2 / C2 — what the failed step needed, read from this very result.
-  const resultStep = failureReason !== null && state.result_next_step?.result === state.result
+  // D-321 P2 / C2 — what the failed step needed, or items it went on past, read from this very result.
+  const resultStep = state.result !== null && state.result_next_step?.result === state.result
     ? state.result_next_step.step
     : null;
   // D-321 P2 — what to do about a refusal, while it is still the error shown.
   const nextStep = state.run_error !== null && state.run_next_step?.error === state.run_error
     ? state.run_next_step.step
     : null;
-  const result = state.run_error !== null
+  // Whom a run wrote to and what it found stand on the page behind: here is only the line that it ended (2026-12-24).
+  const wholeResult = caps.resultBehind === true && state.result !== null && state.result.awaiting_approval !== true
+    && state.result.run_terminated === undefined
+    ? `<div class="run-modal-next-links"><button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="whole-result">View result</button></div>`
+    : '';
+  // What the form still asks for is no result, since nothing ran: it stands beside Run, in view however long the form is.
+  const ask = state.run_error === state.run_ask ? state.run_error : null;
+  const result = ask !== null ? '' : state.run_error !== null
     ? `<div id="run-modal-result" ${RUN_MODAL_RESULT_ATTR} tabindex="-1" role="alert">${nextStep === null ? e(state.run_error) : renderNextStep(nextStep, state)}</div>`
     : state.result !== null
       ? `<div id="run-modal-result" ${RUN_MODAL_RESULT_ATTR} tabindex="-1" role="status" aria-live="polite" aria-atomic="true">
@@ -369,16 +419,19 @@ const renderRunTab = (
             ? ''
             : `<p class="run-modal-reason" ${RUN_MODAL_REASON_ATTR}>${e(failureReason)}</p>`}
           ${resultStep === null ? '' : `<div class="run-modal-next">${renderNextStep(resultStep, state)}</div>`}
+          ${wholeResult}
         </div>`
       : '';
   const outcome = state.run_error !== null ? 'Run error' : resultStatus;
-  const resultShortcut = !state.executing && outcome !== ''
-    ? `<div ${RUN_MODAL_RESULT_SHORTCUT_ATTR} hidden>
+  const resultShortcut = ask !== null
+    ? `<p ${RUN_MODAL_RESULT_SHORTCUT_ATTR} class="run-modal-ask" role="alert">${e(ask)}</p>`
+    : !state.executing && outcome !== ''
+      ? `<div ${RUN_MODAL_RESULT_SHORTCUT_ATTR} hidden>
         <span id="run-modal-outcome" class="run-modal-copy">${e(outcome)}</span>
         <button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="view-result"
           aria-controls="run-modal-result" aria-describedby="run-modal-outcome">View result</button>
       </div>`
-    : '';
+      : '';
   const beforeRunId = 'run-modal-before-run';
   const beforeRunNotice = state.before_run === null ? '' : `
       <div id="${beforeRunId}" class="run-modal-before" ${RUN_MODAL_BEFORE_RUN_ATTR} tabindex="-1" role="status">
@@ -428,7 +481,7 @@ const cadenceLine = (s: ServerSchedule): string =>
   s.mode === 'one_shot'
     ? `Once — ${e(
         typeof s.run_at === 'number'
-          ? new Date(s.run_at).toLocaleString()
+          ? formatClientDateTime(s.run_at)
           : 'time not set',
       )}`
     : readMonthlyWorkingDay(s.cron_expression.trim().split(/\s+/)) ? e(describeCron(s.cron_expression))
@@ -440,7 +493,7 @@ const scheduleActionName = (
 ): string => {
   const cadence = schedule.mode === 'one_shot'
     ? `Once — ${typeof schedule.run_at === 'number'
-      ? new Date(schedule.run_at).toLocaleString()
+      ? formatClientDateTime(schedule.run_at)
       : 'time not set'}`
     : describeCron(schedule.cron_expression);
   return e(`${action} schedule ${cadence} (${schedule.schedule_id})`);
@@ -504,7 +557,7 @@ const renderScheduleRow = (
   const zone = schedule.time_zone;
   const workingDay = schedule.mode !== 'one_shot' && readMonthlyWorkingDay(schedule.cron_expression.trim().split(/\s+/));
   const nextRun = (at: number): string => workingDay && zone
-    ? `${formatReminderWhen(at, zone, Date.now())} · ${zone}` : new Date(at).toLocaleString();
+    ? `${formatReminderWhen(at, zone, Date.now())} · ${zone}` : formatClientDateTime(at);
   return `
   <li class="run-modal-rule-row">
     <div>
@@ -699,7 +752,7 @@ const renderTriggerTab = (
     <div>
       <div>${fact !== null ? `on ${e(fact)}` : `when ${e(words!)}`}${t.enabled ? '' : ' — paused'}${t.origin === 'recipe' ? ' · from recipe' : ''}${dishOfRow(dishes, t.dish_id)}</div>
       <div class="run-modal-meta">${fact === null ? `<code>${e(t.pattern)}</code> · ` : ''}last fired ${
-        t.last_fired_at !== null ? e(new Date(t.last_fired_at).toLocaleString()) : 'never'
+        t.last_fired_at !== null ? e(formatClientDateTime(t.last_fired_at)) : 'never'
       }${t.last_error ? ` · ${e(t.last_error)}` : ''}</div>
     </div>
     <div class="run-modal-actions">
@@ -898,8 +951,8 @@ export const renderRunModal = (
       <section class="${RUN_MODAL_PANEL_CLASS}" role="dialog" aria-modal="true" aria-label="${caps.submitLabel === undefined ? 'Run a Recipe' : e(title)}" tabindex="-1">
         <header class="run-modal-header">
           <h2 class="run-modal-title">${e(title)}</h2>
-          <div class="run-modal-recipe-id" ${RUN_MODAL_IDENTITY_ATTR}
-            title="Recipe that will run">Target recipe: <code>${e(recipe.recipe_id)}</code> · Publisher: <code>${e(recipe.publisher_id)}</code></div>
+          <div class="run-modal-recipe-id" ${RUN_MODAL_IDENTITY_ATTR}>${e(recipeMaker(recipe.publisher_id))}
+            <details><summary>Technical details</summary>Recipe <code>${e(recipe.recipe_id)}</code> · Publisher <code>${e(recipe.publisher_id)}</code></details></div>
           <button type="button" class="run-modal-button run-modal-close"
             ${RUN_MODAL_ACTION_ATTR}="close"${commandPending
               ? ' aria-disabled="true"'

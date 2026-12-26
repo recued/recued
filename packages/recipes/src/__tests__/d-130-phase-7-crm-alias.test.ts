@@ -169,36 +169,16 @@ describe('D-130 P7 — error messages preserve the cross-vendor alias ref shape'
 });
 
 // ────────────────────────────────────────────────────────────────
-// `read_connection_*` permission hint
+// No recipe reads the alias
 // ────────────────────────────────────────────────────────────────
 
-describe('D-130 P7 — read_connection_* hint on cross-vendor alias reads', () => {
-  it('fires the hint with the dispatched canonical scope', () => {
-    const recipe = recipeWithRef(
-      '{{data.crm.deal.hubspot_deal_47291.enrichments.deal_health_score}}',
-    );
-    const result = validateRecipe(recipe);
-    expect(codes(result)).toContain('read_connection_permission_missing');
-    const messages = messagesFor(result, 'read_connection_permission_missing');
-    expect(messages.some((m) => m.includes("'connection.api.hubspot.deal'"))).toBe(true);
-  });
-
-  it('reports both vendor scopes when the recipe touches both via crm.*', () => {
-    const recipe = recipeWithRef(
-      '{{data.crm.deal.hubspot_deal_47291.enrichments.deal_health_score}} {{data.crm.deal.salesforce_opportunity_006A0000005XYZAB.enrichments.deal_health_score}}',
-    );
-    const result = validateRecipe(recipe);
-    const messages = messagesFor(result, 'read_connection_permission_missing');
-    expect(messages.some((m) => m.includes("'connection.api.hubspot.deal'"))).toBe(true);
-    expect(messages.some((m) => m.includes("'connection.api.salesforce.opportunity'"))).toBe(true);
-  });
-
-  it('suppresses the hint when the recipe declares any read_connection_* slug', () => {
-    const recipe = recipeWithRef(
-      '{{data.crm.deal.hubspot_deal_47291.enrichments.deal_health_score}}',
-      ['read_connection_my_hubspot'],
-    );
-    const result = validateRecipe(recipe);
+describe('D-130 P7 — a cross-vendor alias reads nothing, and no permission makes it', () => {
+  it('says so of each reference, naming it as written, whichever vendor it dispatches to', () => {
+    const refs = ['{{data.crm.deal.hubspot_deal_47291.enrichments.deal_health_score}}',
+      '{{data.crm.deal.salesforce_opportunity_006A0000005XYZAB.enrichments.deal_health_score}}'];
+    const result = validateRecipe(recipeWithRef(refs.join(' '), ['read_connection_my_hubspot']));
+    expect(messagesFor(result, 'reference_reads_nothing'))
+      .toEqual(refs.map((ref) => expect.stringContaining(`${ref} is always empty`)));
     expect(codes(result)).not.toContain('read_connection_permission_missing');
   });
 });

@@ -51,6 +51,7 @@
  *  Spec: D-149 § A.9 + § A.10 + § A.20.1-A.20.6. */
 
 import {
+  RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
   RpcError,
   buildShareCards,
   type Conn,
@@ -149,6 +150,8 @@ export interface ReceptionPageShellError {
 /** Result of `runLaunchWizard` — the § A.20.1 first-run flow's ordered
  *  substrate operations, executed. */
 export interface LaunchWizardRunResult {
+  /** Confirmed after an interrupted reply. No previously issued URL is available. */
+  readonly recovered?: ReadonlyArray<{ kind: ReceptionEndpointKind; endpoint_id: string }>;
   readonly cancelled?: boolean;
   /** True after the page write is acknowledged; false if stopped before it. */
   readonly page_upserted: boolean;
@@ -203,6 +206,8 @@ export interface ReceptionPageShellState {
   /** Last rpc failure — cleared at the start of every action; `null`
    *  after any success. */
   readonly last_error: ReceptionPageShellError | null;
+  /** Only page changes invalidate an open page review. Other endpoint events are unrelated. */
+  readonly pageChange?: number;
   /** True while one or more rpc round-trips are in flight. */
   readonly loading: boolean;
 }
@@ -374,7 +379,13 @@ export const createReceptionPageShell = (
    *  is never re-readable, so `openDetail` can only surface Share Cards
    *  when the renderer registered one via `setEndpointShare`. */
   const shareById = new Map<string, ShareCardsInput>();
-  const wizardProgress = new WeakMap<LaunchWizardDispatchPlan, { signature: string; page_upserted: boolean; created: Array<LaunchWizardRunResult['created'][number]> }>();
+  const wizardProgress = new WeakMap<LaunchWizardDispatchPlan, {
+    signature: string;
+    page_upserted: boolean;
+    created: Array<LaunchWizardRunResult['created'][number]>;
+    recovered: Array<{ kind: ReceptionEndpointKind; endpoint_id: string }>;
+    requests: string[];
+  }>();
   /** Last `loadAbuseInbox` options — replayed after a ban/unban so the
    *  refetched subview keeps the operator's window / threshold. */
   let lastAbuseOpts: { since?: number; limit?: number; cluster_threshold?: number } = {};
@@ -533,6 +544,9 @@ export const createReceptionPageShell = (
   const onEndpointChanged: BroadcastListener<'reception.endpoint_changed'> = (
     event,
   ): void => {
+    if (event.endpoint_id === RECEPTION_PAGE_SINGLETON_ENDPOINT_ID) {
+      setState({ pageChange: (state.pageChange ?? 0) + 1 });
+    }
     // The broadcast carries only `{ op, endpoint_id }` — no row — so the
     // spine has no single-row reducer: refetch the list + re-project.
     // When the changed endpoint's detail view is open, refresh it too —
@@ -554,6 +568,7 @@ export const createReceptionPageShell = (
   const onEmergencyDisabled: BroadcastListener<'reception.emergency_disabled'> = (
     _event,
   ): void => {
+    setState({ pageChange: (state.pageChange ?? 0) + 1 });
     // Carries `disabled_count` + `reason` — enough to apply optimistically
     // via the spine reducer. Flip the status override + reduce the current
     // page model for instant feedback, then refetch for the authoritative
@@ -798,8 +813,9 @@ export const createReceptionPageShell = (
     upsertReceptionPage: (dispatch) =>
       run(async () => {
         const { op, ...payload } = dispatch;
-        await deps.call(op, payload);
-        await refetchEndpoints();
+        await deps.call(op, payload, { replay: false });
+        // Once saved, a failed inventory refresh must not invite a second write.
+        await refetchEndpoints().catch(captureError);
       }),
 
     // ── Satellite: View-As-Visitor ────────────────────────────────
@@ -870,10 +886,15 @@ export const createReceptionPageShell = (
         if (progress && progress.signature !== signature)
           throw new Error('Setup has already started. Return to Endpoints to change these settings.');
         if (!progress) {
-          progress = { signature, page_upserted: false, created: [] };
+          const requests = plan.drafts.map(() => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            byte => byte.toString(16).padStart(2, '0')).join(''));
+          progress = { signature, page_upserted: false, created: [], recovered: [], requests };
           wizardProgress.set(plan, progress);
         }
-        const snapshot = (): LaunchWizardRunResult => ({ page_upserted: progress.page_upserted, created: [...progress.created] });
+        const snapshot = (): LaunchWizardRunResult => ({
+          page_upserted: progress.page_upserted, created: [...progress.created],
+          ...(progress.recovered.length ? { recovered: [...progress.recovered] } : {}),
+        });
         const stopped = () => options.shouldContinue?.() === false;
         const finish = async (cancelled: boolean): Promise<LaunchWizardRunResult> => {
           if (!disposed && progress.page_upserted) await refetchEndpoints().catch(captureError);
@@ -882,11 +903,13 @@ export const createReceptionPageShell = (
         if (stopped()) return finish(true);
         if (!progress.page_upserted) {
           const { op, ...payload } = plan.page_upsert;
-          await deps.call(op, payload);
+          await deps.call(op, payload, { replay: false });
           progress.page_upserted = true;
           options.onProgress?.(snapshot());
         }
-        for (const { draft, preview } of plan.drafts.slice(progress.created.length)) {
+        for (let i = progress.created.length + progress.recovered.length; i < plan.drafts.length; i++) {
+          const { draft, preview } = plan.drafts[i]!;
+          const requestId = progress.requests[i]!;
           if (stopped()) return finish(true);
           const previewResult = await runPreviewDraft(preview);
           if (stopped()) return finish(true);
@@ -895,8 +918,17 @@ export const createReceptionPageShell = (
             metadata: draft.metadata, preview_hash: previewResult.preview_hash,
             ...(draft.expires_at !== undefined ? { expires_at: draft.expires_at } : {}),
           });
-          const result = await deps.call(op, payload);
-          progress.created.push({ kind: draft.kind, result });
+          try {
+            const result = await deps.call(op, { ...payload, setup_request_id: requestId }, { replay: false });
+            progress.created.push({ kind: draft.kind, result });
+          } catch (err) {
+            // The first write succeeded but its one-shot reply was lost. A
+            // matching receipt completes this step without inventing a share.
+            if (!(err instanceof RpcError) || err.code !== 'reception_setup_link_exists'
+                || err.details?.setup_request_id !== requestId || typeof err.details.endpoint_id !== 'string'
+                || !err.details.endpoint_id) throw err;
+            progress.recovered.push({ kind: draft.kind, endpoint_id: err.details.endpoint_id });
+          }
           options.onProgress?.(snapshot());
         }
         return finish(stopped());

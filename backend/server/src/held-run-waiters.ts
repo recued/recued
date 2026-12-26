@@ -23,8 +23,8 @@
  *  and the wait goes on for the next one, within the same limit. */
 
 import type { ChatDispatchResult } from '@recued/contracts';
-import { HELD_WRITE_EXPIRED_MESSAGE } from './chat-held-writes.js';
-import { HELD_RESULT_REFUSED_DETAIL, heldResultOutcomeOf } from './chat-held-results.js';
+import { appChangeFailure } from './app-change-error.js';
+import { HELD_RESULT_EXPIRED_DETAIL, HELD_RESULT_REFUSED_DETAIL, heldResultOutcomeOf } from './chat-held-results.js';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
 import { wrapRecipeRunResult } from './chat-tool-handlers.js';
 import type { PreflightRunSettled } from './preflight-resumer.js';
@@ -166,8 +166,10 @@ export const settledHeldCallResult = (
   const run = held.run_id !== undefined ? { run_id: held.run_id } : {};
   const outcome = heldResultOutcomeOf(settled);
   if (outcome === 'refused') return { ok: false, reason: 'plan_cancelled', detail: HELD_RESULT_REFUSED_DETAIL, ...run };
-  if (outcome === 'expired') return { ok: false, reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE, ...run };
+  if (outcome === 'expired') return { ok: false, reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL, ...run };
   const result = settled.result;
+  const answer = appChangeFailure(result);
+  if (answer !== undefined) return { ...answer, ...run };
   if (isRecord(result) && typeof result.ok === 'boolean') {
     return { ...(result as unknown as ChatDispatchResult), ...run };
   }

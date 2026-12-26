@@ -27,7 +27,8 @@ export interface ManagedOAuthConsumers {
   resolve(provider: ManagedOAuthCollectionProvider, connectionName: string,
     expected?: unknown): Promise<ManagedOAuthCollectionTransport>;
   fetch(provider: ManagedOAuthCollectionProvider, binding: unknown): HttpFetcher;
-  assertUnreferenced(connectionName: string): void;
+  /** Refuses to remove, or to put another sign-in in the place of, a connection that a mailbox or calendar uses. */
+  assertUnreferenced(connectionName: string, change?: 'remove' | 'replace'): void;
 }
 
 export const managedOAuthFetcherFor = (consumers: ManagedOAuthConsumers | undefined,
@@ -115,12 +116,13 @@ export const createManagedOAuthConsumers = (deps: {
         } };
     },
     fetch: fetchFor,
-    assertUnreferenced(name) {
+    assertUnreferenced(name, change = 'remove') {
       const references = [...deps.instances.list('mail'), ...deps.instances.list('calendar')].filter(row => {
         return collectionOAuthSourceName(row.config) === name;
       });
-      if (references.length) throw new RpcError('conflict',
-        'This API connection is used by Mail or Calendar. Remove those accounts before removing the connection.');
+      if (references.length) throw new RpcError('conflict', change === 'remove'
+        ? 'This API connection is used by Mail or Calendar. Remove those accounts before removing the connection.'
+        : 'Mail or Calendar signs in through this connection, so another one cannot take its place. To change how it signs in, open it and choose Manage authentication.');
     },
   };
 };

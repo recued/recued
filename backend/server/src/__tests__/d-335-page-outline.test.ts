@@ -27,6 +27,32 @@ const URL_ = 'https://en.example.org/wiki/Ada';
 const lines = (html: string, url = URL_) => outlinePage(html, { url }).text.split('\n');
 
 describe('native evidence in browser reads', () => {
+  it('keeps a bounded quantity readable after a left cut and in the complete block', () => {
+    const form = '<label>Quantity <input ref="e2" name="qty" type="number" min="1" max="12" value="1"></label>'
+      + '<button ref="e3">Save</button>';
+    const html = '<div>' + 'a'.repeat(47) + ' ' + form + ' ' + 'z'.repeat(30) + '</div>';
+    const page = outlinePage(html, { lineChars: 100 });
+    expect(page.text).toContain('…= 1 (min=1 max=12)](e2)');
+    expect(page.blocks.get('b1')).toContain('qty = 1 (min=1 max=12)](e2)');
+    expect(findControl(page.controls, 'Quantity')).toMatchObject({ ref: 'e2' });
+    expect(page.controls).toEqual(outlinePage(html).controls);
+  });
+
+  it('only unquotes canonical whole numbers inside small native bounds with unit steps', () => {
+    const field = (value: string, attrs: string) =>
+      outlinePage(`<input ref="e1" type="number" name="qty" value="${value}" ${attrs}>`).text;
+    const limits = 'min="0" max="99"';
+    expect(field('0', limits)).toContain('qty = 0 (min=0 max=99)');
+    expect(field('99', limits + ' step="1" disabled')).toContain('qty = 99 disabled (min=0 max=99 step=1)');
+    for (const value of ['01', '1.5', '-1', '1e1', '100']) {
+      expect(field(value, limits)).toContain(`qty = "${value}"`);
+    }
+    for (const attrs of ['min="0"', 'min="0" max="100"', 'min="1" max="1"', 'min="2" max="5"',
+      limits + ' step="2"', limits + ' step="any"', limits + ' role="slider"', limits + ' autocomplete="one-time-code"']) {
+      expect(field('1', attrs), attrs).toContain('qty = "1"');
+    }
+  });
+
   it('preserves bounded instructions that precede a multiline field in its named region', () => {
     const instructions = 'Enter an object with sections and totals. Keep the entered cell values as displayed and use the listed column order.';
     const additional = 'Copy each account label from the source. Preserve leading zeroes in the reference and leave an unavailable total empty.';

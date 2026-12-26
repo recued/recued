@@ -1,4 +1,5 @@
 import {expect,test,type Page} from '@playwright/test';
+import { accountBack, accountCards, accountTab, openCustomerAccount } from './customer-work-driver.js';
 import {installFinancePage,goFinance,financeState,holdFinance,releaseFinance,accountRoot,accountAction,openAccountPayments,prepareFinanceAction,fillAccountSave} from './helpers/accounts-money-workspace.js';
 test.beforeEach(async({page})=>installFinancePage(page));
 const writes={
@@ -47,10 +48,82 @@ for (const profile of [
   test.describe(profile.name, () => {
     test.use({ viewport: { width: profile.width, height: 620 }, hasTouch: profile.hasTouch, isMobile: profile.hasTouch });
 
+    test('keeps paging in reach and restores the second page with either Back action', async ({ page }) => {
+      await goFinance(page, '#reception/accounts', 'paged_accounts=1');
+      const cards = accountCards(page);
+      const pane = page.locator('[data-recued-webclient-content]');
+      await expect(cards).toHaveCount(25);
+      const older = page.getByRole('button', { name: 'More accounts', exact: true });
+      await expect(older).toBeInViewport({ ratio: 1 });
+      await older.click();
+      await expect(cards).toHaveCount(8);
+      await expect(cards.first().getByRole('link')).toBeFocused();
+
+      const account = page.getByRole('link', { name: 'Customer 7', exact: true });
+      for (const viaBrowser of [false, true]) {
+        await account.scrollIntoViewIfNeeded();
+        const position = await pane.evaluate(node => node.scrollTop);
+        await account.click();
+        await expect(accountTab(page, 'Work')).toHaveAttribute('aria-selected', 'true');
+        await expect(page.getByRole('heading', { name: 'Customer 7', level: 2, exact: true })).toBeFocused();
+        if (profile.hasTouch) await expect(cards.first()).toBeHidden();
+        else await expect(cards.first()).toBeVisible();
+        if (viaBrowser) await page.goBack();
+        else await accountBack(page).click();
+        await expect(account).toBeFocused();
+        await expect(cards).toHaveCount(8);
+        await expect.poll(() => pane.evaluate(node => node.scrollTop)).toBe(position);
+      }
+      expect((await financeState(page)).calls.filter(call => call.method === 'reception.accounts.list').map(call => call.args.cursor))
+        .toEqual([undefined, 'accounts-page-two']);
+    });
+
+    if (!profile.hasTouch) test('restores the directory page when a selected account was reloaded', async ({ page }) => {
+      await goFinance(page, '#reception/accounts', 'paged_accounts=1');
+      await page.getByRole('button', { name: 'More accounts', exact: true }).click();
+      const row = page.getByRole('link', { name: 'Customer 7', exact: true });
+      const pane = page.locator('[data-recued-webclient-content]');
+      await row.scrollIntoViewIfNeeded();
+      const position = await pane.evaluate(node => node.scrollTop);
+      await row.click();
+      await expect(accountTab(page, 'Work')).toHaveAttribute('aria-selected', 'true');
+      await page.reload();
+      await expect(accountTab(page, 'Work')).toHaveAttribute('aria-selected', 'true');
+      await expect(accountCards(page)).toHaveCount(8);
+      await accountBack(page).click();
+      await expect(row).toBeFocused();
+      await expect.poll(() => pane.evaluate(node => node.scrollTop)).toBe(position);
+    });
+
+    test('keeps a payment draft across account tabs and guards the return to the directory', async ({ page }) => {
+      await goFinance(page);
+      await openCustomerAccount(page);
+      await accountTab(page, 'Payments').click();
+      const payment = page.getByRole('form', { name: 'Record customer account payment', exact: true });
+      await payment.getByLabel('Amount received', { exact: true }).fill('10.0000');
+      await payment.getByLabel('Payment reference', { exact: true }).fill('Keep this deposit');
+      const allocation = payment.locator('[data-account-payment-invoice]').first();
+      await allocation.fill('10.0000');
+      await accountTab(page, 'Payments').press('End');
+      await expect(accountTab(page, 'Statement')).toBeFocused();
+      await expect(page.getByRole('button', { name: 'Download account statement', exact: true })).toBeEnabled();
+      await expect(payment).toBeHidden();
+      await accountTab(page, 'Statement').press('ArrowLeft');
+      await expect(accountTab(page, 'Payments')).toBeFocused();
+      await expect(payment.getByLabel('Payment reference', { exact: true })).toHaveValue('Keep this deposit');
+      await expect(allocation).toHaveValue('10.0000');
+      await accountBack(page).click();
+      await expect(page.getByText('Save or discard account edits, and close the follow-up, payment or email before changing accounts.', { exact: true })).toBeVisible();
+      await payment.getByRole('button', { name: 'Discard account payment', exact: true }).click();
+      await accountBack(page).click();
+      await expect(page.getByRole('link', { name: 'Morgan Studio', exact: true })).toBeFocused();
+      expect((await financeState(page)).calls.filter(call => call.method === 'reception.accounts.payment.history')).toHaveLength(1);
+    });
+
     test('opens the eight-invoice comparison with Review in reach and preserves the draft on Back', async ({ page }) => {
       await goFinance(page, '#reception/accounts', 'correction_comparison=1');
       const payments = await openAccountPayments(page);
-      await payments.getByRole('button', { name: 'Correct account payment account-payment-1', exact: true }).click();
+      await payments.getByRole('button', { name: /^Correct account payment £/ }).click();
       const editor = payments.getByRole('region', { name: 'Account payment correction', exact: true });
       const edit = editor.getByRole('form', { name: 'Correct customer account payment' });
       const prepare = edit.getByRole('button', { name: 'Preview account payment correction', exact: true });
@@ -59,7 +132,7 @@ for (const profile of [
       const first = edit.getByLabel('INV-1 · Correct allocation', { exact: true });
       const second = edit.getByLabel('INV-2 · Correct allocation', { exact: true });
       const reason = edit.getByLabel('Reason for account payment correction', { exact: true });
-      await expect(first).toHaveAccessibleDescription('Allocated 20.0000 GBP · Outstanding 100.0000');
+      await expect(first).toHaveAccessibleDescription('Allocated £20.00 · Outstanding £100.00');
       await total.fill('130.0000');
       await first.fill('10.0000');
       await second.fill('0');
@@ -69,9 +142,9 @@ for (const profile of [
       const review = editor.getByRole('region', { name: 'Payment correction review' });
       await expect(review.getByRole('heading', { name: 'Review payment correction' })).toBeFocused();
       await expect(review.getByRole('button', { name: 'Review account payment correction', exact: true })).toBeInViewport({ ratio: 0.98 });
-      await expect(review.getByText('160.0000 GBP', { exact: true })).toBeVisible();
-      await expect(review.getByText('130.0000 GBP', { exact: true })).toBeVisible();
-      await expect(review.getByRole('listitem').filter({ hasText: 'INV-1' })).toContainText('100.0000 → 110.0000 GBP');
+      await expect(review.getByText('£160.00', { exact: true })).toBeVisible();
+      await expect(review.getByText('£130.00', { exact: true })).toBeVisible();
+      await expect(review.getByRole('listitem').filter({ hasText: 'INV-1' })).toContainText('£100.00 → £110.00');
       await expect(review.getByRole('listitem').filter({ hasText: 'INV-2' })).toContainText('Removed');
       await expect(review.getByText('Unchanged invoices (6)', { exact: true })).toBeVisible();
       await expect(review.getByText('INV-8', { exact: true })).toBeHidden();

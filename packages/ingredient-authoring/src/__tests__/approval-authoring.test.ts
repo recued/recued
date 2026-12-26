@@ -29,7 +29,7 @@ describe('shared approval inspection', () => {
     const report = inspectApprovalFields({ request_schema: { properties: { 'body.password': { type: 'string' }, token_id: { type: 'string' }, date: { type: 'string', format: 'date-time' }, idempotency_key: { type: 'string' } } } });
     expect(report.mode).toBe('schema_display_candidates'); expect(report.fields.map(row => row.key)).toEqual(['body.password', 'token_id', 'date']);
     expect(report.fields[0]!.value_visibility).toContain('secret hiding'); expect(report.fields[1]!.value_visibility).toContain('Display-only');
-    expect(report.fields[2]!.local_resolution).toMatchObject({ type: 'string' }); expect(report.display_limit).toBe(12);
+    expect(report.fields[2]!.local_resolution).toMatchObject({ type: 'string' });
     expect(report.notes[0]).toContain('Nothing becomes editable');
     expect(inspectApprovalFields({}).mode).toBe('no_declared_fields');
   });

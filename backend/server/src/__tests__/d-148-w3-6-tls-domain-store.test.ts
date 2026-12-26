@@ -6,7 +6,7 @@
  *       NOT plaintext PEM, when a key provider is wired through
  *    3. AAD binding: a row whose private_key_encrypted blob is moved
  *       to a different domain row fails to decrypt
- *    4. Vault-locked: warmCache returns { locked: true } when getKey
+ *    4. Vault-locked: prepare() leaves lookup empty when getKey
  *       returns null; lookup returns null until cache warms
  *    5. Validation: SAN mismatch / expired / chain invalid map to
  *       structured TlsDomainUploadValidationError issues
@@ -43,6 +43,8 @@ import {
   ensureTlsDomainSchema,
   TlsDomainUploadValidationError,
   TLS_DOMAIN_TABLES,
+  decodePrivateKeyFromStorage,
+  TlsDomainVaultLockedError,
 } from '../tls/domain-store.js';
 import {
   createNodeTlsMetadataReader,
@@ -311,7 +313,7 @@ describe('W3.6 — TLSDomainStore CRUD', () => {
     ensureTlsDomainSchema(db);
   });
 
-  it('upload + lookup round-trip after warmCache', async () => {
+  it('upload + lookup round-trip', async () => {
     const store = createSqliteTlsDomainStore({
       db,
       verifiers: buildStubVerifiers(),
@@ -472,25 +474,21 @@ describe('W3.6 — AEAD-at-rest discipline', () => {
     db.prepare(`UPDATE tls_domains SET private_key_encrypted = ? WHERE domain = ?`)
       .run(rowA.private_key_encrypted, 'b.example');
 
-    // Build a fresh store (cold cache) to force a decrypt round-trip
-    // on warm.
+    // Build a fresh store, as after a restart, to force a decrypt round-trip.
     const fresh = createSqliteTlsDomainStore({
       db,
       verifiers: buildStubVerifiers(),
       getKey: STUB_KEY_PROVIDER,
     });
-    const result = await fresh.warmCache();
-    // A still warms (its blob is still bound to its own domain);
-    // B's swapped blob fails AAD verification + drops out of the
-    // cache.
-    expect(result.warmed).toBe(1); // only A
-    expect(result.locked).toBe(false);
+    await fresh.prepare('a.example');
+    await fresh.prepare('b.example');
+    // A's key opens (its blob is still bound to its own domain); B's
+    // swapped blob fails AAD verification, so B is not found.
     expect(fresh.lookup('a.example')).not.toBeNull();
     expect(fresh.lookup('b.example')).toBeNull();
   });
 
-  it('warmCache returns { locked: true } when getKey returns null + lookup returns null until warm', async () => {
-    const lockedKeyProvider = () => null;
+  it('finds a certificate from before the start once it was prepared, and not while the vault is locked', async () => {
     const store = createSqliteTlsDomainStore({
       db,
       verifiers: buildStubVerifiers(),
@@ -502,18 +500,53 @@ describe('W3.6 — AEAD-at-rest discipline', () => {
       private_key_pem: '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
       source: 'byo_upload',
     });
-    // Now build a fresh store with a LOCKED key provider — cold cache
-    // + cannot decrypt → warmCache reports locked.
+    // The same rows after a restart, with the vault still locked.
+    let locked = true;
     const fresh = createSqliteTlsDomainStore({
       db,
       verifiers: buildStubVerifiers(),
-      getKey: lockedKeyProvider,
+      getKey: () => (locked ? null : STUB_KEY_PROVIDER()),
     });
-    const result = await fresh.warmCache();
-    expect(result.locked).toBe(true);
-    expect(result.warmed).toBe(0);
-    // Lookup returns null (cold cache + no decryption).
+    await fresh.prepare('locked.example');
     expect(fresh.lookup('locked.example')).toBeNull();
+    // Unlocked later: the next one who asks gets it, however it is spelled.
+    locked = false;
+    await fresh.prepare('Locked.Example');
+    expect(fresh.lookup('locked.example')?.private_key_pem).toContain('\nK\n');
+    // A domain it does not hold is no error.
+    await expect(fresh.prepare('unknown.example')).resolves.toBeUndefined();
+    expect(fresh.lookup('unknown.example')).toBeNull();
+  });
+
+  it('keeps the newer certificate when one arrives, or is removed, while the old key is being opened', async () => {
+    const own = (key: string) => ({
+      domain: 'race.example',
+      cert_pem: stubCertFor('race.example', key),
+      private_key_pem: `-----BEGIN PRIVATE KEY-----\n${key}\n-----END PRIVATE KEY-----`,
+      source: 'byo_upload' as const,
+    });
+    const open = () => createSqliteTlsDomainStore({ db, verifiers: buildStubVerifiers(), getKey: STUB_KEY_PROVIDER });
+    await open().upload(own('OLD'));
+
+    const renewed = open();
+    await Promise.all([renewed.prepare('race.example'), renewed.upload(own('NEW'))]);
+    expect(renewed.lookup('race.example')).toMatchObject({
+      cert_pem: own('NEW').cert_pem, private_key_pem: own('NEW').private_key_pem,
+    });
+
+    // Renewed by another process on the same database: the key read before is
+    // not put beside the certificate that is there now.
+    const other = open();
+    const reading = other.prepare('race.example');
+    db.prepare(`UPDATE tls_domains SET private_key_encrypted = 'changed' WHERE domain = 'race.example'`).run();
+    await reading;
+    expect(other.lookup('race.example')).toBeNull();
+
+    const removed = open();
+    await removed.upload(own('NEW'));
+    const last = open();
+    await Promise.all([last.prepare('race.example'), last.remove('race.example')]);
+    expect(last.lookup('race.example')).toBeNull();
   });
 });
 
@@ -1028,8 +1061,7 @@ describe('W3.6 — TlsDomainVaultLockedError', () => {
     const db = new Database(':memory:');
     ensureTlsDomainSchema(db);
     // Upload with a real key provider (so the row's blob is real
-    // ciphertext), then build a fresh store with a locked provider +
-    // call warmCache.
+    // ciphertext), then read it back with a locked provider.
     const store = createSqliteTlsDomainStore({
       db,
       verifiers: buildStubVerifiers(),
@@ -1041,14 +1073,11 @@ describe('W3.6 — TlsDomainVaultLockedError', () => {
       private_key_pem: '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
       source: 'byo_upload',
     });
-    const fresh = createSqliteTlsDomainStore({
-      db,
-      verifiers: buildStubVerifiers(),
-      getKey: () => null,
-    });
-    const result = await fresh.warmCache();
-    expect(result.locked).toBe(true);
-    expect(result.warmed).toBe(0);
+    const { private_key_encrypted } = db
+      .prepare(`SELECT private_key_encrypted FROM tls_domains WHERE domain = 'vault.example'`)
+      .get() as { private_key_encrypted: string };
+    await expect(decodePrivateKeyFromStorage(private_key_encrypted, 'vault.example', () => null))
+      .rejects.toBeInstanceOf(TlsDomainVaultLockedError);
   });
 });
 

@@ -14,7 +14,11 @@
  *  ⚠ A HOLD IS RECORDED BEFORE ITS ANCHOR, as a peer question's delivery plan is staged before its own: the ask is
  *  durable state, not delivery, and an anchor without it would be a hold nobody can answer. One whose anchor never
  *  lands is cancelled; one left pending past its time is expired by the sweep, which continues its run so the gate
- *  refuses the action, saying so. */
+ *  refuses the action, saying so.
+ *
+ *  ⛔ A QUESTION IS NO SILENCE (the owner, 2026-12-25). A colleague who wrote back "Why 400? The contract says 350." was
+ *  refused a day later as "got no answer". Once one of the people named wrote back something other than an answer
+ *  (`wrote_back_at`), a hold's ask has no time limit: one of them answers, or the owner stops waiting. */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
@@ -32,8 +36,19 @@ export const personWaitOf = (ask: OwnerCheckPersonAsk): OwnerCheckPersonWait => 
   expires_at: ask.expires_at, delivered: ask.delivered,
   ...(ask.delivery_error !== undefined ? { delivery_error: ask.delivery_error } : {}),
   ...(ask.unread_reply !== undefined ? { unread_reply: ask.unread_reply } : {}),
+  ...(ask.wrote_back_at !== undefined ? { wrote_back_at: ask.wrote_back_at } : {}),
   ...(ask.reminded_at !== undefined ? { reminded_at: ask.reminded_at } : {}),
 });
+
+/** Until when an ask waits for a reply; undefined once one of its people wrote back, as it has no time limit then. */
+export const personAskWaitsUntil = (ask: Pick<OwnerCheckPersonAsk, 'expires_at' | 'wrote_back_at'>): number | undefined =>
+  (ask.wrote_back_at === undefined ? ask.expires_at : undefined);
+
+/** Whether an ask nobody answered is past its time. */
+const lapsed = (ask: Pick<OwnerCheckPersonAsk, 'expires_at' | 'wrote_back_at'>, at: number): boolean => {
+  const until = personAskWaitsUntil(ask);
+  return until !== undefined && at >= until;
+};
 const HOUR_MS = 3_600_000;
 
 /** `withdrawn` (part 5c-3): the owner stopped waiting, so its run, once continued, is refused. */
@@ -72,6 +87,8 @@ export interface OwnerCheckPersonAsk {
   readonly definition_hash?: string;
   /** Their latest reply that named no answer, while the ask is open (`noteUnreadReply`). */
   readonly unread_reply?: OwnerCheckPersonUnreadReply;
+  /** When one of them first wrote back something other than an answer: a hold's ask has no time limit since. */
+  readonly wrote_back_at?: number;
   /** D-410 ruling 22, slice 1c — when the owner last reminded them (`noteReminder`). */
   readonly reminded_at?: number;
   /** D-410 ruling 23, step 23f — each address's email's Message-ID, so what follows to them goes in its thread. */
@@ -151,8 +168,11 @@ export interface OwnerCheckPersonAskStore {
   /** Why emailing it failed, kept for the next try and for the owner. */
   markDeliveryFailed(ask_id: string, error: string): void;
   /** A proven reply that named no answer, kept (the latest only) while the ask is open, for the owner to see; its text
-   *  bounded. False when the ask is not open: a reply after the answer or the lapse changes nothing. */
-  noteUnreadReply(ask_id: string, reply: OwnerCheckPersonUnreadReply): boolean;
+   *  bounded. A hold's ask has no time limit from then on (`wrote_back_at`); a practice's keeps its own, as it holds
+   *  nothing. ⛔ An `automatic` one (out of office) is nobody's word: it leaves the time limit, and never takes the place
+   *  of what they wrote. False when nothing was kept: the ask is not open (a reply after the answer or the lapse changes
+   *  nothing), or an automatic one came after their own. */
+  noteUnreadReply(ask_id: string, reply: OwnerCheckPersonUnreadReply, opts?: { readonly automatic?: boolean }): boolean;
   /** D-410 ruling 22, slice 1c — note the owner's reminder of a hold's open ask, before its emails go, so two cannot go
    *  at once: not before `after_ms` since its first email or the last reminder, and only once it reached someone. */
   noteReminder(ask_id: string, after_ms: number): OwnerCheckPersonReminderNote;
@@ -170,7 +190,7 @@ interface Row {
   asked_at: number; expires_at: number; state: string; answered_by: string | null; answered_at: number | null;
   details_json: string | null; delivered_json: string | null; delivery_error: string | null;
   kind: string | null; test_round: string | null; definition_hash: string | null;
-  unread_reply_json: string | null; reminded_at?: number | null;
+  unread_reply_json: string | null; wrote_back_at?: number | null; reminded_at?: number | null;
   sent_ids_json?: string | null; replaced_by?: string | null; replaces_at?: number | null;
   replaced_replied_json?: string | null;
 }
@@ -232,6 +252,7 @@ const askOf = (row: Row): OwnerCheckPersonAsk => ({
   ...(typeof row.test_round === 'string' ? { test_round: row.test_round } : {}),
   ...(typeof row.definition_hash === 'string' ? { definition_hash: row.definition_hash } : {}),
   ...unreadReplyOf(row.unread_reply_json),
+  ...(typeof row.wrote_back_at === 'number' ? { wrote_back_at: row.wrote_back_at } : {}),
   ...(typeof row.reminded_at === 'number' ? { reminded_at: row.reminded_at } : {}),
   ...sentIdsOf(row.sent_ids_json),
   ...(typeof row.replaced_by === 'string' ? { replaced_by: row.replaced_by } : {}),
@@ -270,6 +291,7 @@ export const createOwnerCheckPersonAskStore = (
     test_round TEXT,
     definition_hash TEXT,
     unread_reply_json TEXT,
+    wrote_back_at INTEGER,
     reminded_at INTEGER,
     sent_ids_json TEXT,
     replaced_by TEXT,
@@ -291,6 +313,8 @@ export const createOwnerCheckPersonAskStore = (
   if (!columns.has('definition_hash')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN definition_hash TEXT`);
   // 2026-12-05: a reply that named no answer.
   if (!columns.has('unread_reply_json')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN unread_reply_json TEXT`);
+  // 2026-12-25: when they first wrote back. An ask open at the update keeps the time limit it was asked with.
+  if (!columns.has('wrote_back_at')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN wrote_back_at INTEGER`);
   // D-410 ruling 22, slice 1c: the owner's reminder.
   if (!columns.has('reminded_at')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN reminded_at INTEGER`);
   // D-410 ruling 23, step 23f: the thread each email began, and the replacement either way.
@@ -299,6 +323,8 @@ export const createOwnerCheckPersonAskStore = (
   if (!columns.has('replaces_at')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN replaces_at INTEGER`);
   if (!columns.has('replaced_replied_json')) db.exec(`ALTER TABLE ${TABLE} ADD COLUMN replaced_replied_json TEXT`);
   db.exec(`CREATE INDEX IF NOT EXISTS ${TABLE}_test ON ${TABLE} (ingredient_id, operation_id, check_id, kind, asked_at)`);
+  // An open ask with time left, or with none to run out (`lapsed`, in SQL).
+  const IN_TIME = '(wrote_back_at IS NOT NULL OR expires_at > ?)';
   // A hold's ask only: a test ask (part 5c-3) holds no run, and the gate's question never reads one.
   const newest = db.prepare(`SELECT * FROM ${TABLE} WHERE ingredient_id = ? AND operation_id = ? AND connection_name = ?
     AND check_id = ? AND action = ? AND kind = 'hold' ORDER BY asked_at DESC, rowid DESC LIMIT 1`);
@@ -309,6 +335,7 @@ export const createOwnerCheckPersonAskStore = (
     VALUES (@ask_id, @ingredient_id, @operation_id, @connection_name, @check_id, @action, @name, @from_json,
     @counterparty_json, @run_id, @gated_step_id, @checkpoint_id, @asked_at, @expires_at, 'pending', @details_json,
     @replaces_at)`);
+  // ⛔ By the ask's first time limit, whatever was written back: an address no email reaches is not tried for ever.
   const undelivered = db.prepare(`SELECT * FROM ${TABLE} WHERE state = 'pending' AND asked_at <= ? AND expires_at > ?
     ORDER BY asked_at LIMIT 100`);
   const delivered = db.prepare(`UPDATE ${TABLE} SET delivered_json = ?, sent_ids_json = ?, delivery_error = NULL
@@ -324,7 +351,11 @@ export const createOwnerCheckPersonAskStore = (
   const roundRows = db.prepare(`SELECT * FROM ${TABLE} WHERE test_round = ? AND ingredient_id = ? AND operation_id = ?
     AND check_id = ? AND kind = 'test' ORDER BY rowid`);
   const deliveryFailed = db.prepare(`UPDATE ${TABLE} SET delivery_error = ? WHERE ask_id = ?`);
-  const unreadReply = db.prepare(`UPDATE ${TABLE} SET unread_reply_json = ? WHERE ask_id = ? AND state = 'pending'`);
+  const unreadReply = db.prepare(`UPDATE ${TABLE} SET unread_reply_json = ?,
+    wrote_back_at = CASE WHEN kind = 'hold' THEN COALESCE(wrote_back_at, ?) END
+    WHERE ask_id = ? AND state = 'pending' AND ${IN_TIME}`);
+  const automaticReply = db.prepare(`UPDATE ${TABLE} SET unread_reply_json = ? WHERE ask_id = ? AND state = 'pending'
+    AND wrote_back_at IS NULL AND expires_at > ?`);
   const remindAt = db.prepare(`UPDATE ${TABLE} SET reminded_at = ? WHERE ask_id = ? AND state = 'pending' AND kind = 'hold'`);
   const unremind = db.prepare(`UPDATE ${TABLE} SET reminded_at = ? WHERE ask_id = ? AND reminded_at = ?`);
   const repoint = db.prepare(`UPDATE ${TABLE} SET run_id = ?, gated_step_id = ?, checkpoint_id = ?
@@ -332,7 +363,7 @@ export const createOwnerCheckPersonAskStore = (
   const settle = db.prepare(`UPDATE ${TABLE} SET state = ?, answered_by = ?, answered_at = ?, closed_at = ?
     WHERE ask_id = ? AND state = 'pending'`);
   const expire = db.prepare(`UPDATE ${TABLE} SET state = 'expired', closed_at = ? WHERE ask_id = ? AND state = 'pending'`);
-  const due = db.prepare(`SELECT * FROM ${TABLE} WHERE state = 'pending' AND expires_at <= ? ORDER BY expires_at`);
+  const due = db.prepare(`SELECT * FROM ${TABLE} WHERE state = 'pending' AND NOT ${IN_TIME} ORDER BY expires_at`);
   const cancel = db.prepare(`UPDATE ${TABLE} SET state = 'cancelled', closed_at = ?, continuation_claimed = 1
     WHERE checkpoint_id = ? AND state = 'pending' AND kind = 'hold'`);
   const openOfCheckpoint = db.prepare(`SELECT ask_id FROM ${TABLE} WHERE checkpoint_id = ? AND state = 'pending'
@@ -351,10 +382,10 @@ export const createOwnerCheckPersonAskStore = (
   // Part 5c-3 — only a hold's ask, and only while it waits: a test ask holds no run, and an answered one waits for nothing.
   const withdrawOpen = db.prepare(`UPDATE ${TABLE} SET state = 'withdrawn', closed_at = ? WHERE ask_id = ?
     AND state = 'pending' AND kind = 'hold'`);
-  const openHolds = db.prepare(`SELECT * FROM ${TABLE} WHERE kind = 'hold' AND state = 'pending' AND expires_at > ?
+  const openHolds = db.prepare(`SELECT * FROM ${TABLE} WHERE kind = 'hold' AND state = 'pending' AND ${IN_TIME}
     ORDER BY asked_at, rowid LIMIT 200`);
   const openHoldOfRun = db.prepare(`SELECT * FROM ${TABLE} WHERE kind = 'hold' AND state = 'pending' AND run_id = ?
-    AND expires_at > ? ORDER BY asked_at DESC, rowid DESC LIMIT 1`);
+    AND ${IN_TIME} ORDER BY asked_at DESC, rowid DESC LIMIT 1`);
 
   const read = (ask_id: string): OwnerCheckPersonAsk | undefined => {
     const row = byId.get(ask_id) as Row | undefined;
@@ -365,7 +396,7 @@ export const createOwnerCheckPersonAskStore = (
     const at = now();
     const open = newest.get(input.ingredient_id, input.operation_id, input.connection_name, input.check_id,
       input.action) as Row | undefined;
-    if (open !== undefined && open.state === 'pending' && open.expires_at > at) {
+    if (open !== undefined && open.state === 'pending' && !lapsed(askOf(open), at)) {
       repoint.run(input.run_id, input.gated_step_id, input.checkpoint_id, open.ask_id);
       return read(open.ask_id)!;
     }
@@ -388,7 +419,7 @@ export const createOwnerCheckPersonAskStore = (
     const ask = askOf(row);
     if (ask.state !== 'pending') return { kind: 'closed', ask };
     const at = now();
-    if (at >= ask.expires_at) {
+    if (lapsed(ask, at)) {
       expire.run(at, ask.ask_id);
       return { kind: 'closed', ask: read(ask.ask_id)! };
     }
@@ -408,7 +439,7 @@ export const createOwnerCheckPersonAskStore = (
       if (row === undefined) return { state: 'none' };
       const ask = askOf(row);
       switch (ask.state) {
-        case 'pending': return now() >= ask.expires_at ? { state: 'expired', ask_id: ask.ask_id } : { state: 'pending', ask_id: ask.ask_id };
+        case 'pending': return lapsed(ask, now()) ? { state: 'expired', ask_id: ask.ask_id } : { state: 'pending', ask_id: ask.ask_id };
         case 'yes': return { state: 'yes', ask_id: ask.ask_id, by: ask.answered_by ?? '' };
         case 'no': return { state: 'no', ask_id: ask.ask_id, by: ask.answered_by ?? '' };
         case 'expired': return { state: 'expired', ask_id: ask.ask_id };
@@ -473,16 +504,22 @@ export const createOwnerCheckPersonAskStore = (
     noteReminder: (ask_id, after_ms) => db.transaction((): OwnerCheckPersonReminderNote => {
       const at = now();
       const ask = read(ask_id);
-      if (ask === undefined || ask.kind !== 'hold' || ask.state !== 'pending' || ask.expires_at <= at) return { kind: 'not_open' };
+      if (ask === undefined || ask.kind !== 'hold' || ask.state !== 'pending' || lapsed(ask, at)) return { kind: 'not_open' };
       if (ask.delivered.length === 0) return { kind: 'not_emailed' };
       const last = ask.reminded_at ?? ask.asked_at;
-      if (at < last + after_ms) return { kind: 'too_soon', next_at: last + after_ms };
+      // The hour keeps the owner from nagging them. They wrote since (2026-12-25): this goes on with them, at once.
+      const wroteSince = ask.wrote_back_at !== undefined && (ask.unread_reply?.at ?? 0) > last;
+      if (!wroteSince && at < last + after_ms) return { kind: 'too_soon', next_at: last + after_ms };
       remindAt.run(at, ask_id);
       return { kind: 'noted', ask: read(ask_id)!, at, ...(ask.reminded_at !== undefined ? { previous: ask.reminded_at } : {}) };
     })(),
     undoReminder: (ask_id, noted_at, previous) => { unremind.run(previous ?? null, ask_id, noted_at); },
-    noteUnreadReply: (ask_id, reply) => unreadReply.run(JSON.stringify({ by: reply.by, at: reply.at,
-      text: reply.text.length > UNREAD_REPLY_MAX ? `${reply.text.slice(0, UNREAD_REPLY_MAX - 1)}…` : reply.text }), ask_id).changes === 1,
+    noteUnreadReply: (ask_id, reply, noted) => {
+      const kept = JSON.stringify({ by: reply.by, at: reply.at,
+        text: reply.text.length > UNREAD_REPLY_MAX ? `${reply.text.slice(0, UNREAD_REPLY_MAX - 1)}…` : reply.text });
+      return (noted?.automatic === true ? automaticReply.run(kept, ask_id, now())
+        : unreadReply.run(kept, reply.at, ask_id, now())).changes === 1;
+    },
     startTest: (input) => db.transaction((): OwnerCheckPersonAsk[] => {
       const at = now();
       closeOpenTests.run(at, input.ingredient_id, input.operation_id, input.check_id);

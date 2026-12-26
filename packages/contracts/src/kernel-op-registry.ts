@@ -90,13 +90,14 @@ export const OP_ENTITIES = [
   'ai', 'browser', 'schedule', 'watch',
   // D-345 — the server's own fetch of a public web address (the HTTP Toolkit).
   'web',
-  // ⚠ NO KERNEL OP CARRIES THESE TWO — they exist for the Tier-1 chat primitives
+  // ⚠ NO KERNEL OP CARRIES THESE THREE — they exist for the Tier-1 chat primitives
   // (`TIER1_TOOL_ENTITY` in `chat.ts`), which share this vocabulary so the panel can
   // render ONE group per entity across both registries. `crm` is `deal.search` /
   // `account.search` (remote vendor records, not a local collection); `recipe` is
   // `recipe.run` (it reaches the recipe catalog, not data). Keeping them here rather
   // than in a second union is what makes "one group per entity" expressible at all.
-  'crm', 'recipe',
+  // `goal` is `goal.read` / `goal.start` (D-419): the owner's goals, which no recipe reaches.
+  'crm', 'recipe', 'goal',
 ] as const;
 
 /** String-literal union derived from {@link OP_ENTITIES}. */
@@ -167,6 +168,7 @@ export const OP_ENTITY_LABEL: Readonly<Record<OpEntity, string>> = {
   situation: 'Situations',
   crm: 'CRM records',
   recipe: 'Recipes',
+  goal: 'Goals',
   ai: 'AI models',
   browser: 'Browser',
   web: 'Web addresses',
@@ -339,6 +341,16 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.mail.get', 'mail', 'mail-get', 'read', 'mail'),
   op('core.mail.body-read', 'mail', 'mail-body-read', 'read', 'mail'),
   op('core.mail.thread-read', 'mail', 'mail-thread-reader', 'read', 'mail'),
+  /** D-348 slice 1 — one email as a recipe forwards it or saves its files: the
+   *  forward's subject and text as the app's Forward writes them, and the email's
+   *  own attachment files, checked against its mailbox. Reads: neither sends. */
+  op('core.mail.forward-compose', 'mail', 'mail-forward-compose', 'read', 'mail'),
+  op('core.mail.attachments-read', 'mail', 'mail-attachments-read', 'read', 'mail'),
+  /** D-417 slice 2 — an email that carries one stored file, whole or not at all, and
+   *  whether that file already went to that address. A read: nothing is sent. A
+   *  folder's file is copied into the received files, as `core.http.download` keeps
+   *  what it reads. */
+  op('core.mail.file-compose', 'mail', 'mail-file-compose', 'read', 'mail'),
   /** D-315 — mail facts: what the owner's templates read from mail, and the
    *  things (a parcel, an order, a bill) they fold into. `mail-` backing slugs,
    *  so the dispatch scope is `data.mail`: a fact is derived from mail, and
@@ -353,6 +365,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  write asks: in the owner's chat, unattended, at a door (D-177 §N.15.7; the
    *  by-name send lift that also held it from the app is gone). */
   op('core.mail.notify-booking-visitor', 'mail', 'notify-booking-visitor', 'write', 'mail'),
+  /** 2026-12-24 — a reminder about the documents a client still owes, with an upload link made for it. One step makes the
+   *  link and sends the email: Recued keeps no link it makes, and a step that answered with one would have stored it with
+   *  the run. `write`, so it asks wherever `mail-send` asks, once for the link and the email together.
+   *  `.status` says whether such a reminder is due, so a run that would send nothing asks the owner for nothing. */
+  op('core.mail.document-reminder.send', 'mail', 'mail-document-reminder-send', 'write', 'mail'),
+  op('core.mail.document-reminder.status', 'mail', 'mail-document-reminder-status', 'read', 'mail'),
   /** D-207 slice 3d — the general no-resend fence, lifted out of D-200.
    *
    *  `write` because it settles the claim, but note what a caller CANNOT do with it:
@@ -818,6 +836,14 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.storage.file.list', 'storage', 'file-list', 'read', 'file'),
   op('core.storage.file.move', 'storage', 'file-move', 'destructive', 'file'),
   op('core.storage.file.stat', 'storage', 'file-stat', 'read', 'file'),
+  /** D-417 slice 2 — one stored file's details by its id alone, wherever it is
+   *  kept: received, in a watched folder, or a connected file source's. `get`
+   *  needs the file's collection named and answers with its text. */
+  op('core.storage.file.describe', 'storage', 'file-describe', 'read', 'file'),
+  /** D-417 — the virus check a recipe asks for before it uses a file: the scan installed on this server runs on
+   *  each file no scan has checked, and the step fails unless every one is clean. Recued sends without one until
+   *  the owner turns it on in the automation (their ruling, 2026-12-22). */
+  op('core.storage.file.scan', 'storage', 'file-scan', 'read', 'file'),
   // D-185 Slice 4 — the explicit temp→cas keep step: ingest a run-scoped temp
   // file_ref's bytes into data.file.received, returning a durable cas_ref.
   op('core.storage.file.persist', 'storage', 'file-persist', 'write', 'file', 'owner'),
@@ -1432,6 +1458,38 @@ export const kernelOpBackingSlug = (opId: string): string | undefined =>
  *  op-scoped standing contract can match the kernel op on the op axis. */
 export const kernelOpForBackingSlug = (slug: string): string | undefined =>
   KERNEL_OP_BY_BACKING_SLUG.get(slug);
+
+/** D-348 §8.7 (ruled 2026-12-20) — the kernel ops whose job is to put a file into one of the owner's folders. A
+ *  `foreach` of one counts the items that did not save their file (`StepLog.foreach.files_unsaved`), and an
+ *  automation whose run left files unsaved tells the owner (`runFilesUnsaved`). The owner, of an automated save that
+ *  kept some of an email's files and not others: *"go all as recommended"*, i.e. tell them, and keep it running.
+ *
+ *  ⛔ A closed list with a door: every `write` or `destructive` op on a file (`entity: 'file'`) is here or in
+ *  {@link NOT_FILE_SAVING_KERNEL_OPS}, so one added later is placed knowingly (`d-348-files-unsaved.test.ts`). */
+export const FILE_SAVING_KERNEL_OPS: ReadonlySet<string> = new Set([
+  'core.storage.file.write',
+  'core.storage.file.put-ref',
+  'core.storage.file.save-to-folder',
+]);
+
+/** The file ops that change files without saving one into a folder: a delete, a move, a file kept in Recued's own
+ *  store or made for the run (a temp file kept, a CSV made from others, a filled template), a scan mark. */
+export const NOT_FILE_SAVING_KERNEL_OPS: ReadonlySet<string> = new Set([
+  'core.storage.file.delete',
+  'core.storage.file.move',
+  'core.storage.file.persist',
+  'core.storage.file.render-markdown-template',
+  'core.storage.file.set-scan-status',
+  'core.storage.csv.filter',
+  'core.storage.csv.transform',
+]);
+
+/** Whether a step naming this ingredient saves a file. A `core.*` op step reaches the engine as its kernel
+ *  ingredient (`file-save-to-folder`: `op-step-kernel.ts`), so this is how the engine knows the op. */
+export const kernelIngredientSavesFile = (slug: string): boolean => {
+  const op = kernelOpForBackingSlug(slug);
+  return op !== undefined && FILE_SAVING_KERNEL_OPS.has(op);
+};
 
 // ────────────────────────────────────────────────────────────────
 // D-282 — the two questions a surface must answer before running a

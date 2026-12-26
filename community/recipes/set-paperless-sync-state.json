@@ -1,6 +1,6 @@
 {
   "recipe_id": "set-paperless-sync-state",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -25,7 +25,8 @@
   "variables": {
     "id": {
       "label": "Source link",
-      "type": "string"
+      "type": "record_ref",
+      "entity": "sync_link"
     },
     "state": {
       "label": "Sync state",
@@ -108,7 +109,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{config.id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{step.link.record._record.revision}}",
         "set": {
           "state": "{{config.state}}",

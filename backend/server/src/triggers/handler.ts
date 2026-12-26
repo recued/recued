@@ -11,11 +11,11 @@
  *  installing the recipe). */
 
 import { randomUUID } from 'node:crypto';
-import { isValidPattern } from '@recued/warehouse-events';
+import { isValidPattern, runLinkIssue, runLinkPattern } from '@recued/warehouse-events';
 import {
   compileTriggerSugarEntry,
   RpcError,
-  validateRecipeEventTriggerEntry,
+  isCaseMilestone, validateRecipeEventTriggerEntry,
   type CompiledTriggerSubscription,
   type Dish,
   type DishWebhookDoorChange,
@@ -136,6 +136,27 @@ export const compileShorthand = (args: {
   return compiled[0]!;
 };
 
+/** D-417 slice 3 — a filter given with a `pattern`, as a recipe's own `filter` narrows one: paths into the event, each
+ *  with the one value it must have. */
+const FILTER_PATH = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$/u;
+const optionalFilter = (v: unknown): Record<string, string | number | boolean> | undefined => {
+  if (v === undefined) return undefined;
+  const entries = v !== null && typeof v === 'object' && !Array.isArray(v) ? Object.entries(v) : [];
+  if (entries.length === 0 || entries.length > 50) {
+    throw new RpcError('bad_request', 'filter names one to 50 of the event’s values', 400);
+  }
+  for (const [path, value] of entries) {
+    if (!FILTER_PATH.test(path) || path.length > 200) {
+      throw new RpcError('bad_request', `filter: ${JSON.stringify(path)} is not a path into the event`, 400);
+    }
+    if (!(typeof value === 'string' && value.length <= 2000) && typeof value !== 'boolean'
+      && !(typeof value === 'number' && Number.isFinite(value))) {
+      throw new RpcError('bad_request', `filter.${path} must be one text, number or true/false`, 400);
+    }
+  }
+  return Object.fromEntries(entries) as Record<string, string | number | boolean>;
+};
+
 const requireNonEmptyString = (v: unknown, field: string): string => {
   if (typeof v !== 'string' || v.length === 0) {
     throw new RpcError('bad_request', `${field} is required`, 400);
@@ -205,11 +226,12 @@ const triggerWithConfig = (deps: TriggersRpcDeps, t: EventTrigger): EventTrigger
   return { ...t, ...deps.preapprovalStatus?.(t.trigger_id), ...(overlay !== undefined ? { config_overlay: overlay } : {}) };
 };
 
+export const listTriggers = (deps: TriggersRpcDeps): EventTrigger[] =>
+  deps.store.list().map((t) => triggerWithConfig(deps, t));
+
 export const handleTriggersList = async (
   deps: TriggersRpcDeps,
-): Promise<{ triggers: EventTrigger[] }> => ({
-  triggers: deps.store.list().map((t) => triggerWithConfig(deps, t)),
-});
+): Promise<{ triggers: EventTrigger[] }> => ({ triggers: listTriggers(deps) });
 
 // ────────────────────────────────────────────────────────────────
 // triggers.create
@@ -218,12 +240,14 @@ export const handleTriggersList = async (
 export const handleTriggersCreate = async (
   deps: TriggersRpcDeps,
   args: {
+    after_dish_id?: unknown;
     recipe_id?: unknown;
     publisher_id?: unknown;
     pattern?: unknown;
     on?: unknown;
     fields?: unknown;
     where?: unknown;
+    filter?: unknown;
     dish_id?: unknown;
     config_overlay?: unknown;
     watch_interval_ms?: unknown;
@@ -236,14 +260,39 @@ export const handleTriggersCreate = async (
   if (shorthand !== null && args.pattern !== undefined) {
     throw new RpcError('bad_request', 'give `on` or `pattern`, not both', 400);
   }
+  if (shorthand !== null && args.filter !== undefined) {
+    throw new RpcError('bad_request', '`filter` narrows a `pattern` — narrow an `on` with `where`', 400);
+  }
   const pattern = shorthand?.pattern ?? requireNonEmptyString(args.pattern, 'pattern');
   requirePatternValid(pattern);
+  const filter = shorthand?.filter ?? optionalFilter(args.filter);
   const overlay = optionalOverlay(args.config_overlay);
   const watch_interval_ms = args.watch_interval_ms === undefined
     ? null
     : requireWatchInterval(args.watch_interval_ms);
   const enabled = args.enabled === undefined ? true : args.enabled === true;
   const hasSettings = overlay !== null && Object.keys(overlay).length > 0;
+
+  if (pattern.startsWith('case.') && args.after_dish_id === undefined) {
+    throw new RpcError('bad_request', 'Add a case connection from View flow.', 400);
+  }
+  if (args.after_dish_id !== undefined) {
+    const from = deps.dishStore?.get(requireDishId(args.after_dish_id));
+    const to = deps.dishStore?.get(requireDishId(args.dish_id));
+    if (!from || !to || !to.enabled || to.recipe_id !== recipe_id || to.publisher_id !== publisher_id) {
+      throw new RpcError('conflict', 'The linked automation changed. Refresh and choose it again.', 409);
+    }
+    if (from.ai_automation?.draft_only || to.ai_automation?.draft_only)
+      throw new RpcError('bad_request', 'Draft-only support cannot run linked automations.', 400);
+    const milestone = pattern.split('.')[2];
+    const outcome = pattern.startsWith('case.') && isCaseMilestone(milestone) && from.ai_automation?.switched_over
+      ? { milestone } : pattern === runLinkPattern(from, 'completed') ? 'completed' : 'failed';
+    if (pattern !== runLinkPattern(from, outcome)) {
+      throw new RpcError('bad_request', 'Choose a result of the selected automation.', 400);
+    }
+    const issue = runLinkIssue(from, to, outcome, deps.store.list());
+    if (issue) throw new RpcError('conflict', issue, 409);
+  }
 
   // D-319 — the dish the trigger belongs to, whose settings it runs with.
   let dish_id: string | null;
@@ -281,7 +330,7 @@ export const handleTriggersCreate = async (
     dish_id,
     watch_interval_ms,
     created_at: now,
-    ...(shorthand?.filter !== undefined ? { filter: shorthand.filter } : {}),
+    ...(filter !== undefined ? { filter } : {}),
     ...(shorthand?.fields !== undefined ? { fields: shorthand.fields } : {}),
   });
   deps.dispatcher?.rebuild();
@@ -374,10 +423,23 @@ export const handleTriggersUpdate = async (
   if (args.watch_interval_ms !== undefined) {
     patch.watch_interval_ms = requireWatchInterval(args.watch_interval_ms);
   }
+  if (patch.pattern !== undefined || patch.dish_id !== undefined) {
+    const prior = deps.store.get(trigger_id);
+    if ((prior?.pattern.startsWith('case.') || patch.pattern?.startsWith('case.'))
+      && (prior?.pattern !== (patch.pattern ?? prior?.pattern) || prior?.dish_id !== (patch.dish_id ?? prior?.dish_id))) {
+      throw new RpcError('bad_request', 'Remove this connection and add a new one from View flow.', 400);
+    }
+  }
   // Switched on, or moved to another dish while on: armed for that dish.
   if (patch.enabled === true || patch.dish_id !== undefined) {
     const before = deps.store.get(trigger_id);
     if (before && (patch.enabled ?? before.enabled)) {
+      if (before.pattern.startsWith('case.')) {
+        const source = before.pattern.split('.')[1];
+        if ((source && deps.dishStore?.get(source)?.ai_automation?.draft_only)
+          || (before.dish_id && deps.dishStore?.get(before.dish_id)?.ai_automation?.draft_only))
+          throw new RpcError('bad_request', 'Draft-only support cannot run linked automations.', 400);
+      }
       deps.unattendedSettings?.assertStart({ recipe_id: before.recipe_id, dish_id: patch.dish_id ?? before.dish_id ?? null });
     }
   }

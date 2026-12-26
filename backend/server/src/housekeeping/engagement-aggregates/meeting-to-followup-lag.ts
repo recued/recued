@@ -94,9 +94,16 @@ export const isQualifyingFollowup = (row: EngagementRow): boolean => {
 export const decideMeetingFollowupBucket = (
   last_meeting_at: number,
   lag_ms: number,
+  now: number,
 ): MeetingFollowupLagBucket => {
   if (last_meeting_at <= 0) return 'none';
-  if (lag_ms < 0) return 'slipping'; // meeting found, no follow-up yet
+  // An unanswered meeting is pending through the normal window. Only
+  // an actual outbound touch can be a fast or normal follow-up.
+  if (lag_ms < 0) {
+    const elapsed = now - last_meeting_at;
+    if (elapsed <= MEETING_FOLLOWUP_NORMAL_MS) return 'none';
+    return elapsed <= MEETING_FOLLOWUP_LONG_MS ? 'long' : 'slipping';
+  }
   if (lag_ms <= MEETING_FOLLOWUP_FAST_MS) return 'fast';
   if (lag_ms <= MEETING_FOLLOWUP_NORMAL_MS) return 'normal';
   if (lag_ms <= MEETING_FOLLOWUP_LONG_MS) return 'long';
@@ -160,7 +167,7 @@ export const computeMeetingToFollowupLag = (
   const lag_ms = last_meeting_at > 0 && next_outbound_at > 0
     ? next_outbound_at - last_meeting_at
     : -1;
-  const bucket = decideMeetingFollowupBucket(last_meeting_at, lag_ms);
+  const bucket = decideMeetingFollowupBucket(last_meeting_at, lag_ms, input.now);
 
   const value: MeetingToFollowupLagValue = {
     bucket,

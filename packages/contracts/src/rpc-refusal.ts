@@ -47,7 +47,7 @@ export const RECORDS_REFUSAL_RECIPE_CODES: Readonly<Record<RecordsErrorCode, Rec
   // A row or namespace version that moved since the step read it, or a version
   // literal written for another one; either way the store will not write blind.
   records_conflict: 'CONFLICT',
-  records_noop: 'BAD_INPUT', // "update has no effective change": the step asked for nothing
+  records_noop: 'BAD_INPUT', // "The record has these values already": the step asked for nothing
   // A namespace mid-migration (retryable at the store). An orphaned one shares the
   // code; it retries until the breaker opens, as every refusal did before this.
   records_not_ready: 'NOT_READY',
@@ -61,6 +61,31 @@ export const RECORDS_REFUSAL_RECIPE_CODES: Readonly<Record<RecordsErrorCode, Rec
   records_query_budget: 'BAD_INPUT', // a query asking for more rows than the store will work through
   records_cursor_invalid: 'BAD_INPUT',
   records_unauthorized: 'NOT_AUTHORIZED',
+};
+
+/** The recipe code each refusal of a work record means (a task, a note, a promise, a project, a booking, a thing), by the
+ *  store or by what writes it (`work-entity-store.ts`, `work-entity-ingredients.ts`). Until 2026-12-25 none had one: of 99
+ *  calls given something they cannot use, the 16 that came back as `NETWORK_ERROR` were 15 of these and one situation read. A date in
+ *  words, or a record that is not there, read "check your connection", and an automation tried it again until its breaker
+ *  opened. `work-record-refusals-are-named.test.ts` keeps a class without a code out. */
+export const WORK_RECORD_REFUSAL_RECIPE_CODES: Readonly<Record<string, RecipeErrorCode>> = {
+  WORK_ENTITY_INVALID: 'BAD_INPUT', // a word, a date or a size the store does not take
+  ASSET_INVALID: 'BAD_INPUT',
+  WORK_ENTITY_NOT_FOUND: 'NOT_FOUND',
+  WORK_ENTITY_WRITE_CONFLICT: 'CONFLICT', // the service's record moved since: a new run reads it as it is now
+  COMMITMENT_LIFECYCLE_FORBIDDEN: 'BAD_INPUT', // done already, or never open: running it again changes nothing
+  ASSET_REMINDER_OPEN: 'BAD_INPUT', // an AI's date that a thing's open reminder reads: keep the reminder instead
+  // Where it is kept.
+  SOURCE_REGISTRATION_INVALID: 'NOT_CONFIGURED', // no such Source here, or one that cannot be registered as given
+  SOURCE_NOT_WRITE_CAPABLE: 'NOT_CONFIGURED',
+  unknown_kind: 'BAD_INPUT',
+  unknown_source: 'NOT_CONFIGURED',
+  kind_source_mismatch: 'NOT_CONFIGURED',
+  // A connected app's half of the write. What the app said has its own code where it has one (`recipe_code`).
+  WORK_ENTITY_VENDOR_NOT_SET_UP: 'NOT_CONFIGURED',
+  WORK_ENTITY_VENDOR_NOT_ALLOWED: 'NOT_AUTHORIZED',
+  WORK_ENTITY_VENDOR_WRITE_FAILED: 'API_SERVER_ERROR',
+  WORK_ENTITY_WRITE_VERIFY_FAILED: 'NOT_CONFIGURED', // it went to the wrong field: a new run writes it there again
 };
 
 /** A code whose meaning the status cannot carry. Each line says which. */
@@ -111,6 +136,7 @@ export const RPC_REFUSAL_RECIPE_CODES: Readonly<Record<string, RecipeErrorCode>>
   ddns_pause_cloud_failed: 'API_SERVER_ERROR', // 502 from the cloud
   dish_disabled: 'NOT_AUTHORIZED', // 409, but the owner turned it off: running again cannot help
   file_storage_missing: 'NOT_CONFIGURED', // 500/404: the file's storage is not set up
+  file_unavailable: 'FILE_UNAVAILABLE', // D-417: this one file is gone, too big or damaged; the next may not be
   mail_sender_required: 'NOT_CONFIGURED', // 400: name a mailbox that can send ("Send from")
   not_unlocked: 'SERVER_LOCKED', // 409
   pack_not_installed: 'NOT_CONFIGURED', // 400: "needs a pack that is not installed"
@@ -159,9 +185,10 @@ export const recipeCodeForRpcStatus = (status: number): RecipeErrorCode | undefi
 
 const RPC_CODE = /^[a-z][a-z0-9_]*$/u;
 
-/** The recipe code for a server handler's refusal, or a Records store's, or
+/** The recipe code for a server handler's refusal, or a Records store's or a work record's, or
  *  `undefined` when it is none this can name (the caller's fallback stands). */
 export const recipeCodeForRpcRefusal = (code: string, status: unknown): RecipeErrorCode | undefined => {
+  if (Object.hasOwn(WORK_RECORD_REFUSAL_RECIPE_CODES, code)) return WORK_RECORD_REFUSAL_RECIPE_CODES[code];
   if (!RPC_CODE.test(code)) return undefined;
   if (Object.hasOwn(RECORDS_REFUSAL_RECIPE_CODES, code)) {
     return RECORDS_REFUSAL_RECIPE_CODES[code as RecordsErrorCode];

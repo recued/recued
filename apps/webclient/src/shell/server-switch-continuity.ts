@@ -176,7 +176,7 @@ const SURFACE_LABELS: Readonly<Record<
   today: 'Today',
   yours: 'Yours',
   setup: 'Set up',
-  logs: 'Runs',
+  logs: 'Logs',
   stats: 'Stats',
   chat: 'Chat',
   mail: 'Mail',

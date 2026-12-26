@@ -559,7 +559,7 @@ describe("D-336 (spec §52) — a held run's ask says what it changes, and the c
       ingredient: 'calendar-delete', risk_tier: 'destructive',
       input: { slug: 'google', source_id: 'evt-1' },
     }, { calendarEventLabel });
-    expect(calendarEventLabel).toHaveBeenCalledWith('google', 'evt-1', 'UTC');
+    expect(calendarEventLabel).toHaveBeenCalledWith('google', 'evt-1', 'UTC', undefined);
     expect(checkpoint.preflight_context?.value_labels).toMatchObject({
       source_id: { 'evt-1': 'Review, Tue 27 Oct 14:00 (Google emails its 2 guests)' },
     });

@@ -8,8 +8,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  CERTIFICATE_ROUTES,
-  PRO_CERTIFICATE_NOTE,
+  certificateRoutes,
+  proCertificateNote,
   buildConnectDevicePlaces,
   hostedAppNote,
   type ConnectDeviceFacts,
@@ -28,6 +28,9 @@ const facts = (over: Partial<ConnectDeviceFacts> = {}): ConnectDeviceFacts => ({
 
 const certified = (over: Partial<ConnectDeviceFacts> = {}): ConnectDeviceFacts =>
   facts({ certified_hostnames: ['home.example.com'], ...over });
+
+const CERTIFICATE_ROUTES = certificateRoutes(7717);
+const PRO_CERTIFICATE_NOTE = proCertificateNote(443);
 
 describe('a fresh server', () => {
   const [here, others] = buildConnectDevicePlaces(facts());
@@ -58,8 +61,8 @@ describe('a fresh server', () => {
     // then stops is worse than no address.
     expect(others!.url).toBeUndefined();
     expect(others!.state).toBe('one_step');
-    expect(others!.status).toBe('One thing to set up');
-    expect(others!.body).toContain('needs a safe one');
+    expect(others!.status).toBe('Setup needed');
+    expect(others!.body).toContain('safe web address');
   });
 
   it('names both steps, certificate first', () => {
@@ -109,7 +112,7 @@ describe('a fresh server', () => {
   it('⚠ shows the PAYOFF before the work, and names the Pro address shape', () => {
     // A card that opens with what is missing is a card people close.
     expect(others!.payoff).toContain('anywhere you go');
-    expect(others!.payoff).toContain('yourname.recued.net');
+    expect(PRO_CERTIFICATE_NOTE).toContain('yourname.recued.net');
   });
 });
 
@@ -150,9 +153,10 @@ describe('⚠ a certificate state that was never READ', () => {
   const [, others] = buildConnectDevicePlaces(facts({ certified_hostnames: null }));
 
   it('gives the same guidance without claiming what nothing looked for', () => {
-    expect(others!.state).toBe('one_step');
+    expect(others!.status).toBe('Address unknown');
+    expect(others!.steps?.find(step => step.key === 'certificate')?.done).toBeNull();
     expect(others!.url).toBeUndefined();
-    expect(others!.body).toContain('needs a safe one');
+    expect(others!.body).toContain('safe web address');
   });
 });
 
@@ -192,18 +196,20 @@ describe('once a certificate exists', () => {
     expect(buildConnectDevicePlaces(facts())[1]!.note).toBeUndefined();
   });
 
-  it('⚠ the status reports REACH, and a certificate alone reaches HOME', () => {
+  it('a certificate supplies an address before any check verifies access', () => {
     // A certificate makes an address safe, not reachable from outside. The card
     // says exactly how far it got rather than counting boxes.
     const [, others] = buildConnectDevicePlaces(certified());
     expect(others!.state).toBe('ready');
-    expect(others!.status).toBe('Ready at home');
+    expect(others!.status).toBe('Address ready');
     expect(others!.url).toBe('https://home.example.com/webclient/');
     expect(others!.steps!.map((st) => st.done)).toEqual([true, null]);
   });
 
-  it('turns ready ANYWHERE once a check from outside got in', () => {
-    const [, others] = buildConnectDevicePlaces(certified({ public_port_reachable: true }));
+  it('reports full readiness after the port, app and this device all agree', () => {
+    const [, others] = buildConnectDevicePlaces(certified({
+      public_port_reachable: true, webclient_public_exposed: true, address_reachable_here: true,
+    }));
     expect(others!.status).toBe('Ready anywhere');
     expect(others!.steps!.map((st) => st.done)).toEqual([true, true]);
     expect(others!.steps![1]!.label).toBe('Port 443 reaches this computer from outside');
@@ -218,7 +224,7 @@ describe('once a certificate exists', () => {
     // a working address from someone who has one.
     const [, others] = buildConnectDevicePlaces(certified({ public_port_reachable: false }));
     expect(others!.url).toBe('https://home.example.com/webclient/');
-    expect(others!.status).toBe('Ready at home');
+    expect(others!.status).toBe('Address ready');
     expect(others!.steps![1]!.done).toBe(false);
     expect(others!.steps![1]!.hint).toContain('could not get in');
   });
@@ -493,8 +499,9 @@ describe('D-273 audit P2-5 — readiness answers for the whole path', () => {
     // so the address resolves, TLS completes, and /webclient/ 404s from outside
     // — while this card said "Ready anywhere. Both steps are done."
     const card = away({ webclient_public_exposed: false });
-    expect(card.status).toBe('Ready at home');
-    expect(card.body).not.toContain('at home or away');
+    expect(card.status).toBe('Address ready');
+    expect(card.body).toContain('Remote access to the app is off');
+    expect(card.steps!.find(step => step.key === 'router')!.hint).not.toContain('Away from home works');
   });
 
   it('⛔ and it SAYS what is shut, rather than leaving a tick missing', () => {
@@ -504,18 +511,19 @@ describe('D-273 audit P2-5 — readiness answers for the whole path', () => {
     expect(step.hint).toContain('Exposure');
   });
 
-  it('⚠ UNREAD exposure renders NO step and blocks nothing', () => {
+  it('unread exposure neither blocks the address nor promises outside access', () => {
     // `undefined` is a server too old to say, or a route that wired no exposure
     // caller. Inventing a blocker from it would send readers to change a setting
     // that may already be right.
     const card = away();
     expect(card.steps!.some((st) => st.key === 'app_path')).toBe(false);
-    expect(card.status).toBe('Ready anywhere');
+    expect(card.url).toBe('https://home.example.com/webclient/');
+    expect(card.status).toBe('Address ready');
   });
 
-  it('open port + open app ⇒ Ready anywhere, with no extra row', () => {
-    const card = away({ webclient_public_exposed: true });
-    expect(card.status).toBe('Ready anywhere');
+  it('the browser reaching an address does not imply the app is public', () => {
+    const card = away({ address_reachable_here: true });
+    expect(card.status).toBe('Reached here');
     expect(card.steps!.some((st) => st.key === 'app_path')).toBe(false);
   });
 
@@ -525,15 +533,16 @@ describe('D-273 audit P2-5 — readiness answers for the whole path', () => {
     // device, at home or away" over the top of that is the page contradicting
     // its own evidence — and it is the hairpin case it already has prose for.
     const card = away({ webclient_public_exposed: true, address_reachable_here: false });
-    expect(card.status).toBe('Ready anywhere');
-    expect(card.body).toContain('could not reach it just now');
+    expect(card.status).toBe('Check address');
+    expect(card.body).toContain('could not reach the address');
     expect(card.body).not.toContain('Both steps are done');
   });
 
-  it('⚠ an UNTESTED from-here verdict still reads as the clean success', () => {
+  it('an untested address can be tried without reporting a browser success', () => {
     // `null` is "nobody checked", which must not be rendered as a failure.
     const card = away({ webclient_public_exposed: true, address_reachable_here: null });
-    expect(card.body).toContain('Both steps are done');
+    expect(card.status).toBe('Address ready');
+    expect(card.body).toContain('at home or away');
   });
 });
 

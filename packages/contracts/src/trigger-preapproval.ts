@@ -24,10 +24,9 @@
  *  Everything here is pure: no I/O, no clock (callers pass `now`). */
 
 import {
-  RECIPIENT_SOURCES, isRecipientSource, type WriteRecipients,
+  RECIPIENT_SOURCES, eventStartedRun, isRecipientSource, type WriteRecipients,
 } from './ai-decided-writes.js';
-import { executionSourceContractId, type ExecutionSource } from './commits.js';
-import { aiAutomationOf } from './ai-automation-grid.js';
+import { automationOfReactiveRun, executionSourceContractId, type ExecutionSource } from './commits.js';
 import { OWNER_CONTRACT_ID } from './contract-definition.js';
 import { tier1CallTitle } from './grant-switch-guide.js';
 import type { RiskTier } from './ingredient.js';
@@ -363,6 +362,10 @@ export interface TriggeredRun {
   readonly door_contract_id?: string;
   /** B6 — a recipe a scheduled prompt started: the version of the prompt's text that started it. */
   readonly prompt_sha256?: string;
+  /** D-348 A10, D-416 — an event trigger's run: the topic of the event that started it (`eventStartedRun`). What that
+   *  event carries that someone else wrote carries, so a write whose record it picks asks there, and "Always allow"
+   *  may name it. */
+  readonly event?: string;
 }
 
 /** The trigger a run's own source names, or none. Read off the host's authenticated source, never
@@ -398,14 +401,13 @@ export const triggeredRunOf = (source: ExecutionSource | undefined): TriggeredRu
       : undefined;
   }
   if (source.channel === 'reactive') {
-    if (source.actor !== 'system' || !owners) return undefined;
     // D-410 slice 1a — a run inside an AI automation is no trigger's to pre-approve: its grid's cell
     // decides, and no standing permission stands in for it (§15.2), so none is matched or offered.
-    if (aiAutomationOf(source) !== undefined) return undefined;
-    if (isId(source.trigger_id)) return { trigger: { kind: 'event_trigger', trigger_id: source.trigger_id } };
-    // Only a timer's own tick: a dish another reactive run carried names no auto-run.
-    return source.event_kind === 'auto_run_tick' && isId(source.dish_id)
-      ? { trigger: { kind: 'auto_run', dish_id: source.dish_id } }
+    const started = owners ? automationOfReactiveRun(source) : undefined;
+    if (started === undefined) return undefined;
+    if ('dish_id' in started) return isId(started.dish_id) ? { trigger: { kind: 'auto_run', dish_id: started.dish_id } } : undefined;
+    return isId(started.trigger_id)
+      ? { trigger: { kind: 'event_trigger', trigger_id: started.trigger_id }, ...(eventStartedRun(source) ? { event: source.event_kind } : {}) }
       : undefined;
   }
   return undefined;
@@ -843,6 +845,8 @@ export interface TriggerPreapprovalChoice {
   /** D-402 ruling 5 — the server grants every write of the version from this page (`writes: ["*"]`):
    *  the page offers that. Absent from a server before it, whose page offers each write with its cap. */
   readonly grants_whole_recipe?: true;
+  /** D-428 §5.3 — an email starts it: what is allowed here counts only when Recued can confirm who sent the email. */
+  readonly email_starts_it?: true;
 }
 
 // ── D-341 slice B3 — a scheduled prompt's writes ───────────────────────────────────────────────

@@ -1,4 +1,4 @@
-import { isChatModelSourceId, zonedWallClockToEpochMs, type ChatModelSourceId, type PromptSchedule, type PromptScheduleInput, type PromptScheduleTiming, type PromptScheduleUpdate } from '@recued/contracts';
+import { isPromptScheduleModel, zonedWallClockToEpochMs, type PromptScheduleModel, type PromptSchedule, type PromptScheduleInput, type PromptScheduleTiming, type PromptScheduleUpdate } from '@recued/contracts';
 import { createDraftRecoveryStore, type DraftRecoveryEntry, type DraftRecoveryStorage, type DraftRecoveryTicket } from '../data/draft-recovery.js';
 import { reminderWallClockValue } from '../reminders/reminder-time.js';
 import { readPromptSchedules } from './prompt-search.js';
@@ -9,8 +9,10 @@ export interface PromptDraftValues {
   title: string; prompt: string; mode: 'one_shot' | 'recurring'; oneOffZone: string; time: string; chosenAt: number | null;
   frequency: PromptRepeatFrequency; clock: string; weekday: string; cron: string; timezone: string;
   selectedWeekdays?: string[]; monthDay?: string;
-  model: ChatModelSourceId | ''; notify: boolean; creationId: string; request: PromptCreationRequest | null;
+  model: PromptScheduleModel | ''; notify: boolean; creationId: string; request: PromptCreationRequest | null;
   updateRequest?: PromptScheduleUpdate;
+  /** Local navigation only. A duplicate is still a creation, never an edit. */
+  copyOf?: Pick<PromptSchedule, 'schedule_id' | 'session_id' | 'created_at'>;
 }
 export type PromptEditOriginal = Pick<PromptSchedule, 'schedule_id' | 'session_id' | 'created_at' | 'revision' | 'title' | 'prompt' | 'mode' | 'time_zone' | 'run_at' | 'cron_expression' | 'enabled' | 'model_source_id' | 'notify_on_done'>;
 export type PromptDraftEntry = DraftRecoveryEntry<PromptDraftValues, PromptEditOriginal>;
@@ -80,13 +82,19 @@ export const parsePromptRecovery = (input: unknown, now: number): PromptDraftEnt
       || raw.selectedWeekdays.some(day => typeof day !== 'string' || !/^[0-6]$/.test(day)) || new Set(raw.selectedWeekdays).size !== raw.selectedWeekdays.length)
     || raw.frequency === 'selected_days' && raw.selectedWeekdays === undefined
     || !text(raw.weekday, 1) || !/^[0-6]$/.test(raw.weekday) || !text(raw.cron, 1024) || !text(raw.timezone, 256)
-    || raw.model !== '' && !isChatModelSourceId(raw.model) || typeof raw.notify !== 'boolean' || !uuid(raw.creationId)) return null;
+    || raw.model !== '' && !isPromptScheduleModel(raw.model) || typeof raw.notify !== 'boolean' || !uuid(raw.creationId)) return null;
   const values: PromptDraftValues = { title: raw.title, prompt: raw.prompt, mode: raw.mode as PromptDraftValues['mode'],
     oneOffZone: raw.oneOffZone, time: raw.time, chosenAt: raw.chosenAt as number | null, frequency: raw.frequency as PromptDraftValues['frequency'],
     clock: raw.clock, weekday: raw.weekday, cron: raw.cron, timezone: raw.timezone, model: raw.model as PromptDraftValues['model'],
     notify: raw.notify, creationId: raw.creationId, request: null,
     ...(raw.monthDay !== undefined ? { monthDay: raw.monthDay as string } : {}),
     ...(raw.selectedWeekdays !== undefined ? { selectedWeekdays: [...raw.selectedWeekdays as string[]] } : {}) };
+  if (raw.copyOf !== undefined) {
+    const source = object(raw.copyOf);
+    if (original || !source || !text(source.schedule_id, 300) || !source.schedule_id
+      || !text(source.session_id, 300) || !source.session_id || !instant(source.created_at)) return null;
+    values.copyOf = { schedule_id: source.schedule_id, session_id: source.session_id, created_at: source.created_at };
+  }
   if (values.chosenAt !== null && reminderWallClockValue(values.chosenAt, values.oneOffZone) !== values.time) return null;
   if (original && (values.mode !== original.mode || original.mode === 'one_shot' && values.oneOffZone !== original.time_zone)) return null;
   if (row.status === 'editing') { if (raw.request !== null || raw.updateRequest != null) return null; }
@@ -94,7 +102,7 @@ export const parsePromptRecovery = (input: unknown, now: number): PromptDraftEnt
     const request = object(original ? raw.updateRequest : raw.request);
     if (!request || !uuid(row.attempt) || !values.title.trim() || !values.prompt.trim()
       || request.notify_on_done !== undefined && typeof request.notify_on_done !== 'boolean'
-      || request.model_source_id !== undefined && request.model_source_id !== null && !isChatModelSourceId(request.model_source_id)
+      || request.model_source_id !== undefined && request.model_source_id !== null && !isPromptScheduleModel(request.model_source_id)
       || values.model !== '' && request.model_source_id === undefined || values.notify && request.notify_on_done === undefined) return null;
     try {
       const offered = { model: request.model_source_id !== undefined, notify: request.notify_on_done !== undefined };

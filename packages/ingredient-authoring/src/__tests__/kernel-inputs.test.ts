@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseCsvInspectInput, parseCsvTransformInput } from '@recued/contracts';
+import { parseCsvFileTransformInput, parseCsvInspectInput, parseCsvTransformInput } from '@recued/contracts';
 import { kernelArguments } from '../kernel-inputs.js';
 
 describe('shared kernel argument declarations', () => {
@@ -36,5 +36,20 @@ describe('shared kernel argument declarations', () => {
     expect(legacy.required).toBeUndefined(); expect(legacy.properties!.source).toEqual({});
     expect(legacy.properties!.title).toEqual({ type: 'string', default: 'Imported source' });
     expect(kernelArguments('constructor')).toBeUndefined();
+  });
+  it('describes labeled sources as a distinct, closed reconcile variant', () => {
+    const raw = { operation: 'reconcile', keys: ['id'], sources: [
+      { file_ref: 'file:a', membership_column: 'A' }, { file_ref: 'file:b', membership_column: 'B' },
+    ] };
+    expect(kernelArguments('core.storage.csv.transform', raw)).toMatchObject({
+      required: ['operation', 'sources', 'keys'], additionalProperties: false,
+      properties: { sources: { items: { additionalProperties: false, required: ['file_ref', 'membership_column'] } } },
+    });
+    expect(parseCsvFileTransformInput(raw)).toMatchObject({
+      sources: [{ file_ref: 'file:a', membership_column: 'A', delimiter: ',' },
+        { file_ref: 'file:b', membership_column: 'B', delimiter: ',' }], columns: [],
+    });
+    expect(() => parseCsvFileTransformInput({ ...raw, sources: raw.sources.map(source => ({ ...source, file_ref: 'file:one' })) }))
+      .toThrow(/distinct file references/);
   });
 });

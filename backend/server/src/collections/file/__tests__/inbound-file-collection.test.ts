@@ -245,6 +245,9 @@ describe('the same bytes published again (D-124)', () => {
     expect(events.map((event) => event.event_kind)).toEqual(['created']);
     await attach(Buffer.from('%PDF-1.4 invoice'), 'renamed.pdf');
     expect(events.map((event) => [event.event_kind, event.changed_fields ?? null])).toEqual([['created', null], ['updated', ['filename']]]);
+    // D-417 slice 3 — each says what the file's name is like then. Not whether an email it came with was sent: nobody said.
+    expect(events.map((event) => event.record?.name_shape)).toEqual(['receipt.pdf', 'renamed.pdf']);
+    for (const event of events) expect(event.record).not.toHaveProperty('sent');
   });
 });
 

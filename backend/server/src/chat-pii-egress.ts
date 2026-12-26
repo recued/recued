@@ -1,5 +1,6 @@
 import { packMailWorkEnvelopes } from './mail-work-egress-envelope.js';
-/** D-167 P5 S4 — chat-mode PII egress: the bookend hooks + the wire-seam
+/** D-428 §5.3.6 — batch the ledger probes used for normalized case aliases.
+ *  D-167 P5 S4 — chat-mode PII egress: the bookend hooks + the wire-seam
  *  enactment.
  *
  *  S4 is the keystone payoff. The chat turn now runs THROUGH `runStream`
@@ -1004,13 +1005,14 @@ const normalizedExecutionCaseAliases = (
     readonly identity: string;
     readonly replacement: string;
   }>>();
-  for (const entry of [...plan.ledger.byKindRealValue.values()]) {
-    const phrase = normalizeExecutionCaseText(entry.real_value);
-    if (phrase.length === 0) continue;
-    const probed = piiEgress.aliasArgsForEgress(
-      plan.ledger,
-      entry.real_value,
-    ).aliased;
+  // Snapshot once, as the probes themselves may add spellings. Walking a
+  // string array retains the exact probe order with one ledger check.
+  const probes = [...plan.ledger.byKindRealValue.values()]
+    .map(entry => ({ entry, phrase: normalizeExecutionCaseText(entry.real_value) }))
+    .filter(({ phrase }) => phrase.length > 0);
+  const aliases = piiEgress.aliasArgsForEgress(plan.ledger, probes.map(({ entry }) => entry.real_value)).aliased;
+  for (const [i, { entry, phrase }] of probes.entries()) {
+    const probed = aliases[i];
     const replacement =
       typeof probed === 'string' && probed !== entry.real_value
         ? probed
@@ -1365,6 +1367,23 @@ const aliasBrowserHtmlLinks = (packet: Record<string, unknown>, plan: PiiEgressP
  *  Ledger-anchored throughout. Mutates the owned packet in place; returns
  *  whether anything changed so the early no-field path stays byte-identical
  *  when nothing did. */
+/** The rolling brief's own packet fields this pass aliases. ⚠ An ENUMERATION, so a new field is absent until named
+ *  here: `chat-brief-packet-fields-aliased.test.ts` holds every field `buildBriefPrompt` writes to this list or to a
+ *  reason it needs none. */
+export const ROLLING_BRIEF_ALIASED_FIELDS = [
+  'user_request',
+  'carried_forward',
+  'tool_results_since',
+  'pending_user_statements',
+  // 2026-12-06 (D-343 §10.41) — the same messages, those their own turn acted on: verbatim too.
+  'acted_on_user_statements',
+  // 2026-12-19 (D-347 §12) — the answer the turn gave, for the fold that closes it: the answer as the owner was
+  //   shown it, every alias the model wrote turned back into its value. Absent from this list from 90ee024a10, so a
+  //   scheduled run's closing fold sent its reply raw; caught when the owner's own turns were given it too, by
+  //   `d-167-p5-s4-chat-pii-egress.test.ts` and `chat-answer-before-brief.test.ts`, the two that send a real address.
+  'reply_given',
+] as const;
+
 const uniformContentScanDataFields = (
   packet: unknown,
   plan: PiiEgressPlan,
@@ -1420,9 +1439,11 @@ const uniformContentScanDataFields = (
   }
   // The sitemap summary repeats addresses from retained browser evidence.
   // Reuse that ledger and leave its source IDs, statuses and counts intact.
-  const browserReadContext = record.browser_context;
-  if (browserReadContext && typeof browserReadContext === 'object' && !Array.isArray(browserReadContext)) {
-    const { sitemap_traversal: traversal, pages } = browserReadContext as Record<string, unknown>;
+  const browser = record.browser_context;
+  const browserReadContext = browser && typeof browser === 'object' && !Array.isArray(browser)
+    ? browser as Record<string, unknown> : undefined;
+  if (browserReadContext) {
+    const { sitemap_traversal: traversal, pages } = browserReadContext;
     if (traversal && typeof traversal === 'object' && !Array.isArray(traversal)) {
       const evidence = traversal as Record<string, unknown>;
       if (aliasLedgerFieldInPlace(evidence, 'index_url', plan)) changed = true;
@@ -1437,6 +1458,7 @@ const uniformContentScanDataFields = (
       if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'json_row_input', plan)) changed = true;
       if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'search_progress', plan)) changed = true;
       if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'media_playback', plan)) changed = true;
+      if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'observed_row_change', plan)) changed = true;
       const collections = page?.linked_collections;
       if (collections && typeof collections === 'object'
         && aliasLedgerFieldInPlace(collections, 'observations', plan)) changed = true;
@@ -1484,14 +1506,7 @@ const uniformContentScanDataFields = (
   //   ⚠ `pending_user_statements` is the newest of them and the worst-shaped:
   //   it carries the user's messages VERBATIM, which is the highest-density PII
   //   surface in the packet.
-  for (const briefField of [
-    'user_request',
-    'carried_forward',
-    'tool_results_since',
-    'pending_user_statements',
-    // 2026-12-06 (D-343 §10.41) — the same messages, those their own turn acted on: verbatim too.
-    'acted_on_user_statements',
-  ]) {
+  for (const briefField of ROLLING_BRIEF_ALIASED_FIELDS) {
     if (aliasLedgerFieldInPlace(record, briefField, plan)) changed = true;
   }
   // This host-validated edit target has only one free-text field: action
@@ -1544,6 +1559,15 @@ const uniformContentScanDataFields = (
     normalizedAliases,
   )) {
     changed = true;
+  }
+  // A page or row can repeat a captured URL or introduce one. Scan these
+  // copies last so a new address cannot renumber a link on a later tab.
+  if (Array.isArray(browserReadContext?.pages)) for (const page of browserReadContext.pages) {
+    if (typeof page?.url === 'string' && aliasLedgerFieldInPlace(page, 'url', plan)) changed = true;
+    const rows = page?.linked_row_choices?.rows;
+    if (Array.isArray(rows)) for (const row of rows) {
+      if (typeof row?.url === 'string' && aliasLedgerFieldInPlace(row, 'url', plan)) changed = true;
+    }
   }
   return changed;
 };
@@ -1741,6 +1765,20 @@ const wordsOf = (text: string): string[] =>
  *  could not find. */
 const QUOTED_WORD = /"([\p{L}\p{N}]+)"/gu;
 
+/** The same quote inside JSON text, where a bare `"` opens or closes a key or a value and a tool's own
+ *  quote is escaped. */
+const ESCAPED_QUOTED_WORD = /\\"([\p{L}\p{N}]+)\\"/gu;
+
+/** JSON text: an object opening on a key (or empty), an array opening on a string, object or array. A
+ *  result the context trim cut to a `preview` (`JSON.stringify(result).slice(…)`) is one, and never
+ *  parses. An outline line opens on `[` and a word, so it is not. */
+const JSON_TEXT = /^\s*(?:\{\s*["}]|\[\s*["{[\]])/u;
+
+/** The page outline's markup attributes (`page-outline.ts`, an element's `typeLabel`): closed
+ *  vocabularies (an input's type, a role, ARIA and editing flags) that no tool fills with a query's
+ *  words. The free text it quotes (an input's value, a live region's text) is not among them. */
+const OUTLINE_MARKUP_ATTRIBUTE = /(?:^|[\s[(])(?:type|role|aria-multiselectable|aria-selected|contenteditable|editing|draggable)=$/u;
+
 /** A tool's own words about the query it was given are the RESTORED query's words:
  *  the tool loop is PII-unaware, so a model that searched mail by `pii.Org1` was
  *  told `No email holds "Quellmoor"` — a word of the company the alias hid
@@ -1752,6 +1790,11 @@ const QUOTED_WORD = /"([\p{L}\p{N}]+)"/gu;
  *  which keeps the hint's warning), unless it is a word the owner's messages still
  *  show. QUOTED ONLY: a hint quotes what it echoes, and an unquoted word in a
  *  result is the record's own text, which the whole-value passes already judged.
+ *  2026-12-20 — and only a quote: JSON's own delimiters (JSON text, parsed or cut
+ *  short) and the outline's markup attributes (`[input type="password": …]`) are
+ *  not one. Read as quotes, a link whose address held "password" renamed every
+ *  password field it shared a result with (bench 2a05846b: 35 of 40 runs), and a
+ *  trimmed result's `preview` lost its "Login" labels to the start page's alias.
  *  Mutates the owned packet in place; returns whether anything changed. */
 const quotedWordsAsSent = (target: unknown, plan: PiiEgressPlan): boolean => {
   if (target === null || typeof target !== 'object' || Array.isArray(target)) return false;
@@ -1776,7 +1819,7 @@ const quotedWordsAsSent = (target: unknown, plan: PiiEgressPlan): boolean => {
     if (typeof node === 'string') {
       if (serializedData && /^\s*[\[{]/u.test(node)) {
         let parsed: unknown;
-        try { parsed = JSON.parse(node); } catch { /* An incomplete preview still uses the text pass. */ }
+        try { parsed = JSON.parse(node); } catch { /* An incomplete preview is JSON text all the same (below). */ }
         if (parsed !== undefined) {
           // JSON delimiters do not quote a search term. Scan decoded keys and
           // values before reserializing so an escape cannot expose an address.
@@ -1789,9 +1832,21 @@ const quotedWordsAsSent = (target: unknown, plan: PiiEgressPlan): boolean => {
           return rewritten === original ? node : rewritten;
         }
       }
-      return node.replace(QUOTED_WORD, (quoted, word: string) => {
+      const aliasFor = (word: string): string | undefined => {
         const lower = word.toLowerCase();
-        const alias = readable.has(lower) ? undefined : aliasOf.get(lower);
+        return readable.has(lower) ? undefined : aliasOf.get(lower);
+      };
+      // JSON text that did not parse, as a trimmed result's `preview`: its bare quotes
+      // are JSON's (`"label":"Login"` is a value), and a tool's own quote is escaped.
+      if (JSON_TEXT.test(node)) {
+        return node.replace(ESCAPED_QUOTED_WORD, (quoted, word: string) => {
+          const alias = aliasFor(word);
+          return alias === undefined ? quoted : `\\"${alias}\\"`;
+        });
+      }
+      return node.replace(QUOTED_WORD, (quoted, word: string, offset: number, text: string) => {
+        if (OUTLINE_MARKUP_ATTRIBUTE.test(text.slice(Math.max(0, offset - 24), offset))) return quoted;
+        const alias = aliasFor(word);
         return alias === undefined ? quoted : `"${alias}"`;
       });
     }

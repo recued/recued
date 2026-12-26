@@ -31,6 +31,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 const DAY = '2026-11-21';
 const at = (clock: string, day = DAY): number => Date.parse(`${day}T${clock}:00Z`);
 const personal: OccasionCalendarChoice = { slug: 'outlook-me', calendar_id: 'cal-personal', name: 'Personal' };
+const recued: OccasionCalendarChoice = { slug: 'local', calendar_id: 'local', name: 'On this server' };
 const lee = (patch: Partial<OccasionInput> = {}): OccasionInput => ({ title: 'Dr. Lee', month_day: '12-12', source_next_on: '2026-12-12', people: [],
   muted: false, rules: [], private: true, time: '10:30', time_zone: 'UTC', alert_minutes: 120, in_calendar: true, ...patch });
 
@@ -67,6 +68,7 @@ const world = (options: { choice?: OccasionCalendarChoice | null; keepsPrivate?:
       async remove(_slug, source_id) { calls.push({ op: 'remove', source_id }); phone.delete(source_id); },
       stored: (_slug, source_id) => hidden.has(source_id) ? undefined : phone.get(source_id),
       async gone(_slug, _calendar, source_id) { asked.push(source_id); return !phone.has(source_id); },
+      noAlert: slug => slug === recued.slug ? 'usual' : null,
     } });
   const sent: OccasionAlertMessage[] = [];
   const clock = createOccasionClockService({ db, work, dispatchers: createWorkEntityDispatchers({ store: work, resolver: createWorkEntityResolver(work) }),
@@ -80,7 +82,7 @@ const world = (options: { choice?: OccasionCalendarChoice | null; keepsPrivate?:
   /** The event made for a title. */
   const eventOf = (title: string): string =>
     `event-${String(calls.filter(call => call.op === 'create').findIndex(call => call.fields.summary === title) + 1)}`;
-  return { history, sync, calls, dropped, sent, phone: phoneDoes, asked, eventOf, choose: (value: OccasionCalendarChoice | null) => { choice = value; },
+  return { db, history, sync, calls, dropped, sent, phone: phoneDoes, asked, eventOf, choose: (value: OccasionCalendarChoice | null) => { choice = value; },
     time: (clockTime: string, day = DAY) => { current = at(clockTime, day); return clock.tick(); } };
 };
 
@@ -178,6 +180,19 @@ describe('D-407 slice 4 — an occasion writes its own event', () => {
     expect(f.calls.find(call => call.op === 'create' && call.fields.summary === 'Muted')).toMatchObject({ fields: { alert_minutes: null } });
     void muted;
   });
+
+  // Until 2026-12-24 it wrote "none" there too, and the usual alert came all the same. Kept, "none" would now silence it.
+  it.each([['Recued\'s calendar', recued, 'usual'], ['a connected one', personal, null]] as const)(
+    'with no alert of its own, in %s: an event written before the usual one could be left to come is put right once', async (_where, choice, said) => {
+      const f = world({ choice });
+      const { alert_minutes: _none, ...quiet } = lee();
+      f.history.saveOccasion(quiet, at('06:00')); f.history.saveOccasion({ ...lee({ title: 'Muted', muted: true }) }, at('06:00')); await f.time('07:00');
+      expect(f.calls.map(call => call.op === 'create' && call.fields.alert_minutes)).toEqual([said, said]);
+      f.db.prepare("UPDATE proactive_occasion_events SET written=json_set(written,'$.alert_minutes',json('null'))").run();
+      await f.time('07:01'); await f.time('07:02');
+      // An alert the owner has given it in the phone stays: nothing is written to a connected calendar.
+      expect(f.calls.slice(2)).toEqual(said === null ? [] : ['event-1', 'event-2'].map(source_id => ({ op: 'update', source_id, patch: { alert_minutes: 'usual' } })));
+    });
 });
 
 describe('D-407 slice 4 — the writer is the owner\'s own Calendar write', () => {
@@ -202,9 +217,18 @@ describe('D-407 slice 4 — the writer is the owner\'s own Calendar write', () =
       start_at: at('10:30', '2026-12-12'), end_at: at('11:30', '2026-12-12') });
     // A lost answer retried: the same event, not a second one.
     expect((await writer.create(choice, id, fields)).source_id).toBe(made.source_id);
-    expect(await writer.update('local', made.source_id, { summary: 'Dr. Lee, again', marked_private: false, alert_minutes: null })).toEqual({ marked_private: false });
+    expect(writer.noAlert('local')).toBe('usual');
+    expect(await writer.update('local', made.source_id, { summary: 'Dr. Lee, again', marked_private: false, alert_minutes: 'usual' })).toEqual({ marked_private: false });
     const edited = collection.table.get(made.source_id)!.event;
-    expect(edited.summary).toBe('Dr. Lee, again'); expect(edited.marked_private).toBeUndefined(); expect(edited.reminders).toBeUndefined();
+    expect(edited.summary).toBe('Dr. Lee, again'); expect(edited.marked_private).toBeUndefined();
+    // 2026-12-24 — no alert of the occasion's own leaves the owner's usual one, from the start as well, and "None" the owner then sets stays.
+    expect(edited).not.toHaveProperty('reminders');
+    const plain = await writer.create(choice, '1f0e0d0c-0b0a-4908-8706-050403020100', { ...fields, summary: 'Lunch', alert_minutes: 'usual' });
+    const lunch = () => collection.table.get(plain.source_id)!.event;
+    expect(lunch()).not.toHaveProperty('reminders');
+    await collection.applyVerifiedUpsert({ event: { ...lunch(), reminders: [] }, description_bytes: 0 });
+    await writer.update('local', plain.source_id, { summary: 'Late lunch' });
+    expect(lunch()).toMatchObject({ summary: 'Late lunch', reminders: [] });
     // D-407 slice 4b — its when as the calendar holds it, and whether it is gone, which a local calendar's own copy says.
     expect(writer.stored('local', made.source_id)).toEqual({ start_at: at('10:30', '2026-12-12'), end_at: at('11:30', '2026-12-12'), is_all_day: false,
       timezone: 'UTC', status: 'confirmed' });

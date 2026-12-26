@@ -1,7 +1,7 @@
 {
   "recipe_id": "rewrite-composed-mail",
   "chat_exposed": false,
-  "version": 1,
+  "version": 2,
   "ttl": 0,
   "metadata": {
     "name": "Rewrite a composed email",
@@ -20,21 +20,25 @@
     "sender_email": {
       "label": "Sender address",
       "type": "string",
+      "optional": true,
       "default": ""
     },
     "to": {
       "label": "To",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "cc": {
       "label": "Cc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "bcc": {
       "label": "Bcc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "style": {

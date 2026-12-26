@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { CalendarAdapterError, opGrantEntry, READABLE_COLLECTIONS, collectionGrantEntry } from '@recued/contracts';
+import { CalendarAdapterError, opGrantEntry, preapprovalShown, READABLE_COLLECTIONS, collectionGrantEntry } from '@recued/contracts';
 import { formatPreapprovalTelegramReview } from '../preapproval-telegram-delivery.js';
 import { preapprovalHash, validatePreparedFutureExecution } from '../preapproval-invocations.js';
 import { withResourceReview } from '../resource-review.js';
@@ -19,6 +19,11 @@ describe('durable preapproval of concrete Calendar and Records mutations', () =>
     expect(prepared).toMatchObject({ coverage: 'complete', eligible_members: 3 });
     const review = await first.storage.repository.review(prepared.proposal_id, first.responder);
     expect(review.members.map(member => member.resource_review?.resources[0]?.kind)).toEqual(['records', 'calendar', 'records']);
+    // 2026-12-25 — a change to a pack's record is headed by what it does and whose record it is. It was "Records 6e792047b1dd… Catalog".
+    expect(review.members[0]!.label).toMatch(/^Update [a-z]+ · [A-Z][A-Za-z ]+$/u);
+    const { rows, folded } = preapprovalShown(review, review.members[0]!);
+    expect(rows.map(([name]) => name)).not.toContain('Expected revision');
+    expect(Object.keys(folded).sort()).toEqual(['expected_revision', 'expected_version']);
     expect(review.members[0]!.resource_review?.resources[0]).toMatchObject({ before: { title: 'a' }, after: { title: 'Reviewed a' } });
     expect(first.row('a')!.title).toBe('a'); expect(first.calendarUpdates).not.toHaveBeenCalled(); expect(first.changed).not.toHaveBeenCalled();
     expect(formatPreapprovalTelegramReview(review)).toBeNull();
@@ -291,9 +296,14 @@ describe('durable preapproval of concrete Calendar and Records mutations', () =>
     if (kind === 'records') expect(f.row('a')!.title).toBe('Reviewed a');
     else expect(f.calendar.table.get('meeting')!.event.summary).toBe('Reviewed meeting');
     expect(f.row('b')!.title).toBe('b');
-    const state = await f.storage.repository.inspect(prepared.proposal_id);
-    expect(state.members[0]).toMatchObject({ status: 'succeeded', local_receipt: { kind: kind === 'records' ? 'records' : 'local_calendar' } });
-    expect(state.execution_status).toBe('partial');
+    // Killing the run can return before the committed local write finishes recording its receipt.
+    await expect.poll(async () => {
+      const state = await f.storage.repository.inspect(prepared.proposal_id);
+      return { member: state.members[0], execution: state.execution_status };
+    }, { timeout: 3000 }).toMatchObject({
+      member: { status: 'succeeded', local_receipt: { kind: kind === 'records' ? 'records' : 'local_calendar' } },
+      execution: 'partial',
+    });
     await expect(f.run(prepared.future_execution_ref)).rejects.toBeDefined();
     if (kind === 'records') expect(f.row('a')!._record.revision).toBe(1);
     else expect(f.calendarUpdates).toHaveBeenCalledTimes(1);

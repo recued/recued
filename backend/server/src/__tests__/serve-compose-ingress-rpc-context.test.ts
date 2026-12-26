@@ -45,7 +45,7 @@ import { createInMemoryCollection } from '@recued/storage';
 import { createMcpActionStore, type McpActionRecord } from '../mcp-action-store.js';
 import { resolveLlmGatewayRoute } from '../ports/llm-gateway/handler.js';
 import { llmGatewayWaitingTrailer } from '../ports/llm-gateway/held-calls.js';
-import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
+import { HELD_RESULT_EXPIRED_DETAIL } from '../chat-held-results.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..', '..', '..');
@@ -495,7 +495,7 @@ describe('composeIngressRpcContext — the gateway tells a late outcome from the
     const checkpointStore = { get: async () => null, listByRun: async () => [] };
     const { turnInput, content } = await nextRequest({ mcpActionStore, auditLog, checkpointStore }, ref);
     expect(turnInput.held_results).toHaveLength(1);
-    expect(turnInput.held_results![0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE });
+    expect(turnInput.held_results![0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL });
     expect((await mcpActionStore.getOwned(ref, 'tok-1'))?.status).toBe('failed');
     expect(content).not.toContain(ref);
   });
@@ -533,7 +533,7 @@ describe('composeIngressRpcContext — the gateway tells a late outcome from the
     // Live, 2026-11-02: the gateway's next request, 15 s after the expiry, still said "waiting".
     const { ref, turnInput, content } = await retiredJustNow('run-expired-now', 'RECIPE_APPROVAL_TIMEOUT');
     expect(turnInput.held_results).toHaveLength(1);
-    expect(turnInput.held_results![0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE });
+    expect(turnInput.held_results![0]).toMatchObject({ reason: 'plan_cancelled', detail: HELD_RESULT_EXPIRED_DETAIL });
     expect(content).not.toContain(ref);
   });
 

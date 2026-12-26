@@ -1,7 +1,7 @@
 /** D-265: the production admission/worker boundary for durable conversations. */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { RpcError, type ChatWithdrawnDraft, type ChatTurnAcceptance, type ChatTurnQueueSnapshot } from '@recued/contracts';
+import { RpcError, type ChatQueuedTurnStatus, type ChatWithdrawnDraft, type ChatTurnAcceptance, type ChatTurnQueueSnapshot } from '@recued/contracts';
 import type { ChatBroadcastEmitter, ChatOrchestrator, ChatTurnInput, ChatTurnAck } from './chat-orchestrator.js';
 import type { ChatKeyProvider, ChatStore } from './storage/chat-store.js';
 import { createChatTurnQueueStore, isChatQueueTerminal, type QueuedChatCommand } from './storage/chat-turn-queue-store.js';
@@ -16,6 +16,9 @@ export interface ChatTurnQueue {
   snapshot(session: string): Promise<ChatTurnQueueSnapshot>;
   /** A full wait also ends on cancellation, interruption and failure. */
   completed(turn: string): boolean;
+  /** D-419 slice 3 — how a turn ended, once it has, one that never began too: `gone` when its conversation was deleted,
+   *  `closed` when this worker stopped first and what became of it is not known here. */
+  ended(turn: string): Promise<ChatQueuedTurnStatus | 'gone' | 'closed'>;
   withdraw(session: string, turn: string): Promise<ChatWithdrawnDraft>;
   cancel(session: string, turn: string): Promise<void>;
   retry(session: string, turn: string, submission: string): Promise<ChatTurnAcceptance>;
@@ -158,7 +161,8 @@ export const withQueuedChatTurns = (
     } catch { /* No in-memory acceptance fallback. The durable rows survive a busy/full database. */
     } finally { pumping = false; }
   };
-  const timer = setInterval(pump, options.pollMs ?? 1000);
+  // A closed database never opens again, so the timer ends with it: left running, it holds the whole server in memory.
+  const timer = setInterval(() => { if (options.db.open) pump(); else clearInterval(timer); }, options.pollMs ?? 1000);
   timer.unref();
   const submit = async (command: QueuedChatCommand, submission: string, repeat?: boolean,
     beforeInsert?: (turn_id: string) => undefined, savedDraftRevision?: string): Promise<ChatTurnAcceptance> => {
@@ -231,6 +235,14 @@ export const withQueuedChatTurns = (
       return read.filter((entry) => taken.has(entry.row.turn_id)).map((entry) => entry.command);
     },
     completed: (turn) => options.db.open && journal.get(turn)?.status === 'completed',
+    ended: (turn) => new Promise((resolve) => {
+      if (closed) { resolve('closed'); return; }
+      waiters.set(turn, [...waiters.get(turn) ?? [], () => {
+        const status = closed || !options.db.open ? 'closed' as const : journal.get(turn)?.status ?? 'gone' as const;
+        resolve(status);
+      }]);
+      flushWaiters();
+    }),
     async commandOf(turn) {
       const row = journal.get(turn);
       return row === undefined ? undefined : journal.read(row);

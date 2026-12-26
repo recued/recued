@@ -2,7 +2,7 @@ import {
   eventSpanIn, zonedWallClockToEpochMs,
   type CollectionInstanceRow, type CollectionRecord, type CollectionSourceFreshness,
 } from '@recued/contracts';
-import { e, stampZone, renderActionIcon } from '@recued/ui-shared';
+import { e, stampZone, renderActionIcon, formatClientDateTime } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import type { DataCollectionListCaller, DataCollectionListInstancesCaller } from './bootstrap-data-route.js';
 import { COLLECTION_OPEN_RECORD_ACTION, COLLECTION_RECORD_ID_ATTR } from './collection-explorer.js';
@@ -335,7 +335,7 @@ export const createCalendarAgenda = (deps: {
       : source.instance.adapter_type === 'local' ? 'Local'
       : !fresh ? 'Sync status unknown' : fresh.degraded ? 'Needs attention' : fresh.pending > 0 ? 'Catching up'
       : fresh.last_success_at === null ? 'Not synced yet' : fresh.stale ? 'Out of date' : 'Synced';
-    const synced = fresh && fresh.last_success_at !== null ? new Date(fresh.last_success_at).toLocaleString() : null;
+    const synced = fresh && fresh.last_success_at !== null ? formatClientDateTime(fresh.last_success_at) : null;
     return `<div class="calendar-agenda-source"><label><input type="checkbox" ${AGENDA_FIELD}="source"
       ${AGENDA_SOURCE}="${e(slug)}" ${AGENDA_FOCUS}="${e('source:' + slug)}"${selected ? ' checked' : ''}>
       <span>${e(sourceLabel(source.instance))}</span></label><span class="calendar-agenda-muted">${e(status)}
@@ -486,7 +486,7 @@ export const createCalendarAgenda = (deps: {
       ${visible.filter(({ instance }) => instance.adapter_type === 'ics_feed' && instance.auth_state === 'degraded').map(({ instance }) => {
         const synced = instance.last_synced_at;
         return `<p role="status">${e(sourceLabel(instance))} could not refresh. ${synced === null
-          ? 'Waiting for its first successful sync.' : `Last synced ${e(new Date(synced).toLocaleString())}.`}</p>`;
+          ? 'Waiting for its first successful sync.' : `Last synced ${e(formatClientDateTime(synced))}.`}</p>`;
       }).join('')}
       ${visible.filter(source => source.error).map(source => `<p role="alert">${e(sourceLabel(source.instance))}: ${e(source.error!)}
         <button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}retry" ${AGENDA_SOURCE}="${e(source.instance.slug)}"

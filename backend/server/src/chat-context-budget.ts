@@ -29,8 +29,8 @@
 import {
   candidateSlotsForLayer,
   computeContextInputTokenBudget,
-  computeMaxTokens,
-  maxProvenAcceptedInput,
+  outputAllowance,
+  maxProvenRoomWithin,
   minEstimateTokenRatio,
   minKnownContextWindow,
   type LLMConfig,
@@ -46,10 +46,19 @@ import {
 } from '@recued/contracts';
 
 export interface ChatBudgetRoute {
+  readonly account_pool?: true;
   readonly layer: ChatModelRoutingLayer;
   readonly hint?: ChatModelHint;
   readonly source_id?: ChatModelSourceId;
 }
+
+/** Resolve an explicit scheduled pool selection against the current grants.
+ * The budget and dispatch must see the same candidates. No slot, default key
+ * or unrelated free source can take over if all connected entries stop. */
+export const accountPoolForSchedule = (config: LLMConfig): LLMConfig => {
+  const { slot_1: _fast, slot_2: _quality, free_pool, ...rest } = config;
+  return { ...rest, free_pool: (free_pool ?? []).filter(entry => entry.enabled && entry.ai_connection_id) };
+};
 
 /** The candidate set this turn could actually route to.
  *
@@ -60,6 +69,7 @@ export interface ChatBudgetRoute {
  *  pin there — and a budget computed over a wider set than the call can reach
  *  is a budget for the wrong endpoints. */
 export const chatCandidateSlots = (config: LLMConfig, route: ChatBudgetRoute) => {
+  if (route.account_pool) return candidateSlotsForLayer(accountPoolForSchedule(config), 'any');
   const forceLayer = chatModelLayerToForceLayer(route.layer);
   const pinSlot: 'slot_1' | 'slot_2' | undefined =
     forceLayer === 'byok'
@@ -88,6 +98,32 @@ export const resolveChatInputTokenBudget = (
   config: LLMConfig | undefined,
   route: ChatBudgetRoute,
 ): number | undefined => {
+  const resolved = resolveChatTokenBudgets(config, route);
+  return resolved === undefined ? undefined
+    : resolved.room !== undefined && resolved.counted < resolved.room ? resolved.room : resolved.counted;
+};
+
+/** 2026-12-21 (the owner: "do step 1") — the budget a FOLD's own call is held to: the window counted at the lowest
+ *  ratio any call has shown, with no floor.
+ *
+ *  ⛔⛔ THE FLOOR IS A MAIN PACKET'S, AND A FOLD'S PACKET IS NOT ONE. A main packet carries the tool catalog, which our
+ *  estimate counts high against the provider (about 2.1 estimated tokens a provider token on qwen3.7-plus); a fold's
+ *  call carries no catalog, only results, which count low (1.47–1.68 on the bench's cells, 1.04 at the lowest). So an
+ *  input a main packet proved is more than a fold's call of the same estimate can send: under the 64,000-token
+ *  window's floor of about 104,000 estimated tokens, a fold could read about 63,000 provider tokens. The lowest ratio
+ *  any call has shown is the fold's own, so the window counted at it is what the fold may read
+ *  (`shouldBrief`'s `briefBudgetTokens`). */
+export const resolveChatBriefTokenBudget = (
+  config: LLMConfig | undefined,
+  route: ChatBudgetRoute,
+): number | undefined => resolveChatTokenBudgets(config, route)?.counted;
+
+/** The two numbers both budgets come from: the window in our estimate's units (`counted`), and the room a main packet
+ *  may fill (`room`): the largest input a candidate accepted that left the reply its room, and what it left. */
+const resolveChatTokenBudgets = (
+  config: LLMConfig | undefined,
+  route: ChatBudgetRoute,
+): { readonly counted: number; readonly room: number | undefined } | undefined => {
   if (!config) return undefined;
   const candidates = chatCandidateSlots(config, route);
   const window = minKnownContextWindow(candidates);
@@ -98,7 +134,8 @@ export const resolveChatInputTokenBudget = (
   const modelHint: ModelHint =
     route.hint === 'fast' || route.hint === 'thinking' ? route.hint : 'quality';
   const reserved = candidates.reduce(
-    (max, slot) => Math.max(max, computeMaxTokens(modelHint, slot)),
+    // 2026-12-19 — what the call is sent with, room to think included (`outputAllowance`).
+    (max, slot) => Math.max(max, outputAllowance(modelHint, slot)),
     0,
   );
   const computed = computeContextInputTokenBudget(window, reserved);
@@ -108,11 +145,14 @@ export const resolveChatInputTokenBudget = (
   //   budget is the window's times the ratio each candidate has shown (`minEstimateTokenRatio`); until every candidate
   //   has shown one, it stays as it was.
   const ratio = minEstimateTokenRatio(candidates);
-  const budget = ratio === undefined ? computed : Math.floor(computed * ratio);
+  const counted = ratio === undefined ? computed : Math.floor(computed * ratio);
   // ⛔ Never trim below an input some candidate has already ACCEPTED — that
-  // would discard context demonstrably known to fit.
-  const floor = maxProvenAcceptedInput(candidates);
-  return floor !== undefined && budget < floor ? floor : budget;
+  // would discard context demonstrably known to fit. 2026-12-21: and FITTED — one the provider counted within the
+  // input room (`computed`, in its tokens) or did not count; an input that took the reply's room is not a floor.
+  // 2026-12-21 (the owner: "Ratio fix, then A/B") — and the room that input left, one estimated token a provider token
+  //   (`maxProvenRoomWithin`). With the floor alone, the fold calls' lower ratio held a main call to the largest packet
+  //   sent so far, and the page just read went out as a preview with a median 7,776 of the room's tokens unused.
+  return { counted, room: maxProvenRoomWithin(candidates, computed) };
 };
 
 /** Step the tool catalog down until it FITS, or until there is nothing leaner.

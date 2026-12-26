@@ -33,7 +33,7 @@ export const sigUrlFor = (manifestUrl: string): string => `${manifestUrl}.minisi
 export interface ReleaseCheckDeps {
   /** Embedded trusted release pubkey (minisign format). Empty → not-configured. */
   trustedPubkey: string;
-  /** Stable manifest URL; the detached sig is `<url>.minisig`. */
+  /** Stable manifest URL; the detached sig is `<url>.minisig`. Empty → not-configured. */
   manifestUrl: string;
   /** Fetch a URL as text. Throws on transport/HTTP failure. */
   fetchText: (url: string) => Promise<string>;
@@ -164,7 +164,7 @@ const effectiveFloor = (
 };
 
 export const runReleaseCheck = async (deps: ReleaseCheckDeps): Promise<ReleaseCheckResponse> => {
-  if (!deps.trustedPubkey || deps.trustedPubkey.length === 0) {
+  if (!deps.trustedPubkey || !deps.manifestUrl) {
     return { status: 'not-configured', ...echo(deps) };
   }
 
@@ -316,7 +316,7 @@ export type ResolveForApplyResult = ResolveForApplyOutcome & {
  *  (unsupported platform, docker-only artifacts) returns `no-artifact` — the
  *  binary apply path has nothing to install. */
 export const resolveForApply = async (deps: ReleaseCheckDeps): Promise<ResolveForApplyResult> => {
-  if (!deps.trustedPubkey || deps.trustedPubkey.length === 0) {
+  if (!deps.trustedPubkey || !deps.manifestUrl) {
     return { status: 'not-configured', report: { status: 'not-configured', ...echo(deps) } };
   }
 

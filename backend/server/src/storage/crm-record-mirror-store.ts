@@ -209,10 +209,12 @@ export interface CrmRecordMirrorStore
    *  🔑 `field` must be a DECLARED D-206 ref (`REF_FIELDS`) — an unknown one THROWS rather
    *  than quietly matching nothing. The closed vocabulary is what makes the json path safe
    *  to inline as a SQL literal, and inlining it is the only way the expression index is
-   *  used at all (a bound path degrades to a full scan of the scope — measured). */
+   *  used at all (a bound path degrades to a full scan of the scope — measured).
+   *
+   *  The filters of `list` narrow both alike: the page and its total. */
   listByRef(
     scope: EnrichmentScope,
-    opts: { field: string; value: string; limit?: number },
+    opts: { field: string; value: string } & MirrorListOptions,
   ): { rows: CrmRecordMirrorRow[]; total: number };
 }
 
@@ -312,10 +314,9 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
     upsertStmt.run(scope, target_id, serializeEnrichmentMeta(meta), now, now);
   };
 
-  const list: CrmRecordMirrorStore['list'] = (scope, opts = {}) => {
-    const limit = Math.min(Math.max(opts.limit ?? MIRROR_DEFAULT_LIMIT, 1), MIRROR_MAX_LIMIT);
-    const where: string[] = ['scope = ?'];
-    const args: unknown[] = [scope];
+  const filtersOf = (opts: MirrorListOptions): { and: string; args: unknown[] } => {
+    const where: string[] = [];
+    const args: unknown[] = [];
     if (opts.target_id !== undefined) {
       where.push('target_id = ?');
       args.push(opts.target_id);
@@ -353,12 +354,17 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
         args.push(path, max);
       }
     }
+    return { and: where.map(one => ` AND ${one}`).join(''), args };
+  };
+
+  const list: CrmRecordMirrorStore['list'] = (scope, opts = {}) => {
+    const limit = Math.min(Math.max(opts.limit ?? MIRROR_DEFAULT_LIMIT, 1), MIRROR_MAX_LIMIT);
+    const { and, args } = filtersOf(opts);
     const sql = `SELECT target_id, meta FROM ${CRM_RECORD_MIRROR_TABLE}
-                  WHERE ${where.join(' AND ')}
+                  WHERE scope = ?${and}
                ORDER BY updated_at DESC
                   LIMIT ?`;
-    args.push(limit);
-    const rows = db.prepare(sql).all(...args) as Record<string, unknown>[];
+    const rows = db.prepare(sql).all(scope, ...args, limit) as Record<string, unknown>[];
     const out: CrmRecordMirrorRow[] = [];
     for (const row of rows) {
       const target_id = row['target_id'];
@@ -474,38 +480,33 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
   // inlined as a LITERAL (never a bound parameter) — that is what lets SQLite use the
   // expression index, and it is safe precisely BECAUSE the vocabulary is a closed built-in
   // constant validated at module load.
-  const refStmts = new Map<string, { count: Database.Statement; page: Database.Statement }>();
-  for (const field of REF_FIELDS) {
-    refStmts.set(field, {
+  const refPair = (field: string, and = ''): { count: Database.Statement; page: Database.Statement } => {
+    const from = `FROM ${CRM_RECORD_MIRROR_TABLE} WHERE scope = ? AND json_extract(meta, '$.${field}') = ?${and}`;
+    return {
       // UNCAPPED, by nature: a COUNT is the completeness claim, and it deserializes nothing.
-      count: db.prepare(
-        `SELECT COUNT(*) AS n FROM ${CRM_RECORD_MIRROR_TABLE}
-           WHERE scope = ? AND json_extract(meta, '$.${field}') = ?`,
-      ),
-      page: db.prepare(
-        `SELECT target_id, meta FROM ${CRM_RECORD_MIRROR_TABLE}
-           WHERE scope = ? AND json_extract(meta, '$.${field}') = ?
-        ORDER BY updated_at DESC
-           LIMIT ?`,
-      ),
-    });
-  }
+      count: db.prepare(`SELECT COUNT(*) AS n ${from}`),
+      page: db.prepare(`SELECT target_id, meta ${from} ORDER BY updated_at DESC LIMIT ?`),
+    };
+  };
+  const refStmts = new Map(REF_FIELDS.map(field => [field, refPair(field)] as const));
 
   const listByRef: CrmRecordMirrorStore['listByRef'] = (scope, opts) => {
-    const stmts = refStmts.get(opts.field);
+    const declared = refStmts.get(opts.field);
     // ⛔ Fail LOUD. An unknown field would `json_extract` to NULL for every row and return a
     // confident, complete-looking ZERO — the exact silent-absence failure this door exists
     // to prevent, arriving through the door itself.
-    if (stmts === undefined) {
+    if (declared === undefined) {
       throw new Error(
         `crm_record_mirror.listByRef: '${opts.field}' is not a declared D-206 ref field ` +
           `(declared: ${REF_FIELDS.join(', ')})`,
       );
     }
     // The COMPLETE size — always, and independent of the page. This is the invariant.
-    const total = (stmts.count.get(scope, opts.value) as { n: number }).n;
+    const { and, args } = filtersOf(opts);
+    const stmts = and === '' ? declared : refPair(opts.field, and);
+    const total = (stmts.count.get(scope, opts.value, ...args) as { n: number }).n;
     const limit = Math.min(Math.max(opts.limit ?? MIRROR_DEFAULT_LIMIT, 1), MIRROR_MAX_LIMIT);
-    const raw = stmts.page.all(scope, opts.value, limit) as Record<string, unknown>[];
+    const raw = stmts.page.all(scope, opts.value, ...args, limit) as Record<string, unknown>[];
     const rows: CrmRecordMirrorRow[] = [];
     for (const row of raw) {
       const target_id = row['target_id'];

@@ -10,6 +10,15 @@
  *  primitive emits the grid + word-count line; the caller wraps with
  *  a panel and appends any error / action-bar / status hints.
  *
+ *  The typed words are covered on screen (discs, not letters) until
+ *  `shown`: a screen recording, a screen share or a screen-reading AI
+ *  takes whatever is painted. The cover is an inline style on every box,
+ *  so any host that mounts the grid covers it; a host stylesheet uncovers
+ *  the box being typed in with
+ *  `[data-recued-secret="hidden"] input:focus { -webkit-text-security: none !important }`.
+ *  What was typed stays each box's value, which a program that reads the
+ *  page (not the screen) can still see.
+ *
  *  Each grid on a page MUST get a unique `fieldName` + `idPrefix`.
  *  The field-event dispatchers in options.ts / sidebar.ts route edits
  *  by `data-{fieldName}` and the DOM ids — collisions would cross
@@ -44,6 +53,13 @@ export interface RecoveryGridProps {
   /** Extra class tokens on the `<p class="field-hint …">` count line.
    *  Default `rx-recovery-word-count`. */
   countClass?: string;
+  /** Paint the words as letters. Absent or false covers them. */
+  shown?: boolean;
+  /** `data-action` of a "Show the words" / "Hide the words" button under
+   *  the count line. Omit for no button. */
+  showAction?: string;
+  /** Class of that button. Default `rx-recovery-show`. */
+  showClass?: string;
 }
 
 export const recoveryGrid = (props: RecoveryGridProps): string => {
@@ -52,6 +68,8 @@ export const recoveryGrid = (props: RecoveryGridProps): string => {
   const countCls = props.countClass ?? 'rx-recovery-word-count';
   const disabledAttr = props.disabled ? 'disabled' : '';
   const filled = props.words.filter((w) => w.length > 0).length;
+  const shown = props.shown === true;
+  const cover = shown ? '' : '; -webkit-text-security:disc';
 
   const slots = props.words.map((word, i) => {
     const id = `${props.idPrefix}-${i}`;
@@ -67,14 +85,17 @@ export const recoveryGrid = (props: RecoveryGridProps): string => {
         spellcheck="false"
         autocapitalize="none"
         ${disabledAttr}
-        style="font-family:monospace; text-transform:lowercase" />
+        style="font-family:monospace; text-transform:lowercase${cover}" />
     </div>`;
   }).join('');
 
   return `
-    <div class="${e(wrapper)}">${slots}</div>
+    <div class="${e(wrapper)}" data-recued-secret="${shown ? 'shown' : 'hidden'}">${slots}</div>
     <p class="field-hint ${e(countCls)}">
       ${filled} of 24 words entered.
     </p>
+    ${props.showAction
+      ? `<button type="button" class="${e(props.showClass ?? 'rx-recovery-show')}" data-action="${e(props.showAction)}">${shown ? 'Hide the words' : 'Show the words'}</button>`
+      : ''}
   `;
 };

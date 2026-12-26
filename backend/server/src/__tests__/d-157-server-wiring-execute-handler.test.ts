@@ -551,7 +551,7 @@ describe('handleExecute D-157 server-wiring audit and ask fields', () => {
     );
     expect(firstAction).toMatchObject({
       status: 'partial',
-      status_message: '2 of 3 approved items completed.',
+      status_message: '2 of 3 approved items are done. The rest failed.',
       observed: { items: 3, succeeded: 2, failed: 1 },
       result: foreachResult,
     });
@@ -1005,7 +1005,7 @@ describe('handleExecute D-157 server-wiring audit and ask fields', () => {
 
     expect(await actions.get('action-skipped-foreach-1')).toMatchObject({
       status: 'partial',
-      status_message: '1 of 2 approved items completed.',
+      status_message: '1 of 2 approved items is done. The rest failed.',
       observed: { items: 2, succeeded: 1, failed: 1 },
       result: foreachResult,
     });
@@ -1058,7 +1058,7 @@ describe('handleExecute D-157 server-wiring audit and ask fields', () => {
 
     expect(await actions.get('action-detached-foreach-1')).toMatchObject({
       status: 'partial',
-      status_message: '2 of 3 approved items were handed off; 1 failed.',
+      status_message: '2 of 3 approved items were passed on; 1 failed.',
       observed: { items: 3, succeeded: 0, failed: 1, dispatched: 2 },
       handoff: {
         kind: 'deferred_execution',

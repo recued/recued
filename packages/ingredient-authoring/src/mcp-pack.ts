@@ -17,6 +17,7 @@ import {
   BULK_PACK_INSTALL_PERMISSION,
   GENERATED_PACK_PUBLISHER,
   RAW_OP_TOOL_PREFIX,
+  madePackTool,
   type CompositionIngredient,
   type IngredientManifest,
   type McpPackReviewRow,
@@ -454,15 +455,15 @@ export const mcpPackManifest = async (
   input: McpPackGenerationInput,
 ): Promise<Record<string, unknown>> => {
   const composition = await generateMcpPackComposition(input);
+  const name = input.display_name ?? input.connection.name;
   return {
     manifest_version: 2,
     slug: composition.slug,
     publisher: GENERATED_PACK_PUBLISHER,
-    name: input.display_name ?? input.connection.name,
+    name,
     description:
-      `Generated from the '${input.connection.name}' MCP connection's tools/list. `
-      + 'Recued vouches that this declaration was read faithfully from the server — '
-      + 'not for what the tools do.',
+      `Recued made this pack from the tools of your MCP server “${name}”. `
+      + 'It has not checked what those tools do.',
     version: 1,
     // Pack-level install permission. `BULK_PACK_INSTALL_PERMISSION` is mandatory
     // on every pack — it is what the install itself is authorized by, not a
@@ -492,17 +493,20 @@ export const mcpPackManifest = async (
  *  `ConnectionHealth.tool_hashes` (the CURRENT probe) to get drift. */
 export const mcpMintedHashesFromCatalog = async (
   catalog: IngredientManifest,
-): Promise<string[]> => {
-  const executes = catalog.surfaces?.api?.executes ?? {};
-  const descriptors: McpToolDescriptor[] = [];
-  for (const binding of Object.values(executes)) {
-    if (binding.kind !== 'mcp') continue;
-    const d: McpToolDescriptor = { name: binding.tool };
-    if (binding.arguments_schema !== undefined) d.input_schema = binding.arguments_schema;
-    descriptors.push(d);
-  }
-  return mcpMintedHashes(descriptors);
-};
+): Promise<string[]> => mcpMintedHashes(mcpToolsFromCatalog(catalog));
+
+/** The tools an INSTALLED generated pack was minted from, each with the words the
+ *  owner reviewed. Minting them again gives the pack its source back (D-418). */
+export const mcpToolsFromCatalog = (catalog: IngredientManifest): McpToolDescriptor[] =>
+  Object.entries(catalog.surfaces?.api?.executes ?? {}).flatMap(([operation, binding]) => {
+    if (binding.kind !== 'mcp') return [];
+    const description = catalog.operations?.[operation]?.description;
+    return [{
+      name: binding.tool,
+      ...(description !== undefined ? { description } : {}),
+      ...(binding.arguments_schema !== undefined ? { input_schema: binding.arguments_schema } : {}),
+    }];
+  });
 
 /** D-228 slice 3 — the UPSTREAM TOOL NAMES an installed catalog already
  *  dispatches, so a second surface offering the same tools can stand down.
@@ -602,11 +606,6 @@ export const mcpConnectionForPackSlug = async (
 export const looksLikeGeneratedMcpPackSlug = (slug: string): boolean =>
   /^mcp-[a-f0-9]{32}$/.test(slug);
 
-/** The trailing `_<descriptor-hash-8>` every generated op segment carries
- *  (`mcpToolOpSegment`). Anchored at the END so a label that itself contains an
- *  8-hex run is not mis-split. */
-const OP_SEGMENT_HASH_SUFFIX_RE = new RegExp(`^(.+)_[a-f0-9]{${String(ID_HASH_LEN)}}$`);
-
 /** Read a peer's tool name as a REFLECTION of some other server's tool, and
  *  return the label of that upstream tool.
  *
@@ -618,15 +617,8 @@ const OP_SEGMENT_HASH_SUFFIX_RE = new RegExp(`^(.+)_[a-f0-9]{${String(ID_HASH_LE
  *
  *  `undefined` for every tool a peer owns itself, including its native
  *  `recued_*` verbs and its ordinary marketplace pack ops. */
-const reflectedUpstreamLabel = (toolName: string): string | undefined => {
-  if (!toolName.startsWith(RAW_OP_TOOL_PREFIX)) return undefined;
-  const segments = toolName.slice(RAW_OP_TOOL_PREFIX.length).split('.');
-  if (segments.length !== 3) return undefined;
-  const [publisher, pack, operation] = segments as [string, string, string];
-  if (publisher !== GENERATED_PACK_PUBLISHER) return undefined;
-  if (!looksLikeGeneratedMcpPackSlug(pack)) return undefined;
-  return OP_SEGMENT_HASH_SUFFIX_RE.exec(operation)?.[1];
-};
+const reflectedUpstreamLabel = (toolName: string): string | undefined =>
+  (toolName.startsWith(RAW_OP_TOOL_PREFIX) ? madePackTool(toolName.slice(RAW_OP_TOOL_PREFIX.length)) : undefined);
 
 /** What a loopback subtraction kept and what it removed. `dropped` is not
  *  bookkeeping — an auto-mint reports it, so an owner who wonders where a tool

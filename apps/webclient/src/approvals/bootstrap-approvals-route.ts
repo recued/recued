@@ -26,10 +26,13 @@ import {
   type ChatPlanCardDecision,
 } from '@recued/ui-shared/approval-card';
 import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
-import { renderActionLabel } from '@recued/ui-shared/icon-render';
+import { renderActionIcon, renderActionLabel } from '@recued/ui-shared/icon-render';
 import { APPROVAL_VIEW_NAV_STYLES, createApprovalViewNav } from './review-layout.js';
 import { APPROVALS_ROUTE_CHROME_STYLES } from './decisions-workspace-styles.js';
 import { createPersonWaitsSection, PERSON_WAITS_STYLES, type PersonWaitsCallers } from './person-waits-section.js';
+import {
+  ARRIVAL_SUGGESTION_ASK_STYLES, createArrivalSuggestionAsks, renderArrivalSuggestionAskLine, type ArrivalSuggestionCallers,
+} from '../automation/arrival-suggestions.js';
 import { browserApprovalReference, canonicalJSONStringify } from '@recued/contracts';
 import type {
   AiAutomationAskKind,
@@ -41,6 +44,7 @@ import type {
   ServerPendingAsk,
 } from '@recued/contracts';
 import { tookOverWords } from '../chat/ai-automation-case-bar.js';
+import { askGoalLinks } from '../goals/goal-links.js';
 import { askKindApprovedWords, openAskKindApproval } from './ask-kind-approval.js';
 
 import {
@@ -55,6 +59,7 @@ import {
 } from './asks-panel.js';
 import {
   aiAutomationAskLinks,
+  askEmailLinks,
   heldAskChatLink,
   heldBatchCallLinks,
   pendingChatPlanHref,
@@ -144,6 +149,7 @@ export const APPROVALS_ROUTE_STYLES = [
   APPROVAL_VIEW_NAV_STYLES,
   APPROVALS_ROUTE_CHROME_STYLES,
   PERSON_WAITS_STYLES,
+  ARRIVAL_SUGGESTION_ASK_STYLES,
 ].join('\n');
 
 // ════════════════════════════════════════════════════════════════
@@ -259,6 +265,8 @@ export interface BootstrapApprovalsRouteOptions {
   /** D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, each with Cancel and no Approve. Absent: the
    *  section is not shown. */
   personWaits?: PersonWaitsCallers;
+  /** D-348 slice 4c — which asks are a suggestion's held change: each names its suggestion and links to its email. */
+  arrivalSuggestions?: Pick<ArrivalSuggestionCallers, 'list'>;
   openPlanRevision?: (record: ChatPlanRecord) => void;
   now?: () => number;
 }
@@ -403,6 +411,9 @@ export const bootstrapApprovalsRoute = (
   const routeRoot = doc.createElement('div');
   routeRoot.setAttribute(APPROVALS_ROUTE_HOST_ATTR, '');
   const askNoteDrafts = createAskNoteDrafts(doc, routeRoot);
+  // D-348 slice 4c — read when the asks waiting change; painted again when what it knows changed.
+  const arrivalSuggestionAsks = opts.arrivalSuggestions !== undefined
+    ? createArrivalSuggestionAsks(opts.arrivalSuggestions, () => renderDecisions()) : undefined;
 
   const header = doc.createElement('header');
   header.className = 'approvals-header';
@@ -411,12 +422,19 @@ export const bootstrapApprovalsRoute = (
   heading.className = 'approvals-title';
   heading.setAttribute(APPROVALS_ROUTE_HEADING_ATTR, '');
   heading.textContent = 'Approvals';
-  header.appendChild(heading);
+  const summary = doc.createElement('p');
+  summary.className = 'approvals-summary';
+  summary.setAttribute(APPROVALS_ROUTE_SUMMARY_ATTR, '');
+  summary.setAttribute('role', 'status');
+  const title = doc.createElement('div');
+  title.className = 'approvals-heading';
+  title.append(heading, summary);
+  header.appendChild(title);
+  header.appendChild(createApprovalViewNav(doc, 'pending'));
   if (opts.searchReturnHash) {
     const back = doc.createElement('a'); back.className = 'approvals-refresh'; back.href = opts.searchReturnHash;
     back.textContent = 'Back to search'; header.appendChild(back);
   }
-  const viewNav = createApprovalViewNav(doc, 'pending');
 
   const refreshButton = doc.createElement('button');
   refreshButton.type = 'button';
@@ -425,7 +443,6 @@ export const bootstrapApprovalsRoute = (
   refreshButton.innerHTML = renderActionLabel('refresh', 'Refresh');
   header.appendChild(refreshButton);
   routeRoot.appendChild(header);
-  routeRoot.appendChild(viewNav);
   const searchLanding = doc.createElement('p');
   searchLanding.hidden = true; searchLanding.tabIndex = -1;
   searchLanding.setAttribute('data-decision-search-landing', ''); searchLanding.setAttribute('role', 'status');
@@ -439,7 +456,7 @@ export const bootstrapApprovalsRoute = (
 
   let decisionFilter: DecisionFilter = 'all', decisionQuery = (opts.initialDecisionQuery ?? '').slice(0, 512);
   type RenderedDecision = {
-    id: string; kind: DecisionKind; card: HTMLElement; text: string; title: string; sortAt: number;
+    id: string; kind: DecisionKind; card: HTMLElement; text: string; title: string; about: string; sortAt: number;
   };
   const decisionKey = (row: { id: string; kind: DecisionKind }): string => `${row.kind}:${row.id}`;
   let renderedCards: RenderedDecision[] = [];
@@ -454,10 +471,14 @@ export const bootstrapApprovalsRoute = (
   let pendingSearchLabels = Number(!!opts.recipeNamesCaller) + Number(!!opts.pairListCaller);
   const filters = doc.createElement('section'); filters.className = 'approvals-filters'; filters.setAttribute('aria-label', 'Filter pending decisions');
   const searchRow = doc.createElement('div'); searchRow.className = 'approvals-search-row';
-  const searchLabel = doc.createElement('label'); searchLabel.className = 'approvals-search-label'; searchLabel.textContent = 'Search pending decisions';
+  const searchLabel = doc.createElement('label');
+  searchLabel.className = 'approvals-search-label';
+  searchLabel.innerHTML = renderActionIcon('search');
   const searchInput = doc.createElement('input'); searchInput.type = 'search'; searchInput.value = decisionQuery; searchInput.maxLength = 512;
-  searchInput.autocomplete = 'off'; searchInput.placeholder = 'Recipe, tool, or request text'; searchInput.className = 'approvals-search-input';
-  searchInput.setAttribute('aria-label', 'Search pending decisions'); searchLabel.appendChild(searchInput); searchRow.appendChild(searchLabel);
+  searchInput.autocomplete = 'off'; searchInput.placeholder = 'Search decisions'; searchInput.className = 'approvals-search-input';
+  searchInput.setAttribute('aria-label', 'Search pending decisions');
+  searchLabel.appendChild(searchInput);
+  searchRow.appendChild(searchLabel);
   const clearFilters = doc.createElement('button'); clearFilters.type = 'button'; clearFilters.className = 'approvals-filter-button';
   clearFilters.textContent = 'Clear filters'; clearFilters.hidden = true; searchRow.appendChild(clearFilters);
   const typeFilters = doc.createElement('div'); typeFilters.className = 'approvals-type-filters';
@@ -481,12 +502,6 @@ export const bootstrapApprovalsRoute = (
   nextDecision.textContent = 'Next matching decision';
   reviewNavigation.append(reviewCount, previousDecision, nextDecision);
   if (reviewingSearch) routeRoot.appendChild(reviewNavigation);
-
-  const summary = doc.createElement('p');
-  summary.className = 'approvals-summary';
-  summary.setAttribute(APPROVALS_ROUTE_SUMMARY_ATTR, '');
-  summary.setAttribute('role', 'status');
-  routeRoot.appendChild(summary);
 
   // Persistent live region: mutating a node that is already mounted is
   // reliably announced; rebuilding a role=status node with every render is
@@ -1067,13 +1082,25 @@ export const bootstrapApprovalsRoute = (
         ...heldAskChatLink(ask),
         // D-410 slice 4b — an AI automation's case, and the record its call acts on.
         ...aiAutomationAskLinks(ask),
+        // D-423 P3b — the email a typed number came in.
+        ...askEmailLinks(ask),
         // D-410 slice 10, part 3 — a held batch, each of its calls' cases.
         ...heldBatchCallLinks(ask),
+        // D-419 §5.11 — the goals it serves.
+        ...askGoalLinks(ask),
       },
     );
     // D-410 slice 4a, part 2's last step — the other asks of its kind, to approve every one at once (§15.5).
     const kindRow = renderAskKindRow(ask);
     if (kindRow !== null) card.appendChild(kindRow);
+    // D-348 slice 4c — a suggestion's held change: what it is, and its email, where its card takes every answer.
+    const suggestion = arrivalSuggestionAsks?.of(ask.ask_id);
+    if (suggestion !== undefined) {
+      const line = renderArrivalSuggestionAskLine(doc, suggestion);
+      const title = Array.from(card.children).find((child) => child.className === 'rx-ask-card-title');
+      if (title !== undefined) title.after(line);
+      else card.prepend(line);
+    }
     return card;
   };
 
@@ -1154,13 +1181,15 @@ export const bootstrapApprovalsRoute = (
         renderDesktopQueue();
       }
       target.card.setAttribute('tabindex', '-1');
-      if (reviewingSearch || desktopBreakpoint?.matches) target.card.scrollIntoView?.({ block: 'nearest' });
+      // Start a long review at its heading, never at its decision buttons.
+      const tall = target.card.offsetHeight > opts.root.clientHeight;
+      target.card.scrollIntoView?.({ block: tall ? 'start' : 'nearest' });
       target.card.focus?.({ preventScroll: true });
       return;
     }
     const fallback = reviewingSearch ? reviewCount : heading;
     fallback.setAttribute('tabindex', '-1');
-    if (reviewingSearch) fallback.scrollIntoView?.({ block: 'nearest' });
+    fallback.scrollIntoView?.({ block: 'nearest' });
     fallback.focus?.({ preventScroll: true });
   };
 
@@ -1252,6 +1281,12 @@ export const bootstrapApprovalsRoute = (
       const age = formatAskAge(row.sortAt, timestamp);
       meta.textContent = age ? `${DECISION_KIND_LABEL[row.kind]} · ${age}` : DECISION_KIND_LABEL[row.kind];
       button.appendChild(title);
+      if (row.about !== '') {
+        const about = doc.createElement('span');
+        about.className = 'approvals-queue-about';
+        about.textContent = row.about;
+        button.appendChild(about);
+      }
       button.appendChild(meta);
       button.addEventListener('click', () => selectQueueDecision(key));
       queue.appendChild(button);
@@ -1312,15 +1347,25 @@ export const bootstrapApprovalsRoute = (
 
   const restoreDecisionActionFocus = (
     target: ({ rowId: string; kind: DecisionKind } & DecisionActionTarget) | null,
+    changedConfirmation: boolean,
   ): void => {
     if (target === null) return;
     const row = renderedCards.find(candidate => !candidate.card.hidden && candidate.id === target.rowId && candidate.kind === target.kind);
     if (!row || (desktopBreakpoint?.matches && decisionKey(row) !== desktopSelection)) return;
-    findDescendantByAttr(
-      row.card,
-      target.attr,
-      target.value,
-    )?.focus?.({ preventScroll: true });
+    const button = findDescendantByAttr(row.card, target.attr, target.value);
+    button?.focus?.({ preventScroll: true });
+    if (!button || doc.activeElement !== button) return;
+
+    // A repaint can shrink the list enough to reset the surrounding scroll
+    // position. Reveal the active action and its own feedback together, even
+    // when the evidence above them is taller than the available space.
+    if (actionFocusOwner?.kind === row.kind && actionFocusOwner.rowId === row.id) {
+      const feedback = row.card.querySelector?.<HTMLElement>(':scope > [role="alert"]:not([hidden])');
+      feedback?.scrollIntoView?.({ block: 'nearest' });
+      button.scrollIntoView?.({ block: 'nearest' });
+    } else if (changedConfirmation) {
+      button.scrollIntoView?.({ block: 'nearest' });
+    }
   };
 
   /** Preserve the focused card across a benign repaint. When its decision was
@@ -1350,15 +1395,15 @@ export const bootstrapApprovalsRoute = (
     if (disposed) return;
     const noteFocus = askNoteDrafts.capture(askSnapshot.asks);
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
-    const filterOwnsFocus = activeElement === searchInput || activeElement === clearFilters
-      || [...filterButtons.values()].some(button => button === activeElement)
-      || activeElement?.getAttribute?.(PENDING_QUEUE_KEY_ATTR) != null
-      || (reviewingSearch && activeElement !== null && activeElement !== undefined
-        && containsElement(routeRoot, activeElement) && !decisionCardContaining(activeElement));
     const focusedRow = activeElement ? decisionCardContaining(activeElement) : undefined;
+    // WebKit can focus the surrounding main or tabpanel on a button tap.
+    // Those are fallbacks like body. Never take focus back from a filter,
+    // queue tab, Refresh, or a control outside this view.
+    const outsideDecision = activeElement != null && activeElement !== doc.body
+      && activeElement !== opts.root && activeElement !== reviewPane && !focusedRow;
     const pendingOwner = actionFocusOwner && { id: actionFocusOwner.rowId, kind: actionFocusOwner.kind };
     const ownsSelectedDecision = pendingOwner && (!desktopBreakpoint?.matches || decisionKey(pendingOwner) === desktopSelection);
-    const focusOwner = focusedRow ?? (!filterOwnsFocus && ownsSelectedDecision ? pendingOwner : null);
+    const focusOwner = focusedRow ?? (!outsideDecision && ownsSelectedDecision ? pendingOwner : null);
     const focusedCardId = focusOwner?.id ?? null;
     const focusedKey = focusOwner ? decisionKey(focusOwner) : null;
     const focusedApprovalAction = activeElement?.closest?.(
@@ -1375,7 +1420,7 @@ export const bootstrapApprovalsRoute = (
       CHAT_PLAN_CARD_ACTION_ATTR,
     ) ?? focusedPlanAction?.getAttribute?.(CHAT_PLAN_CARD_ACTION_ATTR)
       ?? null;
-    const decisionActionFocus = filterOwnsFocus ? null : requestedApprovalActionFocus !== null
+    const decisionActionFocus = outsideDecision ? null : requestedApprovalActionFocus !== null
       ? {
           rowId: requestedApprovalActionFocus.rowId,
           kind: 'gate' as const,
@@ -1402,6 +1447,7 @@ export const bootstrapApprovalsRoute = (
               && actionFocusOwner.action !== null
             ? { rowId: actionFocusOwner.rowId, kind: actionFocusOwner.kind, ...actionFocusOwner.action }
             : null;
+    const changedConfirmation = requestedApprovalActionFocus !== null;
     requestedApprovalActionFocus = null;
     for (const [id, error] of secretErrors) {
       const current = askSnapshot.asks.find(ask => ask.ask_id === id);
@@ -1535,6 +1581,7 @@ export const bootstrapApprovalsRoute = (
       renderedCards.push({
         id: row.id, kind: row.kind, card, text: decisionSearchText(card),
         title: cardTitle?.textContent?.trim() || card.getAttribute('aria-label') || DECISION_KIND_LABEL[row.kind],
+        about: Array.from(card.children).find(child => child.className === 'rx-ask-card-about')?.textContent?.trim() ?? '',
         sortAt: row.sortAt,
       });
       nextNodes.push(card);
@@ -1545,7 +1592,7 @@ export const bootstrapApprovalsRoute = (
     const noteFocusRestored = askNoteDrafts.restore(noteFocus);
     reconcileDecisionFocus(noteFocusRestored ? null : focusedKey);
     applyFocus();
-    restoreDecisionActionFocus(decisionActionFocus);
+    if (!noteFocusRestored) restoreDecisionActionFocus(decisionActionFocus, changedConfirmation);
     renderChrome();
   };
 
@@ -1874,6 +1921,7 @@ export const bootstrapApprovalsRoute = (
     emptyCopy: null,
     onChange: (next) => {
       askSnapshot = next;
+      arrivalSuggestionAsks?.asks(next.asks.map((ask) => ask.ask_id));
       renderClosed(next.closed);
       const liveAskIds = new Set(next.asks.map((ask) => ask.ask_id));
       for (const id of [...askResolveErrors.keys()]) {
@@ -1900,6 +1948,12 @@ export const bootstrapApprovalsRoute = (
         void doRefreshApprovals();
       }),
     );
+  }
+  // 2026-12-25 — a colleague wrote back: the notice that says so opens this page, so one already open reads the waits again.
+  if (personWaits !== undefined && opts.subscribe !== undefined) {
+    unsubscribers.push(opts.subscribe('notification.notify', (event) => {
+      if (!disposed && event.link_url === '#approvals') void personWaits.refresh();
+    }));
   }
   // Re-render for both snapshot-state and live-map changes. Also prune
   // in-flight/error state after authoritative reconciliation removes a row.
@@ -2066,6 +2120,7 @@ export const bootstrapApprovalsRoute = (
       planRevision.dispose();
       resolvingSecrets.clear(); secretErrors.clear();
       askNoteDrafts.dispose();
+      arrivalSuggestionAsks?.dispose();
       renderedCards = [];
       searchInput.removeEventListener('input', onSearchInput); searchInput.removeEventListener('keydown', onSearchKeydown); clearFilters.removeEventListener('click', onClearFilters);
       previousDecision.removeEventListener('click', onPreviousDecision); nextDecision.removeEventListener('click', onNextDecision);

@@ -92,7 +92,9 @@ export const describePreapprovalInvocation = (
   return { kind: 'resolved', call: {
     material: {
       op_id: opId, ingredient_slug: call.slug, family: runtime.family, identity_version: 1,
-      definition_hash: preapprovalHash(parsePreapprovalJson(manifest)),
+      // Not through `parsePreapprovalJson`, which refuses an `undefined`: until a restart a catalog has one for each
+      // option its pack leaves out. The hash skips them, so it is the same before and after.
+      definition_hash: preapprovalHash(manifest),
       binding_hash: preapprovalHash({ dispatcher: binding, runtime: runtime.binding }),
       ...(runtime.dispatch_snapshot !== undefined ? { dispatch_snapshot: runtime.dispatch_snapshot } : {}),
       ...(runtime.resource_review ? { resource_review: structuredClone(runtime.resource_review) } : {}),

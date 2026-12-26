@@ -1,10 +1,11 @@
 /** D-322 §22 — account usage and recorded API checks, without credentials or vendor payloads. */
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { ManagedOAuthAccountUsage } from '@recued/contracts';
 import { effectiveConnectionHealth } from '@recued/contracts';
 
 const escape = (value: string): string => value.replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
-const when = (value: number | undefined): string => value === undefined ? 'Not recorded' : new Date(value).toLocaleString();
+const when = (value: number | undefined): string => value === undefined ? 'Not recorded' : formatClientDateTime(value);
 const statusLabel = { ok: 'API check passed', auth_failed: 'Sign-in or permissions need attention',
   unreachable: 'API could not be reached', unknown: 'API access needs a check' } as const;
 const useLabel = { pack: 'Pack', mail: 'Mail', calendar: 'Calendar', file: 'Files', recipe: 'Recipe', dish: 'Dish', schedule: 'Schedule' } as const;

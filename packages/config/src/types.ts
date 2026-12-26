@@ -19,11 +19,13 @@ export interface BootstrapConfig {
    *  port is set in Settings). `--port` and `PORT` win over it — see
    *  `backend/server/src/cli/resolve-bind-port.ts`. */
   bind_port: number;
-  /** Whether the server accepts inbound webhooks at all: Slack, Telegram and
-   *  vendor callbacks. `false` composes no inbound listeners and the path-router
-   *  404s every webhook / hook request; `true` composes all three. It opens no
-   *  port of its own — webhooks are paths on the server's own port, so that is
-   *  the port an operator makes reachable. Public delivery also needs a public
+  /** Whether the server accepts webhooks from the internet: Slack, Telegram and
+   *  vendor callbacks. `false` composes no listener for them and the path-router
+   *  404s those requests; `true` composes all three. A webhook from the owner's
+   *  own network (`POST /v1/webhooks/<id>` over the LAN listener) does not ask it
+   *  since D-201 Slice 10CC: only LAN ticked for `/webhooks` on the Exposure page.
+   *  It opens no port of its own — webhooks are paths on the server's own port, so
+   *  that is the port an operator makes reachable. Public delivery also needs a public
    *  host + the runtime key `collection.webhook.public_reachable` (or the older
    *  `RECUED_PUBLIC_REACHABLE`) — self-host only, never relayed via the cloud,
    *  per D-096.

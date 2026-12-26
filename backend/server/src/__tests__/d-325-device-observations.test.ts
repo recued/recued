@@ -1,10 +1,10 @@
 import Database from 'better-sqlite3';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolveDeep, type AssetClassPreset, type BulkPackManifest, type ExecutionSource, type RecipeDefinition } from '@recued/contracts';
+import { resolveDeep, type AssetClassPreset, type BulkPackManifest, type ExecutionSource, type YoursCommand, type RecipeDefinition } from '@recued/contracts';
 import { executeRecipe, type ExecutionContext } from '@recued/engine';
 import { lowerOpStepRecipe, parseRecipe, canonicalJsonString, canonicalRecipeDefinition } from '@recued/recipes';
 import { createKernelAdapter } from '@recued/ingredients';
@@ -51,10 +51,69 @@ const fixture = async () => {
       } };
     return { result: await executeRecipe(ctx), steps: ctx.stores.step };
   };
-  return { work, yours, recipes, asset_id: created.id!, binding_id: enrolled.id!, run };
+  const review = async () => {
+    const state = await yours.snapshot({ asset_id: created.id });
+    const asset = state.assets[0]!;
+    const source = state.observation_recipes![0]!;
+    const intent = { asset_id: asset.id, asset_created_at: asset.created_at, request_id: 'writer:' + randomUUID() };
+    const expected_revision = state.writer_reviews!.find(row => row.recipe_id === source.id)!.revision;
+    return {
+      save: { ...intent, expected_revision, action: 'binding.save' as const, recipe_id: source.id, expected_recipe_hash: source.hash, fields: ['readings.battery'] },
+      disable: { ...intent, expected_revision, action: 'binding.disable' as const, id: enrolled.id! },
+      resolve: { ...intent, action: 'binding.resolve' as const },
+    };
+  };
+  const send = (input: YoursCommand) => yours.command(input, owner, 'webclient');
+  return { work, yours, recipes, review, send, asset_id: created.id!, binding_id: enrolled.id!, run };
 };
 const point = (at: number, state: string) => ({ entity_id: 'light.porch', state, last_changed: new Date(at).toISOString() });
 describe('D-325 real installed recipe observation writers', () => {
+  it('rejects unreviewed writes and protects both sides of a writer decision, even after disable and re-enable', async () => {
+    const f = await fixture();
+    const old = await f.review();
+    await expect(f.send({ action: 'binding.disable', asset_id: f.asset_id, id: f.binding_id })).rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(f.send({ ...old.save, expected_revision: undefined })).rejects.toMatchObject({ code: 'resource_changed' });
+    await f.send((await f.review()).save);
+    await expect(f.send(old.disable)).rejects.toMatchObject({ code: 'resource_changed' });
+    const draft = await f.review();
+    await f.send((await f.review()).disable);
+    await expect(f.send(draft.save)).rejects.toMatchObject({ code: 'resource_changed' });
+    await f.send((await f.review()).save);
+    await expect(f.send(draft.disable)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.work.listAssetObservationBindings(f.asset_id)).toMatchObject([{ enabled: true, fields: ['readings.battery'] }]);
+  });
+
+  it('returns the saved outcome without restoring permission after a later disable and fences delayed writes', async () => {
+    const f = await fixture();
+    const first = await f.review();
+    const result = await f.send(first.save);
+    const off = await f.review();
+    await f.send(off.disable);
+    expect(await f.send(first.save)).toMatchObject({ id: result.id, writer_resolution: 'saved' });
+    expect(await f.send(first.resolve)).toMatchObject({ writer_resolution: 'saved' });
+    expect(await f.send(off.resolve)).toMatchObject({ writer_resolution: 'disabled' });
+    await expect(f.send({ ...first.save, fields: ['observations.problem'] })).rejects.toMatchObject({ code: 'resource_changed' });
+    const pending = await f.review();
+    expect(await f.send(pending.resolve)).toMatchObject({ writer_resolution: 'stopped' });
+    await expect(f.send(pending.save)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.work.listAssetObservationBindings(f.asset_id)).toMatchObject([{ enabled: false, fields: ['readings.battery'] }]);
+  });
+
+  it('binds access to the asset identity and installed definition that were reviewed', async () => {
+    const f = await fixture();
+    const first = await f.review();
+    await f.yours.command({ action: 'asset.update', id: f.asset_id, patch: { name: 'Changed sensor' } }, owner);
+    await expect(f.send(first.save)).rejects.toMatchObject({ code: 'resource_changed' });
+    const draft = await f.review();
+    const next = recipe(); next.metadata.description += ' Next';
+    f.recipes.save(next, 'recued-core', 'bundled', Date.now(), 'home-assistant');
+    await expect(f.send(draft.save)).rejects.toMatchObject({ code: 'resource_changed' });
+    await f.send((await f.review()).save);
+    const bindings = f.work.listAssetObservationBindings(f.asset_id);
+    expect(bindings.find(row => row.enabled)?.fields).toEqual(['readings.battery']);
+    expect(bindings.find(row => row.id === f.binding_id)?.enabled).toBe(false);
+  });
+
   it('enrolls a version and rejects an inline changed recipe at the real kernel/store boundary', async () => {
     const f = await fixture(); expect(parseRecipe(recipe()).ok).toBe(true);
     const now = Date.now(); const changed = recipe(); changed.metadata.description += ' altered';

@@ -1,9 +1,12 @@
 import { downloadStoredFile } from '../files/file-preview.js';
 import { mountPromptSchedulesPanel, type PromptScheduleClient } from '../automation/prompt-schedules-panel.js';
 import type { PromptRecoveryStore } from '../automation/prompt-draft-recovery.js';
-import { AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL, approvalValueLabel, episodeRecordChecklist, isMentionOnlyEmail, memorySaveConflictRows, renderResourceReview, tier1CallDetails, tier1CallTitle, type ApprovalValueLabels, type MemoryClaim } from '@recued/contracts';
+import { AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL, approvalValueLabel, calendarWriteLine, emptiesDetail, episodeRecordChecklist, gatheredEmpties, isMentionOnlyEmail, isTier1RecordLabel, isUnseenRowLabel, memorySaveConflictRows, renderResourceReview, rowsWithUnseenSaid, SAME_TIME_ROW, tier1CallDetails, tier1DetailLabel, tier1CallTitle, tier1CallsDetails, withUnseenSaid, type ApprovalValueLabels, type CalendarWriteLine, type MemoryClaim } from '@recued/contracts';
 import { chatNextStepKey, chatNextStepRefsOf, chatNextStepsOfMessage, chatSetupFeaturesOf, type ChatNextStepRef } from '@recued/contracts';
+import { emailSetupHref, emailSetupSuggestion } from '../automation/email-automation-entry.js';
 import { appendContinue, offersContinue } from './continue-answer.js';
+import { createPrivateChecks } from '../automation/private-checks.js';
+import { ARRIVAL_OFFERS_STYLES, createArrivalOffers } from '../automation/arrival-offers.js';
 import { localUpdateUndoControl, hasLocalUpdateUndoWork, type LocalUpdateUndoCallers } from '../approvals/local-update-undo.js';
 import { chatStopAllowingControl, type ChatStopAllowingCaller } from './stop-allowing-control.js';
 import { copyComposerRecoveryDraft, hasComposerRecoveryDraft, type ChatComposerRecoveryDraft, type ChatRouteRecoveryDraft } from './draft-recovery.js';
@@ -40,6 +43,7 @@ import {
   isChatToolCallRecord,
   type ListPageFields,
   type ListPageRequest,
+  isGoalTurnSource,
   isOwnerQuestionSource,
   type ChatBranchOrigin,
   type ChatQuestionRevisionDraft,
@@ -626,6 +630,7 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
   (method: 'ai_automation.action.wrong_call', payload: import('@recued/contracts').AiAutomationWrongCallRequest): Promise<import('@recued/contracts').AiAutomationWrongCallResult>;
   (method: 'ai_automation.case.hand_back', payload: { case_id: string }): Promise<AiAutomationHandBackResult>;
   /** D-410 slice 12e, its fifth part — the owner's Done on a tenant's request (ruling 32). */
+  (method:'ai_automation.case.visit_cancelled',payload:{case_id:string; revision:string}):Promise<AiAutomationTenantRequestDoneResult>;
   (method: 'ai_automation.case.done', payload: { case_id: string }): Promise<AiAutomationTenantRequestDoneResult>;
   (method: 'chat.session.rename', payload: ChatSessionRenameRequest): Promise<ChatSessionRenameResult>;
   (
@@ -1390,6 +1395,8 @@ export const CHAT_ROUTE_CHROME_STYLES = `
 [${CHAT_ROUTE_TOOL_DETAILS_ATTR}] summary {
   cursor: pointer;
 }
+[${CHAT_ROUTE_LATE_RESULT_ATTR}] > summary .list-preview { display: block; overflow-wrap: anywhere; }
+[${CHAT_ROUTE_LATE_RESULT_ATTR}][open] > summary .list-preview { display: none; }
 [${CHAT_ROUTE_LATE_RESULT_ATTR}] dl {
   display: grid;
   gap: 2px;
@@ -1409,6 +1416,7 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   margin: 0;
   min-width: 0;
   color: var(--fg);
+  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 [${CHAT_ROUTE_LATE_RESULT_ATTR}] pre,
@@ -1604,6 +1612,7 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   min-height: 26px;
   flex: 1 1 180px;
 }
+[${CHAT_ROUTE_HOST_ATTR}] .chat-flow-write { display:none; }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-composer-input-row {
   display: flex;
 }
@@ -2424,13 +2433,24 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   font-size: 12px;
   line-height: 1.45;
 }
-[${CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR}] {
+/* Lines with more beneath them: each stands out, and what is beneath stays nearer to it than to the next one. */
+[${CHAT_ROUTE_PLAN_CARD_ATTR}] .chat-plan-group-items:has(.chat-plan-group-note) {
+  gap: 8px;
+}
+.chat-plan-group-items:has(.chat-plan-group-note) .chat-plan-group-text {
+  font-weight: 650;
+}
+[${CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR}],
+.chat-plan-group-body {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 1px 6px;
   align-items: baseline;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.chat-plan-group-body {
+  flex: 1 1 0;
+  flex-wrap: wrap;
 }
 [${CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR}] .chat-plan-group-mark {
   flex: 0 0 auto;
@@ -2439,6 +2459,15 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
 }
 [${CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR}][data-status="failed"] .chat-plan-group-mark {
   color: var(--danger);
+}
+.chat-plan-group-ended {
+  display: inline-flex;
+  gap: 6px;
+  align-items: baseline;
+}
+/* On a line of its own, under the text it belongs to. */
+.chat-plan-group-note {
+  flex: 1 0 100%;
 }
 [${CHAT_ROUTE_DATA_VERIFICATION_RETURN_ATTR}] {
   display: grid;
@@ -3073,6 +3102,17 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   [${CHAT_ROUTE_THREAD_ATTR}][data-empty="true"] {
     overflow-y: auto;
   }
+  /* A linked email and its reply options can leave only the message padding
+     on a short phone. Keep a readable transcript and let the page grow when
+     the header and composer need the remaining space. */
+  [${CHAT_ROUTE_THREAD_ATTR}]:has(> .chat-thread-top > .chat-linked-mail) {
+    display: flex;
+    height: auto;
+    min-height: min(720px, calc(100dvh - 152px - var(--wc-connection-banner-h, 0px)));
+  }
+  [${CHAT_ROUTE_THREAD_ATTR}]:has(> .chat-thread-top > .chat-linked-mail) > .chat-thread-messages {
+    flex: 1 0 min(42dvh, 14rem);
+  }
   [${CHAT_ROUTE_HISTORY_LANDING_ATTR}] {
     min-height: 300px;
     padding: 28px 20px;
@@ -3149,6 +3189,7 @@ export const CHAT_ROUTE_STYLES = [
   CHAT_QUEUE_STYLES,
   CHAT_QUOTED_REPLY_STYLES,
   CHAT_INSTALL_OFFERS_STYLES,
+  ARRIVAL_OFFERS_STYLES,
   CHAT_FIXES_STYLES,
   ANSWER_SOURCES_STYLES,
   ANSWER_TEXT_STYLES,
@@ -3528,11 +3569,11 @@ const PLAN_ACTION_TITLES: Readonly<Record<string, string>> = {
 /** Human title first; the exact tool slug remains available in the technical
  * disclosure. This deliberately recognizes common write tools and falls back
  * to a readable slug instead of leaking an internal identifier as the heading. */
-const planActionTitle = (tool: string, args?: unknown): string => {
+const planActionTitle = (tool: string, args?: unknown, labels?: unknown): string => {
   // The owner's words for one call of an AI tool, by the kind of thing it changes ("Change
   // a thing you own"), as its ask names it. A model's prompt passes no args and keeps the
-  // generic title.
-  const call = args === undefined ? undefined : tier1CallTitle(tool, args);
+  // generic title. 2026-12-16 (D-342 §81) — and by the names its ask was given: "Mark a milestone reached".
+  const call = args === undefined ? undefined : tier1CallTitle(tool, args, labels);
   if (call !== undefined) return call;
   const candidate = tool.trim().split('/').pop() ?? tool;
   const normalized = candidate.toLowerCase();
@@ -3571,35 +3612,6 @@ const planActionTitle = (tool: string, args?: unknown): string => {
       : words;
   const text = ordered.join(' ');
   return text.charAt(0).toUpperCase() + text.slice(1);
-};
-
-const PLAN_DETAIL_LABELS: Readonly<Record<string, string>> = {
-  bcc: 'Bcc',
-  body: 'Message',
-  cc: 'Cc',
-  content: 'Content',
-  description: 'Description',
-  due_at: 'Due',
-  due_date: 'Due date',
-  end_at: 'Ends',
-  from: 'From',
-  location: 'Location',
-  message: 'Message',
-  start_at: 'Starts',
-  subject: 'Subject',
-  title: 'Title',
-  to: 'To',
-};
-
-const planDetailLabel = (key: string): string => {
-  const known = PLAN_DETAIL_LABELS[key.toLowerCase()];
-  if (known !== undefined) return known;
-  const readable = key
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/[._-]+/g, ' ')
-    .trim();
-  if (readable.length === 0) return 'Detail';
-  return readable.charAt(0).toUpperCase() + readable.slice(1);
 };
 
 const planDetailValue = (value: unknown): string => {
@@ -3645,6 +3657,21 @@ const planInstantValue = (
   return new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 };
 
+/** A call's rows under the names its approval has for them. An object's parts are rows of their own ("Dates expires on"),
+ *  as in a message and on the Approvals page; it showed as JSON. */
+interface PlanRow { readonly key: string; readonly label: string; readonly value: string; readonly empty: boolean }
+const planRows = (shown: ReturnType<typeof tier1CallDetails>, under = ''): PlanRow[] => Object.entries(shown.args).flatMap(([name, value]) => {
+  const key = `${under}${name}`;
+  // A record the call names by id reads as its name (`value_labels`); the id stays
+  // in the technical bits below.
+  const words = approvalValueLabel(shown.labels, key, value) ?? planInstantValue(key, value, shown.args);
+  const empty = value === undefined || value === null || value === '' || (typeof value === 'object' && Object.keys(value).length === 0);
+  if (words === null && !empty && typeof value === 'object' && !Array.isArray(value)) {
+    return planRows({ ...shown, args: value as Record<string, unknown> }, `${key}.`);
+  }
+  return [{ key, label: tier1DetailLabel(key), value: words ?? planDetailValue(value), empty }];
+});
+
 const planDetailEntries = (
   tool: string,
   args: unknown,
@@ -3657,21 +3684,10 @@ const planDetailEntries = (
   ) {
     // The record a call changes is named as what it is ("Thing"), and its `kind` is left to
     // the title, as its ask lists them.
-    const shown = tier1CallDetails(tool, args as Record<string, unknown>, labels);
-    const record = shown.args;
-    const entries = Object.entries(record);
-    if (entries.length > 0) {
-      return entries.map(
-        ([key, value]) => [
-          planDetailLabel(key),
-          // A record the call names by id reads as its name (`value_labels`); the id stays
-          // in the technical bits below.
-          approvalValueLabel(shown.labels, key, value) ?? planInstantValue(key, value, record) ?? planDetailValue(value),
-        ] as const,
-      );
-    }
+    const rows = planRows(tier1CallDetails(tool, args as Record<string, unknown>, labels));
+    if (rows.length > 0) return rowsWithUnseenSaid(rows).map(({ label, value }) => [label, value] as const);
   }
-  return [['Details', planDetailValue(args)]];
+  return rowsWithUnseenSaid([{ label: 'Details', value: planDetailValue(args) }]).map(({ label, value }) => [label, value] as const);
 };
 
 /** D-410 slice 4a — a held write an AI automation withdrew before anyone answered it (`withdrawn`): the line under
@@ -3689,6 +3705,14 @@ const PLAN_WITHDRAWN_WORDS: Record<NonNullable<PlanApprovalCard['withdrawn']>, {
   newer_message: {
     scope: 'Withdrawn when the customer wrote again',
     hint: 'The customer wrote again before it went, so the automation withdrew it and nothing ran.',
+  },
+  goal_over: {
+    scope: 'Withdrawn with its goal',
+    hint: 'Recued no longer works on the goal it was for, so it was withdrawn and nothing ran.',
+  },
+  goal_moved_on: {
+    scope: 'Withdrawn: its goal no longer needs it',
+    hint: 'Recued took it back while it worked on the goal, so nothing ran. The goal’s page says why.',
   },
   other: {
     scope: 'Withdrawn by the automation',
@@ -3823,14 +3847,40 @@ const planExecutionRunId = (
     ? receipt.run_id
     : undefined;
 
-/** D-177 §N.15.9 — one write of a group, in a line: what its card leads with (a task's or an
- *  event's title, a contact's name, whom an email goes to), else its kind. */
-const PLAN_GROUP_ITEM_LABELS: readonly string[] = ['Title', 'Name', 'Subject', 'To', 'Contact', 'Thing', 'Summary'];
-const planGroupItemLine = (card: PlanApprovalCard): string => {
-  if (card.payload_available === false) return 'Recued cannot show this one';
-  const entries = planDetailEntries(card.tool, card.args, card.value_labels);
-  const lead = entries.find(([label]) => PLAN_GROUP_ITEM_LABELS.includes(label)) ?? entries[0];
-  return lead === undefined ? planActionTitle(card.tool, card.args) : lead[1];
+// D-429 §3.2 — Chat shows what the server found in the actual change. The proposal's arguments stay whole.
+const planEmpties = (card: PlanApprovalCard) => {
+  const fields = card.value_labels?.empties?.fields;
+  return card.payload_available !== false && fields ? [emptiesDetail(fields)] : [];
+};
+
+/** A write's arguments as its rows are read from, whatever a stored one holds. */
+const planArgsOf = ({ args }: PlanApprovalCard): Record<string, unknown> =>
+  args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : { details: args };
+/** What a write is known by where it names no record: an email by its subject, a note with no title by its text. */
+const PLAN_GROUP_LEAD_LABELS: readonly string[] = ['Subject', 'To', 'Summary', 'Goal', 'Details'];
+/** Ids of what an automation's reply answers, which its own card leaves to the technical bits. */
+const PLAN_REPLY_IDS = /^(?:answers|parent_id|reply_to)(?:\.|$)/u;
+/** D-177 §N.15.9 — one write of a group: the line it is known by and, since 2026-12-23, the rest of what it sends for beneath it,
+ *  as its own card would list it. One yes is for them all, and the names alone said nothing of a due date, a phone number
+ *  or what a change changes. When it is stands on the line: an event's time, a new task's due date, a new occasion's date, when a
+ *  new schedule runs. */
+const planGroupItemWords = (card: PlanApprovalCard, shown: ReturnType<typeof tier1CallDetails>): CalendarWriteLine => {
+  const event = calendarWriteLine(card.tool, card.args, card.value_labels, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  if (event !== undefined) return { line: withUnseenSaid(event.line), rest: event.rest.map(withUnseenSaid) };
+  const reply = card.tool === AI_AUTOMATION_REPLY_TOOL || card.tool === AI_AUTOMATION_COMMENT_REPLY_TOOL;
+  // A new thing's empty field sets nothing; a change's may clear one.
+  const changes = card.tool.endsWith('.update') || Object.hasOwn(shown.args, 'Contact');
+  const rows = planRows(shown).filter(({ key, empty }) => !(empty && !changes) && !(reply && PLAN_REPLY_IDS.test(key)));
+  const lead = rows.find(({ key }) => isTier1RecordLabel(key)) ?? rows.find(({ label }) => PLAN_GROUP_LEAD_LABELS.includes(label));
+  const schedules = card.tool === 'recipe.schedule' || card.tool === 'schedule.run_prompt';
+  const when = card.tool !== 'work.create' && !schedules ? undefined
+    : rows.find(({ label }) => schedules ? label === 'Runs' : label === 'Due' || label === 'Date');
+  const said = ({ label, value }: PlanRow): string => `${label}: ${withUnseenSaid(value)}`;
+  const [first] = rows;
+  if (first === undefined) return { line: planActionTitle(card.tool, card.args, card.value_labels), rest: [] };
+  if (lead === undefined) return { line: said(first), rest: rows.slice(1).map(said) };
+  return { line: when === undefined ? withUnseenSaid(lead.value) : `${withUnseenSaid(lead.value)}, ${when.label === 'Due' ? 'due ' : ''}${when.value.replace(/^(?:Every|On) /u, (word) => word.toLowerCase())}`,
+    rest: rows.filter((row) => row !== lead && row !== when).map(said) };
 };
 
 /** How one write of a group stands: waiting, done, not done, running, or unsure. */
@@ -4531,14 +4581,53 @@ export const bootstrapChatRoute = (
     // D-408 slice 8 — prepare an answer when a reply arrives, per Chat.
     setReplyPrepare: (sessionId, enabled) => opts.conn('mail.work.reply_prepare.set', { session_id: sessionId, enabled }),
   });
+  // D-348 §8 slice 2 — path 1's offer, under the answer of the third run it counted (A5). Its cards arrive after the
+  // paint, and a press changes one card's height: a reader at the bottom follows, as a render does; one scrolled away
+  // keeps the message at the top of the view where it was, since a card can land above it. ⛔ Not the old scrollTop,
+  // as a render keeps: that undoes the engine's own scroll anchoring (Chromium and Playwright's WebKit both anchor).
+  // Where an engine does not, or the page turns it off, this correction is what keeps the place.
+  const arrivalOffers = createArrivalOffers(doc, opts.conn, 'chat', (change) => {
+    const scroller = routeRoot.querySelector?.(`[${CHAT_ROUTE_MESSAGES_ATTR}]`) as HTMLElement | null | undefined;
+    if (scroller == null || typeof scroller.scrollHeight !== 'number' || typeof scroller.getBoundingClientRect !== 'function') {
+      change();
+      return;
+    }
+    const before = { scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight };
+    const atBottom = before.scrollHeight - before.scrollTop - before.clientHeight <= STICK_TO_BOTTOM_TOLERANCE_PX;
+    const viewTop = scroller.getBoundingClientRect().top;
+    const reading = atBottom ? undefined : Array.from(scroller.querySelectorAll<HTMLElement>(`[${CHAT_ROUTE_MESSAGE_ATTR}]`))
+      .find((row) => row.getBoundingClientRect().bottom > viewTop);
+    const readingTop = reading?.getBoundingClientRect().top;
+    change();
+    if (atBottom) scroller.scrollTop = nextThreadScrollTop(before, scroller.scrollHeight, scroller.clientHeight);
+    else if (reading?.isConnected && readingTop !== undefined) scroller.scrollTop += reading.getBoundingClientRect().top - readingTop;
+  });
   // D-410 slice 4a, part 2 — a case's Chat: whether its AI automation works it, with Take over and Hand back (ruling 15).
   // Read with the linked email when another Chat opens, and again when the server says its case changed.
+  const privateChecks = createPrivateChecks(doc, opts.conn, 'chat', undefined, (session, messageId, closeReview) => {
+    if (disposed || session !== state.activeSessionId || session !== composerDraftOwner.sessionId ||
+      state.sending || composerDraftOwner.readOnly || composerDraftOwner.revisionOfPlanId ||
+      hasDeviceOnlyDraftContent() || composerDraft.trim() || composerReply || composerRecordContext) return false;
+    const answer = state.thread.messages.find(m=>m.id===messageId && m.role==='assistant' && m.target_server==='self');
+    if (!answer || state.thread.session?.id!==session || hasPendingInitialDraft()) return false;
+    closeReview?.();
+    // The owner writes the correction. A quoted reply identifies the
+    // previous proposal but supplies no authority to replace or start it.
+    if (state.thread.quoted_replies_available) {
+      composerReply = replyDraftForMessage(answer);
+      pendingSubmission = null;
+      renderPreservingHandoffFocus();
+    }
+    focusComposer();
+    return true;
+  });
   const aiCase = createAiAutomationCaseBar({
     read: sessionId => opts.conn('ai_automation.case.get', { chat_session_id: sessionId }),
     takeOver: caseId => opts.conn('ai_automation.case.take_over', { case_id: caseId }),
     correct: request => opts.conn('ai_automation.action.wrong_call', request),
     handBack: caseId => opts.conn('ai_automation.case.hand_back', { case_id: caseId }),
     // D-410 slice 12e, its fifth part — and Done on a tenant's request.
+    visitCancelled:(case_id,revision) => opts.conn('ai_automation.case.visit_cancelled',{case_id,revision}),
     done: caseId => opts.conn('ai_automation.case.done', { case_id: caseId }),
     repaint: () => renderPreservingHandoffFocus(),
   });
@@ -5772,7 +5861,7 @@ export const bootstrapChatRoute = (
       runId: context.runId,
       relationship: context.relationship,
       runMatch,
-      actionTitle: planActionTitle(card.tool, card.args),
+      actionTitle: planActionTitle(card.tool, card.args, card.value_labels),
       prompt,
       mode,
       origin,
@@ -5806,7 +5895,7 @@ export const bootstrapChatRoute = (
     dataVerificationDiagnosisDraft = null;
     approvedPlanContinuationDraft = {
       planId: card.plan_id,
-      actionTitle: planActionTitle(card.tool, card.args),
+      actionTitle: planActionTitle(card.tool, card.args, card.value_labels),
       prompt,
       mode,
       ...(mode === 'fresh' && sourceMessageId !== undefined
@@ -5953,7 +6042,22 @@ export const bootstrapChatRoute = (
         const label = doc.createElement('dt');
         label.textContent = field.label;
         const value = doc.createElement('dd');
-        value.textContent = field.value;
+        if (field.preview) {
+          const preview = doc.createElement('span');
+          preview.className = 'list-preview';
+          preview.textContent = field.label === 'Note' ? field.value : `${field.label}: ${field.value}`;
+          summary.appendChild(preview);
+        }
+        if (field.details) {
+          const more = doc.createElement('details');
+          const heading = doc.createElement('summary');
+          heading.textContent = field.value;
+          const fields = doc.createElement('pre');
+          fields.tabIndex = 0;
+          fields.textContent = field.details;
+          more.append(heading, fields);
+          value.appendChild(more);
+        } else value.textContent = field.value;
         row.appendChild(label);
         row.appendChild(value);
         list.appendChild(row);
@@ -5986,6 +6090,7 @@ export const bootstrapChatRoute = (
       & Partial<Pick<ChatMessage, 'target_server' | 'contributor' | 'model_used'>>,
     activity: ReadonlyArray<ChatActivityRow> = [],
     pendingText?: string,
+    writing = false,
   ): HTMLElement => {
     const row = doc.createElement('article');
     row.setAttribute(CHAT_ROUTE_MESSAGE_ATTR, message.id);
@@ -6000,6 +6105,8 @@ export const bootstrapChatRoute = (
     const withoutAi = message.role === 'assistant' ? withoutAiLabel(message.answered_without_model) : undefined;
     role.textContent = message.role === 'user' && message.execution_source?.channel === 'schedule' && message.execution_source.prompt_schedule
       ? `Scheduled request · revision ${message.execution_source.prompt_schedule.revision}`
+      // D-419 — the line a goal's turn opens with, which the server writes.
+      : message.role === 'system' && isGoalTurnSource(message.execution_source) ? 'Recued'
       : message.role === 'notice' ? noticeHeading(message.notice?.title)
         : withoutAi !== undefined ? `${messageRoleLabel(message.role)} · ${withoutAi}` : messageRoleLabel(message.role);
     if (withoutAi !== undefined) row.setAttribute('data-chat-without-ai', '');
@@ -6048,7 +6155,7 @@ export const bootstrapChatRoute = (
       // A turn can contain distinct replies. Reuse its live controls only for
       // the positively associated final message, not every reply in that turn.
       renderAnswerText(doc, content, message.content, message.source_citations,
-        JSON.stringify([quoteSession ?? '', completedTurnId ?? message.id]));
+        JSON.stringify([quoteSession ?? '', completedTurnId ?? message.id]), writing);
     } else {
       const recordHandoff = message.role === 'user' ? readRecordChatMessage(message.content) : null;
       const handoff = message.role === 'user' ? readMailWorkChatPrompt(message.content) : null;
@@ -6168,6 +6275,16 @@ export const bootstrapChatRoute = (
       // 2026-11-21 — the latest answer that stopped at its rounds offers Continue (`continue-answer.ts`).
       if (offersContinue(message, state.thread.messages.at(-1)?.id)) {
         appendContinue(doc, actions, message, (text) => { void sendMessage(text); }, state.sending);
+      }
+    }
+    if (message.role === 'user' && message.target_server === 'self' && (message.contributor ?? 'user') === 'user'
+      && isOwnerQuestionSource(message.execution_source)) {
+      const job = emailSetupSuggestion(message.content);
+      if (job) {
+        const guide = doc.createElement('a');
+        guide.href = emailSetupHref(job);
+        guide.textContent = 'Try email automation with sample messages →';
+        row.appendChild(guide);
       }
     }
     if (quoteSession && state.thread.question_revision_available && message.role === 'user' && message.target_server === 'self'
@@ -6615,7 +6732,7 @@ export const bootstrapChatRoute = (
       (candidate) => candidate.plan_id === context.plan_id,
     );
     const actionTitle =
-      card === undefined ? 'reviewed action' : planActionTitle(card.tool, card.args);
+      card === undefined ? 'reviewed action' : planActionTitle(card.tool, card.args, card.value_labels);
     const intent =
       context.intent === 'safe_check' ? 'safe_check' : 'explanation';
     const safeCheck = intent === 'safe_check';
@@ -6748,10 +6865,8 @@ export const bootstrapChatRoute = (
           button.setAttribute('aria-busy', 'true');
         }
         button.addEventListener('click', () => {
-          if (
-            pendingDataDiagnosisResolutions.has(messageId)
-            || selected
-          ) return;
+          // A queued click can reach an old button after the save or another device replaced the receipt.
+          if (disposed || selected || !routeRoot.contains(button)) return;
           void resolveDataDiagnosis(messageId, choice.status);
         });
         closureActions.appendChild(button);
@@ -7299,7 +7414,15 @@ export const bootstrapChatRoute = (
   const renderPlanGroupCard = (host: HTMLElement, cards: readonly PlanApprovalCard[]): void => {
     const lead = cards[0]!;
     const count = cards.length;
-    const actionTitle = planActionTitle(lead.tool, lead.args);
+    // 2026-12-16 (D-342 §81) — with its names, as the single card's: a group of milestones' endings reads as theirs.
+    // 2026-12-23 — and true of each of them: a weekly class with a visit to the dentist is "Add a calendar event".
+    const known = cards.filter((card) => card.payload_available !== false);
+    const together = tier1CallsDetails(known.map((card) => ({ tool: card.tool, args: planArgsOf(card), labels: card.value_labels, conflicts: card.memory_conflicts })));
+    const actionTitle = together.title ?? planActionTitle(lead.tool, lead.args, lead.value_labels);
+    const words = cards.map((card) => card.payload_available === false ? { line: 'Recued cannot show this one', rest: [] }
+      : planGroupItemWords(card, together.each[known.indexOf(card)]!));
+    // What every one of them carries alike is said once, above the list: the new room, "New status: cancelled".
+    const alike = words[0]!.rest.filter((part) => words.every(({ rest }) => rest.includes(part)));
     const statuses = cards.map(planGroupItemStatus);
     const waiting = statuses.every((status) => status === 'proposed');
     const none = statuses.every((status) => status === 'cancelled');
@@ -7354,7 +7477,21 @@ export const bootstrapChatRoute = (
     hint.textContent = planGroupHint(cards, statuses);
     el.appendChild(hint);
 
-    const row = (card: PlanApprovalCard, itemStatus: PlanGroupItemStatus): HTMLElement => {
+    for (const { label, value } of gatheredEmpties(cards.map(planEmpties))) {
+      const line = doc.createElement('p');
+      line.className = 'chat-plan-card-hint';
+      line.textContent = `${label}: ${value}`;
+      el.appendChild(line);
+    }
+    if (alike.length > 0) {
+      const forAll = doc.createElement('p');
+      forAll.className = 'chat-plan-card-hint';
+      forAll.textContent = `For all ${String(count)}: ${alike.join(' · ')}`;
+      el.appendChild(forAll);
+    }
+
+    const row = (index: number): HTMLElement => {
+      const card = cards[index]!, itemStatus = statuses[index]!, { line, rest } = words[index]!;
       const item = doc.createElement('li');
       item.setAttribute(CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR, card.plan_id);
       item.setAttribute('data-status', itemStatus);
@@ -7363,16 +7500,33 @@ export const bootstrapChatRoute = (
       mark.setAttribute('aria-hidden', 'true');
       mark.textContent = PLAN_GROUP_ITEM_MARKS[itemStatus];
       item.appendChild(mark);
+      // Beside the mark, whatever wraps: the line, what is beneath it, then how it went.
+      const body = doc.createElement('div');
+      body.className = 'chat-plan-group-body';
+      item.appendChild(body);
       const text = doc.createElement('span');
       text.className = 'chat-plan-group-text';
-      text.textContent = planGroupItemLine(card);
-      item.appendChild(text);
+      text.textContent = line;
+      body.appendChild(text);
+      // 2026-12-23 — what is on the calendar already at this event's time, while it can still be answered.
+      const sameTime = itemStatus !== 'proposed' || card.payload_available === false ? undefined
+        : planDetailEntries(card.tool, card.args, card.value_labels).find(([label]) => label === SAME_TIME_ROW)?.[1];
+      for (const beneath of [rest.filter((part) => !alike.includes(part)).join(' · '), sameTime === undefined ? '' : `${SAME_TIME_ROW}: ${sameTime}`]) {
+        if (beneath === '') continue;
+        const note = doc.createElement('span');
+        note.className = 'chat-plan-group-note';
+        note.textContent = beneath;
+        body.appendChild(note);
+      }
+      // How it went and its run, which stay together on a narrow screen.
+      const ended = doc.createElement('span');
+      ended.className = 'chat-plan-group-ended';
       if (itemStatus !== 'proposed') {
         // For a screen reader, the word the mark stands for.
         const said = doc.createElement('span');
         said.className = 'chat-plan-group-said';
         said.textContent = `(${PLAN_GROUP_ITEM_WORDS[itemStatus]})`;
-        item.appendChild(said);
+        ended.appendChild(said);
       }
       const runId = card.execution === undefined ? undefined : planExecutionRunId(card.execution);
       const href = runId === undefined ? null : runReviewHref(runId, {
@@ -7385,16 +7539,17 @@ export const bootstrapChatRoute = (
         runLink.setAttribute(CHAT_ROUTE_PLAN_RUN_ATTR, '');
         runLink.setAttribute(RUN_REVIEW_LINK_ATTR, '');
         runLink.setAttribute('href', href);
-        runLink.setAttribute('aria-label', `Review the run of ${planGroupItemLine(card)} in Logs`);
+        runLink.setAttribute('aria-label', `Review the run of ${line} in Logs`);
         runLink.textContent = RUN_REVIEW_LABEL;
-        item.appendChild(runLink);
+        ended.appendChild(runLink);
       }
+      if (ended.children.length > 0) body.appendChild(ended);
       return item;
     };
     const list = doc.createElement('ul');
     list.className = 'chat-plan-group-items';
     list.setAttribute('aria-label', 'What it covers');
-    cards.slice(0, PLAN_GROUP_SHOWN).forEach((card, index) => list.appendChild(row(card, statuses[index]!)));
+    cards.slice(0, PLAN_GROUP_SHOWN).forEach((_card, index) => list.appendChild(row(index)));
     el.appendChild(list);
     if (count > PLAN_GROUP_SHOWN) {
       const rest = doc.createElement('details');
@@ -7404,7 +7559,7 @@ export const bootstrapChatRoute = (
       rest.appendChild(restSummary);
       const restList = doc.createElement('ul');
       restList.className = 'chat-plan-group-items';
-      cards.slice(PLAN_GROUP_SHOWN).forEach((card, index) => restList.appendChild(row(card, statuses[PLAN_GROUP_SHOWN + index]!)));
+      cards.slice(PLAN_GROUP_SHOWN).forEach((_card, index) => restList.appendChild(row(PLAN_GROUP_SHOWN + index)));
       rest.appendChild(restList);
       el.appendChild(rest);
     }
@@ -7461,7 +7616,7 @@ export const bootstrapChatRoute = (
       if (group[0]!.plan_id === card.plan_id) renderPlanGroupCard(host, group);
       return;
     }
-    const actionTitle = planActionTitle(card.tool, card.args);
+    const actionTitle = planActionTitle(card.tool, card.args, card.value_labels);
     // D-410 slice 10 — a call of the open Chat's case held for its time: it goes unless the owner stops it, and once its
     // time came and nobody stopped it, it is going and nothing can stop it.
     const waiting = waitingOf(card);
@@ -7864,7 +8019,10 @@ export const bootstrapChatRoute = (
     const detailEntries =
       card.payload_available === false
         ? [['Details', 'Gone after the recovery']] as const
-        : allInFields ? [] : planDetailEntries(card.tool, shownArgs, card.value_labels);
+        : [...allInFields ? [] : planDetailEntries(card.tool, shownArgs, card.value_labels),
+          // What a value in a field of its own hides: its field cannot show it.
+          ...(leftOut.length === 0 ? [] : planDetailEntries(card.tool, Object.fromEntries(Object.entries(planArgsOf(card)).filter(([key]) => leftOut.includes(key))), card.value_labels)
+            .filter(([label]) => isUnseenRowLabel(label)))];
     const detailRow = (label: string, value: string): HTMLElement => {
       const row = doc.createElement('div');
       row.className = 'chat-plan-card-detail';
@@ -7878,6 +8036,7 @@ export const bootstrapChatRoute = (
       row.appendChild(display);
       return row;
     };
+    for (const { label, value } of planEmpties(card)) details.appendChild(detailRow(label, value));
     for (const [label, value] of detailEntries) details.appendChild(detailRow(label, value));
     // D-336 slice G — the notes in memory the save meets ("Contradicts"), for the relationship
     // as proposed: stale once the owner changes it here.
@@ -9750,12 +9909,26 @@ export const bootstrapChatRoute = (
       input.setAttribute('aria-describedby', pending.id);
     }
     (input as { value: string }).value = pendingRecoveryDraft?.text ?? composerDraft;
+    // Keep a typed request in Chat. The guide receives only the suggested job.
+    const emailGuide = doc.createElement('a');
+    emailGuide.target = '_blank';
+    emailGuide.rel = 'noopener';
+    emailGuide.title = 'Open in a new tab and keep your draft here';
+    const suggestEmailSetup = () => {
+      const job = emailSetupSuggestion(composerDraft);
+      emailGuide.hidden = !job;
+      if (!job) return;
+      emailGuide.href = emailSetupHref(job);
+      emailGuide.textContent = 'Try email automation with sample messages ↗';
+    };
+    suggestEmailSetup();
     let updateVoiceLabel: (() => void) | undefined;
     input.addEventListener('input', () => {
       if (hasPendingInitialDraft()) return;
       initialWorkSubmission = undefined;
       composerDraft = (input as { value?: string }).value ?? '';
       composerDraftProtected = composerDraft.trim().length > 0;
+      suggestEmailSetup();
       // Update the action name without replacing the textarea or its caret.
       updateVoiceLabel?.();
       send.disabled = composerSendDisabled();
@@ -10131,6 +10304,19 @@ export const bootstrapChatRoute = (
       }
     }
     inputRow.appendChild(input);
+    // Leave space to read the flow on small screens. Never fold a draft,
+    // a selected record, a send in progress or an attachment into this row.
+    if (collapsed && !composerDraftOwner.readOnly && !composerDraft && !composerReply && !composerRecordContext && !state.sending
+        && !hasDeviceOnlyDraftContent() && !savedDraft && !composerDraftOwner.revisionOfPlanId) {
+      const tools = doc.createElement('button');
+      tools.type = 'button';
+      tools.className = 'chat-flow-write';
+      tools.textContent = 'Chat tools';
+      tools.onclick = () => focusComposer();
+      input.addEventListener('focus', () => composer.setAttribute('data-flow-quiet', 'false'));
+      inputRow.appendChild(tools);
+      composer.setAttribute('data-flow-quiet', 'true');
+    }
     composer.appendChild(inputRow);
     if (composerDraftOwner.readOnly === true) {
       const mode = doc.createElement('span');
@@ -10141,6 +10327,7 @@ export const bootstrapChatRoute = (
     }
     footer.appendChild(send);
     composer.appendChild(footer);
+    composer.appendChild(emailGuide);
     // D-341 slice A — below the input, the switch that lets this conversation's browser actions run
     // without asking.
     const browserActionsRow = browserActionsFor(state.thread.session?.id);
@@ -11880,6 +12067,9 @@ export const bootstrapChatRoute = (
       // A loaded conversation holds the stored tool rows; the live one does
       // not. Fold each into the answer that lists it so both read the same.
       const toolRows = planToolRows(state.thread.messages);
+      privateChecks.conversation(linkedSessionId, [...state.thread.messages].reverse()
+        .find(message => message.role === 'assistant' && message.target_server === 'self')?.id);
+      arrivalOffers.conversation(linkedSessionId, state.thread.messages);
       // D-410 slice 10 — a call held for its time reads as its card does: going unless the owner stops it.
       const activityPlans = state.thread.plan_cards.map((card) => {
         const waiting = waitingOf(card);
@@ -11897,6 +12087,8 @@ export const bootstrapChatRoute = (
           projectMessageActivity(message, state.thread.tool_call_records, activityPlans),
         );
         const replyTarget = message.role === 'assistant' && message.target_server === 'self' ? message.mail_reply_draft : undefined;
+        if (message.role === 'assistant' && message.target_server === 'self') privateChecks.answer(message.id, messageRow);
+        if (message.role === 'assistant') arrivalOffers.answer(message.id, messageRow);
         if (replyTarget && opts.mailReplyDrafts && opts.mailCompose?.drafts) {
           const actions = doc.createElement('div');
           actions.className = 'chat-mail-reply-actions';
@@ -12132,6 +12324,7 @@ export const bootstrapChatRoute = (
                 ? 'Preparing your answer…'
                 : 'Working out what this means…'
             ),
+          true,
         );
         if (dataDiagnosisForTurn !== null) {
           const diagnosisFailed = state.thread.turn_failures.some(
@@ -12346,7 +12539,7 @@ export const bootstrapChatRoute = (
       // Text only — the cheap path. Same painter as a completed answer, so a
       // citation is a link while the turn runs too.
       renderAnswerText(doc, content, inflight.assistant_content, undefined,
-        JSON.stringify([state.thread.session?.id ?? '', inflight.turn_id]));
+        JSON.stringify([state.thread.session?.id ?? '', inflight.turn_id]), true);
     } else {
       // Structure moved. Build with the SAME renderMessage the full render
       // uses, into a detached host, then move the result into the live row so
@@ -12360,6 +12553,8 @@ export const bootstrapChatRoute = (
           content: inflight.assistant_content,
         },
         activity,
+        undefined,
+        true,
       );
       const rebuilt = scratch.firstChild as HTMLElement | null;
       if (rebuilt === null) return false;
@@ -15520,6 +15715,8 @@ export const bootstrapChatRoute = (
       promptSchedules.dispose();
       linkedMail.dispose();
       aiCase.dispose();
+      privateChecks.dispose();
+      arrivalOffers.dispose();
       filePickerAbort?.abort();
       conversationChangesAbort?.abort();
       if (recordPicker) { recordPicker.dispose(); routeRoot.removeEventListener?.('click', handleRecordPickerClick); }

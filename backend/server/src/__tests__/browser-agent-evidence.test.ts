@@ -1125,7 +1125,7 @@ describe('host browser evidence at the native model boundary', () => {
       content: { chat_tail: [], user_message: 'Read the records and prepare the report.' } }).body);
     const accepted = packet(dispatch(capture));
     expect(accepted.browser_recovery).toMatchObject({ state: 'capture_required', next_call: { args: capture } });
-    expect(Object.keys(accepted).indexOf('browser_recovery')).toBeLessThan(Object.keys(accepted).indexOf('prior_tool_calls'));
+    expect(Object.keys(accepted).indexOf('browser_recovery')).toBeGreaterThan(Object.keys(accepted).indexOf('prior_tool_calls'));
     expect(packet(dispatch({ steps: [{ do: 'click', page, ref: 'e2' }] })).browser_recovery).toBeUndefined();
   });
 
@@ -1160,7 +1160,7 @@ describe('host browser evidence at the native model boundary', () => {
       omitted_columns: [{ key: 'observed_records', columns: ['Source', 'Reached address', 'Result'] }],
       next_call: { tool: 'recued-core/act-on-web-page', args: { steps } },
     });
-    expect(Object.keys(current).indexOf('browser_recovery')).toBeLessThan(Object.keys(current).indexOf('prior_tool_calls'));
+    expect(Object.keys(current).indexOf('browser_recovery')).toBeGreaterThan(Object.keys(current).indexOf('prior_tool_calls'));
     expect(packet(prepare({ ...progress, effects: [{ step: 2, attempted: 1, acknowledged: 1 }] })).browser_recovery).toBeUndefined();
   });
 
@@ -1212,7 +1212,7 @@ describe('host browser evidence at the native model boundary', () => {
     const packet = JSON.parse(composeChatMainTurnPromptParts({ available_tools: [], prior_tool_calls: [call],
       content: { chat_tail: [], user_message: 'Prepare the report.' } }).body);
     expect(packet.browser_recovery.next_call.args.steps).toEqual([step]);
-    expect(Object.keys(packet).indexOf('browser_recovery')).toBeLessThan(Object.keys(packet).indexOf('prior_tool_calls'));
+    expect(Object.keys(packet).indexOf('browser_recovery')).toBeGreaterThan(Object.keys(packet).indexOf('prior_tool_calls'));
     const ready = { ...call, result: projectBrowserAgentEvidence({ recipe_id: 'act-on-web-page', success: false, errors: [
       { ...rawError, details: { ...details, json_rows_recovery: { ...recovery, ordered_data_ref: ordered.descriptor.data_ref } } },
     ] }) };

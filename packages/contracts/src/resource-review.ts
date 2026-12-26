@@ -1,6 +1,11 @@
 import { RpcError } from './rpc/types.js';
+import { asCurrencyCode } from './op-term-checks.js';
+import { formatMinorAmount } from './payout-ledger.js';
 import { humanizeAskField } from './ask-detail-label.js';
+import { calendarAlertWords, calendarEventAlerts } from './calendar-alert.js';
+import type { CanonicalEvent } from './calendar.js';
 import { allDayEventDays } from './calendar-days.js';
+import { withUnseenSaid } from './unseen-letters.js';
 
 /** Owner review of a mutation's exact resource versions. These snapshots are
  * host-authored evidence, never an approval supplied in tool arguments. */
@@ -130,7 +135,7 @@ export interface RenderResourceReviewOptions {
 /** A calendar event's fields, as the app's own event form names them. */
 const CALENDAR_FIELD_LABELS: Readonly<Record<string, string>> = {
   summary: 'Title', start_at: 'Starts', end_at: 'Ends', is_all_day: 'All day', location: 'Location',
-  description: 'Notes', timezone: 'Time zone', status: 'Status', attendees: 'Guests',
+  description: 'Notes', timezone: 'Time zone', status: 'Status', attendees: 'Guests', reminders: 'Alert',
 };
 const CALENDAR_FIELD_ORDER = Object.keys(CALENDAR_FIELD_LABELS);
 /** What a step of a batch does. */
@@ -180,14 +185,31 @@ const calendarMoment = (key: string, side: Record<string, unknown>, options: Ren
     { dateStyle: 'medium', timeStyle: 'short', ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}) });
 };
 
+/** 2026-12-24 — an event's alerts as the event form says them; none kept is "Not set", which is Recued's usual one or its calendar's. */
+const calendarAlerts = (key: string, side: Record<string, unknown>): string | undefined => {
+  if (key !== 'reminders') return undefined;
+  const alerts = Array.isArray(side.reminders) ? calendarEventAlerts({ reminders: side.reminders as NonNullable<CanonicalEvent['reminders']> }) : undefined;
+  return alerts === undefined ? 'Not set' : alerts.map(minutes => calendarAlertWords(minutes, side.is_all_day === true)).join(', ') || 'None';
+};
+
 /** One version's fields, by the key a field is compared under. */
 const fieldsOf = (resource: ReviewedResource, side: Record<string, unknown> | null): Map<string, unknown> =>
   new Map(side === null ? [] : resource.kind === 'calendar' ? Object.entries(side)
     // A record's id names it in its label; it never changes.
     : leaves(side).filter(([key]) => key !== 'id'));
 
+// Not every field ending in _minor is money (for example, version_minor).
+const amountKey = /(?:^|_)(?:amount|balance|cost|delta|discount|fee|gross|net|payout|price|refund|subtotal|tax|total)_minor$/u;
+// An integer amount on the side of the change it belongs to. A correction
+// may carry no currency, so a missing currency never means two decimals.
+export const reviewAmount = (key: string, value: unknown, currency: unknown): string | undefined => {
+  if (!amountKey.test(key) || !(Number.isSafeInteger(value) || typeof value === 'string' && /^-?\d+$/.test(value))) return undefined;
+  const code = asCurrencyCode(currency);
+  return code ? formatMinorAmount(String(value), code) : `${String(value)} in the smallest currency unit`;
+};
+
 const fieldLabel = (resource: ReviewedResource, key: string, allDay: boolean): string => {
-  if (resource.kind !== 'calendar') return humanizeAskField(key);
+  if (resource.kind !== 'calendar') return humanizeAskField(amountKey.test(key) ? key.slice(0, -6) : key);
   if (allDay && key === 'start_at') return 'First day';
   if (allDay && key === 'end_at') return 'Last day';
   return CALENDAR_FIELD_LABELS[key] ?? humanizeAskField(key);
@@ -206,8 +228,8 @@ const changedFields = (resource: ReviewedResource, before: Record<string, unknow
   }
   const allDay = (after.is_all_day ?? before?.is_all_day) === true;
   const show = (key: string, side: Record<string, unknown> | null, fields: Map<string, unknown>): string =>
-    side === null ? NONE : resource.kind === 'calendar' ? calendarMoment(key, side, options) ?? plainValue(fields.get(key))
-      : plainValue(fields.get(key));
+    side === null ? NONE : withUnseenSaid(resource.kind === 'calendar' ? calendarMoment(key, side, options) ?? calendarAlerts(key, side) ?? plainValue(fields.get(key))
+      : reviewAmount(key, fields.get(key), side.currency) ?? plainValue(fields.get(key)));
   const lines: string[] = [];
   for (const key of keys) {
     const was = old.get(key), is = now.get(key);

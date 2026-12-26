@@ -6,6 +6,36 @@ import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
  *  records (`&closing_days=1`) are whole days on the browser's clock; it is Saturday 17 October. */
 installFullAppHooks();
 
+test('Episode notes keep all participants, including contacts outside the list and unavailable references', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_episode_workspace&episode_people#yours/episodes/episode/team-lunch`);
+  const route = page.locator('[data-recued-yours]');
+  const people = route.getByText('With Ana, Mira, Unavailable contact · 83612340', { exact: true });
+  await expect(people).toBeVisible();
+  await route.getByRole('button', { name: 'Edit note' }).click();
+  const notes = route.getByLabel('Notes', { exact: true });
+  await expect(notes).toBeFocused();
+  await notes.fill('By the window.\nBring three copies.');
+  await route.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(people).toBeVisible();
+  await route.getByRole('button', { name: 'Correct details' }).click();
+  await expect(notes).toHaveValue('By the window.\nBring three copies.');
+  await route.getByRole('button', { name: 'Remove Mira' }).click();
+  await expect(route.getByText(/Saving removes this episode from the history of Mira/)).toBeVisible();
+  await route.getByLabel('Place', { exact: true }).clear();
+  await route.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(route.getByText('With Ana, Unavailable contact · 83612340', { exact: true })).toBeVisible();
+  await expect(route.getByText(/Harbor Hall/)).toHaveCount(0);
+  await route.getByRole('button', { name: 'Correct details' }).click();
+  await route.getByLabel('Add a person', { exact: true }).fill('Mira');
+  await expect(route.getByRole('option', { name: /Mira/ })).toBeVisible();
+  // Typed and not chosen is nobody yet. Until 2026-12-25 the name was dropped here and the episode saved without her.
+  await route.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(route.locator('.yours-field-error')).toHaveText('Choose a contact or clear the search.');
+  await route.getByRole('option', { name: /Mira/ }).click();
+  await route.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(route.getByText('With Ana, Unavailable contact · 83612340, Mira', { exact: true })).toBeVisible();
+});
+
 test.describe('Episodes on wide touch', () => {
   test.use({ viewport: { width: 1440, height: 800 }, hasTouch: true });
 
@@ -74,7 +104,7 @@ test.describe('Desktop Episodes', () => {
     await expect(page).toHaveURL(/#yours\/episodes\/episode\/design-review$/u);
     await expect(backToEpisodes).toBeVisible();
     const detail = route.locator('[data-yours-episode="design-review"]');
-    const correct = detail.getByRole('button', { name: 'Correct or annotate', exact: true });
+    const correct = detail.getByRole('button', { name: 'Correct details', exact: true });
     await expect(correct).toBeVisible();
     await page.goBack();
     await expect(page).toHaveURL(address);
@@ -113,7 +143,7 @@ test.describe('Desktop Episodes', () => {
       await expect(from).toHaveValue('2026-09-24T09:30');
       await expect(to).toHaveValue('2026-09-24T10:00');
       await expect(place).toHaveValue('Project studio');
-      await expect(form.getByLabel('With', { exact: true })).toHaveValue('ana');
+      await expect(form.getByRole('button', { name: 'Remove Ana', exact: true })).toBeVisible();
       await expect(form.getByLabel('Sphere', { exact: true })).toHaveValue('professional');
     }
     expect(await writes()).toBe(before);
@@ -289,7 +319,7 @@ test('a pursuit taken off says so on its page, and its form shows How often Off 
     await expect(form.getByLabel('How often', { exact: true })).toHaveValue('off');
     const ideas = form.getByLabel('Milestone ideas', { exact: true });
     await expect(ideas).toBeVisible(); await expect(ideas).not.toBeChecked();
-    await expect(form.getByText('A season apart, your morning suggestions can offer a milestone to look into', { exact: false })).toBeVisible();
+    await expect(form.getByText('After a few weeks of sessions, your morning suggestions can offer a milestone to look into', { exact: false })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const box = await ideas.boundingBox();
     expect(box !== null && box.x >= 0 && box.x + box.width <= width).toBe(true);
@@ -411,7 +441,7 @@ test('a pursuit\'s page lists its tasks, open ones first, adds one for it and ti
   await expect(tasks.getByRole('heading', { name: 'Tasks', exact: true })).toBeVisible();
   await expect(tasks.locator('[data-yours-pursuit-task="task-done"]')).toHaveText(`Finish The Trial · Done ${day('2026-10-14')}`);
   await tasks.getByRole('textbox', { name: 'Add a task for it' }).fill('Read The Castle');
-  await tasks.getByRole('button', { name: 'Add', exact: true }).click();
+  await tasks.getByRole('button', { name: 'Add task', exact: true }).click();
   const added = tasks.locator('[data-yours-pursuit-task="task-2"]');
   await expect(added).toContainText('Read The Castle');
   expect(await tasks.locator('[data-yours-pursuit-task]').evaluateAll(rows => rows.map(row => (row as HTMLElement).dataset.yoursPursuitTask)))
@@ -420,7 +450,7 @@ test('a pursuit\'s page lists its tasks, open ones first, adds one for it and ti
   await expect(added).toHaveText(`Read The Castle · Done ${day('2026-10-17')}`);
   await expect(added.getByRole('button')).toHaveCount(0);
   expect(await page.evaluate(() => (globalThis as { __pursuitTaskWrites?: unknown[] }).__pursuitTaskWrites)).toEqual([
-    { method: 'work_entity.upsert', kind: 'task', title: 'Read The Castle', pursuit_ids: ['read-books'] },
+    { method: 'work_entity.upsert', kind: 'task', title: 'Read The Castle', pursuit_ids: ['read-books'], idempotency_key: expect.stringMatching(/^yours:.+/u) },
     { method: 'work_entity.task.mark_done', id: 'task-2' }]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
@@ -482,7 +512,7 @@ test('Desktop pursuit overview keeps progress, the task composer and the latest 
   await expect(added).toContainText('Done');
   await expect(added).toBeVisible();
   expect(await page.evaluate(() => (globalThis as { __pursuitTaskWrites?: unknown[] }).__pursuitTaskWrites)).toEqual([
-    { method: 'work_entity.upsert', kind: 'task', title: 'Read The Castle', pursuit_ids: ['read-books'] },
+    { method: 'work_entity.upsert', kind: 'task', title: 'Read The Castle', pursuit_ids: ['read-books'], idempotency_key: expect.stringMatching(/^yours:.+/u) },
     { method: 'work_entity.task.mark_done', id: 'task-2' },
   ]);
 });
@@ -603,9 +633,10 @@ test('a pursuit\'s page shows its path, reached and next, and adds a milestone w
   await expect(path.getByRole('heading', { name: 'Path', exact: true })).toBeVisible();
   await expect(path.locator('[data-yours-milestone="m-series"]')).toHaveText(`✓ Finish the Earthsea series · ${day('2026-09-30')} · Reached`);
   await expect(path.locator('[data-yours-milestone="m-club"]')).toHaveText(`Join a book club · ${day('2026-11-20')} · Next`);
+  await path.getByRole('button', { name: 'New milestone' }).click();
   await path.getByRole('textbox', { name: 'Milestone', exact: true }).fill('Read twenty books');
   await path.getByLabel('Milestone date').fill('2026-12-31');
-  await path.getByRole('button', { name: 'Add', exact: true }).click();
+  await path.getByRole('button', { name: 'Add milestone', exact: true }).click();
   await expect(path.locator('[data-yours-milestone]')).toHaveCount(3);
   expect(await path.locator('[data-yours-milestone]').evaluateAll(rows => rows.map(row => row.textContent)))
     .toEqual([`✓ Finish the Earthsea series · ${day('2026-09-30')} · Reached`, `Join a book club · ${day('2026-11-20')} · Next`,
@@ -962,8 +993,8 @@ test('Pursuit progress keeps its open menu and active action across resizing and
   await expect(update).toBeFocused();
   await expect(summary).toContainText('3 books');
   const observed = await page.evaluate(() => new Date(2026, 10, 25, 17, 5).getTime());
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{
-    action: 'asset.update', id: 'read-books', patch: { readings: { progress: { value: 3, unit: 'books', as_of: observed, evidence: [] } } },
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{
+    action: 'asset.observation.record', id: 'read-books', expected: { field: 'progress' }, patch: { readings: { progress: { value: 3, unit: 'books', as_of: observed, evidence: [] } } },
   }]);
 });
 
@@ -975,4 +1006,68 @@ test('a pursuit never recorded says so, and a server older than the slice shows 
   await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_pursuit_workspace=1&yours_without_pursuit_activity=1#yours/asset/read-books`);
   await expect(route.locator('[data-yours-pursuit-facts]')).toContainText('2 books');
   await expect(route.locator('[data-yours-pursuit-history]')).toHaveCount(0);
+});
+
+test('A pursuit keeps both drafts through an update, a task completion and a return from its milestone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days&milestones&pursuit_tasks&yours_pursuit_workspace&pursuit_pace#yours/asset/read-books`);
+  const route = page.locator('[data-recued-yours]');
+  const milestone = route.getByRole('textbox', { name: 'Milestone', exact: true });
+  const date = route.getByLabel('Milestone date');
+  const task = route.getByRole('textbox', { name: 'Add a task for it' });
+  const club = route.getByRole('link', { name: 'Join a book club', exact: true });
+  await expect(route.getByText('2 of 12 books', { exact: true })).toBeInViewport();
+  await task.fill('Choose a book');
+  await route.getByRole('button', { name: 'Add task', exact: true }).click();
+  await expect(route.getByText('Choose a book', { exact: true })).toBeVisible();
+  await route.getByRole('button', { name: 'New milestone' }).click();
+  await date.fill('2026-12-17');
+  await milestone.fill('Read ten books');
+  await milestone.evaluate((node: HTMLInputElement) => node.setSelectionRange(5, 8));
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_event',
+    event: { kind: 'warehouse', collection: 'mail', op: 'insert', id: 'mail-update', cursor: Date.now() + 10_000 } }));
+  await expect(route.getByText('Updates are available.', { exact: false })).toBeVisible();
+  await expect(milestone).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(milestone).toBeFocused();
+  expect(await milestone.evaluate((node: HTMLInputElement) => [node.selectionStart, node.selectionEnd])).toEqual([5, 8]);
+  await task.fill('Visit the library');
+  await route.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(task).toBeFocused();
+  await expect(date).toHaveValue('2026-12-17');
+  await expect(milestone).toHaveValue('Read ten books');
+  await club.click();
+  await expect(route.getByRole('heading', { name: 'Join a book club', exact: true })).toBeVisible();
+  await expect(task).toHaveValue('');
+  await route.getByRole('link', { name: 'Back to pursuit', exact: true }).click();
+  await expect(club).toBeFocused();
+  await expect(task).toHaveValue('Visit the library');
+  await expect(date).toHaveValue('2026-12-17');
+  await expect(milestone).toHaveValue('Read ten books');
+});
+
+test('A pursuit finds a saved milestone after a timeout and retries an undelivered task exactly once', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days&milestones&pursuit_tasks&pursuit_miss_task&pursuit_lose_milestone#yours/asset/read-books`);
+  const route = page.locator('[data-recued-yours]');
+  const task = route.getByRole('textbox', { name: 'Add a task for it' });
+  const milestone = route.getByRole('textbox', { name: 'Milestone', exact: true });
+  await milestone.fill('Finish the shortlist');
+  await milestone.press('Enter');
+  await expect(route.getByRole('link', { name: 'Finish the shortlist', exact: true })).toHaveCount(1);
+  await expect(milestone).toHaveValue('');
+  await task.fill('Return a book');
+  await task.press('Enter');
+  await expect(route.getByText(/hasn’t appeared yet/)).toBeVisible();
+  await route.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await route.getByRole('button', { name: 'Retry task', exact: true }).click();
+  const rows = route.locator('[data-yours-pursuit-task]').filter({ hasText: 'Return a book' });
+  await expect(rows).toHaveCount(1);
+  await task.fill('Return a book');
+  await task.press('Enter');
+  await expect(rows).toHaveCount(2);
+  const keys = await page.evaluate(() => (globalThis as { __pursuitTaskWrites?: { idempotency_key: string }[] }).__pursuitTaskWrites!.map(row => row.idempotency_key));
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[1]);
 });

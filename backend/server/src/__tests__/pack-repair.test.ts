@@ -247,6 +247,13 @@ it('holds provider and specialized cleanup instead of bypassing their lifecycle 
     f.db.exec('DROP TABLE webhook_consumer_bindings');f.db.exec('CREATE TABLE saved_data_views (id TEXT PRIMARY KEY,data TEXT)');
     f.db.prepare('INSERT INTO saved_data_views VALUES(?,?)').run('view', JSON.stringify({ pack: { slug: 'orphan-pack', publisher: 'publisher' } }));
     expect((await f.reviewRepair()).blockers).toContainEqual(expect.objectContaining({ code: 'specialized_cleanup' }));
+    f.db.exec('DROP TABLE saved_data_views');expect((await f.reviewRepair()).blockers).toEqual([]);
+    // What it shares with an app or a customer, on its own or beside another pack.
+    for (const row of [{ source_pack: 'orphan-pack' }, { source_pack: 'other-pack', other_packs: ['orphan-pack'] }]) {
+      f.contracts.put('contract_grant', ['app', 'op'], { granted: true, ...row });
+      expect((await f.reviewRepair()).blockers).toContainEqual(expect.objectContaining({ code: 'specialized_cleanup' }));
+    }
+    f.contracts.put('contract_grant', ['app', 'op'], { granted: true, source_pack: 'other-pack' });expect((await f.reviewRepair()).blockers).toEqual([]);
   } finally { f.close(); }
 });
 

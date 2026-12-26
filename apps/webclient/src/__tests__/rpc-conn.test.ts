@@ -34,6 +34,7 @@ import {
   type WebclientRpcRequestEnvelope,
   type WebclientRpcResultEnvelope,
 } from '../realtime/rpc-conn.js';
+import { NEWER_SERVER_COPY } from '../shell/rpc-error-copy.js';
 import { createBroadcastSubscriber } from '../realtime/subscriber.js';
 import { createManagedOAuthCaller } from '../settings/managed-oauth-panel.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -260,6 +261,19 @@ describe('D-148 § A.4.2 — webclient rpc conn: request id correlation', () => 
         expect(re.details).toEqual({ hint: 'call preview_draft first' });
       },
     );
+    conn.dispose();
+  });
+
+  it.each([
+    ['unknown_method', 'Unknown rpc method: yours.asset.edit.review'],
+    ['bad_request', 'Unknown Yours change'],
+  ])('a server not yet updated is said to be one, whatever the page shows of the message (%s)', async (code, message) => {
+    const controls = buildFakeWs();
+    const conn = createWebclientRpcConn({ ws: controls.ws, randomId: () => 'req-1' });
+    const result = conn.call('yours.change' as never, {} as never).catch((error: unknown) => error);
+    await flush();
+    controls.fireMessage({ type: 'rpc_result', request_id: 'req-1', error: { code, message, status: 400 } });
+    expect(await result).toMatchObject({ code, message: NEWER_SERVER_COPY });
     conn.dispose();
   });
 

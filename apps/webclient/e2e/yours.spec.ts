@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks, DRAWER_TOGGLE, DRAWER_ACTION } from './helpers/full-app.js';
+import { SECRET_MASK } from '../src/shell/secret-on-screen.js';
 import { openChatHistory } from './helpers/chat-history.js';
 import { installCalendarEventFixture } from './helpers/calendar-event-fixture.js';
 import { installAssetReservationsFixture } from './helpers/asset-reservations-fixture.js';
@@ -92,7 +93,7 @@ test('Yours adds a mileage limit and logs the odometer for the next service cycl
   await editor.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(editor).toHaveCount(0);
   const saved = await page.evaluate(() => window.__assetRuleWrites.at(-1));
-  expect(saved).toMatchObject({ action: 'rule.save', rule: { when: {
+  expect(saved).toMatchObject({ action: 'rule.edit', changes: { when: {
     kind: 'interval', field: 'last_serviced_on', every: { amount: 12, unit: 'months' },
     mileage: { every: 1_000, unit: 'mi', last_service: { on: '2026-01-03', value: 10_000 } },
   } } });
@@ -110,7 +111,7 @@ test('Yours adds a mileage limit and logs the odometer for the next service cycl
   const submit = editor.getByRole('button', { name: 'Save service', exact: true });
   await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
-  await expect(log).toBeFocused();
+  await expect(route.getByRole('article').filter({ hasText: 'Completed scheduled service' }).getByRole('heading')).toBeFocused();
   await expect(services.getByText('Odometer · 11,120 mi', { exact: true })).toBeVisible();
   await expect(services.getByText(/Mileage limit · 12,120 mi/)).toBeVisible();
   await expect(services.getByText('Next service due')).toContainText('Oct 17, 2027');
@@ -136,6 +137,8 @@ test('Yours logs and corrects a service cost alongside its due date and saved re
     await save.click();
     await expect(amount).toBeFocused();
     await expect(amount).toHaveAttribute('aria-invalid', 'true');
+    await expect(amount).toBeInViewport({ ratio: 1 });
+    await amount.click({ trial: true });
   }
   await amount.fill('100.05');
   const choose = editor.getByRole('button', { name: 'Choose receipt from Files' });
@@ -147,10 +150,10 @@ test('Yours logs and corrects a service cost alongside its due date and saved re
   await expect(choose).toBeFocused();
   await expect(editor.getByText('Boiler certificate.txt', { exact: true })).toBeVisible();
   await save.click();
-  await expect(log).toBeFocused();
+  await expect(route.getByRole('article').filter({ hasText: 'Cleaned burner and replaced seals.' }).getByRole('heading')).toBeFocused();
   await expect(route.getByText('Cleaned burner and replaced seals.', { exact: true })).toBeVisible();
   await expect(route.getByText('Next service due')).toContainText('Oct 12, 2027');
-  await expect(route.getByText('Recorded service costs · 100.05 USD', { exact: true })).toBeVisible();
+  await expect(route.getByText('Recorded service costs')).toContainText('100.05 USD');
   const correct = route.getByRole('button', { name: 'Correct visit', exact: true });
   await correct.click();
   await expect(date).toBeFocused();
@@ -163,17 +166,23 @@ test('Yours logs and corrects a service cost alongside its due date and saved re
   const writesBeforeReview = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
   const review = editor.getByRole('button', { name: 'Review correction', exact: true });
   await review.click();
-  await expect(editor.getByText('Service boiler · Oct 12, 2027 → Oct 8, 2027', { exact: true })).toBeVisible();
-  await expect(editor.getByText('Service cost · 100.05 USD → 95.00 USD', { exact: true })).toBeVisible();
+  const changes = editor.getByRole('region', { name: 'Review service correction' });
+  await expect(changes.getByRole('heading')).toBeFocused();
+  const dueChange = changes.getByText('Oct 8, 2027', { exact: true });
+  await expect(changes).toContainText('Oct 12, 2027');
+  await expect(dueChange).toBeInViewport({ ratio: 1 });
+  await expect(changes.getByText('95.00 USD')).toBeInViewport({ ratio: 1 });
+  await dueChange.click({ trial: true });
   await amount.fill('94.50');
   await expect(editor.getByRole('button', { name: 'Save correction', exact: true })).toHaveCount(0);
   await review.click();
-  await expect(editor.getByText('Service cost · 100.05 USD → 94.50 USD', { exact: true })).toBeVisible();
+  await expect(changes.getByText('100.05 USD')).toBeVisible();
+  await expect(changes.getByText('94.50 USD')).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(writesBeforeReview);
   await editor.getByRole('button', { name: 'Save correction', exact: true }).click();
   await expect(correct).toBeFocused();
   await expect(route.getByText('Next service due')).toContainText('Oct 8, 2027');
-  await expect(route.getByText('Recorded service costs · 94.50 USD', { exact: true })).toBeVisible();
+  await expect(route.getByText('Recorded service costs')).toContainText('94.50 USD');
   await expect(route.getByText('Cost · 94.50 USD', { exact: true })).toBeVisible();
   await expect(route.getByText('Replaced seals and tested the boiler.', { exact: true })).toBeVisible();
   await route.getByText('Last correction', { exact: true }).click();
@@ -181,6 +190,54 @@ test('Yours logs and corrects a service cost alongside its due date and saved re
   await expect(route.getByText('Previous cost · 100.05 USD', { exact: true })).toBeVisible();
   await route.getByRole('button', { name: 'Open receipt · Boiler certificate.txt', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'File preview' })).toContainText('Boiler certificate.txt');
+});
+
+test('Yours recovers a saved older visit after a lost reply and corrects that visit once', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_service_visits=lost#yours/asset/kitchen-boiler/view/activity`);
+  const route = page.locator('[data-recued-yours]');
+  const editor = route.locator('[data-yours-editor]');
+  await route.getByRole('button', { name: 'Log service' }).click();
+  await editor.getByLabel('Service date').fill('2025-03-08');
+  await editor.getByLabel('Work performed').fill('Installed expansion tank.');
+  const cost = editor.getByLabel('Service cost (optional)');
+  await cost.fill('125');
+  await editor.getByLabel('Currency code').fill('USD');
+  await editor.getByRole('button', { name: 'Save service' }).click();
+  await expect(editor.getByRole('heading', { name: 'This visit was saved' })).toBeFocused();
+  await expect(editor.getByRole('button', { name: 'Keep saved visit' })).toBeVisible();
+  await cost.fill('120');
+  await editor.getByRole('button', { name: 'Review correction' }).click();
+  const changes = editor.getByRole('region', { name: 'Review service correction' });
+  await expect(changes).toContainText('125.00 USD');
+  await expect(changes).toContainText('120.00 USD');
+  await editor.getByRole('button', { name: 'Back to edit' }).click();
+  await expect(cost).toHaveValue('120');
+  await editor.getByRole('button', { name: 'Review correction' }).click();
+  await editor.getByRole('button', { name: 'Save correction' }).click();
+  const visit = route.getByRole('article').filter({ hasText: 'Installed expansion tank.' });
+  await expect(visit.getByRole('button', { name: 'Correct visit' })).toBeFocused();
+  await expect(visit.getByText('Cost · 120.00 USD')).toBeInViewport({ ratio: 1 });
+  await expect(route.getByText('Recorded service costs')).toContainText('120.00 USD');
+  await route.getByRole('button', { name: 'Show older services' }).click();
+  await expect(route.getByRole('button', { name: 'Show older services' })).toBeHidden();
+  await expect(visit).toHaveCount(1);
+  await visit.getByText('Last correction').click();
+  await expect(visit.getByText('Previous cost · 125.00 USD')).toBeVisible();
+});
+
+test('Yours retries an interrupted service log under its original identity after an edit', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_service_visits=interrupted#yours/asset/kitchen-boiler/view/activity`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Log service' }).click();
+  const work = route.getByLabel('Work performed');
+  await work.fill('Cleaned burner.');
+  const save = route.getByRole('button', { name: 'Save service' });
+  await save.click();
+  await expect(route.getByText(/Could not confirm this visit/)).toBeVisible();
+  await work.fill('Cleaned burner and replaced seals.');
+  await save.click();
+  await expect(route.getByRole('article').filter({ hasText: 'Cleaned burner and replaced seals.' }).getByRole('heading')).toBeFocused();
 });
 
 test('Yours lending filters active loans and keeps the updated date in the original loan after return', async ({ page }) => {
@@ -204,7 +261,7 @@ test('Yours lending filters active loans and keeps the updated date in the origi
   };
   await choose('Ana');
   await editor.getByLabel('Due back (optional)', { exact: true }).fill('2026-11-06');
-  await editor.getByRole('button', { name: 'Lend', exact: true }).click();
+  await editor.getByRole('button', { name: 'Record loan', exact: true }).click();
   await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
   await expect(lending.getByText(/Due back Nov 6/)).toBeVisible();
   await expect(recordReturn).toBeFocused();
@@ -236,7 +293,11 @@ test('Yours lending filters active loans and keeps the updated date in the origi
   await expect(assetPreview(route)).toContainText('Lent to Ana · Due back Nov 13, 2026');
   await openPreviewAsset(route).click();
   await recordReturn.press('Enter');
-  await expect(lend).toBeFocused();
+  await expect(editor.getByRole('heading', { name: 'Return equipment' })).toBeFocused();
+  await expect(editor).toContainText('Due Nov 13, 2026');
+  await editor.getByRole('button', { name: 'Record return of projector' }).press('Enter');
+  await expect(route.locator('[data-yours-return-receipt]')).toBeFocused();
+  await expect(lend).toBeVisible();
   await lending.getByText('Loan history', { exact: true }).click();
   await expect(lending.getByRole('listitem')).toHaveCount(1);
   await expect(lending.getByRole('listitem')).toContainText(/Lent to Ana on Oct 17, 2026.*Due back Nov 13, 2026.*Returned on/);
@@ -247,12 +308,291 @@ test('Yours lending filters active loans and keeps the updated date in the origi
 
   await page.goBack();
   await choose('Mira');
-  await editor.getByRole('button', { name: 'Lend', exact: true }).click();
+  await editor.getByRole('button', { name: 'Record loan', exact: true }).click();
   await expect(lending.getByText('Lent to Mira', { exact: true })).toBeVisible();
   if (!await lending.locator('details').evaluate((node: HTMLDetailsElement) => node.open)) {
     await lending.getByText('Loan history', { exact: true }).click();
   }
   await expect(lending.getByRole('listitem')).toContainText(/Lent to Ana.*Returned on/);
+});
+
+test.describe('Return equipment', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 620 } });
+
+  test('requires a fresh decision on a corrected label and follows newly attached parts into the kit check', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { returnDate: 'saved', returnReply: 'kit' });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      const record = page.getByRole('button', { name: 'Record return', exact: true });
+      await record.tap();
+      const form = page.locator('[data-yours-return]');
+      await expect(form).toContainText('ana@example.test');
+      await expect(form).toContainText('mira@example.test');
+      await form.getByRole('button', { name: 'Back to Lending' }).tap();
+      await expect(record).toBeFocused();
+      expect(fixture.returnRequests).toEqual([]);
+      await record.tap();
+      const save = form.getByRole('button', { name: 'Record return of AV-82' });
+      await expect(save).toBeVisible();
+      fixture.changeProjector();
+      await save.tap();
+      await expect(form.getByRole('status')).toContainText('AV-82');
+      await expect(form.getByRole('status')).toContainText('AV-99');
+      await expect(form.getByRole('button', { name: /Record return of/ })).toHaveCount(0);
+      await form.getByRole('button', { name: 'Review updated return' }).tap();
+      fixture.attachRemote();
+      await form.getByRole('button', { name: 'Record return of AV-99' }).tap();
+      await form.getByRole('button', { name: 'Check kit contents' }).tap();
+      const kit = page.locator('[data-yours-contents]');
+      await expect(kit).toContainText('RC-14');
+      await expect(kit.getByRole('radio', { name: 'Found' })).not.toBeChecked();
+      expect(fixture.readProjectorLoans()?.current?.id).toBe('loan:projector-date');
+    } finally { fixture.dispose(); }
+  });
+
+  test('keeps a confirmed return separate from a failed refresh and loads the next pickup without resubmitting', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { transfer: 'parts', returnReply: 'unread' });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      await page.getByRole('button', { name: 'Record return', exact: true }).tap();
+      const form = page.locator('[data-yours-return]');
+      await expect(form.getByRole('button', { name: 'Review transfer' })).toBeVisible();
+      await form.getByRole('button', { name: 'Record return of AV-82' }).tap();
+      await expect(page.locator('[data-yours-return-pending]')).toContainText('Return recorded');
+      await expect(page.getByRole('button', { name: 'Record return', exact: true })).toHaveCount(0);
+      await expect(page.getByText(/· Lent ·/)).toHaveCount(0);
+      await page.getByRole('button', { name: 'Refresh Lending' }).tap();
+      const receipt = page.locator('[data-yours-return-receipt]');
+      await expect(receipt).toBeFocused();
+      await expect(receipt).toContainText('ana@example.test');
+      await expect(receipt).toContainText('mira@example.test');
+      await receipt.getByRole('button', { name: 'Review pickup for Alex Reed' }).tap();
+      await expect(page.locator('[data-yours-pickup]')).toContainText('RC-14');
+      expect(fixture.returnRequests).toHaveLength(1);
+      expect(fixture.pickupRequests).toEqual([]);
+      expect(fixture.readProjectorLoans()?.current).toBeNull();
+    } finally { fixture.dispose(); }
+  });
+
+  for (const returnReply of ['lost', 'held'] as const) {
+    test(`checks a ${returnReply} return after reload without sending a second return`, async ({ page }) => {
+      const fixture = await installAssetReservationsFixture(page, { returnDate: 'saved', returnReply });
+      try {
+        await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+        await page.getByRole('button', { name: 'Record return', exact: true }).tap();
+        await page.getByRole('button', { name: 'Record return of AV-82' }).tap();
+        const check = page.getByRole('button', { name: 'Check return', exact: true });
+        await expect(check).toBeVisible();
+        await page.reload();
+        await expect(check).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Record return', exact: true })).toHaveCount(0);
+        await check.tap();
+        const receipt = page.locator('[data-yours-return-receipt]');
+        await expect(receipt).toContainText(returnReply === 'lost' ? 'Return recorded' : 'Return stopped');
+        expect(fixture.returnRequests).toHaveLength(1);
+        if (returnReply === 'held') {
+          expect(fixture.deliverHeldReturn).toThrow('stopped');
+          expect(fixture.readProjectorLoans()?.current?.id).toBe('loan:projector-date');
+        } else {
+          expect(fixture.readProjectorLoans()?.current).toBeNull();
+          expect(fixture.readProjectorLoans()?.reservations?.entries).toHaveLength(1);
+        }
+      } finally { fixture.dispose(); }
+    });
+  }
+});
+
+test.describe('Change return date', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test('reviews a same-day pickup and a changed serial before committing the suggested date', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { returnDate: 'saved' });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      const change = page.getByRole('button', { name: 'Change return date' });
+      await change.tap();
+      const form = page.locator('[data-yours-return-date]');
+      await expect(form).toContainText('On loan to Ana');
+      const input = form.getByLabel('Due back (optional)');
+      await form.getByRole('button', { name: 'Remove return date' }).tap();
+      await expect(form).toContainText('Removing the date');
+      await form.getByRole('button', { name: 'Restore date' }).tap();
+      const calendar = form.getByRole('group', { name: 'Return date calendar' });
+      await calendar.getByRole('button', { name: 'Oct 23, 2026' }).tap();
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Enter');
+      await expect(input).toHaveValue('2026-10-24');
+      await expect(form.getByRole('button', { name: 'Save return date' })).toHaveCount(0);
+      await form.getByRole('button', { name: 'Use Fri, Oct 23' }).tap();
+      await expect(input).toHaveValue('2026-10-23');
+      expect(fixture.dateRequests).toHaveLength(0);
+      fixture.changeProjector();
+      const save = form.getByRole('button', { name: 'Save return date' });
+      await save.tap();
+      await expect(form.getByRole('status')).toContainText(/AV-82.*AV-99/);
+      await expect(input).toHaveValue('2026-10-23');
+      expect(fixture.readProjectorLoans()?.current?.due_on).toBe('2026-10-21');
+      await save.tap();
+      await expect(change).toBeFocused();
+      expect(fixture.readProjectorLoans()?.current?.due_on).toBe('2026-10-23');
+    } finally { fixture.dispose(); }
+  });
+
+  test('only removes a date explicitly and keeps the loan open', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { returnDate: 'noBooking' });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      const change = page.getByRole('button', { name: 'Change return date' });
+      await change.click();
+      const form = page.locator('[data-yours-return-date]');
+      await form.getByLabel('Due back (optional)').fill('');
+      await expect(form.getByRole('button', { name: 'Save return date' })).toBeDisabled();
+      await form.getByRole('button', { name: 'Remove return date' }).click();
+      await expect(form).toContainText('The loan will stay open');
+      expect(fixture.dateRequests).toHaveLength(0);
+      await form.getByRole('button', { name: 'Clear return date' }).click();
+      await expect(change).toBeVisible();
+      expect(fixture.readProjectorLoans()?.current).toMatchObject({ due_on: null, borrower: { name: 'Ana' } });
+    } finally { fixture.dispose(); }
+  });
+
+  for (const returnDate of ['lost', 'held'] as const) {
+    test(`checks a ${returnDate === 'lost' ? 'lost reply after another edit' : 'delayed save'} across reload without resending`, async ({ page }) => {
+      const fixture = await installAssetReservationsFixture(page, { returnDate });
+      try {
+        await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+        const change = page.getByRole('button', { name: 'Change return date' });
+        await change.click();
+        const form = page.locator('[data-yours-return-date]');
+        await form.getByLabel('Due back (optional)').fill('2026-10-23');
+        await form.getByRole('button', { name: 'Save return date' }).click();
+        await expect(form.getByRole('button', { name: 'Check change' })).toBeVisible();
+        if (returnDate === 'lost') fixture.restoreDate();
+        await form.getByRole('button', { name: 'Leave and check later' }).click();
+        await expect(change).toHaveCount(0);
+        await page.reload();
+        await page.getByRole('button', { name: 'Check change' }).click();
+        await expect(change).toBeVisible();
+        if (returnDate === 'held') expect(() => fixture.deliverHeldDate()).toThrow('stopped');
+        else await expect(page.getByRole('region', { name: 'Lending', exact: true })).toContainText(/Oct 23.*later change.*Oct 21/);
+        expect(fixture.dateRequests).toHaveLength(1);
+        expect(fixture.readProjectorLoans()?.current?.due_on).toBe('2026-10-21');
+      } finally { fixture.dispose(); }
+    });
+  }
+});
+
+test.describe('Lend equipment', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test('a borrower tap only selects, and changing the search invalidates the first choice through blur', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { loanContacts: true });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      const lending = page.getByRole('region', { name: 'Lending', exact: true });
+      await lending.getByRole('button', { name: 'Lend', exact: true }).tap();
+      const form = page.locator('[data-yours-loan]');
+      const input = form.getByRole('combobox', { name: 'Borrower' });
+      const save = form.getByRole('button', { name: 'Record loan' });
+      await input.fill('Mi');
+      const results = form.getByRole('option');
+      await expect(results).toHaveCount(4);
+      await results.nth(2).tap({ position: { x: 34, y: 23 } });
+      await expect(save).toBeEnabled();
+      expect(fixture.loanRequests).toHaveLength(0);
+      await input.fill('Mira');
+      await expect(results).toHaveCount(2);
+      await input.press('Tab');
+      await expect(input).toHaveValue('Mira');
+      await expect(save).toBeDisabled();
+      await input.focus();
+      await form.getByRole('option', { name: /mira.work@example.test/ }).tap();
+      await expect(form.getByRole('region', { name: 'Review loan' })).toContainText('mira.work@example.test');
+      await input.press('Enter');
+      await form.getByLabel('Due back (optional)').press('Enter');
+      expect(fixture.readProjectorLoans()?.current).toBeNull();
+      await save.tap();
+      await expect(lending.getByText('mira.work@example.test')).toBeVisible();
+      expect(fixture.loanRequests).toHaveLength(1);
+      expect(fixture.readProjectorLoans()?.current_borrower_email).toBe('mira.work@example.test');
+    } finally { fixture.dispose(); }
+  });
+
+  test('refresh preserves the draft and checks the changed asset and reservation before saving', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page);
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      await page.getByRole('button', { name: 'Lend', exact: true }).click();
+      const form = page.locator('[data-yours-loan]');
+      const input = form.getByRole('combobox', { name: 'Borrower' });
+      const due = form.getByLabel('Due back (optional)');
+      const save = form.getByRole('button', { name: 'Record loan' });
+      await input.fill('Ana');
+      await form.getByRole('option', { name: /Ana/ }).click();
+      await due.fill('2026-10-22');
+      fixture.changeProjector();
+      fixture.reserveProjector({ pickup_on: '2026-10-20', due_on: '2026-10-21' });
+      await page.locator('[data-recued-yours]').getByRole('button', { name: 'Refresh', exact: true }).click();
+      await expect(form.getByRole('status')).toContainText(/AV-82.*AV-99/);
+      await expect(input).toHaveValue('Ana');
+      await expect(due).toHaveValue('2026-10-22');
+      await expect(form).toContainText('Due back by Oct 19');
+      await form.getByRole('button', { name: 'Use current details' }).click();
+      await expect(save).toBeDisabled();
+      expect(fixture.loanRequests).toHaveLength(0);
+      await due.fill('2026-10-19');
+      await save.click();
+      await expect(page.getByText('Lent to Ana', { exact: true })).toBeVisible();
+      expect(fixture.readProjectorLoans()?.current?.due_on).toBe('2026-10-19');
+    } finally { fixture.dispose(); }
+  });
+
+  test('Check loan stops a delayed request before the draft can be sent to a new borrower', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { loanReply: 'held' });
+    try {
+      await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+      await page.getByRole('button', { name: 'Lend', exact: true }).click();
+      const form = page.locator('[data-yours-loan]');
+      const input = form.getByRole('combobox', { name: 'Borrower' });
+      await input.fill('Ana');
+      await form.getByRole('option', { name: /Ana/ }).click();
+      await form.getByRole('button', { name: 'Record loan' }).click();
+      await expect(form.getByRole('heading', { name: 'Loan unconfirmed' })).toBeVisible();
+      await expect(input).toBeHidden();
+      await expect(form.getByRole('button', { name: 'Record loan' })).toHaveCount(0);
+      await form.getByRole('button', { name: 'Check loan' }).click();
+      await expect(form).toContainText('The original request was stopped');
+      expect(() => fixture.deliverHeldLoan()).toThrow('stopped');
+      await input.fill('Mira');
+      await form.getByRole('option', { name: /Mira/ }).click();
+      await form.getByRole('button', { name: 'Record loan' }).click();
+      await expect(page.getByText('Lent to Mira', { exact: true })).toBeVisible();
+      expect(fixture.loanRequests[1]!.request_id).not.toBe(fixture.loanRequests[0]!.request_id);
+    } finally { fixture.dispose(); }
+  });
+
+  test('an unconfirmed loan survives leaving and reloading so a saved request can be checked once', async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { loanReply: 'lost' });
+    try {
+      // A fresh in-memory profile on each load would correctly hide the previous pairing's request.
+      await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+      const lending = page.getByRole('region', { name: 'Lending', exact: true });
+      await lending.getByRole('button', { name: 'Lend', exact: true }).click();
+      const form = page.locator('[data-yours-loan]');
+      await form.getByRole('combobox', { name: 'Borrower' }).fill('Ana');
+      await form.getByRole('option', { name: /Ana/ }).click();
+      await form.getByRole('button', { name: 'Record loan' }).click();
+      page.once('dialog', dialog => dialog.accept());
+      await form.getByRole('button', { name: 'Leave', exact: true }).click();
+      await expect(lending.getByRole('button', { name: 'Check loan' })).toBeVisible();
+      await page.reload();
+      await lending.getByRole('button', { name: 'Check loan' }).click();
+      await expect(lending.getByRole('button', { name: 'Check loan' })).toHaveCount(0);
+      await expect(lending.getByRole('button', { name: 'Record return', exact: true })).toBeFocused();
+      await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+      expect(fixture.loanRequests).toHaveLength(1);
+    } finally { fixture.dispose(); }
+  });
 });
 
 test('Yours reserves an asset, changes pickup, and checks out through Lending', async ({ page }) => {
@@ -278,13 +618,16 @@ test('Yours reserves an asset, changes pickup, and checks out through Lending', 
     const reserved = lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' });
     await expect(reserved).toContainText('Oct 19, 2026 to Oct 21, 2026');
     await expect(lending.getByRole('button', { name: 'Lend', exact: true })).toBeVisible();
-    await expect(reserved.getByRole('button', { name: 'Check out', exact: true })).toHaveCount(0);
+    await expect(reserved.getByRole('button', { name: 'Review pickup', exact: true })).toHaveCount(0);
     await page.reload();
     await reserved.getByRole('button', { name: 'Change reservation', exact: true }).click();
     await expect(borrower).toHaveValue('Ana');
     await pickup.fill('2026-10-17');
     await editor.getByRole('button', { name: 'Save reservation', exact: true }).click();
-    await reserved.getByRole('button', { name: 'Check out', exact: true }).click();
+    await expect(reserved).toContainText('ana@example.test');
+    await reserved.getByRole('button', { name: 'Review pickup', exact: true }).click();
+    await expect(editor).toContainText('ana@example.test');
+    await editor.getByRole('button', { name: 'Check out item' }).click();
     await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
     await expect(lending.getByText('Due back Oct 21, 2026', { exact: true })).toBeVisible();
     await expect(reserved).toHaveCount(0);
@@ -294,6 +637,121 @@ test('Yours reserves an asset, changes pickup, and checks out through Lending', 
     await next.getByRole('button', { name: 'Cancel reservation', exact: true }).click();
     await expect(next).toHaveCount(0);
     await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+  } finally { fixture.dispose(); }
+});
+
+test('Review pickup compares a corrected serial and requires another decision before checkout', async ({ page }) => {
+  const fixture = await installAssetReservationsFixture(page, { serviceAppointment: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const pickup = page.locator('[data-yours-pickup]');
+    await page.getByRole('button', { name: 'Review pickup' }).click();
+    await expect(pickup).toContainText('AV-82');
+    fixture.changeProjector();
+    const save = pickup.getByRole('button', { name: 'Check out item' });
+    await save.click();
+    await expect(pickup).toContainText(/AV-82.*AV-99/);
+    await expect(save).toHaveCount(0);
+    await pickup.getByRole('button', { name: 'Review updated pickup' }).click();
+    expect(fixture.pickupRequests).toHaveLength(1);
+    await save.click();
+    await expect(page.getByText('Lent to Ana', { exact: true })).toBeVisible();
+    expect(fixture.pickupRequests).toHaveLength(2);
+  } finally { fixture.dispose(); }
+});
+
+for (const pickupReply of ['held', 'lost'] as const) {
+  test(`Review pickup checks the original ${pickupReply} request after leaving and reloading`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 480 });
+    const fixture = await installAssetReservationsFixture(page, { serviceAppointment: true, pickupReply });
+    try {
+      await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+      const review = page.getByRole('button', { name: 'Review pickup' });
+      await review.click();
+      const pickup = page.locator('[data-yours-pickup]');
+      await pickup.getByRole('button', { name: 'Check out item' }).click();
+      await expect(pickup.getByRole('button', { name: 'Check pickup' })).toBeInViewport({ ratio: 1 });
+      await pickup.getByRole('button', { name: 'Leave and check later' }).click();
+      await page.reload();
+      const check = page.getByRole('button', { name: 'Check pickup' });
+      await expect(check).toBeVisible();
+      await expect(review).toHaveCount(0);
+      await check.click();
+      await expect(check).toHaveCount(0);
+      expect(fixture.pickupRequests).toHaveLength(1);
+      if (pickupReply === 'held') {
+        await expect(review).toBeVisible();
+        expect(fixture.deliverHeldPickup).toThrow('stopped');
+      } else await expect(page.getByText('Lent to Ana', { exact: true })).toBeVisible();
+    } finally { fixture.dispose(); }
+  });
+}
+
+test('Yours checks a lost reservation reply and compares a newer booking before moving the same hold', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const fixture = await installAssetReservationsFixture(page, { loseReservationReply: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    const reserve = lending.getByRole('button', { name: 'Reserve', exact: true });
+    await reserve.click();
+    const editor = page.locator('[data-yours-editor]');
+    await expect(editor).toContainText('Projector · AV-82');
+    await editor.getByRole('combobox', { name: 'Borrower' }).fill('Ana');
+    await editor.getByRole('option', { name: /Ana/ }).click();
+    const dates = async (from: string, to: string) => {
+      await editor.getByLabel('Pickup date').fill(from);
+      await editor.getByLabel('Return date').fill(to);
+    };
+    await dates('2026-10-21', '2026-10-22');
+    await editor.getByRole('button', { name: 'Reserve asset' }).click();
+    const check = editor.getByRole('button', { name: 'Check booking' });
+    await expect(check).toBeVisible();
+    const reservations = () => fixture.readProjectorLoans()!.reservations!.entries;
+    const original = reservations()[0];
+    await dates('2026-10-26', '2026-10-27');
+    await check.click();
+    await expect(editor).toContainText('Changing the dates will release Oct 21, 2026 – Oct 22, 2026');
+    expect(reservations()).toEqual([original]);
+    fixture.changeBooking(original.id, { pickup_on: '2026-10-23', due_on: '2026-10-24' });
+    const apply = editor.getByRole('button', { name: 'Change reservation', exact: true });
+    await apply.click();
+    await expect(editor).toContainText('The booking changed again');
+    await expect(editor).toContainText('Booked now · Mira');
+    await expect(editor).toContainText('Your draft · Ana');
+    expect(reservations()).toMatchObject([{ id: original.id, revision: 2, pickup_on: '2026-10-23' }]);
+    await apply.click();
+    await expect(reserve).toBeFocused();
+    expect(reservations()).toMatchObject([{ id: original.id, revision: 3, borrower: { name: 'Ana' }, pickup_on: '2026-10-26', due_on: '2026-10-27' }]);
+  } finally { fixture.dispose(); }
+});
+
+test('Yours reports a cancellation after a lost reply and waits for a deliberate new reservation', async ({ page }) => {
+  const fixture = await installAssetReservationsFixture(page, { loseReservationReply: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    await page.getByRole('button', { name: 'Reserve', exact: true }).click();
+    const editor = page.locator('[data-yours-editor]');
+    await editor.getByRole('combobox', { name: 'Borrower' }).fill('Ana');
+    await editor.getByRole('option', { name: /Ana/ }).click();
+    await editor.getByLabel('Pickup date').fill('2026-10-21');
+    await editor.getByLabel('Return date').fill('2026-10-22');
+    const submit = editor.getByRole('button', { name: 'Reserve asset' });
+    await submit.click();
+    const check = editor.getByRole('button', { name: 'Check booking' });
+    await expect(check).toBeVisible();
+    const reservations = () => fixture.readProjectorLoans()!.reservations!.entries;
+    const original = reservations()[0];
+    fixture.changeBooking(original.id);
+    await check.click();
+    await expect(editor.getByRole('status', { name: 'Booking status' })).toContainText('Reservation cancelled');
+    await editor.getByRole('button', { name: 'Start a new booking' }).click();
+    await expect(editor.getByLabel('Pickup date')).toHaveValue(original.pickup_on);
+    expect(reservations()).toEqual([]);
+    await submit.click();
+    await expect(editor).toHaveCount(0);
+    expect(reservations()).toMatchObject([{ pickup_on: original.pickup_on, due_on: original.due_on }]);
+    expect(reservations()[0].id).not.toBe(original.id);
   } finally { fixture.dispose(); }
 });
 
@@ -318,14 +776,20 @@ test('Yours reviews and reserves kit parts from lending date search, then checks
     await expect(editor.getByRole('listitem').filter({ hasText: 'Travel case' })).toContainText('Available');
     const save = editor.getByRole('button', { name: 'Reserve kit', exact: true });
     await save.click();
-    await expect(editor.getByRole('alert')).toContainText('reservation reply was lost');
-    await save.click();
+    await expect(editor.getByRole('status', { name: 'Booking status' })).toContainText('Did the booking go through?');
+    await editor.getByRole('button', { name: 'Check booking' }).click();
     await expect(editor).toHaveCount(0);
 
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
     const lending = page.getByRole('region', { name: 'Lending', exact: true });
     await expect(lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' })).toContainText('Includes Travel case');
-    await lending.getByRole('button', { name: 'Check out', exact: true }).click();
+    await lending.getByRole('button', { name: 'Review pickup', exact: true }).click();
+    await editor.getByRole('button', { name: 'Match labels' }).click();
+    const checkout = editor.getByRole('button', { name: 'Check out kit' });
+    await expect(checkout).toBeDisabled();
+    await editor.getByRole('checkbox', { name: 'Travel case', exact: true }).check();
+    expect(fixture.pickupRequests).toHaveLength(0);
+    await checkout.click();
     await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector-case`);
     await expect(lending).toContainText('On loan with Projector');
@@ -333,44 +797,46 @@ test('Yours reviews and reserves kit parts from lending date search, then checks
 
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
     await lending.getByRole('button', { name: 'Record return', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'Return kit', exact: true });
-    await dialog.getByRole('group', { name: 'Travel case', exact: true }).getByRole('radio', { name: 'Found' }).check();
-    await dialog.getByRole('button', { name: 'Record return', exact: true }).click();
-    await expect(dialog).toBeHidden();
+    const returning = page.locator('[data-yours-contents]');
+    await returning.getByRole('group', { name: 'Travel case', exact: true }).getByRole('radio', { name: 'Found' }).check();
+    await returning.getByRole('button', { name: 'Review return' }).click();
+    await returning.getByRole('button', { name: 'Record return', exact: true }).click();
+    await expect(page.locator('[data-yours-contents-receipt]')).toContainText('Kit returned');
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector-case`);
     await expect(lending.getByRole('button', { name: 'Lend', exact: true })).toBeVisible();
   } finally { fixture.dispose(); }
 });
 
-test('Yours reviews lending blocks and transfers the current loan to the next reservation', async ({ page }) => {
+test('Transfer loan shows the blocking service window and checks a lost reply without repeating checkout', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 590 });
-  const fixture = await installAssetReservationsFixture(page, { transfer: true });
+  const fixture = await installAssetReservationsFixture(page, { transfer: 'blocked' });
   try {
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
     const lending = page.getByRole('region', { name: 'Lending', exact: true });
     const review = lending.getByRole('button', { name: 'Review transfer', exact: true });
-    const dialog = page.getByRole('dialog', { name: 'Transfer loan', exact: true });
-    const record = dialog.getByRole('button', { name: 'Record transfer', exact: true });
+    const editor = page.locator('[data-yours-transfer]');
+    const record = editor.getByRole('button', { name: 'Transfer AV-82' });
     await review.click();
-    await expect(dialog).toContainText('Repair shop');
-    await expect(record).toBeDisabled();
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(editor.getByRole('region', { name: 'Equipment and reservation' })).toContainText('Repair shop · Oct 19, 2026');
+    await expect(record).toHaveCount(0);
+    await editor.getByRole('button', { name: 'Back to Lending' }).click();
+    await expect(review).toBeFocused();
     expect(fixture.transferRequests).toEqual([]);
 
     await lending.getByRole('button', { name: 'Clear block', exact: true }).click();
-    await expect(lending.getByText('Repair shop', { exact: true })).toHaveCount(0);
+    const clearing = page.locator('[data-yours-block]');
+    await expect(clearing).toContainText('Overlap removed');
+    await clearing.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await expect(page.locator('[data-yours-block-receipt]')).toContainText('Block cleared');
     await review.click();
-    await expect(dialog.getByText('Ana', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Mira', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Oct 20, 2026', { exact: true })).toBeVisible();
-    await expect(record).toBeInViewport();
-    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+    await expect(editor).toContainText('From · Due Oct 16, 2026');
+    await expect(editor).toContainText('To · Reserved for Oct 17, 2026');
+    await expect(editor.getByText('Oct 20, 2026', { exact: true })).toBeVisible();
     await record.click();
-    await dialog.getByRole('button', { name: 'Retry transfer', exact: true }).click();
+    await editor.getByRole('button', { name: 'Check transfer' }).click();
+    await expect(page.locator('[data-yours-transfer-receipt]')).toContainText('mira@example.test');
     await expect(lending.getByText('Lent to Mira', { exact: true })).toBeVisible();
-    expect(fixture.transferRequests).toHaveLength(2);
-    expect(fixture.transferRequests[1]).toEqual(fixture.transferRequests[0]);
-
+    expect(fixture.transferRequests).toHaveLength(1);
     await lending.getByText('Loan history', { exact: true }).click();
     await expect(lending.getByRole('listitem').filter({ hasText: 'Lent to Ana' })).toContainText('Transferred to Mira');
     const saved = fixture.readProjectorLoans()!;
@@ -379,6 +845,77 @@ test('Yours reviews lending blocks and transfers the current loan to the next re
   } finally { fixture.dispose(); }
 });
 
+test('Transfer loan distinguishes namesakes and requires a fresh match after a booked part is relabelled', async ({ page }) => {
+  const fixture = await installAssetReservationsFixture(page, { transfer: 'parts' });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    await page.getByRole('button', { name: 'Review transfer' }).click();
+    const editor = page.locator('[data-yours-transfer]');
+    await expect(editor.getByRole('region', { name: 'Borrowers' })).toContainText(/From.*Alex Reed.*ana@example.test.*To.*Alex Reed.*mira@example.test/);
+    const record = editor.getByRole('button', { name: 'Transfer AV-82' });
+    await expect(record).toBeDisabled();
+    await editor.getByRole('checkbox', { name: /RC-14/ }).check();
+    fixture.correctRemote();
+    await record.click();
+    await expect(editor.getByRole('status')).toContainText(/RC-14.*RC-58/);
+    expect(fixture.readProjectorLoans()?.current?.id).toBe('loan:projector-outgoing');
+    await editor.getByRole('button', { name: 'Review updated transfer' }).click();
+    await expect(record).toBeDisabled();
+    await editor.getByRole('checkbox', { name: /RC-58/ }).check();
+    await record.click();
+    const receipt = page.locator('[data-yours-transfer-receipt]');
+    await expect(receipt).toContainText('mira@example.test');
+    await expect(receipt).toContainText('Remote control · RC-58');
+    expect(fixture.readProjectorLoans()?.current?.included_parts).toMatchObject([{ id: 'remote', serial_number: 'RC-58' }]);
+  } finally { fixture.dispose(); }
+});
+
+test('Transfer loan never shows the outgoing borrower as current when the read after a saved transfer fails', async ({ page }) => {
+  const fixture = await installAssetReservationsFixture(page, { transfer: 'unread' });
+  try {
+    await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+    await page.getByRole('button', { name: 'Review transfer' }).click();
+    await page.getByRole('button', { name: 'Transfer AV-82' }).click();
+    await expect(page.getByText(/The latest loan details didn’t load/)).toBeVisible();
+    await expect(page.getByText('ana@example.test', { exact: true })).toHaveCount(0);
+    await page.reload();
+    await page.getByRole('button', { name: 'Check transfer' }).click();
+    await expect(page.locator('[data-yours-transfer-receipt]')).toContainText('mira@example.test');
+    expect(fixture.transferRequests).toHaveLength(1);
+  } finally { fixture.dispose(); }
+});
+
+for (const transfer of ['held', 'returned'] as const) {
+  test(`Transfer loan checks a ${transfer} handoff across reload without resubmitting it`, async ({ page }) => {
+    await page.setViewportSize({ width: 280, height: 620 });
+    const fixture = await installAssetReservationsFixture(page, { transfer });
+    try {
+      await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+      const review = page.getByRole('button', { name: 'Review transfer' });
+      await review.click();
+      await page.getByRole('button', { name: 'Transfer AV-82' }).click();
+      await page.getByRole('button', { name: 'Leave and check later' }).click();
+      await page.reload();
+      await expect(page.getByText('Transfer unconfirmed')).toBeVisible();
+      await expect(review).toHaveCount(0);
+      await page.getByRole('button', { name: 'Check transfer' }).click();
+      const receipt = page.locator('[data-yours-transfer-receipt]');
+      await expect(receipt).toBeFocused();
+      expect(fixture.transferRequests).toHaveLength(1);
+      if (transfer === 'held') {
+        await expect(receipt).toContainText('Transfer stopped');
+        expect(fixture.deliverHeldTransfer).toThrow('stopped');
+        expect(fixture.readProjectorLoans()?.current?.id).toBe('loan:projector-outgoing');
+        await expect(review).toBeVisible();
+      } else {
+        await expect(receipt).toContainText('Lent again');
+        await expect(receipt).toContainText('ana@example.test');
+        expect(fixture.readProjectorLoans()?.current?.id).toBe('loan:projector-later');
+      }
+    } finally { fixture.dispose(); }
+  });
+}
+
 test('Yours moves a reservation after an availability conflict and retries a lost reply', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 590 });
   const fixture = await installAssetReservationsFixture(page, { move: true });
@@ -386,31 +923,32 @@ test('Yours moves a reservation after an availability conflict and retries a los
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
     const lending = page.getByRole('region', { name: 'Lending', exact: true });
     await lending.getByRole('button', { name: 'Move to another asset', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'Move reservation', exact: true });
-    const move = dialog.getByRole('button', { name: 'Move reservation', exact: true });
-    await expect(dialog).toContainText('Mira · Oct 20, 2026 to Oct 21, 2026');
-    await expect(move).toBeDisabled();
-    await expect(move).toBeInViewport();
-    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
-    const search = dialog.getByRole('searchbox', { name: 'Search available assets' });
-    await search.fill('Projector');
-    await dialog.getByRole('button', { name: 'Search', exact: true }).click();
-    const spare = dialog.getByRole('radio', { name: 'Projector spare · Available', exact: true });
+    const editor = page.locator('[data-yours-move]');
+    const next = editor.getByRole('button', { name: 'Review move' });
+    await expect(editor).toContainText('Mira');
+    await expect(editor).toContainText('Oct 20, 2026 to Oct 21, 2026');
+    await expect(next).toBeDisabled();
+    await editor.getByRole('searchbox').fill('Projector');
+    const spare = editor.getByRole('radio', { name: /Projector spare/ });
+    await expect(editor.getByRole('radio', { name: /Microphone/ })).toHaveCount(0);
+    await expect(editor.getByRole('radio', { name: /Projector conference/ })).toBeDisabled();
     await spare.check();
-    await expect(dialog.getByRole('radio', { name: /Microphone|Projector conference|^Projector ·/ })).toHaveCount(0);
+    await next.click();
     fixture.bookSpare();
-    await move.click();
-    await expect(dialog.getByRole('status')).toContainText('This asset is reserved');
-    await expect(spare).toHaveCount(0);
-    await expect(move).toBeDisabled();
+    await editor.getByRole('button', { name: 'Move to Projector spare' }).click();
+    await expect(editor.getByRole('status')).toContainText('This asset is reserved');
+    await expect(spare).toBeDisabled();
+    await expect(next).toBeDisabled();
     expect(fixture.readProjectorLoans()!.reservations!.entries).toHaveLength(1);
 
-    await dialog.getByRole('radio', { name: 'Projector short throw · Due back Oct 19, 2026 before pickup' }).check();
-    await move.click();
-    await expect(search).toBeDisabled();
-    await dialog.getByRole('button', { name: 'Retry move', exact: true }).click();
-    await expect(dialog).toHaveCount(0);
-    await expect(page.getByText('Reservation moved to Projector short throw.', { exact: true })).toBeVisible();
+    await editor.getByRole('radio', { name: /Projector short throw.*Due back Oct 19, 2026 before pickup/ }).check();
+    await next.click();
+    await editor.getByRole('button', { name: 'Move to Projector short throw' }).click();
+    await editor.getByRole('button', { name: 'Retry move', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    const receipt = page.locator('[data-yours-move-receipt]');
+    await expect(receipt).toBeFocused();
+    await expect(receipt).toContainText('Projector short throw');
     await expect(lending.getByText('Reserved for Mira', { exact: true })).toHaveCount(0);
     expect(fixture.moveRequests).toHaveLength(2);
     expect(fixture.moveRequests[1]).toEqual(fixture.moveRequests[0]);
@@ -477,38 +1015,78 @@ test('Yours blocks lending dates from a service appointment after reviewing the 
     await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
     const lending = page.getByRole('region', { name: 'Lending', exact: true });
     const reservation = lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' });
-    const checkout = reservation.getByRole('button', { name: 'Check out', exact: true });
+    const checkout = reservation.getByRole('button', { name: 'Review pickup', exact: true });
     await expect(checkout).toBeEnabled();
     await lending.getByRole('button', { name: 'Block dates', exact: true }).click();
-    const modal = page.getByRole('dialog', { name: 'Block lending dates', exact: true });
-    await modal.getByRole('combobox', { name: 'Use dates from a service appointment', exact: true })
+    const form = page.locator('[data-yours-block]');
+    await form.getByRole('combobox', { name: 'Use dates from a service appointment', exact: true })
       .selectOption({ label: 'Projector repair · Oct 17, 2026 through Oct 19, 2026' });
-    await expect(modal.getByLabel('First blocked day', { exact: true })).toHaveValue('2026-10-17');
-    await expect(modal.getByLabel('Last blocked day', { exact: true })).toHaveValue('2026-10-19');
-    await modal.getByLabel('Reason (optional)', { exact: true }).fill('Repair shop');
-    await modal.getByRole('button', { name: 'Review dates', exact: true }).click();
-    await expect(modal.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('Reserved for Ana');
-    await modal.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
+    await expect(form.getByLabel('First blocked day', { exact: true })).toHaveValue('2026-10-17');
+    await expect(form.getByLabel('Last blocked day', { exact: true })).toHaveValue('2026-10-19');
+    await form.getByLabel('Reason (optional)', { exact: true }).fill('Repair shop');
+    await form.getByRole('button', { name: 'Review dates', exact: true }).click();
+    await expect(form.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('Newly blocked');
+    await form.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
     await expect(reservation).toContainText('Change the reservation before checkout');
-    await expect(checkout).toBeDisabled();
+    await checkout.click();
+    const pickup = page.locator('[data-yours-pickup]');
+    await expect(pickup).toContainText('Repair shop');
+    await expect(pickup.getByRole('button', { name: /Check out/ })).toHaveCount(0);
+    await pickup.getByRole('button', { name: 'Back to Lending' }).click();
 
     await page.reload();
     const block = lending.getByRole('listitem').filter({ hasText: 'Repair shop' });
     await block.getByRole('button', { name: 'Edit blocked dates', exact: true }).click();
-    const editor = page.getByRole('dialog', { name: 'Edit blocked dates', exact: true });
-    await editor.getByLabel('First blocked day', { exact: true }).fill('2026-10-20');
-    await editor.getByLabel('Last blocked day', { exact: true }).fill('2026-10-21');
-    await editor.getByRole('button', { name: 'Review dates', exact: true }).click();
-    await expect(editor.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('No existing loans or reservations overlap');
-    await editor.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
+    await form.getByLabel('First blocked day', { exact: true }).fill('2026-10-20');
+    await form.getByLabel('Last blocked day', { exact: true }).fill('2026-10-21');
+    await form.getByRole('button', { name: 'Review dates', exact: true }).click();
+    await expect(form.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('Can check out');
+    await form.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
     await expect(checkout).toBeEnabled();
     await expect(block).toContainText('Oct 20, 2026 through Oct 21, 2026');
     await block.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(block).toHaveCount(1);
+    await block.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await form.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await expect(page.locator('[data-yours-block-receipt]')).toContainText('Block cleared');
     await expect(block).toHaveCount(0);
     await checkout.click();
+    await pickup.getByRole('button', { name: 'Check out item' }).click();
     await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
   } finally { fixture.dispose(); }
 });
+
+for (const blockReply of ['held', 'cleared'] as const) {
+  test(`Yours checks interrupted lending dates when the original block was ${blockReply}`, async ({ page }) => {
+    const fixture = await installAssetReservationsFixture(page, { blockReply });
+    try {
+      await page.goto(`${HARNESS_URL}?server_profiles=multiple&yours=demo#yours/asset/projector`);
+      const lending = page.getByRole('region', { name: 'Lending', exact: true });
+      const start = lending.getByRole('button', { name: 'Block dates', exact: true });
+      await start.click();
+      const form = page.locator('[data-yours-block]');
+      await form.getByRole('button', { name: 'Review dates' }).click();
+      await form.getByRole('button', { name: 'Save blocked dates' }).click();
+      const result = page.locator('[data-yours-block-receipt]');
+      if (blockReply === 'held') {
+        await form.getByRole('button', { name: 'Leave and check later' }).click();
+        await page.reload();
+        const check = page.getByRole('button', { name: 'Check block' });
+        await expect(check).toBeVisible();
+        await expect(start).toHaveCount(0);
+        await check.click();
+        await expect(result).toContainText('Request stopped');
+        expect(() => fixture.deliverHeldBlock()).toThrow('request was stopped');
+      } else {
+        await form.getByRole('button', { name: 'Retry same request' }).click();
+        await expect(result).toContainText('Block cleared after saving');
+      }
+      await expect(start).toBeEnabled();
+      await expect(lending.getByRole('button', { name: 'Clear block' })).toHaveCount(0);
+    } finally { fixture.dispose(); }
+  });
+}
 
 const showAssetFilters = async (route: Locator) => {
   const filters = route.locator('[data-yours-disclosure="Filters"]');
@@ -520,11 +1098,6 @@ const openPreviewAsset = (route: Locator) => assetPreview(route).getByRole('link
 
 const assetSection = async (route: Locator, name: 'Overview' | 'Rules' | 'Files' | 'Activity') => {
   await route.getByRole('navigation', { name: 'Asset sections', exact: true }).getByRole('link', { name, exact: true }).click();
-};
-
-const openAttachedFileMenu = async (scope: Locator) => {
-  const trigger = scope.getByLabel('More actions for attached file', { exact: true });
-  if (!await trigger.locator('..').evaluate(node => (node as HTMLDetailsElement).open)) await trigger.click();
 };
 
 test('D-336 slice D — a thing lists what memory says about it, each sentence opening its note', async ({ page }) => {
@@ -1070,7 +1643,8 @@ test.describe('Missing fact shortcuts preserve date-only input', () => {
     expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
     await date.fill('2026-10-01'); await save.click(); await expect(form).toHaveCount(0);
     expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
-      { action: 'asset.update', id: 'card-missing', patch: { dates: { last_serviced_on: '2026-10-01' } } },
+      expect.objectContaining({ action: 'asset.edit', id: 'card-missing', patch: { dates: { last_serviced_on: '2026-10-01' } },
+        expected_revision: 'fixture-edit', request_id: expect.any(String) }),
     ]);
     await expect(route.getByLabel('Find assets', { exact: true })).toHaveValue('Boiler');
     await expect(route.locator('[data-yours-asset]')).toHaveCount(1);
@@ -1092,8 +1666,8 @@ test('Missing fact shortcuts preselect the reading and leave the actual value bl
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
   await form.getByLabel('Value', { exact: true }).fill('0');
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
-    { action: 'asset.update', id: 'card-missing', patch: { readings: { battery: { value: 0, unit: '%', as_of: Date.parse('2026-10-17T12:00Z'), evidence: [] } } } },
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
+    { action: 'asset.observation.record', request_id: expect.any(String), id: 'card-missing', patch: { readings: { battery: { value: 0, unit: '%', as_of: Date.parse('2026-10-17T12:00Z'), evidence: [] } } } },
   ]);
   const card = assetPreview(route); await expect(card).toContainText('Missing facts (3):');
   await expect(card.getByRole('button', { name: /battery reading/u })).toHaveCount(0);
@@ -1108,8 +1682,8 @@ test('Missing fact shortcuts require an explicit condition and preserve unknown 
   await form.getByRole('button', { name: 'Save condition', exact: true }).click();
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
   await state.selectOption('clear'); await form.getByRole('button', { name: 'Save condition', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
-    { action: 'asset.update', id: 'card-missing', patch: { observations: { leak: { active: false, certainty: 'confirmed', as_of: Date.parse('2026-10-17T12:00Z'), evidence: [], source: 'owner' } } } },
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
+    { action: 'asset.observation.record', request_id: expect.any(String), id: 'card-missing', patch: { observations: { leak: { active: false, certainty: 'confirmed', as_of: Date.parse('2026-10-17T12:00Z'), evidence: [], source: 'owner' } } } },
   ]);
   await expect(assetPreview(route)).toContainText('Missing facts (3):');
 });
@@ -1126,6 +1700,46 @@ test('Missing fact shortcuts expose additional fields and return keyboard focus 
   await expect(form).toHaveCount(0); await expect(shortcut).toBeVisible(); await expect(shortcut).toBeFocused();
   await expect(more).toHaveAttribute('open', '');
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+});
+
+test('Record a date keeps a newly filled fact when the owner backs out of a conflicting draft', async ({ page }) => {
+  const route = await missingFactPreview(page, '&yours_concurrent_date');
+  await route.getByRole('button', { name: 'Record last serviced on for Boiler' }).click();
+  const form = route.locator('[data-yours-editor]');
+  const date = form.getByLabel('Last serviced on', { exact: true });
+  await expect(date).toHaveValue('');
+  await date.fill('2028-05-17');
+  await form.getByRole('button', { name: 'Review change' }).click();
+  await expect(form.getByRole('status')).toBeFocused();
+  await expect(form).toContainText('Jan 7, 2028');
+  await expect(form).toContainText('May 17, 2028');
+  await form.getByRole('button', { name: 'Back to editing' }).click();
+  await expect(date).toHaveValue('2028-05-17');
+  await form.getByRole('button', { name: 'Keep saved date' }).click();
+  await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+});
+
+test('Record a date checks the original receipt after a lost reply without repeating the change', async ({ page }) => {
+  const route = await missingFactPreview(page);
+  await route.getByRole('button', { name: 'Record last serviced on for Boiler' }).click();
+  await page.evaluate(() => {
+    let request: string | undefined;
+    Object.assign(window, { __connectionsFixture: (method: string, args: { action?: string; request_id?: string }) => {
+      if (method === 'yours.change' && args.action === 'asset.edit') {
+        request = args.request_id;
+        return { error: { code: 'timeout', message: 'Response timed out' } };
+      }
+      if (method === 'yours.asset.edit.review' && request && args.request_id === request) return { result: { saved: true } };
+    } });
+  });
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Last serviced on', { exact: true }).fill('2026-10-01');
+  await form.getByRole('button', { name: 'Save date' }).click();
+  await form.getByRole('button', { name: 'Check saved date' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(assetPreview(route)).toContainText('Missing facts (3)');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
 });
 
 test('Missing fact shortcuts keep the date draft and retry the same field after a failed save', async ({ page }) => {
@@ -1185,7 +1799,7 @@ const manualOdometer = async (page: Page, flags = '') => {
   const route = page.locator('[data-recued-yours]');
   await route.locator('[data-yours-reading="odometer"]').getByRole('button', { name: 'Update reading', exact: true }).click();
   const form = route.locator('[data-yours-editor]'); await form.getByLabel('Value', { exact: true }).fill('9500');
-  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:00');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-19T12:00');
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
   return route;
 };
@@ -1229,6 +1843,7 @@ test('Automatic updates for a condition can be reclaimed by a new manual entry w
   const route = page.locator('[data-recued-yours]'); const card = route.locator('[data-yours-condition="damage"]');
   await card.getByRole('button', { name: 'Update condition', exact: true }).click(); const form = route.locator('[data-yours-editor]');
   await form.getByLabel('What you observed', { exact: true }).selectOption('possible');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T10:00');
   await form.getByRole('button', { name: 'Save condition', exact: true }).click(); await expect(form).toHaveCount(0);
   await card.getByRole('button', { name: 'Allow automatic updates', exact: true }).click(); await expect(card).toContainText('Automatic updates allowed.');
   await expect(card).toContainText('No writer is ready for this field.');
@@ -1428,6 +2043,71 @@ test('Body message review with no configured model remains cancellable on a phon
   expect(await page.evaluate(() => window.__bodyNumbers.calls)).toEqual([]);
 });
 
+test('Body confirms the reviewed range and opens the saved goal on its own reading', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-27T12:00:00Z'));
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review&yours_body_range#yours/asset/sample-body`);
+  const route = page.locator('[data-recued-yours]');
+  const weight = route.locator('[data-yours-reading="weight"]');
+  const confirm = weight.getByRole('button', { name: 'Still right' });
+  await expect(weight).toContainText('62–66 kg');
+  await confirm.click();
+  await expect(confirm).toHaveCount(0);
+  await expect(weight.getByRole('button', { name: 'Change range' })).toBeFocused();
+  await weight.getByRole('button', { name: 'Set a goal' }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Your goal (kg)').fill('63');
+  await form.getByRole('button', { name: 'Set goal' }).click();
+  await expect(weight).toContainText('Goal 63 kg');
+  await expect(weight.getByRole('button', { name: 'Change goal' })).toBeVisible();
+  await expect(weight.getByRole('link', { name: 'Open goal' })).toBeVisible();
+  const [review, goal] = await page.evaluate(() => window.__assetFactWrites);
+  expect(review).toEqual({ action: 'range.set', asset_id: 'sample-body', reading: 'weight', intent: 'confirm',
+    expected: { unit: 'kg', range: { low: 62, high: 66, unit: 'kg', set_on: '2025-01-01' } } });
+  expect(goal).toMatchObject({ action: 'goal.set', asset_id: 'sample-body', reading: 'weight',
+    expected: { unit: 'kg', goal: null }, target: 63, idempotency_key: expect.any(String) });
+  expect(goal).not.toHaveProperty('start');
+  expect(goal).not.toHaveProperty('start_day');
+  await route.getByRole('group', { name: 'Select a reading' }).getByRole('button', { name: /Height/ }).click();
+  const height = route.locator('[data-yours-reading="height"]');
+  await expect(height).toBeVisible();
+  await expect(height.getByRole('button', { name: /goal|range/ })).toHaveCount(0);
+});
+
+test('Body keeps the draft on a unit conflict and requires fresh bounds in the new unit', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review&yours_body_range#yours/asset/sample-body`);
+  const route = page.locator('[data-recued-yours]');
+  const weight = route.locator('[data-yours-reading="weight"]');
+  const change = weight.getByRole('button', { name: 'Change range' });
+  const confirm = weight.getByRole('button', { name: 'Still right' });
+  const form = route.locator('[data-yours-editor]');
+  const low = form.getByRole('spinbutton', { name: /Low end/ });
+  await expect(confirm).toBeVisible();
+  await change.click();
+  await low.fill('61');
+  await page.evaluate(() => window.__assetReportReading('sample-body', 'weight', 143, 'lb', Date.now()));
+  await form.getByRole('button', { name: 'Change range' }).click();
+  await expect(form.getByText(/Current reading 143 lb/)).toBeVisible();
+  await expect(low).toHaveValue('61');
+  const writes = await page.evaluate(() => window.__assetFactWrites);
+  expect(writes).toMatchObject([{ action: 'range.set', low: 61, expected: { unit: 'kg' } }]);
+  expect(writes[0]).not.toHaveProperty('high');
+  page.once('dialog', dialog => dialog.accept());
+  await form.getByRole('button', { name: 'Review saved values' }).click();
+  await expect(weight).toContainText('143 lb');
+  await expect(confirm).toHaveCount(0);
+  await change.click();
+  await expect(form).toContainText('62–66 kg');
+  await expect(low).toHaveValue('');
+  await expect(form.getByRole('spinbutton', { name: /High end/ })).toHaveValue('');
+  await low.fill('137');
+  await form.getByRole('button', { name: 'Replace range in lb' }).click();
+  await expect(change).toBeFocused();
+  expect(await page.evaluate(() => window.__assetFactWrites.at(-1))).toMatchObject({
+    action: 'range.set', low: 137, high: null, replace_unit: true, expected: { unit: 'lb', range: { unit: 'kg', low: 62, high: 66 } },
+  });
+});
+
 test('Body readings keep the selected field and the unmeasured disclosure through resizing', async ({ page }) => {
   const desktop = { width: 1280, height: 620 };
   const phone = { width: 390, height: 844 };
@@ -1453,6 +2133,15 @@ test('Body readings keep the selected field and the unmeasured disclosure throug
   const bodyFat = unmeasured.locator('[data-yours-reading="body_fat"]');
   await expect(weight).toContainText('65 kg');
   await expect(trend).toBeVisible();
+  const picker = route.getByRole('group', { name: 'Select a reading' });
+  await picker.getByRole('button', { name: /Height/ }).press('Enter');
+  await expect(weight).toBeHidden();
+  await page.setViewportSize(phone);
+  await expect(height).toBeVisible();
+  await expect(picker.getByRole('button', { name: /Height/ })).toBeFocused();
+  await picker.getByRole('button', { name: /Weight/ }).press('Enter');
+  await page.setViewportSize(desktop);
+  await expect(weight).toBeVisible();
   await expect(bodyFat).toBeHidden();
   await toggle.press('Enter');
   await page.setViewportSize(phone);
@@ -1541,14 +2230,16 @@ test('Apple Health setup copies its Shortcut values and shows the token only whi
   await expect(done).toBeEnabled();
   const issued = await page.evaluate(() => window.__appleHealthSetup.token);
   expect(issued).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-  await expect(token).toHaveText(issued!);
+  // The token paints hidden until Show (shell/secret-on-screen.ts); Copy below works while hidden.
+  await expect(token).toHaveText(SECRET_MASK);
+  expect(await form.evaluate((node, value) => node.innerHTML.includes(value), issued!)).toBe(false);
   await expect(form.getByRole('link', { name: 'Install Body signals from Apple Health', exact: true })).toHaveAttribute('href', '#packs/body-signals-apple-health');
 
   await copyToken.focus();
   for (const viewport of [{ width: 390, height: 844 }, desktop]) {
     await page.setViewportSize(viewport);
     await expect(copyToken).toBeFocused();
-    await expect(token).toHaveText(issued!);
+    await expect(token).toHaveText(SECRET_MASK);
   }
   await copyToken.press('Enter');
   for (const name of ['Copy the Address', 'Copy the Header name', 'Copy the body_id']) {
@@ -1556,6 +2247,12 @@ test('Apple Health setup copies its Shortcut values and shows the token only whi
   }
   await expect.poll(() => page.evaluate(() => window.__appleHealthSetup.clipboard))
     .toEqual([issued, address, 'X-Recued-Token', 'sample-body']);
+  await form.getByRole('button', { name: 'Show the token', exact: true }).press('Enter');
+  await expect(token).toHaveText(issued!);
+  await expect(form.getByRole('button', { name: 'Hide the token', exact: true })).toBeFocused();
+  await form.getByRole('button', { name: 'Hide the token', exact: true }).press('Enter');
+  await expect(token).toHaveText(SECRET_MASK);
+  await expect(form.getByRole('button', { name: 'Show the token', exact: true })).toBeFocused();
   await done.press('Enter');
   await expect(form).toHaveCount(0);
   await expect(opener).toBeFocused();
@@ -1579,6 +2276,38 @@ test('Apple Health setup copies its Shortcut values and shows the token only whi
   ]);
 });
 
+test('Apple Health at home shows its address, its Copy and what it means one under the other', async ({ page }) => {
+  // D-201 Slice 10CC: the wide form lays each value out as a grid, the narrow one as a wrapping row. The note lay on
+  // top of the address in one, and squeezed it to a letter a line in the other.
+  const address = 'http://192.168.1.20:7777/v1/webhooks/fixtureAppleHealthAtHome0123456789';
+  await page.addInitScript(({ address }) => {
+    const ingress = {
+      ingress_id: 'fixture-apple-health', profile_id: 'generic.static-header-token.v1', display_name: 'Apple Health on my iPhone', created_at: 1,
+      endpoint_url: null, intake_state: 'enabled', health: { last_delivery_at: null },
+      own_network: { addresses: [{ url: address, kind: 'network' }], confirmed_url: address, blockers: [] },
+      readiness: { credentials_complete: true, registration_complete: true, registration_endpoint_matches: true, blockers: [], public_blockers: ['public_url_unavailable'] },
+    };
+    const fixture = async (method: string) => method === 'packs.list' ? { result: { packs: [] } }
+      : method === 'webhook.ingress.list' ? { result: { ingresses: [ingress] } } : undefined;
+    (window as Window & { __connectionsFixture?: typeof fixture }).__connectionsFixture = fixture;
+  }, { address });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review#yours/asset/sample-body`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Connect Apple Health', exact: true }).click();
+  const value = route.locator('[data-yours-apple-health-value="address"]');
+  const code = value.getByText(address, { exact: true });
+  const note = value.locator('[data-yours-apple-health-reach="home"]');
+  await expect(note).toContainText('while your iPhone is on your home network');
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    const [shown, copy, words] = await Promise.all([code, value.getByRole('button', { name: 'Copy the Address', exact: true }), note]
+      .map(async part => (await part.boundingBox())!));
+    expect(shown!.width, `the address at ${String(width)}`).toBeGreaterThan(200);
+    expect(words!.width, `the note at ${String(width)}`).toBeGreaterThan(200);
+    expect(words!.y, `the note is under both at ${String(width)}`).toBeGreaterThanOrEqual(Math.max(shown!.y + shown!.height, copy!.y + copy!.height));
+  }
+});
+
 test('Manual reading requires an actual value and changes only the selected fact', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields#yours/asset/passport`);
@@ -1594,11 +2323,12 @@ test('Manual reading requires an actual value and changes only the selected fact
   await form.getByRole('button', { name: 'Save reading', exact: true }).click();
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
   await form.getByLabel('Value', { exact: true }).fill('0');
-  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:00');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-19T12:00');
   expect(await route.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-  const asOf = await page.evaluate(() => new Date('2026-10-17T12:00').getTime());
+  const asOf = await page.evaluate(() => new Date('2026-10-19T12:00').getTime());
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id: 'passport',
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.observation.record', request_id: expect.any(String), id: 'passport',
+    expected: { group: 'readings', field: 'odometer', exists: true, value: { value: 9000, unit: 'km' } },
     patch: { readings: { odometer: { value: 0, unit: 'km', as_of: asOf, evidence: [] } } } }]);
   await expect(route.locator('[data-yours-reading="pressure"]')).toContainText('2 bar');
   await expect(route.locator('[data-yours-reading="battery"]')).toContainText('Unknown');
@@ -1624,7 +2354,7 @@ test('Observation drafts keep values units and times separate for each reading',
   await expect(form.getByLabel('Observed at', { exact: true })).toHaveValue('2026-10-16T09:15');
   const asOf = await page.evaluate(() => new Date('2026-10-16T09:15').getTime());
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id: 'passport',
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.observation.record', request_id: expect.any(String), id: 'passport',
     patch: { readings: { battery: { value: 20, unit: '%', as_of: asOf, evidence: [] } } } }]);
   await expect(route.locator('[data-yours-reading="pressure"]')).toContainText('2 bar');
   await expect(route.locator('[data-yours-reading="odometer"]')).toContainText('9000 km');
@@ -1640,7 +2370,8 @@ test('Manual reading adds a new typed field that can immediately be used by a ru
   await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:00');
   const asOf = await page.evaluate(() => new Date('2026-10-17T12:00').getTime());
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id: 'passport',
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.observation.record', request_id: expect.any(String), id: 'passport',
+    expected: { field: 'temperature', exists: false, value: null },
     patch: { readings: { temperature: { value: -5.25, unit: '°C', as_of: asOf, evidence: [] } } } }]);
   await assetSection(route, 'Rules'); await route.getByRole('button', { name: 'Add rule', exact: true }).click();
   await form.getByLabel('When', { exact: true }).selectOption('objective');
@@ -1666,12 +2397,12 @@ test('Manual condition requires an explicit state and can later record a confirm
   await card.getByRole('button', { name: 'Update condition', exact: true }).click();
   await expect(form.getByLabel('What you observed', { exact: true })).toHaveValue('');
   await form.getByLabel('What you observed', { exact: true }).selectOption('clear');
-  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:00');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:05');
   await form.getByRole('button', { name: 'Save condition', exact: true }).click(); await expect(form).toHaveCount(0);
   await expect(card).toContainText(/Clear · confirmed.*Entered by you/su);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
-    { action: 'asset.update', id: 'passport', patch: { observations: { damage: { active: true, certainty: 'conditional', as_of: asOf, evidence: [], source: 'owner' } } } },
-    { action: 'asset.update', id: 'passport', patch: { observations: { damage: { active: false, certainty: 'confirmed', as_of: asOf, evidence: [], source: 'owner' } } } },
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
+    { action: 'asset.observation.record', request_id: expect.any(String), id: 'passport', patch: { observations: { damage: { active: true, certainty: 'conditional', as_of: asOf, evidence: [], source: 'owner' } } } },
+    { action: 'asset.observation.record', request_id: expect.any(String), id: 'passport', patch: { observations: { damage: { active: false, certainty: 'confirmed', as_of: asOf + 300_000, evidence: [], source: 'owner' } } } },
   ]);
   expect(await page.evaluate(() => window.__app.rpcCallCount('work_entity.upsert'))).toBe(0);
 });
@@ -1691,12 +2422,12 @@ test('Manual condition adds a field without replacing a part relationship or inh
   for (const control of [name, state, observedAt, save, form.getByRole('button', { name: 'Cancel', exact: true })]) {
     await expect(control).toBeInViewport({ ratio: 1 });
   }
-  await name.fill('heating_fault');
+  await name.fill('Heating fault');
   await state.selectOption('present');
   await observedAt.fill('2026-10-17T12:00');
   const asOf = await page.evaluate(() => new Date('2026-10-17T12:00').getTime());
   await save.click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id: 'boiler',
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.observation.record', request_id: expect.any(String), id: 'boiler',
     patch: { observations: { heating_fault: { active: true, certainty: 'confirmed', as_of: asOf, evidence: [], source: 'owner' } } } }]);
   await expect(route.getByRole('link', { name: 'Belongs to House', exact: true })).toBeVisible();
   await assetSection(route, 'Rules'); await route.getByRole('button', { name: 'Add rule', exact: true }).click();
@@ -1719,7 +2450,7 @@ test('Manual reading uses a saved rule unit when the current value is still unkn
   await expect(form.locator('[data-yours-observation-unit]')).toHaveText('Unit from this asset’s rule.');
   await form.getByLabel('Value', { exact: true }).fill('15');
   await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.update', patch: { readings: { battery: { value: 15, unit: '%' } } } }]);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.observation.record', request_id: expect.any(String), patch: { readings: { battery: { value: 15, unit: '%' } } } }]);
 });
 
 test('Manual reading rejects duplicate and reserved new field names without writing', async ({ page }) => {
@@ -1732,7 +2463,7 @@ test('Manual reading rejects duplicate and reserved new field names without writ
   await expect(route.getByRole('alert')).toHaveText('That field already exists. Choose it from the list.');
   await form.getByLabel('Field name', { exact: true }).fill('constructor');
   await form.getByRole('button', { name: 'Save reading', exact: true }).click();
-  await expect(route.getByRole('alert')).toHaveText('Use a field name such as gas_pressure or leak_detected.');
+  await expect(route.getByRole('alert')).toHaveText('Use another short name in Latin letters, such as gas pressure.');
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
 });
 
@@ -1744,15 +2475,52 @@ test('Observation times reject future values and preserve the complete draft thr
   const save = form.getByRole('button', { name: 'Save reading', exact: true }); await save.click();
   await expect(route.getByRole('alert')).toHaveText('Choose an observation time that has already happened.');
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
-  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-17T12:00'); await save.focus(); await page.keyboard.press('Enter');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-19T12:00'); await save.focus(); await page.keyboard.press('Enter');
   await expect(route.getByRole('alert')).toContainText('unavailable'); await expect(save).toBeFocused();
   await expect(form.getByLabel('Reading', { exact: true })).toHaveValue('odometer');
   await expect(form.getByLabel('Value', { exact: true })).toHaveValue('9500');
   await expect(form.getByLabel('Unit', { exact: true })).toHaveValue('km');
-  await expect(form.getByLabel('Observed at', { exact: true })).toHaveValue('2026-10-17T12:00');
+  await expect(form.getByLabel('Observed at', { exact: true })).toHaveValue('2026-10-19T12:00');
   await page.keyboard.press('Enter'); await expect(form).toHaveCount(0);
   const writes = await page.evaluate(() => window.__assetFactWrites); expect(writes).toHaveLength(2); expect(writes[1]).toEqual(writes[0]);
   await expect(route.locator('[data-yours-reading="odometer"]')).toContainText('9500 km');
+});
+
+test('A stale Clear waits for a later observation and confirmation against the latest fault', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_observation_race=conflict#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Record condition', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  const time = form.getByLabel('Observed at', { exact: true });
+  await form.getByLabel('What you observed').selectOption('clear');
+  await time.fill('2026-10-15T08:00');
+  const save = form.getByRole('button', { name: 'Save condition', exact: true });
+  await save.click();
+  await expect(save).toBeDisabled();
+  await expect(form.getByRole('status')).toContainText('Present');
+  await expect(time).toHaveValue('2026-10-15T08:00');
+  await time.fill('2026-10-19T14:00');
+  await form.getByRole('button', { name: 'Review change' }).click();
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
+  await form.getByRole('button', { name: 'Confirm condition' }).click();
+  await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
+    { expected: { value: null } }, { expected: { value: { active: true } }, patch: { observations: { damage: { active: false } } } },
+  ]);
+});
+
+test('Checking a lost observation reply keeps the later fault without another write', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_observation_race=saved#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Record condition', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('What you observed').selectOption('clear');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-10-15T08:00');
+  await form.getByRole('button', { name: 'Save condition' }).click();
+  await form.getByRole('button', { name: 'Check saved entry' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(route.locator('[data-yours-condition="damage"]')).toContainText('Present');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
 });
 
 test.describe('Observation times around daylight saving changes', () => {
@@ -1765,6 +2533,25 @@ test.describe('Observation times around daylight saving changes', () => {
     await form.getByLabel('Value', { exact: true }).fill('9500');
     await form.getByRole('button', { name: 'Save reading', exact: true }).click(); await expect(form).toHaveCount(0);
     expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ patch: { readings: { odometer: { as_of: instant.getTime() } } } }]);
+  });
+  test('Editing the repeated hour needs a choice and keeps that choice with its field', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-11-01T06:30:10Z'));
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields#yours/asset/passport`);
+    const route = page.locator('[data-recued-yours]');
+    await route.getByRole('button', { name: 'Record reading', exact: true }).click();
+    const form = route.locator('[data-yours-editor]');
+    await form.getByLabel('Value', { exact: true }).fill('9750');
+    await form.getByLabel('Observed at', { exact: true }).fill('2026-11-01T01:15');
+    const save = form.getByRole('button', { name: 'Save reading' });
+    await expect(save).toBeDisabled();
+    await form.getByRole('radio', { name: /Second/ }).check();
+    const picker = form.getByLabel('Reading', { exact: true });
+    await picker.selectOption('battery'); await picker.selectOption('odometer');
+    await expect(form.getByRole('radio', { name: /Second/ })).toBeChecked();
+    await save.click(); await expect(form).toHaveCount(0);
+    expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
+      { patch: { readings: { odometer: { as_of: Date.parse('2026-11-01T06:15:00Z') } } } },
+    ]);
   });
   test('Observation times reject an edited wall time that never occurred', async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-11-01T06:30:10Z'));
@@ -1805,7 +2592,7 @@ test('Schedule proposals expose only schedule edits and retain the original rule
   const card = route.locator('article').filter({ has: page.getByRole('heading', { name: 'Review renewal reminders', exact: true }) });
   await card.getByRole('button', { name: 'Review change', exact: true }).click(); const form = route.locator('[data-yours-editor]');
   await expect(form.getByLabel('Remind before (for example 6 months, 1 week)', { exact: true })).toBeFocused();
-  for (const name of ['Title', 'When', 'Asset date', 'Consequence', 'Expiry', 'Creates', 'Notify']) await expect(form.getByLabel(name, { exact: true })).toBeDisabled();
+  for (const name of ['Title', 'When', 'Asset date', 'Consequence', 'After the due day', 'Creates', 'Notify']) await expect(form.getByLabel(name, { exact: true })).toBeDisabled();
   await form.getByLabel('Remind before (for example 6 months, 1 week)', { exact: true }).fill('3 weeks');
   await form.getByLabel('On the day', { exact: true }).uncheck();
   await form.getByRole('button', { name: 'Save proposal', exact: true }).click(); await expect(form).toHaveCount(0);
@@ -1874,7 +2661,8 @@ test('Interval rules save the chosen last-done fact without supplying a missing 
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
   expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.save', rule: {
     when: { kind: 'interval', field: 'last_serviced_on', every: { amount: 3, unit: 'weeks' } } } }]);
-  expect(await route.locator('dt').filter({ hasText: /^Last serviced on$/ }).evaluate(element => element.nextElementSibling?.textContent)).toBe('Unknown');
+  await route.getByRole('link', { name: 'Last serviced on · Unknown', exact: true }).click();
+  await expect(route.locator('[data-yours-fact="dates.last_serviced_on"]:text-is("Unknown")')).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('work_entity.upsert'))).toBe(0);
 });
 
@@ -1884,8 +2672,9 @@ test('Date rules keep an explicit earlier deadline in the advanced options', asy
   const form = route.locator('[data-yours-editor]'); await form.locator('[data-yours-rule-more]>summary').click();
   await form.getByLabel('Date offset before its field (blank for the field date)', { exact: true }).fill('2');
   await form.getByLabel('Date offset unit', { exact: true }).selectOption('weeks');
+  page.once('dialog', dialog => dialog.accept());
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.save', rule: {
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.edit', changes: {
     when: { kind: 'expiry', field: 'expires_on', offset: { amount: 2, unit: 'weeks' } } } }]);
   await route.getByRole('button', { name: 'Edit rule', exact: true }).click();
   await form.locator('[data-yours-rule-more]>summary').click();
@@ -1947,7 +2736,7 @@ test('Desktop asset rule keeps its live preview and draft through resizing and a
   await expect(target).toBeDisabled();
   await when.selectOption('objective');
   await expect(target).toHaveValue('12000');
-  const reviewed = 'As odometer rises toward 12000 km. Create a notice. Remind 2 weeks, 3 days before.';
+  const reviewed = 'As odometer rises toward 12000 km. Create a notice. Notifications off.';
   await expect(preview).toHaveText(reviewed);
 
   await title.focus();
@@ -2057,14 +2846,17 @@ test('An unknown reading can define a target without inventing a current value',
 test('Editing a reading rule preserves its advanced settings and existing delivery behavior', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields#yours/asset/passport/view/rules`);
   const route = page.locator('[data-recued-yours]'); const card = route.locator('article').filter({ has: page.getByRole('heading', { name: 'Service by distance', exact: true }) });
+  await route.locator('[data-yours-select-rule="meter_service"]').click();
   await card.getByRole('button', { name: 'Edit rule', exact: true }).click();
   const form = route.locator('[data-yours-editor]'); await expect(form.locator('[data-yours-rule-more]')).not.toHaveAttribute('open');
   await expect(form.getByLabel('Creates', { exact: true })).toHaveValue('');
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([{ action: 'rule.save', asset_id: 'passport', confirm_floor_mute: false, rule: {
-    id: 'meter_service', title: 'Service by distance', enabled: true, muted: true, pinned: true, consequence: 'routine', expiry_policy: 'escalate_overdue',
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.edit', asset_id: 'passport', rule_id: 'meter_service', expected_rule: {
+    id: 'meter_service', title: 'Service by distance', enabled: true, muted: true, pinned: false, consequence: 'routine', expiry_policy: 'escalate_overdue',
     verified_as_of: '2026-10-01', reaction: { notify: false, occurrence: null, emit: true }, schedule: { before: [], on_day: false },
     when: { kind: 'objective', field: 'odometer', target: 10000, unit: 'km', direction: 'rising', mode: 'usage', lead_days: 9, lead_value: 250, every: 5000 } } }]);
+  expect(await page.evaluate(() => window.__assetRuleWrites[0])).toHaveProperty('changes', {});
+  await expect(card).toContainText('Notifications off');
 });
 
 test('Condition rules select recorded conditions without treating unknown as active', async ({ page }) => {
@@ -2112,6 +2904,25 @@ test('Invalid advanced values are revealed and notices cannot retain action repe
   expect(await page.evaluate(() => window.__assetRuleWrites[0])).not.toHaveProperty('rule.schedule.after');
 });
 
+test('Rules verify a lost mute reply against the protected rule and keep its open task', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_lose_rule_mute#yours/asset/passport/view/rules`);
+  const row = page.locator('[data-yours-rule="renew"]');
+  const mute = row.getByRole('button', { name: 'Mute', exact: true });
+  await expect(row).toContainText('Open task');
+  page.once('dialog', dialog => dialog.dismiss());
+  await mute.click();
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([]);
+  page.once('dialog', dialog => dialog.accept());
+  await mute.click();
+  await expect(row.getByRole('button', { name: 'Unmute', exact: true })).toBeFocused();
+  await expect(row).toContainText('Open task');
+  await expect(row).toContainText('Reminders muted');
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([{ action: 'rule.mute', asset_id: 'passport',
+    rule_id: 'renew', muted: true, confirm_floor_mute: true, expected_revision: expect.any(String) }]);
+  await row.getByRole('link', { name: 'Open in Due' }).click();
+  await expect(page.locator('[data-yours-due-preview="passport-occurrence"]')).toBeVisible();
+});
+
 test('Stopping a safety clock still requires the existing explicit confirmation', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/passport/view/rules`);
   const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: 'Edit rule', exact: true }).click();
@@ -2119,8 +2930,8 @@ test('Stopping a safety clock still requires the existing explicit confirmation'
   page.once('dialog', dialog => dialog.dismiss()); await form.getByRole('button', { name: 'Save', exact: true }).click();
   expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([]); await expect(form).toBeVisible();
   page.once('dialog', dialog => dialog.accept()); await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.save', confirm_floor_mute: true, rule: {
-    id: 'renew', reaction: { notify: false }, schedule: { after: { amount: 1, unit: 'months' } } } }]);
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toMatchObject([{ action: 'rule.edit', confirm_floor_mute: true, rule_id: 'renew',
+    changes: { reaction: { notify: false } }, expected_rule: { schedule: { after: { amount: 1, unit: 'months' } } } }]);
 });
 
 test('Editing a proposed asset rule saves its draft without enabling or applying it', async ({ page }) => {
@@ -2404,15 +3215,18 @@ test('D-404 slice A — desktop asset creation keeps a preselected passport draf
   });
 
   await expect(form.getByLabel('Type (optional)', { exact: true })).toHaveValue('passport');
-  await expect(form.getByText('Includes reminders, for you only.', { exact: false })).toBeVisible();
+  await expect(expiry).toBeVisible();
+  await expect(form.getByText('Add an expiry date to schedule reminders.')).toBeVisible();
+  await expect(form.getByText('Only you receive reminders.')).toBeVisible();
   await expect(more).toHaveJSProperty('open', false);
   await expect(toggle).toBeInViewport({ ratio: 1 });
   await expect.poll(() => unobstructed(holder)).toBe(true);
   await name.fill('My passport');
   await holder.selectOption({ label: 'Ana' });
-  await toggle.press('Enter');
   await expect.poll(() => unobstructed(expiry)).toBe(true);
   await expiry.fill('2028-05-17');
+  await expect(form.getByText(/6 months, 3 months, and 1 month before/)).toBeVisible();
+  await toggle.press('Enter');
   await documentNumber.fill('PAPER-123');
   await documentNumber.focus();
   await documentNumber.evaluate(input => (input as HTMLInputElement).setSelectionRange(1, 5));
@@ -2433,7 +3247,7 @@ test('D-404 slice A — desktop asset creation keeps a preselected passport draf
 
   expect(await writes()).toBe(0);
   await save.press('Enter');
-  await expect(page).toHaveURL(/#yours\/asset\/new-\d+$/u);
+  await expect(page).toHaveURL(/#yours\/asset\/asset-idempotent-[a-f0-9]+$/u);
   await expect(route.getByRole('heading', { name: 'My passport', exact: true })).toBeVisible();
   expect(await writes()).toBe(1);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click();
@@ -2494,24 +3308,25 @@ test('Episodes lists stored episodes only and keeps a cited derived episode only
   await expect(route.getByText('Assembled for this view.', { exact: false })).toHaveCount(0);
   expect(await page.evaluate(() => (globalThis as { __yoursDerivedListReads?: number }).__yoursDerivedListReads ?? 0)).toBe(0);
   await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
-  await expect(route.locator('summary').filter({ hasText: /^Memory exclusions$/u })).toBeVisible();
+  await expect(route.getByRole('heading', { name: 'Memory exclusions' })).toBeVisible();
   await route.locator('[data-yours-disclosure="Last time in your overview"]>summary').click();
   await expect(route.getByRole('button', { name: 'Accept this rate', exact: true })).toBeDisabled();
   await page.evaluate(() => { location.hash = '#yours/episodes/episode/vegas-episode'; });
   await expect(route.getByText('Assembled for this view.', { exact: false })).toBeVisible();
-  await route.getByRole('button', { name: 'Correct or annotate', exact: true }).click(); const form = page.locator('[data-yours-editor]');
+  await route.getByRole('button', { name: 'Correct details', exact: true }).click(); const form = page.locator('[data-yours-editor]');
   await form.getByLabel('Notes', { exact: true }).fill('We visited the museum that afternoon.'); await form.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(route.getByText('We visited the museum that afternoon.', { exact: true })).toBeVisible();
   await expect(route.getByText('Assembled for this view.', { exact: false })).toHaveCount(0);
   await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
-  await route.locator('[data-yours-disclosure="Memory exclusions"]>summary').click();
-  await route.getByLabel('Person to exclude', { exact: true }).selectOption('ana'); await route.getByRole('button', { name: 'Add exclusion', exact: true }).click();
+  await route.getByRole('button', { name: 'Add exclusion' }).click();
+  await route.getByLabel('Person to exclude', { exact: true }).selectOption('ana'); await route.getByRole('button', { name: 'Save exclusion' }).click();
   await expect(route.getByRole('heading', { name: 'Person: Ana', exact: true })).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
   await route.getByRole('button', { name: 'Remove exclusion', exact: true }).click(); await expect(route.getByRole('heading', { name: 'Person: Ana', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.goBack();
   await expect(route.getByText('We visited the museum that afternoon.', { exact: true })).toBeVisible();
-  await route.getByLabel('More actions for Las Vegas trip', { exact: true }).click();
+  await route.getByText('Remove episode', { exact: true }).click();
   await route.getByRole('button', { name: 'Delete and stop suggesting', exact: true }).click(); await expect(route.getByRole('heading', { name: 'Las Vegas trip', exact: true })).toHaveCount(0);
 });
 // D-343 slice 2 — closing a day in the chat records what was skipped as well as what was done. A
@@ -2632,6 +3447,48 @@ test('asset creation reveals invalid optional details and keeps corrected facts 
   await expect(form.getByLabel('Settings field name', { exact: true })).toHaveValue('preferred_notice_days'); await expect(form.getByLabel('Settings value', { exact: true })).toHaveValue('21');
 });
 
+test('Editing an asset keeps independent changes when the owner chooses the newer date', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_concurrent_date#yours/asset/passport`);
+  await page.getByRole('button', { name: 'Edit asset', exact: true }).click();
+  const form = page.locator('[data-yours-asset-edit]');
+  await form.getByLabel('Name', { exact: true }).fill('Travel document');
+  await form.getByLabel('expires on', { exact: true }).fill('2028-05-17');
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  const review = form.getByRole('region', { name: 'Review changes' });
+  await expect(review).toBeFocused();
+  await expect(review).toContainText('2028-01-07');
+  await expect(review).toContainText('2028-05-17');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+  await review.getByRole('button', { name: 'Keep saved values' }).click();
+  await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
+    expect.objectContaining({ action: 'asset.edit', patch: { name: 'Travel document' } }),
+  ]);
+  await page.getByRole('button', { name: 'Edit asset', exact: true }).click();
+  await expect(form.getByLabel('expires on', { exact: true })).toHaveValue('2028-01-07');
+});
+
+test('Sharing asset reminders requires a review and returning to the draft preserves a private choice', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?yours=demo&household=group#yours/asset/passport`);
+  await page.getByRole('button', { name: 'Edit asset', exact: true }).click();
+  const form = page.locator('[data-yours-asset-edit]');
+  const audience = form.getByLabel('Who sees its reminders');
+  await audience.selectOption('household');
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  const review = form.getByRole('region', { name: 'Review changes' });
+  await expect(review).toContainText('Family on Telegram');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+  await review.getByRole('button', { name: 'Back to editing' }).click();
+  await expect(audience).toBeFocused();
+  await audience.selectOption('owner');
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
+    expect.objectContaining({ action: 'asset.edit', patch: { audience: 'owner' } }),
+  ]);
+});
+
 test('Desktop asset edit keeps an expiry draft through resizing and retries only the changed date', async ({ page }) => {
   const desktop = { width: 1280, height: 620 };
   await page.setViewportSize(desktop);
@@ -2667,7 +3524,8 @@ test('Desktop asset edit keeps an expiry draft through resizing and retries only
   await save.press('Enter');
   await expect(form).toHaveCount(0);
   await expect(edit).toBeFocused();
-  const expected = { action: 'asset.update', id: 'passport', patch: { dates: { expires_on: '2028-05-17' } }, confirm_retirement: false };
+  const expected = { action: 'asset.edit', id: 'passport', patch: { dates: { expires_on: '2028-05-17' } },
+    expected_revision: 'fixture-edit', request_id: expect.any(String) };
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([expected, expected]);
   expect(await changes()).toBe(before + 2);
   await edit.click();
@@ -2702,7 +3560,7 @@ test('The asset page says where each fact came from, and an edit re-sends nothin
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([
     { action: 'asset.update', id: 'passport', patch: { settings: { expected_patterns: { flickering: { active: true, at: Date.parse('2026-10-17T12:00Z') } } } } },
-    { action: 'asset.update', id: 'passport', patch: { name: 'Ana’s old passport' }, confirm_retirement: false },
+    { action: 'asset.edit', id: 'passport', patch: { name: 'Ana’s old passport' }, expected_revision: 'fixture-edit', request_id: expect.any(String) },
   ]);
   await condition.getByRole('button', { name: 'Not expected after all', exact: true }).click();
   await expect(condition.getByRole('button', { name: 'That’s expected', exact: true })).toBeVisible();
@@ -2726,7 +3584,7 @@ test('An occasion shows its suggestions and history, and an episode cited there 
   await expect(cited('museum')).toHaveCount(0); await expect(cited('dinner')).toBeVisible();
   await page.evaluate(() => { location.hash = '#yours/episodes'; });
   await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
-  await route.locator('[data-yours-disclosure="Memory exclusions"]>summary').click();
+  await expect(route.getByRole('heading', { name: 'Memory exclusions' })).toBeVisible();
   await expect(route.getByText('Episode: Museum afternoon', { exact: true })).toBeVisible();
   await expect(route.getByText(/^Episode: /u)).toHaveCount(1);
   await page.goto(`${HARNESS_URL}?yours=demo&data=contacts&contact_history=1&occasion_history=1&settle_reads=1#data/contact`);
@@ -2755,7 +3613,8 @@ test('Settings → Privacy → Learning turns last time on and off and links to 
   const recall = page.locator('[data-recued-yours]');
   await expect(recall.getByLabel('Person to exclude', { exact: true })).toBeVisible();
   await recall.locator('[data-yours-disclosure="Last time in your overview"]>summary').click();
-  await expect(recall.getByText('Off. A kind of offer reaches your overview only after at least five scored candidates', { exact: false })).toBeVisible();
+  await expect(recall.getByText('Off. Recued does not ask again.')).toBeVisible();
+  await expect(recall.getByText(/at least five scored suggestions/u)).toBeVisible();
   await expect(recall.getByRole('button', { name: 'Allow last time', exact: true })).toBeVisible();
 });
 
@@ -2836,7 +3695,7 @@ test('A part shows what it inherits without saving it as its own, and a new asse
   // Shared through the house, with nowhere set up to take it: the form says so and where to fix it.
   const where = form.locator('[data-yours-audience-hint]');
   await expect(where).toHaveText('No household group is set up yet, so its reminders reach only you for now. Set up household reminders');
-  await expect(where.getByRole('link', { name: 'Set up household reminders', exact: true })).toHaveAttribute('href', '#settings/notifications');
+  await expect(where.getByRole('link', { name: 'Set up household reminders', exact: true })).toHaveAttribute('href', '#settings/notifications/find/household-delivery');
   await audience.selectOption('owner'); await expect(where).toBeHidden(); await audience.selectOption('');
   await expect(where).toContainText('reach only you for now');
   await expect(form.getByLabel('Exact address', { exact: true })).toHaveValue('');
@@ -2847,7 +3706,9 @@ test('A part shows what it inherits without saving it as its own, and a new asse
   // The house changes; the boiler follows, because the save above copied nothing into it.
   await page.evaluate(() => { location.hash = '#yours/asset/house'; });
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
-  await form.getByLabel('Who sees its reminders', { exact: true }).selectOption('owner'); await form.getByLabel('Exact address', { exact: true }).fill('2 Side Street');
+  await form.getByLabel('Who sees its reminders', { exact: true }).selectOption('owner');
+  await form.locator('[data-yours-asset-more]>summary').click();
+  await form.getByLabel('Exact address', { exact: true }).fill('2 Side Street');
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
   await page.evaluate(() => { location.hash = '#yours/asset/boiler'; });
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
@@ -2864,7 +3725,7 @@ test('A part shows what it inherits without saving it as its own, and a new asse
   // The class's default counts as shared, so the new asset says where its reminders go too.
   await expect(form.locator('[data-yours-audience-hint]')).toContainText('reach only you for now');
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  await page.evaluate(() => { location.hash = '#yours/asset/new-1'; });
+  await expect(page).toHaveURL(/#yours\/asset\/asset-idempotent-/u);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click();
   await expect(page.locator('[data-yours-editor]').getByLabel('Who sees its reminders', { exact: true })).toHaveValue('household');
 });
@@ -2898,7 +3759,7 @@ test('A visa keeps the country it is for, in its own field, which a passport doe
   await visaFor.fill('Ja'); await form.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(form).toHaveCount(1); await expect(visaFor).toHaveValue('Ja');
   await visaFor.fill('jp'); await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  await page.evaluate(() => { location.hash = '#yours/asset/new-1'; });
+  await expect(page).toHaveURL(/#yours\/asset\/asset-idempotent-/u);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
   await expect(form.getByLabel('Visa valid for', { exact: true })).toHaveValue('Japan');
   // Not among the free settings rows, where a second copy could disagree with it.
@@ -2922,7 +3783,7 @@ test('A passport keeps a nationality only as a country code, as a visa keeps its
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
   await expect(form.getByLabel('Passport nationality (optional)', { exact: true })).not.toHaveValue('cn');
   expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([
-    { action: 'asset.update', id: 'passport', patch: { settings: { nationality: 'CN' } } },
+    { action: 'asset.edit', id: 'passport', patch: { settings: { nationality: 'CN' } } },
   ]);
 });
 
@@ -2943,7 +3804,7 @@ test('A visa can be tied to a passport, chosen among passports only, and says wh
   await expect(form.getByRole('option', { name: /Ana’s boiler/ })).toHaveCount(0);
   await form.getByRole('option', { name: /Ana’s passport/ }).click();
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
-  await page.evaluate(() => { location.hash = '#yours/asset/new-2'; });
+  await expect(page).toHaveURL(/#yours\/asset\/asset-idempotent-/u);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
   await expect(form.getByRole('combobox', { name: 'Tied to passport', exact: true })).toHaveValue('Ana’s passport');
   await form.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -2962,7 +3823,9 @@ test('A visa can be tied to a passport, chosen among passports only, and says wh
 test('Asset details save typed preferences, anchors and dated value history', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/passport`);
   const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: 'Edit asset', exact: true }).click();
-  let form = page.locator('[data-yours-editor]'); await form.getByRole('button', { name: 'Add setting', exact: true }).click();
+  let form = page.locator('[data-yours-editor]');
+  await form.locator('[data-yours-asset-more]>summary').click();
+  await form.getByRole('button', { name: 'Add setting', exact: true }).click();
   await form.getByLabel('Additional search keywords', { exact: true }).fill('Reunion, travel, reunion');
   await form.getByLabel('Settings field name', { exact: true }).fill('preferred_notice_days'); await form.getByLabel('Settings value type', { exact: true }).selectOption('Number'); await form.getByLabel('Settings value', { exact: true }).fill('21');
   await form.getByRole('button', { name: 'Add attribute', exact: true }).click(); await form.getByLabel('Attributes field name', { exact: true }).fill('cover'); await form.getByLabel('Attributes value', { exact: true }).fill('Blue');
@@ -2971,6 +3834,7 @@ test('Asset details save typed preferences, anchors and dated value history', as
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await form.getByRole('button', { name: 'Save', exact: true }).click(); await expect(form).toHaveCount(0);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click(); form = page.locator('[data-yours-editor]');
+  await form.locator('[data-yours-asset-more]>summary').click();
   await expect(form.getByLabel('Additional search keywords', { exact: true })).toHaveValue('reunion, travel');
   await expect(form.getByLabel('Settings value type', { exact: true })).toHaveValue('Number'); await expect(form.getByLabel('Settings value', { exact: true })).toHaveValue('21');
   await expect(form.getByLabel('Latitude', { exact: true })).toHaveValue('37.78'); await expect(form.getByLabel('Amount', { exact: true })).toHaveValue('85.50'); await expect(form.getByLabel('Valued on', { exact: true })).toHaveValue('2026-10-10');
@@ -2986,6 +3850,7 @@ test('Search keywords reject oversized terms before saving and focus the editabl
   const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: 'Edit asset', exact: true }).click();
   const form = route.locator('[data-yours-editor]'); const keywords = form.getByLabel('Additional search keywords', { exact: true });
   const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  await form.locator('[data-yours-asset-more]>summary').click();
   await keywords.fill('x'.repeat(81)); await form.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(keywords).toBeFocused(); await expect(keywords).toHaveAttribute('aria-invalid', 'true');
   await expect(route.getByRole('alert')).toContainText('80 characters');
@@ -3007,7 +3872,7 @@ test.describe('Asset fact row focus', () => {
     if (!create) await page.locator('[data-recued-yours]').getByRole('button', { name: 'Edit asset', exact: true }).click();
     const form = page.locator('[data-yours-editor]');
     await form.getByLabel('Name', { exact: true }).fill('Preserved passport draft');
-    if (create) await form.locator('[data-yours-asset-more] > summary').click();
+    await form.locator('[data-yours-asset-more] > summary').click();
     return form;
   };
   const activate = async (control: Locator, page: Page) => { await control.focus(); await page.keyboard.press('Enter'); };
@@ -3032,7 +3897,7 @@ test.describe('Asset fact row focus', () => {
         await activate(remove(fields.first(), item.remove), page); await expect(fields).toHaveCount(0); await expect(add).toBeFocused();
         await expect(form.getByLabel('Name', { exact: true })).toHaveValue('Preserved passport draft'); expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
         await activate(form.getByRole('button', { name: 'Save', exact: true }), page); await expect(form).toHaveCount(0);
-        expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([expect.objectContaining({ action: 'asset.update', patch: { name: 'Preserved passport draft' } })]);
+        expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([expect.objectContaining({ action: 'asset.edit', patch: { name: 'Preserved passport draft' } })]);
       });
 
       test(`pointer ${item.kind} rows focus the new field and the matching Add after removal at ${width}px`, async ({ page }) => {
@@ -3101,6 +3966,22 @@ test('Due says each task’s deadline in words, and a renewal asks for its new d
   expect(await page.evaluate(() => window.__occurrenceRenewals)).toEqual([
     { action: 'occurrence.renewed', id: 'passport-occurrence', on: '' }, { action: 'occurrence.renewed', id: 'passport-occurrence', on: '2037-04-17' }]);
   expect(await page.evaluate(() => window.__app.rpcCallCount('work_entity.commitment.fulfill'))).toBe(0);
+});
+
+// D-343 §10.64 (2026-12-24) — the Undo of a reminder closed by mistake, beside the message that tells of it.
+test('a reminder cancelled by mistake is open again with Undo, and its day is said to be corrected', async ({ page }) => {
+  // So low that the next row, which takes the focus, is far below the message: its Undo stays in view.
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_due_queue#yours/occurrences`);
+  const route = page.locator('[data-recued-yours]'), row = route.locator('[data-yours-due-row="passport-occurrence"]'), status = route.locator('[data-yours-status]');
+  const undo = route.getByRole('button', { name: 'Undo', exact: true });
+  await row.click(); await expect(undo).toHaveCount(0);
+  await route.getByLabel('More actions for Renew · Ana’s passport', { exact: true }).click(); await route.getByRole('button', { name: 'Cancel task', exact: true }).click();
+  await expect(status).toHaveText('Cancelled “Renew · Ana’s passport”.'); await expect(row).toHaveCount(0); await expect(undo).toBeInViewport({ ratio: 1 });
+  await undo.click();
+  await expect(status).toHaveText('“Renew · Ana’s passport” is open again. Your record of Tue 24 Nov 2026 now says it was skipped.');
+  await expect(row).toBeVisible(); await expect(undo).toHaveCount(0);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('work_entity.commitment.reopen'))).toBe(1);
 });
 
 test.describe('Desktop Due', () => {
@@ -3358,14 +4239,14 @@ test('Desktop Proposals keeps a service draft through Refresh and a narrower vie
   await service.press('Enter');
   await expect(date).toHaveValue('2026-10-12'); await expect(reading).toHaveValue('150');
   await page.setViewportSize({ width: 1280, height: 720 });
+  // The selected row also exists in the hidden phone queue until the layout changes.
+  await expect(route.getByRole('group', { name: 'Proposal queue' })).toBeVisible();
   await expect(service).toHaveAttribute('aria-current', 'true');
   const receipt = route.locator('[data-yours-proposal-row="receipt"]');
-  page.once('dialog', dialog => dialog.dismiss());
-  await receipt.press('Enter');
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), receipt.press('Enter')]);
   await expect(service).toBeFocused();
   await expect(reading).toHaveValue('150');
-  page.once('dialog', dialog => dialog.accept());
-  await receipt.press('Enter');
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), receipt.press('Enter')]);
   await expect(receipt).toHaveAttribute('aria-current', 'true');
   await service.press('Enter');
   await expect(reading).toHaveValue('120');
@@ -3493,6 +4374,7 @@ const openOverviewSettings = async (page: Page, width: number) => {
   await page.setViewportSize({ width, height: 900 });
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.getByRole('tab', { name: 'Coming up', exact: true }).click();
   await expect(overviewTime(page)).toHaveValue('08:00');
 };
 const overviewWouldBlockUnload = (page: Page) => page.evaluate(() => {
@@ -3526,7 +4408,7 @@ for (const width of [390, 1280]) {
     await openOverviewTimezone(page, width);
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     await overviewTimezoneLink(page).press('Enter'); await expectOverviewTimezone(page);
-    await page.goBack(); await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(overviewTime(page)).toHaveValue('08:00');
+    await page.goBack(); await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(overviewTime(page)).toHaveValue('08:00');
     await page.goForward(); await expectOverviewTimezone(page);
     expect(dialogs).toEqual([]); expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
   });
@@ -3537,7 +4419,7 @@ for (const width of [390, 1280]) {
     page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
     for (let attempt = 1; attempt <= 2; attempt++) {
       await overviewTimezoneLink(page).press('Enter'); await expect.poll(() => dialogs).toHaveLength(attempt);
-      await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(overviewTime(page)).toHaveValue('10:30');
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(overviewTime(page)).toHaveValue('10:30');
       await expect(overviewTimezoneLink(page)).toBeFocused(); expect(await original!.evaluate(input => input.isConnected)).toBe(true);
       expect(await overviewWouldBlockUnload(page)).toBe(true);
     }
@@ -3557,7 +4439,7 @@ for (const width of [390, 1280]) {
     const dialogs: string[] = []; let accept = false;
     page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
     await overviewTimezoneLink(page).press('Enter'); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(overviewTimezoneLink(page)).toBeFocused();
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(overviewTimezoneLink(page)).toBeFocused();
     expect(await field.evaluate((input: HTMLInputElement) => input.validity.badInput && input.value === '')).toBe(true);
     expect(await original!.evaluate(input => input.isConnected)).toBe(true);
     await selectMinute(); await page.keyboard.type('45'); await expect(field).toHaveValue('09:45');
@@ -3612,7 +4494,7 @@ for (const width of [390, 1280]) {
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       for (const phase of ['write', 'confirmation'] as const) {
         await expect(overviewTime(page)).toBeDisabled(); await overviewTimezoneLink(page).press('Enter');
-        await expect.poll(() => dialogs).toHaveLength(phase === 'write' ? 1 : 2); await expect(page).toHaveURL(/#settings\/notifications$/u);
+        await expect.poll(() => dialogs).toHaveLength(phase === 'write' ? 1 : 2); await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
         await expect(overviewTimezoneLink(page)).toBeFocused(); expect(await original!.evaluate(input => input.isConnected)).toBe(true);
         if (phase === 'write') {
           expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.change'))).toBe(1);
@@ -3660,7 +4542,7 @@ for (const width of [390, 1280]) {
     expect(await overviewWouldBlockUnload(page)).toBe(true);
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u);
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
     await expect(panel.getByLabel('Also send “Due today” on the day something is due', { exact: true })).not.toBeChecked();
     await panel.getByLabel('Also send “Due today” on the day something is due', { exact: true }).check(); expect(await overviewWouldBlockUnload(page)).toBe(false);
     expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
@@ -3683,7 +4565,7 @@ for (const width of [390, 1280]) {
       expect(await overviewWouldBlockUnload(page)).toBe(true);
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-      await expect(page).toHaveURL(/#settings\/notifications$/u); expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); expect(await original!.evaluate(node => node.isConnected)).toBe(true);
       await selectSegment(); await page.keyboard.type(originalValue); await expect(field).toHaveValue('08:00');
       expect(await overviewWouldBlockUnload(page)).toBe(false);
       expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
@@ -3707,18 +4589,18 @@ for (const width of [390, 1280]) {
   test(`Coming up navigation preserves Back history through repeated cancellation at ${width}px`, async ({ page }) => {
     await openOverviewSettings(page, width);
     await leaveOverviewSettings(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect(overviewTime(page)).toHaveValue('08:00');
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/coming-up')); await expect(overviewTime(page)).toHaveValue('08:00');
     await overviewTime(page).fill('10:30'); const original = await overviewTime(page).elementHandle();
     const dialogs: string[] = []; let accept = false;
     page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
     for (let attempt = 1; attempt <= 2; attempt++) {
       await page.goBack(); await expect.poll(() => dialogs).toHaveLength(attempt);
-      await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(overviewTime(page)).toHaveValue('10:30');
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(overviewTime(page)).toHaveValue('10:30');
       expect(await original!.evaluate(node => node.isConnected)).toBe(true);
     }
     accept = true; await page.goBack(); await expect(page.locator('[data-recued-yours]')).toBeVisible();
     expect(dialogs).toEqual([overviewDraftPrompt, overviewDraftPrompt, overviewDraftPrompt]);
-    await page.goForward(); await expect(page).toHaveURL(/#settings\/notifications$/u);
+    await page.goForward(); await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
     await expect(overviewTime(page)).toHaveValue('08:00');
   });
 
@@ -3730,7 +4612,7 @@ for (const width of [390, 1280]) {
     await expect(field).toHaveValue('10:30');
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u);
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
     expect(await original!.evaluate(node => node.isConnected)).toBe(true);
     await overviewPanel(page).getByRole('button', { name: 'Save “Coming up” settings', exact: true }).press('Enter');
     await expect(overviewPanel(page).getByRole('status')).toHaveText('“Coming up” settings saved.');
@@ -3749,7 +4631,7 @@ for (const width of [390, 1280]) {
     page.on('dialog', dialog => { dialogs.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
     expect(await overviewWouldBlockUnload(page)).toBe(true);
     await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-    await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(field).toBeFocused();
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(field).toBeFocused();
     await expect(field).toHaveValue('10:30');
     await expect(panel.getByLabel('How often', { exact: true })).toHaveValue('daily');
     await expect(panel.getByLabel('Day', { exact: true })).toHaveValue('4');
@@ -3757,7 +4639,7 @@ for (const width of [390, 1280]) {
     expect(await original!.evaluate(node => node.isConnected && node === document.activeElement)).toBe(true);
     accept = true; await leaveOverviewSettings(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
     expect(dialogs).toEqual([overviewDraftPrompt, overviewDraftPrompt]);
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect(field).toHaveValue('08:00');
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/coming-up')); await expect(field).toHaveValue('08:00');
   });
 
   test(`Coming up navigation allows untouched and confirmed schedules without a prompt at ${width}px`, async ({ page }) => {
@@ -3765,7 +4647,7 @@ for (const width of [390, 1280]) {
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     expect(await overviewWouldBlockUnload(page)).toBe(false);
     await leaveOverviewSettings(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-    await page.evaluate(() => window.__app.setHash('#settings/notifications')); await expect(overviewTime(page)).toHaveValue('08:00');
+    await page.evaluate(() => window.__app.setHash('#settings/notifications/find/coming-up')); await expect(overviewTime(page)).toHaveValue('08:00');
     await overviewTime(page).fill('10:30');
     await overviewPanel(page).getByRole('button', { name: 'Save “Coming up” settings', exact: true }).press('Enter');
     await expect(overviewPanel(page).getByRole('status')).toHaveText('“Coming up” settings saved.');
@@ -3785,12 +4667,12 @@ for (const width of [390, 1280]) {
       await overviewPanel(page).getByRole('button', { name: kind === 'save' ? 'Save “Coming up” settings' : 'Send now', exact: true }).press('Enter');
       await expect(overviewTime(page)).toBeDisabled(); expect(await overviewWouldBlockUnload(page)).toBe(true);
       await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewWorkPrompt]);
-      await expect(page).toHaveURL(/#settings\/notifications$/u);
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
       expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.change'))).toBe(1);
       await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('yours.delivery'))).toBe(before.reads + 1);
       await expect(overviewTime(page)).toBeDisabled(); expect(await overviewWouldBlockUnload(page)).toBe(true);
       await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewWorkPrompt, overviewWorkPrompt]);
-      await expect(page).toHaveURL(/#settings\/notifications$/u);
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u);
       expect(await original!.evaluate(node => node.isConnected && node === document.querySelector('[data-situation-delivery] input[name="time"]'))).toBe(true);
       expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.delivery'))).toBe(1);
       await expect(overviewPanel(page).getByRole('status')).toContainText(kind === 'save' ? '“Coming up” settings saved.' : 'Checked.');
@@ -3819,7 +4701,7 @@ for (const width of [390, 1280]) {
         await leaveOverviewSettings(page); await expect(page.locator('[data-recued-yours]')).toBeVisible();
         expect(dialogs).toEqual([overviewWorkPrompt]);
         expect(await original!.evaluate(node => node.isConnected)).toBe(false);
-        await page.evaluate(() => window.__app.setHash('#settings/notifications'));
+        await page.evaluate(() => window.__app.setHash('#settings/notifications/find/coming-up'));
         if (phase === 'confirmation') {
           await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('yours.delivery'))).toBe(beforeReads + 2);
           expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.delivery', 1))).toBe(1);
@@ -3851,7 +4733,7 @@ for (const width of [390, 1280]) {
       const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       expect(await overviewWouldBlockUnload(page)).toBe(true);
       await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual([overviewDraftPrompt]);
-      await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(field).toBeFocused();
+      await expect(page).toHaveURL(/#settings\/notifications\/find\/coming-up$/u); await expect(field).toBeFocused();
       expect(await original!.evaluate(node => node.isConnected && node === document.activeElement)).toBe(true);
       expect(await field.evaluate((input: HTMLInputElement) => input.validity.badInput && input.value === '')).toBe(true);
       await selectSegment(); await page.keyboard.type(typed); await expect(field).toHaveValue(expected);
@@ -3859,13 +4741,13 @@ for (const width of [390, 1280]) {
   }
 }
 
-test('Approval & notifications reads as channels, what you are told about, its timing, then the household', async ({ page }) => {
+test('Approval & notifications opens one editor at a time and links shared assets to Yours', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const section = page.locator('[data-recued-settings-section="notifications"]');
-  // §15.7 amendment (2026-11-02, later): the Agenda answers the same question for one day. D-338 §9: it comes first,
-  // then "Coming up", the card named as its message is.
-  await expect(section.locator('h3')).toHaveText(['Channels', 'Your secret phrase', 'What you are notified about', 'Agenda', 'Coming up', 'Quiet hours', 'Reminders for shared assets']);
+  await expect(section.getByRole('heading', { level: 3 })).toHaveText(['Channels', 'Your secret phrase']);
+  await section.getByRole('tab', { name: 'Household', exact: true }).click();
+  await expect(section.getByRole('heading', { level: 3 })).toHaveText(['Reminders for shared assets']);
   await expect(section.locator('[data-household-delivery] h4')).toHaveText(['Post them in a Telegram group', 'Show their tasks on a Home Assistant to-do list']);
   // The card names its assets and links to them, so it reads as the assets' setting.
   const shared = section.locator('[data-household-shared]');
@@ -3891,7 +4773,7 @@ test('Approval & notifications says first, not in a footnote, when nothing reach
 });
 
 test('Approval & notifications offers a Home Assistant connection’s to-do lists by name', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready&household_lists=1#settings/notifications`);
+  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready&household_lists=1#settings/notifications/find/household-delivery`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const panel = page.locator('[data-household-delivery]');
   await panel.getByLabel('Home Assistant connection', { exact: true }).selectOption('0');
@@ -3905,7 +4787,7 @@ test('Approval & notifications offers a Home Assistant connection’s to-do list
 });
 
 test('Approval & notifications names the shared assets, each opening its asset', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=parts&notifications=ready#settings/notifications`);
+  await page.goto(`${HARNESS_URL}?yours=parts&notifications=ready#settings/notifications/find/household-delivery`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const shared = page.locator('[data-recued-settings-section="notifications"] [data-household-shared]');
   await expect(shared).toHaveText('Shared now: House. To change one, edit it in your assets.');
@@ -3914,7 +4796,7 @@ test('Approval & notifications names the shared assets, each opening its asset',
 });
 
 test('Approval & notifications saves the “Coming up” settings and shows its last sent values', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
+  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications/find/coming-up`);
   const panel = page.locator('[data-situation-delivery]');
   await panel.getByLabel('Day', { exact: true }).selectOption('4');
   await panel.getByLabel('How often', { exact: true }).selectOption('daily');
@@ -3940,6 +4822,7 @@ test('Approval & notifications saves the “Coming up” settings and shows its 
 test('Approval & notifications points to Today once the streams took over the Agenda, Coming up and Close the day', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready&streams=1#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  await expect(page.getByRole('tab', { name: /^(Agenda|Close the day|Coming up)$/ })).toHaveCount(0);
   const moved = page.locator('[data-agenda-moved]');
   await expect(moved).toBeVisible();
   await expect(moved).toHaveText('Your Agenda, Coming up and Close the day are now part of your daily and weekly streams. Set them on Today.');
@@ -3948,6 +4831,13 @@ test('Approval & notifications points to Today once the streams took over the Ag
   await expect(page.locator('[data-agenda-editor]')).toBeHidden();
   await expect(page.locator('[data-situation-delivery]')).toHaveCount(0);
   await expect(page.locator('[data-situation-close-day]')).toHaveCount(0);
+  // Removed schedules cannot become keyboard stops or leave an empty editor.
+  const household = page.getByRole('tab', { name: 'Household', exact: true });
+  await page.getByRole('tab', { name: 'Channels', exact: true }).press('End');
+  await expect(household).toBeFocused();
+  await expect(page.getByLabel('Household group', { exact: true })).toBeVisible();
+  await household.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Channels', exact: true })).toBeFocused();
   // Its link opens the streams' settings on Today, from Settings.
   await moved.getByRole('link', { name: 'Set them on Today', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Daily stream' }).getByRole('tab', { name: 'Daily · On' })).toBeVisible();
@@ -3998,29 +4888,25 @@ test('Today shows no suggestions before they finish', async ({ page }) => {
 test('Approval & notifications puts Close the day between the Agenda and “Coming up” where the server names it', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready&close_day=1#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  const tabs = page.getByRole('tablist', { name: 'Notification settings' });
+  await expect(tabs.getByRole('tab', { name: /^(Agenda|Close the day|Coming up)$/ })).toHaveText(['Agenda', 'Close the day', 'Coming up']);
+  await tabs.getByRole('tab', { name: 'Close the day', exact: true }).click();
   await expect(page.locator('[data-situation-close-day]').getByLabel('Ask me each evening what I did', { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => {
-    const agenda = document.querySelector('[data-situation-agenda]')!.parentElement!; const closing = document.querySelector('[data-situation-close-day]')!;
-    return agenda.nextElementSibling === closing && closing.nextElementSibling === document.querySelector('[data-situation-delivery]')!.parentElement;
-  })).toBe(true);
 });
-test('Approval & notifications shows the Agenda above “Coming up”, guards it while unsaved, and saves and sends it', async ({ page }) => {
+test('Approval & notifications offers the Agenda before “Coming up”, guards it while unsaved, and saves and sends it', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  const tabs = page.getByRole('tablist', { name: 'Notification settings' });
+  await expect(tabs.getByRole('tab', { name: /^(Agenda|Close the day|Coming up)$/ })).toHaveText(['Agenda', 'Coming up']);
+  await tabs.getByRole('tab', { name: 'Agenda', exact: true }).click();
   const agenda = page.locator('[data-situation-agenda]');
   await expect(agenda.getByLabel('Time', { exact: true })).toHaveValue('07:00');
-  // A card of its own, right above "Coming up" (D-338 §9: your day first, then what changed). This
-  // server names no Close the day, whose card goes between them (D-343 ruling 19): it leaves nothing.
-  expect(await page.evaluate(() => {
-    const comingUp = document.querySelector('[data-situation-delivery]')!; const own = document.querySelector('[data-situation-agenda]')!;
-    return own.parentElement!.nextElementSibling === comingUp.parentElement;
-  })).toBe(true);
   await agenda.getByLabel('Send me an agenda', { exact: true }).check();
   await agenda.getByLabel('Which day', { exact: true }).selectOption('tomorrow');
   expect(await overviewWouldBlockUnload(page)).toBe(true);
   const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
   await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual(['Discard the unsaved agenda settings?']);
-  await expect(page).toHaveURL(/#settings\/notifications$/u);
+  await expect(page).toHaveURL(/#settings\/notifications\/find\/agenda$/u);
   await agenda.getByRole('button', { name: 'Save agenda settings', exact: true }).click();
   await expect(agenda.getByRole('status')).toHaveText('Agenda settings saved.'); expect(await overviewWouldBlockUnload(page)).toBe(false);
   await agenda.getByRole('button', { name: 'Send now', exact: true }).click();
@@ -4030,7 +4916,7 @@ test('Approval & notifications shows the Agenda above “Coming up”, guards it
 for (const width of [390, 1280]) {
   const openHousehold = async (page: Page) => {
     await page.setViewportSize({ width, height: 900 });
-    await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
+    await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications/find/household-delivery`);
     await page.waitForFunction(() => window.__app?.ready === true);
     await expect(page.locator('[data-household-delivery]').getByRole('button', { name: 'Save household Telegram', exact: true })).toBeEnabled();
   };
@@ -4076,7 +4962,7 @@ for (const width of [390, 1280]) {
     await group.selectOption(before.group); expect(await overviewWouldBlockUnload(page)).toBe(true);
     const dialogs: string[] = []; page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     await leaveOverviewSettings(page); await expect.poll(() => dialogs).toEqual(['Discard the unsaved household delivery settings?']);
-    await expect(page).toHaveURL(/#settings\/notifications$/u); await expect(entity).toHaveValue('todo.edited'); await expect(connection).toHaveValue('0');
+    await expect(page).toHaveURL(/#settings\/notifications\/find\/household-delivery$/u); await expect(entity).toHaveValue('todo.edited'); await expect(connection).toHaveValue('0');
     await entity.fill(before.entity); expect(await overviewWouldBlockUnload(page)).toBe(true);
     await connection.selectOption(before.connection); expect(await overviewWouldBlockUnload(page)).toBe(false);
     expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
@@ -4087,7 +4973,7 @@ for (const width of [390, 1280]) {
 }
 
 test('Household Telegram saves an enrolled group, separately from private channels, as a group that only reads', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
+  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications/find/household-delivery`);
   const panel = page.locator('[data-household-delivery]'); const telegram = panel.locator('[data-household-telegram]');
   // D-325 §15.7 (2026-10-24) — the group only receives: nobody to add, invite or let answer.
   await expect(telegram).toContainText('Nobody answers them there: you mark them done in Recued.');
@@ -4101,9 +4987,14 @@ test('Household Telegram saves an enrolled group, separately from private channe
   await expect(panel.getByLabel('Household group', { exact: true })).toHaveValue('');
 });
 test('Household lists preserve the other delivery form’s unsaved selection', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
+  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications/find/household-delivery`);
   const panel = page.locator('[data-household-delivery]');
+  await panel.getByRole('button', { name: 'Telegram group', exact: true }).click();
+  await expect(panel.getByLabel('Household group', { exact: true })).toBeFocused();
   await panel.getByLabel('Household group', { exact: true }).selectOption('0');
+  await panel.getByRole('button', { name: 'Home Assistant', exact: true }).press('Enter');
+  await expect(panel.getByLabel('Home Assistant connection', { exact: true })).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
   await panel.getByLabel('Home Assistant connection', { exact: true }).selectOption('0'); await panel.getByLabel('To-do list ID', { exact: true }).fill('todo.household');
   await panel.getByRole('button', { name: 'Save to-do list', exact: true }).click();
   await expect(panel.locator('[data-household-status]')).toHaveText('Home Assistant list saved.');
@@ -4114,12 +5005,12 @@ test('Household lists preserve the other delivery form’s unsaved selection', a
 });
 
 test('Household catches up on a group chosen elsewhere while Settings was away', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications`);
+  await page.goto(`${HARNESS_URL}?yours=demo&notifications=ready#settings/notifications/find/household-delivery`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const group = page.locator('[data-household-delivery]').getByLabel('Household group', { exact: true });
   await expect(group).toHaveValue('');
   await page.evaluate(() => { location.hash = '#yours/assets'; }); await expect(page.locator('[data-recued-yours]')).toBeVisible();
-  await page.evaluate(() => { window.__householdFixture!.setGroup(true); location.hash = '#settings/notifications'; });
+  await page.evaluate(() => { window.__householdFixture!.setGroup(true); location.hash = '#settings/notifications/find/household-delivery'; });
   await expect(group).toHaveValue('0');
 });
 test('An owner class draft adds and edits a typed rule without changing an asset', async ({ page }) => {
@@ -4146,18 +5037,19 @@ test('An asset attaches an existing file, opens the real preview, and removes on
   await expect(attachment).toContainText('text/plain · 16 B');
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.attachments.preview'))).toBe(0);
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.read'))).toBe(0);
-  await openAttachedFileMenu(attachment); await attachment.getByRole('button', { name: 'Document details', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
   await route.getByLabel('Purpose (optional)', { exact: true }).fill('Receipt');
   await route.getByLabel('Applies to (optional)', { exact: true }).fill('Ana’s passport renewal');
   await route.getByLabel('Document revision (optional)', { exact: true }).fill('October 2026');
   await route.getByRole('button', { name: 'Save details', exact: true }).click();
-  await expect(attachment).toContainText('Ana’s passport renewal');
+  await expect(route.locator('[data-yours-file-panel]')).toContainText('Ana’s passport renewal');
   await expect(attachment).toContainText('October 2026');
   await route.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(attachment).toContainText('October 2026');
   await expect(route.locator('dt').filter({ hasText: /^document details$/ })).toHaveCount(0);
   await route.getByRole('button', { name: 'Edit asset', exact: true }).click();
   await expect(route.getByLabel('Attributes field name', { exact: true })).toHaveCount(0);
+  await route.locator('[data-yours-asset-more]>summary').click();
   await route.getByRole('button', { name: 'Add attribute', exact: true }).click();
   await route.getByLabel('Attributes field name', { exact: true }).fill('document_details');
   await route.getByLabel('Attributes value', { exact: true }).fill('overwrite');
@@ -4170,7 +5062,9 @@ test('An asset attaches an existing file, opens the real preview, and removes on
   await expect(attachment).toContainText('October 2026');
   await route.getByRole('button', { name: 'Preview file', exact: true }).click();
   const preview = page.getByRole('dialog', { name: 'File preview', exact: true }); await expect(preview).toContainText('Passport receipt');
-  await preview.getByRole('button', { name: 'Close preview', exact: true }).click(); await route.getByLabel('More actions for attached file', { exact: true }).click(); await route.getByRole('button', { name: 'Remove attachment', exact: true }).click();
+  await preview.getByRole('button', { name: 'Close preview', exact: true }).click(); await route.getByRole('button', { name: 'Remove attachment', exact: true }).click();
+  await expect(route.locator('[data-yours-document-editor]')).toContainText('The original file stays in Files.');
+  await route.getByRole('button', { name: 'Remove from asset', exact: true }).click();
   await expect(route.getByText('No attached files.', { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.mutate'))).toBe(0);
 });
@@ -4182,17 +5076,18 @@ test('Unavailable file metadata can be retried without losing document edits or 
   await expect(attachment).toContainText('File details unavailable.');
   await attachment.getByRole('button', { name: 'Retry file details', exact: true }).click();
   await expect(attachment.getByRole('heading', { name: 'Passport receipt.txt', exact: true })).toBeVisible();
-  await openAttachedFileMenu(attachment); await attachment.getByRole('button', { name: 'Document details', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
   await route.getByLabel('Purpose (optional)', { exact: true }).fill('Manual');
   await expect(route.getByLabel('Document revision (optional)', { exact: true })).toHaveValue('');
   await route.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(route.getByLabel('Purpose (optional)', { exact: true })).toHaveValue('Manual');
   await route.getByRole('button', { name: 'Save details', exact: true }).click();
   await expect(attachment).toContainText('Manual');
-  await openAttachedFileMenu(attachment); await attachment.getByRole('button', { name: 'Document details', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
   await route.getByLabel('Purpose (optional)', { exact: true }).fill('');
   await route.getByRole('button', { name: 'Save details', exact: true }).click();
-  await expect(attachment.getByText('Purpose', { exact: true })).toHaveCount(0);
+  await expect(route.locator('[data-yours-file-panel]')).not.toContainText('Manual');
+  await expect(attachment).not.toContainText('Manual');
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.attachments.preview'))).toBe(0);
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.read'))).toBe(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -4204,7 +5099,9 @@ for (const mode of ['missing', 'mismatch']) test(`A ${mode} file stays removable
   await expect(attachment).toContainText('File details unavailable.');
   await expect(attachment).not.toContainText('Unrelated private file');
   await expect(attachment.getByRole('heading', { name: 'Attached file', exact: true })).toBeVisible();
-  await attachment.getByLabel('More actions for attached file', { exact: true }).click(); await attachment.getByRole('button', { name: 'Remove attachment', exact: true }).click();
+  await route.getByRole('button', { name: 'Remove attachment', exact: true }).click();
+  await expect(route.locator('[data-yours-document-editor]')).toContainText('The original file stays in Files.');
+  await route.getByRole('button', { name: 'Remove from asset', exact: true }).click();
   await expect(route.getByText('No attached files.', { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.mutate'))).toBe(0);
 });
@@ -4212,7 +5109,7 @@ for (const mode of ['missing', 'mismatch']) test(`A ${mode} file stays removable
 test('An ordinary asset edit preserves document details updated after its form opened', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_file_details=ready&yours_concurrent_document=1#yours/asset/passport/view/files`);
   const route = page.locator('[data-recued-yours]');
-  await openAttachedFileMenu(route); await route.getByRole('button', { name: 'Document details', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
   await route.getByLabel('Purpose (optional)', { exact: true }).fill('Earlier manual');
   await route.getByLabel('Document revision (optional)', { exact: true }).fill('Edition 2025');
   await route.getByRole('button', { name: 'Save details', exact: true }).click();
@@ -4222,6 +5119,58 @@ test('An ordinary asset edit preserves document details updated after its form o
   await route.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(route.locator('[data-yours-document]')).toContainText('Updated elsewhere');
   await expect(route.locator('[data-yours-document]')).toContainText('Edition 2026');
+});
+
+test('Document review requires a choice for competing edits and carries forward a newer revision', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_file_details=ready&yours_attachment_change=conflict#yours/asset/passport/view/files`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
+  await route.getByLabel('Purpose (optional)', { exact: true }).fill('Annual renewal');
+  await route.getByLabel('Applies to (optional)', { exact: true }).fill('Ana');
+  await route.getByRole('button', { name: 'Save details', exact: true }).click();
+  const review = route.locator('[data-yours-document-editor]');
+  await expect(review).toContainText('Keep saved · Edition 2026');
+  await expect(review).toContainText('Your change · Ana');
+  await expect(review.getByRole('radio', { name: 'Keep saved · Updated elsewhere' })).not.toBeChecked();
+  const save = review.getByRole('button', { name: 'Save reviewed details' });
+  await save.click();
+  await expect(review).toBeVisible();
+  await review.getByRole('radio', { name: 'Use draft · Annual renewal' }).check();
+  await save.click();
+  await expect(route.locator('[data-yours-document]')).toContainText('Annual renewal');
+  await expect(route.locator('[data-yours-document]')).toContainText('Edition 2026');
+  await expect(route.locator('[data-yours-file-panel]')).toContainText('Ana');
+  await expect(route.getByRole('button', { name: 'Passport receipt.txt' })).toBeFocused();
+});
+
+test('A lost document save reply is confirmed against the original link without a second change', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_file_details=ready&yours_attachment_change=offline#yours/asset/passport/view/files`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
+  await route.getByLabel('Purpose (optional)', { exact: true }).fill('Receipt after timeout');
+  const writes = () => page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  const before = await writes();
+  await route.getByRole('button', { name: 'Save details', exact: true }).click();
+  await expect(route.getByLabel('Purpose (optional)', { exact: true })).toHaveValue('Receipt after timeout');
+  await route.getByRole('button', { name: 'Check attachment', exact: true }).click();
+  await expect(route.locator('[data-yours-document]')).toContainText('Receipt after timeout');
+  expect(await writes()).toBe(before + 1);
+});
+
+test('A failed attachment list can be retried and changed details stop a removal for review', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_file_details=links-fail-once&yours_attachment_change=conflict#yours/asset/passport/view/files`);
+  const route = page.locator('[data-recued-yours]');
+  const retry = route.getByRole('button', { name: 'Retry attachment list' });
+  await expect(retry).toBeVisible();
+  await expect(route.getByText('No attached files.', { exact: true })).toHaveCount(0);
+  await retry.click();
+  await expect(route.locator('[data-yours-document]')).toContainText('Passport receipt.txt');
+  await route.getByRole('button', { name: 'Remove attachment', exact: true }).click();
+  await route.getByRole('button', { name: 'Remove from asset', exact: true }).click();
+  await expect(route.locator('[data-yours-document-editor]')).toContainText('Edition 2026');
+  await route.getByRole('button', { name: 'Keep attachment', exact: true }).click();
+  await expect(route.locator('[data-yours-document]')).toContainText('Updated elsewhere');
 });
 
 test('Older file search responses cannot replace the latest results', async ({ page }) => {
@@ -4256,7 +5205,7 @@ test('Late file metadata cannot replace a document draft', async ({ page }) => {
   await page.evaluate(() => { window.__app.holdRpcResponses?.('data.file.attachments.get'); location.hash = '#yours/asset/passport/view/files'; });
   const route = page.locator('[data-recued-yours]');
   await expect(route.getByText('Loading file details…', { exact: true })).toBeVisible();
-  await openAttachedFileMenu(route); await route.getByRole('button', { name: 'Document details', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit details', exact: true }).click();
   await route.getByLabel('Purpose (optional)', { exact: true }).fill('Draft manual');
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data.file.attachments.get'))).toBe(1);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -4270,7 +5219,8 @@ test('Desktop file browsing keeps its controls in view and resets pagination for
   await page.goto(`${HARNESS_URL}?yours=demo&yours_file_pages=1&yours_file_details=ready#yours/asset/passport/view/files`);
   const route = page.locator('[data-recued-yours]');
   const attachments = route.locator('[data-yours-document]');
-  const browser = route.locator('details[data-yours-disclosure="attach:passport"]');
+  await route.getByRole('button', { name: 'Attach a file', exact: true }).click();
+  const browser = route.locator('[data-yours-file-picker]');
   const query = browser.getByLabel('Find a file to attach', { exact: true });
   const browse = browser.getByRole('button', { name: 'Browse files', exact: true });
   const upload = browser.getByRole('link', { name: 'Upload a file', exact: true });
@@ -4295,6 +5245,11 @@ test('Desktop file browsing keeps its controls in view and resets pagination for
   await secondRow.getByRole('button', { name: 'Attach', exact: true }).click();
   await expect(attachments).toHaveCount(2);
   await expect(attachments.getByRole('heading', { name: 'Boiler certificate.txt', exact: true })).toBeVisible();
+  await expect(attachments.getByRole('button', { name: 'Boiler certificate.txt', exact: true })).toBeFocused();
+  await route.getByRole('button', { name: 'Continue search', exact: true }).click();
+  await expect(query).toHaveValue('certificate');
+  await expect(secondRow).toContainText('Already attached');
+  await expect(secondRow.getByRole('button', { name: 'Attach', exact: true })).toHaveCount(0);
 });
 
 test('Late file metadata cannot revive an asset page after navigation', async ({ page }) => {
@@ -4343,6 +5298,26 @@ test('Clearing and saving the parent removes only that relationship', async ({ p
 
 test.describe('Asset relationship touch actions', () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 780 } });
+  test('A tap chooses one of two identically named kits and sharing needs a separate decision', async ({ page }) => {
+    await page.setViewportSize({ width: 280, height: 620 });
+    await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/lens`);
+    const route = page.locator('[data-recued-yours]');
+    const edit = route.locator('[data-yours-editor]');
+    await route.getByRole('button', { name: 'Change parent' }).tap();
+    await expect(edit.getByRole('button', { name: 'Save parent' })).toBeDisabled();
+    const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+    await edit.getByRole('combobox').fill('KIT-12');
+    await edit.getByRole('option', { name: /KIT-12/ }).tap();
+    await expect(edit).toContainText('Camera kit · KIT-47');
+    await expect(edit).toContainText('Camera kit · KIT-12');
+    await edit.getByRole('button', { name: 'Review change' }).tap();
+    await expect(edit).toContainText('Only you receive reminders until a household destination is connected.');
+    expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(before);
+    await edit.getByRole('button', { name: 'Share and save' }).tap();
+    await expect(route.getByRole('link', { name: 'Belongs to Camera kit · KIT-12' })).toBeVisible();
+    await expect(route.getByRole('button', { name: 'Change parent' })).toBeFocused();
+  });
+
   test('Clear, selection, Save and Cancel work with taps', async ({ page }) => {
     await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
     const route = page.locator('[data-recued-yours]');
@@ -4362,6 +5337,51 @@ test.describe('Asset relationship touch actions', () => {
     await expect(route.getByRole('combobox')).toHaveCount(0);
     await expect(route.getByRole('link', { name: 'Belongs to Mountain cabin', exact: true })).toBeVisible();
   });
+});
+
+test('Refresh keeps a draft removal separate from a newer parent and requires another decision', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=relations&yours_concurrent_parent#yours/asset/boiler-current`);
+  const route = page.locator('[data-recued-yours]');
+  const edit = route.locator('[data-yours-editor]');
+  await route.getByRole('button', { name: 'Change parent' }).click();
+  await edit.getByRole('button', { name: 'Remove parent' }).click();
+  await expect(edit.getByRole('button', { name: 'Save parent' })).toBeEnabled();
+  const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  await route.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(edit).toContainText('Main house');
+  await expect(edit).toContainText('Mountain cabin');
+  await edit.getByRole('button', { name: 'Review change' }).click();
+  await expect(edit).toContainText('will be removed from Mountain cabin');
+  await edit.getByRole('button', { name: 'Keep current parent' }).click();
+  await expect(route.getByRole('link', { name: 'Belongs to Mountain cabin' })).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(before);
+});
+
+test('A timed-out removal checks the original request and never sends another removal', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Change parent' }).click();
+  await route.getByRole('button', { name: 'Remove parent' }).click();
+  await page.evaluate(() => {
+    let request: string | undefined;
+    Object.assign(window, { __connectionsFixture: (method: string, args: { action?: string; request_id?: string; parent_id?: string | null }) => {
+      if (method !== 'yours.change') return;
+      if (args.action === 'asset.edit') {
+        request = args.request_id;
+        return { error: { code: 'timeout', message: 'Response timed out' } };
+      }
+      if (args.action === 'asset.parent.resolve' && request && request === args.request_id && args.parent_id === null)
+        return { result: { parent_resolution: 'saved' } };
+    } });
+  });
+  const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  await route.getByRole('button', { name: 'Save parent' }).click();
+  await route.getByRole('button', { name: 'Check parent' }).click();
+  await expect(route).toContainText('Your change saved.');
+  await route.getByRole('button', { name: 'Keep current parent' }).click();
+  await expect(route.getByText('No parent asset.', { exact: true })).toBeVisible();
+  await expect(route.getByRole('button', { name: 'Choose parent' })).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(before + 2);
 });
 
 test('Relationship search is transient while a chosen relationship keeps the discard guard', async ({ page }) => {
@@ -4390,21 +5410,50 @@ test('Parent choices omit the asset itself and its known parts', async ({ page }
   await expect(route.getByRole('option')).toContainText('ALT002'); await expect(route.getByRole('option')).not.toContainText('CUR001');
 });
 
-test('A same-thing link uses a named record and leaves both assets and the parent intact', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
-  const route = page.locator('[data-recued-yours]');
-  await route.getByRole('button', { name: 'Link another record for the same thing', exact: true }).click();
-  await route.getByRole('combobox', { name: 'Other record', exact: true }).fill('Kitchen boiler');
-  const option = route.getByRole('option'); await expect(option).toHaveCount(1); await expect(option).toContainText('ALT002'); await option.click();
-  await route.getByRole('button', { name: 'Link records', exact: true }).click();
-  await expect(route.getByRole('link', { name: 'Kitchen boiler · part', exact: true })).toHaveAttribute('href', '#yours/asset/boiler-duplicate');
-  await expect(route.getByRole('link', { name: 'Belongs to Main house', exact: true })).toBeVisible();
-  await expect(route).toContainText('CUR001');
+test.describe('Link records', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test('a tap only selects, the current pair needs serial review and the other record can remove the link', async ({ page }) => {
+    await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
+    const route = page.locator('[data-recued-yours]');
+    const records = route.locator('[data-yours-linked-records]');
+    const form = route.locator('[data-yours-asset-links]');
+    const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+    await records.getByRole('button', { name: 'Link another record for the same thing' }).click();
+    const box = form.getByRole('combobox', { name: 'Other record' });
+    const review = form.getByRole('button', { name: 'Review link' });
+    const option = form.getByRole('option').filter({ hasText: 'ALT002' });
+    await box.fill('Kitchen boiler');
+    await option.getByText(/ALT002/).tap();
+    await expect(review).toBeEnabled();
+    await box.fill('Mountain'); await box.press('Tab');
+    await expect(review).toBeDisabled();
+    await box.fill('Kitchen boiler'); await option.tap(); await review.tap();
+    await expect(form).toContainText('CUR001'); await expect(form).toContainText('ALT002');
+    const save = form.getByRole('button', { name: 'Link records', exact: true });
+    await expect(save).toBeDisabled();
+    expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(before);
+    await form.getByRole('checkbox', { name: /serial numbers/ }).check(); await save.click();
+    const other = records.getByRole('link', { name: 'Kitchen boiler · ALT002' });
+    await expect(other).toHaveAttribute('href', '#yours/asset/boiler-duplicate');
+    await expect(route.getByRole('link', { name: 'Kitchen boiler · part' })).toHaveCount(0);
+    await expect(route.getByRole('link', { name: 'Belongs to Main house', exact: true })).toBeVisible();
+    await other.click();
+    await expect(records.getByRole('link', { name: /CUR001/ })).toBeVisible();
+    await records.getByRole('button', { name: 'Remove link' }).click();
+    await form.getByRole('button', { name: 'Remove link' }).click();
+    await expect(records).toBeVisible();
+    await expect(records.getByRole('link')).toHaveCount(0);
+    await page.goBack();
+    await expect(route.getByRole('link', { name: 'Belongs to Main house', exact: true })).toBeVisible();
+    await expect(records.getByRole('link')).toHaveCount(0);
+  });
 });
 
 test('Asset relationship searches ignore old responses and replies after Cancel', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
   const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: 'Change parent', exact: true }).click();
+  await route.getByRole('combobox', { name: 'Parent asset', exact: true }).focus();
   await expect(route.getByText('More assets match. Type a more specific name to narrow the results.', { exact: true })).toBeVisible();
   const picker = route.getByRole('combobox', { name: 'Parent asset', exact: true }); const method = 'yours.read';
   await page.evaluate(rpc => window.__app.holdRpcResponses?.(rpc), method);
@@ -4429,6 +5478,7 @@ test('Asset relationship search reports read failures and capped matches', async
   await page.goto(`${HARNESS_URL}?yours=relations&yours_asset_search_fail_once=1#yours/asset/boiler-current`);
   const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: 'Change parent', exact: true }).click();
   const picker = route.getByRole('combobox', { name: 'Parent asset', exact: true });
+  await picker.focus();
   await expect(route.getByText('Asset search unavailable. Try again.', { exact: true })).toBeVisible();
   await expect(picker).toHaveValue('Main house'); await picker.fill('');
   await expect(route.getByText('More assets match. Type a more specific name to narrow the results.', { exact: true })).toBeVisible();
@@ -4497,6 +5547,28 @@ test('A delayed saved-asset lookup cannot undo a chosen reference', async ({ pag
   await expect(route.locator('[data-yours-editor]')).toHaveCount(0);
 });
 
+test('Somebody past the first 200 contacts can travel and have an occasion, found by a search', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_trip=1&yours_many_contacts=1#yours/proposals/kind/trip`);
+  const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: /Casa Limón stay/u }).first().click();
+  await route.getByRole('button', { name: 'Choose travellers', exact: true }).click(); const form = page.locator('[data-yours-editor]');
+  const search = form.getByRole('combobox', { name: 'Traveller not in the list', exact: true }); await search.fill('mira');
+  await expect(form.getByRole('option', { name: /Mira/u })).toBeVisible();
+  // Typed and not chosen is nobody yet, so the trip is not saved without her.
+  await form.getByRole('button', { name: 'Save and check', exact: true }).click();
+  await expect(form.locator('.yours-field-error')).toHaveText('Choose a contact or clear the search.');
+  expect(await page.evaluate(() => (window as unknown as { __assetRuleWrites: unknown[] }).__assetRuleWrites)).toEqual([]);
+  await search.fill('mir'); await form.getByRole('option', { name: /Mira/u }).click();
+  await expect(form.getByRole('checkbox', { name: 'Mira', exact: true })).toBeChecked(); await expect(search).toHaveValue('');
+  await expect(form.locator('.yours-field-error')).toHaveCount(0);
+  await form.getByRole('button', { name: 'Save and check', exact: true }).click(); await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __assetRuleWrites: unknown[] }).__assetRuleWrites)).toMatchObject([{ action: 'proposal.edit', id: 'trip',
+    payload: { trip: { travellers: ['mira'] } } }]);
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_many_contacts=1#yours/occasions`);
+  await page.locator('[data-recued-yours]').getByRole('button', { name: 'Create occasion', exact: true }).first().click();
+  await form.getByRole('combobox', { name: 'Person not in the list', exact: true }).fill('mira'); await form.getByRole('option', { name: /Mira/u }).click();
+  await expect(form.getByLabel('Person', { exact: true })).toHaveValue('mira');
+});
+
 test('Proposal kind filters survive their route and leave the underlying proposal waiting', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo#yours/proposals`);
   const route = page.locator('[data-recued-yours]'); await route.getByLabel('Proposal kind', { exact: true }).selectOption('rule');
@@ -4505,4 +5577,17 @@ test('Proposal kind filters survive their route and leave the underlying proposa
   await route.getByLabel('Proposal kind', { exact: true }).selectOption('');
   await expect(route.getByRole('button', { name: 'LG television', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
+});
+
+test('"Who is travelling?" starts from what the booking says, so the owner only names who goes', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_trip=1#yours/proposals/kind/trip`);
+  const route = page.locator('[data-recued-yours]'); await route.getByRole('button', { name: /Casa Limón stay/u }).first().click();
+  await route.getByRole('button', { name: 'Choose travellers', exact: true }).click(); const form = page.locator('[data-yours-editor]');
+  await expect(form.getByLabel('Destination country', { exact: true })).toHaveValue('Spain');
+  await expect(form.getByLabel('Entry date', { exact: true })).toHaveValue('2027-02-14'); await expect(form.getByLabel('Exit date', { exact: true })).toHaveValue('2027-02-21');
+  await expect(form.getByText('What is filled in comes from your booking. Change it if your trip is longer.', { exact: true })).toBeVisible();
+  await form.getByLabel('Exit date', { exact: true }).fill('2027-02-23'); await form.getByRole('checkbox', { name: 'Ana', exact: true }).check();
+  await form.getByRole('button', { name: 'Save and check', exact: true }).click(); await expect(form).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __assetRuleWrites: unknown[] }).__assetRuleWrites)).toMatchObject([{ action: 'proposal.edit', id: 'trip',
+    payload: { trip: { subject: { collection: 'booking', id: 'stay' }, travellers: ['ana'], destination_country: 'ES', entry_on: '2027-02-14', exit_on: '2027-02-23' } } }]);
 });

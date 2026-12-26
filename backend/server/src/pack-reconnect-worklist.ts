@@ -81,6 +81,8 @@ export const createPackReconnectWorklist = (deps: PackInstallRpcDeps) => {
         }
         const needs = union(...Object.values(catalog.operations).map(op => op.required_scopes ?? []));
         const assigned = ownBindings.filter(b => b.catalog_slug === id);
+        // An MCP server serves its pack through its own connection, which has no vendor permissions to review.
+        if (catalog.surfaces?.api?.transport === 'mcp' && assigned.some(b => deps.hasMcpConnection?.(b.connection_name))) continue;
         // D-321 P5 — a catalog none of whose connections is set up needs the owner
         // whether or not its operations declare scopes: an API-key pack with no
         // connection never appeared. Only a catalog a connection serves

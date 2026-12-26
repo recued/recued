@@ -430,6 +430,13 @@ describe('D-129 P2 — searchHubSpotObjects 429 backoff', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('D-129 P2 — computeDealHash', () => {
+  it('carries the deal currency without re-triggering existing deals on an upgrade', () => {
+    const deal = rawDeal({ deal_currency_code: ' gbp ' });
+    expect(computeDealHash(deal)).toBe(computeDealHash(rawDeal()));
+    expect(projectDealMeta(deal, computeDealHash(deal), 1).currency).toBe('GBP');
+    expect(projectDealMeta(rawDeal({ deal_currency_code: '' }), 'same', 1)).not.toHaveProperty('currency');
+  });
+
   it('is deterministic for identical canonical fields', () => {
     const a = rawDeal();
     const b = rawDeal();

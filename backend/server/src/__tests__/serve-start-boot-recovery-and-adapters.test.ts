@@ -166,6 +166,24 @@ describe('startBootRecoveryAndAdapters', () => {
     });
   });
 
+  it('D-407: puts the times kept on UTC right before the calendars start, and a failure neither fails the boot nor goes unsaid', async () => {
+    // Its event is rewritten and its alert sent by the time it reads, so it has to read right first.
+    const order: string[] = [];
+    const warn = vi.fn();
+    const collection = { startCollectionAdapters: vi.fn(async () => { order.push('collection'); }) };
+    const moved = { applied: true, moved: 2, left: 1, noticed: true };
+    await startBootRecoveryAndAdapters(makeOptions({ warn, collection,
+      occasionTimesOnUtcRepair: vi.fn(async () => { order.push('times'); return moved; }) }));
+    expect(order).toEqual(['times', 'collection']);
+    expect(warn).toHaveBeenCalledWith("[occasions] D-407 — 2 appointment time(s) kept on UTC moved to the owner's clock, 1 changed since and left");
+
+    warn.mockClear();
+    await startBootRecoveryAndAdapters(makeOptions({ warn, collection,
+      occasionTimesOnUtcRepair: vi.fn(async () => { throw new Error('disk full'); }) }));
+    expect(order).toEqual(['times', 'collection', 'collection']);
+    expect(warn).toHaveBeenCalledWith('[occasions] D-407 times on UTC not put right, retrying next boot: disk full');
+  });
+
   it('D-106 follow-up: attaches the watched folders before the file stack starts, and only when given', async () => {
     // Attached after `startAll`, each folder's first walk would go nowhere.
     const order: string[] = [];
@@ -250,6 +268,14 @@ describe('startBootRecoveryAndAdapters', () => {
     };
     expect(call.heldForTryAgain?.('run-held')).toBe(true);
     expect(call.heldForTryAgain?.('run-other')).toBe(false);
+  });
+
+  it('2026-12-25 — the questions about what a restart left unconfirmed are told how to name a call', async () => {
+    const describeCommit = () => 'Send mail';
+    await startBootRecoveryAndAdapters(makeOptions({ describeCommit, commitStore: {
+      sweepPendingToInDoubt: vi.fn(async () => [{ commit_id: 'commit-3' }]),
+    } as unknown as StartBootRecoveryAndAdaptersOptions['commitStore'] }));
+    expect(bootRecoveryMocks.raiseInDoubtForSweptCommits.mock.calls[0]![0]).toMatchObject({ describe: describeCommit });
   });
 
   it('preserves recovery and in-doubt re-raise gates independently', async () => {

@@ -1,7 +1,7 @@
 import type {
   RecordsImportUndoResult, RecordsImportUndoReview, RecordsImportUndoRow, RecordsImportUndoSummary, RecordsImportUndoTarget, RecordsPackRef,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime, counted } from '@recued/ui-shared';
 import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -32,7 +32,7 @@ const reasonCopy = {
 } as const;
 
 export const renderRecordsImportUndoReceipt = (summary: RecordsImportUndoSummary, busy: boolean): string => `
-  <p>${e(summary.entity.replaceAll('_', ' '))} · ${e(new Date(summary.started_at).toLocaleString())}</p>
+  <p>${e(summary.entity.replaceAll('_', ' '))} · ${e(formatClientDateTime(summary.started_at))}</p>
   <p role="status">${e(statusCopy(summary))}</p>
   ${summary.status === 'ready' ? `<button type="button" data-action="${RECORDS_IMPORT_UNDO}"${busy ? ' aria-disabled="true"' : ''}>Review undo</button>` : ''}`;
 
@@ -61,7 +61,7 @@ export const openRecordsImportUndo = (opts: {
   const ui = createFilePickerDialog<void>(doc, 'Review import undo');
   ui.dialog.setAttribute('data-records-import-undo', '');
   ui.body.innerHTML = `<style>${REVIEW_STYLES}</style><div class="records-undo-review">
-    <p class="records-undo-receipt">${e(receipt.entity.replaceAll('_', ' '))} · ${e(new Date(receipt.started_at).toLocaleString())}</p>
+    <p class="records-undo-receipt">${e(receipt.entity.replaceAll('_', ' '))} · ${e(formatClientDateTime(receipt.started_at))}</p>
     <p role="alert" hidden></p>
     <button type="button" data-undo-reload hidden>Reload review</button>
     <ul aria-label="Rows affected by the import"></ul>
@@ -123,7 +123,7 @@ export const openRecordsImportUndo = (opts: {
       needsReload = false;
       list.insertAdjacentHTML('beforeend', result.rows.map(rowMarkup).join(''));
       status.textContent = result.summary.status !== 'ready' ? statusCopy(result.summary)
-        : `${outcome(result.counts, false)}. ${list.childElementCount} of ${result.summary.changed_rows} rows shown.`;
+        : `${outcome(result.counts, false)}. ${list.childElementCount} of ${counted(result.summary.changed_rows, 'row')} shown.`;
     } catch (error) {
       if (ui.alive()) showError(humanizeRpcError(error));
     } finally {

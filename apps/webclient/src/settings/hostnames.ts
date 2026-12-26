@@ -28,6 +28,8 @@ import type {
   HostnameRemoveRequest,
   HostnameRemoveResponse,
   HostnameSetAddressUseRequest,
+  HostnameSetProgramRequest,
+  HostnameSetProgramResponse,
   HostnameTlsTopology,
   HostnameUpdateRequest,
   HostnameVerificationMethod,
@@ -38,7 +40,12 @@ import type {
 import { formatClientDateTime, renderActionLabel, type IconName } from '@recued/ui-shared';
 import type { ReachabilityExternalProbeCaller } from './reachability.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { HOSTNAMES_WORKSPACE_STYLES } from './hostnames-workspace-styles.js';
+import { mountHostnamePaths, type ReceptionProgramCallers } from './hostnames-paths.js';
+import {
+  INVALID_PROGRAM_PORT, PROGRAM_PORT_HINT, PROGRAM_PORT_LABEL, RECUED_PROGRAM_PORT, programPort, publicPortProblem,
+} from './program-port.js';
 
 // ---------------------------------------------------------------------------
 // Stable DOM hooks
@@ -82,6 +89,12 @@ export const HOSTNAMES_UPDATE_SUBMIT_BTN_ATTR =
   'data-recued-hostnames-update-submit';
 export const HOSTNAMES_UPDATE_CANCEL_BTN_ATTR =
   'data-recued-hostnames-update-cancel';
+export const HOSTNAMES_PROGRAM_OPEN_BTN_ATTR = 'data-recued-hostnames-program-open';
+export const HOSTNAMES_PROGRAM_FORM_ATTR = 'data-recued-hostnames-program-form';
+export const HOSTNAMES_PROGRAM_FIELD_ATTR = 'data-recued-hostnames-program-field';
+export const HOSTNAMES_PROGRAM_BLOCKED_ATTR = 'data-recued-hostnames-program-blocked';
+export const HOSTNAMES_PROGRAM_SUBMIT_BTN_ATTR = 'data-recued-hostnames-program-submit';
+export const HOSTNAMES_PROGRAM_CANCEL_BTN_ATTR = 'data-recued-hostnames-program-cancel';
 export const HOSTNAMES_REMOVE_OPEN_BTN_ATTR = 'data-recued-hostnames-remove-open';
 export const HOSTNAMES_REMOVE_CONFIRM_PANEL_ATTR =
   'data-recued-hostnames-remove-confirm-panel';
@@ -504,6 +517,11 @@ export type HostnamesSetAddressUseCaller = (
   args: HostnameSetAddressUseRequest,
 ) => Promise<HostnameAddressUsesResponse>;
 
+/** D-425 — `collection.hostname.setProgram`. */
+export type HostnamesSetProgramCaller = (
+  args: HostnameSetProgramRequest,
+) => Promise<HostnameSetProgramResponse>;
+
 /** D-273 — `network.port_mapping` caller. Optional: absent → the router step
  *  keeps the wording it had before anything asked a router. */
 export type NetworkPortMappingCaller = () => Promise<NetworkPortMappingResponse>;
@@ -610,6 +628,12 @@ type VerifyValues = {
   result: HostnameOwnershipProofResult | null;
 };
 
+type ProgramValues = {
+  opens: 'recued' | 'program';
+  /** As typed. */
+  port: string;
+};
+
 type VerifyDraftValues = Pick<VerifyValues,
   'hostname' | 'method' | 'observed_token_hash' | 'cert_matches_hostname'>;
 
@@ -644,6 +668,18 @@ export interface HostnamesPanelState {
   detail: DetailValues;
   remove: RemoveValues;
   verify: VerifyValues;
+  /** D-425 — what opens under a name. */
+  program: {
+    hostname: string | null;
+    values: ProgramValues;
+    /** This device may be reaching Recued by the name, and would be cut off:
+     *  null while that is looked up. */
+    cutsOff: boolean | null;
+    saving: boolean;
+    /** Saved, and the form stays open for what is left to say. */
+    saved: boolean;
+    error: string | null;
+  };
   /** R27 delta-B — Pro DDNS pause/resume control. `available` gates rendering
    *  (the ddns callers are wired AND DDNS is published); `blockToggle` blocks
    *  the toggle (self-disconnect guard, fail-closed). */
@@ -667,7 +703,15 @@ export interface HostnamesPanelState {
   };
 }
 
+interface HostnameDestination {
+  href: string;
+  label: string;
+  reveal(): boolean;
+}
+
 export interface MountHostnamesPanelOptions {
+  certificates?: HostnameDestination;
+  customDomains?: HostnameDestination;
   host: HTMLElement;
   document?: Document;
   /** Defaults to this document's native discard confirmation. */
@@ -694,6 +738,16 @@ export interface MountHostnamesPanelOptions {
    *  absent pick → the selects are read-only. */
   runAddressUses?: HostnamesAddressUsesCaller;
   runSetAddressUse?: HostnamesSetAddressUseCaller;
+  /** D-426 § 6 — programs sharing Reception's address. */
+  paths?: ReceptionProgramCallers;
+  exposure?: HostnameDestination;
+  /** D-425 — what opens under a name. Absent → it is not offered. */
+  program?: {
+    run: HostnamesSetProgramCaller;
+    /** Whether this device may be reaching Recued by this name, and would be
+     *  cut off if another program opened there. */
+    mayCutOff(hostname: string): Promise<boolean>;
+  };
   /** R26.4 Delta 4 — `Date.now`-compatible clock for the cert-expiry
    *  chip's relative copy + near-expiry severity. Defaults to `Date.now`;
    *  tests pin it so "expires in N days" is reproducible. */
@@ -704,6 +758,7 @@ export interface HostnamesPanelMount {
   getState(): HostnamesPanelState;
   hasUnsavedChanges(): boolean;
   hasInFlightWork(): boolean;
+  refreshPaths(): Promise<void>;
   refresh(): Promise<void>;
   whenLoaded(): Promise<void>;
   dispose(): void;
@@ -733,6 +788,11 @@ export interface HostnamesPanelMount {
     'method' | 'observed_token_hash' | 'cert_matches_hostname'
   >, value: string | boolean): void;
   submitVerify(): Promise<void>;
+  /** D-425 — what opens under a name: Recued, or a program by its port. */
+  openProgram(hostname: string): void;
+  cancelProgram(): void;
+  setProgramField<K extends keyof ProgramValues>(field: K, value: ProgramValues[K]): void;
+  submitProgram(): Promise<void>;
   /** Pick the address kept for a use (`null` = automatic). Moving the
    *  webhooks address while webhooks are registered asks first. */
   setAddressUse(use: HostnameAddressUse, hostname: string | null): Promise<void>;
@@ -763,7 +823,7 @@ const joinWithAnd = (items: readonly string[]): string =>
 const addressStatus = (entry: HostnameAddressUseState): { text: string; problem: boolean } => {
   if (entry.hostname_unusable === true && entry.hostname !== undefined) {
     return {
-      text: `${entry.hostname} can no longer be used, so this has stopped. Pick another address.`,
+      text: `${entry.hostname} can no longer be used. Pick another address.`,
       problem: true,
     };
   }
@@ -848,6 +908,25 @@ const DEFAULT_VERIFY_VALUES: VerifyValues = {
   result: null,
 };
 
+const DEFAULT_PROGRAM: HostnamesPanelState['program'] = {
+  hostname: null,
+  values: { opens: 'recued', port: '' },
+  cutsOff: null,
+  saving: false,
+  saved: false,
+  error: null,
+};
+
+const programValuesFor = (row: HostnameProjection): ProgramValues =>
+  row.program_port === undefined
+    ? { opens: 'recued', port: '' }
+    : { opens: 'program', port: String(row.program_port) };
+
+const programSaveError = (err: unknown): string =>
+  classifyRpcError(err).code === 'port_is_recueds'
+    ? RECUED_PROGRAM_PORT
+    : errMessage(err);
+
 const errMessage = (err: unknown): string =>
   humanizeRpcError(err);
 
@@ -896,12 +975,6 @@ const removeProjection = (
   rows: HostnameProjection[],
   hostname: string,
 ): HostnameProjection[] => rows.filter((r) => r.hostname !== hostname);
-
-const shortFingerprint = (fp: string | undefined): string => {
-  if (!fp) return 'none';
-  if (fp.length <= 16) return fp;
-  return `${fp.slice(0, 10)}...${fp.slice(-6)}`;
-};
 
 const formatDate = (value: number | undefined): string => {
   if (value === undefined) return 'none';
@@ -1066,6 +1139,7 @@ export const mountHostnamesPanel = (
     detail: { ...DEFAULT_DETAIL_VALUES },
     remove: { ...DEFAULT_REMOVE_VALUES },
     verify: { ...DEFAULT_VERIFY_VALUES },
+    program: { ...DEFAULT_PROGRAM },
     ddns: {
       available: false,
       enabled: true,
@@ -1079,11 +1153,18 @@ export const mountHostnamesPanel = (
   let disposed = false;
   let loadGeneration = 0;
   let detailGeneration = 0;
+  // Address snapshots also arrive after individual hostname mutations,
+  // outside the roster refresh cycle. A pick returns the whole snapshot.
+  let addressGeneration = 0;
+  let addressCheck: 'pending' | 'ready' | 'failed' | 'unsupported' =
+    opts.runAddressUses ? 'pending' : 'unsupported';
+  let refreshAfterSave = false;
   let pendingLoad: Promise<void> = Promise.resolve();
   // Keep the starting form values even if a background list refresh replaces
   // the row. Field setters replace values instead of mutating this snapshot.
   let updateBaseline: UpdateValues | null = null;
   let verifyBaseline: VerifyDraftValues | null = null;
+  let programBaseline: ProgramValues | null = null;
   let pendingWrites = 0;
   const trackWrite = <T>(request: Promise<T>): Promise<T> => {
     pendingWrites++;
@@ -1096,8 +1177,9 @@ export const mountHostnamesPanel = (
     return request;
   };
   const editorBusy = (): boolean =>
-    state.add.saving || state.update.saving || state.remove.saving || state.verify.saving;
-  const hasUnsavedChanges = (): boolean => !disposed && (
+    state.add.saving || state.update.saving || state.remove.saving || state.verify.saving
+    || state.program.saving;
+  const hasNameDraft = (): boolean => !disposed && (
     (state.add.open && (
       state.add.values.hostname !== DEFAULT_ADD_VALUES.hostname
       || !sameFormValues(state.add.values, DEFAULT_ADD_VALUES)
@@ -1110,20 +1192,27 @@ export const mountHostnamesPanel = (
       || state.verify.observed_token_hash !== verifyBaseline.observed_token_hash
       || state.verify.cert_matches_hostname !== verifyBaseline.cert_matches_hostname
     ))
+    || (state.program.hostname !== null && programBaseline !== null && (
+      state.program.values.opens !== programBaseline.opens
+      // What was typed for a program is no change while Recued is chosen.
+      || (state.program.values.opens === 'program' && state.program.values.port !== programBaseline.port)
+    ))
   );
+  const confirmDiscard = (prompt: string): boolean => {
+    const view = doc.defaultView;
+    return opts.confirmDiscard !== undefined ? opts.confirmDiscard(prompt)
+      : typeof view?.confirm === 'function' ? view.confirm(prompt) : true;
+  };
   const canSwitchEditor = (): boolean => {
     if (disposed || editorBusy()) return false;
-    if (!hasUnsavedChanges()) return true;
-    const prompt = 'Discard the unsaved hostname changes?';
-    const view = doc.defaultView;
-    const proceed = opts.confirmDiscard !== undefined ? opts.confirmDiscard(prompt)
-      : typeof view?.confirm === 'function' ? view.confirm(prompt) : true;
-    return proceed && !disposed && !editorBusy();
+    if (!hasNameDraft()) return true;
+    return confirmDiscard('Discard the unsaved hostname changes?') && !disposed && !editorBusy();
   };
   const formSaving = (attr: string): boolean =>
     attr === HOSTNAMES_ADD_FIELD_ATTR ? state.add.saving
       : attr === HOSTNAMES_UPDATE_FIELD_ATTR ? state.update.saving
-        : attr === HOSTNAMES_VERIFY_FIELD_ATTR && state.verify.saving;
+        : attr === HOSTNAMES_PROGRAM_FIELD_ATTR ? state.program.saving
+          : attr === HOSTNAMES_VERIFY_FIELD_ATTR && state.verify.saving;
 
   const wrapper = doc.createElement('div');
   wrapper.setAttribute(HOSTNAMES_PANEL_ATTR, '');
@@ -1139,7 +1228,7 @@ export const mountHostnamesPanel = (
     onChange: () => void,
   ): void => {
     const tracksFocus = attr === HOSTNAMES_ADD_FIELD_ATTR || attr === HOSTNAMES_UPDATE_FIELD_ATTR
-      || attr === HOSTNAMES_VERIFY_FIELD_ATTR;
+      || attr === HOSTNAMES_VERIFY_FIELD_ATTR || attr === HOSTNAMES_PROGRAM_FIELD_ATTR;
     const key = `${attr}:${field}`;
     control.disabled = formSaving(attr);
     if (tracksFocus) editorControls.set(key, control);
@@ -1166,6 +1255,10 @@ export const mountHostnamesPanel = (
   const ddnsHost = doc.createElement('div');
   const addressesHost = doc.createElement('div');
   const localUrlsHost = doc.createElement('div');
+  // A name refresh must not detach a path editor or disturb its selection.
+  const headerHost = doc.createElement('div');
+  const registryHost = doc.createElement('div');
+  headerHost.className = registryHost.className = 'hostnames-group';
   const statusControls = new Map<string, { host: HTMLElement; controls: HTMLElement[]; target: HTMLElement }>();
   let statusFallback: HTMLElement | null = null;
   const statusOwner = (host?: HTMLElement): string | undefined => [...statusControls]
@@ -1173,7 +1266,14 @@ export const mountHostnamesPanel = (
   const restoreStatusFocus = (owner: string | undefined): void => {
     if (owner === undefined || disposed) return;
     const target = statusControls.get(owner)?.target ?? statusFallback;
-    if ((target as HTMLInputElement | null)?.disabled !== true) target?.focus?.({ preventScroll: true });
+    if (!target || (target as HTMLInputElement).disabled) return;
+    target.focus?.({ preventScroll: true });
+    // A repaired address moves out of the warning area. Keep the control
+    // in view only when the user was still working in this status region.
+    if (statusControls.get(owner)?.host === addressesHost || owner === 'impact') {
+      const confirmation = target.closest?.<HTMLElement>(`[${HOSTNAMES_ADDRESS_CONFIRM_ATTR}]`);
+      scrollSettingsTarget(confirmation ?? target, 'nearest');
+    }
   };
   const rememberStatus = (key: string, host: HTMLElement, controls: HTMLElement[], target: HTMLElement): void => {
     statusControls.set(key, { host, controls, target });
@@ -1197,13 +1297,14 @@ export const mountHostnamesPanel = (
     host.hidden = host.firstChild === null;
     restoreStatusFocus(owner);
   };
-  const keptWarnings: Array<{ host: HTMLElement; hostname: string; action: 'Removing it' | 'Switching it off' }> = [];
+  const usageLabels = new Map<string, HTMLElement>();
+  const keptWarnings: Array<() => void> = [];
 
   // Keep the form snapshot that produced a local error. Unrelated status or
   // roster redraws retain it; edits, reopened editors and server errors replace it.
   let localValidation: {
     attr: string;
-    owner: HostnamesPanelState['add'] | HostnamesPanelState['update'];
+    owner: ValidatedEditor;
     issue: ValidationIssue;
   } | null = null;
   type EditorFeedback = { node: HTMLElement | null; invalidControl: HTMLInputElement | HTMLSelectElement | null };
@@ -1304,7 +1405,10 @@ export const mountHostnamesPanel = (
       onInput(input.value);
       clearEditorFeedback(feedback);
     });
-    if (attr === HOSTNAMES_ADD_FIELD_ATTR || attr === HOSTNAMES_UPDATE_FIELD_ATTR) {
+    const submit = attr === HOSTNAMES_ADD_FIELD_ATTR ? submitAdd
+      : attr === HOSTNAMES_UPDATE_FIELD_ATTR ? submitUpdate
+        : attr === HOSTNAMES_PROGRAM_FIELD_ATTR ? submitProgram : null;
+    if (submit !== null) {
       let composing = false;
       input.addEventListener('compositionstart', () => { composing = true; });
       input.addEventListener('compositionend', () => { composing = false; });
@@ -1320,7 +1424,7 @@ export const mountHostnamesPanel = (
         event.preventDefault();
         // Use the same validation, focus and synchronous write lock as a
         // native activation of the current form's submit button.
-        void (attr === HOSTNAMES_ADD_FIELD_ATTR ? submitAdd(true) : submitUpdate(true));
+        void submit(true);
       });
     }
     return input;
@@ -1627,7 +1731,7 @@ export const mountHostnamesPanel = (
     form.appendChild(grid);
     form.appendChild(enabledLabel);
     form.appendChild(actions);
-    wrapper.appendChild(form);
+    headerHost.appendChild(form);
   };
 
   const renderUpdateForm = (row: HostnameProjection): HTMLElement | null => {
@@ -1758,16 +1862,12 @@ export const mountHostnamesPanel = (
 
     form.appendChild(grid);
     form.appendChild(enabledLabel);
-    form.appendChild(makeKeptWarningHost(row.hostname, 'Switching it off'));
+    form.appendChild(makeKeptWarningHost(row.hostname, 'Switching it off', enabled));
     form.appendChild(actions);
     return form;
   };
 
-  // R26.4 Delta 4 — append the at-a-glance cert-expiry chip when the row
-  // carries a cert. `none` severity renders nothing (the meta row already
-  // shows "Cert expiry: none"); `warning` / `expired` get a ⚠ glyph + the
-  // amber / danger color so the operator spots a lapsing cert without
-  // opening the detail. The precise ISO date stays in the meta row.
+  // The precise date and fingerprint are available in Details.
   const renderCertExpiryChip = (parent: HTMLElement, expires_at: number | undefined): void => {
     const display = formatCertExpiry(expires_at, now());
     if (display.severity === 'none') return;
@@ -1803,7 +1903,7 @@ export const mountHostnamesPanel = (
         //   how a warning gets ignored the next time it is right.
         ? '⚠ Delegation unchecked'
         : urgency === 'incident'
-          ? '⛔ Delegation broken — renewal will fail'
+          ? 'Delegation broken — renewal will fail'
           : '⚠ Delegation broken';
     parent.appendChild(chip);
   };
@@ -1860,6 +1960,9 @@ export const mountHostnamesPanel = (
       meta.className = 'hostnames-row-meta';
       renderMeta(meta, 'Name id', detail.hostname_id, true);
       renderMeta(meta, 'Hostname', detail.hostname);
+      renderMeta(meta, 'What opens there', detail.program_port === undefined
+        ? 'Recued'
+        : `The program on port ${String(detail.program_port)}`);
       renderMeta(meta, 'Where the certificate comes from', CERT_SOURCE_LABELS[detail.cert_source]);
       renderMeta(meta, 'Ownership', OWNERSHIP_LABELS[detail.ownership_status]);
       renderMeta(meta, 'How the certificate is served', formatTlsTopology(detail.tls_topology));
@@ -1908,9 +2011,10 @@ export const mountHostnamesPanel = (
         (entry.source === 'owner' || entry.source === 'first_use') && entry.hostname === hostname)
       .map((entry) => entry.use);
 
+  type EndsItsUse = 'Removing it' | 'Switching it off' | 'Opening another program there';
   const renderKeptWarning = (
     hostname: string,
-    action: 'Removing it' | 'Switching it off',
+    action: EndsItsUse,
   ): HTMLParagraphElement | null => {
     const uses = keptUsesFor(hostname);
     if (uses.length === 0) return null;
@@ -1923,23 +2027,60 @@ export const mountHostnamesPanel = (
     return p;
   };
 
-  const updateKeptWarnings = (): void => {
-    for (const { host, hostname, action } of keptWarnings) {
-      renderStatus(host, (target) => {
-        const warning = renderKeptWarning(hostname, action);
-        if (warning !== null) target.appendChild(warning);
+  const renderAddressCheck = (host: HTMLElement, fallback: HTMLElement, local: boolean): void => {
+    const key = local ? 'impact' : 'addresses';
+    const owner = local ? host : addressesHost;
+    if (addressCheck === 'failed') {
+      const message = local
+        ? 'Could not check which services use this name. Switching it off, removing it or opening another program there could stop links or webhooks.'
+        : (state.addresses.error ?? 'Could not check addresses.')
+          + (state.addresses.response ? ' The addresses shown may be out of date.' : '');
+      const warning = renderError(message, local ? 'data-recued-hostnames-impact-error' : HOSTNAMES_ADDRESS_ERROR_ATTR);
+      const retry = makeButton('Retry', 'refresh', 'data-recued-hostnames-address-retry', 'secondary', () => {
+        if (statusControls.get(key)?.target === retry) void loadAddresses();
       });
+      host.appendChild(warning);
+      host.appendChild(retry);
+      rememberStatus(key, owner, [retry], retry);
+    } else if (addressCheck === 'pending' && (local || !state.addresses.saving)) {
+      const progress = statusProgress('data-recued-hostnames-address-check',
+        local ? 'Checking which services use this name…' : 'Checking addresses…');
+      host.appendChild(progress);
+      rememberStatus(key, owner, [progress], progress);
+    } else {
+      rememberStatus(key, owner, fallback.hasAttribute(HOSTNAMES_KEPT_WARNING_ATTR) ? [fallback] : [], fallback);
     }
   };
 
-  const makeKeptWarningHost = (hostname: string, action: 'Removing it' | 'Switching it off'): HTMLElement => {
+  const makeKeptWarningHost = (
+    hostname: string, action: EndsItsUse, fallback: HTMLElement,
+  ): HTMLElement => {
     const host = doc.createElement('div');
-    keptWarnings.push({ host, hostname, action });
-    renderStatus(host, (target) => {
+    const refresh = () => renderStatus(host, target => {
       const warning = renderKeptWarning(hostname, action);
-      if (warning !== null) target.appendChild(warning);
+      if (warning !== null) {
+        warning.setAttribute('tabindex', '-1');
+        target.appendChild(warning);
+      }
+      renderAddressCheck(target, warning ?? fallback, true);
     });
+    keptWarnings.push(refresh);
+    refresh();
     return host;
+  };
+
+  const updateUsageLabel = (label: HTMLElement, hostname: string): void => {
+    const uses = keptUsesFor(hostname);
+    label.hidden = uses.length === 0;
+    label.textContent = uses.length === 0 ? '' : `Kept for ${joinWithAnd(uses.map(use => ADDRESS_USE_LABELS[use]))}`;
+  };
+
+  const updateAddressViews = (): void => {
+    renderStatus(addressesHost, renderAddresses);
+    const reception = state.addresses.response?.uses.find(entry => entry.use === 'reception');
+    paths?.setAddress(addressCheck === 'ready' ? reception?.base_url ?? null : null);
+    for (const refresh of keptWarnings) refresh();
+    for (const [hostname, label] of usageLabels) updateUsageLabel(label, hostname);
   };
 
   const renderRemoveConfirm = (row: HostnameProjection): HTMLElement | null => {
@@ -1949,7 +2090,10 @@ export const mountHostnamesPanel = (
     panel.setAttribute(HOSTNAMES_REMOVE_CONFIRM_PANEL_ATTR, row.hostname);
 
     if (state.remove.error !== null) panel.appendChild(renderError(state.remove.error));
-    panel.appendChild(makeKeptWarningHost(row.hostname, 'Removing it'));
+    const cancel = makeButton('Cancel', 'close', HOSTNAMES_REMOVE_CANCEL_BTN_ATTR, 'secondary', () => {
+      handle.cancelRemove();
+    }, state.remove.saving);
+    panel.appendChild(makeKeptWarningHost(row.hostname, 'Removing it', cancel));
     const p = doc.createElement('p');
     p.className = 'hostnames-muted';
     p.textContent = `Remove ${row.hostname} from your list of names?`;
@@ -1957,11 +2101,7 @@ export const mountHostnamesPanel = (
 
     const actions = doc.createElement('div');
     actions.className = 'hostnames-actions';
-    actions.appendChild(
-      makeButton('Cancel', 'close', HOSTNAMES_REMOVE_CANCEL_BTN_ATTR, 'secondary', () => {
-        handle.cancelRemove();
-      }, state.remove.saving),
-    );
+    actions.appendChild(cancel);
     actions.appendChild(
       makeButton(
         state.remove.saving ? 'Removing...' : 'Confirm remove',
@@ -2106,13 +2246,106 @@ export const mountHostnamesPanel = (
     return form;
   };
 
+  /** D-425 § 5 — Recued, or another program on the computer it runs on. */
+  const renderProgramForm = (row: HostnameProjection): HTMLElement | null => {
+    if (state.program.hostname !== row.hostname) return null;
+    const { values, cutsOff, saving, saved, error } = state.program;
+    const paragraph = (text: string, className = 'hostnames-muted'): HTMLParagraphElement => {
+      const p = doc.createElement('p');
+      p.className = className;
+      p.textContent = text;
+      return p;
+    };
+    const form = doc.createElement('div');
+    form.className = 'hostnames-form';
+    form.setAttribute(HOSTNAMES_PROGRAM_FORM_ATTR, row.hostname);
+    const title = doc.createElement('h4');
+    title.className = 'hostnames-form-title';
+    title.textContent = `What opens at ${row.hostname}`;
+    form.appendChild(title);
+    mountEditorFeedback(form, HOSTNAMES_PROGRAM_FIELD_ATTR, error === null ? null : renderError(error));
+
+    const choices = doc.createElement('div');
+    choices.setAttribute('role', 'radiogroup');
+    choices.setAttribute('aria-label', title.textContent);
+    const choose = (opens: ProgramValues['opens'], label: string): HTMLInputElement => {
+      const radio = doc.createElement('input');
+      radio.type = 'radio';
+      radio.name = `${validationMessageId}-program`;
+      radio.checked = values.opens === opens;
+      radio.setAttribute(HOSTNAMES_PROGRAM_FIELD_ATTR, opens);
+      bindChoiceChange(radio, HOSTNAMES_PROGRAM_FIELD_ATTR, opens, () => { handle.setProgramField('opens', opens); });
+      const wrap = doc.createElement('label');
+      wrap.className = 'hostnames-checkbox-label';
+      wrap.appendChild(radio);
+      const text = doc.createElement('span');
+      text.textContent = label;
+      wrap.appendChild(text);
+      choices.appendChild(wrap);
+      return radio;
+    };
+    choose('recued', 'Recued');
+    const other = choose('program', 'Another program on the computer Recued runs on');
+    form.appendChild(choices);
+
+    if (cutsOff !== false) {
+      other.disabled = true;
+      if (cutsOff) {
+        const blocked = paragraph(
+          'Another program there could cut this browser off. It may be reaching your server through '
+          + `${row.hostname}. Switch to another address with Change address, under Settings, then Servers. `
+          + 'After that you can change this.',
+        );
+        blocked.setAttribute(HOSTNAMES_PROGRAM_BLOCKED_ATTR, '');
+        form.appendChild(blocked);
+      }
+    }
+
+    if (values.opens === 'program') {
+      const input = makeInput('port', values.port, (port) => {
+        state = { ...state, program: { ...state.program, error: null, values: { ...state.program.values, port } } };
+      }, HOSTNAMES_PROGRAM_FIELD_ATTR, true);
+      input.setAttribute('inputmode', 'numeric');
+      form.appendChild(makeField(PROGRAM_PORT_LABEL, input));
+      form.appendChild(paragraph(PROGRAM_PORT_HINT));
+      form.appendChild(paragraph(
+        `Everyone who visits ${row.hostname} gets that program, and Recued asks nobody to sign in there. `
+        + 'If the program lets people on its own computer in without a password, it lets everyone in.',
+        '',
+      ));
+      if (row.program_port === undefined) {
+        form.appendChild(paragraph('Phones and browsers that reach Recued at this name no longer will.'));
+        form.appendChild(makeKeptWarningHost(row.hostname, 'Opening another program there', input));
+      }
+    }
+
+    const actions = doc.createElement('div');
+    actions.className = 'hostnames-actions';
+    actions.appendChild(
+      makeButton(saved ? 'Close' : 'Cancel', 'close', HOSTNAMES_PROGRAM_CANCEL_BTN_ATTR, 'secondary', () => {
+        handle.cancelProgram();
+      }, saving),
+    );
+    actions.appendChild(
+      makeEditorSubmitButton(
+        saving ? 'Saving...' : 'Save changes',
+        HOSTNAMES_PROGRAM_SUBMIT_BTN_ATTR,
+        HOSTNAMES_PROGRAM_FIELD_ATTR,
+        submitProgram,
+        saving,
+      ),
+    );
+    form.appendChild(actions);
+    return form;
+  };
+
   const renderRows = (): void => {
     if (state.loading) {
       const p = doc.createElement('p');
       p.className = 'hostnames-muted';
       p.setAttribute(HOSTNAMES_PANEL_STATUS_ATTR, '');
       p.textContent = 'Loading your names…';
-      wrapper.appendChild(p);
+      registryHost.appendChild(p);
       return;
     }
     if (state.hostnames.length === 0) {
@@ -2121,7 +2354,7 @@ export const mountHostnamesPanel = (
       p.className = 'hostnames-muted';
       p.setAttribute(HOSTNAMES_PANEL_EMPTY_ATTR, '');
       p.textContent = 'You have not added any names yet.';
-      wrapper.appendChild(p);
+      registryHost.appendChild(p);
       return;
     }
 
@@ -2157,21 +2390,24 @@ export const mountHostnamesPanel = (
       renderCertExpiryChip(main, row.cert_expires_at);
       renderDelegationChip(main, row);
 
-      const meta = doc.createElement('div');
-      meta.className = 'hostnames-row-meta';
-      renderMeta(meta, 'Where the certificate comes from', CERT_SOURCE_LABELS[row.cert_source]);
-      renderMeta(meta, 'How the certificate is served', formatTlsTopology(row.tls_topology));
-      renderMeta(meta, 'Ports', row.listener_ports.join(', ') || 'none');
-      renderMeta(meta, 'Enabled', row.enabled ? 'yes' : 'no');
-      renderMeta(meta, 'Recued keeps the address up to date', row.ddns_managed ? 'yes' : 'no');
-      renderMeta(meta, 'How you prove you own it', row.verification_method
-        ? VERIFICATION_METHOD_LABELS[row.verification_method]
-        : 'none');
-      renderMeta(meta, 'Certificate fingerprint', shortFingerprint(row.cert_fingerprint), true);
-      renderMeta(meta, 'Certificate runs out', formatDate(row.cert_expires_at));
-
       item.appendChild(main);
-      item.appendChild(meta);
+      const summary = doc.createElement('div');
+      summary.className = 'hostnames-row-summary';
+      const info = doc.createElement('span');
+      info.textContent = [
+        row.enabled ? '' : 'Disabled',
+        row.program_port === undefined ? '' : `Opens the program on port ${String(row.program_port)}`,
+        row.cert_source === 'byo_uploaded'
+          ? row.cert_fingerprint ? 'Uploaded certificate' : 'Certificate required'
+          : CERT_SOURCE_LABELS[row.cert_source],
+        row.listener_ports.length === 0 ? 'No ports' : `Port${row.listener_ports.length > 1 ? 's' : ''} ${row.listener_ports.join(', ')}`,
+      ].filter(Boolean).join(' · ');
+      summary.appendChild(info);
+      const usage = doc.createElement('strong');
+      usageLabels.set(row.hostname, usage);
+      updateUsageLabel(usage, row.hostname);
+      summary.appendChild(usage);
+      item.appendChild(summary);
 
       // A `byo_uploaded` row with no certificate installed is a DEAD ROW: the
       // SNI dispatcher fails its handshake `tls_domain_unknown`, and the one
@@ -2190,6 +2426,8 @@ export const mountHostnamesPanel = (
 
       const actions = doc.createElement('div');
       actions.className = 'hostnames-actions';
+      actions.setAttribute('role', 'group');
+      actions.setAttribute('aria-label', row.hostname);
       actions.appendChild(
         makeButton(
           'Details',
@@ -2214,6 +2452,20 @@ export const mountHostnamesPanel = (
           editorBusy(),
         ),
       );
+      if (opts.program !== undefined) {
+        actions.appendChild(
+          makeButton(
+            'What opens here',
+            'link',
+            HOSTNAMES_PROGRAM_OPEN_BTN_ATTR,
+            'secondary',
+            () => {
+              handle.openProgram(row.hostname);
+            },
+            editorBusy(),
+          ),
+        );
+      }
       if (row.cert_source !== 'recued_acme') {
         actions.appendChild(
           makeButton(
@@ -2250,9 +2502,11 @@ export const mountHostnamesPanel = (
       if (removeConfirm !== null) item.appendChild(removeConfirm);
       const verifyForm = renderVerifyForm(row);
       if (verifyForm !== null) item.appendChild(verifyForm);
+      const programForm = renderProgramForm(row);
+      if (programForm !== null) item.appendChild(programForm);
       list.appendChild(item);
     }
-    wrapper.appendChild(list);
+    registryHost.appendChild(list);
   };
 
   // R27 delta-B — flip the Pro DDNS publish state (pause/resume). Cloud-first
@@ -2391,32 +2645,86 @@ export const mountHostnamesPanel = (
     target.appendChild(section);
   };
 
+  const makeLink = (destination: HostnameDestination): HTMLAnchorElement => {
+    const link = doc.createElement('a');
+    link.className = 'hostnames-link';
+    link.setAttribute('href', destination.href);
+    link.textContent = destination.label;
+    link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (disposed || !wrapper.contains(link) || destination.reveal()) event.preventDefault();
+    });
+    return link;
+  };
+
+  const makeCertificateNotice = (): HTMLElement | null => {
+    const time = now();
+    const urgent = state.hostnames
+      .map(row => ({ row, expiry: formatCertExpiry(row.cert_expires_at, time) }))
+      .filter(({ expiry }) => expiry.severity === 'expired' || expiry.severity === 'warning')
+      .sort((a, b) => a.row.cert_expires_at! - b.row.cert_expires_at!);
+    const first = urgent[0];
+    if (!first) return null;
+    const notice = doc.createElement('div');
+    notice.className = 'hostnames-expiry-notice';
+    notice.setAttribute('data-recued-hostnames-expiry', first.expiry.severity);
+    const title = doc.createElement('strong');
+    title.textContent = first.expiry.severity === 'expired' ? 'Certificate expired' : `Certificate ${first.expiry.text}`;
+    notice.appendChild(title);
+    const name = doc.createElement('span');
+    name.textContent = first.row.hostname;
+    notice.appendChild(name);
+    if (urgent.length > 1) {
+      const more = doc.createElement('details');
+      const summary = doc.createElement('summary');
+      summary.textContent = `${urgent.length - 1} more to review`;
+      more.appendChild(summary);
+      for (const { row, expiry } of urgent.slice(1)) {
+        const line = doc.createElement('p');
+        line.textContent = `${row.hostname} · ${expiry.text}`;
+        more.appendChild(line);
+      }
+      notice.appendChild(more);
+    }
+    if (opts.certificates) notice.appendChild(makeLink(opts.certificates));
+    return notice;
+  };
+
+  // Keep the disclosure open across independent address refreshes.
+  let certificateNotice: HTMLElement | null = null;
+  const appendCertificateNotice = (target: HTMLElement): void => {
+    if (!certificateNotice) return;
+    target.appendChild(certificateNotice);
+    for (const tag of ['summary', 'a']) {
+      const control = certificateNotice.querySelector?.<HTMLElement>(tag);
+      if (control) rememberStatus(`expiry:${tag}`, addressesHost, [control], control);
+    }
+  };
+
   const renderAddresses = (target: HTMLElement): void => {
+    if (addressCheck === 'unsupported') {
+      appendCertificateNotice(target);
+      return;
+    }
     const response = state.addresses.response;
-    if (opts.runAddressUses === undefined) return;
-    if (response === null && state.addresses.error === null) return;
     const section = doc.createElement('div');
     section.className = 'hostnames-addresses';
     section.setAttribute(HOSTNAMES_ADDRESSES_ATTR, '');
-
-    const title = doc.createElement('h3');
+    const title = doc.createElement('h4');
     title.className = 'hostnames-local-urls-title';
+    title.setAttribute('tabindex', '-1');
     title.textContent = 'Addresses you hand out';
     section.appendChild(title);
-
-    const intro = doc.createElement('p');
-    intro.className = 'hostnames-muted';
-    intro.textContent =
-      'Some addresses are kept by someone else. A vendor stores your webhook address, a '
-      + 'Reception link gets printed, a customer keeps the address they are given. Each one '
-      + 'stays the same until you change it here.';
-    section.appendChild(intro);
-
-    if (state.addresses.error !== null) {
-      const err = renderError(state.addresses.error);
-      err.setAttribute(HOSTNAMES_ADDRESS_ERROR_ATTR, '');
-      section.appendChild(err);
+    renderAddressCheck(section, title, false);
+    if (addressCheck !== 'failed' && state.addresses.error !== null) {
+      section.appendChild(renderError(state.addresses.error, HOSTNAMES_ADDRESS_ERROR_ATTR));
     }
+    const attention = doc.createElement('div');
+    attention.className = 'hostnames-attention';
+    section.appendChild(attention);
+    const regular = doc.createElement('div');
+    regular.className = 'hostnames-address-grid';
+    section.appendChild(regular);
 
     if (response !== null) {
       for (const use of HOSTNAME_ADDRESS_USES) {
@@ -2424,6 +2732,7 @@ export const mountHostnamesPanel = (
         if (entry === undefined) continue;
         const row = doc.createElement('div');
         row.className = 'hostnames-address-row';
+        row.setAttribute('data-recued-hostnames-address-use', use);
 
         const select = doc.createElement('select');
         select.className = 'hostnames-select';
@@ -2435,7 +2744,7 @@ export const mountHostnamesPanel = (
           option.disabled = disabled;
           select.appendChild(option);
         };
-        addOption('', 'Automatic');
+        addOption('', entry.source === 'configured' ? 'Set by server' : 'Automatic');
         for (const choice of response.choices) addOption(choice.hostname, choice.base_url);
         const kept = entry.source === 'owner' || entry.source === 'first_use'
           ? entry.hostname ?? ''
@@ -2451,6 +2760,7 @@ export const mountHostnamesPanel = (
           || state.addresses.saving !== null
           || state.addresses.confirm !== null;
         select.addEventListener('change', () => {
+          if (select.disabled || statusControls.get(`address:${use}`)?.target !== select) return;
           void handle.setAddressUse(use, select.value === '' ? null : select.value);
         });
         // A grid row, not `makeField`: the label and the select sit in their
@@ -2458,7 +2768,7 @@ export const mountHostnamesPanel = (
         select.setAttribute('aria-label', ADDRESS_USE_LABELS[use]);
         const label = doc.createElement('span');
         label.className = 'hostnames-field-label';
-        label.textContent = ADDRESS_USE_LABELS[use];
+        label.textContent = entry.hostname_unusable ? `${ADDRESS_USE_LABELS[use]} stopped` : ADDRESS_USE_LABELS[use];
         row.appendChild(label);
         row.appendChild(select);
         label.setAttribute('tabindex', '-1');
@@ -2474,9 +2784,11 @@ export const mountHostnamesPanel = (
         const line = doc.createElement('p');
         line.className = status.problem ? 'hostnames-address-problem' : 'hostnames-muted';
         line.setAttribute(HOSTNAMES_ADDRESS_STATUS_ATTR, use);
+        line.id = `${validationMessageId}-${use}`;
+        select.setAttribute('aria-describedby', line.id);
         line.textContent = status.text;
         row.appendChild(line);
-        section.appendChild(row);
+        (entry.hostname_unusable ? attention : regular).appendChild(row);
 
         const pending = state.addresses.confirm;
         if (pending !== null && pending.use === use) {
@@ -2496,18 +2808,18 @@ export const mountHostnamesPanel = (
           const actions = doc.createElement('div');
           actions.className = 'hostnames-actions';
           const cancel = makeButton('Cancel', 'close', HOSTNAMES_ADDRESS_CANCEL_BTN_ATTR, 'secondary', () => {
-            handle.cancelAddressUse();
+            if (state.addresses.confirm === pending) handle.cancelAddressUse();
           });
           actions.appendChild(cancel);
           const confirm = makeButton('Change the address', 'save', HOSTNAMES_ADDRESS_CONFIRM_BTN_ATTR, 'danger', () => {
-            void handle.confirmAddressUse();
+            if (state.addresses.confirm === pending) void handle.confirmAddressUse();
           });
           actions.appendChild(confirm);
           panel.appendChild(actions);
           rememberStatus(`address:${use}`, target, [select], cancel);
           rememberStatus(`cancel:${use}`, target, [cancel], cancel);
           rememberStatus(`confirm:${use}`, target, [confirm], confirm);
-          section.appendChild(panel);
+          row.appendChild(panel);
         }
       }
 
@@ -2516,8 +2828,7 @@ export const mountHostnamesPanel = (
       links.className = 'hostnames-muted';
       links.setAttribute(HOSTNAMES_ADDRESS_LINKS_ATTR, '');
       links.textContent =
-        'Links in notices and emails are opened soon after they are sent, so they are not kept. '
-        + 'They use whichever address answers best at the time. '
+        'Links in notices and emails use the best available address when sent. '
         + (app === null && answers === null
           ? 'No address works for them right now.'
           : app === answers
@@ -2525,6 +2836,7 @@ export const mountHostnamesPanel = (
             : `Right now that is ${app ?? 'none'} for links into the app, and ${answers ?? 'none'} for answer links.`);
       section.appendChild(links);
     }
+    appendCertificateNotice(attention);
     target.appendChild(section);
   };
 
@@ -2535,7 +2847,10 @@ export const mountHostnamesPanel = (
     editorControls.clear();
     editorFeedback.clear();
     keptWarnings.length = 0;
-    clearChildren(wrapper);
+    usageLabels.clear();
+    statusControls.clear();
+    clearChildren(headerHost);
+    clearChildren(registryHost);
 
     const header = doc.createElement('div');
     header.className = 'hostnames-panel-header';
@@ -2548,71 +2863,93 @@ export const mountHostnamesPanel = (
     header.appendChild(
       makeButton('Add hostname', 'link', HOSTNAMES_ADD_OPEN_BTN_ATTR, 'primary', () => {
         handle.openAdd();
+        wrapper.querySelector?.<HTMLElement>(`[${HOSTNAMES_ADD_FIELD_ATTR}="hostname"]`)?.focus?.();
       }, state.add.open || editorBusy()),
     );
-    wrapper.appendChild(header);
+    headerHost.appendChild(header);
 
-    if (state.error !== null) wrapper.appendChild(renderError(state.error));
-    wrapper.appendChild(ddnsHost);
-    renderStatus(ddnsHost, renderProDdns);
+    if (state.error !== null) headerHost.appendChild(renderError(state.error));
     renderAddForm();
-    renderRows();
-    wrapper.appendChild(addressesHost);
+    certificateNotice = makeCertificateNotice();
     renderStatus(addressesHost, renderAddresses);
-    wrapper.appendChild(localUrlsHost);
+
+    const registry = doc.createElement('div');
+    registry.className = 'hostnames-registry-header';
+    const heading = doc.createElement('h4');
+    heading.className = 'hostnames-local-urls-title';
+    heading.textContent = 'Your hostnames';
+    registry.appendChild(heading);
+    if (!certificateNotice && opts.certificates) registry.appendChild(makeLink(opts.certificates));
+    if (opts.customDomains) registry.appendChild(makeLink(opts.customDomains));
+    registryHost.appendChild(registry);
+    renderRows();
+    renderStatus(ddnsHost, renderProDdns);
     renderStatus(localUrlsHost, renderLocalUrls);
     applyValidationAssociation();
     restoreStatusFocus(owner);
   };
 
-  /** Read the addresses handed out. `gen` ties a refresh's read to that
-   *  refresh; a read after a hostname change has none. */
-  const loadAddresses = async (gen?: number): Promise<void> => {
-    if (opts.runAddressUses === undefined) return;
-    const stale = (): boolean => disposed || (gen !== undefined && gen !== loadGeneration);
+  const loadAddresses = async (saveError: string | null = null): Promise<void> => {
+    if (disposed || !opts.runAddressUses) return;
+    if (state.addresses.saving !== null) {
+      // A hostname mutation also finished. Read again after the pick so an
+      // intermediate server view can never displace the saved address.
+      refreshAfterSave = true;
+      return;
+    }
+    const ticket = ++addressGeneration;
+    addressCheck = 'pending';
+    state = { ...state, addresses: { ...state.addresses, error: saveError } };
+    updateAddressViews();
     try {
       const response = await opts.runAddressUses();
-      if (stale()) return;
-      state = { ...state, addresses: { ...state.addresses, response, error: null } };
+      if (disposed || ticket !== addressGeneration) return;
+      addressCheck = 'ready';
+      state = { ...state, addresses: { ...state.addresses, response } };
     } catch (err) {
-      if (stale()) return;
-      // A server from before this block has no such call: leave the section
-      // out, as for the other optional sections. Any other failure is shown.
-      state = {
-        ...state,
-        addresses: classifyRpcError(err).code === 'unknown_method'
-          ? { ...state.addresses, response: null, error: null }
-          : { ...state.addresses, error: errMessage(err) },
-      };
+      if (disposed || ticket !== addressGeneration) return;
+      // Servers predating the optional method have no address section.
+      const unsupported = classifyRpcError(err).code === 'unknown_method' && !state.addresses.response;
+      addressCheck = unsupported ? 'unsupported' : 'failed';
+      const error = unsupported ? null : [saveError, errMessage(err)].filter(Boolean).join(' ');
+      state = { ...state, addresses: { ...state.addresses, error } };
     }
-    renderStatus(addressesHost, renderAddresses);
-    updateKeptWarnings();
+    updateAddressViews();
   };
 
   const saveAddressUse = async (
     use: HostnameAddressUse,
     hostname: string | null,
   ): Promise<void> => {
-    if (disposed || opts.runSetAddressUse === undefined) return;
+    if (disposed || !opts.runSetAddressUse || state.addresses.saving !== null) return;
+    ++addressGeneration;
+    const needsCheck = addressCheck !== 'ready';
+    addressCheck = 'pending';
     state = {
       ...state,
       addresses: { ...state.addresses, saving: use, confirm: null, error: null },
     };
-    renderStatus(addressesHost, renderAddresses);
-    updateKeptWarnings();
+    updateAddressViews();
     try {
       const response = await trackWrite(opts.runSetAddressUse({ use, hostname }));
       if (disposed) return;
+      addressCheck = 'ready';
       state = { ...state, addresses: { ...state.addresses, response, saving: null } };
     } catch (err) {
       if (disposed) return;
+      addressCheck = needsCheck ? 'failed' : 'ready';
       state = {
         ...state,
         addresses: { ...state.addresses, saving: null, error: errMessage(err) },
       };
     }
-    renderStatus(addressesHost, renderAddresses);
-    updateKeptWarnings();
+    if (refreshAfterSave) {
+      // Refresh the available choices without erasing a refused pick.
+      refreshAfterSave = false;
+      void loadAddresses(state.addresses.error);
+    } else {
+      updateAddressViews();
+    }
   };
 
   const setAddressUse = async (
@@ -2620,8 +2957,10 @@ export const mountHostnamesPanel = (
     hostname: string | null,
   ): Promise<void> => {
     const response = state.addresses.response;
-    if (disposed || response === null || state.addresses.saving !== null) return;
-    const current = response.uses.find((entry) => entry.use === use)?.base_url ?? null;
+    if (disposed || !opts.runSetAddressUse || !response || state.addresses.saving || state.addresses.confirm) return;
+    const entry = response.uses.find(candidate => candidate.use === use);
+    if (!entry || entry.source === 'configured') return;
+    const current = entry.base_url;
     if (
       use === 'webhooks'
       && response.registered_webhooks > 0
@@ -2711,18 +3050,21 @@ export const mountHostnamesPanel = (
       }
       renderStatus(ddnsHost, renderProDdns);
     })();
-    const addressesLoad = loadAddresses(gen);
-    pendingLoad = Promise.all([listLoad, localUrlsLoad, ddnsLoad, addressesLoad])
+    const addressesLoad = loadAddresses();
+    pendingLoad = Promise.all([listLoad, localUrlsLoad, ddnsLoad, addressesLoad, paths?.refresh()])
       .then(() => undefined);
     return pendingLoad;
   };
 
   type ValidationIssue = {
     message: string;
-    field: 'hostname' | 'verification_token_hash' | 'method' | 'listener_ports' | null;
+    field: 'hostname' | 'verification_token_hash' | 'method' | 'listener_ports' | 'port' | null;
   };
-  const validationOwner = (attr: string): HostnamesPanelState['add'] | HostnamesPanelState['update'] | null =>
-    attr === HOSTNAMES_ADD_FIELD_ATTR ? state.add : attr === HOSTNAMES_UPDATE_FIELD_ATTR ? state.update : null;
+  type ValidatedEditor = HostnamesPanelState['add' | 'update' | 'program'];
+  const validationOwner = (attr: string): ValidatedEditor | null =>
+    attr === HOSTNAMES_ADD_FIELD_ATTR ? state.add
+      : attr === HOSTNAMES_UPDATE_FIELD_ATTR ? state.update
+        : attr === HOSTNAMES_PROGRAM_FIELD_ATTR ? state.program : null;
   const validationControl = (attr: string, issue: ValidationIssue): HTMLInputElement | HTMLSelectElement | undefined => {
     if (issue.field === null) return undefined;
     const field = issue.field === 'listener_ports' ? portFieldName(HOSTNAME_LISTENER_PORTS[0]!) : issue.field;
@@ -2982,6 +3324,7 @@ export const mountHostnamesPanel = (
       },
       remove: { ...DEFAULT_REMOVE_VALUES },
       verify: { ...DEFAULT_VERIFY_VALUES },
+      program: { ...DEFAULT_PROGRAM },
       detail: {
         hostname,
         loading: true,
@@ -3056,6 +3399,45 @@ export const mountHostnamesPanel = (
     }
     render();
     // A removed name may have been kept for a use, which now says so.
+    void loadAddresses();
+  };
+
+  const submitProgram = async (focusInvalid = false): Promise<void> => {
+    const { hostname, values } = state.program;
+    if (disposed || editorBusy() || hostname === null || opts.program === undefined) return;
+    const port = values.opens === 'recued' ? null : programPort(values.port);
+    if (values.opens === 'program' && port === null) {
+      const message = INVALID_PROGRAM_PORT;
+      state = { ...state, program: { ...state.program, error: message } };
+      renderValidation(HOSTNAMES_PROGRAM_FIELD_ATTR, { message, field: 'port' }, focusInvalid);
+      return;
+    }
+    state = { ...state, program: { ...state.program, saving: true, saved: false, error: null } };
+    render();
+    try {
+      const { hostname: row, public_port } = await trackWrite(opts.program.run({ hostname, port }));
+      if (disposed) return;
+      programBaseline = programValuesFor(row);
+      state = {
+        ...state,
+        hostnames: upsertProjection(state.hostnames, row),
+        // The name is changed either way. What is left to say keeps the form.
+        program: port === null || public_port.failure === undefined
+          ? { ...DEFAULT_PROGRAM }
+          : {
+              ...state.program,
+              values: programBaseline,
+              saving: false,
+              saved: true,
+              error: `Saved, but nobody can visit it yet: ${publicPortProblem(public_port)}`,
+            },
+      };
+    } catch (err) {
+      if (disposed) return;
+      state = { ...state, program: { ...state.program, saving: false, error: programSaveError(err) } };
+    }
+    render();
+    // The name can no longer be handed out, or can be again.
     void loadAddresses();
   };
 
@@ -3191,26 +3573,42 @@ export const mountHostnamesPanel = (
     void loadAddresses();
   };
 
+  const exposure = opts.exposure;
+  const paths = opts.paths && mountHostnamePaths({
+    doc, callers: opts.paths, confirmDiscard, id: validationMessageId,
+    ...(exposure ? { exposureLink: () => makeLink(exposure) } : {}),
+  });
+  wrapper.appendChild(headerHost);
+  wrapper.appendChild(addressesHost);
+  if (paths) wrapper.appendChild(paths.host);
+  wrapper.appendChild(registryHost);
+  wrapper.appendChild(ddnsHost);
+  wrapper.appendChild(localUrlsHost);
+
   const handle: HostnamesPanelMount = {
     getState: () => state,
-    hasUnsavedChanges,
+    hasUnsavedChanges: () => hasNameDraft() || paths?.hasDraft() === true,
     // Verification includes the probe that precedes its write. Inventory and
     // detail reads are independent and do not block leaving.
-    hasInFlightWork: () => !disposed && (pendingWrites > 0 || state.verify.saving),
+    hasInFlightWork: () => !disposed && (pendingWrites > 0 || state.verify.saving || paths?.busy() === true),
+    refreshPaths: () => paths?.refresh() ?? Promise.resolve(),
     refresh: doRefresh,
     whenLoaded: () => pendingLoad,
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      paths?.dispose();
       statusControls.clear();
       statusFallback = null;
       updateBaseline = null;
       verifyBaseline = null;
+      programBaseline = null;
       localValidation = null;
       for (const feedback of editorFeedback.values()) clearValidationAssociation(feedback);
       editorControls.clear();
       editorFeedback.clear();
       keptWarnings.length = 0;
+      usageLabels.clear();
       wrapper.remove();
     },
     openAdd: () => {
@@ -3235,6 +3633,7 @@ export const mountHostnamesPanel = (
         detail: { ...DEFAULT_DETAIL_VALUES },
         remove: { ...DEFAULT_REMOVE_VALUES },
         verify: { ...DEFAULT_VERIFY_VALUES },
+        program: { ...DEFAULT_PROGRAM },
       };
       render();
     },
@@ -3302,6 +3701,7 @@ export const mountHostnamesPanel = (
         detail: { ...DEFAULT_DETAIL_VALUES },
         remove: { ...DEFAULT_REMOVE_VALUES },
         verify: { ...DEFAULT_VERIFY_VALUES },
+        program: { ...DEFAULT_PROGRAM },
       };
       render();
     },
@@ -3365,6 +3765,7 @@ export const mountHostnamesPanel = (
         detail: { ...DEFAULT_DETAIL_VALUES },
         remove: { hostname: row.hostname, saving: false, error: null },
         verify: { ...DEFAULT_VERIFY_VALUES },
+        program: { ...DEFAULT_PROGRAM },
       };
       render();
     },
@@ -3396,6 +3797,7 @@ export const mountHostnamesPanel = (
         detail: { ...DEFAULT_DETAIL_VALUES },
         remove: { ...DEFAULT_REMOVE_VALUES },
         verify: values,
+        program: { ...DEFAULT_PROGRAM },
       };
       render();
     },
@@ -3427,6 +3829,67 @@ export const mountHostnamesPanel = (
       render();
     },
     submitVerify,
+    openProgram: (hostname) => {
+      const { program } = opts;
+      if (disposed || editorBusy() || program === undefined || state.program.hostname === hostname) return;
+      const row = state.hostnames.find((h) => h.hostname === hostname);
+      if (!row || !canSwitchEditor()) return;
+      detailGeneration += 1;
+      updateBaseline = null;
+      verifyBaseline = null;
+      const values = programValuesFor(row);
+      programBaseline = values;
+      const opened: HostnamesPanelState['program'] = {
+        ...DEFAULT_PROGRAM,
+        hostname,
+        values,
+        // By a name that opens another program nobody reaches Recued.
+        cutsOff: row.program_port === undefined ? null : false,
+      };
+      state = {
+        ...state,
+        add: { ...state.add, open: false },
+        update: {
+          hostname: null,
+          saving: false,
+          error: null,
+          values: { ...DEFAULT_UPDATE_VALUES },
+        },
+        detail: { ...DEFAULT_DETAIL_VALUES },
+        remove: { ...DEFAULT_REMOVE_VALUES },
+        verify: { ...DEFAULT_VERIFY_VALUES },
+        program: opened,
+      };
+      render();
+      if (opened.cutsOff === false) return;
+      // What cannot be found out counts as yes.
+      void program.mayCutOff(hostname).catch(() => true).then((cutsOff) => {
+        if (disposed || state.program !== opened) return;
+        state = { ...state, program: { ...opened, cutsOff } };
+        render();
+      });
+    },
+    cancelProgram: () => {
+      if (disposed || state.program.saving) return;
+      programBaseline = null;
+      state = { ...state, program: { ...DEFAULT_PROGRAM } };
+      render();
+    },
+    setProgramField: (field, value) => {
+      if (disposed || state.program.saving || state.program.hostname === null) return;
+      if (value === 'program' && field === 'opens' && state.program.cutsOff !== false) return;
+      state = {
+        ...state,
+        program: {
+          ...state.program,
+          saved: false,
+          error: null,
+          values: { ...state.program.values, [field]: value },
+        },
+      };
+      render();
+    },
+    submitProgram: () => submitProgram(),
     setAddressUse,
     confirmAddressUse: async () => {
       const pending = state.addresses.confirm;

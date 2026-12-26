@@ -35,15 +35,13 @@
  *      a multi-endpoint finish / cancel / unwired navigator falls back to
  *      the endpoints list (`onBack`). Cancel passes no result.
  *
- *  Unlike the authoring section there is no seed / edit-fetch path: the
- *  wizard is a first-run flow that always starts from fresh per-kind
- *  configs (mirroring the modal `openLaunchWizard`, which passes no
- *  `initialConfigs`).
+ *  Routed setup starts the links from fresh configs and loads the
+ *  Reception page with its revision, including the absence of a page.
  *
  *  Design record: internal design notes §9
  *  + Review log R19 / R19.1. */
 
-import type { LaunchWizardStepId } from '@recued/contracts';
+import type { LaunchWizardStepId, ReceptionPageGetResult } from '@recued/contracts';
 
 import { serializeShellRoute } from '../shell/route.js';
 import { buildShareInputForCreate } from './page-host.js';
@@ -65,6 +63,7 @@ export interface ReceptionWizardSectionOptions {
   /** Route content host — the section appends its chrome here + clears it
    *  on dispose. */
   host: HTMLElement;
+  readPage?: () => Promise<ReceptionPageGetResult>;
   /** The SHARED reception page shell — the embedded `mountLaunchWizard`
    *  drives `runLaunchWizard` through it, and the section registers each
    *  created endpoint's share URL via `setEndpointShare`. */
@@ -186,7 +185,7 @@ export const mountReceptionWizardSection = (
     // Exactly one shareable endpoint → land on its detail so the one-shot
     // Share Cards surface immediately. Multiple → the endpoints list shows
     // them all; zero (or no detail nav wired) → the list.
-    if (shareableIds.length === 1 && opts.onNavigateToDetail !== undefined) {
+    if (shareableIds.length === 1 && !result?.recovered?.length && opts.onNavigateToDetail !== undefined) {
       opts.onNavigateToDetail(shareableIds[0]!);
       return;
     }
@@ -196,6 +195,8 @@ export const mountReceptionWizardSection = (
   const mountWizard = opts.mountWizard ?? mountLaunchWizard;
   const wizard: LaunchWizardMount = mountWizard({
     host: wizardHost,
+    readPage: opts.readPage,
+    onOpenEndpoint: opts.onNavigateToDetail,
     shell,
     exposureProfile: opts.exposureProfile,
     now,

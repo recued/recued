@@ -65,7 +65,7 @@ describe('D-341 slice B1 — the trigger a run names', () => {
       .toEqual({ trigger: { kind: 'schedule', schedule_id: 'sch_1' } });
     expect(triggeredRunOf({
       channel: 'reactive', actor: 'system', event_kind: 'mail_fact.parcel', source_recipe: 'r', trigger_id: 'trg_1',
-    } as ExecutionSource)).toEqual({ trigger: { kind: 'event_trigger', trigger_id: 'trg_1' } });
+    } as ExecutionSource)).toEqual({ trigger: { kind: 'event_trigger', trigger_id: 'trg_1' }, event: 'mail_fact.parcel' });
     for (const source of [
       { channel: 'schedule', actor: 'system', schedule_id: 'sch_1', contract_id: 'ct_partner' },
       { channel: 'reactive', actor: 'system', event_kind: 'x', source_recipe: 'r', trigger_id: 'trg_1', contract_id: 'ct_partner' },
@@ -106,9 +106,9 @@ describe('D-341 slice B1b — an armed auto-run names its timer by its dish', ()
       { ...tick, dish_id: '' },
       { channel: 'reactive', actor: 'system', event_kind: 'mail_fact.parcel', source_recipe: 'r', dish_id: 'dsh_1' },
     ]) expect(triggeredRunOf(source as ExecutionSource), JSON.stringify(source)).toBeUndefined();
-    // An event trigger's run that carried a dish is still its trigger's.
+    // An event trigger's run that carried a dish is still its trigger's, with its event (D-416).
     expect(triggeredRunOf({ ...tick, event_kind: 'x', trigger_id: 'trg_1', dish_id: 'dsh_1' } as ExecutionSource))
-      .toEqual({ trigger: { kind: 'event_trigger', trigger_id: 'trg_1' } });
+      .toEqual({ trigger: { kind: 'event_trigger', trigger_id: 'trg_1' }, event: 'x' });
   });
 
   it('a grant, a page and an offer name it by its dish; its words say it runs on its own', () => {

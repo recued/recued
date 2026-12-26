@@ -136,6 +136,11 @@ describe('M5 S3.1 — isLiveWarehouseEmpty (not-enrolled restore guard)', () => 
       'ingredient_draft',
       'bundle',
       'enrichment_trust',
+      // D-419 — the owner's goals: what each is measured by, its readings and its trail.
+      'goals',
+      'goal_readings',
+      'goal_entries',
+      'goal_runs',
     ]) {
       expect(RESTORE_GUARD_NON_USER_TABLES.has(userTable)).toBe(false);
     }

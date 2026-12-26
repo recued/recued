@@ -1,31 +1,17 @@
-import type { CalendarEventCreateRequest, CalendarEventWeeklyRepeat } from './calendar-event-rpc.js';
+import type { CalendarEventCreateRequest } from './calendar-event-rpc.js';
+import { calendarEventDay, calendarRepeatDays, calendarRepeatFirstDay, type CalendarEventRepeat } from './calendar-repeat.js';
 import { calendarWallClockCandidates, calendarWallClockValue } from './calendar-wall-clock.js';
+import { normalizeAllDaySpan } from './calendar-days.js';
 import { calendarDayMs, DAY_MS } from './due-day.js';
 import { zoneOffsetMsAt } from './zoned-wall-clock.js';
 
 export const LOCAL_CALENDAR_WEEKLY_LIMIT = 104;
 const WEEK_MS = 7 * DAY_MS;
 type Span = Pick<CalendarEventCreateRequest, 'start_at' | 'end_at'>;
-type WeeklyEvent = Span & Pick<CalendarEventCreateRequest, 'is_all_day' | 'timezone'>;
+type RepeatedEvent = Span & Pick<CalendarEventCreateRequest, 'is_all_day' | 'timezone'>;
 
-/** Enumerate a bounded series using the event's local clock for both ends. */
-export const localCalendarWeeklySpans = (
-  repeat: CalendarEventWeeklyRepeat,
-  event: WeeklyEvent,
-): Span[] => {
-  if (!repeat.until_date) throw new Error('Choose an end date for this local weekly series.');
-  const until = calendarDayMs(repeat.until_date);
-  const { start_at, is_all_day, timezone } = event;
-  const wallStart = is_all_day ? '' : calendarWallClockValue(start_at, timezone, 'millisecond');
-  const firstDay = is_all_day ? start_at : calendarDayMs(wallStart.slice(0, 10));
-  if (until === null || firstDay === null || until < firstDay) throw new Error('The repeat end date must be on or after the first event.');
-  const count = 1 + Math.floor((until - firstDay) / WEEK_MS);
-  if (count > LOCAL_CALENDAR_WEEKLY_LIMIT) throw new Error(`Choose an end date within ${LOCAL_CALENDAR_WEEKLY_LIMIT} weekly occurrences.`);
-  return localCalendarWeeklySpansForWeeks(event, Array.from({ length: count }, (_, week) => week));
-};
-
-/** Resolve scheduled weeks using the anchor's local start and end. */
-export const localCalendarWeeklySpansForWeeks = (event: WeeklyEvent, weeks: readonly number[]): Span[] => {
+/** The event a whole number of days later, at the same time on its own clock. */
+const spansAfter = (event: RepeatedEvent, distances: readonly number[]): Span[] => {
   const { start_at, end_at, is_all_day, timezone } = event;
   const wallStart = is_all_day ? '' : calendarWallClockValue(start_at, timezone, 'millisecond');
   const shifted = (stamp: string, at: number, elapsed: number): number => {
@@ -41,12 +27,57 @@ export const localCalendarWeeklySpansForWeeks = (event: WeeklyEvent, weeks: read
   };
 
   const wallEnd = is_all_day ? '' : calendarWallClockValue(end_at, timezone, 'millisecond');
-  return weeks.map(week => {
-    if (!week) return { start_at, end_at };
-    const elapsed = week * WEEK_MS;
+  return distances.map(elapsed => {
+    if (!elapsed) return { start_at, end_at };
     const start = is_all_day ? start_at + elapsed : shifted(wallStart, start_at, elapsed);
     const end = is_all_day ? end_at + elapsed : shifted(wallEnd, end_at, elapsed);
     if (end <= start) throw new Error('An occurrence would end before it starts. Choose different event times.');
     return { start_at: start, end_at: end };
   });
+};
+
+/** One series of a repeating event as a Recued calendar keeps it: its dates, each numbered by its week from the first.
+ *  On one weekday its later dates can be moved together, and on dates such as "the 15th" they cannot. */
+export interface LocalCalendarSeries { weekday: boolean; dates: Array<Span & { week: number }> }
+
+/** The bounded series of a repeating event, on its own clock for both ends. Each weekday is a series of its own, so moving
+ *  or ending Wednesday's class leaves Monday's as it is. An event by date is one series, on whatever weekdays it falls. */
+export const localCalendarSeries = (repeat: CalendarEventRepeat, event: RepeatedEvent): LocalCalendarSeries[] => {
+  if (repeat.until_date === undefined) throw new Error('Choose an end date for this repeating event.');
+  const weekday = repeat.frequency === 'weekly' || 'nth' in repeat.on[0]!;
+  const first = calendarEventDay(event), series = new Map<number, number[]>();
+  // No more dates than every weekday can have, and one to tell that there are too many.
+  for (const day of calendarRepeatDays(repeat, event, 7 * LOCAL_CALENDAR_WEEKLY_LIMIT + 1)) {
+    const ahead = (day - first) / DAY_MS, key = weekday ? ahead % 7 : 0;
+    series.set(key, [...series.get(key) ?? [], ahead]);
+  }
+  return [...series.values()].map(ahead => {
+    const weeks = ahead.map(days => Math.floor((days - ahead[0]!) / 7));
+    if (weeks.at(-1)! >= LOCAL_CALENDAR_WEEKLY_LIMIT) throw new Error(`Choose an end date less than ${LOCAL_CALENDAR_WEEKLY_LIMIT} weeks after the first event.`);
+    if (new Set(weeks).size !== weeks.length) throw new Error('The Recued calendar cannot keep two dates in one week as one event. Add an event for each.');
+    return { weekday, dates: spansAfter(event, ahead.map(days => days * DAY_MS)).map((span, index) => ({ ...span, week: weeks[index]! })) };
+  });
+};
+
+/** Every date of a bounded repeat, in order. */
+export const localCalendarRepeatSpans = (repeat: CalendarEventRepeat, event: RepeatedEvent): Span[] =>
+  localCalendarSeries(repeat, event).flatMap(({ dates }) => dates.map(({ start_at, end_at }) => ({ start_at, end_at })))
+    .sort((a, b) => a.start_at - b.start_at);
+
+/** The first `most` dates of any repeat, in order, one with no end too. A date on which its time falls in a clock change is left out. */
+export const calendarRepeatSpans = (repeat: CalendarEventRepeat, event: RepeatedEvent, most: number): Span[] => {
+  const first = calendarEventDay(event);
+  return calendarRepeatDays(repeat, event, most).flatMap(day => {
+    try { return spansAfter(event, [day - first]); } catch { return []; }
+  });
+};
+
+/** Resolve scheduled weeks using the anchor's local start and end. */
+export const localCalendarWeeklySpansForWeeks = (event: RepeatedEvent, weeks: readonly number[]): Span[] =>
+  spansAfter(event, weeks.map(week => week * WEEK_MS));
+
+/** An event moved to the first day its repeat falls on, from its own on, at the same time on its own clock. */
+export const calendarEventOnFirstDate = (given: RepeatedEvent, repeat: CalendarEventRepeat): Span => {
+  const event = given.is_all_day ? { ...given, ...normalizeAllDaySpan(given.start_at, given.end_at, given.timezone) } : given;
+  return spansAfter(event, [calendarRepeatFirstDay(repeat, event) - calendarEventDay(event)])[0]!;
 };

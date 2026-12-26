@@ -74,6 +74,8 @@ export const createServerRecipePath = (opts: {
   now?: () => number;
   /** Return a value to stand in for a kernel call that leaves the server. */
   stand?: (slug: string, input: Record<string, unknown>) => unknown;
+  /** The contacts the server knows, for what a text is searched for before a model reads it. */
+  piiKnownValues?: ExecutionContext['piiKnownValues'];
 } = {}): ServerRecipePath => {
   const dir = mkdtempSync(join(tmpdir(), 'server-recipe-path-'));
   const db = new Database(join(dir, 'recued.db'));
@@ -131,6 +133,7 @@ export const createServerRecipePath = (opts: {
       run_id,
       stores,
       ingredientExecutor,
+      ...(opts.piiKnownValues ? { piiKnownValues: opts.piiKnownValues } : {}),
       sharedResolvers: {
         dataShared: { lookup: async (key: string) => (await shared.read(key))?.value ?? null },
       },

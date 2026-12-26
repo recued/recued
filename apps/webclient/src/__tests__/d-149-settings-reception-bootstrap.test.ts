@@ -120,6 +120,11 @@ const makeFakeElement = (tag: string): FakeElement => {
     },
     getAttribute: (name: string): string | null => attrs.get(name) ?? null,
     hasAttribute: (name: string): boolean => attrs.has(name),
+    toggleAttribute: (name: string, force = !attrs.has(name)): boolean => {
+      if (!force) attrs.delete(name);
+      else if (!attrs.has(name)) attrs.set(name, '');
+      return force;
+    },
     // Each key is its `data-` attribute, as on a real element: `dataset.agingBands` is `data-aging-bands`.
     dataset: new Proxy({} as DOMStringMap, {
       get: (_target, key) => (typeof key === 'string' ? attrs.get(dataAttr(key)) : undefined),
@@ -941,7 +946,7 @@ describe('D-200 Slice 6g.4 — bootstrapReceptionRoute: pair selector', () => {
     expect(fns.loadPage).not.toHaveBeenCalled();
     expect(fc.calls).toContainEqual({
       method: 'reception.intake_recipe_pair.get',
-      payload: { endpoint_id: 'intake-1' },
+      payload: { endpoint_id: 'intake-1', include_review: true },
     });
     // A page, not the whole list: `recipe.list` grows with installs (list-page.ts).
     expect(fc.calls).toContainEqual({

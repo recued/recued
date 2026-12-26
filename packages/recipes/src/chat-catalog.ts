@@ -35,13 +35,18 @@
  *  Spec: § A.1.1 (Tier 2 surface enumeration) + § P1 phase notes.
  */
 
-import { BROWSER_ACT_STEPS_ARGUMENT_SCHEMA, browserStepBinding, recipeBrowserSettings } from '@recued/contracts';
+import {
+  recordRefTarget, recordRefWords,
+  BROWSER_ACT_STEPS_ARGUMENT_SCHEMA, browserStepBinding, recipeBrowserSettings, recipeProjectSettings,
+} from '@recued/contracts';
 import type {
   IngredientKind,
   IngredientManifest,
   PrefetchStep,
   RecipeDefinition,
   RecipeStep,
+  ScoredSearchable,
+  SearchableFields,
   ToolEntry,
   ValueHint,
   VariableDefault,
@@ -53,6 +58,7 @@ import {
   kernelOpBackingSlug,
   parseOpId,
   rankSearchable,
+  rankSearchableScored,
 } from '@recued/contracts';
 
 import { mailSenderSettings } from './mail-sender-settings.js';
@@ -494,7 +500,29 @@ const DOOR_SENDER_FILL_HINT =
   'Leave it out to send from the only mailbox on this server that can send; '
   + 'if several can, the call is refused: ask the owner which one, then pass its name or address.';
 
-const withSenderFill = (schema: Record<string, unknown>, hint: string): Record<string, unknown> => {
+/** What a caller is told about a setting that holds one of the owner's projects.
+ *
+ *  ⛔ ITS LABEL AND ITS HELP NO LONGER SAY "ID": the owner chooses a project by
+ *  its title in every form (`project-settings.ts`), and the title is no value
+ *  the recipe can run with. So a caller is told here what to pass. */
+const PROJECT_ID_HINT = "The id of one of the owner's projects.";
+const PROJECT_IDS_HINT = "Ids of the owner's projects.";
+/** The same for one of a pack's records: the owner picks "Ana Ruiz · Flat 2B" in the form. Another pack's says which pack. */
+const recordIdHint = (hint: VariableDefault): string | undefined => {
+  if (hint === null || typeof hint !== 'object' || !('type' in hint) || hint.type !== 'record_ref' || typeof hint.entity !== 'string') return undefined;
+  const owner = recordRefTarget(hint.entity)?.owner;
+  return `The id of a stored ${recordRefWords(hint.entity)}${owner === undefined ? '' : ` of the pack ${owner.publisher}/${owner.pack_slug}`}.`;
+};
+
+/** The same for a time kept as a number. The owner picks it in a date and time field, so its label no
+ *  longer says "(epoch ms)", and a caller sees neither the field nor `format`. Told nothing, four AIs
+ *  sent a date as text, 12 of 12, which Gmail refuses; told this, 47 of 48 were right (2026-12-26). */
+const epochHint = (hint: VariableDefault): string | undefined => {
+  const format = hint === null || typeof hint !== 'object' || !('format' in hint) ? undefined : hint.format;
+  return format === 'epoch_ms' ? 'A date and time (epoch ms).' : format === 'epoch_s' ? 'A date and time (epoch seconds).' : undefined;
+};
+
+const withHint = (schema: Record<string, unknown>, hint: string): Record<string, unknown> => {
   const said = typeof schema.description === 'string' ? schema.description.trim() : '';
   return {
     ...schema,
@@ -701,15 +729,19 @@ export const deriveTier2ArgSchema = (
   // D-402 slice H2 — a browser is the account the recipe acts in, set per dish by its owner, never by a
   // caller (`browser-settings.ts`); left out, `additionalProperties: false` refuses it from any caller.
   const browserSettings = new Set(recipeBrowserSettings(recipe).map((setting) => setting.key));
+  const projectSettings = new Map(recipeProjectSettings(recipe).map((setting) => [setting.key, setting.many]));
   for (const key of Object.keys(vars).sort()) {
     if (browserSettings.has(key)) continue;
     const prop = variableToArgProp(vars[key]);
     if (!prop) continue; // credential → not an AI-settable arg
     if (filledByRun.has(key)) {
-      properties[key] = withSenderFill(prop.schema, ownerCatalog ? SENDER_FILL_HINT : DOOR_SENDER_FILL_HINT);
+      properties[key] = withHint(prop.schema, ownerCatalog ? SENDER_FILL_HINT : DOOR_SENDER_FILL_HINT);
       continue;
     }
-    properties[key] = prop.schema;
+    const manyProjects = projectSettings.get(key);
+    const takes = manyProjects === undefined ? recordIdHint(vars[key]) ?? epochHint(vars[key])
+      : manyProjects ? PROJECT_IDS_HINT : PROJECT_ID_HINT;
+    properties[key] = takes === undefined ? prop.schema : withHint(prop.schema, takes);
     if (prop.required || guardRequired.has(key)) required.push(key);
   }
   const browserKinds = browserArgumentKinds(recipe);
@@ -761,7 +793,8 @@ export const deriveTier2ArgSchema = (
       if (page && properties[page]?.type === 'string') browserConstraints.push({ anyOf: [
         { required: [page], properties: { [page]: { type: 'string', minLength: 1 } } },
         { properties: { [name]: { items: { properties: { do: { const: 'data' } } } } } },
-        { properties: { [name]: { items: [{ anyOf: ['page', 'url'].map(key => ({ required: [key], properties: { [key]: { type: 'string', minLength: 1 } } })) }] } } },
+        // `prefixItems`, never a list under `items`: DeepSeek and Groq refuse every message of an app whose tools hold one (2026-12-23).
+        { properties: { [name]: { prefixItems: [{ anyOf: ['page', 'url'].map(key => ({ required: [key], properties: { [key]: { type: 'string', minLength: 1 } } })) }] } } },
         { properties: { [name]: { contains: { properties: { do: { const: 'read' } }, required: ['do'],
           anyOf: [{ required: ['urls'] }, { required: ['urls_from'] }] } } } },
       ] });
@@ -830,10 +863,8 @@ export const buildTier2ToolEntry = (
    *  A filter downstream can only ever NARROW what the projection produced; the
    *  grant has to be able to WIDEN past the author's default.
    *
-   *  ⚠ Callers that are NOT owner-governed must leave this false. The door path
-   *  has no `recipe.*` axis (its Tier-2 authority is its inbound token), so
-   *  including hidden recipes there would widen `tools/list` with nothing left to
-   *  narrow it. */
+   *  ⚠ A caller that asks no switch about each recipe must leave this false: it
+   *  would offer what authors keep from AIs with nothing left to narrow it. */
   includeHidden = false,
   /** The owner's own catalog. D-320 ruling 12: the `connections` argument names
    *  each slot's connections and aliases. And a "Send from" setting's hint says
@@ -899,8 +930,8 @@ export const buildTier2Catalog = (
   entries: ReadonlyArray<Tier2RecipeEntry>,
   lookup: IngredientKindLookup,
   opKindLookup?: OpKindLookup,
-  /** D-247 D8 — see {@link buildTier2ToolEntry}. Owner-governed callers pass
-   *  `true` and let the `recipe.*` grant decide; every other caller must not. */
+  /** D-247 D8 — see {@link buildTier2ToolEntry}. A caller whose own switch decides
+   *  about each recipe passes `true`; every other caller must not. */
   includeHidden = false,
   /** See {@link buildTier2ToolEntry}. The owner's own catalog only. */
   ownerCatalog = false,
@@ -944,17 +975,21 @@ export const buildTier2Catalog = (
  *  agree only until someone edits one, and the symptom — "the assistant found it
  *  and my search did not" — is invisible from either side. */
 
+const toolSearchFields = (entry: ToolEntry): SearchableFields => ({
+  name: entry.name,
+  ...(entry.description !== undefined ? { description: entry.description } : {}),
+  tags: entry.topic_tags,
+});
+
 export const searchToolCatalog = (
   entries: ReadonlyArray<ToolEntry>,
   query: string,
   limit: number,
-): ReadonlyArray<ToolEntry> => rankSearchable(
-  entries,
-  (entry) => ({
-    name: entry.name,
-    ...(entry.description !== undefined ? { description: entry.description } : {}),
-    tags: entry.topic_tags,
-  }),
-  query,
-  limit,
-);
+): ReadonlyArray<ToolEntry> => rankSearchable(entries, toolSearchFields, query, limit);
+
+/** {@link searchToolCatalog}, each entry with its score: the catalog search's schema band reads it (D-347 §13). */
+export const searchToolCatalogScored = <E extends ToolEntry>(
+  entries: ReadonlyArray<E>,
+  query: string,
+  limit: number,
+): ReadonlyArray<ScoredSearchable<E>> => rankSearchableScored(entries, toolSearchFields, query, limit);

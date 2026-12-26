@@ -8,6 +8,7 @@ import {
   MAX_LIST_LIMIT,
   type CollectionTable,
 } from '../collections/table.js';
+import { mailFtsText } from '../collections/mail/mail-collection.js';
 import type { CollectionRecord } from '@recued/contracts';
 
 let db: Database.Database;
@@ -388,6 +389,41 @@ describe('search — FTS5', () => {
     }));
     const hits = table.search({ platform: 'mail', slug: 'work', query: 'yard OR fox OR dog' });
     expect(hits.map((h) => h.record_id)).not.toContain('d');
+  });
+
+  it('⛔ finds each of several invoices asked for with OR: its numbers’ hyphens made it every word of them, and nothing', () => {
+    for (const [record_id, body_inline] of [['one', 'We pay INV-101 on Friday'], ['two', 'About INV-102, the quote says 500'], ['three', 'Lunch on Friday']] as const) {
+      table.upsert(makeRecord({ record_id, body_inline }));
+    }
+    const found = (query: string): string[] => table.search({ platform: 'mail', slug: 'work', query }).map((hit) => hit.record_id).sort();
+    expect(found('INV-101 OR INV-102 OR INV-103')).toEqual(['one', 'two']);
+    // A client's name with an "&" beside their invoice in quotation marks, as an AI wrote it.
+    expect(found('Cruz & Co OR "INV-101" OR "accounts@cruz.example"')).toEqual(['one']);
+    expect(found('INV-102 AND quote')).toEqual(['two']);
+    expect(found('INV-104 OR INV-105')).toEqual([]);
+  });
+
+  it('⛔ finds what a client sent when asked for it as in Gmail: "from:" was a word to find, and nothing had it', () => {
+    const mailbox = createCollectionTable({ db, platform: 'mail', slug: 'inbox', ftsTextFor: mailFtsText });
+    for (const [record_id, sender, subject] of [['one', 'billing@acme.example', 'Payment on 10 January'], ['two', 'anna@berg.example', 'Invoice INV-102']] as const) {
+      mailbox.upsert(makeRecord({ record_id, hot_fields: { from: sender, subject, is_read: false }, body_inline: 'We pay soon' }));
+    }
+    const found = (query: string): string[] => mailbox.search({ platform: 'mail', slug: 'inbox', query }).map((hit) => hit.record_id).sort();
+    expect(found('From: billing@acme.example')).toEqual(['one']);
+    expect(found('from:billing@acme.example OR from:anna@berg.example')).toEqual(['one', 'two']);
+    expect(found('from:anna@berg.example subject:"INV-102"')).toEqual(['two']);
+    expect(found('from:nobody@nowhere.example')).toEqual([]);
+  });
+
+  it('⛔ finds an email by the name it came under: only its address was looked in', () => {
+    const mailbox = createCollectionTable({ db, platform: 'mail', slug: 'inbox', ftsTextFor: mailFtsText });
+    for (const [record_id, sender, sender_name] of [['one', 'office@kx-services.example', 'Grace Miller'], ['two', 'jw@kx-services.example', undefined]] as const) {
+      mailbox.upsert(makeRecord({ record_id, hot_fields: { from: sender, ...(sender_name ? { sender_name } : {}), subject: 'Your quote' }, body_inline: 'It is attached' }));
+    }
+    const found = (query: string): string[] => mailbox.search({ platform: 'mail', slug: 'inbox', query }).map((hit) => hit.record_id).sort();
+    expect(found('Grace Miller')).toEqual(['one']);
+    expect(found('from:Grace')).toEqual(['one']);
+    expect(found('from:Jonas')).toEqual([]);
   });
 
   it('handles a punctuated email query without an FTS5 syntax error', () => {

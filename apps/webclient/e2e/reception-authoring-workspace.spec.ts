@@ -782,7 +782,7 @@ test('authors questions and destinations by request type and creates the form', 
     const cell = (index: number, field: string) => root.locator(
       `[data-repeater-key="form_definition.fields"][data-row-index="${index}"][data-row-field="${field}"]`,
     );
-    const addField = root.getByRole('button', { name: 'Add Form fields row', exact: true });
+    const addField = root.getByRole('button', { name: 'Add question', exact: true });
     await cell(0, 'name').fill('request_type');
     await cell(0, 'label').fill('Request type');
     await cell(0, 'type').selectOption('enum');
@@ -905,8 +905,8 @@ test('unsaved form edits retain their draft when leaving is declined', async ({ 
 });
 
 test('choosing a response action reveals its required options immediately', async ({ page }) => {
-  await readyForm(page, 'approval_link'); await authoringField(page, 'action_kind').focus(); await authoringField(page, 'action_kind').selectOption('pick_time'); await expect(authoringRoot(page).getByRole('button', { name: 'Add Options row', exact: true })).toBeVisible();
-  await expect(authoringField(page, 'action_kind')).toBeFocused(); await authoringRoot(page).getByRole('button', { name: 'Add Options row', exact: true }).click(); await expect(authoringRoot(page).locator('[data-repeater-key="options"][data-row-field="id"]')).toBeFocused();
+  await readyForm(page, 'approval_link'); await authoringField(page, 'action_kind').focus(); await authoringField(page, 'action_kind').selectOption('pick_time'); await expect(authoringRoot(page).getByRole('button', { name: 'Add option', exact: true })).toBeVisible();
+  await expect(authoringField(page, 'action_kind')).toBeFocused(); await authoringRoot(page).getByRole('button', { name: 'Add option', exact: true }).click(); await expect(authoringRoot(page).locator('[data-repeater-key="options"][data-row-field="id"]')).toBeFocused();
 });
 
 test('approval suggestions preserve the active target selection', async ({ page }) => {
@@ -931,4 +931,118 @@ test('failed approval suggestions can be retried without losing the entered targ
   await readyForm(page, 'approval_link'); await failEndpoint(page, 'reception.approval.targets'); await authoringField(page, 'on_action.on_approve_action').selectOption('mark_resolved');
   await expect(authoringRoot(page).getByRole('button', { name: 'Retry linked work', exact: true })).toBeVisible(); await authoringField(page, 'on_action.target_id').fill('task-project');
   await failEndpoint(page); await authoringRoot(page).getByRole('button', { name: 'Retry linked work', exact: true }).click(); await expect(authoringRoot(page).locator('datalist option[value="task-project"]')).toHaveCount(1); await expect(authoringField(page, 'on_action.target_id')).toHaveValue('task-project');
+});
+
+test('a phone can correct missing hours and create an evening window ending at midnight', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 480 });
+  await goAuthoring(page);
+  await authoringField(page, 'display_name').fill('Night desk');
+  await authoringField(page, 'available_window_definition.tz').fill('America/Los_Angeles');
+  const root = authoringRoot(page), create = authoringAction(page, 'submit');
+  await create.click();
+  await root.getByRole('alert').getByRole('button', { name: /time window/ }).click();
+  const add = root.getByRole('button', { name: 'Add time window' });
+  await expect(add).toBeFocused();
+  await add.click();
+  await expect(root.getByRole('alert')).toHaveCount(0);
+  await expect(create).toBeEnabled();
+  await root.getByLabel('Start time', { exact: true }).fill('19:45');
+  await root.getByLabel('End time', { exact: true }).fill('00:00');
+  await authoringAction(page, 'preview').click();
+  await expect(root.getByRole('region', { name: 'Visitor preview' })).toBeFocused();
+  await authoringAction(page, 'close-preview').click();
+  await expect(root.getByLabel('Start time', { exact: true })).toBeInViewport();
+  await create.click();
+  await expect(root).toHaveCount(0);
+  const config = await page.evaluate(() => (window as any).__authoring.created[0].metadata);
+  expect(config.available_window_definition.explicit_windows).toEqual([{ day_of_week: 1, start_minute: 1185, end_minute: 1440 }]);
+});
+
+test('question errors focus the affected row and removing a question retires its visitor preview', async ({ page }) => {
+  await readyForm(page, 'intake_form');
+  const root = authoringRoot(page);
+  const add = root.getByRole('button', { name: 'Add question' });
+  const remove = root.getByRole('button', { name: 'Remove question 2' });
+  const create = authoringAction(page, 'submit');
+  await add.click();
+  await create.click();
+  await root.getByRole('alert').getByRole('button', { name: /Question 2/ }).click();
+  const second = root.locator('[data-row-index="1"][data-row-field="name"]');
+  await expect(second).toBeFocused();
+  await remove.click();
+  await expect(create).toBeEnabled();
+  await expect(root.getByRole('alert')).toHaveCount(0);
+  await add.click();
+  await second.fill('delivery_date');
+  await root.locator('[data-row-index="1"][data-row-field="label"]').fill('Delivery date');
+  const preview = root.getByRole('region', { name: 'Visitor preview' });
+  await authoringAction(page, 'preview').click();
+  await expect(preview).toBeVisible();
+  await remove.click();
+  await expect(preview).toHaveCount(0);
+  await expect(add).toBeFocused();
+  await create.click();
+  await expect(root).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__authoring.created[0].metadata.form_definition.fields))
+    .toEqual([expect.objectContaining({ name: 'project_name' })]);
+});
+
+test('an unannounced newer page save preserves the tagline draft and requires a reviewed retry', async ({ page }) => {
+  await goAuthoring(page, 'reception_page', '', true);
+  const field = (key: string) => authoringField(page, key);
+  await expect(field('display_name')).toHaveValue('Morgan Studio');
+  await field('tagline').fill('Bring your plans');
+  await page.evaluate(() => {
+    const saved = (window as any).__authoring.page;
+    saved.display_overrides.display_name = 'Studio North';
+    saved.link_buttons[0].url = 'https://example.test/north';
+  });
+  await authoringAction(page, 'submit').click();
+  const changes = authoringRoot(page).getByRole('alert');
+  await expect(changes).toContainText('https://example.test/north');
+  await expect(changes).toContainText('Studio North');
+  await expect(field('tagline')).toHaveValue('Bring your plans');
+  await expect(authoringAction(page, 'submit')).toBeDisabled();
+  await changes.getByRole('button', { name: 'Update draft' }).click();
+  await expect(field('display_name')).toHaveValue('Studio North');
+  expect(await page.evaluate(() => (window as any).__authoring.saves)).toEqual([]);
+  await authoringAction(page, 'submit').click();
+  await expect(authoringRoot(page)).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__authoring.saves)).toMatchObject([{
+    display_overrides: { display_name: 'Studio North', tagline: 'Bring your plans' },
+    link_buttons: [{ url: 'https://example.test/north' }],
+  }]);
+});
+
+test('a failed change check blocks saves until the conflicting field has been reviewed', async ({ page }) => {
+  await goAuthoring(page, 'reception_page', '', true);
+  await authoringField(page, 'tagline').fill('My draft');
+  await failEndpoint(page, 'reception.page.get');
+  await page.evaluate(() => {
+    const saved = (window as any).__authoring.page;
+    saved.display_overrides.tagline = 'Newer draft';
+    saved.display_overrides.display_name = 'Another studio';
+    window.__app.fireMessage({ type: 'server_event', event: {
+      kind: 'reception.endpoint_changed', op: 'extend', endpoint_id: '__reception_page__', cursor: Date.now(),
+    } });
+  });
+  const submit = authoringAction(page, 'submit');
+  await expect(authoringRoot(page).getByRole('alert')).toContainText('Could not check');
+  await expect(submit).toBeDisabled();
+  await failEndpoint(page);
+  await authoringAction(page, 'check-page').click();
+  await expect(authoringRoot(page).getByRole('alert')).toContainText('Newer draft');
+  await authoringAction(page, 'keep-mine').click();
+  await expect(authoringField(page, 'tagline')).toHaveValue('My draft');
+  await expect(authoringField(page, 'display_name')).toHaveValue('Another studio');
+  expect(await endpointCount(page, 'reception.page.upsert')).toBe(0);
+  await submit.click();
+  await expect(authoringRoot(page)).toHaveCount(0);
+});
+
+test('a server without revision checks cannot silently accept a standalone page replacement', async ({ page }) => {
+  await goAuthoring(page, 'reception_page', 'legacy_page=1', true);
+  await expect(authoringRoot(page).getByRole('alert')).toContainText('Update the server');
+  await expect(authoringAction(page, 'submit')).toBeDisabled();
+  expect(await endpointCount(page, 'reception.page.upsert')).toBe(0);
 });

@@ -62,6 +62,7 @@ export type {
   ServerBootstrapStageResult,
   ServerStatus,
   ServerPressureReclaimResult,
+  RecipeInstallFailure,
   TlsDomainUploadErrorDetails,
 } from './server-registry.js';
 

@@ -14,6 +14,9 @@ export interface LocalChangeSetReview {
   title: string; requested_through: string; review_hash: string; expires_at: number;
   changes: Array<{ member_id: string; label: string; resource_review: ResourceReview }>;
 }
+export type LocalChangeHistoryView = 'recent' | 'needs_review' | 'needs_checking' | 'can_undo';
+/** Omitting history preserves the original ID-ordered cursor for older clients. */
+export interface LocalChangeSetList { cursor: string; history?: LocalChangeHistoryView }
 export interface LocalChangeSetInspection {
   change_set_id: string; source_proposal_id: string | null; undo_of: string | null;
   source_run_id?: string;
@@ -23,6 +26,17 @@ export interface LocalChangeSetInspection {
   undo_available: boolean; undo_change_set_id: string | null;
   review?: LocalChangeSetReview;
 }
+
+export const matchesLocalChangeHistory = (
+  row: Pick<LocalChangeSetInspection, 'status' | 'undo_available'>, history: LocalChangeHistoryView,
+): boolean => {
+  switch (history) {
+    case 'needs_review': return row.status === 'pending';
+    case 'needs_checking': return row.status === 'unknown';
+    case 'can_undo': return row.status === 'completed' && row.undo_available;
+    case 'recent': return true;
+  }
+};
 
 /** Resource floor only: the host also verifies the installed update binding. */
 export const hasLocalUpdateResources = (review: ResourceReview): boolean => review.resources.length > 0

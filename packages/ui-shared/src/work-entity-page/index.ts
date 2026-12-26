@@ -38,6 +38,7 @@ export { commitmentCounterpartyLabel, commitmentDeadlineLabel, commitmentDirecti
 export { renderProjectOverview, formatLoggedMinutes, formatProjectForecast, PROJECT_OVERVIEW_STYLES, type ProjectOverviewProps, type ProjectWorkSection } from './project-overview.js';
 export { renderProjectLinkReview, type ProjectLinkReviewProps } from './project-link-review.js';
 export type { NoteRelatedRecordView } from './note-reader.js';
+export { renderNoteMarkdown } from './note-markdown.js';
 export { renderTaskReader, taskDeadlineLabel, taskReaderWarning, type WorkEntityTaskView } from './task-reader.js';
 export type { WorkReaderCopyView } from './reader-copy.js';
 

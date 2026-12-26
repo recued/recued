@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FileAttachmentListResult, FileAttachmentSelection } from '@recued/contracts';
-import { createSavedFileBrowser, renderSavedFileSearch, type SavedFileListCaller } from '../saved-file-browser.js';
+import { createSavedFileBrowser, renderSavedFileSearch, savedFileRecord, type SavedFileListCaller } from '../saved-file-browser.js';
 
 const file = (id: string): FileAttachmentSelection => ({ file_id: id, filename: `${id}.pdf`, mime_type: 'application/pdf',
   media_class: 'document', size: 10, selection_revision: 'a'.repeat(64) });
 const page = (ids: string[], cursor?: string): FileAttachmentListResult => ({ files: ids.map(file), ...(cursor ? { next_cursor: cursor } : {}) });
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; };
+
+describe('a row of the list', () => {
+  it('⛔ keeps that Recued made the file, which often has the name of the one it was made from', () => {
+    expect(savedFileRecord({ ...file('one'), made_here: true }).hot_fields).toMatchObject({ origin: 'tool_output' });
+    expect(savedFileRecord(file('one')).hot_fields).not.toHaveProperty('origin');
+  });
+});
 
 describe('saved-file browser read ownership', () => {
   it('pages confirmed search and archive filters, deduplicates overlaps and refuses concurrent page walks', async () => {

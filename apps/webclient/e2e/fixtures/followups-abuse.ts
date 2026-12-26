@@ -25,7 +25,14 @@ export const installFollowupsAbuseFixture = () => {
     if(state.fail===method)return{error:{code:params.get('followup_error_code')??'UNAVAILABLE',message:'Follow-up fixture unavailable.'}};
     let result:unknown;
     if(method==='reception.abuse_inbox.list'){
-      const rows:AbuseInboxRow[]=params.has('abuse_empty')?[]:signalKinds.map((signal_kind,n)=>({signal_kind,endpoint_id:n===0?'endpoint/one':'endpoint-'+n,source_ip_hash:String(n+1).repeat(64),event_count:n+4,first_seen_at:now-day,last_seen_at:now-60000,ip_blocked:blocks.some(b=>b.endpoint_id===(n===0?'endpoint/one':'endpoint-'+n)&&b.source_ip_hash===String(n+1).repeat(64))}));
+      const rows: AbuseInboxRow[] = params.has('abuse_empty') || params.has('abuse_quiet') ? [] : signalKinds.map((signal_kind, n) => {
+        // Two kinds from the same source exercise cluster identity across a detail visit and a ban.
+        const shared = params.has('abuse_shared_source') && n >= 4;
+        const endpoint_id = shared ? 'legacy-status' : n === 0 ? 'endpoint/one' : 'endpoint-' + n;
+        const source_ip_hash = String(shared ? 6 : n + 1).repeat(64);
+        return { signal_kind, endpoint_id, source_ip_hash, event_count: n + 4, first_seen_at: now - day, last_seen_at: now - 60_000,
+          ip_blocked: blocks.some(b => b.endpoint_id === endpoint_id && b.source_ip_hash === source_ip_hash) };
+      });
       result={summary:{rows,total_signals:rows.length,window_start_at:now-7*day,window_end_at:now,cluster_threshold:3},blocked:params.has('abuse_empty')?[]:clone(blocks)};
     }else if(method==='reception.abuse_inbox.ban_ip'){
       const entry={endpoint_id:args.endpoint_id,source_ip_hash:args.source_ip_hash,blocked_at:now,blocked_by_client_id:'fixture-owner',reason:args.reason??null};if(!blocks.some(b=>b.endpoint_id===entry.endpoint_id&&b.source_ip_hash===entry.source_ip_hash))blocks.push(entry);result={blocked:entry};

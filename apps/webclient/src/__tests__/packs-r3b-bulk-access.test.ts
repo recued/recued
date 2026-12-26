@@ -577,8 +577,7 @@ describe('Packs R3b scope radios', () => {
     const all = makeCallers({
       contracts: [door('door-a')],
       grants: {
-        [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_WRITE, granted: true }],
-        'door-a': [{ entry_key: STRIPE_WRITE, granted: true }],
+        'door-a': [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }],
       },
     });
     const { ctrl: allCtrl } = mountController(all);
@@ -589,9 +588,15 @@ describe('Packs R3b scope radios', () => {
   });
 
   it('granting all writes only currently-off cells and flips the derived scope', async () => {
-    // Read-risk connection ops already default on for both self and doors, so
-    // the all radio should grant only the write-risk cells that are off.
-    const h = makeCallers({ contracts: [door('door-a')] });
+    // The owner's own AI has a pack's ops by default and an app has none, a read
+    // included. Here one of each is the other way, so one cell of each is off.
+    const h = makeCallers({
+      contracts: [door('door-a')],
+      grants: {
+        [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_WRITE, granted: false }],
+        'door-a': [{ entry_key: STRIPE_READ, granted: true }],
+      },
+    });
     const { ctrl } = mountController(h);
     await ctrl.refresh();
 
@@ -626,7 +631,8 @@ describe('Packs R3b scope radios', () => {
       contracts: [door('door-a'), door('door-b')],
       grants: {
         [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_WRITE, granted: true }],
-        'door-a': [{ entry_key: STRIPE_WRITE, granted: true }],
+        'door-a': [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }],
+        'door-b': [{ entry_key: STRIPE_READ, granted: true }],
       },
     });
     const { ctrl } = mountController(h);
@@ -746,8 +752,7 @@ describe('Packs R3b add affordance', () => {
     const h = makeCallers({
       contracts: [door('door-a'), door('door-b')],
       grants: {
-        'door-a': [{ entry_key: STRIPE_READ, granted: false }],
-        'door-b': [{ entry_key: STRIPE_WRITE, granted: true }],
+        'door-b': [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }],
       },
     });
     const { ctrl } = mountController(h);
@@ -800,8 +805,7 @@ describe('Packs R3b add affordance', () => {
     const allGranted = makeCallers({
       contracts: [door('door-a')],
       grants: {
-        [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_WRITE, granted: true }],
-        'door-a': [{ entry_key: STRIPE_WRITE, granted: true }],
+        'door-a': [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }],
       },
     });
     const { ctrl: allGrantedCtrl } = mountController(allGranted);
@@ -814,6 +818,68 @@ describe('Packs R3b add affordance', () => {
     expect(collectTextContent(allGrantedEmpty!)).toContain(
       'Every contract already has full access to this pack.',
     );
+  });
+});
+
+// ------------------------------------------------------------------
+// An action the pack's Access level leaves out (D-310 §6.5, 2026-12-25)
+// ------------------------------------------------------------------
+
+describe('Packs R3b with an action the pack’s access leaves out', () => {
+  /** The pack installed at “Read only”: its write is off for every contract but the owner's. */
+  const atReadOnly = (grants: Record<string, Array<{ entry_key: string; granted: boolean }>>): Harness => {
+    const h = makeCallers({ contracts: [door('door-a')], grants });
+    h.runCatalogOperations.mockResolvedValue({ ingredients: CATALOG.ingredients.map((ingredient) => ({
+      ...ingredient,
+      operations: ingredient.operations.map((op) =>
+        (op.operation_id === STRIPE_WRITE ? { ...op, off_at_install: true as const } : op)),
+    })) });
+    return h;
+  };
+
+  it('“All contracts” gives an app what the access allows, stays chosen, and stores no yes for the rest', async () => {
+    const h = atReadOnly({});
+    const { ctrl } = mountController(h);
+    await ctrl.refresh();
+    fireChange(scopeRadio(renderPack(ctrl, packEntry('stripe-pack')), 'all'));
+    await flush(20);
+    expect(grantWriteArgs(h)).toEqual([
+      { contract_id: OWNER_CONTRACT_ID, entry_key: STRIPE_WRITE, granted: true },
+      { contract_id: 'door-a', entry_key: STRIPE_READ, granted: true },
+    ]);
+    const after = renderPack(ctrl, packEntry('stripe-pack'));
+    expect(scopeRow(after).getAttribute('data-scope')).toBe('all');
+    // Nothing is left to add, and it does not say the app has the whole pack.
+    addButton(after).click();
+    const empty = findByAttr(renderPack(ctrl, packEntry('stripe-pack')), PACK_ACCESS_ADD_EMPTY_ATTR)!;
+    expect(collectTextContent(empty)).toBe('Every contract already has all that the access you picked for this pack allows.');
+  });
+
+  it('“You only” takes back a yes that would count once the access is raised', async () => {
+    const h = atReadOnly({ 'door-a': [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }] });
+    const { ctrl } = mountController(h);
+    await ctrl.refresh();
+    fireChange(scopeRadio(renderPack(ctrl, packEntry('stripe-pack')), 'you_only'));
+    await flush(20);
+    expect(grantWriteArgs(h)).toEqual([
+      { contract_id: 'door-a', entry_key: STRIPE_READ, granted: false },
+      { contract_id: 'door-a', entry_key: STRIPE_WRITE, granted: false },
+    ]);
+    expect(scopeRow(renderPack(ctrl, packEntry('stripe-pack'))).getAttribute('data-scope')).toBe('you_only');
+  });
+
+  it('a pack whose access leaves an app nothing reads “You only”, with no “All actions” for that app', async () => {
+    const h = makeCallers({ contracts: [door('door-a')], grants: { [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_READ, granted: true }, { entry_key: STRIPE_WRITE, granted: true }] } });
+    h.runCatalogOperations.mockResolvedValue({ ingredients: CATALOG.ingredients.map((ingredient) => ({
+      ...ingredient, operations: ingredient.operations.map((op) => ({ ...op, off_at_install: true as const })),
+    })) });
+    const { ctrl } = mountController(h);
+    await ctrl.refresh();
+    findAllByAttr(renderPack(ctrl, packEntry('stripe-pack')), PACK_ACCESS_CONTRACT_TOGGLE_ATTR)
+      .find((el) => el.getAttribute('data-contract-id') === 'door-a')!.click();
+    const panel = renderPack(ctrl, packEntry('stripe-pack'));
+    expect(scopeRow(panel).getAttribute('data-scope')).toBe('you_only');
+    expect(findAllByAttr(panel, PACK_ACCESS_ALL_OPS_ATTR).map((el) => el.getAttribute('data-contract-id'))).toEqual([OWNER_CONTRACT_ID]);
   });
 });
 
@@ -883,7 +949,13 @@ describe('Packs R3b bulk concurrency', () => {
     // While a fan-out is pending, bulk controls go inert and only the cells in
     // that fan-out are disabled. Once reconciliation lands, everything is live
     // again.
-    const h = makeCallers({ contracts: [door('door-a')] });
+    const h = makeCallers({
+      contracts: [door('door-a')],
+      grants: {
+        [OWNER_CONTRACT_ID]: [{ entry_key: STRIPE_WRITE, granted: false }],
+        'door-a': [{ entry_key: STRIPE_READ, granted: true }],
+      },
+    });
     const heldFirstWrite = deferred<void>();
     const statefulWrite = h.runGrantWrite;
     let holdNext = true;

@@ -17,28 +17,28 @@
  *  at registration (`collection.file.enroll`).
  *
  *  ⚠ THE AUTHORED SET RUNS AHEAD OF THIS UNION, and always has. Measured
- *  over `community/recipes/` on 2026-10-10 — 4,841 variable hints name a
+ *  over `community/recipes/` on 2026-12-23 — 5,100 variable hints name a
  *  type that is not a member below:
  *
- *      'string'      4,114 in 1,672 recipes
- *      'array'         639 in   395 recipes
- *      'object'         47 in    38 recipes
+ *      'string'      4,341 in 1,747 recipes
+ *      'array'         669 in   413 recipes
+ *      'object'         48 in    39 recipes
  *      'connection'     15 in    15 recipes
  *      'json'           15 in    14 recipes
- *      'long_text'      11 in     5 recipes
+ *      'long_text'      12 in     6 recipes
  *
  *  `'connection'` was 1,836 on 2026-08-06, second only to `'string'`: D-320
  *  took the API connection settings out of the shipped recipes (a recipe
  *  names no connection; a run gives each step its slot's setting). The 15
  *  left are mail sender (`notification`) settings and kindless peer ones.
  *
- *  ⚠ `'long_text'` (2026-08-22) is the newest member of that set and the only
- *  one whose renderer branch already exists: `variable-widgets.ts` maps it to a
- *  `textarea` widget, because every other string-ish type is a one-line input
- *  and a browser strips the newlines out of a multi-line paste on its way into
- *  one. It stays UNDECLARED here for the same reason as the other five — the
- *  ruling below is that a partial union is worse than the cast, and one member
- *  with a renderer does not change that arithmetic.
+ *  ⚠ Some of that set have a renderer branch already (`variable-widgets.ts`):
+ *  `'long_text'` a `textarea`, because every other string-ish type is a one-line
+ *  input and a browser strips the newlines out of a multi-line paste on its way
+ *  into one; `'array'` its checkboxes (D-314); `'object'`, and a `'json'` or
+ *  `'array'` that holds one, a table (`table-setting.ts`, 2026-12-24). They stay
+ *  UNDECLARED here for the same reason as the others — the ruling below is that
+ *  a partial union is worse than the cast.
  *
  *  🔑 THAT IS A RULING, NOT A BACKLOG. `validate/structural.ts` admits an
  *  unknown TYPE — renderers fall back to `text`, a D-222 § 7 ruling —
@@ -49,7 +49,7 @@
  *  ⛔ SO DO NOT ADD ONE MEMBER TO CLOSE A TYPECHECK LANE. `'connection'`
  *  is the obvious candidate — this note used to name it first — and
  *  declaring it alone closes 0.3% of the gap (29% before D-320) while
- *  leaving `'string'` undeclared in 1,672 recipes, so a lane blocked by
+ *  leaving `'string'` undeclared in 1,747 recipes, so a lane blocked by
  *  this stays blocked on the identical error. A member added without a
  *  renderer branch also asserts support that D-222 § 7 says is a text
  *  fallback. Declare all five WITH their renderers, or leave the cast; a
@@ -153,8 +153,10 @@ export interface ValueHint {
   default?: unknown;
   help?: string;
   link?: string;
-  /** For type: 'enum' — the available choices, first is default. */
+  /** For type: 'enum' — the available choices. None is chosen unless `default` names one. */
   options?: string[];
+  /** Edit a Unix timestamp in seconds or milliseconds as local date and time. Its declared number or string type stays on the wire. */
+  format?: 'epoch_ms' | 'epoch_s';
   /** For type: 'oauth' — provider name for broker routing. */
   provider?: string;
   /** For type: 'oauth' — scopes to request. */
@@ -177,7 +179,9 @@ export interface ValueHint {
   /** For `type: 'record_ref'` — the entity kind the picker searches, resolved
    *  against the pack that owns the recipe. The same vocabulary a ref FIELD
    *  uses (`references`), so a form's chooser and a stored reference name the
-   *  entity the same way.
+   *  entity the same way. Another pack's records are named as the recipe's
+   *  steps name them, `recued-core.billable-hours.engagement`
+   *  (`recordRefTarget`).
    *
    *  ⚠ Discovery UX, never an authority boundary: what the picker offers is
    *  not what the operation admits. The op's own binding still gates the
@@ -207,6 +211,22 @@ export interface ValueHint {
   starter?: MailTemplateDefinition;
 }
 
+/** Whose records a `record_ref` setting offers: `tag` is the recipe's own pack's, `recued-core.billable-hours.engagement`
+ *  another's, and `recued-core.billable-hours.engagement.get` is the step that reads what was chosen. Null when a name with
+ *  dots is not of that form. 2026-12-25: a box knew the recipe's own pack alone, so three workflows that work on another
+ *  pack's records ("Pull billable hours", "Link your bank account", "Book bank lines") asked for the id. */
+export interface RecordRefTarget {
+  readonly entity: string;
+  readonly owner?: { readonly publisher: string; readonly pack_slug: string };
+}
+export const recordRefTarget = (entity: string): RecordRefTarget | null => {
+  if (!entity.includes('.')) return entity.trim() === '' ? null : { entity };
+  const named = /^([a-z0-9][a-z0-9_-]*)\.([a-z0-9][a-z0-9-]*)\.([a-z][a-z0-9_]*)$/u.exec(entity);
+  return named === null ? null : { entity: named[3]!, owner: { publisher: named[1]!, pack_slug: named[2]! } };
+};
+/** What such a record is called in a sentence: "bank account". */
+export const recordRefWords = (entity: string): string => (recordRefTarget(entity)?.entity ?? entity).replaceAll('_', ' ');
+
 /** Every admitted key on the object form. The fence derives from this, so adding
  *  a member above is all it takes to admit one — there is no second list.
  *
@@ -217,7 +237,7 @@ export interface ValueHint {
  *  nothing reads. */
 export const VALUE_HINT_KEYS = [
   'label', 'type', 'optional', 'default', 'help', 'link',
-  'options', 'provider', 'scopes', 'accept_mime_types', 'connection_kind',
+  'options', 'format', 'provider', 'scopes', 'accept_mime_types', 'connection_kind',
   'entity', 'entity_filter', 'starter',
   'page_binding',
 ] as const satisfies ReadonlyArray<keyof ValueHint>;

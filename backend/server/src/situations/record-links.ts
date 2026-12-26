@@ -52,3 +52,23 @@ export const namedIn = <T extends { readonly name: string }>(words: string, cand
   });
   return named.length === 1 ? named[0] : undefined;
 };
+
+/** 2026-12-24 (D-343 §10.62; the owner: "look into those two still go wrong now and then") — the one thing a record's words
+ *  name in place of the one it would close (`cited`): "Service boiler" filed under the passport's reminder left the boiler
+ *  open, and the chat spoke of the passport alone (live, Agnes). They say all they say of the cited one's name and more:
+ *  "Paid the water bill" under "Pay Acme Power bill" says "bill" of both, and "water" of one.
+ *  ⛔ One word they share is not enough, unless it is the whole name: "Returned the library books" says "book" of "Book the
+ *  dentist". On 40 everyday lists (1,440 ways to say a thing is done), a single word sent 4 records filed right to another
+ *  thing; two words sent none, and still caught 99 in 100 filed wrong in words close to the thing's own. */
+export const namesAnother = <T extends { readonly name: string }>(words: string, cited: string, others: readonly T[]): T | undefined => {
+  const said = telling(words);
+  const sharedWith = (name: string): string[] => [...telling(name)].filter((word) => said.has(word));
+  const own = sharedWith(cited);
+  const named = others.flatMap((other) => {
+    const shared = sharedWith(other.name); const size = telling(other.name).size;
+    return shared.length > own.length && own.every((word) => shared.includes(word))
+      && (shared.length === size || (shared.length >= 2 && shared.length * 2 >= size)) ? [{ other, count: shared.length }] : [];
+  });
+  const most = named.filter((one) => named.every((another) => another.count <= one.count));
+  return most.length === 1 ? most[0]!.other : undefined;
+};

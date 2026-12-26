@@ -11,7 +11,7 @@
  *
  *    in_doubt commit
  *      → gateway: notification.ask("We tried X, crashed before
- *        confirming — did it go through?", [Sent / No — retry / Skip],
+ *        confirming — did it go through?", [It went through / It did not / I don't know],
  *        handler kind `gateway.in_doubt`)
  *      → user answers (any channel, durable across a restart)
  *      → on_answer → a fresh off-commit `data.memory` annotation
@@ -22,7 +22,7 @@
  *          `registerAskHandler` on the injected `InDoubtNotifier`; the
  *          interface has no channel surface to name.
  *   - I-2  no auto-resume — the answer handler only writes an
- *          annotation; `No — retry` re-dispatches NOTHING. The handler
+ *          annotation; `retry` ("It did not") re-dispatches NOTHING. The handler
  *          structurally has no dispatcher.
  *   - I-3  the commit log is append-only — the answer is a fresh
  *          annotation; this leaf never touches a commit row.
@@ -78,13 +78,16 @@ export const IN_DOUBT_TARGET_COLLECTION = 'commit';
  *   - `retry` — it did not complete; the user will trigger a fresh
  *               recipe run themselves. The gateway re-dispatches
  *               NOTHING (I-2 / TR-2 — no auto-resume, ever).
- *   - `skip`  — assume it failed; take no further action.
+ *   - `skip`  — nobody can say, or it does not matter any more.
  *  All three record the same shape — a linked off-commit annotation
- *  (A.1); they differ only in the recorded `answer`. */
+ *  (A.1); they differ only in the recorded `answer`.
+ *
+ *  2026-12-25 — the labels answer the question. "No — retry" promised a second try that never came (I-2), "Sent" was the
+ *  answer about a deal as well, and "Skip" did not say what it skips. The ids stay: they are recorded. */
 export const IN_DOUBT_ASK_OPTIONS: readonly AskOption[] = [
-  { id: 'sent', label: 'Sent' },
-  { id: 'retry', label: 'No — retry' },
-  { id: 'skip', label: 'Skip' },
+  { id: 'sent', label: 'It went through' },
+  { id: 'retry', label: 'It did not' },
+  { id: 'skip', label: 'I don’t know' },
 ];
 
 // ────────────────────────────────────────────────────────────────
@@ -165,7 +168,16 @@ export interface InDoubtAsk {
   handler: AskHandlerRef;
 }
 
+/** 2026-12-25 — a moment as a message says it: "25 December 2026 at 20:29 UTC". The gateway is told no time zone, so it names
+ *  the one it writes. */
+export const momentInWords = (ms: number): string =>
+  `${new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' }).format(ms)} UTC`;
+
 /** Build the `notification.ask` for one `in_doubt` commit (A.1).
+ *
+ *  2026-12-25 — its words. "Recued dispatched “mail-send” (mail-send) at 2026-12-25T20:29:11.133Z, then crashed before the outcome
+ *  could be confirmed. Did it complete?" reached the owner's phone after an email whose mail server was off: nothing had
+ *  crashed (since D-261 a call whose answer is lost asks this too). It also says that no answer starts it again (I-2).
  *
  *  The handler `payload` carries exactly what the durable `on_answer`
  *  handler needs to write the reconciliation annotation — `commit_id` +
@@ -174,21 +186,19 @@ export interface InDoubtAsk {
  *  the payload, never a closure (D-158 I-4). */
 export const buildInDoubtAsk = (
   commit: Commit,
-  /** ⚠ OPTIONAL, AND ITS ABSENCE IS THE OLD SENTENCE. Without it this asks about
-   *  “salesforce-catalog” (salesforce-catalog) — `commit.tool` and
-   *  `commit.ingredient` are BOTH the catalog slug for a catalog dispatch, so
-   *  the owner was asked whether an entire vendor integration completed. With
-   *  the manifest the same commit names the actual operation. */
+  /** ⚠ OPTIONAL, AND WITHOUT IT THE QUESTION HAS ONLY THE CALL'S ID. That is
+   *  “salesforce-catalog” for a catalog dispatch — `commit.tool` and
+   *  `commit.ingredient` are BOTH the catalog slug there, so the owner was
+   *  asked whether an entire vendor integration completed. With the manifest
+   *  the same commit names the actual operation (`describeCommitOperation`). */
   describe?: (commit: Commit) => string | null,
 ): InDoubtAsk => {
-  const dispatchedIso = new Date(commit.dispatched_at).toISOString();
-  const named = describe?.(commit) ?? null;
+  const named = describe?.(commit) ?? commit.tool;
   const message: NotificationMessage = {
     title: 'Unconfirmed action',
     text:
-      `Recued dispatched ${named !== null ? `“${named}”` : `“${commit.tool}” (${commit.ingredient})`} at `
-      + `${dispatchedIso}, then crashed before the outcome could be `
-      + `confirmed. Did it complete?`,
+      `Recued started “${named}” on ${momentInWords(commit.dispatched_at)} and cannot tell whether it went through. `
+      + 'Did it? Recued does not do it again by itself.',
   };
   const handler: AskHandlerRef = {
     kind: IN_DOUBT_HANDLER_KIND,

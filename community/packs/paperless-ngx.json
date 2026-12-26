@@ -4,7 +4,7 @@
   "publisher": "recued-core",
   "name": "Paperless documents",
   "description": "Use Paperless documents to connect selected document expiry dates to Yours. Review one document or a batch, import once or keep dates current with a scheduled sync, and pause or ignore source links while keeping your assets and reminders.",
-  "version": 7,
+  "version": 8,
   "bundled": true,
   "recipes": [],
   "requires": [
@@ -307,25 +307,25 @@
     {
       "type": "recipe",
       "slug": "find-paperless-documents",
-      "version": 5,
+      "version": 6,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "preview-paperless-sync",
-      "version": 5,
+      "version": 6,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "configure-paperless-sync",
-      "version": 5,
+      "version": 6,
       "visible": false
     },
     {
       "type": "recipe",
       "slug": "sync-paperless-documents",
-      "version": 5,
+      "version": 6,
       "visible": true
     },
     {
@@ -337,25 +337,25 @@
     {
       "type": "recipe",
       "slug": "set-paperless-sync-state",
-      "version": 5,
+      "version": 6,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "ignore-paperless-document",
-      "version": 5,
+      "version": 6,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "record-asset-evidence-paperless",
-      "version": 5,
+      "version": 6,
       "visible": false
     },
     {
       "type": "recipe",
       "slug": "paperless-sync-require-records-runtime",
-      "version": 1,
+      "version": 2,
       "visible": false
     }
   ],

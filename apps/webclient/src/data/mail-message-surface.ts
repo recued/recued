@@ -1,3 +1,4 @@
+import { emailSetupHref } from '../automation/email-automation-entry.js';
 import { createMailAttachmentsSurface, MAIL_ATTACHMENTS_STYLES, type MailAttachmentsCaller } from './mail-attachments-surface.js';
 import type { MailAttachmentVersionCaller } from './mail-attachment-version-review.js';
 import type { ChatFileListCaller } from '../chat/existing-file-picker.js';
@@ -24,6 +25,9 @@ import { mailDraftRecipients, readMailDraftPage } from '../mail/mail-draft-searc
 import { openMailSnoozeDialog } from '../mail/mail-snooze-dialog.js';
 import { openMailMoveFolderDialog } from '../mail/mail-move-folder-dialog.js';
 import { openMailLabelsDialog } from '../mail/mail-labels-dialog.js';
+import {
+  ARRIVAL_SUGGESTIONS_SLOT, ARRIVAL_SUGGESTIONS_STYLES, createEmailArrivalSuggestions, type ArrivalSuggestionCallers,
+} from '../automation/arrival-suggestions.js';
 
 export interface MailMessageCallers {
   followUps?: MailFollowUpCallers;
@@ -38,6 +42,8 @@ export interface MailMessageCallers {
   allInboxes?: (input: MailAllInboxesRequest) => Promise<MailAllInboxesResult>;
   inboxList?: (input: MailInboxListRequest) => Promise<MailInboxListResult>;
   snooze?: (input: MailSnoozeChangeRequest) => Promise<MailSnoozeState>;
+  /** D-348 slice 4c — the suggestions made for a received email, shown on it. */
+  arrivalSuggestions?: ArrivalSuggestionCallers;
 }
 interface MailConversationScroll {
   slug: string;
@@ -47,7 +53,7 @@ interface MailConversationScroll {
   anchor: { record_id: string; offset: number } | null;
 }
 
-export const MAIL_MESSAGE_STYLES = MAIL_ATTACHMENTS_STYLES + MAIL_FIND_STYLES + `
+export const MAIL_MESSAGE_STYLES = MAIL_ATTACHMENTS_STYLES + MAIL_FIND_STYLES + ARRIVAL_SUGGESTIONS_STYLES + `
 .data-mail-conversation { min-width: 0; display: grid; gap: 18px; }
 .data-mail-conversation-head { display: grid; gap: 8px; }
 .data-mail-conversation-heading { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
@@ -370,6 +376,12 @@ export const createMailMessageSurface = (opts: {
       void refreshReplyDrafts();
     }
   };
+  const suggestions = opts.callers.arrivalSuggestions
+    ? createEmailArrivalSuggestions(opts.document, opts.callers.arrivalSuggestions) : undefined;
+  /** D-348 slice 4c — the email shown, when a suggestion can be on it: one received. */
+  const suggestionEmail = (): { slug: string; record_id: string } | null =>
+    snapshot && messages.find(item => item.record_id === snapshot!.record_id)?.direction !== 'outbound'
+      ? { slug: snapshot.slug, record_id: snapshot.record_id } : null;
   const followUps = opts.callers.followUps ? createMailFollowUpSurface({
     document: opts.document, callers: opts.callers.followUps, now: opts.now, timeZone: opts.timeZone,
     openDraft: openSaved,
@@ -388,7 +400,7 @@ export const createMailMessageSurface = (opts: {
     opts.onSelectedRecord?.(ref.slug, {
       record_id: selected.record_id, source_id: selected.source_id, received_at: selected.received_at,
       modified_at: selected.modified_at, size_bytes: selected.size_bytes,
-      hot_fields: { from: selected.from, to: selected.to, subject: selected.subject,
+      hot_fields: { from: selected.from, ...(selected.sender_name ? { sender_name: selected.sender_name } : {}), to: selected.to, subject: selected.subject,
         thread_id: conversation.thread_id, direction: selected.direction, folder: selected.folder,
         is_read: selected.is_read, is_flagged: selected.is_flagged === true, has_attachments: selected.has_attachments },
     });
@@ -823,6 +835,8 @@ export const createMailMessageSurface = (opts: {
       primary !== forward ? forward : '',
     ].join('');
     const workActions = [
+      snapshot && messages.find(item => item.record_id === snapshot!.record_id)?.direction !== 'outbound'
+        ? `<a class="data-button" data-mail-focus="email-help" href="${e(emailSetupHref('support', snapshot.slug))}">Help me with emails like this</a>` : '',
       snapshot && ref && opts.followWorkHref ? `<a class="data-button" data-mail-focus="follow-work" href="${e(opts.followWorkHref(ref))}">Follow this work</a>` : '',
       snapshot?.reminder_ref && followUps && messages.find(item => item.record_id === snapshot!.record_id)?.direction === 'outbound'
         ? button('follow-up', 'Follow up if no reply') : '',
@@ -871,13 +885,13 @@ export const createMailMessageSurface = (opts: {
       ${desktop && snapshot?.body != null ? find.renderTrigger() : ''}
       ${draftChoices}${snapshot ? '' : button('refresh', 'Refresh email', 'refresh')}</div>`;
     const readStatus = state ? `<p class="data-mail-message-note" aria-label="Email status">${stateNeedsCheck ? 'Last confirmed: ' : state.verified ? '' : 'Last synced: '}${state.is_read ? 'Read' : 'Unread'}${state.is_flagged ? ' · Starred' : ''}</p>` : '';
-    const envelope = snapshot ? `<dl${desktop ? ` id="mail-envelope"${messageDetailsOpen ? '' : ' hidden'}` : ''}><dt>From</dt><dd>${e(snapshot.from)}</dd><dt>To</dt><dd>${e(snapshot.to.join(', '))}</dd>
+    const envelope = snapshot ? `<dl${desktop ? ` id="mail-envelope"${messageDetailsOpen ? '' : ' hidden'}` : ''}><dt>From</dt><dd>${e(snapshot.sender_name ? `${snapshot.sender_name} <${snapshot.from}>` : snapshot.from)}</dd><dt>To</dt><dd>${e(snapshot.to.join(', '))}</dd>
       ${snapshot.cc.length ? `<dt>Cc</dt><dd>${e(snapshot.cc.join(', '))}</dd>` : ''}</dl>` : '';
     const messageDetails = desktop && snapshot ? `<div class="data-mail-message-envelope">
       <button type="button" class="data-mail-message-envelope-button" ${action('details')} data-mail-focus="message-details"
         aria-expanded="${messageDetailsOpen}" aria-controls="mail-envelope"><span aria-hidden="true">▸</span>Message details</button>
       ${readStatus}${envelope}</div>` : readStatus + envelope;
-    const reading = `${!snapshot ? '' : snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `
+    const reading = `${suggestions && suggestionEmail() ? ARRIVAL_SUGGESTIONS_SLOT : ''}${!snapshot ? '' : snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `
       ${desktop ? '' : `<div class="data-mail-message-body-tools">${find.renderTrigger()}</div>`}
       <pre data-mail-message-body tabindex="0" aria-label="Email text">\n${find.renderBody()}</pre>`}
       ${snapshot ? opts.reminderHtml?.(snapshot) ?? '' : ''}
@@ -1031,12 +1045,12 @@ export const createMailMessageSurface = (opts: {
       </section>`;
       const subject = conversation.anchor.subject;
       const label = (message: MailConversationItem): string => message.direction === 'outbound' ? 'Sent' : message.direction === 'inbound' ? 'Received' : 'Email';
-      const sender = (message: MailConversationItem): string => message.direction === 'outbound' ? `You${message.to.length ? ` → ${message.to.slice(0, 2).join(', ')}${message.to.length > 2 ? ` +${message.to.length - 2} more` : ''}` : ''}` : message.from || 'Unknown sender';
+      const sender = (message: MailConversationItem): string => message.direction === 'outbound' ? `You${message.to.length ? ` → ${message.to.slice(0, 2).join(', ')}${message.to.length > 2 ? ` +${message.to.length - 2} more` : ''}` : ''}` : message.sender_name || message.from || 'Unknown sender';
       const older = conversation.next_before
         ? `<button type="button" class="data-button data-mail-conversation-older" data-mail-focus="older" ${action('older')}${busy(olderLoading || refreshing || opening || mutating)}>${olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>`
         : olderLoaded ? '<p class="data-mail-message-note" role="status" tabindex="-1" data-mail-focus="older">All available synced messages are loaded.</p>' : '';
       const index = `<nav id="mail-conversation-index" class="data-mail-conversation-index" aria-label="Messages in this conversation"${desktop && !threadPickerOpen ? ' hidden' : ''}>
-        ${messages.map(message => `<button type="button" ${action('select')} data-mail-record="${e(message.record_id)}" data-mail-focus="index:${e(message.record_id)}" aria-current="${ref!.record_id === message.record_id}"><strong>${e(sender(message))}</strong><span>${label(message)}${!message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''} · ${e(formatClientDateTime(message.received_at))}</span></button>`).join('')}
+        ${messages.map(message => `<button type="button" ${action('select')} data-mail-record="${e(message.record_id)}" data-mail-focus="index:${e(message.record_id)}" aria-current="${ref!.record_id === message.record_id}"><strong>${e(sender(message))}</strong><span>${label(message)}${!message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''} · ${e(formatClientDateTime(message.received_at, { includeSeconds: false }))}</span></button>`).join('')}
       </nav>`;
       const picker = messages.length > 1 ? `<button type="button" class="data-button data-mail-thread-picker" data-mail-focus="thread-picker"
         ${action('thread-picker')} aria-expanded="${threadPickerOpen}" aria-controls="mail-conversation-index"><span aria-hidden="true">▸</span>Messages (${messages.length})</button>` : '';
@@ -1060,7 +1074,7 @@ export const createMailMessageSurface = (opts: {
             const selected = message.record_id === ref!.record_id, isOpen = selected && expanded;
             return `<section class="data-mail-conversation-card${selected ? ' is-selected' : ''}">
               <button type="button" class="data-mail-conversation-toggle" ${action('toggle')} data-mail-record="${e(message.record_id)}" data-mail-focus="card:${e(message.record_id)}" aria-expanded="${isOpen}" aria-controls="mail-message-panel-${index}">
-                <strong>${e(sender(message))}</strong><time>${e(formatClientDateTime(message.received_at))}</time>
+                <strong>${e(sender(message))}</strong><time>${e(formatClientDateTime(message.received_at, { includeSeconds: false }))}</time>
                 ${message.subject && message.subject !== subject ? `<span class="data-mail-conversation-subject">${e(message.subject)}</span>` : ''}
                 <span class="data-mail-conversation-labels">${label(message)}${message.folder && message.folder.toLowerCase() !== label(message).toLowerCase() ? ` · ${e(message.folder)}` : ''}${message.direction !== 'outbound' && !message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''}${message.has_attachments ? ' · Attachments' : ''} · ${isOpen ? 'Collapse' : 'Read email'}</span>
                 ${!isOpen && message.snippet ? `<span class="data-mail-conversation-preview">${e(message.snippet)}</span>` : ''}
@@ -1208,10 +1222,13 @@ export const createMailMessageSurface = (opts: {
     },
     // The route also repaints on unrelated mail-fact and connection updates.
     captureFocus: (active: HTMLElement | null | undefined): { slug: string; record_id: string; key: string } | null => {
+      suggestions?.capture(active);
       const key = active?.getAttribute('data-mail-focus');
       return key && ref ? { slug: ref.slug, record_id: ref.record_id, key } : null;
     },
     restoreFocus: (root: HTMLElement, previous: { slug: string; record_id: string; key: string } | null): void => {
+      // The suggestions' cards are nodes of their own, kept across paints: back into their slot first, with their focus.
+      suggestions?.place(root, suggestionEmail());
       if (!previous || previous.slug !== ref?.slug || previous.record_id !== ref.record_id) return;
       const target = Array.from(root.querySelectorAll<HTMLElement>('[data-mail-focus]'))
         .find(node => node.getAttribute('data-mail-focus') === previous.key && node.getClientRects().length !== 0)
@@ -1242,6 +1259,6 @@ export const createMailMessageSurface = (opts: {
     hasUnsavedChanges: (): boolean => compose?.hasUnsavedChanges() === true || followUps?.hasUnsavedChanges() === true || opts.reminderLifecycle?.hasDraft() === true,
     hasInFlightWork: (): boolean => opening || mutating || compose?.hasInFlightWork() === true || followUps?.hasInFlightWork() === true || opts.reminderLifecycle?.pending() === true,
     isReading: (): boolean => loading || opening || refreshing || olderLoading,
-    dispose: (): void => { snoozeDialog?.abort(); filingDialog?.abort(); opts.reminderLifecycle?.reset(); followUps?.dispose(); attachments.dispose(); find.reset(); disposed = true; generation++; readGeneration++; compose?.destroy(); portal?.remove(); },
+    dispose: (): void => { snoozeDialog?.abort(); filingDialog?.abort(); opts.reminderLifecycle?.reset(); followUps?.dispose(); suggestions?.dispose(); attachments.dispose(); find.reset(); disposed = true; generation++; readGeneration++; compose?.destroy(); portal?.remove(); },
   };
 };

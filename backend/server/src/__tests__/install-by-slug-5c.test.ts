@@ -31,6 +31,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   BULK_INSTALL_PACK_VERSION,
   BULK_PACK_INSTALL_PERMISSION,
+  OWNER_CONTRACT_ID,
+  recipeGrantEntry,
   RpcError,
   type BulkPackManifest,
   type RecipeDefinition,
@@ -41,10 +43,15 @@ import {
   handlePacksInstall,
   installPackBySlug,
   installRecipeBySlug,
+  makePackInstallHandlers,
+  packInstallWrites,
+  previewRecipeInstallBySlug,
   resolvePackBySlug,
 } from '../pack-install-handler.js';
-import { recordPackInventory } from '../pack-inventory.js';
+import { recordPackInventory, removePackInventory } from '../pack-inventory.js';
+import { installRecipeGrantSeed } from '../recipe-grant-seed.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
+import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractStore } from '../storage/contract-store.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -690,6 +697,345 @@ describe('installRecipeBySlug — marketplace-fetch path', () => {
   });
 });
 
+// Discover installs the packs a recipe needs first, and such a pack usually has the recipe itself. The recipe is then
+// that pack's (D-247 D6), so its own install, sent next, has nothing left to write.
+describe('installRecipeBySlug — a recipe an installed pack has', () => {
+  const at = (version: number, publisher_id = 'recued-core'): MarketplaceRecipeResult =>
+    marketplaceRow('remote-recipe', publisher_id, { ...recipeDef('remote-recipe'), version });
+  /** What a page sends once the pack is in: the marketplace now serves `row`. */
+  const installAfterThePack = async (row: MarketplaceRecipeResult, over: { packGone?: true } = {}) => {
+    const contractStore = createContractStore(db);
+    const pack = await installPackBySlug(
+      { recipeStore, contractStore, packDir: dir,
+        marketplaceFetch: makeMockFetch({ packs: { 'remote-pack': baseManifest() }, recipes: { 'remote-recipe': at(1) } }) },
+      { slug: 'remote-pack', granted_permissions: [BULK_PACK_INSTALL_PERMISSION] },
+    );
+    expect(pack.result.ok).toBe(true);
+    const before = recipeStore.getStored('remote-recipe');
+    expect(before?.pack_slug).toBe('remote-pack');
+    if (over.packGone) removePackInventory(contractStore, 'remote-pack');
+    const saved: string[] = [];
+    const { result } = await installRecipeBySlug(
+      { recipeStore, contractStore, marketplaceFetch: makeMockFetch({ recipes: { 'remote-recipe': row } }),
+        aroundUpdate: async (update, updated) => { saved.push(updated()); return update(); } },
+      { slug: 'remote-recipe' },
+    );
+    return { result, before, after: recipeStore.getStored('remote-recipe'), saved };
+  };
+
+  it('is installed already at the version the pack brought: the install succeeds and writes nothing', async () => {
+    const { result, before, after, saved } = await installAfterThePack(at(1));
+    expect(result).toMatchObject({ ok: true, recipe_id: 'remote-recipe', version: 1, publisher_id: 'recued-core' });
+    expect(after).toEqual(before);
+    expect(saved).toEqual([]);
+  });
+
+  it('gets a newer version with its pack, never on its own: the answer names the pack to open', async () => {
+    const { result, before, after, saved } = await installAfterThePack(at(2));
+    expect(result).toMatchObject({ ok: false, failure: { code: 'bundle_pack_required', pack_slug: 'remote-pack' } });
+    expect(after).toEqual(before);
+    expect(saved).toEqual([]);
+  });
+
+  it("names a Records pack by its own name, not by its inventory's", async () => {
+    const contractStore = createContractStore(db);
+    recipeStore.save(recipeDef('remote-recipe'), 'recued-core', 'pair-sync', 1, 'records-4f2a');
+    recordPackInventory(contractStore, {
+      pack_slug: 'records-4f2a', authored_pack_slug: 'rental-book', publisher: 'recued-core', pack_version: 1, contents: [], installed_at: 1,
+    });
+    const { result } = await installRecipeBySlug(
+      { recipeStore, contractStore, marketplaceFetch: makeMockFetch({ recipes: { 'remote-recipe': at(2) } }) }, { slug: 'remote-recipe' });
+    expect(result).toMatchObject({ ok: false, failure: { code: 'bundle_pack_required', pack_slug: 'rental-book' } });
+  });
+
+  it("is not another publisher's recipe of the same id", async () => {
+    const { result, before, after } = await installAfterThePack(at(1, 'other-publisher'));
+    expect(result).toMatchObject({ ok: false, failure: { code: 'bundle_pack_required', pack_slug: 'remote-pack' } });
+    expect(after).toEqual(before);
+  });
+
+  it('installs as the owner\'s own when the pack it is filed under is no longer installed', async () => {
+    const { result, after, saved } = await installAfterThePack(at(2), { packGone: true });
+    expect(result).toMatchObject({ ok: true, version: 2 });
+    expect(after).toMatchObject({ version: 2, pack_slug: null });
+    expect(saved).toEqual(['Name of remote-recipe']);
+  });
+});
+
+/** A recipe of the owner's under the id of the one the marketplace serves. */
+const theirs = (over: Partial<RecipeDefinition> = {}): RecipeDefinition => {
+  const recipe = recipeDef('remote-recipe');
+  return { ...recipe, metadata: { ...recipe.metadata, name: 'My own check' }, ...over } as RecipeDefinition;
+};
+
+// D-182, amended 2026-12-23 — a pack's recipe takes the place of the owner's under the same id: only once they say so.
+describe('installPackBySlug — a recipe the owner wrote or changed', () => {
+  const deps = (packs: Record<string, BulkPackManifest> = { 'remote-pack': baseManifest() }) => ({
+    recipeStore, contractStore: createContractStore(db), packDir: dir,
+    marketplaceFetch: makeMockFetch({ packs, recipes: {
+      'remote-recipe': marketplaceRow('remote-recipe', 'recued-core'), 'front-recipe': marketplaceRow('front-recipe', 'recued-core'),
+    } }),
+  });
+  const install = async (over: Record<string, unknown> = {}, on = deps()) =>
+    (await installPackBySlug(on, { slug: 'remote-pack', granted_permissions: [BULK_PACK_INSTALL_PERMISSION], ...over })).result;
+  const asks = {
+    ok: false, installed: [],
+    failure: {
+      code: 'permission_denied',
+      own_recipes: [{ recipe_id: 'remote-recipe', name: 'My own check', pack_name: 'install-seam-5c remote pack' }],
+    },
+  };
+
+  it('is named, and nothing is installed; once the owner agrees it goes ahead and keeps theirs', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const before = recipeStore.getStored('remote-recipe');
+    const refused = await install();
+    expect(refused).toMatchObject(asks);
+    expect(refused.failure?.message).toContain('“My own check”');
+    expect(recipeStore.getStored('remote-recipe')).toEqual(before);
+
+    expect(await install({ replace_own_recipes: ['remote-recipe'] })).toMatchObject({ ok: true });
+    expect(recipeStore.getStored('remote-recipe')).toMatchObject({ pack_slug: 'remote-pack', publisher_id: 'recued-core' });
+    expect(recipeStore.ownCopy!('remote-recipe')).toMatchObject({ recipe_json: before!.recipe_json, publisher_id: 'kitchen' });
+    // An update of that pack asks nothing: the recipe is the pack's now.
+    expect(await install()).toMatchObject({ ok: true });
+  });
+
+  it('is asked about when the answer names another recipe only', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    expect(await install({ replace_own_recipes: ['front-recipe'] })).toMatchObject(asks);
+  });
+
+  it('is asked about under the publisher it was downloaded from too, once they changed it', async () => {
+    recipeStore.save(theirs(), 'recued-core', 'inline', 1);
+    expect(await install()).toMatchObject(asks);
+  });
+
+  it("is asked about when it is another publisher's", async () => {
+    recipeStore.save(theirs(), 'someone-else', 'pair-sync', 1);
+    expect(await install()).toMatchObject(asks);
+  });
+
+  it('is not asked about when it is an earlier download of the same recipe, or says the same', async () => {
+    recipeStore.save(theirs({ version: 0 }), 'recued-core', 'pair-sync', 1);
+    expect(await install()).toMatchObject({ ok: true });
+    recipeStore.delete('remote-recipe');
+    recipeStore.save(recipeDef('remote-recipe'), 'kitchen', 'inline', 1);
+    expect(await install()).toMatchObject({ ok: true });
+  });
+
+  it("is not asked about when it is another pack's, not theirs", async () => {
+    recipeStore.save(theirs(), 'someone-else', 'pair-sync', 1, 'other-pack');
+    expect(await install()).toMatchObject({ ok: true });
+  });
+
+  // Its door is the owner's: the install refuses to take it over, whatever they answer.
+  it('is not asked about when it has a webhook: the install is refused at once', async () => {
+    recipeStore.save(theirs({ webhook_triggers: [{ binding: 'generic_delivery', event_types: ['delivery'] }] }), 'kitchen', 'inline', 1);
+    const refused = await install();
+    expect(refused).toMatchObject({ ok: false, failure: { code: 'validator_rejected', message: expect.stringContaining('cannot shadow webhook recipe') } });
+    expect(refused.failure).not.toHaveProperty('own_recipes');
+  });
+
+  it('is asked about before the first pack goes in, when a pack the install brings in has it', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const on = deps({
+      'remote-pack': baseManifest(),
+      'front-pack': baseManifest({
+        slug: 'front-pack', name: 'Front', recipes: [{ slug: 'front-recipe', version: 1 }], dependencies: [{ type: 'pack', slug: 'remote-pack' }],
+      }),
+    });
+    expect(await install({ slug: 'front-pack' }, on)).toMatchObject(asks);
+    expect(recipeStore.getStored('front-recipe')).toBeNull();
+    expect(await install({ slug: 'front-pack', replace_own_recipes: ['remote-recipe'] }, on)).toMatchObject({ ok: true });
+    expect(recipeStore.getStored('remote-recipe')?.pack_slug).toBe('remote-pack');
+  });
+
+  // The warning about AI automations reads the same walk as a plan, and is asked first.
+  it('does not stop a plan of the install', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const writes = await packInstallWrites(deps(), 'packs.installBySlug', { slug: 'remote-pack', granted_permissions: [BULK_PACK_INSTALL_PERMISSION] });
+    expect(writes?.map(({ recipe }) => recipe.recipe_id)).toEqual(['remote-recipe']);
+  });
+
+  it('refuses an answer that is not a list of recipe ids', async () => {
+    for (const replace_own_recipes of ['remote-recipe', [1], ['']]) {
+      await expect(install({ replace_own_recipes })).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  });
+});
+
+// D-182, amended 2026-12-23 — so does the marketplace's own version of it, when they update it in Discover. Nothing can be
+// removed later to bring theirs back, so they choose whether it is kept.
+describe('installRecipeBySlug — a recipe the owner wrote or changed', () => {
+  const update = async (over: Record<string, unknown> = {}, on: Partial<Parameters<typeof installRecipeBySlug>[0]> = {}) =>
+    (await installRecipeBySlug({
+      recipeStore,
+      marketplaceFetch: makeMockFetch({ recipes: {
+        'remote-recipe': marketplaceRow('remote-recipe', 'recued-core', { ...recipeDef('remote-recipe'), version: 4 }),
+      } }),
+      ...on,
+    }, { slug: 'remote-recipe', ...over })).result;
+  const asks = {
+    ok: false,
+    failure: { code: 'own_recipe', own_recipe: { name: 'My own check', copy_name: 'My version of My own check' } },
+  };
+  const ids = () => recipeStore.listStored().map(({ recipe_id }) => recipe_id).sort();
+
+  it('is named, with the name a copy of it would get, and nothing changes', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const before = recipeStore.listStored();
+    const refused = await update();
+    expect(refused).toMatchObject(asks);
+    expect(refused).toMatchObject({ failure: { message: expect.stringContaining('“My own check”') } });
+    expect(recipeStore.listStored()).toEqual(before);
+  });
+
+  it("'replace' puts the marketplace's in its place, and keeps no copy", async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    expect(await update({ own_recipe: 'replace' })).toMatchObject({ ok: true, version: 4 });
+    expect(recipeStore.getStored('remote-recipe')).toMatchObject({ version: 4, publisher_id: 'recued-core', source: 'pair-sync' });
+    expect(ids()).toEqual(['remote-recipe']);
+    // The next update asks nothing: the recipe is a download now.
+    expect(await update()).toMatchObject({ ok: true });
+  });
+
+  it("'copy' first saves theirs as a recipe of its own, the same but for its id and name", async () => {
+    recipeStore.save(theirs({ ttl: 77 }), 'kitchen', 'inline', 1);
+    expect(await update({ own_recipe: 'copy' })).toMatchObject({ ok: true, version: 4 });
+    expect(recipeStore.getStored('remote-recipe')).toMatchObject({ version: 4, publisher_id: 'recued-core' });
+    const copy = recipeStore.getStored('remote-recipe-copy');
+    expect(copy).toMatchObject({ publisher_id: 'kitchen', source: 'inline', pack_slug: null });
+    expect(JSON.parse(copy!.recipe_json)).toEqual({
+      ...theirs({ ttl: 77 }),
+      recipe_id: 'remote-recipe-copy',
+      metadata: { ...theirs().metadata, name: 'My version of My own check' },
+    });
+  });
+
+  it('gives each further copy an id and a name of its own', async () => {
+    for (const ttl of [77, 78]) {
+      recipeStore.save(theirs({ ttl }), 'kitchen', 'inline', 1);
+      await update({ own_recipe: 'copy' });
+    }
+    expect(ids()).toEqual(['remote-recipe', 'remote-recipe-copy', 'remote-recipe-copy-2']);
+    expect(['remote-recipe-copy', 'remote-recipe-copy-2'].map((id) => [recipeStore.get(id)?.ttl, recipeStore.get(id)?.metadata.name]))
+      .toEqual([[77, 'My version of My own check'], [78, 'My version 2 of My own check']]);
+    // The question names the one it would get.
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    expect(await update()).toMatchObject({ failure: { own_recipe: { copy_name: 'My version 3 of My own check' } } });
+  });
+
+  it("is asked about under the publisher it was downloaded from too, once they changed it, and when it is another publisher's", async () => {
+    recipeStore.save(theirs(), 'recued-core', 'inline', 1);
+    expect(await update()).toMatchObject(asks);
+    recipeStore.save(theirs(), 'someone-else', 'pair-sync', 1);
+    expect(await update()).toMatchObject(asks);
+  });
+
+  it('is not asked about when it is an earlier download, or says the same, whatever the answer', async () => {
+    recipeStore.save(theirs(), 'recued-core', 'pair-sync', 1);
+    expect(await update()).toMatchObject({ ok: true });
+    recipeStore.save(recipeStore.get('remote-recipe')!, 'kitchen', 'inline', 1); // saved in the Kitchen as it was
+    expect(await update()).toMatchObject({ ok: true });
+    recipeStore.save(recipeStore.get('remote-recipe')!, 'kitchen', 'inline', 1);
+    expect(await update({ own_recipe: 'copy' })).toMatchObject({ ok: true });
+    expect(ids()).toEqual(['remote-recipe']);
+  });
+
+  it('leaves no copy behind when the update cannot be saved', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const before = recipeStore.listStored();
+    const held: RecipeStore = {
+      ...recipeStore,
+      save: (recipe, publisher_id, ...rest) => {
+        if (publisher_id === 'recued-core') throw new Error('held by a release');
+        recipeStore.save(recipe, publisher_id, ...rest);
+      },
+    };
+    await expect(update({ own_recipe: 'copy' }, { recipeStore: held })).rejects.toThrow('held by a release');
+    expect(recipeStore.listStored()).toEqual(before);
+  });
+
+  it("neither the copy nor the marketplace's is on for the owner's AI where theirs was off", async () => {
+    const grants = createContractGrantEntryStore(createContractStore(db));
+    installRecipeGrantSeed({ store: recipeStore, grants, now: () => 1 });
+    const on = (publisher_id: string, recipe_id: string) => grants.get(OWNER_CONTRACT_ID, recipeGrantEntry(publisher_id, recipe_id));
+    const marketplaceFetch = makeMockFetch({ recipes: {
+      'remote-recipe': marketplaceRow('remote-recipe', 'recued-core', { ...recipeDef('remote-recipe'), version: 4, chat_exposed: true }),
+    } });
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    expect(on('kitchen', 'remote-recipe')).toBe(true);
+    grants.set(OWNER_CONTRACT_ID, recipeGrantEntry('kitchen', 'remote-recipe'), false, 2, undefined, 'hand');
+
+    await update({ own_recipe: 'copy' }, { grantEntryStore: grants, marketplaceFetch });
+    expect(recipeStore.getStored('remote-recipe-copy')).not.toBeNull();
+    expect([on('kitchen', 'remote-recipe-copy'), on('recued-core', 'remote-recipe')]).toEqual([false, false]);
+  });
+
+  it('refuses an answer it does not know', async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    for (const own_recipe of ['keep', '', true, null]) {
+      await expect(update({ own_recipe })).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  });
+});
+
+// D-182, amended 2026-12-23 — Discover brings in the packs a recipe needs before the recipe. It asks first what the recipe's
+// install would refuse, so that neither the owner's Cancel nor a recipe that cannot go in leaves those packs behind.
+describe('previewRecipeInstallBySlug — what the install would refuse, before anything goes in', () => {
+  const served = (metadata: Record<string, unknown> = {}) => {
+    const recipe = recipeDef('remote-recipe');
+    return marketplaceRow('remote-recipe', 'recued-core', { ...recipe, version: 4, metadata: { ...recipe.metadata, ...metadata } } as RecipeDefinition);
+  };
+  const deps = (row: MarketplaceRecipeResult = served()) => ({ recipeStore, marketplaceFetch: makeMockFetch({ recipes: { 'remote-recipe': row } }) });
+  /** As the page asks it. */
+  const ask = async (on: Parameters<typeof makePackInstallHandlers>[0] = deps(), slug = 'remote-recipe') =>
+    makePackInstallHandlers(on)!.handlers['recipe.install_preview']({ slug }, {} as never);
+
+  it("names the owner's own recipe in the install's own words, and writes nothing", async () => {
+    recipeStore.save(theirs(), 'kitchen', 'inline', 1);
+    const before = recipeStore.listStored();
+    const preview = await ask();
+    expect(preview.failure).toMatchObject({ code: 'own_recipe', own_recipe: { name: 'My own check', copy_name: 'My version of My own check' } });
+    expect((await installRecipeBySlug(deps(), { slug: 'remote-recipe' })).result).toEqual({ ok: false, failure: preview.failure });
+    expect(recipeStore.listStored()).toEqual(before);
+  });
+
+  it('has nothing to say of one that would go in, and saves none', async () => {
+    expect(await ask()).toEqual({});
+    expect(recipeStore.listStored()).toEqual([]);
+    recipeStore.save(theirs({ version: 0 }), 'recued-core', 'pair-sync', 1);
+    expect(await ask()).toEqual({});
+    expect(recipeStore.getStored('remote-recipe')?.version).toBe(0);
+  });
+
+  it('says why when it cannot go in: one that needs a newer Recued, one the marketplace does not have', async () => {
+    const newer = deps(served({ min_recued_version: '99.1.1' }));
+    const { failure } = await ask(newer);
+    expect(failure?.code).toBe('version_mismatch');
+    expect((await installRecipeBySlug(newer, { slug: 'remote-recipe' })).result).toEqual({ ok: false, failure });
+    expect((await ask(deps(), 'nowhere')).failure?.code).toBe('not_found');
+  });
+
+  // A pack the owner added from a file keeps its recipes as theirs.
+  it('has nothing to say of one an installed pack has, from a file too: the install saves nothing', async () => {
+    const contractStore = createContractStore(db);
+    recordPackInventory(contractStore, { pack_slug: 'remote-pack', publisher: 'recued-core', pack_version: 1, contents: [], installed_at: 1 });
+    for (const source of ['pair-sync', 'inline'] as const) {
+      recipeStore.save(theirs({ version: 4 }), 'recued-core', source, 1, 'remote-pack');
+      expect(await ask({ ...deps(), contractStore })).toEqual({});
+      expect((await installRecipeBySlug({ ...deps(), contractStore }, { slug: 'remote-recipe' })).result.ok).toBe(true);
+    }
+  });
+
+  it('throws bad_request on a missing slug', async () => {
+    for (const args of [undefined, {}, { slug: '' }, { slug: 4 }]) {
+      await expect(previewRecipeInstallBySlug(deps(), args as never)).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  });
+});
+
 // ────────────────────────────────────────────────────────────────
 // Add-a-pack (2026-07-01) — resolvePackBySlug (manifest-only consent preview)
 // ────────────────────────────────────────────────────────────────
@@ -802,5 +1148,11 @@ describe('install-manifest marker — which call sites opt in', () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].marked).toBe(true);
+  });
+
+  it('previewRecipeInstallBySlug NEVER marks — the install after it does', async () => {
+    const { calls, fetchFn } = capturingFetch({ recipes: { 'solo-recipe': marketplaceRow('solo-recipe', 'recued-core') } });
+    expect(await previewRecipeInstallBySlug({ recipeStore, marketplaceFetch: fetchFn }, { slug: 'solo-recipe' })).toEqual({});
+    expect(calls.map(({ marked }) => marked)).toEqual([false]);
   });
 });

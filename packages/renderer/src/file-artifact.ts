@@ -6,9 +6,12 @@
  *  identity before opening bytes.
  */
 
+import { filePreviewKind } from '@recued/contracts';
+import { humanFileSize } from '@recued/ui-shared/mail-compose';
 import { renderBlockEmpty, renderBlockError } from './block-error.js';
 import { renderBlockLabel } from './label.js';
 import { e } from './escape.js';
+import { displayClock, formatDateTime } from './format.js';
 import { renderActionInline } from './action.js';
 import type { RenderContext } from './types.js';
 
@@ -20,15 +23,30 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
 const nonEmptyString = (value: unknown): string | null =>
   typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 
-const displayBytes = (value: unknown): string =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-    ? `${value.toLocaleString('en-US')} bytes`
-    : 'Unknown size';
+const displayBytes = (value: unknown, short = false): string => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 'Unknown size';
+  return short ? humanFileSize(value) : `${value.toLocaleString('en-US')} bytes`;
+};
 
-const displayTime = (value: unknown): string => {
+const displayTime = (value: unknown, timeZone?: string): string => {
   if (typeof value !== 'number' || !Number.isFinite(value)) return 'Unknown time';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? 'Unknown time' : date.toISOString();
+  if (Number.isNaN(date.getTime())) return 'Unknown time';
+  return timeZone ? formatDateTime(date.toISOString(), timeZone) : date.toISOString();
+};
+
+const fileType = (mime: string): string | undefined => {
+  if (/^(?:text|application)\/csv(?:;|$)/iu.test(mime)) return 'CSV';
+  const kind = filePreviewKind(mime);
+  return kind && { pdf: 'PDF', docx: 'Word document', xlsx: 'Excel spreadsheet', image: 'Image', text: 'Text file' }[kind];
+};
+
+/** Let a buyer check the exact file without making everyone read a checksum. */
+const visitorFacts = (mime: string, size: unknown, created: unknown, context: RenderContext): string => {
+  const type = fileType(mime);
+  return `${type === undefined ? '' : `<dt>Type</dt><dd>${e(type)}</dd>`}
+        <dt>Size</dt><dd>${e(displayBytes(size, true))}</dd>
+        <dt>Created</dt><dd>${e(displayTime(created, displayClock(context).timeZone))}</dd>`;
 };
 
 /** ⚠ The file-artifact descriptor is SERVER-DERIVED (see `OutputType`) — the
@@ -81,15 +99,16 @@ const renderOneFileArtifact = (value: unknown, context: RenderContext = {}): str
   const hostNote = isPublic
     ? ''
     : '<p class="file-artifact-host-note">Authenticated preview/download is available in the Recipes result panel.</p>';
+  const exact = `<dt>Type</dt><dd>${e(mimeType)}</dd>
+        <dt>Size</dt><dd>${e(displayBytes(row.size_bytes))}</dd>
+        <dt>SHA-256</dt><dd><code>${e(sha256)}</code></dd>
+        <dt>Generated</dt><dd>${e(displayTime(row.generated_at))}</dd>`;
   return `
     <article class="file-artifact-card"${ref}>
       <h4>${e(title)}</h4>
       <dl>
         <dt>File</dt><dd>${e(filename)}</dd>
-        <dt>Type</dt><dd>${e(mimeType)}</dd>
-        <dt>Size</dt><dd>${e(displayBytes(row.size_bytes))}</dd>
-        <dt>SHA-256</dt><dd><code>${e(sha256)}</code></dd>
-        <dt>Generated</dt><dd>${e(displayTime(row.generated_at))}</dd>
+        ${isPublic ? visitorFacts(mimeType, row.size_bytes, row.generated_at, context) : exact}
         ${ownerOnlyRows}
         ${nonEmptyString(origin?.submission_id) !== null
           ? `<dt>Response</dt><dd>${e(nonEmptyString(origin?.submission_id)!)}</dd>`
@@ -98,6 +117,7 @@ const renderOneFileArtifact = (value: unknown, context: RenderContext = {}): str
           ? `<dt>Payment</dt><dd>${e(nonEmptyString(payment?.status)!)}</dd>`
           : ''}
       </dl>
+      ${isPublic ? `<details><summary>File details</summary><dl>${exact}</dl></details>` : ''}
       ${hostNote}
       ${action}
       ${decisions}
@@ -106,8 +126,8 @@ const renderOneFileArtifact = (value: unknown, context: RenderContext = {}): str
 };
 
 export const renderFileArtifactBlock = (data: unknown, context: RenderContext = {}, label?: string): string => {
-  if (data === null || data === undefined) return renderBlockEmpty('file_artifact');
+  if (data === null || data === undefined) return renderBlockEmpty('file_artifact', label);
   const values = Array.isArray(data) ? data : [data];
-  if (values.length === 0) return renderBlockEmpty('file_artifact');
+  if (values.length === 0) return renderBlockEmpty('file_artifact', label);
   return `<div class="block file-artifact-block" data-file-mode="read-only">${renderBlockLabel(label)}${values.map((v) => renderOneFileArtifact(v, context)).join('')}</div>`;
 };

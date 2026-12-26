@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type {
   ConnectionOperationProfile,
   IngredientManifest,
+  RecipeErrorCode,
   Task,
   WorkEntityKind,
   WorkEntityPendingWrite,
@@ -355,11 +356,13 @@ const opError = (
   kind: 'config' | 'policy' | 'error' | 'unavailable',
   reason: string,
   error_code?: 'API_NOT_FOUND',
+  recipe_code?: RecipeErrorCode,
 ): GatedCatalogOperationOutcome => ({
   ok: false,
   kind,
   reason,
   ...(error_code !== undefined ? { error_code } : {}),
+  ...(recipe_code !== undefined ? { recipe_code } : {}),
 });
 
 const scriptedOperation = (
@@ -1233,7 +1236,21 @@ describe('dispatch create', () => {
       kind: 'error',
       staged: false,
       reason: expect.stringContaining('carries no'),
+      recipe_code: 'ACTION_DELIVERY_UNCERTAIN',
     });
+  });
+
+  // 2026-12-25 — each reached a workflow's step as a network error, "try again", and a second try makes a second record.
+  it('⛔ a record the app may have made is unsure; a plain refusal keeps the app’s own word for it', async () => {
+    const dispatch = async (...answers: Parameters<typeof scriptedOperation>): Promise<unknown> => {
+      const { executor } = makeExecutor({ runOperation: scriptedOperation(...answers).runOperation });
+      return requireDispatchFailure(await executor.dispatch(requirePrepared(executor.prepare({
+        source_id: SOURCE_ID, kind: 'task', operation: 'create', patch: { title: 'Call the roofer' } }))));
+    };
+    expect(await dispatch(opError('error', 'no answer', undefined, 'ACTION_DELIVERY_UNCERTAIN')))
+      .toEqual({ ok: false, kind: 'error', reason: 'no answer', staged: false, recipe_code: 'ACTION_DELIVERY_UNCERTAIN' });
+    expect(await dispatch(opError('error', 'sign in again', undefined, 'OAUTH_EXPIRED'))).toMatchObject({ recipe_code: 'OAUTH_EXPIRED' });
+    expect(await dispatch(opError('error', 'gateway write failed'))).toEqual({ ok: false, kind: 'error', reason: 'gateway write failed', staged: false });
   });
 });
 
@@ -1636,6 +1653,21 @@ describe('dispatch update', () => {
       dirty_fields: ['title', 'state'],
       attempts: 2,
     });
+  });
+
+  it('a change without an answer is safe to run again, so it is not unsure; an ended sign-in is told as such', async () => {
+    const prior = seedTask({ id: 'task-no-answer', source_record_id: 'rid-no-answer', title: 'Base title', state: 'OPEN', source_version_token: 'v1' });
+    const current = rewriteTask(prior, { title: 'Local title' });
+    const failure = async (...answers: Parameters<typeof scriptedOperation>): Promise<unknown> => {
+      const { executor } = makeExecutor({ runOperation: scriptedOperation(...answers).runOperation });
+      return requireDispatchFailure(await executor.dispatch(prepareUpdate(executor, { title: 'Local title' }), { local_id: prior.id, prior, current }));
+    };
+    const asItWas = opOk(vendorTask('rid-no-answer', { title: 'Base title', state: 'OPEN', updatedAt: VERSION_1 }));
+    expect(await failure(asItWas, opError('error', 'no answer', undefined, 'ACTION_DELIVERY_UNCERTAIN')))
+      .toEqual({ ok: false, kind: 'error', reason: 'no answer', staged: true });
+    // Before the write as after it: the record is read first.
+    expect(await failure(opError('error', 'sign in again', undefined, 'OAUTH_EXPIRED'))).toMatchObject({ staged: true, recipe_code: 'OAUTH_EXPIRED' });
+    expect(await failure(asItWas, opError('error', 'sign in again', undefined, 'OAUTH_EXPIRED'))).toMatchObject({ staged: true, recipe_code: 'OAUTH_EXPIRED' });
   });
 
   it('falls back to a verify read when the write response is unprojectable and restages awaiting_verify when that read fails', async () => {
@@ -3083,8 +3115,18 @@ describe('D-192 — read-through create', () => {
       prepareCreate(harness.executor),
     );
 
-    expect(outcome).toMatchObject({ ok: false, kind: 'error', staged: false });
+    expect(outcome).toMatchObject({ ok: false, kind: 'error', staged: false, recipe_code: 'ACTION_DELIVERY_UNCERTAIN' });
     expect((outcome as { reason: string }).reason).toContain('a second one');
+  });
+
+  it('⛔ a create that got no answer is unsure, never a network error to try again', async () => {
+    registerReadThroughSource();
+    const harness = makeExecutor({
+      declaration: readThroughDecl(),
+      runOperation: scriptedOperation(opError('error', 'no answer', undefined, 'ACTION_DELIVERY_UNCERTAIN')).runOperation,
+    });
+    expect(await harness.executor.dispatchReadThroughCreate!(prepareCreate(harness.executor)))
+      .toEqual({ ok: false, kind: 'error', reason: 'no answer', staged: false, recipe_code: 'ACTION_DELIVERY_UNCERTAIN' });
   });
 
   it('surfaces the created id when the record cannot be projected — a retry would duplicate', async () => {

@@ -12,12 +12,13 @@
  *  up the notification stack.
  */
 
-import { type ExecutionCaseFeedbackKind } from '@recued/contracts';
+import { assetDateAt, type ExecutionCaseFeedbackKind } from '@recued/contracts';
 
 import {
   type CaseSourceObservation,
   executionCaseOfferableVerdicts,
 } from './execution-case-core.js';
+import { dayTitle } from './situations/day-words.js';
 
 /** Raise one owner-facing ask. Structurally identical to `RaiseInboxPingAsk`. */
 export type RaiseExecutionCaseOfferAsk = (
@@ -90,6 +91,16 @@ export interface ExecutionCaseOfferBrowser {
   steps: number;
 }
 
+/** 2026-12-25 — when the owner asked, which is how the ask says which answer it means: with two
+ *  conversations open, "to answer that" meant neither. ⛔ Never what they asked (below). */
+export interface ExecutionCaseOfferAsked {
+  at: number;
+  time_zone: string;
+}
+const askedWords = ({ at, time_zone }: ExecutionCaseOfferAsked): string =>
+  `what you asked on ${dayTitle(assetDateAt(at, time_zone))} at ${new Intl.DateTimeFormat('en-GB', {
+    timeZone: time_zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at)}`;
+
 /** Raise the offer for a decided turn. Returns null when the decision said no,
  *  so a caller can hand every closed turn here without pre-filtering.
  *
@@ -104,6 +115,7 @@ export const offerExecutionCase = async (
   decision: ExecutionCaseOfferDecision,
   turn_id: string,
   browser?: ExecutionCaseOfferBrowser,
+  asked?: ExecutionCaseOfferAsked,
 ): Promise<{ ask_id: string } | null> => {
   if (!decision.ask) return null;
   // ⛔ Not the sites either: the steps are named by their count alone, for the same reason the
@@ -121,7 +133,7 @@ export const offerExecutionCase = async (
       // vocabulary of tool names, not by what the owner typed.
       text:
         `Recued worked through ${observation.flow_pattern.tool_sequence.length}`
-        + ' steps to answer that. Telling it how the result turned out lets it'
+        + ` steps to answer ${asked === undefined ? 'that' : askedWords(asked)}. Telling it how the result turned out lets it`
         + ` go straight there next time.${kept}`,
     },
     decision.verdicts.map((verdict) => ({

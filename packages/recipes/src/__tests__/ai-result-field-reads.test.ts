@@ -67,15 +67,43 @@ describe('ai_result_field_unknown — a read of a field the AI step never return
       { id: 'f', op: 'core.ai.summarize', foreach: '{{step.rows}}', args: { 'llm.data': '{{item}}' } },
       // a step-level output mapping reshapes the result
       { id: 'o', ingredient: 'ai-summarize', input: { 'llm.data': 'text' }, output: { text: 'summary' } },
-      // extract's fields are its own llm.fields; prompt is uncontracted
+      // extract's fields are its own llm.fields; a free prompt's are what it asks for
       { id: 'e', op: 'core.ai.extract', args: { 'llm.data': 'text', 'llm.fields': ['amount'] } },
-      { id: 'p', op: 'core.ai.prompt', args: { 'llm.system_prompt': 's', 'llm.prompt': 'p' } },
+      { id: 'p', op: 'core.ai.prompt', args: { 'llm.system_prompt': 's', 'llm.prompt': 'p', 'llm.output_format': 'json' } },
     ];
     expect(reads(recipe([
       { id: 'rows', transform: 'default', value: [] },
       ...skipped,
       card('{{step.b.result}} {{step.f.result}} {{step.o.text}} {{step.e.amount}} {{step.p.verdict}}'),
     ]))).toEqual([]);
+  });
+
+  it('flags a part read from a free prompt that answers in plain text', () => {
+    const asked = (format?: string) => recipe([
+      { id: 'said', op: 'core.ai.prompt', args: { 'llm.prompt': 'Judge it.', ...(format === undefined ? {} : { 'llm.output_format': format }) } },
+      card('{{step.said.verdict}}'), card('{{step.said}} {{step.said.length}}'),
+    ]);
+    expect(reads(asked())).toEqual(['warn steps[1].fields[0].value']);
+    expect(reads(asked('text'))).toEqual(['warn steps[1].fields[0].value']);
+    expect(reads(asked('JSON'))).toEqual(['warn steps[1].fields[0].value']);
+    expect(reads(asked('json'))).toEqual([]);
+    expect(reads(asked('{{config.format}}'))).toEqual([]);
+    expect(issuesOf(asked()).find((i) => i.code === 'ai_result_field_unknown')?.message)
+      .toBe('{{step.said.verdict}} reads "verdict" from a step that answers in plain text, so it is empty on every run. '
+        + 'Give the step "llm.output_format": "json" and describe the parts in its prompt.');
+  });
+
+  it.each([['JSON', true], ['JSON array of findings', true], ['plain text', true], [7, true], ['json', false], ['text', false], ['{{config.format}}', false]])(
+    'an output format %j is told of: %s', (format, told) => {
+      const issues = (key: 'args' | 'input') => issuesOf(recipe([{ id: 'said', ...(key === 'args' ? { op: 'core.ai.prompt' } : { ingredient: 'ai-prompt' }),
+        [key]: { 'llm.prompt': 'Judge it.', 'llm.output_format': format } }])).filter((i) => i.code === 'ai_output_format_unknown').map((i) => `${i.severity} ${i.path}`);
+      expect(issues('args')).toEqual(told ? ["warn steps[0].args['llm.output_format']"] : []);
+      expect(issues('input')).toEqual(told ? ["warn steps[0].input['llm.output_format']"] : []);
+    });
+
+  it('a contracted function answers as it always does, whatever format it is given', () => {
+    const r = recipe([{ ...summary, args: { ...summary.args, 'llm.output_format': 'JSON' } }, card('{{step.summary.summary}}')]);
+    expect(issuesOf(r).filter((i) => i.code.startsWith('ai_'))).toEqual([]);
   });
 
   it('reads metadata.readme as prose, not as a read', () => {

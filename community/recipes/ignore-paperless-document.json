@@ -1,6 +1,6 @@
 {
   "recipe_id": "ignore-paperless-document",
-  "version": 5,
+  "version": 6,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -129,7 +129,7 @@
       "op": "recued-core.paperless-ngx.sync_link.update",
       "args": {
         "id": "{{step.existing.records.0.id}}",
-        "expected_version": 7,
+        "expected_version": 8,
         "expected_revision": "{{step.existing.records.0._record.revision}}",
         "set": {
           "state": "ignored",

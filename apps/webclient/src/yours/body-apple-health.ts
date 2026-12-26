@@ -9,8 +9,12 @@
  *    on this device (32 random bytes, base64url), which the page shows once: the profile's token is the owner's
  *    (`source: 'owner'`), so the server cannot make one and never returns it.
  *  - **registered by hand** (the Shortcut is the sender, so there is nothing to register at), then **letting
- *    messages in**. When the server cannot take posts from a phone yet (no public https address, the path not
- *    public, the vault locked…), the webhook is still made, and its own readiness says why.
+ *    messages in**. When the server cannot take posts from a phone yet (the path closed, the vault locked…), the
+ *    webhook is still made, and its own readiness says why.
+ *  - **at an address the phone can reach** (D-201 Slice 10CC, the owner's ruling of 2026-12-24): the public one
+ *    when messages from the internet can come in, which works wherever the phone is; else the server's address in
+ *    the owner's own network, which works while the phone is at home, and needs nothing public. A Shortcut set for
+ *    the morning runs at home.
  *  - The pack's install then chooses it by itself: it is the only webhook that fits (`packs-panel.ts`,
  *    `webhookChoicesFor`). The install stays the owner's review, never done from here.
  *  A webhook half made (its keys missing: a locked vault) or not letting messages in is finished by the same step;
@@ -24,14 +28,19 @@ export const APPLE_HEALTH_HEADER = 'X-Recued-Token';
 
 export interface AppleHealthWebhook {
   ingress_id: string;
-  /** Where the Shortcut posts; null while the server has no public https address. */
+  /** Where the Shortcut posts; null while the server has no address a phone can reach. */
   address: string | null;
+  /** Where that address works: anywhere, or while the phone is in the owner's own network. `home_container`: the
+   *  same, but the server cannot see its computer's own address, so `address` still names 127.0.0.1. */
+  reach: 'anywhere' | 'home' | 'home_container';
+  /** The server no longer has the address the Shortcut was given, at home; `address` is the one it has now. */
+  moved: boolean;
   /** It lets messages in now. */
   open: boolean;
   /** Its keys are written. */
   keyed: boolean;
-  /** Why it cannot let messages in, by the server's names: only what the owner must mend elsewhere (a public https
-   *  address, the vault…), never what this step does itself (its keys, its address confirmed). */
+  /** Why it cannot let messages in, by the server's names: only what the owner must mend elsewhere (LAN or Public
+   *  off, the vault…), never what this step does itself (its keys, its address confirmed). */
   blockers: readonly WebhookIngressReadinessBlocker[];
   /** When a post last came, if one has. */
   last_post_at: number | null;
@@ -72,14 +81,37 @@ const OPEN_STATES = new Set<WebhookIngressView['intake_state']>(['enabled', 'deg
  *  registers by hand ("Say you have set it up at the other service"), which a Shortcut is not. */
 const MENDED_HERE = new Set<WebhookIngressReadinessBlocker>(['credentials_incomplete', 'registration_incomplete', 'registration_endpoint_changed']);
 
-export const appleHealthWebhookOf = (ingress: WebhookIngressView): AppleHealthWebhook => ({
-  ingress_id: ingress.ingress_id,
-  address: ingress.endpoint_url,
-  open: OPEN_STATES.has(ingress.intake_state),
-  keyed: ingress.readiness.credentials_complete,
-  blockers: ingress.readiness.blockers.filter(blocker => !MENDED_HERE.has(blocker)),
-  last_post_at: ingress.health.last_delivery_at,
-});
+/** The address to give the Shortcut now. The one it has, while the server still has it too; else the public one when
+ *  it takes messages, else the first in the owner's own network that a phone can reach. A server older than Slice
+ *  10CC knows the public one only. */
+export const appleHealthAddress = (ingress: Pick<WebhookIngressView, 'endpoint_url' | 'own_network' | 'readiness'>): Pick<AppleHealthWebhook, 'address' | 'reach' | 'moved'> => {
+  const own = ingress.own_network; const { readiness } = ingress;
+  const anywhere = { address: ingress.endpoint_url, reach: 'anywhere' as const, moved: false };
+  if (!own) return anywhere;
+  const moved = own.confirmed_url !== null && !readiness.registration_endpoint_matches;
+  if (own.confirmed_url === null && (readiness.registration_complete || (ingress.endpoint_url !== null && !readiness.public_blockers?.length))) return anywhere;
+  if (own.confirmed_url !== null && !moved) {
+    return { address: own.confirmed_url, reach: own.in_container && own.addresses.some(one => one.kind === 'computer' && one.url === own.confirmed_url) ? 'home_container' : 'home', moved };
+  }
+  const home = own.addresses.find(one => one.kind !== 'computer');
+  if (home) return { address: home.url, reach: 'home', moved };
+  return own.in_container && own.addresses[0] ? { address: own.addresses[0].url, reach: 'home_container', moved } : { ...anywhere, moved };
+};
+
+export const appleHealthWebhookOf = (ingress: WebhookIngressView): AppleHealthWebhook => {
+  const where = appleHealthAddress(ingress); const own = ingress.own_network;
+  // Until its address is confirmed the server names neither side's blockers beside the common ones (Slice 10CC):
+  // the ones that matter are those of the side the Shortcut will use.
+  const side = !own ? [] : where.reach === 'anywhere' ? ingress.readiness.public_blockers ?? [] : own.blockers;
+  return {
+    ingress_id: ingress.ingress_id,
+    ...where,
+    open: OPEN_STATES.has(ingress.intake_state),
+    keyed: ingress.readiness.credentials_complete,
+    blockers: [...new Set([...ingress.readiness.blockers, ...side])].filter(blocker => !MENDED_HERE.has(blocker)),
+    last_post_at: ingress.health.last_delivery_at,
+  };
+};
 
 export const createAppleHealthConnect = ({ call, token = () => newWebhookToken() }: { call: Call; token?: () => string }): AppleHealthConnect => {
   const find = async (): Promise<WebhookIngressView | undefined> => {
@@ -110,7 +142,10 @@ export const createAppleHealthConnect = ({ call, token = () => newWebhookToken()
       // Confirming the address and letting messages in can each be refused while the server cannot take a post from
       // a phone; the webhook's readiness, read after, says why, so neither refusal stops the step.
       if (!ingress.readiness.registration_complete || ingress.readiness.blockers.includes('registration_endpoint_changed')) {
-        await call('webhook.ingress.manual.confirm', { ingress_id: ingress.ingress_id }).catch(() => undefined);
+        // An older server takes no address here: it has the public one only.
+        const { address } = appleHealthAddress(ingress);
+        await call('webhook.ingress.manual.confirm', { ingress_id: ingress.ingress_id,
+          ...(ingress.own_network && address !== null ? { endpoint_url: address } : {}) }).catch(() => undefined);
       }
       if (!OPEN_STATES.has(ingress.intake_state)) await call('webhook.ingress.enable', { ingress_id: ingress.ingress_id }).catch(() => undefined);
       return { webhook: appleHealthWebhookOf(await read(ingress.ingress_id)), ...(secret ? { token: secret } : {}) };

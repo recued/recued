@@ -18,12 +18,17 @@ import {
   OWNER_CONTRACT_ID,
   recipeGrantEntry,
   type RecipeDefinition,
+  type RecipeSwitchDecision,
 } from '@recued/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createRecipeStore } from '../recipe-store.js';
 import {
-  installRecipeGrantSeed, syncRecipeGrant, seedExistingRecipeCorpus, seedPackRecipeGrants,
+  installRecipeGrantSeed,
+  onOnceItsPackGoes,
+  seedExistingRecipeCorpus,
+  seedPackRecipeGrants,
+  syncRecipeGrant,
 } from '../recipe-grant-seed.js';
 import { reconcileOwnerGrants } from '../owner-grant-reconcile.js';
 import { createContractStore } from '../storage/contract-store.js';
@@ -113,6 +118,72 @@ describe('D-247 slice 5 — seed + purge on the store mutation seam', () => {
     const anon = { ...recipe('anon', true), metadata: undefined } as unknown as RecipeDefinition;
     store.register(anon);
     expect(syncRecipeGrant(deps, 'anon')).toBe('no_identity');
+  });
+});
+
+/** Until 2026-12-23 a removal wrote each of these back to its author's word, so it turned on what "Read only" had off, and
+ *  what the owner had turned off themselves. */
+describe('D-247 D14, amended — a recipe that comes with Recued keeps its switch when its pack is removed', () => {
+  let dir: string;
+  let db: Database.Database;
+  let store: ReturnType<typeof createRecipeStore>;
+  let grants: ReturnType<typeof createContractGrantEntryStore>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'd247-removed-'));
+    db = new Database(':memory:');
+    store = createRecipeStore(dir, db);
+    grants = createContractGrantEntryStore(createContractStore(db, { now: () => NOW }));
+  });
+  afterEach(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  /** The server has it, a pack saved its own copy, and its switch stood like this when the pack was removed. */
+  const removed = (offered: boolean, on: boolean, decided_by?: RecipeSwitchDecision, publisher = 'recued-core') => {
+    const shipped = recipe('tidy', offered);
+    store.register(shipped);
+    installRecipeGrantSeed({ store, grants, now: () => NOW });
+    store.save(recipe('tidy', true), publisher, 'pair-sync', NOW, 'pk');
+    grants.set(OWNER_CONTRACT_ID, recipeGrantEntry(publisher, 'tidy'), on, NOW, undefined, decided_by);
+    const said = onOnceItsPackGoes(grants.listForContract(OWNER_CONTRACT_ID), shipped);
+    store.delete('tidy');
+    const left = grants.listForContract(OWNER_CONTRACT_ID).filter(({ entry_key }) => entry_key.endsWith('/tidy'));
+    expect(left.map(({ entry_key }) => entry_key)).toEqual([KEY('tidy')]);
+    // What the removal's review says beforehand.
+    expect(left[0]!.granted).toBe(said);
+    return { on: left[0]!.granted, by: left[0]!.decided_by };
+  };
+
+  it.each<[string, boolean, RecipeSwitchDecision | undefined]>([
+    ['the level picked for the pack', false, { pk: 'read' }],
+    ['the level picked for the pack', true, { pk: 'write' }],
+    ['the owner', false, 'hand'],
+    ['the owner', true, 'hand'],
+    ['nothing says what, on a row from before a switch said', false, undefined],
+    ['nothing says what, on a row from before a switch said', true, undefined],
+  ])('decided by %s, and on: %s', (_who, on, by) => {
+    expect(removed(true, on, by)).toEqual({ on, by });
+  });
+
+  it('⛔ off where a level had on a newer copy that its author offers to AIs, and the one that comes with Recued is not', () => {
+    expect(removed(false, true, { pk: 'write' })).toEqual({ on: false, by: { pk: 'write' } });
+  });
+
+  it('on where the owner turned on one that its author keeps from AIs', () => {
+    expect(removed(false, true, 'hand')).toEqual({ on: true, by: 'hand' });
+  });
+
+  describe('where the copy that goes was another publisher\'s', () => {
+    it.each<[RecipeSwitchDecision | undefined]>([['hand'], [{ pk: 'read' }], [undefined]])('⛔ off where that one was off, for the same reason: %j', (by) => {
+      expect(removed(true, false, by, 'somebody')).toEqual({ on: false, by });
+    });
+
+    it('as its author has it where that one was on: what the owner turned on was the other one', () => {
+      expect(removed(true, true, 'hand', 'somebody')).toEqual({ on: true, by: undefined });
+    });
+
+    it('off where that one was on and this one\'s author keeps it from AIs', () => {
+      expect(removed(false, true, 'hand', 'somebody').on).toBe(false);
+    });
   });
 });
 
@@ -283,10 +354,10 @@ describe('D-247 — the seam’s two identity traps', () => {
   });
   afterEach(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
 
-  it('a pack row shadowing a BUNDLED recipe re-seeds from the bundle on delete', () => {
-    // The pack-era grant must not survive over a different body. After uninstall
-    // the server should sit where a never-installed one sits: the bundled body,
-    // seeded from its own chat_exposed.
+  it('a pack row shadowing a BUNDLED recipe does not stay on over a shipped copy its author keeps from AIs', () => {
+    // The pack-era grant must not survive over a different body: nothing says the
+    // owner set it, so it is the word of the copy that went, and the shipped one's
+    // own is no.
     store.save(recipe('shadowed', true), 'recued-core', 'pair-sync', NOW, 'pk');
     // The pack-era grant. Set explicitly because the in-memory `register` below
     // takes precedence over the DB row in `get`, so seeding it through the save
@@ -294,7 +365,7 @@ describe('D-247 — the seam’s two identity traps', () => {
     grants.set(OWNER_CONTRACT_ID, KEY('shadowed'), true, NOW);
     store.register(recipe('shadowed'));                       // the bundled body, no flag
     store.delete('shadowed');                                  // pack uninstall
-    // Still resolvable from the bundle — so NOT purged, but re-seeded closed.
+    // Still resolvable from the bundle — so NOT purged, but closed.
     expect(store.get('shadowed')).not.toBeNull();
     expect(grants.get(OWNER_CONTRACT_ID, KEY('shadowed'))).toBe(false);
   });
@@ -307,6 +378,32 @@ describe('D-247 — the seam’s two identity traps', () => {
     // saving back under the old one reattaches a `true` nobody decided.
     expect(grants.get(OWNER_CONTRACT_ID, 'recipe.pub-a/moved')).toBeUndefined();
     expect(grants.get(OWNER_CONTRACT_ID, 'recipe.pub-b/moved')).toBe(true);
+  });
+
+  // D-182, amended 2026-12-23 — an update from the marketplace turned on for the owner's AI what they had off, and so did
+  // their own edit of a recipe they had downloaded.
+  it('⛔ a publisher change leaves off what the owner turned off', () => {
+    const own = 'recipe.kitchen/mine', theirs = 'recipe.recued-core/mine';
+    store.save(recipe('mine'), 'kitchen', 'inline', NOW);
+    grants.set(OWNER_CONTRACT_ID, own, false, NOW, undefined, 'hand');
+    store.save(recipe('mine', true), 'recued-core', 'pair-sync', NOW);     // the marketplace's, in its place
+    expect(grants.listForContract(OWNER_CONTRACT_ID)).toEqual([{ entry_key: theirs, granted: false, set_at: NOW, decided_by: 'hand' }]);
+    store.save(recipe('mine'), 'kitchen', 'inline', NOW);                  // edited in the Kitchen
+    expect(grants.listForContract(OWNER_CONTRACT_ID)).toEqual([{ entry_key: own, granted: false, set_at: NOW, decided_by: 'hand' }]);
+  });
+
+  it('⛔ an update leaves off what was off before a switch said who turned it off', () => {
+    store.save(recipe('mine'), 'kitchen', 'inline', NOW);
+    grants.set(OWNER_CONTRACT_ID, 'recipe.kitchen/mine', false, NOW);
+    store.save(recipe('mine', true), 'recued-core', 'pair-sync', NOW);
+    expect(grants.get(OWNER_CONTRACT_ID, KEY('mine'))).toBe(false);
+  });
+
+  it.each([undefined, true])('a recipe its author keeps from AIs is on once the owner makes it their own (chat_exposed: %s)', (chat_exposed) => {
+    store.save(recipe('quiet'), 'recued-core', 'pair-sync', NOW);
+    expect(grants.get(OWNER_CONTRACT_ID, KEY('quiet'))).toBe(false);
+    store.save(recipe('quiet', chat_exposed), 'kitchen', 'inline', NOW);
+    expect(grants.get(OWNER_CONTRACT_ID, 'recipe.kitchen/quiet')).toBe(true);
   });
 });
 
@@ -342,6 +439,7 @@ describe('D-247 — the seed write is atomic', () => {
  *  insert-if-absent no-op afterwards, is what carries the answer across without
  *  threading ambient install state through the store. */
 describe('D-247 D15.1 — the access ceiling gates the pack seed', () => {
+  const PACK = { name: 'my-pack', filedUnder: ['my-pack'] };
   const packRecipe = (recipe_id: string, chat_exposed: boolean, op: string) => ({
     recipe_id,
     publisher_id: 'recued-core',
@@ -359,7 +457,7 @@ describe('D-247 D15.1 — the access ceiling gates the pack seed', () => {
     const grants = createContractGrantEntryStore(createContractStore(db, { now: () => NOW }));
     const dir = mkdtempSync(join(tmpdir(), 'd247-ceiling-'));
     const store = createRecipeStore(dir, db);
-    seedPackRecipeGrants({ store, grants, now: () => NOW }, recipes, access);
+    seedPackRecipeGrants({ store, grants, now: () => NOW, getManifest: () => undefined }, PACK, recipes, access);
     return {
       granted: (id: string) => grants.get(OWNER_CONTRACT_ID, KEY(id)),
       close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); },
@@ -416,7 +514,8 @@ describe('D-247 D15.1 — the access ceiling gates the pack seed', () => {
     const store = createRecipeStore(dir, db);
     grants.set(OWNER_CONTRACT_ID, KEY('peeker'), false, NOW);   // the owner said no
     seedPackRecipeGrants(
-      { store, grants, now: () => NOW },
+      { store, grants, now: () => NOW, getManifest: () => undefined },
+      PACK,
       [packRecipe('peeker', true, 'core.mail.get')],
       'all',
     );

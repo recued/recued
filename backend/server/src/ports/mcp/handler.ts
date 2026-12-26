@@ -2,7 +2,8 @@
  *
  *  The MCP dispatch lives at `mcp-server.ts` (stdio transport). P6
  *  adds an HTTP transport with bearer auth + per-token rate limit
- *  (60 rpc/min — § P6 acceptance line 2153), served at `/mcp` on the
+ *  (`mcp.calls_per_minute`; § P6 acceptance line 2153 said 60, and it is
+ *  600 by default since 2026-12-25), served at `/mcp` on the
  *  server's own port: the path router hands every `/mcp/*` URL to this
  *  handler. (P6 first gave it a dedicated port, default 8444; that port
  *  and its `mcp_port` setting were removed 2026-10-09.) MCP carries a
@@ -25,7 +26,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { LifecycleState } from '@recued/contracts';
 import { extractBearerToken } from '../common/bearer.js';
 import { writeJson } from '../common/respond.js';
-import { createRateLimiter, type RateLimiter } from '../common/rate-limit.js';
+import { createRateLimiter, rateLimitPolicy, type RateLimiter } from '../common/rate-limit.js';
+import { requestIsFromThisComputer } from '../../network/request-origin.js';
 import {
   MCP_ACCEPTED_LEGACY_PROTOCOL_VERSIONS,
   MCP_HEADER_MISMATCH,
@@ -41,7 +43,6 @@ import {
   type McpAcknowledgedNotifications,
 } from '@recued/ingredients/mcp-protocol.js';
 
-export const MCP_RATE_LIMIT_PER_MIN = 60;
 export const MCP_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
 /** Pre-auth per-source-IP throttle. Sits BEFORE the bearer verifier so a
@@ -54,10 +55,11 @@ export const MCP_RATE_LIMIT_WINDOW_MS = 60 * 1000;
  *  Argon2id calls fire in one instantaneous spike — exactly the spike this
  *  guards against. So the bucket is sized `MCP_PER_IP_BURST` (20) over a
  *  10 s window → 2/s steady (≈120/min) with the instantaneous burst capped
- *  at 20. Generous enough for legit multi-client-behind-NAT traffic (whose
- *  real quota is the per-token 60/min limit) yet bounds the amplification.
+ *  at 20.
  *  Keyed on the raw source IP (not a secret) with a bounded Map so an
- *  IPv6-rotating flood can't grow memory without limit. */
+ *  IPv6-rotating flood can't grow memory without limit.
+ *  ⚠ Not asked when the key is cheap to check (`cheap_to_verify`),
+ *  wherever the call comes from: there is nothing to amplify. */
 export const MCP_PER_IP_BURST = 20;
 export const MCP_PER_IP_REFILL_WINDOW_MS = 10 * 1000;
 export const MCP_PER_IP_LIMITER_MAX_KEYS = 100_000;
@@ -199,8 +201,14 @@ export interface McpSubscriptionsPort {
 
 export interface McpPortHandlerOptions {
   verifier: McpBearerVerifier;
-  /** Per-token rate limiter (60 rpc/min by default). */
+  /** Per-token rate limiter (`mcp.calls_per_minute`). */
   limiter: RateLimiter;
+  /** The same for calls that do not come from this computer itself (`mcp.remote_calls_per_minute`), counted apart. Absent:
+   *  `limiter`. */
+  remote_limiter?: RateLimiter;
+  /** Whether checking this key costs next to nothing, whoever sends it: no Argon2id, also when nobody has the key.
+   *  Absent: none does. */
+  cheap_to_verify?: (token: string) => boolean;
   /** Forward to the MCP dispatcher. Returns the JSON-RPC response
    *  (or null for notifications). */
   dispatch: McpDispatch;
@@ -291,6 +299,7 @@ export const createMcpPortHandler = (
   options: McpPortHandlerOptions,
 ): ((req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
   const { verifier, limiter, dispatch, catalog, subscriptions } = options;
+  const remoteLimiter = options.remote_limiter ?? limiter;
   const cap = options.max_body_bytes ?? MCP_MAX_BODY_BYTES;
   const trustForwardedFor = options.trust_forwarded_for ?? false;
   // Pre-auth per-IP throttle (default: bounded internal limiter). Bounds
@@ -426,24 +435,32 @@ export const createMcpPortHandler = (
   // the catalog GET share. Returns the validated token, or null
   // when the response has already been written.
   const gate = async (req: IncomingMessage, res: ServerResponse): Promise<string | null> => {
-    // Pre-auth per-IP throttle FIRST — before extracting / verifying the
-    // bearer, so a token-unknown flood can't force unbounded Argon2id
-    // hashing (the cli verifier hashes every attempt by design). 429 with
-    // a generic message so it doesn't fingerprint the bearer state.
-    const ipDecision = perIpLimiter.consume(`ip:${clientIp(req, trustForwardedFor)}`);
-    if (!ipDecision.allowed) {
-      writeJson(
-        res,
-        429,
-        {
-          error: { code: 'rate_limited', message: 'MCP port rate limit exceeded' },
-          retry_after_ms: ipDecision.retry_after_ms,
-        },
-        { 'retry-after': String(Math.ceil(ipDecision.retry_after_ms / 1000)) },
-      );
-      return null;
-    }
     const token = extractBearerToken(req);
+    const perToken = requestIsFromThisComputer(req) ? limiter : remoteLimiter;
+    // Pre-auth per-IP throttle FIRST — before verifying the bearer, so a
+    // token-unknown flood can't force unbounded Argon2id hashing (the cli
+    // verifier hashes every attempt by design). 429 with a generic message
+    // so it doesn't fingerprint the bearer state.
+    const throttled = token === null || options.cheap_to_verify?.(token) !== true;
+    // The caller hears its limits with every answer, so a program that paces
+    // itself never meets them.
+    const policy = rateLimitPolicy([...(throttled ? [['address', perIpLimiter]] as const : []), ['key', perToken]]);
+    if (policy !== null) res.setHeader('ratelimit-policy', policy);
+    if (throttled) {
+      const ipDecision = perIpLimiter.consume(`ip:${clientIp(req, trustForwardedFor)}`);
+      if (!ipDecision.allowed) {
+        writeJson(
+          res,
+          429,
+          {
+            error: { code: 'rate_limited', message: 'MCP port rate limit exceeded' },
+            retry_after_ms: ipDecision.retry_after_ms,
+          },
+          { 'retry-after': String(Math.ceil(ipDecision.retry_after_ms / 1000)) },
+        );
+        return null;
+      }
+    }
     if (!token) {
       writeJson(res, 401, {
         error: { code: 'unauthorized', message: 'bearer token required on MCP port' },
@@ -467,7 +484,7 @@ export const createMcpPortHandler = (
       });
       return null;
     }
-    const decision = limiter.consume(`mcp:${limiterTokenKey(token)}`);
+    const decision = perToken.consume(`mcp:${limiterTokenKey(token)}`);
     if (!decision.allowed) {
       writeJson(
         res,

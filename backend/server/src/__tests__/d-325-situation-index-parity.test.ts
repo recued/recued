@@ -138,6 +138,15 @@ const fixture = async (zone: string) => {
   const oldPump = put({ name: 'Garden pump (old record)', dates: {}, rules: [] });
   db.prepare('INSERT INTO asset_identity_links(left_id,right_id) VALUES(?,?)').run(oldPump.id, pump.id);
   const hose = put({ name: 'Garden hose', dates: {}, rules: [] });
+  // Lent out: overdue, due inside the window and far beyond it, with no day, and back again.
+  const lent = (name: string, borrower: typeof ana, due_on: string | null, closed_at: number | null = null, extra: Partial<Parameters<typeof put>[0]> = {}): void => {
+    const asset = put({ name, dates: {}, rules: [], ...extra });
+    db.prepare('INSERT INTO asset_loan(id,asset_id,borrower_id,requested_borrower_id,lent_at,due_on,requested_due_on,closed_at,outcome) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(`loan:${asset.id}`, asset.id, person(borrower), person(borrower), T0 - 20 * DAY, due_on, due_on, closed_at, closed_at === null ? null : 'returned');
+    if (closed_at === null) db.prepare("UPDATE data_asset SET status='lent' WHERE id=?").run(asset.id);
+  };
+  lent('Cordless drill', bob, day(-3)); lent('Extension ladder', ana, day(5)); lent('Camping tent', bob, day(300)); lent('Fondue set', ana, null);
+  lent('Snow chains', bob, day(4), T0 - DAY);
   const next = random(325);
   const pick = <T>(values: readonly T[]): T => values[Math.floor(next() * values.length)]!;
   const generated: string[] = [];
@@ -222,6 +231,9 @@ describe('D-325 §6.3 indexed situation read', () => {
       { time: { from: at, to: at + 14 * DAY }, surface: 'prefetch', text: 'which warranty ends first, and whose birthday is next', limit_clusters: 2, limit_items: 3 },
       { time: { from: at, to: at + 14 * DAY }, surface: 'prefetch', text: 'aisle or window for the tile trip?', limit_clusters: 2, limit_items: 3 },
       { time: { from: at, to: at + 7 * DAY }, text: 'vet' }, { time: { from: at, to: at + 30 * DAY }, text: 'Power Co' },
+      // Lent things, by their own name, by the words of their line and by who has them.
+      { time: { from: at, to: at + 7 * DAY }, text: 'tent' }, { time: { from: at, to: at + 7 * DAY }, text: 'due back' },
+      { time: { from: at, to: at + 14 * DAY }, surface: 'prefetch', text: 'Has Bob still got my drill?', limit_clusters: 2, limit_items: 3 },
       // Named by text alone: none of these is due in the window.
       { time: { from: at, to: at + 7 * DAY }, text: 'gym' }, { time: { from: at, to: at + 7 * DAY }, text: 'conference' },
       { time: { from: at, to: at + 7 * DAY }, text: 'StreamCo' },
@@ -245,7 +257,7 @@ describe('D-325 §6.3 indexed situation read', () => {
         items += expected.clusters.reduce((sum, cluster) => sum + cluster.items.length, 0); compared += 1;
       }
     }
-    expect(compared).toBe(3 * 38 * 5); expect(items).toBeGreaterThan(400);
+    expect(compared).toBe(3 * 41 * 5); expect(items).toBeGreaterThan(400);
     time = T0;
     // The calendar event carries its trip, so its travellers' documents are checked against it.
     const [porto] = await f.sources.find(source => source.collection === 'calendar')!.read({ time: T0 }, undefined, contexts.owner, new Set([f.ids.porto]));
@@ -264,7 +276,7 @@ describe('D-325 §6.3 indexed situation read', () => {
     expect(occasionReads.length).toBeGreaterThan(0);
     expect(occasionReads.every(read => read.only !== undefined)).toBe(true);
     expect(occasionReads.reduce((sum, read) => sum + read.only!, 0)).toBe(2);
-  // Each timezone compares 570 query/context/time combinations with both
+  // Each timezone compares 615 query/context/time combinations with both
   // readers. Allow the shared low-priority sweep five minutes for this oracle.
   }, 300_000);
 

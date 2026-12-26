@@ -24,6 +24,10 @@ describe('the Tier-1 tool descriptions name no one', () => {
     expect(all.filter(([path]) => path.endsWith('.description')).length).toBeGreaterThan(20);
   });
 
+  it('warns in words without a stop sign in the instructions', () => {
+    expect(all.filter(([, text]) => text.includes('⛔')).map(([path]) => path)).toEqual([]);
+  });
+
   it('never names Mary', () => {
     expect(all.filter(([, text]) => /\bMary\b/.test(text)).map(([path]) => path)).toEqual([]);
   });

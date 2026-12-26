@@ -8,6 +8,7 @@ import { readScheduleWorkingDayClosures, updateSchedule } from './schedule-handl
 import type { TriggersRpcDeps } from './triggers/handler.js';
 import { triggerPreapprovalMaterial } from './triggers/store.js';
 import type { AutoRunRpcDeps } from './auto-run-handler.js';
+import { resolveRecipePublisher } from './recipe-grant-identity.js';
 import type { RecipeStore } from './recipe-store.js';
 import type { DishStore } from './dish-store.js';
 import { schedulePreapprovalMaterial } from './schedule-store.js';
@@ -37,6 +38,10 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
     const timer = target.kind === 'timer' ? deps.timers.settingsStore.get(target.id) : null;
     const recipeId = trigger?.recipe_id ?? schedule?.recipe_id ?? timer?.recipe_id ?? null;
     const recipe = recipeId ? deps.recipes.get(recipeId) : null, stored = recipeId ? deps.recipes.getStored(recipeId) : null;
+    // Its publisher, as its dish and its trigger carry it. A trigger or schedule also runs the copy Recued ships of a
+    // recipe whose pack is not installed; a timer starts installed recipes alone (`refuseSwitchOnNotInstalled`).
+    const owner = stored?.publisher_id
+      ?? (recipe && target.kind !== 'timer' ? resolveRecipePublisher(deps.recipes, recipe.recipe_id, recipe) : undefined);
     const dishId = trigger?.dish_id ?? schedule?.dish_id ?? timer?.dish_id ?? null;
     const dish = dishId ? deps.dishes.get(dishId) : null;
     const zone = cronZoneFor(schedule ?? {}, deps.schedules.serverTimeZone?.() ?? Intl.DateTimeFormat().resolvedOptions().timeZone) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -56,8 +61,8 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
     if (timer) current = { kind: 'timer', enabled: deps.timers.settingsStore.ownerEnabled(target.id), reset_circuit: false };
     const publisher = trigger?.publisher_id ?? schedule?.publisher_id ?? dish?.publisher_id;
     let reason: string | undefined;
-    if (!current || !recipe || !stored) reason = 'Choose an existing automation of an installed recipe.';
-    else if (!dish || dish.recipe_id !== recipeId || dish.publisher_id !== publisher || stored.publisher_id !== publisher) reason = 'This automation needs its original installed recipe and dish.';
+    if (!current || !recipe || owner === undefined) reason = 'Choose an existing automation of an installed recipe.';
+    else if (!dish || dish.recipe_id !== recipeId || dish.publisher_id !== publisher || owner !== publisher) reason = 'This automation needs its original installed recipe and dish.';
     else if (!lineage) reason = 'Automation rehearsal is unavailable on this server.';
     else if (parked) reason = 'This automation has a reviewed future run. Resolve or cancel that review before changing its configuration here.';
     else if (schedule?.mode === 'one_shot') reason = 'One-shot schedules keep their existing retry and review controls. Rehearsal covers recurring schedules.';
@@ -73,7 +78,7 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
     const pins = [
       [lifecycleKind(target), target.id], ['dish', dishId ?? ''], ['recipe', recipeId ?? ''],
     ].map(([kind, key]) => deps.db.prepare('SELECT kind,key,incarnation,revision,content_hash,present FROM preapproval_resource_identity WHERE kind=? AND key=?').get(kind, key) ?? null);
-    const basis = { target, current, recipe, publisher: stored?.publisher_id, dish, pins, lineage, parked, zone,
+    const basis = { target, current, recipe, publisher: owner, dish, pins, lineage, parked, zone,
       circuit, live_circuit: liveCircuit ? { auto_disabled: liveCircuit.auto_disabled, failures: liveCircuit.consecutive_failures } : null };
     return { target, label: (recipe?.metadata.name ?? target.id) + ' · ' + target.kind, supported: !reason, ...(reason ? { reason } : {}),
       recipe_id: recipeId, dish_id: dishId, time_zone: zone,

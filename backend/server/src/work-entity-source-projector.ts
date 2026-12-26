@@ -469,6 +469,15 @@ const projectLanes = (
       if (path.kind === 'number_equals'
           && WORK_ENTITY_SOURCE_DERIVABLE_CANONICAL[declaration.kind].includes(field)) {
         derived = deriveNumberEquals(path, raw, field);
+      } else if (path.kind === 'completion_status' && declaration.kind === 'task' && field === 'done') {
+        const value = getByDotPath(raw, path.field);
+        // A free-form state can coexist with this flag. Never let an unfamiliar
+        // or missing completion value fall back to the store's open default.
+        if (typeof value !== 'string' || !value.trim() || path.open === path.done
+          || (value !== path.open && value !== path.done)) {
+          return { ok: false, reason: 'done: unrecognised task completion status' };
+        }
+        derived = { ok: true, value: value === path.done };
       } else if (path.kind === 'transform'
           && WORK_ENTITY_SOURCE_TRANSFORMABLE_CANONICAL[declaration.kind].includes(field)) {
         derived = deriveTransform(path, raw, field, declaration.kind);
@@ -514,6 +523,11 @@ const projectLanes = (
       ok: false,
       reason: 'task completion signal (done or state) is absent on the vendor row',
     };
+  }
+  const signal = declaration.projection.canonical.done;
+  if (canonical.done === false && canonical.completed_at !== undefined && signal
+    && typeof signal === 'object' && !Array.isArray(signal) && signal.kind === 'completion_status') {
+    return { ok: false, reason: 'done: open task carries a completion time' };
   }
   if (declaration.kind === 'project' && canonical.state === undefined) {
     return {

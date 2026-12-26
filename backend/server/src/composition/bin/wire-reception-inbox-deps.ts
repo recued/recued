@@ -153,6 +153,10 @@ export interface ComposeReceptionInboxDepsInput {
     args: Readonly<Record<string, unknown>>,
   ) => Promise<InboxItem['booking_history']>;
   readonly resolveFormResponseEdit?: ReceptionInboxDeps['resolveFormResponseEdit'];
+  /** 2026-12-26 — what a held call sends, worded as its approval's card words it. */
+  readonly describeHeldCall?: ReceptionInboxDeps['describeHeldCall'];
+  /** 2026-12-26 — a workflow by the name the owner knows it by, for what a yes does. */
+  readonly recipeNameOf?: (recipe_id: string) => string | undefined;
   /** Per-pair work-entity store — the destination the projection effect
    *  writes task / note / commitment / project through (D5). */
   readonly workEntityStore?: ReceptionProjectionWorkEntityStore;
@@ -236,11 +240,14 @@ export const buildResolverDeps = (
     for (const manifest of manifests) {
       const ops = manifest.operations;
       if (ops === undefined) continue;
-      for (const spec of Object.values(ops)) {
+      for (const [op, spec] of Object.entries(ops)) {
         if (spec.operation_id === operationId) {
+          // D-418 — an MCP server's tool says what it takes on its binding, not as a request schema.
+          const binding = manifest.surfaces?.api?.executes?.[op];
+          const request_schema = spec.request_schema ?? (binding?.kind === 'mcp' ? binding.arguments_schema : undefined);
           return {
             ...(spec.editable_args !== undefined ? { editable_args: spec.editable_args } : {}),
-            ...(spec.request_schema !== undefined ? { request_schema: spec.request_schema } : {}),
+            ...(request_schema !== undefined ? { request_schema } : {}),
           };
         }
       }
@@ -329,7 +336,7 @@ export const composeReceptionInboxDeps = (
   // review. (The wrapper is a pure helper on the handler so it is unit-tested.)
   const resolveSource: ResolveInboxSource = withLiveAttachmentScanStatus(
     held => {
-      const resolved = defaultResolveInboxSource(held);
+      const resolved = defaultResolveInboxSource(held, input.recipeNameOf?.(held.anchor.recipe_id));
       if (!resolved || !input.readIntakeAttachment) return resolved;
       const { anchor } = held;
       const origin = anchor.execution_source;
@@ -402,6 +409,7 @@ export const composeReceptionInboxDeps = (
     ...(input.resolveFormResponseEdit !== undefined
       ? { resolveFormResponseEdit: input.resolveFormResponseEdit }
       : {}),
+    ...(input.describeHeldCall !== undefined ? { describeHeldCall: input.describeHeldCall } : {}),
     broadcast,
     now,
   };

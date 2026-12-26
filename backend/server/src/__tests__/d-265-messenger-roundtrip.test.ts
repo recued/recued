@@ -19,11 +19,11 @@ import { withQueuedChatTurns } from '../chat-turn-queue.js';
 import { handleSend } from '../chat-handler.js';
 import { composeMessengerTurnIngest } from '../composition/bin/wire-messenger-turn.js';
 import { composeInboundAnswerDispatcher } from '../composition/bin/wire-inbound-answer-dispatcher.js';
-import { buildMessengerRemoteChannels } from '../composition/bin/messenger-transport-leaves.js';
+import { buildMessengerRemoteChannels, buildMessengerTransports } from '../composition/bin/messenger-transport-leaves.js';
 import { createDiscordGatewayRunner, createSlackSocketRunner, createTelegramPollRunner,
   type MessengerIngressRunnerState } from '../messenger-ingress/local-runners.js';
 import { buildConnectionRow } from './d-163-remote-channel-test-helpers.js';
-import { createMockMessengerService, type MockMessengerEvent, type MockMessengerVendor } from './helpers/mock-messenger-service.js';
+import { createMockMessengerService, REPLIED_AT, type MockMessengerEvent, type MockMessengerVendor } from './helpers/mock-messenger-service.js';
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -57,7 +57,7 @@ const fixture = async (vendor: MockMessengerVendor, sharedFiles?: InboundFileCol
       : { channel_id: service.recipient, ingress_mode: 'socket' },
   }));
   const bridge = createChatMessengerBridge({ db, store, getKey: key, pollMs: 5,
-    minSendIntervalMs: 0, retryDelayMs: 5 });
+    minSendIntervalMs: 0, retryDelayMs: 5, signature });
   const middlewareRegistry = createMiddlewareRegistry();
   registerFirstPartyMiddlewares(middlewareRegistry);
   const prompts: string[] = [];
@@ -193,6 +193,42 @@ describe.each(['telegram', 'slack', 'discord'] as const)('D-265 %s receive/send 
     });
     expect(f.prompts[2]).toContain(expected.content);
     expect(f.prompts).toHaveLength(3); expect(f.maxActive).toBe(1);
+  });
+
+  // D-338 §17 — the evening's "Reply to this with what you did", to an owner who had never written there.
+  it('keeps the message a first reply answers, sent before the owner had ever written there', async () => {
+    const f = await fixture(vendor);
+    const text = 'Due · Call Miller & Sons <today>\nDue · https://example.com/form\n\nReply to this with what you did.';
+    await buildMessengerTransports({ fetchImpl: f.service.fetchImpl })[vendor]
+      .send({ recipient: f.service.recipient, token: f.service.botToken, title: 'Close the day · Sat 5 Dec', text });
+    const [{ id, text: written }] = f.service.posts as [(typeof f.service.posts)[number]];
+    f.releaseAi();
+    const messages = async (count: number) => { await eventually(async () => expect(await f.store.listMessages(f.session())).toHaveLength(count)); return f.store.listMessages(f.session()); };
+    /** What the model read: their reply with what it answers, then the steps that close the day. */
+    const read = (call: number): unknown => { const [reply, ...steps] = String(JSON.parse(JSON.parse(f.prompts[call]!)['llm.prompt']).user_message).split('\n');
+      return { ...JSON.parse(reply!) as object, closes_the_day: steps.join('\n').includes('episode.record') }; };
+    const quoted = { role: 'notice', text: `Close the day · Sat 5 Dec\n${text}` };
+
+    f.service.receive('Posted the parcel.', '2000', { replied: { id, text: written, bot: true } });
+    const [notice, question] = await messages(3);
+    expect(read(0)).toEqual({ reply_to: { message_id: notice!.id, ...quoted }, message: 'Posted the parcel.', closes_the_day: true });
+    expect(notice).toMatchObject({ role: 'notice', content: text, notice: { vendor, title: 'Close the day · Sat 5 Dec' },
+      ts: vendor === 'slack' ? Number(id) * 1000 : Date.parse(REPLIED_AT) });
+    expect(question).toMatchObject({ role: 'user', reply_to: { message_id: notice!.id, native_message_id: id } });
+    // Theirs already: it is not sent to them a second time.
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM chat_deliveries WHERE message_id = ?').get(notice!.id)).toEqual({ n: 0 });
+
+    // Answered once more, it is the one kept. Slack is not asked again.
+    f.service.receive('And the dentist was closed.', '2001', { replied: { id, text: written, bot: true } });
+    await messages(5);
+    expect(read(1)).toMatchObject({ reply_to: { message_id: notice!.id, ...quoted } });
+    expect(f.service.requests.filter(({ path }) => path.startsWith('/api/conversations.replies'))).toHaveLength(vendor === 'slack' ? 1 : 0);
+
+    // Somebody else's message is no notice of Recued's.
+    f.service.receive('What do you think?', '2002', { replied: { id: '77', text: 'Close the day · Sat 5 Dec\n\nDue · Pay me', bot: false } });
+    expect((await messages(7)).filter(({ role }) => role === 'notice')).toHaveLength(1);
+    expect(read(2)).toMatchObject({ reply_to: { native_message_id: '77', retained: false }, message: 'What do you think?' });
+    expect(f.service.errors).toEqual([]);
   });
 
   it('retains native files and mirrors web attachments once through real multipart/upload endpoints', async () => {

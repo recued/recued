@@ -25,6 +25,9 @@ export type BootCommandProfile =
    *  Its own profile for the same reason as its siblings above: it must run when
    *  the server cannot boot, so it may boot nothing itself. */
   | 'doctor'
+  /** D-348 §8 slice 0 — prints what the dark measure kept. Its own profile because, like `doctor`, it only opens
+   *  the database (read-only) and boots nothing. */
+  | 'measure'
   | 'update-lease'
   | 'release-floor'
   /** D-403 slice 3 — compact the database with the server stopped. Its own profile because it opens
@@ -36,6 +39,9 @@ export type BootCommandProfile =
   | 'restore-drill-worker'
   /** The contract key each AI app's `recued --mcp` runs under (`mcp-app-keys.ts`). */
   | 'mcp-key'
+  /** D-418 — the MCP servers in the owner's AI apps. Its own profile because it reads their settings files and opens
+   *  nothing of Recued's. */
+  | 'mcp-scan'
   | 'mcp'
   | 'serve'
   | 'command';
@@ -109,6 +115,7 @@ export const classifyBootProfile = (input: BootProfileInput): BootCommandProfile
   if (input.subcommand === 'audit') return 'audit';
   if (input.subcommand === 'llm') return 'llm';
   if (input.subcommand === 'mcp-key') return 'mcp-key';
+  if (input.subcommand === 'mcp-scan') return 'mcp-scan';
   if (input.subcommand === 'archive') return 'archive';
   if (input.subcommand === 'update') return 'update';
   if (input.subcommand === 'recover-keyfile') return 'recover-keyfile';
@@ -124,6 +131,7 @@ export const classifyBootProfile = (input: BootProfileInput): BootCommandProfile
   // works.
   if (input.subcommand === 'self-test') return 'self-test';
   if (input.subcommand === 'doctor') return 'doctor';
+  if (input.subcommand === 'measure') return 'measure';
   if (input.subcommand === 'update-lease') return 'update-lease';
   if (input.subcommand === 'release-floor') return 'release-floor';
   if (input.subcommand === 'compact') return 'compact';

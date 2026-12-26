@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { resolveValue, type NamespaceStores, type RecipeStep } from '@recued/contracts';
 
-import { prefetchSharedRefs, type SharedKeyResolver } from '../shared-prefetch.js';
+import { prefetchSharedRefs, type SharedKeyResolver, type SharedResolvers } from '../shared-prefetch.js';
 
 const mkResolver = (entries: Record<string, unknown>): SharedKeyResolver => ({
   async lookup(key: string) {
@@ -139,5 +139,86 @@ describe('prefetchSharedRefs', () => {
     });
     // No key matched — store stays empty (but may be initialized).
     expect(resolveValue('{{shared.missing}}', stores)).toBeUndefined();
+  });
+});
+
+describe('prefetchSharedRefs — a record that changed since an earlier step of the run', () => {
+  const step = (...values: string[]): RecipeStep => ({ id: 's', ingredient: 'noop', input: { values } }) as unknown as RecipeStep;
+
+  it.each([
+    ['shared', '{{shared.client.7.note}}', (r: SharedKeyResolver) => ({ shared: r })],
+    ['data.shared', '{{data.shared.client.7.note}}', (r: SharedKeyResolver) => ({ dataShared: r })],
+    ['data.memory', '{{data.memory.client.7.note}}', (r: SharedKeyResolver) => ({ dataMemory: r })],
+  ])('%s: deleted, it reads as nothing', async (_namespace, ref, wire) => {
+    const stores = mkStores();
+    const rows: Record<string, unknown> = { 'client.7': { note: 'call back' } };
+    const resolvers = wire(mkResolver(rows));
+    await prefetchSharedRefs(step(ref), stores, resolvers);
+    expect(resolveValue(ref, stores)).toBe('call back');
+
+    delete rows['client.7'];
+    await prefetchSharedRefs(step(ref), stores, resolvers);
+    expect(resolveValue(ref, stores)).toBeUndefined();
+  });
+
+  it.each([
+    ['annotations', '{{data.mail.m1.annotations.summary}}', { annotationsForRecord: () => [{ key: 'summary', value: 'was' }] }],
+    ['links', '{{data.mail.m1.links.attachment}}', { linksForRecord: () => [{ role: 'attachment' }] }],
+    ['inbound_links', '{{data.mail.m1.inbound_links.attachment}}', { linksForRecord: () => [{ role: 'attachment' }] }],
+    ['rollups', '{{data.contact.ada@example.test.rollups.invoice-book.owed}}',
+      { rollupsForRecord: () => [{ publisher: 'p', pack_slug: 'invoice-book', value: { owed: 5 }, complete: true }] }],
+  ])('%s: one that cannot be read any more reads as nothing', async (_group, ref, read) => {
+    const stores = mkStores();
+    let broken = false;
+    const [name, rows] = Object.entries(read)[0]!;
+    const resolvers = { [name]: async () => { if (broken) throw new Error('unreadable'); return rows(); } } as unknown as SharedResolvers;
+    await prefetchSharedRefs(step(ref), stores, resolvers);
+    expect(resolveValue(ref, stores)).toBeDefined();
+    broken = true;
+    await expect(prefetchSharedRefs(step(ref), stores, resolvers)).rejects.toThrow('unreadable');
+    expect(resolveValue(ref, stores)).toBeUndefined();
+  });
+
+  it('leaves the object an earlier step holds as it was, a list included', async () => {
+    const stores = mkStores();
+    const client = { tags: ['new', 'vip'], name: 'Ada' };
+    const rows: Record<string, unknown> = { client };
+    const resolvers = { dataShared: mkResolver(rows) };
+    await prefetchSharedRefs(step('{{data.shared.client}}'), stores, resolvers);
+    expect(resolveValue('{{data.shared.client}}', stores)).toBe(client);
+
+    delete rows.client;
+    await prefetchSharedRefs(step('{{data.shared.client.tags.0}}'), stores, resolvers);
+    expect(resolveValue('{{data.shared.client.tags.0}}', stores)).toBeUndefined();
+    expect(client).toEqual({ tags: ['new', 'vip'], name: 'Ada' });
+  });
+
+  it('a name that is no record takes nothing from a record under it in the same step', async () => {
+    const stores = mkStores();
+    const resolvers = { dataShared: mkResolver({ 'client.7': { note: 'call back' } }) };
+    // `client` alone is looked up once, `client.7.note` twice: the miss is in before the hit, and after it, too.
+    for (const refs of [['{{data.shared.client}}', '{{data.shared.client.7.note}}'], ['{{data.shared.client.7.note}}', '{{data.shared.client}}']]) {
+      await prefetchSharedRefs(step(...refs), stores, resolvers);
+      expect(resolveValue('{{data.shared.client.7.note}}', stores)).toBe('call back');
+    }
+  });
+
+  it('one that cannot be read reads as nothing, and the others are in before the step goes on', async () => {
+    const stores = mkStores();
+    let broken = false;
+    const resolvers = {
+      dataShared: {
+        lookup: async (key: string) => {
+          if (key === 'a' && broken) throw new Error('unreadable');
+          if (key === 'b') await new Promise<void>((done) => { setTimeout(done, 5); });
+          return `${key} ${broken ? 2 : 1}`;
+        },
+      },
+    };
+    await prefetchSharedRefs(step('{{data.shared.a}}', '{{data.shared.b}}'), stores, resolvers);
+    broken = true;
+    await expect(prefetchSharedRefs(step('{{data.shared.a}}', '{{data.shared.b}}'), stores, resolvers)).rejects.toThrow('unreadable');
+    expect(resolveValue('{{data.shared.a}}', stores)).toBeUndefined();
+    expect(resolveValue('{{data.shared.b}}', stores)).toBe('b 2');
   });
 });

@@ -14,6 +14,14 @@ export interface RunAbortContext {
   /** D-335 slice Z — adds time to the run's budget (the engine's D-116 hook), for a step that waits
    *  for the owner: a browser step asking for a secret. Absent for a run with no budget. */
   readonly extend_budget?: (ms: number) => void;
+  /** D-423 — what the emails read in this run and in the recipes it starts brought, for an app that is told of it. */
+  readonly sign_in_mail?: import('../mail-sign-in-line.js').BroughtIn[] | undefined;
+  /** D-423 P3c — the step the owner said yes to, in a run that goes on after its question. The gateway keeps its own mark of
+   *  that yes from every adapter (`stripPreflightMarker`); this one admits nothing: with it, a sign-in code that question
+   *  showed is not asked about again. */
+  readonly approved_step?: string;
+  /** D-423 P3c — the owner's standing yes to a sender's sign-in codes on a site, for the step of this run that needs one. */
+  readonly sign_in_codes?: ((site: string, input: unknown) => import('../bridges/browser-secrets.js').StandingCodes | undefined) | undefined;
   readonly before_ai_dispatch?: (source: {
     recipe_id?: string;
     step_id?: string;

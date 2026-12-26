@@ -39,6 +39,7 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
       scored_at INTEGER, relevant INTEGER, evidence TEXT
     );
     CREATE TABLE IF NOT EXISTS proactive_episode_feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, at INTEGER NOT NULL, outcome TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS proactive_episode_writes (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, episode_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS proactive_history_receipts (source_key TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
   if (!(db.prepare('PRAGMA table_info(proactive_episode_feedback)').all() as { name: string }[]).some(row => row.name === 'assembly_rule')) db.exec('ALTER TABLE proactive_episode_feedback ADD COLUMN assembly_rule TEXT');
   db.exec('CREATE TABLE IF NOT EXISTS proactive_episode_shown (episode_id TEXT NOT NULL,assembly_rule TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(episode_id,assembly_rule))');
@@ -48,6 +49,11 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
     const row = db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(id) as { value: string } | undefined; return row ? JSON.parse(row.value) : null;
   };
   const episode = (id: string): Episode | null => get('proactive_episodes', id);
+  // A place can acquire a saved name or alias after an episode has already
+  // been cited. Resolve its original label here, including on pending offers.
+  const aliasKey = db.prepare('SELECT place_key FROM proactive_place_aliases WHERE alias=?').pluck();
+  const placeKey = (key: string) => key.startsWith('label:')
+    ? (aliasKey.get(normalize(key.slice(6))) as string | undefined) ?? key : key;
   /** The episodes the owner hid from their lists (P44), as the JSON a query's `json_each` reads. */
   const hiddenEpisodes = (): string => JSON.stringify(proposals.suppressions().flatMap(row => row.kind === 'episode' && row.value && !row.of ? [row.value] : []));
   const occasion = (id: string): Occasion | null => get('proactive_occasions', id);
@@ -80,7 +86,8 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
   const suppressed = (input: Pick<Episode, 'id' | 'when' | 'where' | 'people'> & { class_id?: string },
     current?: readonly ProactiveSuppression[]): boolean => (current ?? proposals.suppressions()).some(row =>
     row.kind === 'episode' && row.value === input.id || row.kind === 'person' && input.people.includes(row.value ?? '')
-    || row.kind === 'place' && row.value === input.where?.key
+    || row.kind === 'place' && !!row.value && !!input.where
+      && (row.value === input.where.key || placeKey(row.value) === placeKey(input.where.key))
     || row.kind === 'date_range' && row.from! <= input.when.to && row.to! >= input.when.from
     || row.kind === 'proposal_kind' && row.value === input.class_id);
   /** P17 — a dismissed episode is never shown again, including after re-assembly:
@@ -93,6 +100,14 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
   };
   return {
     episode, occasion, saveEpisode, suppressed, suppressEpisode,
+    // Keep only the identity and digest. Even deletion must not turn a late retry into a new record.
+    episodeWrite(requestId: string) {
+      return db.prepare('SELECT digest, episode_id AS id FROM proactive_episode_writes WHERE request_id=?').get(requestId) as
+        { digest: string; id: string } | undefined;
+    },
+    recordEpisodeWrite(requestId: string, digest: string, id: string) {
+      db.prepare('INSERT INTO proactive_episode_writes(request_id,digest,episode_id) VALUES(?,?,?)').run(requestId, digest, id);
+    },
     /** P44 — the owner's lists of stored episodes (Episodes, a contact's page, an
      * occasion's history, a pursuit's) leave out one hidden there. It stays stored: assembly and
      * retention still read it, and the exclusion list names it. D-343 slice 5: they read in the
@@ -217,6 +232,12 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
       if (suppress) suppressEpisode(id, at, evidence ?? episode(id)?.evidence ?? [], label ?? episode(id)?.title);
       db.prepare('DELETE FROM proactive_episodes WHERE id=?').run(id);
     },
+    /** 2026-12-25 (D-343 §10.66) — one of the owner's own records of a day, taken off it at their word, with any open offer to
+     *  recall it, as Yours takes one off. Not kept from coming back: they may record the same thing again. */
+    takeOffDay(id: string, at: number): void {
+      db.prepare('DELETE FROM proactive_episodes WHERE id=?').run(id);
+      for (const offer of proposals.pendingRecalls([id])) proposals.outcome(offer.id, 'retracted', at);
+    },
     recordOwnerCorrection(id: string, at: number, assembly_rule?: string): void { db.prepare('INSERT INTO proactive_episode_feedback(episode_id,at,outcome,assembly_rule) VALUES(?,?,?,?)').run(id, at, 'corrected', assembly_rule ?? null); },
     recordShown(episode: EpisodeInput, at: number): void { if (episode.id && episode.assembly_rule) db.prepare('INSERT OR IGNORE INTO proactive_episode_shown(episode_id,assembly_rule,at) VALUES(?,?,?)').run(episode.id, episode.assembly_rule, at); },
     /** Retention: corrections and the views they count against, together, so a
@@ -227,6 +248,18 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
         feedback: db.prepare('DELETE FROM proactive_episode_feedback WHERE at<?').run(before).changes,
         shown: db.prepare('DELETE FROM proactive_episode_shown WHERE at<?').run(before).changes,
       }))();
+    },
+    places() {
+      const rows = db.prepare(`SELECT p.key,p.name,a.alias FROM proactive_places p
+        LEFT JOIN proactive_place_aliases a ON a.place_key=p.key ORDER BY p.name COLLATE NOCASE,p.key,a.alias`)
+        .all() as Array<{ key: string; name: string; alias: string | null }>;
+      const places = new Map<string, SituationPlace & { aliases: string[] }>();
+      for (const { key, name, alias } of rows) {
+        const place = places.get(key) ?? { key, name, aliases: [] };
+        if (alias && alias !== normalize(name)) place.aliases.push(alias);
+        places.set(key, place);
+      }
+      return [...places.values()];
     },
     place(name: string): SituationPlace {
       const alias = normalize(name);

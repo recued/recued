@@ -2998,7 +2998,7 @@ export const MEETING_FOLLOWUP_LAG_BUCKETS = [
   'normal',   // ≤ 72h
   'long',     // ≤ 7d
   'slipping', // > 7d
-  'none',     // no follow-up landed yet
+  'none',     // no meeting or still within the 72-hour follow-up window
 ] as const;
 export type MeetingFollowupLagBucket =
   (typeof MEETING_FOLLOWUP_LAG_BUCKETS)[number];
@@ -3032,8 +3032,8 @@ export interface MeetingToFollowupLagValue {
    *  `0` when no qualifying meeting found. */
   last_meeting_at: number;
   /** Unix-ms event_at of the next outbound rep touch after the
-   *  meeting. `0` when no follow-up landed yet (bucket = `'none'`
-   *  OR `'slipping'`). */
+   *  meeting. `0` while waiting. The bucket then reflects elapsed time:
+   *  `none` through 72 hours, `long` through seven days, then `slipping`. */
   next_outbound_at: number;
   /** Lag in milliseconds from meeting → next outbound. `-1` when no
    *  follow-up exists yet (consumers compare against threshold; the

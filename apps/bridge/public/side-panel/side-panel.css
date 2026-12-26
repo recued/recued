@@ -414,12 +414,19 @@ section h2 {
   line-height: 1.4;
 }
 
+.review-link,
 .watch-link {
   margin-top: 6px;
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
   text-underline-offset: 2px;
+}
+
+.review-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
 }
 
 .active-controls {

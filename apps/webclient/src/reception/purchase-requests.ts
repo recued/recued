@@ -3,11 +3,13 @@ import type {
   PurchaseRequest, PurchaseRequestChange, PurchaseRequestChangeResult, PurchaseRequestPage, PurchaseRequestRead,
   PurchaseTerms, QuoteCompletionDeliverableSelection,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { customerDayText, exactAmountText } from '@recued/contracts';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { createFilePickerDialog, openExistingFilePicker, type ChatFileListCaller } from '../chat/existing-file-picker.js';
 import type { FilePreviewCallers } from '../files/file-preview.js';
 import { mountMailCompose, type MailComposeDeps, type MailComposeMount } from '../mail/mail-compose-host.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, paintSecretLink, secretLinkText, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
 import { serializeSourceRecordAddress } from '../shell/route.js';
 import { openPurchaseComparisons, type PurchaseComparisonCallers } from './purchase-comparisons.js';
 import { PURCHASE_REQUEST_STYLES } from './purchase-request-styles.js';
@@ -98,6 +100,8 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
       let quote: Quote | undefined;
       let creationKey = crypto.randomUUID();
       let link: string | undefined;
+      /** The review link paints its server's address and a mask until Show (`../shell/secret-on-screen.ts`). */
+      let linkShown = false;
       let draftAccount = '';
       let supplierReference = '';
       let emailKind: 'review' | 'order' | undefined;
@@ -194,7 +198,7 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
           ${[...requests.values()].map(row => `<li><button type="button" data-purchase-action="select" data-purchase-id="${e(row.id)}"
             ${row.id === selected?.id ? 'aria-current="true"' : ''}${busy ? ' disabled' : ''}>
             <strong>${e(row.supplier)}</strong>
-            <span class="purchase-request-row-terms"><strong>${e(row.amount + ' ' + row.currency)}</strong><small>${purchaseState[row.state]}</small></span>
+            <span class="purchase-request-row-terms"><strong>${e(exactAmountText(row.amount, row.currency))}</strong><small>${purchaseState[row.state]}</small></span>
           </button></li>`).join('')}</ul>
           ${requestsAfter ? `<div class="purchase-request-tail">${button('more', 'Load more')}</div>` : ''}`
           : !busy && !error ? '<p class="purchase-request-tail">This job has no purchase requests.</p>' : '';
@@ -211,7 +215,7 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
         const reviewable = row.state !== 'approved' && row.state !== 'ordered' && row.quote_available && !link;
         const draftable = row.state === 'approved' && row.quote_available && opts.mail?.drafts && emailKind !== 'order';
         context.innerHTML = `${button('back', 'All requests')}
-          <h3 tabindex="-1" data-purchase-detail-heading>${e(row.supplier)} · ${e(row.amount + ' ' + row.currency)}</h3>
+          <h3 tabindex="-1" data-purchase-detail-heading>${e(row.supplier)} · ${e(exactAmountText(row.amount, row.currency))}</h3>
           <p><strong>${purchaseState[row.state]}</strong> · ${e(row.job_label)}</p>
           <div class="purchase-request-controls">
             ${reviewable ? button('review', row.review ? 'Replace review link' : 'Create review link') : ''}
@@ -221,8 +225,8 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
         detailScroll.innerHTML = `
           ${link ? `<div class="purchase-request-output">
             <div class="purchase-request-output-row">
-              <label>Private review link <input readonly data-purchase-url value="${e(link)}"></label>
-              ${button('copy', 'Copy review link')}
+              <label>Private review link <input readonly data-purchase-url value="${e(secretLinkText(link, linkShown))}" ${SECRET_STATE_ATTR}="${secretState(linkShown)}"></label>
+              ${button('copy', 'Copy review link')}${button('show-link', secretToggleLabel(linkShown, 'the link'))}
             </div>
             ${opts.mail?.drafts ? `<div class="purchase-request-controls">${button('review-email', 'Draft approval email')}</div>` : ''}
           </div>` : ''}
@@ -240,11 +244,11 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
           <dl>
             <div><dt>Supplier email</dt><dd>${e(row.supplier_email)}</dd></div>
             <div><dt>Approver</dt><dd>${e(row.approver_email)}</dd></div>
-            <div><dt>Needed by</dt><dd>${e(row.needed_on)}</dd></div>
+            <div><dt>Needed by</dt><dd>${e(customerDayText(row.needed_on))}</dd></div>
             <div><dt>Supplier quote</dt><dd>${e(row.quote.filename)}${row.quote_available ? '' : ' · Unavailable'}</dd></div>
             ${row.order ? `<div><dt>Purchase order</dt><dd>${e(row.order.number)}${row.order.reference ? ' · ' + e(row.order.reference) : ''}</dd></div>` : ''}
           </dl>
-          ${row.review?.decided_at ? `<p class="purchase-request-muted">Decision recorded ${e(new Date(row.review.decided_at).toLocaleString())}.</p>` : ''}
+          ${row.review?.decided_at ? `<p class="purchase-request-muted">Decision recorded ${e(formatClientDateTime(row.review.decided_at))}.</p>` : ''}
           ${row.state === 'approved' && !row.order?.delivery_pending ? `<div class="purchase-request-output">
             <div class="purchase-request-output-row">
               <label>Supplier order reference <input data-purchase-reference maxlength="120" value="${e(supplierReference)}"${busy ? ' disabled' : ''}></label>
@@ -252,6 +256,8 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
             </div>
           </div>` : ''}
           ${row.state !== 'ordered' && !row.order?.delivery_pending ? `<div class="purchase-request-controls">${button('edit', 'Edit request')}</div>` : ''}`;
+        const linkField = detailScroll.querySelector<HTMLInputElement>('[data-purchase-url]');
+        if (linkField && link) paintSecretLink(linkField, link, linkShown);
         detailScroller().scrollTop = scroll;
       };
 
@@ -340,7 +346,7 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
         if (!current()) return;
         const changedReview = result.request.review?.endpoint_id !== selected?.review?.endpoint_id;
         showRequest(result.request);
-        if (changedReview) link = result.share_url_once;
+        if (changedReview) { link = result.share_url_once; linkShown = false; }
         if (emailKind === 'order' && result.request.state !== 'approved') emailKind = undefined;
         requests.set(result.request.id, result.request);
         job ??= { id: result.request.job_id, label: result.request.job_label };
@@ -373,7 +379,7 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
           prepared = { idempotency_key: `purchase-review:${row.review.endpoint_id}`,
             content: { sender_mail_instance: draftAccount, to: [row.approver_email], body_format: 'text',
               subject: 'Purchase approval requested for ' + row.job_label,
-              body: `Please review the ${row.amount} ${row.currency} purchase from ${row.supplier} for ${row.job_label}.\n\n${link}\n\nThank you.` } };
+              body: `Please review the ${exactAmountText(row.amount, row.currency)} purchase from ${row.supplier} for ${row.job_label}.\n\n${link}\n\nThank you.` } };
         }
         if (!current() || !prepared) return;
         let saved: MailDraft;
@@ -528,6 +534,11 @@ export const createPurchaseRequestDialog = (opts: PurchaseRequestOptions) => {
               await save({ action: 'review', id: row.id, revision: row.revision, endpoint_id: row.review?.endpoint_id ?? null });
               detailScroller().scrollTop = 0;
             }, { focus: '[data-purchase-action="copy"]', fallback: '[data-purchase-detail-heading]', write: true });
+            break;
+          case 'show-link':
+            if (!link) break;
+            linkShown = !linkShown;
+            paint('[data-purchase-action="show-link"]');
             break;
           case 'copy': {
             if (!link) break;

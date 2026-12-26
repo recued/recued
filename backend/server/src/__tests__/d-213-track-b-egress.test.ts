@@ -253,9 +253,13 @@ describe('D-213 Track B — X1 egress reharvest integration', () => {
     );
 
     expect(shownAlias).toBe('cap_pii.Person1');
+    // A model that drops the casing mark still means the value it was shown, never the anchor's, which it was not.
     expect((result.body as AIOutput).response).toBe(
-      'ALICE ADA / pii.Person1',
+      'ALICE ADA / ALICE ADA',
     );
+    expect(
+      [...plan.restoreAuthority!.value!.ledger.byKindBaseAlias.values()].map((entry) => entry.real_value),
+    ).toEqual(['ALICE ADA']);
     expect(
       plan.ledger.byKindRealValue.get('name::Alice Ada')?.alias_value,
     ).toBe('pii.Person1');

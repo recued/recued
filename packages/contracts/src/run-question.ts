@@ -9,7 +9,8 @@
  *  > Its AI decides what it writes. What it reads goes to your AI models.
  *  > Also: saves 1 downloaded file to your files
  *
- *  In this order: what the answer covers (the decision), what will still ask (so it is not the last
+ *  In this order: what the answer covers (the decision), the calls in it that are known before the run,
+ *  each as its own approval would show it (ruling 19), what will still ask (so it is not the last
  *  question), what the AI decides, then the rest. Counts only where the recipe fixes them, else the
  *  bound. Where things go when a setting decides it. Steps that never ask are not presented as
  *  allowed: they run whatever the answer, short of No, so they go under "Also", and only when they
@@ -18,6 +19,8 @@
  *
  *  Pure: no I/O, no clock. */
 
+import { askDetailLabel, gatheredEmpties, isEmptiesDetail } from './ask-detail-label.js';
+import { grantSwitchText } from './grant-switch-guide.js';
 import {
   readPreapprovalBrowsers, readPreapprovalCaller, readPreapprovalNested, type PreapprovalBrowsers, type PreapprovalCaller, type PreapprovalNested,
 } from './trigger-preapproval.js';
@@ -71,6 +74,26 @@ export interface RunQuestionBrowser {
   readonly acts: readonly string[];
 }
 
+/** One value a call carries, as its own approval shows it: "To", "dana@example.com". */
+export interface RunQuestionRow {
+  /** Only a warning moves to the front of the combined approval. An ordinary field can also be called Empties. */
+  readonly warning?: 'empties';
+  readonly label: string;
+  readonly value: string;
+  /** 2026-12-25 — a value no person reads (an id, a workflow's key, the source of an email written in HTML): folded, as on
+   *  the call's own approval. Absent on a hold made before that day. */
+  readonly detail?: true;
+}
+
+/** D-402 ruling 19 — a call the answer lets go ahead that is known in full before the run: every value in
+ *  it is the recipe's own or one of its settings, which are fixed before step 1. */
+export interface RunQuestionCall {
+  /** What it does, as the question's line names it: "Send an email". */
+  readonly label: string;
+  /** Its rows, by the rule its own approval is shown by. */
+  readonly rows: readonly RunQuestionRow[];
+}
+
 export interface RunQuestion {
   /** The recipe's own name. */
   readonly recipe_name: string;
@@ -93,7 +116,45 @@ export interface RunQuestion {
   readonly browsers?: readonly RunQuestionBrowser[];
   /** D-402 ruling 17 — the recipes it runs (D-232), by name: the answer covers their writes too. */
   readonly runs_also?: readonly string[];
+  /** D-402 ruling 19 — the calls the answer lets go ahead that can be read before it is given. */
+  readonly calls?: readonly RunQuestionCall[];
+  /** Ruling 19 — something the answer lets go ahead is only known as it runs (an earlier step's output, a
+   *  loop's item, a page's button), so nobody can read it first. Absent on a hold made before the ruling. */
+  readonly unseen?: true;
+  /** What the caller's contract has off that a step may need, by its grant entry ("data.mail"): the app's contract, or
+   *  the owner's own. Only a step some runs reach: a run certain to need it is refused before anyone is asked. */
+  readonly switches_off?: readonly string[];
 }
+
+/** Every row a question shows of the calls its answer lets go ahead: one call's as they are; several
+ *  calls', each under what its call does ("Send an email · To"), two alike by number. */
+export const runQuestionCallRows = (question: Pick<RunQuestion, 'calls'>): readonly RunQuestionRow[] => {
+  const calls = question.calls ?? [];
+  if (calls.length <= 1) return calls[0]?.rows ?? [];
+  const empties = gatheredEmpties(calls.map(({ rows }) => rows));
+  const values = calls.flatMap((call, index) => {
+    const alike = calls.filter((other) => other.label === call.label).length > 1;
+    const number = calls.slice(0, index + 1).filter((other) => other.label === call.label).length;
+    const name = alike ? `${call.label} (${String(number)})` : call.label;
+    return call.rows.filter((row) => !isEmptiesDetail(row)).map((row) => ({ ...row, label: `${name} · ${askDetailLabel(row.label)}` }));
+  });
+  return [...empties, ...values];
+};
+
+/** D-402 ruling 13 — one question for several runs of one recipe, saying what each of them does: their
+ *  settings differ, so they reach different people. Each line once. The runs' rows are put together by
+ *  whoever shows them (`runQuestionRows`), numbered by run, so `calls` is left out. */
+export const gatherRunQuestions = (questions: readonly RunQuestion[]): RunQuestion => {
+  const lead = questions[0]!;
+  if (questions.length === 1) return lead;
+  const once = <T>(of: (question: RunQuestion) => readonly T[]): T[] =>
+    [...new Map(questions.flatMap(of).map((one) => [JSON.stringify(one), one] as const)).values()];
+  const { calls: _calls, ...rest } = lead;
+  return {
+    ...rest, runs: questions.length, covers: once((question) => question.covers), still: once((question) => question.still),
+    secrets: once((question) => question.secrets), ...(questions.some((question) => question.unseen === true) ? { unseen: true as const } : {}),
+  };
+};
 
 /** "In Work it reads shop.example.com. What it reads in Work is used in Personal." Said only for a recipe
  *  that uses several browsers, after what it does without asking, whose lines already name the browser
@@ -146,9 +207,50 @@ export const runQuestionFirstBlock = (question: RunQuestion): string => {
   return `${who}${runs}${covers}${browsersSaid(question.browsers)}`;
 };
 
+/** A step that needs something its contract has off is refused whatever the answer, so the owner reads which switch and
+ *  where it is before giving one: the app's contract, or their own for their chat. Never the app: it reads only that the
+ *  step is not available for its contract. */
+const switchesOffSaid = (question: RunQuestion): string[] => {
+  const names = (question.switches_off ?? []).flatMap((entry) => grantSwitchText(entry)?.title ?? []);
+  if (names.length === 0) return [];
+  const by = question.asked_by, one = names.length === 1;
+  const off = by.kind === 'ai_app' ? `${by.name}'s contract has ${namesSaid(names)} turned off`
+    : `${namesSaid(names)} ${one ? 'is' : 'are'} turned off for you`;
+  return [`${off}, so a step that needs ${one ? 'it' : 'one of them'} will be refused. To allow it, turn it on `
+    + `${by.kind === 'ai_app' ? 'for that contract, under' : 'under Self (you) →'} Actions on the Contracts page.`];
+};
+
+/** What the question's text needs that is not the question's own: the answers it is asked with, and the
+ *  rows of the calls it lets go ahead, written as lines ("- To: dana@example.com"). */
+export interface RunQuestionOffer {
+  readonly rows?: string;
+  /** "Always, for this recipe" is one of the answers. */
+  readonly always?: boolean;
+  /** "Ask me at each step" is one of the answers. */
+  readonly each_step?: boolean;
+}
+
+/** D-402 ruling 19 — what goes ahead on a yes, as far as anyone can read it now, and how to read the rest
+ *  first. Nothing for a question that knows neither. */
+const shownSaid = (question: RunQuestion, offer: RunQuestionOffer): string[] => [
+  ...(offer.rows !== undefined && offer.rows !== '' ? [offer.rows] : []),
+  ...(question.unseen === true
+    ? [`${offer.rows !== undefined && offer.rows !== '' ? 'Some details' : 'The details'} are only known as it runs.`
+      + (offer.each_step === true ? ' To see them before each step goes ahead, choose “Ask me at each step”.' : '')] : []),
+];
+
+/** Beside one email, "Always" could be read as always this email. */
+const alwaysSaid = (offer: RunQuestionOffer): string[] => (offer.always === true && offer.rows !== undefined && offer.rows !== ''
+  ? ['“Always, for this recipe” also lets later runs go ahead without asking, even when these details change.'] : []);
+
+/** What a messenger says: the first block, what goes ahead as far as it can be read now, and what "Always"
+ *  goes on to allow. What still asks, what the AI decides and what is saved are the app's to say. */
+export const runQuestionMessage = (question: RunQuestion, offer: RunQuestionOffer = {}): string =>
+  [runQuestionFirstBlock(question), ...switchesOffSaid(question), ...shownSaid(question, offer), ...alwaysSaid(offer)].join('\n\n');
+
 /** The whole question, in §7.5's order, as the app shows it. */
-export const runQuestionText = (question: RunQuestion): string => {
-  const parts = [runQuestionFirstBlock(question)];
+export const runQuestionText = (question: RunQuestion, offer: RunQuestionOffer = {}): string => {
+  const parts = [runQuestionFirstBlock(question), ...switchesOffSaid(question), ...shownSaid(question, offer)];
   if (question.still.length > 0) {
     // Why each still asks is the full list's ("Show all steps"); the question names them, as §7.4 does.
     parts.push(`It will still ask before: ${question.still.map(runQuestionLine).join('; ')}.`);
@@ -160,6 +262,7 @@ export const runQuestionText = (question: RunQuestion): string => {
   if (question.saves_files > 0) {
     parts.push(`Also: saves ${question.saves_files === 1 ? '1 downloaded file' : `${String(question.saves_files)} downloaded files`} to your files.`);
   }
+  parts.push(...alwaysSaid(offer));
   return parts.join('\n\n');
 };
 
@@ -201,6 +304,23 @@ const readWrite = (value: unknown): RunQuestionWrite | undefined => {
   };
 };
 
+/** Ruling 19 — the calls a stored question shows, or undefined. Display only: when one cannot be read none is shown,
+ *  the question says so (`unseen`), and its hold still holds the run. */
+const readCalls = (value: unknown): RunQuestionCall[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) return undefined;
+  const calls: RunQuestionCall[] = [];
+  for (const call of value) {
+    if (!isRecord(call) || !isText(call.label, 300) || !Array.isArray(call.rows) || call.rows.length === 0) return undefined;
+    const rows: RunQuestionRow[] = [];
+    for (const row of call.rows) {
+      if (!isRecord(row) || !isText(row.label, 300) || !isText(row.value, 40_000)) return undefined;
+      rows.push(isEmptiesDetail(row) ? row : { label: row.label, value: row.value, ...(row.detail === true ? { detail: true as const } : {}) });
+    }
+    calls.push({ label: call.label, rows });
+  }
+  return calls;
+};
+
 /** A persisted hold read back, or undefined: one this version cannot read holds nothing it can answer. */
 export const readRunQuestionHold = (value: unknown): RunQuestionHold | undefined => {
   if (!isRecord(value) || !isRecord(value.question) || typeof value.always !== 'boolean'
@@ -235,12 +355,19 @@ export const readRunQuestionHold = (value: unknown): RunQuestionHold | undefined
   const runsAlso = q.runs_also === undefined ? undefined
     : Array.isArray(q.runs_also) && q.runs_also.length <= 20 && q.runs_also.every((name) => isText(name, 300)) ? q.runs_also as string[] : null;
   if (runsAlso === null) return undefined;
+  const calls = readCalls(q.calls);
   return {
     question: {
       recipe_name: q.recipe_name, runs: q.runs as number, covers: covers as RunQuestionWrite[], still: still as RunQuestionStill[],
       ai: q.ai, secrets: q.secrets as string[], saves_files: q.saves_files as number, asked_by,
       ...(questionBrowsers !== undefined ? { browsers: questionBrowsers } : {}),
       ...(runsAlso !== undefined ? { runs_also: runsAlso } : {}),
+      ...(calls !== undefined ? { calls } : {}),
+      // Calls it holds and cannot read back are ones nobody is shown, so the question says so.
+      ...(q.unseen === true || (q.calls !== undefined && calls === undefined) ? { unseen: true as const } : {}),
+      // Display only, as the calls are: one that cannot be read is left out, and the hold stands.
+      ...(Array.isArray(q.switches_off) && q.switches_off.length > 0 && q.switches_off.length <= 20 && q.switches_off.every((entry) => isText(entry, 100))
+        ? { switches_off: q.switches_off as string[] } : {}),
     },
     caller,
     recipe_sha256: value.recipe_sha256,

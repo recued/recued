@@ -1,12 +1,18 @@
 /** Version-bound mutations share the ordinary host capture and final guards.
  * Accepted plans retain their evidence: a completed write must not invalidate
  * unrelated later members merely because inventory is visited again. */
-import { RpcError, isRecordsExecutionBinding, isResourceReview, parsePreapprovalJson } from '@recued/contracts';
+import { RpcError, describeCatalogOperation, isRecordsExecutionBinding, isResourceReview, parsePreapprovalJson, type RecordsExecutionBinding } from '@recued/contracts';
 import { describeCatalogDispatch } from '@recued/engine';
 import type { ServerExecutorConfig } from './server-executor.js';
 import type { PreapprovalCall, PreapprovalRuntimeIdentity } from './preapproval-dispatch-description.js';
 import type { PreapprovalDomainContext } from './preapproval-mail.js';
 import { preapprovalPathKey } from './preapproval-invocations.js';
+
+/** 2026-12-25 — "Update account · Ledger Book". The catalog of a pack's records is named by a hash, so the page that asks for a
+ *  yes was headed "Records 6e792047b1dd86b64cb88e273cb29a71 Catalog". An action whose name holds no verb we know ("prune")
+ *  goes by what it does to the record, and several at once are a change of it: each one stands below, before and after. */
+const recordsActionName = (key: string, { entity, action, owner }: RecordsExecutionBinding): string => [key, `${entity}.${action}`, `${entity}.update`]
+  .map(operation_key => describeCatalogOperation({ operation_key, operation_id: '', catalog_slug: owner.pack_slug })).find(said => said !== '') ?? '';
 
 export const createPreapprovalResources = (executor: Pick<ServerExecutorConfig, 'resourceReview'>) =>
   (call: PreapprovalCall, context: PreapprovalDomainContext): PreapprovalRuntimeIdentity | null => {
@@ -43,7 +49,7 @@ export const createPreapprovalResources = (executor: Pick<ServerExecutorConfig, 
       resource_review: structuredClone(review),
       connection_id: null, account_id: null, resources: [], dependencies: [],
       children: [], child_inventory: { complete: true }, nested_recipe: null,
-      label: call.manifest.name,
-      detail: 'Apply only the exact changes and resource versions shown below. A conflict requires a new review.',
+      label: records ? recordsActionName(key, binding) || call.manifest.name : call.manifest.name,
+      detail: 'Done only if it is still as shown here.',
     };
   };

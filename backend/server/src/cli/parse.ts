@@ -38,6 +38,42 @@ export const findRetiredFlags = (args: readonly string[]): string[] => {
   return found;
 };
 
+/** Arguments that hold several words where one option belongs, each once, in order:
+ *  `"--mcp --app chatgpt-desktop"` arriving as ONE argument. An app's settings form
+ *  that takes one entry per argument hands this over when the whole line goes into
+ *  one entry (the ChatGPT desktop app, 2026-12-20). `parsePositionals` skips every
+ *  token that starts with `--`, so it reached no subcommand and no `--mcp`: `recued`
+ *  began to SERVE on the app's pipe, and quit only because the owner's server
+ *  already held the port (exit 4). With no server running it would have started
+ *  one under the app. `bin.ts` refuses these before anything opens.
+ *
+ *  Only the name counts, the part before any `=`: `--db=/My Files/recued.db` is one
+ *  option whose value has a space, and a value in its own argument is never
+ *  checked. Refused, not ignored: nothing Recued writes or documents passes one
+ *  (checked 2026-12-20: the LaunchAgent lists each argument; the systemd units and
+ *  the daemon plist split words; `recued-supervise` forwards "$@"; the Windows
+ *  shortcut's arguments are unquoted; the managed launcher spawns from an array;
+ *  no doc or Connect-tab `args` joins two). */
+export const findJoinedOptions = (args: readonly string[]): string[] => {
+  const found: string[] = [];
+  for (const arg of args) {
+    if (!arg.startsWith('--')) continue;
+    if (/\s/.test(arg.split('=', 1)[0]) && !found.includes(arg)) found.push(arg);
+  }
+  return found;
+};
+
+/** A joined argument as its refusal shows it: the option names, every other word as
+ *  `…`. ⛔ Never the argument itself: it can carry a key (`"--token recued_…"`), and
+ *  an app keeps what its servers print to stderr in its own log, which is how a key
+ *  pasted into the wrong field reached the ChatGPT app's log (2026-12-20). */
+export const describeJoinedOption = (arg: string): string =>
+  arg.trim().split(/\s+/).map((word) => {
+    const [name, ...value] = word.split('=');
+    if (!/^--[a-z][a-z0-9-]*$/.test(name)) return '…';
+    return value.length > 0 ? `${name}=…` : name;
+  }).join(' ');
+
 /** Flags that take a following value — must skip their value when
  *  scanning for positionals. Mirrors every valued flag accepted downstream:
  *  the backend's own `--db`, plus the bootstrap flags `parseCliOverrides`

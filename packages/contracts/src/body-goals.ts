@@ -71,6 +71,8 @@ export interface BodyGoalProgress {
   weeks_left?: number;
   /** The 7-day average is at or past the target. */
   reached: boolean;
+  /** On a unit change, the unit to request a fresh target in. The old target keeps its unit. */
+  current_unit?: string;
   /** Why there is no progress: the Body is gone, its reading has another unit now, or has no value. */
   problem?: 'body_gone' | 'other_unit' | 'no_value';
 }

@@ -14,8 +14,10 @@ import type {
   SellerUsagePeriodGranularity,
 } from '@recued/contracts';
 import {
-  isSellerUsagePeriodGranularity,
+  resolveSellerCustomerUsagePolicy,
+  type SellerCustomerUsagePolicy,
 } from '@recued/contracts';
+export { resolveSellerCustomerUsagePolicy, type SellerCustomerUsagePolicy } from '@recued/contracts';
 
 import type { SellerStore } from '../storage/seller-store.js';
 
@@ -100,12 +102,6 @@ export interface SellerCustomerUsageGateDeps {
   readonly now?: () => number;
 }
 
-export interface SellerCustomerUsagePolicy {
-  readonly period_granularity: SellerUsagePeriodGranularity;
-  readonly period_limit: number | null;
-  readonly rate_limit_per_minute: number | null;
-}
-
 interface RateEvent {
   readonly id: number;
   readonly at: number;
@@ -122,102 +118,6 @@ interface RateBucket {
 }
 
 const MINUTE_MS = 60 * 1000;
-
-const objectRecord = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-
-const optionalWholeNumber = (
-  value: unknown,
-  field: string,
-): { ok: true; value: number | null } | { ok: false; message: string } => {
-  if (value === undefined || value === null) return { ok: true, value: null };
-  if (!Number.isInteger(value) || (value as number) < 0) {
-    return { ok: false, message: `${field} must be a non-negative integer` };
-  }
-  return { ok: true, value: value as number };
-};
-
-const policyValue = (
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-): unknown => {
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(obj, key)) return obj[key];
-  }
-  return undefined;
-};
-
-export const resolveSellerCustomerUsagePolicy = (
-  tier: SellerTier,
-  usage_kind: SellerUsageKind,
-): { ok: true; policy: SellerCustomerUsagePolicy } | { ok: false; message: string } => {
-  const raw = tier.usage_policy_json[usage_kind];
-  if (raw === undefined || raw === null) {
-    return {
-      ok: true,
-      policy: {
-        period_granularity: 'month',
-        period_limit: null,
-        rate_limit_per_minute: null,
-      },
-    };
-  }
-  const obj = objectRecord(raw);
-  if (!obj) {
-    return { ok: false, message: `${usage_kind} usage policy must be an object` };
-  }
-
-  const granularityRaw = policyValue(obj, [
-    'period_granularity',
-    'granularity',
-    'period',
-  ]);
-  const period_granularity =
-    granularityRaw === undefined || granularityRaw === null
-      ? 'month'
-      : isSellerUsagePeriodGranularity(granularityRaw)
-        ? granularityRaw
-        : null;
-  if (period_granularity === null) {
-    return {
-      ok: false,
-      message: `${usage_kind} period_granularity must be 'day' or 'month'`,
-    };
-  }
-
-  const limitRaw = policyValue(obj, [
-    'period_limit',
-    'period_allowance',
-    'allowance',
-    period_granularity === 'day' ? 'daily_limit' : 'monthly_limit',
-  ]);
-  const periodLimit = optionalWholeNumber(limitRaw, `${usage_kind}.period_limit`);
-  if (!periodLimit.ok) return { ok: false, message: periodLimit.message };
-
-  const rateRaw = policyValue(obj, [
-    'rate_limit_per_min',
-    'rate_limit_per_minute',
-    'per_minute_rate_limit',
-    'rate_per_minute',
-    'per_minute',
-  ]);
-  const rateLimit = optionalWholeNumber(
-    rateRaw,
-    `${usage_kind}.rate_limit_per_minute`,
-  );
-  if (!rateLimit.ok) return { ok: false, message: rateLimit.message };
-
-  return {
-    ok: true,
-    policy: {
-      period_granularity,
-      period_limit: periodLimit.value,
-      rate_limit_per_minute: rateLimit.value,
-    },
-  };
-};
 
 /** ⛔⛔ ONE BOUNDARY, ONE IMPLEMENTATION. This was hand-rolled here, hand-rolled
  *  AGAIN privately in `customer-status.ts`, and a third time in

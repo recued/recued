@@ -15,6 +15,8 @@ export interface BrowserLinkedDateColumn {
 
 /** Displayed fields aligned to the captured rows and their links. */
 export interface BrowserLinkedTableFields {
+  /** Displayed row header and scalar cells, excluding the last action column. */
+  display?: { columns: string[]; rows: string[][] };
   date_columns?: BrowserLinkedDateColumn[];
   status_column?: { column: string; link_column: string; values: string[] };
 }
@@ -64,8 +66,16 @@ const dateColumns = (value: unknown, rowCount: unknown): value is BrowserLinkedD
     && text(column.column, 80) && Array.isArray(column.dates) && column.dates.length === rowCount
     && column.dates.every(isBrowserCalendarDate));
 const tableFields = (value: unknown, rowCount: unknown): value is BrowserLinkedTableFields => {
-  if (!object(value) || !keys(value, ['date_columns', 'status_column'])
-    || value.date_columns === undefined && value.status_column === undefined) return false;
+  if (!object(value) || !keys(value, ['date_columns', 'status_column', 'display'])
+    || value.date_columns === undefined && value.status_column === undefined && value.display === undefined) return false;
+  if (value.display !== undefined) {
+    const d = value.display;
+    if (!object(d) || !keys(d, ['columns', 'rows']) || !Array.isArray(d.columns) || !Array.isArray(d.rows)) return false;
+    const width = d.columns.length;
+    if (width < 2 || width > 6 || !d.columns.every(name => text(name, 40)) || new Set(d.columns).size !== width
+      || d.rows.length !== rowCount || !d.rows.every(row => Array.isArray(row) && row.length === width
+        && row.every(cell => text(cell, 120)))) return false;
+  }
   const status = value.status_column;
   return (value.date_columns === undefined || dateColumns(value.date_columns, rowCount))
     && (status === undefined || object(status) && keys(status, ['column', 'link_column', 'values'])

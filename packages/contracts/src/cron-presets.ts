@@ -71,10 +71,7 @@ export const buildCronFromInterval = (
   }
 };
 
-const DAY_NAMES: Record<string, string> = {
-  '0': 'Sunday', '1': 'Monday', '2': 'Tuesday', '3': 'Wednesday',
-  '4': 'Thursday', '5': 'Friday', '6': 'Saturday', '7': 'Sunday',
-};
+const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 const formatTime12 = (hour: number, min: string): string => {
   const ampm = hour >= 12 ? 'PM' : 'AM';
@@ -86,18 +83,26 @@ const formatTime12 = (hour: number, min: string): string => {
 /** English ordinal for a day-of-month. The teens are the exception that a
  *  bare `n % 10` lookup gets wrong — 11/12/13 take "th", not "st"/"nd"/"rd"
  *  — and every month reaches them. */
-const ordinal = (n: number): string => {
+export const ordinal = (n: number): string => {
   const teen = n % 100;
   if (teen >= 11 && teen <= 13) return `${n}th`;
   return `${n}${['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`;
 };
 
+/** The days a weekday field names, however it writes them: "Tuesday and Thursday" for `2,4`. Sunday is 0 or 7. */
 const describeDow = (dow: string): string => {
-  if (dow === '*') return 'Daily';
-  if (dow === '1-5') return 'Weekdays';
-  if (dow === '0,6' || dow === '6,0') return 'Weekends';
-  if (DAY_NAMES[dow]) return DAY_NAMES[dow];
-  return `Days ${dow}`;
+  const days = new Set<number>();
+  for (const term of dow === '*' ? ['1-7'] : dow.split(',')) {
+    const [, first, last = first] = /^([0-7])(?:-([0-7]))?$/.exec(term) ?? [];
+    if (first === undefined) return `Days ${dow}`;
+    for (let day = Number(first); day <= Number(last); day++) days.add(day === 0 ? 7 : day);
+  }
+  const named = [...days].sort();
+  if (named.length === 7) return 'Daily';
+  if (named.join('') === '12345') return 'Weekdays';
+  if (named.join('') === '67') return 'Weekends';
+  const names = named.map((day) => DAY_NAMES[day - 1]!);
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)!}` : names[0] ?? `Days ${dow}`;
 };
 
 /** Human-readable label for a cron expression. */
@@ -133,7 +138,8 @@ export const describeCron = (expr: string): string => {
     // "15th of month Daily" contradicts itself: a day-of-month already says how
     // often this fires, so the `*` day-of-week adds nothing. A REAL day-of-week
     // alongside one still matters and is kept.
-    const dowPart = dom !== '*' && dow === '*' ? '' : `${describeDow(dow)} `;
+    const days = describeDow(dow);
+    const dowPart = dom !== '*' && days === 'Daily' ? '' : `${days} `;
 
     // Single hour: "30 7 * * *" → "Daily at 7:30 AM"
     if (/^\d+$/.test(hour) && /^\d+$/.test(min)) {

@@ -7,7 +7,7 @@
  *  its AI may have drafted part of it, and only part 7 learns a template. Who gets it is the payer as Stripe names
  *  them, against the email the form gave (§7.6): a different one, or none from Stripe, asks too. */
 import { isPinnedCasFileRef } from './ingredient-catalog.js';
-import { aiAutomationOf, type AiAutomationAskRow } from './ai-automation-grid.js';
+import { aiAutomationAskText, aiAutomationOf, type AiAutomationAskRow } from './ai-automation-grid.js';
 import type { ExecutionSource } from './commits.js';
 import type { AiAutomationPreparedCall, DishAiAutomation, AiAutomationWorks } from './ai-automation.js';
 import { isSellerOrderKey } from './seller-order.js';
@@ -331,7 +331,7 @@ export const aiAutomationOrderAskMessage = (
   title: action === AI_AUTOMATION_ORDER_GENERATE
     ? `Make the document for ${facts.product_name ?? 'a paid order'}?`
     : `Send the document for ${facts.product_name ?? 'a paid order'}?`,
-  text: [...rows, ...why].map((row) => `${row.label}: ${row.value}`).join('\n'),
+  text: aiAutomationAskText(rows, why),
 });
 
 /** D-410 part 5d, step 3b — the owner's notice about an order's case that surfaced (§7.1): which order, whose, and why

@@ -383,14 +383,23 @@ export const receptionPairBindingEquals = (
     && left.seller_offer_id === right.seller_offer_id;
 };
 
+/** The setting that names the offer a paired recipe sells. The server opens an order for each submission while it is set. */
+export const RECEPTION_SELLER_OFFER_CONFIG_KEY = 'seller_offer_id' as const;
+
+/** Can this recipe sell? It can when it has the setting that names an offer, set or not: the owner may fill it in after the
+ *  form is joined. A buyer has to be reachable at an address, so its form must require an email. A form that sells nothing
+ *  need not ask for one: people taking a number in a line have no reason to give it (D-207, 2026-12-22). */
+export const receptionRecipeSells = (recipe: { readonly variables?: unknown }): boolean =>
+  isObject(recipe.variables) && Object.hasOwn(recipe.variables, RECEPTION_SELLER_OFFER_CONFIG_KEY);
+
 /** Derive a content-addressed pair binding only from a complete valid form
  * config and one exact JSON-clean saved recipe snapshot. The recipe must have
  * passed the standard recipe parser before this helper; this contract does not
  * duplicate that higher-layer semantic validator. Pairing requires later owner
  * promotion, so the form explicitly targets `form_response`: the paid response
  * is the owner's mutable working record, materialized only after payment, while
- * the sealed submission remains immutable evidence. The immutable
- * pre-acceptance email source must exist. */
+ * the sealed submission remains immutable evidence. A form that sells must also
+ * require the visitor's email (`receptionRecipeSells`). */
 export const receptionPairBinding = (
   input: ReceptionPairBindingInput,
 ): ReceptionFormPairBinding | null => {
@@ -424,7 +433,8 @@ export const receptionPairBinding = (
       || (Array.isArray(formConfig.submission_processing_rule.request_type_targets)
         && formConfig.submission_processing_rule.request_type_targets.length > 0)
       || !isObject(formConfig.required_visitor_fields)
-      || formConfig.required_visitor_fields.email !== 'required'
+      || ((sellerOfferId !== null || receptionRecipeSells(savedRecipe))
+        && formConfig.required_visitor_fields.email !== 'required')
       || !isObject(formConfig.form_definition)
       || !isRecipeId(savedRecipe.recipe_id)
       || !Number.isSafeInteger(savedRecipe.version)

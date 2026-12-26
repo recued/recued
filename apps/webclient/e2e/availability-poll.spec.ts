@@ -15,6 +15,7 @@ import { createReceptionRateLimiter } from '../../../backend/server/src/ports/re
 import { createReceptionRegistryCache } from '../../../backend/server/src/ports/reception/registry-cache.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
+import { MASKED_LINK, showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 844 }, timezoneId: 'America/Los_Angeles' });
@@ -95,9 +96,11 @@ test('compares tied times by guest while keeping the calendar decision in reach'
   await expect.poll(() => receivesPointer(replace)).toBe(true);
   await replace.press('Enter');
   const link = sam.getByRole('textbox', { name: 'Private link', exact: true });
-  await expect(link).toHaveValue('https://poll.example.test/reception/poll/sam-layout-fixture');
+  await expect(link).toHaveValue(MASKED_LINK);
   await expect(link).toBeFocused();
   await expect.poll(() => receivesPointer(link)).toBe(true);
+  await showSecretLink(link, sam.getByRole('button', { name: 'Show the link for sam@example.test', exact: true }));
+  await expect(link).toHaveValue('https://poll.example.test/reception/poll/sam-layout-fixture');
 
   await fifth.press('Space');
   await expect(fifth).toBeFocused();
@@ -110,6 +113,27 @@ test('compares tied times by guest while keeping the calendar decision in reach'
   await expect(fifth).toBeChecked();
   await expect(fifth).toBeFocused();
   await expect(statusFor('ari', 'Awaiting reply')).toBeVisible();
+
+  // Compare without losing a private link or committing the choice.
+  await panel.getByRole('button', { name: 'Compare guests' }).click();
+  const compare = guests.getByRole('button', { name: /^Show replies for Time 2/ });
+  await expect(guests.getByRole('heading', { name: 'Guest responses' })).toBeFocused();
+  await expect(compare).toBeInViewport();
+  await compare.press('Enter');
+  await expect(compare).toBeFocused();
+  await expect(second).toBeChecked();
+  await expect(statusFor('jules', 'Unavailable')).toBeVisible();
+  await expect(sam.getByRole('img', { name: /^Time 2 .*Available$/ })).toBeVisible();
+  await expect(sam.getByRole('img', { name: /^Time 5 .*Unavailable$/ })).toBeVisible();
+  await expect(link).toHaveValue('https://poll.example.test/reception/poll/sam-layout-fixture');
+  await guests.getByRole('button', { name: /^Show replies for Time 5/ }).click();
+  await expect(statusFor('jules', 'Available')).toBeVisible();
+  await guests.getByRole('button', { name: 'Back to times' }).click();
+  await expect(panel.getByRole('heading', { name: 'Offered times' })).toBeFocused();
+  await expect(decision).toContainText(/Time 5 · Tue, Dec 15/);
+  await expect(decision).toContainText('4 available · 2 unavailable · 1 awaiting reply');
+  await expect(choose).toBeInViewport();
+  await expect(calendar).toBeInViewport();
 
   const refresh = panel.getByRole('button', { name: 'Refresh responses', exact: true });
   await refresh.press('Enter');
@@ -173,6 +197,7 @@ test('collects private replies and carries a chosen time through the Calendar ed
       const item = panel.getByRole('listitem').filter({ hasText: email });
       await item.getByRole('button', { name: `Get private link for ${email}` }).press('Enter');
       const link = item.getByLabel('Private link', { exact: true });
+      await showSecretLink(link, item.getByRole('button', { name: `Show the link for ${email}`, exact: true }));
       await expect(link).toHaveValue(/\/reception\/poll\//);
       const url = new URL(await link.inputValue());
       expect(url.origin).toBe(publicOrigin);
@@ -338,4 +363,82 @@ test('starts a poll in Calendar and requires a fresh review before moving the or
     await fixture.dispose();
     db.close();
   }
+});
+
+test('returns to a filtered poll on page two with fresh replies and recovers an interrupted read', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.clock.setFixedTime(new Date('2026-12-15T16:00Z'));
+  await page.addInitScript(() => {
+    const first = Date.UTC(2026, 11, 17, 18);
+    const poll = (i: number): AvailabilityPoll => ({
+      poll_id: 'poll-' + i, title: 'Design review ' + i, timezone: 'America/Los_Angeles',
+      status: 'open', created_at: first - 86_400_000, expires_at: first, revision: 1, chosen: null,
+      times: [first, first + 86_400_000].map(start_at => ({ start_at, end_at: start_at + 1_800_000, available_count: 0 })),
+      guests: [{ email: 'sam@example.test', invite_id: 'inv-' + i, link_version: 0, available_times: null }],
+    });
+    const selected = poll(31);
+    let reads = 0;
+    Object.assign(window, { __connectionsFixture: async (method: string, args?: { cursor?: string; poll_id?: string }) => {
+      if (method === 'reception.availability_poll.list') {
+        if (!args?.cursor) return { result: {
+          polls: Array.from({ length: 30 }, (_, i) => poll(i + 1)), next_cursor: 'after-30',
+        } };
+        if (args.cursor !== 'after-30') throw Error('Unexpected poll cursor');
+        if (++reads === 2) return { error: { code: 'timeout', message: 'Interrupted second page.' } };
+        return { result: { polls: [selected], next_cursor: null } };
+      }
+      if (method === 'reception.availability_poll.get' && args?.poll_id === selected.poll_id) {
+        selected.guests[0]!.available_times = [];
+        selected.revision++;
+        return { result: selected };
+      }
+      if (method === 'reception.availability_poll.close' && args?.poll_id === selected.poll_id) {
+        selected.status = 'closed';
+        return { result: selected };
+      }
+      if (method === 'collection.calendar.event.destinations') return { result: { destinations: [], unavailable: [] } };
+    } });
+  });
+  await page.goto(HARNESS_URL + '?journey=verification&review_clock=browser#reception/polls');
+  const panel = page.getByRole('region', { name: 'Availability polls', exact: true });
+  const search = panel.getByRole('searchbox', { name: 'Search polls' });
+  const status = panel.getByRole('combobox', { name: 'Poll status' });
+  const target = panel.getByRole('link', { name: 'Design review 31', exact: true });
+  const directory = panel.getByRole('link', { name: 'Availability polls', exact: true });
+  await search.fill('31 design');
+  await expect(panel).toContainText('No matches in the loaded polls');
+  await status.selectOption('open');
+  await panel.getByRole('button', { name: 'Load more' }).click();
+  await expect(target).toBeFocused();
+  await expect(panel.getByRole('listitem')).toHaveCount(1);
+  await expect(panel.getByRole('listitem')).toContainText('0 of 1 replied');
+  await search.fill('REVIEW design');
+  await target.click();
+  await expect(panel).toContainText('None of the times work');
+  await page.goBack();
+  await expect(panel.getByRole('alert')).toBeVisible();
+  await panel.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(panel.getByRole('listitem').filter({ hasText: 'Design review 31' })).toContainText('1 of 1 replied');
+  await expect(search).toHaveValue('REVIEW design');
+  await target.press('Enter');
+  await directory.press('Enter');
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(status).toHaveValue('open');
+
+  await target.click();
+  await panel.getByRole('button', { name: 'Close poll' }).click();
+  await panel.getByRole('button', { name: 'Close poll' }).click();
+  await expect(panel).toContainText('Closed');
+  await directory.click();
+  await expect(search).toBeFocused();
+  await expect(target).toHaveCount(0);
+  await status.selectOption('closed');
+  await expect(panel.getByRole('listitem')).toHaveCount(1);
+  await expect(target).toBeVisible();
+  await panel.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(search).toBeFocused();
+  await expect(panel.getByRole('listitem')).toHaveCount(31);
 });

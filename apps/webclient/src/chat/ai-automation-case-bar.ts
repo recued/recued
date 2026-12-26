@@ -9,9 +9,10 @@
  *  the conversation stays in view, and each stays open across the Chat's redraws once opened. */
 import {
   HIRING_TRACKERS, isDiscordCommentChannel, isDiscordSnowflake, isYouTubeCommentId, type CommentCaseLife,
-  AI_AUTOMATION_CASE_VIEW_ACTIONS, BOOKING_APP_NAMES, BOOKING_STATE_WORDS, COMMENT_STATE_WORDS, ERRAND_STATE_WORDS, GETTING_PAID_STATE_WORDS, STORE_ORDER_STATE_WORDS, TENANT_REQUEST_STATE_WORDS, RENT_STATE_WORDS, GETTING_PAID_TIMING, ORDER_STATE_WORDS, OUTREACH_STATE_WORDS, OUTREACH_TIMING, SALES_STATE_WORDS, SUPPORT_STATE_WORDS, aiAutomationActionWords, aiAutomationAskRows,
+  AI_AUTOMATION_CASE_VIEW_ACTIONS, AI_AUTOMATION_PLAYBOOK_WORDS, BOOKING_APP_NAMES, BOOKING_STATE_WORDS, COMMENT_STATE_WORDS, ERRAND_STATE_WORDS, GETTING_PAID_STATE_WORDS, STORE_ORDER_STATE_WORDS, TENANT_REQUEST_STATE_WORDS, RENT_STATE_WORDS, GETTING_PAID_TIMING, ORDER_STATE_WORDS, OUTREACH_STATE_WORDS, OUTREACH_TIMING, SALES_STATE_WORDS, SUPPORT_STATE_WORDS, aiAutomationActionWords, aiAutomationAskRows,
   aiAutomationCasePriceWords, aiAutomationPresetsRow, aiAutomationReadRows, incidentRankWords,
   type AiAutomationBookingKept, type AiAutomationCaseAction, type AiAutomationCaseView, type AiAutomationCaseWaiting, type AiAutomationHandBackResult,
+  type AiAutomationLogEntry,
   type AiAutomationPlaybookId, type AiAutomationTakeOverResult,
 } from '@recued/contracts';
 import { formatClientDateTime } from '@recued/ui-shared';
@@ -33,7 +34,7 @@ export const CHAT_AI_CASE_SAID_ATTR = 'data-chat-ai-case-said';
 
 /** Take over; withdraw what still waits in a case already the owner's (the same call); hand back. D-410 slice 12e, its
  *  fifth part — and Done, on a tenant's request. */
-export type AiAutomationCaseControl = 'take-over' | 'withdraw' | 'hand-back' | 'done';
+export type AiAutomationCaseControl = 'take-over' | 'withdraw' | 'hand-back' | 'done' | 'cancel-visit';
 
 /** D-410 slice 4b — on the header's line of facts: the case's rank, playbook and state, and its automation. */
 export const CHAT_AI_CASE_FACTS_ATTR = 'data-chat-ai-case-facts';
@@ -109,6 +110,8 @@ export const aiCaseTenantRequestWords = (
 ): string => {
   const life = view.life;
   if (life.playbook !== 'tenant_request' || life.closed) return '';
+  if (life.repair_review === 'cancelled') return 'Visit cancelled. Arrange another visit or confirm the repair is done.';
+  if (life.repair_review === 'completion') return 'The visit date has passed. Check whether the repair is done.';
   if (life.state === 'booked' && life.visit !== undefined) {
     const time = life.visit.time === undefined ? '' : `, at ${life.visit.time.replace('-', '–')}`;
     return `The contractor comes on ${day(life.visit.date)}${time}.`;
@@ -168,24 +171,6 @@ export const CHAT_AI_CASE_ITEM_ATTR = 'data-chat-ai-case-item';
 /** What the automation read in the case; what it did in it; the case's price. */
 export type AiAutomationCaseMore = 'read' | 'items' | 'price' | 'comments';
 
-const PLAYBOOK_WORDS: Readonly<Record<AiAutomationPlaybookId, string>> = {
-  support: 'support', sales: 'sales', booking: 'booking', order: 'order',
-  // D-410 slice 12a — "Normal follow-up case · Waiting for a reply".
-  outreach: 'follow-up',
-  // D-410 slice 12b — "Normal invoice case · Reminding them".
-  getting_paid: 'invoice',
-  // D-410 slice 12c — "Normal errand case · Asked you".
-  errand: 'errand',
-  // D-410 slice 12d — "Important store order case · Paid, not sent yet".
-  store_order: 'store order',
-  // D-410 slice 12e — "Important tenant request case · With you".
-  tenant_request: 'tenant request',
-  // D-410 slice 12e, its fourth part — "Normal rent case · Reminding them".
-  rent: 'rent',
-  hiring: 'hiring',
-  // D-410 slice 12g — "Critical comment case · To answer".
-  comment: 'comment',
-};
 /** D-410 part 5a — each playbook's states in the owner's words. */
 const STATE_WORDS: Readonly<Record<AiAutomationPlaybookId, Readonly<Record<string, string>>>> = {
   support: SUPPORT_STATE_WORDS, sales: SALES_STATE_WORDS, booking: BOOKING_STATE_WORDS, order: ORDER_STATE_WORDS,
@@ -200,7 +185,7 @@ const STATE_WORDS: Readonly<Record<AiAutomationPlaybookId, Readonly<Record<strin
  *  A lead". A playbook or a state this app does not know says nothing rather than something wrong. */
 export const aiCaseFacts = (view: Pick<AiAutomationCaseView, 'rank' | 'life'>): string => {
   const words = (table: Readonly<Record<string, string>>, key: string): string => (Object.hasOwn(table, key) ? table[key]! : '');
-  const kind = [incidentRankWords(view.rank) ?? '', words(PLAYBOOK_WORDS, view.life.playbook), 'case'].filter(Boolean).join(' ');
+  const kind = [incidentRankWords(view.rank) ?? '', words(AI_AUTOMATION_PLAYBOOK_WORDS, view.life.playbook), 'case'].filter(Boolean).join(' ');
   if (view.life.playbook === 'comment' && view.life.closed) return `${kind} · Closed`;
   if (view.life.playbook === 'comment' && view.life.handed_over) return `${kind} · With you`;
   if (view.life.playbook === 'hiring' && view.life.closed) return `${kind} · Answered`;
@@ -272,6 +257,37 @@ export const aiCaseItemsHeading = (view: Pick<AiAutomationCaseView, 'actions'>):
 export const aiCaseItemLine = (action: AiAutomationCaseAction): { readonly what: string; readonly rest: string } => {
   const { what, became } = aiAutomationActionWords(action);
   return { what, rest: ` · ${became} · ${formatClientDateTime(action.decided_at, { includeSeconds: false })}` };
+};
+
+/** The most of a case's name a list's line says: an email's subject can run to 200 characters. */
+export const AI_CASE_NAME_SAID_MAX = 100;
+
+/** An entry where a list holds many cases': an automation's log, or the asks that taught a rule. Its item's line, and
+ *  the case it is from by its name, which the case's own items need not say. The name can be a stranger's words, an
+ *  email's subject: one line, cut and in quotes; `about` is '' for a case with none. `said` is all of it, for what
+ *  names the entry's own controls. */
+export const aiLogEntryLine = (
+  entry: AiAutomationLogEntry,
+): { readonly what: string; readonly rest: string; readonly about: string; readonly said: string } => {
+  const { what, rest } = aiCaseItemLine(entry);
+  const name = Array.from((entry.case_name ?? '').replace(/\s+/gu, ' ').trim());
+  const about = name.length === 0 ? ''
+    : name.length > AI_CASE_NAME_SAID_MAX ? `“${name.slice(0, AI_CASE_NAME_SAID_MAX).join('').trimEnd()}…”` : `“${name.join('')}”`;
+  return { what, rest, about, said: `${what}${rest}${about === '' ? '' : ` · About ${about}`}` };
+};
+
+/** Which case the entry is from, on a line of its own: "About “Do you ship to Ireland?”". Text and never a link, whatever
+ *  it reads like, and apart from the words around it, so a name written right to left turns nothing but itself. */
+export const fillAiLogEntryAbout = (doc: Document, line: HTMLElement, about: string): void => {
+  line.textContent = '';
+  line.hidden = about === '';
+  if (about === '') return;
+  const lead = doc.createElement('span');
+  lead.textContent = 'About ';
+  const name = doc.createElement('bdi');
+  name.textContent = about;
+  line.appendChild(lead);
+  line.appendChild(name);
 };
 
 type RecentComment = NonNullable<AiAutomationCaseView['comments']>[number];
@@ -507,6 +523,7 @@ const FAILED: Readonly<Record<AiAutomationCaseControl, string>> = {
   'take-over': 'Could not take it over',
   withdraw: 'Could not withdraw them',
   'hand-back': 'Could not hand it back',
+  'cancel-visit': 'Could not record the cancellation',
   done: 'Could not mark it done',
 };
 
@@ -516,6 +533,7 @@ export const createAiAutomationCaseBar = (deps: {
   handBack: (caseId: string) => Promise<AiAutomationHandBackResult>;
   correct?: CorrectAction;
   /** D-410 slice 12e, its fifth part — the owner's Done on a tenant's request. Absent: none is offered. */
+  visitCancelled?: (caseId:string, revision:string) => Promise<AiAutomationTenantRequestDoneResult>;
   done?: (caseId: string) => Promise<AiAutomationTenantRequestDoneResult>;
   repaint: () => void;
 }): AiAutomationCaseBar => {
@@ -570,6 +588,13 @@ export const createAiAutomationCaseBar = (deps: {
     // D-410 slice 12e, its fifth part — what Done says is of the request as the owner saw it.
     const before = shown?.sessionId === sessionId ? shown.view : undefined;
     const markDone = deps.done;
+    if (control === 'cancel-visit') {
+      if (!deps.visitCancelled || !before?.visit_revision || before.case_id !== caseId) return done('Reopen the current visit.');
+      void deps.visitCancelled(caseId,before.visit_revision).then(result =>
+        done('Visit marked cancelled. The repair is with you. No email sent.',result.case),
+        (error:unknown) => done(FAILED[control] + ' · ' + classifyRpcError(error).copy));
+      return;
+    }
     const call = control === 'hand-back'
       ? deps.handBack(caseId).then((result) => { done(handedBackWords(result), result.case); })
       : control === 'done' && markDone !== undefined
@@ -751,6 +776,9 @@ export const createAiAutomationCaseBar = (deps: {
       // who works it, which is the case's own control.
       if (deps.done !== undefined && view.life.playbook === 'tenant_request' && !view.life.closed) {
         const contractor = view.life.state === 'contractor_asked' || view.life.state === 'booked';
+        if (view.life.state === 'booked' && view.life.visit && view.visit_revision && deps.visitCancelled)
+          row('cancel-visit','Visit was cancelled','Updating visit…',
+            'Record the cancellation for ' + calendarDayWords(view.life.visit.date) + '. Withdraw pending notices and keep the repair open. No email will be sent.');
         row('done', 'Mark done', 'Marking done…', `Closes the request, and withdraws an email to its contractor or a visit's`
           + ` notice still waiting for you.${contractor ? ' Recued does not tell the contractor.' : ''} The tenant's next email`
           + ' opens it again, unless it says the repair is done.');

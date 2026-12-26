@@ -21,8 +21,9 @@
  *  automation's What it does (`ai_automation.setup`): whether it is switched on, whether it is in rehearsal,
  *  and each gap on its own line under it. Its step opens the automation's own page, or Switch on for one with
  *  no dish. A server without the call has no AI automation (they ship together), so the page shows none. */
+import { emailSetupHref } from '../automation/email-automation-entry.js';
 import {
-  chatHintsNotNowOf,
+  EMAIL_AUTOMATION_RECIPE_ID, chatHintsNotNowOf,
   chatSetupFeaturesOf,
   featureStepWords,
   isChatSetupFeature,
@@ -136,8 +137,9 @@ const automationLinesOf = (answer: unknown): AutomationLine[] => {
       name,
       // Its own page, which holds its What it does; with no dish, the Automation page at its recipe, which offers
       // Switch on.
-      href: dish !== undefined ? serializeShellRoute('automation', 'dishes', dish) : serializeShellRoute('automation', recipe_id),
-      step: dish !== undefined ? 'Open automation' : 'Switch on',
+      href: dish !== undefined ? serializeShellRoute('automation', 'dishes', dish)
+        : recipe_id === EMAIL_AUTOMATION_RECIPE_ID ? emailSetupHref() : serializeShellRoute('automation', recipe_id),
+      step: dish !== undefined ? 'Open automation' : recipe_id === EMAIL_AUTOMATION_RECIPE_ID ? 'Set up email help' : 'Switch on',
       gaps: line.gaps.map((gap: unknown) => text((gap as { text?: unknown } | null)?.text)),
     };
   });

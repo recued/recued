@@ -21,6 +21,7 @@ import {
   HUBSPOT_DEAL_PROPERTIES,
   HUBSPOT_DEFAULT_RECONCILIATION_CADENCE,
   PLATFORM_REFERENCE_BATCH_SIZE,
+  asCurrencyCode,
   composePlatformRecordTargetId,
   type ConnectionRecord,
   type EnrichmentMeta,
@@ -187,6 +188,9 @@ export const projectDealMeta = (
 
   const amount = parseFloatStrict(raw.properties.amount);
   if (amount !== null) meta.amount = amount;
+  // This describes an amount. Adding the display unit must not replay existing deal events.
+  const currency = asCurrencyCode(raw.properties.deal_currency_code);
+  if (currency) meta.currency = currency;
 
   const owner = raw.properties.hubspot_owner_id;
   if (typeof owner === 'string' && owner.length > 0) {

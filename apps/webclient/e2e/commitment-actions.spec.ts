@@ -57,9 +57,9 @@ test('desktop New Commitment keeps the active contact search on resize and saves
   try {
     const open = page.getByRole('button', { name: '+ New Commitment', exact: true });
     const editor = page.getByRole('dialog', { name: 'New Commitment', exact: true });
-    const statement = editor.getByRole('textbox', { name: 'Statement', exact: true });
-    const contact = editor.getByRole('combobox', { name: 'Counterparty contact', exact: true });
-    const deadline = editor.getByLabel('Promised for at', { exact: true });
+    const statement = editor.getByRole('textbox', { name: 'What is promised', exact: true });
+    const contact = editor.getByRole('combobox', { name: 'With', exact: true });
+    const deadline = editor.getByLabel('Deadline', { exact: true });
     const save = editor.getByRole('button', { name: 'Save', exact: true });
     const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
     const contactPrecedesDeadline = () => editor.evaluate(dialog => {

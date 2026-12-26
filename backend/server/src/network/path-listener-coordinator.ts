@@ -40,6 +40,8 @@ import {
   createPathListenerSet,
   type CertChainHolder,
   type HostnameSniBindingLookup,
+  type NamedPrograms,
+  type ReceptionPrograms,
   type PathListenerSet,
   type PathListenerStatus,
   type PathRouterLegacyAlias,
@@ -68,9 +70,8 @@ export interface ProductionPathListenerCoordinatorOptions {
    *  being present, so a self-hoster's bare LAN `/` lands them on the
    *  embedded webclient to pair offline. Absent → LAN bare `/` 404s. */
   lanRootHandler?: PortRequestHandler;
-  /** Shared TLS cert holder. Pointer-swap rotation propagates through the
-   *  public listener's `SNICallback`. Null/empty holder → public listener
-   *  binds plaintext (upstream-proxy mode). */
+  /** One certificate for every name. Production's is empty: its certificates
+   *  are per name, from `tls_domain_lookup`. */
   cert_chain: CertChainHolder;
   /** Optional D-152 hostname registry lookup. When supplied, public TLS
    *  SNI selection first checks the hostname registry's enabled +
@@ -78,6 +79,13 @@ export interface ProductionPathListenerCoordinatorOptions {
   hostname_binding_lookup?: HostnameSniBindingLookup;
   /** Optional D-148 TLS-domain cert lookup used by SNI dispatch. */
   tls_domain_lookup?: (servername: string) => TLSDomainCertChain | null;
+  /** Makes a stored certificate ready that the lookup does not find yet (see
+   *  `PathListenerSetOptions.tls_domain_prepare`). */
+  tls_domain_prepare?: (servername: string) => Promise<void>;
+  /** D-425 — names that open another program on this computer. */
+  named_programs?: NamedPrograms;
+  /** D-426 — enabled paths under Reception, on the public listener only. */
+  reception_programs?: ReceptionPrograms;
   /** LAN listener port. Defaults to standard port 80 per spec § A.6.
    *  Tests / dev override to 0 (OS-picked). */
   lan_port?: number;
@@ -118,6 +126,9 @@ export const createProductionPathListenerCoordinator = (
     cert_chain,
     hostname_binding_lookup,
     tls_domain_lookup,
+    tls_domain_prepare,
+    named_programs,
+    reception_programs,
     lan_port,
     public_port,
     on_applied,
@@ -183,6 +194,9 @@ export const createProductionPathListenerCoordinator = (
       cert_chain,
       ...(hostname_binding_lookup ? { hostname_binding_lookup } : {}),
       ...(tls_domain_lookup ? { tls_domain_lookup } : {}),
+      ...(tls_domain_prepare ? { tls_domain_prepare } : {}),
+      ...(named_programs ? { named_programs } : {}),
+      ...(reception_programs ? { reception_programs } : {}),
       ...(lanPort !== undefined ? { lan_port: lanPort } : {}),
       lan_bind_address: bind_addresses.lan,
       ...(publicPort !== undefined ? { public_port: publicPort } : {}),

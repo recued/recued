@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import { CALENDAR_EVENT_EDIT_LIMITS, type CalendarEventSnapshot, type CalendarEventUpdateRequest, type CalendarEventDeleteRequest } from '@recued/contracts';
+import { CALENDAR_EVENT_EDIT_LIMITS, type CalendarEventAlertSetting, type CalendarEventSnapshot, type CalendarEventUpdateRequest, type CalendarEventDeleteRequest,
+  type CalendarLocalSeriesChangeRequest, type CalendarLocalSeriesChangeResult } from '@recued/contracts';
 import { calendarEventDraft, calendarEventPatch, calendarWallClockCandidates, calendarWallClockValue,
   createCalendarEventSurface, CALENDAR_EVENT_FIELD, type CalendarEventOccasionChange } from '../calendar-event-surface.js';
 
@@ -669,4 +670,140 @@ it('D-407 slice 5 — a refused change is said, the choice kept open to try agai
   await vi.waitFor(() => expect(surface.render()).toMatch(/calendar-event-occasion[\s\S]*role="alert"/));
   expect(surface.render()).toContain('Make it an occasion');
   expect(surface.render()).not.toMatch(/occasion-make"[^>]* disabled/);
+});
+
+/** 2026-12-24 — the alert options of a control: the chosen one's words, and how many there are. */
+const alertIn = (html: string, control: string) => {
+  const select = new RegExp(`<select[^>]*${control}[^>]*>(.*?)</select>`, 's').exec(html);
+  return select && { chosen: />([^<]*)<\/option>/.exec(select[1]!.slice(select[1]!.indexOf(' selected')))?.[1], count: select[1]!.split('<option').length - 1,
+    locked: / disabled/.test(select[0].slice(0, select[0].indexOf('>'))) };
+};
+const alertRow = (html: string) => /<dt>Alert<\/dt><dd>([^<]*)</.exec(html)?.[1];
+const FORM = 'data-calendar-event-field="alert"', PANEL = 'data-calendar-series-field="alert"';
+
+it('2026-12-24: says the event’s alert and changes it with the event, confirmed only once it is there', async () => {
+  const before: CalendarEventSnapshot = { ...snapshot(), alert: { usual: 15, sent_by: 'recued' } };
+  let keeps = false;
+  const update = vi.fn(async ({ patch: { alert_minutes, ...patch } }: CalendarEventUpdateRequest) => ({ ...before, resource_version: 'v2',
+    event: { ...before.event, ...patch, ...(keeps && alert_minutes !== 'usual' ? { alerts: alert_minutes === null ? [] : [alert_minutes!] } : {}) } }));
+  const { surface } = setup({ get: async () => before, update }); await open(surface);
+  expect(alertRow(surface.render())).toBe('15 minutes before (your usual)');
+  surface.handleAction('calendar-event-edit');
+  expect(alertIn(surface.render(), FORM)).toEqual({ chosen: '15 minutes before (your usual)', count: 11, locked: false });
+  expect(surface.hasUnsavedChanges()).toBe(false);
+  surface.handleInput(input('alert', '60'));
+  expect(surface.hasUnsavedChanges()).toBe(true);
+  surface.handleAction('calendar-event-save');
+  await vi.waitFor(() => expect(surface.render()).toContain('The save could not be confirmed.'));
+  expect(alertIn(surface.render(), FORM)?.chosen).toBe('1 hour before');
+  keeps = true; surface.handleAction('calendar-event-save');
+  await vi.waitFor(() => expect(surface.isEditing()).toBe(false));
+  expect(update.mock.calls.map(([request]) => request.patch)).toEqual([{ alert_minutes: 60 }, { alert_minutes: 60 }]);
+  expect(alertRow(surface.render())).toBe('1 hour before');
+  surface.handleAction('calendar-event-edit');
+  surface.handleInput(input('alert', 'none')); surface.handleAction('calendar-event-save');
+  await vi.waitFor(() => expect(alertRow(surface.render())).toBe('None'));
+  expect(update.mock.lastCall![0].patch).toEqual({ alert_minutes: null });
+  // Back to the usual one, which nothing set on the event is.
+  surface.handleAction('calendar-event-edit');
+  surface.handleInput(input('alert', '')); surface.handleAction('calendar-event-save');
+  await vi.waitFor(() => expect(alertRow(surface.render())).toBe('15 minutes before (your usual)'));
+  expect(update.mock.lastCall![0].patch).toEqual({ alert_minutes: 'usual' });
+});
+
+it('2026-12-24: a connected calendar’s alert is its own, offered where it can be changed there', async () => {
+  const at = (more: Partial<CalendarEventSnapshot>, alerts?: number[]): CalendarEventSnapshot => { const value = snapshot(); return { ...value, provider_verified: true,
+    alert: { usual: 15, sent_by: 'calendar' }, editable_fields: ['summary', 'alert_minutes'], ...more, event: { ...value.event, ...(alerts ? { alerts } : {}) } }; };
+  const opened = async (value: CalendarEventSnapshot) => {
+    const { surface } = setup({ get: async () => value, update: vi.fn() }); await open(surface);
+    const row = alertRow(surface.render()); surface.handleAction('calendar-event-edit');
+    return { row, form: alertIn(surface.render(), FORM)?.chosen, hint: surface.render().includes('Your calendar sends this alert. Recued also alerts you 15 minutes before.') };
+  };
+  expect(await opened(at({}))).toEqual({ row: 'Your calendar’s default, 15 minutes before from Recued', form: 'Your calendar’s default', hint: true });
+  expect(await opened(at({}, [1440, 10]))).toEqual({ row: '1 day before, 10 minutes before from your calendar, 15 minutes before from Recued',
+    form: '1 day before, 10 minutes before', hint: true });
+  expect(await opened(at({}, []))).toEqual({ row: '15 minutes before from Recued', form: 'None', hint: true });
+  // Not changed here: said when the calendar says one, and never guessed.
+  expect(await opened(at({ editable_fields: ['summary'] }, [30]))).toEqual({ row: '30 minutes before from your calendar, 15 minutes before from Recued',
+    form: undefined, hint: false });
+  expect(await opened(at({ editable_fields: ['summary'] }))).toEqual({ row: undefined, form: undefined, hint: false });
+  // A server from before this sends none, and the form offers none.
+  expect(await opened({ ...at({ editable_fields: undefined }), alert: undefined })).toEqual({ row: undefined, form: undefined, hint: false });
+  const cancelled = at({}, [30]); cancelled.event.status = 'cancelled';
+  expect((await opened(cancelled)).row).toBeUndefined();
+});
+
+const maths = (count = 5, alerts?: number[]): CalendarEventSnapshot => { const value = snapshot(); return { ...value, editable: false, alert: { usual: 15, sent_by: 'recued' },
+  event: { ...value.event, is_recurring: true, ...(alerts ? { alerts } : {}) },
+  local_weekly_series: { series_id: 'maths', revision: 'r1', remaining_count: count, alert: { count, days: ['mon', 'wed'] } } }; };
+const classes = async (value: CalendarEventSnapshot, change: (request: CalendarLocalSeriesChangeRequest) => Promise<CalendarLocalSeriesChangeResult>) => {
+  const made = setup({ get: async () => value, changeLocalSeries: change }); await open(made.surface);
+  made.surface.handleAction('calendar-event-series-alert');
+  const pick = (field: string, choice: string) => made.surface.handleInput({ value: choice, closest: () => null,
+    getAttribute: (key: string) => key === 'data-calendar-series-field' ? field : null } as unknown as HTMLElement);
+  return { ...made, pick, save: () => { made.surface.handleAction('calendar-event-series-confirm'); } };
+};
+const alerted = (value: CalendarEventSnapshot, alert: CalendarEventAlertSetting, ids: string[]): CalendarLocalSeriesChangeResult =>
+  ({ snapshot: { ...value, resource_version: 'v2', event: { ...value.event, alerts: alert === 'usual' ? undefined : alert === null ? [] : [alert] } },
+    cancelled_record_ids: [], alerted_record_ids: ids });
+
+it('2026-12-24: changes a repeating event’s alert on this date and the later ones, or on this date only', async () => {
+  const value = maths(), ids = ['cal:local:event', 'cal:local:2', 'cal:local:3'];
+  const change = vi.fn(async (request: CalendarLocalSeriesChangeRequest) => alerted(value, request.action === 'alert' ? request.alert_minutes : 0,
+    request.action === 'alert' && request.following ? ids : ids.slice(0, 1)));
+  const { surface, pick, save, onSaved } = await classes(value, change);
+  expect(surface.isDeleting()).toBe(true);
+  expect(alertIn(surface.render(), PANEL)).toEqual({ chosen: '15 minutes before (your usual)', count: 11, locked: false });
+  expect(surface.render()).toMatch(/value="following"[^>]*checked[^>]*> This date and the 4 after it, on Mon, Wed</);
+  expect(surface.render()).toContain('> This date only<');
+  pick('alert', '10'); save();
+  await vi.waitFor(() => expect(surface.render()).toContain('Alert saved for 3 dates.'));
+  const asked = { slug: 'local', source_id: 'event', series_id: 'maths', expected_incarnation: 'calendar-1', expected_version: 'v1', action: 'alert' };
+  expect(change).toHaveBeenLastCalledWith({ ...asked, alert_minutes: 10, following: true });
+  expect(onSaved).toHaveBeenLastCalledWith(expect.objectContaining({ resource_version: 'v2' }), undefined);
+  expect(alertRow(surface.render())).toBe('10 minutes before'); expect(surface.isDeleting()).toBe(false);
+
+  surface.handleAction('calendar-event-series-alert'); pick('alert', 'none'); pick('alertDates', 'one');
+  expect(surface.render()).toMatch(/value="one"[^>]*checked/);
+  save(); await vi.waitFor(() => expect(surface.render()).toContain('Alert saved for this date.'));
+  expect(change).toHaveBeenLastCalledWith({ ...asked, expected_version: 'v2', alert_minutes: null });
+  // Left without a change, nothing is sent.
+  surface.handleAction('calendar-event-series-alert'); pick('alert', '30'); expect(surface.escape()).toBe(true);
+  expect(alertRow(surface.render())).toBe('None'); expect(change).toHaveBeenCalledTimes(2);
+  // What the panel shows is what is saved: the usual one, on this date and the later ones.
+  surface.handleAction('calendar-event-series-alert'); pick('alert', ''); save();
+  await vi.waitFor(() => expect(alertRow(surface.render())).toBe('15 minutes before (your usual)'));
+  expect(change).toHaveBeenLastCalledWith({ ...asked, expected_version: 'v2', alert_minutes: 'usual', following: true });
+});
+
+it('2026-12-24: several alerts of a date brought from another calendar are shown, and one is chosen to save', async () => {
+  const change = vi.fn(); const { surface, save } = await classes(maths(5, [1440, 10]), change);
+  expect(alertIn(surface.render(), PANEL)?.chosen).toBe('1 day before, 10 minutes before');
+  save(); expect(surface.render()).toContain('Choose another alert to save.'); expect(change).not.toHaveBeenCalled();
+});
+
+it('2026-12-24: on the last date asks for no dates; an older server offers no change', async () => {
+  const last = await classes(maths(1), vi.fn());
+  expect(alertIn(last.surface.render(), PANEL)).not.toBeNull(); expect(last.surface.render()).not.toContain('Change it on');
+  const older = maths(); delete older.local_weekly_series!.alert;
+  const { surface } = await classes(older, vi.fn());
+  expect(surface.render()).not.toContain('Change alert'); expect(surface.render()).toContain('Skip this occurrence'); expect(surface.isDeleting()).toBe(false);
+});
+
+it('2026-12-24: retries an unconfirmed alert as it was sent, and asks for a fresh event once it changed', async () => {
+  const value = maths(); let answer: () => CalendarLocalSeriesChangeResult = () => { throw { code: 'timeout', message: 'Reply lost' }; };
+  const change = vi.fn(async (_request: CalendarLocalSeriesChangeRequest) => answer());
+  const { surface, pick, save } = await classes(value, change);
+  pick('alert', '30'); save();
+  await vi.waitFor(() => expect(surface.render()).toContain('Retry saves the same alert.'));
+  expect(alertIn(surface.render(), PANEL)).toMatchObject({ chosen: '30 minutes before', locked: true });
+  pick('alert', '5'); pick('alertDates', 'one');
+  // Not the alert asked for: not saved.
+  answer = () => alerted(value, 15, ['cal:local:event']); save();
+  await vi.waitFor(() => expect(change).toHaveBeenCalledTimes(2)); await vi.waitFor(() => expect(surface.hasInFlightWork()).toBe(false));
+  expect(surface.render()).toContain('Retry saves the same alert.');
+  answer = () => { throw { code: 'resource_changed', message: 'This event changed.' }; }; save();
+  await vi.waitFor(() => expect(surface.render()).toContain('Refresh event'));
+  expect(new Set(change.mock.calls.map(([request]) => JSON.stringify(request))).size).toBe(1);
+  expect(change.mock.calls[0]![0]).toMatchObject({ alert_minutes: 30, following: true });
 });

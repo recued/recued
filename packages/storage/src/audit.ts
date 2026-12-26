@@ -145,10 +145,12 @@ export interface AuditEntry {
    *  rows. `missed_cycles: 'unknown'` only when the cron expression
    *  cannot be read — it used to also mean "no observed-cadence sample
    *  yet", which stopped being a thing when the count became a tally of
-   *  cron occurrences rather than a division. */
+   *  cron occurrences rather than a division. `due_at` is the missed
+   *  occurrence this run stands in for. */
   backfill?: {
     missed_cycles: number | 'unknown';
     last_run_at_before: number;
+    due_at?: number;
   };
   /** D-115 — reactive recipe `process_id`. Set when the run was
    *  dispatched by the auto-run scheduler; groups every tick of one
@@ -802,6 +804,10 @@ export type ActivityAction =
   // D-402 slice F4 (ruling 12) — "Stop allowing": every standing permission one caller held for one
   // recipe, ended at once (`target` = the recipe; `detail` carries `{caller, by, ended}`). Reserve-class.
   | 'stop_allowing'
+  // D-420 §10 — "Always, for this recipe" given ahead of a run: on a contract's page (`target` = the contract), or by
+  // "Keep letting them run" after an update (`target` = what was updated). `detail` carries `{by, recipes}`, each with
+  // its contract and the version allowed. Reserve-class: it stands in for each run's approval answer.
+  | 'allowed_ahead'
   | 'chat_export'
   // D-137 W2.2 § A.1.1 — Mary toggled her per-kind chat catalog scope.
   // `target` = `'chat_tool_catalog_scope'` (singleton); `detail`
@@ -1183,6 +1189,10 @@ export interface ActivityEntry {
    *  Same KV posture as the FN-2 join keys above: optional, absent on
    *  older rows, populate only what is genuinely known. */
   answered_via?: string;
+  /** 2026-12-24 — whose call it was, for `mcp_dispatch`: the contract it was made under, and the owner's name for the
+   *  app (its key's label, else the id its calls carry). A contract's page lists its app's calls by them. */
+  contract_id?: string;
+  caller?: string;
   /** Reserve-class flag (Phase B). Reserve rows persist past retention
    *  so the activity log always keeps a ledger of pressure-transition,
    *  kill-switch-toggle, and storage-rejection events — even when quota
@@ -1299,6 +1309,8 @@ export const RESERVE_ACTIONS: ReadonlySet<string> = new Set<string>([
   'body_numbers_read_allowed',
   // D-402 slice F4 — every standing permission one caller held for one recipe, ended at once.
   'stop_allowing',
+  // D-420 §10 — the same permission given before anyone has run the recipe.
+  'allowed_ahead',
   // D-335 slice Z — secrets browser steps typed, and the logins the owner remembered or forgot.
   'browser_secret_asked',
   'browser_secret_given',
@@ -2323,6 +2335,7 @@ export interface AuditEntryInput {
   backfill?: {
     missed_cycles: number | 'unknown';
     last_run_at_before: number;
+    due_at?: number;
   };
   /** D-115 — reactive recipe `process_id`. Copied verbatim to the
    *  persisted audit entry; the rollup UI groups rows by this field. */

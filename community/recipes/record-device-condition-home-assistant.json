@@ -1,6 +1,6 @@
 {
   "recipe_id": "record-device-condition-home-assistant",
-  "version": 2,
+  "version": 3,
   "chat_exposed": false,
   "ttl": 0,
   "metadata": {
@@ -23,8 +23,9 @@
       "type": "string"
     },
     "binding_id": {
-      "label": "Observation binding id from Yours",
-      "type": "string"
+      "label": "Source set up in Yours",
+      "type": "string",
+      "help": "Recued fills this in when you set it up under Yours."
     },
     "entity_id": {
       "label": "Home Assistant entity id",

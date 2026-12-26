@@ -1,8 +1,9 @@
+import { mountBackupOverview, type BackupWorkspace } from './backup-overview.js';
 import { createBackupDisclosure, revealBackupControl } from './backup-disclosure.js';
 /** Storage selection and durable delivery history are independent of the
  * adjacent recovery-word/file form. Polling never repaints those inputs. */
 import type { ArchiveRemoteBackup, ArchiveRemoteDestination, ArchiveRemoteTarget } from '@recued/contracts';
-import { formatClientDateTime, renderActionLabel } from '@recued/ui-shared';
+import { formatClientDateTime, renderActionLabel, formatExactDateTime } from '@recued/ui-shared';
 import { mountUnattendedBackups, type UnattendedBackupsPorts } from './unattended-backups-panel.js';
 import { mountRestoreDrills, type RestoreDrillsPorts } from './restore-drills-panel.js';
 import { mountBackupHealth, type BackupHealthPorts } from './backup-health-panel.js';
@@ -34,10 +35,11 @@ const COPY: Record<ArchiveRemoteBackup['state'], string> = {
 export const mountRemoteBackups = (options: {
   host: HTMLElement; document: Document; ports: RemoteBackupsPorts;
   onRestore(stagedName: string): boolean;
+  workspace?: BackupWorkspace;
   pollMs?: number;
   now?: () => number;
 }) => {
-  const { host, document: doc, ports } = options;
+  const { host, document: doc, ports, workspace } = options;
   const validation = createBackupFormValidation(doc, 'remote-backup');
   host.setAttribute('data-remote-backups', '');
   let disposed = false, generation = 0, loading = false, queuedRefresh = false, pendingChecks = 0;
@@ -49,7 +51,7 @@ export const mountRemoteBackups = (options: {
   const make = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => {
     const node = doc.createElement(tag); if (text !== undefined) node.textContent = text; return node;
   };
-  const styles = make('style', '[data-remote-backups]{margin-block:1rem}[data-remote-backups] label{display:block;margin-block:.5rem}[data-remote-backups] select,[data-remote-backups] input{max-width:100%;box-sizing:border-box;font:inherit}[data-remote-backups] input[type=number]{width:6rem}[data-remote-backups] ul{padding:0;list-style:none}[data-remote-backups] li{padding-block:.75rem}[data-remote-backups] p{overflow-wrap:anywhere}[data-remote-backups] button{margin:.25rem .5rem .25rem 0}@media (max-width:640px){[data-remote-backups] label:has(>input[type=checkbox]){display:flex;align-items:center;gap:.5rem;min-height:44px}}'); host.appendChild(styles);
+  const styles = make('style', '[data-remote-backups]{margin-block:1rem}[data-remote-backups] label{display:block;margin-block:.5rem}[data-remote-backups] select,[data-remote-backups] input{max-width:100%;box-sizing:border-box;font:inherit}[data-remote-backups] input[type=number]{width:6rem}[data-remote-backups] ul{padding:0;list-style:none}[data-remote-backups] li{padding-block:.75rem}[data-remote-backups] p{overflow-wrap:anywhere}[data-remote-backups] button{margin:.25rem .5rem .25rem 0}@media (max-width:640px){[data-remote-backups] label:has(>input[type=checkbox]){display:flex;align-items:center;gap:.5rem;min-height:44px}}'); if (!workspace) host.appendChild(styles);
   const storage = createBackupDisclosure(doc, 'manual-storage', 'Storage for manual backups');
   const destinationLabel = make('label', 'Send the next backup to ');
   const select = make('select'); select.setAttribute('data-remote-backup-destination', '');
@@ -68,16 +70,33 @@ export const mountRemoteBackups = (options: {
     ? undefined : 'Choose a whole number between 1 and 30 backups to keep.';
   validation.field(keep, storage.body, 'keep', retentionIssue);
   const note = make('p', 'Remote storage gets the encrypted archive. Your recovery key is used for this backup and is not saved. Older copies in Recued’s own folder are removed only after a new copy is verified.'); storage.body.appendChild(note);
-  const configure = make('a', 'Add an Amazon S3 backup connection'); configure.href = '#connections/others/enroll/s3';
+  const describeStorage = () => {
+    if (!workspace) return;
+    const value = destinations.get(select.value);
+    const summary = select.value === '' ? 'Storage · This server'
+      : destinationIssue() || !value ? 'Storage changed · Choose again'
+      : 'Storage · ' + value.connection_name + ' · ' + value.bucket + (value.prefix ? '/' + value.prefix : '')
+        + (retentionIssue() ? ' · Check retention' : ' · Keep ' + Number(keep.value));
+    if (storage.summary.textContent !== summary) storage.summary.textContent = summary;
+    keepLabel.hidden = select.value === '';
+    note.hidden = select.value === '';
+  };
+  describeStorage();
+  const storageLink = (): HTMLAnchorElement => {
+    const link = make('a', 'Add an Amazon S3 backup connection');
+    link.href = '#connections/others/enroll/s3';
+    return link;
+  };
   const refreshButton = make('button', 'Refresh backup status'); refreshButton.type = 'button'; refreshButton.className = 'rx-btn rx-btn-secondary';
   refreshButton.setAttribute('aria-label', 'Refresh backup status');
   refreshButton.setAttribute('data-remote-backups-refresh', '');
+  const overview = workspace && mountBackupOverview(doc, workspace, refreshButton);
   const updateRefreshButton = (): void => {
     if (disposed) return;
     const pending = loading || pendingChecks > 0 || healthPending || integrityPending || watchdogPending || unattendedPending;
     refreshButton.setAttribute('aria-disabled', String(pending));
     refreshButton.setAttribute('aria-busy', String(pending));
-    refreshButton.innerHTML = renderActionLabel('refresh', pendingChecks > 0 ? 'Waiting to refresh backup status…' : pending ? 'Refreshing backup status…' : 'Refresh backup status');
+    refreshButton.innerHTML = renderActionLabel('refresh', workspace ? (pending ? 'Refreshing…' : 'Refresh') : pendingChecks > 0 ? 'Waiting to refresh backup status…' : pending ? 'Refreshing backup status…' : 'Refresh backup status');
   };
   const status = make('p'); status.setAttribute('role', 'status'); status.setAttribute('data-remote-backups-status', '');
   const tools = createBackupDisclosure(doc, 'tools', 'More backup tools');
@@ -96,43 +115,76 @@ export const mountRemoteBackups = (options: {
   };
   const integrityHost = make('div'); tools.body.appendChild(integrityHost);
   const integrity = ports.integrity ? mountBackupIntegrity({ host: integrityHost, document: doc, ports: ports.integrity,
-    onAttentionChange: pending => reportAttention('integrity', pending),
+    onAttentionChange: (pending, target) => overview
+      ? overview.warning('integrity', pending ? 'Check scheduled S3 scans' : undefined, target ?? '[data-backup-integrity-status]')
+      : reportAttention('integrity', pending),
     ...(options.now ? { now: options.now } : {}),
     onRefreshPendingChange: pending => { integrityPending = pending; updateRefreshButton(); },
   }) : undefined;
   const healthHost = make('div'); tools.body.appendChild(healthHost);
   const health = ports.health ? mountBackupHealth({ host: healthHost, document: doc, ports: ports.health,
-    onAttentionChange: pending => reportAttention('health', pending),
+    onAttentionChange: (pending, summary, field) => overview
+      ? overview.health(summary, pending, field) : reportAttention('health', pending),
     ...(options.now ? { now: options.now } : {}),
     onRefreshPendingChange: pending => { healthPending = pending; updateRefreshButton(); },
   }) : undefined;
   const watchdogHost = make('div'); tools.body.appendChild(watchdogHost);
   const watchdog = ports.watchdog ? mountBackupWatchdog({ host: watchdogHost, document: doc, ports: ports.watchdog,
-    onAttentionChange: pending => reportAttention('watchdog', pending),
+    onAttentionChange: pending => overview
+      ? overview.warning('watchdog', pending ? 'Check offline alerts' : undefined, '[data-backup-watchdog-status]')
+      : reportAttention('watchdog', pending),
     ...(options.now ? { now: options.now } : {}),
     onRefreshPendingChange: pending => { watchdogPending = pending; updateRefreshButton(); },
   }) : undefined;
-  const unattendedHost = make('div'); host.appendChild(unattendedHost);
+  const unattendedHost = make('div');
+  (workspace?.panels['automatic-backups'] ?? host).appendChild(unattendedHost);
   const unattended = ports.unattended ? mountUnattendedBackups({ host: unattendedHost, document: doc, ports: ports.unattended,
     ...(options.now ? { now: options.now } : {}),
+    ...(overview ? { onSummaryChange: overview.schedule } : {}),
     onRefreshPendingChange: pending => { unattendedPending = pending; updateRefreshButton(); },
   }) : undefined;
-  (unattended ? unattendedHost : host).appendChild(configure);
+  (workspace?.panels['backup-restore'] ?? (unattended ? unattendedHost : host)).appendChild(storageLink());
+  if (workspace && unattended) unattendedHost.appendChild(storageLink());
   const drillsHost = make('div'); tools.body.appendChild(drillsHost);
   const drills = ports.drills ? mountRestoreDrills({ host: drillsHost, document: doc, ports: ports.drills,
-    onAttentionChange: pending => reportAttention('drills', pending),
+    onAttentionChange: (pending, target) => overview
+      ? overview.warning('drills', pending ? 'Check recovery tests' : undefined, target ?? '[data-drill-refresh-status]')
+      : reportAttention('drills', pending),
     ...(options.now ? { now: options.now } : {}),
   }) : undefined;
-  const historyCard = make('div'); historyCard.setAttribute('data-backup-history-card', ''); host.appendChild(historyCard);
-  const historyHeading = make('h3', 'Saved copies'); historyCard.appendChild(historyHeading); historyCard.appendChild(refreshButton); historyCard.appendChild(status);
+  const historyCard = make('div'); historyCard.setAttribute('data-backup-history-card', '');
+  (workspace?.panels['remote-backups'] ?? host).appendChild(historyCard);
+  const historyHeading = make('h3', 'Saved copies'); historyCard.appendChild(historyHeading);
+  if (!workspace) historyCard.appendChild(refreshButton);
+  historyCard.appendChild(status);
   const history = make('ul'); history.setAttribute('data-remote-backup-history', ''); historyCard.appendChild(history);
-  host.appendChild(storage.element);
-  if (ports.integrity || ports.health || ports.watchdog || ports.drills) { host.appendChild(attention); host.appendChild(tools.element); }
+  if (workspace) {
+    historyCard.appendChild(storageLink());
+    const checks = workspace.panels['backup-health'];
+    if (checks) {
+      checks.setAttribute('data-backup-checks', '');
+      for (const card of [healthHost, integrityHost, watchdogHost, drillsHost]) {
+        if (card.childElementCount) checks.appendChild(card);
+      }
+      overview?.addJumps();
+    }
+  } else {
+    host.appendChild(storage.element);
+    if (ports.integrity || ports.health || ports.watchdog || ports.drills) { host.appendChild(attention); host.appendChild(tools.element); }
+  }
   type Row = { node: HTMLLIElement; summary: HTMLParagraphElement; cleanupNote: HTMLParagraphElement; cleanupLink: HTMLAnchorElement; note: HTMLParagraphElement; check: HTMLButtonElement;
     prepare: HTMLButtonElement; drill?: HTMLButtonElement; location: HTMLParagraphElement; checksum: HTMLParagraphElement;
     previewStatus: HTMLParagraphElement; previewExpired: boolean; details: HTMLDetailsElement; attentionShown: boolean;
     receipt: ArchiveRemoteBackup; busy: boolean; checkUnconfirmed: boolean; prepared?: { name: string; at: number } };
   const rows = new Map<string, Row>();
+  let historyKnown = false;
+  const summarizeCopies = () => {
+    if (!overview) return;
+    const list = [...rows.values()];
+    const problem = list.find(({ receipt }) => receipt.state === 'unconfirmed' || receipt.multipart_cleanup_pending || receipt.retention_pending);
+    overview.history(historyKnown ? list.map(row => row.receipt) : undefined, pendingChecks > 0,
+      list.some(row => row.checkUnconfirmed), problem?.summary);
+  };
   const reconcileDrillBackup = (): void => { drills?.backups([...rows.values()].map(row => row.receipt)); };
   const previewMessage = (row: Row, message: string): void => {
     if (row.previewStatus.textContent !== message) row.previewStatus.textContent = message;
@@ -164,6 +216,7 @@ export const mountRemoteBackups = (options: {
     const cleanupDenied = cleanupPending && data.multipart_cleanup_issue === 'permission_denied';
     row.node.setAttribute('data-remote-backup-state', data.state);
     row.node.setAttribute('data-remote-backup-cleanup-pending', String(cleanupPending));
+    row.summary.title = formatExactDateTime(data.created_at);
     row.summary.textContent = `${formatClientDateTime(data.created_at)} · ${data.destination.connection_name} · ${data.destination.bucket} · ${COPY[data.state]}${cleanupPending ? ' · Upload cleanup pending' : ''}${data.retention_pending ? ' · Some older copies could not be removed' : ''}`;
     const cleanupText = cleanupDenied ? 'Storage denied access to remove unfinished upload parts. Check the storage connection and its permissions, then retry upload cleanup.'
       : cleanupPending ? 'Unfinished upload cleanup is not confirmed. Retry cleanup to remove any remaining parts and check the stored copy.' : '';
@@ -215,13 +268,15 @@ export const mountRemoteBackups = (options: {
         const current = row;
         drill?.addEventListener('click', () => {
           if (drill.getAttribute('aria-disabled') === 'true') return;
-          tools.element.open = true;
-          current.note.textContent = drills?.choose(current.receipt) ? 'Selected for a recovery test. Enter its recovery key in Test recovery under More backup tools.' : 'Wait for the current test request to finish.';
+          current.note.textContent = drills?.choose(current.receipt, () => {
+            if (workspace) workspace.show('backup-health');
+            else tools.element.open = true;
+          }) ? 'Selected for a recovery test. Enter its recovery key in Test recovery.' : 'Wait for the current test request to finish.';
         });
         check.addEventListener('click', () => {
           const id = current.receipt.operation_id;
           if (disposed || rows.get(id) !== current || current.busy || current.checkUnconfirmed || check.getAttribute('aria-disabled') === 'true') return;
-          generation++; pendingChecks++; queuedRefresh = true;
+          generation++; pendingChecks++; queuedRefresh = true; summarizeCopies();
           if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
           current.busy = true; current.note.textContent = 'Checking the stored copy…'; renderRow(current);
           status.textContent = 'Waiting to refresh backup history after the stored copy check request.'; updateRefreshButton();
@@ -240,6 +295,7 @@ export const mountRemoteBackups = (options: {
               current.busy = false; pendingChecks--; generation++;
               if (!disposed) {
                 if (rows.get(id) === current) renderRow(current);
+                summarizeCopies();
                 updateRefreshButton();
                 if (pendingChecks === 0 && !loading) { queuedRefresh = false; schedule(250); }
               }
@@ -255,7 +311,7 @@ export const mountRemoteBackups = (options: {
           if (current.prepared) {
             previewMessage(current, options.onRestore(current.prepared.name)
               ? 'Enter the backup’s recovery key, then preview it. Nothing has been restored yet.'
-              : 'Wait for the current backup or restore to finish.');
+              : workspace ? 'Finish or cancel the current backup or restore first.' : 'Wait for the current backup or restore to finish.');
             return;
           }
           if (current.checkUnconfirmed || current.receipt.state !== 'verified') { renderRow(current); return; }
@@ -283,6 +339,7 @@ export const mountRemoteBackups = (options: {
     // Keep stable row/button nodes while placing newly discovered receipts in
     // server order. Moving a focused existing row would blur it in some engines.
     if (!history.contains(doc.activeElement)) for (const receipt of receipts) history.appendChild(rows.get(receipt.operation_id)!.node);
+    historyKnown = true; summarizeCopies();
     reconcileDrillBackup();
     schedulePreviewExpiry();
     status.textContent = receipts.length ? 'Showing the latest remote backup receipts.' : 'No remote backups yet.';
@@ -306,6 +363,7 @@ export const mountRemoteBackups = (options: {
       const stale = make('option', `${chosen.connection_name} — changed or unavailable; choose again`);
       stale.value = `stale:${chosen.connection_name}`; select.appendChild(stale); select.value = stale.value;
     } else select.value = chosen?.connection_name ?? '';
+    describeStorage();
     validation.refresh();
   };
   const refresh = async (): Promise<void> => {
@@ -324,7 +382,10 @@ export const mountRemoteBackups = (options: {
     } catch {
       if (!disposed) {
         if (generation !== ownGeneration) queuedRefresh = true;
-        else status.textContent = 'Storage choices and history could not be checked. Reconnect and refresh.';
+        else {
+          historyKnown = false; summarizeCopies();
+          status.textContent = 'Storage choices and history could not be checked. Reconnect and refresh.';
+        }
       }
     }
     finally {
@@ -340,13 +401,15 @@ export const mountRemoteBackups = (options: {
       if (disposed) return;
       if (select.value === '') chosen = undefined;
       else if (destinations.has(select.value)) chosen = destinations.get(select.value);
+      describeStorage();
       validation.refresh();
     });
-    keep.addEventListener(event, () => { if (!disposed) validation.refresh(); });
+    keep.addEventListener(event, () => { if (!disposed) { describeStorage(); validation.refresh(); } });
   }
   refreshButton.addEventListener('click', () => { if (!loading && !healthPending && !integrityPending && !watchdogPending && !unattendedPending) void refresh(); });
   const detach = ports.onConnected?.(() => { void refresh(); }); void refresh();
   return {
+    storage: storage.element,
     focusReadinessItem(item: RestoreReadinessItem): void {
       if (disposed) return;
       const controls: Record<RestoreReadinessItem, string> = {
@@ -356,6 +419,11 @@ export const mountRemoteBackups = (options: {
       };
       const selected = host.querySelector<HTMLInputElement | HTMLButtonElement>(`[${controls[item]}]`);
       const control = selected && !selected.disabled ? selected : host.querySelector<HTMLElement>('[data-remote-backups-refresh]');
+      if (workspace && control) {
+        const view = item === 'schedule' || item === 'backup' ? 'automatic-backups'
+          : item === 'recovery' ? 'remote-backups' : 'backup-health';
+        workspace.show(view);
+      }
       if (control) revealBackupControl(control);
       control?.focus(); control?.scrollIntoView?.({ block: 'center' });
     },

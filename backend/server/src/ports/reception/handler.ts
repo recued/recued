@@ -194,6 +194,8 @@ const ENDPOINT_KIND_TO_PACKET_KIND: Record<ReceptionEndpointKind, ReceptionPacke
 };
 
 export interface ReceptionPortHandlerDeps {
+  /** Clock for the visitor's recipe results. Defaults to the host clock. */
+  readonly timeZone?: () => string;
   readonly fileDownloadLinks?: FileDownloadLinks;
   readonly procedureAcknowledgments?: ProcedureAcknowledgments;
   readonly calendarBusyShares?: CalendarBusyShares;
@@ -266,7 +268,8 @@ export interface ReceptionPortHandlerDeps {
    *  `deriveDropBlobPiiKeyFromSubDek`. */
   readonly getDropBlobStore?: () => DropBlobStore;
   readonly canReceiveDocumentUpload?: (endpoint_id: string) => boolean;
-  readonly documentChecklists?: Parameters<typeof serveDocumentChecklist>[0]['uploads'];
+  readonly documentChecklists?: Parameters<typeof serveDocumentChecklist>[0]['uploads']
+    & Pick<import('../../reception-document-uploads.js').ReceptionDocumentUploads, 'clientHasNewerLink'>;
   /** D-172 P1 — unified CAS for uploaded file bytes. */
   readonly getBlobStore?: () => import('../../storage/blob-store.js').BlobStore;
   readonly getDropLinkNonceStore?: () => DropLinkNonceStore;
@@ -507,6 +510,7 @@ const writeGoneResponse = (
   req: IncomingMessage,
   res: ServerResponse,
   route: NonNullable<ReturnType<typeof parsePath>>,
+  newer_link = false,
 ): void => {
   const isPageVisit = req.method === 'GET' && route.action_rest.length === 0
     && (route.action === null || route.kind === 'drop_link' && route.action === 'checklist');
@@ -518,7 +522,7 @@ const writeGoneResponse = (
   });
   res.setHeader('vary', 'Accept');
   if (acceptsHtml && (isPageVisit || isApprovalRequest)) {
-    writeReceptionLinkUnavailableResponse(res);
+    writeReceptionLinkUnavailableResponse(res, newer_link);
   } else writeJson(res, 410, { error: { code: 'gone' } });
 };
 
@@ -730,6 +734,7 @@ export const createReceptionPortHandler = (
 
   const intakeFormSubmitHandler = intakeFormPostReady
     ? createIntakeFormSubmitHandler({
+        timeZone: deps.timeZone,
         getStore: deps.getStore,
         getPepper: deps.getPepper,
         trustForwardedProto: deps.trustForwardedFor === true,
@@ -770,6 +775,7 @@ export const createReceptionPortHandler = (
   const lookupHandler =
     deps.getReceptionManageCredentialStore && deps.getIntakeFormSubmissionStore
       ? createReceptionLookupHandler({
+          timeZone: deps.timeZone,
           getCredentialStore: deps.getReceptionManageCredentialStore,
           findRecord: (id) => deps.getIntakeFormSubmissionStore!().findById(id),
           now: deps.now,
@@ -1560,6 +1566,12 @@ export const createReceptionPortHandler = (
       return;
     }
 
+    const { bearer_secret_hmac } = cached, { endpoint_id } = route;
+    /** 2026-12-24 — the client's own link (its secret is right), and a reminder has brought them another since: the page
+     *  says so. Anyone else reads that the link is unavailable and no more. */
+    const hasNewerLink = (): boolean => route.kind === 'drop_link' && bearer !== null
+      && verifyBearerSecret({ submitted_secret: bearer, stored_hmac: bearer_secret_hmac, pepper })
+      && deps.documentChecklists?.clientHasNewerLink(endpoint_id) === true;
     if (cached.summary.revoked_at !== null) {
       writeAccessLog(deps, {
         endpoint_id: route.endpoint_id,
@@ -1569,7 +1581,7 @@ export const createReceptionPortHandler = (
         outcome: 'revoked',
         url_path_redacted,
       });
-      writeGoneResponse(req, res, route);
+      writeGoneResponse(req, res, route, hasNewerLink());
       return;
     }
     if (cached.summary.expires_at !== null && cached.summary.expires_at <= now) {
@@ -1581,7 +1593,7 @@ export const createReceptionPortHandler = (
         outcome: 'expired',
         url_path_redacted,
       });
-      writeGoneResponse(req, res, route);
+      writeGoneResponse(req, res, route, hasNewerLink());
       return;
     }
     if (!cached.summary.enabled) {

@@ -46,7 +46,9 @@ async function setup(page: Page, action: Action) {
   if (action !== 'completion.prepare') await page.getByRole('button', { name: 'Prepare completion preview',exact: true }).click();
   if (action === 'completion.cancel') {
     await page.getByRole('button', { name: 'Publish completion link',exact: true }).click();
-    return page.locator('[data-completion-id="workspace-completion"]').getByRole('button', { name: 'Cancel completion request',exact: true });
+    const completion = page.locator('[data-completion-id="workspace-completion"]');
+    await openSignoffRequestDetails(completion);
+    return completion.getByRole('button', { name: 'Cancel completion request',exact: true });
   }
   return page.getByRole('button', { name: action === 'completion.prepare' ? 'Prepare completion preview' : 'Publish completion link',exact: true });
 }
@@ -129,4 +131,49 @@ test('native status choices and keyboard submission filter requests without muta
   const clear = root(page).getByRole('button', { name: 'Clear search',exact: true });await clear.focus();await expect(clear).toBeFocused();
   await page.keyboard.press('Enter');await expect(cards).toHaveCount(6);await expect(status).toHaveValue('');
   expect((await state(page)).calls.filter(call => /\.(prepare|prepare_addition|publish|cancel)$/.test(call.method))).toEqual([]);
+});
+
+test('reaches completion review from the phone header and keeps the quote draft and completion filter', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 620 });
+    await page.goto(`${BASE}?jobs=6&completion_rows#reception/signoffs`);
+    const tabs = root(page).getByRole('tablist', { name: 'Sign-off views' });
+    const quotes = tabs.getByRole('tab', { name: 'Quote requests' });
+    const completions = tabs.getByRole('tab', { name: 'Completion requests' });
+    await expect(quotes).toBeInViewport({ ratio: 1 });
+    await expect(completions).toBeInViewport({ ratio: 1 });
+    await expect(quotes).toHaveAttribute('aria-selected', 'true');
+    await quotes.press('ArrowRight');
+    await expect(completions).toBeFocused();
+    await expect(completions).toHaveAttribute('aria-selected', 'true');
+    const review = root(page).getByRole('link', { name: 'Review completion in Reception Inbox', exact: true });
+    await expect(review).toBeInViewport({ ratio: 1 });
+    const filter = root(page).getByRole('combobox', { name: 'Completion status', exact: true });
+    await filter.selectOption('review');
+    await quotes.click();
+    await root(page).getByText('New customer sign-off', { exact: true }).click();
+    await root(page).getByRole('combobox', { name: 'Open quote', exact: true }).selectOption('QNEW');
+    const draft = root(page).getByLabel('Complete scope shown to the customer', { exact: true });
+    await draft.fill('Keep these quote terms across views.');
+    await completions.click();
+    await expect(filter).toHaveValue('review');
+    await quotes.click();
+    await expect(draft).toHaveValue('Keep these quote terms across views.');
+    expect((await state(page)).calls.filter(call => /\.(prepare|prepare_addition|publish|cancel)$/.test(call.method))).toEqual([]);
+});
+
+test('Back restores the completion queue when quote requests are unavailable', async ({ page }) => {
+    await page.goto(`${BASE}?jobs=6&completion_rows&signoff_fail=reception.signoff.list#reception/signoffs`);
+    await expect(root(page).getByText('Could not load requests.', { exact: false })).toBeVisible();
+    const completions = root(page).getByRole('tab', { name: 'Completion requests', exact: true });
+    await completions.click();
+    const status = root(page).getByRole('combobox', { name: 'Completion status', exact: true });
+    await status.selectOption('review');
+    await expect(root(page).locator('.signoff-applied-filter:visible')).toHaveText('Needs owner review');
+    const review = root(page).getByRole('link', { name: 'Review completion in Reception Inbox', exact: true });
+    await review.click();
+    await expect(page).toHaveURL(/#reception\/inbox\/completion-review$/);
+    await page.goBack();
+    await expect(completions).toHaveAttribute('aria-selected', 'true');
+    await expect(status).toHaveValue('review');
+    await expect(review).toBeFocused();
 });

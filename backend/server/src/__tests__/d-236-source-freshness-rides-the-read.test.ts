@@ -137,6 +137,14 @@ describe('D-236 — deriveCollectionSourceFreshness', () => {
     expect(f.stale).toBe(true);
   });
 
+  // Live, 2026-12-23: a goal was told its mailbox was behind, seven seconds after a sync, over one request that had failed at the start.
+  it('⛔ errors a whole sync has passed since are no fault, while an account that needs signing in again still is', () => {
+    const healed = health({ error_count_24h: 3, synced_since_errors: true });
+    expect(deriveCollectionSourceFreshness(healed, NOW)).toMatchObject({ degraded: false, stale: false });
+    expect(deriveCollectionSourceFreshness({ ...healed, auth_state: 'expired' }, NOW)).toMatchObject({ degraded: true, stale: true });
+    expect(deriveCollectionSourceFreshness({ ...healed, state: 'error' }, NOW)).toMatchObject({ degraded: true, stale: true });
+  });
+
   it('healthy auth_state does not degrade, and absent auth_state is not a fault', () => {
     expect(deriveCollectionSourceFreshness(health({ auth_state: 'healthy' }), NOW).degraded)
       .toBe(false);

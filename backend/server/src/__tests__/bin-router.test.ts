@@ -635,6 +635,47 @@ describe('production router', () => {
     expect(readdirSync(home)).toEqual([]);
   }, forChildren(3));
 
+  /** 2026-12-20: the ChatGPT desktop app's form takes one argument per entry, and
+   *  `--mcp --app chatgpt-desktop` typed into one entry reached `recued` as ONE
+   *  argument. `parsePositionals` skipped it, so `recued` began to serve on the
+   *  app's pipe. Refused now before anything opens, on stderr only: an app that
+   *  reads stdout as MCP gets neither a server nor the help page. HOME is a scratch
+   *  folder, so a regression shows up there as a realm, or as a child still
+   *  serving at the limit. */
+  it('refuses an argument holding several options, opening nothing and printing nothing on stdout', () => {
+    const dir = makeTmp();
+    const home = join(dir, 'home');
+    mkdirSync(home);
+    const env = {
+      HOME: home,
+      DB_PATH: undefined,
+      XDG_DATA_HOME: undefined,
+      LOCALAPPDATA: undefined,
+      APPDATA: undefined,
+    };
+
+    const whole = runBin(['--mcp --app chatgpt-desktop'], { env });
+    expect(whole.status).toBe(1);
+    expect(whole.stderr).toContain('recued: "--mcp --app …" came as one argument. Give each option and each value its own argument');
+    expect(whole.stdout).toBe('');
+
+    // With the app's name in an entry of its own it is a positional, which alone
+    // would print the help page onto the app's stdout: the refusal answers first.
+    const part = runBin(['--mcp --app', 'chatgpt-desktop'], { env });
+    expect(part.status).toBe(1);
+    expect(part.stderr).toContain('recued: "--mcp --app" came as one argument.');
+    expect(part.stdout).toBe('');
+
+    // A key joined to its flag is not repeated: the app keeps stderr in its log.
+    const token = runBin(['--mcp', '--token recued_not-a-real-key'], { env });
+    expect(token.status).toBe(1);
+    expect(token.stderr).toContain('recued: "--token …" came as one argument.');
+    expect(token.stderr).not.toContain('not-a-real-key');
+    expect(token.stdout).toBe('');
+
+    expect(readdirSync(home)).toEqual([]);
+  }, forChildren(3));
+
   it('reverts a staged update before importing SQLite or the ordinary update profile', () => {
     const dir = makeTmp();
     const binDir = join(dir, 'bin');
@@ -1268,6 +1309,37 @@ describe('production router', () => {
     expect(saved.stdout).toContain('now uses contract "Codex"');
     expect(`${saved.stdout}${saved.stderr}${listed.stdout}`).not.toContain(BEARER);
   }, forChildren(2));
+
+  /** D-418 — the owner is told the scan only reads: it opens no database, loads nothing of the server that could start
+   *  a program or reach the network, and leaves the home folder as it was. */
+  it('recued mcp-scan reads an app\'s settings and opens, starts and writes nothing', () => {
+    const home = makeTmp();
+    mkdirSync(join(home, '.cursor'));
+    writeFileSync(join(home, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: { search: { command: 'npx', args: ['-y', 'exa-mcp-server'], env: { EXA_API_KEY: 'fixture-exa-key' } } },
+    }));
+    const tracePath = join(makeTmp(), 'mcp-scan-modules.jsonl');
+
+    const scanned = runBin(['mcp-scan'], {
+      loaderTracePath: tracePath,
+      env: { HOME: home, USERPROFILE: home, APPDATA: join(home, 'AppData'), CODEX_HOME: undefined, COPILOT_HOME: undefined },
+    });
+    expect(scanned.status).toBe(0);
+    expect(scanned.stdout).toContain('search, in Cursor');
+    expect(scanned.stdout).toContain('EXA_API_KEY');
+    expect(`${scanned.stdout}${scanned.stderr}`).not.toContain('fixture-exa-key');
+    expect(readdirSync(home, { recursive: true }).map(String).sort()).toEqual(['.cursor', join('.cursor', 'mcp.json')]);
+
+    const loaded = readModuleLoads(tracePath);
+    expect(loaded.length).toBeGreaterThan(0);
+    expect(loaded.filter((entry) => profileBoundaryForbiddenLoadedModule(entry, {
+      allowedContexts: ['mcp-scan'],
+      // Every command loads the version and the process check with `bin.ts`; the scan adds its own files.
+      forbiddenLoadedValue: (value, { parentURL }) => /\/node_modules\/better-sqlite3\//.test(value)
+        || /\/backend\/server\/src\/(?!bin\.|server-version\.|lifecycle\/process-identity\.|cli\/|cli-context\/|mcp-app-name\.|mcp-scan\/)/.test(value)
+        || (/mcp-scan/.test(parentURL ?? '') && /^node:(child_process|https?|net|tls)$/.test(value)),
+    }))).toEqual([]);
+  }, forChildren(1));
 
   it('routes archive through the archive profile context and preserves archive flags', () => {
     const dir = makeTmp();

@@ -1,4 +1,5 @@
 import { DAY_MS, type Conn, type ScheduleAiCallAllowance, type ServerRpcRegistry } from '@recued/contracts';
+import { counted } from '@recued/ui-shared';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeLogsRunAddress } from '../shell/route.js';
 
@@ -71,8 +72,7 @@ export const mountScheduleAiCallsPanel = (options: {
   const render = () => {
     if (disposed) return;
     if (view) {
-      const used = view.used.toLocaleString();
-      const count = view.limit === null ? `${used} calls used` : `${used} of ${view.limit.toLocaleString()} calls used`;
+      const count = view.limit === null ? `${counted(view.used, 'call')} used` : `${view.used.toLocaleString()} of ${counted(view.limit, 'call')} used`;
       const text = `${count}. Resets ${utcTime.format(view.resets_at)} UTC.`;
       if (usage.textContent !== text) usage.textContent = text;
     } else {

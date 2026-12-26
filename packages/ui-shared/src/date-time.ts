@@ -1,3 +1,5 @@
+import { escapeHtml } from './template.js';
+
 /** Values accepted by the shared human-facing client date/time formatter. */
 export type ClientDateTimeValue = number | string | Date | null | undefined;
 
@@ -6,7 +8,8 @@ export interface ClientDateTimeOptions {
   locale?: string | string[];
   /** Browser time zone by default. Primarily exposed for deterministic tests. */
   timeZone?: string;
-  /** Logs benefit from seconds; calmer surfaces may opt out. Defaults to true. */
+  /** Add the second. A page shows hours and minutes; the second belongs in a `title`, or where the
+   *  order within a minute matters (the steps of one run). Defaults to false. */
   includeSeconds?: boolean;
   /** Make the viewer's zone explicit. Defaults to true. */
   includeTimeZone?: boolean;
@@ -43,7 +46,7 @@ export const formatClientDateTime = (
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
-    ...(options.includeSeconds === false ? {} : { second: '2-digit' }),
+    ...(options.includeSeconds === true ? { second: '2-digit' } : {}),
     ...(options.includeTimeZone === false ? {} : { timeZoneName: 'short' }),
     ...(options.includeWeekday === true ? { weekday: 'short' } : {}),
     ...(options.timeZone === undefined ? {} : { timeZone: options.timeZone }),
@@ -60,6 +63,30 @@ export const formatClientDateTime = (
       return options.invalidText ?? 'Unknown time';
     }
   }
+};
+
+/** The same instant to the second: for a `title`, a file, or the steps of one run. */
+export const formatExactDateTime = (value: ClientDateTimeValue, options: ClientDateTimeOptions = {}): string =>
+  formatClientDateTime(value, { ...options, includeSeconds: true });
+
+/** Hours and minutes alone, for a time of today. */
+export const formatClientTime = (value: number | string | Date, options: Pick<ClientDateTimeOptions, 'locale' | 'timeZone'> = {}): string => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown time' : new Intl.DateTimeFormat(options.locale, {
+    hour: 'numeric', minute: '2-digit', ...(options.timeZone === undefined ? {} : { timeZone: options.timeZone }) }).format(date);
+};
+
+/** The times of one list: to the minute, and to the second only where two of them would read the same. */
+export const formatClientDateTimes = (values: readonly number[], options: ClientDateTimeOptions = {}): string[] => {
+  const short = values.map(value => formatClientDateTime(value, options));
+  return short.map((text, at) => short.indexOf(text) === short.lastIndexOf(text) ? text : formatExactDateTime(values[at], options));
+};
+
+/** An instant on a page: hours and minutes to read, the second in its `title`. */
+export const clientTimeHtml = (value: number | string | Date, options: ClientDateTimeOptions = {}): string => {
+  const date = new Date(value), text = escapeHtml(formatClientDateTime(value, options));
+  return Number.isNaN(date.getTime()) ? text
+    : `<time datetime="${date.toISOString()}" title="${escapeHtml(formatExactDateTime(value, options))}">${text}</time>`;
 };
 
 /** D-266 — how late a schedule's CURRENT occurrence is, in ms, or null

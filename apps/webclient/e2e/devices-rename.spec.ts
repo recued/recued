@@ -42,7 +42,32 @@ for(const width of[390,1280]){
   await expect(field(page)).toHaveValue('Office desktop');
   await field(page).press('Escape');await expect(action(page,'rename-device','device-desktop')).toBeFocused();
   await expect(page.locator('.account-devices-row[data-instance-id="device-laptop"]')).toContainText('Travel laptop');
+  await page.evaluate(()=>window.__app.setHash('#chat'));
+  await expect(page).toHaveURL(/#settings\/devices$/);
+  expect(await page.evaluate(()=>window.__deviceRename.prompts)).toEqual(['Discard your unsaved device names?']);
+  await press(action(page,'rename-device'));
+  await expect(field(page)).toHaveValue('Unsubmitted travel laptop edit');
+  await field(page).press('Escape');
+  await page.evaluate(()=>window.__app.setHash('#chat'));
+  await expect(page).toHaveURL(/#chat$/);
   expect(await calls(page,'pair.rename')).toEqual([]);
+ });
+
+ test(`Settings Devices parks a name during revoke review and ends the review on section change at ${width}px`,async({page})=>{
+  await open(page,width);
+  await field(page).fill('East office');
+  await press(action(page,'revoke-device'));
+  await expect(field(page)).toHaveCount(0);
+  const review=page.getByRole('alertdialog');
+  await expect(review).toContainText('device-laptop');
+  await expect(review).toContainText('logins');
+  await expect(action(page,'cancel-revoke')).toBeFocused();
+  await page.locator('[data-recued-settings-nav-item="privacy"]').click();
+  await page.locator('[data-recued-settings-nav-item="devices"]').click();
+  await expect(review).toHaveCount(0);
+  await press(action(page,'rename-device'));
+  await expect(field(page)).toHaveValue('East office');
+  expect(await page.evaluate(()=>window.__app.rpcCallCount('pair.revoke'))).toBe(0);
  });
 
  test(`Settings Devices guards a pending rename through canceled departure and releases it after acknowledgement at ${width}px`,async({page})=>{
@@ -106,3 +131,33 @@ for(const width of[390,1280]){
   await cancel.press('Enter');expect(await page.evaluate(()=>window.__app.rpcCallCount('pair.revoke'))).toBe(0);
  });
 }
+
+test('Filtering duplicate device names retains the ID and exact times through review', async ({page}) => {
+  await page.setViewportSize({width: 280, height: 620});
+  await page.addInitScript(() => {
+    const devices = Array.from({length: 6}, (_, i) => ({
+      instance_id: `phone-${i}`, display_name: 'Q'.repeat(64), kind: 'webclient', connected: false,
+      added_at: 1699900000 + i, last_seen_at: 1699990000 + i, revoked_at: null,
+    }));
+    Object.assign(window, {__connectionsFixture: async (method: string) =>
+      method === 'pair.list' ? {result: {devices}} : undefined});
+  });
+  await page.goto(`${HARNESS_URL}?devices=ready&settle_reads=1#settings/devices`);
+  const filter = page.getByRole('searchbox', {name: 'Filter devices'});
+  await filter.fill('PHONE-3');
+  const row = page.locator('.account-devices-row');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('phone-3');
+  await expect(row.locator('time')).toHaveCount(2);
+  await press(action(page, 'revoke-device', 'phone-3'));
+  await expect(page.getByRole('alertdialog')).toContainText('phone-3');
+  // A full-length unbroken name used to push the target off the phone screen.
+  const roster = page.getByRole('table', {name: 'Paired devices'});
+  expect(await roster.evaluate(table => table.scrollWidth > table.clientWidth)).toBe(false);
+  await filter.fill('unknown');
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+  await expect(page.getByText(/No matching devices/)).toBeVisible();
+  await filter.clear();
+  await expect(row).toHaveCount(6);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('pair.revoke'))).toBe(0);
+});

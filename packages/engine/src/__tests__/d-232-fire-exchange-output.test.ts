@@ -280,6 +280,8 @@ describe('D-232 § 21 — unreachable vs refused', () => {
     expect(unreachable.kind).not.toBe(refused.kind);
     // The reason survives on both — the classification rides WITH the evidence.
     expect(refused.reason).toContain('needs a pack that is not installed');
+    // D-428 § 5.3 — so does an app that takes GraphQL and says no inside its answer.
+    expect(classifyRunFailure([{ code: 'API_REFUSED', message: 'Shopify answered: “Order is archived”' }]).kind).toBe('error');
   });
 
   it("⛔⛔ an authored refusal beats the code — a guard is not a crash", () => {

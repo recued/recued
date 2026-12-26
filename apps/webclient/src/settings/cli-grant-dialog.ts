@@ -68,6 +68,7 @@ import {
   type PacksToolStatusResult,
 } from '@recued/contracts';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { actionName } from './install-names.js';
 import {
   programConsequence,
   programFoundAtText,
@@ -371,7 +372,10 @@ export const mountCliGrantDialog = (
 
       const opName = doc.createElement('span');
       opName.className = 'cg-op-name';
-      opName.textContent = op.operation_id;
+      opName.textContent = actionName(op.operation_id);
+      const code = doc.createElement('small');
+      code.textContent = op.operation_id;
+      opName.appendChild(code);
       labelEl.appendChild(opName);
 
       const badge = doc.createElement('span');
@@ -753,8 +757,14 @@ export const CLI_GRANT_DIALOG_STYLES = `
 [data-recued-cli-grant-dialog] .cg-op-name {
   font-size: 13px;
   font-weight: 650;
-  font-family: var(--mono, ui-monospace, monospace);
   min-width: 120px;
+  overflow-wrap: anywhere;
+}
+[data-recued-cli-grant-dialog] .cg-op-name small {
+  display: block;
+  font: 10px/1.4 var(--mono, ui-monospace, monospace);
+  font-weight: 400;
+  color: var(--fg-muted);
 }
 [data-recued-cli-grant-dialog] .cg-risk {
   font-size: 10px;

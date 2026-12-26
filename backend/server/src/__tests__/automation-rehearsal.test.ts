@@ -66,6 +66,21 @@ for (const kind of ['trigger', 'schedule', 'timer'] as const) {
     expect(again.mutation_revision).toBe(applied.mutation_revision); expect(refresh).toHaveBeenCalledTimes(1);
   });
 }
+/** Chat runs a recipe Recued ships though its pack is not installed, and so do a trigger and a schedule; a timer starts installed recipes alone. */
+for (const [kind, takes] of [['trigger', true], ['schedule', true], ['timer', false]] as const) {
+  it(`${takes ? 'takes' : '⛔ refuses'} a ${kind} of a recipe Recued ships whose pack is not installed`, async () => {
+    const f = await rehearsalFixture(kind), store = f.execution.recipeStore;
+    const ship = (version: number, author = 'core') => store.register({ ...f.testedRecipe, version, metadata: { ...f.testedRecipe.metadata, author } });
+    store.delete(f.testedRecipe.recipe_id); expect(f.host.context(f.target)).toMatchObject({ supported: false });
+    ship(1); expect(store.getStored(f.testedRecipe.recipe_id)).toBeNull();
+    if (!takes) { expect(f.host.context(f.target)).toMatchObject({ supported: false, reason: 'Choose an existing automation of an installed recipe.' }); return; }
+    ship(1, 'someone-else'); expect(f.host.context(f.target)).toMatchObject({ supported: false }); ship(1);
+    const { request } = await f.ready();
+    // An update that ships another version ends the review, as a changed installed recipe does.
+    ship(2); await expect(f.store.activate(request, f.actor, f.check)).rejects.toThrow();
+    ship(1); await f.store.activate(request, f.actor, f.check); expect(f.host.context(f.target).current?.enabled).toBe(true);
+  });
+}
 for (const change of ['configuration', 'configuration-aba', 'dish', 'recipe', 'realm', 'owner', 'lock', 'expiry', 'parked', 'settings'] as const) {
   it('refuses activation after ' + change, async () => {
     const f = await rehearsalFixture(), { request } = await f.ready();

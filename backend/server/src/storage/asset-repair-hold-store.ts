@@ -38,6 +38,10 @@ export const ensureAssetRepairHoldSchema = (db: Database.Database): void => {
       recheck_note TEXT,
       CHECK((rechecked_at IS NULL) = (recheck_note IS NULL))
     );
+    -- Keep receipts and stops across asset deletion. They contain no notes or photos.
+    CREATE TABLE IF NOT EXISTS asset_repair_request (
+      operation TEXT PRIMARY KEY NOT NULL, asset_key TEXT NOT NULL, result TEXT
+    );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_repair_hold_open
       ON asset_repair_hold(asset_id, asset_created_at) WHERE rechecked_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_asset_repair_history
@@ -94,6 +98,10 @@ export const createAssetRepairHoldStore = (db: Database.Database, evidence?: Evi
     }
     if (!evidence || !canAttachPhoto()) throw new AssetValidationError('Photo attachments are unavailable on this server.');
     const selected = evidence.selection(photo.file_id);
+    if (selected.selection_revision !== photo.selection_revision) {
+      throw new RpcError('resource_changed', 'The damage photo changed. Choose it again from Files or remove it before saving.', 409,
+        undefined, { field: 'damage_photo' });
+    }
     if (!selected.mime_type.startsWith('image/')) throw new AssetValidationError('Choose an image to attach as a photo.');
     const retained = evidence.retainEvidence(asset.id, photo.file_id, photo.selection_revision);
     return { file_id: retained.id, filename: selected.filename };

@@ -323,7 +323,7 @@ describe('GatedActionStore', () => {
       approval_ref: 'batch-1',
       status: 'partial',
       terminal: true,
-      status_message: '3 of 4 approved items completed or were handed off.',
+      status_message: '3 of 4 approved items went through or were passed on.',
       action_refs: ['action-2', 'action-1'],
       items: 4,
       succeeded: 2,
@@ -715,6 +715,7 @@ describe('GatedActionStore', () => {
 
     expect(await store.get(interrupted.action_ref)).toMatchObject({
       status: 'in_doubt',
+      status_message: 'Recued restarted while it was doing this and cannot tell whether it went through. Check Logs before you try again.',
       result: { reason: 'server_restarted_while_dispatching' },
     });
     expect(await store.get(untouched.action_ref)).toMatchObject({

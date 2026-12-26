@@ -2,7 +2,7 @@
  * live token store until the reviewed, atomic apply. */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { GOOGLE_TOKEN_URL, MICROSOFT_TOKEN_URL, RpcError,
+import { GOOGLE_TOKEN_URL, MICROSOFT_TOKEN_URL, RpcError, collectionOAuthAppRequestedScopes,
   type CollectionOAuthAppContext, type CollectionOAuthAppAuthorization, type CollectionOAuthAppReview,
   type CollectionOAuthAppOutcome, type CollectionOAuthAppSwitchRequest, type CollectionOAuthAppSwitchResponse,
   isCollectionPermissionChoices, type ManagedOAuthAccountIdentity, type SavedOAuthApp } from '@recued/contracts';
@@ -243,8 +243,7 @@ export const createCollectionOAuthAppSwitchService = (deps: {
         }
         const retainedScopes = request.intent === 'reauthorize' ? (await Promise.all(rows.map(row => deps.accountStore.get(
           keyPrefix(collectionProvider(row), grantSlug(row)) + '.granted_scopes')))).flatMap(value => (value ?? '').split(/\s+/).filter(Boolean)) : [];
-        const scopes = [...new Set([...selectedAbilities.flatMap(a => a.needs), ...retainedScopes, ...request.scopes ?? [],
-          ...(issuer === 'microsoft' ? ['offline_access', 'User.Read'] : [])])].sort();
+        const scopes = collectionOAuthAppRequestedScopes(issuer, selectedAbilities.flatMap(a => a.needs), retainedScopes, request.scopes ?? []);
         if (scopes.length > 256) throw new RpcError('bad_request', 'The combined permission list is too large.');
         const publicContext: CollectionOAuthAppContext = { id: nonce(), fingerprint: '', expires_at: now() + 10 * 60_000,
           ...(request.intent ? { intent: request.intent } : {}),

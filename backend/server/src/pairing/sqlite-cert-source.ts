@@ -17,19 +17,18 @@
  *  renewer rotates cert Y → first-cert-pin compare on the renewed
  *  fingerprint fails as `cert_pin_mismatch`.
  *
- *  Why `list()` not `lookup()`. `lookup()` walks the in-RAM decrypted-
- *  private-key cache (vault must be unlocked + `warmCache()` must have
- *  run). The cert source doesn't need the private key — only the
+ *  Why `list()` not `lookup()`. `lookup()` reads the private key from
+ *  memory (vault must be unlocked + `prepare()` must have run for the
+ *  domain). The cert source doesn't need the private key — only the
  *  public fingerprint + expiry. `list()` reads pure SQLite columns, is
  *  synchronous, and works regardless of vault-lock state. The
  *  housekeeping cycle is idle-driven; it must not fail just because
  *  the operator hasn't unlocked the vault since boot.
  *
- *  Substrate-before-wiring. Today's bin.ts hints provider has no DDNS
- *  source and binds LAN plaintext, so the adapter typically returns
- *  null. The follow-up that wires Pro DDNS (`isConfigured` flips true)
- *  + ACME-issued certs into `tls_domains` flips the cert source live.
- *  No code change here when that lands — the alignment is already in.
+ *  The answer is only as good as the hints: with an address on the own
+ *  network first, which is an IP number, it is always null. So the
+ *  passport source reports no certificate, and the renewal source is given
+ *  the Pro name instead (`wire-cert-stack.ts`).
  *
  *  Spec: D-148 § A.6.5. */
 
@@ -47,9 +46,7 @@ import {
 export type { ServerAddressHintsSnapshot } from './address-hint-resolver.js';
 
 export interface SqliteCertSourceOptions {
-  /** Synchronous hint reader. Production wiring threads
-   *  `lanBindAddress` + `actualPort` + (future) DDNS host through here.
-   *  Reading on every `getCurrentCert()` call (rather than capturing a
+  /** Synchronous hint reader. Reading on every `getCurrentCert()` call (rather than capturing a
    *  snapshot at construction time) lets the housekeeping cycle observe
    *  listener changes — e.g., after a Pro DDNS toggle without server
    *  restart. */

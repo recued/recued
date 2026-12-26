@@ -143,6 +143,12 @@ export interface FormField {
    *  them by default; tests / debug surfaces may opt in. */
   hidden: boolean;
   enum_values?: readonly string[];
+  /** Each choice in words, by its value. One without words shows its value. */
+  enum_labels?: Readonly<Record<string, string>>;
+  /** Choices only Recued makes: offered only where the record has it already. */
+  own_choices?: readonly string[];
+  /** Said when the record is made and kept by every edit (`formForEdit`). */
+  set_once?: boolean;
   /** Cardinality discriminator for `type: 'array'`. */
   item_type?: FormFieldType;
   /** Closed list for nested enum-of-* array items. */

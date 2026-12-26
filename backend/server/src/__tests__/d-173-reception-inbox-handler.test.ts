@@ -988,7 +988,77 @@ describe('inbox ping (I-4)', () => {
 // Default source resolver (N.1) — redacted, no PII leak
 // ────────────────────────────────────────────────────────────────
 
+/** Found 2026-12-26: the page said "You cannot change these: duration_minutes, …" and never how long an appointment takes. */
+describe('the values a request’s page has no box for', () => {
+  const rows = [{ label: 'Length', value: '60 minutes' }];
+  const listed = async (over: Partial<ReceptionInboxDeps>, harness = makeHarness(), held: Parameters<typeof seedHeld>[2] = {}) => {
+    Object.assign(harness.deps, over);
+    await seedHeld(harness, {}, held);
+    return (await handleReceptionInboxList(harness.deps, {}, ADMIN)).items[0]!;
+  };
+
+  it('are read from the item’s own args, without those that have a box', async () => {
+    const describeHeldCall = vi.fn(() => rows);
+    expect((await listed({ describeHeldCall })).fixed_rows).toEqual(rows);
+    const [checkpoint, operation_id, args, apart] = describeHeldCall.mock.calls[0] as unknown as Parameters<NonNullable<ReceptionInboxDeps['describeHeldCall']>>;
+    expect([checkpoint.checkpoint_id, operation_id, args, apart]).toEqual(['cp-1', 'reception-intake.create_commitment',
+      { title: 'Coffee chat', start_at: 0, calendar_id: 'cal-a' }, ['start_at', 'calendar_id']]);
+  });
+
+  it('⛔ are left out where the list keeps the call’s args back, never said to be unset', async () => {
+    // A built-in action's args are not in the item (I-3), so the rows would come from nothing.
+    const describeHeldCall = vi.fn(() => [{ label: 'Not set', value: 'Title' }]);
+    const item = await listed({ describeHeldCall, resolveSource: defaultResolveInboxSource }, makeHarness(), { step_state: {} });
+    expect(item.args).toEqual({});
+    expect(item).not.toHaveProperty('fixed_rows');
+    expect(describeHeldCall).not.toHaveBeenCalled();
+  });
+
+  it('are left out for a whole quote, and for a call that could not be read; without any, the list says there is none', async () => {
+    for (const kind of ['quote_signoff', 'quote_completion'] as const) {
+      expect(await listed({ describeHeldCall: () => rows }, makeHarness({ sourceKind: kind }))).not.toHaveProperty('fixed_rows');
+    }
+    expect(await listed({ describeHeldCall: () => { throw new Error('no catalog'); } })).not.toHaveProperty('fixed_rows');
+    expect((await listed({ describeHeldCall: () => null })).fixed_rows).toEqual([]);
+    expect(await listed({})).not.toHaveProperty('fixed_rows');
+  });
+
+  it('never repeat what the page already says: what it becomes, the file, a form’s answers, and what a yes does', async () => {
+    const describeHeldCall = vi.fn(() => rows);
+    await listed({ describeHeldCall }, makeHarness({ topTierKind: 'form_response' }));
+    expect(describeHeldCall.mock.calls[0]!.at(3 as never)).toEqual(['body']);
+    describeHeldCall.mockClear();
+    await listed({ describeHeldCall, resolveSource: () => ({ top_tier_kind: 'task', source: { kind: 'approval_link', record_ref: 'i1' },
+      args: { intent_id: 'i1', summary: 'Release the order' }, preview: { title: 'x' }, proposed_action: 'Release the order' }) });
+    expect(describeHeldCall.mock.calls[0]!.at(3 as never)).toEqual(['start_at', 'calendar_id', 'summary']);
+    describeHeldCall.mockClear();
+    const file = { file_id: 'f1', filename: 'plan.pdf', mime_type: 'application/pdf', size: 12, scan_status: 'clean' as const };
+    await listed({ describeHeldCall, resolveSource: () => ({ top_tier_kind: 'task', source: { kind: 'drop_link', record_ref: 'd1' }, attachment: file,
+      args: { top_tier_kind: 'task', title: 'plan.pdf', file_id: 'f1' }, preview: { title: 'x' }, proposed_action: 'Accept files' }) });
+    expect(describeHeldCall.mock.calls[0]!.at(3 as never)).toEqual(['start_at', 'calendar_id', 'top_tier_kind', 'file_id', 'metadata.reception_mime_type', 'metadata.reception_size_bytes']);
+    describeHeldCall.mockClear();
+    // Its chip falls back to "Commitments" where it does not know the kind: then the line says what the call says.
+    await listed({ describeHeldCall, resolveSource: () => ({ top_tier_kind: 'commitment', source: { kind: 'intake_form', record_ref: 'f1' },
+      args: { top_tier_kind: 'recipe' }, preview: { title: 'x' }, proposed_action: 'Accept' }) });
+    expect(describeHeldCall.mock.calls[0]!.at(3 as never)).toEqual(['start_at', 'calendar_id']);
+  });
+
+  it('say nothing of one call where a yes runs several', async () => {
+    const describeHeldCall = vi.fn(() => rows);
+    const item = await listed({ describeHeldCall }, makeHarness(), {
+      foreach_progress: { step_id: 'materialize', next_index: 0, source_length: 3, source_hash: 'h', results: [] } as never });
+    expect(item.approval_covers?.count).toBe(3);
+    expect(item).not.toHaveProperty('fixed_rows');
+  });
+});
+
 describe('defaultResolveInboxSource (N.1)', () => {
+  it('says what a yes does by the workflow’s name, and by its id only where the name is not known', () => {
+    const held = { anchor: mkAnchor(), checkpoint: mkCheckpoint() };
+    expect(defaultResolveInboxSource(held, 'Accept a booking request')!.proposed_action).toBe('Accept a booking request');
+    for (const name of [undefined, '', ' ']) expect(defaultResolveInboxSource(held, name)!.proposed_action).toBe('Run recued-core/reception-intake-incoming');
+  });
+
   it('derives a redacted preview from the checkpoint without leaking sealed PII', () => {
     const anchor = mkAnchor();
     const checkpoint = mkCheckpoint();

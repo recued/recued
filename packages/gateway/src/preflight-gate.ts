@@ -206,6 +206,7 @@ export const raiseOnAsk = (
     canonical_payload_hash?: string;
     resource_review?: import('@recued/contracts').ResourceReview;
     args_preview?: Record<string, unknown>;
+    args_brief?: import('@recued/contracts').ArgsBrief;
     /** D-177 P5b (N.11) — the open-projection pinned/varies summary, when
      *  the Gateway's walk classified the held call. Rides the signal as
      *  the host's `grant_mode: 'open'` feasibility marker + the ask body's
@@ -256,6 +257,7 @@ export const raiseOnAsk = (
       ...(context.args_preview !== undefined
         ? { args_preview: context.args_preview }
         : {}),
+      ...(context.args_brief !== undefined ? { args_brief: context.args_brief } : {}),
       ...(context.open_projection_preview !== undefined
         ? { open_projection_preview: context.open_projection_preview }
         : {}),

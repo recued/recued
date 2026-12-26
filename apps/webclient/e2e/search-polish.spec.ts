@@ -66,7 +66,8 @@ test('top-bar Search puts three loaded matches on the first phone screen and Bac
 
 test('compact source warnings retain retry and disclosure focus without hiding loaded work or searching file contents', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const f = await installTaskReaderFixture(page, { reminders: true }); f.seedTask('passport-0', { title: 'Passport renewal' });
+  const f = await installTaskReaderFixture(page, { reminders: true });
+  for (let i = 0; i < 16; i++) f.seedTask('passport-' + i, { title: 'Passport renewal ' + i }, Date.now() - i * 1000);
   let fail = true, retries = 0, contents = 0;
   f.fixtureCaller(method => {
     if (method === 'collection.searchAll') { retries++; return fail ? { error: { code: 'unavailable', message: 'Mail source interrupted.' } } : { result: { groups: [] } }; }
@@ -80,9 +81,15 @@ test('compact source warnings retain retry and disclosure focus without hiding l
     await expect(page.getByText(/No matches in the searched sources/)).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Look for .*marketplace/ })).toHaveCount(0);
     await sources(page).locator('summary').click(); await expect(sources(page).getByRole('alert').filter({ hasText: 'Mail source interrupted' })).toBeVisible();
-    fail = false; await sources(page).getByRole('button', { name: 'Try again', exact: true }).click();
+    await page.getByRole('button', { name: 'More tasks', exact: true }).click();
+    await expect(hit(page, 'passport-14')).toBeVisible();
+    const reads = f.queries.filter(q => q.method === 'work_entity.search').length;
+    fail = false;
+    await page.getByRole('button', { name: 'Retry mail, calendar and files', exact: true }).click();
     await expect.poll(() => retries).toBe(2); await expect(sources(page).getByRole('alert').filter({ hasText: 'Mail source interrupted' })).toHaveCount(0);
     await expect(sources(page)).toHaveJSProperty('open', true);
+    await expect(hit(page, 'passport-14')).toBeVisible();
+    expect(f.queries.filter(q => q.method === 'work_entity.search')).toHaveLength(reads);
     await sources(page).locator('summary').focus(); await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: { kind: 'warehouse', collection: 'task', op: 'update', id: 'passport-0', cursor: Date.now() + 1000 } }));
     await expect(sources(page).locator('summary')).toBeFocused();
     await sources(page).locator('summary').press('Enter'); await expect(sources(page)).toHaveJSProperty('open', false);
@@ -90,6 +97,55 @@ test('compact source warnings retain retry and disclosure focus without hiding l
     await type(page).selectOption('reminder'); await expect(page.getByRole('combobox', { name: 'Reminder status', exact: true })).toBeVisible();
     await type(page).selectOption('all'); await expect(page.getByRole('combobox', { name: 'Reminder status', exact: true })).toHaveCount(0);
     expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+test('a visible contact stays in place while a delayed group arrives', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const f = await installTaskReaderFixture(page, { reminders: true });
+  try {
+    for (let i = 0; i < 8; i++) f.seedTask('dock-' + i, { title: 'Harbor visit ' + i });
+    await f.seedContact('mia@example.test', 'Mia · Harbor');
+    f.hold('work_entity.search', '');
+    await page.goto(`${HARNESS_URL}?settle_reads=1&journey=verification#data/search`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await query(page).fill('Harbor');
+    const contact = page.locator('[data-search-contact-email="mia@example.test"]');
+    await expect(contact).toBeVisible();
+    await expect.poll(() => f.waiting()).toBe(true);
+    await contact.scrollIntoViewIfNeeded();
+    const point = await contact.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    f.release();
+    await expect(page.locator('[data-search-work-id]')).toHaveCount(5);
+    expect(await contact.evaluate((el, {x, y}) => el.contains(document.elementFromPoint(x, y)), point)).toBe(true);
+    await expect(query(page)).toBeFocused();
+  } finally { f.dispose(); }
+});
+
+test('retry continues through the interrupted page and focuses the first new task', async ({ page }) => {
+  const f = await installTaskReaderFixture(page, { reminders: true });
+  try {
+    const now = Date.now();
+    for (let i = 0; i < 12; i++) f.seedTask('dock-' + i, { title: 'Harbor visit ' + i }, now - i * 1000);
+    f.seedNote('venue', { title: 'Harbor menu' });
+    await page.goto(`${HARNESS_URL}?settle_reads=1&journey=verification#data/search`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await query(page).fill('Harbor');
+    await page.getByRole('button', { name: /^Tasks 5/ }).click();
+    await expect(type(page)).toHaveValue('task');
+    f.fail('work_entity.search', '');
+    await page.getByRole('button', { name: 'More tasks', exact: true }).click();
+    const retry = page.getByRole('button', { name: 'Try Tasks again', exact: true });
+    await expect(retry).toBeVisible();
+    await expect(hit(page, 'dock-0')).toBeVisible();
+    f.fail('work_entity.search', '', false);
+    await retry.press('Enter');
+    await expect(hit(page, 'dock-5')).toBeFocused();
+    await expect(page.locator('[data-search-work-id]')).toHaveCount(12);
+    await expect(page.getByRole('button', { name: 'More tasks' })).toHaveCount(0);
   } finally { f.dispose(); }
 });
 
@@ -150,7 +206,7 @@ test('Run, Schedule and Trigger use one scrolling body with persistent Cancel an
   await page.setViewportSize({ width: 390, height: 460 });
   await page.goto(`${HARNESS_URL}?recipes=installed#recipes`); await page.waitForFunction(() => window.__app?.ready === true);
   await page.locator('[data-recued-recipes-run-button]').first().click(); const dialog = page.getByRole('dialog', { name: 'Run a Recipe', exact: true });
-  await pinnedActions(dialog); await dialog.locator('[data-recued-run-modal-config]').focus(); await visibleFocus(page);
+  await pinnedActions(dialog); await dialog.getByText('Edit as JSON', { exact: true }).click(); await dialog.locator('[data-recued-run-modal-config]').focus(); await visibleFocus(page);
   for (let i = 0; i < 8; i++) { await page.keyboard.press('Tab'); await visibleFocus(page); await pinnedActions(dialog); }
   await page.screenshot({ path: info.outputPath('run-short-screen.png'), animations: 'disabled' });
   await dialog.getByRole('tab', { name: 'Schedule', exact: true }).click(); await pinnedActions(dialog);

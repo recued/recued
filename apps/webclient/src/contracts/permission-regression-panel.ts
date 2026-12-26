@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import { parsePermissionDocument, type Conn, type ServerRpcRegistry, type PermissionWorkbenchView, type PermissionDocument,
   type PermissionCase, type PermissionComparison, type PermissionReview, type PermissionSave, type PermissionActivate,
   type PermissionRestore, type PermissionMutation, type PermissionCatalogEntry } from '@recued/contracts';
@@ -230,7 +231,7 @@ export const mountPermissionRegressionPanel = (options: { host: HTMLElement; con
     button(root, 'Save test version', () => { void save(); });
     button(root, 'Test saved grant draft', () => { if (!dirty) void test(); }, ['savedOnly', 'testOnly']);
     if (state.draft && state.draft.base_digest !== state.live_digest) node('p', root, 'Live grants changed after this draft was saved. Reload, inspect the current grants and save a new draft before testing.');
-    if (state.draft) node('p', root, `Saved draft ${state.draft.revision} · ${state.drafts.length} retained test versions.`);
+    if (state.draft) node('p', root, `Saved draft ${state.draft.revision} · ${counted(state.drafts.length, 'retained test version')}.`);
     if (state.drafts.length) {
       select(root, 'Saved test version', selectedDraft || String(state.draft!.revision), state.drafts.map(item => [String(item.revision), `${item.revision} · ${item.title}`]), value => { selectedDraft = value; });
       button(root, 'Load selected test version', () => { if (!confirmDiscard()) return; void run(async () => {
@@ -256,7 +257,7 @@ export const mountPermissionRegressionPanel = (options: { host: HTMLElement; con
     }
     if (state.history.length) {
       const history = node('details', root); node('summary', history, 'Permission revision history');
-      for (const item of state.history) { node('p', history, `Revision ${item.sequence} · ${item.kind === 'activated' ? 'Reviewed activation' : 'Observed baseline'} · ${new Date(item.created_at).toLocaleString()}`);
+      for (const item of state.history) { node('p', history, `Revision ${item.sequence} · ${item.kind === 'activated' ? 'Reviewed activation' : 'Observed baseline'} · ${formatClientDateTime(item.created_at)}`);
         button(history, 'Restore revision ' + item.sequence + ' as draft', () => { if (confirmDiscard()) void restore(item.sequence); }); }
       node('p', history, 'Restoration prepares grant changes for new tests and review. It cannot undo actions already performed.');
       deleteControls(history);

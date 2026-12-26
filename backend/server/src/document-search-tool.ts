@@ -91,6 +91,16 @@ export const documentExcerpt = (text: string, query: string): { excerpt: string;
     }
   }
   let start = Math.max(0, (at ?? 0) - 100), end = Math.min(text.length, start + 480);
+  // 2026-12-24 — whole words at both ends: "ship for up to three months" was cut out of "membership". Text without
+  // spaces nearby (Chinese, a long address) keeps the plain cut.
+  if (start > 0) {
+    const cutWord = /^\S{0,40}\s+/u.exec(text.slice(start - 1, at));
+    if (cutWord) start += cutWord[0].length - 1;
+  }
+  if (end < text.length && /\S/u.test(text[end]!)) {
+    const cutWord = /\s+\S{0,40}$/u.exec(text.slice(start, end));
+    if (cutWord) end = start + cutWord.index;
+  }
   if (start > 0 && /[\uDC00-\uDFFF]/u.test(text[start])) start--;
   if (end < text.length && /[\uDC00-\uDFFF]/u.test(text[end])) end--;
   return { excerpt: text.slice(start, end), excerpt_offset: start };
@@ -145,7 +155,7 @@ export const createDocumentSearchHandler = (deps: ChatToolHandlerDeps): Tier1Han
     const delivered = new Map<string, DocumentIndexEntry>();
     const candidateOffsets = new Map<string, number>();
     const unconfirmed = new Set<string>();
-    let nextAfter: string | undefined, batch = 0, conversions = 0;
+    let nextAfter: string | undefined, batch = 0;
     let continuationOffset: number | undefined;
     let indexUnavailable = false;
     const start = Date.now();
@@ -195,7 +205,7 @@ export const createDocumentSearchHandler = (deps: ChatToolHandlerDeps): Tier1Han
       const result: DocumentContentSearchResult = { status: 'searched', query, scope: scope === 'session' ? 'session' : 'all', scope_version,
         matches: visible.map(({ entry, row, citation }) => ({
           file_ref: entry.file_ref, filename: typeof row.hot_fields.filename === 'string' ? row.hot_fields.filename : 'Document', content_hash: entry.content_hash,
-          converter: entry.converter, extraction_complete: entry.extraction_complete, ...documentExcerpt(entry.text, query), ...sourceCitationHint(citation),
+          converter: entry.converter, extraction_complete: entry.extraction_complete, ...documentExcerpt(entry.text, query), ...sourceCitationHint(citation, ctx.channel),
         })), coverage, partial, matches_truncated: matchesTruncated,
         ...(indexUnavailable ? { index_unavailable: true } : {}),
         ...(nextOffset !== undefined ? { next_offset: nextOffset } : {}),
@@ -256,8 +266,10 @@ export const createDocumentSearchHandler = (deps: ChatToolHandlerDeps): Tier1Han
       if (row.record_id <= after) continue;
       const profile = plan(row), state = states.get(profile.key);
       if (documentIndexUsable(state, (deps.now ?? Date.now)())) { last = row.record_id; continue; }
-      if (batch >= INDEX_BATCH || (profile.converter !== undefined && conversions >= 1) || Date.now() - start >= 10000) { nextAfter = last || undefined; break; }
-      batch++; if (profile.converter) conversions++;
+      // Up to five files, PDFs too, none started after ten seconds: the last one keeps its reader's own time, as one alone
+      // did. One converted file a call made sixty PDFs sixty calls (2026-12-24).
+      if (batch >= INDEX_BATCH || Date.now() - start >= 10000) { nextAfter = last || undefined; break; }
+      batch++;
       last = row.record_id;
       nextAfter = rows.some(other => other.record_id > last) ? last : undefined;
       const outcome = await read({ file_ref: row.record_id, converter }, ctx);

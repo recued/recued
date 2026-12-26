@@ -74,6 +74,8 @@ export interface BridgeCapabilityProfileSnapshot {
   /** 2026-11-20 — a read asked to settle waits for the page to stop changing (`settle_ms`). */
   settled_reads?: boolean;
   settled_table_reads?: boolean;
+  /** 2026-12-21 — a table read skips `table_from` body rows and says where the next ones start (`next_from`). */
+  table_row_windows?: boolean;
   /** 2026-11-20 — a read asked to wait for a change waits for the page to change, then settle (`wait_change_ms`). */
   settled_waits?: boolean;
   software_version: string;
@@ -148,6 +150,7 @@ export const buildCapabilityProfile = async (deps: {
   if (s.long_waits !== undefined) profile.long_waits = s.long_waits;
   if (s.settled_reads !== undefined) profile.settled_reads = s.settled_reads;
   if (s.settled_table_reads !== undefined) profile.settled_table_reads = s.settled_table_reads;
+  if (s.table_row_windows !== undefined) profile.table_row_windows = s.table_row_windows;
   if (s.settled_waits !== undefined) profile.settled_waits = s.settled_waits;
   return profile;
 };

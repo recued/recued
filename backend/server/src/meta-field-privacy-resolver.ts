@@ -42,6 +42,8 @@ export type MetaFieldPrivacyResolver = (packet: PiiAliasableData) => readonly Pi
 interface FieldTagTemplate {
   readonly paths: readonly string[];
   readonly kind: EntityFieldPrivacy;
+  /** As `EntityPrivacyTag.fields` says. */
+  readonly unless_word?: true;
 }
 
 type OperationPrivacyIndex = Map<string, FieldTagTemplate[]>;
@@ -319,7 +321,7 @@ const buildEntityPrivacyIndex = (
           && !hasUnsafePathSegment(field.path)
           && isEntityFieldPrivacy(field.kind),
       )
-      .map((field): FieldTagTemplate => ({ paths: [field.path], kind: field.kind }));
+      .map((field): FieldTagTemplate => ({ paths: [field.path], kind: field.kind, ...(field.unless_word ? { unless_word: true } : {}) }));
     if (templates.length === 0) continue;
     index.set(tag.entity_id, [...(index.get(tag.entity_id) ?? []), ...templates]);
   }
@@ -371,6 +373,12 @@ const expandArrayWildcardPath = (root: unknown, path: string): readonly string[]
   return frontier.map((f) => f.parts.join('.'));
 };
 
+/** Whether the id at `path` is a word, as text may hold it. ⛔ Not `oil_change`: no text says it so, and hiding it costs nothing. */
+const isWordAt = (root: unknown, path: string): boolean => {
+  const value = path.split('.').reduce<unknown>((node, key) => (isObjectRecord(node) ? node[key] : undefined), root);
+  return typeof value === 'string' && /^[a-z]+$/u.test(value);
+};
+
 const pushTemplates = (
   out: PiiFieldTag[],
   seen: Set<string>,
@@ -384,6 +392,7 @@ const pushTemplates = (
   for (const template of templates) {
     for (const rawPath of template.paths) {
       for (const path of expandArrayWildcardPath(resultData, rawPath)) {
+        if (template.unless_word && isWordAt(resultData, path)) continue;
         const fullPath = prefix.length > 0 ? `${prefix}.${path}` : path;
         const key = `${fullPath}\0${template.kind}`;
         if (seen.has(key)) continue;

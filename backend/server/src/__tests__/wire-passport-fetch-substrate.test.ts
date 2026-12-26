@@ -153,8 +153,9 @@ const expectConservativeNetworkDefaults = (network: any) => {
   expect(network.per_path.mcp).toEqual({
     resolution: { lan: true, public: false },
   });
+  // On in the owner's own network, closed to the internet (D-201 Slice 10CC).
   expect(network.per_path.webhooks).toEqual({
-    resolution: { lan: false, public: false },
+    resolution: { lan: true, public: false },
   });
   expect(network.per_path.reception).toEqual({
     resolution: { lan: false, public: false },

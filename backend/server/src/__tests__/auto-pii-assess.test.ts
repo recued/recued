@@ -25,26 +25,24 @@ const recipeWith = (recipe_id: string, steps: Step[]): RecipeDefinition => ({
 const cleanRecipe = (): RecipeDefinition => recipeWith('clean-pii-recipe', []);
 
 const canonicalInjectableLeak = (): RecipeDefinition => recipeWith('canonical-injectable-leak', [
-  { id: 'contact', ingredient: 'contact-reader-hubspot', input: {} },
+  { id: 'events', ingredient: 'calendar-list', input: {} },
   {
     id: 'ai',
     ingredient: 'ai-classify',
     input: {
-      'llm.data': '{{step.contact}}',
+      'llm.data': '{{step.events.records}}',
       'llm.categories': ['review'],
     },
   },
 ]);
 
 const expectedAutoSummary = (): RecipePiiPostureSummary => ({
-  headline: 'Recued will auto-protect 1 AI step at run time.',
+  headline: 'Its AI gets stand-ins for your contacts and for every email address and link. You see the real ones.',
   auto_protected: [
     {
       step_id: 'ai',
-      message:
-        "AI step 'ai' (ai-classify): Recued injects llm.pii_fields at run time — "
-        + 'company (org), email (email), first_name (name), last_name (name), '
-        + 'name (name), phone (phone) aliased before egress.',
+      message: "Step 'ai': its AI gets stand-ins for [].location (address), [].organizer (email); "
+        + 'and in [].summary for your contacts and every email address.',
     },
   ],
   warnings: [],
@@ -52,17 +50,10 @@ const expectedAutoSummary = (): RecipePiiPostureSummary => ({
 });
 
 const expectedManualSummary = (): RecipePiiPostureSummary => ({
-  headline: '1 AI step sends unprotected PII to the model at run time — manual protection needed.',
+  headline: 'Its AI gets names, addresses and numbers as they are: hiding them is turned off in Settings.',
   auto_protected: [],
   warnings: [
-    {
-      step_id: 'ai',
-      message:
-        "AI step 'ai' (ai-classify) receives unprotected PII: "
-        + 'llm.data.email (email), llm.data.name (name), llm.data.first_name (name), '
-        + 'llm.data.last_name (name), llm.data.phone (phone), llm.data.company (org) — '
-        + 'declaring llm.pii_fields on these paths (or letting auto-PII inject it) aliases them before egress',
-    },
+    { step_id: 'ai', message: "Step 'ai': its AI gets llm.data.[].location (address), llm.data.[].organizer (email) as written." },
   ],
   infos: [],
 });

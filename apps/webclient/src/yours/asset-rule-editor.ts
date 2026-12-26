@@ -24,7 +24,7 @@ export const assetRuleWhenWords = (when: AssetRule['when']): string => {
 /** Pick from the asset's existing facts. Inactive kinds keep their draft values,
  * but cannot participate in validation or the saved rule. */
 export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: AssetRule | undefined, changed: () => void,
-  options: { classPreset?: boolean; proposal?: boolean; scheduleOnly?: boolean; initialField?: { group: 'dates' | 'readings' | 'observations'; field: string } } = {}) => {
+  options: { review?: import('@recued/contracts').YoursRuleReview; classPreset?: boolean; proposal?: boolean; scheduleOnly?: boolean; initialField?: { group: 'dates' | 'readings' | 'observations'; field: string } } = {}) => {
   const scheduleRule = options.scheduleOnly ? own : undefined;
   if (options.scheduleOnly && !scheduleRule) throw new Error('A schedule needs an existing rule.');
   const doc = host.ownerDocument;
@@ -144,7 +144,7 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
   const before = input(effects, 'Remind before (for example 6 months, 1 week)', 'before', own ? own.schedule.before.map(ruleOffsetWords).join(', ') : '1 month');
   const onDay = check(effects, 'On the day', 'on-day', own?.schedule.on_day ?? true);
   const consequence = select(effects, 'Consequence', 'consequence', [['routine', 'Routine'], ['floor', 'Safety, legal or travel']], own?.consequence ?? 'routine');
-  const expiry = select(effects, 'Expiry', 'expiry', [['strict_expire', 'Lapse on the due day'], ['escalate_overdue', 'Keep overdue'], ['indefinite', 'No expiry']], own?.expiry_policy ?? 'strict_expire');
+  const expiry = select(effects, 'After the due day', 'expiry', [['strict_expire', 'It lapses'], ['escalate_overdue', 'It stays open, as overdue'], ['indefinite', 'It stays open']], own?.expiry_policy ?? 'strict_expire');
   // D-340 §4 — "Show while it holds": a condition shown while it holds, never under Due and
   // never a reminder, so it only fits a condition rule and never notifies.
   const reaction = select(effects, 'Creates', 'reaction', [['action', 'An action to complete'], ['notice', 'A notice with nothing to complete'],
@@ -210,7 +210,7 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
       readingUnit.readOnly = !!reading;
       hint.textContent = reading ? 'The target uses the selected reading’s unit.' : 'The reading is unknown. No current value or trend has been assumed.';
     } else if (kind.value === 'condition') hint.textContent = asset.observations[key] ? 'This rule uses the selected condition’s recorded evidence.' : 'The condition is unknown. No active condition has been assumed.';
-    else hint.textContent = asset.dates[key] ? 'This rule uses the selected asset date.' : 'The date is unknown. No deadline has been assumed.';
+    else hint.textContent = asset.dates[key] ? '' : 'The date is unknown. No deadline has been assumed.';
   };
   const updateKind = () => {
     for (const group of groups) { const active = group.kinds.includes(kind.value); group.node.hidden = !active; group.node.disabled = !active; }
@@ -254,8 +254,20 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
     }
     const reminders = [before.value.trim() ? `${before.value.trim()} before` : '', onDay.checked ? 'on the day' : ''].filter(Boolean).join(', ');
     const repeats = reaction.value === 'action' && expiry.value !== 'strict_expire' && after.value ? ` Then every ${ruleOffsetWords({ amount: Number(after.value), unit: afterUnit.value as 'days' | 'weeks' | 'months' })} while open.` : '';
-    preview.textContent = `${!enabled.checked ? 'Rule disabled. ' : own?.muted ? 'Reminders are muted. ' : ''}${trigger}. ${reaction.value === 'action' ? 'Create a task' : reaction.value === 'notice' ? 'Create a notice' : reaction.value === 'state' ? 'Show while it holds' : 'Nothing under Due'}${notify.checked ? ' and notify you' : ''}.${reaction.value === 'state' ? ' It ends when the condition clears or its time runs out.'
-      : reminders ? ` Remind ${reminders}.` : ' No scheduled reminder.'}${repeats}`;
+    const task = options.review?.task;
+    const cancel = task?.state === 'pending' && (!enabled.checked || reaction.value !== 'action');
+    const closed = task && task.state !== 'pending' && reaction.value === 'action';
+    const live = enabled.checked && !own?.muted && notify.checked && !closed;
+    const effect = reaction.value === 'action' ? 'Create a task' : reaction.value === 'notice' ? 'Create a notice'
+      : reaction.value === 'state' ? 'Show while it holds' : 'Nothing under Due';
+    const state = cancel ? 'Saving cancels the open task. Mute instead to keep it open.' : !enabled.checked ? 'Rule disabled.'
+      : closed ? `The current task was ${task.state === 'fulfilled' ? 'completed' : task.state}. Enabling alone will not restore it.`
+      : task?.state === 'pending' ? 'This rule has an open task.'
+      : `${effect}${live ? ' and notify you' : ''}.`;
+    const delivery = reaction.value === 'state' ? ' It ends when the condition clears or its time runs out.'
+      : !enabled.checked || closed ? '' : !notify.checked ? ' Notifications off.' : own?.muted ? ' Reminders muted.'
+      : (reminders ? ` Remind ${reminders}.` : ' No scheduled reminder.') + repeats;
+    preview.textContent = `${trigger}. ${state}${delivery}`;
   };
   host.addEventListener('input', updatePreview); host.addEventListener('change', updatePreview); updatePreview();
   return { read(): AssetRule {

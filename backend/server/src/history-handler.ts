@@ -42,6 +42,7 @@ import type {
   ServerRecentNotification,
   ServerRpcRegistry,
   ServerPendingAskDetail,
+  TypedFrom,
 } from '@recued/contracts';
 // D-161 P3 — actor-lane default + wire-input sanitizer for the aggregate
 // "Recent activity" feed (`execution.recent`).
@@ -55,6 +56,7 @@ import {
   BROWSER_SECRET_MAX_CHARS,
   PREAPPROVAL_NOTIFICATION_HANDLER,
   readBrowserSecretPrompt,
+  readTypedFrom,
   tier1CallTitle,
   TIMELINE_DEFAULT_ORIGIN_ACTORS,
   provenanceAttributionFromSource,
@@ -66,6 +68,7 @@ import {
 } from '@recued/gateway';
 import type { PendingAsk } from '@recued/notification';
 import { readRecordedAskRows } from './ask-card-held-op-details.js';
+import { EXECUTION_CASE_OFFER_ASK_KIND } from './execution-case-offer.js';
 import { PAUSED_APPROVAL_ANSWERS, PAUSED_APPROVAL_REFUSAL } from './pause-approval.js';
 
 import type { WsClient } from './ws-server.js';
@@ -102,6 +105,9 @@ export interface HistoryDeps {
    *  `notification.recent` also gives it as `ui_link_url`. Absent ⇒ only a link that is
    *  already in-app (`#…`) gets one. */
   ownerBaseUrl?: () => string | null;
+  /** D-423 P3c — the sign-in code in one email (`mail-code-offer.ts`), for the card of the question that offers to type it.
+   *  Absent ⇒ the card names the email and shows no digits. */
+  emailedCodeIn?: (email: { readonly slug: string; readonly record_id: string }) => Promise<string | undefined>;
   /** D-270 — resolve one ask's "what will happen" rows. Absent ⇒ no ask carries
    *  `details` and every card renders exactly as it did before, which is the
    *  pre-D-270 behaviour and the deliberate fallback.
@@ -122,6 +128,8 @@ export interface HistoryDeps {
   /** D-410 slice 10, part 3 — a held batch's calls' cases, or null (`createHeldBatchCallsFinder`). Absent ⇒ no ask
    *  carries `held_batch`. */
   findHeldBatchCalls?: (ask: PendingAsk) => Promise<ServerPendingAsk['held_batch'] | null>;
+  /** D-419 §5.11 — the running goals an ask's automation serves, by their words. Absent ⇒ no ask carries `goals`. */
+  goalsOfAsk?: (ask: PendingAsk) => Promise<NonNullable<ServerPendingAsk['goals']>>;
   /** D-410 ruling 19 — the AI's advice on an ask, for an action the owner switched it on for, or null
    *  (`OwnerAskAdvisor.adviceOf`). Absent ⇒ no ask carries `advice`. */
   askAdviceOf?: (ask: PendingAsk) => ServerPendingAsk['advice'] | null;
@@ -132,6 +140,8 @@ export interface HistoryDeps {
    *  as a thunk over `NotificationBlock.listOpenAsks` so the handler
    *  never holds the ask store directly. Absent → returns `[]`. */
   listOpenAsks?: () => Promise<PendingAsk[]>;
+  /** The reviews that wait for the owner, for a paired webclient or Browser Bridge: a title, a line about it and a link. */
+  waitingReviews?: (client?: WsClient) => Promise<Array<{ proposal_id: string; asked: boolean; title: string; about?: string; created_at: number }>>;
   /** D-169 P2 Slice 3 — submit-answer funnel backing
    *  `notification.submitAnswer`. Injected as a thunk over
    *  `NotificationBlock.submitAnswer`; the wire layer closes over the
@@ -294,7 +304,7 @@ export const PENDING_ASK_DETAIL_RESOLVE_MAX = 50;
  *  buffer's prepend ordering so the seeded base + live `notification.ask`
  *  frames render in one consistent order. */
 export const handlePendingAsks = async (
-  deps: HistoryDeps,
+  deps: HistoryDeps, client?: WsClient,
 ): Promise<{ asks: ServerPendingAsk[] }> => {
   if (!deps.listOpenAsks) return { asks: [] };
   const open = (await deps.listOpenAsks()).filter(ask => !ask.delivery_group_id);
@@ -356,6 +366,10 @@ export const handlePendingAsks = async (
       }
     }))
     : null;
+  // D-419 §5.11 — and the goals its automation serves. One that cannot be read is shown without them.
+  const goals = deps.goalsOfAsk !== undefined
+    ? await Promise.all(sorted.map((p) => deps.goalsOfAsk!(p).catch(() => [])))
+    : undefined;
   const advice = deps.askAdviceOf !== undefined
     ? sorted.map((p) => {
       try {
@@ -376,8 +390,15 @@ export const handlePendingAsks = async (
       }
     }))
     : undefined;
-  return {
-    asks: sorted.map((p, i) => ({
+  // D-423 P3c — and the sign-in code a yes types, read from its email now: for this answer alone, and kept nowhere. One that
+  // cannot be read is shown without it.
+  const emailCodes = deps.emailedCodeIn !== undefined
+    ? await Promise.all(sorted.map(async (p) => {
+      const email = typedFromOf(p).typed_from?.code_in;
+      return email === undefined ? undefined : deps.emailedCodeIn!(email).catch(() => undefined);
+    }))
+    : undefined;
+  const asks: ServerPendingAsk[] = sorted.map((p, i) => ({
       ask_id: p.ask_id,
       ...(p.message.title !== undefined ? { title: p.message.title } : {}),
       text: p.message.text,
@@ -410,15 +431,23 @@ export const handlePendingAsks = async (
       ...actionNameOf(deps, p),
       // And the held chat write's card in Chat, for the same reason.
       ...(chatPlans?.[i] ? { chat_plan: chatPlans[i]! } : {}),
+      // And the conversation "Worth remembering?" asks about, for the same reason.
+      ...(p.handler_kind === EXECUTION_CASE_OFFER_ASK_KIND && typeof p.handler_payload.session_id === 'string'
+        ? { chat_session_id: p.handler_payload.session_id } : {}),
       // D-410 slice 4a, part 2 — and an AI automation's held call's case and why it asks, for the same reason.
       ...(automations?.[i] ? { ai_automation: automations[i]! } : {}),
       // D-410 slice 10, part 3 — and a held batch's calls' cases, for the same reason.
       ...(heldBatches?.[i] ? { held_batch: heldBatches[i]! } : {}),
+      // D-419 §5.11 — and the goals it serves, for the same reason.
+      ...(goals?.[i]?.length ? { goals: goals[i] } : {}),
       // D-410 ruling 19 — and the AI's advice on it, for the same reason.
       ...(advice?.[i] ? { advice: advice[i]! } : {}),
       // D-335 slice Z — and what a secret ask asks for, so its card takes the value in a field of its
       // own: named here for the same reason again.
       ...secretPromptOf(p),
+      // D-423 P3b — and where a number it types came from, for the same reason again; P3c — with the code a yes types.
+      ...typedFromOf(p),
+      ...(emailCodes?.[i] !== undefined ? { email_code: emailCodes[i] } : {}),
       // D-188 — and an approval the owner's pause holds back: the card says why and offers only
       // the answers that still work (declining), named here for the same reason again.
       ...(waits?.[i] === true
@@ -429,8 +458,19 @@ export const handlePendingAsks = async (
             },
           }
         : {}),
-    })),
-  };
+    }));
+  if (deps.waitingReviews) {
+    for (const { proposal_id, asked, title, about, created_at } of await deps.waitingReviews(client)) {
+      const said = (text: string): string => about === undefined ? text : `${about} ${text}`;
+      const at = asks.findIndex(ask => ask.owner_review?.proposal_id === proposal_id);
+      if (at >= 0) asks[at] = { ...asks[at]!, title, text: said(asks[at]!.text) };
+      // A stable list key only. No notification or answer route exists for this row.
+      else if (!asked) asks.push({ ask_id: proposal_id, title, created_at, text: said('Read what it would do, then decide.'),
+        options: [], owner_review: { kind: 'preapproval', proposal_id } });
+    }
+    asks.sort((a, b) => b.created_at - a.created_at);
+  }
+  return { asks };
 };
 
 /** D-336 slice N — the card in Chat of a held chat write (D-329), for its ask: the plan its
@@ -713,6 +753,12 @@ const secretPromptOf = (ask: PendingAsk): { secret_prompt?: NonNullable<ServerPe
   return prompt !== undefined ? { secret_prompt: prompt } : {};
 };
 
+const typedFromOf = (ask: PendingAsk): { typed_from?: TypedFrom } => {
+  const typed_from = ask.handler_kind === PREFLIGHT_HANDLER_KIND || ask.handler_kind === BROWSER_SECRET_ASK_KIND
+    ? readTypedFrom(ask.handler_payload.typed_from) : undefined;
+  return typed_from !== undefined ? { typed_from } : {};
+};
+
 /** `{ action_name }` for an ask whose held action has a name, else nothing. A
  *  namer that throws names nothing rather than costing the owner the list. */
 const actionNameOf = (deps: HistoryDeps, ask: PendingAsk): { action_name?: string } => {
@@ -816,7 +862,7 @@ export const makeHistoryHandlers = (
     handlers: {
       'execution.recent': async (req) => handleExecutionRecent(deps, req),
       'notification.recent': async (req) => handleNotificationRecent(deps, req),
-      'notification.pending_asks': async () => handlePendingAsks(deps),
+      'notification.pending_asks': async (_req, client) => handlePendingAsks(deps, client),
       'notification.submitAnswer': async (req) => handleSubmitAnswer(deps, req),
       'notification.giveSecret': async (req) => handleGiveSecret(deps, req),
     },

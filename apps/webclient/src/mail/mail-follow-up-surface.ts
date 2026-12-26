@@ -522,6 +522,9 @@ export const createMailFollowUpSurface = (options: {
         [data-mail-reply-watches] .mail-watch-actions { display:flex; flex-wrap:wrap; gap:8px; }
         [data-mail-reply-watches] footer { display:flex; flex:none; flex-wrap:wrap; justify-content:flex-end; gap:8px; padding-top:16px; }
         [data-mail-reply-watches] label { display:grid; gap:8px; }
+        [data-mail-reply-watches] label:has(>input[type=checkbox]) { grid-template-columns:auto minmax(0,1fr); align-items:start; gap:2px 8px; margin:12px 0; }
+        [data-mail-reply-watches] label>input[type=checkbox] { margin:4px 0 0; }
+        [data-mail-reply-watches] label>input[type=checkbox]~small { grid-column:2; }
         [data-mail-reply-watches] input { padding:8px; font:inherit; color:inherit; background:var(--surface,#fff); border:1px solid var(--border,#888); border-radius:6px; min-width:0; }
         [data-mail-reply-watches] button,[data-mail-reply-watches] a { font:inherit; color:inherit; padding:8px 12px; background:var(--surface,#fff); border:1px solid var(--border,#888); border-radius:6px; cursor:pointer; }
       `;

@@ -6,7 +6,7 @@ import {
   kitchenDraftPath, RpcError, STDIO_MCP_TOKEN_ID,
   type KitchenDraftDiscardResult, type KitchenDraftImportInput, type KitchenDraftImportReceipt,
   type KitchenDraftMadeFrom, type KitchenDraftValidation, type KitchenImportDraft, type KitchenDraftSummary,
-  type KitchenWorkBase, type KitchenWorkItem,
+  type KitchenWorkBase, type KitchenWorkItem, type KitchenWorkItemList, type KitchenWorkQuery,
 } from '@recued/contracts';
 import { validateRecipe } from '@recued/recipes';
 import { validateAuthoringSource } from '@recued/ingredient-authoring';
@@ -107,6 +107,7 @@ export interface KitchenDraftStore {
   discard(id: string, revision: number): KitchenDraftDiscardResult;
   /** Owner only (D-333): In progress, every origin, newest first, without source. */
   listAll(): KitchenWorkItem[];
+  listPage(query?: KitchenWorkQuery): KitchenWorkItemList;
   /** Owner only (D-333): start new work under the owner's own origin. */
   /** `base`: changes to that saved recipe, kept as one item; a second is a conflict. */
   create(kind: KitchenImportDraft['kind'], source: string, base?: KitchenWorkBase): KitchenImportDraft;
@@ -135,6 +136,8 @@ export const createKitchenDraftStore = (
     db.exec(`ALTER TABLE kitchen_import_draft ADD COLUMN base_recipe_id TEXT;
       ALTER TABLE kitchen_import_draft ADD COLUMN base_version INTEGER`);
   }
+  db.exec(`CREATE INDEX IF NOT EXISTS kitchen_import_draft_updated
+    ON kitchen_import_draft (updated_at DESC, draft_id ASC)`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS kitchen_import_draft_base
     ON kitchen_import_draft (origin, base_recipe_id) WHERE base_recipe_id IS NOT NULL`);
   // D-402 slice A3 — a compiled draft's notes and what it was made from.
@@ -179,6 +182,29 @@ export const createKitchenDraftStore = (
       .get(id, origin ?? null, origin ?? null) as Row | undefined;
     return row ? draft(row) : null;
   };
+  // The paired owner can continue a recipe change from any origin, including
+  // a compiled draft from chat. Resolve its base before the page boundary.
+  const listPage = (query?: KitchenWorkQuery): KitchenWorkItemList => {
+    const before = query?.before;
+    const clause = query?.base_recipe_id !== undefined ? 'WHERE base_recipe_id = ?'
+      : before ? 'WHERE updated_at < ? OR (updated_at = ? AND draft_id > ?)' : '';
+    const values = query?.base_recipe_id !== undefined ? [query.base_recipe_id]
+      : before ? [before.updated_at, before.updated_at, before.draft_id] : [];
+    const rows = db.prepare(`SELECT * FROM kitchen_import_draft ${clause}
+      ORDER BY updated_at DESC, draft_id ASC LIMIT ?`).all(...values, KITCHEN_WORK_LIST_MAX + 1) as Array<Row & { origin: string }>;
+    const more = rows.length > KITCHEN_WORK_LIST_MAX;
+    if (more) rows.pop();
+    const items = rows.map((row) => {
+      // Measured 2026-10-28: ~5 ms for a 530 KB pack, 0.2 ms for a recipe.
+      const validation = validateKitchenDraftSource(row.kind, row.source);
+      return { draft_id: row.draft_id, kind: row.kind, title: row.title, revision: row.revision,
+        created_at: row.created_at, updated_at: row.updated_at, from: describeOrigin(row.origin),
+        ready: validation.valid, problems: validation.issues.filter((issue) => issue.severity === 'error').length,
+        ...baseOf(row) };
+    });
+    const last = items.at(-1);
+    return { items, next: more && last ? { updated_at: last.updated_at, draft_id: last.draft_id } : null };
+  };
   return {
     check(origin: string, raw: unknown): void { check(origin, raw); },
     import: importDraft,
@@ -214,18 +240,8 @@ export const createKitchenDraftStore = (
       db.prepare('DELETE FROM kitchen_import_draft WHERE draft_id = ?').run(id);
       return { draft_id: id, discarded: true };
     }).immediate,
-    listAll(): KitchenWorkItem[] {
-      const rows = db.prepare(`SELECT * FROM kitchen_import_draft ORDER BY updated_at DESC, draft_id LIMIT ?`)
-        .all(KITCHEN_WORK_LIST_MAX) as Array<Row & { origin: string }>;
-      return rows.map((row) => {
-        // Measured 2026-10-28: ~5 ms for a 530 KB pack, 0.2 ms for a recipe.
-        const validation = validateKitchenDraftSource(row.kind, row.source);
-        return { draft_id: row.draft_id, kind: row.kind, title: row.title, revision: row.revision,
-          created_at: row.created_at, updated_at: row.updated_at, from: describeOrigin(row.origin),
-          ready: validation.valid, problems: validation.issues.filter((issue) => issue.severity === 'error').length,
-          ...baseOf(row) };
-      });
-    },
+    listAll: () => listPage().items,
+    listPage,
     create: db.transaction((kind: KitchenImportDraft['kind'], source: string, base?: KitchenWorkBase): KitchenImportDraft => {
       if (base !== undefined && kind !== 'recipe') return bad('Only a recipe keeps changes to a saved one.');
       // One item per saved recipe, of any origin: Recued's changes to it count too (D-402 slice E4c).

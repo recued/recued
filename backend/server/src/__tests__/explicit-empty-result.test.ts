@@ -36,6 +36,41 @@ describe('an empty read says so in words', () => {
   });
 });
 
+/** Found 2026-12-26: asked for the dentist, Chat gave the hairdresser's "Your appointment" as the answer. */
+describe('a search of the owner’s emails by words says what one found in other words is worth', () => {
+  const hint = (tool: string, args?: unknown, over: Record<string, unknown> = {}) =>
+    (withExplicitEmpty(tool, { matches: [], collections: ['bench-mail'], ...over }, args) as Record<string, unknown>)['hint'];
+
+  it('to look for other words first, and that a lookalike is not the answer', () => {
+    const said = String(hint('mail.search', { query: 'dentist' }));
+    expect(said).toMatch(/^mail\.search found nothing/u);
+    // ⛔ In this order. Without the first half the AI stopped looking, and missed emails that say the thing in other words.
+    expect(said.indexOf('search for those as well')).toBeGreaterThan(0);
+    expect(said.indexOf('is not the answer just because it is the only one')).toBeGreaterThan(said.indexOf('search for those as well'));
+    expect(said).toMatch(/begin your reply with what you did not find, then name that email, its sender's address/u);
+  });
+
+  it('only where words were searched for: a sender, a date or a conversation has no other words', () => {
+    for (const args of [undefined, null, {}, { from: 'jo@hair.example' }, { query: '' }, { query: '  ' }, { query: null }, { query: 7 }, { linked_thread: true }]) {
+      expect(hint('mail.search', args), JSON.stringify(args)).toBe('mail.search found nothing — there are no matching records. Do not supply a value it would have returned; say so, or ask.');
+    }
+  });
+
+  it('for emails alone, and never over what the search says itself', () => {
+    for (const tool of ['calendar.search', 'contact.search', 'memory.search']) expect(String(hint(tool, { query: 'dentist' }))).not.toContain('other words');
+    expect(hint('mail.search', { query: 'dentist' }, { hint: 'No match within these dates.' })).toBe('No match within these dates.');
+    expect(hint('mail.search', { query: 'dentist' }, { matches: [{ record_id: 'm1' }] })).toBeUndefined();
+    expect(String(hint('mail.search', { query: 'dentist' }, { partial: true }))).toMatch(/did NOT finish/u);
+  });
+
+  it('reaches the AI through the handler table, which knows the words', async () => {
+    const wrapped = wrapEmptyResults({ 'mail.search': (async () => ({ ok: true as const, result: { matches: [] } })) as never });
+    const said = async (args: unknown) => String(((await wrapped['mail.search']!(args as never, {} as never)) as { result: Record<string, unknown> }).result['hint']);
+    expect(await said({ query: 'dentist' })).toContain('The email may use other words');
+    expect(await said({ from: 'jo@hair.example' })).not.toContain('The email may use other words');
+  });
+});
+
 describe('what it must NOT touch', () => {
   /** ⛔⛔ THE FENCED READ. D-205 returns `{ matches: [], hint }` where the hint
    *  says the read was BLOCKED, not that the mailbox is empty — overwriting it

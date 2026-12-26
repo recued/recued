@@ -324,7 +324,7 @@ describe('D-214 cards stay below the cacheable prefix', () => {
   });
 });
 
-describe('an unreadable mid-loop output earns ONE guided retry, like an empty one', () => {
+describe('each unreadable mid-loop output earns ONE guided retry, like an empty one', () => {
   // ⛔ Measured on bench 181 (lean-core): a turn that had already dispatched
   // four recipes and materialized an execution case ABORTED on a bare string
   // reply, and another aborted on an array of non-call objects after two
@@ -367,6 +367,35 @@ describe('an unreadable mid-loop output earns ONE guided retry, like an empty on
     ]);
     // The retry is BOUNDED at one extra call: plan, bad synthesis, retry.
     expect(executeAiCall).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['each of two in one turn is asked for again', ['a', 'BAD', 'b', 'BAD', 'done'], 'done', 'completed', 5],
+    ['one unreadable twice in a row ends the turn', ['a', 'BAD', 'BAD', 'done'], null, 'aborted', 3],
+    ['and so does the fourth in one turn', ['a', 'BAD', 'b', 'BAD', 'c', 'BAD', 'd', 'BAD', 'done'], null, 'aborted', 8],
+  ] as const)('%s', async (_name, answers, says, reason, calls) => {
+    const search: ToolEntry = { ...entry, name: 'mail.search', description: 'search mail', classification: 'read', risk_tier: 'read' };
+    const events: Record<string, unknown>[] = [];
+    const left = [...answers];
+    const executeAiCall = vi.fn(async () => {
+      const next = left.shift()!;
+      // Blank, as deepseek-flash left one after a page of thinking.
+      if (next === 'BAD') return { body: '\n\n        ' };
+      return { body: { response: next === 'done' ? 'done' : '', events: [],
+        tool_calls: next === 'done' ? [] : [{ tool: 'mail.search', args: { query: `offers ${next}` } }] } };
+    });
+    const result = await runChatTurn({ ...input, available_tools: [{ recipe_slug: 'mail.search', args_schema: {} }] }, {
+      executeAiCall,
+      registry: registryOf(search),
+      critiqueProposal: async () => null,
+      dispatchTool: async () => ({ ok: true, result: { matches: [] } }),
+      emit: (e) => { events.push(e as Record<string, unknown>); },
+      now: () => 1_000,
+    });
+    expect(executeAiCall).toHaveBeenCalledTimes(calls);
+    if (says === null) expect(result.assistant_content).not.toBe('done'); else expect(result.assistant_content).toBe(says);
+    expect(events.map((e) => e.event as { kind?: string; termination_reason?: string })
+      .filter((e) => e?.kind === 'recued.multi_turn.loop_terminated').map((e) => e.termination_reason)).toEqual([reason]);
   });
 
   it('does NOT retry a provider failure — only a decode failure', async () => {

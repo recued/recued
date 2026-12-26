@@ -261,7 +261,7 @@ test('a hidden reader lookup cannot repaint a project query typed in the task ed
     await expect.poll(() => f.waiting()).toBe(true);
     await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
     await editor(page).getByRole('button', { name: 'More details', exact: true }).click();
-    const query = editor(page).getByRole('combobox', { name: 'Parent project', exact: true });
+    const query = editor(page).getByRole('combobox', { name: 'Project', exact: true });
     await expect(query).toHaveValue('Launch <img src=x> project · Recued');
     await query.fill('Other');
     f.release();

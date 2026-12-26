@@ -61,6 +61,16 @@ export interface FileAdapterInstance {
    *  adapter asked for it (`onRescanNeeded`). `complete` as for `walkErrors`.
    *  Absent on an adapter that never asks. */
   rescan?(): Promise<{ complete: boolean }>;
+  /** Every folder inside it now, an empty one too, as paths from its root with
+   *  `/`. Absent where only its files say which folders there are. */
+  folders?(): readonly string[];
+}
+
+/** What an adapter reads of one record. */
+export interface AdapterRecordStat extends FileRecordStat {
+  /** D-417 slice 2 — when the file last changed, as its disk keeps it (`ctime`). The modified date is whatever the
+   *  program that wrote the file chose. Given for a folder on this machine; no part of the `file-stat` op's answer. */
+  changed_at_ms?: number;
 }
 
 /** Mutation-capable adapter. Write / delete ingredients cast at
@@ -86,7 +96,7 @@ export interface FileMutationCapable extends FileAdapterInstance {
   /** Lightweight metadata read. Returns `{ exists: false }` when the
    *  record is absent — this is NOT an error. Other failure modes
    *  (permission denied, IO error) throw `FileAdapterError`. */
-  statRecord(path: string): Promise<FileRecordStat>;
+  statRecord(path: string): Promise<AdapterRecordStat>;
 }
 
 export const isMutationCapable = (

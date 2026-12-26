@@ -163,6 +163,15 @@ describe('D-225 — the review screen', () => {
     expect(html).not.toContain('data-action="connections-mcp-pack-save"');
   });
 
+  it('says why a local program takes a while to answer, and only of one (D-418)', () => {
+    const asking = (subtype: string) => {
+      const props = review({ loading: true, view: null });
+      return renderConnectionsPage({ ...props, connections: [{ kind: 'mcp', name: 'gh-mcp', display_name: 'GitHub', subtype }] });
+    };
+    expect(asking('stdio')).toContain('may have to download its program first');
+    expect(asking('sse')).toContain('Asking the server what it offers…</p>');
+  });
+
   it('offers no Install when the server genuinely publishes nothing', () => {
     // The paired case: an empty list from a HEALTHY probe is a real answer, and
     // there is nothing to install.

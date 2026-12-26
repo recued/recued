@@ -142,11 +142,12 @@ export type ConnectionAuthDescriptor =
  *  short and a subset typechecks. It is now DERIVED, with the descriptor union
  *  checked against it below — the same both-directions guard `CONNECTION_AUTH_TYPES`
  *  carries. D-322 excludes managed_oauth: packs declare vendor OAuth while the
- *  owner chooses its broker transport during enrollment. */
+ *  owner chooses its broker transport during enrollment. D-418 excludes env: a
+ *  pack's requirement is an address, and `env` is what a local program starts with. */
 export const CONNECTION_AUTH_DESCRIPTOR_TYPES =
   // D-322 — a pack declares vendor OAuth, never a particular broker transport.
-  CONNECTION_AUTH_TYPES.filter((type): type is Exclude<ConnectionAuthType, 'managed_oauth'> =>
-    type !== 'managed_oauth') satisfies readonly ConnectionAuthDescriptor['type'][];
+  CONNECTION_AUTH_TYPES.filter((type): type is Exclude<ConnectionAuthType, 'managed_oauth' | 'env'> =>
+    type !== 'managed_oauth' && type !== 'env') satisfies readonly ConnectionAuthDescriptor['type'][];
 
 /** Compile-time proof that no descriptor member is missing from the derived
  *  list — the reverse direction `satisfies` cannot express. */
@@ -498,6 +499,15 @@ const requirementAcceptsAuthType = (
     || (getVendorProvider(requirement.vendor)?.also_accepts_auth ?? []).includes(authType)
   );
 
+/** The hosts a requirement may be served from: that of its `api_base`, and for a vendor that keeps its test companies at a host of their own
+ *  (QuickBooks), both. Which of the two a connection is for, its owner chose on the form. ⛔ Before, the form offered “sandbox” and the pack
+ *  never offered what came of it. */
+const endpointHostsOf = (requirement: ConnectionRequirement): ReadonlySet<string> => {
+  const own = endpointHost(requirement.api_base), base = getVendorProvider(requirement.vendor)?.realm_base;
+  const both = base === undefined ? [] : [endpointHost(base.production), endpointHost(base.sandbox)];
+  return new Set((both.includes(own) ? both : [own]).filter((host): host is string => host !== null));
+};
+
 /** Find the existing `api` connections a pack's requirement could adopt: those
  *  whose endpoint HOST matches the descriptor's `api_base` (§3). Endpoint-keyed,
  *  NOT `config.vendor` — so a cross-slug candidate surfaces (a Microsoft app pack
@@ -515,8 +525,8 @@ export const findEndpointCandidates = (
   // the key — match on the plaintext `config.vendor` tag (`c.vendor`, flattened
   // onto the view) instead. Endpoint path unchanged: a non-per_org requirement
   // whose api_base is unparseable matches nothing (fail-safe to per-pack).
-  const target = requirement.per_org ? null : endpointHost(requirement.api_base);
-  if (!requirement.per_org && target === null) return [];
+  const targets = endpointHostsOf(requirement);
+  if (!requirement.per_org && targets.size === 0) return [];
   const out: EndpointCandidate[] = [];
   for (const c of connections) {
     if (c.kind !== 'api') continue;
@@ -528,7 +538,7 @@ export const findEndpointCandidates = (
     if (!requirementAcceptsAuthType(requirement, c.auth_type)) continue;
     const isMatch = requirement.per_org
       ? c.vendor === requirement.vendor
-      : endpointHost(c.base_url) === target;
+      : targets.has(endpointHost(c.base_url) ?? '');
     if (!isMatch) continue;
     out.push({
       name: c.name,

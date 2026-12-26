@@ -2,6 +2,7 @@ import { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-s
 import { mcpConnectionFetch, normalizeMcpConnectionTrust } from './mcp-connection-trust.js';
 import { mcpProbeHealthJson, readMcpToolObservation } from './mcp-tool-observation.js';
 import { buildMcpPackChangeReview, type McpPackChangeSources } from './mcp-pack-change-review.js';
+import { mcpUnreadReason } from './mcp-unread-reason.js';
 export { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
 import { resolveConnectionOAuthApp,assertConnectionOAuthAppCurrent } from './connection-saved-oauth-app.js';
 import type { OAuthAppConfigStore } from './oauth-app-config-store.js';
@@ -58,6 +59,7 @@ import {
   RpcError,
   connectionViewFromRow,
   connectionRowKey,
+  composeRealmBaseUrl,
   getVendorProvider,
   resolveVendorOAuthEndpoints,
   withSavedOAuthAppProvider,
@@ -70,9 +72,10 @@ import {
   describeHeaderAuthIssue,
   validateBodyFieldAuthEntries,
   describeBodyFieldAuthIssue,
+  validateEnvAuthEntries,
+  describeEnvAuthIssue,
   MESSAGE_MATCH_CONFIG_KEY,
   validateMessageMatchPatterns,
-  requestSignatureSecrets,
   applyRequestSignature,
   isConnectionSigningScheme,
   CONNECTION_SIGNING_SCHEMES,
@@ -91,6 +94,7 @@ import {
   MESSENGER_PRINCIPAL_CONFIG_KEY,
   NOTIFICATION_SUBTYPES as CONTRACT_NOTIFICATION_SUBTYPES,
   resolveBearerAccessToken,
+  MCP_PROGRAM_START_MS,
   MESSENGER_PROBE_TOKEN_PLACEHOLDER,
   vendorHasEngagement,
   effectiveConnectionHealth,
@@ -174,7 +178,10 @@ import {
   readMcpHttpEnvelope,
   refreshOAuth2,
   connectionApiAccessKey,
+  connectionAuthSecrets,
+  hideValues,
   resolveStdioMcpLaunchSpec,
+  withStdioLaunchSecrets,
 } from '@recued/ingredients';
 import type { StdioSpawn, WsConnect } from '@recued/ingredients';
 import {
@@ -232,7 +239,7 @@ export interface ConnectionRpcDeps {
   /** D-322 — the same broker service used by native API execution. */
   managedOAuth?: ManagedOAuthService;
   /** First-class collections may reference a saved managed API account. */
-  assertCollectionUnreferenced?: (name: string) => void;
+  assertCollectionUnreferenced?: (name: string, change?: 'remove' | 'replace') => void;
   store: ConnectionStoreSqlite;
   /** Owner-triggered, read-only API setup assistant. The caller supplies the
    *  configured-model invocation; the guide module owns request minimization,
@@ -264,6 +271,8 @@ export interface ConnectionRpcDeps {
    *  produces an honest `unknown` health rather than attempting a fake probe. */
   wsConnect?: WsConnect;
   spawnStdioMcp?: StdioSpawn;
+  /** How long a local program has to start and list its tools. Without it, the 10 seconds every check has. */
+  programStartMs?: number;
   /** D-136 P6 — cascade engine reference. When wired, the delete
    *  handler invokes `cascadeForConnectionDelete(kind, name, vendor)`
    *  AFTER the row is removed from the connection store so vendor-
@@ -1010,6 +1019,23 @@ const ensureSigningAuthKind = (
   );
 };
 
+/** D-418: `env` is handed to a program when Recued starts it, so only a local
+ *  program can use it. On any other connection the value would be saved and never
+ *  sent: a connection that looks signed in and isn't. Runs wherever
+ *  `ensureSigningAuthKind` does, for the reason given there. */
+const ensureProgramAuth = (
+  where: string,
+  kind: ConnectionKind,
+  subtype: string | undefined,
+  auth: ConnectionAuth | undefined,
+): void => {
+  if (auth?.type !== 'env' || (kind === 'mcp' && subtype === 'stdio')) return;
+  throw new RpcError(
+    'bad_request',
+    `${where}: auth.type 'env' is only valid on a local program (an mcp connection of subtype stdio)`,
+  );
+};
+
 const ensureAuth = (where: string, auth: unknown, allowSavedAppOrigin = false): ConnectionAuth => {
   if (!isRecord(auth) || typeof auth.type !== 'string') {
     throw new RpcError(
@@ -1074,6 +1100,17 @@ const ensureAuth = (where: string, auth: unknown, allowSavedAppOrigin = false): 
         throw new RpcError(
           'bad_request',
           `${where}: auth.fields ${describeBodyFieldAuthIssue(res.issue)}`,
+        );
+      }
+      break;
+    }
+    // The same note as `body_field` above: nothing makes the compiler ask for this.
+    case 'env': {
+      const res = validateEnvAuthEntries((auth as Record<string, unknown>).variables);
+      if (!res.ok) {
+        throw new RpcError(
+          'bad_request',
+          `${where}: auth.variables ${describeEnvAuthIssue(res.issue)}`,
         );
       }
       break;
@@ -1313,6 +1350,9 @@ export const handleConnectionList = async (
             const { authorization_receipt: ignored, ...references } = auth; void ignored;
             view.managed_oauth = references;
           }
+          // D-418: what the program is given, by name. The owner can't see a
+          // saved value, and needs the name to replace one.
+          if (auth.type === 'env') view.env_names = auth.variables.map(({ env_name }) => env_name);
         } catch {
           // Keep a corrupt/legacy row visible. Omitting auth_type makes pack
           // reuse matching fail closed instead of guessing from the endpoint.
@@ -1727,6 +1767,22 @@ const assertEmailMailbox = (deps: ConnectionRpcDeps, kind: ConnectionKind, subty
     'Approval and notification email requires a receiving mailbox with provider Sent access. Choose another account.', 409);
 };
 
+const ensureIfNameTaken = (value: unknown): 'refuse' | 'replace' | undefined => {
+  if (value === undefined || value === 'refuse' || value === 'replace') return value;
+  throw new RpcError('bad_request', "collection.connection.enroll: if_name_taken must be 'refuse' or 'replace'");
+};
+
+const assertNameIsFree = (deps: ConnectionRpcDeps, kind: ConnectionKind, name: string): void => {
+  if (deps.store.get(kind, name) === null) return;
+  throw new RpcError(
+    'conflict',
+    `You already have a connection named “${name}”. Choose another name.`,
+    409,
+    'collection.connection.enroll',
+    { name_taken: true },
+  );
+};
+
 export const handleConnectionEnroll = async (
   deps: ConnectionRpcDeps,
   args: {
@@ -1745,6 +1801,7 @@ export const handleConnectionEnroll = async (
      *  Omitted on a non-oauth enroll or a programmatic token-refresh
      *  re-enroll → the existing set is preserved. */
     granted_scopes?: string[];
+    if_name_taken?: 'refuse' | 'replace';
   },
 ): Promise<{
   connection: ConnectionView;
@@ -1768,7 +1825,12 @@ export const handleConnectionEnroll = async (
       'collection.connection.enroll: display_name is required',
     );
   }
-  const existing = deps.store.get(kind, name);
+  const ifNameTaken = ensureIfNameTaken(a.if_name_taken);
+  // Before the service is called: that can renew the sign-in, and the form would be left with a used one.
+  if (ifNameTaken === 'refuse') assertNameIsFree(deps, kind, name);
+  const saved = deps.store.get(kind, name);
+  // The connection this save updates keeps what the save leaves out. One it replaces keeps nothing.
+  const existing = ifNameTaken === 'replace' ? null : saved;
   const requestedConfig = ensureConfig('collection.connection.enroll', a.config);
   const previousConfig = existing ? parseStoredConfig(existing.config_json) : undefined;
   const messengerConfig = normalizeMessengerIngressConfig(
@@ -1791,8 +1853,14 @@ export const handleConnectionEnroll = async (
   }
   if (auth.type === 'oauth2_refresh' && auth.native_credential_id !== undefined) throw new RpcError('bad_request', 'Native credential families are assigned by Recued.');
   ensureSigningAuthKind('collection.connection.enroll', kind, auth);
+  ensureProgramAuth('collection.connection.enroll', kind, subtype, auth);
   ensureMessengerAuthDeliverable('collection.connection.enroll', subtype, auth);
   ensureMessengerIngressCredentials('collection.connection.enroll', subtype, config, auth);
+  // Mail and Calendar accounts hold on to the exact sign-in they were set up with, so
+  // another one in its place stops them. A broker checks its own authorization below.
+  if (saved !== null && kind === 'api' && auth.type !== 'managed_oauth') {
+    deps.assertCollectionUnreferenced?.(name, 'replace');
+  }
   if (Object.prototype.hasOwnProperty.call(
     requestedConfig,
     MESSENGER_INGRESS_MODE_CONFIG_KEY,
@@ -1861,6 +1929,9 @@ export const handleConnectionEnroll = async (
     { kind, name },
     deps.getEncryptionKey,
   );
+  // Again: another save may have taken the name while this one waited. No await may
+  // separate this from the write, and it comes before an authorization is used up.
+  if (ifNameTaken === 'refuse') assertNameIsFree(deps, kind, name);
   // Verify and consume only after encryption settles. No await may separate this
   // profile/connection revision check from the synchronous storage write.
   if (effectiveAuth.type === 'managed_oauth') {
@@ -1909,18 +1980,20 @@ export const handleConnectionEnroll = async (
   // "enrolled — pack pending" instead of implying a finished chain.
   //
   // ⚠ THIS ADDS A PROBE TO THE ENROLL'S LATENCY — bounded at `probeTimeoutMs`
-  // (10s), so an unreachable endpoint costs up to that before the response
-  // lands. Accepted rather than fire-and-forget: a mint nobody waits for has no
+  // (10s; `MCP_PROGRAM_START_MS` for a local program), so an unreachable
+  // endpoint costs up to that before the response lands, and the response says
+  // what the probe found, so that nobody has to wait for a second one.
+  // Accepted rather than fire-and-forget: a mint nobody waits for has no
   // witness, and the whole point of returning `generated_pack` is that the owner
   // learns at Save time whether their pack exists. The retry sweep is what makes
   // the slow case merely slow instead of lost.
-  const generated_pack = kind === 'mcp'
-    ? await firstMintGeneratedPack(deps, { kind, name })
-    : undefined;
+  if (kind !== 'mcp') return { connection: connectionViewFromRow(row), probe };
+  const generated_pack = await firstMintGeneratedPack(deps, { kind, name });
+  const checked = deps.store.get(kind, name)?.health_json;
   return {
     connection: connectionViewFromRow(row),
-    probe,
-    ...(generated_pack !== undefined ? { generated_pack } : {}),
+    probe: checked === undefined ? probe : JSON.parse(checked) as ConnectionHealth,
+    generated_pack,
   };
 };
 
@@ -2012,6 +2085,7 @@ export const handleConnectionUpdate = async (
       ? ensureAuth('collection.connection.update', patch.auth, internal.allowCredentialCandidate === true && internal.managedSwitchCandidate === true)
       : undefined;
   ensureSigningAuthKind('collection.connection.update', kind, auth);
+  ensureProgramAuth('collection.connection.update', kind, existing.subtype, auth);
   // The same gate on the patch path — otherwise a row enrolls as `bearer` and is
   // then patched to an undeliverable shape through the back door, landing in
   // exactly the green-ready-and-mute state the enroll gate exists to prevent.
@@ -2633,6 +2707,10 @@ const probeConnection = async (
       // of these should get nothing rather than a partial application.
       case 'body_field':
         return;
+      // D-418: handed to the program when it starts (`probeMcp`'s stdio branch),
+      // so no request this function builds carries it.
+      case 'env':
+        return;
       // ⛔ Same `never` guard, same reason, as the redaction switch below: this
       // one has no default either, and a member that falls through here applies
       // NO credential — so the probe would call the endpoint unauthenticated
@@ -2653,117 +2731,11 @@ const probeConnection = async (
    *  bearer token or a basic password quoted by a failing target went straight
    *  into durable storage. `auth` is a parameter now rather than a closure
    *  capture, which is what let it move. */
-    const redactProbeSecrets = (
+  const redactProbeSecrets = (
     auth: ConnectionAuth,
     message: string,
     extraSecrets: readonly string[] = [],
-  ): string => {
-    const authRecord = auth as unknown as Record<string, unknown>;
-    const secrets = [...extraSecrets];
-    const add = (value: unknown): void => {
-      if (typeof value === 'string' && value.length > 0) secrets.push(value);
-    };
-    switch (auth.type) {
-      case 'managed_oauth':
-        add(auth.authorization_receipt);
-        break;
-      case 'bearer':
-        add(authRecord.token);
-        break;
-      case 'basic': {
-        add(authRecord.username);
-        add(authRecord.password);
-        if (typeof authRecord.username === 'string' && typeof authRecord.password === 'string') {
-          add(btoa(`${authRecord.username}:${authRecord.password}`));
-        }
-        break;
-      }
-      case 'header':
-        if (Array.isArray(authRecord.headers)) {
-          for (const entry of authRecord.headers) {
-            if (entry && typeof entry === 'object') {
-              add((entry as Record<string, unknown>).value);
-            }
-          }
-        }
-        break;
-      case 'query':
-        add(authRecord.value);
-        break;
-      case 'oauth2_refresh':
-      case 'oauth2_client_credentials':
-        add(authRecord.current_access_token);
-        break;
-      // D-218 — ⛔ **the site that would have leaked.** This switch has no
-      // `default`, so a new auth type falls through collecting NOTHING and
-      // its credentials go unredacted into probe output. For this type that
-      // means the APP PASSWORD — a reusable account credential, not a
-      // short-lived token. Nothing in the compiler says so; the widened union
-      // produced no error here at all.
-      //
-      // ⚠ All three are added, not just the access token: the refresh JWT is
-      // a live credential in its own right, and the app password is the one
-      // that survives revoking everything else.
-      case 'atproto_session':
-        add(authRecord.app_password);
-        add(authRecord.current_access_token);
-        add(authRecord.refresh_token);
-        break;
-      // ⛔ The signing secret, and the api key beside it. The secret NEVER goes
-      // on the wire in any scheme — it only keys a MAC — so it cannot leak by
-      // being sent. It leaks by being ECHOED, which is what this function
-      // exists to stop. Delegated to `requestSignatureSecrets` so the list
-      // lives next to the shape it describes rather than here.
-      case 'request_signature':
-        for (const secret of requestSignatureSecrets(auth)) add(secret);
-        break;
-      // ⚠ EVERY entry's value, and only the values. A `body_field` record's
-      // field NAMES are vendor vocabulary (`access_token`), not secrets —
-      // redacting them would blank ordinary words out of an error message and
-      // make it unreadable, while the values are durable vendor credentials
-      // (Plaid's per-Item access token is the motivating one) that a failing
-      // target may echo straight back in its own error body.
-      case 'body_field':
-        if (Array.isArray(authRecord.fields)) {
-          for (const entry of authRecord.fields) {
-            if (entry && typeof entry === 'object') {
-              add((entry as Record<string, unknown>).value);
-            }
-          }
-        }
-        break;
-      case 'none':
-        break;
-      // ⛔⛔ THE GUARD THIS SWITCH DID NOT HAVE, AND THE REASON IT NOW DOES.
-      // D-218 recorded this site as "the one that would have leaked": no
-      // `default`, no exhaustiveness check, so a widened `ConnectionAuth` fell
-      // through collecting NOTHING and that member's credentials went
-      // unredacted into probe output. The compiler said nothing then, and it
-      // said nothing about `request_signature` either — every other site this
-      // change broke was caught by a missing return or a `Record` key, and
-      // this one was not. `never` makes the next member a compile error here
-      // instead of a silent leak.
-      default: {
-        const unreachable: never = auth;
-        void unreachable;
-        break;
-      }
-    }
-    const renderings = new Set<string>();
-    for (const secret of secrets) {
-      renderings.add(secret);
-      try { renderings.add(encodeURI(secret)); } catch { /* malformed surrogate */ }
-      try { renderings.add(encodeURIComponent(secret)); } catch { /* malformed surrogate */ }
-      try {
-        renderings.add(new URLSearchParams({ value: secret }).toString().slice('value='.length));
-      } catch { /* defensive — URLSearchParams accepts strings */ }
-    }
-    let redacted = message;
-    for (const rendering of renderings) {
-      if (rendering !== '') redacted = redacted.split(rendering).join('***');
-    }
-    return redacted;
-  };
+  ): string => hideValues(message, [...extraSecrets, ...connectionAuthSecrets(auth)]);
 
   const classifyHttpReachability = (status: number): ConnectionHealth => {
     // API probe table: 2xx/3xx => ok; 401/403 => auth_failed; any
@@ -2922,7 +2894,7 @@ const probeConnection = async (
       && MCP_SUBTYPES.has(existing.subtype)
       ? existing.subtype
       : config.transport;
-    const deadline = Date.now() + probeTimeoutMs;
+    const deadline = Date.now() + (transport === 'stdio' ? deps.programStartMs ?? probeTimeoutMs : probeTimeoutMs);
     const remainingProbeMs = (): number => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('probe_timeout');
@@ -2957,7 +2929,7 @@ const probeConnection = async (
       }
       const launch = resolveStdioMcpLaunchSpec(config);
       if (!launch.ok) return healthOf('unknown', `stdio_${launch.code}`);
-      const { spec } = launch;
+      const spec = withStdioLaunchSecrets(launch.spec, auth);
       try {
         return streamHealth(await probeMcpStreamTools(
           (signal) => spawnStdioMcp(spec, { signal }),
@@ -2965,10 +2937,7 @@ const probeConnection = async (
           stop,
         ));
       } catch (err) {
-        return streamFailure(
-          err,
-          spec.env === undefined ? [] : Object.values(spec.env),
-        );
+        return streamFailure(err, spec.secrets);
       }
     }
 
@@ -3867,17 +3836,17 @@ const probeMintableDescriptors = async (
   connection: { name: string; kind: ConnectionKind },
 ): Promise<{ descriptors: McpToolDescriptor[]; dropped: McpToolDescriptor[] }> => {
   const { health, descriptors } = await handleConnectionProbe(deps, connection);
+  const row = deps.store.get(connection.kind, connection.name);
   if (health.status !== 'ok' || descriptors === undefined) {
     // ⛔ Fail rather than offer an empty list. A probe that did not succeed tells
     // us nothing about the server's tools, and zero rows would read as "this
     // server has no tools" — which an owner could Save believing they reviewed it.
-    throw new RpcError(
-      'unavailable',
-      `${method}: probe did not return a tool list `
-        + `(status '${health.status}'${health.last_error ? `: ${health.last_error}` : ''})`,
-    );
+    const { command } = (row === null ? {} : connectionViewFromRow(row)) as { command?: string };
+    const why = health.status === 'unknown' ? `It could not be checked${health.last_error ? ` (${health.last_error})` : ''}.`
+      : mcpUnreadReason(health.last_error ?? '', command, deps.programStartMs ?? 10_000);
+    throw new RpcError('unavailable', `Recued could not read this server's tools. ${why}`, undefined, method);
   }
-  const { kept, dropped } = mintableMcpDescriptors(deps, deps.store.get(connection.kind, connection.name), descriptors);
+  const { kept, dropped } = mintableMcpDescriptors(deps, row, descriptors);
   return { descriptors: kept, dropped };
 };
 
@@ -3983,9 +3952,8 @@ export const firstMintGeneratedPack = async (
   }
 
   try {
-    // ⚠ NOT AN RPC NAME — the label rides into the failure text, and this path
-    // has no rpc of its own. Naming a method that does not exist would send the
-    // next reader looking for a handler.
+    // ⚠ NOT AN RPC NAME: this path has no rpc of its own, and naming a method
+    // that does not exist would send the next reader looking for a handler.
     const { descriptors, dropped } = await probeMintableDescriptors(
       deps,
       'generated-pack auto-mint',
@@ -4343,6 +4311,11 @@ const credentialCandidateFromOwnerInput = (auth: ConnectionAuth): ConnectionAuth
         type: 'body_field',
         fields: auth.fields.map(({ field_name, value }) => ({ field_name, value })),
       };
+    case 'env':
+      return {
+        type: 'env',
+        variables: auth.variables.map(({ env_name, value }) => ({ env_name, value })),
+      };
   }
 };
 
@@ -4383,6 +4356,10 @@ const invalidCredentialControlFor = (auth: ConnectionAuth): ConnectionAuth | nul
      *  entirely. `probeApi` reports `unknown` for this type for the same
      *  reason; the credential is proven by the first operation that sends it. */
     case 'body_field':
+    /** Nor for a local program: most start and list their tools without looking at
+     *  the key, so a wrong one would pass here too, and no key could ever be
+     *  replaced. */
+    case 'env':
     case 'none':
     case 'oauth2_refresh':
     case 'oauth2_client_credentials':
@@ -4726,6 +4703,18 @@ export const handleConnectionRotateCredentials = async (
   if (auth.type === 'oauth2_refresh' && auth.required_scopes === undefined) {
     const previous = await decodeAuthFromStorage(existing.auth_ciphertext, { kind, name }, deps.getEncryptionKey);
     if (previous.type === 'oauth2_refresh' && previous.required_scopes !== undefined) auth = { ...auth, required_scopes: [...previous.required_scopes] };
+  }
+  // D-418: a program can hold several values, and none of them can be read back. So
+  // the owner enters the ones that change, and the rest stay.
+  if (auth.type === 'env') {
+    const previous = await decodeAuthFromStorage(existing.auth_ciphertext, { kind, name }, deps.getEncryptionKey);
+    if (previous.type === 'env') {
+      const entered = new Map(auth.variables.map((variable) => [variable.env_name, variable]));
+      auth = ensureAuth(method, { type: 'env', variables: [
+        ...previous.variables.map((variable) => entered.get(variable.env_name) ?? variable),
+        ...auth.variables.filter(({ env_name }) => !previous.variables.some((kept) => kept.env_name === env_name)),
+      ] });
+    }
   }
   let candidateConfig = a.patch.config;
   if (a.match_patterns !== undefined) {
@@ -5276,6 +5265,8 @@ export const handleConnectionCompleteVendorOAuth = async (
      *  drove itself — there is no flow record to hold one. Forwarded only to
      *  a registered vendor that uses PKCE; any other never got a challenge. */
     code_verifier?: string;
+    /** The company the owner chose, for a vendor whose address is made of it (QuickBooks). */
+    realm_id?: string;
   },
 ): Promise<{ refresh_token: string; granted_scopes: string[]; instance_url?: string }> => {
   const a = ensureRecordArgs('collection.connection.completeVendorOAuth', args);
@@ -5388,6 +5379,12 @@ export const handleConnectionCompleteVendorOAuth = async (
       `collection.connection.completeVendorOAuth: vendor '${a.vendor}' requires client_secret`,
     );
   }
+  // QuickBooks' address has the company in it. Without one the form keeps its placeholder, and every call goes to no company at all. Asked
+  // before the exchange: a code works once.
+  const company = composeRealmBaseUrl(provider, typeof a.realm_id === 'string' ? a.realm_id.trim() : '', a.sandbox === true);
+  if (provider.realm_base !== undefined && company === null) {
+    throw new RpcError('bad_request', `collection.connection.completeVendorOAuth: ${provider.display_name} did not say which company you chose. Authorize again.`);
+  }
 
   try {
     const result = await completeVendorOAuth({
@@ -5405,7 +5402,7 @@ export const handleConnectionCompleteVendorOAuth = async (
     });
     assertConnectionOAuthAppCurrent({ store: deps.oauthAppConfig,issuer: a.oauth_app_issuer, app_id: a.oauth_app_id,
       client_id: app.client_id,...resolveVendorOAuthEndpoints(provider,{ sandbox: a.sandbox === true }) },app);
-    return result;
+    return result.instance_url === undefined && company !== null ? { ...result, instance_url: company } : result;
   } catch (e) {
     if (e instanceof VendorOAuthError) {
       throw new RpcError(
@@ -6038,9 +6035,11 @@ type ConnectionMethods =
   | 'collection.connection.mcpPackStatus';
 
 export const makeConnectionHandlers = (
-  deps: ConnectionRpcDeps | undefined,
+  given: ConnectionRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, ConnectionMethods, WsClient> | undefined => {
-  if (!deps) return undefined;
+  if (!given) return undefined;
+  // The owner waits for these. The sweeps in the background call the same functions without it.
+  const deps: ConnectionRpcDeps = { programStartMs: MCP_PROGRAM_START_MS, ...given };
   // One owner-triggered guide at a time per server handler set. The webclient
   // already prevents duplicate clicks in one tab; this closes the cross-tab /
   // direct-paired-client cost race around a slow model call.

@@ -235,12 +235,31 @@ describe('D-182 §7.2 gateway — cli reachability is ENFORCED (the authoritativ
     expect(reachCalls[0]?.principal).toBe('user_self');
   });
 
-  it('a contract-free reactive system fire does not inherit owner cli reachability', async () => {
+  // D-417 Q7 (the owner, 2026-12-22: "yes"): as a schedule does.
+  const AUTOMATIONS = [
+    ['an event trigger', { event_kind: 'data.file.received.file.created', trigger_id: 'trg_1' }],
+    ['a timer', { event_kind: 'auto_run_tick', dish_id: 'dsh_1' }],
+  ] as const;
+  it.each(AUTOMATIONS)('%s the owner switched on reads their own switch: on, it runs; a write still asks', async (_what, started) => {
+    const execution_source = { channel: 'reactive' as const, actor: 'system' as const, source_recipe: 'r1', ...started };
+    const on = makeCtx({ execution_source, reachability: (principal) => principal === 'user_self' });
+    await expect(dispatchCli(on.ctx)).resolves.toBe(CLI_RESULT);
+    expect(on.reachCalls).toEqual([{ principal: 'user_self', ingredient_id: SLUG, operation_id: 'x' }]);
+
+    const write = makeCtx({ execution_source, reachability: (principal) => principal === 'user_self' });
+    await expect(dispatchCli(write.ctx, 'write')).rejects.toThrow(/requires approval/);
+
+    const off = makeCtx({ execution_source, reachability: () => false });
+    await expect(dispatchCli(off.ctx)).rejects.toThrow(/cli_reachability_disabled/);
+    expect(off.auditCalls[0]).toMatchObject({ outcome: 'failed', failure_mode: 'cli_reachability_disabled' });
+  });
+
+  it('a contract-free reactive system fire no automation started does not inherit owner cli reachability', async () => {
     const { ctx, reachCalls } = makeCtx({
       execution_source: {
         channel: 'reactive',
         actor: 'system',
-        event_kind: 'auto_run_tick',
+        event_kind: 'workflow_replay',
         source_recipe: 'r1',
       },
       reachability: (principal) => principal !== null,
@@ -355,12 +374,15 @@ describe('a refused cli op says in words what happened, and reads as a refusal',
     expect((err as { program_switch?: unknown }).program_switch).toEqual({ ingredient_id: SLUG, operation_id: 'x' });
   });
 
-  it('tells an owner schedule the same: it reads the owner’s switch', async () => {
-    const { ctx } = makeCtx({
-      execution_source: { channel: 'schedule', actor: 'system', cron: '0 9 * * *', source_recipe: 'r1' },
-      reachability: () => false,
-    });
-    expect((await refusal(ctx)).message).toBe(OWNER_SWITCH);
+  it.each([
+    ['a schedule', { channel: 'schedule', actor: 'system', cron: '0 9 * * *', source_recipe: 'r1' }],
+    ['an event trigger', { channel: 'reactive', actor: 'system', event_kind: 'data.file.received.file.created', source_recipe: 'r1', trigger_id: 'trg_1' }],
+    ['a timer', { channel: 'reactive', actor: 'system', event_kind: 'auto_run_tick', source_recipe: 'r1', dish_id: 'dsh_1' }],
+  ] as const)('tells %s of the owner’s the same: it reads the owner’s switch, and carries it', async (_what, execution_source) => {
+    const { ctx } = makeCtx({ execution_source, reachability: () => false });
+    const err = await refusal(ctx);
+    expect(err.message).toBe(OWNER_SWITCH);
+    expect((err as { program_switch?: unknown }).program_switch).toEqual({ ingredient_id: SLUG, operation_id: 'x' });
   });
 
   // D-346 follow-up (2026-11-08) — any contract but the owner's reads only that it is not
@@ -378,17 +400,17 @@ describe('a refused cli op says in words what happened, and reads as a refusal',
   });
 
   it('points a run that can never reach a program at who can, not at a switch', async () => {
-    // A reactive fire resolves no principal, and the server's resolver admits no
-    // null principal, so no switch would let it through.
+    // A reactive run no automation started resolves no principal, and the server's
+    // resolver admits no null principal, so no switch would let it through.
     const { ctx, reachCalls } = makeCtx({
       execution_source: {
-        channel: 'reactive', actor: 'system', event_kind: 'auto_run_tick', source_recipe: 'r1',
+        channel: 'reactive', actor: 'system', event_kind: 'workflow_replay', source_recipe: 'r1',
       },
       reachability: (principal) => principal !== null,
     });
     const err = await refusal(ctx);
     expect(err.message).toBe(
-      "'pub/cat.x' runs a program on your server, which only your own runs, your schedules and "
+      "'pub/cat.x' runs a program on your server, which only your own runs, automations you switched on and "
       + 'contracts you allow can do, so it did not run. (cli_reachability_disabled)',
     );
     expect(reachCalls[0]?.principal).toBeNull();

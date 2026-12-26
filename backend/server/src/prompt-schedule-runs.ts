@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
-import { RpcError, type ChatPlanRecord, type ChatQueuedTurnStatus, type PromptSchedule,
+import { RpcError, type ChatPlanRecord, type PromptSchedule,
   type PromptScheduleRun, type PromptScheduleRunsPage } from '@recued/contracts';
-import { readPromptScheduleOutcome } from './prompt-schedule-outcome.js';
+import { readPromptRunOutcome } from './prompt-schedule-outcome.js';
 
 type Occurrence = { history_position: number; occurrence_id: string; session_id: string; revision: number;
   due_at: number; payload: string; turn_id: string | null; queued_at: number | null };
@@ -51,19 +51,9 @@ export const createPromptScheduleRuns = (deps: {
       if (!snapshot || typeof snapshot !== 'object' || snapshot.schedule_id !== saved.schedule_id || snapshot.session_id !== saved.session_id || snapshot.revision !== occurrence.revision
         || typeof snapshot.time_zone !== 'string') throw Error('This saved run could not be read.');
       try { new Intl.DateTimeFormat('en', { timeZone: snapshot.time_zone }).format(0); } catch { throw Error('This saved run has an invalid timezone.'); }
-      let outcome: PromptScheduleRun['outcome'] = { status: 'needs_attention', reason: 'outcome_unknown' };
-      if (occurrence.turn_id) {
-        const latest = db.prepare(`SELECT q.turn_id,q.status FROM chat_turn_queue q WHERE q.session_id=@session_id AND
-          (q.turn_id=@origin OR q.turn_id IN (SELECT COALESCE(h.into_turn_id,h.turn_id) FROM chat_held_result_turns h
-            WHERE h.session_id=@session_id AND h.origin_turn_id=@origin))
-          ORDER BY CASE WHEN q.status IN ('queued','running','cancelling') THEN 1 ELSE 0 END DESC,q.position DESC LIMIT 1`)
-          .get({ session_id: saved.session_id, origin: occurrence.turn_id }) as { turn_id: string; status: ChatQueuedTurnStatus } | undefined;
-        const read = await readPromptScheduleOutcome(db, { ...saved, last_turn_id: latest?.turn_id ?? occurrence.turn_id,
-          last_status: latest?.status ?? 'interrupted' }, deps.readPlans, occurrence.turn_id);
-        outcome = read.pending_approvals ? { status: 'needs_approval', plan_id: read.pending_approvals.plan_id,
-          ...(read.pending_approvals.message_id ? { message_id: read.pending_approvals.message_id } : {}) }
-          : read.pending_work ?? read.last_outcome ?? outcome;
-      }
+      const outcome: PromptScheduleRun['outcome'] = occurrence.turn_id
+        ? (await readPromptRunOutcome(db, saved, occurrence.turn_id, deps.readPlans)).outcome
+        : { status: 'needs_attention', reason: 'outcome_unknown' };
       runs.push({ occurrence_id: occurrence.occurrence_id, turn_id: occurrence.turn_id, revision: occurrence.revision,
         trigger: occurrence.occurrence_id.startsWith(saved.schedule_id + ':manual:') ? 'manual' : 'scheduled',
         due_at: occurrence.due_at, queued_at: occurrence.queued_at, time_zone: snapshot.time_zone, outcome });

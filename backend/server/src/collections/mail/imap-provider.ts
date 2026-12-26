@@ -106,7 +106,10 @@ import {
 } from './provider.js';
 import type { OAuthAccountStore } from './oauth.js';
 import { settleWithin, STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
+import { createRecentErrors } from '../recent-errors.js';
 import { CollectionStoppedError, throwIfStopped } from '../stop-signal.js';
+import { emailShownText } from '../../shown-text/shown-text.js';
+import { withoutWithheld } from './withheld-text.js';
 
 // ────────────────────────────────────────────────────────────────
 // Narrow client interface — exactly the imapflow surface we use.
@@ -231,6 +234,8 @@ export interface ImapProviderConfig {
   username: string;
   password: string;
   folders: string[];
+  /** Also read the folder the server marks as Sent, whatever its name (`findSentFolder`), looked up at each connect. */
+  sent_mail?: boolean;
   /** Idle restart cadence. imapflow default is 28 minutes; exposed so
    *  tests can shorten it without patching internals. */
   maxIdleTime?: number;
@@ -386,34 +391,22 @@ const stripAngleBrackets = (id: string): string => {
   return id;
 };
 
-const deriveThreadId = (parsed: ParsedMail): string => {
+/** The thread a message is in, by its own headers. One reading for a message that lands and for one just sent, so an
+ *  answer lands in the thread the send named. */
+const threadIdOf = (headers: {
+  readonly references?: string | readonly string[]; readonly in_reply_to?: string; readonly message_id?: string;
+}): string => {
   // Classic RFC-5322 thread reconstruction: root of the References
   // chain if present, else In-Reply-To, else the Message-ID itself.
   // Strip angle brackets so IMAP thread_ids match the bare-id shape
   // Gmail's threadId + Graph's conversationId expose.
-  if (Array.isArray(parsed.references) && parsed.references.length > 0) {
-    return stripAngleBrackets(parsed.references[0]);
-  }
-  if (typeof parsed.references === 'string' && parsed.references) {
-    return stripAngleBrackets(parsed.references);
-  }
-  if (parsed.inReplyTo) return stripAngleBrackets(parsed.inReplyTo);
-  if (parsed.messageId) return stripAngleBrackets(parsed.messageId);
-  return '';
+  const { references } = headers;
+  const root = typeof references === 'string' ? references : references?.[0];
+  return stripAngleBrackets(root || headers.in_reply_to || headers.message_id || '');
 };
 
-const bodyTextFor = (parsed: ParsedMail): string => {
-  if (parsed.text && parsed.text.length > 0) return parsed.text;
-  // Don't drag in html-to-text transitively — mailparser already
-  // populates `textAsHtml`, but that's HTML with formatting. For the
-  // FTS-indexed body we want plain text; strip tags with a cheap
-  // fallback. Users with HTML-only messages still get searchable
-  // content.
-  // A tag ends before the next `<`: `[^>]` retried from every `<` of a broken
-  // email to its end: 500 KB of them took nine seconds.
-  if (parsed.html) return String(parsed.html).replace(/<[^<>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  return '';
-};
+const deriveThreadId = (parsed: ParsedMail): string =>
+  threadIdOf({ references: parsed.references, in_reply_to: parsed.inReplyTo, message_id: parsed.messageId });
 
 const hasAttachments = (parsed: ParsedMail): boolean =>
   Array.isArray(parsed.attachments)
@@ -525,7 +518,7 @@ export const canonicalizeImap = async (
     internalDate: Date | string | undefined;
   },
 ): Promise<CanonicalMessage> => {
-  const parsed = await simpleParser(source);
+  const parsed = await simpleParser(source, { skipHtmlToText: true });
   const isReport = isDeliveryReportHeader(parsed.headerLines.map(header => [header.key, header.line.slice(header.line.indexOf(':') + 1)] as const));
   const deliveryReport = isReport ? await parseDeliveryReport(source) : undefined;
   const attachments = parsedAttachmentParts(parsed);
@@ -572,7 +565,7 @@ export const canonicalizeImap = async (
     has_attachments: hasAttachments(parsed) || attachments.length > 0,
     received_at: Number.isFinite(receivedAt) ? receivedAt : Date.now(),
     ...(Number.isFinite(providerReceivedAt) ? { provider_received_at: providerReceivedAt } : {}),
-    body_text: bodyTextFor(parsed),
+    body_text: emailShownText(parsed),
     body_html: typeof parsed.html === 'string' ? parsed.html : undefined,
     ...(attachments.length > 0 ? { attachments } : {}),
   };
@@ -707,7 +700,7 @@ export const createImapProvider = (
   let syncOptions: ProviderSyncOptions | undefined;
   let connected = false;
   let lastSuccessfulSyncAt = 0;
-  let errorCount24h = 0;
+  const errors = createRecentErrors(nowOf);
   let pendingQueueSize = 0;
   let stopped = false;
   /** Aborted by `close()`, armed again by `connect()`; each folder's state
@@ -750,7 +743,7 @@ export const createImapProvider = (
   };
 
   const markError = (msg: string, err: unknown): void => {
-    errorCount24h++;
+    errors.add();
     opts.log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
   };
 
@@ -840,6 +833,16 @@ export const createImapProvider = (
         err: err instanceof Error ? err.message : String(err),
       });
       return 'unknown';
+    }
+  };
+
+  /** The folder the server marks as Sent. A server that will not list its folders stays online without it. */
+  const sentFolderOf = async (client: ImapClient): Promise<string | null> => {
+    try {
+      return await findSentFolder(client);
+    } catch (err) {
+      opts.log?.('warn', 'imap LIST failed while looking for the Sent folder', { err: err instanceof Error ? err.message : String(err) });
+      return null;
     }
   };
 
@@ -1939,8 +1942,9 @@ export const createImapProvider = (
     const append = await appendToSentBestEffort(rfc822);
     const warnings: NonNullable<SentMessageMeta['warnings']> = [];
     if (!append.ok) {
-      markError('imap APPEND to Sent failed (non-fatal)', append.reason);
-      warnings.push({ code: 'MAIL_SEND_APPEND_FAILED', message: append.reason });
+      const message = withoutWithheld(append.reason, boundary?.withhold);
+      markError('imap APPEND to Sent failed (non-fatal)', message);
+      warnings.push({ code: 'MAIL_SEND_APPEND_FAILED', message });
     }
 
     lastSuccessfulSyncAt = nowOf();
@@ -1951,9 +1955,9 @@ export const createImapProvider = (
       source_id: messageId,
       message_id: messageId,
       sent_at: sentAt,
-      // SMTP doesn't expose a thread-id concept; recipes thread by
-      // walking In-Reply-To / References on the warehouse-side
-      // canonicalization.
+      // SMTP has no thread id; the message's own headers name the thread, as they will when an answer to it lands. An
+      // account that reads only its inbox never sees its own sent copy, so this is the one place it is learned.
+      thread_id: threadIdOf({ references: msg.references, in_reply_to: msg.in_reply_to, message_id: messageId }),
     };
     if (warnings.length > 0) meta.warnings = warnings;
     return meta;
@@ -2864,6 +2868,12 @@ export const createImapProvider = (
     fetchMessage: fetchMessageImpl,
     openMessageReader: openMessageReaderImpl,
 
+    get sentMail() {
+      if (!connected) return undefined;
+      return [...folders.values()].some((state) => state.direction === 'outbound') ? 'on' as const
+        : opts.config().sent_mail === true ? 'not_found' as const : 'off' as const;
+    },
+
     async connect() {
       if (connected) return;
       // `sync.stop()` closes transport state while the vault is sealed, and
@@ -2876,8 +2886,10 @@ export const createImapProvider = (
       downFolders.clear();
       const cfg = opts.config();
       const opened = new Map<string, FolderState>();
+      const names = [...cfg.folders];
+      let sentFolder: string | null = null; let sentAsked = cfg.sent_mail !== true;
       try {
-        for (const folder of cfg.folders) {
+        for (const folder of names) {
           throwIfStopped(signal);
           const client = makeClient(folder);
           // Reachable by `close()` until every folder has opened (`connecting`).
@@ -2887,6 +2899,12 @@ export const createImapProvider = (
           try {
             await client.connect();
             throwIfStopped(signal);
+            if (!sentAsked) {
+              // Once, on the first connection; opened after the others, as one of them.
+              sentAsked = true; sentFolder = await sentFolderOf(client);
+              throwIfStopped(signal);
+              if (sentFolder !== null && !names.includes(sentFolder)) names.push(sentFolder); else sentFolder = null;
+            }
             direction = await resolveFolderDirection(client, folder);
             throwIfStopped(signal);
             box = await client.mailboxOpen(folder);
@@ -2894,6 +2912,11 @@ export const createImapProvider = (
           } catch (err) {
             connecting.delete(client);
             try { client.close(); } catch { /* failed transport containment */ }
+            // The owner did not name this one: a server that refuses it (NO) does not take their mailbox offline.
+            if (folder === sentFolder && (err as { responseStatus?: unknown }).responseStatus === 'NO') {
+              opts.log?.('warn', 'imap: the Sent folder could not be opened, so sent mail does not come in', { folder });
+              continue;
+            }
             throw err;
           }
           opened.set(folder, {
@@ -3070,7 +3093,7 @@ export const createImapProvider = (
     health(): ProviderHealth {
       return {
         last_successful_sync_at: lastSuccessfulSyncAt,
-        error_count_24h: errorCount24h,
+        ...errors.health(),
         pending_queue_size: pendingQueueSize + pendingDeliveries.size,
       };
     },

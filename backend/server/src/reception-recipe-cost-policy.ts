@@ -50,6 +50,21 @@ export type ReceptionRecipeCostRefusal =
       readonly target: string;
     };
 
+/** Why a recipe's switch in a contract stays off, for the owner who pressed it. ⛔ No step and no reason code: they read
+ *  "cannot be granted to a token: cost_dynamic_fanout (step 'say')" until 2026-12-23. */
+export const recipeSwitchRefusal = (recipe: Pick<RecipeDefinition, 'recipe_id' | 'metadata'>, refusal: ReceptionRecipeCostRefusal | 'made_for_the_owner'): string => {
+  const off = `"${recipe.metadata?.name ?? recipe.recipe_id}" cannot be turned on in a contract`;
+  if (refusal === 'made_for_the_owner') return `${off}: it works with your records, and it was made for you alone.`;
+  switch (refusal.reason) {
+    case 'cost_step_limit': return `${off}: it has ${refusal.steps} steps, and a contract may run ${refusal.max_steps} at most.`;
+    case 'cost_dynamic_fanout': return `${off}: it repeats a step for each thing in a list, so using it once could do any amount of work.`;
+    // An action of a pack that is not installed here YET is the one the owner can do something about, so it is named.
+    case 'cost_unknown_dispatch_kind': return refusal.target.startsWith('core.') || !refusal.target.includes('.')
+      ? `${off}: this server does not know one of its steps (${refusal.target}).`
+      : `${off} yet: it uses ${refusal.target}, from a pack that is not installed here. Install that pack first.`;
+  }
+};
+
 export interface ReceptionRecipeCostProfile {
   readonly step_count: number;
   readonly uses_ai: boolean;

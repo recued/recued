@@ -83,7 +83,7 @@ test('a paused rule resumed: the warning names the recipe its tasks would start,
   const workspace = page.locator('[data-recued-trigger-workspace]');
   await workspace.locator(`[${AUTOMATION_ROW}="event_trigger:brief-on-tasks"] button`).click();
   const inspector = workspace.getByRole('region', { name: 'Trigger details', exact: true });
-  await inspector.getByRole('button', { name: 'Resume', exact: true }).click();
+  await inspector.getByRole('button', { name: /^Resume\b.*\bbrief-on-tasks\b/ }).click();
 
   const dialog = page.getByRole('dialog', { name: TITLE });
   await expect(dialog).toBeVisible();
@@ -115,7 +115,7 @@ test('a paused rule resumed: the warning names the recipe its tasks would start,
   await ask.check();
   await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(inspector.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+  await expect(inspector.getByRole('button', { name: /^Pause\b.*\bbrief-on-tasks\b/ })).toBeVisible();
   // Its Always allow went off before the rule went on.
   expect(await callsOf(page)).toEqual([
     { method: 'ai_automation.record_starts.preview', args: { method: 'triggers.update', request: RESUMED } },
@@ -127,7 +127,7 @@ test('a paused rule resumed: the warning names the recipe its tasks would start,
 test('on a phone, the warning fits the screen; Cancel and Esc leave the rule paused, with nothing to say', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openRule(page, '#automation/triggers/brief-on-tasks');
-  const resume = page.getByRole('button', { name: 'Resume', exact: true });
+  const resume = page.getByRole('button', { name: /^Resume\b.*\bbrief-on-tasks\b/ });
   await resume.click();
 
   const dialog = page.getByRole('dialog', { name: TITLE });

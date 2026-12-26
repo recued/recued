@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { CUSTOMER_FOLLOWUP_QUEUES, customerFollowupsPlace } from '@recued/contracts';
 
 import {
   parseReceptionAddress,
   receptionAddressSelection,
+  receptionHierarchicalAddress,
   receptionEndpointAuthoringAddress,
   receptionEndpointDetailAddress,
   receptionEndpointPairAddress,
@@ -51,5 +53,16 @@ describe('Customer-work exact navigation',()=>{
     expect(parseReceptionAddress(parseShellRoute(hash))).toEqual({kind:'customer-job',jobId:'job/a #1',tab:'billing'});
     expect(parseReceptionAddress(parseShellRoute(receptionInboxTargetAddress('offer/a')))).toEqual({kind:'inbox-target',targetId:'offer/a'});
     expect(parseReceptionAddress(parseShellRoute(receptionSignoffAddress('offer/a')))).toEqual({kind:'signoff',signoffId:'offer/a'});
+  });
+  it('opens the queue a due follow-up’s notice names, and the page itself for any other',()=>{
+    for (const queue of CUSTOMER_FOLLOWUP_QUEUES) {
+      const address=parseReceptionAddress(parseShellRoute(customerFollowupsPlace(queue)))!;
+      expect(address).toEqual({kind:'customer-followups',queue});
+      expect(receptionHierarchicalAddress(address).hash).toBe(customerFollowupsPlace(queue));
+      expect(receptionAddressSelection(address)).toEqual({section:'followups',subview:queue,value:null});
+    }
+    for (const hash of ['#reception/followups','#reception/followups/refund']) {
+      expect(parseReceptionAddress(parseShellRoute(hash))).toEqual({kind:'section',section:'followups'});
+    }
   });
 });

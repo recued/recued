@@ -1,7 +1,7 @@
 import { parseRehearsalConfiguration, parseRehearsalDocument, type Conn, type ServerRpcRegistry, type RehearsalTarget,
   type RehearsalDocument, type RehearsalView, type RehearsalMutation, type RehearsalSave, type RehearsalActivate,
   type RehearsalComparison, type RehearsalReview, type RehearsalCase } from '@recued/contracts';
-import { focusNextInDialog } from '@recued/ui-shared';
+import { focusNextInDialog, formatClientDateTime } from '@recued/ui-shared';
 import { AUTOMATION_REHEARSAL_STYLES } from './automation-rehearsal-styles.js';
 
 const DESKTOP_REVIEW = '(min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine)';
@@ -462,7 +462,7 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     }
     if (state.history.length) { const history = node('details', root); history.className = 'rehearsal-card'; node('summary', history, 'Configuration activation history');
       const entries = node('div', history); entries.className = 'rehearsal-history-list';
-      for (const item of state.history) { const entry = node('div', entries); entry.className = 'rehearsal-history-entry'; node('p', entry, 'Revision ' + item.sequence + ' · ' + new Date(item.at).toLocaleString());
+      for (const item of state.history) { const entry = node('div', entries); entry.className = 'rehearsal-history-entry'; node('p', entry, 'Revision ' + item.sequence + ' · ' + formatClientDateTime(item.at));
         if (item.circuit_reset) node('p', entry, 'Timer circuit reset on activation.');
         node('p', entry, item.refresh_confirmed ? 'Runtime refresh confirmed.' : 'Runtime refresh was not confirmed for this activation.'); pre(entry, item.configuration); } }
     if (state.draft || state.history.length) deleteControls(root);

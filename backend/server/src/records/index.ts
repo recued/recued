@@ -65,6 +65,7 @@ export {
 export {
   drainRecordsOutboxOnce,
   RecordsOutboxStopping,
+  stoppedRunOutcome,
   type RecordsOutboxDrainResult,
   type RecordsOutboxRuntime,
   type RecordsWatcherDispatch,

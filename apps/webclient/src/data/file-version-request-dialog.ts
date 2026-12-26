@@ -1,8 +1,9 @@
-import type { FileVersionRequestChange, FileVersionRequestResult, FileVersionRequestView } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { DROP_LINK_DISPLAY_NAME_MAX, type FileVersionRequestChange, type FileVersionRequestResult, type FileVersionRequestView } from '@recued/contracts';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 import { copyText } from '../shell/copy-text.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, paintSecretLink, secretLinkText, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
 
 export const FILE_VERSION_REQUEST_ACTION = 'file-update-request-version';
 
@@ -11,17 +12,22 @@ export interface FileVersionRequestCallers {
   change: (args: FileVersionRequestChange) => Promise<FileVersionRequestResult>;
 }
 
-type DialogAction = 'create' | 'revoke' | 'accept' | 'decline' | 'close' | 'refresh' | 'copy' | 'preview-current' | 'preview-upload';
+type DialogAction = 'create' | 'revoke' | 'accept' | 'decline' | 'close' | 'refresh' | 'copy' | 'show-link' | 'preview-current' | 'preview-upload';
 interface DialogState {
   dialog: HTMLDialogElement;
   abort: AbortController;
   view?: FileVersionRequestView;
   url?: string;
+  /** The one-time link paints its server's address and a mask until Show
+   *  (`../shell/secret-on-screen.ts`); a new link starts hidden. */
+  urlShown?: boolean;
+  /** Who asks, as typed here; until then the name the server knows. */
+  sender?: string;
   busy: boolean;
   error?: string;
 }
 
-const date = (at: number) => new Date(at).toLocaleString();
+const date = (at: number) => formatClientDateTime(at);
 const scanBlocksReview = (scan: string): boolean => scan === 'pending' || scan === 'flagged';
 
 export const createFileVersionRequestDialog = (doc: Document, callers?: FileVersionRequestCallers, files?: FilePreviewCallers) => {
@@ -33,7 +39,9 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
     state?.dialog.remove();
   };
   return {
-    open(recordId: string, options: { current(): boolean; restoreFocus(): void; accepted(revision: string): void }) {
+    open(recordId: string, options: { current(): boolean; restoreFocus(): void; accepted(revision: string): void;
+      /** A version that waited for a look was declined here. */
+      declined(): void }) {
       if (!callers) return;
       close();
       const dialog = doc.createElement('dialog');
@@ -53,13 +61,14 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
         if (!live()) return;
         const { current, request } = state.view ?? {};
         const scroll = dialog.querySelector('.document-upload-body')?.scrollTop ?? 0;
+        const canCreate = !!current && (!request || request.state === 'accepted' || request.state === 'declined');
         let details = '';
         switch (request?.state) {
           case 'waiting':
             details = `<p>${request.enabled ? 'Waiting for an upload.' : 'This upload link is paused.'}
               Expires ${e(date(request.expires_at))}.</p>
-              ${state.url ? `<label>One-time upload link <input data-version-request-url readonly value="${e(state.url)}"></label>
-                ${button('copy', 'Copy link')} <span role="status" data-version-request-copy-status></span>`
+              ${state.url ? `<label>One-time upload link <input data-version-request-url readonly value="${e(secretLinkText(state.url, state.urlShown === true))}" ${SECRET_STATE_ATTR}="${secretState(state.urlShown === true)}"></label>
+                ${button('copy', 'Copy link')} ${button('show-link', secretToggleLabel(state.urlShown === true, 'the link'), false)} <span role="status" data-version-request-copy-status></span>`
                 : '<p>Revoke this link to create a fresh one.</p>'}`;
             break;
           case 'processing': details = '<p>The upload arrived and is being prepared for review.</p>'; break;
@@ -77,7 +86,12 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
           default:
             if (current) details = '<p>Create a one-time upload link for this file. It expires in seven days.</p>';
         }
-        dialog.innerHTML = `<header><h2 id="file-version-request-title" tabindex="-1">Request a new version</h2></header>
+        // The page behind the link asks somebody for a file, so it always says who wants it.
+        if (canCreate) details += `<label>Your name or business, as the person you ask reads it
+          <input type="text" data-version-request-sender required pattern=".*\\S.*" maxlength="${DROP_LINK_DISPLAY_NAME_MAX}"
+            value="${e(state.sender ?? state.view?.sender_name ?? '')}"${state.busy ? ' disabled' : ''}></label>`;
+        dialog.innerHTML = `<header><h2 id="file-version-request-title" tabindex="-1">${request?.state === 'ready'
+          ? 'A new version has arrived' : 'Request a new version'}</h2></header>
           <div class="document-upload-body">
             ${current ? `<p><strong>${e(current.filename)}</strong> · Current version saved ${e(date(current.saved_at))}</p>
               ${request?.state === 'ready' && files ? button('preview-current', 'Preview current version') : ''}`
@@ -87,17 +101,19 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
           </div>
           <footer>
             ${button('close', 'Close', false)}${state.view || state.error ? button('refresh', 'Refresh') : ''}
-            ${current && (!request || request.state === 'accepted' || request.state === 'declined') ? button('create', 'Create upload link') : ''}
+            ${canCreate ? button('create', 'Create upload link') : ''}
             ${request?.state === 'waiting' ? button('revoke', 'Revoke link') : ''}
             ${request?.state === 'ready' || request?.state === 'unavailable' ? button('decline', 'Decline upload') : ''}
             ${request?.state === 'ready' && current ? button('accept', 'Add as new version', state.busy || scanBlocksReview(request.upload.scan_status)) : ''}
           </footer>`;
+        const linkField = dialog.querySelector<HTMLInputElement>('[data-version-request-url]');
+        if (linkField && state.url) paintSecretLink(linkField, state.url, state.urlShown === true);
         const body = dialog.querySelector('.document-upload-body');
         if (body) body.scrollTop = scroll;
         if (focus || state.busy) (dialog.querySelector<HTMLElement>(`[data-version-request-action="${focus}"]:not(:disabled)`)
           ?? dialog.querySelector('h2'))?.focus();
       };
-      const run = async (operation: () => Promise<FileVersionRequestResult>, focus: DialogAction, accepting = false) => {
+      const run = async (operation: () => Promise<FileVersionRequestResult>, focus: DialogAction, accepting = false, declining = false) => {
         if (state.busy || !live()) return;
         state.busy = true;
         state.error = undefined;
@@ -107,7 +123,8 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
           if (!live()) return;
           if (view.request?.endpoint_id !== state.view?.request?.endpoint_id || view.request?.state !== 'waiting') state.url = undefined;
           state.view = view;
-          if (share_url_once) state.url = share_url_once;
+          if (share_url_once) { state.url = share_url_once; state.urlShown = false; }
+          if (declining) options.declined();
           if (accepting && view.request?.state === 'accepted' && view.current) {
             dismiss();
             options.accepted(view.current.version_key);
@@ -117,16 +134,27 @@ export const createFileVersionRequestDialog = (doc: Document, callers?: FileVers
       };
       const refresh = () => run(async () => ({ view: await callers.get({ record_id: recordId }) }), 'refresh');
       const change = (args: FileVersionRequestChange, focus: DialogAction) =>
-        run(() => callers.change(args), focus, args.action === 'accept');
+        run(() => callers.change(args), focus, args.action === 'accept', args.action === 'decline');
       dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+      dialog.addEventListener('input', event => {
+        const name = event.target as HTMLInputElement;
+        if (name.matches('[data-version-request-sender]')) state.sender = name.value;
+      });
       dialog.addEventListener('click', async event => {
         const action = (event.target as Element).closest<HTMLButtonElement>('[data-version-request-action]')?.dataset.versionRequestAction;
         if (!live()) return;
         if (action === 'close') { dismiss(); return; }
+        // Showing or hiding the link changes nothing saved, so it works while the dialog is busy.
+        if (action === 'show-link' && state.url) { state.urlShown = !state.urlShown; paint('show-link'); return; }
         if (state.busy) return;
         const { current, request } = state.view ?? {};
         if (action === 'refresh') void refresh();
-        else if (action === 'create' && current) void change({ record_id: recordId, action, revision: current.revision }, 'copy');
+        else if (action === 'create' && current) {
+          const name = dialog.querySelector<HTMLInputElement>('[data-version-request-sender]');
+          if (!name?.reportValidity()) return;
+          state.sender = name.value;
+          void change({ record_id: recordId, action, revision: current.revision, sender_name: name.value }, 'copy');
+        }
         else if (action === 'copy' && state.url) {
           const copied = await copyText(doc, state.url);
           const status = dialog.querySelector('[data-version-request-copy-status]');

@@ -5,7 +5,7 @@ import type Database from 'better-sqlite3';
 import { RpcError, hasLocalUpdateResources, isRecordsExecutionBinding, isResourceReview, LOCAL_CHANGE_SET_LIMITS,
   type LocalChangeSetPrepare, type LocalChangeSetUndoPrepare, type LocalChangeSetDecision,
   type LocalChangeSetRunUndoPrepare, type LocalChangeSetRunUndoStatus,
-  type LocalChangeSetInspection, type ResourceReview } from '@recued/contracts';
+  type LocalChangeSetInspection, type LocalChangeSetList, type ResourceReview } from '@recued/contracts';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import type { PreapprovalOrigin } from './preapproval-model.js';
 import type { PreapprovalRepository } from './storage/preapproval-repository.js';
@@ -65,10 +65,15 @@ export const parseLocalChangeSetDecision = (raw: unknown): LocalChangeSetDecisio
     || (value.decision !== 'approve' && value.decision !== 'deny')) throw new RpcError('bad_request', 'Invalid atomic decision.', 400);
   return { change_set_id: value.change_set_id, review_hash: value.review_hash, decision: value.decision };
 };
-export const parseLocalChangeSetList = (raw: unknown): string => {
-  const value = payload(raw, 'cursor');
-  if (value.cursor !== '' && !identifier(value.cursor, 'lcs_')) throw new RpcError('bad_request', 'Invalid atomic list cursor.', 400);
-  return value.cursor as string;
+export const parseLocalChangeSetList = (raw: unknown): LocalChangeSetList => {
+  const withHistory = !!raw && typeof raw === 'object' && Object.hasOwn(raw, 'history');
+  const { cursor, history } = payload(raw, withHistory ? 'cursor,history' : 'cursor');
+  if (cursor !== '' && !identifier(cursor, 'lcs_')) throw new RpcError('bad_request', 'Invalid atomic list cursor.', 400);
+  if (!withHistory) return { cursor };
+  if (history !== 'recent' && history !== 'needs_review' && history !== 'needs_checking' && history !== 'can_undo') {
+    throw new RpcError('bad_request', 'Invalid local change history filter.', 400);
+  }
+  return { cursor, history };
 };
 
 const isUndo = (material: LocalChangeMaterial): boolean => Boolean(material.public.undo_of || material.public.source_run_id);
@@ -108,12 +113,12 @@ export const createLocalChangeSets = (deps: {
   };
   const owned = (id: string, origin: PreapprovalOrigin): LocalChangeRow => {
     const actor = owner(origin), row = store.row(id);
-    if (!row || row.owner_id !== actor.owner_id) return fail('This local change set is unavailable.');
+    if (!row || row.owner_id !== actor.owner_id) return fail('These changes are no longer here.');
     return row;
   };
   const open = async (row: LocalChangeRow): Promise<LocalChangeMaterial> => {
     undo.codec.assertUnlocked();
-    if (!row.encrypted) return fail('The retained private review expired. Its decision and receipts remain available.');
+    if (!row.encrypted) return fail('What these changes said is no longer kept. Whether they were made still is.');
     const material = await undo.codec.open(row.encrypted) as LocalChangeMaterial;
     const live = store.row(row.change_set_id);
     if (!live || !sameIdentity(live,row)
@@ -159,11 +164,11 @@ export const createLocalChangeSets = (deps: {
   };
   const validateMember = (member: LocalChangeMember, material: LocalChangeMaterial, checkResource = true): void => {
     const manifest = execution.executorConfig.manifests.get(member.call.slug);
-    if (!manifest || localMutationHash(manifest) !== member.call.manifest_hash) return fail('An installed operation changed. Prepare a new review.');
+    if (!manifest || localMutationHash(manifest) !== member.call.manifest_hash) return fail('The pack behind one of these changes was updated. Prepare them again.');
     if (!material.source) deps.validate(material.origin, member.call);
     if (member.predecessor) {
       undo.assertAvailable(member.predecessor);
-      if (db.prepare('SELECT 1 FROM local_update_undo_links WHERE predecessor_receipt_id=?').get(member.predecessor.receipt_id)) return fail('A change in this set was already undone.');
+      if (db.prepare('SELECT 1 FROM local_update_undo_links WHERE predecessor_receipt_id=?').get(member.predecessor.receipt_id)) return fail('One of these changes was undone already.');
     }
     if (!checkResource) return;
     const runUndo = Boolean(material.public.source_run_id);
@@ -171,16 +176,16 @@ export const createLocalChangeSets = (deps: {
       : execution.executorConfig.resourceReview?.capture(member.call.slug, localUpdateInput(member.call, member.inverse), member.review);
     if (!isResourceReview(review) || resourceReviewHash(review) !== resourceReviewHash(member.review)) {
       if (runUndo) return changedRecord(member.review.resources[0]!.label);
-      return fail('A reviewed resource changed.');
+      return fail('One of these things was changed meanwhile. Nothing was changed here.');
     }
   };
   const validateMaterial = (material: LocalChangeMaterial): void => {
     undo.codec.assertUnlocked();
-    if (material.epoch !== undo.clock.snapshot().epoch || material.public.expires_at <= now() || material.retained_until <= now()) return fail('This local review expired. Prepare a new review.');
+    if (material.epoch !== undo.clock.snapshot().epoch || material.public.expires_at <= now() || material.retained_until <= now()) return fail('The time to decide has passed. To make these changes, start again.');
     if (material.public.undo_of) {
       const parent = store.row(material.public.undo_of);
       if (!parent || store.inspect(parent).status !== 'completed' || !store.receipts(parent)
-        || db.prepare('SELECT 1 FROM local_change_set_undos WHERE original_set_id=?').get(parent.change_set_id)) return fail('The original set cannot be undone again.');
+        || db.prepare('SELECT 1 FROM local_change_set_undos WHERE original_set_id=?').get(parent.change_set_id)) return fail('These changes can no longer be undone.');
     }
   };
   const runUndoSource = (runId: string) => {
@@ -199,18 +204,18 @@ export const createLocalChangeSets = (deps: {
         return fail('The run’s confirmed Records changes are no longer available.');
       }
     }
-    if (!material.members.length || material.members.length > LOCAL_CHANGE_SET_LIMITS.members) return fail('Choose between one and 25 local updates.');
+    if (!material.members.length || material.members.length > LOCAL_CHANGE_SET_LIMITS.members) return fail('Between 1 and 25 changes can be made together.');
     const targets = new Set<string>(); let count = 0;
     for (const member of material.members) {
-      if (!hasLocalUpdateResources(member.review)) return fail('Only Records and local Calendar updates can be committed together.', 'local_changes_unsupported');
+      if (!hasLocalUpdateResources(member.review)) return fail('Only changes to the records of your packs and to Recued’s own calendar can be made together.', 'local_changes_unsupported');
       for (const resource of member.review.resources) {
         const key = resource.kind + ':' + resource.key;
-        if (targets.has(key)) return fail('A target occurs in separate members. Combine repeated Records updates in one batch.', 'local_changes_unsupported');
+        if (targets.has(key)) return fail('This changes the same thing twice, so its changes cannot be made together.', 'local_changes_unsupported');
         targets.add(key); count += resource.changes?.length ?? 1;
       }
       validateMember(member, material);
     }
-    if (count > LOCAL_CHANGE_SET_LIMITS.updates || Buffer.byteLength(JSON.stringify(material), 'utf8') > LOCAL_CHANGE_SET_LIMITS.review_bytes) return fail('The change set is too large. Use at most 100 updates and 256 KiB of reviewed material.', 'local_changes_unsupported');
+    if (count > LOCAL_CHANGE_SET_LIMITS.updates || Buffer.byteLength(JSON.stringify(material), 'utf8') > LOCAL_CHANGE_SET_LIMITS.review_bytes) return fail('That is too much to change together: at most 100 changes, and 256 KB to look at.', 'local_changes_unsupported');
   };
   const requestHash = (input: unknown): string => localMutationHash(input);
   const replay = async (request: { request_id: string }, origin: PreapprovalOrigin, hash: string): Promise<LocalChangeSetInspection | null> => {
@@ -246,7 +251,7 @@ export const createLocalChangeSets = (deps: {
         .get(now(),undo.clock.snapshot().epoch,material.owner.owner_id) as { pending: number | null; bytes: number };
       if ((usage.pending ?? 0) >= LOCAL_CHANGE_SET_LIMITS.pending
         || usage.bytes + Buffer.byteLength(encrypted,'utf8') > LOCAL_CHANGE_SET_LIMITS.retained_review_bytes) {
-        return fail('The local review limit is full. Decline unused reviews or wait for retained private reviews to expire.', 'local_changes_limit');
+        return fail('Too many prepared changes are kept already. Decline those you no longer need, or try again later.', 'local_changes_limit');
       }
       db.prepare(`INSERT INTO local_change_sets
         (change_set_id,request_id,request_hash,owner_id,credential_id,source_proposal_id,undo_of,source_run_id,epoch,expires_at,
@@ -284,11 +289,8 @@ export const createLocalChangeSets = (deps: {
       }
       return { available: true };
     },
-    list(cursor: string, origin: PreapprovalOrigin): { items: LocalChangeSetInspection[]; next_cursor: string | null } {
-      const actor = owner(origin);
-      const rows = db.prepare('SELECT * FROM local_change_sets WHERE owner_id=? AND change_set_id>? ORDER BY change_set_id LIMIT 51')
-        .all(actor.owner_id,cursor) as LocalChangeRow[];
-      return { items: rows.slice(0,50).map(store.inspect), next_cursor: rows.length > 50 ? rows[49]!.change_set_id : null };
+    list(request: LocalChangeSetList, origin: PreapprovalOrigin) {
+      return store.list(owner(origin).owner_id, request);
     },
     async prepare(args: LocalChangeSetPrepare, origin: PreapprovalOrigin): Promise<LocalChangeSetInspection> {
       const actor = owner(origin), hash = requestHash({ ...args, kind: 'forward' });
@@ -307,10 +309,10 @@ export const createLocalChangeSets = (deps: {
         const key = raw && typeof raw === 'object' && !Array.isArray(raw) && 'operation' in raw && typeof raw.operation === 'string' ? raw.operation : '';
         const binding = manifest.surfaces?.records?.executes?.[key];
         const calendar = call.slug === 'calendar-update' && member.resource_review.resources.every(resource => resource.kind === 'calendar');
-        if (calendar && !execution.executorConfig.prepareLocalCalendarUpdate) return fail('This host cannot prepare an atomic local Calendar write.', 'local_changes_unavailable');
+        if (calendar && !execution.executorConfig.prepareLocalCalendarUpdate) return fail('This server cannot change its calendar together with other things.', 'local_changes_unavailable');
         if (!calendar && (!isRecordsExecutionBinding(binding) || !['update','batch'].includes(binding.action)
           || manifest.operations?.[key]?.operation_id !== member.op_id)) {
-          return fail('Only installed Records updates, update-only batches and local Calendar updates can form a change set.', 'local_changes_unsupported');
+          return fail('Only changes to the records of your packs and to Recued’s own calendar can be made together.', 'local_changes_unsupported');
         }
         if (!calendar) call.input = { ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? structuredClone(raw) : {}),
           operation: key, args: structuredClone(member.input) };
@@ -324,22 +326,22 @@ export const createLocalChangeSets = (deps: {
       const actor = owner(origin), hash = requestHash({ ...args, kind: 'undo' });
       const prior = await replay(args, origin, hash); if (prior) return prior;
       const row = owned(args.change_set_id, origin), proof = store.receipts(row);
-      if (row.undo_of || row.source_run_id || store.inspect(row).status !== 'completed' || !proof) return fail('Choose a confirmed original change set to undo.');
+      if (row.undo_of || row.source_run_id || store.inspect(row).status !== 'completed' || !proof) return fail('Only changes that were made together can be undone together.');
       const members: LocalChangeMember[] = []; let retained = row.retained_until;
       for (const item of [...proof].reverse()) {
         const saved = await undo.load(item.receipt.receipt_id);
         retained = Math.min(retained, saved.retained_until);
         const call = inverseLocalUpdateCall(saved.inverse, execution.executorConfig.manifests);
         const review = execution.executorConfig.resourceReview?.capture(call.slug, localUpdateInput(call, saved.inverse));
-        if (!isResourceReview(review)) return fail('Version-bound grouped undo is unavailable.');
+        if (!isResourceReview(review)) return fail('These changes cannot be undone together.');
         if (saved.inverse.kind === 'records' ? resourceReviewHash(review.resources) !== resourceReviewHash(saved.inverse.resources)
           : review.resources.length !== 1 || review.resources[0]!.key !== saved.inverse.key
-            || review.resources[0]!.binding !== saved.inverse.binding || review.resources[0]!.version !== saved.inverse.version) return fail('A member changed after the original set. No undo was applied.');
+            || review.resources[0]!.binding !== saved.inverse.binding || review.resources[0]!.version !== saved.inverse.version) return fail('One of these things was changed after that. Nothing was undone.');
         members.push({ id: item.member_id, label: 'Undo ' + review.resources[0]!.label, call, review, kind: saved.receipt.kind,
           inverse: saved.inverse, predecessor: saved.receipt,
           ...(saved.inverse.kind === 'records' ? { binding: saved.inverse.binding } : {}) });
       }
-      const material = base(actor, actor, 'Undo local change set', retained, null, row.change_set_id);
+      const material = base(actor, actor, 'Undo changes made together', retained, null, row.change_set_id);
       material.members = members; material.public.changes = members.map(member => ({ member_id: member.id, label: member.label, resource_review: member.review }));
       return persist(material, args, hash);
     },
@@ -400,7 +402,7 @@ export const createLocalChangeSets = (deps: {
       if (source && (source.revision !== material.source!.revision || source.snapshot_hash !== material.source!.snapshot_hash)) return fail('The original review changed.');
       const current = (): LocalChangeRow => {
         owner(actor); undo.codec.assertUnlocked(); const row = store.row(args.change_set_id);
-        if (!row || !sameIdentity(row,initial) || row.epoch !== undo.clock.snapshot().epoch) return fail('This atomic claim is no longer current.');
+        if (!row || !sameIdentity(row,initial) || row.epoch !== undo.clock.snapshot().epoch) return fail('These changes were prepared anew meanwhile. Open them again.');
         return row;
       };
       const claimed = db.transaction(() => {
@@ -428,7 +430,7 @@ export const createLocalChangeSets = (deps: {
         // Calendar/body preparation finishes before opening the write lock.
         for (const member of material.members) if (member.kind === 'local_calendar') {
           const prepare = execution.executorConfig.prepareLocalCalendarUpdate;
-          if (!prepare) return fail('The local Calendar transaction participant is unavailable.');
+          if (!prepare) return fail('This server cannot change its calendar together with other things.');
           const input = localUpdateInput(member.call, member.inverse);
           const value = await withResourceReview(member.review, () => prepare(input as Parameters<typeof prepare>[0]));
           if (value.db !== db) return fail('Every participant must use the same realm database.');
@@ -436,7 +438,7 @@ export const createLocalChangeSets = (deps: {
         }
         commitLocalTransaction(db, () => {
           const row = current();
-          if (row.status !== 'dispatching' || row.worker_id !== deps.workers.worker_id || row.decision_credential_id !== actor.credential_id) return fail('This worker does not own the atomic decision.');
+          if (row.status !== 'dispatching' || row.worker_id !== deps.workers.worker_id || row.decision_credential_id !== actor.credential_id) return fail('Another part of Recued has taken over these changes. Check the result.');
           deps.workers.assertCurrent(deps.workers.worker_id); source?.validate(); validateResources(material);
           const proof = JSON.parse(initial.proof_json) as LocalChangeProof[];
           let lastReservation: object | undefined;
@@ -452,7 +454,7 @@ export const createLocalChangeSets = (deps: {
                 || resourceReviewHash(actual) !== resourceReviewHash(member.review)) return fail('A participant did not produce its exact reviewed write.');
               const claim = current();
               if (claim.status !== 'dispatching' || claim.worker_id !== deps.workers.worker_id
-                || claim.decision !== 'approve' || claim.decision_credential_id !== actor.credential_id) return fail('The member lost its atomic decision.');
+                || claim.decision !== 'approve' || claim.decision_credential_id !== actor.credential_id) return fail('Another part of Recued has taken over these changes. Check the result.');
               recorded = true; validateMaterial(material);
               withContractDispatchReservation(reservation, () => { source?.validate(); validateMember(member, material, false); });
               const expected = proof.find(item => item.member_id === member.id)!;
@@ -468,13 +470,13 @@ export const createLocalChangeSets = (deps: {
             } }, () => withResourceReview(member.review, () => {
               if (member.kind === 'local_calendar') prepared.get(member.id)!.apply();
               else {
-                if (!execution.recordsStore || !member.binding) return fail('The Records transaction participant is unavailable.');
+                if (!execution.recordsStore || !member.binding) return fail('The records of this pack are not available right now.');
                 execution.recordsStore.execute({ binding: member.binding,
                   args: localUpdateInput(member.call,member.inverse).args as Record<string,unknown>,
                   principal: material.origin.mode === 'contract' ? material.origin.contract_id : 'owner-local-set:' + material.origin.credential_id });
               }
             }));
-            if (!recorded) return fail('An atomic participant produced no durable receipt.');
+            if (!recorded) return fail('One of the changes could not be proven, so none was made.');
           }
           current(); validateMaterial(material);
           withContractDispatchReservation(lastReservation, () => source?.consume());

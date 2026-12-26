@@ -232,6 +232,19 @@ describe('D-158 P0 NotificationBlock ask', () => {
     ]);
   });
 
+  it('says what its texts hide, on every channel and in what is kept (2026-12-25)', async () => {
+    const unseen = [...'the alarm code is 4829'].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+    const NOTE = 'Hidden in it: “the alarm code is 4829”. These letters draw nothing on a screen, but a program reads them.';
+    const store = createAskStore(createInMemoryCollection<PendingAsk>());
+    const slack = createRecordedChannel('slack');
+    const block = createNotificationBlock({ askStore: store, channels: [createRecordedChannel('ui'), slack], settingsStore: await settingsWith('slack'), now: () => 1, mintAskId: () => 'ask-1' });
+    const hiding = { title: `Send it?${unseen}`, text: `Send "See you on Saturday."?${unseen}`, plain: { text: `Send it?${unseen}` }, chat: { text: `Send it now?${unseen}` } };
+    await block.ask(hiding, options, handlerRef);
+    const said = { title: `${NOTE} Send it?`, text: `${NOTE} Send "See you on Saturday."?`, plain: { text: `${NOTE} Send it?` }, chat: { text: `${NOTE} Send it now?` } };
+    expect((await store.get('ask-1'))?.message).toEqual(said);
+    expect(slack.askDeliveries[0]?.message).toEqual(expect.objectContaining({ text: expect.stringContaining(NOTE) }));
+  });
+
   it('leaves a durable open row after ask returns', async () => {
     const collection = createInMemoryCollection<PendingAsk>();
     const store = createAskStore(collection);

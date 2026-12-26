@@ -160,7 +160,9 @@ describe('D-261 Telegram owner delivery binding', () => {
       expect(body.text).toContain('mail-account');
       expect(body.text).not.toContain('test-bot-token');
       expect(body.text).not.toContain('trimmed');
-      expect(body.reply_markup).toBeDefined();
+      // 2026-12-25 — one no: "Cancel action" stood beside it and did the same.
+      expect((body.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard.flat().map(({ text }) => text))
+        .toEqual(['Approve once', 'Decline']);
       expect(f.repository.listDeliveries(f.proposal.proposal_id)).toHaveLength(1);
       expect(await delivery.deliver(f.proposal.proposal_id)).toBe('review');
       expect(requests).toHaveLength(1);

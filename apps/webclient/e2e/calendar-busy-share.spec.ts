@@ -4,6 +4,7 @@ import {
 } from '@recued/contracts';
 import { BUSY_SHARE_NOW, startCalendarBusyShareFixture } from '../../../backend/server/src/__tests__/helpers/calendar-busy-share-fixture.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { showSecretLink } from './helpers/secret-link.js';
 
 installFullAppHooks();
 test.use({ locale: 'en-US', timezoneId: 'America/Los_Angeles' });
@@ -188,7 +189,7 @@ test('previews busy blocks on a short phone, retries issuance once and manages t
     await expect(dialog.getByRole('tab', { name: 'Active links', exact: true })).toHaveAttribute('aria-selected', 'true');
     expect(creates).toHaveLength(2);
     expect(creates[1]).toEqual(creates[0]);
-    const url = await field.inputValue();
+    const url = await showSecretLink(field, dialog.getByRole('button', { name: 'Show the link', exact: true }));
     const subscribed = await page.request.get(url);
     expect(subscribed.status()).toBe(200);
     expect(await subscribed.text()).toContain('SUMMARY:Busy');

@@ -3,19 +3,28 @@ import {
   normalizeCalendarEventGuests,
   type AvailabilityPoll,
   type AvailabilityPollCreateInput,
+  type AvailabilityPollList,
   type AvailabilityPollEventDraft,
   type AvailabilityPollRescheduleReview,
-  type AvailabilityPollTime,
   type CalendarEventDestination,
   type CalendarEventGuest,
   type Conn,
   type ServerRpcRegistry,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, renderActionIcon } from '@recued/ui-shared';
 import { calendarEventContextHref } from '../calendar/event-context.js';
 import { calendarWallClockCandidates } from '../data/calendar-wall-clock.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { receptionPollAddress } from './navigation.js';
+import { SECRET_STATE_ATTR, paintSecretLink, secretLinkText, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
+import { parseShellRoute } from '../shell/route.js';
+import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
+import {
+  directoryResults, pollDate, readPollPages, renderDirectory, replyCount, statusText, type PollDirectory,
+} from './availability-poll-directory.js';
+import {
+  acceptsTimeChoice, formatTime, guestCells, guestColumns, guestReply, offeredTimes, responseCounts, responseSummary, timeLabel, type PollGuest,
+} from './availability-poll-comparison.js';
+import { parseReceptionAddress, receptionPollAddress } from './navigation.js';
 
 type PollMethod = Extract<keyof ServerRpcRegistry, `reception.availability_poll.${string}`>;
 export type AvailabilityPollConn = Conn<Pick<ServerRpcRegistry,
@@ -29,132 +38,50 @@ export interface AvailabilityPollRescheduleSeed {
   eventHref: string;
 }
 
-export const AVAILABILITY_POLL_STYLES = `
-.reception-polls { display:grid; gap:18px; max-width:780px; color:var(--fg); }
-.reception-polls h2, .reception-polls h3, .reception-polls p { margin:0; }
-.reception-polls .poll-stack { display:grid; gap:12px; min-width:0; }
-.reception-polls .poll-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.reception-polls .poll-heading { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
-.reception-polls .poll-muted { color:var(--fg-muted); }
-.reception-polls .poll-card { padding:14px; border-radius:10px; background:var(--surface); border:1px solid var(--border); }
-.reception-polls .poll-list { margin:0; padding:0; list-style:none; display:grid; gap:8px; }
-.reception-polls .poll-field { display:grid; gap:5px; }
-.reception-polls .poll-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
-.reception-polls .poll-row > .poll-field { flex:1 1 180px; }
-.reception-polls .poll-time { display:flex; align-items:center; gap:10px; }
-.reception-polls .poll-time input { flex:none; }
-.reception-polls :is(button, .poll-button, input:not([type=radio]), textarea, select) {
-  color:inherit; background:var(--surface); border:1px solid var(--border); border-radius:8px;
-  min-height:42px; padding:7px 10px; font:inherit; max-width:100%;
-}
-.reception-polls .poll-field :is(input, select, textarea) { width:100%; }
-.reception-polls .poll-button { display:inline-flex; align-items:center; text-decoration:none; }
-.reception-polls :is(button, .poll-button):enabled { cursor:pointer; }
-.reception-polls button:disabled { opacity:.6; }
-.reception-polls .poll-primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent,#fff); }
-.reception-polls fieldset { margin:0; padding:0; border:0; min-width:0; }
-.reception-polls :is(button, a, input, textarea, select):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-.reception-polls .poll-detail { gap:16px; }
-.reception-polls .poll-detail h2, .reception-polls .poll-guest-copy { min-width:0; overflow-wrap:anywhere; }
-.reception-polls .poll-time-copy { display:grid; min-width:0; }
-.reception-polls .poll-time:has(input:checked) { border-color:var(--accent); background:var(--accent-weak); }
-.reception-polls .poll-time input { accent-color:var(--accent); }
-.reception-polls .poll-guest-copy [data-availability="available"] { color:var(--accent); font-weight:600; }
-.reception-polls [data-poll-response-summary]:empty { display:none; }
-.reception-polls .poll-detail .poll-field :is(input, select) { box-sizing:border-box; min-width:0; }
-.reception-polls .poll-decision { overflow-wrap:anywhere; }
-.reception-polls .poll-decision-copy { display:grid; gap:4px; min-width:0; }
-.reception-polls .poll-decision-time { display:none; font-weight:650; }
-.reception-polls .poll-decision-calendar { display:grid; gap:6px; min-width:0; }
-.reception-polls .poll-decision-calendar .poll-row { align-items:end; }
-.reception-polls .poll-decision button.poll-primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent,#fff); }
-@media (min-width:1280px) and (min-height:520px) and (hover:hover) and (pointer:fine) {
-  .reception-polls:has(> .poll-detail) { max-width:none; }
-  .reception-polls .poll-detail-heading { gap:6px; }
-  .reception-polls .poll-detail-workspace {
-    grid-template-columns:minmax(0,1fr) minmax(0,1.12fr); align-items:start; gap:16px 20px;
-  }
-  .reception-polls .poll-detail-times { grid-area:1 / 1; }
-  .reception-polls .poll-detail-guests { grid-area:1 / 2; }
-  .reception-polls :is(.poll-detail-times, .poll-detail-guests) { gap:8px; font-size:13px; }
-  .reception-polls .poll-detail-workspace h3 { font-size:15px; }
-  .reception-polls .poll-detail-workspace .poll-time { padding:8px 10px; }
-  .reception-polls .poll-detail-workspace :is(.poll-time-copy, .poll-guest-copy) { font-size:13px; line-height:1.35; }
-  .reception-polls .poll-guest {
-    grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px 12px; padding:8px 10px;
-  }
-  .reception-polls .poll-guest .poll-guest-link { grid-column:1 / -1; }
-  .reception-polls .poll-decision {
-    grid-area:2 / 1 / auto / -1;
-    position:sticky; inset-block-end:0; z-index:2;
-    grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) auto;
-    align-items:center; gap:10px 16px;
-    padding:10px 12px; border:1px solid var(--border); border-radius:10px;
-    background:var(--surface); box-shadow:0 -4px 16px rgb(0 0 0 / .06);
-  }
-  .reception-polls .poll-decision:not(:has(.poll-decision-calendar)) { grid-template-columns:minmax(0,1fr) auto; }
-  .reception-polls .poll-decision-copy { grid-area:1 / 1; }
-  .reception-polls .poll-decision-time { display:block; }
-  .reception-polls .poll-decision > .poll-actions { align-self:end; }
-  .reception-polls .poll-decision-copy, .reception-polls .poll-decision-calendar .poll-field { font-size:13px; }
-  .reception-polls .poll-decision-calendar .poll-row { display:grid; grid-template-columns:minmax(0,1fr) auto; }
-  .reception-polls .poll-detail-workspace:has(.poll-decision) :is(.poll-time, .poll-guest, .poll-guest :is(button, input)) {
-    scroll-margin-block-end:8rem;
-  }
-}
-`;
+export { AVAILABILITY_POLL_STYLES } from './availability-poll-styles.js';
 
-const formatTime = ({ start_at, end_at }: AvailabilityPollTime, timeZone: string) => {
-  const date = new Intl.DateTimeFormat(undefined, { timeZone, weekday: 'short', month: 'short', day: 'numeric' });
-  const time = new Intl.DateTimeFormat(undefined, { timeZone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-  const startDay = date.format(start_at), endDay = date.format(end_at);
-  return `${startDay}, ${time.format(start_at)} to ${startDay === endDay ? '' : `${endDay}, `}${time.format(end_at)}`;
-};
-
-const statusText = ({ status, chosen }: AvailabilityPoll): string => {
-  if (chosen?.event.status === 'created') return 'Event created';
-  if (chosen?.event.status === 'rescheduled') return 'Meeting time saved';
-  return { open: 'Collecting replies', expired: 'Voting ended', closed: 'Closed', chosen: 'Time chosen' }[status];
-};
-
-type PollGuest = AvailabilityPoll['guests'][number];
-
-const acceptsTimeChoice = (row: AvailabilityPoll): boolean => row.status === 'open' || row.status === 'expired';
-
-const timeLabel = (row: AvailabilityPoll, index: number): string =>
-  `Time ${index + 1} · ${formatTime(row.times[index]!, row.timezone)}`;
-
-const guestReply = (guest: PollGuest, index: number | null) => {
-  const times = guest.available_times;
-  if (times === null) return { state: 'waiting', label: 'Awaiting reply' };
-  if (index === null) return {
-    state: 'replied',
-    label: times.length > 0 ? `Available for ${times.map(time => `time ${time + 1}`).join(', ')}` : 'None of the times work',
-  };
-  return times.includes(index) ? { state: 'available', label: 'Available' } : { state: 'unavailable', label: 'Unavailable' };
-};
-
-const responseSummary = (row: AvailabilityPoll, index: number | null): string => {
-  if (index === null) return '';
-  const waiting = row.guests.filter(guest => guest.available_times === null).length;
-  const available = row.guests.filter(guest => guest.available_times?.includes(index)).length;
-  return `Time ${index + 1} · ${available} available · ${row.guests.length - available - waiting} unavailable · ${waiting} awaiting reply`;
-};
-
-export const mountAvailabilityPollPanel = (opts: {
+interface PollOptions {
   host: HTMLElement;
   document: Document;
   conn: AvailabilityPollConn;
-  pollId?: string;
+  pollId?: string | undefined;
   navigate(hash: string): void;
   openEvent(draft: AvailabilityPollEventDraft): void;
-  rescheduleFrom?: AvailabilityPollRescheduleSeed;
+  rescheduleFrom?: AvailabilityPollRescheduleSeed | undefined;
   now?: () => number;
-}) => {
+}
+
+// Only the directory filters and position survive a trip into a poll.
+// Discard private links, pending reads and any Calendar seed with the old view.
+export const mountAvailabilityPollPanel = (opts: PollOptions) => {
+  const directory: PollDirectory = { query: '', status: '', pages: 1 };
+  let view = mountPollView(opts, directory);
+  return {
+    hasInFlightWork: () => view.hasInFlightWork(),
+    hasUnsavedChanges: () => view.hasUnsavedChanges(),
+    navigateDeepLinkAfterLeave(hash: string) {
+      const address = parseReceptionAddress(parseShellRoute(hash));
+      if (address?.kind !== 'poll' && !(address?.kind === 'section' && address.section === 'polls')) return false;
+      const pollId = address.kind === 'poll' ? address.pollId : undefined;
+      if (pollId) view.remember(pollId);
+      view.dispose();
+      view = mountPollView({ ...opts, pollId, rescheduleFrom: undefined }, directory);
+      return true;
+    },
+    dispose: () => view.dispose(),
+  };
+};
+
+const mountPollView = (opts: PollOptions, directory: PollDirectory) => {
   const { host, conn, document: doc, pollId } = opts;
+  const pane = () => host.closest<HTMLElement>('[data-recued-webclient-content]') ?? doc.scrollingElement;
+  const focusTracker = trackCustomerWorkspaceFocus(doc);
   const now = opts.now ?? Date.now;
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const links = new Map<string, { share_url_once: string; link_version: number }>();
+  /** Guests whose private link the owner pressed Show on. A link paints its server's address and a
+   *  mask until then (`../shell/secret-on-screen.ts`); a replaced link starts hidden again. */
+  const shownLinks = new Set<string>();
   const isComposer = pollId === 'new' || pollId === 'reschedule';
   const seed = pollId === 'reschedule' ? opts.rescheduleFrom : undefined;
   const initial = {
@@ -166,7 +93,7 @@ export const mountAvailabilityPollPanel = (opts: {
   let review: AvailabilityPollRescheduleReview | null = null;
   let requestId: string | null = null, created = false;
   let poll: AvailabilityPoll | null = null;
-  let list: AvailabilityPoll[] = [], cursor: string | null = null;
+  let list: AvailabilityPollList | undefined;
   let calendars: CalendarEventDestination[] | null = null, calendarIndex: number | null = null;
   let timeIndex: number | null = null;
   let calendarError = '', error = '', notice = '', checkingCalendars = false;
@@ -174,9 +101,16 @@ export const mountAvailabilityPollPanel = (opts: {
 
   const button = (action: string, label: string, primary = false, disabled = false, value?: string, accessible?: string) => {
     const key = value === undefined ? action : `${action}:${value}`;
-    return `<button type="button" data-poll-action="${action}" data-poll-focus="${e(key)}"${value === undefined ? '' : ` data-poll-value="${e(value)}"`}${accessible ? ` aria-label="${e(accessible)}"` : ''}${primary ? ' class="poll-primary"' : ''}${disabled || busy !== null ? ' disabled' : ''}>${e(label)}</button>`;
+    const icon = action === 'refresh' || action === 'calendars' ? 'refresh'
+      : action === 'confirm-link' || (action === 'mint' && accessible) ? 'link' : undefined;
+    const name = e(accessible ?? label);
+    return `<button type="button" data-poll-action="${action}" data-poll-focus="${e(key)}"
+      ${value === undefined ? '' : `data-poll-value="${e(value)}"`}
+      ${icon ? `title="${name}"` : ''}${accessible || icon ? ` aria-label="${name}"` : ''}
+      ${primary ? 'class="poll-primary"' : ''}${disabled || loading || busy !== null ? ' disabled' : ''}>
+      ${icon ? renderActionIcon(icon) : ''}${icon && accessible ? '' : `<span>${e(label)}</span>`}</button>`;
   };
-  const back = `<a href="${receptionPollAddress()}">Availability polls</a>`;
+  const back = `<a class="poll-back" aria-label="Availability polls" title="Availability polls" href="${receptionPollAddress()}">${renderActionIcon('chevron-left')}<span>Availability polls</span></a>`;
   const field = (label: string, input: string) => `<label class="poll-field"><span>${e(label)}</span>${input}</label>`;
   const attrs = (name: string) => `data-poll-field="${name}" data-poll-focus="${name}"`;
   const repeatedTime = (index: number) => {
@@ -210,27 +144,22 @@ export const mountAvailabilityPollPanel = (opts: {
         <a class="poll-button" href="${seed ? e(seed.eventHref) : receptionPollAddress()}">Cancel</a></div>
     </form>`;
 
-  const renderList = () => `
-    <div class="poll-heading"><h2>Availability polls</h2><a class="poll-button poll-primary" href="${receptionPollAddress('new')}">New poll</a></div>
-    ${list.length ? `<ul class="poll-list">${list.map(row => `<li class="poll-card poll-stack">
-      <a href="${e(receptionPollAddress(row.poll_id))}"><strong>${e(row.title)}</strong></a>
-      <p class="poll-muted">${statusText(row)} · ${row.guests.filter(guest => guest.available_times !== null).length} of ${row.guests.length} replied</p>
-      </li>`).join('')}</ul>` : !loading && !error ? '<p>Offer meeting times and share a private link with each guest to collect replies.</p>' : ''}
-    <div class="poll-actions">${button('refresh', 'Refresh', false, loading)}${cursor ? button('more', 'Load more', false, loading) : ''}</div>`;
-
-  const renderGuest = (guest: PollGuest, open: boolean, index: number | null) => {
+  const renderGuest = (guest: PollGuest, open: boolean, index: number | null, times: string[]) => {
     const url = open ? links.get(guest.invite_id)?.share_url_once : undefined;
     const response = guestReply(guest, index);
-    return `<li class="poll-card poll-stack poll-guest">
+    return `<li class="poll-guest">
       <div class="poll-guest-copy"><strong>${e(guest.email)}</strong>
         <p class="poll-muted" data-poll-guest-response="${e(guest.invite_id)}" data-availability="${response.state}">${e(response.label)}</p>
       </div>
+      ${guestCells(guest, times, index)}
       ${open ? confirm === guest.invite_id ? `<div class="poll-stack poll-guest-link">
         <p>Replacing the link makes the previous link stop working.</p><div class="poll-actions">
           ${button('mint', 'Replace link', false, false, guest.invite_id)}${button('cancel-confirm', 'Cancel')}</div></div>`
       : url ? `<div class="poll-stack poll-guest-link"><p class="poll-muted">Share this link only with this guest.</p>
-        <div class="poll-row"><label class="poll-field"><span>Private link</span><input data-poll-link="${e(guest.invite_id)}" data-poll-focus="link:${e(guest.invite_id)}" value="${e(url)}" readonly></label>
+        <div class="poll-row"><label class="poll-field"><span>Private link</span><input data-poll-link="${e(guest.invite_id)}" data-poll-focus="link:${e(guest.invite_id)}" value="${e(secretLinkText(url, shownLinks.has(guest.invite_id)))}" ${SECRET_STATE_ATTR}="${secretState(shownLinks.has(guest.invite_id))}" readonly></label>
         ${button('copy', 'Copy link', false, false, guest.invite_id, `Copy private link for ${guest.email}`)}
+        ${button('show-link', secretToggleLabel(shownLinks.has(guest.invite_id), 'the link'), false, false, guest.invite_id,
+          `${secretToggleLabel(shownLinks.has(guest.invite_id), 'the link')} for ${guest.email}`)}
         ${button('confirm-link', 'Replace link', false, false, guest.invite_id, `Replace private link for ${guest.email}`)}</div></div>`
       : `<div class="poll-actions">${button(guest.link_version > 0 ? 'confirm-link' : 'mint', guest.link_version > 0 ? 'Replace private link' : 'Get private link',
         false, false, guest.invite_id, `${guest.link_version > 0 ? 'Replace' : 'Get'} private link for ${guest.email}`)}</div>` : ''}
@@ -242,10 +171,10 @@ export const mountAvailabilityPollPanel = (opts: {
       ? `<p role="alert">${e(calendarError)}</p>${button('calendars', 'Reload calendars')}` : '<p role="status">Checking calendars…</p>';
     if (!calendars.length) return `<p>Connect a calendar that can send invitations to choose a time.</p>
       <div class="poll-actions"><a href="#connections/calendar">Calendar connections</a>${button('calendars', 'Reload calendars')}</div>`;
-    return `<div class="poll-row">${field('Calendar for invitations', `<select ${attrs('calendar')}${busy ? ' disabled' : ''}>
+    return `<div class="poll-row">${field('Calendar', `<select aria-label="Calendar for invitations" ${attrs('calendar')}${busy ? ' disabled' : ''}>
       <option value="">Choose a calendar</option>${calendars.map((calendar, index) =>
         `<option value="${index}"${index === calendarIndex ? ' selected' : ''}>${e(calendar.name)} · ${e(calendar.slug)}</option>`).join('')}</select>`)}
-      ${button('calendars', 'Reload calendars')}</div>`;
+      ${button('calendars', 'Reload calendars', false, false, undefined, 'Reload calendars')}</div>`;
   };
 
   const calendarFor = (row: AvailabilityPoll) => row.reschedule?.calendar
@@ -264,25 +193,38 @@ export const mountAvailabilityPollPanel = (opts: {
   };
 
   const choiceTitle = (row: AvailabilityPoll, index: number | null): string =>
-    index === null ? 'Choose an offered time' : timeLabel(row, index);
+    index === null ? 'Select a time to review' : timeLabel(row, index);
+
+  const decisionSummary = (row: AvailabilityPoll, index: number | null) => index === null
+    ? 'Compare guest responses before choosing.' : responseCounts(row, index);
 
   const renderDecision = (row: AvailabilityPoll, index: number | null): string => `
     <section class="poll-stack poll-decision" aria-label="Time decision">
-      ${row.reschedule ? '' : `<div class="poll-decision-calendar">${renderCalendar()}</div>`}
       <div class="poll-decision-copy">
         <p class="poll-decision-time" data-poll-decision-time>${e(choiceTitle(row, index))}</p>
-        <p class="poll-muted">${row.status === 'open' ? 'Choosing a time closes voting. ' : 'Voting has ended. '}${row.reschedule
-          ? 'Review the change to the original meeting next.' : 'Review the event in Calendar before sending invitations.'}</p>
+        <p class="poll-muted" data-poll-decision-summary>${e(decisionSummary(row, index))}</p>
       </div>
+      ${row.reschedule ? '' : `<div class="poll-decision-calendar">${renderCalendar()}</div>`}
+      <p class="poll-muted poll-warning">${row.status === 'open' ? 'Choosing a time closes voting. ' : 'Voting has ended. '}${row.reschedule
+        ? 'Review the change to the original meeting next.' : 'Review the event in Calendar before sending invitations.'}</p>
       <div class="poll-actions">${button('choose', busy === 'choose' ? 'Checking Calendar…'
         : row.reschedule ? 'Choose time and review change' : 'Choose time and review event', true, chooseDisabled(row))}</div>
     </section>`;
 
   const updateAvailability = (row: AvailabilityPoll): void => {
     const index = selectedTimeIndex(row);
-    const title = host.querySelector('[data-poll-decision-time]');
+    for (const label of host.querySelectorAll<HTMLElement>('[data-poll-decision-time]')) {
+      label.textContent = choiceTitle(row, index);
+    }
+    const decision = host.querySelector('[data-poll-decision-summary]');
+    if (decision) decision.textContent = decisionSummary(row, index);
+    for (const cell of host.querySelectorAll<HTMLElement>('[data-slot]')) {
+      cell.toggleAttribute('data-selected', Number(cell.dataset.slot) === index);
+    }
+    for (const control of host.querySelectorAll<HTMLElement>('[data-poll-action="compare"]')) {
+      control.setAttribute('aria-pressed', String(Number(control.dataset.pollValue) === index));
+    }
     const summary = host.querySelector('[data-poll-response-summary]');
-    if (title) title.textContent = choiceTitle(row, index);
     if (summary) summary.textContent = index === null ? 'Select a time to see who can attend.' : responseSummary(row, index);
     const guests = new Map(row.guests.map(guest => [guest.invite_id, guest]));
     for (const item of host.querySelectorAll<HTMLElement>('[data-poll-guest-response]')) {
@@ -325,17 +267,18 @@ export const mountAvailabilityPollPanel = (opts: {
   };
 
   const renderPoll = (row: AvailabilityPoll) => {
-    const replies = row.guests.filter(guest => guest.available_times !== null).length;
-    const canChoose = acceptsTimeChoice(row);
-    const showDecision = canChoose && row.times.some(time => time.start_at > now());
+    const at = now();
+    const showDecision = acceptsTimeChoice(row) && row.times.some(time => time.start_at > at);
     const index = selectedTimeIndex(row);
     const chosen = row.chosen;
-    const deadline = row.status === 'open' ? new Intl.DateTimeFormat(undefined, {
-      timeZone: row.timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    }).format(row.expires_at) : null;
+    const times = row.times.map((_, slot) => timeLabel(row, slot));
     return `<article class="poll-stack poll-detail">
-      <header class="poll-stack poll-detail-heading">${back}<div class="poll-heading"><h2>${e(row.title)}</h2>${button('refresh', 'Refresh responses', false, loading)}</div>
-        <p class="poll-muted">${statusText(row)} · ${replies} of ${row.guests.length} replied${deadline ? ` · Voting ends ${e(deadline)}` : ''}</p>
+      <header class="poll-detail-heading">
+        <div class="poll-heading">${back}${button('refresh', 'Refresh responses', false, loading)}</div>
+        <div>
+          <h2 tabindex="-1" data-poll-focus="heading">${e(row.title)}</h2>
+          <p class="poll-muted">${row.status === 'open' ? '' : statusText(row) + ' · '}${replyCount(row)}${row.status === 'open' ? ` · ${e(pollDate(row))}` : ''}</p>
+        </div>
       </header>
       ${chosen ? row.reschedule ? renderReschedule(row, chosen) : `<section class="poll-card poll-stack"><h3>Chosen time</h3><p>${e(formatTime(row.times[chosen.time_index]!, row.timezone))}</p>
         ${chosen.event.status === 'created' ? `<div class="poll-actions">${button('open-created', 'Open calendar event', true)}</div>`
@@ -344,23 +287,27 @@ export const mountAvailabilityPollPanel = (opts: {
       </section>` : ''}
       <div class="poll-stack poll-detail-workspace">
         <section class="poll-stack poll-detail-times">
-          <h3>Offered times</h3>
-          <fieldset aria-label="Offered times" class="poll-list"${busy ? ' disabled' : ''}>
-            ${row.times.map((time, slot) => {
-              const count = `${time.available_count} of ${row.guests.length} available`;
-              const past = time.start_at <= now();
-              const text = `<span class="poll-time-copy"><strong>${e(timeLabel(row, slot))}</strong><span class="poll-muted">${count}${time.available_count === row.guests.length ? ' · Everyone can make it' : ''}${past ? ' · Passed' : ''}</span></span>`;
-              return canChoose && !past ? `<label class="poll-card poll-time"><input type="radio" name="time" value="${slot}" ${attrs(`choose-${slot}`)}${slot === index ? ' checked' : ''}>${text}</label>`
-                : `<div class="poll-card poll-time">${text}</div>`;
-            }).join('')}
-          </fieldset>
+          <div class="poll-heading">
+            <h3 tabindex="-1" data-poll-focus="times-heading">Offered times</h3>
+            ${button('guests', 'Compare guests')}
+            <span class="poll-muted">Available</span>
+          </div>
+          ${offeredTimes(row, index, at, !!busy)}
+          ${showDecision ? renderDecision(row, index) : ''}
         </section>
-        ${showDecision ? renderDecision(row, index) : ''}
         <section class="poll-stack poll-detail-guests" aria-labelledby="poll-guests-heading">
-          <h3 id="poll-guests-heading">Guest responses</h3>
-          <p class="poll-muted" data-poll-response-summary role="status">${e(index === null && showDecision
-            ? 'Select a time to see who can attend.' : responseSummary(row, index))}</p>
-          <ul class="poll-list">${row.guests.map(guest => renderGuest(guest, row.status === 'open', index)).join('')}</ul>
+          <div class="poll-heading">
+            <h3 id="poll-guests-heading" tabindex="-1" data-poll-focus="guests-heading">Guest responses</h3>
+            ${button('times', 'Back to times')}
+          </div>
+          ${showDecision ? `<p data-poll-decision-time>${index === null ? 'Select a column to compare times.' : e(timeLabel(row, index))}</p>` : ''}
+          <p class="poll-muted" data-poll-response-summary role="status">${e(responseSummary(row, index))}</p>
+          <div class="poll-list poll-responses"${row.status === 'open' ? ' data-open' : ''}>
+            <div class="poll-guest poll-guest-header">
+              <span>Guest</span>${guestColumns(row, times, index, at, !!busy)}${row.status === 'open' ? '<span>Link</span>' : ''}
+            </div>
+            <ul class="poll-list">${row.guests.map(guest => renderGuest(guest, row.status === 'open', index, times)).join('')}</ul>
+          </div>
         </section>
       </div>
       ${row.status === 'open' ? confirm === 'close' ? `<div class="poll-stack"><p>Close this poll without choosing a time?</p><div class="poll-actions">
@@ -371,54 +318,119 @@ export const mountAvailabilityPollPanel = (opts: {
 
   const render = (focusKey?: string) => {
     if (disposed) return;
+    const scroll = pane();
+    const offset = scroll?.scrollTop;
     const previous = (doc.activeElement as HTMLElement | null)?.getAttribute('data-poll-focus');
     const content = isComposer ? renderCreate() : poll ? renderPoll(poll) : pollId
-      ? `<div class="poll-stack">${back}<h2>Availability poll</h2>${!loading ? button('refresh', 'Retry') : ''}</div>` : renderList();
+      ? `<div class="poll-stack">${back}<h2>Availability poll</h2>${!loading ? button('refresh', 'Retry') : ''}</div>` : renderDirectory(list, directory, loading);
     host.innerHTML = `<section class="reception-polls" aria-label="Availability polls" aria-busy="${Boolean(loading || busy)}">
-      ${error ? `<p role="alert" data-poll-error>${e(error)}</p>` : ''}
+      ${error ? `<p role="alert" tabindex="-1" data-poll-error>${e(error)}</p>` : ''}
       ${notice ? `<p role="status">${e(notice)}</p>` : loading ? '<p role="status">Loading polls…</p>' : ''}
       ${content}
     </section>`;
+    for (const field of host.querySelectorAll<HTMLInputElement>('[data-poll-link]')) {
+      const id = field.getAttribute('data-poll-link') ?? '';
+      const link = links.get(id)?.share_url_once;
+      if (link) paintSecretLink(field, link, shownLinks.has(id));
+    }
+    if (scroll && offset) scroll.scrollTop = offset;
     const focus = focusKey ?? previous;
     if (!focus) return;
     const control = Array.from(host.querySelectorAll<HTMLElement>('[data-poll-focus]'))
       .find(el => el.getAttribute('data-poll-focus') === focus);
     control?.focus({ preventScroll: focus !== 'reschedule-heading' });
-    // Link controls appear below the guest's row. Bring them above the decision bar.
-    if (focusKey?.startsWith('mint:') || focusKey?.startsWith('link:')) {
+    // Keep newly opened private link controls in view.
+    if (focusKey?.startsWith('mint:') || focusKey?.startsWith('link:') || focusKey === 'close') {
       control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   };
 
   const readError = (cause: unknown) => classifyRpcError(cause).code === 'unknown_method'
     ? 'Update your Recued server to use availability polls.' : humanizeRpcError(cause);
+  const pollLinks = () => Array.from(host.querySelectorAll<HTMLAnchorElement>('a[data-poll-id]'));
+  const readDirectory = async (append: boolean) => {
+    const previous = list;
+    if (append && !previous?.next_cursor) return;
+    const ownsFocus = focusTracker.capture();
+    loading = true; error = ''; render();
+    try {
+      const result = await readPollPages(cursor => {
+        if (disposed) throw new Error('Poll directory closed.');
+        return conn('reception.availability_poll.list', cursor ? { cursor } : undefined);
+      }, append ? 1 : directory.pages, append ? previous : undefined);
+      if (disposed) return;
+      list = result.list;
+      directory.pages = append ? directory.pages + 1 : result.count;
+    } catch (cause) { error = readError(cause); }
+    finally { loading = false; render(); }
+    if (disposed) return;
+    if (error) {
+      if (ownsFocus()) host.querySelector<HTMLElement>('[data-poll-error]')?.focus();
+      return;
+    }
+    const origin = directory.origin;
+    directory.origin = undefined;
+    if (!ownsFocus()) return;
+    if (!origin && !append && !previous) return;
+    const oldIds = new Set(previous?.polls.map(row => row.poll_id));
+    const link = pollLinks().find(node => origin ? node.dataset.pollId === origin.id : append && !oldIds.has(node.dataset.pollId!));
+    if (link) {
+      const scroll = pane();
+      if (origin && scroll) scroll.scrollTop = origin.scrollTop;
+      link.focus({ preventScroll: true });
+      link.closest('li')?.scrollIntoView({ block: 'nearest' });
+    } else {
+      // A changed status may exclude the original poll from these results.
+      const target = origin ? '[data-poll-field="search"]' : append ? '[data-poll-action="more"]' : '[data-poll-action="refresh"]';
+      const control = host.querySelector<HTMLElement>(target) ?? host.querySelector<HTMLElement>('[data-poll-field="search"]');
+      (control ?? host.querySelector('h2'))?.focus();
+    }
+  };
+
   const load = async (more = false) => {
     if (loading || busy || disposed || isComposer) return;
+    if (!pollId) return readDirectory(more);
+    const initial = !poll;
+    const ownsFocus = focusTracker.capture();
     const focus = (doc.activeElement as HTMLElement | null)?.getAttribute('data-poll-focus') ?? undefined;
     loading = true; error = ''; notice = ''; render();
     try {
-      if (pollId) {
-        const current = await conn('reception.availability_poll.get', { poll_id: pollId });
-        if (disposed) return;
-        poll = current; review = null;
-        for (const [id, link] of links) {
-          if (current.status !== 'open' || !current.guests.some(guest => guest.invite_id === id && guest.link_version === link.link_version)) links.delete(id);
-        }
-        if (!current.reschedule && (current.status === 'open' || current.status === 'expired') && calendars === null && !calendarError) void loadCalendars();
-      } else {
-        const result = await conn('reception.availability_poll.list', more && cursor ? { cursor } : undefined);
-        if (disposed) return;
-        list = more ? [...list, ...result.polls] : result.polls;
-        cursor = result.next_cursor;
+      const current = await conn('reception.availability_poll.get', { poll_id: pollId });
+      if (disposed) return;
+      poll = current; review = null; confirm = null;
+      for (const [id, link] of links) {
+        if (current.status !== 'open' || !current.guests.some(guest => guest.invite_id === id && guest.link_version === link.link_version)) { links.delete(id); shownLinks.delete(id); }
       }
+      if (!current.reschedule && (current.status === 'open' || current.status === 'expired') && calendars === null && !calendarError) void loadCalendars();
     } catch (cause) { error = readError(cause); }
-    finally { loading = false; render(focus); }
+    finally { loading = false; render(ownsFocus() ? focus : undefined); }
+    if (error && ownsFocus()) host.querySelector<HTMLElement>('[data-poll-error]')?.focus();
+    if (initial && !disposed && ownsFocus()) {
+      const header = host.querySelector<HTMLElement>('.poll-detail-heading');
+      header?.querySelector('h2')?.focus({ preventScroll: true });
+      const scroll = pane();
+      if (scroll && header && host.getBoundingClientRect().bottom > scroll.getBoundingClientRect().bottom) {
+        scroll.scrollTop += header.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 5;
+      }
+    }
+  };
+
+  // Calendar discovery can settle after the owner has started comparing.
+  // Replace the picker alone so their selection, scroll and focus survive.
+  const updateCalendar = () => {
+    if (disposed || !poll) return;
+    const picker = host.querySelector<HTMLElement>('.poll-decision-calendar');
+    if (picker) picker.innerHTML = renderCalendar();
+    const choose = host.querySelector<HTMLButtonElement>('[data-poll-action="choose"]');
+    if (choose) choose.disabled = !!busy || chooseDisabled(poll);
   };
 
   const loadCalendars = async () => {
+    const ownsFocus = focusTracker.capture();
+    const restore = (doc.activeElement as HTMLElement | null)?.dataset.pollAction === 'calendars';
     if (checkingCalendars) return;
     const preferred = calendarIndex === null ? undefined : calendars?.[calendarIndex];
-    checkingCalendars = true; calendarError = ''; calendars = null; calendarIndex = null; render();
+    checkingCalendars = true; calendarError = ''; calendars = null; calendarIndex = null; updateCalendar();
     try {
       const result = await conn('collection.calendar.event.destinations', undefined);
       if (disposed) return;
@@ -427,11 +439,15 @@ export const mountAvailabilityPollPanel = (opts: {
         && calendar.calendar_id === preferred.calendar_id && calendar.incarnation === preferred.incarnation) : -1;
       calendarIndex = matched >= 0 ? matched : calendars.length === 1 ? 0 : null;
     } catch (cause) { calendarError = readError(cause); }
-    finally { checkingCalendars = false; render(); }
+    finally {
+      checkingCalendars = false;
+      updateCalendar();
+      if (restore && ownsFocus()) host.querySelector<HTMLElement>('[data-poll-action="calendars"]')?.focus();
+    }
   };
 
   const run = async <T>(action: string, work: () => Promise<T>, completed: (result: T) => void, focus?: string) => {
-    if (busy || disposed) return;
+    if (busy || loading || disposed) return;
     busy = action; error = ''; notice = ''; render();
     try {
       const result = await work();
@@ -439,7 +455,11 @@ export const mountAvailabilityPollPanel = (opts: {
       busy = null;
       completed(result);
     } catch (cause) { error = readError(cause); }
-    finally { busy = null; render(focus ?? action); }
+    finally {
+      busy = null;
+      render(focus ?? action);
+      if (error && !disposed) host.querySelector<HTMLElement>('[data-poll-error]')?.focus();
+    }
   };
 
   const onSubmit = (event: Event) => {
@@ -470,6 +490,17 @@ export const mountAvailabilityPollPanel = (opts: {
     const target = event.target as HTMLInputElement;
     const name = target.getAttribute('data-poll-field');
     if (!name || busy) return;
+    if (name === 'search' || name === 'status') {
+      if (!list || loading) return;
+      // A search change can fire on pointer-down when the field blurs.
+      // Keep the target of the pending click mounted if the input already ran.
+      const key = name === 'search' ? 'query' : 'status';
+      if (directory[key] === target.value) return;
+      directory[key] = target.value;
+      const results = host.querySelector<HTMLElement>('[data-poll-results]');
+      if (results) results.innerHTML = directoryResults(list, directory, false);
+      return;
+    }
     if (name === 'calendar' || name.startsWith('choose-')) {
       if (name === 'calendar') calendarIndex = target.value === '' ? null : Number(target.value);
       else if (target.checked && timeIndex !== Number(target.value)) {
@@ -511,20 +542,46 @@ export const mountAvailabilityPollPanel = (opts: {
     const action = target?.getAttribute('data-poll-action');
     const value = target?.getAttribute('data-poll-value') ?? '';
     if (!action || busy) return;
+    if (action === 'show-link') {
+      if (shownLinks.has(value)) shownLinks.delete(value);
+      else shownLinks.add(value);
+      render(`show-link:${value}`);
+      return;
+    }
     if (action === 'refresh' || action === 'more') { void load(action === 'more'); return; }
+    if (action === 'clear') {
+      directory.query = ''; directory.status = '';
+      render('search');
+      return;
+    }
     if (action === 'calendars') { void loadCalendars(); return; }
     if (action === 'add-time' && fields.times.length < LIMITS.max_times) { fields.times.push(''); fields.repeats.push(''); requestId = null; render(`time-${fields.times.length - 1}`); return; }
     if (action === 'remove-time' && fields.times.length > LIMITS.min_times) { fields.times.splice(Number(value), 1); fields.repeats.splice(Number(value), 1); requestId = null; render(`time-${Math.min(Number(value), fields.times.length - 1)}`); return; }
     const row = poll;
     if (!row) return;
+    if (action === 'guests' || action === 'times') {
+      const heading = host.querySelector<HTMLElement>(`[data-poll-focus="${action}-heading"]`);
+      heading?.focus({ preventScroll: true });
+      heading?.closest('section')?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (action === 'compare') {
+      const slot = Number(value);
+      if (row.times[slot] && row.times[slot].start_at > now()) {
+        host.querySelector<HTMLInputElement>(`input[name="time"][value="${slot}"]`)?.click();
+      }
+      return;
+    }
     if (action === 'cancel-confirm' || action === 'confirm-link' || action === 'confirm-close') {
+      const previous = confirm;
       confirm = action === 'confirm-link' ? value : action === 'confirm-close' ? 'close' : null;
-      render(action === 'confirm-link' ? `mint:${value}` : action === 'confirm-close' ? 'close' : undefined);
+      render(action === 'confirm-link' ? `mint:${value}` : action === 'confirm-close' ? 'close'
+        : previous === 'close' ? 'confirm-close' : `confirm-link:${previous}`);
       return;
     }
     if (action === 'mint') {
       void run(action, () => conn('reception.availability_poll.link', { poll_id: row.poll_id, invite_id: value }), result => {
-        links.set(value, result); confirm = null;
+        links.set(value, result); shownLinks.delete(value); confirm = null;
         const guest = row.guests.find(item => item.invite_id === value);
         if (guest) guest.link_version = result.link_version;
       }, `link:${value}`);
@@ -542,7 +599,7 @@ export const mountAvailabilityPollPanel = (opts: {
       });
     } else if (action === 'close' && confirm === 'close') {
       void run(action, () => conn('reception.availability_poll.close', { poll_id: row.poll_id }), result => {
-        confirm = null; poll = result; links.clear();
+        confirm = null; poll = result; links.clear(); shownLinks.clear();
       }, 'refresh');
     } else if (action === 'choose' && !chooseDisabled(row) && timeIndex !== null) {
       const calendar = calendarFor(row);
@@ -556,7 +613,7 @@ export const mountAvailabilityPollPanel = (opts: {
         if (!row.reschedule) { opts.openEvent(result); return; }
         poll = { ...row, status: 'chosen', revision: row.revision + 1,
           chosen: { time_index: chosenIndex, calendar: result.calendar, event: { status: 'ready' } } };
-        links.clear();
+        links.clear(); shownLinks.clear();
         review = result.reschedule ?? null;
       }, row.reschedule ? 'reschedule-heading' : undefined);
     } else if (action === 'resume') {
@@ -593,14 +650,21 @@ export const mountAvailabilityPollPanel = (opts: {
   host.addEventListener('input', onInput);
   host.addEventListener('change', onInput);
   host.addEventListener('submit', onSubmit);
+  const scroll = pane();
+  if (scroll) scroll.scrollTop = 0;
   if (isComposer) render();
   else void load();
   return {
+    remember(id: string) {
+      if (list && pollLinks().some(link => link.dataset.pollId === id)) {
+        directory.origin = { id, scrollTop: pane()?.scrollTop ?? 0 };
+      }
+    },
     hasInFlightWork: () => busy !== null,
     hasUnsavedChanges: () => isComposer && !created
       && (fields.title !== initial.title || fields.guests !== initial.guests || fields.duration !== initial.duration || fields.times.some(Boolean)),
     dispose: () => {
-      disposed = true; links.clear();
+      disposed = true; links.clear(); shownLinks.clear(); focusTracker.dispose();
       host.removeEventListener('click', onClick);
       host.removeEventListener('input', onInput);
       host.removeEventListener('change', onInput);

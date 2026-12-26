@@ -57,6 +57,7 @@
 
 import { calendarDayMs, DAY_MS, zoneOffsetMsAt, zonedWallClockToEpochMs } from '@recued/contracts';
 
+import { clockOf } from './date.js';
 import type { TransformFn } from './types.js';
 
 interface Day { readonly y: number; readonly m: number; readonly d: number }
@@ -86,14 +87,6 @@ const addMonths = (day: Day, n: number): Day => {
 
 /** 0 Sunday … 6 Saturday. */
 const weekdayOf = (day: Day): number => new Date(Date.UTC(day.y, day.m - 1, day.d)).getUTCDay();
-
-/** The zone a step names: `''` none (the server process's clock, as the other
- *  date transforms read it), `null` one the platform does not know. */
-const zoneParam = (v: unknown): string | null => {
-  const zone = typeof v === 'string' ? v.trim() : '';
-  if (zone === '') return '';
-  return zonedWallClockToEpochMs('2000-01-01', zone) === null ? null : zone;
-};
 
 /** The owner's day and clock at an instant. */
 const localAt = (ms: number, zone: string): { day: Day; clock: Clock } => {
@@ -400,7 +393,7 @@ const without = (text: string, start: number, end: number): string => {
 };
 
 export const date_from_text: TransformFn = (p, ctx) => {
-  const zone = zoneParam(p.time_zone);
+  const zone = clockOf(p.time_zone, ctx);
   if (zone === null) return null;
   let defaultClock: Clock = { h: 9, min: 0 };
   if (p.default_time !== undefined && p.default_time !== null && p.default_time !== '') {

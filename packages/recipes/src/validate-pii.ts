@@ -25,9 +25,11 @@
  */
 
 import {
-  PII_LIST_SEGMENT,
   deriveAutoPiiFieldInjections,
   isBatchCapableAISlug,
+  PII_LIST_SEGMENT,
+  piiPlaceText,
+  piiTagsFor,
   tracePiiFlow,
 } from '@recued/contracts';
 import type {
@@ -64,18 +66,18 @@ export interface RecipePiiValidation {
   injection_plan: AutoPiiInjectionPlan;
 }
 
-const formatKinds = (kinds: readonly string[]): string => kinds.join('/');
+/** What a place holds: of a text with an address in it, the address. */
+const formatKinds = (kinds: readonly string[]): string => {
+  const inIt = kinds.filter((k) => k !== 'content');
+  return (inIt.length > 0 ? inIt : kinds).join('/');
+};
 
 /** The `llm.pii_fields` path that would tag this content path, or null where no tag
- *  can reach it — the same walk the trace credits a tag with: `llm.data` only, no
- *  `[]` crossing, except the item-relative paths of an authored batch call. */
+ *  can reach it — the same walk the trace credits a tag with: `llm.data` only, and
+ *  from inside an entry under an authored batch call. */
 const contentTagPath = (c: PiiLegacyContentPath, f: PiiEgressFinding): string | null => {
-  if (c.input_key !== 'llm.data') return null;
-  const segs = c.path.split('.');
-  const isBatchPath = segs[0] === PII_LIST_SEGMENT;
-  if (isBatchPath && !f.declared.batch) return null;
-  const tagPath = isBatchPath ? segs.slice(1).join('.') : c.path;
-  return tagPath !== '' && !tagPath.split('.').includes(PII_LIST_SEGMENT) ? tagPath : null;
+  const path = f.declared.batch && c.path.startsWith(PII_LIST_SEGMENT) ? c.path.slice(PII_LIST_SEGMENT.length + 1) : c.path;
+  return c.input_key === 'llm.data' && path !== '' && Object.hasOwn(piiTagsFor('', { [path]: ['content'] }), path) ? path : null;
 };
 
 const quoted = (items: readonly string[]): string => items.map((i) => `'${i}'`).join(', ');
@@ -100,12 +102,9 @@ export const validateRecipePii = (
 
   const bracketHint = (stepId: string): string => {
     switch (gapReason.get(stepId)) {
-      case 'list_crossing':
-        return 'the PII sits inside a nested record list a tag path cannot reach — '
-          + 'protect the list itself upstream with a pii-protect / pii-restore bracket';
       case 'unstructured_payload':
-        return 'the payload is an interpolated string — protect the structured source '
-          + 'fields upstream with a pii-protect / pii-restore bracket, then interpolate the aliased values';
+        return 'it is in a text, or is the whole payload — protect the source fields upstream with a '
+          + 'pii-protect / pii-restore bracket, then put the aliased values into the text';
       case 'slug_not_contracted':
       default:
         return 'alias upstream with a pii-protect / pii-restore bracket '
@@ -115,8 +114,8 @@ export const validateRecipePii = (
 
   for (const f of trace.findings) {
     if (f.verdict === 'pii_reaches_llm') {
-      const paths = f.uncovered
-        .map((u) => `${u.input_key}${u.path ? `.${u.path}` : ''} (${formatKinds(u.kinds)})`)
+      const paths = [...new Set(f.uncovered
+        .map((u) => `${[u.input_key, piiPlaceText(u.path)].filter((part) => part !== '').join('.')} (${formatKinds(u.kinds)})`))]
         .join(', ');
       const hint = injectable.has(f.step_id)
         ? 'declaring llm.pii_fields on these paths (or letting auto-PII inject it) aliases them before egress'
@@ -167,7 +166,7 @@ export const validateRecipePii = (
     if (f.legacy_content.length === 0) continue;
     const entries = [...new Set(f.legacy_content.map((c) => c.entry))].sort();
     const paths = [...new Set(f.legacy_content.map(
-      (c) => `${c.input_key}${c.path ? `.${c.path}` : ''}`,
+      (c) => [c.input_key, piiPlaceText(c.path)].filter((part) => part !== '').join('.'),
     ))].sort();
     const tagPaths = f.legacy_content.map((c) => contentTagPath(c, f));
     const one = entries.length === 1;

@@ -202,6 +202,16 @@ describe('Run palette page argument binding', () => {
     }
   });
 
+  it('fills a setting that names another pack’s records from that pack’s page alone', () => {
+    const elsewhere = recipe({ account: hint('record_ref', { entity: 'owner.customers.customer' }) }, 'owner/another-pack');
+    expect(recipePagePrefill(elsewhere, context(customer())).config).toEqual({ account: 'customer-1' });
+    // One of the same kind in the recipe's own pack is not what it asks for, and neither is one of a third.
+    for (const pack_slug of ['another-pack', 'third-pack']) {
+      expect(recipePagePrefill(elsewhere, context({ ...customer(), owner: { publisher: 'owner', pack_slug } })).config).toEqual({});
+    }
+    expect(recipePagePrefill(recipe({ customer_id: null }, 'owner/another-pack'), context(customer())).config).toEqual({});
+  });
+
   it('respects the record reference entity and equality scope', () => {
     const variables = {
       wrong_kind: hint('record_ref', { entity: 'invoice' }),

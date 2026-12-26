@@ -1,4 +1,4 @@
-import type { ReceptionIntakeRecipePairView, ServerRecipeListEntry } from '@recued/contracts';
+import type { ReceptionIntakeRecipePairView, ReceptionPairPermissions, ServerRecipeListEntry } from '@recued/contracts';
 
 /** The real owner page, with exact pair observations and controllable transport. */
 export const installReceptionPairingFixture = () => {
@@ -18,14 +18,36 @@ export const installReceptionPairingFixture = () => {
   if(params.has('pair_stale')) state.pair=params.has('pair_corrupt')?{endpoint_id,status:'stale',binding:null,created_at:null,updated_at:null}:{endpoint_id,status:'stale',binding:ready().binding!,created_at:100,updated_at:101};
   if(params.has('pair_fork') && state.pair.status==='ready' && state.pair.pair_subject==='form') state.pair={...state.pair,claim_configuration_authoring:{status:'fork_required'}};
   if(params.has('pair_blocked') && state.pair.status==='ready' && state.pair.pair_subject==='form') state.pair={...state.pair,claim_configuration_readiness:{status:'blocked',configuration:null,blockers:['claim_configuration_missing','stripe_connection_missing','template_missing']}};
+  const authority: { permissions?: ReceptionPairPermissions } = view.__pairAuthority = {};
+  const operation_ids = ['work.create:task', 'mail.send'];
+  const review = () => ({
+    kind: 'intake_form', display_name: 'Customer intake', availability: 'disabled',
+    ...(state.pair.status === 'ready' && authority.permissions ? { permissions: authority.permissions } : {}),
+  });
   view.__receptionFixture = async(method:string,raw:unknown) => {
     const prior=await original(method,raw);if(prior) return prior;
     const args=raw as Record<string,any>;
     if(method==='recipe.list')return {result:{recipes:structuredClone(state.recipes)}};
-    if(method==='reception.intake_recipe_pair.get')return {result:structuredClone(state.pair)};
+    if(method==='reception.intake_recipe_pair.get')return {result:structuredClone({
+      ...state.pair, ...(args.include_review ? {review:review()} : {}),
+    })};
     if(method==='reception.intake_recipe_pair.bind') {
       state.pair=ready(args.recipe_id,(state.pair.updated_at??100)+1);
-      return {result:{outcome:'updated',pair:structuredClone(state.pair),door:state.refuse?{status:'refused',reason:'dynamic_dispatch',step_id:'dispatch',detail:'The recipe chooses its operation dynamically.'}:state.consent&&!args.confirm_capability?{status:'needs_consent',added:['work.create:task','mail.send'],removed:[],operation_ids:['work.create:task','mail.send']}:{status:'bound',contract_id:'door-fixture',operation_ids:['work.create:task','mail.send'],unchanged:false}}};
+      const permissions: ReceptionPairPermissions = state.refuse
+        ? { status: 'refused', reason: 'dynamic_dispatch', step_id: 'dispatch', detail: 'The recipe chooses its operation dynamically.' }
+        : state.consent && (!args.confirm_capability || (params.has('pair_unattended') && !args.standing_closure))
+          ? { status: 'needs_consent', review_id: 'a'.repeat(64), added: operation_ids, removed: [], operation_ids,
+            // A recipe that changes something and answers the visitor: only the box makes it possible.
+            ...(params.has('pair_unattended') ? { needs_unattended: true as const } : {}) }
+          : { status: 'approved', operation_ids, ingredient_ids: [], connection_names: [], asks_anyway: [], standing_closure: !!args.standing_closure };
+      authority.permissions = permissions;
+      if (params.has('pair_notify')) view.__app.fireMessage({
+        type: 'server_event', event: { kind: 'reception.endpoint_changed', op: 'pair_bind', endpoint_id, cursor: Date.now() },
+      });
+      const door = permissions.status === 'approved'
+        ? { status: 'bound', contract_id: 'door-fixture', operation_ids, unchanged: false }
+        : permissions;
+      return { result: { outcome: 'updated', pair: structuredClone(state.pair), door } };
     }
     if(method==='reception.intake_recipe_pair.configure'){
       if(!state.pair.binding)return{error:{code:'bad_request',message:'No ready pair'}};Object.assign(configuration,args.configuration);state.pair={endpoint_id,status:'stale',binding:state.pair.binding,created_at:100,updated_at:102};

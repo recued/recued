@@ -38,7 +38,7 @@ export const renderFilePreviewBlock = (
   const record = asRecord(data);
   if (record === null) {
     return data === null || data === undefined
-      ? renderBlockEmpty('file preview')
+      ? renderBlockEmpty('file preview', label)
       : renderBlockError('file_preview', 'expected one file descriptor');
   }
   // D-274 — either shape identifies a file; neither is drawable here. The inline

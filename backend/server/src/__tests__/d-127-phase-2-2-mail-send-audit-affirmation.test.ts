@@ -150,7 +150,7 @@ interface Harness {
   close(): void;
 }
 
-const newHarness = (): Harness => {
+const newHarness = (send?: MailProvider['send']): Harness => {
   const dir = mkdtempSync(join(tmpdir(), 'd-127-p2-2-'));
   const dataDir = join(dir, 'data');
   mkdirSync(dataDir, { recursive: true });
@@ -170,7 +170,7 @@ const newHarness = (): Harness => {
   };
   const collection = createMailCollection({
     db, blobs, gate, bus, slug: 'work',
-    provider,
+    provider: send ? { ...provider, send } : provider,
     config: () => config,
     auditLog: audit.log,
   });
@@ -193,8 +193,8 @@ const newHarness = (): Harness => {
 };
 
 let harnessRefs: Harness[] = [];
-const withHarness = (): Harness => {
-  const h = newHarness();
+const withHarness = (send?: MailProvider['send']): Harness => {
+  const h = newHarness(send);
   harnessRefs.push(h);
   return h;
 };
@@ -373,5 +373,29 @@ describe('D-210 finding 3b — sealed-recipient audit redaction', () => {
     );
     const detail = detailOf(h);
     expect(detail.recipients).toEqual(['bob@example.com']);
+  });
+});
+
+/** 2026-12-24 — a message with a private link in it, such as a client's upload link. Each provider leaves out words that
+ *  repeat the link (`withheld-text.test.ts`); the row looks once more, for one that does not. */
+describe('the audit row of a message with a private link', () => {
+  const SECRET = 'q7Rk-_3fZbVn0sYtLxWm';
+  const message = { instance: 'work', to: ['ana@client.example'], subject: 's', body_text: `https://upload.example/${SECRET}` };
+  const QUOTED = `Refused: ${message.body_text}`;
+  const NOT_KEPT = 'The mail provider’s words are not kept here, because they repeat the private link in the email.';
+  const wordsKept = async (end: 'refused' | 'warned', args: object, internal?: { withhold: string }) => {
+    const h = withHarness(async () => {
+      if (end === 'refused') throw new Error(QUOTED);
+      return { source_id: 's-1', message_id: '<m-1@owner.example>', sent_at: 1, warnings: [{ code: 'MAIL_SEND_APPEND_FAILED', message: QUOTED }] };
+    });
+    await handleCollectionMailSend({ registry: h.registry }, { ...message, ...args }, internal).catch(() => undefined);
+    const { error, warnings } = JSON.parse(h.audit.rows.find((row) => row.action === 'mail_send')!.detail!) as MailSendAuditDetail;
+    return [error, ...warnings ?? []].flatMap((one) => one ? [one.message] : []);
+  };
+
+  it.each(['refused', 'warned'] as const)('⛔ keeps none of the words that repeat it: %s', async (end) => {
+    expect(await wordsKept(end, {}, { withhold: SECRET })).toEqual([NOT_KEPT]);
+    // Any other message keeps them, and no caller from outside can have them left out.
+    for (const args of [{}, { withhold: SECRET }]) expect(await wordsKept(end, args)).toEqual([QUOTED]);
   });
 });

@@ -1,7 +1,7 @@
 import { PURSUIT_CLASS_ID, PURSUIT_DAYS, YOURS_PURSUIT_OUTLINE_RECENT_DAYS, isAssetDate, pursuitDays, pursuitDaysWords, pursuitHowOften, pursuitMilestoneIdeas,
   pursuitAmountIn, pursuitTargetKind, readPursuitAmount, PURSUIT_OFF, type Asset, type AssetAnchor, type AssetPatch,
   type AssetReading, type BodyGoalProgress, type PursuitDay, type PursuitEnding, type PursuitHowOftenChoice, type PursuitTargetKind, type YoursPursuitOutline,
-  type YoursPursuitSchedule } from '@recued/contracts';
+  type PursuitMilestoneWait, type YoursPursuitSchedule } from '@recued/contracts';
 import { yoursCalendarDate } from './yours-dates.js';
 import { goalProgressWords, goalTimeWords } from './body-goal-words.js';
 
@@ -38,22 +38,60 @@ export const pursuitPlace = (asset: Pick<Asset, 'anchors'>): string | undefined 
   return words ? words : undefined;
 };
 /** 2026-11-30 (the owner: "it is a better way for user to see what to expect from model") — How often, as the form offers
- *  it, what the owner can expect of each, and the pursuit's page line. */
-export const PURSUIT_HOW_OFTEN_WORDS: Readonly<Record<PursuitHowOftenChoice, { choice: string; expect: string; fact: string }>> = {
-  daily: { choice: 'Daily', fact: 'Daily: a step on any morning you have not done it',
-    expect: 'Your morning suggestions can include a step on it any day you have not done it yet, and Ask me in the evening asks every evening.' },
-  weekly: { choice: 'Weekly', fact: 'Weekly: a step after a week without it',
-    expect: 'A step comes only once a week has passed since you last did it and since it last came up, and Ask me in the evening asks the same way.' },
-  monthly: { choice: 'Monthly', fact: 'Monthly: a step after a month without it',
+ *  it, what the owner can expect of each, and what its page says of it (`pursuitHowOftenLine`).
+ *  2026-12-16 (D-342 §84) — Daily and Weekly as the server's scale has them (`stepDueOn`): a step on the fifth of its days,
+ *  or two weeks on, sooner as a date nears; once Pace judges a total, the pace in place of its own date. Monthly was
+ *  already one a month, and no date or pace moves it. */
+export const PURSUIT_HOW_OFTEN_WORDS: Readonly<Record<PursuitHowOftenChoice, {
+  choice: string; expect: string; fact: string;
+  /** What it means with some days of the week left out, where that differs. */
+  on_some_days?: string;
+  /** Whether a date or the pace can bring its step sooner. */
+  sooner?: true;
+}>> = {
+  daily: { choice: 'Daily', fact: 'a step after five days without it', on_some_days: 'a step after five of those days without it, two weeks at most',
+    sooner: true,
+    expect: 'A step comes once five of its days have passed since you last did it and since it last came up, two weeks at most. '
+      + 'It comes sooner as a date nears, on each of its days at the end. Once Pace says On track, Behind or Far behind, that '
+      + 'stands in for its own date: sooner while you are behind. Ask me in the evening asks on the same days.' },
+  weekly: { choice: 'Weekly', fact: 'a step after two weeks without it', sooner: true,
+    expect: 'A step comes once two weeks have passed since you last did it and since it last came up, and every week as a date '
+      + 'gets close. Once Pace says On track, Behind or Far behind, that stands in for its own date: every week while you are '
+      + 'behind. '
+      + 'Ask me in the evening asks the same way.' },
+  monthly: { choice: 'Monthly', fact: 'a step after a month without it',
     expect: 'A step comes only once a month has passed since you last did it and since it last came up, and Ask me in the evening asks the same way.' },
   // 2026-12-08 (D-342 §47; the owner: "as long as user is able to take it off") — the pursuit kept, and never brought up.
-  off: { choice: 'Off', fact: 'Off: no steps and no evening question',
+  off: { choice: 'Off', fact: 'no steps and no evening question',
     expect: 'Recued does not bring it up: no step in your morning suggestions, and Ask me in the evening does not ask. It stays here for you to record.' },
+};
+/** 2026-12-16 (D-342 §84 slice 3; the owner: "wait until a few weeks of sessions are in, or unless user set it manually")
+ *  — a milestone idea's wait on its page, as the server's `milestoneDue` has it. */
+export const PURSUIT_MILESTONE_WAIT_WORDS: Readonly<Record<PursuitMilestoneWait, string>> = {
+  milestone: 'None while a milestone is on its path',
+  sessions: 'After sessions in three different weeks, or once you set a milestone',
+  set: 'Once you set or take a milestone',
+  break: 'After your next session',
+};
+/** 2026-12-16 (D-342 §84) — a pursuit's How often on its page: the choice, its days when not every day, what it means, and
+ *  what brings its step sooner, as the server's `pursuitStepScale` has it: a date nearing; once its Pace judges a total
+ *  (on track, behind or far behind), being behind or a milestone nearing, its own date going by the pace; and with its
+ *  target reached, a milestone nearing only. */
+export const pursuitHowOftenLine = (asset: Asset, schedule?: YoursPursuitSchedule): string => {
+  const choice = pursuitHowOften(asset.settings); const words = PURSUIT_HOW_OFTEN_WORDS[choice];
+  const days = pursuitDays(asset.settings);
+  const some = !everyPursuitDay(days) && choice !== PURSUIT_OFF;
+  const own = schedule?.pursuit_id === asset.id ? schedule : undefined;
+  const state = own?.pace?.state;
+  const judged = state === 'on_track' || state === 'behind' || state === 'far_behind';
+  const sooner = words.sooner !== true ? '' : judged ? ', sooner while behind or as a milestone nears'
+    : own?.target_reached === true ? ', sooner as a milestone nears' : ', sooner as a date nears';
+  return `${words.choice}${some ? `, only on ${pursuitDaysWords(days)}` : ''}: ${some && words.on_some_days ? words.on_some_days : words.fact}${sooner}`;
 };
 
 /** 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of weekend
  *  or every x day?") — what the form says of Days of week under its boxes. */
-export const PURSUIT_DAYS_EXPECT = 'It comes up only on the days ticked: once How often has passed, a step or the evening\'s question waits for the next of them.';
+export const PURSUIT_DAYS_EXPECT = 'It comes up only on the days ticked, and Daily counts only those. A step or the evening\'s question due on another day waits for the next of them.';
 /** Whether a pursuit comes up every day of the week, as it does with none ticked off. */
 export const everyPursuitDay = (days: readonly PursuitDay[]): boolean => PURSUIT_DAYS.every((day) => days.includes(day));
 
@@ -97,8 +135,13 @@ export const pursuitScheduleRows = (schedule: YoursPursuitSchedule | undefined, 
       : evening.last_on === today ? `Asked today · next from ${yoursCalendarDate(evening.from)}`
         : `${evening.from <= today ? 'This evening' : `From ${yoursCalendarDate(evening.from)}`}${since(evening.last_on, 'asked')}`]);
   const milestone = schedule.milestone;
-  if (milestone) rows.push(['Milestone idea', `${milestone.once_moved ? 'Once you do it, or your progress or Where I am moves' : milestone.from <= today ? 'Can come now' : ''}`
-    + `${milestone.from > today ? `${milestone.once_moved ? ', from ' : 'From '}${yoursCalendarDate(milestone.from)}` : ''}, then at most once a season`]);
+  // 2026-12-16 (D-342 §84 slice 3) — what it waits for besides the day, as the morning reads it; with none, the day, and
+  //   what the one after waits for: a season, or, from a server before 2026-12-24 (§101), a milestone the owner sets or
+  //   takes. A wait this page does not know, from a newer server, is still a wait.
+  if (milestone) rows.push(['Milestone idea', milestone.waits !== undefined ? (PURSUIT_MILESTONE_WAIT_WORDS[milestone.waits] as string | undefined) ?? 'Not yet'
+    : `${milestone.once_moved ? 'Once you do it, or your progress or Where I am moves' : milestone.from <= today ? 'Can come now' : ''}`
+      + `${milestone.from > today ? `${milestone.once_moved ? ', from ' : 'From '}${yoursCalendarDate(milestone.from)}` : ''}`
+      + (milestone.then === 'set' ? ', then the next once you set or take a milestone' : ', then at most once a season')]);
   return rows;
 };
 
@@ -140,6 +183,15 @@ const targetIn = (target: string, unit: string): number | undefined => {
   if (/^\d+(?:\.\d+)?$/u.test(words)) return Number(words);
   const amount = readPursuitAmount(words);
   return amount && pursuitAmountIn(1, amount.unit, unit) === 1 ? amount.value : undefined;
+};
+// Only totals in the reading's unit have a meaningful fraction. A best can
+// improve in either direction, and a Body goal has its own progress words.
+export const pursuitTotal = (asset: Asset) => {
+  const reading = progressOf(asset);
+  if (!reading || reading.value < 0 || pursuitTargetKind(asset.attributes) === 'best') return;
+  const total = targetIn(targetWords(asset), reading.unit);
+  if (total !== undefined && Number.isFinite(total) && total > 0)
+    return { value: reading.value, total, unit: reading.unit };
 };
 /** §7 — each level by target date, a pursuit with none after those with one, then by name. */
 const byTarget = (a: Asset, b: Asset): number => {
@@ -228,8 +280,8 @@ export const pursuitFacts = (asset: Asset, place: 'line' | 'page' = 'line',
     // 2026-12-07 (D-342 §43) — and how it has gone so far, counted from what its History is made of; no field of its own.
     ...(place === 'page' && outline && outline.pursuit_id === asset.id ? [['So far', pursuitOutlineWords(outline)] as [string, string]] : []),
     // 2026-11-30 — on its page, How often and what to expect of it; 2026-12-05, with its Days of week when not every day.
-    ...(place === 'page' ? [['How often', `${PURSUIT_HOW_OFTEN_WORDS[pursuitHowOften(asset.settings)].fact}${everyPursuitDay(pursuitDays(asset.settings))
-      || pursuitHowOften(asset.settings) === PURSUIT_OFF ? '' : `, only on ${pursuitDaysWords(pursuitDays(asset.settings))}`}`, 'settings.how_often'] as [string, string, string]] : []),
+    //   2026-12-16 (D-342 §84) — and what brings its step sooner (`pursuitHowOftenLine`).
+    ...(place === 'page' ? [['How often', pursuitHowOftenLine(asset, schedule), 'settings.how_often'] as [string, string, string]] : []),
     ...(place === 'page' && schedule?.pursuit_id === asset.id ? pursuitScheduleRows(schedule, pursuitDays(asset.settings)) : []),
     // 2026-12-08 (D-342 §47) — on its page, after when it next comes up, its Milestone ideas when the owner turned them off.
     ...(place === 'page' && !pursuitMilestoneIdeas(asset.settings) ? [['Milestone ideas', 'Off: no milestone ideas for it', 'settings.milestone_ideas'] as [string, string, string]] : []),

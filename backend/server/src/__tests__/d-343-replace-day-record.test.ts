@@ -62,6 +62,18 @@ describe('D-343 — a newer record of the same day replaces the one waiting for 
     for (const run of ['run-2', 'run-3', 'run-4']) expect(w.receipts.get(run)).toBe('awaiting_approval');
   });
 
+  // 2026-12-25 (D-343 §10.66) — "leave the run out", asked about a day, is no version of its record.
+  it('neither replaces a record with a call that only takes something off its day, nor that call with a record', async () => {
+    const leave = { day: '2026-11-14', records: [], left_out: [{ title: 'Run' }] };
+    const w = world([{ ask_id: 'ask-1', run_ids: ['run-1'] }, { ask_id: 'ask-2', run_ids: ['run-2'] }, { ask_id: 'ask-3', run_ids: ['run-3'] }]);
+    w.hold(plan('1', 's1', '2026-11-14')); w.hold(plan('2', 's1', '2026-11-14', { args: leave }));
+    await w.replace({ tool: 'episode.record', args: leave, run_id: 'run-2' });
+    expect([w.plans.get('1')?.status, w.plans.get('2')?.status]).toEqual(['proposed', 'proposed']);
+    w.hold(plan('3', 's1', '2026-11-14'));
+    await w.replace({ tool: 'episode.record', args: { day: '2026-11-14', records: [{ title: 'Spanish lesson', outcome: 'done' }] }, run_id: 'run-3' });
+    expect(['1', '2', '3'].map((id) => w.plans.get(id)?.status)).toEqual(['cancelled', 'proposed', 'proposed']);
+  });
+
   it('stands down when the owner answered first, or when the ask is a round\'s one approval of several', async () => {
     const answered = world([{ ask_id: 'ask-1', run_ids: ['run-1'], status: 'answered' }]);
     answered.hold(plan('1', 's1', '2026-11-14'));

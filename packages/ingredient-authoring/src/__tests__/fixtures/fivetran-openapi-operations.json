@@ -144,7 +144,7 @@
       "fivetran-transformations-observability": 34
     },
     "composition_bytes": {
-      "fivetran-public-metadata": 2176,
+      "fivetran-public-metadata": 2203,
       "fivetran-connections-data-pipeline": 99214,
       "fivetran-identity-access": 92357,
       "fivetran-networking-deployment": 85033,
@@ -383,7 +383,7 @@
       {
         "severity": "high",
         "finding": "A shared authenticated ingredient would send Basic credentials to the official anonymous public endpoint.",
-        "resolution": "Isolated Public Endpoints in a connectionless leaf and asserted its security array, ingredient, recipe step, and dependency boundary."
+        "resolution": "Isolated Public Endpoints in a leaf whose own connection holds no credential, and asserted its security array, ingredient, recipe step, and dependency boundary."
       },
       {
         "severity": "high",

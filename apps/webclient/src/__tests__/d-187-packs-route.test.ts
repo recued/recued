@@ -51,7 +51,9 @@ import {
   PACKS_DETAIL_NEEDS_UPDATE_ATTR,
   PACKS_DETAIL_PIN_ATTR,
   PACKS_DETAIL_THINGS_ATTR,
+  PACKS_DETAIL_RECIPES_STATUS_ATTR,
   PACKS_DETAIL_TAB_ATTR,
+  PACKS_DETAIL_TAB_PANEL_ATTR,
   PACKS_DETAIL_USES_PACK_ATTR,
   PACKS_DETAIL_USES_STATE_ATTR,
 } from '../settings/packs-panel.js';
@@ -1198,6 +1200,65 @@ describe('Packs R22 — route list→detail wiring', () => {
 
     expect(findByAttr(root, PACKS_DETAIL_PIN_ATTR)).toBeNull();
     route.dispose();
+  });
+
+  /** The recipes and the manifest arrive two or three seconds after the page, when the app is opened on it. Until then it
+   *  stood on Detail, and changed to Use under the reader's eyes (2026-12-25). */
+  describe('while a pack\'s app is still loading', () => {
+    const opened = async (pack: PackListEntry, recipes: readonly ServerRecipeListEntry[] = [viewRecipe('view-a')]) => {
+      const doc = makeFakeDocument(); const root = doc.createElement('div');
+      let land!: () => void; const landed = new Promise<void>((resolve) => { land = resolve; });
+      const route = bootstrapPacksRoute({
+        root: root as unknown as HTMLElement,
+        document: doc as unknown as Document,
+        packsListCaller: vi.fn(async () => ({ packs: [pack] })),
+        recipesListCaller: vi.fn(async () => { await landed; return { recipes }; }),
+        recipeExecuteCaller: vi.fn(async ({ recipe_id }) => ({
+          recipe_id, recipe_hash: `run-${recipe_id}`, success: true, steps: [], errors: [], output: { render: [] },
+        } as never)),
+        initialPackSlug: 'app-pack',
+        pinnedApps: () => [],
+        onTogglePin: vi.fn(),
+      });
+      await route.packsPanel()!.whenLoaded();
+      await tick(20);
+      const tabs = (): string[] => ['use', 'detail', 'permissions', 'access'].filter((id) => findByAttrValue(root, PACKS_DETAIL_TAB_ATTR, id) !== null);
+      const on = (): string | null => findByAttr(root, PACKS_DETAIL_TAB_PANEL_ATTR)!.getAttribute(PACKS_DETAIL_TAB_PANEL_ATTR);
+      return { root, route, tabs, on, land: async () => { land(); await tick(40); } };
+    };
+
+    it('⛔ the page stands on Use from the start and says that it loads, then opens the app there', async () => {
+      const { root, route, tabs, on, land } = await opened(appPack());
+      expect([tabs(), on()]).toEqual([['use', 'detail'], 'use']);
+      expect(findByAttr(root, PACKS_DETAIL_RECIPES_STATUS_ATTR)!.textContent).toBe('Loading what this Pack can do…');
+      // It may still turn out to have nothing to open.
+      expect(findByAttr(root, PACKS_DETAIL_PIN_ATTR)).toBeNull();
+      await land();
+      expect([tabs(), on(), route.packsPanel()!.getActiveViewId()]).toEqual([['use', 'detail'], 'use', 'view-a']);
+      expect(findByAttr(root, PACKS_DETAIL_RECIPES_STATUS_ATTR)).toBeNull();
+      route.dispose();
+    });
+
+    it('Manage can be opened meanwhile, and stays open', async () => {
+      const { root, route, on, land } = await opened(appPack());
+      findByAttrValue(root, PACKS_DETAIL_TAB_ATTR, 'detail')!.click();
+      findByAttrValue(root, PACKS_DETAIL_TAB_ATTR, 'access')!.click();
+      expect(on()).toBe('access');
+      await land();
+      expect(on()).toBe('access');
+      route.dispose();
+    });
+
+    it('a pack without recipes opens on its details at once, and one whose recipes give nothing to open settles there', async () => {
+      const none = await opened({ ...appPack(), recipe_count: 0, recipe_refs: [] });
+      expect([none.tabs(), none.on()]).toEqual([['detail', 'permissions', 'access'], 'detail']);
+      none.route.dispose();
+      const hidden = await opened(appPack(), []);
+      expect(hidden.on()).toBe('use');
+      await hidden.land();
+      expect([hidden.tabs(), hidden.on()]).toEqual([['detail', 'permissions', 'access'], 'detail']);
+      hidden.route.dispose();
+    });
   });
 
   /** ⛔ A SOURCE CHECKOUT LISTS EVERY BUNDLED RECIPE in `recipe.list`, installed

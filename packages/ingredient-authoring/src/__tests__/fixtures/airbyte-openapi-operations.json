@@ -200,7 +200,7 @@
       "airbyte-identity-access": 27
     },
     "composition_bytes": {
-      "airbyte-public-health": 1294,
+      "airbyte-public-health": 1296,
       "airbyte-applications-embedded": 12387,
       "airbyte-pipeline-runtime": 57530,
       "airbyte-connector-definitions": 29630,

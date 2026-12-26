@@ -30,7 +30,8 @@
  *  | `config.*` / caller-supplied run args | `config`         | TAINTED → pinned |
  *  | `context.event.*` (trigger payload)   | `context_event`  | clean → varies |
  *  | `context.reception_submission.*` /    | `door_submission`| clean → varies, reception-door runs ONLY (N.14) |
- *  |   `context.reception_order.*`         |                  |          |
+ *  |   `context.reception_order.*` /       |                  |          |
+ *  |   `context.reception_record.*`        |                  |          |
  *  | `connection.*` (user-enrolled)        | `connection`     | clean → varies |
  *  | `data.*` row, user-clean (rule 1)     | `stored_user`    | clean → varies |
  *  | `data.*` / `shared.*` (all other)     | `stored`         | TAINTED → pinned |
@@ -121,7 +122,8 @@ export type OpenOriginClass =
                      //   channel (see `eventContextTrusted`), varies
   | 'connection'     // user-enrolled connection record — clean, varies
   | 'door_submission'; // N.14 — `context.reception_submission.*` /
-                     //   `context.reception_order.*` on a reception-door run
+                     //   `context.reception_order.*` /
+                     //   `context.reception_record.*` on a reception-door run
                      //   ONLY (see `doorSubmissionTrusted`): visitor form
                      //   data flowing through a hash-pinned, statically-
                      //   analyzed bound recipe (D-207 — visitor input is
@@ -596,6 +598,9 @@ export const computeOpenProjection = (
           || path.startsWith('reception_submission.')
           || path === 'reception_order'
           || path.startsWith('reception_order.')
+          // Which submission it is and which form took it: the runner's own, like the order.
+          || path === 'reception_record'
+          || path.startsWith('reception_record.')
         ) {
           if (args.doorSubmissionTrusted === true) {
             return [{ ref: canonical, origin: 'door_submission' }];
@@ -871,7 +876,9 @@ const buildPreview = (projection: OpenProjection): OpenProjectionPreview => {
   const varying: Array<{ label: string; origin: string }> = [];
   for (const arg of projection.args) {
     if (arg.roots.length === 0) {
-      pinned.push({ label: arg.path, value: renderPreviewValue(arg.skeleton) });
+      // 2026-12-25 — or it follows from what the recipe itself says, such as the people of a list written into it: "To:
+      // {{item.to}}" told the owner nothing.
+      pinned.push({ label: arg.path, value: JSON.stringify(arg.skeleton).includes('{{') ? 'as the recipe has it' : renderPreviewValue(arg.skeleton) });
       continue;
     }
     // A tainted-fed arg's derived pin IS the human-relevant line — the
@@ -887,11 +894,10 @@ const buildPreview = (projection: OpenProjection): OpenProjectionPreview => {
       if (OPEN_PINNED_ORIGINS.has(root.origin)) {
         // `to ← config.to = […]` under `to = […]` says the same value twice:
         // a lone root whose value IS the arg's adds a line and nothing to read.
-        if (
-          arg.roots.length === 1
-          && 'derived_pinned' in arg
-          && renderPreviewValue(root.pinned) === renderPreviewValue(arg.derived_pinned)
-        ) continue;
+        // The same as the only one of a list: an email's `to: ["{{config.to}}"]`.
+        const derived = 'derived_pinned' in arg ? [arg.derived_pinned,
+          ...(Array.isArray(arg.derived_pinned) && arg.derived_pinned.length === 1 ? arg.derived_pinned : [])] : [];
+        if (arg.roots.length === 1 && derived.some((value) => renderPreviewValue(value) === renderPreviewValue(root.pinned))) continue;
         pinned.push({
           label: `${arg.path} ← ${root.ref}`,
           value: renderPreviewValue(root.pinned),

@@ -86,6 +86,8 @@ export interface ComposePackInstallRpcDepsInput {
    *  the store's mutation hook seeds on `chat_exposed` alone and the ceiling is
    *  silently ignored. */
   grantEntryStore?: PackInstallRpcDeps['grantEntryStore'];
+  /** The check behind an app's own switches, for the recipes of a pack shared with apps; see `PackInstallRpcDeps`. */
+  checkKeyGrant?: PackInstallRpcDeps['checkKeyGrant'];
 }
 
 export interface PackInstallRpcBundle {
@@ -131,6 +133,7 @@ export const composePackInstallRpcDeps = (
     packDir,
     getManifest,
     grantEntryStore,
+    checkKeyGrant,
   } = input;
 
   if (!recipeStore) {
@@ -158,6 +161,7 @@ export const composePackInstallRpcDeps = (
     ...(packDir !== undefined ? { packDir } : {}),
     ...(getManifest ? { getManifest } : {}),
     ...(grantEntryStore ? { grantEntryStore } : {}),
+    ...(checkKeyGrant ? { checkKeyGrant } : {}),
   };
 
   return { packInstallDeps };

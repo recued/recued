@@ -275,4 +275,13 @@ describe('D-213 Track B — flat source projector', () => {
       { value: 'alice@example.com', kind: 'email' },
     ]);
   });
+
+  it('keeps the first values of a call that has more than a row keeps, not none of them', () => {
+    const emails = Array.from({ length: 1_100 }, (_, n) => `p${n}@example.com`);
+    const projected = projectToolDispatchCandidates({ prior_tool_calls: [{ result: { emails } }] } as PiiAliasableData, () => [{
+      path: 'prior_tool_calls.0.result.emails',
+      kind: 'email',
+    }]);
+    expect(projected.map(({ value }) => value)).toEqual(emails.slice(0, 1_024));
+  });
 });

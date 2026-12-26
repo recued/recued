@@ -59,13 +59,13 @@ describe('work.read / work.search — a booking\'s slot on the turn\'s clock', (
   it('⛔ writes the slot as the owner lives it, beside the epoch-ms pair', async () => {
     const f = fixture();
     const lisbon = await f.read(f.trip.id, 'Europe/Lisbon');
-    expect(lisbon.slot_when).toBe('2026-11-14 08:00 – 2026-11-21 18:00 (UTC+00:00)');
+    expect(lisbon.slot_when).toBe('Saturday 2026-11-14 08:00 – Saturday 2026-11-21 18:00 (UTC+00:00)');
     expect(lisbon.slot_start_at).toBe(Date.parse('2026-11-14T08:00:00Z'));
     // West of UTC, on the offset of the booking's own dates (after the clocks change).
-    expect((await f.read(f.trip.id, 'America/Los_Angeles')).slot_when).toBe('2026-11-14 00:00 – 2026-11-21 10:00 (UTC-08:00)');
+    expect((await f.read(f.trip.id, 'America/Los_Angeles')).slot_when).toBe('Saturday 2026-11-14 00:00 – Saturday 2026-11-21 10:00 (UTC-08:00)');
     const found = await f.search('Europe/Lisbon');
     // A search names each record by its qualified id; the title is the booking's own.
-    expect(found.find(item => item.title === 'Lisbon family trip')?.slot_when).toBe('2026-11-14 08:00 – 2026-11-21 18:00 (UTC+00:00)');
+    expect(found.find(item => item.title === 'Lisbon family trip')?.slot_when).toBe('Saturday 2026-11-14 08:00 – Saturday 2026-11-21 18:00 (UTC+00:00)');
   });
 
   it('writes nothing for a booking with no time agreed, or when the dispatch names no clock', async () => {

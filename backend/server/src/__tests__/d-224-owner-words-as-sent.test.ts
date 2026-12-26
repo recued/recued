@@ -347,4 +347,48 @@ describe('a quoted word of a hidden value in a tool\'s own words reads as its al
     expect(sent).toContain('\\"pii.Person1\\" is in 3 emails');
     expect(sent).toContain('you read \\"Penwick\\" as \\"pii.Person1\\"');
   });
+
+  // 2026-12-20 (bench 2a05846b) — the "Forgot password" link's hidden address held the word "password", and every
+  // `[input type="password": …]` in its result read `type="pii.Url7"`: 35 of 40 runs.
+  it('keeps the outline\'s markup attributes when a link in the same result is hidden, and its quoted text aliased', async () => {
+    const { send } = world([]);
+    const forgot = 'https://notes.bench.example/search/forgot-password';
+    const outline = '[link: Forgot password](e13) [input type="password": Password](e14 #password)\n'
+      + '[form role="search": Find notes](e15) [input type="search": Search = "forgot"](e16)';
+    const result = { recipe_id: 'act-on-web-page', browser_state: { view: { page: 'p-1', outline,
+      interaction_targets: { items: [{ ref: 'e13', tag: 'a', label: 'Forgot password', actions: ['click'], href: forgot }] } } } };
+    const tool = { ...call('recued-core/act-on-web-page', {}, result), tier: 2 };
+    const { packet, sent } = await send({ user_message: 'Log in to my notes.', prior_tool_calls: [tool] });
+    const { view } = (packet.prior_tool_calls as [{ result: typeof result }])[0].result.browser_state;
+    expect(view.interaction_targets.items[0]!.href).toMatch(/^pii\.Url\d+$/u);
+    expect(sent).not.toContain(forgot);
+    expect(view.outline).toBe('[link: Forgot password](e13) [input type="password": Password](e14 #password)\n'
+      + `[form role="search": Find notes](e15) [input type="search": Search = "${view.interaction_targets.items[0]!.href}"](e16)`);
+  });
+
+  // A result the context trim cut short is `JSON.stringify(result).slice(…)` and never parses: its `"label":"Login"`
+  // read `"label":"pii.Url5"` once the start page's address (…/login) was hidden (bench 2a05846b: 70 labels in 20 of 40 runs),
+  // and a hint's quote inside it, escaped, went out as written.
+  it('reads a trimmed result\'s preview as JSON text: its values stay, and a quote inside one is aliased', async () => {
+    const { send } = world([ORRIN]);
+    const start = 'https://notes.bench.example/app/login';
+    const whole = JSON.stringify({ page: start, browser_state: { after_step: 3, action_status: 'acknowledged',
+      target: { tag: 'button', type: 'submit', label: 'Login' }, check_status: 'failed' },
+      hint: 'No email holds "Quellmoor", so the results below match only the other words in the query.',
+      rows: ['A line of the page. '.repeat(40)] });
+    const preview = whole.slice(0, whole.length - 200);
+    expect(() => JSON.parse(preview)).toThrow();
+    const trimmed = call('recued-core/act-on-web-page', { page: start },
+      { llm_gateway_context_omitted: true, context_ref: 'ctx-1', preview });
+    const { packet, sent } = await send({
+      user_message: 'Find Orrin Vass, then check for mail from their company about the renewal.',
+      prior_tool_calls: [contactRecord(ORRIN), mailHint('Quellmoor Renewal', 'No email holds "renewal".'), trimmed],
+    });
+    const shown = (packet.prior_tool_calls as Array<{ result: { preview?: string } }>)[2]!.result.preview!;
+    expect(shown).toContain('"type":"submit","label":"Login"');
+    expect(shown).toMatch(/"page":"pii\.Url\d+"/u);
+    // The alias as a quote outside JSON gets it: the owner's "renewal" rides as its tail (`pii.Org1.renewal`).
+    expect(shown).toMatch(/No email holds \\"pii\.Org1(?:\.\w+)*\\", so the results/u);
+    expect(sent).not.toMatch(/quellmoor/iu);
+  });
 });

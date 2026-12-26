@@ -43,7 +43,7 @@ describe('an action switched off for its caller, at the per-call check', () => {
     expect(refusalFor({ channel: 'chat', actor: 'user_self' } as ExecutionSource)).toMatchObject({
       verdict: 'deny',
       code: 'op_not_granted',
-      detail: expect.stringMatching(/ is turned off for you, so it did not run\. To use it, turn it on under Self \(you\) → Ops on the Contracts page\.$/),
+      detail: expect.stringMatching(/ is turned off for you, so it did not run\. To use it, turn it on under Self \(you\) → Actions on the Contracts page\.$/),
     });
   });
 

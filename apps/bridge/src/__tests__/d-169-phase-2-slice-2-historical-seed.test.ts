@@ -414,6 +414,49 @@ describe('D-169 P2 Slice 2 - service-worker historical seed', () => {
     await handle.stop();
   });
 
+  it('D-423 — a live ask has the list read again: the sign-in code it offers to type is on that list alone', async () => {
+    const handle = await bootPaired();
+    await ackHistory(historyRequests(), {});
+    if (factory.transport) factory.transport.sent.length = 0;
+    const live = { kind: 'notification.ask', ask_id: 'ask-1', title: 'The sign-in code for bank.example', text: 'It came by email at 10:42.',
+      options: [{ id: 'browser_secret_offer', label: 'Type it in' }], cursor: 5 };
+    const fire = async (event: Record<string, unknown>) => { factory.fireMessage(JSON.stringify({ type: 'server_event', event })); await flushMicrotasks(); };
+    await fire(live);
+    expect(historyRequests().map(({ method }) => method)).toContain('notification.pending_asks');
+    const email = { slug: 'main', record_id: 'm1' }, { cursor: _cursor, kind: _kind, ...ask } = live;
+    const typed_from = { sources: [{ words: 'It came by email at 10:42.', email }], code_in: email };
+    await ackHistory(historyRequests(), { asks: [{ ...ask, created_at: 6, typed_from, email_code: '482915' }] });
+    expect(fetchFrames().approvals).toEqual([{ ...ask, created_at: 6, typed_from, email_code: '482915' }]);
+    // A reminder is about an ask the panel has: nothing is read for it.
+    if (factory.transport) factory.transport.sent.length = 0;
+    await fire({ ...live, reminder: true, cursor: 6 });
+    expect(historyRequests()).toEqual([]);
+    await handle.stop();
+  });
+
+  it('keeps a review locator in the panel, then removes it on a list read with no new notification', async () => {
+    const handle = await bootPaired();
+    const row = { ask_id: 'pap_email', title: 'Approve: Send an email', text: 'Read it first.', options: [],
+      created_at: 5, owner_review: { kind: 'preapproval', proposal_id: 'pap_email' } };
+    await ackHistory(historyRequests(), { asks: [row] });
+    expect(fetchFrames().approvals).toEqual([row]);
+    if (factory.transport) factory.transport.sent.length = 0;
+    // Another panel's full history read started before the owner decided.
+    runtime.handlers[0]!({ type: 'recued.bridge.side-panel.fetch-history' }, {}, vi.fn());
+    await flushMicrotasks();
+    const older = historyRequests();
+    if (factory.transport) factory.transport.sent.length = 0;
+    const reply = vi.fn();
+    runtime.handlers[0]!({ type: 'recued.bridge.side-panel.fetch-frames', refreshAsks: true }, {}, reply);
+    await flushMicrotasks();
+    expect(historyRequests().map(r => r.method)).toEqual(['notification.pending_asks']);
+    await ackHistory(historyRequests(), { asks: [] });
+    expect(reply).toHaveBeenCalledWith(expect.objectContaining({ approvals: [] }));
+    await ackHistory(older, { asks: [row] });
+    expect(fetchFrames().approvals).toEqual([]);
+    await handle.stop();
+  });
+
   it('fetch-history responder seeds then returns the post-seed snapshot', async () => {
     const handle = await bootPaired();
     // Drain the connect-time seed with empty results first.

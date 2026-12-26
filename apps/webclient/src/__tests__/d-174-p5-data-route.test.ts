@@ -4245,7 +4245,7 @@ describe('D-174 P5 Data route', () => {
     rig.route.reviewFormResponseAutomation('handle-project-intake');
     expect(rig.root.children).toHaveLength(2);
     const modalHtml = rig.root.children[1]?.innerHTML ?? '';
-    expect(modalHtml).toContain('Context JSON (prefilled)');
+    expect(modalHtml).toContain('What it was opened with, as JSON');
     expect(modalHtml).toContain('record_id');
     expect(modalHtml).not.toContain('visitor@example.test');
     expect(modalHtml).not.toContain('Launch a new site');

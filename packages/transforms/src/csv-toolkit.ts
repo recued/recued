@@ -1,6 +1,6 @@
 import { decimal, compare, plus, format, average, type Decimal } from './csv-decimal.js';
 import { compileCsvExpression } from './csv-expressions.js';
-import { CSV_TOOLKIT_LIMITS as LIMITS, type CsvTransformInput,
+import { CSV_TOOLKIT_LIMITS as LIMITS, type CsvReconcileInput, type CsvReconcileSource, type CsvTransformInput,
   type CsvTableSummary, type CsvAggregation } from '@recued/contracts';
 import { csv_parse } from './object.js';
 
@@ -96,6 +96,48 @@ const indexRows = (table: CsvTable, indices: number[], unique: boolean, label: s
     if (prior) prior.push(i); else index.set(key, [i]);
   });
   return index;
+};
+
+/** Read each report in order and keep one bounded output row per exact key. */
+export const reconcileCsvTables = async (input: CsvReconcileInput,
+  readSource: (source: CsvReconcileSource) => Promise<CsvTable>): Promise<CsvTableOperationResult> => {
+  const [firstSource, ...laterSources] = input.sources;
+  if (!firstSource) return fail('reconciliation needs source tables');
+  const first = await readSource(firstSource);
+  const columns = input.columns.length ? input.columns : first.columns;
+  const membership = input.sources.map(source => source.membership_column);
+  const out = output([...columns, ...membership]);
+  const rowsByKey = new Map<string, string[]>();
+  const absent = membership.map(() => '0');
+  let inputRows = 0;
+  const add = (table: CsvTable, sourceIndex: number): void => {
+    if (!input.columns.length && (table.columns.length !== columns.length || columns.some(name => !table.columns.includes(name)))) {
+      fail(`source ${sourceIndex + 1} has different headers. Specify the columns to retain from all sources`);
+    }
+    const indices = positions(table, columns);
+    const keys = positions(table, input.keys);
+    inputRows += table.rows.length;
+    for (const [rowIndex, row] of table.rows.entries()) {
+      const key = keyOf(row, keys);
+      if (key === null) return fail(`source ${sourceIndex + 1}, data row ${rowIndex + 1} has an empty reconciliation key`);
+      const kept = rowsByKey.get(key);
+      if (kept !== undefined) {
+        const conflict = indices.findIndex((index, column) => kept[column] !== row[index]);
+        if (conflict >= 0) fail(`source ${sourceIndex + 1}, data row ${rowIndex + 1} conflicts on column ${JSON.stringify(columns[conflict])} for a repeated key`);
+        // Both marks use one ASCII byte, preserving the output byte bound.
+        kept[columns.length + sourceIndex] = '1';
+        continue;
+      }
+      const merged = [...indices.map(index => row[index]!), ...absent];
+      merged[columns.length + sourceIndex] = '1';
+      out.push(merged);
+      rowsByKey.set(key, merged);
+    }
+  };
+  add(first, 0);
+  for (const [index, source] of laterSources.entries()) add(await readSource(source), index + 1);
+  return { table: out.table, counts: { input_rows: inputRows, removed: inputRows - rowsByKey.size, source_count: input.sources.length },
+    notes: ['Rows follow their first appearance. Membership columns follow the source order.'] };
 };
 
 export const operateCsvTable = (left: CsvTable, input: CsvTransformInput & { suffixes?: readonly [string, string] },

@@ -72,6 +72,7 @@ test('page context preserves structured arguments through JSON review and tab ch
   const modal = await openContextRecipe(page, 'Review this job object');
   await expect(modal).not.toContainText('[object Object]');
   await expect(modal.locator('[data-var-key="job"]')).toHaveCount(0);
+  await modal.getByText('Edit as JSON', { exact: true }).click();
   const json = modal.locator('[data-recued-run-modal-config]');
   await expect(json).toBeVisible();
   const config = JSON.parse(await json.inputValue());

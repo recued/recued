@@ -15,7 +15,15 @@ export type {
   ConnectionSchema,
 } from './types.js';
 export { withAuthenticationSwitchSchema } from './managed-oauth.js';
-export { collectHeaderRows, nameKeyForListField, type HeaderRow } from './header-list.js';
+export {
+  collectHeaderRows,
+  isNamedListField,
+  listNameKeyFrom,
+  nameKeyForListField,
+  type HeaderRow,
+  type ListNameKey,
+  type NamedListFieldType,
+} from './header-list.js';
 export {
   collectMatchPatternRows,
   matchPatternRowsToPatterns,

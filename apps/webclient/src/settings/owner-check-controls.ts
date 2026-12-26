@@ -12,6 +12,7 @@
  *  The test asks for an example call (each of the call's fields the check reads) and, for each amount it compares at
  *  most, what the evidence approves; Recued reads the evidence itself and says what it found. The server checks
  *  everything again: this page only gathers what the owner says, and shows the server's words when it refuses. */
+import { counted } from '@recued/ui-shared';
 import type {
   OwnerCheck, OwnerCheckExample, OwnerCheckInput, OwnerCheckMatch, OwnerCheckRecipeOption, OwnerOperationIngredientView,
   OwnerOperationSpecView, RecuedRecordCheck, StoredOwnerCheckTest,
@@ -226,7 +227,7 @@ const summaryOf = (check: OwnerCheck): string => {
   // D-410 ruling 16, part 5c — a colleague's yes compares nothing: they see each action whole.
   if (check.source.kind === 'person') {
     return `Asks ${check.source.from.join(' or ')} to approve each action, and waits up to `
-      + `${String(check.source.within_hours ?? OWNER_CHECK_PERSON_HOURS)} hours for their answer.`;
+      + `${counted(check.source.within_hours ?? OWNER_CHECK_PERSON_HOURS, 'hour')} for a reply.`;
   }
   const source = check.source.kind === 'mail_fact'
     ? `an email's ${check.source.type} from ${check.source.from.join(', ')}`
@@ -235,7 +236,7 @@ const summaryOf = (check: OwnerCheck): string => {
   const compares = (check.matches ?? []).map((match) => match.kind === 'same' || match.kind === 'at_most'
     ? `the call's ${match.call} ${MATCH_WORDS[match.kind]} its ${match.source}`
     : match.kind === 'one_of' ? `its ${match.source} is ${match.values.join(' or ')}`
-      : `its ${match.source} is within ${match.days} days`);
+      : `its ${match.source} is within ${counted(match.days, 'day')}`);
   return (compares.length === 0 ? `Reads ${source}.` : `Reads ${source}: ${compares.join('; ')}.`) + aiConfirmWords(check);
 };
 
@@ -304,7 +305,7 @@ const practiceStandingOf = (check: OwnerCheckRow): { readonly words: string; rea
 /** Where a check stands, in the owner's words. */
 const standingOf = (check: OwnerCheckRow): { readonly words: string; readonly warn: boolean } => {
   if (check.stale === true) {
-    return { words: 'Its pack changed this operation: what it stands in for is Recued\'s again until you write it anew.', warn: true };
+    return { words: 'Its pack changed this action: what it stands in for is Recued\'s again until you write it anew.', warn: true };
   }
   if (check.source === undefined) return { words: 'Turned off: a call it would have refused goes ahead, on your word.', warn: true };
   // D-410 ruling 22, step 2 — a colleague's check is set up by its practice.
@@ -574,11 +575,12 @@ export const createOwnerChecksPanel = (opts: {
       // Part 5c-3 — they see the action whole, so nothing is compared: who may approve, and how long it waits.
       form.appendChild(input('from', draft.from, 'Who may approve: their addresses, with commas', (v) => { draft.from = v; }));
       form.appendChild(input('within_hours', draft.within_hours,
-        `How long an action waits for their answer, in hours (blank: ${String(OWNER_CHECK_PERSON_HOURS)})`,
+        `How long an action waits for a reply, in hours (blank: ${String(OWNER_CHECK_PERSON_HOURS)})`,
         (v) => { draft.within_hours = v; }));
       form.appendChild(el('p', { class: 'owner-operation-note' }, 'Recued emails each of them from your notification mailbox '
         + 'when an action waits, and the first to answer decides. Their reply counts only from their own address, when their '
-        + 'email domain proves it by DMARC; you cannot answer for them.'));
+        + 'email domain proves it by DMARC; you cannot answer for them. If one writes something else, such as a question, you '
+        + 'are told, and the action keeps waiting.'));
       // D-410 ruling 22, step 2 — told before writing it: it is set up by a practice, sent now.
       form.appendChild(el('p', { class: 'owner-operation-note', [OWNER_CHECK_PRACTICE_NOTE_ATTR]: '' },
         'Writing it sends each of them a practice ask now: approving it does nothing, and the first Approve sets this check '

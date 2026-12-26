@@ -1,9 +1,9 @@
 import { CUSTOMER_SIGNOFF_WORKSPACE_STYLES } from './customer-signoff-workspace-styles.js';
-import { focusCustomerWorkspace, restoreCustomerWorkspaceControl, trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
+import { focusCustomerRequestPage, focusCustomerWorkspace, restoreCustomerWorkspaceControl, trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 import { customerInvoiceRecordAddress } from '../data/records-navigation.js';
 import { receptionCustomerJobAddress, receptionInboxTargetAddress } from './navigation.js';
-import { customerRefundBalanceLines } from '@recued/contracts';
-import { QUOTE_SIGNOFF_SEARCH_MAX, QUOTE_SIGNOFF_STATES,
+import { customerDayText, customerRefundBalanceLines, exactAmountText } from '@recued/contracts';
+import { QUOTE_SIGNOFF_RELEASE_RECIPE, QUOTE_SIGNOFF_SEARCH_MAX, QUOTE_SIGNOFF_STATES,
   type Conn, type ServerRpcRegistry, type QuoteSignoffPrepareResult,
   type QuoteSignoffState, type QuoteSignoffSummary } from '@recued/contracts';
 import { canRecordSignoffPayment, createQuoteSignoffPayment,
@@ -20,6 +20,8 @@ import { keepCustomerReplySelection } from './customer-history-selection.js';
 import { customerRequestClock, type CustomerRequestClock } from './customer-request-clock.js';
 import { mountCustomerPreviewFreshness } from './customer-preview-freshness.js';
 import { appendCustomerResponseText } from './customer-response-text.js';
+import { setEndedReviewLink } from './customer-review-link.js';
+import { renderActionIcon } from '@recued/ui-shared';
 
 export type QuoteSignoffConn = Conn<Pick<ServerRpcRegistry,
   'reception.signoff.resume' | 'reception.signoff.link.check' | 'reception.signoff.completion.resume' | 'reception.signoff.quotes' | 'reception.signoff.prepare' | 'reception.signoff.publish'
@@ -65,7 +67,6 @@ export const mountQuoteSignoffPanel = (opts: {
     [data-recued-quote-signoffs] [data-signoff-receipt-requests] { display:grid; gap:12px; }
     [data-recued-quote-signoffs] h2, [data-recued-quote-signoffs] h3, [data-recued-quote-signoffs] p { margin:0; }
     [data-recued-quote-signoffs] [role=status]:empty { display:none; }
-    [data-recued-quote-signoffs] .signoff-intro { font-size:14px;line-height:1.5;color:var(--fg-muted); }
     [data-recued-quote-signoffs] [data-signoff-create]>summary{cursor:pointer;font-weight:650;padding:12px;border:1px solid var(--border);border-radius:8px;color:var(--accent)}
     [data-recued-quote-signoffs] [data-signoff-create][open]>summary{margin-bottom:16px}
     [data-recued-quote-signoffs] .signoff-billing-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;border:1px solid var(--border);border-radius:10px;padding:14px}
@@ -82,17 +83,8 @@ export const mountQuoteSignoffPanel = (opts: {
     [data-recued-quote-signoffs] pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.5; padding:16px; background:var(--surface-sunk); border-radius:10px; }
     [data-recued-quote-signoffs] article { display:grid; gap:10px; padding:16px; border:1px solid var(--border); border-radius:10px;min-width:0;overflow-wrap:anywhere; }
     [data-signoff-history] { display:grid;gap:12px; }
-    [data-signoff-history] .signoff-card-header { display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px 16px; }
-    [data-signoff-history] .signoff-card-header h3 { font-size:17px;flex:1 1 200px; }
-    [data-signoff-history] .signoff-amount { font-weight:650;font-variant-numeric:tabular-nums; }
-    [data-signoff-history] .signoff-card-status { display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;font-size:13px; }
-    [data-signoff-history] [data-signoff-state] { width:fit-content;padding:4px 9px;border-radius:6px;background:var(--surface-sunk);font-size:13px; }
-    [data-signoff-history] summary { cursor:pointer;min-height:36px;line-height:1.5;padding:6px 0; }
-    [data-signoff-history] .signoff-request-details { display:grid;gap:12px;padding-top:10px; }
     [data-recued-quote-signoffs] .signoff-primary { display:inline-flex;align-items:center;min-height:44px;box-sizing:border-box;padding:9px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:var(--on-accent,#fff);text-decoration:none;font-size:14px; }
     [data-recued-quote-signoffs] .signoff-replacement-notice { border-left:3px solid var(--accent);padding:10px 12px;background:var(--surface-sunk);font-size:14px;line-height:1.5; }
-    [data-recued-quote-signoffs] .signoff-filters { grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:end; }
-    [data-recued-quote-signoffs] .signoff-filter-actions { grid-column:1/-1; }
     [data-recued-quote-signoffs] .signoff-actions { display:flex; flex-wrap:wrap; gap:10px; }
     [data-recued-quote-signoffs] :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
     ${CUSTOMER_SIGNOFF_WORKSPACE_STYLES}
@@ -104,13 +96,39 @@ export const mountQuoteSignoffPanel = (opts: {
     draft: 'Draft', publishing: 'Publishing', waiting: 'Waiting for customer', accepted: 'Customer accepted',
     rejected: 'Customer declined', cancelled: 'Cancelled', superseded: 'Replaced by a newer offer', released: 'Work and invoice released',
   };
-  add('h2', 'Customer sign-offs');
-  add('p', 'Share a saved quote and scope. Review the customer’s reply before releasing its task and invoice.').className = 'signoff-intro';
-  const setupHelp = add('p', 'Install Quote Pipeline and Invoice Book from Packs to get started. Approved sign-offs create local invoices. Send them and record payments from the job.');
-  const message = add('p', 'Loading quotes…'); message.setAttribute('role', 'status'); message.setAttribute('aria-live', 'polite');
+  const header = add('header', '');
+  header.className = 'signoff-workspace-header';
+  const workspaceTitle = add('h2', 'Customer sign-offs', header);
+  const tabs = add('div', '', header);
+  tabs.className = 'signoff-workspace-tabs';
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', 'Sign-off views');
+  const makeView = (id: string, title: string) => {
+    const tab = doc.createElement('button');
+    tab.type = 'button';
+    tab.id = `recued-signoff-${id}-tab`;
+    tab.textContent = title;
+    tab.setAttribute('role', 'tab');
+    tabs.appendChild(tab);
+    const pane = add('section', '');
+    pane.id = `recued-signoff-${id}-panel`;
+    pane.className = 'signoff-workspace-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-labelledby', tab.id);
+    tab.setAttribute('aria-controls', pane.id);
+    return { tab, pane };
+  };
+  const views = { requests: makeView('quotes', 'Quote requests'), completions: makeView('completions', 'Completion requests') };
+  type RequestView = keyof typeof views;
+  const quotePane = views.requests.pane;
+  const setupHelp = add('p', 'Install Quote Pipeline and Invoice Book from Packs to get started. Approved sign-offs create local invoices. Send them and record payments from the job.', quotePane);
+  setupHelp.hidden = true;
+  const message = add('p', 'Loading quotes…', quotePane); message.setAttribute('role', 'status'); message.setAttribute('aria-live', 'polite');
   const recoverPublish = doc.createElement('button'); recoverPublish.type = 'button'; recoverPublish.textContent = 'Resume saved sign-off preview';
-  recoverPublish.hidden = true; root.appendChild(recoverPublish);
-  const creation = doc.createElement('details');creation.setAttribute('data-signoff-create','');creation.open = opts.startNew === true;root.appendChild(creation);
+  recoverPublish.hidden = true; quotePane.appendChild(recoverPublish);
+  const quoteTools = add('div', '', quotePane);
+  quoteTools.className = 'signoff-quote-tools';
+  const creation = doc.createElement('details');creation.setAttribute('data-signoff-create','');creation.open = opts.startNew === true;quoteTools.appendChild(creation);
   add('summary','New customer sign-off',creation);
   const form = doc.createElement('form');creation.appendChild(form);
   const additionDescription = add('p', '', form); additionDescription.hidden = true;
@@ -164,28 +182,52 @@ export const mountQuoteSignoffPanel = (opts: {
   const shareHost = doc.createElement('div'); shareHost.setAttribute('data-signoff-share', ''); creation.appendChild(shareHost);
   const reminders = opts.reminders ? mountQuoteSignoffReminders({ ...opts.reminders,autoLoad: false,editorOnly: true, host: root, document: doc, conn,
     canReviewEmail: (): boolean => !paymentHistory.hasOpenEmail() && !paymentHistory.hasInFlightWork() }) : null;
-  const historyHead = doc.createElement('div'); historyHead.className = 'signoff-actions'; root.appendChild(historyHead);
-  add('h3', 'Requests and responses', historyHead);
-  const refresh = doc.createElement('button'); refresh.type = 'button'; refresh.textContent = 'Refresh'; historyHead.appendChild(refresh);
-  const searchForm = doc.createElement('form'); searchForm.className = 'signoff-filters'; searchForm.setAttribute('role', 'search'); root.appendChild(searchForm);
-  const searchLabel = add('label', 'Find customer, quote or invoice', searchForm);
+  const searchForm = doc.createElement('form'); searchForm.className = 'signoff-filters'; searchForm.setAttribute('role', 'search'); quoteTools.appendChild(searchForm);
+  const searchTools = add('div', '', searchForm);
+  searchTools.className = 'signoff-search-tools';
+  const searchField = add('div', '', searchTools);
+  searchField.className = 'signoff-search-field';
   const search = doc.createElement('input'); search.type = 'search'; search.maxLength = QUOTE_SIGNOFF_SEARCH_MAX;
-  search.setAttribute('name', 'signoff_search'); searchLabel.appendChild(search);
-  const stateLabel = add('label', 'Request status', searchForm);
-  const state = doc.createElement('select'); state.setAttribute('name', 'signoff_state'); stateLabel.appendChild(state);
+  search.setAttribute('name', 'signoff_search');
+  search.setAttribute('aria-label', 'Find customer, quote or invoice');
+  search.placeholder = 'Customer or ref.';
+  searchField.appendChild(search);
+  const find = doc.createElement('button'); find.type = 'submit'; find.textContent = 'Search'; searchField.appendChild(find);
+  const statusTools = add('div', '', searchForm);
+  statusTools.className = 'signoff-status-tools';
+  const state = doc.createElement('select');
+  state.setAttribute('name', 'signoff_state');
+  state.setAttribute('aria-label', 'Request status');
+  statusTools.appendChild(state);
   const all = doc.createElement('option'); all.value = ''; all.textContent = 'All requests'; state.appendChild(all);
   for (const value of ['waiting', 'accepted', 'released', 'rejected', 'cancelled', 'superseded', 'draft', 'publishing'] as const) {
     const option = doc.createElement('option'); option.value = value; option.textContent = states[value]; state.appendChild(option);
   }
-  const searchActions = doc.createElement('div'); searchActions.className = 'signoff-actions signoff-filter-actions'; searchForm.appendChild(searchActions);
-  const find = doc.createElement('button'); find.type = 'submit'; find.textContent = 'Search'; searchActions.appendChild(find);
-  const clear = doc.createElement('button'); clear.type = 'button'; clear.textContent = 'Clear search'; searchActions.appendChild(clear);
-  const historyStatus = add('p', 'Loading requests…'); historyStatus.setAttribute('role', 'status'); historyStatus.setAttribute('aria-live', 'polite');
-  const history = doc.createElement('div'); history.setAttribute('data-signoff-history', ''); root.appendChild(history);
-  const pages = doc.createElement('div'); pages.className = 'signoff-actions'; root.appendChild(pages);
-  const newer = doc.createElement('button'); newer.type = 'button'; newer.textContent = 'Newer requests'; pages.appendChild(newer);
-  const older = doc.createElement('button'); older.type = 'button'; older.textContent = 'Older requests'; pages.appendChild(older);
+  const refresh = doc.createElement('button');
+  refresh.type = 'button';
+  refresh.className = 'signoff-refresh';
+  refresh.setAttribute('aria-label', 'Refresh');
+  refresh.title = 'Refresh requests';
+  refresh.innerHTML = renderActionIcon('refresh');
+  searchTools.appendChild(refresh);
+  const clear = doc.createElement('button'); clear.type = 'button'; clear.textContent = 'Clear search'; statusTools.appendChild(clear);
+  const results = add('div', '', quotePane);
+  results.className = 'signoff-results';
+  const status = add('div', '', results);
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const historyStatus = add('p', 'Loading requests…', status);
+  const applied = add('p', '', status);
+  applied.className = 'signoff-applied-filter';
+  applied.hidden = true;
+  const pages = add('nav', '', results);
+  pages.className = 'signoff-pages';
+  pages.setAttribute('aria-label', 'Quote request pages');
+  const newer = doc.createElement('button'); newer.type = 'button'; newer.textContent = 'Newer'; newer.setAttribute('aria-label', 'Newer requests'); pages.appendChild(newer);
+  const older = doc.createElement('button'); older.type = 'button'; older.textContent = 'Older'; older.setAttribute('aria-label', 'Older requests'); pages.appendChild(older);
+  const history = doc.createElement('div'); history.setAttribute('data-signoff-history', ''); quotePane.appendChild(history);
   const revealControl = (target: HTMLElement | undefined) => {
+    activateBoard('requests');
     const disclosure = target?.closest<HTMLDetailsElement>('[data-signoff-disclosure="actions"]');
     if (disclosure) disclosure.open = true;
     (target ?? search).focus();
@@ -193,7 +235,7 @@ export const mountQuoteSignoffPanel = (opts: {
   const paymentHistory = mountCustomerPaymentHistory({ host: root,document: doc,conn,mail: opts.reminders?.mail,
     payment: opts.payment,onCorrected: () => { void load();reminders?.update(); },
     canReviewEmail: (): boolean => !reminders?.hasOpenEmail() && !reminders?.hasInFlightWork() });
-  const receipts = mountQuoteSignoffReceipt({ document: doc, host: root,
+  const receipts = mountQuoteSignoffReceipt({ document: doc, host: root, timeZone: opts.payment?.serverTimeZone,
     read: signoff_id => conn('reception.signoff.receipt', { signoff_id }),
     returnFocus: id => {
       const buttons = root.querySelectorAll<HTMLButtonElement>('[data-signoff-receipt-open]');
@@ -206,11 +248,42 @@ export const mountQuoteSignoffPanel = (opts: {
   const boardScope = opts.initialSignoffId ?? 'all';
   const restored = opts.startNew ? undefined : readCustomerRequestBoardState(view?.history?.state?.recuedCustomerRequests, boardScope, mountedHash);
   let restoreBoard = !!restored; let interacted = false;
-  let returnBoard = restored?.returnBoard;
-  const completions = mountQuoteCompletionPanel({ document: doc,host: root,conn,reminders: !!opts.reminders,
+  let activeBoard: RequestView = restored?.returnBoard ?? 'requests';
+  const paintViews = () => {
+    for (const key of ['requests', 'completions'] as const) {
+      const selected = activeBoard === key;
+      views[key].pane.hidden = !selected;
+      views[key].tab.setAttribute('aria-selected', String(selected));
+      views[key].tab.tabIndex = selected ? 0 : -1;
+    }
+  };
+  const activateBoard = (next: RequestView, focus = false) => {
+    if (next !== activeBoard) {
+      activeBoard = next;
+      paintViews();
+      saveBoard();
+    }
+    if (focus) {
+      views[next].tab.focus({ preventScroll: true });
+      tabs.scrollIntoView?.({ block: 'nearest' });
+    }
+  };
+  paintViews();
+  for (const key of ['requests', 'completions'] as const) {
+    const { tab } = views[key];
+    tab.addEventListener('click', () => activateBoard(key, true));
+    tab.addEventListener('keydown', event => {
+      if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        activateBoard(event.key === 'Home' ? 'requests' : event.key === 'End' ? 'completions'
+          : key === 'requests' ? 'completions' : 'requests', true);
+      }
+    });
+  }
+  const completions = mountQuoteCompletionPanel({ document: doc,host: views.completions.pane,conn,reminders: !!opts.reminders,
     ...(opts.completionFiles ? { fileCallers: opts.completionFiles } : {}),
-    boardState: restored?.completion,restoreFocus: () => !interacted && returnBoard === 'completions',
-    onBoardChange: interaction => { if (interaction) returnBoard = 'completions'; saveBoard(); },
+    boardState: restored?.completion,restoreFocus: () => !interacted && activeBoard === 'completions',
+    onBoardChange: () => saveBoard(),
     onChanged: () => { if (!disposed) void load(); } });
   const interactedWithPage = () => { interacted = true; };
   doc.addEventListener?.('pointerdown', interactedWithPage, true); doc.addEventListener?.('keydown', interactedWithPage, true);
@@ -224,16 +297,41 @@ export const mountQuoteSignoffPanel = (opts: {
   const pane = () => root.closest?.<HTMLElement>('[data-recued-webclient-content]');
   const disclosureKey = (node: HTMLElement) => JSON.stringify([node.closest('[data-signoff-id]')?.getAttribute('data-signoff-id'), node.getAttribute('data-signoff-disclosure')]);
   let returnId = restored?.returnId; let returnAction = restored?.returnAction;
+  let savedQuotes = {
+    ...displayedQuery, cursor: restored?.cursor, previous: [...(restored?.previous ?? [])],
+    returnId, returnAction, expanded: [...(restored?.expanded ?? [])],
+  };
+  let savedQuoteScroll = restored?.returnBoard === 'completions' ? 0 : restored?.scrollTop ?? 0;
   const saveBoard = () => {
-    if (disposed || historyLoading || !hasLoadedHistory || opts.startNew || restoreBoard || !view || view.location.hash !== mountedHash) return;
+    if (disposed || opts.startNew || restoreBoard && !interacted || !view || view.location.hash !== mountedHash) return;
+    const scrollTop = pane()?.scrollTop ?? 0;
+    // The selected view and completion results can be saved while quote requests are unavailable.
+    if (!historyLoading && hasLoadedHistory) {
+      savedQuotes = {
+        ...displayedQuery, cursor: pageCursor, previous: [...previousCursors], returnId, returnAction,
+        expanded: [...history.querySelectorAll<HTMLElement>('details[open]')].map(disclosureKey),
+      };
+      if (activeBoard === 'requests') savedQuoteScroll = scrollTop;
+    }
     try { view.history.replaceState({ ...view.history.state, recuedCustomerRequests: { scope: boardScope, hash: mountedHash,
-      ...displayedQuery, cursor: pageCursor, previous: [...previousCursors], scrollTop: pane()?.scrollTop ?? 0, returnId, returnAction,
-      completion: completions.getBoardState(),returnBoard,
-      expanded: [...history.querySelectorAll<HTMLElement>('details[open]')].map(disclosureKey) } }, ''); } catch { /* Embedded History may be unavailable. */ }
+      ...savedQuotes, scrollTop: activeBoard === 'requests' ? savedQuoteScroll : scrollTop,
+      completion: completions.getBoardState(), returnBoard: activeBoard } }, ''); } catch { /* Embedded History may be unavailable. */ }
+  };
+  const restoreWorkspace = () => {
+    if (!restoreBoard) return;
+    restoreBoard = false;
+    if (interacted || !restored) return;
+    if (activeBoard === 'requests') {
+      const target = [...history.querySelectorAll<HTMLElement>('[data-signoff-action]')].find(node =>
+        node.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') === returnId && node.getAttribute('data-signoff-action') === returnAction);
+      target?.focus({ preventScroll: true });
+    }
+    const scroller = pane();
+    if (scroller) scroller.scrollTop = restored.scrollTop;
   };
   const saveReturn = (event: Event) => {
     const target = (event.target as HTMLElement).closest?.<HTMLElement>('[data-signoff-action]');
-    if (target) { returnBoard = 'requests'; returnId = target.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') ?? undefined; returnAction = target.getAttribute('data-signoff-action') ?? undefined; }
+    if (target) { returnId = target.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') ?? undefined; returnAction = target.getAttribute('data-signoff-action') ?? undefined; }
     saveBoard();
   };
   history.addEventListener('click', saveReturn, true); history.addEventListener('focusin', saveReturn); history.addEventListener('toggle', saveBoard, true);
@@ -275,8 +373,9 @@ export const mountQuoteSignoffPanel = (opts: {
   let historyButtons: HTMLButtonElement[] = [];
   const historyControls = () => {
     refresh.disabled = busy || historyLoading;
-    newer.disabled = busy || historyLoading || previousCursors.length === 0;
-    older.disabled = busy || historyLoading || nextCursor === undefined;
+    newer.disabled = busy || previousCursors.length === 0;
+    older.disabled = busy || nextCursor === undefined;
+    for (const pager of [newer, older]) pager.setAttribute('aria-disabled', String(historyLoading || pager.disabled));
     search.disabled = busy; state.disabled = busy; find.disabled = busy; clear.disabled = busy;
   };
   const setBusy = (value: boolean) => {
@@ -323,7 +422,7 @@ export const mountQuoteSignoffPanel = (opts: {
     if (base) {
       creation.open = true;
       const amount = base.addition?.total_amount ?? base.amount;
-      additionDescription.textContent = `Add work to ${base.quote_label} for ${base.customer}. Already agreed: ${amount} ${base.currency}. Your approval will append the added scope to the existing task and create a separate invoice for the added amount.`;
+      additionDescription.textContent = `Add work to ${base.quote_label} for ${base.customer}. Already agreed: ${exactAmountText(amount, base.currency)}. Your approval will append the added scope to the existing task and create a separate invoice for the added amount.`;
       for (const name of ['scope', 'amount', 'invoice_ref', 'vat_amount', 'issued_on', 'due_on']) fields[name]!.value = '';
       message.textContent = 'Describe the added work and charge. The customer will see the previous agreement and the new total.';
     } else message.textContent = 'Choose an open quote to prepare a request.';
@@ -347,7 +446,7 @@ export const mountQuoteSignoffPanel = (opts: {
     for (const control of Object.values(fields)) control.value = '';
     expiry.value = '7'; quote.value = ''; formDirty = false;
     selectAgreement(null); savedForm = formSnapshot(); quote.focus();
-    message.textContent = 'Draft fields discarded. Any request already prepared remains in Requests and responses.';
+    message.textContent = 'Draft fields discarded. Any prepared request is still in Quote requests.';
   });
   const edit = () => { syncBilling(); formDirty = formSnapshot() !== savedForm; invalidate(); };
   form.addEventListener('input', edit); form.addEventListener('change', edit);
@@ -391,6 +490,7 @@ export const mountQuoteSignoffPanel = (opts: {
     const current = ++generation; const query = { search: currentSearch, state: currentState, signoffId: selectedSignoff };
     const loadingControl = sourceControl ?? [refresh, newer, older].find(node => node === doc.activeElement);
     const previousActive = doc.activeElement;
+    const pagingFromControl = (sourceControl === older || sourceControl === newer) && page.cursor !== pageCursor;
     pendingPage = page;
     historyLoading = true; historyControls();
     void historyInteraction.ready().then(ready => {
@@ -426,7 +526,7 @@ export const mountQuoteSignoffPanel = (opts: {
         quote.replaceChildren();
         const placeholder = doc.createElement('option'); placeholder.value = ''; placeholder.textContent = 'Choose a quote'; quote.appendChild(placeholder);
         openQuotes.forEach((q) => { const option = doc.createElement('option'); option.value = q.id;
-          option.textContent = `${q.label} — ${q.customer} — ${q.amount} ${q.currency} (revision ${q.revision})`; quote.appendChild(option); });
+          option.textContent = `${q.label} — ${q.customer} — ${exactAmountText(q.amount, q.currency)}${q.revision > 0 ? ` (revision ${q.revision})` : ''}`; quote.appendChild(option); });
         if (open.ok && selected && !openQuotes.some(q => q.id === selected) && open.value.truncated && selectedLabel) {
           const kept = doc.createElement('option'); kept.value = selected; kept.textContent = selectedLabel; quote.appendChild(kept);
           quote.value = selected; quoteStatus.hidden = false;
@@ -449,34 +549,39 @@ export const mountQuoteSignoffPanel = (opts: {
       for (const offer of offers.signoffs) {
         if (readClock) requestClocks.set(offer.signoff_id,readClock);
         const card = doc.createElement('article'); card.setAttribute('data-signoff-id', offer.signoff_id); history.appendChild(card);
-        const header = add('div', '', card); header.className = 'signoff-card-header';
+        card.className = 'signoff-queue-card';
+        const summary = add('div', '', card);
+        summary.className = 'signoff-card-overview';
+        const header = add('div', '', summary); header.className = 'signoff-card-header';
         add('h3', `${offer.quote_label} — ${offer.customer}`, header);
-        add('p', `${offer.amount} ${offer.currency}`, header).className = 'signoff-amount';
-        const statusLine = add('div', '', card); statusLine.className = 'signoff-card-status';
+        add('p', exactAmountText(offer.amount, offer.currency), header).className = 'signoff-amount';
+        const statusLine = add('div', '', summary); statusLine.className = 'signoff-card-status';
         const reply = offer.response;
         const replyLabel = reply?.decision === 'unavailable' && ['accepted','rejected'].includes(offer.state) ? 'Reply processed'
           : reply && ['accepted','declined'].includes(reply.decision) && offer.state === 'waiting' ? 'Reply received · Processing pending' : states[offer.state];
         const status = add('p', replyLabel + (offer.state === 'accepted' && offer.release_review === 'waiting' ? ' · Needs your review' : ''), statusLine);
         status.setAttribute('data-signoff-state', offer.state);
         if (offer.quote_reference) add('span', `Quote ${offer.quote_reference}`, statusLine);
-        if (['draft', 'publishing', 'waiting', 'accepted'].includes(offer.state)) card.appendChild(customerRequestExpiry(doc, offer.expires_at,requestClocks.get(offer.signoff_id)));
-        if (offer.billing_schedule) add('p', `Deposit ${offer.billing_schedule.deposit.amount} ${offer.currency} · Balance ${offer.billing_schedule.balance.amount} ${offer.currency} after completion`, card);
-        if (offer.addition) add('p', `Added work ${offer.addition.revision} · previously ${offer.addition.base_amount} · new agreed total ${offer.addition.total_amount} ${offer.currency}.`, card);
-        if (offer.availability !== 'current') add('p', `This offer is ${offer.availability}. Prepare a new request before releasing work.`, card);
+        if (['draft', 'publishing', 'waiting', 'accepted'].includes(offer.state)) summary.appendChild(customerRequestExpiry(doc, offer.expires_at,requestClocks.get(offer.signoff_id)));
+        if (offer.billing_schedule) add('p', `Deposit ${exactAmountText(offer.billing_schedule.deposit.amount, offer.currency)} · Balance ${exactAmountText(offer.billing_schedule.balance.amount, offer.currency)} after completion`, summary);
+        if (offer.addition) add('p', `Added work ${offer.addition.revision} · previously ${exactAmountText(offer.addition.base_amount, offer.currency)} · new agreed total ${exactAmountText(offer.addition.total_amount, offer.currency)}.`, summary);
+        if (offer.availability !== 'current') add('p', `This offer is ${offer.availability}. Prepare a new request before releasing work.`, summary);
         if (reply?.decision === 'declined') {
-          if (offer.state !== 'rejected') add('p','Customer declined this quote.',card);
+          if (offer.state !== 'rejected') add('p','Customer declined this quote.',summary);
           if (reply.reason) {
-            const reason = appendCustomerResponseText(doc,card,reply.reason,'Reason or proposed changes','Read full reason');
+            const reason = appendCustomerResponseText(doc,summary,reply.reason,'Reason or proposed changes','Read full reason');
             reason.summary.setAttribute('data-signoff-response-reason',''); reason.details?.setAttribute('data-signoff-disclosure','reason');
-          } else add('p','No reason supplied.',card);
-        } else if (reply?.decision === 'unavailable') add('p','Customer reply unavailable. Refresh to try again.',card);
-        else if (reply?.decision === 'accepted' && offer.state === 'waiting') add('p','Customer accepted this quote.',card);
-        const primary = add('div', '', card); primary.className = 'signoff-actions'; primary.setAttribute('data-signoff-primary', '');
+          } else add('p','No reason supplied.',summary);
+        } else if (reply?.decision === 'unavailable') add('p','Customer reply unavailable. Refresh to try again.',summary);
+        else if (reply?.decision === 'accepted' && offer.state === 'waiting') add('p','Customer accepted this quote.',summary);
+        const primary = add('div', '', card); primary.className = 'signoff-card-action'; primary.setAttribute('data-signoff-primary', '');
         const disclosure = doc.createElement('details'); disclosure.setAttribute('data-signoff-disclosure', 'actions'); card.appendChild(disclosure);
+        disclosure.className = 'signoff-card-details';
         add('summary', 'Details and actions', disclosure);
         const secondary = add('div', '', disclosure); secondary.className = 'signoff-request-details';
-        add('p', `${offer.quote_reference ? `Quote ${offer.quote_reference} · ` : ''}revision ${offer.quote_revision}`, secondary);
-        add('p', `Task: ${offer.task_title}. Invoice ${offer.invoice_ref}, due ${offer.due_on}.`, secondary);
+        const quoted = [...(offer.quote_reference ? [`Quote ${offer.quote_reference}`] : []), ...(offer.quote_revision > 0 ? [`revision ${offer.quote_revision}`] : [])];
+        if (quoted.length) add('p', quoted.join(' · '), secondary);
+        add('p', `Task: ${offer.task_title}. Invoice ${offer.invoice_ref}, due ${customerDayText(offer.due_on)}.`, secondary);
         const details = doc.createElement('details'); details.setAttribute('data-signoff-disclosure', 'scope'); secondary.appendChild(details); add('summary', 'Offered scope', details);
         add('pre', offer.scope, details);
         const receipt = doc.createElement('button'); receipt.type = 'button'; receipt.textContent = 'View sign-off receipt';
@@ -488,12 +593,13 @@ export const mountQuoteSignoffPanel = (opts: {
         }
         if (offer.state === 'accepted' && offer.availability === 'current' && offer.release_review === 'waiting') {
           const inbox = add('a', 'Review release in Reception Inbox', primary); inbox.setAttribute('href', receptionInboxTargetAddress(offer.signoff_id));
+          primary.setAttribute('data-signoff-needs-review', '');
         }
-        if (offer.state === 'accepted' && offer.release_review === 'not_queued') add('p', 'The response is recorded. Its release is waiting to be queued for owner review.', card);
-        if (offer.state === 'accepted' && offer.release_review === 'running') add('p', 'The reviewed release is running.', card);
+        if (offer.state === 'accepted' && offer.release_review === 'not_queued') add('p', 'The response is recorded. Its release is waiting to be queued for owner review.', summary);
+        if (offer.state === 'accepted' && offer.release_review === 'running') add('p', 'The reviewed release is running.', summary);
         if (offer.state === 'accepted' && offer.release_review === 'closed') {
-          add('p', 'Owner review closed without releasing work. Review the run, or cancel this request and prepare a new one.', card);
-          const runs = add('a', 'Review in Runs', primary); runs.setAttribute('href', '#logs');
+          add('p', 'Owner review closed without releasing work. Review the run, or cancel this request and prepare a new one.', summary);
+          setEndedReviewLink(doc, add('a', 'Look at the run', primary), offer.release_run_id, QUOTE_SIGNOFF_RELEASE_RECIPE, '#reception/signoffs/' + encodeURIComponent(offer.signoff_id));
         }
         if (offer.state === 'waiting' && offer.endpoint_id) {
           const manage = add('a', 'Manage share link', primary); manage.setAttribute('href', `#reception/endpoints/${encodeURIComponent(offer.endpoint_id)}`);
@@ -509,10 +615,15 @@ export const mountQuoteSignoffPanel = (opts: {
           if (offer.can_request_completion) {
             const completion = doc.createElement('button'); completion.type = 'button'; completion.textContent = 'Request completion';
             secondary.appendChild(completion); historyButtons.push(completion);
-            completion.addEventListener('click',() => { if (!busy && !disposed) completions.open(offer, () => {
-              const target = [...history.querySelectorAll<HTMLElement>('[data-signoff-action]')].find(node => node.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') === offer.signoff_id && node.textContent === 'Request completion');
-              revealControl(target);
-            }); });
+            completion.addEventListener('click', () => {
+              if (busy || disposed) return;
+              activateBoard('completions');
+              completions.open(offer, () => {
+                const target = [...history.querySelectorAll<HTMLElement>('[data-signoff-action]')].find(node =>
+                  node.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') === offer.signoff_id && node.textContent === 'Request completion');
+                revealControl(target);
+              });
+            });
           }
           const follow = offer.follow_up;
           if (!follow) add('p', 'Current work and payment status is unavailable. Refresh to try again.', secondary);
@@ -533,10 +644,10 @@ export const mountQuoteSignoffPanel = (opts: {
               const invoice = follow.invoice;
               add('p', `Invoice ${offer.invoice_ref}: ` + (invoice.refund_due && invoice.refund_due !== '0.0000' ? 'refund owed to customer.' : invoice.amount_refunded && invoice.amount_refunded !== '0.0000' && invoice.outstanding === '0.0000' ? 'balance settled after recorded refund.' : invoice.status === 'credited' ? 'balance cleared with invoice credits.' : invoice.status === 'settled' ? 'recorded paid in full.'
                 : invoice.status === 'carried_forward' ? `balance carried to ${invoice.carried_to}. Follow that invoice in Records.`
-                  : `${invoice.outstanding} ${offer.currency} outstanding${invoice.overdue ? ' · overdue' : ''}. Due ${invoice.due_on}.`), secondary);
-              if (invoice.amount_refund_credited!==undefined) add('p',`Customer still owes: ${invoice.outstanding} ${offer.currency}`,secondary);
+                  : `${exactAmountText(invoice.outstanding, offer.currency)} outstanding${invoice.overdue ? ' · overdue' : ''}. Due ${customerDayText(invoice.due_on)}.`), secondary);
+              if (invoice.amount_refund_credited!==undefined) add('p',`Customer still owes: ${exactAmountText(invoice.outstanding,offer.currency)}`,secondary);
               customerRefundBalanceLines(invoice,offer.currency).forEach(line=>add('p',line,secondary));
-              add('p', `Recorded paid: ${invoice.amount_paid} ${offer.currency}.`, secondary);
+              add('p', `Recorded paid: ${exactAmountText(invoice.amount_paid, offer.currency)}.`, secondary);
               if (payment && canRecordSignoffPayment(offer)) {
                 const recordPayment = doc.createElement('button'); recordPayment.type = 'button';
                 recordPayment.textContent = 'Record payment'; recordPayment.disabled = busy;
@@ -582,7 +693,6 @@ export const mountQuoteSignoffPanel = (opts: {
             } } }
           });
         }
-        if (!primary.children.length) primary.appendChild(receipt);
         for (const node of primary.children) node.className = 'signoff-primary';
         for (const node of card.querySelectorAll<HTMLElement>('button,a,summary')) {
           node.setAttribute('data-signoff-action', node.getAttribute('href') ?? node.textContent ?? '');
@@ -597,31 +707,48 @@ export const mountQuoteSignoffPanel = (opts: {
       restoreReplySelection?.();
       if (scroller && scrollTop !== undefined) scroller.scrollTop = scrollTop;
       const completionLoad = completions.update();
-      if (restoreBoard && returnBoard === 'completions') {
+      if (restoreBoard && activeBoard === 'completions') {
         await completionLoad;
         if (disposed || current !== generation) return;
       }
       if (!offers.signoffs.length) add('p', currentSearch || currentState ? 'No requests match this search.' : 'No customer sign-offs yet.', history);
       historyStatus.textContent = `Page ${previousCursors.length + 1} · ${offers.signoffs.length} request${offers.signoffs.length === 1 ? '' : 's'}.`;
+      const filters = [query.search ? `“${query.search}”` : '', query.state ? states[query.state] : ''].filter(Boolean);
+      applied.textContent = filters.join(' · ');
+      applied.hidden = !filters.length;
       if (offers.truncated && !offers.next_cursor) add('p', 'Update Recued to browse more requests.', history);
       if (open.ok && open.value.truncated) add('p', 'Showing up to 100 open quotes.', history);
       if (message.textContent === 'Loading quotes…' || message.textContent === '') message.textContent = open.ok
         ? openQuotes.length ? '' : 'Record an open quote in Quote Pipeline to prepare a sign-off.' : '';
-      if (restoreBoard) {
-        restoreBoard = false;
-        if (!interacted && restored) {
-          const target = returnBoard === 'completions' ? undefined : [...history.querySelectorAll<HTMLElement>('[data-signoff-action]')].find(node => node.closest('[data-signoff-id]')?.getAttribute('data-signoff-id') === returnId && node.getAttribute('data-signoff-action') === returnAction);
-          target?.focus({ preventScroll: true }); if (scroller) scroller.scrollTop = restored.scrollTop;
+      restoreWorkspace();
+      if (pagingFromControl && doc.activeElement === sourceControl && activeBoard === 'requests') {
+        focusCustomerRequestPage(history, results, status);
+      }
+      refreshCustomerRequestExpiries(root);
+      hasLoadedHistory = true;
+    } catch (error) {
+      if (!disposed && current === generation && await historyInteraction.ready() && !disposed && current === generation) {
+        historyStatus.textContent = `Could not load requests. ${errorMessage(error)}`;
+        if (restoreBoard && activeBoard === 'completions') {
+          await completions.update();
+          if (!disposed && current === generation) restoreWorkspace();
         }
       }
-      refreshCustomerRequestExpiries(root); hasLoadedHistory = true; historyLoading = false; saveBoard();
-    } catch (error) {
-      if (!disposed && current === generation && await historyInteraction.ready() && !disposed && current === generation) historyStatus.textContent = `Could not load requests. ${errorMessage(error)}`;
     } finally {
       if (!disposed && current === generation) {
         pendingPage = undefined; historyLoading = false; historyControls();
         restoreCustomerWorkspaceControl(doc, loadingControl ?? null, [refresh], previousActive);
-        if (focusInitial) { focusInitial = false; if (root.isConnected && doc.activeElement === doc.body) focusCustomerWorkspace(opts.startNew ? creation : root); }
+        saveBoard();
+        if (focusInitial) {
+          focusInitial = false;
+          if (!interacted && root.isConnected && doc.activeElement === doc.body) {
+            if (opts.startNew || opts.initialSignoffId) focusCustomerWorkspace(opts.startNew ? creation : root);
+            else {
+              workspaceTitle.tabIndex = -1;
+              workspaceTitle.focus({ preventScroll: true });
+            }
+          }
+        }
       }
     }
   };
@@ -638,12 +765,14 @@ export const mountQuoteSignoffPanel = (opts: {
   state.addEventListener('change', applySearch);
   clear.addEventListener('click', () => { search.value = ''; state.value = ''; applySearch(); });
   older.addEventListener('click', () => {
-    if (!busy && !disposed && !historyLoading && nextCursor) void load({ cursor: nextCursor,
-      previous: [...previousCursors, pageCursor] }, older);
+    if (busy || disposed || historyLoading || !nextCursor) return;
+    older.focus?.({ preventScroll: true });
+    void load({ cursor: nextCursor, previous: [...previousCursors, pageCursor] }, older);
   });
   newer.addEventListener('click', () => {
-    if (!busy && !disposed && !historyLoading && previousCursors.length) void load({
-      cursor: previousCursors.at(-1), previous: previousCursors.slice(0, -1) }, newer);
+    if (busy || disposed || historyLoading || !previousCursors.length) return;
+    newer.focus?.({ preventScroll: true });
+    void load({ cursor: previousCursors.at(-1), previous: previousCursors.slice(0, -1) }, newer);
   });
   const showPrepared = (result: QuoteSignoffPrepareResult,rememberLink = false) => {
       if (disposed) return; reviewFreshness?.dispose(); reviewFreshness = undefined;
@@ -651,7 +780,7 @@ export const mountQuoteSignoffPanel = (opts: {
       prepared = result; savedDraft = { id: result.signoff.signoff_id, terms: formSnapshot() }; previewHost.replaceChildren();
       const clock = customerRequestClock(doc,result.preview_server_now); requestClocks.set(result.signoff.signoff_id,clock);
       add('h3', 'What the customer will see', previewHost); previewHost.appendChild(customerRequestExpiry(doc, result.signoff.expires_at,clock)); add('pre', result.customer_preview, previewHost);
-      add('p', `After acceptance and your approval: ${result.signoff.addition ? 'append the added scope to' : 'create'} “${result.signoff.task_title}” and ${result.signoff.addition ? 'create an additional' : 'create'} invoice ${result.signoff.invoice_ref}, dated ${result.signoff.issued_on}, due ${result.signoff.due_on}.`, previewHost);
+      add('p', `After acceptance and your approval: ${result.signoff.addition ? 'append the added scope to' : 'create'} “${result.signoff.task_title}” and ${result.signoff.addition ? 'create an additional' : 'create'} invoice ${result.signoff.invoice_ref}, dated ${customerDayText(result.signoff.issued_on)}, due ${customerDayText(result.signoff.due_on)}.`, previewHost);
       const keepLink = doc.createElement('input'); keepLink.type = 'checkbox'; keepLink.setAttribute('name', 'remember_link_for_reminders');
       keepLink.checked = rememberLink;
       if (reminders) add('label', 'Save this link for follow-up emails', previewHost).appendChild(keepLink);

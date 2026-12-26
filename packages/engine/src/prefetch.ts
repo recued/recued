@@ -5,7 +5,6 @@ import {
   isPrefetchOpStep,
   isRef,
   markResolvedInput,
-  resolveDeep,
   resolveValue,
   preapprovalStepPath,
   SLOT_CANCELLED_ERROR_CODE,
@@ -15,11 +14,13 @@ import {
 } from '@recued/contracts';
 import type { ExecutionContext, StepLog } from './types.js';
 import { requireRecipe } from './require-recipe.js';
+import { resolveStepArgs } from './step-args.js';
 import { evaluateCondition } from './condition.js';
 import { fireProgress } from './execute.js';
 import {
   adapterErrorCode,
   connectionForRecord,
+  loadNamedRecords,
   mergeArgOverrides,
   resolveCatalogConnection,
   trackContextSize,
@@ -163,6 +164,9 @@ const executePrefetchStep = async (
     );
   }
 
+  // An early step may name a shared record as any other step may; it got the reference itself until 2026-12-24.
+  await loadNamedRecords(ps, ctx);
+
   if (ps.skip_when && evaluateCondition(ps.skip_when as string, ctx.stores)) {
     setNamespaceValue(ctx.stores.step as Record<string, unknown>, id, null);
     return { id, type: 'prefetch', skipped: true, result: null, error: null, duration_ms: Date.now() - start };
@@ -248,26 +252,23 @@ const executePrefetchStep = async (
         `Ingredient '${ingredientSlug}' version ${requestedVersion} not found in registry`,
       );
     }
-    if (ctx.resumeFrom?.execution_phase === 'prefetch' && ctx.resumeFrom.gated_step_id === id && ctx.resumeFrom.arg_overrides) {
-      input = mergeArgOverrides(input.args === undefined ? input : { ...input, args: resolveDeep(input.args, ctx.stores) }, ctx.resumeFrom.arg_overrides);
+    const edits = ctx.resumeFrom?.execution_phase === 'prefetch' && ctx.resumeFrom.gated_step_id === id
+      ? ctx.resumeFrom.arg_overrides : undefined;
+    // Resolve grouped arguments once, before applying any literal correction.
+    if (input.args !== undefined && (edits !== undefined || isCatalogForm(manifest))) {
+      input = { ...input, args: resolveStepArgs(input.args, ctx.stores, requireRecipe(ctx)) };
     }
+    if (edits !== undefined) input = mergeArgOverrides(input, edits);
     if (isCatalogForm(manifest) && manifest) {
-      // Resolve the op's `args` payload refs BEFORE the gateway reads it (the
-      // gateway reads `input.args` raw — refs are a dispatch-layer concern; mirror
-      // step-runner). `operation` / `connection` are read off `input` directly.
-      const resolvedInput =
-        input.args !== undefined
-          ? { ...input, args: resolveDeep(input.args, ctx.stores) }
-          : input;
       // D-320 ruling 20g — a marked step follows its record's connection.
       const connectionName = connectionForRecord(
         ps as unknown as Record<string, unknown>,
         manifest,
-        resolvedInput,
-        resolveCatalogConnection(ps as unknown as Record<string, unknown>, resolvedInput, ctx),
+        input,
+        resolveCatalogConnection(ps as unknown as Record<string, unknown>, input, ctx),
       );
       const catalogResult = withCallConnection(ps as unknown as Record<string, unknown>, await runCatalogOperation(
-        ctx, manifest, ingredientSlug, resolvedInput, connectionName, ps.output, stepOptions, stepMeta,
+        ctx, manifest, ingredientSlug, input, connectionName, ps.output, stepOptions, stepMeta,
       ), connectionName);
       setNamespaceValue(ctx.stores.step as Record<string, unknown>, id, catalogResult);
       trackContextSize(ctx, catalogResult);

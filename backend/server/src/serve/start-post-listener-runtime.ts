@@ -17,7 +17,7 @@ import { browserTrials } from '../bridges/browser-trials.js';
 const MISSED_RUNS_ASK_LINK = '#automation/schedules';
 
 import type { BackgroundServiceRegistry } from '../composition/bin/wire-background-services.js';
-import { wireReminderDelivery } from '../composition/bin/wire-reminders.js';
+import { wireCalendarAlerts, wireReminderDelivery, wireWorkReminders } from '../composition/bin/wire-reminders.js';
 import { createCalendarReminderReader } from '../reminders/calendar-event-reminders.js';
 import type { TaskReadyReminders } from '../reminders/task-ready-reminders.js';
 import type { FormResponseBatches } from '../form-response-batches.js';
@@ -160,7 +160,8 @@ export type PostListenerRuntimeCollectionContext =
   & StartPostHousekeepingTailOptions['collection']
   // D-324 — the reminders ring through the notification channels.
   & Pick<CollectionContext, 'channelDispatchers' | 'assetOccurrences' | 'assetReminders' | 'yours' | 'scheduledSituations' | 'episodeRuntime' | 'proactiveLearning' | 'proactiveRetention'>
-  & Partial<Pick<CollectionContext, 'calendarStack' | 'taskEventDeadlines'>>;
+  // D-348 §8 slice 0 — the dark measure, run once on an interval.
+  & Partial<Pick<CollectionContext, 'calendarStack' | 'taskEventDeadlines' | 'occasionEvents'>>;
 
 export interface StartPostListenerRuntimeOptions {
   readonly unattendedBackups?: import('../archive/unattended-backups.js').UnattendedBackups;
@@ -200,6 +201,8 @@ export interface StartPostListenerRuntimeOptions {
    *  late-bound recompute hook. */
   readonly watchManager: PollManagerHandle | undefined;
   readonly taskReadyReminders?: TaskReadyReminders;
+  /** D-419 — the goals' hourly look. */
+  readonly goals?: Pick<import('../goals/goal-service.js').GoalService, 'tick'>;
   readonly formResponseBatches?: FormResponseBatches;
   readonly recordsRecipeBatches?: RecordsRecipeBatches;
   readonly fileRecipeBatches?: FileRecipeBatches;
@@ -427,6 +430,8 @@ export const startPostListenerRuntime = async (
       notifier: options.notificationBlock,
       ...(options.storage.browserLoginStore !== undefined ? { logins: options.storage.browserLoginStore } : {}),
       ...(options.storage.auditLog !== undefined ? { auditLog: options.storage.auditLog } : {}),
+      // D-423 P3c — and the codes that come by email, which the question for a held step goes by too.
+      ...(options.executeDeps?.emailedCodes !== undefined ? { emailed: options.executeDeps.emailedCodes } : {}),
     }).catch((error: unknown) => { console.warn('[d-335] browser secrets could not be installed', error); });
     // D-402 slice C — a trial of a draft asks about each change in a web page through this block too; it
     // ends the trial asks a restart left open, whose steps are gone.
@@ -561,6 +566,27 @@ export const startPostListenerRuntime = async (
     });
   }
 
+  // 2026-12-24 — the alerts before calendar events, and the reminders of tasks, promises and bookings, on the minute like the
+  // reminders above.
+  if (options.storage.db && options.notificationBlock && options.storage.notificationKindPolicyStore) {
+    const { notificationBlock } = options, { occasionEvents } = options.collection;
+    const minute = {
+      db: options.storage.db, policies: options.storage.notificationKindPolicyStore, registry: options.backgroundServices,
+      serverTimeZoneStore: options.storage.serverTimeZoneStore, quietHoursStore: options.storage.quietHoursStore,
+      mayDeliver: () => !isServerPaused() && options.app.isVaultUnlocked(),
+      // Best-effort, as every `notify` is.
+      notify: (message: { title: string; text: string }) => { void notificationBlock.notify(message).catch(() => undefined); },
+    };
+    wireCalendarAlerts({ ...minute, ...(occasionEvents ? { occasionEvents } : {}) });
+    if (options.storage.workEntityStoreRef) {
+      wireWorkReminders({ ...minute, workEntityStore: options.storage.workEntityStoreRef,
+        onQuietHoursEnded: buildQuietHoursReleaseHandler({
+          recoverPendingAsks: () => notificationBlock.recoverPendingAsks(),
+          notify: message => notificationBlock.notify(message),
+        }) });
+    }
+  }
+
   if (options.storage.browserApprovals && options.notificationBlock) {
     const push = options.storage.browserApprovals;
     const asks = options.notificationBlock;
@@ -593,6 +619,16 @@ export const startPostListenerRuntime = async (
         options.storage.recordsStore?.duplicates?.prune();
       },
     });
+  }
+
+  // D-419 §5.5 — each goal is looked at every hour, with no AI, and while the owner's pause holds the runs too: a stuck
+  // or switched-off automation is never announced, so it has to look. Each minute asks which goals are due,
+  // so a server that was locked looks soon after it is unlocked. One pass at a time.
+  if (options.goals) {
+    const { goals } = options;
+    let looking: Promise<void> | undefined;
+    options.backgroundServices.registerInterval({ name: 'goals', intervalMs: 60_000, fireImmediate: true,
+      tick: () => (looking ??= goals.tick().finally(() => { looking = undefined; })) });
   }
 
   if (options.collection.taskEventDeadlines) {
@@ -827,40 +863,6 @@ export const startPostListenerRuntime = async (
   let vendorRefs: VendorSubstratePublishedRefs | undefined;
   await startHousekeepingStartup({
     isServerPaused,
-    // ⛔ D-269 — booking / calendar reminders deliver through `notify`, so the
-    // per-kind policy and quiet hours gate a DELIVERY rather than an event that
-    // might drive work. That is the shape the due-status sweep should migrate
-    // to; it is not an exception to it.
-    ...(options.notificationBlock
-      ? {
-          notifyReminder: (message): void => {
-            void options.notificationBlock!.notify(message).catch(() => {
-              // Best-effort, same contract as every other `notify`: a reminder
-              // that cannot be delivered must not take the cycle with it.
-            });
-          },
-        }
-      : {}),
-    // ⛔⛔ D-269 step 4 — ONE CARD WHEN THE WINDOW ENDS, and `notify` is the
-    // right vehicle precisely BECAUSE it is fire-and-forget with no store: the
-    // digest was recomputed from anchor rows a moment ago, so there is nothing
-    // to make durable. A held queue would have delivered a reminder for a
-    // commitment cancelled at 03:00.
-    //
-    // ⚠ Absent notification block (db-less / pre-D-163 boot) ⇒ the edge is
-    // still tracked and no card is sent, rather than the sweep failing.
-    ...(options.notificationBlock
-      ? {
-          // D-269 REV 20 — the body lives in `quiet-hours-release-handler.ts`
-          // so it can be driven without booting a server. See that file: an
-          // audit mutation no-opped this entire callback and 150 tests stayed
-          // green, because an inline closure in the boot path is unreachable.
-          onQuietHoursReleased: buildQuietHoursReleaseHandler({
-            recoverPendingAsks: () => options.notificationBlock!.recoverPendingAsks(),
-            notify: (m) => options.notificationBlock!.notify(m),
-          }),
-        }
-      : {}),
     storage: options.storage,
     app: options.app,
     collection: options.collection,

@@ -121,8 +121,9 @@ export const dishNextRun = (
   return times.length === 0 ? null : Math.min(...times);
 };
 
+/** For the middle of a sentence; "Friday at 6:00 PM" keeps its capital. */
 const lowerFirst = (text: string): string =>
-  /^[A-Z][a-z]/.test(text) ? `${text[0]!.toLowerCase()}${text.slice(1)}` : text;
+  /^[A-Z][a-z]/.test(text) && !/^\w+day\b/.test(text) ? `${text[0]!.toLowerCase()}${text.slice(1)}` : text;
 
 const upperFirst = (text: string): string =>
   text.length === 0 ? text : `${text[0]!.toUpperCase()}${text.slice(1)}`;

@@ -25,7 +25,8 @@ test('Files reviews shared settings and reopens the per-file results after a los
           file_id: file.file_id, filename: file.filename, saved_at: file.version_saved_at!, version_key: file.selection_revision,
         })),
         recipes: [{ recipe_id: 'convert-video', name: 'Convert video', revision: 'installed', missing_saved_settings: [],
-          settings: [{ key: 'preset', hint: { label: 'Encoder preset', type: 'enum', options: ['medium', 'fast'] }, value: 'medium' }] }],
+          settings: [{ key: 'preset', hint: { label: 'Encoder preset', type: 'enum', options: ['medium', 'fast'] }, value: 'medium' },
+            { key: 'quality', hint: { label: 'Quality', type: 'number' }, value: 23 }] }],
       } };
       if (method === 'data.file.recipe_batch.start') {
         const request = input as FileRecipeBatchStart;
@@ -59,13 +60,18 @@ test('Files reviews shared settings and reopens the per-file results after a los
   const review = page.getByRole('dialog', { name: 'Run recipe on selected files' });
   await expect(review.getByRole('list', { name: 'Reviewed file versions' }).getByRole('listitem')).toHaveCount(2);
   await review.getByLabel('Encoder preset').selectOption('fast');
+  // A number box left empty is asked for: the files would run with the saved 23, and the box shows none.
+  await review.getByLabel('Quality').fill('');
+  await review.getByRole('button', { name: 'Start batch' }).click();
+  await expect(review.getByRole('alert')).toHaveText('Quality: type a number.');
+  await review.getByLabel('Quality').fill('20');
   await review.getByRole('button', { name: 'Start batch' }).click();
   await review.getByRole('button', { name: 'Check batch start' }).click();
   const results = page.getByRole('dialog', { name: 'File recipe batches', exact: true });
   await expect(results.getByRole('link', { name: 'View run' }).first()).toHaveAttribute('href', '#logs/run-clip-0');
   const sent = await page.evaluate(() => JSON.parse(sessionStorage.getItem('file-recipe-batch-starts')!)) as FileRecipeBatchStart[];
   expect(sent).toEqual([sent[0], sent[0]]);
-  expect(sent[0]).toMatchObject({ settings: { preset: 'fast' }, file_ids: files.map(file => file.file_id), selection_revision: 'reviewed' });
+  expect(sent[0]).toMatchObject({ settings: { preset: 'fast', quality: 20 }, file_ids: files.map(file => file.file_id), selection_revision: 'reviewed' });
 
   await page.reload();
   await page.getByLabel('More file actions', { exact: true }).click();

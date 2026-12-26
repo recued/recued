@@ -1,6 +1,6 @@
 import { isOAuthAppsResponse, isOAuthAppRenewalReview, isOAuthAppRenewalVerification,
   type OAuthAppRenewalReview, type OAuthAppRenewalVerification, type SavedOAuthApp } from '@recued/contracts';
-import { escapeHtml as e } from '@recued/ui-shared';
+import { escapeHtml as e, formatClientDateTime } from '@recued/ui-shared';
 import type { OAuthAppsCaller } from './oauth-apps-panel.js';
 import { OAUTH_APP_RENEWAL_REASONS as reasons, oauthAppRenewalResultText, oauthAppRenewalCurrentText } from './oauth-app-renewal-summary.js';
 import { oauthAppRenewalShortcuts, resolveOAuthAppRenewalShortcut } from './oauth-app-renewal-shortcuts.js';
@@ -24,7 +24,7 @@ export const createOAuthAppRenewalPanel = (deps: {
   const button = (action: string, label: string, disabled = false) => '<button type="button" class="rx-btn rx-btn-outline rx-btn-sm" data-app-renewal-action="' + action + '"'
     + (disabled || busy && action !== 'close' ? ' disabled' : '') + '>' + e(label) + '</button>';
   const summary = (v: OAuthAppRenewalVerification) => '<div data-app-renewal-result="' + e(v.id) + '"><h4>' + (v.status === 'checking' ? 'Renewal checks are running in the background' : 'Saved renewal results') + '</h4>'
-    + '<p>' + e(v.app_label) + ' · ' + (v.status === 'checking' ? 'Started ' : 'Finished ') + e(new Date(v.finished_at ?? v.started_at).toLocaleString()) + '</p><ul>'
+    + '<p>' + e(v.app_label) + ' · ' + (v.status === 'checking' ? 'Started ' : 'Finished ') + e(formatClientDateTime(v.finished_at ?? v.started_at)) + '</p><ul>'
     + v.results.map(r => '<li><strong>' + e(r.label) + '</strong><p>' + e(oauthAppRenewalResultText(r)) + '</p>'
       + (oauthAppRenewalCurrentText(r) ? '<p>' + e(oauthAppRenewalCurrentText(r)) + '</p>' : '')
       + (deps.navigate ? oauthAppRenewalShortcuts(v, r).map((a, i) => button('shortcut:' + r.id + ':' + i, a.label)).join('') : '')

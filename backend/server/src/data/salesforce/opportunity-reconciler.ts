@@ -22,6 +22,7 @@ import {
   PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_OPPORTUNITY_FIELDS,
+  asCurrencyCode,
   composePlatformRecordTargetId,
   type ConnectionRecord,
   type EnrichmentMeta,
@@ -34,6 +35,8 @@ import type {
   WebhookProcessor,
 } from '../../housekeeping/reconciliation/vendor-reconciler.js';
 
+import { defaultProviderApiFetch } from '../provider-api-fetch.js';
+import { createSalesforceOptionalColumnsFetch } from './optional-columns-fetch.js';
 import { fnv1aHex } from './_fnv1a.js';
 import {
   searchSalesforceObjects,
@@ -83,7 +86,15 @@ export class SalesforceOpportunityReconciler implements VendorReconciler {
   private readonly deps: SalesforceOpportunityReconcilerDeps;
 
   constructor(deps: SalesforceOpportunityReconcilerDeps) {
-    this.deps = deps;
+    this.deps = {
+      ...deps,
+      search: {
+        ...deps.search,
+        fetcher: createSalesforceOptionalColumnsFetch(deps.search.fetcher ?? defaultProviderApiFetch, {
+          optional: new Map([['opportunity', ['CurrencyIsoCode']]]),
+        }),
+      },
+    };
     if (deps.webhookProcessor) this.webhookProcessor = deps.webhookProcessor;
   }
 
@@ -133,7 +144,9 @@ export class SalesforceOpportunityReconciler implements VendorReconciler {
  *  invariant — the harness records `max(modified_at)` seen so the next
  *  run picks up where this one left off. */
 export const buildOpportunitySoql = (cursor: number, limit: number): string => {
-  const fields = SALESFORCE_OPPORTUNITY_FIELDS.join(', ');
+  // Keep PushTopic's fixed query intact. Only the poll can retry without
+  // this column when the org does not allow it.
+  const fields = [...SALESFORCE_OPPORTUNITY_FIELDS, 'CurrencyIsoCode'].join(', ');
   const baseClauses = [
     `SELECT ${fields}`,
     `FROM Opportunity`,
@@ -196,6 +209,9 @@ export const projectOpportunityMeta = (
 
   const amount = readNumber(raw.Amount);
   if (amount !== null) meta.amount = amount;
+  // Project a known unit on refresh without replaying old opportunity events.
+  const currency = asCurrencyCode(raw.CurrencyIsoCode);
+  if (currency) meta.currency = currency;
 
   const owner = readString(raw.OwnerId);
   if (owner !== null) meta.owner = `salesforce_user:${owner}`;

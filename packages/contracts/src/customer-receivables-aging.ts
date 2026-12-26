@@ -28,4 +28,7 @@ export interface CustomerReceivablesAging {
   balances: CustomerReceivablesCurrency[];currencies: string[];
   rows: CustomerReceivableInvoice[];matching_rows: number;review_count: number;complete: boolean;
   evaluated_invoices: number;notes: string[];next_cursor?: string;
+  /** Invoice Book is installed and ready, so the page can lead to its list of open invoices: the report counts only
+   *  the ones made from customer jobs. Absent from an older server. */
+  invoice_book_ready?: boolean;
 }

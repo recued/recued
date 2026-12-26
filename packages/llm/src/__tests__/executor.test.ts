@@ -178,6 +178,18 @@ describe('executeLLM — uncontracted (ai-prompt)', () => {
     ]);
   });
 
+  it('⛔ reads the first of two answers written in one message, where it failed the turn', async () => {
+    const adapter = fakeAdapter(['{"response": "", "events": [], "tool_calls": [{"tool": "x", "args": {}}]}\n\n{"response": "Done", "events": [], "tool_calls": []}']);
+    expect(await executeLLM(promptManifest, { 'llm.prompt': 'q', 'llm.output_format': 'json' }, makeDeps(adapter)))
+      .toEqual({ response: '', events: [], tool_calls: [{ tool: 'x', args: {} }] });
+  });
+
+  it('⛔ reads an answer closed after its thoughts and gone on in the next object, where its calls were lost', async () => {
+    const adapter = fakeAdapter(['{"reasoning": "Two emails."}\n{"response": "I read both.", "events": [], "tool_calls": [{"tool": "x", "args": {}}]}']);
+    expect(await executeLLM(promptManifest, { 'llm.prompt': 'q', 'llm.output_format': 'json' }, makeDeps(adapter)))
+      .toEqual({ reasoning: 'Two emails.', response: 'I read both.', events: [], tool_calls: [{ tool: 'x', args: {} }] });
+  });
+
   it('recovers a fenced OBJECT whose value holds a nested array (the real AIOutput shape)', async () => {
     // The array-first fallback must NOT misfire on the common chat envelope —
     // `{response, events, tool_calls:[…]}` contains a `[`, but its `{` comes
@@ -657,9 +669,12 @@ describe('executeLLM — callbacks and overrides', () => {
         onFinishReason: (reason) => { finishReasons.push(reason); },
       },
     );
+    // 2026-12-20 (D-344) — a reply stopped at its cap is asked once more with room, whatever it counted: both calls
+    //   reach the callback as one, and the finish reason is the second's.
+    expect(adapter.complete).toHaveBeenCalledTimes(2);
     expect(usageEvents).toHaveLength(1);
     const ev = usageEvents[0];
-    expect(ev.total_tokens).toBe(30);
+    expect(ev.total_tokens).toBe(60);
     expect(ev.attribution?.kind).toBe('slot');
     // Back-compat field
     if (ev.attribution?.kind === 'slot') expect(ev.slot_key).toBe(ev.attribution.slot_key);

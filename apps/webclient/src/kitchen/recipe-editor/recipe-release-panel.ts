@@ -1,7 +1,7 @@
 import type { RecipeDefinition, RecipeReleaseDifference, RecipeReleaseView, RecipeReleaseReview, RecipeReleaseSave,
   RecipeReleaseActivate, RecipeReleaseRestore, RecipeReleaseMutation, RecipeReleaseTestResult } from '@recued/contracts';
 import { describeCron, RpcError } from '@recued/contracts';
-import { formatClientDateTime } from '@recued/ui-shared';
+import { formatClientDateTime, formatClientTime } from '@recued/ui-shared';
 import { serializeShellRoute } from '../../shell/route.js';
 import { observeRecipeReleaseFooter, RECIPE_EDITOR_DESKTOP_MEDIA, RECIPE_EDITOR_RELEASE_MIN_WIDTH, scrollBelowRecipeEditorTopbar } from './editor-panels.js';
 import type { RecipeReleaseCaller } from './recipe-release-caller.js';
@@ -9,7 +9,7 @@ import { sameAdoptedRecipe } from './recipe-adopt.js';
 
 export const createRecipeReleasePanel = (options: { document: Document; recipeId: string; caller: RecipeReleaseCaller;
   initial?: RecipeReleaseView; getRecipe(): RecipeDefinition; hasUnsavedChanges(): boolean;
-  loadRecipe(recipe: RecipeDefinition): void; draftSaved(recipe: RecipeDefinition, unchanged: boolean): void;
+  loadRecipe(recipe: RecipeDefinition): void; draftSaved(recipe: RecipeDefinition, unchanged: boolean, warnings?: readonly string[]): void;
   activated(sequence: number): void; changed(): void;
   confirm?: (message: string) => boolean }) => {
   const doc = options.document, root = doc.createElement('details'), body = doc.createElement('div');
@@ -257,7 +257,7 @@ export const createRecipeReleasePanel = (options: { document: Document; recipeId
     if (controller) { const cancel = button('Cancel release tests',() => controller?.abort()); cancel.disabled = false; controls.append(cancel); }
     const qualified = !!current.qualification && current.qualification.expires_at > Date.now();
     controls.append(button('Review activation',() => { void prepare(); },!qualified || !sameWorking() || needsReload));
-    if (qualified) body.append(node('p',`${current.qualification!.passed} saved cases passed on test version ${current.qualification!.suite_revision}. Valid until ${new Date(current.qualification!.expires_at).toLocaleTimeString()}.`));
+    if (qualified) body.append(node('p',`${current.qualification!.passed} saved cases passed on test version ${current.qualification!.suite_revision}. Valid until ${formatClientTime(current.qualification!.expires_at)}.`));
     body.append(node('p','Only the exact saved draft can be activated. Draft edits and changes to the saved tests require a fresh test run. These tests use pretend service results.'));
     if (current.releases.length > 1) {
       const restoreControls = node('div');
@@ -361,7 +361,7 @@ export const createRecipeReleasePanel = (options: { document: Document; recipeId
     }, preserveFocus ? 'preserve' : undefined);
   };
   const saved = (value: RecipeReleaseMutation, recipe: RecipeDefinition, unchanged: boolean): void => {
-    accept(value,value.mutation_revision); options.draftSaved(recipe,unchanged); edited = !unchanged;
+    accept(value,value.mutation_revision); options.draftSaved(recipe,unchanged,value.op_warnings ?? []); edited = !unchanged;
     message = `Saved release draft ${value.saved_draft!.revision}. The active recipe was not changed.${needsReload ? ' Newer changes exist; reload before continuing.' : ''}`;
   };
   const saveDraft = async (): Promise<void> => {

@@ -124,6 +124,23 @@ describe('D-221 Records catalog gateway', () => {
     )).rejects.toThrow(/no_records_executor/);
   });
 
+  // 2026-12-24 — "is not allowed for this run" told the owner nothing they could act on, and the switch that turns it on
+  // is theirs.
+  it("a pack's action the install left off for the owner says where to turn it on, and hands the switch on", async () => {
+    const refused = (over: Partial<ExecutionContext>): Promise<Error & { program_switch?: unknown }> =>
+      runCatalogOperation(context(over), manifest, manifest.slug, { operation: 'job.get', args: { id: 'job-1' } },
+        '', undefined, undefined, undefined).then(() => { throw new Error('it ran'); }, (error) => error);
+    const operation_id = 'verified-publisher.job-status-board.job.get';
+    const off = await refused({ recordsReachabilityResolver: () => 'switched_off' });
+    expect(off.message).toBe(`'${operation_id}' is not allowed for you, so it did not run. To use it, open its pack in Packs `
+      + 'and turn it on under Self (you) on the Access tab. (operation_not_granted)');
+    expect(off.program_switch).toEqual({ ingredient_id: 'job-status-board', operation_id: 'job.get', entry_key: operation_id });
+    // Refused for more than its switch: no switch to offer.
+    const no = await refused({ recordsReachabilityResolver: () => false });
+    expect(no.message).toContain('is not allowed for this run');
+    expect(no.program_switch).toBeUndefined();
+  });
+
   it('derives the contracted principal and rejects an unstamped surface', async () => {
     const seen: Array<string | null> = [];
     const ctx = context({

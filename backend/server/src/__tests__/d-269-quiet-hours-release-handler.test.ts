@@ -36,6 +36,15 @@ describe('D-269 — the release edge re-delivers held asks AND sends the card', 
     expect(calls).toContain('notify:While you were away');
   });
 
+  it('⛔ a night with no deadline re-delivers too, and sends no card', async () => {
+    // It was called only when there was a card, so an approval held on any other
+    // night waited for a restart (2026-12-24).
+    const { calls, handler } = spy();
+    handler({ ...digest(), still_ahead: [], already_passed: 0 });
+    await Promise.resolve(); await Promise.resolve();
+    expect(calls).toEqual(['recover']);
+  });
+
   it('⛔ RE-DELIVERY FIRST — the order is a promise to the reader', async () => {
     // An owner who reads the digest and opens their prompts must find them
     // already there. Reversed, the card points at prompts not yet re-sent.
@@ -50,8 +59,7 @@ describe('D-269 — the release edge re-delivers held asks AND sends the card', 
    *  independent, so the card goes out either way) and they do NOT stop a
    *  synchronous throw (`notify` is async — it returns a REJECTED PROMISE
    *  rather than throwing). What they stop is an **unhandled rejection**, which
-   *  on a modern Node default terminates the process running the housekeeping
-   *  cycle. ⇒ The probe has to be an unhandled-rejection listener; a
+   *  on a modern Node default terminates the process. ⇒ The probe has to be an unhandled-rejection listener; a
    *  `not.toThrow()` passes with the catch removed, and did. */
   const withoutUnhandled = async (run: () => void): Promise<unknown[]> => {
     const seen: unknown[] = [];
@@ -83,8 +91,8 @@ describe('D-269 — the release edge re-delivers held asks AND sends the card', 
   });
 
   it('⛔ and a card that cannot be delivered is swallowed too', async () => {
-    // Housekeeping runs this; an unhandled rejection here takes the cycle — and
-    // on a default Node, the process — with it.
+    // The minute service runs this; an unhandled rejection here takes the process
+    // with it on a default Node.
     const seen = await withoutUnhandled(() => {
       buildQuietHoursReleaseHandler({
         recoverPendingAsks: async () => {},

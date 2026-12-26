@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { BRIDGE_SCREENSHOT_MAX_BASE64 } from '@recued/contracts';
 import { IngredientError } from '@recued/ingredients';
-import { createCliBinaryPathResolver } from '../cli-binary-reachability.js';
+import { createCliBinaryPathResolver, pathOfEnvironment } from '../cli-binary-reachability.js';
+import { programFileStart } from '../windows-program-start.js';
 import { envForOthers } from '../supervision/env-for-others.js';
 import type { BrowserImage } from './browser-images.js';
 
@@ -92,11 +93,13 @@ const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 const imageProgram = (name: 'tesseract' | 'magick', args: string[], bytes: Buffer, signal?: AbortSignal): Promise<Buffer> => {
   signal?.throwIfAborted();
   const env = envForOthers();
-  const executable = createCliBinaryPathResolver({ path: env.PATH ?? '' })(name);
+  const PATH = pathOfEnvironment(env);
+  const executable = createCliBinaryPathResolver({ path: PATH })(name);
   if (!executable) throw new IngredientError('CLI_TOOL_NOT_FOUND', 'Install ' + name + ' on the Recued server to read image lines.');
   return new Promise((resolve, reject) => {
-    const child = execFile(executable, args, { env, signal, encoding: 'buffer', timeout: 15_000,
-      maxBuffer: BRIDGE_SCREENSHOT_MAX_BASE64 }, (error, stdout) => {
+    const start = programFileStart(executable, args, PATH);
+    const child = execFile(start.command, start.args, { env, signal, encoding: 'buffer', timeout: 15_000,
+      maxBuffer: BRIDGE_SCREENSHOT_MAX_BASE64, windowsHide: true, windowsVerbatimArguments: start.windowsVerbatimArguments }, (error, stdout) => {
       if (signal?.aborted) reject(signal.reason);
       else if (error) reject(new IngredientError(error.code === 'ENOENT' ? 'CLI_TOOL_NOT_FOUND' : 'CLI_TOOL_FAILED',
         'The local ' + name + ' process could not read the captured image.'));

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildVersionedContractSnapshot,
+  contractGivesTheSame,
   deriveContractSnapshotVersion,
   type ContractSnapshotAuthority,
 } from '../contract-snapshot-version.js';
@@ -118,6 +119,28 @@ describe('webhook contract snapshot version', () => {
     expect(revoked.allowed_tools).toEqual([]);
     expect(revoked.max_risk_without_approval).toBeUndefined();
     expect(revoked.contract_version).not.toBe(widened.contract_version);
+  });
+});
+
+describe('contractGivesTheSame — a contract read again before a write, against the one the run started under', () => {
+  const started: ContractSnapshotAuthority = { ...BASE_AUTHORITY, read_spheres: ['personal'],
+    standing_closure_operation_ids: ['shop.pack.job.create'] };
+
+  it('the same tools in another order, and no standing approval, which a contract read again never carries', () => {
+    const { standing_closure_operation_ids: _standing, ...again } = started;
+    expect(contractGivesTheSame(started, { ...again, allowed_tools: ['calendar-write', 'mail-send'] })).toBe(true);
+  });
+
+  it.each<[string, Partial<ContractSnapshotAuthority>]>([
+    ['a tool gone', { allowed_tools: ['mail-send'] }],
+    ['a tool added', { allowed_tools: ['mail-send', 'calendar-write', 'contact-search'] }],
+    ['more to approve', { approval_required: ['admin', 'write'] }],
+    ['other kinds of the owner\'s data', { scope_restrictions: ['data.contact.*'] }],
+    ['the other half of their life', { read_spheres: ['professional'] }],
+    ['a lower limit on what goes unasked', { max_risk_without_approval: 'read' }],
+    ['another contract', { contract_id: 'ct_other' }],
+  ])('⛔ not the same: %s', (_what, change) => {
+    expect(contractGivesTheSame(started, { ...started, ...change })).toBe(false);
   });
 });
 

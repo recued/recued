@@ -17,7 +17,7 @@ import {
 } from '../ai-automation-playbook.js';
 import {
   AI_AUTOMATION_TENANT_REPAIR_NOTICE_TITLE, TENANT_REPAIR_DETAILS, TENANT_REPAIR_KINDS, aiAutomationTenantContractorFor,
-  aiAutomationTenantRepairNotice, parseAiAutomationTenantRequestsSetting, tenantRepairKindOf, tenantRepairMissing,
+  aiAutomationTenantRepairAskLead, aiAutomationTenantRepairNotice, parseAiAutomationTenantRequestsSetting, tenantRepairKindOf, tenantRepairMissing,
   tenantRepairReadingsKept,
 } from '../ai-automation-tenant-request.js';
 
@@ -472,6 +472,18 @@ describe('the repair\'s notice', () => {
       'Your contractor for other repairs: Handy Andy.',
       'The automation keeps answering the tenant from your notes; take the case over to answer it yourself.',
     ]);
+    // 2026-12-24 — the question about the contractor's email opens with the repair, so it is told once. The email under it
+    // holds where, since when and when someone can get in; a phone is there for an owner who would rather call.
+    const asked = { title: 'Kitchen tap', setting: contractors, tenant: 'Sam Lee', unit: 'Flat 2' };
+    expect(aiAutomationTenantRepairAskLead({ ...asked,
+      variables: { repair: 'the kitchen tap leaks.', repair_where: 'the kitchen', repair_kind: 'plumbing', essential: true } }).split('\n')).toEqual([
+      '“Kitchen tap” is a repair to arrange, for Sam Lee in Flat 2: the kitchen tap leaks.',
+      'Not said yet: since when and when someone can get in.', 'The home cannot go without it.',
+      'Your contractor for plumbing: Joe\'s Plumbing, 020 7946 0000.', 'The automation keeps answering the tenant.',
+    ]);
+    expect(aiAutomationTenantRepairAskLead({ ...asked, setting: { contractors: { plumbing: { name: 'Joe', email: 'joe@example.com' } } },
+      variables: { repair: 'a leak', repair_where: 'hall', repair_since: 'today', repair_access: 'now', repair_kind: 'plumbing' } })
+      .split('\n')).toEqual(['“Kitchen tap” is a repair to arrange, for Sam Lee in Flat 2: a leak.', 'The automation keeps answering the tenant.']);
     expect(aiAutomationTenantRepairNotice({ title: 'Leak', variables: {} }).text.split('\n').slice(0, 2)).toEqual([
       '“Leak” is a repair to arrange.', 'Not said yet: what is wrong, where, since when and when someone can get in.',
     ]);

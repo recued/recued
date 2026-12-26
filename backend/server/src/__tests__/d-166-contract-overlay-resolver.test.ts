@@ -307,13 +307,14 @@ describe('createContractOverlayResolver — resolveContractScopeRestrictions (gr
     const def = definitionStore.mint(mintInput());
     grantStore.set(def.contract_id, collectionGrantEntry('mail'), false, NOW);
     const f = fence(mcpSource(def.contract_id));
-    // connection.* / data.enrichment.* / data.shared.* / data.memory.* must stay
+    // connection.* / data.enrichment.* / data.shared.* / data.memory.* / data.records.* must stay
     // admitted — only raw-collection reads narrow (a regression here would break a
     // door's connection calls / enrichment writes / shared + memory ops).
     expect(f).toContain('connection.*');
     expect(f).toContain('data.enrichment.*');
     expect(f).toContain('data.shared.*');
     expect(f).toContain('data.memory.*');
+    expect(f).toContain('data.records.*');
   });
 
   it('admit-all ([]) for a non-contract source', () => {

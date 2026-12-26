@@ -1,4 +1,4 @@
-import { normalizeCalendarMutationPatch } from './mutation-patch.js';
+import { changesOnlyAlert, normalizeCalendarMutationPatch, requireEventTime } from './mutation-patch.js';
 import { assertReviewedResource, currentResourceReview } from '../../resource-review.js';
 import { captureCalendarResource } from './resource-review.js';
 import { currentPreapprovalIo, type ReviewedCalendarCreateDispatch } from '../../preapproval-io-context.js';
@@ -56,6 +56,8 @@ import {
 import type { CollectionSourceFreshness } from '@recued/contracts';
 import type {
   CalendarCollectionCaps,
+  CalendarEventAlertSource,
+  CalendarEventRef,
   CalendarRecordHotFields,
   CalendarRecordStat,
   CanonicalEvent,
@@ -76,11 +78,12 @@ import {
   type CalendarListRow,
   type CalendarRowSnapshot,
 } from './calendar-table.js';
-import type {
-  CalendarMutationScope,
-  CalendarProviderPatch,
-  CreateEventInput,
-  ProviderEventPayload,
+import {
+  eventAlertsIn,
+  type CalendarMutationScope,
+  type CalendarProviderPatch,
+  type CreateEventInput,
+  type ProviderEventPayload,
 } from './provider.js';
 
 export interface CalendarDispatcherDeps {
@@ -99,6 +102,9 @@ export interface CalendarDispatcherDeps {
    *  meet an all-day event at the local midnight its first day begins there.
    *  Absent: at the UTC midnight it is stored as. */
   ownerTimeZone?: () => string;
+  /** 2026-12-24 — Recued's alert before every event with a time, in minutes, `null` when it is off, or when it does not come for the
+   *  event given (a muted occasion's). Absent where this server sends no alerts (`event-alerts.ts`). */
+  usualAlertMinutes?: (event?: CalendarEventRef) => number | null;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -454,22 +460,26 @@ export const checkCalendarUpdate = (
 export interface CalendarUpdateCheck {
   readonly changes: readonly string[];
   readonly event: { readonly summary?: string; readonly start_at: number; readonly end_at: number; readonly is_all_day?: boolean;
-    readonly marked_private?: boolean };
+    readonly marked_private?: boolean; readonly location?: string; readonly timezone?: string; readonly status?: CanonicalEvent['status'];
+    readonly is_recurring?: true };
+  /** 2026-12-24 — the alerts set on the event (`eventAlertsIn`), and whether Recued sends them or the event's own calendar does. */
+  readonly alert: { readonly set?: readonly number[]; readonly sent_by: CalendarEventAlertSource['sent_by'] };
 }
 /** 2026-12-07 (the owner: "go ahead with A") — the fields of a checked update (`checkCalendarUpdate`'s patch) whose value
  *  is not what the event has already. A zone the event has none of is no change by itself: its times read the same. An
- *  empty description is none. In the §36 season, the strength session moved to Friday at 16:00 on Thursday was moved
+ *  empty description is none, and so is an empty place. In the §36 season, the strength session moved to Friday at 16:00 on Thursday was moved
  *  there again on three later evenings, each time on a new approval card. 2026-12-11 (D-343 §10.47; the owner: "go ahead
  *  with the proposed approaches") — nor is another zone sent with times: the times are instants, and they decide a move.
  *  In the season's 12-11 run, Sunday's and Monday's evenings sent the times the event had already with a zone it did not
  *  have ("UTC", then "Europe/Dublin"), and each went to the owner as a new card. A zone sent alone is still a change. */
-export const calendarUpdateChanges = (existing: CanonicalEvent, patch: CalendarProviderPatch): string[] =>
+export const calendarUpdateChanges = (existing: CanonicalEvent, patch: CalendarProviderPatch, kind: string): string[] =>
   Object.entries(patch).filter(([key, value]) => {
     if (value === undefined) return false;
     const now = (existing as unknown as Record<string, unknown>)[key];
     if (key === 'timezone') return typeof now === 'string' && now !== '' && now !== value
       && patch.start_at === undefined && patch.end_at === undefined;
-    if (key === 'description') return (now ?? '') !== (value ?? '');
+    if (key === 'description' || key === 'location') return (now ?? '') !== (value ?? '');
+    if (key === 'reminders') return eventAlertsIn(kind, existing)?.join() !== eventAlertsIn(kind, patch)?.join();
     return JSON.stringify(now) !== JSON.stringify(value);
   }).map(([key]) => key);
 
@@ -495,7 +505,12 @@ export const createCalendarAtProvider = async (
     }
   };
   const check = reviewed ? () => { checkCollection(); reviewed.assertCurrent(); } : input.beforeSend;
-  const event = withAllDayDays(input.event);
+  // A recipe leaves out what nobody gave. Such an event is on, and has no title: Recued's own calendar and a CalDAV one cannot
+  // write it down without a status and a title. Only its times nobody can guess.
+  const { start_at, end_at, status, summary } = (input.event ?? {}) as Partial<CreateEventInput>;
+  requireEventTime(start_at);
+  requireEventTime(end_at);
+  const event = withAllDayDays({ ...input.event, status: status || 'confirmed', summary: summary ?? '' });
   const payload = await callCalendarAdapter(input.slug, 'calendar-create', () => {
     if (!reviewed) return collection.provider.createEvent(calendarId, event, input.beforeSend);
     if (!collection.provider.createReviewedEvent) throw new RpcError('preapproval_stale', 'The calendar can no longer create a verifiable event.', 409);
@@ -637,7 +652,7 @@ export const handleCalendarUpdate = async (
       calendar_id,
       source_id: input.source_id,
       ...(expected_etag ? { expected_etag } : {}),
-      ...(notifiesGuests(existing.event) ? { notify_attendees: true } : {}),
+      ...(notifiesGuests(existing.event) && !changesOnlyAlert(patch) ? { notify_attendees: true } : {}),
       patch,
       scope,
     }),

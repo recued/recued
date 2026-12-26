@@ -172,6 +172,12 @@ export interface ComposeNotificationBlockDeps {
    *  scope), resolved per ask, and shared with the email channel. No answer on
    *  a non-public deployment → text-only asks, unchanged. */
   askAnswerLink?: (ask_id: string) => string | undefined;
+  /** 2026-12-25 — the server's public address, behind which a notice's page of the app goes to the other channels. */
+  ownerAppAddress?: () => string | null;
+  /** D-410 §15.5 (2026-12-17; the owner kept D-336, "Name only") — the line a messenger's ask carries: how many more
+   *  of its kind wait in Approvals, in words, with no address and no id. Built in
+   *  `compose-execution-context` and published late by the listeners, which compose the asks' kinds. Absent ⇒ none. */
+  askMessengerLine?: (ask_id: string) => Promise<string | undefined>;
   db: Database.Database;
   auditLog: AuditLogStore;
   checkpointStore: CheckpointStore;
@@ -855,6 +861,9 @@ export const composeNotificationBlock = (
     // public base URL and BOTH surfaces carry a link, or has none and neither
     // does — never one silently without the other.
     ...(deps.askAnswerLink !== undefined ? { askAnswerLink: deps.askAnswerLink } : {}),
+    ...(deps.ownerAppAddress !== undefined ? { ownerAppAddress: deps.ownerAppAddress } : {}),
+    // D-410 §15.5 — and, on a messenger, how many more of its kind wait in Approvals.
+    ...(deps.askMessengerLine !== undefined ? { askMessengerLine: deps.askMessengerLine } : {}),
     // D-210 — the answered ask becomes a durable activity row.
     //
     // 🔴 Until this existed, an APPROVE wrote no approval audit row at all:
@@ -1017,7 +1026,8 @@ export const composeNotificationBlock = (
   // "Did this email go out?" — the owner's answer settles an unresolved send
   // claim (`confirmed` / `released`). Like admission it dispatches nothing: the
   // next run of the recipe sends, or reports it already went.
-  registerMailSendOutcomeHandler(block, () => createMailSendClaimStore(db));
+  registerMailSendOutcomeHandler(block, () => createMailSendClaimStore(db),
+    reconciliation_id => getExecuteDeps()?.getDocumentReminders?.().closeUnsent(reconciliation_id));
   // D-234 § 234.4 — THE RETURN LEG. Unlike the admission handler above, this one
   // DOES dispatch: an answer is DATA, not authority, so carrying it back needs no
   // re-presentation of anyone's identity — we call the peer under OUR connection,
@@ -1366,6 +1376,8 @@ export const recoverNotificationBlockAtBoot = async (
 export const recoverPendingAsksOnceRunning = (deps: {
   readonly block: Pick<NotificationBlock, 'recoverPendingAsks'>;
   readonly recoverInboxRejections?: () => Promise<void>;
+  /** D-420 §10 — what this start itself asks the owner: what an update of Recued's own packs changed. Once. */
+  readonly askAfterStart?: () => Promise<void>;
   readonly lifecycle?: { readonly machine: Pick<LifecycleStateMachine, 'state' | 'onStateChange'> };
   readonly warn?: (message: string) => void;
 }): (() => void) => {
@@ -1391,6 +1403,9 @@ export const recoverPendingAsksOnceRunning = (deps: {
           + 'durable for the next one: '
           + (e instanceof Error ? e.message : String(e)),
       );
+    });
+    (async () => deps.askAfterStart?.())().catch((e: unknown) => {
+      warn(`[notification] what this start had to ask could not be asked: ${e instanceof Error ? e.message : String(e)}`);
     });
   };
   const machine = deps.lifecycle?.machine;
@@ -1431,6 +1446,8 @@ export const raiseInDoubtForSweptCommits = async (deps: {
    *  names the step, and its try again goes on from it. An "Unconfirmed action"
    *  ask beside it knew nothing of it, and its answer changed nothing there. */
   heldForTryAgain?: (runId: string) => boolean;
+  /** What a call is called for the owner (`describeCommitOperation`), as the question raised while the server runs says it. */
+  describe?: (commit: Commit) => string | null;
 }): Promise<void> => {
   const { block } = deps;
   const sweptCommits = deps.heldForTryAgain === undefined
@@ -1444,7 +1461,7 @@ export const raiseInDoubtForSweptCommits = async (deps: {
     });
   if (sweptCommits.length === 0) return;
   try {
-    const outcome = await raiseInDoubtAsks(block, sweptCommits);
+    const outcome = await (deps.describe === undefined ? raiseInDoubtAsks(block, sweptCommits) : raiseInDoubtAsks(block, sweptCommits, deps.describe));
     if (outcome.failed.length > 0) {
       console.warn(
         `[commits] in-doubt ask raise: ${outcome.failed.length} `

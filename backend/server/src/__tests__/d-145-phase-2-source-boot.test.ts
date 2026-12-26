@@ -371,6 +371,16 @@ describe('wireWorkEntitySourceBoot — upsert observer', () => {
     ).not.toBeNull();
   });
 
+  it('a source takes the name its pack gives it now, and keeps what was found out about it', () => {
+    const cs = createConnectionStore(db);
+    wireWorkEntitySourceBoot({ connectionStore: cs, store });
+    upsertHubSpotConnection(cs, 'acme');
+    const id = CONNECTION_SOURCE_ID('hubspot', 'acme', 'task'); const { source_label } = store.getSource(id)!;
+    store.registerSource({ ...store.getSource(id)!, source_label: 'An earlier name', write_capable: true });
+    upsertHubSpotConnection(cs, 'acme');
+    expect(store.getSource(id)).toMatchObject({ source_label, write_capable: true });
+  });
+
   it('idempotent on token refresh — no duplicate raise', () => {
     const cs = createConnectionStore(db);
     autoRegisterRecuedBuiltinSources(store, NOW);

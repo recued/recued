@@ -1,11 +1,11 @@
 {
  "recipe_id": "save-file-to-folder",
  "chat_exposed": true,
- "version": 1,
+ "version": 2,
  "ttl": 60,
  "metadata": {
   "name": "Save a file to a folder",
-  "description": "Use “Save a file to a folder” in Recued. Save a file the user sent, such as an attachment on their email, into one of their folders. Pass its id (file:…) and the folder as the user named it: Receipts, or a path like documents/Receipts. It never replaces a file: a taken name gets a number. Tell the user where it went.",
+  "description": "Use “Save a file to a folder” in Recued. Save a file the user sent, such as an attachment on their email, into one of their folders. Pass its id (file:…) and the folder as the user named it: Receipts, or a path like documents/Receipts. It never replaces a file: a taken name gets a number. Tell the user where it went. A file that arrives can start it.",
   "author": "recued-core",
   "supported_platforms": [],
   "tags": [
@@ -16,13 +16,15 @@
    "personal-organizer",
    "pack:personal-organizer"
   ],
-  "budget_ms": 20000
+  "budget_ms": 120000
  },
  "variables": {
   "file_id": {
    "label": "File",
-   "type": "string",
-   "help": "The file's id, as the files attached to the message list it (file:…)."
+   "type": "file_ref",
+   "default": "",
+   "optional": true,
+   "help": "The file's id, as the files attached to the message list it (file:…). Leave it empty when a file starts it."
   },
   "folder": {
    "label": "Folder",
@@ -39,10 +41,26 @@
  "requires": [],
  "steps": [
   {
+   "id": "started_by_file",
+   "transform": "compare",
+   "left": "{{context.event.payload.platform}}",
+   "operator": "equal",
+   "right": "file"
+  },
+  {
+   "id": "file",
+   "transform": "ternary",
+   "if": "{{step.started_by_file}}",
+   "then": "{{context.event.payload.record_id}}",
+   "else": "{{config.file_id}}",
+   "fail_on": "{{step.file}} is_empty",
+   "fail_reason": "Choose the file to save."
+  },
+  {
    "id": "save",
    "op": "core.storage.file.save-to-folder",
    "args": {
-    "file_id": "{{config.file_id}}",
+    "file_id": "{{step.file}}",
     "folder": "{{config.folder}}",
     "name": "{{config.file_name}}"
    }

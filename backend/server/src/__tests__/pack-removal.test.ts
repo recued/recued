@@ -1,4 +1,7 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach,expect,it,vi } from 'vitest';
+import type { RecipeDefinition } from '@recued/contracts';
 import { packRemovalFixture,installRemovalRecords as installRecords } from './pack-removal-fixture.js';
 import { getInstalledPack,removePackInventory } from '../pack-inventory.js';
 const closes: Array<() => void> = [];afterEach(() => { for (const close of closes.splice(0)) close();vi.restoreAllMocks(); });
@@ -29,6 +32,53 @@ it('names direct and transitive dependants; the reviewed deletion goes ahead aft
   const execute = vi.fn(f.execute);
   expect((await f.removals.apply({ review_id: plan.review_id,request_id: crypto.randomUUID() },f.actor,f.check,execute)).receipt.result.ok).toBe(true);
   expect(execute).toHaveBeenCalledTimes(1);
+});
+// D-182, amended 2026-12-23 — a recipe another installed pack has too stays with it.
+it('names the recipe that stays and the pack it stays with, counts only what goes, and the removal does just that',async () => {
+  const f = await fixture(),shared = f.active[0]!;
+  writeFileSync(join(f.dir,'other-pack.json'),JSON.stringify({ ...f.manifest,slug: 'other-pack',name: 'The other pack' }));f.install('other-pack',[]);
+  for (const pack of ['other-pack',f.manifest.slug]) f.recipes.save(shared,'recued-core','pair-sync',1,pack);
+  f.deps.getRecipeOwnedState = () => ({ schedules: { listByRecipe: (id: string) => [{ schedule_id: `sch-${id}` }] } }) as never;
+  const plan = await f.review();
+  expect(plan).toMatchObject({ recipes: ['update-second'],owned: { schedules: 1 },blockers: [],
+    recipes_that_stay: [{ recipe_id: shared.recipe_id,name: shared.metadata.name,pack_slug: 'other-pack',pack_name: 'The other pack' }] });
+  const { receipt,installed_now } = await f.apply({ review_id: plan.review_id,request_id: crypto.randomUUID() });
+  expect(receipt.result).toMatchObject({ ok: true,removed: { recipes: ['update-second'] } });expect(installed_now).toBe(false);
+  expect(f.recipes.listForPack('other-pack')).toEqual([shared.recipe_id]);
+});
+it('holds the removal when a recipe the review said stays would now go',async () => {
+  const f = await fixture();f.install('other-pack',[]);
+  for (const pack of ['other-pack',f.manifest.slug]) f.recipes.save(f.active[0]!,'recued-core','pair-sync',1,pack);
+  const plan = await f.review();f.recipes.forgetEarlierPack!('other-pack');
+  await expect(f.apply({ review_id: plan.review_id,request_id: crypto.randomUUID() })).rejects.toThrow('changed');
+  expect(f.recipes.listForPack(f.manifest.slug)).toHaveLength(2);
+});
+/** The owner had the pack's first recipe on their own, before the pack took it over. */
+const hadOnTheirOwn = async (own: object,publisher = 'recued-core',packs: object = {}) => {
+  const f = await fixture(),recipe: RecipeDefinition = { ...f.active[0]!,...packs },theirs: RecipeDefinition = { ...recipe,...own };
+  f.recipes.delete(recipe.recipe_id);f.recipes.save(theirs,publisher,'inline',5);f.recipes.save(recipe,'recued-core','pair-sync',6,f.manifest.slug);
+  return { f,recipe,theirs };
+};
+it.each([['the copy in use',{},'recued-core'],['their own copy',{ metadata: { name: 'As I wrote it' } },'kitchen']] as const)('says which recipe the owner has on their own, by the name it will have, and leaves it: %s',async (_which,own,publisher) => {
+  const { f,recipe,theirs } = await hadOnTheirOwn(own,publisher),plan = await f.review();
+  expect(plan).toMatchObject({ recipes: ['update-second'],recipes_that_stay: [{ recipe_id: recipe.recipe_id,name: theirs.metadata.name }],stops: [],blockers: [] });
+  expect(plan.recipes_that_stay![0]).not.toHaveProperty('pack_slug');
+  await f.apply({ review_id: plan.review_id,request_id: crypto.randomUUID() });
+  expect(f.recipes.listStored().map(row => [row.recipe_id,row.pack_slug,row.publisher_id])).toEqual([[recipe.recipe_id,null,publisher]]);
+});
+it('names among what stops one the owner keeps that needs this pack, as the copy they are left with says',async () => {
+  const needs = { depends_on: ['recued-core.reviewed-pack'] },none = { depends_on: undefined };
+  for (const [own,packs,stops] of [[needs,none,true],[none,needs,false]] as const) {
+    const { f,recipe,theirs } = await hadOnTheirOwn(own,'kitchen',packs);
+    expect((await f.review()).stops).toEqual(stops ? [{ pack_slug: null,actions: [{ recipe_id: recipe.recipe_id,name: theirs.metadata.name }] }] : []);
+  }
+});
+it('removes a pack left without its installation, and gives back what the owner had',async () => {
+  const { f,recipe } = await hadOnTheirOwn({ ttl: 7 });f.recipes.delete('update-second');removePackInventory(f.contracts,f.manifest.slug);
+  expect((await f.review({ ...f.request(),publisher: 'kitchen' })).blockers).toMatchObject([{ code: 'recipe_publisher_mismatch' }]);
+  const plan = await f.review();expect(plan).toMatchObject({ blockers: [],recipes: [],recipes_that_stay: [{ recipe_id: recipe.recipe_id }] });
+  await f.apply({ review_id: plan.review_id,request_id: crypto.randomUUID() });
+  expect(f.recipes.getStored(recipe.recipe_id)).toMatchObject({ pack_slug: null,installed_at: 5 });
 });
 it('requires explicit acknowledgement for unknown dependency metadata',async () => {
   const f = await fixture();f.install('older');const plan = await f.review();expect(plan.unknown_dependencies).toMatchObject([{ pack_slug: 'older' }]);

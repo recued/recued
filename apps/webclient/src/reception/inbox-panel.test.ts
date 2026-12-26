@@ -1200,6 +1200,86 @@ describe('reception inbox panel — destination ref-picker', () => {
     expect(Number.isFinite(sent as number)).toBe(true);
   });
 
+  /** Found 2026-12-26: moved by a quarter of an hour, an appointment in Paris moved by an hour and a quarter. */
+  describe('an appointment’s start', () => {
+    const at = Date.UTC(2027, 0, 6, 13);
+    const page = async (timezone: string | undefined, start_at = at) => {
+      const h = setup({ items: [item({ operation_id: 'recued-core/reception-scheduling.scheduling.materialize', args: { start_at, ...(timezone === undefined ? {} : { timezone }) },
+        arg_schema: { fields: [{ key: 'start_at', type: 'datetime', label: 'Slot start', required: true }] } })] });
+      await flush();
+      const box = () => h.root.querySelector('[data-recued-reception-inbox-field="start_at"]')!;
+      const send = async (value: string) => { box().value = value; dispatch(findButton(h.root, 'Approve'), 'click'); await flush(); return h.approveCalls().at(-1)?.edits; };
+      return { h, box: box(), send };
+    };
+
+    it.each(['Europe/Paris', 'America/Los_Angeles', 'Asia/Kolkata', 'UTC', undefined])('moves by what the owner moves it, seen in %s', async (timezone) => {
+      const { box, send } = await page(timezone);
+      expect(box.value).toMatch(/^2027-01-06T\d\d:[03]0$/u);
+      expect(await send(box.value.replace(/:(\d)0$/u, ':$15'))).toEqual({ start_at: at + 5 * 60_000 });
+    });
+
+    it.each(['Europe/Paris', 'America/Los_Angeles', 'UTC', undefined])('left alone, is not sent, seen in %s', async (timezone) => {
+      for (const start_at of [at, at + 12_345]) {
+        const { box, send } = await page(timezone, start_at);
+        expect(await send(box.value)).toEqual({});
+      }
+    });
+
+    it('given as text and left alone, stays as it was, also where the box cannot show it', async () => {
+      for (const start_at of ['2027-01-06', '2027-01-06T13:00:00Z', 'next Friday']) {
+        const { box, send } = await page('Europe/Paris', start_at as never);
+        expect(await send(box.value), start_at).toEqual({});
+      }
+    });
+
+    it('of an hour the clocks repeat takes the first, and refuses an hour they leave out', async () => {
+      const autumn = await page('Europe/Paris', Date.UTC(2027, 9, 31, 11));
+      expect(await autumn.send('2027-10-31T02:30')).toEqual({ start_at: Date.UTC(2027, 9, 31, 0, 30) });
+      const spring = await page('Europe/Paris', Date.UTC(2027, 2, 28, 11));
+      expect(await spring.send('2027-03-28T02:30')).toBeUndefined();
+      expect(treeText(spring.h.root)).toContain('Slot start: the clocks go forward then, and that time does not exist. Pick another one.');
+      expect(await spring.send('soon')).toBeUndefined();
+      expect(treeText(spring.h.root)).toContain('Slot start has to be a date and a time.');
+    });
+  });
+
+  it('shows what has no box beside the boxes, and what no person can read only under the technical bits', async () => {
+    const h = setup({ items: [{ ...item({ operation_id: 'pack.op', args: { title: 'Follow up', duration_minutes: 60, booking_binding: 'oZy' } }),
+      fixed_rows: [{ label: 'Length', value: '60 minutes' }, { label: 'booking_binding', value: 'oZy', detail: true }] }] });
+    await flush();
+    const lists = allNodes(h.root).filter((node) => node.className === 'reception-inbox-facts').map((node) => treeText(node).split('\n').filter(Boolean));
+    expect(lists).toEqual([['Length', '60 minutes'], ['Booking binding', 'oZy', 'Action', 'pack.op']]);
+    const fold = allNodes(h.root).find((node) => node.className === 'reception-inbox-technical')!;
+    expect(treeText(fold)).toContain('The technical bits (2)');
+    expect(treeText(h.root)).not.toContain('You cannot change these');
+    expect(allNodes(h.root).filter((node) => node.className === 'reception-inbox-chip').map((node) => node.textContent)).not.toContain('pack.op');
+  });
+
+  it('names what has no box where an older server gives no lines, as before', async () => {
+    const h = setup({ items: [item({ operation_id: 'pack.op', args: { title: 'Follow up', duration_minutes: 60 }, arg_schema: { fields: [] } })] });
+    await flush();
+    expect(treeText(h.root)).toContain('You cannot change these: duration_minutes, title');
+    expect(treeText(h.root)).not.toContain('The technical bits');
+    expect(allNodes(h.root).filter((node) => node.className === 'reception-inbox-chip').map((node) => node.textContent)).toContain('pack.op');
+  });
+
+  it('shows a value inside a group in its box, and an emptied one goes out as null', async () => {
+    const [title, phone, city] = ['jobtitle', 'phone', 'city'].map((name) => `body.properties.${name}`) as [string, string, string];
+    const h = setup({ items: [item({
+      // The workflow empties the phone on purpose: its box is blank, and leaving it so changes nothing.
+      args: { 'body.properties': { jobtitle: 'Partner', phone: '', city: null } },
+      arg_schema: { fields: [title, phone, city].map((key) => ({ key, type: 'string' as const })) },
+    })] });
+    await flush();
+    const box = (key: string) => h.root.querySelector(`[data-recued-reception-inbox-field="${key}"]`)!;
+    expect(box(title).value).toBe('Partner');
+    expect(treeText(h.root)).not.toContain('You cannot change these');
+    box(title).value = '';
+    dispatch(findButton(h.root, 'Approve'), 'click');
+    await flush();
+    expect(JSON.parse(JSON.stringify(h.approveCalls()[0]!.edits))).toEqual({ [title]: null });
+  });
+
   it('puts a CLEARED optional field on the wire as null, not a dropped key', async () => {
     // ⛔ REGRESSION GUARD, and the reason it asserts the REQUEST: `JSON.stringify`
     // drops own properties valued `undefined`, so `edits[key] = undefined` — what
@@ -1244,6 +1324,27 @@ describe('reception inbox panel — destination ref-picker', () => {
     expect(JSON.stringify(wire)).not.toContain('exmaple');
   });
 
+
+  it('⛔ asks for a needed number left empty: it is never approved as 0', async () => {
+    const h = setup({
+      items: [item({
+        hold_id: 'hold-number',
+        args: { deposit: 50 },
+        arg_schema: { fields: [{ key: 'deposit', type: 'number', label: 'Deposit', required: true }] },
+      })],
+    });
+    await flush();
+
+    const input = h.root.querySelector('[data-recued-reception-inbox-field]');
+    if (input === null) throw new Error('edit control not mounted');
+    input.value = '';
+    dispatch(input, 'input');
+    dispatch(findButton(h.root, 'Approve'), 'click');
+    await flush();
+
+    expect(h.approveCalls()).toHaveLength(0);
+    expect(h.mount.getState().error).toBe('Deposit must be a number.');
+  });
 
   it('does not leak a staged pick across a hold change', async () => {
     const h = setup({

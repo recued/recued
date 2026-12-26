@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { CUSTOMER_JOB_TIMELINE_CATEGORIES,type CustomerJobTimeline,type CustomerJobTimelineInput,
+import { CUSTOMER_JOB_TIMELINE_CATEGORIES,customerDayText,exactAmountText as money,type CustomerJobTimeline,type CustomerJobTimelineInput,
   type CustomerJobTimelineEvent,type CustomerJobTimelineSchedule,type CustomerPaymentCorrectionRecord } from '@recued/contracts';
 import { QuoteSignoffError } from './quote-signoff-service.js';
 import { captureCustomerJobs } from './customer-jobs-rpc-handler.js';
@@ -142,7 +142,6 @@ export const createCustomerJobTimelineService = (deps: {
       if (event.recorded_at !== null) at(event.recorded_at);
       events.push(event);if (events.length > MAX) limit();
     };
-    const money = (amount: string,currency: string) => `${amount} ${currency}`;
     for (const { entry,binding } of saved.requests) {
       const intent = binding.snapshot;
       if (intent && intent.endpoint_id === binding.endpoint_id && intent.intent_id === binding.endpoint_id
@@ -174,7 +173,7 @@ export const createCustomerJobTimelineService = (deps: {
         add({ event_id: `request:${entry.signoff_id}:released`,category: 'work',recorded_at: entry.release.recorded_at,title: entry.revision ? 'Owner released added work' : 'Owner released work',
           details: [entry.scope],signoff_id: entry.signoff_id,action: 'receipt' });
         add({ event_id: `invoice:${entry.signoff_id}`,category: 'money',recorded_at: entry.release.recorded_at,title: (entry.release.amount ? 'Deposit invoice issued — ' : 'Invoice issued — ')+entry.release.invoice_ref,
-          details: [money(entry.release.amount ?? entry.amount,entry.currency),'Due '+entry.release.due_on],business_date: { label: 'Issued on',value: entry.release.issued_on },signoff_id: entry.signoff_id,action: 'payment_history' });
+          details: [money(entry.release.amount ?? entry.amount,entry.currency),'Due '+customerDayText(entry.release.due_on)],business_date: { label: 'Issued on',value: entry.release.issued_on },signoff_id: entry.signoff_id,action: 'payment_history' });
       }
     }
     for (const [index,entry] of saved.completion.entries.entries()) {
@@ -195,7 +194,7 @@ export const createCustomerJobTimelineService = (deps: {
       if (balanceIssue) add({
         event_id: 'invoice:'+history.signoff_id, category: 'money', recorded_at: balanceIssue.recorded_at,
         title: 'Balance invoice issued — '+history.invoice_ref,
-        details: [money(history.total,history.currency),'Due '+balanceIssue.due_on],
+        details: [money(history.total,history.currency),'Due '+customerDayText(balanceIssue.due_on)],
         business_date: { label: 'Issued on', value: balanceIssue.issued_on }, signoff_id: history.signoff_id, action: 'payment_history',
       });
       if (history.consistency !== 'matched') issues.push('Invoice '+history.invoice_ref+': current payment records need review in Records.');
@@ -266,7 +265,7 @@ export const createCustomerJobTimelineService = (deps: {
       : b.recorded_at === null ? -1 : b.recorded_at-a.recorded_at || a.event_id.localeCompare(b.event_id));
     const snapshot = hash({ stamp: saved.stamp,job,events });if (cursor && cursor.snapshot !== snapshot) stale();
     const matching = events.filter(event => (category === 'all' || category === event.category)
-      && (!search || [event.title,...event.details,event.business_date?.value ?? ''].join('\n').toLowerCase().includes(search)));
+      && (!search || [event.title,...event.details,...(event.business_date ? [event.business_date.value,customerDayText(event.business_date.value)] : [])].join('\n').toLowerCase().includes(search)));
     const start = cursor ? matching.findIndex(event => event.event_id === cursor!.after)+1 : 0;
     if (cursor && start === 0) invalid();
     const page = matching.slice(start,start+size);const last = page.at(-1);

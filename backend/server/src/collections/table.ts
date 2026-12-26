@@ -39,7 +39,9 @@ import {
   createFtsTable,
   dropFtsTable,
   hasUnspacedScript,
+  toFtsExpression,
   toFtsMatch,
+  withoutFieldNames,
   FTS_REINDEX_PAGE,
   indexRecord as ftsIndexRecord,
   deleteRecord as ftsDeleteRecord,
@@ -52,8 +54,8 @@ import type {
   CollectionPlatform,
   CollectionRecord,
   CollectionSearchMatch,
-  CollectionSearchQuery,
 } from '@recued/contracts';
+import type { CollectionWordSearch } from './types.js';
 
 /** Inline / CAS split threshold. Records with `body_inline` larger
  *  than this are rejected — the caller must push to CAS first and
@@ -101,12 +103,18 @@ export interface CollectionTable {
    *  ⛔ One query on the `thread_id` index, by its literal path: `list`'s bound-path filter
    *  (`json_extract(hot_fields, ?)`) cannot use the index, and this runs on every `mail.read`. */
   threadPlace(record_id: string): { index: number; total: number } | null;
+  /** The records of these threads received after `since`, the newest first, by the same index. */
+  inThreads(thread_ids: readonly string[], since: number, limit?: number): CollectionRecord[];
   /** Host evidence adapters use a fixed FTS expression and a stable keyset.
    * Unlike relevance search this can exhaust candidates before retention. */
   bodyEvidencePage?(input: { expression: string; after?: string; limit?: number }): CollectionRecord[];
+  /** Whether a row whose indexed text holds this phrase passes `accept`, given its hot fields. The text index finds the
+   *  rows, so a question about one address never reads the whole table (a mailbox is sized to 2 GB, D-230); what a row
+   *  means is `accept`'s to say, since the phrase may stand in a body. */
+  someWithPhrase(phrase: string, accept: (hot_fields: Record<string, unknown>) => boolean): boolean;
   /** FTS5 body search. CAS-stored records are not indexed and never
    *  appear here (documented limit — matches `shared_store`). */
-  search(query: CollectionSearchQuery): CollectionSearchMatch[];
+  search(query: CollectionWordSearch): CollectionSearchMatch[];
   /** Each plain word of a search checked against THIS table's index: present,
    *  or the closest word a record here holds (`checkQuerySpelling`). The
    *  substrate of "did you mean" — it never changes what `search` returns. */
@@ -135,6 +143,10 @@ export interface CollectionTable {
    *  an empty `value` returns `0` (nothing to match). Rows missing the field
    *  (`json_extract` → NULL) never count. */
   countByAddress(field: string, value: string): number;
+
+  /** The newest row whose scalar `field` is this address, compared as `countByAddress` compares it (and served by the same
+   *  index); `null` when no row has it. */
+  newestByAddress(field: string, value: string): CollectionRecord | null;
 
   /** Index the normalised-address expression `countByAddress` compares on, so
    *  the count is a SEEK rather than a scan of the whole collection.
@@ -583,6 +595,10 @@ const NEAR_EMPTY_MATCH_CEILING = 2;
  *  the body budget arrive as metadata plus `body_truncated`. */
 const NEAR_EMPTY_FILL_CAP = 12;
 
+/** Syntax a caller wrote on purpose. AND / OR / NOT / NEAR are operators made
+ *  entirely of letters, so marks alone would let an expression through. */
+const FTS_SYNTAX = /["()*:^{}+]|(?:^|\s)(?:AND|OR|NOT|NEAR)(?:\s|$)/u;
+
 /** Is this a query the substrate may BROADEN without answering a different
  *  question?
  *
@@ -594,29 +610,41 @@ const NEAR_EMPTY_FILL_CAP = 12;
  *  regressed the test that pins it — `thornfield OR nothingmatches` came back
  *  with a row. A guard that protects one door is not a guard.
  *
- *  ⛔ AND / OR / NOT / NEAR ARE OPERATORS MADE ENTIRELY OF LETTERS, so the
- *  charset test alone lets a deliberate expression through as "plain words".
- *  Both halves are load-bearing. */
-export const isPlainWordQuery = (raw: string): boolean => {
-  if (!/^[\p{L}\p{N}\s]+$/u.test(raw.trim())) return false;
-  if (/(?:^|\s)(?:AND|OR|NOT|NEAR)(?:\s|$)/.test(raw)) return false;
-  return true;
+ *  ⛔ RELAXATION ASKS MORE THAN NO SYNTAX: letters, digits and spaces alone. Its
+ *  rows carry no label, and what tells the reader that a word was dropped
+ *  (`checkQuerySpelling`) never checks one with a digit. "Cruz INV-109" quietly
+ *  read as "Cruz" would hand over another invoice as the one asked for. */
+export const isPlainWordQuery = (raw: string): boolean =>
+  /^[\p{L}\p{N}\s]+$/u.test(raw.trim()) && !FTS_SYNTAX.test(raw);
+
+/** A query's words of two letters or more, each once, as the partial pass asks
+ *  the index for them: by their beginning, so a plural is found.
+ *
+ *  ⛔ ONE WITH PUNCTUATION IN IT IS ASKED FOR WHOLE. `INV-101` and an address
+ *  name one thing; their parts, and a longer one that begins alike (`INV-1012`),
+ *  name others. */
+const partialTerms = (raw: string): string[] => {
+  const words = raw.split(/\s+/u).map((part) => part.replace(/^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$/gu, ''));
+  return [...new Set(words)].filter((word) => word.length >= 2)
+    .map((word) => `"${word.replace(/"/g, '""')}"${/^[\p{L}\p{N}]+$/u.test(word) ? '*' : ''}`);
 };
+
+export const plainWordPrefixes = (raw: string): string[] => isPlainWordQuery(raw)
+  ? [...new Set(raw.match(/[\p{L}\p{N}]+/gu))].map(word => `"${word}"*`)
+  : [];
 
 export const relaxToPresentPrefixTokens = (
   db: Database.Database,
   ftsName: string,
   raw: string,
 ): string | null => {
-  if (!isPlainWordQuery(raw)) return null;
-  const tokens = raw.match(/[\p{L}\p{N}]+/gu);
-  if (!tokens || tokens.length === 0) return null;
+  const prefixes = plainWordPrefixes(raw);
+  if (prefixes.length === 0) return null;
   const probe = db.prepare(
     `SELECT 1 FROM ${ftsName} WHERE ${ftsName} MATCH ? LIMIT 1`,
   );
   const present: string[] = [];
-  for (const t of new Set(tokens)) {
-    const expr = `"${t.replace(/"/g, '""')}"*`;
+  for (const expr of prefixes) {
     try {
       if (probe.get(expr) !== undefined) present.push(expr);
     } catch {
@@ -626,6 +654,15 @@ export const relaxToPresentPrefixTokens = (
   if (present.length === 0) return null;
   return present.join(' ');
 };
+
+// The rank pass, retries and extra rows all need the same limits on which records can match.
+// Keep the index-only query when no calendar or date restriction was given.
+export const searchScope = (ftsName: string, tableName: string, where: string[], params: unknown[]) => {
+  const and = where.length ? ` AND ${where.join(' AND ')}` : '';
+  const join = where.length ? ` JOIN ${tableName} ON record_id = key` : '';
+  return { from: `FROM ${ftsName}${join} WHERE ${ftsName} MATCH ?${and}`, and, params };
+};
+type SearchScope = ReturnType<typeof searchScope>;
 
 /** The recency-floor merge, shared by every FTS-backed collection.
  *
@@ -643,11 +680,14 @@ export const relaxToPresentPrefixTokens = (
  *  ⛔ RERUNS THE SAME EXPRESSION the rank pass used, so it can never widen the
  *  match set — a floor that surfaced rows relevance never considered would be
  *  inventing results, not preserving them. */
-export const applyRecencyFloor = <T extends { key: string }>(
+export const applyRecencyFloor = <T extends { key: string; rank: number }>(
   db: Database.Database,
   opts: {
     ftsName: string; tableName: string; dateColumn: string;
     expr: string; limit: number; matches: T[];
+    scope: SearchScope;
+    /** `false` where rows of one rank have an order of their own: a row the page left out by that order stays out. */
+    ties?: boolean;
   },
 ): T[] => {
   const { ftsName, tableName, dateColumn, expr, limit, matches } = opts;
@@ -658,14 +698,13 @@ export const applyRecencyFloor = <T extends { key: string }>(
   try {
     const recent = db.prepare(`
       SELECT key, rank
-      FROM ${ftsName}
-      WHERE ${ftsName} MATCH ?
+      ${opts.scope.from}
       ORDER BY (
         SELECT ${dateColumn} FROM ${tableName}
         WHERE ${tableName}.record_id = ${ftsName}.key
       ) DESC
       LIMIT ?
-    `).all(expr, floorN) as T[];
+    `).all(expr, ...opts.scope.params, floorN) as T[];
     // ⚠⚠ THE `catch` BELOW SWALLOWS A SYNTAX ERROR IN *OUR OWN* SQL, NOT JUST A
     // BAD USER EXPRESSION — and the two failures are not alike. Retiring the
     // snippet column from this SELECT left `SELECT key, rank,` with a dangling
@@ -676,7 +715,8 @@ export const applyRecencyFloor = <T extends { key: string }>(
     // covers the parts WE wrote, and there it converts a total outage into
     // silence. If this grows a third failure mode, split it.
     const present = new Set(matches.map((r) => r.key));
-    const missing = recent.filter((r) => !present.has(r.key));
+    const last = matches[matches.length - 1]!.rank;
+    const missing = recent.filter((r) => !present.has(r.key) && (opts.ties !== false || r.rank !== last));
     if (missing.length === 0) return matches;
     const budget = Math.max(0, limit - missing.length);
     return [...matches.slice(0, budget), ...missing].slice(0, limit);
@@ -713,9 +753,10 @@ const partialMatches = (
   terms: readonly string[],
   slots: number,
   fullKeys: ReadonlySet<string>,
+  scope: SearchScope,
 ): Array<{ key: string; rank: number }> => {
   if (terms.length < 2 || slots <= 0) return [];
-  const orExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
+  const orExpr = terms.join(' OR ');
   // ⛔ ORDER BY RECENCY, NOT RELEVANCE. Measured: with ~20+ competing partial
   // rows, BM25 ordering finds the correction in 2/6 cells at ANY slot count —
   // it cannot tell a correction from the many similar partial matches a real
@@ -757,11 +798,11 @@ const partialMatches = (
         SELECT f.key AS key, 0 AS rank
         FROM ${ftsName} f
         JOIN ${tableName} d ON d.record_id = f.key
-        WHERE ${ftsName} MATCH ?
+        WHERE ${ftsName} MATCH ?${scope.and}
           AND json_extract(d.hot_fields, '$.thread_id') IN (${placeholders})
         ORDER BY d.received_at DESC
         LIMIT ?
-      `).all(orExpr, ...threads, n + fullKeys.size)
+      `).all(orExpr, ...scope.params, ...threads, n + fullKeys.size)
         .filter((r) => !fullKeys.has((r as { key: string }).key))
         .slice(0, n) as Array<{ key: string; rank: number }>;
     } catch {
@@ -774,11 +815,10 @@ const partialMatches = (
     `(SELECT received_at FROM ${tableName} WHERE ${tableName}.record_id = ${ftsName}.key) DESC`;
   const fetch = (order: string, n: number) => db.prepare(`
       SELECT key, rank
-      FROM ${ftsName}
-      WHERE ${ftsName} MATCH ?
+      ${scope.from}
       ORDER BY ${order}
       LIMIT ?
-    `).all(orExpr, n + fullKeys.size) as Array<{ key: string; rank: number }>;
+    `).all(orExpr, ...scope.params, n + fullKeys.size) as Array<{ key: string; rank: number }>;
   try {
     // Priority: thread-linked, then newest, then best-matching.
     const byThread = threadLane(Math.max(1, Math.floor(slots / 3)));
@@ -896,6 +936,7 @@ const threadNeighbours = (
   seedKeys: ReadonlySet<string>,
   perThread: number,
   budget: number,
+  scope: SearchScope,
 ): Array<{ key: string; rank: number }> => {
   if (seedKeys.size === 0 || budget <= 0) return [];
   try {
@@ -914,10 +955,10 @@ const threadNeighbours = (
       const rows = db.prepare(`
         SELECT record_id AS key
         FROM ${tableName}
-        WHERE json_extract(hot_fields, '$.thread_id') = ?
+        WHERE json_extract(hot_fields, '$.thread_id') = ?${scope.and}
         ORDER BY received_at DESC
         LIMIT ?
-      `).all(tid, perThread + seedKeys.size) as Array<{ key: string }>;
+      `).all(tid, ...scope.params, perThread + seedKeys.size) as Array<{ key: string }>;
       for (const r of rows) {
         if (out.length >= budget) break;
         if (seedKeys.has(r.key)) continue;
@@ -1199,7 +1240,7 @@ export const createCollectionTable = (
     return row ? rowToRecord(row) : null;
   };
 
-  const list = (query: CollectionListQuery): CollectionRecord[] => {
+  const receivedRange = (query: Pick<CollectionListQuery, 'since' | 'until'>) => {
     const where: string[] = [];
     const params: unknown[] = [];
     if (query.since !== undefined) {
@@ -1210,6 +1251,11 @@ export const createCollectionTable = (
       where.push('received_at < ?');
       params.push(query.until);
     }
+    return { where, params };
+  };
+
+  const list = (query: CollectionListQuery): CollectionRecord[] => {
+    const { where, params } = receivedRange(query);
     if (query.before !== undefined) {
       where.push('(received_at < ? OR (received_at = ? AND record_id < ?))');
       params.push(query.before.received_at, query.before.received_at, query.before.record_id);
@@ -1296,19 +1342,15 @@ const SEARCH_BODY_MAX_CHARS = 2000;
  *  Spent in rank order, so the tail degrades before the head. */
 const SEARCH_BODY_TOTAL_CHARS = 12000;
 
-const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
+const search = (query: CollectionWordSearch): CollectionSearchMatch[] => {
     const limit = Math.max(1, Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT));
+    const asked = withoutFieldNames(query.query);
     // ⛔ THE INDEX ANSWERS "WHICH ROWS", NOT "WHAT IS IN THEM". No `snippet()`:
     // the ids come from FTS and the CONTENT comes from the base table below,
     // which is the round-trip this search was making anyway.
-    const sql = `
-      SELECT key, rank
-      FROM ${ftsName}
-      WHERE ${ftsName} MATCH ?
-      ORDER BY rank
-      LIMIT ?
-    `;
-    const stmt = db.prepare(sql);
+    const { where, params } = receivedRange(query);
+    const scope = searchScope(ftsName, tableName, where, params);
+    const stmt = db.prepare(`SELECT key, rank ${scope.from} ORDER BY rank LIMIT ?`);
     type FtsRow = { key: string; rank: number };
     let matches: FtsRow[];
     // Which expression actually produced `matches` — the recency pass must run
@@ -1322,30 +1364,31 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     // came back empty because that expression was never the one that ran.
     // ⇒ a write side and a query side that AGREE are not enough; the path
     // between them has to actually use the query side.
-    const unspaced = hasUnspacedScript(query.query);
+    const unspaced = hasUnspacedScript(asked);
     try {
       if (unspaced) throw new Error('unspaced: use the tokenized form');
       // Try the query as a raw FTS5 expression first — preserves OR / NOT /
       // NEAR / prefix (`fox*`) / phrase / grouping for callers that use them.
-      matches = stmt.all(query.query, limit) as FtsRow[];
-      usedExpr = query.query;
+      matches = stmt.all(asked, ...params, limit) as FtsRow[];
+      usedExpr = asked;
     } catch {
       // Invalid FTS5 (an email / path query's `.` / `@` raises a syntax
       // error) — retry with the query reduced to safe quoted word-tokens
-      // (bag-of-words AND, prefix preserved). No word tokens → no matches.
-      const safe = toFtsMatch(query.query);
+      // (bag-of-words AND, prefix preserved), its OR and AND kept where it was
+      // written with them. No word tokens → no matches.
+      const safe = toFtsExpression(asked) ?? toFtsMatch(asked);
       if (safe === null) return [];
-      matches = stmt.all(safe, limit) as FtsRow[];
+      matches = stmt.all(safe, ...params, limit) as FtsRow[];
       usedExpr = safe;
     }
     if (matches.length === 0) {
       // Nothing matched. Before reporting an empty store — which the caller
       // cannot distinguish from "you have no mail about this" — retry over the
       // tokens the index actually holds, in prefix form.
-      const relaxed = relaxToPresentPrefixTokens(db, ftsName, query.query);
+      const relaxed = relaxToPresentPrefixTokens(db, ftsName, asked);
       if (relaxed !== null) {
         try {
-          matches = stmt.all(relaxed, limit) as FtsRow[];
+          matches = stmt.all(relaxed, ...params, limit) as FtsRow[];
           usedExpr = relaxed;
         } catch {
           matches = [];
@@ -1356,7 +1399,7 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     if (usedExpr !== null) {
       matches = applyRecencyFloor(db, {
         ftsName, tableName, dateColumn: 'received_at',
-        expr: usedExpr, limit, matches,
+        expr: usedExpr, limit, matches, scope,
       });
     }
     // ── PARTIAL SLOTS (opt-in) ─────────────────────────────────────────────
@@ -1380,11 +1423,15 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     // nothing is the CORRECT answer to what was asked; broadening it answers a
     // different question, and this regressed exactly that test when the guard
     // lived only in `relaxToPresentPrefixTokens`.
+    // ⛔ BUT PUNCTUATION THAT IS NO SYNTAX IS NO EXPRESSION (2026-12-22). This
+    // asked for letters and digits alone, so one invoice number, address or
+    // `Cruz & Co` in a query kept it from ever broadening. An AI that searched
+    // for three invoice numbers and three more words read "there are no matching
+    // records", with the client's answer in the mailbox.
     const nearEmpty = matches.length <= NEAR_EMPTY_MATCH_CEILING
-      && isPlainWordQuery(query.query);
+      && !FTS_SYNTAX.test(asked);
     if (partialSlotsOn || nearEmpty) {
-      const terms = (query.query.match(/[\p{L}\p{N}]+/gu) ?? [])
-        .filter((t) => t.length >= 2);
+      const terms = partialTerms(asked);
       // ⛔ EXCLUDE **ALL** FULL MATCHES, NOT THE PAGE OF THEM. `matches` is
       // already capped at `limit`, so building the exclusion set from it leaves
       // every full match BEYOND the cap eligible for a partial slot — and those
@@ -1396,11 +1443,11 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
       // until the corpus is big enough.
       const allFull = new Set<string>();
       try {
-        const andExpr = usedExpr ?? toFtsMatch(query.query);
+        const andExpr = usedExpr ?? toFtsMatch(asked);
         if (andExpr !== null) {
           for (const r of db.prepare(
-            `SELECT key FROM ${ftsName} WHERE ${ftsName} MATCH ? LIMIT ?`,
-          ).all(andExpr, FULL_MATCH_EXCLUSION_CAP) as Array<{ key: string }>) {
+            `SELECT key ${scope.from} LIMIT ?`,
+          ).all(andExpr, ...params, FULL_MATCH_EXCLUSION_CAP) as Array<{ key: string }>) {
             allFull.add(r.key);
           }
         }
@@ -1412,7 +1459,7 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
       const slots = nearEmpty
         ? Math.max(0, Math.min(limit - matches.length, NEAR_EMPTY_FILL_CAP))
         : partialSlotCount(limit);
-      const extra = partialMatches(db, ftsName, tableName, terms, slots, allFull);
+      const extra = partialMatches(db, ftsName, tableName, terms, slots, allFull, scope);
       for (const r of extra) partialKeys.add(r.key);
       matches = [...matches, ...extra];
       // Thread neighbours LAST: they are the only rows here that matched
@@ -1430,6 +1477,7 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
       // restate the subject it replies to, so the connective tissue of a thread
       // carries the conditions and counter-offers while matching none of the
       // search terms. Position is the only thing that identifies it.
+      // Rows strictly between two in-range seeds are themselves in range. Neighbours need their own date check.
       const gapSeeds = new Set(matches.map((m) => m.key));
       for (const r of threadGapFill(db, tableName, gapSeeds, GAP_FILL_CAP)) {
         if (!gapSeeds.has(r.key)) { threadKeys.add(r.key); matches.push(r); }
@@ -1442,7 +1490,7 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
       if (partialSlotsOn) {
         const seeds = new Set(matches.map((m) => m.key));
         const neighbours = threadNeighbours(db, tableName, seeds, 2,
-          Math.max(1, Math.floor(limit * 0.1)));
+          Math.max(1, Math.floor(limit * 0.1)), scope);
         for (const r of neighbours) { threadKeys.add(r.key); matches.push(r); }
       }
     }
@@ -1613,6 +1661,26 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     return { index: (counts.earlier ?? 0) + 1, total: Math.max(1, counts.total) };
   };
 
+  const inThreads = (thread_ids: readonly string[], since: number, limit = 20): CollectionRecord[] => {
+    const ids = [...new Set(thread_ids.filter((id) => id.trim() !== ''))];
+    if (ids.length === 0) return [];
+    // ⚠ `+received_at`: as `newestByAddress`, or SQLite may walk the date index instead of the threads.
+    const rows = db.prepare(`SELECT record_id FROM ${tableName} WHERE json_extract(hot_fields, '$.thread_id') IN (${ids.map(() => '?').join(',')})
+      AND +received_at > ? ORDER BY +received_at DESC, record_id DESC LIMIT ?`).all(...ids, since, limit) as { record_id: string }[];
+    return rows.flatMap(({ record_id }) => get(record_id) ?? []);
+  };
+
+  const withPhraseStmt = db.prepare(
+    `SELECT t.hot_fields AS hot FROM ${ftsName} f JOIN ${tableName} t ON t.record_id = f.key WHERE ${ftsName} MATCH ?`,
+  );
+  const someWithPhrase = (phrase: string, accept: (hot_fields: Record<string, unknown>) => boolean): boolean => {
+    // A phrase with no word in it finds nothing.
+    for (const row of withPhraseStmt.iterate(`"${phrase.replaceAll('"', '""')}"`) as Iterable<{ hot: string }>) {
+      if (accept(JSON.parse(row.hot) as Record<string, unknown>)) return true;
+    }
+    return false;
+  };
+
   const countByAddress = (field: string, value: string): number => {
     // ⚠ The field is now INTERPOLATED into the SQL text (that is what makes it
     // indexable), so this validation is load-bearing rather than hygiene.
@@ -1628,6 +1696,24 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     if (wanted.length === 0) return 0;
     const row = countByAddressStmtFor(field).get(wanted) as { n: number };
     return row.n;
+  };
+
+  const newestByAddressStmts = new Map<string, Database.Statement>();
+  const newestByAddress = (field: string, value: string): CollectionRecord | null => {
+    if (!FILTER_KEY_PATTERN.test(field)) {
+      throw new CollectionTableError(`invalid address field: ${field} (allowed: /[A-Za-z_][A-Za-z0-9_]*/)`);
+    }
+    const wanted = asciiLower(value.trim());
+    if (wanted.length === 0) return null;
+    let stmt = newestByAddressStmts.get(field);
+    if (!stmt) {
+      // ⚠ `+received_at`: ordered by the column itself, SQLite may walk the date index from the newest row to the first
+      // match, which for an address that never wrote is the whole mailbox.
+      stmt = db.prepare(`SELECT record_id FROM ${tableName} WHERE ${addressExpr(field)} = ? ORDER BY +received_at DESC LIMIT 1`);
+      newestByAddressStmts.set(field, stmt);
+    }
+    const row = stmt.get(wanted) as { record_id: string } | undefined;
+    return row === undefined ? null : get(row.record_id);
   };
 
   const hotFieldExpr = (field: string): string =>
@@ -1762,8 +1848,11 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     search,
     checkSpelling: (query: string): FtsWordCheck[] => checkQuerySpelling(db, ftsName, query),
     countByAddress,
+    newestByAddress,
+    someWithPhrase,
     neighbours,
     threadPlace,
+    inThreads,
     ensureAddressIndex,
     ensureHotFieldIndex,
     findByHotFieldIn,

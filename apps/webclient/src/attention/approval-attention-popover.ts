@@ -13,9 +13,11 @@
 import { CONNECTION_NAME_REGEX } from '@recued/ui-shared';
 import { renderAttentionSlot } from '@recued/ui-shared/top-bar';
 import {
-  AI_AUTOMATION_LEAD_CASE_HELD_WORDS, askDetailLabel, formatAskAge, notifyFirstGoesLine, splitSessionGrantTerms,
+  AI_AUTOMATION_LEAD_CASE_HELD_WORDS, askDetailLabel, askWordsAroundRows, formatAskAge, notifyFirstGoesLine, splitSessionGrantTerms,
 } from '@recued/ui-shared/approval-card';
 import {
+  BROWSER_SECRET_ALWAYS_OPTION,
+  BROWSER_SECRET_OFFER_OPTION,
   CONNECTION_AUTH_TYPES,
   connectionCredentialRejectionCorrection,
 } from '@recued/contracts';
@@ -27,6 +29,7 @@ import type {
   ServerPendingAsk,
 } from '@recued/contracts';
 import { tookOverWords } from '../chat/ai-automation-case-bar.js';
+import { goalHref } from '../goals/goal-links.js';
 import { serializeChatSessionAddress } from '../shell/route.js';
 
 import type {
@@ -39,8 +42,10 @@ import type {
   AsksListCaller,
   AsksSubmitAnswerCaller,
 } from '../approvals/asks-panel.js';
+import { preapprovalHref } from '../approvals/reviewed-runs.js';
 import {
   aiAutomationAskLinks,
+  askEmailLinks,
   heldAskChatLink,
   pendingChatPlanHref,
   pendingChatPlanResolutionCopy,
@@ -99,8 +104,13 @@ export const ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR =
 /** D-410 slice 4b — …the case it is in, linked to its Chat, and the record its call acts on (value: the ask id). */
 export const ATTENTION_GATEWAY_ASK_CASE_ATTR =
   'data-recued-attention-gateway-ask-case';
+/** D-419 §5.11 — on the line of a goal the ask serves, linked to its page (value: the goal's id). */
+export const ATTENTION_GATEWAY_ASK_GOAL_ATTR =
+  'data-recued-attention-gateway-ask-goal';
 export const ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR =
   'data-recued-attention-gateway-ask-record-link';
+/** D-423 P3c — the sign-in code a yes to the ask types, read from its email (value: the ask id). */
+export const ATTENTION_GATEWAY_ASK_EMAIL_CODE_ATTR = 'data-recued-attention-gateway-ask-email-code';
 /** D-410 part 5b, step 4 — a lead's ask in a case the owner holds: the line saying so, in Take over's place (value: the
  *  ask id). */
 export const ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR =
@@ -420,8 +430,8 @@ export const ATTENTION_TOPBAR_STYLES = `
   white-space: pre-wrap;
 }
 /* D-270 — what the approval commits to, one "Label value" line each. Never
-   collapsed: these are the values the decision is about. Long values wrap (a
-   400-character cap is the server's), so the row never widens the popover. */
+   collapsed: these are the values the decision is about, a text's whole. Long
+   values wrap, so the row never widens the popover. */
 [${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-details {
   display: grid;
   gap: 2px;
@@ -1256,7 +1266,10 @@ const renderApprovalRow = (
   `;
 };
 
-const optionModifierClass = (label: string): string => {
+const optionModifierClass = (label: string, id?: string): string => {
+  // D-423 P3c — one tap types the code; the yes to all of a sender's codes allows more, so it is the quieter one.
+  if (id === BROWSER_SECRET_OFFER_OPTION) return ' attention-row-action--approve';
+  if (id === BROWSER_SECRET_ALWAYS_OPTION) return '';
   if (/\b(reject|deny|no|cancel)\b/i.test(label)) {
     return ' attention-row-action--reject';
   }
@@ -1358,8 +1371,10 @@ const renderGatewayAskBody = (text: string, rowsShown = false, caseNamed = false
  *  Values are display text resolved server-side — never re-derived here. Absent
  *  or empty ⇒ nothing, exactly as before (all-or-nothing, like the card). */
 const renderGatewayAskDetails = (ask: ServerPendingAsk): string => {
-  if (ask.details === undefined || ask.details.length === 0) return '';
-  const rows = ask.details.map((row) => `
+  // 2026-12-24 — a value no person can read (`detail`) is on that card alone, under "The technical bits".
+  const shown = (ask.details ?? []).filter((row) => row.detail !== true);
+  if (shown.length === 0) return '';
+  const rows = shown.map((row) => `
           <div class="attention-row-detail">
             <dt>${escapeHtml(askDetailLabel(row.label))}</dt>
             <dd>${escapeHtml(row.value)}</dd>
@@ -1370,9 +1385,10 @@ const renderGatewayAskDetails = (ask: ServerPendingAsk): string => {
 };
 
 /** D-410 slice 4a, part 2 — why an AI automation's call asks, collapsed as the payload is: the tray is the compact
- *  surface, and the Approvals card shows them in the open. */
+ *  surface, and the Approvals card shows them in the open. 2026-12-24 — never how the grid decided it (`detail`), which
+ *  that card keeps under "The technical bits". */
 const renderGatewayAskWhy = (ask: ServerPendingAsk): string => {
-  const why = ask.ai_automation?.why ?? [];
+  const why = (ask.ai_automation?.why ?? []).filter((row) => row.detail !== true);
   if (why.length === 0) return '';
   const rows = why.map((row) => `
             <div class="attention-row-detail">
@@ -1404,13 +1420,16 @@ const renderGatewayAskRow = (
   const notice = ask.ai_automation?.notify_first;
   const metaHtml = notice !== undefined
     ? escapeHtml(notifyFirstGoesLine(notice.goes_at, now))
-    : `${escapeHtml(waited)} &middot; Answer to continue`;
+    : ask.owner_review ? `${escapeHtml(waited)} &middot; Review before deciding`
+      : `${escapeHtml(waited)} &middot; Answer to continue`;
   const showBody = ask.title !== undefined && ask.title.trim() !== '';
   const busy = resolving.has(ask.ask_id);
   // D-188 — an approval the owner's pause holds back: only its declining answers work until
   // Resume, so the rest stay visible but unavailable, and the row says why.
   const pausedAllowed = ask.paused !== undefined ? new Set(ask.paused.allowed_options) : undefined;
-  const optionButtons = ask.options
+  const optionButtons = ask.owner_review ? `
+        <a class="attention-row-action attention-row-action--link" data-action="open-chat-plan"
+          href="${escapeHtml(preapprovalHref(ask.owner_review.proposal_id))}">Read and decide</a>` : ask.options
     .map((option) => {
       const label = option.label.trim() || option.id;
       const held = pausedAllowed !== undefined && !pausedAllowed.has(option.id);
@@ -1422,7 +1441,7 @@ const renderGatewayAskRow = (
       const busyClass = busy ? ' is-busy' : '';
       return `
         <button type="button"
-          class="attention-row-action${optionModifierClass(label)}${busyClass}"
+          class="attention-row-action${optionModifierClass(label, option.id)}${busyClass}"
           data-action="gateway-ask-answer"
           data-ask-id="${escapeHtml(ask.ask_id)}"
           data-option-id="${escapeHtml(option.id)}"
@@ -1474,6 +1493,10 @@ const renderGatewayAskRow = (
         <span class="attention-row-case" ${ATTENTION_GATEWAY_ASK_CASE_ATTR}="${escapeHtml(ask.ask_id)}">Its case: “${escapeHtml(caseTitle)}”</span>` : `
         <a class="attention-row-case" href="${escapeHtml(caseHref)}" data-action="open-chat-plan"
           ${ATTENTION_GATEWAY_ASK_CASE_ATTR}="${escapeHtml(ask.ask_id)}">Its case: “${escapeHtml(caseTitle)}”</a>`;
+  // D-419 §5.11 — the goals it serves, each linked to its page.
+  const goalLines = (ask.goals ?? []).map((goal) => `
+        <a class="attention-row-case" href="${escapeHtml(goalHref(goal.goal_id))}" data-action="open-chat-plan"
+          ${ATTENTION_GATEWAY_ASK_GOAL_ATTR}="${escapeHtml(goal.goal_id)}">For your goal “${escapeHtml(goal.words)}”</a>`).join('');
   // D-410 part 5d, step 4a — a send's ask on an order links the document it would send, read before it goes.
   const recordIsFile = ask.ai_automation?.record?.kind === 'file';
   const recordLink = recordHref === undefined ? '' : `
@@ -1484,6 +1507,23 @@ const renderGatewayAskRow = (
           ${ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR}="${escapeHtml(ask.ask_id)}">
           ${recordIsFile ? 'Read the document' : 'Open the email'}
         </a>`;
+  // D-423 P3b — the email a typed number came in, which the row's text names.
+  const emails = [...new Set((ask.typed_from?.sources ?? []).flatMap(({ email }) =>
+    (email === undefined ? [] : [askEmailLinks(ask).emailHref!(email)])))];
+  const emailLinks = emails.map((href, i) => {
+    const label = emails.length === 1 ? 'Open the email' : `Open email ${String(i + 1)}`;
+    return `
+        <a class="attention-row-action attention-row-action--link"
+          href="${escapeHtml(href)}"
+          data-action="open-ask-record"
+          aria-label="${escapeHtml(`${label}: ${title}`)}"
+          ${ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR}="${escapeHtml(ask.ask_id)}">
+          ${label}
+        </a>`;
+  }).join('');
+  // D-423 P3c — the sign-in code a yes types, which no text of the ask holds.
+  const emailCode = ask.email_code === undefined ? '' : `
+        <span class="attention-row-meta">The code: <strong ${ATTENTION_GATEWAY_ASK_EMAIL_CODE_ATTR}="${escapeHtml(ask.ask_id)}">${escapeHtml(ask.email_code)}</strong></span>`;
   const takeOver = automation === undefined ? '' : `
         <button type="button"
           class="attention-row-action${busy ? ' is-busy' : ''}"
@@ -1493,6 +1533,10 @@ const renderGatewayAskRow = (
           aria-label="${escapeHtml(`${takeOverLabel}: ${title}`)}"${busy ? ' aria-disabled="true" aria-busy="true"' : ''}>
           ${takeOverLabel}
         </button>`;
+  // D-402 ruling 19 — the question before a run, in its card's order: what it will do, what that sends or changes, what
+  // each answer means.
+  const around = showBody && ask.ai_automation === undefined ? askWordsAroundRows(ask) : null;
+  const words = (text: string): string => (text === '' ? '' : `<span class="attention-row-reason">${escapeHtml(text)}</span>`);
   // R20 — asks resolve INLINE via their options; the old per-row "Review"
   // route to #approvals is dropped (the footer "See all" still opens the full
   // queue).
@@ -1502,12 +1546,13 @@ const renderGatewayAskRow = (
       ${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${escapeHtml(ask.ask_id)}">
       <div class="attention-row-body">
         <h3 class="attention-row-title">${escapeHtml(title)}</h3>
-        <span class="attention-row-meta"${notice !== undefined ? ` ${ATTENTION_GATEWAY_ASK_GOES_ATTR}="${escapeHtml(ask.ask_id)}"` : ''}>${metaHtml}</span>${caseLine}
-        ${renderGatewayAskDetails(ask)}${renderGatewayAskWhy(ask)}
+        <span class="attention-row-meta"${notice !== undefined ? ` ${ATTENTION_GATEWAY_ASK_GOES_ATTR}="${escapeHtml(ask.ask_id)}"` : ''}>${metaHtml}</span>${goalLines}${caseLine}
+        ${around !== null ? `${words(around.before)}${renderGatewayAskDetails(ask)}${words(around.folded)}${words(around.after)}`
+      : `${renderGatewayAskDetails(ask)}${renderGatewayAskWhy(ask)}
         ${showBody ? renderGatewayAskBody(ask.text, ask.ai_automation !== undefined, caseLine !== '',
-          ask.ai_automation !== undefined && chatHref !== undefined) : ''}${pausedNote}${takeOverWords}
+        ask.ai_automation !== undefined && chatHref !== undefined) : ''}`}${emailCode}${pausedNote}${takeOverWords}
       </div>
-      <div class="attention-row-actions">${chatLink}${recordLink}${takeOver}
+      <div class="attention-row-actions">${chatLink}${recordLink}${emailLinks}${takeOver}
         ${optionButtons}
       </div>
     </li>
@@ -2805,6 +2850,9 @@ export const mountApprovalAttentionPopover = (
     null;
   let focusLeaveTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   let approvalPhase: 'loading' | 'ready' | 'error' = 'loading';
+  const reviewRefreshMs = 15_000;
+  let lastAskRead = 0;
+  let reviewTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
   let askPhase: 'loading' | 'ready' | 'error' = 'loading';
   let connectionRecoveryPhase: 'loading' | 'ready' | 'error' =
     opts.runConnectionRecoveryList === undefined ? 'ready' : 'loading';
@@ -3373,8 +3421,23 @@ export const mountApprovalAttentionPopover = (
         : 1
     );
 
+  const hasReview = (): boolean => asks.some(ask => ask.owner_review);
+  const stopReviewTimer = (): void => {
+    if (reviewTimer !== undefined) globalThis.clearTimeout(reviewTimer);
+    reviewTimer = undefined;
+  };
+
   const render = (): void => {
     if (disposed) return;
+    // A change to a saved email on another device sends no close event.
+    // Keep the deadline across unrelated renders, only while a review is visible.
+    if (!open || doc.hidden || !hasReview()) stopReviewTimer();
+    else if (reviewTimer === undefined) {
+      reviewTimer = globalThis.setTimeout(() => {
+        reviewTimer = undefined;
+        void refreshAsks();
+      }, reviewRefreshMs);
+    }
     const focusIdentity = captureAttentionFocus();
     // Defensive — drop armed flags for gates no longer pending (resolved on
     // another device). A still-pending armed gate is KEPT (benign re-renders
@@ -3655,6 +3718,7 @@ export const mountApprovalAttentionPopover = (
         const res = await opts.runPendingAsksList();
         if (disposed || gen !== askLoadGeneration) return;
         asks = [...res.asks];
+        lastAskRead = now();
         askPhase = 'ready';
         askListError = null;
         render();
@@ -3838,6 +3902,9 @@ export const mountApprovalAttentionPopover = (
     const automation = asks.find((ask) => ask.ask_id === ask_id)?.ai_automation;
     if (automation === undefined || opts.runTakeOverCase === undefined || resolvingAsks.has(ask_id)) return;
     const alreadyYours = automation.handed_over === true;
+    // WebKit leaves a pointer-activated button unfocused. Give the redraw a
+    // control to follow so focus stays in the tray when this case disappears.
+    focusAction({ 'data-action': 'gateway-ask-take-over', 'data-ask-id': ask_id });
     resolvingAsks.add(ask_id);
     askSubmitError = null;
     render();
@@ -3977,7 +4044,10 @@ export const mountApprovalAttentionPopover = (
     // A new opening starts without the last Take over's words.
     caseTaken = null;
     if (approvalPhase !== 'ready') void refreshApprovals();
-    if (askPhase !== 'ready') void refreshAsks();
+    // Check a known review immediately. Reuse a recent read for ordinary asks.
+    if (askPhase === 'error' || (askPhase === 'ready' && (hasReview() || now() - lastAskRead >= reviewRefreshMs))) {
+      void refreshAsks();
+    }
     // The post-ack queue has no dedicated event stream. Opening Attention is
     // an explicit, cheap freshness boundary over the existing list read.
     if (connectionRecoveryPhase !== 'loading') {
@@ -4600,6 +4670,11 @@ export const mountApprovalAttentionPopover = (
 
   topbar.addEventListener('click', onClick);
   doc.addEventListener('click', onDocumentClick);
+  const onVisibilityChange = (): void => {
+    if (doc.hidden) stopReviewTimer();
+    else void refreshAsks();
+  };
+  doc.addEventListener('visibilitychange', onVisibilityChange);
   doc.addEventListener('focusin', onDocumentFocusin);
   doc.addEventListener('keydown', onDocumentKeydown);
   if (opts.onApprovalChanged !== undefined) {
@@ -4880,6 +4955,8 @@ export const mountApprovalAttentionPopover = (
       }
       topbar.removeEventListener('click', onClick);
       doc.removeEventListener('click', onDocumentClick);
+      stopReviewTimer();
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
       doc.removeEventListener('focusin', onDocumentFocusin);
       doc.removeEventListener('keydown', onDocumentKeydown);
       for (const unsub of unsubscribers) {

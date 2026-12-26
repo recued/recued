@@ -2,15 +2,16 @@
  * SAME transaction. A separate worker sends it, without holding the AI queue. */
 import { createHash, randomUUID } from 'node:crypto';
 import { messengerReplyDraftLine } from './chat-reply-draft-messenger-line.js';
+import { answerOutsideApp } from './chat-answer-outside-app.js';
 import { chatMailReplyDraftOf } from '@recued/contracts';
 import { messengerInstallOfferLines } from './install-offers/messenger-lines.js';
 import type Database from 'better-sqlite3';
 import { RpcError, type ChatDeliverySnapshot, type ChatDeliveryListRequest, type ChatDeliveryState,
-  type ChatMessengerSessionStatus, type ChatMessengerReceiveState } from '@recued/contracts';
-import type { OutboundAttachment, OutboundMessage, TransportSendResult, TypingRef } from '@recued/transport';
+  type ChatMessengerSessionStatus, type ChatMessengerReceiveState, type RecuedServerSignature } from '@recued/contracts';
+import type { OutboundAttachment, OutboundMessage, QuotedMessage, TransportSendResult, TypingRef } from '@recued/transport';
 import { MessengerAttachmentError, parseMessengerAttachmentPlan, type MessengerAttachmentSource } from './chat-messenger-attachments.js';
 import { readChatDeliveries } from './chat-delivery-read.js';
-import { ensureChatNoticeTables, noticeQuoteText } from './chat-notices.js';
+import { appendNotice, ensureChatNoticeTables, noticeQuoteText, noticeRuleLine } from './chat-notices.js';
 import type { ChatBroadcastEmitter } from './chat-orchestrator.js';
 import { createChatTurnQueueStore } from './storage/chat-turn-queue-store.js';
 import { decodeChatContentFromStorage, encodeChatContentForStorage, type ChatKeyProvider, type ChatStore } from './storage/chat-store.js';
@@ -68,7 +69,9 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
   isPaused?: () => boolean;
   /** D-342 §72 — shows a vendor's "typing…" until stopped (`composition/bin/messenger-typing.ts`), for `typing`.
    *  Absent ⇒ `typing` shows nothing. */
-  startTyping?: (sender: { sendTyping(ref: TypingRef): Promise<TransportSendResult> }, ref: TypingRef) => () => void }) => {
+  startTyping?: (sender: { sendTyping(ref: TypingRef): Promise<TransportSendResult> }, ref: TypingRef) => () => void;
+  /** D-338 — this server, as the sender of the notices `keepNotice` stores. Absent ⇒ it stores none. */
+  signature?: RecuedServerSignature }) => {
   const { db, store, getKey } = options;
   /** D-408 — whether the mailbox a reply draft names can take Save's copy (`mailboxTakesDrafts`). */
   const takesDrafts = (draft: unknown): boolean => {
@@ -233,11 +236,13 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
     // bounded quote as plain text too. Telegram/Discord render native quotes.
     const quote = bound.vendor === 'slack' && replyId && message.role === 'user' && message.reply_to
       ? message.reply_to.preview
-        ? `Replying to ${message.reply_to.preview.role === 'user' ? 'Owner' : 'Recued'}: ${message.reply_to.preview.text}\n\n`
+        ? `Replying to ${message.reply_to.preview.role === 'user' ? 'Owner' : 'Recued'}: ${message.reply_to.preview.role === 'user' ? message.reply_to.preview.text : answerOutsideApp(message.reply_to.preview.text)}\n\n`
         : 'Replying to an earlier message (text no longer available).\n\n'
       : '';
     const text = message.role === 'user' ? `${quote}Owner (via webclient)\n${message.content}`
-      : (message.content || (files.length ? 'Assistant attached a file.' : ''))
+      // Its sources and the app's other links as words: a messenger opens no address of the app's (D-419). A reply draft
+      // goes as it is, the text Save keeps.
+      : ((message.mail_reply_draft ? message.content : answerOutsideApp(message.content)) || (files.length ? 'Assistant attached a file.' : ''))
         // D-323 — the answer's install offers, as plain lines (ruling P5).
         + messengerInstallOfferLines(message.install_offers, options.publicBaseUrl?.() ?? null)
         // D-408 slice 7 — a reply draft says where it is saved and sent; the stored text stays the reply.
@@ -404,7 +409,8 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
     } catch { /* Keep durable obligations intact until SQLite is writable again. */
     } finally { pumping = false; }
   };
-  const timer = setInterval(pump, options.pollMs ?? 500); timer.unref();
+  // A closed database never opens again, so the timer ends with it: left running, it holds the whole server in memory.
+  const timer = setInterval(() => { if (db.open) pump(); else clearInterval(timer); }, options.pollMs ?? 500); timer.unref();
   const bind = (vendor: string, recipient: string, account: string, adoptSession?: string): Binding => db.transaction(() => {
     const existing = db.prepare('SELECT * FROM chat_messenger_bindings WHERE vendor = ? AND recipient = ? AND account = ?')
       .get(vendor, recipient, account) as Binding | undefined;
@@ -579,6 +585,18 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
       return noticed?.role === 'notice' ? { message_id: noticed.id, role: noticed.role, text: noticeQuoteText(noticed),
         // D-408 slice 7b — the email the notice is about, for the enrolled owner's reply to read.
         ...(noticed.mail_refs?.length ? { mail_refs: noticed.mail_refs } : {}) } : undefined;
+    },
+    /** D-338 §17 — a message Recued sent the owner on this messenger that this conversation does not hold: they had not
+     *  written there yet, or wrote in another one. Kept as a notice when they reply to it, at the time it was sent, as
+     *  the messenger gives it back; `nativeReply` finds it from then on. */
+    async keepNotice(session: string, vendor: string, id: string, message: QuotedMessage) {
+      if (options.signature === undefined) return undefined;
+      const rule = `\n\n${noticeRuleLine(vendor)}`;
+      const kept = await appendNotice({ chatStore: store, signature: options.signature, broadcast: options.broadcast }, session, vendor,
+        { ...message, text: message.text.endsWith(rule) ? message.text.slice(0, -rule.length) : message.text }, message.sent_at ?? Date.now());
+      db.prepare('INSERT OR IGNORE INTO chat_notice_receipts (session_id, vendor, vendor_message_id, message_id) VALUES (?, ?, ?, ?)')
+        .run(session, vendor, id, kept.id);
+      return { message_id: kept.id, role: kept.role, text: noticeQuoteText(kept) };
     },
     /** D-342 §72 — shows the bot typing in the conversation `session` is bound to while a turn other than a
      *  message's own works on its answer there (the turn that carries on after an approval); the returned function

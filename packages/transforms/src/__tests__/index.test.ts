@@ -12,7 +12,8 @@ describe('TRANSFORMS registry', () => {
   // D-325 P39 adds held, transitions, window_change and within_distance; D-339 adds
   // baseline (a value against its own usual, `series.ts`) and trend (which way a window goes).
   // D-402 slice D3 adds url_encode: a setting put into a web address's query.
-  it('has 104 transforms', () => expect(TRANSFORMS.size).toBe(104));
+  // 105 as of `amount_text` (an amount or a list's total in its own currency, also when a service counts in cents).
+  it('has 106 transforms', () => expect(TRANSFORMS.size).toBe(106));
 
   it('all values are functions', () => {
     for (const [name, fn] of TRANSFORMS) {
@@ -22,7 +23,7 @@ describe('TRANSFORMS registry', () => {
 
   const expected = [
     // Tier 1
-    'filter', 'sort', 'map', 'project', 'reduce', 'unique', 'flatten', 'slice', 'group_by', 'to_list', 'partition',
+    'filter', 'sort', 'map', 'project', 'reduce', 'unique', 'flatten', 'slice', 'group_by', 'to_list', 'partition', 'reconcile_rows',
     'merge', 'prefix_keys', 'pick', 'omit', 'rename', 'set', 'json_byte_length',
     'json_stringify', 'json_parse', 'utf8_byte_length', 'sha256',
     'lowercase', 'uppercase', 'trim', 'string_length', 'split', 'contains_any', 'concat', 'replace', 'template', 'truncate', 'strip_html',
@@ -33,7 +34,7 @@ describe('TRANSFORMS registry', () => {
     'hash_replace', 'hash_restore', 'redact',
     // D-167 P4 — reversible PII alias comfort layer
     'pii-protect', 'pii-restore',
-    'to_checklist', 'to_table', 'to_summary', 'to_csv', 'to_slack_blocks',
+    'to_checklist', 'to_table', 'to_summary', 'to_csv', 'amount_text', 'to_slack_blocks',
     'starts_with', 'ends_with',
     // Tier 2
     'find', 'pluck', 'sum', 'min_by', 'max_by', 'percent', 'join',

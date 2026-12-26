@@ -6,6 +6,8 @@
 
 import {
   LLM_GATEWAY_PAID_ACK_VERSION,
+  isReceptionLinkButtonUrl,
+  RECEPTION_LINK_BUTTON_URL_MAX,
   SELLER_CUSTOMER_CLOSE_REASONS,
   SELLER_OFFER_STATE_TRANSITIONS,
   SELLER_ORDER_BUCKETS,
@@ -31,11 +33,13 @@ import {
   type SellerTierUsagePolicyRequest,
   type SellerTierUsagePolicyResponse,
   SELLER_USAGE_KINDS,
+  resolveSellerCustomerUsagePolicy,
+  setSellerUsageLimits,
+  type SellerCustomerUsagePolicy,
   type SellerUsageKind,
   type SellerManualTierUpsertResponse,
   type SellerCreatePassTierRequest,
   type SellerCreatePassTierResponse,
-  type SellerOfferState,
   type SellerOfferStateTransitionRequest,
   type SellerOfferStateTransitionResponse,
   type SellerOfferCheckoutUrlUpdateRequest,
@@ -49,10 +53,8 @@ import {
   type SellerProviderSource,
   SELLER_DEFAULT_DOOR_ID,
   SELLER_PROVIDERS,
-  isSellerProviderSource,
   sellerProviderFor,
   type SellerCustomer,
-  type SellerCustomerUsageRollup,
   type SellerOverview,
   type SellerOffer,
   type SellerOverviewReadinessItem,
@@ -68,6 +70,22 @@ import {
   formatClientDateTime,
 } from '@recued/ui-shared';
 
+import { createCustomerDelivery } from './seller-customer-delivery.js';
+import { TierEditor, type TierDraft } from './seller-tier-editor.js';
+import {
+  sellerUsageRecords, usageBalance, usageCount, usageKindLabel, usageMeasurements, type UsageRecord,
+} from './seller-usage.js';
+import { SELLER_USAGE_STYLES } from './seller-usage-styles.js';
+import { SELLER_TIER_STYLES } from './seller-tier-styles.js';
+import { mountProviderImport, type ProviderDraft, type SellerProviderImportCaller } from './seller-provider-import.js';
+import { SELLER_PROVIDER_IMPORT_STYLES } from './seller-provider-styles.js';
+export type { SellerProviderImportCaller } from './seller-provider-import.js';
+import { bindDefaultsEditor, type DefaultsDraft } from './seller-defaults-editor.js';
+import { SELLER_DEFAULTS_STYLES } from './seller-defaults-styles.js';
+import { OfferEditor, type OfferDraft } from './seller-offer-editor.js';
+import { SELLER_OFFER_STYLES } from './seller-offer-styles.js';
+import { SELLER_ORDER_STYLES } from './seller-order-styles.js';
+import { SELLER_CUSTOMER_STYLES } from './seller-customer-styles.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 import {
@@ -125,7 +143,12 @@ export type SellerOverviewCaller = () => Promise<SellerOverview>;
 export type SellerRecipeRunCaller = (args: {
   recipe_id: string;
   config?: Record<string, unknown>;
-}) => Promise<{ success?: boolean; errors?: readonly unknown[] }>;
+}) => Promise<{
+  success?: boolean;
+  errors?: readonly unknown[];
+  awaiting_approval?: boolean;
+  awaiting_peer?: boolean;
+}>;
 export type SellerOfferStateTransitionCaller = (
   request: SellerOfferStateTransitionRequest,
 ) => Promise<SellerOfferStateTransitionResponse>;
@@ -214,7 +237,7 @@ const SELLER_SUBPAGE_META: Readonly<Record<
   },
   usage: {
     label: 'Usage',
-    description: 'See how much each customer has used, and when.',
+    description: 'Check customer activity, remaining allowances and reported tokens.',
   },
   setup: {
     label: 'Setup',
@@ -229,11 +252,11 @@ const SELLER_SETUP_SECTION_META: Readonly<Record<
 >> = {
   defaults: {
     label: 'Defaults',
-    description: 'How long you give people, what emails go out, and which mailbox sends them.',
+    description: 'Set the grace period and choose a mailbox for customer emails.',
   },
   providers: {
     label: 'Providers',
-    description: 'Bring your packages in from whoever takes your payments: Stripe, Paddle or Lemon Squeezy.',
+    description: 'Review packages from Stripe, Paddle or Lemon Squeezy before importing.',
   },
   gateway: {
     label: 'Paid AI access',
@@ -248,8 +271,8 @@ const SELLER_CREATE_META: Readonly<Record<
 >> = {
   tiers: {
     manual: {
-      label: 'New package you run yourself',
-      description: 'Add a package you look after yourself, or open one you already have.',
+      label: 'New package',
+      description: 'Create a manual package from a contract template.',
     },
     pass: {
       label: 'New timed pass',
@@ -283,9 +306,6 @@ const SELLER_TIER_TAB_META: Readonly<Record<
 
 const SELLER_DEFAULT_PAGE_SIZE = 25;
 const SELLER_MAX_PAGE_SIZE = 100;
-
-const usageRollupId = (rollup: SellerCustomerUsageRollup): string =>
-  `${rollup.contract_id}:${rollup.usage_kind}:${rollup.period_granularity}:${rollup.period_start}`;
 
 const positiveWholeNumber = (value: unknown, fallback: number): number => {
   const parsed = typeof value === 'number'
@@ -371,6 +391,7 @@ export interface MountSellerPageOptions {
   runSynchronizeStripeEntitlements?: SellerStripeSynchronizeCaller;
   /** D-196 consolidation — the ONE tier seed for every provider. */
   runSynchronizeProviderTiers?: SellerProviderTierSynchronizeCaller;
+  runProviderImport?: SellerProviderImportCaller;
   /** D-196 §4.9 / I-7 — records the one-time paid-`llm_gateway` route-rights
    *  acknowledgment. When unwired (older paired servers / test hosts), the
    *  acknowledgment control is hidden and the read-only ack state still renders. */
@@ -384,11 +405,11 @@ export interface MountSellerPageOptions {
    *  launches one, so recovering a stranded order needed no new backend surface.
    *  Omit it and the Close action simply does not render. */
   runRecipe?: SellerRecipeRunCaller;
-  /** Re-read the orders list after an action that changes one. */
-  reloadOrders?: () => void;
 }
 
 export interface SellerPageMount {
+  hasInFlightWork(): boolean;
+  unsavedChangesPrompt(): string | null;
   getState(): SellerPageState;
   refresh(): Promise<void>;
   whenLoaded(): Promise<void>;
@@ -527,10 +548,12 @@ export const SELLER_TIER_REAPPLY_ROW_ATTR = 'data-recued-seller-tier-reapply-row
 export const SELLER_TIER_REAPPLY_PICK_ATTR = 'data-recued-seller-tier-reapply-pick';
 /** The one-customer re-apply's preview line. */
 export const SELLER_CUSTOMER_REAPPLY_PREVIEW_ATTR = 'data-recued-seller-customer-reapply-preview';
-export const SELLER_PROVIDER_TIER_SYNC_FORM_ATTR = 'data-recued-seller-provider-tier-sync-form';
-export const SELLER_PROVIDER_TIER_SYNC_FIELD_ATTR = 'data-recued-seller-provider-tier-sync-field';
-export const SELLER_PROVIDER_TIER_SYNC_SUBMIT_ATTR = 'data-recued-seller-provider-tier-sync-submit';
-export const SELLER_PROVIDER_TIER_SYNC_STATUS_ATTR = 'data-recued-seller-provider-tier-sync-status';
+export {
+  SELLER_PROVIDER_TIER_SYNC_FORM_ATTR,
+  SELLER_PROVIDER_TIER_SYNC_FIELD_ATTR,
+  SELLER_PROVIDER_TIER_SYNC_SUBMIT_ATTR,
+  SELLER_PROVIDER_TIER_SYNC_STATUS_ATTR,
+} from './seller-provider-import.js';
 
 const clearChildren = (el: HTMLElement): void => {
   while (el.firstChild) el.removeChild(el.firstChild);
@@ -635,30 +658,11 @@ const titleCase = (value: string): string =>
  *  UNLIMITED, and "None" reads far more naturally as "no access allowed" than
  *  as "no ceiling" — so the single riskiest state on the page was described by
  *  a word that suggests its opposite. */
-const formatUsagePolicy = (policy: Readonly<Record<string, unknown>>): string => {
-  const parts: string[] = [];
-  for (const kind of SELLER_USAGE_KINDS) {
-    const raw = policy[kind];
-    const label = kind === 'chat_turn' ? 'Chat turns' : 'Tool calls';
-    if (raw === undefined || raw === null || typeof raw !== 'object') {
-      parts.push(`${label}: no limit`);
-      continue;
-    }
-    const obj = raw as Record<string, unknown>;
-    const limit = obj.period_limit;
-    const per = obj.period_granularity === 'day' ? 'day' : 'month';
-    const rate = obj.rate_limit_per_minute;
-    const limitText = typeof limit === 'number'
-      ? `${limit}/${per}`
-      : 'no limit';
-    parts.push(
-      typeof rate === 'number'
-        ? `${label}: ${limitText}, ${rate}/min`
-        : `${label}: ${limitText}`,
-    );
-  }
-  return parts.join(' · ');
-};
+const formatUsagePolicy = (usage_policy_json: SellerTier['usage_policy_json']): string =>
+  SELLER_USAGE_KINDS.map(kind => {
+    const result = resolveSellerCustomerUsagePolicy({ usage_policy_json }, kind);
+    return `${usageKindLabel(kind)}: ${result.ok ? limitText(result.policy) : 'invalid policy'}`;
+  }).join(' · ');
 
 const shortJson = (value: unknown): string => {
   if (value === null || value === undefined) return 'Not set';
@@ -856,23 +860,6 @@ const appendJsonField = (
   return textarea;
 };
 
-const appendSettingsField = (
-  doc: Document,
-  parent: HTMLElement,
-  label: string,
-  field: keyof SellerSettingsUpdateRequest,
-  opts: { type?: string; value?: string } = {},
-): HTMLInputElement => {
-  const wrap = append(doc, parent, 'label', 'seller-form-field');
-  appendText(doc, wrap, 'span', label);
-  const input = doc.createElement('input');
-  input.type = opts.type ?? 'text';
-  input.value = opts.value ?? '';
-  input.setAttribute(SELLER_SETTINGS_FORM_FIELD_ATTR, String(field));
-  wrap.appendChild(input);
-  return input;
-};
-
 const appendSettingsMailChooser = (
   doc: Document,
   parent: HTMLElement,
@@ -885,9 +872,11 @@ const appendSettingsMailChooser = (
   },
 ): HTMLSelectElement => {
   const wrap = append(doc, parent, 'label', 'seller-form-field');
-  appendText(doc, wrap, 'span', 'Which mailbox sends');
+  appendText(doc, wrap, 'span', 'Sender for customer emails');
   const select = doc.createElement('select');
   select.setAttribute(SELLER_SETTINGS_FORM_FIELD_ATTR, 'sender_mail_instance_id');
+  select.setAttribute('aria-label', 'Sender for customer emails');
+  select.setAttribute('aria-describedby', 'seller-sender-guidance');
 
   const none = doc.createElement('option');
   none.value = '';
@@ -923,6 +912,7 @@ const appendSettingsMailChooser = (
 
   const guidance = append(doc, wrap, 'span', 'seller-form-help');
   guidance.setAttribute(SELLER_MAIL_CHOOSER_STATUS_ATTR, '');
+  guidance.id = 'seller-sender-guidance';
   if (!state.callerAvailable) {
     guidance.textContent =
       'This server cannot list your mailboxes. Keep the one you saved, or choose No sender.';
@@ -936,12 +926,14 @@ const appendSettingsMailChooser = (
       'Recued could not load your mailboxes. These are the ones it knew about last.';
   } else if (instances !== null && !currentAvailable) {
     guidance.textContent =
-      'The mailbox you saved can no longer send. Pick another one, or No sender, before you save.';
+      'The saved mailbox is unavailable. Choose another sender or No sender.';
   } else if (instances !== null && instances.length === 0) {
     guidance.textContent =
       'You have no mailbox that can send. Set one up under Mail, or choose No sender.';
   } else {
-    guidance.textContent = 'Only mailboxes that can send are shown.';
+    guidance.textContent = currentSlug
+      ? 'Only mailboxes that can send are shown.'
+      : 'Choose a sender to email customer access links.';
   }
   return select;
 };
@@ -1081,16 +1073,6 @@ const parseUsagePolicy = (textarea: HTMLTextAreaElement): Readonly<Record<string
   return parsed as Record<string, unknown>;
 };
 
-const parseOptionalWholeSeconds = (input: HTMLInputElement): number | null => {
-  const raw = input.value.trim();
-  if (raw.length === 0) return null;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error('How long the pass lasts has to be a whole number, 0 or more.');
-  }
-  return value;
-};
-
 const optionalInputValue = (
   input: HTMLInputElement | HTMLSelectElement,
 ): string | undefined => {
@@ -1109,37 +1091,6 @@ const parseOptionalWholeNumber = (
     throw new Error(`${label} has to be a whole number, 0 or more.`);
   }
   return value;
-};
-
-const parseRequiredWholeNumber = (
-  input: HTMLInputElement,
-  label: string,
-): number => {
-  const raw = input.value.trim();
-  if (raw.length === 0) throw new Error(`${label} is required.`);
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${label} has to be a whole number, 0 or more.`);
-  }
-  return value;
-};
-
-const parseJsonObjectTextarea = (
-  textarea: HTMLTextAreaElement,
-  label: string,
-): Readonly<Record<string, unknown>> => {
-  const raw = textarea.value.trim();
-  if (raw.length === 0) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    throw new Error(`${label} has to be JSON that Recued can read.`);
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`${label} has to be a JSON object.`);
-  }
-  return parsed as Record<string, unknown>;
 };
 
 const parseCustomerIds = (
@@ -1231,25 +1182,10 @@ const formatOrderAmount = (
 const formatOrderArtifact = (hash: string | null): string =>
   hash === null || hash.length === 0 ? 'None' : `Pinned · ${hash.slice(0, 10)}…`;
 
-/** An access order's delivered product is a seller CUSTOMER, the way a document
- *  order's is a pinned artifact. Shown for the same reason: it is the thing the
- *  order produced. It is also the ONLY route from a stuck order to the
- *  customer-level recovery actions (reissue / "Message customer" / extend), which
- *  are all keyed on `customer_id` — so the full value rides a title for copy. */
 const formatOrderCustomer = (customerId: string | null): string =>
-  customerId === null || customerId.length === 0
-    ? 'None'
-    : customerId.length > 16 ? `${customerId.slice(0, 14)}…` : customerId;
+  !customerId ? 'None' : customerId.length > 16 ? `${customerId.slice(0, 14)}…` : customerId;
 
-// The visitor-facing handle is `oh_` + 64 hex — far too long for a table cell, so
-// show a scannable prefix and keep the full value in a title tooltip for copy.
-const formatOrderHandle = (handle: string): string =>
-  handle.length > 16 ? `${handle.slice(0, 14)}…` : handle;
-
-/** A checkout link as its list cell shows it: where it goes (host and path, no
- *  scheme or query), cut like the order cells. A whole link squeezed Price and
- *  State until they broke mid-word ("$29.0 / 0"); the preview and the offer's own
- *  page show it whole, and the cell keeps it in a title for copy. */
+// Keep the query out of summaries. The record and preview show the full saved link.
 const formatCheckoutLinkCell = (url: string): string => {
   let shown = url;
   try {
@@ -1258,7 +1194,7 @@ const formatCheckoutLinkCell = (url: string): string => {
   } catch {
     // A stored link that does not parse shows as stored, cut like any other.
   }
-  return shown.length > 24 ? `${shown.slice(0, 24)}…` : shown;
+  return shown.length > 44 ? `${shown.slice(0, 43)}…` : shown;
 };
 
 const formatOrderOrigin = (order: SellerOrder): string => {
@@ -1281,239 +1217,192 @@ const isCloseableStrandedOrder = (order: SellerOrder): boolean =>
   && order.customer_id !== null
   && order.customer_id.length > 0;
 
-interface SellerOrdersViewState {
-  readonly orders: readonly SellerOrder[] | null;
-  readonly truncated: boolean;
-  readonly error: string | null;
-  readonly runRecipe?: SellerRecipeRunCaller;
-  readonly reloadOrders?: () => void;
-  readonly linkRows?: boolean;
-}
+const orderOffer = (order: SellerOrder, overview: SellerOverview): string =>
+  overview.offers?.find(offer => offer.offer_id === order.offer_id)?.display_name || order.offer_id;
 
-const renderOrders = (
+const orderCustomer = (order: SellerOrder, overview: SellerOverview): SellerCustomer | undefined =>
+  order.customer_id ? overview.customers.find(c => c.customer_id === order.customer_id) : undefined;
+
+const orderCustomerLabel = (order: SellerOrder, customer?: SellerCustomer): string =>
+  customer?.email || customer?.source_customer_id || formatOrderCustomer(order.customer_id);
+
+// The pass recipe records this marker BEFORE sending. A missing confirmation
+// cannot tell us whether the email arrived.
+const orderStatus = (order: SellerOrder): string => {
+  if (order.phase === 'needs_owner' && order.error_code === 'claim_mail_undelivered') {
+    return 'Delivery unconfirmed';
+  }
+  switch (order.phase) {
+    case 'pricing': return 'Quote requested';
+    case 'needs_owner': return 'Needs review';
+    case 'ambiguous': return 'Outcome uncertain';
+    case 'awaiting_payment': return 'Awaiting payment';
+    case 'fulfilling': return 'In progress';
+    case 'expired': return 'Checkout expired';
+    default: return titleCase(order.phase);
+  }
+};
+
+const orderGuidance = (order: SellerOrder): string | null => {
+  if (order.phase === 'needs_owner' && order.error_code === 'claim_mail_undelivered') {
+    return 'Check sent mail and confirm the customer has access before closing this order.';
+  }
+  switch (order.phase) {
+    case 'pricing': return 'Review the request before quoting a price.';
+    case 'needs_owner': return order.customer_id
+      ? 'Confirm the customer has access before closing this order.'
+      : 'Review the order details. No customer is linked to this order.';
+    case 'failed': return 'Check the error and the last completed step before trying again.';
+    case 'ambiguous': return 'Check what was delivered before trying again.';
+    default: return null;
+  }
+};
+
+const orderReference = (order: SellerOrder): string =>
+  order.order_handle.length > 16 ? `…${order.order_handle.slice(-8)}` : order.order_handle;
+
+const renderOrderList = (
   doc: Document,
-  parent: HTMLElement,
-  state: SellerOrdersViewState,
+  section: HTMLElement,
+  overview: SellerOverview,
+  orders: readonly SellerOrder[],
+  page: number,
+  truncated: boolean,
 ): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
-  section.setAttribute(SELLER_ORDERS_ATTR, '');
-  appendText(doc, section, 'h4', 'What is happening with orders');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Every sale, grouped by where it has got to. This is '
-      + 'the record that matters: the amount, how far it has got, what was delivered, '
-      + 'and anything that went wrong. You do not edit an order. When Recued can '
-      + 'put something right, it runs the order again and then reloads this.',
-    'seller-section-copy',
-  );
-
-  const status = append(doc, section, 'p', 'seller-form-status');
-  status.setAttribute(SELLER_ORDERS_STATUS_ATTR, '');
-
-  // A load failure that left no prior list is the only hard stop; otherwise the
-  // last-known orders stay visible (best-effort, like the mail chooser).
-  if (state.orders === null) {
-    if (state.error !== null) {
-      status.setAttribute('role', 'alert');
-      status.setAttribute('data-kind', 'error');
-      status.textContent = state.error;
-    } else {
-      status.textContent = 'Loading orders.';
-    }
+  if (!orders.length) {
+    appendText(doc, section, 'p', page === 1 ? 'No orders yet.' : 'No orders on this page.', 'seller-empty');
     return;
   }
-  if (state.error !== null) {
-    status.textContent = 'Recued could not load your orders. This is the list it knew about last.';
-  }
-
-  const orders = state.orders;
   const grouped = new Map<SellerOrderBucket, SellerOrder[]>();
   for (const bucket of SELLER_ORDER_BUCKETS) grouped.set(bucket, []);
-  for (const order of orders) {
-    grouped.get(sellerOrderBucket(order.phase))!.push(order);
-  }
+  for (const order of orders) grouped.get(sellerOrderBucket(order.phase))!.push(order);
 
-  // The bucket index — counts across all four, always shown so an empty bucket
-  // reads as "0", not "missing".
-  const strip = append(doc, section, 'dl', 'seller-stat-grid');
+  const strip = append(doc, section, 'div', 'order-counts');
+  appendText(doc, strip, 'span', 'On this page', 'order-meta');
+  const counts = append(doc, strip, 'dl');
   for (const bucket of SELLER_ORDER_BUCKET_DISPLAY_ORDER) {
-    const item = append(doc, strip, 'div', 'seller-stat');
+    const item = append(doc, counts, 'div');
     item.setAttribute('data-bucket', bucket);
     appendText(doc, item, 'dt', SELLER_ORDER_BUCKET_LABEL[bucket]);
-    appendText(doc, item, 'dd', String(grouped.get(bucket)?.length ?? 0));
+    appendText(doc, item, 'dd', String(grouped.get(bucket)!.length));
   }
-
-  if (state.truncated) {
-    appendText(
-      doc,
-      section,
-      'p',
-      `Showing ${orders.length} order${orders.length === 1 ? '' : 's'} on this page. There are more after it.`,
-      'seller-table-detail',
-    );
-  }
-
-  if (orders.length === 0) {
-    appendText(doc, section, 'p', 'No orders yet.', 'seller-empty');
-    return;
-  }
-
-  const columns: Array<SellerTableColumn<SellerOrder>> = [
-    {
-      label: 'Order',
-      render: (order, td) => {
-        const nameHost = state.linkRows === true ? doc.createElement('a') : td;
-        if (state.linkRows === true) {
-          const href = sellerDetailAddress('orders', order.order_key).hash;
-          nameHost.setAttribute('href', href);
-          nameHost.setAttribute(
-            SELLER_COLLECTION_ITEM_LINK_ATTR,
-            order.order_key,
-          );
-          nameHost.setAttribute(
-            'aria-label',
-            `Preview order ${order.order_key} for ${order.offer_id}; press Enter to open`,
-          );
-          td.appendChild(nameHost);
-        }
-        appendText(doc, nameHost, 'strong', order.offer_id);
-        const handleEl = appendText(
-          doc,
-          td,
-          'div',
-          formatOrderHandle(order.order_handle),
-          'seller-table-detail',
-        );
-        // Full handle on hover — the truncated cell stays scannable, the whole
-        // value stays available for support/correlation copy.
-        handleEl.setAttribute('title', order.order_handle);
-        const originEl = appendText(
-          doc,
-          td,
-          'div',
-          formatOrderOrigin(order),
-          'seller-table-detail',
-        );
-        // Full origin ref on hover, for the same reason as the handle: it is the
-        // key the owner-attended recovery recipes take, and the cell truncates it
-        // at 24 characters. Without this the value is visible but not copyable.
-        originEl.setAttribute('title', order.origin_ref);
-      },
-    },
-    { label: 'Phase', value: (order) => order.phase },
-    {
-      label: 'Amount',
-      value: (order) => formatOrderAmount(order.amount_minor, order.currency),
-    },
-    { label: 'Provider', value: (order) => formatOptional(order.provider) },
-    {
-      label: 'Customer',
-      render: (order, td) => {
-        const el = appendText(doc, td, 'span', formatOrderCustomer(order.customer_id));
-        if (order.customer_id !== null && order.customer_id.length > 0) {
-          el.setAttribute('title', order.customer_id);
-        }
-      },
-    },
-    { label: 'Artifact', value: (order) => formatOrderArtifact(order.artifact_hash) },
-    { label: 'Error', value: (order) => formatOptional(order.error_code) },
-    { label: 'Updated', value: (order) => formatTimestamp(order.updated_at) },
-  ];
-
-  // ── D-196 1d — the ONE order action, and it launches a recipe ──────────────
-  // The view stays read-only in the sense D-207 means: it writes nothing itself.
-  // It runs `close-resolved-access-order` through the generic `execute` rpc, so
-  // the order still advances through its own operation — the button only saves
-  // the owner copying a handle into the Recipes route.
-  const runClose = (order: SellerOrder, button: { disabled: boolean }): void => {
-    if (state.runRecipe === undefined) return;
-    button.disabled = true;
-    status.removeAttribute('role');
-    status.removeAttribute('data-kind');
-    status.textContent = `Closing ${formatOrderHandle(order.order_handle)}.`;
-    void Promise.resolve()
-      .then(() => state.runRecipe!({
-        recipe_id: SELLER_ORDER_CLOSE_RECIPE_ID,
-        config: { order_handle: order.order_handle },
-      }))
-      .then((response) => {
-        // A recipe reports refusal as a FAILED RUN, not a rejected promise — its
-        // guards are errors in the result. Treating a guard-blocked close as
-        // success would tell the owner an order closed when the recipe refused
-        // it (no linked customer, wrong phase).
-        const errors = response.errors ?? [];
-        if (response.success === false || errors.length > 0) {
-          throw new Error(
-            'The Recipe that closes orders said no. Open it under Recipes to see why.',
-          );
-        }
-        status.textContent = `Closed ${formatOrderHandle(order.order_handle)}.`;
-        state.reloadOrders?.();
-      })
-      .catch((err: unknown) => {
-        button.disabled = false;
-        status.setAttribute('role', 'alert');
-        status.setAttribute('data-kind', 'error');
-        status.textContent = humanizeRpcError(err);
-      });
-  };
-
-  if (state.runRecipe !== undefined && orders.some(isCloseableStrandedOrder)) {
-    columns.push({
-      label: 'What you can do',
-      render: (order, td) => {
-        if (!isCloseableStrandedOrder(order)) {
-          td.textContent = '—';
-          return;
-        }
-        const button = appendButton(
-          doc,
-          td,
-          'Close…',
-          () => {
-            // The close ASSERTS the customer has their access, and Recued cannot
-            // verify a link delivered by hand arrived. The recipe says so in its
-            // approval prompt, but an owner-channel run may be auto-approved by
-            // the policy matrix — so the attestation is put in front of the owner
-            // HERE too, rather than relying on a prompt that may never render.
-            appendConfirmModal(doc, section, {
-              title: 'Close this order?',
-              body: `Order ${formatOrderHandle(order.order_handle)} issued access to `
-                + `customer ${order.customer_id ?? ''}, but its claim link was not `
-                + 'delivered. Closing it says the customer HAS their access. '
-                + 'You are the one saying so. Recued cannot check whether a link you sent '
-                + 'by hand ever arrived. If they do not have it, message them first.',
-              confirmLabel: 'Confirm & close',
-              onConfirm: () => runClose(order, button),
-            });
-          },
-          [[SELLER_ORDER_CLOSE_ACTION_ATTR, order.order_key]],
-        );
-      },
-    });
-  }
+  if (truncated) appendText(doc, strip, 'span', 'More orders on the next page.', 'order-meta');
 
   for (const bucket of SELLER_ORDER_BUCKET_DISPLAY_ORDER) {
-    const bucketOrders = grouped.get(bucket) ?? [];
-    if (bucketOrders.length === 0) continue;
-    const group = append(doc, section, 'div', 'seller-order-bucket');
+    const rows = grouped.get(bucket)!;
+    if (!rows.length) continue;
+    const group = append(doc, section, 'section', 'order-group');
     group.setAttribute(SELLER_ORDER_BUCKET_GROUP_ATTR, bucket);
-    appendText(
-      doc,
-      group,
-      'h5',
-      `${SELLER_ORDER_BUCKET_LABEL[bucket]} (${bucketOrders.length})`,
-    );
-    appendTable<SellerOrder>(doc, group, {
-      className: 'seller-table seller-order-table',
-      empty: 'No orders.',
-      rows: bucketOrders,
-      markRow: (order, tr) => tr.setAttribute(SELLER_ORDER_ROW_ATTR, order.order_key),
-      columns,
-    });
+    appendText(doc, group, 'h3', SELLER_ORDER_BUCKET_LABEL[bucket]);
+    const list = append(doc, group, 'ul');
+    for (const order of rows) {
+      const row = append(doc, list, 'li');
+      row.setAttribute(SELLER_ORDER_ROW_ATTR, order.order_key);
+      const offer = orderOffer(order, overview);
+      const customer = orderCustomer(order, overview);
+      const buyer = order.customer_id ? orderCustomerLabel(order, customer) : formatOrderOrigin(order);
+      const amount = formatOrderAmount(order.amount_minor, order.currency);
+      const status = orderStatus(order);
+      const link = append(doc, row, 'a', 'order-link');
+      link.setAttribute('href', sellerDetailAddress('orders', order.order_key).hash);
+      link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, order.order_key);
+      link.setAttribute('aria-label', `Preview order ${offer} for ${buyer}, ${amount}, ${status}, ${orderReference(order)}. Press Enter to open.`);
+      appendText(doc, link, 'strong', offer, 'order-offer');
+      appendText(doc, link, 'span', amount, 'order-amount');
+      const identity = appendText(doc, link, 'span', buyer, 'order-buyer');
+      identity.setAttribute('title', order.customer_id || order.origin_ref);
+      appendText(doc, link, 'span', status, 'order-status');
+      const meta = append(doc, link, 'span', 'order-meta');
+      const ref = appendText(doc, meta, 'span', orderReference(order));
+      ref.setAttribute('title', order.order_handle);
+      const origin = appendText(doc, meta, 'span', [
+        order.provider ? titleCase(order.provider) : null,
+        order.artifact_hash ? 'Pinned artifact' : null,
+        formatTimestamp(order.updated_at),
+      ].filter(Boolean).join(' · '));
+      origin.setAttribute('title', order.origin_ref);
+    }
   }
+};
+
+type OrderCloseState =
+  | 'pending' | 'approval' | 'waiting' | 'accepted' | 'refused'
+  | 'uncertain' | 'checked' | 'complete';
+interface OrderClose {
+  readonly handle: string;
+  readonly customerId: string | null;
+  state: OrderCloseState;
+}
+
+const renderOrderDetail = (
+  doc: Document,
+  section: HTMLElement,
+  overview: SellerOverview,
+  order: SellerOrder,
+  onClose: (() => void) | null,
+  showGuidance: boolean,
+): void => {
+  const customer = orderCustomer(order, overview);
+  const buyer = orderCustomerLabel(order, customer);
+  const identity = customer?.email || order.customer_id || '';
+  const record = append(doc, section, 'article', 'order-record');
+  record.setAttribute(SELLER_ORDER_ROW_ATTR, order.order_key);
+  const heading = append(doc, record, 'div', 'order-line');
+  appendText(doc, heading, 'h3', orderStatus(order), 'order-status');
+  appendText(doc, heading, 'strong', formatOrderAmount(order.amount_minor, order.currency), 'order-amount');
+  appendText(doc, record, 'p', [
+    order.provider ? titleCase(order.provider) : null,
+    order.paid_at !== null ? `Paid ${formatTimestamp(order.paid_at)}` : null,
+    order.phase === 'awaiting_payment' && order.expires_at !== null
+      ? `Expires ${formatTimestamp(order.expires_at)}` : null,
+  ].filter(Boolean).join(' · '), 'order-meta');
+  if (order.customer_id) {
+    const person = append(doc, record, 'div', 'order-person');
+    const name = append(doc, person, 'div');
+    appendText(doc, name, 'span', 'Customer', 'order-meta');
+    appendText(doc, name, 'strong', customer ? buyer : order.customer_id);
+    if (customer) {
+      const link = append(doc, person, 'a');
+      link.setAttribute('href', sellerDetailAddress('customers', customer.customer_id).hash);
+      link.textContent = 'View customer';
+      link.setAttribute('aria-label', `View customer ${identity}`);
+    } else {
+      appendText(doc, person, 'span', 'Customer record unavailable', 'order-meta');
+    }
+  }
+  const next = orderGuidance(order);
+  if (showGuidance && next) appendText(doc, record, 'p', next, 'order-advice');
+  if (onClose) {
+    const button = appendButton(doc, record, 'Close order…', () => {
+      appendConfirmModal(doc, section, {
+        title: 'Close this order?',
+        body: `Mark ${orderOffer(order, overview)} (${orderReference(order)}) complete for ${identity}? `
+          + 'You are confirming that the customer has access. Recued cannot check delivery for you. '
+          + 'Closing this order sends no email.',
+        confirmLabel: 'Confirm & close',
+        returnFocus: button,
+        onConfirm: onClose,
+      });
+    }, [[SELLER_ORDER_CLOSE_ACTION_ATTR, order.order_key]]);
+  }
+  appendText(doc, record, 'p', `${orderReference(order)} · Updated ${formatTimestamp(order.updated_at)}`, 'order-meta');
+  const details = append(doc, section, 'details', 'order-references');
+  appendText(doc, details, 'summary', 'Order details');
+  const facts = append(doc, details, 'dl');
+  const fact = (label: string, value: string | null): void => {
+    if (!value) return;
+    appendText(doc, facts, 'dt', label);
+    appendText(doc, facts, 'dd', value);
+  };
+  fact('Order handle', order.order_handle);
+  fact('Offer ID', order.offer_id);
+  fact('Customer ID', order.customer_id);
+  fact('Entitlement', order.entitlement_key);
+  fact('Origin', `${titleCase(order.origin_kind)} · ${order.origin_ref}`);
+  fact('Created', formatTimestamp(order.created_at));
+  fact('Phase', order.phase);
+  fact('Error code', order.error_code);
+  fact('Pinned artifact', order.artifact_hash);
 };
 
 const formatSellerOfferPrice = (offer: SellerOffer): string =>
@@ -1523,404 +1412,231 @@ const formatSellerOfferPrice = (offer: SellerOffer): string =>
     ? 'Not specified'
     : formatMinorCurrency(offer.amount_minor, offer.currency);
 
-const renderSellerOffers = (
-  doc: Document,
-  parent: HTMLElement,
-  offers: readonly SellerOffer[],
-  runTransitionOfferState: SellerOfferStateTransitionCaller | undefined,
-  formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerOfferStateTransitionResponse,
-    message: SellerFormMessage,
-  ) => void,
-  linkRows = false,
-): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
-  section.setAttribute(SELLER_OFFERS_ATTR, '');
-  appendText(doc, section, 'h4', 'Things you sell');
-  appendText(
-    doc,
-    section,
-    'p',
-    'An offer is a one-off thing you sell, like a paid document or a finished job. '
-      + 'Change the price and how it is delivered in the Recipe behind it. '
-      + 'What you set here is only about showing it. Pausing or putting an offer away '
-      + 'does not cancel orders already going, and you also have to pause any Recipe or '
-      + 'form that could start a new one.',
-    'seller-section-copy',
-  );
-  const status = append(doc, section, 'p', 'seller-form-status');
-  status.setAttribute(SELLER_OFFER_STATE_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
+const checkoutHint = (offer: SellerOffer): string => {
+  if (offer.state === 'archived') return 'Archived permanently. Public forms cannot open new orders.';
+  if (offer.state !== 'active') return offer.checkout_url
+    ? 'Public forms cannot open new orders while this offer is inactive.'
+    : 'Public forms need an active offer and a checkout link.';
+  return offer.checkout_url ? 'Public forms use this link for new orders.' : 'Public forms need a checkout link.';
+};
 
-  let pending = false;
-  const buttons: HTMLButtonElement[] = [];
-  const stateLabel = (state: SellerOfferState): string => {
-    switch (state) {
-      case 'active': return 'active';
-      case 'paused': return 'paused';
-      case 'archived': return 'archived';
-      case 'draft': return 'draft';
-    }
-  };
-  const actionLabel = (
-    current: SellerOfferState,
-    next: SellerOfferState,
-  ): string => {
-    if (next === 'active') return current === 'paused' ? 'Reactivate' : 'Activate';
-    if (next === 'paused') return 'Pause';
-    return 'Confirm archive';
-  };
-  const runAction = (
-    offer: SellerOffer,
-    next_state: SellerOfferState,
-  ): void => {
-    if (runTransitionOfferState === undefined || pending) return;
-    pending = true;
-    for (const button of buttons) button.disabled = true;
-    status.removeAttribute('role');
-    status.removeAttribute('data-kind');
-    status.textContent = `Updating ${offer.display_name}.`;
-    void Promise.resolve()
-      .then(() => runTransitionOfferState({
+const renderOfferRecipes = (doc: Document, parent: HTMLElement, offer: SellerOffer): void => {
+  const more = append(doc, parent, 'details', 'offer-recipes');
+  appendText(doc, more, 'summary', 'Recipes');
+  const panel = append(doc, more, 'div');
+  appendText(doc, panel, 'p', 'Change the price and delivery in the Recipe behind this offer.');
+  for (const [id, label, attr, missing] of [
+    [offer.created_by_recipe_id, 'Open the Recipe that made it', SELLER_OFFER_DEFINITION_LINK_ATTR, 'No creation recipe recorded.'],
+    [offer.fulfillment_recipe_id, 'Open the Recipe that delivers it', SELLER_OFFER_FULFILLMENT_LINK_ATTR, 'No delivery recipe linked.'],
+  ] as const) {
+    if (id === null) appendText(doc, panel, 'span', missing);
+    else panel.appendChild(createReferenceElement(doc, {
+      label, referenceId: id, href: serializeShellRoute('recipes', id), attributes: { [attr]: id },
+    }));
+  }
+};
+
+const renderOfferIdentity = (
+  doc: Document, parent: HTMLElement, offer: SellerOffer, list: boolean,
+): void => {
+  const info = append(doc, parent, 'div', 'offer-identity');
+  if (list) appendText(doc, info, 'strong', offer.display_name, 'offer-name');
+  appendText(doc, info, 'strong', formatSellerOfferPrice(offer), 'offer-price');
+  const state = appendText(doc, info, 'span', offer.state, 'offer-state');
+  state.setAttribute('data-state', offer.state);
+  if (offer.description) appendText(doc, info, 'span', offer.description, 'offer-description');
+  appendText(doc, info, 'span', `Offer ID: ${offer.offer_id}`, 'offer-id');
+};
+
+const renderOfferDestination = (doc: Document, parent: HTMLElement, offer: SellerOffer): void => {
+  const link = offer.checkout_url;
+  const destination = appendText(doc, parent, 'span',
+    link ? formatCheckoutLinkCell(link) : 'No checkout link', 'offer-destination');
+  if (link) destination.setAttribute('title', link);
+  else if (offer.state === 'active') destination.className += ' offer-warning';
+};
+
+const renderOfferList = (
+  doc: Document, parent: HTMLElement, rows: readonly SellerOffer[], editable: boolean,
+  remember: (itemId: string) => void,
+): void => {
+  const section = append(doc, parent, 'div', 'offer-rows');
+  section.setAttribute(SELLER_OFFERS_ATTR, '');
+  if (!rows.length) {
+    appendText(doc, section, 'p', 'No one-off offers yet. Use a Recipe to create an offer.', 'seller-empty');
+    return;
+  }
+  for (const offer of rows) {
+    const row = append(doc, section, 'article', 'offer-row');
+    row.setAttribute(SELLER_OFFER_ROW_ATTR, offer.offer_id);
+    const href = sellerDetailAddress('offers', offer.offer_id).hash;
+    const link = append(doc, row, 'a', 'offer-preview');
+    link.setAttribute('href', href);
+    link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, offer.offer_id);
+    link.setAttribute('aria-label', `Preview offer ${offer.offer_id} (${offer.display_name}); press Enter to open`);
+    renderOfferIdentity(doc, link, offer, true);
+    renderOfferDestination(doc, link, offer);
+    const actions = append(doc, row, 'div', 'offer-row-links');
+    renderOfferRecipes(doc, actions, offer);
+    const label = editable && !offer.checkout_url && offer.state !== 'archived' ? 'Add link' : 'Open offer';
+    const open = append(doc, actions, 'a', 'offer-open');
+    open.setAttribute('href', href);
+    open.textContent = label;
+    open.setAttribute('aria-label', `${label} for ${offer.display_name}, ${formatSellerOfferPrice(offer)}, ${offer.offer_id}`);
+    open.addEventListener('click', () => remember(offer.offer_id));
+  }
+};
+
+const offerStatus = (
+  doc: Document, parent: HTMLElement, attr: string, message: SellerFormMessage | null,
+): HTMLElement => {
+  const status = append(doc, parent, 'p', 'offer-status');
+  status.setAttribute(attr, '');
+  status.tabIndex = -1;
+  status.setAttribute('aria-live', 'polite');
+  if (message) {
+    status.textContent = message.text;
+    status.setAttribute('data-kind', message.kind);
+  }
+  return status;
+};
+
+const offerSummary = (offer: SellerOffer): string =>
+  `${offer.display_name} (${offer.offer_id}) · ${formatSellerOfferPrice(offer)}`;
+
+const renderOfferState = (
+  doc: Document, parent: HTMLElement, offer: SellerOffer, editor: OfferEditor,
+  run: SellerOfferStateTransitionCaller, message: SellerFormMessage | null,
+): HTMLElement => {
+  const section = append(doc, parent, 'section', 'offer-lifecycle');
+  const status = offerStatus(doc, section, SELLER_OFFER_STATE_STATUS_ATTR, message);
+  if (offer.state === 'archived') return status;
+  const actions = append(doc, section, 'div', 'seller-offer-actions');
+  for (const state of SELLER_OFFER_STATE_TRANSITIONS[offer.state]) {
+    const label = state === 'active' ? offer.state === 'paused' ? 'Reactivate' : 'Activate'
+      : state === 'paused' ? 'Pause' : 'Archive';
+    const apply = (): void => {
+      void editor.submit({ kind: 'state', state }, status, () => run({
         offer_id: offer.offer_id,
         expected_state: offer.state,
         expected_updated_at: offer.updated_at,
-        next_state,
-      }))
-      .then((response) => {
-        const projectedOffers = (response.overview.offers ?? []).filter(
-          (candidate) => candidate.offer_id === offer.offer_id,
-        );
-        if (
-          (response.result !== 'updated' && response.result !== 'unchanged')
-          || response.offer.offer_id !== offer.offer_id
-          || response.offer.state !== next_state
-          || response.offer.updated_at <= offer.updated_at
-          || projectedOffers.length !== 1
-          || projectedOffers[0]?.state !== next_state
-          || projectedOffers[0]?.updated_at !== response.offer.updated_at
-        ) {
-          throw new Error('Recued got an answer it did not expect.');
-        }
-        applyResult(response, {
-          kind: 'success',
-          text: response.result === 'unchanged'
-            ? `Offer was already ${stateLabel(next_state)}.`
-            : `Offer is now ${stateLabel(next_state)}.`,
-        });
-      })
-      .catch((err) => {
-        status.setAttribute('role', 'alert');
-        status.setAttribute('data-kind', 'error');
-        status.textContent = humanizeRpcError(err);
-      })
-      .finally(() => {
-        pending = false;
-        for (const button of buttons) button.disabled = false;
+        next_state: state,
+      }));
+    };
+    const button = editor.track(appendButton(doc, actions, state === 'active' ? label : `${label}…`, () => {
+      if (button.disabled) return;
+      if (state === 'active') return apply();
+      const archive = state === 'archived';
+      const consequence = archive
+        ? 'Archiving is permanent. You cannot reactivate this offer or change its link.'
+        : 'Public forms will stop opening new orders for this offer. You can reactivate it later.';
+      const draft = editor.draft() ? archive ? ' Your unsaved link will be lost.' : ' Your draft will stay here.' : '';
+      appendConfirmModal(doc, section, {
+        title: `${label} this offer?`,
+        body: `${offerSummary(offer)}. ${consequence} Existing orders continue.${draft}`,
+        confirmLabel: archive ? 'Archive permanently' : 'Pause offer', returnFocus: button, onConfirm: apply,
       });
-  };
-
-  const columns: Array<SellerTableColumn<SellerOffer>> = [
-    {
-      label: 'Offer',
-      render: (offer, td) => {
-        const nameHost = linkRows ? doc.createElement('a') : td;
-        if (linkRows) {
-          const href = sellerDetailAddress('offers', offer.offer_id).hash;
-          nameHost.setAttribute('href', href);
-          nameHost.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, offer.offer_id);
-          nameHost.setAttribute(
-            'aria-label',
-            `Preview offer ${offer.offer_id} (${offer.display_name}); press Enter to open`,
-          );
-          td.appendChild(nameHost);
-        }
-        appendText(doc, nameHost, 'strong', offer.display_name);
-        if (offer.description.length > 0) {
-          appendText(doc, td, 'div', offer.description, 'seller-table-detail');
-        }
-        appendText(
-          doc,
-          td,
-          'div',
-          `Offer ID: ${offer.offer_id}`,
-          'seller-table-detail',
-        );
-      },
-    },
-    // One short value each: the table scrolls sideways before these wrap.
-    {
-      label: 'Price',
-      render: (offer, td) => {
-        td.className = 'seller-table-nowrap';
-        td.textContent = formatSellerOfferPrice(offer);
-      },
-    },
-    {
-      label: 'State',
-      render: (offer, td) => {
-        td.className = 'seller-table-nowrap';
-        td.textContent = offer.state;
-      },
-    },
-    {
-      label: 'Checkout link',
-      render: (offer, td) => {
-        if (offer.checkout_url === null) {
-          td.textContent = 'Not set';
-          return;
-        }
-        const link = appendText(
-          doc,
-          td,
-          'span',
-          formatCheckoutLinkCell(offer.checkout_url),
-          'seller-offer-checkout-link',
-        );
-        link.setAttribute('title', offer.checkout_url);
-      },
-    },
-    {
-      label: 'Definition',
-      render: (offer, td) => {
-        if (offer.created_by_recipe_id === null) {
-          td.textContent = 'Recued did not note who made it';
-          return;
-        }
-        const href = serializeShellRoute('recipes', offer.created_by_recipe_id);
-        const link = createReferenceElement(doc, {
-          label: 'Open the Recipe that made it',
-          referenceId: offer.created_by_recipe_id,
-          href,
-          attributes: {
-            [SELLER_OFFER_DEFINITION_LINK_ATTR]: offer.created_by_recipe_id,
-          },
-        });
-        td.appendChild(link);
-      },
-    },
-    {
-      label: 'Fulfillment',
-      render: (offer, td) => {
-        if (offer.fulfillment_recipe_id === null) {
-          td.textContent = 'Not linked';
-          return;
-        }
-        const href = serializeShellRoute('recipes', offer.fulfillment_recipe_id);
-        const link = createReferenceElement(doc, {
-          label: 'Open the Recipe that delivers it',
-          referenceId: offer.fulfillment_recipe_id,
-          href,
-          attributes: {
-            [SELLER_OFFER_FULFILLMENT_LINK_ATTR]: offer.fulfillment_recipe_id,
-          },
-        });
-        td.appendChild(link);
-      },
-    },
-  ];
-  if (runTransitionOfferState !== undefined) {
-    columns.push({
-      label: 'What you can do',
-      render: (offer, td) => {
-        const nextStates = SELLER_OFFER_STATE_TRANSITIONS[offer.state];
-        if (nextStates.length === 0) {
-          td.textContent = 'Put away for good';
-          return;
-        }
-        const actions = append(doc, td, 'div', 'seller-offer-actions');
-        for (const nextState of nextStates) {
-          if (nextState === 'archived') {
-            const details = append(doc, actions, 'details', 'seller-offer-archive');
-            appendText(doc, details, 'summary', 'Archive...');
-            appendText(
-              doc,
-              details,
-              'span',
-              'Once an offer is put away, you cannot bring it back.',
-              'seller-table-detail',
-            );
-            const button = appendButton(
-              doc,
-              details,
-              actionLabel(offer.state, nextState),
-              () => runAction(offer, nextState),
-              [[SELLER_OFFER_STATE_ACTION_ATTR, nextState]],
-            );
-            button.setAttribute(
-              'aria-label',
-              `Archive ${offer.display_name} permanently`,
-            );
-            buttons.push(button);
-            continue;
-          }
-          const button = appendButton(
-            doc,
-            actions,
-            actionLabel(offer.state, nextState),
-            () => runAction(offer, nextState),
-            [[SELLER_OFFER_STATE_ACTION_ATTR, nextState]],
-          );
-          button.setAttribute(
-            'aria-label',
-            `${actionLabel(offer.state, nextState)} ${offer.display_name}`,
-          );
-          buttons.push(button);
-        }
-      },
-    });
+    }, [[SELLER_OFFER_STATE_ACTION_ATTR, state]]));
+    button.setAttribute('aria-label', `${label} ${offer.display_name}`);
   }
-
-  appendTable<SellerOffer>(doc, section, {
-    className: 'seller-table seller-offer-table',
-    empty: 'You are not selling anything yet.',
-    rows: offers,
-    markRow: (offer, tr) =>
-      tr.setAttribute(SELLER_OFFER_ROW_ATTR, offer.offer_id),
-    columns,
-  });
+  appendText(doc, section, 'p', 'Pausing or archiving stops new orders. Existing orders continue.', 'offer-hint');
+  return status;
 };
 
-/** D-207 ruling (C) — where this offer's buyers pay. A public selling form can take
- *  payment ONLY through this link, so it is set here, on the owner's own surface, and
- *  never by a recipe. */
-const renderSellerOfferCheckoutLink = (
-  doc: Document,
-  parent: HTMLElement,
-  offer: SellerOffer,
-  runSetOfferCheckoutUrl: SellerOfferCheckoutUrlCaller,
-  formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerOfferCheckoutUrlUpdateResponse,
-    message: SellerFormMessage,
-  ) => void,
-): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
+const renderOfferCheckout = (
+  doc: Document, parent: HTMLElement, offer: SellerOffer, editor: OfferEditor,
+  run: SellerOfferCheckoutUrlCaller, message: SellerFormMessage | null,
+): HTMLElement => {
+  const section = append(doc, parent, 'section', 'offer-checkout');
   section.setAttribute(SELLER_OFFER_CHECKOUT_ATTR, offer.offer_id);
-  appendText(doc, section, 'h4', 'Checkout link');
-  appendText(
-    doc,
-    section,
-    'p',
-    'This is where a buyer pays for this offer. Paste the payment link you made with your '
-      + 'payment company, such as a Stripe payment link. Its price must match this offer\u2019s '
-      + 'price. A public form that sells this offer sends each buyer to this link, marked '
-      + 'with their order.',
-    'seller-section-copy',
-  );
-  const status = append(doc, section, 'p', 'seller-form-status');
-  status.setAttribute(SELLER_OFFER_CHECKOUT_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
+  const saved = offer.checkout_url;
+  const status = offerStatus(doc, section, SELLER_OFFER_CHECKOUT_STATUS_ATTR, message);
   if (offer.state === 'archived') {
-    appendText(
-      doc,
-      section,
-      'p',
-      'This offer is put away, so its checkout link cannot change.',
-      'seller-table-detail',
-    );
-    return;
+    appendText(doc, section, 'p', 'The checkout link cannot change on an archived offer.');
+    if (saved) appendText(doc, section, 'p', saved, 'offer-hint');
+    const unsaved = editor.draft();
+    if (unsaved) appendText(doc, section, 'p', `Unsaved link: ${unsaved.value}`);
+    return status;
   }
 
-  const wrap = append(doc, section, 'label', 'seller-form-field seller-form-field-wide');
-  appendText(doc, wrap, 'span', 'Link');
-  const input = doc.createElement('input');
+  const wrap = append(doc, section, 'label', 'seller-form-field');
+  appendText(doc, wrap, 'span', 'Checkout link');
+  const input = append(doc, wrap, 'input');
   input.type = 'url';
-  input.value = offer.checkout_url ?? '';
-  input.placeholder = 'https://buy.stripe.com/...';
+  input.placeholder = 'https://';
   input.autocomplete = 'off';
   input.spellcheck = false;
   input.setAttribute(SELLER_OFFER_CHECKOUT_INPUT_ATTR, '');
-  wrap.appendChild(input);
-  appendFieldHelp(doc, wrap, 'A full link that starts with https://.');
+  editor.bind(input);
+  const comparison = append(doc, section, 'div', 'offer-comparison');
+  const warning = appendText(doc, comparison, 'strong', 'This offer changed. Choose which link to keep.');
+  warning.setAttribute('role', 'alert');
+  appendText(doc, comparison, 'p', saved ? `Saved link: ${saved}` : 'No link saved.');
+  const choices = append(doc, comparison, 'div', 'seller-offer-actions');
+  const resolve = (useSaved: boolean): void => {
+    editor.resolve(useSaved);
+    update();
+    input.focus?.();
+  };
+  const keep = appendButton(doc, choices, 'Keep my draft', () => resolve(false));
+  const reset = appendButton(doc, choices, saved ? 'Use saved link' : 'Clear draft', () => resolve(true));
+  editor.bindChoices(keep, reset);
 
   const actions = append(doc, section, 'div', 'seller-offer-actions');
-  let pending = false;
-  const buttons: HTMLButtonElement[] = [];
-  const fail = (text: string): void => {
-    status.setAttribute('role', 'alert');
-    status.setAttribute('data-kind', 'error');
-    status.textContent = text;
+  const submit = (link: string | null): void => {
+    void editor.submit({ kind: 'link', link }, status, () => run({
+      offer_id: offer.offer_id, expected_updated_at: offer.updated_at, checkout_url: link,
+    }));
   };
-  const run = (checkout_url: string | null): void => {
-    if (pending) return;
-    // The server applies the full check. This one only catches a blank or partial
-    // paste before it costs a round trip.
-    if (checkout_url !== null && !/^https:\/\/\S+$/i.test(checkout_url)) {
-      fail('Paste a full link that starts with https://.');
+  const save = editor.track(appendButton(doc, actions, 'Save link', () => {
+    if (save.disabled) return;
+    const value = input.value.trim();
+    const tooLong = value.length > RECEPTION_LINK_BUTTON_URL_MAX;
+    if (!isReceptionLinkButtonUrl(value)) {
+      status.setAttribute('role', 'alert');
+      status.setAttribute('data-kind', 'error');
+      status.textContent = tooLong
+        ? 'That link is too long. Use the short link your payment company gives you.'
+        : 'Paste a full payment link that starts with https://.';
+      input.focus?.();
       return;
     }
-    pending = true;
-    for (const button of buttons) button.disabled = true;
-    status.removeAttribute('role');
-    status.removeAttribute('data-kind');
-    status.textContent = checkout_url === null
-      ? 'Removing the checkout link.'
-      : 'Saving the checkout link.';
-    void Promise.resolve()
-      .then(() => runSetOfferCheckoutUrl({
-        offer_id: offer.offer_id,
-        expected_updated_at: offer.updated_at,
-        checkout_url,
-      }))
-      .then((response) => {
-        const projectedOffers = (response.overview.offers ?? []).filter(
-          (candidate) => candidate.offer_id === offer.offer_id,
-        );
-        if (
-          (response.result !== 'updated' && response.result !== 'unchanged')
-          || response.offer.offer_id !== offer.offer_id
-          || response.offer.checkout_url !== checkout_url
-          || projectedOffers.length !== 1
-          || projectedOffers[0]?.checkout_url !== checkout_url
-        ) {
-          throw new Error('Recued got an answer it did not expect.');
-        }
-        const removed = checkout_url === null;
-        applyResult(response, {
-          kind: 'success',
-          text: response.result === 'unchanged'
-            ? (removed ? 'This offer had no checkout link.' : 'The checkout link was already this one.')
-            : (removed ? 'Checkout link removed.' : 'Checkout link saved.'),
-        });
-      })
-      .catch((err) => {
-        fail(humanizeRpcError(err));
-      })
-      .finally(() => {
-        pending = false;
-        for (const button of buttons) button.disabled = false;
-      });
-  };
-  const save = appendButton(
-    doc,
-    actions,
-    'Save link',
-    () => run(input.value.trim()),
-    [[SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'save']],
-  );
+    submit(value);
+  }, [[SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'save']]));
   save.setAttribute('aria-label', `Save the checkout link for ${offer.display_name}`);
-  buttons.push(save);
-  if (offer.checkout_url !== null) {
-    const remove = appendButton(
-      doc,
-      actions,
-      'Remove link',
-      () => run(null),
-      [[SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove']],
-    );
+  if (saved) {
+    const remove = editor.track(appendButton(doc, actions, 'Remove link…', () => {
+      if (remove.disabled) return;
+      appendConfirmModal(doc, section, {
+        title: 'Remove checkout link?',
+        body: `${offerSummary(offer)}. Remove ${saved} from this offer? Public forms cannot open new orders without a link. Existing orders continue.`
+          + (editor.draft()?.value.trim() ? ' Your unsaved replacement will stay here.' : ''),
+        confirmLabel: 'Remove link', returnFocus: remove, onConfirm: () => submit(null),
+      });
+    }, [[SELLER_OFFER_CHECKOUT_ACTION_ATTR, 'remove']]));
     remove.setAttribute('aria-label', `Remove the checkout link for ${offer.display_name}`);
-    buttons.push(remove);
   }
+  appendText(doc, section, 'p', offer.pricing_kind === 'fixed'
+    ? `Check that your payment provider charges ${formatSellerOfferPrice(offer)}.`
+    : 'Check the price with your payment provider.', 'offer-hint');
+
+  function update(): void {
+    if (editor.pending) return;
+    showDraft();
+    editor.syncControls();
+    if (!editor.requiresRefresh && status.textContent) {
+      status.textContent = '';
+      status.removeAttribute('data-kind');
+      status.removeAttribute('role');
+    }
+  }
+  input.addEventListener('input', update);
+  function showDraft(): void {
+    comparison.hidden = !editor.draft();
+    warning.hidden = keep.hidden = !editor.conflict;
+  }
+  showDraft();
+  return status;
 };
 
 const renderAccessOffersIntro = (
@@ -2003,218 +1719,6 @@ const readinessSetupHash = (key: string): string | null => {
   return null;
 };
 
-/** D-196 consolidation — ONE Initialize / Synchronize form for every provider
- *  in `SELLER_PROVIDERS`. The provider select decides which readiness row
- *  gates the button and whether the store id (Lemon Squeezy) is asked for.
- *  Stripe keeps working against an older paired server: when the unified rpc
- *  is unknown there, the form falls back to the shipped Stripe-only rpc. */
-const renderProviderTierSynchronizeForm = (
-  doc: Document,
-  parent: HTMLElement,
-  overview: SellerOverview,
-  runSynchronize: SellerProviderTierSynchronizeCaller | undefined,
-  runSynchronizeStripe: SellerStripeSynchronizeCaller | undefined,
-  formMessage: SellerFormMessage | null,
-  applyResult: (refreshed: SellerOverview, message: SellerFormMessage) => void,
-  /** The provider a deep link chose (`#settings/seller/setup/providers/<provider>`). */
-  initialProvider: SellerProviderSource | null = null,
-): void => {
-  const readinessFor = (source: SellerProviderSource) =>
-    overview.readiness.find((item) => item.key === sellerProviderFor(source).readiness_key);
-  const section = append(doc, parent, 'section', 'seller-section');
-  section.setAttribute(SELLER_PROVIDER_TIER_SYNC_FORM_ATTR, '');
-  appendText(doc, section, 'h4', 'Packages from your payment provider');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Bring in the packages from whoever takes your payments: Stripe, Paddle or '
-      + 'Lemon Squeezy. New packages start with no '
-      + 'contract. Anything you have already given out stays as it is.',
-    'seller-section-copy',
-  );
-  const fields = append(doc, section, 'div', 'seller-settings-form-grid');
-  const providerWrap = append(doc, fields, 'label', 'seller-form-field');
-  appendText(doc, providerWrap, 'span', 'Provider');
-  const provider = doc.createElement('select');
-  provider.setAttribute(SELLER_PROVIDER_TIER_SYNC_FIELD_ATTR, 'provider');
-  for (const spec of SELLER_PROVIDERS) {
-    const option = doc.createElement('option');
-    option.value = spec.source;
-    option.textContent = spec.label;
-    if (initialProvider !== null && spec.source === initialProvider) option.selected = true;
-    provider.appendChild(option);
-  }
-  providerWrap.appendChild(provider);
-  if (initialProvider !== null) provider.value = initialProvider;
-  const appendSyncInput = (
-    label: string,
-    field: 'connection_name' | 'door_id' | 'store_id',
-    placeholder: string,
-    parent: HTMLElement = fields,
-    help?: string,
-  ): HTMLInputElement => {
-    const wrap = append(doc, parent, 'label', 'seller-form-field');
-    appendText(doc, wrap, 'span', label);
-    const input = doc.createElement('input');
-    input.type = 'text';
-    input.placeholder = placeholder;
-    input.setAttribute(SELLER_PROVIDER_TIER_SYNC_FIELD_ATTR, field);
-    wrap.appendChild(input);
-    if (help !== undefined) appendFieldHelp(doc, wrap, help);
-    return input;
-  };
-  const connectionName = appendSyncInput(
-    'Connection name',
-    'connection_name',
-    'You can leave this empty if you only have one connection for them',
-  );
-  const storeId = appendSyncInput(
-    'Lemon Squeezy store id',
-    'store_id',
-    'Your store number. Lemon Squeezy only',
-  );
-  const doorTypeWrap = append(doc, fields, 'label', 'seller-form-field');
-  appendText(doc, doorTypeWrap, 'span', 'Access type');
-  const doorType = doc.createElement('select');
-  doorType.setAttribute(SELLER_PROVIDER_TIER_SYNC_FIELD_ATTR, 'door_type');
-  for (const [value, label] of [
-    ['mcp', 'MCP tools'],
-    ['mcp_chat', 'MCP chat'],
-    ['llm_gateway', 'AI access through your own door'],
-  ] as const) {
-    const option = doc.createElement('option');
-    option.value = value;
-    option.textContent = label;
-    doorType.appendChild(option);
-  }
-  doorTypeWrap.appendChild(doorType);
-  const advanced = append(doc, section, 'details', 'seller-advanced-settings');
-  appendText(doc, advanced, 'summary', 'Advanced');
-  const doorId = appendSyncInput(CATEGORY_LABEL, 'door_id', '', advanced, CATEGORY_HELP);
-  doorId.value = SELLER_DEFAULT_DOOR_ID;
-
-  const footer = append(doc, section, 'div', 'seller-form-footer');
-  const status = append(doc, footer, 'div', 'seller-form-status');
-  status.setAttribute(SELLER_PROVIDER_TIER_SYNC_STATUS_ATTR, '');
-  const selectedProvider = (): SellerProviderSource =>
-    isSellerProviderSource(provider.value) ? provider.value : 'stripe';
-  const selectedReady = (): boolean => readinessFor(selectedProvider())?.state === 'ready';
-  /** A provider the paired server can seed at all: the unified rpc, or for
-   *  Stripe the shipped alias an older server still answers. */
-  const selectedServable = (): boolean =>
-    runSynchronize !== undefined
-    || (selectedProvider() === 'stripe' && runSynchronizeStripe !== undefined);
-  const showReadiness = (): void => {
-    if (formMessage !== null) return;
-    status.removeAttribute('role');
-    status.removeAttribute('data-kind');
-    const spec = sellerProviderFor(selectedProvider());
-    const readiness = readinessFor(spec.source);
-    status.textContent = !selectedServable()
-      ? `${spec.label} needs a newer server to bring things in.`
-      : readiness?.state === 'ready'
-        ? ''
-        : readiness?.detail ?? `${spec.label} cannot tell you whether they are ready.`;
-  };
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  } else {
-    showReadiness();
-  }
-
-  /** Run the seed, falling back to the shipped Stripe-only rpc when the
-   *  unified one is unknown to an older paired server. */
-  const run = async (
-    payload: SellerProviderTierSynchronizeRequest,
-  ): Promise<Omit<SellerProviderTierSynchronizeResponse, 'provider'>> => {
-    if (runSynchronize !== undefined) {
-      try {
-        return await runSynchronize(payload);
-      } catch (err) {
-        if (
-          payload.provider !== 'stripe'
-          || runSynchronizeStripe === undefined
-          || classifyRpcError(err).code !== 'unknown_method'
-        ) {
-          throw err;
-        }
-      }
-    }
-    if (payload.provider !== 'stripe' || runSynchronizeStripe === undefined) {
-      throw new Error(`${sellerProviderFor(payload.provider).label} needs a newer server to bring things in.`);
-    }
-    const { features_seen, ...legacy } = await runSynchronizeStripe({
-      ...(payload.connection_name !== undefined ? { connection_name: payload.connection_name } : {}),
-      door_id: payload.door_id,
-      door_type: payload.door_type,
-    });
-    return { ...legacy, records_seen: features_seen };
-  };
-
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Bring packages in',
-    () => {
-      if (pending || !selectedReady() || !selectedServable()) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      const chosen = selectedProvider();
-      const spec = sellerProviderFor(chosen);
-      const noun = spec.tier_identity === 'entitlement_feature' ? 'feature' : 'product';
-      status.textContent = `Synchronizing ${spec.label} ${noun}s.`;
-      const request = (): SellerProviderTierSynchronizeRequest => {
-        const connection_name = connectionName.value.trim();
-        return {
-          provider: chosen,
-          ...(connection_name.length > 0 ? { connection_name } : {}),
-          door_id: requiredFieldValue(doorId, CATEGORY_LABEL),
-          door_type: doorType.value as SellerProviderTierSynchronizeRequest['door_type'],
-          ...(spec.tier_seed_requires_store_id
-            ? { store_id: requiredFieldValue(storeId, 'Lemon Squeezy store id') }
-            : {}),
-        };
-      };
-      void Promise.resolve()
-        .then(request)
-        .then((payload) => run(payload))
-        .then((response) => {
-          applyResult(response.overview, {
-            kind: 'success',
-            text:
-              `Synchronized ${response.records_seen} ${spec.label} ${noun}${response.records_seen === 1 ? '' : 's'}: `
-              + `${response.created_tier_ids.length} created, `
-              + `${response.recreated_template_tier_ids.length} template${response.recreated_template_tier_ids.length === 1 ? '' : 's'} recreated, `
-              + `${response.reactivated_tier_ids.length} reactivated, `
-              + `${response.orphaned_tier_ids.length} orphaned.`,
-          });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = !selectedReady() || !selectedServable();
-        });
-    },
-    [[SELLER_PROVIDER_TIER_SYNC_SUBMIT_ATTR, '']],
-  );
-  submit.disabled = !selectedReady() || !selectedServable();
-  provider.addEventListener('change', () => {
-    formMessage = null;
-    showReadiness();
-    submit.disabled = pending || !selectedReady() || !selectedServable();
-  });
-};
-
 const renderSettings = (
   doc: Document,
   parent: HTMLElement,
@@ -2222,18 +1726,18 @@ const renderSettings = (
 ): void => {
   const section = append(doc, parent, 'section', 'seller-section');
   section.setAttribute(SELLER_SETTINGS_ATTR, '');
-  appendText(doc, section, 'h4', 'Your normal settings');
+  appendText(doc, section, 'h3', 'Saved defaults');
   const dl = append(doc, section, 'dl', 'seller-kv-grid');
   appendKeyValue(
     doc,
     dl,
-    'How long you give people',
+    'Grace period',
     `${overview.settings.default_grace_hours}h`,
   );
   appendKeyValue(
     doc,
     dl,
-    'Which mailbox sends',
+    'Sender for customer emails',
     formatOptional(overview.settings.sender_mail_instance_id),
   );
 };
@@ -2249,26 +1753,31 @@ const renderSettingsForm = (
     readonly error: string | null;
   },
   runUpdateSellerSettings: SellerSettingsUpdateCaller,
-  formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerSettingsUpdateResponse,
-    message: SellerFormMessage,
-  ) => void,
-): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
+  draft: DefaultsDraft | null,
+  refresh: HTMLButtonElement,
+  read: SellerOverviewCaller,
+  formMessage: string | null,
+  render: (overview: SellerOverview, draft: DefaultsDraft | null, message: string) => void,
+): ReturnType<typeof bindDefaultsEditor> => {
+  const section = append(doc, parent, 'section', 'seller-defaults');
+  section.setAttribute(SELLER_SETTINGS_ATTR, '');
   section.setAttribute(SELLER_SETTINGS_FORM_ATTR, '');
-  appendText(doc, section, 'h4', 'Change these');
+  const choices = append(doc, section, 'div', 'defaults-conflicts');
   const fields = append(doc, section, 'div', 'seller-settings-form-grid');
-  const defaultGrace = appendSettingsField(
-    doc,
-    fields,
-    'How long you give people hours',
-    'default_grace_hours',
-    {
-      type: 'number',
-      value: `${overview.settings.default_grace_hours}`,
-    },
-  );
+  const graceField = append(doc, fields, 'label', 'seller-form-field');
+  appendText(doc, graceField, 'span', 'Grace period (hours)');
+  const defaultGrace = append(doc, graceField, 'input');
+  defaultGrace.type = 'number';
+  defaultGrace.value = String(overview.settings.default_grace_hours);
+  defaultGrace.setAttribute(SELLER_SETTINGS_FORM_FIELD_ATTR, 'default_grace_hours');
+  defaultGrace.setAttribute('aria-label', 'Grace period (hours)');
+  defaultGrace.setAttribute('aria-describedby', 'seller-grace-guidance');
+  const graceHelp = appendText(doc, graceField, 'span',
+    'Extra time after a customer’s period ends.', 'seller-form-help');
+  graceHelp.id = 'seller-grace-guidance';
+  defaultGrace.min = '0';
+  defaultGrace.step = '1';
+  defaultGrace.inputMode = 'numeric';
   const senderMail = appendSettingsMailChooser(
     doc,
     fields,
@@ -2282,8 +1791,7 @@ const renderSettingsForm = (
     doc,
     advanced,
     'p',
-    'These are for advanced changes to how things run and what emails go out. '
-      + 'Leave them alone unless something you use needs particular values.',
+    'Each policy is a JSON object. Saving a blank policy clears its rules.',
     'seller-form-intro',
   );
   const advancedFields = append(
@@ -2306,74 +1814,30 @@ const renderSettingsForm = (
     'email_policy_json',
     overview.settings.email_policy_json,
   );
+  const summary = append(doc, section, 'div', 'defaults-summary');
+  summary.setAttribute('aria-live', 'polite');
   const footer = append(doc, section, 'div', 'seller-form-footer');
   const status = append(doc, footer, 'div', 'seller-form-status');
   status.setAttribute(SELLER_SETTINGS_FORM_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
-
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Save settings',
-    () => {
-      if (pending) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      status.textContent = 'Saving settings.';
-      const request = (): SellerSettingsUpdateRequest => {
-        const sender_mail_instance_id = senderMail.value.trim() || null;
-        if (sender_mail_instance_id !== null) {
-          if (mailInstances !== null) {
-            if (!mailInstances.some((instance) =>
-              instance.slug === sender_mail_instance_id)) {
-              throw new Error(
-                'That mailbox cannot send. Pick an account that can, or No sender.',
-              );
-            }
-          } else if (
-            sender_mail_instance_id
-            !== (overview.settings.sender_mail_instance_id?.trim() || null)
-          ) {
-            throw new Error(
-              'Recued cannot see your mailboxes right now. Keep the one you saved, or choose No sender.',
-            );
-          }
-        }
-        return {
-          default_grace_hours: parseRequiredWholeNumber(
-            defaultGrace,
-            'How long you give people hours',
-          ),
-          sender_mail_instance_id,
-          status_policy_json: parseJsonObjectTextarea(statusPolicy, 'Status policy'),
-          email_policy_json: parseJsonObjectTextarea(emailPolicy, 'Email policy'),
-        };
-      };
-      void Promise.resolve()
-        .then(request)
-        .then((payload) => runUpdateSellerSettings(payload))
-        .then((response) => {
-          applyResult(response, { kind: 'success', text: 'Settings saved.' });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = false;
-        });
+  status.setAttribute('role', 'status');
+  status.tabIndex = -1;
+  const save = append(doc, footer, 'button');
+  save.type = 'button';
+  save.setAttribute(SELLER_SETTINGS_FORM_SUBMIT_ATTR, '');
+  const editor = bindDefaultsEditor({
+    doc, overview, draft, refresh, save, advanced, summary, choices, status,
+    mailboxes: mailInstances, read, write: runUpdateSellerSettings, render,
+    controls: {
+      default_grace_hours: defaultGrace, sender_mail_instance_id: senderMail,
+      status_policy_json: statusPolicy, email_policy_json: emailPolicy,
     },
-    [[SELLER_SETTINGS_FORM_SUBMIT_ATTR, '']],
-  );
+  });
+  if (formMessage) {
+    status.textContent = formMessage;
+    if (!draft) status.setAttribute('data-kind', 'success');
+    status.focus?.();
+  }
+  return editor;
 };
 
 const renderLlmGateway = (
@@ -2494,231 +1958,248 @@ const renderLlmGatewayAckForm = (
   );
 };
 
-const renderTiers = (
-  doc: Document,
-  parent: HTMLElement,
-  tiers: readonly SellerTier[],
-  linkRows = false,
+const tierSource = (tier: SellerTier): string =>
+  tier.lifecycle_source === 'manual' ? 'Manual' : titleCase(tier.lifecycle_source);
+
+const tierTerm = (tier: SellerTier): string =>
+  tier.pass_duration_seconds === null ? 'No expiry' : `${formatDuration(tier.pass_duration_seconds)} pass`;
+
+const renderTierReference = (
+  doc: Document, parent: HTMLElement, tier: SellerTier, overview: SellerOverview,
 ): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
-  appendText(doc, section, 'h4', 'Packages');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Each package has a contract behind it. Change that contract under '
-      + 'Contracts, and new customers get the new one.',
-    'seller-section-copy',
-  );
-  appendTable<SellerTier>(doc, section, {
-    className: 'seller-table seller-tier-table',
-    empty: 'No packages yet.',
-    rows: tiers,
-    markRow: (tier, tr) => tr.setAttribute(SELLER_TIER_ROW_ATTR, tier.tier_id),
-    columns: [
-      {
-        label: 'Tier',
-        render: (tier, td) => {
-          const nameHost = linkRows ? doc.createElement('a') : td;
-          if (linkRows) {
-            const href = sellerDetailAddress('tiers', tier.tier_id).hash;
-            nameHost.setAttribute('href', href);
-            nameHost.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, tier.tier_id);
-            nameHost.setAttribute(
-              'aria-label',
-              `Preview tier ${tier.tier_id} (${tier.display_name}); press Enter to open`,
-            );
-            td.appendChild(nameHost);
-          }
-          appendText(doc, nameHost, 'strong', tier.display_name);
-          appendText(doc, td, 'div', tier.tier_id, 'seller-table-detail');
-        },
-      },
-      { label: 'Source', value: (tier) => titleCase(tier.lifecycle_source) },
-      { label: CATEGORY_LABEL, value: (tier) => tier.door_id },
-      { label: 'Entitlement', value: (tier) => tier.entitlement_key },
-      {
-        label: 'Template',
-        render: (tier, td) => {
-          appendContractLink(doc, td, tier.template_contract_id);
-        },
-      },
-      { label: 'Active', value: (tier) => formatBool(tier.active) },
-      {
-        label: 'Status updates',
-        value: (tier) => formatBool(tier.customer_status_enabled_default),
-      },
-      {
-        label: 'Pass',
-        value: (tier) => formatDuration(tier.pass_duration_seconds),
-      },
-      {
-        // D-250 § D — limits, not raw JSON, and "no limit" said out loud.
-        label: 'How much they may use',
-        value: (tier) => formatUsagePolicy(tier.usage_policy_json),
-      },
-    ],
+  const facts = append(doc, parent, 'details', 'tier-facts');
+  appendText(doc, facts, 'summary', 'Package details');
+  const dl = append(doc, facts, 'dl');
+  for (const [key, value] of [
+    ['Package ID', tier.tier_id], ['Category', tier.door_id],
+    ['Customers', formatPackageCustomers(overview, tier.tier_id)],
+    ['Status emails', formatBool(tier.customer_status_enabled_default)],
+  ] as const) {
+    appendText(doc, dl, 'dt', key);
+    appendText(doc, dl, 'dd', value);
+  }
+  appendText(doc, dl, 'dt', 'Contract');
+  appendContractLink(doc, append(doc, dl, 'dd'), tier.template_contract_id);
+};
+
+const renderTiers = (
+  doc: Document, parent: HTMLElement, tiers: readonly SellerTier[], overview: SellerOverview,
+): void => {
+  if (tiers.length === 0) {
+    appendText(doc, parent, 'p', 'No packages yet. Create a package or bring one in from a provider.', 'seller-empty');
+    return;
+  }
+  const list = append(doc, parent, 'div', 'tier-rows');
+  for (const tier of tiers) {
+    const row = append(doc, list, 'article', 'tier-row');
+    row.setAttribute(SELLER_TIER_ROW_ATTR, tier.tier_id);
+    const link = append(doc, row, 'a', 'tier-open');
+    link.setAttribute('href', sellerDetailAddress('tiers', tier.tier_id).hash);
+    link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, tier.tier_id);
+    link.setAttribute('aria-label', `Preview tier ${tier.tier_id} (${tier.display_name}); press Enter to open`);
+    appendText(doc, link, 'strong', tier.display_name, 'tier-name');
+    const badge = appendText(doc, link, 'span', tier.active ? 'Active' : 'Inactive', 'tier-state');
+    badge.setAttribute('data-active', String(tier.active));
+    appendText(doc, link, 'span', `${tierSource(tier)} · ${tier.entitlement_key} · ${tierTerm(tier)}`, 'tier-meta');
+    appendText(doc, link, 'span', formatUsagePolicy(tier.usage_policy_json), 'tier-allowance');
+    renderTierReference(doc, row, tier, overview);
+  }
+};
+
+const renderTierIdentity = (doc: Document, parent: HTMLElement, tier: SellerTier): void => {
+  const identity = append(doc, parent, 'div', 'tier-identity');
+  identity.setAttribute(SELLER_TIER_ROW_ATTR, tier.tier_id);
+  appendText(doc, identity, 'span', [
+    tierSource(tier), tier.entitlement_key, tierTerm(tier), tier.active ? 'Active' : 'Inactive',
+  ].join(' · '));
+};
+
+const tierMessage = (
+  doc: Document, parent: HTMLElement, attr: string, message: SellerFormMessage | null,
+): HTMLElement => {
+  const status = append(doc, parent, 'p', 'tier-message');
+  status.setAttribute(attr, '');
+  status.setAttribute('role', message?.kind === 'error' ? 'alert' : 'status');
+  status.tabIndex = -1;
+  if (message) {
+    status.textContent = message.text;
+    status.setAttribute('data-kind', message.kind);
+  }
+  return status;
+};
+
+const tierError = (status: HTMLElement, error: unknown): void => {
+  status.setAttribute('role', 'alert');
+  status.setAttribute('data-kind', 'error');
+  status.textContent = error instanceof SyntaxError
+    ? 'Check the usage policy JSON under Advanced.'
+    : humanizeRpcError(error);
+  status.focus?.();
+};
+
+const tierSaving = (status: HTMLElement, text: string): void => {
+  status.setAttribute('role', 'status');
+  status.removeAttribute('data-kind');
+  status.textContent = text;
+};
+
+const limitText = (p: SellerCustomerUsagePolicy): string => {
+  const period = p.period_limit === null ? 'no limit' : `${p.period_limit}/${p.period_granularity}`;
+  return p.rate_limit_per_minute === null ? period : `${period}, ${p.rate_limit_per_minute}/min`;
+};
+
+const readLimit = (input: HTMLInputElement, label: string): number | null => {
+  const value = input.value.trim();
+  if (value === '') return null;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new Error(`${label} must be a whole number, zero or more.`);
+  }
+  return Number(value);
+};
+
+/** Read the exact values used by the server, including older policy spellings.
+ * A save starts from the full record, never from a blank replacement object. */
+const renderLimitFields = (
+  doc: Document, parent: HTMLElement, editor: TierEditor,
+  original: SellerTier['usage_policy_json'],
+): (() => Record<string, unknown>) => {
+  const fields = append(doc, parent, 'div', 'tier-limits');
+  const changes: Array<(policy: Record<string, unknown>) => void> = [];
+  for (const kind of SELLER_USAGE_KINDS) {
+    const label = usageKindLabel(kind);
+    const group = append(doc, fields, 'fieldset', 'tier-limit-group');
+    appendText(doc, group, 'legend', label);
+    const parsed = resolveSellerCustomerUsagePolicy({ usage_policy_json: original }, kind);
+    if (!parsed.ok) {
+      appendText(doc, group, 'p', `Invalid limits. ${parsed.message}. Review the stored policy before saving.`, 'tier-invalid');
+      changes.push(() => { throw new Error(`Review the invalid ${label.toLowerCase()} policy first.`); });
+      continue;
+    }
+    const base = parsed.policy;
+    const grid = append(doc, group, 'div', 'tier-limit-fields');
+    const bind = (field: HTMLInputElement | HTMLSelectElement, name: string, title: string): void => {
+      const key = `${kind}.${name}`;
+      const wrap = append(doc, grid, 'label', 'seller-form-field');
+      appendText(doc, wrap, 'span', title);
+      field.setAttribute(SELLER_TIER_USAGE_FIELD_ATTR, key);
+      field.setAttribute('aria-label', `${label} ${title.toLowerCase()}`);
+      wrap.appendChild(field);
+      editor.bind(key, field);
+    };
+    const number = (name: string, title: string, value: number | null): HTMLInputElement => {
+      const input = doc.createElement('input');
+      // Keep incomplete text distinct from intentionally clearing a cap.
+      input.type = 'text';
+      input.inputMode = 'numeric';
+      input.placeholder = 'No limit';
+      input.value = value === null ? '' : String(value);
+      bind(input, name, title);
+      return input;
+    };
+    const amount = number('period_limit', 'Allowance', base.period_limit);
+    const period = doc.createElement('select');
+    appendOption(doc, period, 'month', 'Month');
+    appendOption(doc, period, 'day', 'Day');
+    period.value = base.period_granularity;
+    bind(period, 'period_granularity', 'Period');
+    const rate = number('rate_limit_per_minute', 'Per minute', base.rate_limit_per_minute);
+    const next = (): SellerCustomerUsagePolicy => ({
+      period_granularity: period.value === 'day' ? 'day' : 'month',
+      period_limit: readLimit(amount, `${label} allowance`),
+      rate_limit_per_minute: readLimit(rate, `${label} per minute`),
+    });
+    const note = append(doc, group, 'p', 'tier-delta');
+    note.setAttribute('aria-live', 'polite');
+    const describe = (): void => {
+      try {
+        const proposed = next();
+        note.textContent = limitText(base) === limitText(proposed) ? ''
+          : `${limitText(base)} → ${limitText(proposed)}`;
+      } catch (error) {
+        note.textContent = (error as Error).message;
+      }
+    };
+    for (const el of [amount, period, rate]) el.addEventListener('input', describe);
+    describe();
+    changes.push(policy => {
+      const proposed = next();
+      if (proposed.period_granularity !== base.period_granularity
+        || proposed.period_limit !== base.period_limit
+        || proposed.rate_limit_per_minute !== base.rate_limit_per_minute) {
+        setSellerUsageLimits(policy, kind, proposed);
+      }
+    });
+  }
+  appendText(doc, fields, 'p', 'Leave a limit blank for unlimited use. Zero allows no use.', 'tier-meta');
+  return () => {
+    const policy = { ...original };
+    for (const change of changes) change(policy);
+    return policy;
+  };
+};
+
+const validateTierPolicy = (policy: SellerTier['usage_policy_json']): void => {
+  for (const kind of SELLER_USAGE_KINDS) {
+    const parsed = resolveSellerCustomerUsagePolicy({ usage_policy_json: policy }, kind);
+    if (!parsed.ok) throw new Error(`Check the usage policy. ${parsed.message}.`);
+  }
+};
+
+const confirmTierChange = (
+  doc: Document, parent: HTMLElement, button: HTMLButtonElement, tier: SellerTier,
+  policy: SellerTier['usage_policy_json'], save: () => void,
+): void => {
+  const removals: string[] = [];
+  for (const kind of SELLER_USAGE_KINDS) {
+    const previous = resolveSellerCustomerUsagePolicy(tier, kind);
+    const next = resolveSellerCustomerUsagePolicy({ usage_policy_json: policy }, kind);
+    if (!previous.ok || !next.ok) continue;
+    const from = previous.policy;
+    const to = next.policy;
+    const label = usageKindLabel(kind).toLowerCase();
+    if (from.period_limit !== null && to.period_limit === null) {
+      removals.push(`${from.period_limit} ${label} per ${from.period_granularity}`);
+    }
+    if (from.rate_limit_per_minute !== null && to.rate_limit_per_minute === null) {
+      removals.push(`${from.rate_limit_per_minute} ${label} per minute`);
+    }
+  }
+  if (!removals.length) return save();
+  appendConfirmModal(doc, parent, {
+    title: 'Remove usage limits?',
+    body: `${tier.display_name} (${tier.entitlement_key}) will no longer enforce these limits. ${removals.join(', ')}.`,
+    confirmLabel: 'Remove limits and save', returnFocus: button, onConfirm: save,
   });
 };
 
-/** D-250 § D — set usage limits on ONE tier, whatever minted it.
- *
- *  ⛔ WHY IT IS NOT THE MANUAL-TIER FORM. That form posts `upsertManualTier`,
- *  which stamps `lifecycle_source: 'manual'`, and the store refuses when a
- *  stored tier's source differs — so it conflicts on every Stripe-synced tier.
- *  Those are exactly the tiers minted with an empty policy, i.e. unlimited, so
- *  the tiers that most needed a limit were the ones no form could reach.
- *
- *  ⛔ STRUCTURED FIELDS, NOT THE RAW JSON TEXTAREA the manual form uses. An
- *  absent kind is UNLIMITED, so a free-text policy makes the unsafe state the
- *  easiest thing to type — and the placeholder says "No limit" rather than
- *  leaving an empty box to interpret.
- *
- *  ⚠ Blank means no limit, deliberately and visibly: there is no way to express
- *  "unlimited" other than clearing the field, and the label says so. */
 const renderTierUsagePolicyForm = (
   doc: Document,
   parent: HTMLElement,
   tier: SellerTier,
+  editor: TierEditor,
   runSetTierUsagePolicy: SellerTierUsagePolicyCaller,
   formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerTierUsagePolicyResponse,
-    message: SellerFormMessage,
-  ) => void,
+  applyResult: (response: SellerTierUsagePolicyResponse, message: SellerFormMessage) => void,
 ): void => {
-  const section = append(
-    doc,
-    parent,
-    'details',
-    'seller-section seller-action-disclosure',
-  );
-  // This form is the whole screen behind its own address (2026-09-03), so it
-  // opens expanded; a collapsed disclosure on a screen named for the form hid it.
-  section.open = true;
+  const section = append(doc, parent, 'section', 'tier-editor');
   section.setAttribute(SELLER_TIER_USAGE_FORM_ATTR, tier.tier_id);
-  appendText(doc, section, 'summary', 'How much they may use');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Leave a box empty for no limit. Recued checks before every use, and '
-      + 'turns a customer away once they have used up their share. What it cost '
-      + 'is written down either way, so even a package with no limit shows its spending.',
-    'seller-form-intro',
-  );
-
-  const inputs = new Map<string, HTMLInputElement>();
-  const fieldFor = (
-    host: HTMLElement,
-    kind: SellerUsageKind,
-    name: 'period_limit' | 'rate_limit_per_minute',
-    label: string,
-    value: unknown,
-  ): void => {
-    const wrap = append(doc, host, 'label', 'seller-form-field');
-    appendText(doc, wrap, 'span', label);
-    const input = doc.createElement('input');
-    input.type = 'number';
-    input.min = '0';
-    input.placeholder = 'No limit';
-    input.value = typeof value === 'number' ? String(value) : '';
-    input.setAttribute(SELLER_TIER_USAGE_FIELD_ATTR, `${kind}.${name}`);
-    wrap.appendChild(input);
-    inputs.set(`${kind}.${name}`, input);
-  };
-
-  const granularities = new Map<SellerUsageKind, HTMLSelectElement>();
-  for (const kind of SELLER_USAGE_KINDS) {
-    const raw = tier.usage_policy_json[kind];
-    const obj = raw !== null && typeof raw === 'object'
-      ? raw as Record<string, unknown>
-      : {};
-    const group = append(doc, section, 'div', 'seller-tier-form-grid');
-    appendText(
-      doc,
-      group,
-      'h4',
-      kind === 'chat_turn' ? 'Chat turns' : 'Tool calls',
-        );
-    fieldFor(group, kind, 'period_limit', 'How much they get', obj.period_limit);
-    const periodWrap = append(doc, group, 'label', 'seller-form-field');
-    appendText(doc, periodWrap, 'span', 'Period');
-    const period = doc.createElement('select');
-    for (const option of ['month', 'day']) {
-      const el = doc.createElement('option');
-      el.value = option;
-      el.textContent = option === 'month' ? 'Per month' : 'Per day';
-      if (obj.period_granularity === option) el.selected = true;
-      period.appendChild(el);
-    }
-    period.setAttribute(SELLER_TIER_USAGE_FIELD_ATTR, `${kind}.period_granularity`);
-    periodWrap.appendChild(period);
-    granularities.set(kind, period);
-    fieldFor(group, kind, 'rate_limit_per_minute', 'Most per minute', obj.rate_limit_per_minute);
-  }
-
+  const readPolicy = renderLimitFields(doc, section, editor, tier.usage_policy_json);
   const footer = append(doc, section, 'div', 'seller-form-footer');
-  const status = append(doc, footer, 'div', 'seller-form-status');
-  status.setAttribute(SELLER_TIER_USAGE_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
-
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Save limits',
-    () => {
-      if (pending) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      status.textContent = 'Saving limits.';
-      const build = (): SellerTierUsagePolicyRequest => {
-        const policy: Record<string, unknown> = {};
-        for (const kind of SELLER_USAGE_KINDS) {
-          const limit = inputs.get(`${kind}.period_limit`)?.value.trim() ?? '';
-          const rate = inputs.get(`${kind}.rate_limit_per_minute`)?.value.trim() ?? '';
-          // ⚠ BOTH BLANK ⇒ THE KIND IS OMITTED ENTIRELY, which is what
-          // "unlimited" IS on the server. Writing `{period_limit: null}` would
-          // mean the same thing but leave a shape implying someone configured
-          // it; omission keeps "never set" and "cleared" identical, because to
-          // the gate they are.
-          if (limit === '' && rate === '') continue;
-          const entry: Record<string, unknown> = {
-            period_granularity: granularities.get(kind)?.value === 'day'
-              ? 'day'
-              : 'month',
-          };
-          if (limit !== '') entry.period_limit = Number(limit);
-          if (rate !== '') entry.rate_limit_per_minute = Number(rate);
-          policy[kind] = entry;
-        }
-        return { tier_id: tier.tier_id, usage_policy_json: policy };
-      };
-      void Promise.resolve()
-        .then(build)
-        .then((payload) => runSetTierUsagePolicy(payload))
-        .then((response) => {
-          applyResult(response, { kind: 'success', text: 'How much they may use saved.' });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = false;
-        });
-    },
-    [[SELLER_TIER_USAGE_SUBMIT_ATTR, tier.tier_id]],
-  );
+  const status = tierMessage(doc, footer, SELLER_TIER_USAGE_STATUS_ATTR, formMessage);
+  const submit = appendButton(doc, footer, 'Save limits', () => {
+    try {
+      const usage_policy_json = readPolicy();
+      confirmTierChange(doc, section, submit, tier, usage_policy_json, () => {
+        void editor.submit(submit, () => {
+          tierSaving(status, 'Saving limits…');
+          return runSetTierUsagePolicy({ tier_id: tier.tier_id, usage_policy_json });
+        }, response => {
+          if (response.tier.tier_id !== tier.tier_id) throw new Error('Refresh to check which package was updated.');
+          applyResult(response, { kind: 'success', text: 'Usage limits saved.' });
+        }, error => tierError(status, error));
+      });
+    } catch (error) { tierError(status, error); }
+  }, [[SELLER_TIER_USAGE_SUBMIT_ATTR, tier.tier_id]]);
 };
 
 /** D-309 — the field helpers the re-apply form uses. */
@@ -2830,6 +2311,7 @@ const renderManualTierReapplyForm = (
   tier: SellerOverview['tiers'][number],
   /** Every customer of the package who is not closed: picking previews them all. */
   pickableCustomerIds: readonly string[],
+  editor: TierEditor,
   runReapplyManualTier: SellerManualTierReapplyCaller,
   formMessage: SellerFormMessage | null,
   applyResult: (
@@ -2837,26 +2319,10 @@ const renderManualTierReapplyForm = (
     message: SellerFormMessage,
   ) => void,
 ): void => {
-  const section = append(
-    doc,
-    parent,
-    'details',
-    'seller-section seller-action-disclosure',
-  );
-  // This form is the whole screen behind its own address (2026-09-03), so it
-  // opens expanded; a collapsed disclosure on a screen named for the form hid it.
-  section.open = true;
+  const section = append(doc, parent, 'section', 'tier-editor');
   section.setAttribute(SELLER_TIER_REAPPLY_FORM_ATTR, '');
-  appendText(doc, section, 'summary', 'Re-apply this package');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Give the people on this package what it gives now. Choose what to re-apply and who '
-      + 'gets it, then preview it: nothing changes until you press Re-apply. Closed customers '
-      + 'are always left alone.',
-    'seller-form-intro',
-  );
+  appendText(doc, section, 'p',
+    'Preview who will be affected before applying changes. Closed customers are left alone.', 'tier-meta');
   const fields = append(doc, section, 'div', 'seller-tier-bulk-adjust-grid');
   const who = appendReapplySelect(doc, fields, 'Who', 'who', REAPPLY_WHO_OPTIONS);
   // Each choice with its consequence right under it, not one flowing row.
@@ -2878,6 +2344,10 @@ const renderManualTierReapplyForm = (
   );
   appendText(doc, lengthOption, 'p', lengthHint(tier), 'seller-table-detail');
 
+  editor.bind('who', who);
+  editor.bind('permissions', permissions);
+  editor.bind('length', length);
+  const previewHost = append(doc, section, 'div', 'seller-reapply-preview');
   const footer = append(doc, section, 'div', 'seller-form-footer');
   const status = append(doc, footer, 'div', 'seller-form-status');
   status.setAttribute(SELLER_TIER_REAPPLY_STATUS_ATTR, '');
@@ -2886,7 +2356,10 @@ const renderManualTierReapplyForm = (
     status.setAttribute('data-kind', formMessage.kind);
     if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
   }
-  const previewHost = append(doc, section, 'div', 'seller-reapply-preview');
+  status.setAttribute('aria-live', 'polite');
+  if (who.value === 'picked' && !formMessage) {
+    status.textContent = 'Preview again to choose customers from the latest list.';
+  }
 
   const say = (text: string, kind?: 'success' | 'error'): void => {
     status.removeAttribute('role');
@@ -2907,7 +2380,7 @@ const renderManualTierReapplyForm = (
   let pending = false;
 
   const preview = appendButton(doc, footer, 'Preview', () => {
-    if (pending) return;
+    if (pending || editor.pending) return;
     const current = choices();
     if (!current.apply.permissions && !current.apply.length) {
       say('Choose its permissions, its length, or both.', 'error');
@@ -2948,7 +2421,7 @@ const renderManualTierReapplyForm = (
   }, [[SELLER_TIER_REAPPLY_PREVIEW_ATTR, '']]);
 
   const submit = appendButton(doc, footer, 'Re-apply', () => {
-    if (pending) return;
+    if (pending || editor.pending) return;
     if (previewedKey === null || previewedKey !== choicesKey()) {
       say('Preview it first, so you can see what changes.', 'error');
       return;
@@ -2960,17 +2433,16 @@ const renderManualTierReapplyForm = (
       return;
     }
     pending = true;
-    submit.disabled = true;
     say('Re-applying…');
-    void Promise.resolve()
-      .then(() => runReapplyManualTier({
+    preview.disabled = true;
+    for (const box of picks) box.disabled = true;
+    void editor.submit(submit, () => runReapplyManualTier({
         tier_id: current.tier_id,
         apply: current.apply,
         who: current.who,
         ...(current.who === 'picked' ? { customer_ids: picked } : {}),
         preview: false,
-      }))
-      .then((response) => {
+      }), response => {
         pending = false;
         const done = response.customers.filter((row) => row.included).length;
         const left = response.customers.length - done;
@@ -2978,11 +2450,11 @@ const renderManualTierReapplyForm = (
           kind: 'success',
           text: `Done. ${done} re-applied, ${left} left alone.`,
         });
-      })
-      .catch((err) => {
+      }, err => {
         pending = false;
+        preview.disabled = false;
+        for (const box of picks) box.disabled = false;
         say(reapplyErrorCopy(err), 'error');
-        submit.disabled = false;
       });
   }, [[SELLER_TIER_REAPPLY_SUBMIT_ATTR, '']]);
   submit.disabled = true;
@@ -3000,54 +2472,37 @@ const renderManualTierReapplyForm = (
     clearChildren(previewHost);
     picks = [];
     included = rows.filter((row) => row.included).length;
-    appendTable(doc, previewHost, {
-      className: 'seller-table seller-reapply-table',
-      empty: 'Nobody is on this package yet.',
-      rows,
-      markRow: (row, tr) => tr.setAttribute(SELLER_TIER_REAPPLY_ROW_ATTR, row.customer_id),
-      columns: [
-        ...(picking
-          ? [{
-            // No header text: the column is one box wide, and each box is named.
-            label: '',
-            render: (row: SellerManualTierReapplyCustomer, td: HTMLElement) => {
-              if (!row.included) return;
-              const box = doc.createElement('input');
-              box.type = 'checkbox';
-              box.checked = false;
-              box.value = row.customer_id;
-              box.setAttribute(SELLER_TIER_REAPPLY_PICK_ATTR, row.customer_id);
-              withAccessibleName(box, `Re-apply to ${row.label}`);
-              box.addEventListener('change', () =>
-                setSubmitLabel(picks.filter((b) => b.checked).length));
-              picks.push(box);
-              td.appendChild(box);
-            },
-          }]
-          : []),
-        { label: 'Customer', value: (row: SellerManualTierReapplyCustomer) => row.label },
-        // Not "Ends now": beside rows whose access ends now, it read as that.
-        { label: 'Current end', value: (row: SellerManualTierReapplyCustomer) => formatEndDate(row.end_before) },
-        {
-          label: 'After re-applying',
-          value: (row: SellerManualTierReapplyCustomer) => formatEndAfter(row, answer),
-        },
-        { label: 'Changed by hand', value: formatChangedByHand },
-        {
-          label: 'What happens',
-          value: (row: SellerManualTierReapplyCustomer) =>
-            row.skipped === 'closed'
-              ? 'Closed, left alone'
-              : row.skipped === 'lapsed'
-                ? 'Access already ended, left alone'
-                : row.skipped === 'changed_by_hand'
-                  ? 'Changed by hand, left alone'
-                  : picking
-                    ? 'Re-applied if ticked'
-                    : 'Re-applied',
-        },
-      ],
-    });
+    if (!rows.length) appendText(doc, previewHost, 'p', 'Nobody is on this package yet.', 'seller-empty');
+    for (const row of rows) {
+      const card = append(doc, previewHost, 'article', 'tier-review');
+      card.setAttribute(SELLER_TIER_REAPPLY_ROW_ATTR, row.customer_id);
+      if (picking && row.included) {
+        const label = append(doc, card, 'label', 'seller-form-check');
+        const box = append(doc, label, 'input');
+        box.type = 'checkbox';
+        box.value = row.customer_id;
+        box.setAttribute(SELLER_TIER_REAPPLY_PICK_ATTR, row.customer_id);
+        withAccessibleName(box, `Re-apply to ${row.label}`);
+        box.addEventListener('change', () => setSubmitLabel(picks.filter(b => b.checked).length));
+        appendText(doc, label, 'strong', row.label);
+        picks.push(box);
+      } else {
+        appendText(doc, card, 'strong', row.label);
+      }
+      const facts = append(doc, card, 'dl');
+      for (const [key, value] of [
+        ['Current end', formatEndDate(row.end_before)],
+        ['After re-applying', formatEndAfter(row, answer)],
+        ['Changed by hand', formatChangedByHand(row)],
+      ] as const) {
+        appendText(doc, facts, 'dt', key);
+        appendText(doc, facts, 'dd', value);
+      }
+      appendText(doc, card, 'span', row.skipped === 'closed' ? 'Closed, left alone'
+        : row.skipped === 'lapsed' ? 'Access already ended, left alone'
+        : row.skipped === 'changed_by_hand' ? 'Changed by hand, left alone'
+        : picking ? 'Re-applied if ticked' : 'Will be re-applied', 'tier-meta');
+    }
     if (picking) {
       setSubmitLabel(0);
       say('Tick the ones to re-apply.');
@@ -3074,6 +2529,8 @@ const renderManualTierReapplyForm = (
 const renderCreatePassTierForm = (
   doc: Document,
   parent: HTMLElement,
+  editor: TierEditor,
+  tiers: readonly SellerTier[],
   runCreatePassTier: SellerCreatePassTierCaller,
   formMessage: SellerFormMessage | null,
   createdTemplateContractId: string | null,
@@ -3082,27 +2539,10 @@ const renderCreatePassTierForm = (
     message: SellerFormMessage,
   ) => void,
 ): void => {
-  const section = append(
-    doc,
-    parent,
-    'details',
-    'seller-section seller-action-disclosure',
-  );
-  // This form is the whole screen behind its own address (2026-09-03), so it
-  // opens expanded; a collapsed disclosure on a screen named for the form hid it.
-  section.open = true;
+  const section = append(doc, parent, 'section', 'tier-editor');
   section.setAttribute(SELLER_PASS_TIER_FORM_ATTR, '');
-  appendText(doc, section, 'summary', 'Make a timed pass');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Makes an empty contract for the kind of access you pick, and ties a new pass '
-      + 'to it in one go. Set three things: how long it lasts, how many '
-      + 'AI turns it allows, and how many tool uses. Once it is '
-      + 'made, open the contract under Contracts to say which tools and which things '
-      + 'the pass allows.',
-  ).className = 'seller-form-intro';
+  appendText(doc, section, 'p',
+    'Create a pass with an empty contract. Open the contract afterwards to choose what it allows.', 'tier-meta');
   const fields = append(doc, section, 'div', 'seller-tier-form-grid');
   const appendPassField = (
     label: string,
@@ -3134,14 +2574,17 @@ const renderCreatePassTierForm = (
     option.textContent = label;
     doorType.appendChild(option);
   }
+  doorType.value = 'mcp';
   doorTypeWrap.appendChild(doorType);
   const entitlementKey = appendPassField('The package’s key', 'entitlement_key');
   const displayName = appendPassField('Display name', 'display_name');
   const passDuration = appendPassField(
-    'How long the pass lasts, in seconds',
+    'Pass duration in seconds',
     'pass_duration_seconds',
-    'number',
   );
+  passDuration.inputMode = 'numeric';
+  passDuration.placeholder = 'No expiry';
+  const readPolicy = newPackageLimits(doc, section, editor);
   const advanced = append(doc, section, 'details', 'seller-advanced-settings');
   appendText(doc, advanced, 'summary', 'Advanced');
   const doorId = appendPassField(CATEGORY_LABEL, 'door_id', 'text', advanced, CATEGORY_HELP);
@@ -3159,402 +2602,379 @@ const renderCreatePassTierForm = (
   usagePolicy.setAttribute(SELLER_PASS_TIER_FORM_FIELD_ATTR, 'usage_policy_json');
   usagePolicyWrap.appendChild(usagePolicy);
 
-  const footer = append(doc, section, 'div', 'seller-form-footer');
-  const status = append(doc, footer, 'div', 'seller-form-status');
-  status.setAttribute(SELLER_PASS_TIER_FORM_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
+  for (const [name, field] of Object.entries({ doorType, entitlementKey, displayName, passDuration, doorId, usagePolicy })) {
+    editor.bind(name, field);
   }
+  const conflict = tierFormConflict(doc, section, tiers, entitlementKey, doorId);
+  const footer = append(doc, section, 'div', 'seller-form-footer');
+  const status = tierMessage(doc, footer, SELLER_PASS_TIER_FORM_STATUS_ATTR, formMessage);
   if (createdTemplateContractId !== null) {
     const hint = append(doc, footer, 'div', 'seller-form-hint');
-    appendText(doc, hint, 'span', 'Say what it allows: ');
+    appendText(doc, hint, 'span', 'Choose what the pass allows in ');
     appendContractLink(doc, hint, createdTemplateContractId);
   }
-
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Make the pass',
-    () => {
-      if (pending) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      status.textContent = 'Making it…';
-      const request = (): SellerCreatePassTierRequest => ({
+  const submit = appendButton(doc, footer, 'Create pass', () => {
+    if (conflict()) return;
+    void editor.submit(submit, () => {
+      const request: SellerCreatePassTierRequest = {
         door_id: requiredFieldValue(doorId, CATEGORY_LABEL),
         door_type: doorType.value as SellerCreatePassTierRequest['door_type'],
-        entitlement_key: requiredFieldValue(entitlementKey, 'The package’s key'),
+        entitlement_key: requiredFieldValue(entitlementKey, 'Package key'),
         display_name: requiredFieldValue(displayName, 'Display name'),
-        pass_duration_seconds: parseOptionalWholeSeconds(passDuration),
-        usage_policy_json: parseUsagePolicy(usagePolicy),
-      });
-      void Promise.resolve()
-        .then(request)
-        .then((payload) => runCreatePassTier(payload))
-        .then((response) => {
-          applyResult(response, {
-            kind: 'success',
-            text:
-              `Pass tier "${response.tier.display_name}" created. `
-              + 'Open its template in Contracts to author the pass allows.',
-          });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = false;
-        });
-    },
-    [[SELLER_PASS_TIER_FORM_SUBMIT_ATTR, '']],
-  );
+        pass_duration_seconds: readLimit(passDuration, 'Pass duration'),
+        usage_policy_json: readPolicy(usagePolicy),
+      };
+      tierSaving(status, 'Creating pass…');
+      return runCreatePassTier(request);
+    }, response => {
+      applyResult(response, { kind: 'success', text: `Created ${response.tier.display_name}.` });
+    }, err => tierError(status, err));
+  }, [[SELLER_PASS_TIER_FORM_SUBMIT_ATTR, '']]);
+};
+
+/** The default authoring path needs no JSON. Preserve the advanced input for
+ * custom policies, but never silently choose between two different edits. */
+const newPackageLimits = (doc: Document, parent: HTMLElement, editor: TierEditor) => {
+  const details = append(doc, parent, 'details', 'tier-options');
+  appendText(doc, details, 'summary', 'Usage limits');
+  const readFields = renderLimitFields(doc, details, editor, {});
+  return (raw: HTMLTextAreaElement): Record<string, unknown> => {
+    const fields = readFields();
+    const advanced = parseUsagePolicy(raw);
+    if (Object.keys(advanced).length && Object.keys(fields).length) {
+      throw new Error('Choose either Usage limits or the policy JSON under Advanced. Clear the other before saving.');
+    }
+    validateTierPolicy(advanced);
+    return Object.keys(fields).length ? fields : { ...advanced };
+  };
+};
+
+const tierFormConflict = (
+  doc: Document, parent: HTMLElement, tiers: readonly SellerTier[],
+  key: HTMLInputElement, category: HTMLInputElement, id?: HTMLInputElement,
+): (() => boolean) => {
+  const notice = append(doc, parent, 'div', 'tier-conflict');
+  notice.setAttribute('role', 'alert');
+  notice.tabIndex = -1;
+  const check = (): boolean => {
+    const byId = tiers.find(t => t.tier_id === id?.value.trim());
+    const byKey = tiers.find(t => t.lifecycle_source === 'manual'
+      && t.door_id === category.value.trim() && t.entitlement_key === key.value.trim());
+    clearChildren(notice);
+    for (const tier of new Set([byId, byKey])) {
+      if (!tier) continue;
+      const reason = byId === tier ? 'This ID is already in use.' : 'This category already has a package with that key.';
+      appendText(doc, notice, 'span', reason);
+      const link = append(doc, notice, 'a');
+      link.textContent = `Open ${tier.display_name} (${tier.tier_id})`;
+      link.setAttribute('href', sellerDetailAddress('tiers', tier.tier_id).hash);
+    }
+    return !!(byId || byKey);
+  };
+  for (const field of [id, key, category]) field?.addEventListener('input', check);
+  check();
+  return () => {
+    if (!check()) return false;
+    notice.focus?.();
+    return true;
+  };
 };
 
 const renderManualTierForm = (
-  doc: Document,
-  parent: HTMLElement,
-  tiers: readonly SellerTier[],
+  doc: Document, parent: HTMLElement, overview: SellerOverview, editor: TierEditor,
   runUpsertManualTier: SellerManualTierUpsertCaller,
   formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerManualTierUpsertResponse,
-    message: SellerFormMessage,
-  ) => void,
-  initialTierId?: string,
+  applyResult: (response: SellerManualTierUpsertResponse, message: SellerFormMessage) => void,
+  tier?: SellerTier,
 ): void => {
-  const section = append(
-    doc,
-    parent,
-    'details',
-    'seller-section seller-action-disclosure',
-  );
-  // This form is the whole screen behind its own address (2026-09-03), so it
-  // opens expanded; a collapsed disclosure on a screen named for the form hid it.
-  section.open = true;
+  const section = append(doc, parent, 'section', 'tier-editor');
   section.setAttribute(SELLER_TIER_FORM_ATTR, '');
-  appendText(doc, section, 'summary', 'About this package');
-  appendText(
-    doc,
-    section,
-    'p',
-    initialTierId === undefined
-      ? 'Pick an id for a new package that will never change, or type an existing '
-        + 'one to open it. You cannot change the kind or the key afterwards.'
-      : 'Once a package exists you cannot change what kind it is, or its key. You can change the name, template, '
-        + 'how long it lasts, the limits, or the status. Then save.',
-    'seller-form-intro',
-  );
   const fields = append(doc, section, 'div', 'seller-tier-form-grid');
-  const tierId = appendField(doc, fields, 'Package id', 'tier_id');
-  const entitlementKey = appendField(
-    doc,
-    fields,
-    'The package’s key',
-    'entitlement_key',
-  );
-  const displayName = appendField(doc, fields, 'Display name', 'display_name');
-  const templateContractId = appendField(
-    doc,
-    fields,
-    'The contract behind it',
-    'template_contract_id',
-  );
-  const passDuration = appendField(
-    doc,
-    fields,
-    'How long the pass lasts, in seconds',
-    'pass_duration_seconds',
-    { type: 'number' },
-  );
+  const displayName = appendField(doc, fields, 'Display name', 'display_name', { value: tier?.display_name ?? '' });
+  const tierId = appendField(doc, fields, 'Package ID', 'tier_id', { value: tier?.tier_id ?? '' });
+  const key = appendField(doc, fields, 'Package key', 'entitlement_key', { value: tier?.entitlement_key ?? '' });
+  const contract = appendField(doc, fields, 'Contract template ID', 'template_contract_id', {
+    value: tier?.template_contract_id ?? '',
+  });
+  const duration = appendField(doc, fields, 'Pass duration in seconds', 'pass_duration_seconds', {
+    value: String(tier?.pass_duration_seconds ?? ''),
+  });
+  duration.inputMode = 'numeric';
+  duration.placeholder = 'No expiry';
+  const checks = append(doc, section, 'div', 'seller-form-checks');
+  const active = appendCheckboxField(doc, checks, 'Active', 'active', tier?.active ?? true);
+  const notify = appendCheckboxField(doc, checks, 'Send status updates', 'customer_status_enabled_default',
+    tier?.customer_status_enabled_default ?? false);
+  const newLimits = tier ? null : newPackageLimits(doc, section, editor);
+  if (tier) {
+    const link = append(doc, section, 'a', 'tier-limit-link');
+    link.setAttribute('href', sellerDetailAddress('tiers', tier.tier_id).hash);
+    link.textContent = 'Review usage limits';
+  }
   const advanced = append(doc, section, 'details', 'seller-advanced-settings');
   appendText(doc, advanced, 'summary', 'Advanced');
-  const doorId = appendField(doc, advanced, CATEGORY_LABEL, 'door_id', {
-    value: SELLER_DEFAULT_DOOR_ID,
-    help: CATEGORY_HELP,
+  const door = appendField(doc, advanced, CATEGORY_LABEL, 'door_id', {
+    value: tier?.door_id ?? SELLER_DEFAULT_DOOR_ID, help: CATEGORY_HELP,
   });
-  const usagePolicy = appendJsonField(
-    doc,
-    advanced,
-    'Usage policy JSON',
-    'usage_policy_json',
-  );
-  const checks = append(doc, section, 'div', 'seller-form-checks');
-  const customerStatusEnabled = appendCheckboxField(
-    doc,
-    checks,
-    'Tell customers when things change',
-    'customer_status_enabled_default',
-    false,
-  );
-  const active = appendCheckboxField(doc, checks, 'Active', 'active', true);
-  const populateExistingTier = (): void => {
-    const existing = tiers.find((tier) =>
-      tier.lifecycle_source === 'manual'
-      && tier.tier_id === tierId.value.trim());
-    if (existing === undefined) {
-      doorId.disabled = false;
-      entitlementKey.disabled = false;
-      return;
-    }
-    doorId.value = existing.door_id;
-    doorId.disabled = true;
-    entitlementKey.value = existing.entitlement_key;
-    entitlementKey.disabled = true;
-    displayName.value = existing.display_name;
-    templateContractId.value = existing.template_contract_id;
-    passDuration.value = existing.pass_duration_seconds === null
-      ? ''
-      : String(existing.pass_duration_seconds);
-    usagePolicy.value = JSON.stringify(existing.usage_policy_json, null, 2);
-    customerStatusEnabled.checked = existing.customer_status_enabled_default;
-    active.checked = existing.active;
-  };
-  tierId.addEventListener('input', populateExistingTier);
-  tierId.addEventListener('change', populateExistingTier);
-  if (initialTierId !== undefined) {
-    tierId.value = initialTierId;
-    populateExistingTier();
+  const raw = appendJsonField(doc, advanced, 'Usage policy JSON', 'usage_policy_json');
+  const original = JSON.stringify(tier?.usage_policy_json ?? {}, null, 2);
+  raw.value = original;
+  if (tier) tierId.disabled = key.disabled = door.disabled = true;
+  for (const [name, field] of Object.entries({ displayName, tierId, key, contract, duration, active, notify, door, raw })) {
+    if (!field.disabled) editor.bind(name, field);
   }
+  const conflict = tier ? null : tierFormConflict(doc, section, overview.tiers, key, door, tierId);
   const footer = append(doc, section, 'div', 'seller-form-footer');
-  const status = append(doc, footer, 'div', 'seller-form-status');
-  status.setAttribute(SELLER_TIER_FORM_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Save the package',
-    () => {
-      if (pending) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      status.textContent = 'Saving…';
-      const request = (): SellerManualTierUpsertRequest => ({
-        tier_id: requiredFieldValue(tierId, 'Package id'),
-        door_id: requiredFieldValue(doorId, CATEGORY_LABEL),
-        entitlement_key: requiredFieldValue(entitlementKey, 'The package’s key'),
+  const status = tierMessage(doc, footer, SELLER_TIER_FORM_STATUS_ATTR, formMessage);
+  const submit = appendButton(doc, footer, tier ? 'Save changes' : 'Create package', () => {
+    if (!overview.supports_manual_tier_intent || conflict?.()) return;
+    try {
+      const policy = newLimits ? newLimits(raw) : raw.value === original ? undefined : parseUsagePolicy(raw);
+      if (policy) validateTierPolicy(policy);
+      const request: SellerManualTierUpsertRequest = {
+        intent: tier ? 'edit' : 'create',
+        tier_id: tier?.tier_id ?? requiredFieldValue(tierId, 'Package ID'),
+        door_id: tier?.door_id ?? requiredFieldValue(door, CATEGORY_LABEL),
+        entitlement_key: tier?.entitlement_key ?? requiredFieldValue(key, 'Package key'),
         display_name: requiredFieldValue(displayName, 'Display name'),
-        template_contract_id: requiredFieldValue(
-          templateContractId,
-          'The contract behind it',
-        ),
-        usage_policy_json: parseUsagePolicy(usagePolicy),
-        pass_duration_seconds: parseOptionalWholeSeconds(passDuration),
-        customer_status_enabled_default: customerStatusEnabled.checked,
+        template_contract_id: requiredFieldValue(contract, 'Contract template ID'),
+        ...(policy ? { usage_policy_json: policy } : {}),
+        pass_duration_seconds: readLimit(duration, 'Pass duration'),
+        customer_status_enabled_default: notify.checked,
         active: active.checked,
-      });
-      void Promise.resolve()
-        .then(request)
-        .then((payload) => runUpsertManualTier(payload))
-        .then((response) => {
-          applyResult(response, { kind: 'success', text: 'Saved.' });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = false;
-        });
-    },
-    [[SELLER_TIER_FORM_SUBMIT_ATTR, '']],
-  );
+      };
+      const save = (): void => {
+        void editor.submit(submit, () => {
+          tierSaving(status, tier ? 'Saving changes…' : 'Creating package…');
+          return runUpsertManualTier(request);
+        }, response => {
+          const actual = response.tier;
+          if (actual.tier_id !== request.tier_id || actual.lifecycle_source !== 'manual'
+            || actual.entitlement_key !== request.entitlement_key || actual.door_id !== request.door_id
+            || !response.overview.tiers.some(t => t.tier_id === actual.tier_id)) {
+            throw new Error('The server returned a different package. Refresh and check the package list.');
+          }
+          applyResult(response, { kind: 'success', text: tier ? 'Changes saved.' : `Created ${actual.display_name}.` });
+        }, err => tierError(status, err));
+      };
+      if (tier && policy) confirmTierChange(doc, section, submit, tier, policy, save);
+      else save();
+    } catch (err) { tierError(status, err); }
+  }, [[SELLER_TIER_FORM_SUBMIT_ATTR, '']]);
+  if (!overview.supports_manual_tier_intent) {
+    submit.disabled = true;
+    appendText(doc, section, 'p', 'Update your server to create or edit manual packages safely.', 'tier-invalid');
+  }
 };
+
+// datetime-local names the owner's wall clock. The RPC expects epoch
+// milliseconds. Reject incomplete values and times skipped by a DST change.
+const customerEndTime = (input: HTMLInputElement): number | undefined => {
+  if (input.validity?.badInput) throw new Error('Check the end date and time.');
+  if (!input.value) return undefined;
+  const date = new Date(input.value);
+  const wallTime = input.value.split('T')[1];
+  if (!Number.isFinite(date.getTime()) || date.getTime() < 0 || !wallTime
+    || date.getHours() !== Number(wallTime.split(':')[0]) || date.getMinutes() !== Number(wallTime.split(':')[1])) {
+    throw new Error('Choose a valid local date and time.');
+  }
+  return date.getTime();
+};
+
+interface CustomerDraft {
+  tierId: string;
+  tierDoor: string;
+  tierKey: string;
+  duration: number | null;
+  source: string;
+  email: string;
+  send: boolean;
+  end: string;
+  status: string;
+  door: string;
+  key: string;
+  advanced: boolean;
+}
+
+/** Rendered buttons have a shorter lifetime than the RPC. Even a queued
+ *  event on a detached button must go through the current page's gate. */
+interface CustomerAction {
+  begin(): boolean;
+  finish(): void;
+}
 
 const renderManualCustomerForm = (
   doc: Document,
   parent: HTMLElement,
-  tiers: readonly SellerTier[],
-  claimEmailReady: boolean,
+  overview: SellerOverview,
   runIssueManualCustomer: SellerManualCustomerIssueCaller,
-  formMessage: SellerFormMessage | null,
-  applyResult: (
-    response: SellerManualCustomerIssueResponse,
-    message: SellerFormMessage,
-  ) => void,
-): void => {
-  const manualTiers = tiers.filter((tier) =>
-    tier.lifecycle_source === 'manual' && tier.active);
-  const defaultTier = manualTiers[0];
-  if (defaultTier === undefined) return;
-
-  const section = append(
-    doc,
-    parent,
-    'details',
-    'seller-section seller-action-disclosure',
-  );
-  // This form is the whole screen behind its own address (2026-09-03), so it
-  // opens expanded; a collapsed disclosure on a screen named for the form hid it.
-  section.open = true;
+  draft: CustomerDraft | null,
+  action: CustomerAction,
+  applyResult: (response: SellerManualCustomerIssueResponse) => void,
+): () => CustomerDraft | null => {
+  const manualTiers = overview.tiers.filter(t => t.lifecycle_source === 'manual' && t.active);
+  const first = manualTiers[0];
+  const mailReady = overview.readiness.some(item => item.key === 'mail_sender' && item.state === 'ready');
+  if (!first && !draft) {
+    const empty = append(doc, parent, 'section', 'seller-section');
+    appendText(doc, empty, 'h4', 'Set up a package first');
+    appendText(doc, empty, 'p', 'Choose an active manual package before giving someone access.');
+    const tiers = append(doc, empty, 'a');
+    tiers.setAttribute('href', sellerListAddress('tiers').hash);
+    tiers.textContent = 'Manage packages';
+    return () => null;
+  }
+  const section = append(doc, parent, 'section', 'seller-section customer-grant');
   section.setAttribute(SELLER_CUSTOMER_FORM_ATTR, '');
-  appendText(doc, section, 'summary', 'Give someone access');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Set someone up on a package you run yourself. Keep the one-off '
-      + 'link until they have used it.',
-    'seller-form-intro',
-  );
   const fields = append(doc, section, 'div', 'seller-customer-form-grid');
-  // The owner picks a tier; the category and entitlement key the rpc wants
-  // follow from it and stay editable behind Advanced for a tier not listed.
-  const categories = new Set(manualTiers.map((tier) => tier.door_id));
+  const source = appendCustomerField(doc, fields, 'Source customer ID', 'source_customer_id', { value: draft?.source ?? '' });
+  const email = appendCustomerField(doc, fields, 'Email', 'email', { type: 'email', value: draft?.email ?? '' });
   const tierWrap = append(doc, fields, 'label', 'seller-form-field');
-  appendText(doc, tierWrap, 'span', 'Tier');
-  const tierSelect = doc.createElement('select');
-  tierSelect.setAttribute(SELLER_CUSTOMER_FORM_FIELD_ATTR, 'tier');
+  appendText(doc, tierWrap, 'span', 'Package');
+  const picker = append(doc, tierWrap, 'select');
+  picker.setAttribute(SELLER_CUSTOMER_FORM_FIELD_ATTR, 'tier');
+  const original = draft ? manualTiers.find(t => t.tier_id === draft.tierId
+    && t.door_id === draft.tierDoor && t.entitlement_key === draft.tierKey
+    && t.pass_duration_seconds === draft.duration) : first;
+  if (!original) {
+    const placeholder = append(doc, picker, 'option');
+    placeholder.value = '';
+    placeholder.textContent = 'Choose a package again';
+    placeholder.disabled = true;
+  }
+  const categories = new Set(manualTiers.map(t => t.door_id));
   for (const tier of manualTiers) {
-    const option = doc.createElement('option');
+    const option = append(doc, picker, 'option');
     option.value = tier.tier_id;
     option.textContent = `${tier.display_name} · ${tier.entitlement_key}`
       + (categories.size > 1 ? ` · ${tier.door_id}` : '');
-    tierSelect.appendChild(option);
   }
-  tierWrap.appendChild(tierSelect);
-  const sourceCustomerId = appendCustomerField(
-    doc,
-    fields,
-    'Source customer ID',
-    'source_customer_id',
-  );
-  const email = appendCustomerField(doc, fields, 'Email', 'email', { type: 'email' });
-  const sendClaimEmail = appendCustomerCheckboxField(
-    doc,
-    fields,
-    claimEmailReady
-      ? 'Email them the one-off link'
-      : 'Email them the one-off link. Set up a mailbox first',
-    'send_claim_email',
-    false,
-  );
-  sendClaimEmail.disabled = !claimEmailReady;
-  const currentPeriodEnd = appendCustomerField(
-    doc,
-    fields,
-    'When it ends',
-    'current_period_end',
-    { type: 'number' },
-  );
-  const sourceStatus = appendCustomerField(
-    doc,
-    fields,
-    'Source status',
-    'source_status',
-  );
-  const advanced = append(doc, section, 'details', 'seller-advanced-settings');
-  appendText(doc, advanced, 'summary', 'Advanced');
-  const doorId = appendCustomerField(doc, advanced, CATEGORY_LABEL, 'door_id', {
-    value: defaultTier.door_id,
-    help: 'Filled in from the package you picked. Only change these to use a package that is not listed.',
+  picker.value = original?.tier_id ?? '';
+  const duration = append(doc, tierWrap, 'span', 'seller-form-help');
+  const end = appendCustomerField(doc, fields, 'End date and time (optional)', 'current_period_end', {
+    type: 'datetime-local', value: draft?.end ?? '',
+    help: 'Local time. Leave blank to use the package duration.',
   });
-  const entitlementKey = appendCustomerField(
-    doc,
-    advanced,
-    'The package’s key',
-    'entitlement_key',
-    { value: defaultTier.entitlement_key },
-  );
-  tierSelect.addEventListener('change', () => {
-    const chosen = manualTiers.find((tier) => tier.tier_id === tierSelect.value);
-    if (chosen === undefined) return;
-    doorId.value = chosen.door_id;
-    entitlementKey.value = chosen.entitlement_key;
+  const hint = append(doc, section, 'p', 'customer-grant-hint');
+  hint.setAttribute('role', 'status');
+  const delivery = append(doc, section, 'div', 'customer-delivery-choice');
+  const send = appendCustomerCheckboxField(doc, delivery, 'Email the one-off link', 'send_claim_email', draft?.send ?? false);
+  // If a configured sender vanishes, require an explicit change to manual delivery.
+  send.disabled = !mailReady && !send.checked;
+  const deliveryHint = append(doc, delivery, 'p');
+  if (!mailReady) {
+    const setup = append(doc, delivery, 'a');
+    setup.setAttribute('href', sellerSetupAddress('defaults').hash);
+    setup.textContent = 'Set up a sender';
+  }
+
+  const advanced = append(doc, section, 'details', 'seller-advanced-settings');
+  advanced.open = draft?.advanced ?? false;
+  appendText(doc, advanced, 'summary', 'Advanced');
+  const sourceStatus = appendCustomerField(doc, advanced, 'Source status', 'source_status', { value: draft?.status ?? '' });
+  const door = appendCustomerField(doc, advanced, CATEGORY_LABEL, 'door_id', {
+    value: draft?.door ?? first?.door_id ?? '',
+    help: 'The package sets these values. Only change them for an unlisted package.',
+  });
+  const key = appendCustomerField(doc, advanced, 'The package’s key', 'entitlement_key', {
+    value: draft?.key ?? first?.entitlement_key ?? '',
   });
   const footer = append(doc, section, 'div', 'seller-form-footer');
   const status = append(doc, footer, 'div', 'seller-form-status');
   status.setAttribute(SELLER_CUSTOMER_FORM_STATUS_ATTR, '');
-  if (formMessage !== null) {
-    status.textContent = formMessage.text;
-    status.setAttribute('data-kind', formMessage.kind);
-    if (formMessage.kind === 'error') status.setAttribute('role', 'alert');
-  }
-  let pending = false;
-  const submit = appendButton(
-    doc,
-    footer,
-    'Give someone access',
-    () => {
-      if (pending) return;
-      pending = true;
-      submit.disabled = true;
-      status.removeAttribute('role');
-      status.removeAttribute('data-kind');
-      status.textContent = 'Setting them up…';
-      const request = (): SellerManualCustomerIssueRequest => {
-        const payload: SellerManualCustomerIssueRequest = {
-          door_id: requiredFieldValue(doorId, CATEGORY_LABEL),
-          entitlement_key: requiredFieldValue(entitlementKey, 'The package’s key'),
-          source_customer_id: requiredFieldValue(
-            sourceCustomerId,
-            'Source customer ID',
-          ),
-        };
-        const emailValue = optionalInputValue(email);
-        if (sendClaimEmail.checked && emailValue === undefined) {
-          throw new Error('You need an email address to send them the link.');
-        }
-        const sourceStatusValue = optionalInputValue(sourceStatus);
-        const periodEnd = parseOptionalWholeNumber(
-          currentPeriodEnd,
-          'When it ends',
-        );
-        return {
-          ...payload,
-          ...(emailValue !== undefined ? { email: emailValue } : {}),
-          ...(sendClaimEmail.checked ? { send_claim_email: true } : {}),
-          ...(periodEnd !== undefined ? { current_period_end: periodEnd } : {}),
-          ...(sourceStatusValue !== undefined ? { source_status: sourceStatusValue } : {}),
-        };
+  status.setAttribute('role', 'status');
+  const tier = () => manualTiers.find(t => t.tier_id === picker.value);
+  const snapshot = (): CustomerDraft | null => {
+    const selected = tier();
+    if (first && selected === first && !source.value && !email.value && !send.checked && !end.value
+      && !sourceStatus.value && door.value === first.door_id && key.value === first.entitlement_key) return null;
+    return {
+      tierId: picker.value, tierDoor: selected?.door_id ?? '', tierKey: selected?.entitlement_key ?? '',
+      duration: selected?.pass_duration_seconds ?? null,
+      source: source.value, email: email.value, send: send.checked, end: end.value, status: sourceStatus.value,
+      door: door.value, key: key.value, advanced: advanced.open,
+    };
+  };
+  let sending = false;
+  const controls = [picker, source, email, end, sourceStatus, door, key, send];
+  const submit = appendButton(doc, footer, 'Give someone access', () => {
+    if (submit.disabled || !action.begin()) return;
+    const request = (): SellerManualCustomerIssueRequest => {
+      const emailLink = !delivery.hidden && send.checked;
+      if (!tier()) throw new Error('Choose an active manual package.');
+      const address = optionalInputValue(email);
+      if (emailLink && !mailReady) throw new Error('Set up a sender or choose manual delivery.');
+      if (emailLink && !address) throw new Error('Enter an email address to send the link.');
+      if (address && email.validity?.typeMismatch) throw new Error('Check the email address.');
+      const periodEnd = customerEndTime(end);
+      const sourceValue = optionalInputValue(sourceStatus);
+      return {
+        source_customer_id: requiredFieldValue(source, 'Source customer ID'),
+        door_id: requiredFieldValue(door, CATEGORY_LABEL),
+        entitlement_key: requiredFieldValue(key, 'The package’s key'),
+        ...(address ? { email: address } : {}),
+        ...(emailLink ? { send_claim_email: true } : {}),
+        ...(periodEnd !== undefined ? { current_period_end: periodEnd } : {}),
+        ...(sourceValue ? { source_status: sourceValue } : {}),
       };
-      void Promise.resolve()
-        .then(request)
-        .then((payload) => runIssueManualCustomer(payload))
-        .then((response) => {
-          const claimText = response.claim
-            ? ` Their one-off link: ${response.claim.claim_url}`
-            : '';
-          const deliveryText = response.claim_email_delivery?.status === 'sent'
-            ? ' The email is on its way.'
-            : response.claim_email_delivery?.status === 'failed'
-              ? ` Recued could not send the email (${response.claim_email_delivery.error_code}); deliver the link manually.`
-              : '';
-          applyResult(response, {
-            kind: response.claim_email_delivery?.status === 'failed' ? 'error' : 'success',
-            text: response.result === 'created'
-              ? `They are set up.${deliveryText}${claimText}`
-              : 'Their access now lasts longer.',
-          });
-        })
-        .catch((err) => {
-          status.setAttribute('role', 'alert');
-          status.setAttribute('data-kind', 'error');
-          status.textContent = humanizeRpcError(err);
-        })
-        .finally(() => {
-          pending = false;
-          submit.disabled = false;
-        });
-    },
-    [[SELLER_CUSTOMER_FORM_SUBMIT_ATTR, '']],
-  );
+    };
+    let payload: SellerManualCustomerIssueRequest;
+    try {
+      payload = request();
+    } catch (err) {
+      action.finish();
+      status.setAttribute('role', 'alert');
+      status.textContent = humanizeRpcError(err);
+      return;
+    }
+    sending = true;
+    for (const field of controls) field.disabled = true;
+    submit.disabled = true;
+    status.setAttribute('role', 'status');
+    status.textContent = 'Setting up access…';
+    void Promise.resolve().then(() => runIssueManualCustomer(payload)).then(applyResult).catch(err => {
+      sending = false;
+      for (const field of controls) field.disabled = false;
+      update();
+      status.setAttribute('role', 'alert');
+      status.textContent = humanizeRpcError(err);
+    }).finally(action.finish);
+  }, [[SELLER_CUSTOMER_FORM_SUBMIT_ATTR, '']]);
+
+  const update = (): void => {
+    const selected = tier();
+    if (sending) return;
+    const target = manualTiers.find(t => t.door_id === door.value.trim() && t.entitlement_key === key.value.trim());
+    const existing = overview.customers.find(c => c.lifecycle_source === 'manual'
+      && c.source_customer_id === source.value.trim() && c.door_id === door.value.trim());
+    const closed = existing?.access_state === 'closed';
+    const changed = existing && target && existing.tier_id !== target.tier_id;
+    duration.textContent = target?.pass_duration_seconds != null
+      ? `Duration · ${formatDuration(target.pass_duration_seconds)}` : target ? 'No default end date' : 'Custom package';
+    hint.textContent = !selected
+      ? 'The selected package changed or is unavailable. Review the package before continuing.'
+      : closed ? 'This customer’s access is closed. Review their record before continuing.'
+      : changed ? 'This ID already has another package. Open the customer to move them.'
+      : existing ? 'This updates existing access. No new link or email will be sent.' : '';
+    send.disabled = !!existing || (!mailReady && !send.checked);
+    delivery.hidden = !!existing;
+    deliveryHint.textContent = send.checked && !mailReady ? 'The sender is unavailable. Uncheck email to deliver manually.'
+      : send.checked ? 'Recued will email the customer when access is created.'
+      : 'Copy and share the link yourself after creating access.';
+    submit.textContent = existing ? 'Update access' : 'Give someone access';
+    submit.disabled = !selected || closed || !!changed || (!existing && send.checked && !mailReady);
+  };
+  picker.addEventListener('change', () => {
+    const chosen = tier();
+    if (!chosen) return;
+    door.value = chosen.door_id;
+    key.value = chosen.entitlement_key;
+    update();
+  });
+  for (const input of [source, door, key]) input.addEventListener('input', update);
+  send.addEventListener('change', update);
+  update();
+  return snapshot;
 };
 
 const SELLER_MESSAGE_MODAL_STYLE_MARKER = 'data-recued-seller-message-modal-styles';
@@ -3615,6 +3035,7 @@ const appendConfirmModal = (
     readonly body: string;
     readonly confirmLabel: string;
     readonly onConfirm: () => void;
+    readonly returnFocus?: HTMLElement;
   },
 ): void => {
   // Inject the overlay styles once (real browser only — the fake test DOM has no
@@ -3662,7 +3083,7 @@ const appendConfirmModal = (
     closed = true;
     dialog.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
-    focusIfSupported(previouslyFocused);
+    focusIfSupported(opts.returnFocus ?? previouslyFocused);
   };
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape') {
@@ -3716,6 +3137,7 @@ const renderManualCustomerLifecycleControls = (
     readonly runReapplyManualTier?: SellerManualTierReapplyCaller;
   },
   formMessage: SellerFormMessage | null,
+  work: CustomerAction,
   applyResult: (
     response: SellerManualCustomerLifecycleResponse,
     message: SellerFormMessage,
@@ -3738,10 +3160,6 @@ const renderManualCustomerLifecycleControls = (
 
   const activeManualTiers = overview.tiers.filter((tier) =>
     tier.lifecycle_source === 'manual' && tier.active);
-  const customerOptions = manualCustomers.map((customer) => [
-    customer.customer_id,
-    `${customer.source_customer_id} (${customer.door_id})`,
-  ] as const);
   const openCustomerOptions = openManualCustomers.map((customer) => [
     customer.customer_id,
     `${customer.source_customer_id} (${customer.door_id})`,
@@ -3768,7 +3186,7 @@ const renderManualCustomerLifecycleControls = (
     && openCustomerOptions.length > 0;
   const canSwap = callers.runSwapManualCustomerTier !== undefined
     && swapCustomerOptions.length > 0;
-  const canClose = callers.runCloseManualCustomer !== undefined;
+  const canClose = callers.runCloseManualCustomer !== undefined && openCustomerOptions.length > 0;
   const canReissue = callers.runReissueManualCustomerToken !== undefined
     && openCustomerOptions.length > 0;
   // "Message customer" rides the reissue caller (re-mint + email); it needs a
@@ -3779,19 +3197,22 @@ const renderManualCustomerLifecycleControls = (
   );
   const canReapply = callers.runReapplyManualTier !== undefined
     && openCustomerOptions.length > 0;
-  if (!canExtend && !canSwap && !canClose && !canReissue && !canReapply) return;
+  if (!canExtend && !canSwap && !canClose && !canReissue && !canReapply) {
+    if (formMessage) {
+      const result = appendText(doc, parent, 'p', formMessage.text, 'seller-form-status');
+      result.setAttribute(SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR, '');
+      result.setAttribute('role', 'status');
+    }
+    return;
+  }
 
   const section = append(doc, parent, 'section', 'seller-section');
   section.setAttribute(SELLER_CUSTOMER_LIFECYCLE_FORM_ATTR, '');
   appendText(doc, section, 'h4', 'Look after someone’s access');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Pick what to do for one of your customers. Their contracts '
-      + 'live here. The package contracts are changed under Contracts.',
-    'seller-form-intro',
-  );
+  const person = manualCustomers[0]!;
+  const currentTier = overview.tiers.find(t => t.tier_id === person.tier_id);
+  const packageName = currentTier ? `${currentTier.display_name} · ${currentTier.entitlement_key}` : person.tier_id;
+  const identity = [person.email, person.source_customer_id, 'Manual', packageName].filter(Boolean).join(' · ');
   const status = append(doc, section, 'div', 'seller-form-status');
   status.setAttribute(SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR, '');
   if (formMessage !== null) {
@@ -3811,7 +3232,7 @@ const renderManualCustomerLifecycleControls = (
     successText: string | ((response: TResponse) => string),
     makeRequest: () => Promise<TResponse> | TResponse,
   ): void => {
-    if (pending) return;
+    if (pending || !work.begin()) return;
     setPending(true);
     status.removeAttribute('role');
     status.removeAttribute('data-kind');
@@ -3830,6 +3251,7 @@ const renderManualCustomerLifecycleControls = (
         status.textContent = humanizeRpcError(err);
       })
       .finally(() => {
+        work.finish();
         setPending(false);
       });
   };
@@ -3855,9 +3277,9 @@ const renderManualCustomerLifecycleControls = (
     const currentPeriodEnd = withAccessibleName(appendLifecycleField(
       doc,
       fields,
-      'When it ends',
+      'End date and time (local)',
       'extend.current_period_end',
-      { type: 'number' },
+      { type: 'datetime-local' },
     ), 'New end time');
     const sourceStatus = withAccessibleName(appendLifecycleField(
       doc,
@@ -3875,10 +3297,7 @@ const renderManualCustomerLifecycleControls = (
         'Their access now lasts longer.',
         () => {
           const emailValue = optionalInputValue(email);
-          const periodEnd = parseOptionalWholeNumber(
-            currentPeriodEnd,
-            'When it ends',
-          );
+          const periodEnd = customerEndTime(currentPeriodEnd);
           const sourceStatusValue = optionalInputValue(sourceStatus);
           return callers.runExtendManualCustomer!({
             customer_id: requiredFieldValue(customerId, 'Customer'),
@@ -3942,9 +3361,9 @@ const renderManualCustomerLifecycleControls = (
     const currentPeriodEnd = withAccessibleName(appendLifecycleField(
       doc,
       fields,
-      'When it ends',
+      'End date and time (local)',
       'swap.current_period_end',
-      { type: 'number' },
+      { type: 'datetime-local' },
     ), 'New end time');
     const sourceStatus = withAccessibleName(appendLifecycleField(
       doc,
@@ -3961,10 +3380,7 @@ const renderManualCustomerLifecycleControls = (
         'Moving them…',
         'They are on the new package.',
         () => {
-          const periodEnd = parseOptionalWholeNumber(
-            currentPeriodEnd,
-            'When it ends',
-          );
+          const periodEnd = customerEndTime(currentPeriodEnd);
           const sourceStatusValue = optionalInputValue(sourceStatus);
           return callers.runSwapManualCustomerTier!({
             customer_id: requiredFieldValue(customerId, 'Customer'),
@@ -3990,7 +3406,7 @@ const renderManualCustomerLifecycleControls = (
       fields,
       'Customer',
       'close.customer_id',
-      customerOptions,
+      openCustomerOptions,
     ), 'Customer to close');
     const reason = withAccessibleName(appendLifecycleSelect(
       doc,
@@ -4009,11 +3425,13 @@ const renderManualCustomerLifecycleControls = (
       'Source status',
       'close.source_status',
     ), 'Close source status');
+    appendText(doc, action, 'strong', identity);
+    appendText(doc, action, 'p', 'Closing access revokes this customer’s contract and token.', 'seller-form-intro');
     const footer = append(doc, action, 'div', 'seller-form-footer');
     const button = appendButton(
       doc,
       footer,
-      'Close',
+      'Close access',
       () => runAction(
         'Closing customer.',
         'Customer closed.',
@@ -4047,6 +3465,8 @@ const renderManualCustomerLifecycleControls = (
       'reissue.customer_id',
       openCustomerOptions,
     ), 'Customer to reissue');
+    appendText(doc, action, 'strong', identity);
+    appendText(doc, action, 'p', 'The current token will stop working. Share the replacement link privately.', 'seller-form-intro');
     const footer = append(doc, action, 'div', 'seller-form-footer');
     const button = appendButton(
       doc,
@@ -4054,9 +3474,7 @@ const renderManualCustomerLifecycleControls = (
       'Reissue token',
       () => runAction(
         'Reissuing token.',
-        (response) => {
-          return `Customer token reissued. Their one-off link: ${response.claim.claim_url}`;
-        },
+        'Token replaced.',
         () => callers.runReissueManualCustomerToken!({
           customer_id: requiredFieldValue(customerId, 'Customer'),
         }),
@@ -4118,14 +3536,7 @@ const renderManualCustomerLifecycleControls = (
           onConfirm: () =>
             runAction(
               'Emailing the access link.',
-              (response) =>
-                response.claim_email_delivery?.status === 'sent'
-                  ? `Access link emailed to ${email}.`
-                  : `Reissued, but the email did not send (${
-                      response.claim_email_delivery?.status === 'failed'
-                        ? response.claim_email_delivery.error_code
-                        : 'unknown'
-                    }). Copy the link: ${response.claim.claim_url}`,
+              'Token replaced.',
               () =>
                 callers.runReissueManualCustomerToken!({
                   customer_id: id,
@@ -4270,176 +3681,191 @@ const renderCustomers = (
   doc: Document,
   parent: HTMLElement,
   customers: readonly SellerCustomer[],
+  tiers: readonly SellerTier[],
   linkRows = false,
 ): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
-  appendText(doc, section, 'h4', 'Customer records');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Current customer access, delivery status, and the contract issued from their tier.',
-    'seller-section-copy',
-  );
-  appendTable<SellerCustomer>(doc, section, {
-    className: 'seller-table seller-customer-table',
-    empty: 'No customers yet.',
-    rows: customers,
-    markRow: (customer, tr) =>
-      tr.setAttribute(SELLER_CUSTOMER_ROW_ATTR, customer.customer_id),
-    columns: [
-      {
-        label: 'Customer',
-        render: (customer, td) => {
-          const nameHost = linkRows ? doc.createElement('a') : td;
-          if (linkRows) {
-            const href = sellerDetailAddress('customers', customer.customer_id).hash;
-            nameHost.setAttribute('href', href);
-            nameHost.setAttribute(
-              SELLER_COLLECTION_ITEM_LINK_ATTR,
-              customer.customer_id,
-            );
-            nameHost.setAttribute(
-              'aria-label',
-              `Preview customer ${customer.customer_id} (${customer.source_customer_id}); press Enter to open`,
-            );
-            td.appendChild(nameHost);
-          }
-          const name = appendText(
-            doc,
-            nameHost,
-            'strong',
-            customer.source_customer_id,
-          );
-          name.setAttribute('title', customer.customer_id);
-          appendText(
-            doc,
-            td,
-            'div',
-            formatOptional(customer.email),
-            'seller-table-detail',
-          );
-          appendText(
-            doc,
-            td,
-            'div',
-            titleCase(customer.lifecycle_source),
-            'seller-table-detail',
-          );
-        },
-      },
-      {
-        label: 'Tier',
-        render: (customer, td) => {
-          appendText(doc, td, 'span', customer.tier_id);
-          appendText(
-            doc,
-            td,
-            'div',
-            customer.door_id,
-            'seller-table-detail',
-          );
-        },
-      },
-      { label: 'Access', value: (customer) => titleCase(customer.access_state) },
-      {
-        label: 'Status',
-        value: (customer) => formatOptional(customer.source_status),
-      },
-      {
-        label: 'Period end',
-        value: (customer) => formatTimestamp(customer.current_period_end),
-      },
-      {
-        label: 'Grace until',
-        value: (customer) => formatTimestamp(customer.grace_until),
-      },
-      {
-        label: 'Contract',
-        render: (customer, td) => {
-          // Customer-instance lifecycle belongs entirely to Seller. Only tier
-          // templates deep-link to Contracts for grant authoring; linking a
-          // stamped customer instance into the generic contract editor implied
-          // it could be connected or revoked there, neither of which is true.
-          appendContractId(doc, td, customer.contract_id);
-        },
-      },
-      {
-        label: 'Credentials',
-        render: (customer, td) => {
-          const tokens = [
-            customer.inbound_token_id ? `in:${customer.inbound_token_id}` : null,
-            customer.mcp_token_id ? `mcp:${customer.mcp_token_id}` : null,
-          ]
-            .filter((value): value is string => value !== null)
-            .join(' / ');
-          const value = appendText(
-            doc,
-            td,
-            'span',
-            tokens.length > 0 ? 'Issued' : 'Not issued',
-          );
-          if (tokens.length > 0) value.setAttribute('title', tokens);
-        },
-      },
-    ],
-  });
+  if (!customers.length) {
+    const empty = append(doc, parent, 'section', 'seller-section');
+    appendText(doc, empty, 'h4', 'No customers yet.');
+    appendText(doc, empty, 'p', 'Customers appear here when they receive access.');
+    return;
+  }
+  const rows = append(doc, parent, 'div', 'customer-rows');
+  if (linkRows) {
+    rows.setAttribute('role', 'list');
+    rows.setAttribute('aria-label', 'Customers');
+  }
+  for (const customer of customers) {
+    const row = append(doc, rows, 'article', 'customer-row');
+    row.setAttribute(SELLER_CUSTOMER_ROW_ATTR, customer.customer_id);
+    if (linkRows) row.setAttribute('role', 'listitem');
+    const identity = append(doc, row, 'div', 'customer-identity');
+    if (linkRows) {
+      const link = append(doc, identity, 'a');
+      link.setAttribute('href', sellerDetailAddress('customers', customer.customer_id).hash);
+      link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, customer.customer_id);
+      link.setAttribute('aria-label', `Preview customer ${customer.email ? customer.email + ' · ' : ''}${customer.customer_id} (${customer.source_customer_id}); press Enter to open`);
+      link.textContent = customer.email || customer.source_customer_id;
+    } else {
+      appendText(doc, identity, 'strong', customer.source_customer_id);
+    }
+    const source = titleCase(customer.lifecycle_source);
+    appendText(doc, identity, 'span', linkRows && customer.email
+      ? `${source} · ${customer.source_customer_id}` : source, 'customer-meta');
+    const state = appendText(doc, row, 'span', titleCase(customer.access_state), 'customer-state');
+    state.setAttribute('data-state', customer.access_state);
+    const tier = tiers.find(t => t.tier_id === customer.tier_id);
+    const terms = append(doc, row, 'div', 'customer-terms');
+    appendText(doc, terms, 'strong', tier ? `${tier.display_name} · ${tier.entitlement_key}` : customer.tier_id);
+    appendText(doc, terms, 'span', customer.current_period_end === null ? 'No end date'
+      : `Ends ${formatClientDateTime(customer.current_period_end, { includeSeconds: false })}`, 'customer-meta');
+    const details = append(doc, row, 'details', 'customer-facts');
+    appendText(doc, details, 'summary', 'Contract and credentials');
+    const facts = append(doc, details, 'dl');
+    const fact = (name: string, value: string): void => {
+      appendText(doc, facts, 'dt', name);
+      appendText(doc, facts, 'dd', value);
+    };
+    fact('Customer ID', customer.customer_id);
+    fact('Category', customer.door_id);
+    fact('Tier ID', customer.tier_id);
+    fact('Source status', formatOptional(customer.source_status));
+    fact('Grace until', formatTimestamp(customer.grace_until));
+    appendText(doc, facts, 'dt', 'Contract');
+    // A customer contract is managed here, never through the template editor.
+    appendContractId(doc, append(doc, facts, 'dd'), customer.contract_id);
+    fact('Credentials', customer.inbound_token_id || customer.mcp_token_id ? 'Issued' : 'Not issued');
+    if (customer.inbound_token_id) fact('Inbound token ID', customer.inbound_token_id);
+    if (customer.mcp_token_id) fact('MCP token ID', customer.mcp_token_id);
+    if (!linkRows && customer.lifecycle_source !== 'manual') {
+      appendText(doc, row, 'p', `${source} manages this customer’s access.`, 'customer-meta');
+    }
+  }
 };
 
-const renderUsage = (
-  doc: Document,
-  parent: HTMLElement,
-  rollups: readonly SellerCustomerUsageRollup[],
-  linkRows = false,
-): void => {
-  const section = append(doc, parent, 'section', 'seller-section');
-  appendText(doc, section, 'h4', 'Usage records');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Metered units recorded against each customer contract and billing period.',
-    'seller-section-copy',
-  );
-  appendTable<SellerCustomerUsageRollup>(doc, section, {
-    className: 'seller-table seller-usage-table',
-    empty: 'No usage rollups yet.',
-    rows: rollups,
-    markRow: (rollup, tr) =>
-      tr.setAttribute(
-        SELLER_USAGE_ROW_ATTR,
-        `${rollup.contract_id}:${rollup.usage_kind}:${rollup.period_start}`,
-      ),
-    columns: [
-      {
-        label: 'Contract',
-        render: (rollup, td) => {
-          if (!linkRows) {
-            td.textContent = rollup.contract_id;
-            return;
-          }
-          const itemId = usageRollupId(rollup);
-          const link = doc.createElement('a');
-          link.setAttribute('href', sellerDetailAddress('usage', itemId).hash);
-          link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, itemId);
-          link.setAttribute(
-            'aria-label',
-            `Preview ${titleCase(rollup.usage_kind)} usage for ${rollup.contract_id} `
-              + `(${rollup.period_granularity} ${rollup.period_start}); press Enter to open`,
-          );
-          link.textContent = rollup.contract_id;
-          td.appendChild(link);
-        },
-      },
-      { label: 'Kind', value: (rollup) => titleCase(rollup.usage_kind) },
-      {
-        label: 'Period',
-        value: (rollup) =>
-          `${titleCase(rollup.period_granularity)} ${formatTimestamp(rollup.period_start)}`,
-      },
-      { label: 'Units', value: (rollup) => `${rollup.units}` },
-    ],
+const usagePreview = (entry: UsageRecord) => {
+  const { row, tier } = entry;
+  const balance = usageBalance(entry, Date.now());
+  const facts: ListPreviewFact[] = [
+    { label: 'Kind', value: usageKindLabel(row.usage_kind) },
+    { label: 'Period', value: entry.period },
+    { label: 'Units', value: usageCount(row.units) },
+  ];
+  if (tier) facts.push({ label: 'Current package', value: tier.display_name });
+  if (balance.state === 'current') {
+    facts.push({ label: 'Allowance', value: `${balance.amount} used · ${balance.badge}` });
+    facts.push({ label: 'Period end', value: balance.note });
+    if (balance.rate !== undefined) facts.push({ label: 'Rate limit', value: `${usageCount(balance.rate)} per minute` });
+  } else {
+    facts.push({ label: 'Allowance', value: balance.note });
+  }
+  facts.push({ label: 'Reported tokens', value: usageCount(row.tokens_total) });
+  facts.push({ label: 'Contract', value: row.contract_id });
+  return { id: entry.id, title: entry.name, eyebrow: 'Usage record', facts, primaryLabel: 'Open usage record' };
+};
+
+const renderUsageList = (
+  doc: Document, parent: HTMLElement, rows: readonly UsageRecord[], remember: (id: string) => void,
+): ((now: number) => void) => {
+  const list = append(doc, parent, 'div', 'usage-rows');
+  const updates = rows.map(entry => {
+    const { id, row, customer, tier } = entry;
+    const kind = usageKindLabel(row.usage_kind);
+    const article = append(doc, list, 'article', 'usage-row');
+    article.setAttribute(SELLER_USAGE_ROW_ATTR, id);
+    const href = sellerDetailAddress('usage', id).hash;
+    const link = append(doc, article, 'a', 'usage-preview');
+    link.setAttribute('href', href);
+    link.setAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR, id);
+    appendText(doc, link, 'strong', entry.name, 'usage-name');
+    const badge = append(doc, link, 'span', 'usage-badge');
+    const count = append(doc, link, 'strong', 'usage-count');
+    appendText(doc, link, 'span', entry.period, 'usage-period');
+    const footer = append(doc, article, 'div', 'usage-foot');
+    const meta = [tier && `Now on ${tier.display_name}`, customer && row.contract_id].filter(Boolean);
+    appendText(doc, footer, 'span', meta.join(' · ') || 'Customer unavailable');
+    const open = append(doc, footer, 'a', 'usage-open');
+    open.setAttribute('href', href);
+    open.textContent = 'Open record';
+    open.setAttribute('aria-label', `Open record for ${entry.name}, ${kind}, ${entry.period}, ${row.contract_id}`);
+    open.addEventListener('click', () => remember(id));
+
+    return (now: number): void => {
+      const balance = usageBalance(entry, now);
+      badge.textContent = balance.badge;
+      badge.setAttribute('data-state', balance.spent ? 'spent' : balance.state);
+      count.textContent = `${kind} · ${balance.amount} used`;
+      const identity = customer ? `${entry.name}, ${row.contract_id}` : row.contract_id;
+      link.setAttribute('aria-label',
+        `Preview ${kind} for ${identity}, ${entry.period}, ${balance.amount} used, ${balance.badge}. Press Enter to open`);
+    };
   });
+  const update = (now: number): void => updates.forEach(paint => paint(now));
+  update(Date.now());
+  return update;
+};
+
+const renderUsageDetail = (
+  doc: Document, parent: HTMLElement, entry: UsageRecord,
+): ((now: number) => void) => {
+  const { id, row, tier, customer } = entry;
+  const counter = append(doc, parent, 'section', 'usage-counter');
+  counter.setAttribute(SELLER_USAGE_ROW_ATTR, id);
+  appendText(doc, counter, 'h3', usageKindLabel(row.usage_kind));
+  appendText(doc, counter, 'span', entry.period, 'usage-period');
+  const display = append(doc, counter, 'div', 'usage-display');
+  const update = (now: number): void => {
+    const balance = usageBalance(entry, now);
+    clearChildren(display);
+    const total = append(doc, display, 'div', 'usage-total');
+    appendText(doc, total, 'strong', `${balance.amount} used`);
+    const badge = appendText(doc, total, 'span', balance.badge, 'usage-badge');
+    badge.setAttribute('data-state', balance.spent ? 'spent' : balance.state);
+    if (balance.limit !== undefined && balance.limit > 0) {
+      const progress = append(doc, display, 'progress');
+      progress.max = balance.limit;
+      progress.value = Math.min(row.units, balance.limit);
+      progress.setAttribute('aria-label', `${usageKindLabel(row.usage_kind)} used`);
+    }
+    appendText(doc, display, 'span', balance.note, 'usage-note');
+    if (balance.reset !== undefined) {
+      const local = formatClientDateTime(balance.reset, { includeSeconds: false });
+      appendText(doc, display, 'span', `Local time · ${local}`, 'usage-note');
+    }
+    if (balance.rate !== undefined) {
+      appendText(doc, display, 'span', `Rate limit · ${usageCount(balance.rate)} per minute`, 'usage-note');
+    }
+  };
+  update(Date.now());
+
+  const related = append(doc, parent, 'div', 'usage-related');
+  if (customer) {
+    const link = append(doc, related, 'a');
+    link.setAttribute('href', sellerDetailAddress('customers', customer.customer_id).hash);
+    link.textContent = 'View customer';
+  }
+  if (tier) {
+    const link = append(doc, related, 'a');
+    link.setAttribute('href', sellerDetailAddress('tiers', tier.tier_id).hash);
+    link.textContent = `Current package · ${tier.display_name}`;
+  }
+  const reports = append(doc, parent, 'section', 'usage-reports');
+  appendText(doc, reports, 'h3', 'Provider usage');
+  if ([row.tokens_input, row.tokens_output, row.tokens_total, row.provider_calls].every(n => n === undefined)) {
+    appendText(doc, reports, 'p', 'Not measured for this period.', 'usage-note');
+  } else {
+    const facts = append(doc, reports, 'dl');
+    for (const { label, value } of usageMeasurements(row)) {
+      const item = append(doc, facts, 'div');
+      appendText(doc, item, 'dt', label);
+      appendText(doc, item, 'dd', value);
+    }
+    appendText(doc, reports, 'p', 'Reported tokens do not count toward the allowance.', 'usage-note');
+  }
+  const meta = append(doc, parent, 'div', 'usage-note');
+  appendText(doc, meta, 'div', `Contract · ${row.contract_id}`);
+  appendText(doc, meta, 'div', `Updated ${formatTimestamp(row.updated_at)}`);
+  return update;
 };
 
 /** What one item of each list is called, as the owner reads it. */
@@ -4474,7 +3900,7 @@ const formatPackageCustomers = (overview: SellerOverview, tierId: string): strin
  *  Each fact is the item's own, in the words and formats of its list row. The
  *  drawer shows whole values where a cell shortens them (a handle, an origin). */
 const sellerItemFacts = (
-  subpage: SellerCollectionSubpage,
+  subpage: Exclude<SellerCollectionSubpage, 'usage'>,
   itemId: string,
   overview: SellerOverview,
   orders: readonly SellerOrder[] | null,
@@ -4523,6 +3949,7 @@ const sellerItemFacts = (
       return [
         { label: 'Price', value: formatSellerOfferPrice(offer) },
         { label: 'State', value: offer.state },
+        { label: 'Public forms', value: checkoutHint(offer) },
         { label: 'Checkout link', value: offer.checkout_url ?? 'Not set' },
         ...(offer.description.length > 0 ? [{ label: 'About', value: offer.description }] : []),
         {
@@ -4536,29 +3963,20 @@ const sellerItemFacts = (
     case 'orders': {
       const order = orders?.find((row) => row.order_key === itemId);
       if (order === undefined) return [idFact];
+      const guidance = orderGuidance(order);
       return [
-        { label: 'Phase', value: order.phase },
+        { label: 'Status', value: orderStatus(order) },
         { label: 'Amount', value: formatOrderAmount(order.amount_minor, order.currency) },
-        { label: 'Customer', value: formatOptional(order.customer_id) },
+        { label: 'Customer', value: order.customer_id ? orderCustomerLabel(order, orderCustomer(order, overview)) : 'Not set' },
+        ...(guidance ? [{ label: 'Next step', value: guidance }] : []),
+        { label: 'Phase', value: order.phase },
+        ...(order.customer_id ? [{ label: 'Customer ID', value: order.customer_id }] : []),
         { label: 'Provider', value: formatOptional(order.provider) },
         { label: 'Artifact', value: formatOrderArtifact(order.artifact_hash) },
         { label: 'Error', value: formatOptional(order.error_code) },
         { label: 'Updated', value: formatTimestamp(order.updated_at) },
         { label: 'Handle', value: order.order_handle },
         { label: 'Origin', value: `${titleCase(order.origin_kind)} · ${order.origin_ref}` },
-      ];
-    }
-    case 'usage': {
-      const rollup = overview.usage_rollups.find((row) => usageRollupId(row) === itemId);
-      if (rollup === undefined) return [idFact];
-      return [
-        { label: 'Kind', value: titleCase(rollup.usage_kind) },
-        {
-          label: 'Period',
-          value: `${titleCase(rollup.period_granularity)} ${formatTimestamp(rollup.period_start)}`,
-        },
-        { label: 'Units', value: `${rollup.units}` },
-        { label: 'Contract', value: rollup.contract_id },
       ];
     }
   }
@@ -4622,20 +4040,15 @@ const renderSetupDirectory = (
 ): void => {
   const section = append(doc, parent, 'section', 'seller-directory');
   section.setAttribute(SELLER_SETUP_DIRECTORY_ATTR, '');
-  appendText(doc, section, 'h4', 'Setup areas');
-  appendText(
-    doc,
-    section,
-    'p',
-    'Each area is its own screen. The state beside it is read from the server right now.',
-    'seller-section-copy',
-  );
   const providerKeys = SELLER_PROVIDERS.map((spec) => spec.readiness_key as string);
   const providersReady = readyCount(overview, providerKeys);
-  const senderReady = readyCount(overview, ['mail_sender']) === 1;
+  const sender = overview.readiness.find(item => item.key === 'mail_sender');
+  const senderReady = sender?.state === 'ready';
+  const senderState = !overview.settings.sender_mail_instance_id ? 'not chosen'
+    : senderReady ? 'ready' : sender?.state === 'needs_setup' ? 'unavailable' : 'unverified';
   const meta: Readonly<Record<SellerSetupSection, { readonly text: string; readonly state: string }>> = {
     defaults: {
-      text: `${overview.settings.default_grace_hours}h grace · sender ${senderReady ? 'ready' : 'not chosen'}`,
+      text: `${overview.settings.default_grace_hours}h grace · sender ${senderState}`,
       state: senderReady ? 'ready' : 'needs_setup',
     },
     providers: {
@@ -4829,12 +4242,15 @@ export const mountSellerPage = (
   const isListView = isSellerCollectionSubpage(subpage)
     && selectedItemId === null
     && createVariant === null;
+  const searchable = subpage === 'customers' || subpage === 'tiers' || subpage === 'offers' || subpage === 'usage';
+  const compactHeader = searchable || subpage === 'orders'
+    || (subpage === 'setup' && setupSection !== 'gateway');
   const continuityKey = isSellerCollectionSubpage(subpage) && createVariant === null
     ? `seller:${subpage}`
     : null;
   const rememberedList = continuityKey === null
     ? null
-    : readListContinuity(doc, continuityKey);
+    : readListContinuity<{ query: string; limit: number }>(doc, continuityKey);
   const scrollRoot = opts.scrollRoot ?? opts.host;
   const pageSize = Math.min(
     positiveWholeNumber(opts.pageSize, SELLER_DEFAULT_PAGE_SIZE),
@@ -4847,9 +4263,14 @@ export const mountSellerPage = (
         ? positiveWholeNumber(rememberedList?.page, 1)
         : positiveWholeNumber(opts.initialPage, 1)
     : rememberedList?.page ?? 1;
+  const savedSearch = searchable ? rememberedList?.filter : null;
+  let listFilter = savedSearch?.query ?? '';
+  let listLimit = savedSearch?.limit ?? pageSize;
   let pendingListRestore = isListView && rememberedList !== null;
   let phase: SellerPagePhase = 'loading';
   let overview: SellerOverview | null = null;
+  let usageRows: UsageRecord[] = [];
+  let updateUsage: ((now: number) => void) | null = null;
   let error: string | null = null;
   let mailInstances: readonly SellerMailInstanceOption[] | null = null;
   let mailListLoading = setupSection === 'defaults'
@@ -4858,10 +4279,20 @@ export const mountSellerPage = (
   let orders: readonly SellerOrder[] | null = null;
   let ordersTruncated = false;
   let ordersError: string | null = null;
-  let tierSyncFormMessage: SellerFormMessage | null = null;
-  let offerStateFormMessage: SellerFormMessage | null = null;
-  let offerCheckoutFormMessage: SellerFormMessage | null = null;
-  let settingsFormMessage: SellerFormMessage | null = null;
+  let providerEditor: ReturnType<typeof mountProviderImport> | null = null;
+  let providerDraft: ProviderDraft | null = null;
+  const providerBusy = (): boolean => providerEditor?.pending === true;
+  let offerEditor: OfferEditor | null = null;
+  let offerDraft: OfferDraft | null = null;
+  let offerMessage: { kind: 'link' | 'state'; text: string } | null = null;
+  const offerBusy = (): boolean => offerEditor?.pending === true;
+  let settingsFormMessage: string | null = null;
+  let defaultsEditor: ReturnType<typeof bindDefaultsEditor> | null = null;
+  let defaultsDraft: DefaultsDraft | null = null;
+  const defaultsBusy = (): boolean => defaultsEditor?.pending === true;
+  let tierEditor: TierEditor | null = null;
+  let tierDraft: TierDraft | null = null;
+  const tierBusy = (): boolean => tierEditor?.pending === true;
   let tierFormMessage: SellerFormMessage | null = null;
   // D-250 § D — its own message slot: a usage-limit save and a tier save are
   // separate forms on the same page, and sharing one status line would make a
@@ -4872,9 +4303,16 @@ export const mountSellerPage = (
   // The record a create screen just made: shown beneath the form with a link
   // to its own screen, so "what did I just create" needs no trip to the list.
   let createdTierId: string | null = null;
-  let issuedCustomerId: string | null = null;
+  let customerPending = false;
+  let customerDraft: CustomerDraft | null = null;
+  let readCustomerDraft: (() => CustomerDraft | null) | null = null;
+  let currentRefresh: HTMLButtonElement | null = null;
+  const delivery = createCustomerDelivery(doc, () => {
+    render();
+    const first = dynamicHost.querySelector?.<HTMLElement>('[data-recued-seller-customer-form-field], .seller-lifecycle-action summary');
+    first?.focus?.();
+  });
   let tierReapplyFormMessage: SellerFormMessage | null = null;
-  let customerFormMessage: SellerFormMessage | null = null;
   let customerLifecycleFormMessage: SellerFormMessage | null = null;
   let llmGatewayAckFormMessage: SellerFormMessage | null = null;
   let pendingLoad: Promise<void> = Promise.resolve();
@@ -4884,7 +4322,10 @@ export const mountSellerPage = (
   wrapper.setAttribute(SELLER_PAGE_ATTR, '');
   wrapper.setAttribute(SELLER_PAGE_STATE_ATTR, phase);
   wrapper.setAttribute(SELLER_PAGE_SUBPAGE_ATTR, subpage ?? 'directory');
+  if (compactHeader) wrapper.setAttribute('data-recued-seller-compact', '');
   wrapper.className = 'seller-page';
+  if (opts.runListOrders) wrapper.setAttribute('data-recued-seller-can-list-orders', '');
+  if (opts.runIssueManualCustomer) wrapper.setAttribute('data-recued-seller-can-issue', '');
   const dynamicHost = doc.createElement('div');
   dynamicHost.className = 'seller-page-content';
   wrapper.appendChild(dynamicHost);
@@ -4909,6 +4350,7 @@ export const mountSellerPage = (
     updateListContinuity(doc, continuityKey, {
       page,
       ...(itemId === undefined ? {} : { focusedId: itemId }),
+      ...(searchable ? { filter: { query: listFilter, limit: listLimit } } : {}),
       scroll: readListScroll(scrollRoot),
     });
   };
@@ -4977,10 +4419,75 @@ export const mountSellerPage = (
     );
   };
 
+  // Offers, usage and packages are paged locally. A search includes every page,
+  // while clearing the query returns to the addressed page.
+  const renderSearchableList = <T,>(
+    list: HTMLElement, collection: 'offers' | 'tiers' | 'usage', items: readonly T[],
+    match: (item: T, query: string) => boolean,
+    rows: (results: HTMLElement, items: readonly T[]) => void,
+  ): void => {
+    const prefix = collection === 'usage' ? 'usage' : collection === 'offers' ? 'offer' : 'tier';
+    const noun = SELLER_ITEM_NOUN[collection];
+    const search = append(doc, list, 'div', `${prefix}-search`);
+    const input = append(doc, search, 'input');
+    input.type = 'search';
+    input.maxLength = 180;
+    input.placeholder = collection === 'usage' ? 'Customer, package or period'
+      : collection === 'offers' ? 'Search offers' : 'Search by name, key or provider';
+    input.setAttribute('aria-label', collection === 'usage' ? 'Search usage' : `Search ${noun}s`);
+    input.value = listFilter;
+    const count = append(doc, search, 'span', `${prefix}-meta`);
+    count.setAttribute('role', 'status');
+    const results = append(doc, list, 'div', `${prefix}-results`);
+    const show = (): void => {
+      clearChildren(results);
+      const query = listFilter.trim().toLowerCase();
+      if (query) {
+        const matches = items.filter(item => match(item, query));
+        count.textContent = `${matches.length} of ${items.length}`;
+        if (!matches.length) {
+          if (collection === 'usage') updateUsage = null;
+          appendText(doc, results, 'p', collection === 'usage'
+            ? 'No matching usage. Try another customer, package or period.'
+            : collection === 'offers' ? 'No matching offers. Try a different name or price.'
+            : 'No matching packages. Try a different name or key.', 'seller-empty');
+          return;
+        }
+        rows(results, matches.slice(0, listLimit));
+        if (matches.length > listLimit) {
+          appendButton(doc, results, `Show more ${noun}s`, () => {
+            const firstNew = listLimit;
+            listLimit += pageSize;
+            show();
+            results.querySelectorAll<HTMLElement>(`[${SELLER_COLLECTION_ITEM_LINK_ATTR}]`)[firstNew]?.focus();
+          });
+        }
+        return;
+      }
+      count.textContent = `${items.length} ${noun}${items.length === 1 ? '' : 's'}`;
+      const paged = localPage(items);
+      rows(results, paged.rows);
+      if (paged.total > pageSize) renderSellerPager(doc, results, {
+        subpage: collection, page, pageSize, count: paged.rows.length, total: paged.total,
+        hasPrevious: page > 1, hasNext: page * pageSize < paged.total,
+      });
+    };
+    input.addEventListener('input', () => {
+      listFilter = input.value;
+      listLimit = pageSize;
+      if (continuityKey) updateListContinuity(doc, continuityKey, {
+        filter: { query: listFilter, limit: listLimit },
+      });
+      show();
+    });
+    show();
+  };
+
   interface SellerCrumb { readonly key: string; readonly label: string; readonly hash: string }
 
   /** The record's own name for the breadcrumb, once the overview is here. */
   const itemLabel = (): string => {
+    if (subpage === 'orders' && overview === null) return 'Order';
     if (selectedItemId === null || !isSellerCollectionSubpage(subpage) || overview === null) {
       return selectedItemId ?? '';
     }
@@ -4995,9 +4502,12 @@ export const mountSellerPage = (
       case 'offers':
         return overview.offers?.find((row) => row.offer_id === selectedItemId)?.display_name
           ?? selectedItemId;
-      case 'orders':
+      case 'orders': {
+        const order = orders?.find(row => row.order_key === selectedItemId);
+        return order ? orderOffer(order, overview) : 'Order';
+      }
       case 'usage':
-        return selectedItemId;
+        return usageRows.find(entry => entry.id === selectedItemId)?.name ?? 'Usage record';
     }
   };
 
@@ -5065,7 +4575,7 @@ export const mountSellerPage = (
     const created = overview.tiers.find((row) => row.tier_id === createdTierId);
     if (created === undefined) return;
     appendText(doc, host, 'h4', 'Just created');
-    renderTiers(doc, host, [created], true);
+    renderTiers(doc, host, [created], overview);
   };
 
   const appendCreateHost = (
@@ -5077,7 +4587,116 @@ export const mountSellerPage = (
     return host;
   };
 
+  // The mount has a single immutable detail address. Keep its operation
+  // separate from the latest list read and from the controls rebuilt by it.
+  let orderClose: OrderClose | null = null;
+  let orderResultFocus: HTMLElement | null = null;
+  let orderView = 0;
+  const closingOrder = (): boolean => orderClose?.state === 'pending';
+  const closeOrder = async (order: SellerOrder, view: number): Promise<void> => {
+    if (disposed || phase !== 'ready' || view !== orderView || !opts.runRecipe
+      || closingOrder() || ordersError || order.order_key !== selectedItemId
+      || !isCloseableStrandedOrder(order)) return;
+    const operation: OrderClose = {
+      handle: order.order_handle, customerId: order.customer_id, state: 'pending',
+    };
+    orderClose = operation;
+    render();
+    let reply: Awaited<ReturnType<SellerRecipeRunCaller>>;
+    try {
+      reply = await opts.runRecipe({
+        recipe_id: SELLER_ORDER_CLOSE_RECIPE_ID,
+        config: { order_handle: operation.handle },
+      });
+    } catch {
+      if (disposed) return;
+      // A transport failure says nothing about whether the write landed.
+      operation.state = 'uncertain';
+      render();
+      return;
+    }
+    if (disposed) return;
+    if (reply?.awaiting_approval || reply?.awaiting_peer) {
+      operation.state = reply.awaiting_approval ? 'approval' : 'waiting';
+      render();
+    } else if (reply?.success === false || reply?.errors?.length) {
+      operation.state = 'refused';
+      render();
+    } else if (reply?.success === true) {
+      operation.state = 'accepted';
+      await refresh();
+    } else {
+      operation.state = 'uncertain';
+      render();
+    }
+  };
+
+  const reconcileClose = (fresh: readonly SellerOrder[]): void => {
+    if (!orderClose) return;
+    const found = fresh.find(row => row.order_key === selectedItemId);
+    if (!found || found.order_handle !== orderClose.handle || found.customer_id !== orderClose.customerId) {
+      orderClose = null;
+      return;
+    }
+    if (found.phase === 'complete') {
+      orderClose.state = 'complete';
+    } else if (orderClose.state === 'complete' || !isCloseableStrandedOrder(found)) {
+      orderClose = null;
+    } else if (orderClose.state === 'uncertain') {
+      orderClose.state = 'checked';
+    }
+  };
+
+  const renderOrderResult = (): void => {
+    const restore = orderResultFocus !== null && orderResultFocus === doc.activeElement;
+    orderResultFocus = null;
+    if (!orderClose) return;
+    const state = orderClose.state;
+    const messages: Record<OrderCloseState, string> = {
+      pending: 'Closing this order…',
+      approval: 'The close request is waiting for approval.',
+      waiting: 'The close request is waiting for a response. Check again later.',
+      accepted: phase === 'loading' ? 'The close recipe succeeded. Checking the order…'
+        : error ? 'The close recipe succeeded. Check again to verify the order.'
+        : ordersError ? 'The close recipe succeeded, but the status check failed. Showing the last known details.'
+        : 'The close recipe succeeded, but the order still appears open. Check the order again.',
+      refused: 'The recipe declined to close this order. Review the run in Recipes before trying again.',
+      uncertain: 'The close request could not be confirmed. Check the order before trying again.',
+      checked: 'The previous request could not be confirmed. The latest check still shows this order open.',
+      complete: 'Order confirmed complete.',
+    };
+    const alert = state === 'refused' || state === 'uncertain' || (state === 'accepted' && phase !== 'loading');
+    const result = appendText(doc, dynamicHost, 'p', messages[state], 'order-result');
+    if (state === 'approval') {
+      const link = append(doc, result, 'a');
+      link.href = serializeShellRoute('approvals');
+      link.textContent = 'View approvals';
+    }
+    result.setAttribute(SELLER_ORDERS_STATUS_ATTR, '');
+    result.setAttribute('role', alert ? 'alert' : 'status');
+    result.setAttribute('data-kind', alert ? 'error' : state);
+    result.tabIndex = -1;
+    if (state === 'pending' || restore) {
+      orderResultFocus = result;
+      result.focus?.();
+    }
+  };
+
   const render = (): void => {
+    providerEditor?.detach();
+    providerEditor = null;
+    defaultsEditor?.detach();
+    defaultsEditor = null;
+    offerEditor?.detach();
+    offerEditor = null;
+    tierEditor?.detach();
+    tierEditor = null;
+    orderView += 1;
+    updateUsage = null;
+    if (subpage === 'usage') {
+      usageRows = phase === 'ready' && overview ? sellerUsageRecords(overview) : [];
+      preview.close(false);
+    }
     const restoreRefreshFocus = refreshFocusOwner !== null
       && doc.activeElement === refreshFocusOwner;
     if (!restoreRefreshFocus) refreshFocusOwner = null;
@@ -5087,6 +4706,7 @@ export const mountSellerPage = (
     const header = append(doc, dynamicHost, 'header', 'seller-subpage-header');
     header.setAttribute(SELLER_SUBPAGE_HEADER_ATTR, subpage ?? 'directory');
     const heading = append(doc, header, 'div', 'seller-subpage-heading');
+    let compactTitle: HTMLElement | null = null;
     const trail = breadcrumbTrail();
     const current = trail[trail.length - 1]!;
     if (subpage !== null) {
@@ -5098,38 +4718,52 @@ export const mountSellerPage = (
       back.setAttribute('href', parent.hash);
       back.textContent = `← Back to ${parent.label}`;
       heading.appendChild(back);
-      const crumbs = append(doc, heading, 'nav', 'seller-breadcrumb');
-      crumbs.setAttribute(SELLER_BREADCRUMB_ATTR, '');
-      crumbs.setAttribute('aria-label', 'Seller location');
-      const crumbList = append(doc, crumbs, 'ol');
-      trail.forEach((crumb, index) => {
-        const item = append(doc, crumbList, 'li');
-        if (index === trail.length - 1) {
-          appendText(doc, item, 'span', crumb.label).setAttribute('aria-current', 'page');
-          return;
+      if (compactHeader) {
+        if ((subpage === 'tiers' && detailTab !== null) || setupProvider !== null) {
+          back.setAttribute(SELLER_BREADCRUMB_LINK_ATTR, parent.key);
         }
-        const link = doc.createElement('a');
-        link.setAttribute('href', crumb.hash);
-        link.setAttribute(SELLER_BREADCRUMB_LINK_ATTR, crumb.key);
-        link.textContent = crumb.label;
-        item.appendChild(link);
-      });
-      appendText(doc, heading, 'h3', current.label);
+        compactTitle = appendText(doc, heading, 'h2', subpage === 'tiers' && detailTab !== null
+          ? `${current.label} ${itemLabel()}` : setupSection === 'defaults' ? 'Seller defaults'
+          : setupSection === 'providers' ? 'Import packages' : current.label);
+      } else {
+        const crumbs = append(doc, heading, 'nav', 'seller-breadcrumb');
+        crumbs.setAttribute(SELLER_BREADCRUMB_ATTR, '');
+        crumbs.setAttribute('aria-label', 'Seller location');
+        const crumbList = append(doc, crumbs, 'ol');
+        trail.forEach((crumb, index) => {
+          const item = append(doc, crumbList, 'li');
+          if (index === trail.length - 1) {
+            appendText(doc, item, 'span', crumb.label).setAttribute('aria-current', 'page');
+            return;
+          }
+          const link = doc.createElement('a');
+          link.setAttribute('href', crumb.hash);
+          link.setAttribute(SELLER_BREADCRUMB_LINK_ATTR, crumb.key);
+          link.textContent = crumb.label;
+          item.appendChild(link);
+        });
+        appendText(doc, heading, 'h3', current.label);
+      }
     }
-    appendText(doc, heading, 'p', screenDescription(), 'seller-subpage-description');
+    if (!compactHeader) {
+      appendText(doc, heading, 'p', screenDescription(), 'seller-subpage-description');
+    }
     const toolbar = append(doc, header, 'div', 'seller-toolbar');
+    const checkOrder = subpage === 'orders' && selectedItemId !== null
+      && (ordersError || error || orderClose?.state === 'uncertain' || orderClose?.state === 'accepted');
     const refreshButton = appendButton(
       doc,
       toolbar,
-      'Refresh',
+      checkOrder ? 'Check order again' : 'Refresh',
       () => {
-        if (phase === 'loading') return;
+        if (phase === 'loading' || customerPending || closingOrder() || tierBusy() || offerBusy() || defaultsBusy() || providerBusy() || refreshButton !== currentRefresh) return;
         refreshFocusOwner = doc.activeElement === refreshButton ? refreshButton : null;
         void refresh();
       },
       [[SELLER_REFRESH_ATTR, '']],
     );
-    refreshButton.disabled = phase === 'loading';
+    refreshButton.disabled = phase === 'loading' || closingOrder();
+    currentRefresh = refreshButton;
     if (restoreRefreshFocus && phase !== 'loading') {
       refreshFocusOwner = null;
       refreshButton.focus?.();
@@ -5137,7 +4771,9 @@ export const mountSellerPage = (
     // The section strip: every Seller area is one click away from every
     // screen, the current one marked, no trip through the directory needed.
     if (subpage !== null) {
-      const subnav = append(doc, header, 'nav', 'seller-subnav');
+      const menu = compactHeader ? append(doc, toolbar, 'details', 'seller-menu') : null;
+      if (menu) appendText(doc, menu, 'summary', 'Seller menu');
+      const subnav = append(doc, menu ?? header, 'nav', 'seller-subnav');
       subnav.setAttribute(SELLER_SUBNAV_ATTR, '');
       subnav.setAttribute('aria-label', 'Seller sections');
       for (const section of SELLER_SUBPAGES) {
@@ -5148,6 +4784,11 @@ export const mountSellerPage = (
         link.textContent = SELLER_SUBPAGE_META[section].label;
         subnav.appendChild(link);
       }
+    }
+    if (subpage === 'orders') renderOrderResult();
+    if (delivery.active()) {
+      delivery.render(dynamicHost, createVariant !== null
+        ? SELLER_CUSTOMER_FORM_STATUS_ATTR : SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR, SELLER_CUSTOMER_ROW_ATTR);
     }
     if (phase === 'loading') {
       const progress = appendText(
@@ -5190,144 +4831,111 @@ export const mountSellerPage = (
       case 'offers':
       {
         const offers = overview.offers ?? [];
-        const applyOfferResult = (
-          response: SellerOfferStateTransitionResponse,
-          message: SellerFormMessage,
-        ): void => {
-          if (disposed) return;
-          offerStateFormMessage = message;
-          offerCheckoutFormMessage = null;
-          overview = response.overview;
-          phase = 'ready';
-          error = null;
-          render();
-        };
-        const applyOfferCheckoutResult = (
-          response: SellerOfferCheckoutUrlUpdateResponse,
-          message: SellerFormMessage,
-        ): void => {
-          if (disposed) return;
-          offerCheckoutFormMessage = message;
-          offerStateFormMessage = null;
-          overview = response.overview;
-          phase = 'ready';
-          error = null;
-          render();
-        };
-        if (selectedItemId !== null) {
-          const offer = offers.find((row) => row.offer_id === selectedItemId);
-          if (offer === undefined) {
-            renderMissingItem('offers', selectedItemId);
-            break;
-          }
-          const detail = appendCollectionHost('offers', selectedItemId);
-          renderSellerOffers(
-            doc,
-            detail,
-            [offer],
-            opts.runTransitionOfferState,
-            offerStateFormMessage,
-            applyOfferResult,
-          );
-          if (opts.runSetOfferCheckoutUrl !== undefined) {
-            renderSellerOfferCheckoutLink(
-              doc,
-              detail,
-              offer,
-              opts.runSetOfferCheckoutUrl,
-              offerCheckoutFormMessage,
-              applyOfferCheckoutResult,
-            );
-          }
+        if (selectedItemId === null) {
+          const list = appendCollectionHost('offers', null);
+          renderSearchableList(list, 'offers', offers,
+            (o, query) => ['draft', 'active', 'paused', 'archived'].includes(query)
+              ? o.state === query
+              : [o.offer_id, o.display_name, o.description, o.state, formatSellerOfferPrice(o),
+                o.checkout_url ? formatCheckoutLinkCell(o.checkout_url) : 'no checkout link no link missing link']
+                .some(value => value.toLowerCase().includes(query)),
+            (results, rows) => renderOfferList(doc, results, rows, !!opts.runSetOfferCheckoutUrl, rememberCollection));
+          renderAccessOffersIntro(doc, list);
           break;
         }
-        const paged = localPage(offers);
-        const list = appendCollectionHost('offers', null);
-        renderSellerOffers(
-          doc,
-          list,
-          paged.rows,
-          undefined,
-          null,
-          applyOfferResult,
-          true,
-        );
-        renderSellerPager(doc, list, {
-          subpage: 'offers',
-          page,
-          pageSize,
-          count: paged.rows.length,
-          total: paged.total,
-          hasPrevious: page > 1,
-          hasNext: page * pageSize < paged.total,
+        const offer = offers.find(row => row.offer_id === selectedItemId);
+        if (!offer) {
+          renderMissingItem('offers', selectedItemId);
+          break;
+        }
+        const detail = appendCollectionHost('offers', selectedItemId);
+        const editor = new OfferEditor(offer, offerDraft, refreshButton, (fresh, draft, kind, text) => {
+          offerDraft = draft;
+          overview = fresh;
+          offerMessage = { kind, text };
+          const restore = doc.activeElement === doc.body || detail.contains?.(doc.activeElement);
+          render();
+          if (restore) dynamicHost.querySelector?.<HTMLElement>('.offer-status[data-kind="success"]')?.focus();
         });
-        renderAccessOffersIntro(doc, list);
+        offerEditor = editor;
+        const info = append(doc, detail, 'div', 'offer-summary');
+        info.setAttribute(SELLER_OFFERS_ATTR, '');
+        info.setAttribute(SELLER_OFFER_ROW_ATTR, offer.offer_id);
+        renderOfferIdentity(doc, info, offer, false);
+        if (offer.checkout_url) {
+          const destination = append(doc, info, 'div', 'offer-current');
+          renderOfferDestination(doc, destination, offer);
+        }
+        appendText(doc, info, 'p', checkoutHint(offer), !offer.checkout_url && offer.state === 'active'
+          ? 'offer-hint offer-warning' : 'offer-hint');
+        const notice: SellerFormMessage | null = offerMessage && { kind: 'success', text: offerMessage.text };
+        if (opts.runSetOfferCheckoutUrl) {
+          renderOfferCheckout(doc, detail, offer, editor, opts.runSetOfferCheckoutUrl,
+            offerMessage?.kind === 'link' ? notice : null);
+        } else if (offer.checkout_url) {
+          appendText(doc, detail, 'p', offer.checkout_url, 'offer-hint');
+        }
+        if (opts.runTransitionOfferState) {
+          renderOfferState(doc, detail, offer, editor, opts.runTransitionOfferState,
+            offerMessage?.kind === 'state' ? notice : null);
+        }
+        editor.syncControls();
+        renderOfferRecipes(doc, detail, offer);
         break;
       }
 
-      case 'orders':
-        if (opts.runListOrders === undefined) {
+      case 'orders': {
+        if (!opts.runListOrders) {
           renderUnavailable(
             'Recued cannot show orders',
             'This paired server does not expose the Seller orders list. Update the server to use this page.',
           );
           break;
         }
-        if (selectedItemId !== null) {
-          const order = orders?.find((row) => row.order_key === selectedItemId);
-          if (order === undefined) {
-            if (ordersError !== null) {
-              renderOrders(doc, appendCollectionHost('orders', selectedItemId), {
-                orders: null,
-                truncated: false,
-                error: ordersError,
-              });
-            } else {
-              renderMissingItem('orders', selectedItemId);
-            }
-            break;
-          }
-          const detail = appendCollectionHost('orders', selectedItemId);
-          renderOrders(doc, detail, {
-            ...(opts.runRecipe !== undefined ? { runRecipe: opts.runRecipe } : {}),
-            ...(opts.reloadOrders !== undefined
-              ? { reloadOrders: opts.reloadOrders }
-              : {}),
-            orders: [order],
-            truncated: false,
-            error: ordersError,
-          });
+        const selected = orders?.find(order => order.order_key === selectedItemId);
+        if (selectedItemId !== null && !selected && !ordersError) {
+          renderMissingItem('orders', selectedItemId);
           break;
         }
-        {
-          const list = appendCollectionHost('orders', null);
-          renderOrders(doc, list, {
-            orders,
-            truncated: ordersTruncated,
-            error: ordersError,
-            linkRows: true,
-          });
-          if (orders !== null) {
-            renderSellerPager(doc, list, {
-              subpage: 'orders',
-              page,
-              pageSize,
-              count: orders.length,
-              total: null,
-              hasPrevious: page > 1,
-              hasNext: ordersTruncated,
+        const host = appendCollectionHost('orders', selectedItemId);
+        const section = append(doc, host, 'section', 'order-workspace');
+        section.setAttribute(SELLER_ORDERS_ATTR, '');
+        if (ordersError && orderClose?.state !== 'accepted') {
+          const notice = appendText(doc, section, 'p', orders === null ? ordersError
+            : selectedItemId ? 'Showing the last known order. Check again for its current status.'
+            : 'Showing the last known orders. Refresh to check for changes.', 'order-warning');
+          notice.setAttribute('role', 'alert');
+          if (!orderClose) notice.setAttribute(SELLER_ORDERS_STATUS_ATTR, '');
+        }
+        if (selected) {
+          const view = orderView;
+          const readyForAction = !ordersError
+            && (!orderClose || orderClose.state === 'refused' || orderClose.state === 'checked');
+          const canClose = readyForAction && opts.runRecipe && isCloseableStrandedOrder(selected);
+          renderOrderDetail(doc, section, overview, selected,
+            canClose ? () => { void closeOrder(selected, view); } : null, readyForAction);
+        } else if (selectedItemId === null && orders !== null) {
+          if (page > 1 || ordersTruncated) {
+            renderSellerPager(doc, section, {
+              subpage: 'orders', page, pageSize, count: orders.length, total: null,
+              hasPrevious: page > 1, hasNext: ordersTruncated,
             });
           }
+          renderOrderList(doc, section, overview, orders, page, ordersTruncated);
         }
         break;
+      }
 
       case 'tiers':
       {
+        const editor = new TierEditor(tierDraft, refreshButton);
+        tierEditor = editor;
         const applyTierResult = (
           response: SellerManualTierUpsertResponse,
           message: SellerFormMessage,
         ): void => {
           if (disposed) return;
+          tierDraft = null;
           tierFormMessage = message;
           overview = response.overview;
           phase = 'ready';
@@ -5339,6 +4947,7 @@ export const mountSellerPage = (
           message: SellerFormMessage,
         ): void => {
           if (disposed) return;
+          tierDraft = null;
           tierUsageFormMessage = message;
           overview = response.overview;
           phase = 'ready';
@@ -5350,6 +4959,7 @@ export const mountSellerPage = (
           message: SellerFormMessage,
         ): void => {
           if (disposed) return;
+          tierDraft = null;
           tierReapplyFormMessage = message;
           overview = response.overview;
           phase = 'ready';
@@ -5370,11 +4980,14 @@ export const mountSellerPage = (
             renderCreatePassTierForm(
               doc,
               create,
+              editor,
+              overview.tiers,
               opts.runCreatePassTier,
               passTierFormMessage,
               passTierCreatedTemplateId,
               (response, message) => {
                 if (disposed) return;
+                tierDraft = null;
                 passTierFormMessage = message;
                 passTierCreatedTemplateId = response.template_contract_id;
                 createdTierId = response.tier.tier_id;
@@ -5397,7 +5010,8 @@ export const mountSellerPage = (
           renderManualTierForm(
             doc,
             create,
-            overview.tiers,
+            overview,
+            editor,
             opts.runUpsertManualTier,
             tierFormMessage,
             (response, message) => {
@@ -5446,6 +5060,7 @@ export const mountSellerPage = (
                 }]
               : []),
           ]);
+          renderTierIdentity(doc, detail, tier);
           if (detailTab === 'edit') {
             if (!manualEditable || opts.runUpsertManualTier === undefined) {
               renderUnavailable(
@@ -5459,11 +5074,12 @@ export const mountSellerPage = (
             renderManualTierForm(
               doc,
               detail,
-              overview.tiers,
+              overview,
+              editor,
               opts.runUpsertManualTier,
               tierFormMessage,
               applyTierResult,
-              tier.tier_id,
+              tier,
             );
             break;
           }
@@ -5484,13 +5100,13 @@ export const mountSellerPage = (
               overview.customers
                 .filter((customer) => customer.tier_id === tier.tier_id && customer.access_state !== 'closed')
                 .map((customer) => customer.customer_id),
+              editor,
               opts.runReapplyManualTier,
               tierReapplyFormMessage,
               applyReapplyResult,
             );
             break;
           }
-          renderTiers(doc, detail, [tier]);
           // D-250 § D — ⛔ NOT GATED ON `lifecycle_source`, unlike the two tabs
           // above. A Stripe-synced tier is minted with an empty policy, i.e.
           // UNLIMITED, and the manual-tier form cannot touch it — so gating this
@@ -5500,49 +5116,68 @@ export const mountSellerPage = (
               doc,
               detail,
               tier,
+              editor,
               opts.runSetTierUsagePolicy,
               tierUsageFormMessage,
               applyTierUsageResult,
             );
+          } else {
+            appendText(doc, detail, 'p', formatUsagePolicy(tier.usage_policy_json), 'tier-allowance');
           }
+          renderTierReference(doc, detail, tier, overview);
           break;
         }
 
-        const paged = localPage(overview.tiers);
         const list = appendCollectionHost('tiers', null);
-        renderListToolbar(doc, list, [
+        renderListToolbar(doc, header, [
           ...(opts.runUpsertManualTier !== undefined
-            ? [{ key: 'tiers:manual', label: 'New package you run yourself', hash: sellerCreateAddress('tiers', 'manual').hash }]
+            ? [{ key: 'tiers:manual', label: 'New package', hash: sellerCreateAddress('tiers', 'manual').hash }]
             : []),
           ...(opts.runCreatePassTier !== undefined
-            ? [{ key: 'tiers:pass', label: 'New timed pass', hash: sellerCreateAddress('tiers', 'pass').hash }]
+            ? [{ key: 'tiers:pass', label: 'New pass', hash: sellerCreateAddress('tiers', 'pass').hash }]
             : []),
         ]);
-        renderTiers(doc, list, paged.rows, true);
-        renderSellerPager(doc, list, {
-          subpage: 'tiers',
-          page,
-          pageSize,
-          count: paged.rows.length,
-          total: paged.total,
-          hasPrevious: page > 1,
-          hasNext: page * pageSize < paged.total,
-        });
+        const source = overview;
+        renderSearchableList(list, 'tiers', source.tiers,
+          (t, query) => query === 'active' || query === 'inactive'
+            ? t.active === (query === 'active')
+            : [t.tier_id, t.display_name, t.entitlement_key, t.door_id, t.template_contract_id,
+              tierSource(t), tierTerm(t)].some(value => value.toLowerCase().includes(query)),
+          (results, rows) => renderTiers(doc, results, rows, source));
         break;
       }
 
       case 'customers':
       {
+        if (delivery.active()) break;
+        const work: CustomerAction = {
+          begin: () => {
+            if (disposed || phase !== 'ready' || customerPending || refreshButton !== currentRefresh) return false;
+            customerPending = true;
+            refreshButton.disabled = true;
+            return true;
+          },
+          finish: () => {
+            if (refreshButton !== currentRefresh) return;
+            customerPending = false;
+            refreshButton.disabled = false;
+          },
+        };
         const applyLifecycleResult = (
           response: SellerManualCustomerLifecycleResponse,
           message: SellerFormMessage,
         ): void => {
           if (disposed) return;
-          customerLifecycleFormMessage = message;
+          work.finish();
+          if ('claim' in response) {
+            delivery.accept(response);
+            customerLifecycleFormMessage = null;
+          } else customerLifecycleFormMessage = message;
           overview = response.overview;
           phase = 'ready';
           error = null;
           render();
+          delivery.focus();
         };
         if (createVariant !== null) {
           // Its own screen: `#settings/seller/customers/new`.
@@ -5554,32 +5189,19 @@ export const mountSellerPage = (
             );
             break;
           }
-          renderManualCustomerForm(
-            doc,
-            create,
-            overview.tiers,
-            overview.readiness.some(
-              (item) => item.key === 'mail_sender' && item.state === 'ready',
-            ),
-            opts.runIssueManualCustomer,
-            customerFormMessage,
-            (response, message) => {
+          readCustomerDraft = renderManualCustomerForm(
+            doc, create, overview, opts.runIssueManualCustomer, customerDraft, work,
+            response => {
               if (disposed) return;
-              customerFormMessage = message;
-              issuedCustomerId = response.customer.customer_id;
+              work.finish();
+              readCustomerDraft = null;
+              customerDraft = null;
+              delivery.accept(response);
               overview = response.overview;
-              phase = 'ready';
-              error = null;
               render();
+              delivery.focus();
             },
           );
-          if (issuedCustomerId !== null) {
-            const issued = overview.customers.find((row) => row.customer_id === issuedCustomerId);
-            if (issued !== undefined) {
-              appendText(doc, create, 'h4', 'Just issued');
-              renderCustomers(doc, create, [issued], true);
-            }
-          }
           break;
         }
         if (selectedItemId !== null) {
@@ -5591,7 +5213,7 @@ export const mountSellerPage = (
             break;
           }
           const detail = appendCollectionHost('customers', selectedItemId);
-          renderCustomers(doc, detail, [customer]);
+          renderCustomers(doc, detail, [customer], overview.tiers);
           renderManualCustomerLifecycleControls(
             doc,
             detail,
@@ -5614,55 +5236,88 @@ export const mountSellerPage = (
                 : {}),
             },
             customerLifecycleFormMessage,
+            work,
             applyLifecycleResult,
           );
           break;
         }
 
-        const paged = localPage(overview.customers);
         const list = appendCollectionHost('customers', null);
-        renderListToolbar(doc, list, opts.runIssueManualCustomer !== undefined
+        renderListToolbar(doc, header, opts.runIssueManualCustomer !== undefined
           ? [{ key: 'customers:manual', label: 'Give someone access', hash: sellerCreateAddress('customers', 'manual').hash }]
           : []);
-        renderCustomers(doc, list, paged.rows, true);
-        renderSellerPager(doc, list, {
-          subpage: 'customers',
-          page,
-          pageSize,
-          count: paged.rows.length,
-          total: paged.total,
-          hasPrevious: page > 1,
-          hasNext: page * pageSize < paged.total,
+        const source = overview;
+        const search = append(doc, list, 'div', 'customer-search');
+        const input = append(doc, search, 'input');
+        input.type = 'search';
+        input.maxLength = 180;
+        input.placeholder = 'Search by email, ID or package';
+        input.setAttribute('aria-label', 'Search customers');
+        input.value = listFilter;
+        const count = append(doc, search, 'span', 'customer-meta');
+        count.setAttribute('role', 'status');
+        const results = append(doc, list, 'div', 'customer-results');
+        const packages = new Map(source.tiers.map(t => [t.tier_id, `${t.display_name} ${t.entitlement_key}`]));
+        const show = (): void => {
+          clearChildren(results);
+          const query = listFilter.trim().toLowerCase();
+          if (query) {
+            // Search all loaded records. Keep the page in the address intact
+            // so clearing the query always returns to the original slice.
+            const matches = source.customers.filter(c =>
+              [c.email, c.customer_id, c.source_customer_id, c.door_id, c.contract_id, c.lifecycle_source,
+                c.access_state, c.tier_id, packages.get(c.tier_id)].some(value => value?.toLowerCase().includes(query)));
+            count.textContent = `${matches.length} of ${source.customers.length}`;
+            if (!matches.length) {
+              appendText(doc, results, 'p', 'No matching customers. Try another ID, email or package.', 'seller-empty');
+              return;
+            }
+            renderCustomers(doc, results, matches.slice(0, listLimit), source.tiers, true);
+            if (matches.length > listLimit) {
+              appendButton(doc, results, 'Show more customers', () => {
+                const firstNew = listLimit;
+                listLimit += pageSize;
+                show();
+                results.querySelectorAll<HTMLElement>(`[${SELLER_COLLECTION_ITEM_LINK_ATTR}]`)[firstNew]?.focus();
+              });
+            }
+            return;
+          }
+          count.textContent = `${source.customers.length} ${source.customers.length === 1 ? 'customer' : 'customers'}`;
+          const paged = localPage(source.customers);
+          renderCustomers(doc, results, paged.rows, source.tiers, true);
+          if (paged.total > pageSize) renderSellerPager(doc, results, {
+            subpage: 'customers', page, pageSize, count: paged.rows.length, total: paged.total,
+            hasPrevious: page > 1, hasNext: page * pageSize < paged.total,
+          });
+        };
+        input.addEventListener('input', () => {
+          listFilter = input.value;
+          listLimit = pageSize;
+          if (continuityKey) updateListContinuity(doc, continuityKey, {
+            filter: { query: listFilter, limit: listLimit },
+          });
+          show();
         });
+        show();
         break;
       }
 
-      case 'usage':
-      {
+      case 'usage': {
         if (selectedItemId !== null) {
-          const rollup = overview.usage_rollups.find(
-            (row) => usageRollupId(row) === selectedItemId,
-          );
-          if (rollup === undefined) {
-            renderMissingItem('usage', selectedItemId);
-            break;
-          }
-          const detail = appendCollectionHost('usage', selectedItemId);
-          renderUsage(doc, detail, [rollup]);
+          const record = usageRows.find(entry => entry.id === selectedItemId);
+          if (!record) renderMissingItem('usage', selectedItemId);
+          else updateUsage = renderUsageDetail(doc, appendCollectionHost('usage', selectedItemId), record);
           break;
         }
-        const paged = localPage(overview.usage_rollups);
         const list = appendCollectionHost('usage', null);
-        renderUsage(doc, list, paged.rows, true);
-        renderSellerPager(doc, list, {
-          subpage: 'usage',
-          page,
-          pageSize,
-          count: paged.rows.length,
-          total: paged.total,
-          hasPrevious: page > 1,
-          hasNext: page * pageSize < paged.total,
-        });
+        if (usageRows.length === 0) {
+          appendText(doc, list, 'p', 'No usage recorded yet. Customer chat turns and tool calls will appear here.', 'seller-empty');
+          break;
+        }
+        renderSearchableList(list, 'usage', usageRows,
+          (entry, query) => query.split(/\s+/).every(term => entry.search.includes(term)),
+          (results, rows) => { updateUsage = renderUsageList(doc, results, rows, rememberCollection); });
         break;
       }
 
@@ -5678,9 +5333,10 @@ export const mountSellerPage = (
           section.setAttribute(SELLER_SETUP_SECTION_ATTR, setupSection);
           switch (setupSection) {
             case 'defaults':
-              renderSettings(doc, section, overview);
-              if (opts.runUpdateSellerSettings !== undefined) {
-                renderSettingsForm(
+              if (!opts.runUpdateSellerSettings) {
+                renderSettings(doc, section, overview);
+              } else {
+                defaultsEditor = renderSettingsForm(
                   doc,
                   section,
                   overview,
@@ -5691,11 +5347,15 @@ export const mountSellerPage = (
                     error: mailListError,
                   },
                   opts.runUpdateSellerSettings,
+                  defaultsDraft,
+                  refreshButton,
+                  opts.runGetOverview,
                   settingsFormMessage,
-                  (response, message) => {
+                  (fresh, draft, message) => {
                     if (disposed) return;
                     settingsFormMessage = message;
-                    overview = response.overview;
+                    defaultsDraft = draft;
+                    overview = fresh;
                     phase = 'ready';
                     error = null;
                     render();
@@ -5705,7 +5365,8 @@ export const mountSellerPage = (
               break;
             case 'providers':
               if (
-                opts.runSynchronizeProviderTiers === undefined
+                opts.runProviderImport === undefined
+                && opts.runSynchronizeProviderTiers === undefined
                 && opts.runSynchronizeStripeEntitlements === undefined
               ) {
                 renderUnavailable(
@@ -5714,23 +5375,14 @@ export const mountSellerPage = (
                 );
                 break;
               }
-              renderProviderTierSynchronizeForm(
-                doc,
-                section,
-                overview,
-                opts.runSynchronizeProviderTiers,
-                opts.runSynchronizeStripeEntitlements,
-                tierSyncFormMessage,
-                (refreshed, message) => {
-                  if (disposed) return;
-                  tierSyncFormMessage = message;
-                  overview = refreshed;
-                  phase = 'ready';
-                  error = null;
-                  render();
-                },
-                setupProvider,
-              );
+              providerEditor = mountProviderImport({
+                doc, parent: section, overview, refresh: refreshButton,
+                heading: compactTitle, provider: setupProvider, draft: providerDraft,
+                run: opts.runProviderImport,
+                sync: opts.runSynchronizeProviderTiers,
+                stripe: opts.runSynchronizeStripeEntitlements,
+                updated: fresh => { overview = fresh; },
+              });
               break;
             case 'gateway':
               renderLlmGateway(doc, section, overview);
@@ -5761,6 +5413,23 @@ export const mountSellerPage = (
         }
         break;
     }
+    if (tierEditor) {
+      const success = dynamicHost.querySelector?.<HTMLElement>('[data-kind="success"]');
+      if (success) {
+        const clearResult = (): void => { success.textContent = ''; };
+        dynamicHost.querySelector?.('.tier-editor')?.addEventListener('input', clearResult, { once: true });
+      }
+    }
+    if (tierEditor?.changedOnServer) {
+      const warning = appendText(doc, header, 'p', 'This package changed while you were editing. Review your draft against the latest values before saving.', 'tier-invalid');
+      warning.setAttribute('role', 'alert');
+    }
+    // The shell first focuses the short loading state. Once the fields
+    // arrive, reveal the top of the actual page without taking focus back.
+    if (compactHeader && !pendingListRestore && generation === 1
+      && doc.activeElement && doc.activeElement === wrapper.closest?.('[data-recued-settings-section]')) {
+      header.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    }
     if (
       pendingListRestore
       && phase === 'ready'
@@ -5790,8 +5459,16 @@ export const mountSellerPage = (
     const itemId = link.getAttribute(SELLER_COLLECTION_ITEM_LINK_ATTR);
     if (itemId === null) return;
     rememberCollection(itemId);
+    if (subpage === 'usage') {
+      const record = usageRows.find(entry => entry.id === itemId);
+      if (record) preview.open(usagePreview(record), link);
+      return;
+    }
     const noun = SELLER_ITEM_NOUN[subpage];
-    const title = link.textContent?.trim() || itemId;
+    const order = subpage === 'orders' ? orders?.find(row => row.order_key === itemId) : null;
+    const tier = subpage === 'tiers' ? overview?.tiers.find(t => t.tier_id === itemId) : null;
+    const offer = subpage === 'offers' ? overview?.offers?.find(o => o.offer_id === itemId) : null;
+    const title = tier?.display_name ?? offer?.display_name ?? (order && overview ? orderOffer(order, overview) : link.textContent?.trim() || itemId);
     preview.open({
       id: itemId,
       eyebrow: `${noun.charAt(0).toLocaleUpperCase()}${noun.slice(1)}`,
@@ -5844,20 +5521,27 @@ export const mountSellerPage = (
   wrapper.addEventListener('keydown', onCollectionKeyDown);
 
   const refresh = async (): Promise<void> => {
+    if (disposed || customerPending || closingOrder() || tierBusy() || offerBusy() || defaultsBusy() || providerBusy()) return;
+    if (providerEditor) providerDraft = providerEditor.draft();
+    if (defaultsEditor) defaultsDraft = defaultsEditor.draft();
+    if (offerEditor) offerDraft = offerEditor.draft();
+    if (tierEditor) tierDraft = tierEditor.draft();
+    if (readCustomerDraft) {
+      customerDraft = readCustomerDraft();
+      readCustomerDraft = null;
+    }
     const ownGeneration = ++generation;
     phase = 'loading';
     error = null;
-    tierSyncFormMessage = null;
+
     settingsFormMessage = null;
-    offerStateFormMessage = null;
-    offerCheckoutFormMessage = null;
+    offerMessage = null;
     tierFormMessage = null;
+    tierUsageFormMessage = null;
     passTierFormMessage = null;
     passTierCreatedTemplateId = null;
     createdTierId = null;
-    issuedCustomerId = null;
     tierReapplyFormMessage = null;
-    customerFormMessage = null;
     customerLifecycleFormMessage = null;
     llmGatewayAckFormMessage = null;
     mailListLoading = setupSection === 'defaults'
@@ -5869,6 +5553,7 @@ export const mountSellerPage = (
       (next) => {
         if (disposed || ownGeneration !== generation) return;
         overview = next;
+        if (delivery.active()) delivery.reconcile(next.customers);
         error = null;
       },
       (err) => {
@@ -5907,6 +5592,7 @@ export const mountSellerPage = (
             (response) => {
               if (disposed || ownGeneration !== generation) return;
               orders = response.orders;
+              reconcileClose(orders);
               ordersTruncated = response.truncated;
               ordersError = null;
             },
@@ -5926,6 +5612,26 @@ export const mountSellerPage = (
     await load;
   };
 
+  // Keep an open record, preview or list accurate at the UTC boundary
+  // without a network read or replacing focused controls.
+  let usageTimer: number | undefined;
+  const checkUsageDay = (): void => {
+    const view = doc.defaultView;
+    if (!view || disposed) return;
+    view.clearTimeout(usageTimer);
+    const now = Date.now();
+    updateUsage?.(now);
+    const active = preview.activeId();
+    if (active) {
+      const record = usageRows.find(entry => entry.id === active);
+      if (record) preview.update(usagePreview(record));
+    }
+    usageTimer = view.setTimeout(checkUsageDay, 86_400_000 - now % 86_400_000);
+  };
+  if (subpage === 'usage' && doc.defaultView) {
+    checkUsageDay();
+    doc.addEventListener?.('visibilitychange', checkUsageDay);
+  }
   pendingLoad = refresh();
 
   return {
@@ -5943,10 +5649,46 @@ export const mountSellerPage = (
     }),
     refresh,
     whenLoaded: () => pendingLoad,
+    hasInFlightWork: () => customerPending || closingOrder() || tierBusy() || offerBusy() || defaultsBusy() || providerBusy(),
+    unsavedChangesPrompt: () => {
+      if (!providerBusy() && (providerEditor ? providerEditor.draft().dirty : providerDraft?.dirty)) {
+        return 'Discard your unfinished package import?';
+      }
+      if ((defaultsEditor ? defaultsEditor.draft() : defaultsDraft) && !defaultsBusy()) {
+        return 'Discard your unsaved Seller defaults?';
+      }
+      if ((offerEditor ? offerEditor.draft() : offerDraft) && !offerBusy()) return 'Discard your unsaved checkout link?';
+      if ((tierEditor ? tierEditor.draft() : tierDraft) && !tierBusy()) return 'Discard your unsaved package changes?';
+      if (delivery.needsDelivery()) return 'Leave without the one-off link? You cannot retrieve it from the customer list.';
+      return (readCustomerDraft ? readCustomerDraft() : customerDraft)
+        ? 'Discard the unfinished customer access details?' : null;
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;
       generation += 1;
+      if (subpage === 'usage') {
+        doc.defaultView?.clearTimeout(usageTimer);
+        doc.removeEventListener?.('visibilitychange', checkUsageDay);
+      }
+      delivery.clear();
+      providerEditor?.detach();
+      providerEditor = null;
+      providerDraft = null;
+      defaultsEditor?.detach();
+      defaultsEditor = null;
+      defaultsDraft = null;
+      offerEditor?.detach();
+      offerEditor = null;
+      offerDraft = null;
+      tierEditor?.detach();
+      tierEditor = null;
+      tierDraft = null;
+      readCustomerDraft = null;
+      customerDraft = null;
+      currentRefresh = null;
+      orderClose = null;
+      orderResultFocus = null;
       refreshFocusOwner = null;
       wrapper.removeEventListener('click', onCollectionClick);
       wrapper.removeEventListener('keydown', onCollectionKeyDown);
@@ -5955,6 +5697,8 @@ export const mountSellerPage = (
     },
   };
 };
+
+const compact = '[data-recued-seller-compact]';
 
 export const SELLER_PAGE_STYLES = `
 ${REFERENCE_PROVENANCE_STYLES}
@@ -6336,29 +6080,6 @@ ${LIST_PREVIEW_STYLES}
   background: var(--accent-weak);
   text-decoration: underline;
 }
-[${SELLER_PAGE_ATTR}] .seller-offer-checkout-link {
-  white-space: nowrap;
-}
-[${SELLER_PAGE_ATTR}] .seller-table-nowrap {
-  white-space: nowrap;
-}
-[${SELLER_PAGE_ATTR}] .seller-offer-task-links {
-  display: grid;
-  gap: 4px;
-}
-[${SELLER_PAGE_ATTR}] .seller-offer-archive {
-  display: grid;
-  gap: 6px;
-}
-[${SELLER_PAGE_ATTR}] .seller-offer-archive summary {
-  box-sizing: border-box;
-  min-height: var(--wc-control-h, 40px);
-  padding: 8px 4px;
-  border-radius: var(--wc-radius, 9px);
-  color: var(--danger);
-  cursor: pointer;
-  font-weight: 600;
-}
 [${SELLER_PAGE_ATTR}] .seller-stat-grid,
 [${SELLER_PAGE_ATTR}] .seller-kv-grid {
   margin: 0;
@@ -6608,7 +6329,6 @@ ${LIST_PREVIEW_STYLES}
 }
 [${SELLER_PAGE_ATTR}] .seller-action-disclosure > summary:focus-visible,
 [${SELLER_PAGE_ATTR}] .seller-lifecycle-action > summary:focus-visible,
-[${SELLER_PAGE_ATTR}] .seller-offer-archive summary:focus-visible,
 [${SELLER_PAGE_ATTR}] .seller-advanced-settings summary:focus-visible,
 [${SELLER_PAGE_ATTR}] [${SELLER_COLLECTION_ITEM_LINK_ATTR}]:focus-visible,
 [${SELLER_PAGE_ATTR}] .seller-related-links a:focus-visible,
@@ -6684,4 +6404,71 @@ ${LIST_PREVIEW_STYLES}
     justify-content: flex-start;
   }
 }
+[data-recued-settings-section="seller"]:has(${compact}) > h2 { display: none; }
+${compact} {
+  container: seller-compact / inline-size;
+  overflow-wrap: anywhere;
+}
+${compact} :where(*) { min-width: 0; box-sizing: border-box; }
+${compact} .seller-page-content { gap: 12px; }
+${compact} .seller-subpage-header {
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+}
+${compact} .seller-subpage-heading { display: contents; }
+${compact} [data-recued-seller-back] { grid-area: 1 / 1; justify-self: start; }
+${compact} .seller-toolbar { grid-area: 1 / 2; gap: 8px; justify-self: end; }
+${compact} .seller-subpage-header h2 {
+  grid-area: 2 / 1 / auto / -1;
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.3;
+  letter-spacing: -.025em;
+}
+${compact} .seller-subpage-header:has(.seller-list-toolbar) h2 { grid-column-end: 2; }
+${compact} .seller-list-toolbar { grid-area: 2 / 2; justify-self: end; }
+${compact} .seller-menu > summary {
+  min-height: var(--wc-control-h);
+  align-content: center;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+${compact} .seller-toolbar:has(.seller-menu[open]) {
+  grid-area: 2 / 1 / auto / -1;
+  align-items: start;
+  flex-direction: row-reverse;
+  width: 100%;
+}
+${compact} .seller-subpage-header:has(.seller-menu[open]) :is(h2, .seller-list-toolbar) {
+  grid-row: 3;
+}
+${compact} .seller-menu[open] { flex: 1; }
+${compact} :is(button, a, summary, input, select, code):focus-visible,
+${compact} .customer-receipt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[data-recued-settings-section="seller"]:has(${compact}):focus-visible {
+  outline: none;
+}
+[data-recued-settings-section="seller"]:focus-visible ${compact} .seller-subpage-heading h2 {
+  padding-inline-start: 10px;
+  box-shadow: inset 3px 0 var(--accent);
+}
+@container seller-compact (max-width: 322px) {
+  ${compact} .seller-subpage-header { gap: 4px; }
+  ${compact} .seller-subpage-header [data-recued-seller-back] { grid-column: 1 / -1; }
+  ${compact} .seller-toolbar { grid-area: 2 / 1 / auto / -1; justify-self: start; }
+  ${compact} .seller-subpage-header h2 { grid-area: 3 / 1 / auto / -1; }
+  ${compact} .seller-subpage-header:has(.seller-list-toolbar) h2 { grid-column: 1 / -1; }
+  ${compact} .seller-subpage-header .seller-list-toolbar { grid-area: 4 / 1 / auto / -1; justify-self: start; margin-top: 6px; }
+  ${compact} .seller-subpage-header:has(.seller-menu[open]) .seller-list-toolbar { grid-row: 4; }
+}
+${SELLER_CUSTOMER_STYLES}
+${SELLER_ORDER_STYLES}
+${SELLER_OFFER_STYLES}
+${SELLER_TIER_STYLES}
+${SELLER_USAGE_STYLES}
+${SELLER_DEFAULTS_STYLES}
+${SELLER_PROVIDER_IMPORT_STYLES}
 `;

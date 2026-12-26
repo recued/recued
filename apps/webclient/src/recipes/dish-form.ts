@@ -39,6 +39,7 @@ import {
   type ConfigEditorOverlayHandle,
   type MailboxVariableCallers,
   type BrowserVariableCallers,
+  type ProjectVariableCallers,
   type MailTemplateVariableCallers,
   type RecordRefVariableSearch,
   RefPicker,
@@ -46,7 +47,7 @@ import {
 // D-410 slice 4a — where an AI automation's AI runs, asked as it is switched on; part 5a, and what it answers; part
 // 5b, and where its leads go and the largest discount it offers.
 import {
-  AI_AUTOMATION_ALIAS_NOTE, AI_AUTOMATION_COMMENT_MODEL_NOTE,
+  AI_AUTOMATION_ALIAS_NOTE, aiAutomationCommentModelNote,
   AI_AUTOMATION_LEAD_NEED_CHOICES,
   AI_AUTOMATION_LEAD_NOTE,
   AI_AUTOMATION_PLAYBOOK_CHOICES,
@@ -111,6 +112,9 @@ export interface OpenDishFormArgs {
   /** D-402 slice H2b — the owner's paired browsers: a setting the server says names one
    *  (`entry.browser_settings`) is a list of them by name. Absent ⇒ a text box. */
   readonly browsers?: BrowserVariableCallers;
+  /** The owner's projects: a setting the server says holds one, or several (`entry.project_settings`), is
+   *  chosen by title. Absent ⇒ a text box. */
+  readonly projects?: ProjectVariableCallers;
   /** D-320 — the recipe's slots, as `packs.connections.recipe` lists them. Absent
    *  (an older server, or the read failed) ⇒ no lines, and the dish's choice is
    *  left as it is. */
@@ -173,8 +177,8 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
       choices: args.aiModels.map((choice) => ({
         value: choice.id, label: choice.label, goesTo: comments ? choice.commentsGoTo ?? choice.label : choice.goesTo,
       })),
-      note: works === 'discord' ? `Use Automation to confirm the channel before background checks start. You review every reply. ${AI_AUTOMATION_COMMENT_MODEL_NOTE}`
-        : comments ? `You approve each public reply before it posts. ${AI_AUTOMATION_COMMENT_MODEL_NOTE}` : AI_AUTOMATION_ALIAS_NOTE,
+      note: works === 'discord' ? `Use Automation to confirm the channel before background checks start. You review every reply. ${aiAutomationCommentModelNote(true)}`
+        : comments ? `You approve each public reply before it posts. ${aiAutomationCommentModelNote(false)}` : AI_AUTOMATION_ALIAS_NOTE,
       empty: comments ? 'Set up a model in AI models and choose it on the Automation page. New comments wait until then.'
         : 'No model is set up. You can switch it on now: it hands no email to an AI until you set one up in AI models and choose it on the Automation page.',
     }
@@ -235,6 +239,9 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
       : {}),
     ...(args.browsers !== undefined && (entry.browser_settings?.length ?? 0) > 0
       ? { browsers: { settings: entry.browser_settings!, callers: args.browsers } }
+      : {}),
+    ...(args.projects !== undefined && (entry.project_settings?.length ?? 0) > 0
+      ? { projects: { settings: entry.project_settings!, callers: args.projects } }
       : {}),
     onConfirm: async (rawConfig, extras) => {
       // D-320 — the lines' choice, and the settings it now stands in for. A slot

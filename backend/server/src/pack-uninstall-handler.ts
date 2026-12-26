@@ -11,7 +11,10 @@
  *    2. Pack-owned recipes — `recipeStore.listForPack(<slug>)` walks
  *       the per-pair recipe rows and returns the recipe_ids whose
  *       `pack_slug` column matches the uninstalling slug. Each id
- *       drops via `recipeStore.delete()`; the manifest's `recipes[]`
+ *       drops via `recipeStore.delete()`, except one that another
+ *       installed pack has too, or that the owner had on its own: those
+ *       stay, with that pack or as the owner's (`recipesThatStay`). The
+ *       manifest's `recipes[]`
  *       is NOT used as the iteration source so:
  *         - recipes the pack installed at v1 but not present in v2's
  *           manifest still get dropped (cross-version drift survives);
@@ -70,10 +73,10 @@ import {
   type SellerInstallAudienceStore,
 } from './ingredient-authoring/install-composition.js';
 import type { ManifestRegistry } from './manifest-loader.js';
-import { getInstalledPack, privateByoDropIds, removePackInventory } from './pack-inventory.js';
+import { getInstalledPack, installedWithoutApp, privateByoDropIds, removePackInventory } from './pack-inventory.js';
 // D-220 Slice B — pack-shipped intake templates leave with their pack.
 import { removePackReceptionTemplates } from './pack-reception-templates.js';
-import type { RecipeStore } from './recipe-store.js';
+import { isOwnersOwn, type RecipeStore } from './recipe-store.js';
 import type { RecipeRunnabilityBroadcaster } from './recipe-runnability-handler.js';
 import type { McpBodyVisibilityStore } from './storage/mcp-body-visibility-store.js';
 import {
@@ -536,16 +539,17 @@ export const handlePacksUninstall = async (
   // vendor connection's profile shrinks to the re-derivation sans this pack's
   // granted groups). The walk returns every SURVIVOR-relevant worsening; we split
   // it by `after` — BLOCKED → `would_disable`, DEGRADED → `would_degrade` —
-  // excluding this pack's OWN recipes from both (they're being deleted, listed in
-  // `removed.recipes`, not "disabled"). Best-effort + gated on the optional
+  // excluding this pack's OWN recipes from both but the ones that stay (the others are
+  // being deleted, listed in `removed.recipes`, not "disabled"). Best-effort + gated on the optional
   // thunk; a read failure must never abort the uninstall.
   const wouldDisable: RunnabilityTransition[] = [];
   const wouldDegrade: RunnabilityTransition[] = [];
   if (deps.computeWouldWorsen) {
     try {
-      const owned = new Set(deps.recipeStore.listForPack(pack_slug));
+      const staying = recipesThatStay(deps, pack_slug);
+      const going = new Set(deps.recipeStore.listForPack(pack_slug).filter((id) => !staying.has(id)));
       for (const t of deps.computeWouldWorsen(pack_slug)) {
-        if (owned.has(t.recipe_id)) continue;
+        if (going.has(t.recipe_id)) continue;
         if (t.after === 'blocked') wouldDisable.push(t);
         else if (t.after === 'degraded') wouldDegrade.push(t);
       }
@@ -677,8 +681,10 @@ export const handlePacksUninstall = async (
   // gone rows so concurrent uninstall (e.g. two tabs racing) converges
   // cleanly without double-counting.
   let ownedRecipeIds: string[];
+  let staying: ReturnType<typeof recipesThatStay>;
   try {
     ownedRecipeIds = deps.recipeStore.listForPack(pack_slug);
+    staying = recipesThatStay(deps, pack_slug);
   } catch (e) {
     return {
       result: {
@@ -697,8 +703,10 @@ export const handlePacksUninstall = async (
   for (const recipe_id of ownedRecipeIds) {
     try {
       review.check?.();
-      const removed = deps.recipeStore.delete(recipe_id);
-      if (removed) removedRecipes.push(recipe_id);
+      const stays = staying.get(recipe_id);
+      if (stays?.their_copy) deps.recipeStore.giveBackOwnCopy?.(recipe_id, pack_slug);
+      else if (stays !== undefined) deps.recipeStore.moveToPack?.(recipe_id, pack_slug, stays.pack_slug);
+      else if (deps.recipeStore.delete(recipe_id)) removedRecipes.push(recipe_id);
     } catch (e) {
       return {
         result: {
@@ -714,6 +722,11 @@ export const handlePacksUninstall = async (
         },
       };
     }
+  }
+  try {
+    deps.recipeStore.forgetEarlierPack?.(pack_slug);
+  } catch {
+    /* best-effort — a pack that is not installed keeps nothing (`recipesThatStay`) */
   }
 
   // D-165 P3.1 — drop this pack's contract inventory (installed_pack +
@@ -937,9 +950,49 @@ export const handlePacksUninstall = async (
   };
 };
 
+/** A recipe that stays when the pack that holds it goes: with another pack, or with none, as the owner's own. */
+export interface StayingRecipe {
+  readonly pack_slug: string | null;
+  /** The copy the owner had on its own takes the place of the pack's (`giveBackOwnCopy`). Otherwise the one in use stays. */
+  readonly their_copy?: true;
+}
+
+/** D-182, amended 2026-12-23 — the recipes a pack holds that something else has too. A removal leaves these, so it takes only
+ *  what the pack brought. Deleting them took the recipe's automations from a pack nobody removed, and a recipe the owner
+ *  had installed on its own.
+ *
+ *  Another installed pack that has it comes first; of several, the one installed last. Not when either of the two brings an
+ *  app of its own: the copy is tied to the removed pack's app and stops with it.
+ *  Then the owner, who had it on its own before a pack took it over. The copy in use stays, so nothing they set up on it
+ *  changes, unless it is tied to the removed pack's app, or older than theirs, or theirs is their own work (`isOwnersOwn`).
+ *
+ *  The one answer for the removal, its review and its preview. */
+export const recipesThatStay = (
+  deps: Pick<PackUninstallRpcDeps, 'recipeStore' | 'contractStore'>,
+  pack_slug: string,
+): ReadonlyMap<string, StayingRecipe> => {
+  const { recipeStore, contractStore } = deps;
+  const noApp = (slug: string): boolean => contractStore !== undefined && installedWithoutApp(contractStore, slug);
+  const untied = noApp(pack_slug);
+  const stay = new Map<string, StayingRecipe>();
+  for (const recipe_id of recipeStore.listForPack(pack_slug)) {
+    const other = untied ? recipeStore.earlierPacks?.(recipe_id).find(noApp) : undefined;
+    if (other !== undefined) {
+      stay.set(recipe_id, { pack_slug: other });
+      continue;
+    }
+    const own = recipeStore.ownCopy?.(recipe_id), held = recipeStore.getStored(recipe_id);
+    if (own == null || held === null) continue;
+    const asGood = untied && !isOwnersOwn(own, held) && held.version >= own.version;
+    stay.set(recipe_id, asGood ? { pack_slug: null } : { pack_slug: null, their_copy: true });
+  }
+  return stay;
+};
+
 /** D-304 — what deleting a pack removes with its recipes: their schedules, the
  *  automations the owner set up on them, and how many have saved settings. The
- *  recipes are the ones the uninstall would delete: the pack's own rows, and a
+ *  recipes are the ones the uninstall would delete: the pack's own rows but those that
+ *  stay (`recipesThatStay`), and a
  *  Records pack's rows under its catalog id (the uninstall's own resolution). Nothing
  *  to count on a server that cannot say (no store reader): all zero, so the
  *  confirmation adds no line rather than a wrong one. */
@@ -951,7 +1004,8 @@ export const previewPackUninstall = async (
   if (pack_slug === '') throw new RpcError('bad_request', 'packs.uninstall_preview: pack_slug must be a non-empty string');
   const owned = deps.getRecipeOwnedState?.();
   if (owned === undefined) return { schedules: 0, automations: 0, recipes_with_settings: 0 };
-  const recipeIds = new Set(deps.recipeStore.listForPack(pack_slug));
+  const staying = recipesThatStay(deps, pack_slug);
+  const recipeIds = new Set(deps.recipeStore.listForPack(pack_slug).filter((id) => !staying.has(id)));
   for (const namespace of deps.recordsStore?.listNamespaces() ?? []) {
     if (namespace.owner.pack_slug !== pack_slug) continue;
     for (const id of deps.recipeStore.listForPack(await recordsCatalogSlug(namespace.owner))) recipeIds.add(id);

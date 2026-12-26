@@ -38,6 +38,7 @@
 
 import { MESSENGER_VENDOR_SLUGS, type NotificationSubtype } from '@recued/contracts';
 import type { ConnectionKindHandler } from '@recued/ingredients';
+import type { AuditLogStore } from '@recued/storage';
 import { bootChatTransportChannel } from './notification/chat-transport/boot.js';
 import { bootEmailChannel } from './notification/email/boot.js';
 import { bootInAppChannel } from './notification/in-app/boot.js';
@@ -71,7 +72,13 @@ export interface NotificationChannelBootDeps {
   /** D-312 — the server's own broadcast of a notification to its paired
    *  clients. The in-app channel falls back to it when no in-app connection is
    *  enrolled: in-app has no credentials and no destination to enroll. */
-  emitInApp?: (body: { text: string; title?: string; link_url?: string; mentions?: readonly NotificationMention[] }) => void;
+  emitInApp?: (
+    body: { text: string; title?: string; link_url?: string; mentions?: readonly NotificationMention[] },
+    /** The kept notice this is (`auditLog`), so the app matches the two. */
+    activity_id?: string,
+  ) => void;
+  /** Where the in-app channel keeps a recipe's notice (`bootInAppChannel`). Absent ⇒ sent, not kept. */
+  auditLog?: Pick<AuditLogStore, 'logActivity'>;
   /** D-325 P31/P43 — the owner's named connection (`SubtypeDispatcherDeps`). */
   selectConnection?: SubtypeDispatcherDeps['selectConnection'];
 }

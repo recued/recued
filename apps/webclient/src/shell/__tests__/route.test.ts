@@ -36,6 +36,7 @@ import {
   serializeChatSessionAddress,
   serializeDataEntityVerificationAddress,
   serializeLogsRunAddress,
+  serializeRecipeRunsAddress,
   serializeShellRoute,
   serializeSourceRecordAddress,
   serializeSourceRecordVerificationAddress,
@@ -569,12 +570,19 @@ describe('§D.shell — Logs run → Chat action round-trip routes', () => {
     });
   });
 
+  it('opens the runs of one workflow, and all of Logs when that workflow is not known', () => {
+    expect(serializeRecipeRunsAddress('me/daily brief')).toBe('#logs/recipe/me%2Fdaily%20brief');
+    expect(parseLogsRunAddress(parseShellRoute(serializeRecipeRunsAddress('mail-send')))).toBeNull();
+    for (const unknown of [undefined, null, '']) expect(serializeRecipeRunsAddress(unknown)).toBe('#logs');
+  });
+
   it('rejects Logs subviews and incomplete or ambiguous Chat return tails', () => {
     expect(parseLogsRunAddress(parseShellRoute('#logs'))).toBeNull();
     expect(parseLogsRunAddress(parseShellRoute('#logs/active'))).toBeNull();
     expect(parseLogsRunAddress(
       parseShellRoute('#logs/recipe/mail-send'),
     )).toBeNull();
+    expect(parseLogsRunAddress(parseShellRoute('#logs/contract/door_alpha'))).toBeNull();
     expect(parseLogsRunAddress(
       parseShellRoute('#logs/run-1/return/chat/session/chat-1'),
     )).toBeNull();
@@ -675,6 +683,14 @@ describe('D-410 part 5d, step 4a — a stored file opened to read it', () => {
     // The server's `aiAutomationFileLink` writes this string, and the composed server's test pins it there.
     expect(href).toBe(`#data/files/record/received/file%3A${'a'.repeat(32)}/preview`);
     expect(parseSourceRecordAddress(parseShellRoute(href))).toEqual({ tab: 'files', collectionSlug: 'received', recordId: FILE, preview: true });
+  });
+
+  it('round-trips a Saved files record with the version somebody sent for it, and only of a file', () => {
+    const href = serializeSourceRecordAddress({ tab: 'files', collectionSlug: 'received', recordId: FILE, newVersion: true });
+    expect(href).toBe(`#data/files/record/received/file%3A${'a'.repeat(32)}/new-version`);
+    expect(parseSourceRecordAddress(parseShellRoute(href))).toEqual({ tab: 'files', collectionSlug: 'received', recordId: FILE, newVersion: true });
+    expect(parseSourceRecordAddress(parseShellRoute('#data/mail/record/work/m-1/new-version'))).toBeNull();
+    expect(parseSourceRecordAddress(parseShellRoute(`${href}/more`))).toBeNull();
   });
 
   it('only a file opens with its preview: another tab\'s, or anything after it, is no address; a source named so is a source', () => {

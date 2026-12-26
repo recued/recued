@@ -22,7 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
-import { CalendarAdapterError, type CalendarCollectionCaps } from '@recued/contracts';
+import { CalendarAdapterError, deriveCollectionSourceFreshness, type CalendarCollectionCaps } from '@recued/contracts';
 
 import { createBlobStore } from '../../../storage/blob-store.js';
 import { createInstanceStore, type CollectionInstanceStore } from '../../instance-store.js';
@@ -47,7 +47,7 @@ interface Harness {
   close(): Promise<void>;
 }
 
-const harness = (opts: { connect?: Error; initialScan?: Error } = {}): Harness => {
+const harness = (opts: { connect?: Error; initialScan?: Error; errors?: { error_count_24h: number; last_error_at?: number } } = {}): Harness => {
   const dir = mkdtempSync(join(tmpdir(), 'cal-sync-clock-'));
   const dataDir = join(dir, 'data');
   mkdirSync(dataDir, { recursive: true });
@@ -66,7 +66,7 @@ const harness = (opts: { connect?: Error; initialScan?: Error } = {}): Harness =
     async initialScan() { if (opts.initialScan) throw opts.initialScan; },
     async startSync() { return async () => {}; },
     async close() {},
-    health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0, pending_series_expansions: 0 }),
+    health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0, pending_series_expansions: 0, ...opts.errors }),
     onSyncOutcome(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -110,6 +110,13 @@ describe("a calendar's sync time", () => {
     expect(row(h).last_synced_at).toBeNull();
     await h.collection.sync.start();
     expect(row(h)).toMatchObject({ auth_state: 'healthy', last_synced_at: T0 });
+  });
+
+  it('⛔ an error is no longer its state once a whole poll has succeeded, and is again when one fails after that', async () => {
+    h = harness({ errors: { error_count_24h: 1, last_error_at: T0 + 10_000 } }); const behind = (): boolean => deriveCollectionSourceFreshness(h!.collection.health(), T0 + 30_000).stale;
+    await h.collection.sync.start(); expect(behind()).toBe(true);
+    h.poll({ ok: true, at: T0 + 30_000 }); expect(h.collection.health()).toMatchObject({ error_count_24h: 1, synced_since_errors: true }); expect(behind()).toBe(false);
+    h.poll({ ok: false, failure: 'transient', at: T0 + 60_000 }); expect(behind()).toBe(true);
   });
 
   it('a poll that finds nothing moves it, at most once a minute', async () => {

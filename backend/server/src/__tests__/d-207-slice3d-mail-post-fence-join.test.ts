@@ -31,7 +31,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
-import { createConnectionNotificationHandler } from '@recued/ingredients';
+import { createConnectionNotificationHandler, IngredientError } from '@recued/ingredients';
 import { createBlobStore } from '../storage/blob-store.js';
 import { createMailCollection } from '../collections/mail/mail-collection.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
@@ -164,5 +164,17 @@ describe('D-207 3d — mail-post reaches the fence', () => {
     );
     expect(createMailSendClaimStore(db).get(RID)).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // 2026-12-25 — the kernel's send had this since D-145; this lane passed the provider's own error on, which reads as failed.
+  it('⛔ a send whose line broke is unsure, never failed; one that provably never left stays failed', async () => {
+    const params = { to: ['customer@example.com'], subject: 'Brief', body: 'Attached.' };
+    const code = (details: Record<string, unknown>, own = 'MAIL_SEND_NETWORK_FAILED') => {
+      const send = vi.fn(async () => { throw new IngredientError(own, 'The mail server said nothing.', details); });
+      return wireLikeBoot(send)(row(), params, call()).then(() => 'sent', (error: { code?: string }) => error.code);
+    };
+    expect(await code({})).toBe('ACTION_DELIVERY_UNCERTAIN');
+    expect(await code({ not_sent: true })).toBe('MAIL_SEND_NETWORK_FAILED');
+    expect(await code({}, 'MAIL_SEND_RECIPIENT_INVALID')).toBe('MAIL_SEND_RECIPIENT_INVALID');
   });
 });

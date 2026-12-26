@@ -58,6 +58,7 @@ export const renderHousekeepingCustomWindowFields = (
     <select
       id="${e(id)}"
       aria-label="${e(label)}"
+      aria-describedby="housekeeping-window-hint"
       data-action="${e(action)}"
       class="housekeeping-custom-hour"
       ${props.saving ? 'disabled' : ''}
@@ -75,6 +76,7 @@ export const renderHousekeepingCustomWindowFields = (
         <label for="housekeeping-custom-budget">Cycle budget (ms)</label>
         <input
           id="housekeeping-custom-budget"
+          aria-describedby="housekeeping-budget-hint"
           type="number"
           inputmode="numeric"
           min="${HOUSEKEEPING_CYCLE_BUDGET_MIN_MS}"
@@ -83,7 +85,9 @@ export const renderHousekeepingCustomWindowFields = (
           data-action="housekeeping-custom-budget"
           ${props.saving ? 'disabled' : ''}
         />
-        <span class="housekeeping-custom-hint">[${HOUSEKEEPING_CYCLE_BUDGET_MIN_MS}, ${HOUSEKEEPING_CYCLE_BUDGET_MAX_MS}]</span>
+        <span id="housekeeping-budget-hint" class="housekeeping-custom-hint">
+          Allow ${HOUSEKEEPING_CYCLE_BUDGET_MIN_MS.toLocaleString()} to ${HOUSEKEEPING_CYCLE_BUDGET_MAX_MS.toLocaleString()} ms per cycle.
+        </span>
       </div>
       <div class="housekeeping-custom-row">
         <label for="housekeeping-custom-interval">Cycle interval (minutes)</label>
@@ -102,7 +106,11 @@ export const renderHousekeepingCustomWindowFields = (
         ${renderHourSelect('housekeeping-custom-start', 'housekeeping-custom-start', startHour, 'Run window start hour')}
         <span class="housekeeping-custom-window-sep">and</span>
         ${renderHourSelect('housekeeping-custom-end', 'housekeeping-custom-end', endHour, 'Run window end hour')}
-        <span class="housekeeping-custom-hint">(local time, end exclusive — crosses midnight when start &gt; end)</span>
+        <span id="housekeeping-window-hint" class="housekeeping-custom-hint" role="status">
+          ${startHour !== undefined && startHour === endHour
+            ? 'Matching hours leave no time for maintenance. Choose a different end hour to allow runs.'
+            : 'Uses the server’s configured time zone. The window can cross midnight and closes at the end hour.'}
+        </span>
       </div>
     </div>
   `;

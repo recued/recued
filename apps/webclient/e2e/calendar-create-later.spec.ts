@@ -36,10 +36,10 @@ const createWeeklyEvent = async (page: Page, title: string, starts: string, ends
   await editor.getByLabel('Title', { exact: true }).fill(title);
   await editor.getByLabel('Starts', { exact: true }).fill(starts);
   await editor.getByLabel('Ends', { exact: true }).fill(ends);
-  await editor.getByRole('checkbox', { name: 'Repeat weekly', exact: true }).check();
+  await editor.getByLabel('Repeats', { exact: true }).selectOption('weekly');
   await editor.getByLabel('Ends on', { exact: true }).fill(until);
-  await editor.getByRole('button', { name: 'Create weekly series', exact: true }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Weekly series created on this server.' })).toBeVisible();
+  await editor.getByRole('button', { name: 'Create series', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Series created on this server.' })).toBeVisible();
 };
 const openSeriesMove = async (page: Page, recordId: string, sourceId: string) => {
   await page.evaluate(hash => window.__app.setHash(hash), serializeSourceRecordAddress({
@@ -202,7 +202,7 @@ test('previews weekly local times across the clock change and checks an interrup
     const editor = form(page);
     await editor.getByLabel('Starts', { exact: true }).fill('2026-10-25T09:00');
     await editor.getByLabel('Ends', { exact: true }).fill('2026-10-25T10:00');
-    await editor.getByRole('checkbox', { name: 'Repeat weekly', exact: true }).check();
+    await editor.getByLabel('Repeats', { exact: true }).selectOption({ label: 'Every week on Sunday' });
     const endDate = editor.getByLabel('Ends on (optional)', { exact: true });
     await endDate.fill('2026-11-01');
     const dates = editor.locator('[data-calendar-series-preview]').getByRole('listitem');
@@ -214,7 +214,7 @@ test('previews weekly local times across the clock change and checks an interrup
     await expect(endDate).toHaveValue('2026-11-01');
 
     f.loseNextReply();
-    await editor.getByRole('button', { name: 'Create weekly series', exact: true }).click();
+    await editor.getByRole('button', { name: 'Create series', exact: true }).click();
     const checkSave = editor.getByRole('button', { name: 'Check save', exact: true });
     await expect(checkSave).toBeVisible();
     expect(f.requests[0]).toMatchObject({ start_at: Date.parse('2026-10-25T16:00Z'), timezone: 'America/Los_Angeles',
@@ -224,7 +224,7 @@ test('previews weekly local times across the clock change and checks an interrup
     await expect(endDate).toHaveValue('2026-11-01');
     await expect(endDate).toBeDisabled();
     await checkSave.click();
-    await expect(page.getByRole('status').filter({ hasText: 'Weekly series created in Google Calendar' })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: 'Series created in Google Calendar' })).toBeVisible();
     expect(f.requests[1]).toEqual(f.requests[0]);
     expect(f.providerCalls()).toBe(1);
     expect(await stored(page)).toEqual([]);
@@ -243,9 +243,9 @@ test('creates a Recued calendar series and manages one occurrence or the remaini
     await editor.getByLabel('Title', { exact: true }).fill('Weekly rehearsal');
     await editor.getByLabel('Starts', { exact: true }).fill('2026-10-25T16:00');
     await editor.getByLabel('Ends', { exact: true }).fill('2026-10-25T17:00');
-    await editor.getByRole('checkbox', { name: 'Repeat weekly', exact: true }).check();
+    await editor.getByLabel('Repeats', { exact: true }).selectOption({ label: 'Every week on Sunday' });
     const end = editor.getByLabel('Ends on', { exact: true });
-    const create = editor.getByRole('button', { name: 'Create weekly series', exact: true });
+    const create = editor.getByRole('button', { name: 'Create series', exact: true });
     await create.click();
     expect(await end.evaluate((input: HTMLInputElement) => input.validity.valueMissing)).toBe(true);
     expect(f.requests).toHaveLength(0);
@@ -256,7 +256,7 @@ test('creates a Recued calendar series and manages one occurrence or the remaini
     f.loseNextReply();
     await create.click();
     await editor.getByRole('button', { name: 'Check save', exact: true }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Weekly series created on this server.' })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: 'Series created on this server.' })).toBeVisible();
 
     const rows = f.records();
     expect(rows).toHaveLength(5);
@@ -287,6 +287,86 @@ test('creates a Recued calendar series and manages one occurrence or the remaini
     await finish.getByRole('button', { name: 'End series from here', exact: true }).click();
     await expect(fourth.getByRole('status').filter({ hasText: 'Series ended from this date.' })).toBeVisible();
     expect(f.records().map(record => record.hot_fields.status)).toEqual(['confirmed', 'cancelled', 'confirmed', 'cancelled', 'cancelled']);
+  } finally { await f.dispose(); }
+});
+
+for (const [width, height] of [[390, 720], [1280, 800]] as const) {
+  test(`gives a class its own alert, then changes it on later dates and puts one back at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.clock.setFixedTime(new Date('2026-10-31T12:00Z'));
+    const f = await installCalendarRecoveryFixture(page, undefined, { local: true });
+    const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+    const alerts = () => f.records().map(record => f.get(record.source_id).event.alerts?.join() ?? 'usual');
+    try {
+      await go(page);
+      await page.getByRole('button', { name: 'New event', exact: true }).click();
+      const editor = form(page), chosen = editor.getByLabel('Alert', { exact: true });
+      await editor.getByLabel('Title', { exact: true }).fill('Maths');
+      await editor.getByLabel('Starts', { exact: true }).fill('2026-11-02T09:00');
+      await editor.getByLabel('Ends', { exact: true }).fill('2026-11-02T10:00');
+      await editor.getByLabel('Repeats', { exact: true }).selectOption('weekly');
+      await editor.getByLabel('Ends on', { exact: true }).fill('2026-11-30');
+      await expect(chosen.locator('option:checked')).toHaveText('15 minutes before (your usual)');
+      await chosen.selectOption({ label: '30 minutes before' });
+      await chosen.scrollIntoViewIfNeeded(); await expect(chosen).toBeInViewport({ ratio: 0.95 }); expect(await fits()).toBe(true);
+      await editor.getByRole('button', { name: 'Create series', exact: true }).click();
+      await expect(page.getByRole('status').filter({ hasText: 'Series created on this server.' })).toBeVisible();
+      expect(alerts()).toEqual(['30', '30', '30', '30', '30']);
+
+      await page.evaluate(hash => window.__app.setHash(hash), serializeSourceRecordAddress({
+        tab: 'calendar', collectionSlug: 'work', recordId: f.records()[1]!.record_id }));
+      const detail = page.locator('.calendar-event'), panel = detail.getByRole('region', { name: 'Change alert', exact: true });
+      const row = detail.locator('.calendar-event-schedule > div').filter({ hasText: /^Alert/ });
+      const change = async () => { await detail.getByText('More', { exact: true }).click(); await detail.getByRole('button', { name: 'Change alert', exact: true }).click(); };
+      await expect(row).toHaveText(/Alert\s*30 minutes before/);
+      await change();
+      const select = panel.getByRole('combobox', { name: 'Alert', exact: true });
+      await expect(select).toBeFocused();
+      await expect(panel.getByRole('radio', { name: 'This date and the 3 after it, on Mon', exact: true })).toBeChecked();
+      await select.selectOption({ label: '1 hour before' });
+      const save = panel.getByRole('button', { name: 'Save alert', exact: true });
+      await save.scrollIntoViewIfNeeded(); await expect(save).toBeInViewport({ ratio: 0.95 }); expect(await fits()).toBe(true);
+      await save.click();
+      await expect(detail.getByRole('status').filter({ hasText: 'Alert saved for 4 dates.' })).toBeVisible();
+      await expect(row).toHaveText(/Alert\s*1 hour before/); expect(alerts()).toEqual(['30', '60', '60', '60', '60']);
+
+      await change();
+      await panel.getByText('This date only', { exact: true }).click();
+      await expect(panel.getByRole('radio', { name: 'This date only', exact: true })).toBeChecked();
+      await select.selectOption({ label: '15 minutes before (your usual)' });
+      await save.click();
+      await expect(detail.getByRole('status').filter({ hasText: 'Alert saved for this date.' })).toBeVisible();
+      await expect(row).toHaveText(/Alert\s*15 minutes before \(your usual\)/); expect(alerts()).toEqual(['30', 'usual', '60', '60', '60']);
+    } finally { await f.dispose(); }
+  });
+}
+
+test('creates a monthly event whose choices follow the date as it is changed', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.clock.setFixedTime(new Date('2026-10-31T12:00Z'));
+  const f = await installCalendarRecoveryFixture(page, undefined, { local: true });
+  try {
+    await go(page);
+    await page.getByRole('button', { name: 'New event', exact: true }).click();
+    const editor = form(page), repeats = editor.getByLabel('Repeats', { exact: true }), chosen = repeats.locator('option:checked');
+    await editor.getByLabel('Title', { exact: true }).fill('Budget meeting');
+    await expect(chosen).toHaveText('Does not repeat');
+    await editor.getByLabel('Starts', { exact: true }).fill('2026-11-16T09:00');
+    await editor.getByLabel('Ends', { exact: true }).fill('2026-11-16T10:00');
+    await repeats.selectOption({ label: 'Every month on the third Monday' });
+    await expect(repeats).toBeFocused();
+    const starts = editor.getByLabel('Starts', { exact: true });
+    await starts.fill('2026-11-18T09:00');
+    await expect(starts).toBeFocused();
+    await expect(chosen).toHaveText('Every month on the third Wednesday');
+    await editor.getByLabel('Ends', { exact: true }).fill('2026-11-18T10:00');
+    await editor.getByLabel('Ends on', { exact: true }).fill('2027-04-30');
+    const preview = editor.locator('[data-calendar-series-preview]');
+    await expect(preview).toContainText('6 occurrences');
+    await expect(preview.getByRole('listitem')).toHaveText([/Nov 18.*9:00/, /Dec 16.*9:00/, /Jan 20.*9:00/]);
+    await editor.getByRole('button', { name: 'Create series', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Series created on this server.' })).toBeVisible();
+    expect(f.records()).toHaveLength(6);
   } finally { await f.dispose(); }
 });
 

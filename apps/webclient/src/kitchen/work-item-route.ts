@@ -3,7 +3,7 @@
  *  Kitchen keeps unfinished work, not drafts as things of their own: an item exists from
  *  its first change until it is saved as the real thing (a recipe, an installed pack) or
  *  discarded. This page opens it in the recipe editor or the pack builder, keeps it as it
- *  is typed, and offers Discard. Only source that is not JSON yet opens as plain source. */
+ *  is typed, and offers Discard. Unfinished handoffs can be corrected as plain source. */
 import type { KitchenDraftDiscardResult, KitchenImportDraft, RecipeDefinition } from '@recued/contracts';
 import { renderActionLabel } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -49,11 +49,18 @@ export interface WorkItemRouteOptions {
   autosaveDelayMs?: number;
 }
 
-const parsed = (source: string): Record<string, unknown> | undefined => {
-  try {
-    const value = JSON.parse(source) as unknown;
-    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-  } catch { return undefined; }
+/** The source editor can recover invalid JSON, incomplete handoffs and editor failures separately. */
+const readSource = (kind: KitchenImportDraft['kind'], source: string): Record<string, unknown> | string => {
+  let value: unknown;
+  try { value = JSON.parse(source); }
+  catch { return 'This is not JSON yet. Fix it here, then open it in the editor.'; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'Start with a JSON object.';
+  const fields = value as Record<string, unknown>;
+  if (kind === 'recipe' && !Array.isArray(fields.steps)) {
+    const id = typeof fields.recipe_id === 'string' && fields.recipe_id.trim() ? '' : ' Give it a unique "recipe_id" too.';
+    return `This recipe needs a steps array. Add "steps": [] to start.${id}`;
+  }
+  return fields;
 };
 
 const statusText = (status: WorkItemAutosaveStatus, created: boolean): string => {
@@ -139,10 +146,10 @@ export const mountKitchenWorkItemRoute = (options: WorkItemRouteOptions): Editor
     onSaved: () => { void autosave?.finish(); },
   });
 
-  /** Source that is not JSON yet: plain source, kept as it is typed. */
-  const openSource = (current: KitchenImportDraft): void => {
+  /** Keep the original text editable even if mounting an editor failed. */
+  const openSource = (current: KitchenImportDraft, failed = false): void => {
     const note = doc.createElement('p');
-    note.textContent = 'This is not JSON yet. Fix it here, then open it in the editor.';
+    note.setAttribute('aria-live', 'polite');
     const label = doc.createElement('label'); label.textContent = 'Source';
     const source = doc.createElement('textarea'); source.setAttribute('aria-label', 'Source');
     source.spellcheck = false; source.rows = 20; source.value = current.source;
@@ -151,11 +158,19 @@ export const mountKitchenWorkItemRoute = (options: WorkItemRouteOptions): Editor
     const open = doc.createElement('button'); open.type = 'button';
     open.className = 'kitchen-work-action';
     open.innerHTML = renderActionLabel('rename', 'Open in editor');
-    const sync = (): void => { open.disabled = parsed(source.value) === undefined; };
-    source.addEventListener('input', () => { autosave?.changed(source.value); sync(); });
+    const sync = (): void => {
+      const value = readSource(current.kind, source.value);
+      const problem = typeof value === 'string' ? value : '';
+      open.disabled = !!problem;
+      const issue = current.validation.issues.find(entry => entry.severity === 'error');
+      note.textContent = problem || (failed
+        ? `Could not open the ${current.kind} editor. ${issue?.message ?? 'Review the source and try again.'}`
+        : 'Ready to open in the editor.');
+    };
+    source.addEventListener('input', () => { failed = false; autosave?.changed(source.value); sync(); });
     open.addEventListener('click', () => {
-      const value = parsed(source.value);
-      if (!value || !item) return;
+      const value = readSource(current.kind, source.value);
+      if (typeof value === 'string' || !item) return;
       body.replaceChildren();
       openEditor({ ...item, source: source.value }, value);
     });
@@ -173,9 +188,9 @@ export const mountKitchenWorkItemRoute = (options: WorkItemRouteOptions): Editor
         });
       inBuilder = current.kind === 'pack';
       showStatus(lastStatus);
-    } catch (error) {
-      status.textContent = humanizeRpcError(error);
-      openSource(current);
+    } catch {
+      body.replaceChildren();
+      openSource(current, true);
     }
   };
 
@@ -218,8 +233,8 @@ export const mountKitchenWorkItemRoute = (options: WorkItemRouteOptions): Editor
       autosave = startAutosave(result.kind, result);
       showStatus({ state: 'idle' });
       discard.disabled = false;
-      const value = parsed(result.source);
-      if (value) openEditor(result, value);
+      const value = readSource(result.kind, result.source);
+      if (typeof value !== 'string') openEditor(result, value);
       else openSource(result);
     }).catch((error: unknown) => {
       if (disposed) return;

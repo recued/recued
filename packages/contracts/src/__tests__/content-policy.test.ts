@@ -98,6 +98,22 @@ describe('validatePublisherHandle', () => {
     expect(codes(validatePublisherHandle('core'))).toContain('handle_reserved');
   });
 
+  it('D-420 — rejects every name that reads as Recued’s own', () => {
+    for (const handle of ['recued-workshop', 'workshop', 'recued-support', 'Recued-Login', 'recued-x']) {
+      expect(codes(validatePublisherHandle(handle)), handle).toContain('handle_reserved');
+    }
+    // Only the beginning counts, and only with its hyphen.
+    for (const handle of ['my-workshop', 'workshop-tools', 'my-recued-packs', 'recuedfan']) {
+      expect(validatePublisherHandle(handle), handle).toEqual([]);
+    }
+  });
+
+  it('⛔ D-420 — the account that holds such a name goes on publishing under it', () => {
+    for (const bundle of ['recued-workshop/auto-repair', 'recued-core/queue-desk']) {
+      expect(validateRecipeBundleKey(bundle), bundle).toEqual([]);
+    }
+  });
+
   it('rejects grant-identity publisher handles used by dotted pack stamps', () => {
     for (const handle of ['data', 'enrichment', 'primitive', 'ingredient']) {
       expect(codes(validatePublisherHandle(handle)), handle).toContain('handle_reserved');

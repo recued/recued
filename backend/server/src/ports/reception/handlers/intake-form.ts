@@ -782,6 +782,7 @@ export const createIntakeFormPacketHandler = (
 // ────────────────────────────────────────────────────────────────
 
 export interface IntakeFormSubmitHandlerDeps {
+  readonly timeZone?: () => string;
   readonly issueIntakeDetails?: (submissionId: string) => string | null;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
@@ -1389,6 +1390,7 @@ export const createIntakeFormSubmitHandler = (
     // decides, below, whether a rejected submission on this form may still be
     // told "Submission received".
     let pairRendersResponse = false;
+    let pairSells = true;
     if (deps.resolveRecipePair !== undefined) {
       const latestRow = deps.getStore().findById(endpoint_id);
       const latestConfig = latestRow === null
@@ -1415,6 +1417,7 @@ export const createIntakeFormSubmitHandler = (
       // so both correctly leave this false — the D-149 default, untouched.
       pairRendersResponse = pairBeforePersist.kind === 'ready'
         && pairBeforePersist.renders_response;
+      pairSells = pairBeforePersist.kind !== 'ready' || pairBeforePersist.sells !== false;
     }
 
     // Persist. `schema_version` is set to 1 at substrate level until
@@ -1651,8 +1654,9 @@ export const createIntakeFormSubmitHandler = (
         res,
         renderIntakeFormErrorHtml({
           display_name: config.display_name,
-          message:
-            'We recorded your details, but could not start the payment. Nothing has been charged. Please try again shortly, or contact us and we will pick it up from here.',
+          message: pairSells
+            ? 'We recorded your details, but could not start the payment. Nothing has been charged. Please try again shortly, or contact us and we will pick it up from here.'
+            : 'We recorded your details, but could not finish your request. Please try again shortly, or contact us and we will pick it up from here.',
         }),
         submitResponse.status,
       );
@@ -1767,6 +1771,7 @@ export const createIntakeFormSubmitHandler = (
         // the D-157 gate and has produced no output yet, so there is nothing
         // truthful to show — the thank-you it gets is the honest answer.
         render: pairedRunRender,
+        ...(pairedRunRender?.length ? { timeZone: deps.timeZone?.() } : {}),
       }),
       200,
     );

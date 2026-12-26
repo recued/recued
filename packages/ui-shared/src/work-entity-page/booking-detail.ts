@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '../date-time.js';
 import type {
   Booking,
   BookingHistorySummary,
@@ -28,7 +29,7 @@ export interface BookingDetailProps {
 }
 
 export const bookingTimeLabel = (value: number | undefined): string =>
-  value === undefined ? 'Not set' : new Date(value).toLocaleString();
+  value === undefined ? 'Not set' : formatClientDateTime(value);
 
 const dateTime = bookingTimeLabel;
 export const bookingReaderWarning = (booking: Booking): string | undefined => booking.pending_write ? 'A change is waiting for source confirmation.'

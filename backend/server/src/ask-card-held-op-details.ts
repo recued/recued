@@ -18,14 +18,13 @@
  *  passed the flag from the wrong composition. Two functions put the difference
  *  in threat model at the call site, where it is read.
  *
- *  🔑🔑 AND THE REAL FENCE IS NOT THE ORIGIN — IT IS THE ALLOWLIST. Only the
- *  operation's pack-declared `editable_args` keys (D-170 N.7, resolved through
- *  the SAME `resolveArgEditSchema` seam the reception path uses) are ever
- *  projected. The raw held args are never enumerated, which matters because a
- *  checkpoint retains its call's args UN-REDACTED by design and a
- *  `RawOpCheckpoint`'s `op_args` are frozen AS DISPATCHED. ⇒ a value reaches
- *  this card only because a pack author declared that field reviewable, and that
- *  declaration is the thing that was reviewed.
+ *  🔑🔑 EVERY VALUE THE CALL SENDS IS A ROW (the owner, 2026-12-23: "yes to all",
+ *  asked "Should every approval show all the values being sent, as a goal's now
+ *  do?"). Until then only a pack's `editable_args` were projected, so a card could
+ *  leave out a `bcc`. Those fields still come first, under the pack's labels and in
+ *  its order; what else the call carries follows (`withEveryValue`). ⛔ A checkpoint
+ *  keeps its call's args UN-REDACTED, so a value with a secret's name reads as hidden,
+ *  and the `/ask` page, whose credential is a URL, keeps the allowlist.
  *
  *  ⛔ READ-ONLY, AND `editable` IS NEVER PASSED. The card has no submit path for
  *  edits (owner ruling 2026-09-13: the link owns editing), and the landing
@@ -35,19 +34,27 @@
  *
  *  Spec: D-270. */
 
-import { PREFLIGHT_GATHERED_HANDLER_KIND, PREFLIGHT_HANDLER_KIND, preflightAskHolds } from '@recued/gateway';
+import { PREFLIGHT_GATHERED_HANDLER_KIND, PREFLIGHT_HANDLER_KIND, preflightAskHolds, readForeachCover } from '@recued/gateway';
 import {
-  ANY_ARGUMENT, approvalValueLabel, askDetailLabel, describeEncodedEmail, nameValuesIn, readAiWrittenArgs,
+  acceptsVisitorRequest, allDayEventDays, ANY_ARGUMENT, approvalValueLabel, askDetailLabel, briefShortArgs, describeEncodedEmail, gatheredWarnings, isApprovalWarning, isInternalReference, isVisitorRequestNote, kernelWriteStaysInRecued,
+  MAIL_SOURCE_LABEL, nameValuesIn, readAiWrittenArgs,
+  RUN_QUESTION_ASK_KIND, runQuestionCallRows, tier1CallDetails, tier1CallsDetails, tier1DetailLabel, WORKFLOW_NOTES_LABEL,
   type ArgEditField, type ArgEditSchema,
-  type Checkpoint, type ServerPendingAskDetail,
+  type Checkpoint, type ExecutionSource, type RunQuestion, type ServerPendingAskDetail,
+  mergeArgEdits, rowsWithUnseenSaid, visitorRequestTimeZone,
 } from '@recued/contracts';
 import type { AuditEntry } from '@recued/storage';
 import type { PendingAsk } from '@recued/notification';
 
+import { messageGapRows } from './message-gaps.js';
+import { emptiesForCall, emptiesRow, type ApprovalManifest } from './approval-empties.js';
+import { readableCallRows } from './ask-card-value-rows.js';
 import { buildAskLandingDetails, readArgPath } from './ask-landing-held-op-details.js';
-import { defaultReviewDetails, HIDDEN_SECRET_VALUE, isSecretShapedKey } from './ask-card-default-details.js';
-import { kernelReviewDetails } from './ask-card-kernel-details.js';
+import { defaultReviewDetails, HIDDEN_SECRET_VALUE, isRetryKey, isSecretShapedKey, reviewField } from './ask-card-default-details.js';
+import { kernelReviewDetails, kernelSlugOf, mailSourceOf, withoutPassedOver } from './ask-card-kernel-details.js';
+import { bringsItsNote, changedSinceWritten, keepsOnlyItsNote, notesItsNewRecord, type ReadRecordNow, type RecordNow } from './changed-since-written.js';
 import { holdCoversSeveralItems } from './foreach-approval-items.js';
+import { isSharedRecordWrite } from './held-record-labels.js';
 // ⛔ THE OPERATION ID IS IMPORTED, NOT RE-DERIVED. It selects the
 // `editable_args` allowlist, so a second copy drifting would have the card and
 // the `/ask` page resolving different allowlists for the same hold.
@@ -91,6 +98,11 @@ export interface AskCardDetailResolverDeps {
   /** D-336 (spec §50) — a held raw op's installed `operation_id`, from its catalog and its
    *  operation key: the identity its resume binds (`raw-op-dispatch.ts`). Absent ⇒ the key. */
   readonly rawOpOperationId?: (catalog_slug: string, operation: string) => string | undefined;
+  /** 2026-12-25 — the commitment, booking or calendar event a held change would write to, as it is now (`changed-since-written.ts`).
+   *  Absent ⇒ the card says what the call writes, not what is there. */
+  readonly recordNow?: ReadRecordNow;
+  /** D-429 §3.2 — the binding that decides which blank fields actually go out. */
+  readonly manifest?: ApprovalManifest;
 }
 
 /** A file id, whole: a saved file's, or a connected source's or a watched
@@ -197,45 +209,133 @@ export const heldArgs = (checkpoint: Checkpoint): Record<string, unknown> => {
   const overrides = asRecord(
     (checkpoint as { arg_overrides?: unknown }).arg_overrides,
   );
-  return Object.keys(overrides).length > 0 ? { ...base, ...overrides } : base;
+  return Object.keys(overrides).length > 0 ? mergeArgEdits(base, overrides) : base;
 };
 
-/** D-409 slice 2 — `fields` with a row for each argument an AI wrote that none of them shows yet (shown under its
- *  own key, a key inside it, or the key it is inside). Display only, typed by its value. */
-const withAiWrittenFields = (
-  fields: readonly ArgEditField[],
-  shown: Record<string, unknown>,
-  args: Record<string, unknown>,
-  aiArgs: readonly string[],
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** Each value a call carries, by its path: a plain object's, each on its own. One left undefined is not sent: an update
+ *  that leaves the due date as it is said "Not set: Promised for at". */
+const valuesOf = (args: Record<string, unknown>, prefix = ''): ReadonlyArray<readonly [path: string, value: unknown]> =>
+  Object.entries(args).flatMap(([key, value]) => (value === undefined ? [] : isObject(value) && Object.keys(value).length > 0
+    ? valuesOf(value, `${prefix}${key}.`) : [[`${prefix}${key}`, value] as const]));
+
+/** 2026-12-23 — `fields` with a row for every value of the call that none of them shows: what a yes sends is what is read,
+ *  whatever the pack marks reviewable. Help Scout marks a reply's text and not its `bcc`, and 346 writing actions mark nothing
+ *  at all. It began as a goal's rule (D-419 §5.6). `leaves_out`: what says nothing to approve. */
+const withEveryValue = (
+  fields: readonly ArgEditField[], shown: Record<string, unknown>, args: Record<string, unknown>, leaves_out: (path: string) => boolean,
 ): { fields: ArgEditField[]; args: Record<string, unknown> } => {
-  const out = [...fields];
-  let values = shown;
-  for (const key of aiArgs) {
-    const value = readArgPath(args, key);
-    if (value === undefined) continue;
-    if (out.some((field) => field.key === key || field.key.startsWith(`${key}.`) || key.startsWith(`${field.key}.`))) continue;
-    out.push({
-      key,
-      type: typeof value === 'string' ? 'string' : typeof value === 'number' ? 'number'
-        : typeof value === 'boolean' ? 'boolean' : 'json',
-    });
-    if (readArgPath(values, key) === undefined) values = { ...values, [key]: value };
+  const values = valuesOf(args).filter(([path]) => !leaves_out(path));
+  // A declared field that holds nothing itself, over a value inside it ("body.data", of "body.data.text"), is not "Not set".
+  const out = fields.filter(({ key }) => readArgPath(shown, key) !== undefined || !values.some(([path]) => path.startsWith(`${key}.`)));
+  const next = { ...shown };
+  const same = (one: unknown, other: unknown): boolean => JSON.stringify(one) === JSON.stringify(other);
+  const leaf = (path: string): string => path.slice(path.lastIndexOf('.') + 1);
+  for (const [path, value] of values) {
+    const covers = ({ key }: ArgEditField): boolean => {
+      if (key === path) return true;
+      const inside = path.startsWith(`${key}.`) ? readArgPath(shown, key) : undefined;
+      // The same fact twice (`event.calendar_id` beside `calendar_id`) is one row.
+      return (isObject(inside) && same(readArgPath(inside, path.slice(key.length + 1)), value)) || (leaf(key) === leaf(path) && same(readArgPath(args, key), value));
+    };
+    if (out.some(covers)) continue;
+    const row = reviewField(path, value, typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : typeof value === 'object' && value !== null ? 'json' : 'string');
+    out.push(row.field);
+    next[path] = row.value;
   }
-  return { fields: out, args: values };
+  return { fields: out, args: next };
 };
+
+/** An AI tool's call, as an approval of one or of several names its fields. */
+type NamedCall = ReturnType<typeof tier1CallDetails>;
+/** The AI tool's call a checkpoint holds, as the owner may have changed it. */
+const heldTier1Call = (checkpoint: Checkpoint) => checkpoint.raw_op?.tier1_tool === undefined ? undefined
+  : { tool: checkpoint.raw_op.tier1_tool, args: heldArgs(checkpoint), labels: checkpoint.preflight_context?.value_labels, conflicts: checkpoint.preflight_context?.memory_conflicts };
+/** An AI tool's call, every value whole and named as its card names it.
+ *  A memory it would save says which saved ones it contradicts. */
+const wholeCallRows = (args: Record<string, unknown>, call: NamedCall, zone: string): ServerPendingAskDetail[] => {
+  const days = args.is_all_day === true && typeof args.start_at === 'number'
+    ? allDayEventDays({ start_at: args.start_at, end_at: typeof args.end_at === 'number' ? args.end_at : args.start_at + 86_400_000 }) : undefined;
+  const shown = Object.fromEntries(valuesOf(call.args).map(([path, value]) => [path, isSecretShapedKey(path) ? HIDDEN_SECRET_VALUE
+    : days !== undefined && path === 'start_at' ? days.first : days !== undefined && path === 'end_at' ? days.last : value]));
+  const known = nameKnownValues(Object.entries(shown).map(([key, value]) => ({
+    key, label: tier1DetailLabel(key),
+    // Recued's own `*_at` is a moment in milliseconds.
+    type: typeof value === 'number' ? (/_at$/u.test(key) && value >= 1e11 && value < 1e14 ? 'datetime' : 'number')
+      : typeof value === 'boolean' ? 'boolean' : typeof value === 'object' && value !== null ? 'json' : 'string',
+  })), shown, call.labels);
+  return buildAskLandingDetails({ args: known.args, arg_schema: { fields: known.fields }, proposed_action: '' },
+    { timeZone: zone, foldBlank: true, whole_text: true, whole_values: true }).details.map(({ label, value }) => ({ label, value }));
+};
+
+/** 2026-12-25 — a change to a commitment, a booking or a calendar event, with what the record holds now after each value the
+ *  call would put in its place. A bill's new amount read "40.00", and nothing said the owner had set 35.00. A value changed
+ *  since the automation last wrote it says so, with what it wrote. A closing names what it closes: its approval was an ID. */
+const withPresentValues = (
+  rows: readonly ServerPendingAskDetail[], fields: readonly ArgEditField[], now: RecordNow, operation_id: string, zone: string, labels: unknown,
+): ServerPendingAskDetail[] => {
+  const { sends, inside } = now;
+  // Each value written as the row of the new one is, so the two read alike and an equal one is no row.
+  const textsOf = (values: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> => {
+    const theirs = Object.fromEntries(Object.keys(sends)
+      .filter((key) => values[key] !== undefined && values[key] !== null).map((key) => [key, values[key]]));
+    const read = kernelReviewDetails(operation_id, inside === undefined ? theirs : { [inside]: theirs });
+    const named = read === null ? { fields: [], args: {} } : nameKnownValues(read.fields, read.args, labels);
+    return new Map(named.fields.map((field) => [field.key, buildAskLandingDetails(
+      { args: named.args, arg_schema: { fields: [field] }, proposed_action: '' }, { timeZone: zone, whole_text: true, whole_values: true },
+    ).details[0]!.value]));
+  };
+  const held = textsOf(now.values), wrote = textsOf(now.written ?? {});
+  const changed = new Set(changedSinceWritten(now));
+  const keys = new Map(fields.map((field) => [field.label ?? field.key, field.key]));
+  // Which one it is, when the call leaves its name as it is: "Slot start: 18 Jan" was of no booking. An event is named already.
+  const [what, name] = typeof now.values.title === 'string' ? ['booking', now.values.title] : ['commitment', now.values.statement];
+  const named = inside === undefined && sends.title === undefined && sends.statement === undefined && typeof name === 'string'
+    ? [{ label: what as string, value: name }] : [];
+  const opened = now.closes === true && changed.size > 0 ? [{ label: 'In Recued now', value: 'Open again, after this automation closed it' }] : [];
+  return [...named, ...opened, ...rows.flatMap((row) => {
+    const key = keys.get(row.label), top = (inside === undefined ? key : key?.slice(inside.length + 1))?.split('.')[0];
+    if (key === undefined || top === undefined || !CHANGEABLE.has(top) || held.get(key) === row.value) return [row];
+    // An event that is no longer there: what was added before, where the new one says otherwise.
+    if (inside === 'event') return !wrote.has(key) || wrote.get(key) === row.value ? [row] : [row, { label: 'When it was added before', value: wrote.get(key)! }];
+    const since = !changed.has(top) ? '' : wrote.has(key) ? `, changed since this automation wrote ${wrote.get(key)!}` : ', changed since this automation last wrote it';
+    return [row, { label: inside === undefined ? 'In Recued now' : 'In your calendar now', value: `${held.get(key) ?? 'Not set'}${since}` }];
+  })];
+};
+/** What of a commitment, a booking or an event its owner reads and may change. */
+const CHANGEABLE: ReadonlySet<string> = new Set(['statement', 'title', 'promised_for_at', 'slot_start_at', 'slot_end_at', 'lifecycle_state',
+  'monetary_value', 'expiry_policy', 'summary', 'location', 'start_at', 'end_at', 'status']);
 
 /** The card's rows for a held call, from its installed operation's declared fields
  *  (`createAskCardDetailResolver` reads them per ask). D-336 (spec §52) — exported so a hold
  *  can record them when it is made, for the ask every channel receives. */
 export const heldCallDetailRows = (
-  deps: Pick<AskCardDetailResolverDeps, 'resolveArgEditSchema' | 'lookupRequestSchema' | 'describeFileRef'>,
-  zone: string,
+  deps: Pick<AskCardDetailResolverDeps, 'resolveArgEditSchema' | 'lookupRequestSchema' | 'describeFileRef' | 'recordNow' | 'manifest'>,
+  owner_zone: string,
   checkpoint: Checkpoint,
   operation_id: string,
-  opts: { readonly hideSecrets?: boolean } = {},
+  opts: { readonly source?: ExecutionSource | undefined; readonly hideSecrets?: boolean; /** One call of several, in place of the held one's arguments. */ readonly args?: Record<string, unknown>; readonly index?: number;
+    /** The fields among them that stand in rows of their own: neither shown here nor said to be missing. */ readonly apart?: readonly string[] } = {},
 ): readonly ServerPendingAskDetail[] | null => {
-  const args = heldArgs(checkpoint);
+  const item = checkpoint.preflight_context?.foreach_call;
+  const sent = opts.args ?? (item ? mergeArgEdits(item, asRecord(checkpoint.arg_overrides)) : heldArgs(checkpoint));
+  // 2026-12-26 — an appointment someone asked for through a link reads in the zone they picked it in.
+  const zone = visitorRequestTimeZone(operation_id, sent) ?? owner_zone;
+  const gaps = messageGapRows(checkpoint, sent, opts.index);
   const aiArgs = readAiWrittenArgs(checkpoint.preflight_context);
+  // A recipe's own retry key says nothing to approve. One that an AI or an AI app wrote is a value like any other.
+  const byRecipe = (path: string): boolean =>
+    checkpoint.raw_op === undefined && !aiArgs.some((key) => path === key || path.startsWith(`${key}.`));
+  const slug = kernelSlugOf(operation_id) ?? operation_id;
+  const now = deps.recordNow?.(slug, sent);
+  const inRecued = checkpoint.preflight_context?.stays_in_recued === true || kernelWriteStaysInRecued(operation_id, [sent]);
+  // 2026-12-25 — a record's side notes, sent back as they are with the note of what the call writes, are one row under
+  // the technical bits: a new bill amount came with eight rows of them. So is the note a calendar call brings, and so are
+  // those a workflow writes on a record it makes in Recued.
+  const kept = bringsItsNote(slug, sent) ? 'last_written'
+    : keepsOnlyItsNote(now, sent) || (inRecued && notesItsNewRecord(slug, sent)) ? 'source_extension_blob' : undefined;
+  const note = kept !== undefined && byRecipe(kept) ? kept : undefined;
+  const args = withoutPassedOver(operation_id, note === undefined ? sent : Object.fromEntries(Object.entries(sent).filter(([key]) => key !== note)));
   let arg_schema: ArgEditSchema;
   let shown = args;
   try {
@@ -255,20 +355,17 @@ export const heldCallDetailRows = (
       if (fallback !== null) {
         arg_schema = { fields: fallback.fields };
         shown = fallback.args;
-      } else if (aiArgs.length === 0) {
-        return null;
       }
     }
   } catch {
-    return null;
+    return gaps.length ? gaps : null;
   }
-  // D-409 slice 2 (spec §3) — the AI's values, whatever the operation marks reviewable: a pack that names only a
-  // send's recipient, or nothing at all, still shows the message its AI wrote.
-  if (aiArgs.length > 0) {
-    const added = withAiWrittenFields(arg_schema.fields, shown, args, aiArgs);
-    arg_schema = { ...arg_schema, fields: added.fields };
-    shown = added.args;
-  }
+  const every = withEveryValue(arg_schema.fields, shown, args, (path) => byRecipe(path) && isRetryKey(path));
+  // Such a request's own start, where its pack lists none to change, is a time and no number.
+  const fields = !acceptsVisitorRequest(operation_id) ? every.fields : every.fields.map((field) => (field.key === 'start_at' && field.type === 'number'
+    ? { ...field, label: 'starts', type: 'datetime' as const } : field));
+  arg_schema = { ...arg_schema, fields: fields.filter(({ key }) => opts.apart?.some((path) => `${path}.`.startsWith(`${key}.`) || key.startsWith(`${path}.`)) !== true) };
+  shown = every.args;
   if (deps.describeFileRef !== undefined) {
     const named = nameFileRefs(arg_schema.fields, shown, deps.describeFileRef);
     arg_schema = { ...arg_schema, fields: named.fields };
@@ -286,13 +383,29 @@ export const heldCallDetailRows = (
   const known = nameKnownValues(arg_schema.fields, shown, checkpoint.preflight_context?.value_labels);
   arg_schema = { ...arg_schema, fields: known.fields };
   shown = known.args;
+  const empties = emptiesForCall({ checkpoint, source: opts.source ?? checkpoint.raw_op?.execution_source, slug, args, fields: arg_schema.fields, zone, now, recordNow: deps.recordNow, manifest: deps.manifest });
   const built = buildAskLandingDetails(
     { args: shown, arg_schema, proposed_action: '' },
-    { timeZone: zone, foldBlank: true, ...(aiArgs.length > 0 ? { ai_written: new Set(aiArgs) } : {}) },
+    // D-402 ruling 19 — every text whole: an AI app writes an email's body as one of the run's settings, no AI step
+    // having written it, and it was cut at 400 characters above the button that sends it. A list and a structure too.
+    { timeZone: zone, foldBlank: true, emptied: empties.keys, whole_text: true, whole_values: true, ...(aiArgs.length > 0 ? { ai_written: new Set(aiArgs) } : {}),
+      // 2026-12-24 — an id or a hash of Recued's own, in a recipe's write that stays in Recued: a value no person can read.
+      // 2026-12-26 — and what Recued notes on a request someone sent through a link.
+      ...(inRecued || acceptsVisitorRequest(operation_id) ? { internal: (key: string, value: unknown) => byRecipe(key)
+        && (isVisitorRequestNote(operation_id, key) || (inRecued && isInternalReference(key, value))) } : {}) },
   );
-  return built.details.length > 0
-    ? built.details.map((d) => ({ label: d.label, value: d.value, ...(d.ai_written === true ? { ai_written: true as const } : {}) }))
-    : null;
+  if (!built.details.length && !empties.rows.length) return gaps.length ? gaps : null;
+  const details = built.details.map((d) => ({ label: d.label, value: d.value, ...(d.ai_written === true ? { ai_written: true as const } : {}),
+    ...(d.detail === true ? { detail: true as const } : {}) }));
+  const rows = readableCallRows(details, arg_schema.fields, shown, slug, checkpoint.preflight_context?.stays_in_recued === true, byRecipe);
+  const source = mailSourceOf(operation_id, args);
+  // 2026-12-25 — a record of the shared store is shown by its name (`heldSharedRecordLabels`); its whole key stays too.
+  const key = typeof args.key === 'string' && shown.key !== args.key && isSharedRecordWrite(slug) ? args.key : undefined;
+  // 2026-12-25 — what a value hides (letters that draw nothing) is a row before it. The source below is said by its words.
+  return [...gaps, ...empties.rows, ...rowsWithUnseenSaid(now === undefined ? rows : withPresentValues(rows, arg_schema.fields, now, operation_id, zone, checkpoint.preflight_context?.value_labels)),
+    ...(source === undefined ? [] : [{ label: MAIL_SOURCE_LABEL, value: source, detail: true as const }]),
+    ...rowsWithUnseenSaid([...(key === undefined ? [] : [{ label: 'key', value: key, detail: true as const }]),
+      ...(note === undefined ? [] : [{ label: WORKFLOW_NOTES_LABEL, value: JSON.stringify(sent[note]), detail: true as const }])])];
 };
 
 /** D-336 (spec §52) — the rows a hold's approval card will show, read from its checkpoint as
@@ -307,9 +420,10 @@ export const readRecordedAskRows = (rows: unknown): ServerPendingAskDetail[] => 
   if (!Array.isArray(rows)) return [];
   return rows.flatMap((row: unknown): ServerPendingAskDetail[] => {
     if (row === null || typeof row !== 'object') return [];
-    const { label, value, ai_written } = row as { label?: unknown; value?: unknown; ai_written?: unknown };
+    const { label, value, ai_written, detail } = row as { label?: unknown; value?: unknown; ai_written?: unknown; detail?: unknown };
     if (typeof label !== 'string' || typeof value !== 'string' || label.trim() === '' || value.trim() === '') return [];
-    return [{ label, value, ...(ai_written === true ? { ai_written: true as const } : {}) }];
+    if (isApprovalWarning(row)) return [row];
+    return [{ label, value, ...(ai_written === true ? { ai_written: true as const } : {}), ...(detail === true ? { detail: true as const } : {}) }];
   });
 };
 
@@ -327,20 +441,57 @@ const hostWrittenRows = (checkpoint: Checkpoint): ServerPendingAskDetail[] => {
 export const heldCheckpointDetails = (
   deps: Pick<
     AskCardDetailResolverDeps,
-    'resolveArgEditSchema' | 'lookupRequestSchema' | 'describeFileRef' | 'rawOpOperationId'
+    'resolveArgEditSchema' | 'lookupRequestSchema' | 'describeFileRef' | 'rawOpOperationId' | 'recordNow' | 'manifest'
   >,
   zone: string | undefined,
   checkpoint: Checkpoint,
-  opts: { readonly hideSecrets?: boolean } = {},
+  opts: { readonly source?: ExecutionSource | undefined; readonly hideSecrets?: boolean; /** One of several: its rows beside the others' (`tier1CallsDetails`). */ readonly among?: NamedCall } = {},
 ): readonly ServerPendingAskDetail[] | null => {
-  if (holdCoversSeveralItems(checkpoint)) return null;
+  const at = zone ?? resolveDefaultTimeZone();
   const written = hostWrittenRows(checkpoint);
-  if (written.length > 0) return written;
+  if (written.length > 0) return [...rowsWithUnseenSaid(written)];
   const rawOp = checkpoint.raw_op;
+  const call = heldTier1Call(checkpoint);
+  if (call !== undefined) return [
+    ...emptiesRow({ checkpoint, slug: call.tool, args: call.args, fields: [], zone: at, recordNow: deps.recordNow }),
+    ...rowsWithUnseenSaid(wholeCallRows(call.args, opts.among ?? tier1CallDetails(call.tool, call.args, call.labels, call.conflicts), at)),
+  ];
   const operation_id = rawOp !== undefined
     ? deps.rawOpOperationId?.(rawOp.catalog_slug, rawOp.operation) ?? rawOp.operation
     : heldOperationId({ recipe_id: checkpoint.recipe_id ?? '' }, checkpoint);
-  return heldCallDetailRows(deps, zone ?? resolveDefaultTimeZone(), checkpoint, operation_id, opts);
+  // An approval for one item of a loop has its call, however many items are left: each asks for itself.
+  if (checkpoint.preflight_context?.foreach_call !== undefined || !holdCoversSeveralItems(checkpoint)) {
+    return heldCallDetailRows(deps, at, checkpoint, operation_id, opts);
+  }
+  // ⛔ A HELD FOREACH IS SEVERAL CALLS. One approval runs every remaining item of the step (the engine's "remaining
+  // same-target aggregate"), so the rows are each call's, as an approval of several has them, or none. Found live: they
+  // named one recipient of a mail-out that went to everyone. A chunked gate covers its one item only.
+  const calls = readForeachCover(checkpoint.preflight_context?.foreach_cover)?.items ?? [];
+  const overrides = asRecord(checkpoint.arg_overrides);
+  const each = calls.map(({ args_preview, args_brief = [] }, index) => {
+    const rowsOf = (args: Record<string, unknown>, apart?: string[]) => heldCallDetailRows(deps, at, checkpoint, operation_id, { ...opts, index, args: mergeArgEdits(args, overrides), apart }) ?? [];
+    if (args_preview !== undefined) return rowsOf(args_preview);
+    // 2026-12-25 — a loop of more than a card holds whole: each call's short values, and how each long one begins.
+    const long = args_brief.flatMap(({ path, begins, hides }) => begins === undefined || path[0]! in overrides ? [] : [{ key: path.join('.'), begins, hides }]);
+    return [...rowsOf(briefShortArgs(args_brief), long.map(({ key }) => key)), ...long.flatMap(({ key, begins, hides }) => [
+      ...(hides === undefined ? [] : [{ label: `Hidden in “${askDetailLabel(key)}”`, value: hides }]),
+      { label: `${askDetailLabel(key)}, how it begins`, value: begins }])];
+  });
+  // A mailing can exceed the list or the per-call preview. Its warning came from the
+  // full resolved messages and stays with the hold, even when only the count fits.
+  const gaps = readRecordedAskRows(checkpoint.preflight_context?.held_details)
+    .filter((row) => isApprovalWarning(row) && row.warning === 'message_gap');
+  if (!each.length || each.some((rows) => !rows.length)) return gaps.length ? gaps : null;
+  return [...gaps, ...gatheredDetailRows(each)];
+};
+
+/** D-402 ruling 19 — the rows of the question before a run: the calls its answer lets go ahead that its hold could
+ *  read, for the one run or for each run a round's question is about (numbered as a gathered approval's are). ⛔ Every
+ *  run's or none's: one run's email alone would read as all that the yes sends. */
+export const runQuestionRows = (questions: ReadonlyArray<Pick<RunQuestion, 'calls'>>): readonly ServerPendingAskDetail[] => {
+  const each = questions.map(runQuestionCallRows);
+  if (each.length === 0 || each.some((rows) => rows.length === 0)) return [];
+  return each.length === 1 ? each[0]! : gatheredDetailRows(each);
 };
 
 /** Build the card's `resolveDetails` closure.
@@ -350,7 +501,8 @@ export const heldCheckpointDetails = (
  *  fact, and none of them earns copy (owner ruling: *"it should just default as
  *  normal ask because that's honestly out of current capacity"*):
  *
- *    - not a `gateway.preflight` ask — it holds no operation at all;
+ *    - neither a `gateway.preflight` ask nor the question before a run (D-402
+ *      ruling 19) — it holds no operation at all;
  *    - an approval of several (a batch of an AI app's held calls, or a round's
  *      gathered approval) with a member it cannot read: its rows are each
  *      member's, and one missing would cover less than the yes runs. ⛔ Never
@@ -358,17 +510,14 @@ export const heldCheckpointDetails = (
  *      rendering it would show that member's values as the whole approval;
  *    - a batched ask that is not its batch's live ask: a superseded version
  *      lists fewer members than the batch now holds;
- *    - a held `foreach` step with items still to come — the same thing inside
- *      one checkpoint: its approval covers them all, and the prose lists them;
+ *    - a held `foreach` step with items still to come that the gate could not
+ *      list (`foreach_cover`): its approval covers them all;
  *    - no `checkpoint_id`, an unknown checkpoint, a missing anchor, or a run no
  *      longer `awaiting_approval`;
- *    - an operation whose allowlist is empty and whose declared inputs cannot
- *      be read — not a Recued built-in (`ask-card-kernel-details.ts`) and no
- *      installed `request_schema` (`ask-card-default-details.ts`) — so there
- *      is nothing this block may honestly show.
+ *    - a call that carries nothing.
  *
- *  ⛔ AND NEVER A PARTIAL BLOCK. `buildAskLandingDetails` accounts for every
- *  ALLOWLIST field, so the set is the allowlist or it is nothing. Four rows
+ *  ⛔ AND NEVER A PARTIAL BLOCK: every value the call sends is accounted for
+ *  (`withEveryValue`), and every field a pack marks reviewable. Four rows
  *  where five values exist is a lie about completeness: absent sends the owner
  *  to the link, partial tells them they have already read it. A field that
  *  carries nothing is NAMED on one `Not set` or `Empty` row rather than given
@@ -382,8 +531,9 @@ export const createAskCardDetailResolver = (
     return zone ?? resolveDefaultTimeZone();
   };
 
-  /** One held call's rows, as its own ask shows them. */
-  const holdRows = async (checkpoint_id: string): Promise<readonly ServerPendingAskDetail[] | null> => {
+  /** A held call that still waits, or null when nothing can be shown of it. */
+  type OpenHold = { checkpoint: Checkpoint; source: ExecutionSource | undefined };
+  const openHold = async (checkpoint_id: string): Promise<OpenHold | null> => {
     let checkpoint: Checkpoint | null;
     let anchor: AuditEntry | null;
     try {
@@ -403,19 +553,17 @@ export const createAskCardDetailResolver = (
     // test of this shape handed it an anchor. Its ask, still pending, is what says it is held.
     const rawOp = checkpoint.raw_op;
     if (rawOp === undefined && anchor === null) return null;
-    // ⛔ A HELD FOREACH IS SEVERAL CALLS. One approval runs every remaining item
-    // of the step (the engine's "remaining same-target aggregate"), and the
-    // prose lists them all; this block would show the ONE item the run paused
-    // on as though it were the whole approval — the multi-member batch rule
-    // above, for the same reason. Found live: Details named one recipient of a
-    // mail-out that went to everyone. A chunked gate covers its one item only.
-    if (holdCoversSeveralItems(checkpoint)) return null;
     // ⚠ THE SAME GATE THE RECEPTION LOOKUP APPLIES, kept because it is about the
     // HOLD and not about the transport: a run that is no longer awaiting
     // approval has nothing held, so its "what will happen" is already history.
     if (rawOp === undefined && (anchor === null || anchor.commit_status !== 'awaiting_approval')) return null;
+    return { checkpoint, source: rawOp?.execution_source ?? anchor?.execution_source };
+  };
+  /** One held call's rows, as its own ask shows them. */
+  const holdRows = async (checkpoint_id: string): Promise<readonly ServerPendingAskDetail[] | null> => {
+    const hold = await openHold(checkpoint_id);
     // D-336 (spec §52) — the rows the hold recorded for its ask are these, read by one rule.
-    return heldCheckpointDetails(deps, zoneOf(), checkpoint);
+    return hold === null ? null : heldCheckpointDetails(deps, zoneOf(), hold.checkpoint, { source: hold.source });
   };
   /** D-177 §N.15.9 — an approval of several held calls: each one's rows, read as its own ask's would
    *  be, the rows every member shows alike once and the rest numbered by member. One member it cannot
@@ -424,10 +572,19 @@ export const createAskCardDetailResolver = (
     checkpoint_ids: readonly unknown[],
   ): Promise<readonly ServerPendingAskDetail[] | null> => {
     if (checkpoint_ids.length < 2) return null;
-    const each: Array<readonly ServerPendingAskDetail[]> = [];
+    const holds: OpenHold[] = [];
     for (const checkpoint_id of checkpoint_ids) {
       if (typeof checkpoint_id !== 'string' || checkpoint_id.length === 0) return null;
-      const rows = await holdRows(checkpoint_id);
+      const hold = await openHold(checkpoint_id);
+      if (hold === null) return null;
+      holds.push(hold);
+    }
+    // An AI's own writes read as their message lists them together: which one is ticked off, and each record's day.
+    const calls = holds.flatMap(({ checkpoint }) => heldTier1Call(checkpoint) ?? []);
+    const among = calls.length === holds.length ? tier1CallsDetails(calls).each : [];
+    const each: Array<readonly ServerPendingAskDetail[]> = [];
+    for (const [index, { checkpoint, source }] of holds.entries()) {
+      const rows = heldCheckpointDetails(deps, zoneOf(), checkpoint, { source, ...(among[index] !== undefined ? { among: among[index] } : {}) });
       if (rows === null || rows.length === 0) return null;
       each.push(rows);
     }
@@ -437,6 +594,18 @@ export const createAskCardDetailResolver = (
     // A round's gathered approval lists its members' holds (§N.15.9).
     if (ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND) {
       return severalRows(preflightAskHolds(ask).map((hold) => hold.checkpoint_id));
+    }
+    // D-402 ruling 19 — the question before a run: what its holds recorded, as its text lists it.
+    if (ask.handler_kind === RUN_QUESTION_ASK_KIND) {
+      const ids = Array.isArray(ask.handler_payload.checkpoint_ids) ? ask.handler_payload.checkpoint_ids : [];
+      const questions: RunQuestion[] = [];
+      for (const id of ids) {
+        const checkpoint = typeof id === 'string' ? await deps.getCheckpoint(id).catch(() => null) : null;
+        if (checkpoint?.run_question === undefined) return null;
+        questions.push(checkpoint.run_question.question);
+      }
+      const rows = runQuestionRows(questions);
+      return rows.length > 0 ? rows : null;
     }
     if (ask.handler_kind !== PREFLIGHT_HANDLER_KIND) return null;
     const batch_id = ask.handler_payload.batch_id;
@@ -474,12 +643,16 @@ export const createAskCardDetailResolver = (
 export const gatheredDetailRows = (
   each: ReadonlyArray<readonly ServerPendingAskDetail[]>,
 ): ServerPendingAskDetail[] => {
+  const warnings = gatheredWarnings(each);
+  if (warnings.length) each = each.map((rows) => rows.filter((row) => !isApprovalWarning(row)));
   const same = (a: ServerPendingAskDetail, b: ServerPendingAskDetail): boolean => a.label === b.label && a.value === b.value;
   const shared = (each[0] ?? []).filter((row) => each.every((rows) => rows.some((other) => same(other, row))));
-  const rows: ServerPendingAskDetail[] = [...shared];
+  const rows: ServerPendingAskDetail[] = [...warnings, ...shared];
   each.forEach((memberRows, index) => {
     for (const row of memberRows) {
-      if (!shared.some((kept) => same(kept, row))) rows.push({ label: `${String(index + 1)} · ${askDetailLabel(row.label)}`, value: row.value });
+      if (!shared.some((kept) => same(kept, row))) {
+        rows.push({ label: `${String(index + 1)} · ${askDetailLabel(row.label)}`, value: row.value, ...(row.detail === true ? { detail: true as const } : {}) });
+      }
     }
   });
   return rows;

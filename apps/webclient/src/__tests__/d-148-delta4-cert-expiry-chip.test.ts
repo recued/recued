@@ -12,7 +12,9 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  HOSTNAMES_PANEL_STYLES,
   HOSTNAMES_ROW_CERT_EXPIRY_ATTR,
+  HOSTNAMES_ROW_DELEGATION_ATTR,
   formatCertExpiry,
   mountHostnamesPanel,
   type HostnamesListCaller,
@@ -278,6 +280,16 @@ describe('R26.4 Delta 4 — cert-expiry chip render', () => {
     // Opening the detail loads the projection + renders a second chip.
     await mount.openDetail('example.com');
     expect(findAllByAttr(host, HOSTNAMES_ROW_CERT_EXPIRY_ATTR)).toHaveLength(2);
+    mount.dispose();
+  });
+
+  it('says that a renewal will fail in words on the danger colour, not with a sign', async () => {
+    const { host, mount } = mountWith([sampleRow({ delegation_state: 'broken', delegation_urgency: 'incident' })]);
+    await mount.whenLoaded();
+    const chip = findByAttr(host, HOSTNAMES_ROW_DELEGATION_ATTR)!;
+    expect(chip.textContent).toBe('Delegation broken — renewal will fail');
+    expect(chip.className).toContain('hostnames-delegation-chip-incident');
+    expect(HOSTNAMES_PANEL_STYLES).toMatch(/\.hostnames-delegation-chip-incident \{[^}]*color: var\(--danger\)/u);
     mount.dispose();
   });
 

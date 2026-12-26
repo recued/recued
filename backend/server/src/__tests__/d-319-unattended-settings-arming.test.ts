@@ -93,6 +93,13 @@ describe('a dish that starts on its own', () => {
     const w = world();
     expect(createDish(w.dishes, { recipe_id: MANUAL.recipe_id }).dish.enabled).toBe(true);
   });
+
+  it('one run by hand is asked for it before it gets its first times, with nothing made yet (D-419 slice 4)', () => {
+    const w = world(); const dish = { dish_id: '', recipe_id: MANUAL.recipe_id, name: 'Thank you', config_overlay: {}, enabled: true };
+    expect(() => { w.gate.assertDish(dish); }).not.toThrow();
+    expect(() => { w.gate.assertDish(dish, true); }).toThrow(refusedFor(['sender']));
+    expect(() => { w.gate.assertDish({ ...dish, config_overlay: { sender: 'work' } }, true); }).not.toThrow();
+  });
 });
 
 describe('a schedule', () => {

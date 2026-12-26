@@ -314,6 +314,7 @@ describe('formatHint', () => {
 
   it('returns stringified value when number hint receives a non-numeric value', () => {
     expect(formatHint('abc', 'number')).toBe('abc');
+    for (const hint of ['number', 'currency', 'percent', 'date', 'relative'] as const) for (const blank of ['', '  ']) expect(formatHint(blank, hint)).toBe('');
   });
 
   it('returns stringified value when date hint receives a non-string', () => {
@@ -370,7 +371,7 @@ describe('formatHint', () => {
 // walkPath
 // ────────────────────────────────────────────────────────────────
 
-import { walkPath, collectRefs } from '../resolve.js';
+import { walkPath, collectRefs, namesAllOf, namesLoopEntry, refsInJson } from '../resolve.js';
 
 describe('walkPath', () => {
   it('returns the root object when path is empty', () => {
@@ -424,6 +425,20 @@ describe('resolveValue — edge cases', () => {
       step: { ...stores.step, hit_rate: 0.755 },
     };
     expect(resolveValue('Rate: {{step.hit_rate:percent}}', storesWithPct)).toBe('Rate: 75.5%');
+  });
+
+  it("a loop's entry in a text is the entry, where a whole store is no text", () => {
+    const at = (item: unknown) => ({ ...stores, item }) as unknown as NamespaceStores;
+    for (const [item, text] of [['a word', 'a word'], [12.5, '12.5'], [0, '0'], [false, 'false'], [null, ''], [['a', 'b'], 'a,b'],
+      [{ n: 1 }, '{"n":1}']] as const) {
+      expect(resolveValue('Each {{item}}', at(item)), JSON.stringify(item)).toBe(`Each ${text}`);
+      expect(resolveValue('{{ item }}', at(item)), JSON.stringify(item)).toEqual(item);
+    }
+    expect(resolveValue('Each {{item:percent}}', at(0.25))).toBe('Each 25%');
+    expect(resolveValue('{{item:percent}}', at(0.25))).toBe(0.25);
+    // Outside a loop there is none.
+    expect(resolveValue('Each {{item}}', stores)).toBe('Each ');
+    for (const ns of ['step', 'config', 'vault', 'context', 'meta']) expect(resolveValue(`All: {{${ns}}}`, stores), ns).toBe('All: ');
   });
 });
 
@@ -503,6 +518,47 @@ describe('collectRefs', () => {
 });
 
 // ── B1: SOQL ref-escape seam (end-to-end) ───────────────────
+
+describe('refsInJson', () => {
+  const read = (value: unknown) => refsInJson(JSON.stringify(value)).map(({ ns, path }) => [ns, path]);
+
+  it.each([
+    ['{{vault}}', 'vault', ''],
+    ['{{\t step.get-mail.text \n}}', 'step', 'get-mail.text'],
+    ['{{data.memory.umem_413dbd3d-c9b5.summary}}', 'data', 'memory.umem_413dbd3d-c9b5.summary'],
+    ['Dear {{ step.form.Last Name:date }},', 'step', 'form.Last Name'],
+    ['{{step.row["Last Name"]}}', 'step', 'row["Last Name"]'],
+  ])('%j is read as a run reads it', (text, ns, path) => {
+    expect(read({ steps: [{ template: text }] })).toEqual([[ns, path]]);
+  });
+
+  it('says where the JSON holds each one, and gives it as it was written', () => {
+    const json = JSON.stringify({ a: 'x {{config.a}}\t{{step.row["Last Name"]}}' });
+    const refs = refsInJson(json);
+    expect(refs.map(({ raw }) => raw)).toEqual(['{{config.a}}', '{{step.row["Last Name"]}}']);
+    expect(refs.map(({ index, length }) => JSON.parse(`"${json.slice(index, index + length)}"`))).toEqual(refs.map(({ raw }) => raw));
+  });
+
+  it('of one inside another it gives the inner one, and nothing across two values', () => {
+    expect(read('{{data.shared.{{item.id}}}}')).toEqual([['item', 'id']]);
+    expect(read({ a: 'an open {{step.one', b: '{{step.two}} and a closed }}' })).toEqual([['step', 'two']]);
+    expect(read({ a: 'an open {{step.one', b: 'and a closed }}' })).toEqual([]);
+  });
+
+  it.each([
+    ['{{step}}', true], ['{{ step }}', true], ['{{step.}}', true], ['Say {{step.a}} {{step}}', true], ['{{item.{{step}}}}', true],
+    ['{{step.a}}', false], ['{{steps}}', false], ['{{context}}', false], ['step', false], ['', false],
+  ])('%j names every step at once: %s', (text, all) => {
+    expect(namesAllOf(text, 'step')).toBe(all);
+  });
+
+  it.each([
+    ['{{item}}', true], ['{{ item.name }}', true], ['Hi {{item:number}}', true], ['{{item.First name}}', true], ['{{data.shared.{{item.id}}}}', true],
+    ['{{items}}', false], ['{{step.item}}', false], ['item.name', false], ['', false],
+  ])("%j names a loop's entry: %s", (text, entry) => {
+    expect(namesLoopEntry(text)).toBe(entry);
+  });
+});
 
 describe('B1 — SOQL ref-escape seam (parseRef + resolveDeep)', () => {
   // The connection-agnostic SOQL search builder emits `{{ref:soql_string}}` /

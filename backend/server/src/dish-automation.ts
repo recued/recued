@@ -37,7 +37,9 @@ export interface DishAutomation {
    *  is the switch; a dish made to hold a schedule's settings is not. */
   created(dish: Dish, opts: { readonly switchOn: boolean }): void;
   /** The owner switched the dish: every row follows `dish.enabled`. */
-  switched(dish: Dish): void;
+  switched(dish: Dish, prepared?: boolean): void;
+  /** Materialize any newly declared starts before checking a reviewed switch. */
+  prepareSwitch?(): boolean;
   /** The dish's settings changed in place. */
   settingsChanged(dish: Dish): void;
   /** The dish is gone (already deleted from the store): its rows go. */
@@ -187,9 +189,14 @@ export const createDishAutomation = (deps: DishAutomationDeps): DishAutomation =
       refreshTimers(on ? switchTimer(dish, true) : false);
       settle(made || switched);
     },
-    switched: (dish) => {
-      // Rows the reconciler owes this dish exist before the switch writes them.
-      const made = reconcile();
+    prepareSwitch: () => {
+      const made = deps.triggers?.reconcile() === true;
+      if (made) settle(true);
+      return made;
+    },
+    switched: (dish, prepared) => {
+      // A reviewed switch already reconciled before validating the affected rows.
+      const made = !prepared && reconcile();
       refreshTimers(switchTimer(dish, dish.enabled));
       settle(switchRows(dish, dish.enabled) || made);
     },

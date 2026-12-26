@@ -16,18 +16,20 @@
  *  in the case's own Chat, made for it the first time (`caseChat`), under the comment case's source, which offers the
  *  comment's own tools (`case.comment`, `case.comment_reply`), on the dish's model, with Recued's own message
  *  (`aiAutomationCommentTurnMessage`). One turn for what one pass worked, however many comments it was. The owner's own
- *  reply withdraws what waits for them in the case (`ownerAnswered`): they answered it themselves. */
+ *  reply withdraws what waits for them in the case (`ownerAnswered`): they answered it themselves.
+ *
+ *  2026-12-24 — a comment rated above Routine that its turn left without a reply (its question is not in the owner's
+ *  notes, or the turn failed) is told to the owner once, quoting it; its place is the case's Chat, whose last words say
+ *  why. A Routine one with none is left alone: there was nothing to answer. 2026-12-25 — and one whose turn could not
+ *  even be started, which was only written in the log: told the same way, its place the automation's page. */
 import {
-  aiAutomationCommentNotice, aiAutomationOf, aiAutomationTurnSource, incidentRankOf, type AiAutomationTurnSource, type ChatModelSourceId,
+  aiAutomationCommentChatTitle, aiAutomationCommentNotice, aiAutomationCommentOpenNotice, aiAutomationOf, aiAutomationTurnSource, incidentRankOf, type AiAutomationTurnSource, type ChatModelSourceId,
   type CommentRead, type DishAiAutomation, type IncidentRank,
 } from '@recued/contracts';
 
 import type { AiAutomationCase, AiAutomationStore } from './ai-automation-store.js';
 import { buildAiAutomationCommentRatingInput, parseAiAutomationRating, type AiAutomationKnowledgeNote } from './rating.js';
 import { aiAutomationCommentTurnMessage } from './turn-text.js';
-
-/** The title of a comment case's Chat: the owner's words, never the commenter's name or theirs. */
-export const AI_AUTOMATION_COMMENT_CHAT_TITLE = 'A comment under your video';
 
 /** How many times a comment's pass is tried, one sweep apart, before the comment is worked unrated. */
 export const AI_AUTOMATION_COMMENT_RATING_TRIES = 3;
@@ -39,18 +41,22 @@ export interface CommentWorkDeps {
   readonly readKnowledge: (memory_ids: readonly string[]) => Promise<readonly AiAutomationKnowledgeNote[]>;
   /** One call through the chat's privacy layer, on the model the input pins, as the service rates an email. */
   readonly call: (input: Record<string, unknown>, opts: { readonly timeout_ms: number }) => Promise<unknown>;
-  /** One notice to the owner, its place the automation's page. Absent: none is sent. */
+  /** One notice to the owner, its place the automation's page, or the case's Chat it names. Absent: none is sent. */
   readonly notice?: (notice: {
     readonly dish_id: string; readonly case_id: string; readonly message: { readonly title: string; readonly text: string };
+    readonly chat_session_id?: string;
   }) => Promise<void>;
-  /** Its third step — the case's own Chat, made the first time its turn needs one; null when none can be. Absent: no turn
-   *  is started. */
-  readonly caseChat?: (held: AiAutomationCase) => Promise<{ readonly chat_session_id: string; readonly title: string } | null>;
-  /** …its turn, in that Chat. */
+  /** Its third step — the case's own Chat, made under `title` the first time its turn needs one; null when none can be.
+   *  Absent: no turn is started. */
+  readonly caseChat?: (held: AiAutomationCase, title: string) => Promise<{ readonly chat_session_id: string; readonly title: string } | null>;
+  /** …its turn, in that Chat; `ended` settles once it is over, however it ended. */
   readonly startTurn?: (args: {
     readonly session_id: string; readonly title: string; readonly message: string; readonly source: AiAutomationTurnSource;
     readonly model_source_id: ChatModelSourceId;
-  }) => Promise<{ readonly turn_id: string }>;
+  }) => Promise<{ readonly turn_id: string; readonly ended?: Promise<void> }>;
+  /** 2026-12-24 — the comments of a case that have no reply, by their ids: none posted, none waiting for the owner
+   *  (`case-comment.ts`). Absent: the owner is told of none. */
+  readonly leftOpen?: (case_id: string) => Promise<readonly string[]>;
   /** …and what waits for the owner in a case they answered themselves at YouTube, withdrawn. */
   readonly ownerAnswered?: (case_id: string) => Promise<void>;
   readonly now?: () => number;
@@ -111,15 +117,36 @@ export const createAiAutomationCommentWork = (deps: CommentWorkDeps): AiAutomati
     }
   };
 
-  /** Its turn, in its Chat, once what waited was worked. */
+  /** What a notice says of a comment beside its words: the video it stands under, or that it is Discord's. */
+  const whereOf = (held: AiAutomationCase): { readonly video_title?: string; readonly discord?: true } => held.life.playbook !== 'comment' ? {} : {
+    ...(held.life.video_title !== undefined ? { video_title: held.life.video_title } : {}), ...(held.life.discord !== undefined ? { discord: true as const } : {}),
+  };
+
+  /** Its turn is over, in this Chat, or never began (no Chat to name): the newest of the comments it had to answer that
+   *  has no reply, told to the owner. */
+  const tellLeftOpen = async (held: AiAutomationCase, chat_session_id: string | undefined, asking: readonly CommentRead[]): Promise<void> => {
+    if (deps.notice === undefined || deps.leftOpen === undefined || asking.length === 0) return;
+    try {
+      const open = await deps.leftOpen(held.case_id);
+      const newest = [...asking].reverse().find((one) => open.includes(one.comment_id));
+      if (newest === undefined) return;
+      await deps.notice({ dish_id: held.dish_id, case_id: held.case_id, ...(chat_session_id === undefined ? {} : { chat_session_id }),
+        message: aiAutomationCommentOpenNotice({ ...whereOf(held), text: newest.text, not_started: chat_session_id === undefined }) });
+    } catch (error) {
+      log('ai automation: a comment left without a reply was not told', { case_id: held.case_id, error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  /** Its turn, in its Chat, once what waited was worked. `asking`: the comments of this pass that need an answer. */
   const startTurn = async (
     held: AiAutomationCase, dish: CommentWorkDish, settings: DishAiAutomation & { model_source_id: ChatModelSourceId },
-    unrated: boolean,
+    unrated: boolean, asking: readonly CommentRead[],
   ): Promise<void> => {
     if (deps.caseChat === undefined || deps.startTurn === undefined || held.life.playbook !== 'comment' || held.life.closed) return;
-    const chat = await deps.caseChat(held);
+    const chat = await deps.caseChat(held, aiAutomationCommentChatTitle(held.life));
     if (chat === null) {
       log('ai automation: a comment case\'s turn was not started: it has no Chat', { dish_id: dish.dish_id, case_id: held.case_id });
+      await tellLeftOpen(held, undefined, asking);
       return;
     }
     if (dish.accepts?.(held) === false) return;
@@ -127,18 +154,21 @@ export const createAiAutomationCommentWork = (deps: CommentWorkDeps): AiAutomati
       dish_id: dish.dish_id, recipe_id: dish.recipe_id, settings, case_id: held.case_id, incident_rank: held.rank, playbook: 'comment', discord: held.life.discord !== undefined,
     });
     try {
-      await deps.startTurn({
+      const { ended } = await deps.startTurn({
         session_id: chat.chat_session_id, title: chat.title, source, model_source_id: settings.model_source_id,
         message: aiAutomationCommentTurnMessage({
           case_id: held.case_id, discord: held.life.discord !== undefined, rank: held.rank, held: held.life.handed_over, unrated, notes: aiAutomationOf(source)?.notes === true,
         }),
       });
       log('ai automation comment case turn queued', { dish_id: dish.dish_id, case_id: held.case_id });
+      // The sweep does not wait for it.
+      void ended?.then(() => tellLeftOpen(held, chat.chat_session_id, asking));
     } catch (error) {
       // Not tried again: a start that failed may still have queued its turn.
       log('ai automation: a comment case\'s turn was not started', {
         dish_id: dish.dish_id, case_id: held.case_id, error: error instanceof Error ? error.name : 'error',
       });
+      await tellLeftOpen(held, undefined, asking);
     }
   };
 
@@ -150,6 +180,8 @@ export const createAiAutomationCommentWork = (deps: CommentWorkDeps): AiAutomati
     let moved = false;
     /** …and the newest of them could not be rated. */
     let unrated = false;
+    /** …and those that need an answer: rated above Routine, or not rated, and not told to the owner as Critical. */
+    const asking: CommentRead[] = [];
     for (const waiting of await deps.store.waitingComments(held.case_id)) {
       const current = deps.store.caseById(held.case_id);
       if (current === null || current.life.playbook !== 'comment' || dish.accepts?.(current) === false) return;
@@ -184,10 +216,12 @@ export const createAiAutomationCommentWork = (deps: CommentWorkDeps): AiAutomati
         moved = true;
         unrated = result.rated === null;
       }
-      if (rank === 'critical' && current.rank !== 'critical' && deps.notice !== undefined) {
+      const critical = rank === 'critical' && current.rank !== 'critical';
+      if (!critical && result.rated !== 'routine') asking.push(waiting.comment);
+      if (critical && deps.notice !== undefined) {
         await deps.notice({
           dish_id: held.dish_id, case_id: held.case_id,
-          message: aiAutomationCommentNotice({ discord: current.life.discord !== undefined, text: waiting.comment.text, unrated: result.unrated || result.rated === null }),
+          message: aiAutomationCommentNotice({ ...whereOf(current), text: waiting.comment.text, unrated: result.unrated || result.rated === null }),
         }).catch((error: unknown) => {
           log('ai automation: a comment\'s notice was not sent', { case_id: held.case_id, error: error instanceof Error ? error.message : String(error) });
         });
@@ -196,7 +230,7 @@ export const createAiAutomationCommentWork = (deps: CommentWorkDeps): AiAutomati
     if (!moved) return;
     // Read again: the turn starts on the case as it now stands, its rank and its hold.
     const current = deps.store.caseById(held.case_id);
-    if (current !== null && dish.accepts?.(current) !== false) await startTurn(current, dish, settings, unrated);
+    if (current !== null && dish.accepts?.(current) !== false) await startTurn(current, dish, settings, unrated, asking);
   };
 
   const work = async (dish: CommentWorkDish, settings: DishAiAutomation): Promise<void> => {

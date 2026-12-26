@@ -94,6 +94,10 @@ interface ScenarioInput {
    *  `user_message`. */
   fileNames?: ReadonlyMap<string, string>
     | ((ids: readonly string[]) => ReadonlyMap<string, string>);
+  /** D-417 slice 1 — how each stored file came is resolved, as the server composes it. */
+  fileOrigins?: true;
+  /** D-408 — the message is from the connection's enrolled owner. */
+  ownerVerified?: true;
 }
 
 const runScenario = async (input: ScenarioInput) => {
@@ -144,15 +148,20 @@ const runScenario = async (input: ScenarioInput) => {
       },
     });
 
+    const tools = internalRegistry();
     const orchestrator = createChatOrchestrator({
       chatStore,
-      registry: internalRegistry(),
+      registry: tools,
       selfSignature,
       executeAiCall,
       ...(input.fileNames
         ? { resolveFileNames: (ids) => typeof input.fileNames === 'function'
           ? input.fileNames(ids) : input.fileNames! }
         : {}),
+      ...(input.fileOrigins ? { resolveFileOrigins: (ids: readonly string[]) => new Map(ids.flatMap((id) => {
+        const origin = collection!.get(id)?.hot_fields.origin;
+        return origin === undefined ? [] : [[id, origin] as const];
+      })) } : {}),
       voiceTranscription: {
         getFileReadDeps: () => ({ registry, blobs }),
         transcribeDeps: {
@@ -230,6 +239,7 @@ const runScenario = async (input: ScenarioInput) => {
         channel,
         sessionStore,
         inbound,
+        ...(input.ownerVerified ? { owner_verified: true as const } : {}),
       });
     });
 
@@ -256,6 +266,7 @@ const runScenario = async (input: ScenarioInput) => {
       transcribeRequests,
       userMessage,
       attachmentsBlob,
+      dispatched: vi.mocked(tools.dispatch).mock.calls.map(([name, args]) => ({ name, args })),
     };
   } finally {
     await collection?.close();
@@ -353,6 +364,25 @@ describe('D-172 A.9 messenger voice transcription', () => {
     // ⚠ The STORED message keeps what the person sent — the marker is on the
     // model's copy only.
     expect(result.userMessage).toMatchObject({ content: 'send this to Bob' });
+  });
+
+  it('D-417 (F3) — looks up a file the enrolled owner sent with words, before the first round', async () => {
+    const bytes = Buffer.from('image bytes');
+    const photo = { mediaRef: { type: 'image' as const, mime: 'image/png', size: bytes.length, remote_id: 'F-photo' }, bytes,
+      parsedText: 'Add this receipt to my expenses.', fileOrigins: true as const };
+    const owner = await runScenario({ ...photo, ownerVerified: true });
+    expect(owner.dispatched).toEqual([{ name: 'file.search', args: { file_id: owner.userMessage!.attachments![0]!.file_id } }]);
+    expect(JSON.stringify(owner.aiInputs[0])).toContain('The file attached to this request was looked up');
+    // Anyone else on the connection: nothing is looked up for them.
+    expect((await runScenario(photo)).dispatched).toEqual([]);
+  });
+
+  it('D-417 (F3) — ⛔ looks up no voice note whose words are the message', async () => {
+    const bytes = Buffer.from('voice bytes');
+    const result = await runScenario({ mediaRef: { type: 'voice', mime: 'audio/ogg', size: bytes.length, remote_id: 'F-voice-owner' },
+      bytes, transcript: 'move the Thursday call to Friday', fileOrigins: true, ownerVerified: true });
+    expect(result.userMessage).toMatchObject({ content: 'move the Thursday call to Friday' });
+    expect(result.dispatched).toEqual([]);
   });
 
   it('falls back to the pending affordance when transcription fails', async () => {

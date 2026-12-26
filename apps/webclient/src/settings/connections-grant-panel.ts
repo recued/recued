@@ -80,6 +80,7 @@ import type {
   OperationGroupGrantState,
   OperationGroupGrantView,
 } from '@recued/contracts';
+import { operationInWords } from './install-names.js';
 
 // ════════════════════════════════════════════════════════════════
 // Caller seams + handle
@@ -359,7 +360,7 @@ export const mountConnectionsGrantPanel = (
     if (group.operations.length > 0) {
       const ops = doc.createElement('span');
       ops.className = 'conn-grant-group-ops';
-      ops.textContent = `Unlocks: ${group.operations.join(', ')}`;
+      ops.textContent = `Unlocks: ${group.operations.map(operationInWords).join(', ')}`;
       info.appendChild(ops);
     }
 

@@ -20,6 +20,9 @@ const json = (response: ServerResponse, body: unknown): void => {
   response.end(JSON.stringify(body));
 };
 
+/** When a message a `replied` reply quotes was sent. */
+export const REPLIED_AT = '2026-12-05T21:00:00.000Z';
+
 /** One loopback service owns BOTH native intake and outbound receipts. The
  * production fetch/socket seams only redirect known vendor URLs here; real
  * HTTP, WebSocket framing, dispatch, SQLite admission and transport code run.
@@ -41,6 +44,7 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
   const events: MockMessengerEvent[] = [];
   const posts: Array<{ id: string; text: string; body: JsonObject; echo: MockMessengerEvent; file?: MockMessengerFile }> = [];
   const incomingFiles = new Map<string, MockMessengerFile>();
+  const threadStarts = new Map<string, JsonObject>();
   const stagedFiles = new Map<string, { filename: string; length: number; bytes?: Buffer }>();
   const requests: Array<{ path: string; body: JsonObject }> = [];
   const frames: Array<{ connection: number; body: JsonObject }> = [];
@@ -72,8 +76,12 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
     pendingPoll = undefined;
     json(response, { ok: true, result: available.map(event => ({ update_id: event.cursor, ...event.payload })) });
   };
-  const receive = (text: string, id: string, options: { bot?: boolean; replyTo?: string; file?: MockMessengerFile } = {}): MockMessengerEvent => {
+  /** `replied`: the message it replies to, as the vendor gives it back: with the event, or on Slack when it is asked for. */
+  const receive = (text: string, id: string, options: { bot?: boolean; replyTo?: string; file?: MockMessengerFile;
+    replied?: { id: string; text: string; bot: boolean } } = {}): MockMessengerEvent => {
     const bot = options.bot ?? false;
+    const replied = options.replied;
+    if (replied) threadStarts.set(replied.id, { user: replied.bot ? 'UBOT' : 'U1', text: replied.text, ts: replied.id });
     const file = options.file;
     if (file) incomingFiles.set(id, file);
     const fileUrl = vendor === 'slack' ? `https://files.slack.com/files-pri/${id}`
@@ -83,10 +91,12 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
         from: { id: bot ? 123 : 456, is_bot: bot }, text,
         ...(file ? { document: { file_id: id, file_name: file.filename, mime_type: file.mime_type, file_size: file.bytes.length } } : {}),
         ...(options.replyTo ? { reply_to_message: { message_id: Number(options.replyTo) } } : {}),
+        ...(replied ? { reply_to_message: { message_id: Number(replied.id), from: { id: replied.bot ? 123 : 456, is_bot: replied.bot },
+          date: Date.parse(REPLIED_AT) / 1000, text: replied.text } } : {}),
       },
     } : vendor === 'slack' ? {
       type: 'event_callback', event_id: `Ev-${cursor + 1}`,
-      event: { type: 'message', channel: recipient, user: bot ? 'UBOT' : 'U1', ts: id, thread_ts: thread, text,
+      event: { type: 'message', channel: recipient, user: bot ? 'UBOT' : 'U1', ts: id, thread_ts: replied?.id ?? thread, text,
         ...(file ? { files: [{ id, name: file.filename, mimetype: file.mime_type, size: file.bytes.length, url_private_download: fileUrl }] } : {}),
         // File-share echoes can identify the bot only by its user ID. Emit
         // them before the upload receipt to exercise production self-filtering.
@@ -96,6 +106,8 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
       id, channel_id: recipient, author: { id: bot ? '123' : '456', bot }, content: text,
       ...(file ? { attachments: [{ id, filename: file.filename, content_type: file.mime_type, size: file.bytes.length, url: fileUrl }] } : {}),
       ...(options.replyTo ? { message_reference: { message_id: options.replyTo } } : {}),
+      ...(replied ? { message_reference: { message_id: replied.id }, referenced_message: { id: replied.id,
+        author: { id: replied.bot ? '123' : '456', bot: replied.bot }, content: replied.text, timestamp: REPLIED_AT } } : {}),
     };
     const event = { cursor: ++cursor, envelopeId: `env-${cursor}`, payload };
     events.push(event);
@@ -125,7 +137,8 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
       requests.push({ path, body });
       const download = path.startsWith('/file/') || path.startsWith('/files-pri/') || path.startsWith('/attachments/');
       const upload = path.startsWith('/upload/v1/');
-      const method = download || (vendor === 'discord' && path !== sendPath) ? 'GET' : 'POST';
+      const thread_replies = path.startsWith('/api/conversations.replies?');
+      const method = download || thread_replies || (vendor === 'discord' && path !== sendPath) ? 'GET' : 'POST';
       if (request.method !== method) throw new Error(`Incorrect HTTP method for ${path}`);
       if (vendor !== 'telegram' && !upload && !(vendor === 'discord' && download)) {
         const auth = path.endsWith('apps.connections.open') ? `Bearer ${appToken}`
@@ -149,6 +162,10 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
       } else if (upload) {
         const staged = stagedFiles.get(path.split('/').pop()!); if (!staged || bytes.length !== staged.length) throw new Error('Invalid upload');
         staged.bytes = bytes; response.writeHead(200); response.end(`OK - ${bytes.length}`);
+      } else if (thread_replies) {
+        const query = new URL(path, 'http://fixture').searchParams;
+        const start = query.get('channel') === recipient ? threadStarts.get(query.get('ts') ?? '') : undefined;
+        json(response, start ? { ok: true, messages: [start] } : { ok: false, error: 'thread_not_found' });
       } else if (path === identityPath) {
         json(response, vendor === 'telegram' ? { ok: true, result: { id: 123, is_bot: true } }
           : vendor === 'slack' ? { ok: true, team_id: 'T1', bot_id: 'B1', ...(omitSenderIdentity ? {} : { user_id: 'UBOT' }) } : { id: '123', bot: true });
@@ -232,14 +249,14 @@ export const createMockMessengerService = async (vendor: MockMessengerVendor) =>
   const fetchImpl: typeof fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const fileApiPaths = vendor === 'telegram' ? [`/bot${botToken}/sendDocument`, `/bot${botToken}/getFile`]
-      : vendor === 'slack' ? ['/api/files.getUploadURLExternal', '/api/files.completeUploadExternal', '/api/files.info'] : [];
+      : vendor === 'slack' ? ['/api/files.getUploadURLExternal', '/api/files.completeUploadExternal', '/api/files.info', '/api/conversations.replies'] : [];
     const fileHost = vendor === 'slack' ? url.origin === 'https://files.slack.com' && /^\/(upload\/v1|files-pri)\//.test(url.pathname)
       : vendor === 'discord' ? url.origin === 'https://cdn.discordapp.com' && url.pathname.startsWith(`/attachments/${recipient}/`)
         : url.origin === apiOrigin && url.pathname.startsWith(`/file/bot${botToken}/documents/`);
     if (!fileHost && (url.origin !== apiOrigin || ![identityPath, sendPath, ...receivePaths, ...fileApiPaths].includes(url.pathname))) {
       throw new Error(`Unexpected vendor URL: ${url.origin}${url.pathname}`);
     }
-    return fetch(new URL(url.pathname, base), init);
+    return fetch(new URL(url.pathname + url.search, base), init);
   };
   const webSocketFactory = (input: string): WebSocket => {
     const url = new URL(input);

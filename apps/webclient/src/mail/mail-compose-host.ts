@@ -70,6 +70,7 @@ import {
   parseMailDraftContent,
   mailDraftRecipeConfig,
   normalizeMailReplyMessageId,
+  readUnseenLetters,
   type ComposeDispatchHooks, type MailComposeValues,
   type MailDraft, type MailDraftContent, type ServerRpcRegistry, type PreparePreapproval, type ScheduledMailEdit,
   type MailComposeAttachment,
@@ -82,7 +83,7 @@ import {
   type MailComposeAiAction,
   type MailSenderSourceOption,
 } from '@recued/contracts';
-import { mailComposeDraftLabel, renderMailComposeDialog, stampZone, type AiAssistSidebarProps } from '@recued/ui-shared';
+import { mailComposeDraftLabel, mailComposeUnseenNotes, renderMailComposeDialog, stampZone, type AiAssistSidebarProps } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { mailRecoveryStatusText, parseMailRecovery, type MailRecoveryEntry, type MailRecoveryStore } from './compose-recovery.js';
 import { contactContextHref, readSelectedContactContext, type SelectedContactContext } from '../contacts/contact-context.js';
@@ -195,7 +196,8 @@ export type MailDraftCallers = {
   ) => Promise<ServerRpcRegistry[`mail.drafts.${K}`]['response']>;
 } & { readReplyOriginal?(request: MailReplyOriginalRequest): Promise<MailMessageSnapshot>;
   readReplyConversation?: MailConversationRead;
-  undoSendAvailable?(): Promise<boolean>;
+  /** "Give me 20 seconds to undo sending": can this server do it, and does it keep the tick in a saved draft? */
+  undoSend?(): Promise<{ available: boolean; kept: boolean }>;
   prepare(request: PreparePreapproval): Promise<import('@recued/contracts').PreapprovalResult>;
   openReview(proposalId: string): void; changed?(): void };
 
@@ -210,8 +212,10 @@ export interface MailComposeMount {
   openReply(context: MailReplyContext, recipients?: 'sender' | 'all', anchor?: MailReplyReviewAnchor): boolean;
   /** Quote the complete original in a new conversation with no recipients. */
   openForward(context: MailForwardContext, anchor?: MailMessageRef): boolean;
+  /** `undone`: the email of a send the owner undid. "Give me 20 seconds to undo sending" was ticked for it, so it comes
+   *  back ticked. */
   openSaved(draftId: string, isCurrent?: () => boolean, matches?: (draft: MailDraft) => boolean,
-    review?: { original: MailMessageSnapshot; newerMessage: boolean }): Promise<boolean>;
+    review?: { original: MailMessageSnapshot; newerMessage: boolean }, undone?: boolean): Promise<boolean>;
   openScheduledEdit(edit: ScheduledMailEdit): boolean;
   restoreRecovery(id: string, isCurrent?: () => boolean, expected?: MailRecoveryEntry): Promise<boolean>;
   /** Current state — exposed for the route's own empty-state decisions. */
@@ -520,7 +524,9 @@ export const mountMailCompose = (
   let newerReplyNotice = false;
   let replyReviewAnchor: MailReplyReviewAnchor | undefined;
   let newerReplies: MailReplyReviewMessage[] = [];
-  let undoSend = false, undoSendAvailable = false;
+  let undoSend = false, undoSendAvailable = false, undoSendKept = false;
+  /** On a saved draft a change of the tick alone is a change to save. On a new message it is no work yet. */
+  const undoSendUnsaved = (): boolean => saved !== null && undoSendKept && undoSend !== (saved.content.undo_send === true);
   let scheduleVisible = false;
   let scheduleTime = '';
   let scheduledEdit: (ScheduledMailEdit & { initialTime: string }) | null = null;
@@ -555,7 +561,7 @@ export const mountMailCompose = (
     if (!recoveryMailbox) { recoveryFailed = true; return false; }
     const work = brief.trim() || dialog.values.subject.trim() || dialog.values.body.trim()
       || [...dialog.values.to, ...dialog.values.cc, ...dialog.values.bcc].some(value => value.trim()) || dialog.values.attachments.length || followUp !== null;
-    const unchanged = !force && saved && valuesSignature(dialog.values) === savedValues && brief === savedBrief;
+    const unchanged = !force && saved && valuesSignature(dialog.values) === savedValues && brief === savedBrief && !undoSendUnsaved();
     if (!work || unchanged) {
       const removed = !recoveryId || deps.recovery.remove(recoveryId);
       if (removed) recoveryId = null;
@@ -572,7 +578,7 @@ export const mountMailCompose = (
       mailbox: recoveryMailbox,
       dialog: { mode: dialog.mode, values, ...(dialog.reply_all ? { reply_all: true } : {}),
         ...(dialog.original_attachments_omitted ? { original_attachments_omitted: true } : {}) },
-      brief, replyContext, ...(selectedMailContact ? { contactContext: selectedMailContact } : {}), copyRecipientsOpen, saved, ...(recoveryPrior ? { prior: recoveryPrior } : {}), status: 'editing', followUp: followUp ? { ...followUp } : null,
+      brief, replyContext, ...(selectedMailContact ? { contactContext: selectedMailContact } : {}), copyRecipientsOpen, saved, ...(recoveryPrior ? { prior: recoveryPrior } : {}), status: 'editing', followUp: followUp ? { ...followUp } : null, undoSend,
       ...(pendingFollowUp || recoveredFollowUpId ? { followUpRequestId: pendingFollowUp?.request.request_id ?? recoveredFollowUpId } : {}) };
     recoveryExpected = parseMailRecovery(entry, Date.now());
     recoveryFailed = !deps.recovery.save(entry);
@@ -675,7 +681,7 @@ export const mountMailCompose = (
     const active = host.ownerDocument.activeElement;
     const ownerWindow = host.ownerDocument.defaultView;
     const scrollTop = host.querySelector('.mail-compose-body')?.scrollTop ?? 0;
-    const optionsOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-more]')?.open ?? followUp !== null;
+    const optionsOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-more]')?.open ?? (followUp !== null || undoSend);
     const assistOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-ai]')?.open ?? false;
     const refineOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-refine]')?.open ?? false;
     const originalOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-original]')?.open ?? false;
@@ -917,6 +923,7 @@ export const mountMailCompose = (
     if (!result.ok) { showFieldErrors(result.errors); return null; }
     delete result.content.follow_up;
     if (followUp) result.content.follow_up = parsePreapprovalJson(followUp);
+    if (undoSend && (undoSendKept || saved?.content.undo_send === true)) result.content.undo_send = true;
     return result.content;
   };
   /** D-264 — save the draft, then copy it into the mail account's Drafts folder.
@@ -1313,7 +1320,7 @@ export const mountMailCompose = (
     if (recoveryLocked) return false;
     const dialog = composeDialog(state);
     if (!dialog) return false;
-    if ((saved || scheduledEdit) && valuesSignature(dialog.values) === savedValues && brief === savedBrief
+    if ((saved || scheduledEdit) && valuesSignature(dialog.values) === savedValues && brief === savedBrief && !undoSendUnsaved()
       && (!scheduledEdit || originalSchedule() !== null)) return false;
     return brief.trim().length > 0 || dialog.values.subject.trim().length > 0
       || dialog.values.body.trim().length > 0 || dialog.values.to.length > 0
@@ -1609,6 +1616,15 @@ export const mountMailCompose = (
       return;
     }
     if (action === 'insert-mail-available-times') { void insertAvailableTimes(); return; }
+    if (action === 'remove-mail-unseen') {
+      syncFromDom();
+      const dialog = composeDialog(state);
+      if (dialog === null || dialog.submitting || assistState.busyAction || recoveryLocked) return;
+      const shown = (text: string): string => readUnseenLetters(text)?.plain ?? text;
+      setState(setComposeValuesTransition(state, { subject: shown(dialog.values.subject), body: shown(dialog.values.body) }));
+      host.querySelector<HTMLTextAreaElement>('textarea[data-form-field="body"]')?.focus();
+      return;
+    }
     if (action === 'save-mail-draft-to-mailbox') { void saveToMailbox(); return; }
     if (action === 'save-mail-draft' || action === 'schedule-mail-draft') {
       void saveDraft(action === 'schedule-mail-draft' ? 'schedule' : 'save'); return;
@@ -1708,9 +1724,13 @@ export const mountMailCompose = (
     }
     const recipientEdit = followUp && waitingForAvailable && event.target instanceof HTMLInputElement
       && ['to', 'cc'].includes(event.target.getAttribute('data-form-array-item') ?? '');
-    if (!deps.recovery && !selectedMailContact && !recipientEdit) return;
+    // 2026-12-25 — a pasted text may hide something too. Drawing the window again keeps the cursor where it is.
+    const typed = (name: string): string => host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-form-field="${name}"]`)?.value ?? '';
+    const unseenChanged = mailComposeUnseenNotes({ subject: typed('subject'), body: typed('body') }).join('\n')
+      !== [...host.querySelectorAll('[data-mail-compose-unseen] p')].map((note) => note.textContent).join('\n');
+    if (!deps.recovery && !selectedMailContact && !recipientEdit && !unseenChanged) return;
     syncFromDom();
-    if (recipientEdit) render();
+    if (recipientEdit || unseenChanged) render();
     if (deps.recovery) { clearTimeout(recoveryTimer); recoveryTimer = setTimeout(checkpoint, 180); }
   };
   host.addEventListener('input', onInput);
@@ -1777,13 +1797,15 @@ export const mountMailCompose = (
       scheduledNoReplyAvailable = scheduledNoReply;
       render();
     };
-    const updateUndoSend = (available: boolean): void => {
-      if (destroyed || generation !== refreshGeneration || undoSendAvailable === available) return;
+    const updateUndoSend = ({ available, kept }: { available: boolean; kept: boolean }): void => {
+      if (destroyed || generation !== refreshGeneration) return;
+      undoSendKept = kept;
+      if (undoSendAvailable === available) return;
       syncFromDom();
       undoSendAvailable = available;
       render();
     };
-    if (deps.drafts?.undoSendAvailable) void deps.drafts.undoSendAvailable().then(updateUndoSend, () => updateUndoSend(false));
+    if (deps.drafts?.undoSend) void deps.drafts.undoSend().then(updateUndoSend, () => updateUndoSend({ available: false, kept: false }));
     const replyWatch = deps.replyWatch;
     if (replyWatch) void Promise.resolve().then(() => replyWatch.capabilities()).then(
       updateReplyWatch, () => updateReplyWatch(),
@@ -1907,7 +1929,7 @@ export const mountMailCompose = (
       host.querySelector<HTMLElement>('[data-form-array-item="to"], [data-form-array-add="to"]')?.focus();
       return true;
     },
-    async openSaved(draftId, isCurrent = () => true, matches, review) {
+    async openSaved(draftId, isCurrent = () => true, matches, review, undone = false) {
       if (destroyed || !isCurrent() || !deps.drafts || composeDialog(state) || attachmentBusy || assistState.busyAction) return false;
       const generation = ++draftGeneration;
       try {
@@ -1924,6 +1946,7 @@ export const mountMailCompose = (
           throw new Error('The draft is saved. The original sending mailbox could not be verified for review.');
         }
         beginRecovery(); resetSaved(); resetAssist(); brief = ''; replyContext = null; discardConfirm = false; saved = draft;
+        undoSend = undone || draft.content.undo_send === true;
         if (review && sender) {
           savedOriginal = review.original;
           messageSender = { id: sender.id, email: sender.account_email.trim().toLowerCase() };
@@ -1985,6 +2008,7 @@ export const mountMailCompose = (
       recoveryNotice = entry.saved && !original ? 'Recovered edits opened as a new draft because the saved version could not be verified.' : 'Recovered unfinished message. Changes are kept in this tab.';
       followUp = entry.followUp !== undefined ? entry.followUp : entry.saved?.content.follow_up ? parseMailFollowUpPreference(entry.saved.content.follow_up) : null;
       recoveredFollowUpId = entry.followUpRequestId;
+      undoSend = entry.undoSend ?? entry.saved?.content.undo_send === true;
       saved = original; brief = entry.brief; replyContext = entry.replyContext; copyRecipientsOpen = entry.copyRecipientsOpen; discardConfirm = false;
       selectedMailContact = entry.contactContext ?? null;
       messageSender = { id: source.id, email: entry.mailbox.email };

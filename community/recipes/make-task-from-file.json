@@ -1,0 +1,227 @@
+{
+  "recipe_id": "make-task-from-file",
+  "chat_exposed": false,
+  "version": 1,
+  "ttl": 0,
+  "requires": [],
+  "metadata": {
+    "name": "Make a task from a file",
+    "description": "Use “Make a task from a file” in Recued. Adds one task for one file, titled with its name unless you give a title, and saying which folder it is in. Choose the file, or let a file that arrives start it. It adds one task per file, however often it runs; another file saved later under the same name is a new one.",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "tags": [
+      "tasks",
+      "file",
+      "personal-organizer",
+      "pack:personal-organizer",
+      "deterministic"
+    ],
+    "budget_ms": 20000,
+    "min_recued_version": "26.12.26"
+  },
+  "variables": {
+    "file_id": {
+      "label": "File",
+      "type": "file_ref",
+      "default": "",
+      "optional": true,
+      "help": "The file to make a task from. Leave it empty when a file starts it."
+    },
+    "title": {
+      "label": "Title",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The task's title. Leave it empty to use the file's name."
+    }
+  },
+  "steps": [
+    {
+      "id": "started_by_file",
+      "transform": "compare",
+      "left": "{{context.event.payload.platform}}",
+      "operator": "equal",
+      "right": "file"
+    },
+    {
+      "id": "file",
+      "transform": "ternary",
+      "if": "{{step.started_by_file}}",
+      "then": "{{context.event.payload.record_id}}",
+      "else": "{{config.file_id}}",
+      "fail_on": "{{step.file}} is_empty",
+      "fail_reason": "Choose the file to make a task from."
+    },
+    {
+      "id": "details",
+      "op": "core.storage.file.describe",
+      "cache": "fresh",
+      "args": {
+        "file_id": "{{step.file}}",
+        "missing": "refuse"
+      }
+    },
+    {
+      "id": "given_title",
+      "transform": "trim",
+      "input": "{{config.title}}"
+    },
+    {
+      "id": "file_name",
+      "transform": "trim",
+      "input": "{{step.details.filename}}"
+    },
+    {
+      "id": "title_text",
+      "transform": "default",
+      "value": "{{step.given_title}}",
+      "fallback": "{{step.file_name}}"
+    },
+    {
+      "id": "title_or_default",
+      "transform": "default",
+      "value": "{{step.title_text}}",
+      "fallback": "Task from a file"
+    },
+    {
+      "id": "task_title",
+      "transform": "truncate",
+      "input": "{{step.title_or_default}}",
+      "max_length": 200
+    },
+    {
+      "id": "folder_line",
+      "transform": "ternary",
+      "if": "{{step.details.folder}}",
+      "then": "\nFolder: {{step.details.folder}}",
+      "else": ""
+    },
+    {
+      "id": "notes",
+      "transform": "template",
+      "template": "File: {{step.file_name}}{{step.folder_line}}"
+    },
+    {
+      "id": "file_version",
+      "transform": "default",
+      "value": "{{step.details.version}}",
+      "fallback": ""
+    },
+    {
+      "id": "file_hash",
+      "transform": "sha256",
+      "input": "{{step.details.file_id}}\n{{step.file_version}}"
+    },
+    {
+      "id": "listed",
+      "op": "core.work-entity.list",
+      "cache": "fresh",
+      "args": {
+        "kind": "task",
+        "sync_states": [
+          "live",
+          "stale_unreachable",
+          "tombstoned"
+        ],
+        "include_deleted": true,
+        "limit": 500
+      }
+    },
+    {
+      "id": "made_here",
+      "transform": "filter",
+      "array": "{{step.listed.entities}}",
+      "field": "source_extension_blob.authored_by_recipe_id",
+      "operator": "equal",
+      "value": "make-task-from-file"
+    },
+    {
+      "id": "mine",
+      "transform": "filter",
+      "array": "{{step.made_here}}",
+      "field": "source_extension_blob.file_hash",
+      "operator": "equal",
+      "value": "{{step.file_hash}}"
+    },
+    {
+      "id": "found",
+      "transform": "count",
+      "input": "{{step.mine}}"
+    },
+    {
+      "id": "is_new",
+      "transform": "compare",
+      "left": "{{step.found}}",
+      "operator": "equal",
+      "right": 0
+    },
+    {
+      "id": "task",
+      "skip_when": "{{step.is_new}} equal false",
+      "op": "core.work-entity.task.create",
+      "args": {
+        "title": "{{step.task_title}}",
+        "body": "{{step.notes}}",
+        "idempotency_key": "make-task-from-file:{{step.file_hash}}",
+        "source_extension_blob": {
+          "kind": "file",
+          "file": "{{step.details.file_id}}",
+          "file_hash": "{{step.file_hash}}",
+          "authored_by_recipe_id": "make-task-from-file"
+        }
+      }
+    },
+    {
+      "id": "file_link",
+      "skip_when": "{{step.is_new}} equal false",
+      "op": "core.memory.link.create",
+      "args": {
+        "source": "task:{{step.task.task.id}}",
+        "target": "file:{{step.details.file_id}}",
+        "kind": "attachment",
+        "authored_by_recipe_id": "make-task-from-file"
+      }
+    },
+    {
+      "id": "outcome",
+      "transform": "ternary",
+      "if": "{{step.is_new}}",
+      "then": "Added to your tasks.",
+      "else": "A task was already made from this file: nothing added."
+    },
+    {
+      "id": "card",
+      "transform": "to_summary",
+      "fields": [
+        {
+          "label": "Task",
+          "value": "{{step.task_title}}"
+        },
+        {
+          "label": "File",
+          "value": "{{step.file_name}}"
+        },
+        {
+          "label": "Folder",
+          "value": "{{step.details.folder}}"
+        },
+        {
+          "label": "Outcome",
+          "value": "{{step.outcome}}"
+        },
+        {
+          "label": "Scope",
+          "value": "One task per file. Never changes, moves or sends the file."
+        }
+      ]
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "summary",
+        "source": "step.card"
+      }
+    ]
+  }
+}

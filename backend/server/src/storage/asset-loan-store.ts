@@ -3,16 +3,26 @@ import type Database from 'better-sqlite3';
 import {
   AssetValidationError, BODY_CLASS_ID, PURSUIT_CLASS_ID, RpcError, YOURS_LENDING_BLOCK_REASON_LIMIT, isAssetDate,
   type Asset, type AssetWriteSource, type YoursAssetLendingAvailability, type YoursAssetLoan, type YoursAssetReservation,
+  type YoursReturnDateReview, type YoursReturnWindow, type YoursPickup, type YoursPickupReview, type YoursPickupResolution,
   type YoursAssetReservationDates, type YoursAssetReservationMove, type YoursClosedAssetLoan,
+  type YoursMoveDestination, type YoursReservationMoveResolution, type YoursReservationMoveReview, type YoursReservationMoveReviewRequest,
+  type YoursLoanResolutionRequest, type YoursReservationResolution, type YoursReservationResolutionRequest,
   type YoursAssetLendingBlock, type YoursAssetLendingBlockClear, type YoursAssetLendingBlockReview,
-  type YoursAssetLendingBlockReviewRequest, type YoursAssetLendingBlockSave,
+  type YoursAssetLendingBlockReviewRequest, type YoursAssetLendingBlockSave, type YoursAssetLendingDates,
+  type YoursAssetLendingBlockResolve, type YoursLendingBlockResolution,
   type YoursAssetLendingPause, type YoursAssetLendingPauseReview, type YoursAssetLendingPauseReviewRequest,
   type YoursAssetLendingPauseSave, type YoursAssetLendingResume, type AssetContentsCheck,
   type YoursAssetLoanTransfer, type YoursAssetLoanTransferReview, type YoursAssetLoanTransferReviewRequest,
+  type YoursReturnCheck, type YoursReturnSave, type YoursReturnReview,
+  type YoursRepairCheck, type YoursRepairReview, type YoursRepairSave,
   type YoursAssetDamageReport, type YoursAssetRepairs, type YoursAssetRepairRecheck,
   type YoursCheckedKitReturn, type YoursCommand, type YoursKitReturnReview, type YoursOpenAssetLoan, type YoursSnapshot,
   type YoursKitPartHold, type YoursKitReservationPart, type YoursKitReservationReview, type YoursKitReservationReviewRequest,
 } from '@recued/contracts';
+import { createRepairRequests, repairChanged } from './asset-repair-requests.js';
+import { createReturnRequests, ensureReturnSchema } from './asset-return-requests.js';
+import { createPickupStore, ensurePickupSchema } from './asset-pickup-store.js';
+import { createReturnDateStore, ensureReturnDateSchema } from './asset-return-date-store.js';
 import { commitLocalTransaction } from '../local-transaction.js';
 import { createAssetKitReservationStore, ensureAssetKitReservationSchema } from './asset-kit-reservation-store.js';
 import type { createAssetContentsCheckStore } from './asset-contents-check-store.js';
@@ -27,6 +37,7 @@ type LoanRow = {
   requested_borrower_id: string;
   lent_at: number;
   due_on: string | null;
+  due_revision: number;
   requested_due_on: string | null;
 } & ({ closed_at: null; outcome: null } | { closed_at: number; outcome: LoanOutcome });
 type ReservationRow = Omit<YoursAssetReservation, 'borrower' | 'blocked_by' | 'included_parts' | 'part_conflict'> & {
@@ -46,7 +57,6 @@ type BlockRow = Omit<YoursAssetLendingBlock, 'reason'> & {
 };
 
 type CheckedReturnRow = { asset_created_at: number; request_hash: string; paused: number };
-type TransferReceipt = { asset_created_at: number; request_hash: string };
 
 type PauseRow = {
   id: string; asset_id: string; asset_created_at: number; source_check_id: string;
@@ -63,6 +73,7 @@ export const ensureAssetLoanSchema = (db: Database.Database): void => {
       requested_borrower_id TEXT NOT NULL,
       lent_at INTEGER NOT NULL,
       due_on TEXT,
+      due_revision INTEGER NOT NULL DEFAULT 1,
       requested_due_on TEXT,
       closed_at INTEGER,
       outcome TEXT CHECK(outcome IN ('returned','sold','lost','retired')),
@@ -97,12 +108,27 @@ export const ensureAssetLoanSchema = (db: Database.Database): void => {
     );
     CREATE INDEX IF NOT EXISTS idx_asset_loan_reservation_days
       ON asset_loan_reservation(asset_id, pickup_on, due_on) WHERE state = 'reserved';
+    CREATE TABLE IF NOT EXISTS asset_loan_stopped_request (
+      request_id TEXT PRIMARY KEY NOT NULL,
+      asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE,
+      asset_created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS asset_reservation_stopped_request (
+      request_id TEXT NOT NULL PRIMARY KEY,
+      asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS asset_reservation_move (
       request_id TEXT PRIMARY KEY NOT NULL,
       reservation_id TEXT NOT NULL REFERENCES asset_loan_reservation(id) ON DELETE CASCADE,
       request_hash TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_asset_reservation_move_reservation ON asset_reservation_move(reservation_id);
+    -- A null result explicitly stops an undelivered request. Keep the outcome
+    -- independent of the booking so a cascade cannot make a saved move look stopped.
+    CREATE TABLE IF NOT EXISTS asset_reservation_move_check (
+      operation TEXT PRIMARY KEY NOT NULL,
+      result TEXT
+    );
     CREATE TABLE IF NOT EXISTS asset_lending_block (
       id TEXT PRIMARY KEY NOT NULL,
       asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE,
@@ -117,6 +143,11 @@ export const ensureAssetLoanSchema = (db: Database.Database): void => {
     );
     CREATE INDEX IF NOT EXISTS idx_asset_lending_block_days
       ON asset_lending_block(asset_id, asset_created_at, from_on, through_on) WHERE cleared = 0;
+    CREATE TABLE IF NOT EXISTS asset_lending_block_request (
+      operation TEXT PRIMARY KEY NOT NULL,
+      asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE,
+      result TEXT
+    );
     CREATE TABLE IF NOT EXISTS asset_lending_pause (
       id TEXT PRIMARY KEY NOT NULL,
       asset_id TEXT NOT NULL REFERENCES data_asset(id) ON DELETE CASCADE,
@@ -134,6 +165,9 @@ export const ensureAssetLoanSchema = (db: Database.Database): void => {
   `);
   ensureAssetKitReservationSchema(db);
   ensureAssetRepairHoldSchema(db);
+  ensurePickupSchema(db);
+  ensureReturnSchema(db);
+  ensureReturnDateSchema(db);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('asset_loan') WHERE name='requested_due_on'").get()) {
     db.transaction(() => {
       if (db.prepare("SELECT 1 FROM pragma_table_info('asset_loan') WHERE name='requested_due_on'").get()) return;
@@ -143,12 +177,35 @@ export const ensureAssetLoanSchema = (db: Database.Database): void => {
   }
 };
 
+/** 2026-12-25 — the things lent out with a day to come back: those due by a day, those one person has, and all. */
+export const assetsLentOut = (db: Database.Database) => {
+  const DATED = 'SELECT asset_id FROM asset_loan WHERE closed_at IS NULL AND due_on IS NOT NULL';
+  const ids = (sql: string) => db.prepare<unknown[], string>(sql).pluck();
+  const by = ids(`${DATED} AND due_on<=?`), to = ids(`${DATED} AND borrower_id=?`), all = ids(DATED);
+  return { dueBy: (day: string) => by.all(day), to: (borrower_id: string) => to.all(borrower_id), all: () => all.all() };
+};
+
 export const openAssetLoan = (db: Database.Database, assetId: string): LoanRow | undefined =>
   db.prepare('SELECT * FROM asset_loan WHERE asset_id=? AND closed_at IS NULL').get(assetId) as LoanRow | undefined;
+
+/** The loan an asset is out on, as a reader beside the page is told it. `kit_id` is the kit it went out with. */
+export type AssetLoanNow = Pick<LoanRow, 'borrower_id' | 'lent_at' | 'due_on'> & { kit_id?: string };
+
+/** The loan an asset is out on now: its own, or that of the kit it went out with. */
+export const currentAssetLoan = (
+  db: Database.Database, kits: Pick<ReturnType<typeof createAssetKitReservationStore>, 'openPartLoan'>, asset: Pick<Asset, 'id' | 'created_at'>,
+): LoanRow | undefined => {
+  const kit = kits.openPartLoan(asset);
+  return openAssetLoan(db, asset.id) ?? (kit && db.prepare('SELECT * FROM asset_loan WHERE id=?').get(kit.id) as LoanRow | undefined);
+};
 
 export const openAssetLendingPause = (db: Database.Database, asset: Pick<Asset, 'id' | 'created_at'>): PauseRow | undefined =>
   db.prepare('SELECT * FROM asset_lending_pause WHERE asset_id=? AND asset_created_at=? AND resumed_at IS NULL')
     .get(asset.id, asset.created_at) as PauseRow | undefined;
+
+/** Its own loan; that its return is recorded with a check of its `parts`; or the `kit` it went out with, whose return is recorded. None
+ *  of the three: it is only marked as lent. */
+export interface LentOut { readonly borrower: string | null; readonly loan_id?: string; readonly parts?: true; readonly kit?: string }
 
 const closeLoan = (db: Database.Database, loanId: string, outcome: LoanOutcome, now: number): void => {
   db.prepare('UPDATE asset_loan SET closed_at=?,outcome=? WHERE id=?').run(now, outcome, loanId);
@@ -175,11 +232,13 @@ const blockChanged = (message = 'This date block changed. Reopen it to review th
   new RpcError('resource_changed', message, 409);
 const pauseChanged = (message = 'The kit changed. Check its contents again before changing lending.') =>
   new RpcError('resource_changed', message, 409);
-const transferChanged = () => new RpcError('resource_changed', 'The loan, reservation, or lending dates changed. Reopen the asset to review the transfer.', 409);
+const transferChanged = (message = 'The loan, reservation or equipment changed. Check Lending for the current transfer options.') =>
+  new RpcError('resource_changed', message, 409);
 const reservationMoveChanged = () =>
   new RpcError('resource_changed', 'The reservation or asset changed. Reopen the reservation to move it.', 409);
 const missingParts = (check: AssetContentsCheck): YoursAssetLendingPause['missing_parts'] =>
-  check.parts.filter(part => part.outcome === 'missing').map(({ id, name }) => ({ id, name }));
+  check.parts.filter(part => part.outcome === 'missing').map(({ id, name, serial_number }) =>
+    ({ id, name, ...(serial_number && { serial_number }) }));
 const describeBlock = ({ id, from_on, through_on, reason, revision }: BlockRow): YoursAssetLendingBlock =>
   ({ id, from_on, through_on, revision, ...(reason ? { reason } : {}) });
 const loanEnd = (today: string, due: string | null) => due !== null && due < today ? today : due;
@@ -197,7 +256,7 @@ export const validateAssetReservationDates = (dates: ReservationDates, today: st
 };
 
 export const createAssetLoanStore = (
-  db: Database.Database, work: WorkEntityStore, findBorrower: (id: string) => Borrower | null,
+  db: Database.Database, work: WorkEntityStore, lookupBorrower: (id: string) => (Borrower & { email?: string }) | null,
   dayAt: (time: number) => string,
   contents?: Pick<ReturnType<typeof createAssetContentsCheckStore>, 'review' | 'get' | 'save' | 'latestCurrent'>,
   evidence?: Parameters<typeof createAssetRepairHoldStore>[1],
@@ -221,6 +280,10 @@ export const createAssetLoanStore = (
   };
   const byId = (id: string): LoanRow | undefined =>
     db.prepare('SELECT * FROM asset_loan WHERE id=?').get(id) as LoanRow | undefined;
+  const findBorrower = (id: string): Borrower | null => {
+    const person = lookupBorrower(id);
+    return person && { contact_id: person.contact_id, name: person.name };
+  };
   const describeBorrower = (id: string, borrowers: Map<string, Borrower>): Borrower => {
     const saved = borrowers.get(id);
     if (saved) return saved;
@@ -228,8 +291,23 @@ export const createAssetLoanStore = (
     borrowers.set(id, borrower);
     return borrower;
   };
+  const readPart = (part: YoursKitReservationPart): Asset | undefined => {
+    const current = work.readAsset(part.id);
+    return current && current.created_at === part.created_at && writable(current) ? current : undefined;
+  };
+  const duplicateSerial = db.prepare('SELECT 1 FROM data_asset WHERE serial_number=? AND id<>? AND deleted_at IS NULL LIMIT 1');
+  const equipmentIdentity = ({ id, name, created_at, serial_number }: Asset): YoursKitReservationPart => ({
+    id, name, created_at, ...(serial_number && { serial_number }),
+    ...(serial_number && duplicateSerial.get(serial_number, id) ? { shared_serial: true } : {}),
+  });
+  // Follow the allocation, even if the part has since been removed from the kit.
+  const bookedPart = (part: YoursKitReservationPart) => {
+    const current = readPart(part);
+    return current ? equipmentIdentity(current) : part;
+  };
   const describe = (row: LoanRow, borrowers: Map<string, Borrower>): YoursAssetLoan => {
-    const included_parts = kits.loanParts(row.id);
+    const parts = kits.loanParts(row.id);
+    const included_parts = row.closed_at === null ? parts?.map(bookedPart) : parts;
     return { id: row.id, borrower: describeBorrower(row.borrower_id, borrowers), lent_at: row.lent_at, due_on: row.due_on,
       ...(included_parts ? { included_parts } : {}) };
   };
@@ -240,7 +318,7 @@ export const createAssetLoanStore = (
     return borrower;
   };
   const describeReservation = (row: ReservationRow, borrowers: Map<string, Borrower>): YoursAssetReservation => {
-    const included_parts = kits.reservationParts(row.id);
+    const included_parts = kits.reservationParts(row.id)?.map(bookedPart);
     return { id: row.id, borrower: describeBorrower(row.borrower_id, borrowers), pickup_on: row.pickup_on, due_on: row.due_on, revision: row.revision,
       ...(included_parts ? { included_parts } : {}) };
   };
@@ -248,11 +326,13 @@ export const createAssetLoanStore = (
   const checkedReturnByLoan = db.prepare('SELECT asset_created_at,request_hash,paused FROM asset_loan_return_check WHERE loan_id=?');
   const checkedReturnInsert = db.prepare(`INSERT INTO asset_loan_return_check
     (loan_id, asset_created_at, check_id, request_hash, paused) VALUES(?,?,?,?,?)`);
-  const transferByRequest = db.prepare<[string], TransferReceipt>('SELECT asset_created_at,request_hash FROM asset_loan_transfer WHERE to_loan_id=?');
   const recordTransfer = db.prepare(`INSERT INTO asset_loan_transfer
     (to_loan_id,from_loan_id,reservation_id,asset_created_at,request_hash) VALUES(?,?,?,?,?)`);
-  const pauseIssue = (asset: Asset): string | undefined => {
-    if (repairs.held(asset)) return REPAIR_HOLD_COPY;
+  const pauseIssue = (asset: Asset, describeRepair = false, clearing?: string): string | undefined => {
+    if (describeRepair) {
+      const { hold } = repairs.inventoryState(asset);
+      if (hold) return `Lending is paused for repair. ${hold.description}`;
+    } else if (asset.id !== clearing && repairs.held(asset)) return REPAIR_HOLD_COPY;
     if (openAssetLendingPause(db, asset)) return 'Lending is paused. Check the kit and resume lending first.';
   };
   const requireUnpaused = (asset: Asset): void => {
@@ -266,9 +346,11 @@ export const createAssetLoanStore = (
     WHERE asset_id=@asset_id AND asset_created_at=@asset_created_at AND cleared=0
       AND through_on>=@start AND (@end IS NULL OR from_on<=@end)
     ORDER BY from_on, id LIMIT 1`);
+  const blockReason = (block: YoursAssetLendingDates & { reason?: string | null }) =>
+    `Lending is blocked from ${block.from_on} through ${block.through_on}.${block.reason ? ' ' + block.reason : ''}`;
   const lendingBlockIssue = (asset: Asset, start: string, end: string | null): string | undefined => {
     const block = conflictingBlock.get({ asset_id: asset.id, asset_created_at: asset.created_at, start, end }) as BlockRow | undefined;
-    return block && `Lending is blocked from ${block.from_on} through ${block.through_on}.${block.reason ? ' ' + block.reason : ''}`;
+    return block && blockReason(block);
   };
   const requireFreeBlockDates = (asset: Asset, start: string, end: string | null): void => {
     const issue = lendingBlockIssue(asset, start, end);
@@ -307,7 +389,8 @@ export const createAssetLoanStore = (
     const kit = kits.openPartLoan(asset);
     if (kit) throw new AssetValidationError(`This part is out on loan with ${kitName(kit.asset_id)}.`);
   };
-  const assessReservation = (asset: Asset, dates: ReservationDates, today: string, previous?: ReservationRow): YoursAssetLendingAvailability => {
+  const assessReservation = (asset: Asset, dates: ReservationDates, today: string, previous?: ReservationRow,
+    blockIssue = lendingBlockIssue): YoursAssetLendingAvailability => {
     const asset_id = asset.id;
     const blocked = (reason: string): YoursAssetLendingAvailability => ({ asset_id, status: 'blocked', reason });
     const paused = !previous ? pauseIssue(asset) : undefined;
@@ -327,7 +410,7 @@ export const createAssetLoanStore = (
         return blocked(`The current loan is due back ${loan.due_on}. Choose a later pickup.`);
     }
     const start = dates.pickup_on < today ? today : dates.pickup_on;
-    const issue = lendingBlockIssue(asset, start, dates.due_on) ?? reservationIssue(asset, start, dates.due_on, previous?.id);
+    const issue = blockIssue(asset, start, dates.due_on) ?? reservationIssue(asset, start, dates.due_on, previous?.id);
     if (issue) return blocked(issue);
     const due = loan?.due_on ?? kitLoan?.due_on;
     return due ? { asset_id, status: 'due_back', due_on: due } : { asset_id, status: 'available' };
@@ -336,19 +419,14 @@ export const createAssetLoanStore = (
     const review = assessReservation(asset, dates, today, previous);
     if (review.status === 'blocked') throw new AssetValidationError(review.reason);
   };
-  const readPart = (part: YoursKitReservationPart): Asset | undefined => {
-    const current = work.readAsset(part.id);
-    return current && current.created_at === part.created_at && writable(current) ? current : undefined;
-  };
   const reservationPartsIssue = (reservation: ReservationRow, dates: ReservationDates, today: string,
-    action: 'edit' | 'move' | 'checkout' = 'edit'): string | undefined => {
+    action: 'edit' | 'move' | 'checkout' = 'edit', blockIssue = lendingBlockIssue): string | undefined => {
     for (const part of kits.reservationParts(reservation.id) ?? []) {
       const current = readPart(part);
       if (!current) return `${part.name} is no longer available. Review the booked parts.`;
-      const paused = action === 'checkout' ? pauseIssue(current)
-        : action === 'move' && repairs.held(current) ? REPAIR_HOLD_COPY : undefined;
-      if (paused) return `${part.name} — ${paused}`;
-      const availability = assessReservation(current, dates, today, reservation);
+      const paused = action === 'edit' ? undefined : pauseIssue(current, action === 'move');
+      if (paused) return `${current.name}${current.serial_number ? ' · ' + current.serial_number : ''} — ${paused}`;
+      const availability = assessReservation(current, dates, today, reservation, blockIssue);
       if (availability.status === 'blocked') return `${part.name} — ${availability.reason}`;
     }
   };
@@ -371,40 +449,15 @@ export const createAssetLoanStore = (
   });
   const readReservation = (ref: ReservationRef): ReservationRow => {
     const row = validLoanId(ref.reservation_id) ? reservationById.get(ref.reservation_id) as ReservationRow | undefined : undefined;
-    if (!row || row.asset_id !== ref.id) throw new AssetValidationError('This reservation is no longer on this asset.');
+    if (!row || row.asset_id !== ref.id) throw new RpcError('resource_changed', 'This reservation is no longer on this asset.', 409);
     if (!Number.isSafeInteger(ref.expected_revision) || ref.expected_revision < 1)
       throw new AssetValidationError('Refresh the asset before changing this reservation.');
     return row;
   };
   const requireUnchangedReservation = (row: ReservationRow, revision: number): void => {
     if (row.state !== 'reserved' || row.revision !== revision)
-      throw new AssetValidationError('This reservation changed. Refresh the asset and review it again.');
+      throw new RpcError('resource_changed', 'This reservation changed. Refresh the asset and review it again.', 409);
   };
-  const transferPlan = (asset: Asset, input: YoursAssetLoanTransferReviewRequest, today: string) => {
-    if (asset.created_at !== input.asset_created_at || !transferable(asset)) throw transferChanged();
-    const loan = openAssetLoan(db, asset.id);
-    const next = reservationsForAsset.get(asset.id, today) as ReservationRow | undefined;
-    if (!loan || kits.loanParts(loan.id) || loan.id !== input.loan_id || !next || next.id !== input.reservation_id
-      || next.revision !== input.expected_revision || !readyForPickup(next, today)) throw transferChanged();
-    const blocks = (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[])
-      .filter(block => block.from_on <= next.due_on).map(describeBlock);
-    const borrowers = new Map<string, Borrower>();
-    const outgoing = describe(loan, borrowers);
-    const incoming = findBorrower(next.borrower_id);
-    if (incoming) borrowers.set(next.borrower_id, incoming);
-    const reservation = describeReservation(next, borrowers);
-    const unavailable = pauseIssue(asset)
-      ?? (!incoming ? 'The reservation’s borrower is no longer on file.' : undefined)
-      ?? (incoming?.contact_id === outgoing.borrower.contact_id ? 'The reservation is for the current borrower.' : undefined)
-      ?? (blocks.length ? 'Blocked lending dates overlap this reservation.' : undefined)
-      ?? reservationIssue(asset, today, next.due_on, next.id)
-      ?? reservationPartsIssue(next, { pickup_on: today, due_on: next.due_on }, today, 'checkout');
-    const review = { asset_name: asset.name, today, outgoing, reservation, blocks, ...(unavailable ? { unavailable } : {}) };
-    const revision = digest([asset.id, asset.created_at, loan, next, review]);
-    return { loan, next, review: { ...review, revision } satisfies YoursAssetLoanTransferReview };
-  };
-  const reviewTransfer = db.transaction((input: YoursAssetLoanTransferReviewRequest, now: number) =>
-    transferPlan(readAsset(input?.id), input, dayAt(now)).review);
   const reservationMatches = (row: ReservationRow, dates: ReservationDates, borrower: Borrower): boolean =>
     row.borrower_id === borrower.contact_id && row.pickup_on === dates.pickup_on && row.due_on === dates.due_on;
   const reviewReservations = db.prepare(`SELECT * FROM asset_loan_reservation
@@ -414,10 +467,7 @@ export const createAssetLoanStore = (
     ...reviewReservations.all({ asset_id: asset.id, start, end }) as ReservationRow[],
     ...kits.partReservations(asset, start, end),
   ].sort((a, b) => a.pickup_on.localeCompare(b.pickup_on) || a.due_on.localeCompare(b.due_on) || a.id.localeCompare(b.id));
-  const currentLoanOf = (asset: Asset): LoanRow | undefined => {
-    const kit = kits.openPartLoan(asset);
-    return openAssetLoan(db, asset.id) ?? (kit && byId(kit.id));
-  };
+  const currentLoanOf = (asset: Asset): LoanRow | undefined => currentAssetLoan(db, kits, asset);
   const latestClosedLoan = db.prepare<[string], { id: string; closed_at: number }>(`
     SELECT id,closed_at FROM asset_loan WHERE asset_id=? AND closed_at IS NOT NULL ORDER BY closed_at DESC,id DESC LIMIT 1`);
   const inventoryCustody = (asset: Asset) => {
@@ -442,12 +492,170 @@ export const createAssetLoanStore = (
     if (!row || row.asset_id !== asset.id || row.asset_created_at !== asset.created_at) throw blockChanged();
     return row;
   };
+  // Review and checkout use the same constraints. A preview substitutes only the
+  // selected item's blocks, including when it was booked as part of a different kit.
+  const pickupAssetIssue = (asset: Asset, row: ReservationRow, today: string, blockIssue = lendingBlockIssue, clearing?: string) => {
+    if (!lendable(asset)) return 'Choose a local asset that can be lent.';
+    const paused = pauseIssue(asset, false, clearing);
+    if (paused) return paused;
+    const pickup_on = row.pickup_on > today ? row.pickup_on : today;
+    const dates = { pickup_on, due_on: row.due_on };
+    if (pickup_on > today) {
+      const availability = assessReservation(asset, dates, today, row, blockIssue);
+      if (availability.status === 'blocked') return availability.reason;
+    } else {
+      if (asset.status !== 'active' || openAssetLoan(db, asset.id))
+        return 'Record the return of this asset before checking out the reservation.';
+      const issue = blockIssue(asset, today, row.due_on) ?? reservationIssue(asset, today, row.due_on, row.id);
+      if (issue) return issue;
+      const kit = kits.openPartLoan(asset);
+      if (kit) return `This part is out on loan with ${kitName(kit.asset_id)}.`;
+    }
+  };
+  const pickupIssue = (asset: Asset, row: ReservationRow, today: string, blockIssue = lendingBlockIssue) =>
+    pickupAssetIssue(asset, row, today, blockIssue) ?? reservationPartsIssue(row,
+      { pickup_on: row.pickup_on > today ? row.pickup_on : today, due_on: row.due_on }, today, 'checkout', blockIssue);
+
+  const pickupRequests = createPickupStore(db, digest, validLoanId);
+  const pickupReservation = (row: ReservationRow, borrowers: Map<string, Borrower>) => {
+    const reservation = describeReservation(row, borrowers);
+    const email = lookupBorrower(row.borrower_id)?.email;
+    return { ...reservation, ...(email && { borrower_email: email }) };
+  };
+  // A transfer closes the main item's loan in the same transaction. Booked parts
+  // and service windows have exactly the same constraints as an ordinary pickup.
+  const noBlock = () => undefined;
+  const equipmentIssues = (asset: Asset, row: ReservationRow, reservation: YoursAssetReservation, today: string,
+    reason?: string, clearing?: string) => {
+    const booked = reservation.included_parts ?? [];
+    const pickup_on = row.pickup_on > today ? row.pickup_on : today;
+    const issues: YoursPickupReview['issues'] = [];
+    const inspect = (item: Asset, reason?: string) => {
+      const asset_id = item.id;
+      if (reason) issues.push({ asset_id, reason });
+      for (const block of activeBlocks.all(asset_id, item.created_at, pickup_on) as BlockRow[]) {
+        if (block.from_on <= row.due_on) issues.push({ asset_id, reason: block.reason || 'Lending blocked',
+          from_on: block.from_on, through_on: block.through_on });
+      }
+    };
+    inspect(asset, reason);
+    for (const part of booked) {
+      const item = readPart(part);
+      if (!item) { issues.push({ asset_id: part.id, reason: 'This booked part is no longer available.' }); continue; }
+      const availability = assessReservation(item, { pickup_on, due_on: row.due_on }, today, row, noBlock);
+      inspect(item, pauseIssue(item, false, clearing) ?? (availability.status === 'blocked' ? availability.reason : undefined));
+    }
+    return issues;
+  };
+  const pickupIssues = (asset: Asset, row: ReservationRow, reservation: YoursAssetReservation, today: string, clearing?: string) => {
+    const issues: YoursPickupReview['issues'] = [];
+    if (!reservation.borrower.name) issues.push({ asset_id: asset.id, reason: 'The borrower is no longer on file. Change the reservation first.' });
+    if (!clearing && !readyForPickup(row, today)) issues.push({ asset_id: asset.id, reason: 'The reservation dates no longer include today.' });
+    else issues.push(...equipmentIssues(asset, row, reservation, today, pickupAssetIssue(asset, row, today, noBlock, clearing), clearing));
+    issues.sort((a, b) => (a.from_on ?? '').localeCompare(b.from_on ?? '') || (a.through_on ?? '').localeCompare(b.through_on ?? ''));
+    return issues;
+  };
+  const transferPlan = (asset: Asset, input: YoursAssetLoanTransferReviewRequest, today: string, owner: string) => {
+    if (asset.created_at !== input.asset_created_at) throw transferChanged();
+    const reservationRow = readReservation(input);
+    if (reservationRow.state === 'checked_out') throw transferChanged('This reservation was already checked out. Check Lending for the current loan.');
+    if (reservationRow.state === 'cancelled') throw transferChanged('This reservation was cancelled.');
+    if (!transferable(asset)) throw transferChanged();
+    const loan = openAssetLoan(db, asset.id);
+    const next = reservationsForAsset.get(asset.id, today) as ReservationRow | undefined;
+    // Show edits to this same booking for a fresh decision. Never substitute a different loan or booking.
+    if (!loan || kits.loanParts(loan.id) || loan.id !== input.loan_id || !next || next.id !== input.reservation_id
+      || !readyForPickup(next, today)) throw transferChanged();
+    const blocks = (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[])
+      .filter(block => block.from_on <= next.due_on).map(describeBlock);
+    const borrowers = new Map<string, Borrower>();
+    const outgoing = describe(loan, borrowers);
+    const outgoing_email = lookupBorrower(loan.borrower_id)?.email;
+    const reservation = pickupReservation(next, borrowers);
+    const reason = pauseIssue(asset)
+      ?? (!reservation.borrower.name ? 'The reservation’s borrower is no longer on file.' : undefined)
+      ?? (reservation.borrower.contact_id === outgoing.borrower.contact_id ? 'The reservation is for the current borrower.' : undefined)
+      ?? reservationIssue(asset, today, next.due_on, next.id);
+    const issues = equipmentIssues(asset, next, reservation, today, reason);
+    const unavailable = reason ?? (blocks.length ? 'Blocked lending dates overlap this reservation.' : issues[0]?.reason);
+    const review = { asset: equipmentIdentity(asset), asset_name: asset.name, today, outgoing, outgoing_email,
+      reservation, blocks, issues, ...(unavailable ? { unavailable } : {}) };
+    const revision = digest([owner, loan, next, review]);
+    return { loan, next, review: { ...review, revision } satisfies YoursAssetLoanTransferReview };
+  };
+  const reviewTransfer = db.transaction((input: YoursAssetLoanTransferReviewRequest, now: number, owner: string) =>
+    transferPlan(readAsset(input?.id), input, dayAt(now), owner).review);
+  const pickupPlan = (asset: Asset, row: ReservationRow, today: string, owner: string): YoursPickupReview => {
+    const reservation = pickupReservation(row, new Map());
+    const booked = reservation.included_parts ?? [];
+    const children = listCurrentKitParts(work, asset.id);
+    const detached = booked.filter(part => !children.some(child => child.id === part.id && child.created_at === part.created_at));
+    const staying = children.filter(child => !booked.some(part => part.id === child.id && part.created_at === child.created_at));
+    const issues = pickupIssues(asset, row, reservation, today);
+    const data = { asset: equipmentIdentity(asset), reservation, today, detached: detached.map(p => p.id),
+      staying: staying.map(equipmentIdentity), issues };
+    return { ...data, revision: digest([owner, data]) };
+  };
+  const reviewPickup = (asset: Asset, id: string, today: string, owner: string): YoursSnapshot['pickup_review'] => {
+    const row = validLoanId(id) ? reservationById.get(id) as ReservationRow | undefined : undefined;
+    if (!row || row.asset_id !== asset.id || !writable(asset)) return 'unavailable';
+    return row.state === 'reserved' ? pickupPlan(asset, row, today, owner) : row.state;
+  };
+
+  const blockImpact = (asset: Asset, today: string, before: YoursAssetLendingBlock | undefined,
+    after: YoursAssetLendingBlockReview['after'], exclude = before?.id): YoursAssetLendingBlockReview => {
+    const ranges = [before, after].filter((x): x is YoursAssetLendingDates => !!x && x.through_on >= today);
+    const overlaps = (dates: YoursAssetLendingDates, start: string, end: string | null) =>
+      dates.through_on >= start && (!end || dates.from_on <= end);
+    const others = (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[])
+      .filter(block => block.id !== exclude).map(describeBlock);
+    const project = (dates: typeof after, mark?: (block: NonNullable<typeof after>) => void): typeof lendingBlockIssue =>
+      (item, start, end) => {
+        if (item.id !== asset.id) return lendingBlockIssue(item, start, end);
+        const remaining = others.find(block => overlaps(block, start, end));
+        const block = remaining ?? (dates && overlaps(dates, start, end) ? dates : undefined);
+        if (block) {
+          mark?.(block);
+          return blockReason(block);
+        }
+      };
+    const borrowers = new Map<string, Borrower>();
+    // Query the two windows independently. Bookings in the gap are unaffected.
+    const rows = new Map<string, ReservationRow>();
+    for (const range of ranges) {
+      const start = range.from_on > today ? range.from_on : today;
+      for (const row of reservationsInRange(asset, start, range.through_on)) rows.set(row.id, row);
+    }
+    const reservations = [...rows.values()].sort((a, b) => a.pickup_on.localeCompare(b.pickup_on) || a.id.localeCompare(b.id))
+      .map(row => {
+        const booked = readAsset(row.asset_id);
+        const before_issue = pickupIssue(booked, row, today, project(before));
+        let after_block: typeof after;
+        const after_issue = pickupIssue(booked, row, today, project(after, block => { after_block = block; }));
+        return { ...describeReservation(row, borrowers), asset: equipmentIdentity(booked),
+          ...(before_issue && { before_issue }), ...(after_issue && { after_issue }), ...(after_block && { after_block }) };
+      });
+    const open = currentLoanOf(asset);
+    const current = open && describe(open, borrowers);
+    const affected = (dates: typeof after) => !!current && !!dates && overlaps(dates, today, expectedLoanEnd(current, today));
+    const loan = open && current && { ...current, asset: equipmentIdentity(readAsset(open.asset_id)),
+      overlaps_before: affected(before), overlaps_after: affected(after), other_block: others.find(affected) };
+    const other_blocks = others.filter(block => ranges.some(range => overlaps(block, range.from_on, range.through_on))
+      || reservations.some(row => overlaps(block, row.pickup_on, row.due_on)));
+    const data = { asset: equipmentIdentity(asset), today, ...(before && { before }), ...(after && { after }),
+      other_blocks, ...(loan && { loan }), reservations };
+    return { ...data, revision: digest(data) };
+  };
   const reviewPlan = (asset: Asset, input: YoursAssetLendingBlockReviewRequest, today: string) => {
-    if (!lendable(asset)) throw new AssetValidationError('Choose a local asset that can be lent.');
     if (input.block !== undefined && (!input.block || !validRevision(input.block.revision))) throw blockChanged();
     const current = input.block && readBlock(asset, input.block.id);
     if (current && (current.cleared || current.revision !== input.block!.revision)) throw blockChanged();
     const { from_on, through_on } = input;
+    if (input.clear !== undefined) {
+      if (input.clear !== true || !current || from_on !== current.from_on || through_on !== current.through_on) throw blockChanged();
+      return blockImpact(asset, today, describeBlock(current), undefined);
+    }
+    if (!lendable(asset)) throw new AssetValidationError('Choose a local asset that can be lent.');
     if (!isAssetDate(from_on) || !isAssetDate(through_on) || through_on < from_on
       || through_on < today || (from_on < today && from_on !== current?.from_on)) {
       throw new AssetValidationError('Choose a start day and a last blocked day on or after it.');
@@ -455,56 +663,93 @@ export const createAssetLoanStore = (
     if (input.reason !== undefined && (typeof input.reason !== 'string' || input.reason.length > YOURS_LENDING_BLOCK_REASON_LIMIT)) {
       throw new AssetValidationError(`Enter a reason up to ${YOURS_LENDING_BLOCK_REASON_LIMIT} characters.`);
     }
-    const reason = input.reason?.trim() || null;
-    const start = from_on < today ? today : from_on;
-    const borrowers = new Map<string, Borrower>();
-    const openRow = currentLoanOf(asset);
-    const open = openRow && describe(openRow, borrowers);
-    const due = open ? expectedLoanEnd(open, today) : null;
-    const loan = open && (due === null || due >= start) ? open : undefined;
-    const reservations = reservationsInRange(asset, start, through_on).map(row => describeReservation(row, borrowers));
-    const revision = digest([asset.id, asset.created_at, current?.id, current?.revision, from_on, through_on, reason, loan, reservations]);
-    const review: YoursAssetLendingBlockReview = { revision, ...(loan ? { loan } : {}), reservations };
-    return { review, current, reason };
+    const reason = input.reason?.trim();
+    return blockImpact(asset, today, current && describeBlock(current), { from_on, through_on, ...(reason && { reason }) });
   };
   const reviewBlock = db.transaction((input: YoursAssetLendingBlockReviewRequest, now: number) =>
-    reviewPlan(blockAsset(input), input, dayAt(now)).review);
-  const saveBlock = db.transaction((input: YoursAssetLendingBlockSave, now: number): void => {
+    reviewPlan(blockAsset(input), input, dayAt(now)));
+
+  type BlockWrite = YoursAssetLendingBlockSave | YoursAssetLendingBlockClear;
+  type BlockRecord = {
+    id: string; revision: number; hash: string; kind: 'created' | 'updated' | 'cleared';
+    previous?: YoursAssetLendingDates;
+  };
+  const findBlockRequest = db.prepare<[string], { result: string | null }>('SELECT result FROM asset_lending_block_request WHERE operation=?');
+  const recordBlockRequest = db.prepare('INSERT INTO asset_lending_block_request(operation,asset_id,result) VALUES (?,?,?)');
+  const blockOperation = (asset: Asset, user: string, request: string) => {
+    if (!validLoanId(request)) throw new AssetValidationError('Review the blocked dates before saving.');
+    return digest([user, asset.id, asset.created_at, request]);
+  };
+  // A retry acknowledges the original request but reports the block as it stands now.
+  // Never store contact details, the impact list or the reason in the request log.
+  const blockReceipt = (asset: Asset, today: string, request_id: string, record: BlockRecord): YoursLendingBlockResolution => {
+    const row = readBlock(asset, record.id);
+    const state = row.cleared ? record.kind === 'cleared' ? 'cleared' : 'later_cleared'
+      : row.through_on < today ? 'ended' : row.revision !== record.revision ? 'later_changed' : record.kind;
+    const before = row.cleared ? describeBlock(row) : record.previous &&
+      { ...record.previous, id: record.id, revision: record.revision - 1 };
+    const after = row.cleared || state === 'ended' ? undefined
+      : { from_on: row.from_on, through_on: row.through_on, ...(row.reason && { reason: row.reason }) };
+    return { request_id, state, block_id: row.id, review: blockImpact(asset, today, before, after, row.id) };
+  };
+  // Checking a missing request and committing it compete for the same SQLite write lock.
+  const resolveBlock = db.transaction((input: YoursAssetLendingBlockResolve, now: number, user: string): YoursLendingBlockResolution => {
     const asset = blockAsset(input);
-    if (!validLoanId(input.request_id) || typeof input.review_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(input.review_revision)) {
-      throw new AssetValidationError('Review the blocked dates before saving.');
-    }
-    const id = input.block?.id ?? input.request_id;
-    // A retry of the confirmed write uses the same request and reviewed input.
-    const requestHash = digest([input.from_on, input.through_on, input.reason, input.block?.revision, input.review_revision]);
-    const prior = blockById.get(id) as BlockRow | undefined;
-    if (prior && prior.last_request_id === input.request_id) {
-      if (prior.asset_id === asset.id && prior.asset_created_at === asset.created_at && prior.last_request_hash === requestHash) return;
-      throw blockChanged('This save request has already been used. Review the dates again.');
-    }
-    const { review, current, reason } = reviewPlan(asset, input, dayAt(now));
-    if (review.revision !== input.review_revision) throw blockChanged('Bookings changed while you were reviewing. Review the blocked dates again.');
-    if (current) {
-      db.prepare(`UPDATE asset_lending_block SET from_on=?, through_on=?, reason=?, revision=revision+1, last_request_id=?, last_request_hash=? WHERE id=?`)
-        .run(input.from_on, input.through_on, reason, input.request_id, requestHash, current.id);
-      return;
-    }
-    if (prior) throw blockChanged('This save request has already been used. Review the dates again.');
-    db.prepare(`INSERT INTO asset_lending_block
-      (id, asset_id, asset_created_at, from_on, through_on, reason, last_request_id, last_request_hash) VALUES(?,?,?,?,?,?,?,?)`)
-      .run(id, asset.id, asset.created_at, input.from_on, input.through_on, reason, input.request_id, requestHash);
+    const key = blockOperation(asset, user, input.request_id);
+    const prior = findBlockRequest.get(key);
+    if (prior?.result) return blockReceipt(asset, dayAt(now), input.request_id, JSON.parse(prior.result));
+    if (!prior) recordBlockRequest.run(key, asset.id, null);
+    return { request_id: input.request_id, state: 'stopped' };
   });
-  const clearBlock = db.transaction((input: YoursAssetLendingBlockClear): void => {
-    const row = readBlock(blockAsset(input), input.block_id);
-    if (!validRevision(input.expected_revision)) throw blockChanged();
-    if (row.cleared && row.revision === input.expected_revision + 1) return;
-    if (row.cleared || row.revision !== input.expected_revision) throw blockChanged();
-    db.prepare('UPDATE asset_lending_block SET cleared=1, revision=revision+1 WHERE id=?').run(row.id);
+  const commitBlock = db.transaction((input: BlockWrite, now: number, user = ''): YoursLendingBlockResolution => {
+    const asset = blockAsset(input);
+    const key = blockOperation(asset, user, input.request_id);
+    if (typeof input.review_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(input.review_revision))
+      throw blockChanged('Review the blocked dates again before saving.');
+    const clearing = input.action === 'asset.lending_block.clear';
+    const id = clearing ? input.block_id : input.block?.id ?? input.request_id;
+    const hash = digest([input.action, id, input.review_revision, ...(clearing ? [input.expected_revision]
+      : [input.block?.revision, input.from_on, input.through_on, input.reason])]);
+    const today = dayAt(now);
+    const prior = findBlockRequest.get(key);
+    if (prior) {
+      if (!prior.result) throw blockChanged('This request was stopped. Review the dates again.');
+      const record: BlockRecord = JSON.parse(prior.result);
+      if (record.hash !== hash) throw blockChanged('This request has already been used. Review the dates again.');
+      return blockReceipt(asset, today, input.request_id, record);
+    }
+    let review: YoursAssetLendingBlockReview;
+    if (clearing) {
+      const row = readBlock(asset, id);
+      review = reviewPlan(asset, { ...input, clear: true, block: { id, revision: input.expected_revision },
+        from_on: row.from_on, through_on: row.through_on }, today);
+    } else {
+      if (input.clear !== undefined || (!input.block && blockById.get(id))) throw blockChanged();
+      review = reviewPlan(asset, input, today);
+    }
+    if (review.revision !== input.review_revision)
+      throw blockChanged('Equipment or bookings changed. Review the blocked dates again.');
+    const before = review.before;
+    const kind = clearing ? 'cleared' : before ? 'updated' : 'created';
+    if (clearing) {
+      db.prepare('UPDATE asset_lending_block SET cleared=1, revision=revision+1 WHERE id=?').run(id);
+    } else if (before) {
+      db.prepare(`UPDATE asset_lending_block SET from_on=?, through_on=?, reason=?, revision=revision+1, last_request_id=?, last_request_hash=? WHERE id=?`)
+        .run(input.from_on, input.through_on, review.after?.reason ?? null, input.request_id, hash, id);
+    } else {
+      db.prepare(`INSERT INTO asset_lending_block
+        (id, asset_id, asset_created_at, from_on, through_on, reason, last_request_id, last_request_hash) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(id, asset.id, asset.created_at, input.from_on, input.through_on, review.after?.reason ?? null, input.request_id, hash);
+    }
+    const record: BlockRecord = { id, revision: (before?.revision ?? 0) + 1, hash, kind,
+      ...(before && { previous: { from_on: before.from_on, through_on: before.through_on } }) };
+    recordBlockRequest.run(key, asset.id, JSON.stringify(record));
+    return { request_id: input.request_id, state: kind, block_id: id, review };
   });
   const affectedReservations = (asset: Asset, today: string, borrowers: Map<string, Borrower>): YoursAssetReservation[] =>
     reservationsInRange(asset, today, null).map(row => describeReservation(row, borrowers));
 
-  const repairTarget = ({ id, created_at, name }: Asset): YoursKitReservationPart => ({ id, created_at, name });
+  const assetIdentity = ({ id, created_at, name }: Asset): YoursKitReservationPart => ({ id, created_at, name });
   const repairable = (asset: Asset) => lendable(asset) && !asset.pending_write;
   const repairAsset = (input: Pick<YoursAssetDamageReport, 'asset_id' | 'asset_created_at'>): Asset => {
     const asset = readAsset(input?.asset_id);
@@ -522,7 +767,7 @@ export const createAssetLoanStore = (
     const affected_reservations = page.active ? reservationsInRange(asset, today, null).flatMap(row => {
       const booked = work.readAsset(row.asset_id);
       return booked && writable(booked)
-        ? [{ asset: repairTarget(booked), reservation: describeReservation(row, borrowers) }] : [];
+        ? [{ asset: assetIdentity(booked), reservation: describeReservation(row, borrowers) }] : [];
     }) : [];
     return { asset_id: asset.id, today, can_report: canRepair, can_attach_photo: repairs.canAttachPhoto(),
       affected_reservations, ...page };
@@ -540,17 +785,27 @@ export const createAssetLoanStore = (
     const booked = kits.loanParts(loan.id);
     const review = contents?.review(asset, booked);
     if (!review?.parts.length) return;
-    const reservations = affectedReservations(asset, today, new Map());
+    const borrowers = new Map<string, Borrower>();
+    const reservations = affectedReservations(asset, today, borrowers);
     const paused = openAssetLendingPause(db, asset);
     const available = new Set(review.parts.filter(part => !part.loan).map(part => part.id));
     const repair_targets = [asset, ...(booked ?? listCurrentKitParts(work, asset.id)).flatMap(part => {
       const current = available.has(part.id) ? readPart(part) : undefined;
       return current ? [current] : [];
-    })].filter(target => repairable(target) && !repairs.held(target)).map(repairTarget);
+    })].filter(target => repairable(target) && !repairs.held(target)).map(target => ({
+      ...assetIdentity(target), ...(target.serial_number && { serial_number: target.serial_number }),
+      // A part can have reservations of its own or be included in another booking.
+      bookings: reservationsInRange(target, today, null).map(row => ({
+        id: row.id, revision: row.revision, asset_name: kitName(row.asset_id), borrower: describeBorrower(row.borrower_id, borrowers),
+        pickup_on: row.pickup_on, due_on: row.due_on,
+      })),
+    }));
+    const kitUnderRepair = repairs.held(asset);
     return {
-      revision: digest([asset.id, asset.created_at, asset.status, loan.id, loan.borrower_id, loan.lent_at, loan.due_on,
-        review.revision, today, reservations, paused?.id ?? null, paused?.missing_parts_json ?? null]),
-      loan_id: loan.id, contents: review, reservations, repair_targets, ...(paused ? { lending_paused: true as const } : {}),
+      revision: digest([asset.id, asset.created_at, asset.status, describe(loan, borrowers), review.revision, today,
+        reservations, repair_targets, kitUnderRepair, paused?.id ?? null, paused?.missing_parts_json ?? null]),
+      loan_id: loan.id, contents: review, reservations, repair_targets,
+      ...(kitUnderRepair && { kit_under_repair: true as const }), ...(paused && { lending_paused: true as const }),
     };
   };
 
@@ -628,7 +883,83 @@ export const createAssetLoanStore = (
     return rows.map(row => ({ ...describe(row, borrowers), asset_id: row.asset_id,
       due_state: row.due_on === null ? 'undated' : row.due_on < today ? 'overdue' : row.due_on === today ? 'today' : 'upcoming' }));
   };
-  const snapshot = (asset: Asset, today: string): YoursSnapshot['asset_loans'] => {
+  const partHolds = (asset: Asset, today: string): YoursKitPartHold[] => {
+    const kitLoan = kits.openPartLoan(asset);
+    const kitHolds: YoursKitPartHold[] = kits.partReservations(asset, today, null).map(row => ({
+      kind: 'reservation', kit_id: row.asset_id, kit_name: kitName(row.asset_id), pickup_on: row.pickup_on, due_on: row.due_on,
+    }));
+    if (kitLoan) kitHolds.unshift({ kind: 'loan', kit_id: kitLoan.asset_id, kit_name: kitName(kitLoan.asset_id), due_on: kitLoan.due_on });
+    return kitHolds;
+  };
+  // A separately listed part can still be held by a kit even after it changes parent.
+  const deletionLending = (asset: Asset, today: string) => {
+    const borrowers = new Map<string, Borrower>();
+    const kit = (id: string) => {
+      const item = id !== asset.id && work.readAsset(id);
+      return item ? { kit: equipmentIdentity(item) } : {};
+    };
+    const loan = currentLoanOf(asset);
+    const reservations = reservationsInRange(asset, today, null).map(row => ({
+      ...pickupReservation(row, borrowers), ...kit(row.asset_id),
+    }));
+    return {
+      asset: equipmentIdentity(asset), today, reservations,
+      ...(loan && { loan: { ...describe(loan, borrowers), email: lookupBorrower(loan.borrower_id)?.email, ...kit(loan.asset_id) } }),
+      blocks: (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[]).map(describeBlock),
+      repair: repairs.inventoryState(asset).hold?.description, paused: !!openAssetLendingPause(db, asset),
+    };
+  };
+  // Keep the replacement review bounded to current custody and unexpired bookings.
+  const replacementLending = (asset: Asset, today: string) => {
+    const borrowers = new Map<string, Borrower>();
+    const loan = openAssetLoan(db, asset.id);
+    const reservations = (reservationsForAsset.all(asset.id, today) as ReservationRow[])
+      .filter(row => row.due_on >= today)
+      .map(row => ({ id: row.id, pickup_on: row.pickup_on, due_on: row.due_on, revision: row.revision,
+        borrower: describeBorrower(row.borrower_id, borrowers) }));
+    const holds = partHolds(asset, today);
+    return {
+      ...(loan ? { loan: { id: loan.id, borrower: describeBorrower(loan.borrower_id, borrowers), due_on: loan.due_on } } : {}),
+      ...(reservations.length ? { reservations } : {}),
+      ...(holds.length ? { kit_holds: holds } : {}),
+    };
+  };
+  // Count past loans too. A loan and return can leave every visible asset field unchanged.
+  const loanCount = db.prepare<[string], { count: number }>('SELECT count(*) AS count FROM asset_loan WHERE asset_id=?');
+  const lendRevision = (asset: Asset, count: number) =>
+    digest([asset.id, asset.created_at, asset.name, asset.serial_number, asset.status, count]);
+  const reviewDate = (asset: Asset, row: LoanRow, today: string, owner: string): YoursReturnDateReview => {
+    const loan = describe(row, new Map());
+    const windows: YoursReturnWindow[] = [];
+    const unavailable_parts: string[] = [];
+    const collect = (item: Asset) => {
+      const asset_id = item.id;
+      for (const block of activeBlocks.all(asset_id, item.created_at, today) as BlockRow[]) {
+        windows.push({ asset_id, kind: 'block', from_on: block.from_on, through_on: block.through_on,
+          ...(block.reason && { reason: block.reason }) });
+      }
+      for (const booking of reservationsForAsset.all(asset_id, today) as ReservationRow[]) {
+        if (booking.due_on >= today) windows.push({ asset_id, kind: 'reservation',
+          from_on: booking.pickup_on, through_on: booking.due_on });
+      }
+      for (const booking of kits.partReservations(item, today, null)) {
+        windows.push({ asset_id, kind: 'reservation', from_on: booking.pickup_on, through_on: booking.due_on,
+          reason: 'Reserved with ' + kitName(booking.asset_id) });
+      }
+    };
+    collect(asset);
+    // The checkout, not today's kit membership, determines which parts are out.
+    for (const part of loan.included_parts ?? []) {
+      const item = readPart(part);
+      if (item) collect(item); else unavailable_parts.push(part.id);
+    }
+    windows.sort((a, b) => a.from_on.localeCompare(b.from_on) || a.through_on.localeCompare(b.through_on));
+    const data = { today, asset: equipmentIdentity(asset), loan, borrower_email: lookupBorrower(row.borrower_id)?.email,
+      windows, unavailable_parts };
+    return { ...data, revision: digest([owner, row.due_revision, data]) };
+  };
+  const returnDates = createReturnDateStore(db, { digest, validLoanId, readAsset, byId, dayAt, review: reviewDate });
+  const snapshot = (asset: Asset, today: string, reviewOwner?: string): YoursSnapshot['asset_loans'] => {
     const rows = db.prepare(`SELECT loan.*, checked.check_id AS return_check_id,
         successor.id AS transferred_loan_id, successor.borrower_id AS transferred_borrower_id
       FROM asset_loan loan LEFT JOIN asset_loan_return_check checked
@@ -651,20 +982,19 @@ export const createAssetLoanStore = (
     }
     const reservations = writable(asset) ? reservationsForAsset.all(asset.id, today) as ReservationRow[] : [];
     const blocks = writable(asset) ? (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[]).map(describeBlock) : [];
-    const kitLoan = kits.openPartLoan(asset);
-    const kitHolds: YoursKitPartHold[] = kits.partReservations(asset, today, null).map(row => ({
-      kind: 'reservation', kit_id: row.asset_id, kit_name: kitName(row.asset_id), pickup_on: row.pickup_on, due_on: row.due_on,
-    }));
-    if (kitLoan) kitHolds.unshift({ kind: 'loan', kit_id: kitLoan.asset_id, kit_name: kitName(kitLoan.asset_id), due_on: kitLoan.due_on });
+    const kitHolds = partHolds(asset, today);
     if (!rows.length && !canLend && !reservations.length && !blocks.length && !lending_pause && !kitHolds.length) return undefined;
     const borrowers = new Map<string, Borrower>();
     const history: YoursClosedAssetLoan[] = [];
     let current: YoursAssetLoan | null = null;
+    let return_date_review: YoursReturnDateReview | undefined;
     let return_review: YoursKitReturnReview | undefined;
     for (const row of rows) {
       const loan = describe(row, borrowers);
       if (row.closed_at === null) {
         current = loan;
+        if (reviewOwner !== undefined && asset.status === 'lent' && writable(asset))
+          return_date_review = reviewDate(asset, row, today, reviewOwner);
         return_review = reviewReturn(asset, row, today);
       } else {
         history.push({ ...loan, closed_at: row.closed_at, outcome: row.outcome,
@@ -678,8 +1008,13 @@ export const createAssetLoanStore = (
     const next = reservations.find(row => row.due_on >= today);
     const transfer_reservation_id = current && next && readyForPickup(next, today) && !underRepair && !return_review && transferable(asset)
       ? next.id : undefined;
-    return { asset_id: asset.id, can_lend: canLend && !paused && !underRepair && !kitLoan && current === null, current, history,
+    const can_lend = canLend && !paused && !underRepair && !kitHolds.some(hold => hold.kind === 'loan') && current === null;
+    const address = current && lookupBorrower(current.borrower.contact_id)?.email;
+    return { asset_id: asset.id, can_lend, current, history,
+      ...(can_lend ? { lend_revision: lendRevision(asset, rows.length) } : {}),
+      ...(address ? { current_borrower_email: address } : {}),
       ...(kitHolds.length ? { kit_holds: kitHolds } : {}),
+      ...(return_date_review ? { return_date_review } : {}),
       ...(return_review ? { return_review } : {}),
       ...(transfer_reservation_id ? { transfer_reservation_id } : {}),
       ...(lending_pause ? { lending_pause } : {}),
@@ -693,13 +1028,30 @@ export const createAssetLoanStore = (
           const part_conflict = row.due_on >= today
             ? reservationPartsIssue(row, { pickup_on: row.pickup_on < today ? today : row.pickup_on, due_on: row.due_on }, today, 'checkout')
             : undefined;
-          return { ...describeReservation(row, borrowers), ...(block ? { blocked_by: block.id } : {}), ...(part_conflict ? { part_conflict } : {}) };
+          return { ...pickupReservation(row, borrowers), ...(block ? { blocked_by: block.id } : {}), ...(part_conflict ? { part_conflict } : {}) };
         }),
       } } : {}),
       ...(canLend || blocks.length ? { lending_blocks: { today, can_block: canLend, entries: blocks,
         ...(currentBlock ? { current_loan_block_id: currentBlock.id } : {}) } } : {}),
       ...(current && asset.status === 'lent' && writable(asset) ? { can_change_return_date: true as const } : {}) };
   };
+  const stoppedLoan = db.prepare<[string], { asset_id: string; asset_created_at: number }>(
+    'SELECT asset_id,asset_created_at FROM asset_loan_stopped_request WHERE request_id=?');
+  const stopLoan = db.prepare('INSERT INTO asset_loan_stopped_request(request_id,asset_id,asset_created_at) VALUES (?,?,?)');
+  // Check and stop share the writer lock with lend. An absent row alone is never proof of failure.
+  const resolveLoan = db.transaction((input: YoursLoanResolutionRequest) => {
+    const asset = readAsset(input.id);
+    if (asset.created_at !== input.asset_created_at || !validLoanId(input.request_id))
+      throw new RpcError('resource_changed', 'Reopen the equipment to check this loan.', 409);
+    const saved = byId(input.request_id);
+    const stopped = stoppedLoan.get(input.request_id);
+    if ((saved && saved.asset_id !== asset.id) ||
+      (stopped && (stopped.asset_id !== asset.id || stopped.asset_created_at !== asset.created_at)))
+      throw new AssetValidationError('This loan request belongs to different equipment.');
+    if (saved) return saved.closed_at === null ? 'current' as const : 'closed' as const;
+    if (!stopped) stopLoan.run(input.request_id, asset.id, asset.created_at);
+    return 'stopped' as const;
+  });
   const recordLoan = (before: Asset, input: { request_id: string; borrower_id: string; due_on: string | null },
     source: AssetWriteSource, now: number): NonNullable<LoanChange> => {
     const borrower = requireBorrower(input.borrower_id);
@@ -722,6 +1074,17 @@ export const createAssetLoanStore = (
         throw new AssetValidationError('This loan request has already been used. Open the asset to start another loan.');
       return;
     }
+    if (stoppedLoan.get(command.request_id))
+      throw new RpcError('resource_changed', 'This loan request was stopped. Review Lending before trying again.', 409);
+    if (command.expected !== undefined) {
+      const expected = command.expected;
+      if (!expected || expected.revision !== lendRevision(before, loanCount.get(before.id)!.count))
+        throw new RpcError('resource_changed', 'The equipment or its loan history changed. Review the current details.', 409);
+      const person = lookupBorrower(command.borrower_id);
+      if (!person || person.contact_id !== command.borrower_id || person.name !== expected.borrower_label ||
+          (person.email ?? null) !== expected.borrower_email)
+        throw new RpcError('resource_changed', 'The borrower changed. Choose the contact again.', 409);
+    }
     if (!lendable(before)) throw new AssetValidationError('Choose an available asset to lend.');
     requireUnpaused(before);
     if (openAssetLoan(db, before.id)) throw new AssetValidationError('This asset is already lent. Record its return before lending it again.');
@@ -729,34 +1092,94 @@ export const createAssetLoanStore = (
     requireFreeDates(before, today, loanEnd(today, dueOn));
     return recordLoan(before, { ...command, due_on: dueOn }, source, now);
   });
-  const changeReturnDate = db.transaction((command: Extract<YoursCommand, { action: 'asset.change_return_date' }>, now: number): void => {
-    const asset = readAsset(command.id);
-    const loan = validLoanId(command.loan_id) ? byId(command.loan_id) : undefined;
-    if (!loan || loan.asset_id !== asset.id || loan.closed_at !== null || asset.status !== 'lent')
-      throw new AssetValidationError('This loan is no longer open. Refresh the asset before changing its return date.');
-    for (const value of [command.due_on, command.expected_due_on]) {
-      if (value !== null && !isAssetDate(value)) throw new AssetValidationError('Choose a valid return date.');
-    }
-    if (loan.due_on === command.due_on) return;
-    if (loan.due_on !== command.expected_due_on)
-      throw new AssetValidationError('The return date changed. Refresh the asset to review the current date.');
-    const today = dayAt(now), end = loanEnd(today, command.due_on);
-    // The owner can shorten a conflicting loan toward the blocked dates.
-    const extending = loan.due_on !== null && (command.due_on === null || command.due_on > loan.due_on);
-    if (extending) requireFreeBlockDates(asset, today, end);
-    requireFreeReservationDates(asset, today, end);
-    for (const part of kits.loanParts(loan.id) ?? []) {
-      const current = readPart(part);
-      if (!current) continue;
-      const issue = (extending ? lendingBlockIssue(current, today, end) : undefined) ?? reservationIssue(current, today, end);
-      if (issue) throw new AssetValidationError(`${part.name} — ${issue}`);
-    }
-    db.prepare('UPDATE asset_loan SET due_on=? WHERE id=?').run(command.due_on, loan.id);
-  });
   const completeReturn = (asset: Asset, loan: LoanRow, source: AssetWriteSource, now: number): NonNullable<LoanChange> => {
     closeLoan(db, loan.id, 'returned', now);
     const after = work.writeAsset({ id: asset.id, source_id: asset.source_id, source, status: 'active' }, now);
     return { before: asset, after };
+  };
+  const reviewRepair = (asset: Asset, today: string, owner: string): YoursRepairReview | undefined => {
+    if (!repairable(asset)) return;
+    const current = currentLoanOf(asset);
+    const parent = asset.belongs_to ? work.readAsset(asset.belongs_to) : undefined;
+    const borrowers = new Map<string, Borrower>();
+    const hold = repairs.page(asset, 0).active;
+    const bookings = reservationsInRange(asset, today, null).flatMap(row => {
+      const item = work.readAsset(row.asset_id);
+      if (!item || !writable(item)) return [];
+      const reservation = pickupReservation(row, borrowers);
+      return [{ asset: equipmentIdentity(item), reservation, remaining: pickupIssues(item, row, reservation, today, asset.id) }];
+    });
+    const loan = current && { ...describe(current, borrowers), asset: equipmentIdentity(readAsset(current.asset_id)),
+      email: lookupBorrower(current.borrower_id)?.email,
+      can_return: current.asset_id === asset.id && !kits.loanParts(current.id) && !reviewReturn(asset, current, today) };
+    const data = { asset: equipmentIdentity(asset), today, hold, bookings, loan, can_attach_photo: repairs.canAttachPhoto(),
+      ...(parent && writable(parent) && { parent: equipmentIdentity(parent) }) };
+    return { ...data, revision: digest([owner, data, asset.status, inventoryCustody(asset).movement]) };
+  };
+  const repairRequests = createRepairRequests(db, digest);
+  const changeRepair = (input: YoursRepairSave | YoursRepairCheck, source: AssetWriteSource, now: number, owner: string) =>
+    repairRequests.run<LoanChange>(input, owner, save => {
+      const asset = repairAsset(save);
+      const plan = reviewRepair(asset, dayAt(now), owner);
+      if (!plan || plan.revision !== save.review_revision) throw repairChanged();
+      if (save.mode === 'recheck') {
+        if (!plan.hold || plan.hold.id !== save.hold_id || 'loan_id' in save || 'photo' in save) throw repairChanged();
+        repairs.recheck(asset, { ...save, action: 'asset.repair.recheck' }, now);
+        return { hold_id: save.hold_id };
+      }
+      if (plan.hold || 'hold_id' in save) throw repairChanged();
+      if (save.mode === 'return' || save.mode === 'keep') {
+        if (!plan.loan?.can_return || save.loan_id !== plan.loan.id) throw repairChanged();
+      } else if (save.mode !== 'report' || plan.loan?.can_return || 'loan_id' in save) throw repairChanged();
+      const hold_id = randomUUID();
+      repairs.report(asset, { asset_id: asset.id, asset_created_at: asset.created_at, request_id: hold_id,
+        description: save.note, photo: save.photo }, save.mode === 'return' ? save.loan_id : null, now);
+      return { hold_id, change: save.mode === 'return' ? completeReturn(asset, byId(save.loan_id)!, source, now) : undefined };
+    });
+  // Rebuild this decision under the write lock. Parts added after lending have no
+  // allocation row, but they still require the checked kit return.
+  const singleReturn = (asset: Asset, loan: LoanRow) => !kits.loanParts(loan.id) && !listCurrentKitParts(work, asset.id).length;
+  const returnPlan = (asset: Asset, today: string, owner: string): YoursReturnReview | undefined => {
+    if (!lendable(asset) || asset.status !== 'lent' || asset.pending_write) return;
+    const loan = openAssetLoan(db, asset.id);
+    if (!loan || !singleReturn(asset, loan)) return;
+    const borrowers = new Map<string, Borrower>();
+    const outgoing = describe(loan, borrowers);
+    const outgoing_email = lookupBorrower(loan.borrower_id)?.email;
+    const next = reviewReservations.get({ asset_id: asset.id, start: today, end: null }) as ReservationRow | undefined;
+    const reservation = next && pickupReservation(next, borrowers);
+    const pause = pauseIssue(asset, true);
+    const issues = next && reservation ? equipmentIssues(asset, next, reservation, today,
+      !reservation.borrower.name ? 'The reserved contact is no longer on file.' : reservationIssue(asset, today, next.due_on, next.id)) : [];
+    const blocks = (activeBlocks.all(asset.id, asset.created_at, today) as BlockRow[])
+      .filter(row => row.from_on <= today || next && row.from_on <= next.due_on && row.through_on >= next.pickup_on);
+    for (const block of blocks) {
+      if (block.from_on <= today && (!next || block.through_on < next.pickup_on)) {
+        issues.push({ asset_id: asset.id, from_on: block.from_on, through_on: block.through_on, reason: block.reason || 'Lending blocked' });
+      }
+    }
+    const can_transfer = !!next && readyForPickup(next, today) && !pause && !issues.length
+      && reservation?.borrower.contact_id !== outgoing.borrower.contact_id;
+    const plan = { asset: equipmentIdentity(asset), today, outgoing, outgoing_email, reservation, issues, pause, can_transfer,
+      can_report: !repairs.held(asset) };
+    return { ...plan, revision: digest([owner, loan, next, blocks, inventoryCustody(asset), plan]) };
+  };
+  const returns = createReturnRequests(db, digest, validLoanId);
+  const changeReturn = (input: YoursReturnSave | YoursReturnCheck, source: AssetWriteSource, now: number, owner: string) => {
+    const result = returns<LoanChange>(input, owner, now, save => {
+      const asset = work.readAsset(save.id);
+      const plan = asset && asset.created_at === save.asset_created_at && returnPlan(asset, dayAt(now), owner);
+      if (!asset || !plan || plan.outgoing.id !== save.loan_id || plan.revision !== save.review_revision) throw returnChanged();
+      return completeReturn(asset, byId(save.loan_id)!, source, now);
+    });
+    // Resolve the contact at read time. The durable receipt contains no contact details.
+    const receipt = result.resolution;
+    if (receipt.state === 'saved') {
+      const loan = byId(receipt.loan_id);
+      if (loan?.asset_id === input.id && loan.closed_at === receipt.returned_at)
+        receipt.borrower_email = lookupBorrower(loan.borrower_id)?.email;
+    }
+    return result;
   };
   const recordReturn = (
     command: Extract<YoursCommand, { action: 'asset.return' }>, source: AssetWriteSource, now: number,
@@ -768,7 +1191,7 @@ export const createAssetLoanStore = (
       throw new AssetValidationError('This loan has ended. Refresh the asset to see its status.');
     }
     if (command.repair !== undefined) {
-      if (kits.loanParts(loan.id) || loan.closed_at === null && reviewReturn(before, loan, dayAt(now))) {
+      if (kits.loanParts(loan.id) || loan.closed_at === null && listCurrentKitParts(work, before.id).length) {
         throw new AssetValidationError('Check the kit’s parts as you record its return and damage.');
       }
       const target = repairAsset(command.repair);
@@ -777,10 +1200,11 @@ export const createAssetLoanStore = (
     }
     if (loan.outcome === 'returned') return;
     if (kits.loanParts(loan.id)) throw new AssetValidationError('Check the booked parts when recording this kit’s return.');
+    if (listCurrentKitParts(work, before.id).length) throw new AssetValidationError('Check the kit’s parts before recording the return.');
     return completeReturn(before, loan, source, now);
   });
-  const recordCheckedReturn = (command: YoursCheckedKitReturn, source: AssetWriteSource, now: number):
-  { change?: LoanChange; paused: boolean } => commitLocalTransaction(db, () => {
+  const recordCheckedReturn = (command: YoursCheckedKitReturn, source: AssetWriteSource, now: number, user = ''):
+  { change?: LoanChange; paused: boolean; check: AssetContentsCheck } => commitLocalTransaction(db, () => {
     if (!validLoanId(command.loan_id) || !validLoanId(command.request_id) || typeof command.review_revision !== 'string'
       || !/^[a-f0-9]{64}$/u.test(command.review_revision) || !Array.isArray(command.findings)) {
       throw new AssetValidationError('Review the loan and check the kit’s parts before returning it.');
@@ -789,14 +1213,16 @@ export const createAssetLoanStore = (
     const loan = byId(command.loan_id);
     if (!asset || asset.deleted_at != null || !loan || loan.asset_id !== asset.id || !contents) throw returnChanged();
     const requestHash = digest([asset.id, asset.created_at, loan.id, command.request_id, command.review_revision, command.findings,
-      ...(command.repair === undefined ? [] : [command.repair])]);
+      ...(command.repair === undefined ? [] : [command.repair]), ...(command.reviewed_repair ? [command.reviewed_repair] : [])]);
     const prior = checkedReturnByLoan.get(loan.id) as CheckedReturnRow | undefined;
     if (prior) {
       if (prior.asset_created_at !== asset.created_at) throw returnChanged();
       if (prior.request_hash !== requestHash) {
         throw new RpcError('conflict', 'This loan already has a saved return check.', 409);
       }
-      return { paused: !!prior.paused };
+      const check = contents.get(asset, command.request_id, user);
+      if (!check) throw returnChanged();
+      return { paused: !!prior.paused, check };
     }
     const today = dayAt(now);
     const review = reviewReturn(asset, loan, today);
@@ -804,17 +1230,21 @@ export const createAssetLoanStore = (
     if (contents.get(asset, command.request_id)) {
       throw new RpcError('conflict', 'This check ID has already been used. Open the return again.', 409);
     }
-    const check = contents.save({ asset_id: asset.id, expected_revision: review.contents.revision,
-      request_id: command.request_id, findings: command.findings }, now, kits.loanParts(loan.id));
-    if (command.repair !== undefined) {
-      const damage = command.repair;
-      const target = repairAsset(damage);
-      if (!review.repair_targets?.some(part => part.id === target.id && part.created_at === target.created_at) ||
-        (target.id !== asset.id && !check.parts.some(part => part.id === target.id && part.outcome === 'found'))) {
-        throw new AssetValidationError('Report damage to the kit or to a part marked Found in this return.');
-      }
-      repairs.report(target, damage, loan.id, now);
+    const damage = command.repair;
+    const target = damage && repairAsset(damage);
+    if (target && (!review.repair_targets?.some(part => part.id === target.id && part.created_at === target.created_at) ||
+      (target.id !== asset.id && !command.findings.some(part => part?.part_id === target.id && part.outcome === 'found')))) {
+      throw new AssetValidationError('Report damage to the kit or to a part marked Found in this return.');
     }
+    const confirmed = command.reviewed_repair;
+    if (confirmed && (!target || confirmed.id !== target.id || confirmed.created_at !== target.created_at
+      || confirmed.name !== target.name || confirmed.serial_number !== target.serial_number)) throw returnChanged();
+    const check = contents.save({ asset_id: asset.id, expected_revision: review.contents.revision,
+      request_id: command.request_id, findings: command.findings }, now, kits.loanParts(loan.id), user, {
+        loan_id: loan.id, lending_paused: !!review.lending_paused || command.findings.some(part => part?.outcome === 'missing'),
+        ...(target && { repair: { ...assetIdentity(target), ...(target.serial_number && { serial_number: target.serial_number }) } }),
+      });
+    if (target && damage) repairs.report(target, damage, loan.id, now);
     const missing = missingParts(check);
     if (missing.length) {
       const existing = openAssetLendingPause(db, asset);
@@ -830,13 +1260,50 @@ export const createAssetLoanStore = (
     }
     const change = completeReturn(asset, loan, source, now);
     checkedReturnInsert.run(loan.id, asset.created_at, check.id, requestHash, missing.length ? 1 : 0);
-    return { change, paused: missing.length > 0 };
+    return { change, paused: missing.length > 0, check };
+  });
+  // Resolve and write take the same SQLite write lock. A request still in transit
+  // cannot acquire a hold after we tell the owner it is safe to start again.
+  const stopped = db.prepare('SELECT 1 FROM asset_reservation_stopped_request WHERE request_id=?');
+  const stopRequest = db.prepare('INSERT INTO asset_reservation_stopped_request(request_id, asset_id) VALUES (?, ?) ON CONFLICT DO NOTHING');
+  const requireLiveRequest = (id: string) => {
+    if (!validLoanId(id)) throw new AssetValidationError('A stable reservation request is required.');
+    if (stopped.get(id)) throw new RpcError('resource_changed', 'This reservation request was stopped. Review the current booking.', 409);
+  };
+  const resolveReservation = db.transaction((input: YoursReservationResolutionRequest, now: number): YoursReservationResolution => {
+    const asset = readAsset(input.id);
+    if (asset.created_at !== input.asset_created_at)
+      throw new RpcError('resource_changed', 'The asset changed. Reopen it to check its reservations.', 409);
+    if (!validLoanId(input.request_id) || (input.reservation_id !== undefined && !validLoanId(input.reservation_id)))
+      throw new AssetValidationError('Choose a reservation request to check.');
+    const row = reservationById.get(input.reservation_id ?? input.request_id) as ReservationRow | undefined;
+    if (!row || input.reservation_id !== undefined) stopRequest.run(input.request_id, asset.id);
+    if (!row) return { state: 'stopped' };
+    const reservation = describeReservation(row, new Map());
+    if (row.state === 'reserved' && row.asset_id !== asset.id) {
+      return { state: 'moved', asset: assetIdentity(readAsset(row.asset_id)), reservation };
+    }
+    if (row.state === 'reserved' && input.proposed_dates) {
+      // Judge the draft against the parts this booking actually holds. The kit
+      // may have gained or lost members since pickup was first arranged.
+      const today = dayAt(now);
+      const dates = input.proposed_dates;
+      try {
+        const check = assessReservation(asset, dates, today, row);
+        const unavailable = check.status === 'blocked' ? check.reason : reservationPartsIssue(row, dates, today);
+        if (unavailable) return { state: 'reserved', reservation, unavailable };
+      } catch (error) {
+        if (!(error instanceof AssetValidationError)) throw error;
+        return { state: 'reserved', reservation, unavailable: error.message };
+      }
+    }
+    return { state: row.state, reservation };
   });
   const reserve = db.transaction((command: Extract<YoursCommand, { action: 'asset.reserve' }>, now: number): void => {
     const asset = readAsset(command.id);
     if (command.expected_asset_created_at !== undefined && command.expected_asset_created_at !== asset.created_at)
       throw new AssetValidationError('This asset changed. Refresh to check lending dates again.');
-    if (!validLoanId(command.request_id)) throw new AssetValidationError('A stable reservation request is required.');
+    requireLiveRequest(command.request_id);
     const kitRevision = command.kit_review_revision;
     if (kitRevision !== undefined && (typeof kitRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(kitRevision)))
       throw new AssetValidationError('Review the kit parts before reserving them.');
@@ -846,6 +1313,8 @@ export const createAssetLoanStore = (
       if (existing.asset_id !== asset.id || !reservationMatches(existing, command, borrower)
         || kits.reservationRevision(existing.id) !== kitRevision)
         throw new AssetValidationError('This reservation request has already been used.');
+      if (existing.state !== 'reserved') throw new RpcError('resource_changed', existing.state === 'cancelled'
+        ? 'This reservation was cancelled.' : 'This reservation was checked out.', 409);
       return;
     }
     const today = dayAt(now);
@@ -865,6 +1334,9 @@ export const createAssetLoanStore = (
   });
   const editReservation = db.transaction((command: Extract<YoursCommand, { action: 'asset.reservation.edit' }>, now: number): void => {
     const asset = readAsset(command.id);
+    if (command.request_id !== undefined) requireLiveRequest(command.request_id);
+    if (command.expected_asset_created_at !== undefined && asset.created_at !== command.expected_asset_created_at)
+      throw new RpcError('resource_changed', 'The asset changed. Reopen it to check its reservations.', 409);
     const row = readReservation(command);
     const borrower = requireBorrower(command.borrower_id);
     if (row.state === 'reserved' && row.revision === command.expected_revision + 1 && reservationMatches(row, command, borrower)) return;
@@ -877,7 +1349,78 @@ export const createAssetLoanStore = (
     db.prepare('UPDATE asset_loan_reservation SET borrower_id=?, pickup_on=?, due_on=?, revision=revision+1 WHERE id=?')
       .run(borrower.contact_id, command.pickup_on, command.due_on, row.id);
   });
-  const moveReservation = db.transaction((command: YoursAssetReservationMove, now: number): void => {
+  const moveContext = (original: Asset, row: ReservationRow, today: string) => {
+    if (row.due_on < today) throw new RpcError('resource_changed', 'This reservation’s dates have passed.', 409);
+    // A missed pickup keeps its dates. Only the remaining days have to be free.
+    const dates = { pickup_on: row.pickup_on < today ? today : row.pickup_on, due_on: row.due_on };
+    const review = { source: equipmentIdentity(original), reservation: describeReservation(row, new Map()), today,
+      source_issue: pauseIssue(original, true) ?? lendingBlockIssue(original, dates.pickup_on, dates.due_on),
+      keep_issue: reservationPartsIssue(row, dates, today, 'move') };
+    return { dates, review, basis: digest(review) };
+  };
+  const destination = (target: Asset, availability: YoursAssetLendingAvailability,
+    { dates, review, basis }: ReturnType<typeof moveContext>): YoursMoveDestination => {
+    const asset = equipmentIdentity(target);
+    const parts = listCurrentKitParts(work, target.id).map(part =>
+      ({ ...equipmentIdentity(part), availability: assessReservation(part, dates, review.today) }));
+    return { asset, availability, parts, revision: digest([basis, asset, availability, parts]) };
+  };
+  const reviewMove = db.transaction((input: YoursReservationMoveReviewRequest, now: number): YoursReservationMoveReview => {
+    const original = readAsset(input?.id);
+    const row = readReservation(input);
+    requireUnchangedReservation(row, input.expected_revision);
+    if (original.created_at !== input.asset_created_at) throw reservationMoveChanged();
+    const { offset = 0, search = '' } = input;
+    if (typeof search !== 'string' || search.length > 256 || !Number.isSafeInteger(offset) || offset < 0)
+      throw new AssetValidationError('Check the search and try again.');
+    const term = search.trim().toLowerCase();
+    const matches = (item: Asset) => [item.name, item.serial_number, item.id].some(value => value?.toLowerCase().includes(term));
+    const context = moveContext(original, row, dayAt(now));
+    const excluded = new Set([original.id, ...(context.review.reservation.included_parts ?? []).map(part => part.id)]);
+    const candidates: { asset: Asset; availability: YoursAssetLendingAvailability }[] = [];
+    for (let start = 0; ; start += 200) {
+      const batch = work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'except' }, limit: 200, offset: start });
+      for (const asset of batch) {
+        if (excluded.has(asset.id) || !lendingCandidate(asset)) continue;
+        if (term && !matches(asset) && !listCurrentKitParts(work, asset.id).some(matches)) continue;
+        candidates.push({ asset, availability: assessReservation(asset, context.dates, context.review.today) });
+      }
+      if (batch.length < 200) break;
+    }
+    const order = { available: 0, due_back: 1, blocked: 2 };
+    // A part serial should lead a kit borrower to the kit before its individual part.
+    const rank = ({ asset, availability }: typeof candidates[number]) =>
+      (context.review.reservation.included_parts?.length && asset.belongs_to && asset.retirement === 'part' ? 3 : 0)
+      + order[availability.status];
+    candidates.sort((a, b) => rank(a) - rank(b));
+    const choices = candidates.slice(offset, offset + 24).map(({ asset, availability }) => destination(asset, availability, context));
+    return { ...context.review, total: candidates.length, choices };
+  });
+
+  type MoveRecord = { reservation_id: string; moved_revision: number; destination: YoursKitReservationPart; request_hash: string };
+  const findAttempt = db.prepare<[string], { result: string | null }>('SELECT result FROM asset_reservation_move_check WHERE operation=?');
+  const recordAttempt = db.prepare('INSERT INTO asset_reservation_move_check(operation,result) VALUES (?,?)');
+  const currentMove = (request_id: string, record: MoveRecord): YoursReservationMoveResolution => {
+    const { destination, moved_revision, reservation_id } = record;
+    const row = reservationById.get(reservation_id) as ReservationRow | undefined;
+    const asset = row && work.readAsset(row.asset_id);
+    if (!row || !asset || !writable(asset) || row.revision < moved_revision)
+      return { request_id, state: 'unavailable', destination };
+    return { request_id, state: row.state, destination, moved_revision,
+      asset: equipmentIdentity(asset), reservation: describeReservation(row, new Map()) };
+  };
+  // The stop and the write take the same immediate lock. Whichever arrives first wins.
+  const resolveMove = db.transaction((request_id: string, owner: string): YoursReservationMoveResolution => {
+    if (!validLoanId(request_id)) throw new AssetValidationError('Choose a move to check.');
+    const operation = digest([owner, request_id]);
+    const prior = findAttempt.get(operation);
+    if (prior?.result) return currentMove(request_id, JSON.parse(prior.result));
+    if (!prior) recordAttempt.run(operation, null);
+    return { request_id, state: 'stopped' };
+  });
+
+  const moveReservation = db.transaction((command: YoursAssetReservationMove, now: number, owner: string,
+    requireReview = false): YoursReservationMoveResolution | undefined => {
     if (!validLoanId(command?.request_id) || !validLoanId(command.reservation_id) || !validRevision(command.expected_revision)
       || typeof command.id !== 'string' || typeof command.target_asset_id !== 'string'
       || !Number.isSafeInteger(command.asset_created_at) || !Number.isSafeInteger(command.target_asset_created_at)) {
@@ -888,12 +1431,25 @@ export const createAssetLoanStore = (
       || !/^[a-f0-9]{64}$/u.test(command.replacement_kit_revision))) {
       throw new AssetValidationError('Review the replacement kit’s parts before moving the reservation.');
     }
+    const reviewed = command.review_revision !== undefined;
+    if ((requireReview || reviewed || command.parts_action !== undefined) &&
+      (!reviewed || command.replacement_kit_revision !== undefined || !command.parts_action))
+      throw new RpcError('resource_changed', 'Reload the webclient and review the reservation before moving it.', 409);
     const requestHash = digest([command.reservation_id, command.expected_revision, command.id, command.asset_created_at,
       command.target_asset_id, command.target_asset_created_at,
+      ...(reviewed ? [command.review_revision, command.parts_action] : []),
       ...(command.replacement_kit_revision === undefined ? [] : [command.replacement_kit_revision])]);
+    const operation = digest([owner, command.request_id]);
+    const attempt = findAttempt.get(operation);
+    if (attempt) {
+      if (!attempt.result) throw new RpcError('resource_changed', 'This move request was stopped.', 409);
+      const record: MoveRecord = JSON.parse(attempt.result);
+      if (record.request_hash !== requestHash) throw reservationMoveChanged();
+      return currentMove(command.request_id, record);
+    }
     const prior = reservationMoveByRequest.get(command.request_id);
     if (prior) {
-      if (prior.request_hash !== requestHash) throw reservationMoveChanged();
+      if (reviewed || prior.request_hash !== requestHash) throw reservationMoveChanged();
       return;
     }
     const original = work.readAsset(command.id);
@@ -904,28 +1460,39 @@ export const createAssetLoanStore = (
     if (!reservation || reservation.asset_id !== original.id || reservation.state !== 'reserved'
       || reservation.revision !== command.expected_revision) throw reservationMoveChanged();
     const today = dayAt(now);
-    if (reservation.due_on < today) throw new RpcError('resource_changed', 'This reservation’s dates have passed.', 409);
-    // A missed pickup keeps the recorded booking dates and requires a free destination from today onward.
-    if (kits.reservationParts(reservation.id)?.some(part => part.id === target.id))
+    const context = moveContext(original, reservation, today);
+    const { dates, review } = context;
+    const booked = review.reservation.included_parts;
+    if (booked?.some(part => part.id === target.id))
       throw new AssetValidationError('Choose a destination outside the booked parts.');
-    const dates = { pickup_on: reservation.pickup_on < today ? today : reservation.pickup_on, due_on: reservation.due_on };
     const availability = assessReservation(target, dates, today);
     if (availability.status === 'blocked') throw new RpcError('conflict', availability.reason, 409);
-    const replacement = command.replacement_kit_revision === undefined ? undefined : kitReservationPlan(target, dates, today);
-    if (command.replacement_kit_revision !== undefined) {
-      if (!kits.reservationRevision(reservation.id) || !replacement || replacement.revision !== command.replacement_kit_revision) {
+    if (reviewed) {
+      const action = command.parts_action;
+      const valid = booked?.length ? action === 'keep' || action === 'replace' : action === 'none';
+      if (!valid || destination(target, availability, context).revision !== command.review_revision)
+        throw new RpcError('resource_changed', 'The equipment, dates or borrower changed. Review the move again.', 409);
+    }
+    const replace = command.parts_action === 'replace' || command.replacement_kit_revision !== undefined;
+    const replacement = replace ? kitReservationPlan(target, dates, today) : undefined;
+    if (replace) {
+      if (!kits.reservationRevision(reservation.id) || !replacement || (!reviewed && replacement.revision !== command.replacement_kit_revision)) {
         throw new RpcError('conflict', 'The replacement kit or its availability changed. Review its parts again.', 409);
       }
       const blockedPart = replacement.parts.find(part => part.availability.status === 'blocked');
       if (blockedPart) throw new RpcError('conflict', `${blockedPart.name} is unavailable for this reservation.`, 409);
-    } else {
-      const partIssue = reservationPartsIssue(reservation, dates, today, 'move');
-      if (partIssue) throw new RpcError('conflict', partIssue, 409);
+    } else if (review.keep_issue) {
+      throw new RpcError('conflict', review.keep_issue, 409);
     }
     const changed = updateReservationAsset.run(target.id, reservation.id, original.id, reservation.revision);
     if (changed.changes !== 1) throw reservationMoveChanged();
     if (replacement) kits.replace(reservation.id, replacement.revision, replacement.parts);
     recordReservationMove.run(command.request_id, reservation.id, requestHash);
+    if (!reviewed) return;
+    const record = { reservation_id: reservation.id, destination: equipmentIdentity(target),
+      moved_revision: reservation.revision + 1, request_hash: requestHash };
+    recordAttempt.run(operation, JSON.stringify(record));
+    return currentMove(command.request_id, record);
   });
   const finishReservation = db.prepare('UPDATE asset_loan_reservation SET state=?, revision=revision+1 WHERE id=?');
   const cancelReservation = db.transaction((command: Extract<YoursCommand, { action: 'asset.reservation.cancel' }>): void => {
@@ -935,67 +1502,84 @@ export const createAssetLoanStore = (
     requireUnchangedReservation(row, command.expected_revision);
     finishReservation.run('cancelled', row.id);
   });
-  const checkoutReservation = db.transaction((command: Extract<YoursCommand, { action: 'asset.reservation.checkout' }>,
-    source: AssetWriteSource, now: number): LoanChange => {
-    const asset = readAsset(command.id);
-    const row = readReservation(command);
-    if (row.state === 'checked_out' && row.revision === command.expected_revision + 1) return;
-    requireUnchangedReservation(row, command.expected_revision);
-    if (!lendable(asset)) throw new AssetValidationError('Choose a local asset that can be lent.');
-    requireUnpaused(asset);
-    if (asset.status !== 'active' || openAssetLoan(db, asset.id))
-      throw new AssetValidationError('Record the return of this asset before checking out the reservation.');
-    const today = dayAt(now);
-    if (!readyForPickup(row, today))
-      throw new AssetValidationError('Change the reservation dates to include today before checking out.');
-    requireFreeDates(asset, today, row.due_on, row.id);
-    const issue = reservationPartsIssue(row, { pickup_on: today, due_on: row.due_on }, today, 'checkout');
-    if (issue) throw new AssetValidationError(issue);
-    const loanId = randomUUID();
-    const change = recordLoan(asset, { request_id: loanId, borrower_id: row.borrower_id, due_on: row.due_on }, source, now);
-    kits.checkout(row.id, loanId);
-    finishReservation.run('checked_out', row.id);
-    return change;
-  });
-  const transferReservation = (command: YoursAssetLoanTransfer, source: AssetWriteSource, now: number): LoanChange => {
+  const checkoutReservation = (command: YoursPickup, source: AssetWriteSource, now: number, owner?: string):
+    { change?: LoanChange; resolution?: YoursPickupResolution } => {
+    const reviewed = owner !== undefined || command.request_id !== undefined || command.review_revision !== undefined;
+    const apply = () => {
+      const asset = readAsset(command.id);
+      if (command.asset_created_at !== undefined && asset.created_at !== command.asset_created_at)
+        throw new RpcError('resource_changed', 'The equipment changed. Review this pickup again.', 409);
+      const row = readReservation(command);
+      requireUnchangedReservation(row, command.expected_revision);
+      const today = dayAt(now);
+      if (reviewed) {
+        const plan = pickupPlan(asset, row, today, owner ?? 'local');
+        if (plan.revision !== command.review_revision)
+          throw new RpcError('resource_changed', 'The pickup changed. Review the borrower, equipment and dates again.', 409);
+        if (plan.issues.length) throw new AssetValidationError(plan.issues[0]!.reason);
+      }
+      if (!readyForPickup(row, today)) throw new AssetValidationError('Change the reservation dates to include today before checking out.');
+      const issue = pickupIssue(asset, row, today);
+      if (issue) throw new AssetValidationError(issue);
+      const loan_id = randomUUID();
+      const change = recordLoan(asset, { request_id: loan_id, borrower_id: row.borrower_id, due_on: row.due_on }, source, now);
+      kits.checkout(row.id, loan_id);
+      finishReservation.run('checked_out', row.id);
+      return { change, loan_id };
+    };
+    if (reviewed) return pickupRequests.commit(command, owner ?? 'local', apply);
+    return commitLocalTransaction(db, () => {
+      const row = readReservation(command);
+      if (row.state === 'checked_out' && row.revision === command.expected_revision + 1) return {};
+      return apply();
+    });
+  };
+  const transferReservation = (command: YoursAssetLoanTransfer, source: AssetWriteSource, now: number, owner: string) => {
     if (!validLoanId(command.request_id) || !validLoanId(command.loan_id) || !validLoanId(command.reservation_id)
       || !validRevision(command.expected_revision) || typeof command.review_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(command.review_revision)) {
       throw new AssetValidationError('Review the current loan and the next reservation before transferring it.');
     }
-    return commitLocalTransaction(db, () => {
+    if (!Array.isArray(command.confirmed_parts))
+      throw new RpcError('resource_changed', 'Reload the webclient to confirm the equipment before transferring.', 409);
+    return pickupRequests.commit(command, owner, requestHash => {
       const asset = readAsset(command.id);
-      if (asset.created_at !== command.asset_created_at) throw transferChanged();
-      const requestHash = digest([asset.id, asset.created_at, command.loan_id, command.reservation_id,
-        command.expected_revision, command.review_revision]);
-      const prior = transferByRequest.get(command.request_id);
-      if (prior) {
-        if (prior.asset_created_at !== asset.created_at || prior.request_hash !== requestHash) throw transferChanged();
-        return;
-      }
       if (byId(command.request_id)) throw transferChanged();
-      const { loan, next, review } = transferPlan(asset, command, dayAt(now));
-      if (review.revision !== command.review_revision) throw transferChanged();
+      const { loan, next, review } = transferPlan(asset, command, dayAt(now), owner);
+      if (next.revision !== command.expected_revision || review.revision !== command.review_revision) throw transferChanged();
       if (review.unavailable) throw new AssetValidationError(review.unavailable);
+      const parts = review.reservation.included_parts ?? [];
+      if (parts.length !== command.confirmed_parts.length || parts.some((part, i) => part.id !== command.confirmed_parts[i]))
+        throw new AssetValidationError('Confirm each booked part that is going with the equipment.');
       closeLoan(db, loan.id, 'returned', now);
       const change = recordLoan(asset, { request_id: command.request_id, borrower_id: next.borrower_id, due_on: next.due_on }, source, now);
       kits.checkout(next.id, command.request_id);
       finishReservation.run('checked_out', next.id);
       recordTransfer.run(command.request_id, loan.id, next.id, asset.created_at, requestHash);
-      return change;
+      return { change, loan_id: command.request_id };
     });
   };
-  return { snapshot, openForAssets, inventoryCustody, repairSnapshot, reportRepair, recheckRepair: recheckRepair.immediate,
+  return { snapshot, equipmentIdentity, deletionLending, replacementLending, partHolds, openForAssets, inventoryCustody, repairSnapshot, reportRepair, recheckRepair: recheckRepair.immediate,
     reservationAvailability: (asset: Asset, dates: ReservationDates, today: string) =>
       lendingCandidate(asset) ? assessReservation(asset, dates, today) : undefined,
-    lend: lend.immediate, changeReturnDate: changeReturnDate.immediate, recordReturn,
+    lend: lend.immediate, resolveLoan: resolveLoan.immediate, changeReturnDate: returnDates.change, resolveReturnDate: returnDates.resolve, recordReturn,
+    resolveReservation: resolveReservation.immediate,
     reserve: reserve.immediate, editReservation: editReservation.immediate, moveReservation: moveReservation.immediate,
     cancelReservation: cancelReservation.immediate,
-    checkoutReservation: checkoutReservation.immediate, recordCheckedReturn,
+    changeReturn, returnPlan, changeRepair, reviewRepair, checkoutReservation, reviewPickup, resolvePickup: pickupRequests.resolve, recordCheckedReturn,
+    reviewMove: reviewMove.deferred, resolveMove: resolveMove.immediate,
     reviewKitReservation: reviewKitReservation.deferred,
     reviewTransfer: reviewTransfer.deferred, transferReservation,
-    reviewBlock: reviewBlock.deferred, saveBlock: saveBlock.immediate, clearBlock: clearBlock.immediate,
+    reviewBlock: reviewBlock.deferred, saveBlock: commitBlock.immediate, clearBlock: commitBlock.immediate, resolveBlock: resolveBlock.immediate,
     reviewPause: reviewPause.deferred, savePause: savePause.immediate, resume: resume.immediate,
     hasUpcomingReservations: (asset: Asset, today: string) =>
       !!conflict(asset.id, today, null) || kits.partReservations(asset, today, null).length > 0,
-    hasOpenKitLoan: (asset: Asset) => kits.openPartLoan(asset) !== undefined };
+    hasOpenKitLoan: (asset: Asset) => kits.openPartLoan(asset) !== undefined,
+    /** 2026-12-25 — a thing that is out, as Chat needs it to record that it came back. `undefined`: it is not lent. */
+    lentOut: (asset: Asset): LentOut | undefined => {
+      const own = openAssetLoan(db, asset.id);
+      if (own) return { loan_id: own.id, borrower: findBorrower(own.borrower_id)?.name ?? null, ...(singleReturn(asset, own) ? {} : { parts: true as const }) };
+      const kit = kits.openPartLoan(asset);
+      const loan = kit && byId(kit.id);
+      return loan ? { kit: kitName(loan.asset_id), borrower: findBorrower(loan.borrower_id)?.name ?? null } : asset.status === 'lent' ? { borrower: null } : undefined;
+    } };
 };

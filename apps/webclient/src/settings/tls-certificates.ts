@@ -32,8 +32,10 @@ import {
   type TLSDomainUploadResult,
   type TLSDomainUploadValidation,
 } from '@recued/contracts';
-import { formatClientDateTime, renderActionLabel, type IconName } from '@recued/ui-shared';
+import { formatClientDateTime, renderActionLabel, type IconName, formatExactDateTime } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, secretFieldCss, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
+import { scrollSettingsTarget } from './settings-scroll.js';
 import { CERTIFICATES_WORKSPACE_STYLES } from './certificates-workspace-styles.js';
 
 /** Per-row severity. Drives the badge color + sort order. */
@@ -54,14 +56,13 @@ export interface TLSCertRow {
   source: TLSDomainCertSource;
   /** Translated source label for the UI badge. */
   source_label: string;
-  /** True iff the source is `pro_acme` — Pro tier auto-renews via
-   *  the ACME helper. */
+  /** Both managed sources auto-renew via the ACME helper. */
   auto_renew: boolean;
   /** Last successful renewal (Pro tier); absent for BYO uploads. */
   last_renewed_at?: number;
   severity: TLSCertRowSeverity;
   /** True iff the renewal is overdue (cert expired OR within 7 days
-   *  of expiry on a BYO source). Drives the "Renew now" affordance. */
+   *  of expiry on a BYO source). */
   renewal_due: boolean;
   /** True iff a manual renewal hint should surface (BYO + expiring
    *  inside the warning window). */
@@ -330,6 +331,9 @@ export const TLS_CERTS_ROW_SEVERITY_ATTR = 'data-recued-tls-certs-row-severity';
 export const TLS_CERTS_UPLOAD_OPEN_BTN_ATTR = 'data-recued-tls-certs-upload-open';
 export const TLS_CERTS_UPLOAD_FORM_ATTR = 'data-recued-tls-certs-upload-form';
 export const TLS_CERTS_UPLOAD_FIELD_ATTR = 'data-recued-tls-certs-upload-field';
+/** On the private-key box's Show button. The box paints discs until Show
+ *  (`../shell/secret-on-screen.ts`), and every draw starts covered. */
+export const TLS_CERTS_PRIVATE_KEY_SHOW_ATTR = 'data-recued-tls-certs-private-key-show';
 export const TLS_CERTS_UPLOAD_FILE_ATTR = 'data-recued-tls-certs-upload-file';
 export const TLS_CERTS_UPLOAD_SUBMIT_BTN_ATTR = 'data-recued-tls-certs-upload-submit';
 export const TLS_CERTS_UPLOAD_CANCEL_BTN_ATTR = 'data-recued-tls-certs-upload-cancel';
@@ -360,6 +364,7 @@ export interface MountTlsCertificatesPanelOptions {
   /** Absent → rows render without a Remove action. Removal is a separate
    *  capability from upload; a host that wires only one gets only one. */
   runRemove?: TlsDomainRemoveCaller;
+  hostnames?: { href: string; label: string; reveal(): boolean };
   /** `Date.now`-compatible clock for the expiry severity + relative copy.
    *  Tests pin it so the rendered copy is deterministic. */
   now?: () => number;
@@ -507,20 +512,29 @@ export const mountTlsCertificatesPanel = (
   wrapper.className = 'tls-certs-panel';
   opts.host.appendChild(wrapper);
 
-  // Reads replace only this region. Upload inputs stay mounted so a Retry
-  // cannot interrupt typing, selection, composition, undo, or a file import.
+  // A refresh can reorder or remove the selected domain. Rebuild the rows on
+  // either side of the live editor without detaching a native input or file.
   const inventory = doc.createElement('div');
   inventory.className = 'tls-certs-inventory';
   wrapper.appendChild(inventory);
   const writeResults = doc.createElement('div');
   writeResults.className = 'tls-certs-write-results';
   wrapper.appendChild(writeResults);
+  const before = doc.createElement('div');
+  before.className = 'tls-certs-list';
+  wrapper.appendChild(before);
+  const workspace = doc.createElement('div');
+  workspace.className = 'tls-certs-workspace';
+  wrapper.appendChild(workspace);
+  const selected = doc.createElement('div');
+  selected.className = 'tls-certs-selected';
+  workspace.appendChild(selected);
   const uploadHost = doc.createElement('div');
   uploadHost.className = 'tls-certs-upload-host';
-  wrapper.appendChild(uploadHost);
-  const uploadActions = doc.createElement('div');
-  uploadActions.className = 'tls-certs-upload-actions';
-  wrapper.appendChild(uploadActions);
+  workspace.appendChild(uploadHost);
+  const remaining = doc.createElement('div');
+  remaining.className = 'tls-certs-list';
+  workspace.appendChild(remaining);
 
   const uploadFields = new Map<
     keyof TlsCertificatesUploadFormValues,
@@ -602,7 +616,7 @@ export const mountTlsCertificatesPanel = (
     icon: IconName,
     attr: string,
     variant: 'primary' | 'secondary' | 'danger',
-    onClick: () => void,
+    onClick: (event: MouseEvent) => void,
     disabled = false,
     attrValue = '',
   ): HTMLButtonElement => {
@@ -615,9 +629,9 @@ export const mountTlsCertificatesPanel = (
       attr === TLS_CERTS_UPLOAD_SUBMIT_BTN_ATTR || attr === TLS_CERTS_REMOVE_OPEN_BTN_ATTR ||
       attr === TLS_CERTS_REMOVE_CONFIRM_BTN_ATTR;
     btn.disabled = disabled || (writeAction && (state.loading || state.upload.saving || state.remove.saving));
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', event => {
       if (disposed || btn.disabled || btn.isConnected === false) return;
-      onClick();
+      onClick(event);
     });
     if (attr === TLS_CERTS_UPLOAD_SUBMIT_BTN_ATTR) uploadSubmitButton = btn;
     if (attr === TLS_CERTS_UPLOAD_OPEN_BTN_ATTR && attrValue === '') uploadOpenButton = btn;
@@ -630,10 +644,14 @@ export const mountTlsCertificatesPanel = (
     return true;
   };
 
-  const openUploadFrom = (button: HTMLButtonElement, domain?: string): void => {
-    const keepFocus = doc.activeElement === button;
+  const openUploadFrom = (button: HTMLButtonElement, event: MouseEvent, domain?: string): void => {
+    // WebKit does not focus a tapped button. Only real activation or an
+    // already focused control may move the user's focus into the editor.
+    const reveal = event.isTrusted || doc.activeElement === button;
     handle.openUpload(domain);
-    if (keepFocus) uploadFields.get('domain')?.focus?.();
+    if (!reveal || !uploadForm || uploadSeedDomain !== (domain ?? '')) return;
+    scrollSettingsTarget(uploadForm);
+    uploadFields.get('domain')?.focus?.({ preventScroll: true });
   };
 
   const makeNote = (
@@ -656,6 +674,7 @@ export const mountTlsCertificatesPanel = (
     label: string,
     value: string,
     mono = false,
+    title?: string,
   ): void => {
     const cell = doc.createElement('div');
     const l = doc.createElement('span');
@@ -664,6 +683,7 @@ export const mountTlsCertificatesPanel = (
     const v = doc.createElement('span');
     v.className = mono ? 'tls-certs-meta-value tls-certs-mono' : 'tls-certs-meta-value';
     v.textContent = value;
+    if (title !== undefined) v.title = title;
     cell.appendChild(l);
     cell.appendChild(v);
     parent.appendChild(cell);
@@ -709,6 +729,7 @@ export const mountTlsCertificatesPanel = (
     area.placeholder = placeholder;
     area.value = state.upload.values[field];
     area.setAttribute(TLS_CERTS_UPLOAD_FIELD_ATTR, field);
+    if (field === 'private_key_pem') area.setAttribute(SECRET_STATE_ATTR, secretState(false));
     uploadFields.set(field, area);
     area.addEventListener('input', () => {
       if (uploadFields.get(field) === area) onInput(area.value);
@@ -765,9 +786,24 @@ export const mountTlsCertificatesPanel = (
       reader.readAsText(first as Blob);
     });
     wrap.appendChild(file);
+    // After the box's own file picker, so Tab still goes from each box to its picker.
+    if (field === 'private_key_pem') {
+      const toggle = doc.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'rx-btn rx-btn-secondary rx-btn-sm tls-certs-secret-toggle';
+      toggle.textContent = secretToggleLabel(false, 'the key');
+      toggle.setAttribute(TLS_CERTS_PRIVATE_KEY_SHOW_ATTR, '');
+      toggle.addEventListener('click', () => {
+        const shown = area.getAttribute(SECRET_STATE_ATTR) !== 'shown';
+        area.setAttribute(SECRET_STATE_ATTR, secretState(shown));
+        toggle.textContent = secretToggleLabel(shown, 'the key');
+      });
+      wrap.appendChild(toggle);
+    }
     return wrap;
   };
 
+  const expanded = new Set<string>();
   const renderRows = (): void => {
     const model = state.model;
     if (model === null) return;
@@ -775,7 +811,7 @@ export const mountTlsCertificatesPanel = (
       if (state.error !== null) return;
       inventory.appendChild(
         makeNote(
-          'No certificates installed. Upload one for any hostname whose cert source is "Upload my own certificate".',
+          'No domain certificates installed. Upload one for any hostname where you chose "Upload my own certificate".',
           'tls-certs-muted',
           TLS_CERTS_EMPTY_ATTR,
         ),
@@ -783,12 +819,13 @@ export const mountTlsCertificatesPanel = (
       return;
     }
 
-    const list = doc.createElement('div');
-    list.className = 'tls-certs-list';
-    for (const row of model.rows) {
+    const editing = state.upload.open ? model.rows.findIndex(row => row.domain === uploadSeedDomain) : -1;
+    for (const [index, row] of model.rows.entries()) {
       const el = doc.createElement('div');
       el.className = 'tls-certs-row';
       el.setAttribute(TLS_CERTS_ROW_ATTR, row.domain);
+      el.setAttribute('role', 'group');
+      el.setAttribute('aria-label', row.domain);
       el.setAttribute(TLS_CERTS_ROW_SEVERITY_ATTR, row.severity);
 
       const head = doc.createElement('div');
@@ -799,12 +836,21 @@ export const mountTlsCertificatesPanel = (
       head.appendChild(name);
       const badge = doc.createElement('span');
       badge.className = `tls-certs-chip tls-certs-chip-${row.severity}`;
-      badge.textContent =
-        row.severity === 'expired'
-          ? 'expired'
-          : `expires in ${row.days_until_expiry} days`;
+      const days = row.days_until_expiry;
+      badge.textContent = row.severity === 'expired' ? 'Expired'
+        : days === 0 ? 'Expires in under a day'
+        : `Expires in ${days} ${days === 1 ? 'day' : 'days'}`;
       head.appendChild(badge);
       el.appendChild(head);
+
+      const source = doc.createElement('p');
+      source.className = 'tls-certs-muted';
+      source.textContent = row.auto_renew
+        ? (row.source === 'pro_acme' ? 'Pro web address · Auto-renewal' : 'Custom domain · Auto-renewal')
+        : row.manual_renewal_hint || row.severity === 'expired'
+          ? 'Uploaded · Renew with your issuer, then replace it here.'
+          : 'Uploaded · Manual renewal';
+      el.appendChild(source);
 
       const meta = doc.createElement('div');
       meta.className = 'tls-certs-row-meta';
@@ -814,39 +860,59 @@ export const mountTlsCertificatesPanel = (
       makeMetaPair(
         meta,
         'Expires',
-        formatClientDateTime(row.expires_at, { invalidText: 'unknown' }),
+        formatClientDateTime(row.expires_at, { invalidText: 'unknown' }), false, formatExactDateTime(row.expires_at, { invalidText: 'unknown' }),
       );
-      el.appendChild(meta);
-
-      if (row.manual_renewal_hint) {
-        el.appendChild(
-          makeNote(
-            'Uploaded certificates do not auto-renew. Renew with your issuer, then upload the replacement here.',
-            'tls-certs-muted',
-          ),
-        );
-      }
+      meta.hidden = !expanded.has(row.domain);
 
       const actions = doc.createElement('div');
       actions.className = 'tls-certs-actions';
-      const replace = makeButton('Replace', 'upload', TLS_CERTS_UPLOAD_OPEN_BTN_ATTR, 'secondary', () => {
-        openUploadFrom(replace, row.domain);
+      const replace = makeButton('Replace', 'upload', TLS_CERTS_UPLOAD_OPEN_BTN_ATTR, 'secondary', event => {
+        openUploadFrom(replace, event, row.domain);
       }, false, row.domain);
       uploadReplaceButtons.set(row.domain, replace);
       actions.appendChild(replace);
-      if (opts.runRemove !== undefined) {
-        const remove = makeButton('Remove', 'delete', TLS_CERTS_REMOVE_OPEN_BTN_ATTR, 'danger', () => {
-          // Carry focus only when this action owned it before the row was rebuilt.
-          const keepFocus = doc.activeElement === remove;
+      if (opts.runRemove !== undefined && row.source === 'byo_upload') {
+        const remove = makeButton('Remove', 'delete', TLS_CERTS_REMOVE_OPEN_BTN_ATTR, 'danger', event => {
+          const keepFocus = event.isTrusted || doc.activeElement === remove;
           handle.openRemove(row.domain);
           if (keepFocus) focusButton(removeCancelButton);
         }, false, row.domain);
         removeOpenButtons.set(row.domain, remove);
         actions.appendChild(remove);
       }
+      const details = makeButton('Details', 'info', 'data-recued-tls-certs-details', 'secondary', () => {
+        meta.hidden = !meta.hidden;
+        if (meta.hidden) expanded.delete(row.domain);
+        else expanded.add(row.domain);
+        details.setAttribute('aria-expanded', String(!meta.hidden));
+      }, false, row.domain);
+      details.setAttribute('aria-expanded', String(!meta.hidden));
+      actions.appendChild(details);
       el.appendChild(actions);
+      el.appendChild(meta);
 
-      if (state.remove.domain === row.domain) {
+      if (row.auto_renew) {
+        const destination = opts.hostnames;
+        const guide = makeNote(
+          row.source === 'pro_acme'
+            ? 'This certificate stays with your Pro web address. You can’t release the address here. Pausing it keeps the certificate.'
+            : 'Removing the hostname retires this certificate and stops service at that address.',
+          'tls-certs-muted tls-certs-management',
+        );
+        if (destination && row.source === 'pro_acme_custom') {
+          const link = doc.createElement('a');
+          link.setAttribute('href', destination.href);
+          link.textContent = destination.label;
+          link.addEventListener('click', event => {
+            if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (disposed || !wrapper.contains(link) || destination.reveal()) event.preventDefault();
+          });
+          guide.appendChild(link);
+        }
+        el.appendChild(guide);
+      }
+
+      if (state.remove.domain === row.domain && row.source === 'byo_upload') {
         const confirm = doc.createElement('div');
         confirm.className = 'tls-certs-confirm';
         confirm.appendChild(
@@ -866,8 +932,8 @@ export const mountTlsCertificatesPanel = (
         }
         const confirmActions = doc.createElement('div');
         confirmActions.className = 'tls-certs-actions';
-        const cancel = makeButton('Cancel', 'close', TLS_CERTS_REMOVE_CANCEL_BTN_ATTR, 'secondary', () => {
-          const keepFocus = doc.activeElement === cancel;
+        const cancel = makeButton('Cancel', 'close', TLS_CERTS_REMOVE_CANCEL_BTN_ATTR, 'secondary', event => {
+          const keepFocus = event.isTrusted || doc.activeElement === cancel;
           handle.cancelRemove();
           if (keepFocus) focusButton(removeOpenButtons.get(row.domain));
         }, state.remove.saving);
@@ -888,9 +954,10 @@ export const mountTlsCertificatesPanel = (
         el.appendChild(confirm);
       }
 
-      list.appendChild(el);
+      if (!state.upload.open || index < editing) before.appendChild(el);
+      else if (index === editing) selected.appendChild(el);
+      else remaining.appendChild(el);
     }
-    inventory.appendChild(list);
   };
 
   const updateUploadForm = (): void => {
@@ -947,14 +1014,16 @@ export const mountTlsCertificatesPanel = (
     form.className = 'tls-certs-form';
     form.setAttribute(TLS_CERTS_UPLOAD_FORM_ATTR, '');
 
+    // The hostname is editable. Repeating it here can mislabel the target,
+    // and rewriting a heading on input splits native undo groups.
     const heading = doc.createElement('h3');
     heading.className = 'tls-certs-form-title';
-    heading.textContent = 'Certificate details';
+    heading.textContent = uploadSeedDomain ? 'Replace a certificate' : 'Upload a domain certificate';
     form.appendChild(heading);
 
     form.appendChild(
       makeNote(
-        'Paste the PEM blocks, or pick the files. The private key is encrypted at rest on this server and is never sent to the cloud.',
+        'Paste PEM text or choose files. Your server stores the private key encrypted and never sends it to the cloud.',
         'tls-certs-muted',
       ),
     );
@@ -1017,8 +1086,8 @@ export const mountTlsCertificatesPanel = (
     form.appendChild(uploadProgress);
     const actions = doc.createElement('div');
     actions.className = 'tls-certs-actions';
-    uploadCancelButton = makeButton('Cancel', 'close', TLS_CERTS_UPLOAD_CANCEL_BTN_ATTR, 'secondary', () => {
-      const keepFocus = doc.activeElement === uploadCancelButton;
+    uploadCancelButton = makeButton('Cancel', 'close', TLS_CERTS_UPLOAD_CANCEL_BTN_ATTR, 'secondary', event => {
+      const keepFocus = event.isTrusted || doc.activeElement === uploadCancelButton;
       const origin = uploadSeedDomain;
       handle.cancelUpload();
       if (keepFocus && !focusButton(uploadReplaceButtons.get(origin) ?? uploadOpenButton)) focusReadTarget();
@@ -1046,26 +1115,35 @@ export const mountTlsCertificatesPanel = (
   };
 
   const renderInventory = (keepFocus = doc.activeElement != null &&
-    inventory.contains?.(doc.activeElement) === true): void => {
+    [inventory, before, selected, remaining].some(region => region.contains?.(doc.activeElement))): void => {
     if (disposed) return;
     uploadReplaceButtons.clear();
     removeOpenButtons.clear();
     removeCancelButton = null;
     removeConfirmButton = null;
     removeProgress = null;
-    clearChildren(inventory);
+    uploadOpenButton = null;
+    for (const region of [inventory, before, selected, remaining]) clearChildren(region);
+    const header = doc.createElement('div');
+    header.className = 'tls-certs-header';
+    inventory.appendChild(header);
 
     const heading = doc.createElement('h3');
     heading.className = 'tls-certs-title';
-    heading.textContent = 'Installed certificates';
+    heading.textContent = 'Domain certificates';
     heading.setAttribute(TLS_CERTS_READ_HEADING_ATTR, '');
     heading.setAttribute('tabindex', '-1');
-    inventory.appendChild(heading);
+    header.appendChild(heading);
+    if (!state.upload.open) {
+      const open = makeButton('Upload a certificate', 'upload', TLS_CERTS_UPLOAD_OPEN_BTN_ATTR, 'primary', event => {
+        openUploadFrom(open, event);
+      });
+      header.appendChild(open);
+    }
     readFocusTarget = heading;
     inventory.setAttribute('aria-busy', String(state.loading));
     const writesBlocked = state.loading || state.upload.saving || state.remove.saving;
     if (uploadSubmitButton) uploadSubmitButton.disabled = writesBlocked;
-    if (uploadOpenButton) uploadOpenButton.disabled = writesBlocked;
 
     if (state.loading) {
       const status = makeNote('Loading certificates…', 'tls-certs-muted', TLS_CERTS_STATUS_ATTR);
@@ -1106,12 +1184,10 @@ export const mountTlsCertificatesPanel = (
       || (state.upload.saving && uploadSubmitButton !== null && doc.activeElement === uploadSubmitButton);
     const keepRemoveFocus = (removeProgress !== null && doc.activeElement === removeProgress)
       || (state.remove.saving && removeConfirmButton !== null && doc.activeElement === removeConfirmButton);
-    uploadOpenButton = null;
     // Keep the native form connected through validation and write feedback:
     // rebuilding it would discard selected files and their draft guard.
     uploadResultMessage = null;
     clearChildren(writeResults);
-    clearChildren(uploadActions);
     renderInventory(false);
 
     if (lastRemoval !== null) {
@@ -1135,7 +1211,7 @@ export const mountTlsCertificatesPanel = (
       makeMetaPair(
         meta,
         'Expires',
-        formatClientDateTime(result.expires_at, { invalidText: 'unknown' }),
+        formatClientDateTime(result.expires_at, { invalidText: 'unknown' }), false, formatExactDateTime(result.expires_at, { invalidText: 'unknown' }),
       );
       makeMetaPair(meta, 'Covers', result.san.join(', ') || 'none');
       const message = makeNote('', 'tls-certs-ok');
@@ -1150,16 +1226,6 @@ export const mountTlsCertificatesPanel = (
 
     renderUploadForm();
 
-    if (!state.upload.open) {
-      const actions = doc.createElement('div');
-      actions.className = 'tls-certs-actions';
-      const open = makeButton('Upload a certificate', 'upload', TLS_CERTS_UPLOAD_OPEN_BTN_ATTR, 'primary', () => {
-        openUploadFrom(open);
-      }, state.loading || state.upload.saving || state.remove.saving);
-      uploadOpenButton = open;
-      actions.appendChild(open);
-      uploadActions.appendChild(actions);
-    }
     if (keepReadFocus) focusReadTarget();
     if (keepUploadFocus) {
       if (state.upload.saving) uploadProgress?.focus?.();
@@ -1200,6 +1266,9 @@ export const mountTlsCertificatesPanel = (
     return pendingLoad;
   };
 
+  const canRemove = (domain: string): boolean => opts.runRemove !== undefined &&
+    state.model?.rows.some(row => row.domain === domain && row.source === 'byo_upload') === true;
+
   const handle: TlsCertificatesPanelMount = {
     getState: () => state,
     hasUnsavedChanges: () => !disposed && hasUploadDraft(),
@@ -1221,6 +1290,12 @@ export const mountTlsCertificatesPanel = (
 
     openUpload: (domain) => {
       if (disposed || state.loading || state.upload.saving || state.remove.saving) return;
+      if (state.upload.open) {
+        if (uploadSeedDomain === (domain ?? '')) return;
+        if (hasUploadDraft() && !doc.defaultView?.confirm?.(
+          `Discard this certificate draft and its selected files to start an upload for ${domain ?? 'another domain'}?`,
+        )) return;
+      }
       retireUploadForm();
       uploadSeedDomain = domain ?? '';
       uploadResultDomain = null;
@@ -1392,7 +1467,7 @@ export const mountTlsCertificatesPanel = (
     },
 
     openRemove: (domain) => {
-      if (disposed || state.loading || state.upload.saving || state.remove.saving) return;
+      if (disposed || state.loading || state.upload.saving || state.remove.saving || !canRemove(domain)) return;
       lastRemoval = null;
       state = { ...state, remove: { domain, saving: false, error: null } };
       render();
@@ -1408,7 +1483,7 @@ export const mountTlsCertificatesPanel = (
       if (disposed || state.loading || state.remove.saving || state.upload.saving) return;
       const domain = state.remove.domain;
       const runRemove = opts.runRemove;
-      if (domain === null || runRemove === undefined) return;
+      if (domain === null || runRemove === undefined || !canRemove(domain)) return;
       state = { ...state, remove: { ...state.remove, saving: true, error: null } };
       render();
       try {
@@ -1452,8 +1527,6 @@ export const TLS_CERTIFICATES_PANEL_STYLES = `
   font-size: 13px;
 }
 [${TLS_CERTS_PANEL_ATTR}] .tls-certs-write-results,
-[${TLS_CERTS_PANEL_ATTR}] .tls-certs-upload-host,
-[${TLS_CERTS_PANEL_ATTR}] .tls-certs-upload-actions,
 [${TLS_CERTS_PANEL_ATTR}] .tls-certs-upload-feedback {
   display: contents;
 }
@@ -1563,6 +1636,10 @@ export const TLS_CERTIFICATES_PANEL_STYLES = `
 [${TLS_CERTS_PANEL_ATTR}] .tls-certs-textarea {
   resize: vertical;
   font-size: 12px;
+}
+${secretFieldCss(`[${TLS_CERTS_PANEL_ATTR}]`)}
+[${TLS_CERTS_PANEL_ATTR}] .tls-certs-secret-toggle {
+  align-self: flex-start;
 }
 [${TLS_CERTS_PANEL_ATTR}] .tls-certs-actions {
   display: flex;

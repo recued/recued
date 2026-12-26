@@ -94,7 +94,7 @@ for (const width of [390, 1280]) {
     await expect(loading).toBeFocused();
     expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('tls_domain.list'))).toBe(1);
     await expect(trigger(page)).toBeEnabled();
-    await expect(panel(page).getByRole('heading', { name: 'Installed certificates', exact: true })).toBeFocused();
+    await expect(panel(page).getByRole('heading', { name: 'Domain certificates', exact: true })).toBeFocused();
   });
 
   test(`Certificates upload focus follows the original action after hostname edits at ${width}px`, async ({ page, browserName }) => {
@@ -110,6 +110,7 @@ for (const width of [390, 1280]) {
       await page.keyboard.press(browserName === 'webkit' ? 'Alt+Shift+Tab' : 'Shift+Tab');
       await expect(hostname(page)).toBeFocused();
       await hostname(page).fill('edited.example.test');
+      if (domain) await expect(form(page).getByRole('heading')).not.toContainText(domain);
       await cancelUpload(page).focus();
       await page.keyboard.press(index === 1 ? 'Enter' : 'Space');
       await expect(form(page)).toHaveCount(0);
@@ -163,3 +164,41 @@ for (const width of [390, 1280]) {
     await expect(trigger(page, domains[1]!)).toBeFocused();
   });
 }
+
+test('Replace reveals the draft, preserves files on reentry and requires consent before switching domains', async ({ page }) => {
+  await open(page, 390);
+  await page.setViewportSize({ width: 390, height: 620 });
+  const [first, second] = domains;
+  await trigger(page, first).click();
+  await expect(hostname(page)).toBeFocused();
+  await expect(hostname(page)).toBeInViewport({ ratio: 1 });
+  const editor = await form(page).elementHandle();
+  const certificate = form(page).locator('[data-recued-tls-certs-upload-field="cert_pem"]');
+  const file = form(page).locator('[data-recued-tls-certs-upload-file="chain_pem"]');
+  await certificate.fill('draft certificate');
+  await file.setInputFiles({ name: 'example.txt', mimeType: 'text/plain', buffer: Buffer.from('sample chain') });
+  await expect(form(page).locator('[data-recued-tls-certs-upload-field="chain_pem"]')).toHaveValue('sample chain');
+
+  const questions: string[] = [];
+  page.on('dialog', async dialog => {
+    questions.push(dialog.message());
+    if (questions.length === 1) await dialog.dismiss();
+    else await dialog.accept();
+  });
+  await trigger(page, first).press('Enter');
+  await expect(hostname(page)).toBeFocused();
+  expect(questions).toEqual([]);
+  await trigger(page, second).press('Enter');
+  expect(questions).toHaveLength(1);
+  expect(questions[0]).toContain(second);
+  await expect(hostname(page)).toHaveValue(first!);
+  await expect(certificate).toHaveValue('draft certificate');
+  expect(await file.evaluate(input => (input as HTMLInputElement).files?.[0]?.name)).toBe('example.txt');
+  expect(await editor!.evaluate(node => node.isConnected)).toBe(true);
+
+  await trigger(page, second).press('Enter');
+  expect(questions).toHaveLength(2);
+  await expect(hostname(page)).toHaveValue(second!);
+  await expect(certificate).toHaveValue('');
+  expect(await file.evaluate(input => (input as HTMLInputElement).files?.length)).toBe(0);
+});

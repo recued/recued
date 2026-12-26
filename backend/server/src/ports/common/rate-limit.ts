@@ -3,7 +3,7 @@
  *  Token-bucket per (port-role, bearer-token) tuple. The bucket
  *  refills at a constant rate; over-budget consumers get 429. Used
  *  by the WS port (100 rpc/sec per token) + the MCP port
- *  (60 rpc/min per token).
+ *  (`mcp.calls_per_minute` per token).
  *
  *  In-memory only. The substrate is single-process — D-148 does NOT
  *  share rate-limit state across replicas (the user's server is
@@ -14,8 +14,9 @@
  *  Time source is injectable so tests run deterministically. */
 
 export interface RateLimitOptions {
-  /** Bucket capacity (max burst). Reused as the steady-state ceiling. */
-  capacity: number;
+  /** Bucket capacity (max burst). Reused as the steady-state ceiling. A function is asked at each call, so a changed
+   *  setting counts at once: a fuller bucket is cut down to it. */
+  capacity: number | (() => number);
   /** Window the capacity refills across, in milliseconds. */
   refill_window_ms: number;
   /** Time source. Defaults to `Date.now`. */
@@ -42,6 +43,8 @@ interface BucketState {
 }
 
 export interface RateLimiter {
+  /** What it allows. Absent: no limit. */
+  readonly policy?: { readonly quota: number; readonly window_ms: number };
   /** Consume one token from the per-key bucket. Returns `allowed:
    *  true` with the remaining quota when the budget covers the call;
    *  otherwise `allowed: false` with the retry-after delta. */
@@ -55,25 +58,26 @@ export interface RateLimiter {
 }
 
 export const createRateLimiter = (options: RateLimitOptions): RateLimiter => {
-  const { capacity, refill_window_ms } = options;
+  const { capacity: given, refill_window_ms } = options;
+  const capacityNow = typeof given === 'function' ? given : () => given;
   const now = options.now ?? (() => Date.now());
   const buckets = new Map<string, BucketState>();
-  // refill rate is `capacity` tokens per `refill_window_ms` ms.
-  const refill_per_ms = capacity / refill_window_ms;
 
-  const refill = (state: BucketState, t: number): void => {
-    const elapsed = t - state.refilled_at;
-    if (elapsed <= 0) return;
-    const refilled = elapsed * refill_per_ms;
-    state.tokens = Math.min(capacity, state.tokens + refilled);
-    state.refilled_at = t;
+  const refill = (state: BucketState, t: number, capacity: number): void => {
+    const elapsed = Math.max(0, t - state.refilled_at);
+    state.tokens = Math.min(capacity, state.tokens + elapsed * (capacity / refill_window_ms));
+    state.refilled_at = Math.max(t, state.refilled_at);
   };
 
   const max_keys = options.max_keys;
 
   return {
+    get policy() { return { quota: capacityNow(), window_ms: refill_window_ms }; },
     consume: (key) => {
       const t = now();
+      const capacity = capacityNow();
+      // refill rate is `capacity` tokens per `refill_window_ms` ms.
+      const refill_per_ms = capacity / refill_window_ms;
       let state = buckets.get(key);
       if (!state) {
         state = { tokens: capacity, refilled_at: t };
@@ -89,7 +93,7 @@ export const createRateLimiter = (options: RateLimitOptions): RateLimiter => {
           if (oldest !== undefined && oldest !== key) buckets.delete(oldest);
         }
       }
-      refill(state, t);
+      refill(state, t, capacity);
       if (state.tokens >= 1) {
         state.tokens -= 1;
         const remaining = Math.floor(state.tokens);
@@ -117,3 +121,10 @@ export const createRateLimiter = (options: RateLimitOptions): RateLimiter => {
     },
   };
 };
+
+/** What a caller may ask, as the header `RateLimit-Policy` says it (IETF draft-ietf-httpapi-ratelimit-headers-12): so many
+ *  calls (`q`) over so many seconds (`w`), under the name of what is counted. Null when nothing limits it. */
+export const rateLimitPolicy = (
+  limits: ReadonlyArray<readonly [counted: string, limiter: RateLimiter]>,
+): string | null => limits.flatMap(([counted, { policy }]) => (policy === undefined ? []
+  : [`"${counted}";q=${policy.quota};w=${Math.ceil(policy.window_ms / 1000)}`])).join(', ') || null;

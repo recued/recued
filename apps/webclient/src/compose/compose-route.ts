@@ -18,7 +18,7 @@ import type {
   WorkEntityUpsertRpcRequest,
   WorkEntityUpsertRpcResponse,
 } from '@recued/contracts';
-import { BOOKING_DEFAULT_LIFECYCLE_STATE, RpcError } from '@recued/contracts';
+import { BOOKING_DEFAULT_LIFECYCLE_STATE, CANONICAL_SCHEMAS, RpcError, canonicalFieldWords } from '@recued/contracts';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import {
   QUICK_TASK_CHECKED, QUICK_TASK_UNCONFIRMED, confirmedQuickTask, quickTaskFailure, quickTaskId, quickTaskRequestKey,
@@ -148,39 +148,19 @@ export interface ComposeFieldOption {
   readonly label: string;
 }
 
+/** A field of one of the owner's own records, called and chosen from as in the record's own editor. */
+const recordField = (
+  kind: keyof typeof CANONICAL_SCHEMAS,
+  key: string,
+  type: ComposeFieldModel['type'],
+): ComposeFieldModel => {
+  const { label, choices } = canonicalFieldWords(CANONICAL_SCHEMAS[kind], key);
+  return { key, label, type, ...(type === 'select' ? { options: choices } : {}) };
+};
+
 const TASK_PRIORITY_OPTIONS: readonly ComposeFieldOption[] = [
   { value: '', label: 'None' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-];
-
-const COMMITMENT_DIRECTION_OPTIONS: readonly ComposeFieldOption[] = [
-  { value: 'outbound', label: 'Outbound' },
-  { value: 'inbound', label: 'Inbound' },
-  { value: 'internal', label: 'Internal' },
-];
-
-const COMMITMENT_DERIVATION_OPTIONS: readonly ComposeFieldOption[] = [
-  { value: 'user_declared', label: 'Entered manually' },
-  { value: 'mail_extracted', label: 'From an email' },
-  { value: 'meeting_extracted', label: 'From a meeting' },
-  { value: 'recipe_emitted', label: 'From a recipe' },
-  { value: 'peer_received', label: 'From a peer' },
-];
-
-const COMMITMENT_EXPIRY_OPTIONS: readonly ComposeFieldOption[] = [
-  { value: 'escalate_overdue', label: 'Escalate overdue' },
-  { value: 'strict_expire', label: 'Strict expire' },
-  { value: 'indefinite', label: 'Indefinite' },
-];
-
-// R18 — PROJECT_STATES from contracts; 'active' is the new-project default.
-const PROJECT_STATE_OPTIONS: readonly ComposeFieldOption[] = [
-  { value: 'active', label: 'Active' },
-  { value: 'paused', label: 'Paused' },
-  { value: 'completed', label: 'Completed' },
-  { value: 'archived', label: 'Archived' },
+  ...canonicalFieldWords(CANONICAL_SCHEMAS.task, 'priority').choices,
 ];
 
 /** ⛔ `pending` IS NOT THE DEFAULT even though it sorts first in the contract —
@@ -188,13 +168,7 @@ const PROJECT_STATE_OPTIONS: readonly ComposeFieldOption[] = [
  *  (`BOOKING_DEFAULT_LIFECYCLE_STATE`) precisely so nobody reaches for
  *  `BOOKING_LIFECYCLE_STATES[0]`. The order below is narrative, matching how a
  *  person reads a lifecycle; the default is set in `seededValues`. */
-const BOOKING_LIFECYCLE_OPTIONS: readonly ComposeFieldOption[] = [
-  { value: 'pending', label: 'Pending' },
-  { value: 'confirmed', label: 'Confirmed' },
-  { value: 'completed', label: 'Completed' },
-  { value: 'cancelled', label: 'Cancelled' },
-  { value: 'no_show', label: 'No show' },
-];
+const BOOKING_STATUS_FIELD = recordField('booking', 'lifecycle_state', 'select');
 
 export const COMPOSE_LOCAL_TARGETS: readonly ComposeTargetModel[] = [
   {
@@ -238,31 +212,11 @@ export const COMPOSE_LOCAL_TARGETS: readonly ComposeTargetModel[] = [
     label: 'Commitment',
     rpc: 'work_entity.upsert',
     fields: [
-      {
-        key: 'statement',
-        label: 'Statement',
-        type: 'textarea',
-        required: true,
-      },
-      { key: 'promised_for_at', label: 'Promised for', type: 'date' },
-      {
-        key: 'direction',
-        label: 'Direction',
-        type: 'select',
-        options: COMMITMENT_DIRECTION_OPTIONS,
-      },
-      {
-        key: 'derivation',
-        label: 'Source',
-        type: 'select',
-        options: COMMITMENT_DERIVATION_OPTIONS,
-      },
-      {
-        key: 'expiry_policy',
-        label: 'Expiry policy',
-        type: 'select',
-        options: COMMITMENT_EXPIRY_OPTIONS,
-      },
+      { ...recordField('commitment', 'statement', 'textarea'), required: true },
+      recordField('commitment', 'promised_for_at', 'date'),
+      recordField('commitment', 'direction', 'select'),
+      recordField('commitment', 'derivation', 'select'),
+      recordField('commitment', 'expiry_policy', 'select'),
     ],
   },
   {
@@ -272,8 +226,8 @@ export const COMPOSE_LOCAL_TARGETS: readonly ComposeTargetModel[] = [
     fields: [
       { key: 'title', label: 'Title', type: 'text', required: true },
       { key: 'description', label: 'Description', type: 'textarea' },
-      { key: 'target_completion_at', label: 'Target completion', type: 'date' },
-      { key: 'state', label: 'State', type: 'select', options: PROJECT_STATE_OPTIONS },
+      recordField('project', 'target_completion_at', 'date'),
+      recordField('project', 'state', 'select'),
     ],
   },
   {
@@ -284,13 +238,13 @@ export const COMPOSE_LOCAL_TARGETS: readonly ComposeTargetModel[] = [
       // ⚠ The SERVICE, not the customer's name — identity lives on
       // `counterparty_contact_id`, which quick-capture does not set.
       { key: 'title', label: 'What was booked', type: 'text', required: true },
-      { key: 'slot_start_at', label: 'Starts', type: 'datetime-local' },
-      { key: 'slot_end_at', label: 'Ends', type: 'datetime-local' },
-      { key: 'lifecycle_state', label: 'State', type: 'select', options: BOOKING_LIFECYCLE_OPTIONS },
+      recordField('booking', 'slot_start_at', 'datetime-local'),
+      recordField('booking', 'slot_end_at', 'datetime-local'),
+      BOOKING_STATUS_FIELD,
       // `no_show` and `completed` are what an owner counts at the end of a
       // month, and counting needs the value — so it is worth two fields here.
-      { key: 'monetary_amount', label: 'Value', type: 'text' },
-      { key: 'monetary_currency', label: 'Currency', type: 'text' },
+      recordField('booking', 'monetary_amount', 'text'),
+      recordField('booking', 'monetary_currency', 'text'),
     ],
   },
 ] as const;
@@ -748,10 +702,10 @@ const workEntityId = (entity: WorkEntity): string | undefined => {
 };
 
 const statusText = (state: ComposeRouteState): string => {
-  if (state.stage === 'committing') return 'Committing draft';
-  if (state.stage === 'committed') return 'Committed';
+  if (state.stage === 'committing') return 'Saving';
+  if (state.stage === 'committed') return 'Saved';
   if (state.stage === 'error') return 'Error';
-  return `Drafting ${targetFor(state.target).label}`;
+  return `New ${targetFor(state.target).label.toLowerCase()}`;
 };
 
 export const bootstrapComposeRoute = (
@@ -1251,8 +1205,8 @@ export const bootstrapComposeRoute = (
     commit.setAttribute('type', 'button');
     commit.setAttribute(COMPOSE_ROUTE_COMMIT_ATTR, '');
     const currentTask = activeTaskSave();
-    commit.textContent = busy ? checkingTaskSave ? 'Checking…' : 'Committing…'
-      : currentTask?.phase === 'unconfirmed' ? 'Check save' : currentTask ? 'Retry save' : `Commit ${target.label}`;
+    commit.textContent = busy ? checkingTaskSave ? 'Checking…' : 'Saving…'
+      : currentTask?.phase === 'unconfirmed' ? 'Check save' : currentTask ? 'Retry save' : `Save ${target.label.toLowerCase()}`;
     if (busy) {
       commit.setAttribute('aria-disabled', 'true');
       commit.setAttribute('aria-busy', 'true');
@@ -1280,12 +1234,13 @@ export const bootstrapComposeRoute = (
       const confirmation = doc.createElement('section');
       confirmation.setAttribute(COMPOSE_ROUTE_CONFIRMATION_ATTR, '');
       const title = doc.createElement('strong');
-      title.textContent = `Committed ${targetFor(state.confirmation.target).label}`;
+      title.textContent = `${targetFor(state.confirmation.target).label} saved`;
       confirmation.appendChild(title);
       const detail = doc.createElement('span');
       detail.textContent = state.confirmation.label;
       confirmation.appendChild(detail);
-      if (state.confirmation.entity_id !== undefined) {
+      // A contact is known by its email address. Every other record's ID is a code nobody reads.
+      if (state.confirmation.target === 'contact' && state.confirmation.entity_id !== undefined) {
         const id = doc.createElement('span');
         id.textContent = state.confirmation.entity_id;
         confirmation.appendChild(id);

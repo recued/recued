@@ -398,6 +398,34 @@ describe('coerceAIOutput — real-model envelope normalization', () => {
   });
 });
 
+describe('D-145 PB6 — an answer written as the text of an answer', () => {
+  const CALL = { tool: 'goal.read_result', args: { result_id: 'r1' } };
+  const within = (inner: unknown, outer: Record<string, unknown> = {}): AIOutput => coerceAIOutput({ reasoning: 'I read the record.', ...outer, response: JSON.stringify(inner) }) as AIOutput;
+
+  it('⛔ its calls are made, and nobody reads the JSON', () => {
+    const out = within({ reasoning: 'I read the record.', response: '', tool_calls: [CALL] });
+    expect(out).toEqual({ reasoning: 'I read the record.', response: '', events: [], tool_calls: [CALL] });
+    expect(validateAIOutput(out)).toEqual([]);
+    expect(within({ reasoning: 'x', response: 'Acme pays on the 15th.' })).toMatchObject({ response: 'Acme pays on the 15th.', tool_calls: [] });
+  });
+
+  it('calls the answer makes itself are the ones that count', () => {
+    const own = { tool: 'mail.search', args: { query: 'Acme' } };
+    expect(within({ response: 'I look for Acme.', tool_calls: [CALL] }, { tool_calls: [own], events: [], nothing_outstanding: false }))
+      .toEqual({ reasoning: 'I read the record.', response: 'I look for Acme.', events: [], tool_calls: [own], nothing_outstanding: false });
+    expect(within({ response: '', tool_calls: [CALL] }, { tool_calls: [] }).tool_calls).toEqual([CALL]);
+  });
+
+  it.each([{ name: 'Acme', response: 'yes', reasoning: 'they wrote' }, { response: 'yes' }, { events: [], response: 'yes' }, {}])('JSON a person asked for stays their text: %j', (asked) => {
+    expect(within(asked).response).toBe(JSON.stringify(asked));
+  });
+
+  it('a text with more than the one object stays as it is', () => {
+    const inner = JSON.stringify({ reasoning: 'x', response: 'y' });
+    for (const response of [`An answer looks like this: ${inner}`, `${inner}\n${inner}`, `[${inner}]`, inner.slice(0, -1)]) expect((coerceAIOutput({ response }) as AIOutput).response).toBe(response);
+  });
+});
+
 describe('D-145 PB6 — an alias must never eat a tool RESULT', () => {
   // ⛔⛔ THE REGRESSION THIS EXISTS TO STOP. The packet shows the model its own
   // `prior_tool_calls` as `{ tool_name, args, status, result, started_at,

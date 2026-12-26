@@ -45,12 +45,16 @@ import {
   type PathResolution,
   type PathRole,
 } from '@recued/contracts';
-import type { PortRequestHandler, PortUpgradeHandler } from './types.js';
+import type {
+  PathRouterListener,
+  PortRequestHandler,
+  PortUpgradeHandler,
+} from './types.js';
 
 /** Which of the two listeners is invoking the dispatcher. The dispatcher
  *  reads `resolution[role][listener]` to decide whether the path is
  *  served here; the same `resolution` table feeds both listeners. */
-export type PathRouterListener = 'lan' | 'public';
+export type { PathRouterListener } from './types.js';
 
 /** D-148 W3.5b — legacy path alias entry.
  *
@@ -233,7 +237,7 @@ export const createPathRouter = (options: PathRouterOptions): PathRouter => {
       return;
     }
 
-    return handler(req, res);
+    return handler(req, res, listener);
   };
 
   const upgrade: PortUpgradeHandler = (req: IncomingMessage, socket: Socket, head: Buffer): void => {

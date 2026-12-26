@@ -62,6 +62,12 @@ const NOT_SENT_CODES: ReadonlySet<string> = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
+/** Whether a request that threw was never made: the connection to the other side did not come about. */
+export const requestNeverLeft = (error: unknown): boolean => {
+  const code = (error as { readonly cause?: { readonly code?: unknown } } | null | undefined)?.cause?.code;
+  return typeof code === 'string' && NOT_SENT_CODES.has(code);
+};
+
 /** Spread onto a send failure so the `not_sent` mark reaches the caller. */
 export const notSentMark = (outcome: HttpPostOutcome): { not_sent?: true } =>
   !outcome.ok && outcome.kind === 'network' && outcome.not_sent ? { not_sent: true } : {};
@@ -243,7 +249,7 @@ const requestJson = async (
         redirect: 'error',
       });
     } catch (e) {
-      const err = e as { name?: string; message?: string; cause?: { code?: unknown } };
+      const err = e as { name?: string; message?: string };
       if (err?.name === 'AbortError') {
         return {
           ok: false,
@@ -251,9 +257,8 @@ const requestJson = async (
           detail: `request timed out after ${opts.timeoutMs}ms`,
         };
       }
-      const code = err?.cause?.code;
       return { ok: false, kind: 'network', detail: err?.message ?? 'network error',
-        ...(typeof code === 'string' && NOT_SENT_CODES.has(code) ? { not_sent: true as const } : {}) };
+        ...(requestNeverLeft(e) ? { not_sent: true as const } : {}) };
     }
 
     if (!response.ok) {

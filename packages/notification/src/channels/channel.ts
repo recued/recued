@@ -57,10 +57,13 @@ export const isChannelCapability = (s: unknown): s is ChannelCapability =>
  *  controller), but the block treats them all the same. */
 /** D-410 ruling 23, step 23f — how a close is said beyond its note. `tell`: the owner is to be told why it closed, even
  *  where its message cannot be edited (the in-app card says it where the ask was; an email follows in its thread);
- *  `message`, the ask's own, for a channel that names it again. Absent: the close says nothing more than its note. */
+ *  `message`, the ask's own, for a channel that names it again. 2026-12-24 — `unanswered`: nobody answered it, so its
+ *  note ("Withdrawn: …") goes above what it asked, where a reader meets it before the question. Absent: the close says
+ *  nothing more than its note. */
 export interface ChannelClose {
   readonly tell?: true;
   readonly message?: NotificationMessage;
+  readonly unanswered?: true;
 }
 
 export interface Channel {
@@ -123,8 +126,9 @@ export interface Channel {
   /** Resolve a delivered ask prompt — because it was answered here, or
    *  closed after being answered on another channel (I-6 multi-channel
    *  close). MUST be idempotent: closing an already-closed or unknown
-   *  prompt is a no-op. D-343 — `note`: why it closed when no one answered it ("Replaced by a newer
-   *  version."), which a channel that edits its message shows beneath it; others ignore it. */
+   *  prompt is a no-op. D-343 — `note`: how it was answered, which a channel that edits its message
+   *  shows beneath it, or why it closed when no one answered it ("Replaced by a newer version."),
+   *  which it shows above it (`ChannelClose.unanswered`); others ignore it. */
   closeAsk(ask_id: string, note?: string, close?: ChannelClose): Promise<void>;
 
   /** D-325's receipt-aware path. A definite refusal is not_delivered; a timeout,

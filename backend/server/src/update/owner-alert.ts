@@ -159,10 +159,9 @@ export const notifyUpdateOwnerAlert = async (
  * ledger-to-audit replay id. */
 export const createUpdateOwnerAlertSink = (
   block: Pick<NotificationBlock, 'notify'>,
-  /** Read when the alert fires, not at boot: the server's public address can
-   *  appear (a Pro name gets its certificate) or change while it runs. */
-  updatesLink?: () => string | undefined,
+  /** The page of the app it opens; the block gives each channel the spelling it can open, as the alert fires. */
+  updatesPlace?: string,
 ): UpdateOwnerAlertSink =>
   (alert) => {
-    void notifyUpdateOwnerAlert(alert, (message) => block.notify(message), updatesLink?.());
+    void notifyUpdateOwnerAlert(alert, (message) => block.notify(message), updatesPlace);
   };

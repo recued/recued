@@ -161,6 +161,41 @@ beforeEach(() => {
   sellerClaimStore = createSellerClaimStore(db);
 });
 
+describe('Manual package write intent', () => {
+  const base = {
+    tier_id: 'tier-a', door_id: 'main', entitlement_key: 'standard',
+    display_name: 'Standard', template_contract_id: 'template',
+    usage_policy_json: { tool_call: { rate_limit_per_min: 60 } },
+  };
+  it('rejects either create collision and an edit addressed to a missing ID without changing the original', () => {
+    const deps = { sellerStore };
+    const created = upsertSellerManualTier(deps, { ...base, intent: 'create' });
+    expect(created.overview.supports_manual_tier_intent).toBe(true);
+    const other = { ...base, tier_id: 'tier-b', display_name: 'Weekend', usage_policy_json: {} };
+    expect(() => upsertSellerManualTier(deps, { ...other, intent: 'create' })).toThrow(/already uses/);
+    expect(() => upsertSellerManualTier(deps, { ...base, intent: 'create' })).toThrow(/already uses/);
+    expect(() => upsertSellerManualTier(deps, { ...other, intent: 'edit' })).toThrow(/no longer exists/);
+    expect(() => upsertSellerManualTier(deps, { ...other, intent: 'typo' as 'edit' })).toThrow(/intent/);
+    expect(sellerStore.listTiers()).toEqual([created.tier]);
+    const fresh = upsertSellerManualTier(deps, { ...other, intent: 'create', entitlement_key: 'weekend' });
+    expect(fresh.tier.tier_id).toBe('tier-b');
+    expect(fresh.overview.tiers).toHaveLength(2);
+  });
+
+  it('preserves legacy upserts and keeps limits on a metadata-only edit', () => {
+    const deps = { sellerStore };
+    upsertSellerManualTier(deps, base);
+    const renamed = upsertSellerManualTier(deps, {
+      intent: 'edit', tier_id: base.tier_id, door_id: base.door_id,
+      entitlement_key: base.entitlement_key, display_name: 'Renamed',
+    });
+    expect(renamed.tier).toMatchObject({ ...base, display_name: 'Renamed' });
+    const legacy = upsertSellerManualTier(deps, { ...base, tier_id: 'alternate-id' });
+    expect(legacy.tier.tier_id).toBe(base.tier_id);
+    expect(legacy.overview.tiers).toHaveLength(1);
+  });
+});
+
 describe('buildSellerOverview', () => {
   it('returns a dormant overview with manual ready and provider-dependent rows needing setup', () => {
     const overview = buildSellerOverview({ sellerStore });
@@ -564,6 +599,14 @@ describe('buildSellerOverview', () => {
     ]);
   });
 
+  it('sends the owner to the model settings when no chat route is set up', () => {
+    const overview = buildSellerOverview({ sellerStore, llmManager: createLLMConfigManager(db) });
+    const row = readinessByKey(overview).llm_gateway!;
+    expect(row.href).toBe('#settings/ai-models');
+    expect(row.detail).toContain('where OpenAI-compatible chat requests go');
+    expect(row.detail).not.toContain('llm_gateway');
+  });
+
   it('fails the llm_gateway row closed when live LLM config is unreadable', () => {
     const overview = buildSellerOverview({
       sellerStore,
@@ -617,6 +660,7 @@ describe('makeSellerOverviewHandlers', () => {
       'server.seller.reapplyManualTier',
       'server.seller.synchronizeStripeEntitlements',
       'server.seller.synchronizeProviderTiers',
+      'server.seller.importProviderTiers',
     ]);
 
     const overview = await slice!.handlers['server.seller.getOverview'](
@@ -751,6 +795,34 @@ describe('makeSellerOverviewHandlers', () => {
 });
 
 describe('updateSellerSettings', () => {
+  it('merges independent edits and rejects an entire conflicting patch even within one clock tick', () => {
+    const deps = { sellerStore, now: () => NOW, isLiveSendCapableMailInstance: () => true };
+    const first = buildSellerOverview(deps);
+    expect(first.supports_settings_compare).toBe(true);
+    const policy = { 'manual:review': 'grace' };
+    updateSellerSettings(deps, {
+      sender_mail_instance_id: 'orders', status_policy_json: policy,
+      expected: { sender_mail_instance_id: null, status_policy_json: {} },
+    });
+    const result = updateSellerSettings(deps, {
+      default_grace_hours: 24, expected: { default_grace_hours: first.settings.default_grace_hours },
+    });
+    expect(result.settings).toMatchObject({
+      default_grace_hours: 24, sender_mail_instance_id: 'orders', status_policy_json: policy,
+    });
+    expect(() => updateSellerSettings(deps, {
+      default_grace_hours: 48, sender_mail_instance_id: null,
+      expected: { default_grace_hours: first.settings.default_grace_hours, sender_mail_instance_id: 'orders' },
+    })).toThrow(expect.objectContaining({ code: 'conflict' }));
+    expect(() => updateSellerSettings(deps, {
+      status_policy_json: {}, expected: { status_policy_json: {} },
+    })).toThrow(expect.objectContaining({ code: 'conflict' }));
+    expect(() => updateSellerSettings(deps, {
+      default_grace_hours: 48, sender_mail_instance_id: null, expected: { default_grace_hours: 24 },
+    })).toThrow(expect.objectContaining({ code: 'bad_request' }));
+    expect(sellerStore.getSettings()).toEqual(result.settings);
+  });
+
   it('updates seller settings and returns a refreshed readiness overview', () => {
     const response = updateSellerSettings(
       {
@@ -2440,6 +2512,22 @@ describe('D-196 consolidation — provider tier synchronization rpc', () => {
         ? [{ id: 'pro_01hbasic', name: 'Basic', status: 'active' }]
         : [{ type: 'products', id: '3001', attributes: { name: 'Basic', status: 'published' } }],
     })),
+  });
+
+  it('offers eligible connections and keeps review read-only until the owner applies it', async () => {
+    const deps = { sellerStore, contractStore, providerTierProvider: tierProvider(), now: () => NOW };
+    const handlers = makeSellerOverviewHandlers(deps)!.handlers;
+    const client = { user_id: 'owner' } as WsClient;
+    const target = { provider: 'paddle', connection_name: 'paddle-main', door_id: 'main', door_type: 'mcp' } as const;
+    expect(buildSellerOverview(deps).provider_import_connections?.paddle)
+      .toEqual([{ name: 'paddle-main', display_name: 'Paddle Main' }]);
+    const call = handlers['server.seller.importProviderTiers'];
+    const review = await call({ ...target, phase: 'review' }, client);
+    if (review.phase !== 'review') throw new Error('Review unexpectedly applied');
+    expect(sellerStore.listTiers()).toEqual([]);
+    expect(review.items).toMatchObject([{ display_name: 'Basic', change: 'create' }]);
+    const result = await call({ ...target, phase: 'apply', revision: review.revision, deactivate_tier_ids: [] }, client);
+    expect(result).toMatchObject({ phase: 'applied', overview: { counts: { active_tiers: 1 } } });
   });
 
   it('routes a Paddle tier sync through the owner-attributed provider seam and mints product-keyed tiers', async () => {

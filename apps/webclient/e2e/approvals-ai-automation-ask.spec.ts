@@ -7,12 +7,17 @@ import { HARNESS_URL } from './helpers/full-app.js';
  *  a narrow page that does not scroll sideways, Take over as a screen reader hears it, held through a repaint, and
  *  where focus goes when the case's cards leave. The asks are the server's, as the composed server writes them. */
 const REPLY = 'Hello Ana,\n\nWe open 9 to 1 on Saturdays.\n\nSee you then!';
-const WHY = [
-  { label: 'Case', value: 'Routine' },
-  { label: 'Action', value: 'Reply, rank 4 of 5' },
-  { label: 'Its grid', value: 'Ask until learned, from Balanced' },
+/** How its grid came to it, marked as such by the server: under "The technical bits" (2026-12-24). */
+const WORKINGS = [
+  { label: 'Case', value: 'Routine', detail: true },
+  { label: 'Action', value: 'Reply, rank 4 of 5', detail: true },
+  { label: 'Its grid', value: 'Ask until learned, from Balanced', detail: true },
+];
+const REASONS = [
+  { label: 'Why', value: 'its settings ask you until you have approved this a few times' },
   { label: 'If you deny', value: 'the case becomes yours, and its AI only drafts in it until you hand it back' },
 ];
+const WHY = [...WORKINGS, ...REASONS];
 const NAME = 'Approve: Reply to an email';
 const ASKS = [
   {
@@ -26,7 +31,7 @@ const ASKS = [
       '- To: ana@shop.example',
       '- Thread: “Quick question”',
       '',
-      ...WHY.map((row) => `- ${row.label}: ${row.value}`),
+      ...REASONS.map((row) => `- ${row.label}: ${row.value}`),
       '',
       'To change it first, open the chat “Quick question” in Recued.',
       '',
@@ -44,9 +49,9 @@ const ASKS = [
   {
     ask_id: 'ask-task', title: 'Approve: Add a task', created_at: 1_699_999_991_000,
     text: 'Your AI automation wants to add a task.\nWrite actions change your data in Recued, so Recued held it for you.'
-      + '\nTechnical: tool work.create.\n\n  title: Call Ana back about Saturday\n\n- Case: Routine\n\nApprove?',
+      + '\nTechnical: tool work.create.\n\n  title: Call Ana back about Saturday\n\n- Why: its settings ask you until you have approved this a few times\n\nApprove?',
     options: [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }],
-    ai_automation: { case_id: 'case_1', chat_session_id: 'chat_1', why: [WHY[0]] },
+    ai_automation: { case_id: 'case_1', chat_session_id: 'chat_1', why: [REASONS[0]] },
   },
   {
     ask_id: 'ask-other', title: 'Send the customer follow-up?', created_at: 1_699_999_992_000,
@@ -106,14 +111,14 @@ for (const width of [280, 1280]) {
       const reply = card.locator('[data-recued-ask-summary] dd').first();
       expect(await reply.evaluate((el) => (el as HTMLElement).innerText)).toBe(REPLY);
       const why = card.locator('[data-recued-ask-why]');
-      await expect(why.locator('dt')).toHaveText(WHY.map((row) => row.label));
-      await expect(why.locator('dd').last()).toHaveText(WHY[3]!.value);
+      await expect(why.locator('dt')).toHaveText(REASONS.map((row) => row.label));
+      await expect(why.locator('dd').last()).toHaveText(REASONS[1]!.value);
       // Its ids wait behind a closed disclosure, and nothing of the text is said twice.
       const technical = card.locator('[data-recued-ask-details]');
       await expect(technical).not.toHaveAttribute('open');
-      await expect(technical.locator('summary')).toHaveText('The technical bits (1)');
+      await expect(technical.locator('summary')).toHaveText('The technical bits (4)');
       await expect(card).not.toContainText('Technical: tool');
-      await expect(card).not.toContainText('- Case:');
+      await expect(card).not.toContainText('- Why:');
 
       const takeOver = card.getByRole('button', { name: `Take over: ${NAME}`, exact: true });
       await expect(takeOver).toBeVisible();
@@ -184,10 +189,10 @@ test('the tray says why an AI automation asks, keeps its reply\'s line breaks, a
     await expect(row).toBeVisible();
 
     const why = row.locator('[data-recued-attention-gateway-ask-why="ask-reply"]');
-    await expect(why.locator('summary')).toHaveText('Why it asks (4)');
+    await expect(why.locator('summary')).toHaveText('Why it asks (2)');
     await expect(why).not.toHaveAttribute('open');
     await why.locator('summary').click();
-    await expect(why.locator('dt')).toHaveText(WHY.map((each) => each.label));
+    await expect(why.locator('dt')).toHaveText(REASONS.map((each) => each.label));
     const reply = row.locator('[data-recued-attention-gateway-ask-details] dd').first();
     expect(await reply.evaluate((el) => (el as HTMLElement).innerText)).toBe(REPLY);
     await expect(row).not.toContainText('- Reply:');
@@ -302,7 +307,7 @@ const replyAsk = (ask_id: string, to: string, thread: string, reply: string, cas
     `- To: ${to}`,
     `- Thread: ${thread}`,
     '',
-    ...WHY.map((row) => `- ${row.label}: ${row.value}`),
+    ...REASONS.map((row) => `- ${row.label}: ${row.value}`),
     '',
     'Approve?',
   ].join('\n'),

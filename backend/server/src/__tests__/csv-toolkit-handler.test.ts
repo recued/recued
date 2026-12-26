@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { handleCsvInspect, handleCsvTransform, type CsvToolkitDeps } from '../collections/file/csv-toolkit-handler.js';
 
 const fixture = (source: () => string) => {
@@ -16,6 +17,61 @@ const fixture = (source: () => string) => {
 };
 
 describe('CSV Toolkit source consistency and exact encoding', () => {
+  it.each([
+    { order: 'retained source headers', columns: ['day', 'id', 'note'] },
+    { order: 'complete output headers', columns: ['day', 'id', 'note', 'A', 'B', 'C'] },
+  ])('reconciles composite keys across three snapshots with $order', async ({ columns }) => {
+    const f = fixture(() => '');
+    const inputs = [
+      { file_ref: 'file:week-a', membership_column: 'A', text: 'id,day,note\n001,Mon,"a,b"\n001,Mon,"a,b"\n1,Mon,\n' },
+      { file_ref: 'file:week-b', membership_column: 'B', delimiter: ';', text: 'day;note;id\nMon;a,b;001\nTue;;001\n' },
+      { file_ref: 'file:week-c', membership_column: 'C', text: 'note,id,day\n,001,Tue\n' },
+    ];
+    for (const item of inputs) f.readFile.mockResolvedValueOnce({
+      record_id: item.file_ref, bytes_b64: Buffer.from(item.text).toString('base64'),
+    });
+    const result = await handleCsvTransform(f.deps, { operation: 'reconcile', keys: ['id', 'day'],
+      columns, sources: inputs.map(({ text, ...source }) => source) });
+    expect(result).toMatchObject({ rows: 3, columns: ['day', 'id', 'note', 'A', 'B', 'C'],
+      counts: { input_rows: 6, removed: 3, source_count: 3 } });
+    expect(result.preview).toEqual([
+      ['Mon', '001', 'a,b', '1', '1', '0'],
+      ['Mon', '1', '', '1', '0', '0'],
+      ['Tue', '001', '', '0', '1', '1'],
+    ]);
+    expect(result.sources).toEqual(inputs.map(item => ({
+      file_ref: item.file_ref, membership_column: item.membership_column,
+      content_hash: createHash('sha256').update(item.text).digest('hex'),
+      bytes: Buffer.byteLength(item.text), rows: item.text.trimEnd().split('\n').length - 1,
+    })));
+    expect(f.readFile.mock.calls).toEqual(inputs.map(item => [{ record_id: item.file_ref }]));
+    expect(f.ingest).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses partial, reordered or keyless membership lists before any output is saved', async () => {
+    const f = fixture(() => 'id,note\n001,reviewed\n');
+    const sources = [{ file_ref: 'file:one', membership_column: 'A' }, { file_ref: 'file:two', membership_column: 'B' }];
+    for (const columns of [['id', 'note', 'A'], ['id', 'note', 'B', 'A'], ['A', 'B']]) {
+      await expect(handleCsvTransform(f.deps, { operation: 'reconcile', keys: ['id'], columns, sources }))
+        .rejects.toThrow(/complete suffix in source order/);
+    }
+    await expect(handleCsvTransform(f.deps, { operation: 'reconcile', keys: ['id'], columns: ['note', 'A', 'B'], sources }))
+      .rejects.toThrow(/include all key columns/);
+    expect(f.readFile).not.toHaveBeenCalled();
+    expect(f.ingest).not.toHaveBeenCalled();
+  });
+
+  it('refuses a conflicting payload on an exact duplicate key before any output is saved', async () => {
+    const f = fixture(() => 'id,day,note\n001,Mon,first value\n');
+    f.readFile.mockResolvedValueOnce({
+      record_id: 'file:one', bytes_b64: Buffer.from('id,day,note\n001,Mon,other value\n').toString('base64'),
+    });
+    await expect(handleCsvTransform(f.deps, { operation: 'reconcile', keys: ['id', 'day'],
+      sources: [{ file_ref: 'file:one', membership_column: 'A' }, { file_ref: 'file:two', membership_column: 'B' }] }))
+      .rejects.toThrow(/source 2, data row 1 conflicts on column "note"/);
+    expect(f.ingest).not.toHaveBeenCalled();
+  });
+
   it('saves no partial artifact when a later mapping, sort value or duplicate fails', async () => {
     const f = fixture(() => 'id,n\n1,2\n1,0\n');
     for (const args of [

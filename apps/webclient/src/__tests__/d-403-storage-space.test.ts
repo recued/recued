@@ -42,16 +42,16 @@ describe('D-403 — the disk line and the kind that grew', () => {
 
   it('is plain while there is room, and a warning near the floor and at it', () => {
     expect(storageDiskWords({ level: 'ok', free_bytes: 48 * GB, floor_bytes: 2 * GB }))
-      .toBe('The disk has 48.00 GB free. Mail and calendar copies take what the disk allows, keeping 2.00 GB free.');
+      .toBe('48.00 GB free · 2.00 GB reserve. New mail and calendar copies will pause when free space reaches the reserve.');
     expect(storageDiskWords({ level: 'low', free_bytes: 3 * GB, floor_bytes: 2 * GB }))
-      .toBe('The disk is nearly full: 3.00 GB free. Recued keeps 2.00 GB free; at that point new mail and calendar copies wait for room.');
+      .toBe('3.00 GB free · 2.00 GB reserve. New mail and calendar copies will pause when free space reaches the reserve.');
     expect(storageDiskWords({ level: 'full', free_bytes: 2 * GB, floor_bytes: 2 * GB }))
-      .toBe('The disk is full for Recued: 2.00 GB free, at the 2.00 GB it keeps free. New mail and calendar copies are waiting for room. Nothing has been deleted.');
+      .toBe('2.00 GB free · 2.00 GB reserve. New mail and calendar copies are waiting for space. Nothing has been deleted.');
   });
 
   it('never invents a figure for a disk the server could not measure', () => {
     expect(storageDiskWords({ level: 'ok', floor_bytes: 2 * GB }))
-      .toBe('Mail and calendar copies take what the disk allows, keeping 2.00 GB free.');
+      .toBe('Recued keeps 2.00 GB in reserve. New mail and calendar copies will pause when free space reaches the reserve.');
   });
 
   it('names the kind that grew most only when the disk is short', () => {
@@ -90,8 +90,8 @@ describe('D-403 slice 4 — a preview in words', () => {
   it("a mailbox's says which attachments go with its messages and which another use keeps, before the note", () => {
     const mail = { kind: 'mail:work', item_words: 'messages', purge: { by: 'received' as const } };
     expect(storagePreviewWords(mail, { items: 120, oldest_at: NOON, newest_at: NOON, attachments: { items: 42, bytes: 300 * 1_048_576, kept: 1 } }))
-      .toBe('120 messages received on Jun 15, 2026. Nothing is deleted yet. With them go 42 attachments nothing else uses, about 300.0 MB. '
-        + `1 attachment of theirs stays: something else uses it. ${MAIL_COPIES_PURGE_NOTE}`);
+      .toBe('120 messages received on Jun 15, 2026. Nothing is deleted yet. This also removes 42 attachments unused elsewhere, about 300.0 MB. '
+        + `Recued keeps 1 attachment still in use. ${MAIL_COPIES_PURGE_NOTE}`);
     // No message to delete: nothing goes with them either.
     expect(storagePreviewWords(mail, { items: 0, attachments: { items: 0, bytes: 0 } })).toBe('Nothing is older than that.');
   });

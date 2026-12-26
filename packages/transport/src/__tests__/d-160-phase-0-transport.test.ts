@@ -96,6 +96,8 @@ describe('D-160 P0 transport outbound sends', () => {
     expect(requestBody(calls[0])).toEqual({
       channel: 'C123',
       text: '*Build ready*\nDeploy finished\nhttps://recued.test/runs/1',
+      unfurl_links: false,
+      unfurl_media: false,
     });
   });
 
@@ -127,6 +129,7 @@ describe('D-160 P0 transport outbound sends', () => {
     expect(requestBody(calls[0])).toEqual({
       chat_id: '@recued_channel',
       text: 'Build ready\n\nDeploy finished\nhttps://recued.test/runs/1',
+      link_preview_options: { is_disabled: true },
     });
   });
 

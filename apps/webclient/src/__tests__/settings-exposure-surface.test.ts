@@ -40,7 +40,7 @@ const resolution = (
   ws: { lan: true, public: false },
   mcp: { lan: true, public: false },
   llm_gateway: { lan: true, public: false },
-  webhooks: { lan: false, public: false },
+  webhooks: { lan: true, public: false },
   reception: { lan: false, public: false },
   oauth: { lan: false, public: false },
   ask: { lan: false, public: false },
@@ -177,10 +177,12 @@ describe('D-148 W3.8 — exposure-surface page model', () => {
     expect(off.path_rows.find((r) => r.path === 'ws')?.triggers_ws_lockout).toBe(false);
   });
 
-  it('Custom drift detection — webhooks toggled into the LAN-only baseline', () => {
+  it('Custom drift detection — webhooks taken out of the LAN-only baseline', () => {
+    // Also what a server set to LAN Only before D-201 Slice 10CC keeps: that
+    // preset let no webhook in then.
     const drifted = buildExposurePageModel({
       state: buildState({
-        resolution: resolution({ webhooks: { lan: true, public: false } }),
+        resolution: resolution({ webhooks: { lan: false, public: false } }),
       }),
       has_ddns: true,
     });
@@ -461,7 +463,7 @@ describe('D-148 W3.8 — projection helpers', () => {
       path: 'webhooks',
       cell: 'public',
     });
-    expect(next.webhooks).toEqual({ lan: false, public: true });
+    expect(next.webhooks).toEqual({ lan: true, public: true });
     expect(next.ws).toEqual({ lan: true, public: false });
   });
 

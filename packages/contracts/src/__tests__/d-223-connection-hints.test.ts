@@ -175,7 +175,7 @@ describe('D-223 — a hint is a value on a visible field', () => {
 describe("auth.type — the key § 7 promised and the allow-list omitted", () => {
   it('admits every real auth type the api form offers', () => {
     for (const t of CONNECTION_AUTH_TYPES) {
-      if (t === 'none') continue;
+      if (t === 'none' || t === 'env') continue;
       expect(canApplyConnectionSetupGuideSuggestion('auth.type', t), t).toBe(true);
     }
   });
@@ -187,6 +187,10 @@ describe("auth.type — the key § 7 promised and the allow-list omitted", () =>
     for (const bogus of ['oauth2', 'OAuth2_Refresh', 'bearer-token', 'https://x.example']) {
       expect(canApplyConnectionSetupGuideSuggestion('auth.type', bogus), bogus).toBe(false);
     }
+  });
+
+  it("⛔ refuses 'env', which only a local program can use (D-418)", () => {
+    expect(canApplyConnectionSetupGuideSuggestion('auth.type', 'env')).toBe(false);
   });
 
   it("⛔ refuses 'none' — the api form's own AUTH_TYPES filters it out", () => {

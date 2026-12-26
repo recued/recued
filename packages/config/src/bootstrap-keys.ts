@@ -2,7 +2,8 @@
  *  that were removed.
  *
  *  Live: `bind_port`, the port the server listens on, and `webhooks_enabled`, the
- *  inbound-webhook switch (see `types.ts`).
+ *  switch for webhooks from the internet (see `types.ts`; one from the owner's own
+ *  network needs only LAN ticked for `/webhooks`, D-201 Slice 10CC).
  *
  *  🔁 RENAMED 2026-10-10: `webhook_port` → `webhooks_enabled`. It was always an
  *  on/off switch wearing a port's name: 0 was off, any other number on, and no

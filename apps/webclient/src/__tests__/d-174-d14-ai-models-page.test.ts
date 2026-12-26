@@ -444,6 +444,130 @@ const mountFixture = (overrides: Partial<Parameters<typeof mountAiModelsPage>[0]
   return { host, mount, opts, subscriptions };
 };
 
+describe('AI / Models account sign-in', () => {
+  it('asks for a billing project or customer profile before opening the selected OAuth flow', async () => {
+    const start = vi.fn();
+    const open = vi.fn(() => ({ close: vi.fn() }));
+    const { host, mount, opts } = mountFixture({
+      initialTab: 'providers',
+      document: { ...makeFakeDocument(), defaultView: { open } } as unknown as Document,
+      runGetLLMConfig: async () => ({ config: {}, supports: { ai_accounts: true } }),
+      aiAccountsCaller: async args => {
+        if (args.action === 'start') { start(args); return {}; }
+        return { providers: [{ provider: 'gemini' }, { provider: 'claude', profiles: ['uprof_one', 'uprof_two'] },
+          { provider: 'chutes', unavailable: 'Register on server' }], accounts: [] };
+      },
+    });
+    await mount.whenLoaded();
+    const click = async (text: string) => {
+      const button = findByTagText(host, 'button', text);
+      for (const fn of button!.listeners.get('click') ?? []) fn({});
+      await flush();
+    };
+    const auth = 'Slot 1: fast authentication';
+    changeSelect(host, 'aria-label', auth, 'gemini');
+    await click('Connect Gemini API');
+    expect(open).not.toHaveBeenCalled();
+    typeByAttrValue(host, 'aria-label', 'Google Cloud project ID for sign-in', 'demo-project');
+    await click('Connect Gemini API');
+    expect(start).toHaveBeenLastCalledWith({ action: 'start', provider: 'gemini', project_id: 'demo-project' });
+    changeSelect(host, 'aria-label', auth, 'claude');
+    await click('Link your Claude organization');
+    expect(open).toHaveBeenCalledTimes(1);
+    changeSelect(host, 'aria-label', 'Claude customer profile', 'uprof_two');
+    await click('Link your Claude organization');
+    expect(start).toHaveBeenLastCalledWith({ action: 'start', provider: 'claude', profile_id: 'uprof_two' });
+    changeSelect(host, 'aria-label', auth, 'chutes');
+    expect(findByTagText(host, 'button', 'Connect Chutes')).toBeNull();
+    expect(opts.runSetLLMSlot).not.toHaveBeenCalled();
+    mount.dispose();
+  });
+
+  it('restores the saved provider by endpoint and cancels a device sign-in without touching the previous slot', async () => {
+    const cancel = vi.fn();
+    let finishList!: () => void;
+    const list = new Promise<void>(resolve => { finishList = resolve; });
+    const listing = vi.fn(() => list);
+    const { host, mount, opts } = mountFixture({
+      initialTab: 'providers',
+      runGetLLMConfig: async () => ({ config: { slot_1: { provider: 'openai-compatible', model: 'small',
+        base_url: 'https://api.poe.com/v1', ai_connection_id: 'poe-a', has_key: false } }, supports: { ai_accounts: true } }),
+      aiAccountsCaller: async args => {
+        if (args.action === 'list') await listing();
+        if (args.action === 'start') return { attempt: 'attempt', user_code: 'ABC-123', poll_after_ms: 5000,
+          authorize_url: 'https://huggingface.co/device' };
+        if (args.action === 'cancel') { cancel(args); return {}; }
+        return { providers: [{ provider: 'poe' }, { provider: 'huggingface' }],
+          accounts: [{ id: 'poe-a', label: 'Poe', provider: 'poe', uses: ['slot_1'], status: 'connected' }] };
+      },
+    });
+    await flush();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(mount.hasInFlightWork()).toBe(false);
+    finishList();
+    await mount.whenLoaded();
+    const auth = 'Slot 1: fast authentication';
+    expect(findByAttrValue(host, 'aria-label', auth)?.value).toBe('poe');
+    changeSelect(host, 'aria-label', auth, 'huggingface');
+    const click = async (text: string) => {
+      const button = findByTagText(host, 'button', text);
+      expect(button?.disabled).toBe(false);
+      for (const fn of button!.listeners.get('click') ?? []) fn({});
+      await flush();
+    };
+    await click('Connect Hugging Face');
+    expect(mount.hasInFlightWork()).toBe(true);
+    expect(findByTagText(host, 'code', 'ABC-123')).not.toBeNull();
+    await click('Cancel sign-in');
+    expect(mount.hasInFlightWork()).toBe(false);
+    expect(cancel).toHaveBeenCalledWith({ action: 'cancel', attempt: 'attempt' });
+    expect(findByTagText(host, 'code', 'ABC-123')).toBeNull();
+    changeSelect(host, 'aria-label', auth, 'poe');
+    expect(findByAttrValue(host, 'aria-label', 'Slot 1: fast account')?.value).toBe('poe-a');
+    expect(findByAttrValue(host, 'aria-label', 'Slot 1: fast model')?.value).toBe('small');
+    expect(opts.runSetLLMSlot).not.toHaveBeenCalled();
+    mount.dispose();
+  });
+
+  it('probes the selected account before saving, preserves separate slot choices, and clears the reference on a key save', async () => {
+    const probe = vi.fn(async () => ({ ok: true, diagnosis: 'ok' as const, detail: 'ok', elapsed_ms: 5 }));
+    const { host, mount, opts } = mountFixture({
+      initialTab: 'providers',
+      runGetLLMConfig: async () => ({ config: {}, supports: { ai_accounts: true, slot_provider_name: true } }),
+      aiAccountsCaller: async args => {
+        if (args.action === 'models') return { models: [{ id: 'small', name: 'Small' }, { id: 'large', name: 'Large' }] };
+        return { accounts: [{ id: 'saved', label: 'Personal', provider: 'chatgpt', uses: [], status: 'connected' }] };
+      },
+      runProbeLlmSource: probe,
+    });
+    await mount.whenLoaded();
+    const click = async (text: string) => {
+      const button = findByTagText(host, 'button', text);
+      expect(button?.disabled).toBe(false);
+      for (const fn of button!.listeners.get('click') ?? []) fn({});
+      await flush();
+    };
+    changeSelect(host, 'aria-label', 'Slot 1: fast authentication', 'chatgpt');
+    changeSelect(host, 'aria-label', 'Slot 1: fast account', 'saved');
+    await flush();
+    changeSelect(host, 'aria-label', 'Slot 1: fast thinking', 'off');
+    await click('Test connection');
+    expect(probe).toHaveBeenCalledWith({ target: { kind: 'slot', slot_key: 'slot_1' },
+      draft: { model: 'small', provider: 'openai', thinking: 'off', ai_connection_id: 'saved' } });
+    expect(opts.runSetLLMSlot).not.toHaveBeenCalled();
+    await click('Save slot');
+    await mount.saveByokSlot('slot_2', { provider: 'openai', model: 'large', ai_connection_id: 'saved', thinking: 'on' });
+    expect(mount.getState().llmConfig).toMatchObject({
+      slot_1: { model: 'small', ai_connection_id: 'saved', thinking: 'off', has_key: false },
+      slot_2: { model: 'large', ai_connection_id: 'saved', thinking: 'on', has_key: false },
+    });
+    await mount.saveByokSlot('slot_1', { provider: 'openai', model: 'small', api_key: 'typed' });
+    expect(mount.getState().llmConfig?.slot_1).not.toHaveProperty('ai_connection_id');
+    expect(mount.getState().llmConfig?.slot_2).toHaveProperty('ai_connection_id', 'saved');
+    mount.dispose();
+  });
+});
+
 describe('D-174 D14 — AI / Models initial load', () => {
   it('keeps internal tabs and model choices large enough for frequent touch use', () => {
     expect(AI_MODELS_PAGE_STYLES).toMatch(
@@ -591,6 +715,54 @@ describe('Each AI card says how its last call ended', () => {
       ],
       server_tokens_today: 120,
     }));
+
+  it('reads the new UTC day while open and stops refreshing when Settings closes', async () => {
+    const before = await usageWith({})();
+    const usage = vi.fn().mockResolvedValueOnce(before).mockResolvedValue({
+      ...before, day: '2023-11-15', server_tokens_today: 0,
+      sources: before.sources.map(row => ({ ...row, tokens_today: 0 })),
+    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2023-11-14T23:59:59Z'));
+      const { host, mount } = mountFixture({
+        document: { ...makeFakeDocument(), defaultView: { setTimeout, clearTimeout } } as unknown as Document,
+        initialTab: 'providers', runGetLLMUsage: usage, now: () => Date.now(),
+      });
+      await mount.whenLoaded();
+      expect(hasText(host, '120 tokens today')).toBe(true);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(usage).toHaveBeenCalledTimes(2);
+      expect(hasText(host, '120 tokens today')).toBe(false);
+      expect(hasText(host, '0 tokens today')).toBe(true);
+      mount.dispose();
+      await vi.advanceTimersByTimeAsync(86_400_000);
+      expect(usage).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the saved token limit when an older usage read arrives and distinguishes no cap from a spent cap', async () => {
+    const before = await usageWith({})();
+    const after: ServerLlmUsageResponse = { ...before, sources: [
+      { ...before.sources[0]!, limit: 100, limit_unit: 'tokens', over_limit: true },
+      { ...before.sources[1]!, limit: 50, limit_unit: 'tokens' },
+    ] };
+    let release!: () => void;
+    const late = new Promise<ServerLlmUsageResponse>(resolve => { release = () => resolve(before); });
+    const usage = vi.fn().mockResolvedValueOnce(before).mockReturnValueOnce(late).mockResolvedValue(after);
+    const { host, mount } = mountFixture({ initialTab: 'providers', runGetLLMUsage: usage, now: () => NOW });
+    await mount.whenLoaded();
+    expect(hasText(host, 'No daily token limit')).toBe(true);
+    const refresh = findByTagText(host, 'button', 'Refresh')!;
+    for (const fn of refresh.listeners.get('click') ?? []) fn({});
+    await mount.saveByokSlot('slot_1', { provider: 'openai-compatible', model: 'local-model', daily_budget_tokens: 100 });
+    await vi.waitFor(() => expect(hasText(host, 'Daily limit reached')).toBe(true));
+    release(); await late;
+    expect(hasText(host, '120 of 100 tokens today')).toBe(true);
+    expect(hasText(host, '50 left')).toBe(true);
+    expect(hasText(host, 'No daily token limit')).toBe(false);
+    mount.dispose();
+  });
 
   it('on a slot card and a free-pool row, in the owner\'s words, with when', async () => {
     const { host, mount } = mountFixture({
@@ -2152,6 +2324,25 @@ describe('D-174 D14 — AI / Models write-through controls', () => {
       AI_MODELS_BUDGET_INPUT_ATTR,
       'llm.budget',
     )?.value).toBe('1234');
+    mount.dispose();
+  });
+
+  it('no daily limit shows as an empty box that says so, and an emptied one saves no limit', async () => {
+    const box = (host: ReturnType<typeof makeFakeElement>) => findByAttrValue(host, AI_MODELS_BUDGET_INPUT_ATTR, 'llm.budget')!;
+    const none = mountFixture({ runGetConfigSchema: vi.fn(async () => ({ schema: schema(0) })) });
+    await none.mount.whenLoaded();
+    expect(box(none.host).value).toBe('');
+    expect(box(none.host).placeholder).toBe('Leave empty for no limit');
+    none.mount.dispose();
+
+    const { host, mount, opts } = mountFixture();
+    await mount.whenLoaded();
+    expect(box(host).value).toBe('5000');
+    box(host).value = '';
+    for (const listener of box(host).listeners.get('input') ?? []) listener({});
+    clickByAttrValue(host, AI_MODELS_BUDGET_SAVE_ATTR, 'llm.budget');
+    await flush();
+    expect(opts.runSetConfigField).toHaveBeenLastCalledWith({ key: 'llm.budget', value: 0 });
     mount.dispose();
   });
 

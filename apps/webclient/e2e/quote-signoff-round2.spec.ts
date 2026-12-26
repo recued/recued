@@ -3,7 +3,7 @@ import { renderApprovalLinkHtml, renderApprovalLinkErrorHtml } from '../../../ba
 import { lookupReceptionStaticAsset } from '../../../backend/server/src/ports/reception/static-assets.js';
 import { installCustomerWorkFixture } from './fixtures/customer-work.js';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import { openSignoffRequestDetails } from './helpers/signoff-request.js';
+import { openSignoffRequestDetails, selectSignoffView } from './helpers/signoff-request.js';
 import type {} from './harness/quote-signoff-harness.js';
 const BASE = `${HARNESS_ORIGIN}/quote-signoff-harness.html`;
 const APP = `${HARNESS_ORIGIN}/full-app-harness.html`;
@@ -45,6 +45,7 @@ const publishedSignoff = async (page: Page) => {
   await expect(page.getByLabel('Customer sign-off link',{exact:true})).not.toHaveValue('');
 };
 const openCompletion = async (page: Page, text = 'Delivered the saved drawings.') => {
+  await selectSignoffView(page, 'Quote requests');
   await openSignoffRequestDetails(page.locator('[data-signoff-history] article').first());
   await page.getByRole('button',{name:'Request completion',exact:true}).click();
   await page.getByLabel('Delivered work shown to the customer').fill(text);
@@ -107,6 +108,7 @@ test('keeps a closed completion draft, returns focus, resumes it, and discards o
   await page.getByLabel('Completion link life (days)').fill('12');
   await page.getByRole('button',{name:'Close completion editor',exact:true}).click();
   await expect(page.getByRole('button',{name:'Request completion',exact:true})).toBeFocused();
+  await selectSignoffView(page, 'Completion requests');
   await expect(page.getByRole('button',{name:'Resume completion draft',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Resume completion draft',exact:true}).click();
   await expect(page.getByLabel('Delivered work shown to the customer')).toHaveValue('Keep these delivered terms.');
@@ -118,7 +120,7 @@ test('keeps a closed completion draft, returns focus, resumes it, and discards o
 });
 test('keeps completion terms and focus through polling and restores the manual refresh control',async ({page}) => {
   await page.clock.install(); await publishedCompletion(page);
-  const history=page.locator('[data-completion-history]'); const summary=history.getByText('Completion offered to the customer',{exact:true});
+  const history=page.locator('[data-completion-history]'); const summary=history.locator('[data-completion-disclosure="terms"] > summary');
   await summary.click(); await summary.focus();
   const count=await page.evaluate(()=>window.__quoteSignoff.calls.filter(call=>call.method==='reception.signoff.completion.list').length);
   await page.clock.fastForward(20_100);
@@ -132,6 +134,7 @@ test('protects hidden completion drafts when leaving the workspace',async ({page
   await page.getByRole('button',{name:'Close completion editor',exact:true}).click();
   const dialog=page.waitForEvent('dialog'); const click=page.getByRole('link',{name:'Jobs',exact:true}).click();
   await (await dialog).dismiss(); await click;
+  await selectSignoffView(page, 'Completion requests');
   await page.getByRole('button',{name:'Resume completion draft',exact:true}).click();
   await expect(page.getByLabel('Delivered work shown to the customer')).toHaveValue('Unsaved delivery kept after close.');
 });
@@ -141,11 +144,14 @@ test('restores request search, status, page, disclosures, focus and scroll after
   await page.getByRole('button',{name:'Search',exact:true}).click(); await page.getByLabel('Request status').selectOption('released');
   await page.getByRole('button',{name:'Older requests',exact:true}).click(); await expect(page.getByText(/^Page 2 ·/)).toBeVisible();
   const card=page.locator('[data-signoff-history] article').first(); const id=await card.getAttribute('data-signoff-id');
+  await expect(card.getByRole('heading')).toBeFocused();
+  await expect(card.getByRole('heading')).toBeInViewport({ ratio: 1 });
   await openSignoffRequestDetails(card); await card.getByText('Offered scope',{exact:true}).click();
   const open=card.getByRole('link',{name:'Open job',exact:true}); await open.scrollIntoViewIfNeeded();
   const pane=page.locator('[data-recued-webclient-content]'); const scroll=await pane.evaluate(node=>node.scrollTop);
   const count=await page.locator('[data-signoff-history] article').count();
   await open.click(); await expect(page.locator('[data-job-detail]')).toBeVisible(); await page.goBack();
+  await expect(page.getByRole('tab', { name: 'Quote requests' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('Find customer, quote or invoice')).toHaveValue('Drawings'); await expect(page.getByLabel('Request status')).toHaveValue('released');
   await expect(page.getByText(/^Page 2 ·/)).toBeVisible(); await expect(page.locator('[data-signoff-history] article')).toHaveCount(count);
   const returned=page.locator(`[data-signoff-id="${id}"]`);
@@ -199,6 +205,7 @@ test('resumes saved added work from its server parent without preparing again',a
 test('resumes saved completion after local fields are discarded and publishes its saved id',async ({page}) => {
   await page.goto(BASE+'?completion'); await openCompletion(page,'Delivery saved on the server.');
   await page.getByRole('button',{name:'Prepare completion preview',exact:true}).click(); await page.getByRole('button',{name:'Discard completion draft',exact:true}).click();
+  await selectSignoffView(page, 'Completion requests');
   await page.getByRole('button',{name:'Resume completion preview',exact:true}).click(); await expect(page.getByLabel('Delivered work shown to the customer')).toHaveValue('Delivery saved on the server.');
   await page.getByRole('button',{name:'Publish completion link',exact:true}).click();
   const calls=await page.evaluate(()=>window.__quoteSignoff.calls);

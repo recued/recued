@@ -6,6 +6,14 @@ import {
   type CallerPreapprovalPanelCallers,
   type CallerPreapprovalPanelMount,
 } from './caller-preapproval-panel.js';
+import {
+  APPROVAL_AHEAD_STYLES,
+  mountApprovalAheadBar,
+  type ApprovalAheadBarMount,
+  type ApprovalAheadCallers,
+} from './approval-ahead-bar.js';
+import { APP_CALLS_STYLES, mountAppCallsBlock, type AppCallsBlockMount, type AppCallsCaller } from './app-calls-block.js';
+import { mountSignInMailLine, SIGN_IN_MAIL_STYLES, type SignInMailCallers, type SignInMailLineMount } from './sign-in-mail-line.js';
 import type {
   AiAutomationLearnedEnd, AiAutomationLearnedEndRequest, AiAutomationLearnedList, AiAutomationLearnedRequest, Conn,
   ServerRpcRegistry,
@@ -47,6 +55,7 @@ import {
 } from '@recued/contracts';
 import { mountStandingTasksPanel, type StandingTasksOptions } from './standing-tasks-panel.js';
 import {
+  counted,
   formatClientDateTime,
   USAGE_CAP_PERIOD_OPTION_LABEL,
   USAGE_CAP_PERIOD_REMAINING_SUFFIX,
@@ -293,7 +302,9 @@ const pendingListFocusByDocument = new WeakMap<Document, string>();
 const TOKEN_PLACEHOLDER = '<this contract\'s key>';
 
 export interface McpClientSnippet {
-  readonly id: 'claude' | 'claude-code' | 'cursor' | 'cline' | 'codex' | 'codex-plugin' | 'openclaw' | 'custom';
+  readonly id:
+    | 'claude' | 'claude-code' | 'chatgpt' | 'chatgpt-http' | 'cursor' | 'cline' | 'codex' | 'codex-plugin'
+    | 'openclaw' | 'custom';
   readonly label: string;
   /** What to paste: a config file's content, or a command. */
   readonly body: string;
@@ -316,6 +327,14 @@ export const MCP_APP_KEY_SINCE = '26.10.30';
 
 /** The name Claude Desktop's config gives its `recued --mcp`, for its saved key. */
 export const CLAUDE_DESKTOP_APP_NAME = 'claude-desktop';
+
+/** The name the ChatGPT desktop app's config gives its `recued --mcp`, for its saved key. */
+export const CHATGPT_DESKTOP_APP_NAME = 'chatgpt-desktop';
+
+/** First line of a ChatGPT desktop app entry. The app writes its MCP servers to Codex's
+ *  file, and Codex reads the same one, so a second `[mcp_servers.recued]` there (the
+ *  Codex entry's, say) makes the whole file invalid for both apps. */
+const CODEX_CONFIG_FILE_LINE = '# ~/.codex/config.toml, which Codex shares: keep one recued entry';
 
 /** The Agent Plugins package for Codex and other plugin hosts (public on GitHub). */
 export const RECUED_AGENT_PLUGIN_REPO = 'recued/agent-plugin';
@@ -404,6 +423,55 @@ export const buildMcpClientSnippets = (
       label: 'Claude Code',
       body: `claude mcp add --transport http recued ${endpoint} --header "Authorization: Bearer ${TOKEN_PLACEHOLDER}"`,
     },
+    // The ChatGPT desktop app (the Codex app, renamed 2026-12) keeps its MCP servers in
+    // Codex's `config.toml` and connects from the owner's own computer, so the door
+    // needs neither OAuth nor a public address. On the server's computer it runs
+    // Recued's stdio mode, as Claude Desktop does, and the key stays with Recued (D-334).
+    // ⛔ Its form takes ONE argument per entry: `--mcp --app chatgpt-desktop` typed into
+    // one entry reached `recued` as one word, which it now refuses (`findJoinedOptions`).
+    // The command is a TOML literal string, so a Windows path's backslashes paste as is.
+    // Tested 2026-12-20: a Chat in the desktop app called `recued_actionStatus` and got
+    // Recued's own reply, this way and over HTTP below.
+    {
+      id: 'chatgpt',
+      label: "ChatGPT desktop app, on the server's computer",
+      body: [
+        CODEX_CONFIG_FILE_LINE,
+        '[mcp_servers.recued]',
+        `command = '${RECUED_PATH_PLACEHOLDER}'`,
+        `args = ["--mcp", "--app", "${CHATGPT_DESKTOP_APP_NAME}"]`,
+      ].join('\n'),
+      notes: [
+        { text: 'Or in the app: Settings, MCP servers, Add server, STDIO. Give each argument its own entry.' },
+        {
+          text: 'Then, in a terminal on the same computer, run this and paste this contract\'s key when it asks:',
+          code: `recued mcp-key set --app ${CHATGPT_DESKTOP_APP_NAME}`,
+        },
+        {
+          text: `Recued before ${MCP_APP_KEY_SINCE} has no mcp-key. There, use the ChatGPT desktop app entry below instead.`,
+        },
+      ],
+    },
+    // From any other computer: Streamable HTTP, the key in a header. ⛔ Not in the
+    // form's bearer token field, which takes an environment variable's NAME, and a
+    // desktop app sees none of the terminal's variables: a key pasted there failed as
+    // "Environment variable recued_… … is not set", and the app wrote it to its log.
+    {
+      id: 'chatgpt-http',
+      label: 'ChatGPT desktop app',
+      body: [
+        CODEX_CONFIG_FILE_LINE,
+        '[mcp_servers.recued]',
+        `url = "${endpoint}"`,
+        `http_headers = { Authorization = "Bearer ${TOKEN_PLACEHOLDER}" }`,
+      ].join('\n'),
+      notes: [
+        {
+          text: 'Or in the app: Settings, MCP servers, Add server, Streamable HTTP, with this address and an '
+            + 'Authorization header. Leave the bearer token field empty: it takes the name of a variable, not the key.',
+        },
+      ],
+    },
     { id: 'cursor', label: 'Cursor', body: remoteJsonConfig() },
     // Without `type`, Cline uses the older SSE transport.
     { id: 'cline', label: 'Cline', body: remoteJsonConfig({ type: 'streamableHttp' }) },
@@ -415,6 +483,12 @@ export const buildMcpClientSnippets = (
         `url = "${endpoint}"`,
         'bearer_token_env_var = "RECUED_MCP_TOKEN"',
       ].join('\n'),
+      notes: [
+        {
+          text: 'The ChatGPT desktop app reads this file too, but not your terminal\'s variables. '
+            + 'For the app, use a ChatGPT desktop app entry above instead.',
+        },
+      ],
     },
     // On the server's computer Codex can load Recued as a plugin instead. A
     // plugin carries no key and Codex passes none to a plugin's server, so the
@@ -1470,6 +1544,9 @@ export const CONTRACTS_ROUTE_STYLES = [
   WRITE_RULES_PANEL_STYLES,
   // D-402 slice F4d — the recipes your chats and AI apps run without asking.
   CALLER_PREAPPROVAL_PANEL_STYLES,
+  APPROVAL_AHEAD_STYLES,
+  SIGN_IN_MAIL_STYLES,
+  APP_CALLS_STYLES,
   CHAIN_RULES_PANEL_STYLES,
   // D-410 slice 7, part 3 — what the owner's AI automations have learned.
   AI_AUTOMATION_LEARNED_STYLES,
@@ -1561,6 +1638,12 @@ export interface BootstrapContractsRouteOptions {
   /** D-402 slice F4d (§7.9) — what your chats and AI apps run without asking, and ending it: listed on
    *  the list page, and on an AI app's page for that app. */
   callerPreapprovals?: CallerPreapprovalPanelCallers;
+  /** D-420 §10 — "Always" for the recipes turned on for a contract, before anyone has run them: asked in its Recipes tab. */
+  approvalAhead?: ApprovalAheadCallers;
+  /** D-423 — what an app's contract says about emails that bring sign-in codes and password links. */
+  signInMail?: SignInMailCallers;
+  /** What an app did lately under its contract, its lookups too (`collection.contract.calls`). */
+  appCalls?: AppCallsCaller;
   /** D-177 rule 5 — the scoped-grant proposal surface (same all-three gate). */
   scopedSuggestionsListCaller?: ScopedSuggestionsListCaller;
   scopedSuggestionsAcceptCaller?: ScopedSuggestionsAcceptCaller;
@@ -1851,7 +1934,7 @@ interface TabSpec {
 // A derived anonymous door has no inbound token — its "connection" is the
 // public form / vendor endpoint it was minted for — so the Connect tab (MCP
 // link + one-time access code) would be meaningless and misleading on it.
-// Its Ops/Entities tabs ARE the grantable-rows surface (D-207 §5.2).
+// Its Ops/Records tabs ARE the grantable-rows surface (D-207 §5.2).
 /** An AI app's contract: not your own chat's, not a customer template, not a derived door. */
 const isAppContractRow = (row: ContractRowVM): boolean =>
   !(row.is_self || isCustomerTemplateRow(row) || anonymousDoorType(row) !== null);
@@ -1859,8 +1942,8 @@ const isAppContractRow = (row: ContractRowVM): boolean =>
 const tabsFor = (row: ContractRowVM): ReadonlyArray<TabSpec> =>
   !isAppContractRow(row)
     ? [
-        { id: 'ops', label: 'Ops' },
-        { id: 'entities', label: 'Entities' },
+        { id: 'ops', label: 'Actions' },
+        { id: 'entities', label: 'Records' },
         // ⛔ D-247 — RECIPES IS OWNER-ONLY, and that is not a UI preference. The
         // `recipe.*` axis is owner-scoped: a DOOR's recipe authority is its
         // INBOUND TOKEN (`inboundTokenAuthorize` → `allowed_tools`, D-232
@@ -1873,8 +1956,8 @@ const tabsFor = (row: ContractRowVM): ReadonlyArray<TabSpec> =>
       ]
     : [
         { id: 'connect', label: 'Connect' },
-        { id: 'ops', label: 'Ops' },
-        { id: 'entities', label: 'Entities' },
+        { id: 'ops', label: 'Actions' },
+        { id: 'entities', label: 'Records' },
         // D-327 — an agreement that is its key's whole authority answers its
         // key's recipe access from these rows (its key's tool list is read from
         // the agreement), so the switches here are read. An older agreement's
@@ -1891,7 +1974,7 @@ const tabPlaceholder = (id: string): string => {
     case 'entities':
       return 'Which of your things it may read.';
     case 'recipes':
-      return 'Which Recipes the AI can find and run. Anything that changes things still asks you.';
+      return 'Which Recipes the AI can find and run. One that changes something asks you first.';
     default:
       return '';
   }
@@ -2115,6 +2198,9 @@ export const bootstrapContractsRoute = (
   let aiLearnedPanel: AiAutomationLearnedPanel | null = null;
   let callerPreapprovalPanel: CallerPreapprovalPanelMount | null = null;
   let appPreapprovalPanel: CallerPreapprovalPanelMount | null = null;
+  let approvalAheadBar: ApprovalAheadBarMount | null = null;
+  let signInMailLine: SignInMailLineMount | null = null;
+  let appCallsBlock: AppCallsBlockMount | null = null;
   let connectPanel: ContractKeyPanelMount | null = null;
   let rulesPanel: PermissionsPanelMount | null = null;
   let detailGrantPanel: ContractGrantsPanelMount | null = null;
@@ -2146,6 +2232,8 @@ export const bootstrapContractsRoute = (
     || aiLearnedPanel?.hasInFlightWork() === true
     || callerPreapprovalPanel?.pending() === true
     || appPreapprovalPanel?.pending() === true
+    || approvalAheadBar?.pending() === true
+    || signInMailLine?.pending() === true
     || connectPanel?.hasInFlightWork() === true
     || rulesPanel?.hasInFlightWork() === true
     || detailGrantPanel?.hasInFlightWork() === true;
@@ -2169,6 +2257,9 @@ export const bootstrapContractsRoute = (
     aiLearnedPanel?.dispose(); aiLearnedPanel = null;
     callerPreapprovalPanel?.dispose(); callerPreapprovalPanel = null;
     appPreapprovalPanel?.dispose(); appPreapprovalPanel = null;
+    approvalAheadBar?.dispose(); approvalAheadBar = null;
+    signInMailLine?.dispose(); signInMailLine = null;
+    appCallsBlock?.dispose(); appCallsBlock = null;
     if (connectPanel !== null) {
       connectPanel.dispose();
       connectPanel = null;
@@ -2416,7 +2507,7 @@ export const bootstrapContractsRoute = (
       'contracts-section-copy',
       'A rule applies to every contract at once, and to you when you choose "You". Use one '
         + 'to stop something everywhere, or to always be asked first. To change what one '
-        + 'contract may do, open it and use Ops, Entities and Recipes.',
+        + 'contract may do, open it and use Actions, Records and Recipes.',
     ));
     const host = doc.createElement('div');
     section.appendChild(host);
@@ -2812,7 +2903,7 @@ export const bootstrapContractsRoute = (
     if (selected.is_self) {
       appendFact('Source', 'Your Recued account');
     } else if (customerTemplate) {
-      appendFact('When access is issued', 'Recued copies this template’s Ops and Entities permissions into the customer’s contract.');
+      appendFact('When access is issued', 'Recued copies this template’s Actions and Records permissions into the customer’s contract.');
     } else if (derived !== null) {
       const reception = derived === 'reception';
       const manage = makeEl(doc, 'a', 'contracts-link', reception ? 'Reception endpoints' : 'Connections → Webhooks');
@@ -3005,7 +3096,7 @@ export const bootstrapContractsRoute = (
     const appendPager = (
       host: HTMLElement,
       emptyStatus: string,
-      itemSuffix = '',
+      whose = '',
     ): void => {
       const pager = makeEl(doc, 'div');
       pager.setAttribute(CONTRACTS_ROUTE_PAGER_ATTR, '');
@@ -3015,12 +3106,10 @@ export const bootstrapContractsRoute = (
       const pageEnd = pageStart + rows.length;
       const hasPageNavigation = previousListCursors.length > 0
         || nextListCursor !== null;
+      const total = Math.max(totalContractsOnTab, pageEnd);
       status.textContent = rows.length === 0
         ? `${emptyStatus}${hasPageNavigation ? ' on this page' : ''}`
-        : `Showing ${pageStart + 1}–${pageEnd} of ${Math.max(
-            totalContractsOnTab,
-            pageEnd,
-          )}${itemSuffix}`;
+        : `Showing ${pageStart + 1}–${pageEnd} of ${whose === '' ? total : counted(total, `contract${whose}`, `contracts${whose}`)}`;
       pager.appendChild(status);
 
       const previousOwnsLoad = listPageBusy && pendingPageFocus === 'previous';
@@ -3113,7 +3202,7 @@ export const bootstrapContractsRoute = (
 
     const listHost = showPreviewPane ? makeEl(doc, 'div', 'contracts-roster') : panel;
     if (isBuiltIn) {
-      appendPager(listHost, 'No contracts you look after', ' contracts you look after');
+      appendPager(listHost, 'No contracts you look after', ' you look after');
     } else {
       appendPager(
         listHost,
@@ -3500,6 +3589,7 @@ export const bootstrapContractsRoute = (
         const revoked = await revoke({ contract_id: currentRow.contract_id });
         if (disposed) return;
         currentRow = { ...currentRow, lifecycle_state: revoked.lifecycle_state };
+        void approvalAheadBar?.refresh();
       } catch (err) {
         if (disposed) return;
         headError = `Recued could not turn it off: ${errMessage(err)}`;
@@ -3827,7 +3917,10 @@ export const bootstrapContractsRoute = (
       const activityLink = doc.createElement('a');
       activityLink.className = 'contracts-link';
       activityLink.setAttribute(CONTRACTS_ROUTE_ACTIVITY_LINK_ATTR, '');
-      activityLink.setAttribute('href', serializeShellRoute('logs'));
+      // What this one started, as a recipe's page opens Logs on its runs. The owner's own page opens all of them.
+      activityLink.setAttribute('href', currentRow.contract_id === OWNER_CONTRACT_ID
+        ? serializeShellRoute('logs')
+        : serializeShellRoute('logs', 'contract', currentRow.contract_id));
       activityLink.textContent = 'Recent activity → Log';
       actionRow.appendChild(activityLink);
       // An expired or exhausted ordinary contract can still be revoked.
@@ -3858,6 +3951,20 @@ export const bootstrapContractsRoute = (
 
     detail.appendChild(head);
     const initialDetailHeading = paintHead();
+
+    // D-423 — above the switches: the owner's mail brings sign-in codes, and what this app is told of one.
+    if (opts.signInMail !== undefined && isAppContractRow(row) && row.lifecycle_state === 'active') {
+      signInMailLine = mountSignInMailLine({
+        document: doc, contractId: row.contract_id, callers: opts.signInMail,
+        ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
+      });
+      detail.appendChild(signInMailLine.root);
+    }
+    // What it did, its lookups too: also of a contract that ended, where it matters most.
+    if (opts.appCalls !== undefined && isAppContractRow(row)) {
+      appCallsBlock = mountAppCallsBlock({ document: doc, contractId: row.contract_id, read: opts.appCalls });
+      detail.appendChild(appCallsBlock.root);
+    }
 
     // ── tab strip ──
     const tabs = tabsFor(row);
@@ -3964,7 +4071,7 @@ export const bootstrapContractsRoute = (
       return host;
     };
 
-    // The Ops + Entities tabs share ONE single-contract grant view — it loads
+    // The Ops + Records tabs share ONE single-contract grant view — it loads
     // the universe + this contract's grant rows once and renders both its
     // `opsRoot` (op grants) + `entitiesRoot` (collection + topic grants). Built
     // ONCE per DETAIL + kept alive across tab switches (the connect-host idiom),
@@ -4008,8 +4115,20 @@ export const bootstrapContractsRoute = (
           : {}),
         ...(previewMedia !== undefined ? { recipeFilterMedia: previewMedia } : {}),
         ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
+        // Any switch: the question names those its recipes need and find off.
+        // The line about sign-in mail too: it comes up as the switch that opens the owner's mail is turned on.
+        onGrantWritten: () => { void approvalAheadBar?.refresh(); void signInMailLine?.refresh(); },
       });
       return detailGrantPanel;
+    };
+    // D-420 §10 — under the Recipes tab's list, for a contract whose key takes its recipes from it: built once, like the
+    // grant view, so a tab switch keeps what it says.
+    const ensureApprovalAheadBar = (): ApprovalAheadBarMount | null => {
+      if (opts.approvalAhead === undefined || !isAppContractRow(row) || !isKeyAuthorityContract(row) || row.lifecycle_state !== 'active') return null;
+      return approvalAheadBar ??= mountApprovalAheadBar({
+        document: doc, contractId: row.contract_id, callers: opts.approvalAhead,
+        ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
+      });
     };
 
     const isApp = isAppContractRow(row);
@@ -4117,6 +4236,8 @@ export const bootstrapContractsRoute = (
                 ? panel.recipesRoot
                 : panel.entitiesRoot,
           );
+          const bar = id === 'recipes' ? ensureApprovalAheadBar() : null;
+          if (bar !== null) tabBody.appendChild(bar.root);
         } else {
           tabBody.appendChild(makeEl(doc, 'p', undefined, tabPlaceholder(id)));
         }
@@ -4518,6 +4639,9 @@ export const bootstrapContractsRoute = (
       aiLearnedPanel?.dispose(); aiLearnedPanel = null;
       callerPreapprovalPanel?.dispose(); callerPreapprovalPanel = null;
       appPreapprovalPanel?.dispose(); appPreapprovalPanel = null;
+      approvalAheadBar?.dispose(); approvalAheadBar = null;
+      signInMailLine?.dispose(); signInMailLine = null;
+      appCallsBlock?.dispose(); appCallsBlock = null;
       if (connectPanel !== null) {
         connectPanel.dispose();
         connectPanel = null;

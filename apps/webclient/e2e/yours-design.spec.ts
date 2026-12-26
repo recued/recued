@@ -52,7 +52,8 @@ test('A text fact preserves its exact value and returns to the filtered asset li
   const fact = route.locator('[data-yours-fact="attributes.length"]');
   await expect(fact).toBeVisible();
   expect(await fact.evaluate(node => node.firstChild?.textContent)).toBe(value);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id, patch: { attributes: { length: value } } }]);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.edit', id,
+    fact_field: { group: 'attributes', name: 'length', create: true }, patch: { attributes: { length: value } } }]);
   expect(await page.evaluate(() => window.__app.rpcCallCount('binding.save'))).toBe(0);
   await route.getByRole('link', { name: 'Back to assets', exact: true }).click();
   await expect(page).toHaveURL(/#yours\/assets\/filter\/missing_facts\/search\/Workshop\/page\/2$/u);
@@ -61,7 +62,7 @@ test('A text fact preserves its exact value and returns to the filtered asset li
   await expect(route.locator(`[data-yours-asset="${id}"]`).getByRole('button')).toBeFocused();
 });
 
-test('A failed fact save retains the draft and retries only that fact', async ({ page }) => {
+test('An uncertain fact save checks the original request before allowing a new save', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_fail_once=1#yours/asset/passport`);
   const route = page.locator('[data-recued-yours]');
   await route.getByRole('button', { name: 'Add fact', exact: true }).click();
@@ -70,14 +71,61 @@ test('A failed fact save retains the draft and retries only that fact', async ({
   await form.getByLabel('Value', { exact: true }).fill('25 meters');
   const save = form.getByRole('button', { name: 'Save fact', exact: true });
   await save.focus(); await page.keyboard.press('Enter');
-  await expect(route.getByRole('alert')).toContainText('unavailable');
-  await expect(form.getByLabel('Value', { exact: true })).toHaveValue('25 meters');
-  await expect(save).toBeFocused();
-  await page.keyboard.press('Enter');
+  const check = form.getByRole('button', { name: 'Check save', exact: true });
+  await expect(check).toBeVisible();
+  const value = form.getByLabel('Value', { exact: true });
+  await expect(value).toHaveValue('25 meters');
+  await expect(value).not.toBeEditable();
+  await check.focus(); await page.keyboard.press('Enter');
+  await expect(value).toBeEditable();
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
+  await save.click();
   await expect(form).toHaveCount(0);
   await expect(route.locator('[data-yours-fact="attributes.length"]')).toContainText('25 meters');
   const writes = await page.evaluate(() => window.__assetFactWrites);
-  expect(writes).toHaveLength(2); expect(writes[1]).toEqual(writes[0]);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toMatchObject({ action: 'asset.edit', patch: { attributes: { length: '25 meters' } } });
+  const ids = writes.map(write => write.action === 'asset.edit' ? write.request_id : undefined);
+  expect(ids[1]).not.toBe(ids[0]);
+});
+
+test('A changed fact keeps both values in view and needs a new decision before saving', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_provenance=1&yours_concurrent_fact=1#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByLabel('More actions for cover', { exact: true }).click();
+  await route.getByRole('button', { name: 'Edit fact', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  const value = form.getByLabel('Value', { exact: true });
+  const save = form.getByRole('button', { name: 'Save fact', exact: true });
+  await value.fill('Green');
+  await save.click();
+  await expect(form).toContainText('Red');
+  await expect(value).toHaveValue('Green');
+  await expect(save).toBeDisabled();
+  await form.getByRole('button', { name: 'Review my draft' }).click();
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+  await save.click();
+  await expect(route.locator('[data-yours-fact="attributes.cover"]')).toContainText('Green');
+});
+
+test('Adding a serial number takes the draft to the identifying field and waits for a separate save', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=relations#yours/asset/boiler-current`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Add fact', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Value', { exact: true }).fill('CUR002');
+  await form.getByLabel('Fact name', { exact: true }).fill('Serial number');
+  await expect(form.getByRole('button', { name: 'Save fact', exact: true })).toBeDisabled();
+  await form.getByRole('button', { name: 'Edit serial number' }).click();
+  await expect(form.getByLabel('Value', { exact: true })).toHaveValue('CUR002');
+  await expect(form).toContainText('CUR001');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+  await form.getByRole('button', { name: 'Save serial number' }).click();
+  await expect(route.locator('[data-yours-field="serial_number"]')).toBeFocused();
+  await expect(route.locator('[data-yours-fact="serial_number"]')).toContainText('CUR002');
+  await expect(route.locator('[data-yours-fact="attributes.serial_number"]')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.edit',
+    fact_field: { group: 'identity', name: 'serial_number', create: false }, patch: { serial_number: 'CUR002' } }]);
 });
 
 for (const crlf of [false, true]) test(`Saving an unchanged ${crlf ? 'CRLF' : 'plain'} text fact preserves its source without a read or write roundtrip`, async ({ page }) => {

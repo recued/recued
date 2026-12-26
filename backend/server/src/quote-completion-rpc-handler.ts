@@ -120,6 +120,7 @@ export const handleCompletionList = (deps: ReceptionRpcDeps, input: QuoteComplet
     const anchor = entry.endpoint_id ? await deps.auditLog.get(`reception-quote-completion-${entry.endpoint_id}`) : null;
     entry.review = anchor === null ? 'not_queued' : anchor.commit_status === 'awaiting_approval' ? 'waiting'
       : anchor.commit_status === 'running' || anchor.commit_status === 'pending' ? 'running' : 'closed';
+    if (anchor !== null) entry.review_run_id = anchor.run_id;
   }
   // Only an awaiting-approval run needs an owner decision. Other responses
   // remain visible in All requests while they queue, run or finish.

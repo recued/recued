@@ -489,6 +489,7 @@ describe('D-337 follow-up 33 — a turn that produced no answer says why', () =>
       ['model_unavailable', undefined, 503, 'llm_gateway_model_unavailable', undefined, 'The AI model this service uses is not available from its provider.'],
       // The owner's thinking setting fixes it, not a wait.
       ['output_limit', undefined, 502, 'llm_gateway_model_output_limit', undefined, 'The AI model used its whole output allowance before it answered.'],
+      ['model_refused', undefined, 502, 'llm_gateway_model_refused', undefined, 'The AI model declined this request.'],
       // A turn that recorded no cause reads as before.
       [undefined, undefined, 502, 'llm_gateway_provider_failed', undefined, 'llm_gateway shared chat turn did not produce a valid AI output'],
     ];

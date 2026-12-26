@@ -1,7 +1,7 @@
 import { mountTimezonePicker, TIMEZONE_PICKER_STYLES, type TimezonePicker } from '../timezone-picker.js';
 import type { ChatTurnAcceptance, PromptSchedule, PromptScheduleInput, PromptScheduleRunOutcome,
   PromptScheduleRunRequest, PromptScheduleTarget, PromptScheduleUpdate, PromptScheduleTiming, PromptSchedulePreview } from '@recued/contracts';
-import { isChatModelSourceId, SCHEDULE_REPEAT_CHOICES, zonedWallClockToEpochMs, type ChatModelSourceId } from '@recued/contracts';
+import { isPromptScheduleModel, zonedWallClockToEpochMs, type PromptScheduleModel } from '@recued/contracts';
 import { stampZone, renderActionLabel, type IconName } from '@recued/ui-shared';
 import { reminderWallClockValue } from '../data/reminders-surface.js';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
@@ -11,8 +11,10 @@ import { calendarFollowUpIssueText, calendarFollowUpPromptStatus, calendarFollow
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeChatAnswerAddress, serializeChatPlanAddress, serializeChatSessionAddress } from '../shell/route.js';
+import { modelFailureText, modelRecovery, mountScheduleModelInfo, SCHEDULE_MODEL_CHOICES, SCHEDULE_MODEL_LABELS } from './prompt-schedule-models.js';
 import { mountPromptSchedulePreview } from './prompt-schedule-preview.js';
-import { describePromptCron, PROMPT_WEEKDAY_NAMES, readPromptRepeat } from './prompt-repeat.js';
+import { describePromptCron, readPromptRepeat } from './prompt-repeat.js';
+import { mountRepeatFields } from './repeat-fields.js';
 import type { AutomationChip } from './by-recipe.js';
 import { createPromptDraftCheckpoint, promptDraftRequest, promptDraftTiming, promptDraftUpdate, promptEditOriginal, type PromptEditOriginal, type PromptCreationRequest,
   type PromptDraftEntry, type PromptDraftValues, type PromptRecoveryStore } from './prompt-draft-recovery.js';
@@ -23,21 +25,13 @@ import { createPromptSkipControls, type PromptSkipClient } from './prompt-skip-c
 import { createPromptBulkControls, type PromptBulkClient } from './prompt-bulk-controls.js';
 import { createPromptPauseControls, type PromptPauseClient } from './prompt-pause-controls.js';
 import { createPromptRunsView, type PromptRunsClient } from './prompt-runs-view.js';
+import { promptDetail, promptDetailTime } from './prompt-detail.js';
+import { PROMPT_DETAIL_STYLES } from './prompt-detail-styles.js';
+import { flowHref } from './flow-model.js';
 import { promptMatchesQuery, promptScheduleChip, promptScheduleHref, promptScheduleIdentity, readPromptSchedules, type PromptSelection } from './prompt-search.js';
 export { promptScheduleChip } from './prompt-search.js';
 import { createTriggerPreapprovalSupport, mountTriggerPreapprovalPanel, type TriggerPreapprovalPanelCallers,
   type TriggerPreapprovalPanelMount, type TriggerPreapprovalSupport } from '../contracts/trigger-preapproval-panel.js';
-
-/** D-344 slice D — a schedule's model, named as Settings → AI / Models names the sources. */
-const SCHEDULE_MODEL_LABELS: Record<ChatModelSourceId, string> = {
-  slot_1: 'Slot 1: fast',
-  slot_2: 'Slot 2: better, slower thinking',
-  free_pool: 'Free pool',
-};
-const SCHEDULE_MODEL_CHOICES: ReadonlyArray<readonly [string, string]> = [
-  ['', 'Chat default'], ['slot_1', SCHEDULE_MODEL_LABELS.slot_1], ['slot_2', SCHEDULE_MODEL_LABELS.slot_2],
-  ['free_pool', SCHEDULE_MODEL_LABELS.free_pool],
-];
 
 export interface PromptSchedulesPanelState {
   readonly rows: readonly PromptSchedule[];
@@ -59,6 +53,10 @@ const outcomeReasons: Record<NonNullable<PromptScheduleRunOutcome['reason']>, st
   approval_expired: 'An approval expired before the action ran.',
   approval_declined: 'An action was declined and did not run.',
 };
+/** Why a run stands as it does, in its owner's words. A finished one gave its answer: what failed was a lookup, with nothing to
+ *  try again. */
+export const promptOutcomeText = (status: PromptScheduleRunOutcome['status'] | undefined, reason: NonNullable<PromptScheduleRunOutcome['reason']>): string =>
+  status === 'finished' && reason === 'tool_failed' ? 'A lookup failed on the way. Check whether the answer is missing something.' : outcomeReasons[reason];
 
 export interface PromptScheduleClient extends PromptSkipClient, PromptRunsClient, PromptPauseClient, PromptBulkClient {
   (method: 'chat.schedules.list', args: { session_id?: string }): Promise<PromptSchedule[]>;
@@ -66,7 +64,7 @@ export interface PromptScheduleClient extends PromptSkipClient, PromptRunsClient
   (method: 'chat.schedule.update', args: PromptScheduleUpdate): Promise<PromptSchedule | null>;
   (method: 'chat.schedule.run_now', args: PromptScheduleRunRequest): Promise<ChatTurnAcceptance>;
   (method: 'chat.schedule.preview', args: PromptScheduleTiming): Promise<PromptSchedulePreview>;
-  (method: 'chat.schedule.pause' | 'chat.schedule.resume' | 'chat.schedule.remove', args: PromptScheduleTarget): Promise<PromptSchedule | null>;
+  (method: 'chat.schedule.pause' | 'chat.schedule.resume' | 'chat.schedule.remove', args: PromptScheduleTarget, options?: { replay: false }): Promise<PromptSchedule | null>;
 }
 
 /** One persistent panel for Chat and Automation. Edits survive background refreshes. */
@@ -76,6 +74,8 @@ export const mountPromptSchedulesPanel = (options: {
   hideCreate?: boolean;
   recovery?: PromptRecoveryStore;
   selection?: PromptSelection;
+  historyOwner?: object;
+  detailBack?: string;
   /** The containing route distinguishes its automatic focus from owner input. */
   canFocusSelection?: () => boolean;
   initialQuery?: string;
@@ -114,6 +114,11 @@ export const mountPromptSchedulesPanel = (options: {
       [data-prompt-schedules] .prompt-schedule-note{font-size:12px;color:var(--fg-muted,#606873);line-height:1.6}
       [data-prompt-schedules] .prompt-schedule-outcome[data-attention=true]{color:var(--danger,#b42318)}
       [data-prompt-schedules] .prompt-schedule-approval{font-size:12px;font-weight:600;color:var(--accent,#087e96)}
+      [data-prompt-schedules] .prompt-schedule-model-info{grid-column:1/-1;min-width:0;margin-top:-10px;line-height:1.55;font-size:13px;overflow-wrap:anywhere;color:var(--fg-muted,#576273)}
+      [data-prompt-schedules] .prompt-schedule-model-info strong{color:var(--fg,#18232d)}
+      [data-prompt-schedules] .prompt-schedule-model-info strong[data-ready=false]{color:var(--danger,#b42318)}
+      [data-prompt-schedules] .prompt-schedule-model-info summary{cursor:pointer;width:fit-content}
+      [data-prompt-schedules] .prompt-schedule-model-info details div{padding:4px 0;border-bottom:1px solid var(--border,#dfe3e8)}
       [data-prompt-schedules] .prompt-schedule-preview{grid-column:1/-1;border:1px solid var(--border,#dfe3e8);border-radius:8px;padding:12px;background:var(--surface-subtle,#f3f4f6);min-width:0;min-height:100px;box-sizing:border-box}
       [data-prompt-schedules] .prompt-schedule-preview h3{font-size:12px;margin:0;font-weight:600;overflow-wrap:anywhere}
       [data-prompt-schedules] .prompt-schedule-preview ol{list-style:none;margin:8px 0;padding:0;display:grid;gap:5px;font-size:12px;font-variant-numeric:tabular-nums}
@@ -170,13 +175,15 @@ export const mountPromptSchedulesPanel = (options: {
       [data-prompt-schedule-compact]>div{max-height:45vh;overflow:auto;padding:4px 2px}
       [data-prompt-schedule-compact] article{padding:14px}
       @media(max-width:600px){[data-prompt-schedules] form{grid-template-columns:minmax(0,1fr)}[data-prompt-schedules] article{padding:16px}[data-prompt-schedules] button{min-height:44px}[data-prompt-schedules] summary{min-height:44px;box-sizing:border-box;padding-block:11.5px}[data-prompt-schedules] .prompt-schedule-card-actions>a{flex-basis:100%;justify-content:flex-start;min-height:36px}}
-      @media(prefers-reduced-motion:no-preference){[data-prompt-schedules] button{transition:background .15s,color .15s}}`;
+      @media(prefers-reduced-motion:no-preference){[data-prompt-schedules] button{transition:background .15s,color .15s}}
+      ${PROMPT_DETAIL_STYLES}`;
     doc.head.append(style);
   }
   host.dataset.promptSchedules = '';
+  if (options.selection) host.dataset.promptDetail = '';
   const shell = doc.createElement(options.compact ? 'details' : 'section');
   if (options.compact) shell.dataset.promptScheduleCompact = '';
-  const heading = doc.createElement(options.compact ? 'summary' : 'h2'); heading.textContent = 'Scheduled prompts';
+  const heading = doc.createElement(options.compact ? 'summary' : options.selection ? 'span' : 'h2'); heading.textContent = 'Scheduled prompts';
   const toolbar = doc.createElement('div'); toolbar.className = 'prompt-schedule-toolbar';
   if (options.compact) shell.append(heading); else { toolbar.append(heading); shell.append(toolbar); }
   const content = doc.createElement('div'); content.className = 'prompt-schedule-content'; shell.append(content); host.append(shell);
@@ -186,6 +193,12 @@ export const mountPromptSchedulesPanel = (options: {
   let rows: PromptSchedule[] = [], error = '', editing = false, loaded = false;
   let listError = '', filter: AutomationChip | null = null;
   let query = options.initialQuery ?? '', selectionIdentity = options.selection?.identity, selectionError = '', selectionFocus = Boolean(options.selection), interacted = false;
+  let expandedRequest = false;
+  // A missing reply requires a new read. A confirmed removal is terminal for
+  // this visit, even if the following collection refresh fails.
+  let uncertain: { row: PromptSchedule; message: string } | undefined;
+  let removed: PromptSchedule | undefined;
+  let confirmed = '';
   let keptCreationDraftId: string | undefined;
   const markInteraction = () => { interacted = true; };
   host.addEventListener('pointerdown', markInteraction, true); host.addEventListener('keydown', markInteraction, true);
@@ -269,6 +282,8 @@ export const mountPromptSchedulesPanel = (options: {
   const format = (at: number, timeZone: string) => new Date(at).toLocaleString(undefined, {
     timeZone, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
   });
+  const back = options.selection ? node('button', options.detailBack ?? 'Back to schedules') : undefined;
+  if (back) { back.type = 'button'; back.dataset.promptDetailBack = ''; back.dataset.promptFocus = 'back'; }
   const render = (restoreFocus?: string) => {
     if (disposed || editing) return;
     const selection = doc.activeElement === searchInput ? [searchInput.selectionStart, searchInput.selectionEnd] : undefined;
@@ -276,22 +291,44 @@ export const mountPromptSchedulesPanel = (options: {
       ? (doc.activeElement as HTMLElement).dataset.promptFocus : undefined);
     content.replaceChildren(); host.setAttribute('aria-busy', String(busy));
     const filtered = filter === null ? rows : rows.filter(row => promptScheduleChip(row) === filter);
-    const shown = options.selection ? selectionError ? [] : rows.filter(row => row.schedule_id === options.selection!.id)
+    const shown = options.selection ? selectionError || removed || uncertain ? [] : rows.filter(row => row.schedule_id === options.selection!.id)
       : filtered.filter(row => promptMatchesQuery(row, query));
     heading.textContent = options.selection ? 'Scheduled prompt' : query.trim() ? `Scheduled prompts (${shown.length} of ${filtered.length})`
       : shown.length ? `Scheduled prompts (${shown.length})` : 'Scheduled prompts';
     const controls = doc.createElement('div');
     if (!options.hideCreate && !options.selection) button(controls, 'Schedule a prompt', () => edit(), 'schedule').dataset.promptFocus = 'create';
-    button(controls, 'Refresh', () => { selectionIdentity = undefined; selectionError = ''; void refresh(); }, 'refresh').dataset.promptFocus = 'refresh';
+    button(controls, 'Refresh', () => { selectionIdentity = undefined; void refresh(); }, 'refresh').dataset.promptFocus = 'refresh';
     if (options.compact) { controls.className = 'prompt-schedule-toolbar'; content.append(controls); }
+    else if (back) toolbar.replaceChildren(back, heading, controls);
     else toolbar.replaceChildren(heading, controls);
-    if (error) { const p = node('p', error); p.setAttribute('role', 'alert'); content.append(p); }
+    if (removed || uncertain) {
+      const receipt = doc.createElement('section'); receipt.className = 'prompt-detail-receipt';
+      const title = node('h1', removed ? 'Schedule removed' : uncertain!.row.title);
+      title.tabIndex = -1; title.dataset.promptFocus = 'receipt';
+      receipt.append(title);
+      if (removed) {
+        receipt.setAttribute('role', 'status');
+        receipt.append(node('p', `“${removed.title}” has no more scheduled runs. A turn already running can finish.`));
+        const link = node('a', 'Open conversation');
+        link.href = serializeChatSessionAddress({ sessionId: removed.session_id });
+        receipt.append(link);
+      } else {
+        const warning = node('p', uncertain!.message + ' Check the saved schedule before making another change.');
+        warning.setAttribute('role', 'alert'); receipt.append(warning);
+        button(receipt, 'Check schedule', () => { void refresh(); }, 'refresh').dataset.promptFocus = 'check';
+      }
+      content.append(receipt);
+    }
+    if (error) {
+      const p = node('p', confirmed && listError ? confirmed + ' ' + error : error);
+      p.setAttribute('role', 'alert'); p.tabIndex = -1; p.dataset.promptFocus = 'feedback'; content.append(p);
+    }
     if (!loaded && !error) content.append(node('p', 'Loading scheduled prompts…'));
     if (!options.compact && !options.selection) content.append(searchLabel);
-    if (selectionError) { const notice = node('p', selectionError); notice.setAttribute('role', 'alert'); notice.tabIndex = -1; notice.dataset.promptSelectionError = ''; content.append(notice); }
+    if (selectionError && !removed && !uncertain) { const notice = node('p', selectionError); notice.setAttribute('role', 'alert'); notice.tabIndex = -1; notice.dataset.promptSelectionError = ''; content.append(notice); }
     const bulkToolbar = bulk?.renderToolbar(rows, shown); if (bulkToolbar) content.append(bulkToolbar);
-    const recoveries = promptRecoveryView({ document: doc, store: options.recovery, disabled: busy, error: recoveryError, confirming: discarding,
-      scheduleId: options.selection?.id, creationDraftId: keptCreationDraftId,
+    const recoveries = promptRecoveryView({ document: doc, store: options.recovery, disabled: busy || !!uncertain, error: recoveryError, confirming: discarding,
+      scheduleId: options.selection?.id, creationDraftId: keptCreationDraftId, source: options.selection ? shown[0] : undefined,
       resume: entry => { if (!resumeDraft(entry.id, entry)) { recoveryError = 'This recovery copy changed or is no longer available. Review the current drafts.'; render(); } },
       confirm: entry => { const id = entry?.id ?? discarding?.id; discarding = entry; render(id ? 'draft-' + (entry ? 'keep:' : 'discard:') + id : undefined); },
       remove: entry => {
@@ -304,52 +341,63 @@ export const mountPromptSchedulesPanel = (options: {
     for (const row of shown) {
       const card = doc.createElement('article'); card.dataset.scheduleId = row.schedule_id;
       card.setAttribute('aria-label', row.title);
+      const detail = options.selection ? promptDetail(card, row) : undefined;
       const selectionBox = bulk?.checkbox(row); if (selectionBox) card.append(selectionBox);
       const status = row.calendar_follow_up ? calendarFollowUpPromptStatus(row) : row.timed_pause ? row.timed_pause.until_at <= Date.now() ? 'Resuming…' : 'Paused' : row.enabled ? 'Active' : row.mode === 'one_shot' && row.last_run_at !== null ? 'No future runs' : 'Paused';
       const cardHeading = doc.createElement('div'); cardHeading.className = 'prompt-schedule-heading';
       const badge = node('span', status); badge.className = 'prompt-schedule-status';
       badge.dataset.active = String(row.enabled);
-      const title = node('h3', row.title); title.tabIndex = -1; title.dataset.promptFocus = row.schedule_id + ':heading';
+      const title = node(detail ? 'h1' : 'h3', row.title); title.tabIndex = -1; title.dataset.promptFocus = row.schedule_id + ':heading';
       if (query.trim() && !options.selection) title.innerHTML = renderSearchHighlights(row.title, query);
-      cardHeading.append(title, badge); card.append(cardHeading);
+      cardHeading.append(title, badge);
+      const identity = detail ? doc.createElement('div') : card;
+      identity.append(cardHeading);
+      detail?.header.append(identity);
       const when = row.calendar_follow_up ? calendarFollowUpTimingText(row.calendar_follow_up) : row.mode === 'one_shot' ? format(row.run_at!, row.time_zone) : describePromptCron(row.cron_expression!);
       const cadence = node('p', `${when} · ${row.time_zone.replaceAll('_', ' ')}`); cadence.className = 'prompt-schedule-cadence';
-      const request = node('p', row.prompt); request.className = 'prompt-schedule-request'; card.append(cadence, request);
+      const request = node('p', row.prompt); request.className = 'prompt-schedule-request'; identity.append(cadence);
+      if (!detail) card.append(request);
       if (query.trim() && !options.selection) {
         cadence.innerHTML = renderSearchHighlights(promptSearchTimingText(row, query), query);
         request.innerHTML = renderSearchHighlights(row.prompt, query);
       }
       const facts = doc.createElement('dl'); facts.className = 'prompt-schedule-facts';
-      const fact = (label: string, value: string) => { const item = doc.createElement('div'); item.append(node('dt', label), node('dd', value)); facts.append(item); };
-      if (row.timed_pause) { fact('Paused until', format(row.timed_pause.until_at, row.time_zone)); fact('First run after break', format(row.timed_pause.first_run_at, row.time_zone)); }
-      if (row.next_run_at !== null) fact('Next run', format(row.next_run_at, row.time_zone));
-      if (row.notify_on_done === true) fact('When done', 'Notifies you');
-      if (row.model_source_id) fact('Model', SCHEDULE_MODEL_LABELS[row.model_source_id]);
+      const date = (at: number) => (detail ? promptDetailTime : format)(at, row.time_zone);
+      const fact = (label: string, value: string, group = facts) => { const item = doc.createElement('div'); item.append(node('dt', label), node('dd', value)); group.append(item); };
+      if (row.timed_pause) { fact('Paused until', date(row.timed_pause.until_at)); fact('First run after break', date(row.timed_pause.first_run_at)); }
+      if (row.next_run_at !== null) fact('Next run', date(row.next_run_at));
+      if (row.notify_on_done === true) fact('When done', 'Notifies you', detail?.requestFacts);
+      if (row.model_source_id) fact('Model', SCHEDULE_MODEL_LABELS[row.model_source_id], detail?.requestFacts);
+      else if (detail && row.model_source_id === null) fact('Model', 'Chat default', detail.requestFacts);
       const outcome = row.last_outcome;
       const lastStatus = outcome?.status ?? (row.last_status === 'completed' ? 'finished' : row.last_status);
-      if (lastStatus) fact('Last run', `${outcomeLabels[lastStatus]}${row.last_run_at === null ? '' : ` · ${format(row.last_run_at, row.time_zone)}`}`);
-      if (facts.childElementCount) card.append(facts);
+      if (lastStatus) fact('Last run', `${outcomeLabels[lastStatus]}${row.last_run_at === null ? '' : ` · ${date(row.last_run_at)}`}`);
+      if (facts.childElementCount) (detail?.timing ?? card).append(facts);
+      else if (detail) detail.timing.append(node('p', row.enabled ? 'Next run unavailable.' : 'No upcoming run.'));
+      const attention = detail?.attention ?? card;
       if (row.calendar_issue) {
         const note = node('p', calendarFollowUpIssueText(row.calendar_issue));
         note.className = 'prompt-schedule-note prompt-schedule-outcome';
-        note.dataset.attention = String(row.calendar_issue !== 'event_cancelled'); card.append(note);
+        note.dataset.attention = String(row.calendar_issue !== 'event_cancelled'); attention.append(note);
       }
       if (row.scheduling_issue) {
         const note = node('p', 'Scheduling delayed. Recued could not confirm this run was queued and will check again while the schedule is active.');
-        note.className = 'prompt-schedule-note prompt-schedule-outcome'; note.dataset.attention = 'true'; card.append(note);
+        note.className = 'prompt-schedule-note prompt-schedule-outcome'; note.dataset.attention = 'true'; attention.append(note);
       }
       const pending = row.pending_approvals;
       const waiting = row.pending_work;
       if (pending) {
         const note = node('p', `${pending.count === 1 ? '1 action needs' : `${pending.count} actions need`} your approval.`);
-        note.className = 'prompt-schedule-approval'; card.append(note);
+        note.className = 'prompt-schedule-approval'; attention.append(note);
       }
       const reason = waiting?.reason ?? outcome?.reason ?? (lastStatus === 'failed' ? 'turn_failed' : lastStatus === 'interrupted' ? 'outcome_unknown' : undefined);
-      const explanation = waiting?.status === 'running' ? 'An action is still running.' : reason ? outcomeReasons[reason] : lastStatus === 'needs_approval' && !pending
+      const issue = !waiting && reason === 'turn_failed' ? outcome?.model_issue : undefined;
+      const explanation = issue ? modelFailureText[issue] : waiting?.status === 'running' ? 'An action is still running.' : reason ? promptOutcomeText(waiting?.status ?? lastStatus ?? undefined, reason) : lastStatus === 'needs_approval' && !pending
         ? 'An action is waiting for your approval.' : undefined;
       if (explanation) {
         const note = node('p', explanation); note.className = 'prompt-schedule-note prompt-schedule-outcome';
-        note.dataset.attention = String(['failed', 'interrupted', 'needs_attention'].includes(waiting?.status ?? lastStatus ?? '')); card.append(note);
+        if (issue) note.append(' ', modelRecovery(doc, issue));
+        note.dataset.attention = String(['failed', 'interrupted', 'needs_attention'].includes(waiting?.status ?? lastStatus ?? '')); attention.append(note);
       }
       const actions = doc.createElement('div'); actions.dataset.promptScheduleActions = ''; actions.className = 'prompt-schedule-card-actions';
       const target = pending ?? waiting ?? outcome;
@@ -358,12 +406,19 @@ export const mountPromptSchedulesPanel = (options: {
         ...(target.message_id ? { messageId: target.message_id } : {}) })
         : target?.message_id ? serializeChatAnswerAddress({ sessionId: row.session_id, messageId: target.message_id })
           : serializeChatSessionAddress({ sessionId: row.session_id });
-      open.dataset.promptFocus = `${row.schedule_id}:open`; actions.append(open);
+      open.dataset.promptFocus = `${row.schedule_id}:open`; const needsReview = pending || waiting || lastStatus === 'needs_approval';
+      (detail ? needsReview ? detail.attention : detail.links : actions).append(open);
+      if (!options.compact) {
+        const flow = node('a', 'View flow');
+        flow.href = flowHref('prompts', row.schedule_id);
+        flow.dataset.promptFocus = row.schedule_id + ':flow';
+        (detail?.links ?? actions).append(flow);
+      }
       if (row.calendar_follow_up) {
         const source = row.calendar_follow_up.event;
         const event = node('a', 'Open calendar event');
         event.href = calendarEventContextHref({ slug: source.slug, recordId: source.record_id });
-        event.dataset.promptFocus = row.schedule_id + ':event'; actions.append(event);
+        event.dataset.promptFocus = row.schedule_id + ':event'; (detail?.links ?? actions).append(event);
       }
       if (!options.compact && !options.selection) {
         const details = node('a', 'Details'); details.href = promptScheduleHref(row.schedule_id); details.dataset.promptFocus = row.schedule_id + ':details';
@@ -375,7 +430,7 @@ export const mountPromptSchedulesPanel = (options: {
       if (row.run_now_available !== undefined) {
         const key = `recued:prompt-run-now:${row.run_request_scope ?? row.session_id}:${row.schedule_id}:${row.revision}`;
         const retry = !!readRunRequest(key, row);
-        const run = button(actions, retry ? 'Retry Run now' : 'Run now', () => {
+        const run = button(detail?.primary ?? actions, retry ? 'Retry Run now' : 'Run now', () => {
           const request = readRunRequest(key, row) ?? { schedule_id: row.schedule_id,
             expected_revision: row.revision, submission_id: crypto.randomUUID() };
           rememberRunRequest(key, request);
@@ -394,27 +449,62 @@ export const mountPromptSchedulesPanel = (options: {
           });
         }, 'play');
         run.dataset.promptFocus = `${row.schedule_id}:run`;
-        run.disabled = busy || !row.run_now_available && !retry;
+        const blocked = !row.run_now_available && !retry;
+        run.disabled = busy || blocked;
         run.title = row.run_now_available || retry ? 'Run the saved request once; keep this schedule unchanged.'
           : 'Finish or review the waiting run first.';
+        if (detail && blocked) {
+          const why = node('p', 'Finish or review the waiting run to use Run now.');
+          why.id = 'prompt-run-blocked'; run.setAttribute('aria-describedby', why.id); attention.append(why);
+        }
       }
-      skips.render(row, card, actions);
-      const action = (verb: 'pause' | 'resume' | 'remove', revision = row.revision) => { void mutate(async () => {
-        await call(`chat.schedule.${verb}`, { schedule_id: row.schedule_id, expected_revision: revision });
-      }); };
+      skips.render(row, detail?.review ?? card, detail?.scheduleActions ?? actions);
+      const action = (verb: 'pause' | 'resume' | 'remove', revision = row.revision) => {
+        void mutate(async () => {
+          const target = { schedule_id: row.schedule_id, expected_revision: revision };
+          if (!detail) { await call(`chat.schedule.${verb}`, target); return; }
+          try {
+            const reply = await call(`chat.schedule.${verb}`, target, { replay: false });
+            if (verb === 'remove') {
+              if (reply !== null) throw Error('Unexpected removal reply.');
+              removed = row; rows = rows.filter(item => item.schedule_id !== row.schedule_id);
+            } else {
+              const saved = readPromptSchedules([reply])[0];
+              if (!saved || !sameSchedule(saved, row) || saved.revision !== revision + 1
+                || saved.enabled !== (verb === 'resume') || (saved.next_run_at !== null) !== saved.enabled)
+                throw Error('The server returned different schedule settings.');
+              acceptSchedule(saved);
+              confirmed = verb === 'pause' ? 'Schedule paused.' : 'Schedule resumed.';
+            }
+          } catch (failure) {
+            confirming = null;
+            const code = classifyRpcError(failure).code;
+            const refused = ['bad_request', 'conflict', 'resource_changed', 'not_found', 'forbidden', 'unauthorized'].includes(code ?? '');
+            const change = verb === 'remove' ? 'Removal' : verb === 'pause' ? 'Pause' : 'Resume';
+            uncertain = { row, message: refused ? humanizeRpcError(failure) : change + ' unconfirmed. The change may have gone through.' };
+            throw failure;
+          }
+        });
+      };
       const canPause = row.enabled || row.last_status === 'queued';
       const canResume = row.calendar_follow_up ? row.calendar_resume_available : row.mode === 'recurring' || (row.run_at ?? 0) > Date.now();
       if (canPause || canResume) {
-        const toggle = button(actions, canPause ? 'Pause' : row.calendar_issue ? 'Check calendar and resume' : row.timed_pause ? 'Resume now' : 'Resume', () => action(canPause ? 'pause' : 'resume'), canPause ? undefined : 'play');
+        const toggle = button(detail?.primary ?? actions, canPause ? 'Pause' : row.calendar_issue ? 'Check calendar and resume' : row.timed_pause ? 'Resume now' : 'Resume', () => action(canPause ? 'pause' : 'resume'), canPause ? detail ? 'pause' : undefined : 'play');
         toggle.dataset.promptFocus = `${row.schedule_id}:toggle`;
+        detail?.primary.prepend(toggle);
       }
-      pauses.render(row, card, actions);
-      button(actions, 'Edit', () => edit(row), 'rename').dataset.promptFocus = `${row.schedule_id}:edit`;
-      if (!row.calendar_follow_up) button(actions, 'Duplicate', () => edit(undefined, undefined, row), 'copy').dataset.promptFocus = `${row.schedule_id}:duplicate`;
-      const remove = button(actions, 'Remove', () => {
+      pauses.render(row, detail?.review ?? card, detail?.scheduleActions ?? actions);
+      if (detail && canPause) {
+        const note = node('p', 'Pausing cancels queued runs. A running turn can finish.');
+        note.className = 'prompt-schedule-note'; detail.review.append(note);
+      }
+      button(detail?.manage ?? actions, 'Edit', () => edit(row), 'rename').dataset.promptFocus = `${row.schedule_id}:edit`;
+      if (!row.calendar_follow_up) button(detail?.manage ?? actions, 'Duplicate', () => edit(undefined, undefined, row), 'copy').dataset.promptFocus = `${row.schedule_id}:duplicate`;
+      const remove = button(detail?.manage ?? actions, 'Remove', () => {
         confirming = { id: row.schedule_id, revision: row.revision }; render(`${row.schedule_id}:keep`);
       }, 'delete'); remove.dataset.promptFocus = `${row.schedule_id}:remove`; remove.className = 'prompt-schedule-remove';
-      card.append(actions);
+      if (detail) detail.finish(request, expandedRequest, open => { expandedRequest = open; });
+      else card.append(actions);
       const preapprovals = preapprovalSection(row.schedule_id);
       if (preapprovals !== null) card.append(preapprovals);
       const history = runHistory.section(row); if (history) card.append(history);
@@ -424,18 +514,27 @@ export const mountPromptSchedulesPanel = (options: {
         confirm.className = 'prompt-schedule-confirm';
         button(confirm, 'Keep schedule', () => { confirming = null; render(`${row.schedule_id}:remove`); }).dataset.promptFocus = `${row.schedule_id}:keep`;
         button(confirm, 'Remove schedule', () => action('remove', revision), 'delete').dataset.promptFocus = `${row.schedule_id}:confirm`;
-        card.append(confirm);
+        (detail?.removal ?? card).append(confirm);
       }
       content.append(card);
     }
     dropPreapprovalSections(new Set(rows.map(row => row.schedule_id)));
     runHistory.retain(rows); pauses.watch(rows);
-    if (loaded && !shown.length && !selectionError) { const empty = node('p', query.trim() ? 'No saved scheduled prompts match this search and filter.' : filter !== null ? 'No scheduled prompts match this filter.' : options.compact ? 'No scheduled prompt is linked to this conversation.' : 'Run an AI request once or on a recurring schedule. Each schedule has its own conversation.'); empty.className = 'prompt-schedule-empty'; content.append(empty); }
-    if (shown.length) { const note = node('p', 'Chatting in a schedule’s conversation does not change the saved request. Pausing cancels queued runs; a running turn can finish.'); note.className = 'prompt-schedule-note'; content.append(note); }
-    if (focus) (Array.from(shell.querySelectorAll<HTMLElement>('[data-prompt-focus]')).find(el => el.dataset.promptFocus === focus)
-      ?? shell.querySelector<HTMLElement>('[data-prompt-focus="refresh"]'))?.focus({ preventScroll: true });
+    if (loaded && !shown.length && !selectionError && !uncertain && !removed) { const empty = node('p', query.trim() ? 'No saved scheduled prompts match this search and filter.' : filter !== null ? 'No scheduled prompts match this filter.' : options.compact ? 'No scheduled prompt is linked to this conversation.' : 'Run an AI request once or on a recurring schedule. Each schedule has its own conversation.'); empty.className = 'prompt-schedule-empty'; content.append(empty); }
+    if (shown.length && !options.selection) { const note = node('p', 'Chatting in a schedule’s conversation does not change the saved request. Pausing cancels queued runs; a running turn can finish.'); note.className = 'prompt-schedule-note'; content.append(note); }
+    if (focus) {
+      const control = Array.from(shell.querySelectorAll<HTMLElement>('[data-prompt-focus]')).find(el => el.dataset.promptFocus === focus)
+        ?? shell.querySelector<HTMLElement>('[data-prompt-focus="refresh"]');
+      control?.focus({ preventScroll: true });
+      if (options.selection && restoreFocus) control?.scrollIntoView?.({ block: 'nearest' });
+    }
     if (selection && doc.activeElement === searchInput && selection[0] !== null && selection[1] !== null) searchInput.setSelectionRange(selection[0]!, selection[1]!);
     skips.watch(shown);
+  };
+  const sameSchedule = (a: PromptSchedule, b: PromptSchedule) =>
+    a.schedule_id === b.schedule_id && a.session_id === b.session_id && a.created_at === b.created_at;
+  const acceptSchedule = (saved: PromptSchedule) => {
+    rows = rows.map(item => sameSchedule(saved, item) && saved.revision >= item.revision ? saved : item);
   };
   const readRows = async () => {
     const request = ++seq;
@@ -443,17 +542,24 @@ export const mountPromptSchedulesPanel = (options: {
       const result = await call('chat.schedules.list', session ? { session_id: session } : {});
       if (disposed || request !== seq) return;
       if (!Array.isArray(result)) throw new Error('Scheduled prompts are unavailable on this server.');
-      rows = options.selection ? readPromptSchedules(result) : result; loaded = true; error = listError = '';
-      if (options.selection) {
-        const selected = rows.find(row => row.schedule_id === options.selection!.id);
+      const next = options.selection ? readPromptSchedules(result) : result;
+      if (options.selection && !removed) {
+        const previous = uncertain?.row ?? rows.find(row => row.schedule_id === options.selection!.id);
+        const selected = next.find(row => row.schedule_id === options.selection!.id);
+        if (previous && selected && (!sameSchedule(previous, selected) || selected.revision < previous.revision))
+          throw Error('The current schedule could not be verified. Go back and open it again.');
+        uncertain = undefined;
         selectionError = !selected ? 'This scheduled prompt no longer exists. Go back or refresh to check again.'
           : selectionIdentity !== undefined && promptScheduleIdentity(selected) !== selectionIdentity
             ? 'This scheduled prompt changed. Refresh to review its current details.' : '';
         if (!selectionError) selectionIdentity = undefined;
       }
+      rows = next; loaded = true; error = listError = confirmed = '';
     } catch (failure) { if (!disposed && request === seq) error = listError = humanizeRpcError(failure); }
     if (!disposed && request === seq) {
-      render();
+      const checking = (doc.activeElement as HTMLElement | null)?.dataset?.promptFocus === 'check';
+      render(checking && !uncertain && !selectionError ? options.selection?.id + ':heading' : undefined);
+      if (checking && selectionError) content.querySelector<HTMLElement>('[data-prompt-selection-error]')?.focus();
       const mayFocusSelection = !interacted && (options.canFocusSelection?.()
         ?? (doc.activeElement === doc.body || doc.activeElement === doc.documentElement || doc.activeElement === host.parentElement));
       if (selectionFocus && selectionError) {
@@ -476,31 +582,39 @@ export const mountPromptSchedulesPanel = (options: {
     control?.focus({ preventScroll: true }); return Boolean(control);
   };
   const mutate = async (work: () => Promise<void>) => {
-    if (busy || disposed) return;
+    if (busy || disposed || uncertain || removed) return;
     const scope = scopeVersion;
     const focus = (doc.activeElement as HTMLElement | null)?.dataset?.promptFocus;
-    skips.close(); pauses.close(); busy = true; error = ''; render();
+    ++seq; // A list read started before this change cannot reconcile it.
+    skips.close(); pauses.close(); busy = true; error = confirmed = ''; render();
     try {
       await work(); if (disposed || scope !== scopeVersion) return;
-      confirming = null; await refresh();
+      confirming = null;
+      if (options.selection) render();
+      await refresh();
     }
-    catch (failure) { if (!disposed && scope === scopeVersion) error = humanizeRpcError(failure); }
+    catch (failure) { if (!disposed && scope === scopeVersion && !uncertain) error = humanizeRpcError(failure); }
     finally {
       if (!disposed && scope === scopeVersion) {
         busy = false;
-        render(doc.activeElement === doc.body || host.contains(doc.activeElement) ? focus : undefined);
+        const nextFocus = !options.selection ? focus : uncertain ? 'check' : removed ? 'receipt'
+          : error ? 'feedback' : focus?.endsWith(':run') ? focus : options.selection.id + ':heading';
+        const active = doc.activeElement as HTMLElement | null;
+        const ownsFocus = active === doc.body || active && host.contains(active) && (!options.selection || active.dataset.promptFocus === focus);
+        render(ownsFocus ? nextFocus : undefined);
         // Let the parent hide a filtered card after its controls can return focus.
         options.onStateChange?.({ rows, loaded, error: listError });
       }
     }
   };
   const skips = createPromptSkipControls({ document: doc, call, busy: () => busy, blocked: () => busy || editing,
-    redraw: render, refresh, mutate });
-  const pauses = createPromptPauseControls({ document: doc, call, busy: () => busy, redraw: render, refresh, mutate, opening: () => skips.close() });
+    redraw: render, refresh, mutate, acceptSchedule });
+  const pauses = createPromptPauseControls({ document: doc, call, busy: () => busy, redraw: render, refresh, mutate, acceptSchedule, opening: () => skips.close() });
   const bulk = !options.compact && !options.selection ? createPromptBulkControls({ document: doc, call, busy: () => busy, redraw: render, mutate, opening: () => { skips.close(); pauses.close(); } }) : undefined;
-  const runHistory = createPromptRunsView({ document: doc, call, busy: () => busy });
+  const runHistory = createPromptRunsView({ document: doc, call, busy: () => busy,
+    owner: options.historyOwner, canRestore: () => !interacted && !editing && !busy && (options.canFocusSelection?.() ?? false) });
   const edit = (row?: PromptSchedule, restored?: PromptDraftEntry, copy?: PromptSchedule) => {
-    if (busy || disposed) return;
+    if (busy || disposed || uncertain) return;
     skips.close(); pauses.close();
     flushDraft(); checkpoint.suspend(); captureDraft = undefined;
     recoveryError = ''; discarding = undefined;
@@ -513,7 +627,12 @@ export const mountPromptSchedulesPanel = (options: {
     let editChecking = false, editChecked = !restored, editReview: PromptEditComparison | undefined, editMissing = false, retryReady = false;
     let checkSequence = 0;
     if (options.compact) (shell as HTMLDetailsElement).open = true;
-    if (!options.compact) { heading.textContent = row ? 'Edit scheduled prompt' : copy ? 'Duplicate scheduled prompt' : options.hideCreate ? 'Prompt details' : 'New scheduled prompt'; toolbar.replaceChildren(heading); }
+    if (!options.compact) {
+      const caption = row ? 'Edit scheduled prompt' : copy || restored?.values.copyOf ? 'Duplicate scheduled prompt'
+        : options.hideCreate ? 'Prompt details' : 'New scheduled prompt';
+      if (back) toolbar.replaceChildren(back, node('h1', caption));
+      else { heading.textContent = caption; toolbar.replaceChildren(heading); }
+    }
     const form = doc.createElement('form'); const creation_id = restored?.values.creationId ?? crypto.randomUUID();
     const fields = doc.createElement('div'); fields.className = 'prompt-schedule-fields'; form.append(fields);
     if (options.recovery) {
@@ -540,31 +659,9 @@ export const mountPromptSchedulesPanel = (options: {
     const initialTime = reminderWallClockValue(row?.run_at ?? Date.now() + 3600000, oneOffZone);
     const time = doc.createElement('input'); time.type = 'datetime-local'; time.value = restored?.values.time ?? (copy ? '' : initialTime); field(`Date and time (${oneOffZone})`, time, timingFields);
     let chosenTime = time.value, chosenAt = restored ? restored.values.chosenAt : copy ? null : row?.mode === 'one_shot' ? row.run_at! : zonedWallClockToEpochMs(time.value, oneOffZone);
-    const timing = readPromptRepeat(preset?.cron_expression ?? '0 9 * * *');
-    const frequency = doc.createElement('select');
-    for (const [value, label] of SCHEDULE_REPEAT_CHOICES) {
-      const option = node('option', label); option.value = value; frequency.append(option);
-    }
-    frequency.value = restored?.values.frequency ?? timing.frequency; field('Repeat', frequency, timingFields);
-    const clock = doc.createElement('input'); clock.type = 'time'; clock.value = restored?.values.clock ?? timing.clock; field('Time', clock, timingFields);
-    const weekday = doc.createElement('select');
-    PROMPT_WEEKDAY_NAMES.forEach((day, i) => {
-      const option = node('option', day); option.value = String(i); weekday.append(option);
-    });
-    weekday.value = restored?.values.weekday ?? timing.weekday; field('Day of week', weekday, timingFields);
-    const days = doc.createElement('fieldset'); days.className = 'prompt-schedule-days'; days.append(node('legend', 'Days of week'));
-    const dayChoices = doc.createElement('div'); days.append(dayChoices); timingFields.append(days);
-    const selected = restored?.values.selectedWeekdays ?? (restored ? [restored.values.weekday] : timing.selectedWeekdays);
-    const dayInputs = [1, 2, 3, 4, 5, 6, 0].map(day => {
-      const label = doc.createElement('label'); label.className = 'prompt-schedule-check'; const input = doc.createElement('input'); input.type = 'checkbox'; input.value = String(day); input.checked = selected.includes(input.value);
-      label.append(input, node('span', PROMPT_WEEKDAY_NAMES[day]!)); dayChoices.append(label); return input;
-    });
-    const monthDay = doc.createElement('input'); monthDay.type = 'number'; monthDay.min = '1'; monthDay.max = '31'; monthDay.step = '1';
-    monthDay.value = restored?.values.monthDay ?? timing.monthDay; field('Day of month', monthDay, timingFields);
-    const monthHelp = node('p', 'For days 29–31, months without that date are skipped.'); monthHelp.className = 'prompt-schedule-note';
-    monthHelp.id = `schedule-month-help-${crypto.randomUUID()}`; monthDay.setAttribute('aria-describedby', monthHelp.id); timingFields.append(monthHelp);
-    const cron = doc.createElement('input'); cron.value = restored?.values.cron ?? preset?.cron_expression ?? '0 9 * * *'; field('Custom schedule (cron)', cron, timingFields);
-    const cronHelp = node('p', 'Use five cron fields, with at least five minutes between occurrences.'); timingFields.append(cronHelp);
+    const savedCron = preset?.cron_expression ?? '0 9 * * *', timing = readPromptRepeat(savedCron);
+    const repeat = mountRepeatFields(timingFields, restored ? { ...restored.values, monthDay: restored.values.monthDay ?? timing.monthDay }
+      : { ...timing, cron: savedCron });
     const timezone = doc.createElement('input'); timezone.value = restored?.values.timezone ?? preset?.time_zone ?? zone; field('Recurring timezone', timezone, timingFields);
     editorZonePicker = mountTimezonePicker({ document: doc, host: timezone.parentElement!, input: timezone, label: 'Recurring timezone', retained: [preset?.time_zone ?? zone] });
     // D-338 slice 2 — offered once the server says it can notify: a schedule it sent names the
@@ -588,20 +685,34 @@ export const mountPromptSchedulesPanel = (options: {
     let modelNamed = !restored && preset?.model_source_id !== undefined || rows.some(saved => saved.model_source_id !== undefined);
     const model = doc.createElement('select');
     for (const [value, label] of SCHEDULE_MODEL_CHOICES) { const option = node('option', label); option.value = value; model.append(option); }
-    model.value = restored?.values.model ?? preset?.model_source_id ?? ''; model.dataset.promptScheduleModel = '';
-    field('Model', model, timingReview);
+    const initialModel = restored?.values.model ?? preset?.model_source_id ?? '';
+    const offerAccountPool = () => {
+      if (model.querySelector('option[value="account_pool"]')) return;
+      const option = node('option', SCHEDULE_MODEL_LABELS.account_pool);
+      option.value = 'account_pool';
+      model.append(option);
+    };
+    if (initialModel === 'account_pool') offerAccountPool();
+    model.value = initialModel; model.dataset.promptScheduleModel = '';
+    field('Model', model, timingReview).parentElement!.className = 'prompt-schedule-field-wide';
+    const modelInfo = doc.createElement('div');
+    modelInfo.className = 'prompt-schedule-model-info'; modelInfo.hidden = true;
+    modelInfo.setAttribute('role', 'status'); modelInfo.id = 'schedule-model-' + crypto.randomUUID();
+    model.setAttribute('aria-describedby', modelInfo.id); timingReview.append(modelInfo);
+    const updateModels = mountScheduleModelInfo(model, modelInfo, row?.chat_model_override);
     const showModel = () => { model.parentElement!.hidden = !modelNamed && !model.value; };
     showModel(); showCapabilities();
+    const copyOf = copy ? { schedule_id: copy.schedule_id, session_id: copy.session_id, created_at: copy.created_at } : restored?.values.copyOf;
     const readValues = (): PromptDraftValues => {
       if (time.value !== chosenTime) { chosenTime = time.value; chosenAt = zonedWallClockToEpochMs(time.value, oneOffZone); }
       return { title: title.value, prompt: prompt.value, mode: mode.value === 'recurring' ? 'recurring' : 'one_shot', oneOffZone, time: time.value, chosenAt,
-        frequency: frequency.value as PromptDraftValues['frequency'], clock: clock.value, weekday: weekday.value, cron: cron.value, timezone: timezone.value,
-        selectedWeekdays: dayInputs.filter(input => input.checked).map(input => input.value).sort(), monthDay: monthDay.value,
-        model: isChatModelSourceId(model.value) ? model.value : '', notify: notify.checked, creationId: creation_id, request: submitted,
-        ...(submittedUpdate ? { updateRequest: submittedUpdate } : {}) };
+        ...repeat.values(), timezone: timezone.value,
+        model: isPromptScheduleModel(model.value) ? model.value : '', notify: notify.checked, creationId: creation_id, request: submitted,
+        ...(copyOf ? { copyOf } : {}), ...(submittedUpdate ? { updateRequest: submittedUpdate } : {}) };
     };
+    const initialValues = readValues();
     {
-      checkpoint.begin(readValues(), restored, original);
+      checkpoint.begin(initialValues, restored, original);
       // A populated copy is already owner input, even before a field changes.
       if (copy) checkpoint.flush(true);
       captureDraft = () => { if (!busy && !needsCheck && !disposed && scope === scopeVersion) checkpoint.capture(readValues()); };
@@ -611,20 +722,11 @@ export const mountPromptSchedulesPanel = (options: {
     form.addEventListener('change', () => { captureDraft?.(); showCapabilities(); });
     const showTiming = () => {
       const recurring = mode.value === 'recurring';
-      time.parentElement!.hidden = recurring; frequency.parentElement!.hidden = !recurring;
-      clock.parentElement!.hidden = !recurring || frequency.value === 'custom';
-      weekday.parentElement!.hidden = !recurring || frequency.value !== 'weekly';
-      days.hidden = !recurring || frequency.value !== 'selected_days';
-      monthDay.parentElement!.hidden = !recurring || frequency.value !== 'monthly'; monthHelp.hidden = monthDay.parentElement!.hidden;
-      cron.parentElement!.hidden = !recurring || frequency.value !== 'custom'; cronHelp.hidden = cron.parentElement!.hidden;
-      timezone.parentElement!.hidden = !recurring; if (!recurring) editorZonePicker?.close();
-      time.required = !recurring && !calendarPrompt; clock.required = recurring && frequency.value !== 'custom';
-      cron.required = recurring && frequency.value === 'custom'; timezone.required = recurring;
-      monthDay.required = recurring && frequency.value === 'monthly';
-      // Inactive numeric controls must not block another cadence's submission.
-      monthDay.disabled = busy || needsCheck || !recurring || frequency.value !== 'monthly';
+      repeat.show(recurring, busy || needsCheck);
+      time.parentElement!.hidden = recurring; time.required = !recurring && !calendarPrompt;
+      timezone.parentElement!.hidden = !recurring; timezone.required = recurring; if (!recurring) editorZonePicker?.close();
     };
-    mode.addEventListener('change', showTiming); frequency.addEventListener('change', showTiming); showTiming();
+    mode.addEventListener('change', showTiming); showTiming();
     const readTiming = (): PromptScheduleTiming => {
       if (!row) {
         if (needsCheck && submitted) return { mode: submitted.mode, time_zone: submitted.time_zone,
@@ -637,15 +739,17 @@ export const mountPromptSchedulesPanel = (options: {
       const previewHost = doc.createElement('section'); timingReview.append(previewHost);
       const preview = mountPromptSchedulePreview({ host: previewHost, readTiming, paused: row?.enabled === false,
         ...(row?.mode === 'one_shot' && !row.enabled ? { inactiveOneOffAt: row.run_at! } : {}),
-        calculate: async timing => {
-          const result = await call('chat.schedule.preview', timing);
-          if (disposed || scope !== scopeVersion) return result;
+        calculate: timing => call('chat.schedule.preview', timing),
+        onPreview: result => {
+          if (disposed || scope !== scopeVersion) return;
+          if (!result) { updateModels(); return; }
           if (result.notify_on_done_available === true && !notifyNamed) { notifyNamed = true; showNotify(); }
+          if (result.account_pool_available === true) offerAccountPool();
           if (result.model_choice_available === true && !modelNamed) { modelNamed = true; showModel(); }
           showCapabilities();
-          return result;
+          updateModels(modelNamed ? result.model_options : undefined);
         } }); editorPreview = preview;
-      for (const field of [mode, time, frequency, clock, weekday, days, monthDay, cron, timezone]) {
+      for (const field of [mode, time, ...repeat.parts, timezone]) {
         field.addEventListener('input', () => preview.refresh()); field.addEventListener('change', () => preview.refresh());
       }
       preview.refresh();
@@ -666,15 +770,17 @@ export const mountPromptSchedulesPanel = (options: {
     }) : undefined;
     const cancel = button(actions, 'Cancel', () => {
       if (busy || disposed) return;
+      if ((restored || options.selection && JSON.stringify(readValues()) !== JSON.stringify(initialValues))
+        && !doc.defaultView?.confirm('Discard this draft and its recovery copy? This leaves saved schedules unchanged.')) return;
       if (!checkpoint.discard()) { feedback.textContent = 'This recovery copy could not be discarded. Keep this form open and try again.'; cancel.focus(); return; }
-      captureDraft = undefined; closePreview(); editing = false; void refresh(); render(copy ? `${copy.schedule_id}:duplicate` : undefined); if (!row && !copy) options.onCreateClosed?.();
+      captureDraft = undefined; closePreview(); editing = false; void refresh(); render(copyOf ? `${copyOf.schedule_id}:duplicate` : row && options.selection ? `${row.schedule_id}:edit` : undefined); if (!row && !copy) options.onCreateClosed?.();
     }); footer.append(actions);
     const updateControls = () => {
       for (const control of form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input,textarea,select')) {
         if (!editReviewHost.contains(control)) control.disabled = busy || needsCheck;
       }
       mode.disabled = busy || needsCheck || !!row; save.disabled = busy || editChecking || !!row && !needsCheck && (!editChecked || !!editReview || editMissing); cancel.disabled = busy; if (keep) keep.disabled = busy;
-      monthDay.disabled = busy || needsCheck || mode.value !== 'recurring' || frequency.value !== 'monthly';
+      repeat.show(mode.value === 'recurring', busy || needsCheck);
       cancel.hidden = needsCheck && Boolean(options.recovery);
       form.setAttribute('aria-busy', String(busy));
       save.innerHTML = renderActionLabel(saveIcon, busy ? row ? 'Saving changes…' : 'Creating schedule…' : needsCheck ? 'Check save' : row ? 'Save changes' : 'Create schedule');
@@ -896,7 +1002,7 @@ export const mountPromptSchedulesPanel = (options: {
       if (initialized && session === id) return;
       skips.close(); pauses.close();
       flushDraft(); checkpoint.suspend(); captureDraft = undefined;
-      closePreview(); ++scopeVersion; initialized = true; session = id; editing = false; busy = false; confirming = null; rows = []; loaded = false; error = listError = ''; render();
+      closePreview(); ++scopeVersion; initialized = true; session = id; editing = false; busy = false; confirming = null; uncertain = removed = undefined; confirmed = ''; rows = []; loaded = false; error = listError = ''; render();
       options.onStateChange?.({ rows, loaded, error: listError }); void refresh();
     },
     setFilter(value: AutomationChip | null) { if (filter !== value) { filter = value; render(); } },

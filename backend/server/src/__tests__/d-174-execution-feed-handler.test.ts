@@ -185,6 +185,55 @@ const ctx = (instance_id: string | null = 'webclient-1'): WsClient =>
   }) as unknown as WsClient;
 
 describe('D-174 execution.list', () => {
+  it('names a run by its recipe, as the search does, and by the code only when the recipe is gone', async () => {
+    deps.recipeNameOf = id => id === 'open-document-request' ? 'Open a document request' : undefined;
+    await append('gone', 10, { recipe_id: 'deleted-recipe' });
+    await append('known', 20, { recipe_id: 'open-document-request' });
+    const listed = (await handleExecutionList(deps, {})).runs;
+    expect(listed.map(run => [run.name, run.recipe_id])).toEqual([['Open a document request', 'open-document-request'], ['deleted-recipe', 'deleted-recipe']]);
+    expect(listed.map(run => run.name)).toEqual((await handleExecutionSearch(deps, { query: '' })).runs.map(run => run.name));
+  });
+
+  it('keeps only runs stamped with the selected start rule across pages of a shared recipe', async () => {
+    const source = { actor: 'system', source_recipe: 'recipe-a' } as const;
+    const schedule = { ...source, channel: 'schedule', cron: '0 8 * * *', schedule_id: 'one' } as const;
+    const tick = { ...source, channel: 'reactive', event_kind: 'auto_run_tick', dish_id: 'one' } as const;
+    await append('old', 10, { execution_source: schedule });
+    await append('unattributed', 20, { trigger_source: 'schedule' });
+    await append('event', 30, { execution_source: { ...tick, trigger_id: 'one' } });
+    await append('other', 40, { execution_source: { ...schedule, schedule_id: 'two' } });
+    await append('timer', 50, { execution_source: tick });
+    await append('new', 60, { execution_source: schedule });
+    const query = { recipe_id: 'recipe-a', automation_rule: { kind: 'schedule', id: 'one' }, limit: 1 } as const;
+    const first = await handleExecutionList(deps, query);
+    expect(first.automation_rule).toEqual(query.automation_rule);
+    expect(first.runs.map(run => run.run_id)).toEqual(['new']);
+    const second = await handleExecutionList(deps, { ...query, cursor: first.next_cursor! });
+    expect(second.runs.map(run => run.run_id)).toEqual(['old']);
+    expect(second.next_cursor).toBeUndefined();
+    for (const [kind, runId] of [['event_trigger', 'event'], ['auto_run', 'timer']] as const) {
+      const page = await handleExecutionList(deps, { ...query, automation_rule: { kind, id: 'one' } });
+      expect(page.runs.map(run => run.run_id)).toEqual([runId]);
+      expect(page.next_cursor).toBeUndefined();
+    }
+    await expect(handleExecutionList(deps, { automation_rule: query.automation_rule })).rejects.toThrow(/requires a recipe/);
+  });
+
+  it('keeps only what one contract started, across pages, and says that it did', async () => {
+    const app = (contract_id: string) => ({ channel: 'mcp', actor: 'contracted_user', contract_id, agent_id: 'agent', tool_call_id: 'call', mcp_token_id: 'token' }) as const;
+    await append('app-old', 10, { execution_source: app('door_alpha') });
+    await append('owner', 20, { execution_source: userSource });
+    await append('other-app', 30, { execution_source: app('door_alpha_2') });
+    await append('no-source', 40);
+    await append('app-new', 50, { execution_source: app('door_alpha') });
+    const query = { contract_id: 'door_alpha', limit: 1 };
+    const first = await handleExecutionList(deps, query);
+    expect([first.contract_id, first.runs.map((run) => run.run_id)]).toEqual(['door_alpha', ['app-new']]);
+    const second = await handleExecutionList(deps, { ...query, cursor: first.next_cursor! });
+    expect([second.runs.map((run) => run.run_id), second.next_cursor]).toEqual([['app-old'], undefined]);
+    expect(await handleExecutionList(deps, {})).not.toHaveProperty('contract_id');
+  });
+
   it('filters by status, origin, recipe_id, trigger_source, and time range', async () => {
     await append('skip-status', 100, {
       commit_status: 'failed',
@@ -274,6 +323,25 @@ describe('D-174 execution.list', () => {
     expect(byRun.get('released')).toBe('released-after-approval');
     expect(byRun.get('denied')).toBe('denied');
     expect([...byRun.values()]).not.toContain('blocked');
+  });
+
+  it('says denied for a run refused before its first step', async () => {
+    // It took no step, so it has no commit to say so: Logs read "Not allowed", then "Policy decision: allowed".
+    const refused = (code: 'RECIPE_POLICY_DENIED' | 'STEP_TIMEOUT') => ({
+      commit_status: 'failed' as const,
+      errors: [{
+        error_id: `e-${code}`, code, message: '"Send a composed email" is not available for this contract.', severity: 'fatal' as const,
+        source: { recipe_id: 'recipe-a', step_id: 'send', ingredient_slug: 'mail-send' }, details: {},
+        timestamp: '2026-12-22T12:00:00.000Z', retryable: false,
+      }] as AuditEntry['errors'],
+    });
+    await append('refused', 100, refused('RECIPE_POLICY_DENIED'));
+    await append('broke', 200, refused('STEP_TIMEOUT'));
+
+    const byRun = new Map((await handleExecutionList(deps, { limit: 10 })).runs.map((r) => [r.run_id, r.policy_result]));
+    expect(byRun.get('refused')).toBe('denied');
+    expect(byRun.get('broke')).toBe('allowed');
+    expect((await handleExecutionGet(deps, { run_id: 'refused' })).run?.gateway.policy_result).toBe('denied');
   });
 
   it('uses stored commit verdicts for policy_result and falls back only when a run has no commits', async () => {
@@ -601,6 +669,19 @@ describe('D-174 execution.get', () => {
     });
     const out = await handleExecutionGet(deps, { run_id: 'stalled-run' });
     expect(out.run.audit.error_category).toBe('stalled');
+  });
+
+  it('links a paired owner to the recorded workflow of the selected run only', async () => {
+    await append('linked-run', 500);
+    await append('other-run', 600);
+    const reader = { ...deps, workflowViews: {
+      workflowIdOf: (id: string) => id === 'linked-run' ? 'wf_1' : undefined,
+      get: async () => null, list: async () => [], chainWorkflows: () => new Map(),
+    } };
+    const owner = { ...ctx(), client_kind: 'webclient' as const };
+    expect((await handleExecutionGet(reader, { run_id: 'linked-run' }, owner)).run.workflow_id).toBe('wf_1');
+    expect((await handleExecutionGet(reader, { run_id: 'other-run' }, owner)).run.workflow_id).toBeUndefined();
+    expect((await handleExecutionGet(reader, { run_id: 'linked-run' })).run.workflow_id).toBeUndefined();
   });
 
   it('omits error_category from an ordinary failed run detail', async () => {

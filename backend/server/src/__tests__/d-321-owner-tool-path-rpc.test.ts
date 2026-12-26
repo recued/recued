@@ -230,6 +230,8 @@ describe.skipIf(process.platform === 'win32')('D-321 — the location decides a 
     await upsert({ ingredient_id: CATALOG, path });
     await exec(call);
     expect(existsSync(join(dir, 'ran'))).toBe(true);
+    // An approval in advance reads the location here, to be for the file that runs (`d-261-service.test.ts`).
+    expect(bundle.executeDeps.readOwnerToolPath?.(CATALOG)).toEqual({ binary: PROGRAM, path });
 
     rmSync(path);
     const gone = await failure();

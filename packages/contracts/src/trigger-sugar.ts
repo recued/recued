@@ -562,6 +562,15 @@ export const compileTriggerSugarEntry = (
   }
 };
 
+/** D-417 (F1) — what a file's event says of its kind, as a trigger's filter names it: the shape of its name, with
+ *  every number and month written `#` (`statement #-#.pdf`), and for a connected folder's file the shape of the folder
+ *  it is in, `''` at the connected folder's top. Made on the server (`arrival-file-key.ts`). */
+export const FILE_EVENT_NAME_SHAPE = 'record.name_shape';
+export const FILE_EVENT_FOLDER_SHAPE = 'record.folder_shape';
+/** D-417 — whether the owner sent the email a file came in, as an email's file says in its event. One they sent did not
+ *  arrive, so it starts nothing, and only a filter that names this lets one through (the owner, 2026-12-22: "yes"). */
+export const FILE_EVENT_SENT = 'record.sent';
+
 /** The dispatch-filter halves a materialized trigger row carries. */
 export interface TriggerDispatchFilter {
   /** Dotted paths into the dispatch payload → expected scalar. ALL
@@ -614,15 +623,27 @@ export type TriggerDispatchRejection =
  *  passing it would wake a `where: { notice: "price_change" }` for every
  *  purchase. On a fact, a missing path is no match.
  *
+ *  ⛔ AND EXCEPT A FILTER ON WHAT A FILE'S NAME IS LIKE (D-417 slice 3,
+ *  `FILE_EVENT_NAME_SHAPE`): it is the whole of what narrows the trigger to one
+ *  kind of file, so on an event that does not say, passing it would start the
+ *  owner's automation on every file. A path such a filter names and the event
+ *  lacks is no match.
+ *
+ *  ⛔ And a file the owner sent in an email did not arrive (`FILE_EVENT_SENT`): it starts only a row whose filter names
+ *  that. Before 2026-12-22 the Sent copy of an email started every automation on received files.
+ *
  *  ⛔ And a new email that changed nothing but the thing's `last_email_at`
  *  wakes only a row whose `fields` name it (ruling 44): "every change" (no
  *  `fields`) means a change of what the thing SAYS, so a carrier's daily
  *  "still in transit" wakes only the recipe that asked for every email.
- *  ⚠ The dispatcher calls this for every fact event, filter or not. */
+ *  ⚠ Asked for every event, whether or not the row has a filter. */
 export const triggerDispatchRejection = (
   row: TriggerDispatchFilter,
   payload: Record<string, unknown>,
 ): TriggerDispatchRejection | null => {
+  if (payload.platform === 'file' && resolvePath(payload, FILE_EVENT_SENT) === true && !Object.hasOwn(row.filter ?? {}, FILE_EVENT_SENT)) {
+    return { reason: 'payload_filter', field: FILE_EVENT_SENT };
+  }
   const strict = payload.platform === MAIL_FACT_EVENT_PLATFORM;
   if (strict) {
     // An UPDATE whose only change is the time. A creation always counts: it
@@ -644,10 +665,11 @@ export const triggerDispatchRejection = (
     }
   }
   if (row.filter !== undefined) {
+    const every = strict || Object.hasOwn(row.filter, FILE_EVENT_NAME_SHAPE);
     for (const [path, expected] of Object.entries(row.filter)) {
       const actual = resolvePath(payload, path);
       if (actual === undefined) {
-        if (strict) return { reason: 'payload_filter', field: path };
+        if (every) return { reason: 'payload_filter', field: path };
         continue;
       }
       if (actual !== expected) return { reason: 'payload_filter', field: path };

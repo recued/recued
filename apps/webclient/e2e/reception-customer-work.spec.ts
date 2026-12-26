@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { installCustomerWorkFixture } from './fixtures/customer-work.js';
+import { accountMenuAction, accountTab, jobTitleLink, openCustomerAccount, selectFollowupQueue } from './customer-work-driver.js';
 const BASE = `${HARNESS_ORIGIN}/full-app-harness.html`;
 const pane = (page: Page) => page.locator('[data-recued-webclient-content]');
 const jobNav = (page: Page) => page.getByRole('navigation', { name: 'Job sections', exact: true });
@@ -28,15 +29,29 @@ test.beforeEach(async ({ page }) => {
     await page.route('**/full-app-harness.html*', async (route) => { const response = await route.fetch(); await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': policy } }); });
 });
 test('keeps a fifty-job board compact and separates working navigation from setup', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 620 });
     await go(page);
-    await expect(board(page).locator('.job-summary')).toHaveCount(50);
-    const first = board(page).locator('.job-summary').first();
+    const cards = board(page).getByRole('article');
+    await expect(cards).toHaveCount(50);
+    const first = cards.first();
     await expect(first.locator('button,a,summary')).toHaveCount(2);
-    await expect(first).toContainText('Due 2026-10-10');
+    await expect(jobTitleLink(first)).toHaveAttribute('href', '#reception/jobs/job-1/overview');
+    await expect(first).toContainText('Due 10 October 2026');
     await expect(page.getByRole('navigation', { name: 'Customer work', exact: true })).toBeVisible();
     await expect(page.locator('[data-recued-reception-route-tabs] a')).toHaveText(['Inbox', 'Replies due', 'Customer work', 'Records', 'Manage']);
-    expect((await first.boundingBox())!.y).toBeLessThan(700);
+    await expect(board(page).getByRole('button', { name: 'Older jobs', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(first).toBeInViewport({ ratio: 1 });
+    await expect(cards.nth(1)).toBeInViewport({ ratio: 1 });
     expect((await calls(page)).some(c => c.method === 'execute' || c.method.endsWith('.reminders.list'))).toBe(false);
+    const filters = board(page).getByRole('button', { name: 'Filters', exact: true });
+    await filters.click();
+    await board(page).getByLabel('Show jobs', { exact: true }).selectOption('owner_review');
+    await board(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await expect(cards).toHaveCount(1);
+    await expect(board(page).getByRole('status').getByText('Needs owner review', { exact: true })).toBeVisible();
+    await expect(filters).toHaveAttribute('aria-expanded', 'false');
+    await expect(filters).toBeFocused();
+    await expect(cards.first().getByRole('link', { name: 'Review reply', exact: true })).toBeVisible();
 });
 test('hydrates the exact job on reload and gives an honest missing-job state', async ({ page }) => {
     await go(page, '#reception/jobs/job-55/billing');
@@ -79,10 +94,18 @@ test('keeps the job action and purchase controls in reach with a populated purch
     expect([...jobsRead]).toEqual(['job-1']);
 });
 test('native Back restores the captured board page, row and scroll position', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 620 });
     await go(page);
-    await board(page).getByRole('button', { name: 'Older jobs', exact: true }).click();
-    await expect(board(page).locator('.job-summary')).toHaveCount(13);
-    const target = board(page).locator('.job-summary').nth(8).getByRole('link', { name: 'Open job', exact: true });
+    const search = board(page).getByLabel('Search customer, quote or invoice');
+    const cards = board(page).getByRole('article');
+    await search.fill('Drawings');
+    await board(page).getByRole('button', { name: 'Search jobs', exact: true }).click();
+    await expect(board(page).getByText('“Drawings”', { exact: true })).toBeVisible();
+    await board(page).getByRole('button', { name: 'Older jobs', exact: true }).press('Enter');
+    await expect(cards).toHaveCount(13);
+    await expect(jobTitleLink(cards.first())).toBeFocused();
+    await expect(cards.first()).toBeInViewport({ ratio: 1 });
+    const target = jobTitleLink(cards.nth(8));
     await target.scrollIntoViewIfNeeded();
     const saved = await pane(page).evaluate(n => n.scrollTop);
     await target.click();
@@ -93,10 +116,11 @@ test('native Back restores the captured board page, row and scroll position', as
     await expect(jobNav(page).getByRole('link', { name: 'Overview', exact: true })).toHaveAttribute('aria-current', 'page');
     await page.goBack();
     await expect(target).toBeFocused();
-    await expect(board(page).locator('.job-summary')).toHaveCount(13);
+    await expect(cards).toHaveCount(13);
     expect(await pane(page).evaluate(n => n.scrollTop)).toBeCloseTo(saved, 0);
     await page.reload();
-    await expect(board(page).locator('.job-summary')).toHaveCount(13);
+    await expect(cards).toHaveCount(13);
+    await expect(search).toHaveValue('Drawings');
     await expect(target).toBeFocused();
     expect(await pane(page).evaluate(n => n.scrollTop)).toBeCloseTo(saved, 0);
 });
@@ -124,9 +148,9 @@ test('mobile job identity and selected section remain accessible above long acti
 test('account editing loads and enables choices before focusing the visible name field', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await go(page, '#reception/accounts');
-    await page.getByText('Account actions', { exact: true }).first().click();
+    await openCustomerAccount(page);
     await page.evaluate(() => { (window as any).__customerUxHold = 'reception.jobs.list'; });
-    await page.getByRole('button', { name: 'Edit account Morgan Studio', exact: true }).click();
+    await (await accountMenuAction(page, 'Edit account and linked jobs')).click();
     const name = page.getByRole('form', { name: 'Edit customer account', exact: true }).getByLabel('Customer account name');
     await expect(name).toBeDisabled();
     await page.evaluate(() => { (window as any).__customerUxRelease(); });
@@ -160,13 +184,13 @@ test('a loaded payment receipt reveals and focuses its heading, then returns to 
 test('account statements lead with precise summaries and an aligned ledger with collapsed detail', async ({ page }, info) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await go(page, '#reception/accounts');
-    await page.getByText('Account actions', { exact: true }).first().click();
-    await page.getByRole('button', { name: 'View account statement for Morgan Studio', exact: true }).click();
+    await openCustomerAccount(page);
+    await accountTab(page, 'Statement').click();
     const copy = page.locator('[data-account-statement-copy]');
     await expect(copy.locator('table tbody tr')).toHaveCount(2);
     expect((await copy.locator('th').first().boundingBox())!.height).toBeLessThan(45);
     expect(await copy.locator('.financial-table').evaluate(n=>n.scrollWidth>n.clientWidth)).toBe(true);
-    await expect(copy.locator('dd')).toContainText(['240.0000', '40.2468', '0.0000', '199.7532', '0.0000']);
+    await expect(copy.locator('dd')).toContainText(['£240.00', '£40.2468', '£0.00', '£199.7532', '£0.00']);
     await expect(copy.locator('details')).toHaveJSProperty('open', false);
     expect((await copy.boundingBox())!.height).toBeLessThan(900);
     await copy.getByText('Full statement and transaction history', { exact: true }).click();
@@ -183,19 +207,34 @@ test('empty work has a direct quote creation action and existing sign-offs lead 
 });
 
 
-test('collapses empty follow-up groups and omits their unused paging controls',async({page})=>{
- await go(page,'#reception/followups');const groups=page.locator('[data-customer-followup-group]');await expect(groups).toHaveCount(4);await expect.poll(async()=> (await calls(page)).filter(c=>c.method.endsWith('.reminders.list')).length).toBe(4);
- for(const group of await groups.all()){await expect(group).toHaveJSProperty('open',false);await group.locator('summary').first().click();await expect(group.getByRole('button',{name:/More .*follow-ups|Earlier .*follow-ups/})).toHaveCount(0);}
+test('selects empty follow-up queues without showing unused paging controls', async ({ page }) => {
+ await go(page, '#reception/followups');
+ await expect.poll(async () => (await calls(page)).filter(c => c.method.endsWith('.reminders.list')).length).toBe(4);
+ for (const id of ['signoff', 'completion', 'payment', 'account-payment'] as const) {
+   const group = await selectFollowupQueue(page, id);
+   await expect(page.locator('[data-customer-followup-group]:visible')).toHaveCount(1);
+   await expect(group.getByRole('button', { name: /^(Next|Previous) page of .*follow-ups$/ })).toHaveCount(0);
+   await expect(group).toContainText(/No .*follow-ups on this page/);
+ }
 });
 
-
-test('reveals follow-up load failures instead of hiding them in a collapsed group',async({page})=>{
- await page.goto(BASE+'?customer_fail=reception.signoff.reminders.list#reception/followups');const group=page.locator('[data-customer-followup-group]').first();await expect(group).toHaveJSProperty('open',true);await expect(group).toContainText('Could not load follow-ups');
+test('a due follow-up’s notice opens its own queue', async ({ page }) => {
+ await go(page, '#reception/followups/payment');
+ await expect(page.getByRole('tab', { name: 'Invoice payments' })).toHaveAttribute('aria-selected', 'true');
+ await expect(page.locator('[data-customer-followup-group]:visible')).toHaveAttribute('data-customer-followup-group', 'payment');
+ await go(page, '#reception/followups/account-payment');
+ await expect(page.getByRole('tab', { name: 'Account payments' })).toHaveAttribute('aria-selected', 'true');
 });
 
+test('shows the selected follow-up queue read error beside its retry', async ({ page }) => {
+ await page.goto(BASE + '?customer_fail=reception.signoff.reminders.list#reception/followups');
+ const group = await selectFollowupQueue(page, 'signoff');
+ await expect(group).toContainText('Could not load follow-ups');
+ await expect(group.getByRole('button', { name: 'Retry follow-ups', exact: true })).toBeVisible();
+});
 
 test('reveals sign-off requests after a handoff from a scrolled workspace',async({page})=>{
- await page.setViewportSize({width:390,height:844});await go(page,'#reception/jobs/job-1/activity');await page.locator('[data-job-timeline]:visible h3').waitFor();await pane(page).evaluate(n=>{n.scrollTop+=2000;});await page.evaluate(()=>{location.hash='#reception/signoffs';});await expect(page.locator('[data-recued-quote-signoffs]>h2')).toBeFocused();const first=page.locator('[data-signoff-history] article').first();expect((await first.boundingBox())!.y).toBeGreaterThanOrEqual(0);expect((await first.boundingBox())!.y).toBeLessThan(700);
+ await page.setViewportSize({width:390,height:844});await go(page,'#reception/jobs/job-1/activity');await page.locator('[data-job-timeline]:visible h3').waitFor();await pane(page).evaluate(n=>{n.scrollTop+=2000;});await page.evaluate(()=>{location.hash='#reception/signoffs';});await expect(page.getByRole('heading',{name:'Customer sign-offs',exact:true})).toBeFocused();const first=page.locator('[data-signoff-history] article').first();expect((await first.boundingBox())!.y).toBeGreaterThanOrEqual(0);expect((await first.boundingBox())!.y).toBeLessThan(700);
 });
 
 for (const action of ['archive', 'restore'] as const) {
@@ -259,7 +298,7 @@ for (const profile of [
             await expect(confirm).not.toBeChecked();
             await expect(confirm).toBeDisabled();
             await expect(archive).toBeDisabled();
-            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('0.0000 GBP');
+            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('£0.00');
             const writes = async () => (await calls(page)).filter(call => call.method === 'reception.jobs.archive');
             expect(await writes()).toEqual([{
                 method: 'reception.jobs.archive',
@@ -272,7 +311,7 @@ for (const profile of [
             await expect(reviewInvoice).toBeInViewport({ ratio: 1 });
             await expect(blockers.getByRole('link', { name: /^Review invoice/u })).toHaveCount(1);
             await expect(closeout.getByRole('table', { name: 'Job invoices' }).getByRole('link', { name: 'INV-M01', exact: true })).toBeVisible();
-            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('35.0000 GBP');
+            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('£35.00');
             await expect(archive).toBeDisabled();
             expect(await writes()).toHaveLength(1);
         });

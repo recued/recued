@@ -23,6 +23,7 @@ import {
 } from './execution-case-vocabulary.js';
 import {
   policyFingerprintForSpan,
+  type CaseToolLookup,
   type ExecutionCaseCompiler,
 } from './execution-case-compiler.js';
 import {
@@ -169,7 +170,7 @@ export interface ExecutionCaseLifecycleDeps {
   dissectionStore: ExecutionSpanDissectionStore;
   reportStore: ExecutionReportStore;
   compiler: ExecutionCaseCompiler;
-  registry: InternalToolRegistry;
+  registry: CaseToolLookup;
   interventionStore?: CaseInterventionStore;
   now?: () => number;
   newReportId?: () => string;
@@ -480,6 +481,10 @@ export const createExecutionCaseLifecycle = (
         input.turn_id,
       );
       if (!rootRequestId) return;
+      const anchors = deps.anchorStore.listAnchors(rootRequestId);
+      // One of its turns carried on the answers to other requests' calls too: what it did there
+      // cannot be told apart, so nothing is learned from this one.
+      if (anchors.some((anchor) => anchor.carried_on === 'several')) return;
       const span = deps.compiler.resolveSpan(rootRequestId);
       if (span.pending) return;
       // Experiment closure is an observed turn/span fact, not conditional on
@@ -524,7 +529,19 @@ export const createExecutionCaseLifecycle = (
       // so the report row would be dead weight, not a lost case. It is also not
       // the forbidden kind of filter: §4.2 rules out deriving a span from
       // TIMESTAMP PROXIMITY, and this reads the span's own durable contents.
-      if (existing.length > 0 || !span.has_substantive_flow) return;
+      if (!span.has_substantive_flow) return;
+      if (existing.length > 0) {
+        // 2026-12-25 — a yes that came as the turn before was ending: that turn closed the record,
+        // and this one, carried on with the answer, did more of the same job. The record is made
+        // again over all of it.
+        const carriedOn = anchors.some((anchor) =>
+          anchor.turn_id === input.turn_id && anchor.carried_on !== undefined);
+        if (!carriedOn || existing.some((item) =>
+          item.report.event_range.last_event_id === span.last_event_id)) return;
+        for (const item of existing) {
+          await deps.compiler.deleteSource(item.report.report_id);
+        }
+      }
       const root = deps.anchorStore.getRoot(rootRequestId);
       const rootRequest = await deps.anchorStore.readRootRequest(rootRequestId);
       if (!root || rootRequest === undefined) return;

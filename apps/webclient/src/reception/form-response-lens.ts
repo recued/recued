@@ -30,12 +30,14 @@ import {
   type Conn,
   type FormCorrectionFile,
   type FormResponse,
+  type FormResponseFormChoice,
+  FORM_RESPONSE_LIFECYCLE_STATES,
   type FormResponseListCursor,
   type FormResponseListItem,
   type ServerRecipeListEntry,
   type ServerRpcRegistry,
 } from '@recued/contracts';
-import { RunModal, renderActionLabel } from '@recued/ui-shared';
+import { RunModal, escapeHtml as e, renderActionIcon, renderActionLabel, clientTimeHtml } from '@recued/ui-shared';
 import { wireRunModal } from '../shell/run-modal.js';
 
 import {
@@ -48,10 +50,16 @@ import { listAllRecipes } from '../shell/paged-lists.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { BATCH_HISTORY, createFormResponseBatchPanel, type FormResponseBatchMethods } from './form-response-batch-panel.js';
 import { createFormCorrectionDialog } from './form-correction-dialog.js';
-import { formResponseFields, humanizeFieldName, renderFormResponseValue, renderFormResponseVisitorDetails } from './form-response-values.js';
+import { formResponseFields, renderFormResponseValue, renderFormResponseVisitorDetails } from './form-response-values.js';
 import type { FormCorrectionRpcMethod } from '@recued/contracts';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 
+import {
+  formResponseSourceLabel, hasResponseFilters, initialResponsePosition, renderResponseFilters,
+  responseListQuery, responseStatus, type ResponseListPosition,
+} from './form-response-directory.js';
+
+export { formResponseSourceLabel } from './form-response-directory.js';
 export { formResponseFields } from './form-response-values.js';
 
 /** ⛔ `execute` is taken from the CONN, not plumbed as a caller from
@@ -94,13 +102,6 @@ type PickerState =
   | { readonly status: 'error'; readonly message: string }
   | { readonly status: 'ready'; readonly matches: ReadonlyArray<FormResponseAutomationRunMatch> };
 
-const e = (value: string): string =>
-  value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-
 export const formResponseVisitorLabel = (
   response: Pick<FormResponseListItem, 'visitor'>,
 ): string =>
@@ -108,23 +109,10 @@ export const formResponseVisitorLabel = (
     ? response.visitor.email
     : 'Anonymous visitor';
 
-export const formResponseSourceLabel = (
-  response: FormResponse | FormResponseListItem,
-): string => {
-  const template = 'metadata' in response
-    ? response.metadata.template_ref
-    : response.template_ref;
-  const source = typeof template === 'string' && template.length > 0
-    ? template
-    : response.form_definition_id;
-  const shortName = source.split(/[/:]/).filter((part) => part.length > 0).at(-1);
-  return humanizeFieldName(shortName ?? source);
-};
-
 const renderTime = (timestamp: number): string => {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return e(String(timestamp));
-  return `<time datetime="${e(date.toISOString())}">${e(date.toLocaleString())}</time>`;
+  return clientTimeHtml(date);
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -189,35 +177,20 @@ const renderDetail = (
   const discovering = picker.status === 'loading';
   return `
     <section ${FR_LENS_DETAIL_ATTR}="${e(response.submission_id)}">
-      <button type="button" ${FR_LENS_ACTION_ATTR}="close">← Back to form responses</button>
+      <div class="reception-response-actions">
+        <button type="button" ${FR_LENS_ACTION_ATTR}="close">← Back to form responses</button>
+        <button type="button" ${FR_LENS_ACTION_ATTR}="corrections">Corrections</button>
+      </div>
       <div class="reception-responses-header">
         <h2 tabindex="-1">${e(formResponseVisitorLabel(response))}</h2>
-        <span class="reception-responses-pill">Accepted</span>
-      </div>
-      <dl class="reception-responses-meta">
-        <div><dt>Form</dt><dd>${e(formResponseSourceLabel(response))}</dd></div>
-        <div><dt>Form definition</dt><dd>${e(response.form_definition_id)}</dd></div>
-        <div><dt>Endpoint</dt><dd>${e(response.endpoint_id)}</dd></div>
-        <div><dt>Submitted</dt><dd>${renderTime(response.submitted_at)}</dd></div>
-        <div><dt>Accepted</dt><dd>${renderTime(response.accepted_at)}</dd></div>
-        <div><dt>Reference</dt><dd>${e(response.submission_id)}</dd></div>
-      </dl>
-      <div class="reception-responses-automation">
-        <div>
-          <strong>Continue with an automation</strong>
-          <span>Start a Kitchen recipe for future owner-accepted responses from this form. The draft reads full answers only when it runs.</span>
+        <div class="reception-response-source">
+          <strong>${e(formResponseSourceLabel(response))}</strong>
+          ${response.lifecycle_state ? `<span>Status · ${e(responseStatus(response.lifecycle_state))}</span>` : ''}
         </div>
-        <div class="reception-responses-automation-actions">
-          <a href="${e(serializeShellRoute('kitchen', 'new', 'form-response', response.form_definition_id))}">Automate this form</a>
-          ${canRun
-            ? `<button type="button" ${FR_LENS_ACTION_ATTR}="discover"${discovering
-              ? ' aria-disabled="true" aria-busy="true"'
-              : ''}>${renderActionLabel('play', discovering ? 'Looking for things that can run…' : 'Run this response')}</button>`
-            : ''}
+        <div class="reception-response-time">
+          <span class="reception-responses-pill">Accepted</span> ${renderTime(response.accepted_at)}
         </div>
       </div>
-      <button type="button" ${FR_LENS_ACTION_ATTR}="corrections">Corrections</button>
-      ${renderPicker(picker)}
       <h3>Answers</h3>
       ${fields.length === 0
         ? '<p>This response contains no submitted values.</p>'
@@ -231,35 +204,76 @@ const renderDetail = (
                 : renderFormResponseValue(field)}</dd>
             </div>`).join('')}</dl>`}
       ${renderFormResponseVisitorDetails(response.visitor_details)}
+      <details class="reception-response-reference">
+        <summary>Submission details</summary>
+        <dl class="reception-responses-meta">
+          <div><dt>Form definition</dt><dd>${e(response.form_definition_id)}</dd></div>
+          <div><dt>Endpoint</dt><dd>${e(response.endpoint_id)}</dd></div>
+          <div><dt>Submitted</dt><dd>${renderTime(response.submitted_at)}</dd></div>
+          <div><dt>Reference</dt><dd>${e(response.submission_id)}</dd></div>
+        </dl>
+      </details>
+      <div class="reception-responses-automation">
+        <div>
+          <strong>Automations</strong>
+          <span>Create a recipe for future responses${canRun ? ' or review a run for this one' : ''}.</span>
+        </div>
+        <div class="reception-responses-automation-actions">
+          <a href="${e(serializeShellRoute('kitchen', 'new', 'form-response', response.form_definition_id))}">Automate this form</a>
+          ${canRun
+            ? `<button type="button" ${FR_LENS_ACTION_ATTR}="discover"${discovering
+              ? ' aria-disabled="true" aria-busy="true"'
+              : ''}>${renderActionLabel('play', discovering ? 'Looking for things that can run…' : 'Run this response')}</button>`
+            : ''}
+        </div>
+      </div>
+      ${renderPicker(picker)}
     </section>
   `;
 };
+
+const renderRows = (
+  responses: readonly FormResponseListItem[],
+  batches: ReturnType<typeof createFormResponseBatchPanel>,
+  selected: string | null = null,
+): string => `<ul class="reception-responses-list" role="list" aria-label="Form responses">${responses.map(response => `
+    <li ${FR_LENS_ROW_ATTR}="${e(response.submission_id)}">
+      ${selected === null ? batches.row(response) : ''}
+      <button type="button" ${FR_LENS_ACTION_ATTR}="open"
+        ${FR_LENS_RECIPE_ATTR}="${e(response.submission_id)}"${selected === response.submission_id ? ' aria-current="true"' : ''}>
+        <strong>${e(formResponseVisitorLabel(response))}</strong>
+        <span class="reception-response-info">
+          <span class="reception-response-form">${e(formResponseSourceLabel(response))}</span>
+          ${renderTime(response.accepted_at)}
+        </span>
+        ${response.lifecycle_state ? `<span class="reception-response-state">${e(responseStatus(response.lifecycle_state))}</span>` : ''}
+        ${renderActionIcon('chevron-right')}
+      </button>
+    </li>`).join('')}</ul>`;
 
 const renderList = (
   responses: readonly FormResponseListItem[],
   hasMore: boolean,
   loadingMore: boolean,
   batches: ReturnType<typeof createFormResponseBatchPanel>,
+  filtered: boolean,
+  pageError: string | null,
 ): string => `
   <section>
     <h2 tabindex="-1">Form responses <span class="reception-responses-pill">read-only</span></h2>
-    ${batches.toolbar(responses.length > 0)}
+    <div class="reception-response-count">
+      <span role="status">${responses.length} ${hasMore ? 'loaded' : responses.length === 1 ? 'response' : 'responses'}</span>
+      ${filtered && !batches.selecting() ? `<button type="button" ${FR_LENS_ACTION_ATTR}="clear">Clear filters</button>` : ''}
+      ${batches.toolbar(responses.length > 0)}
+    </div>
     <div ${BATCH_HISTORY}>${batches.history()}</div>
     ${responses.length === 0
-      ? `<p ${FR_LENS_EMPTY_ATTR}>${e(FR_LENS_EMPTY_COPY)}</p>`
-      : `<ul class="reception-responses-list" role="list">${responses.map((response) => `
-          <li ${FR_LENS_ROW_ATTR}="${e(response.submission_id)}">
-            ${batches.row(response)}
-            <button type="button" ${FR_LENS_ACTION_ATTR}="open"
-              ${FR_LENS_RECIPE_ATTR}="${e(response.submission_id)}">
-              <strong>${e(formResponseVisitorLabel(response))}</strong>
-              <span>${e(formResponseSourceLabel(response))}</span>
-              <span>${renderTime(response.accepted_at)}</span>
-            </button>
-          </li>`).join('')}</ul>`}
+      ? `<p ${FR_LENS_EMPTY_ATTR}>${filtered ? 'No responses match these filters.' : e(FR_LENS_EMPTY_COPY)}</p>`
+      : renderRows(responses, batches)}
+    ${pageError ? `<p role="alert" ${FR_LENS_ERROR_ATTR}>${e(pageError)}</p>` : ''}
     ${hasMore
       ? `<button type="button" ${FR_LENS_ACTION_ATTR}="load-more" aria-disabled="${loadingMore ? 'true' : 'false'}">${
-          loadingMore ? 'Loading…' : 'Load more'
+          loadingMore ? 'Loading…' : pageError ? 'Retry loading more' : 'Load more'
         }</button>`
       : ''}
   </section>
@@ -272,7 +286,8 @@ export const RECEPTION_RESPONSES_STYLES = `
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  gap: 14px;
+  gap: 10px;
+  container: responses / inline-size;
   color: var(--fg);
   overflow-wrap: anywhere;
 }
@@ -283,7 +298,7 @@ export const RECEPTION_RESPONSES_STYLES = `
   min-width: 0;
 }
 [${FR_LENS_ROOT_ATTR}] h2 { font-size: 15px; font-weight: 680; margin: 0; }
-[${FR_LENS_ROOT_ATTR}] h3 { font-size: 13px; font-weight: 660; margin: 14px 0 6px; }
+[${FR_LENS_ROOT_ATTR}] h3 { font-size: 14px; font-weight: 660; margin: 0; }
 [${FR_LENS_ROOT_ATTR}] [${FR_LENS_ACTION_ATTR}]:not([${FR_LENS_ACTION_ATTR}="open"]),
 [${FR_LENS_ROOT_ATTR}] .reception-responses-automation-actions a {
   box-sizing: border-box;
@@ -314,24 +329,94 @@ export const RECEPTION_RESPONSES_STYLES = `
 [${FR_LENS_ROOT_ATTR}] [${FR_LENS_ACTION_ATTR}] > svg { flex-shrink: 0; }
 [${FR_LENS_ROOT_ATTR}] [${FR_LENS_ACTION_ATTR}][hidden] { display: none; }
 .reception-responses-pill { display: inline-block; max-width: 100%; flex: 0 0 auto; padding: 2px 8px; border-radius: 999px; background: var(--surface-sunk); color: var(--fg-muted); font-size: 11px; font-weight: 640; white-space: nowrap; }
-.reception-responses-list { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
-.reception-responses-list li { border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
-.reception-responses-list button { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; width: 100%; max-width: 100%; padding: 12px 14px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.reception-responses-list span { color: var(--fg-muted); font-size: 12px; }
-.reception-responses-header { display: flex; width: 100%; min-width: 0; max-width: 100%; align-items: center; flex-wrap: wrap; gap: 10px; }
-.reception-responses-header h2 { min-width: 0; max-width: 100%; flex: 1 1 180px; overflow-wrap: anywhere; }
-.reception-responses-meta, .reception-responses-fields { display: grid; gap: 8px; margin: 12px 0; }
-.reception-responses-meta dt, .reception-responses-fields dt { color: var(--fg-muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-.reception-responses-meta dd, .reception-responses-fields dd { margin: 2px 0 0; font-size: 13px; }
+.reception-response-filters {
+  display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(9rem, .8fr);
+  gap: 8px; margin: 0; padding: 0; border: 0;
+}
+.reception-response-filters label { position: relative; display: flex; align-items: center; }
+.reception-response-filters label svg { position: absolute; left: 10px; pointer-events: none; color: var(--fg-muted); }
+.reception-response-filters :is(input,select), .reception-batch-controls button, .reception-batch-panel button {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--fg);
+  min-height: var(--records-height,40px); padding: 6px 10px; font: inherit;
+}
+.reception-response-filters :is(input,select) { width: 100%; }
+[data-recued-webclient-content] [${FR_LENS_ROOT_ATTR}] .reception-response-filters input[type=search][data-response-filter] { padding-inline-start: 36px; }
+.reception-response-count, .reception-response-actions, .reception-response-source, .reception-response-time {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+}
+.reception-response-results > section { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.reception-response-results :is(.reception-responses-list, [${FR_LENS_EMPTY_ATTR}], [${FR_LENS_ERROR_ATTR}], [${BATCH_HISTORY}]) { width: 100%; }
+.reception-response-results [${BATCH_HISTORY}]:empty { display: none; }
+.reception-response-count { flex: 1 1 auto; }
+.reception-response-count > span, .reception-response-time, .reception-response-source span { color: var(--fg-muted); font-size: 12px; }
+.reception-response-count .reception-batch-controls { margin-inline-start: auto; }
+.reception-response-actions { justify-content: space-between; }
+.reception-responses-list {
+  width: 100%; margin: 0; padding: 0; list-style: none; border-radius: 11px;
+  border: 1px solid var(--border); background: var(--surface); container: answers / inline-size;
+}
+.reception-responses-list li + li { border-top: 1px solid var(--border); }
+.reception-responses-list button {
+  display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) 6rem 11rem 16px;
+  gap: 4px 12px; align-items: center; width: 100%; max-width: 100%; padding: 13px 14px;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere;
+}
+.reception-responses-list button:is(:focus,[aria-current]) { background: var(--accent-weak); box-shadow: inset 3px 0 var(--accent); }
+.reception-responses-list button:hover:not(:focus,[aria-current]) { background: var(--surface-sunk); }
+.reception-responses-list button:is(:hover,[aria-current]) strong { color: var(--accent); }
+.reception-responses-list :is(span,time,svg) { color: var(--fg-muted); font-size: 12px; }
+.reception-response-info { display: contents; }
+.reception-responses-list time { grid-area: 1 / 4; text-align: end; }
+.reception-responses-list svg { grid-column: 5; }
+.reception-response-state {
+  justify-self: start; padding: 2px 8px; border-radius: 20px; background: var(--surface-sunk); font-weight: 600;
+}
+.reception-response-review { min-height: calc(100dvh - 130px); display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; align-items: start; }
+.reception-response-review > .reception-responses-list { display: none; }
+[${FR_LENS_DETAIL_ATTR}] { display: grid; gap: 10px; }
+.reception-responses-header { display: flex; width: 100%; min-width: 0; max-width: 100%; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+[${FR_LENS_ROOT_ATTR}] .reception-responses-header h2 { flex-basis: 100%; font-size: 18px; overflow-wrap: anywhere; }
+.reception-responses-meta, .reception-responses-fields {
+  display: grid; gap: 12px; margin: 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+}
+.reception-responses-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.reception-responses-fields > div { display: grid; grid-template-columns: minmax(0, 30%) minmax(0, 1fr); gap: 4px 12px; }
+.reception-responses-meta dt, .reception-responses-fields dt { color: var(--fg-muted); font-size: 12px; font-weight: 600; }
+.reception-responses-meta dd, .reception-responses-fields dd { margin: 0; font-size: 13px; white-space: pre-wrap; }
+.reception-response-reference summary { padding-block: 10px; color: var(--fg-muted); font-weight: 600; cursor: pointer; }
+@container responses (min-width: 720px) {
+  .reception-response-review:has(> ul) { grid-template-columns: minmax(0, 38%) minmax(0, 1fr); }
+  .reception-response-review > .reception-responses-list {
+    display: block; overflow: auto; max-height: max(15rem, 100dvh - 152px); position: sticky; top: calc(var(--records-height) + 12px);
+  }
+}
+@container responses (max-width: 600px) {
+  .reception-response-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .reception-response-filters label { grid-column: 1 / -1; }
+  .reception-responses-fields > div, .reception-responses-meta { grid-template-columns: minmax(0, 1fr); }
+  [${FR_LENS_ROOT_ATTR}] .reception-response-actions [${FR_LENS_ACTION_ATTR}] { font-size: 12px; padding-inline: 8px; }
+}
+@container answers (max-width: 680px) {
+  .reception-responses-list button { grid-template-columns: minmax(0, 1fr) auto 16px; gap: 3px 8px; padding: 10px 12px; }
+  .reception-responses-list strong { grid-column: 1; }
+  .reception-response-state { grid-area: 1 / 2; }
+  .reception-response-info { display: flex; grid-area: 2 / 1 / 3 / 3; flex-wrap: wrap; gap: 0 12px; justify-content: space-between; }
+  .reception-responses-list svg { grid-area: 1 / 3 / span 2; }
+}
+@container answers (max-width: 300px) {
+  .reception-responses-list strong { grid-column: 1 / 3; }
+  .reception-response-state { grid-area: 2 / 2; }
+  .reception-response-info { grid-area: 2 / 1; }
+}
 .reception-responses-automation { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface-sunk); }
 .reception-responses-automation span { display: block; color: var(--fg-muted); font-size: 12px; }
 .reception-responses-automation-actions { display: flex; max-width: 100%; flex-wrap: wrap; gap: 8px; align-items: center; }
-.reception-batch-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.reception-batch-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .reception-batch-panel { display: grid; min-width: 0; gap: 8px; margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 11px; }
 .reception-batch-panel h3, .reception-batch-panel p { margin: 0; }
 .reception-batch-panel label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .reception-batch-panel select { max-width: 100%; min-width: 0; }
-.reception-batch-controls button, .reception-batch-panel button { min-height: 36px; font: inherit; }
+.reception-batch-controls button, .reception-batch-panel button { cursor: pointer; font-weight: 600; }
 .reception-batch-controls button[aria-disabled="true"], .reception-batch-panel button[aria-disabled="true"] { opacity: .6; }
 .reception-responses-list li:has(> input[data-response-batch-action]) { display: flex; align-items: center; gap: 4px; }
 .reception-responses-list input[data-response-batch-action] { flex-shrink: 0; margin-inline-start: 12px; }
@@ -346,6 +431,7 @@ export const RECEPTION_RESPONSES_STYLES = `
 // ════════════════════════════════════════════════════════════════
 
 export interface ReceptionFormResponseLensOptions {
+  position?: ResponseListPosition;
   /** D-269 step 1 — the server's resolved IANA zone, forwarded to the run
    *  modal's scheduled-activation stamp. Absent ⇒ this browser's, as before. */
   serverTimeZone?: () => string | undefined;
@@ -387,6 +473,12 @@ export const mountReceptionFormResponseLens = (
   root.setAttribute(FR_LENS_ROOT_ATTR, '');
   opts.host.appendChild(root);
 
+  const scroller = () => root.closest?.<HTMLElement>('[data-recued-webclient-content]');
+  const position = opts.position ?? initialResponsePosition();
+  let choices: readonly FormResponseFormChoice[] | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let returnTop = 0;
+  let pageError: string | null = null;
   let responses: readonly FormResponseListItem[] = [];
   let cursor: FormResponseListCursor | null = null;
   let loadingMore = false;
@@ -508,7 +600,13 @@ export const mountReceptionFormResponseLens = (
 
   const restoreResponseFocus = (target: ResponseFocusTarget | null): void => {
     if (target === null) return;
-    responseFocusElement(target)?.focus?.({ preventScroll: true });
+    const control = responseFocusElement(target);
+    control?.focus?.({ preventScroll: true });
+    if (target.kind === 'detail-back' || target.kind === 'detail-heading') {
+      queryOne('.reception-response-review')?.scrollIntoView({ block: 'start' });
+    } else {
+      control?.scrollIntoView?.({ block: 'nearest' });
+    }
   };
 
   const activePaginationFocus = (): ResponseFocusTarget | null => {
@@ -535,6 +633,7 @@ export const mountReceptionFormResponseLens = (
       ? ' aria-disabled="true" aria-busy="true"'
       : '';
     const retryLabel = retryingList ? 'Retrying…' : 'Retry';
+    const clear = hasResponseFilters(position) ? `<button type="button" ${FR_LENS_ACTION_ATTR}="clear">Clear filters</button>` : '';
     const listRetry = `<button type="button" ${FR_LENS_ACTION_ATTR}="retry-list" ${FR_LENS_RETRY_ATTR}${retryStateAttrs}>${renderActionLabel('refresh', retryLabel)}</button>`;
     const detailRetryStateAttrs = retryingDetail
       ? ' aria-disabled="true" aria-busy="true"'
@@ -544,11 +643,11 @@ export const mountReceptionFormResponseLens = (
     const errorBlock = error === null
       ? ''
       : listLoadFailed
-        ? `<div ${FR_LENS_ERROR_ATTR} role="${retryingList ? 'status' : 'alert'}">${e(error)} ${listRetry}</div>`
+        ? `<div ${FR_LENS_ERROR_ATTR} role="${retryingList ? 'status' : 'alert'}">${e(error)} ${listRetry} ${clear}</div>`
         : `<p ${FR_LENS_ERROR_ATTR} role="${retryingDetail ? 'status' : 'alert'}">${e(error)}</p>`;
     let body: string;
     if (loading) {
-      body = '<p>Loading form responses…</p>';
+      body = '<p role="status">Loading form responses…</p>';
     } else if (detailId !== null) {
       body = loadingDetail && !retryingDetail
         ? `<section ${FR_LENS_DETAIL_ATTR}="${e(detailId)}">
@@ -569,10 +668,43 @@ export const mountReceptionFormResponseLens = (
       // opposite claims (the same defect the records panel's test forbids).
       body = '';
     } else {
-      body = renderList(responses, cursor !== null, loadingMore, batches);
+      body = renderList(responses, cursor !== null, loadingMore, batches, hasResponseFilters(position), pageError);
     }
     const batchFocus = batches.captureFocus(root);
-    root.innerHTML = `<style>${RECEPTION_RESPONSES_STYLES}</style>${errorBlock}${body}`;
+    if (detailId !== null && !loading) {
+      const offset = queryOne('.reception-responses-list')?.scrollTop ?? 0;
+      const expanded = queryOne('.reception-response-reference[open]') && detail !== null;
+      root.innerHTML = `<style>${RECEPTION_RESPONSES_STYLES}</style>
+        <div class="reception-response-review">
+          ${responses.length ? renderRows(responses, batches, detailId) : ''}
+          <div class="reception-response-reader">${errorBlock}${body}</div>
+        </div>`;
+      if (expanded) queryOne('.reception-response-reference')?.setAttribute('open', '');
+      const list = queryOne('.reception-responses-list');
+      const current = queryOne('[aria-current="true"]');
+      if (list && current && list.clientHeight) {
+        list.scrollTop = offset;
+        const top = current.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        if (top < 0 || top + current.offsetHeight > list.clientHeight) {
+          list.scrollTop += top - (list.clientHeight - current.offsetHeight) / 2;
+        }
+      }
+    } else {
+      // Leave the actual input and selects mounted through filtering and batch
+      // refreshes, including the caret, composition and on-screen keyboard.
+      const results = queryOne('.reception-response-results');
+      const controls = queryOne('.reception-response-filters') as HTMLFieldSetElement | null;
+      const content = errorBlock + body;
+      if (results && controls) {
+        controls.disabled = batches.selecting();
+        results.innerHTML = content;
+      } else {
+        root.innerHTML = `<style>${RECEPTION_RESPONSES_STYLES}</style>
+          ${choices ? renderResponseFilters(position, choices) : ''}
+          <div class="reception-response-results">${content}</div>`;
+        if (batches.selecting()) queryOne('.reception-response-filters')?.setAttribute('disabled', '');
+      }
+    }
     restoreResponseFocus(focus);
     if (!focus) batches.restoreFocus(root, batchFocus);
   };
@@ -584,64 +716,98 @@ export const mountReceptionFormResponseLens = (
         ? { kind: 'list-retry' }
         : null;
     loading = true;
+    loadingMore = false;
+    pageError = null;
     retryingList = retryFocus;
     if (!retryFocus) error = null;
     render(pendingFocus);
+    const query = responseListQuery(position);
     try {
-      const result = await opts.conn('form_response.list', {});
+      // Choices cover the entire collection. Their presence also confirms
+      // that this server supports email search, including beyond page one.
+      const result = await opts.conn('form_response.list', {
+        ...query, ...(choices === null ? { include_form_choices: true } : {}),
+      });
       if (disposed || mine !== generation) return;
-      const shouldAdvanceFocus = pendingFocus !== null
-        && ownsResponseFocus(pendingFocus);
+      choices = result.form_choices ?? choices;
+      if (!choices && hasResponseFilters(position)) {
+        throw new Error('This server cannot filter responses. Clear the filters to show all responses.');
+      }
       responses = result.responses;
       cursor = result.next_cursor ?? null;
-      loading = false;
-      retryingList = false;
+      // Rebuild the requested depth from fresh cursors. The other tab never
+      // retains private results, and a newly accepted row can shift every page.
+      let pages = 1;
+      while (cursor && pages < position.pages) {
+        const next = await opts.conn('form_response.list', { ...query, before: cursor });
+        if (disposed || mine !== generation) return;
+        responses = [...responses, ...next.responses];
+        cursor = next.next_cursor ?? null;
+        pages++;
+      }
+      position.pages = pages;
       error = null;
-      render(shouldAdvanceFocus ? { kind: 'list-heading' } : null);
     } catch (err) {
       if (disposed || mine !== generation) return;
-      const shouldRestoreFocus = pendingFocus !== null
-        && ownsResponseFocus(pendingFocus);
-      loading = false;
-      retryingList = false;
+      responses = [];
+      cursor = null;
       error = errMessage(err);
-      render(shouldRestoreFocus ? pendingFocus : null);
+    }
+    const owned = pendingFocus !== null && ownsResponseFocus(pendingFocus);
+    loading = false;
+    retryingList = false;
+    render(owned && !error ? { kind: 'list-heading' } : owned ? pendingFocus : null);
+    const pane = scroller();
+    if (!error && position.scrollTop && pane && !owned) pane.scrollTop = position.scrollTop;
+  };
+
+  const filter = (delay = false): void => {
+    clearTimeout(searchTimer);
+    position.pages = 1;
+    position.scrollTop = 0;
+    responses = [];
+    cursor = null;
+    if (delay) {
+      // Invalidate pagination as soon as text changes, before debouncing
+      // the next server read. A late page belongs to the previous query.
+      generation++;
+      loading = true;
+      retryingList = false;
+      error = null;
+      render();
+      searchTimer = setTimeout(() => void load(), 200);
+    } else {
+      void load();
     }
   };
 
   const loadMore = async (): Promise<void> => {
-    if (cursor === null || loadingMore) return;
+    if (cursor === null || loadingMore || loading) return;
+    const mine = generation;
     loadingMore = true;
-    error = null;
-    const pendingFocus: ResponseFocusTarget = { kind: 'load-more' };
-    let firstAppendedId: string | null = null;
-    render(pendingFocus);
+    pageError = null;
+    let firstAppendedId: string | undefined;
+    let advance = false;
+    render({ kind: 'load-more' });
     try {
-      // ⛔ `before`, not `cursor` — the query's keyset field is EXCLUSIVE and named for what
-      // it means. A wrong key here silently returns page 1 again (an infinite "Load more").
-      const result = await opts.conn('form_response.list', { before: cursor });
-      if (disposed) return;
-      firstAppendedId = result.responses[0]?.submission_id ?? null;
+      const result = await opts.conn('form_response.list', { ...responseListQuery(position), before: cursor });
+      if (disposed || mine !== generation) return;
+      firstAppendedId = result.responses[0]?.submission_id;
+      // Never jump over a full page of new rows just to keep Load more focused.
+      advance = result.responses.length > 1 || !result.next_cursor;
       responses = [...responses, ...result.responses];
       cursor = result.next_cursor ?? null;
+      position.pages++;
     } catch (err) {
-      if (disposed) return;
-      error = errMessage(err);
-    } finally {
-      if (!disposed) {
-        const focus = activePaginationFocus();
-        loadingMore = false;
-        // Opening a row while pagination is in flight makes the detail renderer the new owner.
-        // Keep the appended cache, but do not rebuild that detail underneath the user's focus.
-        if (detailId === null) {
-          render(
-            focus?.kind === 'load-more' && cursor === null
-              ? { kind: 'row', submissionId: firstAppendedId ?? '' }
-              : focus,
-          );
-        }
-      }
+      if (disposed || mine !== generation) return;
+      pageError = errMessage(err);
     }
+    loadingMore = false;
+    if (detailId !== null) return;
+    const focus = activePaginationFocus();
+    render(focus?.kind === 'load-more' && advance
+      ? { kind: 'row', submissionId: firstAppendedId ?? responses.at(-1)?.submission_id ?? '' }
+      : focus);
   };
 
   const open = async (
@@ -649,6 +815,8 @@ export const mountReceptionFormResponseLens = (
     focusDetail = false,
     retryFocus = false,
   ): Promise<void> => {
+    if (disposed) return;
+    if (detailId === null) returnTop = scroller()?.scrollTop ?? 0;
     const pendingFocus: ResponseFocusTarget | null = retryFocus
       ? ownsResponseFocus({ kind: 'detail-retry' })
         ? { kind: 'detail-retry' }
@@ -707,7 +875,10 @@ export const mountReceptionFormResponseLens = (
     retryingDetail = false;
     picker = { status: 'idle' };
     error = null;
-    render(returnId === null ? null : { kind: 'row', submissionId: returnId });
+    render();
+    const pane = scroller();
+    if (pane) pane.scrollTop = returnTop;
+    if (returnId !== null) restoreResponseFocus({ kind: 'row', submissionId: returnId });
   };
 
   const discover = async (): Promise<void> => {
@@ -786,6 +957,13 @@ export const mountReceptionFormResponseLens = (
     if (actionTarget === null) return;
     const action = actionTarget.getAttribute(FR_LENS_ACTION_ATTR);
     if (action === null) return;
+    if (action === 'clear' && !batches.selecting()) {
+      Object.assign(position, initialResponsePosition());
+      queryOne('.reception-response-filters')?.remove();
+      filter();
+      queryOne('[data-response-filter="email"]')?.focus();
+      return;
+    }
     if (action === 'open') {
       const id = actionTarget.getAttribute(FR_LENS_RECIPE_ATTR);
       if (id !== null) void open(id, true);
@@ -841,11 +1019,32 @@ export const mountReceptionFormResponseLens = (
       if (recipeId !== null) review(recipeId);
     }
   };
-  const onChange = (ev: Event): void => {
-    const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
-    if (target && typeof target.getAttribute === 'function') batches.change(target);
+  const onInput = (ev: Event): void => {
+    const target = ev.target as HTMLInputElement;
+    if (target.getAttribute('data-response-filter') !== 'email' || batches.selecting()) return;
+    position.email = target.value;
+    filter(true);
   };
 
+  const onChange = (ev: Event): void => {
+    const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
+    if (!target || typeof target.getAttribute !== 'function') return;
+    const field = target.getAttribute('data-response-filter');
+    if (!field) return batches.change(target);
+    if (batches.selecting()) return;
+    const value = target.value;
+    if (field === 'form' && (!value || choices?.some(form => form.form_definition_id === value))) {
+      position.formId = value;
+      filter();
+    } else if (field === 'status') {
+      const status = FORM_RESPONSE_LIFECYCLE_STATES.find(state => state === value);
+      if (value && !status) return;
+      position.status = status ?? '';
+      filter();
+    }
+  };
+
+  root.addEventListener('input', onInput);
   root.addEventListener('click', onClick);
   root.addEventListener('change', onChange);
   if (canRun) batches.mount();
@@ -857,7 +1056,10 @@ export const mountReceptionFormResponseLens = (
     open,
     dispose: () => {
       if (disposed) return;
+      if (!loading && !error) position.scrollTop = detailId === null ? scroller()?.scrollTop ?? 0 : returnTop;
       disposed = true;
+      clearTimeout(searchTimer);
+      root.removeEventListener('input', onInput);
       attachmentPreview?.abort();
       root.removeEventListener('click', onClick);
       root.removeEventListener('change', onChange);

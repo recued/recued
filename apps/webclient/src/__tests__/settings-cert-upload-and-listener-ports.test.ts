@@ -48,6 +48,9 @@ import {
   TLS_CERTS_UPLOAD_FORM_ATTR,
   TLS_CERTS_UPLOAD_DRAFT_STATUS_ATTR,
   TLS_UPLOAD_ISSUE_COPY,
+  TLS_CERTS_PANEL_ATTR,
+  TLS_CERTS_PRIVATE_KEY_SHOW_ATTR,
+  TLS_CERTIFICATES_PANEL_STYLES,
   extractUploadIssues,
   mountTlsCertificatesPanel,
   type TlsDomainListCaller,
@@ -55,6 +58,7 @@ import {
   type TlsDomainUploadCaller,
   type TlsCertificatesUploadFormValues,
 } from '../settings/tls-certificates.js';
+import { SECRET_STATE_ATTR, secretFieldCss } from '../shell/secret-on-screen.js';
 import type {
   HostnameAddRequest,
   HostnameListResponse,
@@ -651,6 +655,28 @@ describe('Certificates — inventory read recovery', () => {
 });
 
 describe('Certificates — BYO upload panel', () => {
+  // Secret on screen: the private key stays the box's value, but the box paints discs until Show.
+  it('paints only the private-key box as discs until Show, toggled in place', async () => {
+    const { host, mount } = await mountCerts({ runUpload: vi.fn<TlsDomainUploadCaller>() });
+    mount.openUpload();
+    const key = findByAttrValue(host, TLS_CERTS_UPLOAD_FIELD_ATTR, 'private_key_pem')!;
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('hidden');
+    for (const name of ['domain', 'cert_pem', 'chain_pem'] as const) {
+      expect(findByAttrValue(host, TLS_CERTS_UPLOAD_FIELD_ATTR, name)!.getAttribute(SECRET_STATE_ATTR)).toBeNull();
+    }
+    expect(TLS_CERTIFICATES_PANEL_STYLES).toContain(secretFieldCss(`[${TLS_CERTS_PANEL_ATTR}]`));
+    const toggles = findAllByAttr(host, TLS_CERTS_PRIVATE_KEY_SHOW_ATTR);
+    expect(toggles).toHaveLength(1);
+    const show = toggles[0]!;
+    expect(show.textContent).toBe('Show the key');
+    show.click();
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('shown');
+    expect(show.textContent).toBe('Hide the key');
+    show.click();
+    expect(key.getAttribute(SECRET_STATE_ATTR)).toBe('hidden');
+    expect(show.textContent).toBe('Show the key');
+  });
+
   it.each([
     ['domain', ' ', 'You need to give a name.'],
     ['cert_pem', 'not a certificate', 'Certificate must be a PEM block'],
@@ -986,6 +1012,25 @@ describe('Certificates — BYO upload panel', () => {
 
     expect(runRemove).toHaveBeenCalledWith({ domain: 'server.example.com' });
     expect(mount.getState().remove.domain).toBeNull();
+  });
+
+  it('offers direct removal only for an uploaded certificate in a mixed inventory', async () => {
+    const runRemove = vi.fn(async () => ({ removed: true }));
+    const { host, mount } = await mountCerts({ runRemove, entries: [
+      certEntry(),
+      certEntry({ domain: 'address.recued.net', source: 'pro_acme' }),
+      certEntry({ domain: 'managed.example.com', source: 'pro_acme_custom' }),
+    ] });
+    const remove = 'data-recued-tls-certs-remove-open';
+    for (const domain of ['address.recued.net', 'managed.example.com']) {
+      expect(findByAttrValue(host, remove, domain)).toBeNull();
+      mount.openRemove(domain);
+      expect(mount.getState().remove.domain).toBeNull();
+      await mount.confirmRemove();
+    }
+    expect(runRemove).not.toHaveBeenCalled();
+    findByAttrValue(host, remove, 'server.example.com')!.click();
+    expect(mount.getState().remove.domain).toBe('server.example.com');
   });
 
   it('renders no Remove action when the host wired no remove caller', async () => {

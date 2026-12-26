@@ -14,7 +14,7 @@ import { withAskAdviceDecisions } from '../composition/bin/wire-notification-blo
 import { makeContractHandlers } from '../contract-handler.js';
 import { handlePendingAsks } from '../history-handler.js';
 import type { MailFactAiEmail } from '../mail-facts/ai-pass.js';
-import { createOwnerAskAdvisor, OWNER_ASK_ADVICE_SYSTEM_PROMPT, type OwnerAskAdviceAsk } from '../owner-ask-advice.js';
+import { createOwnerAskAdvisor, OWNER_ASK_ADVICE_SYSTEM_PROMPT, triggerEmailRefOf, type OwnerAskAdviceAsk } from '../owner-ask-advice.js';
 import { createContractStore, type ContractStore } from '../storage/contract-store.js';
 import { createOwnerAskAdviceStore, type OwnerAskAdviceStore } from '../storage/owner-ask-advice-store.js';
 
@@ -148,6 +148,21 @@ describe('D-410 ruling 19 — the advisor, on a held pack action the owner switc
     expect(mail.result).toMatchObject({ [PII_ENTITY_MARKER_KEY]: 'mail', from: EMAIL.from, subject: EMAIL.subject,
       body_text: EMAIL.body_text });
     expect(w.advisor.adviceOf(askFor('cp_2'))).toMatchObject({ state: 'ready', read: { message: { from: 'ana@shop.example' } } });
+  });
+
+  it('a mail fact\'s run reads the email its fact was read from, not its thing as an email', () => {
+    // The thing's own slug is its fact's type: a mailbox by that name must not be read for it.
+    const fact = { event: { topic: ['data', 'mail_fact', 'bill', 'thing', 'created'], payload: {
+      platform: 'mail_fact', slug: 'bill', entity_type: 'thing', record_id: 'thing_1',
+      record: { thing_id: 'thing_1', issuer: 'Acme Power', fact: { fact_id: 'fact_1', email: { slug: 'gmail', record_id: 'm1' } } },
+    } } };
+    expect(triggerEmailRefOf(fact)).toEqual({ slug: 'gmail', record_id: 'm1' });
+    const noEmail = { event: { payload: { ...fact.event.payload, record: { thing_id: 'thing_1' } } } };
+    expect(triggerEmailRefOf(noEmail)).toBeNull();
+    // An email's own event names it itself, as before.
+    expect(triggerEmailRefOf({ event: { payload: { platform: 'data', slug: 'gmail', record_id: 'm1' } } }))
+      .toEqual({ slug: 'gmail', record_id: 'm1' });
+    expect(triggerEmailRefOf(undefined)).toBeNull();
   });
 
   it('nothing for the switch off, another kind of ask, a built-in tool\'s hold, a gone checkpoint, or the ask raised again', async () => {

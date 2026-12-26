@@ -13,7 +13,9 @@
 
 import { describe, expect, it } from 'vitest';
 import { Readable } from 'node:stream';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createRuntimeConfigStore } from '@recued/config';
 import { createServerHandlerSet } from '../server.js';
 import { createMcpHttpDispatch, type McpDeps } from '../mcp-server.js';
 
@@ -168,6 +170,50 @@ describe('createServerHandlerSet — mcp role wiring', () => {
       state = 'running';
       expect((await call()).statusCode).toBe(200);
     } finally { handlerSet.close(); }
+  });
+
+  it('lets each key ask as often as the owner set, here and elsewhere, and a changed setting counts at once (D-426 § 10)', async () => {
+    const runtimeConfig = createRuntimeConfigStore({});
+    const handlerSet = createServerHandlerSet({
+      runtimeConfig,
+      mcpHttpDeps: {
+        verifier: () => true,
+        cheapToVerify: (key) => key === 'cheap',
+        dispatch: async () => ({ jsonrpc: '2.0', id: 1, result: {} }),
+      },
+    });
+    const server = createServer((req, res) => { void handlerSet.handlers.mcp!(req, res); });
+    await new Promise<void>((done) => { server.listen(0, '127.0.0.1', done); });
+    const url = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/mcp`;
+    /** The answers to so many calls, one after the other, and what the last one was told. */
+    const ask = async (times: number, key: string, headers: Record<string, string> = {}) => {
+      const answers = new Set<number>();
+      let told: string | null = null;
+      for (let i = 0; i < times; i += 1) {
+        const res = await fetch(url, { method: 'POST', body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+          headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers } });
+        await res.text(); answers.add(res.status); told = res.headers.get('ratelimit-policy');
+      }
+      return { answers: [...answers], told };
+    };
+    try {
+      // A tunnel on this computer names who it is for.
+      const elsewhere = { 'cf-connecting-ip': '203.0.113.9' };
+      expect(await ask(70, 'cheap')).toEqual({ answers: [200], told: '"key";q=600;w=60' });
+      expect(await ask(70, 'cheap', elsewhere)).toEqual({ answers: [200], told: '"key";q=600;w=60' });
+      runtimeConfig.set('mcp.remote_calls_per_minute', 5);
+      expect(await ask(10, 'cheap', elsewhere)).toEqual({ answers: [200, 429], told: '"key";q=5;w=60' });
+      expect(await ask(10, 'cheap')).toEqual({ answers: [200], told: '"key";q=600;w=60' });
+      // One number for all: whoever is elsewhere has it too, unless they have their own.
+      runtimeConfig.set('mcp.calls_per_minute', 3);
+      expect(await ask(10, 'cheap')).toEqual({ answers: [200, 429], told: '"key";q=3;w=60' });
+      runtimeConfig.set('mcp.remote_calls_per_minute', 0);
+      expect((await ask(1, 'cheap', elsewhere)).told).toBe('"key";q=3;w=60');
+    } finally {
+      handlerSet.close();
+      server.closeAllConnections();
+      await new Promise((done) => { server.close(done); });
+    }
   });
 
   it('returns 401 on the mcp role when bearer is missing (handler is wired)', async () => {

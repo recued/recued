@@ -18,6 +18,7 @@ import { PACK_COPY_SUFFIX, readOwnerToolPathRow } from '@recued/contracts';
 
 import { createCliBinaryPathResolver } from './cli-binary-reachability.js';
 import { findProgramOutsidePath, type OutsidePathOptions } from './cli-path-diagnosis.js';
+import { windowsScriptMissesNode } from './windows-program-start.js';
 
 /** D-346 — the catalog whose location row a catalog's program reads: its own; or,
  *  for a Kitchen copy with none of its own, its original's.
@@ -100,12 +101,15 @@ export const ownerLocationFolders = (path: string, opts: OutsidePathOptions = {}
 };
 
 /** The interpreter a program run from `path` names and cannot reach, even with
- *  `folders` added: the run would fail inside `env`, so the page says why. */
+ *  `folders` added: the run would fail inside `env`, or on Windows have no Node
+ *  for npm's script, so the page says why. */
 export const unreachableInterpreter = (
   path: string,
   folders: readonly string[],
   serverPath: string = process.env.PATH ?? '',
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined => {
+  if (platform === 'win32') return windowsScriptMissesNode(path, [serverPath, ...folders].join(';')) ? 'node.exe' : undefined;
   const interpreter = scriptInterpreter(path);
   if (interpreter === undefined) return undefined;
   const reach = createCliBinaryPathResolver({ path: [serverPath, ...folders].join(':'), delimiter: ':' });

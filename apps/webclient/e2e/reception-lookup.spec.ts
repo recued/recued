@@ -103,6 +103,31 @@ test('a request link refreshes its status and uses the same unavailable page aft
   }
 });
 
+test('an AI answer fits a narrow public page with its heading below the section title', async ({ page }) => {
+  const lookup = await startLookup(async () => ({
+    kind: 'completed',
+    uses_ai: true,
+    render: [{ type: 'ai_analysis', label: 'Review', data: {
+      summary: '# Materials\n\n| Order | Item |\n|---|---|\n| 5 | ' + 'Oak'.repeat(30) + ' |',
+      reasoning: 'First line\nSecond line',
+    } }],
+  }));
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(lookup.url);
+    const title = page.getByRole('heading', { name: 'Review', level: 4 });
+    const heading = page.getByRole('heading', { name: 'Materials', level: 5 });
+    await expect(heading).toBeVisible();
+    expect(await heading.evaluate(node => parseFloat(getComputedStyle(node).fontSize)))
+      .toBeLessThan(await title.evaluate(node => parseFloat(getComputedStyle(node).fontSize)));
+    const table = page.getByRole('region', { name: 'Table', exact: true });
+    expect(await table.evaluate(node => node.scrollWidth > node.clientWidth && node.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    expect(await page.locator('.ai-reasoning').innerText()).toBe('First line\nSecond line');
+  } finally {
+    await lookup.close();
+  }
+});
+
 test('the AI notice precedes recipe output and its link works by keyboard', async ({ page, browserName }) => {
   const notice = 'Parts of this page were produced using AI.';
   const update = 'The latest project drawings are ready for your review.';

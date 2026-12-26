@@ -15,6 +15,7 @@ import type { WsClient } from '../ws-server.js';
 import { createSituationQuery } from '../situations/query.js';
 import { createSituationAccess } from '../situations/access.js';
 import { CLOSE_DAY_ASK, CLOSE_DAY_NOTHING_ON, createScheduledSituations } from '../situations/scheduled-situations.js';
+import { createPursuitStepOffers } from '../situations/pursuit-steps.js';
 import { createYoursService } from '../situations/yours-service.js';
 import { makeYoursHandlers } from '../situations/yours-handler.js';
 import { createSituationStore } from '../storage/situation-store.js';
@@ -188,10 +189,12 @@ describe('D-343 slice 4 — Close the day, beside the Agenda', () => {
 describe('2026-11-30 — How often: the evening asks as often as each pursuit says', () => {
   // The owner: "yea build how often, it is a better way for user to see what to expect from model". Daily asks every
   // evening, as Ask me in the evening always did; weekly and monthly ask once that has passed since the later of the
-  // owner's last session and the last evening that asked.
+  // owner's last session and the last evening that asked. 2026-12-16 (D-342 §84; the owner: "go with your proposal", of
+  // the evening following the scale) — each on its step's days instead, by the morning's own scale, an evening's ask
+  // counted as one: with no date, a daily one every fifth of its evenings, a weekly one every other week.
   const DAY = 86_400_000;
   const evening = (f: ReturnType<typeof fixture>) => f.closing().at(-1)!.text.split('\n').find(line => /^Pursuits?: /u.test(line)) ?? '(none)';
-  it('asks a daily one every evening, a weekly one once a week and not after a session, a monthly one once a month', async () => {
+  it('asks each on its step\'s days: with no date, a daily one every fifth evening, a weekly one every other week and not after a session, a monthly one once a month', async () => {
     const f = fixture();
     const piano = f.pursuit('Practise piano', { evening: true, how_often: 'daily' });
     const spanish = f.pursuit('Learn Spanish', { evening: true });
@@ -199,41 +202,45 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return evening(f); };
     // Never asked and never done: each is asked the first evening.
     expect(await send(0)).toBe('Pursuits: Learn Spanish, Paint and Practise piano');
-    // The next evenings, the daily one only; a week on, the weekly one again.
-    expect(await send(1)).toBe('Pursuit: Practise piano');
-    expect(await send(6)).toBe('Pursuit: Practise piano');
-    expect(await send(7)).toBe('Pursuits: Learn Spanish and Practise piano');
-    // The owner records Spanish on day 9: a week after that session, not after the ask, it is asked again.
+    // The next four evenings, none; the fifth, the daily one.
+    for (const day of [1, 2, 3, 4]) expect(await send(day), `day ${String(day)}`).toBe('(none)');
+    expect(await send(5)).toBe('Pursuit: Practise piano');
+    // The owner records Spanish on day 9: two weeks after that session, not after the ask, it is asked again. The daily
+    // one, due since day 10, the first evening sent after.
     const ref = { collection: 'asset', id: spanish.id };
     f.setClock(EVENING + 9 * DAY);
     createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: 'Spanish lesson', when: { from: EVENING + 9 * DAY - 3_600_000,
       to: EVENING + 9 * DAY - 1_800_000 }, people: [], subjects: [ref], evidence: [ref], basis: 'declared', assembly_rule: 'owner_record.v1',
       storage_reason: 'owner_record', sensitive: [], outcome: 'done' } as never, EVENING + 9 * DAY);
     expect(await send(14)).toBe('Pursuit: Practise piano');
-    // A daily one is asked every evening, a session that day recorded or not.
+    // A session on the daily one: not asked that evening, and five of its days on from it.
     createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: 'Piano', when: { from: EVENING + 16 * DAY - 3_600_000,
       to: EVENING + 16 * DAY - 1_800_000 }, people: [], subjects: [{ collection: 'asset', id: piano.id }], evidence: [{ collection: 'asset', id: piano.id }],
       basis: 'declared', assembly_rule: 'owner_record.v1', storage_reason: 'owner_record', sensitive: [], outcome: 'done' } as never, EVENING + 16 * DAY - 1_800_000);
-    expect(await send(16)).toBe('Pursuits: Learn Spanish and Practise piano');
-    // The monthly one a month after it was asked, not a day before; Spanish, asked on day 29, not again on day 30.
-    expect(await send(29)).toBe('Pursuits: Learn Spanish and Practise piano');
-    expect(await send(30)).toBe('Pursuits: Paint and Practise piano');
+    expect(await send(16)).toBe('(none)');
+    expect(await send(21)).toBe('Pursuit: Practise piano');
+    expect(await send(23)).toBe('Pursuit: Learn Spanish');
+    // The monthly one a month after it was asked, not a day before.
+    expect(await send(29)).toBe('Pursuit: Practise piano');
+    expect(await send(30)).toBe('Pursuit: Paint');
   });
   it('does not count a session recorded skipped as done', async () => {
     const f = fixture();
     const spanish = f.pursuit('Learn Spanish', { evening: true });
     const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return evening(f); };
     expect(await send(0)).toBe('Pursuit: Learn Spanish');
-    // Skipped on day 5: not a session, so a week after the ask it is asked again.
+    // Skipped on day 5: not a session, so two weeks after the ask (every other week with no date, D-342 §84) it is asked
+    // again.
     const ref = { collection: 'asset', id: spanish.id };
     createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: 'Spanish lesson', when: { from: EVENING + 5 * DAY - 3_600_000,
       to: EVENING + 5 * DAY - 1_800_000 }, people: [], subjects: [ref], evidence: [ref], basis: 'declared', assembly_rule: 'owner_record.v1',
       storage_reason: 'owner_record', sensitive: [], outcome: 'skipped' } as never, EVENING + 5 * DAY);
-    expect(await send(7)).toBe('Pursuit: Learn Spanish');
+    expect(await send(14)).toBe('Pursuit: Learn Spanish');
   });
   // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of weekend
   //   or every x day?") — and only on its Days of week: a daily one each of them, another on the first of them once due.
-  it('asks only on its Days of week: a daily one each of them, a weekly one on the first of them once due (2026-12-05)', async () => {
+  //   2026-12-16 (D-342 §84) — each on its step's days of them.
+  it('asks only on its Days of week, on its step\'s days of them (2026-12-05)', async () => {
     const f = fixture();
     f.pursuit('Long run', { evening: true, how_often: 'daily', days: ['sat', 'sun'] });
     const spanish = f.pursuit('Learn Spanish', { evening: true, days: ['tue', 'thu'] });
@@ -242,21 +249,23 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return evening(f); };
     // Monday the 19th: neither.
     expect(await send(0)).toBe('Pursuit: Read more');
-    // Tuesday: Spanish, never asked before; Thursday, two days on: not again within its week.
-    expect(await send(1)).toBe('Pursuits: Learn Spanish and Read more');
-    expect(await send(3)).toBe('Pursuit: Read more');
-    // Saturday and Sunday: the long run each evening.
+    // Tuesday: Spanish, never asked before; Thursday, two days on: none (Read more's fifth evening is Saturday).
+    expect(await send(1)).toBe('Pursuit: Learn Spanish');
+    expect(await send(3)).toBe('(none)');
+    // Saturday: the long run, never asked, and Read more; Sunday, neither (the long run on every fourth of its days).
     expect(await send(5)).toBe('Pursuits: Long run and Read more');
-    expect(await send(6)).toBe('Pursuits: Long run and Read more');
-    // A week after the Tuesday is Tuesday the 27th: Spanish again, and the long run not on a weekday.
-    expect(await send(7)).toBe('Pursuit: Read more');
-    expect(await send(8)).toBe('Pursuits: Learn Spanish and Read more');
-    // A reply to Saturday's notice on Monday still asks what Saturday's asked.
+    expect(await send(6)).toBe('(none)');
+    // A reply to Saturday's notice on Sunday still asks what Saturday's asked.
     expect(f.scheduled.closingPursuits('2026-10-24').filter(pursuit => pursuit.evening).map(pursuit => pursuit.name)).toEqual(['Long run', 'Read more']);
-    // Asked on Tuesday the 27th and then moved to Wednesdays: a reply to that evening's notice still asks what it asked.
-    f.work.writeAsset({ id: spanish.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, settings: { days: ['wed'] } } as never, EVENING + 8 * DAY);
-    expect(f.scheduled.closingPursuits('2026-10-27').find(pursuit => pursuit.name === 'Learn Spanish')?.evening).toBe(true);
-    expect(f.scheduled.closingPursuits('2026-10-29').find(pursuit => pursuit.name === 'Learn Spanish')?.evening).toBe(false);
+    // Spanish's due days a week apart from the Tuesday, the 27th and 3 November: on the second, and the long run on none
+    // of the weekdays between.
+    expect(await send(8)).toBe('(none)');
+    expect(await send(10)).toBe('Pursuit: Read more');
+    expect(await send(15)).toBe('Pursuits: Learn Spanish and Read more');
+    // Asked on Tuesday 3 November and then moved to Wednesdays: a reply to that evening's notice still asks what it asked.
+    f.work.writeAsset({ id: spanish.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, settings: { days: ['wed'] } } as never, EVENING + 15 * DAY);
+    expect(f.scheduled.closingPursuits('2026-11-03').find(pursuit => pursuit.name === 'Learn Spanish')?.evening).toBe(true);
+    expect(f.scheduled.closingPursuits('2026-11-05').find(pursuit => pursuit.name === 'Learn Spanish')?.evening).toBe(false);
   });
   // 2026-12-08 (D-342 §47; the owner: "as long as user is able to take it off") — How often Off: never asked, though Ask me in
   //   the evening is on; back on, asked again; an evening that asked keeps, for a reply, what it asked.
@@ -268,13 +277,15 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     const turn = (how: string, at: number) => f.work.writeAsset({ id: piano.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
       settings: { how_often: how } } as never, at);
     expect(await send(0)).toBe('Pursuit: Read more');
-    expect(await send(1)).toBe('Pursuit: Read more');
+    // Never asked nor done, the piano would be asked at once: Off, it is not.
+    expect(await send(1)).toBe('(none)');
     turn('daily', EVENING + 2 * DAY - 3_600_000);
-    expect(await send(2)).toBe('Pursuits: Practise piano and Read more');
-    // Asked on Wednesday the 21st, then turned Off: a reply to that evening's notice still asks what it asked; the next evening not.
+    expect(await send(2)).toBe('Pursuit: Practise piano');
+    // Asked on Wednesday the 21st, then turned Off: a reply to that evening's notice still asks what it asked; the evening
+    // it would be due again (five of its days on, D-342 §84) not.
     turn('off', EVENING + 2 * DAY + 60_000);
     expect(f.scheduled.closingPursuits('2026-10-21').find(pursuit => pursuit.name === 'Practise piano')?.evening).toBe(true);
-    expect(await send(3)).toBe('Pursuit: Read more');
+    expect(await send(7)).toBe('Pursuit: Read more');
   });
   it('lists for a reply what that evening asked: a weekly one asked that day is asked about all of it, and cited on the next', async () => {
     const f = fixture();
@@ -297,13 +308,14 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     const debate = f.pursuit('Debate club', {}, { belongs_to: lawyer.id });
     const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return evening(f); };
     expect(await send(0)).toBe('Pursuit: Become a lawyer');
-    // Debate practice on day 5: a week after it, not after the ask, the lawyer is asked again.
+    // Debate practice on day 5: two weeks after it (every other week with no date, D-342 §84), not after the ask, the
+    // lawyer is asked again.
     const ref = { collection: 'asset', id: debate.id };
     createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: 'Debate practice', when: { from: EVENING + 5 * DAY - 3_600_000,
       to: EVENING + 5 * DAY - 1_800_000 }, people: [], subjects: [ref], evidence: [ref], basis: 'declared', assembly_rule: 'owner_record.v1',
       storage_reason: 'owner_record', sensitive: [], outcome: 'done' } as never, EVENING + 5 * DAY);
-    expect(await send(7)).toBe('(none)');
-    expect(await send(12)).toBe('Pursuit: Become a lawyer');
+    expect(await send(14)).toBe('(none)');
+    expect(await send(19)).toBe('Pursuit: Become a lawyer');
   });
   // 2026-12-06 (D-342 §35; the owner: "a completed tasks contribute to the pursuit") — a task done for a pursuit, or for a
   //   part of it, is a session on it; one made and not done is not.
@@ -315,11 +327,12 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     const dispatchers = createWorkEntityDispatchers({ store: f.work, resolver: createWorkEntityResolver(f.work), now: () => EVENING + DAY });
     expect(await send(0)).toBe('Pursuit: Become a lawyer');
     const { task } = await dispatchers.taskCreate({ title: 'Prepare the motion', pursuit_ids: [debate.id] });
-    expect(await send(7)).toBe('Pursuit: Become a lawyer');
-    // Done on day 8: a week after it, not after the ask of day 7, the lawyer is asked again.
-    await dispatchers.taskMarkDone({ id: task.id, completed_at: EVENING + 8 * DAY - 7_200_000 });
-    expect(await send(14)).toBe('(none)');
-    expect(await send(15)).toBe('Pursuit: Become a lawyer');
+    // Two weeks on (every other week with no date, D-342 §84): the task not done, so asked.
+    expect(await send(14)).toBe('Pursuit: Become a lawyer');
+    // Done on day 15: two weeks after it, not after the ask of day 14, the lawyer is asked again.
+    await dispatchers.taskMarkDone({ id: task.id, completed_at: EVENING + 15 * DAY - 7_200_000 });
+    expect(await send(28)).toBe('(none)');
+    expect(await send(29)).toBe('Pursuit: Become a lawyer');
   });
 });
 
@@ -384,6 +397,43 @@ describe('2026-12-02 — a pursuit\'s target number in the close\'s line', () =>
     f.pursuit('Sit the B1 exam', { evening: true }, { dates: { target_on: '2026-11-30' } } as never);
     expect(f.scheduled.closingPursuits('2026-10-19').find(pursuit => pursuit.name === 'Sit the B1 exam')).toMatchObject({ progress: 'target date 2026-11-30, asked about then' });
   });
+  // 2026-12-24 (D-342 §104) — a marathon after 50 km: on its own evening its number is still to be reached, as the first
+  //   one's was.
+  it('calls a long distance run before reached only once its day is past (D-342 §104)', async () => {
+    const f = fixture(); const DAY = 86_400_000;
+    const run = f.pursuit('Run the marathon', { evening: true }, { dates: { target_on: '2026-10-25' },
+      attributes: { target: '42.2 km', target_kind: 'best' },
+      readings: { progress: { value: 35.4, unit: 'km', as_of: EVENING - 60 * DAY, evidence: [] } } } as never);
+    f.work.writeAsset({ id: run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
+      readings: { progress: { value: 50, unit: 'km', as_of: EVENING - 40 * DAY, evidence: [] } } } as never, EVENING - 40 * DAY);
+    const marathon = (day: string) => f.scheduled.closingPursuits(day).find(pursuit => pursuit.id === run.id)!;
+    expect(marathon('2026-10-24')).toMatchObject({ progress: 'best 50 km, higher is better; target date 2026-10-25, asked about then' });
+    expect(marathon('2026-10-25')).toMatchObject({ progress: 'best 50 km, higher is better; target 42.2 km', has_target: true,
+      past_date: '2026-10-25' });
+    expect(marathon('2026-10-26')).toMatchObject({ progress: 'best 50 km, higher is better; target 42.2 km, reached' });
+    expect(marathon('2026-10-26').has_target).toBeUndefined();
+  });
+  // 2026-12-20 (D-342 §92; the owner: "for something simple like 5km … the goal is reachable in a month rather than the set
+  //   5 months … current may not really allow natural early completion?", then "go ahead with the early finish fix too") —
+  //   "Run 5 km without stopping" by a birthday six weeks off, reached, was asked nothing: its line named the date alone.
+  it('names a number still to reach beside a target date still to come, marked for the close; reached, the date alone (D-342 §92)', async () => {
+    const f = fixture();
+    const at = (value: number, unit: string) => ({ progress: { value, unit, as_of: EVENING - 86_400_000, evidence: [] } });
+    f.pursuit('Run 5 km without stopping', { evening: true }, { dates: { target_on: '2026-11-30' },
+      attributes: { target: '5 km', target_kind: 'best' }, readings: at(4.1, 'km') } as never);
+    f.pursuit('Learn Spanish', { evening: true }, { dates: { target_on: '2026-11-30' }, attributes: { target: '20 units' }, readings: at(20, 'units') } as never);
+    const line = (name: string, day = '2026-10-19') => f.scheduled.closingPursuits(day).find(pursuit => pursuit.name === name)!;
+    expect(line('Run 5 km without stopping')).toMatchObject({ progress: 'best 4.1 km, higher is better; target 5 km; target date 2026-11-30, asked about then',
+      early_target: true });
+    expect(line('Run 5 km without stopping').has_target).toBeUndefined();
+    // Reached already: the date alone and no mark, as a race's long run at its distance reads.
+    expect(line('Learn Spanish')).toMatchObject({ progress: 'progress 20 units; target date 2026-11-30, asked about then' });
+    expect(line('Learn Spanish').early_target).toBeUndefined();
+    // On its day: the number, and the date's own question, as before.
+    expect(line('Run 5 km without stopping', '2026-11-30')).toMatchObject({ progress: 'best 4.1 km, higher is better; target 5 km', has_target: true,
+      past_date: '2026-11-30' });
+    expect(line('Run 5 km without stopping', '2026-11-30').early_target).toBeUndefined();
+  });
 });
 
 // 2026-12-13 (D-342 §77; the owner: "do #3") — a close keeps a pursuit it listed once the owner ends it while the close is
@@ -442,6 +492,73 @@ describe('2026-12-02 (the year time-lapse) — the evening asks once how a pursu
     expect(await send(6)).toEqual(['Run a half marathon: its target date is today. How did it go?']);
     expect(await send(7)).toEqual([]);
   });
+  // 2026-12-15 (D-342 §80; the owner: "go with #1") — a milestone carries the pursuit whose path it is on, private or not, for
+  //   the close to name: told only its name and date, the pursuits demo's third year recorded "That's the Christmas milestone
+  //   done." and never ended it.
+  it('gives a milestone the pursuit it is a milestone of, its name and whether it is private, and gives other pursuits none', () => {
+    const f = fixture();
+    const piano = f.pursuit('Play the piano again', { evening: true });
+    const violin = f.pursuit('Learn the violin', { sensitive: true });
+    f.pursuit('Carols for the family', { milestone: true }, { belongs_to: piano.id, dates: { target_on: '2026-10-19' } } as never);
+    f.pursuit('Play at the recital', { milestone: true }, { belongs_to: violin.id, dates: { target_on: '2026-10-25' } } as never);
+    // A part that is no milestone has none.
+    f.pursuit('Learn the Canon', {}, { belongs_to: piano.id } as never);
+    const of = Object.fromEntries(f.scheduled.closingPursuits('2026-10-19').map(pursuit => [pursuit.name, pursuit.milestone_of ?? null]));
+    expect(of).toEqual({ 'Carols for the family': { name: 'Play the piano again', private: false }, 'Learn the Canon': null,
+      'Learn the violin': null, 'Play at the recital': { name: 'Learn the violin', private: true }, 'Play the piano again': null });
+  });
+});
+
+describe('2026-12-21 (D-342 §93) — a milestone past its date is asked again until it is reached, moved or let go', () => {
+  // The owner: "fix the milestone date question too". The pursuits demo's case 1 had "Climbing the stairs at work without
+  // getting out of breath" (6 March) and "A place on the certificate course at Coolock" (3 April) still "ahead" at the end
+  // of May: each evening's notice asked once, on its day; the reply did not say, and the close did not ask.
+  const DAY = 86_400_000;
+  const dateLines = (f: ReturnType<typeof fixture>) => f.closing().at(-1)!.text.split('\n').filter(line => line.includes('its target date'));
+  const asksOf = (f: ReturnType<typeof fixture>) => f.closing().at(-1)!.text.split('\n').find(line => /^Pursuits?: /u.test(line)) ?? '';
+  const dayOf = (days: number) => new Date(EVENING + days * DAY).toISOString().slice(0, 10);
+  const write = (f: ReturnType<typeof fixture>, id: string, change: Record<string, unknown>, at: number) =>
+    f.work.writeAsset({ id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, ...change } as never, at);
+  it('asks of a milestone on the evenings its pursuit is asked about, its date gone by, until moved or ended; a pursuit once', async () => {
+    const f = fixture();
+    const piano = f.pursuit('Play the piano again', { evening: true, how_often: 'daily' });
+    const carols = f.pursuit('Carols for the family', { milestone: true }, { belongs_to: piano.id, dates: { target_on: '2026-10-19' } } as never);
+    f.pursuit('Run a half marathon', { evening: true, how_often: 'daily' }, { dates: { target_on: '2026-10-19' } } as never);
+    const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return dateLines(f); };
+    expect(await send(0)).toEqual(['Carols for the family: its target date is today. How did it go?',
+      'Run a half marathon: its target date is today. How did it go?']);
+    // Not answered: the milestone again, on exactly the evenings that ask about its pursuit, and the close of each has its
+    // date to ask by; the pursuit with a date of its own, once.
+    const again: number[] = [];
+    for (let days = 1; days <= 10; days += 1) {
+      const lines = await send(days);
+      const withIt = asksOf(f).includes('Play the piano again');
+      expect(lines).toEqual(withIt ? ['Carols for the family: its target date was Mon 19 Oct. How did it go?'] : []);
+      if (!withIt) continue;
+      again.push(days);
+      expect(f.scheduled.closingPursuits(dayOf(days)).filter(pursuit => pursuit.past_date !== undefined)
+        .map(pursuit => [pursuit.name, pursuit.past_date, pursuit.milestone_of?.name])).toEqual([['Carols for the family', '2026-10-19', 'Play the piano again']]);
+    }
+    expect(again.length).toBeGreaterThan(0);
+    // Moved: nothing until its new date comes, then asked that evening whatever its pursuit's.
+    write(f, carols.id, { dates: { target_on: dayOf(14) } }, EVENING + 10 * DAY + 60_000);
+    for (let days = 11; days <= 13; days += 1) expect(await send(days)).toEqual([]);
+    expect(await send(14)).toEqual(['Carols for the family: its target date is today. How did it go?']);
+    // Reached: asked no more.
+    write(f, carols.id, { status: 'retired', attributes: { ended_as: 'reached' } }, EVENING + 14 * DAY + 60_000);
+    for (let days = 15; days <= 24; days += 1) expect(await send(days)).toEqual([]);
+  });
+  it('asks it again only on an evening that asks about its pursuit: not while that pursuit has no evening question or is Off', async () => {
+    const f = fixture();
+    const quiet = f.pursuit('Learn Spanish', { how_often: 'daily' });
+    f.pursuit('Unit 5 test', { milestone: true }, { belongs_to: quiet.id, dates: { target_on: '2026-10-18' } } as never);
+    const off = f.pursuit('Paint', { evening: true, how_often: 'off' });
+    f.pursuit('The gallery show', { milestone: true }, { belongs_to: off.id, dates: { target_on: '2026-10-17' } } as never);
+    const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return dateLines(f); };
+    // Their dates went by unasked before today: each asked once, as before (the date come), and not again.
+    expect(await send(0)).toEqual(['The gallery show: its target date was Sat 17 Oct. How did it go?', 'Unit 5 test: its target date was Sun 18 Oct. How did it go?']);
+    for (let days = 1; days <= 10; days += 1) expect(await send(days)).toEqual([]);
+  });
 });
 
 describe('2026-12-08 — no evening question for a pursuit the owner said no to until a day (D-342 §51)', () => {
@@ -457,8 +574,9 @@ describe('2026-12-08 — no evening question for a pursuit the owner said no to 
       outcome: 'skipped', declined: true, reason: 'moving house', until: '2026-10-22' } as never, EVENING);
     const send = async (days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return evening(f); };
     expect(await send(0)).toBe('Pursuit: Read more');
-    expect(await send(2)).toBe('Pursuit: Read more');
-    expect(await send(3)).toBe('Pursuits: Practise piano and Read more');
+    // Never asked nor done, the piano would be asked at once: paused, it is not (Read more's next is its fifth evening).
+    expect(await send(2)).toBe('(none)');
+    expect(await send(3)).toBe('Pursuit: Practise piano');
   });
   // 2026-12-11 (D-342 §52; the owner: "yes do the pause lift") — and asks of it again once the owner ends the pause before
   //   its day, from Yours.
@@ -474,7 +592,7 @@ describe('2026-12-08 — no evening question for a pursuit the owner said no to 
     expect(await send(0)).toBe('Pursuit: Read more');
     f.setClock(EVENING + DAY - 3_600_000);
     await f.change({ action: 'asset.update', id: piano.id, patch: { settings: { pause_lifted_at: EVENING + DAY - 3_600_000 } } });
-    expect(await send(1)).toBe('Pursuits: Practise piano and Read more');
+    expect(await send(1)).toBe('Pursuit: Practise piano');
   });
 });
 
@@ -503,23 +621,27 @@ describe('2026-11-30 — what a pursuit\'s page and a day\'s record read of the 
   // The owner: "it is a better way for user to see what to expect from model". And the season drive's day 2: "Strength
   // session done, no run today", a close that asked about two meetings, and a record that left the run out.
   const DAY = 86_400_000;
-  it('says on a pursuit\'s page which evening asks next, the evening notices agreeing; every evening for a daily one; none while Close the day is off', async () => {
+  it('says on a pursuit\'s page which evening asks next, the evening notices agreeing, a daily one\'s too; none while Close the day is off', async () => {
     const f = fixture();
     await f.change({ action: 'close_day.update', settings: { enabled: true } });
     const spanish = f.pursuit('Learn Spanish', { evening: true });
     const piano = f.pursuit('Practise piano', { evening: true, how_often: 'daily' });
     const read = f.pursuit('Read more', {});
     const page = async (id: string) => (await f.yours.snapshot({ asset_id: id })).pursuit_schedule?.evening;
-    // Never asked and never done: this evening.
+    // Never asked and never done: this evening, a daily one too (2026-12-16, D-342 §84: no longer every evening).
     expect(await page(spanish.id)).toEqual({ from: '2026-10-19' });
-    expect(await page(piano.id)).toEqual({ every_evening: true });
+    expect(await page(piano.id)).toEqual({ from: '2026-10-19' });
     expect(await page(read.id)).toBeUndefined();
     await f.change({ action: 'close_day.send_now' });
-    // Asked this evening: the next a week on, and the notices ask it then and not the evening before.
-    expect(await page(spanish.id)).toEqual({ from: '2026-10-26', last_on: '2026-10-19' });
+    // Asked this evening: the next on its step's days, with no date two weeks on and a daily one five days on, and the
+    // notices ask each then and not the evening before.
+    expect(await page(spanish.id)).toEqual({ from: '2026-11-02', last_on: '2026-10-19' });
+    expect(await page(piano.id)).toEqual({ from: '2026-10-24', last_on: '2026-10-19' });
     const asks = (days: number) => { f.setClock(EVENING + days * DAY); return f.scheduled.eveningPursuits().map(pursuit => pursuit.name); };
-    expect(asks(6)).toEqual(['Practise piano']);
-    expect(asks(7)).toEqual(['Learn Spanish', 'Practise piano']);
+    expect(asks(4)).toEqual([]);
+    expect(asks(5)).toEqual(['Practise piano']);
+    expect(asks(13)).toEqual(['Practise piano']);
+    expect(asks(14)).toEqual(['Learn Spanish', 'Practise piano']);
     await f.change({ action: 'close_day.update', settings: { enabled: false } });
     expect(await page(spanish.id)).toEqual({ off: 'close_day_off' });
   });
@@ -626,5 +748,110 @@ describe('D-343 slice 4 — the pursuits a reply to the evening notice lists', (
     expect(access.eveningPursuits(owner)).toEqual([{ title: 'Learn Spanish', ref: { collection: 'asset', id: 'p1' }, private: false },
       { title: 'Run a marathon', ref: { collection: 'asset', id: 'p2' }, private: true }]);
     expect(access.eveningPursuits(app)).toEqual([]);
+  });
+});
+
+describe('2026-12-16 (D-342 §84 slice 4) — two noes running in a date\'s last weeks: the evening asks once whether it still stands', () => {
+  // The owner: "two cases to look for: 1) when user still says no"; the spec: "Two noes running in the every-due-day stretch
+  // end it: the close asks once whether the date still stands (kept, moved, or let go), and the scale follows the answer."
+  const DAY = 86_400_000;
+  const owner = { kind: 'owner', ref: 'owner' };
+  const made = Date.parse('2026-06-01T00:00:00Z');
+  type F = ReturnType<typeof fixture>;
+  const checkLines = (f: F) => f.closing().at(-1)!.text.split('\n').filter(line => line.endsWith('still the date?'));
+  /** A session or a no (until a day) on the evening of `iso`. */
+  const said = (f: F, id: string, iso: string, outcome: 'done' | 'no', until?: string) => {
+    const ref = { collection: 'asset', id }; const at = Date.parse(`${iso}T18:00:00Z`);
+    createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: 'Piano', when: { from: at, to: at + 60_000 },
+      people: [], subjects: [ref], evidence: [ref], basis: 'declared', assembly_rule: 'owner_record.v1', storage_reason: 'owner_record', sensitive: [],
+      ...(outcome === 'done' ? { outcome: 'done' } : { outcome: 'skipped', declined: true, ...(until !== undefined ? { until } : {}) }) } as never, at + 60_000);
+  };
+  const write = (f: F, patch: Record<string, unknown>, at = made) => f.work.writeAsset({ source_id: 'recued.asset', source: owner, ...patch } as never, at);
+  const piano = (f: F, settings: Record<string, unknown> = {}) => write(f, { name: 'Play the piano again', class_id: PURSUIT_CLASS_ID,
+    settings: { how_often: 'daily', evening: true, ...settings } });
+  const wedding = (f: F, of: { id: string }, on: string) => write(f, { name: 'Play at Ciara\'s wedding', class_id: PURSUIT_CLASS_ID, belongs_to: of.id,
+    settings: { milestone: true }, dates: { target_on: on } });
+  const send = async (f: F, days: number) => { f.setClock(EVENING + days * DAY); await f.change({ action: 'close_day.send_now' }); return checkLines(f); };
+  const marked = (f: F, day: string) => f.scheduled.closingPursuits(day).filter(pursuit => pursuit.date_asked !== undefined)
+    .map(pursuit => [pursuit.name, pursuit.evening, pursuit.date_asked]);
+
+  it('asks of the milestone the evening after the second no, once; a second run asks nothing; a date moved since, once it has two', async () => {
+    const f = fixture();
+    const p = piano(f); const m = wedding(f, p, '2026-11-14');
+    // Its last weeks run from 12 October: done on the 13th, no on the 15th and the 17th.
+    said(f, p.id, '2026-10-13', 'done'); said(f, p.id, '2026-10-15', 'no'); said(f, p.id, '2026-10-17', 'no');
+    expect(await send(f, 0)).toEqual(['Play at Ciara\'s wedding: is Sat 14 Nov still the date?']);
+    // That evening's close marks it among the pursuits it cites, for what the owner says of it.
+    expect(marked(f, '2026-10-19')).toEqual([['Play at Ciara\'s wedding', false, '2026-11-14']]);
+    // Once: the next evening neither asks nor marks it. The ask kept the date: its last weeks are back, the piano asked
+    //   about again the next evening (at its floor, five days after the evening before).
+    expect(await send(f, 1)).toEqual([]);
+    expect(marked(f, '2026-10-20')).toEqual([]);
+    expect(f.closing().at(-1)!.text).toContain('Pursuit: Play the piano again');
+    // Two noes more end its last weeks again, unasked: this date was asked about.
+    said(f, p.id, '2026-10-21', 'no'); said(f, p.id, '2026-10-22', 'no');
+    expect(await send(f, 4)).toEqual([]);
+    // The owner moves it two days on: counted afresh from then. Two noes after, the new date is asked about, once.
+    write(f, { id: m.id, dates: { target_on: '2026-11-16' } }, EVENING + 4 * DAY + 60_000);
+    expect(await send(f, 5)).toEqual([]);
+    said(f, p.id, '2026-10-25', 'no'); said(f, p.id, '2026-10-26', 'no');
+    expect(await send(f, 7)).toEqual(['Play at Ciara\'s wedding: is Mon 16 Nov still the date?']);
+    expect(await send(f, 8)).toEqual([]);
+  });
+
+  it('asks of a pursuit by its own date, a private one unnamed; none while paused or Off, nor on the date, whose evening asks how it went', async () => {
+    // Its own date, private: named as the notice names it.
+    const own = fixture();
+    const violin = write(own, { name: 'Learn the violin', class_id: PURSUIT_CLASS_ID, settings: { how_often: 'daily', sensitive: true },
+      dates: { target_on: '2026-11-14' } });
+    said(own, violin.id, '2026-10-15', 'no'); said(own, violin.id, '2026-10-17', 'no');
+    expect(await send(own, 0)).toEqual(['A pursuit in Yours: is Sat 14 Nov still the date?']);
+    expect(marked(own, '2026-10-19')).toEqual([['Learn the violin', false, '2026-11-14']]);
+    // Paused by the second no until the 25th: asked that evening, its first back.
+    const paused = fixture();
+    const p = piano(paused); wedding(paused, p, '2026-11-14');
+    said(paused, p.id, '2026-10-15', 'no'); said(paused, p.id, '2026-10-17', 'no', '2026-10-25');
+    expect(await send(paused, 0)).toEqual([]);
+    expect(await send(paused, 5)).toEqual([]);
+    expect(await send(paused, 6)).toEqual(['Play at Ciara\'s wedding: is Sat 14 Nov still the date?']);
+    // Off: never.
+    const off = fixture();
+    const q = piano(off, { how_often: 'off' }); wedding(off, q, '2026-11-14');
+    said(off, q.id, '2026-10-15', 'no'); said(off, q.id, '2026-10-17', 'no');
+    expect(await send(off, 0)).toEqual([]);
+    // Its date today: the evening asks how it went, not whether it stands.
+    const today = fixture();
+    const r = piano(today); wedding(today, r, '2026-10-19');
+    said(today, r.id, '2026-10-16', 'no'); said(today, r.id, '2026-10-18', 'no');
+    expect(await send(today, 0)).toEqual([]);
+    expect(today.closing().at(-1)!.text).toContain('Play at Ciara\'s wedding: its target date is today. How did it go?');
+  });
+});
+
+// 2026-12-22 (D-343 §10.54; the owner chose "Both") — case 1's year 2, 22 April: "At 09:00, as this morning
+//   said, I asked my tutor … for a reference", the degree application's step, was recorded under Work that
+//   helps people, the day's other pursuit; the close listed the application to cite with nothing of its step.
+describe('2026-12-22 — the close gives beside a pursuit the step this morning gave it (D-343 §10.54)', () => {
+  it('reads it from its time on, that day only, and only from a daily Agenda for the day it goes', async () => {
+    const f = fixture();
+    const apply = f.pursuit('Apply for the degree', { how_often: 'daily' });
+    const helps = f.pursuit('Work that helps people', { how_often: 'daily', evening: true });
+    f.pursuit('Feel well again', { how_often: 'daily', evening: true });
+    const offers = createPursuitStepOffers(f.db);
+    offers.takeUpTo([apply, helps].map(({ id }) => ({ id, every_days: 1 })), at('07:00'), 'UTC', 2);
+    offers.settle('- Apply for the degree at 09:00: email your tutor for the reference\n'
+      + '- Work that helps people at 21:00: read the week\'s chapter', (id) => f.work.readAsset(id)?.name,
+      at('06:59'), at('07:30'));
+    const steps = (day: string) => Object.fromEntries(f.scheduled.closingPursuits(day)
+      .map(({ name, morning_step }) => [name, morning_step ?? null]));
+    expect(steps('2026-10-19')).toEqual({ 'Apply for the degree': 'at 09:00: email your tutor for the reference',
+      'Feel well again': null, 'Work that helps people': 'at 21:00: read the week\'s chapter' });
+    // The next day's close: none, whatever the line was.
+    f.setClock(at('20:00', '2026-10-20'));
+    expect(Object.values(steps('2026-10-20'))).toEqual([null, null, null]);
+    // An Agenda for tomorrow keeps its lines on the evening before the step: none.
+    f.setClock(EVENING);
+    f.scheduled.setAgenda({ enabled: true, time: '07:00', day: 'tomorrow' });
+    expect(Object.values(steps('2026-10-19'))).toEqual([null, null, null]);
   });
 });

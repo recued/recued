@@ -216,6 +216,9 @@ const housekeepingCycleEvent = (cursor = 1): HousekeepingCycleEvent => ({
   cursor,
 });
 
+/** A topic is shown by the job's name (`job-name.ts`). */
+const shownTopic = (topic: string): string => `<td><span>${topic[0]!.toUpperCase()}${topic.slice(1).replaceAll('-', ' ')}</span></td>`;
+
 const expectCacheStats = (
   mount: ReturnType<typeof mountLlmResultCacheCard>,
   fakeHost: ReturnType<typeof makeFakeHost>,
@@ -228,7 +231,7 @@ const expectCacheStats = (
   expect(state.stats?.total_entries).toBe(totalEntries);
   expect(state.stats?.per_topic.map((t) => t.topic)).toEqual([topic]);
   expect(fakeHost.getHtml()).toContain(`<dd>${totalEntries}</dd>`);
-  expect(fakeHost.getHtml()).toContain(`<code>${topic}</code>`);
+  expect(fakeHost.getHtml()).toContain(shownTopic(topic));
 };
 
 const expectLoadingWithoutTopic = (
@@ -241,8 +244,8 @@ const expectLoadingWithoutTopic = (
   expect(mount.getState().stats?.per_topic.map((t) => t.topic)).toEqual([
     'seed-topic',
   ]);
-  expect(fakeHost.getHtml()).toContain('<code>seed-topic</code>');
-  expect(fakeHost.getHtml()).not.toContain(`<code>${topic}</code>`);
+  expect(fakeHost.getHtml()).toContain(shownTopic('seed-topic'));
+  expect(fakeHost.getHtml()).not.toContain(shownTopic(topic));
 };
 
 // ==================================================================

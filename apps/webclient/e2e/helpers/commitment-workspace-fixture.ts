@@ -4,7 +4,7 @@ import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../../backend/server/src/storage/work-entity-store.js';
 import { createWorkEntityResolver } from '../../../../backend/server/src/work-entity-resolver.js';
 import { createWorkEntityDispatchers } from '../../../../backend/server/src/work-entity-ingredients.js';
-import { handleWorkEntityGet, handleWorkEntityList, handleWorkEntityUpsert, handleWorkEntityCommitmentClose } from '../../../../backend/server/src/work-entity-crud-handler.js';
+import { handleWorkEntityGet, handleWorkEntityList, handleWorkEntityUpsert, handleWorkEntityCommitmentClose, handleWorkEntityCommitmentReopen } from '../../../../backend/server/src/work-entity-crud-handler.js';
 import type { WorkEntityListRpcRequest } from '@recued/contracts';
 
 export const COMMITMENT_FIXTURE_NOW = Date.parse('2026-10-29T19:00:00Z');
@@ -40,7 +40,8 @@ export const installCommitmentWorkspaceFixture = async (page: Page) => {
       else if (method === 'work_entity.commitment.fulfill' || method === 'work_entity.commitment.cancel') {
         writes.push({ method, args: raw }); result = await handleWorkEntityCommitmentClose(deps, raw as never,
           method.endsWith('fulfill') ? 'fulfilled' : 'cancelled', method.endsWith('fulfill'));
-      } else return undefined;
+      } else if (method === 'work_entity.commitment.reopen') { writes.push({ method, args: raw }); result = await handleWorkEntityCommitmentReopen(deps, raw as never); }
+      else return undefined;
       return { result };
     } catch (error) {
       const err = error as { code?: string; message?: string };
@@ -48,7 +49,7 @@ export const installCommitmentWorkspaceFixture = async (page: Page) => {
     }
   });
   await page.addInitScript(() => {
-    const methods = new Set(['work_entity.source.list', 'work_entity.list', 'work_entity.get', 'work_entity.upsert', 'work_entity.commitment.fulfill', 'work_entity.commitment.cancel']);
+    const methods = new Set(['work_entity.source.list', 'work_entity.list', 'work_entity.get', 'work_entity.upsert', 'work_entity.commitment.fulfill', 'work_entity.commitment.cancel', 'work_entity.commitment.reopen']);
     Object.assign(window, { __connectionsFixture: async (method: string, raw: unknown) => methods.has(method)
       ? (window as unknown as { __commitmentWorkspaceRpc(method: string, raw: unknown): Promise<unknown> }).__commitmentWorkspaceRpc(method, raw) : undefined });
   });

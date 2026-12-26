@@ -210,6 +210,7 @@ describe('D-192 — runGatedCatalogOperation ctx derivation (the threading pin)'
       kind: 'error',
       reason: 'provider returned 404',
       error_code: 'API_NOT_FOUND',
+      recipe_code: 'API_NOT_FOUND',
     });
 
     deps.invokeCatalogOperation = (async () => {
@@ -224,10 +225,12 @@ describe('D-192 — runGatedCatalogOperation ctx derivation (the threading pin)'
       auditRecipe: AUDIT_RECIPE,
       stepId: 'write_verify',
     });
+    // Not proof of absence (`error_code`), but what a step calls it: a rate limit, never a network error (2026-12-25).
     expect(other).toEqual({
       ok: false,
       kind: 'error',
       reason: 'provider returned 500',
+      recipe_code: 'API_RATE_LIMITED',
     });
   });
 

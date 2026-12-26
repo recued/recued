@@ -161,6 +161,14 @@ describe('refined error codes on handleFileRead / handleFileDelete / handleFileM
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('a stat of a real file answers with its size and date alone: the disk\'s own change time is the server\'s (D-417)', async () => {
+    await handleFileWrite(deps, { slug: 'fs1', path: 'hello.txt', body_b64: Buffer.from('hello').toString('base64') });
+    expect(await adapter.statRecord('hello.txt')).toMatchObject({ changed_at_ms: expect.any(Number) });
+    const stat = await handleFileStat(deps, { slug: 'fs1', path: 'hello.txt' });
+    expect(stat).toMatchObject({ exists: true, size_bytes: 5, modified_at_ms: expect.any(Number) });
+    expect(stat).not.toHaveProperty('changed_at_ms');
+  });
+
   it('handleFileRead returns FILE_NOT_FOUND (404) when the record is absent', async () => {
     try {
       await handleFileRead(deps, { slug: 'fs1', path: 'ghost.txt' });

@@ -1,5 +1,5 @@
 import type { PDFDocumentLoadingTask, PDFPageProxy, RenderTask, TextLayer } from 'pdfjs-dist';
-import { renderActionIcon } from '@recued/ui-shared';
+import { renderActionIcon, counted } from '@recued/ui-shared';
 import { buildPdfText, createPdfSearch, type PdfSearchState, type PdfTextRun } from './pdf-search.js';
 
 type TextItem = Extract<Awaited<ReturnType<PDFPageProxy['getTextContent']>>['items'][number], { str: string }>;
@@ -162,11 +162,11 @@ export const renderPdfPreview = async (
     const summary = selected ? `Match ${state.active + 1} of ${count} · page ${selected.page}` : `${count} ${count === 1 ? 'match' : 'matches'}`;
     const partial = state.limited || state.unreadable > 0;
     status.textContent = state.phase === 'idle' ? 'Find words in this PDF.'
-      : state.phase === 'searching' ? `Searching page ${Math.min(state.searched + 1, state.total)} of ${state.total}… ${count} matches so far.`
-      : state.phase === 'stopped' ? `Search stopped after ${state.searched} of ${state.total} pages. ${summary} found so far.`
+      : state.phase === 'searching' ? `Searching page ${Math.min(state.searched + 1, state.total)} of ${state.total}… ${counted(count, 'match', 'matches')} so far.`
+      : state.phase === 'stopped' ? `Search stopped after ${state.searched} of ${counted(state.total, 'page')}. ${summary} found so far.`
       : !partial && state.textPages === 0 ? 'This PDF has no searchable text.'
       : (count ? summary : partial ? 'No matches in the searched text.' : 'No matches found.')
-        + (state.limited ? ` Search limits reached after ${state.searched} of ${state.total} pages; some text was not searched.` : '')
+        + (state.limited ? ` Search limits reached after ${state.searched} of ${counted(state.total, 'page')}; some text was not searched.` : '')
         + (state.unreadable ? ` ${state.unreadable} ${state.unreadable === 1 ? 'page could' : 'pages could'} not be searched.` : '');
     paintMatches();
     if (state.phase === 'done' && automatic && count) {

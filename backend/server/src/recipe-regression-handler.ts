@@ -23,7 +23,7 @@ export interface RecipeRegressionRunner {
   runBatchPrepared<T>(runId: string, client: WsClient, prepare: (check: () => void) => Promise<RecipeRegressionRun[]>,
     complete: (results: RecipeRegressionResult[], check: () => void) => Promise<T>): Promise<T>;
 }
-export const makeRecipeRegressionHandlers = (deps?: RecipeRegressionDeps): HandlerSlice<ServerRpcRegistry,Methods,WsClient> & RecipeRegressionRunner => {
+export const makeRecipeRegressionHandlers = (deps?: RecipeRegressionDeps, ownerTimeZone?: () => string | undefined): HandlerSlice<ServerRpcRegistry,Methods,WsClient> & RecipeRegressionRunner => {
   const active = new WeakMap<object,{ id: string; abort: AbortController }>(); let activeCount = 0;
   const owner = (client: WsClient): RecipeRegressionDeps => {
     if (!deps) throw new RpcError('not_configured','Saved recipe tests are unavailable on this server.',503);
@@ -61,7 +61,7 @@ export const makeRecipeRegressionHandlers = (deps?: RecipeRegressionDeps): Handl
         const saved = await current.store.read(request.recipe_id,request.revision,check); check();
         if (!saved.version) throw new RpcError('not_found','Save a test version before running the suite.',404);
         const snapshot = saved.version;
-        const result = await runRecipeRegression(snapshot.suite,request.candidate,abort.signal); check();
+        const result = await runRecipeRegression(snapshot.suite,request.candidate,abort.signal,ownerTimeZone?.()); check();
         // A concurrent deletion or retention prune invalidates this view; a
         // newer retained version does not change the explicitly selected one.
         await current.store.read(request.recipe_id,request.revision,check); check();
@@ -77,7 +77,7 @@ export const makeRecipeRegressionHandlers = (deps?: RecipeRegressionDeps): Handl
   };
   const runPrepared: RecipeRegressionRunner['runPrepared'] = (runId,client,prepare,complete) =>
     runBatchPrepared(runId,client,async check => [await prepare(check)],async (results,check) => complete(results[0]!,check));
-  const comparison = makeRecipeModelComparisonHandlers(client => owner(client).store, deps?.modelComparison);
+  const comparison = makeRecipeModelComparisonHandlers(client => owner(client).store, deps?.modelComparison, ownerTimeZone);
   return { runPrepared,runBatchPrepared,methods: [...comparison.methods, 'recipe.regression.get','recipe.regression.save','recipe.regression.delete','recipe.regression.run','recipe.regression.cancel'], handlers: {
     ...comparison.handlers,
     'recipe.regression.get': async (raw,client) => {

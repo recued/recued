@@ -51,7 +51,7 @@ describe('Today\'s "When is the next one?"', () => {
     const answer = vi.fn(async () => ({ message: 'Next one saved: 2027-05-18 at 10:30.' }));
     const { controller, view, focused, refreshed } = setup({ waiting: [lee], answer }); await controller.load(() => true);
     await controller.answerOccasionNext('occ_lee', '2027-05-18', '10:30');
-    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', on: '2027-05-18', time: '10:30' });
+    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', expected_last_on: lee.last_on, on: '2027-05-18', time: '10:30' });
     expect(view()).not.toContain('data-today-occasion-next');
     expect(controller.notice()).toBe('Dr. Lee: Next one saved: 2027-05-18 at 10:30.');
     expect(focused).toEqual(['[data-today-task-notice]']); expect(refreshed).toHaveLength(1);
@@ -61,7 +61,7 @@ describe('Today\'s "When is the next one?"', () => {
     const answer = vi.fn(async () => ({ message: 'No next one: it keeps its last date.' }));
     const { controller } = setup({ waiting: [lee], answer }); await controller.load(() => true);
     await controller.answerOccasionNext('occ_lee', null, '10:30');
-    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', on: null });
+    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', expected_last_on: lee.last_on, on: null });
   });
 
   it('Save with no date says what to do and sends nothing; a refusal is shown with focus on it', async () => {
@@ -71,7 +71,7 @@ describe('Today\'s "When is the next one?"', () => {
     expect(answer).not.toHaveBeenCalled();
     expect(controller.error()).toBe('Choose the date of the next “Dr. Lee”, or No next one.');
     await controller.answerOccasionNext('occ_lee', '2026-11-20', '');
-    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', on: '2026-11-20' });
+    expect(answer).toHaveBeenCalledWith({ action: 'occasion.next', id: 'occ_lee', expected_last_on: lee.last_on, on: '2026-11-20' });
     expect(view()).toContain('<p role="alert" tabindex="-1" data-today-task-error>Choose 2026-11-21 or a later date</p>');
     // Still asked: the row stays until it is answered.
     expect(view()).toContain('data-today-occasion-next-on="occ_lee"');

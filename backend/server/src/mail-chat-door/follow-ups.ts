@@ -30,9 +30,10 @@
 import { createHash } from 'node:crypto';
 
 import type Database from 'better-sqlite3';
-import { MAIL_CHAT_DOOR_VENDOR, type ChatMessage, type ExecutionSource } from '@recued/contracts';
+import { deriveRunYield, MAIL_CHAT_DOOR_VENDOR, type ChatMessage, type ExecutionSource } from '@recued/contracts';
 
 import { isNonTerminalToolResult } from '../chat-tool-call-context.js';
+import { appChangeFailure } from '../app-change-error.js';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import { createHeldResultTurnStore } from '../storage/chat-held-result-store.js';
 import type { ChatStore } from '../storage/chat-store.js';
@@ -81,9 +82,18 @@ export const mailChatRunOutcome = (
     ? settled.result as Record<string, unknown>
     : {};
   if (result.denied === true) return { outcome: 'denied' };
+  const notice = appChangeFailure(result)?.app_error;
+  if (notice !== undefined) return { outcome: 'interrupted', detail: notice };
   if (settled.state === 'interrupted') return { outcome: 'interrupted' };
   const succeeded = settled.state !== undefined ? settled.state === 'succeeded' : result.success === true;
-  if (succeeded) return { outcome: 'succeeded' };
+  if (succeeded) {
+    // A loop goes on past an item that did not go through, and its run still succeeds. ⛔ It stays that here too: a call
+    // told as failed is made again, for the items that went through as well. Only the words change ("is done").
+    const { items_total: items, items_failed: failed } = deriveRunYield(Array.isArray(result.steps) ? result.steps : []);
+    if (failed === 0) return { outcome: 'succeeded' };
+    return { outcome: 'succeeded', detail: failed < items ? `${items - failed} of ${items} items went through, the rest did not.`
+      : items === 1 ? 'The one item did not go through.' : `None of the ${items} items went through.` };
+  }
   const errors = Array.isArray(result.errors) ? result.errors as Array<{ message?: unknown }> : [];
   const failed = result.run_failed as { detail?: unknown } | undefined;
   const words = [failed?.detail, result.detail, errors[0]?.message, result.message]
@@ -102,13 +112,14 @@ export const mailChatFollowUpText = (outcome: MailChatRunOutcome, title?: string
   const action = title === undefined
     ? 'The action that waited for your approval'
     : `The action that waited for your approval, "${title}",`;
+  const said = detail && (title === undefined ? detail : `“${title}” — ${detail}`);
   switch (outcome) {
     case 'succeeded':
-      return `${action} is done.`;
+      return said || `${action} is done.`;
     case 'denied':
       return `${action} was declined, so it was not done.`;
     case 'interrupted':
-      return `${action} was interrupted. Open Recued to see how far it got.`;
+      return said || `${action} was interrupted. Open Recued to see how far it got.`;
     case 'failed':
       return detail
         ? `${action} did not complete: ${detail}`

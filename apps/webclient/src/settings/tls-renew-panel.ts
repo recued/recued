@@ -187,15 +187,16 @@ export interface TlsRenewPanelMount {
 // ════════════════════════════════════════════════════════════════
 
 const COPY = {
-  idle_heading: 'TLS certificate',
-  idle_body:
-    'Get a new certificate now. The old one keeps working for 7 more days, so your devices accept the new one without pairing again. Use this if the automatic renewal is late, or if you think the old one has leaked.',
-  confirm_heading: 'Get a new certificate?',
+  idle_heading: 'Server certificate',
+  idle_body: 'Secures device connections.',
+  confirm_heading: 'Renew the server certificate?',
   // Match `ROTATION_COPY.tls_renew.confirm_body` from `rotation-center.ts`
   // so the operator sees the same explanation whether they reach the
   // flow through Key Health or through this dedicated panel.
   confirm_body:
-    'With Pro, Recued gets one for you. Without it, Recued uses your own certificate tool on this machine. Either way it tells your devices, so they accept the new one without pairing again.',
+    'Renew if automatic renewal is late or you suspect a leak. With Pro, Recued gets one for you. '
+    + 'Otherwise it uses your certificate tool on this machine. Recued tells your devices about the change. '
+    + 'The old certificate keeps working for 7 more days so your devices accept the new one without pairing again.',
   busy: 'Getting a new certificate…',
   done_heading: 'You have a new certificate.',
   done_body:

@@ -14,13 +14,14 @@
  *  ⚠ Model-facing strings: see internal design notes. */
 import {
   aiAutomationAmountsWords, aiAutomationDayWords, aiAutomationMoneyHundredths, aiAutomationMoneyWords,
-  isAiAutomationPromiseKind, KERNEL_AUTHOR, PII_ENTITY_MARKER_KEY,
+  aiAutomationTenantVisitWords, isAiAutomationPromiseKind, KERNEL_AUTHOR, PII_ENTITY_MARKER_KEY,
   type AiAutomationDraftPriced, type AiAutomationDraftReading, type AiAutomationFigureMisread, type AiAutomationPrice,
   type AiAutomationPromise,
   type AiAutomationPromisePart, type ChatModelSourceId, type IngredientManifest,
 } from '@recued/contracts';
 import { bodyForModel, holdsAlias, type MailFactAiEmail } from '../mail-facts/ai-pass.js';
 import { ratingModelPin, type AiAutomationKnowledgeNote, type AiAutomationVariableSpec } from './rating.js';
+import type { AiAutomationTurnTenant } from './turn-text.js';
 
 /** The call's kernel manifest: runtime-only, uncontracted, JSON out. Its own, so the two passes are counted apart. */
 export const AI_AUTOMATION_DRAFT_READING_MANIFEST: IngredientManifest = {
@@ -550,6 +551,30 @@ export const aiAutomationPriceNote = (price: AiAutomationPrice): { readonly memo
       + (lower ? ` The owner agrees to a total as low as ${money(price.lowest_total!)}.` : ' The owner agrees to no lower total.')
       + (price.valid_until !== undefined ? ` The price holds until ${aiAutomationDayWords(price.valid_until)}.` : ''),
   };
+};
+
+/** 2026-12-24 — the draft reading's note for a tenant's request: how the repair stands, as the case's turn was told it
+ *  (`aiAutomationTenantTurnLine`) and told to say. Without it, "the repair is being arranged" was read as a promise the
+ *  owner's notes do not state (13 of 16 such replies on DeepSeek, 2 of 16 with it), and the owner was asked for a reason
+ *  that was not true. A visit's day is written with its year and without, as a reply writes either, so it is held.
+ *  Undefined: no repair is reported. ⚠ Model-facing. */
+export const aiAutomationTenantNote = (
+  tenant: Pick<AiAutomationTurnTenant, 'repair' | 'visit' | 'contractor_late'>,
+): { readonly memory_id: string; readonly text: string } | undefined => {
+  const visit = tenant.visit === undefined ? undefined : aiAutomationTenantVisitWords(tenant.visit);
+  const passed = 'The tenant\'s repair has been passed on to the owner, who is arranging it.';
+  const text = tenant.repair === 'asking'
+    ? 'Once the tenant has said what is wrong, where, since when and when someone can get in, their repair is passed on to'
+      + ' the owner, who arranges it.'
+    : tenant.repair === 'with_owner' ? passed
+      : tenant.repair === 'contractor_asked'
+        ? `${passed} A contractor has been asked for a day to come, and ${tenant.contractor_late === true
+          ? 'has not answered yet: no day is set.' : 'the tenant will be told the day.'}`
+        : tenant.repair === 'booked' && visit !== undefined
+          ? `${passed} A contractor comes on ${visit} (${visit.replace(/ \d{4}(?=,|$)/u, '')}). If the tenant cannot be in then,`
+            + ' the owner arranges another day.'
+          : undefined;
+  return text === undefined ? undefined : { memory_id: 'note-repair', text };
 };
 
 /** Whether the notes or the emails hold a promise's part: an amount with a figure as {@link holdsAmount} reads it; a

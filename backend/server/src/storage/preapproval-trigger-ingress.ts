@@ -14,6 +14,16 @@ export interface PreapprovalTriggerEvent {
 export interface PreapprovalTriggerCandidate extends PreapprovalTriggerEvent {
   future_ref: string; trigger_id: string; event_ciphertext: string;
 }
+/** An event as it reads once written down: a field left `undefined` is no field. An emitter building an event from
+ *  optional parts leaves one easily, and the parser below refuses it: an order whose shop gave no quantity started
+ *  nothing, and nobody heard of it (2026-12-24). Every other value is left for that parser to judge. */
+const withoutUnsetFields = (value: unknown, depth = 0): unknown => {
+  if (value === null || typeof value !== 'object' || depth > 32) return value;
+  if (Array.isArray(value)) return value.map(item => withoutUnsetFields(item, depth + 1));
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  return Object.fromEntries(Object.entries(value).flatMap(([key, field]) => field === undefined ? [] : [[key, withoutUnsetFields(field, depth + 1)]]));
+};
 export const createPreapprovalTriggerIngress = (db: Database.Database, codec: PreapprovalCodec, now = Date.now,
   onOverflow?: (futureRef: string) => void) => {
   initializePreapprovalLifecycle(db);
@@ -22,7 +32,7 @@ export const createPreapprovalTriggerIngress = (db: Database.Database, codec: Pr
   return {
     observe(event: WarehouseEvent): { identity: PreapprovalTriggerEvent; event: WarehouseEvent } {
       if (!db.inTransaction) throw new Error('Trigger ingress must precede queueing in a transaction.');
-      const plain = parsePreapprovalJson(event);
+      const plain = parsePreapprovalJson(withoutUnsetFields(event));
       const hash = preapprovalHash(plain);
       const eventKey = `event:${hash}`;
       db.prepare('INSERT OR IGNORE INTO preapproval_trigger_ingress(event_key,payload_hash,received_at) VALUES(?,?,?)')

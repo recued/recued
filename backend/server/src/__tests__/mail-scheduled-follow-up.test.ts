@@ -57,6 +57,21 @@ describe('Undo Send for manually reviewed mail', () => {
     expect(f.sendStore.activeIds()).toHaveLength(0);
   });
 
+  it('keeps the tick in the saved draft: it is there again after Undo, and the email it sends is the same without it', async () => {
+    const f = await fixture();
+    expect((await f.handlers['preapproval.capabilities'](undefined, f.client)).draft_undo_send).toBe(true);
+    const { follow_up: _watch, ...message } = content();
+    const plain = await prepareUndoSend(f, message), ticked = await prepareUndoSend(f, { ...message, undo_send: true });
+    expect(ticked.draft.content).toEqual({ ...message, undo_send: true });
+    const reviewed = async (proposal_id: string) => (await f.handlers['preapproval.review']({ proposal_id }, f.client)).members.map(({ label, detail, arguments: sent }) => ({ label, detail, sent }));
+    const seen = await reviewed(ticked.prepared.proposal_id);
+    expect(seen).toMatchObject([{ sent: { subject: message.subject } }]);
+    expect(seen).toEqual(await reviewed(plain.prepared.proposal_id));
+    await f.decide(ticked.prepared.proposal_id);
+    const undone = await f.handlers['preapproval.undo_mail']({ proposal_id: ticked.prepared.proposal_id }, f.client);
+    expect((await f.drafts.get(undone, f.principal)).content.undo_send).toBe(true);
+  });
+
   it('wakes the scheduler at the hold deadline and sends once when dispatch wins against Undo', async () => {
     const f = await fixture();
     const waitingFor = { address: 'alex@example.test', recipients: ['alex@example.test', 'copy@example.test'] };
@@ -138,8 +153,8 @@ describe('reply watches from reviewed scheduled email', () => {
     const f = await fixture(), plannedAt = f.now() + 86400000;
     const { draft, prepared } = await f.prepare(content(), plannedAt);
     const review = await f.storage.repository.review(prepared.proposal_id, { channel: 'webclient', key: f.token.token_id });
-    expect(review.interaction_notes.join(' ')).toContain('48 hours after this email is actually sent');
-    expect(review.interaction_notes.join(' ')).toContain('Notify you when a recipient replies');
+    expect(review.interaction_notes.join(' ')).toContain('If nobody has replied 48 hours after this email was sent');
+    expect(review.interaction_notes.join(' ')).toContain('You are told when somebody replies.');
     expect(f.deliveries).toEqual([]); expect(f.sendStore.activeIds()).toEqual([]);
     await f.decide(prepared.proposal_id);
     const updated = await f.drafts.update({ draft_id: draft.draft_id, expected_revision: draft.revision,

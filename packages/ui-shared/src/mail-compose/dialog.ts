@@ -20,6 +20,7 @@
  *
  *  Spec: D-145 § A.5 (Email compose UI). */
 
+import { readUnseenLetters, unseenLettersNote } from '@recued/contracts';
 import { describePickedInstantOnServer } from '../two-clock.js';
 import type {
   FormDefinition,
@@ -147,6 +148,14 @@ const dialogTitle = (state: MailComposeDialogState): string =>
  *  way the DOM does rather than matching prose that can be reworded. */
 export const SEND_UNAVAILABLE_ATTR = 'data-mail-compose-send-unavailable';
 
+/** 2026-12-25 — what the email holds in letters that draw nothing: an AI may have written it, or somebody pasted it from a page, and a
+ *  text box shows nothing of them. The host draws the window again when this changes under the owner's typing. */
+export const mailComposeUnseenNotes = (values: { readonly subject: string; readonly body: string }): string[] =>
+  (['subject', 'body'] as const).flatMap((name) => {
+    const read = readUnseenLetters(values[name]);
+    return read === null ? [] : [`Hidden in the ${name === 'body' ? 'message' : 'subject'}: ${unseenLettersNote(read)}`];
+  });
+
 export const renderMailComposeDialog = (
   props: MailComposeDialogProps,
 ): string => {
@@ -159,6 +168,7 @@ export const renderMailComposeDialog = (
       : names === 'subject' ? field.name === 'subject'
       : !recipientNames.has(field.name) && (!props.originalEmail || field.name !== 'subject')),
   }, { values: props.state.values as unknown as Record<string, unknown>, errors: props.state.errors });
+  const unseen = mailComposeUnseenNotes(props.state.values);
   const copyRecipientsOpen = props.copyRecipientsOpen ?? Boolean(props.state.values.cc.length || props.state.values.bcc.length);
   const copyCount = [...props.state.values.cc, ...props.state.values.bcc].filter(value => value.trim()).length;
   // D-264 — the picker lists every Source this dialog can do ANYTHING with.
@@ -387,6 +397,8 @@ export const renderMailComposeDialog = (
                 </details>
                 ${original ? fields('subject') + originalEmail : ''}
                 ${fields('message')}
+                ${unseen.length === 0 ? '' : `<div role="status" class="mail-compose-reply-context" data-mail-compose-unseen>${unseen.map((note) => `<p>${e(note)}</p>`).join('')}
+                  <button type="button" class="mail-compose-times-action" data-action="remove-mail-unseen"${assistBusy ? ' disabled' : ''}>Take it out</button></div>`}
                 ${props.insertAvailableTimes && !schedule ? `<button type="button" class="mail-compose-times-action" data-action="insert-mail-available-times"${assistBusy || attachmentBusy ? ' disabled' : ''}>Insert available times…</button>` : ''}
                 ${renderAiAssistSidebar({
                   submitting: props.state.submitting || props.recovery?.locked || attachmentBusy || props.discardConfirm === true,

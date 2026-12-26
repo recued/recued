@@ -323,13 +323,20 @@ export const executionCaseLearnedEntry = (
    *  builder among them — keeps working unchanged and simply carries no
    *  annotation. */
   authored?: ExecutionCaseLearnedEntry['authored'],
+  /** What the owner knows a tool by, for the Learning page. The model reads the name. */
+  titleOf?: (tool: string) => string | undefined,
 ): ExecutionCaseLearnedEntry => {
   const flows = precedentFlows(row);
+  const titles = flows.flatMap((flow) => flow.tools_that_may_be_needed.flatMap((tool) => {
+    const title = titleOf?.(tool);
+    return title === undefined ? [] : [[tool, title]];
+  }));
   return {
     case_id: row.case_id,
     request: row.request_shape.intent_facets
       .slice(0, EXECUTION_CASE_PRECEDENT_MAX_INTENTS),
     flows,
+    ...(titles.length > 0 ? { action_titles: Object.fromEntries(titles) } : {}),
     shown_to_model: flows.length > 0,
     request_observations: row.request_observations,
     last_seen_at: row.last_seen_at,

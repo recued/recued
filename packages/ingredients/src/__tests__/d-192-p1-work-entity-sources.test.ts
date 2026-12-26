@@ -1163,6 +1163,28 @@ describe('D-192 P1 work_entity_sources section validation', () => {
       messageIncludes: 'non-empty remote field path',
     },
     {
+      name: 'rejects a completion status that maps one value to both outcomes',
+      mutate: (manifest) => {
+        source(manifest).projection.canonical.done = {
+          kind: 'completion_status', field: 'status', open: 'same', done: 'same',
+        };
+      },
+      code: 'WORK_ENTITY_SOURCES_PROJECTION_INVALID',
+      path: 'work_entity_sources[0].projection.canonical.done',
+      messageIncludes: 'distinct, non-empty',
+    },
+    {
+      name: 'rejects a completion status without a positive open value',
+      mutate: (manifest) => {
+        source(manifest).projection.canonical.done = {
+          kind: 'completion_status', field: 'status', done: 'complete',
+        };
+      },
+      code: 'WORK_ENTITY_SOURCES_PROJECTION_INVALID',
+      path: 'work_entity_sources[0].projection.canonical.done',
+      messageIncludes: 'distinct, non-empty',
+    },
+    {
       name: 'rejects a number_equals derivation with a missing value',
       mutate: (manifest) => {
         source(manifest).projection.canonical.done = {

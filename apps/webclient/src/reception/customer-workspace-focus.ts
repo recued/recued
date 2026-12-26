@@ -11,11 +11,18 @@ export const focusCustomerWorkspace = (root: HTMLElement): void => {
     heading.scrollIntoView?.({ block: 'start' });
 };
 
+export const focusCustomerRequestPage = (list: HTMLElement, results: HTMLElement, status: HTMLElement): void => {
+    const first = list.querySelector<HTMLElement>('article h3') ?? status;
+    results.scrollIntoView?.({ block: 'start' });
+    first.tabIndex = -1;
+    first.focus({ preventScroll: true });
+};
+
 /** Disabling a loading button can move focus to body. Restore it after enabling,
  * or use the adjacent page control when the action reached the last page. */
 export const restoreCustomerWorkspaceControl = (doc:Document,source:HTMLElement|null,fallbacks:HTMLElement[]=[],previousActive:Element|null=source):void=>{
   if(!source || doc.activeElement!==doc.body && doc.activeElement!==source && doc.activeElement!==previousActive)return;
-  const target=[source,...fallbacks].find(node=>node.isConnected && !node.matches(':disabled'));
+  const target=[source,...fallbacks].find(node=>node.isConnected && !node.matches(':disabled') && !node.closest('[hidden]'));
   target?.focus({preventScroll:true});
 };
 

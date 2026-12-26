@@ -3,7 +3,7 @@ import {
   type RecordsRecipeBatchListRequest, type RecordsRecipeBatchPreview, type RecordsRecipeBatchPreviewRequest,
   type RecordsRecipeBatchScope, type RecordsRecipeBatchStart, type RecordsRecipeBatchRetry,
 } from '@recued/contracts';
-import { e } from '@recued/ui-shared';
+import { e, formatClientDateTime } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 
@@ -315,7 +315,7 @@ export const createRecordsRecipeBatchPanel = (options: {
     const toggle = button('history', 'Recipe batches', 'history', busy, ` aria-expanded="${historyOpen}"`);
     if (!historyOpen) return toggle;
     const batch = history.find(row => row.batch_id === batchId) ?? history[0];
-    const batches = history.map(entry => button('show', `${entry.recipe_name} · ${new Date(entry.created_at).toLocaleString()}`,
+    const batches = history.map(entry => button('show', `${entry.recipe_name} · ${formatClientDateTime(entry.created_at)}`,
       `batch-${entry.batch_id}`, busy, ` ${BATCH_ID}="${e(entry.batch_id)}" aria-pressed="${entry === batch}"`)).join('');
     const followUps = new Map<string, string>();
     for (const item of batch?.items ?? []) {

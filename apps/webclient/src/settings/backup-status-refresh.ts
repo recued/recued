@@ -1,4 +1,4 @@
-import { formatClientDateTime } from '@recued/ui-shared';
+import { formatClientDateTime, formatExactDateTime } from '@recued/ui-shared';
 
 export type BackupStatusRefreshOutcome = 'success' | 'failure' | 'superseded';
 
@@ -51,7 +51,7 @@ export const createBackupStatusRefresh = (options: {
       const instant = new Date(lastSuccessfulAt);
       if (Number.isFinite(instant.getTime())) {
         time.setAttribute('datetime', instant.toISOString());
-        time.textContent = formatClientDateTime(instant);
+        time.textContent = formatClientDateTime(instant); time.title = formatExactDateTime(instant);
         status.appendChild(time);
       } else status.textContent += 'Unknown time';
     }

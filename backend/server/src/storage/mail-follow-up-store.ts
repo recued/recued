@@ -13,6 +13,8 @@ export interface StoredMailFollowUp {
   recipients: string[];
   draft_content: MailDraftContent;
   owner_token_id: string;
+  /** The owner chose a single draft from Chat. Never add a continuation. */
+  private_draft?: true;
   reply_notification_owner_token_id?: string;
   /** D-408 slice 4 — the paired owner who turned on preparing replies in Chat; revoked, it stops. */
   reply_preparation_owner_token_id?: string;
@@ -59,9 +61,7 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
     db.exec('ALTER TABLE mail_follow_ups ADD COLUMN automation_follows_up INTEGER NOT NULL DEFAULT 0 CHECK(automation_follows_up IN (0,1))');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS mail_follow_up_task ON mail_follow_ups(task_key) WHERE task_key IS NOT NULL');
   const row = (id: string) => db.prepare('SELECT * FROM mail_follow_ups WHERE id=?').get(id) as Row | undefined;
-  const decode = async (r: Row): Promise<StoredMailFollowUp> => {
-    codec.assertUnlocked();
-    const value = await codec.open(r.ciphertext) as StoredMailFollowUp;
+  const verify = (r: Row, value: StoredMailFollowUp): StoredMailFollowUp => {
     if (value?.watch?.id !== r.id || value.watch.revision !== r.revision || value.watch.state !== r.state
       || value.watch.check_at !== r.check_at || value.watch.updated_at !== r.updated_at || value.thread_key !== r.thread_key
       || (value.watch.schedule_version ?? 0) !== r.schedule_version || Number(value.watch.notify_on_reply ?? false) !== r.notify_on_reply
@@ -73,6 +73,10 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
     }
     if (row(r.id)?.revision !== r.revision) followUpConflict();
     return value;
+  };
+  const decode = async (r: Row): Promise<StoredMailFollowUp> => {
+    codec.assertUnlocked();
+    return verify(r,await codec.open(r.ciphertext) as StoredMailFollowUp);
   };
   const prepare = async (value: StoredMailFollowUp, expected: number | null) => {
     const linkedTaskKey = value.watch.task_ref ? taskKey(value.watch.task_ref) : null;
@@ -100,6 +104,12 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
     };
   };
   return {
+    reportRow(id: string) {
+      codec.assertUnlocked();
+      const r = row(id);
+      if (!r || !codec.openSync) return;
+      return verify(r,codec.openSync(r.ciphertext) as StoredMailFollowUp);
+    },
     isCurrent(id: string, revision: number): boolean {
       codec.assertUnlocked();
       return row(id)?.revision === revision;

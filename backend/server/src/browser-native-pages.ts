@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { BROWSER_TOOLKIT_RECIPE_SLUGS, browserAddressesMatch, browserReadAddresses, isBrowserInteractionTargets,
-  isBrowserReadState, parseBrowserActSteps, type ToolEntry } from '@recued/contracts';
+  isBrowserReadState, parseBrowserActSteps, type BrowserActStep, type ToolEntry } from '@recued/contracts';
 import type { ChatMainTurnTool } from './chat-orchestrator.js';
 import { describeBrowserData } from './bridges/browser-data-pipeline.js';
 import { browserPageOwner } from './bridges/browser-routing.js';
@@ -16,7 +16,7 @@ export const nativeBrowserPageKey = (tools?: readonly ChatMainTurnTool[]) => too
 
 /** Native presentation only. Element refs, required starting pages and the
  * canonical registry/MCP grammar remain unchanged. */
-export const nativeBrowserPageContext = (context: ObjectValue | undefined, key: string): ObjectValue | undefined => {
+export const nativeBrowserPageContext = (context: ObjectValue | undefined, key: string, actAvailable: boolean): ObjectValue | undefined => {
   if (!context || !/^[a-f0-9]{32}$/.test(key)) return context;
   const copy = JSON.parse(JSON.stringify(context));
   const pages = new Map<string, string>();
@@ -40,7 +40,20 @@ export const nativeBrowserPageContext = (context: ObjectValue | undefined, key: 
   }
   copy.reference_format = 'native_document_refs_v1';
   if (copy.call_examples_note) copy.call_examples_note = 'Examples are alternatives, not a sequence. Include the owning page and ordinary element refs. Combine requested steps; obtain fresh evidence after a new document. Existing checks apply.';
-  copy.note = 'Copy the owning page and eN ref together. A first click with page_from uses the retained document directly and needs an exact control label or selector. A first read with urls or urls_from and a data-only batch also need no starting page. A p- token names its captured document. document_handle is the full fallback. A settled view was read after it held still, so wait only for an observed condition. These are retained observations. Existing document, approval and verification checks apply.';
+  copy.note = 'Use each eN only on its captured page. A p- token stands for document_handle. Refresh refs after navigation. These are retained observations. A settled view already held still. Wait only for an observed condition. Document, approval and verification checks apply.';
+  if (actAvailable) {
+    copy.note = 'For Act, copy the owning page once per batch. Data-only calls, an initial read with urls/urls_from or a click with page_from and an exact label or selector need no page. ' + copy.note;
+    // A template never picks an action or displaces captured evidence.
+    const illustrated = { ...copy, pages: copy.pages.map((page: ObjectValue) => pageToken.test(page.page)
+      && page.interaction_targets?.items?.some((item: ObjectValue) => item.target?.page === page.page)
+      ? { ...page, act_template: `{"page":"${page.page}","steps":[…]}` } : page) };
+    if (JSON.stringify(illustrated).length <= 6_000) return illustrated;
+    // A comparison is optional. Never trade away a template or document handle.
+    if (illustrated.pages.some((page: ObjectValue) => page.observed_row_change)) {
+      for (const page of illustrated.pages) delete page.observed_row_change;
+      if (JSON.stringify(illustrated).length <= 6_000) return illustrated;
+    }
+  }
   return JSON.stringify(copy).length <= 6_000 ? copy : context;
 };
 
@@ -76,13 +89,41 @@ export const nativeBrowserPageSchemas = (tools: readonly ChatMainTurnTool[]): re
   if (object(copy.properties?.page)) copy.properties.page.description = 'Copy the owning page from browser_context, using its p- token or full document_handle.';
   const steps = copy.properties?.steps;
   if (steps?.['x-recued-browser-act-direct'] === true && object(steps.items?.properties)) {
-    if (object(copy.properties?.page)) copy.properties.page.description += ' Omit when the first browser step supplies its own page or address, a read has urls or urls_from, a click has page_from, or all steps are data.';
-    if (object(steps.items.properties.page)) steps.items.properties.page.description = 'Explicit owning page for this step, copied from browser_context.page or its full document_handle. Overrides the call page.';
+    if (object(copy.properties?.page)) {
+      // The recipe's empty configuration default cannot bind an element.
+      delete copy.properties.page.default;
+      copy.properties.page.description = 'For controls, set page to target.page and use target.ref in steps. Omit only for data-only calls or a first browser step with page, url, read urls/urls_from or click page_from.';
+    }
+    if (object(steps.items.properties.page)) steps.items.properties.page.description = 'Overrides the call page. Copy the owning browser_context.pages[].page or document_handle.';
     const pipeline = steps.items.properties.pipeline;
     if (object(pipeline?.items?.properties?.transform) && Array.isArray(pipeline.items.properties.transform.enum)) pipeline.items = dataOperationVariants(pipeline.items);
   }
   return { ...tool, args_schema: copy };
 });
+
+// Explain a refusal using only the control shown to the model. Never bind
+// a missing page on its behalf, even when only one tab is visible.
+export function missingBrowserPageHint(packet: string | undefined, step: BrowserActStep, bridge: unknown): string {
+  if (!packet || (step.do !== 'click' && step.do !== 'type') || !step.ref) return '';
+  let context: ObjectValue | undefined;
+  try { context = JSON.parse(packet).browser_context; } catch { return ''; }
+  if (context?.reference_format !== 'native_document_refs_v1' || context.omitted_tabs !== 0
+    || !Array.isArray(context.pages) || context.pages.length !== 1) return '';
+  const [page] = context.pages;
+  if (!object(page) || typeof page.page !== 'string' || !pageToken.test(page.page) || page.controls_observation
+    || !isBrowserReadState(page.read_state) || page.read_state.source !== 'bridge_read'
+    || page.read_state.scope.kind !== 'page' || page.read_state.loading !== false || page.read_state.settled === false
+    || (page.read_state.document_response_status ?? 200) >= 400 || !object(page.interaction_targets)
+    || page.interaction_targets.source !== 'captured_dom' || !Array.isArray(page.interaction_targets.items)) return '';
+  try {
+    const owner = browserPageOwner(page.document_handle);
+    if (!owner || (bridge !== undefined && bridge !== '' && bridge !== owner.bridge_id)) return '';
+  } catch { return ''; }
+  const [item, other] = page.interaction_targets.items.filter((v: unknown) => object(v) && v.ref === step.ref);
+  if (!item || other || item.disabled || item.readonly || item.target?.page !== page.page || item.target?.ref !== step.ref
+    || !Array.isArray(item.actions) || !item.actions.includes(step.do)) return '';
+  return ` For ${step.ref} on this document, put "page":"${page.page}" beside "steps" if this is the intended control.`;
+}
 
 /** A grouped read can open other tabs. Keep a subsequent observed pagination
  * ref on the listing document that supplied it. */

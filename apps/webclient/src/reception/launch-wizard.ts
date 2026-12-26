@@ -637,7 +637,7 @@ export interface LaunchWizardDispatchPlan {
 export const buildLaunchWizardDispatchPlan = (
   plan: LaunchWizardPlan,
 ): LaunchWizardDispatchPlan => ({
-  page_upsert: buildReceptionPageUpsertDispatch(plan.page_upsert.config),
+  page_upsert: buildReceptionPageUpsertDispatch(plan.page_upsert.config, plan.page_upsert.expected_revision),
   drafts: plan.endpoint_drafts
     .filter((draft) => isReceptionEndpointKindAvailable(draft.kind))
     .map((draft) => ({

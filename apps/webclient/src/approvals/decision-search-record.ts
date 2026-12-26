@@ -1,7 +1,7 @@
 import type { ServerPendingApproval, ServerPendingAsk } from '@recued/contracts';
 import { ASK_CARD_AGE_ATTR, renderApprovalCard, renderAskCard, renderChatPlanCard } from '@recued/ui-shared/approval-card';
 import { decisionReviewText, decisionSearchText, type DecisionKind } from './decision-search.js';
-import { heldAskChatLink, pendingChatPlanHref, type PendingChatPlan } from './pending-chat-plans-store.js';
+import { askEmailLinks, heldAskChatLink, pendingChatPlanHref, type PendingChatPlan } from './pending-chat-plans-store.js';
 import { renderPreapprovalAsk } from './preapproval-route.js';
 import { serializeShellRoute } from '../shell/route.js';
 
@@ -42,7 +42,7 @@ export const createDecisionSearchRecords = (doc: Document) => {
         runLabel: 'Recipe run history' } })),
     ask: (row: ServerPendingAsk): DecisionSearchMatch => match('ask', row.ask_id, row.created_at,
       renderPreapprovalAsk(doc, row) ?? renderAskCard(doc, row, { onAnswer: () => {} },
-        { showSessionGrantTerms: true, ...heldAskChatLink(row) })),
+        { showSessionGrantTerms: true, ...heldAskChatLink(row), ...askEmailLinks(row) })),
     plan: (row: PendingChatPlan): DecisionSearchMatch => match('plan', row.plan_id, row.proposed_at,
       renderChatPlanCard(doc, row, { onResolve: () => {} }, { chatHref: pendingChatPlanHref(row) })),
   };

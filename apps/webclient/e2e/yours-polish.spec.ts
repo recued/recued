@@ -58,12 +58,32 @@ test('Friendly fact names preserve exact values and duplicate names identify the
   await form.getByLabel('Value', { exact: true }).fill(exact); await form.getByRole('button', { name: 'Save fact', exact: true }).click();
   const fact = route.locator('[data-yours-fact="attributes.hose_length"]');
   await expect(fact).toBeVisible(); expect(await fact.evaluate(node => node.firstChild?.textContent)).toBe(exact);
-  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{ action: 'asset.update', id: 'passport', patch: { attributes: { hose_length: exact } } }]);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ action: 'asset.edit', id: 'passport', patch: { attributes: { hose_length: exact } } }]);
   await route.getByRole('button', { name: 'Add fact', exact: true }).click(); const name = form.getByLabel('Fact name', { exact: true });
-  await name.fill('Hose-length'); await form.getByLabel('Value', { exact: true }).fill('different'); await form.getByRole('button', { name: 'Save fact', exact: true }).click();
-  await expect(name).toBeFocused(); await expect(name).toHaveAttribute('aria-invalid', 'true');
-  await expect(form.getByRole('alert')).toContainText('already exists');
+  await name.fill('Hose-length'); await form.getByLabel('Value', { exact: true }).fill('different');
+  await expect(form.getByRole('button', { name: 'Save fact', exact: true })).toBeDisabled();
+  await form.getByRole('button', { name: 'Edit saved fact' }).click();
+  await expect(form.getByLabel('Value', { exact: true })).toHaveValue('different');
   expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
+  await form.getByRole('button', { name: 'Save fact', exact: true }).click();
+  await expect(fact).toContainText('different');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{}, { fact_field: { group: 'attributes', name: 'hose_length', create: false } }]);
+});
+
+test('A numeric identifier that would round can be saved intact as text', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Add fact', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Fact name', { exact: true }).fill('Inventory code');
+  await form.getByLabel('Value type', { exact: true }).selectOption('Number');
+  await form.getByLabel('Value', { exact: true }).fill('9007199254740993');
+  const save = form.getByRole('button', { name: 'Save fact', exact: true });
+  await expect(save).toBeDisabled();
+  await form.getByRole('button', { name: 'Use text' }).click();
+  await save.click();
+  await expect(route.locator('[data-yours-fact="attributes.inventory_code"]')).toContainText('9007199254740993');
+  expect(await page.evaluate(() => window.__assetFactWrites)).toMatchObject([{ patch: { attributes: { inventory_code: '9007199254740993' } } }]);
 });
 
 test('Repeated class fields identify the duplicate and do not make a write', async ({ page }) => {
@@ -166,8 +186,17 @@ test.describe('Phone usability', () => {
   test('A rejected reading copy keeps the draft and presents its conflict beside the actions', async ({ page }) => {
     await page.goto(`${HARNESS_URL}?yours=demo&yours_provenance&yours_copy_conflict=1#yours/asset/passport`);
     const route = page.locator('[data-recued-yours]'); await route.getByLabel('More actions for cover', { exact: true }).click(); await route.getByRole('button', { name: 'Record as a reading', exact: true }).click();
-    const form = route.locator('[data-yours-editor]'); await form.getByLabel('Value', { exact: true }).fill('25'); await form.getByLabel('Unit', { exact: true }).fill('m'); await form.getByRole('button', { name: 'Observed now', exact: true }).click();
-    await form.getByRole('button', { name: 'Record reading', exact: true }).click(); const error = form.getByRole('alert'); await expect(error).toContainText('changed'); await withinViewport(error);
-    await expect(form.getByLabel('Value', { exact: true })).toHaveValue('25');
+    const form = route.locator('[data-yours-editor]');
+    await form.getByLabel('Reading', { exact: true }).selectOption({ label: 'New reading…' });
+    const value = form.getByLabel('Value', { exact: true });
+    await value.fill('25');
+    await form.getByLabel('Unit', { exact: true }).fill('m');
+    await form.getByRole('button', { name: 'Observed now', exact: true }).click();
+    await form.getByRole('button', { name: 'Review reading', exact: true }).click();
+    await form.getByRole('button', { name: 'Record reading', exact: true }).click();
+    const error = form.getByRole('alert');
+    await expect(error).toContainText('changed');
+    await withinViewport(error);
+    await expect(value).toHaveValue('25');
   });
 });

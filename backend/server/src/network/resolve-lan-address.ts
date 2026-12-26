@@ -39,6 +39,7 @@
  *  explicit override rather than auto-binding to the wrong interface.
  */
 
+import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 
 /** Closed list of source labels the resolution returns. The doctor
@@ -225,6 +226,36 @@ const isPubliclyRoutableIpv6 = (addr: string): boolean => {
   const n = Number.parseInt(head, 16);
   if (!Number.isInteger(n)) return false;
   return n >= 0x2000 && n <= 0x3fff;
+};
+
+/** D-201 Slice 10CC — is this sender's address inside the owner's own network:
+ *  this computer, the home or office network, or a private link such as
+ *  Tailscale? The same ranges as `isPubliclyRoutableIpv4` / `…v6`, but the
+ *  answer for what cannot be read is the other one: those report an unreadable
+ *  address as not public, to raise no false alarm, and here it is OUTSIDE,
+ *  because a yes lets a message in. */
+export const isOwnNetworkAddress = (address: string | null | undefined): boolean => {
+  if (typeof address !== 'string') return false;
+  const plain = normalizeBindAddress(address.trim());
+  // A dual-stack socket reports an IPv4 sender as `::ffff:192.168.1.5`.
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/u.exec(plain);
+  const addr = mapped === null ? plain : mapped[1]!;
+  switch (isIP(addr)) {
+    case 4:
+      return isLoopbackIpv4(addr)
+        || isRfc1918Ipv4(addr)
+        || isLinkLocalIpv4(addr)
+        || isCgnatIpv4(addr);
+    case 6: {
+      if (addr === '::1') return true;
+      const head = Number.parseInt(addr.split(':')[0] ?? '', 16);
+      // fc00::/7 (ULA) and fe80::/10 (link-local).
+      return Number.isInteger(head)
+        && ((head & 0xfe00) === 0xfc00 || (head & 0xffc0) === 0xfe80);
+    }
+    default:
+      return false;
+  }
 };
 
 export interface LanBindExposure {

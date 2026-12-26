@@ -1,4 +1,5 @@
-import { assetDateAt, calendarDayMs, shiftAssetDate, type SituationFact, type SituationQuery, type TravelValidityRule, type TripDetails } from '@recued/contracts';
+import { assetDateAt, calendarDayMs, shiftAssetDate, type SituationFact, type SituationItem, type SituationQuery, type SituationRef, type TravelValidityRule, type TripDetails } from '@recued/contracts';
+import { withDaysInWords } from './day-words.js';
 import type { SituationReadContext } from './query.js';
 
 /** The records whose travellers the owner can name (the trip store's subjects). */
@@ -30,6 +31,16 @@ const visasOnFile = (visas: readonly SituationFact[]): string => {
     });
   return ` · visas on file: ${named.join('; ')}${visas.length > named.length ? `; and ${visas.length - named.length} more` : ''}`;
 };
+
+const NO_RULE_VERDICT = 'Entry validity needs checking: no applicable short-stay rule';
+/** A check that could not be made is brought up this long before the trip. */
+const OPEN_CHECK_MONTHS = 3;
+/** When a check is the owner's to act on. A passport that fails: from the moment it is known, since a new one takes
+ *  weeks and a booking may still be changed. One that could not be checked: from three months before the trip, so a
+ *  trip a year away does not sit in Today for a year. Both stood at the first day of the trip until 2026-12-24, so
+ *  Today showed a passport too old for the trip six days before the flight. */
+const actFrom = (entry: string, knownAt: number, fails: boolean): number => fails ? knownAt
+  : Math.max(knownAt, calendarDayMs(shiftAssetDate(entry, { amount: OPEN_CHECK_MONTHS, unit: 'months' }, -1))!);
 
 /** Table arithmetic only. The table belongs to an installed pack, with
  * jurisdiction and applicability explicitly recorded beside its source. */
@@ -82,7 +93,7 @@ export const relateTravelDocuments = (facts: readonly SituationFact[], rules: re
         result.push({ ...tripFact, ref: { ...tripFact.ref, field: `trip_document:${holder}` }, kind: 'travel_validity',
           title: `${tripFact.title} · a traveller has no passport on file; check whether this trip needs one${onFile}`,
           related: [tripFact.ref], subjects: [tripFact.ref], people: [holder], when: tripFact.when, when_day: entry,
-          act_by: calendarDayMs(entry)!, valid_until: tripFact.when.to, missing: true, basis: 'derived', consequence: 'routine',
+          act_by: actFrom(entry, tripFact.updated_at, false), valid_until: tripFact.when.to, missing: true, basis: 'derived', consequence: 'routine',
           evidence: [...tripFact.evidence, ...cited], updated_at: Math.max(tripFact.updated_at, ...theirs.map(fact => fact.updated_at)),
           represents: undefined, travel_document: undefined, trip: days });
         continue;
@@ -102,7 +113,7 @@ export const relateTravelDocuments = (facts: readonly SituationFact[], rules: re
         let verdict: string;
         let missing = false;
         let floor = false;
-        if (!rule || trip.special_entry_status) { verdict = 'Entry validity needs checking: no applicable short-stay rule'; missing = true; }
+        if (!rule || trip.special_entry_status) { verdict = NO_RULE_VERDICT; missing = true; }
         else {
           const minimum = shiftAssetDate(exit, { amount: rule.months_after_exit, unit: 'months' });
           const issueBoundary = shiftAssetDate(entry, { amount: rule.issued_within_years * 12, unit: 'months' }, -1);
@@ -110,12 +121,14 @@ export const relateTravelDocuments = (facts: readonly SituationFact[], rules: re
           if (!data.expires_on) { problems.push('expiry date unknown'); missing = true; }
           else if (data.expires_on < minimum) { problems.push(`expires ${data.expires_on}; needs at least ${minimum}`); floor = true; }
           if (!data.issued_on) { problems.push('issue date unknown'); missing = true; }
-          else if (data.issued_on <= issueBoundary || data.issued_on > entry) { problems.push(`issued ${data.issued_on}; needs issue after ${issueBoundary} and by ${entry}`); floor = true; }
+          else if (data.issued_on <= issueBoundary) { problems.push(`issued ${data.issued_on}; needs one issued after ${issueBoundary}`); floor = true; }
+          else if (data.issued_on > entry) { problems.push(`issued ${data.issued_on}; the trip starts on ${entry}`); floor = true; }
           verdict = `${problems.length ? problems.join('; ') : `Date requirements met: expires ${data.expires_on}, issued ${data.issued_on}`} · ${rule.label}, verified as of ${rule.verified_as_of} · ${rule.source_url}`;
         }
         result.push({ ...document, ref: { ...document.ref, field: `trip_validity:${tripFact.ref.collection}:${tripFact.ref.id}` }, kind: 'travel_validity', title: `${document.title} · ${verdict}${onFile}`,
           related: [tripFact.ref], subjects: [tripFact.ref, { collection: document.ref.collection, id: document.ref.id }], people: [holder],
-          when: tripFact.when, when_day: entry, act_by: floor || missing ? calendarDayMs(entry)! : undefined,
+          when: tripFact.when, when_day: entry,
+          act_by: floor || missing ? actFrom(entry, Math.max(document.updated_at, tripFact.updated_at), floor) : undefined,
           valid_until: tripFact.when.to, missing, basis: 'derived', consequence: floor ? 'floor' : 'routine',
           evidence: [...document.evidence, ...tripFact.evidence, ...cited],
           updated_at: Math.max(document.updated_at, tripFact.updated_at, ...theirs.map(fact => fact.updated_at)),
@@ -127,4 +140,34 @@ export const relateTravelDocuments = (facts: readonly SituationFact[], rules: re
     }
   }
   return result;
+};
+
+/** Whether an item is a check of a traveller's passport for the trip `subject` names. */
+export const isTripCheckOf = (item: Pick<SituationItem, 'kind' | 'ref'>, subject: SituationRef): boolean => item.kind === 'travel_validity'
+  && (item.ref.field === `trip_validity:${subject.collection}:${subject.id}`
+    || item.ref.collection === subject.collection && item.ref.id === subject.id && item.ref.field?.startsWith('trip_document:') === true);
+
+/** What the checks of a trip just saved say, for the answer to "Save and check" (2026-12-24): the owner is there to
+ *  read it. What fails comes first. `covered` is whether an installed rule covers the destination, `documentName` a
+ *  passport's name as it opens its check's title, and `personName` a traveller's. */
+export const tripCheckAnswer = (checks: readonly SituationItem[], input: {
+  covered: boolean; documentName(id: string): string | undefined; personName(id: string): string;
+}): string => {
+  if (!checks.length) return input.covered ? 'No passport here needs a check for this trip.'
+    : 'Recued has no passport rule for this country, so nothing was checked.';
+  const said = [...checks].sort((a, b) => Number(b.consequence === 'floor') - Number(a.consequence === 'floor')
+    || Number(b.reasons.includes('missing')) - Number(a.reasons.includes('missing'))).map(check => {
+    const fails = check.consequence === 'floor'; const open = !fails && check.reasons.includes('missing');
+    const name = check.ref.collection === 'asset' ? input.documentName(check.ref.id) : undefined;
+    if (name === undefined) return `${input.personName(check.who.value?.[0] ?? '')} has no passport on file. Check whether this trip needs one.`;
+    // The verdict alone, after the passport's name ("Renew · Robin’s passport · …" when it is due for renewal too): the
+    // rule behind it and its source stay with the check itself, in Today.
+    const title = check.what.value ?? ''; const named = title.indexOf(`${name} · `);
+    const verdict = title.slice(named < 0 ? 0 : named + name.length + 3).split(' · ')[0]!;
+    return fails ? `${name} does not fit this trip: ${withDaysInWords(verdict)}.`
+      : !open ? `${name} fits this trip’s dates.`
+      : verdict === NO_RULE_VERDICT ? `${name} was not checked: Recued has no rule that fits this passport and this trip.`
+      : `${name} could not be checked: ${verdict}.`;
+  });
+  return [...new Set(said), ...(checks.some(check => check.consequence === 'floor') ? ['Today lists it until the passport or the trip changes.'] : [])].join(' ');
 };

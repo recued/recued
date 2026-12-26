@@ -37,6 +37,8 @@ export interface ResolvedCall {
    *  that don't care leave it untouched. Absent for direct-rpc callers
    *  and tests that build a `ResolvedCall` manually. */
   stepMeta?: StepMeta;
+  /** An AI step's: what the workflow says itself (`IngredientDispatchOptions.ownWords`). */
+  own_words?: { readonly step: unknown; readonly settings?: unknown };
 }
 
 /** Custom error thrown by adapters. Includes the recipe error code for engine routing. */

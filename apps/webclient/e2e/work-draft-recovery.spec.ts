@@ -239,8 +239,8 @@ test('desktop New Project restores a named parent and contact from a draft and s
     const dialog = page.getByRole('dialog', { name: 'New Project', exact: true });
     const projectTitle = dialog.getByRole('textbox', { name: 'Title', exact: true });
     const description = dialog.getByRole('textbox', { name: 'Description', exact: true });
-    const state = dialog.getByRole('combobox', { name: 'State', exact: true });
-    const target = dialog.getByLabel('Target completion at', { exact: true });
+    const state = dialog.getByRole('combobox', { name: 'Status', exact: true });
+    const target = dialog.getByLabel('Target date', { exact: true });
     const parent = dialog.getByRole('combobox', { name: 'Parent project', exact: true });
     const addContact = dialog.locator('[data-form-array-add="related_contacts"]');
     const contact = dialog.getByRole('combobox', { name: 'Related contacts 1', exact: true });
@@ -321,8 +321,8 @@ test('desktop Edit Project changes the named parent and confirms a recovered rem
     const dialog = page.getByRole('dialog', { name: 'Edit Project', exact: true });
     const projectTitle = dialog.getByRole('textbox', { name: 'Title', exact: true });
     const description = dialog.getByRole('textbox', { name: 'Description', exact: true });
-    const state = dialog.getByRole('combobox', { name: 'State', exact: true });
-    const target = dialog.getByLabel('Target completion at', { exact: true });
+    const state = dialog.getByRole('combobox', { name: 'Status', exact: true });
+    const target = dialog.getByLabel('Target date', { exact: true });
     const parent = dialog.getByRole('combobox', { name: 'Parent project', exact: true });
     const contact = dialog.getByRole('combobox', { name: 'Related contacts 1', exact: true });
     const save = dialog.getByRole('button', { name: 'Save', exact: true });

@@ -44,38 +44,41 @@ import {
   requiredScopesByConnection,
   type BulkPackManifest,
   type HandlerSlice,
+  type IngredientManifest,
   type PackListEntry,
   type PackMissingPack,
+  type PackSignInNeeds,
   type PacksListResult,
   type ServerRpcRegistry,
 } from '@recued/contracts';
 
-import { coreFeaturePackPublishers, loadBundledPackManifests } from './bundled-pack-source.js';
+import { bundledPacksBySlug, coreFeaturePackPublishers, loadBundledPackManifests } from './bundled-pack-source.js';
 import {
   installedPackFromRow,
   isPackInstalledAtVersionFromRow,
   listInstalledPacks,
   missingPackDependencies,
+  savedSignInNeeds,
   scanInstalledPackRowsBySegment,
   type InstalledPackRow,
 } from './pack-inventory.js';
 import { reviewOwnerOperationsForPackUpdate } from './owner-operation-update-review.js';
 import {
   prepareRecordsUpdateReview,
+  recipesOfItsOwn,
+  tiesRecipesToItsApp,
   type PackInstallRpcDeps,
 } from './pack-install-handler.js';
 import { hasPrivilegedRecordsStep, type RecordsMigrationArtifact } from './records/install-coordinator.js';
 import {
   carriesRecords,
-  compositionPackCurrentAccess,
   diffCompositionPackForUpdate,
   diffRecordsPackForUpdate,
-  recordsPackCurrentAccess,
 } from './pack-operation-update-diff.js';
 import { toolVersionReviewForPackUpdate } from './pack-tool-version-update-review.js';
 import type { LocalManifestStore } from './ingredient-authoring/local-manifest-store.js';
 import type { SellerInstallAudienceStore } from './ingredient-authoring/install-composition.js';
-import { currentPackAudience, currentPackConnection } from './pack-update-carry-over.js';
+import { currentPackAudience, currentPackConnection, packCurrentAccess } from './pack-update-carry-over.js';
 import type { RecipeStore } from './recipe-store.js';
 import type { ContractRow, ContractStore } from './storage/contract-store.js';
 import type { WsClient } from './ws-server.js';
@@ -114,6 +117,11 @@ export interface PackListRpcDeps {
   /** The installed catalogs, so an offered update can carry the operation diff
    *  (`operation_diff`). Absent ⇒ no diff; the update is still offered. */
   localManifestStore?: Pick<LocalManifestStore, 'getManifest'>;
+  /** Every catalog this server has, so an update starts at the level the pack's recipes are at (D-247 D15.1). Absent ⇒ the
+   *  installed ones only. */
+  getManifest?: (slug: string) => IngredientManifest | undefined;
+  /** The source of a pack Recued made from an MCP server's tools, for its name and description. */
+  madePackSource?: (packSlug: string) => Promise<BulkPackManifest | null>;
   /** Customer packages, so an offered update's audience can name the tiers it
    *  is shared with (D-294). Absent ⇒ shared customers come back one by one. */
   sellerStore?: SellerInstallAudienceStore;
@@ -130,37 +138,48 @@ export interface PackListRpcDeps {
   packDir?: string;
 }
 
-/** Fork 1 — the INSTALLED packs' manifests, for the connection-enroll scope
- *  union (the `startVendorOAuth` handler unions a vendor's installed packs'
- *  `required_scopes` into the requested OAuth scope set, so a connection isn't
- *  under-scoped for its packs). Reuses the same bundled-manifest load + the
- *  version-aware `installed_pack` registry check `handlePackList` projects
- *  `installed` from. `contractStore` absent (dbless / unwired boot) → `[]`:
- *  enroll then requests only the vendor const (its prior behavior). Erring
- *  toward UNDER-inclusion is safe — the pack-readiness block flags a missed
- *  pack post-enroll and the user re-authorizes; over-inclusion would
- *  over-scope, which this deliberately avoids. */
-export const listInstalledPackManifests = (
+/** What signing in to each installed pack's service needs: the scopes a sign-in asks for on top of the vendor's own, and which
+ *  pack each is for. Of a pack whose manifest ships with this server at the installed version, that manifest; of any other, what
+ *  its install saved (`savedSignInNeeds`).
+ *
+ *  ⛔ Both: a released server ships none of the marketplace's packs. Read off the shipped ones alone, a sign-in begun on the
+ *  Connections page asked for nothing the owner's packs need (2026-12-24).
+ *
+ *  `contractStore` absent (a boot with no database): none, and a sign-in asks for the vendor's own scopes. A pack left out is safe:
+ *  its page says which scope the sign-in lacks. One counted that is not installed would ask for more than anything here needs. */
+export const installedPackSignInNeeds = (
   contractStore: ContractStore | undefined,
+  catalogOf: (ingredient_id: string) => IngredientManifest | null | undefined,
   packDir?: string,
-): BulkPackManifest[] => {
+): PackSignInNeeds[] => {
   if (!contractStore) return [];
-  const rows = scanInstalledPackRowsBySegment(contractStore);
-  return loadBundledPackManifests(packDir).filter((m) =>
-    isPackInstalledAtVersionFromRow(rows.get(m.slug) ?? null, m.version),
-  );
+  const shipped = new Map(loadBundledPackManifests(packDir).map((manifest) => [manifest.slug, manifest]));
+  return [...scanInstalledPackRowsBySegment(contractStore)].flatMap(([slug, row]) => {
+    const manifest = shipped.get(slug);
+    return manifest !== undefined && isPackInstalledAtVersionFromRow(row, manifest.version)
+      ? [manifest]
+      : savedSignInNeeds(row, catalogOf) ?? [];
+  });
 };
 
 /** Project one parsed manifest into the rpc row shape + compute the
  *  per-pair `installed` flag.
  *
+ *  ⛔ BY THE RECIPES AN INSTALL SAVES UNDER THIS PACK (`recipesOfItsOwn`), NEVER
+ *  BY ALL IT LISTS. A recipe that a pack it brings in lists too is saved under
+ *  that pack, so looking for it under this one never found it: of the 19 shipped
+ *  packs that list one, 7 starters read "Install" for good and 12 offered
+ *  "Update recipes" straight after an install, and pressing it left them so
+ *  (until 2026-12-23). A brought-in pack that is behind, or gone, says so on its
+ *  own row and under "Packs it uses" on this one's page.
+ *
  *  Codex review fold (MAJOR 1) — version-aware presence check. The
  *  prior `getStored(slug) !== null` form falsely marked the pack
  *  installed when a stored recipe row from an older manifest version
  *  was still in place (drift hides the Install/upgrade UI). The new
- *  check requires every entry in `manifest.recipes` to have a stored
+ *  check requires every recipe of its own to have a stored
  *  row at the SAME `version` the manifest pinned — version drift on
- *  any recipe flips `installed` back to false, so the Settings UI
+ *  any of them flips `installed` back to false, so the Settings UI
  *  surfaces the Install button + a manifest re-install picks up the
  *  new recipe versions. When inventory proves a NEWER pack is already
  *  installed, the older bundled manifest is treated as satisfied rather than
@@ -177,7 +196,14 @@ export const listInstalledPackManifests = (
  *  the rebind path entirely. `installed` now additionally requires
  *  the stored row's `pack_slug` to name THIS pack — only the twin
  *  that currently owns the binding shows installed; the other twin
- *  keeps its Install button (which performs the rebind). Rows with
+ *  keeps its Install button (which performs the rebind).
+ *
+ *  That holds for packs that carry an app (`tiesRecipesToItsApp`). Two that
+ *  carry none save the same copy, so it counts for both, whichever was
+ *  installed last. Until 2026-12-23 the other of the two offered "Update
+ *  recipes" (or "Install", with no other recipe of its own), and pressing it
+ *  only swapped them: 20 shipped packs. A pack no install recorded is not
+ *  installed, though another may hold all its recipes. Rows with
  *  NULL `pack_slug` (manually installed recipes) intentionally do
  *  NOT count either: a manually-installed canonical recipe never
  *  went through the pack's catalog binding, so a false `installed`
@@ -190,13 +216,13 @@ export const listInstalledPackManifests = (
  *  37/47 EMPTY-`recipes[]` v2 packs (composition / CLI / workflow):
  *  `recipes.length > 0` short-circuits them to a permanent
  *  `installed: false`, hiding their installed state. So:
- *    - recipe-bearing pack (`recipes.length > 0`) → the recipe check remains
+ *    - a pack with recipes of its own → the recipe check remains
  *      the ownership authority (twins/manual installs preserved), AND when an
  *      installed-pack inventory row exists its version must be this incoming
  *      version or newer;
  *      this catches metadata/composition-only pack bumps whose recipe pins did
  *      not change (D-211 Slice 5's update review would otherwise stay hidden);
- *    - empty-recipes pack → the `installed_pack` inventory registry at this
+ *    - a pack with none → the `installed_pack` inventory registry at this
  *      manifest version OR NEWER, the
  *      canonical signal for them (the composition provisioner /
  *      `packs.install` rpc / boot wire all record a version-stamped row).
@@ -222,6 +248,8 @@ export const listInstalledPackManifests = (
 interface PackRosterLookups {
   installedRow: (pack_slug: string) => ContractRow | null;
   namespace: (publisher: string, pack_slug: string) => RecordsNamespaceSummary | null;
+  /** The bundled pack of that name, a core feature too: what an install brings in. */
+  packOf: (pack_slug: string) => BulkPackManifest | undefined;
 }
 
 const nsKey = (publisher: string, pack_slug: string): string => `${publisher}\u0000${pack_slug}`;
@@ -229,7 +257,9 @@ const nsKey = (publisher: string, pack_slug: string): string => `${publisher}\u0
 const buildPackRosterLookups = (
   contractStore: ContractStore | undefined,
   recordsStore: RecordsStore | undefined,
+  packDir: string | undefined,
 ): PackRosterLookups => {
+  const bundled = bundledPacksBySlug(packDir);
   const rows = contractStore === undefined
     ? new Map<string, ContractRow>()
     : scanInstalledPackRowsBySegment(contractStore);
@@ -243,6 +273,7 @@ const buildPackRosterLookups = (
   return {
     installedRow: (pack_slug) => rows.get(pack_slug) ?? null,
     namespace: (publisher, pack_slug) => namespaces.get(nsKey(publisher, pack_slug)) ?? null,
+    packOf: (pack_slug) => bundled.get(pack_slug),
   };
 };
 
@@ -250,7 +281,7 @@ const buildPackRosterLookups = (
  *  the row — what the connections page needs, instead of the whole manifest
  *  (see `PackListEntry.required_scopes_by_connection`). Omitted when empty. */
 const connectionScopesField = (
-  manifest: BulkPackManifest,
+  manifest: PackSignInNeeds,
 ): Pick<PackListEntry, 'required_scopes_by_connection'> => {
   const scopes = requiredScopesByConnection(manifest);
   return Object.keys(scopes).length > 0 ? { required_scopes_by_connection: scopes } : {};
@@ -264,6 +295,7 @@ const projectManifest = (
   localManifestStore?: Pick<LocalManifestStore, 'getManifest'>,
   sellerStore?: SellerInstallAudienceStore,
   isConnectionSetUp?: (connection_name: string) => boolean,
+  getManifest?: (slug: string) => IngredientManifest | undefined,
 ): PackListEntry => {
   const recordsNamespace = lookups.namespace(manifest.publisher, manifest.slug);
   if (recordsNamespace !== null) {
@@ -315,31 +347,7 @@ const projectManifest = (
   const installedPack = contractStore === undefined
     ? null
     : installedPackFromRow(lookups.installedRow(manifest.slug));
-  const recipesInstalled = manifest.recipes.length > 0
-    && manifest.recipes.every((ref) => {
-      const stored = recipeStore.getStored(ref.slug);
-      return (
-        stored !== null
-        && stored.version === ref.version
-        && stored.pack_slug === manifest.slug
-      );
-    });
-  const ownsRecipeContent = manifest.recipes.length > 0
-    && recipeStore.listForPack(manifest.slug).length > 0;
-  const newerInstalledPack = installedPack?.version !== undefined
-    && installedPack.version > manifest.version;
-  const installed =
-    manifest.recipes.length > 0
-      ? newerInstalledPack
-        ? ownsRecipeContent
-        : recipesInstalled
-          && (
-            installedPack === null
-            || installedPack.version === manifest.version
-          )
-      : installedPack !== null
-        && installedPack.version !== undefined
-        && installedPack.version >= manifest.version;
+  const ownRecipes = recipesOfItsOwn(manifest, lookups.packOf);
   // D-182 — is the pack genuinely installed IGNORING the version (owned at ANY
   // version), as distinct from `installed` (owned AT the disk-manifest version)?
   // The two diverge when a pack owns content but does not satisfy the incoming
@@ -355,10 +363,28 @@ const projectManifest = (
   // iterating disk refs would then wrongly read `false` for a real install.
   // `listForPack(slug)` = "owns >=1 recipe row under this pack_slug, any slug /
   // any version" (a stale twin owns none of its shared recipes -> false).
-  const installedAnyVersion =
-    manifest.recipes.length > 0
-      ? ownsRecipeContent
-      : installedPack !== null;
+  // With no row, the inventory answers, unless another pack holds a recipe of
+  // this one's own in a copy tied to an app (that is the stale twin): an app or
+  // a starter has no recipe to hold, and one whose next version brings its first
+  // is due an update, not a first install.
+  /** Is the copy that pack saved the one an install of this pack would save? */
+  const asItsOwn = (holder: string): boolean => {
+    if (holder === manifest.slug) return true;
+    const other = lookups.packOf(holder);
+    return other !== undefined && !tiesRecipesToItsApp(manifest) && !tiesRecipesToItsApp(other);
+  };
+  const installedAnyVersion = recipeStore.listForPack(manifest.slug).length > 0
+    || (installedPack !== null && ownRecipes.every((ref) => {
+      const holder = recipeStore.getStored(ref.slug)?.pack_slug ?? null;
+      return holder === null || asItsOwn(holder);
+    }));
+  const installed = installedAnyVersion && (
+    installedPack?.version !== undefined && installedPack.version > manifest.version
+    || ((installedPack === null ? ownRecipes.length > 0 : installedPack.version === manifest.version)
+      && ownRecipes.every((ref) => {
+        const stored = recipeStore.getStored(ref.slug);
+        return stored !== null && stored.version === ref.version && stored.pack_slug !== null && asItsOwn(stored.pack_slug);
+      })));
   const ownerOperationReview =
     contractStore !== undefined && installedAnyVersion && !installed
       ? reviewOwnerOperationsForPackUpdate(contractStore, manifest)
@@ -376,7 +402,7 @@ const projectManifest = (
     : [];
   // Where the update's Access choice STARTS: what the pack holds now.
   const currentAccess = offeredUpdate
-    ? compositionPackCurrentAccess(contractStore!, localManifestStore!, manifest)
+    ? packCurrentAccess({ contractStore: contractStore!, localManifestStore, recipeStore, getManifest }, manifest)
     : undefined;
   // …and "Who may use it" starts at who has it now (D-294). A Records pack
   // stamps its share with its catalog id, not this slug — its branch below.
@@ -471,7 +497,7 @@ export const listVersionExactInstalledPackManifests = (
 ): BulkPackManifest[] => {
   const contractStore = deps.contractStore;
   if (contractStore === undefined) return [];
-  const lookups = buildPackRosterLookups(contractStore, deps.recordsStore);
+  const lookups = buildPackRosterLookups(contractStore, deps.recordsStore, deps.packDir);
   const rows = scanInstalledPackRowsBySegment(contractStore);
   return loadBundledPackManifests(deps.packDir).filter((manifest) =>
     projectManifest(manifest, deps.recipeStore, contractStore, lookups).installed
@@ -520,7 +546,7 @@ export const handlePacksList = async (
   // top of a stable sort without a second-pass server query.
   manifests.sort((a, b) => a.slug.localeCompare(b.slug));
   // One scan each, before the loop — not one point read per pack.
-  const lookups = buildPackRosterLookups(deps.contractStore, deps.recordsStore);
+  const lookups = buildPackRosterLookups(deps.contractStore, deps.recordsStore, deps.packDir);
   // D-321 W2 / S8 — the packs a run resolves through, read once.
   const installedRefs = deps.installedPackRefs?.();
   const packs = await Promise.all(manifests.map(async (manifest) => {
@@ -532,6 +558,7 @@ export const handlePacksList = async (
       deps.localManifestStore,
       deps.sellerStore,
       deps.isConnectionSetUp,
+      deps.getManifest,
     );
     const packRecipes = projected.installed ? installedPackRecipes(deps.recipeStore, manifest) : [];
     const missing = projected.installed && installedRefs !== undefined
@@ -602,7 +629,7 @@ export const handlePacksList = async (
         ? diffRecordsPackForUpdate(deps.contractStore, deps.localManifestStore, prepared.target.catalog)
         : undefined;
       const currentAccess = deps.contractStore !== undefined && deps.localManifestStore !== undefined
-        ? recordsPackCurrentAccess(deps.contractStore, deps.localManifestStore, prepared.target)
+        ? packCurrentAccess({ ...deps, contractStore: deps.contractStore }, manifest, prepared.target)
         : undefined;
       const currentAudience = deps.contractStore !== undefined
         ? currentPackAudience({
@@ -641,15 +668,33 @@ export const handlePacksList = async (
   // the client builds a row for every installed slug the roster lacks. The core
   // reception packs showed as "reception-approval · 0 items" in the default
   // list, and opening one was refused `forbidden`.
+  //
+  // ⛔ BY THE PACK'S OWN NAME, too. A pack that keeps records is stored under a generated `records-<hash>` id, a name no page
+  // knows: handed on as it is, Packs drew one more card, "records-6e79…", for every one of them (until 2026-12-25). A row kept
+  // from before the pack kept records names the same pack, so the one that says its name counts.
   const core = coreFeaturePackPublishers(deps.packDir);
-  const isCore = (r: InstalledPackRow): boolean => {
-    const publisher = core.get(r.pack_slug);
-    return publisher !== undefined && (r.publisher === undefined || r.publisher === publisher);
-  };
-  const installed_versions = listInstalledPacks(deps.contractStore).filter((r) => !isCore(r)).map((r) => ({
-    slug: r.pack_slug,
-    version: r.version,
-    ...(r.publisher !== undefined ? { publisher: r.publisher } : {}),
+  const rows = new Map<string, InstalledPackRow & { readonly slug: string }>();
+  for (const row of listInstalledPacks(deps.contractStore)) {
+    const slug = row.authored_pack_slug ?? row.pack_slug;
+    const publisher = core.get(slug);
+    if (publisher !== undefined && (row.publisher === undefined || row.publisher === publisher)) continue;
+    const key = `${row.publisher ?? ''}/${slug}`;
+    if (row.authored_pack_slug !== undefined || !rows.has(key)) rows.set(key, { ...row, slug });
+  }
+  const listed = new Set(manifests.map((manifest) => manifest.slug));
+  const installed_versions = await Promise.all([...rows.values()].map(async (r) => {
+    const made = await deps.madePackSource?.(r.slug);
+    const needs = listed.has(r.slug)
+      ? undefined : savedSignInNeeds(lookups.installedRow(r.pack_slug), (id) => deps.getManifest?.(id));
+    return {
+      slug: r.slug,
+      version: r.version,
+      ...(r.publisher !== undefined ? { publisher: r.publisher } : {}),
+      ...(made ? { name: made.name, description: made.description } : {}),
+      ...(needs !== undefined ? {
+        sign_in: { name: needs.name, connection_requirements: needs.connection_requirements!, ...connectionScopesField(needs) },
+      } : {}),
+    };
   }));
   for (const namespace of deps.recordsStore?.listNamespaces() ?? []) {
     if (namespace.state.state !== 'ready') continue;

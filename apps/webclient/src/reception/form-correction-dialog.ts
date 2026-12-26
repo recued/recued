@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import {
   FORM_CORRECTION_MESSAGE_MAX,
   type Conn, type FormCorrectionCreateRequest, type FormCorrectionDetail, type FormCorrectionFile, type FormCorrectionList,
@@ -5,6 +6,7 @@ import {
 } from '@recued/contracts';
 import { copyText } from '../shell/copy-text.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, paintSecretLink, secretLinkText, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
 
 const label: Record<FormCorrectionState, string> = {
@@ -17,7 +19,7 @@ const label: Record<FormCorrectionState, string> = {
 const e = (s: string): string => s.replace(/[&<>"']/gu, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[char]!);
-const date = (at: number): string => new Date(at).toLocaleString();
+const date = (at: number): string => formatClientDateTime(at);
 const answer = (value: string | null): string => value === null ? 'No answer' : value === '' ? 'Blank' : e(value);
 
 export const createFormCorrectionDialog = (
@@ -41,6 +43,9 @@ export const createFormCorrectionDialog = (
       let mode: 'list' | 'compose' | 'detail' = 'list';
       let list: FormCorrectionList | undefined;
       let detail: FormCorrectionDetail | undefined;
+      /** The correction link the owner pressed Show on. A link paints its server's address and a mask
+       *  until then (`../shell/secret-on-screen.ts`), so another request's link starts hidden. */
+      let shownLink: string | undefined;
       let selectedFields = new Set<string>();
       let note = '';
       let error = '';
@@ -92,8 +97,8 @@ export const createFormCorrectionDialog = (
         <p>${view.request.state === 'awaiting' && view.fields.some(field => field.files) ? 'Waiting for correction' : label[view.request.state]}${view.request.state === 'awaiting' ? ` · Expires ${e(date(view.request.expires_at))}` : ''}</p>
         ${view.message ? `<p class="reception-correction-value">${e(view.message)}</p>` : ''}
         ${view.share_url ? `
-          <label>Correction link <input data-correction-link type="text" readonly value="${e(view.share_url)}"></label>
-          ${action('copy', 'Copy correction link')}`
+          <label>Correction link <input data-correction-link type="text" readonly value="${e(secretLinkText(view.share_url, shownLink === view.share_url))}" ${SECRET_STATE_ATTR}="${secretState(shownLink === view.share_url)}"></label>
+          ${action('copy', 'Copy correction link')}${action('show-link', secretToggleLabel(shownLink === view.share_url, 'the link'), false)}`
           : view.request.state === 'awaiting' ? '<p>Reception sharing is currently unavailable.</p>' : ''}
         <ul class="reception-correction-comparisons" role="list"${view.fields.some(field => hasWorkingAnswer(field, view)) ? ' data-correction-show-working' : ''}>
           ${view.fields.map(field => renderField(field, view)).join('')}
@@ -163,6 +168,8 @@ export const createFormCorrectionDialog = (
             .find(row => row.dataset.correctionAnswer === anchor.name);
           body.scrollTop = field ? field.getBoundingClientRect().top - body.getBoundingClientRect().top - offset : scrollTop;
         }
+        const linkField = dialog.querySelector<HTMLInputElement>('[data-correction-link]');
+        if (linkField && view?.share_url) paintSecretLink(linkField, view.share_url, shownLink === view.share_url);
         if (focusTarget) focus(focusTarget);
       };
       const run = async (work: () => Promise<void>, write = false) => {
@@ -272,6 +279,11 @@ export const createFormCorrectionDialog = (
         if (!target || target.disabled) return;
         switch (target.dataset.correctionAction) {
           case 'close': owner.close(true); break;
+          case 'show-link':
+            if (!detail?.share_url) break;
+            shownLink = shownLink === detail.share_url ? undefined : detail.share_url;
+            render('[data-correction-action="show-link"]');
+            break;
           case 'compose':
             mode = 'compose'; selectedFields = new Set(); note = ''; error = ''; status = ''; draft = undefined;
             render('h2');

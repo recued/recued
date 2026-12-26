@@ -162,6 +162,100 @@ describe('installed pack actions reach the chat (D-225 § 9.5.1)', () => {
     expect(matches.map((m) => m.recipe_slug)).toContain(SNAPSHOT);
   });
 
+  it('tells the learner what a pack\'s action does, so a job done with one is asked about (D-428 §5.3)', async () => {
+    const { compose } = await importComposerWithOrchestratorSpy();
+    const cases = await import('../composition/bin/wire-execution-cases.js');
+    const composeCases = vi.spyOn(cases, 'composeExecutionCases');
+    compose(withHomeAssistant());
+    const { registry, packActionOf } = composeCases.mock.calls.at(-1)![0];
+    // ⛔ The chat's own registry goes on not knowing it: its dispatch goes by that.
+    expect(registry.getByName(SNAPSHOT)).toBeNull();
+    const [changes] = Object.entries(catalog.operations!).find(([, spec]) => spec.risk_tier === 'write')!;
+    expect([SNAPSHOT, `recued_op_recued-core.home-assistant.${changes}`].map((name) => packActionOf!(name))).toMatchObject([
+      { name: SNAPSHOT, tier: 2, classification: 'read', risk_tier: 'read' }, { tier: 2, classification: 'write', risk_tier: 'write' }]);
+    expect(packActionOf!('recued_op_recued-core.home-assistant.camera.nope')).toBeNull();
+  });
+
+  it('names the pack\'s action on the Learning page as the owner knows it (D-428 §5.3)', async () => {
+    const { compose } = await importComposerWithOrchestratorSpy();
+    const precedent = await import('../execution-case-precedent.js');
+    vi.spyOn(precedent, 'executionCaseLearnedEntry').mockImplementation((_row, _authored, titleOf) =>
+      ({ last_seen_at: 1, named: [SNAPSHOT, 'mail.search'].map((tool) => titleOf?.(tool)) }) as never);
+    const cases = await import('../composition/bin/wire-execution-cases.js');
+    const composeCases = vi.spyOn(cases, 'composeExecutionCases');
+    const { chatDeps } = compose(withHomeAssistant());
+    vi.spyOn(composeCases.mock.results.at(-1)!.value.caseStore, 'listAll').mockResolvedValue([{ case_key: 'k' }] as never);
+    expect(await chatDeps.executionCaseLearned!()).toMatchObject([
+      { named: [expect.stringMatching(/^Home Assistant: Take the current picture/u), undefined] }]);
+  });
+
+  it('lets a drafted recipe use the pack\'s actions, and refuses one no installed pack has (D-428 §5.3)', async () => {
+    const { compose } = await importComposerWithOrchestratorSpy();
+    const drafts = await import('../execution-case-recipe-draft.js');
+    const draft = vi.spyOn(drafts, 'draftRecipeForCase').mockResolvedValue({ ok: false, reason: 'invalid_recipe', issues: [] } as never);
+    await compose(withHomeAssistant()).chatDeps.executionCaseDraftRecipe!({ case_id: 'case_1', prompt: 'x' } as never);
+    const { packActions, parse } = draft.mock.calls.at(-1)![0];
+    const op = 'recued-core.home-assistant.camera.snapshot';
+    expect(packActions!({ tools: [SNAPSHOT], ran: [], instruction: '' })).toContain(`- ${op} (read)`);
+    expect(packActions!({ tools: ['mail.search'], ran: [], instruction: '' })).toBe('');
+    const parsed = (step: string, args = {}) => parse({ recipe_id: 'draft-one', version: 1, ttl: 300,
+      metadata: { name: 'One', description: 'One.', author: 'owner', supported_platforms: [], tags: [], step_labels: { one: 'One' } },
+      depends_on: ['recued-core.home-assistant'], variables: {}, steps: [{ id: 'one', op: step, args }], output: { render: [] } });
+    expect(parsed(op)).toMatchObject({ ok: true });
+    const refused = parsed(`${op}s`);
+    expect([refused.ok, refused.issues[0]]).toEqual([
+      false, { message: `step op "${op}s" is not an action of an installed pack`, severity: 'error' }]);
+    // Checked as a run checks it: a save only warns of the second.
+    expect([['total'], { total: 'the total' }].map((fields) =>
+      parsed('core.ai.extract', { 'llm.data': 'x', 'llm.fields': fields }).ok)).toEqual([true, false]);
+  });
+
+  it('hands its AI the owner\'s request, with a name that only a tool\'s answer knew masked (D-428 §5.3)', async () => {
+    const { compose } = await importComposerWithOrchestratorSpy();
+    const drafts = await import('../execution-case-recipe-draft.js');
+    const draft = vi.spyOn(drafts, 'draftRecipeForCase').mockResolvedValue({ ok: false, reason: 'invalid_recipe', issues: [] } as never);
+    const { chatDeps, chatStore } = compose(withHomeAssistant());
+    chatStore.createSession({ id: 'cs1', now: 1 });
+    await chatStore.appendMessage({ id: 'found', session_id: 'cs1', role: 'tool', content: 'contact.search: Delphine Rowntree',
+      target_server: 'self', picker_at_send: { display_name: 'Self', signature: { server_kind: 'recued', version: '1', instance_id: 'draft' } },
+      model_used: { provider: 'test', model_id: 'test/model' }, execution_source: { ...OWNER_SOURCE },
+      retained_alias_candidates: [{ value: 'Delphine Rowntree', kind: 'name' }] });
+    await chatDeps.executionCaseDraftRecipe!({ case_id: 'case_1', prompt: 'x' } as never);
+    expect(await draft.mock.calls.at(-1)![0].aliasRequest({ session_id: 'cs1', prompt: 'Email Delphine Rowntree the report' }))
+      .toEqual({ prompt: 'Email pii.Person1 the report', aliased: true });
+  });
+
+  it('runs an action that names no connection on the one its pack has (D-428 §5.3)', async () => {
+    const { compose, createChatOrchestratorMock } = await importComposerWithOrchestratorSpy();
+    const db = makeDb();
+    const contracts = createContractStore(db);
+    createConnectionCatalogBindingStore(contracts).bind('our-house', catalog.slug, 'home-assistant');
+    const profile = { allowed_operations: Object.keys(catalog.operations!), catalog_slug: catalog.slug };
+    const ran: unknown[] = [];
+    const manifests = { get: (slug: string) => (slug === catalog.slug ? catalog : null), slugs: () => [catalog.slug] };
+    compose(buildDeps({ db, getContractStore: () => contracts }, {
+      ...inertLateGetters(),
+      getExecuteDeps: () => ({
+        contractScan: (kind: string, prefix: readonly string[]) => (kind === 'installed_pack'
+          ? [{ segments: ['home-assistant'], value: { publisher: 'recued-core', ingredient_ids: [catalog.slug] } }]
+          : contracts.scan(kind as never, prefix)),
+        connectionOperationProfiles: { list: () => [['our-house', profile]], get: (name: string) => (name === 'our-house' ? profile : null) },
+        executorConfig: { manifests },
+        buildExecutor: () => async (_slug: string, input: { connection?: unknown }) => { ran.push(input.connection); return { result: {} }; },
+      }) as never,
+      getExecutorConfig: () => ({ manifests }) as never,
+    }));
+    const { rawOpDispatch, rawOpSource } = createChatOrchestratorMock.mock.calls.at(-1)![0];
+    const STATE = 'recued_op_recued-core.home-assistant.state.read';
+    const listed = rawOpSource!(OWNER_SOURCE).find(({ name }) => name === STATE)!;
+    expect(JSON.stringify([listed.description, listed.arg_schema])).not.toContain('"connection');
+    const ctx = { channel: 'internal_function_call', execution_source: OWNER_SOURCE } as never;
+    expect(await rawOpDispatch!(STATE, { entity_id: 'light.hall' }, ctx)).toMatchObject({ ok: true });
+    expect(await rawOpDispatch!(STATE, { entity_id: 'light.hall', connection: 'home-assistant' }, ctx)).toMatchObject({
+      ok: false, reason: 'invalid_args', detail: 'This pack has no connection called "home-assistant", so nothing was done. Leave "connection" out to use our-house.' });
+    expect(ran).toEqual(['our-house']);
+  });
+
   it('resolves one generated MCP tool on the live, admitted connection', async () => {
     const { compose, createChatOrchestratorMock } = await importComposerWithOrchestratorSpy();
     const action = {
@@ -179,12 +273,15 @@ describe('installed pack actions reach the chat (D-225 § 9.5.1)', () => {
     const bindings = createConnectionCatalogBindingStore(contracts);
     bindings.bind('office', catalog.slug, pack.slug);
     bindings.bind('other-office', catalog.slug, pack.slug);
+    const profile = { allowed_operations: Object.keys(catalog.operations!), catalog_slug: catalog.slug };
     compose(buildDeps({ db, getContractStore: () => contracts }, {
       ...inertLateGetters(),
       getExecuteDeps: () => ({
-        contractScan: (kind: string) => kind === 'installed_pack'
+        contractScan: (kind: string, prefix: readonly string[]) => kind === 'installed_pack'
           ? [{ segments: [pack.slug], value: { publisher: GENERATED_PACK_PUBLISHER, ingredient_ids: [catalog.slug] } }]
-          : [],
+          : contracts.scan(kind as never, prefix),
+        connectionOperationProfiles: { list: () => ['office', 'other-office'].map((name) => [name, profile]) },
+        connectionStore: { list: () => [], get: (kind: string, name: string) => kind === 'mcp' ? { display_name: name === 'office' ? 'Our office' : 'The other one' } : null },
         contractOverlay: { admitsConnection: (_source: unknown, connection: string) => connection === 'office' },
       }) as never,
       getExecutorConfig: () => ({
@@ -206,9 +303,11 @@ describe('installed pack actions reach the chat (D-225 § 9.5.1)', () => {
           description: expect.stringContaining(action.description),
           args_schema: expect.objectContaining({
             additionalProperties: true,
-            required: ['connection', 'name'],
+            // D-428 §5.3 — two connections have it, so the owner's AI is told which, and need not name one.
+            required: ['name'],
             properties: {
-              connection: expect.objectContaining({ type: 'string' }),
+              connection: { type: 'string', enum: ['office', 'other-office'],
+                description: expect.stringContaining('office: Our office; other-office: The other one') },
               name: { type: 'string' },
             },
           }),

@@ -34,6 +34,8 @@ export interface WorkflowViewDeps {
 export interface WorkflowViews {
   get(workflow_id: string): Promise<WorkflowView | null>;
   list(): Promise<WorkflowSummary[]>;
+  /** One run needs just the id. No record lookup or sibling branches until the owner opens the flow. */
+  workflowIdOf?(chain_id: string): string | undefined;
   /** The workflow each chain is a knot of, as Done names it; a chain that is no knot of a kept workflow is absent. */
   chainWorkflows(chain_ids: readonly string[]): Map<string, DoneChainWorkflow>;
 }
@@ -62,6 +64,9 @@ export const createWorkflowViews = (deps: WorkflowViewDeps): WorkflowViews => {
   };
 
   return {
+    workflowIdOf: chain_id => {
+      try { return deps.workflows.knotOf(chain_id)?.workflow_id; } catch { return undefined; }
+    },
     get: async (workflow_id) => {
       const workflow = deps.workflows.get(workflow_id);
       if (workflow === undefined) return null;

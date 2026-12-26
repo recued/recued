@@ -388,6 +388,8 @@ describe('tools.search — exact lookup', () => {
     const command = { type: 'array', items: { type: 'string' } };
     const cli = {
       ...candidate,
+      // As the list shows it to a caller that must name the connection (the owner's chat names one only where a pack has several).
+      arg_schema: { type: 'object', properties: { connection: { type: 'string' } }, required: ['connection'] },
       mcpBinding: {
         ...candidate.mcpBinding,
         upstreamInputSchema: { type: 'object', properties: { command }, required: ['command'] },
@@ -431,7 +433,7 @@ describe('tools.search — exact lookup', () => {
     expect(res.matches).toEqual([]);
     expect(res.turned_off).toEqual([{
       recipe_slug: apply.name, description: apply.description,
-      turn_on_under: 'Self (you) → Ops on the Contracts page',
+      turn_on_under: 'Self (you) → Actions on the Contracts page',
     }]);
     const otherCaller = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: nativeName, connection: 'office' }, CTX));
     expect(otherCaller).toEqual({
@@ -657,7 +659,7 @@ describe('tools.search — what is installed but switched off for the owner', ()
     // Whatever the search's order (by how well each matches).
     expect(Object.fromEntries((res.turned_off as Array<{ recipe_slug: string; turn_on_under: string }>).map((row) => [row.recipe_slug, row.turn_on_under]))).toEqual(Object.fromEntries([
       ['recued-core/weekly-rent-digest', 'Body numbers, on any Body\'s page in Yours'],
-      ['recued_op_recued-core.rentals.invoice.create', 'Self (you) → Ops on the Contracts page'],
+      ['recued_op_recued-core.rentals.invoice.create', 'Self (you) → Actions on the Contracts page'],
     ]));
   });
 
@@ -687,7 +689,7 @@ describe('tools.search — what is installed but switched off for the owner', ()
     expect(action.turned_off).toEqual([{
       recipe_slug: 'recued_op_recued-core.rentals.invoice.create',
       description: 'Create a rent invoice',
-      turn_on_under: 'Self (you) → Ops on the Contracts page',
+      turn_on_under: 'Self (you) → Actions on the Contracts page',
     }]);
   });
 
@@ -708,5 +710,125 @@ describe('tools.search — what is installed but switched off for the owner', ()
     const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent digest' }, CTX));
     expect(res).not.toHaveProperty('turned_off');
     expect(String(res.guidance)).toContain('No installed recipe tool or action matches this request');
+  });
+});
+
+describe('tools.search — D-347 §13: a keyword search gives the schema only within half the top score', () => {
+  const result = (res: ChatDispatchResult) => {
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error('search failed');
+    return res.result as Record<string, unknown>;
+  };
+  const shown = (entry: ToolEntry) => ({ recipe_slug: entry.name, description: entry.description, args_schema: entry.arg_schema });
+  const listed = (entry: ToolEntry) => ({ recipe_slug: entry.name, description: entry.description });
+  // For the query "rent": 6 (slug, tag and description), 3 (the slug alone: exactly half), 2 (a tag), 1 (a description).
+  const reminder = mkEntry('recued-core/rent-reminder', 2, {
+    description: 'Remind tenants about rent', topic_tags: ['rent'], arg_schema: { type: 'object', title: 'reminder' },
+  });
+  const ledger = mkEntry('recued-core/rent-ledger', 2, {
+    description: 'Keep the books', topic_tags: ['books'], arg_schema: { type: 'object', title: 'ledger' },
+  });
+  const tenants = mkEntry('recued-core/tenant-list', 2, {
+    description: 'List the tenants', topic_tags: ['rental'], arg_schema: { type: 'object', title: 'tenants' },
+  });
+  const notes = mkEntry('recued-core/house-notes', 2, {
+    description: 'Notes on the house and its rent', topic_tags: ['house'], arg_schema: { type: 'object', title: 'notes' },
+  });
+  const four = (): InternalToolRegistry => wrapRegistryWithToolsSearch(mkInner([notes, tenants, ledger, reminder]), { enabled: true });
+
+  it('lists every match, best first, with the schema only for those within half the top score', async () => {
+    const res = result(await four().dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(res.match_count).toBe(4);
+    // `ledger` scores exactly half the top: in the band.
+    expect(res.matches).toEqual([shown(reminder), shown(ledger), listed(tenants), listed(notes)]);
+    const guidance = String(res.guidance);
+    expect(guidance).toContain('best match first');
+    expect(guidance).toContain('EMIT that tool call');
+    expect(guidance).toContain('search its exact `recipe_slug` alone to get its `args_schema`, then call it');
+    // ⛔ Not "you already have everything": one it may need is listed without its schema.
+    expect(guidance).not.toContain('do not search again');
+    // ⛔ But a stop still: without it, live turns searched again with other words (2.92 a run against 2.34).
+    expect(guidance).toContain('Every installed match is listed: do NOT retry tools.search with reworded queries.');
+  });
+
+  it('ties share the band, and with none past it the result reads as before', async () => {
+    const twin = mkEntry('recued-core/rent-reminder-text', 2, {
+      description: 'Remind tenants about rent', topic_tags: ['rent'], arg_schema: { type: 'object', title: 'twin' },
+    });
+    const reg = wrapRegistryWithToolsSearch(mkInner([twin, reminder]), { enabled: true });
+    const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(res.matches).toEqual([shown(reminder), shown(twin)]);
+    expect(String(res.guidance)).toContain('do not search again for it');
+    expect(String(res.guidance)).not.toContain('matched less well');
+  });
+
+  it('an exact search of a name past the band gives its schema', async () => {
+    const res = result(await four().dispatch(TOOLS_SEARCH_TOOL_NAME, { query: notes.name }, CTX));
+    expect(res).toEqual({ query: notes.name, match_count: 1, matches: [shown(notes)], guidance: expect.stringContaining('You have its definition') });
+  });
+
+  it("a connection's search shows every match in full, as before", async () => {
+    const action = (op: string, overrides: Partial<ToolEntry>) => ({
+      ...mkEntry(`recued_op_recued-local.office-cli.${op}`, 2, overrides),
+      mcpBinding: { tool: op, catalogSlug: 'office-cli' },
+    });
+    // For "office ledger": 12 and 3.
+    const ledgerExport = action('office-ledger-export', { description: 'Export the office ledger', topic_tags: ['office', 'ledger'] });
+    const print = action('office-print', { description: 'Print a page', topic_tags: ['print'] });
+    const reg = wrapRegistryWithToolsSearch(mkInner([]), {
+      enabled: true,
+      rawOpSource: () => [ledgerExport, print],
+      mcpCatalogsForConnection: (connection) => new Set(connection === 'office' ? ['office-cli'] : []),
+    });
+    const schemas = (res: Record<string, unknown>) =>
+      (res.matches as Array<Record<string, unknown>>).map((match) => [match.recipe_slug, match.args_schema !== undefined]);
+    const scoped = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'office ledger', connection: 'office' }, CTX));
+    expect(schemas(scoped)).toEqual([[ledgerExport.name, true], [print.name, true]]);
+    // The same two unscoped: the print action is past the band.
+    const unscoped = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'office ledger' }, CTX));
+    expect(schemas(unscoped)).toEqual([[ledgerExport.name, true], [print.name, false]]);
+  });
+
+  it('a switched-off match past the band of its own list is named alone, and the model told to look it up', async () => {
+    const digest = mkEntry('recued-core/weekly-rent-digest', 2, { description: 'Send the weekly rent digest', topic_tags: ['rent', 'digest'] });
+    // For "rent": 1, against the digest's 6.
+    const photos = mkEntry('recued-core/house-photos', 2, { description: 'Photos of the house for rent ads', topic_tags: ['photos'] });
+    const place = 'Self (you) → Recipes on the Contracts page';
+    const off = (entries: ToolEntry[], callable: ToolEntry[] = []) => wrapRegistryWithToolsSearch(mkInner(callable), {
+      enabled: true, ownerTurnedOff: () => entries.map((entry) => ({ entry, tab: 'Recipes' as const })),
+    });
+    const res = result(await off([photos, digest]).dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(res.turned_off).toEqual([
+      { recipe_slug: digest.name, description: digest.description, turn_on_under: place },
+      { recipe_slug: photos.name },
+    ]);
+    expect(String(res.guidance)).toContain('switched off for the owner, so you cannot call them');
+    expect(String(res.guidance)).toContain('search that `recipe_slug` alone to see what it does and where to turn it on');
+    // Its name alone gives what it does and where its switch is.
+    const looked = result(await off([photos, digest]).dispatch(TOOLS_SEARCH_TOOL_NAME, { query: photos.name }, CTX));
+    expect(looked.turned_off).toEqual([{ recipe_slug: photos.name, description: photos.description, turn_on_under: place }]);
+    // Its band is its own list's: beside a callable match that scores more, the top switched-off one is named in full.
+    const beside = result(await off([photos], [reminder]).dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(beside.matches).toEqual([shown(reminder)]);
+    expect(beside.turned_off).toEqual([{ recipe_slug: photos.name, description: photos.description, turn_on_under: place }]);
+    expect(String(beside.guidance)).toContain('match too, but are switched off for the owner');
+    expect(String(beside.guidance)).not.toContain('matched less well');
+    // And past it, beside one: the addendum tells the lookup too.
+    const both = result(await off([photos, digest], [reminder]).dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(String(both.guidance)).toContain('match too, but are switched off for the owner');
+    expect(String(both.guidance)).toContain('search that `recipe_slug` alone');
+  });
+
+  it('beside offers from the marketplace, a match past the band is still told how to get its schema', async () => {
+    const reg = wrapRegistryWithToolsSearch(mkInner([notes, reminder]), {
+      enabled: true,
+      installOffers: async () => [{ kind: 'pack' as const, slug: 'rental-book', name: 'Rental Book', publisher: 'recued-core', recipes: [] }],
+    });
+    const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: 'rent' }, CTX));
+    expect(res.matches).toEqual([shown(reminder), listed(notes)]);
+    const guidance = String(res.guidance);
+    expect(guidance).toContain('none is about what it asks');
+    expect(guidance).toContain('search its exact `recipe_slug` alone to get its `args_schema`, then call it');
+    expect(guidance).toContain('If none does, do not call them.');
   });
 });

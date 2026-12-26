@@ -1,11 +1,11 @@
 {
   "recipe_id": "send-composed-mail",
   "chat_exposed": true,
-  "version": 2,
+  "version": 3,
   "ttl": 0,
   "metadata": {
     "name": "Send a composed email",
-    "description": "Use “Send a composed email” in Recued. Sends one email, written in full, from one of the owner's enrolled mailboxes. Sending is irreversible, so it stops at the approval gate first, and the approval names the recipients, the subject, and every attached file. Attachments travel as references to files the owner already holds, never as bytes.",
+    "description": "Use “Send a composed email” in Recued. Sends one email, written in full, from one of the owner's enrolled mailboxes. Sending is irreversible: run by an AI or a schedule, it stops at the approval gate first, and the approval names the recipients, the subject, and every file. Attachments travel as references to files the owner already holds, never as bytes.",
     "author": "recued-core",
     "supported_platforms": [],
     "budget_ms": 30000,
@@ -28,11 +28,13 @@
     "cc": {
       "label": "Cc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "bcc": {
       "label": "Bcc",
       "type": "array",
+      "optional": true,
       "default": []
     },
     "subject": {
@@ -53,20 +55,32 @@
     "attachments": {
       "label": "Attachments",
       "type": "file_ref[]",
+      "optional": true,
       "default": [],
       "help": "Files to attach, by their file ids. The approval names each one."
     },
     "in_reply_to": {
       "label": "In reply to",
       "type": "string",
+      "optional": true,
       "default": ""
     },
-    "reply_to": { "label": "Reply to", "type": "string", "default": "" },
-    "reconciliation_id": { "label": "Delivery reference", "type": "string", "default": null,
+    "reply_to": {
+      "label": "Reply to",
+      "type": "string",
+      "optional": true,
+      "default": ""
+    },
+    "reconciliation_id": {
+      "label": "Delivery reference",
+      "type": "string",
+      "optional": true,
+      "default": null,
       "help": "Optional. Lets a retry of a send to one recipient be checked instead of repeated; leave it empty for a send to several." },
     "references": {
       "label": "Thread references",
       "type": "array",
+      "optional": true,
       "default": []
     }
   },

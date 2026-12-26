@@ -38,7 +38,7 @@
  *
  *  Spec: D-169 § N.5 #3 (live surface). */
 
-import { isMailFollowUpLink, parseReminderLink, savedWorkAddress } from '@recued/contracts';
+import { CUSTOMER_FOLLOWUP_QUEUES, isMailFollowUpLink, parseReminderLink, savedWorkAddress } from '@recued/contracts';
 
 import type { BroadcastSubscriber } from './realtime/subscriber.js';
 import { safeMentions, setTextWithMentions, type TextMention } from './shell/text-with-mentions.js';
@@ -60,6 +60,16 @@ export interface NotifyToast {
   options?: readonly { id: string; label: string }[];
   /** D-338 §11 — names in `text` that open a record (`text-with-mentions.ts`). */
   mentions?: readonly TextMention[];
+  /** The answers a question raised by this app offers. */
+  actions?: readonly NotifyToastAction[];
+}
+
+/** One answer to a question the app itself raises (`shell/timezone-offer.ts`), never one off the wire. */
+export interface NotifyToastAction {
+  readonly label: string;
+  /** Resolves: the card closes. Rejects: the card stays and can be answered again, showing the
+   *  error's message, so reject with words written for the owner. */
+  readonly run: () => Promise<unknown>;
 }
 
 export interface MountNotifyToastsOptions {
@@ -101,8 +111,12 @@ export interface NotifyToastsMount {
    * owner dismisses it — for news that must not vanish unread, such as a
    * webhook that stopped working (`webhook-door-notices.ts`) or a notice the
    * owner missed (`notice-catch-up.ts`). `link_url` passes the same allowlist
-   * as a live notice's link; one it does not know is dropped. */
-  push(toast: { title?: string; text: string; sticky?: boolean; link_url?: string; activity_id?: string }): void;
+   * as a live notice's link; one it does not know is dropped. `actions` make
+   * it a question: like a reminder's, other notices cannot push it off.
+   * `onClose` hears the owner close it (its Dismiss or its link), not an
+   * answer or `dismiss`. Returns the id `dismiss` takes. */
+  push(toast: { title?: string; text: string; sticky?: boolean; link_url?: string; link_label?: string; activity_id?: string;
+    actions?: readonly NotifyToastAction[]; onClose?: () => void }): string | undefined;
   /** Tear down: clear every timer, drop the subscription, remove the
    *  container. Idempotent. */
   dispose(): void;
@@ -115,6 +129,7 @@ export interface NotifyToastsMount {
 export const NOTIFY_TOASTS_HOST_ATTR = 'data-recued-notify-toasts';
 export const NOTIFY_TOAST_ATTR = 'data-recued-notify-toast';
 export const NOTIFY_TOAST_DISMISS_ATTR = 'data-recued-notify-toast-dismiss';
+export const NOTIFY_TOAST_ACTION_ATTR = 'data-recued-notify-toast-action';
 /** Marker attr for the `<head>` `<style>` tag the bootstrap injects once
  *  (marker-guarded so a re-bootstrap on the same document doesn't stack). */
 export const NOTIFY_TOASTS_STYLES_MARKER = 'data-recued-notify-toasts-styles';
@@ -126,8 +141,27 @@ export const NOTIFY_TOASTS_STYLES_MARKER = 'data-recued-notify-toasts-styles';
 const DEFAULT_DURATION_MS = 6000;
 const DEFAULT_MAX_VISIBLE = 4;
 
-const safeNotifyLink = (value: unknown): string | undefined => {
+/** 2026-12-25 — pages whose notices showed no "Open": each notice shipped with an address `safeNotifyLink` did not
+ *  know, as D-268's had. `__tests__/notice-places.test.ts` holds every address the server gives a notice against it. */
+const NOTICE_PAGES: ReadonlySet<string> = new Set([
+  '#automation', '#automation/dishes', '#automation/schedules', '#connections', '#connections/others/oauth-apps', '#contracts', '#packs',
+  '#settings/backup', '#settings/server/storage', '#settings/updates', '#settings/seller/customers', '#settings/seller/tiers',
+]);
+/** And the page of one thing: a due follow-up's queue, a connection to sign in to, a scheduled prompt's answer, a new
+ *  version of a file that somebody sent. */
+const NOTICE_PAGE_OF_ONE = new RegExp(`^#(?:${[
+  `reception/followups/(?:${CUSTOMER_FOLLOWUP_QUEUES.join('|')})`,
+  'connections/(?:calendar|others/review-access/api|webhooks/webhook)/ID',
+  'data/files/remote%3AID',
+  'data/files/record/received/ID/new-version',
+  'chat/session/ID/(?:answer|plan)/ID',
+  'settings/seller/tiers/detail/ID/customers',
+].join('|').replaceAll('ID', '(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+')})$`);
+
+/** A notice's or a question's page, when the app may open it. */
+export const safeNotifyLink = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined;
+  if (NOTICE_PAGES.has(value) || NOTICE_PAGE_OF_ONE.test(value)) return value;
   if (isMailFollowUpLink(value)) return value;
   // ⛔ AN ALLOWLIST, NOT A ROUTER. A server supplies this and the client renders
   // it as a clickable href, so anything not matched here is DROPPED — the toast
@@ -145,7 +179,10 @@ const safeNotifyLink = (value: unknown): string | undefined => {
   if (parseReminderLink(value)) return value;
   if (value.startsWith('#data/task/') && savedWorkAddress(value)?.kind === 'task') return value;
   if (value === '#today') return value;
-  if (value === '#settings/notifications') return value;
+  // 2026-12-25 — a colleague wrote back about an approval: the page itself, where the owner reminds them or stops waiting.
+  if (value === '#approvals') return value;
+  if (value === '#settings/notifications' || value === '#settings/server/timezone') return value;
+  if (value === '#connections/others/ai-accounts' || value === '#settings/ai-models/providers') return value;
   if (/^#connections\/mail\/[a-z0-9][a-z0-9_-]{0,63}$/.test(value)) return value;
   if (/^#yours\/asset\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-325 — occasion reminders, the last-time opt-in and the extension's open link.
@@ -156,6 +193,8 @@ const safeNotifyLink = (value: unknown): string | undefined => {
   if (/^#settings\/seller\/offers\/detail\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   if (/^#recipes\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   if (value === '#reception/records') return value;
+  // D-149 § A.5.4 — a document a client handed in: its line on their checklist.
+  if (/^#data\/records\/recued-core\/client-document-intake\/required_doc\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-402 slice E4b — a hand-off's notice: its run carried on in Chat.
   if (/^#chat\/carry-on\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-410 slice 4a — an AI automation's case notice: the case's Chat (`aiAutomationCaseLink`).
@@ -165,10 +204,15 @@ const safeNotifyLink = (value: unknown): string | undefined => {
   // dropped here since they shipped, so a failure's toast showed no "Open". Each exact shape, never a prefix.
   if (/^#automation\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   if (/^#packs\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
+  // D-348 §8.7 — an automation that saved some of its files and not others: the run's page, which says which and why
+  // (`runLogLink`, `#logs/<run-id>`). One run, never a prefix.
+  if (/^#logs\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-410 slice 4b — an AI automation's notice that the model could not rate its messages: its own page, whose What it
   // does says which model it uses and where that is set (`aiAutomationPageLink`). One dish, never a prefix: its log
   // (`/log`) is no notice's.
   if (/^#automation\/dishes\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
+  // D-419 — a goal's notice: that it ended, or that steps of its automations wait for the owner (`goalPageLink`).
+  if (/^#automation\/goals\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   try {
     const url = new URL(value);
     return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;
@@ -216,7 +260,11 @@ export const mountNotifyToasts = (
   interface InternalToast extends NotifyToast {
     timer: unknown | null;
     activity_id?: string;
+    link_label?: string;
+    onClose?: () => void;
   }
+  /** A question waits for its answer: no notice evicts it, and it does not count against the cap. */
+  const asks = (toast: InternalToast): boolean => toast.ask_id !== undefined || toast.actions !== undefined;
 
   let disposed = false;
   let seq = 0;
@@ -268,31 +316,39 @@ export const mountNotifyToasts = (
     // D-338 §11 — an Agenda's birthday names open their contacts.
     setTextWithMentions(doc, textEl, t.text, t.mentions, situationRefHref);
     body.appendChild(textEl);
+    let link: HTMLAnchorElement | undefined;
     if (t.link_url) {
-      const link = doc.createElement('a');
+      link = doc.createElement('a');
       link.setAttribute('href', t.link_url);
-      link.textContent = 'Open'; nodes.link = link;
-      body.appendChild(link);
+      link.textContent = t.link_label ?? 'Open'; nodes.link = link;
+      if (!t.actions) body.appendChild(link);
     }
     card.appendChild(body); parts.set(t.id, nodes);
 
-    if (t.ask_id && t.options && opts.answerReminder) {
+    const answers = t.actions?.map(action => ({ ...action, attr: NOTIFY_TOAST_ACTION_ATTR, value: '',
+      failed: (cause: unknown) => cause instanceof Error ? cause.message : 'That could not be saved. Try again.' }))
+      ?? (t.ask_id && t.options && opts.answerReminder ? t.options.map(option => ({
+        label: option.label, attr: 'data-reminder-answer', value: option.id,
+        run: () => opts.answerReminder!(t.ask_id!, option.id),
+        failed: () => 'The answer could not be saved. Try again.' })) : []);
+    if (answers.length > 0) {
       const actions = doc.createElement('div');
       actions.className = 'notify-toast-actions';
       const error = doc.createElement('span');
       error.setAttribute('role', 'status');
       const buttons: HTMLButtonElement[] = [];
-      for (const option of t.options) {
+      for (const answer of answers) {
         const button = doc.createElement('button');
         button.type = 'button';
-        button.textContent = option.label;
-        button.setAttribute('data-reminder-answer', option.id);
+        button.textContent = answer.label;
+        button.setAttribute(answer.attr, answer.value);
         button.addEventListener('click', () => {
           if (button.disabled || disposed) return;
           for (const action of buttons) action.disabled = true;
-          void opts.answerReminder!(t.ask_id!, option.id).then(() => dismiss_(t.id)).catch(() => {
+          error.textContent = '';
+          void answer.run().then(() => dismiss_(t.id)).catch((cause: unknown) => {
             if (disposed || !cards.has(t.id)) return;
-            error.textContent = 'The answer could not be saved. Try again.';
+            error.textContent = answer.failed(cause);
             for (const action of buttons) action.disabled = false;
           });
         });
@@ -301,7 +357,11 @@ export const mountNotifyToasts = (
       }
       body.appendChild(actions);
       body.appendChild(error);
+      // A question's link is one more way to answer it, so it follows the buttons.
+      if (link && t.actions) body.appendChild(link);
     }
+    // The question's link leads to the setting itself: following it is an answer too.
+    if (t.actions) link?.addEventListener('click', () => { dismiss_(t.id); t.onClose?.(); });
 
     const dismiss = doc.createElement('button');
     dismiss.type = 'button';
@@ -317,7 +377,7 @@ export const mountNotifyToasts = (
     );
     dismiss.className = 'notify-toast-dismiss';
     dismiss.textContent = '×';
-    dismiss.addEventListener('click', () => dismiss_(t.id));
+    dismiss.addEventListener('click', () => { dismiss_(t.id); t.onClose?.(); });
     card.appendChild(dismiss);
 
     return card;
@@ -387,10 +447,11 @@ export const mountNotifyToasts = (
     reminder?: { ask_id: string; options: readonly { id: string; label: string }[] },
     mentions?: readonly TextMention[],
     activity_id?: string,
-  ): void => {
-    if (disposed) return;
-    if (activity_id && (seenActivities.has(activity_id) || toasts.some(t => t.activity_id === activity_id))) return;
-    if (reminder && toasts.some(toast => toast.ask_id === reminder.ask_id)) return;
+    question?: Pick<InternalToast, 'actions' | 'link_label' | 'onClose'>,
+  ): string | undefined => {
+    if (disposed) return undefined;
+    if (activity_id && (seenActivities.has(activity_id) || toasts.some(t => t.activity_id === activity_id))) return undefined;
+    if (reminder && toasts.some(toast => toast.ask_id === reminder.ask_id)) return undefined;
     const id = `toast-${(seq += 1)}`;
     const toast: InternalToast = {
       id,
@@ -401,6 +462,7 @@ export const mountNotifyToasts = (
       ...(mentions ? { mentions } : {}),
       timer: null,
       ...(activity_id ? { activity_id } : {}),
+      ...question,
     };
     if (activity_id) {
       seenActivities.add(activity_id);
@@ -412,10 +474,10 @@ export const mountNotifyToasts = (
     // cannot show one by one into a summary rather than pushing past the cap.
     const focusedId = focusedToastId();
     let evictedFocusedToast = false;
-    while (!reminder && toasts.filter(toast => !toast.ask_id).length >= maxVisible) {
+    while (!asks(toast) && toasts.filter(candidate => !asks(candidate)).length >= maxVisible) {
       const nonFocusedIndex = toasts.findIndex((candidate) =>
-        !candidate.ask_id && candidate.id !== focusedId);
-      const evictIndex = nonFocusedIndex < 0 ? toasts.findIndex(candidate => !candidate.ask_id) : nonFocusedIndex;
+        !asks(candidate) && candidate.id !== focusedId);
+      const evictIndex = nonFocusedIndex < 0 ? toasts.findIndex(candidate => !asks(candidate)) : nonFocusedIndex;
       const [evicted] = toasts.splice(
         evictIndex,
         1,
@@ -435,6 +497,7 @@ export const mountNotifyToasts = (
     // keyboard ownership inside the toast layer by handing the retired
     // control directly to the only surviving Dismiss action.
     if (evictedFocusedToast) focusToastDismiss(card);
+    return id;
   };
 
   const unsubscribe = opts.subscribe('notification.notify', (event) => {
@@ -489,12 +552,15 @@ export const mountNotifyToasts = (
       ...(t.title !== undefined ? { title: t.title } : {}),
       ...(t.link_url ? { link_url: t.link_url } : {}),
       ...(t.ask_id ? { ask_id: t.ask_id, options: t.options } : {}),
+      ...(t.actions ? { actions: t.actions } : {}),
       text: t.text,
     })),
     dismiss: (id) => dismiss_(id),
     push: (toast) => {
-      if (typeof toast.text !== 'string') return;
-      push(nonBlankTitle(toast.title), toast.text, safeNotifyLink(toast.link_url), toast.sticky === true, undefined, undefined, toast.activity_id);
+      if (typeof toast.text !== 'string') return undefined;
+      const { actions, link_label, onClose } = toast;
+      return push(nonBlankTitle(toast.title), toast.text, safeNotifyLink(toast.link_url), toast.sticky === true, undefined, undefined, toast.activity_id,
+        { ...(actions ? { actions } : {}), ...(link_label ? { link_label } : {}), ...(onClose ? { onClose } : {}) });
     },
     dispose: () => {
       if (disposed) return;

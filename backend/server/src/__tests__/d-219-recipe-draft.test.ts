@@ -35,9 +35,18 @@ import {
   RECIPE_AUTHORING_SHAPE_BRIEF,
   RECIPE_DRAFT_CONFIRMATION,
   RECIPE_DRAFT_MAX_OPS,
+  firstSentence,
   type CaseRecipeDraftDeps,
   type RecipeDraftDeps,
 } from '../execution-case-recipe-draft.js';
+import { buildPackOpResolution } from '../pack-inventory.js';
+import {
+  DRAFT_PACK_LINES_MAX,
+  draftStepsThatCannotRun,
+  packActionsForDraft,
+  parsePackDraft,
+  type DraftPackWork,
+} from '../recipe-draft-pack-actions.js';
 
 const entry = () => ({
   case_id: 'case_one',
@@ -338,6 +347,184 @@ describe('D-219 — the framing the model receives', () => {
   });
 });
 
+describe('D-428 §5.3 — what else a draft needs told to run at all', () => {
+  // Measured with a real model on 2026-12-25; each line answers a mistake its drafts made.
+  it('each of Recued\'s ops says what it answers with', () => {
+    const lines = vocabulary().split('\n');
+    const line = (op: string) => lines.find((one) => one.startsWith(`- ${op} `))!;
+    expect(line('core.mail.email.search')).toContain(' → matches — ');
+    expect(line('core.ai.extract')).toContain(' → each field you asked for, by its name — ');
+    expect(lines.filter((one) => !one.includes(' → '))).toEqual([]);
+  });
+
+  it('the brief says there is nothing to find, which ids are taken, and how a list, a place in one and an attachment are written', () => {
+    // The format it rides on (`ai-extract`) says "if a field is not present, set it to null": 3 of 24 drafts were seven nulls.
+    expect(RECIPE_AUTHORING_SHAPE_BRIEF).toContain('you WRITE every field of it, and none of them is null');
+    expect(RECIPE_AUTHORING_SHAPE_BRIEF).toContain('none of these: vault, config, context, meta, step, item, account, trigger.');
+    expect(RECIPE_AUTHORING_SHAPE_BRIEF).toContain('"foreach": "{{step.<id>.<list>}}"');
+    expect(RECIPE_AUTHORING_SHAPE_BRIEF).toContain('never "[0]"');
+    expect(RECIPE_AUTHORING_SHAPE_BRIEF).toContain('An email attaches STORED files, never a path');
+  });
+
+  it('every op the brief names is one the list has', () => {
+    const named = [...RECIPE_AUTHORING_SHAPE_BRIEF.matchAll(/core\.[a-z.-]+[a-z]/gu)].map(([op]) => op);
+    expect(named.length).toBeGreaterThan(0);
+    for (const op of named) expect(vocabulary()).toContain(`- ${op} (`);
+  });
+});
+
+describe('D-428 §5.3 — the packs\' actions a draft may use', () => {
+  // Until 2026-12-25 the AI was told of Recued's own ops alone, so a job done with an office pack could not become a recipe.
+  const text = { type: 'string' };
+  const manifest = (slug: string, name: string, operations: Record<string, unknown>, surfaces: unknown): IngredientManifest => ({
+    slug, name, description: '', author: 'acme', kind: 'connection', version: 1, category: 'data', risk_tier: 'read', tags: [],
+    input: {}, output: {}, operations, surfaces,
+  }) as unknown as IngredientManifest;
+  const rest = (path_template: string) => ({ kind: 'rest', method: 'GET', path_template });
+  const office = manifest('office-catalog', 'OfficeBox', {
+    'document.view': { risk_tier: 'read', description: 'Read a whole file. It is long.',
+      request_schema: { type: 'object', additionalProperties: false, required: ['file'], properties: { file: text, mode: text } } },
+    'document.batch': { risk_tier: 'write', description: 'Apply several commands to one file.',
+      request_schema: { type: 'object', additionalProperties: false, required: ['file', 'commands'], properties: { file: text, commands: { type: 'array' } } } },
+  }, { api: { executes: {} } });
+  const server = manifest('server-catalog', 'Paper Desk', {
+    'file.read': { risk_tier: 'read', description: 'Read a file.' }, 'file.write': { risk_tier: 'write', description: 'Write a file.' } },
+  { api: { transport: 'mcp', executes: {} } });
+  const crm = manifest('crm-catalog', 'Dealbook', { 'deal.search': { risk_tier: 'read', description: 'Search deals.' } },
+    { api: { executes: { 'deal.search': rest('/deals') } } });
+  const hours = manifest('hours-catalog', 'Hours', { 'entry.get': { risk_tier: 'read', description: 'Read one entry.' } }, { records: {} });
+  const program = manifest('ocr-catalog', 'Reader', { 'page.read': { risk_tier: 'read', description: 'Read a scan.' } }, { connector: {} });
+  const all = new Map([office, crm, hours, program, server].map((one) => [one.slug, one]));
+  const sources = {
+    scanInstalledPacks: () => [['office-box', office], ['dealbook', crm], ['hours', hours], ['ocr', program], ['paper-desk', server]].map(([pack, one]) => ({
+      segments: [pack as string], value: { publisher: 'acme', ingredient_ids: [(one as IngredientManifest).slug],
+        ...(pack === 'dealbook' ? { sign_in: { name: 'Deal-Book Pro', requirement: {} } } : {}) } })) as never,
+    getManifest: (slug: string) => all.get(slug) ?? null,
+    canonicalTools: () => ['read', 'update'].flatMap((verb) => ['contact', 'invoice'].map((alias) => ({
+      wireName: `recued_canonical_${alias}.${verb}`, opId: `${alias}.${verb}`, alias, verb, description: '', title: `Do ${verb} to a ${alias}`,
+      classification: verb === 'read' ? 'read' as const : 'write' as const, connections: ['main'],
+      inputSchema: { type: 'object', properties: { connection: text, args: { type: 'object', properties: { id: text } } } },
+    }))),
+  };
+  const told = (work: Partial<DraftPackWork>, from = sources) =>
+    packActionsForDraft(from, { tools: [], recipes: [], instruction: '', ...work }, firstSentence).split('\n');
+  const VIEW = '- acme.office-box.document.view (read) args: file, mode → result — Read a whole file.';
+  const BATCH = '- acme.office-box.document.batch (write) args: file, commands → result — Apply several commands to one file.';
+  const packs = (work: Partial<DraftPackWork>) => told(work).filter((line) => line.startsWith('- acme.') || /^[a-z][\w -]*:$/iu.test(line));
+
+  it('lists the pack a job called, what it answers with, and the fields of what was called', () => {
+    expect(packs({ tools: ['mail.search', 'recued_op_acme.office-box.document.batch'] })).toEqual(['office box:', BATCH, VIEW,
+      `- acme.office-box.document.batch: ${JSON.stringify(office.operations!['document.batch']!.request_schema)}`]);
+  });
+
+  it('and one that a recipe of the job calls, in either form a step has, or the draft being revised', () => {
+    expect(packs({ recipes: [{ steps: [{ id: 'a', op: 'acme.hours.entry.get' }] }, null,
+      { steps: [{ id: 'b', ingredient: 'ocr-catalog', input: { operation: 'page.read' } }] }] })).toEqual([
+      'hours:', '- acme.hours.entry.get (read) → record, or records for a list — Read one entry.',
+      'ocr:', '- acme.ocr.page.read (read) → stdout, file_ref — Read a scan.']);
+  });
+
+  it('and one the owner names, by the name they know it by, as words of their own', () => {
+    const DEALS = ['Deal-Book Pro:', '- acme.dealbook.deal.search (read) → result — Search deals.'];
+    expect(packs({ instruction: 'then note it in deal-book PRO.' })).toEqual(DEALS);
+    expect(packs({ instruction: 'and fill the Office Box file' })[0]).toBe('office box:');
+    expect(told({ instruction: 'the deal-book professionals, and our working hourss' })).toEqual(['']);
+    // Called and named: once.
+    expect(packs({ tools: ['recued_op_acme.dealbook.deal.search'], instruction: 'use Deal-Book Pro' }).slice(0, 2)).toEqual(DEALS);
+    expect(packs({ tools: ['recued_op_acme.dealbook.deal.search'], instruction: 'use Deal-Book Pro' }).filter((line) => line === DEALS[0])).toHaveLength(1);
+  });
+
+  it('says how a field is named where the pack lists none', () => {
+    expect(told({ tools: ['recued_op_acme.dealbook.deal.search'] }).at(-1)).toMatch(/^- acme\.dealbook\.deal\.search: It calls GET \/deals .*"query\."/u);
+  });
+
+  it('lists a connected CRM\'s or accounting app\'s neutral actions, of the kind that was used', () => {
+    expect(told({ tools: ['recued_canonical_contact.update'] }).filter((line) => line.startsWith('- core.'))).toEqual([
+      '- core.crm.contact.read (read) args: id → the record itself, "{{step.<id>}}" — Do read to a contact.',
+      '- core.crm.contact.update (write) args: id → the record itself, "{{step.<id>}}" — Do update to a contact.']);
+    expect(told({ tools: ['recued_canonical_invoice.read'] }).join(' ')).toContain('- core.acct.invoice.read (read)');
+  });
+
+  it('is empty for work without a pack, and for one that is gone', () => {
+    expect(told({ tools: ['mail.search', 'recued_op_acme.gone.thing.read'], instruction: 'every Monday' })).toEqual(['']);
+  });
+
+  it('cuts a long list, and never what was used', () => {
+    const many = manifest('big-catalog', 'Big', Object.fromEntries(Array.from({ length: 400 }, (_, at) =>
+      [`thing.a${at}`, { risk_tier: 'read', description: 'x'.repeat(150) }])), { api: { executes: {} } });
+    const lines = told({ tools: ['recued_op_acme.big.thing.a399'] }, { ...sources, getManifest: () => many,
+      scanInstalledPacks: () => [{ segments: ['big'], value: { publisher: 'acme', ingredient_ids: ['big-catalog'] } }] as never });
+    const shown = lines.filter((line) => line.startsWith('- acme.big.'));
+    expect(shown[0]).toContain('thing.a399');
+    expect(shown.join('').length).toBeLessThanOrEqual(DRAFT_PACK_LINES_MAX);
+    expect(lines).toContain(`  (${400 - shown.length} more are not listed)`);
+  });
+
+  it('the prompt names what was called by its op id, and says it can be a step', () => {
+    const prompt = (tools: string[], packActions?: string) => buildRecipeDraftPrompt({
+      entry: { ...entry(), flows: [{ tools_that_may_be_needed: tools, outcome: [] }] }, ownerPrompt: '', vocabulary: 'OPS',
+      aliasedRequest: '', recipes: [], ...(packActions !== undefined ? { packActions } : {}) });
+    const office_job = prompt(['recued_op_acme.office-box.document.view', 'mail.send'], 'PACKS');
+    expect(office_job).toContain('OPS\n\nPACKS\n');
+    expect(office_job).toContain('involved these ops: mail.send, acme.office-box.document.view');
+    expect(office_job).toContain('The exception: acme.office-box.document.view. That is an op id');
+    expect(office_job).not.toContain('recued_op_');
+    // ⛔ A job without a pack is told nothing new.
+    expect(prompt(['mail.search', 'mail.send'], '')).toBe(prompt(['mail.search', 'mail.send']));
+    expect(prompt(['mail.search', 'mail.send'])).not.toContain('The exception');
+  });
+
+  it('a draft with an action nobody has cannot run, whether Recued\'s own or a pack\'s', () => {
+    const recipe = (...ops: string[]) => ({ steps: ops.map((op, at) => ({ id: `s${at}`, op, args: {} })) }) as never;
+    const faults = (...ops: string[]) => draftStepsThatCannotRun(recipe(...ops), buildPackOpResolution(sources.scanInstalledPacks, sources.getManifest));
+    expect(faults('acme.office-box.document.write', 'acme.gone.thing.read')).toEqual([
+      'step op "acme.office-box.document.write" is not an action of an installed pack', 'step op "acme.gone.thing.read" is not an action of an installed pack']);
+    expect(faults('core.ai.bogus')).toEqual([expect.stringContaining('not a registered kernel operation')]);
+  });
+
+  // What a draft is, once it is back from its AI.
+  const draft = (steps: Record<string, unknown>[], variables: Record<string, unknown> = {}, more: object = {}) => parsePackDraft({
+    recipe_id: 'r', version: 1, ttl: 300, metadata: { name: 'R', description: 'R.', author: 'local', supported_platforms: [] },
+    variables, steps: steps.map((step, at) => ({ id: `s${at}`, args: {}, ...step })), output: { render: [] }, ...more }, sources);
+  const READ = { op: 'acme.paper-desk.file.read' };
+  const SETTING = { label: 'paper desk connection', type: 'connection', connection_kind: 'mcp', default: '' };
+
+  // ⛔ Without it a run refuses the step: 30 of 30 drafts for an office job (2026-12-25).
+  it('a step of an MCP server\'s pack gets the connection setting it needs, and one of any other pack none', () => {
+    const { ok, recipe } = draft([READ, { op: 'acme.dealbook.deal.search' }, { op: 'acme.paper-desk.file.write', foreach: '{{step.s0.result}}' }]);
+    expect(ok).toBe(true);
+    expect(recipe!.variables).toEqual({ paper_desk: SETTING });
+    expect(recipe!.steps.map((step) => (step as { connection?: string }).connection)).toEqual(['{{config.paper_desk}}', undefined, '{{config.paper_desk}}']);
+    const before = draft([{ op: 'core.ai.summarize', args: { 'llm.data': '{{step.p.result}}' } }], {}, { prefetch_steps: [{ id: 'p', args: {}, ...READ }] });
+    expect([before.ok, before.recipe!.variables, before.recipe!.prefetch_steps]).toMatchObject([
+      true, { paper_desk: SETTING }, [{ connection: '{{config.paper_desk}}' }]]);
+  });
+
+  it('and not a second one when a draft is revised', () => {
+    const connections = (steps: Record<string, unknown>[], variables?: Record<string, unknown>) => {
+      const { recipe } = draft(steps, variables);
+      return [Object.keys(recipe!.variables ?? {}), ...recipe!.steps.map((step) => (step as { connection?: string }).connection)];
+    };
+    expect(connections([{ ...READ, connection: '{{config.desk}}' }], { desk: SETTING })).toEqual([['desk'], '{{config.desk}}']);
+    // One of another kind is no use to it.
+    expect(connections([{ ...READ, connection: '{{config.desk}}' }], { desk: { ...SETTING, connection_kind: 'api' } })).toEqual([['desk', 'paper_desk'], '{{config.paper_desk}}']);
+    expect(connections([READ, READ], { paper_desk: SETTING })).toEqual([['paper_desk'], '{{config.paper_desk}}', '{{config.paper_desk}}']);
+    // A setting of the AI's own by that name stays what it is.
+    expect(connections([READ], { paper_desk: { label: 'Desk', type: 'string' } })).toEqual([['paper_desk', 'paper_desk_connection'], '{{config.paper_desk_connection}}']);
+  });
+
+  it('is checked as a run checks it, and says so of the step as it is written', () => {
+    const extract = (args: Record<string, unknown>) => draft([{ op: 'core.ai.extract', args: { 'llm.data': 'x', 'llm.fields': ['total'], ...args } }]);
+    expect(extract({}).ok).toBe(true);
+    const wrong = extract({ 'llm.fields': { total: 'the total' } });
+    expect(wrong.ok).toBe(false);
+    expect(wrong.issues[0]).toEqual({ severity: 'error', message: "steps[0].args['llm.fields']: core.ai.extract expects args.llm.fields to be an array" });
+    expect(extract({ 'llm.model_hint': 'balanced' }).ok).toBe(false);
+    // A vendor-neutral step settles which app it goes to at the run.
+    expect(draft([{ op: 'core.crm.contact.read', args: { id: 'c1' } }]).ok).toBe(true);
+  });
+});
+
 describe('D-219 — what comes back from the model', () => {
   const good = {
     recipe_id: 'send-quarterly-report',
@@ -465,6 +652,20 @@ describe('D-219 — the composed path, case id in and draft out', () => {
     const prompt = generate.mock.calls[0]![0];
     expect(prompt).toContain('email pii.Person1 the quarterly report');
     expect(prompt).not.toContain('Delphine');
+  });
+
+  it('hands the packs\' actions what the work used, and says itself which packs the recipe needs (D-428 §5.3)', async () => {
+    const step = (id: string, op: string) => ({ id, op, args: {} });
+    const written = JSON.stringify({ ...JSON.parse(good), depends_on: ['acme.made-up'],
+      steps: [step('a', 'acme.office.document.view'), step('b', 'core.ai.extract'), step('c', 'acme.office.document.batch')] });
+    const packActions = vi.fn((_work: unknown) => 'PACKS');
+    const { deps } = composed({ generate: async (prompt) => { expect(prompt).toContain('PACKS'); return written; }, packActions });
+    const previous = { steps: [step('a', 'acme.office.document.view')] };
+    const out = await draftRecipeForCase(deps, { case_id: 'c', ownerPrompt: 'use OfficeBox', previousRecipe: previous });
+    expect(packActions.mock.calls).toEqual([[{ tools: ['file.search', 'mail.send'], ran: origin.recipes, previousRecipe: previous, instruction: 'use OfficeBox' }]]);
+    if (!out.ok) throw new Error('expected a draft');
+    expect(out.recipe.depends_on).toEqual(['acme.office']);
+    expect(out.issues.join(' ')).not.toContain('Removed');
   });
 
   it('⛔ DROPS the request when aliasing could not be established', async () => {

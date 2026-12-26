@@ -209,7 +209,7 @@ it('reauthorizes with the current app and refuses a legacy server that ignores t
 });
 
 
-it('reviews edited scopes before opening consent and uses the current app through verified apply', async () => {
+it('prepares edited scopes within the authorization click and verifies before apply', async () => {
   let ctx: CollectionOAuthAppContext;
   const f = fixture(async request => {
     if (request.action === 'collection_authentication_app_context') { ctx = { ...context(), intent: 'reauthorize',
@@ -220,24 +220,34 @@ it('reviews edited scopes before opening consent and uses the current app throug
     if (request.action === 'collection_authentication_app_apply') return { action: request.action, outcome: { ...outcome(), intent: 'reauthorize', app_id: 'default' } };
     return undefined;
   });
-  await f.panel.reauthorize('mail', 'work'); f.scopes('https://www.googleapis.com/auth/gmail.labels');
-  f.click('authorize'); expect(f.popup()).toBeUndefined();
-  f.click('refresh'); await vi.waitFor(() => expect(f.calls.filter(r => r.action === 'collection_authentication_app_context')).toHaveLength(2));
-  await vi.waitFor(() => expect(f.slot.innerHTML).toContain('gmail.labels</code>'));
-  f.click('authorize'); await vi.waitFor(() => expect(f.popup()?.location.href).toContain('client_id=old-client'));
-  f.finish(); await vi.waitFor(() => expect(f.slot.innerHTML).toContain('Apply reauthorization'));
+  const extra = 'https://www.googleapis.com/auth/gmail.labels';
+  await f.panel.reauthorize('mail', 'work'); f.scopes(extra);
+  f.click('authorize');
+  expect(f.popup()?.location.href).toBe('');
+  await vi.waitFor(() => expect(f.popup()?.location.href).toContain('client_id=old-client'));
+  expect(f.order.indexOf('popup')).toBeLessThan(f.order.lastIndexOf('collection_authentication_app_context'));
+  expect(f.calls.filter(r => r.action === 'collection_authentication_app_context')[1]).toMatchObject({ scopes: [extra] });
+  expect(new URL(f.popup()!.location.href).searchParams.get('scope')?.split(' ')).toContain(extra);
+  f.finish(); await vi.waitFor(() => expect(f.panel.snapshot().review).toBeDefined());
   f.click('apply'); await vi.waitFor(() => expect(f.slot.innerHTML).toContain('Sign-in reauthorized.'));
   expect(f.changed).toHaveBeenCalledOnce(); f.panel.dispose();
 });
 
-it('requires a fresh permission review after choosing Send mail and preserves the reviewed current choices', async () => {
+it('keeps both Gmail choices through a failed sign-in preparation and uses the callback the app registered', async () => {
   let ctx: CollectionOAuthAppContext;
+  let failReview = true;
   const current = { platform: 'mail' as const, slug: 'work', read: true as const, send: false, organize: false };
+  const send = 'https://www.googleapis.com/auth/gmail.send';
+  const modify = 'https://www.googleapis.com/auth/gmail.modify';
+  const callback = 'https://app.recued.com/oauth-callback?recued_relay=opener';
   const f = fixture(async request => {
     if (request.action === 'collection_authentication_app_context') {
-      const selected = request.permissions?.[0] ?? current;
+      const choice = request.permissions?.[0];
+      const selected = choice?.platform === 'mail' ? choice : current;
+      if (selected.send && failReview) { failReview = false; throw new Error('Permission review failed.'); }
+      const requested = [...context().requested_scopes, ...(selected.send ? [send] : []), ...(selected.organize ? [modify] : [])].sort();
       ctx = { ...context(), intent: 'reauthorize', collections: [{ ...context().collections[0]!, permissions: { current, selected } }],
-        requested_scopes: [...context().requested_scopes, ...(selected.platform === 'mail' && selected.send ? ['https://www.googleapis.com/auth/gmail.send'] : [])] };
+        requested_scopes: requested, retained_scopes: context().requested_scopes };
       return { action: request.action, context: ctx };
     }
     if (request.action === 'collection_authentication_app_authorize') return { action: request.action, authorization: { id: 'i'.repeat(43), context_id: ctx.id,
@@ -246,23 +256,72 @@ it('requires a fresh permission review after choosing Send mail and preserves th
     return undefined;
   });
   await f.panel.reauthorize('mail', 'work'); expect(f.slot.innerHTML).toContain('What Recued can do');
-  f.permission('send', true); expect(f.slot.innerHTML).toContain('Send mail: Off → On');
+  expect(f.slot.innerHTML).toContain('<code>' + callback + '</code>');
+  f.permission('send', true); f.permission('organize', true);
+  expect(f.slot.innerHTML).toContain('Send mail: Off → On');
+  expect(f.slot.innerHTML).toContain('Organize mail: Off → On');
+  expect(f.slot.innerHTML).toContain(send); expect(f.slot.innerHTML).toContain(modify);
+  expect(f.slot.innerHTML).toContain('Authorize and verify account');
+  expect(f.slot.innerHTML).not.toContain('>Review permissions<');
   expect(f.panel.snapshot().context!.collections[0]!.permissions!.selected).toEqual(current);
-  f.click('authorize'); expect(f.popup()).toBeUndefined(); f.click('refresh');
-  await vi.waitFor(() => expect(f.slot.innerHTML).toContain('gmail.send</code>'));
-  expect(f.calls.filter(r => r.action === 'collection_authentication_app_context')[1]).toMatchObject({ permissions: [{ ...current, send: true }] });
-  f.click('authorize'); await vi.waitFor(() => expect(f.popup()?.location.href).toContain('client_id=old-client'));
-  f.finish(); await vi.waitFor(() => expect(f.slot.innerHTML).toContain('Apply reauthorization'));
-  f.permission('organize', true); expect(f.panel.snapshot().review!.context.collections[0]!.permissions!.selected).toEqual({ ...current, send: true });
-  expect(f.slot.innerHTML).toMatch(/data-permission-feature="organize" disabled>/); f.panel.dispose();
+  f.click('authorize');
+  await vi.waitFor(() => expect(f.popup()?.closed).toBe(true));
+  expect(f.popup()?.location.href).toBe('');
+  expect(f.calls.some(r => r.action === 'collection_authentication_app_authorize')).toBe(false);
+  expect(f.slot.innerHTML).toContain('Organize mail: Off → On');
+  f.click('authorize');
+  await vi.waitFor(() => expect(f.popup()?.location.href).toContain('client_id=old-client'));
+  const selected = { ...current, send: true, organize: true };
+  expect(f.calls.filter(r => r.action === 'collection_authentication_app_context').slice(1)).toMatchObject([
+    { permissions: [selected] }, { permissions: [selected] },
+  ]);
+  const authorize = new URL(f.popup()!.location.href).searchParams;
+  expect(authorize.get('redirect_uri')).toBe(callback);
+  expect(authorize.get('scope')?.split(' ')).toEqual([...context().requested_scopes, send, modify].sort());
+  f.finish(); await vi.waitFor(() => expect(f.panel.snapshot().review).toBeDefined());
+  expect(f.calls.find(r => r.action === 'collection_authentication_app_review')).toMatchObject({ redirect_uri: callback });
+  f.permission('organize', false); expect(f.panel.snapshot().review!.context.collections[0]!.permissions!.selected).toEqual(selected);
+  expect(f.slot.innerHTML).toMatch(/data-permission-feature="organize" checked disabled>/); f.panel.dispose();
 });
 
-it('rejects a server that ignores the selected permission choices', async () => {
-  let reads = 0;
+it.each(['omits choices', 'changes the account', 'adds a scope'] as const)('stops before consent if the refreshed context %s', async (change) => {
   const current = { platform: 'mail' as const, slug: 'work', read: true as const, send: false, organize: false };
-  const f = fixture(async request => request.action === 'collection_authentication_app_context' ? { action: request.action,
-    context: { ...context(), intent: 'reauthorize', collections: [{ ...context().collections[0]!, ...(reads++ === 0 ? { permissions: { current, selected: current } } : {}) }] } } : undefined);
-  await f.panel.reauthorize('mail', 'work'); f.permission('send', true); f.click('refresh');
-  await vi.waitFor(() => expect(f.slot.innerHTML).toContain('server did not confirm the selected permission choices'));
-  f.click('authorize'); expect(f.popup()).toBeUndefined(); expect(f.panel.snapshot().review).toBeUndefined(); f.panel.dispose();
+  const f = fixture(async request => {
+    if (request.action !== 'collection_authentication_app_context') return undefined;
+    const original = context();
+    const row = original.collections[0]!;
+    const selected = request.permissions?.[0];
+    const refreshing = selected !== undefined;
+    return { action: request.action, context: { ...original, intent: 'reauthorize', collections: [{ ...row,
+      current: refreshing && change === 'changes the account' ? { status: 'known', account_id: 'different' } : row.current,
+      ...(refreshing && change === 'omits choices' ? {} : { permissions: { current, selected: selected ?? current } }),
+    }], requested_scopes: [...original.requested_scopes, ...(refreshing ? ['https://www.googleapis.com/auth/gmail.send'] : []),
+      ...(refreshing && change === 'adds a scope' ? ['https://www.googleapis.com/auth/gmail.labels'] : [])] } };
+  });
+  await f.panel.reauthorize('mail', 'work'); f.permission('send', true); f.click('authorize');
+  await vi.waitFor(() => expect(f.popup()?.closed).toBe(true));
+  expect(f.popup()?.location.href).toBe('');
+  expect(f.calls.some(r => r.action === 'collection_authentication_app_authorize')).toBe(false);
+  expect(f.panel.snapshot().review).toBeUndefined(); f.panel.dispose();
+});
+
+it('retires a late permission request when sign-in is cancelled', async () => {
+  const initial = { ...context(), intent: 'reauthorize' as const };
+  const late = { ...initial, id: 'd'.repeat(43) };
+  let respond!: (value: ManagedOAuthResponse) => void;
+  const f = fixture(async request => {
+    if (request.action !== 'collection_authentication_app_context') return undefined;
+    if (!request.scopes?.length) return { action: request.action, context: initial };
+    return new Promise(resolve => { respond = resolve; });
+  });
+  await f.panel.reauthorize('mail', 'work');
+  f.scopes('https://www.googleapis.com/auth/gmail.labels');
+  f.click('authorize');
+  expect(f.popup()?.location.href).toBe('');
+  f.click('close');
+  respond({ action: 'collection_authentication_app_context', context: late });
+  await vi.waitFor(() => expect(f.calls).toContainEqual({ action: 'collection_authentication_app_retire', id: late.id }));
+  expect(f.popup()?.closed).toBe(true);
+  expect(f.calls.some(r => r.action === 'collection_authentication_app_authorize')).toBe(false);
+  f.panel.dispose();
 });

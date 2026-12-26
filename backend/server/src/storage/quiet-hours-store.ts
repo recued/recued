@@ -30,7 +30,9 @@ interface Row {
 export interface QuietHoursStore {
   read(): QuietHoursPolicy;
   write(patch: Partial<Omit<QuietHoursPolicy, 'updated_at'>>, now: number): QuietHoursPolicy;
-  /** D-269 step 4 — the last instant a sweep OBSERVED the window active.
+  /** D-269 step 4 — since when the window under way is on: the first minute a check saw it, null outside it.
+   *  (Until 2026-12-24 the last one, so the card at its end said quiet hours had run for fifteen minutes. The column
+   *  keeps that name.)
    *
    *  ⛔⛔ THIS IS AN EDGE DETECTOR, NOT A QUEUE, AND THE DIFFERENCE IS THE WHOLE
    *  DESIGN. It stores ONE INTEGER and no notification content: the digest is
@@ -42,8 +44,8 @@ export interface QuietHoursStore {
    *  ⚠ PERSISTED, not in-process: a restart during the window would otherwise
    *  erase the edge, and the owner would simply never get the card for the
    *  night the server happened to bounce. */
-  readLastActiveAt(): number | null;
-  writeLastActiveAt(at: number | null): void;
+  readQuietSince(): number | null;
+  writeQuietSince(at: number | null): void;
 }
 
 export const ensureQuietHoursSchema = (db: Database.Database): void => {
@@ -123,11 +125,11 @@ export const createQuietHoursStore = (db: Database.Database): QuietHoursStore =>
 
   return {
     read,
-    readLastActiveAt() {
+    readQuietSince() {
       const row = readMarkerStmt.get(PRIMARY_KEY) as { last_active_at: number | null } | undefined;
       return row?.last_active_at ?? null;
     },
-    writeLastActiveAt(at) {
+    writeQuietSince(at) {
       writeMarkerStmt.run(PRIMARY_KEY, at);
     },
     write(patch, now) {

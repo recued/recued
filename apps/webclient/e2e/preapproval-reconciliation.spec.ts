@@ -6,7 +6,7 @@ const open = async (page: Page, width: number, scenario = '') => {
 const state = (page: Page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('provider-proof-fixture')!));
 for (const width of [280, 1280]) {
   test(`does not offer verification when the server has no supported proof at ${width}px`, async ({ page }) => {
-    await open(page, width, 'legacy');await expect(page.getByText('Reviewed email: in doubt', { exact: false })).toBeVisible();
+    await open(page, width, 'legacy');await expect(page.getByText('Reviewed email: needs checking', { exact: false })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Verify mail outcome' })).toHaveCount(0);
     expect((await state(page)).calls.map((item: { method: string }) => item.method)).toEqual(['preapproval.get']);
   });

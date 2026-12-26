@@ -1,4 +1,5 @@
 import {
+  RECIPE_MEASURE_NOT_COUNTED_MAX,
   isPeerAnswerRequiredSignal,
   isPreflightRequiredSignal,
   recipeOutputSections,
@@ -7,15 +8,18 @@ import {
   resolveValue,
 } from '@recued/contracts';
 import { hashRecipe, parseRecipe, type ValidationIssue } from '@recued/recipes';
+import { listNotes, listReads, restoreLists, trackList } from './list-coverage.js';
 import { fireExchangeOutput } from './fire-exchange-output.js';
 import type {
   FilterOutputSection,
   OutputSection,
+  RecipeMeasure,
   RecipeStep,
   ResolvedFilterDescriptor,
   ResolvedRecordColumnsDescriptor,
   TableEditSpec,
   ResolvedOutputSection,
+  ResolvedRecipeMeasure,
   VariableDefault,
 } from '@recued/contracts';
 import { estimateSize, type CacheEntry } from '@recued/cache';
@@ -28,7 +32,7 @@ import {
 } from './context-recipe.js';
 import { findRoleRestrictions } from './preflight.js';
 import { runPrefetch, PrefetchPause } from './prefetch.js';
-import { runStep, stopsRun, trackContextSize } from './step-runner.js';
+import { loadNamedRecords, runStep, stopsRun, trackContextSize } from './step-runner.js';
 import { throwIfRunKilled } from './lane.js';
 import { analyzeSteps, readFreshStepIds, type StepSeed } from './step-seed.js';
 import { assignOwnSafe, hasOwnSafe, setNamespaceValue } from './store-safety.js';
@@ -108,8 +112,9 @@ export const executeRecipe = async (inputCtx: ExecutionContext): Promise<Executi
   // caller's store on settle, and — worse — if such a store were (wrongly) shared
   // across CONCURRENT runs, the first to resolve would clear the alias maps out
   // from under a still-executing run, whose restore would then leak aliases. Not
-  // disposing unowned state removes that engine-side failure mode. Today no
-  // production caller supplies a store — the server always lets us mint here.
+  // disposing unowned state removes that engine-side failure mode. The server
+  // supplies one per run (`execute-handler.ts`): its AI adapter gives a call the
+  // stand-ins the run has handed out (`PiiLedgerStore.fork`).
   const ownsStore = !inputCtx.piiLedgerStore;
   // § 7 follow-on (pii-ledger-in-checkpoint) — a preflight RESUME threads the
   // consumed checkpoint's ledger snapshot through `resumeFrom.pii_ledgers`;
@@ -417,6 +422,7 @@ const executeRecipeInner = async (ctx: ExecutionContext): Promise<ExecutionResul
       ctx.stores.trigger = Object.create(null) as Record<string, unknown>;
       assignOwnSafe(ctx.stores.trigger, ctx.resumeFrom.trigger_state);
     }
+    restoreLists(recipe, ctx.stores, ctx.resumeFrom.list_reads);
   }
 
   // D-115 Phase 5 — trigger phase. Runs BEFORE prefetch on reactive
@@ -585,6 +591,7 @@ const executeRecipeInner = async (ctx: ExecutionContext): Promise<ExecutionResul
 
   const result = buildResult(ctx, recipe_hash, errors.length === 0, logs, errors, start, render);
   if (stopped !== undefined) result.stopped = stopped;
+  if (result.success && recipe.output?.measures !== undefined) result.measures = resolveMeasures(recipe.output.measures, ctx);
 
   // D-115 Phase 5 — dynamic-interval hint. Authors opt into this path
   // by writing a step with id `next_run_at` whose result is an epoch
@@ -668,6 +675,7 @@ const pauseExecution = (
         // Same structured clone the preflight pause takes — the host passes
         // it straight to `CheckpointStore.write` with no further copying.
         step_state: structuredClone(ctx.stores.step as Record<string, unknown>),
+        ...listReads(ctx.stores),
         ...(e.foreach_progress !== undefined
           ? { foreach_progress: structuredClone(e.foreach_progress) }
           : {}),
@@ -699,6 +707,7 @@ const pauseExecution = (
         ...(ctx.stores.trigger ? { trigger_state: structuredClone(ctx.stores.trigger) } : {}),
         ...(phase === 'prefetch' ? { prefetch_completed: [...ctx.prefetchCompleted ?? []] } : {}),
         step_state: structuredClone(ctx.stores.step as Record<string, unknown>),
+        ...listReads(ctx.stores),
         ...(e.foreach_progress !== undefined
           ? { foreach_progress: structuredClone(e.foreach_progress) }
           : {}),
@@ -736,9 +745,11 @@ const pauseExecution = (
         ...(ctx.stores.trigger ? { trigger_state: structuredClone(ctx.stores.trigger) } : {}),
         ...(phase === 'prefetch' ? { prefetch_completed: [...ctx.prefetchCompleted ?? []] } : {}),
         step_state: structuredClone(ctx.stores.step as Record<string, unknown>),
+        ...listReads(ctx.stores),
         ...(e.foreach_progress !== undefined
           ? { foreach_progress: structuredClone(e.foreach_progress) }
           : {}),
+        ...(e.foreach_call !== undefined ? { foreach_call: structuredClone(e.foreach_call) } : {}),
         ...(e.tool_slug !== undefined ? { tool_slug: e.tool_slug } : {}),
         ...(e.risk_tier !== undefined ? { risk_tier: e.risk_tier } : {}),
         ...(e.reason !== undefined ? { reason: e.reason } : {}),
@@ -768,6 +779,7 @@ const pauseExecution = (
         ...(e.args_preview !== undefined
           ? { args_preview: e.args_preview }
           : {}),
+        ...(e.args_brief !== undefined ? { args_brief: e.args_brief } : {}),
         // D-177 P5b (N.11) — forward the open-projection preview: the
         // host's `grant_mode: 'open'` offer-feasibility marker + the
         // ask body's pinned/varies rendering. Absent on a refused walk
@@ -965,17 +977,10 @@ export const extractDefault = (val: unknown): unknown => {
     // (same `label` discriminant as ui-shared's isValueHint). A hint with
     // no `default` must NOT materialize the hint object itself into
     // config — an optional unset variable stays undefined so `is_null`
-    // guards and `coalesce` fallbacks behave. Enum hints fall back to
-    // their first option (the documented ValueHint contract).
-    if (hasOwnSafe(obj, 'label') && typeof obj.label === 'string') {
-      if (
-        hasOwnSafe(obj, 'type') && obj.type === 'enum' &&
-        hasOwnSafe(obj, 'options') && Array.isArray(obj.options)
-      ) {
-        return obj.options[0];
-      }
-      return undefined;
-    }
+    // guards and `coalesce` fallbacks behave.
+    // ⛔ A choice (`enum`) too: it used to take its first option, so a
+    // partner who renamed a task also set its priority to "low".
+    if (hasOwnSafe(obj, 'label') && typeof obj.label === 'string') return undefined;
   }
   return val;
 };
@@ -1007,7 +1012,7 @@ const resolveOutputRender = (
   ctx: ExecutionContext,
   outputRecipeHash: string,
 ): ResolvedOutputSection[] =>
-  sections.map((section, sectionIndex) => {
+  listNotes(sections.map((section, sectionIndex) => {
     const data = resolveValue(
       `{{step.${section.source.replace('step.', '')}}}`,
       ctx.stores,
@@ -1153,7 +1158,7 @@ const resolveOutputRender = (
       ...(table_edit !== undefined ? { table_edit } : {}),
       ...(table_select !== undefined ? { table_select } : {}),
     };
-  });
+  }), sections, ctx.stores, requireRecipe(ctx).variables);
 
 
 /** Split an editable grid's shown columns into the two sets a submission needs:
@@ -1326,6 +1331,28 @@ const resolveFilterDescriptor = (
     ...(paging !== undefined ? { paging } : {}),
   };
 };
+
+/** D-419 §5.2 — the numbers a goal follows, read from the finished run's steps. A value is a number, or a decimal as
+ *  Records writes one; anything else (a step that did not run, text) is no number, and `complete` is true only when the
+ *  run says true: a goal keeps the rest as a read that failed, never as a zero. */
+const resolveMeasures = (measures: readonly RecipeMeasure[], ctx: ExecutionContext): ResolvedRecipeMeasure[] =>
+  measures.map((measure) => {
+    const read = (ref: unknown): unknown => {
+      const value = resolveValue(ref, ctx.stores);
+      return ctx.piiLedgerStore ? ctx.piiLedgerStore.restoreAll(value) : value;
+    };
+    const raw = read(measure.value);
+    const value = typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw) : raw;
+    const unit = measure.unit === undefined ? undefined : read(measure.unit);
+    const left_out = measure.not_counted === undefined ? undefined : read(measure.not_counted);
+    return {
+      label: measure.label,
+      value: typeof value === 'number' && Number.isFinite(value) ? value : null,
+      ...(typeof unit === 'string' && unit.trim() !== '' ? { unit: unit.trim() } : {}),
+      complete: read(measure.complete) === true,
+      ...(typeof left_out === 'string' && left_out.trim() !== '' ? { not_counted: left_out.trim().slice(0, RECIPE_MEASURE_NOT_COUNTED_MAX) } : {}),
+    };
+  });
 
 const buildResult = (
   ctx: ExecutionContext, recipe_hash: string, success: boolean, steps: StepLog[],
@@ -1507,7 +1534,7 @@ const buildCachedStepRunner = async (
   const recipe_id = recipe.recipe_id;
 
   const { computeStepCacheKey } = await import('./step-seed.js');
-  const { resolveRef } = await import('@recued/contracts');
+  const { currencyIn, resolveRef } = await import('@recued/contracts');
 
   return async (step: RecipeStep): Promise<StepLog> => {
     const stepId = (step as { id?: string }).id ?? '';
@@ -1535,11 +1562,17 @@ const buildCachedStepRunner = async (
     );
     if (!policy) return runStep(step, ctx);
 
+    // ⛔ The records the step names are read BEFORE the key is made, and the step then works on those same values. Read as it
+    // ran, after the key, each was missing from the key: a step kept what a shared record, a memory or an annotation said on
+    // its first run, and as every use keeps an answer for another day, a daily workflow never saw a change (2026-12-24).
+    await loadNamedRecords(step, ctx);
+
     // Content-addressable key — resolver walks live stores so refs
     // like `{{step.prev.field}}` read from steps that already ran.
     const resolver = {
       resolve: (ref: { ns: string; path: string }) =>
         resolveRef(`{{${ref.ns}.${ref.path}}}`, ctx.stores),
+      currency: () => currencyIn(ctx.stores),
     };
     const key = await computeStepCacheKey(policy.seed, resolver);
     const nowMs = Date.now();
@@ -1552,13 +1585,14 @@ const buildCachedStepRunner = async (
       const replayed = await replayCachedEntry(
         ctx, store, cached, key, policy.seed, stepId, policy.ttlSec, nowMs, onStatus,
       );
+      trackList(step, replayed.result, ctx.stores);
       // The key covers every ref of the step, `stop_when`'s included, so the
       // condition reads the same inputs it did when this value was cached.
       return stopsRun(step, ctx) ? { ...replayed, stopped: true } : replayed;
     }
 
     onStatus?.('miss', { step_id: stepId, key });
-    const log = await runStep(step, ctx);
+    const log = await runStep(step, ctx, true);
     if (!log.error && !log.skipped && log.result !== null && log.result !== undefined) {
       await writeMissToCache(
         store, key, log, policy.seed, step, recipe_id,

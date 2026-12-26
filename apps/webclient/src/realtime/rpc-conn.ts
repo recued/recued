@@ -78,6 +78,7 @@ import {
   WebclientNotConnectedError,
   type WebclientWsClient,
 } from './ws-client.js';
+import { NEWER_SERVER_COPY } from '../shell/rpc-error-copy.js';
 import type { WebclientConnectionStatusController } from './connection-status.js';
 
 /** Default per-call timeout when `RpcCallOptions.timeout` is omitted.
@@ -237,9 +238,12 @@ const buildRpcErrorFromEnvelope = (
   method: string,
 ): RpcError => {
   if (!err) return new RpcError('rpc_unknown', 'rpc reply carried no error envelope', undefined, method);
+  // This app is new for everyone at a release, and a server is updated when its owner does it. A server that lacks
+  // the method, or the change asked for, names it ("Unknown rpc method: …"), and many pages show a message as it is.
+  const older = err.code === 'unknown_method' || err.message === 'Unknown Yours change';
   return new RpcError(
     err.code,
-    err.message,
+    older ? NEWER_SERVER_COPY : err.message,
     err.status,
     method,
     err.details,

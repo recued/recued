@@ -32,11 +32,17 @@ import {
   type TwoClockView,
 } from '@recued/ui-shared';
 import {
+  canonicalizeIanaZone,
   isValidIanaZone,
+  resolveQuietHoursOccurrence,
+  resolveServerTimeZone,
+  type QuietHoursPolicy,
   type ServerTimeZoneGetResponse,
   type ServerTimeZoneMode,
   type ServerTimeZoneSetRequest,
 } from '@recued/contracts';
+import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { noTimeZoneSaved } from '../shell/timezone-offer.js';
 import { TIMEZONE_WORKSPACE_STYLES } from './timezone-workspace-styles.js';
 
 export const SERVER_TZ_PANEL_ATTR = 'data-recued-server-timezone-panel';
@@ -53,7 +59,7 @@ export const SERVER_TZ_CLOCK_ROLE_ATTR = 'data-recued-server-timezone-clock-role
 const SERVER_TZ_SAVING_ATTR = 'data-recued-server-timezone-saving';
 const SERVER_TZ_CHECKING_ATTR = 'data-recued-server-timezone-checking';
 
-export type ServerTimeZoneGetCaller = () => Promise<ServerTimeZoneGetResponse>;
+export type ServerTimeZoneGetCaller = (previewZone?: string) => Promise<ServerTimeZoneGetResponse>;
 export type ServerTimeZoneSetCaller = (
   args: ServerTimeZoneSetRequest,
 ) => Promise<ServerTimeZoneGetResponse>;
@@ -65,6 +71,8 @@ export interface MountServerTimeZonePanelOptions {
   document?: Document;
   runGet: ServerTimeZoneGetCaller;
   runSet: ServerTimeZoneSetCaller;
+  quietPolicy?: () => QuietHoursPolicy | null;
+  onClockRead?: (clock: ServerTimeZoneGetResponse, changed: boolean) => void;
   /** Test seams — pinned so assertions do not depend on the runner's clock,
    *  locale or zone. */
   now?: () => number;
@@ -86,6 +94,8 @@ export interface ServerTimeZonePanelMount {
   /** Refreshes the saved clock unless a pending save owns the result.
    *  Concurrent initial reads share the pending request. */
   refresh(): Promise<void>;
+  refreshPreview(): void;
+  followsHost(): boolean;
   dispose(): void;
 }
 
@@ -159,9 +169,10 @@ export const mountServerTimeZonePanel = (
 
   const currentMode = (): ServerTimeZoneMode | null =>
     draftMode ?? snapshot?.setting.mode ?? null;
+  const zoneText = (): string => draftZone ?? snapshot?.setting.zone ?? '';
   const matchesSavedSetting = (): boolean => snapshot !== null
     && currentMode() === snapshot.setting.mode
-    && (currentMode() !== 'fixed' || (draftZone ?? snapshot.setting.zone ?? '') === (snapshot.setting.zone ?? ''));
+    && (currentMode() !== 'fixed' || zoneText().trim() === (snapshot.setting.zone ?? ''));
   const retireRestoredDraft = (): void => {
     if (unconfirmedSave || !matchesSavedSetting()) return;
     draftMode = null;
@@ -174,87 +185,228 @@ export const mountServerTimeZonePanel = (
     node?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
-  const save = async (mode: ServerTimeZoneMode, zone?: string | null): Promise<void> => {
-    if (saving || disposed) return;
-    // A failed reply does not prove the server rejected the write. Only a
-    // complete confirmation or fresh read can retire that uncertainty.
+  const clockHost = el('div');
+  clockHost.className = 'server-timezone-current';
+  const proposal = el('div');
+  proposal.className = 'server-timezone-proposal';
+  proposal.setAttribute('role', 'status');
+  proposal.setAttribute('aria-atomic', 'true');
+
+  const preview = (serverZone: string, at: number) => twoClockPreview({
+    serverZone, at,
+    ...(opts.clientZone === undefined ? {} : { clientZone: opts.clientZone }),
+    ...(opts.locale === undefined ? {} : { locale: opts.locale }),
+  });
+
+  const noSetting = ({ setting }: ServerTimeZoneGetResponse): boolean => noTimeZoneSaved(setting);
+
+  const renderClocks = (): void => {
+    clockHost.innerHTML = '';
+    if (!snapshot) { clocks = null; return; }
+    clocks = preview(snapshot.resolved_zone, now());
+    const { setting, resolved_zone } = snapshot;
+    const label = noSetting(snapshot) ? `No timezone saved. Using the host clock (${resolved_zone}).`
+      : setting.mode === 'follows_host' ? `Following this machine — currently ${resolved_zone}.`
+      : `Saved as ${setting.zone}.`;
+    for (const row of clocks.rows) {
+      const line = el('p');
+      line.setAttribute(SERVER_TZ_CLOCK_ROW_ATTR, '');
+      line.setAttribute(SERVER_TZ_CLOCK_ROLE_ATTR, row.role);
+      if (row.role === 'authoritative') {
+        line.appendChild(el('strong', `${row.label}: ${row.text}`));
+        if (setting.mode === 'fixed' && setting.zone && setting.zone !== resolved_zone) {
+          line.appendChild(el('span', ` · Using ${row.zone} instead`));
+        }
+        line.appendChild(el('span', label));
+      } else {
+        line.textContent = `${row.label}: ${row.text} · ${row.zone}`;
+      }
+      clockHost.appendChild(line);
+    }
+  };
+
+  const quietImpact = (zone: string, at: number): string | null => {
+    const policy = opts.quietPolicy?.();
+    if (!policy) return null;
+    if (!policy.enabled) return 'Quiet hours are off.';
+    const window = resolveQuietHoursOccurrence(policy, zone, at);
+    if (!window) return 'The quiet hours window is empty.';
+    const scope = policy.applies_to.includes('notification')
+      ? policy.applies_to.includes('approval') ? 'reminders and approvals' : 'reminders'
+      : 'approvals';
+    const format = new Intl.DateTimeFormat(opts.locale, {
+      timeZone: opts.clientZone, weekday: 'short', hour: 'numeric', minute: '2-digit',
+    });
+    const here = format.format(window.active ? window.end : window.start);
+    return window.active
+      ? `Quiet hours would hold ${scope} until ${here} your time.`
+      : `Quiet hours would start holding ${scope} at ${here} your time.`;
+  };
+
+  // IANA region IDs round-trip verbatim. For abbreviations the server's
+  // timezone database decides which zone would actually be stored.
+  type Lookup = { raw: string; zone?: string | null; failed?: boolean };
+  let lookup: Lookup | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelLookup = (): void => {
+    clearTimeout(timer);
+    lookup = undefined;
+  };
+  const resolveTarget = (): string | null => {
+    const raw = zoneText().trim();
+    if (lookup && (lookup.raw !== raw || currentMode() !== 'fixed' || !snapshot?.supports_timezone_compare)) cancelLookup();
+    if (!snapshot) return null;
+    if (currentMode() === 'follows_host') return resolveServerTimeZone(null, snapshot.host_zone);
+    if (!raw) return null;
+    const local = canonicalizeIanaZone(raw);
+    if (!snapshot.supports_timezone_compare || (raw.includes('/') && local) || raw === 'UTC' || matchesSavedSetting()) return local;
+    if (!/^[A-Za-z0-9._+/-]{1,100}$/.test(raw)) return null;
+    if (!lookup) {
+      const pending: Lookup = { raw };
+      lookup = pending;
+      timer = setTimeout(async () => {
+        try {
+          const result = await opts.runGet(raw);
+          pending.zone = result.canonical_zone ?? null;
+        } catch {
+          pending.failed = true;
+        }
+        // A preview must never advance the saved revision or replace a newer draft.
+        if (pending === lookup && !disposed) updateDraft();
+      }, 160);
+    }
+    return lookup.zone ?? null;
+  };
+
+  // Updating the DOM subtree on every input event splits native typing undo
+  // groups in Chromium. Keep the text nodes and the editor connected.
+  const proposedClock = el('strong', ' ');
+  const impactText = el('p', ' ');
+  const retryPreview = doc.createElement('button');
+  retryPreview.type = 'button';
+  retryPreview.textContent = 'Retry preview';
+  retryPreview.addEventListener('click', () => {
+    cancelLookup();
+    updateDraft();
+    editorControls.get('zone')?.focus?.();
+    zonePicker?.close();
+  });
+  proposal.appendChild(proposedClock);
+  proposal.appendChild(impactText);
+  proposal.appendChild(retryPreview);
+  const setCopy = (node: HTMLElement, copy: string): void => {
+    if (node.firstChild?.nodeType === 3) node.firstChild.nodeValue = copy;
+    else node.textContent = copy;
+    node.hidden = !copy;
+  };
+  const updateDraft = (): void => {
+    if (!snapshot || disposed) return;
+    const target = resolveTarget();
+    const change = !matchesSavedSetting();
+    const alreadySaved = currentMode() === 'fixed' && snapshot.setting.mode === 'fixed'
+      && target !== null && target === snapshot.setting.zone;
+    const btn = editorControls.get('save') as HTMLButtonElement | undefined;
+    if (btn) btn.disabled = saving || unconfirmedSave || checking || !change || alreadySaved
+      || (currentMode() === 'fixed' && !zoneText().trim())
+      || (!target && !!snapshot.supports_timezone_compare);
+    proposal.hidden = !change;
+    if (!change) return;
+    retryPreview.hidden = !lookup?.failed;
+    if (target && !isValidIanaZone(target)) {
+      setCopy(proposedClock, `After Save · ${target}`);
+      setCopy(impactText, 'Local time is unavailable in this browser.');
+      return;
+    }
+    if (!target) {
+      setCopy(proposedClock, '');
+      setCopy(impactText, lookup?.failed ? 'Could not check that timezone with the server.'
+        : lookup && lookup.zone === undefined ? 'Checking timezone…'
+        : 'Choose a city or enter a timezone ID such as Asia/Tokyo.');
+      return;
+    }
+    const at = now();
+    const row = preview(target, at).rows[0]!;
+    const kind = currentMode() === 'follows_host' ? 'Follow host' : 'Fixed';
+    const prefix = snapshot.supports_timezone_compare ? 'After Save' : 'Browser estimate';
+    setCopy(proposedClock, alreadySaved ? `Already saved as ${target}.` : `${prefix} · ${kind} · ${target}`);
+    setCopy(impactText, alreadySaved ? '' : [row.text, quietImpact(target, at)].filter(Boolean).join(' · '));
+  };
+
+  let attempt: { mode: ServerTimeZoneMode; raw: string; target: string | null } | null = null;
+  let conflict = false;
+  const accept = (next: ServerTimeZoneGetResponse, confirmed = false): void => {
+    const prior = snapshot;
+    const recovered = attempt && attempt.mode === currentMode() && attempt.raw === zoneText()
+      && next.setting?.mode === attempt.mode && attempt.target === next.resolved_zone;
+    snapshot = checkedSnapshot(next);
+    const changed = prior !== null && (prior.resolved_zone !== next.resolved_zone
+      || prior.setting.mode !== next.setting.mode || noSetting(prior) !== noSetting(next)
+      || prior.setting.zone !== next.setting.zone || prior.setting.updated_at !== next.setting.updated_at);
+    // Retire an applied alias only if the same draft is still on screen.
+    if (confirmed || recovered) {
+      draftMode = null;
+      if (next.setting.mode === 'fixed') draftZone = null;
+      cancelLookup();
+    }
+    attempt = null;
+    unconfirmedSave = false;
+    retireRestoredDraft();
+    state = 'ready';
+    opts.onClockRead?.(next, changed || confirmed);
+  };
+
+  const save = async (): Promise<void> => {
+    const mode = currentMode();
+    if (!snapshot || !mode || saving || disposed || checking || unconfirmedSave || matchesSavedSetting()) return;
+    const target = resolveTarget();
+    if (snapshot.supports_timezone_compare && !target) return;
+    const raw = zoneText();
+    const args: ServerTimeZoneSetRequest = {
+      mode, ...(mode === 'fixed' ? { zone: raw.trim() } : {}),
+      ...(snapshot.supports_timezone_compare && target ? {
+        expected: { setting: noSetting(snapshot) ? null : snapshot.setting, resolved_zone: target },
+      } : {}),
+    };
+    attempt = { mode, raw, target };
     unconfirmedSave = true;
-    // A read started before this write must not replace its confirmation or
-    // clear its error after the owner has already retried.
+    conflict = false;
     loadGeneration += 1;
-    checking = false;
     saveFocus = focusKey(doc.activeElement);
     saveSelection = selectionOf(doc.activeElement);
     saving = true;
     error = null;
     render();
     try {
-      const next = await opts.runSet({
-        mode,
-        ...(zone === undefined ? {} : { zone }),
-      });
+      const next = checkedSnapshot(await opts.runSet(args));
       if (disposed) return;
-      snapshot = checkedSnapshot(next);
-      unconfirmedSave = false;
-      draftMode = null;
-      if (mode === 'fixed') draftZone = null;
-      state = 'ready';
+      if (next.setting.mode !== mode || (args.expected && next.resolved_zone !== target)) {
+        throw new Error('The reply did not confirm the proposed timezone.');
+      }
+      accept(next, true);
     } catch (err) {
       if (disposed) return;
-      // ⚠ The server's message is surfaced VERBATIM. It is the only place that
-      // knows why a zone was refused — that a fixed offset cannot follow DST,
-      // or that `fixed` needs a zone — and paraphrasing it here would put a
-      // second, drifting copy of that reasoning in the client.
+      const { code } = classifyRpcError(err);
+      if (code === 'conflict') {
+        conflict = true;
+        cancelLookup();
+        attempt = null;
+      } else if (code === 'bad_request' || code === 'forbidden') {
+        attempt = null;
+        unconfirmedSave = false;
+      }
       error = err instanceof Error ? err.message : String(err);
     } finally {
       saving = false;
-      if (!disposed) render();
+      if (!disposed) {
+        render();
+        if (conflict) void refresh(true);
+      }
       saveFocus = null;
       saveSelection = null;
     }
   };
 
-  const renderClocks = (into: HTMLElement): void => {
-    if (!snapshot) { clocks = null; return; }
-    clocks = twoClockPreview({
-      serverZone: snapshot.resolved_zone,
-      at: now(),
-      ...(opts.clientZone === undefined ? {} : { clientZone: opts.clientZone }),
-      ...(opts.locale === undefined ? {} : { locale: opts.locale }),
-    });
-
-    for (const row of clocks.rows) {
-      const line = el('p');
-      line.setAttribute(SERVER_TZ_CLOCK_ROW_ATTR, '');
-      line.setAttribute(SERVER_TZ_CLOCK_ROLE_ATTR, row.role);
-      // ⛔ ASYMMETRIC BY CONSTRUCTION. The server row is the value; the browser
-      // row is a translation of it. Rendered as peers an owner tries to edit
-      // the local one — the two-editors failure arriving through visual weight.
-      if (row.role === 'authoritative') {
-        const strong = el('strong', `${row.label}: ${row.text}`);
-        line.appendChild(strong);
-        line.appendChild(el('span', ` · ${row.zone}`));
-      } else {
-        // ⚠ "right now", literally. The gap between two zones is not stable —
-        // they observe DST on different dates — so this is a present-tense
-        // translation and never a standing "you are N hours apart".
-        line.appendChild(el('span', `${row.label}: ${row.text} · ${row.zone} — right now`));
-      }
-      into.appendChild(line);
-    }
-
-    if (clocks.diverged) {
-      // The warning earns its place only in the diverged case, which on a
-      // `follows_host` laptop is also the signal that the mode is wrong.
-      into.appendChild(el(
-        'p',
-        'Your browser is on a different clock than the server. '
-        + 'Times are scheduled on the server clock.',
-      ));
-    }
-  };
-
-  // Reads replace only feedback. Keeping the editor connected preserves native
+  // Reads update clocks and feedback. Keeping the editor connected preserves native
   // undo history and active composition while its saved clock is checked.
   const feedbackHost = el('div');
   feedbackHost.className = 'server-timezone-feedback';
@@ -311,17 +463,13 @@ export const mountServerTimeZonePanel = (
         return;
       }
 
-      // ⛔ THE DEPLOYMENT QUESTION LEADS, because it is the one the owner can
-      // answer and the machine cannot. Asking for a zone first would invite them
-      // to set one on a laptop, where the right answer is to follow the host.
-      opts.host.appendChild(el('p', 'Does this server travel with you?'));
-
-      for (const [value, label, hint] of [
-        ['follows_host', 'Yes — it runs on a machine I carry',
-          'Uses this machine’s clock, so it moves with you.'],
-        ['fixed', 'No — it stays in one place',
-          'Uses the timezone you set, wherever you are.'],
-      ] as ReadonlyArray<readonly [ServerTimeZoneMode, string, string]>) {
+      opts.host.appendChild(clockHost);
+      const choices = el('fieldset');
+      choices.appendChild(el('legend', 'Does this server travel with you?'));
+      for (const [value, label] of [
+        ['follows_host', 'Yes — it runs on a machine I carry'],
+        ['fixed', 'No — it stays in one place'],
+      ] as const) {
         const wrap = el('label');
         const input = doc.createElement('input');
         input.type = 'radio';
@@ -333,28 +481,23 @@ export const mountServerTimeZonePanel = (
         controls.set(value, input);
         input.addEventListener('change', () => {
           if (saving || disposed) return;
-          // ⚠ `follows_host` saves immediately — there is nothing more to ask.
-          // `fixed` only sets the DRAFT, because it needs a zone and saving now
-          // would either fail or silently keep a stale one.
-          if (value === 'follows_host') { void save('follows_host'); return; }
-          draftMode = 'fixed';
+          draftMode = value;
           retireRestoredDraft();
           render();
-          // Choosing a fixed clock explicitly opens its required argument.
-          opts.host.querySelector?.<HTMLInputElement>(`[${SERVER_TZ_ZONE_INPUT_ATTR}]`)?.focus?.({ preventScroll: true });
+          if (value === 'fixed') editorControls.get('zone')?.focus?.({ preventScroll: true });
         });
         wrap.appendChild(input);
-        const copy = el('span');
-        copy.className = 'server-timezone-mode-copy';
-        const name = el('span', label);
-        name.className = 'server-timezone-mode-name';
-        copy.appendChild(name);
-        const help = el('span', ` ${hint}`);
-        help.className = 'server-timezone-mode-hint';
-        copy.appendChild(help);
-        wrap.appendChild(copy);
-        opts.host.appendChild(wrap);
+        wrap.appendChild(el('span', label));
+        choices.appendChild(wrap);
       }
+      opts.host.appendChild(choices);
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.innerHTML = renderActionLabel('save', saving ? 'Saving…' : 'Save');
+      btn.setAttribute(SERVER_TZ_SAVE_ATTR, '');
+      controls.set('save', btn);
+      const submit = (): void => { if (!btn.disabled) void save(); };
+      btn.addEventListener('click', submit);
 
       if (mode === 'fixed') {
         const field = el('div');
@@ -374,46 +517,25 @@ export const mountServerTimeZonePanel = (
           draftZone = input.value;
           draftMode = 'fixed';
           retireRestoredDraft();
+          updateDraft();
         });
         controls.set('zone', input);
         label.appendChild(input);
         field.appendChild(label);
 
-        const btn = doc.createElement('button');
-        btn.type = 'button';
-        btn.innerHTML = renderActionLabel('save', saving ? 'Saving…' : 'Save');
-        btn.disabled = saving;
-        btn.setAttribute(SERVER_TZ_SAVE_ATTR, '');
-        controls.set('save', btn);
-        const submit = (): void => {
-          if (saving || disposed) return;
-          // Keep the exact draft on screen; trim only the frozen RPC argument.
-          draftZone = input.value;
-          draftMode = 'fixed';
-          void save('fixed', draftZone.trim());
-        };
-        btn.addEventListener('click', submit);
         input.addEventListener('keydown', event => {
-          if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submit(); }
+          if (event.key === 'Enter' && !event.isComposing && !event.repeat) { event.preventDefault(); submit(); }
         });
-        field.appendChild(btn);
         opts.host.appendChild(field);
         zonePicker = mountTimezonePicker({ document: doc, host: label, input, label: 'Server timezone', now, locale: opts.locale,
           retained: [snapshot?.setting.zone, snapshot?.host_zone, snapshot?.resolved_zone].filter((value): value is string => typeof value === 'string') });
-        // ⚠ Names the id form rather than a friendly label. "Pacific Time" maps
-        // to three different IANA zones, so a common name cannot round-trip to
-        // the one value being set — and the id is what the owner will see echoed
-        // back, including when an abbreviation resolved to somewhere they did not
-        // expect.
-        const help = el(
-          'p',
-          'Search by city or timezone ID, or enter an ID like Europe/London or Asia/Tokyo. '
-          + 'Daylight saving is handled for you.',
-        );
+        const help = el('p', 'Search by city or timezone ID. Daylight saving is automatic.');
         help.className = 'server-timezone-help';
-        opts.host.appendChild(help);
+        field.appendChild(help);
       }
 
+      opts.host.appendChild(proposal);
+      opts.host.appendChild(btn);
       editorControls = new Map(controls);
       renderedMode = mode;
       opts.host.appendChild(feedbackHost);
@@ -424,6 +546,28 @@ export const mountServerTimeZonePanel = (
     }
     feedbackHost.innerHTML = '';
 
+    if (snapshot && !snapshot.supports_timezone_compare) {
+      feedbackHost.appendChild(el('p', 'Older server. Save can overwrite changes from another tab. Check the saved zone after saving.'));
+    }
+    if (conflict && !unconfirmedSave && !matchesSavedSetting()) {
+      const note = el('p', `The server clock changed. The saved clock is now ${snapshot?.resolved_zone}. Review your draft before saving again.`);
+      note.setAttribute('role', 'alert');
+      feedbackHost.appendChild(note);
+      const discard = doc.createElement('button');
+      discard.type = 'button';
+      discard.textContent = 'Use saved timezone';
+      discard.addEventListener('click', () => {
+        if (disposed || saving || checking || unconfirmedSave) return;
+        draftMode = null;
+        draftZone = null;
+        conflict = false;
+        error = null;
+        render();
+        (editorControls.get('zone') ?? editorControls.get('follows_host'))?.focus?.();
+        zonePicker?.close();
+      });
+      feedbackHost.appendChild(discard);
+    }
     if (error !== null) {
       const p = el('p', error);
       p.setAttribute(SERVER_TZ_ERROR_ATTR, '');
@@ -431,7 +575,9 @@ export const mountServerTimeZonePanel = (
       feedbackHost.appendChild(p);
     }
     if (unconfirmedSave && !saving) {
-      feedbackHost.appendChild(el('p', 'The save could not be confirmed. Check the saved timezone before trying again.'));
+      if (!checking) feedbackHost.appendChild(el('p', conflict
+        ? 'The server clock changed. Check the saved timezone before trying again.'
+        : 'The save could not be confirmed. Check the saved timezone before trying again.'));
       const check = doc.createElement('button');
       check.type = 'button';
       check.innerHTML = renderActionLabel('refresh', 'Check saved timezone');
@@ -461,30 +607,16 @@ export const mountServerTimeZonePanel = (
 
     if (snapshot) {
       zonePicker?.retain([snapshot.setting.zone, snapshot.host_zone, snapshot.resolved_zone].filter((value): value is string => typeof value === 'string'));
-      const clockHost = el('div');
-      renderClocks(clockHost);
-      feedbackHost.appendChild(clockHost);
-
-      // ⛔ THE ROUND-TRIP IS THE POINT WHEN AN ABBREVIATION WAS TYPED. `EST`
-      // resolves to `America/Panama`, which never observes DST — no validator
-      // can know a New Yorker meant New York, so showing what was actually
-      // stored is the only thing that can catch it.
-      if (snapshot.setting.mode === 'fixed' && snapshot.setting.zone) {
-        feedbackHost.appendChild(el('p', `Saved as ${snapshot.setting.zone}.`));
-      }
-      if (snapshot.setting.mode === 'follows_host') {
-        feedbackHost.appendChild(el(
-          'p',
-          `Following this machine — currently ${snapshot.host_zone}.`,
-        ));
-      }
+      renderClocks();
+      updateDraft();
     }
     // Save and recovery statuses carry focus until their action finishes.
     // Preserve a live editor and outside focus when a read settles.
     const recovering = held === 'loading' || held === 'retry';
     const editor: FocusKey = mode === 'fixed' ? 'zone' : 'follows_host';
     const afterCheck = (key: FocusKey | null): FocusKey | null =>
-      key === 'check' || key === 'checking' ? unconfirmedSave ? 'check' : editor : key;
+      key === 'save' && (controls.get('save') as HTMLButtonElement)?.disabled ? unconfirmedSave ? 'check' : editor
+      : key === 'check' || key === 'checking' ? unconfirmedSave ? 'check' : editor : key;
     const wanted = recovering ? editor
       : saving && held !== null ? 'saving'
       : checking && (held === 'check' || held === 'checking') ? 'checking'
@@ -493,6 +625,7 @@ export const mountServerTimeZonePanel = (
       if (recovering) focusReadRecovery(controls.get(wanted));
       else if (doc.activeElement !== controls.get(wanted)) controls.get(wanted)?.focus?.({ preventScroll: true });
     }
+    if (wanted === 'zone' && held !== 'zone') zonePicker?.close();
     const zone = controls.get('zone') as HTMLInputElement | undefined;
     if (selection && zone && (zone.selectionStart !== selection.start || zone.selectionEnd !== selection.end
       || zone.selectionDirection !== selection.direction)) {
@@ -522,10 +655,7 @@ export const mountServerTimeZonePanel = (
       try {
         const next = await opts.runGet();
         if (disposed || generation !== loadGeneration) return;
-        snapshot = checkedSnapshot(next);
-        unconfirmedSave = false;
-        retireRestoredDraft();
-        state = 'ready';
+        accept(next);
         error = null;
       } catch (err) {
         if (disposed || generation !== loadGeneration) return;
@@ -545,6 +675,13 @@ export const mountServerTimeZonePanel = (
 
   render();
   void refresh();
+  // Settings can stay open across a quiet-hours boundary. Only update the
+  // visible clock and proposal, without resetting the editable controls.
+  const ticker = doc.defaultView?.setInterval?.(() => {
+    if (disposed || !snapshot || !opts.host.getClientRects?.().length) return;
+    renderClocks();
+    updateDraft();
+  }, 30_000);
 
   return {
     getState: () => state,
@@ -552,74 +689,24 @@ export const mountServerTimeZonePanel = (
     getMode: () => currentMode(),
     getError: () => error,
     isSaving: () => !disposed && saving,
-    hasUnsavedChanges: () => !disposed && (unconfirmedSave || (snapshot !== null && !matchesSavedSetting())),
+    hasUnsavedChanges: () => !disposed && (unconfirmedSave || (snapshot !== null && !matchesSavedSetting()
+      && !(currentMode() === 'fixed' && snapshot.setting.mode === 'fixed' && lookup?.zone
+        && lookup.zone === snapshot.setting.zone && lookup.raw === zoneText().trim()))),
     refresh,
-    dispose: () => { zonePicker?.dispose(); zonePicker = undefined; disposed = true; checking = false; loadGeneration += 1; initialRead = null; },
+    refreshPreview: updateDraft,
+    followsHost: () => snapshot?.setting.mode === 'follows_host',
+    dispose: () => {
+      if (ticker !== undefined) doc.defaultView?.clearInterval?.(ticker);
+      cancelLookup();
+      zonePicker?.dispose();
+      zonePicker = undefined;
+      disposed = true;
+      checking = false;
+      loadGeneration += 1;
+      initialRead = null;
+    },
   };
 };
 
-/** ⚠ Same omission as the two panels in Approval & notifications. Here the cost
- *  is sharpest: this panel exists so the owner can SEE what the zone they picked
- *  actually means, and an unstyled two-clock preview is two identical-looking
- *  sentences — the comparison the panel is for. */
-export const SERVER_TIMEZONE_PANEL_STYLES = `
-${TIMEZONE_PICKER_STYLES}
-[${SERVER_TZ_PANEL_ATTR}] :is([${SERVER_TZ_SAVE_ATTR}], [${SERVER_TZ_RETRY_ATTR}], [${SERVER_TZ_CHECK_ATTR}]) { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
-[${SERVER_TZ_PANEL_ATTR}] button > svg { flex-shrink:0; }
-[${SERVER_TZ_PANEL_ATTR}] {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--fg);
-  font-size: 13px;
-}
-[${SERVER_TZ_PANEL_ATTR}] .server-timezone-feedback {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-[${SERVER_TZ_PANEL_ATTR}] h3 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-[${SERVER_TZ_PANEL_ATTR}] p {
-  margin: 0;
-}
-[${SERVER_TZ_PANEL_ATTR}] label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-[${SERVER_TZ_PANEL_ATTR}] [${SERVER_TZ_CLOCK_ROW_ATTR}] {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  font-size: 12px;
-}
-[${SERVER_TZ_PANEL_ATTR}] [${SERVER_TZ_CLOCK_ROLE_ATTR}]:not([${SERVER_TZ_CLOCK_ROLE_ATTR}="authoritative"]) {
-  color: var(--fg-muted);
-}
-[${SERVER_TZ_PANEL_ATTR}] input[type="text"] {
-  font: inherit;
-  min-width: 16em;
-  padding: 3px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--fg);
-}
-[${SERVER_TZ_PANEL_ATTR}] input:disabled,
-[${SERVER_TZ_PANEL_ATTR}] button:disabled {
-  opacity: 0.55;
-}
-[${SERVER_TZ_PANEL_ATTR}] [${SERVER_TZ_ERROR_ATTR}] {
-  padding: 6px 8px;
-  background: var(--danger-bg);
-  color: var(--danger);
-  border-radius: 4px;
-  font-size: 12px;
-}
-` + '\n' + TIMEZONE_WORKSPACE_STYLES;
+export const SERVER_TIMEZONE_PANEL_STYLES = `${TIMEZONE_PICKER_STYLES}
+${TIMEZONE_WORKSPACE_STYLES}`;

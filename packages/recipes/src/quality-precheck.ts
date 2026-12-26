@@ -17,6 +17,8 @@
  *    'critical' — runtime-breaking, will be auto-rejected
  */
 
+import { refsInJson } from '@recued/contracts';
+
 import { outputVariableBindings } from './output-variable-bindings.js';
 import { declaresPiiHandling, NO_PII_DECLARATION_DETAIL } from './pii-declaration.js';
 import { aiStepDispatch } from './step-dispatch.js';
@@ -100,7 +102,9 @@ export const qualityPrecheck = (recipe: R): QualityFinding[] => {
   }
 
   // ── Orphan prefetch ──
-  const downstreamJson = JSON.stringify(steps) + JSON.stringify(recipe.output ?? {});
+  // `metadata.currency` reads the step that finds the currency of the recipe's amounts.
+  const resultJson = JSON.stringify(recipe.output ?? {}) + JSON.stringify(meta.currency ?? '');
+  const downstreamJson = JSON.stringify(steps) + resultJson;
   for (const pid of prefetchIds) {
     if (!downstreamJson.includes(`step.${pid}`)) {
       find('info', 'orphan_prefetch', `prefetch '${pid}' output is never referenced by any step or output`);
@@ -111,7 +115,7 @@ export const qualityPrecheck = (recipe: R): QualityFinding[] => {
   for (let i = 0; i < steps.length; i++) {
     const sid = str(steps[i].id);
     if (!sid || steps[i].guard !== undefined) continue;
-    const remaining = JSON.stringify(steps.slice(i + 1)) + JSON.stringify(recipe.output ?? {});
+    const remaining = JSON.stringify(steps.slice(i + 1)) + resultJson;
     if (!remaining.includes(`step.${sid}`)) {
       find('info', 'orphan_step', `step '${sid}' output is not referenced downstream or in output`);
     }
@@ -119,7 +123,7 @@ export const qualityPrecheck = (recipe: R): QualityFinding[] => {
 
   // ── Vault leak ──
   for (const step of steps) {
-    if (JSON.stringify(step).includes('{{vault.') && !step.ingredient) {
+    if (refsInJson(JSON.stringify(step)).some(({ ns }) => ns === 'vault') && !step.ingredient) {
       find('critical', 'vault_leak', `step '${str(step.id)}' references vault namespace — only ingredients should`);
     }
   }
@@ -174,23 +178,24 @@ export const qualityPrecheck = (recipe: R): QualityFinding[] => {
   // rule — fail closed), so a recipe carrying one is runtime-breaking.
   for (const step of steps) {
     if (step.transform !== 'pii-protect') continue;
-    const tags = step.fields;
-    if (tags === undefined || tags === null) continue; // absent/null → valid no-op (nothing to alias)
-    // qualityPrecheck runs standalone (no structural-schema layer behind it, unlike
-    // validate/quality.ts), so it owns the shape check too: a present-but-non-array
-    // `fields` is exactly what pii-protect throws on at run time.
-    if (!Array.isArray(tags)) {
-      find('critical', 'pii_protect_bad_field_tag',
-        `step '${str(step.id)}' pii-protect 'fields' must be an array of { path, kind } tags — pii-protect rejects this at run time`);
-      continue;
-    }
-    tags.forEach((tag, j) => {
-      const problem = piiFieldTagProblem(tag);
-      if (problem) {
+    for (const [at, tags] of [['fields', step.fields], ['known.fields', (step.known as { fields?: unknown } | null | undefined)?.fields]] as const) {
+      if (tags === undefined || tags === null) continue; // absent/null → valid no-op (nothing to alias)
+      // qualityPrecheck runs standalone (no structural-schema layer behind it, unlike
+      // validate/quality.ts), so it owns the shape check too: a present-but-non-array
+      // `fields` is exactly what pii-protect throws on at run time.
+      if (!Array.isArray(tags)) {
         find('critical', 'pii_protect_bad_field_tag',
-          `step '${str(step.id)}' pii-protect field tag #${j} ${problem} — that field would NOT be aliased and its real value would reach the LLM; pii-protect rejects this at run time, so fix or remove the tag`);
+          `step '${str(step.id)}' pii-protect '${at}' must be an array of { path, kind } tags — pii-protect rejects this at run time`);
+        continue;
       }
-    });
+      tags.forEach((tag, j) => {
+        const problem = piiFieldTagProblem(tag);
+        if (problem) {
+          find('critical', 'pii_protect_bad_field_tag',
+            `step '${str(step.id)}' pii-protect ${at === 'fields' ? 'field' : at} tag #${j} ${problem} — that field would NOT be aliased and its real value would reach the LLM; pii-protect rejects this at run time, so fix or remove the tag`);
+        }
+      });
+    }
   }
 
   // ── Division guard ──

@@ -119,7 +119,8 @@ test('interacting elsewhere retires a bookmarked panel’s pending focus', async
   await open(page, '#settings/notifications/find/agenda', 'yours.agenda');
   await finder(page).fill('quiet hours');
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.agenda') ?? 0)).toBeGreaterThan(0);
-  await expect(page.locator('[data-situation-agenda]')).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Agenda', exact: true })).toHaveAttribute('aria-selected', 'false');
+  await expect(page.locator('[data-situation-agenda]')).toBeHidden();
   await expect(finder(page)).toBeFocused();
   await expect(finder(page)).toHaveValue('quiet hours');
   await expect(panel(page, 'agenda')).toHaveCount(0);

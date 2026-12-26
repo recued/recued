@@ -147,7 +147,7 @@ const newHarness = (
   options: {
     failBlobPut?: boolean;
     blobPutGate?: { started(): void; wait: Promise<void> };
-    onEventUpserted?: (payload: ProviderEventPayload, prev?: CanonicalEvent | null) => void;
+    onEventUpserted?: (payload: ProviderEventPayload, prev?: CanonicalEvent | null, ctx?: { relisted?: true }) => void;
   } = {},
 ): Harness => {
   const dir = mkdtempSync(join(tmpdir(), 'cal-collection-'));
@@ -425,6 +425,25 @@ describe('CalendarCollection — a CalDAV resource\'s rows (2026-10-07)', () => 
     }
   });
 
+  it('a corrected date starts no automation where it was or where it is, and its people are not counted again', async () => {
+    const counted: string[] = [];
+    h = newHarness({}, { onEventUpserted: (payload, _prev, ctx) => { if (!ctx?.relisted) counted.push(payload.event.source_id); } });
+    h.control.initialEvents = [row('cal-1:u-1')];
+    await h.collection.sync.start();
+    const move = async (from: string, to: string, correction?: true) => {
+      h.events.length = 0;
+      await h.control.pushSyncEvent({ kind: 'updated', source_id: to,
+        payload: { ...row(to, { start_at: T0 + 3_600_000, end_at: T0 + 5_400_000 }), ...(correction ? { correction } : {}) } });
+      await h.control.pushSyncEvent({ kind: 'series', source_id: 'cal-1:u-1', series: { calendar_id: 'cal-1', ical_uid: 'u-1',
+        window: { start: T0 - WEEK, end: T0 + WEEK }, keep: [to], ...(correction ? { correction } : {}) } });
+      expect(h.collection.table.get(from)).toBeNull();
+      return h.events.map((e) => [e.event_kind, e.in_drain]);
+    };
+    expect(await move('cal-1:u-1', 'cal-1:u-1:2', true)).toEqual([['created', true], ['deleted', true]]);
+    expect(await move('cal-1:u-1:2', 'cal-1:u-1:3')).toEqual([['created', undefined], ['deleted', undefined]]);
+    expect(counted).toEqual(['cal-1:u-1', 'cal-1:u-1:3']);
+  });
+
   it('a correction rewrites the row and wakes no update; a change of the same rows does', async () => {
     h = newHarness();
     h.control.initialEvents = [row('cal-1:u-1')];
@@ -483,6 +502,38 @@ describe('CalendarCollection — a CalDAV resource\'s rows (2026-10-07)', () => 
     // Set by the owner there: its own time of change moves with it.
     await h.control.pushSyncEvent({ kind: 'updated', source_id: 'cal-1:p-1',
       payload: row('cal-1:p-1', { marked_private: true, updated_at: baseEvent().updated_at + 60_000 }) });
+    expect(h.events.map((e) => e.event_kind)).toEqual(['updated']);
+  });
+
+  it('2026-12-24: "no alert" read for the first time wakes no update on the next start; an alert set or taken away there does', async () => {
+    h = newHarness();
+    const later = { updated_at: baseEvent().updated_at + 60_000 };
+    h.control.initialEvents = [row('cal-1:a-1')];
+    await h.collection.sync.start();
+    await h.collection.sync.stop();
+    h.events.length = 0;
+    h.control.initialEvents = [row('cal-1:a-1', { reminders: [] })];
+    await h.collection.sync.start();
+    expect(h.collection.table.get('cal-1:a-1')?.event.reminders).toEqual([]);
+    expect(h.events).toEqual([]);
+    await h.control.pushSyncEvent({ kind: 'updated', source_id: 'cal-1:a-1', payload: row('cal-1:a-1', { ...later, reminders: [{ method: 'popup', minutes: 10 }] }) });
+    await h.control.pushSyncEvent({ kind: 'updated', source_id: 'cal-1:a-1', payload: row('cal-1:a-1', { updated_at: later.updated_at + 1, reminders: [] }) });
+    expect(h.events.map((e) => e.event_kind)).toEqual(['updated', 'updated']);
+  });
+
+  it('D-421: notes read differently since an update wake no update on the next start; notes somebody changed do', async () => {
+    h = newHarness();
+    const notes = (description: string, etag: string) => ({ ...row('cal-1:n-1', { description }), etag });
+    h.control.initialEvents = [notes('p {margin:0} Agenda Join', 'W/"1"')];
+    await h.collection.sync.start();
+    await h.collection.sync.stop();
+    h.events.length = 0;
+    // The same version of the event, as Outlook shows it.
+    h.control.initialEvents = [notes('Agenda\n\nJoin <https://teams.example.com/join>', 'W/"1"')];
+    await h.collection.sync.start();
+    expect(h.collection.table.get('cal-1:n-1')?.event.description).toBe('Agenda\n\nJoin <https://teams.example.com/join>');
+    expect(h.events).toEqual([]);
+    await h.control.pushSyncEvent({ kind: 'updated', source_id: 'cal-1:n-1', payload: notes('Agenda: budget', 'W/"2"') });
     expect(h.events.map((e) => e.event_kind)).toEqual(['updated']);
   });
 });

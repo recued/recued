@@ -78,6 +78,19 @@ export const toolCallArgsFromRow = (
   }
 };
 
+/** The inverse of `renderToolRow`'s RESULT half: the object of a `<tool_name>: <result>` row, which holds it as JSON. Undefined
+ *  for any other row (a call's own, a bare name) and for a result that is no object. */
+export const toolResultFromRow = (content: string): Record<string, unknown> | undefined => {
+  const tool_name = toolNameFromRow(content);
+  if (tool_name === undefined || !content.startsWith(`${tool_name}: `)) return undefined;
+  try {
+    const result: unknown = JSON.parse(content.slice(tool_name.length + 2));
+    return result !== null && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Is this row's tool a READ, and therefore its stored result a snapshot?
  *
  *  ⛔⛔ READS THE SHIPPED TABLE, NEVER A COPY. The bench arm that proved this

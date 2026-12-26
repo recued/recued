@@ -208,7 +208,6 @@ export const RECEPTION_SECTION_NAV_STYLES = `
 .customer-work-tabs{display:flex;gap:6px;overflow-x:auto;max-width:100%;padding:4px 0 12px;margin-bottom:16px}
 .customer-work-tabs a{flex:0 0 auto;white-space:nowrap;padding:9px 12px;color:var(--fg-muted);text-decoration:none;border-radius:8px;font-size:14px}
 .customer-work-tabs a[aria-current=page]{color:var(--accent);background:var(--accent-weak);font-weight:650}
-[data-customer-followup-group]{padding:14px;border:1px solid var(--border);border-radius:10px}[data-customer-followup-group]>summary{font-weight:650;cursor:pointer}
 [data-customer-work]{display:grid;gap:16px;min-width:0}[data-customer-work]>[hidden]{display:none!important}
 /* The route host already owns the outer padding; the endpoints-spine + abuse-section
    reception-page block would otherwise double it. Neutralize the inner

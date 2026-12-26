@@ -156,7 +156,10 @@ export const handleContactAddEmail = async (
   }
   let promoted: ContactRecord;
   try {
-    promoted = deps.store.promoteMentionOnlyToVerified({ contact_id: contactId, email }, deps.now?.());
+    promoted = deps.store.promoteMentionOnlyToVerified({ contact_id: contactId, email }, deps.now?.(), {
+      ...(deps.origin_actor !== undefined ? { origin_actor: deps.origin_actor } : {}),
+      ...(deps.origin_surface !== undefined ? { origin_surface: deps.origin_surface } : {}),
+    });
   } catch (err) {
     if (!(err instanceof Error) || !err.message.startsWith('promote_email_already_attached')) throw err;
     throw addressTaken(deps, email);

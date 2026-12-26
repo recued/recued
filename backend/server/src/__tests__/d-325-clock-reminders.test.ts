@@ -12,6 +12,7 @@ import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { createAssetOccurrenceService } from '../situations/asset-occurrence-service.js';
 import { createAssetReminderService, type AssetReminderService } from '../situations/asset-reminder-service.js';
+import { STARTER_ASSET_CLASSES } from '../situations/asset-classes.js';
 import { createAssetOccurrenceStore } from '../storage/asset-occurrence-store.js';
 import { createOccurrenceReminderStore } from '../storage/occurrence-reminder-store.js';
 import { createReminderStore } from '../storage/reminder-store.js';
@@ -89,6 +90,32 @@ describe('D-325 actual clock reminder caller', () => {
     expect(JSON.stringify(secret.message)).not.toContain('Passport');
     expect(plain.message.title).toBe('Boiler');
   });
+  it('names the last time once when the date is called "last ..." itself', async () => {
+    const f = fixture(); const asset = f.put({ name: 'Smoke alarm', dates: { last_tested_on: '2025-10-17' },
+      rules: [rule({ when: { kind: 'interval', field: 'last_tested_on', every: { amount: 12, unit: 'months' } } })] });
+    const b = f.boot(); await b.service.tick();
+    expect((await b.block.getAsk(f.currentAsk(asset)))!.message.text).toContain('Smoke alarm. Last tested on: ');
+  });
+  it('says a date that is the due day itself once, and one the deadline is counted from beside it', async () => {
+    const f = fixture(); const said = async (asset: Asset) => (await b.block.getAsk(f.currentAsk(asset)))!.message.text;
+    const once = f.put({ name: 'Car insurance', dates: { expires_on: '2026-10-17' }, rules: [rule({ when: { kind: 'expiry', field: 'expires_on' } })] });
+    const ahead = f.put({ name: 'Parking permit', dates: { expires_on: '2026-10-31' }, rules: [rule({ when: { kind: 'expiry', field: 'expires_on', offset: { amount: 2, unit: 'weeks' } } })] });
+    const b = f.boot(); await b.service.tick();
+    expect(await said(once)).toMatch(/^Renew · Car insurance\. Due Sat 17 Oct\. /u);
+    expect(await said(ahead)).toMatch(/^Renew · Parking permit\. Expires on: Sat 31 Oct\. Due Sat 17 Oct\. /u);
+  });
+  it('reminds of a smoke alarm a month after its last test, on that day and not before', async () => {
+    const f = fixture(); const alarm = STARTER_ASSET_CLASSES.find(type => type.id === 'smoke_alarm')!;
+    const asset = f.put({ name: 'Hall smoke alarm', class_id: 'smoke_alarm', ...structuredClone(alarm.fields), dates: { last_tested_on: '2026-10-16' },
+      rules: structuredClone(alarm.rules) });
+    const b = f.boot();
+    // The fixture's day is 2026-10-17, the day after its test.
+    for (const day of ['2026-10-17T12:00:00Z', '2026-11-15T12:00:00Z']) { f.advance(day); await b.service.tick(); }
+    expect(f.sends.filter(send => JSON.stringify(send).includes('Hall smoke alarm'))).toEqual([]);
+    f.advance('2026-11-16T12:00:00Z'); await b.service.tick();
+    const ask = (await b.block.getAsk(f.currentAsk(asset)))!;
+    expect(`${ask.message.title} ${ask.message.text}`).toContain('Hall smoke alarm');
+  });
   it('offers no Done, and takes an answer on a household service only from the owner (§15.7, 2026-10-24)', async () => {
     const f = fixture(true); const asset = f.put({ name: 'Shared boiler', audience: 'household', dates: { serviced_on: '2025-10-17' },
       rules: [rule({ when: { kind: 'interval', field: 'serviced_on', every: { amount: 12, unit: 'months' } } })] });
@@ -97,6 +124,7 @@ describe('D-325 actual clock reminder caller', () => {
     const ask = (await b.block.getAsk(ask_id))!;
     expect(ask.options.map(option => option.id)).toEqual(['later', 'not_needed', 'stop_requested']);
     expect(ask.message.text).toMatch(/ Mark it done in Recued\.$/u);
+    expect(ask.message.text).toBe('Renew · Shared boiler. Last serviced on: 17 Oct 2025. Due Sat 17 Oct. Mark it done in Recued.');
     // ⛔ The household group only receives: an answer it was offered answers nothing from it.
     await b.block.submitAnswer({ ask_id, option: 'not_needed', via: 'telegram', origin: {
       connection_name: 'family', connection_enrolled_at: 200, recipient: '-100123', sender: '1002' } });
@@ -215,7 +243,7 @@ describe('D-325 actual clock reminder caller', () => {
     let b = f.boot(); await b.service.tick();
     expect(f.sends.map(send => `${send.destination.id}:${send.asks.length}`).sort()).toEqual(['household:1', 'owner:1', 'owner:2']);
     const first = f.currentAsk(passport); const second = f.currentAsk(licence);
-    expect(first).not.toBe(second); expect((await b.block.getAsk(first))!.message.text).toContain('Due 2026-11-17');
+    expect(first).not.toBe(second); expect((await b.block.getAsk(first))!.message.text).toContain('Due Tue 17 Nov.');
     await b.service.stop(); b = f.boot(); await b.block.recoverPendingAsks(); await b.service.tick();
     expect(f.sends).toHaveLength(3); expect(f.currentAsk(passport)).toBe(first);
     await b.block.submitAnswer({ ask_id: second, option: 'not_needed', via: 'ui' }); await b.service.tick();
@@ -306,7 +334,7 @@ describe('D-325 actual clock reminder caller', () => {
     expect(f.sends).toHaveLength(1);
     f.advance('2026-10-18T12:00Z'); await b.service.tick();
     expect(f.sends).toHaveLength(2);
-    expect(JSON.stringify(f.sends.at(-1))).toContain('2026-11-18');
+    expect(JSON.stringify(f.sends.at(-1))).toContain('Due Wed 18 Nov.');
   });
   it('spends the points a Later slept through, so the on-day reminder is not sent again after it', async () => {
     const f = fixture(); const asset = f.put({ name: 'Passport', dates: { expires_on: '2026-11-17' }, rules: [rule()] });

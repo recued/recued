@@ -121,6 +121,29 @@ describe('to_summary', () => {
   });
 });
 
+describe('an amount says which currency it is in', () => {
+  const table = (columns: unknown[], currency?: string | null) =>
+    (to_table({ array: [], columns }, ctx({ currency })) as { columns: unknown[] }).columns;
+  const card = (fields: unknown[], currency?: string | null) => (to_summary({ fields }, ctx({ currency })) as { fields: unknown[] }).fields;
+
+  it('a money column and a money field take the recipe\'s; anything else is left as it is', () => {
+    const name = { field: 'name', label: 'Name' }, amount = { field: 'amount', label: 'Amount', format: 'currency' };
+    expect(table([name, amount], 'EUR')).toEqual([name, { ...amount, currency: 'EUR' }]);
+    expect(table([amount], null)).toEqual([{ ...amount, currency: null }]);
+    expect(table([amount], undefined)).toEqual([amount]);
+    const total = { label: 'Total', value: 12, format: 'currency' }, deals = { label: 'Deals', value: 3 };
+    expect(card([total, deals], 'EUR')).toEqual([{ ...total, currency: 'EUR' }, deals]);
+    expect(card([total], undefined)).toEqual([total]);
+  });
+
+  it('⛔ one that names its own keeps it, and one whose own could not be read is not known', () => {
+    const amount = { field: 'amount', label: 'Amount', format: 'currency' };
+    expect(table([{ ...amount, currency: 'USD' }, { ...amount, currency: undefined }], 'EUR'))
+      .toEqual([{ ...amount, currency: 'USD' }, { ...amount, currency: null }]);
+    expect(card([null, 'text'], 'EUR')).toEqual([null, 'text']);
+  });
+});
+
 describe('to_csv', () => {
   it('derives columns from row keys (first-seen order) with a header', () => {
     const rows = [{ name: 'Ada', age: 36 }, { name: 'Linus', age: 54 }];

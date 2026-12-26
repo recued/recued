@@ -4,7 +4,7 @@
   "publisher": "recued-core",
   "name": "Reception — Drop",
   "description": "Use Reception — Drop in Recued. It includes 1 built-in action. Actions that change data use Recued's approval controls.",
-  "version": 1,
+  "version": 2,
   "pre_install": true,
   "recipes": [],
   "requires": [
@@ -74,7 +74,7 @@
                 "affects_target": true
               }
             ],
-            "description": "Materialize a reviewed file-drop into a task in the local warehouse with the uploaded file attached (the review-then-approve projection — the file was ingested into data.file.received at submit; on approve the task is written and the file is linked via data.link role:'attachment', D-172). Approval-required: the Gateway gate holds it pending so the user reviews + edits the title / details before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call (D-173 I-2 / P1-dispatch).",
+            "description": "Materialize a reviewed file-drop into a task in the local warehouse with the uploaded file attached (the review-then-approve projection — the file was ingested into data.file.received at submit; on approve the task is written and the file is linked via data.link role:'attachment'). Approval-required: the Gateway gate holds it pending so the user reviews + edits the title / details before it runs. The `https://reception.local` base url (surfaces_seed) is a LOCAL-DISPATCH sentinel, not a reachable endpoint — on approve-resume the ingredient executor routes this op to the in-process `reception-materialize` kernel ingredient (runReceptionProjection), so the materialize never makes an HTTP call.",
             "bind": {
               "kind": "rest",
               "method": "POST",

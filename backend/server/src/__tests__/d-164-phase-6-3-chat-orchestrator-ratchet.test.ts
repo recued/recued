@@ -775,6 +775,51 @@ describe('D-164 P6.3 tool-loop prompt threading', () => {
   });
 });
 
+// D-167 (2026-12-24) — a filmed answer in Telegram read "pii.Person1 — £850.00": the model had read the tenant's name as it
+// is, and made the code up. Every code it was given is the real value again by the time its reply is read.
+describe('D-167 — a code nothing in the request gave the model', () => {
+  const told = 'Your last reply has a privacy alias that nothing in this request gave you.';
+  const ask = async (steps: ReadonlyArray<AiStep>, message = 'Grace has paid her rent.') => {
+    const calls: CapturedAiCall[] = [], ran: unknown[] = [];
+    const { orchestrator, sessionId } = setup({
+      sessionId: `made-up-${String(harnessCounter)}`, catalog: [mkTool('mail.send', 1)], executeAiCall: mkExecuteAiCall(steps, calls),
+      dispatchImpl: async (_name, args) => { ran.push(args); return { ok: true, result: { name: 'Grace Miller' } }; },
+    });
+    await orchestrator.runTurn({ session_id: sessionId, message, picker_state: { current: 'self' } });
+    return { calls, ran, answer: (await finalAssistant(sessionId))?.content };
+  };
+
+  it('is asked for once more, and the owner reads the name', async () => {
+    const { calls, answer } = await ask([{ body: aiOutput('- pii.Person1 — £850.00') }, { body: aiOutput('- Grace Miller — £850.00') }]);
+    expect(answer).toBe('- Grace Miller — £850.00');
+    expect(calls).toHaveLength(2);
+    const feedback = String(promptBody(calls[1]!).output_feedback);
+    expect(feedback).toContain(told); expect(feedback).not.toMatch(/pii\.\w/u);
+    expect(promptBody(calls[0]!)).not.toHaveProperty('output_feedback');
+  });
+
+  it('is left out of an answer that has it twice, and is asked for once in a turn', async () => {
+    const { calls, answer } = await ask([
+      { body: aiOutput('Let me send it.', [toolCall('mail.send', { body: 'Hello' })]) },
+      { body: aiOutput('Sent to pii.Person1, m3@d1.invalid.') }, { body: aiOutput('Sent to pii.Person1, m3@d1.invalid.') }]);
+    expect(answer).toBe('Sent to (left out), (left out).'); expect(calls).toHaveLength(3);
+  });
+
+  it('never reaches a call: an email is written again before it is sent', async () => {
+    const { calls, ran, answer } = await ask([
+      { body: aiOutput('', [toolCall('mail.send', { body: 'Hi pii.Person1,' })]) },
+      { body: aiOutput('', [toolCall('mail.send', { body: 'Hi Grace,' })]) }, { body: aiOutput('Sent.') }]);
+    expect(ran).toEqual([{ body: 'Hi Grace,' }]); expect(answer).toBe('Sent.'); expect(calls).toHaveLength(3);
+  });
+
+  it('stays where the owner wrote it, and a reply with none is not asked for again', async () => {
+    const own = await ask([{ body: aiOutput('pii.Person1 is how a hidden name looks to the AI.') }], 'What does pii.Person1 mean?');
+    expect(own.answer).toBe('pii.Person1 is how a hidden name looks to the AI.'); expect(own.calls).toHaveLength(1);
+    const plain = await ask([{ body: aiOutput('Her PII. is safe; see pii.csv.') }]);
+    expect(plain.answer).toBe('Her PII. is safe; see pii.csv.'); expect(plain.calls).toHaveLength(1);
+  });
+});
+
 describe('D-164 P6.3 failure paths', () => {
   it('saves the output-limit notice and completed tools without unfinished prose', async () => {
     const calls: CapturedAiCall[] = [];
@@ -787,9 +832,10 @@ describe('D-164 P6.3 failure paths', () => {
         { body: { response: { private: 'PRIVATE-LENGTH-731' } }, finish_reason: 'length' },
       ], calls),
     });
-    await orchestrator.runTurn({ session_id: sessionId, message: 'check messages', picker_state: { current: 'self' } });
+    const ack = await orchestrator.runTurn({ session_id: sessionId, message: 'check messages', picker_state: { current: 'self' } });
     const assistant = await finalAssistant(sessionId);
     expect(assistant?.content).toBe('The model reached its output limit before it could finish a valid response.');
+    expect(ack.answered).toBeUndefined();
     expect(assistant?.content).not.toContain('PRIVATE-LENGTH-731');
     expect(assistant?.tool_calls).toHaveLength(1); expect(dispatched).toBe(1); expect(calls).toHaveLength(2);
     expect(eventsByKind('recued.multi_turn.loop_terminated')).toMatchObject([{ termination_reason: 'output_unreadable' }]);
@@ -895,7 +941,7 @@ describe('D-164 P6.3 failure paths', () => {
       { termination_reason: 'aborted' },
     ]);
     const assistant = await finalAssistant(sessionId);
-    expect(assistant?.content).toBe('The AI provider failed partway through this turn, after some tools had already run. Check those results before trying again.');
+    expect(assistant?.content).toBe('The AI provider failed partway through its answer. It had only looked things up, so nothing was changed. Please ask again.');
     expect(assistant?.tool_calls?.[0]).toMatchObject({ tool_name: 'mail.search', status: 'ok' });
   });
 });
@@ -1715,7 +1761,7 @@ describe('D-164 P6.3 cap-exit saved limit context', () => {
 
 describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
   const providerFailedNeedle = 'provider failed partway';
-  const toolsRanNeedle = 'tools had already run';
+  const lookedNeedle = 'only looked things up, so nothing was changed';
   const noSourceNeedle = 'No AI model is available';
 
   it('delivers a requested single JSON object without asking the model to restate its fields', async () => {
@@ -1782,7 +1828,7 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
     await orchestrator.runTurn({ session_id: sessionId, message: 'unreadable after tools', picker_state: { current: 'self' } });
 
     const assistant = await finalAssistant(sessionId);
-    expect(assistant?.content).toBe('The AI model returned a reply that could not be read after some tools had already run. Check those results before trying again.');
+    expect(assistant?.content).toBe('The AI model returned a reply that could not be read. It had only looked things up, so nothing was changed. Please ask again.');
     expect(assistant?.content).not.toContain('MODEL-TRACE-731');
     expect(assistant?.content).not.toContain('provider failed');
     expect(assistant?.tool_calls).toHaveLength(1);
@@ -1823,7 +1869,7 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
 
     const assistant = await finalAssistant(sessionId);
     expect(assistant?.content).toContain(providerFailedNeedle);
-    expect(assistant?.content).toContain(toolsRanNeedle);
+    expect(assistant?.content).toContain(lookedNeedle);
     expect(calls).toHaveLength(2);
     expect(dispatched).toBe(1);
     expect(eventsByKind('recued.multi_turn.round_completed')).toMatchObject([
@@ -1870,20 +1916,29 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
   });
 
   it.each([
-    { failure: 'provider', step: { throws: new Error('socket hang up') } as AiStep, expectedCalls: 2,
+    { failure: 'provider', after: 'a lookup', ran: mkTool('mail.search', 1),
+      step: { throws: new Error('socket hang up') } as AiStep, expectedCalls: 2,
+      note: 'The AI provider failed partway through its answer. It had only looked things up, so nothing was changed. Please ask again.' },
+    { failure: 'invalid_output', after: 'a lookup', ran: mkTool('mail.search', 1),
+      step: { body: { response: 42 } } as AiStep, expectedCalls: 3,
+      note: 'The AI model returned a reply that could not be read. It had only looked things up, so nothing was changed. Please ask again.' },
+    // 2026-12-24 — after a tool that writes, or a recipe, which may: what it did is to be looked at first.
+    { failure: 'provider', after: 'a write', ran: mkTool('memory.write', 1, { classification: 'unknown' }),
+      step: { throws: new Error('socket hang up') } as AiStep, expectedCalls: 2,
       note: 'The AI provider failed partway through this turn, after some tools had already run. Check those results before trying again.' },
-    { failure: 'invalid_output', step: { body: { response: 42 } } as AiStep, expectedCalls: 3,
+    { failure: 'invalid_output', after: 'a recipe', ran: mkTool('recued-core.sort-csv-rows', 2),
+      step: { body: { response: 42 } } as AiStep, expectedCalls: 3,
       note: 'The AI model returned a reply that could not be read after some tools had already run. Check those results before trying again.' },
-  ])('saves the failure notice and completed tools without unfinished planning on $failure abort', async ({ step, expectedCalls, note }) => {
+  ])('saves the failure notice and completed tools without unfinished planning on $failure abort after $after', async ({ ran, step, expectedCalls, note }) => {
     // Keep completed work and a readable failure after hydration, without unverified planning prose.
     let dispatched = 0;
     const calls: CapturedAiCall[] = [];
     const executeAiCall = mkExecuteAiCall([
-      { body: aiOutput('Checking your contacts now.', [toolCall()]) },
+      { body: aiOutput('Checking your contacts now.', [toolCall(ran.name)]) },
       step,
     ], calls);
     const { orchestrator, sessionId } = setup({
-      catalog: [mkTool('mail.search', 1)],
+      catalog: [ran],
       dispatchImpl: async () => {
         dispatched += 1;
         return { ok: true, result: { dispatched } };
@@ -1901,7 +1956,7 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
     expect(assistant?.content).toBe(note);
     expect(assistant?.content).not.toContain('socket hang up');
     expect(assistant?.content).not.toContain('response_not_string');
-    expect(assistant?.tool_calls).toMatchObject([{ tool_name: 'mail.search', status: 'ok' }]);
+    expect(assistant?.tool_calls).toMatchObject([{ tool_name: ran.name, status: 'ok' }]);
     expect(calls).toHaveLength(expectedCalls);
     expect(dispatched).toBe(1);
     expect(eventsByKind('recued.multi_turn.loop_terminated')).toMatchObject([
@@ -1934,7 +1989,7 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
 
     const assistant = await finalAssistant(sessionId);
     expect(assistant?.content).toContain(providerFailedNeedle);
-    expect(assistant?.content).toContain(toolsRanNeedle);
+    expect(assistant?.content).toContain(lookedNeedle);
     expect(calls).toHaveLength(2);
     expect(dispatched).toBe(1);
     expect(eventsByKind('engine.budget_exceeded')).toMatchObject([{ total_calls: 2 }]);
@@ -2119,7 +2174,7 @@ describe('D-164 P6.3 decoder_unavailable emission', () => {
     expect(decoderEvents()).toEqual([{ reason: 'cooldown', site: 'tool_loop' }]);
     const assistant = await finalAssistant(sessionId);
     expect(assistant?.content).toContain('temporarily paused');
-    expect(assistant?.content).toContain('Some tools had already run; check their results');
+    expect(assistant?.content).toMatch(/UTC\. It had only looked things up, so nothing was changed\.$/u);
     expect(assistant?.content).not.toContain('Settings');
     expect(assistant?.tool_calls).toMatchObject([{ tool_name: 'mail.search', status: 'ok' }]);
   });

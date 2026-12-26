@@ -66,7 +66,7 @@ const changes = (baseline: RecipeSimulationResult, candidate: RecipeSimulationRe
 /** Closed fixture executor only. No provider, warehouse, gate or writer can be
  * supplied; both recipes are copied and use the exact same saved case inputs. */
 export const runRecipeRegression = async (rawSuite: RecipeRegressionSuite, rawCandidate: RecipeDefinition,
-  signal?: AbortSignal): Promise<RecipeRegressionComparison> => {
+  signal?: AbortSignal, ownerTimeZone?: string): Promise<RecipeRegressionComparison> => {
   signal?.throwIfAborted();
   const suite = normalizeRecipeRegressionSuite(rawSuite), candidate = normalizeRegressionRecipe(rawCandidate);
   if (candidate.recipe_id !== suite.baseline.recipe_id) throw new RpcError('bad_request','Compare versions of the same recipe.',400);
@@ -74,9 +74,9 @@ export const runRecipeRegression = async (rawSuite: RecipeRegressionSuite, rawCa
   let retained = 128;
   for (const test of suite.cases) {
     signal?.throwIfAborted();
-    const before = await simulateRecipe(suite.baseline,test.sample,signal);
+    const before = await simulateRecipe(suite.baseline,test.sample,signal,ownerTimeZone);
     signal?.throwIfAborted();
-    const after = await simulateRecipe(candidate,test.sample,signal);
+    const after = await simulateRecipe(candidate,test.sample,signal,ownerTimeZone);
     signal?.throwIfAborted();
     let building = retained;
     const retain = (value: unknown): void => {

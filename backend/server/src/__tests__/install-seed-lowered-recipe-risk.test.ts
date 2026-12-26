@@ -3,11 +3,11 @@
  *  ⛔⛔ WHY THIS EXISTS (2026-10-10). A door's grants now name a kernel step's `core.*`
  *  op, so a door built from a LOWERED recipe grants what the op-admission gate checks.
  *  That is a DOOR rule (`deriveResolvedRecipeCapability` opts in), and it must stay one.
- *  The install seed prices a recipe with `recipeTopRisk`, which derives with no catalog
- *  resolver, so a lowered recipe's catalog steps contribute no op there. Recording its
- *  kernel steps alone would price "read the mail, then unlock the front door" by the
- *  mail read — `read` — and "Read only" would switch on a recipe that unlocks a door.
- *  Unknown is not safe; a partial answer is worse. */
+ *  The install seed prices a recipe with `recipeTopRisk`, and a catalog this server does
+ *  not have tells it nothing about a lowered step. Going by the kernel steps alone would
+ *  price "read the mail, then unlock the front door" by the mail read — `read` — and
+ *  "Read only" would switch on a recipe that unlocks a door. Unknown is not safe; a
+ *  partial answer is worse. */
 
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -52,7 +52,7 @@ afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
 describe('the install seed prices a lowered pack recipe', () => {
   it('never as read only when a catalog step it cannot see could write', () => {
     expect(MAIL_GET).toBe('mail-get');
-    expect(recipeTopRisk(UNLOCKER, () => undefined)).not.toBe('read');
+    expect(recipeTopRisk(UNLOCKER, { getManifest: () => undefined })).toBeNull();
 
     const db = new Database(':memory:');
     const dir = mkdtempSync(join(tmpdir(), 'install-seed-lowered-'));
@@ -60,7 +60,8 @@ describe('the install seed prices a lowered pack recipe', () => {
     const grants = createContractGrantEntryStore(createContractStore(db, { now: () => NOW }));
     const store = createRecipeStore(dir, db);
     seedPackRecipeGrants(
-      { store, grants, now: () => NOW },
+      { store, grants, now: () => NOW, getManifest: () => undefined },
+      { name: 'front-door', filedUnder: ['front-door'] },
       [{ recipe_id: UNLOCKER.recipe_id, publisher_id: 'recued-core', recipe: UNLOCKER }],
       'read',
     );

@@ -2,14 +2,14 @@
  *
  *  An AI app connects as an agreement by presenting that agreement's key. The
  *  key carries no permissions of its own: what it may do is the agreement's
- *  Ops, Entities and Recipes, and nothing is allowed until the owner switches
+ *  Actions, Records and Recipes, and nothing is allowed until the owner switches
  *  it on there. So this panel only creates the key, shows it once, and turns it
  *  off.
  *
  *  ⛔ IT LISTS ONLY KEYS BOUND TO THIS AGREEMENT. The panel it replaced managed
  *  one server-wide key ("The door for AI apps") from every agreement's page,
  *  bound to a separate contract the server made for it — so the Door boxes,
- *  Ops and Entities on the page it sat in governed nothing that key could
+ *  Actions and Records on the page it sat in governed nothing that key could
  *  reach. Every read and write here is keyed on `contractId`.
  *
  *  ⚠ The bearer is surfaced exactly once, by the issue rpc. It is held in
@@ -25,6 +25,7 @@ import { isMcpInboundTokenActive } from '@recued/contracts';
 import { formatClientDateTime } from '@recued/ui-shared';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { SECRET_STATE_ATTR, secretState, secretText, secretToggleLabel } from '../shell/secret-on-screen.js';
 
 /** The panel root. Carries `data-state` = the {@link ContractKeyState}. */
 export const CONTRACT_KEY_PANEL_ATTR = 'data-recued-contract-key';
@@ -34,6 +35,9 @@ export const CONTRACT_KEY_CREATE_ATTR = 'data-recued-contract-key-create';
 export const CONTRACT_KEY_VALUE_ATTR = 'data-recued-contract-key-value';
 /** Copy the one-time key value. */
 export const CONTRACT_KEY_COPY_ATTR = 'data-recued-contract-key-copy';
+/** Show or hide the one-time key value. It starts hidden (`../shell/secret-on-screen.ts`); Copy works
+ *  either way. */
+export const CONTRACT_KEY_SHOW_ATTR = 'data-recued-contract-key-show';
 /** "Turn off this key" — first stage, arms the confirm. */
 export const CONTRACT_KEY_TURN_OFF_ATTR = 'data-recued-contract-key-turn-off';
 /** The armed confirm button (second stage — revokes). */
@@ -146,6 +150,8 @@ export const mountContractKeyPanel = (
   type Plaintext = { token_id: string; value: string };
   // The bearer stays in memory only for this mount and its confirmed active key.
   let plaintext: Plaintext | null = null;
+  // Painted only after the owner pressed Show; a new key starts hidden again.
+  let keyShown = false;
   let copyGeneration = 0;
   let generation = 0;
   let pendingLoad: Promise<void> = Promise.resolve();
@@ -154,12 +160,13 @@ export const mountContractKeyPanel = (
   const sameIds = (left: readonly string[], right: readonly string[]): boolean =>
     left.length === right.length && left.every((id, i) => id === right[i]);
   const resetCopy = (): void => { copyGeneration++; copyState = 'idle'; };
-  const controlAttrs = [CONTRACT_KEY_CREATE_ATTR, CONTRACT_KEY_COPY_ATTR, CONTRACT_KEY_TURN_OFF_ATTR,
+  const controlAttrs = [CONTRACT_KEY_CREATE_ATTR, CONTRACT_KEY_SHOW_ATTR, CONTRACT_KEY_COPY_ATTR, CONTRACT_KEY_TURN_OFF_ATTR,
     CONTRACT_KEY_CONFIRM_ATTR, CONTRACT_KEY_CANCEL_ATTR, CONTRACT_KEY_RETRY_ATTR] as const;
-  type ControlKind = 'write' | 'copy' | 'cancel' | 'retry';
-  const blocked = (kind: ControlKind): boolean => operation !== null
+  type ControlKind = 'write' | 'copy' | 'cancel' | 'retry' | 'show';
+  // Showing or hiding the key changes nothing saved, so nothing in flight blocks it.
+  const blocked = (kind: ControlKind): boolean => kind !== 'show' && (operation !== null
     || (kind === 'copy' ? copyState === 'copying' : kind === 'cancel' ? false
-      : kind === 'retry' ? reading : reading || listError !== null || needsCheck);
+      : kind === 'retry' ? reading : reading || listError !== null || needsCheck));
 
   const el = <K extends keyof HTMLElementTagNameMap>(
     tag: K, parent: HTMLElement, className?: string, text?: string,
@@ -203,20 +210,24 @@ export const mountContractKeyPanel = (
       if (opts.createBlockedReason !== null) el('p', root, 'contract-key-copy-text', opts.createBlockedReason);
       else {
         el('p', root, 'contract-key-copy-text', 'An AI app connects to this contract with its key. The app can do only what '
-          + 'this contract allows under Ops, Entities and Recipes, and nothing is allowed until you switch it on there.');
+          + 'this contract allows under Actions, Records and Recipes, and nothing is allowed until you switch it on there.');
         const actions = el('div', root, 'contract-key-actions');
         button(actions, CONTRACT_KEY_CREATE_ATTR, operation === 'create' ? 'Creating…' : 'Create a key', 'write', () => { void createKey(); });
       }
     } else if (current !== undefined) {
       const shown = plaintext?.token_id === current.token_id ? plaintext : null;
       if (shown !== null) {
-        el('p', root, 'contract-key-copy-text', 'Copy this key into your AI app now. You will not see it again.');
+        el('p', root, 'contract-key-copy-text', 'Copy this key into your AI app now. You will not see it again. '
+          + 'It stays hidden on screen unless you show it.');
         const row = el('div', root, 'contract-key-value-row');
-        const value = el('code', row, undefined, shown.value);
+        const value = el('code', row, undefined, secretText(shown.value, keyShown));
         value.setAttribute(CONTRACT_KEY_VALUE_ATTR, ''); value.setAttribute('data-token-id', shown.token_id);
+        value.setAttribute(SECRET_STATE_ATTR, secretState(keyShown));
+        button(row, CONTRACT_KEY_SHOW_ATTR, secretToggleLabel(keyShown, 'key'), 'show', () => { keyShown = !keyShown; render(); });
         button(row, CONTRACT_KEY_COPY_ATTR, copyState === 'copying' ? 'Copying…' : copyState === 'copied' ? 'Copied' : 'Copy', 'copy', () => { void copyToClipboard(shown); });
         if (copyState !== 'idle') status(copyState === 'copying' ? 'Copying the key…' : copyState === 'copied' ? 'Key copied.'
-          : 'Could not copy the key. Select the key above and copy it manually.', CONTRACT_KEY_COPY_STATUS_ATTR);
+          : keyShown ? 'Could not copy the key. Select the key above and copy it manually.'
+            : 'Could not copy the key. Show the key, then select it and copy it manually.', CONTRACT_KEY_COPY_STATUS_ATTR);
       } else {
         el('p', root, 'contract-key-copy-text', 'This contract has a key, made '
           + formatClientDateTime(current.created_at, { invalidText: String(current.created_at) })
@@ -327,6 +338,7 @@ export const mountContractKeyPanel = (
       const issued = await opts.runIssue({ label: opts.contractName, contract_id: opts.contractId, grants: {}, concurrency_tier: 5, chat_mode: null });
       if (disposed) return;
       plaintext = { token_id: issued.record.token_id, value: issued.bearer_plaintext };
+      keyShown = false;
       tokens = [issued.record, ...(tokens ?? []).filter(token => token.token_id !== issued.record.token_id)];
     } catch (err) {
       if (!disposed) actionError = 'Couldn’t confirm key creation: ' + humanizeRpcError(err) + ' Check the saved key before trying again.';

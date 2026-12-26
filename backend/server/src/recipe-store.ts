@@ -130,6 +130,24 @@ export interface RecipeStore {
    *  pack itself installed. Returns `[]` when no rows match (no SQLite,
    *  no installed pack rows, empty slug, etc.). */
   listForPack(pack_slug: string): string[];
+  /** D-182, amended 2026-12-23 — the other packs that have this recipe: each installed it before the one that holds it
+   *  now, and lost the row to the next (`save`), not the recipe. The latest first. A pack that had another
+   *  publisher's recipe under the same id is not one of them. `[]` without a database. */
+  earlierPacks?(recipe_id: string): string[];
+  /** File a stored recipe under another pack that has it, or with `null` under none, as the owner's own, because the
+   *  one that holds it is being removed. Nothing else about it changes, so its triggers, the approvals given in
+   *  advance and its saved tests stay. False when `from` does not hold it. */
+  moveToPack?(recipe_id: string, from: string, to: string | null): boolean;
+  /** Forget that a pack has recipes another one holds: the pack was removed or, with `recipe_id`, its install of
+   *  that one failed. */
+  forgetEarlierPack?(pack_slug: string, recipe_id?: string): void;
+  /** D-182, amended 2026-12-23 — the recipe as the owner had it on its own, in no pack, before a pack took it over
+   *  (`save`): one installed from Discover, or one they wrote. Kept while a pack holds the recipe. Null when they had
+   *  none. */
+  ownCopy?(recipe_id: string): StoredRecipe | null;
+  /** Put the owner's own copy (`ownCopy`) back in place of the one `from` holds, as it was. What the owner set up on the
+   *  recipe stays. False when `from` does not hold it, or there is no such copy. */
+  giveBackOwnCopy?(recipe_id: string, from: string): boolean;
   /** List all stored recipes with metadata. */
   listStored(): StoredRecipe[];
   /** Update upstream check state for a recipe. */
@@ -265,6 +283,11 @@ const findCommunityDir = (): string => {
   return join(projectRoot, 'community', 'recipes');
 };
 
+/** Whether a recipe on its own is the owner's own work beside a pack's under the same id: one they wrote or changed, or
+ *  another publisher's. Not when it is a download of the pack's. */
+export const isOwnersOwn = (own: Pick<StoredRecipe, 'source' | 'publisher_id'>, packs: { readonly publisher_id: string }): boolean =>
+  own.source === 'inline' || own.publisher_id !== packs.publisher_id;
+
 /** Create a recipe store backed by bundled files + an optional SQLite database.
  *  When `db` is provided, user recipes persist across restarts. Without it,
  *  only bundled recipes are available (useful for tests). */
@@ -346,6 +369,32 @@ export const createRecipeStore = (
         name       TEXT NOT NULL,
         retired_at INTEGER NOT NULL,
         PRIMARY KEY (recipe_id, name)
+      );
+    `);
+    // D-182, amended 2026-12-23 — the other packs that have a recipe (`earlierPacks`). ⛔ Not a column on `recipes`:
+    // a staged pack update fingerprints whole rows, so a new column would void every one staged before.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS recipe_earlier_packs (
+        recipe_id    TEXT NOT NULL,
+        pack_slug    TEXT NOT NULL,
+        publisher_id TEXT NOT NULL,
+        replaced_at  INTEGER NOT NULL,
+        PRIMARY KEY (recipe_id, pack_slug)
+      );
+    `);
+    // The owner's own copy of a recipe a pack holds (`ownCopy`): its whole row, to put back as it was.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS recipe_own_copies (
+        recipe_id         TEXT NOT NULL PRIMARY KEY,
+        publisher_id      TEXT NOT NULL,
+        version           INTEGER NOT NULL,
+        recipe_hash       TEXT NOT NULL,
+        recipe_json       TEXT NOT NULL,
+        source            TEXT NOT NULL,
+        installed_at      INTEGER NOT NULL,
+        upstream_version  INTEGER,
+        upstream_hash     TEXT,
+        last_checked_at   INTEGER
       );
     `);
   }
@@ -448,6 +497,29 @@ export const createRecipeStore = (
     for (const name of Object.keys(next.variables ?? {})) revive.run(next.recipe_id, name);
   };
 
+  /** D-182, amended 2026-12-23 — a pack that takes over a recipe leaves the one that held it with a claim on it, for
+   *  the day the new one is removed (`earlierPacks`). Called inside the write's transaction. */
+  const recordEarlierPack = (
+    recipe_id: string,
+    prior: { pack_slug: string | null; publisher_id: string } | undefined,
+    holder: string | null,
+    now: number,
+  ): void => {
+    if (!db || holder === null) return;
+    db.prepare('DELETE FROM recipe_earlier_packs WHERE recipe_id = ? AND pack_slug = ?').run(recipe_id, holder);
+    if (prior === undefined || prior.pack_slug === null || prior.pack_slug === holder) return;
+    db.prepare('INSERT INTO recipe_earlier_packs (recipe_id, pack_slug, publisher_id, replaced_at) VALUES (?, ?, ?, ?)')
+      .run(recipe_id, prior.pack_slug, prior.publisher_id, now);
+  };
+  const OWN_COPY_COLUMNS =
+    'publisher_id, version, recipe_hash, recipe_json, source, installed_at, upstream_version, upstream_hash, last_checked_at';
+  const ownCopyOf = (recipe_id: string): StoredRecipe | undefined => db
+    ?.prepare(`SELECT recipe_id, ${OWN_COPY_COLUMNS}, NULL AS pack_slug FROM recipe_own_copies WHERE recipe_id = ?`)
+    .get(recipe_id) as StoredRecipe | undefined;
+  const forgetOwnCopy = (recipe_id: string): void => {
+    db?.prepare('DELETE FROM recipe_own_copies WHERE recipe_id = ?').run(recipe_id);
+  };
+
   const fireOnUpgrade = (recipe_id: string): void => {
     if (!onUpgradeHook) return;
     try {
@@ -548,8 +620,10 @@ export const createRecipeStore = (
       const isUpgrade = mutatePreapprovalResource(db, 'recipe', recipe.recipe_id,
         () => preapprovalMaterial(recipe.recipe_id), () => {
         const priorRow = db
-          .prepare('SELECT recipe_hash, pack_slug, recipe_json FROM recipes WHERE recipe_id = ?')
-          .get(recipe.recipe_id) as { recipe_hash: string; pack_slug: string | null; recipe_json: string } | undefined;
+          .prepare('SELECT publisher_id, recipe_hash, pack_slug, recipe_json FROM recipes WHERE recipe_id = ?')
+          .get(recipe.recipe_id) as {
+            publisher_id: string; recipe_hash: string; pack_slug: string | null; recipe_json: string;
+          } | undefined;
         assertRecipeReleaseWrite(db,recipe);
         assertPackUpdateWrite(db,recipe,pack_slug,packUpdatePermit);
         const isUpgrade = priorRow != null && priorRow.recipe_hash !== hash;
@@ -585,6 +659,12 @@ export const createRecipeStore = (
         // rows, `record.pack_slug` for restored priors), so this
         // branch only fires for non-pack callers.
         const packSlugValue = pack_slug ?? null;
+        if (priorRow?.pack_slug === null && packSlugValue !== null) {
+          db.prepare(`
+            INSERT OR REPLACE INTO recipe_own_copies (recipe_id, ${OWN_COPY_COLUMNS})
+            SELECT recipe_id, ${OWN_COPY_COLUMNS} FROM recipes WHERE recipe_id = ?
+          `).run(recipe.recipe_id);
+        }
         db.prepare(`
           INSERT INTO recipes (recipe_id, publisher_id, version, recipe_hash, recipe_json, source, installed_at, upstream_version, upstream_hash, last_checked_at, pack_slug)
           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
@@ -607,6 +687,7 @@ export const createRecipeStore = (
           packSlugValue,
         );
         recordRetired(recipe, priorRow?.recipe_json, installedAt);
+        recordEarlierPack(recipe.recipe_id, priorRow, packSlugValue, installedAt);
         return isUpgrade;
       });
       if (isUpgrade) afterLocalCommit(db,() => fireOnUpgrade(recipe.recipe_id));
@@ -701,7 +782,11 @@ export const createRecipeStore = (
       if (!db) return false;
       const result = mutatePreapprovalResource(db, 'recipe', recipe_id, () => preapprovalMaterial(recipe_id), () => {
         const removed = db.prepare('DELETE FROM recipes WHERE recipe_id = ?').run(recipe_id);
-        if (removed.changes > 0) retireRecipeReleases(db,recipe_id);
+        if (removed.changes > 0) {
+          retireRecipeReleases(db,recipe_id);
+          db.prepare('DELETE FROM recipe_earlier_packs WHERE recipe_id = ?').run(recipe_id);
+          forgetOwnCopy(recipe_id);
+        }
         return removed;
       });
       if (result.changes > 0) {
@@ -730,6 +815,56 @@ export const createRecipeStore = (
         )
         .all(pack_slug) as { recipe_id: string }[];
       return rows.map((r) => r.recipe_id);
+    },
+
+    earlierPacks(recipe_id) {
+      if (!db) return [];
+      return (db.prepare(`
+        SELECT earlier.pack_slug FROM recipe_earlier_packs earlier
+        JOIN recipes held ON held.recipe_id = earlier.recipe_id AND held.publisher_id = earlier.publisher_id
+        WHERE earlier.recipe_id = ? ORDER BY earlier.replaced_at DESC, earlier.rowid DESC
+      `).all(recipe_id) as Array<{ pack_slug: string }>).map((row) => row.pack_slug);
+    },
+
+    moveToPack(recipe_id, from, to) {
+      if (!db) return false;
+      const moved = db.transaction(() => {
+        const { changes } = db.prepare('UPDATE recipes SET pack_slug = ? WHERE recipe_id = ? AND pack_slug = ?').run(to, recipe_id, from);
+        if (changes > 0 && to === null) forgetOwnCopy(recipe_id);
+        else if (changes > 0) db.prepare('DELETE FROM recipe_earlier_packs WHERE recipe_id = ? AND pack_slug = ?').run(recipe_id, to);
+        return changes > 0;
+      })();
+      if (moved) afterLocalCommit(db, () => fireOnMutated(recipe_id));
+      return moved;
+    },
+
+    ownCopy(recipe_id) {
+      return ownCopyOf(recipe_id) ?? null;
+    },
+
+    giveBackOwnCopy(recipe_id, from) {
+      if (!db) return false;
+      const given = mutatePreapprovalResource(db, 'recipe', recipe_id, () => preapprovalMaterial(recipe_id), () => {
+        const held = getFromDb(recipe_id), own = ownCopyOf(recipe_id);
+        if (held?.pack_slug !== from || own === undefined) return null;
+        db.prepare(`
+          UPDATE recipes SET (${OWN_COPY_COLUMNS}, pack_slug) =
+            (SELECT ${OWN_COPY_COLUMNS}, NULL FROM recipe_own_copies own WHERE own.recipe_id = recipes.recipe_id)
+          WHERE recipe_id = ?
+        `).run(recipe_id);
+        forgetOwnCopy(recipe_id);
+        recordRetired(parseStored(own), held.recipe_json, Date.now());
+        return { changed: held.recipe_hash !== own.recipe_hash };
+      });
+      if (given === null) return false;
+      if (given.changed) afterLocalCommit(db, () => fireOnUpgrade(recipe_id));
+      afterLocalCommit(db, () => fireOnMutated(recipe_id));
+      return true;
+    },
+
+    forgetEarlierPack(pack_slug, recipe_id) {
+      if (recipe_id === undefined) db?.prepare('DELETE FROM recipe_earlier_packs WHERE pack_slug = ?').run(pack_slug);
+      else db?.prepare('DELETE FROM recipe_earlier_packs WHERE pack_slug = ? AND recipe_id = ?').run(pack_slug, recipe_id);
     },
 
     listStored() {

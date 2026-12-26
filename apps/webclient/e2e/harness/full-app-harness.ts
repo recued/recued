@@ -78,8 +78,13 @@ import { recipeSimulationDemoReply } from './recipe-simulation.js';
 import { preapprovalDemoReply } from './preapproval.js';
 import { triggerPreapprovalDemoReply } from './trigger-preapproval.js';
 import { callerPreapprovalDemoReply, withCallerPreapprovedRun } from './caller-preapproval.js';
+import { signInMailDemoReply } from './sign-in-mail.js';
+import { approvalAheadDemoReply } from './approval-ahead.js';
 import type { GrantRecipeOpUsageCaller } from '../../src/contracts/contract-grants-panel.js';
-import { HOUSEKEEPING_PRESET_DEFAULTS, HOUSEKEEPING_CYCLE_BUDGET_MIN_MS, HOUSEKEEPING_CYCLE_BUDGET_MAX_MS } from '@recued/contracts';
+import {
+  HOUSEKEEPING_PRESET_DEFAULTS, HOUSEKEEPING_CYCLE_BUDGET_MIN_MS, HOUSEKEEPING_CYCLE_BUDGET_MAX_MS,
+  SERVER_HEARTBEAT_INTERVAL_MS,
+} from '@recued/contracts';
 import {
   bootstrapWebclient,
   type WebclientHandle,
@@ -460,6 +465,9 @@ const demoRecipeExecuteResult = (
                 nested: { count: 2 },
                 external_reference:
                   'provider-reference-with-a-deliberately-long-unbroken-value-0123456789-abcdefghijklmnopqrstuvwxyz',
+                html: '<main>' + 'Opening hours and directions. '.repeat(1_334).slice(0, 39_987) + '</main>',
+                columns: ['Wood', 'Size', 'Price'],
+                rows: Array.from({ length: 500 }, (_, i) => [`Board ${i + 1}`, '180 x 90', '1,240']),
               },
             }]
           : recordFields
@@ -507,7 +515,9 @@ const demoRecipeExecuteResult = (
                     type: 'ai_analysis',
                     label: 'Triage analysis',
                     data: {
-                      summary: 'The request is ready for owner review.',
+                      summary: '## Next steps\n\nThe request is **ready** for owner review.\n\n'
+                        + '| Customer | Document received | Dispatch confirmation |\n|---|---|---|\n'
+                        + '| Paperworks | Yesterday | AwaitingConfirmationFromTheAssignedOwner |',
                       category: 'Customer follow-up',
                       confidence: 0.91,
                       reasoning:
@@ -545,6 +555,14 @@ const demoRecipeExecuteResult = (
                         description: 'Opens the immutable receipt in the provider.',
                       },
                     ],
+                  }, {
+                    type: 'table',
+                    label: 'Delivery lists',
+                    data: {
+                      columns: ['Day', 'From', 'Driver', 'Stops', 'Sheet'].map((label) => ({ field: label, label })),
+                      rows: [{ Day: 'Wednesday', From: 'Warehouse', Driver: 'Alexandra', Stops: 12,
+                        Sheet: 'https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#gid=0' }],
+                    },
                   }]
                 : fileArtifact
                   ? [{
@@ -842,7 +860,6 @@ const buildFakeTransport = (
   timelineFocusDemo = false,
   fileDownloadDemo = false,
   delayChatPlanResponse = false,
-  delayChatDiagnosisResponse = false,
   connectedSourceCheckDemo = false,
   delayLogsControlResponse = false,
   failLogsControlFollowup = false,
@@ -1041,6 +1058,24 @@ const buildFakeTransport = (
   let failNextAiModelsRead = false;
   const failingAiSettingsReads = new Set<AiSettingsReadMethod>();
   let serverAvailable = true;
+  // A connected client refuses calls after three missed beats. Send only the
+  // liveness signal here. Tests supply their own backup and pause snapshots.
+  let heartbeat: number | undefined;
+  const stopHeartbeat = () => {
+    window.clearInterval(heartbeat);
+    heartbeat = undefined;
+  };
+  const fireState = (state: WebclientWsState) => {
+    if (state === 'connected') {
+      heartbeat ??= window.setInterval(() => {
+        if (!serverAvailable) return;
+        for (const listener of [...messages]) listener({ type: 'server_heartbeat' });
+      }, SERVER_HEARTBEAT_INTERVAL_MS);
+    } else {
+      stopHeartbeat();
+    }
+    for (const listener of [...states]) listener(state);
+  };
   let bridgeNotificationsEnabled = false;
   let pairedBridgeModes = { notification: false, approval: false };
   let notificationVerificationPhrase = 'blue lantern';
@@ -2398,10 +2433,10 @@ const buildFakeTransport = (
         // automatic re-open attempts; a resolved open without a connected
         // frame leaves the real status controller on its offline path.
         if (!serverAvailable) return;
-        for (const l of [...states]) l('connected');
+        fireState('connected');
       },
       async close() {
-        /* no-op */
+        stopHeartbeat();
       },
       async send(payload) {
         const rpc = payload as {
@@ -4888,6 +4923,13 @@ const buildFakeTransport = (
             },
           };
         }
+        // Nothing stands in the way of any recipe here.
+        if (rpc.method === 'recipe.install_preview') result = {};
+        // No Pack here is on the Marketplace: what a server says of one it can't find there. Left unanswered, Discover's
+        // Install said "Checking…" for the half minute that a call waits. `servePackToBringIn` puts one there.
+        if (rpc.method === 'packs.install_preview' && (rpc.args as { slug?: unknown }).slug !== undefined) {
+          error = { code: 'not_found', message: 'There is no Pack of that name on the Marketplace.' };
+        }
         if (recipeDependencyInstallDemo && rpc.method === 'recipe.installBySlug') {
           const slug = (rpc.args as { slug?: unknown }).slug;
           result = failRecipeDependencyInstall
@@ -6012,7 +6054,8 @@ const buildFakeTransport = (
           result = {
             resolution: {
               status,
-              resolved_at: FIXED_NOW + 5_000,
+              // Chat ignores older or equal timestamps when the owner changes their choice.
+              resolved_at: FIXED_NOW + 5_000 + (rpcCallCounts.get(rpc.method) ?? 0),
             },
           };
         }
@@ -6595,6 +6638,8 @@ const buildFakeTransport = (
               display_name: `Paged contract ${index}`,
               scope: {},
               lifecycle_state: 'active',
+              // Its key reads its rights from the page, as on every contract made today: only those have a Recipes tab.
+              ...(searchParams.get('recipe_needs') === '1' ? { key_authority: 'contract' as const } : {}),
             });
             if (cursor === 'contracts-page-2') {
               result = {
@@ -6782,7 +6827,20 @@ const buildFakeTransport = (
             window_days: 30,
             oldest_scanned_at: null,
             underivable: [],
+            // D-402 ruling 20 — what the two recipes below touch of the owner's data.
+            ...(searchParams.get('recipe_needs') === '1' ? { needs: [
+              { recipe_id: 'send-composed-mail', switches: [{ entry: 'data.mail', always: true },
+                { entry: 'data.file', always: false, when: 'to attach files' },
+                { entry: 'core.storage.data-file-read', always: false, when: 'to attach files' }] },
+              { recipe_id: 'weekly-tasks', switches: [{ entry: 'data.task', always: false }] },
+            ] } : {}),
           } satisfies Awaited<ReturnType<GrantRecipeOpUsageCaller>>;
+        }
+        if (contractsPagedDemo && searchParams.get('recipe_needs') === '1' && rpc.method === 'recipe.list') {
+          const listed = (recipe_id: string, name: string) => ({ recipe_id, publisher_id: 'recued-core', source: 'bundled' as const,
+            recipe: { recipe_id, version: 1, ttl: 60, metadata: { name, description: name, author: 'recued-core', supported_platforms: ['*'] },
+              variables: {}, prefetch_steps: [], steps: [], output: { sidebar: [] } } });
+          result = { recipes: [listed('send-composed-mail', 'Send a composed email'), listed('weekly-tasks', 'Plan the week')] };
         }
         if (contractsPagedDemo && rpc.method === 'contract.grant.write') {
           const args = rpc.args as {
@@ -7706,6 +7764,7 @@ const buildFakeTransport = (
             // enum member would render a row and then fail on the branch that
             // switches over it.
             'server.seller.getOverview': {
+              supports_manual_tier_intent: true,
               settings: {
                 default_grace_hours: 72,
                 sender_mail_instance_id: null,
@@ -7978,6 +8037,10 @@ const buildFakeTransport = (
         if (triggerPreapprovalReply !== null) { result = triggerPreapprovalReply.result; error = triggerPreapprovalReply.error; }
         const callerPreapprovalReply = callerPreapprovalDemoReply(rpc.method, rpc.args);
         if (callerPreapprovalReply !== null) { result = callerPreapprovalReply.result; error = callerPreapprovalReply.error; }
+        const signInMailReply = signInMailDemoReply(rpc.method, rpc.args);
+        if (signInMailReply !== null) { result = signInMailReply.result; error = undefined; }
+        const approvalAheadReply = approvalAheadDemoReply(rpc.method, rpc.args);
+        if (approvalAheadReply !== null) { result = approvalAheadReply.result; error = approvalAheadReply.error; }
         result = withCallerPreapprovedRun(rpc.method, result);
         // This fixture can stop an owner-review request before the demo applies
         // it. The later Connections hook changes replies after demo dispatch.
@@ -8071,6 +8134,10 @@ const buildFakeTransport = (
         if (rpc.method.startsWith('form_response.batch.')) error = { code: 'unknown_method', message: 'Response batches are unavailable in this fixture.' };
         if (rpc.method.startsWith('reception.intake_details.')) error = { code: 'unknown_method', message: 'Visitor updates are unavailable in this fixture.' };
         if (rpc.method.startsWith('reception.intake_replies.')) error = { code: 'unknown_method', message: 'Intake replies are unavailable in this fixture.' };
+        // D-348 slice 4c — every email opened and every change of the approvals would ask; a spec answers them itself.
+        if (rpc.method.startsWith('automation.arrival_suggestions.')) error = { code: 'unknown_method', message: 'Suggestions are unavailable in this fixture.' };
+        // D-419 — goals behave like an older server here: `goals.spec.ts` answers them with the real service.
+        if (rpc.method.startsWith('goals.')) error = { code: 'unknown_method', message: 'Goals are unavailable in this fixture.' };
         if (rpc.method === 'work_entity.note.procedures.list' && result === undefined && error === undefined) {
           result = { items: [], more: false };
         }
@@ -8638,11 +8705,6 @@ const buildFakeTransport = (
         ) {
           setTimeout(respond, 250);
         } else if (
-          delayChatDiagnosisResponse
-          && rpc.method === 'chat.data_diagnosis.resolve'
-        ) {
-          setTimeout(respond, 250);
-        } else if (
           connectedSourceCheckDemo
           && rpc.method === 'collection.mail.list'
         ) {
@@ -8853,7 +8915,7 @@ const buildFakeTransport = (
     },
     forceReauth: () => {
       rejectNextOpenForReauth = true;
-      for (const listener of [...states]) listener('closed');
+      fireState('closed');
     },
     rpcCallCount: (method) => rpcCallCounts.get(method) ?? 0,
     releaseServerControlResponses: () => {
@@ -8882,9 +8944,7 @@ const buildFakeTransport = (
     setHousekeepingTrustRow: (row) => {
       if (housekeepingBannersDemo) housekeepingTrustRows.set(row.topic, structuredClone(row));
     },
-    fireState: (state) => {
-      for (const listener of [...states]) listener(state);
-    },
+    fireState,
     fireMessage: (msg) => {
       if (msg !== null && typeof msg === 'object' && (msg as { type?: unknown }).type === 'server_event') {
         const event = (msg as { event?: unknown }).event as {
@@ -9574,7 +9634,6 @@ const transport = buildFakeTransport(
   searchParams.get('data') === 'timeline',
   searchParams.get('data') === 'file-download',
   searchParams.get('chat_plan_response') === 'slow',
-  searchParams.get('chat_diagnosis_response') === 'slow',
   searchParams.get('connection') === 'source-check',
   searchParams.get('logs_control_response') === 'slow',
   searchParams.get('logs_control_followup_response') === 'fail',

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,9 @@ import {
 
 import { createBlobStore, type BlobStore } from '../storage/blob-store.js';
 import {
+  buildRecord,
+  mailChangedFields,
+  mailSentByOwner,
   resolveMailMessageDirection,
   createMailCollection,
   type MailCollection,
@@ -24,6 +27,8 @@ import type {
   ProviderSyncEvent,
 } from '../collections/mail/provider.js';
 import { createInstanceStore } from '../collections/instance-store.js';
+import { createCollectionRegistry } from '../collections/registry.js';
+import { makeCollectionHandlers } from '../collections/collection-handler.js';
 import type { CollectionRecord, MailInboxListRequest } from '@recued/contracts';
 
 const BIG_QUOTA = 100 * 1024 * 1024;
@@ -195,6 +200,17 @@ const snoozeFixture = async (kind: 'gmail' | 'graph' = 'gmail') => {
   return { now, inbox, anchor, request, list, folder };
 };
 
+describe('D-423 — a mailbox looks for a new email now', () => {
+  it('where its provider reads on a clock, and does nothing where it needs none', () => {
+    h = newHarness();
+    const lookNow = vi.fn();
+    expect(() => { h.collection.lookNow!(); }).not.toThrow();
+    Object.assign(h.stub.provider, { lookNow });
+    h.collection.lookNow!();
+    expect(lookNow).toHaveBeenCalledOnce();
+  });
+});
+
 describe('Gmail Inbox snooze', () => {
   it('sets aside a whole thread and pages it back at its due time using the return order', async () => {
     const f = await snoozeFixture();
@@ -236,6 +252,29 @@ describe('Gmail Inbox snooze', () => {
     expect(() => f.inbox.change({ ...f.request, expected_revision: returned.revision, action: 'snooze', until }))
       .toThrow(expect.objectContaining({ code: 'resource_changed' }));
     expect(f.inbox.read('T-1')).toBeUndefined();
+  });
+});
+
+describe('a snoozed conversation in the list of all saved mail', () => {
+  it.each(['gmail', 'graph'] as const)('keeps its emails there and tells the app when they come back, over %s', async kind => {
+    const f = await snoozeFixture(kind);
+    const registry = createCollectionRegistry(); registry.register(h.collection);
+    const { handlers } = makeCollectionHandlers({ registry })!;
+    const list = async (client_kind?: string) => (await handlers['collection.list']({ platform: 'mail', slug: 'work' }, { client_kind } as never))
+      .records.map(row => [row.source_id, row.snoozed_until]);
+    const plain = [['other', undefined], ['latest', undefined], ['first', undefined]];
+    expect(await list('webclient')).toEqual(plain);
+    const until = f.now.at + 1000;
+    const saved = f.inbox.change({ ...f.request, action: 'snooze', until }, f.folder);
+    expect(await list('webclient')).toEqual([['other', undefined], ['latest', until], ['first', until]]);
+    // Only the paired app: any other reader gets the saved emails as they are.
+    expect(await list('bridge')).toEqual(plain);
+    // Brought back by hand, then snoozed again until its time has come.
+    const back = f.inbox.change({ ...f.request, expected_revision: saved.revision, action: 'return' }, f.folder);
+    expect(await list('webclient')).toEqual(plain);
+    f.inbox.change({ ...f.request, expected_revision: back.revision, action: 'snooze', until }, f.folder);
+    f.now.at = until;
+    expect(await list('webclient')).toEqual(plain);
   });
 });
 
@@ -358,6 +397,40 @@ describe('MailCollection — initial scan', () => {
     }), 'owner@example.test')).toBe('outbound');
   });
 
+  it('D-417 — tells an email the owner sent, or is writing, from one that came; one sent only to themself came', () => {
+    const sent = (email: { direction?: unknown; to?: unknown; cc?: unknown }) => mailSentByOwner(email, 'OWNER@example.test');
+    expect(sent({ direction: 'outbound', to: ['books@accountant.example'], cc: [] })).toBe(true);
+    expect(sent({ direction: 'outbound', to: ['owner@example.test'], cc: ['books@accountant.example'] })).toBe(true);
+    expect(sent({ direction: 'draft', to: ['owner@example.test'] })).toBe(true);
+    // Only hidden recipients: someone got it.
+    expect(sent({ direction: 'outbound', to: [], cc: [] })).toBe(true);
+    // A scanner or a phone sends what it made so.
+    expect(sent({ direction: 'outbound', to: ['owner@example.test'], cc: ['Owner@Example.test'] })).toBe(false);
+    expect(sent({ direction: 'inbound', to: ['owner@example.test'] })).toBe(false);
+    expect(sent({ direction: 'unknown', to: ['group@example.test'] })).toBe(false);
+    expect(sent({})).toBe(false);
+  });
+
+  it('⛔ D-417 — an email with the owner as its sender that came in says so on its row, and is none they sent', () => {
+    const row = (overrides: Partial<CanonicalMessage>) => buildRecord(mkMessage({ from: 'owner@example.test', to: ['customer@example.test'], ...overrides }),
+      () => 1, 'owner@example.test').record.hot_fields;
+    const received = { headers: { received: 'from mx.example.test' } };
+    for (const [email, came_in] of [
+      [{ direction: 'inbound' }, true], [{ direction: 'unknown', ...received }, true], [{ direction: undefined, ...received }, true],
+      // The mailbox's own record that they sent it, or no trace that it came.
+      [{ direction: 'outbound', ...received }, undefined], [{ direction: 'unknown', headers: {} }, undefined], [{ direction: 'unknown' }, undefined],
+    ] as const) {
+      expect(row(email), JSON.stringify(email)).toMatchObject({ direction: 'outbound' });
+      expect(row(email).came_in, JSON.stringify(email)).toBe(came_in);
+      expect(mailSentByOwner(row(email), 'owner@example.test'), JSON.stringify(email)).toBe(came_in === undefined);
+    }
+    // Only where the two disagree: anyone else's email says how it came by itself.
+    expect(row({ from: 'customer@example.test', to: ['owner@example.test'], direction: 'inbound', ...received })).not.toHaveProperty('came_in');
+    // An email stored before says it once read again, which is no change of the email.
+    const stored = { hot_fields: { direction: 'outbound' } };
+    expect(mailChangedFields(stored as never, { hot_fields: { direction: 'outbound', came_in: true } } as never)).toEqual([]);
+  });
+
   it('stores bodies ≤ 64 KB inline (FTS-indexed)', async () => {
     h = newHarness({
       scanMessages: [mkMessage({ source_id: 'a', body_text: 'Q3 planning notes' })],
@@ -438,6 +511,31 @@ describe('MailCollection — live sync', () => {
 // ────────────────────────────────────────────────────────────────
 // What an update is (D-124)
 // ────────────────────────────────────────────────────────────────
+
+describe('the sender\'s name on a stored email', () => {
+  it('is kept as one plain line, and is none where it names nobody or holds an address', () => {
+    const name = (from_name?: string) => buildRecord(mkMessage({ from: 'riverside@garage.example', ...(from_name === undefined ? {} : { from_name }) }), () => 1)
+      .record.hot_fields;
+    expect(name('Riverside Garage')).toMatchObject({ from: 'riverside@garage.example', sender_name: 'Riverside Garage' });
+    expect(name('  Riverside\r\n\tGarage\u202e ').sender_name).toBe('Riverside Garage');
+    expect(name('Ødegård & Søn 🚗').sender_name).toBe('Ødegård & Søn 🚗');
+    expect(name('x'.repeat(500)).sender_name).toHaveLength(200);
+    // In a list the name stands where the address stood: one that shows another address could pass for it.
+    for (const none of [undefined, '', ' \u202e ', '"-"', 'riverside@garage.example', 'service@bank.example', 'service＠bank.example']) {
+      expect(name(none), String(none)).not.toHaveProperty('sender_name');
+    }
+  });
+
+  it('comes to an email stored before it when its mailbox reads that email again, and wakes nothing', async () => {
+    h = newHarness();
+    await h.collection.sync.start();
+    const email = mkMessage({ source_id: 'a', from: 'riverside@garage.example' });
+    await h.stub.push({ kind: 'created', source_id: 'a', message: email });
+    await h.stub.push({ kind: 'updated', source_id: 'a', message: { ...email, from_name: 'Riverside Garage' } });
+    expect(h.collection.list({ platform: 'mail', slug: 'work' }).map((r) => r.hot_fields.sender_name)).toEqual(['Riverside Garage']);
+    expect(h.events.map((e) => e.event_kind)).toEqual(['created']);
+  });
+});
 
 describe('MailCollection — only a change is an update (D-124)', () => {
   it('emits nothing for a message a restart’s scan lists again as it was', async () => {

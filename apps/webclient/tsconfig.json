@@ -11,6 +11,7 @@
     { "path": "../../packages/transforms" },
     { "path": "../../packages/crypto" },
     { "path": "../../packages/renderer" },
-    { "path": "../../packages/ui-shared" }
+    { "path": "../../packages/ui-shared" },
+    { "path": "../../packages/warehouse-events" }
   ]
 }

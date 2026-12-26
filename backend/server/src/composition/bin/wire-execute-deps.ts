@@ -29,6 +29,10 @@
  */
 
 import { stopAllowing } from '../../stop-allowing.js';
+import { appReader, processPagesRead } from '../../bridges/pages-read.js';
+import { asksWithTool, tellsOfSignInMail } from '../../mail-sign-in-line.js';
+import { createEmailedCodes, type EmailedCodesDeps } from '../../mail-code-offer.js';
+import { createTypedOrigin } from '../../mail-typed-source.js';
 import { aiAutomationCaseOfRun } from '../../ai-automation/run-case.js';
 import { createKitchenDraftStore } from '../../kitchen-draft-store.js';
 import { createKitchenDraftImporter, createKitchenDraftAccess } from '../../kitchen-draft-service.js';
@@ -110,6 +114,7 @@ import {
   type RemoteFileReadDeps,
 } from '../../collections/file/remote-file-byte-resolver.js';
 import { parseRemoteFileRecordId } from '../../file-view-resolver.js';
+import type { MailCollection } from '../../collections/mail/mail-collection.js';
 import type { CollectionRegistry } from '../../collections/registry.js';
 import { sendCapableMailboxes, type SendCapableMailbox } from '../../mail-senders.js';
 import { LOCAL_FILE_READ_MAX_BYTES } from '../../collections/file/file-read-handler.js';
@@ -194,11 +199,17 @@ export interface ComposeExecuteDepsDeps {
    *  nothing here resolves it (the public base URL is not in scope at this
    *  layer). */
   askAnswerLink?: (ask_id: string) => string | undefined;
+  /** D-410 §15.5 (2026-12-17) — forwarded verbatim to the notification block: the line a messenger's ask carries,
+   *  how many more of its kind wait in Approvals. Pass-through only, as `askAnswerLink` is. */
+  askMessengerLine?: (ask_id: string) => Promise<string | undefined>;
   /** D-234 § 234.3 — resolve a recipe's `metadata.owner_surface` to an absolute
    *  webclient link, so the peer-admission entry ask can carry "read it here".
    *  Like `askAnswerLink`, it answers nothing while the server has no public
    *  address, so the ask goes out with no link rather than an unopenable one. */
   ownerSurfaceLink?: (recipe_id: string) => string | undefined;
+  /** 2026-12-25 — forwarded verbatim to the notification block: the server's public address, behind which a notice's page
+   *  of the app goes to every channel but the app itself. Pass-through only, as `askAnswerLink` is. */
+  ownerAppAddress?: () => string | null;
   recipeStore: RecipeStore;
   /** D-221 — server-local Records authority. The engine reaches it only after
    * the ordinary catalog policy, operation-grant, and approval gates admit. */
@@ -243,6 +254,8 @@ export interface ComposeExecuteDepsDeps {
   ownerCheckEvidence?: ExecuteHandlerDeps['ownerCheckEvidence'];
   /** D-410 ruling 16, part 2 — the owner's own checks' mail fact evidence. */
   readOwnerCheckSource?: ExecuteHandlerDeps['readOwnerCheckSource'];
+  /** D-428 §5.3 — see `ExecuteHandlerDeps.startingEmail`. */
+  startingEmail?: ExecuteHandlerDeps['startingEmail'];
   outreachStopListed?: ExecuteHandlerDeps['outreachStopListed'];
   /** D-410 ruling 18 — the AI's second confirmation on a check that vouched. */
   ownerCheckAiConfirm?: ExecuteHandlerDeps['ownerCheckAiConfirm'];
@@ -255,6 +268,8 @@ export interface ComposeExecuteDepsDeps {
   workflows?: ExecuteHandlerDeps['workflows'];
   /** D-410 ruling 23, step 23c — and their states. */
   workflowStates?: ExecuteHandlerDeps['workflowStates'];
+  /** The owner's project an id names. */
+  projectOf?: ExecuteHandlerDeps['projectOf'];
   /** D-410 ruling 16, part 5c — the asks a check whose evidence is a colleague's yes makes, and their answers. */
   ownerCheckPersonAsks?: ExecuteHandlerDeps['ownerCheckPersonAsks'];
   /** D-410 ruling 16, part 5c-2 — and the email that puts one to a colleague. */
@@ -293,6 +308,8 @@ export interface ComposeExecuteDepsDeps {
   crmRecordMirror?: ExecuteHandlerDeps['crmRecordMirror'];
   /** D-336 (spec §52) — a single held call's rows, recorded with the hold for its ask. */
   heldCallDetails?: ExecuteHandlerDeps['heldCallDetails'];
+  /** 2026-12-25 — the commitment, booking or event a call would update, as it is now (`changed-since-written.ts`). */
+  recordNow?: ExecuteHandlerDeps['recordNow'];
   /** D-336 (spec §52) — a held calendar change's event, named on its approval. */
   calendarEventLabel?: ExecuteHandlerDeps['calendarEventLabel'];
   /** Lazy accessor for `executeDeps` itself. The notification block's
@@ -418,6 +435,8 @@ export interface ComposeExecuteDepsDeps {
    *  folder's file) materializes from the owner's disk. Absent ⇒ such an input
    *  fails closed with its reason. */
   collectionRegistry?: CollectionRegistry;
+  /** D-423 P3b — an email's whole text, for one too long to stand in its row. */
+  readMailBody?: (record: import('@recued/contracts').CollectionRecord) => Promise<string | null>;
   /** D-241 P4 — the D-192 remote byte bundle, so the cli executor's
    *  `input_materialize` reader can answer for a `file:remote:*` id (a File
    *  Source mirror row) and not just a CAS blob.
@@ -450,6 +469,8 @@ export interface ComposeExecuteDepsDeps {
    *  gate leaves pause unenforced (the scheduler-pause + webhook-closure
    *  halves still apply where they're wired). */
   isServerPaused?: () => boolean;
+  /** D-419 slice 3 — whether Recued still works on a goal, for a yes to what one asked for. */
+  goalWorks?: (goal_id: string) => boolean | undefined;
   /** D-202 task 4a — read the persisted Switch A/B quality kill-switch state
    *  (server-state `getQualityGateSwitches`). When provided alongside a contract
    *  store, the quality-gate resolver is built and the commit Gateway's
@@ -686,6 +707,8 @@ export const composeExecuteDeps = (
         ? { settledRunResults: deps.settledRunResults }
         : {}),
       ...(deps.askAnswerLink !== undefined ? { askAnswerLink: deps.askAnswerLink } : {}),
+      ...(deps.askMessengerLine !== undefined ? { askMessengerLine: deps.askMessengerLine } : {}),
+      ...(deps.ownerAppAddress !== undefined ? { ownerAppAddress: deps.ownerAppAddress } : {}),
       ...(deps.beforePreflightResume
         ? { beforePreflightResume: deps.beforePreflightResume }
         : {}),
@@ -825,6 +848,9 @@ export const composeExecuteDeps = (
           ...(cliReachableSlugsForPrincipal
             ? { cliReachableSlugsForPrincipal }
             : {}),
+          // The recipes a key was granted and the Records tools they use, as the MCP door names them.
+          recipeStore: deps.recipeStore,
+          ...(deps.recordsStore ? { recordsStore: deps.recordsStore } : {}),
           ...(deps.isLlmGatewayRouteReady
             ? { isLlmGatewayRouteReady: deps.isLlmGatewayRouteReady }
             : {}),
@@ -832,6 +858,7 @@ export const composeExecuteDeps = (
           ...(contractDefinitionStore ? { webhookDoors: { definitionStore: contractDefinitionStore } } : {}),
           // D-341 slice B4 — a reception form's door, the same way.
           ...(contractDefinitionStore ? { receptionDoors: { definitionStore: contractDefinitionStore } } : {}),
+          ...(deps.goalWorks ? { goalWorks: deps.goalWorks } : {}),
         })
       : undefined;
 
@@ -974,6 +1001,11 @@ export const composeExecuteDeps = (
   // …and the hand-off that puts a program run under Warn, at an untested
   // version, on that run's record (its Logs detail).
   const runUntestedTools = createRunUntestedTools();
+  // D-321 — where the owner set a program. One reader: its launch, the check
+  // before a run and an approval in advance all mean the same file.
+  const readOwnerToolPath = deps.contractStore
+    ? (ingredientId: string) => deps.contractStore!.get(OWNER_TOOL_PATH_SCOPE, [ingredientId])?.value
+    : undefined;
   const cliInvocationExecutor = createCliInvocationExecutor({
     inFlightRegistry,
     ...(deps.startSupervisedDaemon
@@ -987,9 +1019,7 @@ export const composeExecuteDeps = (
       ? {
           readOwnerToolVersion: (ingredientId: string) =>
             deps.contractStore!.get(OWNER_TOOL_VERSION_SCOPE, [ingredientId])?.value,
-          // D-321 — where the owner set a program: every launch of it runs that file.
-          readOwnerToolPath: (ingredientId: string) =>
-            deps.contractStore!.get(OWNER_TOOL_PATH_SCOPE, [ingredientId])?.value,
+          readOwnerToolPath,
         }
       : {}),
   });
@@ -1038,6 +1068,13 @@ export const composeExecuteDeps = (
       }
     : undefined;
 
+  // D-423 — the emails that have just come: where a typed number came from, and the sign-in code a step waits for.
+  const emailDeps: EmailedCodesDeps | undefined = deps.collectionRegistry === undefined ? undefined : {
+    mailboxes: () => deps.collectionRegistry!.list().filter(({ platform }) => platform === 'mail'),
+    ...(deps.readMailBody !== undefined ? { readBody: deps.readMailBody } : {}),
+    ...(notificationBlock ? { isOwnAsk: async (ask_id) => (await notificationBlock.getAsk(ask_id)) !== null } : {}),
+    ...(deps.db ? { timeZone: ownerTimeZoneOf(deps.db) } : {}),
+  };
   const executeDeps: ExecuteHandlerDeps = {
     // D-410 slice 1a — Pause AI (D-132) holds an AI automation's every action (§5, §15.3): read live, and only for a
     // run inside one, when it starts and at each gate. The server pause stays a refusal of its own.
@@ -1073,6 +1110,12 @@ export const composeExecuteDeps = (
       browsers: () => deps.executorConfig.bridgeDispatcherRef?.()?.listBrowsers?.(),
     }) } : {}),
     ...(deps.situationAccess ? { situationAccess: deps.situationAccess } : {}),
+    // D-423 — read at each call: what the owner chose for an app holds from its next one.
+    ...(contractDefinitionStore ? { tellsOfSignInMail: tellsOfSignInMail((id) => contractDefinitionStore.get(id), asksWithTool({
+      key: (id) => deps.inboundTokenStore?.getTokenById(id), recipes: deps.recipeStore,
+      pages: (contract_id) => processPagesRead.of(appReader(contract_id)),
+    })) } : {}),
+    ...(emailDeps !== undefined ? { typedOrigin: createTypedOrigin(emailDeps), emailedCodes: createEmailedCodes(emailDeps) } : {}),
     ...(deps.tier1Registry !== undefined ? { tier1Registry: deps.tier1Registry } : {}),
     ...(deps.onTier1Held !== undefined ? { onTier1Held: deps.onTier1Held } : {}),
     ...(deps.runApprovedTier1Write !== undefined ? { runApprovedTier1Write: deps.runApprovedTier1Write } : {}),
@@ -1150,6 +1193,7 @@ export const composeExecuteDeps = (
     // D-336 (spec §50) — the CRM records a held call changes, by name on its approval.
     ...(deps.crmRecordMirror ? { crmRecordMirror: deps.crmRecordMirror } : {}),
     ...(deps.heldCallDetails ? { heldCallDetails: deps.heldCallDetails } : {}),
+    ...(deps.recordNow ? { recordNow: deps.recordNow } : {}),
     ...(deps.calendarEventLabel ? { calendarEventLabel: deps.calendarEventLabel } : {}),
     // D-179 P1 — standing-dish resolution (overlay + audit attribution)
     // + per-dish `context.recipe` continuity snapshots.
@@ -1188,6 +1232,7 @@ export const composeExecuteDeps = (
     ...(deps.opProofs ? { opProofs: deps.opProofs } : {}),
     ...(deps.ownerCheckEvidence ? { ownerCheckEvidence: deps.ownerCheckEvidence } : {}),
     ...(deps.readOwnerCheckSource ? { readOwnerCheckSource: deps.readOwnerCheckSource } : {}),
+    ...(deps.startingEmail ? { startingEmail: deps.startingEmail } : {}),
     ...(deps.outreachStopListed ? { outreachStopListed: deps.outreachStopListed } : {}),
     ...(deps.ownerCheckAiConfirm ? { ownerCheckAiConfirm: deps.ownerCheckAiConfirm } : {}),
     ...(deps.ownerCheckTests ? { ownerCheckTests: deps.ownerCheckTests } : {}),
@@ -1195,6 +1240,7 @@ export const composeExecuteDeps = (
     ...(deps.runDecisions ? { runDecisions: deps.runDecisions } : {}),
     ...(deps.workflows ? { workflows: deps.workflows } : {}),
     ...(deps.workflowStates ? { workflowStates: deps.workflowStates } : {}),
+    ...(deps.projectOf ? { projectOf: deps.projectOf } : {}),
     ...(deps.ownerCheckPersonAsks ? { ownerCheckPersonAsks: deps.ownerCheckPersonAsks } : {}),
     ...(deps.deliverOwnerCheckPersonAsk ? { deliverOwnerCheckPersonAsk: deps.deliverOwnerCheckPersonAsk } : {}),
     ...(deps.remindOwnerCheckPersonAsk ? { remindOwnerCheckPersonAsk: deps.remindOwnerCheckPersonAsk } : {}),
@@ -1204,6 +1250,8 @@ export const composeExecuteDeps = (
     ...(deps.getRunSettledSink !== undefined ? { getRunSettledSink: deps.getRunSettledSink } : {}),
     // D-410 slice 6 — read through the late binding every call, so the gate meets the live service.
     ...(deps.getAiAutomation ? {
+      aiAutomationBookingAllowed: (source: import('@recued/contracts').ExecutionSource, at: number) =>
+        deps.getAiAutomation?.()?.bookingAllowed(source, at) === true,
       aiAutomationCaseSender: async (case_id: string): Promise<string | undefined> => deps.getAiAutomation?.()?.senderOf(case_id),
       // D-410 slice 11 — a run a case's record started is held to that case's sender (ruling 17; §3.4, 11), read from
       // the ledger of what runs nobody watched made; and a refusal of someone else's record moves the case (ruling 12).
@@ -1273,7 +1321,9 @@ export const composeExecuteDeps = (
     // can send (`mail-senders.ts`), read live per run. Absent registry (dbless)
     // ⇒ nothing is settled, as before.
     ...(deps.collectionRegistry !== undefined
-      ? { listSendCapableMailboxes: sendCapableMailboxesOf(deps.collectionRegistry) }
+      ? { listSendCapableMailboxes: sendCapableMailboxesOf(deps.collectionRegistry),
+          ownerMailboxAddresses: () => deps.collectionRegistry!.list()
+            .filter((entry): entry is MailCollection => entry.platform === 'mail').map((box) => box.accountEmail) }
       : {}),
     // D-192 Slice 6b — the same block, threaded as the container-pick notifier.
     // `execute-handler` raises ONE `work_entity.container_pick` ask when a
@@ -1313,12 +1363,8 @@ export const composeExecuteDeps = (
     ...(contractScan ? { contractScan } : {}),
     // D-346 A — a run whose program is gone is refused before it starts: the
     // program read as the launch above reads it, the owner's location included.
-    programPresence: createProgramPresence(deps.contractStore
-      ? {
-          readOwnerToolPath: (ingredientId: string) =>
-            deps.contractStore!.get(OWNER_TOOL_PATH_SCOPE, [ingredientId])?.value,
-        }
-      : {}),
+    programPresence: createProgramPresence({ readOwnerToolPath }),
+    ...(readOwnerToolPath ? { readOwnerToolPath } : {}),
     // D-166 contract_definition — the use-resolution overlay resolver (resolved
     // above). Omitted when no contract store ⇒ the policy gates see no
     // `.<contract_id>` overlay (baseline+snapshot only — additive).

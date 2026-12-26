@@ -14,14 +14,22 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
+/** Which of the two listeners a request came in on: the LAN one (plain http)
+ *  or the public one (TLS). */
+export type PathRouterListener = 'lan' | 'public';
+
 /** Per-role HTTP-shaped handler. The path-router dispatches to the
  *  handler matching the URL path (per `matchesPathRole` from contracts);
  *  cross-role routing is forbidden by construction (each role has
  *  exactly one handler). The handler is responsible for emitting its
- *  own response + closing the stream. */
+ *  own response + closing the stream. The router says which listener the
+ *  request came in on (D-201 Slice 10CC: a webhook given an address in the
+ *  owner's own network takes messages on the LAN one only); a caller with no
+ *  router says nothing, and a handler that needs to know must then refuse. */
 export type PortRequestHandler = (
   req: IncomingMessage,
   res: ServerResponse,
+  listener?: PathRouterListener,
 ) => void | Promise<void>;
 
 /** WebSocket-upgrade handler. Real WS upgrades arrive on the

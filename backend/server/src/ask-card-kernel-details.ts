@@ -10,9 +10,8 @@
  *  event's title sat hidden under "The technical bits".
  *
  *  🔑 THE DECLARED INTERFACE, AS FOR AN INSTALLED ACTION. Rows are the kernel
- *  manifest's own `input` keys the held call carries, in the manifest's order —
- *  never the raw held args, so a value only shows because the kernel declares
- *  it an input. An object input (a calendar `event`, an update's `patch`)
+ *  manifest's own `input` keys the held call carries, in the manifest's order, and
+ *  what it carries beyond them comes after (`withEveryValue`). An object input (a calendar `event`, an update's `patch`)
  *  expands one level into its own rows, because a JSON blob is not a summary.
  *
  *  ⚠ A TIME READS AS A TIME, IN A NAMED ZONE. A `*_at` holding epoch
@@ -28,17 +27,20 @@ import {
   DAY_MS,
   KNOWN_FIELD_NAMES,
   allDayEventDays,
+  dueDayIso,
   getKernelOp,
   kernelOpBackingSlug,
   kernelOpForBackingSlug,
+  mailHtmlWords,
   type ArgEditField,
   type MetaFieldType,
 } from '@recued/contracts';
 
 import {
-  DEFAULT_REVIEW_FIELD_MAX,
   HIDDEN_SECRET_VALUE,
+  isRetryKey,
   isSecretShapedKey,
+  reviewField,
 } from './ask-card-default-details.js';
 import { KERNEL_MANIFESTS } from './kernel-manifests.js';
 
@@ -46,17 +48,14 @@ const KERNEL_INPUTS_BY_SLUG: ReadonlyMap<string, readonly string[]> = new Map(
   KERNEL_MANIFESTS.map((m) => [m.slug, Object.keys(m.input ?? {})]),
 );
 
-/** A retry key says nothing to approve (the same rule as the default rows). */
-const PLUMBING = /idempotency/i;
-
 /** D-335 slice J — inputs whose card row says what they hold rather than showing it. A
  *  sequence's `steps` carry every value it types, a password among them: the ask lists each step
  *  as the page shows it, hiding what goes into a password, sign-in code or card field, and the
- *  row only counts them. */
+ *  row only counts them. The card and the tray show that list below their rows. */
 const SUMMARIZED: Readonly<Record<string, Readonly<Record<string, (value: unknown) => string>>>> = {
   'dom-act': {
     steps: (value) => (Array.isArray(value)
-      ? `${value.length} step${value.length === 1 ? '' : 's'}, listed in the ask` : 'the steps listed in the ask'),
+      ? `${value.length} step${value.length === 1 ? '' : 's'}, listed below` : 'the steps listed below'),
   },
 };
 
@@ -112,6 +111,7 @@ const typeOf = (value: unknown): MetaFieldType => {
 };
 
 interface Row { key: string; value: unknown; prefix: string | null }
+const DUE_LEAVES: ReadonlySet<string> = new Set(['due_at', 'promised_for_at']);
 
 const DAY_TEXT = new Intl.DateTimeFormat('en-GB', {
   weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
@@ -135,16 +135,47 @@ const allDayText = (args: Record<string, unknown>, row: Row): string | undefined
   return `${DAY_TEXT.format(new Date(`${leaf === 'start_at' ? days.first : days.last}T00:00:00Z`)).replace(/,/g, '')} (all day)`;
 };
 
+/** 2026-12-24 — a due kept as a day alone is midnight UTC (`due-day.ts`): in the owner's zone a task due on 15 January
+ *  read "14 Jan 2027, 16:00 PST". Shown as its day. 2026-12-25 — and a commitment's, a bill's due date among them. */
+const dueDayText = (row: Row): string | undefined => {
+  const day = DUE_LEAVES.has(leafOf(row.key)) && typeof row.value === 'number' ? dueDayIso(row.value) : null;
+  return day === null ? undefined : DAY_TEXT.format(new Date(`${day}T00:00:00Z`)).replace(/,/g, '');
+};
+
 /** The kernel manifest slug behind an op id or a backing slug, or null. */
-const kernelSlugOf = (operation_id: string): string | null => {
+export const kernelSlugOf = (operation_id: string): string | null => {
   if (KERNEL_INPUTS_BY_SLUG.has(operation_id)) return operation_id;
   const slug = kernelOpBackingSlug(operation_id);
   return slug !== undefined && KERNEL_INPUTS_BY_SLUG.has(slug) ? slug : null;
 };
 
-/** The rows for a held kernel op, or null when it is not one, carries none of
- *  its declared inputs, or carries more than a summary can hold (the payload
- *  stays in the card's technical details, as for any action). */
+/** 2026-12-25 — the source of an email a call sends as HTML. The card shows its words where it showed this, and keeps
+ *  this under "The technical bits". */
+export const mailSourceOf = (operation_id: string, args: Record<string, unknown>): string | undefined => {
+  const slug = args.body_format === 'html' && typeof args.body === 'string' && args.body.trim() !== '' ? kernelSlugOf(operation_id) : null;
+  return slug !== null && KERNEL_INPUTS_BY_SLUG.get(slug)!.includes('body_format') ? args.body as string : undefined;
+};
+
+/** What two of Recued's actions pass over when it comes blank, whoever left it so: the reminder keeps its text or its time, the
+ *  contact its name. Their approval said "Not set: At" of a reminder that only got a new text, as if its time would go. */
+const PASSED_OVER: ReadonlyMap<string, readonly string[]> = new Map([
+  ['reminder-update', ['text', 'at']], ['contact-upsert', ['display_name', 'last_interaction', 'first_seen']],
+]);
+/** A call's values without those that change nothing. */
+export const withoutPassedOver = (operation_id: string, args: Record<string, unknown>): Record<string, unknown> => {
+  const slug = kernelSlugOf(operation_id);
+  // An event made without a status is confirmed. Its approval must not say “Empty: Status”.
+  if (slug === 'calendar-create' && isPlainRecord(args.event) && (args.event.status === '' || args.event.status === null)) {
+    const { status: _status, ...event } = args.event;
+    return { ...args, event };
+  }
+  const passed = PASSED_OVER.get(slug ?? '');
+  return passed === undefined ? args
+    : Object.fromEntries(Object.entries(args).filter(([key, value]) => !passed.includes(key) || (value !== null && value !== '')));
+};
+
+/** The rows for a held kernel op, or null when it is not one or carries none of
+ *  its declared inputs. */
 export const kernelReviewDetails = (
   operation_id: string,
   args: Record<string, unknown>,
@@ -155,9 +186,10 @@ export const kernelReviewDetails = (
   const entity = opId === undefined ? undefined : getKernelOp(opId)?.entity;
 
   const rows: Row[] = [];
+  const source = mailSourceOf(operation_id, args);
   for (const key of KERNEL_INPUTS_BY_SLUG.get(slug)!) {
-    if (PLUMBING.test(key) || !Object.hasOwn(args, key)) continue;
-    const value = args[key];
+    if (isRetryKey(key) || !Object.hasOwn(args, key)) continue;
+    const value = key === 'body' && source !== undefined ? mailHtmlWords(source) : args[key];
     if (value === undefined) continue;
     const summary = SUMMARIZED[slug]?.[key];
     if (summary !== undefined) {
@@ -186,19 +218,19 @@ export const kernelReviewDetails = (
   const labelled = new Map<string, unknown>();
   for (const row of rows) {
     const leaf = leafOf(row.key);
-    const days = allDayText(args, row);
+    const days = allDayText(args, row) ?? dueDayText(row);
     const instant = days === undefined ? asInstant(leaf, row.value) : undefined;
     const secret = isSecretShapedKey(row.key);
-    // "Slot start", not "Slot start at": the row's value already says when.
+    // "Remind", not "Remind at": the row's value already says when.
     const base = (instant !== undefined || days !== undefined) && leaf.endsWith('_at') ? leaf.slice(0, -3) : leaf;
     // An expanded leaf drops its container's name where the container is
     // implied (`event.summary` → "Summary") and says what it is otherwise
     // (`patch.status` → "New status").
-    let label = row.prefix === null
-      ? Object.hasOwn(INPUT_LABEL, leaf)
-        ? INPUT_LABEL[leaf]!
-        : leaf === 'slug' && entity !== undefined ? SLUG_LABEL[entity] ?? leaf : base
-      : `${EXPANDED_PREFIX_LABEL[row.prefix] ?? `${row.prefix}.`}${base}`;
+    let label = Object.hasOwn(INPUT_LABEL, row.key) ? INPUT_LABEL[row.key]!
+      : row.prefix === null
+        ? leaf === 'slug' && entity !== undefined ? SLUG_LABEL[entity] ?? leaf
+          : leaf === 'key' && entity === 'shared' ? 'saved_as' : base
+        : `${EXPANDED_PREFIX_LABEL[row.prefix] ?? `${row.prefix}.`}${base}`;
     if (labelled.has(label)) {
       // The same fact twice (`event.calendar_id` beside `calendar_id`) is one
       // row, decided on the RAW values; a different value under the same name
@@ -207,13 +239,16 @@ export const kernelReviewDetails = (
       label = row.prefix === null ? row.key : `${row.prefix}.${base}`;
     }
     labelled.set(label, row.value);
-    shown[row.key] = secret ? HIDDEN_SECRET_VALUE : days ?? instant ?? row.value;
+    // A secret inside a list or a group is hidden too, as a pack action's rows hide it. ⛔ A text stays as it is, also one
+    // that holds JSON: what is typed into a field for a password is known by its exact text.
+    shown[row.key] = secret ? HIDDEN_SECRET_VALUE
+      : days ?? instant ?? (typeof row.value === 'string' ? row.value : reviewField(row.key, row.value, 'json').value);
     fields.push({
       key: row.key,
       type: secret || days !== undefined ? 'string' : instant !== undefined ? 'datetime' : typeOf(row.value),
       label,
     });
   }
-  if (fields.length === 0 || fields.length > DEFAULT_REVIEW_FIELD_MAX) return null;
+  if (fields.length === 0) return null;
   return { fields, args: shown };
 };

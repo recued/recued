@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   RETIRED_FLAGS,
+  describeJoinedOption,
+  findJoinedOptions,
   findRetiredFlags,
   getArg,
   getFlag,
@@ -80,6 +82,31 @@ describe('CLI findRetiredFlags', () => {
       '--bind-host', '--data-path', '--db-path', '--host', '--mcp-port',
     ]);
     for (const replacement of RETIRED_FLAGS.values()) expect(replacement.length).toBeGreaterThan(0);
+  });
+});
+
+describe('CLI findJoinedOptions', () => {
+  it('finds an argument that holds several words where one option belongs, each once', () => {
+    // The ChatGPT desktop app's form, with the whole line in one entry (2026-12-20).
+    expect(findJoinedOptions(['--mcp --app chatgpt-desktop'])).toEqual(['--mcp --app chatgpt-desktop']);
+    expect(findJoinedOptions(['--mcp', '--app chatgpt-desktop'])).toEqual(['--app chatgpt-desktop']);
+    expect(findJoinedOptions(['--mcp\t--app', 'x', '--mcp\t--app', '--port 7718='])).toEqual([
+      '--mcp\t--app', '--port 7718=',
+    ]);
+  });
+
+  it('leaves a spaced value alone, after "=" or in its own argument', () => {
+    expect(findJoinedOptions(['--db=/Users/me/My Files/recued.db', 'serve'])).toEqual([]);
+    expect(findJoinedOptions(['--mcp', '--app', 'Claude Desktop'])).toEqual([]);
+    expect(findJoinedOptions(['mcp-key', 'set', '--app', 'my app', '--key-file', '/My Keys/k.txt'])).toEqual([]);
+    expect(findJoinedOptions(['--db', '/x/recued-server.db', '--port', '7717', 'serve'])).toEqual([]);
+  });
+
+  it('shows only option names in a refusal, so a joined key never reaches an app\'s log', () => {
+    expect(describeJoinedOption('--mcp --app chatgpt-desktop')).toBe('--mcp --app …');
+    expect(describeJoinedOption('--token recued_not-a-real-key')).toBe('--token …');
+    expect(describeJoinedOption(' --port 7718 --db=/My Files/x.db ')).toBe('--port … --db=… …');
+    expect(describeJoinedOption('--mcp -s3cret --=x')).toBe('--mcp … …');
   });
 });
 

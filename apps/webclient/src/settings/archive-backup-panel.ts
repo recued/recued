@@ -55,11 +55,12 @@ import { createBackupDisclosure, revealBackupControl } from './backup-disclosure
  *  with test affordances. */
 
 import { isValidRecoveryKey } from '@recued/crypto';
-import { formatClientDateTime } from '@recued/ui-shared';
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import { buildPassportRecoverySummary, renderPassportRecoverySummary, PASSPORT_RECOVERY_SUMMARY_STYLES, type PassportRecoverySummary } from './passport-recovery-summary.js';
 import { mountArchiveImportReceipt, type ArchiveImportReceiptController } from './archive-import-receipt.js';
 import type { RestoreReadinessOptions } from './post-restore-readiness.js';
 import { BackupFormValidationError } from './backup-form-validation.js';
+import { SECRET_STATE_ATTR, secretFieldCss, secretState, secretToggleLabel } from '../shell/secret-on-screen.js';
 import { createArchiveNoteRecoveryPanel, type ArchiveNoteRecoveryPorts } from './archive-note-recovery-panel.js';
 import type {
   ArchiveImportRebind,
@@ -87,6 +88,9 @@ const ARCHIVE_NOTE_RECOVERY_OPEN_ATTR = 'data-archive-note-recovery-open';
 // Export
 export const ARCHIVE_BACKUP_MNEMONIC_ATTR =
   'data-recued-archive-backup-mnemonic';
+/** On each recovery-key box's Show button; its value names the box's own attribute. The boxes
+ *  paint discs until Show (`../shell/secret-on-screen.ts`), and every draw starts covered. */
+export const ARCHIVE_BACKUP_KEY_SHOW_ATTR = 'data-recued-archive-backup-key-show';
 export const ARCHIVE_BACKUP_BLOBS_ATTR = 'data-recued-archive-backup-blobs';
 export const ARCHIVE_BACKUP_PASSPORT_ATTR =
   'data-recued-archive-backup-passport';
@@ -296,6 +300,9 @@ export type ArchiveBackupView =
 export interface MountArchiveBackupPanelOptions {
   importReceipt?: ArchiveImportReceiptController;
   restoreReadiness?: RestoreReadinessOptions;
+  checklist?: HTMLElement;
+  /** The destination remains owned by the remote panel across every repaint. */
+  manualStorage?: HTMLDetailsElement;
   /** Host element the panel renders into. */
   host: HTMLElement;
   /** DOM document seam. Defaults to `globalThis.document`. */
@@ -372,7 +379,7 @@ export interface ArchiveBackupPanelMount {
   clickRestore(): void;
   setRestorePath(value: string): void;
   /** Open a staged remote copy for ordinary key entry and read-only preview. */
-  openStagedRestore(stagedName: string): boolean;
+  openStagedRestore(stagedName: string, reveal?: () => void): boolean;
   setRestoreMnemonic(value: string): void;
   setRestoreCurrentRealmKey(value: string): void;
   /** M4b.2 — drive a restore-via-upload of the picked file (the file <input>
@@ -402,7 +409,7 @@ export interface ArchiveBackupPanelMount {
 
 const COPY = {
   menu_body:
-    'Save your data in one encrypted file, or restore a previous backup. Keep your 24-word recovery key separately; you need it to restore.',
+    'Keep your 24-word recovery key separate from your encrypted backup. You’ll need it to restore.',
   backup_cta: 'Back up all my data',
   restore_cta: 'Restore from a backup',
   passport_only_cta: 'Save just this server’s identity',
@@ -582,6 +589,16 @@ ${PASSPORT_RECOVERY_SUMMARY_STYLES}
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
+}
+${secretFieldCss(`[${ARCHIVE_BACKUP_PANEL_ATTR}]`)}
+[${ARCHIVE_BACKUP_PANEL_ATTR}] .archive-backup-secret-field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+[${ARCHIVE_BACKUP_PANEL_ATTR}] .archive-backup-secret-field > .archive-backup-field {
+  align-self: stretch;
 }
 [${ARCHIVE_BACKUP_PANEL_ATTR}] .archive-backup-toggle {
   display: flex;
@@ -823,6 +840,7 @@ export const mountArchiveBackupPanel = (
   const detachReceipt = opts.importReceipt === undefined ? () => undefined
     : mountArchiveImportReceipt({ host: receiptHost, document: doc, controller: opts.importReceipt,
       ...(opts.restoreReadiness === undefined ? {} : { readiness: opts.restoreReadiness }),
+      ...(opts.checklist ? { checklist: opts.checklist } : {}),
       onDismissFocus: () => {
         for (const attr of [ARCHIVE_RESTORE_START_BTN_ATTR, ARCHIVE_RESTORE_MNEMONIC_ATTR,
           ARCHIVE_BACKUP_MNEMONIC_ATTR, ARCHIVE_RESTORE_ARM_ATTR, ARCHIVE_BACKUP_CANCEL_BTN_ATTR]) {
@@ -1554,6 +1572,7 @@ export const mountArchiveBackupPanel = (
     textarea.setAttribute('autocomplete', 'off');
     textarea.setAttribute('spellcheck', 'false');
     textarea.setAttribute('rows', '3');
+    textarea.setAttribute(SECRET_STATE_ATTR, secretState(false));
     textarea.placeholder = COPY.mnemonic_placeholder;
     textarea.value = value;
     textarea.addEventListener('input', () => {
@@ -1565,6 +1584,28 @@ export const mountArchiveBackupPanel = (
       }
     });
     return textarea;
+  };
+
+  /** A recovery-key box under its label, and its Show button outside the label (inside, the
+   *  button's words would join the box's accessible name). */
+  const makeMnemonicEntry = (
+    labelText: string,
+    attr: string,
+    value: string,
+    onInput: (v: string) => void,
+  ): HTMLDivElement => {
+    const textarea = makeMnemonicField(attr, value, onInput);
+    const entry = doc.createElement('div');
+    entry.className = 'archive-backup-secret-field';
+    entry.appendChild(makeField(labelText, textarea));
+    const toggle = makeButton(secretToggleLabel(false, 'the key'), ARCHIVE_BACKUP_KEY_SHOW_ATTR, 'secondary', () => {
+      const shown = textarea.getAttribute(SECRET_STATE_ATTR) !== 'shown';
+      textarea.setAttribute(SECRET_STATE_ATTR, secretState(shown));
+      toggle.textContent = secretToggleLabel(shown, 'the key');
+    });
+    toggle.setAttribute(ARCHIVE_BACKUP_KEY_SHOW_ATTR, attr);
+    entry.appendChild(toggle);
+    return entry;
   };
 
   /** A visible label wrapping its control so the field keeps a stable
@@ -1629,6 +1670,7 @@ export const mountArchiveBackupPanel = (
         () => {
           resetFlowState();
           setView('export-entry', ARCHIVE_BACKUP_MNEMONIC_ATTR);
+          if (opts.manualStorage) flowHost.scrollIntoView?.({ block: 'center' });
         },
       ),
     );
@@ -1657,6 +1699,8 @@ export const mountArchiveBackupPanel = (
     ));
     block.appendChild(actions);
 
+    if (opts.manualStorage) block.appendChild(opts.manualStorage);
+
     // Separate lightweight action — a standalone identity-passport export for
     // support / audit. The migration use is covered by the in-archive embed, so
     // this drives only the no-confirm `support_redacted` profile. Gated on the
@@ -1683,13 +1727,16 @@ export const mountArchiveBackupPanel = (
 
   const renderExportEntry = (block: HTMLElement): void => {
     block.appendChild(makeBody(COPY.export_body));
-    block.appendChild(makeField(
+    block.appendChild(makeMnemonicEntry(
       COPY.export_key_label,
-      makeMnemonicField(ARCHIVE_BACKUP_MNEMONIC_ATTR, exportMnemonic, (v) => {
+      ARCHIVE_BACKUP_MNEMONIC_ATTR,
+      exportMnemonic,
+      (v) => {
         exportMnemonic = v;
-      }),
+      },
     ));
 
+    if (opts.manualStorage) block.appendChild(opts.manualStorage);
     block.appendChild(
       makeToggle(
         ARCHIVE_BACKUP_BLOBS_ATTR,
@@ -1901,11 +1948,13 @@ export const mountArchiveBackupPanel = (
     });
     block.appendChild(makeField(COPY.restore_path_label, pathInput));
 
-    block.appendChild(makeField(
+    block.appendChild(makeMnemonicEntry(
       COPY.restore_key_label,
-      makeMnemonicField(ARCHIVE_RESTORE_MNEMONIC_ATTR, restoreMnemonic, (v) => {
+      ARCHIVE_RESTORE_MNEMONIC_ATTR,
+      restoreMnemonic,
+      (v) => {
         restoreMnemonic = v;
-      }),
+      },
     ));
 
     const result = makeResultLine();
@@ -1998,8 +2047,8 @@ export const mountArchiveBackupPanel = (
         invalidText: manifest.exported_at,
       });
       records.textContent = uncounted.length > 0
-        ? `at least ${manifest.record_count.toLocaleString()} records from ${exportedAt}`
-        : `${manifest.record_count.toLocaleString()} records from ${exportedAt}`;
+        ? `at least ${counted(manifest.record_count, 'record')} from ${exportedAt}`
+        : `${counted(manifest.record_count, 'record')} from ${exportedAt}`;
       summary.appendChild(records);
       if (uncounted.length > 0) {
         const note = doc.createElement('div');
@@ -2060,15 +2109,13 @@ export const mountArchiveBackupPanel = (
       xwarn.textContent = COPY.cross_realm_warning;
       block.appendChild(xwarn);
 
-      block.appendChild(makeField(
+      block.appendChild(makeMnemonicEntry(
         COPY.realm_key_label,
-        makeMnemonicField(
-          ARCHIVE_RESTORE_REALM_KEY_ATTR,
-          restoreCurrentRealmKey,
-          (v) => {
-            restoreCurrentRealmKey = v;
-          },
-        ),
+        ARCHIVE_RESTORE_REALM_KEY_ATTR,
+        restoreCurrentRealmKey,
+        (v) => {
+          restoreCurrentRealmKey = v;
+        },
       ));
     }
 
@@ -2357,10 +2404,14 @@ export const mountArchiveBackupPanel = (
       if (disposed) return;
       restorePath = value;
     },
-    openStagedRestore: (stagedName: string) => {
+    openStagedRestore: (stagedName: string, reveal?: () => void) => {
       if (disposed || !/^recued-upload-[0-9a-f]{32}\.recued\.archive$/u.test(stagedName)
         || ['export-running', 'restore-busy', 'restore-committed', 'restore-notes', 'passport-exporting'].includes(view)
         || restoreUploadCancel !== null || downloading) return false;
+      // An explicit handoff from Saved copies must not silently replace
+      // an unfinished form in a different tab.
+      if (reveal && (view === 'export-entry' || view === 'restore-entry' || view === 'restore-preview')) return false;
+      reveal?.();
       resetFlowState(); restorePath = stagedName;
       setView('restore-entry', ARCHIVE_RESTORE_MNEMONIC_ATTR); return true;
     },

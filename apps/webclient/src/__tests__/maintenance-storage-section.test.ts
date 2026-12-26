@@ -193,6 +193,28 @@ describe('Server ▸ Maintenance — storage read-out', () => {
     m.dispose();
   });
 
+  it('retires the local cooldown receipt when the server reports a newer reclaim', async () => {
+    const lastReclaim = (at: number, bytes_freed: number) => {
+      const snapshot = pressure();
+      Object.assign(snapshot.pressure_details.per_surface[1]!, { last_reclaim: { at, bytes_freed, success: true } });
+      return snapshot;
+    };
+    const initial = lastReclaim(800_000, 2 * MB);
+    const runServerStatus = vi.fn().mockResolvedValueOnce(initial).mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(lastReclaim(950_000, 5 * MB));
+    const { host, click, m } = mount({
+      runServerStatus, runReclaim: async () => ({ ran: false, bytes_freed: 0 }),
+    });
+    await m.whenLoaded();
+    click('maintenance-storage-reclaim', 'cache');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(host.innerHTML).toContain('already ran recently');
+    await m.refresh();
+    expect(host.innerHTML).not.toContain('already ran recently');
+    expect(host.innerHTML).toContain('freed 5.0 MB');
+    m.dispose();
+  });
+
   it('a FAILED reclaim shows its error on the row, not as a page error', async () => {
     const runReclaim = vi.fn(async () => { throw new Error('gate halted'); });
     const { host, click, m } = mount({ runReclaim });

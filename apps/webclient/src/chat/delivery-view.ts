@@ -1,3 +1,4 @@
+import { formatClientDateTime, counted } from '@recued/ui-shared';
 import type { ChatDeliveryItem, ChatDeliveryListRequest, ChatDeliverySnapshot, ChatDeliveryState } from '@recued/contracts';
 
 export interface ChatDeliveryClient {
@@ -186,7 +187,7 @@ export const createChatDeliveryView = (conn: ChatDeliveryClient, changed: () => 
     const text = doc.createElement('p');
     text.textContent = details.plan === 'native' ? 'Received on Messenger.'
       : details.plan === 'legacy' ? 'Only the text was sent. The files were not.'
-        : details.text ? `Text: ${details.text.sent_parts}/${details.text.total_parts} parts delivered.` : 'The text has not been sent.';
+        : details.text ? `Text: ${details.text.sent_parts} of ${counted(details.text.total_parts, 'part')} delivered.` : 'The text has not been sent.';
     host.append(text);
     if (details.attachments.length) {
       const files = doc.createElement('ul'); files.setAttribute('data-delivery-files', '');
@@ -214,7 +215,7 @@ export const createChatDeliveryView = (conn: ChatDeliveryClient, changed: () => 
     if (message) {
       const label = `${message.role === 'user' ? 'You' : 'Assistant'}: ${message.snippet || 'Attachment message'}`;
       row.append(control(doc, session, `${scope}:${item.delivery_id}:open`, label, async () => open(session, item.message_id)));
-      const time = doc.createElement('time'); time.textContent = new Date(message.ts).toLocaleString(); row.append(time);
+      const time = doc.createElement('time'); time.textContent = formatClientDateTime(message.ts); row.append(time);
     } else row.append(control(doc, session, `${scope}:${item.delivery_id}:open`, 'Go to message', async () => open(session, item.message_id)));
     const status = doc.createElement('p'); status.textContent = statusLabel(item);
     row.append(status, describe(doc, item), actions(doc, session, item, scope));
@@ -239,7 +240,7 @@ export const createChatDeliveryView = (conn: ChatDeliveryClient, changed: () => 
       }
       const pending = snapshot.deliveries.map(item => s.messages.get(item.message_id)?.item ?? item).filter(item => item.state !== 'sent' && item.state !== 'skipped');
       for (const item of pending.slice(0, 5)) root.append(deliveryRow(doc, session, item, 'overview'));
-      if (snapshot.pending_count > 5) { const more = doc.createElement('p'); more.textContent = `${snapshot.pending_count - 5} more messages waiting`; root.append(more); }
+      if (snapshot.pending_count > 5) { const more = doc.createElement('p'); more.textContent = `${counted(snapshot.pending_count - 5, 'more message')} waiting`; root.append(more); }
       if (snapshot.details_available) {
         root.append(control(doc, session, 'history:toggle', s.history.open ? 'Hide delivery history' : 'Delivery history', async () => {
           s.history.open = !s.history.open; s.history.version++; s.history.cursors = [undefined]; s.history.page = undefined;

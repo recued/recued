@@ -36,8 +36,9 @@
  *  Spec: D-210 § A.8 slice 3d. */
 
 import { PREFLIGHT_HANDLER_KIND } from '@recued/gateway';
-import type { ArgEditField, InboxItem } from '@recued/contracts';
+import { TRIGGER_PREAPPROVAL_OPTION_ID, type ArgEditField, type InboxItem } from '@recued/contracts';
 import { resolveAskLandingVia, type ChannelName, type PendingAsk } from '@recued/notification';
+import { askLandingTimeZone, asksAboutOneCall, readArgPath, type AskLandingDetailResolverDeps } from './ask-landing-held-op-details.js';
 import { epochMsToZonedWallClock, zonedWallClockToEpochMs } from './ports/reception/processors/intake-destination-mapping.js';
 
 /** The approve option id on a `gateway.preflight` ask. Edits only mean
@@ -128,23 +129,6 @@ const sameValue = (a: unknown, b: unknown): boolean => {
   }
 };
 
-/** Read an arg by declared key — literal-first, then a dotted walk. Mirrors
- *  `readArgPath` in the read half; kept in step with it deliberately, since
- *  a changed value is decided by comparing against exactly what that side
- *  rendered. */
-const readArgPath = (args: Record<string, unknown>, key: string): unknown => {
-  if (Object.hasOwn(args, key)) return args[key];
-  if (!key.includes('.')) return undefined;
-  let cursor: unknown = args;
-  for (const segment of key.split('.')) {
-    if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor)) {
-      return undefined;
-    }
-    cursor = (cursor as Record<string, unknown>)[segment];
-  }
-  return cursor;
-};
-
 /** Turn the raw submitted strings into the `edits` payload the approve
  *  funnel takes — CHANGED FIELDS ONLY.
  *
@@ -208,7 +192,12 @@ export const buildEditsFromSubmission = (
     // approved an untouched form. Same equivalence the read half states.
     const normalized = field.type === 'boolean' ? prefill === true : prefill;
     if (sameValue(coerced.value, normalized)) continue;
-    edits[field.key] = coerced.value;
+    // A box that was empty before is no change. The workflow may send that
+    // value empty on purpose, and the approval said so.
+    if (coerced.value === undefined && (prefill === null || prefill === '')) continue;
+    // ⛔ An emptied field is `null`, as from the app: `undefined` is lost when
+    // the hold is saved, and the value the owner deleted would be sent.
+    edits[field.key] = coerced.value === undefined ? null : coerced.value;
   }
   return { ok: true, edits };
 };
@@ -228,17 +217,13 @@ export interface AskLandingEditApprovalDeps {
     edits: Record<string, unknown>;
     ask_id: string;
     via: ChannelName;
-  }) => Promise<{ released: boolean; reason?: string }>;
-  readonly timeZone?: string;
+    /** The owner chose what also allows later ones; which of the two the ask offers, the funnel reads from the ask. */
+    allow?: true;
+  }) => Promise<{ released: boolean; reason?: string; /** Why not, for the owner to read. */ message?: string }>;
+  /** The owner's zone and the batch reader, as the read half has them (`AskLandingDetailResolverDeps`). */
+  readonly timeZone?: AskLandingDetailResolverDeps['timeZone'];
+  readonly getBatch?: AskLandingDetailResolverDeps['getBatch'];
 }
-
-const resolveDefaultTimeZone = (): string => {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-};
 
 /** Build the `/ask` port's `submitEditedApproval` closure.
  *
@@ -252,30 +237,23 @@ export const createAskLandingEditApproval = (
   rawEdits: Record<string, string>;
   via?: ChannelName;
 }) => Promise<AskLandingEditApprovalResult>) => {
-  const timeZone = deps.timeZone ?? resolveDefaultTimeZone();
-
   return async ({ ask, option, rawEdits, via }): Promise<AskLandingEditApprovalResult> => {
     // Edits ride ONLY an approve. `deny` with edits is incoherent (there is
-    // nothing to commit), and `allow_session` with edits is refused by the
+    // nothing to commit), and allowing later ones with edits is refused by the
     // funnel itself (D-177 N.14 — an edited approval is proof the pipe's
-    // output wasn't right, so it earns no standing trust). Saying that here
+    // output wasn't right, so it earns no standing trust). Saying that below
     // turns a 400 into an instruction.
-    if (option !== ASK_APPROVE_OPTION) {
-      return {
-        ok: false,
-        message:
-          option === 'allow_session'
-            ? 'Changing a value cannot be combined with allowing this session — approve the edited request instead.'
-            : 'Changes can only be submitted with Approve.',
-      };
+    const allow = option === 'allow_session' || option === TRIGGER_PREAPPROVAL_OPTION_ID;
+    if (option !== ASK_APPROVE_OPTION && !allow) {
+      return { ok: false, message: 'Changes can only be submitted with Approve.' };
     }
     if (ask.handler_kind !== PREFLIGHT_HANDLER_KIND) {
       return { ok: false, message: 'This request cannot be edited.' };
     }
-    // A batched ask covers N members behind ONE checkpoint_id — the same
-    // fence the read half applies. It renders no controls there, so reaching
-    // this is a tampered body.
-    if (ask.handler_payload.batch_id !== undefined) {
+    // A batch of several covers N members behind ONE checkpoint_id — the same
+    // fence the read half applies, asked again here. It renders no controls
+    // there, so reaching this is a tampered body.
+    if (!await asksAboutOneCall(ask, deps.getBatch)) {
       return { ok: false, message: 'This request cannot be edited.' };
     }
     // 🔑 The hold is DERIVED from the ask, never accepted from the body.
@@ -292,18 +270,25 @@ export const createAskLandingEditApproval = (
       };
     }
 
-    const built = buildEditsFromSubmission(item, rawEdits, timeZone);
+    const built = buildEditsFromSubmission(item, rawEdits, askLandingTimeZone(item, deps.timeZone));
     if (!built.ok) return { ok: false, message: built.message };
+    // ⛔ ONLY WHERE SOMETHING WAS CHANGED. A form posts its boxes with every choice, so until 2026-12-26 "Allow this session"
+    // said this to an owner who had touched nothing, and could not be chosen on the page at all.
+    if (allow && Object.keys(built.edits).length > 0) {
+      return { ok: false, message: option === 'allow_session'
+        ? 'Changing a value cannot be combined with allowing this session — approve the edited request instead.'
+        : 'Changing a value cannot be combined with allowing later requests — approve the edited request instead.' };
+    }
 
     const result = await deps.approve({ hold_id, edits: built.edits, ask_id: ask.ask_id,
-      via: resolveAskLandingVia(via) });
+      via: resolveAskLandingVia(via), ...(allow ? { allow } : {}) });
     if (!result.released) {
       return {
         ok: false,
-        message:
-          result.reason === 'not_configured'
+        message: result.message ??
+          (result.reason === 'not_configured'
             ? 'This server cannot release the request right now.'
-            : 'The request could not be approved.',
+            : 'The request could not be approved.'),
       };
     }
     return { ok: true };

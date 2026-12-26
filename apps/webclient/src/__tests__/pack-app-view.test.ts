@@ -1,3 +1,4 @@
+import { REVIEW_CANCEL, REVIEW_CONFIRM, REVIEW_RETRY } from '../packs/pack-activation.js';
 import { describe, expect, it, vi } from 'vitest';
 import { RpcError } from '@recued/contracts';
 import { PACK_INSTALL_OFFER_ATTR } from '../shell/pack-install-offer.js';
@@ -453,6 +454,47 @@ const typeResultFilter = (
   }
 };
 
+describe('pack app lists without their codes (D-282 B7)', () => {
+  it('keeps the tick under a list when the page is drawn again', async () => {
+    const list = () => ({
+      ...copyableResult(),
+      output: { sidebar: [], render: [{
+        type: 'table',
+        data: {
+          columns: [{ field: 'id', label: 'Set id' }, { field: 'label', label: 'Set' }],
+          rows: [{ id: 'rec_d6460f8a-0062-4c1e-9b0a-5f0f3b8f7a11', label: 'Garden wall' }],
+        },
+      }] },
+    } as unknown as ServerExecuteResponse);
+    const rig = mount(async () => list());
+    await settle();
+    const drawn = /data-recued-result-codes="([^"]*)"( checked)?/u;
+    const [, key, before] = drawn.exec(rig.root.innerHTML) ?? [];
+    expect(key).toBeDefined();
+    expect(before).toBeUndefined();
+
+    const press = (checked: boolean): void => {
+      for (const listener of rig.root.listeners.get('change') ?? []) {
+        listener({
+          type: 'change',
+          target: {
+            checked,
+            dataset: {},
+            closest: () => null,
+            getAttribute: (name: string) => (name === 'data-recued-result-codes' ? key : null),
+          },
+        } as unknown as Event);
+      }
+    };
+    press(true);
+    emitPackControl(rig.root, PACK_APP_REFRESH_ATTR);
+    await settle();
+    expect(drawn.exec(rig.root.innerHTML)?.[2]).toBe(' checked');
+    press(false);
+    rig.view.dispose();
+  });
+});
+
 describe('pack app shared copyable results', () => {
 
   it('copies the returned value through the Pack host', async () => {
@@ -520,14 +562,14 @@ describe('pack app shared record-field results', () => {
 
 describe('pack app shared AI-analysis results', () => {
 
-  it('renders curated analysis and raw fallback data through the Pack host', async () => {
+  it('renders curated analysis and any other answer through the Pack host', async () => {
     const rig = mount(async () => aiAnalysisResult());
     await settle();
 
     expect(rig.root.innerHTML.match(/class="block ai-block"/g)).toHaveLength(2);
     expect(rig.root.innerHTML).toContain('Customer follow-up');
     expect(rig.root.innerHTML).toContain('class="ai-points"');
-    expect(rig.root.innerHTML).toContain('class="ai-json"');
+    expect(rig.root.innerHTML).toContain('class="ai-text"');
     rig.view.dispose();
   });
 });
@@ -1167,7 +1209,7 @@ describe('pack app reactive defaults', () => {
 
     expect(rig.root.innerHTML).toContain('Look after the Recipes this Pack starts on its own, below.');
     expect(rig.root.innerHTML).toContain('Runs on its own');
-    expect(rig.root.innerHTML).toContain('These start on their own once switched on');
+    expect(rig.root.innerHTML).toContain('every minute');
     expect(rig.root.innerHTML).toContain(
       `${PACK_APP_AUTOMATION_ATTR}="sync-provider-events"`,
     );
@@ -1359,10 +1401,12 @@ describe('D-321 W1 — Runs on its own', () => {
   const server = (refuse: Record<string, string> = {}) => {
     let dishes: Dish[] = [dish('closure-timeout', false)];
     const callers: PackAppAutomationDishes = {
-      list: vi.fn(async () => ({ dishes })),
-      defaults: vi.fn(async ({ recipe_id }: { recipe_id: string }) => ({ config_overlay: { template: `${recipe_id}-template` } })),
+      list: vi.fn(async () => ({ dishes, first_setup_supported: true as const })),
+      defaults: vi.fn(async ({ recipe_id }: { recipe_id: string }) => ({
+        first_setup_supported: true as const, config_overlay: { template: `${recipe_id}-template` },
+      })),
       create: vi.fn(async ({ recipe_id }: { recipe_id: string }) => {
-        if (refuse[recipe_id] !== undefined) throw new Error(refuse[recipe_id]);
+        if (refuse[recipe_id] !== undefined) throw Object.assign(new Error(refuse[recipe_id]), { code: 'dish_connection_missing' });
         dishes = [...dishes, dish(recipe_id, true)];
         return { dish: dish(recipe_id, true) };
       }),
@@ -1384,11 +1428,11 @@ describe('D-321 W1 — Runs on its own', () => {
     expect(stateOn(html, 'closure-timeout')).toBe('off');
     expect(stateOn(html, 'weekly-digest')).toBe('not_switched_on');
     expect(card(html, 'closure-watch')).toContain('>Not switched on<');
-    expect(card(html, 'weekly-digest')).toContain('From Digests');
+    expect(html).toContain('From Digests');
+    expect(html.indexOf('From Digests')).toBeLessThan(html.indexOf('Weekly digest'));
     expect(card(html, 'closure-watch')).not.toContain('From ');
-    expect(html).toContain('2 of them are not switched on, so they do nothing yet.');
     expect(html).toContain(`${PACK_APP_SWITCH_ON_ALL_ATTR}=""`);
-    expect(html).toContain('>Switch on all 2</button>');
+    expect(html).toContain('>Review 2 automations</button>');
     rig.view.dispose();
   });
 
@@ -1401,17 +1445,23 @@ describe('D-321 W1 — Runs on its own', () => {
     emitPackControl(rig.root, PACK_APP_SWITCH_ON_ALL_ATTR);
     await settle();
     await settle();
+    expect(callers.create).not.toHaveBeenCalled();
+    expect(rig.root.innerHTML).not.toContain('weekly-digest-template');
+    emitPackControl(rig.root, REVIEW_CONFIRM);
+    emitPackControl(rig.root, REVIEW_CONFIRM);
+    await settle();
+    await settle();
     // The one the owner switched off stays off: Switch on all never resumes it.
     expect((callers.create as ReturnType<typeof vi.fn>).mock.calls.map(([args]) => args)).toEqual([
-      { recipe_id: 'closure-watch', config_overlay: { template: 'closure-watch-template' } },
-      { recipe_id: 'weekly-digest', config_overlay: { template: 'weekly-digest-template' } },
+      { recipe_id: 'closure-watch', first_for_hash: watcher.recipe_hash, config_overlay: { template: 'closure-watch-template' } },
+      { recipe_id: 'weekly-digest', first_for_hash: digest.recipe_hash, config_overlay: { template: 'weekly-digest-template' } },
     ]);
     const html = rig.root.innerHTML;
     expect(stateOn(html, 'closure-watch')).toBe('on');
     expect(stateOn(html, 'weekly-digest')).toBe('on');
     expect(stateOn(html, 'closure-timeout')).toBe('off');
-    expect(html).toContain(`${PACK_APP_SWITCH_ON_OUTCOME_ATTR}=""`);
-    expect(html).toContain('Switched on 2.');
+    expect(html).toContain(PACK_APP_SWITCH_ON_OUTCOME_ATTR);
+    expect(html.match(/Setup saved/g)).toHaveLength(2);
     expect(html).not.toContain(`${PACK_APP_SWITCH_ON_ALL_ATTR}=""`);
     rig.view.dispose();
   });
@@ -1426,12 +1476,72 @@ describe('D-321 W1 — Runs on its own', () => {
     emitPackControl(rig.root, PACK_APP_SWITCH_ON_ALL_ATTR);
     await settle();
     await settle();
+    emitPackControl(rig.root, REVIEW_CONFIRM);
+    await settle();
+    await settle();
     const html = rig.root.innerHTML;
-    expect(html).toContain('Switched on 1 of 2. This one was not:');
-    expect(html).toContain('<strong>Weekly digest</strong>: Weekly digest needs a mailbox to read.');
-    expect(html).toContain('href="#automation/weekly-digest">Switch it on in Automation</a>');
+    expect(html).toContain('Setup saved');
+    expect(html).toContain('Weekly digest needs a mailbox to read.');
+    expect(html).toContain('href="#automation/weekly-digest"');
     expect(stateOn(html, 'weekly-digest')).toBe('not_switched_on');
-    expect(html).toContain('>Switch it on</button>');
+    expect(html).toContain('>Review Weekly digest</button>');
+    rig.view.dispose();
+  });
+
+  it('never creates on a server that cannot enforce first setup, or after cancelling a review', async () => {
+    const callers = server();
+    const legacy = mount(vi.fn<PackAppExecuteCaller>(), {
+      surface: runsOnItsOwn, automationDishes: { ...callers, list: async () => ({ dishes: [] }) },
+    });
+    await settle();
+    expect(legacy.root.innerHTML).not.toContain(PACK_APP_SWITCH_ON_ALL_ATTR);
+    emitPackControl(legacy.root, PACK_APP_SWITCH_ON_ALL_ATTR);
+    expect(callers.defaults).not.toHaveBeenCalled();
+    legacy.view.dispose();
+    const rig = mount(vi.fn<PackAppExecuteCaller>(), { surface: runsOnItsOwn, automationDishes: callers });
+    await settle();
+    emitPackControl(rig.root, PACK_APP_SWITCH_ON_ALL_ATTR);
+    expect(rig.view.hasInFlightWork()).toBe(true);
+    emitPackControl(rig.root, REVIEW_CANCEL);
+    await settle();
+    emitPackControl(rig.root, REVIEW_CONFIRM);
+    expect(callers.create).not.toHaveBeenCalled();
+    expect(rig.view.hasInFlightWork()).toBe(false);
+    rig.view.dispose();
+  });
+
+  it('keeps confirmed saves during a read outage and reconciles an ambiguous reply without replay', async () => {
+    const callers = server();
+    const create = callers.create;
+    const list = callers.list;
+    let unavailable = false;
+    const rig = mount(vi.fn<PackAppExecuteCaller>(), { surface: runsOnItsOwn, automationDishes: {
+      ...callers,
+      list: async () => {
+        if (unavailable) throw new Error('List unavailable');
+        return list();
+      },
+      create: async args => {
+        const reply = await create(args);
+        if (args.recipe_id === digest.recipe_id) throw Object.assign(new Error('lost'), { code: 'timeout' });
+        return reply;
+      },
+    } });
+    await settle();
+    emitPackControl(rig.root, PACK_APP_SWITCH_ON_ALL_ATTR);
+    await settle();
+    unavailable = true;
+    emitPackControl(rig.root, REVIEW_CONFIRM);
+    await settle();
+    await settle();
+    expect(rig.root.innerHTML).toContain('Setup saved');
+    expect(rig.root.innerHTML).toContain('Save unconfirmed');
+    expect(stateOn(rig.root.innerHTML, digest.recipe_id)).toBeUndefined();
+    unavailable = false;
+    emitPackControl(rig.root, REVIEW_RETRY);
+    await settle();
+    expect(rig.root.innerHTML).toContain('Now on');
+    expect(create).toHaveBeenCalledTimes(2);
     rig.view.dispose();
   });
 
@@ -1449,7 +1559,7 @@ describe('D-321 W1 — Runs on its own', () => {
       automationDishes: { ...server(), list: async () => { throw new Error('server unreachable'); } },
     });
     await settle();
-    expect(failing.root.innerHTML).toContain('Recued could not read which of these are switched on: server unreachable');
+    expect(failing.root.innerHTML).toContain('server unreachable');
     expect(failing.root.innerHTML).not.toContain(PACK_APP_SWITCH_ON_ALL_ATTR);
     failing.view.dispose();
   });

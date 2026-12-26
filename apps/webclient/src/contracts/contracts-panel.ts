@@ -58,7 +58,7 @@ import {
   type ContractLifecycleState,
   type ContractScope,
 } from '@recued/contracts';
-import { USAGE_CAP_PERIOD_REMAINING_SUFFIX } from '@recued/ui-shared';
+import { USAGE_CAP_PERIOD_REMAINING_SUFFIX, formatClientDateTime } from '@recued/ui-shared';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -185,10 +185,8 @@ const errMessage = (err: unknown): string =>
 /** Format an epoch-ms timestamp as a short local date+time. Pure given the
  *  ambient locale (no clock read). */
 const formatTimestamp = (ms: number): string => {
-  const d = new Date(ms);
-  // `toLocaleString` is locale/TZ-dependent; the panel only needs a legible
-  // stamp, not a canonical one. A non-finite ms (shouldn't happen) → '—'.
-  return Number.isFinite(ms) ? d.toLocaleString() : '—';
+  // A non-finite ms (shouldn't happen) → '—'.
+  return Number.isFinite(ms) ? formatClientDateTime(ms) : '—';
 };
 
 /** Format an epoch-ms expiry as a short local date (no time — expiry is authored
@@ -211,7 +209,7 @@ const scopeFacets = (scope: ContractScope): string[] => {
   axis('channels', scope.channels);
   axis('actors', scope.actors);
   axis('ingredients', scope.ingredient_ids);
-  axis('operations', scope.operation_ids);
+  axis('actions', scope.operation_ids);
   axis('connections', scope.connection_names);
   return parts.length > 0 ? parts : ['Everything (any channel, anyone, any ingredient)'];
 };

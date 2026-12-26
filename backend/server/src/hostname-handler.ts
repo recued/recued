@@ -14,6 +14,7 @@ import {
   isHostnameCertSource,
   isHostnameOwnershipStatus,
   isHostnameVerificationMethod,
+  isProgramPort,
   evaluateCustomDomainIssuanceEligibility,
   projectHostname,
   zoneByLabel,
@@ -34,6 +35,8 @@ import {
   type HostnameRemoveRequest,
   type HostnameRemoveResponse,
   type HostnameSetAddressUseRequest,
+  type HostnameSetProgramRequest,
+  type HostnameSetProgramResponse,
   type HostnameUpdateRequest,
   type ServerRpcRegistry,
 } from '@recued/contracts';
@@ -88,6 +91,14 @@ export interface HostnameRpcDeps {
   /** Webhooks set up at their vendor with the current address — each stops
    *  until updated there if the webhooks address moves. Absent ⇒ 0. */
   countRegisteredWebhooks?: () => number;
+  /** D-425 — the port visitors come in by, which a name that opens a program
+   *  needs open. Absent ⇒ `setProgram` declines `not_configured`. */
+  publicPort?: {
+    /** Open or close it as the names now need, and say how it is. */
+    settle(): Promise<HostnameSetProgramResponse['public_port']>;
+    /** The ports Recued listens on, or would. */
+    ownPorts(): ReadonlyArray<number>;
+  };
 }
 
 type HostnameMethods =
@@ -100,7 +111,8 @@ type HostnameMethods =
   | 'collection.hostname.preflight'
   | 'collection.hostname.issuanceReadiness'
   | 'collection.hostname.addressUses'
-  | 'collection.hostname.setAddressUse';
+  | 'collection.hostname.setAddressUse'
+  | 'collection.hostname.setProgram';
 
 const requireCallerInstance = (
   caller: { instance_id: string | null | undefined } | undefined,
@@ -678,6 +690,32 @@ export const handleHostnameSetAddressUse = async (
   return handleHostnameAddressUses(deps, undefined, caller);
 };
 
+/** D-425 — what opens under a name: a program on this computer, or Recued. */
+export const handleHostnameSetProgram = async (
+  deps: HostnameRpcDeps,
+  args: HostnameSetProgramRequest,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<HostnameSetProgramResponse> => {
+  const method = 'collection.hostname.setProgram';
+  requireCallerInstance(caller, method);
+  const a = ensureRecordArgs(method, args);
+  const hostname = ensureString(method, 'hostname', a.hostname);
+  const port = a.port;
+  if (port !== null && !isProgramPort(port)) {
+    throw badRequest(`${method}: port must be a whole number from 1 to 65535, or null for Recued`);
+  }
+  if (!deps.publicPort) {
+    throw new RpcError('not_configured', `${method}: this server has no public port to open`, 503);
+  }
+  // The listener refuses such a port at every visit as well: ports move.
+  if (port !== null && deps.publicPort.ownPorts().includes(port)) {
+    throw new RpcError('port_is_recueds', `${method}: port ${String(port)} is one Recued itself uses`, 400);
+  }
+  const row = withRegistryErrors(method, () => deps.store.setProgramPort(hostname, port));
+  if (row === null) throw new RpcError('not_found', `${method}: hostname not found`, 404);
+  return { hostname: row, public_port: await deps.publicPort.settle() };
+};
+
 export const makeHostnameHandlers = (
   deps: HostnameRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, HostnameMethods, WsClient> | undefined => {
@@ -694,6 +732,7 @@ export const makeHostnameHandlers = (
       'collection.hostname.issuanceReadiness',
       'collection.hostname.addressUses',
       'collection.hostname.setAddressUse',
+      'collection.hostname.setProgram',
     ],
     handlers: {
       'collection.hostname.list': async (args, client) =>
@@ -754,6 +793,12 @@ export const makeHostnameHandlers = (
         handleHostnameSetAddressUse(
           deps,
           args as HostnameSetAddressUseRequest,
+          client ? { instance_id: client.instance_id ?? null } : undefined,
+        ),
+      'collection.hostname.setProgram': async (args, client) =>
+        handleHostnameSetProgram(
+          deps,
+          args as HostnameSetProgramRequest,
           client ? { instance_id: client.instance_id ?? null } : undefined,
         ),
     },

@@ -118,6 +118,23 @@ describe('describeCron', () => {
     expect(result).toContain('2:00 PM');
   });
 
+  // Sunday is 0 or 7, in the words as in the runs.
+  it('names a weekend and every day however Sunday is written', () => {
+    for (const days of ['0,6', '6,0', '6,7', '7,6', '6-7']) expect(describeCron(`0 11 * * ${days}`)).toBe('Weekends at 11:00 AM');
+    for (const days of ['0-6', '1-7', '0-7']) expect(describeCron(`0 11 * * ${days}`)).toBe('Daily at 11:00 AM');
+    for (const days of ['0', '7']) expect(describeCron(`0 11 * * ${days}`)).toBe('Sunday at 11:00 AM');
+    expect(describeCron('0 11 15 * 1-7')).toBe('15th of month at 11:00 AM');
+  });
+
+  it('names the days a schedule runs on, in the order of the week', () => {
+    for (const [days, words] of [
+      ['2,4', 'Tuesday and Thursday'], ['5,1,3', 'Monday, Wednesday and Friday'], ['1,3-4', 'Monday, Wednesday and Thursday'], ['0,1', 'Monday and Sunday'],
+      ['1,2,3,4,5', 'Weekdays'], ['3-3', 'Wednesday'],
+      // Not days it can name: as they are written.
+      ['1-5/2', 'Days 1-5/2'], ['5-1', 'Days 5-1'], ['1,9', 'Days 1,9'],
+    ]) expect(describeCron(`0 11 * * ${days}`)).toBe(`${words} at 11:00 AM`);
+  });
+
   it('describes weekday + time combos', () => {
     expect(describeCron('0 9 * * 1-5')).toBe('Weekdays at 9:00 AM');
     // Preset match returns preset label
@@ -484,5 +501,45 @@ describe('nextCronMatch', () => {
     expect(match).not.toBeNull();
     const d = new Date(match!);
     expect(d.getSeconds()).toBe(0);
+  });
+});
+
+// ⛔ 2026-12-23 — cron writes Sunday as 0 or 7. Read as 0 alone, `6,7` ran on Saturdays only, `1-7` on no Sunday, and neither said so.
+describe('Sunday, written as 7', () => {
+  const NOW = Date.UTC(2026, 11, 23, 20);
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  /** The days a schedule runs on in two weeks, as the scan finds them and as the tick would match them. */
+  const runs = (cron: string, zone = 'UTC'): string[] => {
+    const parts = cron.split(' '), found = new Set<string>(), read = new Intl.DateTimeFormat('en-GB', { weekday: 'short', timeZone: zone });
+    for (let at = nextCronMatch(parts, NOW, undefined, zone); at !== null && at < NOW + 14 * 86_400_000; at = nextCronMatch(parts, at + 60_000, undefined, zone)) {
+      expect(cronMatchesAt(parts, new Date(at), zone)).toBe(true);
+      found.add(read.format(at));
+    }
+    return DAYS.filter((day) => found.has(day));
+  };
+
+  it('runs on Sundays, as 0 does, in a list, a range and alone', () => {
+    for (const [seven, zero] of [['7', '0'], ['6,7', '0,6'], ['7,6', '6,0'], ['6-7', '0,6'], ['5-7', '0,5,6'], ['1-7', '*'], ['0-7', '*'], ['0,7', '0'], ['1,3,7', '0,1,3']]) {
+      expect([seven, runs(`0 10 * * ${seven}`)]).toEqual([seven, runs(`0 10 * * ${zero}`)]);
+      expect(runs(`0 10 * * ${seven}`)).toContain('Sun');
+      expect(validateCronInterval(`0 10 * * ${seven}`).valid).toBe(true);
+    }
+    expect(runs('0 10 * * 6,7')).toEqual(['Sun', 'Sat']);
+    expect(runs('0 10 * * 7')).toEqual(['Sun']);
+  });
+
+  it('leaves every other day, step and field as it was', () => {
+    for (const [days, expected] of [['1-5', DAYS.slice(1, 6)], ['6', ['Sat']], ['0', ['Sun']], ['*/2', ['Sun', 'Tue', 'Thu', 'Sat']], ['*/3', ['Sun', 'Wed', 'Sat']], ['*/7', ['Sun']]] as const)
+      expect([days, runs(`0 10 * * ${days}`)]).toEqual([days, expected]);
+    expect(validateCronInterval('0 10 * * 8').valid).toBe(false);
+    // 7 o'clock is not midnight, and minute 7 is not minute 0.
+    expect(new Date(nextCronMatch(['0', '7', '*', '*', '*'], NOW, undefined, 'UTC')!).toISOString()).toBe('2026-12-24T07:00:00.000Z');
+    expect(new Date(nextCronMatch(['7', '*', '*', '*', '*'], NOW, undefined, 'UTC')!).toISOString()).toBe('2026-12-23T20:07:00.000Z');
+  });
+
+  it("takes the Sunday of the schedule's own clock", () => {
+    // Monday 28 December, 08:00 in Hong Kong, is midnight in UTC; Sunday 08:00 there is that hour a day earlier.
+    expect(new Date(nextCronMatch(['0', '8', '*', '*', '7'], NOW, undefined, 'Asia/Hong_Kong')!).toISOString()).toBe('2026-12-27T00:00:00.000Z');
+    expect(runs('0 8 * * 7', 'Asia/Hong_Kong')).toEqual(['Sun']);
   });
 });

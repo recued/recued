@@ -54,6 +54,14 @@ describe('D-342 the Pursuit type', () => {
       fields: { dates: { target_on: null }, readings: { progress: null }, observations: {}, settings: {} },
     });
   });
+  // 2026-12-24 (the owner: "sure change it to "Pursuit added."") — what the page says once it is saved.
+  it('says "Pursuit added." of a pursuit, and of one under another, and "Asset created." of anything else', async () => {
+    const f = fixture(); const said = async (class_id: string | undefined, input: { name: string; belongs_to?: string }) =>
+      (await f.command({ action: 'asset.create', ...(class_id ? { class_id } : {}), input })).message;
+    expect(await said(PURSUIT_CLASS_ID, { name: 'Learn Spanish' })).toBe('Pursuit added.');
+    expect(await said(PURSUIT_CLASS_ID, { name: 'B1 by December', belongs_to: await f.pursuit('Learn French') })).toBe('Pursuit added.');
+    expect(await said(undefined, { name: 'Bike' })).toBe('Asset created.');
+  });
   it('creates a pursuit in the owner’s words, keeps each progress reading with its time, and puts nothing under Due', async () => {
     const f = fixture(); const at = Date.parse('2026-11-06T09:00Z');
     const id = await f.pursuit('Learn Spanish', { attributes: { horizon: 'ongoing', why: 'To talk with Ana’s family', where_i_am: 'Finished unit 4' },
@@ -128,9 +136,57 @@ describe('D-342 §7 the Pursuits and Assets tabs split Yours', () => {
 });
 
 describe('D-342 §3 ending a pursuit', () => {
+  const review = async (f: ReturnType<typeof fixture>, id: string) =>
+    (await f.service.snapshot({ asset_id: id, review_pursuit_end: true })).pursuit_end_review!;
+  const reach = (f: ReturnType<typeof fixture>, id: string, revision?: string) =>
+    f.command({ action: 'asset.update', id, patch: { status: 'retired', attributes: { ended_as: 'reached' } },
+      confirm_retirement: true, pursuit_end_revision: revision });
+
+  it('rejects a missing review, a stale empty path and same-name replacements at depth before writing', async () => {
+    const f = fixture();
+    const root = await f.pursuit('Write a novel');
+    const empty = await review(f, root);
+    const first = await f.pursuit('First draft', { belongs_to: root });
+    await expect(reach(f, root)).rejects.toThrow('review what will end');
+    await expect(reach(f, root, empty.revision)).rejects.toThrow('review what will end');
+    const old = await f.pursuit('Chapter one', { belongs_to: first, settings: { milestone: true } });
+    const earlier = await review(f, root);
+    expect(earlier.parts).toEqual(['First draft', 'Chapter one']);
+    await f.command({ action: 'asset.update', id: old, patch: { belongs_to: null } });
+    const next = await f.pursuit('Chapter one', { belongs_to: first, settings: { milestone: true } });
+    await expect(reach(f, root, earlier.revision)).rejects.toThrow('review what will end');
+    for (const id of [root, first, next]) expect(f.work.readAsset(id)?.status).toBe('active');
+    const current = await review(f, root);
+    await reach(f, root, current.revision);
+    expect(f.work.readAsset(old)?.status).toBe('active');
+    expect(f.work.readAsset(next)?.status).toBe('retired');
+    await f.command({ action: 'asset.update', id: root, patch: { status: 'active', attributes: { ended_as: null } } });
+    expect((await f.service.snapshot({ asset_id: root })).pursuit_path).toMatchObject([{ id: next, status: 'ended_with_parent' }]);
+  });
+
+  it('keeps new parts out of a retirement still waiting for its asynchronous walk', async () => {
+    const f = await seeded();
+    f.work.writeAsset({ id: f.spanish, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, status: 'retired' }, f.advance());
+    await expect(f.pursuit('New arrival', { belongs_to: f.b1 })).rejects.toThrow('pursuit is ending');
+    expect(f.work.listAssetChildren(f.b1)).toHaveLength(0);
+  });
+
+  it('finds a newly saved task past the first 50 and pages back in due order', async () => {
+    const f = fixture(); const id = await f.pursuit('Study');
+    for (let i = 1; i <= 50; i++) await f.dispatchers.taskCreate({ title: 'Page ' + i, pursuit_ids: [id], due_at: f.advance() });
+    const saved = await f.dispatchers.taskCreate({ title: 'Undated', pursuit_ids: [id] });
+    const last = await f.service.snapshot({ asset_id: id, pursuit_task_id: saved.task.id, pursuit_task_limit: 100 });
+    expect(last.pursuit_task_page).toEqual({ total: 51, offset: 50 });
+    expect(last.pursuit_tasks?.map(row => row.id)).toEqual([saved.task.id]);
+    const page = await f.service.snapshot({ asset_id: id, pursuit_task_offset: 48, pursuit_task_limit: 6 });
+    expect(page.pursuit_tasks?.map(row => row.title)).toEqual(['Page 49', 'Page 50', 'Undated']);
+    const first = await f.service.snapshot({ asset_id: id, pursuit_task_limit: 6 });
+    expect(first.pursuit_tasks?.map(row => row.title)).toEqual(['Page 1', 'Page 2', 'Page 3', 'Page 4', 'Page 5', 'Page 6']);
+  });
+
   it('keeps Reached on the pursuit, ends its parts with it, and lists both as ended pursuits', async () => {
     const f = await seeded();
-    await f.command({ action: 'asset.update', id: f.spanish, patch: { status: 'retired', attributes: { ended_as: 'reached' } }, confirm_retirement: true });
+    await reach(f, f.spanish, (await review(f, f.spanish)).revision);
     expect(f.work.readAsset(f.spanish)).toMatchObject({ status: 'retired', attributes: { horizon: 'ongoing', ended_as: 'reached' } });
     // A part ends with its parent and keeps no ending of its own.
     const b1 = f.work.readAsset(f.b1)!;
@@ -140,7 +196,8 @@ describe('D-342 §3 ending a pursuit', () => {
   });
   it('lets a pursuit be let go alone, and brought back with its ending cleared', async () => {
     const f = await seeded();
-    await f.command({ action: 'asset.update', id: f.b1, patch: { status: 'retired', attributes: { ended_as: 'let_go' } }, confirm_retirement: true });
+    await f.command({ action: 'asset.update', id: f.b1, patch: { status: 'retired', attributes: { ended_as: 'let_go' } }, confirm_retirement: true,
+      pursuit_end_revision: (await review(f, f.b1)).revision });
     expect(f.work.readAsset(f.b1)).toMatchObject({ status: 'retired', attributes: { ended_as: 'let_go' } });
     expect(f.work.readAsset(f.spanish)!.status).toBe('active');
     await f.command({ action: 'asset.update', id: f.b1, patch: { status: 'active', attributes: { ended_as: null } } });

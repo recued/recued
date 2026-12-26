@@ -122,17 +122,26 @@ describe('pii-protect — a `content` tag matched against the host\'s known valu
     expect(text).toContain('U01MIRA2Q');
   });
 
-  it('builds the source only for a step that tags present content (it reads the whole warehouse)', () => {
+  it('builds the source only for a step that tags a text or an address it has (it reads the whole warehouse)', () => {
     let builds = 0;
     const ctx = ctxWith(() => {
       builds += 1;
       return WAREHOUSE;
     });
-    protect({ data: MAIL, fields: [{ path: 'from', kind: 'email' }] }, ctx);
+    protect({ data: { to: 'Ada Lindqvist' }, fields: [{ path: 'to', kind: 'name' }] }, ctx);
     protect({ data: MAIL, fields: [{ path: 'missing', kind: 'content' }] }, ctx);
     protect({ data: { body: null }, fields: [{ path: 'body', kind: 'content' }] }, ctx);
     expect(builds).toBe(0);
     protect({ data: MAIL, fields: [{ path: 'body', kind: 'content' }] }, ctx);
+    expect(builds).toBe(1);
+  });
+
+  it('asks it whose an address is, once for a whole list', () => {
+    let builds = 0;
+    const whose = { ...WAREHOUSE, ownerOfEmail: (email: string) => (email.startsWith('ada') ? 'Ada Lindqvist' : undefined) };
+    const data = [{ from: 'ada@nordwerk.example' }, { from: 'ada.l@home.example' }, { from: 'sam@else.example' }];
+    const { aliased } = protect({ data, fields: [{ path: 'from', kind: 'email' }] }, ctxWith(() => { builds += 1; return whose; })) as unknown as { aliased: typeof data };
+    expect(aliased.map(({ from }) => from)).toEqual(['pii.Person1@d1.invalid', 'pii.Person1.m2@d2.invalid', 'm3@d3.invalid']);
     expect(builds).toBe(1);
   });
 

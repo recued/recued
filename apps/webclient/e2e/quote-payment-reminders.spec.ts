@@ -2,18 +2,16 @@ import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
-import { expectJobStatus,openJob } from './customer-work-driver.js';
+import { expectJobStatus,followupRowAction,openJob,selectFollowupQueue } from './customer-work-driver.js';
 import type {} from './harness/quote-payment-reminders-harness.js';
 const BASE=`${process.env.E2E_PAYMENT_REMINDERS_HARNESS_URL??HARNESS_ORIGIN}/quote-payment-reminders-harness.html`;
 const form=(page:Page)=>page.getByRole('form',{name:'Payment follow-up',exact:true});
 // Since c63d5b076 the follow-up editor opens from the job's Follow-ups tab, and the due queue
 // lives in Reception → Follow-ups, one group per kind.
 const open=async(page:Page)=>{await openJob(page,'followups');await page.getByRole('button',{name:'Follow up on payment — INV-101',exact:true}).click();await expect(form(page).getByLabel('Follow-up time (your device timezone)')).toBeVisible();};
-const queue=async(page:Page,kind='Invoice payments')=>{
-  await page.getByRole('navigation',{name:'Customer work',exact:true}).getByRole('link',{name:'Follow-ups',exact:true}).click();
-  const group=page.locator('[data-customer-followup-group]').filter({has:page.locator('summary',{hasText:kind})});
-  if(!await group.evaluate(node=>(node as HTMLDetailsElement).open))await group.locator('summary').click();
-  return group;
+const queue = async (page: Page, kind: 'payment' | 'completion' = 'payment') => {
+  await page.getByRole('navigation', { name: 'Customer work', exact: true }).getByRole('link', { name: 'Follow-ups', exact: true }).click();
+  return selectFollowupQueue(page, kind);
 };
 const reads=(page:Page,method:string)=>page.evaluate(name=>window.__paymentReminders.calls.filter(call=>call.method===name).length,method);
 const closeEmail=async(page:Page)=>{await page.getByRole('dialog',{name:'New mail',exact:true}).getByRole('button',{name:'Close',exact:true}).click();await expect(page.getByRole('dialog',{name:'New mail',exact:true})).toHaveCount(0);};
@@ -29,7 +27,7 @@ test('schedules an owner alert after the old offer expires without any mail send
   await form(page).getByLabel('Follow-up time (your device timezone)').fill('2026-10-15T12:00');await form(page).getByRole('button',{name:'Save payment follow-up',exact:true}).click();
   await expect(page.locator('[data-payment-reminder-queue]')).toContainText('Follow-up scheduled');const calls=await page.evaluate(()=>window.__paymentReminders.calls);
   expect(calls.find(call=>call.method==='reception.signoff.payment.reminders.set')?.payload).toMatchObject({signoff_id:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',expected_revision:0,sender_mail_instance:'',recipient_email:''});
-  expect(calls.some(call=>call.method==='execute'||call.method==='mail.drafts.create')).toBe(false);await expectJobStatus(page,'120.0000 GBP outstanding');
+  expect(calls.some(call=>call.method==='execute'||call.method==='mail.drafts.create')).toBe(false);await expectJobStatus(page,'£120.00 outstanding');
 });
 test('saves a private payment draft for the selected invoice',async({page})=>{
   await review(page);const saved=await page.evaluate(()=>window.__paymentReminders.calls.find(call=>call.method==='mail.drafts.create')?.payload);
@@ -40,25 +38,25 @@ test('saves a private payment draft for the selected invoice',async({page})=>{
 test('uses the governed mail flow only after the owner chooses Send',async({page})=>{
   await review(page);await page.getByRole('button',{name:'Send',exact:true}).click();await expect.poll(async()=>page.evaluate(()=>window.__paymentReminders.calls.filter(call=>call.method==='execute').length)).toBe(1);
   const sent=await page.evaluate(()=>window.__paymentReminders.calls.find(call=>call.method==='execute')?.payload);expect(sent).toMatchObject({config:{reconciliation_id:'qpr_aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_1',sender_mail_instance:'work',to:['morgan@example.test']}});
-  await closeEmail(page);await toJob(page);await expectJobStatus(page,'120.0000 GBP outstanding','Work in progress');
+  await closeEmail(page);await toJob(page);await expectJobStatus(page,'£120.00 outstanding','Work in progress');
 });
 test('snoozes and pauses the selected invoice occurrence and restores focus',async({page})=>{
-  await page.evaluate(()=>window.__paymentReminders.due());const group=await queue(page);await group.getByRole('button',{name:'Snooze payment 1 day',exact:true}).click();await expect(group.locator('[data-payment-reminder-queue]')).toContainText('Follow-up scheduled');
-  await group.getByRole('button',{name:'Pause payment follow-up',exact:true}).click();await expect(group.locator('[data-payment-reminder-queue]')).toContainText('No payment follow-ups');
+  await page.evaluate(()=>window.__paymentReminders.due());const group=await queue(page);await (await followupRowAction(group.locator('article').first(), 'Snooze payment 1 day')).click();await expect(group.locator('[data-payment-reminder-queue]')).toContainText('Follow-up scheduled');
+  await (await followupRowAction(group.locator('article').first(), 'Pause payment follow-up')).click();await expect(group.locator('[data-payment-reminder-queue]')).toContainText('No payment follow-ups');
   await expect(group.getByRole('button',{name:'Refresh payment follow-ups',exact:true})).toBeFocused();
   const calls=await page.evaluate(()=>window.__paymentReminders.calls.filter(call=>call.method==='reception.signoff.payment.reminders.set'));expect(calls.map(call=>(call.payload as {expected_revision:number}).expected_revision)).toEqual([1,2]);
 });
 test('prepares the current partial balance rather than the original invoice total',async({page})=>{
   await page.evaluate(()=>{window.__paymentReminders.due();window.__paymentReminders.partial();});await (await queue(page)).getByRole('button',{name:'Review payment reminder email',exact:true}).click();await expect(page.getByLabel('Subject')).toHaveValue('Payment reminder: INV-101');
-  const body=await page.evaluate(()=>{const saved=window.__paymentReminders.calls.find(call=>call.method==='mail.drafts.create')?.payload as {content:{body:string}};return saved.content.body;});expect(body).toContain('100.0000 GBP recorded outstanding');expect(body).not.toContain('120.0000 GBP');
+  const body=await page.evaluate(()=>{const saved=window.__paymentReminders.calls.find(call=>call.method==='mail.drafts.create')?.payload as {content:{body:string}};return saved.content.body;});expect(body).toContain('£100.00 still to pay');expect(body).not.toContain('£120.00');
 });
 test('marks an existing draft stale after partial payment and refuses its Send',async({page})=>{
-  await review(page);await page.evaluate(()=>window.__paymentReminders.partial());const group=page.locator('[data-customer-followup-group]').filter({hasText:'Invoice payments'});await expect(group.locator('[data-payment-reminder-queue]')).toContainText('invoice changed');await expect(group.getByRole('button',{name:'Review payment reminder email',exact:true})).toHaveCount(0);
+  await review(page);await page.evaluate(()=>window.__paymentReminders.partial());const group=page.locator('[data-customer-followup-group=payment]');await expect(group.locator('[data-payment-reminder-queue]')).toContainText('invoice changed');await expect(group.getByRole('button',{name:'Review payment reminder email',exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'Send',exact:true}).click();await expect(page.getByText('The invoice changed after this draft was prepared.',{exact:true})).toBeVisible();
-  await expect(page.getByRole('button',{name:'Send',exact:true})).toBeVisible();await closeEmail(page);await toJob(page);await expectJobStatus(page,'100.0000 GBP outstanding');
+  await expect(page.getByRole('button',{name:'Send',exact:true})).toBeVisible();await closeEmail(page);await toJob(page);await expectJobStatus(page,'£100.00 outstanding');
 });
 test('removes settled invoices from the reminder queue and blocks an old draft',async({page})=>{
-  await review(page);await page.evaluate(()=>window.__paymentReminders.settle());const group=page.locator('[data-customer-followup-group]').filter({hasText:'Invoice payments'});await expect(group.getByRole('button',{name:'Review payment reminder email',exact:true})).toHaveCount(0);
+  await review(page);await page.evaluate(()=>window.__paymentReminders.settle());const group=page.locator('[data-customer-followup-group=payment]');await expect(group.getByRole('button',{name:'Review payment reminder email',exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'Send',exact:true}).click();await expect(page.getByText('This invoice is no longer open for follow-up.',{exact:true})).toBeVisible();
   await closeEmail(page);await toJob(page);await expect(page.getByRole('button',{name:'Follow up on payment — INV-101',exact:true})).toHaveCount(0);await expectJobStatus(page,'Recorded paid in full');
 });
@@ -71,13 +69,13 @@ test('keeps payment owner alerts available during a mail-account outage',async({
   await page.evaluate(()=>window.__paymentReminders.failMail());await open(page);await expect(page.locator('[data-payment-reminder-editor]')).toContainText('owner reminders remain available');await form(page).getByRole('button',{name:'Save payment follow-up',exact:true}).click();await expect(page.locator('[data-payment-reminder-queue]')).toContainText('Follow-up scheduled');
 });
 test('blocks a second draft request while the first reminder composer is open',async({page})=>{
-  const completion=await queue(page,'Completion requests');await review(page);await page.evaluate(()=>window.__paymentReminders.completionDue());
+  const completion=await queue(page,'completion');await review(page);await page.evaluate(()=>window.__paymentReminders.completionDue());
   // The open email is a modal dialog, so the page behind it is out of reach: dispatch, as before.
-  await completion.locator('button',{hasText:'Review reminder email'}).dispatchEvent('click');
+  await completion.locator('button[aria-label="Review reminder email"]').dispatchEvent('click');
   await expect(completion).toContainText('Close the email you have open');expect(await page.evaluate(()=>window.__paymentReminders.calls.filter(call=>call.method==='mail.drafts.create').length)).toBe(1);await expect(page.getByLabel('Subject')).toHaveValue('Payment reminder: INV-101');
 });
 test('preserves a focused payment queue action through refresh',async({page})=>{
-  await page.evaluate(()=>window.__paymentReminders.due());const edit=(await queue(page)).getByRole('button',{name:'Edit payment follow-up',exact:true});await edit.focus();await expect(edit).toBeFocused();
+  await page.evaluate(()=>window.__paymentReminders.due());const group = await queue(page);const edit = await followupRowAction(group.locator('article').first(), 'Edit payment follow-up');await edit.focus();await expect(edit).toBeFocused();
   const before=await reads(page,'reception.signoff.payment.reminders.list');await page.evaluate(()=>window.__paymentReminders.update());
   await expect.poll(()=>reads(page,'reception.signoff.payment.reminders.list')).toBeGreaterThan(before);await expect(edit).toBeFocused();
 });
@@ -91,7 +89,7 @@ test('fits the payment follow-up editor within a narrow viewport',async({page},i
 
 test('requires saved follow-up settings before reviewing an email and preserves edited recipients',async({page})=>{
   await page.evaluate(()=>window.__paymentReminders.due());const group=await queue(page);
-  await group.getByRole('button',{name:'Edit payment follow-up',exact:true}).click();await expect(form(page).getByLabel('Follow-up time (your device timezone)')).toBeVisible();
+  await (await followupRowAction(group.locator('article').first(), 'Edit payment follow-up')).click();await expect(form(page).getByLabel('Follow-up time (your device timezone)')).toBeVisible();
   await form(page).getByLabel('Customer email (optional)',{exact:true}).fill('new-recipient@example.test');
   await group.getByRole('button',{name:'Review payment reminder email',exact:true}).click();
   await expect(page.locator('[data-payment-reminder-editor]')).toContainText('Save or close this follow-up before reviewing its email.');

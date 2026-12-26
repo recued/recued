@@ -425,7 +425,9 @@ test('timing previews use the selected timezone and ignore an older reply withou
         const times = args.time_zone === 'America/New_York'
           ? ['2026-11-01T05:30:00Z', '2026-11-01T06:30:00Z', '2026-11-02T06:30:00Z']
           : ['2026-11-01T08:30:00Z', '2026-11-01T09:30:00Z', '2026-11-02T09:30:00Z'];
-        result = { mode: args.mode, time_zone: args.time_zone, calculated_at: Date.parse('2026-11-01T04:00:00Z'), next_runs: times.map(time => Date.parse(time)) };
+        result = { mode: args.mode, time_zone: args.time_zone, calculated_at: Date.parse('2026-11-01T04:00:00Z'), next_runs: times.map(time => Date.parse(time)),
+          model_choice_available: true, model_options: { default_source: 'slot_1', account_pool: [], free_pool: [],
+            slot_1: { provider: 'OpenRouter', model: 'quick', status: 'ready', account: args.time_zone === 'America/New_York' ? 'Stale' : 'Current' } } };
       }
     }
     await route.fulfill({ json: { result } });
@@ -451,6 +453,7 @@ test('timing previews use the selected timezone and ignore an older reply withou
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
   await expect(preview.getByRole('heading')).toContainText('America/Los_Angeles');
   await expect(preview.locator('time').first()).toHaveAttribute('datetime', '2026-11-01T08:30:00.000Z');
+  await expect(panel.locator('.prompt-schedule-model-info')).toContainText('Current');
   await expect(panel.getByLabel('Title', { exact: true })).toHaveValue('Keep my briefing draft');
   await expect(panel.getByLabel('Recurring timezone', { exact: true })).toBeFocused();
   await expect(panel.getByLabel('Request to run')).toHaveValue('Private request text stays out of timing previews.');
@@ -579,6 +582,52 @@ test('D-344 — offers a Model once the server says it takes one, then saves and
   const card = panel.getByRole('article', { name: 'Weekly review' });
   await expect(card).toContainText('Model'); await expect(card).toContainText('Slot 2: better, slower thinking');
   expect(creates).toEqual([expect.objectContaining({ title: 'Weekly review', model_source_id: 'slot_2' })]);
+});
+
+test('schedules show the actual Chat override, distinguish accounts, and keep an explicit blocked slot on save', async ({ context, page }) => {
+  let schedule: PromptSchedule = { ...manualScheduleFixture('models'), chat_model_override: 'slot_2', model_source_id: null,
+    last_outcome: { status: 'failed', reason: 'turn_failed', model_issue: 'reconnect' } };
+  const updates: Array<Record<string, unknown>> = [];
+  const personal = { provider: 'OpenRouter', model: 'org/quick', account: 'Personal', status: 'ready' };
+  const work = { provider: 'OpenRouter', model: 'org/deep', account: 'Work', status: 'account_limit' };
+  await context.route('**/prompt-rpc', async route => {
+    const { method, args } = route.request().postDataJSON(); let result: unknown = {};
+    if (method === 'recipe.list') result = { recipes: [] };
+    if (method === 'chat.schedules.list') result = [schedule];
+    if (method === 'chat.schedule.preview') result = { mode: args.mode, time_zone: args.time_zone, calculated_at: Date.now(),
+      next_runs: [Date.now() + 3600000], model_choice_available: true, account_pool_available: true,
+      model_options: { default_source: 'slot_1', slot_1: personal, slot_2: work, free_pool: [], account_pool: [personal, work] } };
+    if (method === 'chat.schedule.update') {
+      updates.push(args);
+      schedule = { ...schedule, model_source_id: args.model_source_id, revision: 2 }; result = schedule;
+    }
+    await route.fulfill({ json: { result } });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/prompt-harness.html?automation');
+  const panel = page.locator('[data-prompt-schedules]');
+  await expect(panel.getByRole('link', { name: 'Review AI accounts' })).toHaveAttribute('href', '#connections/others/ai-accounts');
+  await panel.getByRole('button', { name: 'Edit', exact: true }).click();
+  const model = panel.getByLabel('Model', { exact: true }), info = panel.locator('.prompt-schedule-model-info');
+  await expect(info).toContainText('This conversation · Slot 2');
+  await expect(info).toContainText('org/deep · OpenRouter · Work');
+  await expect(model).toHaveValue('');
+  await model.selectOption('slot_1');
+  await expect(info).toContainText('Personal'); await expect(info).toContainText('Ready now');
+  await model.selectOption('free_pool');
+  await expect(info.getByRole('link')).toHaveAttribute('href', '#settings/ai-models/providers');
+  await model.selectOption('account_pool');
+  await expect(info).toContainText('1 of 2 ready now');
+  await info.getByText('See models and accounts').click();
+  await expect(info.getByText(/Personal/)).toBeVisible(); await expect(info.getByText(/Work/)).toBeVisible();
+  await model.selectOption('slot_2');
+  await expect(info).toContainText('Account limit reached');
+  await expect(info.getByRole('link')).toHaveAttribute('href', '#connections/others/ai-accounts');
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(panel.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+  expect(updates).toEqual([expect.objectContaining({ model_source_id: 'slot_2' })]);
+  expect(JSON.stringify(updates)).not.toMatch(/Personal|OpenRouter|org\/deep|model_options/);
 });
 
 test('D-338 — offers "Notify me when it’s done" once the server says it can, then saves and shows it', async ({ context, page }) => {
@@ -741,7 +790,8 @@ test('Overview includes prompt attention and failures, and Coming up sorts promp
   await picker.fill('fixture-later');
   await page.getByRole('option', { name: 'fixture-later', exact: true }).click();
   await expect(coming.locator('.automation-coming-up-name')).toHaveText(['fixture-later']);
-  await expect(coming.getByRole('link')).toHaveAttribute('href', '#recipes/fixture-later');
+  await expect(coming.getByRole('link', { name: 'Open recipe for fixture-later' })).toHaveAttribute('href', '#recipes/fixture-later');
+  await expect(coming.getByRole('link', { name: /^Schedule details for fixture-later/ })).toHaveAttribute('href', '#automation/schedules/recipe-later');
   await expect(page.getByRole('tab', { name: /^Coming up\s+1$/ })).toBeVisible();
   await page.getByRole('tab', { name: /^Overview/ }).click();
   await expect(prompts).toHaveCount(0);
@@ -749,7 +799,7 @@ test('Overview includes prompt attention and failures, and Coming up sorts promp
   await expect(prompts.getByRole('article', { name: 'Finished one-off' })).toBeVisible();
 });
 
-test.describe('Desktop Coming up in the viewer time zone', () => {
+test.describe('Coming up in the viewer time zone', () => {
   test.use({ timezoneId: 'America/Los_Angeles', locale: 'en-US' });
 
   test('groups mixed runs across local midnight and updates the relative day headings', async ({ context, page }) => {
@@ -765,10 +815,11 @@ test.describe('Desktop Coming up in the viewer time zone', () => {
       { ...base, schedule_id: 'monday', title: 'Monday prompt', next_run_at: afterClockChange },
       { ...base, schedule_id: 'first', title: 'First midnight prompt', next_run_at: firstAfter },
     ];
-    const { recipe } = overviewFixtures();
+    const { recipe, dish } = overviewFixtures();
     await context.route('**/prompt-rpc', async route => {
       const { method } = route.request().postDataJSON();
       const result = method === 'chat.schedules.list' ? prompts
+        : method === 'dishes.list' ? { dishes: [dish] }
         : method === 'schedules.list' ? { schedules: [{ ...recipe, next_run_at: beforeMidnight }] }
         : method === 'recipe.list' ? { recipes: [] } : {};
       await route.fulfill({ json: { result } });
@@ -795,11 +846,12 @@ test.describe('Desktop Coming up in the viewer time zone', () => {
     await expect(recipeLink).toBeFocused();
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(agenda.getByRole('region')).toHaveCount(0);
+    await expect(today).toContainText('First midnight prompt');
+    await expect(tomorrow).toContainText('Monday prompt');
     await expect(agenda.locator('.automation-coming-up-name')).toHaveText([
       'fixture-later', 'First midnight prompt', 'Second midnight prompt', 'Monday prompt',
     ]);
-    await expect(agenda.getByRole('link', { name: 'fixture-later', exact: true })).toBeFocused();
+    await expect(recipeLink).toBeFocused();
   });
 });
 

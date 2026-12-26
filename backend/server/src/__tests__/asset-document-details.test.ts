@@ -12,6 +12,9 @@ import { createAssetOccurrenceService, type AssetOccurrenceService } from '../si
 import { createYoursService } from '../situations/yours-service.js';
 import { createSituationStore } from '../storage/situation-store.js';
 import { createAnnotationStore } from '../storage/annotation-store.js';
+import { createStorageGate } from '@recued/storage-gate';
+import { createWarehouseEventBus } from '@recued/warehouse-events';
+import { createInboundFileCollection } from '../collections/file/inbound-file-collection.js';
 import { createBlobStore } from '../storage/blob-store.js';
 
 const owner: ExecutionSource = { channel: 'user', actor: 'user_self', user_id: 'owner', client_token_id: 'paired' };
@@ -26,13 +29,22 @@ const fixture = () => {
     onAssetDeleted: async asset => { await occurrences.retireAsset(asset.id); } });
   occurrences = createAssetOccurrenceService({ db, work, dispatchers, timeZone: () => 'UTC' });
   const dir = mkdtempSync(join(tmpdir(), 'asset-documents-'));
-  const annotations = createAnnotationStore({ db, blobs: createBlobStore(join(dir, 'blobs')) });
-  const service = createYoursService({ db, work, dispatchers, occurrences, annotations, situations: createSituationStore(db), isVaultUnlocked: () => unlocked });
+  const blobs = createBlobStore(join(dir, 'blobs'));
+  const annotations = createAnnotationStore({ db, blobs });
+  const files = createInboundFileCollection({ db, blobs, slug: 'received', bus: createWarehouseEventBus(),
+    gate: createStorageGate({ quota: 1024 * 1024, reservePct: 10, surface: 'collection:file:received' }) });
+  const service = createYoursService({ db, work, dispatchers, occurrences, annotations, situations: createSituationStore(db),
+    fileEvidence: files.attachmentLifecycle, isVaultUnlocked: () => unlocked });
   disposals.push(async () => { await service.stop(); db.close(); rmSync(dir, { recursive: true, force: true }); });
   const command = (input: Parameters<typeof service.command>[0]) => service.command(input, owner);
   const create = async (name: string) => (await command({ action: 'asset.create', input: { name, attributes: { colour: 'white' } } })).id!;
-  const attach = async (asset_id: string, record_id = 'file:received:manual') => ({ asset_id, record_id,
-    link_id: (await command({ action: 'file.attach', asset_id, record_id })).id! });
+  const attach = async (asset_id: string, name = 'Manual') => {
+    const record_id = name.startsWith('file:') ? name : (await files.ingest({ bytes: Buffer.from(name), filename: name + '.txt',
+      mime_type: 'text/plain', origin: 'webclient_upload', source_id: name, scan_status: 'clean' })).record_id;
+    const selection_revision = files.attachmentLifecycle!.selection(record_id).selection_revision;
+    const link_id = (await command({ action: 'file.attach', asset_id, record_id, selection_revision })).id!;
+    return { asset_id, record_id, link_id, expected_details: assetDocumentDetails(work.readAsset(asset_id)!, record_id) };
+  };
   return { work, service, command, create, attach, annotations, seal: () => { unlocked = false; } };
 };
 
@@ -52,16 +64,34 @@ describe('asset document details', () => {
 
   it('clears optional details and detaches only the selected attachment and its asset context', async () => {
     const f = fixture(); const asset = await f.create('Boiler'); const other = await f.create('Heater');
-    const first = await f.attach(asset); const receipt = await f.attach(asset, 'file:received:receipt'); const shared = await f.attach(other);
+    const first = await f.attach(asset); const receipt = await f.attach(asset, 'Receipt'); const shared = await f.attach(other);
     for (const ref of [first, receipt, shared]) await f.command({ action: 'file.details', ...ref, details: { purpose: 'Manual' } });
-    await f.command({ action: 'file.details', ...receipt, details: { purpose: '', applies_to: '  ', revision: '' } });
+    await f.command({ action: 'file.details', ...receipt, expected_details: { purpose: 'Manual' }, details: { purpose: '', applies_to: '  ', revision: '' } });
     expect(assetDocumentDetails(f.work.readAsset(asset)!, receipt.record_id)).toEqual({});
-    await f.command({ action: 'file.detach', ...first });
+    await f.command({ action: 'file.detach', ...first, expected_details: { purpose: 'Manual' }, expected_last_reference: true });
     expect(await f.annotations.listLinks({ from_id: asset })).toEqual([expect.objectContaining({ _id: receipt.link_id })]);
     expect(f.work.readAsset(asset)!.attributes[ASSET_DOCUMENT_DETAILS_ATTRIBUTE]).toEqual({});
     expect(assetDocumentDetails(f.work.readAsset(other)!, shared.record_id)).toEqual({ purpose: 'Manual' });
     expect((await f.attach(asset)).link_id).not.toBe(first.link_id);
     expect(assetDocumentDetails(f.work.readAsset(asset)!, first.record_id)).toEqual({});
+  });
+
+  it('rejects stale edits and removals on one attachment while retaining independent updates to another', async () => {
+    const f = fixture(); const id = await f.create('Boiler');
+    const manual = await f.attach(id); const receipt = await f.attach(id, 'Receipt');
+    const next = { revision: 'December 2026' };
+    await Promise.all([
+      f.command({ action: 'file.details', ...manual, details: next }),
+      f.command({ action: 'file.details', ...receipt, details: { purpose: 'Warranty' } }),
+    ]);
+    await expect(f.command({ action: 'file.details', ...manual, details: { purpose: 'Annual check' } }))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(f.command({ action: 'file.detach', ...manual, expected_last_reference: true }))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    const asset = f.work.readAsset(id)!;
+    expect(assetDocumentDetails(asset, manual.record_id)).toEqual(next);
+    expect(assetDocumentDetails(asset, receipt.record_id)).toEqual({ purpose: 'Warranty' });
+    expect(await f.annotations.outboundLinks('asset', id)).toHaveLength(2);
   });
 
   it('rejects a mismatched asset, file, stale link or locked vault before changing facts', async () => {
@@ -78,15 +108,17 @@ describe('asset document details', () => {
     await f.command({ action: 'file.details', ...ref, details: { purpose: 'Manual' } });
     const duplicate = await f.annotations.link({ from_collection: 'asset', from_id: id, to_collection: 'file', to_id: ref.record_id,
       role: 'attachment', authored_by_recipe_id: 'importer' });
-    await f.command({ action: 'file.detach', ...ref });
+    const remove = { action: 'file.detach' as const, ...ref, expected_details: { purpose: 'Manual' }, expected_last_reference: false };
+    await f.command(remove);
+    await expect(f.command({ ...remove, link_id: duplicate._id })).rejects.toMatchObject({ code: 'resource_changed' });
     expect(assetDocumentDetails(f.work.readAsset(id)!, ref.record_id)).toEqual({ purpose: 'Manual' });
-    await f.command({ action: 'file.detach', ...ref, link_id: duplicate._id });
+    await f.command({ ...remove, expected_last_reference: true, link_id: duplicate._id });
     expect(assetDocumentDetails(f.work.readAsset(id)!, ref.record_id)).toEqual({});
   });
 
   it('moves document context with merged file references while keeping the survivor’s details on a collision', async () => {
     const f = fixture(); const survivor = await f.create('Boiler'); const duplicate = await f.create('Same boiler');
-    const kept = await f.attach(survivor, 'file:received:receipt'); const shared = await f.attach(duplicate, kept.record_id); const moved = await f.attach(duplicate);
+    const kept = await f.attach(survivor, 'Receipt'); const shared = await f.attach(duplicate, kept.record_id); const moved = await f.attach(duplicate);
     await f.command({ action: 'file.details', ...kept, details: { purpose: 'Purchase receipt' } });
     await f.command({ action: 'file.details', ...shared, details: { purpose: 'Other label' } });
     await f.command({ action: 'file.details', ...moved, details: { purpose: 'Manual', applies_to: 'B24' } });
@@ -111,7 +143,7 @@ describe('asset document details', () => {
     await f.command(merge);
     const moved = await f.attach(survivor);
     if (action === 'clear') await f.command({ action: 'file.details', ...moved, details: {} });
-    else await f.command({ action: 'file.detach', ...moved });
+    else await f.command({ action: 'file.detach', ...moved, expected_last_reference: true });
     await f.command(merge);
     expect(assetDocumentDetails(f.work.readAsset(survivor)!, moved.record_id)).toEqual({});
     expect((await f.annotations.listLinks({ from_collection: 'asset', from_id: survivor, role: 'attachment' })).length).toBe(action === 'clear' ? 1 : 0);

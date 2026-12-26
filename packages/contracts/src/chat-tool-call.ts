@@ -35,6 +35,11 @@ export interface ChatToolCallRecord {
    *  before it expired (D-337 slice R): "no one answered in time" is neither "you
    *  said no" nor "it broke". */
   expired?: true;
+  /** 2026-12-24 — set on a `failed` call that only looks something up: whatever became of it, it changed
+   *  nothing, so a run that went on and gave its answer is finished, not one to check. Absent on a call
+   *  that may change something, on one Recued cannot prove only reads, and on calls an older server
+   *  recorded. */
+  only_read?: true;
   /** D-348 §7.8 — the change a standing permission let this call make without asking, kept with
    *  its receipt in the same transaction, so its line offers Undo. Absent on every other call. */
   local_receipt?: LocalMutationReceiptSummary;
@@ -73,6 +78,7 @@ export const isChatToolCallRecord = (value: unknown): value is ChatToolCallRecor
     && (row.progress === undefined || isToolProgress(row.progress))
     && (row.denied === undefined || row.denied === true)
     && (row.expired === undefined || row.expired === true)
+    && (row.only_read === undefined || row.only_read === true)
     && (row.local_receipt === undefined || isLocalMutationReceiptSummary(row.local_receipt))
     && (row.colleague === undefined || isChatToolCallColleague(row.colleague));
 };

@@ -80,7 +80,13 @@ export type IngredientInstalled =
       entity_schema_count: number;
     };
 
-export interface IngredientInstallArgs {
+/** The guarded form has no top-level manifest. A pre-revision server must
+ * reject it instead of treating it as a direct install. */
+export type IngredientInstallArgs =
+  | (IngredientInstallInput & { reviewed?: never })
+  | { reviewed: IngredientInstallInput & { draft_id: string; revision: string }; manifest?: never };
+
+interface IngredientInstallInput {
   /** A `CompositionIngredient` body (bare) OR a `BulkPackManifest` carrying a
    *  `composition` content by value. Discriminated server-side: a
    *  `manifest_version` field ⇒ pack; an `operation_families` field ⇒ bare
@@ -122,7 +128,7 @@ export type IngredientInstallResult =
        *  non-locally-authored ingredient (R12: never silently overwrite a
        *  foreign artifact; save-as-new instead). `unexpected` — a store write
        *  threw after validation passed. */
-      code: 'validation_failed' | 'slug_conflict' | 'unexpected';
+      code: 'conflict' | 'validation_failed' | 'slug_conflict' | 'unexpected';
       message: string;
       issues: AuthoringValidationIssue[];
     };
@@ -204,6 +210,8 @@ export const INGREDIENT_PREVIEW_MAX_OUTPUT_BYTES = 16 * 1024;
  *  authoring — typed `unknown` because validation runs at preview / install
  *  time, NOT at save (N.15 explicitly allows saving an incomplete draft). */
 export interface IngredientDraft {
+  /** Opaque version of this exact body and pack. Absent on older servers. */
+  revision?: string;
   draft_id: string;
   title?: string;
   body: unknown;
@@ -237,6 +245,8 @@ export interface IngredientDraftBasePack {
  *  reads off the body for display; `slug` / `surface` are null and
  *  `operation_count` is 0 when the body is too incomplete to project. */
 export interface IngredientDraftSummary {
+  /** Opaque for this save only. Older servers cannot guard a discard. */
+  revision?: string;
   draft_id: string;
   title?: string;
   slug: string | null;
@@ -248,7 +258,17 @@ export interface IngredientDraftSummary {
   base_pack_slug?: string;
 }
 
-export interface IngredientDraftSaveArgs {
+/** No top-level body on a guarded request. Older servers reject it. The
+ * client chooses a random UUID for creation so it can reconcile a lost reply
+ * by reading that id. Creation never updates an existing row. */
+export type IngredientDraftSaveArgs =
+  | (IngredientDraftInput & { commit?: never })
+  | { commit: IngredientDraftInput & (
+      | { draft_id: string; revision: string; request_id?: never }
+      | { request_id: string; draft_id?: never; revision?: never }
+    ); body?: never };
+
+interface IngredientDraftInput {
   /** Omit (or pass an id with no existing row) to create; pass an existing
    *  `draft_id` to overwrite in place (preserving `created_at`). */
   draft_id?: string;
@@ -266,7 +286,7 @@ export type IngredientDraftSaveResult =
       /** `bad_request` — `body` absent/non-object. `too_large` — serialized
        *  body exceeds `INGREDIENT_DRAFT_MAX_BYTES`. `limit_reached` — a NEW
        *  draft would exceed `INGREDIENT_DRAFT_MAX_COUNT`. */
-      code: 'bad_request' | 'too_large' | 'limit_reached';
+      code: 'bad_request' | 'too_large' | 'limit_reached' | 'conflict';
       message: string;
     };
 
@@ -280,13 +300,14 @@ export type IngredientDraftGetResult =
 
 export type IngredientDraftListResult = { ok: true; drafts: IngredientDraftSummary[] };
 
-export interface IngredientDraftDeleteArgs {
-  draft_id: string;
-}
+/** Both discard and install cleanup use the reviewed form. */
+export type IngredientDraftDeleteArgs =
+  | { draft_id: string; reviewed?: never }
+  | { reviewed: { draft_id: string; revision: string }; draft_id?: never };
 
 export type IngredientDraftDeleteResult =
   | { ok: true; deleted: boolean }
-  | { ok: false; code: 'bad_request'; message: string };
+  | { ok: false; code: 'bad_request' | 'conflict'; message: string };
 
 /** D-333 — change a pack that was made and installed in Kitchen: open the draft of changes to
  *  it, or start one from the source it was installed from. One draft per pack. */
@@ -309,6 +330,7 @@ export type IngredientDraftEditResult =
 // ────────────────────────────────────────────────────────────────
 
 export interface CompositionDecomposeArgs {
+  expected_revision?: string;
   /** Draft id to validate + decompose. The draft body must be a valid
    *  `CompositionIngredient`; saving incomplete drafts is still allowed, but
    *  decompose rejects them through the validator. */
@@ -382,7 +404,7 @@ export type CompositionDecomposeResult =
        *  draft id is well-formed but no draft exists. `validation_failed` —
        *  the draft body failed the composition validator; `issues` carries the
        *  validator output and no artifacts are returned. */
-      code: 'bad_request' | 'draft_not_found' | 'validation_failed';
+      code: 'bad_request' | 'draft_not_found' | 'validation_failed' | 'conflict';
       message: string;
       issues: AuthoringValidationIssue[];
       review?: CompositionReviewView;
@@ -428,7 +450,7 @@ export type IngredientSaveAsNewResult =
        *  #2 decompose path. `slug_conflict` prevents overwriting an existing
        *  local authored body; edit/version-bump is a later lane. `unexpected`
        *  wraps store write failures after validation succeeded. */
-      code: 'bad_request' | 'draft_not_found' | 'validation_failed' | 'slug_conflict' | 'unexpected';
+      code: 'bad_request' | 'draft_not_found' | 'validation_failed' | 'conflict' | 'slug_conflict' | 'unexpected';
       message: string;
       issues: AuthoringValidationIssue[];
       review?: CompositionReviewView;
@@ -506,6 +528,7 @@ export type IngredientPreviewExecution =
   | { executed: false; reason: IngredientPreviewSkipReason };
 
 export interface IngredientPreviewArgs {
+  expected_revision?: string;
   draft_id: string;
   /** Which operation to preview — matches an `OperationRow.operation` in the
    *  draft's `operation_families`. */
@@ -531,6 +554,6 @@ export type IngredientPreviewResult =
        *  — no operation matches `operation_key`. `invalid_draft` — the body is
        *  not a projectable composition (no `operation_families`).
        *  `bad_request` — `draft_id` / `operation_key` missing or non-string. */
-      code: 'draft_not_found' | 'operation_not_found' | 'invalid_draft' | 'bad_request';
+      code: 'conflict' | 'draft_not_found' | 'operation_not_found' | 'invalid_draft' | 'bad_request';
       message: string;
     };

@@ -403,7 +403,9 @@ for (const width of [280]) {
     await open(page, width, '', '&seed=1&route=1&kind=' + kind); await page.locator('summary').filter({ hasText: /^Rehearsal and reviewed activation$/ }).click();
     const title = page.getByLabel('Rehearsal title'); await title.fill('Kept across Automation navigation');
     await page.evaluate(() => dispatchEvent(new Event('refresh-automation'))); await expect(title).toBeFocused(); await expect(title).toHaveValue('Kept across Automation navigation');
-    await page.getByRole('button', { name: /^Back to / }).click(); await page.getByRole('button', { name: /^Details Fixture recipe / }).click();
+    await page.getByRole('button', { name: /^Back to / }).click();
+    const details = kind === 'trigger' ? /^Details .*fixture-dish .*Fixture recipe/ : /^Details Fixture recipe /;
+    await page.getByRole('button', { name: details }).click();
     await expect(title).toHaveValue('Kept across Automation navigation'); await page.evaluate(() => dispatchEvent(new Event('query-rehearsal-work')));
     await expect(page.locator('body')).toHaveAttribute('data-busy', 'true');
   });

@@ -9,6 +9,7 @@ import type { ExecuteHandlerDeps } from '../../execute-handler.js';
 import {
   createOwnerCheckPersonAnswers,
   type OwnerCheckPersonAnswers,
+  type OwnerCheckPersonNotice,
 } from '../../owner-check-person-answers.js';
 import {
   colleagueDecisionOf, continueColleagueChatCall, isChatCallPersonAsk, withColleagueAnswer,
@@ -39,6 +40,8 @@ export interface OwnerCheckPersonSweepWiringDeps {
   /** Part 5c-3 — the checks' tests: a test ask's answer, its lapse, or its email going at last is recorded there as
    *  the check's test (`owner-check-person-tests.ts`). Absent: a test ask's answer is only kept on the ask. */
   readonly tests?: Pick<OwnerCheckTestStore, 'keep' | 'get'>;
+  /** 2026-12-25 — tell the owner what a colleague wrote back instead of an answer. Absent: only Approvals shows it. */
+  readonly tellOwner?: (notice: OwnerCheckPersonNotice) => unknown;
   readonly isPaused?: () => boolean;
   readonly intervalMs?: number;
   readonly log?: (line: string) => void;
@@ -48,7 +51,7 @@ export interface OwnerCheckPersonSweepWiringDeps {
  *  sweep and the reply that brings an answer (`wire-inbound-email-answer.ts`): one way to continue, whoever answers. */
 export const createOwnerCheckPersonAnswersFor = (
   deps: Pick<OwnerCheckPersonSweepWiringDeps, 'store' | 'auditLog' | 'checkpoints' | 'getExecuteDeps' | 'deliver' | 'now'
-    | 'tests'>,
+    | 'tests' | 'tellOwner'>,
 ): OwnerCheckPersonAnswers => createOwnerCheckPersonAnswers({
   store: deps.store,
   // D-410 ruling 22, step 3a — how each hold's ask ended, kept as a decision of the chain it held.
@@ -58,6 +61,7 @@ export const createOwnerCheckPersonAnswersFor = (
   },
   ...(deps.deliver !== undefined ? { deliver: deps.deliver } : {}),
   ...(deps.now !== undefined ? { now: deps.now } : {}),
+  ...(deps.tellOwner !== undefined ? { tellOwner: deps.tellOwner } : {}),
   ...(deps.tests !== undefined ? { onTestAsk: createOwnerCheckPersonTests({ store: deps.store, tests: deps.tests,
     ...(deps.now !== undefined ? { now: deps.now } : {}) }).record } : {}),
   continueHold: async (ask) => {

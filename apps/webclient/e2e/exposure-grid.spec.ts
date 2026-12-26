@@ -144,6 +144,61 @@ const broadcast = (page: Page, state: ExposureState) => page.evaluate(state => w
     changed_at: state.last_changed_at, changed_by_client_id: state.changed_by_client_id, cursor: state.last_changed_at },
 }), state);
 
+test('Device setup and search reach web app access without toggling it', async ({ page, browserName }) => {
+  await open(page, 390, 'allowed');
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.getByRole('tab', { name: 'Connect a device' }).click();
+  const link = page.getByRole('link', { name: 'Review web app access in Exposure' });
+  await link.press('Enter');
+  const app = table(page).getByRole('cell', { name: /\/webclient/ });
+  const next = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+  await expect(app).toBeFocused();
+  await page.keyboard.press(next);
+  await expect(control(page, 'webclient', 'lan')).toBeFocused();
+  await page.keyboard.press(next);
+  const remote = control(page, 'webclient', 'public');
+  await expect(remote).toBeFocused();
+  await expect(remote).not.toBeChecked();
+  await expect(table(page).getByRole('columnheader', { name: 'Public' })).toBeInViewport({ ratio: 1 });
+  await page.getByRole('tab', { name: 'Connect a device' }).click();
+  await link.click();
+  await expect(app).toBeFocused();
+
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  await search.fill('root URL');
+  await search.press('Enter');
+  await expect(panel(page).getByRole('group', { name: /Root URL/ })).toBeFocused();
+  await search.fill('remote access');
+  await search.press('Enter');
+  await expect(app).toBeFocused();
+  await expect(page).toHaveURL(/#settings\/server\/find\/webclient$/);
+  await page.goBack();
+  await expect(panel(page).getByRole('group', { name: /Root URL/ })).toBeFocused();
+});
+
+test('The Public preset can leave the app private. Newer path changes update both server tabs', async ({ page }) => {
+  const { state } = await open(page, 1280, 'allowed');
+  const publicPreset: ExposureState = { ...state, derived_preset_label: 'public',
+    resolution: applyPreset('public', state.public_mcp_acknowledgement), last_changed_at: FIXED_NOW + 1 };
+  const warning = panel(page).locator('[data-recued-exposure-apex-warning]');
+  const overview = panel(page).getByRole('button', { name: /^Web app/ });
+  await broadcast(page, publicPreset);
+  await expect(overview).toContainText('LAN only');
+  await warning.getByRole('button', { name: 'Review /webclient' }).click();
+  await expect(table(page).getByRole('cell', { name: /\/webclient/ })).toBeFocused();
+  const published = liveState(true, FIXED_NOW + 2);
+  await broadcast(page, published);
+  await expect(warning).toHaveCount(0);
+  await expect(overview).toContainText('LAN & public');
+  await page.getByRole('tab', { name: 'Connect a device' }).click();
+  const step = page.locator('[data-recued-connect-device-step-key="app_path"]');
+  await expect(step).toHaveCount(0);
+  await broadcast(page, { ...publicPreset, last_changed_at: FIXED_NOW + 3 });
+  await expect(step.getByRole('link')).toBeVisible();
+  await broadcast(page, published);
+  await expect(step.getByRole('link')).toBeVisible();
+});
+
 for (const width of [280, 390, 1280]) {
   for (const scenario of ['gated', 'allowed', 'mixed'] as const) {
     test(`Exposure grid aligns ${scenario} choices and describes only blocked switches at ${width}px`, async ({ page }, info) => {

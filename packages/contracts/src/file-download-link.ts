@@ -62,6 +62,8 @@ export interface ActiveFileDownloadLink extends FileDownloadLinkSummary {
   record_id: string;
   current_filename: string | null;
   version_status: 'current' | 'older' | 'unavailable';
+  /** Identifies the exact earlier version to compare, including after a rename. */
+  version_key?: string;
 }
 
 export interface FileDownloadLinkCursor {
@@ -74,11 +76,14 @@ export interface FileDownloadLinkListActiveRequest {
   limit?: number;
   /** Include shared sets in the same expiry-ordered pages as single file links. */
   include_sets?: true;
+  /** Paired webclient only. A frozen note is never an editable file set. */
+  include_notes?: true;
 }
 
 export interface FileDownloadLinkListActiveResult {
   links: ActiveFileDownloadLink[];
   sets?: FileDownloadSetSummary[];
+  notes?: import('./note-share.js').ActiveNoteShare[];
   next_cursor?: FileDownloadLinkCursor;
 }
 

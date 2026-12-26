@@ -1,3 +1,4 @@
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { AuthenticationAccessSummary, AuthenticationAccessSummaryEvidence } from '@recued/contracts';
 import { appendAuthenticationAccessResult } from './authentication-access-panel.js';
 import { authenticationAccessRepairLabel, type AccessRepairRenderer } from './authentication-access-repair-shortcuts.js';
@@ -12,7 +13,7 @@ export const appendLatestAuthenticationAccess = (doc: Document, parent: HTMLElem
   const section = node('section'); section.className = 'authentication-access-latest'; section.setAttribute('data-authentication-access-latest', value.selection.kind + ':' + value.selection.id);
   section.appendChild(node('h4', 'Latest saved access'));
   section.appendChild(node('p', 'Each row uses its newest saved attempt. This summary does not run vendor checks or change incident recovery.'));
-  section.appendChild(node('p', 'Summary read: ' + new Date(value.observed_at).toLocaleString() + '.'));
+  section.appendChild(node('p', 'Summary read: ' + formatClientDateTime(value.observed_at) + '.'));
   if (value.targets_truncated || value.lookup_incomplete) section.appendChild(node('p', 'Some targets or saved checks could not be summarized. Review connection history for more details.'));
   if (!value.targets.length) section.appendChild(node('p', 'There are no saved resource targets in this group.'));
   for (const row of value.targets) {
@@ -27,8 +28,8 @@ export const appendLatestAuthenticationAccess = (doc: Document, parent: HTMLElem
             : reads.length && reads.every(c => c.status === 'passed') ? 'Checked reads passed' : 'Read access unconfirmed';
       article.appendChild(node('p', label));
       if (entry.status === 'checking' && entry.result.current !== 'yes') article.appendChild(node('p', 'Check still running.'));
-      article.appendChild(node('p', (entry.status === 'completed' ? 'Check finished: ' + new Date(entry.finished_at!).toLocaleString()
-        : 'Check started: ' + new Date(entry.started_at).toLocaleString()) + '.'));
+      article.appendChild(node('p', (entry.status === 'completed' ? 'Check finished: ' + formatClientDateTime(entry.finished_at!)
+        : 'Check started: ' + formatClientDateTime(entry.started_at)) + '.'));
       const details = node('details'); details.appendChild(node('summary', 'Check details')); appendAuthenticationAccessResult(doc, details, entry.result, false); article.appendChild(details);
       if (view) {
         const button = node('button', 'View saved check'); button.type = 'button'; button.setAttribute('data-latest-access-view', row.id);

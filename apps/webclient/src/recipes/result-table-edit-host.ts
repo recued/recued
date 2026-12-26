@@ -13,14 +13,18 @@ import {
   RECORD_REF_CELL_FILTER_ATTR,
   RefPicker,
   tableEditStatus,
+  wireRecordRefVariables,
   type OutputTableEditState,
+  type RecordRefVariableSearch,
 } from '@recued/ui-shared';
+import type { ResolvedFilterDescriptor } from '@recued/contracts';
 
 import {
   RECIPES_ROUTE_ACTION_ATTR,
   RECIPES_ROUTE_RESULT_FILTER_ATTR,
   RECIPES_ROUTE_RESULT_GRID_ATTR,
   RECIPES_ROUTE_RESULT_GRID_CELL_ATTR,
+  resultFilterIdPrefix,
   type RecipesResultFilterAction,
 } from './recipe-result-panel.js';
 
@@ -335,4 +339,34 @@ export const wireResultTableEditRefPickers = (
     }));
   }
   return handles;
+};
+
+/** The same for the form of a result ("Book ticked lines to"): a record is chosen by its name there too, not only in the
+ * window that starts a run. `active` finds the form's descriptor and what it holds by the key it was drawn with. */
+export const wireResultFilterRefPickers = (
+  root: ParentNode,
+  options: {
+    search: RecordRefVariableSearch;
+    active(filterKey: string): { descriptor: ResolvedFilterDescriptor; state: { draft_values: Readonly<Record<string, unknown>> } } | null;
+    onChange(form: HTMLElement, filterKey: string, field: string, value: string): void;
+  },
+): RefPicker.RefPickerHandle[] => {
+  const forms = (root as ParentNode & {
+    querySelectorAll?: (selector: string) => Iterable<Element>;
+  }).querySelectorAll?.(`[${RECIPES_ROUTE_RESULT_FILTER_ATTR}]`);
+  return [...(forms ?? [])].flatMap((element) => {
+    const form = element as HTMLElement;
+    const key = form.getAttribute(RECIPES_ROUTE_RESULT_FILTER_ATTR);
+    const active = key === null ? null : options.active(key);
+    if (key === null || active === null) return [];
+    const { descriptor, state } = active;
+    return wireRecordRefVariables(form, {
+      variables: Object.fromEntries(descriptor.fields.flatMap((field) =>
+        descriptor.definitions[field] === undefined ? [] : [[field, descriptor.definitions[field]]])),
+      values: state.draft_values,
+      idPrefix: resultFilterIdPrefix(descriptor),
+      search: options.search,
+      onChange: (field, value) => options.onChange(form, key, field, value),
+    });
+  });
 };

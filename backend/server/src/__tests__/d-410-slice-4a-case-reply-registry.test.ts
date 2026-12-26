@@ -111,8 +111,8 @@ describe('the case\'s reply on the MCP wire', () => {
   it('is not listed for any AI app, nor offered for its grant; the Tier-1 tool beside it is', async () => {
     const { send } = wire();
     const listed = (await send({ method: 'tools/list' })).result.tools!.map((tool) => tool.name);
-    expect(listed).toContain('work.create');
-    expect(listed).not.toContain('case.reply');
+    expect(listed).toContain('work_create');
+    expect(listed).not.toContain('case_reply');
     // The door grant picker filters by the same predicate.
     expect(isMcpWireRegistryTool({ name: 'work.create', tier: 1 })).toBe(true);
     expect(isMcpWireRegistryTool({ name: 'case.reply', tier: 1 })).toBe(false);

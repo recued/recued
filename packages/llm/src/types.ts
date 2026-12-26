@@ -1,4 +1,5 @@
 import type {
+  AiAccount,
   ChatCatalogDeliveryMode,
   ChatModelSourceId,
   ModelHint,
@@ -177,8 +178,11 @@ export interface LLMSlot {
    *  changed protocol or base_url still drops it (`writeSlot`). */
   provider_name?: string;
   model: string;
-  /** BYOK: API key for this slot. Stored in the vault, injected at execute time. */
+  /** The slot key, or empty when Connections owns the credential. */
   api_key: string;
+  ai_connection_id?: string;
+  /** Live Connections state. Never accepted from a config write. */
+  ai_connection_status?: Exclude<AiAccount['status'], 'connected'>;
   /** Override endpoint (required for `openai-compatible`). */
   base_url?: string;
   /** Max output tokens this model can produce. Used to clamp `max_tokens`. */
@@ -241,6 +245,15 @@ export interface LLMSlot {
    *  unchanged: a refusal that dies with a budget edit costs one extra round
    *  trip, a proof that dies with one switches off the owner's camera checks. */
   image_input_ok?: boolean;
+  /** DETECTED (2026-12-20, D-344 room to think) — the room beyond the plain cap this endpoint was seen to need:
+   *  `room` once a reply thought inside the plain cap or stopped at it, `window` once a call sent with room stopped
+   *  there too (`EndpointCapabilityNote.output_room`). Like the refusals above, inert to routing and cleared by every
+   *  save; losing it costs one call cut and asked again. */
+  output_room?: 'room' | 'window';
+  /** DETECTED (2026-12-20) — the context window a refusal STATED for this endpoint, in its own tokens
+   *  (`EndpointCapabilityNote.context_window`). Not the owner's `context_window_tokens`, which it never overwrites:
+   *  the smaller of the two is the window (`knownContextWindow`). Cleared by every save. */
+  context_window_stated?: number;
   /** Whether this model supports the provider's built-in web search. */
   supports_search?: boolean;
   /** D-172 P5 / Q4 — declared modality capabilities. When a turn carries a
@@ -277,7 +290,11 @@ export interface FreePoolApiEntry {
   type: 'api';
   provider: LLMProvider;
   model: string;
+  /** Empty for an account reference. The credential stays in Connections. */
   api_key: string;
+  ai_connection_id?: string;
+  /** Live Connections state. Never accepted from a config write. */
+  ai_connection_status?: Exclude<AiAccount['status'], 'connected'>;
   base_url?: string;
   speed: ModelHint;
   supports_json: boolean;
@@ -289,6 +306,10 @@ export interface FreePoolApiEntry {
   /** DETECTED — see {@link LLMSlot.image_input_ok}: a proof, and a routing
    *  input. */
   image_input_ok?: boolean;
+  /** DETECTED (2026-12-20) — see {@link LLMSlot.output_room}. */
+  output_room?: 'room' | 'window';
+  /** DETECTED (2026-12-20) — see {@link LLMSlot.context_window_stated}. */
+  context_window_stated?: number;
   supports_search?: boolean;
   /** D-344 — see {@link LLMSlot.thinking}. */
   thinking?: ThinkingSetting;

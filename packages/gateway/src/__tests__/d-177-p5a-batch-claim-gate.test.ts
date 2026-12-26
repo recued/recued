@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   PreflightRequiredSignal,
   canonicalArgHash,
+  heldArgsPreview,
   isPreflightRequiredSignal,
   projectResolvedArgs,
   type AdmissionDecision,
@@ -388,7 +389,7 @@ describe('wrapWithCommitGateway D-177 P5a batch claim path', () => {
     expect(signal.args_preview).toEqual(preview);
   });
 
-  it('omits args_preview for oversized resolved args while keeping hashes on the signal', async () => {
+  it('carries how oversized resolved args begin in place of args_preview, and keeps the hashes on the signal', async () => {
     resetCommitStore();
     const oversized = { body: 'x'.repeat(4_200), connection: 'gmail-primary' };
     const expected = hashBasis(oversized);
@@ -405,5 +406,8 @@ describe('wrapWithCommitGateway D-177 P5a batch claim path', () => {
     expect(signal.arg_shape_hash).toBe(expected.arg_shape_hash);
     expect(signal.canonical_payload_hash).toBe(expected.canonical_payload_hash);
     expect(signal.args_preview).toBeUndefined();
+    expect(signal.args_brief).toEqual(heldArgsPreview(oversized).args_brief);
+    expect(signal.args_brief?.map(({ path, value, begins }) => [path[0], value, begins?.slice(0, 3)])).toEqual([
+      ['body', undefined, 'xxx'], ['connection', 'gmail-primary', undefined]]);
   });
 });

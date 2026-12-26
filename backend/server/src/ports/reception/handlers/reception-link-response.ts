@@ -13,6 +13,6 @@ export const writeReceptionLinkHtmlResponse = (res: ServerResponse, body: string
   res.end(body);
 };
 
-export const writeReceptionLinkUnavailableResponse = (res: ServerResponse): void => {
-  writeReceptionLinkHtmlResponse(res, renderReceptionLinkUnavailableHtml(), 410);
+export const writeReceptionLinkUnavailableResponse = (res: ServerResponse, newer_link = false): void => {
+  writeReceptionLinkHtmlResponse(res, renderReceptionLinkUnavailableHtml(newer_link), 410);
 };

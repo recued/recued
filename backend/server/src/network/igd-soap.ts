@@ -12,11 +12,18 @@ import { igdDeviceHost } from './igd-discovery.js';
  *  the one service-block split below, no CDATA, no comments. If IGD ever needs
  *  more than that, it needs a parser, not more regexes. */
 
-/** IGD exposes the WAN connection under one of two service types depending on
- *  how the router connects upstream. ⚠ ORDER IS PREFERENCE: a device offering
- *  both is an Ethernet/DHCP WAN, where `WANIPConnection` is the live one. */
+/** IGD exposes the WAN connection under one of two services depending on how the
+ *  router connects upstream. ⚠ ORDER IS PREFERENCE: a device offering both is an
+ *  Ethernet/DHCP WAN, where `WANIPConnection` is the live one.
+ *
+ *  ⛔ `WANIPConnection:2` IS A SERVICE OF ITS OWN HERE, AND LEAVING IT OUT HID
+ *  WHOLE ROUTERS. An IGD:2 device answers the search for IGD:1 too, but its
+ *  description names only the `:2` service, so discovery found the router and
+ *  this list then said there was none. miniupnpd in Debian's build is such a
+ *  router (tried 2026-12-25). The actions used here are the same in both. */
 export const IGD_SERVICE_TYPES = [
   'urn:schemas-upnp-org:service:WANIPConnection:1',
+  'urn:schemas-upnp-org:service:WANIPConnection:2',
   'urn:schemas-upnp-org:service:WANPPPConnection:1',
 ] as const;
 export type IgdServiceType = (typeof IGD_SERVICE_TYPES)[number];

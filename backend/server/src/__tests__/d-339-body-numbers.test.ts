@@ -55,6 +55,8 @@ describe('D-339 slice 12a — one state, two places', () => {
     const reachable = () => f.gate.isOwnerRecipeGranted(chat, BODY_NUMBERS_RECIPE_GRANT);
     expect([f.setting.forChats(), reachable()]).toEqual(['ask', true]);
     expect(f.setting.setForChats('off')).toBe('off');
+    // Their own word, so no install of the pack undoes it (D-247 D15.1).
+    expect(f.grants.getRow(OWNER_CONTRACT_ID, BODY_NUMBERS_RECIPE_GRANT)?.decided_by).toBe('hand');
     expect([f.grants.get(OWNER_CONTRACT_ID, BODY_NUMBERS_RECIPE_GRANT), reachable()]).toEqual([false, false]);
     expect(f.setting.setForChats('allow')).toBe('allow');
     expect(reachable()).toBe(true);

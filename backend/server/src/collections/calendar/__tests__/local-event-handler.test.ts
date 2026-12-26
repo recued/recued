@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { calendarMeetingEntryHref, calendarTaskIdentity, RECUED_BUILTIN_SOURCE_ID, type CalendarFollowUpRef, type CanonicalEvent,
+import { CALENDAR_IMPORT_MAX_EVENTS, calendarMeetingEntryHref, calendarTaskIdentity, RECUED_BUILTIN_SOURCE_ID, type CalendarFollowUpRef, type CanonicalEvent,
   type CalendarEventUpdateRequest, type CalendarEventCreateRequest, type CalendarLocalSeriesChangeRequest,
   type CalendarLocalSeriesDate, type Task } from '@recued/contracts';
 import { createStorageGate } from '@recued/storage-gate';
@@ -84,11 +84,11 @@ it('imports only reviewed single events and preserves source time, all-day dates
     'DTEND;TZID=America/Los_Angeles:20261102T103000', 'DESCRIPTION:Bring a laptop', 'CLASS:PRIVATE', 'TRANSP:TRANSPARENT'];
   const allDay = ['UID:school', 'SUMMARY:School closure', 'DTSTART;VALUE=DATE:20261102', 'DTEND;VALUE=DATE:20261104'];
   const other = feedEvent('other', 'Other event', '20261102T190000Z', '20261102T200000Z');
-  const weekly = [...feedEvent('series', 'Weekly practice', '20261103T190000Z', '20261103T200000Z'), 'RRULE:FREQ=WEEKLY;COUNT=4'];
-  const input = { text: calendarFeed(timed, allDay, other, weekly), time_zone: 'Pacific/Auckland' };
+  const alternate = [...feedEvent('series', 'Watering', '20261103T190000Z', '20261103T200000Z'), 'RRULE:FREQ=DAILY;INTERVAL=2;COUNT=4'];
+  const input = { text: calendarFeed(timed, allDay, other, alternate), time_zone: 'Pacific/Auckland' };
   const initial = reviewCalendarImport(deps(), input);
   expect(initial.rows.map(row => row.status)).toEqual(['ready', 'ready', 'ready', 'unavailable']);
-  expect(initial.rows[3]!.reason).toContain('recurring');
+  expect(initial.rows[3]!.reason).toContain('every few days');
   expect(collection.table.eventCount()).toBe(1);
   expect(events).toEqual([]);
   const save = { ...input, revision: initial.revision, selected: [0, 1] };
@@ -163,7 +163,7 @@ it('leaves ambiguous, recurring and cancelled matches unavailable for an import 
   await seed({ source_id: 'cancelled', ical_uid: 'cancelled', status: 'cancelled' });
   const revised = (uid: string) => feedEvent(uid, 'Revised event', '20261102T100000Z', '20261102T110000Z');
   // A second VEVENT past the preview cap still makes its UID ambiguous.
-  const filler = Array.from({ length: 196 }, (_, index) => revised(`new-${index}`));
+  const filler = Array.from({ length: CALENDAR_IMPORT_MAX_EVENTS - 4 }, (_, index) => revised(`new-${index}`));
   const input = { text: calendarFeed(revised(base.ical_uid), revised('series'), revised('cancelled'), revised('later-copy'),
     ...filler, revised('later-copy')), time_zone: 'UTC' };
   const review = reviewCalendarImport(deps(), input);
@@ -782,6 +782,75 @@ it('leaves a local weekly save retryable if a later occurrence fails to write', 
   db.exec('DROP TRIGGER reject_occurrence');
   expect(await createOwnerCalendarEvent(deps(), store, input)).toHaveProperty('series.local', true);
   expect(events).toHaveLength(5);
+});
+
+it('saves a weekly event on several weekdays at once, each weekday a series that moves or ends without the others', async () => {
+  const input: CalendarEventCreateRequest = { ...weeklyEvent(), start_at: Date.parse('2026-11-02T17:00:00Z'), end_at: Date.parse('2026-11-02T18:00:00Z'),
+    repeat: { frequency: 'weekly', days: ['mon', 'wed'], every_weeks: 2, until_date: '2026-12-02' } };
+  const store = createCalendarEventCreationStore(db);
+  const weekdays = () => {
+    const rows = collection.table.listSnapshots({ limit: 100 }).filter(row => row.event.recurring_event_id)
+      .sort((a, b) => a.event.start_at - b.event.start_at);
+    return [...new Set(rows.map(row => row.event.recurring_event_id))].map(id => rows.filter(row => row.event.recurring_event_id === id));
+  };
+  // Nothing is kept when one weekday's dates cannot all be written.
+  db.exec(`CREATE TRIGGER reject_wednesday BEFORE INSERT ON ${collection.table.tableName}
+    WHEN NEW.start_at = ${Date.parse('2026-11-18T17:00:00Z')} BEGIN SELECT RAISE(ABORT, 'Occurrence write failed'); END;`);
+  await expect(createOwnerCalendarEvent(deps(), store, input)).rejects.toThrow('Occurrence write failed');
+  expect([weekdays(), store.get(input.creation_id)]).toEqual([[], undefined]);
+  db.exec('DROP TRIGGER reject_wednesday');
+
+  const created = await createOwnerCalendarEvent(deps(), store, input);
+  const [monday, wednesday] = weekdays();
+  expect(created).toMatchObject({ series: { source_id: monday![0]!.event.recurring_event_id, local: true, start_at: input.start_at } });
+  const dates = (rows: typeof monday) => rows!.map(row => new Date(row.event.start_at).toISOString().slice(0, 13));
+  expect([dates(monday), dates(wednesday)]).toEqual([['2026-11-02T17', '2026-11-16T17', '2026-11-30T17'], ['2026-11-04T17', '2026-11-18T17', '2026-12-02T17']]);
+  expect(await createOwnerCalendarEvent(deps(), store, input)).toEqual(created);
+  expect(events).toHaveLength(6);
+
+  // Wednesdays end from the second one; Mondays move to an hour later, still two weeks apart.
+  await changeLocalWeeklySeries(deps(), openSeriesChange(wednesday![1]!.source_id, 'end'));
+  const moved = monday!.map(({ source_id, event }) => ({ source_id, start_at: event.start_at + 3_600_000, end_at: event.end_at + 3_600_000 }));
+  await changeLocalWeeklySeries(deps(), rescheduleRequest(moved));
+  const [mondays, wednesdays] = weekdays();
+  expect(dates(mondays)).toEqual(['2026-11-02T18', '2026-11-16T18', '2026-11-30T18']);
+  expect(wednesdays!.map(row => row.event.status)).toEqual(['confirmed', 'cancelled', 'cancelled']);
+});
+
+it('saves a monthly event as one series, which moves together on a weekday and only ends by date', async () => {
+  // Monday 2 November 2026, 09:00 in Los Angeles.
+  const input: CalendarEventCreateRequest = { ...weeklyEvent(), start_at: Date.parse('2026-11-02T17:00:00Z'), end_at: Date.parse('2026-11-02T18:00:00Z'),
+    repeat: { frequency: 'monthly', on: [{ nth: 1, weekday: 'mon' }], until_date: '2027-03-31' } };
+  const store = createCalendarEventCreationStore(db);
+  expect((await listCalendarEventDestinations(deps())).destinations).toMatchObject([{ can_repeat_weekly: true, can_repeat_monthly: true }]);
+  const rowsOf = (series: string) => collection.table.listSnapshots({ recurring_event_id: series });
+  const dates = (series: string) => rowsOf(series).map(row => new Date(row.event.start_at).toISOString().slice(0, 13));
+  const open = (source_id: string) => getCalendarEvent(deps(), { slug: 'local', source_id }).local_weekly_series!;
+
+  const monday = await createOwnerCalendarEvent(deps(), store, input);
+  if (!('series' in monday)) throw new Error('Expected a series.');
+  const mondays = monday.series.source_id;
+  expect(mondays).toBe(`local-weekly-${input.creation_id}`);
+  expect(dates(mondays)).toEqual(['2026-11-02T17', '2026-12-07T17', '2027-01-04T17', '2027-02-01T17', '2027-03-01T17']);
+  expect(await createOwnerCalendarEvent(deps(), store, input)).toEqual(monday);
+  // From December on, an hour later.
+  const later = rowsOf(mondays).slice(1);
+  expect(open(later[0]!.source_id).reschedule?.occurrences.map(date => date.week_offset)).toEqual([0, 4, 8, 12]);
+  await changeLocalWeeklySeries(deps(), rescheduleRequest(later.map(({ source_id, event }) => ({ source_id, start_at: event.start_at + 3_600_000, end_at: event.end_at + 3_600_000 }))));
+  expect(dates(mondays)).toEqual(['2026-11-02T17', '2026-12-07T18', '2027-01-04T18', '2027-02-01T18', '2027-03-01T18']);
+
+  const fifteenth = await createOwnerCalendarEvent(deps(), store, { ...input, creation_id: '0f5e7c1c-6d6e-4d0a-9a53-0d3c1b1a7e15',
+    start_at: Date.parse('2026-11-15T17:00:00Z'), end_at: Date.parse('2026-11-15T18:00:00Z'), repeat: { frequency: 'monthly', on: [{ day: 15 }], until_date: '2027-02-28' } });
+  if (!('series' in fifteenth)) throw new Error('Expected a series.');
+  const byDate = fifteenth.series.source_id;
+  expect(byDate).toBe('local-dates-0f5e7c1c-6d6e-4d0a-9a53-0d3c1b1a7e15');
+  expect(dates(byDate)).toEqual(['2026-11-15T17', '2026-12-15T17', '2027-01-15T17', '2027-02-15T17']);
+  const [, second, third] = rowsOf(byDate);
+  expect(open(second!.source_id)).toMatchObject({ remaining_count: 3 });
+  expect(open(second!.source_id).reschedule).toBeUndefined();
+  await changeLocalWeeklySeries(deps(), openSeriesChange(second!.source_id, 'skip'));
+  await changeLocalWeeklySeries(deps(), openSeriesChange(third!.source_id, 'end'));
+  expect(rowsOf(byDate).map(row => row.event.status)).toEqual(['confirmed', 'cancelled', 'cancelled', 'cancelled']);
 });
 
 it('creates a canonical event once and recovers the same save through another receipt-store handle', async () => {

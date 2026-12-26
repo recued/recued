@@ -66,6 +66,8 @@ import type { ServerExecutorConfig } from '../server-executor.js';
 // would give a dynamic import a fresh one), and the drafts it keeps.
 import { browserFlows } from '../bridges/browser-flow-record.js';
 import { createKitchenDraftStore } from '../kitchen-draft-store.js';
+import { createArrivalMeasureStore } from '../storage/arrival-measure-store.js';
+import { emptyArrivalMeasureCounts } from '../arrival-measure.js';
 
 type TestEventBus = EventBus & { emit: ReturnType<typeof vi.fn> };
 type LateGetters = Pick<
@@ -225,6 +227,7 @@ const expectedBundleKeys = [
 
 const expectedChatDepsKeys = [
   'store',
+  'scheduleModelOptions',
   'connectionMcpStore',
   // D-228 slice 4 — the picker's visibility predicate. It counted tools the
   // owner had classified in `tool_overrides`; with that store deleted it counts
@@ -965,6 +968,20 @@ describe('composeChatOrchestrator', () => {
     });
     expect(JSON.stringify(diagnostics)).not.toContain('root_request');
     expect(JSON.stringify(diagnostics)).not.toContain('payload_encrypted');
+    // D-348 §8 slice 0 — the dark measure has not run on a new server.
+    expect(diagnostics).toMatchObject({ arrival_measure: { state: 'not_measured' } });
+  });
+
+  it('reports the D-348 dark measure\'s counts, once a count has kept them, on the same owner-only diagnostics', async () => {
+    const db = makeDb();
+    const { bundle } = composeHarness({ db });
+    const counts = emptyArrivalMeasureCounts();
+    counts.keys.reached_three = 2;
+    createArrivalMeasureStore(db).keepCount({ version: 1, measured_at: 1_800_000_000_000, took_ms: 12, counts }, [], undefined);
+    const diagnostics = await bundle.chatDeps.executionCaseDiagnostics?.();
+    expect(diagnostics).toMatchObject({
+      arrival_measure: { state: 'measured', version: 1, measured_at: 1_800_000_000_000, counts: { keys: { reached_three: 2 } } },
+    });
   });
 
   it('activates composed D-214 augmentation for a real owner-chat turn', async () => {
@@ -1281,6 +1298,49 @@ it('refreshes the model catalog when the owner revokes and restores chat tool gr
   grants.set(OWNER_CONTRACT_ID, primitiveGrantEntry('contact.search'), true, 3);
   grants.set(OWNER_CONTRACT_ID, opGrantEntry('core.recall.search'), true, 3);
   expect(await ask()).toEqual(before);
+});
+
+it('carries a scheduled account refusal through Chat and never spends from the other slot after removal', async () => {
+  const attempts: string[] = [];
+  const llmConfig: LLMConfig = {
+    slot_1: { provider: 'openai', model: 'other', api_key: 'unused', speed: 'fast', supports_json: true },
+    slot_2: { provider: 'openai', model: 'chosen', api_key: '', ai_connection_id: 'work-id', speed: 'fast', supports_json: true },
+  };
+  const { bundle } = composeHarness({
+    llmConfig, getLlmConfig: () => llmConfig, llmQuota: createQuotaTracker(),
+    aiAccountLabel: id => id === 'work-id' ? 'Work' : undefined,
+    aiAccountStatus: id => id === 'work-id' && llmConfig.slot_2?.ai_connection_status ? 'limited' : 'connected',
+    llmAdapterRegistry: provider => ({
+      provider,
+      async complete(slot) {
+        attempts.push(slot.model);
+        if (llmConfig.slot_2) llmConfig.slot_2.ai_connection_status = 'limited';
+        throw new LLMError('AI_LLM_UNAVAILABLE', 'Private refusal', { status: 402 });
+      },
+    }),
+  });
+  cleanups.push(() => bundle.orchestrator.turnQueue?.close());
+  bundle.chatStore.setDefaultModelSourceId('slot_1');
+  bundle.chatStore.setRollingBriefEnabled(false);
+  const schedules = bundle.orchestrator.promptSchedules!;
+  const schedule = (await schedules.create({ title: 'Check in', prompt: 'Summarize my day.', mode: 'recurring', time_zone: 'UTC',
+    cron_expression: '0 9 * * *', model_source_id: 'slot_2' }, 'scheduled-access'))!;
+  const run = async (id: string) => {
+    const ack = await schedules.runNow({ schedule_id: schedule.schedule_id, expected_revision: schedule.revision, submission_id: id });
+    await vi.waitFor(async () => {
+      const current = await schedules.get(schedule.schedule_id);
+      expect(current.last_turn_id).toBe(ack.turn_id);
+      expect(current.last_status).toBe('completed');
+    });
+    return (await schedules.get(schedule.schedule_id)).last_outcome;
+  };
+  expect(await run('first-refusal')).toMatchObject({ status: 'failed', model_issue: 'account_limit' });
+  expect(bundle.chatDeps.scheduleModelOptions?.()).toMatchObject({ default_source: 'slot_1',
+    slot_2: { model: 'chosen', account: 'Work', status: 'account_limit' } });
+  expect(await run('still-blocked')).toMatchObject({ status: 'failed', model_issue: 'account_limit' });
+  delete llmConfig.slot_2;
+  expect(await run('slot-removed')).toMatchObject({ status: 'failed', reason: 'turn_failed' });
+  expect(attempts).toEqual(['chosen']);
 });
 
 it('retains each completed Chat input with its own model after a provider fallback', async () => {

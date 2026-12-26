@@ -1,6 +1,6 @@
 /** Settings — Server — Connect a device: the mount.
  *
- *  Renders `buildConnectDeviceRows` + `hostedAppNote`. All wording and every
+ *  Renders `buildConnectDevicePlaces` + `hostedAppNote`. All wording and every
  *  decision about what is safe to offer lives in `connect-device.ts`; this file
  *  only puts it on screen, so the copy stays testable without a DOM.
  *
@@ -10,27 +10,21 @@
  *  fetched — the same mistake as calling an unprobed server unreachable. */
 
 import {
-  CERTIFICATE_ROUTES,
+  certificateRoutes,
   CERTIFICATE_ROUTES_HEADING,
   CHECK_FROM_OUTSIDE_AGAIN_LABEL,
   CONNECT_DEVICE_INTRO,
   CHECK_FROM_OUTSIDE_ERROR,
-  CHECK_FROM_OUTSIDE_LABEL,
   CHECK_FROM_OUTSIDE_RUNNING_LABEL,
-  CHECK_EXPOSURE_LABEL,
-  CHECK_EXPOSURE_AGAIN_LABEL,
-  CHECK_EXPOSURE_RUNNING_LABEL,
-  CHECK_HERE_LABEL,
-  CHECK_HERE_AGAIN_LABEL,
-  CHECK_HERE_RUNNING_LABEL,
   CHECK_CONNECTION_LABEL,
-  CHECK_CONNECTION_NOTE,
+  connectionCheckNote,
+  connectionCheckSummary,
+  type ConnectionCheckResult,
   CHECK_CONNECTION_RUNNING_NOTE,
-  CHECK_CONNECTION_FINISHED_NOTE,
-  PAIRING_HEADING,
-  PAIRING_STEPS,
+  PAIRING_COMMAND,
+  pairingSteps,
   PAIRING_FIRST_DEVICE_NOTE,
-  PRO_CERTIFICATE_NOTE,
+  proCertificateNote,
   buildConnectDevicePlaces,
   hostedAppNote,
   type ConnectDeviceFacts,
@@ -87,6 +81,8 @@ export const ADDRESS_VERDICT_TTL_MS = 5 * 60_000;
 export interface MountConnectDevicePanelOptions {
   host: HTMLElement;
   document?: Document;
+  /** Only available when the server settings include Exposure. */
+  webclientAccess?: { href: string; reveal(): boolean };
   /** Clock seam. Defaults to `Date.now`; tests drive it to make expiry
    *  deterministic rather than sleeping. */
   now?: () => number;
@@ -230,11 +226,15 @@ export interface MountConnectDevicePanelOptions {
 }
 
 export interface ConnectDevicePanelMount {
+  focusNewDevice: () => void;
+  setWebclientAccess: (enabled: boolean) => void;
   hasInFlightWork: () => boolean;
   /** Re-render from current facts. Safe to call after dispose (no-ops). */
   refresh: () => void;
   dispose: () => void;
 }
+
+let nextPanelId = 0;
 
 export const mountConnectDevicePanel = (
   opts: MountConnectDevicePanelOptions,
@@ -248,22 +248,14 @@ export const mountConnectDevicePanel = (
 
   let disposed = false;
   let checking = false;
-  let checkFinished = false;
+  let checkResult: ConnectionCheckResult | null = null;
   let portMappingSaved = false;
-  type FocusKey = 'check' | 'router' | `address:${ConnectDevicePlaceCard['place']}`;
+  type FocusKey = 'check' | 'router' | 'setup' | 'retry' | 'webclient'
+    | `method:${number}` | `command:${number}` | `address:${ConnectDevicePlaceCard['place']}`;
   const focusTargets = new Map<FocusKey, HTMLElement>();
   /** Set only when the CHECK failed — never when it answered. A failed check
    *  leaves the router step unknown, which is the truth. */
   let checkError: string | null = null;
-  /** ⚠ THE EXPOSURE CHECK'S OWN IN-FLIGHT + ERROR STATE. Sharing `checking` with
-   *  the router check would disable both buttons whenever either ran, which says
-   *  "this is one operation" about two independent requests on two cards. */
-  let checkingExposure = false;
-  let exposureCheckError: string | null = null;
-  /** ⚠ Its own pair again, for the third check. Three independent requests, so
-   *  three in-flight flags — one shared flag would grey out two controls the
-   *  reader can still press. */
-  let checkingHere = false;
   let addressReachableHere: boolean | null = null;
   let addressVerdictAt: number | null = null;
   let verdictExpiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -301,6 +293,8 @@ export const mountConnectDevicePanel = (
       : null;
   };
   let certifiedHostnames: readonly string[] | null = null;
+  let readingAddress = opts.readCertifiedHostnames !== undefined;
+  let addressReadFailed = false;
   // ⚠ The ports the SERVER reported, once it has. `undefined` means not yet (or
   // a server too old to say), and the opening guess stands.
   let lanPort: number | undefined;
@@ -352,12 +346,6 @@ export const mountConnectDevicePanel = (
     || (opts.readLanPortReachable?.(effectiveLanPort()) ?? null) !== null
     || liveAddressVerdict() !== null;
 
-  const exposureChecked = (): boolean =>
-    (opts.readLanPortReachable?.(effectiveLanPort()) ?? null) !== null;
-
-  /** The certified address this page offers, or null when there is none to try.
-   *  ⚠ Taken from the card that BUILT it rather than re-derived — checking a
-   *  different address would report another one's answer under this label. */
   const addressToCheck = (): string | null =>
     buildConnectDevicePlaces(currentFacts())
       .find((c) => c.place === 'other_devices')?.url ?? null;
@@ -382,6 +370,7 @@ export const mountConnectDevicePanel = (
       ? { public_port_requested: requestedPublicPort }
       : {}),
     certified_hostnames: certifiedHostnames,
+    reading_address: readingAddress,
     // ⛔ ASKED ABOUT THE PORT THIS CARD IS ACTUALLY TALKING ABOUT. Reading a
     // verdict for 443 while the card names 8446 would report another port's
     // answer under this one's label.
@@ -473,7 +462,7 @@ export const mountConnectDevicePanel = (
   const runChecks = (): void => {
     if (disposed || !canCheckAnything() || checking) return;
     checking = true;
-    checkFinished = false;
+    checkResult = null;
     checkError = null;
     render();
     void (async () => {
@@ -487,18 +476,16 @@ export const mountConnectDevicePanel = (
       // "this device reached that address just now".
       // ⇒ Captured here and compared at commit time. Same rule as the stored
       // verdict, applied to the one window that rule could not see.
-      const askedAbout = address;
-      const results = await Promise.allSettled([
-        opts.runOutsideChecks === undefined
-          ? Promise.resolve()
-          : opts.runOutsideChecks({
-              publicPort: effectivePublicPort(),
-              lanPort: effectiveLanPort(),
-              lanExposed: lanExposure?.publicly_routable === true,
-            }),
-        opts.checkAddressFromHere === undefined || address === null
-          ? Promise.resolve(null)
-          : opts.checkAddressFromHere(address),
+      const port = canCheckFromOutside() ? effectivePublicPort() : undefined;
+      const runOutside = port !== undefined || canCheckLanExposure();
+      const runHere = address !== null && opts.checkAddressFromHere !== undefined;
+      const [outside, here] = await Promise.allSettled([
+        runOutside ? opts.runOutsideChecks!({
+          publicPort: effectivePublicPort(),
+          lanPort: effectiveLanPort(),
+          lanExposed: lanExposure?.publicly_routable === true,
+        }) : undefined,
+        runHere ? opts.checkAddressFromHere!(address) : undefined,
       ]);
       if (disposed) return;
       // ⛔ THE ROUTER ROW IS PART OF WHAT THIS BUTTON ANSWERS. The panel read
@@ -508,12 +495,7 @@ export const mountConnectDevicePanel = (
       // refresh. ⚠ Not awaited with the others: it is a local read that must not
       // be able to delay or fail the checks the button is named for.
       void refreshPortMapping();
-      const here = results[1];
-      // ⚠ `disposed` IS PART OF THE SAME QUESTION. A late result landing after
-      // teardown has no card to be true of.
-      if (!disposed
-        && askedAbout !== null
-        && askedAbout === addressToCheck()
+      if (runHere && address === addressToCheck()
         && here.status === 'fulfilled'
         && typeof here.value === 'boolean') {
         addressReachableHere = here.value;
@@ -524,60 +506,288 @@ export const mountConnectDevicePanel = (
           render();
         }, ADDRESS_VERDICT_TTL_MS);
       }
-      // ⛔⛔ COUNT ONLY THE CHECKS THAT ACTUALLY RAN. This was
-      // `results.every(rejected)`, and a SKIPPED check FULFILS — with `undefined`
-      // or `null` — so any reader missing one of the two callers could never see
-      // an error at all. The common shape is the ordinary one: no certificate ⇒
-      // no address ⇒ the from-here check is skipped and fulfils, so a genuine
-      // outside failure (no diagnostics hostname, refused authorization, rate
-      // limit) left the action completing silently.
-      //
-      // ⚠ AND `checkAddressFromHere` RESOLVES `false` ON A NETWORK ERROR — by
-      // design, since an unreachable address IS the answer there — so it can
-      // never contribute a rejection either. A vacuous `every()` over a set that
-      // cannot reject is a guard that only ever passes.
-      //
-      // 🔑 The rule is unchanged in spirit — do not shout over a row that just
-      // got answered — but it is now applied to the checks that were ATTEMPTED.
-      const attemptedStatuses: string[] = [
-        ...(opts.runOutsideChecks !== undefined ? [results[0]!.status] : []),
-        ...(opts.checkAddressFromHere !== undefined && address !== null
-          ? [results[1]!.status] : []),
-      ];
-      if (attemptedStatuses.length > 0
-        && attemptedStatuses.every((st) => st === 'rejected')) {
+      // A skipped check is neutral, and a browser reporting false is an
+      // answer. Only show the retry error if every attempted check failed.
+      const outsideFailed = outside.status === 'rejected';
+      const hereFailed = here.status === 'rejected';
+      if ((!runOutside || outsideFailed) && (!runHere || hereFailed)) {
         checkError = CHECK_FROM_OUTSIDE_ERROR;
+      } else {
+        checkResult = {
+          ...(port !== undefined ? { port } : {}),
+          ...(runHere ? { address } : {}),
+          outsideFailed, hereFailed,
+        };
       }
       checking = false;
-      checkFinished = true;
       render();
     })();
   };
 
-  const renderCard = (card: ConnectDevicePlaceCard): HTMLElement => {
+  // Keep the tab strip and panels mounted. Host reads, probe completion and
+  // settings search must all preserve the chosen device and keyboard owner.
+  const panel = el('div');
+  panel.className = 'connect-device-panel';
+  panel.setAttribute(CONNECT_DEVICE_PANEL_ATTR, 'true');
+  const viewId = 'connect-device-' + ++nextPanelId;
+  const tabs = el('div');
+  tabs.className = 'connect-device-tabs';
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', CONNECT_DEVICE_INTRO);
+  panel.appendChild(tabs);
+  const makeView = (place: ConnectDevicePlaceCard['place'], name: string) => {
+    const tab = doc.createElement('button');
+    tab.setAttribute('type', 'button');
+    tab.setAttribute('role', 'tab');
+    tab.id = viewId + '-' + place + '-tab';
+    tab.textContent = name;
+    const view = el('div');
+    view.id = viewId + '-' + place;
+    view.setAttribute('role', 'tabpanel');
+    view.setAttribute('aria-labelledby', tab.id);
+    view.setAttribute('data-recued-connect-device-view', place);
+    tab.setAttribute('aria-controls', view.id);
+    tabs.appendChild(tab);
+    panel.appendChild(view);
+    return { tab, view };
+  };
+  const other = makeView('other_devices', 'Another device');
+  const local = makeView('this_computer', 'This computer');
+  const views = [other, local];
+  const choose = (target: typeof other): void => {
+    if (disposed) return;
+    for (const item of views) {
+      const active = target === item;
+      item.tab.setAttribute('aria-selected', String(active));
+      item.tab.setAttribute('tabindex', active ? '0' : '-1');
+      item.view.hidden = !active;
+    }
+  };
+  for (const item of views) {
+    item.tab.addEventListener('click', () => choose(item));
+    item.tab.addEventListener('keydown', event => {
+      const target = event.key === 'Home' ? other : event.key === 'End' ? local
+        : event.key === 'ArrowLeft' || event.key === 'ArrowRight'
+        ? (item === other ? local : other) : null;
+      if (!target) return;
+      event.preventDefault();
+      choose(target);
+      target.tab.focus();
+    });
+  }
+  choose(other);
+  opts.host.innerHTML = '';
+  opts.host.appendChild(panel);
+
+  // Reuse the disclosure nodes so even nested choices survive a late read.
+  const setup = doc.createElement('details');
+  setup.className = 'connect-device-setup';
+  const setupToggle = el('summary', 'Set up a safe address');
+  setup.appendChild(setupToggle);
+  const routes = el('div');
+  routes.className = 'connect-device-routes';
+  routes.setAttribute(CONNECT_DEVICE_ROUTES_ATTR, 'true');
+  routes.appendChild(el('p', CERTIFICATE_ROUTES_HEADING));
+  const methods = certificateRoutes(effectiveLanPort()).map(route => {
+    const method = doc.createElement('details');
+    const toggle = el('summary');
+    toggle.appendChild(el('strong', route.title));
+    toggle.appendChild(el('span', route.coversAway ? route.when + ' · Works away from home too' : route.when));
+    method.appendChild(toggle);
+    method.appendChild(el('p', route.detail));
+    let code: HTMLElement | undefined;
+    if (route.command !== undefined) {
+      const pre = el('pre');
+      pre.className = 'connect-device-command';
+      pre.setAttribute('tabindex', '0');
+      pre.setAttribute('aria-label', route.title + ' example');
+      code = el('code', route.command);
+      pre.appendChild(code);
+      method.appendChild(pre);
+    }
+    routes.appendChild(method);
+    return { toggle, code };
+  });
+  const payoff = el('p');
+  routes.appendChild(payoff);
+  const pro = el('p');
+  routes.appendChild(pro);
+  setup.appendChild(routes);
+
+  const renderAddress = (card: ConnectDevicePlaceCard, failedHere = false): HTMLElement => {
     const section = el('section');
     section.className = 'connect-device-card';
     section.setAttribute(CONNECT_DEVICE_PLACE_ATTR, card.place);
     section.setAttribute(CONNECT_DEVICE_STATE_ATTR, card.state);
-
-    const heading = el('h4', card.title);
+    const pairing = card.place === 'other_devices';
+    if (pairing) section.setAttribute(CONNECT_DEVICE_PAIRING_ATTR, 'true');
+    const heading = el('h3', card.title);
     heading.className = 'connect-device-card-title';
     const chip = el('span', card.status);
-    chip.className = card.state === 'ready'
-      ? 'connect-device-chip connect-device-chip-ok'
-      : 'connect-device-chip connect-device-chip-todo';
+    chip.className = 'connect-device-chip ' + (card.state === 'ready' && !failedHere
+      ? 'connect-device-chip-ok' : 'connect-device-chip-todo');
     heading.appendChild(chip);
     section.appendChild(heading);
-
-    // ⛔ THE PAYOFF RENDERS BEFORE THE WORK, and above it. A card that opens with
-    // what is missing is a card people close; this one opens with what they get.
-    if (card.payoff !== undefined) {
-      const payoff = el('p', card.payoff);
-      payoff.className = 'connect-device-payoff';
-      section.appendChild(payoff);
+    if (card.body) section.appendChild(el('p', card.body));
+    if (card.url !== undefined) {
+      const link = doc.createElement('a');
+      link.className = 'connect-device-url';
+      link.setAttribute('href', card.url);
+      link.setAttribute('rel', 'noreferrer');
+      link.textContent = card.url;
+      focusTargets.set(`address:${card.place}`, link);
+      section.appendChild(link);
     }
 
-    section.appendChild(el('p', card.body));
+    if (!pairing) {
+      const port = el('p', card.portNote);
+      port.className = 'connect-device-port-note';
+      section.appendChild(port);
+      return section;
+    }
+
+    if (addressReadFailed) {
+      const retry = doc.createElement('button');
+      retry.type = 'button';
+      retry.className = 'rx-btn rx-btn-secondary';
+      retry.textContent = readingAddress ? 'Looking up address…' : 'Retry address lookup';
+      retry.setAttribute('aria-disabled', String(readingAddress));
+      retry.addEventListener('click', () => {
+        if (disposed || readingAddress || focusTargets.get('retry') !== retry) return;
+        retry.focus?.({ preventScroll: true });
+        readingAddress = true;
+        render();
+        void readAddress();
+      });
+      focusTargets.set('retry', retry);
+      section.appendChild(retry);
+    }
+    if (!card.url) {
+      payoff.textContent = card.payoff ?? '';
+      pro.textContent = proCertificateNote(effectivePublicPort());
+      focusTargets.set('setup', setupToggle);
+      const examples = certificateRoutes(effectiveLanPort());
+      methods.forEach(({ toggle, code }, index) => {
+        focusTargets.set(`method:${index}`, toggle);
+        if (code) {
+          code.textContent = examples[index]!.command!;
+          if (code.parentElement) focusTargets.set(`command:${index}`, code.parentElement);
+        }
+      });
+      section.appendChild(setup);
+    }
+    const list = el('ol');
+    list.className = 'connect-device-pairing-steps';
+    list.setAttribute('role', 'list');
+    pairingSteps(!!card.url).forEach((step, index) => {
+      const item = el('li');
+      const text = el('span', step);
+      if (index === 0) text.appendChild(el('code', PAIRING_COMMAND));
+      item.appendChild(text);
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+    const firstNote = el('p', PAIRING_FIRST_DEVICE_NOTE);
+    firstNote.className = 'connect-device-note';
+    section.appendChild(firstNote);
+    return section;
+  };
+
+  const renderConnection = (card: ConnectDevicePlaceCard, facts: ConnectDeviceFacts): HTMLElement => {
+    const section = el('section');
+    section.className = 'connect-device-card connect-device-connection';
+    const heading = el('h3', 'Connection');
+    heading.className = 'connect-device-card-title';
+    section.appendChild(heading);
+    if (canCheckAnything() || checking || checkResult !== null || checkError !== null) {
+      const checkBlock = el('section');
+      checkBlock.className = 'connect-device-check-block';
+      let feedback: HTMLElement | undefined;
+      if (canCheckAnything() || checking) {
+        const button = doc.createElement('button');
+        button.className = 'rx-btn rx-btn-secondary';
+        button.setAttribute('type', 'button');
+        button.setAttribute(CONNECT_DEVICE_CHECK_BTN_ATTR, 'true');
+        button.textContent = checking
+          ? CHECK_FROM_OUTSIDE_RUNNING_LABEL
+          : anythingChecked()
+          ? CHECK_FROM_OUTSIDE_AGAIN_LABEL
+          : CHECK_CONNECTION_LABEL;
+        if (checking) {
+          button.setAttribute('disabled', 'true');
+          button.setAttribute('aria-busy', 'true');
+        } else {
+          focusTargets.set('check', button);
+        }
+        button.addEventListener('click', () => {
+          if (disposed || checking || focusTargets.get('check') !== button) return;
+          // WebKit leaves a tapped button unfocused. Set the owner at
+          // activation, then let a move elsewhere release it as usual.
+          button.focus?.({ preventScroll: true });
+          runChecks();
+        });
+        checkBlock.appendChild(button);
+      }
+      if (!checking && checkError === null && checkResult === null) {
+        const blurb = el('span', connectionCheckNote(
+          canCheckFromOutside() || canCheckLanExposure(),
+          card.url !== undefined && opts.checkAddressFromHere !== undefined,
+        ));
+        blurb.className = 'connect-device-note';
+        checkBlock.appendChild(blurb);
+      }
+      if (checkError !== null) {
+        const err = el('span', checkError);
+        err.className = 'connect-device-check-error';
+        err.setAttribute(CONNECT_DEVICE_CHECK_ERROR_ATTR, 'true');
+        err.setAttribute('role', 'alert');
+        err.setAttribute('aria-atomic', 'true');
+        feedback = err;
+        checkBlock.appendChild(err);
+      } else if (checking || checkResult !== null) {
+        const status = el('span', checking
+          ? CHECK_CONNECTION_RUNNING_NOTE : connectionCheckSummary(facts, checkResult!, card.url));
+        status.className = 'connect-device-check-status';
+        status.setAttribute(CONNECT_DEVICE_CHECK_STATUS_ATTR, 'true');
+        status.setAttribute('role', 'status');
+        status.setAttribute('aria-atomic', 'true');
+        feedback = status;
+        checkBlock.appendChild(status);
+      }
+      // The disabled button cannot hold keyboard focus. Its progress message
+      // carries the same owner until the check/retry button is available again.
+      if (feedback) {
+        const button = focusTargets.get('check');
+        if (button) {
+          feedback.id = viewId + '-feedback';
+          button.setAttribute('aria-describedby', feedback.id);
+        } else {
+          feedback.setAttribute('tabindex', '-1');
+          focusTargets.set('check', feedback);
+        }
+      }
+      // A failed retry must not present an older pass as its answer.
+      const detail = checking || checkError !== null || checkResult?.outsideFailed
+        ? [] : opts.readProbeDetail?.() ?? [];
+      if (detail.length > 0) {
+        const list = el('ul');
+        list.className = 'connect-device-probe-detail';
+        list.setAttribute(CONNECT_DEVICE_PROBE_DETAIL_ATTR, 'true');
+        for (const row of detail) {
+          list.appendChild(el('li', `${row.kind}: ${row.status}${
+            row.detail.length > 0 ? ` — ${row.detail}` : ''}`));
+        }
+        checkBlock.appendChild(list);
+      }
+      section.appendChild(checkBlock);
+    }
+
+    if (card.note !== undefined) {
+      const note = el('p', card.note);
+      note.className = 'connect-device-note';
+      note.setAttribute(CONNECT_DEVICE_NOTE_ATTR, 'true');
+      section.appendChild(note);
+    }
 
     if (card.steps !== undefined && card.steps.length > 0) {
       const list = el('ul');
@@ -599,13 +809,23 @@ export const mountConnectDevicePanel = (
         const text = el('span');
         text.className = 'connect-device-step-text';
         text.appendChild(el('strong', step.label));
-        text.appendChild(el('span', ` ${step.hint}`));
-        // ⛔ THE CHECK SITS ON THE STEP IT ANSWERS. It is the one step the reader
-        // cannot settle by looking, and the answer lives on the far side of their
-        // router — so the button that asks from there belongs in the row, not on
-        // an operator page they would have to find and then read.
-        // ⚠ NO CHECK BUTTON ON THE ROW ANY MORE. The row still shows its verdict;
-        // the one check that fills it lives below both cards.
+        const access = opts.webclientAccess;
+        if (step.key === 'app_path' && access) {
+          text.appendChild(el('span', ' Remote access to the app is off.'));
+          const link = doc.createElement('a');
+          link.setAttribute('href', access.href);
+          link.textContent = 'Review web app access in Exposure';
+          // A tab change can leave the previous bookmark in the address bar.
+          // Following that same URL again won't fire a hashchange.
+          link.addEventListener('click', event => {
+            if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (doc.location?.hash === access.href && access.reveal()) event.preventDefault();
+          });
+          focusTargets.set('webclient', link);
+          text.appendChild(link);
+        } else {
+          text.appendChild(el('span', ` ${step.hint}`));
+        }
         li.appendChild(text);
         // ⛔ THE SETTING, HOWEVER, DOES BELONG HERE — see `ConnectDeviceStep.action`.
         // It is not a check, it answers nothing, and it is the row's own.
@@ -633,7 +853,11 @@ export const mountConnectDevicePanel = (
               actionBtn.setAttribute('disabled', 'true');
               actionBtn.setAttribute('aria-busy', 'true');
             }
-            actionBtn.addEventListener('click', () => { flipPortMapping(action.enable); });
+            actionBtn.addEventListener('click', () => {
+              if (disposed || focusTargets.get('router') !== actionBtn) return;
+              actionBtn.focus?.({ preventScroll: true });
+              flipPortMapping(action.enable);
+            });
             if (!flippingPortMapping) focusTargets.set('router', actionBtn);
             actionWrap.appendChild(actionBtn);
             const actionNote = el('span', ` ${action.note}`);
@@ -669,201 +893,38 @@ export const mountConnectDevicePanel = (
       section.appendChild(list);
     }
 
-    // ⛔ A LINK ONLY WHERE ONE WORKS. An address that opens a page and then
-    // refuses to start is worse than no address — the whole reason this page
-    // exists — so a card that is not ready shows the way to get there instead.
-    if (card.url !== undefined) {
-      const link = doc.createElement('a');
-      link.className = 'connect-device-url';
-      link.setAttribute('href', card.url);
-      link.setAttribute('rel', 'noreferrer');
-      link.textContent = card.url;
-      focusTargets.set(`address:${card.place}`, link);
-      section.appendChild(link);
-    }
-
-    // ⚠ The ways to get a certificate hang off the card that needs one, and are
-    // rendered ONLY while it is still needed. They are the longest block on the
-    // page (three routes, two of them with commands); leaving them up after the
-    // certificate exists buries the address the reader came back for.
-    if (card.state === 'one_step' && card.place === 'other_devices') {
-      const heading = el('p', CERTIFICATE_ROUTES_HEADING);
-      heading.className = 'connect-device-routes-heading';
-      section.appendChild(heading);
-      const routes = el('ul');
-      routes.className = 'connect-device-routes';
-      routes.setAttribute(CONNECT_DEVICE_ROUTES_ATTR, 'true');
-      for (const route of CERTIFICATE_ROUTES) {
-        const li = el('li');
-        const head = el('p');
-        head.className = 'connect-device-route-head';
-        head.appendChild(el('strong', route.title));
-        head.appendChild(el('span', ` — ${route.when}`));
-        if (route.coversAway) {
-          const badge = el('span', 'Works away from home too');
-          badge.className = 'connect-device-route-badge';
-          head.appendChild(badge);
-        }
-        li.appendChild(head);
-        li.appendChild(el('p', route.detail));
-        // `textContent`, so a command can never become markup.
-        if (route.command !== undefined) {
-          const pre = el('pre');
-          pre.className = 'connect-device-command';
-          pre.appendChild(el('code', route.command));
-          li.appendChild(pre);
-        }
-        routes.appendChild(li);
-      }
-      section.appendChild(routes);
-      const pro = el('p', PRO_CERTIFICATE_NOTE);
-      pro.className = 'connect-device-pro-note';
-      section.appendChild(pro);
-    }
-    // Under the address, because it answers "I opened that and nothing happened".
-    if (card.note !== undefined) {
-      const note = el('p', card.note);
-      note.className = 'connect-device-note';
-      note.setAttribute(CONNECT_DEVICE_NOTE_ATTR, 'true');
-      // ⛔ THE CHECK SITS ON THE FINDING IT CONFIRMS, on this card — not on the
-      // router step one card over. The two verdicts have opposite signs, and a
-      // reader who just learned "reachable ✓ = good" there must not meet the
-      // same control here, where reachable is the thing to fix.
-      section.appendChild(note);
-    }
-
     const port = el('p', card.portNote);
     port.className = 'connect-device-port-note';
     section.appendChild(port);
-
+    const hosted = el('p', hostedAppNote(facts));
+    hosted.className = 'connect-device-hosted-note';
+    hosted.setAttribute(CONNECT_DEVICE_HOSTED_NOTE_ATTR, 'true');
+    section.appendChild(hosted);
     return section;
   };
 
   const render = (): void => {
     if (disposed) return;
-    // Reclaim only the control that owns focus at this render. An async check
-    // must not pull the reader back after they chose another control or route.
     const owner = [...focusTargets].find(([, node]) => node === doc.activeElement)?.[0];
     focusTargets.clear();
-    // ⚠ `innerHTML = ''`, NOT `replaceChildren()` — the same note
-    // `server-timezone-panel.ts` carries, and for the same reason: the
-    // webclient's test fakes implement exactly the DOM surface the existing
-    // panels use, so a panel reaching for a newer method makes every fake in the
-    // tree grow one to accommodate it. This panel's own tests are pure (no DOM)
-    // and a real-Chrome verify passed, so it was the COMPOSITION-ROOT test that
-    // caught it — exactly as that note predicts.
-    opts.host.innerHTML = '';
-    const panel = el('div');
-    panel.className = 'connect-device-panel';
-    panel.setAttribute(CONNECT_DEVICE_PANEL_ATTR, 'true');
-
-    const intro = el('p', CONNECT_DEVICE_INTRO);
-    intro.className = 'connect-device-intro';
-    intro.setAttribute('tabindex', '-1');
-    panel.appendChild(intro);
-
     const facts = currentFacts();
-    for (const card of buildConnectDevicePlaces(facts)) panel.appendChild(renderCard(card));
-
-    // ⛔ ONE ACTION, AFTER BOTH CARDS AND BEFORE PAIRING. It reads as a flow —
-    // here are your addresses, check they work, then sign a device in — and it
-    // answers questions on BOTH cards, so it cannot live inside either.
-    if (canCheckAnything() || checking || checkFinished) {
-      const checkBlock = el('section');
-      checkBlock.className = 'connect-device-check-block';
-      let feedback: HTMLElement | undefined;
-      if (canCheckAnything() || checking) {
-        const button = doc.createElement('button');
-        button.className = 'rx-btn rx-btn-secondary';
-        button.setAttribute('type', 'button');
-        button.setAttribute(CONNECT_DEVICE_CHECK_BTN_ATTR, 'true');
-        button.textContent = checking
-          ? CHECK_FROM_OUTSIDE_RUNNING_LABEL
-          : anythingChecked()
-          ? CHECK_FROM_OUTSIDE_AGAIN_LABEL
-          : CHECK_CONNECTION_LABEL;
-        if (checking) {
-          button.setAttribute('disabled', 'true');
-          button.setAttribute('aria-busy', 'true');
-        } else {
-          focusTargets.set('check', button);
-        }
-        button.addEventListener('click', runChecks);
-        checkBlock.appendChild(button);
-      }
-      const blurb = el('span', CHECK_CONNECTION_NOTE);
-      blurb.className = 'connect-device-note';
-      checkBlock.appendChild(blurb);
-      if (checkError !== null) {
-        const err = el('span', checkError);
-        err.className = 'connect-device-check-error';
-        err.setAttribute(CONNECT_DEVICE_CHECK_ERROR_ATTR, 'true');
-        err.setAttribute('role', 'alert');
-        err.setAttribute('aria-atomic', 'true');
-        feedback = err;
-        checkBlock.appendChild(err);
-      } else if (checking || checkFinished) {
-        const status = el('span', checking
-          ? CHECK_CONNECTION_RUNNING_NOTE : CHECK_CONNECTION_FINISHED_NOTE);
-        status.className = 'connect-device-check-status';
-        status.setAttribute(CONNECT_DEVICE_CHECK_STATUS_ATTR, 'true');
-        status.setAttribute('role', 'status');
-        status.setAttribute('aria-atomic', 'true');
-        feedback = status;
-        checkBlock.appendChild(status);
-      }
-      // The disabled button cannot hold keyboard focus. Its progress message
-      // carries the same owner until the check/retry button is available again.
-      if (feedback !== undefined && !focusTargets.has('check')) {
-        feedback.setAttribute('tabindex', '-1');
-        focusTargets.set('check', feedback);
-      }
-      // ⚠ THE RAW ROWS, AFTER the plain-language rows above — never instead of
-      // them. The tab this replaces made the table the ONLY answer, which is
-      // what made it an operator surface; here it is the detail under an answer
-      // the reader already has.
-      const detail = opts.readProbeDetail?.() ?? [];
-      if (detail.length > 0) {
-        const list = el('ul');
-        list.className = 'connect-device-probe-detail';
-        list.setAttribute(CONNECT_DEVICE_PROBE_DETAIL_ATTR, 'true');
-        for (const row of detail) {
-          list.appendChild(el('li', `${row.kind}: ${row.status}${
-            row.detail.length > 0 ? ` — ${row.detail}` : ''}`));
-        }
-        checkBlock.appendChild(list);
-      }
-      panel.appendChild(checkBlock);
-    }
-
-    // ⛔ AFTER BOTH CARDS, NOT INSIDE EITHER. The command is the same whichever
-    // address the reader used, and putting it on both cards would print it
-    // twice; putting it on one would imply it applies only to that route.
-    const pairing = el('section');
-    pairing.className = 'connect-device-pairing';
-    pairing.setAttribute(CONNECT_DEVICE_PAIRING_ATTR, 'true');
-    pairing.appendChild(el('h4', PAIRING_HEADING));
-    const pairingList = el('ol');
-    pairingList.className = 'connect-device-pairing-steps';
-    for (const step of PAIRING_STEPS) pairingList.appendChild(el('li', step));
-    pairing.appendChild(pairingList);
-    const firstNote = el('p', PAIRING_FIRST_DEVICE_NOTE);
-    firstNote.className = 'connect-device-note';
-    pairing.appendChild(firstNote);
-    panel.appendChild(pairing);
-
-    const hosted = el('p', hostedAppNote(facts));
-    hosted.className = 'connect-device-hosted-note';
-    hosted.setAttribute(CONNECT_DEVICE_HOSTED_NOTE_ATTR, 'true');
-    panel.appendChild(hosted);
-
-    opts.host.appendChild(panel);
+    const [here, away] = buildConnectDevicePlaces(facts);
+    local.view.innerHTML = '';
+    other.view.innerHTML = '';
+    local.view.appendChild(renderAddress(here));
+    other.view.appendChild(renderAddress(away, facts.address_reachable_here === false));
+    other.view.appendChild(renderConnection(away, facts));
     if (owner !== undefined) {
-      const target = focusTargets.get(owner);
-      const available = target !== undefined && target.getAttribute('disabled') === null;
-      const destination = available ? target : intro;
+      // An address arriving can retire the setup choices and Retry.
+      const destination = focusTargets.get(owner)
+        ?? (other.view.hidden ? local.tab : focusTargets.get('address:other_devices') ?? setupToggle);
       destination.focus?.({ preventScroll: true });
       destination.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      if (owner === 'check' && !other.view.hidden) {
+        other.view.querySelector?.<HTMLElement>(
+          '[' + CONNECT_DEVICE_CHECK_STATUS_ATTR + '], [' + CONNECT_DEVICE_CHECK_ERROR_ATTR + ']',
+        )?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
     }
   };
 
@@ -922,25 +983,35 @@ export const mountConnectDevicePanel = (
     })();
   }
 
-  if (opts.readCertifiedHostnames !== undefined) {
-    void (async () => {
-      try {
-        const hostnames = await opts.readCertifiedHostnames!();
-        if (disposed) return;
-        // ⚠ Same rule for the other half of the address. A check cannot run
-        // before this resolves (no certificate ⇒ no button), so today this only
-        // fires on a genuine change — but the guard is on the COMPOSITION, not
-        // on the order these two happen to resolve in.
-        if (certifiedHostnames?.[0] !== hostnames[0]) forgetAddressVerdict();
-        certifiedHostnames = hostnames;
-        render();
-      } catch {
-        /* keep `null` — see the header note */
-      }
-    })();
-  }
+  const readAddress = async (): Promise<void> => {
+    if (!opts.readCertifiedHostnames) return;
+    try {
+      const hostnames = await opts.readCertifiedHostnames();
+      if (disposed) return;
+      if (certifiedHostnames?.[0] !== hostnames[0]) forgetAddressVerdict();
+      certifiedHostnames = hostnames;
+      addressReadFailed = false;
+    } catch {
+      if (disposed) return;
+      addressReadFailed = true;
+    }
+    readingAddress = false;
+    render();
+  };
+  if (readingAddress) void readAddress();
 
   return {
+    setWebclientAccess: enabled => {
+      if (disposed || webclientPublicExposed === enabled) return;
+      webclientPublicExposed = enabled;
+      render();
+    },
+    focusNewDevice: () => {
+      if (disposed) return;
+      choose(other);
+      panel.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+      other.tab.focus?.({ preventScroll: true });
+    },
     hasInFlightWork: () => !disposed && flippingPortMapping,
     refresh: render,
     dispose: () => {
@@ -957,270 +1028,4 @@ export const mountConnectDevicePanel = (
   };
 };
 
-/** Scoped to this panel's own attributes, so the rules are inert anywhere the
- *  panel does not mount.
- *
- *  ⚠ Shipped WITH the panel deliberately. `bootstrap-settings-route.ts` records
- *  three panels that landed with no styles and rendered as an unseparated run of
- *  controls; a page whose whole job is to be readable by a beginner is the worst
- *  place to repeat that. */
-export const CONNECT_DEVICE_PANEL_STYLES = `
-[${CONNECT_DEVICE_PANEL_ATTR}] {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  font-size: 13px;
-  color: var(--fg);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-intro {
-  margin: 0;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-card-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-chip {
-  flex: 0 0 auto;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  border: 1px solid var(--border);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-chip-ok {
-  border-color: var(--accent);
-  color: var(--on-accent, var(--fg));
-  background: var(--accent);
-}
-/* Full ink: the muted one on this wash measured 4.15:1 at 11px. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-chip-todo {
-  color: var(--fg);
-  background: var(--accent-weak, transparent);
-}
-/* The actual two-column table: label gutter + value. max-content keeps the
-   labels tight so the values start on one shared edge, which is what makes the
-   two ports comparable at a glance. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-card p {
-  margin: 0;
-  line-height: 1.55;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-payoff {
-  color: var(--fg);
-  font-weight: 600;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-steps {
-  margin: 4px 0 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-/* Mark, then text; a step's setting takes a second row under its text. ⛔ As
-   a flex row the setting was a third column, which on a phone squeezed the
-   step's own text to 103px. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-steps li {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  align-items: baseline;
-  gap: 6px 9px;
-  line-height: 1.5;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-step-mark {
-  width: 18px;
-  height: 18px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  border: 1px solid var(--border-strong, var(--border));
-  font-size: 11px;
-  font-weight: 700;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] li[${CONNECT_DEVICE_STEP_DONE_ATTR}="true"] .connect-device-step-mark {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent, #fff);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] li[${CONNECT_DEVICE_STEP_DONE_ATTR}="unknown"] .connect-device-step-mark {
-  border-style: dashed;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-step-text strong {
-  color: var(--fg);
-  font-weight: 600;
-}
-/* The check and the router setting are the page's own buttons, at the app's
-   control height. ⛔ They were 12px pills, 21px and 24px tall: the smallest
-   targets on a page a phone owner reads to get their phone in. The sentence
-   beside each wraps under it when there is no room. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-check-block {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-check-block > .connect-device-note {
-  flex: 1 1 220px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-check-block > :is(
-  .connect-device-check-error, .connect-device-check-status, .connect-device-probe-detail
-) {
-  flex-basis: 100%;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-check-status {
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] [${CONNECT_DEVICE_CHECK_STATUS_ATTR}]:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-check-error {
-  color: var(--danger, var(--fg));
-}
-/* D-273 — the one setting on this page. Its own block under the step's text
-   rather than inline beside it: the note is a full sentence about opening a
-   port on the reader's internet connection, and a sentence that long wrapping
-   around a button is how a consequence gets skimmed past. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-step-action {
-  grid-column: 2;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  font-size: 12px;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-step-action-note {
-  flex: 1 1 220px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-step-action-error {
-  flex-basis: 100%;
-  color: var(--danger, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-pairing {
-  margin-top: 16px;
-  padding-top: 12px;
-  /* ⚠ A rule, not a card. The pairing block follows BOTH cards and applies to
-     either; boxing it like a third card would read as a third place to go. */
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-pairing h4 {
-  margin: 0 0 6px;
-  font-size: 14px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-pairing-steps {
-  margin: 0 0 6px;
-  padding-left: 20px;
-  font-size: 13px;
-  line-height: 1.5;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-note {
-  font-size: 12px;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-port-note {
-  font-size: 12px;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-route-badge {
-  margin-left: 8px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--fg);
-  white-space: nowrap;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-url {
-  display: inline-block;
-  padding: 3px 8px;
-  border: 1px solid var(--border-strong, var(--border));
-  border-radius: 4px;
-  background: var(--surface, var(--bg));
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--fg);
-  text-decoration: none;
-  word-break: break-all;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-url:hover {
-  border-color: var(--accent);
-}
-/* A finger's height on a phone. ⛔ 22px. */
-@media (max-width: 640px) {
-  [${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-url {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-  }
-}
-/* The certificate routes sit inside the port that needs one. Indented under a
-   left rule so they read as "how to satisfy the row above", not as a fourth
-   table. */
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-routes-heading {
-  margin: 6px 0 0;
-  font-weight: 600;
-  color: var(--fg);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-routes {
-  margin: 2px 0 0;
-  padding: 0 0 0 14px;
-  border-left: 2px solid var(--accent-weak, var(--border));
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-routes li {
-  line-height: 1.5;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-routes p {
-  margin: 0 0 4px;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-route-head strong {
-  color: var(--fg);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-command {
-  margin: 4px 0 0;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--surface, var(--bg));
-  overflow-x: auto;
-  white-space: pre;
-  tab-size: 2;
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-command code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--fg);
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-pro-note {
-  margin: 2px 0 0;
-  line-height: 1.5;
-  color: var(--fg-muted, var(--fg));
-}
-[${CONNECT_DEVICE_PANEL_ATTR}] .connect-device-hosted-note {
-  margin: 0;
-  line-height: 1.5;
-  color: var(--fg-muted, var(--fg));
-}
-` + '\n' + CONNECT_DEVICE_WORKSPACE_STYLES;
+export const CONNECT_DEVICE_PANEL_STYLES = CONNECT_DEVICE_WORKSPACE_STYLES;

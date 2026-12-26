@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { MCP_RESERVED_RPC_PREFIXES, type RecipeDefinition } from '@recued/contracts';
 import { startServer } from '../server.js';
 import { createClientTokenStore } from '../pairing/client-tokens.js';
+import type { ExecuteHandlerDeps } from '../execute-handler.js';
 
 interface Reply { request_id: string; result?: unknown; error?: { code: string; message: string } }
 const rpc = (ws: WebSocket, method: string, args: unknown): Promise<Reply> => new Promise((resolve, reject) => {
@@ -92,5 +93,22 @@ it('runs sample transforms through paired sockets, substitutes external calls, a
   } finally {
     for (const socket of sockets) socket.terminate();
     await server.close(); db.close();
+  }
+}, 15000);
+
+it('⛔ a recipe tried out shows the owner\'s day, whatever this server\'s clock', async () => {
+  const db = new Database(':memory:');
+  const tokens = createClientTokenStore(db, { argon2_params: { t: 1, m: 8, p: 1 } });
+  // The owner's zone is one of the run's own dependencies; the try-out reads it there, as a run does.
+  const server = await startServer(0, { clientTokens: tokens, executeDeps: { ownerTimeZone: () => 'Asia/Tokyo' } as unknown as ExecuteHandlerDeps });
+  const token = await tokens.issue({ client_kind: 'webclient', client_label: 'Time zone test', metadata: { instance_id: 'owner' } });
+  const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${encodeURIComponent(`${token.token_id}.${token.bearer}`)}`);
+  try {
+    await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
+    const recipe = definition([{ id: 'day', transform: 'date_format', date: '2026-12-22T18:30:00Z', format: 'YYYY-MM-DD HH:mm' }]);
+    expect(await rpc(ws, 'recipe.simulate', { simulation_id: 'day', recipe, sample: {} }))
+      .toMatchObject({ result: { status: 'passed', steps: [{ id: 'day', output: '2026-12-23 03:30' }] } });
+  } finally {
+    ws.terminate(); await server.close(); db.close();
   }
 }, 15000);

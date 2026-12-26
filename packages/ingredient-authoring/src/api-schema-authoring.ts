@@ -1,6 +1,7 @@
 import { OPENAPI_ABSENT_REASONS, type IngredientHttpConfig, type OpenApiAbsentDeclaration,
   type OpenApiAbsentReason, type SchemaSourceRef, type RestExecutionBinding } from '@recued/contracts';
 import { restRequestPathSuffix } from '@recued/ingredients/rest-request-policy';
+import { isLoweredFrom } from './lowered-call.js';
 
 export const API_SCHEMA_SOURCE_KEYS = ['openapi_source', 'graphql_schema_source', 'google_discovery_source'] as const satisfies readonly (keyof IngredientHttpConfig)[];
 export type ApiSchemaSourceKey = typeof API_SCHEMA_SOURCE_KEYS[number];
@@ -91,7 +92,7 @@ export const apiSchemaIssueLocations = (body: unknown, api: unknown): Map<string
   for (const row of operations) if (object(row) && typeof row.op === 'string') counts.set(row.op, (counts.get(row.op) ?? 0) + 1);
   operations.forEach((row, index) => {
     if (!object(row) || typeof row.op !== 'string' || counts.get(row.op) !== 1 || !object(row.bind) || row.bind.kind !== 'rest'
-      || !Object.hasOwn(executes, row.op) || executes[row.op] !== row.bind) return;
+      || !Object.hasOwn(executes, row.op) || !isLoweredFrom(executes[row.op], row.bind)) return;
     const base = 'surfaces.api.executes.' + row.op, target = ['operations', index, 'bind'];
     const paths: (string | number)[][] = [['openapi_path'], ['openapi_absent'], ['openapi_absent', 'reason'], ['openapi_absent', 'evidence'], ['openapi_path_param_expansions']];
     if (object(row.bind.openapi_path_param_expansions)) for (const key of Object.keys(row.bind.openapi_path_param_expansions)) paths.push(['openapi_path_param_expansions', key]);

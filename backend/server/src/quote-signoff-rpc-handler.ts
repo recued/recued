@@ -61,6 +61,7 @@ export const handleSignoffList = (deps: ReceptionRpcDeps, input: QuoteSignoffLis
     signoff.release_review = anchor === null ? 'not_queued'
       : anchor.commit_status === 'awaiting_approval' ? 'waiting'
         : anchor.commit_status === 'running' || anchor.commit_status === 'pending' ? 'running' : 'closed';
+    if (anchor !== null) signoff.release_run_id = anchor.run_id;
   }));
   await Promise.all(result.signoffs.map(async (signoff,index) => {
     const intent = replies[index];

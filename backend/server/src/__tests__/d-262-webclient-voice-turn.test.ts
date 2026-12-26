@@ -90,6 +90,8 @@ interface Upload {
   bytes: Buffer;
   /** What the CLIENT claims on `chat.send`. Advisory by contract. */
   claimed_class: string;
+  /** D-417 slice 1 — how it came, when the owner picked it in Files rather than uploading it. */
+  origin?: 'mail_attachment';
 }
 
 interface ScenarioInput {
@@ -134,7 +136,7 @@ const runScenario = async (input: ScenarioInput) => {
         size_bytes: upload.bytes.length,
         filename: upload.filename,
         mime_type: upload.mime_type,
-        origin: 'webclient_upload',
+        origin: upload.origin ?? 'webclient_upload',
         source_id: `upload-${index}`,
         now: NOW,
       });
@@ -166,9 +168,14 @@ const runScenario = async (input: ScenarioInput) => {
       },
     });
 
+    const tools = internalRegistry();
     const orchestrator = createChatOrchestrator({
       chatStore,
-      registry: internalRegistry(),
+      registry: tools,
+      resolveFileOrigins: (ids: readonly string[]) => new Map(ids.flatMap((id) => {
+        const origin = collection?.get(id)?.hot_fields.origin;
+        return origin === undefined ? [] : [[id, origin] as const];
+      })),
       selfSignature,
       executeAiCall,
       resolveFileNames: (ids: readonly string[]) => {
@@ -212,6 +219,7 @@ const runScenario = async (input: ScenarioInput) => {
       transcribeRequests,
       user: messages.find((m) => m.role === 'user'),
       assistant: messages.find((m) => m.role === 'assistant'),
+      dispatched: vi.mocked(tools.dispatch).mock.calls.map(([name, args]) => ({ name, args })),
     };
   } finally {
     await collection?.close();
@@ -363,6 +371,15 @@ describe('D-262 — the owner\'s own voice note is the utterance', () => {
     expect(result.assistant?.content).toBe(
       'Stored silence.webm. What would you like me to do with it?',
     );
+  });
+
+  it('D-417 (F3) — looks up a recording picked in Files, unless its words are the message', async () => {
+    const recording = voiceUpload({ filename: 'Standup 2026-12-21.m4a', mime_type: 'audio/mp4', origin: 'mail_attachment' });
+    const asked = await runScenario({ message: 'Turn this into tasks.', uploads: [recording] });
+    expect(asked.dispatched).toEqual([{ name: 'file.search', args: { file_id: asked.user!.attachments![0]!.file_id } }]);
+    const spoken = await runScenario({ message: '', uploads: [recording], transcript: 'move the Thursday call to Friday' });
+    expect(spoken.user).toMatchObject({ content: 'move the Thursday call to Friday' });
+    expect(spoken.dispatched).toEqual([]);
   });
 
   it('leaves a TYPED turn alone — speak-and-type is not a voice turn', async () => {

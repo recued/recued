@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import type { CollectionAuthState, FileCollectionCaps } from '@recued/contracts';
+import { deriveCollectionSourceFreshness, type CollectionAuthState, type FileCollectionCaps } from '@recued/contracts';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 
@@ -355,6 +355,26 @@ describe('MailCollection sync-outcome reporting', () => {
     await harness.collection.sync.stop();
     report!({ phase: 'poll', ok: true, at: START_TIME + 5 });
     expect(harness.collection.lastInboundSyncAt).toBeNull();
+  });
+
+  // Live, 2026-12-23: one request that failed as the server started left the mailbox "behind" until the server's next start.
+  it('⛔ an error is no longer its state once a whole poll has succeeded, and is again when one fails after that', async () => {
+    const harness = withHarness({ failBlobPut: true }); let report: MailSyncOutcomeListener | undefined;
+    harness.provider.provider.onSyncOutcome = listener => { report = listener; return () => {}; };
+    const behind = (at: number): boolean => deriveCollectionSourceFreshness(harness.collection.health(), at).stale;
+    await harness.collection.sync.start(); report!({ phase: 'poll', ok: true, at: START_TIME });
+    expect(behind(START_TIME)).toBe(false);
+    harness.advance(10_000);
+    await expect(harness.provider.deliver({ ...message('one'), body_text: 'x'.repeat(70 * 1024) })).rejects.toThrow('blob store unavailable');
+    report!({ phase: 'poll', ok: false, failure: 'transient', at: START_TIME + 10_001 });
+    expect(harness.collection.health()).toMatchObject({ error_count_24h: 1 }); expect(behind(START_TIME + 10_001)).toBe(true);
+    // Mail is sent, or the connection is made again: neither reads what waited.
+    report!({ phase: 'reconnect', ok: true, at: START_TIME + 20_000 }); expect(behind(START_TIME + 20_000)).toBe(true);
+    report!({ phase: 'poll', ok: true, at: START_TIME + 40_000 });
+    expect(harness.collection.health()).toMatchObject({ error_count_24h: 1, synced_since_errors: true }); expect(behind(START_TIME + 40_000)).toBe(false);
+    report!({ phase: 'poll', ok: false, failure: 'transient', at: START_TIME + 70_000 }); expect(behind(START_TIME + 70_000)).toBe(true);
+    harness.advance(25 * 3_600_000); report!({ phase: 'poll', ok: true, at: START_TIME + 25 * 3_600_000 });
+    expect(harness.collection.health()).toMatchObject({ error_count_24h: 0 });
   });
 
   it('throttles sync-clock writes to one per 60-second interval', async () => {

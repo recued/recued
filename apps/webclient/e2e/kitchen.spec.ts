@@ -9,8 +9,8 @@ test('Kitchen keeps discard focus through cancel, resize, and removal of recipe 
   await page.goto(`${HARNESS_URL}?kitchen_import=home&settle_reads=1#kitchen`);
   const home = page.locator('[data-recued-kitchen-home]');
   const row = (key: string) => home.locator(`[data-recued-kitchen-home-item="${key}"]`);
-  const discard = (key: string) => row(key).getByRole('button', { name: 'Discard', exact: true });
-  const resume = (key: string) => row(key).getByRole('link', { name: 'Continue', exact: true });
+  const discard = (key: string) => row(key).getByRole('button', { name: /^Discard / });
+  const resume = (key: string) => row(key).getByRole('link', { name: /^Continue / });
   const renewals = discard('work:renewals');
   const discardMethod = 'kitchen.draft.discard';
   const discardCalls = () => page.evaluate(method => window.__app.rpcCallCount(method), discardMethod);
@@ -25,6 +25,8 @@ test('Kitchen keeps discard focus through cancel, resize, and removal of recipe 
   page.once('dialog', acceptDiscard);
   await renewals.press('Enter');
   await expect(renewals).toHaveAttribute('aria-busy', 'true');
+  await expect(row('work:renewals').locator('a[href]')).toHaveCount(0);
+  await expect(resume('pack:bookings')).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(renewals).toBeFocused();
@@ -96,6 +98,84 @@ test('Kitchen recipe editor contains mobile authoring controls', async ({ page }
     .toBeGreaterThanOrEqual(36);
 });
 
+test('Kitchen opens the first step from the phone header and outline without losing the draft', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(
+    `${HARNESS_URL}?recipes=installed&settle_reads=1&kitchen_import=saved-recipe#kitchen/recipe/autorun-live-1`,
+  );
+  const editor = page.locator('[data-recued-recipe-editor-route]');
+  const shortcut = editor.getByRole('button', { name: 'Add step…', exact: true });
+  const kind = editor.locator('[data-recued-recipe-editor-add-kind]');
+  const name = editor.locator('[data-recued-recipe-editor-add-name]');
+  const add = editor.locator('[data-recued-recipe-editor-add]');
+  const steps = editor.locator('[data-recued-recipe-editor-step]');
+  await expect(shortcut).toBeInViewport({ ratio: 1 });
+  await shortcut.click();
+  await expect(kind).toBeFocused();
+  await expect(kind).toBeInViewport({ ratio: 1 });
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await kind.selectOption('op');
+  await name.fill('core.records.list');
+
+  const outline = editor.locator('[data-recued-recipe-outline]');
+  await outline.locator('summary').press('Enter');
+  await outline.getByRole('button', { name: 'Add first step' }).press('Enter');
+  await expect(kind).toBeFocused();
+  await expect(kind).toHaveValue('op');
+  await expect(name).toHaveValue('core.records.list');
+  await expect(steps).toHaveCount(0);
+  await add.press('Enter');
+  await expect(steps).toHaveCount(1);
+  const id = steps.getByRole('textbox', { name: 'Step id (list)', exact: true });
+  await expect(id).toBeFocused();
+  await expect(id).toBeInViewport({ ratio: 1 });
+  await expect(outline.getByRole('searchbox', { name: 'Search the steps' })).toBeVisible();
+});
+
+test('Kitchen lets a phone user collapse and duplicate a step in a narrow new draft', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?kitchen_import=new&settle_reads=1#kitchen/new/recipe`);
+  await page.locator('[data-recued-recipe-editor-add]').click();
+  const steps = page.locator('[data-recued-recipe-editor-step]');
+  // The step type toggles the card. Its hit target used to sit behind the move buttons.
+  await steps.locator('summary').getByText('TRANSFORM', { exact: true }).click();
+  await expect(steps).toHaveJSProperty('open', false);
+  await page.setViewportSize({ width: 280, height: 620 });
+  await steps.getByRole('button', { name: /Duplicate step/ }).click();
+  await expect(steps).toHaveCount(2);
+  await expect(steps.last().getByRole('textbox', { name: /Step id/ })).toBeFocused();
+});
+
+test('Kitchen keeps unfinished setup when the desktop shortcut adds a step', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await page.goto(
+    `${HARNESS_URL}?recipes=installed&settle_reads=1&kitchen_import=saved-recipe#kitchen/recipe/autorun-live-1`,
+  );
+  const trigger = page.getByRole('button', { name: 'New trigger', exact: true });
+  await trigger.press('Enter');
+  const type = page.getByRole('combobox', { name: 'Trigger type' });
+  await expect(type).toBeFocused();
+  await type.selectOption({ label: 'Your own event pattern' });
+  const event = page.getByRole('textbox', { name: 'Event pattern' });
+  await event.fill('run.local.recipe.*.completed');
+  await trigger.press('Enter');
+  await expect(event).toBeHidden();
+
+  // Return to the top with the inline form below the viewport.
+  await page.locator('[data-recued-webclient-content]').evaluate(pane => { pane.scrollTop = 0; });
+  const shortcut = page.getByRole('button', { name: 'Add step…', exact: true });
+  await expect(shortcut).toBeInViewport({ ratio: 1 });
+  await shortcut.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Add step', exact: true });
+  await expect(dialog.getByRole('combobox', { name: 'Step kind' })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Add step', exact: true }).press('Enter');
+  await expect(page.locator('[data-recued-recipe-editor-step]')).toHaveCount(1);
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await trigger.press('Enter');
+  await expect(event).toHaveValue('run.local.recipe.*.completed');
+  await expect(page.locator('[data-recued-recipe-editor-trigger]')).toHaveCount(0);
+});
+
 test('Kitchen recipe steps keep desktop row actions full-sized', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(
@@ -107,7 +187,7 @@ test('Kitchen recipe steps keep desktop row actions full-sized', async ({ page }
   const editor = page.locator('[data-recued-recipe-editor-route]');
   await expect(editor.getByRole('heading', { name: 'Recipe editor' }))
     .toBeFocused();
-  const add = editor.getByRole('button', { name: 'Add step' });
+  const add = editor.getByRole('button', { name: 'Add step', exact: true });
   await add.click();
 
   const rowActions = editor.locator('.recipe-editor-step-actions .rx-btn');

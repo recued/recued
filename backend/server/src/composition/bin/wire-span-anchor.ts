@@ -26,6 +26,10 @@
  *  root fails SAFE (the span merely never compiles). §8.2.2 chose the safe
  *  failure. Wiring a predictive resolver here would silently reverse that
  *  ruling.
+ *
+ *  What Recued carries on ITSELF needs none: a turn that opens with the answer to
+ *  a held call (D-337) names the turn that made it, so the two are linked without
+ *  a guess, and since 2026-12-25 read as one job (`SpanCarriedOn`).
  */
 
 import { randomUUID } from 'node:crypto';

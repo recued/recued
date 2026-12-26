@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { DAY_MS, isDateOnlyDue } from '@recued/contracts';
 import { date_diff, date_format, date_add, date_align, date_parse, is_past, is_future, date_period } from '../date.js';
 import { ctx } from './helpers.js';
 
@@ -110,6 +111,47 @@ describe('date_parse', () => {
     });
   });
 
+  describe('deadline (a date that names a day or a time)', () => {
+    const LA = { ...c, timeZone: 'America/Los_Angeles' };
+    const due = (input: unknown, more = {}) => date_parse({ input, deadline: true, ...more }, LA);
+
+    it('a day is that whole day, whatever zone the step names', () => {
+      expect(due('2027-01-08')).toBe(Date.UTC(2027, 0, 8));
+      expect(due(' 2027-01-08 ', { time_zone: 'Asia/Tokyo' })).toBe(Date.UTC(2027, 0, 8));
+      expect(due('2027-01-08', { require_offset: true })).toBe(Date.UTC(2027, 0, 8));
+    });
+
+    it('4 pm in Los Angeles in winter, 5 pm in summer: a time, not the whole day after', () => {
+      for (const at of [due('2027-01-04T16:00'), due('2027-07-06 17:00'), due('2027-01-04T19:00:00-05:00')]) {
+        expect((at as number) % DAY_MS, String(at)).toBe(1);
+        expect(isDateOnlyDue(at as number)).toBe(false);
+      }
+      expect(date_format({ date: due('2027-01-04T16:00'), format: 'YYYY-MM-DD HH:mm' }, LA)).toBe('2027-01-04 16:00');
+      expect(due('2027-01-05T01:00', { time_zone: 'Europe/Paris' })).toBe(Date.UTC(2027, 0, 5) + 1);
+    });
+
+    it('any other time is that time to the millisecond', () => {
+      expect(due('2027-01-04T17:00')).toBe(Date.UTC(2027, 0, 5, 1));
+      expect(due('2027-01-04T17:00', { time_zone: 'America/New_York' })).toBe(Date.UTC(2027, 0, 4, 22));
+      expect(due('2027-01-04T17:00-05:00')).toBe(Date.UTC(2027, 0, 4, 22));
+    });
+
+    it('midnight written in UTC stays the day, as recipes and other apps write one', () => {
+      for (const day of ['2027-01-08T00:00:00Z', '2027-01-08T00:00:00.000Z', '2027-01-08T00:00+00:00', '/Date(1799366400000+0000)/', Date.UTC(2027, 0, 8)]) {
+        expect(due(day), String(day)).toBe(Date.UTC(2027, 0, 8));
+      }
+    });
+
+    it('text that names no date is null, and so is a day that does not exist', () => {
+      for (const none of ['by Friday', '2027-02-30', '', null, undefined]) expect(due(none), String(none)).toBeNull();
+    });
+
+    it('a step that does not ask for it reads as before', () => {
+      expect(date_parse({ input: '2027-01-04T16:00' }, LA)).toBe(Date.UTC(2027, 0, 5));
+      expect(date_parse({ input: '2027-01-08', time_zone: 'Asia/Tokyo' }, LA)).toBe(Date.UTC(2027, 0, 7, 15));
+    });
+  });
+
   it('feeds parsed unix-ms into date_format', () => {
     const parsed = date_parse({ input: '2026-04-08T12:00:00.000Z' }, c);
     expect(date_format({ date: parsed, format: 'YYYY-MM-DD' }, c)).toBe('2026-04-08');
@@ -138,6 +180,36 @@ describe('date_format', () => {
     expect(date_format({ date: '2026-04-08T12:00:00Z', format: 'MMM DD, YYYY' }, c)).toBe('Apr 08, 2026');
   });
   it('returns null for invalid', () => expect(date_format({ date: 'bad', format: 'YYYY' }, c)).toBeNull());
+
+  describe('days (that day and those after it)', () => {
+    const LA = { ...c, timeZone: 'America/Los_Angeles' };
+    const list = (date: unknown, days: unknown, more = {}) => date_format({ date, days, format: 'dddd YYYY-MM-DD', ...more }, LA);
+
+    it('writes each with its weekday, over the turn of the year and in a leap February', () => {
+      expect(list('2026-12-30', 4)).toBe('Wednesday 2026-12-30, Thursday 2026-12-31, Friday 2027-01-01, Saturday 2027-01-02');
+      expect(list('2028-02-28', 3)).toBe('Monday 2028-02-28, Tuesday 2028-02-29, Wednesday 2028-03-01');
+    });
+
+    it('starts at the owner\'s day, or at the one in the zone it names', () => {
+      // 7 pm on Monday in Los Angeles is Tuesday in UTC.
+      expect(list('2026-12-29T03:00:00Z', 2)).toBe('Monday 2026-12-28, Tuesday 2026-12-29');
+      expect(list('2026-12-29T03:00:00Z', 2, { time_zone: 'Asia/Tokyo' })).toBe('Tuesday 2026-12-29, Wednesday 2026-12-30');
+    });
+
+    it('⛔ names every day once where a day has 23 or 25 hours', () => {
+      // Half past eleven at night before each change of the clocks in Los Angeles.
+      expect(list('2027-03-14T07:30:00Z', 3)).toBe('Saturday 2027-03-13, Sunday 2027-03-14, Monday 2027-03-15');
+      expect(list('2027-11-08T07:30:00Z', 3, { format: 'DD HH:mm' })).toBe('07 23:30, 08 23:30, 09 23:30');
+    });
+
+    it('one day is that day, as without it, and a count that is none is null', () => {
+      expect(list('2026-12-30', 1)).toBe('Wednesday 2026-12-30');
+      expect(list('2026-12-30', undefined)).toBe('Wednesday 2026-12-30');
+      expect(String(list('2026-12-30', 366)).split(', ')).toHaveLength(366);
+      for (const none of [0, -1, 1.5, 367, 'many', Number.NaN]) expect(list('2026-12-30', none), String(none)).toBeNull();
+      expect(list('bad', 3)).toBeNull();
+    });
+  });
 });
 
 describe('is_past', () => {

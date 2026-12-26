@@ -6,6 +6,8 @@ import type {
   ExecutionSource,
   RecipeDefinition,
 } from '@recued/contracts';
+import { readFileSync } from 'node:fs';
+import { decomposeComposition } from '@recued/ingredient-authoring';
 import { hashRecipe } from '@recued/recipes';
 import { RpcError } from '@recued/contracts';
 import {
@@ -320,6 +322,24 @@ describe('PreflightResumer.resumeRun', () => {
       status: 'failed',
       result: { code: 'checkpoint_integrity_failed' },
     });
+  });
+
+  // 2026-12-25 — the update that named these workflows changed the hash a held run knows its recipe by.
+  it('a booking request that waited over the update to its workflow\'s name takes its yes', async () => {
+    const pack = JSON.parse(readFileSync(new URL('../../../../community/packs/recued-core/reception-scheduling.json', import.meta.url), 'utf-8')) as {
+      contents: Array<{ composition?: Parameters<(typeof decomposeComposition)[1]>[0] }> };
+    const recipe = decomposeComposition[1](pack.contents.find((one) => one.composition !== undefined)!.composition!).recipes![0]!;
+    expect(recipe.metadata.name).toBe('Accept a booking request');
+    const log = auditLog();
+    await append(log, pausedAnchor({ recipe_id: recipe.recipe_id }));
+    const deps = executeDeps();
+    vi.mocked(deps.recipeStore.get).mockReturnValue(recipe);
+    // As 26.12.14 held it.
+    await createPreflightResumer({ auditLog: log, getExecuteDeps: () => deps }).resumeRun(checkpoint({
+      recipe_id: recipe.recipe_id, gated_step_id: recipe.steps[0]!.id, recipe_source_hash: '6c947f21',
+    }), askContext({ recipe_id: recipe.recipe_id }));
+    expect((await log.get('run-1'))?.errors ?? []).toEqual([]);
+    expect(handleExecuteMock).toHaveBeenCalledTimes(1);
   });
 
   it.each(['gated input', 'post-gate body'] as const)(
@@ -1097,7 +1117,7 @@ describe('PreflightResumer.resumeRun', () => {
     });
     await actions.finish(held.action_ref, {
       status: 'succeeded',
-      status_message: 'The approved operation completed.',
+      status_message: 'It went through.',
       result: { message_id: 'mail-1' },
       observed: { items: 1, succeeded: 1, failed: 0 },
     });
@@ -1604,6 +1624,12 @@ describe('D-173 N.5 — computeArgEditsDiff', () => {
     expect(
       computeArgEditsDiff({ calendar_id: 'a', start_at: 0 }, { calendar_id: 'b' }),
     ).toEqual([{ key: 'calendar_id', old: 'a', new: 'b' }]);
+  });
+
+  it('records the previous value inside a grouped argument under the edited field name', () => {
+    const key = 'body.properties.jobtitle';
+    expect(computeArgEditsDiff({ 'body.properties': { jobtitle: 'Partner' } }, { [key]: 'Manager' }))
+      .toEqual([{ key, old: 'Partner', new: 'Manager' }]);
   });
 
   it('records old=undefined for an override that ADDS a key', () => {

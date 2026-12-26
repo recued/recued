@@ -50,8 +50,8 @@
  *  half); the `contract.*` schema + write-validator live in
  *  `packages/contracts/src/contract-schema.ts`. */
 
-import { OWNER_OPERATION_SCOPE } from '@recued/contracts';
-import type { CatalogKind, IngredientManifest, PackContentRef, PackDependency } from '@recued/contracts';
+import { declaredConnectionSlots, OWNER_OPERATION_SCOPE } from '@recued/contracts';
+import type { BulkPackManifest, CatalogKind, ConnectionRequirement, IngredientManifest, PackContentRef, PackDependency, PackOperationRow, PackSignInNeeds } from '@recued/contracts';
 import { capturePackDependencies } from './pack-dependencies.js';
 import type { PackOpBinding, PackOpResolution } from '@recued/recipes';
 
@@ -165,6 +165,11 @@ export interface RecordPackInventoryInput {
   /** Supplied only when the installed manifest was observed. Omitted means
    * unknown; [] records an explicitly dependency-free installed manifest. */
   dependencies?: readonly PackDependency[];
+  /** What the manifest says the pack signs in to ({@link declaredSignIn}); absent for one that signs in to nothing. */
+  sign_in?: InstalledPackSignIn;
+  /** The operations of the pack's own app whose vendor bills each call ({@link declaredPaidOperations}); absent for a pack
+   *  that brings no app. */
+  paid_operations?: readonly string[];
   /** Normalized pack contents (`normalizeBulkPackInstallPlan(manifest).contents`).
    *  Only `type: 'ingredient'` entries become `installed_ingredient` rows;
    *  recipe / operation_group / channel_binding / policy entries are
@@ -274,6 +279,8 @@ export const recordPackInventory = (
       installed_at: input.installed_at,
       ingredient_ids: ingredientIds,
       ...(input.dependencies !== undefined ? { dependency_snapshot: capturePackDependencies(store,input.dependencies) } : {}),
+      ...(input.sign_in !== undefined ? { sign_in: input.sign_in } : {}),
+      ...(input.paid_operations !== undefined ? { paid_operations: [...input.paid_operations] } : {}),
       // Written only when it actually differs — a non-Records pack would just
       // duplicate `pack_slug`, and a redundant field invites a reader to pick
       // the wrong one of two identical values.
@@ -486,7 +493,7 @@ export const packIngredientIds = (
  *  is a different field that merely usually agrees. A map keyed on the value
  *  would answer a question no existing caller asks.
  *
- *  For the roster loops (`packs.list` and the two installed-manifest views),
+ *  For the roster loops (`packs.list` and what the installed packs' sign-ins need),
  *  which called `getInstalledPack` / `isPackInstalledAtVersion` once per
  *  bundled pack — 1,052 point reads where one scan does. */
 export const scanInstalledPackRowsBySegment = (
@@ -646,6 +653,69 @@ export const getInstalledPack = (
   pack_slug: string,
 ): { pack_slug: string; version?: number; publisher?: string } | null =>
   installedPackFromRow(store.get(INSTALLED_PACK_SCOPE, [pack_slug]));
+
+/** A pack's name and the service its connection requirement names, as the manifest that was installed has them. */
+export interface InstalledPackSignIn {
+  name: string;
+  requirement: ConnectionRequirement;
+  /** The pack's own name for that connection, which is not always the service's: `microsoft` for SharePoint's. */
+  slot?: string;
+}
+
+/** What `manifest`, which its install validated, says the pack signs in to: its first requirement, as every reader of one
+ *  takes it. */
+export const declaredSignIn = (manifest: Record<string, unknown>): InstalledPackSignIn | undefined => {
+  const { name, connection_requirements } = manifest as Pick<BulkPackManifest, 'name' | 'connection_requirements'>;
+  const requirement = connection_requirements?.[0];
+  const [slot] = Object.keys(declaredConnectionSlots(manifest as Pick<BulkPackManifest, 'contents'>));
+  return requirement === undefined ? undefined : { name, requirement, ...(slot !== undefined ? { slot } : {}) };
+};
+
+/** What an installed pack signs in to, as its install kept it: for a pack whose manifest the server doesn't have, which is
+ *  nearly every one from the marketplace. */
+export const installedPackSignIn = (store: ContractStore, pack_slug: string): InstalledPackSignIn | undefined => {
+  const value = store.get(INSTALLED_PACK_SCOPE, [pack_slug])?.value;
+  return isRecord(value) ? value.sign_in as InstalledPackSignIn | undefined : undefined;
+};
+
+/** What signing in to an installed pack's service needs, in the shape its manifest says it, by what its install saved: the
+ *  service, and the scopes the operations of its app declare. */
+export const savedSignInNeeds = (
+  row: ContractRow | null, catalogOf: (ingredient_id: string) => IngredientManifest | null | undefined,
+): PackSignInNeeds | undefined => {
+  const saved = row !== null && isRecord(row.value) ? row.value.sign_in as InstalledPackSignIn | undefined : undefined;
+  if (row === null || saved === undefined) return undefined;
+  const { name, requirement, slot = requirement.vendor } = saved;
+  return {
+    slug: row.segments[0]!, name, connection_requirements: [requirement],
+    contents: ingredientIdsOf(row.value).flatMap((id) => catalogOf(id) ?? []).map(({ slug, surfaces, operations }) => ({
+      type: 'composition',
+      composition: {
+        ingredients: [{ slug, http: { base: surfaces?.api?.default_base_url ?? requirement.api_base, connection: slot } }],
+        operations: Object.values(operations ?? {}).map(({ required_scopes }) => ({
+          ingredient: slug, ...(required_scopes !== undefined ? { required_scopes } : {}),
+        })),
+      },
+    })),
+  };
+};
+
+/** The operations of a pack's own app whose vendor bills each call, as its author marked them. */
+export const declaredPaidOperations = (operations: readonly Pick<PackOperationRow, 'op' | 'spends_per_call'>[]): string[] =>
+  operations.filter((operation) => operation.spends_per_call === true).map((operation) => operation.op);
+
+/** Those operations as the pack's install kept them, from its row; undefined when that install did not say. */
+export const installedPaidOperations = (row: unknown): readonly string[] | undefined =>
+  isRecord(row) ? row.paid_operations as string[] | undefined : undefined;
+
+/** D-182, amended 2026-12-23 — whether a pack is installed and brings no app of its own. Its recipes are then saved as
+ *  they were published, so every such pack that includes one uses the same copy; a pack with an app ties its copy to
+ *  it (HubSpot and Salesforce). The manifest's own answer is `tiesRecipesToItsApp`; a server has the manifest of
+ *  few of its packs. */
+export const installedWithoutApp = (store: ContractStore, pack_slug: string): boolean => {
+  const row = store.get(INSTALLED_PACK_SCOPE, [pack_slug]);
+  return row !== null && isRecord(row.value) && Array.isArray(row.value.ingredient_ids) && row.value.ingredient_ids.length === 0;
+};
 
 /** D-333 — when the installed pack row was last written, or null when the pack is not
  *  installed. Every install writes it, so it tells one install from the next. */

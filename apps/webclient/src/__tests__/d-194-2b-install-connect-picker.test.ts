@@ -20,11 +20,15 @@ import {
   INSTALL_CONNECT_NONE_ATTR,
   INSTALL_CONNECT_SUMMARY_ATTR,
   INSTALL_CONNECT_PICKER_STYLES,
+  connectCandidates,
+  connectRequirementOf,
+  connectionSetUpByInstall,
   defaultChosenConnection,
   renderInstallConnectPicker,
   resolveChosenConnection,
+  type ConnectionSetUpByInstall,
 } from '../settings/install-connect-picker.js';
-import type { ConnectionRequirement, EndpointCandidate } from '@recued/contracts';
+import type { ConnectionRequirement, ConnectionView, EndpointCandidate } from '@recued/contracts';
 
 // ──────────────────────────────────────────────────────────────────
 // Fake DOM (subset of d-182-install-grant-picker.test.ts's harness)
@@ -145,6 +149,8 @@ interface RenderOverrides {
   expanded?: boolean;
   disabled?: boolean;
   current?: string;
+  requirement?: ConnectionRequirement;
+  setUpByInstall?: ConnectionSetUpByInstall;
 }
 
 const render = (over: RenderOverrides = {}) => {
@@ -152,7 +158,8 @@ const render = (over: RenderOverrides = {}) => {
   const onToggleExpanded = vi.fn();
   const el = renderInstallConnectPicker({
     document: makeFakeDocument(),
-    requirement: REQUIREMENT,
+    requirement: over.requirement ?? REQUIREMENT,
+    ...(over.setUpByInstall !== undefined ? { setUpByInstall: over.setUpByInstall } : {}),
     candidates: over.candidates ?? [],
     chosen: 'chosen' in over ? over.chosen : undefined,
     expanded: over.expanded ?? false,
@@ -250,6 +257,42 @@ describe('renderInstallConnectPicker — no candidates (enroll-only)', () => {
     expect(findByAttr(el, INSTALL_CONNECT_NONE_ATTR)).toBeNull();
     // The optional-connect hint is present.
     expect(collectText(el)).toContain('set up the connection later');
+  });
+});
+
+describe('renderInstallConnectPicker — a service that asks for no key', () => {
+  const requirement: ConnectionRequirement = {
+    api_base: 'https://api.open-meteo.com', vendor: 'open_meteo', auth: { type: 'none' },
+  };
+  const address = 'https://api.open-meteo.com';
+
+  it('says the install connects it, and where to, with nothing left to set up', () => {
+    const { el } = render({ requirement, setUpByInstall: { address } });
+    expect(collectText(findByAttr(el, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe('Will connect: Open Meteo');
+    expect(collectText(el)).toContain(`It asks for no key, so installing sets this up for you, at ${address}.`);
+    expect(findByAttr(el, INSTALL_CONNECT_ENROLL_ATTR)).toBeNull();
+    expect(collectText(el)).not.toContain('later');
+  });
+
+  it('is offered the owner\'s own connection first', () => {
+    const { el } = render({ requirement, setUpByInstall: { address }, candidates: [candidate('mine', 'My weather')], chosen: 'mine' });
+    expect(collectText(findByAttr(el, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe('Will connect: My weather');
+  });
+
+  it('asks for nothing while the server is yet to say', () => {
+    const { el } = render({ requirement, setUpByInstall: 'checking' });
+    expect(collectText(el)).toBe('Open Meteo connectionChecking its connection…');
+  });
+
+  it('is the server\'s to say: one that doesn\'t leaves it to the owner', () => {
+    const said = [{ pack_slug: 'open-meteo', address }];
+    expect(connectionSetUpByInstall('open-meteo', requirement, said)).toMatchObject({ address });
+    expect(connectionSetUpByInstall('nominatim', requirement, said)).toBeUndefined();
+    expect(connectionSetUpByInstall('open-meteo', requirement, undefined)).toBeUndefined();
+    expect(connectionSetUpByInstall('open-meteo', requirement, undefined, true)).toBe('checking');
+    for (const theirs of [REQUIREMENT, { ...requirement, per_org: true }]) {
+      expect(connectionSetUpByInstall('open-meteo', theirs, undefined, true)).toBeUndefined();
+    }
   });
 });
 
@@ -396,7 +439,7 @@ describe('D-320 slice 2j — the connections the sign-in shares, offered beside 
       const { el } = renderShared({ expanded });
       const boxes = findAllByAttr(el, INSTALL_CONNECT_ALSO_ATTR);
       expect(boxes.map((b) => [b.getAttribute(INSTALL_CONNECT_ALSO_ATTR), b.checked])).toEqual([['team-od', true]]);
-      expect(collectText(el)).toContain('Also let it use, as your other onedrive packs do:');
+      expect(collectText(el)).toContain('Also let it use, as your other OneDrive packs do:');
     }
   });
 
@@ -419,6 +462,55 @@ describe('D-320 slice 2j — the connections the sign-in shares, offered beside 
   });
 });
 
+describe('which connection a pack needs, and which of the owner\'s fit', () => {
+  it('is the pack\'s own first requirement; only a pack that doesn\'t say takes the shipped one', () => {
+    const other = { ...REQUIREMENT, vendor: 'other' };
+    expect(connectRequirementOf('onedrive', [other, REQUIREMENT])).toBe(other);
+    expect(connectRequirementOf('onedrive', [])).toBeUndefined();
+    expect(connectRequirementOf('onedrive', undefined)?.vendor).toBe('onedrive');
+    expect(connectRequirementOf('acme', undefined)).toBeUndefined();
+  });
+
+  it('puts one that Recued signs in for itself first, then one a broker signs in for, then by name', () => {
+    const view = (name: string, over: Partial<ConnectionView> = {}): ConnectionView => ({
+      name, kind: 'api', display_name: name, base_url: REQUIREMENT.api_base, auth_type: 'oauth2_refresh', ...over,
+    });
+    const connections = [
+      view('a-broker', { auth_type: 'managed_oauth' }), view('b-own'), view('a-own'), view('elsewhere', { base_url: 'https://api.acme.com' }),
+    ];
+    expect(connectCandidates(REQUIREMENT, connections).map(({ name }) => name)).toEqual(['a-own', 'b-own', 'a-broker']);
+    expect(connectCandidates(undefined, connections)).toEqual([]);
+  });
+});
+
+describe('what the section calls the service, and where it leads', () => {
+  const show = (over: Partial<Parameters<typeof renderInstallConnectPicker>[0]>) => renderInstallConnectPicker({
+    document: makeFakeDocument(), requirement: REQUIREMENT, candidates: [], chosen: undefined, expanded: false, disabled: false,
+    onPick: vi.fn(), onToggleExpanded: vi.fn(), ...over,
+  }) as unknown as FakeElement;
+  const requirement = { ...REQUIREMENT, vendor: 'home_assistant' };
+
+  it('writes it as the pack\'s name does, else in the words of its id', () => {
+    expect(collectText(show({ requirement, packName: 'Fleet - Home Assistant' }))).toContain('No Home Assistant connection is set up yet.');
+    expect(collectText(show({ requirement: { ...REQUIREMENT, vendor: 'openai_admin' }, packName: 'Usage' }))).toContain('OpenAI Admin connection');
+  });
+
+  it('leads to the form by the service\'s own id, unless it may not lead away', () => {
+    const cs = [candidate('home')];
+    for (const over of [{}, { candidates: cs, chosen: 'home', expanded: true }]) {
+      expect(findByAttr(show({ requirement, ...over }), INSTALL_CONNECT_ENROLL_ATTR)?.getAttribute('href')).toMatch(/enroll\/home_assistant$/);
+      expect(findByAttr(show({ requirement, ...over, linksToSetUp: false }), INSTALL_CONNECT_ENROLL_ATTR)).toBeNull();
+    }
+  });
+
+  // The recipe dialog can ask for several packs at once: picking for one must not untick the other's.
+  it('keeps the choices of two packs apart', () => {
+    const cs = [candidate('home')];
+    const names = ['a', 'b'].map((packSlug) => findByAttr(show({ packSlug, candidates: cs, expanded: true }), INSTALL_CONNECT_NONE_ATTR)?.name);
+    expect(new Set(names).size).toBe(2);
+  });
+});
+
 describe('D-320 ruling 17 — the section says connection, never account', () => {
   const cs = [candidate('work-od', 'work@contoso'), candidate('home-od', 'home@live')];
   const states = {
@@ -430,10 +522,10 @@ describe('D-320 ruling 17 — the section says connection, never account', () =>
 
   it('in every state', () => {
     for (const [state, el] of Object.entries(states)) {
-      expect(collectText(el), state).toContain('onedrive connection');
+      expect(collectText(el), state).toContain('OneDrive connection');
       expect(collectText(el), state).not.toMatch(/account/i);
     }
-    expect(collectText(states.empty)).toContain('No onedrive connection is set up yet.');
+    expect(collectText(states.empty)).toContain('No OneDrive connection is set up yet.');
     expect(collectText(findByAttr(states.collapsed, INSTALL_CONNECT_CUSTOMIZE_ATTR)!)).toBe('Use a different connection');
     expect(collectText(findByAttr(states.expanded, INSTALL_CONNECT_ENROLL_ATTR)!)).toBe('Set up a new connection →');
   });

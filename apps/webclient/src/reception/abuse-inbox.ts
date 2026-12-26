@@ -127,46 +127,34 @@ export const ABUSE_INBOX_SIGNAL_COPY: Readonly<
   >
 > = {
   spam_burst: {
-    label: 'Spam burst',
-    description:
-      'One place sent far too many requests, over and over, and Recued turned them away.',
-    suggested_action:
-      'This is usually junk from a robot. Block the address if there is a lot of it, or lower how much one place may send.',
+    label: 'Request limit reached',
+    description: 'This source repeatedly exceeded the request limit.',
+    suggested_action: 'Check the access log for an app retrying too often. Ban the source on this endpoint if the traffic is unwanted.',
   },
   mime_rejection: {
-    label: 'Wrong kind of file',
-    description:
-      'Someone kept uploading files of a kind this link does not accept.',
-    suggested_action:
-      'Usually a badly set up app, or someone poking around. Nothing was saved. Check which file kinds you allow, then block the address if it keeps happening.',
+    label: 'File type rejected',
+    description: 'This source tried to upload a file type the endpoint does not accept.',
+    suggested_action: 'Check which file types you allow and whether the sender is using the right form.',
   },
   invalid_token_burst: {
-    label: 'Lots of bad keys',
-    description:
-      'Someone kept turning up with a missing or wrong key, looking for a way in.',
-    suggested_action:
-      'Your keys cannot be guessed, so this is usually just noise. Block the address if it keeps growing.',
+    label: 'Invalid access token',
+    description: 'Requests from this source used a missing or invalid access token.',
+    suggested_action: 'Check whether the sender has the current link. Review repeated attempts in the access log.',
   },
   endpoint_ddos: {
-    label: 'Too much traffic to one link',
-    description:
-      'One place sent far more than a single link can handle.',
-    suggested_action:
-      'Block the address to take the load off. If many addresses are involved, switch the link off until it calms down.',
+    label: 'Endpoint at capacity',
+    description: 'This endpoint was at capacity when requests arrived from this source.',
+    suggested_action: 'Check the access log for traffic from other sources before deciding which source to ban.',
   },
   oversized_upload: {
-    label: 'File too big',
-    description:
-      'Someone tried to upload files bigger than this link allows.',
-    suggested_action:
-      'It might be a real big file, or someone trying to fill up your storage. Raise the limit if you expected it. Otherwise block the address.',
+    label: 'Oversized upload',
+    description: 'Uploads from this source exceeded the file size limit.',
+    suggested_action: 'Check the upload limit and ask expected senders to use a smaller file.',
   },
   suspicious_payload: {
-    label: 'Something suspicious was sent',
-    description:
-      'Someone put code into boxes that should only hold plain words.',
-    suggested_action:
-      'Someone was trying to slip code in. Recued removed it and saved nothing. Block the address if it keeps happening.',
+    label: 'Rejected requests',
+    description: 'The endpoint rejected repeated requests from this source.',
+    suggested_action: 'Review the access log and check for a misconfigured form or app before banning the source.',
   },
 };
 
@@ -362,7 +350,7 @@ export const buildAbuseInboxSubviewModel = (args: {
       window_end_at: summary.window_end_at,
       window_label: computeWindowLabel(summary.window_start_at, summary.window_end_at),
       cluster_threshold: threshold,
-      threshold_explanation: `Showing clusters of ${threshold} or more. One stray hit is nothing. A lot of them means something.`,
+      threshold_explanation: `${threshold}+ events per signal`,
       blocked_count: blocked.length,
     },
     rows: summary.rows.map((row) => buildAbuseInboxRowModel(row, now)),

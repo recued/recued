@@ -1,7 +1,7 @@
 /** D-148 P6 — token-bucket rate limiter primitive. */
 
 import { describe, expect, it } from 'vitest';
-import { createRateLimiter } from '../ports/common/rate-limit.js';
+import { createRateLimiter, rateLimitPolicy, type RateLimiter } from '../ports/common/rate-limit.js';
 
 describe('createRateLimiter — WS shape (100 rpc/sec)', () => {
   it('allows the first burst up to capacity', () => {
@@ -69,7 +69,24 @@ describe('createRateLimiter — WS shape (100 rpc/sec)', () => {
   });
 });
 
-describe('createRateLimiter — MCP shape (60 rpc/min)', () => {
+describe('createRateLimiter — a limit that may change', () => {
+  it('counts from the next call on: a fuller bucket is cut down to it, and a higher one fills up faster', () => {
+    let t = 0, capacity = 10;
+    const limiter = createRateLimiter({ capacity: () => capacity, refill_window_ms: 1000, now: () => t });
+    const allowed = (n: number, key = 'a'): number => Array.from({ length: n }, () => limiter.consume(key).allowed).filter(Boolean).length;
+    expect([limiter.policy?.quota, allowed(3)]).toEqual([10, 3]);
+    capacity = 2;
+    expect([limiter.policy?.quota, allowed(5)], 'seven were left').toEqual([2, 2]);
+    expect(limiter.consume('a')).toEqual({ allowed: false, retry_after_ms: 500, reset_at: 500 });
+    capacity = 100;
+    expect(allowed(5), 'nothing is given back at once').toBe(0);
+    t += 100;
+    expect(allowed(20)).toBe(10);
+    expect(allowed(120, 'b')).toBe(100);
+  });
+});
+
+describe('createRateLimiter — a small budget (60 a minute)', () => {
   it('60 calls succeed in the first minute, 61st fails', () => {
     let t = 0;
     const limiter = createRateLimiter({ capacity: 60, refill_window_ms: 60_000, now: () => t });
@@ -119,5 +136,20 @@ describe('createRateLimiter — max_keys bounded Map (rotating-key memory bound)
     limiter.consume('c');
     // No eviction → 'a' is still the spent bucket → denied.
     expect(limiter.consume('a').allowed).toBe(false);
+  });
+});
+
+describe('rateLimitPolicy — what a caller may ask, for the header `RateLimit-Policy`', () => {
+  const limiter = (capacity: number, refill_window_ms: number) => createRateLimiter({ capacity, refill_window_ms });
+  const unlimited: RateLimiter = { consume: () => ({ allowed: true, remaining: 0, reset_at: 0 }), reset: () => {}, clear: () => {} };
+
+  it('names what is counted, how many and over how many whole seconds', () => {
+    expect(rateLimitPolicy([['address', limiter(20, 10_000)], ['key', limiter(60, 60_000)]])).toBe('"address";q=20;w=10, "key";q=60;w=60');
+    expect(rateLimitPolicy([['key', limiter(5, 1_500)]])).toBe('"key";q=5;w=2');
+  });
+
+  it('leaves out what has no limit, and says nothing when nothing has', () => {
+    expect(rateLimitPolicy([['address', unlimited], ['key', limiter(600, 60_000)]])).toBe('"key";q=600;w=60');
+    expect(rateLimitPolicy([['address', unlimited], ['key', unlimited]])).toBeNull();
   });
 });

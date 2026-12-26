@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
+import { MASKED_LINK } from './helpers/secret-link.js';
 import { openSignoffRequestDetails } from './helpers/signoff-request.js';
 import type {} from './harness/quote-signoff-harness.js';
 
@@ -51,7 +52,8 @@ async function published(page: Page,kind: Kind = 'quote',days = 7) {
   return { ...controls,share };
 }
 const recovery = (page: Page) => page.getByRole('button',{ name: 'Resume saved sign-off preview',exact: true,includeHidden: true });
-const historyStatus = (page: Page) => page.locator('[data-recued-quote-signoffs] > [role=status]').nth(1);
+const historyStatus = (page: Page) => page.getByRole('tabpanel', { name: 'Quote requests', exact: true })
+  .locator('.signoff-results').getByRole('status');
 const completionStatus = (page: Page) => page.locator('[data-completion-load-status]');
 async function calls(page: Page,method: string) { return page.evaluate(method => window.__quoteSignoff.calls.filter(call => call.method === method),method); }
 async function failPublication(page: Page,mode: 'offline' | 'expired' = 'offline',filter: 'state' | 'search' = 'state',days = 7) {
@@ -129,7 +131,7 @@ test.describe('1. Quote recovery outside history filters',() => {
 
 test.describe('2. Failed completion filter context',() => {
   for (const from of ['all','review'] as const) test('retains the actual ' + from + ' result label on filter failure',async ({ page },info) => {
-    await published(page,'completion'); const filter = page.getByLabel('Completion requests',{ exact: true }); const history = page.locator('[data-completion-history]');
+    await published(page,'completion'); const filter = page.getByLabel('Completion status',{ exact: true }); const history = page.locator('[data-completion-history]');
     if (from === 'review') { await page.evaluate(() => window.__quoteSignoff.completionResponse('accepted')); await filter.selectOption('review'); await expect(history).toContainText('Customer accepted completion.'); }
     await page.evaluate(() => window.__quoteSignoff.deferNext('reception.signoff.completion.list'));
     const to = from === 'all' ? 'review' : 'all'; await filter.focus(); await filter.selectOption(to);
@@ -150,17 +152,17 @@ test.describe('2. Failed completion filter context',() => {
     await published(page,'completion');
     if (filter === 'review') {
       await page.evaluate(() => window.__quoteSignoff.completionResponse('accepted'));
-      await page.getByLabel('Completion requests',{ exact: true }).selectOption('review');
+      await page.getByLabel('Completion status',{ exact: true }).selectOption('review');
       await expect(page.locator('[data-completion-history]')).toContainText('Customer accepted completion.');
     }
     await page.evaluate(() => window.__quoteSignoff.failCompletion(true));
     await page.getByRole('button',{ name: 'Refresh completions',exact: true }).click();
     await expect(completionStatus(page)).toHaveText('Completion unavailable. Try again.');
-    await expect(page.getByLabel('Completion requests',{ exact: true })).toHaveValue(filter);
+    await expect(page.getByLabel('Completion status',{ exact: true })).toHaveValue(filter);
     await expect(page.locator('[data-completion-history] article')).toHaveCount(1);
   });
   test('a stale filter failure cannot erase the newer successful query',async ({ page }) => {
-    await published(page,'completion'); const filter = page.getByLabel('Completion requests',{ exact: true });
+    await published(page,'completion'); const filter = page.getByLabel('Completion status',{ exact: true });
     await page.evaluate(() => window.__quoteSignoff.deferNext('reception.signoff.completion.list','older'));
     await filter.selectOption('review'); await filter.selectOption('all'); await expect(completionStatus(page)).toBeEmpty();
     await page.evaluate(() => { window.__quoteSignoff.failCompletion(true); window.__quoteSignoff.release('older'); }); await page.clock.runFor(2);
@@ -199,7 +201,7 @@ test.describe('3. Receipt refresh continuity',() => {
 test.describe('4. Cancellation focus',() => {
   for (const kind of ['quote','completion'] as const) for (const outcome of ['success','failure','newer','dispose'] as const) test(kind + ' cancellation ' + outcome,async ({ page }) => {
     const { share } = await published(page,kind); const card = page.locator(kind === 'quote' ? '[data-signoff-history] article' : '[data-completion-history] article').first();
-    if (kind === 'quote') await openSignoffRequestDetails(card);
+    await openSignoffRequestDetails(card);
     const label = kind === 'quote' ? 'Cancel request' : 'Cancel completion request'; const method = kind === 'quote' ? 'reception.signoff.cancel' : 'reception.signoff.completion.cancel';
     const field = await otherWork(page); if (outcome === 'failure') await page.evaluate(() => window.__quoteSignoff.failCancel(true));
     await page.evaluate(method => window.__quoteSignoff.deferNext(method),method); await card.getByRole('button',{ name: label,exact: true }).press('Enter');
@@ -218,7 +220,7 @@ test.describe('4. Cancellation focus',() => {
 
 test.describe('5. Successful Copy link focus',() => {
   for (const kind of ['quote','completion'] as const) test(kind + ' keyboard copy retains focus and copies the exact link',async ({ page }) => {
-    await installClipboard(page); const { share } = await published(page,kind); const copy = share.getByRole('button',{ name: 'Copy link',exact: true }); const url = await share.locator('input').inputValue();
+    await installClipboard(page); const { share } = await published(page,kind); const copy = share.getByRole('button',{ name: 'Copy link',exact: true }); await expect(share.locator('input')).toHaveValue(MASKED_LINK); const url = `https://studio.example.test/r/${kind === 'quote' ? 'signoff' : 'completion'}/fixture-token`;
     await copy.press('Enter'); await expect(share.getByRole('status')).toHaveText('Link copied.'); await expect(copy).toBeFocused(); expect(await page.evaluate(() => window.__round9Copy.writes)).toEqual([url]);
   });
   for (const kind of ['quote','completion'] as const) for (const newer of ['field','copy','dispose','expiry'] as const) test(kind + ' pending write respects newer ' + newer,async ({ page }) => {

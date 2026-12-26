@@ -1,3 +1,4 @@
+import { formatClientDateTime, formatClientDateTimes } from '@recued/ui-shared';
 import type {
   NoteVersionList, NoteVersionListRequest, NoteVersionPreview, NoteVersionRequest,
   NoteVersionRestoreRequest, NoteVersionRestoreResult,
@@ -13,7 +14,6 @@ export interface NoteVersionCallers {
 export function createNoteVersionsDialog(doc: Document, callers?: NoteVersionCallers) {
   let active: { current(): boolean; close(restoreFocus: boolean): void } | undefined;
   let restoring = false;
-  const dates = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 
   return {
     pending: () => restoring,
@@ -120,7 +120,7 @@ export function createNoteVersionsDialog(doc: Document, callers?: NoteVersionCal
             const action = doc.createElement('strong');
             action.textContent = labels[change.state];
             const date = change.version_saved_at;
-            row.append(action, ` ${change.filename}${date !== undefined && Number.isFinite(date) ? ` · ${dates.format(date)}` : ''}`);
+            row.append(action, ` ${change.filename}${date !== undefined && Number.isFinite(date) ? ` · ${formatClientDateTime(date)}` : ''}`);
             return row;
           }));
           const unavailable = changes.some(change => change.state === 'unavailable');
@@ -141,10 +141,12 @@ export function createNoteVersionsDialog(doc: Document, callers?: NoteVersionCal
         try {
           const result = await callers.list({ id });
           if (!stillOpen() || generation !== request) return;
-          const choices = result.versions.map(version => {
+          // Two versions saved within the same minute show the second.
+          const saved = formatClientDateTimes(result.versions.map(version => version.saved_at));
+          const choices = result.versions.map((version, at) => {
             const option = doc.createElement('option');
             option.value = String(version.version);
-            option.textContent = `${dates.format(version.saved_at)} · ${version.title || 'Untitled note'}`;
+            option.textContent = `${saved[at]} · ${version.title || 'Untitled note'}`;
             return option;
           });
           versions.replaceChildren(...choices);

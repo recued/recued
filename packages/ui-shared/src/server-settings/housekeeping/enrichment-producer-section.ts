@@ -21,6 +21,7 @@
  *  Spec: D-123 §5.2/§5.3 + D-132 §A.7 +
  *  internal design notes §R25 (LOCKED). */
 
+import { jobName } from './job-name.js';
 import type {
   ConfidenceDriftSignal,
   EnrichmentTrustRow,
@@ -69,6 +70,8 @@ export interface HousekeepingEnrichmentProducerSectionProps {
   /** D-132 P5 — Topic of the row currently expanded into the detail
    *  drawer. Null when no row is expanded. */
   expandedTopic: string | null;
+  /** Open a drift review independently of the saved list filters. */
+  reviewTopic?: string;
   /** D-132 P5 — Per-topic trust rows. Topics absent fall back to
    *  registry defaults. */
   trustRows: Record<string, EnrichmentTrustRow>;
@@ -148,7 +151,7 @@ const renderRunPolicyControl = (
   <fieldset
     class="housekeeping-producer-runpolicy"
     data-topic="${e(topic)}"
-    aria-label="Run policy for ${e(topic)}"
+    aria-label="Run policy for ${e(jobName(topic))}"
     ${writing ? 'aria-busy="true"' : ''}
   >
     ${ALL_ENRICHMENT_TRUST_STATES.map((value) => `
@@ -182,7 +185,7 @@ const renderRow = (
     status.state?.last_run_at != null
       ? formatRelative(status.state.last_run_at, props.now)
       : '—';
-  const expanded = props.expandedTopic === topic;
+  const expanded = (props.reviewTopic ?? props.expandedTopic) === topic;
   const runNowDisabled = !enrichment || trustState === 'off';
   const writing = props.trustWriting[topic] ?? false;
   const writeError = props.trustWriteError[topic] ?? null;
@@ -246,7 +249,7 @@ const renderRow = (
       <tr class="housekeeping-producer-row" data-task-status="${e(lastStatus)}">
         <td class="housekeeping-producer-topic">
           <div class="housekeeping-producer-topic-head">
-            <code>${e(topic)}</code>
+            <span>${e(jobName(topic))}</span>
             ${isAiSurface ? `<span class="housekeeping-producer-llm-badge" title="Uses an LLM call">LLM</span>` : ''}
             ${lastStatus === 'error' ? `<span class="housekeeping-producer-status-flag" title="Last run errored">${e(STATUS_LABELS.error)}</span>` : ''}
           </div>
@@ -261,7 +264,7 @@ const renderRow = (
           ${button({
             label: 'Run now',
             icon: 'play',
-            ariaLabel: `Run ${status.meta.id} now`,
+            ariaLabel: `Run ${jobName(topic)} now`,
             size: 'xs',
             action: 'housekeeping-run-now-open',
             data: { 'task-id': status.meta.id },
@@ -270,13 +273,13 @@ const renderRow = (
               ? { title: 'This is switched off. Set it to Manual or Automatic to run it.' }
               : {}),
           })}
-          ${button({
+          ${props.reviewTopic ? '' : button({
             label: expanded ? '×' : '⋯',
             size: 'xs',
             action: 'housekeeping-drawer-toggle',
             data: { topic },
             extraClass: 'housekeeping-drawer-toggle-button',
-            ariaLabel: expanded ? `Collapse ${topic} details` : `Expand ${topic} details`,
+            ariaLabel: expanded ? `Collapse ${jobName(topic)} details` : `Expand ${jobName(topic)} details`,
           })}
         </td>
       </tr>
@@ -296,7 +299,8 @@ export const renderHousekeepingEnrichmentProducerSection = (
   props: HousekeepingEnrichmentProducerSectionProps,
 ): string => {
   const enrichments = props.tasks.filter((t) => t.meta.kind === 'enrichment');
-  const filterBar = renderHousekeepingProducerFilterBar({
+  const review = props.reviewTopic;
+  const filterBar = review ? '' : renderHousekeepingProducerFilterBar({
     search: props.search,
     cost: props.costFilter,
   });
@@ -305,14 +309,22 @@ export const renderHousekeepingEnrichmentProducerSection = (
   // fix). Render the bar even when the list is empty so the search box
   // that produced a zero-result filter stays reachable.
   const body = (() => {
+    const visible = review
+      ? enrichments.filter(task => topicFromTaskId(task.meta.id) === review)
+      : filterProducers(enrichments, props.search, props.costFilter);
+    if (review && visible.length === 0) {
+      return '<p class="housekeeping-producer-empty" role="status">This producer is no longer in the current list. Its run policy is unavailable.</p>';
+    }
     if (enrichments.length === 0) {
       return `<p class="housekeeping-producer-empty">No enrichment producers registered yet.</p>`;
     }
-    const visible = filterProducers(enrichments, props.search, props.costFilter);
     if (visible.length === 0) {
       return `<p class="housekeeping-producer-empty">No producers match the current filter.</p>`;
     }
     return `
+      ${review && !props.driftSignals[review]
+        ? '<p class="housekeeping-summary" role="status">Detailed drift measurements are unavailable.</p>'
+        : ''}
       <table class="housekeeping-producer-table">
         <thead>
           <tr>
@@ -329,8 +341,12 @@ export const renderHousekeepingEnrichmentProducerSection = (
 
   return `
     <section class="housekeeping-producers" aria-label="AI producers">
-      <h3>AI producers</h3>
-      ${filterBar}
+      ${review ? `
+        <div class="housekeeping-review">
+          <h3 tabindex="-1" data-action="housekeeping-review-title">Confidence drift for <code>${e(review)}</code></h3>
+          ${button({ label: 'Back to producers', action: 'housekeeping-review-back', size: 'sm' })}
+        </div>
+      ` : `<h3>AI producers</h3>${filterBar}`}
       ${body}
     </section>
   `;

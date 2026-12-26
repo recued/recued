@@ -1,0 +1,177 @@
+{
+  "recipe_id": "save-mail-attachments",
+  "chat_exposed": false,
+  "version": 1,
+  "ttl": 0,
+  "requires": [],
+  "metadata": {
+    "name": "Save an email's files",
+    "description": "Use “Save an email's files” in Recued. Saves every file that came with one email into one of your folders, such as Receipts. It never replaces a file: a taken name gets a number. Pass the email's mailbox and id, or let a mail fact start it to save that fact's email. A file this server holds no copy of is listed, not saved.",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "tags": [
+      "mail",
+      "file",
+      "folder",
+      "save",
+      "attachment",
+      "mail-fact",
+      "personal-organizer",
+      "pack:personal-organizer",
+      "deterministic"
+    ],
+    "budget_ms": 60000,
+    "min_recued_version": "26.12.26"
+  },
+  "variables": {
+    "slug": {
+      "label": "Mailbox",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The mailbox that holds the email, by its name on this server, as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "record_id": {
+      "label": "Email",
+      "type": "string",
+      "default": "",
+      "optional": true,
+      "help": "The email's id (mail:…), as reading the email shows it. Leave it empty when a mail fact starts it."
+    },
+    "folder": {
+      "label": "Folder",
+      "type": "string",
+      "help": "The folder, the way you named it: a connected folder (documents), a folder inside one (Receipts), or a path from a connected folder (documents/Receipts/2026). My folders lists them."
+    }
+  },
+  "steps": [
+    {
+      "id": "email",
+      "transform": "defaults",
+      "fields": {
+        "mail_slug": {
+          "value": "{{context.event.payload.record.fact.email.slug}}",
+          "fallback": "{{config.slug}}"
+        },
+        "mail_record_id": {
+          "value": "{{context.event.payload.record.fact.email.record_id}}",
+          "fallback": "{{config.record_id}}"
+        }
+      }
+    },
+    {
+      "id": "has_email",
+      "transform": "all",
+      "conditions": [
+        "{{step.email.mail_slug}} is_not_empty",
+        "{{step.email.mail_record_id}} is_not_empty"
+      ],
+      "fail_on": "{{step.has_email}} equal false",
+      "fail_reason": "Choose the email to save the files of: its mailbox and its id, as reading the email shows them."
+    },
+    {
+      "id": "files",
+      "op": "core.mail.attachments-read",
+      "cache": "fresh",
+      "args": {
+        "slug": "{{step.email.mail_slug}}",
+        "record_id": "{{step.email.mail_record_id}}",
+        "missing": "refuse"
+      },
+      "fail_on": "{{step.files.found}} equal false",
+      "fail_reason": "That mailbox holds no such email now: it may have been deleted or moved."
+    },
+    {
+      "id": "save",
+      "op": "core.storage.file.save-to-folder",
+      "foreach": "{{step.files.attachments}}",
+      "args": {
+        "file_id": "{{item.file_id}}",
+        "folder": "{{config.folder}}"
+      }
+    },
+    {
+      "id": "saved",
+      "transform": "filter",
+      "array": "{{step.save}}",
+      "field": "ok",
+      "operator": "equal",
+      "value": true
+    },
+    {
+      "id": "saved_count",
+      "transform": "count",
+      "input": "{{step.saved}}"
+    },
+    {
+      "id": "file_count",
+      "transform": "count",
+      "input": "{{step.files.attachments}}"
+    },
+    {
+      "id": "missing_count",
+      "transform": "count",
+      "input": "{{step.files.unavailable}}"
+    },
+    {
+      "id": "failed",
+      "transform": "filter",
+      "array": "{{step.save}}",
+      "field": "ok",
+      "operator": "equal",
+      "value": false
+    },
+    {
+      "id": "failed_lines",
+      "transform": "map",
+      "array": "{{step.failed}}",
+      "expression": "{{item.item.filename}}: {{item.error.message}}"
+    },
+    {
+      "id": "failed_text",
+      "transform": "join",
+      "array": "{{step.failed_lines}}",
+      "separator": " "
+    },
+    {
+      "id": "not_saved",
+      "transform": "default",
+      "value": "{{step.failed_text}}",
+      "fallback": "None"
+    },
+    {
+      "id": "card",
+      "transform": "to_summary",
+      "fields": [
+        {
+          "label": "Folder",
+          "value": "{{config.folder}}"
+        },
+        {
+          "label": "Saved",
+          "value": "{{step.saved_count}} of {{step.file_count}}"
+        },
+        {
+          "label": "Not saved",
+          "value": "{{step.not_saved}}"
+        },
+        {
+          "label": "Not on this server",
+          "value": "{{step.missing_count}}"
+        },
+        {
+          "label": "Scope",
+          "value": "The files of one email. Never sends or replies."
+        }
+      ]
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "summary",
+        "source": "step.card"
+      }
+    ]
+  }
+}

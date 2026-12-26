@@ -1530,6 +1530,133 @@ describe('data steps inside the browser batch', () => {
     expect(h.dispatch).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['array.concat', 'table.concat'])('continues a stopped %s over complete table captures without repeating navigation', async transform => {
+    const pages = [
+      [['A', '001'], ['Same', '007']], [['Same', '007'], ['B', '002']],
+      [['C', '003'], ['D', '004']], [['E', '005']],
+    ];
+    let current = 0;
+    const h = harness(request => {
+      if (request.action === 'click') current++;
+      return request.action === 'read_table'
+        ? { page: PAGE, url, columns: ['Item', 'Reading'], rows: pages[current], truncated: false }
+        : page('<button id="next" ref="e1">Next</button>');
+    });
+    const names = ['first', 'second', 'third', 'fourth'];
+    const captures = names.flatMap((as, i) => [
+      ...(i ? [{ do: 'click', selector: '#next' }] : []), { do: 'table', selector: '#grid', as },
+    ]);
+    const pipeline = names.map(name => ({ transform, other: '$' + name, ...(transform === 'table.concat' ? { schema: 'strict' } : {}) }));
+    const steps = [...captures, { do: 'data', pipeline }];
+    const error = await h.batch(steps).catch(caught => caught);
+    const details = readBrowserFailure(error)!.details;
+    const receipts = details.completed_data!;
+    const tool_name = 'recued-core/act-on-web-page';
+    const failed = (evidence = details, args: unknown = { page: PAGE, steps }): ChatPriorToolCall => ({
+      tool_name, tier: 2, args, status: 'ok', started_at: 0, completed_at: 1,
+      result: { recipe_id: 'act-on-web-page', success: false, browser_state: evidence.post_action, errors: [
+        { code: 'DOM_CHECK_FAILED', source: { ingredient_slug: 'dom-act' }, details: evidence },
+      ] },
+    });
+    const continuation = (evidence = details, args?: unknown) => checkedBrowserDataContinuation(failed(evidence, args));
+    const retry = continuation();
+    expect(retry).toEqual({ tool: tool_name, args: { steps: [details.data_failure!.repeated_concat!.step] } });
+    expect(current).toBe(3);
+    h.dispatch.mockClear();
+    const result = await h.batch(retry!.args.steps, { page: '' });
+    expect(result.data[0].derived_from).toEqual(receipts.map(row => row.data_ref));
+    expect(result.data[0].value).toEqual(pages.flat().map(([Item, Reading]) => ({ Item, Reading })));
+    expect(h.dispatch).not.toHaveBeenCalled();
+
+    // The model sees one copy of the page, but both the offer and its
+    // completion must still match the original execution receipt.
+    const packet = (...calls: ChatPriorToolCall[]) => JSON.parse(composeChatMainTurnPromptParts({
+      content: { chat_tail: [], user_message: 'List the items from every page.' },
+      available_tools: [], prior_tool_calls: calls, deduplicate_browser_reads: true,
+    }).body);
+    const before = packet(failed());
+    expect(before.prior_tool_calls[0].result.errors[0].details.post_action.view_ref).toBeDefined();
+    expect(before.browser_recovery.next_call).toEqual(retry);
+    const completed: ChatPriorToolCall = { ...failed(), args: retry!.args, started_at: 2, completed_at: 3,
+      result: { recipe_id: 'act-on-web-page', success: true, output: { render: [{ type: 'json', data: result }] } } };
+    expect(packet(failed(), completed).browser_recovery).toMatchObject({ state: 'data_repair_completed',
+      results: [{ data_ref: result.data[0].data_ref, row_count: 7, source_complete: true }] });
+    expect(packet(failed(), { ...completed, args: { steps: [{ do: 'data', source: receipts[0]!.data_ref,
+      pipeline: [{ transform: 'count' }] }] } }).browser_recovery).toBeUndefined();
+
+    const progress = details.batch_progress!;
+    expect(continuation({ ...details, batch_progress: { ...progress, effects: progress.effects.map(
+      (effect, index) => index ? effect : { ...effect, acknowledged: 0 }) } })).toBeUndefined();
+    expect(continuation({ ...details, completed_data_truncated: true })).toBeUndefined();
+    for (const change of [{ source_complete: false }, { fields: [{ field: 'Other', types: ['string'] }] },
+      { row_count: 1, value: [{ Item: 'A', Reading: '001' }] }]) {
+      expect(continuation({ ...details, completed_data: [{ ...receipts[0]!, ...change }, ...receipts.slice(1)] })).toBeUndefined();
+    }
+    for (const last of [{ do: 'data', pipeline: [...pipeline].reverse() }, { do: 'data', pipeline, source: 'latest' },
+      { do: 'data', pipeline: [...pipeline, { transform: 'count' }] }, { do: 'click', selector: '#submit' }]) {
+      expect(continuation(details, { steps: [...captures, last] })).toBeUndefined();
+    }
+  });
+
+  it('offers the missing first table before an ordered append without choosing a subset or replaying the page', async () => {
+    let current = 0;
+    const h = harness(request => {
+      if (request.action === 'click') current++;
+      return request.action === 'read_table'
+        ? { page: PAGE, url, columns: ['Item'], rows: [[String(current)]], truncated: false }
+        : page('<button id="next" ref="e1">Next</button>');
+    });
+    const names = ['first', 'middle', 'last'];
+    const captures = names.flatMap((as, i) => [
+      ...(i ? [{ do: 'click', selector: '#next' }] : []), { do: 'table', selector: '#grid', as },
+    ]);
+    const pipeline = names.slice(1).map(name => ({ transform: 'array.concat', other: '$' + name, id: name + '_rows' }));
+    const steps = [...captures, { do: 'data', pipeline: [...pipeline, { transform: 'sort', field: 'Item', id: 'sorted' }],
+      return: ['sorted'] }];
+    const error = await h.batch(steps).catch(caught => caught);
+    const details = readBrowserFailure(error)!.details;
+    const tool_name = 'recued-core/act-on-web-page';
+    const call: ChatPriorToolCall = { tool_name, tier: 2, args: { page: PAGE, steps }, status: 'ok', started_at: 0, completed_at: 1,
+      result: { recipe_id: 'act-on-web-page', success: false, browser_state: details.post_action, errors: [
+        { code: 'DOM_CHECK_FAILED', source: { ingredient_slug: 'dom-act' }, details },
+      ] } };
+    expect(checkedBrowserDataContinuation(call)).toBeUndefined();
+    const packet = JSON.parse(composeChatMainTurnPromptParts({
+      content: { chat_tail: [], user_message: 'List the items from each page.' },
+      available_tools: [], prior_tool_calls: [call], deduplicate_browser_reads: true,
+    }).body);
+    const offer = packet.browser_recovery;
+    const refs = details.completed_data!.map(r => r.data_ref);
+    expect(offer).toMatchObject({ state: 'implicit_append_source_repeated', row_count: 3,
+      next_call: { tool: tool_name, args: { steps: [{ do: 'data', source: refs[0] }] } } });
+    h.dispatch.mockClear();
+    const all = await h.batch(offer.next_call.args.steps, { page: '' });
+    expect(all.data[0].value).toEqual([{ Item: '0' }, { Item: '1' }, { Item: '2' }]);
+    const subset = await h.batch([details.data_failure!.repeated_concat!.step], { page: '' });
+    expect(subset.data[0].value).toEqual([{ Item: '1' }, { Item: '2' }]);
+    expect(h.dispatch).not.toHaveBeenCalled();
+    const other = { ...call, args: { page: PAGE, steps: [{ ...captures[0], selector: '#different' }, ...steps.slice(1)] } };
+    expect(activeBrowserRecovery(other)).toMatchObject({ row_count: 2, next_call: { args: { steps: [{ source: refs[1] }] } } });
+  });
+
+  it('requires an explicit source when distinct table captures share a dataset and latest would add another copy', async () => {
+    const h = harness(() => ({ page: PAGE, url, columns: ['Item'], rows: [['Same']], truncated: false }));
+    const tables = [{ do: 'table', as: 'left' }, { do: 'table', as: 'right' }];
+    const append = (other: string) => ({ transform: 'array.concat', other });
+    const ambiguous = { do: 'data', pipeline: [append('$left'), append('$right')] };
+    const error = await h.batch([...tables, ambiguous]).catch(caught => caught);
+    const details = readBrowserFailure(error)!.details;
+    expect(details.batch_progress).toMatchObject({ failed_step: 3, completed_steps: [1, 2] });
+    const refs = details.completed_data!.map(row => row.data_ref);
+    expect(refs).toEqual([expect.any(String), refs[0]]);
+    expect(details.data_failure?.repeated_concat).toBeUndefined();
+    h.dispatch.mockClear();
+    const explicit = await h.batch([{ do: 'data', source: refs[0],
+      pipeline: [{ transform: 'array.concat', other: { data_ref: refs[1] } }] }], { page: '' });
+    expect(explicit.data[0].value).toEqual([{ Item: 'Same' }, { Item: 'Same' }]);
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
   it.each(['array.concat', 'table.concat'])('offers the listed operands when %s also picks one as its implicit source', async transform => {
     const h = harness(request => request.action === 'read_table'
       ? { page: PAGE, url, columns: ['Item', 'Reading'], rows: [[request.args.selector, '007']], truncated: false }
@@ -4655,4 +4782,37 @@ it('keeps loading entries incomplete while showing the captured unchecked state'
   expect(first.loading_recovery).not.toHaveProperty('steps');
   expect(first).not.toHaveProperty('next_step');
   expect(h.dispatch).toHaveBeenCalledTimes(1);
+});
+
+// 2026-12-20 — bench AR64, "Box 1517" in a 2,000-box list: a table capture holds the list's first rows, the filter
+// matched none of them, and Qwen sent the same table and filter until the turn was stopped (0 of 8 right).
+describe('a filter that matched nothing in a table capture cut short', () => {
+  const capture = (truncated: boolean) => harness(() => ({ page: PAGE, url, title: 'Archive boxes', truncated,
+    columns: ['Box', 'Code'], rows: [['Box 1', 'RQ-1001'], ['Box 2', 'RQ-1002'], ['Box 3', 'RQ-1003']] }));
+  const find = (value: unknown) => [{ do: 'table' },
+    { do: 'data', source: 'latest', pipeline: [{ transform: 'filter', field: 'Box', operator: 'equal', value }] }];
+  const guideOf = (result: unknown) => browserAgentGuidance({ recipe_id: 'act-on-web-page', success: true,
+    output: { render: [{ type: 'json', data: result }] } });
+  const kinds = (guide: ReturnType<typeof browserAgentGuidance>) =>
+    ((guide?.options ?? []) as Array<{ kind: string }>).map(option => option.kind);
+
+  it('offers first a read that searches the whole page for the filter\'s text', async () => {
+    const result = await capture(true).batch(find('Box 1517'));
+    expect(result.tabs[0].reads[1].data).toMatchObject({ source_complete: false, value: [],
+      capture_find: { page: PAGE, find: 'Box 1517' } });
+    const guide = guideOf(result);
+    expect(JSON.stringify(guide).length).toBeLessThanOrEqual(1_800);
+    const [first] = guide!.options as Array<{ kind: string; step: unknown }>;
+    expect(first).toEqual({ kind: 'find_past_capture', when: expect.stringContaining('the table has more'),
+      step: { do: 'read', page: PAGE, form: 'outline', find: 'Box 1517' } });
+    expect(parseBrowserActSteps([first!.step]).ok).toBe(true);
+  });
+
+  it('offers none for a complete capture, a row that matched, or text that reads as CSS', async () => {
+    for (const [truncated, value] of [[false, 'Box 1517'], [true, 'Box 2'], [true, '#box-1517']] as const) {
+      const result = await capture(truncated).batch(find(value));
+      expect(result.tabs[0].reads[1].data).not.toHaveProperty('capture_find');
+      expect(kinds(guideOf(result))).not.toContain('find_past_capture');
+    }
+  });
 });

@@ -1355,6 +1355,28 @@ test('closing the reader cancels a pending Forward check', async ({ page }) => {
   expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
 });
 
+test('a pasted text that hides something is said so, and one press takes that out', async ({ page }) => {
+  await boot(page);
+  await page.evaluate(() => window.__app.setHash('#mail'));
+  await page.getByRole('button', { name: 'New mail', exact: true }).click();
+  const hidden = [...'the code is 4829'].map((letter) => String.fromCodePoint(0xe0000 + letter.codePointAt(0)!)).join('');
+  const note = page.locator('[data-mail-compose-unseen]');
+  await field(page, 'subject').fill('Saturday');
+  await field(page, 'body').fill('See you on Saturday.');
+  await expect(note).toHaveCount(0);
+  await field(page, 'body').fill(`See you on ${hidden}Saturday.`);
+  await expect(note).toContainText('Hidden in the message: “the code is 4829”.');
+  await field(page, 'subject').fill(`Saturday${hidden}`);
+  await expect(note).toContainText('Hidden in the subject: “the code is 4829”.');
+  // Drawn again under the owner's hands: the cursor stays in the box it was in.
+  await expect(field(page, 'subject')).toBeFocused();
+  await note.getByRole('button', { name: 'Take it out', exact: true }).click();
+  await expect(note).toHaveCount(0);
+  await expect(field(page, 'subject')).toHaveValue('Saturday');
+  await expect(field(page, 'body')).toHaveValue('See you on Saturday.');
+  await expect(field(page, 'body')).toBeFocused();
+});
+
 for (const mode of ['Reply all', 'Forward'] as const) {
   for (const action of ['Send', 'Save to mailbox', 'Schedule'] as const) {
     test(`${mode} refuses ${action} after the sending mailbox changes`, async ({ page }) => {

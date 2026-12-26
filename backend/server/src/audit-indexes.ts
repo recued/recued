@@ -85,6 +85,11 @@ export const ensureAuditIndexes = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS audit_activities_action_ts_idx
       ON audit_activities (json_extract(data, '$.action'), json_extract(data, '$.timestamp') DESC)
       WHERE json_extract(data, '$.action') IS NOT NULL;
+    -- What one app called, the newest first (app-calls.ts), twenty at a time.
+    -- PARTIAL on the action, a LITERAL the read repeats, so no other note pays.
+    CREATE INDEX IF NOT EXISTS audit_activities_app_call_idx
+      ON audit_activities (json_extract(data, '$.contract_id'), json_extract(data, '$.timestamp') DESC, key DESC)
+      WHERE json_extract(data, '$.action') = 'mcp_dispatch';
     -- Per-case compile anchors on (chat_session_id, turn_id). Without this the
     -- compiler read EVERY chat-channel entry and filtered in JS; the byte quota
     -- was the only bound, and D-230 raised it 50 MB -> 8 GiB.

@@ -160,7 +160,7 @@ export const createAuthenticationHistoryRelatedBrowser = (deps: {
     const searchInput = node('input'); searchInput.id = searchLabel.htmlFor; searchInput.type = 'search'; searchInput.setAttribute('maxlength', String(SEARCH_LIMIT));
     searchInput.setAttribute('data-history-preview-related-search', 'query'); searchInput.setAttribute('aria-label', 'Search related records for incident ' + deps.bundle.report.root.id);
     searchInput.setAttribute('placeholder', 'Alias, ID, or recorded reason'); searchInput.setAttribute('aria-invalid', 'false');
-    const searchHelp = node('p', `Search this bundle's saved fields, including closed details. Match literal text without case differences. The bundle download still includes all ${entries.length} records. The preview search stays as you left it.`);
+    const searchHelp = node('p', `Search this bundle's saved fields, including closed details. Match literal text without case differences. The bundle download still includes ${entries.length === 1 ? 'the 1 record' : `all ${entries.length} records`}. The preview search stays as you left it.`);
     searchHelp.id = root.id + '-search-help';
     const applied = node('p'); applied.id = root.id + '-search-applied'; applied.setAttribute('data-history-preview-related-search', 'applied'); applied.hidden = true;
     const error = node('p'); error.id = root.id + '-search-error'; error.setAttribute('data-history-preview-related-search', 'error'); error.setAttribute('role', 'alert'); error.hidden = true;
@@ -316,7 +316,7 @@ export const createAuthenticationHistoryRelatedBrowser = (deps: {
       const end = Math.min(offset + PAGE_SIZE, matching.length);
       const filtered = appliedFilters.type || appliedFilters.outcome;
       range.textContent = appliedSearch || filtered ? matching.length ? `Matching related records ${offset + 1}–${end} of ${matching.length} (${entries.length} in bundle).`
-        : `No related records match ${appliedSearch ? filtered ? 'this search and these filters' : 'this search' : 'these filters'}. The bundle download still includes all ${entries.length} records.`
+        : `No related records match ${appliedSearch ? filtered ? 'this search and these filters' : 'this search' : 'these filters'}. The bundle download still includes ${entries.length === 1 ? 'the 1 record' : `all ${entries.length} records`}.`
         : `Related records ${offset + 1}–${end} of ${entries.length}`;
       previous.disabled = offset === 0; if (!currentRender()) return; next.disabled = end >= matching.length; if (!currentRender()) return;
       for (const [position, index] of matching.slice(offset, end).entries()) {

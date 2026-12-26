@@ -244,17 +244,14 @@ export const createLocalCalendarProvider = (
       // would then mint a duplicate booking). `created_at` is history and does
       // not move. `updated_at` is stamped here because this adapter IS the
       // provider: it is the one deciding the write happened.
-      // D-407 slice 4 — a marking taken away, or no alert left, leaves no field: the event read back carries
-      // `marked_private: true` and a non-empty `reminders` only.
-      const { marked_private: marking, reminders, ...fields } = input.patch;
-      const kept: Partial<CanonicalEvent> = {
-        ...(marking === undefined ? {} : marking ? { marked_private: true as const } : { marked_private: undefined }),
-        ...(reminders === undefined ? {} : { reminders: reminders.length > 0 ? reminders : undefined }),
-      };
+      // D-407 slice 4 — a marking taken away leaves no field: the event read back carries `marked_private: true` only.
+      // 2026-12-24 — no alert is kept as an empty `reminders`: an event that wants none, where one with nothing set gets the usual
+      // one (`event-alerts.ts`).
+      const { marked_private: marking, ...fields } = input.patch;
       const merged: CanonicalEvent = {
         ...current,
         ...fields,
-        ...kept,
+        ...(marking === undefined ? {} : { marked_private: marking ? true as const : undefined }),
         source_id: current.source_id,
         ical_uid: current.ical_uid,
         calendar_id: current.calendar_id,

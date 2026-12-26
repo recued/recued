@@ -205,6 +205,8 @@ export interface UserMemoryResolved {
 
 export interface UserMemoryStore {
   create(input: UserMemoryCreateInput): Promise<UserMemoryRow>;
+  /** Plain owner notes only. A missing or changed prior record returns null. */
+  createNoteOnce?(requestId: string, summary: string, body: string): Promise<{ memory_id: string; created: boolean } | null>;
   /** D-198 Slice 4 — the AI / customer write path: mint a row stamped with the
    *  caller-supplied `origin_actor` (`contracted_user`) + session provenance.
    *  `create` is the `user_self` convenience that delegates here. */
@@ -757,7 +759,7 @@ export const createUserMemoryStore = (
    *  the caller-supplied `origin_actor` + optional session provenance. `create`
    *  delegates here with `origin_actor: 'user_self'`; the store-backed
    *  `MemoryWriteAdapter` calls it with `contracted_user`. */
-  const writeAuthored = async (
+  const authoredRow = async (
     input: UserMemoryAuthoredInput,
   ): Promise<UserMemoryRow> => {
     const parts = await materializeBody(input.body);
@@ -784,12 +786,39 @@ export const createUserMemoryStore = (
     if (input.author_contract_id !== undefined) row.author_contract_id = input.author_contract_id;
     if (input.replaces !== undefined) row.replaces = input.replaces;
     applyClaim(row, input.claim);
+    return row;
+  };
+  const writeAuthored = async (input: UserMemoryAuthoredInput): Promise<UserMemoryRow> => {
+    const row = await authoredRow(input);
     await collection.set(row.memory_id, row);
     indexRow(row.memory_id, row.summary, input.body);
     return row;
   };
 
+  // The server's SQLite collection holds inline owner notes in user_memory. Commit the
+  // row, index and receipt together. A receipt survives deletion but contains no note text.
+  const createNoteOnce = db && (async (requestId: string, summary: string, body: string) => {
+    const row = await authoredRow({ kind: 'note', origin_actor: 'user_self', summary, body });
+    return db.transaction(() => {
+      db.exec('CREATE TABLE IF NOT EXISTS user_memory_note_creates(request_id TEXT PRIMARY KEY, memory_id TEXT NOT NULL)');
+      const receipt = db.prepare('SELECT memory_id FROM user_memory_note_creates WHERE request_id=?')
+        .get(requestId) as { memory_id: string } | undefined;
+      if (receipt) {
+        const prior = db.prepare('SELECT data FROM user_memory WHERE key=?').get(receipt.memory_id) as { data: string } | undefined;
+        const note: UserMemoryRow | undefined = prior && JSON.parse(prior.data);
+        if (!note || note.origin_actor !== 'user_self' || note.kind !== 'note' || note.summary !== summary ||
+            note.body_inline !== body || note.claim || note.memory_id !== receipt.memory_id) return null;
+        return { memory_id: receipt.memory_id, created: false };
+      }
+      db.prepare('INSERT INTO user_memory (key,data) VALUES (?,?)').run(row.memory_id, JSON.stringify(row));
+      db.prepare('INSERT INTO user_memory_note_creates (request_id,memory_id) VALUES (?,?)').run(requestId,row.memory_id);
+      indexRow(row.memory_id, summary, body);
+      return { memory_id: row.memory_id, created: true };
+    }).immediate();
+  });
+
   return {
+    ...(createNoteOnce && { createNoteOnce }),
     async create(input) {
       return writeAuthored({ ...input, origin_actor: 'user_self' });
     },

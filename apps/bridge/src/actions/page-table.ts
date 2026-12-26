@@ -43,6 +43,8 @@ export interface PageTableLimits {
   navigation?: typeof BRIDGE_TABLE_NAVIGATION_LIMITS;
   cellLinks?: typeof BRIDGE_TABLE_CELL_LINK_LIMITS;
   cellLinkUrls?: typeof BRIDGE_TABLE_CELL_URL_LIMITS;
+  /** 2026-12-21 — answer `from` and `next_from` (the command expects them). */
+  rowWindow?: true;
 }
 
 export const PAGE_TABLE_LIMITS: PageTableLimits = {
@@ -82,7 +84,7 @@ export type PageTableAnswer =
       sort?: BridgeTableSort; table_window?: PageTableWindow; display_order?: TableDisplayOrder; positions?: BridgeTablePositions;
       cell_headers?: BridgeTableCellHeaders[]; grid_cells?: GridCellPositions; grid_scroll?: GridScrollDirection[];
       navigation_links?: BridgeTableNavigationLink[]; cell_links?: BridgeTableCellLink[]; cell_link_urls?: BridgeTableCellUrl[];
-      cell_link_url_column?: number } }
+      cell_link_url_column?: number; from?: number; next_from?: number } }
   | { missing: true }
   | { invalid: true }
   | { stale: true }
@@ -107,6 +109,11 @@ export type PageTableAnswer =
  *  - Struck text in body cells is marked with `~~`; column keys stay literal.
  *  - At most `max_rows` rows and `max_chars` characters, `truncated` when cut;
  *    one cell at most `max_value_chars`, then an ellipsis.
+ *  - 2026-12-21 — `scope.table_from` skips that many body rows first (rows with
+ *    text, as counted below); they still pass through the layout, so a cell
+ *    spanning down from one of them fills the rows it reaches. With
+ *    `limits.rowWindow` the answer says `from` and, when rows were left
+ *    unanswered, `next_from`: the body rows before the first of them.
  *  Injected, so self-contained. */
 export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, expectedUrl?: string,
   walk?: PageTableWalk, captureGridCells = false): PageTableAnswer => {
@@ -1013,6 +1020,9 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
   const bodyColumnTexts: Array<Map<number, string> | undefined> = [];
   const bodyActionCells: Array<Map<number, { cell: Element; paired: boolean }> | undefined> = [];
   let lastRowIndex = 0, invalidRowIndices = false;
+  // A virtual grid's walk reads its windows by scrolling, never by skipping (`executor.ts` refuses both at once).
+  const skip = walk ? 0 : scope.table_from ?? 0;
+  let skipped = 0, rowCut = false;
   for (const row of displayedGrid?.rows ?? rowsOf()) {
     const visible = shown(row);
     // Invisible native rows that still have a box consume span slots. Their
@@ -1036,8 +1046,13 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
     let size = 0;
     for (const text of values.values()) size += text.length;
     if (!size) continue;
+    if (skipped < skip) {
+      skipped += 1;
+      continue;
+    }
     if (body.length >= limits.max_rows || length + size > limits.max_chars) {
       truncated = true;
+      rowCut = true;
       break;
     }
     body.push(values);
@@ -1106,7 +1121,10 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
   }
   const title = document.title.length > 200 ? `${document.title.slice(0, 200)}…` : document.title;
   const sort = sortHeaders.length === 1 ? sortHeaders[0] : undefined;
-  const returnedRowCount = headerRows.length + keptRows.length;
+  // Rows an offset skipped were answered by an earlier read, so they are not missing from this one.
+  const returnedRowCount = headerRows.length + skipped + keptRows.length;
+  const nextFrom = limits.rowWindow && !walk && keptRows.length > 0 && (rowCut || keptRows.length < body.length)
+    ? skip + keptRows.length : undefined;
   const partialRows = invalidRowIndices || lastRowIndex > returnedRowCount
     || declaredRows !== undefined && declaredRows !== returnedRowCount;
   const rowIndices = bodyIndices.slice(0, keptRows.length);
@@ -1212,7 +1230,9 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
     ...(!walk && Object.keys(positionsInfo).length ? { positions: positionsInfo } : {}),
     ...(cellHeaders.length ? { cell_headers: cellHeaders } : {}),
     ...(displayedGrid?.displayOrder ? { display_order: displayedGrid.displayOrder } : {}),
-    ...(sort?.header && chars + sortSize <= limits.max_chars ? { sort } : {}) };
+    ...(sort?.header && chars + sortSize <= limits.max_chars ? { sort } : {}),
+    ...(limits.rowWindow && !walk && scope.table_from !== undefined ? { from: skip } : {}),
+    ...(nextFrom !== undefined ? { next_from: nextFrom } : {}) };
   if (!walk || truncated || !keptRows.length || !table.parentNode)
     return walk?.advance ? { stale: true } : { outputs };
 
@@ -1301,7 +1321,7 @@ export const tableOutcome = (
   answer: unknown,
   document: { tab_id: number; document_id: string },
   options: { pattern?: string; window?: boolean; sort?: boolean; displayOrder?: boolean; positions?: boolean; cellHeaders?: boolean;
-    gridCells?: boolean; navigation?: boolean; cellLinks?: boolean; cellLinkUrls?: boolean },
+    gridCells?: boolean; navigation?: boolean; cellLinks?: boolean; cellLinkUrls?: boolean; rowWindow?: boolean },
 ): ActionExecutorOutcome => {
   const error = (code: BridgeErrorCode, message: string): ActionExecutorOutcome =>
     ({ status: 'error', error: { code, message } });
@@ -1325,8 +1345,11 @@ export const tableOutcome = (
   if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)
     || Object.keys(outputs).filter(key => key !== 'sort' && key !== 'display_order' && key !== 'positions' && key !== 'cell_headers'
       && key !== 'grid_cells' && key !== 'grid_scroll' && key !== 'navigation_links' && key !== 'cell_links' && key !== 'cell_link_urls'
-      && key !== 'cell_link_url_column'
+      && key !== 'cell_link_url_column' && !(options.rowWindow && (key === 'from' || key === 'next_from'))
       && !(options.window && key === 'table_window')).sort().join() !== 'columns,rows,title,truncated,url'
+    || Object.hasOwn(outputs, 'from') && !(Number.isSafeInteger(outputs.from) && Number(outputs.from) >= 0)
+    || Object.hasOwn(outputs, 'next_from') && !(outputs.truncated === true && Number.isSafeInteger(outputs.next_from)
+      && Number(outputs.next_from) > Number(outputs.from ?? 0))
     || Object.hasOwn(outputs, 'sort') && !isBridgeTableSort(outputs.sort)
     || Object.hasOwn(outputs, 'display_order') && !isTableDisplayOrder(outputs.display_order)
     || typeof outputs.url !== 'string' || typeof outputs.title !== 'string' || typeof outputs.truncated !== 'boolean'
@@ -1347,7 +1370,8 @@ export const tableOutcome = (
   if (options.pattern !== undefined && !isPatternWithinGrantedOrigins(outputs.url as string, [options.pattern])) {
     return error('tab_navigation_blocked', 'The page is no longer on a site this step may read.');
   }
-  const { sort, display_order, positions, cell_headers, grid_cells, grid_scroll, navigation_links, cell_links, cell_link_urls, cell_link_url_column, ...values } = outputs;
+  const { sort, display_order, positions, cell_headers, grid_cells, grid_scroll, navigation_links, cell_links, cell_link_urls, cell_link_url_column,
+    from, next_from, ...values } = outputs;
   const edge: Record<TableDirection, string> = { 'top-to-bottom': 'top', 'bottom-to-top': 'bottom',
     'left-to-right': 'left edge', 'right-to-left': 'right edge' };
   const order = options.displayOrder && isTableDisplayOrder(display_order)
@@ -1360,5 +1384,6 @@ export const tableOutcome = (
     ...(options.cellLinkUrls && cell_link_url_column !== undefined ? { cell_link_url_column } : {}),
     ...values, ...(options.sort && sort ? { sort } : {}), ...(options.positions && positions ? { positions } : {}),
     ...(options.cellHeaders && cell_headers ? { cell_headers } : {}),
-    ...(options.gridCells && grid_cells ? { grid_cells, ...(grid_scroll ? { grid_scroll } : {}) } : {}) } };
+    ...(options.gridCells && grid_cells ? { grid_cells, ...(grid_scroll ? { grid_scroll } : {}) } : {}),
+    ...(options.rowWindow && from !== undefined ? { from } : {}), ...(options.rowWindow && next_from !== undefined ? { next_from } : {}) } };
 };

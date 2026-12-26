@@ -6,8 +6,11 @@ import {
   RUN_QUESTION_EACH_STEP,
   RUN_QUESTION_NO,
   RUN_QUESTION_ONCE,
+  gatherRunQuestions,
+  runQuestionCallRows,
   runQuestionFirstBlock,
   runQuestionLine,
+  runQuestionMessage,
   runQuestionOptions,
   runQuestionText,
   runQuestionTitle,
@@ -108,5 +111,138 @@ describe('D-402 ruling 17 — a run that runs other recipes (D-232)', () => {
     expect(callerPreapprovalCovers(before, { ...call, nested: { recipe_id: 'add-note', recipe_sha256: SHA_B } })).toBe(false);
     // The outer recipe's own writes are covered as before.
     expect(callerPreapprovalCovers(before, call)).toBe(true);
+  });
+});
+
+const ROWS = [
+  { label: 'Subject', value: 'Your table on Friday' },
+  { label: 'to', value: 'dana@example.com' },
+  { label: 'Body', value: 'Hi Dana,\nsee you at 7.' },
+];
+const EMAIL: RunQuestion = {
+  recipe_name: 'Send the email you composed', runs: 1, covers: [{ label: 'Send an email', where: 'to dana@example.com' }], still: [],
+  ai: false, secrets: [], saves_files: 0, asked_by: { kind: 'ai_app', name: 'Claude' }, calls: [{ label: 'Send an email', rows: ROWS }],
+};
+
+describe('D-402 ruling 19 — "Yes, this time" is never pressed on something the question did not show', () => {
+  const LINES = '- Subject: Your table on Friday\n- To: dana@example.com\n- Body: Hi Dana, see you at 7.';
+
+  it('one call shows its rows as they are; several say which call each row is of, two alike by number', () => {
+    expect(runQuestionCallRows(EMAIL)).toEqual(ROWS);
+    expect(runQuestionCallRows({})).toEqual([]);
+    const two = [{ label: 'Send an email', rows: [{ label: 'to', value: 'a@example.com' }] }, { label: 'Add a task', rows: [{ label: 'Title', value: 'Call A' }] }];
+    expect(runQuestionCallRows({ calls: two }).map((row) => row.label)).toEqual(['Send an email · To', 'Add a task · Title']);
+    expect(runQuestionCallRows({ calls: [two[0]!, two[0]!] }).map((row) => row.label)).toEqual(['Send an email (1) · To', 'Send an email (2) · To']);
+  });
+
+  it('2026-12-25 — a value no person reads stays marked: read back from the store, and among several calls', () => {
+    const source = { label: 'Body, exactly as it is sent (HTML)', value: '<p>Hi Dana</p>', detail: true as const };
+    const question: RunQuestion = { ...EMAIL, calls: [{ label: 'Send an email', rows: [...ROWS, source] }] };
+    const hold = { question, caller: { kind: 'owner_chat' as const }, recipe_sha256: 'a'.repeat(64), always: true };
+    expect(readRunQuestionHold(JSON.parse(JSON.stringify(hold)))).toEqual(hold);
+    const two = runQuestionCallRows({ calls: [{ label: 'Send an email', rows: [...ROWS, source] }, { label: 'Add a task', rows: [ROWS[0]!] }] });
+    expect(two.filter((row) => row.detail === true)).toEqual([{ ...source, label: 'Send an email · Body, exactly as it is sent (HTML)' }]);
+  });
+
+  it('2026-12-25 — a value no person can read stays folded, for one call and for several, and in a hold read back', () => {
+    const rows = [{ label: 'saved_as', value: 'Rental book, currency' }, { label: 'key', value: 'data.shared.recipe.recued-core_rental-book.state.currency', detail: true as const }];
+    expect(runQuestionCallRows({ calls: [{ label: 'Save a value', rows }] })).toEqual(rows);
+    expect(runQuestionCallRows({ calls: [{ label: 'Save a value', rows }, { label: 'Add a task', rows: [{ label: 'Title', value: 'Call A' }] }] })).toEqual([
+      { label: 'Save a value · Saved as', value: 'Rental book, currency' }, { label: 'Save a value · Key', value: rows[1]!.value, detail: true },
+      { label: 'Add a task · Title', value: 'Call A' },
+    ]);
+    const stored = readRunQuestionHold(JSON.parse(JSON.stringify({ question: { ...EMAIL, calls: [{ label: 'Save a value', rows }] },
+      caller: { kind: 'owner_chat' }, recipe_sha256: 'a'.repeat(64), always: true })));
+    expect(stored?.question.calls).toEqual([{ label: 'Save a value', rows }]);
+  });
+
+  it('the app and a messenger both show them after what the answer covers, and say that "Always" goes further than this one', () => {
+    const offer = { rows: LINES, always: true, each_step: true };
+    const wider = '“Always, for this recipe” also lets later runs go ahead without asking, even when these details change.';
+    expect(runQuestionText(EMAIL, offer)).toBe([
+      'Claude asks to run it. Without asking, it will: send an email to dana@example.com.', LINES, wider].join('\n\n'));
+    expect(runQuestionMessage(EMAIL, offer)).toBe(runQuestionText(EMAIL, offer));
+    expect(runQuestionText(EMAIL, { ...offer, always: false })).not.toContain('Always');
+    // What it says of the rest keeps its order after them, and a messenger still leaves it to the app.
+    const more: RunQuestion = { ...EMAIL, ai: true };
+    expect(runQuestionText(more, offer).split('\n\n').slice(1)).toEqual([LINES, 'Its AI decides what it writes. What it reads goes to your AI models.', wider]);
+    expect(runQuestionMessage(more, offer)).not.toContain('Its AI decides');
+  });
+
+  it('⛔ what is only known as it runs is said to be, with the answer that shows it first, where that is offered', () => {
+    const later: RunQuestion = { ...EMAIL, calls: undefined, unseen: true };
+    const how = ' To see them before each step goes ahead, choose “Ask me at each step”.';
+    expect(runQuestionText(later, { each_step: true })).toContain(`\n\nThe details are only known as it runs.${how}`);
+    expect(runQuestionMessage(later, { each_step: true })).toContain(`\n\nThe details are only known as it runs.${how}`);
+    expect(runQuestionText({ ...EMAIL, unseen: true }, { rows: LINES, each_step: true })).toContain(`${LINES}\n\nSome details are only known as it runs.${how}`);
+    // Ruling 17 — not offered where a recipe it runs would ask.
+    expect(runQuestionText(later, { each_step: false })).toMatch(/The details are only known as it runs\.$/u);
+    // A question held before this says nothing of it, rather than something untrue.
+    expect(runQuestionText({ ...EMAIL, calls: undefined }, { each_step: true })).not.toContain('only known as it runs');
+  });
+
+  it('⛔ one question for several runs names whom every run reaches, not only the first', () => {
+    const to = (address: string): RunQuestion => ({ ...EMAIL, covers: [{ label: 'Send an email', where: `to ${address}` }], calls: [{ label: 'Send an email', rows: [{ label: 'to', value: address }] }] });
+    const both = gatherRunQuestions([to('a@example.com'), to('b@example.com'), to('a@example.com')]);
+    expect(both.runs).toBe(3);
+    expect(runQuestionText(both)).toContain('it will: send an email to a@example.com; send an email to b@example.com.');
+    expect(both.calls).toBeUndefined();
+    expect(gatherRunQuestions([EMAIL, { ...EMAIL, calls: undefined, unseen: true }]).unseen).toBe(true);
+    expect(gatherRunQuestions([EMAIL])).toEqual(EMAIL);
+  });
+
+  it('a hold keeps them; one this version cannot read them from still holds the run, and says they are missing', () => {
+    const hold = { question: { ...EMAIL, unseen: true }, caller: { kind: 'owner_chat' }, recipe_sha256: 'a'.repeat(64), always: true };
+    const stored = (question: Record<string, unknown>) => readRunQuestionHold(JSON.parse(JSON.stringify({ ...hold, question: { ...hold.question, ...question } })));
+    expect(stored({})?.question).toEqual({ ...EMAIL, unseen: true });
+    for (const calls of ['x', [{ label: 'Send an email' }], [{ label: 'Send an email', rows: [{ label: 'To' }] }], [{ rows: ROWS }]]) {
+      const read = stored({ calls, unseen: undefined });
+      expect(read, JSON.stringify(calls)).toBeDefined();
+      expect(read!.question.calls).toBeUndefined();
+      expect(read!.question.unseen).toBe(true);
+      expect(read!.question.covers).toEqual(EMAIL.covers);
+    }
+    expect(stored({ unseen: 'yes' })?.question.unseen).toBeUndefined();
+    expect(stored({ calls: undefined, unseen: undefined })?.question.unseen, 'a hold that had none').toBeUndefined();
+  });
+});
+
+describe('data the app\'s contract leaves off, which some step may need', () => {
+  const OFF: RunQuestion = { ...EMAIL, switches_off: ['data.mail'] };
+  const MAIL_OFF = 'Claude\'s contract has “Your mail” turned off, so a step that needs it will be refused.'
+    + ' To allow it, turn it on for that contract, under Actions on the Contracts page.';
+
+  it('is said before what goes ahead, by the switch\'s own name and where it is, in the app and in a message', () => {
+    const offer = { rows: '- To: dana@example.com', always: true, each_step: true };
+    for (const say of [runQuestionText, runQuestionMessage]) {
+      expect(say(OFF, offer)).toContain(`${runQuestionFirstBlock(OFF)}\n\n${MAIL_OFF}\n\n- To: dana@example.com`);
+      expect(say(EMAIL, offer)).not.toContain('turned off');
+    }
+  });
+
+  it('names each once, and data with no name of its own by nothing it would not know', () => {
+    expect(runQuestionText({ ...OFF, switches_off: ['data.mail', 'data.file'] })).toContain(
+      'Claude\'s contract has “Your mail” and “Your files” turned off, so a step that needs one of them will be refused.'
+      + ' To allow it, turn it on for that contract, under Actions on the Contracts page.');
+    expect(runQuestionText({ ...OFF, switches_off: ['data.nothing'] })).not.toContain('turned off');
+  });
+
+  it('on the owner\'s own chat it is a switch of theirs, under Self (you)', () => {
+    const own: RunQuestion = { ...OFF, asked_by: { kind: 'owner_chat' }, switches_off: ['core.storage.data-file-read'] };
+    expect(runQuestionText(own)).toContain('“Read a received file” is turned off for you, so a step that needs it will be refused.'
+      + ' To allow it, turn it on under Self (you) → Actions on the Contracts page.');
+    expect(runQuestionText({ ...own, switches_off: ['core.storage.data-file-read', 'data.mail'] }))
+      .toContain('“Read a received file” and “Your mail” are turned off for you, so a step that needs one of them will be refused.');
+  });
+
+  it('is kept by the hold, and by one question for several runs', () => {
+    const hold = { question: OFF, caller: { kind: 'ai_app', contract_id: 'k-claude' }, recipe_sha256: 'a'.repeat(64), always: true };
+    const stored = (switches_off: unknown) => readRunQuestionHold(JSON.parse(JSON.stringify({ ...hold, question: { ...OFF, switches_off } })))?.question;
+    expect(stored(['data.mail'])).toEqual(OFF);
+    for (const unreadable of ['data.mail', [7], []]) {
+      expect(stored(unreadable), JSON.stringify(unreadable)).toBeDefined();
+      expect(stored(unreadable)!.switches_off, JSON.stringify(unreadable)).toBeUndefined();
+    }
+    expect(gatherRunQuestions([OFF, OFF]).switches_off).toEqual(['data.mail']);
   });
 });

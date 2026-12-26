@@ -29,6 +29,7 @@
  *  temporarily put it in data where it is more relevant."* ⇒ that placement is deliberate and
  *  reasoned; a future reader finding an immutable tab in `#data` has NOT found a bug. */
 
+import { initialResponsePosition } from './form-response-directory.js';
 import {
   mountReceptionFormResponseLens,
   type ReceptionFormResponseConn,
@@ -38,6 +39,7 @@ import {
   mountReceptionRecordsPanel,
   type ReceptionRecordsConn,
   type ReceptionRecordsPanelMount,
+  type RequestListPosition,
 } from './records-panel.js';
 
 export type ReceptionRecordsLens = 'requests' | 'responses';
@@ -77,25 +79,35 @@ export interface ReceptionRecordsSectionMount {
 }
 
 const LENS_NAV_STYLES = `
-[${RECEPTION_RECORDS_SECTION_ATTR}] { display: grid; gap: 16px; }
+[${RECEPTION_RECORDS_SECTION_ATTR}] {
+  --records-height: var(--wc-control-h, 40px);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; font-size: 13px; line-height: 1.45;
+}
+[${RECEPTION_RECORDS_SECTION_ATTR}] :is(button, input, a, select, summary, [tabindex], li, .reception-response-review) {
+  scroll-margin-block: calc(var(--records-height) + 8px) 4px;
+}
+[${RECEPTION_RECORDS_SECTION_ATTR}] :is(button, input, a, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 [${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-heading {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
 }
 [${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lenses {
-  display: inline-flex; gap: 4px; width: fit-content; padding: 4px;
-  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-sunk);
+  display: flex; gap: 12px; position: sticky; top: 0; z-index: 2;
+  border-bottom: 1px solid var(--border); background: var(--surface);
 }
 [${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lens {
-  box-sizing: border-box; appearance: none; min-height: 36px; padding: 6px 14px; border: 0; border-radius: 7px;
+  box-sizing: border-box; appearance: none; min-height: 36px; padding: 6px 8px; border: 0;
+  height: var(--records-height); border-bottom: 3px solid transparent;
   background: transparent; color: var(--fg-muted); font-size: 13px; font-weight: 650; cursor: pointer;
 }
 [${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lens:hover { color: var(--fg); }
 [${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lens--active {
-  background: var(--surface); color: var(--fg); box-shadow: 0 1px 3px rgba(24, 24, 27, 0.10);
+  border-bottom-color: var(--accent); color: var(--accent);
 }
-[${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lens:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: 2px;
+[${RECEPTION_RECORDS_SECTION_ATTR}] .reception-records-lenses .reception-records-lens {
+  scroll-margin: 0; outline-offset: -2px;
 }
 `;
 
@@ -175,15 +187,21 @@ export const mountReceptionRecordsSection = (
     if (focus) lensButtons.get(lens)?.focus?.({ preventScroll: true });
   };
 
+  // Only list navigation survives a tab change. Each mount reads fresh summaries
+  // and owns its own private answers, dialogs and pending operations.
+  const requests: RequestListPosition = { kind: 'all', outcome: 'all', scrollTop: 0 };
+  const responses = initialResponsePosition();
   const mountChild = (): ReceptionRecordsPanelMount | ReceptionFormResponseLensMount =>
     lens === 'responses'
       ? mountReceptionFormResponseLens({
+          position: responses,
           ...(opts.serverTimeZone ? { serverTimeZone: opts.serverTimeZone } : {}),
           host: content,
           conn: opts.conn,
           ...(opts.document !== undefined ? { document: opts.document } : {}),
         })
       : mountReceptionRecordsPanel({
+          position: requests,
           host: content,
           conn: opts.conn,
           ...(opts.document !== undefined ? { document: opts.document } : {}),

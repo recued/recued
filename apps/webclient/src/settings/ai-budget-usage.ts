@@ -4,7 +4,8 @@ import { serializeShellRoute } from '../shell/route.js';
 
 const WORK_LABELS = {
   chat: 'Chat',
-  scheduled_prompt: 'Scheduled prompts',
+  // D-419 — a goal's own turns count with them.
+  scheduled_prompt: 'Scheduled prompts and goals',
   recipe: 'Recipe runs',
   housekeeping: 'Housekeeping',
   unattributed: 'Unattributed',

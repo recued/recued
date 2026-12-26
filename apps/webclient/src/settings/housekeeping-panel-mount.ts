@@ -45,6 +45,7 @@
  *  Spec: D-123 §5.2 + D-132 §A.7/§A.8 +
  *  D-133 §A.7 + D-136 §A.12/§A.13.5. */
 
+import { HOUSEKEEPING_AGGRESSIVE_IDLE_THRESHOLD_MS } from '@recued/contracts';
 import type {
   ConfidenceDriftSignal,
   EnrichmentPoolPolicy,
@@ -61,6 +62,7 @@ import {
   HOUSEKEEPING_PRODUCER_SEARCH_ACTION,
   initialHousekeepingPanelState,
   initialHousekeepingResetModalState,
+  isDriftAlertVisible,
   renderHousekeepingCustomWindowFields,
   renderHousekeepingDriftBanner,
   renderHousekeepingEnrichmentProducerSection,
@@ -159,10 +161,21 @@ export type HousekeepingTopicResetCaller = (args: {
   confirmation_token?: string;
 }) => Promise<HousekeepingTopicResetResult>;
 
+interface HousekeepingWorkspace {
+  overview: HTMLElement;
+  producers: HTMLElement;
+  schedule: HTMLElement;
+  describeProducers(text: string): void;
+  describeSchedule(text: string): void;
+}
+
 export interface MountHousekeepingPanelOptions {
   /** Host element — owned wholesale. Passive updates retain live schedule
    *  inputs; `dispose()` clears the DOM and drops the listeners. */
   host: HTMLElement;
+  /** Settings provides its persistent tabs after the first successful read.
+   *  Standalone callers get both sections in document order. */
+  createWorkspace?: () => HousekeepingWorkspace;
   /** `housekeeping.config.read` — fired on mount. */
   runConfigRead: HousekeepingConfigReadCaller;
   /** `housekeeping.config.write` — fired on Save. */
@@ -243,6 +256,8 @@ const ACTION_CUSTOM_END = 'housekeeping-custom-end';
 const ACTION_PROMOTION_PROMOTE = 'housekeeping-promotion-promote';
 const ACTION_PROMOTION_DISMISS = 'housekeeping-promotion-dismiss';
 const ACTION_DRIFT_REVIEW = 'housekeeping-drift-review';
+const ACTION_REVIEW_TITLE = 'housekeeping-review-title';
+const ACTION_REVIEW_BACK = 'housekeeping-review-back';
 const ACTION_DRIFT_DISMISS = 'housekeeping-drift-dismiss';
 // Commit 2 — topic-reset modal (click, except toggle-psi which is change).
 const ACTION_RESET_OPEN = 'housekeeping-reset-open';
@@ -280,6 +295,8 @@ export const mountHousekeepingPanel = (
   let producerSearch = '';
   let producerCostFilter: HousekeepingProducerCostFilter = 'all';
   const openPromptBiasTopics = new Set<string>();
+  let review: { topic: string; previousExpansion: string | null } | null = null;
+  let workspace: HousekeepingWorkspace | undefined;
   // Set on the frame we mutate `producerSearch` so the post-render pass
   // restores focus + caret to the search box (a full innerHTML rewrite
   // would otherwise drop focus mid-keystroke). `searchCaret` carries the
@@ -310,19 +327,37 @@ export const mountHousekeepingPanel = (
   opts.host.setAttribute(HOUSEKEEPING_PANEL_HOST_ATTR, '');
 
   // ── Render ───────────────────────────────────────────────────────
-  const renderPanelFrame = (content: string): string => `
-    <div class="housekeeping-panel">
-      <header class="housekeeping-header">
-        <h2 tabindex="-1" ${LOAD_FOCUS_ATTR}>Housekeeping</h2>
-        <p class="housekeeping-summary">
-          Idle-driven maintenance. AI producers never run on their own
-          until you set a topic's Run policy to Auto below.
-        </p>
-      </header>
+  const renderOverview = (): string => {
+    let message = '<p class="housekeeping-summary">Only producers set to Auto can run on the idle schedule.</p>';
+    if (!state.config && state.loading) {
+      message = `<p class="housekeeping-loading" role="status" aria-atomic="true" tabindex="-1" ${LOAD_FOCUS_ATTR}>Loading housekeeping…</p>`;
+    } else if (!state.config || state.error) {
+      message = `<p class="housekeeping-error" role="alert">${e(state.error ?? 'Housekeeping config unavailable.')}</p>`;
+      if (!state.config) {
+        message += `<div>${button({ label: 'Retry', ariaLabel: 'Retry loading housekeeping', action: ACTION_LOAD_RETRY })}</div>`;
+      }
+    }
+    return `<header class="housekeeping-header">
+      <h2 tabindex="-1" ${LOAD_FOCUS_ATTR}>Housekeeping</h2>
+      ${message}
+    </header>`;
+  };
 
-      ${content}
-    </div>
-  `;
+  const describeSchedule = (): void => {
+    const config = state.config;
+    if (!workspace || !config) return;
+    // The server reports interval zero for Aggressive. It uses the idle
+    // threshold instead. Always describe the confirmed preset beside a draft.
+    const preset = config.preset.charAt(0).toUpperCase() + config.preset.slice(1);
+    let status = '';
+    if (state.saving) status = 'Saving…';
+    else if (state.saveError) status = 'Save failed';
+    else if (scheduleDirty()) status = 'Unsaved changes';
+    else if (config.preset === 'aggressive') status = `After ${HOUSEKEEPING_AGGRESSIVE_IDLE_THRESHOLD_MS / 60_000} min idle`;
+    else if (config.preset === 'custom' && config.custom_window_start_hour === config.custom_window_end_hour) status = 'No active hours';
+    else if (config.preset !== 'off' && config.cycle_interval_minutes > 0) status = `Every ${config.cycle_interval_minutes} min`;
+    workspace.describeSchedule(status ? `${preset} · ${status}` : preset);
+  };
 
   const renderSchedule = (): string => {
     const config = state.config;
@@ -330,7 +365,6 @@ export const mountHousekeepingPanel = (
     const showCustom = (state.draftPreset ?? config.preset) === 'custom';
     return `
       <section class="housekeeping-schedule" aria-label="Idle schedule">
-        <h3>Idle schedule</h3>
         ${renderHousekeepingPresetPicker({ active: config.preset, draft: state.draftPreset, saving: state.saving })}
         ${showCustom ? renderHousekeepingCustomWindowFields({
           config, draft: state.customDraft, inputDraft: customInputDraft, saving: state.saving,
@@ -346,47 +380,33 @@ export const mountHousekeepingPanel = (
   };
   let lastScheduleHtml = '';
 
-  const renderPanel = (): string => {
-    if (state.loading && !state.config) {
-      return renderPanelFrame(
-        `<p class="housekeeping-loading" role="status" aria-atomic="true" tabindex="-1" ${LOAD_FOCUS_ATTR}>Loading housekeeping…</p>`,
-      );
-    }
-    if (!state.config) {
-      return renderPanelFrame(
-        `<p class="housekeeping-error" role="alert">${e(state.error ?? 'Housekeeping config unavailable.')}</p>`
-        + `<div>${button({ label: 'Retry', ariaLabel: 'Retry loading housekeeping', action: ACTION_LOAD_RETRY })}</div>`,
-      );
-    }
+  const renderProducers = (): string => {
     const runNowTask = state.tasks.find(
       (t) => t.meta.id === state.runNow.task_id,
     );
 
-    // R25 — ONE page, no tabs: idle schedule on top, then the AI-producer
-    // list. The 11 core maintenance tasks graduated to Settings ▸ Server ▸
-    // Maintenance (ops/status), so the panel is config-only.
-    return renderPanelFrame(`
-        ${state.error ? `<p class="housekeeping-error" role="alert">${e(state.error)}</p>` : ''}
-        ${renderHousekeepingPromotionBanner({
-          suggestions: state.promotionSuggestions,
-          writing: state.promotionWriting,
-          trustWriting: state.trustWriting,
-          writeError: state.promotionWriteError,
-        })}
+    // Keep warnings above the list and optional automation suggestions below.
+    // A review uses the same controls as its row, with no duplicate radios.
+    const alerts = review ? '' : renderHousekeepingDriftBanner({
+      signals: state.driftSignals,
+      writing: state.driftWriting,
+      writeError: state.driftWriteError,
+    });
+    const suggestions = review ? '' : renderHousekeepingPromotionBanner({
+      suggestions: state.promotionSuggestions,
+      writing: state.promotionWriting,
+      trustWriting: state.trustWriting,
+      writeError: state.promotionWriteError,
+    });
 
-        ${renderHousekeepingDriftBanner({
-          signals: state.driftSignals,
-          writing: state.driftWriting,
-          writeError: state.driftWriteError,
-        })}
-
-        ${renderSchedule()}
-
+    return `
+        ${alerts}
         ${renderHousekeepingEnrichmentProducerSection({
           tasks: state.tasks,
           search: producerSearch,
           costFilter: producerCostFilter,
           expandedTopic: state.expandedTopic,
+          ...(review ? { reviewTopic: review.topic } : {}),
           trustRows: state.trustRows,
           recentRuns: state.recentRuns,
           errorHistory: state.errorHistory,
@@ -394,12 +414,8 @@ export const mountHousekeepingPanel = (
           trustWriting: state.trustWriting,
           trustWriteError: state.trustWriteError,
           scopeRead: state.scopeRead,
-          // D-285 — the drawer now gets the signals that carry windows +
-          // distributions, which `housekeeping.drift.read` supplies. Event
-          // placeholders are filtered out for the reason the old comment
-          // here gave: rendering the broadcast's zeroed windows would be
-          // misleading. They upgrade to the stored row one round-trip after
-          // the fire, so the section fills in rather than staying dark.
+          // D-285 — only the stored row has measured windows and distributions.
+          // Never show the placeholder zeros from a broadcast.
           driftSignals: fullDriftSignalsOnly(state.driftSignals),
           coverageEntries: state.coverageEntries,
           // Reset is destructive — only surface the drawer section when
@@ -408,6 +424,7 @@ export const mountHousekeepingPanel = (
           now: now(),
         })}
 
+        ${suggestions}
         ${runNowTask
           ? renderHousekeepingRunNowConfirmDialog({
               state: state.runNow,
@@ -419,7 +436,7 @@ export const mountHousekeepingPanel = (
           state: state.reset,
           now: now(),
         })}
-    `);
+    `;
   };
 
   const findAction = (
@@ -569,28 +586,31 @@ export const mountHousekeepingPanel = (
     // Read the current native choice before replacing the drawer. Keeping it
     // per topic also preserves it while a drawer is collapsed or filtered out.
     rememberPromptBiasDisclosures();
-    const html = renderPanel();
-    const scheduleHtml = renderSchedule();
-    const schedule = opts.host.querySelector?.<HTMLElement>('.housekeeping-schedule');
-    const frame = schedule?.parentElement;
-    if (schedule && frame && scheduleHtml === lastScheduleHtml) {
-      // Passive producer/status updates leave the schedule's live inputs in
-      // place, preserving native number-input caret and incomplete text.
-      const template = opts.host.ownerDocument.createElement('template');
-      template.innerHTML = html;
-      const nextFrame = template.content.firstElementChild;
-      if (nextFrame) {
-        for (const child of Array.from(frame.children)) if (child !== schedule) child.remove();
-        let afterSchedule = false;
-        for (const child of Array.from(nextFrame.children)) {
-          if (child.matches('.housekeeping-schedule')) afterSchedule = true;
-          else if (afterSchedule) frame.appendChild(child);
-          else frame.insertBefore(child, schedule);
-        }
-      }
-    } else opts.host.innerHTML = html;
-    lastScheduleHtml = scheduleHtml;
+    const overview = renderOverview();
+    const producers = state.config ? renderProducers() : '';
+    const schedule = renderSchedule();
+    if (state.config && !workspace) workspace = opts.createWorkspace?.();
+    const content = opts.host.closest?.<HTMLElement>('[data-recued-webclient-content]');
+    const scrollTop = content?.scrollTop;
+    if (workspace) {
+      const count = state.tasks.filter(task => task.meta.kind === 'enrichment').length;
+      const alerts = Object.values(state.driftSignals).filter(signal =>
+        isDriftAlertVisible(signal, state.driftWriting[signal.source_topic] ?? false)).length;
+      workspace.describeProducers(`${count} registered` + (alerts ? ` · ${alerts} ${alerts === 1 ? 'alert' : 'alerts'}` : ''));
+      describeSchedule();
+      workspace.overview.innerHTML = overview;
+      workspace.producers.innerHTML = producers;
+      // A passive read or a visit to the other tab must leave the native
+      // number inputs in place, including incomplete text and the caret.
+      if (schedule !== lastScheduleHtml) workspace.schedule.innerHTML = schedule;
+    } else {
+      opts.host.innerHTML = `<div class="housekeeping-panel">${overview}${producers}${schedule}</div>`;
+    }
+    lastScheduleHtml = schedule;
     restorePromptBiasDisclosures();
+    // WebKit can clamp the scroll offset as either view is replaced. Restore
+    // the reading position before any explicit review or focus navigation.
+    if (content && scrollTop) content.scrollTop = scrollTop;
     // Restore focus + caret to the search box after a keystroke-driven
     // re-render (full innerHTML rewrite drops focus otherwise).
     if (refocusSearch) {
@@ -641,7 +661,7 @@ export const mountHousekeepingPanel = (
   const setProducerCostFilter = (value: HousekeepingProducerCostFilter): void => {
     if (disposed || producerCostFilter === value) return;
     producerCostFilter = value;
-    render();
+    render({ kind: 'action', action: HOUSEKEEPING_PRODUCER_COST_ACTION, cost: value });
   };
 
   // ── Loads ────────────────────────────────────────────────────────
@@ -1133,6 +1153,16 @@ export const mountHousekeepingPanel = (
     );
   };
 
+  const returnToProducers = (): void => {
+    if (!review) return;
+    const { topic, previousExpansion } = review;
+    review = null;
+    // Restore the exact alert. If it disappeared while reviewing, use the
+    // same producer/search fallback as a dismissed alert.
+    setState({ expandedTopic: previousExpansion }, { kind: 'action', action: ACTION_DRIFT_REVIEW, topic });
+    findAction(ACTION_DRIFT_REVIEW, undefined, topic)?.scrollIntoView?.({ block: 'center' });
+  };
+
   // ── Click delegation ─────────────────────────────────────────────
   const onClick = (ev: Event): void => {
     if (disposed) return;
@@ -1196,13 +1226,16 @@ export const mountHousekeepingPanel = (
       }
       // ── Drift banner ──────────────────────────────────────────────
       case ACTION_DRIFT_REVIEW: {
-        // Review expands the source topic's producer drawer (the drift
-        // source_topic IS the producer topic). The trust controls there
-        // are how the user responds to drift.
-        const sourceTopic = actionEl.getAttribute('data-source-topic');
-        if (sourceTopic && !state.driftWriting[sourceTopic]) setState({ expandedTopic: sourceTopic });
+        const topic = actionEl.getAttribute('data-source-topic');
+        if (!topic || review || state.driftWriting[topic]) return;
+        review = { topic, previousExpansion: state.expandedTopic };
+        setState({ expandedTopic: topic }, { kind: 'action', action: ACTION_REVIEW_TITLE });
+        opts.host.querySelector?.('.housekeeping-review')?.scrollIntoView?.({ block: 'start' });
         return;
       }
+      case ACTION_REVIEW_BACK:
+        returnToProducers();
+        return;
       case ACTION_DRIFT_DISMISS: {
         const sourceTopic = actionEl.getAttribute('data-source-topic');
         if (sourceTopic) doDriftDismiss(sourceTopic);
@@ -1257,7 +1290,8 @@ export const mountHousekeepingPanel = (
       }
       case ACTION_PRESET_PICK:
         if (state.saving) return;
-        setState({ draftPreset: value as HousekeepingPreset, saveError: null });
+        setState({ draftPreset: value as HousekeepingPreset, saveError: null },
+          { kind: 'action', action: ACTION_PRESET_PICK, radioValue: value });
         return;
       case ACTION_TRUST_PICK:
       case ACTION_POOL_PICK: {
@@ -1305,7 +1339,7 @@ export const mountHousekeepingPanel = (
       if (!Number.isFinite(n)) return;
       next[field] = n;
     }
-    setState({ customDraft: next });
+    setState({ customDraft: next, saveError: null });
   };
 
   // ── Live schedule drafts + AI-producer search ─────────────────────
@@ -1333,6 +1367,7 @@ export const mountHousekeepingPanel = (
       const save = findAction(ACTION_SAVE);
       save?.setAttribute('aria-disabled', scheduleDirty() ? 'false' : 'true');
       opts.host.querySelector?.('.housekeeping-schedule .housekeeping-error')?.remove();
+      describeSchedule();
       lastScheduleHtml = renderSchedule();
       return;
     }
@@ -1361,6 +1396,12 @@ export const mountHousekeepingPanel = (
       | HTMLElement
       | null;
     const dialog = resetDialog ?? runNowDialog;
+    if (!dialog && review && ev.key === 'Escape' && target?.closest?.('.housekeeping-producers')) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      returnToProducers();
+      return;
+    }
     if (!dialog) return;
 
     if (ev.key === 'Escape') {
@@ -1721,7 +1762,7 @@ export const HOUSEKEEPING_PANEL_STYLES = `
 .housekeeping-header h2 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
 .housekeeping-summary { margin: 0; color: var(--fg-muted); line-height: 1.45; max-width: 60ch; }
 
-/* R25 — ONE page: idle schedule + AI producers, no tab strip. */
+/* Idle schedule and AI producers share the Housekeeping controls. */
 .housekeeping-schedule, .housekeeping-producers { display: flex; flex-direction: column; gap: 12px; }
 .housekeeping-schedule h3, .housekeeping-producers h3 { margin: 0; font-size: 13px; font-weight: 600; }
 

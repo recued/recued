@@ -101,7 +101,7 @@ export const RECEPTION_RECORDS_UNRESOLVED_TERMINAL_COPY = 'Nothing materialized'
  *  door, failed run) rather than materializing a fallback. "Waiting" is true of every one of
  *  those and alarming about none. */
 export const RECEPTION_RECORDS_WAITING_HINT =
-  'Waiting records have not been handed off yet. They carry no approval in the Inbox and no destination in Data, so this is the only place they appear.';
+  'Waiting requests appear only here. They have no approval in the Inbox or entry in Data.';
 
 /** What the owner reads when a record will not open, by the server's refusal code. Owner
  *  words only: the server's message names the rpc and is for a developer. */
@@ -122,7 +122,14 @@ type RecordDetails =
   | { readonly state: 'open'; readonly result: ReceptionRecordOpenResult }
   | { readonly state: 'error'; readonly message: string };
 
+export interface RequestListPosition {
+  kind: ReceptionRecordsKindFilter;
+  outcome: ReceptionRecordsOutcomeFilter;
+  scrollTop: number;
+}
+
 export interface ReceptionRecordsPanelOptions {
+  position?: RequestListPosition;
   host: HTMLElement;
   conn: ReceptionRecordsConn;
   document?: Document;
@@ -258,15 +265,15 @@ const renderRow = (row: ReceptionRecordRowModel, details: RecordDetails | undefi
   const toggle = `<button type="button" class="reception-records-details-button" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${escapeHtml(detailsDomId(row.record_id))}" ${RECEPTION_RECORDS_DETAILS_TOGGLE_ATTR}="${recordId}">${renderActionLabel(expanded ? 'close' : 'info', expanded ? 'Hide details' : 'Show details')}</button>`;
   return `
     <li class="reception-records-row${waitingClass}" ${RECEPTION_RECORDS_ROW_ATTR}="${recordId}">
-      <div class="reception-records-row-head">
-        <span class="reception-records-kind">${kindLabel}</span>
-        <span class="reception-records-outcome">${outcomeLabel}</span>
-        <span class="reception-records-received">${receivedLabel}</span>
-      </div>
-      ${slotLine}
-      <div class="reception-records-row-foot">
+      <div class="reception-records-summary">
+        <div class="reception-records-row-head">
+          <span class="reception-records-kind">${kindLabel}</span>
+          <span class="reception-records-outcome">${outcomeLabel}</span>
+          <span class="reception-records-received">${receivedLabel}</span>
+        </div>
         ${source}
-        ${renderResolved(row)}
+        ${slotLine}
+        <div class="reception-records-row-foot">${renderResolved(row)}</div>
         ${toggle}
       </div>
       ${expanded ? renderDetails(row.record_id, details) : ''}
@@ -297,41 +304,81 @@ const renderFilters = (
 };
 
 export const RECEPTION_RECORDS_STYLES = `
-.reception-records-shell { display: grid; gap: 16px; color: var(--fg); }
-.reception-records-intro { max-width: 660px; margin: 0; color: var(--fg-muted); font-size: 13px; line-height: 1.55; }
-.reception-records-filters { display: flex; flex-wrap: wrap; gap: 10px; }
-.reception-records-chipset { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-sunk); }
-.reception-records-chip { box-sizing: border-box; appearance: none; min-height: 36px; padding: 5px 12px; border: 0; border-radius: 7px; background: transparent; color: var(--fg-muted); font-size: 12px; font-weight: 640; cursor: pointer; }
+.reception-records-shell {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; color: var(--fg);
+  container: requests / inline-size; overflow-wrap: anywhere;
+}
+.reception-records-intro, .reception-records-note { margin: 0; color: var(--fg-muted); font-size: 12px; }
+.reception-records-toolbar, .reception-records-filters, .reception-records-chipset {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+}
+.reception-records-toolbar { justify-content: space-between; }
+.reception-records-chipset { padding: 2px; gap: 2px; background: var(--surface-sunk); border-radius: 9px; }
+.reception-records-chip {
+  appearance: none; min-height: 36px; padding: 4px 10px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--fg-muted); font-size: 12px; font-weight: 600; cursor: pointer;
+}
 .reception-records-chip:hover { color: var(--fg); }
-.reception-records-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.reception-records-chip--active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 3px rgba(24, 24, 27, 0.10); }
-.reception-records-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.reception-records-row { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
-.reception-records-row--waiting { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-.reception-records-row-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
-.reception-records-kind { font-size: 13px; font-weight: 680; }
-.reception-records-outcome { font-size: 11px; font-weight: 640; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.reception-records-received { margin-left: auto; font-size: 12px; color: var(--fg-muted); }
+.reception-records-chip--active { background: var(--surface); color: var(--fg); border-color: var(--border); }
+.reception-records-list {
+  display: grid; grid-template-columns: minmax(0,1fr); margin: 0; padding: 0; list-style: none;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+.reception-records-row { display: grid; padding: 12px 16px; gap: 12px; }
+.reception-records-row + .reception-records-row { border-top: 1px solid var(--border); }
+.reception-records-row:first-child { border-radius: 11px 11px 0 0; }
+.reception-records-row:last-child { border-end-start-radius: 11px; border-end-end-radius: 11px; }
+.reception-records-row--waiting { box-shadow: inset 3px 0 var(--accent); }
+.reception-records-summary {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; align-content: start;
+}
+.reception-records-row-head, .reception-records-row-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--fg-muted);
+}
+.reception-records-kind { font-weight: 600; }
+.reception-records-outcome { padding: 2px 8px; border-radius: 20px; background: var(--surface-sunk); font-weight: 600; }
+.reception-records-row--waiting .reception-records-outcome { color: var(--accent); background: var(--accent-weak); }
+.reception-records-endpoint { font-size: 15px; font-weight: 650; }
 .reception-records-slot { font-size: 13px; }
-.reception-records-row-foot { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--fg-muted); }
-.reception-records-unresolved { font-style: italic; }
-.reception-records-note { margin: 0; font-size: 12px; color: var(--fg-muted); }
-.reception-records-error { padding: 10px 12px; border: 1px solid var(--danger); border-radius: 9px; font-size: 13px; }
-.reception-records-details-button { box-sizing: border-box; min-height: 36px; margin-left: auto; padding: 5px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--fg); font-size: 12px; font-weight: 640; cursor: pointer; }
-.reception-records-details-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.reception-records-details-button, .reception-records-action { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.reception-records-summary > :not(button) { grid-column: 1; }
+.reception-records-summary > button { grid-area: 1 / 2 / span 3; }
+.reception-records-error, .reception-records-details-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; }
+.reception-records-error { padding: 10px 12px; border: 1px solid var(--fail); border-radius: 9px; }
+.reception-records-details-button, .reception-records-action {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
+  min-height: var(--records-height,40px); padding: 6px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); color: var(--fg); font: inherit; font-weight: 600; cursor: pointer;
+}
+.reception-records-details-button:is(:hover,[aria-expanded=true]), .reception-records-action:hover {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-weak);
+}
 .reception-records-details-button > svg, .reception-records-action > svg { flex-shrink: 0; }
-.reception-records-details-button[hidden], .reception-records-action[hidden] { display: none; }
-.reception-records-details { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 13px; }
-.reception-records-answers { display: grid; gap: 6px; margin: 0; }
-.reception-records-answer { display: grid; grid-template-columns: minmax(0, 160px) minmax(0, 1fr); gap: 10px; }
-.reception-records-answer dt { color: var(--fg-muted); overflow-wrap: anywhere; }
-.reception-records-answer dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reception-records-details { display: grid; align-content: start; gap: 8px; padding: 12px; background: var(--surface-sunk); border-radius: 9px; }
+.reception-records-answers { display: grid; gap: 10px; margin: 0; }
+.reception-records-answer { display: grid; grid-template-columns: 32% minmax(0, 1fr); gap: 8px; }
+.reception-records-answer dt { color: var(--fg-muted); }
+.reception-records-answer dd { margin: 0; white-space: pre-wrap; }
 .reception-records-reply { margin: 0; }
-.reception-records-reply a { display: inline-flex; align-items: center; min-height: 36px; color: var(--accent); font-weight: 600; }
-.reception-records-reply a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.reception-records-details-error { margin: 0; }
-@media (max-width: 520px) { .reception-records-answer { grid-template-columns: minmax(0, 1fr); gap: 2px; } }
+.reception-records-reply a { display: inline-flex; align-items: center; min-height: var(--records-height,40px); color: var(--accent); font-weight: 600; }
+@container requests (min-width: 720px) {
+  .reception-records-summary:only-child { grid-template-columns: minmax(0, 42%) minmax(0, 1fr) auto; }
+  .reception-records-summary:only-child .reception-records-slot { grid-area: 1 / 2; }
+  .reception-records-summary:only-child .reception-records-row-foot { grid-area: 1 / 2 / span 2; }
+  .reception-records-summary:only-child .reception-records-slot + .reception-records-row-foot { grid-row: 2; }
+  .reception-records-summary:only-child > button { grid-area: 1 / 3 / span 2; }
+  .reception-records-row:has(.reception-records-details) { grid-template-columns: minmax(0, 44%) minmax(0, 1fr); gap: 18px; }
+  .reception-records-row:has(.reception-records-details) .reception-records-summary > button { grid-area: auto / 1; justify-self: start; margin-top: 6px; }
+}
+@container requests (max-width: 520px) {
+  .reception-records-filters { gap: 6px; }
+  .reception-records-chip { padding-inline: 5px; min-height: var(--records-height, 40px); }
+  .reception-records-row { padding: 10px 12px; gap: 8px; }
+  .reception-records-received { margin-inline-start: auto; }
+  .reception-records-summary { gap: 4px 8px; }
+  .reception-records-summary > :not(button, .reception-records-row-foot) { grid-column: 1 / -1; }
+  .reception-records-summary > button { grid-area: auto / 2; font-size: 12px; padding-inline: 8px; }
+  .reception-records-answer { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
 `;
 
 export const mountReceptionRecordsPanel = (
@@ -356,8 +403,11 @@ export const mountReceptionRecordsPanel = (
     now: now(),
   });
 
-  let kind: ReceptionRecordsKindFilter = 'all';
-  let outcome: ReceptionRecordsOutcomeFilter = 'all';
+  const scroller = () => root.closest?.<HTMLElement>('[data-recued-webclient-content]');
+  let kind: ReceptionRecordsKindFilter = opts.position?.kind ?? 'all';
+  let outcome: ReceptionRecordsOutcomeFilter = opts.position?.outcome ?? 'all';
+  let restoreTop = opts.position?.scrollTop;
+  const origins = new Map<string, number>();
   // The records the owner opened, by id. Kept across a filter change, so a record still listed
   // stays open; never written anywhere else.
   const details = new Map<string, RecordDetails>();
@@ -450,7 +500,7 @@ export const mountReceptionRecordsPanel = (
     const active = doc.activeElement as HTMLElement | null | undefined;
     if (active == null || typeof root.contains !== 'function' || !root.contains(active)) return null;
     for (const attr of [RECEPTION_RECORDS_KIND_ATTR, RECEPTION_RECORDS_OUTCOME_ATTR, RECEPTION_RECORDS_RETRY_ATTR,
-      RECEPTION_RECORDS_DETAILS_TOGGLE_ATTR, RECEPTION_RECORDS_DETAILS_RETRY_ATTR]) {
+      RECEPTION_RECORDS_DETAILS_TOGGLE_ATTR, RECEPTION_RECORDS_DETAILS_RETRY_ATTR, ATTACHMENT_PREVIEW_ATTR]) {
       const value = active.getAttribute?.(attr);
       if (value != null) return { attr, value };
     }
@@ -469,6 +519,7 @@ export const mountReceptionRecordsPanel = (
     const candidate = root.querySelector<HTMLElement>(selector)
       ?? ('attr' in focus && focus.attr === RECEPTION_RECORDS_DETAILS_RETRY_ATTR ? detailsButton(focus.value) : null);
     candidate?.focus?.({ preventScroll: true });
+    candidate?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const render = (
@@ -519,12 +570,14 @@ export const mountReceptionRecordsPanel = (
     root.innerHTML = `
       <style>${RECEPTION_RECORDS_STYLES}</style>
       <div class="reception-records-shell">
-        <p class="reception-records-intro">${escapeHtml(RECEPTION_RECORDS_WAITING_HINT)}</p>
-        ${renderFilters(kind, outcome)}
+        <div class="reception-records-toolbar">
+          ${renderFilters(kind, outcome)}
+          <p class="reception-records-note" role="status">${escapeHtml(summary)}</p>
+        </div>
         ${errorBlock}
-        <p class="reception-records-note">${escapeHtml(summary)}</p>
         ${truncatedBlock}
         ${body}
+        ${!loading && model.waiting_count ? `<p class="reception-records-intro">${escapeHtml(RECEPTION_RECORDS_WAITING_HINT)}</p>` : ''}
       </div>
     `;
     restoreFocus(focused);
@@ -532,12 +585,20 @@ export const mountReceptionRecordsPanel = (
     if (focusRetry) retryButton()?.focus?.({ preventScroll: true });
   };
 
+  let loadedKind = kind;
+  let loadedOutcome = outcome;
   const load = async (
     focus: FilterFocus | null = null,
     retryFocus = false,
   ): Promise<void> => {
     const mine = ++generation;
     const retryOwned = retryFocus && ownsRetryFocus();
+    if (focus || kind !== loadedKind || outcome !== loadedOutcome) {
+      // A failed change of filters must never present the previous filter's rows.
+      model = emptyModel;
+      restoreTop = undefined;
+      origins.clear();
+    }
     loading = true;
     if (retryFocus) retrying = true;
     else {
@@ -562,6 +623,15 @@ export const mountReceptionRecordsPanel = (
         outcome,
         now: now(),
       });
+      loadedKind = kind;
+      loadedOutcome = outcome;
+      const listed = new Set(records.map(record => record.record_id));
+      for (const id of details.keys()) {
+        if (!listed.has(id)) {
+          details.delete(id);
+          origins.delete(id);
+        }
+      }
       const retryStillOwned = retryOwned && ownsRetryFocus();
       loading = false;
       retrying = false;
@@ -573,6 +643,9 @@ export const mountReceptionRecordsPanel = (
             ? focus
             : null,
       );
+      const pane = scroller();
+      if (pane && restoreTop && !focus && !retryOwned) pane.scrollTop = restoreTop;
+      restoreTop = undefined;
     } catch (err) {
       if (disposed || mine !== generation) return;
       const retryStillOwned = retryOwned && ownsRetryFocus();
@@ -592,6 +665,8 @@ export const mountReceptionRecordsPanel = (
     const current = details.get(record_id);
     if (current?.state === 'loading' || current?.state === 'open') return;
     const hadFocus = ownsDetailsFocus(record_id);
+    const pane = scroller();
+    if (!retrying && pane) origins.set(record_id, pane.scrollTop);
     const opening: RecordDetails = { state: 'loading', retrying };
     details.set(record_id, opening);
     render();
@@ -605,18 +680,34 @@ export const mountReceptionRecordsPanel = (
     }
     // Hidden or disposed while it was opening: drop the answer, never paint it.
     if (disposed || details.get(record_id) !== opening) return;
-    const stillFocused = ownsDetailsFocus(record_id);
+    const active = doc.activeElement;
+    const stillFocused = ownsDetailsFocus(record_id)
+      || active?.getAttribute?.(RECEPTION_RECORDS_DETAILS_RETRY_ATTR) === record_id;
     details.set(record_id, next);
     render();
-    if (stillFocused) detailsButton(record_id)?.focus?.({ preventScroll: true });
+    if (stillFocused) {
+      const row = detailsButton(record_id)?.closest<HTMLElement>(`[${RECEPTION_RECORDS_ROW_ATTR}]`);
+      if (row) {
+        // Keep a short disclosure together. For long answers, start with
+        // the selected summary and its first field instead of the last one.
+        const compact = row.clientWidth < 520 || row.offsetHeight > (pane?.clientHeight ?? 0) - 60;
+        row.scrollIntoView({ block: compact ? 'start' : 'nearest' });
+      }
+    }
   };
 
   const closeDetails = (record_id: string): void => {
     if (!details.has(record_id)) return;
     const hadFocus = ownsDetailsFocus(record_id);
+    const top = origins.get(record_id);
     details.delete(record_id);
+    origins.delete(record_id);
     render();
-    if (hadFocus) detailsButton(record_id)?.focus?.({ preventScroll: true });
+    if (hadFocus) {
+      const pane = scroller();
+      if (pane && top !== undefined) pane.scrollTop = top;
+      detailsButton(record_id)?.closest('li')?.scrollIntoView({ block: 'nearest' });
+    }
   };
 
   const onClick = (ev: Event): void => {
@@ -687,7 +778,13 @@ export const mountReceptionRecordsPanel = (
     closeDetails,
     dispose: () => {
       if (disposed) return;
+      if (opts.position) {
+        opts.position.kind = kind;
+        opts.position.outcome = outcome;
+        opts.position.scrollTop = restoreTop ?? scroller()?.scrollTop ?? 0;
+      }
       disposed = true;
+      details.clear();
       root.removeEventListener('click', onClick);
       root.remove();
     },

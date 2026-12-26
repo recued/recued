@@ -8,7 +8,8 @@
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  AI_AUTOMATION_ACTION_OUTCOMES, AI_AUTOMATION_NOTIFY_FIRST_LONGEST_WAIT_MS, aiAutomationActionWords, aiAutomationTurnSource,
+  AI_AUTOMATION_ACTION_OUTCOMES, AI_AUTOMATION_NOTIFY_FIRST_LONGEST_WAIT_MS, aiAutomationActionWords, aiAutomationAskRows, aiAutomationTurnSource,
+  decideInsideAiAutomation,
   isCheckpoint, isExecutionSource, TIER1_HOLD_CATALOG_SLUG,
   type AIOutput, type ChatDispatchContext, type ChatDispatchResult, type ChatPriorToolCall, type Checkpoint,
   type DishAiAutomation, type ExecutionSource, type InternalToolRegistry, type RecuedServerSignature, type ToolEntry,
@@ -202,7 +203,7 @@ describe('when its time comes, it goes, as nobody\'s approval', () => {
     expect(h.calls[0]!.ctx).not.toHaveProperty('owner_approved');
     expect(await h.checkpointStore.get(checkpoint.checkpoint_id)).toBeNull();
     expect(await h.receipt(checkpoint)).toMatchObject({ status: 'succeeded',
-      status_message: 'Nobody stopped it in its time, so it went; it completed.' });
+      status_message: 'Nobody stopped it in its time, so it went through.' });
     expect(h.settled).toEqual([expect.objectContaining({ run_id, execution_source: OWNER_CLI,
       result: expect.objectContaining({ success: true, kind: 'completed', unstopped: true }) })]);
     expect(heldCallUnstopped(h.settled[0]!.result)).toBe(true);
@@ -217,7 +218,7 @@ describe('when its time comes, it goes, as nobody\'s approval', () => {
     await h.resumer.resumeRun(checkpoint, {});
     expect(h.calls[0]!.ctx).toMatchObject({ owner_approved: true });
     expect(h.calls[0]!.ctx).not.toHaveProperty('ai_automation_unreviewed');
-    expect(await h.receipt(checkpoint)).toMatchObject({ status: 'succeeded', status_message: 'The approved operation completed.' });
+    expect(await h.receipt(checkpoint)).toMatchObject({ status: 'succeeded', status_message: 'It went through.' });
     expect(heldCallUnstopped(h.settled[0]!.result)).toBe(false);
   });
 
@@ -617,11 +618,37 @@ describe('step 2b-1 — what the server does to a hold for its automation\'s ite
     const notice = holdsOf(h).notice(checkpoint, WAIT);
     expect(notice.title).toBe(ask.title!.replace(/^Approve: /u, 'Goes in 10 minutes: '));
     expect(notice.text).toBe(`${ask.text.replace(/\n\nApprove\?$/u, '')}\n\nThis goes in 10 minutes unless you stop it.`);
-    expect(notice.plain?.text).toBe(`${ask.plain!.text.replace(/\n\nApprove\?$/u, '')}\n\nThis goes in 10 minutes unless you stop it.`);
+    // Its message on the phone says what the call changes. It waits for no yes, so it does not say that it does.
+    expect(ask.plain!.text).toContain('This changes your data in Recued, so it waits for your yes.');
+    expect(notice.plain?.text).toBe(
+      `${ask.plain!.text.replace(', so it waits for your yes.', '.').replace(/\n\nApprove\?$/u, '')}\n\nThis goes in 10 minutes unless you stop it.`);
     // A message that does not close with the question keeps what it says and adds the line.
     expect(notifyFirstNoticeOf({ text: 'Send the reply.' }, WAIT)).toEqual({
       title: 'Goes in 10 minutes unless you stop it', text: 'Send the reply.\n\nThis goes in 10 minutes unless you stop it.',
     });
+  });
+
+  it('in a case, its notice says what a Stop does; its ask, raised instead, says what a Deny does; neither says it waits for a yes and goes', async () => {
+    const h = harness();
+    const { checkpoint } = await h.hold(CASE, { itsTime: true, keep: true });
+    const rows = aiAutomationAskRows(decideInsideAiAutomation({
+      automationId: 'dsh_desk', grid: { preset: 'hands_off' }, incident: 'routine', action: 4, actionBecause: 'Reply', term: 'reply',
+      send: { isReply: true, reachLimited: true },
+    }), { inCase: true });
+    const does = 'the case becomes yours, and its AI only drafts in it until you hand it back';
+    expect(rows.at(-1)).toEqual({ label: 'If you deny', value: does });
+    const inCase = { ...checkpoint, preflight_context: { ...checkpoint.preflight_context, ai_automation_rows: rows } } as Checkpoint;
+    const ask = buildPreflightAsk({ checkpoint: inCase, context: rawHoldAskContext(inCase, inCase.raw_op!) }).message;
+    const notice = holdsOf(h).notice(inCase, WAIT);
+    for (const said of [ask.text, ask.plain!.text]) expect(said).toContain(`If you deny: ${does}`);
+    for (const said of [notice.text, notice.plain!.text]) {
+      expect(said).toContain(`If you stop it: ${does}`);
+      expect(said).not.toContain('If you deny');
+      expect(said).not.toMatch(/Case:|Its grid|rank \d of 5/u);
+    }
+    expect(notice.plain!.text).not.toMatch(/waits? for your yes|Approve/u);
+    // The checkpoint keeps its rows as they were: asked about instead, it is denied, not stopped.
+    expect(inCase.preflight_context?.ai_automation_rows).toEqual(rows);
   });
 
   it('what it does, as the owner\'s day lists it, is what its hold\'s ask says after "Approve: "', async () => {

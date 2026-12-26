@@ -9,7 +9,7 @@ interface Row { reference: string;signoff_id: string;action_id: string;document_
 interface Settings { sender: string;recipient: string;core: string;content: MailDraftContent;document: CustomerRefundDocument }
 const stale=(): never=>{ throw new QuoteSignoffError('customer_refund_stale','The refund or invoice changed. Refresh refund history and review a new receipt.'); };
 const invalid=(message: string): never=>{ throw new QuoteSignoffError('customer_refund_invalid',message,400); };
-export const createCustomerRefundReceiptMail=(deps: { db: Database.Database;codec: PreapprovalCodec;now: ()=>number;
+export const createCustomerRefundReceiptMail=(deps: { db: Database.Database;codec: PreapprovalCodec;now: ()=>number;timeZone: ()=>string;
   copy: (input: CustomerRefundCopyInput)=>Promise<CustomerRefundDocument>;assertCurrent: (document: CustomerRefundDocument)=>void;
   relatedActions: (signoff_id: string,action_id: string)=>string[] })=>{
   deps.db.exec(`CREATE TABLE IF NOT EXISTS customer_refund_receipt_drafts (reference TEXT PRIMARY KEY,signoff_id TEXT NOT NULL,action_id TEXT NOT NULL,
@@ -36,7 +36,7 @@ export const createCustomerRefundReceiptMail=(deps: { db: Database.Database;code
       const document=await deps.copy(input);if (document.kind!=='refund' || !document.refund) invalid('Issue the paid invoice credit, then record the completed refund before preparing its receipt.');
       if (input.expected_document_hash!==document.document_hash) return stale();
       if (typeof input.sender_mail_instance!=='string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(input.sender_mail_instance) || typeof input.recipient_email!=='string' || input.recipient_email.length>254 || !/^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/.test(input.recipient_email)) invalid('Choose a mail account and one customer email address.');
-      const core=customerRefundDocumentLines(document).join('\n');const reference=CUSTOMER_REFUND_RECEIPT_REFERENCE_PREFIX+createHash('sha256').update(JSON.stringify([document.document_hash,input.sender_mail_instance,input.recipient_email])).digest('hex');
+      const core=customerRefundDocumentLines(document,deps.timeZone()).join('\n');const reference=CUSTOMER_REFUND_RECEIPT_REFERENCE_PREFIX+createHash('sha256').update(JSON.stringify([document.document_hash,input.sender_mail_instance,input.recipient_email])).digest('hex');
       const target={ signoff_id: document.signoff_id,action_id: document.action_id };noUncertain(target);const existing=rowFor(reference);
       if (existing) { const saved=await settings(existing);noUncertain(existing);return { idempotency_key: reference,content: saved.content }; }
       const label=document.refund?.reversal ? 'Refund correction' : document.refund?.replaces_refund_id ? 'Corrected refund receipt' : 'Refund receipt';

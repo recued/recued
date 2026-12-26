@@ -744,7 +744,7 @@ export const validateWorkEntitySources = (m: Record<string, unknown>, add: AddFn
                 `a canonical derivation must declare kind ${WORK_ENTITY_CANONICAL_DERIVE_KINDS.join('|')}`);
               continue;
             }
-            if (sourcePath.kind === 'number_equals') {
+            if (sourcePath.kind === 'number_equals' || sourcePath.kind === 'completion_status') {
               if (!derivableFields.includes(field)) {
                 add('error', 'WORK_ENTITY_SOURCES_PROJECTION_INVALID', fp,
                   `'${field}' does not admit a derivation — derivable for ${kind}: ${derivableFields.length > 0 ? derivableFields.join(', ') : '(none)'}; projection values are remote field paths`);
@@ -754,7 +754,13 @@ export const validateWorkEntitySources = (m: Record<string, unknown>, add: AddFn
                 add('error', 'WORK_ENTITY_SOURCES_PROJECTION_INVALID', `${fp}.field`,
                   'a canonical derivation must declare a non-empty remote field path');
               }
-              if (typeof sourcePath.value !== 'number' || !Number.isFinite(sourcePath.value)) {
+              if (sourcePath.kind === 'completion_status') {
+                if (!isNonEmptyString(sourcePath.open) || !isNonEmptyString(sourcePath.done)
+                  || sourcePath.open === sourcePath.done) {
+                  add('error', 'WORK_ENTITY_SOURCES_PROJECTION_INVALID', fp,
+                    'completion_status requires distinct, non-empty open and done values');
+                }
+              } else if (typeof sourcePath.value !== 'number' || !Number.isFinite(sourcePath.value)) {
                 add('error', 'WORK_ENTITY_SOURCES_PROJECTION_INVALID', `${fp}.value`,
                   'a number_equals derivation must declare a finite numeric comparand');
               }

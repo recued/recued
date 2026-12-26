@@ -50,7 +50,9 @@
  *  `handover_grant_slice3_session1_3b_admission_actor.md` (step 4 / 5). */
 
 import {
+  goalWakeOf,
   isKeyAuthorityContract,
+  isMarketplacePackOpEntry,
   opGrantEntry,
   ownerOnlyAdjustedAuthorDefault,
   OWNER_CONTRACT_ID,
@@ -77,8 +79,13 @@ export interface OpAdmissionGate {
    *
    *  `opId` is the dispatched op's DECLARED `operation_id` (the same value the overlay's
    *  op axis takes — catalog surface key → `operation_id`, or a kernel backing slug →
-   *  its `core.*` op). Absent (a non-kernel simple-form slug) ⇒ no op axis ⇒ admit. */
-  isOpGranted(source: ExecutionSource, opId: string | undefined): boolean;
+   *  its `core.*` op). Absent (a non-kernel simple-form slug) ⇒ no op axis ⇒ admit.
+   *
+   *  ⛔ A pack's action that is CALLED by name reaches a contract by an EXPLICIT ROW only (owner ruling 2026-08-13,
+   *  § 234.4p.16e). `'within'` is for one reached another way: a step of a recipe the caller runs, or a read of a record's
+   *  own source. A contract that names no actions has always let a marketplace pack's through there, and still does. Leave
+   *  it out and the answer is the strict one. */
+  isOpGranted(source: ExecutionSource, opId: string | undefined, reached?: 'within'): boolean;
 
   /** D-188 — is this dispatch FROZEN by the master "Pause server"? `true` for EVERY
    *  source while the server is paused.
@@ -234,7 +241,7 @@ export const createOpAdmissionGate = (deps: {
       // Every source while paused: the emergency stop (see the interface's doc).
       return deps.isPaused?.() ?? false;
     },
-    isOpGranted(source, opId) {
+    isOpGranted(source, opId, reached) {
       if (opId === undefined) return true; // no op axis → nothing to gate
       const governingId = resolveGrantGoverningContractId(source, deps.definitionStore, now);
       if (governingId === undefined) return true; // contract-free → no grant gate
@@ -246,14 +253,13 @@ export const createOpAdmissionGate = (deps: {
       // audit / webhook): owner-default-on, EVERY door (incl. wildcard) default-off, so a
       // door must be explicitly granted them. Applied identically in the read-grant checker.
       const entry = opGrantEntry(opId);
+      const contractDefault = opAuthorDefault(governingId, deps.definitionStore);
       return grantResolver.isGranted(
         governingId,
         entry,
-        ownerOnlyAdjustedAuthorDefault(
-          entry,
-          governingId,
-          opAuthorDefault(governingId, deps.definitionStore),
-        ),
+        reached === 'within' && isMarketplacePackOpEntry(entry)
+          ? contractDefault
+          : ownerOnlyAdjustedAuthorDefault(entry, governingId, contractDefault),
       );
     },
     isOwnerGoverned(source) {
@@ -263,6 +269,10 @@ export const createOpAdmissionGate = (deps: {
     isOwnerRecipeGranted(source, entryKey) {
       // No grant address (no publisher resolved) ⇒ no grant. Never granted-by-absence.
       if (entryKey === undefined) return false;
+      // D-419 slice 3 — never on the owner's grant for a goal's own turn: its list holds the recipes it reads its packs
+      // with, each proven to only read (`goal-tools.ts`), and a run of one is judged step by step, not let through as a
+      // recipe the owner granted is (D-419 §5.8).
+      if (goalWakeOf(source) !== undefined) return false;
       const governingId = resolveGrantGoverningContractId(source, deps.definitionStore, now);
       // Contract-free and every DOOR resolve false — see the interface doc. The
       // same `resolveGrantGoverningContractId` the op axis and the pause axis use,

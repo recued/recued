@@ -8,9 +8,20 @@ import {
   AUTOMATION_DISH_WORKFLOW_ATTR, AUTOMATION_OVERVIEW_WORKFLOWS_ATTR, AUTOMATION_WORKFLOW_BRANCH_ATTR,
   AUTOMATION_WORKFLOW_CLOSE_ATTR, AUTOMATION_WORKFLOW_ENTRY_ATTR, AUTOMATION_WORKFLOW_KNOT_ATTR,
   AUTOMATION_WORKFLOW_REPLAY_ATTR, AUTOMATION_WORKFLOW_RETRY_ATTR, OVERVIEW_WORKFLOWS_SHOWN, knotExitWords,
-  renderDishWorkflowField, renderOverviewWorkflows, renderWorkflowList, renderWorkflowPage, selectedWorkflowBranch, workflowHeaderState,
+  renderDishWorkflowField, renderOverviewWorkflows, renderWorkflowList, renderWorkflowPage, scheduleRunWords, selectedWorkflowBranch, workflowHeaderState,
   workflowHref, workflowStateWords, workflowSummaryWords, workflowTitleWords, type WorkflowPageState,
 } from '../workflow-view.js';
+
+it('a schedule\'s last run that a step held says that it asked, then why it ended, and never that it was skipped', () => {
+  expect(scheduleRunWords({ last_status: 'skipped', last_held: 'asked' })).toBe('asked for approval');
+  expect(scheduleRunWords({ last_status: 'skipped', last_held: 'refused_by_owner' })).toBe('you declined it');
+  expect(scheduleRunWords({ last_status: 'skipped', last_held: 'nobody_answered' })).toBe('nobody answered in time');
+  // A word a newer server sends that this page does not know.
+  expect(scheduleRunWords({ last_status: 'skipped', last_held: 'something_new' as never })).toBe('asked for approval');
+  // Any other last run reads as before, and so does one from an older server.
+  for (const last_status of ['success', 'error', 'skipped'] as const) expect(scheduleRunWords({ last_status })).toBe(last_status);
+  expect(scheduleRunWords({ last_status: null })).toBeUndefined();
+});
 
 const NOW = 1_800_000_000_000;
 const HOUR = 3_600_000;

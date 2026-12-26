@@ -34,6 +34,7 @@ import {
 } from './endpoint-capabilities.js';
 import { completeWithFallbacks } from './executor.js';
 import { PROBE_PICTURE } from './probe-picture.js';
+import { thinkingSettingOf } from './router.js';
 import type { EmbeddingsAdapterRegistry } from './embeddings/types.js';
 import type { TranscriptionAdapterRegistry } from './adapters/transcription.js';
 import type { LLMAdapter, LLMSlot } from './types.js';
@@ -118,6 +119,10 @@ export const LLM_PROBE_TIMEOUT_MS = 20_000;
  *  what it says, and a one-token cap keeps a mistyped model that happens to
  *  exist from generating a paragraph on the owner's key. */
 const PROBE_PROMPT = 'Reply with the single word: ok';
+/** ⛔ Sent with JSON mode, so it must say "JSON": OpenAI's `json_object` mode refuses messages that
+ *  never say "json", `isJsonModeRejection` reads that 400 as "no JSON mode", and the source then
+ *  keeps `native_json_ok: false` until the next Test connection. */
+const JSON_PROBE_PROMPT = 'Reply with a JSON object.';
 
 const statusOf = (e: LLMError): number | undefined =>
   typeof e.details?.status === 'number' ? e.details.status : undefined;
@@ -200,6 +205,7 @@ const checkPictures = async (deps: ProbeLlmSourceDeps): Promise<Pick<
         // Room for "4827" and for a reasoning model's preamble; the probe still
         // costs a few dozen tokens on a model that answers plainly.
         max_tokens: 256,
+        ...(deps.slot.thinking ? { thinking: thinkingSettingOf(deps.slot) } : {}),
         json: false,
         timeout_ms: PICTURE_PROBE_TIMEOUT_MS,
       },
@@ -257,11 +263,12 @@ export const probeLlmSource = async (
         deps.slot,
         [
           { role: 'system', content: 'You are a connection test.' },
-          { role: 'user', content: PROBE_PROMPT },
+          { role: 'user', content: wantsJson ? JSON_PROBE_PROMPT : PROBE_PROMPT },
         ],
         {
           model: deps.slot.model,
           max_tokens: 1,
+          ...(deps.slot.thinking ? { thinking: thinkingSettingOf(deps.slot) } : {}),
           json: wantsJson,
           timeout_ms: deps.timeout_ms ?? LLM_PROBE_TIMEOUT_MS,
         },

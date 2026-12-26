@@ -19,6 +19,8 @@ import {
   CONFIG_EDITOR_SALES_ATTR,
   wireConfigEditorOverlay,
 } from '../config-editor-overlay.js';
+import { RUN_MODAL_STYLES } from '../run-modal/styles.js';
+import { renderVariableWidget, type WidgetType } from '../variable-widgets.js';
 
 interface FakeElement {
   className: string;
@@ -133,6 +135,25 @@ describe('config editor overlay', () => {
     handle.destroy();
   });
 
+  // ⛔ WHY. Each form names the types of box it styles, and a date was not among them: 35 shipped settings showed a thin strip.
+  it('draws a one-line box of every type like the others, here and in the run form', () => {
+    const document = makeDocument();
+    wireConfigEditorOverlay({
+      document: document as unknown as Document, title: 'Config', confirmLabel: 'Save', variables: {}, currentOverlay: {}, onConfirm: vi.fn(),
+    }).destroy();
+    const every: Record<WidgetType, true> = {
+      text: true, textarea: true, number: true, boolean: true, select: true, multi: true, secret: true, date: true, datetime: true, file_ref: true,
+      file_ref_array: true, record_ref: true, mailbox: true, project: true, browser: true, mail_template: true, table: true,
+    };
+    const drawn = (Object.keys(every) as WidgetType[]).flatMap((type) =>
+      [...renderVariableWidget({ key: 'x', label: 'X', type, value: undefined }).matchAll(/<input[^>]*?\stype="([\w-]+)"/gu)].map((box) => box[1]!));
+    const oneLine = [...new Set(drawn)].filter((type) => !['checkbox', 'hidden'].includes(type)).sort();
+    expect(oneLine).toEqual(['date', 'datetime-local', 'number', 'password', 'text']);
+    for (const [form, styles] of [['config-editor-panel', document.styles[0]?.textContent ?? ''], ['run-modal-panel', RUN_MODAL_STYLES]] as const) {
+      expect(oneLine.filter((type) => !styles.includes(`.${form} .var-row input[type="${type}"],`)), form).toEqual([]);
+    }
+  });
+
   it('leaves composing Escape to the active IME', () => {
     const document = makeDocument();
     const onClose = vi.fn();
@@ -210,6 +231,39 @@ describe('a list setting with choices (D-314)', () => {
     fire('change', { target: weekdayGrid(['6', '7']) });
     save();
     expect(onConfirm).toHaveBeenCalledWith({ weekdays: [6, 7] }, {});
+  });
+});
+
+describe('a number box left empty', () => {
+  it('⛔ Save asks for a needed one, never saving it as 0; an optional one is saved as the recipe has it', () => {
+    const onConfirm = vi.fn();
+    const handle = wireConfigEditorOverlay({
+      document: makeDocument() as unknown as Document,
+      title: 'Config',
+      confirmLabel: 'Save',
+      variables: {
+        price: { label: 'Price', type: 'number', default: 85 },
+        lead: { label: 'Lead time', type: 'number', optional: true, default: 120 },
+      },
+      currentOverlay: { price: 90, lead: 60 },
+      onConfirm,
+    });
+    const overlay = handle.element as unknown as FakeElement;
+    const fire = (type: string, event: unknown) => {
+      for (const listener of overlay.listeners.get(type) ?? []) listener(event as Event);
+    };
+    const type = (varKey: string, value: string) => fire('input', { target: { dataset: { varKey, varType: 'number' }, value } });
+    const save = () => fire('click', { target: { closest: () => ({ getAttribute: () => 'confirm' }) } });
+
+    type('price', '');
+    type('lead', '');
+    save();
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(overlay.removed).toBe(false);
+
+    type('price', '95');
+    save();
+    expect(onConfirm).toHaveBeenCalledWith({ price: 95, lead: 120 }, {});
   });
 });
 

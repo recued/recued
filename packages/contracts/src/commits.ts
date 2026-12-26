@@ -17,6 +17,7 @@
 
 import { isMessengerSourceVendor } from './messenger-vendors.js';
 import { isAiAutomationSourceContext } from './ai-automation-grid.js';
+import { goalWakeOf, isGoalSourceContext } from './goal-source.js';
 import { isEveryTimeLiftReason } from './op-terms.js';
 import { isLocalMutationReceiptSummary } from './resource-review.js';
 // Type-only: `ingredient-catalog`'s own import of this module is type-only too,
@@ -477,7 +478,27 @@ export type ExecutionSource =
       channel: 'reactive';
       actor: 'system';
       event_kind: string;
+      /** D-419 slice 3 — a goal's own turn (`goal-source.ts`), set by the host that starts it and never taken from a
+       *  caller. It runs no recipe, so it names none, and it acts for no contract: every gate that reads a reactive
+       *  source by its recipe has to say what a goal's turn is. Read it through `goalWakeOf`. */
+      goal: import('./goal-source.js').GoalSourceContext;
+      /** The goal's own Chat, and the turn in it. */
+      chat_session_id: string;
+      turn_id: string;
+      source_recipe?: never;
+      contract_id?: never;
+      trigger_id?: never;
+      dish_id?: never;
+      ai_automation?: never;
+    }
+  | {
+      channel: 'reactive';
+      actor: 'system';
+      event_kind: string;
       source_recipe: string;
+      goal?: never;
+      chat_session_id?: never;
+      turn_id?: never;
       /** D-209 §1.4 — see the `schedule` variant. The origin's contract: the owner's
        *  own trigger/auto-run recipes take `OWNER_CONTRACT_ID` (→ `read` → HOLD); a
        *  server-INTERNAL reactive fire (a reception materialize) runs contract-free.
@@ -592,6 +613,13 @@ export const isExecutionSource = (value: unknown): value is ExecutionSource => {
         && isOptString(v.schedule_id)
         && isOptString(v.contract_id);
     case 'reactive':
+      // D-419 slice 3 — a goal's turn, whole or not at all: one with a recipe, a contract, a trigger or an automation
+      // beside its goal is none of the shapes a host builds.
+      if (v.goal !== undefined) {
+        return actor === 'system' && isString(v.event_kind) && isGoalSourceContext(v.goal)
+          && isString(v.chat_session_id) && isString(v.turn_id)
+          && [v.source_recipe, v.contract_id, v.trigger_id, v.dish_id, v.ai_automation].every((other) => other === undefined);
+      }
       return actor === 'system'
         && isString(v.event_kind)
         && isString(v.source_recipe)
@@ -627,13 +655,31 @@ export const executionSourceContractId = (
   return typeof id === 'string' ? id : undefined;
 };
 
+/** An auto-run's own clock (`auto-run-scheduler.ts`): a reactive run that no event started, since it carries none. */
+export const AUTO_RUN_TICK_EVENT_KIND = 'auto_run_tick' as const;
+
+/** Which automation started a reactive run, by the name the host puts on its source as it starts one: an event trigger
+ *  (D-341 B1), or a dish's timer on its own tick (B1b). The owner switched each on: none starts a run while it is off.
+ *  None for any other reactive run: a fire of the server's own, a replay, or a run inside an AI automation, whose grid
+ *  decides for it (D-410). Whether it acts for a contract is the caller's to read (`executionSourceContractId`). */
+export const automationOfReactiveRun = (
+  source: ExecutionSource,
+): { readonly trigger_id: string } | { readonly dish_id: string } | undefined => {
+  if (source.channel !== 'reactive' || source.actor !== 'system' || source.ai_automation !== undefined || source.goal !== undefined) return undefined;
+  const { trigger_id, dish_id, event_kind } = source;
+  if (typeof trigger_id === 'string' && trigger_id !== '') return { trigger_id };
+  return event_kind === AUTO_RUN_TICK_EVENT_KIND && typeof dish_id === 'string' && dish_id !== '' ? { dish_id } : undefined;
+};
+
 /** D-325 — whether the owner, unrestricted, approves a write called from this source: an
- *  AI app's, whose asks go to the owner, or one from the owner's own chat or messenger. A
+ *  AI app's, whose asks go to the owner, or one from the owner's own chat or messenger; or
+ *  a goal's (D-419), which asks its owner alone, every time. A
  *  chat under a contract approves its own card, as a household member or a self-restricted
  *  session does, and that is not the owner's approval. */
 export const ownerApprovesCallsOf = (source: ExecutionSource): boolean =>
   source.channel === 'mcp' || (source.actor === 'user_self' && executionSourceContractId(source) === undefined)
-  || (source.channel === 'schedule' && source.prompt_schedule !== undefined && source.contract_id === undefined);
+  || (source.channel === 'schedule' && source.prompt_schedule !== undefined && source.contract_id === undefined)
+  || goalWakeOf(source) !== undefined;
 
 /** True when the `ExecutionSource` carries a `contract_id`. The single
  *  condition governing `contract_snapshot` presence on a commit (D-161
@@ -864,6 +910,8 @@ export const standingClosureAdmits = (
   if (lift_reason === 'review_commitment' || lift_reason === 'review_quote_signoff' || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment') return false;
   // D-410 slice 1a — an AI automation's cell asked: no standing permission stands in for it.
   if (lift_reason === 'ai_automation_cell') return false;
+  // D-419 slice 3 — nor for what a goal's own turn would send or change.
+  if (lift_reason === 'review_goal') return false;
   // D-410 slice 1b — nor for a term that asks every time.
   if (isEveryTimeLiftReason(lift_reason)) return false;
   const closure = snapshot.standing_closure_operation_ids;

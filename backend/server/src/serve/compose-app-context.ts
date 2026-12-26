@@ -66,7 +66,7 @@ import { createKeyManager, type KeyManager } from '../key-manager.js';
 import { createManagedOAuthProfileStore } from '../managed-oauth-profile-store.js';
 import { createManagedOAuthService, type ManagedOAuthService } from '../managed-oauth-service.js';
 import { managedOAuthRequiredScopes, managedOAuthPackScopeRequirements } from '@recued/contracts';
-import { listInstalledPackManifests } from '../pack-list-handler.js';
+import { installedPackSignInNeeds } from '../pack-list-handler.js';
 import { decodeAuthFromStorage, encodeAuthForStorage } from '../connection-handler.js';
 import { createManagedOAuthConsumers, type ManagedOAuthConsumers } from '../managed-oauth-consumers.js';
 import { createInstanceStore } from '../collections/instance-store.js';
@@ -501,6 +501,10 @@ export interface AppContext extends LlmSubstrate {
   /** D-343 slice 2 — the owner's closing records, for the chat's `episode.record`; set once the
    *  collection context has composed the episode store. */
   closingRecordsRef?: { current: import('../situations/closing-records.js').ClosingRecords | undefined };
+  /** D-419 slice 2 — the owner's goals, for `goal.read` and `goal.start`. Set once the listeners compose them. */
+  goalsRef?: { current: import('../goals/goal-tools.js').GoalsInChat | undefined };
+  /** D-419 slice 4 — the copy of the marketplace's catalogue Chat's offers read, for what a goal is told it could add. */
+  installOfferCatalogue?: MarketplaceCatalogue;
   workEntityCrudDepsRef: { current: WorkEntityCrudRpcDeps | null };
   /** Slice 2 — the calendar write dispatchers behind `calendar.create` /
    *  `calendar.update`. Same late-bound shape and same reason: the stack is
@@ -730,6 +734,7 @@ export const composeAppContext = (
   const occasionsRef: { current: import('../chat-tool-handlers.js').ChatOccasions | undefined } = { current: undefined };
   const mailFactsRef: { current: import('../situations/mail-fact-records.js').MailFactClose | undefined } = { current: undefined };
   const closingRecordsRef: { current: import('../situations/closing-records.js').ClosingRecords | undefined } = { current: undefined };
+  const goalsRef: NonNullable<AppContext['goalsRef']> = { current: undefined };
   const workEntityCrudDepsRef: { current: WorkEntityCrudRpcDeps | null } = { current: null };
   const calendarWriteDepsRef: { current: CalendarWriteDeps | null } = { current: null };
   const workEntityTargetedReadDepsRef: { current: WorkEntityTargetedReadDeps | null } =
@@ -1006,6 +1011,8 @@ export const composeAppContext = (
       // counter, so `isOverBudget` finally sees the largest consumer. Optional
       // chaining: a db-less or locked manager simply does not count, exactly as
       // the recipe executor's own wiring behaves.
+      aiAccountLabel: id => llmSubstrate.llmManager?.aiConnections?.labelFor(id),
+      aiAccountStatus: id => llmSubstrate.llmManager?.aiConnections?.statusFor(id),
       addOwnerTokenUsage: (tokens, kind) => { llmSubstrate.llmManager?.addUsage(tokens, kind ? { kind } : undefined); },
       llmQuota,
       llmAdapterRegistry,
@@ -1069,6 +1076,7 @@ export const composeAppContext = (
       getOccasions: () => occasionsRef.current,
       getMailFacts: () => mailFactsRef.current,
       getClosingRecords: () => closingRecordsRef.current,
+      getGoals: () => goalsRef.current,
       getWorkEntityCrudDeps: () => workEntityCrudDepsRef.current ?? undefined,
       getCalendarWriteDeps: () => calendarWriteDepsRef.current ?? undefined,
       // D-192 P5 edges — `work.read`'s `include_related`. Late-bound for the
@@ -1172,11 +1180,13 @@ export const composeAppContext = (
     // D-322 — one instance owns receipt claims and dispatch credentials.
     const managedConnections = connectionStoreRef;
     const managedKeys = keys;
+    const packSignInNeeds = () => installedPackSignInNeeds(contractStoreRef,
+      slug => chatLateBound.getExecuteDeps()?.executorConfig.manifests.get(slug));
     oauthAppConnectionUses = name => {
         const base = managedOAuthConnectionUses(name, {
         packSlugs: connectionPackUsageDeps({ contractStore: contractStoreRef, grantStore: contractGrantStoreRef })
           .boundPackSlugsForConnection?.(name) ?? [],
-        packNames: new Map(listInstalledPackManifests(contractStoreRef).map(pack => [pack.slug, pack.name])),
+        packNames: new Map(packSignInNeeds().map(pack => [pack.slug, pack.name])),
         instances: createInstanceStore({ db }).list(),
         sources: workEntityStore?.listSources('file') ?? [],
         complete: contractStoreRef !== undefined && contractGrantStoreRef !== undefined && workEntityStore !== undefined,
@@ -1197,7 +1207,7 @@ export const composeAppContext = (
       };
     oauthAppNativePermissionNeeds = row => {
       const execute = chatLateBound.getExecuteDeps(); const schedule = chatLateBound.getScheduleDeps();
-      const stored = recipeStore.listStored(); const packNames = new Map(listInstalledPackManifests(contractStoreRef).map(p => [p.slug, p.name]));
+      const stored = recipeStore.listStored(); const packNames = new Map(packSignInNeeds().map(p => [p.slug, p.name]));
       const recipes = stored.flatMap(saved => {
         const recipe = recipeStore.get(saved.recipe_id); if (!recipe) return [];
         return [{ recipe, ...(saved.pack_slug ? { pack: { kind: 'pack' as const, id: saved.pack_slug, label: packNames.get(saved.pack_slug) ?? saved.pack_slug } } : {}) }];
@@ -1220,8 +1230,8 @@ export const composeAppContext = (
       listConnections: () => managedConnections.list(),
       clearGrantedScopes: (names) => managedConnections.clearGrantedScopes(names),
       decodeAuth: (row) => decodeAuthFromStorage(row.auth_ciphertext, row, managedKeys.keyProvider('connection')),
-      requiredScopes: (vendor, baseUrl) => managedOAuthRequiredScopes(listInstalledPackManifests(contractStoreRef), vendor, baseUrl),
-      requiredScopeSources: (vendor, baseUrl) => managedOAuthPackScopeRequirements(listInstalledPackManifests(contractStoreRef), vendor, baseUrl),
+      requiredScopes: (vendor, baseUrl) => managedOAuthRequiredScopes(packSignInNeeds(), vendor, baseUrl),
+      requiredScopeSources: (vendor, baseUrl) => managedOAuthPackScopeRequirements(packSignInNeeds(), vendor, baseUrl),
       // D-322 §22 — reuse the same pack lists/grants as the Connections page.
       connectionUses: oauthAppConnectionUses,
       fileSources: {
@@ -1890,6 +1900,8 @@ export const composeAppContext = (
     occasionsRef,
     mailFactsRef,
     closingRecordsRef,
+    goalsRef,
+    ...(options.installOfferCatalogue !== undefined ? { installOfferCatalogue: options.installOfferCatalogue } : {}),
     chatStoreRef: chatBundle?.chatStore,
     chatNoticesRef: chatBundle?.chatNotices,
     openNoticeConversationRef: chatBundle?.openNoticeConversation,

@@ -27,6 +27,7 @@ import {
   executionSourceHasContract,
   RpcError,
   isEphemeralDishId,
+  startingEmailOf,
   type Checkpoint,
   type RecipeDefinition,
   type RecipeError,
@@ -544,6 +545,7 @@ export const resumePeerHold = async (
           && resumeAnchor.exchange_ref.length > 0
           ? { exchange_ref: resumeAnchor.exchange_ref }
           : {}),
+        ...startingEmailOf(checkpoint),
         resume_from: {
           ...(checkpoint.execution_phase ? { execution_phase: checkpoint.execution_phase } : {}),
           ...(checkpoint.trigger_state ? { trigger_state: checkpoint.trigger_state } : {}),
@@ -562,6 +564,7 @@ export const resumePeerHold = async (
           ...(checkpoint.arg_overrides !== undefined
             ? { arg_overrides: checkpoint.arg_overrides }
             : {}),
+          ...(checkpoint.list_reads ? { list_reads: checkpoint.list_reads } : {}),
           ...(checkpoint.pii_ledgers !== undefined
             ? { pii_ledgers: checkpoint.pii_ledgers }
             : {}),
